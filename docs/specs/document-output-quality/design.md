@@ -9,9 +9,9 @@ spec_version: 1
 review:
   rounds: 1
   reviewed_sha: d07c5aa8a8
-  verdict: "fix-then-freeze; R1 4 Major 4 Minor accepted and corrected; r5 increment (LibreOffice pipe N5, runtime not registered) R1 Codex gpt-6.1-sol xhigh fix-then-freeze on 39858d12a6, 1 Major + 1 Minor corrected in f4e082ff38, orchestrator verified and froze 2026-11-27"
+  verdict: "fix-then-freeze; R1 4 Major 4 Minor accepted and corrected; r5 increment (LibreOffice pipe N5, runtime not registered) R1 Codex gpt-6.1-sol xhigh fix-then-freeze on 39858d12a6, 1 Major + 1 Minor corrected in f4e082ff38, orchestrator verified and froze 2026-11-27; r6 increment (template source, AC-12) R1 Codex gpt-6.1-sol xhigh fix-then-freeze on 1e1975954e (3 Major + 1 Minor corrected in f1b55dd1dc), R2 fix-then-freeze (R2-1 Major corrected in 429c3b4703), orchestrator verified and froze 2026-11-28"
 owners: [owner]
-last_reviewed: 2026-11-27
+last_reviewed: 2026-11-28
 ---
 
 # DESIGN-document-output-quality｜助手文档与设计成品质量 技术设计
@@ -863,7 +863,10 @@ R1 修正核对回执（Claude Opus 5.5，同一 worktree，fresh 临时目录 `
 | --- | --- | --- |
 | R2-1 Major：上下文压缩之后用户候选会丢失。`session.context` 走 `SessionHistory.load(…, "latest")`（`core/src/session/store.ts:194`），只读最近一次压缩之后的消息（`history.ts:202`），被压缩部分只留附件的 MIME 和名字（`:271`） | **采纳并修正**。用户候选改读全会话的投影消息：main 用现有分页路由 `GET /api/session/:sessionID/message`（`protocol/src/groups/message.ts:102`；`server/src/handlers/message.ts:35-80` → `Session.Service.messages`），带 `type=user`，按 cursor 翻完，经引擎服务句柄 `serverReady`（`ui-mac/src/main/index.ts:701`）读取，与 `chat-archive-uploader.ts:178-200` 同一做法。结果经 §4.8 DocumentHost 的新窄请求 `userFiles`（**R15f**，生产者 main，调用者 ext 的 `createDocumentRenderer`）交给 ext，只回候选。§4.2 r6 证明 3 增加一次性的「上传模板 → 压缩 → render 仍得 user」 | 路由、处理器、main 的读法都是现有代码，已读码核对，本轮没有运行；插件 API 与上游包不动。附件部件在路由返回里的存储形状仍按代码推断（见下表） |
 
-**增量状态：R1 四项与 R2-1 都已修正；除 R2-1 的最小修正外没有其它改动，可以冻结**，由编排器记录后冻结。frontmatter 的 review 字段记的是此前各增量，本轮不改，也不冒称已冻结。
+**增量状态 frozen（2026-11-28，编排器记录）**：R1 四项与 R2-1 都已修正，除 R2-1 的最小修正外没有其它改动。
+- 编排器核对了 R2-1 修正所依的两处代码：`packages/protocol/src/groups/message.ts:102` 的 `session.messages` 分页路由，以及 `chat-archive-uploader.ts` 里 main 用同一路由按 cursor 翻页的现有读法。随后按 R2 结论冻结，不再开第三轮审查。
+- 没有 owner-only 待决项，不增加用户步骤或限制。
+- 本节列的未验证项归实施证据：路由返回的附件部件是否带文件名与数据、缩放后模板的渲染、Python 3.11.15 的一致性、默认模型是否照做。任何一项不成立都退回本设计。
 
 r6 待 owner 定：无。r6 不加用户步骤或限制：用户模板沿用宿主已有的附件和正文，`templatePath` 由助手填写，核对失败只写诊断，不挡交付，也没有新的确认环节。
 

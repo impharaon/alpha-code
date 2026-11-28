@@ -46,7 +46,7 @@ export async function buildDocumentAssets() {
     cpSync(join(source, "fonts.lock.json"), join(staging, "licenses", "font-sources.json"))
     writeFileSync(join(staging, "licenses", "FONT-MODIFICATIONS.txt"), `Code Puppy, 2026-11-26. Noto source ${fonts.commit}. FontTools ${fonts.fontTools}; wght=400/700, static TrueType, explicit regular/bold style names. Original OFL and copyrights retained. No Reserved Font Name declared in these source licences.\n`)
     const files = [...new Bun.Glob("**/*").scanSync({ cwd: staging, onlyFiles: true, dot: true })].sort().map((path) => ({ path, sha256: digest(join(staging, path)) }))
-    const templates = Object.fromEntries(([['docx', 'chinese-report.docx'], ['xlsx', 'chinese-analysis.xlsx'], ['pptx', 'chinese-presentation.pptx']] as const).map(([kind, name]) => [kind, { path: `templates/${name}`, version: kind === "docx" ? "2" : "1", sha256: digest(join(staging, "templates", name)) }]))
+    const templates = Object.fromEntries(([['docx', 'chinese-report.docx'], ['xlsx', 'chinese-analysis.xlsx'], ['pptx', 'chinese-presentation.pptx']] as const).map(([kind, name]) => [kind, { path: `templates/${name}`, version: kind === "xlsx" ? "1" : "2", sha256: digest(join(staging, "templates", name)) }]))
     writeFileSync(join(staging, "assets.json"), JSON.stringify({ schemaVersion: 1, files, fonts: instances, templates }, null, 2) + "\n")
     readDocumentAssets(staging)
     writeFileSync(join(staging, ".stamp"), stamp)

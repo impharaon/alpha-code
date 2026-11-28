@@ -837,8 +837,8 @@
       "sourcePath": "skills/pptx/scripts/apply_theme.js",
       "sourceSha256": "e440b33c43f2e707076cb64b57ca926ce886564b115c19ee23ac487bdb1a6259",
       "path": "pptx/scripts/apply_theme.cjs",
-      "sha256": "75546c565b14308cd5f307689a227e6a2dadc590cd54d3607e1901ab4a76dc00",
-      "changes": "CommonJS extension; explicit bundled nodeModules resolution; atomic publication; updated CLI/documentation. Retained upstream theme/chart checks. Exports loadJSZip for the application-authored scripts/template.cjs."
+      "sha256": "7f7af4c0365643d01a4f8df19afd67e1f0e409d7c432df072e86f135b4a7d116",
+      "changes": "CommonJS extension; explicit bundled nodeModules resolution; atomic publication; updated CLI/documentation. Retained upstream theme/chart checks. Exports loadJSZip and the whole-deck checks/atomic publication for the application-authored scripts/template.cjs."
     },
     {
       "sourcePath": "skills/pptx/scripts/clean.py",
@@ -1472,7 +1472,7 @@
     },
     {
       "path": "scripts/template.cjs",
-      "sha256": "2ee75ab60a8ff351a1a17ff809d3ce7ec88632e25b5d002a849a1c088577e9e7",
+      "sha256": "2270ddfb7a59eff5c6fc061a6e7bc20931d56aa4b6a9f345a6333333613dacbd",
       "description": "Application-authored start from the bundled Word/PPT template: templateBasis and applyTemplate, shared by the docx and pptx skills."
     }
   ]

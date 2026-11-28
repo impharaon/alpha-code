@@ -37,5 +37,11 @@
     "version": "2",
     "generatorSha256": "643fe2ea5b24a879f33045025e504270f8044698f11e1ec3170905d836b1ec26",
     "sha256": "3fe0b8e1d5042b17ca1147b746346b8b198c52c95d3dd62c6a8ede8a31fae128"
+  },
+  "presentationTemplate": {
+    "source": "Actual build-document-assets.ts output after scaling the python-pptx master and layout placeholders to the 16:9 slide width",
+    "version": "2",
+    "generatorSha256": "c7f47f15768126d56d53f15518aa83762df4eb3c3d0786ff9f4f47fcd771449d",
+    "sha256": "687f4a1d1e4bad92636efaaa3ad7774baaf9cbbd6fab342bb6af824d8e083a92"
   }
 }

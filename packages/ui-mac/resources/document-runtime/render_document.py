@@ -48,7 +48,7 @@ def custom_properties(archive):
 
 
 def relationships(archive, part):
-    """Id -> (part name or external target, external) for the relationships of one package part."""
+    """Id -> (part name or external target, external, relationship type) for one package part."""
     folder, name = part.rpartition('/')[0], part.rpartition('/')[2]
     rels = (folder + '/' if folder else '') + '_rels/' + name + '.rels'
     if rels not in archive.namelist():

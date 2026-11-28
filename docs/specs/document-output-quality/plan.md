@@ -1180,7 +1180,7 @@ AC 结论：
 ## r6 模板来源：新 Word/PPT 从随包模板出发，回执来源由样式身份核对
 
 - 依据：[spec v1](spec.md) @ `31cd182e09` BR-10、AC-12；[design](design.md) @ `c3be15c332` §4.1（改动的一句）、§4.2「r6 增量」（F-24..F-31、决定一至三、R15a–R15f 接缝表、证明 1–3）、§4.4 的 `RenderRequest.templatePath` 与 `RenderTemplateSource`、§10 r6 的 R1-1..R1-4、R2-1；Issue #1761。不在本节：§4.2 r6 证明 4（默认模型付费实测，归切片八测量 lane）、AC-04/05/06 的机制。
-- 核对：待填（首个实施提交按本轮 brief 的 `Phase:` 行填写）。
+- 核对：`2e91d0996f` · 本轮 brief（2026-11-28）的 Phase 为「PLAN, then IMPLEMENT in the same round」：本节单独提交后同轮实施；调度方未另行审查本节，Claude Opus 5.5 按冻结的 §4.2 r6 自核调用链，未见设计待决。
 
 ### 改动
 

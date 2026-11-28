@@ -84,7 +84,8 @@ async function applyTheme(deckPath, theme, nodeModules, outPath = deckPath) {
 	fs.renameSync(temporary, outPath);
 }
 
-module.exports = { applyTheme };
+// ../../scripts/template.cjs shares the JSZip resolution.
+module.exports = { applyTheme, loadJSZip };
 
 if (require.main === module) {
 	const [deck, themeFile, nodeModules, out] = process.argv.slice(2);

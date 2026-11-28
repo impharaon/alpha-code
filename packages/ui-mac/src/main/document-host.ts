@@ -45,10 +45,14 @@ async function sessionUserMessages(connection: EngineConnection, caller: Documen
   }
 }
 
-/** The path appears as a whole path: not the tail of a longer path, nor followed by more of one. */
+/**
+ * The path appears as a whole path: not the tail of a longer path, nor followed by more of one. File names may be in any
+ * script, so letters, marks and digits of every script continue a path (「新模板.pptx」 does not name 模板.pptx).
+ */
 function namesPath(text: string, path: string) {
   for (let at = text.indexOf(path); at >= 0; at = text.indexOf(path, at + 1))
-    if (!/[\w.\-/\\]/.test(text[at - 1] ?? "") && !/^(?:[\w\-/\\]|\.\w)/.test(text.slice(at + path.length))) return true
+    if (!/[\p{L}\p{M}\p{N}_.\-/\\]$/u.test(text.slice(0, at)) && !/^(?:[\p{L}\p{M}\p{N}_\-/\\]|\.[\p{L}\p{M}\p{N}])/u.test(text.slice(at + path.length)))
+      return true
   return false
 }
 

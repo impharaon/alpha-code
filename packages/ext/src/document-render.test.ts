@@ -243,6 +243,10 @@ describe("template source of a new Word/PPT file", () => {
   const skills = join(import.meta.dir, "../../ui-mac/resources/factory-skills/office-docs")
   const load = async () => (await import("../../ui-mac/resources/factory-skills/office-docs/scripts/template.cjs")) as {
     templateBasis: (kind: string, environment: { templates: string; nodeModules: string }) => Promise<any>
+    applyTemplate: (deck: string, basis: unknown, environment: { templates: string; nodeModules: string }) => Promise<void>
+  }
+  const applyTheme = async () => (await import("../../ui-mac/resources/factory-skills/office-docs/pptx/scripts/apply_theme.cjs")) as {
+    applyTheme: (deck: string, theme: unknown, nodeModules: string) => Promise<void>
   }
   function office() {
     const f = fixture()
@@ -302,6 +306,69 @@ exit 0
     expect(theme.colors.accent1).toBe("4F81BD")
     return path
   }
+
+  type Deck = "applyTemplate" | "no applyTemplate" | "theme only" | "applyTheme after"
+  /** One generation script: the basis layouts and placeholders, a chart placed by coordinates, then the variant's last step. */
+  async function deck(o: ReturnType<typeof office>, variant: Deck, path = join(o.root, "deck.pptx")) {
+    const PptxGenJS = require(join(modules, "pptxgenjs"))
+    const template = await load()
+    const basis = await template.templateBasis("pptx", o.environmentOf)
+    const pres = new PptxGenJS()
+    pres.defineLayout(basis.layout)
+    pres.layout = basis.layout.name
+    for (const master of basis.slideMasters) pres.defineSlideMaster(master)
+    const cover = pres.addSlide({ masterName: "Title Slide" })
+    cover.addText("季度汇报", { placeholder: "title" })
+    cover.addText("销售与渠道", { placeholder: "body" })
+    const content = pres.addSlide({ masterName: "Title and Content" })
+    content.addText("销售额", { placeholder: "title" })
+    content.addChart(pres.charts.BAR, [{ name: "销售额", labels: ["一季度", "二季度"], values: [12, 18] }], { x: 1, y: 1.8, w: 6, h: 4, chartColors: [basis.theme.colors.accent1] })
+    content.slideNumber = { x: 12, y: 7 }
+    await pres.writeFile({ fileName: path })
+    if (variant === "applyTemplate" || variant === "applyTheme after") await template.applyTemplate(path, basis, o.environmentOf)
+    if (variant === "applyTheme after")
+      await (await applyTheme()).applyTheme(path, { name: "Northwind", colors: { ...basis.theme.colors, accent1: "C00000" } }, modules)
+    if (variant === "theme only") {
+      // The r6 first draft: only the template's theme part replaces PptxGenJS's.
+      const JSZip = require(require.resolve("jszip", { paths: [require.resolve(join(modules, "pptxgenjs"))] }))
+      const zip = await JSZip.loadAsync(readFileSync(path))
+      const source = await JSZip.loadAsync(readFileSync(basis.template.path))
+      zip.file("ppt/theme/theme1.xml", await source.file("ppt/theme/theme1.xml").async("uint8array"))
+      writeFileSync(path, await zip.generateAsync({ type: "nodebuffer" }))
+    }
+    return path
+  }
+
+  test("a deck from the pptx basis and applyTemplate gets the bundled template", async () => {
+    const o = office()
+    const result = await receipt(o, { kind: "pptx", path: await deck(o, "applyTemplate") })
+    expect(result.template, JSON.stringify(result.diagnostics)).toEqual({ ...o.bundled("pptx"), id: "bundled:chinese-presentation", version: "2" })
+  })
+  test.each([
+    ["no applyTemplate", "slide master"],
+    ["theme only", "slide master"],
+    ["applyTheme after", "slide master"],
+  ] as const)("a deck with %s is not from the bundled template", async (variant, first) => {
+    const o = office()
+    const result = await receipt(o, { kind: "pptx", path: await deck(o, variant) })
+    expect(result.template).toBeNull()
+    expect(result.diagnostics.find((line) => line.includes("chinese-presentation.pptx") && line.includes("not matched")), JSON.stringify(result.diagnostics)).toContain(first)
+  })
+  test("applyTemplate refuses a slide on a layout that is not the template's, leaving the deck unchanged", async () => {
+    const o = office()
+    const PptxGenJS = require(join(modules, "pptxgenjs"))
+    const template = await load()
+    const basis = await template.templateBasis("pptx", o.environmentOf)
+    const pres = new PptxGenJS()
+    for (const master of basis.slideMasters) pres.defineSlideMaster(master)
+    pres.defineSlideMaster({ title: "My Cover", objects: [{ placeholder: { options: { name: "title", type: "title", x: 1, y: 1, w: 8, h: 1 } } }] })
+    pres.addSlide({ masterName: "My Cover" }).addText("自定版式", { placeholder: "title" })
+    const path = join(o.root, "own-layout.pptx")
+    await pres.writeFile({ fileName: path })
+    const before = readFileSync(path)
+    await expect(template.applyTemplate(path, basis, o.environmentOf)).rejects.toThrow('"My Cover", which is not a template layout')
+    expect(readFileSync(path).equals(before)).toBe(true)
+  })
 
   test("a report from the docx basis gets the bundled template, with the template's own id and version", async () => {
     const o = office()

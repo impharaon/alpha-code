@@ -292,7 +292,7 @@ exit 0
     return result.receipt
   }
 
-  type Word = "basis" | "property only" | "no theme" | "margin" | "numbered style"
+  type Word = "basis" | "property only" | "no theme" | "margin" | "numbered style" | "no section"
   async function word(o: ReturnType<typeof office>, variant: Word) {
     const docx = require(join(modules, "docx"))
     const basis = await (await load()).templateBasis("docx", o.environmentOf)
@@ -306,6 +306,12 @@ exit 0
     ]
     const path = join(o.root, "report.docx")
     writeFileSync(path, await docx.Packer.toBuffer(new docx.Document({ ...document, sections: [{ properties: { page }, children }] })))
+    if (variant === "no section") {
+      // A report whose body carries no section properties, so none of the template's page settings.
+      const zip = await jszip().loadAsync(readFileSync(path))
+      zip.file("word/document.xml", (await zip.file("word/document.xml").async("string")).replace(/<w:sectPr\b[\s\S]*?<\/w:sectPr>/g, ""))
+      writeFileSync(path, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    }
     expect(theme.colors.accent1).toBe("4F81BD")
     return path
   }
@@ -451,6 +457,7 @@ exit 0
     ["no theme", "theme color"],
     ["margin", "page margins differ"],
     ["numbered style", "numbered template style ListNumber"],
+    ["no section", "no section page settings"],
   ] as const)("a report with %s is not from the bundled template and the diagnostic names the first difference", async (variant, first) => {
     const o = office()
     const result = await receipt(o, { kind: "docx", path: await word(o, variant) })

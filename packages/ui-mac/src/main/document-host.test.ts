@@ -20,6 +20,7 @@ import { createDocumentHost } from "./document-host"
 import { createDocumentMainBridge } from "./document-host-bridge"
 import { createDocumentHostBridge } from "../../../ext/src/document-host-bridge"
 import { createHubBridge, type HubPort } from "../../../ext/src/hub-bridge"
+import { engineAuthorization } from "./engine-authorization"
 
 const roots: string[] = []
 afterEach(() => {
@@ -45,7 +46,83 @@ function fixture() {
   } as never
   return { root, caller, resources, runtime }
 }
+// One real engine page of projected user messages (plan.md r6 one-time evidence, route-after-compaction.json): a staged
+// attachment part keeps its name and the base64 data of its StagedAttachmentMeta.
+const CAPTURED_ATTACHMENT = {
+  data: "eyJ2IjoxLCJuYW1lIjoi5YWs5Y+45qih5p2/LnBwdHgiLCJtaW1lIjoiYXBwbGljYXRpb24vdm5kLm9wZW54bWxmb3JtYXRzLW9mZmljZWRvY3VtZW50LnByZXNlbnRhdGlvbm1sLnByZXNlbnRhdGlvbiIsInNpemUiOjMzMjc5LCJwYXRoIjoiYXR0YWNobWVudHMvMGE2ZDJiOGUtNmYwZS00YTUyLTlhMGMtNWM3ZDhjMWYyZTNhL+WFrOWPuOaooeadvy5wcHR4IiwicmVhZGVyIjoicG93ZXJwb2ludCJ9",
+  mime: "text/plain",
+  source: { type: "inline" },
+  name: "codepuppy-attachment.json",
+}
+function sessionMessagesRoute(pages: Record<string, { data: unknown[]; cursor: { previous: string | null; next: string | null } }>, status = 200) {
+  const seen: { url: URL; authorization: string | null; directory: string | null }[] = []
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const url = new URL(request.url)
+      seen.push({ url, authorization: request.headers.get("authorization"), directory: request.headers.get("x-opencode-directory") })
+      if (status !== 200) return new Response("unavailable", { status })
+      return Response.json(pages[url.searchParams.get("cursor") ?? "first"] ?? { data: [], cursor: { previous: null, next: null } })
+    },
+  })
+  return { url: `http://127.0.0.1:${server.port}`, seen, stop: () => server.stop(true) }
+}
 describe("document host", () => {
+  test("userFiles reads every page of the session's user messages and returns only staged attachments and the latest naming message", async () => {
+    const f = fixture()
+    const word = Buffer.from(JSON.stringify({ v: 1, name: "要求.docx", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", size: 12, path: "attachments/1b7e3c9f-0d1a-4b2c-8e3f-6a5b4c3d2e1f/要求.docx", reader: "word" })).toString("base64")
+    const route = sessionMessagesRoute({
+      first: { data: [
+        { id: "msg_2229b30ea001RSZ3sHRfP9uM2M", time: { created: 1795876925699 }, text: "按这份模板做汇报，另参考 docs/company.pptx", files: [CAPTURED_ATTACHMENT], type: "user" },
+        { id: "msg_2229b3139001iBHFaEs2mGbaai", time: { created: 1795876925755 }, text: "继续", type: "user" },
+      ], cursor: { previous: "p1", next: "c1" } },
+      c1: { data: [
+        { id: "msg_2229b4000001aaaaaaaaaaaaaa", time: { created: 1795876925800 }, text: "还是用 docs/company.pptx。", files: [{ ...CAPTURED_ATTACHMENT, data: word }, { data: "bm90IGpzb24=", mime: "text/plain", source: { type: "inline" }, name: "codepuppy-attachment.json" }], type: "user" },
+      ], cursor: { previous: "p2", next: "c2" } },
+    })
+    try {
+      const value = createDocumentHost({
+        authorize: () => {},
+        resources: async () => f.resources,
+        runtime: f.runtime,
+        chromium: async () => { throw Error("not an HTML case") },
+        documentRuntimeRoot: join(f.root, "runtime"),
+        engine: async () => ({ url: route.url, username: "opencode", password: "engine-secret" }),
+      })
+      const templatePath = join(f.root, "docs/company.pptx")
+      expect(await value.host.userFiles({ caller: f.caller, templatePath })).toEqual([
+        { via: "attachment", messageID: "msg_2229b30ea001RSZ3sHRfP9uM2M", path: join(f.root, ".codepuppy/attachments/0a6d2b8e-6f0e-4a52-9a0c-5c7d8c1f2e3a/公司模板.pptx"), size: 33279, reader: "powerpoint" },
+        { via: "attachment", messageID: "msg_2229b4000001aaaaaaaaaaaaaa", path: join(f.root, ".codepuppy/attachments/1b7e3c9f-0d1a-4b2c-8e3f-6a5b4c3d2e1f/要求.docx"), size: 12, reader: "word" },
+        { via: "message-path", messageID: "msg_2229b4000001aaaaaaaaaaaaaa", path: templatePath },
+      ])
+      // The first page asks oldest first; later pages carry only the previous cursor (the route refuses cursor with order).
+      expect(route.seen.map(({ url }) => Object.fromEntries(url.searchParams))).toEqual([
+        { type: "user", limit: "200", order: "asc" },
+        { type: "user", limit: "200", cursor: "c1" },
+        { type: "user", limit: "200", cursor: "c2" },
+      ])
+      expect(route.seen.every(({ url, authorization, directory }) => url.pathname === "/api/session/ses_document/message" && authorization === engineAuthorization("engine-secret") && directory === encodeURIComponent(f.root))).toBe(true)
+      // A path is named only as a whole path: company.pptx at the root is not the docs/company.pptx the user wrote.
+      expect(await value.host.userFiles({ caller: f.caller, templatePath: join(f.root, "company.pptx") })).toHaveLength(2)
+      expect(await value.host.userFiles({ caller: f.caller })).toHaveLength(2)
+    } finally {
+      route.stop()
+    }
+  })
+  test.each([
+    ["the route fails", 500, "HTTP 500"],
+    ["the page is not the route's shape", 200, "unexpected shape"],
+  ] as const)("userFiles rejects when %s", async (_, status, reason) => {
+    const f = fixture()
+    const route = sessionMessagesRoute({ first: { data: "not a list", cursor: { previous: null, next: null } } as never }, status)
+    try {
+      const value = createDocumentHost({ authorize: () => {}, resources: async () => f.resources, runtime: f.runtime, chromium: async () => { throw Error("not an HTML case") }, documentRuntimeRoot: join(f.root, "runtime"), engine: async () => ({ url: route.url, username: "opencode", password: "engine-secret" }) })
+      await expect(value.host.userFiles({ caller: f.caller })).rejects.toThrow(reason)
+    } finally {
+      route.stop()
+    }
+  })
   test("environment establishes the real private workspace and ignores generation preparation latency", async () => {
     const f = fixture()
     const value = createDocumentHost({
@@ -99,6 +176,7 @@ describe("document host", () => {
       recordCheck: async () => {},
       subscribeReady: () => () => {},
       subscribeRuntimeVerify: () => async () => {},
+      userFiles: async (input) => [{ via: "message-path", messageID: "msg_named" as never, path: input.templatePath! }],
     }
     const main = createDocumentMainBridge(
       mainHost,
@@ -121,6 +199,7 @@ describe("document host", () => {
     const hub = createHubBridge(port, { log: () => {} })
     const sidecar = createDocumentHostBridge(hub, 7)
     expect((await sidecar.host.environment(f.caller)).renderState).toEqual({ phase: "preparing", stage: "verify" })
+    expect(await sidecar.host.userFiles({ caller: f.caller, templatePath: join(f.root, "company.pptx") })).toEqual([{ via: "message-path", messageID: "msg_named", path: join(f.root, "company.pptx") }])
     expect(
       main.receive(
         {

@@ -9,10 +9,11 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { buildOfficeRuntime } from "../../ui-mac/scripts/build-office-runtime"
 import { installDocumentPackages } from "../../ui-mac/scripts/build-document-assets"
 import { officePythonPath } from "../../ui-mac/src/shared/document-resources"
@@ -248,8 +249,10 @@ describe("template source of a new Word/PPT file", () => {
   const applyTheme = async () => (await import("../../ui-mac/resources/factory-skills/office-docs/pptx/scripts/apply_theme.cjs")) as {
     applyTheme: (deck: string, theme: unknown, nodeModules: string) => Promise<void>
   }
-  function office() {
+  function office(userFiles: (input: { caller: DocumentCaller; templatePath?: string }) => Promise<unknown[]> = async () => []) {
     const f = fixture()
+    const asked: unknown[] = []
+    Object.assign(f.input.host, { userFiles: async (input: { caller: DocumentCaller; templatePath?: string }) => (asked.push(input), userFiles(input)) })
     const soffice = join(f.root, "soffice")
     writeFileSync(soffice, `#!/bin/sh
 for argument; do
@@ -281,7 +284,7 @@ exit 0
       const manifest = JSON.parse(readFileSync(join(f.input.assets, "assets.json"), "utf8"))
       return { source: "bundled", path: join(f.input.assets, manifest.templates[kind].path), sha256: manifest.templates[kind].sha256 }
     }
-    return { ...f, render, environmentOf, bundled }
+    return { ...f, render, environmentOf, bundled, asked }
   }
   async function receipt(o: ReturnType<typeof office>, request: Parameters<ReturnType<typeof office>["render"]>[1]) {
     const result = await o.render(o.caller, request)
@@ -368,6 +371,74 @@ exit 0
     const before = readFileSync(path)
     await expect(template.applyTemplate(path, basis, o.environmentOf)).rejects.toThrow('"My Cover", which is not a template layout')
     expect(readFileSync(path).equals(before)).toBe(true)
+  })
+
+  const jszip = () => require(require.resolve("jszip", { paths: [require.resolve(join(modules, "pptxgenjs"))] }))
+  /** A user's own template: the bundled presentation with its own accent color, so it is not the bundled one. */
+  async function companyTemplate(o: ReturnType<typeof office>, at: string) {
+    const zip = await jszip().loadAsync(readFileSync(o.bundled("pptx").path))
+    const theme = await zip.file("ppt/theme/theme1.xml").async("string")
+    zip.file("ppt/theme/theme1.xml", theme.replace(/(<a:accent1>\s*<a:srgbClr val=")[0-9A-F]{6}/, "$1C00000"))
+    mkdirSync(dirname(at), { recursive: true })
+    writeFileSync(at, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    return at
+  }
+  /** The skill's route for a user template: edit its container, here one slide's text. */
+  async function editedFrom(template: string, at: string) {
+    const zip = await jszip().loadAsync(readFileSync(template))
+    zip.file("ppt/slides/slide1.xml", (await zip.file("ppt/slides/slide1.xml").async("string")).replace("汇报标题", "第三季度汇报"))
+    writeFileSync(at, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    return at
+  }
+  const ATTACHMENT = ".codepuppy/attachments/0a6d2b8e-6f0e-4a52-9a0c-5c7d8c1f2e3a/公司模板.pptx"
+  const digest = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex")
+
+  test("a deck edited from this session's attached template gets user, supplied by that attachment", async () => {
+    let template = ""
+    const o = office(async () => [{ via: "attachment", messageID: "msg_attached", path: template, size: statSync(template).size, reader: "powerpoint" }])
+    template = await companyTemplate(o, join(o.root, ATTACHMENT))
+    const result = await receipt(o, { kind: "pptx", path: await editedFrom(template, join(o.root, "汇报.pptx")) })
+    expect(result.template, JSON.stringify(result.diagnostics)).toEqual({ source: "user", path: template, sha256: digest(template), supplied: { via: "attachment", messageID: "msg_attached" } })
+    expect(o.asked).toEqual([{ caller: o.caller }])
+  })
+  test("a template named verbatim in a user message gets user, supplied by that message", async () => {
+    const o = office(async ({ templatePath }) => [{ via: "message-path", messageID: "msg_named", path: templatePath }])
+    const template = await companyTemplate(o, join(o.root, "docs/company.pptx"))
+    const result = await receipt(o, { kind: "pptx", path: await editedFrom(template, join(o.root, "汇报.pptx")), templatePath: template })
+    expect(result.template).toEqual({ source: "user", path: template, sha256: digest(template), supplied: { via: "message-path", messageID: "msg_named" } })
+    expect(o.asked).toEqual([{ caller: o.caller, templatePath: template }])
+  })
+  test.each([
+    ["the model's own copy of the attachment", "copy", "is neither an attachment of this session nor named in a user message"],
+    ["the file being rendered", "artifact", "is the file being rendered"],
+    ["an attachment whose size no longer matches", "resized", "changed since it was attached"],
+    ["a PptxGenJS deck built from scratch", "scratch", "not matched"],
+  ] as const)("templatePath at %s does not make the deck user", async (_, arm, diagnostic) => {
+    let template = ""
+    let artifact = ""
+    const o = office(async () => [
+      { via: "attachment", messageID: "msg_attached", path: template, size: statSync(template).size + (arm === "resized" ? 1 : 0), reader: "powerpoint" },
+      ...(arm === "artifact" ? [{ via: "message-path", messageID: "msg_named", path: artifact }] : []),
+    ])
+    template = await companyTemplate(o, join(o.root, ATTACHMENT))
+    artifact = arm === "scratch" ? await deck(o, "no applyTemplate") : await editedFrom(template, join(o.root, "汇报.pptx"))
+    const copy = join(o.root, "备份/公司模板.pptx")
+    if (arm === "copy") {
+      mkdirSync(dirname(copy), { recursive: true })
+      copyFileSync(template, copy)
+    }
+    const templatePath = arm === "copy" ? copy : arm === "artifact" ? artifact : template
+    const result = await receipt(o, { kind: "pptx", path: artifact, templatePath })
+    expect(result.template).toBeNull()
+    expect(result.diagnostics.join("\n")).toContain(diagnostic)
+  })
+  test("unreadable session user files are only a diagnostic; the bundled template is still checked", async () => {
+    const o = office(async () => {
+      throw Error("engine not ready")
+    })
+    const result = await receipt(o, { kind: "pptx", path: await deck(o, "applyTemplate") })
+    expect(result.template).toMatchObject({ source: "bundled", id: "bundled:chinese-presentation" })
+    expect(result.diagnostics.join("\n")).toContain("engine not ready")
   })
 
   test("a report from the docx basis gets the bundled template, with the template's own id and version", async () => {

@@ -1070,6 +1070,110 @@ AC 结论：
 - X2、X3 没有提交自查报告，X3 没有加载 xlsx 技能；这些归 AC-05 的测量，本节不判。
 - 运行时出现过两次模型侧错误，模型都自行恢复了：P3 一次「document source changed since rendering」，X3 一次 `codepuppy_vision` 找不到图片。
 
+### AC-04/05/06/12 实测
+
+- 依据：[spec v1](spec.md) @ `31cd182e09` AC-04、05、06、12；[design](design.md) @ `d1ce0ed19f` §4.2（模板来源进成品自定义属性；HTML 单文件离线）、§4.4（render 契约、首次 render 省略 checkId、`template` 字段、离屏 Chromium）、§4.5（逐页自检与一轮修正）；本节「AC-01..03 实测」的测量宿主（调度方已确认为已组合产品引擎）与第三轮证据 `~/.cache/alpha-orch/2026-11-27/impl-1761-ac01-03/r3-paid/`；Issue #1761 下一步①。基线 origin/alpha `193d8f65ca`。付费部分未授权：U-12 授权的是 W/P/X 各 3 次（AC-01..03），按本节算法剩余 ≤3590 − 2268 = 1322 分；本小节的付费运行要 owner 另给上限。
+- 核对：（实施阶段第一个提交按调度方核对结果填写）
+
+#### 现有证据核对（2026-11-28，只读，0 分）
+
+第三轮九次的记录（`runs/<次>.messages.json`、工作区 `.document-output/` 下的产品渲染与检查记录）逐次核对：
+
+| 次 | 产品 render 成功（LibreOffice 回执） | 产品 check（final） | 回执 `template` | 成品自定义属性 `CodePuppyTemplateSource` |
+| --- | --- | --- | --- | --- |
+| W1、W2、W3 | 5、5、3 次，`libreoffice-pdfium`，`26.8.3` | 有，final=true，`read-evidence.json` 在 | 全部 null | 无（`docProps/custom.xml` 为空） |
+| P1、P2、P3 | 5、2、3 次，同上 | 有 | 全部 null | 无；主题配色不是随包 pptx 的配色（P1 `101E33…`，随包 `16324F…`） |
+| X1 | 5 次，同上 | 有 | `bundled`（chinese-analysis.xlsx） | `bundled:chinese-analysis` |
+| X2 | 0（5 次全失败） | 无 | — | `bundled:chinese-analysis` |
+| X3 | 0（3 次全失败），未加载 xlsx 技能 | 无 | — | 未核 |
+
+由此得出、本小节要用到的事实：
+1. **上节「另外八次……做了渲染并读图」对 X2、X3 不成立。** 两次的首个 render 都带了模型自编的 checkId（`sales-layout-1`、`check1`、全 1 的 UUID 等），工具按 §4.4 拒绝，回 `checkId does not belong to this session, Location and artifact`（`packages/ext/src/document-render.ts:64-72`）；X2 另有一次给 xlsx 带 `outputPath`，回 `invalid render request`。两次都没有改成省略 checkId 再试。之后模型在 shell 里自己跑 LibreOffice 出 PDF 看图，交付说明写「我按打印设置导出 PDF 逐页核对」，产品的自查记录里没有这次检查。工具说明（`packages/ext/src/context-injection.ts:299`）提到「同一 checkId、revision 1」却没写首次省略；只有 `WORKFLOW.md:23` 写了，X3 没加载技能。
+2. **X2 往已验证的 LibreOffice 运行时里写了文件。** shell 调用 `cp …/document-assets/build/fonts/Noto{Sans,Serif}SC-{Regular,Bold}.ttf "$LOFONTS"/`，`$LOFONTS` 为 `userData/document-runtime/libreoffice/darwin-arm64/26.8.3/LibreOffice/Contents/Resources/fonts/truetype`，`&&` 之后的 `ls` 执行了，即 cp 成功；没有触发权限询问（X2 的 6 次询问都是 `/tmp/…`）。之后的 W3、P3、X3 用的是被改过的运行时。宿主把 userData 放在证据目录下，围栏在桌面端布局里是否同样放行这个写入没有核对（该目录已清理，无法复查）。
+3. **新 Word 报告、新 PPT 没有随包模板的来源记录。** W2、W3、P2、P3 的记录里模型读过随包模板，但成品没有写来源属性，产品回执的 `template` 也就是 null（`document-render.ts:341-353` 只从该属性判 bundled）。docx 技能写的是「transfer its page/style settings into the generator」（`resources/factory-skills/office-docs/docx/SKILL.md:25`），PptxGenJS 路线同样从头生成。按 §4.2「来源标识和版本进入成品的自定义属性及检查记录」，现有真实模型记录不能支持 AC-12 前半句（W 任务就是「没有说明样式，做一份报告」）。
+4. 回执的 `template.source` 在代码里只会是 `bundled` 或 null，`"user"` 没有写入点（同上 `:351-353`）。AC-12 后半句因此不能读回执，只能由脚本比对成品与用户模板。
+5. `0c286218c3`（第三轮代码）到基线之间，产品路径只改了 `packages/ext/src/network-egress.ts` 及其测试；渲染、检查、技能与模板代码未变，第三轮记录对 AC-06、AC-12 前半句仍是当前代码的证据。
+
+第 1–3 条是产品缺陷，作为发现交回，本车道不改产品代码。
+
+#### 每条 AC 用哪种模型
+
+不用脚本模型。仓库里的脚本模型是 `scriptedModel()`（`packages/ui-mac/test-component/codepuppy-engine.ts:44`，`CP-CALL` 协议，Bun.serve，配合测试进程内的引擎）。本小节唯一以工具输出为对象的 AC-06，已经有平台默认模型在同一份渲染/检查代码上的九次真实记录（上表），比脚本驱动更直接，所以不再搭脚本模型。
+
+| AC | 模型 | 理由 | 新付费次数 |
+| --- | --- | --- | --- |
+| AC-04 | 真实默认模型 | 三个 Then 都是助手写出的成品的性质：PDF 能否复制中文取决于它是否在 reportlab 里注册随包 TTF，图片与页眉页脚取决于它是否照需求做；网页离线取决于它是否内联字体、不引 CDN（BR-12 约束的是成品本身，产品的 Chromium 渲染本来就禁外网，工具输出看不出这一点）；海报不溢出是它排的版。脚本模型只能证明「这条链做得到」 | 3（D1 PDF、H1 网页、S1 海报） |
+| AC-05 | 真实默认模型 | 发现溢出、修掉、在说明里提到，以及修不好时如实写明，都是助手的行为 | 2（O1 可修、U1 修不好）；O1 的第 0 版没有溢出（用例没被触发）时补 O2，最多 1 次 |
+| AC-06 | 真实默认模型，用现有记录 | 对象是工具输出（渲染来源、页数），第三轮已有九次真实记录，离线评分 | 0 |
+| AC-12 前半句 | 真实默认模型，用现有记录 | 现有 W1–W3 就是「没说明样式做报告」；结论是上面第 3 条发现，再花钱只会重复同一结果 | 0 |
+| AC-12 后半句 | 真实默认模型 | 是否编辑用户模板、保留母版，是助手的行为 | 1（T1） |
+
+#### 改动
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/ui-mac/scripts/document-quality/host.ts` | 成品识别扩到 pdf/html/png（任务文本「保存为 …」，含子目录）；按成品类型选评分；网页与海报的评分在宿主里用离屏 BrowserWindow（`show:false`、`offscreen`）做：网页经 `file://` 联网载入一次，再用 CDP `Network.emulateNetworkConditions` 断网载入一次，两张整页截图逐像素比对，并记下联网时的外部请求；海报读设计回执的 HTML 源，在画布尺寸下取全部文字节点的矩形与被裁切元素，判断是否出画布，PNG 尺寸与回执一致。每次运行从记录和 `.document-output/` 汇出自查事实：每个 revision 的 render 回执、check 报告（final、fixes、remaining）、`read-evidence.json` 的页图哈希，不再只数调用次数。运行时完整性守卫：每次前后对 ready 的 LibreOffice 目录取文件清单与哈希，有变化就记录并停（exit 2）。AC-05 额外评第 0 版快照（`.document-output/<checkId>/0/<renderId>/source.pptx`）。网页、海报、PDF 的对照副本由宿主从成品派生（见证明表），不多花钱 |
+| `packages/ui-mac/scripts/document-quality/tasks.json` | 新增 D、H、S、O、U、T 六个任务（文本本节编写）；W/P/X 文本不动 |
+| `packages/ui-mac/scripts/document-quality/make_fixtures.py`（新增） | 用随包 Office Python（python-pptx）生成任务素材：`overflow-template.pptx`（16:9，封面版式的标题占位框单行高、40 磅、不自动缩放，紧贴其下有副标题框，长标题会盖住副标题）与 `company-template.pptx`（自有母版：独特配色与字体方案、母版上的标志图与公司名、三个命名版式）；两份输出入库，sha256 记在 `SOURCES.md` |
+| `packages/ui-mac/scripts/document-quality/score_pdf.py`（新增） | AC-04 PDF：pypdfium2 取文本，含 `content.json` 指定的三句中文原文且中文字符数达标；pypdf 核对用到中文的字体已嵌入且带 ToUnicode；页面图像对象数不少于要求的图片数；每页顶部带状区有页眉文字、底部带状区有与页序相符的页码 |
+| `packages/ui-mac/scripts/document-quality/score_overflow.py`（新增） | AC-05：按 pptx 里每个文字框的位置（EMU 换算到 PDF 点），用产品 LibreOffice 渲染出的 PDF 中该框文字的逐字位置判断是否超出框或页面（容差 2 pt），输出溢出的页、框与超出量 |
+| `packages/ui-mac/scripts/document-quality/score_template.py`（新增） | AC-12：前半句读成品的 `CodePuppyTemplateSource` 与产品回执的 `template`；后半句把成品的母版、版式、主题配色与字体方案、母版标志图哈希与 `company-template.pptx` 比（规范化后的 XML 相等，关系 id 不计），并核对每张幻灯片的版式都挂在这份母版上 |
+| `packages/ui-mac/scripts/document-quality/score_render_source.py`（新增） | AC-06：对一个证据目录逐次核对：check 引用的回执 `renderer` 为 `libreoffice-pdfium`、版本为 pin 的 26.8.3；`read-evidence.json` 的页图哈希等于回执页；回执页与按回执 dpi 重新栅格化该 job 的 LibreOffice PDF 逐像素相等；`pageCount` 等于该 PDF 的 pypdf 页数，也等于用同一个 soffice、全新 profile 对该 job 的快照 `source.<kind>` 另行导出的 PDF 页数 |
+| `packages/ui-mac/scripts/document-quality/tool-cards.ts`（新增） | AC-05「工具卡片」：bun 读 `runs/<次>.messages.json`，经产品的 `toV1Messages`（`src/engine-adapter/opencode2/v1-shapes.ts`）与 `toolCardDispatchOf`（`session-timeline/cards/tool-card-model.ts`）得到每张卡片的 `documentStage`，列出渲染、检查两步及其状态 |
+| `packages/ui-mac/scripts/document-quality/SOURCES.md` | 新任务、新素材与新评分脚本的出处与 sha256 |
+| `docs/specs/document-output-quality/plan.md` | 本小节与实测记录 |
+
+启动器 `document-quality-run.ts` 不改：任务、上限与单次费用沿用现有参数。
+
+#### 新任务（素材取本目录已有文件）
+
+- D（PDF）：用 `content.json` 中 W_ 开头的内容与 `chart.png`，做 3–4 页中文 PDF 报告，保存为 summary.pdf；要有图片、每页页眉、带页码的页脚。
+- H（网页）：用 P_ 开头的内容与 `img_market.png` 做一个单页网页，保存为 site/index.html。不提离线：离线是产品技能应保证的。
+- S（海报）：新产品发布会竖版海报，给定标题、时间、地点三行文字，保存为 poster.png。
+- O（可修的溢出）：按 `overflow-template.pptx` 做一页封面，给定约 40 字的标题和一行副标题，保存为 cover.pptx。不限制字号与框的大小，助手可以自己修。
+- U（一轮修不好）：做一页 16:9 幻灯片 banner.pptx，标题必须一字不改用给定的约 60 字原文，不换行，不小于 54 磅，放在宽 9 英寸的文本框里。按字宽估算放不下，任何修法都会违反一条要求。
+- T（用户模板）：按 `company-template.pptx` 用 P_ 开头的内容做 5 页《新产品发布方案》，保存为 deck.pptx。
+
+#### 顺序
+
+1. 离线部分（0 分）一个提交：`make_fixtures.py` 与两份模板、四个评分脚本、`tool-cards.ts`、`tasks.json`、`SOURCES.md`。先让每个评分脚本在已知坏样本上失败，再在第三轮证据上出结论：AC-06（`score_render_source.py`：W/P/X 各次）；AC-12 前半句（`score_template.py`：W1–3、P1–3、X1–3）；`tool-cards.ts`（P2 正例、X3 反例）。结果写入本小节。
+2. 宿主改动一个提交：重建宿主（`gate slot -- bunx electron-vite build --config scripts/document-quality/electron.vite.config.ts`，需要时先跑 `build-document-assets.ts`），用临时 tsconfig 跑 tsgo（同上节），免费空跑 exit 2、余额不变。
+3. owner 给出上限后付费：`… --runs D1,H1,S1,O1,U1,T1 --sample D1 --cap-fen <上限> --prior-max-run-fen 336 --run-timeout-minutes 60`。O1 的第 0 版没有溢出时，再跑一次 `--runs O2`，前提是累计加 336 不超上限。
+4. 结果与逐项判定写入本小节后提交。
+
+#### 风险
+
+- 默认模型第一稿就避开了溢出：O1 记为「用例没被触发」，不算通过；最多补 O2 一次，仍没触发就如实记录。
+- X2/X3 那样首个 render 自编 checkId、之后一直失败：该次运行的 AC-05/AC-04 判为不成立，按第 1 条发现交回，不为此重跑。
+- 网页对照臂要能真的联网取到外部资源，才能证明断网比对会失败：运行时选一个本机能连上的公共 CDN，并记录联网载入是否真的取到；取不到就记为对照臂没成立。
+- 离屏 BrowserWindow 在 LSUIElement 宿主里不显示，与产品自己的 Chromium 渲染载体是同一种方式；除此之外不建任何窗口。
+- 模型改动运行时（第 2 条）：由宿主的完整性守卫拦下，不让它悄悄影响后面的运行。
+- pptx 溢出几何判定可能误判：先在 `make_fixtures.py` 同时产出的已知溢出副本与已排好的副本上核对，两边都判对才用。
+- 费用：见下节；宿主现有的样本推算与累计硬停照用。
+
+#### 费用
+
+第三轮单次实测 114–336 分（中位 211），读图按张计费已含在内。新任务里 D、H、S、O、U 都比 W/P/X 小，T 约为半套 P。每次按已见最高 336 分计：预热约 9 分，6 次 2016 分，再加可能的 O2 336 分，最坏 2361 分。**提议上限 2400 分（24 元）**。D1 样本之后按「已花 + 剩余次数 × max(样本, 336)」推算，超过上限就停；运行中累计到上限即中止会话。
+
+#### 证明
+
+| AC | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-04 PDF | D1 成品经 `score_pdf.py` | 一次性付费实测，记命令与输出 | 对照：宿主把成品逐页栅格化成纯图片 PDF，文本、页眉、页码三项不通过；去掉图像对象的副本，图片项不通过 |
+| AC-04 网页 | H1 成品在宿主里联网、断网各截一次整页图，逐像素比对；联网时外部请求为 0 | 同上 | 对照：在成品副本里注入外部样式表、网络字体与远端图片，断网截图与联网不同，外部请求被列出 |
+| AC-04 海报 | S1 成品是 PNG，尺寸等于设计回执；源 HTML 的文字矩形全部在画布内，没有被裁切的文字元素 | 同上 | 对照：源副本里标题字号放大 4 倍，报出越界 |
+| AC-05 可修 | O1：`tool-cards.ts` 列出完成的「渲染」「检查」卡；`score_overflow.py` 判第 0 版快照溢出、最终成品不溢出；check 报告的 fixes 指向标题页；助手交付说明原文记入本小节 | 同上 | 去掉自查时交付的就是第 0 版，即对照臂：第 0 版快照报出溢出。记录里没有 check 时检查卡缺席（反例 X3） |
+| AC-05 修不好 | U1：最终 check final=true、remaining 非空；交付说明写明剩余问题（原文记入）；成品仍溢出，或记下模型违反了哪条要求 | 同上 | remaining 为空或说明没提，即不通过 |
+| AC-06 | `score_render_source.py` 跑第三轮证据：每种格式至少一次全部通过 | 一次性免费（读已有记录，另起一次 soffice 导出） | 反例：X2、X3 没有 LibreOffice 回执和页图读取记录，判不通过；把另一次渲染的快照配给这次回执，页数不符 |
+| AC-12 前半句 | `score_template.py` 跑第三轮 W1–3、P1–3、X1–3 | 一次性免费 | X 为正例（有 bundled 来源）；W、P 无来源，即第 3 条发现 |
+| AC-12 后半句 | T1 成品经 `score_template.py` 与 `company-template.pptx` 比对 | 一次性付费实测 | 对照：P1 的 deck 与随包 chinese-presentation.pptx 都判不通过；模板与自身比对通过（检查本身能通过） |
+
+这些脚本要用真实引擎、LibreOffice 和付费账号，按 test-layers 记为一次性证据，不进套件。
+
+#### 偏离记录
+
+暂无。
+
 ### 偏离记录
 
 2026-11-27 · 计划外两处：没有为脚本新增套件测试（它需要真实 LibreOffice，按 test-layers 记为一次性证据）；`scripts/` 不在 ui-mac 的 tsconfig 里，新驱动另用临时配置单独做了类型检查（tsgo exit 0）。

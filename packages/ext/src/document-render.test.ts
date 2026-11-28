@@ -447,6 +447,27 @@ exit 0
     expect(result.diagnostics.join("\n")).toContain("engine not ready")
   })
 
+  test("a user template that cannot be read is skipped with a diagnostic; the bundled template is still checked", async () => {
+    let template = ""
+    const o = office(async () => [{ via: "attachment", messageID: "msg_attached", path: template, size: statSync(template).size, reader: "powerpoint" }])
+    template = await companyTemplate(o, join(o.root, ATTACHMENT))
+    const path = await deck(o, "applyTemplate")
+    // The file passed the workspace checks and then became unreadable (permission change, removal, I/O error).
+    const fs = await import("node:fs/promises")
+    const read = fs.readFile
+    const unreadable = spyOn(fs, "readFile").mockImplementation(((file: unknown, ...rest: unknown[]) => {
+      if (file === template) return Promise.reject(Object.assign(Error(`EACCES: permission denied, open '${template}'`), { code: "EACCES" }))
+      return (read as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
+    }) as never)
+    try {
+      const result = await receipt(o, { kind: "pptx", path })
+      expect(result.template).toMatchObject({ source: "bundled", id: "bundled:chinese-presentation" })
+      expect(result.diagnostics.join("\n")).toContain("could not be read")
+    } finally {
+      unreadable.mockRestore()
+    }
+  })
+
   test("a report from the docx basis gets the bundled template, with the template's own id and version", async () => {
     const o = office()
     const template = await receipt(o, { kind: "docx", path: await word(o, "basis") })

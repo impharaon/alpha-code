@@ -93,10 +93,17 @@ async function userTemplates(
       diagnostics.push(`attachment ${file.path} changed since it was attached (${resolved.file.size} bytes, recorded ${file.size}), so it is not a user template`)
       continue
     }
+    let bytes: Buffer
+    try {
+      bytes = await readFile(resolved.file.abs)
+    } catch (error) {
+      diagnostics.push(`user template ${file.path} could not be read, so it was not checked: ${error instanceof Error ? error.message : String(error)}`)
+      continue
+    }
     candidates.push({
       source: "user",
       path: resolved.file.abs,
-      sha256: createHash("sha256").update(await readFile(resolved.file.abs)).digest("hex"),
+      sha256: createHash("sha256").update(bytes).digest("hex"),
       supplied: { via: file.via, messageID: file.messageID },
     })
   }

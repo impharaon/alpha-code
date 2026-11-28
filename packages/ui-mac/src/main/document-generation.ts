@@ -11,6 +11,7 @@ import { createDocumentHost } from "./document-host"
 import { createDocumentMainBridge } from "./document-host-bridge"
 import { documentResources } from "./document-resources"
 import { createDocumentRuntime } from "./document-runtime"
+import type { EngineConnection } from "./engine-authorization"
 
 /**
  * #1761's production composition for one sidecar generation: runtime → host → main bridge on the existing sidecar lane. Its
@@ -32,6 +33,8 @@ export function openDocumentGeneration(input: {
   ensureFile: (id: PinnedFileId, signal: AbortSignal, progress: (received: number, total: number) => void) => Promise<PinnedFileDelivery>
   /** This generation's write authority (server `generationWrites`); no second allowlist. */
   writable: (directory: string) => boolean
+  /** This generation's engine connection: the user files a render may follow are read from its session message route. */
+  engine: () => Promise<EngineConnection>
   launches: Pick<ReturnType<typeof createConnectorLaunchState>, "changed" | "bindDocumentRuntime">
   chromium?: typeof documentChromium
   extract?: Parameters<typeof createDocumentRuntime>[0]["extract"]
@@ -73,6 +76,7 @@ export function openDocumentGeneration(input: {
     chromium: input.chromium ?? documentChromium,
     runtime,
     documentRuntimeRoot: input.documents.documentRuntimeRoot,
+    engine: input.engine,
   })
   // The Location that first asks for the document environment is where its preparation row appears.
   const host: DocumentHost = {

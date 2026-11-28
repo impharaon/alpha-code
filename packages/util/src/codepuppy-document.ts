@@ -111,6 +111,16 @@ export function matchesDocumentPythonEnvironment(environment: unknown, expected?
   const actual = documentRecord(environment) ? environment[DOCUMENT_PYTHON_HOST] : undefined
   return expected ? actual === expected.CODEPUPPY_DOCUMENT_HOST : actual === undefined
 }
+/** R15f (design §4.2 r6): a file the host recorded as supplied or named by the user in the caller's session. */
+export type DocumentUserFile =
+  | { via: "attachment"; messageID: import("../../schema/src/session-message.js").SessionMessage.ID
+      path: string; size: number; reader: "word" | "excel" | "powerpoint" | "pdf" }
+  | { via: "message-path"; messageID: import("../../schema/src/session-message.js").SessionMessage.ID; path: string }
+export function isDocumentUserFile(value: unknown): value is DocumentUserFile {
+  if (!documentRecord(value) || typeof value.messageID !== "string" || !value.messageID.startsWith("msg_") || !absolute(value.path)) return false
+  if (value.via === "message-path") return true
+  return value.via === "attachment" && count(value.size) && ["word", "excel", "powerpoint", "pdf"].includes(String(value.reader))
+}
 export type DocumentHost = {
   pythonEnvironment(location: Location.Ref): Promise<DocumentPythonEnvironment>
   environment(caller: DocumentCaller): Promise<DocumentEnvironment>
@@ -119,6 +129,7 @@ export type DocumentHost = {
   recordCheck(input: { caller: DocumentCaller; checkId: string; report: DocumentCheckReport }): Promise<void>
   subscribeReady(location: Location.Ref, listener: (check: DeferredDocumentCheck) => Promise<DocumentCheckAdmission>): () => void
   subscribeRuntimeVerify(location: Location.Ref, run: (task: DocumentRuntimeVerifyTask, signal: AbortSignal) => Promise<DocumentRuntimeVerifyReceipt>): () => Promise<void>
+  userFiles(input: { caller: DocumentCaller; templatePath?: string }): Promise<DocumentUserFile[]>
 }
 const hostKey = Symbol.for("codepuppy.document.host")
 export function publishDocumentHost(host: DocumentHost) {
@@ -176,6 +187,7 @@ export type DocumentHostRequest =
   | { operation: "recordCheck"; input: Parameters<DocumentHost["recordCheck"]>[0] }
   | { operation: "verify-register" | "verify-unregister"; location: Location.Ref; registrationId: string }
   | { operation: "ready-register" | "ready-unregister"; location: Location.Ref }
+  | { operation: "user-files"; input: Parameters<DocumentHost["userFiles"]>[0] }
 export type DocumentHostRequestMessage = { type: "codepuppy.document.host.request"; id: number; sidecarGeneration: number; request: DocumentHostRequest }
 export type DocumentHostReplyMessage = { type: "codepuppy.document.host.reply"; id: number; sidecarGeneration: number } & ({ ok: true; value: unknown } | { ok: false; detail: string })
 
@@ -192,6 +204,7 @@ export function parseDocumentHostRequest(value: unknown): DocumentHostRequestMes
     : request.operation === "chromiumRender" ? documentRecord(request.input) && isDocumentCaller(request.input.caller) && text(request.input.checkId) && (request.input.revision === 0 || request.input.revision === 1) && isRenderRequest(request.input.request) && documentDigest(request.input.sourceSha256)
     : request.operation === "defer" ? isDeferredDocumentCheck(request.input)
     : request.operation === "recordCheck" ? documentRecord(request.input) && isDocumentCaller(request.input.caller) && text(request.input.checkId) && isDocumentCheckReport(request.input.report)
+    : request.operation === "user-files" ? documentRecord(request.input) && isDocumentCaller(request.input.caller) && (request.input.templatePath === undefined || absolute(request.input.templatePath))
     : ["python-environment", "verify-register", "verify-unregister", "ready-register", "ready-unregister"].includes(String(request.operation)) && (!["verify-register", "verify-unregister"].includes(String(request.operation)) || text(request.registrationId)) && documentRecord(request.location) && absolute(request.location.directory) && (request.location.workspaceID === undefined || text(request.location.workspaceID))
   return valid ? value as unknown as DocumentHostRequestMessage : undefined
 }

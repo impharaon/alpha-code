@@ -1,16 +1,81 @@
 import { mkdir, realpath, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { isAbsolute, join, relative, sep } from "node:path"
 import {
   DOCUMENT_WORK_DIR,
+  documentRecord,
   type DocumentHost,
   type DocumentCaller,
   type DocumentEnvironment,
+  type DocumentUserFile,
 } from "../../../util/src/codepuppy-document"
+import { STAGED_ATTACHMENT_PART_NAME } from "../../../ext/src/staged-attachment-part"
+import { ATTACHMENT_METADATA_KEY, attachmentAbsolutePath, stagedAttachmentOf } from "../shared/attachment-path"
+import { engineAuthorization, type EngineConnection } from "./engine-authorization"
 import type { createDocumentRuntime } from "./document-runtime"
 import { createDocumentChecks } from "./document-checks"
 import { readDocumentCheck } from "../shared/document-check-records"
 import { resolveDocumentArtifact } from "../shared/workspace-file"
 import type { documentChromium } from "./document-chromium"
+
+/**
+ * Every user message of the caller's session, oldest first, through the projected message route (design §4.2 r6 R2-1): the
+ * compacted part keeps its attachment parts there, unlike session.context. The route refuses a cursor together with order.
+ */
+async function sessionUserMessages(connection: EngineConnection, caller: DocumentCaller) {
+  const messages: unknown[] = []
+  for (let cursor: string | undefined; ; ) {
+    const url = new URL(`/api/session/${encodeURIComponent(caller.sessionID)}/message`, connection.url)
+    url.searchParams.set("type", "user")
+    url.searchParams.set("limit", "200")
+    if (cursor) url.searchParams.set("cursor", cursor)
+    else url.searchParams.set("order", "asc")
+    const response = await fetch(url, {
+      headers: {
+        ...(connection.password ? { authorization: engineAuthorization(connection.password) } : {}),
+        "x-opencode-directory": encodeURIComponent(caller.location.directory),
+      },
+    })
+    if (!response.ok) throw Error(`session messages returned HTTP ${response.status}`)
+    const body: unknown = await response.json()
+    if (!documentRecord(body) || !Array.isArray(body.data) || !documentRecord(body.cursor))
+      throw Error("session messages have an unexpected shape")
+    messages.push(...body.data)
+    if (typeof body.cursor.next !== "string" || !body.cursor.next || body.data.length === 0) return messages
+    cursor = body.cursor.next
+  }
+}
+
+/** The path appears as a whole path: not the tail of a longer path, nor followed by more of one. */
+function namesPath(text: string, path: string) {
+  for (let at = text.indexOf(path); at >= 0; at = text.indexOf(path, at + 1))
+    if (!/[\w.\-/\\]/.test(text[at - 1] ?? "") && !/^(?:[\w\-/\\]|\.\w)/.test(text.slice(at + path.length))) return true
+  return false
+}
+
+/** The host's record of the files the user supplied (staged attachments) or named (templatePath in a user message's text). */
+function userFilesOf(messages: unknown[], caller: DocumentCaller, templatePath?: string) {
+  const files: DocumentUserFile[] = []
+  let named: DocumentUserFile | undefined
+  const inside = templatePath && relative(caller.location.directory, templatePath)
+  const forms = !templatePath ? [] : inside && !isAbsolute(inside) && !inside.startsWith("..") ? [templatePath, inside.split(sep).join("/")] : [templatePath]
+  for (const message of messages) {
+    if (!documentRecord(message) || message.type !== "user" || typeof message.id !== "string") continue
+    const messageID = message.id as DocumentUserFile["messageID"]
+    for (const file of Array.isArray(message.files) ? message.files : []) {
+      if (!documentRecord(file) || file.name !== STAGED_ATTACHMENT_PART_NAME || typeof file.data !== "string") continue
+      let meta: ReturnType<typeof stagedAttachmentOf>
+      try {
+        meta = stagedAttachmentOf({ [ATTACHMENT_METADATA_KEY]: JSON.parse(Buffer.from(file.data, "base64").toString("utf8")) })
+      } catch {
+        continue
+      }
+      if (meta) files.push({ via: "attachment", messageID, path: attachmentAbsolutePath(caller.location.directory, meta.path), size: meta.size, reader: meta.reader })
+    }
+    if (templatePath && typeof message.text === "string" && forms.some((form) => namesPath(message.text as string, form)))
+      named = { via: "message-path", messageID, path: templatePath }
+  }
+  return named ? [...files, named] : files
+}
 
 /** Composition consumes launcher-resolved resources. It never guesses a Node entry or acquires a second copy. */
 export function createDocumentHost(input: {
@@ -19,6 +84,8 @@ export function createDocumentHost(input: {
   chromium: typeof documentChromium
   runtime: ReturnType<typeof createDocumentRuntime>
   documentRuntimeRoot: string
+  /** This generation's engine connection, for the session message route. */
+  engine: () => Promise<EngineConnection>
 }) {
   const stored = createDocumentChecks({ root: input.documentRuntimeRoot, runtime: input.runtime })
   const running = new Map<Parameters<DocumentHost["chromiumRender"]>[0], AbortController>()
@@ -92,6 +159,10 @@ export function createDocumentHost(input: {
     },
     subscribeReady: stored.subscribeReady,
     subscribeRuntimeVerify: input.runtime.subscribeRuntimeVerify,
+    async userFiles({ caller, templatePath }) {
+      await input.authorize(caller)
+      return userFilesOf(await sessionUserMessages(await input.engine(), caller), caller, templatePath)
+    },
   }
   return {
     host,

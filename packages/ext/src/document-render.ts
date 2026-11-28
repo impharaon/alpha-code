@@ -21,6 +21,8 @@ import {
   type RenderResult,
   type RenderPage,
   type RenderTemplateSource,
+  type DocumentKind,
+  type DocumentUserFile,
 } from "../../util/src/codepuppy-document"
 import {
   resolveWorkspaceFile,
@@ -44,6 +46,61 @@ function templateSource(candidates: TemplateCandidate[], chosen: unknown): Rende
   return typeof chosen.id === "string" && chosen.id && typeof chosen.version === "string" && chosen.version
     ? { source: "bundled", id: chosen.id, version: chosen.version, path: candidate.path, sha256: candidate.sha256 }
     : null
+}
+
+const READER_KIND: Partial<Record<Extract<DocumentUserFile, { via: "attachment" }>["reader"], DocumentKind>> = { word: "docx", powerpoint: "pptx" }
+
+/**
+ * The user template candidates of a Word/PPT render: only files the host recorded for this session (attachments, or a path
+ * named in a user message). `templatePath` selects one of them; without it every attachment of the kind, newest first.
+ */
+async function userTemplates(
+  host: DocumentHost,
+  caller: DocumentCaller,
+  request: RenderRequest,
+  artifact: { dev: number; ino: number },
+  diagnostics: string[],
+): Promise<TemplateCandidate[]> {
+  let files: DocumentUserFile[]
+  try {
+    files = await host.userFiles({ caller, ...(request.templatePath ? { templatePath: request.templatePath } : {}) })
+  } catch (error) {
+    diagnostics.push("this session's user files could not be read, so no user template was checked: " + (error instanceof Error ? error.message : String(error)))
+    return []
+  }
+  const resolve = (path: string) => resolveWorkspaceFile(caller.location.directory, relative(caller.location.directory, path).split(sep).join("/"))
+  const same = (a: ReturnType<typeof resolve>, b: ReturnType<typeof resolve>) => a.ok && b.ok && a.file.dev === b.file.dev && a.file.ino === b.file.ino
+  let chosen = files.filter((file) => file.via === "attachment" && READER_KIND[file.reader] === request.kind).reverse()
+  if (request.templatePath) {
+    const target = resolve(request.templatePath)
+    const attachment = files.find((file) => file.via === "attachment" && same(resolve(file.path), target))
+    chosen = attachment ? [attachment] : files.filter((file) => file.via === "message-path" && file.path === request.templatePath).slice(-1)
+    if (!chosen.length)
+      diagnostics.push(`templatePath ${request.templatePath} is neither an attachment of this session nor named in a user message, so it is not a user template`)
+  }
+  const candidates: TemplateCandidate[] = []
+  for (const file of chosen) {
+    const resolved = resolve(file.path)
+    if (!resolved.ok) {
+      diagnostics.push(`user template ${file.path} was not checked: ${resolved.code}`)
+      continue
+    }
+    if (resolved.file.dev === artifact.dev && resolved.file.ino === artifact.ino) {
+      diagnostics.push(`user template ${file.path} is the file being rendered, so it is not a template`)
+      continue
+    }
+    if (file.via === "attachment" && resolved.file.size !== file.size) {
+      diagnostics.push(`attachment ${file.path} changed since it was attached (${resolved.file.size} bytes, recorded ${file.size}), so it is not a user template`)
+      continue
+    }
+    candidates.push({
+      source: "user",
+      path: resolved.file.abs,
+      sha256: createHash("sha256").update(await readFile(resolved.file.abs)).digest("hex"),
+      supplied: { via: file.via, messageID: file.messageID },
+    })
+  }
+  return candidates
 }
 
 export function createDocumentRenderer(input: {
@@ -266,8 +323,10 @@ export function createDocumentRenderer(input: {
             }),
           )
         if (artifact) artifact = { ...artifact, sourceSha256: renderedDigest, artifactSha256: renderedDigest }
-        // Candidate templates in check order (design §4.2 r6): the bundled template of this kind; the renderer compares each.
-        const candidates: TemplateCandidate[] = []
+        // Candidate templates in check order (design §4.2 r6): this session's host-recorded user files, then the bundled
+        // template of this kind; the renderer compares each.
+        const candidates: TemplateCandidate[] =
+          request.kind === "docx" || request.kind === "pptx" ? await userTemplates(input.host, caller, request, source.file, diagnostics) : []
         if (request.kind !== "pdf") {
           const template = readDocumentAssets(input.assets).templates[request.kind]
           candidates.push({ source: "bundled", path: join(input.assets, template.path), sha256: template.sha256 })

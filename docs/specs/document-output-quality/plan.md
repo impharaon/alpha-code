@@ -1240,6 +1240,32 @@ AC 结论：
 | R15e 与 R1 遗留（渲染） | v2 模板与一份绑定 deck 经产品 render_document.py 加真实 LibreOffice 26.8.3.1 无头渲染，逐页看图，记录页图路径 | 一次性 | — |
 | 技能文字（R15d） | `factory-skills.test.ts` 现有的 lock 守卫（清单与摘要）；不为文字本身写断言 | integration（现有） | lock 没登记 template.cjs 或摘要不符时守卫变红 |
 
+### 实施与一次性证据（2026-11-28，darwin-arm64，Office CPython 3.11.15）
+
+证据目录 `~/.cache/alpha-orch/2026-11-28/impl-1761-template-source/`，没有付费调用、没有开窗口的应用。
+
+| 步 | 红（未改代码上的失败） | 绿 | 命令与结果 |
+| --- | --- | --- | --- |
+| A Word 与回执 | `11d3e30ee2`：五条全红（`red-A2.log`）：正臂回执缺 id/version；伪造属性、不带主题、改页边距、用 ListNumber 四臂在旧的属性判定上都得了 bundled | `5c81d8e3b6`、`e2568d6a9d` | `bun test src/document-render.test.ts -t "template source"` 5 pass；移除臂：删去 `isRenderRequest` 的 templatePath 校验，`codepuppy-document.test.ts` 1 fail |
+| B PPT | `0f767e3dc5`：正臂得 null，三个反臂没有「not matched」诊断（`red-B2.log`） | `4116f42073`、`935f548015` | 同文件 20 pass；移除臂：applyTemplate 不写回幻灯片（不换占位）时，正臂得 null，诊断为 `placeholder type=body idx=101 on ppt/slides/slide1.xml is not on its layout` |
+| C 用户候选 | `88c4aa320c`：render 六臂红、main 读法三条与桥往返红（`red-C1-*.log`） | `a25e11d8b3` | document-render 27 pass，document-host 12 pass |
+| D 技能文字 | — | `470b3242f8` | factory-skills 26 pass（lock 守卫）；上下文库存快照用 `scripts/context-injection-inventory.ts --write` 重写 |
+
+**路由形状**（`engine/route-*.json`，test-component 的真引擎加 scripted model，沙箱 HOME）：暂存附件部件在 `GET /api/session/:id/message?type=user` 的返回里带 `name: "codepuppy-attachment.json"`、`mime: "text/plain"` 和 base64 的 meta `data`，压缩前后一样；最后一页是 `{"data": [], "cursor": {"previous": null, "next": null}}`；cursor 与 order 同给得 400 `InvalidCursorError`；压缩后 `GET /api/session/:id/context` 只剩 compaction 与之后的消息，原来那条带附件的 user 消息不在窗口里。设计 §10 r6 对存储形状的推断成立，不退回。
+
+**证明 3 的一次性部分**（`proof/report.json`，`proof-compaction.log`，宿主源码 `r6-compaction-proof.engine.cases.ts` 不入库）：真引擎里发带暂存附件部件的 user 消息，`POST /api/session/:id/compact` 完成（compactions `["completed"]`，context 窗口只有 compaction 与 idle），生产的 `createDocumentHost(...).host.userFiles` 读路由得到这条附件，生产的 `createDocumentRenderer` 加真实 LibreOffice 渲染编辑后的 deck，回执 `{"source":"user","supplied":{"via":"attachment","messageID":"msg_222a50a8500115FxlwcEdpRN02"}}`，即第一条 user 消息；页图 `proof/edited-deck-1.png`。对照：若读的是 context 窗口，那条附件已不在其中。
+
+**渲染**（`lo/report.json`、`lo/run.log`）：LibreOffice 26.8.3.1 经产品 `createPinnedFileAuthority(...).ensureFile`（via relay）下载、`extractDocumentRuntime` 展开，生产的 `createDocumentRenderer` 与 render_document.py 无头渲染（不经围栏，围栏下的 LibreOffice 见 r5 节）。逐页看过：
+- v2 模板本身：rendered，回执 bundled `bundled:chinese-presentation`/2，`lo/pages/template-v2-pptx-1.png`，标题与副标题居中于 16:9 版面。
+- 按 basis 生成并经 applyTemplate 的 5 页 deck（Title Slide、Section Header、Title and Content 加图表与页码、Two Content、Title Only 加表格）：rendered，回执 bundled，诊断为空；`lo/pages/bound-deck-pptx-1.png` … `-5.png`。各页占位按模板版式排布并铺满 16:9 宽度，标题是模板的 `16324F`，图表用 `accent1`，页码落在模板版式的 sldNum 位置。
+- 按 basis 生成的 Word 报告：rendered，回执 bundled `bundled:chinese-report`/2，`lo/pages/basis-report-docx-1.png`，A4，Title 带模板的下框线，Heading1/2 是模板的蓝色无衬线，正文 Noto Serif SC。
+
+结束前一次的相关集合：ui-mac 15 个文件 263 pass（`tier3-ui-mac.log`，含 codepuppy-sidecar-wiring、document-*、factory-skills、技能卫生与随包普查、产物面板与工具卡）；ext 6 个文件 117 pass（`tier3-ext.log`，含 ext-imports 守卫）；`plugin-host.test.ts` 134 pass；util 2 个文件 31 pass。`tsgo --noEmit`（ext）、`tsgo -b`（ui-mac）、`bun check`（util）均无错。
+
 ### 偏离记录
 
-暂无。
+2026-11-28 · 技能文字比 design 列出的行多改了几行，都是同一条指引里与 basis 冲突的说法：`docx/SKILL.md` 的中文排版一行（原来要求「set … each heading style」）与列表一行（原来没有排除模板的 ListBullet/ListNumber）；`pptx/SKILL.md` 结构化 deck 第 1、2 条（`THEME` 改读 `basis.theme`）。· `470b3242f8`
+
+2026-11-28 · 夹具的 `provenance.json` 本身登记在夹具 `assets.json` 的 files 里，所以它的摘要随新增的 presentationTemplate 记录一起更新。重建资产时 xlsx 模板的字节与夹具不同（`879c5a61…` 对 `e964f562…`，openpyxl 的输出不可逐字复现）；本节没有改 xlsx，夹具里的 xlsx 保持原样。· `4116f42073`
+
+2026-11-28 · 实际用时约 1 小时，远少于预计的 1–2 天。

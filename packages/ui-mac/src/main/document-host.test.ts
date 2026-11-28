@@ -111,6 +111,22 @@ describe("document host", () => {
     }
   })
   test.each([
+    ["按 新模板.pptx 做", "模板.pptx", false],
+    ["按 新模板.pptx 做", "新模板.pptx", true],
+    ["按「模板.pptx」做", "模板.pptx", true],
+    ["参考 docs/模板.pptx，其余照旧", "模板.pptx", false],
+  ] as const)("userFiles: %p names %p only as a whole path: %p", async (text, name, named) => {
+    const f = fixture()
+    const route = sessionMessagesRoute({ first: { data: [{ id: "msg_2229b30ea001RSZ3sHRfP9uM2M", time: { created: 1795876925699 }, text, type: "user" }], cursor: { previous: null, next: null } } })
+    try {
+      const value = createDocumentHost({ authorize: () => {}, resources: async () => f.resources, runtime: f.runtime, chromium: async () => { throw Error("not an HTML case") }, documentRuntimeRoot: join(f.root, "runtime"), engine: async () => ({ url: route.url, username: "opencode", password: "engine-secret" }) })
+      const templatePath = join(f.root, name)
+      expect(await value.host.userFiles({ caller: f.caller, templatePath })).toEqual(named ? [{ via: "message-path", messageID: "msg_2229b30ea001RSZ3sHRfP9uM2M", path: templatePath }] : [])
+    } finally {
+      route.stop()
+    }
+  })
+  test.each([
     ["the route fails", 500, "HTTP 500"],
     ["the page is not the route's shape", 200, "unexpected shape"],
   ] as const)("userFiles rejects when %s", async (_, status, reason) => {

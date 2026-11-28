@@ -33,6 +33,49 @@ class Mismatch(Exception):
     """The first part of a candidate template the finished file does not carry unchanged."""
 
 
+# Uncompressed bytes the template check may read from one package (design §4.2 r6; code review R1-4). Templates and
+# ordinary deliverables are far below it; past it the receipt only cannot attribute the source. Generation is not limited.
+COMPARE_BOUND = 16 * 1024 * 1024
+
+
+class Uncompared(Exception):
+    """A package whose compared parts expand past COMPARE_BOUND."""
+
+
+class Package:
+    """Bounded, cached reads of only the parts the template check compares; nothing else in the ZIP is decompressed."""
+
+    def __init__(self, archive, label):
+        self.archive, self.label, self.left, self.parts, self.digests, self.forms = archive, label, COMPARE_BOUND, {}, {}, {}
+        self.names = set(archive.namelist())
+
+    def namelist(self):
+        return self.names
+
+    def charge(self, size):
+        self.left -= size
+        if self.left < 0:
+            raise Uncompared(self.label + ' expands past ' + str(COMPARE_BOUND // 1048576) + ' MiB in the parts compared')
+
+    def read(self, name):
+        if name not in self.parts:
+            with self.archive.open(name) as stream:
+                data = stream.read(max(self.left, 0) + 1)
+            self.charge(len(data))
+            self.parts[name] = data
+        return self.parts[name]
+
+    def digest(self, name):
+        if name not in self.digests:
+            value = hashlib.sha256()
+            with self.archive.open(name) as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b''):
+                    self.charge(len(chunk))
+                    value.update(chunk)
+            self.digests[name] = value.hexdigest()
+        return self.digests[name]
+
+
 def canonical(element):
     tail, element.tail = element.tail, None
     try:
@@ -156,18 +199,23 @@ def docx_identity(template, artifact):
 
 def relationship_identity(archive, part, drop_layout_list):
     """A master/layout in canonical form, relationship attributes replaced by their targets' identity (design §4.2 r6)."""
+    if (part, drop_layout_list) not in archive.forms:
+        archive.forms[part, drop_layout_list] = relationship_form(archive, part, drop_layout_list)
+    return archive.forms[part, drop_layout_list]
+
+
+def relationship_form(archive, part, drop_layout_list):
     root = ET.fromstring(archive.read(part))
     if drop_layout_list:
         for node in root.findall(P + 'sldLayoutIdLst'):
             root.remove(node)
     rels = relationships(archive, part)
-    names = set(archive.namelist())
     for node in root.iter():
         for key, value in list(node.attrib.items()):
             if not key.startswith('{' + RELATIONSHIPS + '}'):
                 continue
             target, external, _ = rels.get(value, ('', False, ''))
-            node.set(key, 'external:' + target if external else hashlib.sha256(archive.read(target)).hexdigest() if target in names else 'missing:' + value)
+            node.set(key, 'external:' + target if external else archive.digest(target) if target in archive.namelist() else 'missing:' + value)
     return canonical(root)
 
 
@@ -204,35 +252,50 @@ def pptx_identity(template, artifact):
 
 def template_of(root, kind, snapshot, candidates, diagnostics):
     """The first candidate the finished file carries unchanged (§4.2 r6); every failure is only a diagnostic."""
-    with zipfile.ZipFile(snapshot) as artifact:
-        claimed = custom_properties(artifact).get('CodePuppyTemplateSource')
-    chosen = None
-    for index, candidate in enumerate(candidates):
-        label = 'template candidate ' + str(index + 1) + ' (' + candidate['source'] + ', ' + Path(candidate['path']).name + ')'
+    with zipfile.ZipFile(snapshot) as archive:
+        artifact = Package(archive, 'the file being rendered')
         try:
-            copy = root / ('template-' + str(index) + '.' + kind)
-            shutil.copyfile(candidate['path'], copy)
-            if digest(copy) != candidate['sha256']:
-                raise Mismatch('it changed before the check')
-            with zipfile.ZipFile(copy) as template, zipfile.ZipFile(snapshot) as artifact:
-                own = custom_properties(template)
-                if kind == 'xlsx':
-                    # Excel keeps the property judgement (design §4.2 r6 decision two).
-                    if claimed != 'bundled:' + Path(candidate['path']).stem:
-                        raise Mismatch('CodePuppyTemplateSource is not bundled:' + Path(candidate['path']).stem)
-                else:
-                    (docx_identity if kind == 'docx' else pptx_identity)(template, artifact)
-            chosen = {'index': index, **({'id': own.get('CodePuppyTemplateSource'), 'version': own.get('CodePuppyTemplateVersion')} if candidate['source'] == 'bundled' else {})}
-            break
-        except Mismatch as error:
-            diagnostics.append(label + ' not matched: ' + str(error))
+            claimed = custom_properties(artifact).get('CodePuppyTemplateSource')
         except Exception as error:
-            diagnostics.append(label + ' could not be checked: ' + type(error).__name__ + ': ' + str(error))
+            claimed = None
+            diagnostics.append('the file properties could not be read for the template check: ' + type(error).__name__ + ': ' + str(error))
+        chosen = None
+        for index, candidate in enumerate(candidates):
+            chosen = compare_candidate(root, kind, index, candidate, artifact, claimed, diagnostics)
+            if chosen is not None:
+                break
     if kind != 'xlsx' and claimed and (chosen is None or chosen.get('id') != claimed):
         diagnostics.append('the file property CodePuppyTemplateSource says ' + claimed + ', which the style check did not confirm')
     elif chosen is not None and 'id' in chosen and claimed != chosen['id']:
         diagnostics.append('the file matches ' + str(chosen['id']) + ' but its CodePuppyTemplateSource property is ' + (claimed or 'missing'))
     return chosen
+
+
+def compare_candidate(root, kind, index, candidate, artifact, claimed, diagnostics):
+    """One candidate against the finished file, through bounded reads; any failure is a diagnostic and no match."""
+    label = 'template candidate ' + str(index + 1) + ' (' + candidate['source'] + ', ' + Path(candidate['path']).name + ')'
+    try:
+        copy = root / ('template-' + str(index) + '.' + kind)
+        shutil.copyfile(candidate['path'], copy)
+        if digest(copy) != candidate['sha256']:
+            raise Mismatch('it changed before the check')
+        with zipfile.ZipFile(copy) as archive:
+            template = Package(archive, 'the template')
+            own = custom_properties(template)
+            if kind == 'xlsx':
+                # Excel keeps the property judgement (design §4.2 r6 decision two).
+                if claimed != 'bundled:' + Path(candidate['path']).stem:
+                    raise Mismatch('CodePuppyTemplateSource is not bundled:' + Path(candidate['path']).stem)
+            else:
+                (docx_identity if kind == 'docx' else pptx_identity)(template, artifact)
+        return {'index': index, **({'id': own.get('CodePuppyTemplateSource'), 'version': own.get('CodePuppyTemplateVersion')} if candidate['source'] == 'bundled' else {})}
+    except Mismatch as error:
+        diagnostics.append(label + ' not matched: ' + str(error))
+    except Uncompared as error:
+        diagnostics.append(label + ' not compared: ' + str(error))
+    except Exception as error:
+        diagnostics.append(label + ' could not be checked: ' + type(error).__name__ + ': ' + str(error))
+    return None
 
 
 def render(job):

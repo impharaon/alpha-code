@@ -22,21 +22,21 @@ A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 
 ## Creating with docx-js — gotchas
 
-Load docx 9.16.0 from `environment.nodeModules`, using the absolute-path CommonJS pattern in the workflow. For a new report, start from the bundled Chinese template and transfer its page/style settings into the generator. For a user template, edit its existing OOXML container instead of recreating it.
+Load docx 9.16.0 from `environment.nodeModules`, using the absolute-path CommonJS pattern in the workflow. A new report starts from the bundled Chinese template: `const { templateBasis } = require(path.join(environment.skills, "scripts", "template.cjs"))`, `const basis = await templateBasis("docx", environment)`, then `new Document({ ...basis.document, sections: [{ properties: { page: basis.section.page }, children }] })`. `basis.document` is the template's styles (`externalStyles`), theme and source properties; give every section the same `page`. For a user template, edit its existing OOXML container instead of recreating it.
 
 Include the requested contents, headers, footers, page numbers, images, charts, styled tables and lists. Use `TableOfContents`, `Header`, `Footer`, `PageNumber` and `ImageRun`. Produce Word charts from real data as local HTML/SVG, export PNG with `codepuppy_document` kind `design`, and insert the returned image. Do not invent a native chart API in docx-js.
 
-- **Chinese typography:** use Noto Serif SC for body and Noto Sans SC for headings/tables by default; set eastAsia, theme major/minor, and each heading style. Preserve a requested family and the user's template styles. Use full-width Chinese punctuation, suitable line spacing, keep-with-next headings and deliberate table page breaks.
+- **Chinese typography:** the template's styles and theme already use Noto Serif SC for body and Noto Sans SC for headings/tables. When the user did not ask for a style, do not redefine the template's styles, theme or page; when they did, override only the styles they asked about, by the same style id. Preserve a requested family and the user's template styles. Use full-width Chinese punctuation, suitable line spacing, keep-with-next headings and deliberate table page breaks.
 
 - **Page size defaults to A4.** For US Letter set `page: { size: { width: 12240, height: 15840 } }` (DXA; 1440 = 1″).
 - **Landscape:** pass portrait dimensions and `orientation: PageOrientation.LANDSCAPE` — docx-js swaps width/height internally.
 - **Tables need dual widths:** set `columnWidths` on the table AND `width` on every cell, both in `WidthType.DXA` (PERCENTAGE breaks in Google Docs). Column widths must sum to the table width.
 - **Table shading:** use `ShadingType.CLEAR`, never `SOLID` (renders black).
-- **Lists:** never insert `•` literally; use a `numbering` config with `LevelFormat.BULLET`.
+- **Lists:** never insert `•` literally; use a `numbering` config with `LevelFormat.BULLET` (or a numbered format). Do not use the template's ListBullet/ListNumber styles: their numbering is not carried into the generator.
 - **`ImageRun` requires `type:`** (`"png"`, `"jpg"`, …).
 - **`PageBreak` must be inside a `Paragraph`.**
 - **Never use `\n`** — use separate `Paragraph` elements.
-- **Headings:** style every level you use (`title`, `heading1`, `heading2`…) in `styles.default`: `heading1: { run: { font: "Noto Sans SC", size: 32, bold: true }, paragraph: { spacing: { before: 240, after: 120 }, keepNext: true } }`. Every level needs its own font (even with a document default), `before` and `after` (even if 0) and `keepNext`: the built-in styles set none of them.
+- **Headings:** use `HeadingLevel.TITLE`, `HEADING_1`… and the template's heading styles as they are. Only when the user asks for a different heading look, or without the template basis, style a level in `styles.default`: `heading1: { run: { font: "Noto Sans SC", size: 32, bold: true }, paragraph: { spacing: { before: 240, after: 120 }, keepNext: true } }` — each level then needs its own font, `before` and `after` (even if 0) and `keepNext`.
 - **TOC:** headings must use built-in `HeadingLevel.*`; custom heading styles need `outlineLevel` set or they won't appear.
 - **Don't use a table as a horizontal rule** — use a paragraph bottom border instead.
 - **Dot-leader / right-aligned-on-same-line:** use `PositionalTab` (`alignment: PositionalTabAlignment.RIGHT`, `leader: PositionalTabLeader.DOT`) inside a `TextRun`, not literal `.` or space padding.

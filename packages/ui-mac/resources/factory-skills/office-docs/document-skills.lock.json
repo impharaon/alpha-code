@@ -433,7 +433,7 @@
       "sourcePath": "skills/docx/SKILL.md",
       "sourceSha256": "895d5aa6c4cd98e4aed4c995d846f056f3549086e79bcd6617afea6014f82288",
       "path": "docx/SKILL.md",
-      "sha256": "b99d4296ac9da1f92caf44ac32df58a8423b679643ebdf70f8c8ed47e34e61fa",
+      "sha256": "a3130ed39467651878b58bdaa0b009318007d1cc5638d27c441f2e101050d536",
       "changes": "Adapted runtime/workflow, Chinese typography, local delivery, template priority and bounded visual review; retained format/design knowledge."
     },
     {
@@ -820,7 +820,7 @@
       "sourcePath": "skills/pptx/SKILL.md",
       "sourceSha256": "598c981d93f2173b251f86a4bc94e9fb4e4f5ddaa314ba2dd4eca24b7a07808e",
       "path": "pptx/SKILL.md",
-      "sha256": "0bda63d2f25025b78a3ccc26317d7245665d8680d5664261fed5a25084a707f8",
+      "sha256": "75b28140550bac0e08d66c9c22413c0d038642464f4aa72cca5d968560291e3b",
       "changes": "Adapted runtime/workflow, Chinese typography, local delivery, template priority and bounded visual review; retained format/design knowledge."
     },
     {
@@ -1467,7 +1467,7 @@
   "applicationFiles": [
     {
       "path": "WORKFLOW.md",
-      "sha256": "a34f1634a7a5e25c62c5c841368dbce5663ce4269de660f1c80e283590e59736",
+      "sha256": "6869c3965b3bb93b90377b2b4e42e7bcb4655ab10d6912606c5de8c641c3b0ad",
       "description": "Shared application-authored execution guidance for the seven adapted skills."
     },
     {

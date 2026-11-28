@@ -1269,3 +1269,23 @@ AC 结论：
 2026-11-28 · 夹具的 `provenance.json` 本身登记在夹具 `assets.json` 的 files 里，所以它的摘要随新增的 presentationTemplate 记录一起更新。重建资产时 xlsx 模板的字节与夹具不同（`879c5a61…` 对 `e964f562…`，openpyxl 的输出不可逐字复现）；本节没有改 xlsx，夹具里的 xlsx 保持原样。· `4116f42073`
 
 2026-11-28 · 实际用时约 1 小时，远少于预计的 1–2 天。
+
+### 代码审查 R1 修正（2026-11-28）
+
+依据：Codex / gpt-6.1-sol 对 `8e5a93236c` 的 R1，结论 FIX-THEN-MERGE（原文 `~/.cache/alpha-orch/2026-11-27/review/review-1761-r6-code.out`）；编排器采纳全部四项 Major。每项先单独提交回归用例与失败输出，再提交修正。
+
+| 项 | 红（未修代码上的失败） | 修 | 证据 |
+| --- | --- | --- | --- |
+| R1-1 点名边界只认 ASCII 文件名字符，「新模板.pptx」点名了 `/workspace/模板.pptx` | `6c39e20df9`：`document-host.test.ts` 四行表 1 fail（`r1-1-red.log`） | `56fbc9f156`：前后边界改为任何文字的字母、标记、数字与 `_ . - / \`（`u` 标志，前一个字符按码点取），逐字整段规则不变 | 同文件 16 pass |
+| R1-2 成品没有 `sectPr` 时跳过页面核对仍得 bundled | `24f89dfb22`：Word 表加「no section」一臂，回执 bundled，1 fail（`r1-2-red.log`） | `bd19079063`：没有可核对的节页面参数判为 mismatch，诊断 `no section page settings`，渲染照常 | Word 表 6 pass |
+| R1-3 候选读取出错逃出，render 得 failed/raster | `29b3e051ac`：候选通过工作区检查后 `readFile` 得 EACCES（故障注入），1 fail（`r1-3-red.log`）。用权限位造不出这个时序：Bun 的 realpath 本身就会对无读权限的文件报 EACCES，`resolveWorkspaceFile` 已当作 not-found 跳过 | `c0def008f6`：逐候选捕获读取与摘要异常，写诊断后跳过，继续核随包模板 | 回执 bundled，诊断含 `could not be read` |
+| R1-4 用户候选的 ZIP 部件无界解压与解析 | `3b5214fe75`：附件只有几十 KB，属性部件展开为 33 MiB，未修代码上整份解析并判 user，1 fail（`r1-4-red.log`） | `2440b09d8f`：见下 | 同文件 30 pass，最慢用例 0.68 s |
+
+R1-4 取的形状：**有界流式读取，不另起进程**。
+- 候选与成品各包一层 `Package`，只解压被比较的部件（各类 XML 与关系属性指向的目标）。
+- 读取和流式摘要共用每个包 16 MiB 的未压缩预算，已读部件和母版/版式的规范形式都缓存，不重复计费。
+- 超出预算即「not compared」诊断，其它异常即「could not be checked」诊断；回执来源为该候选不中，渲染照常完成。
+- 比较路径上已经没有无界的输入，所以不需要单独的进程隔离：内存约为预算的常数倍，`MemoryError`、`RecursionError` 都是 `Exception`，会被逐候选捕获。
+- 模板和常规成品都远低于这个预算。这不限制用户可用于制作的文件，只影响回执能否认定来源。成品自己的 `document.xml` 原本就在渲染前整份解析（字段诊断），本修正未改。
+
+相关集合：ext `document-render`、`document-tool`、`document-check` 44 pass；ui-mac `document-host`、`document-generation` 18 pass；`tsgo --noEmit`（ext）、`tsgo -b`（ui-mac）无错。范围行仍为 `affected tests: 356 of 772 test files`。

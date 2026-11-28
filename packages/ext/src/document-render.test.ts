@@ -468,6 +468,22 @@ exit 0
     }
   })
 
+  test("a user template whose compared parts expand past the bound is not compared; the render completes", async () => {
+    let template = ""
+    const o = office(async () => [{ via: "attachment", messageID: "msg_attached", path: template, size: statSync(template).size, reader: "powerpoint" }])
+    template = await companyTemplate(o, join(o.root, ATTACHMENT))
+    const path = await editedFrom(template, join(o.root, "汇报.pptx"))
+    // The attached template is a small file whose property part inflates past the comparison's bound (33 MiB of whitespace,
+    // about 33 KB compressed); the deck edited from it is ordinary.
+    const zip = await jszip().loadAsync(readFileSync(template))
+    zip.file("docProps/custom.xml", (await zip.file("docProps/custom.xml").async("string")).replace("<property ", " ".repeat(33 * 1024 * 1024) + "<property "))
+    writeFileSync(template, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    const result = await receipt(o, { kind: "pptx", path })
+    expect(statSync(template).size).toBeLessThan(1024 * 1024)
+    expect(result.template).toBeNull()
+    expect(result.diagnostics.join("\n")).toContain("not compared")
+  })
+
   test("a report from the docx basis gets the bundled template, with the template's own id and version", async () => {
     const o = office()
     const template = await receipt(o, { kind: "docx", path: await word(o, "basis") })

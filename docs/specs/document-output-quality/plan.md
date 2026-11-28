@@ -1176,3 +1176,70 @@ AC 结论：
 | OPTIONAL 许可证构建的旧 `.app` 布局 | — | `6420e887bf`：`scripts/build-document-licenses.ts` 改取 `LibreOffice/Contents/Resources` | 该函数没有调用者，不加测试 |
 
 两次修正后 `tsgo -b` exit 0；gate-files 仅 `process-fence-plan.test.ts` 47→49（CODEPUPPY_TEST_FILES 限定的 `--update`），其余两行条数不变、只加注。相关集合（`gate slot -- bun test` 一次：server、process-fence-compile/wiring/apply/credential-stores/config-fence/zsh-startup/workspaces/engine、workspace-write-probe-fence、project-trust-truth-fence、custom-provider-truth-fence、codepuppy-credential-table、endpoint-route-fence.engine）14 个文件 135 pass / 0 fail（`tier3-r1.log`）。
+
+## r6 模板来源：新 Word/PPT 从随包模板出发，回执来源由样式身份核对
+
+- 依据：[spec v1](spec.md) @ `31cd182e09` BR-10、AC-12；[design](design.md) @ `c3be15c332` §4.1（改动的一句）、§4.2「r6 增量」（F-24..F-31、决定一至三、R15a–R15f 接缝表、证明 1–3）、§4.4 的 `RenderRequest.templatePath` 与 `RenderTemplateSource`、§10 r6 的 R1-1..R1-4、R2-1；Issue #1761。不在本节：§4.2 r6 证明 4（默认模型付费实测，归切片八测量 lane）、AC-04/05/06 的机制。
+- 核对：待填（首个实施提交按本轮 brief 的 `Phase:` 行填写）。
+
+### 改动
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/util/src/codepuppy-document.ts` | R15b：`RenderRequest.templatePath` 进 schema 与 `isRenderRequest`（必须是绝对路径，且只许 docx/pptx）；R15c：`RenderTemplateSource`（bundled 带 id/version，user 带 `supplied {via, messageID}`）与 `isRenderResult` 的校验；R15f：`DocumentUserFile`、`DocumentHost.userFiles`、`DocumentHostRequest` 的 `user-files` 及其解析 |
+| `packages/ui-mac/resources/factory-skills/office-docs/scripts/template.cjs`（新） | R15a：`templateBasis`（docx/pptx/xlsx）与 `applyTemplate`（决定一的六步），只读 `dirname(templates)/assets.json` 与模板 |
+| `…/office-docs/pptx/scripts/apply_theme.cjs` | 导出已有的整包检查修补（`:61-80`）与原子发布（`:82-84`），供 template.cjs 共用；`applyTheme` 行为不变 |
+| `…/office-docs/document-skills.lock.json` | `applicationFiles` 登记 template.cjs；apply_theme.cjs、docx/pptx SKILL.md、WORKFLOW.md 的摘要随改 |
+| `…/office-docs/docx/SKILL.md`、`pptx/SKILL.md`、`WORKFLOW.md` | R15d：`docx/SKILL.md:25,39`、`pptx/SKILL.md:23-25,60-63`、`WORKFLOW.md:17` 改为具体调用（basis、defineSlideMaster、applyTemplate）和 `templatePath` |
+| `packages/ui-mac/scripts/build-document-templates.py` | R15e：母版与各版式占位的水平位置和宽度按幻灯片宽度与 9144000 之比缩放；pptx 模板自身属性版本 2 |
+| `packages/ui-mac/scripts/build-document-assets.ts` | 清单里 pptx 的 version 改 "2"；把「按 lock 装 npm 闭包」（`npm ci` 与去掉 `https`）提成导出函数，构建与测试共用这一份 |
+| `packages/ui-mac/src/main/fixtures/document-assets/templates/chinese-presentation.pptx`、`assets.json`、`provenance.json` | 换成 v2 的实际构建产物，同步摘要、版本与生成器摘要 |
+| `packages/ui-mac/resources/document-runtime/render_document.py` | R15c：把 render.json 的候选逐个复制进 job 并核对摘要，在同一份快照上做核对：docx/pptx 按样式身份，xlsx 的属性判定照旧（判定式不变，移进同一候选循环）；返回中选序号，随包候选另返回其自身属性的 id/version；异常一律成诊断 |
+| `packages/ext/src/document-render.ts` | 组装候选：docx/pptx 先经 `host.userFiles` 取用户候选（按 kind 过滤、按 `path` 的规则解析、附件核大小、排除成品本身、有 `templatePath` 时只在其中选），再接随包清单；写进 render.json；按中选序号派生回执 `template`；`userFiles` 被拒只写诊断 |
+| `packages/ext/src/document-host-bridge.ts`、`packages/ui-mac/src/main/document-host-bridge.ts` | 桥上的 `user-files` 请求与回包校验、main 端分派 |
+| `packages/ui-mac/src/main/document-host.ts` | `userFiles`：authorize 后按设计分页读 `GET /api/session/:sessionID/message?type=user&limit=200`（首页 `order=asc`，之后只带 `cursor`），带 `x-opencode-directory` 与引擎口令头；解出暂存附件部件；点名只回最近一条逐字含 `templatePath`（绝对或工作区相对 POSIX）的消息 |
+| `packages/ui-mac/src/main/document-generation.ts`、`server.ts` | 把本代引擎的连接（`http://hostname:port` 与口令）交给宿主。它与 `serverReady` 交出的 EngineConnection 是同一个引擎；文档宿主在 `spawnLocalServer` 里按代组合，`serverReady` 不在这个作用域 |
+| `packages/ext/src/context-injection.ts`、`context-injection-inventory.snapshot.txt` | 工具说明加一句 `templatePath`（`:299`），快照随之更新 |
+| `packages/util/src/codepuppy-document.test.ts`、`packages/ext/src/document-render.test.ts`、`packages/ui-mac/src/main/document-host.test.ts` | 见「证明」 |
+| `scripts/gate-files.tsv` | 条数变化的登记行（`CODEPUPPY_TEST_FILES` 限定的 `assert-gate-files.sh --update`） |
+| `docs/specs/document-output-quality/plan.md` | 本节与一次性证据 |
+
+点名匹配的一处本地取舍：路径须作为整段出现，即前一个字符不是 `/` 或 ASCII 文件名字符，后一个字符不是 ASCII 文件名字符；否则模型另存的 `a.pptx` 会因用户写过 `data.pptx` 而被认作点名。
+
+### 顺序
+
+每个交接点都可以单独交回：A 完成即「Word 加回执」，B 完成即 PPT，C、D 完成即用户候选与技能文字。
+
+1. 本节单独提交。
+2. A1：template.cjs 的 docx/xlsx basis。A2（红）：`document-render.test.ts` 的 Word 五臂走真实 render 入口，在旧的属性判定上记录失败输出。A3（绿）：util 契约、render_document.py 的 docx 核对与候选循环、document-render.ts 的随包候选与回执；跑本步改动的测试文件。
+3. B1：构建脚本缩放与版本、重建资产、替换夹具（构建目录用后按字面路径删除），template.cjs 的 pptx basis 与 applyTemplate、apply_theme.cjs 的导出。B2（红）：PPT 四臂。B3（绿）：render_document.py 的 pptx 核对。
+4. C1（红）：用户候选各臂（`document-render.test.ts`）、main 的路由读法与桥往返（`document-host.test.ts`）。C2（绿）：桥、main 宿主、server 接线、document-render 的用户候选。
+5. D：技能文字、lock 摘要、工具说明与快照、gate-files 条数。
+6. E（一次性，不进套件）：真实 LibreOffice 渲染 v2 模板与一份绑定 deck 并逐页看图；真引擎（`test-component/codepuppy-engine.ts` 加 scripted model，沙箱 HOME）的「上传 → `session.compact` → render 仍得 user」，同时存下路由原始返回，确认附件部件带名字与 data。结果写入本节后提交。
+7. 结束前一次：mock 或枚举本次改动导出的相关测试（grep 选出）、ui-mac/ext/util 类型检查、ext-imports 守卫、`affected-tests --list` 的作用域行。
+
+### 风险
+
+- 测试要锁定的 docx/pptxgenjs 和 Office Python 3.11.15。npm 闭包用 A 节导出的同一个安装函数装进临时目录（本机有 npm 缓存时约 0.2 s）；Office Python 沿 `office-mcp.test.ts` 的做法，在 beforeAll 调 `buildOfficeRuntime`，戳记不变时复用。测试不构建 `native/document-assets`：那份产物在树里会让 `codepuppy-sidecar-wiring.test.ts` 变红（r5 偏离记录 2026-11-28 已见）。
+- 套件里没有 LibreOffice。真实 render 入口的用例用一个 LibreOffice 替身：它只做 render_document.py 调用的三步（建 Basic 目录、宏调用返回 0、按 `--outdir` 写出现有夹具 `control.pdf`）。核对在同一脚本里、在转换之前完成，所以替身不影响判定。真实 LibreOffice 的渲染由 E 的一次性证据负责。
+- 移植后 notesMaster 与新母版共用 `ppt/theme/theme1.xml`。PptxGenJS 原本就让两者共用一份主题，E 的渲染会确认 deck 能打开、页面正确。
+- 路由返回的附件部件形状只是按代码推断（design §10 r6）。E 存下真引擎的原始返回；如果附件部件没有名字或 data，按 brief 以 DESIGN-GAP 退回。`document-host.test.ts` 的本地服务回放这份真实样本的形状。
+- v2 模板会改 pptx 的摘要。引用它的只有夹具清单和 provenance（已 grep，其它测试没有钉住它）。
+
+### 证明
+
+| AC / 证明 | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-12 前半（§4.2 r6 证明 1，Word） | `document-render.test.ts`：用 `templateBasis("docx")` 与锁定 docx 生成，经工具 render 入口（真 render_document.py、Office Python、LO 替身）得 `bundled`，带模板自身的 id/version | integration：受影响 PR 与夜间 | basis 不带 externalStyles/theme，或核对退回属性判定，回执就不是带 id/version 的 bundled |
+| 证明 1 的四个反臂 | 同文件同一张表：只写伪造属性、不用 externalStyles；有 externalStyles 不传 theme；改页边距；有段落用 ListNumber，各得 null，诊断写明首个不同的部分 | integration | 核对漏比样式、主题、页面或编号样式中的任何一项，对应的臂就会变成 bundled |
+| AC-12 前半（证明 2，PPT） | 同文件：按 `basis.slideMasters` 生成并经 `applyTemplate` 得 bundled；同一生成脚本去掉 applyTemplate（移除臂）、只移植主题、移植后再 applyTheme，各得 null；`applyTemplate` 遇到不在 basis 里的版式时抛错，deck 不变 | integration | 去掉移植或绑定时母版或版式不同；只比主题时「只移植主题」一臂变成 bundled |
+| AC-12 后半（证明 3，用户模板） | 同文件，`host.userFiles` 返回宿主记录：本会话附件里的用户模板，编辑后得 user，`supplied.via` 为 attachment；`templatePath` 指向模型另存的同内容副本时不得 user；用户正文点名的工作区模板得 user，`via` 为 message-path；`templatePath` 指向成品自身时不得 user；附件大小与记录不符时不算候选；PptxGenJS 从头生成的 deck 即使带同一 `templatePath` 也得 null；`userFiles` 被拒时只写诊断，仍核随包模板 | integration | 用户候选不经宿主记录、不核大小或不排除成品本身时，对应的反臂会得 user |
+| 证明 3 的 main 读法（R15f） | `document-host.test.ts`：`userFiles` 对着一个本地 HTTP 服务，服务按 E 存下的真实路由形状回放多页：逐项断言分页参数（首页 `order=asc`，之后只带 `cursor`）、`type=user`、目录头与口令头、只回暂存附件与最近一条点名、非 2xx 或形状不符时拒绝；桥往返放在同文件现有的 ID 桥用例里 | integration | 不翻页会丢掉第一页之后的附件；带了 `order` 加 `cursor` 时路由会拒绝；回传消息正文时断言失败 |
+| `templatePath` 形状 | `codepuppy-document.test.ts`：相对路径、xlsx/pdf 带 `templatePath` 都是非法请求；`document-render.test.ts` 的「无 I/O」表加这两行 | fast（util）与 integration | 校验放过之后，非法请求会做 I/O 或进入核对 |
+| 证明 3 的一次性部分（R2-1） | 真引擎加 scripted model：经 prompt 路由发带暂存附件部件的 user 消息，`POST /api/session/:id/compact` 完成后，生产的 `userFiles` 读路由，再走生产的 `createDocumentRenderer`，回执仍得 user；路由原始返回存进证据目录 | 一次性：命令与输出记于本节 | 若读的是压缩后的窗口，附件只剩 MIME 与名字，就不会有用户候选 |
+| R15e 与 R1 遗留（渲染） | v2 模板与一份绑定 deck 经产品 render_document.py 加真实 LibreOffice 26.8.3.1 无头渲染，逐页看图，记录页图路径 | 一次性 | — |
+| 技能文字（R15d） | `factory-skills.test.ts` 现有的 lock 守卫（清单与摘要）；不为文字本身写断言 | integration（现有） | lock 没登记 template.cjs 或摘要不符时守卫变红 |
+
+### 偏离记录
+
+暂无。

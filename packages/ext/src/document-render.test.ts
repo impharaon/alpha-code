@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, test, spyOn } from "bun:test"
+import { afterAll, afterEach, beforeAll, describe, expect, test, spyOn } from "bun:test"
 import { createHash } from "node:crypto"
 import {
+  chmodSync,
   copyFileSync,
   cpSync,
   mkdirSync,
@@ -8,10 +9,14 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
+import { buildOfficeRuntime } from "../../ui-mac/scripts/build-office-runtime"
+import { installDocumentPackages } from "../../ui-mac/scripts/build-document-assets"
+import { officePythonPath } from "../../ui-mac/src/shared/document-resources"
 import { createDocumentRenderer } from "./document-render"
 import { createDocumentInspection } from "./document-check"
 import { createDocumentTool } from "./document-tool"
@@ -99,6 +104,8 @@ describe("document render", () => {
       { kind: "design", path: f.source },
       { kind: "pdf", path: "relative" },
       { kind: "pdf", path: f.source, viewport: { width: 0, height: 3 } },
+      { kind: "docx", path: f.source, templatePath: "company.docx" },
+      { kind: "pdf", path: f.source, templatePath: f.source },
     ])
       expect((await render(f.caller, request as never)).status).toBe("failed")
     expect(f.queried()).toBe(0)
@@ -218,4 +225,280 @@ for (const failure of ["receipt", "malformed", "process"] as const) test(`Excel 
     expect(result.receipt.diagnostics.join("\n")).toContain("Excel recalculation did not complete")
     expect(result.receipt.diagnostics.join("\n")).not.toContain('"recalculationId"')
   } finally { calculation.mockRestore() }
+})
+
+
+// Integration: the real render entry. The fixed render_document.py runs on the bundled Office Python 3.11.15 with the locked
+// docx/pptxgenjs closure and the bundled templates. LibreOffice is not in the suite: the stand-in below only does the three
+// things render_document.py asks of soffice and writes a real PDF. The template check runs in the same script before
+// conversion; renders through real LibreOffice are one-time evidence (plan.md r6).
+describe("template source of a new Word/PPT file", () => {
+  let python = ""
+  let modules = ""
+  const packages = realpathSync(mkdtempSync(join(tmpdir(), "document-packages-")))
+  beforeAll(async () => {
+    python = officePythonPath(buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" }).dir, process.platform)
+    modules = await installDocumentPackages(packages)
+  }, 600_000)
+  afterAll(() => rmSync(packages, { recursive: true, force: true }))
+  const skills = join(import.meta.dir, "../../ui-mac/resources/factory-skills/office-docs")
+  const load = async () => (await import("../../ui-mac/resources/factory-skills/office-docs/scripts/template.cjs")) as {
+    templateBasis: (kind: string, environment: { templates: string; nodeModules: string }) => Promise<any>
+    applyTemplate: (deck: string, basis: unknown, environment: { templates: string; nodeModules: string }) => Promise<void>
+  }
+  const applyTheme = async () => (await import("../../ui-mac/resources/factory-skills/office-docs/pptx/scripts/apply_theme.cjs")) as {
+    applyTheme: (deck: string, theme: unknown, nodeModules: string) => Promise<void>
+  }
+  function office(userFiles: (input: { caller: DocumentCaller; templatePath?: string }) => Promise<unknown[]> = async () => []) {
+    const f = fixture()
+    const asked: unknown[] = []
+    Object.assign(f.input.host, { userFiles: async (input: { caller: DocumentCaller; templatePath?: string }) => (asked.push(input), userFiles(input)) })
+    const soffice = join(f.root, "soffice")
+    writeFileSync(soffice, `#!/bin/sh
+for argument; do
+  case "$argument" in
+    -env:UserInstallation=file://*) profile="\${argument#-env:UserInstallation=file://}" ;;
+    --terminate_after_init) mkdir -p "$profile/user/basic/Standard" && : > "$profile/user/basic/Standard/Module1.xba" ;;
+  esac
+  [ "$previous" = --outdir ] && cp '${join(import.meta.dir, "../../ui-mac/src/main/fixtures/document-runtime/control.pdf")}' "$argument/source.pdf"
+  previous="$argument"
+done
+exit 0
+`)
+    chmodSync(soffice, 0o755)
+    const environment = f.input.host.environment
+    f.input.host.environment = async (caller) => ({
+      ...(await environment(caller)),
+      python,
+      nodeModules: modules,
+      skills,
+      renderState: { phase: "ready", version: "LibreOffice stand-in", executable: soffice },
+    })
+    const render = createDocumentRenderer({
+      ...f.input,
+      renderScript: join(import.meta.dir, "../../ui-mac/resources/document-runtime/render_document.py"),
+      execute: undefined,
+    })
+    const environmentOf = { templates: join(f.input.assets, "templates"), nodeModules: modules }
+    const bundled = (kind: "docx" | "pptx") => {
+      const manifest = JSON.parse(readFileSync(join(f.input.assets, "assets.json"), "utf8"))
+      return { source: "bundled", path: join(f.input.assets, manifest.templates[kind].path), sha256: manifest.templates[kind].sha256 }
+    }
+    return { ...f, render, environmentOf, bundled, asked }
+  }
+  async function receipt(o: ReturnType<typeof office>, request: Parameters<ReturnType<typeof office>["render"]>[1]) {
+    const result = await o.render(o.caller, request)
+    if (result.status !== "rendered") throw Error(JSON.stringify(result))
+    return result.receipt
+  }
+
+  type Word = "basis" | "property only" | "no theme" | "margin" | "numbered style" | "no section"
+  async function word(o: ReturnType<typeof office>, variant: Word) {
+    const docx = require(join(modules, "docx"))
+    const basis = await (await load()).templateBasis("docx", o.environmentOf)
+    const { externalStyles, theme, customProperties } = basis.document
+    const document = variant === "property only" ? { customProperties } : variant === "no theme" ? { externalStyles, customProperties } : basis.document
+    const page = variant === "margin" ? { ...basis.section.page, margin: { ...basis.section.page.margin, top: basis.section.page.margin.top + 120 } } : basis.section.page
+    const children = [
+      new docx.Paragraph({ heading: docx.HeadingLevel.HEADING_1, text: "销售汇总" }),
+      new docx.Paragraph({ text: "本季度销售额增长。" }),
+      ...(variant === "numbered style" ? [new docx.Paragraph({ style: "ListNumber", text: "第一项" })] : []),
+    ]
+    const path = join(o.root, "report.docx")
+    writeFileSync(path, await docx.Packer.toBuffer(new docx.Document({ ...document, sections: [{ properties: { page }, children }] })))
+    if (variant === "no section") {
+      // A report whose body carries no section properties, so none of the template's page settings.
+      const zip = await jszip().loadAsync(readFileSync(path))
+      zip.file("word/document.xml", (await zip.file("word/document.xml").async("string")).replace(/<w:sectPr\b[\s\S]*?<\/w:sectPr>/g, ""))
+      writeFileSync(path, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    }
+    expect(theme.colors.accent1).toBe("4F81BD")
+    return path
+  }
+
+  type Deck = "applyTemplate" | "no applyTemplate" | "theme only" | "applyTheme after"
+  /** One generation script: the basis layouts and placeholders, a chart placed by coordinates, then the variant's last step. */
+  async function deck(o: ReturnType<typeof office>, variant: Deck, path = join(o.root, "deck.pptx")) {
+    const PptxGenJS = require(join(modules, "pptxgenjs"))
+    const template = await load()
+    const basis = await template.templateBasis("pptx", o.environmentOf)
+    const pres = new PptxGenJS()
+    pres.defineLayout(basis.layout)
+    pres.layout = basis.layout.name
+    for (const master of basis.slideMasters) pres.defineSlideMaster(master)
+    const cover = pres.addSlide({ masterName: "Title Slide" })
+    cover.addText("季度汇报", { placeholder: "title" })
+    cover.addText("销售与渠道", { placeholder: "body" })
+    const content = pres.addSlide({ masterName: "Title and Content" })
+    content.addText("销售额", { placeholder: "title" })
+    content.addChart(pres.charts.BAR, [{ name: "销售额", labels: ["一季度", "二季度"], values: [12, 18] }], { x: 1, y: 1.8, w: 6, h: 4, chartColors: [basis.theme.colors.accent1] })
+    content.slideNumber = { x: 12, y: 7 }
+    await pres.writeFile({ fileName: path })
+    if (variant === "applyTemplate" || variant === "applyTheme after") await template.applyTemplate(path, basis, o.environmentOf)
+    if (variant === "applyTheme after")
+      await (await applyTheme()).applyTheme(path, { name: "Northwind", colors: { ...basis.theme.colors, accent1: "C00000" } }, modules)
+    if (variant === "theme only") {
+      // The r6 first draft: only the template's theme part replaces PptxGenJS's.
+      const JSZip = require(require.resolve("jszip", { paths: [require.resolve(join(modules, "pptxgenjs"))] }))
+      const zip = await JSZip.loadAsync(readFileSync(path))
+      const source = await JSZip.loadAsync(readFileSync(basis.template.path))
+      zip.file("ppt/theme/theme1.xml", await source.file("ppt/theme/theme1.xml").async("uint8array"))
+      writeFileSync(path, await zip.generateAsync({ type: "nodebuffer" }))
+    }
+    return path
+  }
+
+  test("a deck from the pptx basis and applyTemplate gets the bundled template", async () => {
+    const o = office()
+    const result = await receipt(o, { kind: "pptx", path: await deck(o, "applyTemplate") })
+    expect(result.template, JSON.stringify(result.diagnostics)).toEqual({ ...o.bundled("pptx"), id: "bundled:chinese-presentation", version: "2" })
+  })
+  test.each([
+    ["no applyTemplate", "slide master"],
+    ["theme only", "slide master"],
+    ["applyTheme after", "slide master"],
+  ] as const)("a deck with %s is not from the bundled template", async (variant, first) => {
+    const o = office()
+    const result = await receipt(o, { kind: "pptx", path: await deck(o, variant) })
+    expect(result.template).toBeNull()
+    expect(result.diagnostics.find((line) => line.includes("chinese-presentation.pptx") && line.includes("not matched")), JSON.stringify(result.diagnostics)).toContain(first)
+  })
+  test("applyTemplate refuses a slide on a layout that is not the template's, leaving the deck unchanged", async () => {
+    const o = office()
+    const PptxGenJS = require(join(modules, "pptxgenjs"))
+    const template = await load()
+    const basis = await template.templateBasis("pptx", o.environmentOf)
+    const pres = new PptxGenJS()
+    for (const master of basis.slideMasters) pres.defineSlideMaster(master)
+    pres.defineSlideMaster({ title: "My Cover", objects: [{ placeholder: { options: { name: "title", type: "title", x: 1, y: 1, w: 8, h: 1 } } }] })
+    pres.addSlide({ masterName: "My Cover" }).addText("自定版式", { placeholder: "title" })
+    const path = join(o.root, "own-layout.pptx")
+    await pres.writeFile({ fileName: path })
+    const before = readFileSync(path)
+    await expect(template.applyTemplate(path, basis, o.environmentOf)).rejects.toThrow('"My Cover", which is not a template layout')
+    expect(readFileSync(path).equals(before)).toBe(true)
+  })
+
+  const jszip = () => require(require.resolve("jszip", { paths: [require.resolve(join(modules, "pptxgenjs"))] }))
+  /** A user's own template: the bundled presentation with its own accent color, so it is not the bundled one. */
+  async function companyTemplate(o: ReturnType<typeof office>, at: string) {
+    const zip = await jszip().loadAsync(readFileSync(o.bundled("pptx").path))
+    const theme = await zip.file("ppt/theme/theme1.xml").async("string")
+    zip.file("ppt/theme/theme1.xml", theme.replace(/(<a:accent1>\s*<a:srgbClr val=")[0-9A-F]{6}/, "$1C00000"))
+    mkdirSync(dirname(at), { recursive: true })
+    writeFileSync(at, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    return at
+  }
+  /** The skill's route for a user template: edit its container, here one slide's text. */
+  async function editedFrom(template: string, at: string) {
+    const zip = await jszip().loadAsync(readFileSync(template))
+    zip.file("ppt/slides/slide1.xml", (await zip.file("ppt/slides/slide1.xml").async("string")).replace("汇报标题", "第三季度汇报"))
+    writeFileSync(at, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    return at
+  }
+  const ATTACHMENT = ".codepuppy/attachments/0a6d2b8e-6f0e-4a52-9a0c-5c7d8c1f2e3a/公司模板.pptx"
+  const digest = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex")
+
+  test("a deck edited from this session's attached template gets user, supplied by that attachment", async () => {
+    let template = ""
+    const o = office(async () => [{ via: "attachment", messageID: "msg_attached", path: template, size: statSync(template).size, reader: "powerpoint" }])
+    template = await companyTemplate(o, join(o.root, ATTACHMENT))
+    const result = await receipt(o, { kind: "pptx", path: await editedFrom(template, join(o.root, "汇报.pptx")) })
+    expect(result.template, JSON.stringify(result.diagnostics)).toEqual({ source: "user", path: template, sha256: digest(template), supplied: { via: "attachment", messageID: "msg_attached" } })
+    expect(o.asked).toEqual([{ caller: o.caller }])
+  })
+  test("a template named verbatim in a user message gets user, supplied by that message", async () => {
+    const o = office(async ({ templatePath }) => [{ via: "message-path", messageID: "msg_named", path: templatePath }])
+    const template = await companyTemplate(o, join(o.root, "docs/company.pptx"))
+    const result = await receipt(o, { kind: "pptx", path: await editedFrom(template, join(o.root, "汇报.pptx")), templatePath: template })
+    expect(result.template).toEqual({ source: "user", path: template, sha256: digest(template), supplied: { via: "message-path", messageID: "msg_named" } })
+    expect(o.asked).toEqual([{ caller: o.caller, templatePath: template }])
+  })
+  test.each([
+    ["the model's own copy of the attachment", "copy", "is neither an attachment of this session nor named in a user message"],
+    ["the file being rendered", "artifact", "is the file being rendered"],
+    ["an attachment whose size no longer matches", "resized", "changed since it was attached"],
+    ["a PptxGenJS deck built from scratch", "scratch", "not matched"],
+  ] as const)("templatePath at %s does not make the deck user", async (_, arm, diagnostic) => {
+    let template = ""
+    let artifact = ""
+    const o = office(async () => [
+      { via: "attachment", messageID: "msg_attached", path: template, size: statSync(template).size + (arm === "resized" ? 1 : 0), reader: "powerpoint" },
+      ...(arm === "artifact" ? [{ via: "message-path", messageID: "msg_named", path: artifact }] : []),
+    ])
+    template = await companyTemplate(o, join(o.root, ATTACHMENT))
+    artifact = arm === "scratch" ? await deck(o, "no applyTemplate") : await editedFrom(template, join(o.root, "汇报.pptx"))
+    const copy = join(o.root, "备份/公司模板.pptx")
+    if (arm === "copy") {
+      mkdirSync(dirname(copy), { recursive: true })
+      copyFileSync(template, copy)
+    }
+    const templatePath = arm === "copy" ? copy : arm === "artifact" ? artifact : template
+    const result = await receipt(o, { kind: "pptx", path: artifact, templatePath })
+    expect(result.template).toBeNull()
+    expect(result.diagnostics.join("\n")).toContain(diagnostic)
+  })
+  test("unreadable session user files are only a diagnostic; the bundled template is still checked", async () => {
+    const o = office(async () => {
+      throw Error("engine not ready")
+    })
+    const result = await receipt(o, { kind: "pptx", path: await deck(o, "applyTemplate") })
+    expect(result.template).toMatchObject({ source: "bundled", id: "bundled:chinese-presentation" })
+    expect(result.diagnostics.join("\n")).toContain("engine not ready")
+  })
+
+  test("a user template that cannot be read is skipped with a diagnostic; the bundled template is still checked", async () => {
+    let template = ""
+    const o = office(async () => [{ via: "attachment", messageID: "msg_attached", path: template, size: statSync(template).size, reader: "powerpoint" }])
+    template = await companyTemplate(o, join(o.root, ATTACHMENT))
+    const path = await deck(o, "applyTemplate")
+    // The file passed the workspace checks and then became unreadable (permission change, removal, I/O error).
+    const fs = await import("node:fs/promises")
+    const read = fs.readFile
+    const unreadable = spyOn(fs, "readFile").mockImplementation(((file: unknown, ...rest: unknown[]) => {
+      if (file === template) return Promise.reject(Object.assign(Error(`EACCES: permission denied, open '${template}'`), { code: "EACCES" }))
+      return (read as (...args: unknown[]) => Promise<unknown>)(file, ...rest)
+    }) as never)
+    try {
+      const result = await receipt(o, { kind: "pptx", path })
+      expect(result.template).toMatchObject({ source: "bundled", id: "bundled:chinese-presentation" })
+      expect(result.diagnostics.join("\n")).toContain("could not be read")
+    } finally {
+      unreadable.mockRestore()
+    }
+  })
+
+  test("a user template whose compared parts expand past the bound is not compared; the render completes", async () => {
+    let template = ""
+    const o = office(async () => [{ via: "attachment", messageID: "msg_attached", path: template, size: statSync(template).size, reader: "powerpoint" }])
+    template = await companyTemplate(o, join(o.root, ATTACHMENT))
+    const path = await editedFrom(template, join(o.root, "汇报.pptx"))
+    // The attached template is a small file whose property part inflates past the comparison's bound (33 MiB of whitespace,
+    // about 33 KB compressed); the deck edited from it is ordinary.
+    const zip = await jszip().loadAsync(readFileSync(template))
+    zip.file("docProps/custom.xml", (await zip.file("docProps/custom.xml").async("string")).replace("<property ", " ".repeat(33 * 1024 * 1024) + "<property "))
+    writeFileSync(template, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }))
+    const result = await receipt(o, { kind: "pptx", path })
+    expect(statSync(template).size).toBeLessThan(1024 * 1024)
+    expect(result.template).toBeNull()
+    expect(result.diagnostics.join("\n")).toContain("not compared")
+  })
+
+  test("a report from the docx basis gets the bundled template, with the template's own id and version", async () => {
+    const o = office()
+    const template = await receipt(o, { kind: "docx", path: await word(o, "basis") })
+    expect(template.template).toEqual({ ...o.bundled("docx"), id: "bundled:chinese-report", version: "2" })
+  })
+  test.each([
+    ["property only", "style"],
+    ["no theme", "theme color"],
+    ["margin", "page margins differ"],
+    ["numbered style", "numbered template style ListNumber"],
+    ["no section", "no section page settings"],
+  ] as const)("a report with %s is not from the bundled template and the diagnostic names the first difference", async (variant, first) => {
+    const o = office()
+    const result = await receipt(o, { kind: "docx", path: await word(o, variant) })
+    expect(result.template).toBeNull()
+    expect(result.diagnostics.find((line) => line.includes("chinese-report.docx") && line.includes("not matched")), JSON.stringify(result.diagnostics)).toContain(first)
+  })
 })

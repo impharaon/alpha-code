@@ -36,6 +36,17 @@ describe("document render receipts", () => {
     expect(isRenderRequest({ kind: "pdf", path: "/workspace/report.pdf", dpi: 0.25 })).toBe(true)
     expect(isRenderRequest({ kind: "html", path: "/workspace/report.html", viewport: { width: 1, height: 1 } })).toBe(true)
     for (const value of [{ kind: "design", path: "/workspace/source.html" }, { kind: "pdf", path: "/workspace/report.pdf", outputPath: "/workspace/out.png" }, { kind: "pdf", path: "/workspace/report.pdf", dpi: Infinity }]) expect(isRenderRequest(value)).toBe(false)
+    // r6: templatePath is an absolute path and only for Word/PPT.
+    for (const kind of ["docx", "pptx"]) expect(isRenderRequest({ kind, path: `/workspace/report.${kind}`, templatePath: `/workspace/company.${kind}` })).toBe(true)
+    for (const value of [{ kind: "pptx", path: "/workspace/deck.pptx", templatePath: "company.pptx" }, { kind: "xlsx", path: "/workspace/sales.xlsx", templatePath: "/workspace/company.xlsx" }, { kind: "pdf", path: "/workspace/report.pdf", templatePath: "/workspace/company.pdf" }]) expect(isRenderRequest(value)).toBe(false)
+  })
+  test("a receipt's template is a bundled source with its id/version or a user source with its host record", () => {
+    const result = { status: "rendered", receipt: { ...artifact, id: "render", revision: 0, renderer: "pdfium", rendererVersion: "test", pageCount: 1, pages: [{ number: 1, path: "/workspace/.document-output/1.png", sha256: "b".repeat(64), width: 2, height: 3 }], diagnostics: [] } }
+    const bundled = { source: "bundled", id: "bundled:chinese-presentation", version: "2", path: "/app/document-assets/templates/chinese-presentation.pptx", sha256: "c".repeat(64) }
+    const user = { source: "user", path: "/workspace/.codepuppy/attachments/0a6d2b8e-6f0e-4a52-9a0c-5c7d8c1f2e3a/company.pptx", sha256: "d".repeat(64), supplied: { via: "attachment", messageID: "msg_01" } }
+    for (const template of [bundled, user, { ...user, supplied: { via: "message-path", messageID: "msg_02" } }]) expect(isRenderResult({ ...result, receipt: { ...result.receipt, template } })).toBe(true)
+    for (const template of [{ ...bundled, id: undefined }, { ...bundled, version: "" }, { ...user, supplied: undefined }, { ...user, supplied: { via: "model", messageID: "msg_01" } }, { ...user, supplied: { via: "attachment", messageID: "01" } }, { ...user, source: "claimed" }])
+      expect(isRenderResult({ ...result, receipt: { ...result.receipt, template } }), JSON.stringify(template)).toBe(false)
   })
   test("a process publishes exactly one real host and never fabricates an unregistered fallback", () => {
     expect(() => documentHost()).toThrow("not published")

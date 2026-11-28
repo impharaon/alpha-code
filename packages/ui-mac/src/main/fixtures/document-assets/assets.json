@@ -51,7 +51,7 @@
     },
     {
       "path": "provenance.json",
-      "sha256": "db2ecbf01fdc378c70925081a40700fdf5e0c5a7b03c2a8799b7a75d623e3c32"
+      "sha256": "9c1a229c1170783db4e78083b09e8f2a78bff34363e069697f600bba0f77b35a"
     },
     {
       "path": "templates/chinese-analysis.xlsx",
@@ -59,7 +59,7 @@
     },
     {
       "path": "templates/chinese-presentation.pptx",
-      "sha256": "ea26d2469460b6d96ec98d3da8128b5b1c60206181cfaa70f8acf5a95842d553"
+      "sha256": "687f4a1d1e4bad92636efaaa3ad7774baaf9cbbd6fab342bb6af824d8e083a92"
     },
     {
       "path": "templates/chinese-report.docx",
@@ -105,8 +105,8 @@
     },
     "pptx": {
       "path": "templates/chinese-presentation.pptx",
-      "version": "1",
-      "sha256": "ea26d2469460b6d96ec98d3da8128b5b1c60206181cfaa70f8acf5a95842d553"
+      "version": "2",
+      "sha256": "687f4a1d1e4bad92636efaaa3ad7774baaf9cbbd6fab342bb6af824d8e083a92"
     }
   }
 }

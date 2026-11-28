@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import {
   isDocumentEnvironment,
+  isDocumentUserFile,
   isDocumentPythonEnvironment,
   publishDocumentPythonEnvironment,
   isRenderResult,
@@ -59,6 +60,11 @@ export function createDocumentHostBridge(bridge: HubBridge, sidecarGeneration: n
     },
     async recordCheck(input) {
       await call({ operation: "recordCheck", input })
+    },
+    async userFiles(input) {
+      const value = await call({ operation: "user-files", input })
+      if (!Array.isArray(value) || !value.every(isDocumentUserFile)) throw Error("invalid document user files reply")
+      return value
     },
     subscribeRuntimeVerify(location, run) {
       const registrationId = randomUUID()

@@ -27,10 +27,7 @@ export async function buildDocumentAssets() {
   rmSync(staging, { recursive: true, force: true })
   mkdirSync(staging, { recursive: true })
   try {
-    for (const file of ["package.json", "package-lock.json"]) cpSync(join(source, file), join(staging, file))
-    await $`npm ci --ignore-scripts --no-audit --no-fund --prefix ${staging}`
-    // https@1.0.0 publishes only package.json; require("https") resolves to the trusted Node builtin.
-    rmSync(join(staging, "node_modules", "https"), { recursive: true })
+    await installDocumentPackages(staging)
     run("uv", ["pip", "install", "--python", python, "--target", join(tools, "site"), "--require-hashes", "-r", join(source, "build-requirements.lock")])
     const fonts = JSON.parse(readFileSync(join(source, "fonts.lock.json"), "utf8")) as { fontTools: string; commit: string; sources: { path: string; url: string; sha256: string }[]; instances: DocumentAssets["fonts"] }
     const configuration = { ...fonts, sources: fonts.sources.map((entry) => ({ ...entry, local: downloadOfficeBuildFile(entry) })) }
@@ -49,7 +46,7 @@ export async function buildDocumentAssets() {
     cpSync(join(source, "fonts.lock.json"), join(staging, "licenses", "font-sources.json"))
     writeFileSync(join(staging, "licenses", "FONT-MODIFICATIONS.txt"), `Code Puppy, 2026-11-26. Noto source ${fonts.commit}. FontTools ${fonts.fontTools}; wght=400/700, static TrueType, explicit regular/bold style names. Original OFL and copyrights retained. No Reserved Font Name declared in these source licences.\n`)
     const files = [...new Bun.Glob("**/*").scanSync({ cwd: staging, onlyFiles: true, dot: true })].sort().map((path) => ({ path, sha256: digest(join(staging, path)) }))
-    const templates = Object.fromEntries(([['docx', 'chinese-report.docx'], ['xlsx', 'chinese-analysis.xlsx'], ['pptx', 'chinese-presentation.pptx']] as const).map(([kind, name]) => [kind, { path: `templates/${name}`, version: kind === "docx" ? "2" : "1", sha256: digest(join(staging, "templates", name)) }]))
+    const templates = Object.fromEntries(([['docx', 'chinese-report.docx'], ['xlsx', 'chinese-analysis.xlsx'], ['pptx', 'chinese-presentation.pptx']] as const).map(([kind, name]) => [kind, { path: `templates/${name}`, version: kind === "xlsx" ? "1" : "2", sha256: digest(join(staging, "templates", name)) }]))
     writeFileSync(join(staging, "assets.json"), JSON.stringify({ schemaVersion: 1, files, fonts: instances, templates }, null, 2) + "\n")
     readDocumentAssets(staging)
     writeFileSync(join(staging, ".stamp"), stamp)
@@ -61,6 +58,15 @@ export async function buildDocumentAssets() {
     rmSync(tools, { recursive: true, force: true })
     rmSync(staging, { recursive: true, force: true })
   }
+}
+
+/** The locked docx/pptxgenjs closure, installed under `prefix/node_modules`; the asset build and the render tests share it. */
+export async function installDocumentPackages(prefix: string) {
+  for (const file of ["package.json", "package-lock.json"]) cpSync(join(source, file), join(prefix, file))
+  await $`npm ci --ignore-scripts --no-audit --no-fund --prefix ${prefix}`
+  // https@1.0.0 publishes only package.json; require("https") resolves to the trusted Node builtin.
+  rmSync(join(prefix, "node_modules", "https"), { recursive: true })
+  return join(prefix, "node_modules")
 }
 
 function run(command: string, args: string[]) {

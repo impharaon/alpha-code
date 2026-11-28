@@ -132,6 +132,7 @@ export function createDocumentMainBridge(
         }
         if (request.operation === "defer") return host.defer(request.input)
         if (request.operation === "recordCheck") return host.recordCheck(request.input)
+        if (request.operation === "user-files") return host.userFiles(request.input)
         const identity = key(request.location)
         if (request.operation === "verify-register") {
           const existing = registrations.get(identity)

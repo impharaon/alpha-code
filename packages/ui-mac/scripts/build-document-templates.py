@@ -77,6 +77,15 @@ def templates(root, toc_path):
     slide.notes_slide.notes_text_frame.text='在这里填写讲者备注。'
     path=root/'chinese-presentation.pptx';presentation.save(path)
     with zipfile.ZipFile(path) as archive:parts={name:archive.read(name) for name in archive.namelist()}
+    # python-pptx lays out its master and layouts for a 4:3 slide (9144000 EMU wide). New decks now carry them,
+    # so their placeholders' horizontal position and width follow this template's 16:9 slide width (version 2).
+    ratio=presentation.slide_width/9144000;ns={'a':'http://schemas.openxmlformats.org/drawingml/2006/main','p':'http://schemas.openxmlformats.org/presentationml/2006/main'}
+    for name in list(parts):
+        if not name.startswith(('ppt/slideMasters/slideMaster','ppt/slideLayouts/slideLayout')) or not name.endswith('.xml'):continue
+        layout=etree.fromstring(parts[name])
+        for node in layout.xpath('//p:sp[p:nvSpPr/p:nvPr/p:ph]/p:spPr/a:xfrm/a:off',namespaces=ns):node.set('x',str(round(int(node.get('x'))*ratio)))
+        for node in layout.xpath('//p:sp[p:nvSpPr/p:nvPr/p:ph]/p:spPr/a:xfrm/a:ext',namespaces=ns):node.set('cx',str(round(int(node.get('cx'))*ratio)))
+        parts[name]=etree.tostring(layout,encoding='UTF-8',xml_declaration=True,standalone=True)
     for name in list(parts):
         if not name.startswith('ppt/theme/') or not name.endswith('.xml'):continue
         theme=etree.fromstring(parts[name]);a={'a':'http://schemas.openxmlformats.org/drawingml/2006/main'}
@@ -88,7 +97,7 @@ def templates(root, toc_path):
         parts[name]=etree.tostring(theme,encoding='UTF-8',xml_declaration=True)
     with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as archive:
         for name,data in parts.items():archive.writestr(name,data)
-    custom_properties(path,'bundled:chinese-presentation','1')
+    custom_properties(path,'bundled:chinese-presentation','2')
     # Validate the generated containers, not a second hand-written representation.
     assert Document(root/'chinese-report.docx').styles['Normal'].font.name=='Noto Serif SC'
     from openpyxl import load_workbook

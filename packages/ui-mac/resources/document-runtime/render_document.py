@@ -151,6 +151,54 @@ def docx_identity(template, artifact):
             raise Mismatch('a paragraph uses the numbered template style ' + style.get(W + 'val'))
 
 
+def relationship_identity(archive, part, drop_layout_list):
+    """A master/layout in canonical form, relationship attributes replaced by their targets' identity (design §4.2 r6)."""
+    root = ET.fromstring(archive.read(part))
+    if drop_layout_list:
+        for node in root.findall(P + 'sldLayoutIdLst'):
+            root.remove(node)
+    rels = relationships(archive, part)
+    names = set(archive.namelist())
+    for node in root.iter():
+        for key, value in list(node.attrib.items()):
+            if not key.startswith('{' + RELATIONSHIPS + '}'):
+                continue
+            target, external, _ = rels.get(value, ('', False, ''))
+            node.set(key, 'external:' + target if external else hashlib.sha256(archive.read(target)).hexdigest() if target in names else 'missing:' + value)
+    return canonical(root)
+
+
+def placeholders(archive, part):
+    return {(node.get('type', 'obj'), node.get('idx', '0')) for node in ET.fromstring(archive.read(part)).iter(P + 'ph')}
+
+
+def pptx_identity(template, artifact):
+    def masters(archive):
+        result = []
+        for name in related(archive, 'ppt/presentation.xml', 'slideMaster'):
+            themes = related(archive, name, 'theme')
+            result.append((name, relationship_identity(archive, name, True), canonical(ET.fromstring(archive.read(themes[0]))) if themes else None))
+        return result
+    template_masters = masters(template)
+    matched = {}
+    for name, form, theme in masters(artifact):
+        candidate = next((entry for entry in template_masters if entry[1] == form and entry[2] == theme), None)
+        if candidate is None:
+            raise Mismatch(('the theme of slide master ' if any(entry[1] == form for entry in template_masters) else 'slide master ') + name + ' differs')
+        matched[name] = candidate[0]
+    for slide in related(artifact, 'ppt/presentation.xml', 'slide'):
+        layout = (related(artifact, slide, 'slideLayout') or [None])[0]
+        master = (related(artifact, layout, 'slideMaster') or [None])[0] if layout else None
+        if master not in matched:
+            raise Mismatch(slide + ' is not on a layout of a matched slide master')
+        if relationship_identity(artifact, layout, False) not in {relationship_identity(template, name, False) for name in related(template, matched[master], 'slideLayout')}:
+            raise Mismatch('the layout of ' + slide + ' differs')
+        missing = placeholders(artifact, slide) - placeholders(artifact, layout)
+        if missing:
+            kind, idx = sorted(missing)[0]
+            raise Mismatch('placeholder type=' + kind + ' idx=' + idx + ' on ' + slide + ' is not on its layout')
+
+
 def template_of(root, kind, snapshot, candidates, diagnostics):
     """The first candidate the finished file carries unchanged (§4.2 r6); every failure is only a diagnostic."""
     with zipfile.ZipFile(snapshot) as artifact:

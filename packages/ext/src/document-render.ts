@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises"
-import { basename, isAbsolute, join, relative, sep } from "node:path"
+import { isAbsolute, join, relative, sep } from "node:path"
 import { homedir } from "node:os"
 import {
   documentCheckRoot,
@@ -20,6 +20,7 @@ import {
   type RenderRequest,
   type RenderResult,
   type RenderPage,
+  type RenderTemplateSource,
 } from "../../util/src/codepuppy-document"
 import {
   resolveWorkspaceFile,
@@ -30,6 +31,20 @@ import {
 import { readDocumentAssets } from "../../ui-mac/src/shared/document-resources"
 import { prepareDocumentProfile } from "../../ui-mac/src/shared/document-runtime-fonts"
 import { runDocumentPython } from "./document-process"
+
+type TemplateCandidate = { source: "bundled" | "user"; path: string; sha256: string; supplied?: Extract<RenderTemplateSource, { source: "user" }>["supplied"] }
+
+/** The receipt's template from the renderer's chosen candidate index; anything else is no source. */
+function templateSource(candidates: TemplateCandidate[], chosen: unknown): RenderTemplateSource | null {
+  if (!documentRecord(chosen) || !Number.isSafeInteger(chosen.index)) return null
+  const candidate = candidates[Number(chosen.index)]
+  if (!candidate) return null
+  if (candidate.source === "user")
+    return candidate.supplied ? { source: "user", path: candidate.path, sha256: candidate.sha256, supplied: candidate.supplied } : null
+  return typeof chosen.id === "string" && chosen.id && typeof chosen.version === "string" && chosen.version
+    ? { source: "bundled", id: chosen.id, version: chosen.version, path: candidate.path, sha256: candidate.sha256 }
+    : null
+}
 
 export function createDocumentRenderer(input: {
   host: DocumentHost
@@ -251,6 +266,12 @@ export function createDocumentRenderer(input: {
             }),
           )
         if (artifact) artifact = { ...artifact, sourceSha256: renderedDigest, artifactSha256: renderedDigest }
+        // Candidate templates in check order (design §4.2 r6): the bundled template of this kind; the renderer compares each.
+        const candidates: TemplateCandidate[] = []
+        if (request.kind !== "pdf") {
+          const template = readDocumentAssets(input.assets).templates[request.kind]
+          candidates.push({ source: "bundled", path: join(input.assets, template.path), sha256: template.sha256 })
+        }
         await mkdir(job, { recursive: true })
         const profileRoot = join(input.documentRuntimeRoot, "jobs", renderId)
         if (request.kind !== "pdf")
@@ -268,6 +289,7 @@ export function createDocumentRenderer(input: {
             sourceSha256: renderedDigest,
             dpi: request.dpi ?? 144,
             profileRoot,
+            templates: candidates.map(({ source, path, sha256 }) => ({ source, path, sha256 })),
             ...(environment.renderState.phase === "ready"
               ? { executable: environment.renderState.executable, version: environment.renderState.version }
               : {}),
@@ -340,9 +362,6 @@ export function createDocumentRenderer(input: {
             .digest("hex") !== renderedDigest
         )
           return failed("source-changed", "source changed during rendering")
-        const assets = readDocumentAssets(input.assets)
-        const template = request.kind === "pdf" ? undefined : assets.templates[request.kind]
-        const known = template && result.templateSource === `bundled:${basename(template.path).replace(/\.[^.]+$/, "")}`
         const receipt = {
           ...artifact!,
           id: renderId,
@@ -351,9 +370,7 @@ export function createDocumentRenderer(input: {
           rendererVersion: result.rendererVersion,
           pages,
           pageCount: pages.length,
-          template: known
-            ? { source: "bundled" as const, path: join(input.assets, template.path), sha256: template.sha256 }
-            : null,
+          template: templateSource(candidates, result.template),
           diagnostics: [
             ...diagnostics,
             ...(Array.isArray(result.diagnostics)

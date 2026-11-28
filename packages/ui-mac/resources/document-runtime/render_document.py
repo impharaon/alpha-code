@@ -10,6 +10,13 @@ import zipfile
 import xml.etree.ElementTree as ET
 import pypdfium2
 
+RELATIONSHIPS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+PACKAGE_RELATIONSHIPS = '{http://schemas.openxmlformats.org/package/2006/relationships}'
+W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+A = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
+P = '{http://schemas.openxmlformats.org/presentationml/2006/main}'
+THEME_SLOTS = ('dk1', 'lt1', 'dk2', 'lt2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink')
+
 
 class RenderFailure(Exception):
     def __init__(self, code, detail):
@@ -22,6 +29,161 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+class Mismatch(Exception):
+    """The first part of a candidate template the finished file does not carry unchanged."""
+
+
+def canonical(element):
+    tail, element.tail = element.tail, None
+    try:
+        return ET.canonicalize(ET.tostring(element, encoding='unicode'), strip_text=True, rewrite_prefixes=True)
+    finally:
+        element.tail = tail
+
+
+def custom_properties(archive):
+    if 'docProps/custom.xml' not in archive.namelist():
+        return {}
+    return {prop.get('name'): prop[0].text for prop in ET.fromstring(archive.read('docProps/custom.xml')) if len(prop)}
+
+
+def relationships(archive, part):
+    """Id -> (part name or external target, external) for the relationships of one package part."""
+    folder, name = part.rpartition('/')[0], part.rpartition('/')[2]
+    rels = (folder + '/' if folder else '') + '_rels/' + name + '.rels'
+    if rels not in archive.namelist():
+        return {}
+    result = {}
+    for rel in ET.fromstring(archive.read(rels)).iter(PACKAGE_RELATIONSHIPS + 'Relationship'):
+        target = rel.get('Target', '')
+        if rel.get('TargetMode') == 'External':
+            result[rel.get('Id')] = (target, True, rel.get('Type', ''))
+            continue
+        parts = ([] if target.startswith('/') else folder.split('/') if folder else [])
+        for segment in target.lstrip('/').split('/'):
+            if segment == '..':
+                parts = parts[:-1]
+            elif segment not in ('', '.'):
+                parts.append(segment)
+        result[rel.get('Id')] = ('/'.join(parts), False, rel.get('Type', ''))
+    return result
+
+
+def related(archive, part, kind):
+    return [target for target, external, rel_type in relationships(archive, part).values() if not external and rel_type.endswith('/' + kind)]
+
+
+def theme_color(theme, slot):
+    node = theme.find(A + 'themeElements/' + A + 'clrScheme/' + A + slot)
+    for child in node if node is not None else []:
+        value = child.get('val') if child.tag == A + 'srgbClr' else child.get('lastClr') if child.tag == A + 'sysClr' else None
+        if value:
+            return value.upper()
+    return None
+
+
+def theme_fonts(theme, group):
+    node = theme.find(A + 'themeElements/' + A + 'fontScheme/' + A + group)
+    if node is None:
+        return {}, {}
+    faces = {tag: (node.find(A + tag).get('typeface', '') if node.find(A + tag) is not None else '') for tag in ('latin', 'ea', 'cs')}
+    return faces, {font.get('script'): font.get('typeface', '') for font in node.iter(A + 'font')}
+
+
+def same_theme_dependencies(template_theme, artifact_theme):
+    """WordprocessingML styles reach the theme only through its colors and fonts (fmtScheme is not compared)."""
+    for slot in THEME_SLOTS:
+        if theme_color(template_theme, slot) != theme_color(artifact_theme, slot):
+            raise Mismatch('theme color ' + slot + ' differs')
+    for group in ('majorFont', 'minorFont'):
+        template_faces, template_scripts = theme_fonts(template_theme, group)
+        artifact_faces, artifact_scripts = theme_fonts(artifact_theme, group)
+        for tag, face in template_faces.items():
+            if artifact_faces.get(tag) != face:
+                raise Mismatch('theme ' + group + ' ' + tag + ' font differs')
+        for script, face in template_scripts.items():
+            if artifact_scripts.get(script) != face:
+                raise Mismatch('theme ' + group + ' ' + script + ' font differs')
+
+
+MARGINS = ('top', 'right', 'bottom', 'left', 'header', 'footer')
+
+
+def twips(node, names):
+    values = tuple(node.get(W + name) if node is not None else None for name in names)
+    return tuple(int(value) if value is not None and value.lstrip('-').isdigit() else value for value in values)
+
+
+def docx_identity(template, artifact):
+    template_styles = ET.fromstring(template.read('word/styles.xml'))
+    artifact_styles = ET.fromstring(artifact.read('word/styles.xml'))
+    styles = {style.get(W + 'styleId'): style for style in artifact_styles.iter(W + 'style')}
+    numbered = set()
+    for style in template_styles.iter(W + 'style'):
+        style_id = style.get(W + 'styleId')
+        if style_id not in styles:
+            raise Mismatch('style ' + str(style_id) + ' is missing')
+        if canonical(style) != canonical(styles[style_id]):
+            raise Mismatch('style ' + str(style_id) + ' differs')
+        if style.find(W + 'pPr/' + W + 'numPr/' + W + 'numId') is not None:
+            numbered.add(style_id)
+    template_defaults, artifact_defaults = (root.find(W + 'docDefaults') for root in (template_styles, artifact_styles))
+    if (template_defaults is None) != (artifact_defaults is None) or (template_defaults is not None and canonical(template_defaults) != canonical(artifact_defaults)):
+        raise Mismatch('docDefaults differ')
+    themes = [related(archive, 'word/document.xml', 'theme') for archive in (template, artifact)]
+    if not themes[0] or not themes[1]:
+        raise Mismatch('theme part is missing')
+    same_theme_dependencies(ET.fromstring(template.read(themes[0][0])), ET.fromstring(artifact.read(themes[1][0])))
+    first = next(ET.fromstring(template.read('word/document.xml')).iter(W + 'sectPr'), None)
+    if first is None or first.find(W + 'pgSz') is None or first.find(W + 'pgMar') is None:
+        raise Mismatch('template first section has no page size or margins')
+    size = twips(first.find(W + 'pgSz'), ('w', 'h'))
+    margins = twips(first.find(W + 'pgMar'), MARGINS)
+    document = ET.fromstring(artifact.read('word/document.xml'))
+    for section in document.iter(W + 'sectPr'):
+        if twips(section.find(W + 'pgMar'), MARGINS) != margins:
+            raise Mismatch('page margins differ')
+        if twips(section.find(W + 'pgSz'), ('w', 'h')) not in (size, size[::-1]):
+            raise Mismatch('page size differs')
+    for paragraph in document.iter(W + 'p'):
+        style = paragraph.find(W + 'pPr/' + W + 'pStyle')
+        if style is not None and style.get(W + 'val') in numbered:
+            raise Mismatch('a paragraph uses the numbered template style ' + style.get(W + 'val'))
+
+
+def template_of(root, kind, snapshot, candidates, diagnostics):
+    """The first candidate the finished file carries unchanged (§4.2 r6); every failure is only a diagnostic."""
+    with zipfile.ZipFile(snapshot) as artifact:
+        claimed = custom_properties(artifact).get('CodePuppyTemplateSource')
+    chosen = None
+    for index, candidate in enumerate(candidates):
+        label = 'template candidate ' + str(index + 1) + ' (' + candidate['source'] + ', ' + Path(candidate['path']).name + ')'
+        try:
+            copy = root / ('template-' + str(index) + '.' + kind)
+            shutil.copyfile(candidate['path'], copy)
+            if digest(copy) != candidate['sha256']:
+                raise Mismatch('it changed before the check')
+            with zipfile.ZipFile(copy) as template, zipfile.ZipFile(snapshot) as artifact:
+                own = custom_properties(template)
+                if kind == 'xlsx':
+                    # Excel keeps the property judgement (design §4.2 r6 decision two).
+                    if claimed != 'bundled:' + Path(candidate['path']).stem:
+                        raise Mismatch('CodePuppyTemplateSource is not bundled:' + Path(candidate['path']).stem)
+                else:
+                    (docx_identity if kind == 'docx' else pptx_identity)(template, artifact)
+            chosen = {'index': index, **({'id': own.get('CodePuppyTemplateSource'), 'version': own.get('CodePuppyTemplateVersion')} if candidate['source'] == 'bundled' else {})}
+            break
+        except Mismatch as error:
+            diagnostics.append(label + ' not matched: ' + str(error))
+        except Exception as error:
+            diagnostics.append(label + ' could not be checked: ' + type(error).__name__ + ': ' + str(error))
+    if kind != 'xlsx' and claimed and (chosen is None or chosen.get('id') != claimed):
+        diagnostics.append('the file property CodePuppyTemplateSource says ' + claimed + ', which the style check did not confirm')
+    elif chosen is not None and 'id' in chosen and claimed != chosen['id']:
+        diagnostics.append('the file matches ' + str(chosen['id']) + ' but its CodePuppyTemplateSource property is ' + (claimed or 'missing'))
+    return chosen
+
+
 def render(job):
     root = Path(job).resolve(strict=True)
     config = json.loads((root / 'render.json').read_text(encoding='utf-8'))
@@ -31,7 +193,7 @@ def render(job):
         raise RenderFailure('source-changed', 'source changed before snapshot')
     snapshot = root / ('source.' + kind)
     shutil.copyfile(source, snapshot)
-    template_source = None
+    template = None
     diagnostics = []
     if kind in ('docx', 'xlsx', 'pptx'):
         part = {'docx': 'word/document.xml', 'xlsx': 'xl/workbook.xml', 'pptx': 'ppt/presentation.xml'}[kind]
@@ -40,7 +202,7 @@ def render(job):
                 raise RenderFailure('invalid-input', 'requested kind does not match the Office container')
             if kind == 'docx':
                 document_xml = ET.fromstring(archive.read(part))
-                w = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
+                w = W
                 if any('TOC' in field.get(w + 'instr', '') and not any(node.text for node in field.iter(w + 't')) for field in document_xml.iter(w + 'fldSimple')):
                     diagnostics.append('source Word TOC cache is empty; renderer updates only its snapshot')
                 fields = []
@@ -59,10 +221,7 @@ def render(job):
                         fields[-1]['instruction'] += node.text or ''
                     elif fields and fields[-1]['result'] and node.tag == w + 't':
                         fields[-1]['text'] += node.text or ''
-            if 'docProps/custom.xml' in archive.namelist():
-                for prop in ET.fromstring(archive.read('docProps/custom.xml')):
-                    if prop.get('name') == 'CodePuppyTemplateSource' and len(prop):
-                        template_source = prop[0].text
+        template = template_of(root, kind, snapshot, config.get('templates', []), diagnostics)
         output = root / 'pdf'
         output.mkdir()
         profile = Path(config['profileRoot']).resolve(strict=True)
@@ -127,7 +286,7 @@ def render(job):
         raise RenderFailure('raster', str(error)) from error
     if digest(source) != config['sourceSha256']:
         raise RenderFailure('source-changed', 'source changed during rendering; original file retained')
-    return {'status': 'rendered', 'renderer': 'pdfium' if kind == 'pdf' else 'libreoffice-pdfium', 'rendererVersion': (config.get('version', '') + '; ' if kind != 'pdf' else '') + 'PDFium ' + str(pypdfium2.PDFIUM_INFO) + '; pypdfium2 ' + str(pypdfium2.PYPDFIUM_INFO), 'pages': pages, 'pageCount': len(pages), 'templateSource': template_source, 'diagnostics': diagnostics}
+    return {'status': 'rendered', 'renderer': 'pdfium' if kind == 'pdf' else 'libreoffice-pdfium', 'rendererVersion': (config.get('version', '') + '; ' if kind != 'pdf' else '') + 'PDFium ' + str(pypdfium2.PDFIUM_INFO) + '; pypdfium2 ' + str(pypdfium2.PYPDFIUM_INFO), 'pages': pages, 'pageCount': len(pages), 'template': template, 'diagnostics': diagnostics}
 
 
 if __name__ == '__main__':

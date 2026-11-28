@@ -103,6 +103,8 @@ describe("document render", () => {
       { kind: "design", path: f.source },
       { kind: "pdf", path: "relative" },
       { kind: "pdf", path: f.source, viewport: { width: 0, height: 3 } },
+      { kind: "docx", path: f.source, templatePath: "company.docx" },
+      { kind: "pdf", path: f.source, templatePath: f.source },
     ])
       expect((await render(f.caller, request as never)).status).toBe("failed")
     expect(f.queried()).toBe(0)

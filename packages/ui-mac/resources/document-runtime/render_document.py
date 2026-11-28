@@ -140,7 +140,10 @@ def docx_identity(template, artifact):
     size = twips(first.find(W + 'pgSz'), ('w', 'h'))
     margins = twips(first.find(W + 'pgMar'), MARGINS)
     document = ET.fromstring(artifact.read('word/document.xml'))
-    for section in document.iter(W + 'sectPr'):
+    sections = list(document.iter(W + 'sectPr'))
+    if not sections:
+        raise Mismatch('the document has no section page settings to compare')
+    for section in sections:
         if twips(section.find(W + 'pgMar'), MARGINS) != margins:
             raise Mismatch('page margins differ')
         if twips(section.find(W + 'pgSz'), ('w', 'h')) not in (size, size[::-1]):

@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, test, spyOn } from "bun:test"
+import { afterAll, afterEach, beforeAll, describe, expect, test, spyOn } from "bun:test"
 import { createHash } from "node:crypto"
 import {
+  chmodSync,
   copyFileSync,
   cpSync,
   mkdirSync,
@@ -12,6 +13,9 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { buildOfficeRuntime } from "../../ui-mac/scripts/build-office-runtime"
+import { installDocumentPackages } from "../../ui-mac/scripts/build-document-assets"
+import { officePythonPath } from "../../ui-mac/src/shared/document-resources"
 import { createDocumentRenderer } from "./document-render"
 import { createDocumentInspection } from "./document-check"
 import { createDocumentTool } from "./document-tool"
@@ -218,4 +222,99 @@ for (const failure of ["receipt", "malformed", "process"] as const) test(`Excel 
     expect(result.receipt.diagnostics.join("\n")).toContain("Excel recalculation did not complete")
     expect(result.receipt.diagnostics.join("\n")).not.toContain('"recalculationId"')
   } finally { calculation.mockRestore() }
+})
+
+
+// Integration: the real render entry. The fixed render_document.py runs on the bundled Office Python 3.11.15 with the locked
+// docx/pptxgenjs closure and the bundled templates. LibreOffice is not in the suite: the stand-in below only does the three
+// things render_document.py asks of soffice and writes a real PDF. The template check runs in the same script before
+// conversion; renders through real LibreOffice are one-time evidence (plan.md r6).
+describe("template source of a new Word/PPT file", () => {
+  let python = ""
+  let modules = ""
+  const packages = realpathSync(mkdtempSync(join(tmpdir(), "document-packages-")))
+  beforeAll(async () => {
+    python = officePythonPath(buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" }).dir, process.platform)
+    modules = await installDocumentPackages(packages)
+  }, 600_000)
+  afterAll(() => rmSync(packages, { recursive: true, force: true }))
+  const skills = join(import.meta.dir, "../../ui-mac/resources/factory-skills/office-docs")
+  const load = async () => (await import("../../ui-mac/resources/factory-skills/office-docs/scripts/template.cjs")) as {
+    templateBasis: (kind: string, environment: { templates: string; nodeModules: string }) => Promise<any>
+  }
+  function office() {
+    const f = fixture()
+    const soffice = join(f.root, "soffice")
+    writeFileSync(soffice, `#!/bin/sh
+for argument; do
+  case "$argument" in
+    -env:UserInstallation=file://*) profile="\${argument#-env:UserInstallation=file://}" ;;
+    --terminate_after_init) mkdir -p "$profile/user/basic/Standard" && : > "$profile/user/basic/Standard/Module1.xba" ;;
+  esac
+  [ "$previous" = --outdir ] && cp '${join(import.meta.dir, "../../ui-mac/src/main/fixtures/document-runtime/control.pdf")}' "$argument/source.pdf"
+  previous="$argument"
+done
+exit 0
+`)
+    chmodSync(soffice, 0o755)
+    const environment = f.input.host.environment
+    f.input.host.environment = async (caller) => ({
+      ...(await environment(caller)),
+      python,
+      nodeModules: modules,
+      skills,
+      renderState: { phase: "ready", version: "LibreOffice stand-in", executable: soffice },
+    })
+    const render = createDocumentRenderer({
+      ...f.input,
+      renderScript: join(import.meta.dir, "../../ui-mac/resources/document-runtime/render_document.py"),
+      execute: undefined,
+    })
+    const environmentOf = { templates: join(f.input.assets, "templates"), nodeModules: modules }
+    const bundled = (kind: "docx" | "pptx") => {
+      const manifest = JSON.parse(readFileSync(join(f.input.assets, "assets.json"), "utf8"))
+      return { source: "bundled", path: join(f.input.assets, manifest.templates[kind].path), sha256: manifest.templates[kind].sha256 }
+    }
+    return { ...f, render, environmentOf, bundled }
+  }
+  async function receipt(o: ReturnType<typeof office>, request: Parameters<ReturnType<typeof office>["render"]>[1]) {
+    const result = await o.render(o.caller, request)
+    if (result.status !== "rendered") throw Error(JSON.stringify(result))
+    return result.receipt
+  }
+
+  type Word = "basis" | "property only" | "no theme" | "margin" | "numbered style"
+  async function word(o: ReturnType<typeof office>, variant: Word) {
+    const docx = require(join(modules, "docx"))
+    const basis = await (await load()).templateBasis("docx", o.environmentOf)
+    const { externalStyles, theme, customProperties } = basis.document
+    const document = variant === "property only" ? { customProperties } : variant === "no theme" ? { externalStyles, customProperties } : basis.document
+    const page = variant === "margin" ? { ...basis.section.page, margin: { ...basis.section.page.margin, top: basis.section.page.margin.top + 120 } } : basis.section.page
+    const children = [
+      new docx.Paragraph({ heading: docx.HeadingLevel.HEADING_1, text: "销售汇总" }),
+      new docx.Paragraph({ text: "本季度销售额增长。" }),
+      ...(variant === "numbered style" ? [new docx.Paragraph({ style: "ListNumber", text: "第一项" })] : []),
+    ]
+    const path = join(o.root, "report.docx")
+    writeFileSync(path, await docx.Packer.toBuffer(new docx.Document({ ...document, sections: [{ properties: { page }, children }] })))
+    expect(theme.colors.accent1).toBe("4F81BD")
+    return path
+  }
+
+  test("a report from the docx basis gets the bundled template, with the template's own id and version", async () => {
+    const o = office()
+    const template = await receipt(o, { kind: "docx", path: await word(o, "basis") })
+    expect(template.template).toEqual({ ...o.bundled("docx"), id: "bundled:chinese-report", version: "2" })
+  })
+  test.each([
+    ["property only", "style"],
+    ["no theme", "theme color"],
+    ["margin", "page margins differ"],
+    ["numbered style", "numbered template style ListNumber"],
+  ] as const)("a report with %s is not from the bundled template and the diagnostic names the first difference", async (variant, first) => {
+    const o = office()
+    const result = await receipt(o, { kind: "docx", path: await word(o, variant) })
+    expect(result.template).toBeNull()
+    expect(result.diagnostics.find((line) => line.includes("chinese-report.docx") && line.includes("not matched")), JSON.stringify(result.diagnostics)).toContain(first)
+  })
 })

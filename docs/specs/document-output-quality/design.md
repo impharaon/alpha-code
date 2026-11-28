@@ -9,9 +9,9 @@ spec_version: 1
 review:
   rounds: 1
   reviewed_sha: d07c5aa8a8
-  verdict: "fix-then-freeze; R1 4 Major 4 Minor accepted and corrected; r5 increment (LibreOffice pipe N5, runtime not registered) R1 Codex gpt-6.1-sol xhigh fix-then-freeze on 39858d12a6, 1 Major + 1 Minor corrected in f4e082ff38, orchestrator verified and froze 2026-11-27"
+  verdict: "fix-then-freeze; R1 4 Major 4 Minor accepted and corrected; r5 increment (LibreOffice pipe N5, runtime not registered) R1 Codex gpt-6.1-sol xhigh fix-then-freeze on 39858d12a6, 1 Major + 1 Minor corrected in f4e082ff38, orchestrator verified and froze 2026-11-27; r6 increment (template source, AC-12) R1 Codex gpt-6.1-sol xhigh fix-then-freeze on 1e1975954e (3 Major + 1 Minor corrected in f1b55dd1dc), R2 fix-then-freeze (R2-1 Major corrected in 429c3b4703), orchestrator verified and froze 2026-11-28"
 owners: [owner]
-last_reviewed: 2026-11-27
+last_reviewed: 2026-11-28
 ---
 
 # DESIGN-document-output-quality｜助手文档与设计成品质量 技术设计
@@ -69,7 +69,7 @@ last_reviewed: 2026-11-27
 
 七个适配技能的 frontmatter name 分别固定为 `codepuppy-document-docx`、`codepuppy-document-xlsx`、`codepuppy-document-pptx`、`codepuppy-document-pdf`、`codepuppy-document-frontend-design`、`codepuppy-document-canvas-design`、`codepuppy-document-theme-factory`；路由与技能内引用使用这些名字，不占用目录可安装的 canvas-design 等原名，也不靠顶层 FACTORY_SKILL_IDS 的避让覆盖嵌套技能。
 
-制作路线保留上游知识：新 Word 用 docx 9.16.0；PPT 用 pptxgenjs 4.0.1 的原生图表/表格/备注；Excel 用 openpyxl 和 §4.6 操作；PDF 用 reportlab/pypdf；网页与海报用 frontend-design、canvas-design、theme-factory 的构图与主题指导，以本地 HTML/CSS/JS 为可编辑源，Chromium 导出成品。用户模板走上游“编辑现有容器”的方式，不能为了使用新建库而丢掉母版。无需引入 web-artifacts-builder 的 Claude artifacts 发布脚本、React 工程或在线安装链来完成当前 AC。
+制作路线保留上游知识：新 Word 用 docx 9.16.0；PPT 用 pptxgenjs 4.0.1 的原生图表/表格/备注；Excel 用 openpyxl 和 §4.6 操作；PDF 用 reportlab/pypdf；网页与海报用 frontend-design、canvas-design、theme-factory 的构图与主题指导，以本地 HTML/CSS/JS 为可编辑源，Chromium 导出成品。用户模板走上游“编辑现有容器”的方式，不能为了使用新建库而丢掉母版。没有用户模板时，新 Word/PPT 从随包模板出发的方式见 §4.2「r6 增量」：Word 在 docx 生成器内以模板的样式、主题与页面为底；PPT 按模板版式生成，写完后移植模板的母版、版式与主题并把幻灯片绑定到模板版式；两种生成库都不变。无需引入 web-artifacts-builder 的 Claude artifacts 发布脚本、React 工程或在线安装链来完成当前 AC。
 
 Word 的目录/页眉页脚页码/图片分别落到 docx 的 `TableOfContents`、`Header/Footer/PageNumber`、`ImageRun`；图表按真实数据在本地 HTML/SVG 制作，经同一 Chromium 导出 PNG 后用 ImageRun 插入，不依赖不存在的 docx 原生图表 API。pilot 的 `E-skills/work/make_E_docx.js:33,42,65-66` 正是这些真实入口。Word 的图表本规格未要求可编辑数据；PPT/Excel 则保留各自原生图表和数据。
 
@@ -111,7 +111,7 @@ type DocumentEnvironment = {
 
 ### 4.2 中文模板、字体与离线成品
 
-**模板选择只有一个权威：用户模板/样例优先，否则用随包模板。** 随包至少有中文报告 docx、数据分析 xlsx、汇报 pptx 各一份，模板由应用原创，来源标识和版本进入成品的自定义属性及检查记录。用户指定样式但没有文件时在该模板上调整；不能因未指定行业、页数或配色而要求补填信息。
+**模板选择只有一个权威：用户模板/样例优先，否则用随包模板。** 随包至少有中文报告 docx、数据分析 xlsx、汇报 pptx 各一份，模板由应用原创，来源标识和版本进入成品的自定义属性及检查记录；检查记录里的来源由 render 按本节「r6 增量」的样式身份核对得出，自定义属性只作说明、不作依据。用户指定样式但没有文件时在该模板上调整；不能因未指定行业、页数或配色而要求补填信息。
 
 Word 模板带中文正文/标题样式、A4 页面、目录域、页眉页脚/页码、表格样式；PPT 带中文主题、母版、占位布局、表格和图表配色；Excel 带数字/日期/百分比格式、中文列宽、冻结、打印范围/页眉页脚。它们是起点，不把内容写死成样例。用户给的 Word 通过 OOXML/现有模板编辑保留 styles、section、页眉页脚；PPT 复制模板页并保留 slideMaster/theme/关系；Excel 通过保真保存层修改。不得用重建一份相似配色代替沿用模板。
 
@@ -122,6 +122,161 @@ mac 每次 headless 启动都用应用生成的 FONTCONFIG_FILE：字体目录�
 配置按真实路径生成 XML，而非让模型写配置。fontconfig 的固定形状为 `<dir>随包字体根</dir>`、各系统字体 dir、`<cachedir>私有缓存</cachedir>`，以及 `<alias binding="strong"><family>宋体</family><prefer><family>Noto Serif SC</family></prefer></alias>` 等上述五组名字的替代表。LO profile 的 `org.openoffice.Office.Common/Font/Substitution` 启用 `Replacement:boolean=true`，FontPairs 条目携带 `ReplaceFont:string`、`SubstituteFont:string`、`Always:boolean=false`、`OnScreenOnly:boolean=false`（F-08）；已有字体不强制替换、缺失时屏幕和打印均替换。FONTCONFIG_FILE 是派生绝对路径，必填且仅 mac 的 LO 子进程读取；UserInstallation 用正确编码的 file URI，两平台均必填。Windows 仍用原始系统字体发现加上述私有字体目录，不把该环境变量当作跨平台开关。
 
 HTML 默认产物是单文件 HTML：脚本、样式、图片和 OFL 字体子集内联，图表不依赖在线服务；用户要求多个文件时相对路径自包含。海报保留同样可编辑的 HTML 源并导出 PNG。没有 Google Fonts、CDN、远端 import、fetch 或运行时安装。动态脚本只读本地数据；内置 Chromium 在禁外网状态下渲染，外部引用失败要进入未解决问题，不能联网截图一次当成离线交付。字体子集保留所用字形、Latin/标点和 OFL 随附说明，不用图片替代 PDF/HTML 正文以掩盖缺字。
+
+#### r6 增量：新 Word/PPT 从随包模板出发，回执的模板来源由产品核实（#1761 AC-12，R1/R2 已修正，可冻结）
+
+依据：规格 v1 @ `31cd182e09` BR-10、AC-12；切片八计划 `0953d1cb7c`「现有证据核对」第 3、4 条，及 `4b694d7a3e` plan.md「AC-05/06/12 实测前的产品修正」第 3 条（交回的设计缺口）；第三轮付费记录 `~/.cache/alpha-orch/2026-11-27/impl-1761-ac01-03/r3-paid/runs/`。代码基线 origin/alpha `193d8f65ca`。缺口是：§4.1 让新 Word/PPT 从头生成，本节要求来源进属性与检查记录，§4.4 不许凭声称填 bundled，三处之间没有“从模板出发”的接法，也没有可核实的来源。这是已批准能力的实现缺口，不新增用户步骤或限制。按本次范围，本增量的地面事实与接缝写在本小节，§2 与 §6 总表不改。Excel 已能工作，判定保持不变（见决定二）。
+
+| 编号 | 观察及证据 | 决定所依赖的结论 |
+| --- | --- | --- |
+| F-24（r6） | r3 的 W1–W3、P1–P3 成品都没有 `CodePuppyTemplateSource`，回执 `template` 为 null（计划 `0953d1cb7c` 第 3 条）。W2 记录里出现随包模板路径，但没有用 `externalStyles`（字面计数 0）；P2 调了 12 次 `applyTheme`，用的是自己的配色。现行判定只看这条属性：`render_document.py:34,62-65` 读出属性，`document-render.ts:340-353` 只在它等于 `bundled:<模板文件名>` 时填 bundled，代码里没有写 `"user"` 的分支。给模型的指引只有 `docx/SKILL.md:25`「transfer its page/style settings」、`pptx/SKILL.md:25,63` 的 applyTheme，以及 `WORKFLOW.md:17` 一句不指名的 provenance；environment 只给模板目录（`document-resources.ts:91`，经 `document-generation.ts:71` 返回）。 | 只靠模糊的文字指引，模型没有照做；属性又是任何脚本都能写的。所以属性不能作为来源的依据。 |
+| F-25（r6） | **docx 9.16.0**：npm tarball 的 sha512 与 `resources/document-assets/package-lock.json:30-33` 的 integrity 逐字相同；按这份 lock `npm ci` 装出的 `node_modules/docx` 与 tarball 逐文件相同。`IPropertiesOptions` 有 `externalStyles?: string` 和 `customProperties?: readonly { name: string; value: string }[]`（`dist/index.d.ts:7528-7554,5739-5744`）。传了 externalStyles 时，生成库先放自己的默认样式，再放外部样式（`dist/index.cjs:24323-24337`）；写出时同一 styleId 后者替换前者，即外部样式替换生成库默认样式，`paragraphStyles`/`characterStyles` 再替换前两者（`dist/index.cjs:22056-22058`）。另有 `patchDocument`（`dist/index.d.ts:11771`），以已有 docx 为容器替换 `{{占位}}`，并把容器里每个 XML 部件都重新序列化（`dist/index.cjs:29728`）。 | Word 可以在生成器内以模板样式为底，用户要求改的样式按 id 覆盖。 |
+| F-26（r6） | **pptxgenjs 4.0.1**：tarball 的 sha512 与同一 lock `:134-137` 相同。`PptxGenJS` 类（`types/index.d.ts:14-144`）的可写属性只有 layout、rtlMode、author、company、revision、subject、theme、title，方法只有 stream、write、writeFile、addSection、addSlide、defineLayout、defineSlideMaster、tableToSlides（`:93-143`），没有打开已有文件、导入母版或主题的入口。`ThemeProps` 只有 headFontFace/bodyFontFace（`:1290-1302`）。`makeXmlMaster` 写出唯一一个母版，txStyles 是写死的（`dist/pptxgen.cjs.js:6547-6589`）；`makeXmlTheme` 写死 Office 配色（`:6680-6684`）；writeFile 写出这两个部件（`:7041,7058`）。全文没有 custom properties（`grep -c "customProperties\|custom.xml"` 为 0）。随包 pptx 模板：slideMaster1 关联 `ppt/theme/theme1.xml`（notesMaster 关联 theme2）；母版占位框宽 8229600 EMU，是 python-pptx 的 4:3 默认几何，而幻灯片为 12191695×6858000；母版文字样式只引用 `+mj-*`/`+mn-*` 主题字体；theme1 带应用配色和 Noto Sans SC 的 latin/ea（`build-document-templates.py:75-91`）。 | PptxGenJS 不能在生成时拿到母版，只能写完后移植。随包模板的母版与版式是 4:3 几何放在 16:9 幻灯片上，一旦真正带进成品，就必须先修正（R1 后的决定一）。 |
+| F-27（r6） | **探针**（本次临时目录，已删除）：锁定闭包按上述 lock `npm ci` 安装；模板取 `src/main/fixtures/document-assets/templates/`，其 docx/pptx 摘要 `3fe0b8e1…`/`ea26d246…` 与打包副本相同，是 build-document-assets 的实际产物。比较用 `/usr/bin/python3` 3.9.6 的 `xml.etree.ElementTree.canonicalize(strip_text=True, rewrite_prefixes=True)`。Word：以模板的 `word/styles.xml` 作 externalStyles 生成后，模板的 164 个样式逐个规范形式相等，docDefaults、latentStyles 也相等，没有重复 styleId；生成库另加 18 个样式（TOC1–9、Hyperlink、Footnote/Endnote 共 6 个、Bibliography、LineNumber）；customProperties 和 pgSz/pgMar 按给定值写出。反例：不给 externalStyles、只写伪造的来源属性，得 12 个不同、152 个缺失；用 paragraphStyles 改 Heading1，恰好 1 个不同。PPT：PptxGenJS 写出后，把 `ppt/theme/theme1.xml` 换成模板的这个部件，规范形式与字节都相等；未移植的原始输出，以及按 P2 的做法用 applyTheme 套自己的配色，都不相等。 | 样式身份比对能分开这三种情形，而且能失败。 |
+| F-28（r6） | Word 模板的样式值：Title、Heading1–3、TOCHeading 都是 sz=32（16 pt），Normal 为 11 pt（`build-document-templates.py:49` 把所有无衬线段落样式一律设为 16 pt）。`docx/SKILL.md:39` 现在让模型在 `styles.default` 里重定义各级标题；传了 externalStyles 后，这会替换掉模板的样式（F-25）。 | 模板样式成为新报告的实际样式后，技能不再重定义它们。模板本身的标题层级属于模板内容，见 §10 r6 遗留。 |
+| F-29（r6 R1） | **Word 的主题依赖**：模板样式大量引用主题，例如 `w:themeColor` 有 background1 385 处、text1 214 处、accent1 126 处，`w:asciiTheme`/`w:eastAsiaTheme="major…"` 各 71 处；docDefaults 字体全是 `minor…Theme`；Heading1、Title 同时带 `asciiTheme`/`eastAsiaTheme` 和显式的 Noto 字体，而带主题属性时取主题字体（[MS-OI29500](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/aef3c9a6-5d6c-434b-90b7-85e761fd8e62)）。模板主题：major/minor 为 Noto Sans SC/Noto Serif SC，accent1 为 `4F81BD`，另有 30 个 script 字体。docx 的默认主题是 Calibri Light/Calibri 与 `4472C4`；`IThemeOptions` 可传 name、十二色和 headings/body 的 latin/eastAsia/complexScript/scripts（`dist/index.d.ts:8581-8665`）。**探针**：把模板主题读成 `theme` 传入后，十二色和全部字体项逐项相等；不传则 10 个颜色槽、10 个字体项不同。**编号**：模板的 ListBullet、ListBullet2、ListBullet3、ListNumber、ListNumber2、ListNumber3 分别引用 numId 1、2、3、5、6、7；docx 只有 `numbering.config`，没有导入 numbering.xml 的选项，自己写出的列表 numId 为 1、2（探针），与模板 id 相撞。 | Word 的主题必须经 `theme` 带入，核对也要覆盖主题依赖。模板的编号列表样式无法原样带入，只能排除使用。 |
+| F-30（r6 R1） | **PptxGenJS 如何把幻灯片绑到版式**：幻灯片只通过关系 `../slideLayouts/slideLayoutN.xml` 指向版式，版式的 `p:cSld@name` 就是 defineSlideMaster 的 title；`createSlideMaster` 按 objects 顺序编号（`dist/pptxgen.cjs.js:1580-1606`），占位 idx 为 `100 + 序号`；`genXmlPlaceholder` 写出 `<p:ph idx type hasCustomPrompt/>`（`:6306-6318`），幻灯片上的占位形状带显式 xfrm；占位只支持文字（`:1607-1609`）；页码占位 idx 为 4294967295（`:5667`）。**探针**：按模板版式名和文字占位定义 PptxGenJS 版式并生成两页 deck。移植模板母版、11 个版式和主题，改写内容类型，按版式名改指幻灯片的版式关系，再把 `idx="100+k"` 换成模板版式第 k 个文字占位的原样 `p:ph`。之后下文的统一 pptx 规则判为相符；用 pilot LibreOffice 26.8.3.1 无头转换 rc=0，得 2 页 PDF。对照：同一脚本不移植，判为「母版不同」；只移植主题（r6 初稿的做法）也判为「母版不同」。 | 在 pptxgenjs 4.0.1 上，「写完后移植母版与版式、按版式名与占位序号绑定」可行，而且不改生成库。 |
+| F-31（r6 R1） | **宿主记下的用户文件**：composer 把 Office 附件交给 main，main 以独占创建（`wx`）写到 `<目录>/.codepuppy/attachments/<uuid>/<名>`（`composer-attachment-stage.ts:27-39`）。user 消息带一个名为 `codepuppy-attachment.json` 的部件，内容是 `StagedAttachmentMeta {v,name,mime,size,path,reader}`（`staged-attachment-part.ts`、`attachment-path.ts:14-23,81-92`），引擎把它存成 user 消息的 `files` 条目 `{data, mime, source, name}`（`core/src/session/prompt.ts:108-145`）。ext 能用的 `context.session.context({ sessionID })`（`plugin.ts:269`，插件适配 `adapter.ts:642`）只给最近一次压缩之后的窗口：`core/src/session/store.ts:194` 调 `SessionHistory.load(…, "latest")`，`history.ts:202` 从最近完成的压缩处读起，被压缩的部分只留附件的 MIME 和名字（`:271`），这是 R2-1 指出的。全会话的投影消息由现有分页路由 `GET /api/session/:sessionID/message` 提供（`protocol/src/groups/message.ts:102`，处理器 `server/src/handlers/message.ts:35-80` → `Session.Service.messages`，`core/src/session.ts:144-146`），可按 `type` 过滤、按 cursor 翻页，每页最多 200 条（`message.ts:23-40`）。main 已经在生产代码里经引擎服务句柄 `serverReady`（`ui-mac/src/main/index.ts:701,1135-1138`）和 `x-opencode-directory` 头按 cursor 读它（`chat-archive-uploader.ts:81-83,178-200`）。插件 API 的会话域只挑了 context（`plugin/src/promise/session.ts:201-221`），没有这个读取。@ 点名的文件不作为附件上送，路径留在 user 消息正文里（`composer-autocomplete-core.ts:262-270`）。暂存时只记了 size，没有记录内容摘要。 | 用户候选可以绑定到宿主记下的附件和用户正文里点名的路径，不需要新增端口；模型自己挑的路径不在其中。 |
+
+**决定一：机制取 B，即随技能附带一个应用自有脚本；两种生成库都不变。** 新增 `office-docs/scripts/template.cjs`，模型用 environment 给的绝对路径 require 它。用户没有给模板或样例时：
+- **Word 在生成器内承接模板的样式、主题和页面（R1-2 修正）。** `templateBasis("docx", environment)` 返回四样：模板 `word/styles.xml` 原文；从模板 `word/theme/theme1.xml` 读出的主题，包括十二色、标题与正文的 latin/ea/cs 字体和各文种字体；模板自带的两条来源属性；模板首节的纸张与页边距。模型写 `new Document({ ...basis.document, sections: [{ properties: { page: basis.section.page }, … }] })`，其中 `basis.document` 为 `{ externalStyles, theme, customProperties }`，正好对应 docx 已有的三个选项（F-25、F-29）。模板样式和它引用的主题一起成为成品的底；生成库需要、模板却没有的样式（TOC1–9 等）由生成库补上（F-27）。
+  - 列表只用 docx 的 `numbering`/`bullet`，即 `docx/SKILL.md:35` 的现行规则。模板里带编号的 ListBullet/ListNumber 系列样式不用：它们依赖的模板编号定义 docx 带不进来，编号 id 还会与 docx 自己的列表相撞（F-29）。
+  - 用户没有说明样式时，不重定义模板的样式、主题或页面；用户说明了样式时，只按 id 覆盖要改的那几个，即本节原文的「在该模板上调整」。
+- **PPT 按模板版式生成，写完后移植模板的母版、版式和主题，并把幻灯片绑定到模板版式（R1-1 修正）。**
+  - `templateBasis("pptx", environment)` 读出模板的幻灯片尺寸、主题字体与十二色，以及每个模板版式的名字和文字占位（名字、类型、模板 `p:ph` 原文、几何）；另给出 `slideMasters`，可直接传给 `defineSlideMaster`：每个模板版式一项，`title` 等于模板版式名，`objects` 依次是该版式的文字占位。
+  - 模型写 `for (const m of basis.slideMasters) pres.defineSlideMaster(m)`；每张幻灯片用 `addSlide({ masterName: <模板版式名> })`，文字用 `addText(…, { placeholder: <basis 给的占位名> })`。图表、表格、图片照常按坐标放置，因为 PptxGenJS 的占位只支持文字（F-30）。`basis.slideMasters` 原样传入，不再加背景或形状：移植时 PptxGenJS 的版式会整体换成模板版式，加上的东西会丢。
+  - `writeFile` 之后调 `applyTemplate(deck, basis, environment)`，依次做六步：① 与 applyTheme 相同的整包检查和修补（`apply_theme.cjs:61-80`）；② 删掉 PptxGenJS 写的母版、全部版式和主题，按原字节换成模板的母版、全部版式、它们的关系与媒体及主题部件，并改写 `[Content_Types].xml` 的对应条目；③ 把每张幻灯片的版式关系改指同名的模板版式；④ 幻灯片上 PptxGenJS 写的 `<p:ph idx="100+k" …/>` 换成该模板版式第 k 个文字占位的原样 `<p:ph …/>`，页码、日期、页脚占位按类型换成该版式的同类占位；⑤ 写入模板的来源属性；⑥ 原子发布（`:82-84`）。幻灯片上形状的几何沿用 PptxGenJS 写出的值，也就是 basis 给出的模板几何。新 deck 原来的 `applyTheme` 步骤由它取代。
+  - **随包 PPT 模板的母版与版式改为按本模板的幻灯片尺寸排布**，这是同一调用链上的模板内容修正。现模板的母版和版式是 python-pptx 的 4:3 几何（最宽到 9144000 EMU），放在 12191695 宽的幻灯片上（F-26）；它们现在会真正带进成品，所以构建时把母版和各版式占位的水平位置与宽度，按幻灯片宽度与 9144000 之比缩放，pptx 模板版本升为 2。改动落在 `build-document-templates.py:75-91`，不改本契约。
+- **Excel 不变**：openpyxl 直接打开模板。basis 对 xlsx 只返回模板身份，现有技能可以不调用它。
+- **用户给了模板或样例时**：仍按 §4.1 编辑用户的容器，不调用本脚本。
+
+这个脚本只是帮模型从模板出发，不是可信依据；来源的依据是决定二的内容核对。
+
+```ts
+// <environment.skills>/scripts/template.cjs：CommonJS，应用自有，登记在 document-skills.lock.json 的 applicationFiles
+type BundledTemplateKind = "docx" | "xlsx" | "pptx"            // 即清单 DocumentAssets.templates 的三个键
+type TemplateEnvironment = Pick<DocumentEnvironment, "templates" | "nodeModules">
+type BundledTemplate = {
+  kind: BundledTemplateKind
+  id: string                // 模板自身 docProps/custom.xml 的 CodePuppyTemplateSource，如 "bundled:chinese-report"
+  version: string           // 模板自身的 CodePuppyTemplateVersion；必须等于清单的 version
+  path: string              // 绝对路径：dirname(templates)/assets.json 里该 kind 的 path
+  sha256: string            // 清单值；读到的字节摘要不符即抛错
+}
+type ThemeSlot = "dk1" | "lt1" | "dk2" | "lt2" | "accent1" | "accent2" | "accent3" | "accent4" |
+  "accent5" | "accent6" | "hlink" | "folHlink"                   // 与 apply_theme.cjs:32 同一组槽位
+type DocxThemeColor = "dark1" | "light1" | "dark2" | "light2" | "accent1" | "accent2" | "accent3" |
+  "accent4" | "accent5" | "accent6" | "hyperlink" | "followedHyperlink"   // docx IThemeColorsOptions 的键
+type TemplateThemeFont = { latin: string; eastAsia: string; complexScript: string
+  scripts: Record<string, string> }        // 模板该组 a:latin/a:ea/a:cs 与全部 a:font@script
+type DocxTemplateTheme = {                 // 形状即 docx 9.16.0 的 IThemeOptions（dist/index.d.ts:8581-8665）
+  name: string
+  colors: Record<DocxThemeColor, string>   // 六位十六进制；a:sysClr 取其 lastClr
+  fonts: { headings: TemplateThemeFont; body: TemplateThemeFont }  // 模板 majorFont / minorFont
+}
+type TemplatePlaceholder = {
+  name: string            // 供 addText({ placeholder })：模板占位类型名，同类型第二个起加序号，如 "title"、"body"、"body2"
+  type: "title" | "body"  // PptxGenJS 类型：模板 title/ctrTitle → title，其余文字类（body/subTitle/obj…）→ body
+  ph: string              // 模板版式里该占位的 <p:ph …/> 原文，applyTemplate 换回它
+  x: number; y: number; w: number; h: number   // 英寸；取版式自身 xfrm，没有时沿母版同类占位
+}
+type TemplateLayout = { name: string            // 模板版式 p:cSld@name，在模板内唯一
+  placeholders: TemplatePlaceholder[] }          // 文字占位，按文档顺序，不含 dt/ftr/sldNum/hdr
+type TemplateBasis =
+  | { kind: "docx"; template: BundledTemplate
+      document: { externalStyles: string                                    // 模板 word/styles.xml 原文
+                  theme: DocxTemplateTheme                                   // 模板 word/theme/theme1.xml
+                  customProperties: { name: string; value: string }[] }    // 模板自带的两条来源属性
+      section: { page: { size: { width: number; height: number }           // twip，取模板首节 sectPr 的 w:pgSz
+                         margin: { top: number; right: number; bottom: number; left: number;
+                                   header: number; footer: number } } } }  // twip，取同一 sectPr 的 w:pgMar
+  | { kind: "pptx"; template: BundledTemplate
+      layout: { name: "CODEPUPPY_TEMPLATE"; width: number; height: number } // 英寸，取模板 p:sldSz
+      theme: { headFontFace: string; bodyFontFace: string                   // 模板主题 major/minor 的 latin
+               colors: Record<ThemeSlot, string> }                           // 模板 clrScheme，六位十六进制、无 #
+      layouts: TemplateLayout[]                                             // 模板母版的全部版式，按 sldLayoutIdLst 顺序
+      slideMasters: { title: string                                         // 由 layouts 一一生成，PptxGenJS SlideMasterProps 形状
+        objects: { placeholder: { options: { name: string; type: "title" | "body";
+          x: number; y: number; w: number; h: number } } }[] }[] }
+  | { kind: "xlsx"; template: BundledTemplate }
+/** 读清单与模板，不写任何文件；清单缺该 kind、摘要或版本不符、模板缺所需部件、版式名不唯一时抛 Error，消息写明是哪一项。 */
+declare function templateBasis(kind: BundledTemplateKind, environment: TemplateEnvironment): Promise<TemplateBasis>
+/** 只用于按 basis.slideMasters 生成、PptxGenJS 刚写出的 deck：按决定一的六步移植模板母版、全部版式与主题并绑定幻灯片，
+ *  写入模板的 docProps/custom.xml（连同 [Content_Types] Override 与根关系，形状同 build-document-templates.py:13-25），原子发布到 outPath（默认 deckPath）。
+ *  任一检查不过即抛 Error，deck 不变：applyTheme 的颜色/虚线检查；有幻灯片的版式名不在 basis.layouts；占位 idx 超出该版式的文字占位；
+ *  页码/日期/页脚占位在该模板版式上没有同类占位。 */
+declare function applyTemplate(deckPath: string, basis: Extract<TemplateBasis, { kind: "pptx" }>,
+  environment: TemplateEnvironment, outPath?: string): Promise<void>
+```
+
+**决定二：回执的 `template` 由 render 对成品做样式身份核对得出；自定义属性只作说明。** render 依次核对候选模板，看「该模板带给成品的部分」是否原样在成品里。先核用户候选，再核同种类的随包模板；第一个对上的写进回执，都对不上则为 null。用户候选的来源见下文，`templatePath` 只能在其中选择。
+
+| 种类 | 成品必须原样带着的部分（规范形式相等）；随包和用户候选用同一条规则 |
+| --- | --- |
+| docx（R1-2） | ① 候选 `word/styles.xml` 的每个 `w:style`（按 `w:styleId` 对应）及 `w:docDefaults`；成品可以多出生成库需要的样式。② 主题依赖：成品主题十二色的解析值（`a:srgbClr@val`，`a:sysClr` 取 `lastClr`）与候选相等；major/minor 的 latin、ea、cs，以及候选列出的每个 script 字体都相等。WordprocessingML 样式只经 themeColor/themeFill/themeTint/themeShade 和 `*Theme` 字体属性引用主题（F-29），所以 fmtScheme 不比。③ 页面：成品每一节的 `w:pgMar` 六项（top/right/bottom/left/header/footer）等于候选首节；`w:pgSz` 等于候选首节，或者是其宽高互换（横向节）。④ 成品没有段落使用候选里带 `w:numPr/w:numId` 的样式。 |
+| pptx（R1-1） | 成品的每个幻灯片母版都等于候选的某个母版，且两者关联的主题部件相等；每张幻灯片的版式都等于该候选母版的某个版式；幻灯片上每个占位的（type，缺省 obj；idx，缺省 0）都在它的版式上存在。比较母版时去掉 `p:sldLayoutIdLst`（保留哪些版式由内容决定）；母版、版式里关系命名空间 `http://schemas.openxmlformats.org/officeDocument/2006/relationships` 下的属性值，换成目标的身份：包内目标为该部件字节的 sha256，外部目标为 `external:` 加 Target。**只有主题相等不得出 bundled**，即「母版与配色来自这份模板」。 |
+| xlsx | **不变**：成品的 `CodePuppyTemplateSource` 等于 `bundled:<模板文件名>`（现行 `document-render.ts:341-342`）。 |
+| pdf、html、design | 没有模板，恒为 null。 |
+
+- **规范形式**：按命名空间解析后，用 `xml.etree.ElementTree.canonicalize(…, strip_text=True, rewrite_prefixes=True)`，与 F-27、F-30 探针的比较方式相同。Office CPython 3.11.15（`office-runtime.lock:4`）的标准库自带该函数。
+- **用户候选只来自宿主记下的、用户在本会话里提供或点名的文件（R1-3）。** 会话取调用者 Tool.Context 的 sessionID。消息读取用全会话的投影消息，不用只看压缩后窗口的 `session.context`（R2-1，F-31）：ext 经 DocumentHost 桥请求 `userFiles`，main 用现有分页路由 `GET /api/session/:sessionID/message?type=user` 翻完全部页，只把候选回给 ext（契约见下）。
+  - **附件**：本会话 user 消息里名为 `codepuppy-attachment.json`、经 `stagedAttachmentOf` 校验通过的部件。路径为 `attachmentAbsolutePath(location.directory, meta.path)`，即 main 独占创建的 `.codepuppy/attachments/<uuid>/<名>`。reader 为 word 的对应 docx，powerpoint 的对应 pptx。文件大小必须等于记录的 `size`，否则视为已被改动，不算候选。
+  - **点名**：`templatePath` 的工作区相对 POSIX 路径或绝对路径，逐字出现在本会话某条 user 消息的正文里。composer 的 @ 文件点名和用户手打的路径都留在正文里。
+  - `templatePath` 只在这两类里选一个；省略时，本会话里同种类的全部附件都是候选，新近消息优先。其它路径（包括模型自己另存的副本）不算候选，写一条诊断。与成品是同一文件的也不算。消息读不到时没有用户候选，写诊断。
+  - 不新增用户动作或必填项；接缝上只在 DocumentHost 加一个窄请求（R15f，下方契约），读的是现有路由，不改上游包。附件的身份由宿主独占创建的 uuid 路径和记录的 size 给出，内容摘要在 render 时计算，写进回执；点名文件的身份是用户正文里的那条路径。要在暂存时就记下内容摘要，得改 #1553 冻结的 `StagedAttachmentMeta`，本次不做（§10 r6 R1）。
+
+```ts
+// R15f（r6 R2）：§4.8 DocumentHost 增加；沿现有 DocumentHostRequest/Reply 桥的 `user-files` 请求，main 是唯一生产者
+type DocumentUserFile =
+  | { via: "attachment"; messageID: SessionMessage.ID
+      path: string            // attachmentAbsolutePath(caller.location.directory, meta.path)
+      size: number            // StagedAttachmentMeta.size
+      reader: "word" | "excel" | "powerpoint" | "pdf" }   // 值同 attachment-path.ts:12 的 AttachmentReader；util 契约不反向依赖 ui-mac，ext 按 kind 过滤
+  | { via: "message-path"; messageID: SessionMessage.ID
+      path: string }          // 请求里的 templatePath；它的工作区相对 POSIX 路径或绝对路径逐字出现在这条 user 消息正文里
+type DocumentHost = { /* §4.8 既有成员 */
+  userFiles(input: { caller: { location: Location.Ref; sessionID: Session.ID }; templatePath?: string }): Promise<DocumentUserFile[]>
+}
+```
+
+  - **main 的读法**：caller 由 ext 的 Tool.Context 绑定，经既有桥核对，只能读调用者自己的会话。用 `serverReady` 的服务句柄和 `x-opencode-directory: caller.location.directory`，请求 `GET /api/session/:sessionID/message?type=user&limit=200`，第一页带 `order=asc`；之后各页带上一页的 `cursor.next`，`type` 与 `limit` 保持不变，但不再带 `order`（路由拒绝 cursor 与 order 同给，`server/src/handlers/message.ts:38-39`）；一直翻到没有 `cursor.next`。路由每页最多 200 条，只能分页读完，本设计不另设页数上限。请求不带 `experimental-media-uri`，所以附件部件带着 `data`。附件按消息顺序全部返回；点名只返回正文里最近一条逐字出现 `templatePath` 的消息。返回结果只含候选，不回传消息正文或其它附件字节。
+  - **失败**：服务未就绪、路由返回非 2xx 或形状不符时，promise 拒绝并带原因；ext 把它当作「没有用户候选」，写一条诊断，接着核随包模板，不挡交付。
+- **谁做什么**：ext 的 `document-render.ts` 组装候选。用户候选按上一条从本会话的消息里得出，每个都按与 `path` 相同的规则经 `resolveWorkspaceFile` 解析并计算摘要；随包候选取 `readDocumentAssets(input.assets).templates[kind]`。候选按上述顺序写进 `render.json`。固定渲染脚本 `render_document.py` 把每个候选复制进 job，核对摘要，在同一份快照上做核对，只返回中选候选的序号；随包候选另返回它自身属性里的 id/version。脚本不能引入候选以外的路径。核对的异常一律变成诊断，不改变 render 的结果状态。
+- **属性**：随包 docx 由 basis 的 customProperties 写入属性，pptx 由 applyTemplate 写入，用来在 Office 的文件属性里说明来源。如果成品属性声称的随包标识没有对上，或者成品对上了随包模板、属性却缺失或不同，只加一条诊断，不据此填写来源。
+
+**决定三：移植或核对失败都不挡交付，沿 §4.4/§4.5 的未解决问题报告。**
+
+| 环节 | 失败 | 处理 |
+| --- | --- | --- |
+| `templateBasis` | 清单缺该 kind，摘要或版本不符，模板缺部件 | 抛错，不写文件。技能照常用生成库默认值做出并交付成品，在检查报告的 remaining 里写「未能从随包模板出发」及原因。环境解析时 `readDocumentAssets` 已核过全部摘要（`document-resources.ts:82`），所以只有启动后资源被改动才会走到这里。 |
+| `applyTemplate` | 不是按 basis 生成的 PptxGenJS deck；命中 applyTheme 已有的颜色/虚线检查；有幻灯片没用 basis 的版式；占位无对应 | 抛错，deck 不变，消息点名是哪张幻灯片、哪个占位。按消息改正后重新生成；改不了时交付已写出的 deck，并同样报告。 |
+| render 的 `templatePath` 形状 | 不是绝对路径，或者种类不是 docx/pptx | 按 §4.4 的现行规则返回 invalid-input，不做 I/O。 |
+| 用户候选绑定不成立 | `templatePath` 既不是本会话的附件，也没有在本会话的 user 正文里点名；附件大小与记录不符；`userFiles` 被拒（服务未就绪、路由出错） | 不算候选，写诊断，接着核随包模板；render 状态不变。 |
+| render 的候选 | 不存在、是软链、超出工作区、与成品是同一文件、读不出、核对时已改变、容器种类不符、XML 解析失败 | 跳过该候选，写一条诊断，接着核下一个；render 状态不变。 |
+| 没有对上应沿用的模板 | — | `template` 为 null（或者是另一个候选），诊断写明哪个候选、哪一部分首先不同。给了 `templatePath` 回执却不是 user，或者未说明样式的新 Word/PPT 回执不是 bundled 时，助手在检查报告的 remaining 里写明。用户说明了样式、在随包模板上按 id 调整过的成品核对不中，是预期结果，只留诊断，不算未解决问题。 |
+
+**实施须交付的、可失败的证明**（用例写在 plan.md，都走真实 render 入口）：
+1. Word：用 basis 生成的 docx 得到 bundled 回执，带 id/version。下列各得 null：只写伪造属性、不用 externalStyles 的 docx（F-27 反例）；有 externalStyles 但不传 `theme` 的 docx（R1-2 的假通过）；改了页边距的 docx；有段落用 ListNumber 样式的 docx（F-29）。
+2. PPT：按 basis 生成并经 applyTemplate 的 deck 得 bundled。下列各得 null：**同一生成脚本去掉 applyTemplate 调用（移除臂，R1-4）**；只移植主题（r6 初稿的做法）；移植后再用 applyTheme 套自己的配色。
+3. 用户模板：本会话附件里的用户模板，编辑后得到的 deck 得 user，`supplied.via` 为 attachment；**先上传模板，再触发一次上下文压缩（现有 `session.compact`），之后 render，回执仍得 user（R2-1，一次性证明，不需要用户操作）**；`templatePath` 指向模型另存的同内容副本（既不是附件，也没在正文点名）时不得 user（R1-3 的反例）；用户正文点名的工作区模板得 user，`via` 为 message-path；`templatePath` 指向成品自己时不得 user；PptxGenJS 从头生成的 deck 即使带同一 `templatePath` 也得 null。
+4. AC-12 的真实默认模型证据：沿切片八计划的 W 任务（未说明样式）与 T1（用户模板）读回执。
+
+| 本增量依赖的能力 | 已有可调用符号或决定的 raise |
+| --- | --- |
+| 随包模板的文件与身份 | `DocumentAssets.templates`（`document-resources.ts:8-13`），由 `build-document-assets.ts:52-53` 生产、`readDocumentAssets`（`:21-64`）校验；模板自带的来源属性由 `build-document-templates.py:7-28` 写入；environment 的 templates/nodeModules/skills（`document-resources.ts:88-91`，经 `document-generation.ts:71` 返回） |
+| Word 在生成器内承接模板 | docx 9.16.0 的 externalStyles、theme、customProperties 与 section page（F-25、F-29） |
+| PPT 写后移植母版、版式与主题并绑定幻灯片 | PptxGenJS 的 defineSlideMaster/addSlide({masterName})/addText({placeholder})（F-30），PptxGenJS 闭包里的 JSZip（`apply_theme.cjs:27-30`），applyTheme 的整包检查与原子发布（`:55-85`） |
+| 从模板出发的脚本 | **R15a**：`template.cjs` 的 templateBasis/applyTemplate（上述契约），登记进 lock 的 `applicationFiles`，受 `factory-skills.test.ts:276-278` 的清单守卫 |
+| 随包 PPT 模板的几何 | **R15e**：`build-document-templates.py:75-91` 按幻灯片宽度缩放母版和各版式占位的水平几何，pptx 模板版本升为 2（`build-document-assets.ts:52` 的版本值随改） |
+| 渲染请求带用户模板 | `RenderRequestSchema`（`codepuppy-document.ts:194`）、`isRenderRequest`（`:129-133`）、`document-tool.ts:58-60`；**R15b**：§4.4 的 `templatePath` 字段与校验，以及 `context-injection.ts:299` 的工具说明 |
+| 用户候选的宿主记录（R2-1） | 现有：全会话投影消息路由 `GET /api/session/:sessionID/message`（`protocol/src/groups/message.ts:102`；`server/src/handlers/message.ts:35-80`），main 经 `serverReady`（`ui-mac/src/main/index.ts:701`）按 cursor 读取，做法同 `chat-archive-uploader.ts:178-200`；暂存附件部件名 `STAGED_ATTACHMENT_PART_NAME`（`staged-attachment-part.ts`）、`stagedAttachmentOf`/`attachmentAbsolutePath`（`attachment-path.ts:76-92`）。**R15f**：§4.8 的 DocumentHost 增加 `userFiles`，作为现有 DocumentHostRequest/Reply 桥上的窄请求 `user-files`；生产者是 main，调用者是 ext 的 `createDocumentRenderer`（render 时调用，§4.5 的补查 render 也走同一路径）。不改上游包，不扩插件 API |
+| 样式身份核对与回执 | `resolveWorkspaceFile`（`workspace-file.ts:31-61`）、`readDocumentAssets`、`render_document.py` 的快照（`:32-33`）、CPython 的 `xml.etree.ElementTree.canonicalize`；**R15c**：render.json 候选（含用户候选的 supplied 记录）、用身份核对替换 `render_document.py:34,62-65` 的 docx/pptx 属性判定（xlsx 照旧）、`document-render.ts:340-353` 的派生、§4.4 的回执类型及其校验（`codepuppy-document.ts:72,155`） |
+| 检查记录与补查 | 现有：`writeDocumentRecord(…/receipt.json)`（`document-render.ts:356`）；`DeferredDocumentCheck.request` 经 `isRenderRequest` 持久化（`codepuppy-document.ts:175`），带上 `templatePath` 不需改动 |
+| 技能文字 | **R15d**：`docx/SKILL.md:25,39`、`pptx/SKILL.md:23-25,60-63`（含 defineSlideMaster 自定版式的现行指导）、`WORKFLOW.md:17` 改写为上述具体调用和 `templatePath`；lock 里的摘要随之更新 |
+| 未解决问题报告 | 现有：`DocumentCheckReport.remaining`（§4.5）、回执 diagnostics（§4.4） |
+
+- **落点**：脚本在 ui-mac 随包资源 `factory-skills/office-docs/scripts/` 下。docx、pptx 两个技能共用它，所以不放进 `pptx/scripts/`；它与 `apply_theme.cjs` 共用同一个整包处理过程，不再复制一份。只读消费清单与模板，清单仍是唯一拥有者，模板标识与版本仍以模板自身属性为准（K2 不变）。核对放在既有固定渲染脚本里，经原 Location 受围栏的执行面运行；契约归 util 的 `codepuppy-document.ts`。用户候选由 main 经现有的全会话消息路由读出，再经既有 DocumentHost 桥交给 ext（R15f）；#1553 的附件元数据读取函数只读使用，不改它的形状。插件 API 和上游包不动（ADR-004/ADR-044）。不新增模块，`constraints.md:31` 的既有偏离不涉及。
+- **被否决的替代**：A，只靠技能文字、由模型写属性：属性可伪造（F-27 的反例），与 §4.4 冲突，且 r3 中模型没有照模糊的文字去做（F-24）。C，新 Word/PPT 复制模板再改容器：要改 §4.1 的生成库选择，而 B 在锁定版本上可行。docx `patchDocument` 以模板为容器：要在模板里加占位符，会把整包每个 XML 部件都重新序列化（`dist/index.cjs:29728`），还要整体换掉 AC-01 已达标的 Document 写法。Word 写完后整份替换 styles.xml：会丢掉内容要用的 18 个生成库样式（F-27），也会抹掉用户要求的调整。PPT 只移植主题（r6 初稿）：只能证明配色，证明不了 deck 用了模板（R1-1）。PPT 不用占位、全按坐标放形状，再挂到模板版式：版式只成了名义，标题不再是占位。把模板编号定义带进 Word：docx 没有导入 numbering.xml 的选项，自己分配的 numId 还与模板相撞（F-29），只能排除这些样式的使用。用户候选只看内容相等：模型可以另存一份成品副本冒充用户模板（R1-3）。暂存附件时记录内容摘要：要改 #1553 冻结的 `StagedAttachmentMeta`，而独占创建的 uuid 路径加 size 已经能排除评审指出的副本情形。用户候选读 `session.context`：只看最近一次压缩之后的窗口，压缩后会丢掉用户候选（R2-1）。给插件 API 加 `message.list`：要改上游的 core/plugin 包，与 ADR-004/ADR-044 冲突，而 main 已经能读现有路由。ext 自己缓存见过的附件：同一事实就有了第二份存储。用宿主签名或口令证明来源：模型的 shell 能执行的东西它都能伪造，只有内容身份本身就是事实。在 environment 里加模板条目字段：要改 DocumentEnvironment 及其桥接校验多处，而脚本读同一份清单就够了。
 
 ### 4.3 LibreOffice 固定文件、准备与状态
 
@@ -161,6 +316,8 @@ type RenderRequest = {
   outputPath?: string              // 仅 design 必填，目标 PNG；其它种类不传
   dpi?: number                     // PDF/Office 默认 144，有限正数，无人为上限
   viewport?: { width: number; height: number } // HTML/design；正整数
+  templatePath?: string            // r6：仅 docx/pptx，可选；在本会话用户提供或点名的文件中选定成品沿用的那一份（§4.2 r6），
+                                   // 绝对路径，按 path 的同一工作区规则解析；只用于来源核对，不参与成品身份
 }
 type DocumentToolInput =
   | { action: "environment" }
@@ -179,9 +336,13 @@ type RenderReceipt = DocumentArtifactRecord & {
   id: string; revision: 0 | 1
   renderer: "libreoffice-pdfium" | "pdfium" | "chromium"
   rendererVersion: string; pages: RenderPage[]; pageCount: number
-  template: { source: "bundled" | "user"; path: string; sha256: string } | null
-  diagnostics: string[]             // 含替代字体、外部引用失败，不等于视觉检查
+  template: RenderTemplateSource | null   // r6：由 §4.2 r6 的样式身份核对得出
+  diagnostics: string[]             // 含替代字体、外部引用失败、模板核对未中，不等于视觉检查
 }
+type RenderTemplateSource =         // r6
+  | { source: "bundled"; id: string; version: string; path: string; sha256: string } // id/version 取模板自身属性
+  | { source: "user"; path: string; sha256: string                                   // path 为解析后的真实路径
+      supplied: { via: "attachment" | "message-path"; messageID: SessionMessage.ID } } // R1-3：宿主记下的那条 user 消息
 type RenderResult =
   | { status: "rendered"; receipt: RenderReceipt }
   | { status: "pending"; checkId: string; artifact: DocumentArtifactRecord;
@@ -194,9 +355,9 @@ type DocumentToolMetadata = {
 }
 ```
 
-所有字段经 schema 验证；格式须与文件/容器一致，非法参数不执行 I/O；路径沿现有工作区授权与真实路径校验，不带入预览器的文件/页数上限。dpi、viewport 只定义本请求所需精度/画布，不新增产品选项。HTML 未给 viewport 时默认 1440×900 CSS px；design 未给时从源声明的画布尺寸取，源也未声明则助手按任务选择尺寸。Office/PDF 每页按 144 dpi 全量栅格化；网页按完整 scrollHeight 分段出图（片段高为 viewport.height），不能只截首屏。图片不因工具上下文容量而被省略；页多时模型逐批 Read。设计导出 PNG 是完整画布成品，另可分片检查，不能只交第一片。
+所有字段经 schema 验证；格式须与文件/容器一致，非法参数不执行 I/O；`templatePath`（r6）不是绝对路径，或者 kind 不是 docx/pptx 时传了它，同样属于非法参数；路径沿现有工作区授权与真实路径校验，不带入预览器的文件/页数上限。dpi、viewport 只定义本请求所需精度/画布，不新增产品选项。HTML 未给 viewport 时默认 1440×900 CSS px；design 未给时从源声明的画布尺寸取，源也未声明则助手按任务选择尺寸。Office/PDF 每页按 144 dpi 全量栅格化；网页按完整 scrollHeight 分段出图（片段高为 viewport.height），不能只截首屏。图片不因工具上下文容量而被省略；页多时模型逐批 Read。设计导出 PNG 是完整画布成品，另可分片检查，不能只交第一片。
 
-首次 render 省略 checkId、revision 默认 0，工具分配并返回 checkId；修正后的 render 带同一 checkId、revision=1，必须属于当前会话/Location 的同一成品。renderId 每次新分配，工具不把重渲染当成新一次修正；原始检查、修正、复核的身份由此闭合。环境查询不是生成完成回执，template 字段取实际选中模板的来源记录和哈希，未知时为 null，不能凭模型口头声称填入 bundled。
+首次 render 省略 checkId、revision 默认 0，工具分配并返回 checkId；修正后的 render 带同一 checkId、revision=1，必须属于当前会话/Location 的同一成品。renderId 每次新分配，工具不把重渲染当成新一次修正；原始检查、修正、复核的身份由此闭合。环境查询不是生成完成回执，template 字段取实际选中模板的来源记录和哈希，未知时为 null，不能凭模型口头声称填入 bundled。r6 起，docx/pptx 的这条记录只由 §4.2 r6 的样式身份核对得出：成品的自定义属性只是说明，请求里的 `templatePath` 只在宿主记下的、本会话用户提供或点名的文件中选择，二者都不是依据；核对失败只写诊断，不改变 render 状态。xlsx 维持现行属性判定。
 
 DocumentArtifactRecord 只指向已核实存在、位于授权工作区的文件，不把请求中的目标路径当作已生成。Office 的 sourcePath/artifactPath 是同一成品，design 则分别是可编辑源与已导出的 PNG。rendered 回执、LO pending 记录以及失败但成品仍存在的结果都把该 record 投影到工具返回的 DocumentToolMetadata；工具 part 仍正常完成，内部 status 说明检查失败，不能把“检查未完成”变成“文件未生成”。元数据随现有工具 part 持久化，具体面板消费者见 §4.8；检查图不登记为用户成品。
 
@@ -582,6 +743,13 @@ K1：权限档位权威不变。K2：下载、环境、技能发现、视觉、E
 | r5 R1：N5 之后逐条拒绝用户默认 profile（`$HOME/Library/Application Support/LibreOffice/4`）的确切管道名，管道名按 LibreOffice 规则在渲染时推算 | F-23；R1-1。否决：不排除、把它记作入站残余（实测可截获并吞掉用户的打开请求）；把放行行改成只列产品 job 的名字（job 的 hash 在运行时才产生）；把用户路径直接写进 profile（只需要 hash，不暴露路径） |
 | r5：mac 运行时包目录去掉 `.app` 扩展名 | F-22。否决：展开后 `lsregister -u`（每次执行都会重新登记）；改 Info.plist 或删除 PlugIns（破坏封装签名） |
 | r5：Windows 不需要对应改动 | 围栏只在 darwin 上存在；MSI 只读解包不写文件关联 |
+| r6（R1 修正后）：新 Word/PPT 从随包模板出发的机制取 B，生成库不变。Word 在生成器内承接：`templateBasis("docx")` 给出 docx 的 externalStyles、theme、customProperties 与页面。PPT 按 basis 的模板版式用 PptxGenJS 生成，writeFile 之后由 `applyTemplate` 移植模板的母版、全部版式与主题，按版式名和占位序号把幻灯片绑定到模板版式，并写来源属性。初稿只移植主题，已撤回。Excel 不变 | F-24..F-30（docx 9.16.0、pptxgenjs 4.0.1 与 lock integrity 相同，文件与行号见 §4.2 r6）。否决：A（属性可伪造，与 §4.4 冲突）；C（要改 §4.1 的生成库选择，而 B 可行，F-30）；patchDocument（要加占位符、整包重新序列化）；Word 写后整份替换 styles（丢 18 个样式、抹掉用户调整）；PPT 只移植主题（R1-1）；PPT 全按坐标放形状（版式只剩名义） |
+| r6（R1 修正后）：回执 `template` 由 render 的样式身份核对得出，先核用户候选，再核同种类的随包模板，随包与用户用同一条规则。docx 比样式、docDefaults、主题依赖、页面和编号样式的使用；pptx 比母版、主题、版式和占位绑定，只有主题相等不得出 bundled。用户候选只来自宿主记下的本会话附件或 user 正文里点名的路径，`templatePath` 只在其中选择；回执带 `supplied`。自定义属性只作说明；随包回执带模板自身的 id/version；xlsx 维持属性判定 | F-27、F-29、F-30 的正反臂；F-31 的宿主记录。规格 AC-12 后半句「母版与配色来自这份模板」，以及本设计 §4.2 原文「来源标识和版本进入…检查记录」 |
+| r6 R1：随包 PPT 模板的母版与版式按本模板的幻灯片宽度缩放水平几何，pptx 模板升为版本 2 | F-26：4:3 几何（最宽 9144000 EMU）放在 12191695 宽的幻灯片上；母版和版式现在会真正带进成品 |
+| r6 R1：Word 不用模板里带编号的列表样式，核对把这些样式的使用判为不中 | F-29：docx 没有导入 numbering.xml 的选项，自己分配的 numId 1、2 与模板的 1、2、3、5、6、7 相撞，所以排除使用，不带入编号 |
+| r6 R1：用户附件的身份用宿主独占创建的 uuid 路径加记录的 size，内容摘要在 render 时计算；不改 #1553 的 `StagedAttachmentMeta` | F-31；评审指出的情形是模型另存副本，副本既不是附件也没被点名，排除它不需要摘要 |
+| r6 R2：用户候选改读全会话的投影消息——main 经现有 `GET /api/session/:sessionID/message?type=user` 按 cursor 翻完全部页，结果经 DocumentHost 的新窄请求 `userFiles`（R15f）交给 ext；不用只看压缩后窗口的 `session.context`，不扩插件 API | F-31：`store.ts:194`/`history.ts:202,271` 说明 context 只给压缩之后的窗口；路由在 `protocol/src/groups/message.ts:102`，main 已用同一路由（`chat-archive-uploader.ts:178-200`）；插件 API 会话域没有这个读取（`plugin/src/promise/session.ts:201-221`），要加就得改上游包（ADR-004/ADR-044） |
+| r6：移植或核对失败不挡交付 | §4.4「检查未完成不等于文件未生成」、§4.5 remaining；`templatePath` 形状错误沿现有 invalid-input，其余一律只写诊断 |
 
 | 轮 / 审查版本与范围 | 审计方 | finding 及处置 | 改了什么 / 验证证据 | 没改的及去向 |
 | --- | --- | --- | --- | --- |
@@ -670,6 +838,38 @@ r5 R1 修正核对回执（Claude Opus 5.5）：`bin/check-light` exit 0（NUL �
 
 **R1 修正文档验证回执**：Codex / GPT-6 核对 review 字段、十项处置和冻结范围；`git fetch -q origin && git show origin/alpha:docs/specs/connector-launchers/design.md` exit 0，读取到 #1766 的冻结输入，未 merge/rebase。ui-mac 的 `bun test src/main/old-name-scan.test.ts` exit 0（10 pass / 0 fail），两份改动文档的 `check-doc-links.py` exit 0（426 links），`git diff --check` exit 0。官方 `check_repo(..., changed_since="origin/alpha")` 对本设计 0 finding，仓级仍为既有 71 errors / 250 warnings（索引/跨仓引用等），未顺带修整。仅更新生成器产出的本设计索引行状态为 frozen，不收其它索引漂移。未启动应用/窗口程序，未跑可选重算替代或付费实测。
 
+### r6：新 Word/PPT 从随包模板出发，回执的模板来源由产品核实（#1761 AC-12）
+
+依据：§4.2「r6 增量」开头所列的规格、计划与记录；代码 origin/alpha `193d8f65ca`。本轮只改 §4.1 一句、§4.2 原文一句及新增的 r6 小节（含 F-24..F-31 和本增量的接缝表；F-29..F-31 为 R1 补充），以及 §4.4 的 `RenderRequest.templatePath`、`RenderReceipt.template` 的类型和两句校验/派生说明，外加本节。按本次范围，§2、§6 总表不改；本增量的事实与接缝只写在 §4.2 r6。
+
+探针回执（Claude Opus 5.5，本 worktree `193d8f65ca`，fresh 临时目录，结束后已按字面路径删除）：从 npm 取 docx-9.16.0.tgz 与 pptxgenjs-4.0.1.tgz，sha512 与 lock 的 integrity 逐字相同；按 lock `npm ci --ignore-scripts` 的闭包，`diff -rq` 与两个 tarball 相同（pptxgenjs 只多出其嵌套 node_modules）。模板取 fixture 的 docx/pptx，摘要与 `/private/tmp/alpha-1761-r11/package-copy` 打包副本相同。随后用 `node -e` 生成，用 `/usr/bin/python3 -I -c` 比较：正臂和两个反臂的结果见 F-27，各命令 exit 0。没有启动 LibreOffice、桌面应用或 Electron，没有付费调用。比较用的是系统 Python 3.9.6，产品的 Office CPython 是 3.11.15。
+
+**传播记录**：本轮改了 §4.4 的 `RenderRequest`/`RenderReceipt.template` 形状和来源判定约定。执行 `grep -rn "CodePuppyTemplateSource\|RenderReceipt\|RenderRequest\|templateSource" docs --include=*.md`，命中只有本设计与同目录 plan.md。plan.md 的命中是实施记录和切片八计划里对旧判定的描述（如 `0953d1cb7c` 第 4 条），由实施会话在其计划节引用本增量，不在本文修改。计划中的 `score_template.py` 读 `template.source`，新形状仍有这个字段。其它设计零命中。
+
+**r6 R1 独立审查与处置**：审查对象为 `1e1975954e` 的 r6 增量。审查方 Codex / gpt-6.1-sol，只读、非作者，用内存探针核对，结论 **FIX-THEN-FREEZE**（3 Major、1 Minor；原文 `~/.cache/alpha-orch/2026-11-27/review/review-1761-template-source-design.out`）。编排器转达四项全部采纳，修正后冻结。已定事项不重开：§4.1 的生成库、编辑用户容器的路线、Excel、LibreOffice。
+
+| finding / 级别 | 处置与最小修正 | 核对证据 / 遗留 |
+| --- | --- | --- |
+| R1-1 Major：PPT 把「采用模板」缩成了「主题相同」，母版、版式仍是 PptxGenJS 的 | **采纳并修正**。PptxGenJS 保留。basis 给出模板版式和文字占位，并提供 `slideMasters`；applyTemplate 移植模板母版、全部版式及其关系、媒体和主题，按版式名把幻灯片关系改指模板版式，按 `100+k` 序号把占位换成模板 `p:ph`，页码类占位按类型对应。pptx 核对改为母版、主题、版式、占位绑定一起比，随包与用户同一规则，只有主题相等不得出 bundled。随包 pptx 模板的母版与版式按幻灯片宽度缩放（版本 2） | F-30：pptxgenjs 4.0.1 的绑定入口（关系与 `100+idx`）；探针绑定后相符，pilot LibreOffice 26.8.3.1 渲染 rc=0、2 页；不移植或只移植主题都判为「母版不同」。不是做不到，所以没有退回只比主题 |
+| R1-2 Major：Word 相同的 styles.xml 不等于相同的有效样式；模板样式引用主题，而成品仍是 Calibri 与 `4472C4` | **采纳并修正**。basis 经 docx 已有的 `Document.theme` 带入模板主题（十二色与各组字体）。docx 核对增加主题依赖（颜色解析值、latin/ea/cs/script 字体）和已承诺的页面参数（每节 pgMar 六项、pgSz 或其横向互换）。审查附注里的 ListNumber（numId=5）：docx 带不进模板编号，且 numId 相撞，所以排除使用——技能列表只用 docx 的 numbering/bullet，核对把带 `numPr/numId` 的模板样式出现在段落上判为不中 | F-29：带 theme 时十二色与全部字体项逐项相等；不带 theme、改页边距、用 ListNumber，分别判为主题颜色不同、页面不同、使用了编号样式；横向节仍相符 |
+| R1-3 Major：模型自己选的 `templatePath` 指向成品副本时会得到 user | **采纳并修正**。用户候选只来自宿主记下的本会话记录：附件，即 main 独占创建的暂存文件加记录的 size；或者 user 正文里逐字点名的路径。`templatePath` 只在其中选择，省略时核对本会话同种类的全部附件。回执带 `supplied {via, messageID}`。绑定不成立时为 null 加诊断，不挡交付。不新增用户动作、必填项或接缝 | F-31：消息读取、附件元数据和存储形状都是现有符号。存储形状按代码推断，未在引擎里跑过，见下表 |
+| R1-4 Minor：PPT 缺少「去掉 applyTemplate 调用」的移除臂 | **采纳并修正**。§4.2 r6 证明 2 增加：同一生成脚本去掉 applyTemplate，经真实 render 入口得 null | F-30 探针里该臂已判为「母版不同」；正式用例由实施交付 |
+
+R1 修正核对回执（Claude Opus 5.5，同一 worktree，fresh 临时目录 `design1761-r1.*`，结束后按字面路径删除）：按 lock 重装闭包，版本 9.16.0/4.0.1；模板摘要同前。Word 共 6 个臂、PPT 共 4 个臂，结果见 F-29、F-30；LibreOffice 用 pilot 副本无头运行，profile 放在临时目录，没有启动桌面应用或 Electron，没有付费调用。
+
+**r6 R2 复审与处置**：复审对象为 `f1b55dd1dc`。审查方同为 Codex / gpt-6.1-sol，只读，用内存探针核对，结论 **FIX-THEN-FREEZE**（原文 `~/.cache/alpha-orch/2026-11-27/review/review-1761-template-source-design-r2.out`）。R1-1、R1-2、R1-4 判为 FIXED；R1-3 因下表的新 Major 判为 NOT-FIXED。编排器接受最小修正，并要求只改这一项。
+
+| finding / 级别 | 处置与最小修正 | 核对证据 / 遗留 |
+| --- | --- | --- |
+| R2-1 Major：上下文压缩之后用户候选会丢失。`session.context` 走 `SessionHistory.load(…, "latest")`（`core/src/session/store.ts:194`），只读最近一次压缩之后的消息（`history.ts:202`），被压缩部分只留附件的 MIME 和名字（`:271`） | **采纳并修正**。用户候选改读全会话的投影消息：main 用现有分页路由 `GET /api/session/:sessionID/message`（`protocol/src/groups/message.ts:102`；`server/src/handlers/message.ts:35-80` → `Session.Service.messages`），带 `type=user`，按 cursor 翻完，经引擎服务句柄 `serverReady`（`ui-mac/src/main/index.ts:701`）读取，与 `chat-archive-uploader.ts:178-200` 同一做法。结果经 §4.8 DocumentHost 的新窄请求 `userFiles`（**R15f**，生产者 main，调用者 ext 的 `createDocumentRenderer`）交给 ext，只回候选。§4.2 r6 证明 3 增加一次性的「上传模板 → 压缩 → render 仍得 user」 | 路由、处理器、main 的读法都是现有代码，已读码核对，本轮没有运行；插件 API 与上游包不动。附件部件在路由返回里的存储形状仍按代码推断（见下表） |
+
+**增量状态 frozen（2026-11-28，编排器记录）**：R1 四项与 R2-1 都已修正，除 R2-1 的最小修正外没有其它改动。
+- 编排器核对了 R2-1 修正所依的两处代码：`packages/protocol/src/groups/message.ts:102` 的 `session.messages` 分页路由，以及 `chat-archive-uploader.ts` 里 main 用同一路由按 cursor 翻页的现有读法。随后按 R2 结论冻结，不再开第三轮审查。
+- 没有 owner-only 待决项，不增加用户步骤或限制。
+- 本节列的未验证项归实施证据：路由返回的附件部件是否带文件名与数据、缩放后模板的渲染、Python 3.11.15 的一致性、默认模型是否照做。任何一项不成立都退回本设计。
+
+r6 待 owner 定：无。r6 不加用户步骤或限制：用户模板沿用宿主已有的附件和正文，`templatePath` 由助手填写，核对失败只写诊断，不挡交付，也没有新的确认环节。
+
 **待 owner 定**：无（r5 同样没有：N5 与运行时目录名都是用户不可见的缺陷修正）。平台范围已按上述 owner 原话明确，DOC-NODE-v2 是已接受契约的实现依赖。ADR-014 第 5 条的准确修订仍按原保护资产流程交实施/调度方，本文未越权修改。
 
 **仍为推断或未验证的断言**
@@ -687,7 +887,18 @@ r5 R1 修正核对回执（Claude Opus 5.5）：`bin/check-light` exit 0（NUL �
 | r5：已登记的 `.app` 副本会出现在「打开方式」里，并接管 QuickLook 预览 | 实测观察到 LaunchServices 应用记录和 pluginkit 中的 QuickLook 扩展登记；对 UI 的具体影响未直接观测，属推断 | 决定二直接消除前提，不另行验证 |
 | r5：本机已有的 LO 登记（pilot 副本，以及两条已从磁盘消失的实施副本记录） | 不是本次登记的，未注销 | 已告知调度方，按需由所属 lane 注销；这不属于产品行为 |
 | 文档索引与既有引用不是全绿 | 修改索引前官方 `check_repo(..., changed_since="origin/alpha")` 为 69 errors/252 warnings；新设计无 finding。`docs/README.md:105` 所在生成块原已 stale；只加入生成器产生的本设计一行后为 71/250，其中 `:391`、`:448` 等两类既有跨仓意图引用因索引成为 changed file 从 warning 升为 error，仍非本设计新增引用 | 告知调度方的基线观察，不调查或修复其它文档；本次范围只含本文及必要索引行 |
+| r6 R1：移植了母版与版式、绑定了幻灯片的 deck，在产品渲染链和 PowerPoint 里显示为模板版式 | 探针 deck 经 pilot LibreOffice 26.8.3.1 转换 rc=0、2 页，只证明能打开、能渲染；探针用的是缩放前的模板，没有逐页看图，也没有在 PowerPoint 里打开 | §4.2 r6 证明 2 走真实 render 入口并逐页看图；PowerPoint 打开不属于本 AC 的证明 |
+| r6 R1/R2：引擎存下的暂存附件部件仍带名字 `codepuppy-attachment.json` 和 meta 的 data，且不带 `experimental-media-uri` 时消息路由会原样返回它（压缩前后都是） | 依据代码：`core/src/session/prompt.ts:108-145` 保留 input.name；`staged-attachment-part.ts` 的注释称引擎按这个名字渲染；路由处理器只有请求 media refs 时才走 `messagesWithRefs`（`server/src/handlers/message.ts:63-70`）。没有在引擎里实际读取过 | §4.2 r6 证明 3 的附件臂；如果不成立，属 `BLOCKED: design — §4.2 r6 用户候选`，退回本节 |
+| r6 R1：用户正文里点名的路径，在核对前被助手自己改写过 | 绑定只说明「这是用户点名的文件」，不证明它的内容仍是用户当初给的；暂存附件靠 size 发现改动，点名文件没有记录可比 | 评审指出的副本情形已排除。需要更强的身份时，再在宿主接缝上记录点名时的摘要，那要另起接缝 |
+| r6 R1：随包 PPT 模板缩放水平几何之后，版式在 16:9 上观感合适 | 只按比例推断，没有渲染缩放后的模板 | R15e 实施时渲染新模板，逐页看图 |
+| r6：Office CPython 3.11.15 的 `canonicalize` 与探针用的 3.9.6 结果一致 | 两者都是标准库自 3.8 起的 C14N 2.0 实现。属推断 | 实施用例在 Office Python 下运行 |
+| r6：用户模板母版与版式的规范化（去掉 `p:sldLayoutIdLst`、关系属性换成目标摘要）对真实用户模板、python-pptx 或 zip 编辑后的 deck、多母版都成立 | R1 探针只覆盖随包模板和它自身（相符）；没有用用户模板做探针 | §4.2 r6 证明 3；切片八的 `company-template.pptx` 与 T1 |
+| r6：平台默认模型会按 basis 的版式生成、调用 applyTemplate，并在沿用用户模板时选对 `templatePath` | 未验证；r3 中模型没有照做的是模糊的文字（F-24），不是这些具体调用。R1 后附件不填 `templatePath` 也会被核对 | 切片八的 W、P 与 T1 付费实测，额度按该计划向 owner 另取 |
+| r6：Word 模板的标题层级（Title、Heading1–3 都是 16 pt，F-28）成为新报告的实际样式后，AC-01 的结构评分与观感不下降 | 未测。AC-01 的 10/10 是在模型自定义标题样式下测得的 | 实施在 r6 路径上用 AC-01 评分器复核；若需要调整模板样式值，属于同一调用链的模板内容（`build-document-templates.py:49`），要升模板版本，但不改本契约 |
+| r6 留档：Excel 回执仍靠属性判定 | 随包 xlsx 的主题与任何 openpyxl 新建工作簿的默认主题相同，而任何格式设置都会改写 styles，所以内容身份要另选部件；切片八计划记 X1–X3 为正例，现在没有 AC 缺陷 | 出现伪造的 xlsx 属性，或者 Excel 来源进入某条 AC 时再看 |
 
 交接收据：依据为规格 v1、设计 `d07c5aa8a8` 的独立 R1、§1 的冻结输入更新、owner 平台澄清与 r3/r4 实施接缝回执；Codex / GPT-6 已核既有决定、§4.9 固定验证与 §4.10 Python 宿主投影契约，平台仅为 darwin-arm64/win32-x64，结论为**全部冻结，无待决接缝**。已定勿重开：技能主路、LO 渲染、不带 OfficeCLI、共享下载/启动器/视觉权威及 R1 十项修正。下一步由实施者消费本增量恢复 Python OfficeExcel 重算接线，并按 DOC-NODE-v2 集成文档读取面；遗留只有明确的实现/发布证据与默认模型测量，无产品范围扩张。
 
 r5 交接收据：依据为规格 v1（U-09）、#1761 测量回执、协调者的 LaunchServices 观察、代码 `813ca7a98c`，以及 `39858d12a6` 的 R1 审查。Claude Opus 5.5 已在生产形状 profile 下完成 sandbox-exec 探针和只读 LaunchServices 检查（F-21..F-23）；Codex / gpt-6.1-sol 的 R1 结论为 FIX-THEN-FREEZE，两项均采纳并已修正。结论：§4.11 的 N5（只监听本用户 LO 单实例管道名，排除用户默认 profile 的确切管道名）与无 `.app` 扩展名的运行时目录，是使 verify/render/recalc 在围栏内可用、且运行时不被系统登记的最小修正。增量状态为 **frozen**。已定勿重开：LO 渲染路线、每 job 私有 profile、出站 unix socket 全拒、用户默认 profile 管道的拒绝行。下一步：实施按 §4.11 的五项证明执行。遗留去向：上表 r5 各行。
+
+r6 交接收据：依据为规格 v1 的 BR-10/AC-12、切片八计划 `0953d1cb7c` 第 3、4 条与 `4b694d7a3e` 交回的设计缺口、r3 付费记录，以及代码 `193d8f65ca`。Claude Opus 5.5 已对锁定的 docx 9.16.0、pptxgenjs 4.0.1 和随包模板完成正反臂探针（F-25..F-27）。结论：Word 在 docx 生成器内用 externalStyles 与 theme 承接模板的样式和主题，PPT 按模板版式生成，写完后由 applyTemplate 移植母版、版式与主题并绑定幻灯片，两种生成库都不变；回执来源由 render 的样式身份核对得出，先核宿主记下的用户文件，再核随包模板；自定义属性只作说明；失败只写诊断，不挡交付。Codex / gpt-6.1-sol 的 R1 为 FIX-THEN-FREEZE，四项都已采纳并修正（R1 核对回执同上）；R2 复审判 R1-1/R1-2/R1-4 FIXED，新提的 R2-1 已按最小修正改为由 main 读全会话投影消息路由，经 `userFiles` 交给 ext。增量状态为 **R1/R2 已修正，可冻结**。已定勿重开：§4.1 的生成库选择、编辑用户容器的路线、Excel 的现行判定、LibreOffice。下一步：编排器记录并冻结，之后实施按 §4.2 r6 的四项证明执行（含压缩后仍得 user 的一次性证明）。遗留去向：上表 r6 各行。

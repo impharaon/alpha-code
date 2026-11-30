@@ -5,8 +5,8 @@ summary: 独立桌面目录、引擎数据与配置根，首次启动只复制�
 kind: tech-design
 status: draft
 version: 3
-spec: "https://github.com/impharaon/alpha-work/blob/e0eebb026901837688e1a713ba29f797976ec36c/docs/intents/INT-upstream-upgrade-readiness.md"
-spec_version: "U-21 + S14 派发书（2026-11-30）"
+spec: "../specs/data-sovereignty-migration-i45/spec.md"
+spec_version: "0（draft，待 owner 批准）"
 review:
   rounds: 2
   reviewed_sha: "3412b973ea"
@@ -19,11 +19,11 @@ last_reviewed: 2026-11-30
 
 ## 1. 基线与局部取代
 
-本稿按 S14 派发书定稿技术决定；`draft` 表示尚未通过独立设计审查与批准，不能宣称已获批或已实现。覆盖派发项 D1–D5：旧决定取代、桌面复制、引擎迁库、G4 与 I-46 余项、并行边界和红绿判据。没有另造产品 AC。v2 按第 1 轮独立审计（Gemini 4 Neon，`REVISE`）逐项修订；v3 只修第 2 轮聚焦审计在 v2 上找到的 6 项残留，处置均见 §10。
+本稿按 S14 派发书定稿技术决定；用户结果由 [SPEC-data-sovereignty-migration-i45 v0](../specs/data-sovereignty-migration-i45/spec.md) 持有。规格待 owner 批准，本设计保持 `status: draft`；§10 已裁决决定登记为 [ADR-053](../../.claude/rules/adrs/ADR-053-data-sovereignty-independent-roots.md)（accepted 不代表已实现）。覆盖派发项 D1–D5：旧决定取代、桌面复制、引擎迁库、G4 与 I-46 余项、并行边界和红绿判据。v2 按第 1 轮独立审计（Gemini 4 Neon，`REVISE`）逐项修订；v3 只修第 2 轮聚焦审计在 v2 上找到的 6 项残留，处置均见 §10。
 
 依据：[上游升级意图 I-45/I-46/I-47](https://github.com/impharaon/alpha-work/blob/e0eebb026901837688e1a713ba29f797976ec36c/docs/intents/INT-upstream-upgrade-readiness.md)、[Scope 14 支柱 B/C](https://github.com/impharaon/alpha-work/blob/e0eebb026901837688e1a713ba29f797976ec36c/governance/audits/2026-11-30-full-portfolio/scope-14-upstream-seam-sovereignty.md)、[四层配置意图 I-05](https://github.com/impharaon/alpha-work/blob/e0eebb026901837688e1a713ba29f797976ec36c/docs/intents/INT-unified-config.md)。代码基线 `a628288895f0de870cd6cea08bedc36eede5e44f`；另消费 S10 `e772ea4d47e560bd4d4cac8c02d806fbed2dd09f` 的 I-46 增量与 S11 [`0faf7e5644`](https://github.com/impharaon/alpha-code/blob/0faf7e5644d0498dd9c73c9de076d1b15724704b/docs/specs/plugin-package-v2-and-config-4layer/design.md) 的四层布局，不重复实现。
 
-**本稿获批后，以下局部条款以本稿为准；其他条款仍有效：**
+**以下局部决定已由 owner 2026-11-30 裁决并登记在 ADR-053；其他条款仍有效，规格/设计批准状态见上文：**
 
 | 旧条款 | 替代决定 |
 | --- | --- |
@@ -33,7 +33,7 @@ last_reviewed: 2026-11-30
 | 旧 G4 §9/R24：revert 后直接回共享根即为回滚 | 本稿 §9：恢复旧读方不会覆盖新根；两边后续写入各自保留，不做双写或覆盖式回灌 |
 | 旧 G4 §4.7/R23 对 Console 的间接隔离 | §4.5：在宿主内置插件装载入口排除 Console，策略插件继续受保护 |
 
-本提交只改本稿与必要索引，不改写受保护 ADR、旧设计或生产代码。实现 PR 须把上述**局部 supersession 链接**补到旧设计及 ADR-047 的精确增量登记；不能把整份 ADR 标为失效。派发书指定 `docs/design/`，因此本稿位置是对通用 `docs/specs/<slug>/design.md` 规则的本次明确例外，唯一有效正文在此。
+上述局部 supersession 现由 [ADR-053](../../.claude/rules/adrs/ADR-053-data-sovereignty-independent-roots.md) 登记；不能把整份 ADR-047 标为失效。生产接管与 authority registry 同步仍由实现 PR 交付，本次仅落文档。派发书指定 `docs/design/`，因此本稿位置是对通用 `docs/specs/<slug>/design.md` 规则的本次明确例外，唯一有效正文在此。
 
 ## 2. 地面真相与调查边界
 
@@ -422,7 +422,7 @@ type SovereigntyMigrationRecord = {
 
 **与 S11 的交界**：S11 [`0faf7e5644`](https://github.com/impharaon/alpha-code/blob/0faf7e5644d0498dd9c73c9de076d1b15724704b/docs/specs/plugin-package-v2-and-config-4layer/design.md) 的 P-01 已把 `<userData>` 定为每渠道 `<appData>/<appId>`，与本稿 §4.1 的 `U` 是同一个目录；本稿只补 ID 值。**四层树以 S11 §4.1 为唯一权威**，本稿不另画树；本稿在其中占用的路径只有 `state/engine/engine-global/`、`state/engine/user-last-good.jsonc`、`state/migrations/`、`state/backups/sovereignty-import.db`，均与 S11 的「main 写、sidecar 读 / CF」定位一致，`state/migrations/` 额外在 C1。S11 把 `codepuppy-identity.md` / `codepuppy-behavior.md` 放进 CF 拒写的 `state/engine/`，前提是写方先从 sidecar（`codepuppy-config-injection.ts:228–238`）改到 main——本稿 §4.4 冻结了这一改动，S11 实现时须消费它，不能只搬路径。
 
-**跨 lane 仍未消解的冲突**（只记录，不修改他 lane 文档）：S11 `0faf7e5644` 的 R1（`:682`）仍是「不迁移旧数据」且待 owner 在 1A/1B 间拍板，`:176` 对旧位置「删」，`:199` 写引擎数据目录「不动」。本次派发已明确授权复制迁移与源保留，编排器应把本稿 §4.1/§4.3/§4.4/§9 回填 S11 相应边界，不再问一次同样的迁移许可；S11 自己范围内未获准的破坏性清理不能顺带生效。
+**S11 交界已对齐**：[S11 当前设计](../specs/plugin-package-v2-and-config-4layer/design.md)与 [ADR-052](../../.claude/rules/adrs/ADR-052-plugin-package-v2-and-config-4layer.md) 记录 owner 选定 1A；布局清理作用于新 U 内副本及本渠道获准退役的旧扩展存储，不删除本稿保留的旧共享桌面根、旧会话源库或原始一致快照。引擎根以本稿/ADR-053 为准，四层树仍以 S11 为准；identity/behavior 的 main 写方按本稿 §4.4 消费，不只搬路径。
 
 ### 审查结论
 
@@ -454,4 +454,4 @@ v3 只改上表第 2 轮各行指向的段落，R1–R10 未重开。是否对 v
 
 **owner 2026-11-30 裁决记录（原话「全部按照你的推荐。」）**：批准取代 `ADR-047`/R17、批准 `packages/core/src/config/discovery.ts` 与 `packages/core/src/plugin/internal.ts` 两处最小 L3 接管，并接受 §9 凭据引用改写后的降级边界（新目录完整保留字节；退回旧版时旧版里 MCP/插件凭据需重填，重新升级后立即可用）。
 
-**交接**：依据版本见 §1；已核为 P-01–P-24；已定勿重开为 R1–R10 及派发书四条已定决定；下一步按 §8 分派，先统一 bootstrap v2、路径与启动分段，再集成数据/G4；遗留去向为 S11 上述边界回填、实现 PR 的 ADR/registry 同步，以及真实打包验收。I-47 的单 Effect/内核抽取不构成本稿实施前提，也不在本稿设计或实施。仍属推断、待实现期核实的：Code Puppy 无 Tauri 前身（P-13）；命名改写对已改名行无变化（§5.2 步骤 4）；缺 SHM 的残件判据在 Windows 上的可观测性（§5.2 步骤 3）。
+**交接**：依据版本见 §1；已核为 P-01–P-24；已定勿重开为 R1–R10 及派发书四条已定决定；下一步待规格批准后按 §8 分派，先统一 bootstrap v2、路径与启动分段，再集成数据/G4；遗留去向为实现 PR 的精确接管/registry 同步，以及真实打包验收。I-47 的单 Effect/内核抽取不构成本稿实施前提，也不在本稿设计或实施。仍属推断、待实现期核实的：Code Puppy 无 Tauri 前身（P-13）；命名改写对已改名行无变化（§5.2 步骤 4）；缺 SHM 的残件判据在 Windows 上的可观测性（§5.2 步骤 3）。

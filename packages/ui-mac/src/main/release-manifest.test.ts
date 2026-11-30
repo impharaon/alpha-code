@@ -480,6 +480,10 @@ describe("evaluateWindowsSigning", () => {
 // ── 出厂策略锚(独立字面量交叉钉,不自比) ─────────────────────────────────────────────
 
 describe("出厂策略", () => {
+  test("Windows 打包保留 electron-builder 的默认更新代码签名校验", async () => {
+    const { getConfig } = await import("../../electron-builder.config")
+    expect(getConfig("prod").win.verifyUpdateCodeSignature).not.toBe(false)
+  })
   test("Apple team 锚 = RQX6X6A635(与 distribution runbook §0 交叉)", () => {
     expect(APPLE_TEAM_ID).toBe("RQX6X6A635")
   })

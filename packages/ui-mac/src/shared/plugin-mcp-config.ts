@@ -1,6 +1,6 @@
 import { Schema, Option } from "effect"
 import { pluginDataDirectory, storedPluginOption } from "./installed-plugin-settings"
-import { renderPluginText, pluginOptionEnvironmentName, type Entry, type Text, type PackageTextBindings } from "./host-extension-package-contract/plugin-package"
+import { renderPluginText, pluginOptionEnvironmentName, type Entry, type Text, type PackageTextBindings } from "@codepuppy/kernel"
 import type { McpConfigLeafV1 } from "./plugin-install"
 
 export class PluginMcpBindingError extends Error {

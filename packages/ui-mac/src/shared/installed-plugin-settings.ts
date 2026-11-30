@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { isAbsolute } from "node:path"
-import type { PluginOption, PluginPackage } from "./host-extension-package-contract/plugin-package"
+import type { PluginOption, PluginPackageV2 } from "@codepuppy/kernel"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
@@ -31,7 +31,7 @@ export function pluginOptionValue(option: PluginOption, value: PluginOptionValue
   return value === undefined ? option.default : value
 }
 /** Model-facing text has access to ordinary values only. */
-export function publicPluginOption(description: Pick<PluginPackage, "options">, settings: InstalledPluginSettingsV1 | undefined, key: string) {
+export function publicPluginOption(description: Pick<PluginPackageV2, "options">, settings: InstalledPluginSettingsV1 | undefined, key: string) {
   const option = description.options?.[key]
   if (!option || option.sensitive) return
   const value = pluginOptionValue(option, storedPluginOption(settings, key))

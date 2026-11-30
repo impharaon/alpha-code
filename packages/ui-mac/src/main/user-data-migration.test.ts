@@ -1,11 +1,11 @@
 import { afterEach, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { APP_IDS, LEGACY_APP_IDS, credentialRefRemap, finishUserDataMigration, hasUserDataContent, prepareUserDataMigration } from "./user-data-migration"
 import { migrationDirectory, migrationMarker, readMigrationRecord, writeMigrationRecord } from "./sovereignty-migration"
 import { writeMcpSecretVersioned, gcMcpSecretVersionsLocked, newMcpSecretVersionId } from "./codepuppy-mcp-secrets"
-import { credentialStores, readCredentialTable } from "./codepuppy-secret-files"
+import { credentialLayout, readCredentialTable } from "./codepuppy-secret-files"
 import { readInstalledPluginSettings, validInstalledPluginSettings } from "../shared/installed-plugin-settings"
 import { createMigrationFs } from "./naming-migration-fs"
 import { openJournal } from "./naming-migration-journal"
@@ -98,7 +98,7 @@ test("manifest resumes staging publication with conflicts preserved and target p
   expect(readFileSync(join(migrationDirectory(input.userData), "user-data/staging/codepuppy-auth.json"), "utf8")).toBe("opaque encrypted sentinel")
 })
 
-test("embedded, lexical, canonical and historical credential references remap to lexical target and survive real GC", () => {
+test("embedded, lexical, canonical and historical credential references remap to lexical target while retired credentials stay out of the new table", () => {
   const input = fixture()
   const alias = `${input.legacyUserData}-alias`
   symlinkSync(input.legacyUserData, alias)
@@ -109,6 +109,9 @@ test("embedded, lexical, canonical and historical credential references remap to
   const version = newMcpSecretVersionId()
   const secret = writeMcpSecretVersioned(input.legacyUserData, "github", version, "TOKEN", "test-only-secret")
   expect(secret.ok).toBe(true)
+  // Preserve the historical directory spelling used by the S14 source image.
+  renameSync(join(input.legacyUserData, "credentials/mcp"), join(input.legacyUserData, "codepuppy-mcp-secrets"))
+  rmdirSync(join(input.legacyUserData, "credentials"))
   const rewrite = credentialRefRemap(alias, target)
   const legacyRef = `{file:${join(alias, "alpha-mcp-secrets", "github", version, "TOKEN")}}`
   const newFile = join(resolve(target), "codepuppy-mcp-secrets", "github", version, "TOKEN")
@@ -126,11 +129,8 @@ test("embedded, lexical, canonical and historical credential references remap to
   finishUserDataMigration({ ...input, legacyUserData: alias, migration })
   const actual = join(input.userData, "codepuppy-mcp-secrets", "github", version, "TOKEN")
   expect(readFileSync(join(input.globalRoot, "codepuppy.jsonc"), "utf8")).toContain(`Bearer {file:${actual}}`)
-  const table = readCredentialTable(credentialStores({ userDataPath: input.userData }))
-  expect(JSON.stringify(table)).toContain("test-only-secret")
-  utimesSync(actual, 0, 0)
-  utimesSync(dirname(actual), 0, 0)
-  expect(gcMcpSecretVersionsLocked(input.userData, "github", [actual]).removed).toEqual([])
+  const table = readCredentialTable(credentialLayout({ userDataPath: input.userData }).tables)
+  expect(Object.keys(table)).not.toContain(actual) // copied legacy package secrets are retired, never imported into the new table
   expect(existsSync(actual)).toBe(true)
 })
 

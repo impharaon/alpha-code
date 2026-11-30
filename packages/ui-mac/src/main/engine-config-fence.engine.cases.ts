@@ -23,7 +23,7 @@ import { Hash } from "@opencode/util/hash"
 import { installEngineExecutionFence } from "../../test-component/engine-execution-fence"
 import { trialCompileProfile } from "./process-fence-compile"
 import { planConfigFence, planProcessFence } from "./process-fence-plan"
-import { credentialStores } from "./codepuppy-secret-files"
+import { credentialLayout } from "./codepuppy-secret-files"
 import { engineGlobalConfigDirectory } from "./engine-paths"
 import { configFenceLocations, processFenceRulesCover, processFenceWriteRules, resolveEngineRoots } from "./process-fence-profile"
 import { readMcpLeafStrict } from "./ext-config"
@@ -238,7 +238,7 @@ async function machine(arm: Arm) {
         egressProxyPort: Number(new URL(model.baseURL).port),
         carriedWorkspaces: [],
         engineConfigDirectory: configDir,
-        homebrewFence: [], credentialStores: credentialStores({ userDataPath: userData }),
+        homebrewFence: [], credentialStores: credentialLayout({ userDataPath: userData }).fence,
       },
       {
         homeDir: () => home,

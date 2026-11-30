@@ -19,6 +19,7 @@ export type CodePuppyCredentialEntry = {
   value: string
   use:
     | { kind: "inline" } // codepuppy-secrets/*:平台、云、BYOK、自定义节点 —— 只从内存里的内联文档代入
+    | { kind: "package"; key: string }
     | { kind: "connector"; server: string } // 连接器存放点里的文件 —— 只在名字为 `server` 的连接器条目里代入
 }
 /** 键 = path.resolve 之后的绝对路径(与各处产出的 `{file:}` 引用同一写法)。 */
@@ -38,6 +39,8 @@ export function parseCodePuppyCredentials(value: unknown): CodePuppyCredentials 
     if (use.kind === "inline" && Object.keys(use).length === 1) table[key] = Object.freeze({ value: entry.value, use: Object.freeze({ kind: "inline" as const }) })
     else if (use.kind === "connector" && typeof use.server === "string" && use.server && Object.keys(use).length === 2)
       table[key] = Object.freeze({ value: entry.value, use: Object.freeze({ kind: "connector" as const, server: use.server }) })
+    else if (use.kind === "package" && typeof use.key === "string" && use.key && Object.keys(use).length === 2)
+      table[key] = Object.freeze({ value: entry.value, use: Object.freeze({ kind: "package" as const, key: use.key }) })
     else throw new Error(`Code Puppy credentials: malformed use at ${JSON.stringify(key)}`)
     if (Object.keys(entry).length !== 2) throw new Error(`Code Puppy credentials: unexpected fields at ${JSON.stringify(key)}`)
   }

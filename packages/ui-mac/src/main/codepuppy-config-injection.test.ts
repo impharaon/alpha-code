@@ -1,6 +1,6 @@
 import { parse as parseJsonc } from "jsonc-parser"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
-import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 // #607:alpha 注入的**执行级**闸门。#603 R2 勘破的缺口:全仓没有任何测试 import 过 sidecar.ts
 // (它的第一个 import 就是 bun 未实现的 `node:module` registerHooks,顶层还有 getParentPort()),
 // 于是「注入到底有没有跑起来」零覆盖 —— 而 injectCodePuppyConfig 有一层**函数级 catch**,内部任何
@@ -200,7 +200,7 @@ type Injected = {
 /** 与生产同序(SPEC-engine-config-fence BR-03):main 在 fork 前按同一份启动文档写显式文件、模型底表与种子,sidecar 再注入。 */
 function inject(extPluginPath?: string) {
   publishDoc()
-  const main = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
+  const main = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument)
   handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1)
   const result = injectCodePuppyConfig(userData, extPluginPath, "stable", codepuppyBootstrap().paths.userConfig ?? null)
   // `#1667`(编排器裁决 r1 第 2 条、C7 重裁):`config.file` 是 main 合成的显式文件;出厂命令、skills 与第一层 policies 在那里。
@@ -531,7 +531,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     plantSecret(customProviderSecretName("on-disk"), "sk-on-disk-only")
     const injectWithTable = (table: Parameters<typeof publishCodePuppyCredentials>[0]) => {
       publishDoc()
-      writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
+      writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument)
       publishCodePuppyCredentials(table)
       return JSON.parse(injectCodePuppyConfig(userData, EXT_DIR, "stable", codepuppyBootstrap().paths.userConfig ?? null).config.content) as Injected
     }
@@ -595,7 +595,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     expect(bare.config.file).toBeUndefined()
     expect(bare.models.file).toBeUndefined()
     // main 写过之后:注入给出同一对路径,且不改写它们的任何一个字节
-    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
+    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument)
     const protectedFiles = [explicitConfigPath(userData), engineModelsPath(userData), truth, path.join(codepuppyBootstrap().paths.engineConfigDirectory,"opencode.jsonc"), path.join(engineConfig,"codepuppy-identity.md"), path.join(engineConfig,"codepuppy-behavior.md")]
     const before = protectedFiles.map((file) => [fs.readFileSync(file, "utf8"), fs.statSync(file).mtimeMs])
     handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1)

@@ -1,5 +1,5 @@
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
-import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 // REQ-157 `#1305` —— ui-mac 交给引擎的**整份** config 的一道咽喉(父票 `#1284` AC1 的收口)。
 //
 // 前三张票在 ui-mac 侧留下的是两道**按键**的判据(`#1296` 只看 cfg.instructions,`#1299` 只看 cfg.agent.*):各自只看
@@ -305,7 +305,7 @@ function run(extPluginPath?: string): Run {
   // `#1698` G2:平台地址 / 默认模型 / 云 MCP / kill-switch 由 main 的构建器从它的环境(这里就是 process.env)写进启动文档,sidecar 在注入前发布
   publishMainBootstrap({ userData, factorySkillDirs })
   // SPEC-engine-config-fence BR-03:显式文件那一层由 main 在 fork 前按同一份文档写(与生产同序),sidecar 再注入
-  const { layer } = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument).watch
+  const { layer } = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument).watch
   handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1)
   const result = injectCodePuppyConfig(userData, extPluginPath, "stable", codepuppyBootstrap().paths.userConfig ?? null)
   expect(result.ok).toBe(true)

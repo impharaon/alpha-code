@@ -30,3 +30,29 @@ export const USER_DATA_LAYOUT = {
 } as const
 
 export type UserDataItem = keyof typeof USER_DATA_LAYOUT
+
+// Pure path authority: no filesystem, Electron or credential imports.
+const LAYER_LAYOUT = {
+  settings: "settings.json", config: "config.jsonc", credentials: "credentials",
+  auth: "credentials/auth.json", pkce: "credentials/pkce.json", byokKeys: "credentials/byok-keys.json",
+  envFile: "credentials/codepuppy.env", secrets: "credentials/secrets", mcpSecrets: "credentials/mcp",
+  packageSecrets: "credentials/packages", connectorSecrets: "credentials/connectors",
+  state: "state", packagesDb: "state/packages.db", packages: "state/packages", staging: "state/staging",
+  engine: "state/engine", connectors: "state/connectors", automations: "state/automations", fence: "state/fence",
+  workspaces: "state/fence/workspaces.json", writeLocations: "state/fence/write-locations.json",
+  customProviders: "state/custom-providers.json", egress: "state/egress", egressSites: "state/egress/sites.json",
+  egressPasses: "state/egress/passes.jsonl", ecosystemImport: "state/ecosystem-import.json", ui: "state/ui",
+  app: "state/app.json", backups: "state/backups", migrations: "state/migrations",
+  cache: "cache", catalog: "cache/catalog", models: "cache/models",
+  discoveredEndpoints: "cache/endpoints-discovered.json", shellEnv: "cache/shell-env.json",
+  runtimes: "runtimes", pinnedFiles: "runtimes/pinned-files", connectorLaunchers: "runtimes/connector-launchers",
+  connectorRuntime: "runtimes/connector-runtime", documentRuntime: "runtimes/document-runtime",
+  libreoffice: "runtimes/document-runtime/libreoffice", documentJobs: "runtimes/document-runtime/jobs",
+  crashpad: "Crashpad", logs: "logs", partitions: "Partitions", engineScratchCwd: "engine-scratch-cwd",
+  packageManagers: "package-managers", opencode: "opencode", chatArchiveCursor: "chat-archive-cursor.json",
+} as const
+
+export type LayoutPaths = { [K in keyof typeof LAYER_LAYOUT]: string }
+export function layoutPaths(userDataPath: string): LayoutPaths {
+  return Object.fromEntries(Object.entries(LAYER_LAYOUT).map(([key, name]) => [key, `${userDataPath.replace(/[\\/]$/, "")}/${name}`])) as LayoutPaths
+}

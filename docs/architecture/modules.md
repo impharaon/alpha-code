@@ -118,3 +118,5 @@ S-04 在 core 配置读取及技能 watcher/重扫的发布链选取文件修订
 `packages/util/src/codepuppy-execution.ts` 持有执行来源、不可伪造句柄、调用作用域和每个 Location 的档位判定入口。Core 的 Tool/Shell 与 Promise 适配器只向无命名空间的七个内置交互工具传递来源；内部 hooks 与其它工具清空来源。`packages/ext/src/policy/execution.ts` 绑定步骤与子代理的驱动档位，主进程 `network-egress-activity.ts` 独立核验根会话声明和无人值守身份。
 
 macOS 的 `execution-host.ts` 在引擎导入前安装 `execution-spawn-floor.ts`，所有子进程与 PTY 默认经过 `sandbox-exec -p`，profile 仅在内存/匿名管道传递。Environment 与构建期 FSUtil 替换统一选择原始实现或 `execution-file-client.ts` / `execution-file-worker.ts` 的内核沙盒文件端口；直接文件调用归属登记在 `scripts/execution-file-sites.tsv`。`server.ts` 重新规划、试编译范围后推送修订，新文件工作进程就绪才确认；旧进程保持原范围并继续运行。无沙盒命令仅恢复本次调用的用户代理环境，进程内联网工具仍使用现有策略代理。非 macOS 保留四档 agent 权限，未安装系统围栏与代理围栏。依据：[ADR-051](../../.claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md)、[已批准设计](../design/safety-4tier-scheme-b.md)。
+
+桌面四层路径由 `packages/ui-mac/src/main/user-data-layout.ts` 的纯函数 `layoutPaths` 唯一派生；文件写入边界 `layer-file.ts` 复用原子文件原语并收紧到目录 `0700`、文件 `0600`。`codepuppy-secret-files.ts` 的 `credentialLayout` 分开 C1 拒读写清单和凭据表来源，旧来源根与迁移快照只参与保护，不进入凭据表。包级凭据按精确路径供扩展读取，不能代入 MCP 配置。

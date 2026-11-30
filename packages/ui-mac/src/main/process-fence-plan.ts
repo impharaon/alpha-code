@@ -332,7 +332,7 @@ export type PlanProcessFenceInput = {
   standaloneConfigDirectory: string
   /** CF-4 的另一份(实现期修订 2 A):主进程启动时读的 `$CODEPUPPY_ENV_FILE`(codepuppy-secrets.ts userEnvFile);没设为空。 */
   envFile?: string
-  /** DESIGN-stored-credentials-fence §4.5:Code Puppy 的凭据存放点(codepuppy-secret-files.ts credentialStores(),未解析);计划器落成 C1。 */
+  /** DESIGN-stored-credentials-fence §4.5:Code Puppy 的凭据存放点(codepuppy-secret-files.ts credentialLayout().fence,未解析);计划器落成 C1。 */
   credentialStores: readonly { path: string; kind: "dir" | "file" }[]
 }
 

@@ -48,7 +48,7 @@ import { unattendedRuns } from "../../../src/main/codepuppy-unattended"
 import { parseUnattendedAck } from "../../../src/main/codepuppy-sidecar-messages"
 import type { FenceAddon } from "../../../src/main/process-fence-apply"
 import { dict } from "../../../src/renderer/i18n/zh"
-import { credentialStores } from "../../../src/main/codepuppy-secret-files"
+import { credentialLayout } from "../../../src/main/codepuppy-secret-files"
 const root = process.env.CODEPUPPY_WINDOW_RUN!
 const report: Record<string, unknown> = { mainPid: process.pid, arms: [], events: [], console: [] }
 const events = report.events as Array<Record<string, unknown>>
@@ -391,7 +391,7 @@ async function run() {
         roots,
         egressProxyPort: modelPort,
         configFence: fenceSet.configFence,
-        homebrewFence: [], credentialStores: planCredentialStores(credentialStores({ userDataPath: engineData }), { realpath: (p) => realpathSync.native(p) }),
+        homebrewFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: engineData }).fence, { realpath: (p) => realpathSync.native(p) }),
       }),
       }
     },

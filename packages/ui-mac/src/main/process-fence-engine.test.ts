@@ -28,7 +28,7 @@ import { startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } 
 import { sidecarEgressProxyEnv } from "./sidecar-env"
 import { buildReloadRequest } from "./codepuppy-sidecar-messages"
 import { engineAuthorization } from "./engine-authorization"
-import { credentialStores } from "./codepuppy-secret-files"
+import { credentialLayout } from "./codepuppy-secret-files"
 
 const describeDarwin = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec") ? describe : describe.skip
 const repoRoot = resolve(import.meta.dir, "../../../..")
@@ -88,7 +88,7 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
     const rawEnvironment = { HOME: home, XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: userData }
     const storage = resolveEngineStoragePaths({ packaged: false, channel: "dev", env: rawEnvironment, home, userDataPath: userData })
     const bootstrap = testBootstrap({ globalRoot, userData, extPlugin: extDir, extBundledManifest: join(extDir, "bundled-tools.json"), database: storage.database, engineConfigDirectory: storage.config, engineStorage: storage })
-    writeEngineConfigForFork(bootstrap, readCredentialTable(credentialStores({ userDataPath: userData })), normalizeEngineConfigDocument)
+    writeEngineConfigForFork(bootstrap, readCredentialTable(credentialLayout({ userDataPath: userData }).tables), normalizeEngineConfigDocument)
     spawnSync("git", ["init", "-q"], { cwd: ws })
     // ③ 生产 .node(现编,烤 buildId)与生产计划器(真试编译)。
     addon = buildFenceAddon({ out: join(iso, "resources", "codepuppy-fence", "codepuppy_fence.node"), buildId: `ac1321-engine-${Date.now()}` }).out
@@ -100,7 +100,7 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
         egressProxyPort: egressProxy.port,
         carriedWorkspaces: [],
         engineConfigDirectory: storage.config,
-        homebrewFence: [], credentialStores: credentialStores({ userDataPath: userData }),
+        homebrewFence: [], credentialStores: credentialLayout({ userDataPath: userData }).fence,
       },
       {
         homeDir: () => home,

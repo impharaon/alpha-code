@@ -12,6 +12,9 @@ import {
   writeFileAtomicSync,
 } from "./ext-atomic-fs"
 
+import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "./user-data-layout"
+
 let root: string
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "ext-atomic-"))
@@ -102,4 +105,16 @@ describe("sha256FileSync", () => {
     fs.writeFileSync(file, "hello")
     expect(sha256FileSync(file)).toBe("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
   })
+})
+
+// Integration: private layer replacement uses the production writer, under the affected PR selector's imports.
+test("layer files create private parents and replace existing permissive files", () => {
+  const paths = layoutPaths(root)
+  writeLayerFile(paths.auth, "encrypted-fixture")
+  expect(fs.statSync(paths.credentials).mode & 0o777).toBe(0o700)
+  expect(fs.statSync(paths.auth).mode & 0o777).toBe(0o600)
+  fs.chmodSync(paths.auth, 0o644)
+  writeLayerFile(paths.auth, "new-encrypted-fixture")
+  expect(fs.readFileSync(paths.auth, "utf8")).toBe("new-encrypted-fixture")
+  expect(fs.statSync(paths.auth).mode & 0o777).toBe(0o600)
 })

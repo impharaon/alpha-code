@@ -28,10 +28,9 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import type { CodePuppyCredentialEntry } from "@opencode/util/codepuppy-credentials"
 import { BYOK_ADAPTERS } from "./byok-adapters"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { USER_DATA_LAYOUT, layoutPaths } from "./user-data-layout"
 import { LEGACY_USER_DATA } from "./naming-migration-map"
 
-const SECRET_DIR = USER_DATA_LAYOUT.secrets
 
 /** Every env var main materializes into the file channel: platform + cloud MCP + all catalog BYOK keys.
  * REQ-237 `#1556`:BYOK 的 Key 名只认 App 内置适配器表 —— 本集合同时是下方清理分支的 wanted 集,读错来源会把
@@ -53,7 +52,7 @@ export function customProviderSecretName(providerId: string): string {
 }
 
 export function secretFilePath(userDataPath: string, varName: string): string {
-  return path.join(userDataPath, SECRET_DIR, varName)
+  return path.join(layoutPaths(userDataPath).secrets, varName)
 }
 
 export function hasSecretFile(userDataPath: string, varName: string): boolean {
@@ -84,7 +83,7 @@ export function syncSecretFiles(
   env: NodeJS.ProcessEnv = process.env,
   extra: Record<string, string> = {},
 ): SecretSyncResult {
-  const dir = path.join(userDataPath, SECRET_DIR)
+  const dir = path.join(layoutPaths(userDataPath).secrets)
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   fs.chmodSync(dir, 0o700) // mkdirSync's mode is ignored when the dir already exists
 
@@ -179,7 +178,7 @@ export function applyPlatformCredentialsHot(
   const present = HOT_CREDENTIALS.filter((name) => env[name])
   if (present.length !== HOT_CREDENTIALS.filter((name) => forked.has(name)).length) return "needs-structural"
   if (present.some((name) => !forked.has(name))) return "needs-structural"
-  const dir = path.join(userDataPath, SECRET_DIR)
+  const dir = path.join(layoutPaths(userDataPath).secrets)
   try {
     for (const name of present) {
       const value = env[name]!
@@ -202,33 +201,44 @@ function digest(value: string) {
 /** 崩溃转储目录(userData 下;logging.ts 用同一个名字交给 crashReporter)。 */
 export const CRASH_DUMPS_DIR = "Crashpad"
 
-export type CredentialStore = {
-  /** 与该存放点的 `{file:}` 引用同一写法的绝对路径。 */
-  path: string
-  kind: "dir" | "file"
-  /** 怎么进表;false = 只拦、不进表。 */
-  table: "secrets" | "connector-by-server" | "connector-by-run" | false
+export type CredentialLayout = {
+  fence: Array<{ path: string; kind: "dir" | "file" }>
+  tables: Array<{ path: string; table: "secrets" | "connector-by-server" | "connector-by-run" | "package-by-key" }>
 }
 
-/**
- * userData 下六项(名字取自 USER_DATA_LAYOUT)+ `<userData>/Crashpad`(不进表)+ 官方连接器运行期目录(调用方算出才给;本模块不 import 官方
- * 连接器模块,那会把钥匙串带进 sidecar 闭包)。主进程的别名判断(isStoreTarget)与围栏 C1 用同一份清单。
- */
-export function credentialStores(input: { userDataPath: string; officialRuntimeParent?: string; legacyUserDataPath?: string }): CredentialStore[] {
-  const at = (name: string) => path.join(input.userDataPath, name)
-  return [
-    { path: at(USER_DATA_LAYOUT.secrets), kind: "dir", table: "secrets" },
-    { path: at(USER_DATA_LAYOUT.mcpSecrets), kind: "dir", table: "connector-by-server" },
-    { path: at(USER_DATA_LAYOUT.envFile), kind: "file", table: false },
-    { path: at(USER_DATA_LAYOUT.auth), kind: "file", table: false },
-    { path: at(USER_DATA_LAYOUT.pkce), kind: "file", table: false },
-    { path: at(USER_DATA_LAYOUT.byokKeys), kind: "file", table: false },
-    { path: at(CRASH_DUMPS_DIR), kind: "dir", table: false },
-    { path: at(USER_DATA_LAYOUT.migrations), kind: "dir", table: false },
-    ...(input.legacyUserDataPath ? (["secrets", "mcpSecrets", "envFile", "auth", "pkce", "byokKeys"] as const).flatMap(key =>
-      [USER_DATA_LAYOUT[key], LEGACY_USER_DATA[key]].map(name => ({ path: path.join(input.legacyUserDataPath!, name), kind: key === "secrets" || key === "mcpSecrets" ? "dir" as const : "file" as const, table: false as const }))) : []),
-    ...(input.officialRuntimeParent ? [{ path: input.officialRuntimeParent, kind: "dir" as const, table: "connector-by-run" as const }] : []),
-  ]
+export function credentialLayout(input: { userDataPath: string; officialRuntimeParent?: string; legacyUserDataPath?: string }): CredentialLayout {
+  const paths = layoutPaths(input.userDataPath)
+  return {
+    fence: [
+      { path: paths.credentials, kind: "dir" },
+      { path: paths.crashpad, kind: "dir" },
+      { path: paths.migrations, kind: "dir" },
+      ...(input.legacyUserDataPath ? (["secrets", "mcpSecrets", "envFile", "auth", "pkce", "byokKeys"] as const).flatMap(key =>
+        [USER_DATA_LAYOUT[key], LEGACY_USER_DATA[key]].map(name => ({ path: path.join(input.legacyUserDataPath!, name), kind: key === "secrets" || key === "mcpSecrets" ? "dir" as const : "file" as const }))) : []),
+      ...(input.officialRuntimeParent ? [{ path: input.officialRuntimeParent, kind: "dir" as const }] : []),
+    ],
+    tables: [
+      { path: paths.secrets, table: "secrets" },
+      { path: paths.mcpSecrets, table: "connector-by-server" },
+      { path: paths.packageSecrets, table: "package-by-key" },
+      ...(input.officialRuntimeParent ? [{ path: input.officialRuntimeParent, table: "connector-by-run" as const }] : []),
+    ],
+  }
+}
+
+/** Collect identities without reading values or following symbolic links, including deny-only files. */
+export function credentialFileIdentities(layout: CredentialLayout, identities: Set<string>, log?: (line: string) => void): void {
+  const visit = (file: string) => {
+    try {
+      const meta = fs.lstatSync(file, { bigint: true })
+      if (meta.isFile()) identities.add(fileIdentity(meta))
+      if (meta.isDirectory()) for (const name of fs.readdirSync(file)) visit(path.join(file, name))
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== "ENOENT") log?.(`credential store: cannot inspect ${file} (${code ?? "error"})`)
+    }
+  }
+  for (const entry of layout.fence) if (path.basename(entry.path) !== CRASH_DUMPS_DIR) visit(entry.path)
 }
 
 /** 一个文件节点的身份(device + inode;bigint,与 stat / fstat 的 bigint 读数同一写法)。 */
@@ -265,10 +275,9 @@ export function readRegularFileNoFollow(file: string): { value: string; identity
  * 存放点里某个文件的硬链与 /.vol 写法。目录不存在 = 没有条目;实现期修订 1(编排器裁决 2026-11-20):单项读不出、目录列不出 ⇒ 那些条目按不在
  * 表里处理并记一行(路径与 errno),从不抛 —— 一个读不出的凭据只影响它自己。不记录值;调用方负责每代只记一次同一行。
  */
-export function readCredentialTable(stores: readonly CredentialStore[], log?: (line: string) => void, identities?: Set<string>): Record<string, CodePuppyCredentialEntry> {
+export function readCredentialTable(stores: readonly CredentialLayout["tables"][number][], log?: (line: string) => void, identities?: Set<string>): Record<string, CodePuppyCredentialEntry> {
   const table: Record<string, CodePuppyCredentialEntry> = {}
   for (const store of stores) {
-    if (store.table === false) continue
     const root = path.resolve(store.path)
     const kind = store.table
     const errno = (error: unknown) => (error as NodeJS.ErrnoException)?.code ?? "error"
@@ -306,7 +315,9 @@ export function readCredentialTable(stores: readonly CredentialStore[], log?: (l
             ? { kind: "inline" }
             : kind === "connector-by-server"
               ? rel.length >= 2 ? { kind: "connector", server: rel[0]! } : undefined
-              : rel.length >= 3 ? { kind: "connector", server: rel[1]! } : undefined
+              : kind === "package-by-key"
+                ? rel.length >= 2 ? { kind: "package", key: rel[0]! } : undefined
+                : rel.length >= 3 ? { kind: "connector", server: rel[1]! } : undefined
         if (!use) continue
         let read: ReturnType<typeof readRegularFileNoFollow>
         try {

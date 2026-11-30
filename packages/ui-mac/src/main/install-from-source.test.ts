@@ -2,7 +2,7 @@ import { configureMainEngineStorage } from "../../test-component/codepuppy-boots
 import { pluginDataDirectory } from "../shared/installed-plugin-settings"
 import { sha256Hex } from "./ext-manifest-v2"
 import { expect, spyOn, test } from "bun:test"
-import { cpSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, statSync, symlinkSync } from "node:fs"
+import { linkSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, statSync, symlinkSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { captureFixture, captureWholeFixture, captureStandardFixture, fixtureRoot } from "../../test-fixtures/plugin-helper/fixture"
@@ -1084,8 +1084,8 @@ test("catalog cloud content requests its startup refresh after installation has 
 async function commandSourceFence(h: { temporary: string }) {
   const { configureCommandSourceFence } = await import("./plugin-command-source")
   const { planCredentialStores } = await import("./process-fence-plan")
-  const { credentialStores } = await import("./codepuppy-secret-files")
-  configureCommandSourceFence({ egressProxyPort: 47124, configFence: [], credentialStores: planCredentialStores(credentialStores({ userDataPath: h.temporary }), { realpath: path => realpathSync.native(path) }) })
+  const { credentialLayout } = await import("./codepuppy-secret-files")
+  configureCommandSourceFence({ egressProxyPort: 47124, configFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: h.temporary }).fence, { realpath: path => realpathSync.native(path) }) })
 }
 
 /** The recorded official marketplace with only the xcode entry's command replaced (controlled variant of the real entry). */
@@ -1278,4 +1278,23 @@ test("a declarative OpenCode package installs whole; native-only OpenCode stays 
   if (!state.ok) throw Error(state.reason)
   expect(state.packageGraphs.find(graph => graph.packageId === outcome.packageId)?.root.kind).toBe("bundle")
   expect(h.reloads).toEqual([outcome.packageId])
+}))
+
+// Integration: production connector admission must collect deny-only single-file identities.
+test("connector credentials reject hardlinks to auth and environment without reading them", () => installerHarness(async h => {
+  const { connectorCredentials } = await import("./package-mcp-activation")
+  const { layoutPaths } = await import("./user-data-layout")
+  const { resolveConnectorLeaf } = await import("@opencode/util/codepuppy-credentials")
+  const paths = layoutPaths(h.temporary)
+  mkdirSync(paths.credentials, { recursive: true })
+  for (const file of [paths.auth, paths.envFile]) {
+    writeFileSync(file, "FAKE-deny-only")
+    const alias = join(h.temporary, basename(file) + ".hardlink")
+    linkSync(file, alias)
+    const credentials = connectorCredentials({ root: () => h.root, userDataPath: () => h.temporary })
+    expect(credentials.isStoreTarget(alias)).toBe(true)
+    expect(credentials.table[file]).toBeUndefined()
+    expect(resolveConnectorLeaf({ ...credentials, server: "alpha", leaf: { environment: { TOKEN: `{file:${alias}}` } },
+      readFile: () => { throw Error("must not read deny-only file") } })).toEqual({ environment: { TOKEN: "" } })
+  }
 }))

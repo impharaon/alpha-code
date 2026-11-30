@@ -76,7 +76,7 @@ const { injectCodePuppyConfig } = await import("./codepuppy-config-injection")
 const { buildEngineServerOptions } = await import("./engine-server-options")
 const { setFactorySkillDirsForFork } = await import("./factory-skills")
 const { withEngineAuthorization } = await import("./engine-authorization")
-const { credentialStores, readCredentialTable, secretFilePath } = await import("./codepuppy-secret-files")
+const { credentialLayout, readCredentialTable, secretFilePath } = await import("./codepuppy-secret-files")
 const { installCodePuppyCredentialSource, parseCodePuppyCredentials, publishCodePuppyCredentials } = await import("@opencode/util/codepuppy-credentials")
 const { engineNetFailurePath } = await import("@opencode/schema/codepuppy-net-failure")
 const { CLOUD_MCP_TOOLS } = await import("./fixtures/cloud-mcp-tools")
@@ -193,7 +193,7 @@ function sidecarStep(launched: Awaited<ReturnType<typeof launch>>) {
   const bootstrap = acceptCodePuppyBootstrap(launched.start.bootstrap)
   // SPEC-stored-credentials-fence(sidecar.ts start() 同序):发布 start 消息里 main 交来的整表(T1);引擎装载配置之前的拉取由 main 的生产读法应答(P)
   publishCodePuppyCredentials(parseCodePuppyCredentials(launched.start.credentials))
-  installCodePuppyCredentialSource(async () => readCredentialTable(credentialStores({ userDataPath: bootstrap.paths.userData })))
+  installCodePuppyCredentialSource(async () => readCredentialTable(credentialLayout({ userDataPath: bootstrap.paths.userData }).tables))
   return {
     userData: bootstrap.paths.userData,
     initialDirectory: bootstrap.paths.initialDirectory,

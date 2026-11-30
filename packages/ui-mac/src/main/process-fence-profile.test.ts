@@ -51,7 +51,7 @@ const USER_DATA = `${HOME}/Library/Application Support/ai.opencode.desktop`
 const GLOBAL = `${HOME}/Library/Application Support/codepuppy-state/env/prod`
 /** SPEC-engine-config-fence:受保护配置集,由生产的位置清单给出(这里没有软链,真实路径 = 原路径;软链与真实路径的判据在 process-fence-plan.test.ts)。 */
 const CF: ConfigFenceRule[] = configFenceLocations({standaloneConfigDirectory: `${HOME}/.config/opencode`,  userDataPath: USER_DATA, appStateRoot: STATE_ROOT, codepuppyGlobalRoot: GLOBAL, engineConfigDirectory: `${HOME}/.config/opencode`, configHome: roots.configHome, home: HOME, dataHome: roots.dataHome })
-/** DESIGN-stored-credentials-fence §4.5 的 C1 输入(已是真实路径;生产由 planCredentialStores 从 credentialStores() 算出)。 */
+/** DESIGN-stored-credentials-fence §4.5 的 C1 输入(已是真实路径;生产由 planCredentialStores 从 credentialLayout().fence 算出)。 */
 const OFFICIAL_RUNTIME = "/private/var/folders/xy/T/codepuppy-connectors-501-abcdef"
 const C1: CredentialStoreRule[] = [
   { kind: "subpath", path: `${USER_DATA}/codepuppy-secrets` },
@@ -270,21 +270,15 @@ describe("user configuration locations", () => {
 const noFence = () => [] as string[]
 
 /** 上级目录节点(按首次出现,从父目录到 `/` 之前);末尾三个是 CF-11(工具策略目录,片 ③)带进来的。 */
-const ANCESTORS = [`${HOME}/Library/Application Support`, `${HOME}/Library`, HOME, "/Users", `${STATE_ROOT}/env`, STATE_ROOT, `${USER_DATA}/state`, USER_DATA, `${HOME}/.config`, `${HOME}/.local/share/opencode`, `${HOME}/.local/share`, `${HOME}/.local`]
-/** 受保护集两块的逐行期望(独立字面量 —— 不从渲染器取):规则按清单顺序,上级目录按首次出现、从父目录到 `/` 之前。 */
+const ANCESTORS = [USER_DATA, `${HOME}/Library/Application Support`, `${HOME}/Library`, HOME, "/Users", `${USER_DATA}/runtimes`, `${HOME}/.config`, `${HOME}/.local/share/opencode`, `${HOME}/.local/share`, `${HOME}/.local`]
 const CF_LINES = [
   "(deny file-write*",
-  `(subpath "${STATE_ROOT}")`,
-  `(subpath "${GLOBAL}")`,
-  `(subpath "${USER_DATA}/state/engine")`,
-  `(literal "${USER_DATA}/codepuppy-shell-env.json")`,
-  `(literal "${USER_DATA}/codepuppy.env")`,
-  `(literal "${USER_DATA}/codepuppy-endpoints.json")`,
-  `(literal "${USER_DATA}/codepuppy-discovered-endpoints.json")`,
-  `(subpath "${USER_DATA}/codepuppy-connections")`,
-  `(literal "${USER_DATA}/opencode.settings")`,
-  `(literal "${USER_DATA}/opencode.updater")`,
-  `(regex #"^/Users/alpha/Library/Application Support/ai\\.opencode\\.desktop/[^/]+\\.[dD][aA][tT]$")`,
+  `(literal "${USER_DATA}/settings.json")`,
+  `(literal "${USER_DATA}/config.jsonc")`,
+  `(subpath "${USER_DATA}/state")`,
+  `(subpath "${USER_DATA}/cache")`,
+  `(subpath "${USER_DATA}/runtimes/pinned-files")`,
+  `(subpath "${USER_DATA}/runtimes/connector-launchers")`,
   `(subpath "${HOME}/.config/opencode")`,
   `(subpath "${HOME}/.opencode")`,
   `(literal "${HOME}/opencode.json")`,
@@ -591,7 +585,7 @@ describe("签发判定的唯一来源:本代 apply 的 profile 解析回写规�
     for (const outside of ["/Users/alpha/code-puppy2", "/Users/alpha/proj", "/Users/alpha", "/tmp/p", "/Users/alpha/Library/Application Support"])
       expect(processFenceRulesCover(rules, outside), outside).toBe(false)
     // 受保护位置与其内(W3 罩着 userData,受保护集把其中几处拿回来);userData 本身被 literal 冻结 ⇒ 不算覆盖(多签一次,X1 盖不过受保护集)
-    for (const denied of [`${USER_DATA}/state/engine`, `${USER_DATA}/state/engine/x`, `${USER_DATA}/CODEPUPPY-CONNECTIONS/a`, `${USER_DATA}/default.dat`, USER_DATA])
+    for (const denied of [`${USER_DATA}/state/engine`, `${USER_DATA}/state/engine/x`, `${USER_DATA}/STATE/engine/a`, `${USER_DATA}/state/ui/default.dat`, USER_DATA])
       expect(processFenceRulesCover(rules, denied), denied).toBe(false)
     // A literal on an ancestor makes that ancestor writable, so everything below it counts as covered — an allow literal.
     expect(processFenceRulesCover({ allow: [{ kind: "literal", value: "/Users/alpha/p" }], deny: [] }, "/Users/alpha/p/q")).toBe(true)

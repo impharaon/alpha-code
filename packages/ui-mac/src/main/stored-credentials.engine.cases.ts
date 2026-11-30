@@ -1,9 +1,9 @@
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 // SPEC-stored-credentials-fence AC-02(功能部分)/ AC-05(DESIGN-stored-credentials-fence §4.2–§4.4、§5,E4 / E6 / E11 / E12)的真引擎证明。
 // 宿主:嵌进 sidecar 的那台 OpenCode 2(test-component/codepuppy-engine.ts:生产注入 + 真 ext)。引擎配置每次装载之前经**生产**的凭据通道
 // 向 main 拉整表:sidecar 那一侧是 createCredentialRequester(10 秒上限、按 id 记账、超时发 credentials.unavailable),main 那一侧是
-// answerCredentialsMessage + 生产 readCredentialTable(credentialStores(…));两侧之间是本文件的一条进程内「端口」,可以扣住某一条回复。
+// answerCredentialsMessage + 生产 readCredentialTable(credentialLayout(…).tables);两侧之间是本文件的一条进程内「端口」,可以扣住某一条回复。
 // 本机连接器 alpha 的令牌在 Code Puppy 的连接器存放点里(生产 writeMcpSecretVersioned 写),codepuppy.jsonc 经显式文件引用它;连接器每次启动把
 // 拿到的 TOKEN 与所在 Location 目录记一行(test-component/mcp-env-dump.fixture.ts)。每一步都开一个新 Location(新目录 ⇒ 一次新的配置装载)。
 // 片 ② 还没有围栏规则 C1:拉取失败时引用留给引擎自己从盘上读(设计接受的过渡态),所以「不用旧表」用「盘上是新值、旧表里是旧值」来判。
@@ -101,7 +101,7 @@ async function machine(name: string) {
   /** main 改 codepuppy.jsonc 之后它的监听重写显式文件(生产 writeEngineConfigForFork 的同一合成)。 */
   const commit = (ref: string) => {
     fs.writeFileSync(path.join(root, "codepuppy.jsonc"), JSON.stringify({ mcp: { alpha: leaf(ref) } }))
-    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
+    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument)
   }
   let running = await host.start()
   engines.push(running)

@@ -44,7 +44,7 @@ import { exportedFlag } from "@opencode/util/codepuppy-bootstrap"
 import { factorySkillDirsForFork } from "./factory-skills"
 import { resourcesRoot } from "./ext-fs-installer"
 import { syncSecretFiles } from "./codepuppy-secret-files"
-import { buildCredentialTable, mainCredentialStores } from "./codepuppy-credential-table"
+import { buildCredentialTable, mainCredentialLayout } from "./codepuppy-credential-table"
 import { answerCredentialsMessage, attachCredentialPublication, type CredentialsMessage } from "./sidecar-credentials"
 import { customProviderSecretValues } from "./codepuppy-byok-keys"
 import { ignoredConfigProviderBlocks, ignoredConfigRemoteMcpEntries } from "./ext-config"
@@ -422,7 +422,7 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
       standaloneConfigDirectory: input.standaloneConfigDirectory,
       ...(input.envFile ? { envFile: input.envFile } : {}),
       // DESIGN-stored-credentials-fence §4.5:C1 的存放点与 T1 / P / T2 的表同一份清单
-      homebrewFence, credentialStores: mainCredentialStores(input.userDataPath),
+      homebrewFence, credentialStores: mainCredentialLayout(input.userDataPath).fence,
     },
     {
       homeDir: () => roots.home,
@@ -797,7 +797,7 @@ export async function spawnLocalServer(
     const envFile = userEnvFile(process.env)
     // 求不出凭据存放点的真实路径时不影响本代引擎;查找命令随后如实报「围栏未就绪」,不退回无围栏执行。
     try {
-      configureCommandSourceFence({ egressProxyPort, configFence: fence.configFence, credentialStores: planCredentialStores([...mainCredentialStores(options.userDataPath), ...(envFile ? [{ path: envFile, kind: "file" as const }] : [])], { realpath: realpathSync.native }) })
+      configureCommandSourceFence({ egressProxyPort, configFence: fence.configFence, credentialStores: planCredentialStores([...mainCredentialLayout(options.userDataPath).fence, ...(envFile ? [{ path: envFile, kind: "file" as const }] : [])], { realpath: realpathSync.native }) })
     } catch (error) {
       getLogger()?.warn(`plugin command source fence could not be prepared: ${serializeError(error).message}`)
     }

@@ -406,8 +406,8 @@ describe("AC#1 跨环境隔离:同 ID 不同版本互不可见(config/receipt/se
     expect(jsoncB).not.toContain("shared-conn@1.0.0")
 
     // secrets:各环境 userData 下各一份,内容互异
-    expect(fs.readFileSync(path.join(userDataA, "codepuppy-mcp-secrets", "shared-conn", "TOKEN"), "utf8")).toBe("secret-of-prod")
-    expect(fs.readFileSync(path.join(userDataB, "codepuppy-mcp-secrets", "shared-conn", "TOKEN"), "utf8")).toBe("secret-of-beta")
+    expect(fs.readFileSync(path.join(userDataA, "credentials/mcp", "shared-conn", "TOKEN"), "utf8")).toBe("secret-of-prod")
+    expect(fs.readFileSync(path.join(userDataB, "credentials/mcp", "shared-conn", "TOKEN"), "utf8")).toBe("secret-of-beta")
 
     // 交叉查询不可见
     expect(findReceipt(infoA.mutableRoot, "mcp", "shared-conn")?.version).toBe("1.0.0")

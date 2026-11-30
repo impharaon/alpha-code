@@ -30,7 +30,7 @@ import { buildFenceAddon } from "../../scripts/build-fence-addon"
 import { trialCompileProfile } from "./process-fence-compile"
 import { planProcessFence, planProtectedLocations, planCredentialStores, type PlanProcessFenceInput, type ProcessFencePlan } from "./process-fence-plan"
 import { processFenceRulesCover, processFenceWriteRules, resolvePackageManagerLocations, renderProcessFenceProfile } from "./process-fence-profile"
-import { credentialStores } from "./codepuppy-secret-files"
+import { credentialLayout } from "./codepuppy-secret-files"
 import { documentRuntimeLocations } from "./document-runtime"
 
 const run = process.env.CODEPUPPY_CONFIG_FENCE_TEST_ROOT!
@@ -222,7 +222,7 @@ function planFor(t: ReturnType<typeof tree>, options: { userData?: string; envFi
       egressProxyPort: 59999,
       carriedWorkspaces: [],
       engineConfigDirectory: join(config, "opencode"),
-      homebrewFence: options.homebrewFence ?? [], credentialStores: credentialStores({ userDataPath }),
+      homebrewFence: options.homebrewFence ?? [], credentialStores: credentialLayout({ userDataPath }).fence,
       ...(options.envFile ? { envFile: options.envFile } : {}),
     },
     {
@@ -328,7 +328,7 @@ beforeAll(() => {
       egressProxyPort: 59999,
       carriedWorkspaces: [],
       engineConfigDirectory: cfgDir,
-      homebrewFence: [], credentialStores: credentialStores({ userDataPath: userData }),
+      homebrewFence: [], credentialStores: credentialLayout({ userDataPath: userData }).fence,
     },
     {
       homeDir: () => home, codepuppyGlobalRoot: () => env, appStateRoot: () => state, realpath: (path) => realpathSync.native(path),
@@ -420,7 +420,7 @@ function revisedProfile(directory: string) {
   return renderProcessFenceProfile({
     ...plan.roots, roots: plan.roots, workspaces: [...plan.workspaces, directory], newPaths: plan.newPaths,
     egressProxyPort: 59999, homebrewFence: [], configFence: plan.configFence,
-    credentialStores: planCredentialStores(credentialStores({ userDataPath: userData }), { realpath: realpathSync.native }),
+    credentialStores: planCredentialStores(credentialLayout({ userDataPath: userData }).fence, { realpath: realpathSync.native }),
   })
 }
 

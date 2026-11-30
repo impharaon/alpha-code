@@ -1,6 +1,6 @@
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
-import { credentialStores, readCredentialTable } from "./codepuppy-secret-files"
+import { credentialLayout, readCredentialTable } from "./codepuppy-secret-files"
 // `#1240`(REQ-154 T5)—— codepuppy-behavior 质量基线的**执行级**闸门。
 //
 // 本票只承诺一个**结构事实**:那段质量基线经生产注入链路落进 `instructions`,且落进去的字节
@@ -95,7 +95,7 @@ afterEach(() => {
 function inject(): { instructions: string[]; model: unknown; behaviorFile: string; behaviorBody: string | null } {
   // `#1698` G2:默认模型覆盖由 main 的构建器从它的环境(这里就是 process.env)写进启动文档,sidecar 在注入前发布
   publishMainBootstrap({ userData })
-  writeEngineConfigForFork(codepuppyBootstrap(),readCredentialTable(credentialStores({userDataPath:userData})),normalizeEngineConfigDocument)
+  writeEngineConfigForFork(codepuppyBootstrap(),readCredentialTable(credentialLayout({userDataPath:userData}).tables),normalizeEngineConfigDocument)
   handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1)
   const result = injectCodePuppyConfig(userData, undefined, "stable", codepuppyBootstrap().paths.userConfig ?? null)
   expect(result.ok ? true : result.error).toBe(true)

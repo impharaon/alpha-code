@@ -22,7 +22,7 @@ import { installEngineExecutionFence } from "../../test-component/engine-executi
 import { trialCompileProfile } from "./process-fence-compile"
 import { planProcessFence } from "./process-fence-plan"
 import { processFenceWriteRules, resolveEngineRoots } from "./process-fence-profile"
-import { credentialStores, customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
+import { credentialLayout, customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
 import { writeMcpSecretVersioned } from "./codepuppy-mcp-secrets"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
 import { engineModelsPath, explicitConfigPath, writeEngineConfigForFork } from "./engine-explicit-config"
@@ -160,7 +160,7 @@ async function machine() {
     const jsonc = path.join(globalRoot, "codepuppy.jsonc")
     const user = JSON.parse(fs.readFileSync(jsonc, "utf8"))
     fs.writeFileSync(jsonc, JSON.stringify({ ...user, agents: { build: { system: `EXPLICIT-SYSTEM[{file:${platformKey}}]` } } }))
-    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
+    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument)
   }
   // aliases computed outside the fence (inside it, stat on a store is refused)
   const keyMeta = fs.statSync(path.join(userData, "codepuppy-auth.json"))
@@ -186,7 +186,7 @@ async function machine() {
       egressProxyPort: gateway.port!,
       carriedWorkspaces: [],
       engineConfigDirectory: codepuppyBootstrap().paths.engineConfigDirectory,
-      homebrewFence: [], credentialStores: credentialStores({ userDataPath: userData, officialRuntimeParent: runtimeParent }),
+      homebrewFence: [], credentialStores: credentialLayout({ userDataPath: userData, officialRuntimeParent: runtimeParent }).fence,
     },
     {
       homeDir: () => home,

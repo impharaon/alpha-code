@@ -9,7 +9,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import {
   applyPlatformCredentialsHot,
-  credentialStores,
+  credentialLayout,
   customProviderSecretName,
   hasSecretFile,
   readCredentialTable,
@@ -139,7 +139,7 @@ describe("syncSecretFiles — extra (custom provider keys, keychain → file)", 
 
 describe("secretFileRef", () => {
   test("emits the {file:<abs path>} token opencode's ConfigVariable.substitute resolves", () => {
-    expect(secretFileRef(tmp, "CODEPUPPY_API_KEY")).toBe(`{file:${path.join(tmp, "codepuppy-secrets", "CODEPUPPY_API_KEY")}}`)
+    expect(secretFileRef(tmp, "CODEPUPPY_API_KEY")).toBe(`{file:${path.join(tmp, "credentials/secrets", "CODEPUPPY_API_KEY")}}`)
   })
 
   test("paths with spaces stay inside the token (upstream matcher stops only at '}')", () => {
@@ -157,19 +157,16 @@ describe("secretFileRef", () => {
 
 // DESIGN-stored-credentials-fence §4.3:存放点清单与进程内凭据表(值都是一眼可辨的假值)。
 describe("credentialStores / readCredentialTable", () => {
-  test("the list: six userData names, Crashpad (not tabled) and the official runtime directory only when given", () => {
-    const stores = credentialStores({ userDataPath: "/u" })
-    expect(stores).toEqual([
-      { path: "/u/codepuppy-secrets", kind: "dir", table: "secrets" },
-      { path: "/u/codepuppy-mcp-secrets", kind: "dir", table: "connector-by-server" },
-      { path: "/u/codepuppy.env", kind: "file", table: false },
-      { path: "/u/codepuppy-auth.json", kind: "file", table: false },
-      { path: "/u/codepuppy-pkce.json", kind: "file", table: false },
-      { path: "/u/codepuppy-byok-keys.json", kind: "file", table: false },
-      { path: "/u/Crashpad", kind: "dir", table: false },
-      { path: "/u/state/migrations", kind: "dir", table: false },
+  test("fence and table sources stay separate", () => {
+    const layout = credentialLayout({ userDataPath: "/u", officialRuntimeParent: "/runtime" })
+    expect(layout.fence).toEqual([
+      { path: "/u/credentials", kind: "dir" }, { path: "/u/Crashpad", kind: "dir" },
+      { path: "/u/state/migrations", kind: "dir" }, { path: "/runtime", kind: "dir" },
     ])
-    expect(credentialStores({ userDataPath: "/u", officialRuntimeParent: "/t/codepuppy-connectors-501-ab" }).at(-1)).toEqual({ path: "/t/codepuppy-connectors-501-ab", kind: "dir", table: "connector-by-run" })
+    expect(layout.tables).toEqual([
+      { path: "/u/credentials/secrets", table: "secrets" }, { path: "/u/credentials/mcp", table: "connector-by-server" },
+      { path: "/u/credentials/packages", table: "package-by-key" }, { path: "/runtime", table: "connector-by-run" },
+    ])
   })
 
   test("reads regular files with their use; skips dot entries, symbolic links (named, not read) and files outside a connector directory; untabled stores are never opened", () => {
@@ -178,43 +175,46 @@ describe("credentialStores / readCredentialTable", () => {
       fs.mkdirSync(path.dirname(file), { recursive: true })
       fs.writeFileSync(file, value)
     }
-    write(path.join(tmp, "codepuppy-secrets", "CODEPUPPY_API_KEY"), "FAKE-platform\n")
-    write(path.join(tmp, "codepuppy-secrets", ".CODEPUPPY_API_KEY.1.tmp"), "FAKE-half")
-    write(path.join(tmp, "codepuppy-mcp-secrets", "alpha", "v-0000aaaa", "TOKEN"), "FAKE-alpha")
-    write(path.join(tmp, "codepuppy-mcp-secrets", "stray"), "FAKE-stray")
+    write(path.join(tmp, "credentials/secrets", "CODEPUPPY_API_KEY"), "FAKE-platform\n")
+    write(path.join(tmp, "credentials/secrets", ".CODEPUPPY_API_KEY.1.tmp"), "FAKE-half")
+    write(path.join(tmp, "credentials/mcp", "alpha", "v-0000aaaa", "TOKEN"), "FAKE-alpha")
+    write(path.join(tmp, "credentials/mcp", "stray"), "FAKE-stray")
     write(path.join(runtime, "1-run", "github-official", "v1", "TOKEN"), "FAKE-github")
     write(path.join(runtime, "loose"), "FAKE-loose")
     write(path.join(tmp, "elsewhere"), "FAKE-elsewhere")
-    fs.symlinkSync(path.join(tmp, "elsewhere"), path.join(tmp, "codepuppy-mcp-secrets", "alpha", "v-0000aaaa", "LINKED"))
-    write(path.join(tmp, "codepuppy-auth.json"), "FAKE-auth")
+    fs.symlinkSync(path.join(tmp, "elsewhere"), path.join(tmp, "credentials/mcp", "alpha", "v-0000aaaa", "LINKED"))
+    write(path.join(tmp, "credentials/auth.json"), "FAKE-auth")
+    write(path.join(tmp, "credentials/packages", "alpha", "tx", "TOKEN"), "FAKE-package")
     const logged: string[] = []
-    const table = readCredentialTable(credentialStores({ userDataPath: tmp, officialRuntimeParent: runtime }), (line) => logged.push(line))
+    const table = readCredentialTable(credentialLayout({ userDataPath: tmp, officialRuntimeParent: runtime }).tables, (line) => logged.push(line))
     expect(table).toEqual({
-      [path.join(tmp, "codepuppy-secrets", "CODEPUPPY_API_KEY")]: { value: "FAKE-platform\n", use: { kind: "inline" } },
-      [path.join(tmp, "codepuppy-mcp-secrets", "alpha", "v-0000aaaa", "TOKEN")]: { value: "FAKE-alpha", use: { kind: "connector", server: "alpha" } },
+      [path.join(tmp, "credentials/packages", "alpha", "tx", "TOKEN")]: { value: "FAKE-package", use: { kind: "package", key: "alpha" } },
+      [path.join(tmp, "credentials/secrets", "CODEPUPPY_API_KEY")]: { value: "FAKE-platform\n", use: { kind: "inline" } },
+      [path.join(tmp, "credentials/mcp", "alpha", "v-0000aaaa", "TOKEN")]: { value: "FAKE-alpha", use: { kind: "connector", server: "alpha" } },
       [path.join(runtime, "1-run", "github-official", "v1", "TOKEN")]: { value: "FAKE-github", use: { kind: "connector", server: "github-official" } },
     })
-    expect(logged).toEqual([`credential store: symbolic link entry not read: ${path.join(tmp, "codepuppy-mcp-secrets", "alpha", "v-0000aaaa", "LINKED")}`])
+    expect(logged).toEqual([`credential store: symbolic link entry not read: ${path.join(tmp, "credentials/mcp", "alpha", "v-0000aaaa", "LINKED")}`])
   })
 
   test("a missing store directory has no entries; an unlistable store and an unreadable entry are absent and named (amendment 1), never thrown", () => {
-    expect(readCredentialTable(credentialStores({ userDataPath: path.join(tmp, "nowhere") }))).toEqual({})
-    fs.writeFileSync(path.join(tmp, "codepuppy-secrets"), "not a directory")
-    const locked = path.join(tmp, "codepuppy-mcp-secrets", "alpha", "v-0000aaaa", "TOKEN")
+    expect(readCredentialTable(credentialLayout({ userDataPath: path.join(tmp, "nowhere") }).tables)).toEqual({})
+    fs.mkdirSync(path.join(tmp, "credentials"), { recursive: true })
+    fs.writeFileSync(path.join(tmp, "credentials/secrets"), "not a directory")
+    const locked = path.join(tmp, "credentials/mcp", "alpha", "v-0000aaaa", "TOKEN")
     fs.mkdirSync(path.dirname(locked), { recursive: true })
     fs.writeFileSync(locked, "FAKE-locked")
     fs.writeFileSync(path.join(path.dirname(locked), "OK"), "FAKE-ok")
     fs.chmodSync(locked, 0o000)
     const logged: string[] = []
     try {
-      expect(readCredentialTable(credentialStores({ userDataPath: tmp }), (line) => void logged.push(line))).toEqual({
+      expect(readCredentialTable(credentialLayout({ userDataPath: tmp }).tables, (line) => void logged.push(line))).toEqual({
         [path.join(path.dirname(locked), "OK")]: { value: "FAKE-ok", use: { kind: "connector", server: "alpha" } },
       })
     } finally {
       fs.chmodSync(locked, 0o600)
     }
     expect(logged).toEqual([
-      `credential store: cannot list ${path.join(tmp, "codepuppy-secrets")} (ENOTDIR) — its entries are treated as absent`,
+      `credential store: cannot list ${path.join(tmp, "credentials/secrets")} (ENOTDIR) — its entries are treated as absent`,
       `credential store: cannot read ${locked} (EACCES) — treated as absent`,
     ])
   })

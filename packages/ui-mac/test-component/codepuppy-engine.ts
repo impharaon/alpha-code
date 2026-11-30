@@ -1,6 +1,6 @@
 import { resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "../src/main/engine-paths"
 import { normalizeEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialStores } from "../src/main/codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "../src/main/codepuppy-secret-files"
 // `#1662` parity:几份 `*.engine.cases.ts` 共用的宿主 —— 嵌进 sidecar 的那台 OpenCode 2,配置是生产 `injectCodePuppyConfig` 的产物
 // (内联文档 + 显式文件,原样交给 `start()`),装着真 ext(`packages/ext/src/plugin.ts`,以本地目录插件装,与 sidecar 同一个入口形状)、
 // 一个探针插件(拿到插件上下文、注册两个插件工具)与一个本机 OpenAI 兼容模型桩(平台节点经启动文档的 platform.modelProxyBaseURL 指向它)。
@@ -321,7 +321,7 @@ export function codepuppyEngine(options: HostOptions) {
   handOverCredentials(userData)
   // 与生产同序(SPEC-engine-config-fence BR-03):main 在 fork 前按同一份启动文档写显式文件、模型底表与种子,sidecar 再注入。
   // `explicit` 是 main 的监听用的输入(server.ts 每代起的那一份)。
-  const explicit = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument).watch
+  const explicit = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument).watch
   const project = (injected: ReturnType<typeof injectCodePuppyConfig>) => {
     const next = JSON.parse(injected.config.content) as { plugins: string[]; providers: Record<string, { models?: Record<string, unknown> }> }
     next.plugins = [...next.plugins, probeDir]

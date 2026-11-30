@@ -15,9 +15,8 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { isExtensionName } from "../shared/extension-name"
 import { credentialStoreWritten } from "./sidecar-credentials"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { layoutPaths } from "./user-data-layout"
 
-const MCP_SECRET_DIR = USER_DATA_LAYOUT.mcpSecrets
 const SAFE_VAR = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/
 // #378(Codex 裁决 Q1):版本目录名与 server/VAR 名字空间互斥(extension name 无 "v-" 前缀约束,
 // 但 SAFE_VAR 不允许 "-",且版本目录固定 v- 前缀 + hex),GC 枚举据此判别三类条目。
@@ -34,7 +33,7 @@ export function isFileRef(value: string): boolean {
 }
 
 function serverDir(userDataPath: string, server: string): string {
-  return path.join(userDataPath, MCP_SECRET_DIR, server)
+  return path.join(layoutPaths(userDataPath).mcpSecrets, server)
 }
 
 /** The `{file:<abs path>}` token opencode resolves at config load (config/variable.ts). */
@@ -83,7 +82,7 @@ function listSiblingBackupDirs(
   server: string,
   isLiveServer: (candidate: string) => boolean,
 ): { ok: true; dirs: string[] } | { ok: false; reason: string } {
-  const base = path.join(userDataPath, MCP_SECRET_DIR)
+  const base = layoutPaths(userDataPath).mcpSecrets
   try {
     const dirs = fs
       .readdirSync(base, { withFileTypes: true })
@@ -205,7 +204,7 @@ export function claimMcpSecretVersionDir(
   if (!isExtensionName(server)) return { ok: false, exists: false, reason: "invalid server name" }
   if (!SAFE_SECRET_VER.test(verId)) return { ok: false, exists: false, reason: `invalid secret version id: ${verId}` }
   const sDir = serverDir(userDataPath, server)
-  for (const dir of [path.join(userDataPath, MCP_SECRET_DIR), sDir]) {
+  for (const dir of [layoutPaths(userDataPath).credentials, layoutPaths(userDataPath).mcpSecrets, sDir]) {
     const ensured = ensureRealDir(dir)
     if (!ensured.ok) return { ok: false, exists: false, reason: ensured.reason }
   }
@@ -259,10 +258,10 @@ export function writeMcpSecretVersioned(
   if (!SAFE_SECRET_VER.test(verId)) return { ok: false, reason: `invalid secret version id: ${verId}` }
   if (!SAFE_VAR.test(varName)) return { ok: false, reason: `invalid env var name: ${varName}` }
   if (typeof value !== "string" || value.length === 0) return { ok: false, reason: "empty secret value" }
-  const root = path.join(userDataPath, MCP_SECRET_DIR)
+  const root = layoutPaths(userDataPath).mcpSecrets
   const sDir = serverDir(userDataPath, server)
   const vDir = path.join(sDir, verId)
-  for (const dir of [root, sDir, vDir]) {
+  for (const dir of [layoutPaths(userDataPath).credentials, root, sDir, vDir]) {
     const ensured = ensureRealDir(dir)
     if (!ensured.ok) return ensured
   }

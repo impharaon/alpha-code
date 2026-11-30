@@ -535,6 +535,9 @@ const httpServer = () => {
 describe("I-01: an elicitation the user declined or dismissed", () => {
   const elicitServer = () => {
     const answers: unknown[] = []
+    const requestedSchema: McpClient.ElicitationFormParams["requestedSchema"] = {
+      type: "object", properties: { name: { type: "string", pattern: "^[a-z]+$" } }, required: ["name"],
+    }
     const build = async () => {
       const server = new McpServer({ name: "codepuppy-elicit", version: "1.0.0" }, { capabilities: { tools: {} } })
       server.setRequestHandler("tools/list", async () => ({ tools: [{ name: "ask", inputSchema: { type: "object", properties: {} } }] }) as never)
@@ -543,7 +546,7 @@ describe("I-01: an elicitation the user declined or dismissed", () => {
           mode: "form",
           message: "Who are you?",
           // Real SDK elicitation request; same string constraint the desktop projection case consumes.
-          requestedSchema: { type: "object", properties: { name: { type: "string", pattern: "^[a-z]+$" } }, required: ["name"] },
+          requestedSchema,
         })
         answers.push(answer)
         return { content: [{ type: "text" as const, text: JSON.stringify(answer) }] }

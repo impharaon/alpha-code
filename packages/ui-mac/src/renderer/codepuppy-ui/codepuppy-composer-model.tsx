@@ -31,7 +31,8 @@ import { reconcileAuthSnapshot, subscribeAuthState } from "../auth-recovery"
 import { accountSummary, markAccountSummaryStale, readAccountSummary } from "../account-summary"
 import { catalogFailureReason, catalogSyncedAt, createCatalogRefreshHealth, retryCatalogRefresh } from "./catalog-refresh-health"
 
-const fmtYuan = (fen: number) => `¥${(fen / 100).toFixed(2)}`
+// Debt (#1853) shows the sign before the currency mark: -¥0.50, not ¥-0.50.
+const fmtYuan = (fen: number) => `${fen < 0 ? "-" : ""}¥${(Math.abs(fen) / 100).toFixed(2)}`
 type LoadState<T> =
   | { status: "loading" }
   | { status: "recovering" }

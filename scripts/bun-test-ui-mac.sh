@@ -77,8 +77,8 @@ for f in "${files[@]}"; do
     *) parallel_files+=("$f") ;;
   esac
 done
-floor_parallel=0; floor_serial=0
-# 整包地板只属于 src 那条 runner(step=ui-mac);engine 等小根(step=ui-mac+engine)不带整包地板。
+floor_parallel="$floor"; floor_serial="$floor"
+# 整包地板只属于 src 那条 runner(step=ui-mac);engine 等小根保留各自声明的地板。
 if [ "${CODEPUPPY_TEST_FULL:-0}" = 1 ] && [ "$step" = ui-mac ]; then floor_parallel=1600; floor_serial=305; fi
 export CODEPUPPY_KNOWN_FAILS_FILE=scripts/known-fails.tsv
 rc=0

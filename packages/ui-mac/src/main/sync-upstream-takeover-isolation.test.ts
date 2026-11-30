@@ -26,7 +26,7 @@
 //
 // 删掉本文件会失去什么:这条每天只在 GitHub 上跑的同步链回到零行为判据 —— intake 被删、清单改成
 // 工作流里手抄、合并后核对被删、报错文案退回「only-add discipline was broken」,都不会有东西变红。
-// 它因此登记在 scripts/gate-files.tsv 里,拿精确条数。
+// 它由 .gate-tests 的 ui-mac runner 收集。
 
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -470,21 +470,19 @@ describe("#1662 F10 空接管清单照常同步;守卫读不出条数才中止",
 // ── `#1662`:合并后的树上权威登记册判官不绿 ⇒ 不出推送包 ─────────────────────────────────────
 // 生产判官(packages/ext/src/policy/authority-registry.test.ts)要读真仓历史与锚点修订,在缩比夹具里跑不起来;
 // 这里换成同一路径上的合成判官(两条用例),跑的是生产的那一步 body 与 scripts/bun-test-floor.sh 原样副本,
-// 条数来自夹具里的 scripts/gate-files.tsv 登记行 —— 被测的是「这一步怎么消费判官的结局」,判官自身的
+// 不创建逐文件条数登记簿 —— 被测的是「这一步怎么消费判官的结局」,判官自身的
 // 判据由它自己的文件证明(每条规则先在合成登记册上判红)。
 
 const JUDGE_FILE = "packages/ext/src/policy/authority-registry.test.ts"
 const judgeSource = (cases: string[]) => `import { test, expect } from "bun:test"\n${cases.join("\n")}\n`
 const GREEN = ['test("held a", () => expect(1).toBe(1))', 'test("held b", () => expect(1).toBe(1))']
 const RED = ['test("held a", () => expect(1).toBe(1))', 'test("blocked b", () => expect(["b: blocked"]).toEqual([]))']
-const ONE_SHORT = ['test("held a", () => expect(1).toBe(1))', 'test.skip("held b", () => expect(1).toBe(1))']
-const gateRow = (count: string) => `${count}\tpackages/ext\tsrc/policy/authority-registry.test.ts\t-\tfixture\n`
+const SKIPPED = ['test.skip("held a", () => expect(1).toBe(1))', 'test.skip("held b", () => expect(1).toBe(1))']
 
-function judgeFixture(cases: string[], row: string = gateRow("2")): Fixture {
+function judgeFixture(cases: string[]): Fixture {
   return fixture("plain", {
     alphaFiles: {
       [JUDGE_FILE]: judgeSource(cases),
-      "scripts/gate-files.tsv": row,
       "scripts/bun-test-floor.sh": readFileSync(resolve(REPO_ROOT, "scripts/bun-test-floor.sh"), "utf8"),
     },
   })
@@ -506,26 +504,21 @@ describe("#1662 合并后的树上有权威没握住 ⇒ 判官步或证明步�
     expect(bundleProduced(bad), "判官红了却产出了推送包").toBe(false)
   })
 
-  test("判官少跑一条(被 skip / 删掉)⇒ 同样中止;变异臂:退回裸 `bun test` ⇒ 同一夹具放行", () => {
-    const fx = judgeFixture(ONE_SHORT)
-    const run = runSteps(fx, WITH_JUDGE)
-    expect(run.failedAt, run.output).toBe(JUDGE)
-    expect(run.output).toContain("实际 1 条 < 期望 2 条")
-    expect(bundleProduced(fx)).toBe(false)
-
-    const bare = 'cd packages/ext && bun test src/policy/authority-registry.test.ts\n'
-    const fx2 = judgeFixture(ONE_SHORT)
-    const mutated = runSteps(fx2, WITH_JUDGE, { [JUDGE]: bare })
-    expect(mutated.failedAt, `裸 bun test 应当放过少一条的判官 —— 否则这条变异臂证明不了条数核对有用:\n${mutated.output}`).toBeNull()
-  })
-
-  test("gate-files.tsv 里读不出判官的登记条数 ⇒ 测量作废,中止", () => {
-    for (const row of ["", gateRow(">=2"), "2\tpackages/ext\tsrc/policy/other.test.ts\t-\tfixture\n"]) {
-      const fx = judgeFixture(GREEN, row)
+  test("判官一条都没跑(全 skip / 删掉)⇒ 中止;变异臂:退回裸 `bun test` ⇒ 同一夹具放行", () => {
+    for (const cases of [SKIPPED, []]) {
+      const fx = judgeFixture(cases)
       const run = runSteps(fx, WITH_JUDGE)
-      expect(run.failedAt, `登记行「${row.trim()}」:\n${run.output}`).toBe(JUDGE)
-      expect(run.output).toContain("读不出")
+      expect(run.failedAt, run.output).toBe(JUDGE)
+      expect(run.output).toContain("只跑了 0 条断言,低于下界 1")
       expect(bundleProduced(fx)).toBe(false)
+
+      const bare = "cd packages/ext && bun test src/policy/authority-registry.test.ts\n"
+      const fx2 = judgeFixture(cases)
+      const mutated = runSteps(fx2, WITH_JUDGE, { [JUDGE]: bare })
+      expect(
+        mutated.failedAt,
+        `裸 bun test 应当放过零条的判官 —— 否则这条变异臂证明不了条数下界有用:\n${mutated.output}`,
+      ).toBeNull()
     }
   })
 
@@ -571,7 +564,6 @@ function proofFixture(opts: { b?: string | null; extraEntries?: object[] } = {})
   ]
   const files: Record<string, string> = {
     [JUDGE_FILE]: judgeSource(GREEN),
-    "scripts/gate-files.tsv": gateRow("2"), // 判官步(sync-upstream.yml)读它的条数;证明步不读
     "scripts/bun-test-floor.sh": readFileSync(resolve(REPO_ROOT, "scripts/bun-test-floor.sh"), "utf8"),
     "scripts/assert-authority-proofs.sh": readFileSync(resolve(REPO_ROOT, "scripts/assert-authority-proofs.sh"), "utf8"),
     "docs/architecture/codepuppy-authority-registry.json": `${JSON.stringify({ anchor: { takeoverListRevision: "x" }, entries }, null, 2)}\n`,

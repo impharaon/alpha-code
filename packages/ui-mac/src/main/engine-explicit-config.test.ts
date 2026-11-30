@@ -260,3 +260,21 @@ test("state custom providers merge into the explicit image with private key refe
   expect(JSON.stringify(document)).not.toContain("fixture-key")
   expect(fs.readFileSync(input.userConfig, "utf8")).toBe(text)
 })
+
+// Module layer: project projection uses the existing hidden-root and artifact-path admission.
+test("package project projection refuses redirected hidden roots and configuration leaves", () => {
+  for (const redirect of ["root", "leaf"]) {
+    const input = setup()
+    const project = path.join(input.userDataPath, "project")
+    const foreign = path.join(input.userDataPath, "foreign")
+    fs.mkdirSync(project, { recursive: true })
+    fs.mkdirSync(foreign, { recursive: true })
+    const file = path.join(project, ".codepuppy", "codepuppy.jsonc")
+    const victim = path.join(foreign, "codepuppy.jsonc")
+    fs.writeFileSync(victim, '{"private":"untouched"}')
+    if (redirect === "root") fs.symlinkSync(foreign, path.dirname(file), "dir")
+    if (redirect === "leaf") { fs.mkdirSync(path.dirname(file)); fs.symlinkSync(victim, file) }
+    expect(() => writeProjectPackageProjection(input.userDataPath, "project", project)).toThrow()
+    expect(fs.readFileSync(victim, "utf8")).toBe('{"private":"untouched"}')
+  }
+})

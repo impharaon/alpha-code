@@ -9,7 +9,7 @@ import { pluginMcpConfig } from "../../shared/plugin-mcp-config"
 import { projectServerConfig } from "../../../../ext/src/engine-transforms"
 import { layoutPaths } from "../user-data-layout"
 import { writeLayerFile } from "../layer-file"
-import { PROJECT_HIDDEN_DIR } from "../../shared/project-hidden-dir"
+import { safeResolveInCodePuppy } from "../codepuppy-workdir"
 
 /** Definitions contain only private file references. Credential values never enter a projection. */
 export function packageEngineDocument(userDataPath: string, scope: "global" | { scopeKey: string; projectPath: string }): Record<string, unknown> {
@@ -54,7 +54,8 @@ function consumerSecretReference(userDataPath: string, pkg: ExtensionRuntimeSnap
 const OWNED = /^\/\/ codepuppy-packages:([^\r\n]*)\r?\n/m
 /** The comment records only the last projection's owned keys so removal can leave user entries intact. */
 export function writeProjectPackageProjection(userDataPath: string, scopeKey: string, projectPath: string) {
-  const file = join(projectPath, PROJECT_HIDDEN_DIR, "codepuppy.jsonc")
+  const file = safeResolveInCodePuppy(projectPath, "codepuppy.jsonc")
+  if (!file) throw Error("Project extension configuration identity cannot be confirmed")
   const original = existsSync(file) ? readFileSync(file, "utf8") : "{}\n"
   const errors: ParseError[] = []
   const user: unknown = parse(original, errors, { allowTrailingComma: true })
@@ -74,6 +75,7 @@ export function writeProjectPackageProjection(userDataPath: string, scopeKey: st
     text = applyEdits(text, modify(text, ["mcp", "servers", name], value, { formattingOptions: { insertSpaces: true, tabSize: 2 } }))
     maintained.push(name)
   }
+  if (safeResolveInCodePuppy(projectPath, "codepuppy.jsonc") !== file) throw Error("Project extension configuration identity has moved")
   writeLayerFile(file, `// codepuppy-packages:${JSON.stringify(maintained)}\n` + text)
 }
 

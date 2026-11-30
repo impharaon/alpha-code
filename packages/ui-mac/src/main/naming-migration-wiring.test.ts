@@ -8,6 +8,7 @@ import { VISION_MARKER } from "../../../ext/src/cloud-vision-hooks"
 import { TOOL_TEXT } from "../../../ext/src/context-injection"
 import { ToolAuthority } from "../../../schema/src/tool-identity"
 import { exportCodepuppyNames, exportCodepuppyPersistedValues } from "../../scripts/export-codepuppy-names"
+import { UNSANDBOXED_AGENT } from "../shared/permission-tier"
 import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 import { CODEPUPPY_AGENT_TEXT } from "./codepuppy-agents"
 import { defaultCodePuppyBaseRoot } from "./codepuppy-environment"
@@ -34,6 +35,9 @@ import {
 import { relativeImportClosure, scanWriteSites } from "./process-fence-write-sites"
 import { CLOUD_SCHEDULE_LAST_PULL_KEY, CUSTOM_AGENTS_SEEDED_KEY, NEW_LAYOUT_SEEDED_KEY } from "./store-keys"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
+
+// Introduced after the rename: these values have no historical spelling to migrate.
+const NEW_ONLY_PERSISTED = new Set([UNSANDBOXED_AGENT])
 
 const MAIN = import.meta.dir
 const REPO = resolve(MAIN, "..", "..", "..", "..")
@@ -196,7 +200,7 @@ describe("§12 —— 迁移映射的新名逐项等于各自的权威", () => {
   test("会话与配置里的名字:供应商、agent、Office 服务器键、来源证明、云端工具、插件工具、技能、识图标记", () => {
     const names = exportCodepuppyNames()
     expect(PROVIDER_ID[1]).toBe(names.providerIds[0]!)
-    expect(right(AGENT_NAMES).sort()).toEqual(Object.keys(CODEPUPPY_AGENT_TEXT).sort())
+    expect([...right(AGENT_NAMES), ...NEW_ONLY_PERSISTED].sort()).toEqual(Object.keys(CODEPUPPY_AGENT_TEXT).sort())
     expect(right(OFFICE_SERVER_KEYS)).toEqual(names.serverKeys.slice(1))
     expect(CLOUD_SERVER_KEY[1]).toBe(names.serverKeys[0]!)
     const kinds = (ToolAuthority.members as ReadonlyArray<{ fields: { kind: { literal: string } } }>).map((m) => m.fields.kind.literal)
@@ -226,18 +230,23 @@ function keptOldValueTokens(): string[] {
     .flatMap((cols) => (cols[1] ?? "").split(" "))
 }
 
-/** 带品牌的持久化取值:新名 ⇒ 映射表里必须有它的旧名;旧名 ⇒ 例外登记表里必须登记为保留。不带品牌的中性名不判。 */
-function persistedLeaks(values: string[], mapped: ReadonlySet<string>, kept: string[]): string[] {
+/** 带品牌的持久化取值:新名 ⇒ 有真实迁移来源或登记为新引入;旧名 ⇒ 例外登记表里必须登记为保留。不带品牌的中性名不判。 */
+function persistedLeaks(values: string[], mapped: ReadonlySet<string>, kept: string[], newOnly: ReadonlySet<string> = NEW_ONLY_PERSISTED): string[] {
   return values.flatMap((value) => {
-    if (value.includes("codepuppy")) return mapped.has(value) ? [] : [`${value}: new name with no old name in naming-migration-map.ts`]
+    if (value.includes("codepuppy")) return mapped.has(value) || newOnly.has(value) ? [] : [`${value}: new name with no old name in naming-migration-map.ts`]
     if (/alpha|code-puppy/.test(value)) return kept.includes(value) ? [] : [`${value}: old value kept but not registered in old-name-exceptions.tsv`]
     return []
   })
 }
 
-describe("R8 —— 导出器「持久化取值」类的每个名字,要么能从旧名迁过来,要么登记为保留旧值", () => {
+describe("R8 —— 导出器「持久化取值」类的每个名字,有旧名的必须能迁移,新引入名须登记,保留旧值须有例外", () => {
   const values = exportCodepuppyPersistedValues()
   const kept = keptOldValueTokens()
+
+  test("new-only agent has no invented migration source and removing its registration is red", () => {
+    expect(right(AGENT_NAMES)).not.toContain(UNSANDBOXED_AGENT)
+    expect(persistedLeaks(values, MAPPED, kept, new Set())).toEqual([`${UNSANDBOXED_AGENT}: new name with no old name in naming-migration-map.ts`])
+  })
 
   test("真树零漏", () => {
     expect(values.length).toBeGreaterThan(5)

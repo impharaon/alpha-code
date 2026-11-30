@@ -456,8 +456,8 @@ describe("REQ-125 C5 行 → DOM:文本类组件", () => {
 
     const first = host.querySelector<HTMLElement>("[data-codepuppy-timeline-row='user']")!
     const meta = first.querySelector<HTMLElement>(".a-tl-user-meta")!
-    // `#1588` AC5:第一方模式 build 写档名「全部批准」,不再写内部代号「发往 Build」。
-    expect(meta.textContent).toContain("全部批准")
+    // `#1588` AC5:第一方模式 build 写档名「自动」,不再写内部代号「发往 Build」。
+    expect(meta.textContent).toContain("自动")
     expect(meta.textContent).not.toContain("Build")
     expect(meta.textContent).toContain("DeepSeek Reasoner")
     expect(meta.textContent).not.toContain("deepseek-reasoner")
@@ -2448,7 +2448,7 @@ describe("#568 回合末富脚注(A6/A7)", () => {
 
     const footnote = host.querySelector("[data-codepuppy-timeline-row='footnote']")!
     expect(footnote).not.toBeNull()
-    expect(footnote.querySelector(".a-tl-fn-agent")!.textContent).toContain("全部批准")
+    expect(footnote.querySelector(".a-tl-fn-agent")!.textContent).toContain("自动")
     // 脚注写模型显示名(与用户消息脚行同口径),不再露模型编号。
     expect(footnote.textContent).toContain("DeepSeek Reasoner")
     expect(footnote.textContent).not.toContain("deepseek-reasoner")
@@ -3142,7 +3142,7 @@ describe("#589 真实继续生成闸门(生产绑定层挂载,SDK 层观察)", (
     ["allow", "plan", "plan"],
     ["allow", null, undefined],
   ] as const)(
-    "#1657 audit: 全部批准下停止后切到 %s,继续生成使用当前档位/助手 %s",
+    "#1657 audit: 自动下停止后切到 %s,继续生成使用当前档位/助手 %s",
     async (mode, selectedAgent, agent) => {
       primeInterruptedBinding()
       // Existing interrupted v1 fixture remains build; selection changes only after the turn stopped.
@@ -3358,7 +3358,7 @@ describe("#591 富脚注:provider 图标 + 效率段", () => {
 
     const footnote = host.querySelector("[data-codepuppy-timeline-row='footnote']")!
     expect(footnote.querySelector(".a-tl-fn-prov")!.textContent).toBe("D")
-    expect(footnote.querySelector(".a-tl-fn-agent")!.textContent).toContain("全部批准")
+    expect(footnote.querySelector(".a-tl-fn-agent")!.textContent).toContain("自动")
     // 脚注写模型显示名(与用户消息脚行同口径),不再露模型编号。
     expect(footnote.textContent).toContain("DeepSeek Reasoner")
     expect(footnote.textContent).not.toContain("deepseek-reasoner")
@@ -4800,9 +4800,10 @@ describe("#1588 AC5 用户消息脚注:第一方模式写档名与色点,自建�
     })
   }
 
-  test("build / codepuppy-ask / codepuppy-readonly / plan / codepuppy-automation(-standard) → 档名 + 色点;未知 agent 原样", async () => {
+  test("build / codepuppy-unsandboxed / codepuppy-ask / codepuppy-readonly / plan / codepuppy-automation(-standard) → 档名 + 色点;未知 agent 原样", async () => {
     const agents = [
       "build",
+      "codepuppy-unsandboxed",
       "codepuppy-ask",
       "codepuppy-readonly",
       "plan",
@@ -4820,7 +4821,8 @@ describe("#1588 AC5 用户消息脚注:第一方模式写档名与色点,自建�
       tier: meta.querySelector(".a-tl-user-mode")?.getAttribute("data-tier") ?? null,
     }))
     expect(shown).toEqual([
-      { head: "全部批准", tier: "allow" },
+      { head: "自动", tier: "allow" },
+      { head: "全部批准", tier: "unsandboxed" },
       { head: "请求审批", tier: "ask" },
       { head: "只读", tier: "readonly" },
       { head: "计划", tier: "plan" },
@@ -4915,7 +4917,8 @@ describe("#1588 AC6 发送后:不在底部时自己发出的新消息出现 → 
 
 describe("#1649 对话小字", () => {
   for (const [agent, label] of [
-    ["build", "全部批准"],
+    ["build", "自动"],
+    ["codepuppy-unsandboxed", "全部批准 · 无沙盒"],
     ["codepuppy-ask", "请求审批"], ["alpha-ask", "请求审批"],
     ["codepuppy-readonly", "只读"], ["alpha-readonly", "只读"],
     ["plan", "计划"],
@@ -4933,7 +4936,7 @@ describe("#1649 对话小字", () => {
       await flush()
       const user = host.querySelector(".a-tl-user-meta")!.textContent!
       const footnote = host.querySelector(".a-tl-fn-agent")!.textContent!
-      expect(user.split(" · ")[0]).toBe(agent === label ? `发往 ${agent}` : label)
+      expect(user.split(" · ")[0]).toBe(agent === label ? `发往 ${agent}` : label.split(" · ")[0])
       expect(footnote).toContain(label)
       if (agent !== label) {
         expect(user).not.toContain(agent)

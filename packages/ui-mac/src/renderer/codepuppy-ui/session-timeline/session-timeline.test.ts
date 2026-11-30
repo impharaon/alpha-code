@@ -50,7 +50,8 @@ describe("REQ-125 C5/C6 时间线真实 Solid 挂载(happy-dom 子进程)", () =
     // 0.2.4 owner 报告:实时重试行的连接超时写短语、原文只进悬停提示(123 → 124)。
     // #1775: processing progress in the existing tool card.
     // I-02: a third-party server's standard MCP progress on its running step (125 → 126).
-    expect(output).toContain("126 pass")
+    // S9: the fourth permission tier also projects its user and assistant footnotes (126 → 127).
+    expect(output).toContain("127 pass")
     expect(output).toContain("0 fail")
   })
 })

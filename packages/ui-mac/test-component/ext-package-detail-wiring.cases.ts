@@ -2,6 +2,8 @@
 // 随包 catalog 当前没有 packages[]；下列五态均由 pin 的 producer corpus 显式构造，
 // 只证明生产 renderer 路径可达，不声称线上已经有 package 流量。
 
+import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
+import { engineGlobalConfigDirectory } from "../src/main/engine-paths"
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test"
 import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
@@ -382,6 +384,7 @@ async function mountHarness(options?: {
   const globalRoot = join(tmp, "codepuppy-state", "env", "dev")
   const userData = join(tmp, "user-data")
   mkdirSync(globalRoot, { recursive: true })
+  configureMainEngineStorage(userData, engineGlobalConfigDirectory(userData))
   const previousRoot = process.env.CODEPUPPY_GLOBAL_DIR
   process.env.CODEPUPPY_GLOBAL_DIR = globalRoot
   if (options?.preauthorized)

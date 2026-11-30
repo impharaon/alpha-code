@@ -29,6 +29,8 @@ export type DriverInput = {
 
 const input = JSON.parse(process.argv[2]!) as DriverInput
 const bootstrap = acceptCodePuppyBootstrap(input.bootstrap)
+const storage = bootstrap.paths.engineStorage
+Object.assign(process.env, { XDG_DATA_HOME: storage.dataHome, XDG_CACHE_HOME: storage.cacheHome, XDG_STATE_HOME: storage.stateHome, OPENCODE_CONFIG_DIR: storage.config })
 publishCodePuppyCredentials(parseCodePuppyCredentials(input.credentials ?? {}))
 // The L1 FSUtil replacement requires the same host that production sidecar installs before engine import.
 await installExecutionHost({ ...input.fence, originalProxyEnvironment: {}, post: () => {} })

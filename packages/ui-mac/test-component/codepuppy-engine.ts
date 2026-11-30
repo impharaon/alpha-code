@@ -1,3 +1,6 @@
+import { resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "../src/main/engine-paths"
+import { normalizeEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
+import { readCredentialTable, credentialStores } from "../src/main/codepuppy-secret-files"
 // `#1662` parity:几份 `*.engine.cases.ts` 共用的宿主 —— 嵌进 sidecar 的那台 OpenCode 2,配置是生产 `injectCodePuppyConfig` 的产物
 // (内联文档 + 显式文件,原样交给 `start()`),装着真 ext(`packages/ext/src/plugin.ts`,以本地目录插件装,与 sidecar 同一个入口形状)、
 // 一个探针插件(拿到插件上下文、注册两个插件工具)与一个本机 OpenAI 兼容模型桩(平台节点经启动文档的 platform.modelProxyBaseURL 指向它)。
@@ -148,7 +151,7 @@ export function testNativeMain() {
 }
 // The engine's R5 directory-access facts reach the ext, which asks main for the write scope; main answers a generation without
 // the process fence as server.ts's readWriteScope does: every target is "no-fence", so the engine's own decision stands.
-function writeScopeReplyWithoutFence(message: unknown) {
+export function writeScopeReplyWithoutFence(message: unknown) {
   const request = parseWriteScopeRequest(message)
   if (!request) return
   return buildWriteScopeReply(request.id, {
@@ -253,7 +256,9 @@ export function codepuppyEngine(options: HostOptions) {
   publishTestBootstrap({
     globalRoot,
     userData,
-    engineConfigDirectory: engineGlobalConfigDirectory(process.env, sandbox.home),
+    engineConfigDirectory: engineGlobalConfigDirectory(userData),
+    // Use the sandbox's raw homes even when a Scheme B preload has projected the child environment already.
+    engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_DATA_HOME: sandbox.data, XDG_CACHE_HOME: sandbox.cache, XDG_STATE_HOME: sandbox.state }, home: sandbox.home, userDataPath: userData }), database: ":memory:" },
     platform: { credentialRef: secretFileRef(userData, "CODEPUPPY_API_KEY"), modelProxyBaseURL: options.modelBaseURL, ...(options.directModelProxyBaseURL ? { directModelProxyBaseURL: options.directModelProxyBaseURL } : {}), ...(options.routeRef ? { routeRef: options.routeRef } : {}) },
     policyAccount: `acct:${createHash("sha256").update(`${name}-${Math.random()}`).digest("hex")}`,
     cloudMcp: options.cloudMcp,
@@ -316,7 +321,7 @@ export function codepuppyEngine(options: HostOptions) {
   handOverCredentials(userData)
   // 与生产同序(SPEC-engine-config-fence BR-03):main 在 fork 前按同一份启动文档写显式文件、模型底表与种子,sidecar 再注入。
   // `explicit` 是 main 的监听用的输入(server.ts 每代起的那一份)。
-  const explicit = writeEngineConfigForFork(codepuppyBootstrap()).watch
+  const explicit = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument).watch
   const project = (injected: ReturnType<typeof injectCodePuppyConfig>) => {
     const next = JSON.parse(injected.config.content) as { plugins: string[]; providers: Record<string, { models?: Record<string, unknown> }> }
     next.plugins = [...next.plugins, probeDir]
@@ -334,7 +339,7 @@ export function codepuppyEngine(options: HostOptions) {
     Object.assign(content, next)
   }
 
-  const slot = { ...engineSlot(sandbox, name), ...(options.databasePath ? { databasePath: options.databasePath } : {}) }
+  const slot = { ...engineSlot(sandbox, name), configDirectory: codepuppyBootstrap().paths.engineConfigDirectory, ...(options.databasePath ? { databasePath: options.databasePath } : {}) }
   for (const [file, body] of Object.entries(options.projectFiles ?? {})) fs.writeFileSync(path.join(slot.projectDirectory, file), body)
 
   const start = async (): Promise<Running> => {
@@ -349,7 +354,7 @@ export function codepuppyEngine(options: HostOptions) {
         password,
         engineVersion: "test",
         databasePath: slot.databasePath,
-        configDirectory: slot.configDirectory,
+        configDirectory: codepuppyBootstrap().paths.engineConfigDirectory,
         config: { content: JSON.stringify(content), file: injection.config.file },
         models: { ...(injection.models.file ? { file: injection.models.file } : {}), fetch: false },
         filewatcher: options.filewatcher ?? false,

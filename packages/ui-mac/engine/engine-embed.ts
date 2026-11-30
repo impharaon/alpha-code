@@ -1,3 +1,4 @@
+import { join } from "node:path"
 // `#1667`(#1662 L5,基线 §2.4 H1 / 裁决书 R13、N1):嵌进 sidecar 的 OpenCode 2 引擎入口。
 //
 // 为什么不在 `src/` 下:它 import 上游引擎源码,放进 ui-mac 的类型检查程序会把整个引擎(含只在 bun 下成立的分支)拉进来。
@@ -18,7 +19,7 @@
 //   · 选项对象由调用方构造(engine-server-options.ts),这里原样交给 `start()`,不读任何环境变量。
 import { NodeServices } from "@effect/platform-node"
 import { start } from "@opencode/server/process"
-import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
+import { codepuppyBootstrap, tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { CodePuppyProjectGate } from "@opencode/core/config/codepuppy-project-gate"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
@@ -57,11 +58,15 @@ export type EmbeddedEngine = {
   readonly close: () => Promise<void>
 }
 
-const layers = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  effect.pipe(
-    Effect.provide(LayerNode.compile(LayerNode.group([Global.node, AppProcess.node]))),
+const layers = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
+  const paths = tryCodePuppyBootstrap()?.paths.engineStorage
+  return effect.pipe(
+    Effect.provide(LayerNode.compile(LayerNode.group([Global.node, AppProcess.node]), {
+      replacements: paths ? [Global.node.replace(Global.layerWith({ data: paths.data, cache: paths.cache, state: paths.state, config: paths.config, log: join(paths.data, "log"), repos: join(paths.data, "repos"), bin: join(paths.cache, "bin") }))] : [],
+    })),
     Effect.provide(NodeServices.layer),
   ) as Effect.Effect<A, E, Scope.Scope>
+}
 
 /**
  * `onDispatch` 在 `Transform` 回调里**同步**调用(接口文档 I1 第 3 条):那一刻早于任何 Location 启动,也早于 ext 的 `setup`,
@@ -112,3 +117,6 @@ export async function startEngine(
     throw error
   }
 }
+
+// Main consumes these pure functions through the same compiled Node boundary.
+export { normalizeEngineConfigDocument, checkEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"

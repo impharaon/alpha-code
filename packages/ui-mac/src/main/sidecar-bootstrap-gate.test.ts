@@ -5,13 +5,15 @@ import { __resetCodePuppyBootstrapForTests, tryCodePuppyBootstrap } from "@openc
 import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "./sidecar-bootstrap-gate"
 
 const document = {
-  v: 1,
+  v: 2,
   paths: {
     userData: "/u/data",
     globalRoot: "/u/state/env/dev",
     initialDirectory: "/u/code-dir",
     database: ":memory:",
     engineConfigDirectory: "/u/config/opencode",
+    standaloneConfigDirectory: "/u/standalone",
+    engineStorage: { dataHome: "/u/share", cacheHome: "/u/cache", stateHome: "/u/state", data: "/u/share/opencode", cache: "/u/cache/opencode", state: "/u/state/opencode", database: ":memory:", config: "/u/config/opencode" },
     officeMcpManifest: "/app/Resources/office-mcp/tools.json",
   },
   // G2 / G3:每份文档都带(这一份:无云 MCP、无账户分区、无出网代理、桌面缺省的引擎开关、无出厂技能、期限缺省、开关全关)

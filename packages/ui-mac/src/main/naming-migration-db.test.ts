@@ -1,3 +1,4 @@
+import { engineDatabasePath } from "./engine-paths"
 // alpha-code#1569 AC3 —— 会话库一步(方案 §5、R18、裁决 C2)。真 /usr/bin/sqlite3;缺失时整组响亮跳过。
 //
 // 夹具的 JSON 形状取自引擎写法:消息 data = SessionV1.User/Assistant 去掉 id/sessionID(core/src/session/sql.ts),
@@ -102,7 +103,7 @@ describe("AC3 —— 会话库:只改指针与快照,历史原件不动", () => 
   itSql("会话指针、最近用户消息与最近普通用户消息、显示快照、识图标记键 —— 逐字段核对,其余 JSON 深相等", () => {
     const c = setup()
     const before = { session: rows(c.dbPath, "session"), message: rows(c.dbPath, "message"), part: rows(c.dbPath, "part") }
-    const result = runNamingMigrationDbStep(c.journal, { packaged: true, env: c.env, home: c.root })
+    const result = runNamingMigrationDbStep(c.journal, { database: engineDatabasePath({ packaged: true, env: c.env, home: c.root, channel: "prod" }) })
     expect(result).toEqual({ ok: true })
     const after = { session: rows(c.dbPath, "session"), message: rows(c.dbPath, "message"), part: rows(c.dbPath, "part") }
 
@@ -140,15 +141,15 @@ describe("AC3 —— 会话库:只改指针与快照,历史原件不动", () => 
   itSql("撤销:从备份可续做地恢复,内容回到改写前", () => {
     const c = setup()
     const before = { session: rows(c.dbPath, "session"), message: rows(c.dbPath, "message"), part: rows(c.dbPath, "part") }
-    expect(runNamingMigrationDbStep(c.journal, { packaged: true, env: c.env, home: c.root })).toEqual({ ok: true })
+    expect(runNamingMigrationDbStep(c.journal, { database: engineDatabasePath({ packaged: true, env: c.env, home: c.root, channel: "prod" }) })).toEqual({ ok: true })
     c.journal.undoAll()
     expect({ session: rows(c.dbPath, "session"), message: rows(c.dbPath, "message"), part: rows(c.dbPath, "part") }).toEqual(before)
   })
 
   itSql("库不存在 / 非打包 ⇒ 不登记这一步", () => {
     const c = setup()
-    expect(runNamingMigrationDbStep(c.journal, { packaged: true, env: { XDG_DATA_HOME: join(c.root, "nowhere") }, home: c.root })).toEqual({ ok: true })
-    expect(runNamingMigrationDbStep(c.journal, { packaged: false, env: c.env, home: c.root })).toEqual({ ok: true })
+    expect(runNamingMigrationDbStep(c.journal, { database: engineDatabasePath({ packaged: true, env: { XDG_DATA_HOME: join(c.root, "nowhere") }, home: c.root, channel: "prod" }) })).toEqual({ ok: true })
+    expect(runNamingMigrationDbStep(c.journal, { database: engineDatabasePath({ packaged: false, env: c.env, home: c.root, channel: "prod" }) })).toEqual({ ok: true })
     expect(existsSync(join(c.migrationDir, "db"))).toBe(false)
   })
 })

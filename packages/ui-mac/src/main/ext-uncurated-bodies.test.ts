@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 // #336(残留4)—— 未策展提交面(custom MCP 导入)的账本写失败注入测试:
 // 断言 fail-closed 返回(绝不谎报成功)+ 精确补偿(restoreMcpLeaf 前像复原)+ 密钥版本清理。
 // ADR-040(`#825`):npm plugin 导入 body 与它的三条用例随通道整条撤下 —— `installPluginBody` /
@@ -29,6 +30,7 @@ beforeEach(() => {
   userDataTmp = path.join(tmp, "user-data")
   fs.mkdirSync(userDataTmp, { recursive: true })
   process.env.OPENCODE_CONFIG_DIR = tmp
+  configureMainEngineStorage(tmp, tmp)
   process.env.CODEPUPPY_OPENCODE_HOME = homeTmp
   process.env.CODEPUPPY_GLOBAL_DIR = codepuppyTmp
 })

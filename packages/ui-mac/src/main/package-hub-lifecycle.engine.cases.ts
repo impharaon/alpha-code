@@ -1,3 +1,5 @@
+import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
+import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
 import { ClientApi } from "../../../protocol/src/client"
 // Real desktop main IPC, ext scheduler and engine in an isolated HOME/XDG/database.
 // Package bytes: hub-package.fixture (unmodified alpha-web 0bb739ce). MCP transport:
@@ -233,7 +235,7 @@ beforeAll(async () => {
       await running?.close()
       // 与生产换代同序(SPEC-engine-config-fence BR-03):main 先按同一份启动文档写显式文件与模型底表,sidecar 再注入
       const { writeEngineConfigForFork } = await import("./engine-explicit-config")
-      writeEngineConfigForFork(codepuppyBootstrap())
+      writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
       const injection = injectCodePuppyConfig(
         host.userData,
         join(sandbox.root, "hub-lifecycle-ext"),

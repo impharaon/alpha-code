@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 // `#840` 的具名主闸:**command 组件装上之后,判据是引擎真的读它的那条路。**
 //
 // 票面点名的假绿形态(已实证过一次):断言「引擎会读的那个文件」≠ 跑「引擎的读」——
@@ -102,10 +103,11 @@ const previousRoot = process.env.CODEPUPPY_GLOBAL_DIR
 
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "req840-engine-gate-"))
-  root = join(tmp, "global")
+  root = join(tmp, "state/env/dev")
   userData = join(tmp, "user-data")
   mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root
+  configureMainEngineStorage(userData,join(userData,"state/engine/engine-global"))
 })
 
 afterEach(() => {

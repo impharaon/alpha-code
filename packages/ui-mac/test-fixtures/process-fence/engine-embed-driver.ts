@@ -1,15 +1,10 @@
-// REQ-159 (`#1321`) / REQ-234 (`#1531`) on OpenCode 2 (`#1662`) —— the engine process that process-fence-engine.test.ts drives.
-// Run as `bun --preload engine-fence-preload.ts [--preload engine-parent-port-preload.ts] run engine-embed-driver.ts` (flags after
-// `run`, see the test). Same order as the shipped sidecar (sidecar.ts `start`): the fence is already installed by the preload before
-// this file imports anything; then production `injectCodePuppyConfig`, the ext entry is preloaded (sidecar `extPreload`), and the
-// embedded engine (`engine/engine-embed.ts`, the entry packaged into dist-engine) is started with `buildEngineServerOptions`.
-//
-// `CP1321_FETCH` decides what the extension gets as its engine handle (the slot `in-process-engine.ts` publishes):
-//   · `in-process` — the shipped wiring: the listening app's dispatch, wrapped with the password, published inside `Transform`;
-//   · `tcp`        — known-bad: a fetch that goes over loopback TCP to this engine's own listening port;
-//   · `none`       — nothing published.
+// Isolated Electron Node driver for process-fence-engine.test.ts. The compiled production engine supplies
+// its L1 adapters; install the production execution host before importing it, just like sidecar.start().
+// CP1321_FETCH chooses the normal in-process handoff or a TCP control. Scheme B leaves the engine unfenced.
+import { resolveEngineStoragePaths } from "../../src/main/engine-paths"
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { join } from "node:path"
+import { readFileSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 import { injectCodePuppyConfig } from "../../src/main/codepuppy-config-injection"
 import { buildEngineServerOptions } from "../../src/main/engine-server-options"
@@ -17,10 +12,8 @@ import { engineAuthorization, withEngineAuthorization } from "../../src/main/eng
 import { publishInProcessEngine } from "../../src/main/in-process-engine"
 import { publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { engineProjectTrust } from "../../src/main/engine-project-trust"
-import { installEngineBuildRewrites } from "../../test-component/engine-build-rewrites"
+import { installExecutionHost } from "../../src/main/execution-host"
 
-// Before the ext and engine modules load: the production build's source rewrites (prepared-Shell seam, R5 directory access).
-installEngineBuildRewrites()
 const env = process.env
 const userData = env.CP1321_USER_DATA!
 const extDir = env.CP1321_EXT_DIR || undefined
@@ -28,12 +21,18 @@ const password = env.CP1321_PASSWORD!
 const mode = env.CP1321_FETCH ?? "in-process"
 
 // `#1698`:sidecar 在注入、装 ext 之前发布启动文档;这里照做(全局根是测试交下来的那一个,引擎全局配置目录取沙箱 HOME 下的 opencode)
-publishTestBootstrap({
+const execution = await installExecutionHost({
+  profile: readFileSync(env.CODEPUPPY1321_FENCE_PROFILE!, "utf8"), workerFile: env.CP1321_WORKER!, originalProxyEnvironment: {}, post: () => {},
+})
+console.error("engine-embed-driver: execution host installed")
+const paths = resolveEngineStoragePaths({ packaged: false, channel: "dev", env, home: env.HOME!, userDataPath: userData })
+publishTestBootstrap({ engineStorage: paths, database: paths.database, engineConfigDirectory: paths.config,
   globalRoot: env.CODEPUPPY_GLOBAL_DIR!,
   userData,
   ...(extDir ? { extPlugin: extDir, extBundledManifest: join(extDir, "bundled-tools.json") } : {}),
-  engineConfigDirectory: join(env.XDG_CONFIG_HOME!, "opencode"),
 })
+const storage = codepuppyBootstrap().paths.engineStorage
+Object.assign(process.env, { XDG_DATA_HOME: storage.dataHome, XDG_CACHE_HOME: storage.cacheHome, XDG_STATE_HOME: storage.stateHome, OPENCODE_CONFIG_DIR: storage.config })
 const injection = injectCodePuppyConfig(userData, extDir, "stable", codepuppyBootstrap().paths.userConfig ?? null)
 if (!injection.ok) console.error(`engine-embed-driver: injection failed: ${injection.error.message}`)
 if (extDir) await import(pathToFileURL(join(extDir, "server.js")).href)
@@ -44,8 +43,8 @@ const engine = await startEngine(
     port: 0,
     password,
     engineVersion: "test",
-    databasePath: join(userData, "engine.db"),
-    configDirectory: join(userData, "codepuppy-engine-config"),
+    databasePath: storage.database,
+    configDirectory: storage.config,
     config: injection.config,
     models: { ...(injection.models.file ? { file: injection.models.file } : {}), fetch: false },
     filewatcher: false,
@@ -65,6 +64,6 @@ if (mode === "tcp")
     })
   })
 process.on("SIGTERM", () => {
-  void engine.close().finally(() => process.exit(0))
+  void engine.close().then(() => execution.close()).finally(() => process.exit(0))
 })
 console.log(`engine-embed-driver: listening ${engine.url} (fetch=${mode})`)

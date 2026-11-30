@@ -1,3 +1,5 @@
+import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
+import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
 // Real main/sidecar/ext/engine; pinned third-party bytes are only parsed, never executed.
 // GitHub's authenticated transport uses the repository's echo MCP fixture, not a real account.
 import { afterAll, beforeAll, beforeEach, expect, mock, test } from "bun:test"
@@ -169,7 +171,7 @@ beforeAll(async () => {
   const { injectCodePuppyConfig } = await import("./codepuppy-config-injection")
   const { watchExplicitSources, writeEngineConfigForFork } = await import("./engine-explicit-config")
   // 与生产同序(SPEC-engine-config-fence BR-03):main 写显式文件并起监听,sidecar 再注入
-  const explicit = writeEngineConfigForFork(codepuppyBootstrap()).watch
+  const explicit = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument).watch
   const injection = injectCodePuppyConfig(host.userData, join(sandbox.root, "plugin-entrypoints-ext"), "stable", codepuppyBootstrap().paths.userConfig ?? null)
   stopWatching = watchExplicitSources({ ...explicit, log: line => logs.push(line) })
   // Pass the existing embedder transport explicitly; Effect's default fetch may predate

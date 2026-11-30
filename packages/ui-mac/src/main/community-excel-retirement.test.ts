@@ -1,3 +1,5 @@
+import { engineGlobalConfigDirectory } from "./engine-paths"
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -53,6 +55,8 @@ beforeEach(() => {
   process.env.CODEPUPPY_GLOBAL_DIR = root
   process.env.CODEPUPPY_OPENCODE_HOME = opencodeHome
   process.env.OPENCODE_CONFIG_DIR = xdgConfig
+  const userData = join(base, "user-data")
+  configureMainEngineStorage(userData, engineGlobalConfigDirectory(userData))
   delete process.env.CODEPUPPY_JSONC_TRUTH_DISABLE
   delete process.env.CODEPUPPY_LEGACY_INSTALL_ROOT
 })
@@ -340,31 +344,31 @@ describe("retireCommunityExcelAfterRecovery", () => {
     expect(config.mcp["keep-mcp"]).toEqual({ type: "local", command: ["uvx", "keep-mcp"] })
   })
 
-  test("removes the live leaf from a retained ~/.opencode copy without creating codepuppy.jsonc", async () => {
-    writeFileSync(
-      homeConfigPath(),
-      '{ "mcp": { "excel-mcp-server": { "type": "local" }, "keep": { "type": "remote" } } }\n',
-    )
+  // Integration: use the retained JSONC samples above at both standalone locations.
+  test("retires only the receipt when Excel exists solely in standalone OpenCode configs", async () => {
+    const standalone = '{ "mcp": { "excel-mcp-server": { "type": "local" }, "keep": { "type": "remote" } } }\n'
+    writeFileSync(homeConfigPath(), standalone)
+    writeFileSync(xdgConfigPath(), standalone)
+    const before = [homeConfigPath(), xdgConfigPath()].map(file => readFileSync(file))
     expect(upsertRecordV2(root, record("excel-mcp-server", "mcp:excel")).ok).toBe(true)
 
     expect(await retireCommunityExcelAfterRecovery(Promise.resolve())).toEqual({
       ok: true,
-      configRemoved: true,
+      configRemoved: false,
       receiptRemoved: true,
     })
 
     expect(existsSync(configPath())).toBe(false)
-    const home = parse(readFileSync(homeConfigPath(), "utf8")) as Record<string, Record<string, unknown>>
-    expect(home.mcp["excel-mcp-server"]).toBeUndefined()
-    expect(home.mcp.keep).toEqual({ type: "remote" })
+    expect(findRecordV2(root, "mcp", "excel-mcp-server")).toBeNull()
+    expect([homeConfigPath(), xdgConfigPath()].map(file => readFileSync(file))).toEqual(before)
   })
 
-  test("removes the same leaf from both the live codepuppy.jsonc and a retained home copy", async () => {
+  test("removes the owned codepuppy.jsonc leaf while standalone configs stay byte-identical", async () => {
     writeConfig('{ "mcp": { "excel-mcp-server": { "type": "local" }, "codepuppy-keep": { "type": "remote" } } }\n')
-    writeFileSync(
-      homeConfigPath(),
-      '{ "mcp": { "excel-mcp-server": { "type": "local" }, "home-keep": { "type": "remote" } } }\n',
-    )
+    const standalone = '{ "mcp": { "excel-mcp-server": { "type": "local" }, "home-keep": { "type": "remote" } } }\n'
+    writeFileSync(homeConfigPath(), standalone)
+    writeFileSync(xdgConfigPath(), standalone)
+    const before = [homeConfigPath(), xdgConfigPath()].map(file => readFileSync(file))
     expect(upsertRecordV2(root, record("excel-mcp-server", "mcp:excel")).ok).toBe(true)
 
     expect(await retireCommunityExcelAfterRecovery(Promise.resolve())).toEqual({
@@ -374,16 +378,19 @@ describe("retireCommunityExcelAfterRecovery", () => {
     })
 
     const live = parse(readFileSync(configPath(), "utf8")) as Record<string, Record<string, unknown>>
-    const home = parse(readFileSync(homeConfigPath(), "utf8")) as Record<string, Record<string, unknown>>
     expect(live.mcp["excel-mcp-server"]).toBeUndefined()
     expect(live.mcp["codepuppy-keep"]).toEqual({ type: "remote" })
-    expect(home.mcp["excel-mcp-server"]).toBeUndefined()
-    expect(home.mcp["home-keep"]).toEqual({ type: "remote" })
+    expect(findRecordV2(root, "mcp", "excel-mcp-server")).toBeNull()
+    expect([homeConfigPath(), xdgConfigPath()].map(file => readFileSync(file))).toEqual(before)
   })
 
-  test("CODEPUPPY_JSONC_TRUTH_DISABLE tears down the home file the escape hatch actually consumes", async () => {
+  test("retired CODEPUPPY_JSONC_TRUTH_DISABLE cannot redirect retirement to standalone configs", async () => {
     process.env.CODEPUPPY_JSONC_TRUTH_DISABLE = "1"
-    writeFileSync(homeConfigPath(), '{ "mcp": { "excel-mcp-server": { "type": "local" } } }\n')
+    const standalone = '{ "mcp": { "excel-mcp-server": { "type": "local" } } }\n'
+    writeConfig(standalone)
+    writeFileSync(homeConfigPath(), standalone)
+    writeFileSync(xdgConfigPath(), standalone)
+    const before = [homeConfigPath(), xdgConfigPath()].map(file => readFileSync(file))
     expect(upsertRecordV2(root, record("excel-mcp-server", "mcp:excel")).ok).toBe(true)
 
     expect(await retireCommunityExcelAfterRecovery(Promise.resolve())).toEqual({
@@ -391,19 +398,26 @@ describe("retireCommunityExcelAfterRecovery", () => {
       configRemoved: true,
       receiptRemoved: true,
     })
-    expect(existsSync(configPath())).toBe(false)
-    expect(parse(readFileSync(homeConfigPath(), "utf8")).mcp?.["excel-mcp-server"]).toBeUndefined()
+    expect(parse(readFileSync(configPath(), "utf8")).mcp?.["excel-mcp-server"]).toBeUndefined()
+    expect(findRecordV2(root, "mcp", "excel-mcp-server")).toBeNull()
+    expect([homeConfigPath(), xdgConfigPath()].map(file => readFileSync(file))).toEqual(before)
   })
 
-  test("an unparseable retained home copy fails closed and does not report success", async () => {
+  test("unparseable standalone configs remain byte-identical and do not block owned retirement", async () => {
     writeConfig('{ "mcp": { "excel-mcp-server": { "type": "local" } } }\n')
     writeFileSync(homeConfigPath(), '{ "mcp": { "excel-mcp-server":')
+    writeFileSync(xdgConfigPath(), '{ "mcp": { "excel-mcp-server":')
+    const before = [homeConfigPath(), xdgConfigPath()].map(file => readFileSync(file))
     expect(upsertRecordV2(root, record("excel-mcp-server", "mcp:excel")).ok).toBe(true)
 
-    const result = await retireCommunityExcelAfterRecovery(Promise.resolve())
-    expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.reason).toContain("config unparsable (fail closed)")
-    expect(readFileSync(homeConfigPath(), "utf8")).toBe('{ "mcp": { "excel-mcp-server":')
+    expect(await retireCommunityExcelAfterRecovery(Promise.resolve())).toEqual({
+      ok: true,
+      configRemoved: true,
+      receiptRemoved: true,
+    })
+    expect(parse(readFileSync(configPath(), "utf8")).mcp?.["excel-mcp-server"]).toBeUndefined()
+    expect(findRecordV2(root, "mcp", "excel-mcp-server")).toBeNull()
+    expect([homeConfigPath(), xdgConfigPath()].map(file => readFileSync(file))).toEqual(before)
   })
 
   test("a package graph rooted at the retired connector is dropped and sibling claims stay owned", async () => {

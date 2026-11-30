@@ -1,3 +1,4 @@
+import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { expect, test } from "bun:test"
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -10,7 +11,7 @@ import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
 import { createPluginSources } from "./plugin-sources"
 import { createSourceInstaller } from "./install-from-source"
 import { factorySkillSources } from "./factory-skills"
-import { writeExplicitConfig, watchExplicitSources } from "./engine-explicit-config"
+import { writeFactoryConfig, watchExplicitSources } from "./engine-explicit-config"
 import { buildEngineServerOptions } from "./engine-server-options"
 import type { JsonValue } from "@opencode/client"
 import { engineClient } from "./engine-client"
@@ -66,8 +67,8 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
 }}`)
   const explicit = join(sandbox.root, "created-explicit.json")
   const layer = { policies: [], commands: {}, skills: [factory] }
-  writeExplicitConfig(explicit, undefined, layer, root)
-  const stop = watchExplicitSources({ file: explicit, root, layer, skills: () => [factory, ...skillGenerationLiveDirs(root)], log: (line) => { throw Error(line) } })
+  writeFactoryConfig(explicit, layer, root)
+  const stop = watchExplicitSources({ file: explicit, userFile: explicit + ".user", normalize: normalizeEngineConfigDocument, root, layer, skills: () => [factory, ...skillGenerationLiveDirs(root)], log: (line) => { throw Error(line) } })
   const previous = process.cwd()
   process.chdir(slot.projectDirectory)
   const { startEngine } = await import("../../engine/engine-embed")

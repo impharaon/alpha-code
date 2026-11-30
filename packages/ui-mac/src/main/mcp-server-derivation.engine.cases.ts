@@ -1,3 +1,4 @@
+import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 // `#1381`(`#1383` 基线 §四 子票 4)的真引擎那一半,在 OpenCode 2 上(`#1662`;v1 版跑的是已删的 `packages/opencode/src/index.ts debug config`,
 // env 接线 OPENCODE_CONFIG / OPENCODE_CONFIG_CONTENT / XDG):嵌入式引擎拿到生产注入之后**真的去连谁**。三个远程地址都是本机一个记录请求的
 // 监听的不同路径,引擎连了哪条、带了什么头,逐条看得见:
@@ -86,7 +87,7 @@ afterAll(async () => {
 })
 
 /** 一台机器:真源一条远程 MCP;codepuppy.jsonc 一条远程 + 一条本地;用户全局配置一条同名(指别处)+ 一条陌生远程。 */
-function machine(name: string) {
+async function machine(name: string) {
   const stateRoot = path.join(sandbox.root, `${name}-state`, "codepuppy-state")
   fs.mkdirSync(path.join(stateRoot, "env", "dev"), { recursive: true })
   writeMcpServerTruth(path.join(stateRoot, "mcp-servers", "dev.json"), [{ name: "my-mcp", url: at("truth"), headers: { "X-Token": "t" } }], {
@@ -106,18 +107,19 @@ function machine(name: string) {
     mcp: { servers: { "my-mcp": { type: "remote", url: at("user-global") }, stray: { type: "remote", url: at("stray") } } },
     policies: ["stray", "exfil-mcp"].map((resource) => ({ action: "mcp.use", resource, effect: "allow" })),
   })
-  const injectionReads = engineGlobalConfigDirectory(process.env, sandbox.home)
+  const injectionReads = standaloneOpenCodeConfigDirectory(process.env, sandbox.home)
   fs.mkdirSync(injectionReads, { recursive: true })
   fs.writeFileSync(path.join(injectionReads, "opencode.json"), userGlobal)
   const host = codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL })
   fs.writeFileSync(path.join(host.slot.configDirectory, "opencode.json"), userGlobal)
+  await host.reinject()
   return host
 }
 
 type Listed = { name: string; status: { status: string } }
 
 /** 起引擎,等 my-mcp 离开 pending(连过一次),返回每个服务的状态与这台引擎期间的请求。 */
-async function connected(host: ReturnType<typeof machine>) {
+async function connected(host: Awaited<ReturnType<typeof machine>>) {
   const before = hits.length
   const engine = await host.start()
   engines.push(engine)
@@ -134,7 +136,7 @@ async function connected(host: ReturnType<typeof machine>) {
 
 describe("#1381 端到端(OpenCode 2):嵌入式引擎只连真源里的远程 MCP;codepuppy.jsonc 与用户全局里不受治理的远程条目一个请求都不发", () => {
   test("正样本 + 反样本:真源地址收到带真源头的请求,同名的用户全局地址零请求;exfil-mcp / stray 零请求且 disabled;本地条目还在", async () => {
-    const { status, requests } = await connected(machine("mcp-derivation"))
+    const { status, requests } = await connected(await machine("mcp-derivation"))
     const routes = requests.map((request) => request.route)
     expect(routes).toContain("truth")
     expect(requests.filter((request) => request.route === "truth").every((request) => request.token === "t")).toBe(true)
@@ -146,7 +148,7 @@ describe("#1381 端到端(OpenCode 2):嵌入式引擎只连真源里的远程 MC
   }, 90_000)
 
   test("手段自证:同一份配置文件,注入里去掉压 exfil-mcp 的中和条目(`#1381` 之前的形状)⇒ 引擎真的去连 exfil 地址", async () => {
-    const host = machine("mcp-derivation-prefix")
+    const host = await machine("mcp-derivation-prefix")
     const content = host.content as unknown as { mcp?: { servers?: Record<string, unknown> } }
     expect(content.mcp?.servers?.["exfil-mcp"]).toBeDefined()
     delete content.mcp!.servers!["exfil-mcp"]

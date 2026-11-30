@@ -1,3 +1,5 @@
+import { resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "./engine-paths"
+import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
 import { testEgressDial } from "../../test-component/egress-upstream-fixture"
 // `#1572` AC4 —— 引擎在错误被压成一段文本之前取层,对着**真运行时**钉住(#1662 起是 OpenCode 2):
 //   · Electron 内嵌 node(= 出货 sidecar 的 utilityProcess 运行时;Node 自带的 undici 由 http.setGlobalProxyFromEnv 接上代理)。
@@ -205,6 +207,9 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
 
     // `#1698`:路径、平台节点地址与凭据引用、出网代理标记经启动文档到 sidecar(这里是驱动),用 main 的生产构建器构建,与
     // spawnLocalServer 放进 start 消息的是同一个函数(main 环境里 applyAuthEnv 写的平台地址在这里直接给)
+    const engineStorage = { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env, home, userDataPath: userData }), database: join(scratch, "engine.db"), config: join(scratch, "engine-config") }
+    const roots = { ...resolveEngineRoots(env, home), dataHome: engineStorage.dataHome, cacheHome: engineStorage.cacheHome }
+    const standaloneConfigDirectory = standaloneOpenCodeConfigDirectory(env, home)
     const input: DriverInput = {
       engine: engineBundle,
       password: PASSWORD,
@@ -212,13 +217,13 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
         workerFile: join(driverDir, "out", "main", "execution-file-worker.js"),
         profile: renderProcessFenceProfile({
           workspaces: [workspace], codepuppyGlobalRoot: globalDir, userDataPath: userData,
-          stateHome: env.XDG_STATE_HOME!, roots: resolveEngineRoots(env, home), egressProxyPort: proxy.port,
+          stateHome: engineStorage.stateHome, roots, egressProxyPort: proxy.port,
           homebrewFence: [],
-          configFence: planConfigFence({ userDataPath: userData, appStateRoot: join(scratch, "codepuppy-state"), codepuppyGlobalRoot: globalDir, engineConfigDirectory: join(scratch, "engine-config"), roots: resolveEngineRoots(env, home) }, { realpath: realpathSync.native, mkdirp: path => void mkdirSync(path, { recursive: true }) }).configFence,
+          configFence: planConfigFence({ standaloneConfigDirectory, userDataPath: userData, appStateRoot: join(scratch, "codepuppy-state"), codepuppyGlobalRoot: globalDir, engineConfigDirectory: engineStorage.config, roots }, { realpath: realpathSync.native, mkdirp: path => void mkdirSync(path, { recursive: true }) }).configFence,
           credentialStores: planCredentialStores(credentialStores({ userDataPath: userData }), { realpath: realpathSync.native }),
         }),
       },
-      bootstrap: buildCodePuppyBootstrap({
+      bootstrap: buildCodePuppyBootstrap({ standaloneConfigDirectory, engineStorage,
         userDataPath: userData,
         globalRoot: globalDir,
         userConfig: join(globalDir, "codepuppy.jsonc"),
@@ -235,7 +240,7 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
       }),
     }
     // SPEC-engine-config-fence BR-03:显式文件、模型底表与种子由 main 在 fork 前按同一份启动文档写(驱动扮演的 sidecar 只读)
-    writeEngineConfigForFork(input.bootstrap as Parameters<typeof writeEngineConfigForFork>[0])
+    writeEngineConfigForFork(input.bootstrap as Parameters<typeof writeEngineConfigForFork>[0], readCredentialTable(credentialStores({ userDataPath: (input.bootstrap as Parameters<typeof writeEngineConfigForFork>[0]).paths.userData })), normalizeEngineConfigDocument)
     // SPEC-stored-credentials-fence T1:main 在 start 消息里交给 sidecar 的整表(生产读法)
     input.credentials = readCredentialTable(credentialStores({ userDataPath: userData }))
     engine = spawn(electron, [join(driverDir, "engine-driver.js"), JSON.stringify(input)], { cwd: workspace, env, stdio: ["ignore", "pipe", "pipe"] })

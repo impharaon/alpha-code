@@ -32,7 +32,7 @@ export type EngineServerOptionsInput = {
   databasePath: string
   configDirectory: string
   config: { content: string; file?: string }
-  models: { file?: string; fetch: boolean }
+  models: { file?: string; fetch: false }
   filewatcher: boolean
   platform: NodeJS.Platform
 }
@@ -47,7 +47,7 @@ export function buildEngineServerOptions(input: EngineServerOptionsInput) {
     password: input.password,
     cors: [...ENGINE_CORS_ORIGINS],
     database: { path: input.databasePath },
-    models: { ...(input.models.file ? { file: input.models.file } : {}), fetch: input.models.fetch },
+    models: { ...(input.models.file ? { file: input.models.file } : {}), fetch: false as const },
     config: {
       directory: input.configDirectory,
       ...(input.config.file ? { file: input.config.file } : {}),
@@ -64,7 +64,7 @@ export function buildEngineServerOptions(input: EngineServerOptionsInput) {
  */
 export function engineDesktopToggles(env: Record<string, string | undefined>) {
   return {
-    modelsFetch: !(exportedFlag(env.OPENCODE_DISABLE_MODELS_FETCH) ?? true),
+    modelsFetch: false as const,
     filewatcher: exportedFlag(env.OPENCODE_EXPERIMENTAL_FILEWATCHER) ?? true,
   }
 }

@@ -2,8 +2,8 @@
   "sidecar": {
     "userData": "<root>/parity-userdata",
     "initialDirectory": "<root>/home/parity-workspace",
-    "database": "<root>/data/opencode/opencode-dev.db",
-    "engineConfigDirectory": "<root>/config/opencode",
+    "database": "<root>/data/codepuppy/dev/opencode/opencode-dev.db",
+    "engineConfigDirectory": "<root>/parity-userdata/state/engine/engine-global",
     "extPlugin": "<root>/parity-ext",
     "registryChannel": "dev",
     "fence": {
@@ -14,14 +14,14 @@
   },
   "start": {
     "database": {
-      "path": "<root>/data/opencode/opencode-dev.db"
+      "path": "<root>/data/codepuppy/dev/opencode/opencode-dev.db"
     },
     "config": {
-      "directory": "<root>/config/opencode",
-      "file": "<root>/parity-userdata/codepuppy-engine-config/codepuppy-explicit.json"
+      "directory": "<root>/parity-userdata/state/engine/engine-global",
+      "file": "<root>/parity-userdata/state/engine/user-last-good.jsonc"
     },
     "models": {
-      "file": "<root>/parity-userdata/codepuppy-engine-config/models.json",
+      "file": "<root>/parity-userdata/state/engine/models.json",
       "fetch": false
     },
     "fs": {
@@ -76,8 +76,8 @@
         "background_compaction": false
       },
       "instructions": [
-        "<root>/parity-userdata/codepuppy-identity.md",
-        "<root>/parity-userdata/codepuppy-behavior.md"
+        "<root>/parity-userdata/state/engine/codepuppy-identity.md",
+        "<root>/parity-userdata/state/engine/codepuppy-behavior.md"
       ],
       "providers": {
         "codepuppy": {
@@ -648,7 +648,7 @@
             "codemode": false
           },
           "codepuppy-video": {
-            "codemode": false,
+            "type": "local",
             "command": [
               "<repo>/packages/ui-mac/native/connector-launchers/build/mac-arm64/node/bin/node",
               "<repo>/packages/ui-mac/resources/video-mcp/server.js",
@@ -656,19 +656,18 @@
               "--cache-root",
               "<root>/parity-userdata/connector-runtime/first-party-cache/video"
             ],
-            "enabled": true,
             "environment": {},
-            "type": "local"
+            "enabled": true,
+            "codemode": false
           }
         }
       }
     },
     "explicit": {
+      "$schema": "https://opencode.ai/config.json"
+    },
+    "factory": {
       "$schema": "https://opencode.ai/config.json",
-      "skills": [
-        "<root>/parity-factory-skills",
-        "./.codepuppy/skills"
-      ],
       "commands": {
         "init": {
           "template": "sha256:6368fc8ee8183e935f0a08a9968e80fe3240748435e44d1d7dc78eafb0da9bda",
@@ -680,6 +679,10 @@
           "subagent": true
         }
       },
+      "skills": [
+        "<root>/parity-factory-skills",
+        "./.codepuppy/skills"
+      ],
       "policies": [
         {
           "action": "provider.use",

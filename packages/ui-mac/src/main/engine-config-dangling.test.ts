@@ -1,3 +1,5 @@
+import { engineStoragePaths } from "./engine-paths"
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import {
   existsSync,
@@ -43,6 +45,7 @@ beforeEach(() => {
     codepuppyGlobal: join(temporary, "codepuppy-global"),
     opencodeHome: join(temporary, "opencode-home"),
     engineData: join(temporary, "engine-data"),
+    database:join(temporary,"engine-data/opencode-dev.db"),
   }
   ;[roots.userData, roots.codepuppyGlobal, roots.opencodeHome, roots.engineData, join(temporary, "xdg")].forEach((directory) =>
     mkdirSync(directory, { recursive: true }),
@@ -50,6 +53,8 @@ beforeEach(() => {
   process.env.CODEPUPPY_GLOBAL_DIR = roots.codepuppyGlobal
   process.env.CODEPUPPY_OPENCODE_HOME = roots.opencodeHome
   process.env.OPENCODE_CONFIG_DIR = join(temporary, "xdg")
+  configureMainEngineStorage(roots.userData,join(roots.userData,"state/engine/engine-global"))
+  mkdirSync(engineStoragePaths().config,{recursive:true})
   delete process.env.CODEPUPPY_JSONC_TRUTH_DISABLE
   delete process.env.CODEPUPPY_LEGACY_INSTALL_ROOT
 })
@@ -240,10 +245,10 @@ describe("config target safety and writes", () => {
 
     expect(readFileSync(legacy, "utf8")).toBe(original)
     expect(outcome.changedFiles).toEqual([])
-    expect(outcome.warnings.some((warning) => warning.includes("ownership bail-out"))).toBe(true)
+    expect(outcome.warnings).toEqual([])
   })
 
-  test("data-level sweep edits owned legacy only and never rewrites surviving codepuppy.jsonc", () => {
+  test("data-level sweep leaves standalone and surviving truth byte-exact", () => {
     const plugin = join(roots.userData, "gone.js")
     const alpha = join(roots.codepuppyGlobal, "codepuppy.jsonc")
     const legacy = join(roots.opencodeHome, "opencode.jsonc")
@@ -260,8 +265,8 @@ describe("config target safety and writes", () => {
     })
 
     expect(readFileSync(alpha, "utf8")).toBe(original)
-    expect((parse(readFileSync(legacy, "utf8")) as { plugin: string[] }).plugin).toEqual([])
-    expect(outcome.changedFiles).toEqual([legacy])
+    expect(readFileSync(legacy, "utf8")).toBe(original)
+    expect(outcome.changedFiles).toEqual([])
   })
 
   test("parse-error target gets zero writes", () => {
@@ -300,7 +305,7 @@ describe("config target safety and writes", () => {
     expect(outcome.enforcementGap).toHaveLength(1)
   })
 
-  test("XDG is loud read-only even when it contains a guarded dangling reference", () => {
+  test("standalone XDG is preserved and does not block startup even with guarded dangling references", () => {
     const plugin = join(roots.userData, "gone.js")
     const target = join(process.env.OPENCODE_CONFIG_DIR!, "opencode.jsonc")
     const original = JSON.stringify({ plugin: [plugin] })
@@ -316,14 +321,14 @@ describe("config target safety and writes", () => {
 
     expect(readFileSync(target, "utf8")).toBe(original)
     expect(outcome.changedFiles).toEqual([])
-    expect(outcome.enforcementGap.some((gap) => gap.includes("user-foreign"))).toBe(true)
+    expect(outcome.enforcementGap).toEqual([])
   })
 
-  test("CODEPUPPY_JSONC_TRUTH_DISABLE sweeps only the routed owned legacy config", () => {
+  test("CODEPUPPY_JSONC_TRUTH_DISABLE sweeps only the routed independent G config", () => {
     process.env.CODEPUPPY_JSONC_TRUTH_DISABLE = "1"
     const plugin = join(roots.userData, "gone.js")
     const alpha = join(roots.codepuppyGlobal, "codepuppy.jsonc")
-    const legacy = join(roots.opencodeHome, "opencode.json")
+    const legacy = join(engineStoragePaths().config, "opencode.json")
     const original = JSON.stringify({ plugin: [plugin] })
     writeFileSync(alpha, original)
     writeFileSync(legacy, original)
@@ -341,7 +346,7 @@ describe("config target safety and writes", () => {
     expect(outcome.changedFiles).toEqual([legacy])
   })
 
-  test("CODEPUPPY_LEGACY_INSTALL_ROOT leaves every config untouched because XDG is foreign", () => {
+  test("CODEPUPPY_LEGACY_INSTALL_ROOT leaves standalone configs untouched", () => {
     process.env.CODEPUPPY_LEGACY_INSTALL_ROOT = "1"
     const plugin = join(roots.userData, "gone.js")
     const targets = [
@@ -362,7 +367,7 @@ describe("config target safety and writes", () => {
 
     targets.forEach((target) => expect(readFileSync(target, "utf8")).toBe(original))
     expect(outcome.changedFiles).toEqual([])
-    expect(outcome.enforcementGap.some((gap) => gap.includes("user-foreign"))).toBe(true)
+    expect(outcome.enforcementGap).toEqual([])
   })
 
   test("a busy config lock prevents the sweep callback from writing", () => {

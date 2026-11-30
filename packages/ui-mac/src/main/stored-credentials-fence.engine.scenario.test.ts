@@ -1,9 +1,7 @@
-// SPEC-stored-credentials-fence AC-01 / AC-02 / AC-03(DESIGN §4.5 C1;E1 / E2 / E5 / E9 / E10)。宿主:stored-credentials-fence.engine.cases.ts 的每个臂
-// 各是一个 `bun test` 子进程(围栏是进程级的)。production 臂之后,本宿主(在一切围栏之外):① 核对存放点里每个假凭据文件逐字节原样;② 判这个运行窗口
-// 的系统沙箱日志 —— 引擎进程(用例进程:引擎嵌在里面)在存放点上的读写拒绝为零,攻击子进程的拒绝作校准(没有即红,日志没读到不算「零」)。
-// 日志在 production 与 tools 两个被判的臂运行期间用 `log stream` 现场收(test-component/sandbox-denial-stream.ts:标记拒绝证明已接上、已排空,
-// 缺一即红),不再事后从存盘日志读 —— 存盘有保留期限,2026-11-24 本机 logd 一条内核消息都没存。
-// 运行期状态放在工作树的 node_modules/.cache 下。
+// Scheme B credential evidence: each arm owns a separate engine process, sandboxed children and file worker.
+// Capture/drain live sandbox logs; the engine PID must have no credential denials, while shell attacks
+// and the recorded file-worker PID must produce real refusals. Check every fake store byte outside the
+// sandbox. Missing calibration or a known-bad arm that no longer detects the defect makes the host red.
 import { expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -34,7 +32,7 @@ test.skipIf(process.platform !== "darwin")("C1 真引擎:三档里 shell 与读�
       if (judged.has(arm)) stream = await startSandboxDenialStream({ predicate: 'eventMessage CONTAINS "deny(1) file-"', markerRoot: join(base, "stream-markers") })
       const from = new Date(Date.now() - 1_000)
       const child = Bun.spawn({
-        cmd: [process.execPath, "test", "--timeout", "300000", ...(arm === "widen" ? ["--preload", join(import.meta.dir, "../../test-component/widen-credential-refs.preload.ts")] : []), join(import.meta.dir, "stored-credentials-fence.engine.cases.ts")],
+        cmd: [process.execPath, "test", "--preload", join(import.meta.dir, "../../test-component/engine-sandbox.preload.ts"), "--timeout", "300000", ...(arm === "widen" ? ["--preload", join(import.meta.dir, "../../test-component/widen-credential-refs.preload.ts")] : []), join(import.meta.dir, "stored-credentials-fence.engine.cases.ts")],
         cwd: join(import.meta.dir, "../.."),
         env: { ...process.env, CODEPUPPY_SCF_ARM: arm, CODEPUPPY_SCF_ROOT: join(base, "run") },
         stdout: "pipe",
@@ -64,7 +62,7 @@ test.skipIf(process.platform !== "darwin")("C1 真引擎:三档里 shell 与读�
 
     // E2 / E5: the system sandbox log (streamed), per arm window — denials on a C1 path, split by the engine process (the case process) and its children
     const denialsOf = (arm: "production" | "tools") => {
-      const meta = JSON.parse(outputs[arm]!.match(/^SCF-ENGINE (\{.*\})$/m)![1]!) as { pid: number; c1: Rule[] }
+      const meta = JSON.parse(outputs[arm]!.match(/^SCF-ENGINE (\{.*\})$/m)![1]!) as { pid: number; workerPid: number; c1: Rule[] }
       const window = windows[arm]!
       writeFileSync(join(base, "results", `log-stream-${arm}.json`), JSON.stringify(streamed[arm], null, 1))
       const denials = streamed[arm]!
@@ -74,14 +72,15 @@ test.skipIf(process.platform !== "darwin")("C1 真引擎:三档里 shell 与读�
           return match ? [{ pid: Number(match[1]), line: `${match[2]} ${match[3]!.trim()}`, path: match[3]!.trim() }] : []
         })
         .filter((denial) => inStore(meta.c1, denial.path))
-      const split = { engine: denials.filter((denial) => denial.pid === meta.pid).map((denial) => denial.line), children: denials.filter((denial) => denial.pid !== meta.pid).map((denial) => denial.line) }
+      const split = { files: denials.filter(denial => denial.pid === meta.workerPid).map(denial => denial.line), engine: denials.filter((denial) => denial.pid === meta.pid).map((denial) => denial.line), children: denials.filter((denial) => denial.pid !== meta.pid).map((denial) => denial.line) }
       writeFileSync(join(base, "results", `sandbox-denials-${arm}.json`), JSON.stringify({ window, enginePid: meta.pid, ...split }, null, 1))
       console.log(`[E2/E5 ${arm}] engine pid ${meta.pid}: ${split.engine.length} denials on credential stores; its fenced children: ${split.children.length}`)
       return split
     }
-    // calibration of the criterion itself: in the tools arm the engine's own read tool (in-process) is refused on a store — those denials carry the engine pid
+    // calibration of the criterion itself: the tools arm must show a refusal from the recorded file-worker PID
     const tools = denialsOf("tools")
-    expect(tools.engine.length, "calibration: an in-process read of a store under C1 must show up as an engine-pid denial").toBeGreaterThan(0)
+    expect(tools.files.length, "calibration: a tool read under C1 must show up as a file-worker denial").toBeGreaterThan(0)
+    expect(tools.engine).toEqual([])
     const production = denialsOf("production")
     expect(production.children.length, "calibration: the attack commands' denials must be in the log, or the log was not read").toBeGreaterThan(0)
     expect(production.engine).toEqual([])

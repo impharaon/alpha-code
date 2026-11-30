@@ -1,3 +1,4 @@
+import type { EngineStoragePaths } from "@opencode/util/codepuppy-bootstrap"
 // REQ-159 (`#1321`) —— main 侧:在 fork sidecar 之前把这一代的围栏**计划**做出来。
 //
 // 计划 = { profile(已试编译通过的全文), addonPath(原生模块绝对路径), 并集/丢弃/排除的账 }。
@@ -327,6 +328,8 @@ export type PlanProcessFenceInput = {
   carriedNewPaths?: readonly string[]
   /** SPEC-engine-config-fence CF-8:server.ts 交给启动文档的同一个值(engineGlobalConfigDirectory(exported.env, exported.home))。 */
   engineConfigDirectory: string
+  engineStorage: EngineStoragePaths
+  standaloneConfigDirectory: string
   /** CF-4 的另一份(实现期修订 2 A):主进程启动时读的 `$CODEPUPPY_ENV_FILE`(codepuppy-secrets.ts userEnvFile);没设为空。 */
   envFile?: string
   /** DESIGN-stored-credentials-fence §4.5:Code Puppy 的凭据存放点(codepuppy-secret-files.ts credentialStores(),未解析);计划器落成 C1。 */
@@ -339,7 +342,7 @@ export type PlanProcessFenceInput = {
  * 别的错误照常抛 ⇒ 计划失败 ⇒ 拒 fork。返回渲染用的规则与其中的目录位置(资格判定用)。手渲染 profile 的测试夹具也走这里。
  */
 export function planConfigFence(
-  input: { userDataPath: string; appStateRoot: string; codepuppyGlobalRoot: string; engineConfigDirectory: string; roots: EngineRoots; envFile?: string },
+  input: { userDataPath: string; appStateRoot: string; codepuppyGlobalRoot: string; engineConfigDirectory: string; standaloneConfigDirectory: string; roots: EngineRoots; envFile?: string },
   deps: Pick<PlanProcessFenceDeps, "realpath" | "mkdirp" | "lstat">,
 ): { configFence: ConfigFenceRule[]; configFenceRoots: string[]; unexpressed: string[] } {
   /** 残留 R11:写不进 profile(引号、反斜杠、控制字符)因而不被冻结 / 保护的路径,计划器记一行点名。 */
@@ -464,7 +467,7 @@ export function planProtectedLocations(
       }
       continue
     }
-    const placed = join(deps.realpath(dirname(location.path)), basename(location.path))
+    const placed = join("neverCreate" in location && location.neverCreate ? within(dirname(location.path)) : deps.realpath(dirname(location.path)), basename(location.path))
     const real = target(location.path)
     const rules: ConfigFenceRule[] = [{ kind: location.kind, path: placed }, ...(real !== undefined && real !== placed ? [{ kind: location.kind, path: real }] : [])]
     for (const rule of withVia(location, rules)) add(rule)
@@ -498,10 +501,10 @@ export type PlanProcessFenceDeps = {
 export function planProcessFence(input: PlanProcessFenceInput, deps: PlanProcessFenceDeps): ProcessFencePlan {
   if (process.platform !== "darwin") throw new Error("process fence plan is darwin-only")
   const home = deps.homeDir()
-  const roots = resolveEngineRoots(input.sidecarEnv, home)
+  const roots = { ...resolveEngineRoots(input.sidecarEnv, home), dataHome: input.engineStorage.dataHome, cacheHome: input.engineStorage.cacheHome }
   // sidecar.ts:prepareSidecarEnv 把 XDG_STATE_HOME 设成 `process.env.XDG_STATE_HOME ?? userDataPath`。
   // 这里消费同一个决定:用户显式导出的 state 根跟着走,否则 locks 就在 W3 之下。
-  const stateHome = input.sidecarEnv.XDG_STATE_HOME && input.sidecarEnv.XDG_STATE_HOME.length > 0 ? input.sidecarEnv.XDG_STATE_HOME : input.userDataPath
+  const stateHome = input.engineStorage.stateHome
   const codepuppyGlobalRoot = deps.codepuppyGlobalRoot()
 
   // 父目录预建(见文件头)。
@@ -514,7 +517,7 @@ export function planProcessFence(input: PlanProcessFenceInput, deps: PlanProcess
   }
   const appStateRoot = deps.appStateRoot()
   const fenceSet = planConfigFence(
-    { userDataPath: input.userDataPath, appStateRoot, codepuppyGlobalRoot, engineConfigDirectory: input.engineConfigDirectory, roots, ...(input.envFile ? { envFile: input.envFile } : {}) },
+    { userDataPath: input.userDataPath, appStateRoot, codepuppyGlobalRoot, engineConfigDirectory: input.engineConfigDirectory, standaloneConfigDirectory: input.standaloneConfigDirectory, roots, ...(input.envFile ? { envFile: input.envFile } : {}) },
     deps,
   )
 

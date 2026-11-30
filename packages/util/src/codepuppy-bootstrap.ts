@@ -12,11 +12,22 @@ import { readFileSync } from "node:fs"
 import type { PinnedFiles } from "./codepuppy-pinned-files.js"
 import type { LauncherEnvironment } from "./codepuppy-connector-launch.js"
 
-export const CODEPUPPY_BOOTSTRAP_VERSION = 1
+export const CODEPUPPY_BOOTSTRAP_VERSION = 2
+
+export type EngineStoragePaths = {
+  dataHome: string
+  cacheHome: string
+  stateHome: string
+  data: string
+  cache: string
+  state: string
+  database: string
+  config: string
+}
 
 /** 一代 sidecar 一份;结构化克隆可传(只有字符串、数字、布尔、数组、普通对象);可选键缺席时省略,不写 undefined。 */
 export type CodePuppyBootstrap = {
-  v: 1
+  v: 2
   paths: {
     /** 绝对路径(原 StartCommand.userDataPath) */
     userData: string
@@ -29,6 +40,8 @@ export type CodePuppyBootstrap = {
     database: string
     /** 交给 start() 的 config.directory */
     engineConfigDirectory: string
+    engineStorage: EngineStoragePaths
+    standaloneConfigDirectory: string
     /** ext 插件目录;缺席 ⇒ 不装 ext ⇒ sidecar 拒报 ready */
     extPlugin?: string
     /** 与 extPlugin 同在同缺 */
@@ -39,7 +52,7 @@ export type CodePuppyBootstrap = {
   registryChannel?: "stable" | "preview" | "dev"
   engine: {
     /** start() 的 models.fetch */
-    modelsFetch: boolean
+    modelsFetch: false
     /** start() 的 fs.filewatcher,也是 core 项目级文件监听的开关 */
     filewatcher: boolean
   }
@@ -191,7 +204,13 @@ export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
   if (root.v !== CODEPUPPY_BOOTSTRAP_VERSION) throw new CodePuppyBootstrapError("version", "v")
   only(root, ["v", "paths", "registryChannel", "engine", "platform", "cloudMcp", "webSearch", "skills", "policy", "permission", "network", "switches", "sidecarGeneration", "documents", "launchers"], "")
   const paths = record(root.paths, "paths")
-  only(paths, ["userData", "globalRoot", "userConfig", "initialDirectory", "database", "engineConfigDirectory", "extPlugin", "extBundledManifest", "officeMcpManifest"], "paths")
+  only(paths, ["userData", "globalRoot", "userConfig", "initialDirectory", "database", "engineConfigDirectory", "engineStorage", "standaloneConfigDirectory", "extPlugin", "extBundledManifest", "officeMcpManifest"], "paths")
+  const storage = record(paths.engineStorage, "paths.engineStorage")
+  const storageKeys = ["dataHome", "cacheHome", "stateHome", "data", "cache", "state", "database", "config"] as const
+  only(storage, storageKeys, "paths.engineStorage")
+  const engineStorage = Object.fromEntries(storageKeys.map(key => [key, key === "database" && storage[key] === ":memory:" ? ":memory:" : absolute(storage[key], `paths.engineStorage.${key}`)])) as EngineStoragePaths
+  if (paths.database !== engineStorage.database) throw new CodePuppyBootstrapError("invalid", "paths.database")
+  if (paths.engineConfigDirectory !== engineStorage.config) throw new CodePuppyBootstrapError("invalid", "paths.engineConfigDirectory")
   const extPlugin = optional(paths, "extPlugin", "paths", absolute)
   const extBundledManifest = optional(paths, "extBundledManifest", "paths", absolute)
   if ((extPlugin === undefined) !== (extBundledManifest === undefined)) throw new CodePuppyBootstrapError("invalid", "paths.extBundledManifest")
@@ -214,6 +233,7 @@ export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
   const egressProxy = optional(network, "egressProxy", "network", matching(EGRESS_PROXY))
   const engine = record(root.engine, "engine")
   only(engine, ["modelsFetch", "filewatcher"], "engine")
+  if (engine.modelsFetch !== false) throw new CodePuppyBootstrapError("invalid", "engine.modelsFetch")
   const skills = record(root.skills, "skills")
   only(skills, ["factoryDirs"], "skills")
   if (!Array.isArray(skills.factoryDirs)) throw new CodePuppyBootstrapError("invalid", "skills.factoryDirs")
@@ -235,12 +255,14 @@ export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
       initialDirectory: absolute(paths.initialDirectory, "paths.initialDirectory"),
       database: paths.database === ":memory:" ? ":memory:" : absolute(paths.database, "paths.database"),
       engineConfigDirectory: absolute(paths.engineConfigDirectory, "paths.engineConfigDirectory"),
+      engineStorage,
+      standaloneConfigDirectory: absolute(paths.standaloneConfigDirectory, "paths.standaloneConfigDirectory"),
       ...(extPlugin === undefined ? {} : { extPlugin }),
       ...(extBundledManifest === undefined ? {} : { extBundledManifest }),
       officeMcpManifest: absolute(paths.officeMcpManifest, "paths.officeMcpManifest"),
     },
     ...(registryChannel === undefined ? {} : { registryChannel }),
-    engine: { modelsFetch: bool(engine.modelsFetch, "engine.modelsFetch"), filewatcher: bool(engine.filewatcher, "engine.filewatcher") },
+    engine: { modelsFetch: false, filewatcher: bool(engine.filewatcher, "engine.filewatcher") },
     platform: {
       credentialRef: matching(FILE_REF)(platform.credentialRef, "platform.credentialRef") as `{file:${string}}`,
       ...(modelProxyBaseURL === undefined ? {} : { modelProxyBaseURL }),

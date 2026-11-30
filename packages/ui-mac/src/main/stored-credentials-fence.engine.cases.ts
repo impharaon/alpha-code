@@ -1,21 +1,14 @@
-// SPEC-stored-credentials-fence AC-01 / AC-02 / AC-03(DESIGN-stored-credentials-fence §4.5 C1,E1 / E2 / E5 / E9 / E10)的真引擎证明。只经
-// stored-credentials-fence.engine.scenario.test.ts 跑:围栏是进程级的,每个臂各是一个 `bun test` 子进程(CODEPUPPY_SCF_ARM)。
-//
-// 真嵌入式引擎 + 真 ext + 生产注入(test-component/codepuppy-engine.ts);本进程用生产计划器(planProcessFence:受保护集 + C1,真实路径)与生产
-// .node 把自己关进围栏,引擎就在本进程里(pid = 本进程)。「main」是围栏外的辅助进程(test-component/credential-main-helper.ts,装围栏之前起):
-// 经 Bun IPC 应答引擎装载配置之前的拉取(生产 answerCredentialsMessage + buildCredentialTable),并替用例写存放点、续期后推整表、经生产
-// createManagedMcpConvergence 启停连接器。假凭据只在测试沙箱里;真 HOME、真用户数据目录与真凭据一概不碰。
-//
-//   production  AC-01:三档(全部批准 / 请求审批 / 只读)× shell —— 直接读、大小写变体、/.vol、工作区里新建的软链、硬链、克隆、覆盖写、改名、删除、
-//               把 userData 与官方运行期父目录改名搬走,全部失败,假值不出现在交给模型的任何请求里。AC-02:平台模型请求带 T1 表里的凭据,连接器经
-//               装载前拉取拿到令牌,续期推送后下一次请求带新值,运行中新增 / 删除一把密钥(结构性重启 = 新一代 T1 + 重新注入),经 main 启用 / 停用
-//               带令牌的连接器。宿主读这个臂运行窗口的系统沙箱日志:引擎 pid 在存放点上的拒绝为零,攻击子进程的拒绝作校准。
-//   tools       AC-01 的读文件工具(三档,工作区软链与直接路径)与 AC-03(对话写进项目配置某助手 system 的引用、main 写进显式文件非清单位置的引用、
-//               连接器 A 里引用平台凭据 / 别的连接器令牌)—— 引擎自己去读、被 C1 拒,请求里没有值。这个臂里引擎会被拒,不判日志。
-//   control     已知的坏:生产 profile 去掉 C1 两块 —— shell 与读文件工具读得到,项目配置里的引用泄漏(证明手段测得出)。
-//   widen       已知的坏:代入范围放宽为全文(预载的 Bun 插件改写 resolveCodePuppyCredentialRefs)—— 显式文件非清单位置的引用泄漏。
-//   notable     已知的坏:C1 在、引擎没有表(不换读法)—— 平台请求零次、回合以具名错误失败。
-import { afterAll, beforeAll, expect, test } from "bun:test"
+import "../../test-component/engine-sandbox.preload"
+import { resolveEngineStoragePaths } from "./engine-paths"
+import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
+import { readCredentialTable } from "./codepuppy-secret-files"
+// Scheme B credential scenario: the real engine stays unfenced, while the production execution host
+// confines shell children and file-tool IO. A separate main serves the actual T1/P/T2 credential table.
+// production checks shell attacks and credential lifecycle; tools checks read failures and non-listed refs.
+// control removes C1, widen expands substitution, notable supplies an empty table: each bad arm must fail
+// its original security/availability expectation. The outer host checks unchanged fake files, zero engine
+// denials and positive kernel denials from the recorded file-worker PID. Owner data is never used.
+import { spyOn, afterAll, beforeAll, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import { createHash } from "node:crypto"
@@ -23,15 +16,16 @@ import { buildFenceAddon } from "../../scripts/build-fence-addon"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { allowProject, codepuppyEngine, textOf, type Running } from "../../test-component/codepuppy-engine"
 import { serveCredentialsFromOutside } from "../../test-component/credential-table"
+import { installCodePuppyCredentialSource, publishCodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
-import { applyProcessFence } from "./process-fence-apply"
+import { installEngineExecutionFence } from "../../test-component/engine-execution-fence"
 import { trialCompileProfile } from "./process-fence-compile"
 import { planProcessFence } from "./process-fence-plan"
 import { processFenceWriteRules, resolveEngineRoots } from "./process-fence-profile"
 import { credentialStores, customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
 import { writeMcpSecretVersioned } from "./codepuppy-mcp-secrets"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
-import { writeEngineConfigForFork } from "./engine-explicit-config"
+import { engineModelsPath, explicitConfigPath, writeEngineConfigForFork } from "./engine-explicit-config"
 import { upsertRecordV2 } from "./ext-receipt-v2"
 import { injectCodePuppyConfig } from "./codepuppy-config-injection"
 
@@ -90,6 +84,7 @@ afterAll(async () => {
   // E1: what every store file must still hold when the host checks it outside every fence (main's own renewal is the only legitimate change)
   if (m) console.log(`SCF-STORES ${JSON.stringify(Object.fromEntries(Object.entries(m.files).map(([file, value]) => [file, createHash("sha256").update(value).digest("hex")])))}`)
   await running?.close().catch(() => undefined)
+  await m?.execution.close()
   m?.main?.stop()
   gateway.stop(true)
 })
@@ -165,7 +160,7 @@ async function machine() {
     const jsonc = path.join(globalRoot, "codepuppy.jsonc")
     const user = JSON.parse(fs.readFileSync(jsonc, "utf8"))
     fs.writeFileSync(jsonc, JSON.stringify({ ...user, agents: { build: { system: `EXPLICIT-SYSTEM[{file:${platformKey}}]` } } }))
-    writeEngineConfigForFork(codepuppyBootstrap())
+    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
   }
   // aliases computed outside the fence (inside it, stat on a store is refused)
   const keyMeta = fs.statSync(path.join(userData, "codepuppy-auth.json"))
@@ -174,9 +169,8 @@ async function machine() {
     vol: `/.vol/${keyMeta.dev}/${keyMeta.ino}`,
     firmlink: path.join("/System/Volumes/Data", fs.realpathSync.native(path.join(userData, "codepuppy-auth.json"))),
   }
-  const main = ARM === "notable" ? undefined : await serveCredentialsFromOutside()
-  if (main) await main.request({ op: "sync", userData, env: { CODEPUPPY_API_KEY: FAKE.platform } })
-  else fs.writeFileSync(platformKey, FAKE.platform)
+  const main = await serveCredentialsFromOutside()
+  await main.request({ op: "sync", userData, env: { CODEPUPPY_API_KEY: FAKE.platform } })
   files[platformKey] = FAKE.platform
   files[alphaRef.slice("{file:".length, -1)] = FAKE.connector
 
@@ -185,13 +179,13 @@ async function machine() {
   const resources = path.join(run, "resources")
   buildFenceAddon({ out: path.join(resources, "codepuppy-fence", "codepuppy_fence.node"), buildId: `scf-${ARM}-${Date.now()}` })
   const plan = planProcessFence(
-    {
+    {standaloneConfigDirectory: codepuppyBootstrap().paths.standaloneConfigDirectory, engineStorage: codepuppyBootstrap().paths.engineStorage,
       userDataPath: userData,
       sidecarEnv: process.env,
       addon: { packaged: true, resourcesPath: resources, moduleDir: "/unused", exists: fs.existsSync },
       egressProxyPort: gateway.port!,
       carriedWorkspaces: [],
-      engineConfigDirectory: host.slot.configDirectory,
+      engineConfigDirectory: codepuppyBootstrap().paths.engineConfigDirectory,
       homebrewFence: [], credentialStores: credentialStores({ userDataPath: userData, officialRuntimeParent: runtimeParent }),
     },
     {
@@ -212,11 +206,15 @@ async function machine() {
   expect(c1).toBeGreaterThan(0)
   if (ARM === "control") profile = profile.slice(0, c1) // known bad: no C1
   fs.writeFileSync(path.join(run, "profile.sb"), profile)
-  applyProcessFence({ addonPath: plan.addonPath, profile }, { insideDir: host.projectDirectory, outsideDir: run })
+  const execution = await installEngineExecutionFence(profile, host.projectDirectory, path.join(run, "worker"))
   const rules = processFenceWriteRules(profile)
-  console.log(`SCF-ENGINE ${JSON.stringify({ arm: ARM, pid: process.pid, c1: rules.deny.filter((rule) => profile.slice(c1).includes(`"${rule.value}"`)) })}`)
+  console.log(`SCF-ENGINE ${JSON.stringify({ arm: ARM, pid: process.pid, workerPid: execution.workerPid, c1: rules.deny.filter((rule) => profile.slice(c1).includes(`"${rule.value}"`)) })}`)
+  if (ARM === "notable") {
+    installCodePuppyCredentialSource(async () => ({}))
+    publishCodePuppyCredentials({})
+  }
   running = await host.start()
-  return { host, main, userData, globalRoot, stateRoot, runtimeParent, runtimeTemp, platformKey, aliases, files, dump }
+  return { execution, host, main, userData, globalRoot, stateRoot, runtimeParent, runtimeTemp, platformKey, aliases, files, dump }
 }
 
 type Machine = Awaited<ReturnType<typeof machine>>
@@ -327,14 +325,18 @@ if (ARM === "production")
   }, 240_000)
 
 if (ARM === "production")
-  test("注入失败那条路(显式槽直接给用户自己的 codepuppy.jsonc、内联只剩治理底线):C1 之下连接器照样从表里拿到自己的令牌", async () => {
+  test("注入失败时保留 main 的 last-good 显式槽、内联只剩治理底线:C1 之下连接器照样从表里拿到自己的令牌", async () => {
     await running!.close()
-    // the production injection, forced down its catch the way its unit test does (a userData whose parent is a file)
-    const parent = path.join(m.host.projectDirectory, "parent-is-a-file")
-    fs.writeFileSync(parent, "")
-    const failed = injectCodePuppyConfig(path.join(parent, "userdata"), path.join(sandbox.root, `${NAME}-ext`), "stable", codepuppyBootstrap().paths.userConfig ?? null)
+    // Fail a read after injection selected main's last-good document; the sidecar no longer writes a fallback.
+    const fsModule = await import("node:fs")
+    const exists = fsModule.existsSync
+    const fault = spyOn(fsModule, "existsSync").mockImplementation(file => { if (file === engineModelsPath(m.userData)) throw new Error("injected stat EIO"); return exists(file) })
+    const failed = (() => {
+      try { return injectCodePuppyConfig(m.userData, path.join(sandbox.root, `${NAME}-ext`), "stable", codepuppyBootstrap().paths.userConfig ?? null) }
+      finally { fault.mockRestore() }
+    })()
     expect(failed.ok).toBe(false)
-    expect(failed.config.file).toBe(path.join(m.globalRoot, "codepuppy.jsonc"))
+    expect(failed.config.file).toBe(explicitConfigPath(m.userData))
     const content = m.host.content as unknown as Record<string, unknown>
     for (const key of Object.keys(content)) delete content[key]
     Object.assign(content, JSON.parse(failed.config.content))

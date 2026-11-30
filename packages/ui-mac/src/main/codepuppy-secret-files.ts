@@ -29,6 +29,7 @@ import * as path from "node:path"
 import type { CodePuppyCredentialEntry } from "@opencode/util/codepuppy-credentials"
 import { BYOK_ADAPTERS } from "./byok-adapters"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { LEGACY_USER_DATA } from "./naming-migration-map"
 
 const SECRET_DIR = USER_DATA_LAYOUT.secrets
 
@@ -213,7 +214,7 @@ export type CredentialStore = {
  * userData 下六项(名字取自 USER_DATA_LAYOUT)+ `<userData>/Crashpad`(不进表)+ 官方连接器运行期目录(调用方算出才给;本模块不 import 官方
  * 连接器模块,那会把钥匙串带进 sidecar 闭包)。主进程的别名判断(isStoreTarget)与围栏 C1 用同一份清单。
  */
-export function credentialStores(input: { userDataPath: string; officialRuntimeParent?: string }): CredentialStore[] {
+export function credentialStores(input: { userDataPath: string; officialRuntimeParent?: string; legacyUserDataPath?: string }): CredentialStore[] {
   const at = (name: string) => path.join(input.userDataPath, name)
   return [
     { path: at(USER_DATA_LAYOUT.secrets), kind: "dir", table: "secrets" },
@@ -223,6 +224,9 @@ export function credentialStores(input: { userDataPath: string; officialRuntimeP
     { path: at(USER_DATA_LAYOUT.pkce), kind: "file", table: false },
     { path: at(USER_DATA_LAYOUT.byokKeys), kind: "file", table: false },
     { path: at(CRASH_DUMPS_DIR), kind: "dir", table: false },
+    { path: at(USER_DATA_LAYOUT.migrations), kind: "dir", table: false },
+    ...(input.legacyUserDataPath ? (["secrets", "mcpSecrets", "envFile", "auth", "pkce", "byokKeys"] as const).flatMap(key =>
+      [USER_DATA_LAYOUT[key], LEGACY_USER_DATA[key]].map(name => ({ path: path.join(input.legacyUserDataPath!, name), kind: key === "secrets" || key === "mcpSecrets" ? "dir" as const : "file" as const, table: false as const }))) : []),
     ...(input.officialRuntimeParent ? [{ path: input.officialRuntimeParent, kind: "dir" as const, table: "connector-by-run" as const }] : []),
   ]
 }

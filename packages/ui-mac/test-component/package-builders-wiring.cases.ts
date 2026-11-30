@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // REQ-128 #705 production wiring gate.
 //
 // 判据不是「builders 与 router 能用」——那是单元测试。判据是**生产接线真的经过它们**:
@@ -23,6 +24,7 @@ type IpcHandler = (event: { sender: { id: number } }, ...args: unknown[]) => unk
 const handlers = new Map<string, IpcHandler>()
 const tmp = mkdtempSync(join(tmpdir(), "req128-705-wiring-"))
 const userData = join(tmp, "user-data")
+configureMainEngineStorage(userData,join(userData,"state/engine/engine-global"))
 
 const sha = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex")
 const canonicalBytes = (value: unknown) => new TextEncoder().encode(`${JSON.stringify(value, null, 2)}\n`)

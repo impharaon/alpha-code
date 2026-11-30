@@ -1,3 +1,4 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 // #858 —— main → sidecar 的停止合同。REQ-236 `#1562` 起停止只有一种(令牌续期不再重启引擎)。这里钉三件事:
 //   ① 生产 spawnLocalServer 线上只发 `{ type: "stop" }`;
 //   ② sidecar 侧(生产 parseSidecarStopCommand + stopSidecarEngine)把它翻成关掉引擎 —— `#1667`(裁决书 OOR-2):
@@ -20,6 +21,7 @@ import { mockElectron } from "../../test-component/electron-mock"
 
 const appEvents = new EventEmitter()
 
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mockElectron(() => ({
   app: {
     isPackaged: false,

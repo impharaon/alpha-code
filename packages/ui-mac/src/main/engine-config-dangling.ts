@@ -1,8 +1,9 @@
+import { engineStoragePaths } from "./engine-paths"
 // REQ-053 AC1/AC2: remove only confirmed-absent Code Puppy-owned engine-config references.
 // The planner is electron-free and performs no writes. Filesystem identity/absence is injectable so
 // every fail-closed branch can be tested without changing process-global fs behavior.
 
-import { existsSync, lstatSync, readFileSync } from "node:fs"
+import { lstatSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { parse, type ParseError } from "jsonc-parser"
@@ -14,8 +15,7 @@ import {
   type PathIdentity,
 } from "./codepuppy-mcp-secrets"
 import { codepuppyGlobalRoot } from "./codepuppy-installs"
-import { opencodeHomeDir } from "./codepuppy-bridge"
-import { CODEPUPPY_CONFIG_TOP_KEYS, codepuppyJsoncPath, isCodePuppyOwnedConfig } from "./engine-config-truth"
+import { CODEPUPPY_CONFIG_TOP_KEYS } from "./engine-config-truth"
 import {
   mcpPluginTargetPath,
   writeConfigLeafEditsUnlocked,
@@ -168,93 +168,53 @@ export function sweepEngineConfigDanglingUnlocked(options: {
   inspectPath?: (file: string) => DanglingPathInspection
 }): DanglingSweepOutcome {
   const homeDir = options.homeDir ?? homedir()
-  const codepuppyConfig = codepuppyJsoncPath()
-  const legacyDir = opencodeHomeDir()
-  const legacyConfig = existsSync(join(legacyDir, "opencode.jsonc"))
-    ? join(legacyDir, "opencode.jsonc")
-    : existsSync(join(legacyDir, "opencode.json"))
-      ? join(legacyDir, "opencode.json")
-      : join(legacyDir, "opencode.jsonc")
-  const xdgDir = process.env.OPENCODE_CONFIG_DIR
-    ? process.env.OPENCODE_CONFIG_DIR
-    : process.env.XDG_CONFIG_HOME
-      ? join(process.env.XDG_CONFIG_HOME, "opencode")
-      : join(homeDir, ".config", "opencode")
-  const xdgConfig = existsSync(join(xdgDir, "opencode.jsonc"))
-    ? join(xdgDir, "opencode.jsonc")
-    : existsSync(join(xdgDir, "opencode.json"))
-      ? join(xdgDir, "opencode.json")
-      : join(xdgDir, "opencode.jsonc")
-  const routedConfig = mcpPluginTargetPath()
-  const writable = routedConfig === codepuppyConfig
-    ? options.phase === "data-clear" ? [legacyConfig] : [codepuppyConfig, legacyConfig]
-    : routedConfig === legacyConfig
-      ? [legacyConfig]
-      : []
-  const targets = [
-    ...writable.map((file) => ({ file, ownership: file === legacyConfig ? "legacy" as const : "alpha" as const })),
-    { file: xdgConfig, ownership: "foreign" as const },
-  ].filter((target, index, all) => all.findIndex((item) => item.file === target.file) === index)
+  const routed = mcpPluginTargetPath()
+  const imported = join(engineStoragePaths().config, "opencode.json")
+  const targets = [...new Set([...(options.phase === "data-clear" ? [] : [routed]), imported])]
   const enforcement = options.phase === "boot" || options.phase === "respawn"
   const outcome: DanglingSweepOutcome = { changedFiles: [], stripped: [], warnings: [], enforcementGap: [] }
   const guardRoots = [options.userDataPath, codepuppyGlobalRoot(), options.engineDataPath, join(homeDir, ".alpha")]
 
-  targets.forEach((target) => {
+  targets.forEach((file) => {
     let text: string
     try {
-      text = readFileSync(target.file, "utf8")
+      text = readFileSync(file, "utf8")
     } catch (error) {
       if (isAbsenceError(error)) return
-      const warning = `${target.file}: config unreadable; dangling sweep left it untouched (${error instanceof Error ? error.message : String(error)})`
+      const warning = `${file}: config unreadable; dangling sweep left it untouched (${error instanceof Error ? error.message : String(error)})`
       outcome.warnings.push(warning)
-      if (enforcement && target.ownership !== "foreign") outcome.enforcementGap.push(warning)
+      if (enforcement) outcome.enforcementGap.push(warning)
       return
     }
 
     const errors: ParseError[] = []
     const parsed: unknown = parse(text, errors, { allowTrailingComma: true })
     if (errors.length > 0 || !isRecord(parsed)) {
-      const warning = `${target.file}: config is not a parseable JSONC object; dangling sweep made zero writes`
+      const warning = `${file}: config is not a parseable JSONC object; dangling sweep made zero writes`
       outcome.warnings.push(warning)
       if (enforcement && hasDanglingShape(text)) outcome.enforcementGap.push(warning)
       return
     }
 
     const plan = planDanglingSweep(parsed, {
-      configDir: dirname(target.file),
+      configDir: dirname(file),
       guardRoots,
       inspectPath: options.inspectPath,
     })
-    const verdict = target.ownership === "legacy"
-      ? isCodePuppyOwnedConfig({ parsed, receiptMcpNames: new Set(), receiptPluginKeys: new Set() })
-      : null
-    const writableTarget = target.ownership !== "foreign" && (target.ownership !== "legacy" || verdict?.owned)
-
-    if (!writableTarget) {
-      if (plan.edits.length === 0 && plan.uncertain.length === 0) return
-      const reason = target.ownership === "legacy" && verdict && !verdict.owned
-        ? `legacy ownership bail-out: ${verdict.reason}`
-        : "user-foreign config is read-only"
-      const warning = `${target.file}: dangling-shaped references kept (${reason})`
-      outcome.warnings.push(warning)
-      if (enforcement) outcome.enforcementGap.push(warning)
-      return
-    }
-
     if (plan.uncertain.length > 0) {
-      const warning = `${target.file}: ${plan.uncertain.length} reference(s) kept because identity/absence is uncertain`
+      const warning = `${file}: ${plan.uncertain.length} reference(s) kept because identity/absence is uncertain`
       outcome.warnings.push(warning)
       if (enforcement) outcome.enforcementGap.push(warning)
     }
     if (plan.edits.length === 0) return
-    const written = writeConfigLeafEditsUnlocked(target.file, text, plan.edits)
+    const written = writeConfigLeafEditsUnlocked(file, text, plan.edits)
     if (!written.ok) {
-      const warning = `${target.file}: dangling sweep write failed (${written.reason})`
+      const warning = `${file}: dangling sweep write failed (${written.reason})`
       outcome.warnings.push(warning)
       if (enforcement) outcome.enforcementGap.push(warning)
       return
     }
-    outcome.changedFiles.push(target.file)
+    outcome.changedFiles.push(file)
     outcome.stripped.push(...plan.edits)
   })
 

@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { pluginDataDirectory } from "../shared/installed-plugin-settings"
 import { sha256Hex } from "./ext-manifest-v2"
 import { expect, spyOn, test } from "bun:test"
@@ -32,6 +33,7 @@ async function installerHarness(run: (h: Awaited<ReturnType<typeof sourceHarness
   const temporary = mkdtempSync(join(tmpdir(), "helper-a2-entry-"))
   const previous = process.env.CODEPUPPY_GLOBAL_DIR
   process.env.CODEPUPPY_GLOBAL_DIR = join(temporary, "env", "dev")
+  configureMainEngineStorage(temporary,join(temporary,"state/engine/engine-global"))
   try { await run(await sourceHarness(temporary)) } finally {
     if (previous === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
     else process.env.CODEPUPPY_GLOBAL_DIR = previous
@@ -39,6 +41,7 @@ async function installerHarness(run: (h: Awaited<ReturnType<typeof sourceHarness
   }
 }
 async function sourceHarness(temporary: string) {
+  configureMainEngineStorage(temporary, join(temporary,"state/engine/engine-global"))
   const { createSourceInstaller } = await import("./install-from-source")
   const fetched: string[] = []
   const sources = createPluginSources({ locateCommand: locateCommandSource, locatedFiles, catalog: async () => [], fetch: (url) => { fetched.push(String(url)); return fixtureFetch(url) } })
@@ -324,6 +327,7 @@ test("A2 remote MCP leaf retains timeout and OAuth policy through main truth pub
   const temporary = mkdtempSync(join(tmpdir(), "helper-a2-remote-truth-"))
   const previousRoot = process.env.CODEPUPPY_GLOBAL_DIR
   process.env.CODEPUPPY_GLOBAL_DIR = join(temporary, "env", "dev")
+  configureMainEngineStorage(temporary,join(temporary,"state/engine/engine-global"))
   try {
     const converted = await convertPluginTree(await captureFixture("external_plugins/context7"))
     const entry = converted.package.entries.find((entry) => entry.kind === "mcp")!
@@ -347,6 +351,7 @@ test("A2 MCP leaf builder preserves normalized fields and owns secret references
   const root = join(temporary, "env", "dev")
   const previousRoot = process.env.CODEPUPPY_GLOBAL_DIR
   process.env.CODEPUPPY_GLOBAL_DIR = root
+  configureMainEngineStorage(temporary,join(temporary,"state/engine/engine-global"))
   try {
     // Our normalized boundary, derived from the recorded real GitHub definition.
     const capture = await captureFixture("external_plugins/github")
@@ -384,6 +389,7 @@ test("A2 automatic enable uses H's package-root action for a real skill-only pac
   const root = join(temporary, "env", "dev")
   const previousRoot = process.env.CODEPUPPY_GLOBAL_DIR
   process.env.CODEPUPPY_GLOBAL_DIR = root
+  configureMainEngineStorage(temporary,join(temporary,"state/engine/engine-global"))
   try {
     // Real pinned frontend-design bytes; the graph/receipt are our own transaction contract.
     const capture = await captureFixture("plugins/frontend-design")

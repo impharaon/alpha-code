@@ -12,8 +12,8 @@ const launchers: LauncherEnvironment = {
 }
 const bootstrap = (extra: Record<string, unknown>) =>
   parseCodePuppyBootstrap({
-    v: 1,
-    paths: { userData: "/u/data", globalRoot: "/u/state", initialDirectory: "/u/code", database: ":memory:", engineConfigDirectory: "/u/config", officeMcpManifest: "/app/office-mcp/tools.json" },
+    v: 2,
+    paths: { userData: "/u/data", globalRoot: "/u/state", initialDirectory: "/u/code", database: ":memory:", engineConfigDirectory: "/u/config", engineStorage: { dataHome: "/u/data", cacheHome: "/u/data", stateHome: "/u/data", data: "/u/data", cache: "/u/data", state: "/u/data", database: ":memory:", config: "/u/config" }, standaloneConfigDirectory: "/u/config", officeMcpManifest: "/app/office-mcp/tools.json" },
     platform: { credentialRef: "{file:/u/data/codepuppy-secrets/CODEPUPPY_API_KEY}" }, webSearch: { killSwitch: false }, policy: {}, network: {}, engine: { modelsFetch: false, filewatcher: true }, skills: { factoryDirs: [] }, permission: {},
     switches: { modelsDisabled: false, identityDisabled: false, behaviorDisabled: false, promptRebrandDisabled: false, automationDisabled: false, readonlyDisabled: false, ecosystemInherit: false, extVerbose: false },
     ...extra,

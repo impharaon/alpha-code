@@ -1,3 +1,6 @@
+import { mkdirSync } from "node:fs"
+import { configureEngineStoragePaths } from "../src/main/engine-paths"
+import type { NormalizeEngineConfigDocument, EngineDocumentCheck } from "@opencode/core/config/codepuppy-document-shape"
 // `#1698`(DESIGN-upgrade-bootstrap-config §4.3、§10 R14):在测试进程里发布一份启动文档 —— sidecar 在 import 引擎、装 ext 之前做的
 // 那一步。在起 ext / 引擎之前调用;同一进程里可以反复调用(先撤掉上一份)。夹具经生产解析器:形状错了在夹具这里就红。
 import os from "node:os"
@@ -5,7 +8,7 @@ import path from "node:path"
 import { buildCodePuppyBootstrap } from "../src/main/codepuppy-bootstrap-build"
 import { materializeCloudMcpConfig } from "../src/main/cloud-sidecar-config"
 import { codepuppyGlobalRoot } from "../src/main/codepuppy-installs"
-import { engineGlobalConfigDirectory } from "../src/main/engine-paths"
+import { engineGlobalConfigDirectory, resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "../src/main/engine-paths"
 import { publishProviderAllowList } from "../../ext/src/provider-allow"
 import {
   __resetCodePuppyBootstrapForTests,
@@ -54,7 +57,7 @@ export function testBootstrap(input: TestBootstrapInput): CodePuppyBootstrap {
   const { registryChannel, platform, cloudMcp, killSwitch, policyAccount, egressProxy, engine, factoryDirs, askTimeoutMs, switches, sidecarGeneration, documents, ...paths } = input
   const userData = paths.userData ?? path.join(input.globalRoot, "test-userdata")
   return parseCodePuppyBootstrap({
-    v: 1,
+    v: 2,
     paths: {
       userData,
       userConfig: path.join(input.globalRoot, "codepuppy.jsonc"),
@@ -63,6 +66,8 @@ export function testBootstrap(input: TestBootstrapInput): CodePuppyBootstrap {
       engineConfigDirectory: path.join(input.globalRoot, "test-engine-config"),
       officeMcpManifest: path.join(input.globalRoot, "test-office-mcp", "tools.json"),
       ...paths,
+      standaloneConfigDirectory: paths.standaloneConfigDirectory ?? standaloneOpenCodeConfigDirectory(process.env, os.homedir()),
+      engineStorage: paths.engineStorage ?? { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: process.env, home: os.homedir(), userDataPath: userData }), database: paths.database ?? ":memory:", config: paths.engineConfigDirectory ?? path.join(input.globalRoot, "test-engine-config") },
     },
     ...(registryChannel ? { registryChannel } : {}),
     engine: { modelsFetch: false, filewatcher: true, ...engine },
@@ -127,7 +132,9 @@ export function publishMainBootstrap(input: {
     userConfig: path.join(globalRoot, "codepuppy.jsonc"),
     initialDirectory: globalRoot,
     databasePath: path.join(globalRoot, "test-engine.db"),
-    engineConfigDirectory: input.engineConfigDirectory ?? engineGlobalConfigDirectory(env, os.homedir()),
+    engineConfigDirectory: input.engineConfigDirectory ?? engineGlobalConfigDirectory(input.userData),
+    engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env, home: os.homedir(), userDataPath: input.userData }), database: path.join(globalRoot, "test-engine.db"), config: input.engineConfigDirectory ?? engineGlobalConfigDirectory(input.userData) },
+    standaloneConfigDirectory: standaloneOpenCodeConfigDirectory(env, os.homedir()),
     extPluginPath: input.extPluginPath,
     officeMcpManifest: path.join(globalRoot, "test-office-mcp", "tools.json"),
     factorySkillDirs: input.factorySkillDirs ?? [],
@@ -137,4 +144,21 @@ export function publishMainBootstrap(input: {
   })
   publishCodePuppyBootstrap(document)
   return document
+}
+
+/** Keep Core's runtime imports after engineSandbox() freezes HOME/XDG, while using the actual checker. */
+export const normalizeEngineConfigDocument: NormalizeEngineConfigDocument = text => {
+  const checker = require(require.resolve("@opencode/core/config/codepuppy-document-check")) as { normalizeEngineConfigDocument: NormalizeEngineConfigDocument }
+  return checker.normalizeEngineConfigDocument(text)
+}
+export function checkEngineConfigDocument(text: string): EngineDocumentCheck {
+  return normalizeEngineConfigDocument(text).check
+}
+
+/** Test main hosts publish the same storage owner before invoking config consumers. */
+export function configureMainEngineStorage(userData: string, config: string) {
+  mkdirSync(path.join(userData,"state"),{recursive:true,mode:0o700})
+  const paths = { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: {}, home: userData, userDataPath: userData }), config }
+  configureEngineStoragePaths(paths)
+  return paths
 }

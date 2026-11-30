@@ -1,3 +1,4 @@
+import { resolveEngineStoragePaths } from "./engine-paths"
 // Electron Node's libc spelling is the input sample: Bun canonicalises firmlinks differently.
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, realpathSync } from "node:fs"
 import { join } from "node:path"
@@ -16,7 +17,7 @@ let issues = 0
 const runtime = await tracker.probeWrite({ server: "sidecar", directory: alternate }, {
   fenced: true, grantWrite: async () => { issues++; return { outcome: "granted" } }, probeWrite: async () => ({ outcome: "denied" }), generationWrites: () => false,
 } as unknown as Parameters<typeof tracker.probeWrite>[1])
-const planned = await planProcessFence({ userDataPath: join(root, "install"), sidecarEnv: {}, egressProxyPort: 59999, addon: { packaged: true, resourcesPath: root, moduleDir: root, exists: () => true }, carriedWorkspaces: [], engineConfigDirectory: join(home, ".config", "opencode"), homebrewFence: [], credentialStores: credentialStores({ userDataPath: join(root, "install") }) }, {
+const planned = await planProcessFence({ engineStorage: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: {}, home, userDataPath: join(root, "install") }), standaloneConfigDirectory: join(home, ".config", "opencode"), userDataPath: join(root, "install"), sidecarEnv: {}, egressProxyPort: 59999, addon: { packaged: true, resourcesPath: root, moduleDir: root, exists: () => true }, carriedWorkspaces: [], engineConfigDirectory: join(home, ".config", "opencode"), homebrewFence: [], credentialStores: credentialStores({ userDataPath: join(root, "install") }) }, {
   homeDir: () => home, appStateRoot: () => state, codepuppyGlobalRoot: () => join(state, "env/dev"), defaultWorkspace: () => A,
   readWorkspaces: () => [alternate], realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory(), mkdirp: (path) => void mkdirSync(path, { recursive: true }), compile: () => ({ ok: true }), log: () => {},
 })

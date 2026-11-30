@@ -1,3 +1,5 @@
+import { resolveEngineStoragePaths } from "./engine-paths"
+import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 // `#1667`(#1662 L5,基线 §2.7,裁决书 F7、N4、R13、OOR-1):sidecar 交给 OpenCode 2 `start()` 的选项对象。
 //
 // H1 下上游 CLI 宿主不在路径上,v1 时代经环境变量进引擎的每一项 Code Puppy 决定,现在都必须出现在这个对象里 ——
@@ -66,9 +68,9 @@ describe("桌面默认的两个开关(用户 shell 导出仍可调)", () => {
   test("默认:不拉 models.dev、开文件监听", () => {
     expect(engineDesktopToggles({})).toEqual({ modelsFetch: false, filewatcher: true })
   })
-  test("OPENCODE_DISABLE_MODELS_FETCH=0 打开拉取;OPENCODE_EXPERIMENTAL_FILEWATCHER=false 关监听", () => {
+  test("OPENCODE_DISABLE_MODELS_FETCH=0 仍不拉取;OPENCODE_EXPERIMENTAL_FILEWATCHER=false 关监听", () => {
     expect(engineDesktopToggles({ OPENCODE_DISABLE_MODELS_FETCH: "0", OPENCODE_EXPERIMENTAL_FILEWATCHER: "false" })).toEqual({
-      modelsFetch: true,
+      modelsFetch: false,
       filewatcher: false,
     })
   })
@@ -94,8 +96,26 @@ describe("会话库路径与 db-safety 同一推导(ARCH-NOTE ③)", () => {
 
 describe("全局配置目录", () => {
   test("默认 XDG_CONFIG_HOME || ~/.config 再拼 opencode;用户导出的 OPENCODE_CONFIG_DIR 优先", () => {
-    expect(engineGlobalConfigDirectory({}, "/Users/u")).toBe("/Users/u/.config/opencode")
-    expect(engineGlobalConfigDirectory({ XDG_CONFIG_HOME: "/x" }, "/Users/u")).toBe("/x/opencode")
-    expect(engineGlobalConfigDirectory({ OPENCODE_CONFIG_DIR: "/y", XDG_CONFIG_HOME: "/x" }, homedir())).toBe("/y")
+    expect(standaloneOpenCodeConfigDirectory({}, "/Users/u")).toBe("/Users/u/.config/opencode")
+    expect(standaloneOpenCodeConfigDirectory({ XDG_CONFIG_HOME: "/x" }, "/Users/u")).toBe("/x/opencode")
+    expect(standaloneOpenCodeConfigDirectory({ OPENCODE_CONFIG_DIR: "/y", XDG_CONFIG_HOME: "/x" }, homedir())).toBe("/y")
   })
+})
+
+// Integration: one resolver feeds the bootstrap, planner and engine options.
+test("independent roots separate three channels and preserve explicit database choices", () => {
+  const input = { packaged: true, home: "/home/user", userDataPath: "/app/userdata", env: { XDG_DATA_HOME: "/data", XDG_CACHE_HOME: "/cache", XDG_STATE_HOME: "/state", OPENCODE_CONFIG_DIR: "/standalone" } }
+  const paths = (["prod","beta","dev"] as const).map(channel => resolveEngineStoragePaths({ ...input, channel }))
+  expect(paths.map(value => value.data)).toEqual(["/data/codepuppy/prod/opencode","/data/codepuppy/beta/opencode","/data/codepuppy/dev/opencode"])
+  for (const [index,channel] of (["prod","beta","dev"] as const).entries()) {
+    const value=paths[index]!
+    expect(value.cache).toBe(`/cache/codepuppy/${channel}/opencode`)
+    expect(value.state).toBe(`/state/codepuppy/${channel}/opencode`)
+    expect(value.config).toBe("/app/userdata/state/engine/engine-global")
+    for (const override of ["custom.db","/external/custom.db",":memory:"]) {
+      const selected=resolveEngineStoragePaths({...input,channel,env:{...input.env,OPENCODE_DB:override}})
+      expect(selected.database).toBe(override === "custom.db" ? `${value.data}/custom.db` : override)
+    }
+  }
+  expect(standaloneOpenCodeConfigDirectory(input.env,input.home)).toBe("/standalone")
 })

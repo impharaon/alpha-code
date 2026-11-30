@@ -1,3 +1,6 @@
+import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
+import { writeEngineConfigForFork } from "./engine-explicit-config"
+import { credentialStores, readCredentialTable } from "./codepuppy-secret-files"
 // `#1414` 基线 §三 **S4** 的四格闸门(子票 `#1431` / CODE-2 的退出条件)。
 //
 // 守的是一件事:**开场白里说的「你能搜网」,必须与模型这一轮手里真有的工具对得上。**
@@ -144,6 +147,7 @@ type Injected = ReturnType<typeof injectCodePuppyConfig>
 const inject = (): Injected =>
   silently(() => {
     publishMainBootstrap({ userData })
+    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: userData })), normalizeEngineConfigDocument)
     handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1)
     return injectCodePuppyConfig(userData, undefined, "stable", codepuppyBootstrap().paths.userConfig ?? null)
   })

@@ -1,3 +1,5 @@
+import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
+import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
 // SPEC-stored-credentials-fence AC-02(功能部分)/ AC-05(DESIGN-stored-credentials-fence §4.2–§4.4、§5,E4 / E6 / E11 / E12)的真引擎证明。
 // 宿主:嵌进 sidecar 的那台 OpenCode 2(test-component/codepuppy-engine.ts:生产注入 + 真 ext)。引擎配置每次装载之前经**生产**的凭据通道
 // 向 main 拉整表:sidecar 那一侧是 createCredentialRequester(10 秒上限、按 id 记账、超时发 credentials.unavailable),main 那一侧是
@@ -99,7 +101,7 @@ async function machine(name: string) {
   /** main 改 codepuppy.jsonc 之后它的监听重写显式文件(生产 writeEngineConfigForFork 的同一合成)。 */
   const commit = (ref: string) => {
     fs.writeFileSync(path.join(root, "codepuppy.jsonc"), JSON.stringify({ mcp: { alpha: leaf(ref) } }))
-    writeEngineConfigForFork(codepuppyBootstrap())
+    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
   }
   let running = await host.start()
   engines.push(running)

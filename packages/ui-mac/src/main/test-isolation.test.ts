@@ -1,3 +1,4 @@
+import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 // I-08:ui-mac 的每个 `bun test` 进程在共享预载(bunfig.toml → scripts/test-isolation/preload.ts)之下跑。取代 `#1667` 的逐文件
 // isolateEngineHome():那个函数要每个文件记得调用,而且同进程混跑时会被别的文件的还原抢走。
 //
@@ -34,7 +35,7 @@ test("本进程:隔离键、上游 Global.Path、spawnLocalServer 推导的库 /
     ...Object.fromEntries(Object.entries({ ...Path, home: Path.home }).map(([key, value]) => [`Global.Path.${key}`, value])),
     engineDataDirectory: engineDataDirectory(sidecarEnv, homedir()),
     engineDatabasePath: engineDatabasePath({ packaged: false, env: sidecarEnv, home: homedir(), channel: "dev" }),
-    engineGlobalConfigDirectory: engineGlobalConfigDirectory(sidecarEnv, homedir()),
+    engineGlobalConfigDirectory: standaloneOpenCodeConfigDirectory(sidecarEnv, homedir()),
   })
 })
 

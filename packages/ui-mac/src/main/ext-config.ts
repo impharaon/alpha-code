@@ -1,3 +1,5 @@
+import type { EngineDocumentCheck } from "@opencode/core/config/codepuppy-document-shape"
+import { engineStoragePaths } from "./engine-paths"
 import { pluginPackageStoreKey } from "./ext-package-ledger-v3"
 import { INSTALLED_PLUGIN_SETTINGS_FILE, validInstalledPluginSettings } from "../shared/installed-plugin-settings"
 // Extension Hub config writer (main process). Persists MCP servers to the user's global opencode
@@ -23,7 +25,6 @@ import { byokEngineId, type CodePuppyModelCatalog, type ProviderAddressRejection
 import { BYOK_ADAPTERS } from "./byok-adapters"
 import { isExtensionName } from "../shared/extension-name"
 import type { InstallMeta } from "../preload/types"
-import { opencodeHomeDir } from "./codepuppy-bridge"
 import {
   collectMcpFileRefPaths,
   gcMcpSecretVersionsLocked,
@@ -97,35 +98,11 @@ const DANGEROUS_ENV = new Set([
 ])
 
 function userConfigDir(): string {
-  // Mirror opencode's own resolution (core/global.ts): OPENCODE_CONFIG_DIR wins, else
-  // XDG_CONFIG_HOME/opencode, else ~/.config/opencode. This also isolates writes under
-  // OPENCODE_TEST_ONBOARDING (which redirects XDG_CONFIG_HOME to a temp dir) so test installs
-  // never touch the user's real config.
-  if (process.env.OPENCODE_CONFIG_DIR) return process.env.OPENCODE_CONFIG_DIR
-  if (process.env.XDG_CONFIG_HOME) return path.join(process.env.XDG_CONFIG_HOME, "opencode")
-  return path.join(os.homedir(), ".config", "opencode")
+  return engineStoragePaths().config
 }
 
 function userConfigPath(): string {
-  const dir = userConfigDir()
-  const jsonc = path.join(dir, "opencode.jsonc")
-  const json = path.join(dir, "opencode.json")
-  if (fs.existsSync(jsonc)) return jsonc
-  if (fs.existsSync(json)) return json
-  return jsonc // default to .jsonc (preserves comments)
-}
-
-// REQ-018 T2:定制中心安装物(mcp/plugin)的引擎侧持久化改走 ~/.opencode/opencode.jsonc ——
-// home `.opencode` 本就是引擎的 config 源(上游 config/paths.ts),且是**文件通道**:实例
-// reload(instance.dispose → 重建)会重读它,免重启生效成立;env 注入(OPENCODE_CONFIG_CONTENT)
-// 在 sidecar fork 时冻结,不能承载安装物。provider(BYOK 设置域)仍写共享 XDG 根,不迁。
-function codepuppyOpencodeConfigPath(): string {
-  const dir = opencodeHomeDir()
-  const jsonc = path.join(dir, "opencode.jsonc")
-  const json = path.join(dir, "opencode.json")
-  if (fs.existsSync(jsonc)) return jsonc
-  if (fs.existsSync(json)) return json
-  return jsonc
+  return path.join(userConfigDir(), "opencode.json")
 }
 
 // REQ-059:alpha 写入的全局引擎配置唯一真源 = <current-environment-root>/codepuppy.jsonc(经 sidecar G1 = OPENCODE_CONFIG
@@ -138,7 +115,7 @@ function codepuppyOpencodeConfigPath(): string {
 //   CODEPUPPY_LEGACY_INSTALL_ROOT=1 → 回最旧行为(共享 XDG,不记账)。
 export function mcpPluginTargetPath(): string {
   if (process.env.CODEPUPPY_LEGACY_INSTALL_ROOT === "1") return userConfigPath()
-  if (process.env.CODEPUPPY_JSONC_TRUTH_DISABLE === "1") return codepuppyOpencodeConfigPath()
+  if (process.env.CODEPUPPY_JSONC_TRUTH_DISABLE === "1") return userConfigPath()
   return codepuppyJsoncPath()
 }
 
@@ -155,7 +132,7 @@ function providerTargetPath(): string {
 function legacyConfigPaths(primary: string): string[] {
   const out: string[] = []
   const seen = new Set<string>([primary])
-  for (const p of [codepuppyJsoncPath(), codepuppyOpencodeConfigPath(), userConfigPath()]) {
+  for (const p of [codepuppyJsoncPath(), userConfigPath()]) {
     if (!seen.has(p)) {
       seen.add(p)
       out.push(p)
@@ -1551,17 +1528,9 @@ function removePluginPathUnlocked(name: string, absJsPath: string): ConfigResult
 // 顶键集提取自引擎真 schema `packages/core/src/v1/config/config.ts` Info Struct(2026-07-04);
 // 上游新增顶键会造成误报(banner 多报,不吞真错)→ upstream sync 后如误报,重新提取此表即可;
 // 逃生:CODEPUPPY_CONFIG_HEALTH_DISABLE=1。
-const V1_TOP_KEYS = new Set([
-  "$schema", "shell", "logLevel", "server", "command", "skills", "references", "reference",
-  "watcher", "snapshot", "plugin", "share", "autoshare", "autoupdate", "disabled_providers",
-  "enabled_providers", "model", "small_model", "default_agent", "username", "mode", "agent",
-  "provider", "mcp", "formatter", "lsp", "instructions", "layout", "permission", "tools",
-  "attachment", "enterprise", "tool_output", "compaction", "experimental",
-])
-
 export type ConfigHealth = { broken: boolean; reason?: string; path?: string }
 
-export function configHealth(): ConfigHealth {
+export function configHealth(check: (text: string) => EngineDocumentCheck): ConfigHealth {
   if (process.env.CODEPUPPY_CONFIG_HEALTH_DISABLE === "1") return { broken: false }
   const file = userConfigPath()
   let text: string
@@ -1572,20 +1541,8 @@ export function configHealth(): ConfigHealth {
     return { broken: false, path: file }
   }
   if (!text.trim()) return { broken: false, path: file }
-  const errors: ParseError[] = []
-  const obj = parse(text, errors, { allowTrailingComma: true })
-  if (errors.length > 0) {
-    return { broken: true, reason: "配置文件存在语法错误,引擎会忽略整份配置", path: file }
-  }
-  if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-    const unknown = Object.keys(obj).filter((k) => !V1_TOP_KEYS.has(k))
-    if (unknown.length > 0) {
-      return {
-        broken: true,
-        reason: `存在无法识别的配置项(${unknown.slice(0, 3).join(", ")}${unknown.length > 3 ? "…" : ""}),引擎会忽略整份配置`,
-        path: file,
-      }
-    }
-  }
-  return { broken: false, path: file }
+  const result = check(text)
+  return result.status === "rejected"
+    ? { broken: true, reason: `引擎无法加载此配置（${result.reason}）`, path: file }
+    : result.ignored.length ? { broken: true, reason: `引擎忽略了部分配置项（${result.ignored.join("，")}）`, path: file } : { broken: false, path: file }
 }

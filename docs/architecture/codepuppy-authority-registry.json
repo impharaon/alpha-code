@@ -1091,7 +1091,7 @@
           "name": "a session-row deny on a plugin tool's permission action, the product's own kind of row write, still takes it out of the request"
         }
       ],
-      "note": "Known red by design, not taken over (the disposition of orchestrator ruling 甲 for I-05, applied to I-13 by the orchestrator 2026-11-20). L1: 64 upstream cases that seed a saved approval (saved.add / saved.update) and expect it to allow — 44 in packages/core/test/permission.test.ts, 20 in packages/core/test/tool-shell.test.ts — pinned by name in packages/ext/src/policy/session-grant-upstream-reds.cases.ts. L3: five upstream cases in packages/core/test/config/config.test.ts that expect a wellknown document to load; the gate does not run that file: \"layers integration documents below remote and user config and reloads when they change\", \"keeps only the policies of documents from integrations managed policy denies\", \"tolerates unavailable authenticated wellknown config and reloads it later\", \"keeps the last resolved wellknown config across failures and restarts until its source is removed\", \"logs redacted source-aware diagnostics for every config source\". Reproduce: cd packages/core && bun test test/permission.test.ts test/tool-shell.test.ts test/config/config.test.ts. Rollback: revert the I-13 slice as one commit (permission.ts L1/L2 and config.ts L3 with their tests)."
+      "note": "Known red by design, not taken over (the disposition of orchestrator ruling 甲 for I-05, applied to I-13 by the orchestrator 2026-11-20). L1: 64 upstream cases that seed a saved approval (saved.add / saved.update) and expect it to allow — 44 in packages/core/test/permission.test.ts, 20 in packages/core/test/tool-shell.test.ts — pinned by name in packages/ext/src/policy/session-grant-upstream-reds.cases.ts. L3: five upstream cases in packages/core/test/codepuppy-config-sovereignty.test.ts that expect a wellknown document to load; the gate does not run that file: \"layers integration documents below remote and user config and reloads when they change\", \"keeps only the policies of documents from integrations managed policy denies\", \"tolerates unavailable authenticated wellknown config and reloads it later\", \"keeps the last resolved wellknown config across failures and restarts until its source is removed\", \"logs redacted source-aware diagnostics for every config source\". Reproduce: cd packages/core && bun test test/permission.test.ts test/tool-shell.test.ts test/config/config.test.ts. Rollback: revert the I-13 slice as one commit (permission.ts L1/L2 and config.ts L3 with their tests)."
     },
     {
       "id": "plan-directory-in-engine-data",
@@ -1130,7 +1130,7 @@
         },
         {
           "file": "packages/ui-mac/src/main/engine-config-fence.engine.scenario.test.ts",
-          "name": "AC-04 / AC-06 / AC-08 real engine inside the production fence: attacks refused, ordinary work and restart fine, cold start on 0.2.6 data and a fresh machine, the plan file under the engine data directory with ~/.opencode never created; known-bad arms flip; no protected-location denial from the engine process"
+          "name": "AC-04 / AC-06 / AC-08 real engine with production subprocess and file-worker fences: attacks refused, ordinary work and restart fine, cold start on 0.2.6 data and a fresh machine, the plan file under the engine data directory with ~/.opencode never created; known-bad arms flip; no protected-location denial from the engine process"
         }
       ],
       "note": "Reverse arm (ADR-048): with the upstream plan.ts restored (git show 33f94fce96:packages/core/src/plugin/plan.ts) the three plan.test.ts cases turn red (the reminder, the edit allowance and the refusal text name ~/.opencode/plan), and the real-engine host turns red in its fresh arm: the Plan-mode reminder names <HOME>/.opencode/plan, the model's write there is refused by CF-9 and no plan file appears under the engine data directory. Reproduce: cd packages/core && bun test test/plugin/plan.test.ts; cd packages/ui-mac && bun test src/main/engine-config-fence.engine.scenario.test.ts."
@@ -2124,12 +2124,14 @@
     },
     {
       "id": "upstream-model-sources-not-loaded",
-      "decision": "Models and providers come only from Code Puppy's catalog and its BYOK catalog. The engine loads none of OpenCode's 29 provider plugins (upstream ProviderPlugins except the guarded opencode.provider.opencode), nor opencode.models.dev, opencode.wellknown or opencode.browser, and the embedded engine bundle carries an empty models.dev snapshot instead of upstream's (INT-upstream-upgrade-readiness I-46, owner U-21 2026-11-30).",
+      "decision": "Models and providers come only from Code Puppy's catalog and its BYOK catalog. The engine loads none of OpenCode's 29 provider plugins (upstream ProviderPlugins except the guarded opencode.provider.opencode), nor opencode.models.dev, opencode.wellknown or opencode.browser, and the embedded engine bundle carries an empty models.dev snapshot instead of upstream's (INT-upstream-upgrade-readiness I-46, owner U-21 2026-11-30). S14：hosted 时 Console 在内置 generation 构造前排除，guarded policy 保留；modelsFetch 只接受 false。",
       "lane": "I-46 (Scope 14 Phase 1)",
-      "takeovers": [],
+      "takeovers": [
+        "packages/core/src/plugin/internal.ts"
+      ],
       "mechanism": {
         "file": "packages/ui-mac/src/main/codepuppy-config-injection.ts",
-        "ladder": "L0 config. The governance floor (written on success and on injection failure) adds one plugin remove directive per UPSTREAM_ONLY_PLUGINS id; the inline document loads last, so its removals outrank plugin additions in user and project documents. packages/ui-mac/scripts/build-engine.ts passes \"{}\" as the models snapshot, so the bundle's snapshotText is an empty catalog. Code Puppy's platform, BYOK and custom nodes use aisdk: packages loaded by opencode.provider.dynamic and opencode.config.provider, which stay."
+        "ladder": "L0 config. The governance floor (written on success and on injection failure) adds one plugin remove directive per UPSTREAM_ONLY_PLUGINS id; the inline document loads last, so its removals outrank plugin additions in user and project documents. packages/ui-mac/scripts/build-engine.ts passes \"{}\" as the models snapshot, so the bundle's snapshotText is an empty catalog. Code Puppy's platform, BYOK and custom nodes use aisdk: packages loaded by opencode.provider.dynamic and opencode.config.provider, which stay. Approved minimal L3 for Console only when bootstrap is present; no-host retains Console and guarded is unchanged. Owner ui-mac runtime/config; upstream upgrade probe removes filter and dual-arm test turns red; rollback follows DESIGN §9."
       },
       "tests": [
         {
@@ -2143,9 +2145,13 @@
         {
           "file": "packages/ui-mac/src/main/codepuppy-config-injection-engine.scenario.test.ts",
           "name": "注入产物交给真引擎:外部技能、provider 白名单、实验开关仍由 Code Puppy 决定;出厂技能、/init、/review、显式文件层、项目导入的技能(codepuppy-config-injection-engine.cases.ts,26 条)"
+        },
+        {
+          "file": "packages/core/test/codepuppy-plugin-console-sovereignty.test.ts",
+          "name": "desktop excludes Console before generation construction while ordinary hosts and guarded policy stay intact"
         }
       ],
-      "note": "opencode.provider.opencode is not removed: upstream lists it in PluginInternal.guarded (packages/core/src/plugin/internal.ts) and the supervisor skips remove directives for guarded ids; disabling it needs a seam change (L1 build transform or L3 takeover) with its own ADR. Its provider is still unusable through the provider.use deny-all policy (provider-allowlist)."
+      "note": "Console stays in the upstream guarded list but is excluded before generation only in a hosted Code Puppy process; ordinary hosts retain it. opencode.config.policy is always retained. Data rollback follows DESIGN §9."
     },
     {
       "id": "project-opencode-config-trust",
@@ -3034,6 +3040,40 @@
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
           "name": "disconnect revokes OAuth tokens and removes the local credential"
+        }
+      ]
+    },
+    {
+      "id": "engine-data-config-sovereignty",
+      "decision": "S14 / ADR-053：合法 Code Puppy bootstrap 宿主独立桌面/引擎根；main 唯一写 G4、last-good、identity/behavior；发现阶段拒绝 standalone/G 别名与子目录重入，integrated/wellknown 刷新不启动。普通宿主保留原行为。",
+      "adr": [
+        "ADR-053"
+      ],
+      "lane": "S14 A+B+C",
+      "takeovers": [
+        "packages/core/src/config/discovery.ts",
+        "packages/core/src/config.ts"
+      ],
+      "mechanism": {
+        "file": "packages/ui-mac/src/main/engine-paths.ts",
+        "ladder": "L0 roots/bootstrap + approved minimal L3 discovery/config. Owner: ui-mac runtime/config. Upgrade probe: remove hosted discovery/refresh guards; hosted tests must turn red, no-host arm stays upstream. Revert boundary: DESIGN §9, retain both forks and snapshots, never overwrite shared source."
+      },
+      "tests": [
+        {
+          "file": "packages/ui-mac/src/main/engine-data-migration.test.ts",
+          "name": "Electron SQLite backup preserves WAL tails, source boundaries and marker-last recovery"
+        },
+        {
+          "file": "packages/core/test/codepuppy-config-sovereignty.test.ts",
+          "name": "hosted config ignores integrated documents and remote refresh loops; ordinary hosts retain both"
+        },
+        {
+          "file": "packages/ui-mac/src/main/engine-global-config.test.ts",
+          "name": "G4 import normalizes before allowlisting and materializes only in-source entities with rebased references"
+        },
+        {
+          "file": "packages/core/test/codepuppy-discovery-sovereignty.test.ts",
+          "name": "hosted discovery excludes legacy aliases and descendants; a normal host still discovers them"
         }
       ]
     },

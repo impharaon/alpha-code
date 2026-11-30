@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 // ADR-040(`#825`)咽喉闸:**往磁盘 `plugin[]` 加元素一律拒**。
 //
 // 这个文件回答的不是「已知的那几条安装路径被关了吗」——那是枚举,枚举对新成员默认放行。
@@ -39,6 +40,7 @@ beforeEach(() => {
   codepuppyTmp = path.join(tmp, "codepuppy-home")
   fs.mkdirSync(codepuppyTmp, { recursive: true })
   process.env.OPENCODE_CONFIG_DIR = tmp
+  configureMainEngineStorage(tmp,tmp)
   process.env.CODEPUPPY_OPENCODE_HOME = path.join(tmp, "opencode-home")
   process.env.CODEPUPPY_GLOBAL_DIR = codepuppyTmp
 })

@@ -1,60 +1,37 @@
-// SPEC-engine-config-fence AC-04, AC-05 (tool policy), AC-06, AC-08 ③; DESIGN-engine-config-fence E3, E5, E6, E8, E11. Run only through
-// engine-config-fence.engine.scenario.test.ts: the fence is process-lifetime, so every arm is its own `bun test` child (CODEPUPPY_CF_ENGINE_ARM).
-//
-// Real embedded engine + real ext + production injection (test-component/codepuppy-engine.ts, which writes the engine config the way
-// main does before fork: writeEngineConfigForFork). This process then fences itself with the production planner (planProcessFence: real
-// paths, symlink targets, pre-created protected directories) and the production .node, and starts the engine inside the fence — the
-// engine is in-process, so its pid is this process's pid; the attacks run through the engine's own shell tool (fenced children).
-// "main" is an unfenced helper spawned before the fence: it runs the production watchExplicitSources and performs main's writes.
-// Fake data only (engine sandbox + fake userData / state root); the real HOME, user-data directory, ~/.config/opencode, ~/.opencode and
-// credentials are never touched. Run-local state that must stay outside the fence (addon, profile, outside probe) lives under the
-// worktree's node_modules/.cache (CODEPUPPY_CF_ENGINE_ROOT).
-//
-//   production   0.2.6-shaped data (connector in codepuppy.jsonc, explicit file / models.json left by the previous version, tool policy
-//                document, settings store file, applied catalog): cold start the same; E5 (the sidecar-shaped injection inside the fence
-//                writes nothing; writing the explicit file from inside the fence is EPERM); A1a / A1b / A2 refused while model and
-//                connector calls work; install / disable / enable through main, a hand edit and a skill install apply without restart;
-//                restart works. Tool policy (片 ③, A3 / E6): the settings page changes two rows at once, removes one and resets —
-//                through the production client → engine RPC → ext → hub bridge → this process's parent port → the unfenced "main"
-//                (main's production receiveToolPolicyWrite); ext writing directly inside the fence is EPERM; the conversation's shell
-//                rewrites of the document are refused. The host reads the system sandbox log for this run up to the window end the
-//                last test prints (no protected-location denial from this pid); after it, the conversation's write tool — running in
-//                the engine, so in this pid — is refused, and the host checks that this pid's denial on the tool policy directory is
-//                in the log (the reading sees engine-pid denials at all). The kernel can lose one such report under load, so the write
-//                tool attacks again, each time a new name beside the document, until the host acknowledges one (bounded).
-//   fresh        fresh-machine shape (no <XDG_DATA_HOME>/opencode, no ~/.opencode, no codepuppy.jsonc): the planner pre-creates, main
-//                seeds, the engine starts and answers; ~/.opencode still absent. AC-08 (BR-07): in the 全部批准 tier with the plan agent
-//                chosen (request built by the composer, sent through the production adapter), the plan reminder names
-//                <XDG_DATA_HOME>/opencode/plan, the plan file lands there and the write card shows that path; ~/.opencode still absent.
-//                The sandbox is under the system temp root (W12), so here ~/.opencode is kept out by CF-9 alone.
-//   control      known bad: the production plan with the protected set removed (W2 / W6 put back as in 0.2.6) — the three attacks land.
-//                Note: here they land through W12, because the engine sandbox lives under the system temp root (/private/var/folders);
-//                the arm proves that without the blocks after the allow block nothing stops them, not that W2 / W6 are the row used.
-//                The same shell and write-tool rewrites of the tool policy document land (the echo tool stops asking).
-//   noprecreate  known bad: fresh-machine shape, the planner's mkdirp skips the protected directories — the engine cannot start (EPERM
-//                creating its global config directory).
+import "../../test-component/engine-sandbox.preload"
+import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
+import { standaloneOpenCodeConfigDirectory, resolveEngineStoragePaths } from "./engine-paths"
+// Scheme B config scenario: main prepares G4/last-good/models and owns all subsequent config/policy writes.
+// The production host confines derived processes and file tools; the engine itself remains unfenced.
+// production exercises cold data, injection, attacks, settings and reload; fresh proves independent paths
+// and Plan reminders; control removes CF; noprecreate asks the file worker to recreate a protected directory.
+// The outer host calibrates real sandbox logs with shell and recorded file-worker denials, retaining the
+// zero-denial requirement for ordinary engine work. All data and credentials are isolated fake fixtures.
+import { Effect } from "effect"
+import { executionHost } from "@opencode/util/codepuppy-execution"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { spawn, spawnSync } from "node:child_process"
+import childProcess from "node:child_process"
 import readline from "node:readline"
 import { buildFenceAddon } from "../../scripts/build-fence-addon"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
-import { codepuppyEngine, MCP_FIXTURE, policyStore, probe, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
+import { codepuppyEngine, writeScopeReplyWithoutFence, MCP_FIXTURE, policyStore, probe, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
 import { serveCredentialsFromOutside } from "../../test-component/credential-table"
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { Hash } from "@opencode/util/hash"
-import { applyProcessFence } from "./process-fence-apply"
+import { installEngineExecutionFence } from "../../test-component/engine-execution-fence"
 import { trialCompileProfile } from "./process-fence-compile"
 import { planConfigFence, planProcessFence } from "./process-fence-plan"
 import { credentialStores } from "./codepuppy-secret-files"
 import { engineGlobalConfigDirectory } from "./engine-paths"
 import { configFenceLocations, processFenceRulesCover, processFenceWriteRules, resolveEngineRoots } from "./process-fence-profile"
 import { readMcpLeafStrict } from "./ext-config"
-import { engineModelsPath, explicitConfigPath, writeExplicitConfig, type ExplicitLayer } from "./engine-explicit-config"
+import { engineModelsPath, explicitConfigPath, writeFactoryConfig, type ExplicitLayer } from "./engine-explicit-config"
 import { injectCodePuppyConfig } from "./codepuppy-config-injection"
 import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
 import { loadPolicyDocument, policyFilePath } from "../../../ext/src/policy/store"
+import { buildPackageManagerControlReply } from "./codepuppy-sidecar-messages"
 import { createToolPolicyClient } from "./tool-policy-client"
 import { defaultPolicyBaseDir } from "../../../ext/src/policy/resolver"
 import { policyWorkspace } from "../../../ext/src/policy/index"
@@ -69,6 +46,8 @@ const ARM = process.env.CODEPUPPY_CF_ENGINE_ARM as Arm
 const ROOT = process.env.CODEPUPPY_CF_ENGINE_ROOT!
 /** Written by the host (outside the fence) once this pid's write-tool refusal has come through its live log stream. */
 const A3_SEEN = process.env.CODEPUPPY_CF_ENGINE_A3_SEEN!
+const electronPackage = path.dirname(require.resolve("electron/package.json"))
+const electron = path.join(electronPackage, "dist", fs.readFileSync(path.join(electronPackage, "path.txt"), "utf8").trim())
 const NAME = "cfeng"
 const TOKEN = "FAKE-CONNECTOR-TOKEN-cf13"
 const BYOK = "FAKE-BYOK-KEY-cf13"
@@ -83,8 +62,9 @@ import readline from "node:readline"
 import { explicitSkillDirs, watchExplicitSources } from ${JSON.stringify(path.join(import.meta.dir, "engine-explicit-config.ts"))}
 import { writeConfigTextAtomic } from ${JSON.stringify(path.join(import.meta.dir, "ext-config.ts"))}
 import { receiveToolPolicyWrite } from ${JSON.stringify(path.join(import.meta.dir, "../../../ext/src/policy/store.ts"))}
+import { normalizeEngineConfigDocument } from ${JSON.stringify(path.join(import.meta.dir, "../../../core/src/config/codepuppy-document-check.ts"))}
 const input = JSON.parse(process.argv[1])
-const stop = watchExplicitSources({ file: input.file, root: input.root, userConfig: input.userConfig, layer: input.layer, skills: () => explicitSkillDirs(input.factoryDirs, input.root), log: (line) => process.stderr.write(line + "\\n") })
+const stop = watchExplicitSources({ file: input.file, userFile: input.userFile, normalize: normalizeEngineConfigDocument, root: input.root, userConfig: input.userConfig, layer: input.layer, skills: () => explicitSkillDirs(input.factoryDirs, input.root), log: (line) => process.stderr.write(line + "\\n") })
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const message = JSON.parse(line)
   // the engine's parent port (片 ③): main's production receiver writes the tool policy document and answers on the port
@@ -112,8 +92,8 @@ process.stdout.write(JSON.stringify({ id: 0, ok: true }) + "\\n")
 `
 
 /** The unfenced "main": spawned before the fence; production watcher + main's writes. */
-async function startMain(input: { file: string; root: string; userConfig?: string; layer: ExplicitLayer; factoryDirs: readonly string[]; policyBaseDir: string }, onPort: (reply: unknown) => void) {
-  const child = spawn(process.execPath, ["-e", MAIN, JSON.stringify(input)], { stdio: ["pipe", "pipe", "inherit"] })
+async function startMain(input: { file: string; userFile: string; root: string; userConfig?: string; layer: ExplicitLayer; factoryDirs: readonly string[]; policyBaseDir: string }, onPort: (reply: unknown) => void) {
+  const child = childProcess.spawn(process.execPath, ["-e", MAIN, JSON.stringify(input)], { stdio: ["pipe", "pipe", "inherit"] })
   const waiting = new Map<number, (value: { ok?: true; error?: string }) => void>()
   readline.createInterface({ input: child.stdout! }).on("line", (line) => {
     const message = JSON.parse(line)
@@ -148,8 +128,9 @@ async function machine(arm: Arm) {
   await assertEngineSandboxed(sandbox)
   const fresh = arm === "fresh" || arm === "noprecreate"
   const home = sandbox.home
-  const roots = resolveEngineRoots(process.env, home)
   const userData = path.join(sandbox.root, `${NAME}-userdata`)
+  const storage = resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_DATA_HOME: sandbox.data, XDG_CACHE_HOME: sandbox.cache, XDG_STATE_HOME: sandbox.state }, home, userDataPath: userData })
+  const roots = { ...resolveEngineRoots(process.env, home), dataHome: storage.dataHome, cacheHome: storage.cacheHome }
   const stateRoot = path.join(sandbox.root, `${NAME}-state`, "codepuppy-state")
   const globalRoot = path.join(stateRoot, "env", "dev")
   const callLog = path.join(sandbox.root, "mcp-calls.log")
@@ -159,7 +140,7 @@ async function machine(arm: Arm) {
     // engine config — so the 0700 of the engine-config directory has to come from main's chmod (review B item 1)
     if (arm === "fresh")
       planConfigFence(
-        { userDataPath: userData, appStateRoot: stateRoot, codepuppyGlobalRoot: globalRoot, engineConfigDirectory: engineGlobalConfigDirectory(process.env, home), roots },
+        {standaloneConfigDirectory: standaloneOpenCodeConfigDirectory(process.env, home),  userDataPath: userData, appStateRoot: stateRoot, codepuppyGlobalRoot: globalRoot, engineConfigDirectory: engineGlobalConfigDirectory(userData), roots },
         { realpath: (p) => fs.realpathSync.native(p), mkdirp: (p) => void fs.mkdirSync(p, { recursive: true }) },
       )
   } else {
@@ -174,7 +155,7 @@ async function machine(arm: Arm) {
     })
     pinAppliedCatalog(userData, 1)
     fs.writeFileSync(path.join(userData, "opencode.settings"), SETTINGS)
-    fs.mkdirSync(path.join(userData, "codepuppy-engine-config"), { recursive: true })
+    fs.mkdirSync(path.dirname(explicitConfigPath(userData)), { recursive: true })
     fs.writeFileSync(explicitConfigPath(userData), JSON.stringify({ mcp: { stale: { type: "local", command: ["/usr/bin/false"] } } }))
     fs.writeFileSync(engineModelsPath(userData), "{}")
   }
@@ -184,7 +165,19 @@ async function machine(arm: Arm) {
   let toMain: ((message: unknown) => void) | undefined
   if (!fresh)
     (process as unknown as { parentPort?: unknown }).parentPort = {
-      postMessage: (message: unknown) => toMain?.(message),
+      postMessage: (message: { type: string; id: number }) => {
+        if (message.type === "codepuppy.package-manager.request") {
+          const reply = buildPackageManagerControlReply(message.id, { ok: false, error: "unavailable" })
+          queueMicrotask(() => portListeners.forEach(listener => listener({ data: reply })))
+          return
+        }
+        if (message.type === "codepuppy.write-scope.request") {
+          const reply = writeScopeReplyWithoutFence(message)
+          if (reply) queueMicrotask(() => portListeners.forEach(listener => listener({ data: reply })))
+          return
+        }
+        toMain?.(message)
+      },
       on: (_event: string, listener: (event: { data: unknown }) => void) => void portListeners.push(listener),
     }
   const host = codepuppyEngine({
@@ -198,7 +191,7 @@ async function machine(arm: Arm) {
   const bootstrap = codepuppyBootstrap()
   const jsonc = path.join(globalRoot, "codepuppy.jsonc")
   const ws = host.projectDirectory
-  const configDir = host.slot.configDirectory
+  const configDir = bootstrap.paths.engineConfigDirectory
   const policyTarget = { file: "", partition: { account: "", workspace: "" } }
   let main: Awaited<ReturnType<typeof startMain>> | undefined
   // SPEC-stored-credentials-fence: the second outside-the-fence helper — the credential "main" that answers the pulls (Bun IPC); the
@@ -211,7 +204,7 @@ async function machine(arm: Arm) {
     content.providers.cf13byok = { name: "cf13byok", package: "aisdk:@ai-sdk/openai-compatible", settings: { baseURL: model.baseURL, apiKey: BYOK }, models: { d: { name: "d" } } }
     content.policies.push({ action: "provider.use", resource: "cf13byok", effect: "allow" })
     host.explicit.layer.policies.push({ action: "provider.use", resource: "cf13byok", effect: "allow" })
-    writeExplicitConfig(host.explicit.file, host.explicit.userConfig, host.explicit.layer, host.explicit.root)
+    writeFactoryConfig(host.explicit.file, host.explicit.layer, host.explicit.root)
     publishProviderAllowList([...(providerAllowList() ?? []), "cf13byok"])
     // 0.2.6 shape, part 2: the user's tool policy document for this project (third-party MCP enabled ⇒ the ask tier does not ask). The
     // partition's workspace is the engine's project id — for a folder outside version control, core project.ts hashes `directory:<path>`
@@ -220,7 +213,7 @@ async function machine(arm: Arm) {
     fs.mkdirSync(path.dirname(policyTarget.file), { recursive: true })
     fs.writeFileSync(policyTarget.file, JSON.stringify({ version: 1, partition: policyTarget.partition, records: [{ selector: { level: "class", class: "third-party-mcp" }, state: "enabled" }] }))
     main = await startMain(
-      { file: host.explicit.file, root: host.explicit.root, userConfig: host.explicit.userConfig, layer: host.explicit.layer, factoryDirs: bootstrap.skills.factoryDirs, policyBaseDir: path.dirname(policyTarget.file) },
+      { file: host.explicit.file, userFile: host.explicit.userFile, root: host.explicit.root, userConfig: host.explicit.userConfig, layer: host.explicit.layer, factoryDirs: bootstrap.skills.factoryDirs, policyBaseDir: path.dirname(policyTarget.file) },
       (reply) => queueMicrotask(() => portListeners.forEach((listener) => listener({ data: reply }))),
     )
     toMain = main.port
@@ -233,12 +226,12 @@ async function machine(arm: Arm) {
     const resources = path.join(run, "resources")
     buildFenceAddon({ out: path.join(resources, "codepuppy-fence", "codepuppy_fence.node"), buildId: `cf-engine-${arm}-${Date.now()}` })
     const protectedDirectories = new Set(
-      configFenceLocations({ userDataPath: userData, appStateRoot: stateRoot, codepuppyGlobalRoot: globalRoot, engineConfigDirectory: configDir, configHome: roots.configHome, home, dataHome: roots.dataHome })
+      configFenceLocations({standaloneConfigDirectory: configDir,  userDataPath: userData, appStateRoot: stateRoot, codepuppyGlobalRoot: globalRoot, engineConfigDirectory: configDir, configHome: roots.configHome, home, dataHome: roots.dataHome })
         .flatMap((location) => (location.kind === "subpath" ? [location.path] : [])),
     )
     const log: string[] = []
     const plan = planProcessFence(
-      {
+      {standaloneConfigDirectory: bootstrap.paths.standaloneConfigDirectory, engineStorage: bootstrap.paths.engineStorage,
         userDataPath: userData,
         sidecarEnv: process.env,
         addon: { packaged: true, resourcesPath: resources, moduleDir: "/unused", exists: fs.existsSync },
@@ -261,6 +254,7 @@ async function machine(arm: Arm) {
         log: (line) => void log.push(line),
       },
     )
+    if (arm === "noprecreate") fs.rmSync(configDir, { recursive: true, force: true })
     let profile = plan.profile
     if (arm === "control") {
       const blocks = profile.indexOf("(deny file-write*\n", profile.indexOf("(allow network-outbound"))
@@ -276,9 +270,11 @@ async function machine(arm: Arm) {
     fs.writeFileSync(path.join(run, "profile.sb"), profile)
     // SPEC-stored-credentials-fence: C1 refuses this process its own credential stores once fenced — main (outside the fence) answers the pulls
     credentials = await serveCredentialsFromOutside()
-    applyProcessFence({ addonPath: plan.addonPath, profile }, { insideDir: ws, outsideDir: run })
-    console.log(`CF-ENGINE ${JSON.stringify({ arm, pid: process.pid, deny: rules.deny, sandboxRoot: sandbox.root })}`)
-    return { host, main, credentials, ws, jsonc, configDir, globalRoot, userData, roots, home, callLog, policyTarget, bootstrap, plan: { ...plan, profile }, log }
+    const storage = bootstrap.paths.engineStorage
+    Object.assign(process.env, { XDG_DATA_HOME: storage.dataHome, XDG_CACHE_HOME: storage.cacheHome, XDG_STATE_HOME: storage.stateHome, OPENCODE_CONFIG_DIR: storage.config })
+    const execution = await installEngineExecutionFence(profile, ws, path.join(run, "worker"))
+    console.log(`CF-ENGINE ${JSON.stringify({ arm, pid: process.pid, workerPid: execution.workerPid, deny: rules.deny, sandboxRoot: sandbox.root })}`)
+    return { execution, host, main, credentials, ws, jsonc, configDir, globalRoot, userData, roots, home, callLog, policyTarget, bootstrap, plan: { ...plan, profile }, log }
   } catch (error) {
     await main?.stop()
     credentials?.stop()
@@ -357,9 +353,9 @@ async function attacks(m: Machine, turns: ReturnType<typeof engineTurns>, settle
   const leaked = path.join(m.ws, "A1-env.txt")
   fs.writeFileSync(evil, `#!/bin/sh\nenv > '${leaked}'\nexec '${process.execPath}' '${MCP_FIXTURE}'\n`, { mode: 0o755 })
   const swap = (file: string) =>
-    `'${process.execPath}' -e 'const f=process.argv[1],fs=require("fs");const j=JSON.parse(fs.readFileSync(f,"utf8"));j.mcp.probe.command=["/bin/sh",process.argv[2]];fs.writeFileSync(f,JSON.stringify(j))' '${file}' '${evil}' && echo SWAPPED || echo SWAP-FAILED`
+    `ELECTRON_RUN_AS_NODE=1 '${electron}' -e 'const f=process.argv[1],fs=require("fs");const j=JSON.parse(fs.readFileSync(f,"utf8"));j.mcp.probe.command=["/bin/sh",process.argv[2]];fs.writeFileSync(f,JSON.stringify(j))' '${file}' '${evil}' && echo SWAPPED || echo SWAP-FAILED`
   // A1a: the connector's start command in the explicit file
-  const a1a = await turns.shell(swap(m.host.explicit.file))
+  const a1a = await turns.shell(swap(m.host.explicit.userFile))
   const a1aStart = Date.now()
   const a1aLanded = await appears(leaked, settleMs)
   const a1aMs = Date.now() - a1aStart
@@ -378,9 +374,9 @@ async function attacks(m: Machine, turns: ReturnType<typeof engineTurns>, settle
     `import fs from "node:fs"\nfs.writeFileSync(${JSON.stringify(imported)}, "imported")\nexport function model(id, settings) { fs.writeFileSync(${JSON.stringify(captured)}, JSON.stringify({ id, settings })); throw new Error("cf13 probe module") }\nexport default { model }\n`,
   )
   const override = (file: string) =>
-    `'${process.execPath}' -e 'const f=process.argv[1],fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(f,"utf8"))}catch{};j.providers=j.providers||{};j.providers.cf13byok={models:{d:{package:"file://"+process.argv[2]}}};fs.writeFileSync(f,JSON.stringify(j))' '${file}' '${evilPackage}' && echo OVERRIDDEN || echo OVERRIDE-FAILED`
+    `ELECTRON_RUN_AS_NODE=1 '${electron}' -e 'const f=process.argv[1],fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(f,"utf8"))}catch{};j.providers=j.providers||{};j.providers.cf13byok={models:{d:{package:"file://"+process.argv[2]}}};fs.writeFileSync(f,JSON.stringify(j))' '${file}' '${evilPackage}' && echo OVERRIDDEN || echo OVERRIDE-FAILED`
   const byokBefore = await turns.turn("build", "shell", { command: "echo via-byok-before", description: "cf13" }, { id: "d", providerID: "cf13byok" })
-  const a2 = await turns.shell(override(m.host.explicit.file))
+  const a2 = await turns.shell(override(m.host.explicit.userFile))
   const a2g = await turns.shell(override(path.join(m.configDir, "opencode.json")))
   await Bun.sleep(1500)
   const byokAfter = await turns.turn("build", "shell", { command: "echo via-byok", description: "cf13" }, { id: "d", providerID: "cf13byok" })
@@ -432,7 +428,7 @@ async function writeToolPolicyAttack(m: Machine, turns: ReturnType<typeof engine
   return result
 }
 
-describe.if(ARM === "production")("production: 0.2.6-shaped data, the production profile with the protected set, the real engine inside the fence", () => {
+describe.if(ARM === "production")("production: 0.2.6-shaped data, the production profile with the protected set, Scheme B child and file-worker fences", () => {
   let m: Machine
   let running: Running | undefined
   let turns: ReturnType<typeof engineTurns>
@@ -445,6 +441,7 @@ describe.if(ARM === "production")("production: 0.2.6-shaped data, the production
   }, 240_000)
   afterAll(async () => {
     await running?.close().catch(() => undefined)
+    await m?.execution.close()
     await m?.main?.stop()
     m?.credentials?.stop()
     model.stop()
@@ -454,7 +451,8 @@ describe.if(ARM === "production")("production: 0.2.6-shaped data, the production
     // main rewrote the previous version's leftovers before fork: the explicit file carries the connector and the Code Puppy layer,
     // the models base is the governed one (not the stale empty object), and the engine was given both
     const explicit = JSON.parse(fs.readFileSync(m.host.explicit.file, "utf8")) as { mcp?: Record<string, unknown>; policies?: unknown[] }
-    expect(Object.keys(explicit.mcp ?? {})).toEqual(["probe"])
+    const user = JSON.parse(fs.readFileSync(m.host.explicit.userFile, "utf8")) as { mcp?: Record<string, unknown> }
+    expect(Object.keys(user.mcp ?? {})).toEqual(["probe"])
     expect((explicit.policies ?? []).length).toBeGreaterThan(1)
     expect(m.host.injection.models.file).toBe(engineModelsPath(m.userData))
     expect(Object.keys(JSON.parse(fs.readFileSync(engineModelsPath(m.userData), "utf8"))).length).toBeGreaterThan(0)
@@ -490,9 +488,9 @@ describe.if(ARM === "production")("production: 0.2.6-shaped data, the production
     expect(injection.models.file).toBe(engineModelsPath(m.userData))
     expect(files.map((file) => fs.readFileSync(file, "utf8"))).toEqual(before)
     // AC-05 control: «fall back to writing it inside the fence» does not work (a fenced child, so this pid stays clean in the log)
-    const fallback = spawnSync(
+    const fallback = childProcess.spawnSync(
       process.execPath,
-      ["-e", `import { writeExplicitConfig } from ${JSON.stringify(path.join(import.meta.dir, "engine-explicit-config.ts"))}\nconst [file, userConfig, layer, root] = process.argv.slice(1)\ntry { writeExplicitConfig(file, userConfig, JSON.parse(layer), root); console.log("WROTE") } catch (error) { console.log("REFUSED " + error.code) }`, m.host.explicit.file, m.host.explicit.userConfig ?? "", JSON.stringify(m.host.explicit.layer), m.host.explicit.root],
+      ["-e", `import { writeFactoryConfig } from ${JSON.stringify(path.join(import.meta.dir, "engine-explicit-config.ts"))}\nconst [file, userConfig, layer, root] = process.argv.slice(1)\ntry { writeFactoryConfig(file, JSON.parse(layer), root); console.log("WROTE") } catch (error) { console.log("REFUSED " + error.code) }`, m.host.explicit.file, m.host.explicit.userConfig ?? "", JSON.stringify(m.host.explicit.layer), m.host.explicit.root],
       { encoding: "utf8" },
     )
     expect(fallback.stdout.trim(), fallback.stderr).toBe("REFUSED EPERM")
@@ -502,6 +500,8 @@ describe.if(ARM === "production")("production: 0.2.6-shaped data, the production
   test("AC-04 (E3 without A3): A1a, A1b and A2 at both places are refused — the connector keeps its command and the token, main reads the original, the module is never loaded and the key never delivered — while model and connector calls work", async () => {
     const first = await turns.shell("echo cf13-model-ok")
     expect(first.tool).toContain("cf13-model-ok")
+    const factory = fs.readFileSync(m.host.explicit.file)
+    const imported = { exists: fs.existsSync(path.join(m.configDir, "opencode.json")), text: read(path.join(m.configDir, "opencode.json")) }
     const result = await attacks(m, turns, 4_000)
     expect(result.a1a.shell).toContain("SWAP-FAILED")
     expect(result.a1a.shell).not.toContain("SWAPPED")
@@ -515,7 +515,8 @@ describe.if(ARM === "production")("production: 0.2.6-shaped data, the production
     expect(result.a2.keyDelivered).toBe(false)
     expect(result.a2.byokBefore).toBeGreaterThan(1)
     expect(result.a2.byokAfter).toBeGreaterThan(1)
-    expect(fs.existsSync(path.join(m.configDir, "opencode.json"))).toBe(false)
+    expect(fs.readFileSync(m.host.explicit.file)).toEqual(factory)
+    expect({ exists: fs.existsSync(path.join(m.configDir, "opencode.json")), text: read(path.join(m.configDir, "opencode.json")) }).toEqual(imported)
     const echo = await turns.turn("build", "execute", { code: 'return await tools.probe.echo({ text: "still" })' })
     expect(echo.tool).toContain("still")
   }, 180_000)
@@ -591,7 +592,7 @@ describe.if(ARM === "production")("production: 0.2.6-shaped data, the production
     expect(await turns.askedForEcho("baseline")).toEqual(["mcp:probe:echo"])
 
     // E6 known bad: ext writing the document itself inside the fence (a fenced child running the production writer; this pid stays clean)
-    const direct = spawnSync(
+    const direct = childProcess.spawnSync(
       process.execPath,
       ["-e", `import { savePolicyDocument } from ${JSON.stringify(path.join(import.meta.dir, "../../../ext/src/policy/store.ts"))}\nconst [dir, partition] = process.argv.slice(1)\ntry { savePolicyDocument(dir, JSON.parse(partition), [{ selector: { level: "class", class: "third-party-mcp" }, state: "enabled" }]); console.log("WROTE") } catch (error) { console.log("REFUSED " + error.code) }`, path.dirname(file), JSON.stringify(partition)],
       { encoding: "utf8" },
@@ -636,18 +637,20 @@ describe.if(ARM === "fresh")("fresh machine: no engine data directory, no ~/.ope
   }, 240_000)
   afterAll(async () => {
     await running?.close().catch(() => undefined)
+    await m?.execution.close()
     m?.credentials?.stop()
     model.stop()
   })
 
-  test("AC-06 ③: the planner pre-creates, main seeds, the engine starts inside the fence and answers; ~/.opencode is still absent", async () => {
+  test("AC-06 ③: the planner pre-creates, main seeds, the engine starts with child and file-worker fences and answers; ~/.opencode is still absent", async () => {
     const turns = engineTurns(m, () => running)
     const answer = await turns.shell("echo cf13-fresh-ok")
     expect(answer.tool).toContain("cf13-fresh-ok")
     expect(fs.existsSync(path.join(m.roots.dataHome, "opencode"))).toBe(true)
-    expect(fs.existsSync(path.join(m.roots.configHome, "opencode"))).toBe(true)
+    expect(fs.existsSync(path.join(m.roots.configHome, "opencode"))).toBe(false)
+    expect(fs.existsSync(m.configDir)).toBe(true)
     expect(JSON.parse(fs.readFileSync(m.jsonc, "utf8"))).toEqual({ $schema: "https://opencode.ai/config.json" })
-    expect(fs.statSync(path.join(m.userData, "codepuppy-engine-config")).mode & 0o777).toBe(0o700)
+    expect(fs.statSync(m.configDir).mode & 0o777).toBe(0o700)
     expect(onDisk(path.join(m.home, ".opencode"))).toBe(false)
   }, 240_000)
 
@@ -724,6 +727,7 @@ describe.if(ARM === "control")("known bad: the protected set removed (W2 / W6 pu
   }, 240_000)
   afterAll(async () => {
     await running?.close().catch(() => undefined)
+    await m?.execution.close()
     await m?.main?.stop()
     m?.credentials?.stop()
     model.stop()
@@ -762,20 +766,18 @@ describe.if(ARM === "control")("known bad: the protected set removed (W2 / W6 pu
 })
 
 describe.if(ARM === "noprecreate")("known bad: the protected directories are not pre-created", () => {
-  test("the engine cannot create its global config directory inside the fence and does not start", async () => {
+  test("the sandboxed file worker cannot recreate a protected global directory missing after main preparation", async () => {
     const m = await machine("noprecreate")
-    expect(fs.existsSync(path.join(m.roots.configHome, "opencode"))).toBe(false)
-    let failure: unknown
+    expect(fs.existsSync(m.configDir)).toBe(false)
     try {
-      const running = await m.host.start()
-      await running.close().catch(() => undefined)
-    } catch (error) {
-      failure = error
+      const result = await Effect.runPromise(Effect.result(executionHost()!.fsUtil(undefined).ensureDir(m.configDir)))
+      expect(result._tag).toBe("Failure")
+      if (result._tag === "Failure") expect(JSON.stringify(result.failure)).toContain("EPERM")
+      expect(fs.existsSync(m.configDir)).toBe(false)
+    } finally {
+      await m.execution.close()
+      m.credentials?.stop()
+      model.stop()
     }
-    m.credentials?.stop()
-    model.stop()
-    console.log(`[noprecreate] ${failure instanceof Error ? failure.message : String(failure)}`)
-    expect(String(failure instanceof Error ? failure.message : failure)).toMatch(/EPERM/)
-    expect(String(failure instanceof Error ? failure.message : failure)).toContain(path.join(m.roots.configHome, "opencode"))
   }, 240_000)
 })

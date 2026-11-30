@@ -27,6 +27,21 @@ const ledgerPath = resolve(repoRoot, "scripts", "process-fence-write-sites.tsv")
 
 /** 登记为 `main-only` 的写盘点,逐条钉住(文件 · fs API · 归一化的第一个实参)。 */
 const MAIN_ONLY_SITES = [
+  ["engine-explicit-config.ts","rmSync","legacyExplicit"],
+  ["engine-global-config.ts","renameSync","previous"],
+  ["engine-global-config.ts","rmSync","staging"],
+  ["engine-global-config.ts","mkdirSync","staging"],
+  ["engine-global-config.ts","mkdirSync","join(staging, name)"],
+  ["engine-global-config.ts","mkdirSync","dirname(target)"],
+  ["engine-global-config.ts","rmSync","previous"],
+  ["engine-global-config.ts","renameSync","target"],
+  ["engine-global-config.ts","renameSync","staging"],
+  ["sovereignty-migration.ts","mkdirSync","dirname(file)"],
+  ["sovereignty-migration.ts","mkdirSync","join(staging, name)"],
+  ["sovereignty-migration.ts","openSync","actual"],
+  ["sovereignty-migration.ts","mkdirSync","target"],
+  ["sovereignty-migration.ts","linkSync","temporary"],
+  ["sovereignty-migration.ts","unlinkSync","temporary"],
   ["codepuppy-environment.ts", "mkdirSync", "directory"],
   ["codepuppy-environment.ts", "rmdirSync", "directory"],
   ["codepuppy-secret-files.ts", "openSync", "file"],
@@ -112,8 +127,8 @@ describe("I2:main-only 写者在 sidecar 闭包里没有调用方", () => {
     expect(importers).toContain("packages/ui-mac/src/main/codepuppy-models.ts")
   })
 
-  test("闭包里除 engine-explicit-config.ts 自己,没有文件拿到 writeExplicitConfig / watchExplicitSources / syncExplicitConfig / writeEngineConfigFiles / writeEngineConfigForFork / materializeGovernedModelsBase(也不整块 import 那个模块)", () => {
-    const writers = new Set(["writeExplicitConfig", "watchExplicitSources", "syncExplicitConfig", "writeEngineConfigFiles", "writeEngineConfigForFork", "materializeGovernedModelsBase", "*", "default"])
+  test("闭包里除 engine-explicit-config.ts 自己,没有文件拿到 writeFactoryConfig / writeUserEngineConfig / watchExplicitSources / syncExplicitConfig / writeEngineConfigFiles / writeEngineConfigForFork / materializeGovernedModelsBase(也不整块 import 那个模块)", () => {
+    const writers = new Set(["writeFactoryConfig", "writeUserEngineConfig", "watchExplicitSources", "syncExplicitConfig", "writeEngineConfigFiles", "writeEngineConfigForFork", "materializeGovernedModelsBase", "*", "default"])
     const importers: string[] = []
     const offenders: string[] = []
     for (const rel of closure) {

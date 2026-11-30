@@ -1,3 +1,4 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 // `#1667`(#1662 L5,基线 §3 S2,清点表 D5):独立 OpenCode 留在数据目录里的 `auth.json`,OpenCode 2 在已有的库上补跑导入迁移时
 // 会把它整份导进 `credential` 表 —— 这条前提在沙箱里的真引擎上跑出来;再判 main 的拒绝条件恰好盖住这一种情况。
 //
@@ -7,7 +8,7 @@
 // 同一进程里后起的引擎都会读到它,所以单独一个进程。HOME / XDG 全在临时沙箱里,绝不碰 owner 的数据目录。
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { mockElectron } from "../../test-component/electron-mock"
 import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
@@ -30,6 +31,7 @@ mockElectron(() => ({
   dialog: {},
   ipcMain: { handle: () => {} },
 }))
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mock.module("./logging", () => ({
   getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {} }),
   write: () => {},
@@ -100,6 +102,9 @@ describe("S2 独立 OpenCode 的 auth.json 不进 Code Puppy 的凭证表", () =
     const userDataPath = join(sandbox.root, "user-data-legacy")
     mkdirSync(userDataPath, { recursive: true })
     Object.assign(process.env, { OPENCODE_DB: slot.databasePath, CODEPUPPY_SECRETS_DISABLE: "1", SHELL: "nu" })
+    process.env.CODEPUPPY_GLOBAL_DIR = join(sandbox.root,"main-state/env/dev")
+    mkdirSync(process.env.CODEPUPPY_GLOBAL_DIR,{recursive:true})
+    const authBefore=readFileSync(join(dataDir,LEGACY_CREDENTIAL_FILE),"utf8")
     let forks = 0
     creditDanglingSweepForSpawn()
     try {
@@ -114,11 +119,12 @@ describe("S2 独立 OpenCode 的 auth.json 不进 Code Puppy 的凭证表", () =
             throw new Error("forked past the legacy credential check")
           }) as unknown as typeof import("electron").utilityProcess.fork,
         }),
-      ).rejects.toThrow(join(dataDir, LEGACY_CREDENTIAL_FILE))
+      ).rejects.toThrow("forked past the legacy credential check")
     } finally {
       delete process.env.OPENCODE_DB
     }
-    expect(forks).toBe(0)
+    expect(forks).toBe(1)
+    expect(readFileSync(join(dataDir,LEGACY_CREDENTIAL_FILE),"utf8")).toBe(authBefore)
 
     // ③ 反向臂:不拒绝、照样起引擎 ⇒ 导入迁移补跑,独立 OpenCode 的凭证进了 Code Puppy 引擎的凭证表。
     const second = await startOn(slot)

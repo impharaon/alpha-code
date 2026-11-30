@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { expect, test } from "bun:test"
 import { parse } from "jsonc-parser"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
@@ -19,6 +20,7 @@ async function withPackage(multiple: boolean, run: (h: Awaited<ReturnType<typeof
   const directory = mkdtempSync(join(tmpdir(), "plugin-accounts-"))
   const previous = process.env.CODEPUPPY_GLOBAL_DIR
   process.env.CODEPUPPY_GLOBAL_DIR = join(directory, "env", "dev")
+  configureMainEngineStorage(directory, join(directory,"state/engine/engine-global"))
   try { await run(await installPackage(directory, multiple, projectOnly)) } finally {
     if (previous === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
     else process.env.CODEPUPPY_GLOBAL_DIR = previous

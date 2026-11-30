@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { pluginDataDirectory } from "../shared/installed-plugin-settings"
 import corpus from "../shared/host-extension-package-contract/testvectors/decoder-corpus.v1.json"
 import { captureWholeFixture } from "../../test-fixtures/plugin-helper/fixture"
@@ -39,6 +40,7 @@ function desktopDeps() {
   root = join(tmp, "codepuppy-state", "env", "dev")
   mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root
+  configureMainEngineStorage(tmp, join(tmp,"state/engine/engine-global"))
   const sample = hubPackageFixture()
   return {
     loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog: sample.catalog, snapshotDigest }),
@@ -333,6 +335,7 @@ beforeEach(() => {
   userData = join(tmp, "user-data")
   mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root
+  configureMainEngineStorage(tmp, join(tmp,"state/engine/engine-global"))
 })
 
 afterEach(() => {

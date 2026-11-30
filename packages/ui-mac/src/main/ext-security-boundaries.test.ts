@@ -1,3 +1,5 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
+import { checkEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
 // REQ-103 AC4(#195,slice 2a)—— 扩展硬边界钉测:逐条取证 + 把**现状结构性保证**钉进测试,
 // 防未来无声回归。取证档:docs/audits/2026-07-13-s50-req103-slice2a-governance-ipc-ac3-ac4.md。
 //
@@ -81,6 +83,7 @@ describe("AC4② 扩展不可读/不可触其它命名空间设置(ext-config �
       alpha: process.env.CODEPUPPY_GLOBAL_DIR,
     }
     process.env.OPENCODE_CONFIG_DIR = path.join(tmp, "xdg")
+    configureMainEngineStorage(path.join(tmp, "xdg"), path.join(tmp, "xdg"))
     process.env.CODEPUPPY_OPENCODE_HOME = path.join(tmp, "home")
     process.env.CODEPUPPY_GLOBAL_DIR = path.join(tmp, "alpha")
     try {
@@ -110,7 +113,7 @@ describe("AC4② 扩展不可读/不可触其它命名空间设置(ext-config �
       }
 
       // renderer/扩展可达的唯一「读设置」面 configHealth:只回健康摘要,绝不携带配置内容/邻居值。
-      const health = configHealth()
+      const health = configHealth(checkEngineConfigDocument)
       expect(JSON.stringify(health)).not.toContain("s3cr3t-neighbor")
       expect(Object.keys(health).every((k) => ["broken", "reason", "path"].includes(k))).toBe(true)
     } finally {

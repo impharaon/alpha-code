@@ -1,3 +1,4 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument, configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import sample from "../engine-adapter/fixtures/permission-asked.json"
 import { toV1PermissionRequest } from "../engine-adapter/opencode2/v1-shapes"
 import { permissionV1Fingerprint } from "../../../codepuppy-app/src/context/permission-v1-adapter"
@@ -12,6 +13,7 @@ import { mockElectron } from "../../test-component/electron-mock"
 import type { FenceRevisionCommand } from "../shared/execution-wire"
 import type { WorkspaceWriteProbeCommand } from "./workspace-write-probe"
 
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 const handlers = new Map<string, (...args: unknown[]) => unknown>()
 const events = new EventEmitter()
 const logs: string[] = []
@@ -91,13 +93,14 @@ async function revisionSent(count = 1) {
 
 beforeEach(async () => {
   run = mkdtempSync(join(root, "main-writable-"))
+  configureMainEngineStorage(join(run,"user-data"),join(run,"user-data/state/engine/engine-global"))
   selected = []
   process.env.CODEPUPPY_GLOBAL_DIR = join(run, "state/env/dev")
   plans.length = logs.length = changed.length = 0
   applied.clear()
   planMode = "ok"
   probeOutcome = "denied"
-  for (const directory of ["home", "A", "A/inside", "B", "C", "state", "user-data"]) mkdirSync(join(run, directory))
+  for (const directory of ["home", "A", "A/inside", "B", "C", "state"]) mkdirSync(join(run, directory))
   mkdirSync(process.env.CODEPUPPY_GLOBAL_DIR, { recursive: true })
   tracker = bootFenceWorkspaceTruth({
     truthPath: join(run, "truth.json"), store: { tabs: undefined, recent: undefined, info: undefined },

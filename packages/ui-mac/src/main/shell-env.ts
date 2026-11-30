@@ -9,7 +9,7 @@ export type ShellProbeFenceContext = {
   env: Readonly<Record<string, string>>
   roots: EngineRoots & { stateHome: string; engineConfigDirectory: string }
   /** Root keys whose `env` value is an app default, not a user export: the probe child gets them, main's own environment never does. */
-  defaults?: readonly string[]
+  trustedRoots: Readonly<Record<string, string | undefined>>
 }
 
 const ROOT_KEYS = ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_DB"] as const
@@ -18,9 +18,9 @@ const ROOT_KEYS = ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
 export function applyTrustedShellEnvironment(target: NodeJS.ProcessEnv, source: Record<string, string>, context: ShellProbeFenceContext) {
   Object.assign(target, source)
   for (const key of ROOT_KEYS) {
-    const value = context.env[key]
+    const value = context.trustedRoots[key]
     // An app default written here would look user-exported after a relaunch.
-    if (value === undefined || context.defaults?.includes(key)) delete target[key]
+    if (value === undefined) delete target[key]
     else target[key] = value
   }
 }

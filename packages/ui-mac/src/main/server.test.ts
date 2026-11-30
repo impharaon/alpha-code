@@ -1,3 +1,7 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
+import { writeMigrationRecord } from "./sovereignty-migration"
+import { engineGlobalConfigDirectory } from "./engine-paths"
+import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
 import { afterEach, beforeEach, describe, expect, mock, test, vi } from "bun:test"
 import { EventEmitter } from "node:events"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
@@ -9,6 +13,7 @@ import { __resetCodePuppyBootstrapForTests, parseCodePuppyBootstrap, publishCode
 import { handOverCredentials } from "../../test-component/credential-table"
 
 // `#1698`:每次 fork 交给 sidecar 的 start 消息(启动文档在它的 `bootstrap` 里)。
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 const startCalls: Array<{ type: "start"; bootstrap: CodePuppyBootstrap }> = []
 
 class FakeChild extends EventEmitter {
@@ -126,6 +131,9 @@ beforeEach(() => {
   resetDanglingSweepLatchForTests()
   creditDanglingSweepForSpawn()
   userDataPath = mkdtempSync(join(tmpdir(), "server-scratch-cwd-"))
+  configureMainEngineStorage(userDataPath,engineGlobalConfigDirectory(userDataPath))
+  // Server tests model an installation whose one-time G4 import already completed; never inspect the real account HOME.
+  writeMigrationRecord(userDataPath, { v: 1, slice: "engine-config", environment: "dev", source: null, target: engineGlobalConfigDirectory(userDataPath), outcome: "empty", files: [], notes: [] })
   for (const key of managedEnv) {
     savedEnv[key] = process.env[key]
     // Keep the real toolchain available during this case; cached fork input may replace it.
@@ -355,7 +363,7 @@ describe("`#1411` / `#1443` web search 按账户态的在场性", () => {
       // main 按 fork 那一刻的 XDG 算出的引擎全局配置目录可能是宿主机的真目录;同样钉进临时盘
       __resetCodePuppyBootstrapForTests()
       publishCodePuppyBootstrap(
-        parseCodePuppyBootstrap({ ...bootstrap, paths: { ...bootstrap.paths, engineConfigDirectory: join(userDataPath, "xdg-config", "opencode") } }),
+        parseCodePuppyBootstrap({ ...bootstrap, paths: { ...bootstrap.paths, engineConfigDirectory: join(userDataPath, "state/engine/engine-global"), engineStorage: { ...bootstrap.paths.engineStorage, config: join(userDataPath, "state/engine/engine-global") } } }),
       )
       // 先证明注入真的跑成了 —— 它有一层函数级 catch,拿一份空配置当结论正是本文件要防的那类假绿。
       // `#1662` parity B1:2.x 的注入返回 `{ config: { content, file }, explicit }`(内联文档交给 start(),不再写 OPENCODE_CONFIG_CONTENT)。
@@ -505,7 +513,7 @@ describe("login-shell import vs the keyless flags (#223 Major 3)", () => {
       preferAppEnv(userDataPath, probeFence)
       await Bun.sleep(50)
       expect(process.env.R8_PROBE_MARKER).toBeUndefined()
-      expect(process.env.XDG_STATE_HOME).toBe(userDataPath)
+      expect(process.env.XDG_STATE_HOME).toBeUndefined()
     } finally {
       delete process.env.R8_PROBE_MARKER
       if (stateHome === undefined) delete process.env.XDG_STATE_HOME
@@ -531,6 +539,28 @@ describe("login-shell import vs the keyless flags (#223 Major 3)", () => {
     }
   })
 
+  test("main XDG roots stay raw through a shell probe and two engine generations without nesting", async () => {
+    const keys = ["XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] as const
+    const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]))
+    try {
+      for (const key of keys) process.env[key] = join(userDataPath, key)
+      const raw = Object.fromEntries(keys.map(key => [key, process.env[key]]))
+      const context = { profile: "(version 1)(allow default)(deny file-write*)", ...resolveShellProbeRoots({ env: { ...process.env }, home: process.env.HOME!, userDataPath }) }
+      process.env.SHELL = fakeLoginShell("xdg-two-generations.sh", { ...context.env, R8_PROBE_MARKER: "fresh" })
+      preferAppEnv(userDataPath, context)
+      expect(process.env.R8_PROBE_MARKER).toBe("fresh")
+      const first = await forkSidecarWithBootstrap()
+      const second = await forkSidecarWithBootstrap()
+      expect(Object.fromEntries(keys.map(key => [key, process.env[key]]))).toEqual(raw)
+      expect(first.bootstrap.paths.engineStorage).toEqual(second.bootstrap.paths.engineStorage)
+      expect(second.bootstrap.paths.engineStorage.dataHome).toBe(join(raw.XDG_DATA_HOME!, "codepuppy", "dev"))
+      expect(second.env.XDG_STATE_HOME).toBe(second.bootstrap.paths.engineStorage.stateHome)
+    } finally {
+      for (const key of keys) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key]
+      delete process.env.R8_PROBE_MARKER
+    }
+  })
+
   test("trusted probe roots survive cached input and the real asynchronous refresh", async () => {
     const context = { profile: "(version 1)(allow default)(deny file-write*)", ...resolveShellProbeRoots({ env: { ...process.env }, home: process.env.HOME!, userDataPath }) }
     process.env.SHELL = fakeLoginShell("root-refresh.sh", { HOME: "/wrong/fresh", XDG_CONFIG_HOME: "/wrong/fresh", XDG_DATA_HOME: "/wrong/fresh", OPENCODE_DB: "/wrong/fresh.db", R8_PROBE_MARKER: "fresh", PATH: "/usr/bin:/bin" })
@@ -545,7 +575,7 @@ describe("login-shell import vs the keyless flags (#223 Major 3)", () => {
       expect(process.env.R8_PROBE_MARKER).toBe("fresh")
       expect(process.env.HOME).toBe(context.roots.home)
       expect(process.env.XDG_CONFIG_HOME).toBe(context.roots.configHome)
-      expect(process.env.XDG_DATA_HOME).toBe(context.roots.dataHome)
+      expect(process.env.XDG_DATA_HOME).toBe(context.trustedRoots.XDG_DATA_HOME)
       expect(process.env.OPENCODE_DB).toBe(context.env.OPENCODE_DB)
       const { env, bootstrap } = await forkSidecarWithBootstrap()
       expect(env.XDG_CONFIG_HOME).toBe(context.roots.configHome)
@@ -980,7 +1010,7 @@ describe("spawnLocalServer", () => {
   // SPEC-engine-config-fence BR-03 / AC-05 第一句(DESIGN-engine-config-fence §4.4、§5):显式文件、模型底表与种子由 main 在 fork 前写;
   // 写不进或该删的 models.json 删不掉 ⇒ 与密钥文件、已应用目录同一条路径拒绝 fork,留一行具名日志,不退回 sidecar 里去写。
   test("AC-05:引擎配置目录写不进 ⇒ 拒绝 fork,日志恰一行 [I-13] 并点名路径", async () => {
-    const blocked = join(userDataPath, "codepuppy-engine-config")
+    const blocked = join(userDataPath, "state", "engine")
     writeFileSync(blocked, "")
     errored.length = 0
     await expect(
@@ -993,7 +1023,7 @@ describe("spawnLocalServer", () => {
   })
 
   test("AC-05 / E5:模型底表该删(CODEPUPPY_MODELS_DISABLE)却删不掉 ⇒ 同样拒绝 fork;删得掉时 fork 前已删", async () => {
-    const models = join(userDataPath, "codepuppy-engine-config", "models.json")
+    const models = join(userDataPath, "state/engine", "models.json")
     mkdirSync(join(models, "occupied"), { recursive: true })
     process.env.CODEPUPPY_MODELS_DISABLE = "1"
     errored.length = 0
@@ -1010,13 +1040,14 @@ describe("spawnLocalServer", () => {
   })
 
   test("BR-03 / E7:fork 前 main 写好显式文件与种子并跑监听 —— 子进程活着时手改 codepuppy.jsonc、main 装一个技能 ⇒ main 重写显式文件;子进程退出后不再跟", async () => {
-    const explicit = join(userDataPath, "codepuppy-engine-config", "codepuppy-explicit.json")
+    const explicit = join(userDataPath, "state/engine", "user-last-good.jsonc")
     const userConfig = join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc")
     const result = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: fakeFork })
     await result.health.wait
     expect(JSON.parse(readFileSync(userConfig, "utf8"))).toEqual({ $schema: "https://opencode.ai/config.json" })
     const commands = () => Object.keys((JSON.parse(readFileSync(explicit, "utf8")) as { commands?: Record<string, unknown> }).commands ?? {})
-    expect(commands()).toEqual(["init", "review"])
+    expect(commands()).toEqual([])
+    expect(Object.keys(JSON.parse(readFileSync(join(userDataPath,"state/engine/engine-global/opencode.jsonc"),"utf8")).commands)).toEqual(["init","review"])
     const edit = (name: string) => {
       writeFileSync(`${userConfig}.tmp`, JSON.stringify({ commands: { [name]: { template: name } } }))
       renameSync(`${userConfig}.tmp`, userConfig)
@@ -1034,7 +1065,7 @@ describe("spawnLocalServer", () => {
     mkdirSync(generation, { recursive: true })
     writeFileSync(join(root, "ext-store", "skill--installed", "current.json"), JSON.stringify({ generation: "gen-000001-abcdef" }))
     writeFileSync(join(root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: ["skill--installed"], scoped: [], mcp: [] }))
-    const skills = () => (JSON.parse(readFileSync(explicit, "utf8")) as { skills?: string[] }).skills ?? []
+    const skills = () => (JSON.parse(readFileSync(join(userDataPath,"state/engine/engine-global/opencode.jsonc"), "utf8")) as { skills?: string[] }).skills ?? []
     expect(await waitFor(() => skills().some((entry) => entry.endsWith(join("skill--installed", "generations", "gen-000001-abcdef"))))).toBe(true)
     await result.listener.stop()
     edit("after-exit")
@@ -1134,7 +1165,7 @@ describe("#1698 fork 的环境与 start 消息", () => {
       expect(Object.keys(env).filter((name) => name.toUpperCase().startsWith("CODEPUPPY_"))).toEqual(["CODEPUPPY_ENV_ALLOWLIST_EXTRA"])
       const start = starts.at(-1)!
       for (const field of ["userDataPath", "initialDirectory", "databasePath", "configDirectory", "extPluginPath", "registryChannel"]) expect(start).not.toHaveProperty(field)
-      expect(start.bootstrap).toMatchObject({ v: 1, paths: { userData: userDataPath, globalRoot: expect.stringContaining("codepuppy-state") } })
+      expect(start.bootstrap).toMatchObject({ v: 2, paths: { userData: userDataPath, globalRoot: expect.stringContaining("codepuppy-state") } })
       // REQ-059 逃生阀在 main 判一次:置位 ⇒ 文档里没有 codepuppy.jsonc
       expect((start.bootstrap as { paths: Record<string, unknown> }).paths).not.toHaveProperty("userConfig")
       // G2 在 main 判一次:kill-switch 任意非空串即开;导出的默认模型原样;不合格的地址("1")省略,不抛
@@ -1160,12 +1191,12 @@ describe("#1698 fork 的环境与 start 消息", () => {
 // `OPENCODE_CONFIG_DIR=.` 就是审计复现的那个输入。表驱动:每行只放一个坏值。相对的 HOME 那一行在 codepuppy-bootstrap-build.test.ts
 // (bun 的 os.homedir() 在进程启动时取一次 HOME,这里改 process.env.HOME 驱动不到它;Electron 的 Node 每次调用都读)。
 describe("#1698 不合格的导出值被忽略,启动照常", () => {
-  const configDefault = () => join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode")
+  const configDefault = () => engineGlobalConfigDirectory(userDataPath)
   const rows: Array<{ name: string; bad: string; unset?: string[]; holds: (doc: CodePuppyBootstrap) => boolean }> = [
     { name: "OPENCODE_CONFIG_DIR", bad: ".", holds: (doc) => doc.paths.engineConfigDirectory === configDefault() },
     { name: "OPENCODE_CONFIG_DIR", bad: "cfg/sub", holds: (doc) => doc.paths.engineConfigDirectory === configDefault() },
-    { name: "XDG_CONFIG_HOME", bad: "rel-config", unset: ["OPENCODE_CONFIG_DIR"], holds: (doc) => doc.paths.engineConfigDirectory === join(homedir(), ".config", "opencode") },
-    { name: "XDG_DATA_HOME", bad: "rel-data", unset: ["OPENCODE_DB"], holds: (doc) => doc.paths.database.startsWith(join(homedir(), ".local", "share", "opencode") + "/") },
+    { name: "XDG_CONFIG_HOME", bad: "rel-config", unset: ["OPENCODE_CONFIG_DIR"], holds: (doc) => doc.paths.engineConfigDirectory === configDefault() && doc.paths.standaloneConfigDirectory === join(homedir(), ".config", "opencode") },
+    { name: "XDG_DATA_HOME", bad: "rel-data", unset: ["OPENCODE_DB"], holds: (doc) => doc.paths.database.startsWith(join(homedir(), ".local", "share", "codepuppy", "dev", "opencode") + "/") },
     { name: "CODEPUPPY_USER_WORKSPACE_DIR", bad: "work", holds: (doc) => doc.paths.initialDirectory === join(homedir(), "code-puppy") },
     { name: "CODEPUPPY_BASE_URL", bad: "https://user:pw-secret@gw.example/v1", holds: (doc) => doc.platform.modelProxyBaseURL === undefined },
     { name: "CODEPUPPY_CLOUD_MCP_URL", bad: "https://cloud.example/mcp?token=tok-secret", holds: (doc) => doc.cloudMcp === undefined },
@@ -1185,7 +1216,9 @@ describe("#1698 不合格的导出值被忽略,启动照常", () => {
         expect(forkCalls.length).toBe(forks + 1)
         expect([row.name, row.holds(bootstrap)]).toEqual([row.name, true])
         // 被忽略的路径变量在 sidecar 的环境里也没有(引擎与文档看到同一个「没设」);别的变量本来就不过河或原样
-        if (["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"].includes(row.name)) expect([row.name, env[row.name]]).toEqual([row.name, undefined])
+        if (row.name === "XDG_CONFIG_HOME") expect(env[row.name]).toBeUndefined()
+        if (row.name === "OPENCODE_CONFIG_DIR") expect(env[row.name]).toBe(bootstrap.paths.engineConfigDirectory)
+        if (row.name === "XDG_DATA_HOME") expect(env[row.name]).toBe(bootstrap.paths.engineStorage.dataHome)
         expect(warned.filter((line) => line.includes(`${row.name} ignored`))).toHaveLength(1)
         // The value probe covers the reader's own lines (its one format, `bootstrap: <name> ignored (<reason>)`,
         // codepuppy-bootstrap-build.ts `ignored`); unrelated warnings such as a missing ext dist path contain "." too.
@@ -1275,12 +1308,12 @@ describe("审查 B 第 2 条:计划之前的受保护配置目录 = 计划器的
       const base = realpathSync(mkdtempSync(join(tmpdir(), "cf-roots-")))
       try {
         await withEnv(row.values(base), async () => {
-          let planned: { sidecarEnv: Record<string, string | undefined>; engineConfigDirectory: string } | undefined
+          let planned: { sidecarEnv: Record<string, string | undefined>; engineConfigDirectory: string; standaloneConfigDirectory: string } | undefined
           creditDanglingSweepForSpawn()
           const result = await spawnLocalServer("127.0.0.1", 4096, "password", {
             userDataPath,
             healthCheck: async () => true,
-            planFence: (input: { sidecarEnv: Record<string, string | undefined>; engineConfigDirectory: string }) => {
+            planFence: (input: { sidecarEnv: Record<string, string | undefined>; engineConfigDirectory: string; standaloneConfigDirectory: string }) => {
               planned = input
               return fakePlanFence()
             },
@@ -1293,12 +1326,12 @@ describe("审查 B 第 2 条:计划之前的受保护配置目录 = 计划器的
           // os.homedir() is the HOME this process started with — the developer's real one, which the test-isolation preload
           // cannot pin (I-08) — so nothing here may mkdir or realpath under it (final review item 1)
           const subpaths = (rules: ReturnType<typeof configFenceLocations>) => rules.flatMap((rule) => (rule.kind === "subpath" ? [rule.path] : []))
-          const planner = subpaths(configFenceLocations({ ...inputs(), engineConfigDirectory: planned!.engineConfigDirectory, configHome: resolveEngineRoots(planned!.sidecarEnv, homedir()).configHome, home: homedir(), dataHome: resolveEngineRoots(planned!.sidecarEnv, homedir()).dataHome }))
+          const planner = subpaths(configFenceLocations({standaloneConfigDirectory: planned!.standaloneConfigDirectory,  ...inputs(), engineConfigDirectory: planned!.engineConfigDirectory, configHome: resolveEngineRoots(planned!.sidecarEnv, homedir()).configHome, home: homedir(), dataHome: resolveEngineRoots(planned!.sidecarEnv, homedir()).dataHome }))
           const before = preplanConfigFenceRoots({ env: process.env, home: homedir(), ...inputs() })
           expect([...new Set(before)].sort()).toEqual([...new Set(planner)].sort())
           // CF-11 (片 ③):both sides put the tool policy directory under the exported data home
           const dataHome = row.values(base).XDG_DATA_HOME
-          if (dataHome) expect(before).toContain(join(dataHome, "opencode", "codepuppy-tool-policy"))
+          if (dataHome) expect(before).toContain(join(dataHome, "codepuppy", "dev", "opencode", "codepuppy-tool-policy"))
         })
       } finally {
         rmSync(base, { recursive: true, force: true })

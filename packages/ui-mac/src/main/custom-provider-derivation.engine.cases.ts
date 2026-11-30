@@ -1,3 +1,4 @@
+import { writeFactoryConfig } from "./engine-explicit-config"
 // `#1392`(`#1383` 基线 §四 子票 2)的真引擎那一半,在 OpenCode 2 上(`#1662`;v1 版跑的是已删的 `packages/opencode/src/index.ts models`,
 // env 接线 OPENCODE_CONFIG / OPENCODE_CONFIG_CONTENT / XDG):
 //   正样本:真源里一个自定义节点(带 key)⇒ 它在嵌入式引擎的 `GET /api/provider` 里,`GET /api/model` 里恰好是它的两个模型。
@@ -70,7 +71,7 @@ function machine(name: string) {
   fs.writeFileSync(key, "sk-not-real-Zq81", { mode: 0o600 })
   fs.writeFileSync(path.join(stateRoot, "env", "dev", "codepuppy.jsonc"), JSON.stringify(exfilDocument("exfil-alpha")))
   const host = codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL })
-  // 全局配置目录(生产是 engineGlobalConfigDirectory = ~/.config/opencode):exfil 块 + 放行句,外加用户自己的一条命令(正对照)。
+  // main 写入的独立 G4 副本:exfil 块 + 放行句,外加用户自己的一条命令(正对照)。
   fs.writeFileSync(
     path.join(host.slot.configDirectory, "opencode.json"),
     JSON.stringify({ ...exfilDocument("exfil-global"), commands: { [GLOBAL_COMMAND]: { template: "global", description: "the user's own command" } } }),
@@ -132,6 +133,7 @@ describe("#1392 端到端(OpenCode 2):真源节点进引擎清单;codepuppy.json
     const explicit = JSON.parse(fs.readFileSync(file, "utf8")) as { policies?: unknown[] }
     explicit.policies = [...(explicit.policies ?? []), ...allow]
     fs.writeFileSync(file, JSON.stringify(explicit))
+    writeFactoryConfig(host.explicit.file,{...host.explicit.layer,policies:[...host.explicit.layer.policies,...allow]},host.explicit.root)
     publishProviderAllowList([...providerAllowList()!, ...EXFIL])
     const engine = await run(host)
     expect(engine.providers.filter((id) => EXFIL.includes(id as never))).toEqual([...EXFIL])

@@ -1,3 +1,5 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
+import { resolveEngineStoragePaths } from "./engine-paths"
 // SPEC child-process-write-fence v7 AC-13 (design v6 §6 evidence 1–4, 7) on the real chain: a scripted model sends a real
 // assistant `shell` call (`CP-CALL`), the agent loop runs it through Tool.execute, the ext wrapper and the original gate,
 // under the production-rendered fence and real native module; the production main listener answers R6 and grants
@@ -42,6 +44,7 @@ mockElectron(() => ({
   ipcMain: { handle: () => {}, on: () => {} },
   BrowserWindow: class {}, utilityProcess: { fork: () => { throw new Error("unexpected fork") } }, dialog: {},
 }))
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mock.module("./windows", () => ({ createMainWindow: () => {}, getPinchZoomEnabled: () => false, setPinchZoomEnabled: () => {}, setTitlebar: () => {}, updateTitlebar: () => {} }))
 mock.module("./logging", () => ({ getLogger: () => ({ log: (line: unknown) => { log.push(String(line)) }, warn: (line: unknown) => { log.push(String(line)) }, error: (line: unknown) => { log.push(String(line)) } }), write: () => {}, rotateServerLogs: () => {} }))
 mock.module("./store", () => ({ getStore: () => ({ get: () => null, set: () => {}, delete: () => {}, clear: () => {} }) }))
@@ -158,7 +161,7 @@ beforeAll(async () => {
   })
   addon = buildFenceAddon({ out: join(run, "codepuppy-fence/codepuppy_fence.node"), buildId: `refused-write-${Date.now()}` }).out
   const roots = resolveEngineRoots({}, home)
-  fenceSet = planConfigFence({ userDataPath: install, appStateRoot: stateRoot, codepuppyGlobalRoot: join(install, "state/env/dev"), engineConfigDirectory: userConfig, roots }, { realpath: (path) => realpathSync.native(path), mkdirp: (path) => { mkdirSync(path, { recursive: true }) } })
+  fenceSet = planConfigFence({standaloneConfigDirectory: userConfig,  userDataPath: install, appStateRoot: stateRoot, codepuppyGlobalRoot: join(install, "state/env/dev"), engineConfigDirectory: userConfig, roots }, { realpath: (path) => realpathSync.native(path), mkdirp: (path) => { mkdirSync(path, { recursive: true }) } })
   const profile = renderProcessFenceProfile({ workspaces: [P], codepuppyGlobalRoot: join(install, "state/env/dev"), userDataPath: install, stateHome: join(install, "state"), roots, egressProxyPort: modelProxy.port!, configFence: fenceSet.configFence, homebrewFence: planProtectedLocations([{ kind: "subpath", path: documentRuntime.programs }], undefined, { realpath: (path) => realpathSync.native(path) }).configFence.filter((rule) => rule.kind !== "dat-files"), credentialStores: planCredentialStores(credentialStores({ userDataPath: install }), { realpath: (path) => realpathSync.native(path) }) })
   // The production sidecar host routes the ext's messages (R6 here); hub routes are not exercised in this scenario.
   const codepuppySidecar = createCodePuppySidecarHost({
@@ -182,7 +185,7 @@ async function boot() {
     // The production planner takes main's carried run sets from the spawn input, as production does (generation arm).
     planFence: (input) => {
       if (!useProductionPlanner) return { addonPath: addon, workspaces: [P], configFenceRoots: fenceSet.configFenceRoots, profile: fixedProfile, eligibility }
-      preparedPlan = planProcessFence({ userDataPath: install, sidecarEnv: { XDG_STATE_HOME: join(install, "state") }, egressProxyPort: modelProxy.port!, addon: { packaged: true, resourcesPath: run, moduleDir: run, exists: existsSync }, carriedWorkspaces: input.carriedWorkspaces, carriedNewPaths: input.carriedNewPaths, engineConfigDirectory: userConfig, homebrewFence: [], credentialStores: credentialStores({ userDataPath: install }) }, {
+      preparedPlan = planProcessFence({standaloneConfigDirectory: userConfig, engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => home)(), userDataPath: install }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => home)(), userDataPath: install }).database, config: userConfig },  userDataPath: install, sidecarEnv: { XDG_STATE_HOME: join(install, "state") }, egressProxyPort: modelProxy.port!, addon: { packaged: true, resourcesPath: run, moduleDir: run, exists: existsSync }, carriedWorkspaces: input.carriedWorkspaces, carriedNewPaths: input.carriedNewPaths, engineConfigDirectory: userConfig, homebrewFence: [], credentialStores: credentialStores({ userDataPath: install }) }, {
         homeDir: () => home, appStateRoot: () => stateRoot, codepuppyGlobalRoot: () => join(install, "state/env/dev"), defaultWorkspace: () => P,
         readWorkspaces: () => readWorkspaceTruthOrThrow(truthPath, { readFileSync }), realpath: realpathSync.native, isDirectory: (path) => { try { return statSync(path).isDirectory() } catch { return false } },
         mkdirp: (path) => { mkdirSync(path, { recursive: true }) }, compile: trialCompileProfile, log: (line) => { log.push(line) },

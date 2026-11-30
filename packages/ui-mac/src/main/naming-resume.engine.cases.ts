@@ -96,7 +96,7 @@ async function upgradingMachine() {
     { v: 1, runId: `r${n}`, status: "running", environment: "prod", steps: [] },
     { db: dbUndo({ fs: createMigrationFs, sqlite: () => ({ code: 1, stdout: "", stderr: "" }), now: () => new Date() }) },
   )
-  const renameStep = () => runNamingMigrationDbStep(journal, { packaged: true, env, home: sandbox.home })
+  const renameStep = () => runNamingMigrationDbStep(journal, { database: engineDatabasePath({ packaged: true, env, home: sandbox.home, channel: "prod" }) })
   /** 起引擎并等它的 v1 → 2.x 转换跑完。 */
   const start = async () => {
     const engine = await host.start()

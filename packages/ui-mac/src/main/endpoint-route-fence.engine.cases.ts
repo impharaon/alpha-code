@@ -1,3 +1,4 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { expect, mock, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
@@ -17,6 +18,7 @@ process.env.TMPDIR = path.join(sandbox.root, `${name}-state`, "codepuppy-state",
 fs.mkdirSync(process.env.TMPDIR, { recursive: true })
 const userDataPath = path.join(sandbox.root, `${name}-userdata`)
 mockElectron(() => ({ app: { isPackaged: false, on: () => {}, off: () => {}, getPath: () => userDataPath, getVersion: () => "test" }, BrowserWindow: class {}, dialog: {}, ipcMain: { handle: () => {} }, utilityProcess: { fork: () => { throw new Error("fixture fork required") } } }))
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mock.module("./logging", () => ({ getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {} }), write: () => {}, rotateServerLogs: () => {} }))
 mock.module("./store", () => ({ getStore: () => ({ get: () => null, set: () => {}, delete: () => {} }) }))
 mock.module("./codepuppy-keychain-backend", () => ({ keychainBackend: () => undefined }))

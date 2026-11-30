@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { ReloadRequestMessage } from "./codepuppy-sidecar-messages"
-import { watchExplicitSources, writeExplicitConfig } from "./engine-explicit-config"
+import { watchExplicitSources, writeFactoryConfig, writeUserEngineConfig } from "./engine-explicit-config"
+import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { createReloadCoordinator } from "./reload-coordinator"
 
 function setup() {
@@ -114,17 +115,20 @@ describe("reload-coordinator", () => {
     writeFileSync(userConfig, "{}\n")
     const file = join(dir, "engine-config", "codepuppy-explicit.json")
     const layer = { policies: [], commands: {}, skills: [] }
-    writeExplicitConfig(file, userConfig, layer, root)
-    const stop = watchExplicitSources({ file, root, userConfig, layer, skills: () => [], log: () => {} })
+    const userFile = join(dir, "state", "engine", "user-last-good.jsonc")
+    writeFactoryConfig(file, layer, root)
+    expect(writeUserEngineConfig(userFile, userConfig, normalizeEngineConfigDocument, root)).toEqual({})
+    const stop = watchExplicitSources({ file, userFile, normalize: normalizeEngineConfigDocument, root, userConfig, layer, skills: () => [], log: () => {} })
     try {
       const { coordinator } = setup()
       const atPost: string[] = []
-      coordinator.attach(() => void atPost.push(readFileSync(file, "utf8")))
+      coordinator.attach(() => void atPost.push(readFileSync(userFile, "utf8")))
       // 同一拍里提交并请求重载:监听的回调还没有机会跑
-      writeFileSync(userConfig, JSON.stringify({ command: { probe: { template: "probe body" } } }))
+      writeFileSync(userConfig, JSON.stringify({ commands: { probe: { template: "probe body" } } }))
       coordinator.request({ scope: "global", items: [{ id: "command:probe", scope: "global" }], reason: "installed command probe" })
       expect(atPost).toHaveLength(1)
-      expect(JSON.parse(atPost[0]!).command).toEqual({ probe: { template: "probe body" } })
+      expect(JSON.parse(atPost[0]!).commands).toEqual({ probe: { template: "probe body" } })
+      expect(JSON.parse(readFileSync(file, "utf8")).commands).toBeUndefined()
     } finally {
       stop()
       rmSync(dir, { recursive: true, force: true })

@@ -1,3 +1,5 @@
+import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
+import { readCredentialTable, credentialStores } from "../src/main/codepuppy-secret-files"
 // SPEC-stored-credentials-fence 自关围栏的真引擎用例里的「main」:在用例进程装围栏之前起(所以它在围栏外),经 Bun IPC 应答引擎装载配置之前的拉取
 // (生产 answerCredentialsMessage + 生产 buildCredentialTable),并替用例做 main 才能做的事:写凭据存放点(生产写者)、续期后推整表、经生产
 // createManagedMcpConvergence 启停连接器、结构性重启前重写显式文件。参数 = JSON { userData: string[] }。只碰测试沙箱里的假凭据。
@@ -31,7 +33,7 @@ process.on("message", async (message: any) => {
       const { writeEngineConfigForFork } = await import("../src/main/engine-explicit-config")
       const { parseCodePuppyBootstrap, publishCodePuppyBootstrap, tryCodePuppyBootstrap } = await import("@opencode/util/codepuppy-bootstrap")
       if (!tryCodePuppyBootstrap()) publishCodePuppyBootstrap(parseCodePuppyBootstrap(message.bootstrap)) // main's start document (the case process published it)
-      writeEngineConfigForFork(tryCodePuppyBootstrap()!)
+      writeEngineConfigForFork(tryCodePuppyBootstrap()!, readCredentialTable(credentialStores({ userDataPath: (tryCodePuppyBootstrap()!).paths.userData })), normalizeEngineConfigDocument)
     }
     else if (message.op === "converge") {
       const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")

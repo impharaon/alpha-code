@@ -1,3 +1,4 @@
+import { resolveEngineStoragePaths } from "./engine-paths"
 import { expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -19,12 +20,12 @@ test.skipIf(process.platform !== "darwin")("fenced shell probes: interactive and
   for (const dir of [home, project, state, userData]) mkdirSync(dir)
   const marker = join(root, "escaped")
   try {
-    const plan = planProcessFence({
+    const plan = planProcessFence({standaloneConfigDirectory: join(home, ".config", "opencode"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home }, home: (() => home)(), userDataPath: userData }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home }, home: (() => home)(), userDataPath: userData }).database, config: join(home, ".config", "opencode") },
       userDataPath: userData, sidecarEnv: { HOME: home },
       addon: { packaged: false, resourcesPath: "/unused", moduleDir: resolve(import.meta.dir, "../../out/main"), exists: existsSync },
       egressProxyPort: 4443, carriedWorkspaces: [], engineConfigDirectory: join(home, ".config", "opencode"), homebrewFence: [], credentialStores: [],
     }, { homeDir: () => home, codepuppyGlobalRoot: () => join(state, "env", "dev"), appStateRoot: () => state, realpath: realpathSync.native, defaultWorkspace: () => project, readWorkspaces: () => [], isDirectory: (path) => statSync(path).isDirectory(), mkdirp: (path) => void mkdirSync(path, { recursive: true }), compile: trialCompileProfile, log: () => {} })
-    const context: ShellProbeFenceContext = { profile: plan.profile, roots: { ...plan.roots, engineConfigDirectory: join(home, ".config", "opencode") }, env: {
+    const context: ShellProbeFenceContext = { trustedRoots: { HOME: home, XDG_CONFIG_HOME: plan.roots.configHome, XDG_DATA_HOME: plan.roots.dataHome }, profile: plan.profile, roots: { ...plan.roots, engineConfigDirectory: join(home, ".config", "opencode") }, env: {
       HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", XDG_CONFIG_HOME: plan.roots.configHome, XDG_DATA_HOME: plan.roots.dataHome, XDG_CACHE_HOME: plan.roots.cacheHome, XDG_STATE_HOME: plan.roots.stateHome, OPENCODE_CONFIG_DIR: join(home, ".config", "opencode"),
     } }
     const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
@@ -61,10 +62,10 @@ test.skipIf(process.platform !== "darwin")("fenced Go install directory query pr
   const home = join(root, "home"), project = join(root, "project"), state = join(root, "state"), userData = join(root, "userData")
   for (const dir of [home, project, state, userData]) mkdirSync(dir)
   try {
-    const plan = planProcessFence({ userDataPath: userData, sidecarEnv: { HOME: home },
+    const plan = planProcessFence({standaloneConfigDirectory: join(home, ".config/opencode"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home }, home: (() => home)(), userDataPath: userData }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home }, home: (() => home)(), userDataPath: userData }).database, config: join(home, ".config/opencode") },  userDataPath: userData, sidecarEnv: { HOME: home },
       addon: { packaged: false, resourcesPath: "/unused", moduleDir: resolve(import.meta.dir, "../../out/main"), exists: existsSync }, egressProxyPort: 4443, carriedWorkspaces: [], engineConfigDirectory: join(home, ".config/opencode"), homebrewFence: [], credentialStores: [],
     }, { homeDir: () => home, codepuppyGlobalRoot: () => join(state, "env/dev"), appStateRoot: () => state, realpath: realpathSync.native, defaultWorkspace: () => project, readWorkspaces: () => [], isDirectory: (p) => statSync(p).isDirectory(), mkdirp: (p) => void mkdirSync(p, { recursive: true }), compile: trialCompileProfile, log: () => {} })
-    const context: ShellProbeFenceContext = { profile: plan.profile, roots: { ...plan.roots, engineConfigDirectory: join(home, ".config/opencode") }, env: { HOME: home, PATH: project, GOENV: join(home, "native-go-env") } }
+    const context: ShellProbeFenceContext = { trustedRoots: { HOME: home, XDG_CONFIG_HOME: plan.roots.configHome, XDG_DATA_HOME: plan.roots.dataHome }, profile: plan.profile, roots: { ...plan.roots, engineConfigDirectory: join(home, ".config/opencode") }, env: { HOME: home, PATH: project, GOENV: join(home, "native-go-env") } }
     const sample = await Bun.file(new URL("../../test-fixtures/process-fence/go-env.json", import.meta.url)).json()
     const go = join(project, "go"), record = join(project, "inputs"), escaped = join(root, "escaped")
     for (const [index, result] of sample.samples.entries()) {
@@ -109,7 +110,7 @@ test.skipIf(process.platform !== "darwin")("main helper commands find PATH tools
     // No generation planned yet: nothing to run under, so the helper command is refused rather than run as main.
     expect(underGenerationFence("git", ["diff"])).toBeUndefined()
     expect(() => officialNodeCommand()).toThrow()
-    const plan = planProcessFence({ userDataPath: userData, sidecarEnv: { HOME: home },
+    const plan = planProcessFence({standaloneConfigDirectory: join(home, ".config/opencode"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home }, home: (() => home)(), userDataPath: userData }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home }, home: (() => home)(), userDataPath: userData }).database, config: join(home, ".config/opencode") },  userDataPath: userData, sidecarEnv: { HOME: home },
       addon: { packaged: false, resourcesPath: "/unused", moduleDir: resolve(import.meta.dir, "../../out/main"), exists: existsSync }, egressProxyPort: 4443, carriedWorkspaces: [], engineConfigDirectory: join(home, ".config/opencode"), homebrewFence: [], credentialStores: [],
     }, { homeDir: () => home, codepuppyGlobalRoot: () => join(state, "env/dev"), appStateRoot: () => state, realpath: realpathSync.native, defaultWorkspace: () => project, readWorkspaces: () => [], isDirectory: (p) => statSync(p).isDirectory(), mkdirp: (p) => void mkdirSync(p, { recursive: true }), compile: trialCompileProfile, log: () => {} })
     useGenerationFence({ profile: plan.profile, roots: { ...plan.roots, engineConfigDirectory: join(home, ".config/opencode") }, env: { HOME: home, PATH: process.env.PATH } })

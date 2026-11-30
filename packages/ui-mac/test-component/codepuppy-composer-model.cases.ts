@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // 独立进程运行：隔离仓内其他测试预先缓存的 Solid server 条件导出。
 import { afterAll, afterEach, describe, expect, mock, setSystemTime, test } from "bun:test"
 import { transformAsync } from "@babel/core"
@@ -1638,6 +1639,7 @@ describe("ModelPickPop production component", () => {
     // 真源位置由 CODEPUPPY_GLOBAL_DIR 逆映射(<base>/env/<env>)得出 —— 与 sidecar 的处境相同。
     process.env.CODEPUPPY_GLOBAL_DIR = join(root, "codepuppy-state", "env", "dev")
     process.env.OPENCODE_CONFIG_DIR = join(root, "xdg")
+    configureMainEngineStorage(root, join(root,"xdg"))
     const userData = join(root, "user-data")
     const truthPath = join(root, "codepuppy-state", "custom-providers", "dev.json")
     initByokKeys(userData)
@@ -1750,6 +1752,7 @@ describe("ModelPickPop production component", () => {
     tempDirs.push(root)
     process.env.CODEPUPPY_GLOBAL_DIR = join(root, "codepuppy-state", "env", "dev")
     process.env.OPENCODE_CONFIG_DIR = join(root, "xdg")
+    configureMainEngineStorage(root, join(root,"xdg"))
     initByokKeys(join(root, "user-data"))
     let refreshes = 0
     setProviderLifecycleDeps({

@@ -96,7 +96,10 @@ import {
 import { createWslServersController } from "./wsl/servers"
 import { registerWslIpcHandlers } from "./wsl/ipc"
 import { spawnWslSidecar } from "./wsl/sidecar"
-import { migrate } from "./migrate"
+import { APP_IDS, LEGACY_APP_IDS, prepareUserDataMigration, finishUserDataMigration } from "./user-data-migration"
+import { resolveEngineStoragePaths, engineDatabasePath, configureEngineStoragePaths } from "./engine-paths"
+import { migrateEngineData } from "./engine-data-migration"
+import { usableExportedPaths } from "./codepuppy-bootstrap-build"
 import { catalogRegistryChannel, initCodePuppyEnvironment, resolveAppEnvironment } from "./codepuppy-environment"
 import { MIGRATION_DIR, PROJECTS_LOG, runNamingMigrationBoot } from "./naming-migration"
 import { runNamingMigrationDbStep } from "./naming-migration-db"
@@ -162,7 +165,6 @@ import { creditDanglingSweepForSpawn } from "./dangling-sweep-latch"
 import { withConfigWriteLock } from "./ext-config"
 import { retireCommunityExcelAfterRecovery } from "./community-excel-retirement"
 import { reconcileMcpWorkspaceMarkers } from "./mcp-workspace-marker"
-import { engineDataDir } from "./data-clear"
 import { sweepLegacyCloudMcpAuthEntry } from "./cloud-mcp-auth-sweep"
 import { reconcileDesiredStateAtBoot } from "./ext-install-planner"
 import { resolveBootExtensionSafety } from "./ext-boot-safety"
@@ -208,11 +210,6 @@ const APP_NAMES: Record<string, string> = {
   dev: "Code Puppy Dev",
   beta: "Code Puppy Beta",
   prod: "Code Puppy",
-}
-const APP_IDS: Record<string, string> = {
-  dev: "ai.opencode.desktop.dev",
-  beta: "ai.opencode.desktop.beta",
-  prod: "ai.opencode.desktop",
 }
 const TEST_ONBOARDING = process.env.OPENCODE_TEST_ONBOARDING === "1"
 const jsCallStackFeature = "DocumentPolicyIncludeJSCallStacksInCrashReports"
@@ -484,7 +481,7 @@ const main = Effect.gen(function* () {
 
   process.env.OPENCODE_DISABLE_EMBEDDED_WEB_UI = "true"
 
-  const appId = app.isPackaged ? APP_IDS[CHANNEL] : "ai.opencode.desktop.dev"
+  const appId = app.isPackaged ? APP_IDS[CHANNEL] : APP_IDS.dev
   const onboardingTestRoot = ((): string | undefined => {
     if (!TEST_ONBOARDING) return
 
@@ -496,6 +493,7 @@ const main = Effect.gen(function* () {
     process.env.OPENCODE_DB = ":memory:"
     process.env.XDG_DATA_HOME = join(root, "data")
     process.env.XDG_CONFIG_HOME = join(root, "config")
+    process.env.OPENCODE_CONFIG_DIR = join(root, "config", "opencode")
     process.env.XDG_CACHE_HOME = join(root, "cache")
     process.env.XDG_STATE_HOME = join(root, "state")
     // 安装真源与引擎桥根不在 XDG 下 → 测试态显式改道,
@@ -518,7 +516,7 @@ const main = Effect.gen(function* () {
     "userData",
     onboardingTestRoot ? join(onboardingTestRoot, "desktop") : join(app.getPath("appData"), appId),
   )
-  if (onboardingTestRoot) app.setPath("sessionData", join(onboardingTestRoot, "session"))
+  app.setPath("sessionData", onboardingTestRoot ? join(onboardingTestRoot, "session") : app.getPath("userData"))
   // macOS apps can start in `/`. Keep MAIN and directory-less sidecar work in an empty app-owned
   // directory instead of HOME; if userData is unavailable this early, fail over to OS temp only.
   try {
@@ -602,6 +600,20 @@ const main = Effect.gen(function* () {
   // #1571:钥匙串条目随应用名改名(prod / beta;dev 与非钥匙串后端为 null)。原生模块只在真要查询或改名时才加载,
   // 加载失败即预检失败。源与目标条目都在 ⇒ 预检就停(不覆盖、不合并),此时还没有任何数据被改动;只有目标 ⇒ 不需要改名。
   const environment = resolveAppEnvironment({ isPackaged: app.isPackaged, channel: CHANNEL })
+  const storageInput = { packaged: app.isPackaged, channel: CHANNEL, env: usableExportedPaths({ env: process.env, home: homedir(), log: line => logger.warn(line) }).env, home: homedir(), userDataPath: app.getPath("userData") }
+  const engineStorage = resolveEngineStoragePaths(storageInput)
+  configureEngineStoragePaths(engineStorage)
+  const userMigrationInput = { userData: app.getPath("userData"), legacyUserData: join(onboardingTestRoot || app.getPath("appData"), LEGACY_APP_IDS[environment]), environment, globalRoot: "", stateBase: "", dataHome: engineStorage.dataHome }
+  const userMigration = (() => {
+    try { return prepareUserDataMigration(userMigrationInput) } catch (error) {
+      const message = `user-data 1a (${userMigrationInput.userData}): ${error instanceof Error ? error.message : String(error)}`
+      logger.error("user-data migration did not complete — startup stopped", { message })
+      if (!TEST_ONBOARDING) dialog.showErrorBox("Code Puppy 升级迁移没有完成", message)
+      app.exit(1)
+      return null
+    }
+  })()
+  if (!userMigration) return
   const keychainPlan = planKeychainRename({ environment, backend: safeStorageBackend(), targetAppName: electronAppName })
   const keychainPort = nativeKeychainPort(() =>
     loadFenceAddon(
@@ -623,7 +635,7 @@ const main = Effect.gen(function* () {
     appData: app.getPath("appData"),
     home: homedir(),
     env: process.env,
-    otherChannelUserData: Object.values(APP_IDS)
+    otherChannelUserData: [...Object.values(APP_IDS), ...Object.values(LEGACY_APP_IDS)]
       .filter((id) => id !== appId)
       .map((id) => join(app.getPath("appData"), id)),
     extraUndo: { [KEYCHAIN_RENAME_STEP]: keychainRenameUndo(keychainPort) },
@@ -643,7 +655,7 @@ const main = Effect.gen(function* () {
 
   let keychainRenamed = false
   if (naming.kind === "ready") {
-    const db = runNamingMigrationDbStep(naming.journal, { packaged: app.isPackaged, env: process.env, home: homedir() })
+    const db = runNamingMigrationDbStep(naming.journal, { database: engineStorage.database })
     if (!db.ok) {
       logger.error("naming migration did not complete — startup stopped", { message: db.message })
       dialog.showErrorBox("Code Puppy 升级迁移没有完成", db.message)
@@ -681,6 +693,15 @@ const main = Effect.gen(function* () {
     }
   })()
   if (!codepuppyEnv) return
+  try {
+    finishUserDataMigration({ ...userMigrationInput, globalRoot: codepuppyEnv.mutableRoot, stateBase: codepuppyEnv.casBaseRoot, migration: userMigration })
+  } catch (error) {
+    const message = `user-data 1b (${userMigrationInput.userData}): ${error instanceof Error ? error.message : String(error)}`
+    logger.error("user-data credential reference migration did not complete — startup stopped", { message })
+    if (!TEST_ONBOARDING) dialog.showErrorBox("Code Puppy 升级迁移没有完成", message)
+    app.exit(1)
+    return
+  }
   logger.log("alpha environment resolved", {
     environment: codepuppyEnv.environment,
     registryChannel: codepuppyEnv.registryChannel,
@@ -901,7 +922,6 @@ const main = Effect.gen(function* () {
   // syncLiveAllowlist 自己送到 codepuppy-catalog-health(#1084)。
   requestCatalogRefresh("boot")
 
-  if (!TEST_ONBOARDING) migrate()
   // REQ-059:存量引擎配置(~/.opencode/opencode.jsonc + XDG provider 域)迁进当前环境 codepuppy.jsonc
   // (copy-don't-delete,幂等,所有权判定 bail-out loud)。在 migrate() 之后(REQ-018 先把散落迁 ~/.opencode)、
   // 首个 sidecar fork 之前,使第一次 fork 即读到迁移后配置。~/.opencode 清理(拆桥+删目录)属 T3。
@@ -984,7 +1004,7 @@ const main = Effect.gen(function* () {
   // Isolation still omits REQ-059/065/104 reconcile and the global ecosystem gate.
   const danglingBoot = runBootDanglingSweep({
     userDataPath: app.getPath("userData"),
-    engineDataPath: engineDataDir(process.env, homedir()),
+    engineDataPath: engineStorage.data,
     log: logger,
   })
   recordDanglingSweep("boot", danglingBoot.outcome)
@@ -999,7 +1019,7 @@ const main = Effect.gen(function* () {
   // 这一个 alpha 治理的键,第三方 entry 逐字保留;`oauth:false`(#1195)后引擎不再写它,
   // 首次摘除后收敛为 no-op。清扫失败不阻断启动(是清理,不是执法)。
   try {
-    const swept = sweepLegacyCloudMcpAuthEntry(engineDataDir(process.env, homedir()))
+    const swept = sweepLegacyCloudMcpAuthEntry(engineStorage.data)
     if (swept.action === "removed") logger.log("[req144-t3] removed legacy interactive-OAuth cloud entry from mcp-auth.json")
   } catch (error) {
     logger.warn("[req144-t3] legacy cloud mcp-auth sweep failed (non-fatal)", error)
@@ -1426,21 +1446,21 @@ const main = Effect.gen(function* () {
     // S17 T3(C17+B14)DB 安全带预检:水位比对 → DB 超前阻断 / 将前进先备份 / 损坏走恢复
     // The DB safety belt runs only on the initial spawn (not respawn: startup already verified,
     // 运行中水位不会倒退)；Recovery 接线自身故障 fail-closed，不能绕过安全选择继续启动。
-    const dbPreflight = yield* Effect.promise(() =>
-      runDbPreflightBoot({
-        userDataPath: app.getPath("userData"),
-        recovery,
-        presentRecovery: recoveryIpc.presentBoot,
-      }).catch((error) => {
-        logger.error("db-safety preflight crashed — fail-closed", error)
-        return { proceed: false as const }
-      }),
-    )
-    if (!dbPreflight.proceed) {
-      logger.log("db-safety: preflight stopped startup")
-      app.exit(0)
-      return
-    }
+    const migrated = yield* Effect.promise(() => migrateEngineData({
+      userData: app.getPath("userData"), environment, sourceDatabase: engineDatabasePath(storageInput),
+      sourceData: join(storageInput.env.XDG_DATA_HOME || join(storageInput.home, ".local", "share"), "opencode"),
+      targetDatabase: engineStorage.database, targetData: engineStorage.data,
+      eligible: userMigration.outcome === "copied", explicitDatabase: Boolean(storageInput.env.OPENCODE_DB),
+    }, async () => {
+      const preflight = await runDbPreflightBoot({ userDataPath: app.getPath("userData"), databasePath: engineStorage.database, recovery, presentRecovery: recoveryIpc.presentBoot })
+      if (!preflight.proceed) throw new Error("db-safety: preflight stopped startup")
+    }).then(() => true).catch(error => {
+      const message = `engine-data (${engineStorage.database}): ${error instanceof Error ? error.message : String(error)}`
+      logger.error("engine-data migration did not complete — startup stopped", { message })
+      if (!TEST_ONBOARDING) dialog.showErrorBox("Code Puppy 升级迁移没有完成", message)
+      return false
+    }))
+    if (!migrated) { app.exit(1); return }
 
     // #395/#428:startup reconcile 判定配置禁用面或退休桥断链无法保证 → fail-closed 拒绝
     // spawn 引擎。gap 细节已 error 记日志；只 gate 首次 spawn(respawn 不重跑 reconcile)。
@@ -1604,7 +1624,7 @@ const main = Effect.gen(function* () {
         outcome: sweepEngineConfigDanglingUnlocked({
           phase: "respawn",
           userDataPath: app.getPath("userData"),
-          engineDataPath: engineDataDir(process.env, homedir()),
+          engineDataPath: engineStorage.data,
         }),
       }))
       if (!("acquired" in lockedSweep)) {
@@ -1768,7 +1788,7 @@ const main = Effect.gen(function* () {
         relaunch()
       },
       // S17 T3(B14①②):「数据」菜单 —— DB 手动备份/导出/打开备份文件夹
-      data: createDbMenuActions({ userDataPath: app.getPath("userData"), getWindow: () => mainWindow }),
+      data: createDbMenuActions({ userDataPath: app.getPath("userData"), databasePath: engineStorage.database, getWindow: () => mainWindow }),
       // S23(C16):清除数据(分级:仅凭证 / 全部数据)—— B14 同屏(验收④)
       dataClear: createDataClearAction({ userDataPath: app.getPath("userData"), stopSidecars }),
     })

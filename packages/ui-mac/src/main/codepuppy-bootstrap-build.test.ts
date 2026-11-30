@@ -12,6 +12,8 @@ const input = (overrides: Partial<CodePuppyBootstrapInput> = {}): CodePuppyBoots
   initialDirectory: "/u/code-dir",
   databasePath: "/u/share/opencode/opencode.db",
   engineConfigDirectory: "/u/config/opencode",
+  standaloneConfigDirectory: "/u/standalone",
+  engineStorage: { dataHome: "/u/share", cacheHome: "/u/cache", stateHome: "/u/state", data: "/u/share/opencode", cache: "/u/cache/opencode", state: "/u/state/opencode", database: "/u/share/opencode/opencode.db", config: "/u/config/opencode" },
   extPluginPath: "/app/Resources/codepuppy-ext",
   officeMcpManifest: "/app/Resources/office-mcp/tools.json",
   registryChannel: "stable",
@@ -46,7 +48,7 @@ const NO_G3 = { engine: { modelsFetch: false, filewatcher: true }, skills: { fac
 describe("buildCodePuppyBootstrap(G1:路径与通道)", () => {
   test("每个字段取自给定输入;随包清单是 ext 目录旁边的 bundled-tools.json(ext 读的就是这个字段)", () => {
     expect(buildCodePuppyBootstrap(input())).toEqual({
-      v: 1,
+      v: 2,
       paths: {
         userData: "/u/data",
         globalRoot: "/u/state/env/prod",
@@ -54,6 +56,8 @@ describe("buildCodePuppyBootstrap(G1:路径与通道)", () => {
         initialDirectory: "/u/code-dir",
         database: "/u/share/opencode/opencode.db",
         engineConfigDirectory: "/u/config/opencode",
+        standaloneConfigDirectory: input().standaloneConfigDirectory,
+        engineStorage: input().engineStorage,
         extPlugin: "/app/Resources/codepuppy-ext",
         extBundledManifest: "/app/Resources/codepuppy-ext/bundled-tools.json",
         officeMcpManifest: "/app/Resources/office-mcp/tools.json",
@@ -183,7 +187,7 @@ describe("buildCodePuppyBootstrap(G3:开关与引擎设置,§4.4 表)", () => {
   test("两个引擎开关用同一个判法,空串就是没设(没设:不拉 models.dev、文件监听开)", () => {
     const engineOf = (env: Record<string, string | undefined>) => buildCodePuppyBootstrap(input({ env })).engine
     expect(engineOf({ OPENCODE_DISABLE_MODELS_FETCH: "", OPENCODE_EXPERIMENTAL_FILEWATCHER: "" })).toEqual({ modelsFetch: false, filewatcher: true })
-    expect(engineOf({ OPENCODE_DISABLE_MODELS_FETCH: "0", OPENCODE_EXPERIMENTAL_FILEWATCHER: "false" })).toEqual({ modelsFetch: true, filewatcher: false })
+    expect(engineOf({ OPENCODE_DISABLE_MODELS_FETCH: "0", OPENCODE_EXPERIMENTAL_FILEWATCHER: "false" })).toEqual({ modelsFetch: false, filewatcher: false })
     expect(engineOf({ OPENCODE_DISABLE_MODELS_FETCH: "true", OPENCODE_EXPERIMENTAL_FILEWATCHER: "1" })).toEqual({ modelsFetch: false, filewatcher: true })
     expect(engineOf({ OPENCODE_DISABLE_MODELS_FETCH: "yes", OPENCODE_EXPERIMENTAL_FILEWATCHER: "on" })).toEqual({ modelsFetch: false, filewatcher: true })
   })

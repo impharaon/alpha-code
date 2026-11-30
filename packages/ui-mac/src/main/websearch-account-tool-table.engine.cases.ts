@@ -1,3 +1,4 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 // `#1411` / `#1443`(REQ-1414、ADR-046 D1)在 OpenCode 2 上(`#1662` parity 第 9 项的合成判据;v1 的 server.test.ts `#1411` 一组
 // 随换代退役):**真 fork env → 引擎这一刻交给模型的工具表**,按账户态合成来判,不手写任何一条规则。
 //   · 登录代付:本地 `websearch` 与云端 web search 都在;
@@ -45,6 +46,7 @@ mockElectron(() => ({
   dialog: {},
   ipcMain: { handle: () => {} },
 }))
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mock.module("./logging", () => ({ getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {} }), write: () => {}, rotateServerLogs: () => {} }))
 mock.module("./store", () => ({ getStore: () => ({ get: () => null, set: () => {}, delete: () => {} }) }))
 mock.module("./codepuppy-keychain-backend", () => ({

@@ -48,9 +48,9 @@ export async function retireCommunityExcelAfterRecovery(
 }
 
 /**
- * Remove the exact community Excel config leaf from the live engine target and every retained
- * legacy copy the engine still merges, then its global receipt. Config goes first so a failed
- * ledger write can never leave a live-but-unreceipted connector. Missing files/leaves are
+ * Remove the exact community Excel config leaf from Code Puppy's own truth and engine-global
+ * configs, then its global receipt. Standalone OpenCode configs are outside this teardown.
+ * Config goes first so a failed ledger write can never leave a live-but-unreceipted connector. Missing files/leaves are
  * successful no-ops and are never created by this teardown.
  */
 function retireCommunityExcelInHeldLock(): CommunityExcelRetirementResult {

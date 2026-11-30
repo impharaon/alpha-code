@@ -15,6 +15,7 @@ import { Model } from "../model.js"
 import { Provider } from "../provider.js"
 import { Command } from "../command.js"
 import { Config } from "../config.js"
+import { codepuppyIsolation } from "../config/codepuppy-isolation.js"
 import { Credential } from "../credential.js"
 import { llmClient } from "../effect/app-node-platform.js"
 import { ConfigAgentPlugin } from "../config/plugin/agent.js"
@@ -308,8 +309,10 @@ export const guarded: ReadonlySet<string> = new Set([OpencodePlugin.id, ConfigPo
 export const list = Effect.fn("PluginInternal.list")(function* () {
   // Capture only services; activation supplies the child Scope and batching context.
   const context = Context.pick(...services)(yield* Effect.context<Requirements>())
+  // codepuppy(ADR-053): exclude Console before constructing either builtin generation list; guarded stays upstream-owned.
+  const hosted = codepuppyIsolation() !== undefined
   const resolve = (plugins: readonly InternalPlugin[]) =>
-    plugins.map(
+    plugins.filter(plugin => !hosted || plugin.id !== OpencodePlugin.id).map(
       (plugin) =>
         ({
           id: plugin.id,

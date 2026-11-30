@@ -1,3 +1,4 @@
+import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 // Legacy-install migration (REQ-018 T3). Before T2, the extension hub wrote skills/agents into the
 // shared XDG config dir (~/.config/opencode/{skills,agent}) and MCP/plugin into that dir's
 // opencode.jsonc. T2 moved installs to the alpha truth root (.alpha + ~/.opencode bridge). This
@@ -27,9 +28,7 @@ export type LegacyInventory = {
 
 /** The legacy shared XDG config dir (same resolution as ext-config / ext-fs-installer). */
 export function legacyConfigDir(): string {
-  if (process.env.OPENCODE_CONFIG_DIR) return process.env.OPENCODE_CONFIG_DIR
-  if (process.env.XDG_CONFIG_HOME) return path.join(process.env.XDG_CONFIG_HOME, "opencode")
-  return path.join(os.homedir(), ".config", "opencode")
+  return standaloneOpenCodeConfigDirectory(process.env, os.homedir())
 }
 
 function legacyConfigFile(root: string): string | null {

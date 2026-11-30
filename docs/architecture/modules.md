@@ -71,6 +71,8 @@ review_after: 2027-05-09
 
 ## 标准插件的配置与数据
 
+`packages/ui-mac/src/main/sovereignty-migration.ts` 持有主权迁移收据与暂存发布 IO，`user-data-migration.ts` 持有桌面白名单、同步分段及凭据引用改写。二者只由 main 写盘，消费既有 layout、凭据清单与配置锁；不进入 sidecar。路径和启用顺序依照 [S14 设计](../design/data-sovereignty-migration-i45.md)，不另立配置或迁移框架。
+
 `packages/ui-mac/src/main/plugin-package-config.ts` 是包选项的唯一写入方：设置沿现有文件事务提交，敏感值复用版本化 MCP secret resource，公开授权状态只含普通值和秘密是否已设置。`src/shared/installed-plugin-settings.ts` 持有私有设置形状、DATA 路径派生及模型可见普通选项读取；设置与 immutable generation/CAS 分开。
 
 共享 `plugin-conversion.ts` 持有源 Invocation、工具规则词法和实际 skill 目录下 `agents/openai.yaml` 的转换。YAML policy 与 frontmatter 任一显式 false 都关闭自动调用；展示字段、MCP 工具依赖与命令/助手控制进入同一严格包模型，生成的 ESM 与宿主 decoder/schema 同步。

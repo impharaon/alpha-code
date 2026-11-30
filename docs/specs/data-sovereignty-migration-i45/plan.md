@@ -21,7 +21,7 @@ last_reviewed: 2026-11-30
 ## A：桌面复制、启动分段与凭据引用
 
 - 依据：规格 v1 AC-01–AC-06；设计 v3 §4.1–4.2、§5.1、§8 V1/V2/V5/V7/V8，固定提交同上。
-- 核对：待编排器核对计划提交；首个实现提交从恢复 brief 的 `Phase:` 填入，不自行签“通过”。
+- 核对：`85cac2555f` · 编排器（本会话 2026-11-30 恢复 brief）· `Phase: IMPLEMENT`，A/B/C/D 全部 PASSED；依据 spec v1、design v3、ADR-053。
 
 ### 改动
 
@@ -66,7 +66,7 @@ last_reviewed: 2026-11-30
 ## B：引擎根、SQLite 快照与安全边界共同切换
 
 - 依据：规格 v1 AC-01–AC-06；设计 v3 §4.3、§5.2、§6、§8 V3/V4/V5/V7/V8。
-- 核对：待编排器核对计划提交；实现时消费 A 的同一版 bootstrap，不另立形状。
+- 核对：`85cac2555f` · 编排器（本会话 2026-11-30 恢复 brief）· `Phase: IMPLEMENT`，A/B/C/D 全部 PASSED；依据 spec v1、design v3、ADR-053。
 
 ### 改动
 
@@ -113,7 +113,7 @@ last_reviewed: 2026-11-30
 ## C：G4 与 main 唯一写方
 
 - 依据：规格 v1 AC-01、AC-03、AC-04、AC-06；设计 v3 §4.4、§6、§8 V5/V6，及未取代的原 G4 §4.7。
-- 核对：待编排器核对计划提交；只实现已定路径、层序及最小 L3，不重新设计。
+- 核对：`85cac2555f` · 编排器（本会话 2026-11-30 恢复 brief）· `Phase: IMPLEMENT`，A/B/C/D 全部 PASSED；依据 spec v1、design v3、ADR-053。
 
 ### 改动
 
@@ -156,7 +156,7 @@ last_reviewed: 2026-11-30
 ## D：Console 与模型来源余项
 
 - 依据：设计 v3 §4.5、§6、§8 V6；bootstrap 字面量校验已归 A 的同一次 v2 变更。
-- 核对：待编排器核对计划提交；不把 S10 的现有 32 项移除误作 Console 已完成。
+- 核对：`85cac2555f` · 编排器（本会话 2026-11-30 恢复 brief）· `Phase: IMPLEMENT`，A/B/C/D 全部 PASSED；依据 spec v1、design v3、ADR-053。
 
 ### 改动
 

@@ -45,8 +45,11 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value)
 const onlyKeys = (value: Record<string, unknown>, allowed: string[]) =>
   Object.keys(value).every((key) => allowed.includes(key))
-/** Credits, tokens, fen and day counts are all non-negative integers on this contract. */
+/** Credits, tokens, spent fen and day counts are all non-negative integers on this contract. */
 const isCount = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0
+/** `balanceFen` is the one signed amount (#1853; the published web contract): a negative balance is debt, reported as
+ *  the ledger holds it and never clamped to 0. Fractions, strings, null and unsafe integers stay rejected. */
+const isSignedFen = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value)
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0
 const isCalendarDate = (value: unknown): value is string => typeof value === "string" && CALENDAR_DATE.test(value)
 
@@ -129,7 +132,7 @@ export function decodeAccountSummary(text: string): AccountSummary {
     !onlyKeys(payload, SUMMARY_KEYS) ||
     (payload.schema_version !== undefined && payload.schema_version !== 1) ||
     (payload.schema !== undefined && payload.schema !== "codepuppy.web-account.summary.v1") ||
-    !isCount(payload.balanceFen) ||
+    !isSignedFen(payload.balanceFen) ||
     !isCount(payload.walletUsedFen) ||
     !Array.isArray(payload.usageSeries)
   )

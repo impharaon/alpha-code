@@ -46,10 +46,18 @@ describe("AC5 身份面冻结 — 五组字面量逐字未变", () => {
   })
   test("更新 feed owner/repo/channel 映射", () => {
     const src = read("packages/ui-mac/src/main/codepuppy-environment.ts")
-    expect(src).toContain('export const UPDATE_FEED_OWNER = "jinjunnn"')
+    expect(src).toContain('export const UPDATE_FEED_OWNER = "impharaon"')
     expect(src).toContain('export const UPDATE_FEED_REPO = "alpha-code"')
     expect(src).toContain('if (env === "prod") return "latest"')
     expect(src).toContain('if (env === "beta") return "beta"')
+  })
+  // #1854:发布仓属主随仓库更名迁到 impharaon。打包进应用的 app-update.yml(electron-builder publish)与运行时
+  // UPDATE_FEED_OWNER 必须同一个值,否则 verifyUpdaterFeed 把打包的 feed 当成 wrong-owner 拒掉(codepuppy-environment.ts)。
+  test("#1854 打包发布源的 owner 与运行时 UPDATE_FEED_OWNER 一致,且不再指向旧属主", () => {
+    const src = read("packages/ui-mac/electron-builder.config.ts")
+    const publish = src.split("\n").filter((line) => line.includes('publish: { provider: "github"'))
+    expect(publish.length).toBe(2) // beta + prod;空集会让下面的逐行断言空转
+    for (const line of publish) expect(line).toContain('owner: "impharaon", repo: "alpha-code"')
   })
   test("URL schemes(opencode 深链 + codepuppy auth)", () => {
     const src = read("packages/ui-mac/src/shared/route-manifest.ts")
@@ -208,8 +216,8 @@ describe("AC3 提示词与技能文案 — 模型上下文里的品牌串", () =
       expect(read(f).includes("Code Puppy")).toBe(true)
     }
     expect(read("packages/ui-mac/resources/factory-skills/customize-codepuppy/SKILL.md")).toContain("# Customize Code Puppy")
-    // repo 名是身份不是展示:sync 指令仍指向 jinjunnn/alpha-code
-    expect(read("packages/ui-mac/resources/skills/codepuppy-upstream-sync/SKILL.md")).toContain("gh repo sync jinjunnn/alpha-code")
+    // repo 名是身份不是展示:sync 指令指向当前属主的 impharaon/alpha-code(#1854 随仓库更名迁移)
+    expect(read("packages/ui-mac/resources/skills/codepuppy-upstream-sync/SKILL.md")).toContain("gh repo sync impharaon/alpha-code")
   })
   test("prompt-rebrand to 侧(REBRAND_TO + 自指首句)", () => {
     const src = read("packages/ext/src/prompt-rebrand.ts")

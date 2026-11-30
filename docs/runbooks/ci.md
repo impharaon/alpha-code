@@ -216,7 +216,7 @@ gate run
 |---|---|---|
 | **`codepuppy-ci`** | 本仓 CI(上面三关) | `push` / `pull_request` → `alpha`;也可 `workflow_dispatch` |
 | **`sync-upstream`** | 只读 candidate:合并上游、跑 guard/tripwire/引擎冒烟,产出待推送的 bundle artifact,**全程无推送凭据** | 定时 + 手动 |
-| **`sync-upstream-push`** | 特权推送:只解包并推送 candidate 已验证的提交,不执行任何上游代码 | `workflow_run`(仅当 `sync-upstream` 报告 `success`) |
+| **`sync-upstream-push`** | 特权推送:解包 candidate 的提交,独立核验(上游 dev HEAD + 重算合并)后推送,不执行任何上游代码 | `workflow_run`(仅当 `sync-upstream` 报告 `success`) |
 
 ### 上游同步的信任域拆分(`#899`,SEC)
 
@@ -224,10 +224,18 @@ gate run
 同时持有仓库推送凭据——一次被供应链攻破的上游 commit 理论上能在这段时间内从 `.git/config` 读走
 凭据。现拆成两个 workflow:`sync-upstream`(只读、`permissions: contents: read`、全文件零引用
 `secrets.SYNC_TOKEN`、`actions/checkout` 一律 `persist-credentials: false`)只负责合并与验证,
-成功后把 `dev`/`alpha` 的新提交打成不可变 git-bundle 上传为 artifact;`sync-upstream-push`
-(`permissions: contents: write`)只在前者 `success` 时被 `workflow_run` 触发,下载并校验该
-bundle(逐字比对提交 sha,防篡改),推送凭据仅在最后一步临时配置到 git remote——这个 job 全程
+合并后**在任何执行合并后树代码的步骤之前**(锚点测试、引擎冒烟、上游探针、权威判官与证明;在那之前唯一一次
+`bun install` 只为重生 lockfile,带 `--ignore-scripts`)把 `dev`/`alpha` 的新提交打成不可变 git-bundle、记下
+sha256 并立刻上传为 artifact;`sync-upstream-push`(`permissions: contents: write`)只在前者 `success` 时被
+`workflow_run` 触发,下载 bundle、逐字比对提交 sha,推送凭据仅在最后一步临时配置到 git remote——这个 job 全程
 不执行任何来自 `packages/opencode` / 上游的代码。
+
+`#1860`(SEC):候选 job 打完包之后仍要跑上游代码,所以推送 job 不单信它交来的东西,推送前独立核验两件事
+(`scripts/sync-upstream-verify-candidate.sh`,纯 git):① `git ls-remote` 直接问上游,`new_dev` 必须逐字等于上游
+`dev` 的 HEAD;② 用本 job 检出的 `alpha` 与它 `git merge-tree` 重算合并,候选 `alpha` 的树必须相同(含
+`.github/workflows/**` 在内的每一条路径;只有冲突分支里重生的 `bun.lock` 与取我方的 `CHANGELOG.md` 例外)。
+任一条不成立 ⇒ 不推。全自动,没有人工环节。已知代价:上游 `dev` 在候选跑完、推送核验之前又前进了 ⇒ 这一次
+不推,下一次同步照常。
 
 - **分支保护 required contexts —— 幽灵 context 已消,记录落在仓内**(`#717`,2026-08-10 复核)。
   `alpha` 保护当前只要求一个 context:`check` —— 本地门(`git push` 时 `gate`)跑完全量检查后签在

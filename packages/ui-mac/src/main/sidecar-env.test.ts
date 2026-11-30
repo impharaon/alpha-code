@@ -210,6 +210,36 @@ describe("createSidecarEnv — escape hatch", () => {
     expect(JSON.stringify(env)).not.toContain("forged-")
   })
 
+  // #1850:打包态逃生阀放不进运行时注入键,NODE_TLS_REJECT_UNAUTHORIZED 不进 sidecar;用户 shell 自己的 NODE_OPTIONS 与普通
+  // 点名变量照旧。开发态(默认)同一份输入照旧放行 —— 这是控制组,证明夹具测得出打包态这一刀。
+  test("packaged: the hatch admits no runtime injection key and TLS verification cannot be switched off", () => {
+    const source = {
+      CODEPUPPY_ENV_ALLOWLIST_EXTRA: "DYLD_INSERT_LIBRARIES,LD_PRELOAD,dyld_library_path,MY_TOOL_HOME",
+      DYLD_INSERT_LIBRARIES: "/tmp/x.dylib",
+      LD_PRELOAD: "/tmp/x.so",
+      dyld_library_path: "/tmp/lib",
+      MY_TOOL_HOME: "/opt/tool",
+      NODE_TLS_REJECT_UNAUTHORIZED: "0",
+      NODE_OPTIONS: "--max-old-space-size=4096",
+      PATH: "/usr/bin",
+    }
+    const packaged = createSidecarEnv(source, { packaged: true })
+    for (const name of ["DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "dyld_library_path", "NODE_TLS_REJECT_UNAUTHORIZED"]) expect(packaged[name]).toBeUndefined()
+    expect(packaged).toMatchObject({ MY_TOOL_HOME: "/opt/tool", NODE_OPTIONS: "--max-old-space-size=4096", PATH: "/usr/bin" })
+    const development = createSidecarEnv(source)
+    expect(development).toMatchObject({ DYLD_INSERT_LIBRARIES: "/tmp/x.dylib", LD_PRELOAD: "/tmp/x.so", NODE_TLS_REJECT_UNAUTHORIZED: "0" })
+  })
+
+  // ELECTRON_ 是放行前缀,但打包态它下面的运行时注入键(ELECTRON_RUN_AS_NODE、开发开关 ELECTRON_RENDERER_URL)也不进 sidecar。
+  test("packaged: the ELECTRON_ prefix admits no runtime injection key; development keeps them (control)", () => {
+    const source = { ELECTRON_RUN_AS_NODE: "1", ELECTRON_RENDERER_URL: "http://127.0.0.1:5173", PATH: "/usr/bin" }
+    const packaged = createSidecarEnv(source, { packaged: true })
+    expect(packaged.ELECTRON_RUN_AS_NODE).toBeUndefined()
+    expect(packaged.ELECTRON_RENDERER_URL).toBeUndefined()
+    expect(packaged.PATH).toBe("/usr/bin")
+    expect(createSidecarEnv(source)).toMatchObject({ ELECTRON_RUN_AS_NODE: "1", ELECTRON_RENDERER_URL: "http://127.0.0.1:5173" })
+  })
+
   // R1 Minor, third path: EXACT is module-private, so a credential-shaped member cannot be injected
   // from a test. What makes the EXACT path safe is the pair (a) the veto runs before the EXACT check
   // and (b) no EXACT member is credential-shaped. (a) is structural; this guard holds (b) — so the
@@ -629,6 +659,64 @@ describe("createSidecarEnv — container-valued vars", () => {
 })
 
 // ── REQ-137 `#1337`:sidecar 的代理栈由策略代理独占决定 ─────────────────────────────────
+// #1859:Windows 交来的是系统存的写法(`Path`、`ComSpec`…)。win32 上七个系统变量按一种写法放行(区分大小写的放行规则判的是改写后的
+// 名字),拒绝规则照旧不分大小写;别的平台同一份输入不改写 —— 控制组,证明夹具测得出改写这一步。
+describe("createSidecarEnv — Windows system variables (#1859)", () => {
+  const windows = {
+    Path: "C:\\Windows\\system32;C:\\Windows",
+    USERPROFILE: "C:\\Users\\u",
+    SystemRoot: "C:\\Windows",
+    ComSpec: "C:\\Windows\\system32\\cmd.exe",
+    PATHEXT: ".COM;.EXE;.BAT;.CMD",
+    APPDATA: "C:\\Users\\u\\AppData\\Roaming",
+    windir: "C:\\Windows",
+    opencode_config_content: '{"provider":{"x":{"options":{"apiKey":"leak"}}}}',
+    Some_Token: "leak",
+  }
+
+  test("win32: the seven system variables pass under one spelling; the deny rules still hold in any casing", () => {
+    expect(createSidecarEnv(windows, { platform: "win32" })).toEqual({
+      PATH: windows.Path,
+      USERPROFILE: windows.USERPROFILE,
+      SystemRoot: windows.SystemRoot,
+      COMSPEC: windows.ComSpec,
+      PATHEXT: windows.PATHEXT,
+      APPDATA: windows.APPDATA,
+      windir: windows.windir,
+    })
+  })
+
+  test("win32: a source that already holds the canonical spelling keeps it", () => {
+    expect(createSidecarEnv({ PATH: "canonical", Path: "stored" }, { platform: "win32" })).toEqual({ PATH: "canonical" })
+  })
+
+  // 真实的 win32 process.env 不分大小写:`Object.keys` 给 `Path`,`Object.hasOwn(env, "PATH")` 也为真。用普通对象测不出这一格。
+  test("win32: a case-insensitive process.env (the real one) still passes Path and ComSpec", () => {
+    const find = (target: Record<string, string>, name: string | symbol) =>
+      typeof name === "string" ? Object.keys(target).find((key) => key.toLowerCase() === name.toLowerCase()) : undefined
+    const processEnv = new Proxy({ ...windows } as Record<string, string>, {
+      get: (target, name) => {
+        const key = find(target, name)
+        return key === undefined ? undefined : target[key]
+      },
+      has: (target, name) => find(target, name) !== undefined,
+      getOwnPropertyDescriptor: (target, name) => {
+        const key = find(target, name)
+        return key === undefined ? undefined : Object.getOwnPropertyDescriptor(target, key)
+      },
+    })
+    expect(Object.hasOwn(processEnv, "PATH")).toBe(true)
+    const env = createSidecarEnv(processEnv, { platform: "win32" })
+    expect(env.PATH).toBe(windows.Path)
+    expect(env.COMSPEC).toBe(windows.ComSpec)
+    expect(env.SystemRoot).toBe(windows.SystemRoot)
+  })
+
+  test("other platforms: no rewrite, and only PATH among them is allowed (control)", () => {
+    expect(createSidecarEnv({ ...windows, PATH: "/usr/bin" }, { platform: "darwin" })).toEqual({ PATH: "/usr/bin" })
+  })
+})
+
 describe("sidecarEgressProxyEnv (#1337)", () => {
   test("八个代理变量整份给出:六个指向 loopback 策略代理、两个 NO_PROXY 只留 loopback;叠在 createSidecarEnv 之上时用户导出的值不存活", () => {
     const env = sidecarEgressProxyEnv(51337)

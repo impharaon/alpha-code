@@ -26,6 +26,13 @@
 //
 // DEBUG and LD_PRELOAD, which the old copy-everything implementation deleted case-by-case, now fall
 // out via default-deny like everything else.
+//
+// Packaged app (#1850): the hatch no longer admits runtime injection keys (DYLD_* / LD_* / … —
+// env-injection-guard.ts), and NODE_TLS_REJECT_UNAUTHORIZED never reaches the sidecar, so no
+// inherited value can switch the engine's TLS verification off. A NODE_OPTIONS exported by the
+// user's own shell still passes through EXACT, as in a development run.
+
+import { isRuntimeInjectionKey } from "./env-injection-guard"
 
 const EXACT = new Set([
   // POSIX/system basics the server, node, git and package managers need
@@ -222,7 +229,17 @@ export function isSecretish(name: string): boolean {
 // 所以它与 OPENCODE_CONFIG_CONTENT 同列,永不继承。
 const NEVER_INHERIT = new Set(["opencode_config_content", "opencode_flags"])
 
-export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+// #1859:Windows 的环境变量不分大小写,Object.entries() 给的是系统存的写法(`Path`、`ComSpec`、`SystemRoot`、`windir`)。
+// 下面七个是 win32 上 node、cmd.exe 与子进程必需的系统变量;win32 上先把它们的键改写成这一种写法,再走(区分大小写的)放行规则
+// —— 放行判的仍是确定的一个名字(I3 不变:不把 ALLOW 改成不分大小写),main 自己读 `sidecarEnv.PATH` 也读得到。同一来源里已有这个
+// 写法本身时以它为准。别的平台不改写,也不放行除 PATH 外的这几个名字。
+const WINDOWS_SYSTEM = ["PATH", "USERPROFILE", "SystemRoot", "COMSPEC", "PATHEXT", "APPDATA", "windir"]
+const WINDOWS_CANONICAL = new Map(WINDOWS_SYSTEM.map((name) => [name.toLowerCase(), name]))
+const WINDOWS_SYSTEM_NAMES: ReadonlySet<string> = new Set(WINDOWS_SYSTEM)
+
+export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env, options: { packaged?: boolean; platform?: NodeJS.Platform } = {}): Record<string, string> {
+  const packaged = options.packaged === true
+  const win32 = (options.platform ?? process.platform) === "win32"
   const extra = new Set(
     (source.CODEPUPPY_ENV_ALLOWLIST_EXTRA ?? "")
       .split(",")
@@ -231,8 +248,14 @@ export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env): Recor
   )
 
   const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries(source)) {
+  // 真实的 win32 process.env 不分大小写:`Object.hasOwn(env, "PATH")` 在只存了 `Path` 时也为真。「来源里已有这个写法本身」
+  // 只能按 Object.entries 给出的键逐字判。
+  const entries = Object.entries(source)
+  const present = new Set(entries.map(([stored]) => stored))
+  for (const [stored, value] of entries) {
     if (value === undefined) continue
+    const key = win32 ? (WINDOWS_CANONICAL.get(stored.toLowerCase()) ?? stored) : stored
+    if (key !== stored && present.has(key)) continue
     // Both DENY rules come FIRST and are case-insensitive (SECRETISH via /i, NEVER_INHERIT via the
     // lowercased compare), so they hold on every path — including the escape hatch — under any
     // casing the OS hands us. The ALLOW rules stay case-sensitive: that can only ever admit FEWER
@@ -241,7 +264,11 @@ export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env): Recor
     if (isSecretish(key)) continue
     if (NEVER_INHERIT.has(key.toLowerCase())) continue
     if (key.toUpperCase().startsWith(CODEPUPPY_PREFIX) && key !== ALLOWLIST_EXTRA) continue
-    const allowed = extra.has(key) || EXACT.has(key) || PREFIXES.some((prefix) => key.startsWith(prefix))
+    if (packaged && key.toUpperCase() === "NODE_TLS_REJECT_UNAUTHORIZED") continue
+    // 打包态:运行时注入键(ELECTRON_ 前缀等)不经任何放行规则进 sidecar,前缀放行也不行;用户 shell 自己的 NODE_OPTIONS 照旧。
+    if (packaged && isRuntimeInjectionKey(key) && key.toUpperCase() !== "NODE_OPTIONS") continue
+    const hatch = extra.has(key) && !(packaged && isRuntimeInjectionKey(key))
+    const allowed = hatch || EXACT.has(key) || (win32 && WINDOWS_SYSTEM_NAMES.has(key)) || PREFIXES.some((prefix) => key.startsWith(prefix))
     if (!allowed) continue
     env[key] = String(value)
   }

@@ -9,6 +9,7 @@ import type { TitlebarTheme } from "../preload/types"
 import { trackDeepLinkRenderer } from "./deep-links"
 import { exportDebugLogs, write as writeLog } from "./logging"
 import { cspPlatformEligible } from "./platform"
+import { devSwitch } from "./env-injection-guard"
 import { corsRelaxAllowed, createCodePuppyOriginRegistry, RENDERER_CSP } from "./renderer-security"
 import { engineConnectionFor, withEngineRequestAuthorization, type EngineConnection } from "./engine-authorization"
 import { HTML_PREVIEW_SCHEME } from "../shared/html-preview"
@@ -37,9 +38,10 @@ const jsCallStacksDocumentPolicy = "include-js-call-stacks-in-crash-reports"
 
 // C24:CORS 放宽收敛 + 打包态 CSP(纯逻辑在 renderer-security.ts)。CSP 仅打包态注入(dev 的
 // vite/HMR 需要宽松环境);平台资格经 seam(darwin 原状 + win32 纳入,ADR-026 §5 加固面对齐;
-// WSL 非回环地址风险与真机批验证注记见 platform/index.cspPlatformEligible);逃生 CODEPUPPY_CSP_DISABLE=1。
+// WSL 非回环地址风险与真机批验证注记见 platform/index.cspPlatformEligible)。#1850:打包态没有环境逃生门 —— 本机别的进程
+// 不能借一个环境变量关掉 CSP。
 const rendererCsp = RENDERER_CSP
-const shouldInjectCsp = () => app.isPackaged && cspPlatformEligible() && process.env.CODEPUPPY_CSP_DISABLE !== "1"
+const shouldInjectCsp = () => app.isPackaged && cspPlatformEligible()
 
 // #898(SEC):唯一的 registered-origin 集合实例,只活在本模块闭包里 —— 从不经 preload/ipc.ts
 // 暴露写入口,renderer/扩展代码结构上无法自行注册。当前没有任何调用方往里 register(内嵌
@@ -273,16 +275,17 @@ export function createMainWindow() {
     win.show()
   })
 
-  // alpha-code dev verification hook (env-gated, no effect in normal use):
+  // alpha-code dev verification hook (env-gated, never read by a packaged app — #1850):
   // CODEPUPPY_SHOT=<png> captures the rendered window after CODEPUPPY_SHOT_DELAY ms then quits.
-  if (process.env.CODEPUPPY_SHOT) {
+  const shot = devSwitch("CODEPUPPY_SHOT", app.isPackaged)
+  if (shot) {
     setTimeout(
       async () => {
         try {
           const { writeFile } = await import("node:fs/promises")
           // optional: click the "open project" button so we capture the populated
           // project view (the picker is short-circuited by CODEPUPPY_OPEN_DIR).
-          if (process.env.CODEPUPPY_OPEN_DIR) {
+          if (devSwitch("CODEPUPPY_OPEN_DIR", app.isPackaged)) {
             const r = await win.webContents
               .executeJavaScript(
                 `(()=>{
@@ -308,8 +311,8 @@ export function createMainWindow() {
           }
           // optional: click a button by visible text before capture (e.g. open the Extension Hub),
           // so we can screenshot a surface that needs one interaction. Env-gated, no normal effect.
-          if (process.env.CODEPUPPY_SHOT_CLICK) {
-            const want = process.env.CODEPUPPY_SHOT_CLICK
+          const want = devSwitch("CODEPUPPY_SHOT_CLICK", app.isPackaged)
+          if (want) {
             const clicked = await win.webContents
               .executeJavaScript(
                 `(()=>{const want=${JSON.stringify(want)};` +
@@ -324,18 +327,19 @@ export function createMainWindow() {
           // optional: force the color scheme (light|dark) before capture, so dev verification can
           // shoot both modes deterministically without toggling the OS appearance. codepuppy-ui tokens
           // and opencode's CSS both key off documentElement[data-color-scheme]. Env-gated, no normal effect.
-          if (process.env.CODEPUPPY_SHOT_SCHEME) {
+          const scheme = devSwitch("CODEPUPPY_SHOT_SCHEME", app.isPackaged)
+          if (scheme) {
             await win.webContents
               .executeJavaScript(
-                `document.documentElement.dataset.colorScheme=${JSON.stringify(process.env.CODEPUPPY_SHOT_SCHEME)};` +
+                `document.documentElement.dataset.colorScheme=${JSON.stringify(scheme)};` +
                   `getComputedStyle(document.documentElement).getPropertyValue('--a-bg-subtle');`,
               )
               .catch((e) => "err:" + e.message)
             await new Promise((res) => setTimeout(res, 700))
           }
           const img = await win.webContents.capturePage()
-          await writeFile(process.env.CODEPUPPY_SHOT as string, img.toPNG())
-          console.log("[codepuppy-shot]", process.env.CODEPUPPY_SHOT, JSON.stringify(img.getSize()))
+          await writeFile(shot, img.toPNG())
+          console.log("[codepuppy-shot]", shot, JSON.stringify(img.getSize()))
         } catch (e) {
           console.error("[codepuppy-shot] failed", e)
         } finally {
@@ -343,7 +347,7 @@ export function createMainWindow() {
           app.exit(0)
         }
       },
-      Number(process.env.CODEPUPPY_SHOT_DELAY ?? 18000),
+      Number(devSwitch("CODEPUPPY_SHOT_DELAY", app.isPackaged) ?? 18000),
     )
   }
 
@@ -442,7 +446,7 @@ export function registerRendererProtocol() {
 }
 
 function loadWindow(win: BrowserWindow, html: string) {
-  const devUrl = process.env.ELECTRON_RENDERER_URL
+  const devUrl = devSwitch("ELECTRON_RENDERER_URL", app.isPackaged)
   if (devUrl) {
     const url = new URL(html, devUrl)
     void win.loadURL(url.toString())
@@ -611,7 +615,8 @@ function isRendererUrl(value?: string, html = false) {
   const url = new URL(value)
   if (html && !url.pathname.endsWith(".html")) return false
   if (url.protocol === `${rendererProtocol}:` && url.host === rendererHost) return true
-  const devUrl = process.env.ELECTRON_RENDERER_URL
+  // #1850:打包态只有 oc://renderer 是可信渲染页 —— 环境里的开发地址不进导航、权限与 CSP 的判定。
+  const devUrl = devSwitch("ELECTRON_RENDERER_URL", app.isPackaged)
   if (!devUrl || !URL.canParse(devUrl)) return false
   return url.origin === new URL(devUrl).origin
 }

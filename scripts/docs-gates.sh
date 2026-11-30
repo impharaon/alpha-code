@@ -36,32 +36,47 @@ docs_gate_nul() {
 
 # [8/14] 改动过的 Markdown 的相对链接(与 CI 的 docs gate 同口径:相对 origin/alpha 的提交 delta
 # ∪ 未提交工作树改动 ∪ 未跟踪文件,再滤成 *.md;一个都没有 ⇒ no-op)。
+# `#1856`:拿不到 origin/alpha(或任何一次列文件的 git 失败)⇒ 本步红,不当成「没有 Markdown 改动」;
+# 路径一条一行读进数组再逐个交出去(带空格、非 ASCII 的文件名不被拆开或转义成不存在的路径 ——
+# check-doc-links.py 对不存在的路径静默跳过,拆坏的名字等于没检查)。
 docs_gate_links() {
-  local md_committed md_worktree md_untracked md_list
-  md_committed="$(git diff --name-only --diff-filter=d origin/alpha...HEAD -- '*.md' 2>/dev/null || true)"
-  md_worktree="$(git diff --name-only --diff-filter=d HEAD -- '*.md' 2>/dev/null || true)"
-  md_untracked="$(git ls-files --others --exclude-standard -- '*.md' 2>/dev/null || true)"
-  md_list="$(printf '%s\n%s\n%s\n' "$md_committed" "$md_worktree" "$md_untracked" | sed '/^$/d' | sort -u)"
+  local md_committed md_worktree md_untracked differing path
+  local -a md_files=()
+  if ! md_committed="$(git -c core.quotePath=false diff --name-only --diff-filter=d origin/alpha...HEAD -- '*.md')"; then
+    echo "    ✗ 拿不到 origin/alpha...HEAD 的改动(origin/alpha 不在或与 HEAD 没有共同祖先)—— 无从判断改了哪些 Markdown,本步作废(不是通过)"
+    return 1
+  fi
+  if ! md_worktree="$(git -c core.quotePath=false diff --name-only --diff-filter=d HEAD -- '*.md')" ||
+    ! md_untracked="$(git -c core.quotePath=false ls-files --others --exclude-standard -- '*.md')"; then
+    echo "    ✗ 列不出工作树里改动/未跟踪的 Markdown —— 本步作废(不是通过)"
+    return 1
+  fi
+  while IFS= read -r path; do
+    [ -n "$path" ] && md_files+=("$path")
+  done <<<"$(printf '%s\n%s\n%s\n' "$md_committed" "$md_worktree" "$md_untracked" | sed '/^$/d' | sort -u)"
   local parent
   if ! parent="$(docs_gate_upstream_parent)"; then
     echo "    ✗ 认不出上游父 —— 本步作废(不是通过)"
     return 1
   fi
-  if [ -n "$parent" ] && [ -n "$md_list" ]; then
+  if [ -n "$parent" ] && [ "${#md_files[@]}" -gt 0 ]; then
     # 只留与上游父不同的(含上游没有的);未跟踪文件 git diff 看不见,按新增照留。
-    local differing
-    # shellcheck disable=SC2086
-    differing="$(git diff --name-only "$parent" -- $md_list 2>/dev/null || true)"
-    md_list="$(printf '%s\n%s\n' "$differing" "$md_untracked" | sed '/^$/d' | sort -u)"
+    if ! differing="$(git -c core.quotePath=false diff --name-only "$parent" -- "${md_files[@]}")"; then
+      echo "    ✗ 比不了与上游父 ${parent:0:10} 的差异 —— 本步作废(不是通过)"
+      return 1
+    fi
+    md_files=()
+    while IFS= read -r path; do
+      [ -n "$path" ] && md_files+=("$path")
+    done <<<"$(printf '%s\n%s\n' "$differing" "$md_untracked" | sed '/^$/d' | sort -u)"
     echo "    · 上游父 ${parent:0:10}:与它逐字节相同的 Markdown 不判"
   fi
-  if [ -z "$md_list" ]; then
+  if [ "${#md_files[@]}" -eq 0 ]; then
     echo "    ✓ no Markdown changed — docs gate is a no-op (与 CI 同)"
     return 0
   fi
-  # shellcheck disable=SC2086
-  if python3 scripts/check-doc-links.py $md_list; then
-    echo "    ✓ docs links ($(echo "$md_list" | wc -l | tr -d ' ') 个 Markdown)"
+  if python3 scripts/check-doc-links.py "${md_files[@]}"; then
+    echo "    ✓ docs links (${#md_files[@]} 个 Markdown)"
   else
     echo "    ✗ broken relative links"
     return 1

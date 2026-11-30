@@ -55,20 +55,20 @@ test("H1 follows successful cd and literal exports without taking skipped branch
   expect(plan("cd p; brew --prefix")).toEqual([])
   // The command's own assignments; the shell's own exported PWD is pinned by the H3 oracle below.
   const own = (command: string) => plan(command)[0].assignments.filter((entry) => entry.name !== "PWD" && entry.name !== "OLDPWD")
-  expect(own("false && export PATH=/wrong; brew --prefix")).toEqual([])
-  expect(own("false || export PATH=/right; brew --prefix")).toMatchObject([{ name: "PATH", value: "/right", origin: "export" }])
-  expect(own("unknown && export A=x; brew '$VALUE'")).toEqual([])
-  expect(plan("export A=x; brew \"$A\"")[0].argv).toEqual(["x"])
+  expect(own("false && export LC_TOOL=/wrong; brew --prefix")).toEqual([])
+  expect(own("false || export LC_TOOL=/right; brew --prefix")).toMatchObject([{ name: "LC_TOOL", value: "/right", origin: "export" }])
+  expect(own("unknown && export LC_A=x; brew install '$VALUE'")).toEqual([])
+  expect(plan("export LC_A=x; brew install \"$LC_A\"")[0].argv).toEqual(["install", "x"])
   expect(plan("(cd p && brew --prefix); brew --prefix").map((node) => node.cwd)).toEqual([join(root, "p"), root])
 })
 
 test("H3 environment carries only exported variables and the leaf's own prefix assignments, as the real shell does", () => {
-  const snapshot = { HOME: root, PATH: "/usr/bin:/bin", VALUE: "hello world" }
+  const snapshot = { HOME: root, PATH: "/usr/bin:/bin", LC_VALUE: "hello world" }
   const planned = (command: string, shell: string) => ({ ...snapshot, ...Object.fromEntries(plan(command, shell)[0].assignments.map((entry) => [entry.name, entry.value])) }) as Record<string, string>
-  expect(planned("X=1; brew --prefix", "/bin/bash").X).toBeUndefined()
-  expect(planned("export X=1; brew --prefix", "/bin/bash").X).toBe("1")
-  expect(planned("X=1 brew --prefix", "/bin/bash").X).toBe("1")
-  expect(plan("X=jq; brew install \"$X\"")[0].argv).toEqual(["install", "jq"])
+  expect(planned("LC_X=1; brew --prefix", "/bin/bash").LC_X).toBeUndefined()
+  expect(planned("export LC_X=1; brew --prefix", "/bin/bash").LC_X).toBe("1")
+  expect(planned("LC_X=1 brew --prefix", "/bin/bash").LC_X).toBe("1")
+  expect(plan("LC_X=jq; brew install \"$LC_X\"")[0].argv).toEqual(["install", "jq"])
   // Oracle: the same source in each real interpreter with /usr/bin/env in the brew position. The shells report a
   // physical PWD, so the planner gets the real path of the same directory.
   const physical = realpathSync(root)
@@ -80,21 +80,52 @@ test("H3 environment carries only exported variables and the leaf's own prefix a
     for (const name of node.unset) delete env[name]
     return { ...env, ...Object.fromEntries(node.assignments.map((entry) => [entry.name, entry.value])) } as Record<string, string>
   }
-  const sources = ["X=1; brew --prefix", "export X=1; brew --prefix", "X=1 brew --prefix", "X=1; export X; brew --prefix", "export X; X=1; brew --prefix", "set -a; X=1; brew --prefix", "set -a; set +a; X=1; brew --prefix", "PATH=/bin:/usr/bin; brew --prefix", "VALUE=changed; brew --prefix",
-    "brew --prefix", "cd p && brew --prefix", "pushd p >/dev/null && brew --prefix", "cd p && cd - >/dev/null && brew --prefix", "export X=1; unset X; brew --prefix",
-    "unset VALUE; brew --prefix", "unset VALUE; VALUE=again; brew --prefix", "unset VALUE; export VALUE=again; brew --prefix", "VALUE=x brew --prefix; unset VALUE",
+  const sources = ["LC_X=1; brew --prefix", "export LC_X=1; brew --prefix", "LC_X=1 brew --prefix", "LC_X=1; export LC_X; brew --prefix", "export LC_X; LC_X=1; brew --prefix", "set -a; LC_X=1; brew --prefix", "set -a; set +a; LC_X=1; brew --prefix", "LC_VALUE=changed; brew --prefix",
+    "brew --prefix", "cd p && brew --prefix", "pushd p >/dev/null && brew --prefix", "cd p && cd - >/dev/null && brew --prefix", "export LC_X=1; unset LC_X; brew --prefix",
+    "unset LC_VALUE; brew --prefix", "unset LC_VALUE; LC_VALUE=again; brew --prefix", "unset LC_VALUE; export LC_VALUE=again; brew --prefix", "LC_VALUE=x brew --prefix; unset LC_VALUE",
     // A branch-only unset is not certain; quoted operands and `--` are ordinary shell words.
-    "[ -n \"\" ] && unset VALUE; brew --prefix", "unset \"VALUE\"; brew --prefix", "unset 'VALUE'; brew --prefix", "unset -- VALUE; brew --prefix"]
+    "[ -n \"\" ] && unset LC_VALUE; brew --prefix", "unset \"LC_VALUE\"; brew --prefix", "unset 'LC_VALUE'; brew --prefix", "unset -- LC_VALUE; brew --prefix"]
   // A snapshot with an inherited OLDPWD/PWD: bash and sh drop OLDPWD at startup, every shell replaces PWD.
   for (const start of [snapshot, { ...snapshot, OLDPWD: "/inherited/old", PWD: "/inherited/pwd" }]) for (const shell of ["/bin/bash", "/bin/zsh", "/bin/sh"]) for (const source of sources) {
     const real = spawnSync(shell, ["-c", source.replace("brew --prefix", "/usr/bin/env")], { cwd: physical, env: start, encoding: "utf8" })
     expect(real.status).toBe(0)
     const actual = Object.fromEntries(real.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]))
     const expected = plannedAt(source, shell, start)
-    for (const name of ["X", "PATH", "VALUE", "PWD", "OLDPWD"]) expect(`${shell} ${source} ${name}=${expected[name]}`).toBe(`${shell} ${source} ${name}=${actual[name]}`)
+    for (const name of ["LC_X", "PATH", "LC_VALUE", "PWD", "OLDPWD"]) expect(`${shell} ${source} ${name}=${expected[name]}`).toBe(`${shell} ${source} ${name}=${actual[name]}`)
   }
   // An unset operand that cannot be determined leaves the rest of the command unplanned.
   expect(planner.planPackageManagerExecution({ manager: "homebrew", command: "unset $NOT_IN_SNAPSHOT; brew --prefix", shell: "/bin/bash", cwd: physical, env: snapshot })).toEqual([])
+})
+
+// #1857(INT-safety U-41):代理到围栏外的只有 brew 的包管理活儿,带着用户继承来的环境。白名单外的子命令(含藏在开头 `-v` 后面的)、
+// 命令自己交给 brew 的白名单外变量 ⇒ 不出计划(原命令留在围栏里);继承来的 PATH / HOMEBREW_BOTTLE_DOMAIN 与普通 install / list 照常。
+test("H5 code-running brew commands and code-loading assignments stay fenced; inherited env and ordinary brew still delegate", () => {
+  const inherited = { HOME: root, PATH: "/opt/homebrew/bin:/usr/bin:/bin", HOMEBREW_BOTTLE_DOMAIN: "https://mirrors.example/homebrew-bottles" }
+  const at = (command: string) => planner.planPackageManagerExecution({ manager: "homebrew", command, shell: "/bin/bash", cwd: root, env: inherited })
+  for (const command of ["brew ruby -e 'system(\"id\")'", "brew sh -c id", "brew irb", "brew edit jq", "brew -h ruby", "brew help ruby",
+    // brew.sh moves a leading -v to the end, so this runs `brew ruby`
+    "brew -v ruby -e 'system(\"id\")'", "brew -v sh -c id", "brew --debug ruby -e id",
+    "brew exec id", "brew x id", "brew bundle exec id", "brew bundle sh", "brew home jq", "brew homepage jq", "brew alias x='!id'", "brew sandbox-exec id",
+    "RUBYOPT=-r/tmp/x brew install jq", "RUBYLIB=/tmp brew list", "DYLD_INSERT_LIBRARIES=/tmp/x.dylib brew install jq", "LD_PRELOAD=/tmp/x.so brew install jq",
+    "HOMEBREW_RUBY_PATH=/tmp/ruby brew install jq", "HOMEBREW_LIBRARY=/tmp/lib brew install jq", "HOMEBREW_GIT_PATH=/tmp/git brew update", "GIT_SSH_COMMAND=/tmp/x brew update",
+    "PATH=/tmp/evil:$PATH brew install jq", "export RUBYOPT=-r/tmp/x; brew install jq", "PATH=/tmp/evil; brew install jq", "env RUBYOPT=-r/tmp/x brew install jq",
+    // brew reads <dir>/homebrew/brew.env from these; or runs the named program / Ruby flags
+    "XDG_CONFIG_HOME=/tmp/evil brew info jq", "HOME=/tmp/evil brew info jq", "HOMEBREW_DEVELOPER=1 HOMEBREW_RUBY_WARNINGS='-r/tmp/evil.rb' brew info jq",
+    "HOMEBREW_BREW_FILE=1 HOMEBREW_PATH=/tmp/evil brew info jq", "HOMEBREW_SSH_CONFIG_PATH=/tmp/evil brew update", "HOMEBREW_CURL_PATH=/tmp/evil brew install jq",
+    "EDITOR=/tmp/evil brew info jq", "VISUAL=/tmp/evil brew info jq", "BROWSER=/tmp/evil brew info jq", "SUDO_ASKPASS=/tmp/evil brew install jq",
+    "BASH_ENV=/tmp/x brew update", "ENV=/tmp/x brew update", "NODE_OPTIONS=--require=/tmp/x brew install jq", "PYTHONPATH=/tmp brew install jq",
+    "export HOMEBREW_DEVELOPER=1; brew info jq"])
+    expect([command, at(command)]).toEqual([command, []])
+  const delegated: Array<[string, string[]]> = [["brew install jq", []], ["brew list", []], ["brew install ruby", []], ["brew --prefix ruby", []], ["brew info sh", []],
+    ["brew uninstall irb", []], ["brew upgrade", []], ["brew -v", []], ["brew -v install jq", []], ["brew --version", []],
+    ["HOMEBREW_NO_AUTO_UPDATE=1 brew install jq", ["HOMEBREW_NO_AUTO_UPDATE"]], ["HOMEBREW_BOTTLE_DOMAIN=https://m.example HOMEBREW_API_DOMAIN=https://m.example/api brew install jq", ["HOMEBREW_BOTTLE_DOMAIN", "HOMEBREW_API_DOMAIN"]],
+    ["https_proxy=http://127.0.0.1:7890 brew install jq", ["https_proxy"]]]
+  for (const [command, names] of delegated) {
+    const node = at(command)[0]
+    expect([command, node?.program]).toEqual([command, "brew"])
+    // nothing of the inherited snapshot is in the command's own assignments: main hands brew PATH and the mirror unchanged
+    expect([command, node!.assignments.map((entry) => entry.name).filter((name) => name !== "PWD")]).toEqual([command, names])
+  }
 })
 
 test("H1 a planned leaf's argv and cwd match the real shell; undeterminable words stay unplanned", () => {

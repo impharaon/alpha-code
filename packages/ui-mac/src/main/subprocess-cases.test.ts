@@ -11,6 +11,7 @@ const UI_MAC = join(import.meta.dir, "../..")
 type Host = { title: string; cases: string; pass: number; args?: string[]; cwd?: string; timeout: number }
 
 const HOSTS: Host[] = [
+  { title: "updater:签名发行清单与 Windows 手动更新保护", cases: "src/main/updater-wiring.cases.ts", pass: 26, timeout: 30_000 },
   { title: "app-version / build-identity IPC wiring(取值来源 = app.getVersion 实时值与构建事实)", cases: "src/main/app-version-ipc.wiring.cases.ts", pass: 4, timeout: 120_000 },
   { title: "automation IPC cloud-leg cases run green in an isolated child process", cases: "src/main/automation-ipc-delete.cases.ts", pass: 9, timeout: 120_000 },
   { title: "BYOK catalog adoption: envelope, version, unknown provider, option keys, bundled bootstrap (#1556)", cases: "src/main/byok-catalog-adopt.cases.ts", pass: 7, timeout: 60_000 },
@@ -24,7 +25,11 @@ const HOSTS: Host[] = [
   { title: "effective catalog 失败域隔离 + BYOK 目录主权 + 目录硬切(#595 退出条件 4/5,#681,`#1556` V3)+ ac#962 分类码接线 + `#1556` AC1 空态 / AC9 已下载≠已应用", cases: "src/main/codepuppy-platform-catalog.cases.ts", pass: 16, timeout: 120_000 },
   { title: "token renewal hot-applies credentials without restarting the engine; structural renewals confirm only on their own fork", cases: "src/main/credential-hot-apply.cases.ts", pass: 8, timeout: 120_000 },
   { title: "endpoint route authority cases", cases: "src/main/endpoint-route.cases.ts", pass: 7, args: ["--max-concurrency", "2"], timeout: 30_000 },
+  { title: "plugin folder picker ignores CODEPUPPY_OPEN_DIR when packaged (#1850)", cases: "src/main/ext-ipc.cases.ts", pass: 2, timeout: 60_000 },
+  { title: "directory picker ignores CODEPUPPY_OPEN_DIR when packaged; generic store IPC opens only renderer stores (#1850, #1857)", cases: "src/main/ipc.cases.ts", pass: 4, timeout: 60_000 },
   { title: "automation moderation cases run green in an isolated child process", cases: "src/main/moderation-automation.cases.ts", pass: 9, timeout: 120_000 },
+  // CSP 注入只在 darwin / win32(platform seam),别的平台那一条跳过。
+  { title: "packaged renderer origin and CSP take no environment override (#1850)", cases: "src/main/windows.cases.ts", pass: process.platform === "darwin" || process.platform === "win32" ? 3 : 2, timeout: 60_000 },
   { title: "真实语料三个合成数字 + `.bak` 同待 + G18 真实实例 + 六处恒真式登记", cases: "test-component/claude-plugin-import-matrix.cases.ts", pass: 13, timeout: 180_000 },
   { title: "项目扩展信任确认:升级后弹一次、只记进 main 的记录、文案只少那个括号、身份一变再问(ext-trust-check.ipc.cases.ts,14 条)", cases: "test-component/ext-trust-check.ipc.cases.ts", pass: 14, timeout: 180_000 },
   { title: "`local:` 命名空间双向闸(G8)与已装包只读投影的来源维", cases: "test-component/local-package-namespace.cases.ts", pass: 5, timeout: 180_000 },

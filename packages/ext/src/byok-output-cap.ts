@@ -10,7 +10,7 @@
 //   `transform.ts:1418` `maxOutputTokens(model, cap) = Math.min(model.limit.output, cap) || cap`。
 //   · 只写 config `limit.output`:实测 `131072` → **仍 32000**(config 只能往低调,抬不上去);
 //   · 只抬 env `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX`:它是**全局**的,`Math.min(0, env) || env`
-//     会把 env 值发给**每一个**没声明 `limit.output` 的 config 模型 —— 包括本表没有读数的 6 个 BYOK id
+//     会把 env 值发给**每一个**没声明 `limit.output` 的 config 模型 —— 包括本表没有读数的那些 BYOK id(见 BYOK_OUTPUT_CAP_UNREAD)
 //     和用户自己加的自定义节点。而上游对超出自己上限的 `max_tokens` 是**硬 400**(下方实读),
 //     所以「抬 env」= 给一批我们没量过的模型发一个我们没验过的数,方向不安全;它还会改
 //     `session/overflow.ts` 的 compaction 算术。
@@ -25,7 +25,7 @@
 //   ①单独不成立:全是 400 的探针分不出「拒绝」与「探针自己坏了」,②③ 是它的自检。
 //
 // ── fail-closed ──────────────────────────────────────────────────────────────────────
-//   本表**只列实打过的**。目录里另外 6 个 BYOK id(MiniMax / 通义三个 / Kimi 两个)本机无凭据,
+//   本表**只列实打过的**。目录里其余 BYOK id(见 BYOK_OUTPUT_CAP_UNREAD:glm-5.3-flash / MiniMax / 通义 / Kimi)没有直连端点读数,
 //   探不了 ⇒ 不在表里 ⇒ 一个字节都不改,保持今天的 32000。少发不会错,多发是 400。
 //   新增一个 BYOK 模型而忘了量它,`byok-output-cap.test.ts` 的双向漂移锁会红(两个方向都锁:
 //   表里有目录没有 / 目录里有表没有且不在 UNREAD 名单 —— `#1265` 的教训:只锁一个方向等于没锁)。
@@ -51,7 +51,7 @@ export type ByokOutputCapReading = {
    * · `catalog` —— 只有第三方目录 / vendor 文档的读数,**没打过这个端点**。用它是因为本机没有该家
    *   凭据(BYOK 是给第三方用的,凭据本来就不在我们手上),owner 2026-09-07 裁决按网查结论填。
    *   风险是**单向**的:目录值若高于端点真实上限 ⇒ 该模型每一发都是硬 400。所以只在目录值有
-   *   结构性理由**不高于**直连值时才用 —— 见 MiniMax 那条的理由。
+   *   结构性理由**不高于**直连值时才用(v4 目录里目前没有 catalog 级条目)。
    */
   grade: "probed" | "catalog"
 }
@@ -59,21 +59,16 @@ export type ByokOutputCapReading = {
 /** 实读表。**只增实打过的**;改动必须同批更新 `docs/verification/2026-09-07-byok-output-cap/`。 */
 export const BYOK_OUTPUT_CAP_READINGS: readonly ByokOutputCapReading[] = [
   {
+    // #1851:BYOK 目录升到 v4(glm-5.2 / glm-4.5-air 已不在目录里)。glm-5.3 的读数取自 alpha-platform #599 段二
+    // 2026-11-21 对**同一个直连端点**(open.bigmodel.cn paas/v4)的越界探针(99999999,零费用,
+    // docs/verification/2026-11-21-models-599/caps.jsonl),上游自报区间即下面的原文;
+    // 三点里本票只承接了第 ① 点(② 顶格 200、③ +1 必拒没有对 glm-5.3 重打 —— 与 #1352 对 deepseek-flash 的处理同形)。
     engineProviderID: "zhipuai-byok",
-    apiModelID: "glm-5.2",
+    apiModelID: "glm-5.3",
     baseURL: "https://open.bigmodel.cn/api/paas/v4",
     value: 131072,
-    readOn: "2026-09-07",
+    readOn: "2026-11-21",
     selfReported: "max_tokens参数非法：限制数值范围[1,131072]",
-    grade: "probed",
-  },
-  {
-    engineProviderID: "zhipuai-byok",
-    apiModelID: "glm-4.5-air",
-    baseURL: "https://open.bigmodel.cn/api/paas/v4",
-    value: 98304,
-    readOn: "2026-09-07",
-    selfReported: "max_tokens参数非法：限制数值范围[1,98304]",
     grade: "probed",
   },
   {
@@ -100,51 +95,43 @@ export const BYOK_OUTPUT_CAP_READINGS: readonly ByokOutputCapReading[] = [
     selfReported: "Invalid max_tokens value, the valid range of max_tokens is [1, 393216]",
     grade: "probed",
   },
-  {
-    // ⚠️ **catalog 级,没打过这个端点。** 本机无 MINIMAX_API_KEY,而 BYOK 是给第三方用的 ——
-    // 凭据本来就不在我们手上(owner 2026-09-07:「你可以联网查一下吧,我没有全部的 key」)。
-    // 用 OpenRouter 目录读数而不是 vendor 文档页,理由来自 deepseek 那一课(ap#426):vendor 页给的是
-    // 口语值(「384K」),目录给精确整数;而目录值**低于**端点自报(384000 < 393216)。方向对我们有利 ——
-    // OpenRouter 要跨多家 provider 路由,公布的是**取底**后的值,结构上不会高于单一直连端点。
-    // 填低只是输出短,填高才是硬 400。拿到 MINIMAX_API_KEY 后照
-    // docs/verification/2026-09-07-byok-output-cap/probe.py 跑三点探针,升级成 probed 并换成实测原文。
-    engineProviderID: "minimax-byok",
-    apiModelID: "MiniMax-M2",
-    baseURL: "https://api.minimaxi.com/v1",
-    value: 131072,
-    readOn: "2026-09-07",
-    selfReported: "openrouter 目录 minimax/minimax-m2 top_provider.max_completion_tokens=131072(context_length=204800),2026-09-07 实读 /api/v1/models",
-    grade: "catalog",
-  },
 ]
 
 /** 目录里**有**、但**还没有可用读数**的 BYOK 模型。它们保持上游 32000。
  *  这不是"以后再说"的清单,是漂移锁的另一半:目录新增一个 id 而两边都没登记 ⇒ 测试红,
  *  逼一次显式选择(量它,或者写进这里说明为什么量不了)。 */
 export const BYOK_OUTPUT_CAP_UNREAD: readonly { apiModelID: string; why: string }[] = [
-  // 2026-09-07 网查 + 2026-09-08 owner 裁决(#1281:替换成继任 id,不下架)。目录里两个上游已退役的
-  // id 已换掉,所以这里剩下的全是**同一个原因**:本机没有该家凭据。这些 id 上游还在不在,由
-  // `packages/ui-mac/scripts/verify-byok-catalog.ts`(codepuppy-check 第 [11/11] 步)在有 key 时给出答案 ——
-  // 不再靠人肉网查。
+  // #1851:BYOK 目录 v4(2026-11-20)。alpha-platform 的 models.config.json 里这些模型的输出上限读数全部来自
+  // **OpenRouter 目录**(平台代理腿),不是各家**直连端点**自己的话 —— 直连端点可能更低,而超出上限是硬 400,
+  // 所以不拿平台腿的数当直连读数(fail-closed,保持上游 32000)。哪些 id 上游还在不在由
+  // `packages/ui-mac/scripts/verify-byok-catalog.ts`(codepuppy-check 第 [11/11] 步)在有 key 时回答。
   {
-    apiModelID: "qwen3.8-max",
-    why: "阿里文档只给上下文,未公布最大输出;OpenRouter 目录里的是 qwen3.8-max-0902,非同名。无 DASHSCOPE_API_KEY,探不了。(#1281 起由 qwen3.8-max-preview 换来 —— 后者不在阿里当前清单里)",
+    apiModelID: "glm-5.3-flash",
+    why: "平台 2026-11-21 探针量的是同厂 `glm-5.3-flashx`(131072),不是目录里的 `glm-5.3-flash`;不同 id 不借读数。无直连实读",
   },
   {
-    apiModelID: "qwen-plus",
-    why: "同 qwen3.8-max:文档只给上下文(1M),未公布最大输出;目录无同名条目(滚动别名,当代指向未知)",
+    apiModelID: "MiniMax-M3.1-Flash",
+    why: "平台只有 OpenRouter 目录读数(524288),未打过 api.minimaxi.com 直连端点;无 MINIMAX_API_KEY,探不了",
   },
   {
-    apiModelID: "qwen3-coder-plus",
-    why: "同 qwen3.8-max:文档只给上下文(1M),未公布最大输出,目录无同名条目",
+    apiModelID: "MiniMax-M3",
+    why: "平台只有 OpenRouter 目录读数(512000),未打过 api.minimaxi.com 直连端点;无 MINIMAX_API_KEY,探不了",
   },
   {
-    apiModelID: "kimi-k3",
-    why: "Moonshot 当代旗舰(1M 上下文),#1281 起由已退役的 kimi-k2 换来。文档未公布 max_tokens 上限;无 MOONSHOT_API_KEY,探不了",
+    apiModelID: "qwen4-max",
+    why: "平台只有 OpenRouter 目录读数(131072),未打过 dashscope 直连端点;无 DASHSCOPE_API_KEY,探不了",
   },
   {
-    apiModelID: "kimi-k2.6",
-    why: "Moonshot 当代通用型(256k 上下文),#1281 起由已退役的 moonshot-v1-128k 换来。文档未公布 max_tokens 上限;无 MOONSHOT_API_KEY,探不了",
+    apiModelID: "qwen3.7-plus",
+    why: "平台只有 OpenRouter 目录读数(131072),未打过 dashscope 直连端点;无 DASHSCOPE_API_KEY,探不了",
+  },
+  {
+    apiModelID: "qwen3.8-flash",
+    why: "平台没有该模型的任何输出上限读数;无 DASHSCOPE_API_KEY,探不了",
+  },
+  {
+    apiModelID: "kimi-k3.1-pro",
+    why: "平台只有 OpenRouter 目录读数(943718),未打过 api.moonshot.cn 直连端点;无 MOONSHOT_API_KEY,探不了",
   },
 ]
 

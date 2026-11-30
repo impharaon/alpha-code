@@ -1,5 +1,5 @@
 // C24 renderer 安全策略的纯逻辑半边(electron-free,可单测):CORS 放宽范围判定 + CSP 文本。
-// 注入时机(app.isPackaged / 平台闸 / CODEPUPPY_CSP_DISABLE)在 windows.ts。
+// 注入时机(app.isPackaged / 平台闸;#1850 起打包态没有环境逃生门)在 windows.ts。
 //
 // 背景:此前对**所有**响应强注 `ACAO:*` → renderer 可读任意跨域响应,构成 token/会话数据 exfil
 // 通道(册 §7b);收敛为「回环(sidecar HTTP/SSE/PTY)才放宽」。

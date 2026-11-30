@@ -164,6 +164,22 @@ const CASES: Array<{ name: string; summary: AccountSummary | { error: string }; 
     },
   },
   {
+    name: "未订阅+欠费(#1853 有符号余额):余额行负号在货币符号前,chip=免费版",
+    summary: { balanceFen: -50, walletUsedFen: 0, plan: nonePlan, usage: zeroUsage, usageSeries: [] },
+    expected: {
+      chip: "免费版",
+      chipPro: false,
+      rows: {
+        会员订阅: "未订阅",
+        可用余额: "-¥0.50",
+        今日用量: "0",
+        "7 日用量": "0",
+        "近 14 天": "暂无数据",
+      },
+      ctas: ["升级会员", "充值"],
+    },
+  },
+  {
     name: "summary-error:五行占位「—」,chip 维持回落=免费版(不臆测余额)",
     summary: { error: "account fetch failed" },
     expected: {

@@ -587,9 +587,9 @@ const main = Effect.gen(function* () {
   app.commandLine.appendSwitch("proxy-bypass-list", "<-loopback>")
   const features = app.commandLine.getSwitchValue("enable-features")
   app.commandLine.appendSwitch("enable-features", features ? `${jsCallStackFeature},${features}` : jsCallStackFeature)
-  // Dev always exposes CDP for the visual-audit harness; CODEPUPPY_CDP=1 also opens it on a
-  // PACKAGED build so the real-data (logged-in) UI can be screenshot-audited via CDP.
-  if (!app.isPackaged || process.env.CODEPUPPY_CDP === "1") app.commandLine.appendSwitch("remote-debugging-port", "9222")
+  // Dev always exposes CDP for the visual-audit harness. #1850: a packaged build never opens it — an
+  // environment variable must not hand any local process a debugger on the user's real, logged-in app.
+  if (!app.isPackaged) app.commandLine.appendSwitch("remote-debugging-port", "9222")
 
   // 失锁必须在 ready 前 `app.exit(0)`,不能 `app.quit()`(#1571 第 0b 步实测):quit 退出前 Chromium 仍会查
   // 钥匙串,按新应用名查不到就新建一条随机秘密的目标条目,之后的改名迁移被「目标已存在」永久挡住;

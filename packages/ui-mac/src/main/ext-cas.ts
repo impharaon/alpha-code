@@ -1,6 +1,6 @@
 // REQ-102 A(issue #194)—— main-owned content-addressed store(CAS):sha256 → 不可变 blob。
 //
-// 定位(parent jinjunnn/alpha-work#5 / ADR-028 §6 的 REQ-102 接缝):
+// 定位(parent impharaon/alpha-work#5 / ADR-028 §6 的 REQ-102 接缝):
 //   · **media-type-neutral**:blob 只是字节,按 digest 寻址,无扩展名、无格式假设;archive 格式
 //     由 ManifestV2 的 artifact.mediaType 声明(ext-manifest-v2),CAS 层永不解包、永不解释内容;
 //   · **共享层**:root = `<base>/cas`(base = appData/codepuppy-state,**不是** env mutable root)——

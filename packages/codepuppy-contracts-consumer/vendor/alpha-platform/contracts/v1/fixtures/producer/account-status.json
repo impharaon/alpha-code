@@ -38,8 +38,8 @@
       },
       "reserve": {
         "action_id": "model.invoke.chat",
-        "hold_fen": 221,
-        "allowance_leg_fen": 221,
+        "hold_fen": 475,
+        "allowance_leg_fen": 475,
         "wallet_leg_fen": 0
       },
       "admission": {

@@ -71,8 +71,14 @@ const UPSTREAMS = [
     // #1686 / platform#582:前移到平台合并提交 491707f,拿到云任务表单预检的 `AccountStatusV1`
     // 与它的 producer fixture(真路由 + 真 accountApp 采集)。3f2f0dd..491707f 之间已钉文件里只有 wire
     // schema 变,且只增 $defs、不改既有定义 —— 桌面已经在解码的形状一个都没动。
-    repo: "jinjunnn/alpha-platform",
-    commit: "491707fc72694506ca9bd4af24f1daaeb06a2438",
+    //
+    // #1851:前移到平台主线 7b5e4fd,吞下 491707f..7b5e4fd 之间的 wire schema 变更 —— `AccountStatusV1` 的
+    // `tool.video_understand` reserve、11 个视频/供应商拒码、`PriceSnapshotV1.video_understanding` 与
+    // `usage_status="void"`(桌面此前解码线上视频预检即抛 ContractIncompatibleError)。已钉文件里只有 wire schema、
+    // account-status 与 byok-catalog 的 producer fixture 变;byok-catalog 那份不在本 pin。视频理解独立契约仍按
+    // ADR-039 走自己的 pin,本 pin 不混动它。仓库属主一并由旧属主 jinjunnn 改为 impharaon。
+    repo: "impharaon/alpha-platform",
+    commit: "7b5e4fdb35a6fbd095de934399c9f5cc9313f45d",
     lock: "alpha-platform-contract.lock.json",
     vendor: "vendor/alpha-platform",
     sourceEnv: "CODEPUPPY_PLATFORM_CONTRACT_SOURCE",
@@ -143,8 +149,11 @@ const UPSTREAMS = [
     // 与它逐行一致)。桌面远端名表 ⊆ 这份清单由 ui-mac `cloud-remote-names-pin.test.ts` 断言;读的是本 pin
     // 的字节,不是手抄名单。源:alpha-platform PR #567(分支 feat/560-short-tool-names)的 239a7cb —— 平台
     // 维护窗口内以 merge commit 合入,SHA 保持可达;合入后不必重钉,工具集再变才重钉。
-    repo: "jinjunnn/alpha-platform",
-    commit: "239a7cb9f85d618ce3e00bffb70c984960fd306a",
+    //
+    // #1851:前移到平台主线 7b5e4fd(239a7cb 之后 `dispatch` 增 `video-understanding` kind、`account_status` 增 task 取值);
+    // 仓库属主一并改为 impharaon。
+    repo: "impharaon/alpha-platform",
+    commit: "7b5e4fdb35a6fbd095de934399c9f5cc9313f45d",
     lock: "alpha-platform-cloud-mcp.lock.json",
     vendor: "vendor/alpha-platform-cloud-mcp",
     sourceEnv: "CODEPUPPY_PLATFORM_CLOUD_MCP_SOURCE",
@@ -165,8 +174,13 @@ const UPSTREAMS = [
     // b597f0d 之后从未 re-vendor 的端点发现品牌域名切换(web/account → codepuppy.cn)。
     // 随后与扩展包一起前移到同一分支的 40520ef(这三份文件在 6154104..40520ef 之间字节不变),
     // 再前移到 a7f79c6(40520ef..a7f79c6 之间同样字节不变)。
-    repo: "jinjunnn/alpha-web",
-    commit: "a7f79c667c71b03a4ae54350dd061a116a2c4080",
+    //
+    // #1853 / 官网仓 #326:前移到官网主线 d385197(官网仓 PR #332)。`balanceFen` 放开为有符号整数
+    // (负值 = 欠费,照账本原值上报,不夹成 0);原三份已钉文件里只有账户 schema 这一处字节变。
+    // 同时钉上发布端自己的账户摘要测试向量(vectors.json 与它点名的全部文件),桌面解码器逐条
+    // 消费它们(codepuppy-web-contract-fixtures.test.ts),不再手写一份有效 / 无效样本的替身。
+    repo: "impharaon/alpha-web",
+    commit: "d385197dc4bdb7de158780b949b2cd0b716a3d16",
     lock: "alpha-web-contract.lock.json",
     vendor: "vendor/alpha-web",
     sourceEnv: "CODEPUPPY_WEB_CONTRACT_SOURCE",
@@ -177,6 +191,23 @@ const UPSTREAMS = [
       // The schema itself, so the account decoder's accepted key sets can be bound to the
       // upstream property sets by test rather than restated as a hand-maintained constant.
       "contracts/web-account/account-summary.v1.schema.json",
+      "contracts/web-account/testvectors/vectors.json",
+      "contracts/web-account/testvectors/account-summary.active.valid.json",
+      "contracts/web-account/testvectors/account-summary.none.valid.json",
+      "contracts/web-account/testvectors/account-summary.in-debt.valid.json",
+      "contracts/web-account/testvectors/account-summary.small-credit.valid.json",
+      "contracts/web-account/testvectors/account-summary.future-version.json",
+      "contracts/web-account/testvectors/account-summary.unknown-key.json",
+      "contracts/web-account/testvectors/account-summary.nested-unknown-key.json",
+      "contracts/web-account/testvectors/account-summary.string-balance.json",
+      "contracts/web-account/testvectors/account-summary.fractional-balance.json",
+      "contracts/web-account/testvectors/account-summary.null-balance.json",
+      "contracts/web-account/testvectors/account-summary.fractional-usage.json",
+      "contracts/web-account/testvectors/account-summary.status-mismatch.json",
+      "contracts/web-account/testvectors/account-summary.dev-bypass-status.json",
+      "contracts/web-account/testvectors/account-summary.null-renews-at.json",
+      "contracts/web-account/testvectors/account-summary.bad-date.json",
+      "contracts/web-account/testvectors/account-summary.wrong-schema-id.json",
     ],
   },
   {

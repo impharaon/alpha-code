@@ -441,14 +441,14 @@ describe("AC#2 updater feed 对齐(loud-fail 判定核)", () => {
       verifyUpdaterFeed({
         environment: "prod",
         runtimeChannel: "latest",
-        packaged: { provider: "github", owner: "jinjunnn", repo: "alpha-code" },
+        packaged: { provider: "github", owner: "impharaon", repo: "alpha-code" },
       }).ok,
     ).toBe(true)
     expect(
       verifyUpdaterFeed({
         environment: "beta",
         runtimeChannel: "beta",
-        packaged: { provider: "github", owner: "jinjunnn", repo: "alpha-code", channel: "beta" },
+        packaged: { provider: "github", owner: "impharaon", repo: "alpha-code", channel: "beta" },
       }).ok,
     ).toBe(true)
   })
@@ -463,7 +463,7 @@ describe("AC#2 updater feed 对齐(loud-fail 判定核)", () => {
     const v = verifyUpdaterFeed({
       environment: "prod",
       runtimeChannel: "latest",
-      packaged: { owner: "jinjunnn", repo: "alpha-code", channel: "beta" },
+      packaged: { owner: "impharaon", repo: "alpha-code", channel: "beta" },
     })
     expect(v.ok).toBe(false)
     if (!v.ok) expect(v.reason).toContain("beta")

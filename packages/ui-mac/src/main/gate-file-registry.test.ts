@@ -167,6 +167,10 @@ function manifestRows(): Row[] {
 //     lifecycle,#649 未纳入 CI)—— 2.x 云工具接入由 packages/ext/src/plugin-host.test.ts「权威 · 云工具接入(M3)」承接;
 //   · opencode/test/tool/websearch.test.ts、opencode/test/plugin/trigger.test.ts —— 上游 v1 测试,从来不是本仓的闸门。
 const REFERENCED_BUT_UNREGISTERED: Record<string, string> = {
+  "packages/ui-mac/src/main/codepuppy-byok-keys.test.ts":
+    "钥匙串密钥库自己的功能单测,照常随 ui-mac 测试运行。server.test.ts(#1859 登记为子进程宿主)的注释只是说明它把库的 Electron 接缝换成假钥匙串、库本身不是它的被测对象,不是把判据委派给这个文件。",
+  "packages/ui-mac/src/main/codepuppy-secret-files.test.ts":
+    "密钥文件模块自己的功能单测,照常随 ui-mac 测试运行。server.test.ts(#1859 登记为子进程宿主)的注释只是解释它为何不 mock ./codepuppy-secret-files(全局 mock 曾撞坏这个文件的 import),不是把判据委派给它。",
   "packages/ui-mac/src/main/plugin-mcp-proxy.test.ts":
     "#1776 S-12:plugin-mcp-proxy 模块自己的功能单测(能力绑定的保留、换代与撤销),照常随 ui-mac 测试运行。codepuppy-mcp-runtime.test.ts 的注释只是说明自己的 SSE 用例与它用同一个真实 legacy SDK 对端(同源),不是把判据委派给它;删掉它是这个模块少测了,不是某条仓库级保证消失。",
   "packages/core/test/tool-websearch.test.ts":
@@ -319,7 +323,7 @@ describe("闸门文件登记簿完备性 (#647)", () => {
       for (const [enabled, bad, exit, expected] of [["", "", 2, "=0"], ["1", "", 0, "=1"], ["", "1", 1, "=0"]] as const) {
         const calls = join(fixture, "calls")
         writeFileSync(calls, "")
-        const result = Bun.spawnSync(["bash", join(fixture, "scripts/assert-gate-files.sh")], { env: { ...process.env, CALLS: calls, CODEPUPPY_TEST_SIGNED_FENCE: enabled, BAD_SELF_SKIP: bad } })
+        const result = Bun.spawnSync(["bash", join(fixture, "scripts/assert-gate-files.sh")], { env: { ...process.env, CODEPUPPY_TEST_FILES: undefined, CALLS: calls, CODEPUPPY_TEST_SIGNED_FENCE: enabled, BAD_SELF_SKIP: bad } })
         expect(result.exitCode, result.stderr.toString() + result.stdout.toString()).toBe(exit)
         expect(readFileSync(calls, "utf8").trim().split("\n").at(-1)).toBe(`${expected}\tsrc/main/process-fence-extension-packaged.test.ts`)
       }

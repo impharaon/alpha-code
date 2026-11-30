@@ -1,0 +1,14 @@
+{
+  "balanceFen": 0,
+  "walletUsedFen": 0,
+  "plan": {
+    "id": "none",
+    "status": "dev_bypass"
+  },
+  "usage": {
+    "todayTokens": 0,
+    "weekTokens": 0,
+    "tasksThisMonth": 0
+  },
+  "usageSeries": []
+}

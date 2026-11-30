@@ -711,7 +711,7 @@ export async function spawnLocalServer(
   // REQ-159:围栏计划在 fork **之前**做(试编译失败 / 模块缺失 / 默认工作区不在 ⇒ 抛 ⇒ 这一代被拒,
   // 与上面 codepuppy-secrets sync 失败同一条 fail-closed 路径)。env 先算好:计划要读的 XDG_* / HOME
   // 必须是 sidecar 将拿到的那一份,不是 main 自己的 process.env。
-  const sidecarEnv = createSidecarEnv()
+  const sidecarEnv = createSidecarEnv(process.env, { packaged: electronNs.app.isPackaged })
   // DESIGN-domestic-cloud-connectivity §4.8:随包 ripgrep 的目录追加在 PATH 末尾 —— 用户自己装的 rg 照旧优先;没有时引擎的 which
   // 找到随包这一份,不再从 GitHub 下载。它因此也在用户 shell 命令与 MCP 子进程的 PATH 末尾(只在用户没有 rg 时被用到)。
   sidecarEnv.PATH = [sidecarEnv.PATH, join(resourcesRoot(), "ripgrep")].filter(Boolean).join(delimiter)
@@ -790,6 +790,9 @@ export async function spawnLocalServer(
   if (!fence && process.platform === "darwin")
     throw new Error("process fence plan returned nothing on darwin — sidecar fork refused (an unfenced engine must not start)")
   if (fence?.configFenceRoots) plannedConfigFenceRoots = fence.configFenceRoots
+  // #1859:插件数据根在 fork 之前定下,按与启动文档同一个主目录(exported.home)推导 —— Windows 默认没有 HOME,
+  // 拿 sidecarEnv.HOME 推导会在 fork 之后抛 ERR_INVALID_ARG_TYPE,留下一个永远等不到 start 的子进程。
+  const pluginDataHome = (fence?.roots ?? resolveEngineRoots(sidecarEnv, exported.home)).dataHome
   // DESIGN-local-plugin-install §4.16:命令来源的查找子进程用这一代的同一组 CF 规则与同一个代理端口;C1 另含主进程实际加载的自定义 env 文件。
   if (fence?.configFence && egressProxyPort !== undefined) {
     const envFile = userEnvFile(process.env)
@@ -921,7 +924,7 @@ export async function spawnLocalServer(
   // literal deny keeps it uncovered), which can be issued once more; a second extension for the same directory is
   // harmless (DESIGN-engine-config-fence D14). A definite consume failure, or a failure before any token existed, may retry.
   const possiblyConsumed = new Set<string>()
-  publishPluginDataHome((fence?.roots ?? resolveEngineRoots(sidecarEnv, sidecarEnv.HOME!)).dataHome)
+  publishPluginDataHome(pluginDataHome)
   publishPluginEnvironment(sidecarEnv)
   // The one source of this generation's write roots: the exact profile bytes it applies, parsed by the renderer's
   // module (its allow rules and, after them, the protected deny blocks). An unrecognised form leaves this undefined, and

@@ -346,7 +346,8 @@ export function CodePuppySidebar(props: {
   }
   const fmtTokens = (n: number) =>
     n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : `${n}`
-  const fmtYuan = (fen: number) => `¥${(fen / 100).toFixed(2)}`
+  // Debt (#1853) shows the sign before the currency mark: -¥0.50, not ¥-0.50.
+  const fmtYuan = (fen: number) => `${fen < 0 ? "-" : ""}¥${(Math.abs(fen) / 100).toFixed(2)}`
   const pendingState = () => (summaryState() === "error" ? ("unavailable" as const) : ("pending" as const))
   // Membership display prefers the fetched summary (authoritative); falls back to the JWT's coarse
   // plan claim before the summary lands, so the header chip / footer never contradict the card.

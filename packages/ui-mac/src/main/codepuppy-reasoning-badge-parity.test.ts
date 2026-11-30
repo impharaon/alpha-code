@@ -2,7 +2,7 @@
 //
 // 上一道闸(codepuppy-models.test.ts,#1236)判的是「徽标集合 == 注入 `reasoning:true` 的集合」——
 // 它对的,但它停在 config 这一层。#1239 矩阵实打之后,两个方向都翻了:
-//   ① 有徽标 ⇒ 拿不到档:桌面档位 chip 只读目录 JSON 的 `variants`,deepseek-v4-pro / glm-5.2
+//   ① 有徽标 ⇒ 拿不到档:桌面档位 chip 只读目录 JSON 的 `variants`,deepseek-v4-pro / glm-5.3
 //      (平台 + 直连)在 chip 上一档都选不到,默认发出去的主请求体**零**推理参数(#1266);
 //   ② 无徽标 ⇒ 却在推理:v1 上游 `transform.options()` 不看 `capabilities.reasoning` 就给 gpt-5*
 //      写 `reasoning_effort: medium`、给 zhipuai* 写 `thinking: enabled`(#1267)。

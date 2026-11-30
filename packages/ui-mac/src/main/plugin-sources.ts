@@ -234,6 +234,30 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     await visit("")
     return treeCapture({ kind: "folder", locator: directory }, members)
   }
+  /** One npm distribution, integrity-checked when the registry states it; `version` is an exact version or a dist-tag. */
+  const fetchNpm = async (registry: string, name: string, version: string) => {
+    const metadata = registryDocument(await get(registry + "/" + encodeURIComponent(name) + "/" + encodeURIComponent(version)))
+    if (metadata.name !== name || typeof metadata.version !== "string") throw new SourceChanged()
+    if (!isRecord(metadata.dist) || typeof metadata.dist.tarball !== "string" || typeof metadata.dist.integrity !== "string") throw new SourceError("format", "npm distribution metadata is missing")
+    const bytes = await get(metadata.dist.tarball)
+    const integrity = metadata.dist.integrity.split(/\s+/).find((value) => /^(sha512|sha384|sha256|sha1)-/.test(value))
+    if (!integrity) throw new SourceError("format", "npm integrity is not readable")
+    const separator = integrity.indexOf("-")
+    if (createHash(integrity.slice(0, separator)).update(bytes).digest("base64") !== integrity.slice(separator + 1)) throw new SourceError("format", "npm integrity does not match")
+    return { version: metadata.version, integrity: metadata.dist.integrity, members: (await readArchive(bytes)).members }
+  }
+  /** A Claude marketplace `source: npm` entry: the unpacked package root is the plugin root; nothing in it is installed or run. */
+  const captureMarketplaceNpm = async (source: Extract<MarketplaceEntry["source"], { kind: "npm" }>, provenance: Pick<Source, "ecosystem" | "entryName">, entry: MarketplaceEntry): Promise<Extract<Capture, { materialization: "copy" }>> => {
+    const registry = source.registry ?? NPM_REGISTRY
+    if (/^https:\/\//.test(source.package)) {
+      const members = (await readArchive(await get(source.package))).members
+      return { ...treeCapture({ kind: "marketplace", locator: source.package, repository: source.package, commit: source.version ?? "tarball", pluginPath: "", ...provenance }, members), ...(entry.inline ? { marketplaceEntry: entry.inline } : {}) }
+    }
+    const at = source.package.lastIndexOf("@")
+    const name = at > 0 ? source.package.slice(0, at) : source.package
+    const fetched = await fetchNpm(registry, name, at > 0 ? source.package.slice(at + 1) : source.version ?? "latest")
+    return { ...treeCapture({ kind: "marketplace", locator: registry + "/" + name, repository: registry + "/" + name, commit: fetched.version, pluginPath: "", version: fetched.version, integrity: fetched.integrity, ...provenance }, fetched.members), ...(entry.inline ? { marketplaceEntry: entry.inline } : {}) }
+  }
   /** DESIGN §4.16: run the entry's locator once; copy snapshots the printed directory, link binds it in place. */
   const captureCommand = async (source: CommandPluginSource, provenance: Omit<Source, "locator">): Promise<Capture> => {
     const directory = await (deps.locateCommand ?? (() => Promise.reject(Error(sourceCommandFailure(source.command, "could not run: source commands are unavailable here")))))(source)
@@ -256,15 +280,9 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       const pending = known ?? (async () => {
         if (selected.kind === "captured") return selected.capture()
         if (selected.kind === "npm") {
-          const metadata = registryDocument(await get(NPM_REGISTRY + "/" + encodeURIComponent(selected.name) + "/" + encodeURIComponent(selected.version)))
-          if (metadata.name !== selected.name || metadata.version !== selected.version) throw new SourceChanged()
-          if (!isRecord(metadata.dist) || typeof metadata.dist.tarball !== "string" || typeof metadata.dist.integrity !== "string") throw new SourceError("format", "npm distribution metadata is missing")
-          const bytes = await get(metadata.dist.tarball)
-          const integrity = metadata.dist.integrity.split(/\s+/).find((value) => /^(sha512|sha384|sha256|sha1)-/.test(value))
-          if (!integrity) throw new SourceError("format", "npm integrity is not readable")
-          const separator = integrity.indexOf("-")
-          if (createHash(integrity.slice(0, separator)).update(bytes).digest("base64") !== integrity.slice(separator + 1)) throw new SourceError("format", "npm integrity does not match")
-          return treeCapture({ kind: "npm", locator: selected.name, ecosystem: "opencode", entryName: selected.name, version: selected.version, integrity: metadata.dist.integrity }, (await readArchive(bytes)).members)
+          const fetched = await fetchNpm(NPM_REGISTRY, selected.name, selected.version)
+          if (fetched.version !== selected.version) throw new SourceChanged()
+          return treeCapture({ kind: "npm", locator: selected.name, ecosystem: "opencode", entryName: selected.name, version: selected.version, integrity: fetched.integrity }, fetched.members)
         }
         if (selected.kind === "mcp-registry") {
           const locator = MCP_REGISTRY + "/" + encodeURIComponent(selected.serverName) + "/versions/" + encodeURIComponent(selected.version)
@@ -281,8 +299,10 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         }
         const source = selected.entry.source
         if (source.kind === "unsupported") throw new SourceError("format", "Source cannot be captured")
+        if (source.kind === "npm") return captureMarketplaceNpm(source, { ecosystem: selected.market.ecosystem, entryName: selected.entry.name }, selected.entry)
         const repository = source.kind === "git" ? githubRepository(source.url)! : selected.market.repository
-        const archive = await loadArchive(repository, source.kind === "git" ? source.commit ?? source.ref ?? "refs/heads/main" : "refs/heads/main")
+        // An unpinned Git source follows the repository's default branch, which need not be main.
+        const archive = await loadArchive(repository, source.kind === "git" ? source.commit ?? source.ref ?? "HEAD" : "refs/heads/main")
         if (source.kind === "git" && source.commit && archive.commit !== source.commit) throw new SourceChanged()
         // The entry the user chose must still be the marketplace's declaration, including the command a command source runs.
         if (source.kind === "path" || source.kind === "command") {
@@ -293,7 +313,8 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         }
         if (source.kind === "command") {
           selected.candidate.upstream.commit = archive.commit
-          return captureCommand(source, { kind: "marketplace", repository, commit: archive.commit, ecosystem: selected.market.ecosystem, entryName: selected.entry.name })
+          const captured = await captureCommand(source, { kind: "marketplace", repository, commit: archive.commit, ecosystem: selected.market.ecosystem, entryName: selected.entry.name })
+          return selected.entry.inline ? Object.assign(captured, { marketplaceEntry: selected.entry.inline }) : captured
         }
         const path = source.kind === "path" ? source.path : source.path ?? ""
         const prefix = path ? path + "/" : ""
@@ -302,7 +323,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         const relative = new Map(members.map(([name, member]) => [name.slice(prefix.length), member]))
         const capture = treeCapture({ kind: "marketplace", locator: repository, repository, commit: archive.commit, pluginPath: path, ecosystem: selected.market.ecosystem, entryName: selected.entry.name }, relative)
         selected.candidate.upstream.commit = archive.commit
-        return capture
+        return selected.entry.inline ? { ...capture, marketplaceEntry: selected.entry.inline } : capture
       })()
       captures.set(candidateId, pending)
       return { ok: true, capture: await pending }
@@ -312,7 +333,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         indexes.delete(selected.market.source)
         archives.delete(selected.market.repository + "@refs/heads/main")
         const source = selected.entry.source
-        if (source.kind === "git") archives.delete(githubRepository(source.url)! + "@" + (source.commit ?? source.ref ?? "refs/heads/main"))
+        if (source.kind === "git") archives.delete(githubRepository(source.url)! + "@" + (source.commit ?? source.ref ?? "HEAD"))
       }
       const failure: SourceFailure = { ok: false, code: error instanceof SourceChanged ? "source-changed" : "source-unreachable", detail: error instanceof SourceChanged ? "Selected source changed; search again" : error instanceof SourceCommandFailed ? error.message : "Selected source could not be captured" }
       if (error instanceof SourceDeadline || error instanceof SourceSizeLimit) boundedFailures.set(failure, error instanceof SourceDeadline ? "network" : "format")
@@ -408,25 +429,28 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
           if (entry.source.kind === "unsupported") return []
           const source = entry.source
           const label = capture.source.kind === "folder" ? "local-folder" as const : ecosystem === "claude" ? "claude-marketplace" as const : "codex-marketplace" as const
+          const inline = entry.inline ? { marketplaceEntry: entry.inline } : {}
           if (source.kind === "command") {
             const origin: Omit<Source, "locator"> = capture.source.kind === "folder"
               ? { kind: "folder", ecosystem, entryName: entry.name }
               : { kind: "marketplace", ...(capture.source.repository ? { repository: capture.source.repository } : {}), ...(capture.source.commit ? { commit: capture.source.commit } : {}), ecosystem, entryName: entry.name }
-            return [{ id: issue(() => captureCommand(source, origin)), displayName: entry.name, description: entry.description, source: label }]
+            return [{ id: issue(async () => Object.assign(await captureCommand(source, origin), inline)), displayName: entry.name, description: entry.description, source: label }]
           }
+          if (source.kind === "npm")
+            return [{ id: issue(() => captureMarketplaceNpm(source, { ecosystem, entryName: entry.name }, entry)), displayName: entry.name, description: entry.description, source: label }]
           const prefix = source.kind === "path" ? source.path.replace(/\/$/, "") : source.path ?? ""
           const provenance: Source = capture.source.kind === "folder"
             ? { ...capture.source, ecosystem, entryName: entry.name }
             : { kind: "marketplace", locator: source.kind === "git" ? source.url : capture.source.locator, repository: source.kind === "git" ? source.url : capture.source.repository, commit: source.kind === "git" ? source.commit : capture.source.commit, pluginPath: prefix, ecosystem, entryName: entry.name }
           const id = issue(async () => {
             if (source.kind === "git") {
-              const captured = await this.captureGit(source.url, source.commit ?? source.ref ?? "refs/heads/main", source.path)
-              return { ...captured, source: { ...captured.source, kind: "marketplace", ecosystem, entryName: entry.name } }
+              const captured = await this.captureGit(source.url, source.commit ?? source.ref ?? "HEAD", source.path)
+              return { ...captured, ...inline, source: { ...captured.source, kind: "marketplace", ecosystem, entryName: entry.name } }
             }
             const base = prefix && prefix !== "." ? prefix + "/" : ""
             const nodes = capture.nodes.filter(node => node.path.startsWith(base) && node.path !== prefix).map(node => ({ ...node, path: node.path.slice(base.length) }))
             if (!nodes.length) throw Error("Selected marketplace subtree is missing")
-            return { source: provenance, materialization: "copy" as const, nodes, readFile: (path: string) => capture.readFile(base + path) }
+            return { source: provenance, ...inline, materialization: "copy" as const, nodes, readFile: (path: string) => capture.readFile(base + path) }
           })
           return [{ id, displayName: entry.name, description: entry.description, source: label }]
         })
@@ -542,7 +566,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
                 const repository = entry.source.kind === "git" ? githubRepository(entry.source.url)! : market.repository
                 const candidate: CandidateV1 = {
                   id: "cand_" + randomUUID(), source: market.source, name: entry.name, displayName: entry.name, description: entry.description, kind: "plugin",
-                  upstream: { repository, ...(entry.source.kind === "path" ? { path: entry.source.path } : entry.source.kind === "git" ? { ...(entry.source.path === undefined ? {} : { path: entry.source.path }), ...(entry.source.commit ? { commit: entry.source.commit } : {}) } : {}) },
+                  upstream: { repository, ...(entry.source.kind === "path" ? { path: entry.source.path } : entry.source.kind === "git" ? { ...(entry.source.path === undefined ? {} : { path: entry.source.path }), ...(entry.source.commit ? { commit: entry.source.commit } : {}) } : entry.source.kind === "npm" ? { npm: entry.source.package, ...(entry.source.version ? { version: entry.source.version } : {}) } : {}) },
                 }
                 candidates.set(identity, { kind: "marketplace", entry, candidate, market })
                 return [candidate]

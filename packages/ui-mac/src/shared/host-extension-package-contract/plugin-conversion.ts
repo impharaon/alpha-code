@@ -4,8 +4,8 @@ import { createHash } from "node:crypto"
 import { parse, type ParseError } from "jsonc-parser/lib/esm/main.js"
 import { ConfigMarkdown } from "@opencode/core/config/markdown"
 
-export type { Sha256, RelPath, Json, JsonTemplate, LanguageServer, Source, Provider, TreeNode, LinkedNode, Capture, Text, ToolRule, ModelHint, ArgumentSyntax, SkillDisplay, McpToolDependency, Invocation, SecretNeed, LoginNeed, HookEvent, Hook, Entry, Diagnostic, PluginDefaults, PluginPackage, CopiedPluginPackage, CommandPluginSource, MarketplaceEntry } from "./plugin-package"
-import type { Sha256, RelPath, Json, JsonTemplate, LanguageServer, Source, TreeNode, LinkedNode, Capture, Text, ToolRule, Invocation, McpToolDependency, SkillDisplay, ArgumentSyntax, SecretNeed, LoginNeed, HookEvent, Hook, Entry, Diagnostic, PluginDefaults, PluginPackage, MarketplaceEntry } from "./plugin-package"
+export type { Sha256, RelPath, Json, JsonTemplate, LanguageServer, Source, Provider, TreeNode, LinkedNode, Capture, Text, ToolRule, ModelHint, ArgumentSyntax, SkillDisplay, McpToolDependency, Invocation, SecretNeed, LoginNeed, HookEvent, Hook, Entry, Diagnostic, PluginDefaults, PluginPackage, CopiedPluginPackage, CommandPluginSource, MarketplaceEntry, MarketplaceInline } from "./plugin-package"
+import type { Sha256, RelPath, Json, JsonTemplate, LanguageServer, Source, TreeNode, LinkedNode, Capture, Text, ToolRule, Invocation, McpToolDependency, SkillDisplay, ArgumentSyntax, SecretNeed, LoginNeed, HookEvent, Hook, Entry, Diagnostic, PluginDefaults, PluginPackage, MarketplaceEntry, MarketplaceInline } from "./plugin-package"
 
 export class CaptureError extends Error {
   constructor(readonly code: "invalid-path" | "duplicate-path" | "invalid-node" | "read-failed" | "digest-mismatch", readonly path: string) {
@@ -37,10 +37,17 @@ export function readMarketplace(bytes: Uint8Array, ecosystem: "claude" | "codex"
       diagnostics.push({ path: ecosystem === "codex" ? ".agents/plugins/marketplace.json" : ".claude-plugin/marketplace.json", field: "plugins/" + index, code: "invalid-definition", message: "Marketplace entry has no name" })
       return []
     }
-    return [{ name: entry.name, description: string(entry.description) ?? "", ...(typeof entry.category === "string" ? { category: entry.category } : {}), source: marketplaceSource(ecosystem === "codex" && object(entry.source) && entry.source.source === "local" ? entry.source.path : entry.source) }]
+    const fields = ecosystem === "claude" ? Object.fromEntries(ENTRY_MANIFEST_FIELDS.flatMap(key => entry[key] === undefined ? [] : [[key, entry[key] as Json]])) : {}
+    const inline: MarketplaceInline | undefined = Object.keys(fields).length || (ecosystem === "claude" && entry.strict === false) ? { strict: entry.strict !== false, fields } : undefined
+    return [{ name: entry.name, description: string(entry.description) ?? "", ...(typeof entry.category === "string" ? { category: entry.category } : {}), ...(inline ? { inline } : {}), source: marketplaceSource(ecosystem === "codex" && object(entry.source) && entry.source.source === "local" ? entry.source.path : entry.source) }]
   })
   return { name: string(document.name) ?? "", entries, diagnostics }
 }
+
+/** plugin.json fields a Claude marketplace entry may carry that change what is installed (marketplace-reference "Plugin entries"). */
+const ENTRY_MANIFEST_FIELDS = ["version", "commands", "agents", "skills", "hooks", "outputStyles", "mcpServers", "lspServers", "userConfig", "experimental"] as const
+/** The six component fields strict mode appends to a present plugin.json (themes is not a Code Puppy component). */
+const ENTRY_COMPONENT_FIELDS = ["commands", "agents", "skills", "hooks", "outputStyles", "themes"] as const
 
 type ConvertedPlugin = { package: PluginPackage; replacements: ReadonlyMap<RelPath, Uint8Array>; privateCredentials: ReadonlyMap<string, Uint8Array> }
 type PluginDefinitions = { package: Omit<Extract<PluginPackage, { materialization: "copy" }>, "materialization" | "tree" | "treeDigest">; replacements: Map<RelPath, Uint8Array>; privateCredentials: ReadonlyMap<string, Uint8Array> }
@@ -60,7 +67,7 @@ export async function convertPluginTree(input: Capture): Promise<ConvertedPlugin
     if (!Number.isInteger(node.bytes) || node.bytes < 0 || bytes.length !== node.bytes || sha256(bytes) !== node.digest) throw new CaptureError("digest-mismatch", node.path)
     files.set(node.path, bytes)
   }
-  const converted = pluginDefinitions(files, input.source)
+  const converted = pluginDefinitions(files, input.source, input.marketplaceEntry)
   const tree = input.nodes.map((node): TreeNode => {
     const replacement = converted.replacements.get(node.path)
     return node.kind === "file" && replacement ? { ...node, bytes: replacement.length, digest: sha256(replacement) } : { ...node }
@@ -108,10 +115,15 @@ async function convertLinkedPlugin(input: Extract<Capture, { materialization: "l
   await walk("commands", path => path.endsWith(".md"))
   await walk("agents", path => path.endsWith(".md"))
   let styleRoots: string[] | undefined
-  for (const path of ["plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json"]) {
-    const manifest = (() => { try { return files.has(path) ? parseJson(files.get(path)!, false) : undefined } catch { return undefined } })()
-    if (object(manifest)) for (const root of declaredPaths(manifest.skills, path, "skills", [])) await walk(root, skill)
-    if (object(manifest) && manifest.outputStyles !== undefined) (styleRoots ??= []).push(...declaredPaths(manifest.outputStyles, path, "outputStyles", []))
+  const manifests = ["plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json"].map(path => (() => { try { return files.has(path) ? parseJson(files.get(path)!, false) : undefined } catch { return undefined } })())
+  for (const manifest of [...manifests, input.marketplaceEntry?.fields]) {
+    if (!object(manifest)) continue
+    for (const root of declaredPaths(manifest.skills, "", "skills", [])) await walk(root, skill)
+    for (const field of ["commands", "agents"] as const) for (const root of declaredPaths(manifest[field], "", field, [])) {
+      if (root.endsWith(".md")) await read(root)
+      else await walk(root, path => path.endsWith(".md"))
+    }
+    if (manifest.outputStyles !== undefined) (styleRoots ??= []).push(...declaredPaths(manifest.outputStyles, "", "outputStyles", []))
   }
   // Output styles: Markdown files directly inside output-styles/, or inside (or named by) the manifest's outputStyles paths.
   for (const root of styleRoots ?? ["output-styles"]) {
@@ -121,7 +133,7 @@ async function convertLinkedPlugin(input: Extract<Capture, { materialization: "l
   // Language server file declarations and the root settings.json agent are read through LINKED_DEFINITION_FILES and missing-entry.
   for (;;) {
     // Same path order as a sorted directory walk, so a linked package's entry order does not depend on lookup order.
-    const converted = pluginDefinitions(new Map([...files].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)), input.source)
+    const converted = pluginDefinitions(new Map([...files].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)), input.source, input.marketplaceEntry)
     const missing = converted.package.diagnostics.flatMap(item => item.code === "missing-entry" && !attempted.has(item.path) ? [item.path] : [])
     if (!missing.length) return { ...converted, package: { ...converted.package, materialization: "link", link: { bindingId: input.bindingId, topLevel: [...input.topLevel] } } }
     for (const path of missing) await read(path)
@@ -130,7 +142,7 @@ async function convertLinkedPlugin(input: Extract<Capture, { materialization: "l
 }
 
 /** The one interpretation of a plugin's control definitions, shared by copied and linked captures. */
-function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Source): PluginDefinitions {
+function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Source, entry?: MarketplaceInline): PluginDefinitions {
   const diagnostics: Diagnostic[] = []
   const documents = new Map<string, Record<string, unknown>>()
   const json = (path: string) => {
@@ -149,10 +161,18 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
   const opencode = source.ecosystem === "opencode" || (!source.ecosystem && !portable && !claude && !codexManifest && ([...files.keys()].some(path => /^(?:\.opencode\/|opencode\.jsonc?$)/.test(path)) || files.has("package.json")))
   const codex = !opencode && (source.ecosystem === "codex" || (!source.ecosystem && (!!portable || !claude && !!codexManifest)))
   const manifestPath = opencode ? "package.json" : codex ? portable ? "plugin.json" : ".codex-plugin/plugin.json" : ".claude-plugin/plugin.json"
-  const primary = opencode ? files.has("package.json") ? json("package.json") : undefined : codex ? portable ?? codexManifest : claude
+  // A Claude marketplace entry is the manifest when the plugin has no plugin.json of its own; otherwise strict mode appends its
+  // component fields (or reports the conflict) and its mcpServers/lspServers/userConfig do not apply.
+  const ENTRY_PATH = ".claude-plugin/marketplace.json"
+  const entryAlone = !!entry && !opencode && !codex && !claude && !portable
+  const entryComponents = entry && !entryAlone && !opencode && !codex ? Object.fromEntries(ENTRY_COMPONENT_FIELDS.flatMap(key => entry.fields[key] === undefined ? [] : [[key, entry.fields[key]]])) : {}
+  if (entry && !entry.strict && Object.keys(entryComponents).length) diagnostics.push({ path: ENTRY_PATH, code: "invalid-definition", message: "Plugin has conflicting manifests: both plugin.json and marketplace entry specify components" })
+  const appended = entry?.strict && Object.keys(entryComponents).length ? entryComponents : undefined
+  const primary = opencode ? files.has("package.json") ? json("package.json") : undefined : codex ? portable ?? codexManifest : claude ?? (entryAlone ? entry!.fields : undefined)
   const secondary = opencode ? undefined : codex ? portable ? claude : undefined : portable
   const manifest = primary || secondary ? { ...secondary, ...primary } : undefined
-  const manifests = [{ path: codex ? ".claude-plugin/plugin.json" : "plugin.json", value: secondary }, { path: manifestPath, value: primary }].filter(item => !!item.value)
+  const manifests = [{ path: codex ? ".claude-plugin/plugin.json" : "plugin.json", value: secondary }, { path: entryAlone ? ENTRY_PATH : manifestPath, value: primary }, { path: ENTRY_PATH, value: appended }].filter(item => !!item.value) as { path: string; value: Record<string, unknown> }[]
+  if (entryAlone || appended) documents.set(ENTRY_PATH, JSON.parse(JSON.stringify(entryAlone ? entry!.fields : appended)) as Record<string, unknown>)
   const options: Record<string, import("./plugin-package").PluginOption> = Object.create(null)
   const optionNeeds = new Map<string, SecretNeed>()
   const optionCredentials = new Map<string, Uint8Array>()
@@ -180,7 +200,8 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
   const entries: Entry[] = []
   const scopedHooks: { path: string; value: unknown; scope: Hook["scope"] }[] = []
   const dependencyDefinitions: { name: string; path: string; pointer: string; value: unknown }[] = []
-  const roots = opencode ? ["skills", "skill", ".opencode/skills", ".opencode/skill"] : ["skills", ...manifests.flatMap(item => declaredPaths(item.value?.skills, item.path, "skills", diagnostics))]
+  // Codex's own skill location is .agents/skills; a manifestless tree may use it too.
+  const roots = opencode ? ["skills", "skill", ".opencode/skills", ".opencode/skill"] : ["skills", ...(codex || !manifest ? [".agents/skills"] : []), ...manifests.flatMap(item => declaredPaths(item.value?.skills, item.path, "skills", diagnostics))]
   const loose = !manifest && !opencode ? [...files.keys()].filter(path => /^[^/]+\/SKILL\.md$/.test(path)) : []
   const skillFiles = [...files.keys()].filter((path) => path === "SKILL.md" || (loose.length === 1 && path === loose[0]) || roots.some((root) => path.startsWith(root + "/") && path.endsWith("/SKILL.md")))
   for (const path of skillFiles) {
@@ -230,7 +251,10 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
     for (const path of ["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"]) {
       if (!files.has(path)) continue
       const config = json(path)
-      if (object(config?.mcp)) for (const [name, value] of Object.entries(config.mcp)) definitions.push({ name, path, pointer: "/mcp/" + escapePointer(name), value })
+      // OpenCode 2 nests servers under mcp.servers beside mcp.timeout; the earlier spelling keys servers directly under mcp.
+      const mcp = object(config?.mcp) ? config.mcp : undefined
+      if (mcp && object(mcp.servers)) for (const [name, value] of Object.entries(mcp.servers)) definitions.push({ name, path, pointer: "/mcp/servers/" + escapePointer(name), value })
+      if (mcp) for (const [name, value] of Object.entries(mcp)) if (name !== "servers" && name !== "timeout") definitions.push({ name, path, pointer: "/mcp/" + escapePointer(name), value })
     }
     const modules = new Map([...files.keys()].filter((path) => /^(?:\.opencode\/)?plugins?\/.+\.(?:js|mjs|cjs|ts)$/.test(path)).map((path) => [path, path.split("/").at(-1)!.replace(/\.[^.]+$/, "")]))
     const exports = object(manifest?.exports) ? manifest.exports["."] : undefined
@@ -244,35 +268,42 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
     }
     for (const [path, sourceName] of modules) diagnostics.push({ code: "native-js-plugin", path, sourceName, message: "Code Puppy does not run third-party native plugin code" })
   }
+  // Manifest commands/agents paths (files or directories) supplement the default commands/ and agents/ directories.
+  const componentRoots = (field: "agents" | "commands") => [field, ...manifests.flatMap(item => declaredPaths(item.value?.[field], item.path, field, diagnostics))]
+  const declared = opencode ? [] : [...componentRoots("agents").map(root => ["agent", root] as const), ...componentRoots("commands").map(root => ["command", root] as const)]
   for (const [path, bytes] of files) {
-    const match = path.match(opencode ? /^(?:\.opencode\/)?(agent|command)\/(.+)\.md$/ : /^(agents|commands)\/(.+)\.md$/)
-    if (!match) continue
+    const located = opencode
+      ? (() => { const match = path.match(/^(?:\.opencode\/)?(agents?|commands?)\/(.+)\.md$/); return match ? { kind: match[1]!.startsWith("agent") ? "agent" as const : "command" as const, sourceName: match[2]! } : undefined })()
+      : declared.flatMap(([kind, root]) => path === root && root.endsWith(".md") ? [{ kind, sourceName: root.split("/").at(-1)!.slice(0, -".md".length) }]
+        : path.startsWith(root + "/") && path.endsWith(".md") ? [{ kind, sourceName: path.slice(root.length + 1, -".md".length) }] : [])[0]
+    if (!located) continue
     const instruction = decode(bytes)
     const parsed = ConfigMarkdown.parseOption(instruction)
     if (!parsed) { diagnostics.push({ path, code: "invalid-definition", message: "Markdown definition is invalid" }); continue }
-    const kind = match[1]!.startsWith("agent") ? "agent" : "command"
+    const kind = located.kind
     if (kind === "agent" && parsed.data.hooks !== undefined) scopedHooks.push({ path, value: parsed.data.hooks, scope: { kind, entryId: kind + ":" + path } })
-    entries.push({ kind, id: kind + ":" + path, sourcePath: path, sourceName: match[2]!, instruction: pluginText(instruction, "instruction"), invocation: invocation(parsed.data, kind === "agent" ? "literal" : opencode ? "opencode" : codex ? "codex" : "claude", path, diagnostics) })
+    entries.push({ kind, id: kind + ":" + path, sourcePath: path, sourceName: located.sourceName, instruction: pluginText(instruction, "instruction"), invocation: invocation(parsed.data, kind === "agent" ? "literal" : opencode ? "opencode" : codex ? "codex" : "claude", path, diagnostics) })
   }
   const defaults: PluginDefaults = {}
   const hookFiles = new Set<string>()
   let hookOrder = 0
-  const addHooks = (path: string, value: unknown, scope: Hook["scope"]): void => {
+  const addHooks = (path: string, value: unknown, scope: Hook["scope"], replaced?: ReadonlySet<string>): void => {
+    if (path === ENTRY_PATH && !object(value)) { diagnostics.push({ path, field: "/hooks", code: "unsupported-host-capability", message: "Hooks in a marketplace entry must be an inline object" }); return }
     if (typeof value === "string") {
       const file = value.replace(/^\.\//, "")
       if (!pluginRelativePath(file)) { diagnostics.push({ path, code: "invalid-definition", message: "Hook file must be package-relative" }); return }
       const key = JSON.stringify([file, scope])
       if (hookFiles.has(key)) return
       hookFiles.add(key)
-      addHooks(file, json(file), scope)
+      addHooks(file, json(file), scope, replaced)
       return
     }
-    if (Array.isArray(value)) { for (const item of value) addHooks(path, item, scope); return }
+    if (Array.isArray(value)) { for (const item of value) addHooks(path, item, scope, replaced); return }
     if (!object(value)) { diagnostics.push({ path, code: "invalid-definition", message: "Hook definition must be an object" }); return }
     if (value.modules !== undefined) diagnostics.push({ path, code: "unsupported-host-capability", message: "In-process Claude hook modules require the Claude UI host" })
     const events = object(value.hooks) ? value.hooks : value
     for (const [name, groups] of Object.entries(events)) {
-      if (name === "modules" || name === "description") continue
+      if (name === "modules" || name === "description" || replaced?.has(name)) continue
       const event = PLUGIN_HOOK_EVENTS.find(event => event === name)
       if (!event || !Array.isArray(groups)) { diagnostics.push({ path, sourceName: name, code: "invalid-definition", message: "Hook event definition is invalid" }); continue }
       for (const [groupIndex, group] of groups.entries()) {
@@ -299,7 +330,10 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
   }
   if (!opencode) {
     if (files.has("hooks/hooks.json")) addHooks("hooks/hooks.json", "hooks/hooks.json", { kind: "package" })
-    for (const item of manifests) if (item.value?.hooks !== undefined) addHooks(item.path, item.value.hooks, { kind: "package" })
+    // A strict entry's hook matchers replace plugin.json's per event (marketplace-reference "Strict mode").
+    const entryHooks = object(appended?.hooks) ? appended.hooks : undefined
+    const replaced = entryHooks ? new Set(Object.keys(object(entryHooks.hooks) ? entryHooks.hooks : entryHooks)) : undefined
+    for (const item of manifests) if (item.value?.hooks !== undefined) addHooks(item.path, item.value.hooks, { kind: "package" }, item.value === appended ? undefined : replaced)
     for (const source of scopedHooks) addHooks(source.path, source.value, source.scope)
     const monitorSources = manifests.flatMap(item => object(item.value?.experimental) && item.value.experimental.monitors !== undefined ? [{ path: item.path, value: item.value.experimental.monitors }] : [])
     if (!monitorSources.length && files.has("monitors/monitors.json")) monitorSources.push({ path: "monitors/monitors.json", value: "monitors/monitors.json" })
@@ -382,7 +416,7 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
     }
     visit(document, "")
   }
-  const replacements = new Map<string, Uint8Array>([...changed].map((path) => [path, new TextEncoder().encode(JSON.stringify(documents.get(path), null, 2) + "\n")]))
+  const replacements = new Map<string, Uint8Array>([...changed].filter(path => files.has(path)).map((path) => [path, new TextEncoder().encode(JSON.stringify(documents.get(path), null, 2) + "\n")]))
   return {
     package: {
       schema: "codepuppy.plugin-package.v1", provider: opencode ? "opencode" : codex ? "codex" : !manifest && files.has("SKILL.md") ? "skill" : "claude-code",
@@ -469,10 +503,27 @@ function marketplaceSource(value: unknown): MarketplaceEntry["source"] {
     // Official defaults: copy, 60 seconds; an explicit positive whole number of seconds wins.
     return { kind: "command", command: value.command, timeoutSeconds: Number.isSafeInteger(value.timeout) && Number(value.timeout) > 0 ? Number(value.timeout) : 60, mode: value.mode === "link" ? "link" : "copy" }
   }
-  if (!object(value) || (value.source !== "url" && value.source !== "git-subdir") || typeof value.url !== "string") return { kind: "unsupported", detail: "Source is not a Git repository or local path" }
-  const path = typeof value.path === "string" ? value.path.replace(/^\.\//, "").replace(/\/$/, "") : undefined
+  if (object(value) && value.source === "npm") {
+    // A registry name (optionally name@version) or an https tarball link; install scripts never run because nothing is installed.
+    if (typeof value.package !== "string" || !value.package || value.package.includes("..")) return { kind: "unsupported", detail: "npm source has no package" }
+    if (value.package.includes(":") && !/^https:\/\//.test(value.package)) return { kind: "unsupported", detail: "npm package must be a registry name or an https tarball link" }
+    if (value.registry !== undefined && (typeof value.registry !== "string" || !URL.canParse(value.registry) || new URL(value.registry).protocol !== "https:")) return { kind: "unsupported", detail: "npm registry must use https" }
+    return { kind: "npm", package: value.package, ...(typeof value.version === "string" ? { version: value.version } : {}), ...(typeof value.registry === "string" ? { registry: value.registry.replace(/\/$/, "") } : {}) }
+  }
+  const github = object(value) && value.source === "github"
+  if (github && (typeof value.repo !== "string" || !GITHUB_SHORTHAND.test(value.repo))) return { kind: "unsupported", detail: "GitHub source must name owner/repo" }
+  if (!object(value) || (!github && value.source !== "url" && value.source !== "git-subdir") || (!github && typeof value.url !== "string")) return { kind: "unsupported", detail: "Source is not a Git repository or local path" }
+  const path = typeof value.path === "string" && !github ? value.path.replace(/^\.\//, "").replace(/\/$/, "") : undefined
   if (path !== undefined && !pluginRelativePath(path)) return { kind: "unsupported", detail: "Invalid Git subdirectory" }
-  return { kind: "git", url: value.url, ...(typeof value.sha === "string" ? { commit: value.sha } : {}), ...(typeof value.ref === "string" ? { ref: value.ref } : {}), ...(path === undefined ? {} : { path }) }
+  // github takes owner/repo; git-subdir also accepts that shorthand; any GitHub SSH address names the same public repository.
+  const url = github ? "https://github.com/" + String(value.repo).replace(/\.git$/, "") : value.source === "git-subdir" && GITHUB_SHORTHAND.test(String(value.url)) ? "https://github.com/" + String(value.url).replace(/\.git$/, "") : githubSsh(String(value.url))
+  return { kind: "git", url, ...(typeof value.sha === "string" ? { commit: value.sha } : {}), ...(typeof value.ref === "string" ? { ref: value.ref } : {}), ...(path === undefined ? {} : { path }) }
+}
+
+const GITHUB_SHORTHAND = /^[\w.-]+\/[\w.-]+$/
+function githubSsh(url: string): string {
+  const ssh = url.match(/^(?:ssh:\/\/)?git@github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/)
+  return ssh ? "https://github.com/" + ssh[1] : url
 }
 
 function declaredPaths(value: unknown, path: string, field: string, diagnostics: Diagnostic[], allowObject = false): string[] {
@@ -522,7 +573,7 @@ function mcpEntry(definition: { name: string; path: string; pointer: string; val
       ...(typeof oauth?.authorizationServerUrl === "string" ? { authorizationServerUrl: oauth.authorizationServerUrl } : {}),
     } } : {}),
   }
-  return { ...base, transport: value.type === "sse" ? "sse" : "http", url: text(value.url, definition.pointer + "/url"), headers, ...(value.oauth === false ? { oauth: false } : !Object.keys(headers).some((key) => /authorization|token|secret|api[_-]?key|cookie/i.test(key)) || oauth ? { oauth: login } : {}) }
+  return { ...base, transport: value.type === "sse" || (value.type === "remote" && value.transport === "sse") ? "sse" : "http", url: text(value.url, definition.pointer + "/url"), headers, ...(value.oauth === false ? { oauth: false } : !Object.keys(headers).some((key) => /authorization|token|secret|api[_-]?key|cookie/i.test(key)) || oauth ? { oauth: login } : {}) }
 }
 
 /** Source protocol shape; absent fields stay absent except the documented protocol defaults. */

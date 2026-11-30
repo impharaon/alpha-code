@@ -30,9 +30,6 @@ import { ManagedPolicy } from "@opencode/core/managed-policy"
 import { Wildcard } from "@opencode/core/util/wildcard"
 import { Integration } from "@opencode/schema/integration"
 import { emptyCredentialNode, emptyWellknownNode } from "../fixture/config-nodes"
-import { hostedConfigDocument } from "../fixture/codepuppy-bootstrap"
-import { __resetCodePuppyBootstrapForTests, publishCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
-import { TestClock } from "effect/testing"
 import { withEnv } from "../fixture/env"
 import { location } from "../fixture/location"
 import { tmpdir, withTempDir } from "../fixture/tmpdir"
@@ -43,45 +40,6 @@ const itWithPermissions = process.platform === "win32" || process.getuid?.() ===
 const selection = Schema.decodeUnknownSync(ConfigModel.Selection)
 const decodeInfo = Schema.decodeUnknownSync(Info, { errors: "all", onExcessProperty: "ignore" })
 const encodeInfo = Schema.encodeSync(Info)
-
-it.effect("hosted config ignores integrated documents and remote refresh loops; ordinary hosts retain both", () =>
-  withTempDir(tmp => Effect.gen(function* () {
-    const root = tmp.path
-    const global = path.join(root, "global")
-    const integrationID = Integration.ID.make("https://isolation.example")
-    const entry: WellKnown.Entry = { origin: "https://isolation.example", integrationID, manifest: {} }
-    for (const hosted of [true, false]) {
-      const refreshes: number[] = []
-      const reads: number[] = []
-      const wellknown = makeGlobalNode({
-        service: WellKnown.Service, deps: [],
-        layer: Layer.succeed(WellKnown.Service, WellKnown.Service.of({
-          entries: () => Effect.sync(() => { reads.push(1); return [entry] }), snapshot: () => [entry],
-          refresh: () => Effect.sync(() => { refreshes.push(1); return false }), resolve: () => Effect.succeed([]), cached: () => Effect.succeed([]),
-          add: () => Effect.die("unused"), remove: () => Effect.die("unused"),
-        })),
-      })
-      try {
-        __resetCodePuppyBootstrapForTests()
-        if (hosted) publishCodePuppyBootstrap(hostedConfigDocument(root, global, path.join(root, "standalone")))
-        yield* Effect.gen(function* () {
-          const config = yield* Config.Service
-          const bus = yield* Bus.Service
-          yield* config.integration!(integrationID, ConfigIntegration.make({ integrationID, connection: { type: "env", name: "TEST_TOKEN" }, info: decodeInfo({ providers: { remote: { name: "source sentinel" } } }) }))
-          const entries = yield* config.entries()
-          expect(entries.some(item => item.type === "document" && item.info.providers?.remote?.name === "source sentinel")).toBe(!hosted)
-          yield* bus.publish(Credential.Event.Switched, { integrationID, credentialID: null })
-          yield* bus.publish(WellKnown.Event.Updated, {})
-          yield* TestClock.adjust("10 minutes")
-          expect(refreshes.length).toBe(hosted ? 0 : 1)
-          expect(reads.length > 0).toBe(!hosted)
-        }).pipe(Effect.provide(testLayer(root, global, root, undefined, undefined, emptyCredentialNode, wellknown)), Effect.scoped)
-      } finally {
-        __resetCodePuppyBootstrapForTests()
-      }
-    }
-  })),
-)
 
 function migrateV1(input: unknown) {
   const result = ConfigNormalize.normalize(input)

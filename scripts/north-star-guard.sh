@@ -125,9 +125,6 @@ UPSTREAM_EXCLUDES=(
   # S14 / ADR-053: hosted discovery/config isolation and pre-generation Console exclusion.
   ':(exclude)packages/core/src/config/discovery.ts'
   ':(exclude)packages/core/src/plugin/internal.ts'
-  ':(exclude)packages/core/test/config/discovery.test.ts'
-  ':(exclude)packages/core/test/config/config.test.ts'
-  ':(exclude)packages/core/test/plugin.test.ts'
 
   # ADR-051: call-scoped execution host dispatch in the local Environment driver.
   ':(exclude)packages/core/src/environment/environment.ts'

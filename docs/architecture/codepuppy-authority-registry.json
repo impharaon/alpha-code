@@ -1091,7 +1091,7 @@
           "name": "a session-row deny on a plugin tool's permission action, the product's own kind of row write, still takes it out of the request"
         }
       ],
-      "note": "Known red by design, not taken over (the disposition of orchestrator ruling 甲 for I-05, applied to I-13 by the orchestrator 2026-11-20). L1: 64 upstream cases that seed a saved approval (saved.add / saved.update) and expect it to allow — 44 in packages/core/test/permission.test.ts, 20 in packages/core/test/tool-shell.test.ts — pinned by name in packages/ext/src/policy/session-grant-upstream-reds.cases.ts. L3: five upstream cases in packages/core/test/config/config.test.ts that expect a wellknown document to load; the gate does not run that file: \"layers integration documents below remote and user config and reloads when they change\", \"keeps only the policies of documents from integrations managed policy denies\", \"tolerates unavailable authenticated wellknown config and reloads it later\", \"keeps the last resolved wellknown config across failures and restarts until its source is removed\", \"logs redacted source-aware diagnostics for every config source\". Reproduce: cd packages/core && bun test test/permission.test.ts test/tool-shell.test.ts test/config/config.test.ts. Rollback: revert the I-13 slice as one commit (permission.ts L1/L2 and config.ts L3 with their tests)."
+      "note": "Known red by design, not taken over (the disposition of orchestrator ruling 甲 for I-05, applied to I-13 by the orchestrator 2026-11-20). L1: 64 upstream cases that seed a saved approval (saved.add / saved.update) and expect it to allow — 44 in packages/core/test/permission.test.ts, 20 in packages/core/test/tool-shell.test.ts — pinned by name in packages/ext/src/policy/session-grant-upstream-reds.cases.ts. L3: five upstream cases in packages/core/test/codepuppy-config-sovereignty.test.ts that expect a wellknown document to load; the gate does not run that file: \"layers integration documents below remote and user config and reloads when they change\", \"keeps only the policies of documents from integrations managed policy denies\", \"tolerates unavailable authenticated wellknown config and reloads it later\", \"keeps the last resolved wellknown config across failures and restarts until its source is removed\", \"logs redacted source-aware diagnostics for every config source\". Reproduce: cd packages/core && bun test test/permission.test.ts test/tool-shell.test.ts test/config/config.test.ts. Rollback: revert the I-13 slice as one commit (permission.ts L1/L2 and config.ts L3 with their tests)."
     },
     {
       "id": "plan-directory-in-engine-data",
@@ -2147,7 +2147,7 @@
           "name": "注入产物交给真引擎:外部技能、provider 白名单、实验开关仍由 Code Puppy 决定;出厂技能、/init、/review、显式文件层、项目导入的技能(codepuppy-config-injection-engine.cases.ts,26 条)"
         },
         {
-          "file": "packages/core/test/plugin.test.ts",
+          "file": "packages/core/test/codepuppy-plugin-console-sovereignty.test.ts",
           "name": "desktop excludes Console before generation construction while ordinary hosts and guarded policy stay intact"
         }
       ],
@@ -3064,7 +3064,7 @@
           "name": "Electron SQLite backup preserves WAL tails, source boundaries and marker-last recovery"
         },
         {
-          "file": "packages/core/test/config/config.test.ts",
+          "file": "packages/core/test/codepuppy-config-sovereignty.test.ts",
           "name": "hosted config ignores integrated documents and remote refresh loops; ordinary hosts retain both"
         },
         {
@@ -3072,7 +3072,7 @@
           "name": "G4 import normalizes before allowlisting and materializes only in-source entities with rebased references"
         },
         {
-          "file": "packages/core/test/config/discovery.test.ts",
+          "file": "packages/core/test/codepuppy-discovery-sovereignty.test.ts",
           "name": "hosted discovery excludes legacy aliases and descendants; a normal host still discovers them"
         }
       ]

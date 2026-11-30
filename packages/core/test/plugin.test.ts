@@ -19,35 +19,8 @@ import { Watcher } from "@opencode/core/filesystem/watcher"
 import { fromPromise } from "@opencode/plugin/promise/adapter"
 import { testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
-import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
-import { Location } from "@opencode/core/location"
-import { tempLocationLayer } from "./fixture/location"
-import { offlineModels } from "./fixture/models"
-import { PluginInternal } from "@opencode/core/plugin/internal"
-import { __resetCodePuppyBootstrapForTests, publishCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
-import { hostedConfigDocument } from "./fixture/codepuppy-bootstrap"
 
 const it = testEffect(PluginTestLayer)
-
-it.effect("desktop excludes Console before generation construction while ordinary hosts and guarded policy stay intact", () =>
-  Effect.gen(function* () {
-    try {
-      __resetCodePuppyBootstrapForTests()
-      const ordinary = yield* PluginInternal.list()
-      const ids = (list: typeof ordinary) => [...list.pre, ...list.post].map(plugin => plugin.id)
-      expect(ids(ordinary)).toContain("opencode.provider.opencode")
-      publishCodePuppyBootstrap(hostedConfigDocument("/isolated/plugin-test"))
-      const hosted = yield* PluginInternal.list()
-      expect(ids(hosted)).not.toContain("opencode.provider.opencode")
-      expect(ids(hosted)).toContain("opencode.config.policy")
-      expect(PluginInternal.guarded.has("opencode.config.policy")).toBe(true)
-      expect(PluginInternal.guarded.has("opencode.provider.opencode")).toBe(true)
-      expect(ids(hosted)).toEqual(ids(ordinary).filter(id => id !== "opencode.provider.opencode"))
-    } finally {
-      __resetCodePuppyBootstrapForTests()
-    }
-  }).pipe(Effect.provide(AppNodeBuilder.build(PluginInternal.requirements, [Location.node.replace(tempLocationLayer), offlineModels]))),
-)
 
 for (const scenario of [
   {

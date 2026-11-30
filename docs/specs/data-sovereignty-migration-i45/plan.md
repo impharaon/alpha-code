@@ -377,3 +377,5 @@ A/B 生产切根因此未执行；C/D 接线依赖同一结构及顺序，未发
 依据 Claude Opus 审计 `2d2ccf52-0e50-450d-bade-21f301b9ae33` 与本轮修复指令：已合并 `origin/alpha` 的 S9 Scheme B / kernel，merge `4caa74695e`。保留 S14 independent roots、main-only G4 和 S9 spawn floor / file worker；合并验证 `bun test src/main/process-fence-profile.test.ts src/main/server.test.ts` 114 pass / 1 skip，ui-mac typecheck exit 0。
 
 Major 负臂提交 `2bc28e96f6`：`bun test src/main/process-fence-credential-stores.test.ts -t 'current and historical legacy'` exit 1，`alpha-secrets` 缺少 deny-only 行。修复从命名迁移权威映射增加 L 下六个历史名称，全部 `table: false`；同文件全跑 4 pass，12 个现行/历史位置全部在 C1 且凭据表不含 L 项。
+
+Minor 1：三条 hosted/no-host 判据移至 `packages/core/test/codepuppy-{config,discovery,plugin-console}-sovereignty.test.ts`，经已有 Code Puppy runner 选择，三文件 3 pass。三个上游测试逐字恢复 `origin/alpha`，从 UPSTREAM_EXCLUDES 与精确临时 runner 移除，authority registry 路径同步；生产 L3 接管不变。

@@ -194,25 +194,8 @@ function hash(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex")
 }
 
-export function pluginHostName(
-  entry: { kind: string; sourceName: string; sourcePath: string },
-  packageId: string,
-  occupied: Set<string>,
-  available: (name: string) => boolean,
-): string {
-  const identity = hash(Buffer.from(JSON.stringify([packageId, entry.kind, entry.sourceName])))
-  const prefix = entry.sourceName.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z0-9]+|-+$/g, "") || entry.kind
-  const budget = entry.kind === "mcp" ? 24 : 43
-  for (let length = 10; length < budget; length++) {
-    const name = prefix.slice(0, budget - length - 1).replace(/-+$/, "") + "-" + identity.slice(0, length)
-    if (occupied.has("identity:" + name + ":" + identity)) return name
-    if (occupied.has(entry.kind + ":" + name) || !available(name)) continue
-    occupied.add(entry.kind + ":" + name)
-    occupied.add("identity:" + name + ":" + identity)
-    return name
-  }
-  throw Error("Plugin component identity collision")
-}
+import { pluginHostName } from "./packages-store/names"
+export { pluginHostName } from "./packages-store/names"
 
 export function pluginComponentId(packageId: string, entry: { kind: string; sourceName: string }, hostName?: string, origin: "direct" | "catalog" = "direct"): string {
   if (origin === "catalog") return entry.kind + ":" + hash(Buffer.from(JSON.stringify([packageId, entry.kind, entry.sourceName]))).slice(0, 32)

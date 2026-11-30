@@ -37,7 +37,7 @@ const LAYER_LAYOUT = {
   auth: "credentials/auth.json", pkce: "credentials/pkce.json", byokKeys: "credentials/byok-keys.json",
   envFile: "credentials/codepuppy.env", secrets: "credentials/secrets", mcpSecrets: "credentials/mcp",
   packageSecrets: "credentials/packages", connectorSecrets: "credentials/connectors",
-  state: "state", packagesDb: "state/packages.db", packages: "state/packages", staging: "state/staging",
+  state: "state", packagesDb: "state/packages.db", packages: "state/packages", runtime: "state/runtime", staging: "state/staging", runtimeSnapshot: "state/engine/runtime-snapshot.json",
   engine: "state/engine", endpointRoute: "state/engine/endpoint-route", instructions: "state/engine/instructions", behavior: "state/engine/codepuppy-behavior.md", identity: "state/engine/codepuppy-identity.md", connectors: "state/connectors", automations: "state/automations", fence: "state/fence",
   workspaces: "state/fence/workspaces.json", writeLocations: "state/fence/write-locations.json",
   customProviders: "state/custom-providers.json", egress: "state/egress", egressSites: "state/egress/sites.json",

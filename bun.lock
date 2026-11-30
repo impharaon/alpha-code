@@ -527,6 +527,7 @@
       "dependencies": {
         "@ai-sdk/provider": "3.0.16",
         "@codepuppy/contracts-consumer": "workspace:*",
+        "@codepuppy/kernel": "workspace:*",
         "@opencode/plugin": "workspace:*",
         "@opencode/schema": "workspace:*",
         "@silvia-odwyer/photon-node": "0.3.4",
@@ -1048,6 +1049,7 @@
       "version": "0.2.8",
       "dependencies": {
         "@codepuppy/contracts-consumer": "workspace:*",
+        "@codepuppy/kernel": "workspace:*",
         "@file-viewer/pptx": "3.0.0",
         "@file-viewer/renderer-spreadsheet": "3.0.0",
         "@zip.js/zip.js": "2.7.62",

@@ -1,0 +1,281 @@
+import { randomUUID } from "node:crypto"
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync } from "node:fs"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { DatabaseSync, type StatementSync } from "node:sqlite"
+import { layoutPaths } from "../user-data-layout"
+import { PACKAGES_SCHEMA } from "./schema"
+
+export type TxOp = "install" | "update" | "uninstall" | "set-state" | "save-config" | "host-code-attempt" | "host-code-quarantine" | "host-code-retry"
+export type AfterCommit =
+  | { kind: "credential-push" }
+  | { kind: "runtime-snapshot" }
+  | { kind: "engine-projection" }
+  | { kind: "project-projection"; scopeKey: string }
+  | { kind: "engine-reload"; scope: "global" | { project: string } }
+  | { kind: "gc" }
+export type Staging = { readonly txId: string; readonly dir: string; registerSecretDir(dir: string): void }
+export type Reader = { prepare(sql: string): Pick<StatementSync, "get" | "all"> }
+export type Writer = Pick<DatabaseSync, "prepare">
+export type CommitResult<T> = { value: T; afterCommit: AfterCommit[] }
+export type RecoveryReport = { aborted: string[]; completed: string[]; deferred: string[] }
+export class PackagesStoreError extends Error {
+  constructor(readonly code: "busy" | "component-conflict" | "scope-moved" | "integrity" | "db-version" | "io" | "closed", readonly detail: string) {
+    super(detail)
+    this.name = "PackagesStoreError"
+  }
+}
+
+export type PackagesStore = ReturnType<typeof openPackagesStore>
+
+/** Main is the only owner of this connection. Sidecar consumers receive a snapshot, never this module. */
+export function openPackagesStore(input: {
+  userDataPath: string
+  credentialPush(): Promise<void>
+  runtimeSnapshot(db: Reader): void
+  engineProjection(db: Reader): void
+  projectProjection(db: Reader, scopeKey: string): void
+  engineReload(scope: "global" | { project: string }): void
+  log(line: string): void
+}) {
+  const paths = layoutPaths(input.userDataPath)
+  mkdirSync(paths.state, { recursive: true, mode: 0o700 })
+  chmodSync(paths.state, 0o700)
+  if (!existsSync(paths.packagesDb)) closeSync(openSync(paths.packagesDb, "wx", 0o600))
+  chmodSync(paths.packagesDb, 0o600)
+  const db = new DatabaseSync(paths.packagesDb)
+  try {
+    db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
+    secureDatabaseFiles()
+    const version = db.prepare("PRAGMA user_version").get()?.user_version
+    if (version !== 0 && version !== 1) throw new PackagesStoreError("db-version", `Unsupported extension database version ${version}`)
+    if (version === 0) transaction(() => db.exec(PACKAGES_SCHEMA))
+    secureDatabaseFiles()
+  } catch (cause) {
+    db.close()
+    throw storeError(cause)
+  }
+
+  let accepting = true
+  let recovered = false
+  let closed = false
+  let pending = 0
+  let queue = Promise.resolve()
+  let closing: Promise<void> | undefined
+  const reader: Reader = { prepare: (sql) => {
+    const statement = db.prepare(sql)
+    return { get: statement.get.bind(statement), all: statement.all.bind(statement) }
+  } }
+
+  function secureDatabaseFiles() {
+    for (const file of [paths.packagesDb, paths.packagesDb + "-wal", paths.packagesDb + "-shm"]) {
+      if (existsSync(file)) chmodSync(file, 0o600)
+    }
+  }
+
+  function transaction<T>(fn: () => T): T {
+    db.exec("BEGIN IMMEDIATE")
+    try {
+      const result = fn()
+      db.exec("COMMIT")
+      return result
+    } catch (cause) {
+      db.exec("ROLLBACK")
+      throw cause
+    }
+  }
+
+  function requireOpen() {
+    if (closed) throw new PackagesStoreError("closed", "Extension database is closed")
+    if (!recovered) throw new PackagesStoreError("integrity", "Extension database must recover before use")
+  }
+
+  function secretDirectory(dir: string, txId: string) {
+    if (!isAbsolute(dir) || resolve(dir) !== dir || basename(dir) !== txId) throw new PackagesStoreError("integrity", "Invalid prepared credential directory")
+    const valid = [paths.mcpSecrets, paths.packageSecrets].some((root) => {
+      const parts = relative(root, dir).split(sep)
+      return parts.length === 2 && parts[0] !== ".." && parts[0] !== "" && parts[1] === txId
+    })
+    if (!valid) throw new PackagesStoreError("integrity", "Prepared credentials must belong to this transaction")
+  }
+
+  function remove(dir: string, report?: RecoveryReport) {
+    try {
+      restoreWritable(dir)
+      rmSync(dir, { recursive: true, force: true })
+    } catch (cause) {
+      if (!["EBUSY", "EPERM", "EACCES"].includes(errno(cause) ?? "")) throw cause
+      input.log(`Extension cleanup deferred (${errno(cause)}): ${dir}`)
+      report?.deferred.push(dir)
+    }
+  }
+
+  function gc(report?: RecoveryReport) {
+    // One union for BOTH content trees and their node rows (S17 §4.2 B2).
+    const live = new Set(db.prepare("SELECT content_digest AS digest FROM packages WHERE content_digest IS NOT NULL UNION SELECT runtime_digest AS digest FROM components WHERE runtime_digest IS NOT NULL").all().map((row) => String(row.digest).replace(/^sha256:/, "")))
+    for (const root of [paths.packages, paths.runtime]) {
+      if (!existsSync(root)) continue
+      for (const entry of readdirSync(root)) if (!live.has(entry)) remove(join(root, entry), report)
+    }
+    const secrets = new Set(db.prepare("SELECT credential_path FROM package_secrets").all().map((row) => dirname(String(row.credential_path))))
+    const active = db.prepare("SELECT staging_dir, prepared_secret_dirs_json FROM tx_log WHERE state IN ('prepared','committed')").all()
+    for (const row of active) for (const dir of JSON.parse(String(row.prepared_secret_dirs_json)) as string[]) secrets.add(dir)
+    for (const root of [paths.mcpSecrets, paths.packageSecrets]) {
+      if (!existsSync(root)) continue
+      for (const key of readdirSync(root, { withFileTypes: true })) {
+        if (!key.isDirectory()) continue
+        for (const tx of readdirSync(join(root, key.name))) {
+          const dir = join(root, key.name, tx)
+          if (!secrets.has(dir)) remove(dir, report)
+        }
+      }
+    }
+    const staging = new Set(active.map((row) => row.staging_dir))
+    if (existsSync(paths.staging)) for (const tx of readdirSync(paths.staging)) {
+      const dir = join(paths.staging, tx)
+      if (!staging.has(dir)) remove(dir, report)
+    }
+  }
+
+  function projections(actions: AfterCommit[]) {
+    if (actions.some((action) => action.kind === "runtime-snapshot")) input.runtimeSnapshot(reader)
+    if (actions.some((action) => action.kind === "engine-projection")) input.engineProjection(reader)
+    for (const action of actions) if (action.kind === "project-projection") input.projectProjection(reader, action.scopeKey)
+  }
+
+  function finish(txId: string) {
+    db.prepare("UPDATE tx_log SET state = 'done', finished_at = ? WHERE tx_id = ?").run(new Date().toISOString(), txId)
+  }
+
+  function abort(txId: string, dir: string, report?: RecoveryReport) {
+    remove(dir, report)
+    const row = db.prepare("SELECT prepared_secret_dirs_json FROM tx_log WHERE tx_id = ?").get(txId)
+    for (const secret of JSON.parse(String(row?.prepared_secret_dirs_json ?? "[]")) as string[]) {
+      secretDirectory(secret, txId)
+      remove(secret, report)
+    }
+    db.prepare("UPDATE tx_log SET state = 'aborted', finished_at = ? WHERE tx_id = ?").run(new Date().toISOString(), txId)
+  }
+
+  function recover(): RecoveryReport {
+    if (closed || !accepting) throw new PackagesStoreError("closed", "Extension database is closed")
+    if (pending) throw new PackagesStoreError("busy", "Cannot recover during an extension operation")
+    const report: RecoveryReport = { aborted: [], completed: [], deferred: [] }
+    for (const row of db.prepare("SELECT * FROM tx_log WHERE state IN ('prepared','committed') ORDER BY rowid").all()) {
+      const txId = String(row.tx_id)
+      if (row.state === "prepared") {
+        if (row.staging_dir !== join(paths.staging, txId)) throw new PackagesStoreError("integrity", "Invalid transaction staging directory")
+        abort(txId, String(row.staging_dir), report)
+        report.aborted.push(txId)
+        continue
+      }
+      // Engine has not started: startup credential publication replaces (a); no reload request (c).
+      projections(JSON.parse(String(row.after_commit_json)) as AfterCommit[])
+      finish(txId)
+      report.completed.push(txId)
+    }
+    input.runtimeSnapshot(reader)
+    gc(report)
+    secureDatabaseFiles()
+    recovered = true
+    return report
+  }
+
+  function read<T>(fn: (db: Reader) => T): T {
+    requireOpen()
+    return fn(reader)
+  }
+
+  function mutate<P, T>(op: TxOp, prepare: (tx: Staging) => Promise<P>, commit: (db: Writer, prepared: P) => CommitResult<T>): Promise<T> {
+    if (!accepting) return Promise.reject(new PackagesStoreError("closed", "Extension database is closing"))
+    requireOpen()
+    pending++
+    const result = queue.then(async () => {
+      const txId = randomUUID()
+      const dir = join(paths.staging, txId)
+      transaction(() => db.prepare("INSERT INTO tx_log (tx_id, op, state, staging_dir, created_at) VALUES (?, ?, 'prepared', ?, ?)").run(txId, op, dir, new Date().toISOString()))
+      secureDatabaseFiles()
+      let committed = false
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
+        const prepared = await prepare({ txId, dir, registerSecretDir: (secret) => {
+          secretDirectory(secret, txId)
+          transaction(() => {
+            const dirs = JSON.parse(String(db.prepare("SELECT prepared_secret_dirs_json FROM tx_log WHERE tx_id = ?").get(txId)?.prepared_secret_dirs_json)) as string[]
+            if (!dirs.includes(secret)) db.prepare("UPDATE tx_log SET prepared_secret_dirs_json = ? WHERE tx_id = ?").run(JSON.stringify([...dirs, secret]), txId)
+          })
+        } })
+        const written = transaction(() => {
+          const written = commit(db, prepared)
+          assertLedgerInvariants(db)
+          db.exec("DELETE FROM package_files WHERE content_digest NOT IN (SELECT content_digest FROM packages WHERE content_digest IS NOT NULL UNION SELECT runtime_digest FROM components WHERE runtime_digest IS NOT NULL)")
+          db.prepare("UPDATE tx_log SET state = 'committed', after_commit_json = ? WHERE tx_id = ?").run(JSON.stringify(written.afterCommit), txId)
+          return written
+        })
+        committed = true
+        try {
+          if (written.afterCommit.some((action) => action.kind === "credential-push")) await input.credentialPush()
+          projections(written.afterCommit)
+          for (const action of written.afterCommit) if (action.kind === "engine-reload") input.engineReload(action.scope)
+          // This slot remains held through GC and done. A queued reinstall cannot race this live set.
+          if (written.afterCommit.some((action) => action.kind === "gc")) gc()
+          finish(txId)
+          remove(dir)
+        } catch (cause) {
+          input.log(`Extension commit ${txId} awaits recovery: ${cause instanceof Error ? cause.message : String(cause)}`)
+        }
+        return written.value
+      } catch (cause) {
+        if (!committed) abort(txId, dir)
+        throw storeError(cause)
+      } finally {
+        secureDatabaseFiles()
+      }
+    })
+    queue = result.then(() => { pending-- }, () => { pending-- })
+    return result
+  }
+
+  function close(): Promise<void> {
+    accepting = false
+    closing ??= queue.then(() => {
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+      db.close()
+      closed = true
+    })
+    return closing
+  }
+
+  return { mutate, read, recover, close }
+}
+
+function assertLedgerInvariants(db: Writer) {
+  const invalid = db.prepare(`SELECT p.package_id FROM packages p WHERE
+    (json_extract(p.manifest_json, '$.risk.hostCode') = 1) <> (p.source_key IS NOT NULL)
+    OR EXISTS (SELECT 1 FROM components c WHERE c.pkg = p.pkg AND
+      (c.scope <> p.scope OR c.scope_key <> p.scope_key OR
+      (c.kind = 'opencode-plugin' AND ((c.runtime_digest IS NOT NULL) <> (p.materialization = 'copy')))))`).get()
+  if (invalid) throw new PackagesStoreError("integrity", `Invalid host-code or scope binding for ${invalid.package_id}`)
+  const conflict = db.prepare(`SELECT a.name, p.package_id FROM components a JOIN components b
+    ON a.scope = b.scope AND a.scope_key = b.scope_key AND a.kind = b.kind AND a.name = b.name AND a.pkg <> b.pkg
+    JOIN packages p ON p.pkg = b.pkg WHERE a.component_digest <> b.component_digest LIMIT 1`).get()
+  if (conflict) throw new PackagesStoreError("component-conflict", `${conflict.name} is owned by ${conflict.package_id}`)
+}
+
+/** Do not follow symlinks: cleanup must never chmod a linked user file. */
+function restoreWritable(file: string): void {
+  if (!existsSync(file)) return
+  const stat = lstatSync(file)
+  if (stat.isSymbolicLink()) return
+  chmodSync(file, stat.mode | (stat.isDirectory() ? 0o700 : 0o200))
+  if (stat.isDirectory()) for (const entry of readdirSync(file)) restoreWritable(join(file, entry))
+}
+
+function errno(cause: unknown) {
+  return cause && typeof cause === "object" && "code" in cause ? String(cause.code) : undefined
+}
+
+function storeError(cause: unknown) {
+  if (cause instanceof PackagesStoreError) return cause
+  const busy = errno(cause) === "SQLITE_BUSY" || (cause && typeof cause === "object" && "errcode" in cause && cause.errcode === 5)
+  return new PackagesStoreError(busy ? "busy" : "io", cause instanceof Error ? cause.message : String(cause))
+}

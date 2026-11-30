@@ -1,0 +1,259 @@
+import { afterEach, expect, test } from "bun:test"
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { layoutPaths } from "../user-data-layout"
+import { openPackagesStore, PackagesStoreError, type AfterCommit, type PackagesStore, type Writer } from "./index"
+import { installPackage, uninstallPackage } from "./packages"
+import { extensionRuntimeSnapshot, writeRuntimeSnapshot } from "./snapshot"
+import { captureStandardFixture, captureWholeFixture } from "../../../test-fixtures/plugin-helper/fixture"
+import githubRegistry from "../../../test-fixtures/plugin-helper/registry/github-registry-version.json"
+import { convertMcpServerDefinition, convertPluginTree, pluginTreeDigest, sha256Hex, type PluginPackageV2, type TreeNode } from "@codepuppy/kernel"
+import { materializePackageTree, recordPackageFiles } from "./trees"
+import { credentialLayout, readCredentialTable } from "../codepuppy-secret-files"
+import { resolveConnectorLeaf } from "@opencode/util/codepuppy-credentials"
+
+const roots: string[] = []
+const stores: PackagesStore[] = []
+afterEach(async () => {
+  for (const store of stores.splice(0)) {
+    await store.mutate("uninstall", async () => {}, (db) => { db.prepare("DELETE FROM packages").run(); return { value: undefined, afterCommit: [{ kind: "gc" }] } }).catch((cause: unknown) => {
+      if (!(cause instanceof PackagesStoreError) || cause.code !== "closed") throw cause
+    })
+    await store.close()
+  }
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+})
+function fixture(overrides: Partial<Parameters<typeof openPackagesStore>[0]> = {}) {
+  const root = mkdtempSync(join(tmpdir(), "packages-store-"))
+  roots.push(root)
+  const events: string[] = []
+  const store = openPackagesStore({
+    userDataPath: root, credentialPush: async () => { events.push("credentials") },
+    runtimeSnapshot: () => { events.push("snapshot") }, engineProjection: () => { events.push("engine") },
+    projectProjection: () => { events.push("project") }, engineReload: () => { events.push("reload") }, log: (line) => events.push(line), ...overrides,
+  })
+  stores.push(store)
+  store.recover()
+  events.length = 0
+  return { root, store, events, paths: layoutPaths(root) }
+}
+function insert(db: Writer, id = "created:sample", digest = "sha256:" + "a".repeat(64)) {
+  return Number(db.prepare(`INSERT INTO packages (package_id, scope, scope_key, manifest_json, manifest_digest,
+    materialization, content_digest, generation, desired_state, installed_at, updated_at)
+    VALUES (?, 'global', '', '{"risk":{"hostCode":false}}', 'manifest', 'copy', ?, 1, 'enabled', 'now', 'now')`).run(id, digest).lastInsertRowid)
+}
+function component(db: Writer, pkg: number, kind: string, runtime: string | null = null) {
+  db.prepare(`INSERT INTO components (pkg, scope, scope_key, kind, name, entry_id, component_digest, runtime_digest, policy_resources_json)
+    VALUES (?, 'global', '', ?, ?, ?, 'component', ?, ?)`).run(pkg, kind, kind, kind, runtime, kind === "opencode-plugin" ? "[]" : null)
+}
+const actions: AfterCommit[] = [{ kind: "gc" }, { kind: "engine-reload", scope: "global" }, { kind: "engine-projection" }, { kind: "runtime-snapshot" }, { kind: "credential-push" }, { kind: "project-projection", scopeKey: "project" }]
+
+test("private WAL database opens with the combined initial schema and never recreates an unknown version", async () => {
+  const f = fixture()
+  for (const file of [f.paths.packagesDb, f.paths.packagesDb + "-wal", f.paths.packagesDb + "-shm"]) {
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    chmodSync(file, 0o644)
+  }
+  expect(statSync(f.paths.state).mode & 0o777).toBe(0o700)
+  expect(f.store.read((db) => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(1)
+  expect(f.store.read((db) => db.prepare("PRAGMA synchronous").get()?.synchronous)).toBe(2)
+  expect(f.store.read((db) => db.prepare("PRAGMA foreign_keys").get()?.foreign_keys)).toBe(1)
+  expect(f.store.read((db) => db.prepare("PRAGMA busy_timeout").get()?.timeout)).toBe(5000)
+  await f.store.close()
+  const raw = new DatabaseSync(f.paths.packagesDb)
+  raw.exec("PRAGMA user_version = 42")
+  raw.close()
+  expect(() => openPackagesStore({ userDataPath: f.root, credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })).toThrow("version 42")
+  const unchanged = new DatabaseSync(f.paths.packagesDb)
+  expect(unchanged.prepare("PRAGMA user_version").get()?.user_version).toBe(42)
+  expect(unchanged.prepare("SELECT name FROM sqlite_master WHERE name = 'host_code_attempts'").get()?.name).toBe("host_code_attempts")
+  unchanged.close()
+})
+
+test("symlink nodes and S17 constraints reject invalid rows in the same atomic commit", async () => {
+  const f = fixture()
+  await f.store.mutate("install", async () => {}, (db) => {
+    const pkg = insert(db)
+    component(db, pkg, "cloud")
+    db.prepare("INSERT INTO package_files (content_digest,path,kind,target) VALUES (?, 'link', 'symlink', 'binary')").run("sha256:" + "a".repeat(64))
+    return { value: pkg, afterCommit: [] }
+  })
+  expect(f.store.read((db) => db.prepare("SELECT mode, target FROM package_files").get())).toEqual({ mode: null, target: "binary" })
+  for (const sql of [
+    "INSERT INTO package_files VALUES ('x', 'bad', 'symlink', 420, NULL, NULL, 'target')",
+    "INSERT INTO package_files VALUES ('x', 'bad', 'file', 420, 1, 'digest', 'target')",
+    "INSERT INTO components (pkg,scope,scope_key,kind,name,entry_id,component_digest) VALUES (1,'global','','opencode-plugin','bad','bad','bad')",
+    "INSERT INTO grants VALUES (1,'host-code','now','manifest',NULL)",
+    "INSERT INTO host_code_attempts VALUES ('attempt',1,'entry','/project',1,'digest','now','unknown')",
+    "INSERT INTO tx_log (tx_id,op,state,created_at) VALUES ('old','report-crash','prepared','now')",
+    "INSERT INTO channel_state VALUES ('channel:stable',1,'digest','later','now',NULL,NULL)",
+  ]) await expect(f.store.mutate("save-config", async () => {}, (db) => { db.prepare(sql).run(); return { value: undefined, afterCommit: [] } })).rejects.toThrow()
+  await expect(f.store.mutate("install", async () => {}, (db) => {
+    const pkg = insert(db, "created:invalid")
+    component(db, pkg, "opencode-plugin") // Cross-table copy invariant, beyond SQLite CHECK.
+    return { value: pkg, afterCommit: [] }
+  })).rejects.toMatchObject({ code: "integrity" })
+  expect(f.store.read((db) => db.prepare("SELECT count(*) AS n FROM packages").get()?.n)).toBe(1)
+})
+
+test("queue holds through credential acknowledgement, projections, reload and done; close drains queued work", async () => {
+  const ack = Promise.withResolvers<void>()
+  const entered = Promise.withResolvers<void>()
+  const f = fixture({ credentialPush: async () => { entered.resolve(); await ack.promise } })
+  const first = f.store.mutate("install", async () => {}, (db) => ({ value: insert(db), afterCommit: actions }))
+  await entered.promise
+  const second = f.store.mutate("uninstall", async () => { f.events.push("prepare-second") }, (db) => {
+    db.prepare("DELETE FROM packages").run()
+    return { value: undefined, afterCommit: [{ kind: "gc" }] }
+  })
+  const close = f.store.close()
+  await expect(f.store.mutate("install", async () => {}, () => ({ value: 0, afterCommit: [] }))).rejects.toMatchObject({ code: "closed" })
+  expect(f.events).toEqual([])
+  ack.resolve()
+  await Promise.all([first, second, close])
+  expect(f.events).toEqual(["snapshot", "engine", "project", "reload", "prepare-second"])
+  const raw = new DatabaseSync(f.paths.packagesDb)
+  expect(raw.prepare("SELECT state FROM tx_log").all().map((row) => row.state)).toEqual(["done", "done"])
+  expect(raw.prepare("SELECT count(*) AS n FROM packages").get()?.n).toBe(0)
+  raw.close()
+  expect(() => f.store.read(() => 1)).toThrow("closed")
+})
+
+test("registered credentials precede mkdir, and abort restores a sealed staging tree before removing it", async () => {
+  const f = fixture()
+  await expect(f.store.mutate("install", async (tx) => {
+    const secret = join(f.paths.packageSecrets, "key", tx.txId)
+    expect(() => tx.registerSecretDir(join(f.paths.packageSecrets, "key", "wrong"))).toThrow("credential directory")
+    tx.registerSecretDir(secret)
+    expect(f.store.read((db) => db.prepare("SELECT prepared_secret_dirs_json FROM tx_log").get()?.prepared_secret_dirs_json)).toBe(JSON.stringify([secret]))
+    expect(existsSync(secret)).toBe(false)
+    mkdirSync(secret, { recursive: true, mode: 0o700 })
+    writeFileSync(join(secret, "token"), "fixture-value", { mode: 0o600 })
+    mkdirSync(join(tx.dir, "sealed"))
+    writeFileSync(join(tx.dir, "sealed", "file"), "sample", { mode: 0o444 })
+    chmodSync(join(tx.dir, "sealed"), 0o555)
+    chmodSync(tx.dir, 0o555)
+    throw Error("prepare failed")
+  }, () => ({ value: 0, afterCommit: [] }))).rejects.toThrow("prepare failed")
+  const row = f.store.read((db) => db.prepare("SELECT * FROM tx_log").get())!
+  expect(row.state).toBe("aborted")
+  expect(existsSync(String(row.staging_dir))).toBe(false)
+  expect(existsSync((JSON.parse(String(row.prepared_secret_dirs_json)) as string[])[0]!)).toBe(false)
+})
+
+test("content and runtime trees use the same live-reference union in node cleanup and GC", async () => {
+  const f = fixture()
+  const content = "a".repeat(64), runtime = "b".repeat(64), dead = "c".repeat(64)
+  for (const root of [f.paths.packages, f.paths.runtime]) for (const digest of [content, runtime, dead]) {
+    mkdirSync(join(root, digest), { recursive: true })
+    writeFileSync(join(root, digest, "file"), "sample", { mode: 0o444 })
+    chmodSync(join(root, digest), 0o555)
+  }
+  await f.store.mutate("install", async () => {}, (db) => {
+    const pkg = insert(db)
+    db.prepare("UPDATE packages SET manifest_json = '{\"risk\":{\"hostCode\":true}}', source_key = 'source' WHERE pkg = ?").run(pkg)
+    component(db, pkg, "opencode-plugin", "sha256:" + runtime)
+    for (const digest of [content, runtime, dead]) db.prepare("INSERT INTO package_files (content_digest,path,kind,mode) VALUES (?,'file','file',420)").run("sha256:" + digest)
+    return { value: pkg, afterCommit: [{ kind: "gc" }] }
+  })
+  for (const root of [f.paths.packages, f.paths.runtime]) {
+    expect(readFileSync(join(root, content, "file"), "utf8")).toBe("sample")
+    expect(existsSync(join(root, runtime))).toBe(true)
+    expect(existsSync(join(root, dead))).toBe(false)
+  }
+  expect(f.store.read((db) => db.prepare("SELECT content_digest FROM package_files ORDER BY content_digest").all().map((row) => row.content_digest))).toEqual(["sha256:" + content, "sha256:" + runtime])
+  await f.store.mutate("uninstall", async () => {}, (db) => { db.prepare("DELETE FROM packages").run(); return { value: undefined, afterCommit: [{ kind: "gc" }] } })
+  for (const root of [f.paths.packages, f.paths.runtime]) for (const digest of [content, runtime]) expect(existsSync(join(root, digest))).toBe(false)
+})
+
+test("recorded agent and MCP payload install and uninstall atomically with isolated per-consumer credentials", async () => {
+  const f = fixture()
+  // Recorded upstream archives + registry response, pinned by plugin-helper/*/provenance.json.
+  const capture = await captureStandardFixture("claude:feature-dev")
+  const identity = { id: "claude-code:ledger-sample", ownership: { authored: "recorded upstream", curated: false, distributed: "third-party" as const, supportTier: "community" as const } }
+  const agent = await convertPluginTree(capture, identity)
+  const registry = convertMcpServerDefinition(githubRegistry.server, { kind: "mcp-registry", locator: "https://registry.modelcontextprotocol.io" }, identity)
+  if (agent.package.materialization !== "copy" || registry.package.materialization !== "copy") throw Error("Expected copied fixture")
+  const need = registry.package.secrets[0]!
+  expect(need).toBeDefined()
+  const bytes = new Map<string, Uint8Array>()
+  for (const node of agent.package.tree) if (node.kind === "file") bytes.set(node.path, agent.replacements.get(node.path) ?? await capture.readFile(node.path))
+  for (const [path, value] of registry.replacements) bytes.set(path, value)
+  const tree = [...agent.package.tree, ...registry.package.tree, { kind: "symlink" as const, path: "definition-link", target: registry.package.tree[0]!.path }]
+  const manifest: PluginPackageV2 = { ...agent.package, entries: [...agent.package.entries, ...registry.package.entries], tree, treeDigest: pluginTreeDigest(tree), secrets: registry.package.secrets,
+    // Controlled package option consumer of the recorded registry need exercises the shared-secret branch.
+    options: { token: { type: "string", title: "Token", description: "Token", required: true, sensitive: true, default: { secret: need.id } } },
+  }
+  const credentials = new Map(registry.package.secrets.map((need) => [need.id, "fixture-credential-value"]))
+  await installPackage(f.store, f.root, { manifest, scope: "global", readFile: async (path) => bytes.get(path)!, secrets: credentials, options: { token: { secret: need.id } } })
+  const snapshot = f.store.read((db) => extensionRuntimeSnapshot(db, f.root, "/engine-data"))
+  const pkg = snapshot.packages[0]!
+  const mcp = pkg.entries.find((entry) => entry.entry.kind === "mcp")!
+  expect(pkg.secretRefs[need.id]).toContain(f.paths.packageSecrets + "/")
+  const secretRows = f.store.read((db) => db.prepare("SELECT credential_path FROM package_secrets WHERE secret_id = ?").all(need.id))
+  expect(secretRows).toHaveLength(2)
+  const connector = secretRows.find((row) => String(row.credential_path).startsWith(f.paths.mcpSecrets + "/"))!
+  expect(String(connector.credential_path)).toContain("/" + mcp.hostName + "/")
+  const table = readCredentialTable(credentialLayout({ userDataPath: f.root }).tables)
+  const loaded = resolveConnectorLeaf({ server: mcp.hostName!, leaf: { headers: { token: `{file:${connector.credential_path}}` } }, table, isStoreTarget: () => true, readFile: () => { throw Error("Must use credential table") } })
+  expect(loaded).toEqual({ headers: { token: "fixture-credential-value" } })
+  const rejected = resolveConnectorLeaf({ server: pkg.name, leaf: { headers: { token: pkg.secretRefs[need.id] } }, table, isStoreTarget: () => true, readFile: () => { throw Error("Must not read package credentials") } })
+  expect(rejected).toEqual({ headers: { token: "" } })
+  f.store.read((db) => writeRuntimeSnapshot(db, f.root, "/engine-data"))
+  expect(readFileSync(f.paths.runtimeSnapshot, "utf8")).not.toContain("fixture-credential-value")
+  expect(f.store.read((db) => db.prepare("SELECT * FROM package_files WHERE kind = 'symlink'").get()?.mode)).toBe(null)
+  expect(pkg.entries.some((entry) => entry.entry.kind === "agent")).toBe(true)
+  expect(await uninstallPackage(f.store, manifest.id, "global")).toEqual({ removed: true })
+  expect(f.store.read((db) => db.prepare("SELECT count(*) AS n FROM components").get()?.n)).toBe(0)
+  expect(existsSync(pkg.packageRoot)).toBe(false)
+  expect(f.events.some((line) => line.includes("config busy"))).toBe(false)
+})
+
+test("process exits at every durable boundary recover the whole old or new revision and collect sealed staging", async () => {
+  for (const phase of ["begin", "register-before", "register-after", "mkdir", "secret", "prepare", "materialize", "commit", "after-commit"]) {
+    const f = fixture()
+    await f.store.close()
+    const child = Bun.spawn([process.execPath, new URL("./crash.cases.ts", import.meta.url).pathname, f.root, phase], { stdout: "ignore", stderr: "pipe" })
+    expect(await child.exited, await new Response(child.stderr).text()).not.toBe(0)
+    const reopened = openPackagesStore({ userDataPath: f.root, credentialPush: async () => { throw Error("Recovery must not push credentials") }, runtimeSnapshot: (db) => {
+      mkdirSync(f.paths.engine, { recursive: true })
+      writeFileSync(f.paths.runtimeSnapshot, JSON.stringify(db.prepare("SELECT package_id FROM packages").all()))
+    }, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => { throw Error("Recovery must not reload engine") }, log: () => {} })
+    stores.push(reopened)
+    const report = reopened.recover()
+    const committed = ["commit", "after-commit"].includes(phase)
+    expect(reopened.read((db) => db.prepare("SELECT count(*) AS n FROM packages").get()?.n)).toBe(committed ? 1 : 0)
+    expect(report.aborted.length).toBe(committed ? 0 : 1)
+    expect(report.completed.length).toBe(committed ? 1 : 0)
+    expect(readdirSync(f.paths.staging)).toEqual([])
+    const secretDirs = existsSync(join(f.paths.packageSecrets, "key")) ? readdirSync(join(f.paths.packageSecrets, "key")) : []
+    expect(secretDirs).toHaveLength(committed ? 1 : 0)
+    const contentDirs = existsSync(f.paths.packages) ? readdirSync(f.paths.packages) : []
+    expect(contentDirs).toHaveLength(committed ? 1 : 0)
+    expect(JSON.parse(readFileSync(f.paths.runtimeSnapshot, "utf8"))).toHaveLength(committed ? 1 : 0)
+  }
+})
+
+test.skipIf(process.platform === "win32")("sealed copied executable can launch and reuse requires unchanged bytes and modes", async () => {
+  const f = fixture()
+  // Actual executable script from the pinned upstream plugin-dev archive; no source bytes changed.
+  const script = "skills/agent-development/scripts/validate-agent.sh"
+  const capture = await captureWholeFixture("plugin-dev", (path) => path === script)
+  if (capture.materialization !== "copy") throw Error("Expected copied fixture")
+  const bytes = await capture.readFile(script)
+  const tree = capture.nodes
+  const root = await f.store.mutate("install", (tx) => materializePackageTree({ tx, userDataPath: f.root, kind: "packages", tree, readFile: async () => bytes }), (db, prepared) => {
+    insert(db, "created:executable", prepared.digest)
+    recordPackageFiles(db, prepared.digest, tree)
+    return { value: prepared.root, afterCommit: [] }
+  })
+  expect(statSync(root).mode & 0o777).toBe(0o555)
+  expect(statSync(join(root, script)).mode & 0o777).toBe(0o555)
+  const child = Bun.spawn([join(root, script)], { stdout: "pipe", stderr: "pipe" })
+  expect(await child.exited).toBe(1)
+  expect(await new Response(child.stdout).text()).toContain("Usage:")
+  chmodSync(join(root, script), 0o755)
+  await expect(f.store.mutate("update", (tx) => materializePackageTree({ tx, userDataPath: f.root, kind: "packages", tree, readFile: async () => bytes }), () => ({ value: 0, afterCommit: [] }))).rejects.toMatchObject({ code: "integrity" })
+})

@@ -7,9 +7,9 @@ import { layoutPaths } from "../user-data-layout"
 import { openPackagesStore, PackagesStoreError, type AfterCommit, type PackagesStore, type Writer } from "./index"
 import { installPackage, uninstallPackage } from "./packages"
 import { extensionRuntimeSnapshot, writeRuntimeSnapshot } from "./snapshot"
-import { captureStandardFixture, captureWholeFixture } from "../../../test-fixtures/plugin-helper/fixture"
+import { captureFixture, captureStandardFixture, captureWholeFixture } from "../../../test-fixtures/plugin-helper/fixture"
 import githubRegistry from "../../../test-fixtures/plugin-helper/registry/github-registry-version.json"
-import { convertMcpServerDefinition, convertPluginTree, pluginTreeDigest, sha256Hex, type PluginPackageV2, type TreeNode } from "@codepuppy/kernel"
+import { convertMcpServerDefinition, convertPluginTree, pluginTreeDigest, type PluginPackageV2 } from "@codepuppy/kernel"
 import { materializePackageTree, recordPackageFiles } from "./trees"
 import { credentialLayout, readCredentialTable } from "../codepuppy-secret-files"
 import { resolveConnectorLeaf } from "@opencode/util/codepuppy-credentials"
@@ -62,6 +62,11 @@ test("private WAL database opens with the combined initial schema and never recr
   expect(f.store.read((db) => db.prepare("PRAGMA foreign_keys").get()?.foreign_keys)).toBe(1)
   expect(f.store.read((db) => db.prepare("PRAGMA busy_timeout").get()?.timeout)).toBe(5000)
   await f.store.close()
+  const reopened = openPackagesStore({ userDataPath: f.root, credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })
+  stores.push(reopened)
+  reopened.recover()
+  for (const file of [f.paths.packagesDb, f.paths.packagesDb + "-wal", f.paths.packagesDb + "-shm"]) expect(statSync(file).mode & 0o777).toBe(0o600)
+  await reopened.close()
   const raw = new DatabaseSync(f.paths.packagesDb)
   raw.exec("PRAGMA user_version = 42")
   raw.close()
@@ -212,7 +217,7 @@ test("recorded agent and MCP payload install and uninstall atomically with isola
 })
 
 test("process exits at every durable boundary recover the whole old or new revision and collect sealed staging", async () => {
-  for (const phase of ["begin", "register-before", "register-after", "mkdir", "secret", "prepare", "materialize", "commit", "after-commit"]) {
+  for (const phase of ["begin", "register-before", "register-after", "mkdir", "secret", "prepare", "materialize", "commit", "after-commit", "reinstall"]) {
     const f = fixture()
     await f.store.close()
     const child = Bun.spawn([process.execPath, new URL("./crash.cases.ts", import.meta.url).pathname, f.root, phase], { stdout: "ignore", stderr: "pipe" })
@@ -223,10 +228,10 @@ test("process exits at every durable boundary recover the whole old or new revis
     }, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => { throw Error("Recovery must not reload engine") }, log: () => {} })
     stores.push(reopened)
     const report = reopened.recover()
-    const committed = ["commit", "after-commit"].includes(phase)
+    const committed = ["commit", "after-commit", "reinstall"].includes(phase)
     expect(reopened.read((db) => db.prepare("SELECT count(*) AS n FROM packages").get()?.n)).toBe(committed ? 1 : 0)
     expect(report.aborted.length).toBe(committed ? 0 : 1)
-    expect(report.completed.length).toBe(committed ? 1 : 0)
+    expect(report.completed.length).toBe(phase === "reinstall" ? 2 : committed ? 1 : 0)
     expect(readdirSync(f.paths.staging)).toEqual([])
     const secretDirs = existsSync(join(f.paths.packageSecrets, "key")) ? readdirSync(join(f.paths.packageSecrets, "key")) : []
     expect(secretDirs).toHaveLength(committed ? 1 : 0)
@@ -256,4 +261,35 @@ test.skipIf(process.platform === "win32")("sealed copied executable can launch a
   expect(await new Response(child.stdout).text()).toContain("Usage:")
   chmodSync(join(root, script), 0o755)
   await expect(f.store.mutate("update", (tx) => materializePackageTree({ tx, userDataPath: f.root, kind: "packages", tree, readFile: async () => bytes }), () => ({ value: 0, afterCommit: [] }))).rejects.toMatchObject({ code: "integrity" })
+})
+
+test("host-code snapshots require digest and source-bound consent and updates preserve quarantine", async () => {
+  const f = fixture()
+  const capture = await captureFixture("superpowers", {}, "opencode")
+  const converted = await convertPluginTree(capture, { id: "opencode:superpowers", ownership: { authored: "obra", curated: false, distributed: "third-party", supportTier: "community" } })
+  const manifest = converted.package
+  if (manifest.materialization !== "copy") throw Error("Expected copied fixture")
+  const readFile = async (path: string) => converted.replacements.get(path) ?? await capture.readFile(path)
+  const policyResources = new Map(manifest.entries.filter((entry) => entry.kind === "opencode-plugin").map((entry) => [entry.id, [manifest.source.locator]]))
+  const hostCode = { sourceKey: "git:obra/superpowers", policyResources, runtime: { tree: manifest.tree, readFile } }
+  const install = (grants?: string[], sourceKey = hostCode.sourceKey) => installPackage(f.store, f.root, { manifest, scope: "global", readFile, hostCode: { ...hostCode, sourceKey }, grants })
+  const snapshot = () => f.store.read((db) => extensionRuntimeSnapshot(db, f.root, "/engine-data"))
+  await install()
+  expect(snapshot().packages).toEqual([])
+  await install(["host-code"])
+  const binding = snapshot().packages[0]!.entries.find((entry) => entry.entry.kind === "opencode-plugin")!.hostCode!
+  expect(binding.materialization).toBe("copy")
+  if (binding.materialization !== "copy") throw Error("Expected runtime tree")
+  expect(binding.runtimeRoot).toStartWith(f.paths.runtime + "/")
+  expect(binding.loadTarget).toStartWith(binding.runtimeRoot + "/.entries/")
+  expect(binding.runtimeRoot).not.toStartWith(snapshot().packages[0]!.packageRoot + "/")
+  await f.store.mutate("host-code-quarantine", async () => {}, (db) => {
+    db.prepare("UPDATE components SET crash_count = 1, tripped_at = 'now', trip_reason = 'load-failed' WHERE kind = 'opencode-plugin'").run()
+    return { value: undefined, afterCommit: [] }
+  })
+  await install()
+  expect(snapshot().packages[0]!.entries.filter((entry) => entry.entry.kind === "opencode-plugin").every((entry) => entry.tripped)).toBe(true)
+  expect(snapshot().packages[0]!.grants).toContain("host-code")
+  await install(undefined, "git:another/source")
+  expect(snapshot().packages).toEqual([])
 })

@@ -12,17 +12,22 @@ const paths = layoutPaths(root)
 const crash = (at: string) => { if (phase === at) process.kill(process.pid, "SIGKILL") }
 const bytes = new TextEncoder().encode("package transaction fixture\n")
 const tree: TreeNode[] = [{ kind: "file", path: "program", mode: 0o755, bytes: bytes.length, digest: `sha256:${sha256Hex(bytes)}` }]
+let installations = 0
 const store = openPackagesStore({ userDataPath: root,
-  credentialPush: async () => { crash("commit"); crash("reinstall") },
+  credentialPush: async () => { crash("commit"); if (installations === 2) crash("reinstall") },
   runtimeSnapshot: (db) => {
     if (!db.prepare("SELECT * FROM packages").get()) return
     crash("after-commit")
     mkdirSync(paths.engine, { recursive: true })
     writeFileSync(paths.runtimeSnapshot, JSON.stringify({ committed: true }))
-  }, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {},
+  }, engineProjection: (db) => {
+    if (phase === "reinstall" && db.prepare("SELECT op FROM tx_log ORDER BY rowid DESC LIMIT 1").get()?.op === "uninstall") throw Error("Exit window before uninstall GC")
+  }, projectProjection: () => {}, engineReload: () => {}, log: () => {},
 })
 store.recover()
-await store.mutate("install", async (tx) => {
+const install = () => {
+  installations++
+  return store.mutate("install", async (tx) => {
   crash("begin")
   const secret = join(paths.packageSecrets, "key", tx.txId)
   crash("register-before")
@@ -44,6 +49,15 @@ await store.mutate("install", async (tx) => {
     VALUES ('created:crash','global','','{"risk":{"hostCode":false}}','manifest','copy',?,1,'enabled','now','now') RETURNING pkg`).get(prepared.digest)!
   recordPackageFiles(db, prepared.digest, tree)
   db.prepare("INSERT INTO package_secrets VALUES (?,'token',?,?)").run(pkg.pkg!, join(prepared.secret, "token"), prepared.txId)
-  return { value: undefined, afterCommit: [{ kind: "credential-push" }, { kind: "runtime-snapshot" }, { kind: "gc" }] }
+  return { value: undefined, afterCommit: [{ kind: "credential-push" }, { kind: "runtime-snapshot" }, { kind: "engine-projection" }, { kind: "gc" }] }
 })
+}
+await install()
+if (phase === "reinstall") {
+  await store.mutate("uninstall", async () => {}, (db) => {
+    db.prepare("DELETE FROM packages").run()
+    return { value: undefined, afterCommit: [{ kind: "engine-projection" }, { kind: "gc" }] }
+  })
+  await install()
+}
 await store.close()

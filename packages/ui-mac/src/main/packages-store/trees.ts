@@ -53,6 +53,7 @@ export function recordPackageFiles(db: Writer, digest: Sha256, tree: readonly Tr
 }
 
 export function verifyPackageTree(root: string, tree: readonly TreeNode[]) {
+  if (process.platform !== "win32" && (lstatSync(root).mode & 0o777) !== 0o555) throw new PackagesStoreError("integrity", "Package root permissions changed")
   const expected = new Map(tree.map((node) => [node.path, node]))
   const visit = (dir: string, prefix: string) => {
     for (const name of readdirSync(dir)) {

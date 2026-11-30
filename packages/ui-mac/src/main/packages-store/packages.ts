@@ -47,7 +47,7 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
     const runtime = input.hostCode?.runtime ? await materializePackageTree({ tx, userDataPath, kind: "runtime", ...input.hostCode.runtime }) : undefined
     if (manifest.risk.hostCode && (!input.hostCode?.sourceKey || manifest.materialization === "copy" && !runtime)) throw new PackagesStoreError("integrity", "Host-code installation requires its prepared source and runtime binding")
     const current = store.read((db) => installedRow(db, manifest.id, scope))
-    const options = input.options ?? (current ? store.read((db) => packageOptions(db, Number(current.pkg))) : {})
+    const options = input.options ?? Object.fromEntries(Object.entries(current ? store.read((db) => packageOptions(db, Number(current.pkg))) : {}).filter(([key]) => !!manifest.options?.[key]))
     validateOptions(manifest, options)
     const secrets = preparePackageSecrets(store, userDataPath, tx, manifest, scope, options, input.secrets, current ? Number(current.pkg) : undefined)
     return { tree, runtime, linkRoot, options, secrets }
@@ -64,14 +64,16 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
       prepared.tree?.digest ?? null, prepared.linkRoot, at, at, manifest.risk.hostCode ? input.hostCode!.sourceKey : null,
     )!
     const pkg = Number(row.pkg)
-    const states = new Map(db.prepare("SELECT entry_id, enabled FROM components WHERE pkg = ?").all(pkg).map((row) => [row.entry_id, row.enabled]))
+    const states = new Map(db.prepare("SELECT entry_id, kind, enabled, crash_count, tripped_at, trip_reason FROM components WHERE pkg = ?").all(pkg).map((row) => [row.entry_id, row]))
     db.prepare("DELETE FROM components WHERE pkg = ?").run(pkg)
     for (const entry of manifest.entries) {
+      const previousState = states.get(entry.id)
+      const state = previousState?.kind === entry.kind ? previousState : undefined
       const resources = input.hostCode?.policyResources.get(entry.id)
       if (entry.kind === "opencode-plugin" && !resources) throw new PackagesStoreError("integrity", `Missing policy resources for ${entry.id}`)
       const nodes = manifest.materialization === "copy" ? manifest.tree.filter((node) => node.path === entry.sourcePath || entry.kind === "skill" && node.path.startsWith(entry.directory + "/")) : manifest.link.topLevel
       const digest = `sha256:${sha256Hex(new TextEncoder().encode(canonicalJson({ entry, nodes })))}`
-      db.prepare("INSERT INTO components (pkg,scope,scope_key,kind,name,entry_id,component_digest,enabled,runtime_digest,policy_resources_json) VALUES (?,?,?,?,?,?,?,?,?,?)").run(pkg, scope.scope, scope.scopeKey, entry.kind, entry.sourceName, entry.id, digest, states.get(entry.id) ?? 1, entry.kind === "opencode-plugin" ? prepared.runtime?.digest ?? null : null, entry.kind === "opencode-plugin" ? canonicalJson(resources) : null)
+      db.prepare("INSERT INTO components (pkg,scope,scope_key,kind,name,entry_id,component_digest,enabled,runtime_digest,policy_resources_json,crash_count,tripped_at,trip_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run(pkg, scope.scope, scope.scopeKey, entry.kind, entry.sourceName, entry.id, digest, state?.enabled ?? 1, entry.kind === "opencode-plugin" ? prepared.runtime?.digest ?? null : null, entry.kind === "opencode-plugin" ? canonicalJson(resources) : null, state?.crash_count ?? 0, state?.tripped_at ?? null, state?.trip_reason ?? null)
     }
     if (prepared.tree) recordPackageFiles(db, prepared.tree.digest, prepared.tree.tree)
     if (prepared.runtime) recordPackageFiles(db, prepared.runtime.digest, prepared.runtime.tree)
@@ -146,11 +148,11 @@ function preparePackageSecrets(store: PackagesStore, userDataPath: string, tx: S
     if (value === undefined) return []
     const consumers = manifest.entries.filter((entry) => entry.id === need.componentId || referencesSecret(entry, need.id))
     const directories = [...consumers.flatMap((entry) => entry.kind === "mcp" ? [join(paths.mcpSecrets, names.get(entry.id)!, tx.txId)] : []),
-      ...(consumers.some((entry) => entry.kind !== "mcp") || referencesSecret(options, need.id) || Object.values(manifest.options ?? {}).some((option) => referencesSecret(option.default, need.id)) ? [join(paths.packageSecrets, key, tx.txId)] : [])]
+      ...(need.componentId === "$package" || consumers.some((entry) => entry.kind !== "mcp") || referencesSecret(options, need.id) || Object.values(manifest.options ?? {}).some((option) => referencesSecret(option.default, need.id)) ? [join(paths.packageSecrets, key, tx.txId)] : [])]
     return [...new Set(directories)].map((dir) => {
       tx.registerSecretDir(dir)
       mkdirSync(dir, { recursive: true, mode: 0o700 })
-      const file = join(dir, need.id)
+      const file = join(dir, encodeURIComponent(need.id).replaceAll(".", "%2E"))
       writeLayerFile(file, value)
       return { id: need.id, path: file, txId: tx.txId }
     })

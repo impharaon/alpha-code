@@ -128,7 +128,7 @@ describe("REQ-133 Alpha Office connector registry and stdio safety", () => {
     expect(isWorkspacePolicyMcp("excel-mcp-server", { type: "local", command: ["uvx", "excel-mcp-server@0.1.8", "stdio"] })).toBe(false)
   })
 
-  test("the interpreter slot is the platform's bundled interpreter: python.exe on Windows, bin/python3 elsewhere (I-04)", () => {
+  test("the interpreter slot is the platform's bundled interpreter: python.exe on Windows, bin/python3 elsewhere", () => {
     const windows = (format: "word" | "excel" | "powerpoint" | "pdf") => ({
       ...config(format),
       command: config(format).command.map((argument) => argument.replace("/office-runtime/bin/python3", "/office-runtime/python.exe")),

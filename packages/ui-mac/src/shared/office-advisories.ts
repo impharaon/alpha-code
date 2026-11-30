@@ -1,4 +1,4 @@
-import { DOCUMENT_PYTHON_HOST, matchesDocumentPythonEnvironment, type DocumentPythonEnvironment } from "../../../util/src/codepuppy-document"
+import { CODEPUPPY_OFFICE_PYTHON_SLOT, DOCUMENT_PYTHON_HOST, matchesDocumentPythonEnvironment, officeRuntimePython, type DocumentPythonEnvironment } from "../../../util/src/codepuppy-document"
 // office-advisories — REQ-105 archived Office guidance + REQ-133 Code Puppy first-party registry +
 // REQ-135 retired community Office denial.
 //
@@ -107,15 +107,10 @@ export const CODEPUPPY_OFFICE_CONNECTORS = [
   extension: string
 }>
 
-/** #1564: the app-bundled interpreter and the shared server, as `{codepuppyResources}`-relative slots. */
-export const CODEPUPPY_OFFICE_PYTHON_SLOT = "{codepuppyResources}/office-runtime/bin/python3"
+/** #1564: the app-bundled interpreter and the shared server, as `{codepuppyResources}`-relative slots. The interpreter
+ *  facts live with the engine's document contract, which also reads them (codepuppy-first-party-mcp). */
+export { CODEPUPPY_OFFICE_PYTHON_SLOT, officeRuntimePython }
 export const CODEPUPPY_OFFICE_SERVER_SLOT = "{codepuppyResources}/office-mcp/server.py"
-
-/** Where the app-bundled interpreter sits inside `office-runtime/` (build-office-runtime.ts's layout): the Windows
- *  runtime has `python.exe` at its root, the POSIX one `bin/python3`. The python slot resolves to this. */
-export function officeRuntimePython(platform: string): string {
-  return platform === "win32" ? "python.exe" : "bin/python3"
-}
 
 /** The only command the four first-party Office entries run (#1564 AC1): the app-bundled Python in
  *  isolated mode (`-I`: no user site / PYTHON* env; `-B`: never writes bytecode into the bundle), no uv,

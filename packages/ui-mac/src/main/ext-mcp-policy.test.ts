@@ -112,7 +112,7 @@ describe("persistMcpWithPolicy — REQ-133 Alpha Office workspace sandbox", () =
 
 // INT-mcp-and-plugin-platform I-04:Windows 的随包解释器是 office-runtime/python.exe(build-office-runtime.ts 的布局),
 // 没有 bin/python3。写进命令的、就绪判断查的,都是这台机器上真有的那一个。
-describe("Office runtime interpreter per platform (I-04)", () => {
+describe("Office runtime interpreter per platform", () => {
   test("on Windows the written command runs office-runtime/python.exe and passes the safety check", () => {
     const resources = fs.realpathSync(path.resolve(import.meta.dir, "../../resources"))
     const server = { type: "local", command: codepuppyOfficeInstallCommand("word") } as Record<string, unknown>

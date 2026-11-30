@@ -644,6 +644,22 @@ describe("#1565: the shipped Office manifest and server", () => {
     }),
   )
 
+  // Windows: main writes the runtime's python.exe and the server with path.join's backslashes (ext-mcp-policy).
+  testEffect(Layer.empty).effect("on Windows the command main writes gets the declaration and the document host", () => Effect.sync(() => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+    const expected = { CODEPUPPY_DOCUMENT_HOST: "C:\\python-host\\7\\registration\\host.json" }
+    const command = [path.win32.join(resources, "office-runtime", "python.exe"), "-I", "-B", path.win32.join(resources, "office-mcp", "server.py"), "word", "{workspace}"]
+    try {
+      Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+      expect(declaredNames(command)).toEqual(["read_docx"])
+      expect(declaredNames(command.map((token) => token.replaceAll("\\", "/")))).toEqual(["read_docx"])
+      expect(declaredListedTools("codepuppy-word", { type: "local", command, environment: expected }, manifest, fs.readFileSync, expected)?.length).toBeGreaterThan(0)
+      expect(declaredNames(asWritten)).toEqual([])
+    } finally {
+      Object.defineProperty(process, "platform", platform)
+    }
+  }))
+
   testEffect(Layer.empty).effect("Office declarations bind the exact trusted Python environment", () => Effect.sync(() => {
     const expected = { CODEPUPPY_DOCUMENT_HOST: "/private/python-host/7/registration/host.json" }
     const entry = { type: "local", command: afterExtension, environment: expected }

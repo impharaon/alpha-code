@@ -246,11 +246,11 @@ describe("reanchorOfficeCommand", () => {
   })
 })
 
-describe("Office commands on Windows (I-04)", () => {
+describe("Office commands on Windows", () => {
   test("migration and re-anchoring point at office-runtime/python.exe", () => {
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!
     const resources = CURRENT_SERVER.slice(0, -"/office-mcp/server.py".length)
-    const windowsCommand = (server: string) => officeCommand("word", server).map((argument) => argument.replace(join("office-runtime", "bin", "python3"), "office-runtime/python.exe"))
+    const windowsCommand = (server: string) => officeCommand("word", server).map((argument) => argument.replace(join("office-runtime", "bin", "python3"), join("office-runtime", "python.exe")))
     Object.defineProperty(process, "platform", { ...platform, value: "win32" })
     try {
       expect(migrateLegacyOfficeCommand("word", legacyCommand("word", STALE_SERVER), CURRENT_SERVER)![0]).toBe(join(resources, "office-runtime", "python.exe"))

@@ -1,5 +1,6 @@
 import { Effect, ManagedRuntime, Redacted, Stream } from "effect"
 import { ChildProcess } from "effect/process"
+import { statSync } from "node:fs"
 import { AppProcess } from "../../util/src/process"
 import { LayerNode } from "../../util/src/effect/layer-node"
 import { ShellSelect } from "../../core/src/shell/select"
@@ -25,23 +26,38 @@ function sessionEnvironmentShell() {
 export function createPackageProcesses(location: RuntimeLocation) {
   const runtime = ManagedRuntime.make(LayerNode.compile(AppProcess.node))
   const environment = async (input: Pick<PackageProcessInput, "source" | "environment" | "environmentFile" | "signal">, timeout?: number): Promise<Record<string, string | undefined>> => {
-    if (!input.environmentFile || Bun.file(input.environmentFile).size === 0) return {}
+    const windows = process.platform === "win32"
+    const environmentFile = windows ? input.environmentFile?.replaceAll("\\", "/") : input.environmentFile
+    if (!environmentFile || (statSync(environmentFile, { throwIfNoEntry: false })?.size ?? 0) === 0) return {}
     const config = pluginProcessConfig(input.source)
     const owned = config.environment()
     const shell = sessionEnvironmentShell()
     if (!shell) throw Error("runtime-failed: the session environment file needs Git Bash on Windows; install Git for Windows")
+    const script = [
+      ...(windows ? ["set -o igncr 2>/dev/null || true"] : []),
+      'codepuppy_env=$(command -p -v env)',
+      '"$codepuppy_env" -0',
+      'printf "\\0"',
+      ...(windows ? ["codepuppy_path_before=$PATH", "codepuppy_cygpath=$(command -v cygpath)"] : []),
+      '. "$1" >/dev/null',
+      // MSYS exports a POSIX PATH; native children need a Windows list. Keep the sourced value if cygpath is absent.
+      ...(windows ? ['if [ "$PATH" != "$codepuppy_path_before" ] && [ -n "$codepuppy_cygpath" ]; then codepuppy_windows_path=$("$codepuppy_cygpath" -wp "$PATH" 2>/dev/null) && export PATH="$codepuppy_windows_path"; fi'] : []),
+      '"$codepuppy_env" -0',
+    ].join("; ")
     const result = await runtime.runPromise(Effect.gen(function* () {
       const processes = yield* AppProcess.Service
-      return yield* processes.run(ChildProcess.make(shell, ["-c", '"$(command -p -v env)" -0; printf "\\0"; . "$1" >/dev/null; "$(command -p -v env)" -0', "package-session-environment", input.environmentFile!], {
+      return yield* processes.run(ChildProcess.make(shell, ["-c", script, "package-session-environment", environmentFile], {
         cwd: input.source.projectDir, extendEnv: true, env: { ...owned, ...input.environment },
       }), { signal: input.signal, timeout })
     }))
     if (result.exitCode !== 0) throw Error("runtime-failed: session environment shell exited " + result.exitCode)
     const split = result.stdout.toString("utf8").split("\0\0")
     if (split.length !== 2) throw Error("runtime-failed: session environment export failed")
+    const pathKey = windows ? Object.keys(process.env).find(key => key.toUpperCase() === "PATH") ?? "PATH" : "PATH"
     const variables = (text: string) => new Map(text.split("\0").filter(Boolean).map(entry => {
       const separator = entry.indexOf("=")
-      return [entry.slice(0, separator), entry.slice(separator + 1)] as const
+      const key = entry.slice(0, separator)
+      return [windows && key.toUpperCase() === "PATH" ? pathKey : key, entry.slice(separator + 1)] as const
     }))
     const before = variables(split[0]!)
     const after = variables(split[1]!)

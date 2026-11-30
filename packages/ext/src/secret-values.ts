@@ -140,11 +140,7 @@ export function credentialValues(file: ProtectedFiles.ProtectedFile, bytes: Uint
   }
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
   if (file.profile === "env")
-    return envAssignments(text).flatMap((item) =>
-      envSecret(item)
-        ? [...secretScalar(item.name, item.value), ...embeddedStrings(item.value).flatMap((field) => secretScalar("password", field))]
-        : embedded(item.value),
-    )
+    return envAssignments(text).flatMap((item) => (envSecret(item) ? credentialUnits(item.name, item.value) : embedded(item.value)))
   if (file.format === "json") return documentValues(file.profile, JSON.parse(text))
   if (file.format === "credential-url")
     return text
@@ -188,6 +184,19 @@ export function credentialValues(file: ProtectedFiles.ProtectedFile, bytes: Uint
     values.push(...secretScalar(match[1], file.profile === "npm" ? scalar(parts.join("\n")) : parts.join("\n")))
   }
   return values
+}
+
+/**
+ * The units one credential value contributes (spec v5 BR-06 env rule): the whole value, each non-empty line, and every
+ * embedded field as written and decoded. A credential name never takes the public-value exemption.
+ */
+function credentialUnits(name: string, value: string): Uint8Array[] {
+  return [...secretScalar(name, value), ...embeddedStrings(value).flatMap((field) => secretScalar("password", field))]
+}
+
+/** A value the app registered (spec v7 BR-03): the same units as a credential-named env variable, with no length threshold. */
+export function registeredCredentialUnits(value: string): Uint8Array[] {
+  return credentialUnits("token", value)
 }
 
 export function documentValues(profile: ProtectedFiles.CredentialProfile, document: unknown): Uint8Array[] {

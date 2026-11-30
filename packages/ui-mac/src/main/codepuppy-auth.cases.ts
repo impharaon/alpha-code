@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, setSystemTime, test, vi } from "bun:test"
+import { fetchStub } from "../../test-component/fetch-stub"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -194,8 +195,8 @@ function fakeWindow(sends: string[], platformStatuses: (string | undefined)[] = 
 
 /** 测试替身窗口的唯一断言点(其余用例都经 fakeWindow / windowWith,不再各自 cast)。 */
 function windowWith(send: (channel: string, payload?: unknown) => void) {
-  return { isDestroyed: () => false, webContents: { send } } as unknown as ReturnType<
-    Parameters<typeof setAuthDeps>[0]["getWindow"]
+  return { isDestroyed: () => false, webContents: { send } } as unknown as NonNullable<
+    ReturnType<Parameters<typeof setAuthDeps>[0]["getWindow"]>
   >
 }
 
@@ -379,8 +380,9 @@ describe("stored bundle consumption", () => {
     delete process.env.CODEPUPPY_API_KEY
     delete process.env.CODEPUPPY_CLOUD_TOKEN
     applyAuthEnv()
-    expect(process.env.CODEPUPPY_API_KEY).toBe(bundle["model.invoke"])
-    expect(process.env.CODEPUPPY_CLOUD_TOKEN).toBe(bundle["cloud.dispatch"])
+    // `delete` above narrows these to `undefined`; applyAuthEnv() writes them back.
+    expect<string | undefined>(process.env.CODEPUPPY_API_KEY).toBe(bundle["model.invoke"])
+    expect<string | undefined>(process.env.CODEPUPPY_CLOUD_TOKEN).toBe(bundle["cloud.dispatch"])
   })
 
   test("`#1195` applyAuthEnv writes CODEPUPPY_MCP_TOKEN from the stored opaque credential, and clears a stale one", () => {
@@ -502,24 +504,24 @@ describe("refresh bundle rotation", () => {
     expect(process.env.CODEPUPPY_MCP_TOKEN).toBe("mcp-old")
 
     // ① 信封带新值 ⇒ env 与持久态一起轮换。
-    globalThis.fetch = (async () =>
+    globalThis.fetch = fetchStub(async () =>
       jsonResponse({
         platform_access_tokens: tokenBundle("new"),
         mcp_access_token: "mcp-new",
         refresh_token: "refresh-new",
         expires_in: 3600,
-      })) as typeof fetch
+      }))
     expect(await refreshTokens()).toMatchObject({ outcome: "refreshed" })
     expect(process.env.CODEPUPPY_MCP_TOKEN).toBe("mcp-new")
     expect(readStoredAuth()).toMatchObject({ mcpAccessToken: "mcp-new" })
 
     // ② 信封缺席 ⇒ 整体清除,不保留旧值当回退(15 分钟 TTL 的旧值只会 401;I6 无回退)。
-    globalThis.fetch = (async () =>
+    globalThis.fetch = fetchStub(async () =>
       jsonResponse({
         platform_access_tokens: tokenBundle("newer"),
         refresh_token: "refresh-newer",
         expires_in: 3600,
-      })) as typeof fetch
+      }))
     expect(await refreshTokens()).toMatchObject({ outcome: "refreshed" })
     expect(process.env.CODEPUPPY_MCP_TOKEN).toBeUndefined()
     expect(readStoredAuth()).not.toMatchObject({ mcpAccessToken: expect.anything() })
@@ -538,24 +540,24 @@ describe("refresh bundle rotation", () => {
     expect(readStoredAuth()).toMatchObject({ archiveAccessToken: "archive-old" })
 
     // ① 信封带新值 ⇒ 持久态与读回一起轮换。
-    globalThis.fetch = (async () =>
+    globalThis.fetch = fetchStub(async () =>
       jsonResponse({
         platform_access_tokens: tokenBundle("new"),
         archive_access_token: "archive-new",
         refresh_token: "refresh-new",
         expires_in: 3600,
-      })) as typeof fetch
+      }))
     expect(await refreshTokens()).toMatchObject({ outcome: "refreshed" })
     expect(getArchiveAccessToken()).toBe("archive-new")
     expect(readStoredAuth()).toMatchObject({ archiveAccessToken: "archive-new" })
 
     // ② 信封缺席 ⇒ 清除,不留旧值当回退 —— 留下来只会让每一次上报 401,而 401 是终态。
-    globalThis.fetch = (async () =>
+    globalThis.fetch = fetchStub(async () =>
       jsonResponse({
         platform_access_tokens: tokenBundle("newer"),
         refresh_token: "refresh-newer",
         expires_in: 3600,
-      })) as typeof fetch
+      }))
     expect(await refreshTokens()).toMatchObject({ outcome: "refreshed" })
     expect(getArchiveAccessToken()).toBeUndefined()
     expect(readStoredAuth()).not.toMatchObject({ archiveAccessToken: expect.anything() })
@@ -576,13 +578,13 @@ describe("refresh bundle rotation", () => {
 
     // 刷新:同一个 sub、**换了** session_id 与整套令牌 ⇒ 标记必须一个字节都不变。
     // (拿 session_id 当标记的实现会在这里变,于是每 10 分钟把本账号的积压清一次。)
-    globalThis.fetch = (async () =>
+    globalThis.fetch = fetchStub(async () =>
       jsonResponse({
         platform_access_tokens: tokenBundle("new"),
         refresh_token: "refresh-new",
         session_id: "session-2",
         expires_in: 3600,
-      })) as typeof fetch
+      }))
     expect(await refreshTokens()).toMatchObject({ outcome: "refreshed" })
     expect(readStoredAuth()).toMatchObject({ sessionId: "session-2" })
     expect(getAuthIdentityTag()).toBe(first!)
@@ -649,7 +651,7 @@ describe("refresh bundle rotation", () => {
       expiresAt: 1,
       lifetimeMs: 1000,
     })
-    globalThis.fetch = (async () =>
+    globalThis.fetch = fetchStub(async () =>
       new Response(
         JSON.stringify({
           platform_access_tokens: incompleteBundle,
@@ -658,7 +660,7 @@ describe("refresh bundle rotation", () => {
           session_id: "must-not-store",
         }),
         { status: 200, headers: { "content-type": "application/json" } },
-      )) as typeof fetch
+      ))
 
     expect(await refreshTokens()).toMatchObject({ outcome: "transient-failure" })
     expect(structuralRespawns).toBe(0)
@@ -678,7 +680,7 @@ describe("refresh bundle rotation", () => {
       expiresAt: 1,
       lifetimeMs: 1000,
     })
-    globalThis.fetch = (async () => new Response("", { status: 400 })) as typeof fetch
+    globalThis.fetch = fetchStub(async () => new Response("", { status: 400 }))
 
     expect(await refreshTokens()).toMatchObject({ outcome: "invalid-grant" })
     expect(getAuthState().status).toBe("logged-out")
@@ -708,12 +710,12 @@ describe("refresh bundle rotation", () => {
         },
         applyCredentials: () => "needs-structural",
       })
-      globalThis.fetch = (async () =>
+      globalThis.fetch = fetchStub(async () =>
         jsonResponse({
           platform_access_tokens: newBundle,
           refresh_token: "refresh-new",
           expires_in: 3600,
-        })) as typeof fetch
+        }))
 
       const pending = refreshTokens().then((result) => {
         events.push("renewal:reported")
@@ -760,12 +762,12 @@ describe("refresh bundle rotation", () => {
       },
       applyCredentials: () => "needs-structural",
     })
-    globalThis.fetch = (async () =>
+    globalThis.fetch = fetchStub(async () =>
       jsonResponse({
         platform_access_tokens: newBundle,
         refresh_token: "refresh-new",
         expires_in: 3600,
-      })) as typeof fetch
+      }))
 
     vi.useFakeTimers()
     const pending = refreshTokens()
@@ -806,19 +808,19 @@ describe("refresh bundle rotation", () => {
     expect(getAuthState()).toMatchObject({ status: "logged-in", platformStatus: "recovering" })
     expect(getAuthState()).not.toHaveProperty("refreshUnreachable")
 
-    globalThis.fetch = (async () => {
+    globalThis.fetch = fetchStub(async () => {
       throw new TypeError("fetch failed")
-    }) as typeof fetch
+    })
     expect(await refreshTokens()).toMatchObject({ outcome: "transient-failure" })
     expect(getAuthState()).toMatchObject({ status: "logged-in", platformStatus: "recovering", refreshUnreachable: true })
     expect(pushed.at(-1)).toMatchObject({ platformStatus: "recovering", refreshUnreachable: true })
 
-    globalThis.fetch = (async () =>
+    globalThis.fetch = fetchStub(async () =>
       jsonResponse({
         platform_access_tokens: tokenBundle("new"),
         refresh_token: "refresh-new",
         expires_in: 3600,
-      })) as typeof fetch
+      }))
     expect(await refreshTokens()).toMatchObject({ outcome: "refreshed", applied: true })
     expect(getAuthState()).toMatchObject({ status: "logged-in", platformStatus: "ready" })
     expect(getAuthState()).not.toHaveProperty("refreshUnreachable")
@@ -835,10 +837,10 @@ describe("refresh bundle rotation", () => {
       lifetimeMs: 15 * 60_000,
     })
     let requests = 0
-    globalThis.fetch = (async () => {
+    globalThis.fetch = fetchStub(async () => {
       requests++
       throw new Error("unexpected fetch")
-    }) as typeof fetch
+    })
 
     expect(await ensureFreshToken()).toMatchObject({ outcome: "still-valid" })
     expect(requests).toBe(0)
@@ -951,7 +953,7 @@ describe("alpha-web#283 client id cut-over", () => {
 
   test("a rejected forced refresh takes the existing login-failure path instead of keeping the old tokens", async () => {
     storeLegacyCredentials()
-    globalThis.fetch = (async () => new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 })) as typeof fetch
+    globalThis.fetch = fetchStub(async () => new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 }))
 
     expect(await ensureFreshToken()).toMatchObject({ outcome: "invalid-grant" })
     expect(getAuthState()).toMatchObject({ status: "logged-out" })
@@ -961,9 +963,9 @@ describe("alpha-web#283 client id cut-over", () => {
 
   test("a transient or contract-incompatible forced refresh keeps the platform recovering on no token at all", async () => {
     storeLegacyCredentials()
-    globalThis.fetch = (async () => {
+    globalThis.fetch = fetchStub(async () => {
       throw new TypeError("fetch failed")
-    }) as typeof fetch
+    })
     expect(await ensureFreshToken()).toMatchObject({ outcome: "transient-failure" })
     expect(getAuthState()).toMatchObject({ status: "logged-in", platformStatus: "recovering" })
     expect(process.env.CODEPUPPY_API_KEY).toBeUndefined()
@@ -1014,7 +1016,7 @@ describe("refresh compare-and-set before commit", () => {
     const gate = new Promise<void>((resolve) => {
       release = resolve
     })
-    globalThis.fetch = (async () => {
+    globalThis.fetch = fetchStub(async () => {
       await gate
       return jsonResponse({
         platform_access_tokens: newBundle,
@@ -1022,7 +1024,7 @@ describe("refresh compare-and-set before commit", () => {
         session_id: "session-new",
         expires_in: 3600,
       })
-    }) as typeof fetch
+    })
 
     const pending = refreshTokens()
     await logout()
@@ -1125,14 +1127,14 @@ describe("expiry fail-closed", () => {
       })
       const generationBefore = getTokenGeneration()
       let refreshRequests = 0
-      globalThis.fetch = (async () => {
+      globalThis.fetch = fetchStub(async () => {
         refreshRequests++
         return jsonResponse({
           platform_access_tokens: newBundle,
           refresh_token: "refresh-new",
           ...(expiresIn === undefined ? {} : { expires_in: expiresIn }),
         })
-      }) as typeof fetch
+      })
 
       expect(await refreshTokens()).toMatchObject({ outcome: "unusable-response" })
       expect(refreshRequests).toBe(1)
@@ -1155,13 +1157,13 @@ describe("expiry fail-closed", () => {
   test("a login whose token response has no usable expiry is recovering, never ready", async () => {
     initAuthEnv(dataPath) // 未登录起步:本例走完整登录回调,不预置凭证
     const bundle = tokenBundle("login")
-    globalThis.fetch = (async () =>
+    globalThis.fetch = fetchStub(async () =>
       jsonResponse({
         platform_access_tokens: bundle,
         refresh_token: "refresh-login",
         expires_in: 0,
         email: "a@example.invalid",
-      })) as typeof fetch
+      }))
 
     await startAuth()
     const pkce: unknown = JSON.parse(readFileSync(join(dataPath, "codepuppy-pkce.json"), "utf8"))
@@ -1286,12 +1288,12 @@ describe("the rotation wait is bounded", () => {
       },
       applyCredentials: () => "needs-structural",
     })
-    globalThis.fetch = (async () =>
+    globalThis.fetch = fetchStub(async () =>
       jsonResponse({
         platform_access_tokens: newBundle,
         refresh_token: "refresh-new",
         expires_in: 3600,
-      })) as typeof fetch
+      }))
 
     const result = await refreshTokens()
 
@@ -1335,7 +1337,7 @@ describe("a persistently 401 account endpoint (production composition)", () => {
       getAccessToken,
       refreshTokens,
       authIdentityEpoch: getAuthIdentityEpoch,
-      fetch: (input, init) => globalThis.fetch(input, init),
+      fetch: fetchStub((input, init) => globalThis.fetch(input, init)),
       warn: () => {},
       isContractIncompatibleError: () => false,
       reportContractFailure: () => {},
@@ -1380,12 +1382,12 @@ describe("clearing the recovering platform state", () => {
     })
     // 队列 follow-up 让这次 fork 实际捕获了比本次续期更新的一代,且在续期回报之前就健康完成。
     structuralHarness(() => queueMicrotask(() => markTokenGenerationApplied(getTokenGeneration() + 5)))
-    globalThis.fetch = (async () =>
+    globalThis.fetch = fetchStub(async () =>
       jsonResponse({
         platform_access_tokens: newBundle,
         refresh_token: "refresh-new",
         expires_in: 3600,
-      })) as typeof fetch
+      }))
 
     expect(await refreshTokens()).toMatchObject({ outcome: "refreshed", applied: true })
     expect(getAuthState().platformStatus).toBe("ready")
@@ -1400,12 +1402,12 @@ describe("clearing the recovering platform state", () => {
       lifetimeMs: 1000,
     })
     structuralHarness(() => {}) // 重启已请求,确认由下面手动给出
-    globalThis.fetch = (async () =>
+    globalThis.fetch = fetchStub(async () =>
       jsonResponse({
         platform_access_tokens: newBundle,
         refresh_token: "refresh-new",
         expires_in: 3600,
-      })) as typeof fetch
+      }))
 
     const pending = refreshTokens()
     for (let tick = 0; tick < 200 && structuralRespawns === 0; tick++) await new Promise((resolve) => setTimeout(resolve, 1))
@@ -1427,7 +1429,7 @@ describe("clearing the recovering platform state", () => {
       if (failing) throw new Error("renderer gone")
       sends.push(channel)
     })
-    const install = () => setAuthDeps({ getWindow: () => win, respawn: () => {} })
+    const install = () => setAuthDeps({ getWindow: () => win, respawn: () => {}, applyCredentials: () => "applied" })
 
     initAuthEnv(dataPath) // 未登录:先把已发布签名推到一个已知状态
     install()
@@ -1474,20 +1476,20 @@ describe("alpha-code#1686 the auth-state broadcast follows the account identity"
     const accountA = getAuthIdentityTag()
 
     // 续期:同一个 sub,整套令牌换新 ⇒ 不广播(否则每 10 分钟所有订阅面都会清空重取)。
-    globalThis.fetch = (async () =>
-      jsonResponse({ platform_access_tokens: tokenBundle("new"), refresh_token: "refresh-a2", expires_in: 3600 })) as typeof fetch
+    globalThis.fetch = fetchStub(async () =>
+      jsonResponse({ platform_access_tokens: tokenBundle("new"), refresh_token: "refresh-a2", expires_in: 3600 }))
     expect(await refreshTokens()).toMatchObject({ outcome: "refreshed" })
     expect(getAuthIdentityTag()).toBe(accountA!)
     expect(pushed).toEqual([])
 
     // 不先退出,直接登成 B(签发端照实不带 email / plan)⇒ 必须广播。
-    globalThis.fetch = (async () =>
+    globalThis.fetch = fetchStub(async () =>
       jsonResponse({
         platform_access_tokens: tokenBundle("b", "tenant-b"),
         refresh_token: "refresh-b",
         session_id: "session-b",
         expires_in: 3600,
-      })) as typeof fetch
+      }))
     await startAuth()
     const pkce: unknown = JSON.parse(readFileSync(join(dataPath, "codepuppy-pkce.json"), "utf8"))
     if (!isRecord(pkce) || typeof pkce.state !== "string") throw new Error("expected a persisted pkce state")
@@ -1525,8 +1527,8 @@ describe("#1686 the auth-state broadcast reaches every product window", () => {
     setAuthDeps({ getWindow: () => winA, getWindows: () => [winA, winB], respawn: () => {}, applyCredentials: () => "applied" })
     first.length = 0
     second.length = 0
-    globalThis.fetch = (async () =>
-      jsonResponse({ platform_access_tokens: tokenBundle("b", "tenant-b"), refresh_token: "refresh-b", expires_in: 3600 })) as typeof fetch
+    globalThis.fetch = fetchStub(async () =>
+      jsonResponse({ platform_access_tokens: tokenBundle("b", "tenant-b"), refresh_token: "refresh-b", expires_in: 3600 }))
     await startAuth()
     const pkce: unknown = JSON.parse(readFileSync(join(dataPath, "codepuppy-pkce.json"), "utf8"))
     if (!isRecord(pkce) || typeof pkce.state !== "string") throw new Error("expected a persisted pkce state")

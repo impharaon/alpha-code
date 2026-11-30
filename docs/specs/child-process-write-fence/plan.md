@@ -963,3 +963,63 @@ PLAN 阶段只提交本文件。下表和命令均为实施安排，不代表已
 - 2026-11-27 · R1 红先与复验：新边界都加在既有用例里（条数不变）——`process-fence-profile.test.ts` 覆盖判定（NFC/NFD 互为写法、大小写叠加、deny 侧、literal 文件、regex）、`process-fence-workspaces.test.ts` `grantNewPath`（历史覆盖的 `note.txt`/`NOTE.TXT`/NFD → `grant-failed`、零再签发）、`process-fence-plan.test.ts` stored 与携带（`CASE.TXT`、NFD 条目保留且 root 为批准写法；生产规划器 + 真 `sandbox-exec` 下四种写法都可写）在修前各 **1 fail**（共 4）；修后三文件 **121 pass**（48 + 24 + 49）。`server.test.ts` + `directory-write-approval.test.ts` **65 pass**，`process-fence-wiring.test.ts` **15 pass**，场景宿主 **1 pass**、子进程 **14 pass / 0 fail / 108 expect**（`results/run-W7hyI8*`）；ext、ui-mac `bun typecheck` exit 0；`affected-tests --list`：`affected tests: 340 of 772 test files`。第 16 条仍是发版验收（含 Electron 自带 Node 对已存在主目录的递归 mkdir）。
 - 2026-11-27 · 修正核验（Opus 独立审计，审 `d431f1655c`：四项均 CLOSED，建议 MERGE）另提两项 Minor，同一提交修正。① JS `toLowerCase` 不是 Unicode 大小写折叠。APFS 实测（`diskutil info /` → `File System Personality: APFS`；在 worktree 的 `node_modules/.cache/i56-probe-fold/home` 里先建 `σ.txt`、`µ.txt`（U+00B5）、`ß.txt`、`ﬁ.txt`、`ıx.txt`、`kx.txt`，再用 `[ -e "$H/<写法>" ]` 查）原样结果：`ς.txt exists`、`Σ.TXT exists`、`μ.txt exists`、`Μ.TXT exists`、`ss.txt exists`、`SS.TXT exists`、`ẞ.TXT exists`、`fi.txt exists`、`FI.TXT exists`、`Kx.txt`（开尔文符号 U+212A）`exists`、`ix.txt absent`、`Ix.TXT absent`；目录里各只有一个条目。内核侧：`/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny file-write*)(allow file-write* (subpath "$H/σ.txt") (subpath "$H/µ.txt"))' /bin/sh -c 'echo v >> "$1"' sh "$H/<写法>"` → `ς.txt exit=0`、`Σ.TXT exit=0`、`μ.txt exit=0`、`Μ.TXT exit=0`、`sibling.txt exit=1`，写入落在原来那两个条目里。即 APFS 用完整大小写折叠，点 ı 不折叠。修：覆盖权威新增 `fenceNameKey`（NFD → 小写 → 除 `ı` 外逐字符大写再小写 → NFD；先小写使 `ẞ` 也落到 `ss`），`processFenceRulesCover` 用它；`process-fence-profile.test.ts` 覆盖判定加 σ/ς/Σ、µ/μ/Μ、ß/ss/ẞ、ﬁ/FI、k/K（开尔文）各一组（allow 与 deny 两侧）及 `ıx` ≠ `ix` 的反例，修前 **1 fail**、修后通过。② `server.ts` 本代在途授予的比较 `pending !== directory` 只比拼写：同一新路径的等价写法会被在途的那一次判作已覆盖、在第一次失败前就答 granted。修：在途比较与合并都按 `fenceNameKey`——同名任一写法加入在途的那一次，不另签、不提前算可写；不同名（含其下的路径）照旧算覆盖。`server.test.ts` 新例（生产预编 `.node` 向本进程签发，假引擎不回，授予保持在途）在 `d431f1655c` 的 `server.ts` 上 **1 fail**，修后通过。
 - 2026-11-27 · 修正核验复验：`process-fence-profile`、`server`、`process-fence-plan`、`process-fence-workspaces`、`directory-write-approval` 同一调用一次 **187 pass**；`process-fence-wiring.test.ts` 单独 **15 pass**（与 `server.test.ts` 同一进程时因后者 `:58` 的 `mock.module("./store")` 串入而在 `:747` 报 `getStore().path` 为 undefined，与本切片无关）；场景宿主 **1 pass**，子进程 **14 pass / 0 fail / 108 expect**（`results/run-0KIQsz*`）；ui-mac `bun typecheck` exit 0。
+
+## 交付切片八｜v8（I-58）文档用的 LibreOffice 运行时助手改不了
+
+- 依据：#1759；spec v9 BR-12、AC-15 与限制段 v9 行 @ `311969e1b5`；design v8 增量 §2 RT-P01–RT-P08、§4.1 RT1、§4.2 RT2、§4.3 RT3、§5、§6（实施证据 1、1a、2–6）、§10 送审前裁决 1–8 与「R1 审查及处置」R1-F1、R1-F2 @ `5c4e18071c`（#1848）。INT-safety I-58（owner U-47 做法 A）。
+- 核对：`0f89c51359` · 编排者 brief（`Phase: PLAN, then IMPLEMENT in the same round`）授权同轮计划并直接实施；Claude Opus 5.5 实施自核，未另收到编排者计划审查回执，不宣称独立审查通过。
+
+### 改动
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/ui-mac/src/main/document-runtime.ts` 及 `document-runtime.test.ts` | RT1：导出 `documentRuntimeLocations(userData)`；`createDocumentRuntime` 的根、展开位置、暂存副本（`mkdtemp(stagingPrefix)`）与启动清理（建 `programs` 后删其中 `.staging-*`）都取它。 |
+| `packages/ui-mac/src/main/server.ts` | RT2：`planProductionFence` 在 `helperProtection` 之后预建 `programs`、经 `planProtectedLocations` 得到条目，只加进 `:461` 最终计划的 `homebrewFence`。位置只取 RT1。 |
+| `packages/ui-mac/src/main/process-fence-profile.ts` | design §6 表第三行：W3 的说明补「以及文档运行时的程序目录」。只改说明文字。 |
+| `packages/ui-mac/src/main/process-fence-wiring.test.ts` | 证据 1a：既有「生产计划器」harness（不注入 `planFence`）拿到默认 `planProductionFence` 产出的 start 命令 profile，真 `sandbox-exec` 下 `cp` 进运行时字体目录 EPERM、0 落盘，`jobs/` 落盘。红先用例。 |
+| `packages/ui-mac/src/main/process-fence-config-fence.cases.ts` 及宿主 `process-fence-config-fence.test.ts` | 证据 1、6：已有围栏用例集（生产 `planProcessFence` + 生产渲染 + 现编 `.node` 经 `applyProcessFence`，桌面布局 userData `…/Application Support/Code Puppy Data`，不在 W11/W12 下）里加一条，`planFor` 增 `homebrewFence` 入参，传入与 RT2 同一调用得到的条目；宿主钉的条数随之改。 |
+| `packages/ui-mac/src/main/server.test.ts` | 证据 2：既有「external write scope resolves the real directory on disk …」用例的 profile 带 RT2 条目，目标表加运行时文件、不存在的版本、暂存副本、`jobs/…`。 |
+| `packages/ui-mac/src/main/directory-write-approval.engine.cases.ts` 及宿主 `.engine.scenario.test.ts` | 证据 3：固定 profile 的 `homebrewFence` 带引擎 userData（`install`）的 RT2 条目；新增两档臂（`cp` 字体 与 写文件工具写运行时）；宿主条数随之改。 |
+| `scripts/gate-files.tsv` | 变动的已登记测试文件按实测改精确条数（`assert-gate-files.sh --update` 限本切片的行）。 |
+
+### 顺序
+
+1. 本计划单独提交。
+2. 红先（单独提交，正文附旧码上的失败输出）：`process-fence-wiring.test.ts` 证据 1a 用例（运行时路径手写字面量，不依赖未导出的 RT1）与 `document-runtime.test.ts` 证据 5 用例（暂存副本在 `<root>/libreoffice/.staging-*`、启动清理只删 `.staging-*`）。各跑一次，记红。
+3. 修复：RT1 + RT2 + W3 说明。整跑 `document-runtime.test.ts`、`process-fence-wiring.test.ts`（单独一个进程，避开 `server.test.ts` 的 `mock.module("./store")` 串入）各一次。同一入口的去掉臂：删掉 `server.ts` 的 RT2 接线 ⇒ 1a 用例红（一次性，跑后 `git restore`）。
+4. 证据 2：`server.test.ts` 改一处、整跑一次；去掉臂（profile 不带 RT2 条目）一次性记录。
+5. 证据 1、6：围栏用例集加一条，`gate slot --` 跑宿主一次；已知坏臂（不带 RT2 条目的计划）写在同一用例里，必须落盘。
+6. 证据 3：引擎用例两档，`gate slot --` 跑宿主一次；去掉臂（「请求审批」档 profile 不带 RT2 ⇒ 写文件工具出卡）一次性记录。
+7. 证据 4：一次性验证（见「证明」），命令与输出记在偏离记录。
+8. 收尾：较宽相关集合一次（grep `homebrewFence`、`createDocumentRuntime`、`libreoffice-candidate-` 的消费者）、ui-mac `bun typecheck`、`assert-gate-files.sh --update`（本切片的行）、`affected-tests --list`。ext 不改，不跑 ext-imports。
+
+### 风险
+
+- `process-fence-wiring.test.ts` 的 harness userData 在系统临时目录下（W12 可写），证据 1a 的 `jobs/` 正臂因此弱：它只证拒写没有盖住作业目录；作业目录在 W3 下可写由第 5 步桌面布局的用例证明。
+- 引擎用例的 fork 环境里 userData 是 `install`，RT2 的位置按 `install` 算（`planProductionFence` 的 `input.userDataPath` 就是引擎 userData）；main 的 `userData` 不相干。
+- 证据 4 需要真 LibreOffice（约 800 MB）与随包 Office Python / 文档资产；本 worktree 没有构建产物，一次性验证只读引用 #1761 车道已有的产物（路径记在偏离记录），不进套件、不重建。
+- 引擎用例宿主耗时长（14 臂约十分钟级）；只跑一次，去掉臂用 `-t` 选新臂。
+- 时间：M，预计 3–5 小时；到 2 倍时按规则返回。
+
+### 证明
+
+| AC | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-15 / §6 第 1a 条（生产接线） | `process-fence-wiring.test.ts`：默认 `planProductionFence`（不注入 `planFence`、不注入 RT2）的 start 命令 profile；真 `sandbox-exec` 下 `cp` 一份字体进 `<userData>/document-runtime/libreoffice/darwin-arm64/<版本>/LibreOffice/Contents/Resources/fonts/truetype/` → `Operation not permitted`、0 落盘；`<userData>/document-runtime/jobs/…` 落盘 | integration；affected PR 与 nightly | 旧码上 `cp` 落盘（红先）；删掉 `server.ts` 的 RT2 接线 ⇒ 同样落盘（一次性去掉臂） |
+| AC-15 / §6 第 1 条（真围栏的全部改法） | `process-fence-config-fence.cases.ts` 新用例：桌面布局，`cp` 字体、Node `writeFileSync` 写运行时、追加已有文件、删已有字体、`mkdir` 不存在的版本与另一平台、写暂存副本与新建 `.staging-*`、`mv <根>` 与 `mv <programs>` 全部 EPERM、事后围栏外读盘不变；`jobs/…`、`python-host/…` 落盘。同一用例里已知坏：计划不带 RT2 条目 ⇒ 同一条 `cp` 落盘 | scenario 宿主（darwin）；affected PR 与 nightly，本次 `gate slot --` 一次 | 已知坏臂不落盘即红（证明探针测得出「通」）；生产臂任何一步落盘即红 |
+| §6 第 2 条（R6） | `server.test.ts`：带 RT2 规则的本代，运行时里的文件、不存在的版本、暂存副本 → `protected`；`jobs/…` → `writable` | integration；affected PR 与 nightly | profile 不带 RT2 条目 ⇒ 运行时目标答 `writable`（一次性去掉臂） |
+| AC-15 / §6 第 3 条（不出卡，两档） | `directory-write-approval.engine.cases.ts`：「全部批准」「请求审批」两档，助手 `cp <字体> <运行时>/…/fonts/truetype/` → 无 `external_directory` 卡、结果带 `WRITE_REFUSED_NOTE`、0 落盘；写文件工具写运行时里的文件 → 无卡、工具失败、0 落盘 | scenario；nightly 与本次 `gate slot --` 一次 | 「请求审批」档去掉 RT2 ⇒ 写文件工具出卡（R6 答 W3 的 `writable`）（一次性去掉臂） |
+| AC-15 后半句 / §6 第 4 条（之后渲染与核验） | 一次性：同一道生产 profile（生产 `planProcessFence` + RT2 条目 + 现编 `.node`）下的同一个围栏进程里，先 `cp` 字体被拒，再用随包 Office Python 跑真 `render_document.py` 渲染一份 Word → `rendered`、页数 ≥1；再跑真 `verify_runtime.py` 核验 `programs/.staging-*` 里的暂存副本 → 完成；`createDocumentRuntime` 用围栏内核验的 run 走到 `ready`；运行时与源 `diff -rq` 一致 | 一次性记录（真 LibreOffice 不在套件，同 #1761 的做法） | 渲染或核验需要写程序目录 ⇒ 非零退出或状态停在 failed |
+| §6 第 5 条（RT1） | `document-runtime.test.ts`：暂存副本建在 `programs` 下 `.staging-*`、核验任务的 `runtimeRoot` 在 `programs` 之内、改名到展开位置；启动清理删掉残留 `.staging-*`、不碰 `<平台>/<版本>` | integration（真临时目录）；affected PR 与 nightly | 旧码上暂存副本在 `<根>/libreoffice-candidate-*`、`.staging-*` 不清理（红先）；暂存副本在 `programs` 之外 ⇒ 第 1 条写暂存副本一步落盘 |
+| §6 第 6 条（试编译） | 证据 1 与 1a 的 profile 都由生产计划经 `trialCompileProfile` 产出；证据 1 用例断言 RT2 两块在 profile 里、字节数低于 `COMPILE_BYTE_WALL` | 同证据 1 | 试编译失败 ⇒ 计划抛、用例红 |
+
+### 偏离记录
+
+- 2026-11-30 · 编排者中途改令：重用例与一次性探针不经 `gate slot`，直接运行（覆盖 brief 的「Heavy cases via gate slot」与本节第 5、6 步的写法）。
+- 2026-11-30 · 第 2 步红先（`3a85de9062`，旧码）：wiring「I-58」**0 pass / 1 fail**（`cp` 落盘，stderr 为空）；`document-runtime.test.ts` **18 pass / 4 fail**（`.staging-stale` 未清理 ×3；暂存副本不在 `<programs>/.staging-*`）。修复后（`6f944210e7`）22 pass、wiring 16 pass。去掉臂：删掉 `server.ts` 的 RT2 接线 ⇒ wiring「I-58」0 pass / 1 fail，恢复后 1 pass。
+- 2026-11-30 · 证据 2（`c99398ec37`）：`server.test.ts` 60 pass；去掉臂（profile 不带 RT2 条目）⇒ 三个运行时目标都答 `writable`，该用例红。
+- 2026-11-30 · 证据 1、6：`bun test --timeout 600000 ./src/main/process-fence-config-fence.test.ts` 宿主 1 pass，子进程 **19 pass / 0 fail**，profile 13667 B，试编译 1 次通过、W1 未被裁剪。已知坏臂写在同一用例里：不带拒写的计划下 `cp`、Node 写入、追加、删除、两种 `mkdir`、写暂存副本、新建 `.staging-*`、`mv <根>` 全部落盘（被搬走的树里能读到助手的字体与 `edit.txt`）。首跑红一次，是用例自己的错：已知坏臂只查原路径，而同臂的 `mv <根>` 已把树搬走；改为断言全部步骤结果并在搬走后的位置读回。
+- 2026-11-30 · 证据 3：`bun test --timeout 900000 ./src/main/directory-write-approval.engine.scenario.test.ts` 宿主 1 pass，子进程 **16 pass / 0 fail**（新两档各 1）。去掉臂（`-t "请求审批: copying a font"`，固定 profile 不带拒写，跑后恢复原文件）：写文件工具得到卡 `["external_directory","edit"]` 并落盘；`cp` 落盘，工具结果 `(no output)`，用例红。
+- 2026-11-30 · 证据 1a 之外的生产计划器回归：`endpoint-route-fence.engine.test.ts` 1 pass（C1 仍是 profile 最后一块）。
+- 2026-11-30 · 证据 4（一次性，不进套件）：`bun /tmp/i58-probe/main.ts <worktree> <worktree>/node_modules/.cache/i58-render-probe <#1761 车道的 LibreOffice 26.8.3.1> <#1761 车道已构建的 ui-mac>`。桌面布局 userData；生产 `planProcessFence` + 与 RT2 同一调用的拒写条目（10990 B，试编译 1 次）+ 现编 `.node` 经 `applyProcessFence` 装在 bun 子进程上。准备阶段：生产 `createDocumentRuntime` 把暂存副本建在 `<programs>/.staging-IKogfI`；围栏内先 `cp` 字体进暂存副本 → `Operation not permitted`，Node 写入 → `EPERM`；再跑 ext 的 `createDocumentRuntimeVerifier`（真 `verify_runtime.py`）→ `completed`、1 页；状态到 `ready`，展开位置为 `<programs>/darwin-arm64/26.8.3`。之后新开一个围栏进程（同一道 profile）：`cp` 字体进运行时 → `Operation not permitted`，Node 写入 → `EPERM`；再用 ext 的 `createDocumentRenderer`（真 `render_document.py`）渲染随包 Word 模板 → `rendered`、1 页，`26.8.3; PDFium 143.0.7483.0; pypdfium2 5.0.0`。`diff -rq <源> <运行时>` exit 0，字体不在运行时里。探针首跑渲染失败是探针自己的错（没有建 `workRoot`，ENOENT），补上后重跑。未覆盖：没有经过引擎与模型会话（引擎场景里没有 LibreOffice），Excel 重算没跑。探针目录已按字面路径删除。
+- 2026-11-30 · 收尾：较宽相关集合一次——document-generation、document-host、document-chromium、document-resources、process-fence-profile、custom-provider-truth、process-fence-write-sites、codepuppy-sidecar-wiring、codepuppy-bootstrap-build **139 pass / 0 fail**；ui-mac `bun typecheck` exit 0；`assert-gate-files.sh --update`（`CODEPUPPY_TEST_FILES` 只列 wiring）写回 15 → 16，另两行（宿主各 1 条）只改说明里的条数与 I-58 一句；`affected-tests --list`：`affected tests: 332 of 772 test files`。ext 未改，未跑 ext-imports。

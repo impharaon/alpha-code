@@ -1,11 +1,16 @@
 // DESIGN-stored-credentials-fence §4.2:主进程 ↔ sidecar 凭据消息的合同、sidecar 侧请求方与 main 侧应答。值都是一眼可辨的假值。
 import { describe, expect, test, vi } from "bun:test"
+import { __resetCodePuppyCredentialsForTests, codepuppyCredential } from "@opencode/util/codepuppy-credentials"
 import {
   CREDENTIALS_PULL_TIMEOUT_MS,
   answerCredentialsMessage,
+  attachCredentialPublication,
   createCredentialRequester,
+  credentialStoreWritten,
+  credentialsPublished,
   parseCredentialsMessage,
   parseCredentialsSidecarMessage,
+  publishAcknowledged,
   type CredentialsMessage,
 } from "./sidecar-credentials"
 
@@ -24,8 +29,13 @@ describe("合同", () => {
       { type: "credentials", id: 2, credentials: {}, error: "x" },
       { type: "credentials", credentials: {}, extra: 1 },
       { type: "other", credentials: {} },
+      { type: "credentials", revision: 0, credentials: {} },
+      { type: "credentials", revision: 2.5, credentials: {} },
+      { type: "credentials", revision: 2, id: 2, credentials: {} },
     ])
       expect(parseCredentialsMessage(bad)).toBeUndefined()
+    // secrets design v3.6 §4.3.2: the acknowledged whole-table push
+    expect(parseCredentialsMessage({ type: "credentials", revision: 3, credentials: TABLE })).toEqual({ type: "credentials", revision: 3, credentials: TABLE })
   })
 
   test("sidecar → main:request / unavailable;别的交还接收链", () => {
@@ -139,5 +149,77 @@ describe("main 侧应答", () => {
     expect(answerCredentialsMessage({ type: "credentials.request", id: 6 }, d.deps)).toBe(true)
     expect(d.posted).toEqual([{ type: "credentials", id: 6, error: "credential table unavailable" }])
     expect(d.respawns).toHaveLength(1)
+  })
+})
+
+// secrets design v3.6 §4.3.2: a value written to a store is registered once the sidecar acknowledged the table holding it.
+describe("写盘后有回执的整表推送", () => {
+  const settled = async (promise: Promise<unknown>) => {
+    let done = false
+    void promise.then(() => (done = true))
+    for (let turn = 0; turn < 5; turn++) await new Promise<void>((resolve) => setImmediate(resolve))
+    return done
+  }
+  const generation = (table = () => TABLE) => {
+    const posted: CredentialsMessage[] = []
+    const port = attachCredentialPublication({ table, post: (message) => void posted.push(message) })
+    return { posted, port }
+  }
+
+  test("没有在场的一代 ⇒ 写盘什么都不发,等待立即结束", async () => {
+    credentialStoreWritten()
+    expect(await settled(credentialsPublished())).toBe(true)
+  })
+
+  test("在场的一代:每次写盘带新 revision 发现建的整表;等待直到回执,回执 r 结清 r 及之前的推送;别的消息交还接收链", async () => {
+    const { posted, port } = generation()
+    try {
+      credentialStoreWritten()
+      credentialStoreWritten()
+      expect(posted.map((message) => ({ ...message, revision: undefined }))).toEqual([
+        { type: "credentials", revision: undefined, credentials: TABLE },
+        { type: "credentials", revision: undefined, credentials: TABLE },
+      ])
+      const [first, second] = posted.map((message) => (message as { revision: number }).revision)
+      expect(second! > first! && first! > 0).toBe(true)
+      const waiting = credentialsPublished()
+      expect(await settled(waiting)).toBe(false)
+      expect(port.receive({ type: "credentials.request", id: 1 })).toBe(false)
+      expect(port.receive({ type: "credentials.published", revision: second, extra: 1 })).toBe(false)
+      expect(port.receive({ type: "credentials.published", revision: second })).toBe(true)
+      expect(await settled(waiting)).toBe(true)
+    } finally {
+      port.detach()
+    }
+  })
+
+  test("那一代退出 ⇒ 在途的等待收尾;发送抛 ⇒ 按退出处理,之后的写盘不再发给它", async () => {
+    const exiting = generation()
+    credentialStoreWritten()
+    const waiting = credentialsPublished()
+    exiting.port.detach()
+    expect(await settled(waiting)).toBe(true)
+    let sends = 0
+    const broken = attachCredentialPublication({ table: () => TABLE, post: () => { sends++; throw new Error("channel closed") } })
+    try {
+      credentialStoreWritten()
+      expect(await settled(credentialsPublished())).toBe(true)
+      credentialStoreWritten()
+      expect(sends).toBe(1)
+    } finally {
+      broken.detach()
+    }
+  })
+
+  test("sidecar 侧:先发布整表,再在同一处理函数里回执", () => {
+    try {
+      const replies: unknown[] = []
+      publishAcknowledged({ type: "credentials", revision: 7, credentials: TABLE }, (reply) => {
+        replies.push({ ...reply, published: codepuppyCredential("/u/codepuppy-secrets/CODEPUPPY_API_KEY") })
+      })
+      expect(replies).toEqual([{ type: "credentials.published", revision: 7, published: "FAKE-A" }])
+    } finally {
+      __resetCodePuppyCredentialsForTests()
+    }
   })
 })

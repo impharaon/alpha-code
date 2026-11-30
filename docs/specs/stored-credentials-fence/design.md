@@ -1,7 +1,7 @@
 ---
 id: DESIGN-stored-credentials-fence
 title: 会话里的命令与工具读不到 Code Puppy 存的凭据 技术设计
-summary: 凭据文件留在原处;围栏对 Code Puppy 的凭据存放点与崩溃转储目录一律拒读拒写,连同它们的真实目标,并禁止改名其上的每一级目录(profile 最后的文件规则);引擎进程的值只来自主进程:启动消息带全表,续期后推全表,每次引擎配置装载各自向主进程拉全表再解析,只在一张封闭清单的凭据位置代入(内联文档 / 同名连接器条目);主进程不替别名读凭据;经可写引擎配置改变交付去向的一类残留由 INT-safety I-13 关闭;配置里的 {file:} 引用一字不变;用户无感
+summary: 凭据文件留在原处;围栏对 Code Puppy 的凭据存放点与崩溃转储目录一律拒读拒写,连同它们的真实目标,并禁止改名其上的每一级目录(profile 最后的文件规则);引擎进程的值只来自主进程:启动消息带全表,续期后推全表,每次引擎配置装载各自向主进程拉全表再解析,只在一张封闭清单的凭据位置代入(内联文档 / 同名连接器条目);主进程不替别名读凭据;经可写引擎配置改变交付去向的一类残留由 INT-safety I-13 关闭;配置里的 {file:} 引用一字不变;用户无感;(2026-11-30 同步)连接器存放点写入后另有一种有回执的整表推送,供结果遮盖用,由 DESIGN-secrets-usable-not-visible v3.6 决定
 kind: tech-design
 status: approved
 spec: SPEC-stored-credentials-fence
@@ -9,9 +9,9 @@ spec_version: 1
 review:
   rounds: 3           # R1 审 0c2483fda7(F1–F7 采纳);R2 确认 ..1b51d972a8(R2-1–R2-3 采纳,R2-4 裁决 D9);R3 确认 ..2fccc6ae65(R3-1 并入 D10 残留类,R3-2–R3-4 采纳);Codex(GPT-6)会话 01a1f358
   reviewed_sha: "044c5076df"
-  verdict: "R1–R3 的 finding 均已处置(§10);声明按编排器裁决 D10 收窄;残留类由 INT-safety I-13 关闭;编排器在 R3 后冻结;冻结后落入实现期修订 1(存放点里单项读不出或目录列不出 ⇒ 按该项不在表里处理并记名字,不拒 fork;编排器 2026-11-20 对片 ② 审查区外观察的裁决)与实现期修订 2(官方连接器运行期目录恒按纯计算的路径列入 C1 与表,可用性检查只留在物化路径;编排器 2026-11-20 对片 ③ 审查 Minor 1 的裁决)"
+  verdict: "R1–R3 的 finding 均已处置(§10);声明按编排器裁决 D10 收窄;残留类由 INT-safety I-13 关闭;编排器在 R3 后冻结;冻结后落入实现期修订 1(存放点里单项读不出或目录列不出 ⇒ 按该项不在表里处理并记名字,不拒 fork;编排器 2026-11-20 对片 ② 审查区外观察的裁决)与实现期修订 2(官方连接器运行期目录恒按纯计算的路径列入 C1 与表,可用性检查只留在物化路径;编排器 2026-11-20 对片 ③ 审查 Minor 1 的裁决);2026-11-30 同步 DESIGN-secrets-usable-not-visible v3.6 R1-1/R1-2 的有回执推送与写盘后通知(§4.2、§4.3、§10 同步记录),不是本设计的新决定"
 owners: [owner]
-last_reviewed: 2026-11-20
+last_reviewed: 2026-11-30
 ---
 
 # DESIGN-stored-credentials-fence｜会话里的命令与工具读不到 Code Puppy 存的凭据 技术设计
@@ -219,12 +219,25 @@ type CredentialsMessage =
   | { type: "credentials"; credentials: CodePuppyCredentials }               // 续期推送(T2),无 id
   | { type: "credentials"; id: number; credentials: CodePuppyCredentials }   // 回复拉取
   | { type: "credentials"; id: number; error: string }                       // 主进程读不出表(不含值)
+  | { type: "credentials"; revision: number; credentials: CodePuppyCredentials } // (secrets v3.6 同步)有回执的整表推送 T2a;revision 正安全整数、每代递增
 // sidecar → main
 type CredentialsRequest = { type: "credentials.request"; id: number }
 type CredentialsUnavailable = { type: "credentials.unavailable"; id: number }   // 这个 id 的拉取 10 秒没等到回复
+type CredentialsPublished = { type: "credentials.published"; revision: number } // (secrets v3.6 同步)T2a 的表已发布
 ```
 
 主进程在 `server.ts:589-593` 的 `child.on("message")` 上、与写探针并列接收这两条:`credentials.request` **同步**建表并回复(收到与回复之间没有 await),建表失败 ⇒ 回 `error` 并请求既有 `credential-change` 重启;`credentials.unavailable` ⇒ 请求同一个重启(重启走既有队列与自愈阶梯,`sidecar-lifecycle.ts:24-39`,有界)。sidecar 端:每个请求按自己的 id 记账,迟到的回复不发布;子进程端口关闭时在途请求以错误结束(这时这一代本就在结束,下一代从 T1 起重新装载);形状不对的 `credentials` 消息记一行(不含值)并丢弃。
+
+**同步记录(2026-11-30,不是本设计的新决定)**:[DESIGN-secrets-usable-not-visible](../secrets-usable-not-visible/design.md) v3.6 §4.3.2(§10 SPEC7-03,审查 R1-1、R1-2)在上表增补 T2a。sidecar 收到带 `revision` 的 `credentials` 时 `publishCodePuppyCredentials`,在同一处理函数里随即回 `credentials.published`(中间没有 await,同插件 MCP 代理发布的先例 `sidecar.ts:158-163`);形状不对的照上记一行丢弃、不回执。main 侧两件(写盘原语不反向 import `server.ts`,发送口由 `server.ts` 每代登记、子进程退出即撤):
+
+```ts
+/** 表内存放点写入非空值之后同步调用:当前这一代在场 ⇒ 现建整表、带新 revision 发出并记入在途;不在场 ⇒ 不做事(下一代 T1 含它);发送抛 ⇒ 按该代已退出处理。从不抛。 */
+export function credentialStoreWritten(): void
+/** 等此刻之前发起的每次 T2a 都收到回执,或它那一代已退出。没有在途 ⇒ 立即 resolve。不读存放点,不加超时。 */
+export function credentialsPublished(): Promise<void>
+```
+
+无 `revision` 的续期推送 T2、拉取 P 与它们的失败处理都不变;T2a 只服务结果遮盖的登记集合,配置代入(C-a)仍只认 P。
 
 ### 4.3 存放点清单、表、三个交接点与写者表
 
@@ -247,15 +260,16 @@ export function credentialStores(input: { userDataPath: string; officialRuntimeP
 export function readCredentialTable(stores: readonly CredentialStore[]): Record<string, CodePuppyCredentialEntry>
 ```
 
-三个交接点(没有别的):
+三个交接点,另有 secrets 设计 v3.6 同步增补的 T2a(末行;不是本设计的新决定):
 
 | 交接点 | 何时 | 谁读它 | 失败 |
 | --- | --- | --- | --- |
 | T1 种子 | `server.ts` fork 之后发 `start` 时同步建表(在 `restoreCommittedOfficialConnectors`(`server.ts:555`)之后) | 注入的在场判断、ext 与云的首读 | 读不出的条目按不在表里(实现期修订 1);start 消息缺表或形状不对 ⇒ 本代失败 |
 | T2 续期推送 | `applyPlatformCredentialsHot` 写入与回读摘要通过之后,推整表 | C-b–C-e 每请求现读 | 没有子进程 ⇒ 跳过;发送抛 ⇒ `needs-structural` |
 | P 装载前拉取 | 引擎每次装载显式文件或内联内容、且文档里有清单位置上的 `{file:}` 时,先 `refreshCodePuppyCredentials()`;每次装载各自请求,不合并 | C-a | 回错误 / 超时 / 端口关闭 ⇒ 这次按「表里没有」解析,绝不用旧表;错误与超时都接既有 `credential-change` 重启,新一代重新装载 |
+| T2a 写盘后有回执推送(secrets v3.6 同步) | `writeMcpSecretVersioned` 写成功、`restoreOfficialConnector` 写出非空明文之后调 `credentialStoreWritten()`;converge 只在启用路径于 `applyAt` 前、`savePackageSecrets` 在返回前各自 `await credentialsPublished()`(停用路径不等,secrets v3.6 R2 Minor) | ext 的结果遮盖(登记集合);引擎其余读者照常读同一张已发布表 | 没有子进程 ⇒ 不做事;回执前该代退出 ⇒ 等待收尾,下一代 T1 含它;活着却不回执时不另设时限(同插件 MCP 代理发布) |
 
-为什么 C-a 用拉取、C-b–C-e 留推送:配置引用的凭据有十余个写者、在运行中任何时候变(下表),而 P-18 证明推送无法排在消费者前面;拉取让每一次装载都看到装载那一刻盘上的内容,写者不需要任何钩子,也不存在「推送失败后缓存了空串」的窗口。C-b–C-e 只读平台凭据与云 MCP 令牌,它们在运行中只有续期一个写者;续期提前 5 分钟,推送晚到期间旧令牌仍有效(P-20),改成每请求拉取要在五处同步读法上加异步往返,不划算。
+为什么 C-a 用拉取、C-b–C-e 留推送:配置引用的凭据有十余个写者、在运行中任何时候变(下表),而 P-18 证明推送无法排在消费者前面;拉取让每一次装载都看到装载那一刻盘上的内容,写者不需要任何钩子,也不存在「推送失败后缓存了空串」的窗口。C-b–C-e 只读平台凭据与云 MCP 令牌,它们在运行中只有续期一个写者;续期提前 5 分钟,推送晚到期间旧令牌仍有效(P-20),改成每请求拉取要在五处同步读法上加异步往返,不划算。(secrets v3.6 同步)上句「写者不需要任何钩子」只就 C-a 而言;结果遮盖要在保存返回、连接器生效之前认得新值,由 secrets 设计在两个写盘原语后加 T2a 通知,C-a 不消费它。
 
 写者表(F3,逐个 grep 调用方):
 
@@ -371,7 +385,7 @@ C-a 的代入只在下列位置(F1);两份文档以外(全局、项目、托管�
   - BYOK / 自定义节点改占位 apiKey + 请求时补头:认证头各异,连接器解决不了。
   - 主进程代发请求(凭据代理):新子系统。
   - 在 sidecar 里全局替换 `fs` 读函数:隐式、脆弱。
-  - **R0 的「写入时推送(T3)+ 端口先进先出」**:P-18 实测推送排在文件监听与请求之后;补救要给十余个写者加回执与提交前等待(F3、F6)。
+  - **R0 的「写入时推送(T3)+ 端口先进先出」**:P-18 实测推送排在文件监听与请求之后;补救要给十余个写者加回执与提交前等待(F3、F6)。(secrets v3.6 同步)这条否决只针对 C-a 的配置代入,仍有效;结果遮盖另用 T2a(两个写盘原语后发、带回执、保存入口与 converge 的启用路径等待),见 §4.2 同步记录。
   - 推送后由 sidecar 触发配置重载:续期每 10 分钟一次也会重载,连接器反复重连。
   - 每次请求都拉:每个模型 / 云 MCP 请求多一次进程间往返,五处同步读法改异步;续期提前量已覆盖推送晚到(P-20)。
   - R0 的「全文预处理」:把围栏可写的显式文件变成取值入口(F1)。
@@ -385,7 +399,7 @@ C-a 的代入只在下列位置(F1);两份文档以外(全局、项目、托管�
     - **I2** 凭据值不出现在 sidecar 环境、任何子进程环境(连接器自己配置的环境变量除外)、配置文本、Code Puppy 写在围栏可读处的任何文件、任何日志里。
     - **I3** sidecar 进程里的凭据值只来自主进程的 `start` / `credentials` 消息;sidecar 不读盘上的存放点。
     - **I4** 配置里的凭据只在 §4.4 的封闭位置代入;`inline` 条目只从内存里的内联文档代入,`connector` 条目只在同名条目里代入;主进程直接应用路径守同一条规则。
-    - **I5** 每次配置装载解析的是它自己那次拉取时盘上的内容(P);拉取不成功的装载不用旧表;续期之外,主进程不靠推送让引擎看到变化。
+    - **I5** 每次配置装载解析的是它自己那次拉取时盘上的内容(P);拉取不成功的装载不用旧表;续期之外,主进程不靠推送让引擎看到变化。(secrets v3.6 同步)配置代入仍如此;结果遮盖的登记集合另由 T2a 更新。
     - **I6** 主进程不替经别名(软链、相对路径、大小写变体、firmlink 写法)指向存放点的引用读文件:按 C1 的同一份真实目标清单,以设备号 + inode 判断(P-22)。
   - 残留(每条一行,不设计缓解):
     - 连接器子进程合法拿到的、写在它自己环境里的令牌,它与它派生的进程看得到;连接器把令牌打到自己 stderr 时,引擎 debug 日志会记下(`stdio.ts:185`)。
@@ -430,10 +444,10 @@ C-a 的代入只在下列位置(F1);两份文档以外(全局、项目、托管�
 
 | 送审前裁决(R1 后的当前版本) | 依据与适用版本 |
 | --- | --- |
-| D1 引擎进程的值只来自主进程:T1 启动种子、T2 续期推送、P 配置装载前拉取;不在装围栏前读盘 | P-04、P-05、P-12、P-18、P-20;`a20dadb942` |
+| D1 引擎进程的值只来自主进程:T1 启动种子、T2 续期推送、P 配置装载前拉取;不在装围栏前读盘(2026-11-30 同步:secrets 设计 v3.6 另增 T2a 有回执推送,值仍只来自主进程) | P-04、P-05、P-12、P-18、P-20;`a20dadb942` |
 | D2 `{file:}` 引用一字不变;C-a 只在 §4.4 封闭位置代入,`inline` 只从内联文档、`connector` 只在同名条目;主进程直接应用路径守同一规则并按设备号 + inode 拒绝别名(`resolveConnectorLeaf`);其余读者换成表读法 | P-02、P-03、P-22;F1、R3-2、R3-3、R3-4 |
 | D3 C1 = 清单存放点 + 已存在位置的真实目标(拒读拒写)+ 全部上级目录(拒写),放在 profile 最末、按真实路径渲染 | P-06、P-08、P-09、P-10、P-17、P-19 |
-| D4 表 = 进表目录里普通文件的全文,带 use;写者不加钩子 | P-04 写者表;§4.3 |
+| D4 表 = 进表目录里普通文件的全文,带 use;写者不加钩子(2026-11-30 同步:就 C-a 而言不变;secrets 设计 v3.6 为结果遮盖在两个写盘原语后加 `credentialStoreWritten()`) | P-04 写者表;§4.3 |
 | D5 失败沿用既有具名降级;拉取的错误、超时、端口关闭都不用旧表完成装载,错误与超时接既有 `credential-change` 重启;每次装载独立拉取;绝不落回可读文件 | P-03、P-11、P-18;§5;R2-2、R2-3 |
 | D6 在场性只问表 | P-13 |
 | D7 不拦存在性测试、不动存放位置、不删镜像 | owner「不要设计的过于复杂」 |
@@ -443,6 +457,7 @@ C-a 的代入只在下列位置(F1);两份文档以外(全局、项目、托管�
 | D11(编排器裁决,2026-11-20)与已合入主线的运行期放行相容。C1 的拒绝行渲染在放行块之后,而主线 `origin/alpha@887748b52c` 的 `processFenceWriteRules`(`packages/ui-mac/src/main/process-fence-profile.ts:214`)对放行块之后的任何 `(deny file-write*` 抛错,`server.ts:624-628` 随即停用运行期放行。实现 C1 时按 DESIGN-engine-config-fence §4.2 的同一条解析规则处理(只认唯一渲染点渲染出的拒绝块,其余照旧抛错),两份设计任一先合入都成立;证据加一条:C1 在场时新打开的项目仍拿得到放行。 | DESIGN-engine-config-fence 设计审查 R1 的范围外观察(Claude Opus 审查员,2026-11-20);编排器核对了 `:214` |
 | 实现期修订 1(编排器裁决,2026-11-20,② 审查区外观察):存放点里单项读不出或目录列不出 ⇒ 按该项不在表里处理并记名字,不拒 fork;理由:规格没有这条限制(「用户会碰到的限制:无」、BR-05),改动前只影响那一个凭据。仍拒 fork 的只剩 userData 真实路径求不出(C1 要它)与 start 消息坏了;主进程直接应用路径同理(读不出的那一项引用为空、不退回无条件读) | §4.3、§5 两行随之改写;`readCredentialTable` 从不抛 |
 | 实现期修订 2（编排器裁决，2026-11-20，③ 审查 Minor 1）：官方连接器运行期目录的路径恒按纯计算列入 C1 与表，可用性检查只留在物化路径；理由：计划时判一次与运行中现判会错开，错开时令牌明文在围栏内可读 | §4.3 `credentialStores` 注释与 §4.5 一句随之改写;`officialRuntimeParentPath()` 是路径,`officialRuntimeParent()` = 检查 + 同一路径;证明 `packages/ui-mac/src/main/codepuppy-credential-table.test.ts` |
+| 同步记录(2026-11-30,不是本设计的决定):[DESIGN-secrets-usable-not-visible](../secrets-usable-not-visible/design.md) v3.6 §4.3.2 / §10 SPEC7-03(审查 R1-1「发送不等于发布」、R1-2「首次读连接器凭据不是所有登记入口」)增补 T2a:`{type:"credentials"; revision; credentials}` → `credentials.published` 的有回执整表推送,main 侧 `credentialStoreWritten()` / `credentialsPublished()`;converge 的启用路径与 `savePackageSecrets` 各自等回执(停用路径不等,R2 Minor) | 本设计 §4.2 同步记录、§4.3 T2a 行、§6 两处注记、D1/D4 注记随之改写;T1、无回执 T2、P、C-a 的封闭代入与 C1 都不变;决定与证明义务归 secrets 设计 |
 
 
 | 轮/审查版本与范围 | 审计方 | finding 及处置 | 改了什么/验证证据 | 没改的及去向 |

@@ -12,6 +12,7 @@
 
 import { describe, expect, mock, test } from "bun:test"
 import type { RoutePurpose } from "@codepuppy/contracts-consumer"
+import type { CloudJobCancelResult } from "../preload/types"
 
 const BASE = "https://cloud.invalid"
 let activeBase = BASE
@@ -29,7 +30,7 @@ const wire: Array<{ path: string; origin: string; bearer: string; body?: string;
  *  对象回该状态 + 指定 body(#940:平台分类拒绝形态 `{ error, code }`)。 */
 const transientFailures: Array<"network" | "reset" | "dns" | number | { status: number; body: string }> = []
 /** #400 cancel 端点响应体(测试可换,验证 decode 闸真的在跑)。默认 = platform#255 契约形状。 */
-const CANCEL_OK = { schema_version: 1, job_id: JOB, status: "cancelling", accepted: true }
+const CANCEL_OK: CloudJobCancelResult = { schema_version: 1, job_id: JOB, status: "cancelling", accepted: true }
 let cancelBody = JSON.stringify(CANCEL_OK)
 
 /** alpha-code#1686:主进程身份(`getAuthIdentityTag`)的可变桩;`duringFetch` 让用例在请求在途时换人。 */

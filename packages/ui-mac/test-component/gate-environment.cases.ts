@@ -37,5 +37,5 @@ test("pinShippedPlatform 在非发布平台上真的钉住,在发布平台上是
       : `[gate-environment] host=${host}(非发布平台)⇒ 平台钉桩这一半**真的被执行了**;process.platform=${process.platform}`,
   )
   expect(pinned).toBe(!hostIsShipped)
-  expect(SHIPPED_PLATFORMS).toContain(process.platform)
+  expect<readonly string[]>(SHIPPED_PLATFORMS).toContain(process.platform)
 })

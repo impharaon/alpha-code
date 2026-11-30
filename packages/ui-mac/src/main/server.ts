@@ -43,7 +43,7 @@ import { factorySkillDirsForFork } from "./factory-skills"
 import { resourcesRoot } from "./ext-fs-installer"
 import { syncSecretFiles } from "./codepuppy-secret-files"
 import { buildCredentialTable, mainCredentialStores } from "./codepuppy-credential-table"
-import { answerCredentialsMessage, type CredentialsMessage } from "./sidecar-credentials"
+import { answerCredentialsMessage, attachCredentialPublication, type CredentialsMessage } from "./sidecar-credentials"
 import { customProviderSecretValues } from "./codepuppy-byok-keys"
 import { ignoredConfigProviderBlocks, ignoredConfigRemoteMcpEntries } from "./ext-config"
 import { readCustomProviderRecords } from "./custom-provider-records"
@@ -106,6 +106,7 @@ import { attributeConnectorEgress, isConnectorAttributionHeader } from "./connec
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { openDocumentGeneration } from "./document-generation"
 import { documentBootstrap } from "./document-resources"
+import { documentRuntimeLocations } from "./document-runtime"
 import { readPinnedFiles } from "./pinned-files"
 
 export type HealthCheck = { wait: Promise<void> }
@@ -458,7 +459,12 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
   const userLocations = planUserWritableLocations(locationInput)
   if (userLocations.excluded.length) getLogger()?.warn(`process fence: excluded fixed writable locations ${JSON.stringify(userLocations.excluded)}`)
   const helperProtection = planProtectedLocations([{ kind: "literal", path: packageManagerHelperPath(initial.addonPath) }], undefined, { realpath: realpathSync.native }).configFence.filter((rule) => rule.kind !== "dat-files")
-  const plan = makePlan([...protectedInstallations, ...helperProtection], userLocations.rules)
+  // SPEC v9 BR-12 (design v8 RT2): the prepared LibreOffice runtime, its staging copies and the versions prepared later are
+  // main's own program identity, like the helper; main pre-creates the folder because planProtectedLocations needs its parent.
+  const { programs } = documentRuntimeLocations(input.userDataPath)
+  mkdirSync(programs, { recursive: true })
+  const runtimeProtection = planProtectedLocations([{ kind: "subpath", path: programs }], undefined, { realpath: realpathSync.native }).configFence.filter((rule) => rule.kind !== "dat-files")
+  const plan = makePlan([...protectedInstallations, ...helperProtection, ...runtimeProtection], userLocations.rules)
   const cancellation = new AbortController()
   // The Go query and main's own helper commands run under this generation's profile and command environment.
   const generation: ShellProbeFenceContext = { profile: plan.profile, env: originalEnv, roots: { ...roots, stateHome: plan.roots.stateHome, engineConfigDirectory: input.engineConfigDirectory } }
@@ -1102,6 +1108,8 @@ export async function spawnLocalServer(
     },
     log: (line: string) => getLogger()?.warn(line),
   }
+  // secrets 设计 v3.6 §4.3.2:这一代写盘后有回执推送的发送口(start 发出之后才登记;子进程退出即撤)
+  let credentialPublication: ReturnType<typeof attachCredentialPublication> | undefined
   // SPEC-engine-config-fence BR-03(DESIGN-engine-config-fence §4.5):ext 的工具策略改写由 main 写进这一代 sidecar 环境算出的数据目录(ext 读的同一处),写完再回复
   const toolPolicyBaseDir = defaultPolicyBaseDir(dataDir)
   child.on("message", (message: unknown) => {
@@ -1113,6 +1121,7 @@ export async function spawnLocalServer(
     if (writeProbes.receive(message)) return
     if (writeGrants.receive(message)) return
     if (answerCredentialsMessage(message, credentialReplies)) return
+    if (credentialPublication?.receive(message)) return
     const cacheRequest = parsePackageManagerEnvironmentRequest(message)
     if (cacheRequest) {
       void (fence?.refreshGoEnvironment?.() ?? Promise.resolve(fence?.cacheEnv ?? {})).catch(() => {
@@ -1158,6 +1167,7 @@ export async function spawnLocalServer(
     for (const pending of pendingProxies.values()) pending.reject(Error("Sidecar exited before plugin MCP proxy publication"))
     pendingProxies.clear()
     if (pushCredentialTable === pushThisGeneration) pushCredentialTable = undefined
+    credentialPublication?.detach()
     clearOfficialConnectorRuntimeOnExit(runtimeGeneration)
     stopExplicitConfigWatch()
     if (explicitConfigWatch === stopExplicitConfigWatch) explicitConfigWatch = undefined
@@ -1250,7 +1260,10 @@ export async function spawnLocalServer(
       // REQ-159:profile 全文 + 模块路径。sidecar 在 import 引擎之前 apply;缺席(darwin)即拒绝启动。
       ...(fence ? { fence: { profile: fence.profile, addonPath: fence.addonPath } } : {}),
     })
-    if (!exited) pushCredentialTable = pushThisGeneration
+    if (!exited) {
+      pushCredentialTable = pushThisGeneration
+      credentialPublication = attachCredentialPublication({ table: () => credentialTable(options.userDataPath, credentialLog), post: (message) => child.postMessage(message) })
+    }
   }).catch((error) => {
     if (!exited) child.kill()
     throw error

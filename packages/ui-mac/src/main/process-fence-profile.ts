@@ -59,7 +59,7 @@ export const WORKSPACE_WRITE_EXTENSION_CLASS = "app.codepuppy.workspace-write"
  */
 export const WRITABLE_ROOT_IDS = {
   W1: "工作区(启动时并集,每个工作区一条 subpath)",
-  W3: "<userDataPath>(opencode/locks/**、engine-scratch-cwd、package-managers …;其中的受保护配置位置由 profile 末尾的拒写块拿回)",
+  W3: "<userDataPath>(opencode/locks/**、engine-scratch-cwd、package-managers …;其中的受保护配置位置,以及文档运行时的程序目录,由 profile 末尾的拒写块拿回)",
   W4: "<XDG_DATA_HOME>/opencode:上游引擎 log / *.db / -wal / -shm / repos / plan(其中的工具策略目录由 profile 末尾的拒写块拿回,CF-11)",
   W5: "<XDG_CACHE_HOME>/opencode:bin / models.json / packages",
   W8: "<HOME>/.zsh_history*(regex):登录 shell 存历史含 .zsh_history.new(§8.5 坑一)",

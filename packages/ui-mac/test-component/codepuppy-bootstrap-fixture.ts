@@ -95,7 +95,10 @@ export function unpublishTestBootstrap(): void {
 
 /** main 用 materializeCloudMcpConfig 写进文档的那份治理云 MCP(带 `{file:}` 引用的真定义)。 */
 export function testCloudMcp(url: string, tokenFile: string, name = "codepuppy") {
-  return { name, definition: materializeCloudMcpConfig(url, `{file:${tokenFile}}`) }
+  const definition = materializeCloudMcpConfig(url, `{file:${tokenFile}}`)
+  // A token file always yields the authorized definition.
+  if (!definition.headers) throw Error("cloud MCP definition without its token header")
+  return { name, definition }
 }
 
 /**

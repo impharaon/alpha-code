@@ -16,7 +16,7 @@ import fs from "node:fs"
 import path from "node:path"
 
 import { materializeCorpus, pluginRootsIn, skillMdFilesIn } from "./claude-plugin-corpus.fixture"
-import { intakeImportDir, previewLocalClaudePlugin, type LocalPackagePreviewV1 } from "../src/main/claude-plugin-intake"
+import { intakeImportDir, previewLocalClaudePlugin, type LocalPackagePreviewV1, type LocalPackageSkipCode } from "../src/main/claude-plugin-intake"
 
 const corpus = materializeCorpus()
 afterAll(corpus.cleanup)
@@ -137,7 +137,7 @@ describe("AC5/AC6 真实语料三个合成数字(基线 §3.6)", () => {
     ])
     expect(notSelf.length).toBe(18)
     // 四条臂各自在真实语料里都有实例 —— 任何一条被删掉,上面的成员集立刻少一批。
-    const arm = (code: string): number => allComponents.filter((c) => c.reasonCodes.includes(code)).length
+    const arm = (code: LocalPackageSkipCode): number => allComponents.filter((c) => c.reasonCodes.includes(code)).length
     expect(arm("not-self-contained-executable-bit")).toBe(9) // = 基线 §3.4 的「9 个技能目录」
     expect(arm("not-self-contained-plugin-root-variable")).toBe(7)
     expect(arm("not-self-contained-outside-reference")).toBe(4)
@@ -287,7 +287,7 @@ describe("恒真式登记:这些闸的真实语料半场**不提供任何证据*
   // (`docs/verification/2026-08-02-req128-phase3-gate-bypass-matrix.md`)。
 
   const layoutHits = (code: string): number => previews.filter((x) => x.preview.unsupportedLayouts.some((l) => l.code === code)).length
-  const reasonHits = (code: string): number => allComponents.filter((c) => c.reasonCodes.includes(code)).length
+  const reasonHits = (code: LocalPackageSkipCode): number => allComponents.filter((c) => c.reasonCodes.includes(code)).length
 
   test("基线点名的三处:G11 上限 / G16 symlink 臂 / G18 根级 SKILL.md 臂 —— 真实语料命中 0", () => {
     expect(previews.filter((x) => x.preview.blockedReasonCode === "package-component-limit-exceeded").length).toBe(0)

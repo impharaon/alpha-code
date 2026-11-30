@@ -5,6 +5,7 @@ import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import type { JSX } from "solid-js"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { ModelRef, ModelV2Info } from "@opencode-ai/sdk/v2/client"
@@ -17,7 +18,7 @@ import type {
   ProviderKeyStatus,
 } from "../src/shared/codepuppy-model-types"
 import type { CodePuppyProjectsApi } from "../src/renderer/sidebar/use-projects"
-import type { CodePuppyComposerRuntimeProps } from "../src/renderer/codepuppy-ui/codepuppy-composer"
+import type { ComposerSessionDockApi, CodePuppyComposerRuntimeProps } from "../src/renderer/codepuppy-ui/codepuppy-composer"
 import type { ComposerModel } from "../src/renderer/codepuppy-ui/composer-state"
 import type { ModelContract } from "../src/renderer/codepuppy-ui/model-contract"
 import { codepuppyJsoncPath } from "../src/main/engine-config-truth"
@@ -165,9 +166,9 @@ const projects = {
   startChat: async () => undefined,
   sdk: () => undefined,
   renameSession: async () => false,
-  shareSession: async () => undefined,
   deleteSession: async () => false,
   copySession: async () => undefined,
+  ensureDefaultWorkspace: async () => true,
 } satisfies CodePuppyProjectsApi
 
 type ApiFixture = {
@@ -216,7 +217,7 @@ function installApi(fixture: ApiFixture = {}) {
   )
 }
 
-function mount(view: () => HTMLElement) {
+function mount(view: () => JSX.Element) {
   const host = document.createElement("div")
   document.body.append(host)
   const dispose = render(view, host)
@@ -2631,7 +2632,7 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
     await waitFor(() => expect(host.querySelector<HTMLButtonElement>(".a-comp-send")!.disabled).toBe(false))
     host.querySelector<HTMLButtonElement>(".a-comp-send")!.click()
   }
-  const mountSession = (sdk: ReturnType<typeof scopedSdk>, identity: () => { sessionID: string } | undefined, dock = dockApi) =>
+  const mountSession = (sdk: ReturnType<typeof scopedSdk>, identity: () => { sessionID: string } | undefined, dock: ComposerSessionDockApi = dockApi) =>
     mount(() =>
       createComponent(SessionComposerMount, {
         identity: identity as never,
@@ -4151,7 +4152,7 @@ describe("#679 生产 picker 呈现平台双倍数 / 不可用两态", () => {
   test("平台行同时有运行态时,行尾恰好是 [运行态, 计价二态] 两段,有序且不多不少", async () => {
     // 余额为零 ⇒ 每个平台行都有 reason。旧实现是 `reason ?? 档位`,于是价格整个消失。
     const mounted = await openPicker({
-      account: async () => ({ ...summary, balanceFen: 0, plan: { ...summary.plan!, status: "expired" } }),
+      account: async () => ({ ...summary, balanceFen: 0, plan: { id: "none", status: "none" } }),
     })
     await waitFor(() => expect(rowFor("claude-fable-5.2").textContent).toContain(zh["codepuppy.model.needsCredit"]))
     expectPlatformRows(zh, (id) => [zh["codepuppy.model.needsCredit"], pair(id, zh)])
@@ -5041,7 +5042,7 @@ describe("alpha-code#1739 composer and picker follow the account summary without
   const unsubscribed = (): AccountSummary => ({
     ...summary,
     balanceFen: 0,
-    plan: { ...summary.plan!, status: "expired" },
+    plan: { id: "none", status: "none" },
   })
 
   afterEach(() => setSystemTime())

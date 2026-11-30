@@ -1,18 +1,18 @@
 {
- "_source": "Sampled by `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` (alpha-code#1668 L6) at 1efd4cd34a: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. Three asks created with POST /api/session/:id/permission (agent build, read, save [\"*\"]): A1 .env and A2 other.env in session A, B1 .env in session B. `frames` = every permission.asked / permission.replied frame of A and B in arrival order. `pendingA` / `getA1` are the raw engine reads before replying; `rejected` / `replay` are the adapter's v2 reply route for A1 (reject, then the same command again; the command's fingerprint is computed over the request as the adapter's GET /permission displays it); `replyAgain` is a raw second engine reply to A1; `pendingB` is B's list after the reject; `settled` is the raw once reply to B1. `sessionAlways`: C1 a.env and C2 ab.env (save [\"a*\"]) in session C; `allowed` is the adapter's v2 reply route for C1 with decision always; `pendingAfter` / `rules` are C's pending list and session rules right after; `askSame` / `askOther` are fresh POST /api/session/:id/permission for a.env / b.env in C, `askOtherSession` the same for a.env in a new session D.",
+ "_source": "Sampled by `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` (alpha-code#1668 L6) at 8fcf26d064: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. Three asks created with POST /api/session/:id/permission (agent build, read, save [\"*\"]): A1 .env and A2 other.env in session A, B1 .env in session B. `frames` = every permission.asked / permission.replied frame of A and B in arrival order. `pendingA` / `getA1` are the raw engine reads before replying; `rejected` / `replay` are the adapter's v2 reply route for A1 (reject, then the same command again; the command's fingerprint is computed over the request as the adapter's GET /permission displays it); `replyAgain` is a raw second engine reply to A1; `pendingB` is B's list after the reject; `settled` is the raw once reply to B1. `sessionAlways`: C1 a.env and C2 ab.env (save [\"a*\"]) in session C; `allowed` is the adapter's v2 reply route for C1 with decision always; `pendingAfter` / `rules` are C's pending list and session rules right after; `askSame` / `askOther` are fresh POST /api/session/:id/permission for a.env / b.env in C, `askOtherSession` the same for a.env in a new session D.",
  "ids": {
-  "sessionA": "ses_ddd3c559dffeID9uwXhtw1Yt64",
-  "sessionB": "ses_ddd3c559bffeWOtyyMhcbc21Sc",
-  "a1": "per_222c3aa67001oCUTaNHtU0XlRm",
-  "a2": "per_222c3aa6700330ETACmGDbvsXN",
-  "b1": "per_222c3aa68001ZPOe3FJYuQuSHE"
+  "sessionA": "ses_dd5172655ffej4T5V3493f5f45",
+  "sessionB": "ses_dd5172653ffezmuzRa6CaIA9vj",
+  "a1": "per_22ae8d9ae001o45xQfnmhvux4L",
+  "a2": "per_22ae8d9ae003h43oMxKwRR1wjb",
+  "b1": "per_22ae8d9af001L1lsmvC5ViBNOY"
  },
  "created": [
   {
    "status": 200,
    "body": {
     "data": {
-     "id": "per_222c3aa67001oCUTaNHtU0XlRm",
+     "id": "per_22ae8d9ae001o45xQfnmhvux4L",
      "effect": "ask"
     }
    }
@@ -21,7 +21,7 @@
    "status": 200,
    "body": {
     "data": {
-     "id": "per_222c3aa6700330ETACmGDbvsXN",
+     "id": "per_22ae8d9ae003h43oMxKwRR1wjb",
      "effect": "ask"
     }
    }
@@ -30,7 +30,7 @@
    "status": 200,
    "body": {
     "data": {
-     "id": "per_222c3aa68001ZPOe3FJYuQuSHE",
+     "id": "per_22ae8d9af001L1lsmvC5ViBNOY",
      "effect": "ask"
     }
    }
@@ -41,8 +41,8 @@
   "body": {
    "data": [
     {
-     "id": "per_222c3aa67001oCUTaNHtU0XlRm",
-     "sessionID": "ses_ddd3c559dffeID9uwXhtw1Yt64",
+     "id": "per_22ae8d9ae001o45xQfnmhvux4L",
+     "sessionID": "ses_dd5172655ffej4T5V3493f5f45",
      "action": "read",
      "resources": [
       ".env"
@@ -52,8 +52,8 @@
      ]
     },
     {
-     "id": "per_222c3aa6700330ETACmGDbvsXN",
-     "sessionID": "ses_ddd3c559dffeID9uwXhtw1Yt64",
+     "id": "per_22ae8d9ae003h43oMxKwRR1wjb",
+     "sessionID": "ses_dd5172655ffej4T5V3493f5f45",
      "action": "read",
      "resources": [
       "other.env"
@@ -69,8 +69,8 @@
   "status": 200,
   "body": {
    "data": {
-    "id": "per_222c3aa67001oCUTaNHtU0XlRm",
-    "sessionID": "ses_ddd3c559dffeID9uwXhtw1Yt64",
+    "id": "per_22ae8d9ae001o45xQfnmhvux4L",
+    "sessionID": "ses_dd5172655ffej4T5V3493f5f45",
     "action": "read",
     "resources": [
      ".env"
@@ -82,7 +82,7 @@
   }
  },
  "command": {
-  "requestFingerprint": "8f6935b084ccf8c02de25086f7112807170e4263a23baf8526b47b5510c2eb72",
+  "requestFingerprint": "1c7e49d4479de5c9e10e016951bc67bb22a4bc1b2b1e599496348e54bfd0d52b",
   "decisionID": "pdec_sampler_reject",
   "decision": "reject"
  },
@@ -90,15 +90,15 @@
   "status": 200,
   "body": {
    "data": {
-    "requestID": "per_222c3aa67001oCUTaNHtU0XlRm",
-    "sessionID": "ses_ddd3c559dffeID9uwXhtw1Yt64",
-    "requestFingerprint": "8f6935b084ccf8c02de25086f7112807170e4263a23baf8526b47b5510c2eb72",
+    "requestID": "per_22ae8d9ae001o45xQfnmhvux4L",
+    "sessionID": "ses_dd5172655ffej4T5V3493f5f45",
+    "requestFingerprint": "1c7e49d4479de5c9e10e016951bc67bb22a4bc1b2b1e599496348e54bfd0d52b",
     "decisionID": "pdec_sampler_reject",
     "decision": "reject",
-    "committedAt": 1795879578529,
+    "committedAt": 1796016233185,
     "resolvedRequestIDs": [
-     "per_222c3aa67001oCUTaNHtU0XlRm",
-     "per_222c3aa6700330ETACmGDbvsXN"
+     "per_22ae8d9ae001o45xQfnmhvux4L",
+     "per_22ae8d9ae003h43oMxKwRR1wjb"
     ]
    }
   }
@@ -107,15 +107,15 @@
   "status": 200,
   "body": {
    "data": {
-    "requestID": "per_222c3aa67001oCUTaNHtU0XlRm",
-    "sessionID": "ses_ddd3c559dffeID9uwXhtw1Yt64",
-    "requestFingerprint": "8f6935b084ccf8c02de25086f7112807170e4263a23baf8526b47b5510c2eb72",
+    "requestID": "per_22ae8d9ae001o45xQfnmhvux4L",
+    "sessionID": "ses_dd5172655ffej4T5V3493f5f45",
+    "requestFingerprint": "1c7e49d4479de5c9e10e016951bc67bb22a4bc1b2b1e599496348e54bfd0d52b",
     "decisionID": "pdec_sampler_reject",
     "decision": "reject",
-    "committedAt": 1795879578529,
+    "committedAt": 1796016233185,
     "resolvedRequestIDs": [
-     "per_222c3aa67001oCUTaNHtU0XlRm",
-     "per_222c3aa6700330ETACmGDbvsXN"
+     "per_22ae8d9ae001o45xQfnmhvux4L",
+     "per_22ae8d9ae003h43oMxKwRR1wjb"
     ]
    }
   }
@@ -124,8 +124,8 @@
   "status": 404,
   "body": {
    "_tag": "PermissionNotFoundError",
-   "requestID": "per_222c3aa67001oCUTaNHtU0XlRm",
-   "message": "Permission request not found: per_222c3aa67001oCUTaNHtU0XlRm"
+   "requestID": "per_22ae8d9ae001o45xQfnmhvux4L",
+   "message": "Permission request not found: per_22ae8d9ae001o45xQfnmhvux4L"
   }
  },
  "pendingB": {
@@ -133,8 +133,8 @@
   "body": {
    "data": [
     {
-     "id": "per_222c3aa68001ZPOe3FJYuQuSHE",
-     "sessionID": "ses_ddd3c559bffeWOtyyMhcbc21Sc",
+     "id": "per_22ae8d9af001L1lsmvC5ViBNOY",
+     "sessionID": "ses_dd5172653ffezmuzRa6CaIA9vj",
      "action": "read",
      "resources": [
       ".env"
@@ -151,15 +151,15 @@
  },
  "frames": [
   {
-   "id": "evt_222c3aa67002a0lJmTRXBPUenK",
-   "created": 1795879578215,
+   "id": "evt_22ae8d9ae002Vk5y912Ivr3Ryy",
+   "created": 1796016232878,
    "type": "permission.asked",
    "location": {
-    "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-Vp0SLy/proj"
+    "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-0TWAvj/proj"
    },
    "data": {
-    "id": "per_222c3aa67001oCUTaNHtU0XlRm",
-    "sessionID": "ses_ddd3c559dffeID9uwXhtw1Yt64",
+    "id": "per_22ae8d9ae001o45xQfnmhvux4L",
+    "sessionID": "ses_dd5172655ffej4T5V3493f5f45",
     "action": "read",
     "resources": [
      ".env"
@@ -170,15 +170,15 @@
    }
   },
   {
-   "id": "evt_222c3aa67004fBww3e1MMMo0uc",
-   "created": 1795879578215,
+   "id": "evt_22ae8d9ae0043imby69JYsVhxr",
+   "created": 1796016232878,
    "type": "permission.asked",
    "location": {
-    "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-Vp0SLy/proj"
+    "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-0TWAvj/proj"
    },
    "data": {
-    "id": "per_222c3aa6700330ETACmGDbvsXN",
-    "sessionID": "ses_ddd3c559dffeID9uwXhtw1Yt64",
+    "id": "per_22ae8d9ae003h43oMxKwRR1wjb",
+    "sessionID": "ses_dd5172655ffej4T5V3493f5f45",
     "action": "read",
     "resources": [
      "other.env"
@@ -189,15 +189,15 @@
    }
   },
   {
-   "id": "evt_222c3aa6800221mfQCkZRdD4Y1",
-   "created": 1795879578216,
+   "id": "evt_22ae8d9af002D2VsAjehcqIwOH",
+   "created": 1796016232879,
    "type": "permission.asked",
    "location": {
-    "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-Vp0SLy/proj"
+    "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-0TWAvj/proj"
    },
    "data": {
-    "id": "per_222c3aa68001ZPOe3FJYuQuSHE",
-    "sessionID": "ses_ddd3c559bffeWOtyyMhcbc21Sc",
+    "id": "per_22ae8d9af001L1lsmvC5ViBNOY",
+    "sessionID": "ses_dd5172653ffezmuzRa6CaIA9vj",
     "action": "read",
     "resources": [
      ".env"
@@ -208,54 +208,54 @@
    }
   },
   {
-   "id": "evt_222c3aba0001t2zkxUd3sskN7D",
-   "created": 1795879578528,
+   "id": "evt_22ae8dae0001DSw3UlYcgkvw1Y",
+   "created": 1796016233184,
    "type": "permission.replied",
    "location": {
-    "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-Vp0SLy/proj"
+    "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-0TWAvj/proj"
    },
    "data": {
-    "sessionID": "ses_ddd3c559dffeID9uwXhtw1Yt64",
-    "requestID": "per_222c3aa67001oCUTaNHtU0XlRm",
+    "sessionID": "ses_dd5172655ffej4T5V3493f5f45",
+    "requestID": "per_22ae8d9ae001o45xQfnmhvux4L",
     "reply": "reject"
    }
   },
   {
-   "id": "evt_222c3aba0002iq4DCoK7nVrrLY",
-   "created": 1795879578528,
+   "id": "evt_22ae8dae0002YI5d9fWQThEnlL",
+   "created": 1796016233184,
    "type": "permission.replied",
    "location": {
-    "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-Vp0SLy/proj"
+    "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-0TWAvj/proj"
    },
    "data": {
-    "sessionID": "ses_ddd3c559dffeID9uwXhtw1Yt64",
-    "requestID": "per_222c3aa6700330ETACmGDbvsXN",
+    "sessionID": "ses_dd5172655ffej4T5V3493f5f45",
+    "requestID": "per_22ae8d9ae003h43oMxKwRR1wjb",
     "reply": "reject"
    }
   },
   {
-   "id": "evt_222c3aba7001gxr49M1BqaIy6z",
-   "created": 1795879578535,
+   "id": "evt_22ae8dae3001wxtthyY7v0c0RY",
+   "created": 1796016233187,
    "type": "permission.replied",
    "location": {
-    "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-Vp0SLy/proj"
+    "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-0TWAvj/proj"
    },
    "data": {
-    "sessionID": "ses_ddd3c559bffeWOtyyMhcbc21Sc",
-    "requestID": "per_222c3aa68001ZPOe3FJYuQuSHE",
+    "sessionID": "ses_dd5172653ffezmuzRa6CaIA9vj",
+    "requestID": "per_22ae8d9af001L1lsmvC5ViBNOY",
     "reply": "once"
    }
   }
  ],
  "sessionAlways": {
   "ids": {
-   "sessionC": "ses_ddd3c5329ffe9v5ACWB6V74lEX",
-   "c1": "per_222c3ace1001lvJgjSALJ2N08H",
-   "c2": "per_222c3ace2001FcpmrQs8UookZ9",
-   "sessionD": "ses_ddd3c5322ffeoauz2NVivzyHJB"
+   "sessionC": "ses_dd51723eeffeCgHCe6IJfZgLtK",
+   "c1": "per_22ae8dc15001NuhprOx1ZSBIvY",
+   "c2": "per_22ae8dc15003mACx5TOCHiWOBX",
+   "sessionD": "ses_dd51723ecffeCDP8PHWMfsijF7"
   },
   "command": {
-   "requestFingerprint": "903dcf4f4a809194fb2c85711a11c87dde1521f6c2c5175574512f25816abda8",
+   "requestFingerprint": "7b63bf2cfb7c6f55aaa5a3675fdfac5c8d79c93edb12b69250ed85e4fb5fce64",
    "decisionID": "pdec_sampler_always",
    "decision": "always",
    "grantScope": {
@@ -268,15 +268,15 @@
    "status": 200,
    "body": {
     "data": {
-     "requestID": "per_222c3ace1001lvJgjSALJ2N08H",
-     "sessionID": "ses_ddd3c5329ffe9v5ACWB6V74lEX",
-     "requestFingerprint": "903dcf4f4a809194fb2c85711a11c87dde1521f6c2c5175574512f25816abda8",
+     "requestID": "per_22ae8dc15001NuhprOx1ZSBIvY",
+     "sessionID": "ses_dd51723eeffeCgHCe6IJfZgLtK",
+     "requestFingerprint": "7b63bf2cfb7c6f55aaa5a3675fdfac5c8d79c93edb12b69250ed85e4fb5fce64",
      "decisionID": "pdec_sampler_always",
      "decision": "always",
-     "committedAt": 1795879579163,
+     "committedAt": 1796016233799,
      "resolvedRequestIDs": [
-      "per_222c3ace1001lvJgjSALJ2N08H",
-      "per_222c3ace2001FcpmrQs8UookZ9"
+      "per_22ae8dc15001NuhprOx1ZSBIvY",
+      "per_22ae8dc15003mACx5TOCHiWOBX"
      ]
     }
    }
@@ -291,7 +291,7 @@
    "status": 200,
    "body": {
     "data": {
-     "id": "per_222c3ae20001RjYV46P3PIvwzV",
+     "id": "per_22ae8dd48001i01KOK6cy8o4TC",
      "effect": "allow"
     }
    }
@@ -300,7 +300,7 @@
    "status": 200,
    "body": {
     "data": {
-     "id": "per_222c3ae21001kt0v4FRfFYvmBt",
+     "id": "per_22ae8dd48002QXDYvEwQEU3wcY",
      "effect": "ask"
     }
    }
@@ -309,7 +309,7 @@
    "status": 200,
    "body": {
     "data": {
-     "id": "per_222c3ae220017czAl9QRTb6yF2",
+     "id": "per_22ae8dd49001sbFxu7Blz9q8Gs",
      "effect": "ask"
     }
    }
@@ -334,7 +334,7 @@
    "packages/theme": "0afba31d85d03fa7e34f8a98a38ccf355d6ec6c5",
    "packages/tui": "ceda52b2e7ba2f5d9c2a74814879eca606586a56",
    "packages/ui": "f2726368d2f8590af83a2101579f38be14d3497f",
-   "packages/util": "abbba1bbaac0125b7cf6719b33e1a358b93d85dd"
+   "packages/util": "048c3d2572db81c2d98dc44df37fbfd2721b51e0"
   }
  }
 }

@@ -24,6 +24,8 @@ import {
   writeMcpSecret,
   writeMcpSecretVersioned,
 } from "./codepuppy-mcp-secrets"
+import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
+import { attachCredentialPublication, type CredentialsMessage } from "./sidecar-credentials"
 
 let userData = ""
 beforeEach(() => {
@@ -84,6 +86,22 @@ describe("writeMcpSecretVersioned — 硬化写(tmp→rename、0600/0700、lstat
     expect(fs.readFileSync(verFile("github", vid, "TOKEN"), "utf8")).toBe("ghp_realtoken")
     expect(fs.statSync(verFile("github", vid, "TOKEN")).mode & 0o777).toBe(0o600)
     expect(fs.statSync(path.dirname(verFile("github", vid, "TOKEN"))).mode & 0o777).toBe(0o700)
+  })
+
+  // secrets design v3.6 §4.3.2: a store write is the registration point; the current generation gets the whole table at once.
+  test("a successful write publishes the table with the new value; a refused write publishes nothing", () => {
+    const posted: CredentialsMessage[] = []
+    const port = attachCredentialPublication({ table: () => readCredentialTable(credentialStores({ userDataPath: userData })), post: (message) => void posted.push(message) })
+    try {
+      const vid = newMcpSecretVersionId()
+      expect(writeMcpSecretVersioned(userData, "srv", vid, "OK", "").ok).toBe(false)
+      expect(posted).toEqual([])
+      expect(writeMcpSecretVersioned(userData, "github", vid, "TOKEN", "ghp_published").ok).toBe(true)
+      expect(posted).toHaveLength(1)
+      expect(posted[0]).toMatchObject({ type: "credentials", credentials: { [verFile("github", vid, "TOKEN")]: { value: "ghp_published" } } })
+    } finally {
+      port.detach()
+    }
   })
 
   test("rejects unsafe server / var / verId / empty value", () => {

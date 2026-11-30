@@ -220,7 +220,7 @@ beforeAll(async () => {
   process.env.CODEPUPPY_GLOBAL_DIR = join(run, "state/env/dev")
   addon = buildFenceAddon({ out: join(run, "codepuppy-fence/codepuppy_fence.node"), buildId: `engine-grant-${Date.now()}` }).out
   await boot()
-  registerIpcHandlers({ fenceWorkspaces: tracker, probeWorkspaceWrite: (input) => tracker.probeWrite(input, listener), grantWorkspaceWrite: async (input) => { await tracker.grantWrite(input, listener) }, updater: { subscribe: () => () => {} } } as unknown as Parameters<typeof registerIpcHandlers>[0])
+  registerIpcHandlers({ fenceWorkspaces: tracker, probeWorkspaceWrite: (input: Parameters<typeof tracker.probeWrite>[0]) => tracker.probeWrite(input, listener), grantWorkspaceWrite: async (input: Parameters<typeof tracker.grantWrite>[0]) => { await tracker.grantWrite(input, listener) }, updater: { subscribe: () => () => {} } } as unknown as Parameters<typeof registerIpcHandlers>[0])
 }, 90_000)
 afterAll(async () => {
   releaseStream?.()

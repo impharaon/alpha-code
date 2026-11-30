@@ -232,7 +232,7 @@ last_reviewed: 2026-11-30
 `host-extension-package-contract/` 删除(§8 lane C,排在 lane D 之后)。
 
 ```ts
-export const KERNEL_REVISION = 1            // 每次给 PluginPackageV2 / 目录加字段或枚举值 +1;只增不减
+export const KERNEL_REVISION = 2            // 每次给 PluginPackageV2 / 目录加字段或枚举值 +1;只增不减
 
 export type PackageId = string              // 沿用 codepuppy-package-envelope-v1.schema.json:29 的 pattern(P-16)
 
@@ -276,6 +276,13 @@ export function pluginTreeDigest(tree: readonly TreeNode[]): Sha256   // 现行�
 - 解码严格:未知键 ⇒ `unknown-field`(ADR-028 §3 照旧);`requires.kernelRevision > KERNEL_REVISION` ⇒ `kernel-too-old`,不再往下解。
   条目上限与名字规则沿用现行解码器与信封(`isExtensionName`;条目 ≤ 32,`codepuppy-package-envelope-v1.schema.json:68-70`),本设计不新定。
 - `hook.event` 是来源生态的事件名原文,本内核不解释(事件映射归 I-05 / I-09)。
+- Revision 2 补齐现役一方载荷:stdio MCP 可带 `officialRecipe: "dbhub-readonly-v1"`,http/sse MCP 可带
+  `officialRecipe: "github-remote-v1"`;严格沿用既有固定命令、空环境、GitHub URL/三项只读 headers、无 OAuth 与对应密钥要求,不匹配返回 `schema`。
+  两种 recipe 均不接受 `timeoutMs`/`timeouts`;stdio recipe 另不接受 `forwardEnvironment`/`floatingVersion`/`cwd`。
+  `EntryV2` 另含 `EntryBase & { kind: "cloud"; behavior: CloudBehaviorV1 | CloudPipelineBehavior }`:
+  前者沿用 REQ-235 的表单 fields/fixed、holdUsd、upstreamData 及重名/选项/长度不变量;
+  后者原样承载现用 catalog 的 pipelineKind、inputContract、budgetDefaults、budgetLimits、tier、upstreamData;
+  inputContract 的 field 不重名、upstreamData 每项非空且 ≤ 500 字符、各项默认预算 ≤ 对应上限,两形均拒未知键。
 - I-06 四道护栏在 IR 里只有 `risk.hostCode` 与 `opencode-plugin` 条目;护栏状态在账本(§4.3 `grants` 的 `host-code` 授权、`components.crash_count` /
   `tripped_at`),上报通道在 §4.5,执行归 I-06 / I-09。
 
@@ -326,7 +333,7 @@ CREATE TABLE package_files (                                 -- 内容目录的�
 CREATE TABLE components (                                    -- 条目归属 = owner 集合(沿用 V3 claims 语义,每行一个 owner)
   pkg        INTEGER NOT NULL REFERENCES packages(pkg) ON DELETE CASCADE,
   scope      TEXT NOT NULL, scope_key TEXT NOT NULL,
-  kind       TEXT NOT NULL CHECK (kind IN ('skill','agent','command','mcp','hook','lsp','monitor','output-style','opencode-plugin')),
+  kind       TEXT NOT NULL CHECK (kind IN ('skill','agent','command','mcp','hook','lsp','monitor','output-style','opencode-plugin','cloud')),
   name       TEXT NOT NULL,                                  -- 条目的 sourceName
   entry_id   TEXT NOT NULL,                                  -- 条目的 id(包内唯一)
   component_digest TEXT NOT NULL,                            -- sha256(canonicalJson(entry + 其引用的节点))

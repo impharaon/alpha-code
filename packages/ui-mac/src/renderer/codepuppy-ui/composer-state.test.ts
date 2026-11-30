@@ -61,19 +61,20 @@ describe("buildPromptRequest", () => {
     const r = buildPromptRequest({ text: "hi", model: null, effort: null, perm: "allow", agent: "plan" })
     expect(r.agent).toBe("plan")
   })
-  test("#1413 AC4:三档各自提交的请求逐字节不同(防「放进去了但什么都不做」的假档)", () => {
+  test("#1413 AC4:四档各自提交的请求逐字节不同(防「放进去了但什么都不做」的假档)", () => {
     // 同一条输入,只换权限档;agent 取 null(用户没手选)—— 这是首页 / 新会话最常见的形状。
     const bodies = Object.fromEntries(
       PERM_MODES.map((perm) => [perm, JSON.stringify(buildPromptRequest({ text: "hi", model: null, effort: null, perm, agent: null }))]),
     ) as Record<PermMode, string>
-    expect(PERM_MODES).toEqual(["allow", "ask", "readonly"])
+    expect(PERM_MODES).toEqual(["readonly", "ask", "allow", "unsandboxed"])
     expect(bodies.allow).toBe('{"parts":[{"type":"text","text":"hi"}]}')
     expect(bodies.ask).toBe('{"parts":[{"type":"text","text":"hi"}],"agent":"codepuppy-ask"}')
     expect(bodies.readonly).toBe('{"parts":[{"type":"text","text":"hi"}],"agent":"codepuppy-readonly"}')
+    expect(bodies.unsandboxed).toBe('{"parts":[{"type":"text","text":"hi"}],"agent":"codepuppy-unsandboxed"}')
     expect(new Set(Object.values(bodies)).size).toBe(PERM_MODES.length)
     // 穷举表本身:每一档都有映射;只有 allow 不压 agent。
-    expect(PERM_AGENT).toEqual({ allow: null, ask: "codepuppy-ask", readonly: "codepuppy-readonly" })
-    expect(PERM_MODES.filter(permLocksAgent)).toEqual(["ask", "readonly"])
+    expect(PERM_AGENT).toEqual({ allow: null, ask: "codepuppy-ask", readonly: "codepuppy-readonly", unsandboxed: "codepuppy-unsandboxed" })
+    expect(PERM_MODES.filter(permLocksAgent)).toEqual(["readonly", "ask", "unsandboxed"])
   })
   test("extraParts(@ 提及)追加在 text part 之后", () => {
     const extra = [{ type: "file", url: "x" }]

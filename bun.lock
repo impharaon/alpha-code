@@ -293,6 +293,10 @@
       "name": "@opencode-ai/core",
       "version": "1.18.35",
     },
+    "packages/codepuppy-kernel": {
+      "name": "@codepuppy/kernel",
+      "version": "0.0.1",
+    },
     "packages/codepuppy-sdk-v1": {
       "name": "@opencode-ai/sdk",
       "version": "1.18.35",
@@ -1835,6 +1839,8 @@
     "@codepuppy/contracts-consumer": ["@codepuppy/contracts-consumer@workspace:packages/codepuppy-contracts-consumer"],
 
     "@codepuppy/ext": ["@codepuppy/ext@workspace:packages/ext"],
+
+    "@codepuppy/kernel": ["@codepuppy/kernel@workspace:packages/codepuppy-kernel"],
 
     "@corvu/dialog": ["@corvu/dialog@0.2.4", "", { "dependencies": { "@corvu/utils": "~0.4.2", "solid-dismissible": "~0.1.1", "solid-focus-trap": "~0.1.8", "solid-presence": "~0.2.0", "solid-prevent-scroll": "~0.1.10" }, "peerDependencies": { "solid-js": "^1.8" } }, "sha512-n54vJq+fOy8GVrnYBdJpD6JXNuyx7LOeMrRxwzAvZnYGpW8+AA12tnb/P/2emJj/HjOO5otheGKb0breshdFlA=="],
 

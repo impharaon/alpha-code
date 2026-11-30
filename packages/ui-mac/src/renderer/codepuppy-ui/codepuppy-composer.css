@@ -1201,3 +1201,19 @@
   font-size: var(--a-text-xs);
   font-weight: var(--a-weight-medium);
 }
+
+/* Approved four-tier selector: the unsandboxed state remains visible after the menu closes. */
+.a-chip-perm[data-mode="unsandboxed"],
+.a-chip-perm[data-mode="unsandboxed"]:hover,
+.a-perm-confirm {
+  background: var(--a-error);
+  color: var(--a-text-on-accent);
+}
+.a-chip-perm[data-mode="unsandboxed"] .a-ic { color: inherit; }
+.a-pop-item[data-perm="unsandboxed"] { color: var(--a-error); }
+:root[data-color-scheme="dark"] .a-chip-perm[data-mode="unsandboxed"],
+:root[data-color-scheme="dark"] .a-perm-confirm { color: var(--a-bg-canvas); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-color-scheme="light"]):not([data-color-scheme="dark"]) .a-chip-perm[data-mode="unsandboxed"],
+  :root:not([data-color-scheme="light"]):not([data-color-scheme="dark"]) .a-perm-confirm { color: var(--a-bg-canvas); }
+}

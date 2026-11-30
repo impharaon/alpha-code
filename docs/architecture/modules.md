@@ -5,7 +5,7 @@ kind: architecture
 status: active
 summary: 标明桌面宿主、引擎、共享契约和上游工作区包的边界。
 owners: [owner]
-last_reviewed: 2026-11-10
+last_reviewed: 2026-11-30
 review_after: 2027-05-09
 ---
 
@@ -21,6 +21,7 @@ review_after: 2027-05-09
 | `packages/cli/` | 新引擎命令行入口 | `core`, `server`, `tui` | 见架构约束 | [入口](../../packages/cli/package.json) |
 | `packages/client/` | 新引擎客户端和生成的协议接线 | `protocol`, `schema` | Core、Server 的运行时代码 | [入口](../../packages/client/package.json) |
 | `packages/codemode/` | 工具编排的代码执行模块 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/codemode/package.json) |
+| `packages/codepuppy-kernel/` | 纯 TS 插件包 V2 文法、生态适配器、目录解码、规范 JSON 与同步 SHA-256；跨进程和官网目录发布链共用 | 无运行时依赖 | Node、Electron、`@opencode/*` | [IR 与修订号](../../packages/codepuppy-kernel/src/plugin-package.ts)、[严格解码](../../packages/codepuppy-kernel/src/decoder.ts)、[目录](../../packages/codepuppy-kernel/src/plugin-catalog.ts)、[适配器](../../packages/codepuppy-kernel/src/plugin-conversion.ts)、[自包含 tarball](../../scripts/build-kernel-tarball.ts) |
 | `packages/codepuppy-contracts-consumer/` | Code Puppy 消费跨仓固定契约的接线和测试 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/codepuppy-contracts-consumer/package.json) |
 | `packages/console/` | 上游控制台 | 无已核实的同仓清单依赖 | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/5de6a1399db0a236190d2febdb3457b9660c9754/packages/console) |
 | `packages/containers/` | 上游容器资料 | 无已核实的同仓清单依赖 | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/44fc9d2a651e72f8c9649d9a33555687d19c1a30/packages/containers) |
@@ -110,3 +111,10 @@ S-04 在 core 配置读取及技能 watcher/重扫的发布链选取文件修订
 `packages/ext/src/plugin-package-process.ts` 消费 S-01 bind-only 结果与既有 AppProcess；`shared/plugin-mcp-config.ts` 的同一 process config 持有 OPTION/default/secret/DATA 绑定，MCP 与包进程复用。hook 的会话资源由 `plugin-package-hooks.ts` 管理，当前接通 package command 的 SessionStart/UserPromptSubmit awaited 阶段与原生 idle 上的 Stop（block/reason 由同 Session synthetic 继续），按真实历史生成私有 JSONL。PreToolUse 位于既有 policy 的 deny 与 confirm/pin 之间，复用 identity 的源工具/字段转换；allow/ask 仅绑定本次 session/message/call、最终输入及服务/包代际，ask 胜 allow，硬 deny 与安装询问保持原权威。UserPromptExpansion 在原命令/手动技能展开前执行；可提前指定的真实原生 message ID 贯穿 prompt_id，不另造会话输入。技能/助手 hooks 由同一 Invocation 的激活/释放管理，scoped 进程与迟到结果跟随 scope 撤销；Stop 继续同任务时延续该 scope。CLAUDE_SKILL_DIR 仍由同一个 process config 绑定。源文件路径在 identity 按真实 Location 解析为 Claude 格式。PermissionRequest 在原 policy 的真实 ask 产生卡片前消费当前工具调用，源 command JSON 的 allow/deny 沿最终绑定重判，BR-10 与硬 deny 仍保持原权威。PostToolUse 从真实 completed 工具终态取源工具输入/响应并将输出放回同一任务的下一次 context；PostToolUseFailure 消费 execute.after error，保留真实错误及中断标志。StopFailure 只消费 session.execution.failed 的真实 type/message，不当正常 Stop 或按 asyncRewake 产生恢复循环，异步上下文留待原会话下一次输入消费。prompt PreToolUse 沿同一 runner 先匹配，使用现有无工具 generate.text 与有效用户模型；ok=true 不生成放行。拒绝先留下原生工具错误，continueOnBlock=false 再于同任务下一次 awaited context 屏障结束，不丢理由或多跑一轮模型。包/配置/代际与会话生命周期收回进程和迟到上下文。`shared/plugin-package-runtime.ts` 是桌面连接状态投影的唯一列表，安装结果不把尚未接通的事件或 monitor 当已运行。
 
 `packages/ext/src/plugin-package-language.ts` 是插件语言服务（lspServers / .lsp.json）唯一的运行端：每个 Location 按 packageId/entryId/项目根经既有 AppProcess 起 stdio 进程，同一 `pluginProcessConfig` 绑定 command/args/env 与 ROOT/DATA/OPTION；只由实际 read/edit/write/patch 工具结果与 main 预览成功打开的匹配后缀文件懒启动，诊断按 URI＋版本保存并附在同一工具结果上，filesystem.changed 只重发已打开文档。entry 运行状态只由它经既有私部 sidecar 消息报给 main，main 只存最新值供已装包行显示，不运行语言服务。
+
+
+### 会话权限与执行围栏
+
+`packages/util/src/codepuppy-execution.ts` 持有执行来源、不可伪造句柄、调用作用域和每个 Location 的档位判定入口。Core 的 Tool/Shell 与 Promise 适配器只向无命名空间的七个内置交互工具传递来源；内部 hooks 与其它工具清空来源。`packages/ext/src/policy/execution.ts` 绑定步骤与子代理的驱动档位，主进程 `network-egress-activity.ts` 独立核验根会话声明和无人值守身份。
+
+macOS 的 `execution-host.ts` 在引擎导入前安装 `execution-spawn-floor.ts`，所有子进程与 PTY 默认经过 `sandbox-exec -p`，profile 仅在内存/匿名管道传递。Environment 与构建期 FSUtil 替换统一选择原始实现或 `execution-file-client.ts` / `execution-file-worker.ts` 的内核沙盒文件端口；直接文件调用归属登记在 `scripts/execution-file-sites.tsv`。`server.ts` 重新规划、试编译范围后推送修订，新文件工作进程就绪才确认；旧进程保持原范围并继续运行。无沙盒命令仅恢复本次调用的用户代理环境，进程内联网工具仍使用现有策略代理。非 macOS 保留四档 agent 权限，未安装系统围栏与代理围栏。依据：[ADR-051](../../.claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md)、[已批准设计](../design/safety-4tier-scheme-b.md)。

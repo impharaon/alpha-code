@@ -815,9 +815,9 @@ describe("#1592 AC6:立即运行与 AI 解析的失败按结构码出文案,原�
     const rows = [...document.querySelectorAll(".codepuppy-auto-row")]
     expect(rows).toHaveLength(2)
     const ds = rows.map((row) => row.querySelector(".codepuppy-auto-row-ds")!.textContent!)
-    // 周期 · 项目 · 权限(权限是人话「只读」「可改文件」,不是 readonly / standard)
+    // 周期 · 项目 · 权限(权限是人话「只读」「自动」,不是 readonly / standard)
     expect(ds[0]).toMatch(/ · .+ · 只读$/)
-    expect(ds[1]).toMatch(/ · .+ · 可改文件$/)
+    expect(ds[1]).toMatch(/ · .+ · 自动$/)
     expect(ds.join("")).not.toMatch(/readonly|standard/)
     expect(rows[0]!.querySelector(".codepuppy-auto-row-nm")!.textContent).toBe("检查未处理的 TODO")
     expect(rows[0]!.querySelector(".codepuppy-auto-row-st")!.textContent).toContain("下次")
@@ -866,7 +866,7 @@ describe("#1592 AC7:其余文字与批准稿文案对照表(自动化部分)一�
       "codepuppy.auto.cronFormat": "格式：分 时 日 月 周",
       "codepuppy.auto.fPrompt": "执行内容",
       "codepuppy.auto.fPermission": "权限",
-      "codepuppy.auto.permStandard": "可改文件",
+      "codepuppy.auto.permStandard": "自动",
       "codepuppy.auto.execLocal": "本机",
       "codepuppy.auto.permNote": "只读：不改文件、不运行命令",
       "codepuppy.auto.permStandardNote": "可改文件、运行命令，拦截危险命令",

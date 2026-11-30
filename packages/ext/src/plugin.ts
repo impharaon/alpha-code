@@ -1,3 +1,4 @@
+import { registerExecutionPolicy, type ExecutionBinding } from "./policy/execution"
 import { registerPackageHooks } from "./plugin-package-hooks"
 import { registerPackageInvocations } from "./plugin-package-invocation"
 import { createPackageLanguageServices, languageResultText, type LanguageFileResult } from "./plugin-package-language"
@@ -75,7 +76,7 @@ import { nativeFileBlocked, nativeFileKey, type NativeFileSource } from "../../s
 // 监听仍在**模块求值时**挂上(sidecar 在 `start()` 之前预载本模块):main 只在 sidecar ready 那一刻重发排队的重载代际,
 // 监听晚挂一步,那一批就丢了。
 export const PROCESS_STATE_KEY = Symbol.for("codepuppy.ext.process")
-export type ProcessState = { readonly hubBridge: HubBridge; readonly reloads: ReloadScheduler }
+export type ProcessState = { readonly hubBridge: HubBridge; readonly reloads: ReloadScheduler; readonly executionBindings: Map<string, ExecutionBinding> }
 
 export function processState(): ProcessState {
   const holder = globalThis as { [PROCESS_STATE_KEY]?: ProcessState }
@@ -92,7 +93,7 @@ export function processState(): ProcessState {
   hubBridge.onReloadRequest((message) =>
     reloads.request({ generation: message.generation, scope: message.scope, reason: message.reason, force: message.force === true }),
   )
-  const state: ProcessState = { hubBridge, reloads }
+  const state: ProcessState = { hubBridge, reloads, executionBindings: new Map() }
   holder[PROCESS_STATE_KEY] = state
   return state
 }
@@ -146,6 +147,7 @@ export const CodePuppyExt: Plugin.Plugin = {
       }
     }
     try {
+      cleanups.push(await registerExecutionPolicy(context, processState().executionBindings))
       // REQ-157 `#1284`:装载回执 —— 登记簿在 import 时已按上限校验过;这里只在 VERBOSE 下把库存打出来。
       if (bootstrap.switches.extVerbose) log(`[@codepuppy/ext] context injections:\n${renderInventory()}`)
       // sidecar 初始化批次先复验 main 派生 root 的 canonical 身份;缺失、相对、退休根或 alias 都拒绝(环境错 = 结构性失败,让本插件 failed)。

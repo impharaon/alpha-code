@@ -1782,14 +1782,14 @@ describe("safe file tools", () => {
     expect(Exit.isSuccess(result)).toBe(true)
     expect(JSON.stringify(result).includes(value)).toBe(false)
   }))
-  for (const tier of ["build", "codepuppy-ask", "codepuppy-readonly"] as const) it.live(`interactive protected reads bypass raw authorization in all tiers (${tier})`, () => Effect.gen(function* () {
+  for (const tier of ["build", "codepuppy-ask", "codepuppy-readonly", "codepuppy-unsandboxed"] as const) it.live(`interactive protected reads bypass raw authorization in all tiers (${tier})`, () => Effect.gen(function* () {
     const location = yield* Location.Service
     const value = randomUUID()
     fs.writeFileSync(path.join(location.directory, ".env"), `TOKEN=${value}\nPORT=3000\n`)
     const { session } = yield* setup({ internal: [ReadTool.Plugin], records: NEUTRAL, rules: [ALLOW_ALL, { action: "read", resource: "*.env*", effect: "ask" }], inside: async (ctx) => {
       await ctx.agent.transform((editor: import("@opencode/plugin/promise/agent").AgentEditor) => {
-        for (const agent of ["codepuppy-ask", "codepuppy-readonly"])
-          editor.update(agent as never, (draft) => { draft.permissions.push(ALLOW_ALL, { action: "read", resource: "*", effect: "allow" }, { action: "external_directory", resource: "*", effect: agent === "codepuppy-readonly" ? "deny" : "ask" }) })
+        for (const agent of ["codepuppy-ask", "codepuppy-readonly", "codepuppy-unsandboxed"])
+          editor.update(agent as never, (draft) => { draft.permissions.push(ALLOW_ALL, { action: "read", resource: "*", effect: "allow" }, { action: "external_directory", resource: "*", effect: agent === "codepuppy-readonly" ? "deny" : agent === "codepuppy-unsandboxed" ? "allow" : "ask" }) })
       })
     } })
     const snapshot = yield* (yield* Tool.Service).snapshot([ALLOW_ALL])

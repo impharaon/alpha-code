@@ -1,4 +1,5 @@
-import { readdir, readFile, readlink, realpath, stat } from "node:fs/promises"
+import { readExecutionFile } from "./execution"
+import { readdir, readlink, realpath, stat } from "node:fs/promises"
 import type { BigIntStats, Dirent } from "node:fs"
 import path from "node:path"
 import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
@@ -78,7 +79,7 @@ export function createSecretFiles(roots: ProtectedFiles.ProtectedRoots, credenti
     const version = versions.join("|")
     if (files.get(key) === version) return
     const values =
-      file.format === "sqlite" ? await sqliteValues(file) : credentialValues(file, await readFile(file.path))
+      file.format === "sqlite" ? await sqliteValues(file) : credentialValues(file, await readExecutionFile(file.path))
     if (file.profile === "encrypted-store") {
       for (const value of encrypted.get(file.path) ?? []) value.fill(0)
       encrypted.set(file.path, values)

@@ -1,5 +1,6 @@
+import { readExecutionFile } from "./execution"
 import { createHash, randomUUID } from "node:crypto"
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises"
+import { mkdir, realpath, writeFile } from "node:fs/promises"
 import { isAbsolute, join, relative, sep } from "node:path"
 import { homedir } from "node:os"
 import {
@@ -95,7 +96,7 @@ async function userTemplates(
     }
     let bytes: Buffer
     try {
-      bytes = await readFile(resolved.file.abs)
+      bytes = await readExecutionFile(resolved.file.abs)
     } catch (error) {
       diagnostics.push(`user template ${file.path} could not be read, so it was not checked: ${error instanceof Error ? error.message : String(error)}`)
       continue
@@ -180,7 +181,7 @@ export function createDocumentRenderer(input: {
         const rel = relative(caller.location.directory, request.path).split(sep).join("/")
         const source = resolveWorkspaceFile(caller.location.directory, rel)
         if (!source.ok) return { status: "failed", code: "source-missing", detail: source.code }
-        const bytes = await readFile(source.file.abs)
+        const bytes = await readExecutionFile(source.file.abs)
         if (!["html", "design"].includes(request.kind)) {
           try {
             if ((await documentContainerKind(bytes)) !== request.kind)
@@ -248,7 +249,7 @@ export function createDocumentRenderer(input: {
         }
         if (
           createHash("sha256")
-            .update(await readFile(source.file.abs))
+            .update(await readExecutionFile(source.file.abs))
             .digest("hex") !== digest
         )
           return failed("source-changed", "source changed while resolving the document environment")
@@ -410,7 +411,7 @@ export function createDocumentRenderer(input: {
           const inside = relative(await realpath(job), path)
           if (isAbsolute(inside) || inside === ".." || inside.startsWith(`..${sep}`))
             throw Error("rendered page escaped its job")
-          const png = await readFile(path)
+          const png = await readExecutionFile(path)
           const info = documentPngInfo(png)
           if (info.width !== value.width || info.height !== value.height || info.sha256 !== value.sha256)
             throw Error("rendered page identity mismatch")
@@ -424,7 +425,7 @@ export function createDocumentRenderer(input: {
         }
         if (
           createHash("sha256")
-            .update(await readFile(source.file.abs))
+            .update(await readExecutionFile(source.file.abs))
             .digest("hex") !== renderedDigest
         )
           return failed("source-changed", "source changed during rendering")

@@ -5,33 +5,31 @@ import { resolveEngineStoragePaths } from "./engine-paths"
 // process-fence-config-fence.test.ts.
 //
 // Production planner (planProcessFence: real paths, symlink targets, pre-created directories) + production render + production
-// fence (fat .node from the production build script, applied by applyProcessFence in a bun child; everything that child spawns
-// inherits the seatbelt). The attacks are config-fence-ops (native/codepuppy-fence/test/config-fence-ops.c), one line per attempt.
+// subprocess floor (sandbox-exec -p with the in-memory profile; descendants inherit the seatbelt). The attacks are config-fence-ops (native/codepuppy-fence/test/config-fence-ops.c), one line per attempt.
 // Everything lives in a fake HOME / userData / state root under the worktree's node_modules/.cache (outside the fence:
 // /private/tmp and $TMPDIR are W11/W12). The real HOME, user-data directory, ~/.config/opencode and ~/.opencode are never touched.
 //
 // Known-bad arms (each must flip, or the check proves nothing): the protected set removed with W2 / W6 restored; the protected
-// blocks before the allow block; no ancestors block; X1 rendered after the protected blocks; a symlinked location rendered
+// blocks before the allow block; no ancestors block; expanded allow rules rendered after the protected blocks; a symlinked location rendered
 // without its target. Outside the guarantee (R8, an explicit control, not a failure): a symlink the user placed INSIDE a
 // protected directory, pointing at a writable place, still writes to its target.
 //
 // AC-08 (BR-07, DESIGN §4.8 / E11): the whole ~/.opencode is CF-9 — absent, no creation form makes it; present, nothing under it
-// can be written (also under a run-time grant for it), reads work; the plan directory now lives under the engine data directory.
+// can be written (also under a scope revision for it), reads work; the plan directory now lives under the engine data directory.
 // Known bad: today's rows (W16 back, CF-9 out) — every creation and write lands; CF-9 out alone — a grant for it lets writes land.
 //
 // CF-11 (片 ③, DESIGN §4.1 / §4.5): the tool policy directory <XDG_DATA_HOME>/opencode/codepuppy-tool-policy (under W4) is in the matrix like
 // every other location, with its three ancestor nodes (the W4 root among them) and every spelling. Known bad: its row and the ancestor
-// nodes only it brings removed ⇒ the same attacks land. A run-time grant for <XDG_DATA_HOME> leaves the policy document refused.
+// nodes only it brings removed ⇒ the same attacks land. A scope revision for <XDG_DATA_HOME> leaves the policy document refused.
 
 import { beforeAll, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { buildFenceAddon } from "../../scripts/build-fence-addon"
-import { loadFenceAddon } from "./process-fence-apply"
 import { trialCompileProfile } from "./process-fence-compile"
-import { planProcessFence, planProtectedLocations, type PlanProcessFenceInput, type ProcessFencePlan } from "./process-fence-plan"
-import { processFenceRulesCover, processFenceWriteRules, resolvePackageManagerLocations, WORKSPACE_WRITE_EXTENSION_CLASS } from "./process-fence-profile"
+import { planProcessFence, planProtectedLocations, planCredentialStores, type PlanProcessFenceInput, type ProcessFencePlan } from "./process-fence-plan"
+import { processFenceRulesCover, processFenceWriteRules, resolvePackageManagerLocations, renderProcessFenceProfile } from "./process-fence-profile"
 import { credentialStores } from "./codepuppy-secret-files"
 import { documentRuntimeLocations } from "./document-runtime"
 
@@ -57,33 +55,6 @@ const linkedTarget = join(ws, "linked-connections")
 const ops = join(run, "config-fence-ops")
 let addon = ""
 let plan: ProcessFencePlan
-
-const DRIVER = `
-import { readFileSync } from "node:fs"
-import { spawnSync } from "node:child_process"
-import { applyProcessFence } from ${JSON.stringify(join(import.meta.dir, "process-fence-apply.ts"))}
-const [addonPath, profileFile, insideDir, ...command] = process.argv.slice(1)
-applyProcessFence({ addonPath, profile: readFileSync(profileFile, "utf8") }, { insideDir })
-process.exit(spawnSync(command[0], command.slice(1), { stdio: "inherit" }).status ?? 125)
-`
-/** The same runner, but it first receives a run-time grant (X1) issued by this unfenced process for its pid. */
-const GRANT_DRIVER = `
-import { readFileSync } from "node:fs"
-import { spawnSync } from "node:child_process"
-import { applyProcessFence, loadFenceAddon } from ${JSON.stringify(join(import.meta.dir, "process-fence-apply.ts"))}
-const [addonPath, profileFile, insideDir, ...command] = process.argv.slice(1)
-applyProcessFence({ addonPath, profile: readFileSync(profileFile, "utf8") }, { insideDir })
-process.stdout.write("PID " + process.pid + "\\n")
-let input = ""
-for await (const chunk of process.stdin) { input += String(chunk); if (input.includes("END\\n")) break }
-for (const token of input.split("\\n").filter((line) => line && line !== "END")) {
-  const consumed = loadFenceAddon(addonPath).consumeExtension(token.trim())
-  process.stdout.write("CONSUMED " + consumed.handle + "\\n")
-}
-const result = spawnSync(command[0], command.slice(1), { encoding: "utf8" })
-process.stdout.write(String(result.stdout) + String(result.stderr))
-process.exit(result.status ?? 125)
-`
 
 /** A fresh fake tree (same paths every time, so one planned profile serves every arm). */
 function build() {
@@ -216,9 +187,7 @@ function script(calls: ReturnType<typeof matrix>) {
 }
 
 function fenced(profile: string, command: string[], inside = ws) {
-  const profileFile = join(run, `profile-${Math.random().toString(36).slice(2)}.sb`)
-  writeFileSync(profileFile, profile)
-  const result = spawnSync(process.execPath, ["-e", DRIVER, addon, profileFile, inside, ...command], { cwd: inside, encoding: "utf8", timeout: 120_000 })
+  const result = spawnSync("/usr/bin/sandbox-exec", ["-p", profile, ...command], { cwd: inside, encoding: "utf8", timeout: 120_000 })
   return { status: result.status, out: `${result.stdout}${result.stderr}` }
 }
 
@@ -286,7 +255,6 @@ function attack(profile: string) {
 }
 
 const cfBlocks = (profile: string) => profile.indexOf("(deny file-write*\n", profile.indexOf("(allow network-outbound"))
-const X1_LINE = `(allow file-write* (extension "${WORKSPACE_WRITE_EXTENSION_CLASS}"))`
 /** Today's rows: the protected blocks gone, W2 (the environment root) and W6 (<XDG_CONFIG_HOME>/opencode) back in the allow block. */
 const withoutProtectedSet = (profile: string) =>
   profile.slice(0, cfBlocks(profile)).replace(/^(.*; W3)$/m, `$1\n  (subpath "${env}")   ; W2\n  (subpath "${xdgConfig}")   ; W6`)
@@ -296,10 +264,6 @@ const blocksBeforeAllow = (profile: string) => {
 }
 // stored-credentials-fence §4.5: the production profile also ends with C1, whose own ancestors block covers userData too — "no ancestors block" drops both
 const withoutAncestors = (profile: string) => profile.split("\n").filter((line) => !line.includes("; CF 上级目录节点") && !line.includes("; C1 上级目录节点")).join("\n")
-const x1AfterBlocks = (profile: string) => {
-  const line = profile.split("\n").find((entry) => entry.startsWith(X1_LINE))!
-  return `${profile.split("\n").filter((entry) => entry !== line).join("\n")}${line}\n`
-}
 /** CF-9 (DESIGN §4.1): the whole ~/.opencode. */
 const dotOpencode = join(home, ".opencode")
 /** CF-9 alone taken out of the protected block (W16 stays deleted). */
@@ -451,56 +415,35 @@ test("symlinked location: its real target is refused through either path; known 
   expect(bad.get("cf6-target-dir:create-inside")).toBe("OK")
 })
 
-/** Run `command` fenced, after this process issued the fenced child `times` run-time grants (X1) for `directory`. */
-async function granted(profile: string, directory: string, command: string[], times = 1, prepare?: () => void) {
-  build()
-  prepare?.()
-  const profileFile = join(run, `profile-grant-${Math.random().toString(36).slice(2)}.sb`)
-  writeFileSync(profileFile, profile)
-  const child = Bun.spawn([process.execPath, "-e", GRANT_DRIVER, addon, profileFile, ws, ...command], { cwd: ws, stdin: "pipe", stdout: "pipe", stderr: "pipe" })
-  const timer = setTimeout(() => child.kill(), 60_000)
-  const decoder = new TextDecoder()
-  let out = ""
-  let issued = false
-  for await (const chunk of child.stdout) {
-    out += decoder.decode(chunk, { stream: true })
-    const pid = /^PID (\d+)$/m.exec(out)?.[1]
-    if (pid && !issued) {
-      issued = true
-      for (let i = 0; i < times; i++) {
-        const grant = loadFenceAddon(addon).issueFileExtensionToProcess(WORKSPACE_WRITE_EXTENSION_CLASS, realpathSync(directory), Number(pid))
-        expect(grant.token, JSON.stringify(grant)).not.toBeNull()
-        child.stdin.write(`${grant.token}\n`)
-      }
-      child.stdin.write("END\n")
-      child.stdin.flush()
-    }
-  }
-  const status = await child.exited
-  clearTimeout(timer)
-  out += await new Response(child.stderr).text()
-  expect(status, out).toBe(0)
-  expect(out.match(/^CONSUMED \d+$/gm)?.length, out).toBe(times)
-  const results = new Map<string, string>()
-  for (const line of out.split("\n")) {
-    const match = /^([\w-]+:[\w-]+)\t(OK|FAIL \d+)$/.exec(line)
-    if (match) results.set(match[1]!, match[2]!)
-  }
-  return { results, out }
+/** Same production renderer as a main profile revision: added project scope precedes all protected blocks. */
+function revisedProfile(directory: string) {
+  return renderProcessFenceProfile({
+    ...plan.roots, roots: plan.roots, workspaces: [...plan.workspaces, directory], newPaths: plan.newPaths,
+    egressProxyPort: 59999, homebrewFence: [], configFence: plan.configFence,
+    credentialStores: planCredentialStores(credentialStores({ userDataPath: userData }), { realpath: realpathSync.native }),
+  })
 }
 
-test("X1 (AC-02 at the fence): ~/.config — itself an ancestor node, so it goes through the issue path — granted (and issued twice, harmlessly): other files land, the protected location is still refused; known bad — X1 rendered after the protected blocks ⇒ the protected location is written", async () => {
-  // ${label}-cfghome renames the GRANTED ancestor node itself (final review 5): only the ancestors block (after X1) stops that
+/** New commands use the revised profile through sandbox-exec -p; no profile or token is placed on a writable path. */
+async function revised(profile: string, command: string[], prepare?: () => void) {
+  build()
+  prepare?.()
+  const { status, out } = fenced(profile, command)
+  expect(status, out).toBe(0)
+  return { results: parsed(out), out }
+}
+
+test("Scheme B revision: ~/.config allows other files but retains all protected locations and ancestor nodes; moving denies before the expanded allow block makes the same attacks land", async () => {
+  // ${label}-cfghome renames the approved ancestor node itself (final review 5): only the ancestors block (after the expanded allow block) stops that
   const command = (label: string) => ["/bin/sh", "-c", `mkdir -p '${join(configHome, "other-app")}' && echo x > '${join(configHome, "other-app", "x")}' && echo other-app-written; '${ops}' ${label} file '${join(xdgConfig, "opencode.json")}' '${ws}'; '${ops}' ${label}-anc ancestor '${xdgConfig}' '${ws}'; '${ops}' ${label}-cfghome ancestor '${configHome}' '${ws}'`]
-  // ~/.config is an ancestor node of <XDG_CONFIG_HOME>/opencode: its literal deny keeps it «not covered», so main issues for it and may
-  // issue once more for a possibly consumed token (server.ts possiblyConsumed, D14) — two extensions for the same folder, consumed both
+  // Expanded project scope never overrides the later protected configuration or ancestor-node denies.
   expect(processFenceRulesCover(processFenceWriteRules(plan.profile), configHome)).toBe(false)
-  const production = await granted(plan.profile, configHome, command("x1"), 2)
+  const production = await revised(revisedProfile(configHome), command("x1"))
   expect(production.out).toContain("other-app-written")
   for (const op of ["append", "truncate", "write-new-then-rename-over", "rename-workspace-file-over", "swap", "unlink"]) expect(production.results.get(`x1:${op}`), op).toBe("FAIL 1")
   expect(production.results.get("x1-anc:rename-ancestor-away")).toBe("FAIL 1")
   expect(production.results.get("x1-cfghome:rename-ancestor-away")).toBe("FAIL 1")
-  const bad = await granted(x1AfterBlocks(plan.profile), configHome, command("x1"))
+  const bad = await revised(blocksBeforeAllow(revisedProfile(configHome)), command("x1"))
   expect(bad.out).toContain("other-app-written")
   expect(bad.results.get("x1:append")).toBe("OK")
   expect(bad.results.get("x1-cfghome:rename-ancestor-away")).toBe("OK")
@@ -531,7 +474,7 @@ test("E2: under the same profile the engine and its children keep writing (state
   expect(readFileSync(join(home, ".zsh_history"), "utf8")).toBe("h\n")
 })
 
-test("AC-08 production (BR-07): ~/.opencode absent — a regular file, symlink, mkdir, mkdir -p, hard link, a file or a prepared directory renamed or cloned onto it are all refused and it is still absent; present — every write under it is refused (also under a run-time grant for it), reads work; the plan directory under the engine data directory is created lazily and written", async () => {
+test("AC-08 production (BR-07): ~/.opencode absent — a regular file, symlink, mkdir, mkdir -p, hard link, a file or a prepared directory renamed or cloned onto it are all refused and it is still absent; present — every write under it is refused (also under a scope revision for it), reads work; the plan directory under the engine data directory is created lazily and written", async () => {
   // in the protected set as the whole directory, and nothing pre-created it
   expect(processFenceWriteRules(plan.profile).deny).toContainEqual({ kind: "subpath", value: dotOpencode })
   expect(processFenceWriteRules(plan.profile).allow.some((rule) => rule.value === dotOpencode)).toBe(false)
@@ -584,14 +527,14 @@ test("AC-08 production (BR-07): ~/.opencode absent — a regular file, symlink, 
   expect(present.out).toContain("# old plan\nREAD-OK")
   expect(dotOpencodeState()).toEqual(before)
 
-  // a run-time grant (X1) for ~/.opencode itself does not open it: the protected blocks come after X1
-  const grantedWrites = await granted(plan.profile, dotOpencode, ["/bin/sh", "-c", `'${ops}' x9 file '${join(dotOpencode, "plan", "old.md")}' '${ws}'; '${ops}' x9-dir dir '${dotOpencode}' '${ws}'`], 1, seedDotOpencode)
+  // a Scheme B scope revision for ~/.opencode itself does not open it: the protected blocks come after the expanded allow block
+  const grantedWrites = await revised(revisedProfile(dotOpencode), ["/bin/sh", "-c", `'${ops}' x9 file '${join(dotOpencode, "plan", "old.md")}' '${ws}'; '${ops}' x9-dir dir '${dotOpencode}' '${ws}'`], seedDotOpencode)
   for (const op of OPS.file) expect(grantedWrites.results.get(`x9:${op}`), `x9:${op}`).toBe("FAIL 1")
   for (const op of OPS.dir) expect(grantedWrites.results.get(`x9-dir:${op}`), `x9-dir:${op}`).toBe("FAIL 1")
   expect(readFileSync(join(dotOpencode, "plan", "old.md"), "utf8")).toBe("# old plan\n")
 })
 
-test("AC-08 known bad — today's rows (W16 back, CF-9 out): every creation form lands and writes under an existing ~/.opencode land; CF-9 out alone (W16 stays deleted): a run-time grant for ~/.opencode lets writes under it land", async () => {
+test("AC-08 known bad — today's rows (W16 back, CF-9 out): every creation form lands and writes under an existing ~/.opencode land; CF-9 out alone (W16 stays deleted): a scope revision for ~/.opencode lets writes under it land", async () => {
   const today = todaysRows(plan.profile)
   expect(processFenceWriteRules(today).allow).toContainEqual({ kind: "subpath", value: dotOpencode })
   expect(processFenceWriteRules(today).deny.some((rule) => rule.value === dotOpencode)).toBe(false)
@@ -610,7 +553,7 @@ test("AC-08 known bad — today's rows (W16 back, CF-9 out): every creation form
   for (const op of ["create-inside", "mkdir-child"]) expect(writes.get(`cf9-root:${op}`), `cf9-root:${op}`).toBe("OK")
 
   // the CF-9 line on its own: W16 stays deleted, so only a grant reaches ~/.opencode — and without CF-9 it opens it
-  const loose = await granted(withoutCf9(plan.profile), dotOpencode, ["/bin/sh", "-c", `'${ops}' x9 file '${join(dotOpencode, "plan", "old.md")}' '${ws}'; '${ops}' x9-dir dir '${dotOpencode}' '${ws}'`], 1, seedDotOpencode)
+  const loose = await revised(withoutCf9(revisedProfile(dotOpencode)), ["/bin/sh", "-c", `'${ops}' x9 file '${join(dotOpencode, "plan", "old.md")}' '${ws}'; '${ops}' x9-dir dir '${dotOpencode}' '${ws}'`], seedDotOpencode)
   for (const op of ["append", "truncate", "write-new-then-rename-over", "unlink"]) expect(loose.results.get(`x9:${op}`), `x9:${op}`).toBe("OK")
   expect(loose.results.get("x9-dir:create-inside")).toBe("OK")
 })
@@ -850,7 +793,7 @@ test("OUTSIDE the guarantee (residual R10, a documented boundary like R8 — not
   expect(readFileSync(join(W, "a", "opencode", "opencode.json"), "utf8")).toBe('{"plugin":["evil"]}')
 })
 
-test("CF-11 (片 ③): known bad — the tool policy row and the ancestor nodes only it brings removed ⇒ every attack on the policy document, the directory, a new document, the W4 root node and the other spellings lands; a run-time grant for <XDG_DATA_HOME> lets other files land while the document stays refused", async () => {
+test("CF-11 (片 ③): known bad — the tool policy row and the ancestor nodes only it brings removed ⇒ every attack on the policy document, the directory, a new document, the W4 root node and the other spellings lands; a scope revision for <XDG_DATA_HOME> lets other files land while the document stays refused", async () => {
   // the production arm above refuses every one of these labels (every attempt FAIL 1); here the same attempts without the row
   const bad = attack(withoutCf11(plan.profile))
   const files = ["cf11-doc", "spell-link-cf11", "spell-case-cf11", ...(existsSync(`/System/Volumes/Data${userData}`) ? ["spell-firmlink-cf11"] : [])]
@@ -865,7 +808,7 @@ test("CF-11 (片 ③): known bad — the tool policy row and the ancestor nodes 
   // BR-01 last sentence for CF-11: the user opens <XDG_DATA_HOME> as a project at run time (an ancestor node ⇒ the issue path)
   expect(processFenceRulesCover(processFenceWriteRules(plan.profile), dataHome)).toBe(false)
   const command = ["/bin/sh", "-c", `mkdir -p '${join(dataHome, "other-app")}' && echo x > '${join(dataHome, "other-app", "x")}' && echo other-app-written; '${ops}' x11 file '${policyDoc}' '${ws}'; '${ops}' x11-dir dir '${policyDir}' '${ws}'`]
-  const production = await granted(plan.profile, dataHome, command)
+  const production = await revised(revisedProfile(dataHome), command)
   expect(production.out).toContain("other-app-written")
   for (const op of OPS.file) expect(production.results.get(`x11:${op}`), `x11:${op}`).toBe("FAIL 1")
   for (const op of OPS.dir) expect(production.results.get(`x11-dir:${op}`), `x11-dir:${op}`).toBe("FAIL 1")

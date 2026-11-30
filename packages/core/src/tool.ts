@@ -14,6 +14,8 @@ import { Image } from "./image.js"
 import { Permission } from "./permission.js"
 import { ProtectedFiles } from "@opencode/schema/codepuppy-protected-files"
 import { PluginHooks } from "./plugin/hooks.js"
+import { Location } from "./location.js"
+import { ExecutionScope, mintExecutionOrigin, SESSION_TOOL_NAMES, type SessionToolName } from "@opencode/util/codepuppy-execution"
 import { SessionMessage } from "./session/message.js"
 import { SessionSchema } from "./session/schema.js"
 import { State } from "./state.js"
@@ -85,6 +87,7 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/To
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
+    const location = yield* Location.Service
     const hooks = yield* PluginHooks.Service
     const image = yield* Image.Service
     const permission = yield* Permission.Service
@@ -130,6 +133,7 @@ const layer = Layer.effect(
     ) =>
       Effect.uninterruptibleMask((restore) =>
         hooks.trigger("tool", "execute.after", event).pipe(
+          Effect.provideService(ExecutionScope, undefined),
           Effect.andThen(restore(Effect.yieldNow).pipe(Effect.onInterrupt(() => settle?.(metadata()) ?? Effect.void))),
         ),
       )
@@ -143,7 +147,7 @@ const layer = Layer.effect(
         messageID: context.messageID,
         id: context.id,
         input,
-      })
+      }).pipe(Effect.provideService(ExecutionScope, undefined))
 
     const executeTool = Effect.fn("Tool.execute")(function* (
       tool: Tool.Info,
@@ -158,7 +162,12 @@ const layer = Layer.effect(
         "gen_ai.tool.call.id": context.id,
         "session.id": context.sessionID,
       })
+      // ADR-051: only the built-in interactive tool body carries execution provenance.
+      const origin = tool.options?.namespace === undefined && SESSION_TOOL_NAMES.includes(tool.name as SessionToolName)
+        ? mintExecutionOrigin({ kind: "session-tool", directory: location.directory, sessionID: context.sessionID, agent: context.agent, messageID: context.messageID, callID: context.id, tool: tool.name as SessionToolName })
+        : undefined
       const execution = yield* execute(tool, input, context).pipe(
+        Effect.provideService(ExecutionScope, origin),
         Effect.map((value) => ({ value })),
         Effect.catchTag("Tool.Error", (failure) => Effect.succeed({ failure })),
       )
@@ -346,7 +355,7 @@ const layer = Layer.effect(
                   const update = { sessionID: context.sessionID, agent: context.agent, messageID: context.messageID, id: context.id, tool: name, metadata }
                   if (required && !present) withheld = true
                   if (!withheld && present) {
-                    const exit = yield* hooks.trigger("tool", "execute.progress", update).pipe(Effect.exit)
+                    const exit = yield* hooks.trigger("tool", "execute.progress", update).pipe(Effect.provideService(ExecutionScope, undefined), Effect.exit)
                     if (Exit.isFailure(exit)) withheld = true
                   }
                   const safe = withheld ? hidden() : update.metadata
@@ -477,5 +486,5 @@ function namespaceError(name: string) {
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [PluginHooks.node, Image.node, Permission.node],
+  deps: [PluginHooks.node, Image.node, Permission.node, Location.node],
 })

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { basename, join, resolve } from "node:path"
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 
-test.skipIf(process.platform !== "darwin")("V1/V2: production native extension containment in Electron Node", async () => {
+test.skipIf(process.platform !== "darwin")("Scheme B: production profile revision containment in Electron Node", async () => {
   const base = resolve(import.meta.dir, "../../../../node_modules/.cache/project-writable")
   mkdirSync(join(base, "results"), { recursive: true })
   const run = realpathSync(mkdtempSync(join(base, "process-fence-extension-")))

@@ -9,6 +9,7 @@ import { AppProcess } from "@opencode/util/process"
 import { CrossSpawnSpawner } from "@opencode/util/cross-spawn-spawner"
 import { makeGlobalNode, makeLocationNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
+import { ExecutionScope } from "@opencode/util/codepuppy-execution"
 import { Bus } from "./bus.js"
 import { Environment } from "./environment/index.js"
 import { FileRetention } from "./file-retention.js"
@@ -284,6 +285,7 @@ const layer = () =>
         input: CreateInput,
         before?: (input: ShellCreateBefore) => Effect.Effect<void, E, R>,
       ) {
+        const executionScope = yield* ExecutionScope
         const sessionID = input.metadata?.sessionID
         const baseEnv =
           location.workspaceID !== undefined
@@ -300,8 +302,8 @@ const layer = () =>
             OPENCODE_TERMINAL: "1",
           },
         }
-        yield* hooks.trigger("shell", "create.before", invocation)
-        if (before) yield* before(invocation)
+        yield* hooks.trigger("shell", "create.before", invocation).pipe(Effect.provideService(ExecutionScope, undefined))
+        if (before) yield* before(invocation).pipe(Effect.provideService(ExecutionScope, undefined))
 
         const id = Shell.ID.ascending()
         const args = ShellSelect.args(invocation.shell, invocation.command)
@@ -331,7 +333,7 @@ const layer = () =>
           const present = yield* hooks.has("shell", "capture")
           if (!present) withheld = true
           if (present) {
-            const exit = yield* hooks.trigger("shell", "capture", event).pipe(Effect.exit)
+            const exit = yield* hooks.trigger("shell", "capture", event).pipe(Effect.provideService(ExecutionScope, undefined), Effect.exit)
             if (Exit.isFailure(exit)) withheld = true
           }
           active = false
@@ -371,6 +373,7 @@ const layer = () =>
                   }),
                 )
                 .pipe(
+                  Effect.provideService(ExecutionScope, executionScope),
                   Effect.mapError((cause) => new AppProcess.AppProcessError({ command: invocation.command, cause })),
                 )
               const command: Active = {

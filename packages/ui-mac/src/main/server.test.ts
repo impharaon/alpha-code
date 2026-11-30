@@ -1605,26 +1605,32 @@ test("external write scope resolves the real directory on disk and marks folders
   }
 })
 
-// Fix verification Minor 2: while a grant is in flight, it covers other names only. An equivalent spelling of the same new
-// path (NFD of NFC, another case) is the same entry: it is not read as already writable (which would answer `granted` before
-// the first grant settled) and it joins the in-flight grant instead of issuing a second one. The prebuilt production addon
-// issues to this (unfenced) process; the fake engine never answers, so the grant stays in flight until the engine stops.
-test.skipIf(process.platform !== "darwin")("an in-flight grant covers other names only: an equivalent spelling joins it, never reads as already written", async () => {
-  const { FENCE_ADDON_OUT } = await import("../../scripts/build-fence-addon")
+// Profile revisions become writable only after the replacement file worker's readiness acknowledgement.
+test.skipIf(process.platform !== "darwin")("an in-flight revision coalesces equivalent names and grants no scope until the worker acknowledges", async () => {
+  const { renderProcessFenceProfile, resolveEngineRoots } = await import("./process-fence-profile")
   const base = join(import.meta.dir, "../../node_modules/.cache")
   mkdirSync(base, { recursive: true })
   const home = realpathSync.native(mkdtempSync(join(base, "in-flight-grant-")))
-  const [nfc, nfd, upper, inner] = ["caf\u00e9.txt", "cafe\u0301.txt", "CAF\u00c9.TXT", "cafe\u0301.txt/inner"].map((name) => join(home, name)) as [string, string, string, string]
+  const [nfc, nfd, upper, inner] = ["café.txt", "cafe\u0301.txt", "CAFÉ.TXT", "cafe\u0301.txt/inner"].map((name) => join(home, name)) as [string, string, string, string]
+  const profile = (newPaths: readonly string[]) => renderProcessFenceProfile({ roots: resolveEngineRoots({}, homedir()), workspaces: [], newPaths, userDataPath, stateHome: userDataPath, codepuppyGlobalRoot: join(userDataPath, "global"), egressProxyPort: 4443, configFence: [], homebrewFence: [], credentialStores: [] })
+  const posted = Promise.withResolvers<import("../shared/execution-wire").FenceRevisionCommand>()
+  const child = Object.assign(new FakeChild(), { pid: process.pid })
+  const post = child.postMessage.bind(child)
+  child.postMessage = message => { if (message.type === "fence-revision") posted.resolve(message as import("../shared/execution-wire").FenceRevisionCommand); post(message) }
   creditDanglingSweepForSpawn()
-  const result = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: () => ({ ...fakePlanFence(), addonPath: FENCE_ADDON_OUT }), fork: ((file: string, args: string[], options: Record<string, unknown>) => { forkCalls.push({ file, args, options }); return Object.assign(new FakeChild(), { pid: process.pid }) }) as never })
+  const result = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: () => ({ ...fakePlanFence(), profile: profile([]), revise: granted => ({ profile: profile([...granted.keys()]) }) }), fork: (() => child) as never })
   try {
     await result.health.wait
     const first = result.listener.grantWrite(nfc, "new-path")
-    // The same name in any spelling is not covered by its own in-flight grant; another name under it is (it may already be
-    // consumed), as for any other in-flight grant.
-    expect([nfc, nfd, upper, inner].map((path) => result.listener.generationWrites(path))).toEqual([false, false, false, true])
+    expect([nfc, nfd, upper, inner].map((path) => result.listener.generationWrites(path))).toEqual([false, false, false, false])
     expect(result.listener.grantWrite(nfd, "new-path")).toBe(first)
     expect(result.listener.grantWrite(upper, "new-path")).toBe(first)
+    const revision = await posted.promise
+    expect(revision.granted).toEqual([nfc])
+    expect(result.listener.generationWrites(inner)).toBe(false)
+    child.emit("message", { type: "fence-revision-ack", revision: revision.revision })
+    expect(await first).toEqual({ outcome: "granted" })
+    expect([nfc, nfd, upper, inner].map(path => result.listener.generationWrites(path))).toEqual([true, true, true, true])
   } finally {
     await result.listener.stop()
     rmSync(home, { recursive: true, force: true })

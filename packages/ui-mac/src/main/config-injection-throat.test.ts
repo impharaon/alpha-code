@@ -553,18 +553,18 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
   test("逃生门 ②:CODEPUPPY_AUTOMATION_DISABLE 拿掉两个 automation,CODEPUPPY_READONLY_DISABLE 拿掉 readonly —— 剩下的仍零点名,解释出的正是剩下那些;codepuppy-ask 没有逃生门,两种 env 下都在(#1413)", () => {
     process.env.CODEPUPPY_AUTOMATION_DISABLE = "1"
     let r = run()
-    expect(sorted(Object.keys(r.agent))).toEqual(["codepuppy-ask", "codepuppy-readonly"])
+    expect(sorted(Object.keys(r.agent))).toEqual(["codepuppy-ask", "codepuppy-readonly", "codepuppy-unsandboxed"])
     expect(r.bad).toEqual([])
-    expect(sorted(r.explained)).toEqual(sorted([...FACTORY_COMMAND_IDS, DEFAULT_IDENTITY_ID, BEHAVIOR_FRAGMENT_ID, ...agentIdsOf(["codepuppy-readonly", "codepuppy-ask"])]))
+    expect(sorted(r.explained)).toEqual(sorted([...FACTORY_COMMAND_IDS, DEFAULT_IDENTITY_ID, BEHAVIOR_FRAGMENT_ID, ...agentIdsOf(["codepuppy-readonly", "codepuppy-ask", "codepuppy-unsandboxed"])]))
 
     delete process.env.CODEPUPPY_AUTOMATION_DISABLE
     process.env.CODEPUPPY_READONLY_DISABLE = "1"
     freshRound()
     r = run()
-    expect(sorted(Object.keys(r.agent))).toEqual(["codepuppy-ask", "codepuppy-automation", "codepuppy-automation-standard"])
+    expect(sorted(Object.keys(r.agent))).toEqual(["codepuppy-ask", "codepuppy-automation", "codepuppy-automation-standard", "codepuppy-unsandboxed"])
     expect(r.bad).toEqual([])
     expect(sorted(r.explained)).toEqual(
-      sorted([...FACTORY_COMMAND_IDS, DEFAULT_IDENTITY_ID, BEHAVIOR_FRAGMENT_ID, ...agentIdsOf(["codepuppy-automation", "codepuppy-automation-standard", "codepuppy-ask"])]),
+      sorted([...FACTORY_COMMAND_IDS, DEFAULT_IDENTITY_ID, BEHAVIOR_FRAGMENT_ID, ...agentIdsOf(["codepuppy-automation", "codepuppy-automation-standard", "codepuppy-ask", "codepuppy-unsandboxed"])]),
     )
   })
 

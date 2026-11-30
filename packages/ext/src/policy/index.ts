@@ -1,3 +1,4 @@
+import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
 import { PACKAGE_TOOL_DEPENDENCY_ID, renderWrapper } from "../context-injection"
 import { canonicalJsonDigest } from "./store"
 import { subjectBindingDigest } from "./resolver"
@@ -658,7 +659,8 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
 
 
 
-export async function evaluateDirectoryWrite(event: { action: string; effect: "allow" | "ask" | "deny"; metadata?: unknown }, readWriteScope?: HubBridge["readWriteScope"]) {
+export async function evaluateDirectoryWrite(event: { agent?: string; action: string; effect: "allow" | "ask" | "deny"; metadata?: unknown }, readWriteScope?: HubBridge["readWriteScope"]) {
+  if (event.agent === UNSANDBOXED_AGENT) return
   if (event.action !== "external_directory" || event.effect === "deny") return
   const request = directoryAccessMetadata(event.metadata)
   if (!request || request.access !== "write") return

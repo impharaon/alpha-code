@@ -21,7 +21,7 @@ import {
 } from "./codepuppy-sidecar-messages"
 
 test("prepared package-manager wire accepts only host identity and private binary input", () => {
-  const input = { shellID: "sh_1", sessionID: "ses_1", messageID: "msg_1", callID: "call_1", command: "brew --prefix", cwd: "/project", shell: "/bin/sh" }
+  const input = { fenced: true as const, shellID: "sh_1", sessionID: "ses_1", messageID: "msg_1", callID: "call_1", command: "brew --prefix", cwd: "/project", shell: "/bin/sh" }
   const request = buildPackageManagerControlRequest(1, { op: "authorize", input })
   expect(parseCodePuppySidecarInbound(request)).toEqual(request)
   for (const forged of [{ ...input, env: {} }, { ...input, approved: true }, { ...input, callID: undefined }]) expect(parseCodePuppySidecarInbound({ ...request, request: { op: "authorize", input: forged } })).toBeUndefined()

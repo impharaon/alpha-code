@@ -1,11 +1,13 @@
-export type PermMode = "allow" | "ask" | "readonly"
+export type PermMode = "allow" | "ask" | "readonly" | "unsandboxed"
 
 export const READONLY_AGENT = "codepuppy-readonly"
 export const ASK_AGENT = "codepuppy-ask"
+export const UNSANDBOXED_AGENT = "codepuppy-unsandboxed"
 export const PERM_AGENT: Record<PermMode, string | null> = {
   allow: null,
   ask: ASK_AGENT,
   readonly: READONLY_AGENT,
+  unsandboxed: UNSANDBOXED_AGENT,
 }
 
 /**

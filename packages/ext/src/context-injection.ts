@@ -270,7 +270,7 @@ function identityFragments(): TextFragment[] {
 // alpha agent 的 prompt / description 从 ui-mac 的零依赖内容模块取。id 形状与 ext 自己的 agent 片段
 // 同形(`agent.<name>.prompt|description`);名字集合 = `CODEPUPPY_AGENT_TEXT` 的键集,与生产写出的
 // `cfg.agent` 键集的双向相等由 ui-mac 咽喉(跑真 injectCodePuppyConfig)钉住,这里不自算。
-// `#1413`:agent 可以**没有 prompt**(`codepuppy-ask`:给了 prompt 就会在 request.ts:64 顶掉整份底座,
+// `#1413`:agent 可以**没有 prompt**(`codepuppy-ask` / `codepuppy-unsandboxed`:给了 prompt 就会在 request.ts:64 顶掉整份底座,
 // 而它的语义是「默认档 + 多问一句」)。没有的就不登记那一格 —— 登记一个不存在的 id 会让咽喉去等一段
 // 永远不会被写出的字。`uiMacAgentFragmentIds` 是这个「有什么登记什么」的唯一算法,库存与咽喉都消费它。
 export const UI_MAC_AGENT_NAMES = Object.freeze(Object.keys(CODEPUPPY_AGENT_TEXT)) as readonly (keyof typeof CODEPUPPY_AGENT_TEXT)[]

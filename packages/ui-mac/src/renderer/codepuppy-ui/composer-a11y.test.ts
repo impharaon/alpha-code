@@ -88,9 +88,8 @@ describe("composer accessibility behavior", () => {
     expect(trigger.getAttribute("aria-expanded")).toBe("true")
     expect(document.activeElement).toBe(firstItem)
     expect(document.querySelector(".a-pop-fixed[role='menu']")).not.toBeNull()
-    // 三档:全部批准 / 请求审批 / 只读(`#1413`)。REQ-126 AC7(#658)退休过一个只在界面上存在的
-    // 「全自动」档;这次的三档各自发出不同的请求,那条判据在 shell-commands.test.ts,这里只看可达性。
-    expect(document.querySelectorAll(".a-pop-item[role='menuitemradio']")).toHaveLength(3)
+    // S9: four reachable permission tiers; submission/confirmation coverage lives in shell-commands.test.ts.
+    expect(document.querySelectorAll(".a-pop-item[role='menuitemradio']")).toHaveLength(4)
     expect(document.querySelector(".a-pop-item.is-on[aria-checked='true']")).not.toBeNull()
 
     const escape = keydown(firstItem, "Escape")
@@ -127,60 +126,50 @@ describe("composer accessibility behavior", () => {
     trigger.click()
     await flush()
     const items = [...document.querySelectorAll<HTMLButtonElement>(".a-pop-item")]
-    expect(items).toHaveLength(3)
+    expect(items).toHaveLength(4)
     expect(document.activeElement).toBe(items[0])
 
     expect(keydown(items[0]!, "ArrowDown").defaultPrevented).toBe(true)
     expect(document.activeElement).toBe(items[1])
     keydown(items[1]!, "ArrowDown")
     keydown(items[2]!, "ArrowDown")
+    keydown(items[3]!, "ArrowDown")
     expect(document.activeElement).toBe(items[0]) // 环形
     keydown(items[0]!, "ArrowUp")
-    expect(document.activeElement).toBe(items[2])
-    keydown(items[2]!, "Home")
+    expect(document.activeElement).toBe(items[3])
+    keydown(items[3]!, "Home")
     expect(document.activeElement).toBe(items[0])
     keydown(items[0]!, "End")
-    expect(document.activeElement).toBe(items[2])
+    expect(document.activeElement).toBe(items[3])
 
     // 回车 = 原生 button 激活:选中「只读」并关闭菜单。
-    items[2]!.click()
+    items[0]!.click()
     await flush()
     expect(document.querySelector(".a-pop-fixed")).toBeNull()
     expect(trigger.getAttribute("data-mode")).toBe("readonly")
   })
 
-  // REQ-236 `#1575` AC5:每档显示批准稿(docs/design/2026-10-30-req236-permission-cards/frame.html `#tier-menu`)的边界说明,
-  // 底部一句三档共同、任何档都越不过。文案逐字取自批准稿;英文词典必须有同一组键。
-  test("#1638 AC4 / #1575 AC5 tier menu shows direct execution with folder and .env exceptions and shared boundaries", async () => {
+  test("S9 approved four-tier menu exposes its heading, labels and per-tier boundaries", async () => {
     const approved = {
-      allow: "所有工具直接执行，项目外文件夹和 .env 除外。",
-      ask: "改文件、运行命令、交给其它助手前询问。外部与云端工具按设置执行。",
-      readonly: "不能改文件、运行命令、交给其它助手。项目外文件夹不可访问；外部与云端工具每次询问。",
+      readonly: "只看文件，不改文件、不运行命令。",
+      ask: "改文件、运行命令前先问你。",
+      allow: "项目内自动执行，项目外操作仍需批准。",
+      unsandboxed: "命令和文件修改直接执行、可能联网，不再询问。",
     }
-    const boundary = "任何档都越不过：已停用的工具、未获准的网址、项目外写入。"
-    expect(zh["codepuppy.composer.permAllowHint"]).toBe(approved.allow)
-    expect(en["codepuppy.composer.permAllowHint"]).toBe("All tools run directly, except folders outside the project and .env files.")
-    expect(zh["codepuppy.composer.permAskHint"]).toBe(approved.ask)
-    expect(zh["codepuppy.composer.permReadonlyHint"]).toBe(approved.readonly)
-    expect(zh["codepuppy.composer.permBoundary"]).toBe(boundary)
-    for (const key of ["codepuppy.composer.permAllowHint", "codepuppy.composer.permAskHint", "codepuppy.composer.permReadonlyHint", "codepuppy.composer.permBoundary"] as const)
-      expect(typeof en[key]).toBe("string")
-
     mount(() => runtime.PermChipHarness())
     document.querySelector<HTMLButtonElement>(".a-chip-perm")!.click()
     await flush()
-
     const menu = document.querySelector<HTMLElement>(".a-pop-fixed[role='menu']")!
-    const desc = (mode: string) => menu.querySelector(`.a-pop-item[data-perm='${mode}'] .a-pop-desc`)?.textContent
-    expect(desc("allow")).toBe(approved.allow)
-    expect(desc("ask")).toBe(approved.ask)
-    expect(desc("readonly")).toBe(approved.readonly)
-    const note = menu.querySelector<HTMLElement>("[data-perm-boundary]")!
-    expect(note.textContent).toBe(boundary)
-    // 底部一句在三档之后、隔一条分隔线,不是第四个可选项。
-    expect(note.previousElementSibling?.getAttribute("role")).toBe("separator")
-    expect(menu.lastElementChild).toBe(note)
-    expect(menu.querySelectorAll("[role='menuitemradio']")).toHaveLength(3)
+    expect(menu.querySelector(".a-pop-label")!.textContent).toBe("会话权限")
+    const items = [...menu.querySelectorAll<HTMLElement>("[role='menuitemradio']")]
+    expect(items).toHaveLength(4)
+    for (const [index, label] of ["只读", "请求审批", "自动（项目内沙盒）", "全部批准 · 无沙盒"].entries())
+      expect(items[index]!.textContent).toContain(label)
+    for (const [mode, copy] of Object.entries(approved))
+      expect(menu.querySelector(`[data-perm='${mode}'] .a-pop-desc`)!.textContent).toBe(copy)
+    expect(zh["codepuppy.composer.permUnsandboxedHint"]).toBe(approved.unsandboxed)
+    expect(en["codepuppy.composer.permissions"]).toBe("Session permissions")
+    expect(en["codepuppy.composer.permUnsandboxedHint"]).toBe("Commands and file changes run directly and may access the network, without asking.")
   })
 
   test("#1476 Escape closes the menu and restores trigger focus even when focus is outside it", async () => {

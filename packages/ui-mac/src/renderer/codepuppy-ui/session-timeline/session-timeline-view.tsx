@@ -8,7 +8,7 @@
 import { createEffect, createSignal, For, on, onCleanup, onMount, Show } from "solid-js"
 import { AUTOMATION_DEFAULTS } from "../../../shared/automation-types"
 import { currentLocale, t } from "../../i18n"
-import { ASK_AGENT, READONLY_AGENT } from "../composer-state"
+import { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT } from "../composer-state"
 import { userStoppedTurn } from "../session-workspace/user-stopped-turns"
 import { CopyButton } from "../CopyButton"
 import { Tooltip } from "../Tooltip"
@@ -517,6 +517,7 @@ function displayName(read: () => string, fallback: string) {
 // 档名复用输入框的同一组文案。Map 而不是对象字面量:agent 名是任意字符串(「constructor」不能命中原型)。
 const FIRST_PARTY_MODES = new Map<string, { label: Parameters<typeof t>[0]; tier: string }>([
   ["build", { label: "codepuppy.composer.permAllow", tier: "allow" }],
+  [UNSANDBOXED_AGENT, { label: "codepuppy.composer.permUnsandboxed", tier: "unsandboxed" }],
   [ASK_AGENT, { label: "codepuppy.composer.permAsk", tier: "ask" }],
   [READONLY_AGENT, { label: "codepuppy.composer.permReadonly", tier: "readonly" }],
   ["plan", { label: "codepuppy.composer.plan", tier: "plan" }],

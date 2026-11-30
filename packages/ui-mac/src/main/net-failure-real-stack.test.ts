@@ -38,6 +38,10 @@ import { createRequire } from "node:module"
 import * as net from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { planConfigFence, planCredentialStores } from "./process-fence-plan"
+import { packageManagerScannerCode } from "../../scripts/package-manager-build"
+import { realpathSync } from "node:fs"
 import { __resetEgressGrantsForTests } from "./network-egress-grants"
 import { startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } from "./network-egress-proxy"
 import { sidecarEgressProxyEnv } from "./sidecar-env"
@@ -115,7 +119,10 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
     const engineChunks = readdirSync(chunks).filter((name) => /^engine-.*\.js$/.test(name))
     if (engineChunks.length !== 1) throw new Error(`main build produced ${engineChunks.length} engine chunk(s) in ${chunks}(本次测量作废)`)
     const engineBundle = join(chunks, engineChunks[0]!)
-    const driver = await Bun.build({ target: "node", entrypoints: [join(FIXTURES, "engine-driver.ts")], outdir: driverDir, format: "esm", external: ["jsonc-parser"] })
+    const driver = await Bun.build({ target: "node", entrypoints: [join(FIXTURES, "engine-driver.ts")], outdir: driverDir, format: "esm", external: ["jsonc-parser"], plugins: [{ name: "production-shell-scanner", setup(build) {
+      build.onResolve({ filter: /^virtual:codepuppy-shell-scan$/ }, () => ({ path: "scanner", namespace: "scanner" }))
+      build.onLoad({ filter: /.*/, namespace: "scanner" }, () => ({ contents: packageManagerScannerCode(), loader: "ts" }))
+    } }] })
     if (!driver.success) throw new Error(`driver bundle failed(本次测量作废):\n${driver.logs.map(String).join("\n")}`)
 
     // 上游靶:拒连 = 先听再关的端口;只收不回 = 接受连接、一个字节都不写(隧道开了、握手没回应)。
@@ -203,6 +210,16 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
     const input: DriverInput = {
       engine: engineBundle,
       password: PASSWORD,
+      fence: {
+        workerFile: join(driverDir, "out", "main", "execution-file-worker.js"),
+        profile: renderProcessFenceProfile({
+          workspaces: [workspace], codepuppyGlobalRoot: globalDir, userDataPath: userData,
+          stateHome: env.XDG_STATE_HOME!, roots: resolveEngineRoots(env, home), egressProxyPort: proxy.port,
+          homebrewFence: [],
+          configFence: planConfigFence({ userDataPath: userData, appStateRoot: join(scratch, "codepuppy-state"), codepuppyGlobalRoot: globalDir, engineConfigDirectory: join(scratch, "engine-config"), roots: resolveEngineRoots(env, home) }, { realpath: realpathSync.native, mkdirp: path => void mkdirSync(path, { recursive: true }) }).configFence,
+          credentialStores: planCredentialStores(credentialStores({ userDataPath: userData }), { realpath: realpathSync.native }),
+        }),
+      },
       bootstrap: buildCodePuppyBootstrap({standaloneConfigDirectory: join(scratch, "engine-config"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { CODEPUPPY_BASE_URL: `http://127.0.0.1:${llmPort}/v1` }, home: scratch, userDataPath: userData }), database: join(scratch, "engine.db"), config: join(scratch, "engine-config") },
         userDataPath: userData,
         globalRoot: globalDir,

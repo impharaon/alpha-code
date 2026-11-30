@@ -34,6 +34,7 @@ import { LayerNode } from ${JSON.stringify(resolve(import.meta.dirname, "../../u
 import { CrossSpawnSpawner } from ${JSON.stringify(resolve(import.meta.dirname, "package-manager-spawner.ts"))}
 import { Shell } from "@opencode/schema/shell"
 import { AppProcess } from "@opencode/util/process"
+import { ExecutionScope, executionHost } from "@opencode/util/codepuppy-execution"
 import { produce } from ${JSON.stringify(Bun.resolveSync("immer", resolve(import.meta.dirname, "../../core")))}
 import path from "node:path"
 import { createWriteStream, readFileSync } from "node:fs"

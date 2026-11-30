@@ -3076,6 +3076,44 @@
           "name": "hosted discovery excludes legacy aliases and descendants; a normal host still discovers them"
         }
       ]
+    },
+    {
+      "id": "execution-fence-scope",
+      "decision": "SPEC-safety-4tier-scheme-b v1 / ADR-051: only whitelisted interactive built-ins in a main-authorized root session may bypass the subprocess and file-worker sandbox; steps and subagents retain their driving tier, automation is denied, and runtime profile revisions apply to new processes after file-worker readiness.",
+      "adr": [
+        "ADR-051"
+      ],
+      "lane": "Wave 2 S9",
+      "takeovers": [
+        "packages/core/src/environment/environment.ts",
+        "packages/core/src/tool.ts",
+        "packages/core/src/shell.ts",
+        "packages/plugin/src/promise/adapter.ts",
+        "packages/core/test/tool-registry.test.ts",
+        "packages/core/test/mcp.test.ts"
+      ],
+      "mechanism": {
+        "file": "packages/ui-mac/src/main/execution-host.ts",
+        "ladder": "L3 Environment dispatch + existing Tool/Shell/Promise seams carry authenticated call scope; L1 FSUtil replacement, process spawn floor, sandboxed file worker and main networkEgressActivity authorization own enforcement. Paired Tool/MCP unit fixtures bind the new Location dependency; they add no runtime interception."
+      },
+      "tests": [
+        {
+          "file": "packages/core/test/codepuppy-execution.test.ts",
+          "name": "Promise wrappers preserve authenticated interactive provenance and reject missing or forged handles"
+        },
+        {
+          "file": "packages/ext/src/policy/execution.test.ts",
+          "name": "the real runner freezes all calls in a provider step and uses the selected tier on its next step without restarting"
+        },
+        {
+          "file": "packages/ui-mac/src/main/execution-spawn-floor.test.ts",
+          "name": "the execution host authenticates unfencing, restores only interactive proxies, and revises new processes without killing existing ones"
+        },
+        {
+          "file": "packages/ui-mac/src/main/execution-file-client.test.ts",
+          "name": "file workers enforce kernel reads and writes, preserve metadata and errno, and drain the previous revision"
+        }
+      ]
     }
   ]
 }

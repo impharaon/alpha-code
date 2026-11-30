@@ -13,7 +13,7 @@ export { claimOverlay, overlayOwner, releaseOverlay }
 export { dismissToast, pushToast, TOAST_DEFAULT_MS, TOOLTIP_DELAY_MS, COPIED_FEEDBACK_MS }
 
 export function PermChipHarness() {
-  return <PermChip />
+  return <PermChip platform="macos" />
 }
 
 /** 两个芯片并排:验证「同时只开一个」。 */

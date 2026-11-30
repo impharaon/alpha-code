@@ -2,7 +2,7 @@ import { Effect, ManagedRuntime, Redacted, Stream } from "effect"
 import { ChildProcess } from "effect/process"
 import { statSync } from "node:fs"
 import { AppProcess } from "../../util/src/process"
-import { LayerNode } from "../../util/src/effect/layer-node"
+import { ExtensionExecutionOrigin, extensionProcessLayer } from "./execution"
 import { ShellSelect } from "../../core/src/shell/select"
 import { bindPackageShellCommand, type RuntimeLocation } from "@opencode/plugin/codepuppy-package-runtime"
 import { pluginProcessConfig } from "../../ui-mac/src/shared/plugin-mcp-config"
@@ -24,7 +24,7 @@ function sessionEnvironmentShell() {
 
 /** Source/value binding stays in core; AppProcess owns the only spawn, stdin and cancellation path. */
 export function createPackageProcesses(location: RuntimeLocation) {
-  const runtime = ManagedRuntime.make(LayerNode.compile(AppProcess.node))
+  const runtime = ManagedRuntime.make(extensionProcessLayer())
   const environment = async (input: Pick<PackageProcessInput, "source" | "environment" | "environmentFile" | "signal">, timeout?: number): Promise<Record<string, string | undefined>> => {
     const windows = process.platform === "win32"
     const environmentFile = windows ? input.environmentFile?.replaceAll("\\", "/") : input.environmentFile
@@ -51,7 +51,7 @@ export function createPackageProcesses(location: RuntimeLocation) {
       return yield* processes.run(ChildProcess.make(shell, ["-c", script, "package-session-environment", environmentFile], {
         cwd: input.source.projectDir, extendEnv: true, env: { ...neutral, ...input.environment },
       }), { signal: input.signal, timeout })
-    }))
+    }).pipe(Effect.provideService(ExtensionExecutionOrigin, { kind: "extension", packageId: input.source.settings.packageId, role: "session-environment" })))
     if (result.exitCode !== 0) throw Error("runtime-failed: session environment shell exited " + result.exitCode)
     const split = result.stdout.toString("utf8").split("\0\0")
     if (split.length !== 2) throw Error("runtime-failed: session environment export failed")
@@ -106,7 +106,7 @@ export function createPackageProcesses(location: RuntimeLocation) {
               signal: input.signal,
               timeout: Math.max(0, deadline - performance.now()),
             })
-          }),
+          }).pipe(Effect.provideService(ExtensionExecutionOrigin, { kind: "extension", packageId: input.source.settings.packageId, role: "hook" })),
         )
         .catch((error) => {
           throw new Error(prepared.redact(error instanceof Error ? error.message : String(error)))
@@ -133,7 +133,7 @@ export function createPackageProcesses(location: RuntimeLocation) {
                     : Effect.promise(() => Promise.resolve(onLine(prepared.redact(line)))),
                 ),
               )
-          }),
+          }).pipe(Effect.provideService(ExtensionExecutionOrigin, { kind: "extension", packageId: input.source.settings.packageId, role: "monitor" })),
         )
       } catch (error) {
         if (!input.signal.aborted)

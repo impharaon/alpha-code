@@ -44,7 +44,9 @@ test("prepared Shell delegation uses the same host request ledger and binds clea
   const wire = fakePort(), bridge = createHubBridge(wire.port, { log: () => {} })
   let handler: (input: PreparedShellExecution) => Promise<PreparedShellDelegate | undefined>
   await delegatePackageManagerShell({ delegatePreparedShell: async (callback) => { handler = callback } }, bridge)
-  const input = { shellID: "sh_1", sessionID: "ses_1", messageID: "msg_1", callID: "call_1", command: "brew --prefix", cwd: "/project", shell: "/bin/sh" }
+  const input = { fenced: true as const, shellID: "sh_1", sessionID: "ses_1", messageID: "msg_1", callID: "call_1", command: "brew --prefix", cwd: "/project", shell: "/bin/sh" }
+  expect(await handler!({ ...input, fenced: false } as never)).toBeUndefined()
+  expect(wire.sent).toHaveLength(0)
   const pending = handler!(input)
   expect(parseCodePuppySidecarInbound(wire.sent[0])).toMatchObject({ request: { op: "authorize", input } })
   const lease = { executionID: "execution", nodes: [{ nodeID: "node" }], helperService: "service", executionSource: "source", shellPrivateInput: { fd: 3, data: new Uint8Array([10]) } }
@@ -68,7 +70,7 @@ test("a failed authorization keeps the original spawn; failed cancel/finish neve
   const wire = fakePort(), bridge = createHubBridge(wire.port, { log: () => {} })
   let handler: (input: PreparedShellExecution) => Promise<PreparedShellDelegate | undefined>
   await delegatePackageManagerShell({ delegatePreparedShell: async (callback) => { handler = callback } }, bridge)
-  const input = { shellID: "sh_1", sessionID: "ses_1", messageID: "msg_1", callID: "call_1", command: "brew --prefix", cwd: "/project", shell: "/bin/sh" }
+  const input = { fenced: true as const, shellID: "sh_1", sessionID: "ses_1", messageID: "msg_1", callID: "call_1", command: "brew --prefix", cwd: "/project", shell: "/bin/sh" }
   const refused = handler!(input)
   wire.deliver(buildPackageManagerControlReply(1, { ok: false, error: "unavailable" }))
   expect(await refused).toBeUndefined()

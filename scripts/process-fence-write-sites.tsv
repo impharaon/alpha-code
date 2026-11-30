@@ -10,9 +10,9 @@ packages/ext/src/codepuppy-tools.ts	writeFileSync	join(root, "codepuppy.jsonc.tm
 # `#1662` ext 的工具策略存储(policy/store.ts,随 #1666 搬进 ext):<XDG_DATA_HOME>/opencode/codepuppy-tool-policy/<digest>.json(policy/index.ts 的 dataRoot + resolver.ts 的 defaultPolicyBaseDir)。
 # SPEC-engine-config-fence 片 ③(DESIGN §4.5、§4.7):这个目录是受保护配置 CF-11,写者只由 main 调用 —— sidecar 里的 ext 经 hub 桥发 codepuppy.tool-policy.write.request,
 # main 在 server.ts 的接收链上调 store.ts 的 receiveToolPolicyWrite;闭包里只有 resolver.ts 的缺省写者(CLI 与单测)拿到这两个写者(process-fence-write-sites.test.ts 的结构判据)。
-# #1761 §4.4：job 是宿主验证后的所属 Location/.document-output；沿启动工作区 W1 或用户打开项目 X1，不新增可写根。
-packages/ext/src/document-render.ts	mkdir	job	W1+X1
-packages/ext/src/document-render.ts	writeFile	join(job, "render.json")	W1+X1
+# #1761 §4.4：job 是宿主验证后的所属 Location/.document-output；沿启动工作区 W1 （含运行期修订纳入的项目，ADR-051），不新增可写根。
+packages/ext/src/document-render.ts	mkdir	job	W1
+packages/ext/src/document-render.ts	writeFile	join(job, "render.json")	W1
 # #1776 hooks runtime(plugin-package-hooks.ts):每个 Location 一个私有会话目录 mkdtempSync(join(tmpdir(), "codepuppy-plugin-session-")),
 # 其中放 Claude 形状的会话 transcript(.jsonl)与 CLAUDE_ENV_FILE(.sh),Location 释放时整目录删除。tmpdir() 是 $TMPDIR(macOS 在
 # /private/var/folders 下,W12);未设置时为 /tmp(W11)。不新增可写根。
@@ -25,9 +25,9 @@ packages/ext/src/plugin-package-hooks.ts	writeFileSync	transcript	W11+W12
 # #1776 slice 7 的受控 LSP 夹具服务(plugin-package-language.server.ts):只由 plugin-package-language / plugin-host 测试经包语言服务起;
 # 设了 LSP_FIXTURE_RECORD 才写,路径是测试的 mkdtempSync(join(tmpdir(), …)) 临时目录 —— $TMPDIR(W12)或 /tmp(W11)。不新增可写根。
 packages/ext/src/plugin-package-language.server.ts	appendFileSync	recordFile	W11+W12
-# #1776 agent memory(plugin-package-invocation.ts 的 memory):project 档在 <项目>/.codepuppy/agent-memory(启动工作区 W1 或用户打开的项目 X1);
+# #1776 agent memory(plugin-package-invocation.ts 的 memory):project 档在 <项目>/.codepuppy/agent-memory(启动工作区 W1 （含运行期修订纳入的项目，ADR-051）);
 # user / local 档在 pluginDataDirectory(<XDG_DATA_HOME>, …) = <XDG_DATA_HOME>/opencode/plugin-data/…(W4)。不新增可写根。
-packages/ext/src/plugin-package-invocation.ts	mkdirSync	root	W1+X1+W4
+packages/ext/src/plugin-package-invocation.ts	mkdirSync	root	W1+W4
 packages/ext/src/policy/store.ts	mkdirSync	path.dirname(file)	main-only
 packages/ext/src/policy/store.ts	renameSync	file	main-only
 packages/ext/src/policy/store.ts	renameSync	tmp	main-only
@@ -93,10 +93,10 @@ packages/ui-mac/src/main/process-fence-apply.ts	rmSync	p	W3
 packages/ui-mac/src/main/process-fence-apply.ts	writeFileSync	p	W3
 packages/ui-mac/src/main/remote-catalog.ts	mkdirSync	userDataPath	W3
 packages/ui-mac/src/main/remote-catalog.ts	writeFileSync	cachePath(userDataPath)	W3
-# `#1322` workspace-write-probe.ts:工作区写探针(sidecar 进程里执行)。登记 W1+X1 = 启动工作区或用户本次运行亲手打开的项目;
+# `#1322` workspace-write-probe.ts:工作区写探针(sidecar 进程里执行)。macOS 由文件工作进程按当前 profile 探测（W1 含已确认的修订范围）；原函数仅在非 macOS 直接探测;
 # 「落不进(EPERM)」正是它要回报的事实,不是登记簿要掩盖的事实 —— 与 process-fence-apply.ts 的自证探针同一口径。
-packages/ui-mac/src/main/workspace-write-probe.ts	rmSync	p	W1+X1
-packages/ui-mac/src/main/workspace-write-probe.ts	writeFileSync	p	W1+X1
+packages/ui-mac/src/main/workspace-write-probe.ts	rmSync	p	W1
+packages/ui-mac/src/main/workspace-write-probe.ts	writeFileSync	p	W1
 packages/ui-mac/src/main/engine-explicit-config.ts	rmSync	legacyExplicit	main-only
 packages/ui-mac/src/main/engine-global-config.ts	renameSync	previous	main-only
 packages/ui-mac/src/main/engine-global-config.ts	rmSync	staging	main-only

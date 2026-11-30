@@ -343,7 +343,6 @@ describe("renderProcessFenceProfile —— 勘破 §8.2 的行(W10/W19 已删,D1
       `(literal "/dev/tty") (regex #"^/dev/fd/")`,
       `(literal "/dev/ptmx") (regex #"^/dev/ttys")`,
       ")",
-      '(allow file-write* (extension "app.codepuppy.workspace-write"))',
       '(deny file-issue-extension generic-issue-extension mach-issue-extension iokit-issue-extension ipc-posix-issue-extension (extension-class "app.codepuppy.workspace-write"))',
       ...NETWORK_LINES(4443),
       ...CF_LINES,
@@ -351,12 +350,12 @@ describe("renderProcessFenceProfile —— 勘破 §8.2 的行(W10/W19 已删,D1
     ])
   })
 
-  test("SPEC-engine-config-fence BR-01:受保护集两块在 N4 之后(也就在 X1 之后),之后再没有任何文件写的放行;空清单两块都不渲染;路径里的引号 / 相对路径拒绝渲染", () => {
+  test("SPEC-engine-config-fence BR-01:受保护集两块在 N4 之后，X1 已撤销,之后再没有任何文件写的放行;空清单两块都不渲染;路径里的引号 / 相对路径拒绝渲染", () => {
     const lines = tokens(renderProcessFenceProfile(base))
     const x1 = lines.findIndex((l) => l.includes('(extension "app.codepuppy.workspace-write")'))
     const n4 = lines.findIndex((l) => l.startsWith("(allow network-outbound"))
     const cf = lines.indexOf("(deny file-write*", n4)
-    expect(x1).toBeGreaterThan(-1)
+    expect(x1).toBe(-1)
     expect(cf).toBe(n4 + 1)
     expect(lines.slice(cf)).toEqual([...CF_LINES, ...C1_LINES]) // C1 是全文最后的文件规则(stored-credentials-fence §4.5)
     expect(lines.slice(cf).some((l) => l.startsWith("(allow"))).toBe(false)
@@ -479,11 +478,11 @@ describe("renderProcessFenceProfile —— 勘破 §8.2 的行(W10/W19 已删,D1
       renderProcessFenceProfile({ ...base, userWritableLocations: [{ kind: "literal", value: `${HOME}/.gitconfig` }], packageManagerCaches: [{ kind: "literal", value: `${HOME}/.cargo/.package-cache` }] })
         .split("\n")
         // X2 is a deny rule, not a writable root.
-        .map((l) => /;\s*(W\d+|X1)\b/.exec(l)?.[1])
+        .map((l) => /;\s*(W\d+)\b/.exec(l)?.[1])
         .filter((x): x is string => !!x),
     )
     expect([...ids].sort()).toEqual(Object.keys(WRITABLE_ROOT_IDS).sort())
-    expect(Object.keys(WRITABLE_ROOT_IDS).sort()).toEqual(["W1", "W11", "W12", "W13", "W14", "W15", "W20", "W21", "W3", "W4", "W5", "W8", "X1"])
+    expect(Object.keys(WRITABLE_ROOT_IDS).sort()).toEqual(["W1", "W11", "W12", "W13", "W14", "W15", "W20", "W21", "W3", "W4", "W5", "W8"])
   })
 
   test("XDG 根跟着 env 走:用户导出 XDG_DATA_HOME 时 W4 指向它,不再是 ~/.local/share", () => {

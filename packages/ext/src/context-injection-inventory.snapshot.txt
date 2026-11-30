@@ -7,6 +7,7 @@ agent.codepuppy-automation.description                    text      agent-descri
 agent.codepuppy-automation.prompt                         text      system                   391    8192    5%
 agent.codepuppy-readonly.description                      text      agent-description        108    1024   11%
 agent.codepuppy-readonly.prompt                           text      system                   296    8192    4%
+agent.codepuppy-unsandboxed.description                   text      agent-description        138    1024   13%
 agent.docs.description                                    text      agent-description        131    1024   13%
 agent.docs.prompt                                         text      system                  3344    8192   41%
 agent.explore.prompt                                      text      system                  1137    8192   14%
@@ -115,7 +116,7 @@ rebrand.identity-kimi                                     rebrand   system      
 rebrand.identity-meta                                     rebrand   system                    84     512   16%
 rebrand.identity-trinity                                  rebrand   system                    97     512   19%
 rebrand.tool-use-meta                                     rebrand   system                    33     512    6%
-fragments: 115; injected bytes: 32473; declared limits total: 178688
+fragments: 116; injected bytes: 32611; declared limits total: 179712
 references (paths / verbs / definitions supplied by others — carry no Code Puppy text, not counted):
   ref.mcp                /mcp               云 MCP server 定义(type / url / oauth / headers.Authorization = {file:} 引用):ext 经 mcp.transform 装(cloud-websearch-kill.ts),项目 MCP 经同一 transform 补缺;ui-mac 主进程直写配置(codepuppy-config-injection.ts / cloud-sidecar-config.ts / mcp-default-deny.ts / ext-disabled-injection.ts);工具表是远端 server 的字
   ref.schema             /$schema           ui-mac 无继承 config 时种下的 JSON Schema URL(codepuppy-config-injection.ts:91)
@@ -125,4 +126,4 @@ references (paths / verbs / definitions supplied by others — carry no Code Pup
   ref.provider           /provider          模型菜单:npm / 展示名 / baseURL / {file:} 密钥引用 / 档位 options(codepuppy-models.ts;模型与展示数据在已应用目录,BYOK 的 baseURL 在 byok-adapters.ts);展示名只进 picker,不进模型上下文
 context-bearing plugin hooks and transforms (OpenCode 2, from packages/plugin/src/promise): tool.execute.before, tool.execute.progress, tool.execute.after, session.prompt, session.context, session.compaction, session.generate, session.title, session.http.request, session.experimental.ws.send, session.experimental.idle, shell.capture, aisdk.language, agent.transform, command.transform, mcp.transform, skill.transform, tool.transform, reference.transform, websearch.transform, artifact.transform
 instruction files (ui-mac main writes them into cfg.instructions; engine session/instruction.ts reads them into the system segment; identity has one row per reachable capability shape): instruction.codepuppy-behavior, instruction.codepuppy-identity, instruction.codepuppy-identity+cloudDispatch, instruction.codepuppy-identity+websearch, instruction.codepuppy-identity+websearch+cloudDispatch
-ui-mac agents (main writes cfg.agent.<name>.{prompt,description}; prompt replaces the base system prompt at llm/request.ts:64 — an agent without a prompt keeps the base prompt; description enters the subagent list): agent.codepuppy-automation.prompt, agent.codepuppy-automation.description, agent.codepuppy-readonly.prompt, agent.codepuppy-readonly.description, agent.codepuppy-automation-standard.prompt, agent.codepuppy-automation-standard.description, agent.codepuppy-ask.description
+ui-mac agents (main writes cfg.agent.<name>.{prompt,description}; prompt replaces the base system prompt at llm/request.ts:64 — an agent without a prompt keeps the base prompt; description enters the subagent list): agent.codepuppy-automation.prompt, agent.codepuppy-automation.description, agent.codepuppy-readonly.prompt, agent.codepuppy-readonly.description, agent.codepuppy-automation-standard.prompt, agent.codepuppy-automation-standard.description, agent.codepuppy-unsandboxed.description, agent.codepuppy-ask.description

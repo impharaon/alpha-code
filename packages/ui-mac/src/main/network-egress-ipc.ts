@@ -13,7 +13,7 @@ export function registerNetworkEgressIpcHandlers(deps: {
   deps.ipc.handle("network-egress-set-tier", (event, input: unknown) => {
     if (!trusted(event) || !hasEgressKeys(input, ["session", "tier"])) return invalid
     const session = parseSessionRef(input.session)
-    if (!session || (input.tier !== "allow" && input.tier !== "ask" && input.tier !== "readonly")) return invalid
+    if (!session || (input.tier !== "allow" && input.tier !== "ask" && input.tier !== "readonly" && input.tier !== "unsandboxed")) return invalid
     return deps.service?.api.setTier({ session, tier: input.tier }) ?? unavailable
   })
   deps.ipc.handle("network-egress-list-approvals", (event, input: unknown) => {

@@ -370,7 +370,7 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
     await result.health.wait
     expect(forks).toBe(1)
     const start = child.wire.find((m) => (m as { type?: string }).type === "start") as { fence?: unknown }
-    expect(start.fence).toEqual(plan)
+    expect(start.fence).toEqual({ ...plan, originalProxyEnvironment: expect.any(Object) })
     // `#1322`:计划进了 start 命令 + sidecar 发了 ready ⇒ 这一代对外自报「围栏装上了」(renderer 沙箱告知的唯一信号源)。
     expect(result.fence).toBe("applied")
     await result.listener.stop()

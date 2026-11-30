@@ -1,5 +1,6 @@
 /** Desktop prepared-shell delegation. The host owns authorization and the execution plan. */
 export type PreparedShellExecution = {
+  readonly fenced: true
   shellID: string
   sessionID: string
   messageID: string

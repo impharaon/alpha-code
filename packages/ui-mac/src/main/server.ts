@@ -1,4 +1,5 @@
 import type { EngineStoragePaths } from "@opencode/util/codepuppy-bootstrap"
+import { createFenceRevisionRequester } from "./execution-fence-revision"
 import { requestSidecarStop } from "./sidecar-stop"
 import { createPluginSessionRequester, watchPluginSessionNotifications } from "./plugin-session-lifecycle"
 import type { CodePuppySidecarHost } from "./hub-view"
@@ -87,9 +88,8 @@ import { deriveEgressDestinations, deriveMcpEgressDestinations, egressDestinatio
 // REQ-159 `#1322`:工作区写探针的 main 半场 —— 请求/应答簿记住在 workspace-write-probe.ts,这里只接线到子进程。
 import { createProjectConfigViewRequester } from "./project-config-view-message"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
-import { createWriteGrantRequester, createWriteProbeRequester, type WorkspaceWriteGrantReply, type WorkspaceWriteProbeFact } from "./workspace-write-probe"
-import { loadFenceAddon } from "./process-fence-apply"
-import { configFenceLocations, fenceNameKey, processFenceRulesCover, processFenceWriteRules, resolveEngineRoots, WORKSPACE_WRITE_EXTENSION_CLASS, type ProcessFenceWriteRule, type ProcessFenceWriteRules, type WorkspaceDirectoryInput } from "./process-fence-profile"
+import { createWriteProbeRequester, type WorkspaceWriteGrantReply, type WorkspaceWriteProbeFact } from "./workspace-write-probe"
+import { configFenceLocations, fenceNameKey, processFenceRulesCover, processFenceWriteRules, resolveEngineRoots, type ProcessFenceWriteRule, type ProcessFenceWriteRules, type WorkspaceDirectoryInput } from "./process-fence-profile"
 import { codepuppyGlobalRoot, codepuppyJsoncPath } from "./engine-config-truth"
 import { ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
 import { fenceWorkspaceTruthPath, readWorkspaceTruthOrThrow, writableLocationTruthPath, type FenceRunWritable } from "./process-fence-workspaces"
@@ -147,7 +147,7 @@ export type SidecarListener = {
   grantWrite: (path: string, kind?: WriteApprovalKind) => Promise<Omit<WorkspaceWriteGrantReply, "type" | "id">>
   /**
    * Whether this generation's sandbox already writes `directory` (or an ancestor) by main's own knowledge: the
-   * rules of the profile main rendered and applied, plus this generation's finished and in-flight grants. String
+   * rules of the last profile main rendered and the sidecar acknowledged. String
    * containment only — never the fenced probe, never the candidate's filesystem state. True ⇒ never issue.
    */
   generationWrites: (directory: string) => boolean
@@ -338,7 +338,7 @@ function capturePackageManagerUserEnvironment(userDataPath: string, source: Reco
 }
 
 /** `eligibility`: the planner's identity/eligibility input (the same one R4 uses); R6 answers `ineligible` from it. */
-type PlannedFence = ProcessFenceStartInput & { workspaces?: readonly string[]; newPaths?: readonly string[]; configFenceRoots?: readonly string[]; fixedWritable?: readonly ProcessFenceWriteRule[]; eligibility?: WorkspaceDirectoryInput; cacheEnv?: Readonly<Record<string, string>>; refreshGoEnvironment?: () => Promise<Readonly<Record<string, string>>>; cancelGoQuery?: () => void; homebrewInstallations?: readonly HomebrewInstallation[]; configFence?: ProcessFencePlan["configFence"]; roots?: ProcessFencePlan["roots"] }
+type PlannedFence = ProcessFenceStartInput & { revise?: (granted: ReadonlyMap<string, WriteApprovalKind>) => Pick<ProcessFencePlan, "profile">; workspaces?: readonly string[]; newPaths?: readonly string[]; configFenceRoots?: readonly string[]; fixedWritable?: readonly ProcessFenceWriteRule[]; eligibility?: WorkspaceDirectoryInput; cacheEnv?: Readonly<Record<string, string>>; refreshGoEnvironment?: () => Promise<Readonly<Record<string, string>>>; cancelGoQuery?: () => void; homebrewInstallations?: readonly HomebrewInstallation[]; configFence?: ProcessFencePlan["configFence"]; roots?: ProcessFencePlan["roots"] }
 
 type ProductionFenceInput = {
   engineStorage: EngineStoragePaths
@@ -407,7 +407,7 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
   const caches = prepareCaches(null)
   if (caches.excluded.length) getLogger()?.warn(`process fence: excluded package manager cache locations ${JSON.stringify(caches.excluded)}`)
   const originalEnv = { ...input.sidecarEnv }
-  const makePlan = (homebrewFence: Parameters<typeof planProcessFence>[0]["homebrewFence"], userWritableLocations: Parameters<typeof planProcessFence>[0]["userWritableLocations"]) => planProcessFence(
+  const makePlan = (homebrewFence: Parameters<typeof planProcessFence>[0]["homebrewFence"], userWritableLocations: Parameters<typeof planProcessFence>[0]["userWritableLocations"], granted: ReadonlyMap<string, WriteApprovalKind> = new Map()) => planProcessFence(
     {
       userWritableLocations,
       userDataPath: input.userDataPath,
@@ -415,8 +415,8 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
       sidecarEnv: input.sidecarEnv,
       addon: { packaged: electronNs.app.isPackaged, resourcesPath: process.resourcesPath, moduleDir, exists: existsSync },
       egressProxyPort,
-      carriedWorkspaces: input.carriedWorkspaces,
-      carriedNewPaths: input.carriedNewPaths,
+      carriedWorkspaces: [...input.carriedWorkspaces, ...[...granted].filter(([, kind]) => kind === "directory").map(([directory]) => directory)],
+      carriedNewPaths: [...input.carriedNewPaths, ...[...granted].filter(([, kind]) => kind === "new-path").map(([directory]) => directory)],
       engineConfigDirectory: input.engineConfigDirectory,
       engineStorage: input.engineStorage,
       standaloneConfigDirectory: input.standaloneConfigDirectory,
@@ -495,7 +495,7 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
   await refreshGoEnvironment()
   Object.assign(input.sidecarEnv, projected.env)
   // The R7-verified R1/R3 fixed table: the write scope reports these targets as "fixed" (R6).
-  return { ...plan, fixedWritable: userLocations.rules, eligibility: locationInput.eligibility, homebrewInstallations: installations, cacheEnv: projected.cacheEnv, refreshGoEnvironment, cancelGoQuery: () => cancellation.abort() }
+  return { ...plan, revise: (granted) => makePlan([...protectedInstallations, ...helperProtection, ...runtimeProtection], userLocations.rules, granted), fixedWritable: userLocations.rules, eligibility: locationInput.eligibility, homebrewInstallations: installations, cacheEnv: projected.cacheEnv, refreshGoEnvironment, cancelGoQuery: () => cancellation.abort() }
 }
 
 /**
@@ -924,37 +924,30 @@ export async function spawnLocalServer(
   // 子进程退出 ⇒ 在途请求全部答 unknown(不是「拒绝」,也不是「可写」)。
   const projectConfigViews = createProjectConfigViewRequester((command) => child.postMessage(command))
   const writeProbes = createWriteProbeRequester((command) => child.postMessage(command))
-  const writeGrants = createWriteGrantRequester((command) => child.postMessage(command))
-  const grantedDirectories = new Set<string>()
+  const fenceRevisions = createFenceRevisionRequester((command) => child.postMessage(command))
+  let fenceRevision = 0
+  let revisionQueue = Promise.resolve()
+  const grantedDirectories = new Map<string, WriteApprovalKind>()
   const granting = new Map<string, Promise<Omit<WorkspaceWriteGrantReply, "type" | "id">>>()
-  // Tokens handed to the engine without a definite answer (reply timeout, child exit, post exception, any reply other
-  // than "consume errno=N"): the engine may still consume them, so for this generation such a directory counts as
-  // covered and is not issued again — except a directory that is itself a node of the protected ancestors block (its
-  // literal deny keeps it uncovered), which can be issued once more; a second extension for the same directory is
-  // harmless (DESIGN-engine-config-fence D14). A definite consume failure, or a failure before any token existed, may retry.
-  const possiblyConsumed = new Set<string>()
   publishPluginDataHome(pluginDataHome)
   publishPluginEnvironment(sidecarEnv)
   // The one source of this generation's write roots: the exact profile bytes it applies, parsed by the renderer's
   // module (its allow rules and, after them, the protected deny blocks). An unrecognised form leaves this undefined, and
-  // every directory then counts as covered (no issue).
+  // scope queries then fail closed and profile revisions are disabled.
   let writeRules: ProcessFenceWriteRules | undefined
   try {
     writeRules = fence ? processFenceWriteRules(fence.profile) : undefined
   } catch (error) {
     getLogger()?.warn(`process fence: cannot read this generation's write rules — runtime grants are disabled for it: ${serializeError(error).message}`)
   }
-  // Another directory's grant in flight counts too: once consumed, its subtree is fenced-writable before main hears
-  // back. The same directory's own in-flight grant — in any spelling naming the same entry (fenceNameKey) — is joined
-  // instead (grantWrite coalesces; nothing new is issued, nothing reads as granted before it settles).
+  // A scope is active only after the new file worker is ready and the sidecar acknowledged its profile.
   const inFlight = (path: string) => [...granting].find(([pending]) => fenceNameKey(pending) === fenceNameKey(path))?.[1]
-  const generationWrites: SidecarListener["generationWrites"] = (directory) =>
-    !writeRules || processFenceRulesCover({ allow: [...writeRules.allow, ...[...grantedDirectories, ...possiblyConsumed, ...[...granting.keys()].filter((pending) => fenceNameKey(pending) !== fenceNameKey(directory))].map((value) => ({ kind: "subpath" as const, value }))], deny: writeRules.deny }, directory)
+  const generationWrites: SidecarListener["generationWrites"] = (directory) => !writeRules || processFenceRulesCover(writeRules, directory)
   const grantWrite: SidecarListener["grantWrite"] = (directory, kind = "directory") => {
     if (exited || !child.pid) return Promise.resolve({ outcome: "failed", detail: "engine not running" })
     if (!fence) return Promise.resolve({ outcome: "failed", detail: "engine has no fence" })
     // The tracker supplies its freshly validated canonical identity. Never follow a later rebind. A new path: its parent is
-    // still itself and nothing is there yet — the kernel would issue for whatever a link there points at (design v7 NP-P07 C9).
+    // still itself and nothing is there yet; a later symlink must not change the approved target.
     const unchanged = () => {
       if (kind === "directory") return realpathSync.native(directory) === directory
       if (realpathSync.native(dirname(directory)) !== dirname(directory)) return false
@@ -975,37 +968,31 @@ export async function spawnLocalServer(
     const pending = inFlight(directory)
     if (pending) return pending
     const started = performance.now()
-    const grant = (async (): ReturnType<SidecarListener["grantWrite"]> => {
+    const grant = revisionQueue.then(async (): ReturnType<SidecarListener["grantWrite"]> => {
       try {
-        const issued = loadFenceAddon(fence.addonPath).issueFileExtensionToProcess(WORKSPACE_WRITE_EXTENSION_CLASS, directory, child.pid!)
-        if (issued.token === null) {
-          getLogger()?.warn(`process fence: grant failed directory=${JSON.stringify(directory)} step=${issued.step} errno=${issued.errno}`)
-          return { outcome: "failed", detail: `${issued.step} errno=${issued.errno}` }
-        }
-        // Assertion, not the protection: the tracker issues only for an identity outside every root this generation
-        // writes, just re-validated by stillSelf (a new path: by planWriteApproval); fenced code cannot rename components of
-        // such a path. An unfenced process swapping a link in and out between the two checks is residual risk R-f (NP4, R1-F2).
-        if (!unchanged()) {
-          getLogger()?.warn(`process fence: grant failed directory=${JSON.stringify(directory)} step=realpath errno=unknown`)
-          return { outcome: "failed", detail: "workspace path changed" }
-        }
-        const result = await writeGrants.request(issued.token)
-        if (result.outcome === "granted" && !exited) {
-          grantedDirectories.add(directory)
+        if (!fence?.revise) return { outcome: "failed", detail: "fence revision planner unavailable" }
+        const granted = new Map([...grantedDirectories, [directory, kind]])
+        const next = fence.revise(granted)
+        const rules = processFenceWriteRules(next.profile)
+        if ([...granted.keys()].some((directory) => !processFenceRulesCover(rules, directory))) return { outcome: "failed", detail: "approved directory did not survive profile compilation" }
+        if (!unchanged()) return { outcome: "failed", detail: "workspace path changed" }
+        const result = await fenceRevisions.request({ type: "fence-revision", revision: ++fenceRevision, profile: next.profile, granted: [...granted.keys()] })
+        if (result.type === "fence-revision-ack" && !exited) {
+          fence.profile = next.profile
+          writeRules = rules
+          grantedDirectories.set(directory, kind)
           ++writeScopeRevision
-          getLogger()?.log(`process fence: grant granted directory=${JSON.stringify(directory)} roundTripMs=${(performance.now() - started).toFixed(3)}`)
+          getLogger()?.log(`process fence: revision acknowledged directory=${JSON.stringify(directory)} roundTripMs=${(performance.now() - started).toFixed(3)}`)
           return { outcome: "granted" }
         }
-        const errno = /^consume errno=(\d+)$/.exec(result.detail ?? "")?.[1]
-        if (errno === undefined) possiblyConsumed.add(directory)
-        getLogger()?.warn(`process fence: grant failed directory=${JSON.stringify(directory)} step=consume errno=${errno ?? "unknown"}`)
-        return { outcome: "failed", detail: result.detail ?? "engine exited during grant" }
+        return { outcome: "failed", detail: result.type === "fence-revision-failed" ? result.detail : "engine exited during revision" }
       } catch {
-        // An exception/post error can contain a token. Only owned, constant diagnostics cross this boundary.
-        getLogger()?.warn(`process fence: grant failed directory=${JSON.stringify(directory)} step=native-exception errno=unknown`)
-        return { outcome: "failed", detail: "native grant failed" }
+        // Only owned, constant revision diagnostics cross this boundary.
+        getLogger()?.warn(`process fence: grant failed directory=${JSON.stringify(directory)} step=revision errno=unknown`)
+        return { outcome: "failed", detail: "fence revision failed" }
       }
-    })()
+    })
+    revisionQueue = grant.then(() => undefined, () => undefined)
     granting.set(directory, grant)
     void grant.finally(() => granting.delete(directory))
     return grant
@@ -1020,7 +1007,7 @@ export async function spawnLocalServer(
       const actual = plannedWritableTarget(target.absolute, realpathSync.native).target
       if (processFenceRulesCover({ allow: writeRules!.deny, deny: [] }, actual, "file")) return answer("protected")
       if (processFenceRulesCover({ allow: [...(fence.fixedWritable ?? [])], deny: writeRules!.deny }, actual, "file")) return answer("fixed")
-      if (processFenceRulesCover({ allow: [...writeRules!.allow, ...[...grantedDirectories].map((value) => ({ kind: "subpath" as const, value }))], deny: writeRules!.deny }, actual, "file")) return answer("writable")
+      if (processFenceRulesCover(writeRules!, actual, "file")) return answer("writable")
       if (!fence.eligibility) return answer("needs-approval")
       // R4's own judgement (NP1): a target it would refuse is never offered (BR-11); a new path directly in HOME is offered as
       // that path itself (BR-08 v8).
@@ -1131,7 +1118,7 @@ export async function spawnLocalServer(
     if (packageSessions.receive(message)) return
     if (projectConfigViews.receive(message)) return
     if (writeProbes.receive(message)) return
-    if (writeGrants.receive(message)) return
+    if (fenceRevisions.receive(message)) return
     if (answerCredentialsMessage(message, credentialReplies)) return
     if (credentialPublication?.receive(message)) return
     const cacheRequest = parsePackageManagerEnvironmentRequest(message)
@@ -1184,7 +1171,7 @@ export async function spawnLocalServer(
     packageSessions.close()
     projectConfigViews.close()
     writeProbes.close(`sidecar exited with code ${code}`)
-    writeGrants.close(`sidecar exited with code ${code}`)
+    fenceRevisions.close()
     grantedDirectories.clear()
     detachCodePuppy?.(`sidecar exited with code ${code}`)
     detachDocuments?.()
@@ -1263,7 +1250,7 @@ export async function spawnLocalServer(
       credentials,
       pluginMcpProxies: pluginMcpProxySnapshot(),
       // REQ-159:profile 全文 + 模块路径。sidecar 在 import 引擎之前 apply;缺席(darwin)即拒绝启动。
-      ...(fence ? { fence: { profile: fence.profile, addonPath: fence.addonPath } } : {}),
+      ...(fence ? { fence: { profile: fence.profile, addonPath: fence.addonPath, originalProxyEnvironment: originalProxies } } : {}),
     })
     if (!exited) {
       pushCredentialTable = pushThisGeneration

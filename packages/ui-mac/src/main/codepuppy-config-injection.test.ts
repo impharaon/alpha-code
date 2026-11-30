@@ -35,7 +35,17 @@ import { Config as ConfigSchema } from "@opencode/schema/config"
 import { Permission } from "@opencode/schema/permission"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
 import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../shared/codepuppy-config"
-import { ECOSYSTEM_COMPATIBILITY_PLUGIN, ENGINE_EXPERIMENTAL_FLAGS, injectCodePuppyConfig, isCloudMcpWithheld } from "./codepuppy-config-injection"
+import {
+  ECOSYSTEM_COMPATIBILITY_PLUGIN,
+  ENGINE_EXPERIMENTAL_FLAGS,
+  UPSTREAM_ONLY_PLUGINS,
+  injectCodePuppyConfig,
+  isCloudMcpWithheld,
+} from "./codepuppy-config-injection"
+import { ProviderPlugins } from "@opencode/core/plugin/provider"
+import { ModelsDevPlugin } from "@opencode/core/plugin/models-dev"
+import { WellKnownPlugin } from "@opencode/core/wellknown/plugin"
+import BrowserPlugin from "../../../plugin-browser/src/index"
 import { engineModelsPath, explicitConfigPath, writeEngineConfigForFork } from "./engine-explicit-config"
 import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
 import { writeMcpServerTruth } from "./mcp-server-truth-write"
@@ -159,6 +169,9 @@ afterEach(() => {
     /* best effort */
   }
 })
+
+/** I-46:注入里每个不装的上游插件都是一条移除指令。 */
+const UPSTREAM_REMOVALS = UPSTREAM_ONLY_PLUGINS.map((id) => `-${id}`)
 
 const givenLoggedInWithByok = () => {
   plantSecret("CODEPUPPY_API_KEY", PLATFORM_KEY)
@@ -341,10 +354,16 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     expect(config.agents?.["codepuppy-ask"]?.permissions).toContainEqual({ action: "tool-policy-default", resource: "*", effect: "ask" })
   })
 
-  test("S6 / C9:plugins 写 ext 目录与移除指令 -opencode.config.compatibility;CODEPUPPY_ECOSYSTEM_INHERIT=1 时不写移除指令", () => {
-    expect(inject(EXT_DIR).config.plugins).toEqual([EXT_DIR, `-${ECOSYSTEM_COMPATIBILITY_PLUGIN}`])
+  test("S6 / C9:plugins 写 ext 目录与移除指令 -opencode.config.compatibility;CODEPUPPY_ECOSYSTEM_INHERIT=1 时不写这一条(I-46 的移除指令照写)", () => {
+    expect(inject(EXT_DIR).config.plugins).toEqual([EXT_DIR, `-${ECOSYSTEM_COMPATIBILITY_PLUGIN}`, ...UPSTREAM_REMOVALS])
     setSwitch("ecosystemInherit")
-    expect(inject(EXT_DIR).config.plugins).toEqual([EXT_DIR])
+    expect(inject(EXT_DIR).config.plugins).toEqual([EXT_DIR, ...UPSTREAM_REMOVALS])
+  })
+
+  test("I-46:不装的上游插件 = 上游 ProviderPlugins 除 guarded 的 opencode.provider.opencode 外的全部 29 个 + models.dev / wellknown / browser,逐条与上游自己的 id 相同", () => {
+    const providers = ProviderPlugins.map((plugin) => plugin.id).filter((id) => id !== "opencode.provider.opencode")
+    expect(providers).toHaveLength(29)
+    expect([...UPSTREAM_ONLY_PLUGINS]).toEqual([...providers, ModelsDevPlugin.id, WellKnownPlugin.Plugin.id, BrowserPlugin.id])
   })
 
   test("OOR-1 / U1:五个实验开关显式写值 —— todo 开,其余四个关", () => {
@@ -546,7 +565,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     if (!result.ok) expect(result.error.message.length).toBeGreaterThan(0)
     // 治理底线不随注入失败丢掉:ext 目录、外部技能移除指令、实验开关照样在(没有 ext ⇒ sidecar 的 I4 拒绝 ready)。
     const floor = JSON.parse(result.config.content) as Injected
-    expect(floor.plugins).toEqual([EXT_DIR, `-${ECOSYSTEM_COMPATIBILITY_PLUGIN}`])
+    expect(floor.plugins).toEqual([EXT_DIR, `-${ECOSYSTEM_COMPATIBILITY_PLUGIN}`, ...UPSTREAM_REMOVALS])
     expect(floor.experimental).toEqual({ ...ENGINE_EXPERIMENTAL_FLAGS })
     assertNativeV2(result.config.content)
     // 把正向闸门的断言体对着这条被吞掉的路径再跑一遍,它**必须**转红。

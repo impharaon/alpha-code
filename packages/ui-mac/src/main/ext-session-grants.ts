@@ -29,7 +29,7 @@ import type {
 } from "../shared/ext-session-grant-wire"
 import type { AdvisoryGate } from "./ext-advisory-gate"
 import type { VerifiedCatalogEntry } from "./ext-install-planner"
-import { readLedgerV2 } from "./ext-receipt-v2"
+import { packagesStore } from "./packages-store/service"
 
 // ── 内存登记处(generation 栅栏)──────────────────────────────────────────────────────────────
 
@@ -128,8 +128,16 @@ export async function grantSessionGrant(rawInput: unknown, deps: SessionGrantDep
   if (capturedGen === null)
     return refuse("no active engine session — session grants exist only while the sidecar is running")
 
-  const ledger = readLedgerV2(deps.globalRoot())
-  const matches = ledger.records.filter((r) => r.scope.kind === "global" && r.origin === "catalog" && r.id === catalogId)
+  const matches = (() => {
+    try {
+      return packagesStore().read(db => db.prepare(`SELECT c.entry_id AS id, c.kind, c.name,
+        json_extract(p.manifest_json, '$.version') AS version
+        FROM packages p JOIN components c ON c.pkg = p.pkg
+        WHERE p.scope = 'global' AND (p.package_id = ? OR c.entry_id = ?)
+        AND (json_extract(p.manifest_json, '$.ownership.curated') = 1 OR json_extract(p.manifest_json, '$.source.kind') = 'bundled')`).all(catalogId, catalogId)).map(row => ({ id: String(row.id), kind: String(row.kind), name: String(row.name), version: typeof row.version === "string" ? row.version : undefined }))
+    } catch { return undefined }
+  })()
+  if (!matches) return refuse("installed package ledger is unavailable — session grant refused")
   if (matches.length === 0)
     return refuse(`no installed global catalog record for ${catalogId} — install first (fail closed; session grants never install)`)
   if (matches.length > 1)
@@ -171,7 +179,6 @@ export async function grantSessionGrant(rawInput: unknown, deps: SessionGrantDep
     adv = deps.advisoryGate({
       catalogId: record.id,
       name: record.name,
-      payloadDigest: record.payloadDigest,
       provenance: "cache",
     })
   } catch (error) {

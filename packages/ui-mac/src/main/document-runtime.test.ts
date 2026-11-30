@@ -153,10 +153,14 @@ test("a failed preparation retries only through the explicit action, never in re
 })
 
 
+// SPEC child-process-write-fence v9 BR-12 (design v8 RT1): every staging copy lives inside the program folder the fence
+// denies, as `.staging-*`; preparation clears leftovers there and leaves the published <platform>/<version> folders alone.
 test.each(["extract-failure", "verification-failure", "cancel"])("unpublished candidates are removed after %s and stale candidates are cleared at preparation", async (fault) => {
   const f = fixture()
-  const root = join(f.input.userData, "document-runtime")
-  mkdirSync(join(root, "libreoffice-candidate-stale"), { recursive: true })
+  const programs = join(f.input.userData, "document-runtime", "libreoffice")
+  mkdirSync(join(programs, ".staging-stale"), { recursive: true })
+  mkdirSync(join(programs, "darwin-arm64", "other-version"), { recursive: true })
+  writeFileSync(join(programs, "darwin-arm64", "other-version", "keep"), "published")
   const runtime = createDocumentRuntime({ ...f.input, ...(fault === "extract-failure" ? { extract: async () => { throw Error("fixture extraction failed") } } : {}) })
   runtimes.push(runtime)
   let began!: () => void
@@ -170,25 +174,32 @@ test.each(["extract-failure", "verification-failure", "cancel"])("unpublished ca
   runtime.query(f.location)
   if (fault === "cancel") { await started; await runtime.dispose() }
   else { await failed; await runtime.dispose() }
-  expect(readdirSync(root).filter((name) => name.startsWith("libreoffice-candidate-"))).toEqual([])
+  expect(readdirSync(programs).filter((name) => name.startsWith(".staging-"))).toEqual([])
+  expect(readFileSync(join(programs, "darwin-arm64", "other-version", "keep"), "utf8")).toBe("published")
 })
 
 
+// design v8 RT1: the staging copy the fenced verification reads is inside the denied program folder, and it is renamed to
+// the published location within that folder.
 test("runtime marker is complete inside the candidate before the real publication rename", async () => {
   const f = fixture()
+  const staging = join(f.input.userData, "document-runtime", "libreoffice", ".staging-")
   let marker: unknown = null
+  const verified: string[] = []
   const fs = await import("node:fs/promises")
   const rename = fs.rename
   const observed = spyOn(fs, "rename").mockImplementation(async (from, to) => {
-    if (String(from).includes("libreoffice-candidate-") && String(to).endsWith(pin.version)) marker = existsSync(join(String(from), "document-runtime.json")) ? JSON.parse(readFileSync(join(String(from), "document-runtime.json"), "utf8")) : null
+    if (String(from).startsWith(staging) && String(to) === join(f.input.userData, "document-runtime", "libreoffice", "darwin-arm64", pin.version)) marker = existsSync(join(String(from), "document-runtime.json")) ? JSON.parse(readFileSync(join(String(from), "document-runtime.json"), "utf8")) : null
     return rename(from, to)
   })
   try {
     const runtime = createDocumentRuntime(f.input); runtimes.push(runtime)
-    runtime.subscribeRuntimeVerify(f.location, f.completed)
+    runtime.subscribeRuntimeVerify(f.location, (task) => { verified.push(task.runtimeRoot); return f.completed(task) })
     const ready = until(runtime, (state) => state.phase === "ready")
     runtime.query(f.location); await ready
     expect(observed.mock.calls.length).toBeGreaterThan(0)
+    expect(verified).toHaveLength(1)
+    expect(verified[0]!.startsWith(staging)).toBe(true)
     expect(marker).toMatchObject({ pinId: pin.id, pinSha256: pin.sha256, version: pin.version })
   } finally { observed.mockRestore() }
 })

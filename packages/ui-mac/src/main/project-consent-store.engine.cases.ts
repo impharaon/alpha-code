@@ -1,5 +1,5 @@
 // alpha-code#1709 的真引擎判据:项目自带的「已同意」记录不再算数,只有用户在确认框里的决定(main 写进
-// `<casBaseRoot>/project-trust/<env>.json`)才放行项目插件与项目 MCP。
+// `state/packages.db` 并发布到运行期快照)才放行项目插件与项目 MCP。
 //
 // 嵌入式 OpenCode 2 + 生产注入 + 真 ext(test-component/codepuppy-engine.ts)。项目里放两样可执行物,各自留一个看得见的痕迹:
 //   · `.codepuppy/plugins/marker.js`:setup 时往沙箱里的标记文件追加一个 `+`(经 ext 的项目插件扇出才会跑);
@@ -13,6 +13,8 @@ import { assertEngineSandboxed, engineSandbox } from "../../test-component/engin
 import { codepuppyEngine, MCP_FIXTURE, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
 import { projectTrustIdentity } from "./project-trust-truth"
 import { recordProjectTrustDecision } from "./project-trust-truth-write"
+import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
+import { initializePackagesStore, closePackagesStore } from "./packages-store/service"
 
 const sandbox = engineSandbox()
 const model = scriptedModel()
@@ -64,11 +66,14 @@ async function observe(project: ReturnType<typeof selfGrantedProject>) {
   return result
 }
 
-/** 用户在确认框里的决定:经 main 的生产写端记进 `<casBaseRoot>/project-trust/dev.json`(位置与 ext 读的同一个逆映射)。 */
-function decide(project: ReturnType<typeof selfGrantedProject>, granted: boolean) {
+/** The production main writer commits consent and publishes the sidecar snapshot. */
+async function decide(project: ReturnType<typeof selfGrantedProject>, granted: boolean) {
   const identity = projectTrustIdentity(fs.realpathSync(project.host.projectDirectory))
   expect(identity).toBeDefined()
-  expect(recordProjectTrustDecision(identity!, granted, new Date().toISOString(), () => {})).toEqual({ ok: true })
+  const bootstrap = codepuppyBootstrap()
+  initializePackagesStore(bootstrap.paths.userData, bootstrap.paths.engineStorage.dataHome, () => {})
+  try { expect(await recordProjectTrustDecision(identity!, granted, new Date().toISOString(), () => {})).toEqual({ ok: true }) }
+  finally { await closePackagesStore() }
   for (const trace of [project.marker, project.startup]) fs.rmSync(trace, { force: true })
 }
 
@@ -83,12 +88,12 @@ describe("#1709 真引擎:项目扩展的信任只来自用户的决定", () => 
 
   test("同一个项目:用户的记录同意 ⇒ 插件执行、项目 MCP 启动并连上(正臂,证明上一条的「没有」不是空转);记录改成拒绝 ⇒ 两样都不再出现", async () => {
     const project = selfGrantedProject("user-decides")
-    decide(project, true)
+    await decide(project, true)
     const granted = await observe(project)
     expect(granted.marker).toBe("+")
     expect(granted.startup?.startsWith("+")).toBe(true)
     expect(granted.proj).toBe("connected")
-    decide(project, false)
+    await decide(project, false)
     const revoked = await observe(project)
     expect(revoked.marker).toBeNull()
     expect(revoked.startup).toBeNull()

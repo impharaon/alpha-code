@@ -24,7 +24,7 @@ import { plannedWritableTarget } from "../src/main/process-fence-plan"
 import type { EngineFetch } from "../src/main/in-process-engine"
 import { engineProjectTrust } from "../src/main/engine-project-trust"
 import { projectTrustIdentity } from "../src/main/project-trust-truth"
-import { recordProjectTrustDecision } from "../src/main/project-trust-truth-write"
+import { publishRuntimeTrust } from "../../ext/test/runtime-fixture"
 import { reconcileSkillsDerivation, skillsEnabledPath } from "../src/main/ext-receipt-v2"
 import { createNativeSources } from "../src/main/native-sources"
 import { sidecarNativeSources } from "../src/main/sidecar-native-sources"
@@ -223,16 +223,12 @@ function writeBundledManifest(file: string) {
   fs.writeFileSync(file, JSON.stringify(manifest))
 }
 
-/**
- * `#1713`:用户在确认框里对这个项目文件夹点了「允许加载」—— 经 main 的生产写端记进 `<casBaseRoot>/project-trust/<env>.json`
- * (位置由宿主发布的 bootstrap.paths.globalRoot 推出,与 sidecar 读的是同一份)。在 codepuppyEngine() 之后、引擎装载这个目录之前调用。
- */
+/** Fixture consent enters the same runtime snapshot that the production main publishes. */
 export function allowProject(directory: string): void {
   fs.mkdirSync(directory, { recursive: true })
   const identity = projectTrustIdentity(fs.realpathSync(directory))
   if (!identity) throw new Error(`allowProject: ${directory} has no directory identity`)
-  const written = recordProjectTrustDecision(identity, true, new Date().toISOString(), () => {})
-  if (!written.ok) throw new Error(`allowProject: the trust record was not written — ${written.reason}`)
+  publishRuntimeTrust(codepuppyBootstrap().paths.globalRoot, identity.directory, true)
 }
 
 export type Running = {

@@ -633,7 +633,7 @@ export function registerExtIpcHandlers(
     const still = withProjectIpcEntryIdentity(project, homeDir, (current) => projectTrustIdentity(current.projectDir))
     const written =
       still.ok && still.value?.ino === identity.ino
-        ? recordProjectTrustDecision(identity, granted, new Date().toISOString(), (line) => getLogger().warn(line))
+        ? await recordProjectTrustDecision(identity, granted, new Date().toISOString(), (line) => getLogger().warn(line))
         : { ok: false as const, reason: "project directory identity changed while the dialog was open" }
     if (!written.ok) {
       getLogger().error(`[req060-trust] failed to persist decision: ${written.reason}`)

@@ -10,11 +10,11 @@ import { writeFileAtomicSync } from "../../ui-mac/src/main/ext-atomic-fs"
 import type { PackageAllowSetV3 } from "../src/package-scope"
 
 type RuntimePackage = ExtensionRuntimeSnapshotV1["packages"][number]
-const fixtures = new Map<string, { revision: number; packages: Map<string, RuntimePackage>; membership: PackageAllowSetV3 }>()
+const fixtures = new Map<string, { revision: number; packages: Map<string, RuntimePackage>; membership: PackageAllowSetV3; projectTrust: ExtensionRuntimeSnapshotV1["projectTrust"] }>()
 function fixture(root: string) {
   const previous = fixtures.get(root)
   if (previous) return previous
-  const value = { revision: 0, packages: new Map<string, RuntimePackage>(), membership: { v: 3 as const, keys: [], scoped: [], mcp: [] } }
+  const value = { revision: 0, projectTrust: [] as ExtensionRuntimeSnapshotV1["projectTrust"], packages: new Map<string, RuntimePackage>(), membership: { v: 3 as const, keys: [], scoped: [], mcp: [] } }
   fixtures.set(root, value)
   return value
 }
@@ -74,9 +74,9 @@ export function publishRuntimeMembership(root: string, membership: PackageAllowS
     if (packages.some(pkg => pkg.entries.some(item => item.entry.kind === "mcp" && item.hostName === member.name))) continue
     const scope = membership.scoped.find(item => item.kind === "mcp" && item.name === member.name)
     packages.push({ packageId: "fixture:mcp-" + member.name, name: member.name, provider: "mcp-registry", scope: scope ? { scopeKey: sha256Hex(new TextEncoder().encode(scope.projectPath)), projectPath: scope.projectPath } : "global",
-      manifestDigest: "sha256:" + "a".repeat(64), packageRoot: root, pluginData: root, hostCode: false, entries: [{ entry: { id: "mcp:" + member.name, kind: "mcp", sourcePath: "server.json", sourceName: member.name, transport: "http", url: ["https://example.test/mcp"], headers: {} }, hostName: member.name, enabled: member.enabled || !!scope, tripped: false }], secrets: [], options: {}, secretRefs: {}, grants: [] })
+      manifestDigest: `sha256:${"a".repeat(64)}`, packageRoot: root, pluginData: root, hostCode: false, entries: [{ entry: { id: "mcp:" + member.name, kind: "mcp", sourcePath: "server.json", sourceName: member.name, transport: "http", url: ["https://example.test/mcp"], headers: {} }, hostName: member.name, enabled: member.enabled || !!scope, tripped: false }], secrets: [], options: {}, secretRefs: {}, grants: [] })
   }
-  const snapshot: ExtensionRuntimeSnapshotV1 = { v: 1, revision: ++state.revision, projectTrust: [], packages,
+  const snapshot: ExtensionRuntimeSnapshotV1 = { v: 1, revision: ++state.revision, projectTrust: state.projectTrust, packages,
     enabledSkillDirs: packages.flatMap(pkg => pkg.entries.flatMap(item => {
       if (item.entry.kind !== "skill" || !item.enabled) return []
       const userData = tryCodePuppyBootstrap()?.paths.userData ?? join(root, "test-userdata")
@@ -88,4 +88,15 @@ export function publishRuntimeMembership(root: string, membership: PackageAllowS
   }
   mkdirSync(root, { recursive: true })
   writeFileAtomicSync(join(root, "runtime-snapshot.json"), JSON.stringify(snapshot))
+}
+
+export function publishRuntimeTrust(root: string, projectPath: string, granted: boolean) {
+  const state = fixture(root)
+  state.projectTrust = [...state.projectTrust.filter(entry => entry.projectPath !== projectPath), { scopeKey: sha256Hex(new TextEncoder().encode(projectPath)), projectPath, decision: granted ? "trusted" : "denied" }]
+  publishRuntimeMembership(root, state.membership)
+}
+export function clearRuntimeTrust(root: string) {
+  const state = fixture(root)
+  state.projectTrust = []
+  publishRuntimeMembership(root, state.membership)
 }

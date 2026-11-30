@@ -1,13 +1,13 @@
 // `#1709` —— **生产 handler** 上的项目扩展信任确认:跑的是真 `registerExtIpcHandlers` 注册的 `ext-trust-check`,
 // 唯一被替身的是 electron 的原生确认框(`dialog.showMessageBox` 记下每次弹出的参数,按脚本答)。判的是:
 //   · 升级后第一次打开以前同意过的项目(项目里还留着 0.1.x 写的 `extensionsConsent`)⇒ 弹一次;同意后不再弹;
-//   · 决定只落 main 的记录(`<casBaseRoot>/project-trust/<env>.json`,规范目录 + inode),项目里的文件一个字节都不动;
+//   · 决定只落 main 的 SQLite 账本并发布到只读运行期快照,项目里的文件一个字节都不动;
 //   · 没有可执行扩展不弹;「允许」没勾知情框不落盘;拒绝也记、之后不弹;
-//   · 项目目录身份一变(删掉后在原路径重建)就再问;确认框开着期间目录被换掉 ⇒ 这次决定不落到新目录上;
+//   · S11 决定绑定规范项目路径；确认框开着期间目录被换掉 ⇒ 这次决定不落到新目录上;
 //   · 确认框的外观与文案:除了删掉「存于本项目 .codepuppy/prefs.json」那个括号,一个字都不变。
 // 由 src/main/subprocess-cases.test.ts 起独立子进程跑(要先 mock 掉 electron 再 import 真的 ext-ipc)。
 
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test"
@@ -71,19 +71,20 @@ mock.module("../src/main/remote-catalog", () => ({
 
 const { initCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
-const { locateProjectTrustTruth, readProjectTrustTruth } = await import("../src/main/project-trust-truth")
+const { projectTrustIdentity, readProjectTrustEntry } = await import("../src/main/project-trust-truth")
+const { initializePackagesStore, closePackagesStore } = await import("../src/main/packages-store/service")
+const { layoutPaths } = await import("../src/main/user-data-layout")
+initializePackagesStore(userData, join(tmp, "engine-data"), () => {})
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({ userDataPath: tmp + "/userData", isPackaged: false, channel: "dev", appDataDir: tmp, baseRoot: join(tmp, "codepuppy-state"), homeDir: home })
+initCodePuppyEnvironment({ userDataPath: userData, isPackaged: false, channel: "dev", appDataDir: tmp, baseRoot: join(tmp, "codepuppy-state"), homeDir: home })
 let viewCalls = 0
 let readView: (directory: string) => Promise<ProjectConfigView | undefined> = async (directory) => ({ directory, trusted: false, complete: true, points: { config: "done" }, withheld: [] })
 registerExtIpcHandlers(userData, "dev", async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "route-password" }), home, undefined, (directory) => { viewCalls++; return readView(directory) })
 
-afterAll(() => rmSync(tmp, { recursive: true, force: true }))
+afterAll(async () => { await closePackagesStore(); rmSync(tmp, { recursive: true, force: true }) })
 
-const location = locateProjectTrustTruth()
-if (!location.ok) throw new Error(location.reason)
-const recordPath = location.path
+const recordPath = layoutPaths(userData).packagesDb
 
 /** 0.1.x 的 main 写进项目的那份「已同意」。 */
 const OLD_CONSENT = JSON.stringify({ extensionsConsent: { version: 1, granted: true, decidedAt: "2026-11-01T00:00:00.000Z" } }, null, 2) + "\n"
@@ -107,11 +108,8 @@ function makeProject(options: { plugin?: boolean; dir?: string; jsonc?: unknown 
 const trustCheck = async (directory: string) =>
   (await handlers.get("ext-trust-check")!({ sender: { id: 1 } }, directory)) as { prompted: boolean; granted: boolean; persistError?: string; reason?: string; incomplete?: boolean }
 const recorded = (directory: string) => {
-  const read = readProjectTrustTruth(recordPath)
-  if (!read.ok) throw new Error(read.reason)
-  return read.projects[directory]
+  return readProjectTrustEntry(projectTrustIdentity(directory)!, () => {})
 }
-const inode = (directory: string) => statSync(directory, { bigint: true }).ino.toString()
 /** 确认框正文:可执行物清单之后的固定部分(现有文案,不变)。 */
 const detailFor = (items: string[]) =>
   `发现以下可执行扩展:\n${items.join("\n")}\n\n` +
@@ -149,7 +147,7 @@ describe("#1709 生产 ext-trust-check:信任只来自用户在确认框里的�
       checkboxLabel: "我了解这会在本机运行该项目提供的代码",
       checkboxChecked: false,
     })
-    expect(recorded(dir)).toMatchObject({ ino: inode(dir), version: 1, granted: true })
+    expect(recorded(dir)).toMatchObject({ version: 1, granted: true })
     expect(readFileSync(join(dir, ".codepuppy", "prefs.json")).equals(prefsBefore)).toBe(true)
     expect(await trustCheck(dir)).toEqual({ prompted: false, granted: true })
     expect(shown).toHaveLength(1)
@@ -161,7 +159,7 @@ describe("#1709 生产 ext-trust-check:信任只来自用户在确认框里的�
     expect(await trustCheck(dir)).toEqual({ prompted: true, granted: true })
     expect(shown).toHaveLength(1)
     expect(shown[0]!.detail).toBe(detailFor(["· Agent 的权限与模型设置:reviewer(权限)"]))
-    expect(recorded(dir)).toMatchObject({ ino: inode(dir), granted: true })
+    expect(recorded(dir)).toMatchObject({ granted: true })
   })
 
   test("审计范围补充:三样都有 ⇒ 清单依次列连接器、插件、agent 设置", async () => {
@@ -193,20 +191,20 @@ describe("#1709 生产 ext-trust-check:信任只来自用户在确认框里的�
     answer = { response: 1, checkboxChecked: false }
     expect(await trustCheck(dir)).toEqual({ prompted: true, granted: false })
     expect(shown).toHaveLength(2)
-    expect(recorded(dir)).toMatchObject({ ino: inode(dir), granted: false })
+    expect(recorded(dir)).toMatchObject({ granted: false })
     expect(await trustCheck(dir)).toEqual({ prompted: false, granted: false })
     expect(shown).toHaveLength(2)
   })
 
-  test("同意之后在原路径删掉重建(重新克隆)⇒ 再问", async () => {
+  test("S11 规范路径绑定:同意之后在原路径重建沿用决定", async () => {
     const dir = makeProject()
     answer = { response: 0, checkboxChecked: true }
     expect(await trustCheck(dir)).toEqual({ prompted: true, granted: true })
     rmSync(dir, { recursive: true })
     makeProject({ dir })
-    expect(await trustCheck(dir)).toEqual({ prompted: true, granted: true })
-    expect(shown).toHaveLength(2)
-    expect(recorded(dir)?.ino).toBe(inode(dir))
+    expect(await trustCheck(dir)).toEqual({ prompted: false, granted: true })
+    expect(shown).toHaveLength(1)
+    expect(recorded(dir)?.granted).toBe(true)
   })
 
   test("确认框开着期间目录被换掉 ⇒ 这次决定不落盘(走「未能保存」),新目录下次仍要问", async () => {

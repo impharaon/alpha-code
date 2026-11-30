@@ -1,5 +1,5 @@
 import { layoutPaths } from "../../ui-mac/src/main/user-data-layout"
-import { addRuntimePackage, publishRuntimeMembership, runtimeFixtureMembership, runtimeFixtureSettings, saveRuntimeFixtureSettings } from "../test/runtime-fixture"
+import { publishRuntimeTrust, clearRuntimeTrust, addRuntimePackage, publishRuntimeMembership, runtimeFixtureMembership, runtimeFixtureSettings, saveRuntimeFixtureSettings } from "../test/runtime-fixture"
 import { LocationServiceMap } from "../../core/src/location-service-map"
 import { SdkPlugins } from "../../core/src/plugin/sdk"
 import { publishDocumentPythonEnvironment } from "../../util/src/codepuppy-document"
@@ -59,7 +59,7 @@ import { Rpc } from "../../core/src/rpc.ts"
 import { Message } from "../../ai/src/schema/messages.ts"
 import { ToolFailure } from "../../ai/src/schema/errors.ts"
 import { projectTrustIdentity } from "../../ui-mac/src/main/project-trust-truth"
-import { recordProjectTrustDecision } from "../../ui-mac/src/main/project-trust-truth-write"
+import { codepuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
 import * as Media from "../../ai/src/media.ts"
 import { toLLMMessages } from "../../core/src/session/runner/to-llm-message.ts"
 import { Config } from "../../core/src/config.ts"
@@ -89,14 +89,11 @@ beforeAll(() => {
  * 发布的启动文档到 ext(R14:在装 ext 之前发布);ext 不读任何 Code Puppy 的环境变量。第一个参数留作调用点的形状,恒为空。
  */
 const env = (_values: Record<string, never>, bootstrap: Omit<TestBootstrapInput, "globalRoot"> = {}) => {
-  rmSync(join(scratch, "codepuppy-state", "project-trust"), { recursive: true, force: true })
+  clearRuntimeTrust(join(scratch, "codepuppy-state", "env", "dev"))
   publishTestBootstrap({ globalRoot: join(scratch, "codepuppy-state", "env", "dev"), ...bootstrap })
 }
-/** `#1709`:用户在确认框里对这个项目的决定 —— 经 main 的生产写端记进 `<casBaseRoot>/project-trust/dev.json`(规范目录 + inode)。 */
-const decide = (directory: string, granted: boolean) => {
-  const written = recordProjectTrustDecision(projectTrustIdentity(directory)!, granted, "2026-11-13T00:00:00.000Z", () => {})
-  if (!written.ok) throw new Error(written.reason)
-}
+/** Fixture consent is published through the runtime snapshot, matching the main projection. */
+const decide = (directory: string, granted: boolean) => publishRuntimeTrust(codepuppyBootstrap().paths.globalRoot, projectTrustIdentity(directory)!.directory, granted)
 /** 0.1.x 的 main 写进项目的那份「已同意」—— 现在项目自带它也不算数。 */
 const SELF_GRANTED = JSON.stringify({ extensionsConsent: { version: 1, granted: true, decidedAt: "2026-11-01T00:00:00.000Z" } })
 afterEach(() => {
@@ -1585,14 +1582,14 @@ it.live("scope · managed global MCP state follows the v3 projection over any co
   }),
 )
 
-// I-11 证明 5(design v9 §5「生效范围投影」):允许集读不到或不认识 ⇒ 一切非云、非项目 MCP 停用;云 MCP 与项目 MCP 照旧。
+// S11 §4.5: an unavailable snapshot withholds package state and project consent; cloud MCP remains independent.
 for (const [label, content] of [
   ["missing", undefined],
   ["not JSON", "{ not json"],
   ["v2 shape", JSON.stringify({ v: 2, keys: [], scoped: [] })],
   ["duplicate MCP names", JSON.stringify({ v: 3, keys: [], scoped: [], mcp: [{ name: "late", enabled: true }, { name: "late", enabled: true }] })],
 ] as const)
-  it.live(`scope · an unreadable projection (${label}) disables every MCP except the cloud and project ones`, () =>
+  it.live(`scope · an unreadable projection (${label}) disables local MCPs and withholds project consent while preserving cloud MCP`, () =>
     Effect.gen(function* () {
       const token = join(scratch, "mcp-token-unreadable")
       writeFileSync(token, "secret-token\n")
@@ -1614,7 +1611,7 @@ for (const [label, content] of [
       expect(mcp.servers.get("late")).toMatchObject({ disabled: true })
       expect(mcp.servers.get("unrelated")).toMatchObject({ disabled: true })
       expect(mcp.servers.get("codepuppy")).toEqual({ type: "remote", url: "https://cloud.example/mcp", oauth: false, codemode: false, headers: { Authorization: "Bearer secret-token" } })
-      expect(mcp.servers.get("proj")).toEqual({ type: "local", command: ["proj-mcp"] })
+      expect(mcp.servers.get("proj")).toBeUndefined()
     }),
   )
 

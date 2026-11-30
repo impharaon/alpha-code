@@ -6,6 +6,7 @@ import { layoutPaths } from "../user-data-layout"
 import { writeLayerFile } from "../layer-file"
 import { PackagesStoreError, type Reader } from "./index"
 import { packageKey, pluginHostName } from "./names"
+import { EXTENSIONS_CONSENT_VERSION } from "../codepuppy-ext-trust"
 
 export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, pluginData: string): ExtensionRuntimeSnapshotV1 {
   const paths = layoutPaths(userDataPath)
@@ -45,7 +46,7 @@ export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, plugi
   })
   return {
     v: 1, revision: Number(db.prepare("SELECT count(*) AS revision FROM tx_log WHERE state IN ('committed','done')").get()?.revision ?? 0),
-    projectTrust: db.prepare("SELECT scope_key, project_path, decision FROM project_trust ORDER BY scope_key").all().map((row) => ({ scopeKey: String(row.scope_key), projectPath: String(row.project_path), decision: row.decision === "trusted" ? "trusted" : "denied" })),
+    projectTrust: db.prepare("SELECT scope_key, project_path, decision FROM project_trust WHERE prompt_version = ? ORDER BY scope_key").all(EXTENSIONS_CONSENT_VERSION).map((row) => ({ scopeKey: String(row.scope_key), projectPath: String(row.project_path), decision: row.decision === "trusted" ? "trusted" : "denied" })),
     enabledSkillDirs: packages.flatMap((pkg) => pkg.entries.flatMap(({ entry, enabled, tripped }) => entry.kind === "skill" && enabled && !tripped ? [{ scope: pkg.scope === "global" ? "global" as const : { scopeKey: pkg.scope.scopeKey }, dir: skillProjectionDirectory(userDataPath, pkg, entry.id) }] : [])), packages,
   }
 }

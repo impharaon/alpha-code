@@ -1639,6 +1639,8 @@ export const dict = {
   "codepuppy.autocomplete.groupAgent": "助手",
   "codepuppy.autocomplete.groupAdd": "添加",
   "codepuppy.autocomplete.groupFiles": "文件",
+  "codepuppy.autocomplete.groupMcpResources": "MCP 资源",
+  "codepuppy.autocomplete.mcpResourceTemplate": "{{server}} · 模板，发送前先填好花括号里的值",
   "codepuppy.autocomplete.groupExtensions": "扩展",
   "codepuppy.autocomplete.descInit": "初始化项目说明（生成 AGENTS.md 引导）",
   "codepuppy.autocomplete.descReview": "审查代码改动（未提交 / 分支 / PR）",

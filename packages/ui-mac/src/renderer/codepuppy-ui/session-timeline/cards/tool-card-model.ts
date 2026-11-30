@@ -1,4 +1,4 @@
-import { VIDEO_PROGRESS_KEY, VIDEO_FRAME_KEY, videoProgress, videoFrameReference } from "@opencode/schema/codepuppy-video-progress"
+import { MCP_PROGRESS_KEY, mcpProgress, VIDEO_PROGRESS_KEY, VIDEO_FRAME_KEY, videoProgress, videoFrameReference } from "@opencode/schema/codepuppy-video-progress"
 // REQ-125 C6 / #879 — 工具卡纯模型(零 DOM、零 solid、零上游组件)。
 //
 // 职责:把 SDK typed 通道进来的 ToolPart 投影成卡片可渲染的结构。#879 起:
@@ -1455,6 +1455,8 @@ export interface ToolStepLine {
   objectHidden?: boolean
   end?: ToolStepEnd
   stat?: { additions: number; deletions: number }
+  /** I-02:运行中的 MCP 工具最近一次标准进度 —— 只有数字(有总量 = 百分比),服务端的话不上行。 */
+  progress?: string
 }
 
 /** 还没有展示规则的我方工具的通用动作名(#1576:来源三类的名字 ——「Code Puppy 内置」「Code Puppy 云」)。 */
@@ -1551,10 +1553,21 @@ export function videoProgressLineOf(part: ToolPart): { key: string; amount: stri
   if (frame) return { key: "codepuppy.timeline.video.frameUpload", amount: clock(frame.actualMs) }
 }
 
+/** I-02:标准 MCP 进度 → 步骤行尾的数字。有总量 = 0–100 的整数百分比;没有总量 = 计数本身(最多两位小数)。 */
+export function mcpProgressTextOf(part: ToolPart): string | undefined {
+  if (part.state.status !== "running") return undefined
+  const update = mcpProgress(metadataOf(part)[MCP_PROGRESS_KEY])
+  if (!update) return undefined
+  if (update.total !== undefined) return `${Math.min(100, Math.round((update.progress / update.total) * 100))}%`
+  return Number.isFinite(update.progress * 100) ? String(Math.round(update.progress * 100) / 100) : String(update.progress)
+}
+
 export function toolStepLineOf(part: ToolPart): ToolStepLine {
   const dispatch = toolCardDispatchOf(part)
   const head = toolCardHeadOf(part)
   const line: ToolStepLine = { name: dispatch.name, end: stepEndOf(part, dispatch, head) }
+  const progress = mcpProgressTextOf(part)
+  if (progress !== undefined) line.progress = progress
   const source = toolStepSourceOf(dispatch)
   if (source !== undefined) {
     // AC5:非我方 = 来源标记 + 工具名;没有动作名、没有参数、没有输出。

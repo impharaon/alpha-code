@@ -382,3 +382,37 @@ describe("buildAssembleRows — 装配弹窗(添加/AGENT/文件/扩展)", () =>
     expect(q2.groups.some((g) => g.label === "文件" && g.rows.length === 1)).toBe(true)
   })
 })
+
+// I-02: red if the `@` list stops offering connected MCP servers' resources and templates, or offers them in `+`.
+import { isUriTemplate, MCP_RESOURCE_ROWS, mcpResourceMention } from "./composer-autocomplete-core"
+describe("buildAssembleRows — MCP 资源节(I-02)", () => {
+  const base = { query: "", planOn: false, agentLocked: false, activeMode: null, subAgents: [], primaries: [], files: [], scope: "at" as const }
+  const resources = [
+    { server: "docs", name: "guide", uri: "docs://guide" },
+    { server: "docs", name: "record", uri: "docs://records/{id}" },
+    { server: "crm", name: "accounts", uri: "crm://accounts" },
+  ]
+  test("@ 列表在文件之后、扩展之前列出资源与模板;查询按名称 / URI / 服务过滤", () => {
+    const { groups, flat } = buildAssembleRows({ ...base, resources })
+    expect(groups.map((g) => g.label)).toEqual(["添加", "文件", "MCP 资源", "扩展"])
+    expect(flat.filter((r) => r.kind === "resource")).toEqual([
+      { kind: "resource", server: "docs", name: "guide", uri: "docs://guide", template: false },
+      { kind: "resource", server: "docs", name: "record", uri: "docs://records/{id}", template: true },
+      { kind: "resource", server: "crm", name: "accounts", uri: "crm://accounts", template: false },
+    ])
+    expect(buildAssembleRows({ ...base, resources, query: "crm" }).flat.filter((r) => r.kind === "resource").map((r) => r.kind === "resource" && r.name)).toEqual(["accounts"])
+    expect(buildAssembleRows({ ...base, resources, query: "records" }).flat.filter((r) => r.kind === "resource").map((r) => r.kind === "resource" && r.name)).toEqual(["record"])
+  })
+  test("「+」菜单与文件托盘不列资源;没有资源就没有这一节;最多列 MCP_RESOURCE_ROWS 条", () => {
+    for (const scope of ["plus", "files"] as const) expect(buildAssembleRows({ ...base, resources, scope }).flat.some((r) => r.kind === "resource")).toBe(false)
+    expect(buildAssembleRows(base).groups.some((g) => g.label === "MCP 资源")).toBe(false)
+    const many = Array.from({ length: MCP_RESOURCE_ROWS + 5 }, (_, i) => ({ server: "docs", name: `r${i}`, uri: `docs://r${i}` }))
+    expect(buildAssembleRows({ ...base, resources: many }).flat.filter((r) => r.kind === "resource")).toHaveLength(MCP_RESOURCE_ROWS)
+  })
+  test("插入的引用 = @服务:URI(与适配器的资源键同形);模板按 RFC 6570 的花括号认", () => {
+    expect(mcpResourceMention({ server: "docs", uri: "docs://guide" })).toBe("@docs:docs://guide")
+    expect(isUriTemplate("docs://records/{id}")).toBe(true)
+    expect(isUriTemplate("file:///a/b.md")).toBe(false)
+    expect(isUriTemplate("docs://{}")).toBe(false)
+  })
+})

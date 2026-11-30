@@ -545,16 +545,27 @@ export function v1ErrorData(message: string): { message: string; metadata?: { co
   return { message: parsed.text, ...(isNetFailureLayer(parsed.code) ? { metadata: { codepuppyNetLayer: parsed.code } } : {}) }
 }
 
-/** 2.x 的命令(只有名字和说明)与技能 → v1 Command。v1 引擎的 `/command` 把技能列成 source=skill 的命令。 */
+/**
+ * I-02:2.x 把每个 MCP prompt 注册成名为 `<server>:<prompt>` 的命令(两段都把 [^a-zA-Z0-9_-] 换成 `_`,
+ * packages/core/src/plugin/command.ts `mcpCommandName`),命令表本身不带来源;按已配置的 MCP 服务名认回来。
+ */
+function mcpPromptCommand(name: string, servers: ReadonlySet<string>): boolean {
+  const colon = name.indexOf(":")
+  return colon > 0 && colon < name.length - 1 && name.indexOf(":", colon + 1) < 0 && servers.has(name.slice(0, colon))
+}
+
+/** 2.x 的命令(只有名字和说明)与技能 → v1 Command。v1 引擎的 `/command` 把技能列成 source=skill 的命令、MCP prompt 列成 source=mcp。 */
 export function toV1Commands(
   commands: readonly CommandInfo[],
   skills: ReadonlyArray<{ id: string; description?: string }>,
+  mcpServers: readonly string[] = [],
 ): Command[] {
+  const servers = new Set(mcpServers.map((server) => server.replace(/[^a-zA-Z0-9_-]/g, "_")))
   return [
     ...commands.map((command) => ({
       name: command.name,
       description: command.description,
-      source: "command" as const,
+      source: mcpPromptCommand(command.name, servers) ? ("mcp" as const) : ("command" as const),
       template: "",
       hints: [],
     })),

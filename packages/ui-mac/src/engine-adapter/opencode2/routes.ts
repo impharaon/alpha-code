@@ -408,8 +408,13 @@ export const ROUTES: Translator<Opencode2Engine>["routes"] = {
   // ── 目录内的只读查询 ──
   "GET /agent": bind(async (context) => context.reply(toV1Agents((await context.api.agent.list(at(context))).data))),
   "GET /command": bind(async (context) => {
-    const [commands, skills] = await Promise.all([context.api.command.list(at(context)), context.api.skill.list(at(context))])
-    return context.reply(toV1Commands(commands.data, skills.data))
+    // I-02: the server list only labels MCP prompts; when it cannot be read the menu still lists every command.
+    const [commands, skills, servers] = await Promise.all([
+      context.api.command.list(at(context)),
+      context.api.skill.list(at(context)),
+      context.api.mcp.list(at(context)).then((list) => list.data.filter((server) => server.status.status === "connected").map((server) => server.name), () => []),
+    ])
+    return context.reply(toV1Commands(commands.data, skills.data, servers))
   }),
   "GET /provider": bind(async (context) => {
     const [providers, models, defaultModel] = await Promise.all([
@@ -422,8 +427,14 @@ export const ROUTES: Translator<Opencode2Engine>["routes"] = {
   "GET /mcp": bind(async (context) => context.reply(toV1McpStatus((await context.api.mcp.list(at(context))).data))),
   "GET /experimental/resource": bind(async (context) => {
     const catalog = (await context.api.mcp.resource.catalog(at(context))).data
+    // I-02: a resource template is listed like a resource whose `uri` is the template (RFC 6570 `{…}` still to fill).
     return context.reply(
-      Object.fromEntries(catalog.resources.map((resource) => [`${resource.server}:${resource.uri}`, { ...resource, client: resource.server }])),
+      Object.fromEntries([
+        ...catalog.resources.map((resource) => [`${resource.server}:${resource.uri}`, { ...resource, client: resource.server }] as const),
+        ...catalog.templates.map(
+          (template) => [`${template.server}:${template.uriTemplate}`, { ...template, uri: template.uriTemplate, client: template.server }] as const,
+        ),
+      ]),
     )
   }),
   "GET /vcs": bind(async (context) => {

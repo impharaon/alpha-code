@@ -144,9 +144,12 @@ const CHECKS: Record<string, (r: Replayed) => void> = {
   },
   "GET /agent": (r) => expect(r.body).toEqual(normalizeAgentList(r.raw(0).data)),
   "GET /command": (r) => {
+    // Parallel catalog requests can finish in any order; identify their real samples by route.
+    const commands = CASES["GET /command"]!.upstream.findIndex((exchange) => exchange.path.split("?")[0] === "/api/command")
+    const skills = CASES["GET /command"]!.upstream.findIndex((exchange) => exchange.path.split("?")[0] === "/api/skill")
     expect(r.body.map((command: any) => [command.name, command.source])).toEqual([
-      ...r.raw(0).data.map((command: any) => [command.name, "command"]),
-      ...r.raw(1).data.map((skill: any) => [skill.id, "skill"]),
+      ...r.raw(commands).data.map((command: any) => [command.name, "command"]),
+      ...r.raw(skills).data.map((skill: any) => [skill.id, "skill"]),
     ])
   },
   "GET /mcp": (r) =>
@@ -154,7 +157,10 @@ const CHECKS: Record<string, (r: Replayed) => void> = {
       r.raw(0).data.map((server: any) => [server.name, server.status.status]),
     ),
   "GET /experimental/resource": (r) =>
-    expect(Object.keys(r.body)).toEqual(r.raw(0).data.resources.map((resource: any) => `${resource.server}:${resource.uri}`)),
+    expect(Object.keys(r.body)).toEqual([
+      ...r.raw(0).data.resources.map((resource: any) => `${resource.server}:${resource.uri}`),
+      ...r.raw(0).data.templates.map((template: any) => `${template.server}:${template.uriTemplate}`), // I-02
+    ]),
   "POST /mcp/:name/connect": (r) => {
     expect(sentTo(r, "POST", `/api/experimental/mcp/${pathOf(r).split("/")[2]}/connect`)).toBeDefined()
     expect(r.body).toBe(true)
@@ -454,4 +460,25 @@ describe("#1697 事件表里每种事件都有用例(设计 §4.10 c)", () => {
   })
 
   for (const type of Object.keys(EVENT_CHECKS).sort() as ContractEventType[]) test(`回放事件 ${type}`, () => EVENT_CHECKS[type]!())
+})
+
+// I-02: the sampled catalog has no templates, so this pins them with a stand-in upstream. Red if the route drops the
+// templates again (the composer's `@` list then never offers them).
+test("GET /experimental/resource lists resource templates next to resources, keyed and shaped like a resource", async () => {
+  const catalog = {
+    resources: [{ server: "docs", name: "guide", uri: "docs://guide", mimeType: "text/markdown" }],
+    templates: [{ server: "docs", name: "record", uriTemplate: "docs://records/{id}", description: "One record" }],
+  }
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(new Request(input, init).url)
+    if (url.pathname === "/api/mcp/resource") return Response.json({ location: { directory: "/tmp/proj" }, data: catalog })
+    return new Response(`unexpected ${url.pathname}`, { status: 500 })
+  }) as typeof globalThis.fetch
+  const engineFetch = createEngineFetch({ isEngineOrigin: (origin) => origin === ENGINE, fetch })
+  const response = await engineFetch(`${ENGINE}/experimental/resource?directory=%2Ftmp%2Fproj`)
+  expect(response.status).toBe(200)
+  expect(await response.json()).toMatchObject({
+    "docs:docs://guide": { name: "guide", uri: "docs://guide", mimeType: "text/markdown", client: "docs" },
+    "docs:docs://records/{id}": { name: "record", uri: "docs://records/{id}", description: "One record", client: "docs" },
+  })
 })

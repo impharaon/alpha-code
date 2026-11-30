@@ -613,6 +613,7 @@ function ToolEnd(props: {
               <Show when={waited()} fallback={t("codepuppy.timeline.toolRunning")}>
                 {(ms) => <span data-codepuppy-step-waited>{waitedText(ms())}</span>}
               </Show>
+              <Show when={!props.group && props.line?.progress}>{(text) => <span data-codepuppy-step-progress>{text()}</span>}</Show>
             </Show>
             <Show when={pending()}>{t("codepuppy.timeline.toolPending")}</Show>
           </>

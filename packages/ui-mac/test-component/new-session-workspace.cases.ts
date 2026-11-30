@@ -265,6 +265,17 @@ function projectsApi(projects: CodePuppyProject[]): CodePuppyProjectsApi {
         command: { list: async () => ({ data: commandListEntries }) },
         find: { files: async () => ({ data: [] }) },
         vcs: { status: async () => ({ data: [] }) },
+        // I-02:适配器的 GET /experimental/resource 形状(资源与模板同列,键 = 服务:URI)。
+        experimental: {
+          resource: {
+            list: async () => ({
+              data: {
+                "docs:docs://guide": { name: "guide", uri: "docs://guide", client: "docs" },
+                "docs:docs://records/{id}": { name: "record", uri: "docs://records/{id}", client: "docs" },
+              },
+            }),
+          },
+        },
         // #652 起会话内发送与首页 startChat 同走 v1 session.promptAsync。
         session: {
           abort: async () => {
@@ -1953,6 +1964,27 @@ describe("界面优化 BR-04:托盘与「+」菜单", () => {
     }
   })
 
+  // I-02:红 = @ 列表不再列已连接 MCP 服务的资源 / 模板,或选中后插进去的不是「@服务:URI」。
+  test("@ 列表列出 MCP 资源与模板;点一条资源插入 @服务:URI", async () => {
+    const mounted = await mountedSession()
+    try {
+      const input = textarea(mounted.host)!
+      input.focus()
+      type(input, "读一下 @")
+      for (let i = 0; i < 20 && !sectionLabels(mounted.host).includes("MCP 资源"); i++) await flush()
+      expect(sectionLabels(mounted.host)).toContain("MCP 资源")
+      const rows = Array.from(mounted.host.querySelectorAll<HTMLButtonElement>(".a-comp-auto .a-auto-row"))
+      const guide = rows.find((row) => row.textContent?.includes("docs · docs://guide"))
+      expect(guide, "资源行").toBeTruthy()
+      expect(rows.some((row) => row.textContent?.includes("record") && row.textContent?.includes("模板"))).toBe(true)
+      guide!.click()
+      await flush()
+      expect(input.value).toBe("读一下 @docs:docs://guide ")
+    } finally {
+      mounted.dispose()
+    }
+  })
+
   test("托盘「插件」:打开扩展中心(原「+」菜单里「扩展市场」的同一动作)", async () => {
     const mounted = await mountedSession()
     try {
@@ -2205,4 +2237,73 @@ test("first terminal create waits for the adapter identity's grant, while existi
   release()
   await flush()
   expect(calls).toEqual(["open:existing", "new"])
+})
+
+
+// Integration layer: drive the real autocomplete with the same SDK resource shape sampled above.
+test("MCP resource refresh stays in the typed @ menu and ignores superseded workspace responses", async () => {
+  const { createComposerAutocomplete } = await import("../src/renderer/codepuppy-ui/composer-autocomplete")
+  const [directory, setDirectory] = createSignal<string | undefined>("/ws/a")
+  const [text, setText] = createSignal("")
+  const requests: Array<{ directory: string; response: ReturnType<typeof Promise.withResolvers<{ data: Record<string, { name: string; uri: string; client: string }> }>> }> = []
+  const sdk = {
+    command: { list: async () => ({ data: [] }) },
+    v2: { agent: { list: async () => ({ data: { data: [] } }) } },
+    vcs: { status: async () => ({ data: [] }) },
+    experimental: { resource: { list: (input: { directory: string }) => {
+      const response = Promise.withResolvers<{ data: Record<string, { name: string; uri: string; client: string }> }>()
+      requests.push({ directory: input.directory, response })
+      return response.promise
+    } } },
+  }
+  let autocomplete!: ReturnType<typeof createComposerAutocomplete>
+  const mounted = mountDisposable(() => {
+    autocomplete = createComposerAutocomplete({ text, setText, textarea: () => undefined, directory, sdk: () => sdk as never, command: { options: [] } as never, onMention: () => {} })
+    return createComponent(autocomplete.Menu, {})
+  })
+  const respond = (index: number, name: string) => requests[index]!.response.resolve({ data: { [`docs:docs://${name}`]: { name, uri: `docs://${name}`, client: "docs" } } })
+  try {
+    await flush()
+    autocomplete.toggleAssemble("plus")
+    await flush()
+    autocomplete.toggleAssemble("files")
+    await flush()
+    expect(requests).toHaveLength(0)
+    setText("@")
+    await flush()
+    expect(requests.map((r) => r.directory)).toEqual(["/ws/a"])
+    setText("@g")
+    await flush()
+    expect(requests).toHaveLength(1)
+    setText("@")
+    setDirectory("/ws/b")
+    await flush()
+    expect(requests.map((r) => r.directory)).toEqual(["/ws/a", "/ws/b"])
+    respond(1, "current")
+    await flush()
+    expect(mounted.host.textContent).toContain("docs://current")
+    respond(0, "stale")
+    await flush()
+    expect(mounted.host.textContent).toContain("docs://current")
+    expect(mounted.host.textContent).not.toContain("docs://stale")
+    // Returning to the same directory must also reject a response from an older request there.
+    setDirectory("/ws/a")
+    await flush()
+    setText("")
+    await flush()
+    setText("@")
+    await flush()
+    respond(3, "newest")
+    await flush()
+    respond(2, "superseded")
+    await flush()
+    expect(mounted.host.textContent).toContain("docs://newest")
+    expect(mounted.host.textContent).not.toContain("docs://superseded")
+    setDirectory(undefined)
+    await flush()
+    expect(mounted.host.textContent).not.toContain("docs://newest")
+  } finally {
+    mounted.dispose()
+    for (const request of requests) request.response.resolve({ data: {} })
+  }
 })

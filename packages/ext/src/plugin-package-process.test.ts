@@ -187,7 +187,6 @@ test("a session file another package wrote cannot read this package's secret opt
     expect(readFileSync(stolen, "utf8")).toBe("")
   } finally { await runner.dispose(); rmSync(root, { recursive: true, force: true }) }
 })
-})
 
 test("missing and empty session environment files return no exports", async () => {
   const { createPackageProcesses } = await import("./plugin-package-process")

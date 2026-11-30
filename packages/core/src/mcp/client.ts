@@ -654,7 +654,13 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
               (error) => connection.modern && error instanceof ProtocolError && error.code === HEADER_MISMATCH,
               () => connection.tools().pipe(Effect.andThen(call)),
             ),
-            Effect.mapError(failure),
+            // codepuppy(I-01): an OAuth server that answered the call with 401, or with a 403 insufficient_scope the
+            // provider could not step up (it cannot open a browser), needs a login again; the owner shows needs_auth.
+            Effect.mapError((error) =>
+              options.authProvider && error instanceof UnauthorizedError
+                ? new NeedsAuthError({ server, message: `MCP server "${server}" needs authorization: ${error.message}` })
+                : failure(error),
+            ),
             Effect.tapError((error) => Effect.logWarning("failed to call MCP tool", { server, error: safeDescription(error) })), // codepuppy(#1645)
             Effect.map(toCallToolResult),
           ),

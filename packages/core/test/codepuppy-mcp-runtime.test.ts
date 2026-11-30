@@ -82,7 +82,12 @@ const toolsFile = (tools: unknown[]) => {
 const unused = () => Effect.die("unused integration service")
 
 /** The production MCP service over the given configured servers (the upstream mcp.test.ts wiring). */
-const mcpLayer = (servers: Record<string, unknown>, busLayer = Layer.mock(Bus.Service, { subscribe: () => Stream.never, publish: (definition: any, data: any) => Effect.succeed({ id: "evt", type: definition.type, data } as never) })) =>
+const mcpLayer = (
+  servers: Record<string, unknown>,
+  busLayer = Layer.mock(Bus.Service, { subscribe: () => Stream.never, publish: (definition: any, data: any) => Effect.succeed({ id: "evt", type: definition.type, data } as never) }),
+  // I-01: a stored credential and the integration editor, for the OAuth cases.
+  overrides: { credential?: object; transform?: (edit: (editor: any) => void) => unknown } = {},
+) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const bus = yield* Bus.Service
@@ -107,12 +112,12 @@ const mcpLayer = (servers: Record<string, unknown>, busLayer = Layer.mock(Bus.Se
         busLayer,
         Layer.mock(Integration.Service, {
           revision: () => 0,
-          transform: () => Effect.succeed({ dispose: Effect.void }),
+          transform: overrides.transform ?? (() => Effect.succeed({ dispose: Effect.void })),
           connection: { active: unused, resolve: unused, key: unused, external: unused, activate: unused, update: unused, remove: unused, status: unused },
           oauth: { connect: unused, status: unused, complete: unused, cancel: unused },
           command: { connect: unused, status: unused, cancel: unused },
         } as never),
-        Layer.mock(Credential.Service, { list: () => Effect.succeed([]) } as never),
+        Layer.mock(Credential.Service, (overrides.credential ?? { list: () => Effect.succeed([]) }) as never),
         hostEnvironmentLayer,
       ),
     ),
@@ -567,6 +572,85 @@ describe("I-01: an elicitation the user declined or dismissed", () => {
       }).pipe(Effect.ensuring(Effect.sync(server.stop))),
     )
   }
+})
+
+// ── I-01: OAuth 2.1 step-up (403 insufficient_scope) on a tool call ──────────────────────────────────────────────
+// Red if the server stays connected after a call the server refused for scope (the user is never asked to sign in
+// again), or if the next login asks for the same scope as before (signing in again cannot fix the call).
+describe("I-01: a tool call refused for insufficient scope", () => {
+  const guarded = () => {
+    const seen = { calls: 0 }
+    const build = async () => {
+      const server = new McpServer({ name: "codepuppy-guarded", version: "1.0.0" }, { capabilities: { tools: {} } })
+      server.setRequestHandler("tools/list", async () => ({ tools: [{ name: "write", inputSchema: { type: "object", properties: {} } }] }) as never)
+      const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: () => crypto.randomUUID(), enableJsonResponse: true })
+      await server.connect(transport)
+      return transport
+    }
+    let current: ReturnType<typeof build> | undefined
+    const http = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: async (request) => {
+        const url = new URL(request.url)
+        const origin = url.origin
+        if (url.pathname.startsWith("/.well-known/oauth-protected-resource"))
+          return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin] })
+        if (url.pathname === "/.well-known/oauth-authorization-server")
+          return Response.json({
+            issuer: origin,
+            authorization_endpoint: `${origin}/authorize`,
+            token_endpoint: `${origin}/token`,
+            response_types_supported: ["code"],
+            code_challenge_methods_supported: ["S256"],
+          })
+        const body: any = request.method === "POST" ? await request.clone().json().catch(() => undefined) : undefined
+        if (body?.method === "tools/call") {
+          seen.calls += 1
+          return new Response("insufficient scope", {
+            status: 403,
+            headers: { "WWW-Authenticate": `Bearer error="insufficient_scope", scope="files:write", resource_metadata="${origin}/.well-known/oauth-protected-resource"` },
+          })
+        }
+        return (await (current ??= build())).handleRequest(request)
+      },
+    })
+    return { seen, url: `http://127.0.0.1:${http.port}/mcp`, stop: () => http.stop(true) }
+  }
+  const server = guarded()
+  const stored = new Credential.Info({
+    id: Credential.ID.make("cred_stepup"),
+    integrationID: Integration.ID.make("mcp_stepup"),
+    label: "guarded",
+    value: {
+      type: "oauth",
+      methodID: Integration.MethodID.make("mcp_stepup"),
+      access: "token",
+      refresh: "",
+      expires: 0,
+      metadata: { serverUrl: server.url, tokenType: "Bearer", scope: "files:read", client: { client_id: "registered" } },
+    },
+  })
+  const login: { authorize?: () => import("effect").Effect.Effect<{ url: string }, Error> } = {}
+  testEffect(
+    mcpLayer({ guarded: new ConfigMCP.Remote({ type: "remote", url: server.url }) }, undefined, {
+      credential: { list: () => Effect.succeed([stored]), get: () => Effect.succeed(stored), update: () => Effect.void, remove: () => Effect.void },
+      transform: (edit) => {
+        edit({ update: (_id: unknown, change: (ref: object) => void) => change({}), method: { update: (method: any) => void (login.authorize = method.authorize) } })
+        return Effect.succeed({ dispose: Effect.void })
+      },
+    }),
+  ).live("the server shows needs_auth, and the next login asks for the wider scope", () =>
+    Effect.gen(function* () {
+      yield* connected("guarded")
+      const exit = yield* (yield* Mcp.Service).callTool({ server: "guarded", name: "write", args: {} }).pipe(Effect.exit)
+      expect(server.seen.calls).toBe(1)
+      expect(String(Exit.isFailure(exit) ? exit.cause : "")).toContain("needs authorization")
+      yield* until(statusOf("guarded").pipe(Effect.map((s: any) => (s?.status === "needs_auth" ? s : undefined))), "needs_auth")
+      const started = yield* Effect.scoped(login.authorize!())
+      expect(new URL(started.url).searchParams.get("scope")?.split(" ").sort()).toEqual(["files:read", "files:write"])
+    }).pipe(Effect.ensuring(Effect.sync(server.stop))),
+  )
 })
 
 // ── #1563 AC6 at the retry after a recovered session (review R1 #3) ──────────────────────────────────────────────

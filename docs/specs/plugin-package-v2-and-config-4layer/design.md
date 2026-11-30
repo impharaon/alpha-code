@@ -7,8 +7,8 @@ status: draft
 spec: ""                 # 内部工作,无 spec。来源:impharaon/alpha-work INT-mcp-and-plugin-platform I-08、I-10 与 INT-unified-config I-05(owner 2026-11-30 U-02)
 spec_version: ""
 review:
-  rounds: 1              # 第 1 轮 Gemini 4 Neon xhigh 跨家族对抗审计 = REVISE(6 Blocker / 4 Major / 4 Minor),本版逐条处置,待复审
-  reviewed_sha: "eb6e97c656"
+  rounds: 2              # 第 1 轮 REVISE(6B/4M/4m,eb6e97c656);第 2 轮聚焦复审 REVISE(4B/3M/5m,0faf7e5644),本版逐条处置,待复核
+  reviewed_sha: "0faf7e5644"
   verdict: ""
 owners: [owner]
 last_reviewed: 2026-11-30
@@ -33,7 +33,7 @@ last_reviewed: 2026-11-30
   [Scope 13 H-7/H-8/H-9/M-3](https://github.com/impharaon/alpha-work/blob/7ecd2f3af66eb188620352328d0967dba66b1eb3/governance/audits/2026-11-30-full-portfolio/scope-13-unified-configuration.md);
   ADR-019、ADR-028、ADR-040、ADR-044、ADR-048;已批设计 DESIGN-stored-credentials-fence、DESIGN-engine-config-fence、
   DESIGN-upgrade-extension-manifest、DESIGN-upgrade-bootstrap-config(本设计与它们的交界与改动逐条在 §10)。
-- 本版是第 1 轮审查后的修订:依据审计报告的 finding 编号 B1–B6 / M1–M4 / m1–m4,处置逐条在 §10 下表。
+- 本版是第 2 轮审查后的修订:第 1 轮 finding B1–B6 / M1–M4 / m1–m4 与第 2 轮 finding R2-B1–B4 / R2-M1–M3 / R2-m1–m5 及跨设计对齐一条,处置逐条在 §10 下表。
 
 ## 2. 地面真相
 
@@ -94,8 +94,12 @@ last_reviewed: 2026-11-30
   (`codepuppy-builtin-policy.ts:63-64`)、`instructions/` 与 `ecosystem-import.json`(`ecosystem-import.ts:162,207`);base 下按环境分文件:
   `mcp-servers/<env>.json`、`custom-providers/<env>.json`、`project-trust/<env>.json`、`fence-workspaces/<env>.json` 与 `<env>-write-locations.json`
   (`process-fence-workspaces.ts:51-62`)、`endpoint-route/<env>`(`codepuppy-endpoints.ts:198-202`,以 `{file:}` 交给引擎)、
-  `connector-config/<env>/<name>/<ver>` 与 `connector-secrets/<env>/<name>/<ver>`(`official-connector-resources.ts:92-93`);跨环境共享 `cas/`。
-  启动时一次性预建 `env/{dev,prod,beta}` 三个目录(`codepuppy-environment.ts:174,256-262`)。
+  `connector-config/<env>/<name>/<ver>` 与 `connector-secrets/<env>/<name>/<ver>`(`official-connector-resources.ts:92-93`)、
+  `egress-grants/sites.<env>.json`(记住的出网站点,`egress-grant-truth.ts:16-17`)与 `egress-grants/passes.<env>.jsonl`(出网放行记录,追加写,
+  `network-egress-passes.ts:8`)—— 二者主进程独占(`egress-grant-records.ts:1,10-37`,经 `index.ts:1033-1034` 挂入;读端 `egress-grant-truth.ts`
+  零写盘,写端 `egress-grant-truth-write.ts`);跨环境共享 `cas/`。另有读者按 base 直接拼路径:`official-connector-recipes.ts:48-52` 读
+  `fence-workspaces/<env>.json`、`codepuppy-credential-table.ts:25` 用 `codepuppyGlobalRoot()`。启动时一次性预建 `env/{dev,prod,beta}` 三个目录
+  (`codepuppy-environment.ts:174,256-262`)。
 - **P-16 统一插件包文法已存在。** `shared/host-extension-package-contract/plugin-package.ts:161` `PluginPackage`(`codepuppy.plugin-package.v1`):
   `Entry`(`:115`)覆盖 skill / command / agent(带 `Invocation`,`:43`)、stdio 与 http/sse MCP(`timeouts`、`forwardEnvironment`、`floatingVersion`、
   `oauth: false | LoginNeed`)、hook(`matcher` / `if` / `timeoutSeconds` / `onFailure` / `order` / `scope`,`:84`)、monitor(`when`)、lsp
@@ -116,6 +120,18 @@ last_reviewed: 2026-11-30
 - **P-21 alpha-web 发布链的两处硬约束。** ECS 远端没有 `node_modules`,只收 3 个文件 `deploy/catalog-switch.mjs`、`scripts/lib/catalog-intake-core.mjs`、
   `scripts/lib/catalog-channels-core.mjs`(`scripts/catalog-publish.mjs:50`),`catalog-switch.mjs:28` 从 intake-core import `canonicalJsonBytes`;
   发布前比对已发布集合,任一已发布路径在候选里缺失 ⇒ `E_IMMUTABLE_REMOVED`(`scripts/lib/catalog-publish-core.mjs:204`)。
+- **P-22 凭据引用判定按身份命中,单文件存放点靠文件自身的 `dev:ino`。** `credentialReferenceGuard`(`process-fence-plan.ts:647`)的判定集 =
+  每条存放点规则路径的 `dev:ino` ∪ 调用方交入的 `fileIdentities`;对候选路径取 realpath 后逐级向上比对。工作区里指向一个单文件存放点
+  (今天 `codepuppy.env`)的**硬链接**没有任何祖先落在存放点下,只能靠该文件自己的 `dev:ino` 命中 —— 今天它是规则路径本身。
+  `connectorCredentials`(`package-mcp-activation.ts:226-235`)以 `readCredentialTable` 收集的读表文件身份作 `fileIdentities`。
+  判据 `process-fence-credential-stores.test.ts:53-81`(硬链接到 `codepuppy.env` 与到目录存放点内文件均判 true)。
+- **P-23 identity / behavior 由 sidecar 写。** `codepuppy-config-injection.ts:235` 在 `injectCodePuppyConfig` 内 `fs.writeFileSync` 写
+  `<userData>/codepuppy-{identity,behavior}.md`;调用点 `sidecar.ts:327`,而 `sidecar.ts` 顶层 `getParentPort()`,即 sidecar 进程。
+- **P-24 ext 运行期还读包级的四样东西。** `installed.description.provider` / `.name`(`plugin-package-hooks.ts:84-85`,claude-code 指令命名)、
+  逐条目的引擎名 `installed.hostNames[entry.id]`(`plugin-package-hooks.ts:248,355`、`plugin-package-skills.ts:43,51`、`plugin-package-invocation.ts:81`,
+  今天来自 `ext-store/<key>/current.json` 的 `hostNames`)、选项定义 `description.options`(`publicPluginOption`,`installed-plugin-settings.ts:34-39`,
+  调用于 `plugin-package-hooks.ts:399`)与选项值 `PluginOptionValues = Record<string, string | number | boolean | { secret: string }>`
+  (`installed-plugin-settings.ts:7`;敏感选项存 `{ secret }` 占位,值只经 `secretRefs` 取,`plugin-package-hooks.ts:150`)。
 
 ## 4. 接口契约
 
@@ -143,6 +159,7 @@ last_reviewed: 2026-11-30
     automations/                      自动化任务(文件形状不变)
     fence/                            workspaces.json、write-locations.json(形状不变)
     custom-providers.json             自定义节点记录(§4.4)
+    egress/                           sites.json(记住的出网站点)、passes.jsonl(出网放行记录,追加写);形状不变,主进程独占
     ecosystem-import.json             生态导入一次性标记(形状不变)
     ui/<storeName>                    前端通用 store(IPC 名不变)
     app.json                          AppStateV1:一次性标记与待取回的云任务(§4.4)
@@ -173,8 +190,8 @@ last_reviewed: 2026-11-30
 | `codepuppy-live-models.json`、`codepuppy-byok-catalog.json`、`codepuppy-applied-catalog.json` | `cache/models/`;旧文件删 |
 | `remote-catalog.json`、目录通道缓存 | `cache/catalog/`(载荷字节);序号、版本与指针摘要进 `packages.db` `channel_state`;旧文件删 |
 | `codepuppy-shell-env.json` | `cache/shell-env.json`(0600);旧文件删 |
-| `codepuppy-engine-config/`、`codepuppy-behavior.md`、`codepuppy-identity.md` | `state/engine/`;旧位置删 |
-| `pinned-files/`、`connector-launchers/`、`connector-runtime/`、`first-party-cache/`、`document-runtime/` | `runtimes/<同名>`;旧位置删 |
+| `codepuppy-engine-config/`、`codepuppy-behavior.md`、`codepuppy-identity.md` | `state/engine/`;旧位置删。identity / behavior 今天由 sidecar 写(P-23),而 `state/` 在 CF 里拒写:二者改由**主进程**在拉起 sidecar 之前写好(与 S14 的 I-45 同一方向),搬路径与改写方是同一个改动,不得分开落地 |
+| `pinned-files/`、`connector-launchers/`、`connector-runtime/`(其下 `first-party-cache/` 随之,`connector-launchers.ts:186`)、`document-runtime/` | `runtimes/<同名>`;旧位置删 |
 | `codepuppy-db-backups/` | `state/backups/`;1A 改名 / 1B 删 |
 | `codepuppy-surfaces.json` | `settings.json` `.surfaces`;旧文件删 |
 | `codepuppy-auth.json` | `credentials/auth.json`;1A:仅当内容为 `{ v: 1, enc }` 时改名,`plain` 形态删;1B 删 |
@@ -193,6 +210,7 @@ last_reviewed: 2026-11-30
 | `codepuppy-state/fence-workspaces/<env>.json`、`<env>-write-locations.json` | `state/fence/workspaces.json`、`state/fence/write-locations.json`(形状不变);旧根删 |
 | `codepuppy-state/endpoint-route/<env>` | `state/engine/endpoint-route`(仍以 `{file:}` 交给引擎);旧根删 |
 | `codepuppy-state/custom-providers/<env>.json` | `state/custom-providers.json`(§4.4);旧根删 |
+| `codepuppy-state/egress-grants/sites.<env>.json`、`passes.<env>.jsonl` | `state/egress/sites.json`、`state/egress/passes.jsonl`(形状不变;读写方仍是 `egress-grant-{truth,truth-write,records}.ts` 与 `network-egress-passes.ts`,只换路径来源为 `layoutPaths`);旧根删 |
 | `codepuppy-state/connector-config/<env>/…`、`connector-secrets/<env>/…` | `state/connectors/…`、`credentials/connectors/…`;旧根删 |
 | `<project>/.codepuppy/installs.json` | `packages.db`(项目作用域行,§4.3);旧文件删(该项目首次被打开时) |
 | `<project>/.codepuppy/codepuppy.jsonc` | 不动(用户 / 仓库所有);安装器只在其中维护本账本投影出的条目(§4.5) |
@@ -200,7 +218,8 @@ last_reviewed: 2026-11-30
 
 路径的唯一来源:`user-data-layout.ts` 改为导出四层路径函数 `layoutPaths(userDataPath): LayoutPaths`(字段与上树一一对应,含上表「根下保留」
 各项的名字,供一次性清理与 `data-clear` 判定),仍保持零依赖(其 AC8 不变)。任何模块不得自行拼上述路径。`codepuppy-environment.ts` 退化为
-「本进程是哪个环境」(由渠道决定),不再建任何目录;`codepuppyGlobalRoot()` / `casBaseRoot` 的全部调用方改用 `layoutPaths`。
+「本进程是哪个环境」(由渠道决定),不再建任何目录;`codepuppyGlobalRoot()` / `casBaseRoot` / `resolveCodePuppyStateBase()` 的全部调用方
+(含 P-15 末尾两个直接拼路径的读者)改用 `layoutPaths`。
 
 ### 4.2 `PluginPackageV2`(`@codepuppy/kernel`,新包 `packages/codepuppy-kernel/`)
 
@@ -298,9 +317,10 @@ CREATE TABLE packages (
 );
 CREATE TABLE package_files (                                 -- 内容目录的节点表(= TreeNode),供落盘校验与 GC;无引用即在 commit 事务内删
   content_digest TEXT NOT NULL, path TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('directory','file','symlink')), mode INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('directory','file','symlink')), mode INTEGER,   -- 与 TreeNode 一致:symlink 无 mode
   bytes INTEGER, digest TEXT, target TEXT,
-  PRIMARY KEY (content_digest, path)
+  PRIMARY KEY (content_digest, path),
+  CHECK ((kind = 'symlink' AND mode IS NULL AND target IS NOT NULL) OR (kind <> 'symlink' AND mode IS NOT NULL AND target IS NULL))
 );
 CREATE TABLE components (                                    -- 条目归属 = owner 集合(沿用 V3 claims 语义,每行一个 owner)
   pkg        INTEGER NOT NULL REFERENCES packages(pkg) ON DELETE CASCADE,
@@ -351,7 +371,7 @@ CREATE TABLE tx_log (                                        -- 取代 ext-tx/ j
   op TEXT NOT NULL CHECK (op IN ('install','update','uninstall','set-state','save-config','report-crash')),
   state TEXT NOT NULL CHECK (state IN ('prepared','committed','done','aborted')),
   staging_dir TEXT,
-  prepared_secret_dirs_json TEXT NOT NULL DEFAULT '[]',      -- 本 tx 将要新建的凭据代目录(建目录之前登记,§5)
+  prepared_secret_dirs_json TEXT NOT NULL DEFAULT '[]',      -- 本 tx 新建的凭据代目录:prepare 中每建一个之前经 Staging.registerSecretDir 追加(§5)
   after_commit_json TEXT NOT NULL DEFAULT '[]',              -- AfterCommit 动作数组;不含任何待删路径
   created_at TEXT NOT NULL, finished_at TEXT
 );
@@ -368,11 +388,21 @@ CREATE TABLE tx_log (                                        -- 取代 ext-tx/ j
 
 ```ts
 export type PackagesStore = {
-  /** 全部写操作串行进同一队列;commit 在一个 BEGIN IMMEDIATE 事务里跑;返回于 after-commit 的 (a)(b) 完成之后(§5) */
+  /** 全部写操作串行进同一队列;commit 在一个 BEGIN IMMEDIATE 事务里跑。一个操作在队列里占位到 after-commit (a)–(e) 全部完成
+   *  (或在 commit 之前失败并收尾为 aborted)为止,mutate() 也在此时才返回;下一个操作不会与它的 (d) gc 交错(§5) */
   mutate<T>(op: TxOp, prepare: (tx: Staging) => Promise<Prepared>, commit: (db: Writer, prepared: Prepared) => CommitResult<T>): Promise<T>
   read<T>(fn: (db: Reader) => T): T
   recover(): RecoveryReport          // 启动时一次,在引擎启动之前,见 §5
-  close(): void                      // wal_checkpoint(TRUNCATE) 后关闭;之后任何调用抛 closed。data-clear 删 state/ 前调用
+  /** 先拒收新的 mutate(抛 closed),再等队列排空(在途与已排队的操作各自到 (e) 或 aborted),然后 wal_checkpoint(TRUNCATE) 并关闭。
+   *  data-clear 删 state/ 前 await 它 */
+  close(): Promise<void>
+}
+export type Staging = {
+  readonly txId: string
+  readonly dir: string               // state/staging/<txId>/,begin 时已登记进 tx_log.staging_dir
+  /** 在 mkdir 一个凭据代目录之前调用:用一个独立的小事务把 dir 追加进本 tx 的 tx_log.prepared_secret_dirs_json,提交后才返回。
+   *  dir 必须恰为 credentials/mcp/<server>/<txId> 或 credentials/packages/<packageKey>/<txId>(本 tx 的 txId),否则抛 integrity */
+  registerSecretDir(dir: string): void
 }
 export type AfterCommit =                                        // 只描述动作,不携带待删路径
   | { kind: "credential-push" }                                  // 本 tx 写或删了凭据:I-57 推送并等回执
@@ -400,7 +430,9 @@ export type UserSettingsV1 = {
 }
 // state/app.json
 export type AppStateV1 = { v: 1; cloudScheduleLastPull?: string; newLayoutSeeded?: boolean; customAgentsSeeded?: boolean; cloudPendingRuns: unknown[] }
-// state/custom-providers.json —— custom-provider-truth.ts 是唯一读写方(writeLayerFile);provider-lifecycle.ts、network-egress-derived.ts 经它读,API 不变
+// state/custom-providers.json —— 读写拆分照今天三文件,全归 lane L:custom-provider-truth.ts 只读与校验、零写盘(custom-provider-truth-write.test.ts
+//   判它不进 sidecar 写盘闭包);custom-provider-truth-write.ts 是唯一写方,改调 writeLayerFile;custom-provider-records.ts 的路径改由 layoutPaths 给出。
+//   provider-lifecycle.ts、network-egress-derived.ts 经读端读,API 不变
 export type CustomProvidersV1 = { v: 1; providers: CustomProviderRecord[] }   // custom-provider-truth.ts:41-49 原类型(含 compat、imageInput)
 ```
 
@@ -434,15 +466,22 @@ export type ExtensionRuntimeSnapshotV1 = {
   enabledSkillDirs: Array<{ scope: "global" | { scopeKey: string }; dir: string }>
   packages: Array<{
     packageId: PackageId
+    provider: Provider | "bundled"                           // = manifest.provider(P-24:claude-code 指令命名)
+    name: string                                             // = manifest.name
     scope: "global" | { scopeKey: string; projectPath: string }
     manifestDigest: Sha256
     packageRoot: string                                      // 绝对路径:copy ⇒ state/packages/<hex>;link ⇒ link_root
     pluginData: string                                       // 今天 InstalledPluginSettingsV1.dataHome 的同一值
     hostCode: boolean
-    entries: Array<{ entry: EntryV2; enabled: boolean; tripped: boolean }>   // 条目原样:command / args / event / matcher / handler / server …
+    entries: Array<{
+      entry: EntryV2                                         // 条目原样:command / args / event / matcher / handler / server …
+      hostName?: string                                      // 该条目在引擎里的名字(MCP 服务器键 / 技能目录名…),今天 hostNames[entry.id],见 P-24;未投影进引擎的条目缺省
+      enabled: boolean; tripped: boolean
+    }>
     secrets: SecretNeed[]                                    // 包的密钥声明原样
-    options: Record<string, string | number | boolean>      // 非密钥值(package_options)
-    secretRefs: Record<string, string>                       // SecretNeed.id → credentials/ 下的 {file:} 引用;不含值
+    optionDefs?: Record<string, PluginOption>                // = manifest.options(publicPluginOption 判 sensitive 与取 default 用)
+    options: Record<string, string | number | boolean | { secret: string }>   // = 今天 PluginOptionValues(package_options);敏感选项只存 { secret } 占位
+    secretRefs: Record<string, string>                       // SecretNeed.id → credentials/ 下的 {file:} 引用;不含值;选哪一份见 §4.7
     grants: string[]
   }>
 }
@@ -463,6 +502,8 @@ export type PackageCrashReport = { type: "package.crash"; packageId: PackageId; 
 - 四层内每一次写都经 `writeLayerFile(path, data)`(`user-data-layout.ts` 旁的新函数,内部即 `writeFileAtomicSync(path, data, { mode: 0o600 })` + 写后
   `chmod 0o600` 兜既有文件);目录以 `0o700` 建。写失败抛出,原文件保持原样(原子写的性质)。`packages.db` 的文件模式见 §4.3「打开」。
   审计 H-9 列出的 9 处裸写与 `savePkce`(P-03)全部改走它;`core/src/config.ts:450` 的跨进程锁不在本设计(引擎侧,另议)。
+  两处不是整份替换的写照旧、只收权限:`packages.db`(§4.3)与追加写的 `state/egress/passes.jsonl`(保留 `egress-grant-records.ts:25-35` 的
+  追加与截断修复语义,`appendFileSync` 带 `mode: 0o600`,父目录 `0o700`)。
 - Windows:`mode` 在 NTFS 上无效。`credentials/` 的保护靠 safeStorage(DPAPI)密文 + 目录只在用户 profile 下(ADR-026 §5 诚实降级口径);
   其它层在 Windows 上不额外加 ACL。
 - **C1 围栏清单与凭据读表清单分开**(取代今天 `credentialStores()` 一张表两用):
@@ -481,12 +522,18 @@ export function credentialLayout(input: { userDataPath: string; officialRuntimeP
 ```
 
   C1 规则在 profile 里的位置(最后的文件规则)与 DESIGN-stored-credentials-fence §4.5 一致,只换路径。
+- **单文件凭据的身份照旧进判定集**(P-22):`fence` 只列 `credentials/` 目录后,`codepuppy.env` / `auth.json` / `pkce.json` / `byok-keys.json`
+  不再是规则路径,工作区里指向它们的硬链接无法经祖先遍历命中。`connectorCredentials` 因此在建 `credentialReferenceGuard` 之前,对 `layout.fence`
+  的每个条目(`Crashpad/` 除外)做**只 `lstat`** 的递归遍历 —— 不读内容、不跟随 symlink —— 把遇到的每个普通文件的 `dev:ino` 并入 `identities`,
+  与 `readCredentialTable` 收集的读表文件身份一起交给 guard。遍历失败的子树记一行、跳过(其祖先目录身份仍在判定集里)。
+  `packages/ext/src/policy/index.ts:117` 交给受保护根的是 `credentialLayout(...).fence`(§8)。
 - **CF 清单**(`configFenceLocations`)对 `<userData>` 的部分换成:`settings.json`、`config.jsonc`、`state/`(subpath)、`cache/`(subpath)、
   `runtimes/pinned-files/`(subpath)、`runtimes/connector-launchers/`(subpath);`runtimes/document-runtime/libreoffice/` 照 #1759 RT2 由
   `planProtectedLocations` 保护(机制不变,只换路径);`$CODEPUPPY_ENV_FILE` 一条照旧保留(P-14);`credentials/codepuppy.env` 由 C1 覆盖。
   其余 CF 项 —— 引擎全局配置目录、`~/.opencode`、主目录级 `opencode.json`、工具策略文档 —— 不变。`<appData>/codepuppy-state` 两条(CF-1)
   与 `dat-files` 一条(前端 store 已进 `state/ui/`)随之删去。`runtimes/` 下作业与临时目录、`connector-runtime/` 不在任何拒绝规则里,
-  经 W3 在围栏内可写。
+  经 W3 在围栏内可写。今天 `custom-provider-truth.test.ts` 与 `egress-grant-truth.test.ts` 以「真源不在可写集任何固定行之下」判引擎写不到它;
+  迁入 `state/` 后它们位于 W3 之下,判据改为「CF 的 `state/` 行覆盖它」,由 V3 的真 sandbox 判(两份测试的改写归 lane L)。
 - `{file:}` 引用:安装器投影出的条目只引用 `credentials/` 下的绝对路径;凭据表的读取规则、交接点(T1 / T2 / P / T2a)与代入位置清单
   全部照 DESIGN-stored-credentials-fence §4.1–§4.4 与 I-57(P-18),只换存放点路径与新增 `package-by-key` 一种来源。
 
@@ -505,6 +552,9 @@ export function credentialLayout(input: { userDataPath: string; officialRuntimeP
 
 - **一个 `SecretNeed` 按消费方落位**:被某 MCP 条目引用 ⇒ 在该条目的 `mcp/<server>/<txId>/` 下写一份;被非 MCP 条目或 `options` 引用 ⇒ 在
   `packages/<packageKey>/<txId>/` 下写一份;两类都有则两处各一份(同一值)。`package_secrets` 每处一行。
+- **快照 `secretRefs[secretId]` 指向哪一份**:该 need 有任一非 MCP 消费方(hook / lsp / monitor / `options` …)⇒ 恒指 `credentials/packages/<packageKey>/<txId>/<secretId>`,
+  哪怕它同时被 MCP 条目引用;只被 MCP 条目引用 ⇒ 指 `entries` 顺序中第一个引用它的 MCP 条目那一份。MCP 条目自己的 `{file:}` 由引擎投影
+  (§4.5)直接写各自 `mcp/<server>/` 下的那份,不经 `secretRefs`。
 - **新凭据用途 `package`**:`@opencode/util/codepuppy-credentials.ts` 的 `CodePuppyCredentialEntry["use"]` 增 `{ kind: "package"; key: string }`。
   引擎配置装载的代入判据(`connectorOf` / `inlineEntry`,P-13)对它恒不匹配 —— 任何 MCP 服务器(哪怕与包同名)都拿不到包级密钥;ext 照今天
   按精确路径 `codepuppyCredential(path)` 取值(该函数不看 `use`)。这同时消除今天「包级选项与同名 MCP 服务器共用 `<server>` 目录」的混淆(P-13)。
@@ -527,7 +577,17 @@ export type PluginCatalogV2 = {
   }>
   // manifest 在 minKernelRevision <= 本机 KERNEL_REVISION 时以 decodePluginPackageV2 严格解码;否则不解、只保留 id 与 minKernelRevision
 }
-export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): { ok: true; usable: PluginPackageV2[]; needsNewerApp: PackageId[] } | { ok: false; errors: KernelError[] }
+export function decodePluginCatalogV2(input: unknown, kernelRevision?: number):   // kernelRevision 缺省 = KERNEL_REVISION
+  | {
+      ok: true
+      version: string                    // 供 R9 与 V7 比对 target.catalogVersion
+      generatedAt: string
+      kernelRevision: number
+      usable: Array<{ manifest: PluginPackageV2; payloadUrl?: string; payloadSha256?: Sha256; payloadBytes?: number }>
+      needsNewerApp: PackageId[]
+    }
+  | { ok: false; errors: KernelError[] }
+// lane C 只经此函数取载荷字段,不在内核之外再解析原始 JSON
 ```
 
 - **签名与发布链不变**:trust / snapshot / channel 指针 / advisories 四类文档、ed25519 签精确字节、R1–R14 两端执行,全部照 alpha-web
@@ -553,11 +613,13 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 
 **事务协议**(全部经 `PackagesStore.mutate`,单队列串行,主进程独占):
 
-1. **begin**:一个小事务插 `tx_log(state='prepared', staging_dir, prepared_secret_dirs_json)` —— 本 tx 将要建的全部凭据代目录(`credentials/mcp/<server>/<txId>/`、
-   `credentials/packages/<packageKey>/<txId>/`)在这里先登记、后创建。`<server>` 与 `packageKey` 在此时已可算出(§4.3、§4.5),不依赖尚未分配的 `pkg`。
-2. **prepare**(不在 DB 事务内):取源 → 适配器 / 解码 → 写进 `state/staging/<txId>/` → 逐节点按 tree 校验 → 按 §4.3 设权限
+1. **begin**:一个小事务插 `tx_log(state='prepared', staging_dir = state/staging/<txId>/, prepared_secret_dirs_json = '[]')`。此时只知道 `txId` 与
+   staging 目录;包 id、MCP 条目的 `<server>` 与 `packageKey` 要等 prepare 解码之后才知道。
+2. **prepare**(不在 commit 事务内):取源 → 适配器 / 解码 → 写进 `state/staging/<txId>/` → 逐节点按 tree 校验 → 按 §4.3 设权限
    (文件 `mode & 0o111 ? 0o555 : 0o444`、目录 `0o555`、Windows 只读属性)→ 对每个文件 `fsyncFileSync`、对整树 `fsyncDirTreeSync`(P-04)→
-   经 `writeLayerFile` 写密钥。link 包跳过落盘,只记 `link_root = realpath`。
+   写密钥:每个凭据代目录(`credentials/mcp/<server>/<txId>/`、`credentials/packages/<packageKey>/<txId>/`)先 `tx.registerSecretDir(dir)`(§4.3,
+   提交后返回)、再 `mkdir(0o700)`、再经 `writeLayerFile` 写文件 —— 盘上出现的每个凭据代目录在此之前都已登记在 `tx_log` 里。
+   link 包跳过落盘,只记 `link_root = realpath`。
 3. **materialize**:`state/packages/<hex>/` 不存在 ⇒ `renameAtomicSync(staging, target)`;已存在 ⇒ 按 `package_files` 复核后丢弃 staging(同内容复用)。
 4. **commit**:一个 `BEGIN IMMEDIATE` 事务内完成 packages / components / options / secrets / grants 的全部改动;删除不再被任何 `packages` 行引用的
    `package_files` 行与被替换的 `package_secrets` 行;写 `after_commit_json`(只含动作,不含路径)并置 `state='committed'`。
@@ -565,20 +627,26 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
    - (a) `credential-push`:`credentialStoreWritten()` 后 `await credentialsPublished()`(I-57,P-18)—— 引擎在 (b)(c) 之后读到新 `{file:}` 引用时,
      sidecar 进程内表里已有它;
    - (b) `runtime-snapshot`、`engine-projection`、`project-projection`;
-   - (c) `engine-reload`(发出请求,不等待重载完成);**`mutate()` 在此返回**(保存返回时新凭据已登记,与 I-57 语义一致);
+   - (c) `engine-reload`(发出请求,不等待重载完成);
    - (d) `gc`:现算三类无活引用的路径 —— `state/packages/` 下不被任何 `packages.content_digest` 引用的目录、`credentials/{mcp,packages}/` 下不被任何
      `package_secrets.credential_path` 引用的 `<txId>` 目录、`state/staging/` 下没有非终态 `tx_log` 行的目录;删除前递归恢复可写位(Windows 清只读属性);
      遇 `EBUSY` / `EPERM` / `EACCES`(典型:Windows 上运行中的 MCP / LSP 二进制锁住包目录)记一行、跳过,留给下次启动的 `recover()`,不阻断本 tx;
-   - (e) 置 `done`。
+   - (e) 置 `done`。**`mutate()` 在 (e) 之后返回,队列也在此时才放行下一个操作**:紧接着的重装或 `close()` 不会与本 tx 的 (d) 交错
+     (否则 tx2 刚提交引用的同内容目录可能被 tx1 现算时的旧活引用集删掉)。(d) 只做本地删除且对删不掉的目录不等待,时长有界;
+     保存返回时新凭据已在 sidecar 进程内表里(a),与 I-57 语义一致。
 
-**启动恢复**(`recover()`,在任何读写与引擎启动之前):`prepared` ⇒ 删 staging 与 `prepared_secret_dirs_json` 列出的目录,置 `aborted`;
+**删除暂存与凭据代的统一做法**(恢复、prepare 失败收尾、(d) 共用):删之前先递归恢复可写位 —— POSIX 上目录 `chmod u+rwx`、文件 `chmod u+w`
+(staging 里的节点已按 §4.3 设成 `0o555` / `0o444`,macOS 上不恢复就 `rm` 会 `EACCES`),Windows 上清只读属性;然后递归删除。
+
+**启动恢复**(`recover()`,在任何读写与引擎启动之前):`prepared` ⇒ 按上述做法删 staging 与 `prepared_secret_dirs_json` 列出的目录,置 `aborted`;
 `committed` ⇒ 重放 (b)(不重放 (a)(c):引擎尚未启动,启动时 T1 交出的整表即包含当前凭据),置 `done`;最后跑一次 (d)。
 因为 GC 永远按**当时**的活引用现算、`after_commit_json` 里没有待删路径,一个旧 tx 的重放不可能删掉后来的 tx 又引用起来的同内容目录。
 可达的失败窗口只剩两类:提交前崩溃(用户看到的仍是旧状态,staging 与新凭据代被收)与提交后崩溃(新状态已生效,投影下次启动补齐)。
 
 | 失败 | 结果 | 用户看到 |
 | --- | --- | --- |
-| prepare 中取源 / 校验 / 写密钥失败 | 不进 commit;staging 与本 tx 登记的凭据代删,置 `aborted` | 原因原文(I-07「透出真实错误」) |
+| prepare 中取源 / 校验 / 写密钥失败 | 不进 commit;staging 与本 tx 已登记的凭据代按上述做法(先恢复可写位)删,置 `aborted` | 原因原文(I-07「透出真实错误」) |
+| prepare 在 `registerSecretDir` 提交之后、`mkdir` 之前崩溃 | 登记了但盘上没有该目录;恢复时删除不存在的目录视为成功 | 无 |
 | commit 违反约束(条目冲突、作用域移动) | 事务回滚,无盘面改动;staging 与凭据代按 `aborted` 收 | 具名错误 |
 | `SQLITE_BUSY` 超过 5s | `busy`;不重试 | 「正在处理另一个扩展操作,稍后再试」 |
 | (a) 回执超时(sidecar 不在或重启中) | 照 I-57 现行处理;不回滚已提交状态 | 照 I-57 |
@@ -587,16 +655,23 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 | `packages.db` 损坏 / 版本不识 | 不打开、不重建;定制中心整体只读并报错,其余功能照常 | 「扩展记录无法读取」 |
 
 卸载与安装走同一协议(P-05 的死锁随「安装器不写全局配置」与单队列一起消失);整包卸载删 `packages` 一行即级联删条目、选项、密钥引用、授权,
-对应的包目录与凭据代在 (d) 删除。`data-clear` 删 `state/` 前先调 `PackagesStore.close()`(Windows 上打开的库文件删不掉)。
+对应的包目录与凭据代在 (d) 删除。`data-clear` 删 `state/` 前先 `await PackagesStore.close()`(排空队列后关库;Windows 上打开的库文件删不掉)。
 
 **一次性清理**(新布局首次启动,在 `recover()` 之前、任何四层读写之前):判据 = `<userData>/state/packages.db` 不存在。
 
 1. 若 R1 选 1A:对 §4.1 表标「1A 改名」的四项,在新位置不存在时 `renameSync(旧, 新)`(同卷;`auth` 只在内容为 `{ v: 1, enc }` 时改名);失败记一行、继续。
 2. 删除 §4.1 表中标「删」的 `<userData>` 下全部旧位置(R1 选 1B 时连同上一步的四项)。
-3. `<appData>/codepuppy-state`(三渠道共用的旧 base):删本环境的部分 —— `env/<本环境>/` 与 base 下各目录里以 `<本环境>` 命名的文件 / 子目录
-   (`mcp-servers/`、`custom-providers/`、`project-trust/`、`fence-workspaces/`、`endpoint-route/`、`connector-config/`、`connector-secrets/`);
-   然后对 `env/` 下每个子目录、以及上述每个按环境分文件的目录做**非递归** `rmdir`(`ENOTEMPTY` ⇒ 另一渠道的旧版本仍有数据,保留);
-   若 `env/` 由此变空(旧版本启动时预建的空 `env/{dev,prod,beta}` 已被收,P-15),删整棵 base(含共享 `cas/`)。
+3. `<appData>/codepuppy-state`(三渠道共用的旧 base)。按环境分文件的目录集合记为 **E** = `mcp-servers/`、`custom-providers/`、`project-trust/`、
+   `fence-workspaces/`、`endpoint-route/`、`connector-config/`、`connector-secrets/`、`egress-grants/`(P-15)。
+   - (a) 只删本环境的部分:递归删 `env/<本环境>/`;删 E 中每个目录里属于本环境的条目 —— `<env>.json`、`<env>`、`<env>/`、
+     `fence-workspaces/<env>-write-locations.json`、`egress-grants/sites.<env>.json`、`egress-grants/passes.<env>.jsonl`(按 P-15 的确切命名,
+     不做前缀匹配)。不碰其它渠道的任何条目。
+   - (b) 收空目录,一律**非递归** `rmdir`(`ENOTEMPTY` / `ENOENT` ⇒ 保留 / 跳过):先 `env/` 下每个子目录(旧版本预建的空 `env/{dev,prod,beta}` 在此被收),
+     再 `env/` 本身,再 E 中每个目录。
+   - (c) 只有当 `readdirSync(base)` 此时恰为 `[]` 或 `["cas"]` 时,才递归删 `cas/` 并非递归 `rmdir(base)`;否则整棵 base 保留。
+     于是一个还没升级、扩展为空(`env/prod/` 为空)但仍有 `fence-workspaces/prod.json`、`custom-providers/prod.json`、`project-trust/prod.json`
+     或 `egress-grants/sites.prod.json` 的渠道,不会因为另一个渠道升级而丢数据;它升级时自己的 (a)(b) 收走这些文件,最后一个升级的渠道收走 base。
+     base 下出现本设计不认识的条目(如残留临时文件)⇒ base 永久保留,方向安全(只占空间,不被任何代码读取)。
 4. 删除失败记一行、继续启动;旧文件不被任何代码读取。项目目录里的 `installs.json` 在该项目首次被打开时删除。
 
 ## 6. 架构落点
@@ -644,12 +719,12 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 | 产出方(仓/负责) | 产出与设计小节 | 消费的契约 | 开工依赖 | 集成/验收依赖 |
 | --- | --- | --- | --- | --- |
 | alpha-code · lane K(内核) | `packages/codepuppy-kernel/` 全部(§4.2 迁入与增量、纯 TS SHA-256、§4.8 解码);tarball 构建脚本;守卫清单、模块地图与 `electron.vite.config.ts` 的内核打包配置 | 本设计 §4.2 / §4.8 | 无 | D、C、W 消费其导出 |
-| alpha-code · lane L(布局与凭据,I-05) | `user-data-layout.ts`(`layoutPaths`、`writeLayerFile`)、一次性清理、`codepuppy-environment.ts` 退化、`store.ts` / `store-keys.ts` 路由、settings 读写、`codepuppy-auth.ts`(含 `savePkce`)、`codepuppy-byok-keys.ts`、`codepuppy-secret-files.ts` 与 util `codepuppy-credentials.ts`(`CredentialLayout`、`package` 用途)、`codepuppy-secrets.ts`、`shell-env-cache.ts`、`codepuppy-endpoints.ts`(含 endpoint-route)、`process-fence-{profile,plan,workspaces}.ts`、`document-runtime.ts` / `document-python.ts` / `connector-launchers.ts` 的路径、`custom-provider-truth.ts` / `provider-lifecycle.ts` / `network-egress-derived.ts`、`codepuppy-automations.ts`、`ecosystem-import.ts`、`catalog-refresher.ts`(模型目录缓存)、`data-clear*.ts`(经注入的关闭钩子调 `PackagesStore.close()`)、`naming-migration*` 与 `keychain-name-migration.ts` 的退役:§4.1、§4.4、§4.6、§4.7、§5 一次性清理 | §4.1 路径函数 | 无 | **第一个提交 = `layoutPaths` + `CredentialLayout` + CF 清单冻结**,合入后 D 才开工;真引擎围栏判据随它 |
-| alpha-code · lane D(账本,I-08) | `packages-store/` 新目录;ui-mac 全部 `ext-*` / `plugin-package-*` / `engine-explicit-config.ts` / `codepuppy-config-injection.ts` / `codepuppy-builtin-policy.ts`(`builtin_governance`)/ `mcp-server-records.ts` / `project-trust-truth.ts` / `codepuppy-connection-store.ts` / `official-connector-resources.ts` 的改接与删除;`electron.vite.config.ts:59` 的 worker 入口删除;**`packages/ext/src/` 的迁移**(import 改 `@codepuppy/kernel`、改读运行期快照、发 `package.crash`):§4.3、§4.5、§5 事务与恢复 | K 的类型;L 第一个提交的 `layoutPaths` / `CredentialLayout` | L 的第一个提交合入;K 的 §4.2 类型可先按本文实现,不等 K 合入 | 与 L 同版本发布(两者共用一次性清理) |
+| alpha-code · lane L(布局与凭据,I-05) | `user-data-layout.ts`(`layoutPaths`、`writeLayerFile`)、一次性清理、`codepuppy-environment.ts` 退化、`store.ts` / `store-keys.ts` 路由、settings 读写、`codepuppy-auth.ts`(含 `savePkce`)、`codepuppy-byok-keys.ts`、`codepuppy-secret-files.ts` 与 util `codepuppy-credentials.ts`(`CredentialLayout`、`package` 用途)、`codepuppy-secrets.ts`、`shell-env-cache.ts`、`codepuppy-endpoints.ts`(含 endpoint-route)、`process-fence-{profile,plan,workspaces}.ts`、`document-runtime.ts` / `document-python.ts` / `connector-launchers.ts` 的路径、`custom-provider-{truth,truth-write,records}.ts` / `provider-lifecycle.ts` / `network-egress-derived.ts`、`egress-grant-{truth,truth-write,records}.ts` 与 `network-egress-passes.ts`(→ `state/egress/`)、`official-connector-recipes.ts:48-52`(工作区真源路径)、`codepuppy-credential-table.ts:25`(`mainCredentialStores` 改用 `layoutPaths` 与 `credentialLayout`)、`package-mcp-activation.ts` 的 `connectorCredentials`(§4.6 只 `lstat` 遍历)、`codepuppy-automations.ts`、`ecosystem-import.ts`、`catalog-refresher.ts`(模型目录缓存)、`data-clear*.ts`(经注入的关闭钩子 `await PackagesStore.close()`)、`naming-migration*` 与 `keychain-name-migration.ts` 的退役:§4.1、§4.4、§4.6、§4.7、§5 一次性清理 | §4.1 路径函数 | 无 | **第一个提交 = `layoutPaths` + `CredentialLayout` + CF 清单冻结**,合入后 D 才开工;真引擎围栏判据随它。这个提交把 `credentialStores` 换成 `credentialLayout` 时,**同时**改 `packages/ext/src/policy/index.ts:52,117`(import 与交给受保护根的 `credentialLayout(...).fence` 两行),不留兼容别名 —— 否则 ext 在 L 与 D 之间编译不过 |
+| alpha-code · lane D(账本,I-08) | `packages-store/` 新目录;ui-mac 全部 `ext-*` / `plugin-package-*` / `engine-explicit-config.ts` / `codepuppy-config-injection.ts` / `codepuppy-builtin-policy.ts`(`builtin_governance`)/ `mcp-server-records.ts` / `project-trust-truth.ts` / `codepuppy-connection-store.ts` / `official-connector-resources.ts` 的改接与删除;identity / behavior 改由主进程在拉起 sidecar 前写入 `state/engine/`(`codepuppy-config-injection.ts:235` 与 `sidecar.ts:327` 的写盘移到主进程,P-23,与 S14 I-45 同向);`electron.vite.config.ts:59` 的 worker 入口删除;**`packages/ext/src/` 的迁移**(import 改 `@codepuppy/kernel`、改读运行期快照、发 `package.crash`):§4.3、§4.5、§5 事务与恢复 | K 的类型;L 第一个提交的 `layoutPaths` / `CredentialLayout` | L 的第一个提交合入;K 的 §4.2 类型可先按本文实现,不等 K 合入 | 与 L 同版本发布(两者共用一次性清理) |
 | alpha-code · lane C(目录消费) | `catalog-channels.ts`、`remote-catalog.ts`(`channel_state` 读写)、随包快照脚本、删除 `host-extension-package-contract/`:§4.8 桌面侧 | K 的 `decodePluginCatalogV2`;D 的 `PackagesStore` | K 合入 | **删除旧合同目录排在 D 合入之后**;W 的 v2 发布可达 |
 | alpha-web · lane W(I-10) | v2 载荷生成、沿用签名链发布到 `/catalog/v2/`、v1 冻结保留、`catalog-channels-core.mjs` 收 `canonicalJsonBytes`、删除四套契约与 host pin、`catalog-publish-core.mjs` / `bin/check` / `deploy.sh` 改接、vendored 内核;其成员设计引用本文 §4.8 | §4.8 + vendored 内核 | K 的首个 tarball | C 的真机取数 |
 
-仓内共享文件逐处归属:`index.ts`、`server.ts` 由 L、D 各自只改一处启动 / 接线调用;`ext-ipc.ts` 归 D(IPC 名字与载荷形状不变,只换实现);
+仓内共享文件逐处归属:`index.ts`、`server.ts` 由 L、D 各自只改一处启动 / 接线调用;`packages/ext/src/policy/index.ts:52,117` 两行归 L 的第一个提交,ext 其余迁移归 D;`ext-ipc.ts` 归 D(IPC 名字与载荷形状不变,只换实现);
 `sidecar.ts` 归 D(`package.crash` 路由);`electron.vite.config.ts` 的内核配置归 K、worker 入口删除归 D。冲突由后合入者解决。
 发布顺序:K → L 第一个提交 → (L 其余、D 并行,同一个桌面版本)→ C(删旧合同目录在 D 之后)→ C 与 W 同一天切换(C 的桌面版发出前 W 不停续签 v1)。
 
@@ -665,9 +740,13 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 | V6 | sidecar 进程树中无任何打开 `packages.db` 的句柄;引擎照常列出已装 MCP;ext 的 hook / LSP / 技能在 `ext-store/` 与 `skills-enabled.json` 不存在时照常工作(只读快照) | 快照缺 `packageRoot` / 条目定义时 hook / LSP 失去输入源 |
 | V7 | 目录含一个 `minKernelRevision = KERNEL_REVISION + 1` 的包:其余包可装,它显示「需要更新 Code Puppy」;篡改载荷一个字节 ⇒ 整个集合被拒(R13);删掉 `cache/` 后喂旧序号(R5)、旧版本(R6)、同版本换字节(R7)⇒ 被拒;载荷 `version` ≠ 指针版本(R9)⇒ 拒装 | 序号 / 版本存缓存时删缓存即可回滚;载荷缺 `version` 时 R9 无从判 |
 | V8 | alpha-web 发布脚本闭包中不含 alpha-code 除内核 tarball 以外的任何文件;钉只有锁文件完整性一处;送到 ECS 的文件不 import `node_modules` | 今天 `host-asset-parsers.mjs`;`catalog-switch.mjs` import 已删的 intake-core |
-| V9 | 新版本首启后 §4.1 标「删」的旧位置全部不存在、`codepuppy-state` 在所有渠道都升级后不存在;应用以干净状态启动、可安装;选 1A 时无需重新登录、BYOK 仍可用 | 只在 `env/` 为空时删 base,而旧版本预建的空 `env/{dev,beta}` 让它永不为空 |
+| V9 | 新版本首启后 §4.1 标「删」的旧位置全部不存在、`codepuppy-state` 在所有渠道都升级后不存在;应用以干净状态启动、可安装;选 1A 时无需重新登录、BYOK 仍可用 | 只在 `env/` 为空时删 base,而旧版本预建的空 `env/{dev,beta}` 让它永不为空;反过来只看 `env/` 为空就删 base:未升级的 prod 渠道扩展为空、但有 `fence-workspaces/prod.json` / `egress-grants/sites.prod.json` 时,dev 升级会把它们一并删掉 |
 | V10 | 装一个带 MCP 密钥与 hook 密钥的包:引擎装载该 MCP 时代入成功(连接器认证通过);一个与包同名的另一个 MCP 服务器引用包级密钥路径 ⇒ 代入空串 | 密钥目录首段为 `<pkg>` 整数时 MCP 代入恒为空串 |
 | V11 | macOS 上装一个带可执行 MCP / LSP 二进制的 copy 包,启用后能启动 | 全部文件设 `0444` 抹掉可执行位 ⇒ `EACCES` |
+| V12 | 工作区里建 `credentials/codepuppy.env`(及 `auth.json`)的硬链接,作为 `{file:}` 引用交给连接器装载:`isStoreTarget` 判 true、文件从不被 `readFile` | `fence` 只列 `credentials/` 目录、不做身份遍历时硬链接判 false,`codepuppy.env` 内容被读出代入(P-22) |
+| V13 | 安装一个带 symlink 节点的 copy 包:`package_files` 插入成功;手工插一行 symlink 带 `mode` 或 file 带 `target` ⇒ CHECK 拒绝 | `mode INTEGER NOT NULL` 让每个带 symlink 的包 commit 失败 |
+| V14 | 卸载后立刻同内容重装、并在重装 commit 后立即 `close()`:重装后的包目录存在且可用,`close()` 在两次操作的 (e) 之后才关库 | `mutate()` 在 (c) 返回时,tx1 的 (d) 按旧活引用集删掉 tx2 刚引用的目录 |
+| V15 | 在 prepare 写密钥的每一步注入退出(`registerSecretDir` 前 / 后、`mkdir` 后、写文件后):重启后 `credentials/{mcp,packages}/` 下不存在未被任何 `package_secrets` 或非终态 `tx_log` 引用的 `<txId>` 目录;staging 已设 `0o555` 时恢复也能删干净 | 先 mkdir 后登记 ⇒ 崩溃后留下无人认领的凭据代;删前不恢复可写位 ⇒ macOS `EACCES` |
 
 ## 9. 回滚
 
@@ -696,7 +775,9 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 | R15 IR 不另造:`PluginPackageV2` = 现行 `PluginPackage` v1 迁入内核 + 身份 / 要求 / 归属 / 宿主代码风险 / `bundled` 来源 / `opencode-plugin` 条目的增量 | P-16;CLAUDE.md 原则 6「复用现有权威」 |
 | R16 `runtimes/` 是 `<userData>` 下与 `state/`、`cache/` 并列的 L4 目录,只把程序目录列入 CF;`runtimes/pinned-files/` 与 `connector-launchers/` 新入 CF 是**推断**围栏内进程不写这两处,由 V3 的真连接器启动验证,不成立时退回今天的不拒写 | P-14 |
 | R17 凭据读表清单与 C1 围栏清单分开(`CredentialLayout`);新增 `package` 凭据用途,包级密钥永不被代入 MCP 配置 | P-13 |
-| R18 事务 GC 不存待删路径,按活引用现算并容忍删不掉;after-commit 顺序 = 凭据推送回执 → 快照与投影 → 重载请求 → GC;`mutate()` 在重载请求发出后返回 | P-04、P-18;第 1 轮 B2 |
+| R18 事务 GC 不存待删路径,按活引用现算并容忍删不掉;after-commit 顺序 = 凭据推送回执 → 快照与投影 → 重载请求 → GC → done;`mutate()` 在 done 之后返回,单队列在此之前不放行下一个操作,`close()` 先排空队列 | P-04、P-18;第 1 轮 B2、第 2 轮 R2-M1 |
+| R20 凭据代目录在 prepare 中逐个登记(`Staging.registerSecretDir`,独立小事务,登记提交后才 mkdir),不在 begin 预登记 | 第 2 轮 R2-M2:begin 时包 id 与 `<server>` 尚未解码 |
+| R21 旧 base 只在全部按环境分文件的目录与 `env/` 都被非递归收空、base 只剩 `cas/` 时才删 | P-15;第 2 轮 R2-B1 |
 | R19 自定义节点放 `state/custom-providers.json`,不进用户 `config.jsonc`、也不进 `packages.db` | P-20;§6 被否决的替代 |
 
 | 轮/审查版本与范围 | 审计方 | finding 及处置 | 改了什么/验证证据 | 没改的及去向 |
@@ -717,3 +798,17 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 | 同上 | 同上 | **m4** `savePkce` 裸写 —— 采纳 | 改走 `writeLayerFile`(§4.6、§4.7,P-03,V2) | — |
 | 同上 | 同上 | ARCH-NOTE I-57 回执时序 —— 采纳 | after-commit (a) 推送并等回执,`mutate()` 返回语义与 I-57 一致(§5,P-18,R18) | 本分支基线尚不含 `ce806350d1`,lane D 开工前须 rebase 到含它的 `alpha` |
 | 同上 | 同上 | ARCH-NOTE Bun Windows `node:sqlite` 关闭后钉住 WAL 句柄 | 不改设计;lane D 单测清理按 `packages/desktop/src/main/storage/state.test.ts:11` 同法处理 | 归 lane D plan.md |
+| 第 2 轮 · `0faf7e5644` · 聚焦复审第 1 轮改动(§4.1 居民、§4.3 DDL 与写口、§4.5 快照、§4.6 凭据身份、§4.8 解码签名、§5 事务与清理、§8) | Gemini 4 Neon(聚焦复审,跨家族只读),`RECOMMEND: REVISE`;确认第 1 轮架构改动全部落地 | **R2-B1** 漏现役居民 `egress-grants/`;§5 步骤 3 只看 `env/` 空就删 base,会删掉未升级渠道的按环境文件 —— 采纳 | `egress-grants/` 入 P-15、§4.1(→ `state/egress/{sites.json,passes.jsonl}`,读写方不变)、§5、§8 lane L;步骤 3 改为只删本环境条目 → 非递归收空 `env/` 与全部按环境目录 → base 只剩 `cas/` 时才删(§2 P-15、§4.1、§4.6、§5,R21,V9) | — |
+| 同上 | 同上 | **R2-B2** `fence` 只列 `credentials/` 目录后单文件凭据失去 `dev:ino`,硬链接绕过 `isStoreTarget` —— 采纳 | 保留 `fence` / `tables` 分开;`connectorCredentials` 对 `layout.fence`(除 `Crashpad/`)只 `lstat` 递归遍历,把普通文件身份并入 `identities`(§4.6,P-22,V12) | — |
+| 同上 | 同上 | **R2-B3** 快照缺 `provider` / `name` / `optionDefs` / 带 `{ secret }` 的 `options` / 条目 `hostName` —— 采纳 | `ExtensionRuntimeSnapshotV1.packages[]` 补齐五项(§4.5,P-24) | — |
+| 同上 | 同上 | **R2-B4** `decodePluginCatalogV2` 返回丢 `version` 与 `payload*` —— 采纳 | 冻结签名改为返回 `version` / `generatedAt` / `kernelRevision` 与逐包 `{ manifest, payloadUrl?, payloadSha256?, payloadBytes? }`;lane C 不在内核外解析原始 JSON(§4.8,V7) | — |
+| 同上 | 同上 | **R2-M1** `mutate()` 在 (c) 返回,重装或 `close()` 与旧 tx 的 GC 竞态 —— 采纳 | 队列占位到 (e),`mutate()` 在 (e) 后返回;`close()` 改 `Promise<void>`、先拒新操作再排空队列(§4.3、§5,R18,V14) | — |
+| 同上 | 同上 | **R2-M2** begin 时 `<server>` / `packageKey` 未知却要预登记凭据代 —— 采纳(选「逐个登记」而非把取源挪到 begin 前,取源要写 staging) | 新增 `Staging.registerSecretDir`,prepare 中先登记(独立小事务)再 mkdir;begin 只登记 staging(§4.3、§5,R20,V15) | — |
+| 同上 | 同上 | **R2-M3** `package_files.mode NOT NULL` 与 symlink 节点无 `mode` 冲突 —— 采纳 | `mode INTEGER` 可空 + kind/mode/target 三者一致的 CHECK(§4.3,V13) | — |
+| 同上 | 同上 | **R2-m1** lane L 首个提交使 ext 编译断裂;两处直接拼 base 路径的读者无主 —— 采纳 | L 的首个提交同时改 `packages/ext/src/policy/index.ts:52,117`,不留别名;`official-connector-recipes.ts:48-52`、`codepuppy-credential-table.ts:25` 归 L(§2 P-15、§4.6、§8) | — |
+| 同上 | 同上 | **R2-m2** 自定义节点读写合并会破坏 `custom-provider-truth-write.test.ts` 的闭包判据 —— 采纳 | 保持三文件拆分,三者归 L(§4.4、§8);同形的 egress 三文件同样处理 | — |
+| 同上 | 同上 | **R2-m3** 恢复与 prepare 失败删 `0o555` staging 会 `EACCES` —— 采纳 | 删除暂存与凭据代统一先递归恢复可写位(Windows 清只读属性)(§5,V15) | — |
+| 同上 | 同上 | **R2-m4** `first-party-cache/` 重复列为根下项 —— 采纳 | §4.1 表中改为随 `connector-runtime/` 迁移(`connector-launchers.ts:186`) | — |
+| 同上 | 同上 | **R2-m5** 同一 `SecretNeed` 两份时 `secretRefs` 指哪份未定 —— 采纳 | 有非 MCP 消费方 ⇒ 指 `credentials/packages/…`;只被 MCP 引用 ⇒ 指第一个 MCP 条目那份(§4.7) | — |
+| 同上 | 同上 | 跨设计对齐(S14 I-45)identity / behavior 由 sidecar 写,迁入 CF 拒写的 `state/engine/` 后写不了 —— 采纳 | 改由主进程在拉起 sidecar 前写入,与搬路径同一改动,归 lane D(§4.1、§8,P-23) | S14 设计不在本仓,对齐依据为派发书转述的 I-45 |
+| 同上 | 同上 | 新发现(本轮作者自查):`passes.jsonl` 是追加写,不能走整份替换的 `writeLayerFile`;两份真源测试的「不在可写集固定行之下」判据迁入 `state/` 后不再成立 | §4.6 列为只收权限的例外(`appendFileSync` 带 `0o600`);判据改为 CF 的 `state/` 行覆盖,由 V3 判 | — |

@@ -1,0 +1,68 @@
+{
+  "schema": "codepuppy.web-account.testvectors.v1",
+  "note": "Synthetic display summaries only; ledger transactions are intentionally absent.",
+  "valid": [
+    {
+      "file": "account-summary.active.valid.json"
+    },
+    {
+      "file": "account-summary.none.valid.json"
+    },
+    {
+      "file": "account-summary.in-debt.valid.json"
+    },
+    {
+      "file": "account-summary.small-credit.valid.json"
+    }
+  ],
+  "invalid": [
+    {
+      "file": "account-summary.future-version.json",
+      "errorIncludes": "expected const"
+    },
+    {
+      "file": "account-summary.unknown-key.json",
+      "errorIncludes": "unknown property"
+    },
+    {
+      "file": "account-summary.nested-unknown-key.json",
+      "errorIncludes": "unknown property"
+    },
+    {
+      "file": "account-summary.string-balance.json",
+      "errorIncludes": "$.balanceFen: expected type integer, got string"
+    },
+    {
+      "file": "account-summary.fractional-balance.json",
+      "errorIncludes": "$.balanceFen: expected type integer, got number"
+    },
+    {
+      "file": "account-summary.null-balance.json",
+      "errorIncludes": "$.balanceFen: expected type integer, got null"
+    },
+    {
+      "file": "account-summary.fractional-usage.json",
+      "errorIncludes": "expected type integer"
+    },
+    {
+      "file": "account-summary.status-mismatch.json",
+      "errorIncludes": "not in enum"
+    },
+    {
+      "file": "account-summary.dev-bypass-status.json",
+      "errorIncludes": "not in enum"
+    },
+    {
+      "file": "account-summary.null-renews-at.json",
+      "errorIncludes": "$.plan.renewsAt: expected type string, got null"
+    },
+    {
+      "file": "account-summary.bad-date.json",
+      "errorIncludes": "fails pattern"
+    },
+    {
+      "file": "account-summary.wrong-schema-id.json",
+      "errorIncludes": "expected const"
+    }
+  ]
+}

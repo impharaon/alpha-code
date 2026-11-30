@@ -165,8 +165,13 @@ const UPSTREAMS = [
     // b597f0d 之后从未 re-vendor 的端点发现品牌域名切换(web/account → codepuppy.cn)。
     // 随后与扩展包一起前移到同一分支的 40520ef(这三份文件在 6154104..40520ef 之间字节不变),
     // 再前移到 a7f79c6(40520ef..a7f79c6 之间同样字节不变)。
-    repo: "jinjunnn/alpha-web",
-    commit: "a7f79c667c71b03a4ae54350dd061a116a2c4080",
+    //
+    // #1853 / 官网仓 #326:前移到官网主线 d385197(官网仓 PR #332)。`balanceFen` 放开为有符号整数
+    // (负值 = 欠费,照账本原值上报,不夹成 0);原三份已钉文件里只有账户 schema 这一处字节变。
+    // 同时钉上发布端自己的账户摘要测试向量(vectors.json 与它点名的全部文件),桌面解码器逐条
+    // 消费它们(codepuppy-web-contract-fixtures.test.ts),不再手写一份有效 / 无效样本的替身。
+    repo: "impharaon/alpha-web",
+    commit: "d385197dc4bdb7de158780b949b2cd0b716a3d16",
     lock: "alpha-web-contract.lock.json",
     vendor: "vendor/alpha-web",
     sourceEnv: "CODEPUPPY_WEB_CONTRACT_SOURCE",
@@ -177,6 +182,23 @@ const UPSTREAMS = [
       // The schema itself, so the account decoder's accepted key sets can be bound to the
       // upstream property sets by test rather than restated as a hand-maintained constant.
       "contracts/web-account/account-summary.v1.schema.json",
+      "contracts/web-account/testvectors/vectors.json",
+      "contracts/web-account/testvectors/account-summary.active.valid.json",
+      "contracts/web-account/testvectors/account-summary.none.valid.json",
+      "contracts/web-account/testvectors/account-summary.in-debt.valid.json",
+      "contracts/web-account/testvectors/account-summary.small-credit.valid.json",
+      "contracts/web-account/testvectors/account-summary.future-version.json",
+      "contracts/web-account/testvectors/account-summary.unknown-key.json",
+      "contracts/web-account/testvectors/account-summary.nested-unknown-key.json",
+      "contracts/web-account/testvectors/account-summary.string-balance.json",
+      "contracts/web-account/testvectors/account-summary.fractional-balance.json",
+      "contracts/web-account/testvectors/account-summary.null-balance.json",
+      "contracts/web-account/testvectors/account-summary.fractional-usage.json",
+      "contracts/web-account/testvectors/account-summary.status-mismatch.json",
+      "contracts/web-account/testvectors/account-summary.dev-bypass-status.json",
+      "contracts/web-account/testvectors/account-summary.null-renews-at.json",
+      "contracts/web-account/testvectors/account-summary.bad-date.json",
+      "contracts/web-account/testvectors/account-summary.wrong-schema-id.json",
     ],
   },
   {

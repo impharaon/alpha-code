@@ -256,6 +256,47 @@ describe("alpha-web account-summary consumer fixture", () => {
   })
 })
 
+// #1853 / alpha-web#326: `balanceFen` is a SIGNED integer — a negative value is debt, reported as the
+// ledger holds it. The verdicts come from the vectors alpha-web publishes for this schema (vendored
+// with it), so the decoder is judged against the producer's own valid/invalid set, not a copy of it.
+describe("alpha-web account-summary test vectors", () => {
+  const vectorsDir = "contracts/web-account/testvectors"
+  const vectorText = (file: string) => Bun.file(resolve(vendorRoot, vectorsDir, file)).text()
+  const vectors = () =>
+    Bun.file(resolve(vendorRoot, vectorsDir, "vectors.json")).json() as Promise<{
+      valid: Array<{ file: string }>
+      invalid: Array<{ file: string }>
+    }>
+  const decodeError = (text: string) => {
+    try {
+      decodeAccountSummary(text)
+    } catch (error) {
+      return error
+    }
+  }
+
+  test("every published vector is accepted or rejected by the shipped decoder as the producer says", async () => {
+    const { valid, invalid } = await vectors()
+    for (const { file } of valid) expect(decodeError(await vectorText(file)), file).toBeUndefined()
+    for (const { file } of invalid) expect(isContractIncompatibleError(decodeError(await vectorText(file))), file).toBe(true)
+    // Real counts of what ran: a vector set that shrinks or empties is not a passing judgement.
+    expect([valid.length, invalid.length]).toEqual([4, 12])
+  })
+
+  test("the in-debt vector decodes as the signed ledger value, never clamped to 0", async () => {
+    expect(decodeAccountSummary(await vectorText("account-summary.in-debt.valid.json")).balanceFen).toBe(-50)
+  })
+
+  test("a balance that is not a safe integer is contract-incompatible", async () => {
+    const debt = JSON.parse(await vectorText("account-summary.in-debt.valid.json")) as Record<string, unknown>
+    const withBalance = (raw: string) => JSON.stringify({ ...debt, balanceFen: 0 }).replace('"balanceFen":0', `"balanceFen":${raw}`)
+    expect(decodeAccountSummary(withBalance("0")).balanceFen).toBe(0)
+    // -0.5 fractional, "10" string, null (what NaN serializes to), 1e999 (parses to Infinity), 2^53 + 2 (unsafe).
+    for (const raw of ["-0.5", '"10"', "null", "1e999", "9007199254740994"])
+      expect(isContractIncompatibleError(decodeError(withBalance(raw))), raw).toBe(true)
+  })
+})
+
 // The mechanism, not another one-off judgement. The decoder screens each object against a key set;
 // if upstream adds an optional property and that key set is not updated, the decoder silently
 // becomes over-strict and starts rejecting conforming payloads — the exact defect that shipped

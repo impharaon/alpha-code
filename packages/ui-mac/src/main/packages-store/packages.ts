@@ -1,3 +1,4 @@
+import { readInstallMetadata, validPackageInstallMetadata, type PackageInstallMetadata } from "../../shared/package-install-metadata"
 import { releaseConnectionBindings } from "../codepuppy-connection-store"
 import { canonicalJson, decodePluginPackageV2, sha256Hex, type PluginPackageV2, type Sha256, type TreeNode } from "@codepuppy/kernel"
 import { mkdirSync, readFileSync, realpathSync } from "node:fs"
@@ -13,6 +14,7 @@ export type PackageScope = "global" | { project: string }
 export type PackageOptions = ExtensionRuntimeSnapshotV1["packages"][number]["options"]
 export type PackageInstall = {
   manifest: PluginPackageV2
+  installMetadata?: PackageInstallMetadata
   scope: PackageScope
   readFile(path: string): Promise<Uint8Array>
   linkRoot?: string
@@ -40,6 +42,7 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
   const decoded = decodePluginPackageV2(input.manifest)
   if (!decoded.ok) return Promise.reject(new PackagesStoreError("integrity", decoded.errors.map((error) => `${error.path}: ${error.detail}`).join("; ")))
   const manifest = decoded.value
+  if (input.installMetadata !== undefined && !validPackageInstallMetadata(input.installMetadata)) return Promise.reject(new PackagesStoreError("integrity", "Invalid package installation metadata"))
   const scope = packageScope(input.scope)
   const old = store.read((db) => installedRow(db, manifest.id, scope))
   return store.mutate(old ? "update" : "install", async (tx) => {
@@ -51,18 +54,18 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
     const options = input.options ?? Object.fromEntries(Object.entries(current ? store.read((db) => packageOptions(db, Number(current.pkg))) : {}).filter(([key]) => !!manifest.options?.[key]))
     validateOptions(manifest, options)
     const secrets = preparePackageSecrets(store, userDataPath, tx, manifest, scope, options, input.secrets, current ? Number(current.pkg) : undefined)
-    return { tree, runtime, linkRoot, options, secrets }
+    return { tree, runtime, linkRoot, options, secrets, metadata: input.installMetadata ?? readInstallMetadata(current?.install_metadata_json) }
   }, (db, prepared) => {
     verifyScope(scope)
     const previous = installedRow(db, manifest.id, scope)
     const manifestDigest: Sha256 = `sha256:${sha256Hex(new TextEncoder().encode(canonicalJson(manifest)))}`
     const at = new Date().toISOString()
-    const row = db.prepare(`INSERT INTO packages (package_id,scope,scope_key,project_path,manifest_json,manifest_digest,materialization,content_digest,link_root,generation,previous_digest,desired_state,installed_at,updated_at,source_key)
-      VALUES (?,?,?,?,?,?,?,?,?,1,NULL,'enabled',?,?,?) ON CONFLICT (package_id,scope,scope_key) DO UPDATE SET
+    const row = db.prepare(`INSERT INTO packages (package_id,scope,scope_key,project_path,manifest_json,manifest_digest,materialization,content_digest,link_root,generation,previous_digest,desired_state,installed_at,updated_at,source_key,install_metadata_json)
+      VALUES (?,?,?,?,?,?,?,?,?,1,NULL,'enabled',?,?,?,?) ON CONFLICT (package_id,scope,scope_key) DO UPDATE SET
       manifest_json=excluded.manifest_json, manifest_digest=excluded.manifest_digest, materialization=excluded.materialization,
-      content_digest=excluded.content_digest,link_root=excluded.link_root,generation=packages.generation+1,previous_digest=packages.manifest_digest,updated_at=excluded.updated_at,source_key=excluded.source_key RETURNING pkg`).get(
+      content_digest=excluded.content_digest,link_root=excluded.link_root,generation=packages.generation+1,previous_digest=packages.manifest_digest,updated_at=excluded.updated_at,source_key=excluded.source_key,install_metadata_json=excluded.install_metadata_json RETURNING pkg`).get(
       manifest.id, scope.scope, scope.scopeKey, scope.projectPath, canonicalJson(manifest), manifestDigest, manifest.materialization,
-      prepared.tree?.digest ?? null, prepared.linkRoot, at, at, manifest.risk.hostCode ? input.hostCode!.sourceKey : null,
+      prepared.tree?.digest ?? null, prepared.linkRoot, at, at, manifest.risk.hostCode ? input.hostCode!.sourceKey : null, canonicalJson(prepared.metadata),
     )!
     const pkg = Number(row.pkg)
     const states = new Map(db.prepare("SELECT entry_id, kind, enabled, crash_count, tripped_at, trip_reason FROM components WHERE pkg = ?").all(pkg).map((row) => [row.entry_id, row]))

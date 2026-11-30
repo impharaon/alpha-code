@@ -7,6 +7,7 @@ import { writeLayerFile } from "../layer-file"
 import { PackagesStoreError, type Reader } from "./index"
 import { packageKey, pluginHostName } from "./names"
 import { EXTENSIONS_CONSENT_VERSION } from "../codepuppy-ext-trust"
+import { readInstallMetadata } from "../../shared/package-install-metadata"
 
 export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, pluginData: string): ExtensionRuntimeSnapshotV1 {
   const paths = layoutPaths(userDataPath)
@@ -14,6 +15,7 @@ export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, plugi
     const decoded = decodePluginPackageV2(JSON.parse(String(row.manifest_json)))
     if (!decoded.ok) throw new PackagesStoreError("integrity", `Invalid installed manifest for ${row.package_id}`)
     const manifest = decoded.value
+    const metadata = readInstallMetadata(row.install_metadata_json)
     const grants = db.prepare("SELECT capability FROM grants WHERE pkg = ? AND manifest_digest = ? AND (capability <> 'host-code' OR source_key = ?)").all(row.pkg!, row.manifest_digest!, row.source_key!).map((grant) => String(grant.capability))
     if (manifest.risk.hostCode && !grants.includes("host-code")) return []
     const occupied = new Set<string>()
@@ -41,7 +43,7 @@ export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, plugi
     return [{ packageId: manifest.id, provider: manifest.provider, name: manifest.name,
       scope: row.scope === "global" ? "global" as const : { scopeKey: String(row.scope_key), projectPath: String(row.project_path) },
       manifestDigest: String(row.manifest_digest) as Sha256, packageRoot, pluginData, hostCode: manifest.risk.hostCode,
-      entries, secrets: manifest.secrets, ...(manifest.options ? { optionDefs: manifest.options } : {}), ...(manifest.defaults ? { defaults: manifest.defaults } : {}), options, secretRefs, grants,
+      entries, secrets: manifest.secrets, ...(manifest.options ? { optionDefs: manifest.options } : {}), ...(manifest.defaults ? { defaults: manifest.defaults } : {}), ...(metadata.mcpVersions ? { mcpVersions: metadata.mcpVersions } : {}), options, secretRefs, grants,
     }]
   })
   return {

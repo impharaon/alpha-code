@@ -313,6 +313,7 @@ CREATE TABLE packages (
   project_path    TEXT,                                      -- project 时必填:安装时的 realpath(显示 + 移动后 fail-closed)
   manifest_json   TEXT NOT NULL,                             -- canonicalJson(PluginPackageV2)
   manifest_digest TEXT NOT NULL,
+  install_metadata_json TEXT,                                -- 严格非密钥 JSON:{commandSource?: CommandSourceBinding; mcpVersions?: Record<string,string>; linkView?: TreeNode[]}；命令来源收据仅 main 读取
   materialization TEXT NOT NULL CHECK (materialization IN ('copy','link')),
   content_digest  TEXT,                                      -- copy:= treeDigest,目录 state/packages/<hex>/;link:NULL
   link_root       TEXT,                                      -- link:链接根的 realpath;copy:NULL
@@ -335,7 +336,7 @@ CREATE TABLE components (                                    -- 条目归属 = o
   pkg        INTEGER NOT NULL REFERENCES packages(pkg) ON DELETE CASCADE,
   scope      TEXT NOT NULL, scope_key TEXT NOT NULL,
   kind       TEXT NOT NULL CHECK (kind IN ('skill','agent','command','mcp','hook','lsp','monitor','output-style','opencode-plugin','cloud')),
-  name       TEXT NOT NULL,                                  -- 条目的 sourceName
+  name       TEXT NOT NULL,                                  -- 与运行时投影相同的包级受管名称
   entry_id   TEXT NOT NULL,                                  -- 条目的 id(包内唯一)
   component_digest TEXT NOT NULL,                            -- sha256(canonicalJson(entry + 其引用的节点))
   enabled    INTEGER NOT NULL DEFAULT 1,                     -- 取代 skills-enabled.json 与逐条目停用
@@ -503,6 +504,7 @@ export type ExtensionRuntimeSnapshotV1 = {
     secrets: SecretNeed[]                                    // 包的密钥声明原样
     optionDefs?: Record<string, PluginOption>                // = manifest.options(publicPluginOption 判 sensitive 与取 default 用)
     defaults?: PluginDefaults                               // = manifest.defaults；保留包的默认助手（BR-25 / S-11，S11-D 编排修订已批准）
+    mcpVersions?: Record<string, string>                     // = install_metadata_json.mcpVersions；用户已选择的 MCP 版本，不含凭据
     options: Record<string, string | number | boolean | { secret: string }>   // = 今天 PluginOptionValues(package_options);敏感选项只存 { secret } 占位
     secretRefs: Record<string, string>                       // SecretNeed.id → credentials/ 下的 {file:} 引用;不含值;选哪一份见 §4.7
     grants: string[]

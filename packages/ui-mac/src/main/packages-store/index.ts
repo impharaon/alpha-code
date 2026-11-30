@@ -1,3 +1,4 @@
+import { readInstallMetadata } from "../../shared/package-install-metadata"
 import { randomUUID } from "node:crypto"
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
@@ -279,6 +280,7 @@ export function openPackagesStore(input: {
 }
 
 function assertLedgerInvariants(db: Writer) {
+  for (const row of db.prepare("SELECT install_metadata_json FROM packages").all()) readInstallMetadata(row.install_metadata_json)
   const invalid = db.prepare(`SELECT p.package_id FROM packages p WHERE
     (json_extract(p.manifest_json, '$.risk.hostCode') = 1) <> (p.source_key IS NOT NULL)
     OR EXISTS (SELECT 1 FROM components c WHERE c.pkg = p.pkg AND

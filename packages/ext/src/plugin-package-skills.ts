@@ -11,7 +11,7 @@ export function allInstalledPluginPackages(root: string) {
     pluginRoot: pkg.packageRoot, manifestDigest: pkg.manifestDigest, scope: pkg.scope,
     description: { id: pkg.packageId, provider: pkg.provider, name: pkg.name, entries: pkg.entries.filter(item => item.enabled && !item.tripped).map(item => item.entry), secrets: pkg.secrets, options: pkg.optionDefs, defaults: pkg.defaults },
     hostNames: Object.fromEntries(pkg.entries.flatMap(item => item.hostName ? [[item.entry.id, item.hostName]] : [])),
-    settings: { packageId: pkg.packageId, dataHome: pkg.pluginData, values: pkg.options, secretRefs: pkg.secretRefs, versions: {}, mcpVersions: {} },
+    settings: { packageId: pkg.packageId, dataHome: pkg.pluginData, values: pkg.options, secretRefs: pkg.secretRefs, versions: {}, mcpVersions: pkg.mcpVersions ?? {} },
   }))
 }
 export function installedPluginPackage(root: string, key: string) {

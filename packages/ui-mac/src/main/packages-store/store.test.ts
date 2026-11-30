@@ -1,3 +1,4 @@
+import { allInstalledPluginPackages } from "../../../../ext/src/plugin-package-skills"
 import { packageComponentId } from "./names"
 import { afterEach, expect, test } from "bun:test"
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -335,10 +336,22 @@ test("runtime snapshot keeps manifest defaults and publishes read-only discovery
   const capture = await captureStandardFixture("claude:agentforce-adlc")
   const converted = await convertPluginTree(capture, { id: "claude-code:agentforce-adlc", ownership: { authored: "recorded upstream", curated: false, distributed: "third-party", supportTier: "community" } })
   expect(converted.package.defaults?.agent).toBeDefined()
-  await installPackage(f.store, f.root, { manifest: converted.package, scope: "global", readFile: async path => converted.replacements.get(path) ?? await capture.readFile(path) })
+  // App-owned command receipt and version choices, following the live installed-package contracts.
+  const metadata = { commandSource: { command: "fixture-command", resolvedRoot: capture.source.locator, mode: "copy" as const, identity: converted.package.materialization === "copy" ? converted.package.treeDigest : converted.package.link.bindingId }, mcpVersions: { "mcp:fixture": "1.2.3" }, linkView: converted.package.materialization === "copy" ? converted.package.tree : converted.package.link.topLevel }
+  const input = { manifest: converted.package, scope: "global" as const, readFile: async (path: string) => converted.replacements.get(path) ?? await capture.readFile(path) }
+  await installPackage(f.store, f.root, { ...input, installMetadata: metadata })
+  expect(f.store.read(db => JSON.parse(String(db.prepare("SELECT install_metadata_json FROM packages").get()!.install_metadata_json)))).toEqual(metadata)
+  // An update with no new choices retains these facts; they are independent of signed content.
+  await installPackage(f.store, f.root, input)
+  await expect(installPackage(f.store, f.root, { ...input, installMetadata: { credential: "must-not-persist" } as never })).rejects.toThrow("metadata")
+  await expect(f.store.mutate("save-config", async () => {}, db => { db.prepare("UPDATE packages SET install_metadata_json = ?").run('{"mcpVersions":{"bad":{ "secret":"forbidden"}}}'); return { value: undefined, afterCommit: [] } })).rejects.toThrow("metadata")
   f.store.read(db => writeRuntimeSnapshot(db, f.root, "/engine-data"))
   const snapshot = JSON.parse(readFileSync(f.paths.runtimeSnapshot, "utf8"))
   expect(snapshot.packages[0].defaults).toEqual(converted.package.defaults)
+  expect(snapshot.packages[0].mcpVersions).toEqual(metadata.mcpVersions)
+  expect(allInstalledPluginPackages(f.paths.engine)[0]!.settings.mcpVersions).toEqual(metadata.mcpVersions)
+  expect(snapshot.packages[0].commandSource).toBeUndefined()
+  expect(snapshot.packages[0].linkView).toBeUndefined()
   expect(statSync(f.paths.runtimeSnapshot).mode & 0o777).toBe(0o400)
   for (const entry of snapshot.enabledSkillDirs) expect(existsSync(join(entry.dir, "SKILL.md"))).toBe(true)
   expect(existsSync(join(f.paths.engine, "ext-store"))).toBe(false)

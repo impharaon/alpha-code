@@ -23,6 +23,7 @@ export type ExtensionRuntimeSnapshotV1 = {
     secrets: SecretNeed[]
     optionDefs?: Record<string, PluginOption>
     defaults?: PluginDefaults
+    mcpVersions?: Record<string, string>
     options: Record<string, string | number | boolean | { secret: string }>
     secretRefs: Record<string, string>
     grants: string[]

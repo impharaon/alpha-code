@@ -16,6 +16,7 @@ CREATE TABLE packages (
   desired_state TEXT NOT NULL CHECK (desired_state IN ('enabled','disabled')),
   installed_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   source_key TEXT,
+  install_metadata_json TEXT,
   UNIQUE (package_id, scope, scope_key),
   CHECK ((scope = 'global' AND scope_key = '' AND project_path IS NULL) OR (scope = 'project' AND scope_key <> '' AND project_path IS NOT NULL)),
   CHECK ((materialization = 'copy' AND content_digest IS NOT NULL AND link_root IS NULL) OR (materialization = 'link' AND content_digest IS NULL AND link_root IS NOT NULL))

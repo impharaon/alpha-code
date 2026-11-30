@@ -3,6 +3,7 @@ import { dirname, join } from "node:path"
 import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { validatePluginStructure } from "@codepuppy/kernel"
 import type { ExtensionRuntimeSnapshotV1 } from "./extension-runtime-snapshot"
+import { validMcpVersions } from "./package-install-metadata"
 
 const snapshots = new Map<string, ExtensionRuntimeSnapshotV1>()
 
@@ -55,5 +56,5 @@ function validSnapshot(value: unknown): value is ExtensionRuntimeSnapshotV1 {
     (pkg.scope === "global" || record(pkg.scope) && typeof pkg.scope.scopeKey === "string" && typeof pkg.scope.projectPath === "string") &&
     Array.isArray(pkg.entries) && pkg.entries.every((item) => record(item) && validatePluginStructure(item.entry, "entry").valid && typeof item.enabled === "boolean" && typeof item.tripped === "boolean" && (item.hostName === undefined || typeof item.hostName === "string")) &&
     Array.isArray(pkg.secrets) && record(pkg.options) && record(pkg.secretRefs) && Object.values(pkg.secretRefs).every((ref) => typeof ref === "string" && /^\{file:[^}]+\}$/.test(ref)) && Array.isArray(pkg.grants) && pkg.grants.every((grant) => typeof grant === "string") &&
-    (!pkg.hostCode || pkg.grants.includes("host-code")) && (pkg.defaults === undefined || record(pkg.defaults) && (pkg.defaults.agent === undefined || typeof pkg.defaults.agent === "string")))
+    (!pkg.hostCode || pkg.grants.includes("host-code")) && (pkg.mcpVersions === undefined || validMcpVersions(pkg.mcpVersions)) && (pkg.defaults === undefined || record(pkg.defaults) && (pkg.defaults.agent === undefined || typeof pkg.defaults.agent === "string")))
 }

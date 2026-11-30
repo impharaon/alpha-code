@@ -64,6 +64,7 @@ jobs:
       - name: build + package (unsigned NSIS)
         run: bun run --cwd packages/ui-mac ship:windows
         env:
+          ALPHA_ENV: prod
           OPENCODE_CHANNEL: ${{ inputs.channel }}
       # REQ-077 验收②:win32 原生件必须在包内 —— 缺 = 与 mac 交叉包同病,loud 红,绝不静默出残包
       - name: assert win32 natives present

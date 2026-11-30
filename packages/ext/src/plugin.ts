@@ -51,6 +51,7 @@ import { createCodePuppyTools } from "./codepuppy-tools"
 import { agentSampling, applyAgents, applyProjectMcp, commandDefinitions, removeAgents } from "./engine-transforms"
 import { postActivationTail } from "./post-activation-tail"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
+import type { ProviderEditor } from "@opencode/plugin/promise/provider"
 import type { SkillEditor } from "@opencode/plugin/promise/skill"
 import { allInstalledPluginSkills, allInstalledPluginPackages, installedPluginSkill } from "./plugin-package-skills"
 import { renderPluginText } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-package"
@@ -706,8 +707,22 @@ export const CodePuppyExt: Plugin.Plugin = {
         signal: providerTail.signal,
       })
       void tail.settle().catch((cause) => error(`[@codepuppy/ext] provider allow list not placed: ${describe(cause)}`))
+      const timeoutTail = postActivationTail<ProviderEditor>({
+        transform: (callback) => context.provider.transform(callback),
+        apply: (editor) => {
+          if (!bootstrap.modelTimeouts) return
+          for (const record of editor.list()) editor.update(record.provider.id, (provider) => {
+            provider.settings ??= {}
+            provider.settings.headerTimeout ??= bootstrap.modelTimeouts!.headersMs
+            provider.settings.chunkTimeout ??= bootstrap.modelTimeouts!.chunkMs
+          })
+        },
+        activePlugins, log, signal: providerTail.signal,
+        unplaced: "model timeout defaults were not applied",
+      })
+      void timeoutTail.settle().catch((cause) => error(`[@codepuppy/ext] model timeout defaults not placed: ${describe(cause)}`))
       void (async () => {
-        for await (const _ of context.event.subscribe({ types: ["plugin.updated"], signal: providerTail.signal })) await Promise.all([tail.place(), agentTail.place(), skillTail.place()])
+        for await (const _ of context.event.subscribe({ types: ["plugin.updated"], signal: providerTail.signal })) await Promise.all([tail.place(), timeoutTail.place(), agentTail.place(), skillTail.place()])
       })().catch((cause) => {
         if (!providerTail.signal.aborted) error(`[@codepuppy/ext] plugin event subscription ended: ${describe(cause)}`)
       })

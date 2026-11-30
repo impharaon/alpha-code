@@ -78,7 +78,7 @@ const UPSTREAMS = [
     // account-status 与 byok-catalog 的 producer fixture 变;byok-catalog 那份不在本 pin。视频理解独立契约仍按
     // ADR-039 走自己的 pin,本 pin 不混动它。仓库属主一并由旧属主 jinjunnn 改为 impharaon。
     repo: "impharaon/alpha-platform",
-    commit: "7b5e4fdb35a6fbd095de934399c9f5cc9313f45d",
+    commit: "1bb0924a61c916d53703267828617e30134ab48e",
     lock: "alpha-platform-contract.lock.json",
     vendor: "vendor/alpha-platform",
     sourceEnv: "CODEPUPPY_PLATFORM_CONTRACT_SOURCE",
@@ -87,6 +87,10 @@ const UPSTREAMS = [
       "contracts/v1/alpha-wire-contracts.schema.json",
       "contracts/v1/artifact-descriptor.schema.json",
       "contracts/v1/limits.json",
+      "contracts/config/environments.v1.json",
+      "contracts/config/environments.v1.schema.json",
+      "contracts/config/limits.v1.json",
+      "contracts/config/limits.v1.schema.json",
       "contracts/v1/fixtures/producer/artifact-list.json",
       "contracts/v1/fixtures/producer/cloud-job-accepted.json",
       "contracts/v1/fixtures/producer/cloud-job-cancel-result.json",
@@ -125,8 +129,8 @@ const UPSTREAMS = [
     // 开放字符串(1–64 个字符,`^[a-z0-9][a-z0-9-]*$`)。a154d1f..6f04c6d 之间已钉的五个文件里,除两份 schema
     // 的这一处外只有两份 producer fixture 换了现役清单内容(平台 17 个模型、BYOK 预设 catalog_version 4);
     // 桌面解码的形状没有别的变化。
-    repo: "jinjunnn/alpha-platform",
-    commit: "6f04c6ded4abd9ca9a4ac316b04e85a6f72baf06",
+    repo: "impharaon/alpha-platform",
+    commit: "1bb0924a61c916d53703267828617e30134ab48e",
     lock: "alpha-platform-model-catalog.lock.json",
     vendor: "vendor/alpha-platform-model-catalog",
     sourceEnv: "CODEPUPPY_PLATFORM_MODEL_CATALOG_SOURCE",
@@ -139,8 +143,8 @@ const UPSTREAMS = [
       "contracts/v3/model-catalog.schema.json",
       "contracts/v3/fixtures/producer/model-catalog.json",
       "contracts/v3/fixtures/invalid/v2-shaped-catalog.json",
-      "contracts/v1/byok-catalog.schema.json",
-      "contracts/v1/fixtures/producer/byok-catalog.json",
+      "contracts/v2/byok-catalog.schema.json",
+      "contracts/v2/fixtures/producer/byok-catalog.json",
     ],
   },
   {

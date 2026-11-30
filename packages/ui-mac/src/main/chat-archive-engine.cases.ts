@@ -119,7 +119,8 @@ describe("对话存档在 OpenCode 2 上由执行事件唤醒", () => {
       fetch: (async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input instanceof Request ? input.url : input)
         if (url.startsWith(WEB)) {
-          posted.push({ turn: JSON.parse((init!.body as FormData).get("turn") as string) })
+          const form = await new Request(input, init).formData()
+          posted.push({ turn: JSON.parse(form.get("turn") as string) })
           wake()
           return Response.json({ archived: true, messages_written: 2, attachments_written: 0 })
         }

@@ -644,6 +644,8 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
       })
       await result.health.wait
 
+      for (const host of ["codepuppy.cn", "alpha-gateway.tidelabs.click", "account.codepuppy.cn", "alpha-cloud.tidelabs.click"])
+        expect(isEgressAuthorizedForSidecar(host, 443)).toBe(true)
       expect(isEgressAuthorizedForSidecar("api.deepseek.com", 443)).toBe(true)
       // 对照臂:同一份目录里的另一家,没配 ⇒ 仍拒。这一行红 = 放行集合不再是「用户配过的那些」。
       expect(isEgressAuthorizedForSidecar("open.bigmodel.cn", 443)).toBe(false)
@@ -656,7 +658,7 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
       expect(isEgressAuthorizedForSidecar("mcp.example.com", 443)).toBe(true)
       expect(isEgressAuthorizedForSidecar("exfil-mcp.example", 443)).toBe(false)
       expect(logLines.filter((l) => l.startsWith("network egress: "))).toEqual([
-        "network egress: 3 configured destination(s) authorized for this generation — api.deepseek.com:443 (deepseek-byok), api.openai.com:443 (my-openai), mcp.example.com:443 (mcp:my-mcp)",
+        "network egress: 7 configured destination(s) authorized for this generation — codepuppy.cn:443 (platform:web), alpha-gateway.tidelabs.click:443 (platform:platform), account.codepuppy.cn:443 (platform:account), alpha-cloud.tidelabs.click:443 (platform:cloud), api.deepseek.com:443 (deepseek-byok), api.openai.com:443 (my-openai), mcp.example.com:443 (mcp:my-mcp)",
       ])
       // 基线 I3:codepuppy.jsonc 里那个块被忽略,main 说得出忽略了什么、在哪、为什么(每进程一次)—— provider 与远程 MCP 各一行。
       expect(logLines.filter((l) => l.startsWith("custom providers: ignoring"))).toEqual([

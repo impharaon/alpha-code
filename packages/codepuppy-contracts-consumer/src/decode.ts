@@ -7,7 +7,7 @@ import limits from "../vendor/alpha-platform/contracts/v1/limits.json"
 // #681 / ADR-039: the model catalog rides its own capability-scoped pin (vendor/alpha-platform-model-catalog),
 // not the V1 bundle. Bumping the catalog generation therefore does not re-pin any other V1 wire.
 // `#1556` / platform#559: V3 (every row carries `display`) plus the BYOK preset catalog, same pin.
-import byokCatalogV1Schema from "../vendor/alpha-platform-model-catalog/contracts/v1/byok-catalog.schema.json"
+import byokCatalogV2Schema from "../vendor/alpha-platform-model-catalog/contracts/v2/byok-catalog.schema.json"
 import modelCatalogV3Schema from "../vendor/alpha-platform-model-catalog/contracts/v3/model-catalog.schema.json"
 import { ContractIncompatibleError, type ContractSurface } from "./error"
 import type { ContractValues, RoutePurpose, TokenClaimsV1, UploadConsentClaimsV1 } from "./types"
@@ -28,7 +28,7 @@ function buildValidators() {
   ajv.addSchema(wireSchema)
   ajv.addSchema(videoSchema)
   ajv.addSchema(modelCatalogV3Schema)
-  ajv.addSchema(byokCatalogV1Schema)
+  ajv.addSchema(byokCatalogV2Schema)
   return {
     VideoUnderstandingInputV1: ajv.compile({ $ref: "video-understanding.schema.json#/$defs/VideoUnderstandingInputV1" }),
     VideoModelsV1: ajv.compile({ $ref: "video-understanding.schema.json#/$defs/VideoModelsV1" }),
@@ -46,7 +46,7 @@ function buildValidators() {
     // `#1556`: the BYOK preset catalog. Its schema closes every object (`additionalProperties: false`), so a
     // document carrying an endpoint / key name / adapter (`baseURL`, `keyEnv`, `compat`, `npm`) is rejected
     // whole here — those stay in the App's built-in adapter table (ui-mac main/byok-adapters.ts).
-    ByokCatalogV1: ajv.compile({ $ref: "byok-catalog.schema.json" }),
+    ByokCatalogV2: ajv.compile({ $ref: "byok-catalog.v2.schema.json" }),
     CloudJobRequestV1: ajv.compile({ $ref: "alpha-wire-contracts.schema.json#/$defs/CloudJobRequestV1" }),
     CloudJobAcceptedV1: ajv.compile({ $ref: "alpha-wire-contracts.schema.json#/$defs/CloudJobAcceptedV1" }),
     CloudJobStatusV1: ajv.compile({ $ref: "alpha-wire-contracts.schema.json#/$defs/CloudJobStatusV1" }),
@@ -73,7 +73,7 @@ export type ContractName = keyof ContractValues
 // producer were fine. Anything not listed here is still generation 1. Always resolved to a defined value
 // (never spread as `undefined`), so the failure record can't silently lose the field.
 const EXPECTED_VERSION: Partial<Record<ContractName, 1 | 3>> = { ModelCatalogV3: 3 }
-const expectedVersionOf = (contract: ContractName): 1 | 3 => EXPECTED_VERSION[contract] ?? 1
+const expectedVersionOf = (contract: ContractName): 1 | 2 | 3 => EXPECTED_VERSION[contract] ?? 1
 
 export function decodeContract<Name extends ContractName>(
   contract: Name,

@@ -1,3 +1,4 @@
+import { LIMITS, archiveRequestMaxBytes } from "@codepuppy/contracts-consumer"
 // REQ-160 `#1324` —— 把引擎的消息列表切成「一轮」,并铸出上报面 `turn` part 的**确切 JSON**。
 // 纯函数、零 electron / 零 fetch:IO 在 chat-archive-uploader.ts,游标在 chat-archive-cursor.ts。
 //
@@ -60,7 +61,7 @@ export const ARCHIVE_ATTACHMENT_MIME: readonly string[] = Object.freeze([
 ])
 
 /** 服务端 `MAX_ATTACHMENTS_PER_TURN`。超出这个数的附件不上报(composer 自己也封在 8)。 */
-export const ARCHIVE_MAX_ATTACHMENTS_PER_TURN = 8
+export const ARCHIVE_MAX_ATTACHMENTS_PER_TURN = LIMITS.archive.attachments_per_turn_max
 
 // ── 引擎侧输入形状(旧代 SessionV1.WithParts 的**本模块用得到的那部分**)──────────────────────
 // 刻意写窄:它是从 HTTP 拿回来的 JSON,不是本进程构造的对象,所以每个字段都要在下面显式验形,
@@ -124,6 +125,16 @@ export type ArchiveTurn = {
   body: ArchiveTurnBody
   /** 与 `body.attachments` 同序同长;第 i 个发成 `attachment_<i>` part。 */
   attachmentBytes: Uint8Array[]
+}
+
+export const ARCHIVE_REQUEST_MAX_BYTES = archiveRequestMaxBytes(LIMITS.archive)
+
+/** Same UTF-8 and decoded-byte limits as the archive receiver; never truncate local messages. */
+export function archiveTurnLimitError(turn: ArchiveTurn): string | undefined {
+  if (turn.body.messages.some((message) => Buffer.byteLength(message.text, "utf8") > LIMITS.archive.message_text_max_bytes)) return "message_too_large"
+  if (Buffer.byteLength(JSON.stringify(turn.body), "utf8") > LIMITS.archive.turn_json_max_bytes) return "turn_too_large"
+  if (turn.attachmentBytes.length > ARCHIVE_MAX_ATTACHMENTS_PER_TURN) return "too_many_attachments"
+  if (turn.attachmentBytes.some((bytes) => bytes.byteLength > LIMITS.archive.attachment_max_bytes)) return "attachment_too_large"
 }
 
 export type BuildTurnsInput = {

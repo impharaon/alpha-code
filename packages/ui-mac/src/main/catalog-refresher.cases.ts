@@ -88,18 +88,18 @@ const { getCatalogFailure } = await import("./codepuppy-catalog-health")
 
 const VENDOR = join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts")
 const catalogV3 = (): any => structuredClone(JSON.parse(readFileSync(join(VENDOR, "v3/fixtures/producer/model-catalog.json"), "utf8")).value)
-const byokV1 = (): any => structuredClone(JSON.parse(readFileSync(join(VENDOR, "v1/fixtures/producer/byok-catalog.json"), "utf8")).value)
+const byokV2 = (): any => structuredClone(JSON.parse(readFileSync(join(VENDOR, "v2/fixtures/producer/byok-catalog.json"), "utf8")).value)
 
 /** 每次 GET 一条记录:带的 bearer(以及全部请求头)+ 一个由用例决定何时落定的应答。 */
-type Pending = { bearer: string | null; headers: Record<string, string>; settle: (response: Response | Error) => void }
+type Pending = { url: string; bearer: string | null; headers: Record<string, string>; settle: (response: Response | Error) => void }
 const requests: Pending[] = []
 const byokRequests: Pending[] = []
 const realFetch = globalThis.fetch
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   const headers = (init?.headers ?? {}) as Record<string, string>
   const { promise, resolve } = Promise.withResolvers<Response | Error>()
-  const bucket = String(url).endsWith("/v1/byok-catalog") ? byokRequests : requests
-  bucket.push({ bearer: headers.authorization ?? null, headers, settle: resolve })
+  const bucket = new URL(String(url)).pathname === "/v1/byok-catalog" ? byokRequests : requests
+  bucket.push({ url: String(url), bearer: headers.authorization ?? null, headers, settle: resolve })
   const outcome = await promise
   if (outcome instanceof Error) throw outcome
   return outcome
@@ -112,7 +112,7 @@ const okCatalog = (mutate?: (catalog: any) => void) => {
 }
 /** BYOK 文档应答;默认把版本抬到随包首启引导之上,让它真的被采纳。 */
 const okByok = (mutate?: (doc: any) => void) => {
-  const doc = byokV1()
+  const doc = byokV2()
   doc.catalog_version = bundledCatalog.byokCatalog.catalog_version + 1
   mutate?.(doc)
   return Response.json(doc)
@@ -439,4 +439,20 @@ describe("`#1556` AC6:codepuppy-catalog-health 两份目录各一格", () => {
 
 process.on("exit", () => {
   globalThis.fetch = realFetch
+})
+
+test("BYOK requests v2 only; unsupported_schema_version preserves LKG and bundled fallback", async () => {
+  requestCatalogRefresh("manual")
+  expect(new URL(byokRequests[0]!.url).searchParams.getAll("schema_version")).toEqual(["2"])
+  byokRequests[0]!.settle(okByok((doc) => { doc.catalog_version = bundledCatalog.byokCatalog.catalog_version + 100 }))
+  await waitFor(() => existsSync(byokCatalogPath(userData)) && JSON.parse(readFileSync(byokCatalogPath(userData), "utf8")).catalog_version === bundledCatalog.byokCatalog.catalog_version + 100)
+  const before = readFileSync(byokCatalogPath(userData))
+  requestCatalogRefresh("manual")
+  byokRequests[1]!.settle(new Response('{"error":{"message":"unsupported schema_version; supported: 1, 2","code":"unsupported_schema_version"}}', { status: 400, headers: { "content-type": "application/json" } }))
+  await waitFor(() => getCatalogFailure().byok?.code === "unsupported_schema_version")
+  expect(readFileSync(byokCatalogPath(userData)).equals(before)).toBe(true)
+  expect(byokRequests).toHaveLength(2)
+  const { downloadedByokCatalog } = await import("./codepuppy-live-allowlist")
+  expect(downloadedByokCatalog(userData + "-fresh").source).toBe("bundled")
+  expect(downloadedByokCatalog(userData + "-fresh").byok).toEqual(bundledCatalog.byokCatalog as import("@codepuppy/contracts-consumer").ByokCatalogV2)
 })

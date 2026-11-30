@@ -30,7 +30,7 @@
     "size": {
       "type": "integer",
       "minimum": 0,
-      "maximum": 104857600
+      "maximum": 9007199254740991
     },
     "claimedMime": {
       "type": "string",

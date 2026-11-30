@@ -1,3 +1,6 @@
+import catalog from "../src/main/codepuppy-models.json"
+import { byokOutputCaps } from "../src/main/byok-adapters"
+import { ENVIRONMENTS, type ByokCatalogV2 } from "@codepuppy/contracts-consumer"
 import { configureUserDataPath } from "../src/main/user-data-path"
 import { mkdirSync } from "node:fs"
 import { configureEngineStoragePaths } from "../src/main/engine-paths"
@@ -34,6 +37,8 @@ export type TestBootstrapInput = Partial<Paths> &
     switches?: Partial<CodePuppyBootstrap["switches"]>
     sidecarGeneration?: number
     documents?: CodePuppyBootstrap["documents"]
+    modelTimeouts?: CodePuppyBootstrap["modelTimeouts"]
+    byokOutputCaps?: CodePuppyBootstrap["byokOutputCaps"]
   }
 
 /** 八个开关全关(没有任何运维导出时 main 写的那一份)。 */
@@ -55,7 +60,7 @@ export const NO_SWITCHES: CodePuppyBootstrap["switches"] = {
  * 引擎开关取桌面缺省(不拉 models.dev、文件监听开),没有出厂技能目录,审批期限缺省,八个开关全关。
  */
 export function testBootstrap(input: TestBootstrapInput): CodePuppyBootstrap {
-  const { registryChannel, platform, cloudMcp, killSwitch, policyAccount, egressProxy, engine, factoryDirs, askTimeoutMs, switches, sidecarGeneration, documents, ...paths } = input
+  const { registryChannel, platform, cloudMcp, killSwitch, policyAccount, egressProxy, engine, factoryDirs, askTimeoutMs, switches, sidecarGeneration, documents, modelTimeouts, byokOutputCaps: caps, ...paths } = input
   const userData = paths.userData ?? path.join(input.globalRoot, "test-userdata")
   return parseCodePuppyBootstrap({
     v: 2,
@@ -82,6 +87,8 @@ export function testBootstrap(input: TestBootstrapInput): CodePuppyBootstrap {
     switches: { ...NO_SWITCHES, ...switches },
     ...(sidecarGeneration === undefined ? {} : { sidecarGeneration }),
     ...(documents ? { documents } : {}),
+    ...(modelTimeouts ? { modelTimeouts } : {}),
+    byokOutputCaps: caps ?? byokOutputCaps(catalog.byokCatalog as ByokCatalogV2),
   })
 }
 
@@ -128,6 +135,7 @@ export function publishMainBootstrap(input: {
   __resetCodePuppyBootstrapForTests()
   const globalRoot = input.globalRoot ?? codepuppyGlobalRoot()
   const document = buildCodePuppyBootstrap({
+    endpointRoute: { environment: "prod", routeMode: "direct", preferred: ENVIRONMENTS.environments.prod!.direct },
     userDataPath: input.userData,
     globalRoot,
     userConfig: path.join(globalRoot, "codepuppy.jsonc"),

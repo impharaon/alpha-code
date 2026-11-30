@@ -1,13 +1,9 @@
-// Single source of truth for alpha's backend endpoint defaults. Change a domain HERE — not in
-// individual pages/modules. Main-process callers layer env overrides on top (CODEPUPPY_WEB_URL /
-// CODEPUPPY_PLATFORM_URL) for dev/staging; the renderer imports these defaults directly (it has no
-// process.env). Pure constants only — NO electron/node imports — so both the main and renderer
-// bundles can import this module.
+import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
 
-/** Resolved alpha backend endpoints. `mcp` is optional; callers derive `${cloud}/mcp` when absent.
- *  The constants below are bootstrap DEFAULTS only — main resolves env > userData pin > login discovery
- *  > default (see main/codepuppy-endpoints.ts), and the renderer reads the resolved set over IPC
- *  (window.api.endpoints). Change a domain HERE only to move the default. */
+// Public, credential-free defaults come from the locked platform registry. Main chooses ALPHA_ENV
+// and resolves CODEPUPPY_* overrides, L1 pins and discovery; renderer receives that selection over IPC.
+
+/** `mcp` may be omitted by discovery; main derives it from cloud. */
 export type CodePuppyEndpoints = { web: string; platform: string; account: string; cloud: string; mcp?: string }
 
 /**
@@ -19,28 +15,9 @@ export type CodePuppyEndpoints = { web: string; platform: string; account: strin
  */
 export const CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID = "codepuppy-internal-catalog-ready"
 
-export const CODEPUPPY_ENDPOINTS = {
-  /** alpha-web (C): identity / login / token / billing portal. */
-  web: "https://codepuppy.cn",
-  /** alpha-platform (B): model proxy (/v1). Custom domain since B PR #20 (REQ-070) — `*.workers.dev`
-   *  is widely DNS-poisoned/TLS-reset in mainland China, and the zone domain unlocks B-side WAF/rate
-   *  limits. Live-probed 2026-07-08: /health 200, /v1/models 200. The old
-   *  `alpha-gateway.jinjunnm.workers.dev` stays online during the migration window (B keeps it until
-   *  A confirms rollout). Override per-deploy with CODEPUPPY_PLATFORM_URL. */
-  platform: "https://alpha-gateway.tidelabs.click",
-  /** alpha-platform (B) account-server (境内 PII/金融): balance / membership / usage ledger. */
-  account: "https://account.codepuppy.cn",
-  /** alpha-platform (B) cloud jobs API (ADR-016): unified dispatch/status + MCP facade (/mcp). A
-   *  SEPARATE worker from the model gateway (the gateway 404s /mcp) — `alpha-cloud`. Custom domain
-   *  since B PR #20 (REQ-070; old workers.dev URL online during the migration window). Override
-   *  per-deploy with CODEPUPPY_CLOUD_URL; alpha-web may also discover it via the token response
-   *  endpoints{cloud,mcp}. */
-  cloud: "https://alpha-cloud.tidelabs.click",
-} as const
-
-/** forge-hk 上的 GitHub 内容转发入口(DESIGN-domestic-cloud-connectivity §4.5)。只承载本仓发行物与插件助手的两份市场清单;
- *  桌面每次先走它、再回 GitHub 直连(main/codepuppy-environment.ts 的 UPDATE_FEED_HOSTS、main/plugin-sources.ts 的 loadIndex)。 */
-export const CODEPUPPY_GITHUB_RELAY_HOST = "alpha-github-hk.tidelabs.click"
+// Registry data is bundled; main validates it at startup and chooses ALPHA_ENV.
+export const CODEPUPPY_ENDPOINTS = ENVIRONMENTS.environments.prod!.direct
+export const CODEPUPPY_GITHUB_RELAY_HOST = ENVIRONMENTS.githubContentRelayHost
 
 // Path segments appended to the hosts above — the full alpha↔backend URL contract in one place.
 // Change a route here (e.g. /v1 → /openai/v1) instead of editing inline template strings.
@@ -66,7 +43,7 @@ export const CODEPUPPY_PATHS = {
   modelProxy: "/v1",
   /** platform: live model allowlist (B gateway 真相源;A 用于同步/校验模型目录,解 codepuppy-models.json 占位漂移)。 */
   models: "/v1/models",
-  /** platform: BYOK preset catalog(`#1556`,ByokCatalogV1;从不带凭据,结构上无法按账户收窄)。 */
+  /** platform: BYOK preset catalog(`#1556`,ByokCatalogV2;从不带凭据,结构上无法按账户收窄)。 */
   byokCatalog: "/v1/byok-catalog",
   /** cloud: MCP facade → CODEPUPPY_CLOUD_MCP_URL (on the `cloud` worker, NOT the model gateway). */
   mcpGateway: "/mcp",

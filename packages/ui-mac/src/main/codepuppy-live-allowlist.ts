@@ -28,7 +28,7 @@
 import * as path from "node:path"
 import * as fs from "node:fs"
 import { writeLayerFile } from "./layer-file"
-import type { ByokCatalogV1 } from "@codepuppy/contracts-consumer"
+import type { ByokCatalogV2 } from "@codepuppy/contracts-consumer"
 import type { PlatformModel, PlatformModelDisplay, PricingMultiplier } from "../shared/codepuppy-model-types"
 import catalog from "./codepuppy-models.json"
 import { layoutPaths } from "./user-data-layout"
@@ -132,16 +132,16 @@ export function writeCatalogSnapshot(userDataPath: string, snapshot: CatalogSnap
 // (方案 §2.3 规则 5:App 升级带来更高的随包版本时随包胜出)。拉取失败 / 校验失败 / 未登录都不写 LKG,
 // 所以已有条目从不因失败而减少(I5)。
 
-const BUNDLED_BYOK = (catalog as unknown as { byokCatalog: ByokCatalogV1 }).byokCatalog
+const BUNDLED_BYOK = (catalog as unknown as { byokCatalog: ByokCatalogV2 }).byokCatalog
 
 export function byokCatalogPath(userDataPath: string): string {
   return layoutPaths(userDataPath).byokCatalog
 }
 
-/** 本机 BYOK 目录文件(LKG 与钉住副本)的判据,写前与读回同一份。完整 schema 在采纳时已由 ByokCatalogV1 decoder 判过;
+/** 本机 BYOK 目录文件(LKG 与钉住副本)的判据,写前与读回同一份。完整 schema 在采纳时已由 ByokCatalogV2 decoder 判过;
  *  这里只守「读回来的还是那个形状」(sidecar 也读,不在它的模块图里引 Ajv)。 */
-export function isValidByokCatalog(value: unknown): value is ByokCatalogV1 {
-  if (!isRecord(value) || value.schema_version !== 1) return false
+export function isValidByokCatalog(value: unknown): value is ByokCatalogV2 {
+  if (!isRecord(value) || value.schema_version !== 2) return false
   if (typeof value.catalog_version !== "number" || !Number.isSafeInteger(value.catalog_version) || value.catalog_version <= 0)
     return false
   if (!Array.isArray(value.providers)) return false
@@ -158,13 +158,14 @@ export function isValidByokCatalog(value: unknown): value is ByokCatalogV1 {
           typeof model.id === "string" &&
           typeof model.name === "string" &&
           typeof model.image_input === "boolean" &&
+          (model.max_output_tokens === undefined || (typeof model.max_output_tokens === "number" && Number.isSafeInteger(model.max_output_tokens) && model.max_output_tokens > 0)) &&
           (model.reasoning === undefined || typeof model.reasoning === "boolean") &&
           (model.variants === undefined || (isRecord(model.variants) && Object.values(model.variants).every(isRecord))),
       ),
   )
 }
 
-export function readByokCatalogLkg(userDataPath: string): ByokCatalogV1 | null {
+export function readByokCatalogLkg(userDataPath: string): ByokCatalogV2 | null {
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(byokCatalogPath(userDataPath), "utf8"))
     return isValidByokCatalog(parsed) ? parsed : null
@@ -174,14 +175,14 @@ export function readByokCatalogLkg(userDataPath: string): ByokCatalogV1 | null {
 }
 
 /** 写 BYOK LKG(原子替换)。判据不过直接不写。唯一写入方是 catalog-refresher.ts 的单飞轮次。@returns 是否落盘。 */
-export function writeByokCatalogLkg(userDataPath: string, byok: ByokCatalogV1): boolean {
+export function writeByokCatalogLkg(userDataPath: string, byok: ByokCatalogV2): boolean {
   if (!isValidByokCatalog(byok)) return false
   fs.mkdirSync(userDataPath, { recursive: true })
   writeLayerFile(byokCatalogPath(userDataPath), JSON.stringify(byok))
   return true
 }
 
-export type ByokCatalogChoice = { byok: ByokCatalogV1; source: "remote" | "bundled" }
+export type ByokCatalogChoice = { byok: ByokCatalogV2; source: "remote" | "bundled" }
 
 /** 已下载的 BYOK 目录 = LKG 与随包首启引导里 `catalog_version` 更高的那一份(相等 ⇒ 随包)。 */
 export function downloadedByokCatalog(userDataPath: string): ByokCatalogChoice {
@@ -205,7 +206,7 @@ export type AppliedCatalog = {
   /** 钉住当刻的平台 LKG;没有有效 LKG ⇒ null(平台段为空且不声称价格,同 LKG 缺失)。 */
   platform: CatalogSnapshot | null
   /** `#1556`:钉住当刻的 BYOK 目录(LKG 与随包首启引导取高者)。 */
-  byok: ByokCatalogV1
+  byok: ByokCatalogV2
   byokSource: "remote" | "bundled"
 }
 

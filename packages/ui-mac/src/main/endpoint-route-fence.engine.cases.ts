@@ -1,3 +1,4 @@
+import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
 import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { expect, mock, test } from "bun:test"
@@ -24,7 +25,7 @@ mock.module("./logging", () => ({ getLogger: () => ({ log: () => {}, warn: () =>
 mock.module("./store", () => ({ getStore: () => ({ get: () => null, set: () => {}, delete: () => {} }) }))
 mock.module("./codepuppy-keychain-backend", () => ({ keychainBackend: () => undefined }))
 const { initCodePuppyEnvironment } = await import("./codepuppy-environment")
-const { initEndpoints, endpointRouteRef } = await import("./codepuppy-endpoints")
+const { initEndpoints, endpointRouteRef, setDiscoveredEndpoints } = await import("./codepuppy-endpoints")
 const { applyProcessFence } = await import("./process-fence-apply")
 const { spawnLocalServer } = await import("./server")
 const { creditDanglingSweepForSpawn } = await import("./dangling-sweep-latch")
@@ -63,8 +64,9 @@ test("F1 actual generation profile: engine reads main's atomic route; child writ
     throw new Error("nonfixture network refused")
   }) as typeof fetch
   fs.mkdirSync(userDataPath)
-  fs.writeFileSync(path.join(userDataPath, "settings.json"), JSON.stringify({ v: 1, endpoints: { platform: new URL(model.baseURL).origin } }))
+  fs.writeFileSync(path.join(userDataPath, "settings.json"), JSON.stringify({ v: 1 }))
   initEndpoints(userDataPath, () => {})
+  setDiscoveredEndpoints({ schema_version: 1, ...CODEPUPPY_ENDPOINTS, ...ENVIRONMENTS.environments.prod!.relay })
   const ref = endpointRouteRef()!
   const file = ref.slice(6, -1)
   const host = codepuppyEngine({ sandbox, name, userDataPath, modelBaseURL: model.baseURL, databasePath: path.join(sandbox.data, "codepuppy", "dev", "opencode", "fence-route.db"), directModelProxyBaseURL: `${CODEPUPPY_ENDPOINTS.platform}/v1`, routeRef: ref })

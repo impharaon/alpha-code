@@ -122,3 +122,5 @@ macOS 的 `execution-host.ts` 在引擎导入前安装 `execution-spawn-floor.ts
 桌面四层路径由 `packages/ui-mac/src/main/user-data-layout.ts` 的纯函数 `layoutPaths` 唯一派生；文件写入边界 `layer-file.ts` 复用原子文件原语并收紧到目录 `0700`、文件 `0600`。`codepuppy-secret-files.ts` 的 `credentialLayout` 分开 C1 拒读写清单和凭据表来源，旧来源根与迁移快照只参与保护，不进入凭据表。包级凭据按精确路径供扩展读取，不能代入 MCP 配置。
 
 `layer-state.ts` 持有 `UserSettingsV1` / `AppStateV1` 的读取，`layer-store.ts` 将既有 store 名路由到对应字段或 `state/ui/`，同步更新保留兄弟字段。主进程在启动前发布 userData，sidecar 只消费启动文档中的路径。surface 故障诊断只进 `state/app.json.surfaceFailures`。`layout-cleanup.ts` 在独立根复制完成后、任何恢复前执行一次 R1=1A 清理；只操作新桌面根和旧共享 base 的本渠道条目，保留迁移收据与其他渠道数据。认证仅写 safeStorage 密文，不可用时保留在本次运行内存；`createDataClearAction` 暴露可注入的 `closePackagesStore` 钩子，提供时在删除状态前等待；S11-D 引入 `state/packages.db` 时负责接线。
+
+跨仓环境与限额由 `alpha-platform` 发布，`packages/codepuppy-contracts-consumer/src/config.ts` 消费两份锁定 JSON 并校验；桌面 main 的 `platform-config.ts` 在启动时加载，`endpoint-routing.ts` 持有同环境选路。每代 `server.ts` 将同一选择快照用于出网登记和 bootstrap，目录上限只与 `byok-adapters.ts` 的内置地址配对。非平台出网行和中国镜像环境仅由 `packages/ui-mac/src/shared/data/` 的两份只读 JSON 持有，main 与 renderer 共读；`plugin.ts` 在 post-activation tail 应用 bootstrap 模型超时。

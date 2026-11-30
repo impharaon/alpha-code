@@ -21,7 +21,7 @@
 //
 // 刷新器只写「已下载」(LKG);fork 前钉成「已应用」的是 spawnLocalServer → pinAppliedCatalog(codepuppy-live-allowlist.ts)。
 import { app } from "electron"
-import { decodeJsonContract, type ByokCatalogV1 } from "@codepuppy/contracts-consumer"
+import { decodeJsonContract, type ByokCatalogV2 } from "@codepuppy/contracts-consumer"
 import { getAuthIdentityTag, isStoredTokenExpired } from "./codepuppy-auth"
 import { reportCatalogRefresh } from "./codepuppy-catalog-health"
 import { resolveEndpoints } from "./codepuppy-endpoints"
@@ -114,22 +114,22 @@ function runRound(reason: CatalogRefreshReason) {
 // ── BYOK 预置目录(`#1556`)───────────────────────────────────────────────────────────────────────
 
 export type ByokAdoption =
-  | { kind: "adopted"; catalog: ByokCatalogV1; skippedProviders: string[] }
+  | { kind: "adopted"; catalog: ByokCatalogV2; skippedProviders: string[] }
   | { kind: "not-newer"; version: number }
   | { kind: "rejected" }
 
 /** 方案 §2.3 的采纳规则(纯函数):
- *  1. 信封不合 schema(含 `schema_version` 不是 1)→ 整份拒绝。ByokCatalogV1 每层 `additionalProperties:false`,
+ *  1. 信封不合 schema(含 `schema_version` 不是 2)→ 整份拒绝。ByokCatalogV2 每层 `additionalProperties:false`,
  *     所以带 `baseURL` / `keyEnv` / `compat` / `npm` 的文档在这里就被拒(I3);
  *  2. `catalog_version` ≤ `current`(= max(LKG, 随包首启引导))→ 不采纳(防回滚;撤一次坏发布 = 发一个更高版本);
  *  3. provider 不在 App 适配器表 → 跳过该 provider(调用方记日志);
- *  4. 档位出现允许集外的选项键 → 不采纳。允许集 `reasoningEffort | reasoning | thinking` 由 ByokCatalogV1 自己封闭,
+ *  4. 档位出现允许集外的选项键 → 不采纳。允许集 `reasoningEffort | reasoning | thinking` 由 ByokCatalogV2 自己封闭,
  *     所以越界的文档已在规则 1 整份拒绝(不会出现「半应用」的模型);
  *  5. 随包 BYOK 段只作首启引导 —— 体现在 `current` 含随包版本,以及钉住时取版本高者(codepuppy-live-allowlist.ts)。 */
 export function adoptByokCatalog(text: string, adapters: readonly Pick<ByokAdapter, "id">[], current: number): ByokAdoption {
-  let doc: ByokCatalogV1
+  let doc: ByokCatalogV2
   try {
-    doc = decodeJsonContract("ByokCatalogV1", text, "byok-catalog")
+    doc = decodeJsonContract("ByokCatalogV2", text, "byok-catalog")
   } catch {
     return { kind: "rejected" }
   }
@@ -159,6 +159,7 @@ async function fetchByokCatalog(attempt: number): Promise<ByokFetch> {
   const base = resolveEndpoints().platform
   if (!base) return { error: "no-platform-endpoint" }
   const url = new URL(`${base}${CODEPUPPY_PATHS.byokCatalog}`)
+  url.searchParams.set("schema_version", "2")
   const started = Date.now()
   let status: number | undefined
   let exception: string | undefined

@@ -85,17 +85,17 @@ const DOCUMENTED_MENTIONS = [
   // 「这个 host:port 授权了吗」,由 main 进程的 CONNECT 代理来问;下面那条断言逐条证明它不含任何
   // 出网原语。值与真源不许漂由 network-egress-registry.test.ts 的 `#1415` 那一节从两条传输的
   // 源码派生后比对(注册表不自持第二份端点清单)。
-  "packages/ui-mac/src/main/network-egress-registry.ts",
+  "packages/ui-mac/src/shared/data/egress-static.v1.json",
 ]
 const EGRESS_PRIMITIVES = [/HttpClientRequest\./, /\bfetch\s*\(/, /\.callTool\s*\(/, /new\s+Request\s*\(/]
 
-/** 生产源码:各包 `src/` 下 git 可见的 .ts / .tsx,去掉测试、cases 与类型声明。 */
+/** 生产源码与静态资产:各包 `src/` 下 git 可见的 TS / TSX / JSON,去掉测试、cases 与类型声明。 */
 function productionSources(): Array<{ path: string; text: string }> {
   const listed = Bun.spawnSync(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "packages"], { cwd: REPO_ROOT })
   return listed.stdout
     .toString()
     .split("\0")
-    .filter((path) => /^packages\/[^/]+\/src\/.*\.tsx?$/.test(path) && !/\.(test|spec|cases)\.tsx?$|\.d\.ts$/.test(path))
+    .filter((path) => /^packages\/[^/]+\/src\/.*\.(?:tsx?|json)$/.test(path) && !/\.(test|spec|cases)\.tsx?$|\.d\.ts$/.test(path))
     .map((path) => ({ path, text: read(path) }))
 }
 const sources = productionSources()
@@ -148,6 +148,9 @@ describe("websearch 执行副本普查(#223 R3 · R4 起降为纵深)", () => {
     expect(surfaceOf([...sources, planted])).toContain(planted.path)
     expect(surfaceOf([...sources, planted])).not.toEqual(Object.keys(CLASSIFIED_SURFACE).sort())
     expect(endpointHolders([...sources, planted])).toContain(planted.path)
+    const plantedAsset = { path: "packages/ext/src/planted-search.json", text: JSON.stringify({ url: "https://mcp.exa.ai/mcp" }) }
+    expect(endpointHolders([...sources, plantedAsset])).toContain(plantedAsset.path)
+    expect(endpointHolders([...sources, plantedAsset])).not.toEqual([...CLASSIFIED_ENDPOINTS].sort())
     // 判官自检:真树确实扫到了文件(不是空集合对空集合)
     expect(sources.length).toBeGreaterThan(1000)
   })

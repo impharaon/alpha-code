@@ -312,3 +312,18 @@ describe("#1667 OpenCode 2 消息 → 切轮", () => {
     expect(buildTurns({ engineSessionId: "ses_1", messages, enabledAt: 1_000 }).turns).toEqual([])
   })
 })
+
+test("archive limits enforce turn JSON bytes and eight attachments; total request allowance is derived", async () => {
+  const { archiveTurnLimitError, ARCHIVE_REQUEST_MAX_BYTES } = await import("./chat-archive-turn")
+  const turn = buildTurns({ ...base, messages: [userMessage("u", "hello"), assistantMessage("a", "reply", 2000)] }).turns[0]!
+  turn.body.engine_session_id = "x".repeat(1048576 - Buffer.byteLength(JSON.stringify(turn.body)) + turn.body.engine_session_id.length)
+  expect(archiveTurnLimitError(turn)).toBeUndefined()
+  turn.body.engine_session_id += "x"
+  expect(archiveTurnLimitError(turn)).toBe("turn_too_large")
+  turn.body.engine_session_id = "ses_1"
+  turn.attachmentBytes = Array.from({ length: 8 }, () => new Uint8Array(1))
+  expect(archiveTurnLimitError(turn)).toBeUndefined()
+  turn.attachmentBytes.push(new Uint8Array(1))
+  expect(archiveTurnLimitError(turn)).toBe("too_many_attachments")
+  expect(ARCHIVE_REQUEST_MAX_BYTES).toBe(162 * 1024 * 1024)
+})

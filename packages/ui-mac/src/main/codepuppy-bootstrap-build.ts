@@ -12,8 +12,11 @@ import { materializeCloudMcpConfig } from "./cloud-sidecar-config"
 import { CLOUD_MCP_SERVER_NAME } from "./cloud-web-search"
 import { secretFileRef } from "./codepuppy-secret-files"
 import { engineDesktopToggles } from "./engine-server-options"
-import { CODEPUPPY_ENDPOINTS, CODEPUPPY_PATHS } from "../shared/codepuppy-config"
-import { endpointRouteRef } from "./codepuppy-endpoints"
+import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
+import { readAppliedByokCatalog } from "./codepuppy-live-allowlist"
+import { byokOutputCaps } from "./byok-adapters"
+import { platformLimits } from "./platform-config"
+import { endpointRouteRef, endpointRouteSelection } from "./codepuppy-endpoints"
 
 export type CodePuppyBootstrapInput = {
   userDataPath: string
@@ -45,6 +48,7 @@ export type CodePuppyBootstrapInput = {
   documents?: DocumentBootstrap
   /** #1760 §4.3 的本代启动器描述;打包产物必有,未做启动器预构建的开发树缺席 */
   launchers?: LauncherEnvironment
+  endpointRoute?: import("./endpoint-routing").RouteSelection
 }
 
 /** 喂给文档路径字段的用户导出变量:引擎全局配置目录、会话库的数据根、初始目录。 */
@@ -75,9 +79,10 @@ export function buildCodePuppyBootstrap(input: CodePuppyBootstrapInput): CodePup
   // 空串同未设(今天 codepuppy-models.ts / 注入都按真值判这两个地址)
   const modelProxyBaseURL = credentialFree("CODEPUPPY_BASE_URL", env.CODEPUPPY_BASE_URL, input.log)
   const cloudMcpUrl = credentialFree("CODEPUPPY_CLOUD_MCP_URL", env.CODEPUPPY_CLOUD_MCP_URL, input.log)
-  const routeRef = endpointRouteRef()
-  const directModelProxyBaseURL = `${CODEPUPPY_ENDPOINTS.platform}${CODEPUPPY_PATHS.modelProxy}`
-  const directUrl = `${CODEPUPPY_ENDPOINTS.cloud}${CODEPUPPY_PATHS.mcpGateway}`
+  const selection = input.endpointRoute ?? endpointRouteSelection()
+  const routeRef = selection.routeMode === "relay" ? endpointRouteRef(selection) : undefined
+  const directModelProxyBaseURL = selection.routeMode === "relay" ? `${selection.direct.platform}${CODEPUPPY_PATHS.modelProxy}` : undefined
+  const directUrl = selection.routeMode === "relay" ? selection.direct.mcp : undefined
   const alternateModel = routeRef && modelProxyBaseURL && modelProxyBaseURL !== directModelProxyBaseURL
   const alternateCloud = routeRef && cloudMcpUrl && cloudMcpUrl !== directUrl
   return parseCodePuppyBootstrap({
@@ -95,6 +100,8 @@ export function buildCodePuppyBootstrap(input: CodePuppyBootstrapInput): CodePup
       ...(input.extPluginPath ? { extPlugin: input.extPluginPath, extBundledManifest: path.join(input.extPluginPath, "bundled-tools.json") } : {}),
       officeMcpManifest: input.officeMcpManifest,
     },
+    byokOutputCaps: byokOutputCaps(readAppliedByokCatalog(input.userDataPath).byok),
+    modelTimeouts: { headersMs: platformLimits.timeouts.model_headers_ms, chunkMs: platformLimits.timeouts.model_chunk_ms },
     ...(input.registryChannel ? { registryChannel: input.registryChannel } : {}),
     // 两个引擎开关(没设:不拉 models.dev、文件监听开)
     engine: engineDesktopToggles(env),

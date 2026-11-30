@@ -4,14 +4,11 @@
 //   ③ **双向漂移锁**:实读表 ↔ 出货目录 `codepuppy-models.json`。`#1265` 的教训是只锁一个方向等于没锁 ——
 //      表里多出目录没有的条目(读数发给一个已下架的模型)与目录新增而没人量它(静默留在 32000),
 //      两个方向都必须红。
-import { describe, expect, test } from "bun:test"
-import { BYOK_OUTPUT_CAP_READINGS, BYOK_OUTPUT_CAP_UNREAD, byokOutputCap } from "./byok-output-cap"
-import catalog from "../../ui-mac/src/main/codepuppy-models.json"
-// `#1556`:出货目录 = 随包 BYOK 首启引导(模型)× App 内置适配器表(baseURL)。
-import { BYOK_ADAPTERS } from "../../ui-mac/src/main/byok-adapters"
-// 生产公式,不手抄 —— 抄一份的话公式变了,readings 里写死的 `zhipuai-byok` 会在生产上静默
-// 查不到(fail-closed ⇒ AC1 无声丢失),而漂移锁照样绿。
-import { byokEngineId } from "../../ui-mac/src/shared/codepuppy-model-types"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { byokOutputCap } from "./byok-output-cap"
+import { publishTestBootstrap, unpublishTestBootstrap } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+beforeEach(() => { publishTestBootstrap({ globalRoot: "/test/global" }) })
+afterEach(unpublishTestBootstrap)
 
 const ZHIPU = "https://open.bigmodel.cn/api/paas/v4"
 const DEEPSEEK = "https://api.deepseek.com/v1"
@@ -55,68 +52,7 @@ describe("byokOutputCap —— 判据形状域", () => {
   })
 })
 
-// `#1665`:真宿主里的接线(OpenCode 2 的 `session.hook.context` options,BYOK 抬到实读上限 / 平台置空 / 查不到不改)
-// 在 plugin-host.test.ts 的 P5 用例。
-describe("双向漂移锁:实读表 ↔ 出货目录 codepuppy-models.json", () => {
-  const byok = catalog.byokCatalog.providers.map((p) => ({
-    id: p.id,
-    baseURL: BYOK_ADAPTERS.find((adapter) => adapter.id === p.id)!.baseURL,
-    models: p.models.map((m) => m.id),
-  }))
-  const engineId = byokEngineId
-  const catalogPairs = byok.flatMap((p) => p.models.map((m) => `${engineId(p.id)}/${m}`))
-
-  test("方向一:表里的每条读数,目录里都真有这个 provider + 模型,且 baseURL 逐字相同", () => {
-    for (const r of BYOK_OUTPUT_CAP_READINGS) {
-      const provider = byok.find((p) => engineId(p.id) === r.engineProviderID)
-      expect(`${r.engineProviderID} 在目录里`).toBe(provider ? `${r.engineProviderID} 在目录里` : "缺失")
-      expect(provider!.models).toContain(r.apiModelID)
-      expect(provider!.baseURL).toBe(r.baseURL)
-    }
-  })
-
-  test("方向二:目录里的每个 BYOK 模型,要么有读数,要么显式登记在 UNREAD 里说明为什么没量", () => {
-    const read = new Set(BYOK_OUTPUT_CAP_READINGS.map((r) => `${r.engineProviderID}/${r.apiModelID}`))
-    const unread = new Set(BYOK_OUTPUT_CAP_UNREAD.map((u) => u.apiModelID))
-    const orphans = catalogPairs.filter((pair) => !read.has(pair) && !unread.has(pair.split("/")[1]!))
-    expect(orphans).toEqual([])
-  })
-
-  test("UNREAD 名单不许留旧账:里面的每个 id 目录里都还在,且都还没有读数", () => {
-    const catalogModels = new Set(byok.flatMap((p) => p.models))
-    const read = new Set(BYOK_OUTPUT_CAP_READINGS.map((r) => r.apiModelID))
-    for (const u of BYOK_OUTPUT_CAP_UNREAD) {
-      expect(catalogModels.has(u.apiModelID)).toBe(true)
-      expect(read.has(u.apiModelID)).toBe(false)
-      expect(u.why.length).toBeGreaterThan(0)
-    }
-  })
-
-  test("每条读数带日期与出处原文,且值是正整数(留着下次复读对照)", () => {
-    for (const r of BYOK_OUTPUT_CAP_READINGS) {
-      expect(r.readOn).toMatch(/^\d{4}-\d{2}-\d{2}$/)
-      expect(Number.isInteger(r.value) && r.value > 32000).toBe(true)
-      expect(r.selfReported).toContain(String(r.value))
-      expect(["probed", "catalog"]).toContain(r.grade)
-    }
-  })
-
-  // 两级证据不是同一种东西。`probed` 的出处必须是**端点自己说的话**(区间原文),`catalog` 的出处
-  // 必须点名那个目录 —— 否则一条网查来的数字可以悄悄穿上 probed 的外衣,而它们的风险完全不同
-  // (catalog 值若高于端点真实上限 ⇒ 该模型每一发硬 400)。
-  test("probed 的出处是端点自报原文;catalog 的出处点名目录且不得冒充实打", () => {
-    for (const r of BYOK_OUTPUT_CAP_READINGS) {
-      if (r.grade === "probed") {
-        expect(r.selfReported).toMatch(/max_tokens/)
-        expect(r.selfReported).not.toMatch(/openrouter|目录|文档/)
-      } else {
-        expect(r.selfReported).toMatch(/openrouter|目录|文档/)
-      }
-    }
-  })
-
-  test("实打过的那三个仍是 probed —— 把它们降级或把 catalog 冒充成 probed,这里都红", () => {
-    const probed = BYOK_OUTPUT_CAP_READINGS.filter((r) => r.grade === "probed").map((r) => r.apiModelID).sort()
-    expect(probed).toEqual(["deepseek-flash", "deepseek-v4-pro", "glm-5.3"])
-  })
+test("without bootstrap readings the engine default is retained", () => {
+  publishTestBootstrap({ globalRoot: "/test/global", byokOutputCaps: [] })
+  expect(byokOutputCap({ engineProviderID: "deepseek-byok", apiModelID: "deepseek-flash", providerBaseURL: DEEPSEEK, current: 32000 })).toEqual({ raise: false, reason: "no-reading" })
 })

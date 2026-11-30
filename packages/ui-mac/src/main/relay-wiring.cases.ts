@@ -1,3 +1,4 @@
+import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { testEgressDial } from "../../test-component/egress-upstream-fixture"
 import { afterAll, beforeAll, expect, mock, test } from "bun:test"
@@ -50,11 +51,11 @@ let probes = 0
 const originalFetch = globalThis.fetch
 globalThis.fetch = (async (input) => {
   const url = String(input)
-  if (!new URL(url).hostname.endsWith(".test")) throw new Error("unexpected network in relay wiring fixture")
+  if (!new URL(url).hostname.endsWith(".test") && !Object.values(ENVIRONMENTS.environments.prod!.relay!).some((base) => url.startsWith(base))) throw new Error("unexpected network in relay wiring fixture")
   probes++
   return new Response(health, { status: fault && url.includes("cloud") ? 502 : 200, headers: { "content-type": "application/json" } })
 }) as typeof fetch
-const { initEndpoints, currentRoute, preferredEndpoints, noteRelayFailureSignal } = await import("./codepuppy-endpoints")
+const { initEndpoints, currentRoute, preferredEndpoints, noteRelayFailureSignal, setDiscoveredEndpoints } = await import("./codepuppy-endpoints")
 const { applyAuthEnv, initAuthEnv } = await import("./codepuppy-auth")
 const { spawnLocalServer } = await import("./server")
 const { creditDanglingSweepForSpawn } = await import("./dangling-sweep-latch")
@@ -96,23 +97,28 @@ test("W1 the next generation consumes freshly assigned preferred addresses in eg
   await spawn()
   expect(starts.map((item) => String(item.platform.modelProxyBaseURL))).toEqual(["https://gateway-one.test/v1", "https://gateway-two.test/v1"])
   expect(starts.map((item) => String(item.cloudMcp?.definition.url))).toEqual(["https://cloud-one.test/mcp", "https://cloud-two.test/mcp"])
-  expect(getConfiguredEgressDestinations()).toContainEqual(expect.objectContaining({ host: "cloud-two.test", providerId: "platform:cloud-mcp" }))
+  expect(getConfiguredEgressDestinations()).toContainEqual(expect.objectContaining({ host: "cloud-two.test", providerId: "platform:cloud" }))
   expect(getConfiguredEgressDestinations().some((item) => item.host === "cloud-one.test")).toBe(false)
 })
 
 test("W2 the configured cloud MCP transport is authorized by the production CONNECT proxy", async () => {
   expect(await connect("cloud-two.test")).toStartWith("HTTP/1.1 200")
-  expect(isEgressAuthorizedForSidecar("alpha-cloud.tidelabs.click", 443)).toBe(true)
+  expect(isEgressAuthorizedForSidecar("alpha-cloud.tidelabs.click", 443)).toBe(false)
 })
 
-test("W3 real dial-failed logs trigger a coalesced probe only for the preferred hosts", async () => {
+test("W3 real dial-failed logs trigger a coalesced probe only for the registered relay hosts", async () => {
+  fs.writeFileSync(join(userDataPath, "settings.json"), JSON.stringify({ v: 1 }))
+  initEndpoints(userDataPath, () => {})
+  setDiscoveredEndpoints({ schema_version: 1, ...ENVIRONMENTS.environments.prod!.direct, ...ENVIRONMENTS.environments.prod!.relay })
+  applyAuthEnv()
+  await spawn()
   await flush()
   const before = probes
   expect(await connect("registry.npmjs.org")).toStartWith("HTTP/1.1 502")
   await flush()
   expect(probes).toBe(before)
   fault = true
-  expect(await connect("cloud-two.test")).toStartWith("HTTP/1.1 502")
+  expect(await connect(new URL(preferredEndpoints().cloud).hostname)).toStartWith("HTTP/1.1 502")
   await flush()
   expect(probes).toBe(before + 2)
   expect(currentRoute()).toBe("direct")
@@ -129,6 +135,6 @@ test("W3 real dial-failed logs trigger a coalesced probe only for the preferred 
     // Same record shape as the production proxy's TLS-silent watchdog emission.
     proxyLog({ event: "egress.tunnel-silent", id: "2", at: "fixture", host, port: 443, bytesUp: 1, remote: "127.0.0.1", fakeIp: false })
     await flush()
-    expect(probes).toBe(beforeSilent + (host.endsWith(".test") ? 2 : 0))
+    expect(probes).toBe(beforeSilent + (host === "registry.npmjs.org" ? 0 : 2))
   }
 })

@@ -17,17 +17,13 @@ import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { describe, expect, test } from "bun:test"
 import { CODEPUPPY_ENDPOINTS } from "../shared/codepuppy-config"
-import { EGRESS_REGISTRY, egressKey, isEgressAuthorized } from "./network-egress-registry"
+import { EGRESS_REGISTRY, loadEgressStatic, egressKey, isEgressAuthorized } from "./network-egress-registry"
 
 /** 勘破 §2.2 的清单,按今日代码坐标校正(见注册表抬头逐条说明)。独立锚,不 import 被测对象。 */
 const EXPECTED_INITIAL_SET = [
-  "account.codepuppy.cn:443",
-  "alpha-cloud.tidelabs.click:443",
-  "alpha-gateway.tidelabs.click:443",
   "api.github.com:443",
   "api.githubcopilot.com:443",
   "api.releases.hashicorp.com:443",
-  "codepuppy.cn:443",
   "download-cdn.jetbrains.com:443",
   "files.pythonhosted.org:443",
   "github.com:443",
@@ -87,10 +83,10 @@ describe("AC2 注册表:初值与形状", () => {
     }
   })
 
-  test("平台四族的 host 跟着 shared/codepuppy-config 的 CODEPUPPY_ENDPOINTS 走(注册表不自持第二份平台域名)", () => {
+  test("platform endpoints belong to the generation snapshot, not the static registry", () => {
     for (const url of [CODEPUPPY_ENDPOINTS.web, CODEPUPPY_ENDPOINTS.platform, CODEPUPPY_ENDPOINTS.account, CODEPUPPY_ENDPOINTS.cloud]) {
       const host = new URL(url).hostname.toLowerCase()
-      expect(isEgressAuthorized(host, 443), `${host}:443 should follow CODEPUPPY_ENDPOINTS`).toBe(true)
+      expect(isEgressAuthorized(host, 443), `${host}:443 is dynamic`).toBe(false)
     }
   })
 })
@@ -151,4 +147,10 @@ describe("`#1415` websearch 目的地:期望值从两条传输的源码派生,�
     const rows = EGRESS_REGISTRY.filter((entry) => WEBSEARCH_TRANSPORTS.some((file) => entry.source.includes(file)))
     expect(rows.map((entry) => egressKey(entry.host, entry.port)).sort()).toEqual(websearchHosts().map((host) => `${host}:443`))
   })
+})
+
+// Controlled corruptions of the migrated production rows, not external-format stand-ins.
+test("static JSON rejects loopback, duplicates, malformed ports and extra fields", () => {
+  for (const row of [{ ...EGRESS_REGISTRY[0]!, host: "localhost" }, { ...EGRESS_REGISTRY[0]!, host: "127.0.0.1" }, { ...EGRESS_REGISTRY[0]!, port: 0 }, { ...EGRESS_REGISTRY[0]!, category: "" }, { ...EGRESS_REGISTRY[0]!, wildcard: true }]) expect(() => loadEgressStatic({ schema_version: 1, destinations: [row] })).toThrow("[egress-static]")
+  expect(() => loadEgressStatic({ schema_version: 1, destinations: [EGRESS_REGISTRY[0], EGRESS_REGISTRY[0]] })).toThrow("duplicate")
 })

@@ -147,7 +147,7 @@ test("AC-04: enabling connectors in settings substitutes only each connector's o
   })
   const logged: string[] = []
   try {
-    const converge = createManagedMcpConvergence({ credentialsPublished, 
+    const converge = createManagedMcpConvergence({ credentialsPublished,
       root: () => root, awaitServer: async () => ({ ...connection, url: `http://127.0.0.1:${proxy.port}` }),
       directory: () => host.projectDirectory, userDataPath: () => userData, log: (line) => logged.push(line),
     })
@@ -238,7 +238,7 @@ test("① 审查 R1 第 3 / 7 条、实现期修订 1:连接器自己的令牌�
   })
   const results: Record<string, Array<{ status: string; detail?: string }>> = {}
   try {
-    const converge = createManagedMcpConvergence({ credentialsPublished, 
+    const converge = createManagedMcpConvergence({ credentialsPublished,
       root: () => root, awaitServer: async () => ({ ...connection, url: `http://127.0.0.1:${proxy.port}` }),
       directory: () => host.projectDirectory, userDataPath: () => userData,
     })

@@ -262,3 +262,15 @@ describe("resolveCodePuppyCredentialRefs —— 封闭清单位置", () => {
     expect(parse(text).mcp.alpha.environment.T).toBe('x a"b\\{env:HOME}{file:/etc/x} y {file:/w/plain}')
   })
 })
+
+test("package credentials remain exact-path readable but never substitute into MCP fields", () => {
+  const file = "/u/credentials/packages/alpha/tx/TOKEN"
+  const credentials = parseCodePuppyCredentials({ [file]: { value: "FAKE-package", use: { kind: "package", key: "alpha" } } })
+  publishCodePuppyCredentials(credentials)
+  expect(codepuppyCredential(file)).toBe("FAKE-package")
+  expect(resolveConnectorLeaf({ server: "alpha", leaf: { environment: { TOKEN: `{file:${file}}` } }, table: credentials,
+    isStoreTarget: () => true, readFile: () => { throw Error("must not read") } })).toEqual({ environment: { TOKEN: "" } })
+  const document = JSON.stringify({ providers: { alpha: { settings: { apiKey: `{file:${file}}` } } }, mcp: { servers: { alpha: { environment: { TOKEN: `{file:${file}}` } } } } })
+  expect(resolveCodePuppyCredentialRefs(document, "inline")).toBe(document)
+  expect(resolveCodePuppyCredentialRefs(document, "explicit")).toBe(document)
+})

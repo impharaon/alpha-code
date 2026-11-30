@@ -1,3 +1,6 @@
+import { layoutPaths } from "../src/main/user-data-layout"
+import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
+import { writeLayerFile } from "../src/main/layer-file"
 import { testEgressDial } from "./egress-upstream-fixture"
 import { afterEach, beforeEach, expect, mock, test } from "bun:test"
 import { fetchStub } from "./fetch-stub"
@@ -95,8 +98,9 @@ beforeEach(() => {
   iso = mkdtempSync(join(tmpdir(), "official-connectors-"))
   home = join(iso, "home")
   mkdirSync(home)
+  mkdirSync(join(home, "userData"), { mode: 0o700 })
   root = join(home, "state", "env", "dev")
-  initCodePuppyEnvironment({
+  initCodePuppyEnvironment({ userDataPath: home + "/userData",
     isPackaged: false,
     channel: "dev",
     appDataDir: home,
@@ -104,6 +108,8 @@ beforeEach(() => {
     homeDir: home,
   })
   root = getCodePuppyEnvironment().mutableRoot
+  configureMainEngineStorage(join(home, "userData"), join(home, "userData", "state", "engine", "engine-global"))
+  mkdirSync(join(home, "userData", "state"), { recursive: true, mode: 0o700 })
   installGenerationFence(iso)
 })
 afterEach(() => {
@@ -179,7 +185,7 @@ async function install(version: string, value: string, refuseCommit = false) {
     }),
     root: () => root,
     userDataPath: join(home, "userData"),
-    casBaseRoot: () => join(home, "state"),
+    casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot,
     environment: () => "dev",
     installability: { fetchPayload: async () => f.bytes },
     secretVersionId: () => version,
@@ -278,6 +284,7 @@ test("encrypted HOME, 0600 ephemeral refs, no sidecar env values, restart and fu
     prepareOfficialConnector(root, name, "v-one", value)
     const paths = officialConnectorPaths(root, name, "v-one")
     const config = officialConnectorConfig(root, name, "v-one")
+    if (name === "dbhub-readonly") expect(statSync(join(paths.config, "dbhub.toml")).mode & 0o777).toBe(0o400)
     expect(readFileSync(join(paths.secret, "secret.enc")).includes(value)).toBe(false)
     expect(readFileSync(config.file, "utf8")).toBe(value)
     expect(statSync(config.file).mode & 0o777).toBe(0o600)
@@ -309,7 +316,8 @@ test("missing/ref-injected secrets, non-SQLite DSN, unavailable encryption and s
   available = true
   const outside = join(iso, "outside")
   mkdirSync(outside, { mode: 0o700 })
-  symlinkSync(outside, join(home, "state", "connector-secrets"))
+  mkdirSync(join(home, "userData", "credentials"), { mode: 0o700 })
+  symlinkSync(outside, join(home, "userData", "credentials", "connectors"))
   expect(() => prepareOfficialConnector(root, "github-official", "v-bad", pat)).toThrow("needs-reentry")
   expect(readdirSync(outside)).toEqual([])
 })
@@ -318,9 +326,9 @@ test("deleted registered workspace does not block either recipe at installation"
   const { fenceWorkspaceTruthPath, writeWorkspaceTruth } = await import("../src/main/process-fence-workspaces")
   const workspace = join(home, "deleted-workspace")
   mkdirSync(workspace)
-  writeWorkspaceTruth(fenceWorkspaceTruthPath(getCodePuppyEnvironment().casBaseRoot, "dev"), [workspace], {
+  writeWorkspaceTruth(fenceWorkspaceTruthPath(join(home, "userData")), [workspace], { ...{
     mkdirSync, writeFileSync, renameSync: require("node:fs").renameSync, rmSync,
-  })
+  }, writeLayerFile })
   rmSync(workspace, { recursive: true })
   for (const name of ["github-official", "dbhub-readonly"] as const) {
     const f = await fixture(name)
@@ -330,7 +338,7 @@ test("deleted registered workspace does not block either recipe at installation"
 
 test("real admission commits remote truth plus encrypted resource; failed replacement restores both and successful reentry retires old version", async () => {
   expect(await install("v-one", pat)).toMatchObject({ ok: true })
-  const truth = join(home, "state", "mcp-servers", "dev.json")
+  const truth = join(getCodePuppyEnvironment().casBaseRoot, "mcp-servers", "dev.json")
   const before = readFileSync(truth, "utf8")
   expect(before).toContain("api.githubcopilot.com")
   expect(before).toContain("{file:")
@@ -359,7 +367,7 @@ test("desktop official package without an encrypted token stays pending after ru
   let version = 0
   const deps = {
     loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
-    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => join(home, "state"), environment: () => "dev" as const,
+    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
     installability: { fetchPayload: async () => f.bytes }, advisoryGate: () => ({ allowed: true as const }),
     resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
     secretVersionId: () => `v-desktop-r4-${version++}`,
@@ -384,7 +392,7 @@ test("desktop SQLite package without a DSN keeps an engine-visible definition ac
   let version = 0
   const deps = {
     loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
-    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => join(home, "state"), environment: () => "dev" as const,
+    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
     installability: { fetchPayload: async () => f.bytes }, advisoryGate: () => ({ allowed: true as const }),
     resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
     secretVersionId: () => `v-desktop-sqlite-${version++}`,
@@ -427,7 +435,7 @@ test("desktop official install and credential replacement do not publish a reser
   const catalog = { version: "r4-official", entries: [], packages: [f.envelope] }
   const deps = {
     loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
-    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => join(home, "state"), environment: () => "dev" as const,
+    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
     installability: { fetchPayload: async () => f.bytes }, advisoryGate: () => ({ allowed: true as const }),
     resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
   }
@@ -486,7 +494,7 @@ test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql ex
     __resetCodePuppyEnvironmentForTests()
     delete process.env.CODEPUPPY_GLOBAL_DIR
     home = ownedHome
-    initCodePuppyEnvironment({
+    initCodePuppyEnvironment({ userDataPath: home + "/userData",
       isPackaged: false,
       channel: "dev",
       appDataDir: home,
@@ -494,6 +502,8 @@ test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql ex
       homeDir: home,
     })
     root = getCodePuppyEnvironment().mutableRoot
+  configureMainEngineStorage(join(home, "userData"), join(home, "userData", "state", "engine", "engine-global"))
+  mkdirSync(join(home, "userData", "state"), { recursive: true, mode: 0o700 })
     mkdirSync(join(home, "project"))
     const database = join(home, "project", "sqlite sample.db")
     const db = new Database(database)
@@ -559,8 +569,8 @@ test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql ex
           stateHome: join(home, "userData"),
           roots: resolveEngineRoots({}, home),
           egressProxyPort: 9,
-          configFence: [],
-          credentialStores: [],
+          configFence: [{ kind: "subpath", path: layoutPaths(join(home, "userData")).state }],
+          credentialStores: [{ kind: "subpath", path: layoutPaths(join(home, "userData")).credentials }],
           homebrewFence: [],
         }),
       )
@@ -648,15 +658,15 @@ test("actual Node >=22.5, HOME/workspace exclusion, protected cwd and template t
   }
   const previousTmp = process.env.TMPDIR
   try {
-    process.env.TMPDIR = process.env.HOME
+    process.env.TMPDIR = require("node:os").userInfo().homedir
     expect(() => officialRuntimeRoot(root)).toThrow("needs-reentry")
   } finally {
     process.env.TMPDIR = previousTmp
   }
   // Use the producer's real main-only workspace truth writer, also pinning the reader's path.
   const { fenceWorkspaceTruthPath, writeWorkspaceTruth } = require("../src/main/process-fence-workspaces")
-  const truth = fenceWorkspaceTruthPath(getCodePuppyEnvironment().casBaseRoot, "dev")
-  writeWorkspaceTruth(truth, [tmpdir()], { mkdirSync, writeFileSync, renameSync: require("node:fs").renameSync })
+  const truth = fenceWorkspaceTruthPath(join(home, "userData"))
+  writeWorkspaceTruth(truth, [tmpdir()], { ...{ mkdirSync, writeFileSync, renameSync: require("node:fs").renameSync }, writeLayerFile })
   expect(() => officialRuntimeRoot(root)).toThrow("needs-reentry")
   rmSync(truth)
   const file = join(home, 'quote " and \\ database.db')
@@ -925,7 +935,7 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
       expect(result).toMatchObject({ ok: true, name, installedDisabled: true })
       expect(events).toEqual(["stop", "refresh"])
       events.length = 0
-      const parent = join(getCodePuppyEnvironment().casBaseRoot, "connector-secrets", "dev", name)
+      const parent = join(home, "userData", "credentials", "connectors", name)
       const versions = readdirSync(parent)
       expect(versions).toHaveLength(1)
       const paths = officialConnectorPaths(root, name, versions[0]!)
@@ -976,7 +986,7 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
       expect(existsSync(dbfile)).toBe(true)
       expect(JSON.stringify(logs)).not.toContain(value)
       if (name === "github-official")
-        expect(readFileSync(join(home, "state", "mcp-servers", "dev.json"), "utf8")).not.toContain("github-official")
+        expect(readFileSync(join(getCodePuppyEnvironment().casBaseRoot, "mcp-servers", "dev.json"), "utf8")).not.toContain("github-official")
     }
   } finally {
     globalThis.fetch = original
@@ -991,7 +1001,7 @@ test("package-owned encrypted token replacement retires the old version and a fa
   const catalog = { version: "official-real", entries: [{}], packages: [f.envelope] }
   let version = 0
   const deps = {
-    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => join(home, "state"), environment: () => "dev" as const,
+    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
     loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "d".repeat(64) }),
     installability: { fetchPayload: async () => f.bytes }, advisoryGate: () => ({ allowed: true as const }),
     resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
@@ -1047,7 +1057,7 @@ test("review official recipe installs, changes token and toggles through runtime
   const catalog = { version: "official-runtime-proof", entries: [], packages: [envelope] }
   const deps = {
     loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
-    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => join(home, "state"), environment: () => "dev" as const,
+    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
     installability: { fetchPayload: async () => bytes }, advisoryGate: () => ({ allowed: true as const }),
     resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
   }
@@ -1104,6 +1114,7 @@ export default {id:"test.official-runtime",setup:async(ctx)=>{
     expect((await tools()).names).toEqual([])
     const save = (value: string) => savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": value } }, deps)
     expect(await save(pat)).toMatchObject({ ok: true })
+    expect(await setPackageStateV1({ packageId: "package:github-official", state: "enabled" }, deps)).toMatchObject({ ok: true })
     await apply()
     await waitForTools(true)
     expect((await tools()).names.length).toBeGreaterThan(0)
@@ -1146,6 +1157,7 @@ async function githubOfficialDeps(rootOf: () => string, homeOf: () => string) {
 test("I-11 proof 7: a project-only dbhub whose SQLite file moved stays off in its matching project after startup; back in place, convergence turns it on", async () => {
   const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
   const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
+  const { setPackageStateV1 } = await import("../src/main/ext-install-planner")
   const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
   const { officialAvailabilityPublished } = await import("../src/main/official-connector-resources")
   const { projectScopeIdentity } = await import("../src/main/ext-receipt-v2")
@@ -1159,7 +1171,7 @@ test("I-11 proof 7: a project-only dbhub whose SQLite file moved stays off in it
   if (!identity.ok) throw Error(identity.reason)
   const deps = {
     loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
-    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => join(home, "state"), environment: () => "dev" as const,
+    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
     installability: { fetchPayload: async () => f.bytes }, advisoryGate: () => ({ allowed: true as const }),
     resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
     effect: identity.scope,
@@ -1168,6 +1180,7 @@ test("I-11 proof 7: a project-only dbhub whose SQLite file moved stays off in it
   const database = join(home, "project-a.db")
   new Database(database).close()
   expect(await savePackageSecretsV1({ packageId: "package:dbhub-readonly", secrets: { "mcp:dbhub-readonly#DSN": `sqlite://${database}` } }, deps)).toMatchObject({ ok: true })
+  expect(await setPackageStateV1({ packageId: "package:dbhub-readonly", state: "enabled" }, deps)).toMatchObject({ ok: true })
   const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => { throw Error("no engine in this case") }, directory: () => home, userDataPath: () => join(home, "userData") })
   await converge(["dbhub-readonly"])
   const allowedInProject = () => managedMcpAllowedHere("dbhub-readonly", readPackageAllowSet(root), identity.scope.projectPath)
@@ -1245,7 +1258,7 @@ test("I-11 official GitHub engine: off at startup, on at runtime without a resta
   const name = "official-i11"
   __resetCodePuppyEnvironmentForTests()
   delete process.env.CODEPUPPY_GLOBAL_DIR
-  initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: join(sandbox.root, `${name}-app`), baseRoot: join(sandbox.root, `${name}-state`, "codepuppy-state"), homeDir: sandbox.home })
+  initCodePuppyEnvironment({ userDataPath: join(sandbox.root, `${name}-userdata`), isPackaged: false, channel: "dev", appDataDir: join(sandbox.root, `${name}-app`), baseRoot: join(sandbox.root, `${name}-state`, "codepuppy-state"), homeDir: sandbox.home })
   const globalRoot = getCodePuppyEnvironment().mutableRoot
   const deps = await githubOfficialDeps(() => globalRoot, () => join(sandbox.root, `${name}-app`))
   expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })

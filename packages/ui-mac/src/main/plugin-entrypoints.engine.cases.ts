@@ -1,5 +1,5 @@
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 // Real main/sidecar/ext/engine; pinned third-party bytes are only parsed, never executed.
 // GitHub's authenticated transport uses the repository's echo MCP fixture, not a real account.
 import { afterAll, beforeAll, beforeEach, expect, mock, test } from "bun:test"
@@ -157,7 +157,7 @@ beforeAll(async () => {
   root = codepuppyBootstrap().paths.globalRoot
   const { initCodePuppyEnvironment, environmentFromMutableRoot } = await import("./codepuppy-environment")
   delete process.env.CODEPUPPY_GLOBAL_DIR
-  initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: sandbox.root, baseRoot: environmentFromMutableRoot(root)!.casBaseRoot, homeDir: sandbox.home })
+  initCodePuppyEnvironment({ userDataPath: host.userData, isPackaged: false, channel: "dev", appDataDir: sandbox.root, baseRoot: environmentFromMutableRoot(root)!.casBaseRoot, homeDir: sandbox.home })
   // main creates the default workspace before every fork (server.ts, the fence planner's `defaultWorkspace`); its managed MCP
   // convergence (ext-ipc) addresses that directory, and a location reload cannot rebuild a Location whose directory is missing.
   const { ensureUserWorkspaceDir } = await import("./codepuppy-user-workspace")
@@ -171,7 +171,7 @@ beforeAll(async () => {
   const { injectCodePuppyConfig } = await import("./codepuppy-config-injection")
   const { watchExplicitSources, writeEngineConfigForFork } = await import("./engine-explicit-config")
   // 与生产同序(SPEC-engine-config-fence BR-03):main 写显式文件并起监听,sidecar 再注入
-  const explicit = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument).watch
+  const explicit = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument).watch
   const injection = injectCodePuppyConfig(host.userData, join(sandbox.root, "plugin-entrypoints-ext"), "stable", codepuppyBootstrap().paths.userConfig ?? null)
   stopWatching = watchExplicitSources({ ...explicit, log: line => logs.push(line) })
   // Pass the existing embedder transport explicitly; Effect's default fetch may predate
@@ -325,8 +325,8 @@ test("BC5 standalone official Registry GitHub uses main-owned credentials, runti
   if (!account.ok) throw Error(account.reason)
   expect(account.items).toMatchObject([{ kind: "secret", saved: false }])
   expect(await invoke("ext-save-package-secrets", { packageId, secrets: { [account.items[0]!.prerequisiteId]: TOKEN } })).toMatchObject({ ok: true })
-  const { USER_DATA_LAYOUT } = await import("./user-data-layout")
-  const secretRoot = join(host.userData, USER_DATA_LAYOUT.mcpSecrets)
+  const { layoutPaths } = await import("./user-data-layout")
+  const secretRoot = layoutPaths(host.userData).mcpSecrets
   const tokenFiles: string[] = []
   const scan = (directory: string): void => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {

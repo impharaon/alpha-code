@@ -276,7 +276,7 @@ export function materializeFilesFromCas(baseRoot: string, files: TxFileSpec[], d
     if (!read.ok) throw new Error(`CAS materialize failed for ${f.path}: ${read.reason}`)
     if (f.size !== undefined && read.data.length !== f.size)
       throw new Error(`size MISMATCH for ${f.path}: ${read.data.length} ≠ ${f.size}`)
-    fs.mkdirSync(path.dirname(dest), { recursive: true })
+    fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 })
     fs.writeFileSync(dest, read.data)
     if (f.mode !== undefined) fs.chmodSync(dest, f.mode)
   }
@@ -287,16 +287,16 @@ export function materializePluginTreeFromCas(baseRoot: string, tree: TreeNode[],
   if (!path.isAbsolute(destDir) || !validPluginTree(tree)) throw new Error("Invalid plugin tree destination or nodes")
   for (const node of tree.filter(node => node.kind !== "symlink")) {
     const dest = path.join(destDir, node.path)
-    if (node.kind === "directory") fs.mkdirSync(dest, { recursive: true })
+    if (node.kind === "directory") fs.mkdirSync(dest, { recursive: true, mode: 0o700 })
     if (node.kind === "file") {
-      fs.mkdirSync(path.dirname(dest), { recursive: true })
+      fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 })
       const read = node.bytes === 0 ? { ok: true as const, data: Buffer.alloc(0) } : readCasBlobVerified(baseRoot, node.digest.slice(7))
       if (!read.ok || read.data.length !== node.bytes) throw new Error("Plugin blob is missing or corrupt: " + node.path)
       fs.writeFileSync(dest, read.data)
     }
   }
   for (const node of tree) if (node.kind === "symlink") {
-    fs.mkdirSync(path.dirname(path.join(destDir, node.path)), { recursive: true })
+    fs.mkdirSync(path.dirname(path.join(destDir, node.path)), { recursive: true, mode: 0o700 })
     fs.symlinkSync(node.target, path.join(destDir, node.path))
   }
   for (const node of [...tree].sort((a, b) => b.path.split("/").length - a.path.split("/").length))

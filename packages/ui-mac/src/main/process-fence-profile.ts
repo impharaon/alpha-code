@@ -43,9 +43,8 @@
 import { createHash } from "node:crypto"
 import { statSync } from "node:fs"
 import { dirname, isAbsolute, join, posix, resolve, win32 } from "node:path"
-import { SETTINGS_STORE, UPDATER_STORE } from "./store-keys"
 import { defaultPolicyBaseDir } from "../../../ext/src/policy/resolver"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { layoutPaths, USER_DATA_LAYOUT } from "./user-data-layout"
 
 export const WORKSPACE_WRITE_EXTENSION_CLASS = "app.codepuppy.workspace-write"
 
@@ -134,21 +133,18 @@ export function configFenceLocations(input: {
   /** CF-4 的另一份:用户设置的 `$CODEPUPPY_ENV_FILE`(codepuppy-secrets.ts 的 userEnvFile;实现期修订 2 A)。 */
   envFile?: string
 }): ConfigFenceLocation[] {
-  const inUserData = (name: string) => join(input.userDataPath, name)
+  const paths = layoutPaths(input.userDataPath)
   const configDirectories = [...new Set([resolve(input.engineConfigDirectory), resolve(input.standaloneConfigDirectory), resolve(input.configHome, "opencode")])]
   return [
-    { kind: "subpath", path: input.appStateRoot }, // CF-1 Code Puppy 状态根
-    { kind: "subpath", path: input.codepuppyGlobalRoot }, // CF-1 当前环境根
-    { kind: "subpath", path: inUserData(USER_DATA_LAYOUT.engineState) }, // CF-2 显式文件与模型底表
-    { kind: "literal", path: inUserData(USER_DATA_LAYOUT.shellEnv) }, // CF-3
-    { kind: "literal", path: inUserData(USER_DATA_LAYOUT.envFile) }, // CF-4
+    { kind: "literal", path: paths.settings },
+    { kind: "literal", path: paths.config },
+    { kind: "subpath", path: paths.state },
+    { kind: "subpath", path: paths.cache },
+    // S11-D moves these records into packages.db; the current main-owned store stays protected until then.
+    { kind: "subpath", path: join(input.userDataPath, USER_DATA_LAYOUT.connections) },
+    { kind: "subpath", path: paths.pinnedFiles },
+    { kind: "subpath", path: paths.connectorLaunchers },
     ...(input.envFile ? [{ kind: "literal" as const, path: resolve(input.envFile) }] : []), // CF-4 $CODEPUPPY_ENV_FILE
-    { kind: "literal", path: inUserData(USER_DATA_LAYOUT.endpoints) }, // CF-5
-    { kind: "literal", path: inUserData(USER_DATA_LAYOUT.discoveredEndpoints) }, // CF-5
-    { kind: "subpath", path: inUserData(USER_DATA_LAYOUT.connections) }, // CF-6
-    { kind: "literal", path: inUserData(SETTINGS_STORE) }, // CF-7
-    { kind: "literal", path: inUserData(UPDATER_STORE) }, // CF-7
-    { kind: "dat-files", dir: input.userDataPath }, // CF-7 界面设置存储 *.dat
     ...configDirectories.map((path) => ({ kind: "subpath" as const, path, ...(path !== resolve(input.engineConfigDirectory) ? { neverCreate: true as const } : {}) })), // CF-8
     { kind: "subpath", path: join(input.home, ".opencode"), neverCreate: true }, // CF-9 整个 ~/.opencode(应用从不建它,计划器不预建)
     { kind: "literal", path: join(input.home, "opencode.json") }, // CF-10
@@ -834,7 +830,7 @@ export function canonicalWorkspacePath(input: Pick<WorkspaceDirectoryInput, "rea
  *    cannot be resolved now is `missing`: never eligible now, but a stored entry is not dropped for it.
  * Synchronous by contract (design §4). Every call re-resolves; a caller that caches literal paths owns it.
  */
-export function checkWorkspaceDirectory(input: WorkspaceDirectoryInput, raw: string, mode: "open" | "stored" = "open"): WorkspaceDirectoryCheck {
+export function checkWorkspaceDirectory(input: WorkspaceDirectoryInput, raw: string, mode: "open" | "stored" | "application" = "open"): WorkspaceDirectoryCheck {
   if (!raw || !isAbsolute(raw)) return { eligible: false, reason: "not-a-directory", detail: "not an absolute path" }
   const stat = input.stat ?? ((path: string) => statSync(path, { bigint: true }))
   const objectId = (path: string) => {
@@ -888,7 +884,9 @@ export function checkWorkspaceDirectory(input: WorkspaceDirectoryInput, raw: str
       // Not on disk yet: nothing can be inside it; containing it is checked through its ancestors below.
     }
     const stateId = state === undefined ? undefined : objectId(state)
-    if (protectedIds(input.appStateRoot).has(self) || (stateId !== undefined && chain(directory).some((entry) => objectId(entry) === stateId)))
+    // Main validates its fixed W3 application anchor through the same HOME/config identity checks.
+    // It contains state/ by construction; that relation still excludes all user workspace candidates.
+    if (mode !== "application" && (protectedIds(input.appStateRoot).has(self) || (stateId !== undefined && chain(directory).some((entry) => objectId(entry) === stateId))))
       return {
         eligible: false,
         reason: "home-or-app-state",

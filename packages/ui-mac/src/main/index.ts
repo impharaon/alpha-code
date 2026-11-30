@@ -1,3 +1,7 @@
+import { cleanupLegacyLayout } from "./layout-cleanup"
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
+import { configureUserDataPath } from "./user-data-path"
 import { stopPackageManagerExecutions } from "./package-manager-execution"
 import { createDirectoryWriteApproval } from "./directory-write-approval"
 import type { WorkspaceWritableChanged } from "./workspace-write-probe"
@@ -600,6 +604,7 @@ const main = Effect.gen(function* () {
   // #1571:钥匙串条目随应用名改名(prod / beta;dev 与非钥匙串后端为 null)。原生模块只在真要查询或改名时才加载,
   // 加载失败即预检失败。源与目标条目都在 ⇒ 预检就停(不覆盖、不合并),此时还没有任何数据被改动;只有目标 ⇒ 不需要改名。
   const environment = resolveAppEnvironment({ isPackaged: app.isPackaged, channel: CHANNEL })
+  configureUserDataPath(app.getPath("userData"))
   const storageInput = { packaged: app.isPackaged, channel: CHANNEL, env: usableExportedPaths({ env: process.env, home: homedir(), log: line => logger.warn(line) }).env, home: homedir(), userDataPath: app.getPath("userData") }
   const engineStorage = resolveEngineStoragePaths(storageInput)
   configureEngineStoragePaths(engineStorage)
@@ -684,7 +689,7 @@ const main = Effect.gen(function* () {
         isPackaged: app.isPackaged,
         channel: CHANNEL,
         appDataDir: app.getPath("appData"),
-        ...(onboardingTestRoot ? { baseRoot: join(onboardingTestRoot, "codepuppy-state") } : {}),
+        userDataPath: app.getPath("userData"),
       })
     } catch {
       logger.error("alpha environment initialization refused (external override or root identity is invalid)")
@@ -702,6 +707,7 @@ const main = Effect.gen(function* () {
     app.exit(1)
     return
   }
+  cleanupLegacyLayout({ userDataPath: app.getPath("userData"), appDataPath: onboardingTestRoot || app.getPath("appData"), environment: codepuppyEnv.environment, log: line => logger.warn(line) })
   logger.log("alpha environment resolved", {
     environment: codepuppyEnv.environment,
     registryChannel: codepuppyEnv.registryChannel,
@@ -726,7 +732,7 @@ const main = Effect.gen(function* () {
   // (process-fence-workspaces.ts 文件头)。位置必须在 tier-1 预清**之后**(播种读的是预清后的 store)、IPC 注册与首次 fork
   // **之前**(计划器读的是这里播好 / 装好的文件;IPC 一来就要有 tracker 接)。store 读挂不炸 boot:按空 store 处理并出声。
   const fenceWorkspaces = bootFenceWorkspaceTruth({
-    truthPath: fenceWorkspaceTruthPath(codepuppyEnv.casBaseRoot, codepuppyEnv.environment),
+    truthPath: layoutPaths(app.getPath("userData")).workspaces,
     eligibility: {
       homeDir: homedir(), appStateRoot: codepuppyEnv.casBaseRoot, configFenceRoots: currentConfigFenceRoots, realpath: realpathSync.native,
       isDirectory: (directory) => statSync(directory).isDirectory(),
@@ -741,7 +747,7 @@ const main = Effect.gen(function* () {
         return { tabs: undefined, recent: undefined, info: undefined }
       }
     })(),
-    fs: { readFileSync, writeFileSync, renameSync, mkdirSync, rmSync },
+    fs: { readFileSync, writeLayerFile },
     log: (line) => logger.log(line),
   })
   // A failing probe preparation is logged and skips only the login-shell merge; each engine fork still plans its own fence (fail-closed).

@@ -45,7 +45,7 @@ export function productionCasGcConfig(): CasGcSchedulerConfig {
   const casBaseRoot = getCodePuppyEnvironment().casBaseRoot
   return Object.freeze({
     casBaseRoot,
-    envRoots: Object.freeze(defaultCasGcEnvRoots(casBaseRoot)),
+    envRoots: Object.freeze([getCodePuppyEnvironment().mutableRoot]),
     seedLockPaths: Object.freeze([path.join(resourcesRoot(), "extension-seed", "seed.lock.json")]),
     graceMs: CAS_GC_GRACE_MS_DEFAULT,
     dryRun: false,

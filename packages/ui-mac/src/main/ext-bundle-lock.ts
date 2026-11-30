@@ -128,7 +128,7 @@ export function tryAcquireBundleLock(root: string, opts: AcquireLockOptions): Ac
       heartbeatAt: now().toISOString(),
     }
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
       fs.writeFileSync(file, JSON.stringify(holder, null, 2) + "\n", { flag: "wx" })
       return { ok: true, lock: makeLock(file, holder, { now, log }), recoveredStale }
     } catch (error) {
@@ -159,7 +159,7 @@ export function tryAcquireBundleLock(root: string, opts: AcquireLockOptions): Ac
       `tx.lock.stale-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
     )
     try {
-      fs.mkdirSync(path.dirname(movedTo), { recursive: true })
+      fs.mkdirSync(path.dirname(movedTo), { recursive: true, mode: 0o700 })
       fs.renameSync(file, movedTo)
     } catch {
       continue // 别的进程先接管/释放了 → 重试创建

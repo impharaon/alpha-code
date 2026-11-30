@@ -45,7 +45,7 @@ import { realpathSync } from "node:fs"
 import { __resetEgressGrantsForTests } from "./network-egress-grants"
 import { startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } from "./network-egress-proxy"
 import { sidecarEgressProxyEnv } from "./sidecar-env"
-import { credentialStores, readCredentialTable, secretFilePath } from "./codepuppy-secret-files"
+import { credentialLayout, readCredentialTable, secretFilePath } from "./codepuppy-secret-files"
 import { buildCodePuppyBootstrap } from "./codepuppy-bootstrap-build"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
 import { ISOLATED_KEYS, isInside, isolatedEnv, testRoot } from "../../../../scripts/test-isolation/env"
@@ -220,7 +220,7 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
           stateHome: engineStorage.stateHome, roots, egressProxyPort: proxy.port,
           homebrewFence: [],
           configFence: planConfigFence({ standaloneConfigDirectory, userDataPath: userData, appStateRoot: join(scratch, "codepuppy-state"), codepuppyGlobalRoot: globalDir, engineConfigDirectory: engineStorage.config, roots }, { realpath: realpathSync.native, mkdirp: path => void mkdirSync(path, { recursive: true }) }).configFence,
-          credentialStores: planCredentialStores(credentialStores({ userDataPath: userData }), { realpath: realpathSync.native }),
+          credentialStores: planCredentialStores(credentialLayout({ userDataPath: userData }).fence, { realpath: realpathSync.native }),
         }),
       },
       bootstrap: buildCodePuppyBootstrap({ standaloneConfigDirectory, engineStorage,
@@ -240,9 +240,9 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
       }),
     }
     // SPEC-engine-config-fence BR-03:显式文件、模型底表与种子由 main 在 fork 前按同一份启动文档写(驱动扮演的 sidecar 只读)
-    writeEngineConfigForFork(input.bootstrap as Parameters<typeof writeEngineConfigForFork>[0], readCredentialTable(credentialStores({ userDataPath: (input.bootstrap as Parameters<typeof writeEngineConfigForFork>[0]).paths.userData })), normalizeEngineConfigDocument)
+    writeEngineConfigForFork(input.bootstrap as Parameters<typeof writeEngineConfigForFork>[0], readCredentialTable(credentialLayout({ userDataPath: (input.bootstrap as Parameters<typeof writeEngineConfigForFork>[0]).paths.userData }).tables), normalizeEngineConfigDocument)
     // SPEC-stored-credentials-fence T1:main 在 start 消息里交给 sidecar 的整表(生产读法)
-    input.credentials = readCredentialTable(credentialStores({ userDataPath: userData }))
+    input.credentials = readCredentialTable(credentialLayout({ userDataPath: userData }).tables)
     engine = spawn(electron, [join(driverDir, "engine-driver.js"), JSON.stringify(input)], { cwd: workspace, env, stdio: ["ignore", "pipe", "pipe"] })
     engine.stdout?.on("data", (c: Buffer) => engineLog.push(c.toString()))
     engine.stderr?.on("data", (c: Buffer) => engineLog.push(c.toString()))

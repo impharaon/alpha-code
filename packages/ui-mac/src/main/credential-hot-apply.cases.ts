@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 // REQ-236 AC1 / AC2(原子写)/ AC4(`#1562`)—— 续期热应用的生产链:真 codepuppy-auth(refreshTokens → doRefresh →
 // applyCredentials)+ 真 codepuppy-secret-files(syncSecretFiles 记 fork 集合、applyPlatformCredentialsHot 原子写)+ 真
 // sidecar-lifecycle(createSidecarRespawnQueue、armRespawnGenerationTerminal)。index.ts 结构上进不了 bun,
@@ -38,7 +40,7 @@ mock.module("electron", () => ({
   dialog: { showMessageBox: async () => ({ response: 0 }), showErrorBox: () => {} },
   ipcMain: { handle: () => {} },
   safeStorage: {
-    isEncryptionAvailable: () => false,
+    isEncryptionAvailable: () => true,
     encryptString: (value: string) => Buffer.from(value),
     decryptString: (value: Buffer) => value.toString("utf8"),
   },
@@ -111,11 +113,11 @@ function bundle(generation: string) {
 function loginAndFork(withMcp: boolean) {
   const mcp = withMcp ? "SENTINEL-MCP-BOOT-77e1" : undefined
   if (mcp) issued.push(mcp)
-  fs.writeFileSync(
-    join(dataPath, "codepuppy-auth.json"),
+  writeLayerFile(
+    layoutPaths(dataPath).auth,
     JSON.stringify({
       v: 1,
-      plain: JSON.stringify({
+      enc: Buffer.from(JSON.stringify({
         mode: "platform",
         platformAccessTokens: bundle("SENTINEL-BOOT"),
         ...(mcp ? { mcpAccessToken: mcp } : {}),
@@ -124,7 +126,7 @@ function loginAndFork(withMcp: boolean) {
         lifetimeMs: 15 * 60_000,
         // alpha-web#283 AC4:已用当前客户端 id 刷新过的登录(否则凭据在强制刷新前不会物化)。
         clientId: "codepuppy",
-      }),
+      })).toString("base64"),
     }),
   )
   initAuthEnv(dataPath)
@@ -270,12 +272,12 @@ describe("AC4 凭据在场性改变或热写失败 ⇒ structural,只认捕获�
   test("热写失败(凭据目录不可写)⇒ 同样走 credential-change 重启,不报已应用", async () => {
     const forked = loginAndFork(true)
     const harness = structuralHarness(forked, [() => Promise.resolve({ health: { wait: Promise.resolve("ok") } })])
-    fs.chmodSync(join(dataPath, "codepuppy-secrets"), 0o500)
+    fs.chmodSync(layoutPaths(dataPath).secrets, 0o500)
     try {
       serveRenewal("SENTINEL-WRITE-FAIL", true)
       expect(await refreshTokens()).toMatchObject({ outcome: "refreshed", applied: true })
     } finally {
-      fs.chmodSync(join(dataPath, "codepuppy-secrets"), 0o700)
+      fs.chmodSync(layoutPaths(dataPath).secrets, 0o700)
     }
     expect(respawns).toEqual(["credential-change"])
     expect(harness.terminals.map((state) => state.status)).toEqual(["ready"])
@@ -393,7 +395,7 @@ describe("AC2 凭据文件原子替换", () => {
   `
 
   async function race(write: (dir: string, name: string, value: string) => void) {
-    const dir = join(dataPath, "codepuppy-secrets")
+    const dir = layoutPaths(dataPath).secrets
     fs.mkdirSync(dir, { recursive: true })
     write(dir, "CODEPUPPY_API_KEY", A)
     const reader = Bun.spawn([process.execPath, "-e", READER, join(dir, "CODEPUPPY_API_KEY")], { stdout: "pipe", stderr: "pipe" })

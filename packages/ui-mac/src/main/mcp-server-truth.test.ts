@@ -98,7 +98,7 @@ describe("真源位置(I2):<casBaseRoot>/mcp-servers/<env>.json 不在可写集�
         expect(relative(sibling, truth).startsWith(".."), `${env}: ${sibling}`).toBe(true)
       }
       // 与自定义节点真源是同一个父目录下的两个文件,不是同一个文件(两种记录形状不同)
-      expect(relative(customProviderTruthPath(DEFAULT_STATE_ROOT, env), truth)).toBe(join("..", "..", "mcp-servers", `${env}.json`))
+      expect(relative(customProviderTruthPath(DEFAULT_STATE_ROOT), truth)).toBe(join("..", "..", "mcp-servers", `${env}.json`))
     }
   })
 

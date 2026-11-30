@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import { expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, renameSync } from "node:fs"
 import { join } from "node:path"
@@ -18,7 +19,7 @@ async function fixture(root: string) {
   const home = join(root, "home"), state = join(root, "state"), outside = join(root, "outside"), protectedRoot = join(home, ".config/opencode")
   for (const path of [home, state, outside, protectedRoot]) mkdirSync(path, { recursive: true })
   const eligibility = { homeDir: home, appStateRoot: state, configFenceRoots: () => [protectedRoot], realpath: realpathSync.native, isDirectory: (path: string) => statSync(path).isDirectory() }
-  const tracker = bootFenceWorkspaceTruth({ truthPath: join(state, "workspaces.json"), eligibility, store: {}, fs: { readFileSync, writeFileSync, renameSync, mkdirSync, rmSync }, log: () => {}, onWritableChanged: () => {} })
+  const tracker = bootFenceWorkspaceTruth({ truthPath: join(state, "workspaces.json"), eligibility, store: {}, fs: { ...{ readFileSync, writeFileSync, renameSync, mkdirSync, rmSync }, writeLayerFile }, log: () => {}, onWritableChanged: () => {} })
   const granted = new Set<string>()
   const issued: [string, string | undefined][] = []
   let fail = false

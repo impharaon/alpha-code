@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import { createHash, randomUUID } from "node:crypto"
 import { cp, mkdir, mkdtemp, readFile, realpath, readdir, rm, rename, stat, writeFile } from "node:fs/promises"
 import { execFile } from "node:child_process"
@@ -11,7 +12,7 @@ import { isDocumentRuntimeVerifyReceipt, sameDocumentVerifyRef, type DocumentRun
 import { prepareDocumentFonts } from "./document-runtime-fonts"
 import { readDocumentAssets } from "./document-resources"
 import { createDocumentPythonProjections } from "./document-python"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { layoutPaths } from "./user-data-layout"
 
 const execute = promisify(execFile)
 // The mac bundle directory has no .app extension: executing a .app copy registers it and its QuickLook extensions with
@@ -25,7 +26,7 @@ const key = (location: Location.Ref) => JSON.stringify([location.directory, loca
  * child-process-write-fence v9 BR-12, design v8 RT1/RT2), so a staging copy must never be made anywhere else.
  */
 export function documentRuntimeLocations(userData: string) {
-  const root = join(userData, USER_DATA_LAYOUT.documentRuntime)
+  const root = layoutPaths(userData).documentRuntime
   const programs = join(root, "libreoffice")
   return { root, programs, stagingPrefix: join(programs, ".staging-") }
 }
@@ -107,7 +108,7 @@ export function createDocumentRuntime(input: {
         await stat(executable(canonical, input.platform))
         if (attempt.cancelled || disposed) return
         if (canonical !== destination) {
-          await writeFile(join(canonical, "document-runtime.json"), JSON.stringify({ pinId: selected.id, pinSha256: selected.sha256, fonts: manifest.fonts, version: receipt.version }))
+          writeLayerFile(join(canonical, "document-runtime.json"), JSON.stringify({ pinId: selected.id, pinSha256: selected.sha256, fonts: manifest.fonts, version: receipt.version }))
           if (attempt.cancelled || disposed) return
           await mkdir(join(destination, ".."), { recursive: true })
           await rename(canonical, destination)

@@ -126,7 +126,7 @@ const originalFetch = globalThis.fetch
 globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
   payloadFetches++
   expect(init?.redirect).toBe("error")
-  if (payloadFetches === 2) expect(existsSync(join(userData, "codepuppy-mcp-secrets"))).toBe(false)
+  if (payloadFetches === 2) expect(existsSync(join(userData, "credentials", "mcp"))).toBe(false)
   return new Response(payloadBytes, { status: 200 })
 }) as typeof fetch
 
@@ -134,7 +134,7 @@ const { initCodePuppyEnvironment, getCodePuppyEnvironment } = await import("../s
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({
+initCodePuppyEnvironment({ userDataPath: tmp + "/userData",
   isPackaged: false,
   channel: "dev",
   appDataDir: tmp,
@@ -215,7 +215,7 @@ test("real ext-install-catalog IPC binds preview, revalidates, then commits thro
   })
   expect(JSON.stringify(preview.packageAuthorization.plan)).not.toContain(secretCanary)
   expect(payloadFetches).toBe(1)
-  expect(existsSync(join(userData, "codepuppy-mcp-secrets"))).toBe(false)
+  expect(existsSync(join(userData, "credentials", "mcp"))).toBe(false)
 
   const result = await install(
     { sender: { id: 1 } },
@@ -237,7 +237,7 @@ test("real ext-install-catalog IPC binds preview, revalidates, then commits thro
   expect(JSON.stringify(result)).not.toContain(secretCanary)
   expect(payloadFetches).toBe(2)
 
-  const serverDir = join(userData, "codepuppy-mcp-secrets", "generic-remote")
+  const serverDir = join(userData, "credentials", "mcp", "generic-remote")
   const versions = readdirSync(serverDir)
   expect(versions).toHaveLength(1)
   const secretFile = join(serverDir, versions[0]!, "A_KEY")

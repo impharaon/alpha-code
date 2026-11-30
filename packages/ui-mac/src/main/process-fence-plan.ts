@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import type { EngineStoragePaths } from "@opencode/util/codepuppy-bootstrap"
 // REQ-159 (`#1321`) —— main 侧:在 fork sidecar 之前把这一代的围栏**计划**做出来。
 //
@@ -92,7 +93,7 @@ export function planUserWritableLocations(input: PackageManagerLocationInput & {
 }
 
 export function planPackageManagerCaches(input: PackageManagerLocationInput & { truthPath: string; eligibility: WorkspaceDirectoryInput }) {
-  const anchor = checkWorkspaceDirectory(input.eligibility, input.userDataPath)
+  const anchor = checkWorkspaceDirectory(input.eligibility, input.userDataPath, "application")
   if (!anchor.eligible) throw new Error("package manager cache: invalid application data anchor")
   const resolved = resolvePackageManagerLocations(input)
   const caches = resolved.writable.filter((entry) => entry.purpose === "cache")
@@ -203,7 +204,7 @@ export function planWritableLocations(input: {
       excluded.push(candidate.sourcePath)
     }
   }
-  if (!read.ok || JSON.stringify(read.entries) !== JSON.stringify(entries)) writeWritableLocationTruth(input.truthPath, { v: 1, entries }, fs)
+  if (!read.ok || JSON.stringify(read.entries) !== JSON.stringify(entries)) writeWritableLocationTruth(input.truthPath, { v: 1, entries }, { writeLayerFile })
   return { locations, excluded }
 }
 
@@ -332,7 +333,7 @@ export type PlanProcessFenceInput = {
   standaloneConfigDirectory: string
   /** CF-4 的另一份(实现期修订 2 A):主进程启动时读的 `$CODEPUPPY_ENV_FILE`(codepuppy-secrets.ts userEnvFile);没设为空。 */
   envFile?: string
-  /** DESIGN-stored-credentials-fence §4.5:Code Puppy 的凭据存放点(codepuppy-secret-files.ts credentialStores(),未解析);计划器落成 C1。 */
+  /** DESIGN-stored-credentials-fence §4.5:Code Puppy 的凭据存放点(codepuppy-secret-files.ts credentialLayout().fence,未解析);计划器落成 C1。 */
   credentialStores: readonly { path: string; kind: "dir" | "file" }[]
 }
 

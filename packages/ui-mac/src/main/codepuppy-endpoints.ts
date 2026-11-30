@@ -1,7 +1,7 @@
 // Single endpoint RESOLVER (main process). Replaces "hardcoded constant baked into every bundle" with
 // a layered resolution so a moved gateway/account URL needs NO code change or repackage:
 //
-//   env override  >  userData pin file  >  login discovery (①)  >  hardcoded default (bootstrap)
+//   env override  >  settings.json endpoints  >  login discovery (①)  >  hardcoded default (bootstrap)
 //   CODEPUPPY_*_URL      <userData>/           token response          shared/codepuppy-config.ts
 //                    codepuppy-endpoints.json   { endpoints: {...} }
 //
@@ -13,11 +13,11 @@
 // (endpoints-ipc.ts → window.api.endpoints). Pure node (fs only); no electron import.
 
 import fs from "node:fs"
-import path from "node:path"
 import { ContractIncompatibleError } from "@codepuppy/contracts-consumer"
 import { CODEPUPPY_ENDPOINTS, CODEPUPPY_PATHS, type CodePuppyEndpoints } from "../shared/codepuppy-config"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
-import { resolveCodePuppyStateBase } from "./codepuppy-environment"
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
+import { readUserSettings } from "./layer-state"
 
 // Capture before applyAuthEnv can fill these. App-filled values are never user exports.
 let inherited: { model: boolean; cloud: boolean } | undefined
@@ -41,7 +41,7 @@ const ENV_KEYS: Record<keyof CodePuppyEndpoints, string> = {
 const KEYS = ["web", "platform", "account", "cloud", "mcp"] as const
 
 let userDataPath = ""
-let override: Partial<CodePuppyEndpoints> = {} // <userData>/codepuppy-endpoints.json — manual pin, read at init
+let override: Partial<CodePuppyEndpoints> = {} // <userData>/settings.json.endpoints — manual pin, read at init
 let discovered: Partial<CodePuppyEndpoints> = {} // from the login token response (①), persisted across restarts
 
 const strip = (u?: string | null): string | undefined => {
@@ -59,14 +59,13 @@ const strip = (u?: string | null): string | undefined => {
   }
   return undefined
 }
-const overrideFile = () => path.join(userDataPath, USER_DATA_LAYOUT.endpoints)
-const discoveredFile = () => path.join(userDataPath, USER_DATA_LAYOUT.discoveredEndpoints)
+const discoveredFile = () => layoutPaths(userDataPath).discoveredEndpoints
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value)
 
-function readPartial(file: string): Partial<CodePuppyEndpoints> {
+function readPinnedEndpoints(): Partial<CodePuppyEndpoints> {
   try {
-    const d: unknown = JSON.parse(fs.readFileSync(file, "utf8"))
+    const d: unknown = readUserSettings(userDataPath).endpoints
     if (!isRecord(d)) return {}
     const out: Partial<CodePuppyEndpoints> = {}
     for (const k of KEYS) {
@@ -106,7 +105,7 @@ function readDiscovery(file: string, reportContractFailure: (error: unknown) => 
  *  resolves the proxy URL with the pin + persisted discovery already loaded. */
 export function initEndpoints(dataPath: string, reportContractFailure: (error: unknown) => void, log: (line: string) => void = () => {}) {
   userDataPath = dataPath
-  override = readPartial(overrideFile())
+  override = readPinnedEndpoints()
   discovered = readDiscovery(discoveredFile(), reportContractFailure)
   routeLog = log
   route = "preferred"
@@ -120,8 +119,7 @@ export function initEndpoints(dataPath: string, reportContractFailure: (error: u
 export function setDiscoveredEndpoints(payload: unknown) {
   discovered = decodeEndpointDiscovery(payload)
   try {
-    fs.mkdirSync(userDataPath, { recursive: true })
-    fs.writeFileSync(discoveredFile(), JSON.stringify({ schema_version: 1, ...discovered }), { encoding: "utf8", mode: 0o600 })
+    writeLayerFile(discoveredFile(), JSON.stringify({ schema_version: 1, ...discovered }))
   } catch {
     /* persistence is best-effort; the validated in-memory discovery remains authoritative */
   }
@@ -197,8 +195,7 @@ export function currentRoute(): EndpointRoute {
 /** Same path is published to the engine; no consumer derives it a second time. */
 export function endpointRouteRef(): `{file:${string}}` | undefined {
   if (!relayConfigured()) return undefined
-  const state = resolveCodePuppyStateBase("endpoint route")
-  return state.ok ? `{file:${path.join(state.casBaseRoot, "endpoint-route", state.environment)}}` : undefined
+  return userDataPath ? `{file:${layoutPaths(userDataPath).endpointRoute}}` : undefined
 }
 
 export function noteRelayFailureSignal(): void {
@@ -265,12 +262,8 @@ function publishRoute(next: EndpointRoute, reason: string) {
   const ref = endpointRouteRef()
   if (ref && (next !== route || reason === "configured" || !fs.existsSync(ref.slice(6, -1)))) {
     const file = ref.slice(6, -1)
-    const temporary = `${file}.${process.pid}.tmp`
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
-      fs.writeFileSync(temporary, next, { mode: 0o600 })
-      fs.chmodSync(temporary, 0o600)
-      fs.renameSync(temporary, file)
+      writeLayerFile(file, next)
     } catch {
       routeLog("endpoint route publication failed")
     }

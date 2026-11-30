@@ -21,7 +21,7 @@ import { launchedByPackageRunner, RUNNER_FIRST_FETCH_STARTUP_MS } from "./engine
 import { readMcpLeafStrict, validateServer } from "./ext-config"
 import { projectScopeIdentity, readPackageLedgerStateV1 } from "./ext-receipt-v2"
 import { pluginPackageStoreKey, type PackageGraphV1 } from "./ext-package-ledger-v3"
-import { credentialStores, readCredentialTable, readRegularFileNoFollow } from "./codepuppy-secret-files"
+import { credentialLayout, credentialFileIdentities, readCredentialTable, readRegularFileNoFollow } from "./codepuppy-secret-files"
 import { isOfficialConnector } from "./official-connector-names"
 import { officialRuntimeParent } from "./official-connector-recipes"
 import { officialAvailabilityPublished, settleOfficialConnectorCredential } from "./official-connector-resources"
@@ -277,11 +277,12 @@ export function connectorCredentials(deps: Pick<ManagedMcpConvergenceDeps, "root
   } catch {
     runtimeParent = undefined // no official runtime storage point here (design §4.5: the entry is simply not given)
   }
-  const stores = credentialStores({ userDataPath: deps.userDataPath(), ...(runtimeParent ? { officialRuntimeParent: runtimeParent } : {}) })
+  const stores = credentialLayout({ userDataPath: deps.userDataPath(), ...(runtimeParent ? { officialRuntimeParent: runtimeParent } : {}) })
   const realpath = (p: string) => realpathSync.native(p)
   const identities = new Set<string>()
-  const table: CodePuppyCredentials = readCredentialTable(stores, deps.log, identities)
-  const guard = credentialReferenceGuard(planCredentialStores(stores, { realpath }), identities, {
+  credentialFileIdentities(stores, identities, deps.log)
+  const table: CodePuppyCredentials = readCredentialTable(stores.tables, deps.log, identities)
+  const guard = credentialReferenceGuard(planCredentialStores(stores.fence, { realpath }), identities, {
     realpath,
     stat: (p) => statSync(p, { bigint: true }),
     readRegular: readRegularFileNoFollow,

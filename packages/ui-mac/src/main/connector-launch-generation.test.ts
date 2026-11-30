@@ -48,7 +48,7 @@ test.skipIf(!platform)("the packaged descriptor consumes #1759's binding as give
   const launchers = authority.environment
   expect(launchers.packageManagerEnv).toEqual(f.binding)
   expect(launchers.node.startsWith(join(f.resources, "connector-launchers") + "/")).toBe(true)
-  expect(launchers.runtimeRoot).toBe(join(f.userData, "connector-runtime"))
+  expect(launchers.runtimeRoot).toBe(join(f.userData, "runtimes", "connector-runtime"))
   expect(Object.keys(launchers.firstPartyCacheRoots)).toEqual(["video"])
   expect(launchers.pythonFileId).toBe(`python/${platform}/3.12.16-20261124`)
   const base = { v: 2, paths: { userData: f.userData, globalRoot: f.root, initialDirectory: f.root, database: ":memory:", engineConfigDirectory: f.root, engineStorage: { dataHome: f.root, cacheHome: f.root, stateHome: f.root, data: f.root, cache: f.root, state: f.root, database: ":memory:", config: f.root }, standaloneConfigDirectory: f.root, officeMcpManifest: f.input.officeMcpManifest }, platform: { credentialRef: `{file:${join(f.userData, "key")}}` }, webSearch: { killSwitch: false }, policy: {}, network: {}, engine: { modelsFetch: false, filewatcher: true }, skills: { factoryDirs: [] }, permission: {}, switches: { modelsDisabled: false, identityDisabled: false, behaviorDisabled: false, promptRebrandDisabled: false, automationDisabled: false, readonlyDisabled: false, ecosystemInherit: false, extVerbose: false } }

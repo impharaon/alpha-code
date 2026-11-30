@@ -1,3 +1,6 @@
+import { layoutPaths } from "./user-data-layout"
+import { configFenceLocations, processFenceWriteRules } from "./process-fence-profile"
+import { writeLayerFile } from "./layer-file"
 // `#1412` —— 用户批准的出网目的地真源(读端 + 写端 + 闭包)的判据,与 mcp-server-truth.test.ts 同形:
 //   ① I3:真源路径 `<casBaseRoot>/egress-grants/<env>.json` 不在可写集任何**固定行**之下 —— 对着生产渲染器渲染的(受保护集 CF 按空渲染:本文件只判别的行)
 //      profile 枚举 `(allow file-write*` 块里每条规则的 W-id,默认 base / 覆盖 base / 两种 XDG_STATE_HOME 都过。
@@ -77,54 +80,29 @@ const profileFor = (stateRoot: string, env: "prod" | "dev", over: Partial<Proces
     stateHome: USER_DATA,
     roots: { home: HOME, dataHome: `${HOME}/.local/share`, cacheHome: `${HOME}/.cache`, configHome: `${HOME}/.config` },
     egressProxyPort: 4443,
-    configFence: [],
+    configFence: configFenceLocations({ userDataPath: USER_DATA, appStateRoot: stateRoot, codepuppyGlobalRoot: environmentMutableRoot(env, stateRoot), engineConfigDirectory: `${USER_DATA}/state/engine/engine-global`, standaloneConfigDirectory: `${HOME}/.config/opencode`, configHome: `${HOME}/.config`, dataHome: `${HOME}/.local/share`, home: HOME }),
     homebrewFence: [], credentialStores: [],
     ...over,
   })
 
-describe("真源位置(I3):<casBaseRoot>/egress-grants/<env>.json 不在可写集任何固定行之下", () => {
-  test("路径 = <casBaseRoot>/egress-grants/<env>.json;与 env 根、mcp-servers/、cas/ 同级(相对每个都以 .. 开头)", () => {
-    expect(egressGrantTruthPath(DEFAULT_STATE_ROOT, "prod")).toBe("/Users/alpha/Library/Application Support/codepuppy-state/egress-grants/sites.prod.json")
-    expect(egressGrantTruthPath(DEFAULT_STATE_ROOT, "beta")).toBe("/Users/alpha/Library/Application Support/codepuppy-state/egress-grants/sites.beta.json")
-    expect(egressGrantTruthPath(OVERRIDE_STATE_ROOT, "dev")).toBe("/Users/alpha/dev/codepuppy-base/egress-grants/sites.dev.json")
-    for (const env of ["prod", "beta", "dev"] as const) {
-      const truth = egressGrantTruthPath(DEFAULT_STATE_ROOT, env)
-      for (const sibling of [
-        environmentMutableRoot(env, DEFAULT_STATE_ROOT),
-        join(DEFAULT_STATE_ROOT, "cas"),
-        join(DEFAULT_STATE_ROOT, "fence-workspaces"),
-        join(DEFAULT_STATE_ROOT, "custom-providers"),
-        join(DEFAULT_STATE_ROOT, "mcp-servers"),
-      ]) {
-        expect(relative(sibling, truth).startsWith(".."), `${env}: ${sibling}`).toBe(true)
-      }
-      // 与远程 MCP 真源是同一个父目录下的两个文件,不是同一个文件(两种记录形状不同)
-      expect(relative(mcpServerTruthPath(DEFAULT_STATE_ROOT, env), truth)).toBe(join("..", "..", "egress-grants", `sites.${env}.json`))
+describe("真源位置:四层 state 的 CF 行在 W3 放行之后拒写", () => {
+  test("真源来自当前 userData 的布局;渠道各自拥有独立 userData", () => {
+    expect(egressGrantTruthPath(USER_DATA)).toBe(`${USER_DATA}/state/egress/sites.json`)
+    expect(egressGrantTruthPath("/channels/dev")).not.toBe(egressGrantTruthPath("/channels/prod"))
+  })
+  test("生产 CF state 行覆盖真源，即使 W3 覆盖其父目录", () => {
+    for (const stateRoot of [DEFAULT_STATE_ROOT, OVERRIDE_STATE_ROOT]) {
+      const profile = profileFor(stateRoot, "dev")
+      const truth = egressGrantTruthPath(USER_DATA)
+      const rules = processFenceWriteRules(profile)
+      expect(fileWriteRules(profile).filter(rule => covers(rule, truth)).map(describeRule)).toContain(`W3 subpath ${USER_DATA}`)
+      expect(rules.deny.some(rule => rule.kind === "subpath" && rule.value === layoutPaths(USER_DATA).state)).toBe(true)
+      expect(profile.lastIndexOf('(subpath "' + layoutPaths(USER_DATA).state + '")')).toBeGreaterThan(profile.indexOf('(allow file-write*'))
     }
   })
-
-  test("默认 base 与覆盖 base、两种 XDG_STATE_HOME:没有任何固定行覆盖真源文件或它的目录(W1 除外);对照:W3 罩着 userData 里的文件", () => {
-    for (const [stateRoot, env] of [
-      [DEFAULT_STATE_ROOT, "prod"],
-      [OVERRIDE_STATE_ROOT, "dev"],
-    ] as const) {
-      for (const stateHome of [USER_DATA, `${HOME}/.local/state`]) {
-        const rules = fileWriteRules(profileFor(stateRoot, env, { stateHome })).filter((r) => r.id !== "W1")
-        expect(rules.length, `${stateRoot}/${env}/${stateHome}`).toBe(stateHome === USER_DATA ? 13 : 14)
-        const truth = egressGrantTruthPath(stateRoot, env)
-        const dir = join(stateRoot, "egress-grants")
-        expect(rules.filter((r) => covers(r, truth)).map(describeRule), `truth file ${truth}`).toEqual([])
-        expect(rules.filter((r) => covers(r, dir)).map(describeRule), `truth dir ${dir}`).toEqual([])
-        expect(rules.filter((r) => covers(r, join(USER_DATA, "codepuppy-identity.md"))).map(describeRule)).toEqual([`W3 subpath ${USER_DATA}`])
-      }
-    }
-  })
-
-  test("控制臂:profile 里多一行罩住状态根 ⇒ 同一判据当场点名它(证明这个手段判得出覆盖)", () => {
-    const rules = fileWriteRules(profileFor(DEFAULT_STATE_ROOT, "prod")).filter((r) => r.id !== "W1")
-    const planted: Rule[] = [...rules, { id: "W99", kind: "subpath", value: DEFAULT_STATE_ROOT }]
-    const truth = egressGrantTruthPath(DEFAULT_STATE_ROOT, "prod")
-    expect(planted.filter((r) => covers(r, truth)).map(describeRule)).toEqual([`W99 subpath ${DEFAULT_STATE_ROOT}`])
+  test("控制臂:撤掉 CF state 行后同一保护判据失败", () => {
+    const rules = processFenceWriteRules(profileFor(DEFAULT_STATE_ROOT, "prod", { configFence: [] }))
+    expect(rules.deny.some(rule => rule.kind === "subpath" && rule.value === layoutPaths(USER_DATA).state)).toBe(false)
   })
 })
 
@@ -143,13 +121,13 @@ const B: EgressGrantRecord = { site: { kind: "domain", value: "alice.github.io" 
 describe("严格站点文档与原子替换", () => {
   test("缺失与 unreadable 分开；重启重读站点，只有用户级环境文件改变", () => {
     withTemp((dir) => {
-      const path = egressGrantTruthPath(dir, "prod")
+      const path = egressGrantTruthPath(dir)
       expect(readWithLog(path).read).toEqual({ ok: true, absent: true, sites: [] })
-      writeEgressGrantTruth(path, [A, B], { mkdirSync, writeFileSync, renameSync, rmSync })
+      writeEgressGrantTruth(path, [A, B], writeLayerFile)
       expect(readWithLog(path).read).toEqual({ ok: true, absent: false, sites: [A, B] })
       expect(readFileSync(path, "utf8")).toBe(JSON.stringify({ v: 1, sites: [A, B] }) + "\n")
-      expect(readdirSync(join(dir, "egress-grants"))).toEqual(["sites.prod.json"])
-      expect(egressGrantTruthPath(dir, "prod")).not.toBe(egressGrantTruthPath(dir, "dev"))
+      expect(readdirSync(join(dir, "state", "egress"))).toEqual(["sites.json"])
+      expect(egressGrantTruthPath(dir)).not.toBe(egressGrantTruthPath(join(dir, "other-channel")))
     })
   })
   test("多余字段、旧精确记录、坏站点、坏 UTC 和重复站点拒绝，不冒充空清单", () => {
@@ -174,15 +152,15 @@ describe("严格站点文档与原子替换", () => {
   })
   test("坏记录不写，rename 失败保留原字节并清理临时文件", () => {
     withTemp((dir) => {
-      const path = egressGrantTruthPath(dir, "prod")
+      const path = egressGrantTruthPath(dir)
       const fs = { mkdirSync, writeFileSync, renameSync, rmSync }
-      expect(() => writeEgressGrantTruth(path, [{ ...A, at: "bad" }], fs)).toThrow()
-      expect(existsSync(join(dir, "egress-grants"))).toBe(false)
-      writeEgressGrantTruth(path, [A], fs)
+      expect(() => writeEgressGrantTruth(path, [{ ...A, at: "bad" }], writeLayerFile)).toThrow()
+      expect(existsSync(join(dir, "state", "egress"))).toBe(false)
+      writeEgressGrantTruth(path, [A], writeLayerFile)
       const before = readFileSync(path, "utf8")
-      expect(() => writeEgressGrantTruth(path, [B], { ...fs, renameSync: () => { throw new Error("rename exploded") } })).toThrow("rename exploded")
+      expect(() => writeEgressGrantTruth(path, [B], () => { throw new Error("rename exploded") })).toThrow("rename exploded")
       expect(readFileSync(path, "utf8")).toBe(before)
-      expect(readdirSync(join(dir, "egress-grants"))).toEqual(["sites.prod.json"])
+      expect(readdirSync(join(dir, "state", "egress"))).toEqual(["sites.json"])
     })
   })
 })

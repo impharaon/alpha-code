@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 // REQ-228 `#1420` 在 OpenCode 2 上(`#1662` parity B5;v1 版跑的是已删的 `packages/opencode/src/index.ts models --verbose`):
 // 「这个模型能不能看图」走到**真引擎**的最终值 `capabilities.input.image`。看不了图的模型收到的图片被引擎换成说明;云端识图插件
 // (`#1419`)也按它决定原样放行还是转写。所以只判 buildCodePuppyModelConfig 的产物不够 —— 这里把生产注入交给嵌进 sidecar 的引擎,
@@ -49,8 +51,8 @@ afterAll(async () => {
 /** 一台「装好了平台目录、全部直连 key、两条自定义节点」的机器(在注入之前把这些放到注入读的位置)。 */
 function machine(name: string) {
   const userData = path.join(sandbox.root, `${name}-userdata`)
-  const stateRoot = path.join(sandbox.root, `${name}-state`, "codepuppy-state")
-  fs.mkdirSync(path.join(stateRoot, "env", "dev"), { recursive: true })
+  const stateRoot = layoutPaths(path.join(sandbox.root, `${name}-userdata`)).state
+  fs.mkdirSync(path.join(stateRoot, "engine"), { recursive: true })
   const plant = (secret: string) => {
     fs.mkdirSync(path.dirname(secretFilePath(userData, secret)), { recursive: true })
     fs.writeFileSync(secretFilePath(userData, secret), `sk-fake-${secret}`, { mode: 0o600 })
@@ -69,12 +71,12 @@ function machine(name: string) {
   pinAppliedCatalog(userData, 1)
   // 两条自定义记录:一条用户声明了 vl-a 能看图;一条 id 恰好与 models.dev 的 provider 同名、没声明任何东西
   writeCustomProviderTruth(
-    path.join(stateRoot, "custom-providers", "dev.json"),
+    layoutPaths(userData).customProviders,
     [
       { id: "my-vision", name: "My Vision", compat: "openai", baseURL: "https://vision.invalid/v1", models: ["vl-a", "text-b"], imageInput: ["vl-a"] },
       { id: "openai", name: "Same id as models.dev", compat: "openai", baseURL: "https://proxy.invalid/v1", models: ["gpt-5.4"] },
     ],
-    { mkdirSync: fs.mkdirSync, writeFileSync: fs.writeFileSync, renameSync: fs.renameSync, rmSync: fs.rmSync },
+    writeLayerFile,
   )
   for (const id of ["my-vision", "openai"]) plant(customProviderSecretName(id))
   return codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL, platformModels: null })

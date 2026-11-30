@@ -55,7 +55,7 @@ describe("document runtime", () => {
     runtime.subscribeRuntimeVerify(f.location, f.completed)
     const state = await ready
     // The published entry sits in a directory without the .app extension (design §4.11 decision two: never a LaunchServices bundle)
-    expect(state).toEqual({ phase: "ready", version: pin.version, executable: join(f.location.directory, "document-runtime/libreoffice/darwin-arm64", pin.version, "LibreOffice/Contents/MacOS/soffice") })
+    expect(state).toEqual({ phase: "ready", version: pin.version, executable: join(f.location.directory, "runtimes/document-runtime/libreoffice/darwin-arm64", pin.version, "LibreOffice/Contents/MacOS/soffice") })
     if (state.phase !== "ready") throw Error("not ready")
     expect(readFileSync(state.executable, "utf8")).toBe("extracted candidate")
     expect(f.counts.verify).toBe(1)
@@ -157,7 +157,7 @@ test("a failed preparation retries only through the explicit action, never in re
 // denies, as `.staging-*`; preparation clears leftovers there and leaves the published <platform>/<version> folders alone.
 test.each(["extract-failure", "verification-failure", "cancel"])("unpublished candidates are removed after %s and stale candidates are cleared at preparation", async (fault) => {
   const f = fixture()
-  const programs = join(f.input.userData, "document-runtime", "libreoffice")
+  const programs = join(f.input.userData, "runtimes", "document-runtime", "libreoffice")
   mkdirSync(join(programs, ".staging-stale"), { recursive: true })
   mkdirSync(join(programs, "darwin-arm64", "other-version"), { recursive: true })
   writeFileSync(join(programs, "darwin-arm64", "other-version", "keep"), "published")
@@ -183,13 +183,13 @@ test.each(["extract-failure", "verification-failure", "cancel"])("unpublished ca
 // the published location within that folder.
 test("runtime marker is complete inside the candidate before the real publication rename", async () => {
   const f = fixture()
-  const staging = join(f.input.userData, "document-runtime", "libreoffice", ".staging-")
+  const staging = join(f.input.userData, "runtimes", "document-runtime", "libreoffice", ".staging-")
   let marker: unknown = null
   const verified: string[] = []
   const fs = await import("node:fs/promises")
   const rename = fs.rename
   const observed = spyOn(fs, "rename").mockImplementation(async (from, to) => {
-    if (String(from).startsWith(staging) && String(to) === join(f.input.userData, "document-runtime", "libreoffice", "darwin-arm64", pin.version)) marker = existsSync(join(String(from), "document-runtime.json")) ? JSON.parse(readFileSync(join(String(from), "document-runtime.json"), "utf8")) : null
+    if (String(from).startsWith(staging) && String(to) === join(f.input.userData, "runtimes", "document-runtime", "libreoffice", "darwin-arm64", pin.version)) marker = existsSync(join(String(from), "document-runtime.json")) ? JSON.parse(readFileSync(join(String(from), "document-runtime.json"), "utf8")) : null
     return rename(from, to)
   })
   try {

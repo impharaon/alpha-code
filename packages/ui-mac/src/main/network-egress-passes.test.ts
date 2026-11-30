@@ -17,7 +17,7 @@ afterEach(async () => { __resetEgressGrantsForTests(); for (const cleanup of cle
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), "egress-passes-"))
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
-  const file = egressPassPath(root, "dev")
+  const file = egressPassPath(root)
   mkdirSync(dirname(file), { recursive: true })
   // The real append binding is tested here with a temp user root; the records themselves come from CONNECT.
   const store = { read: () => readEgressPasses(file, { readFileSync, log: () => {} }), append: (pass: unknown, repairBytes?: number) => {
@@ -74,7 +74,7 @@ test("逐次落盘与设置聚合来自真实 CONNECT，唯一 ID 去重、重�
   const summary = createEgressPassLog(f.store, () => {}).snapshot()
   expect(summary).toMatchObject({ persistence: "ok", passes: [{ destination: { host: "198.18.0.1", port: 443 }, count: 2, firstAt: records[0]!.at, lastAt: records[1]!.at }] })
   expect(await f.service.api.settings()).toMatchObject({ ok: true, value: { passes: summary.passes } })
-  expect(egressPassPath(f.root, "beta")).not.toBe(f.file)
+  expect(egressPassPath(f.root + "-other-channel")).not.toBe(f.file)
   expect(f.service.authorized("198.18.0.1", 443)).toBe(false)
   expect((await f.service.api.listApprovals({ session: f.session("ses_a") }))).toEqual({ ok: true, value: [] })
   expect(f.logs.filter((record) => record.event === "egress.grant")).toEqual([])

@@ -102,7 +102,7 @@ import type { EffectiveCatalog, PricingMultiplier } from "../shared/codepuppy-mo
 // composition root 冻结一份临时环境(**不是**给 process.env.CODEPUPPY_GLOBAL_DIR 赋值 —— 那条路
 // 被 codepuppy-environment.test.ts 的 grep 守卫按设计封死,而它封的就是「绕过 init 伪造根」)。
 const envRoot = mkdtempSync(join(tmpdir(), "models-catalog-v2-env-"))
-initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: join(envRoot, "appData"), homeDir: envRoot })
+initCodePuppyEnvironment({ userDataPath: join(envRoot, "appData") + "/userData", isPackaged: false, channel: "dev", appDataDir: join(envRoot, "appData"), homeDir: envRoot })
 
 // ⚠️ stub 的响应体是 producer fixture 的 `value`,**不是** fixture 文件的完整字节:producer fixture
 // 是 `{kind,contract,expect,value}` 包装对象,整份喂给生产 decoder 会得到假红。
@@ -185,8 +185,8 @@ beforeEach(() => {
   configDir = mkdtempSync(join(tmpdir(), "models-catalog-v2-config-"))
   process.env.OPENCODE_CONFIG_DIR = configDir
   // 平台 provider 注入的两个前置(不给它们 provider.codepuppy 根本不存在,反分叉断言会空绿):平台地址(PLATFORM)与密钥文件。
-  mkdirSync(join(userData, "codepuppy-secrets"), { recursive: true })
-  writeFileSync(join(userData, "codepuppy-secrets", "CODEPUPPY_API_KEY"), "jwt", { mode: 0o600 })
+  mkdirSync(join(userData, "credentials", "secrets"), { recursive: true })
+  writeFileSync(join(userData, "credentials", "secrets", "CODEPUPPY_API_KEY"), "jwt", { mode: 0o600 })
 })
 afterEach(() => {
   targets.splice(0).forEach((stop) => stop())

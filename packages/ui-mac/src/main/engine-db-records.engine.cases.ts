@@ -18,7 +18,7 @@ import { serveCredentialsFromOutside } from "../../test-component/credential-tab
 import { applyProcessFence } from "./process-fence-apply"
 import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
 import { planConfigFence, planCredentialStores } from "./process-fence-plan"
-import { credentialStores } from "./codepuppy-secret-files"
+import { credentialLayout } from "./codepuppy-secret-files"
 
 const describeDarwin = process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec") ? describe : describe.skip
 const ASK_TIER = "codepuppy-ask"
@@ -59,7 +59,7 @@ describeDarwin("引擎库里植入的三类记录不放行、不装载(真引擎
         { realpath: (p) => fs.realpathSync.native(p), mkdirp: (p) => void fs.mkdirSync(p, { recursive: true }) },
       ).configFence,
       // SPEC-stored-credentials-fence:生产 profile 同样带 C1(这台引擎自己的凭据存放点,生产计划器那一步落真实路径)
-      homebrewFence: [], credentialStores: planCredentialStores(credentialStores({ userDataPath: host.userData }), { realpath: (p) => fs.realpathSync.native(p) }),
+      homebrewFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: host.userData }).fence, { realpath: (p) => fs.realpathSync.native(p) }),
     })
     // SPEC-stored-credentials-fence: C1 refuses this process its own credential stores once fenced — main (outside the fence) answers the pulls
     await serveCredentialsFromOutside()

@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 // `#1391` —— 自定义节点真源的**写端**。只有 main 进程会 import 本文件;它**不得**进 sidecar 的 import 闭包
 // (custom-provider-truth-write.test.ts 对着 process-fence-write-sites.ts 的 sidecarSourceFiles 实测),理由在
 // custom-provider-truth.ts 文件头:写入点一旦跟着读端进闭包,写盘登记簿只能给它填 `main-only` 这个文字标签。
@@ -16,31 +17,12 @@ import {
   type CustomProviderRecord,
 } from "./custom-provider-truth"
 
-export type CustomProviderTruthWriteFs = {
-  mkdirSync: (path: string, options: { recursive: true }) => unknown
-  writeFileSync: (path: string, data: string) => void
-  renameSync: (from: string, to: string) => void
-  rmSync: (path: string, options: { force: true }) => void
-}
-
-let tmpSeq = 0
+export type CustomProviderTruthWriteFs = typeof writeLayerFile
 
 /** 原子写(见文件头)。父目录 `custom-providers/` 不在 codepuppy-environment.ts 的拓扑预检里,不在就建。 */
-export function writeCustomProviderTruth(path: string, providers: readonly CustomProviderRecord[], fs: CustomProviderTruthWriteFs): void {
+export function writeCustomProviderTruth(path: string, providers: readonly CustomProviderRecord[], write: CustomProviderTruthWriteFs = writeLayerFile): void {
   const bad = invalidCustomProviderList(providers)
   if (bad) throw new Error(`custom providers: refusing to write ${path} — ${bad}`)
   const text = JSON.stringify({ v: CUSTOM_PROVIDER_TRUTH_VERSION, providers: providers.map(canonicalCustomProviderRecord) }) + "\n"
-  fs.mkdirSync(dirname(path), { recursive: true })
-  const tmp = `${path}.${process.pid}.${++tmpSeq}.tmp`
-  try {
-    fs.writeFileSync(tmp, text)
-    fs.renameSync(tmp, path)
-  } catch (error) {
-    try {
-      fs.rmSync(tmp, { force: true })
-    } catch {
-      // 临时文件留着无害(读端只认 <env>.json);真正要报的是下面那个错
-    }
-    throw error
-  }
+  write(path, text)
 }

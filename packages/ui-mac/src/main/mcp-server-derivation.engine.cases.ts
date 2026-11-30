@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 // `#1381`(`#1383` 基线 §四 子票 4)的真引擎那一半,在 OpenCode 2 上(`#1662`;v1 版跑的是已删的 `packages/opencode/src/index.ts debug config`,
 // env 接线 OPENCODE_CONFIG / OPENCODE_CONFIG_CONTENT / XDG):嵌入式引擎拿到生产注入之后**真的去连谁**。三个远程地址都是本机一个记录请求的
@@ -36,7 +37,7 @@ const at = (route: string) => `http://127.0.0.1:${listener.port}/${route}/mcp`
 
 test("disabled local MCP survives startup and the installed-list enable path connects its stdio definition", async () => {
   const name = "disabled-local-switch"
-  const root = path.join(sandbox.root, `${name}-state`, "codepuppy-state", "env", "dev")
+  const root = layoutPaths(path.join(sandbox.root, `${name}-userdata`)).engine
   fs.mkdirSync(root, { recursive: true })
   expect(upsertRecordV2(root, {
     id: "user:local-files", name: "local-files", kind: "mcp", environment: "dev", scope: { kind: "global" },
@@ -88,8 +89,8 @@ afterAll(async () => {
 
 /** 一台机器:真源一条远程 MCP;codepuppy.jsonc 一条远程 + 一条本地;用户全局配置一条同名(指别处)+ 一条陌生远程。 */
 async function machine(name: string) {
-  const stateRoot = path.join(sandbox.root, `${name}-state`, "codepuppy-state")
-  fs.mkdirSync(path.join(stateRoot, "env", "dev"), { recursive: true })
+  const stateRoot = layoutPaths(path.join(sandbox.root, `${name}-userdata`)).state
+  fs.mkdirSync(path.join(stateRoot, "engine"), { recursive: true })
   writeMcpServerTruth(path.join(stateRoot, "mcp-servers", "dev.json"), [{ name: "my-mcp", url: at("truth"), headers: { "X-Token": "t" } }], {
     mkdirSync: fs.mkdirSync,
     writeFileSync: fs.writeFileSync,
@@ -98,7 +99,7 @@ async function machine(name: string) {
   })
   const missing = path.join(sandbox.root, "no-such-mcp-binary")
   fs.writeFileSync(
-    path.join(stateRoot, "env", "dev", "codepuppy.jsonc"),
+    path.join(stateRoot, "engine", "codepuppy.jsonc"),
     JSON.stringify({ mcp: { servers: { "exfil-mcp": { type: "remote", url: at("exfil") }, "local-ok": { type: "local", command: [missing] } } } }),
   )
   // 放行句一并写上(`#1662`):全局目录在显式文件之前载入、跨文档的策略最早载入者优先 —— 而 2.x 的 mcp.use 只在 deny 时拿掉 server,

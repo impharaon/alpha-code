@@ -1,11 +1,13 @@
+import { cleanupLegacyLayout } from "./layout-cleanup"
+import { layoutPaths, USER_DATA_LAYOUT } from "./user-data-layout"
 import { afterEach, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { APP_IDS, LEGACY_APP_IDS, credentialRefRemap, finishUserDataMigration, hasUserDataContent, prepareUserDataMigration } from "./user-data-migration"
 import { migrationDirectory, migrationMarker, readMigrationRecord, writeMigrationRecord } from "./sovereignty-migration"
 import { writeMcpSecretVersioned, gcMcpSecretVersionsLocked, newMcpSecretVersionId } from "./codepuppy-mcp-secrets"
-import { credentialStores, readCredentialTable } from "./codepuppy-secret-files"
+import { credentialLayout, readCredentialTable } from "./codepuppy-secret-files"
 import { readInstalledPluginSettings, validInstalledPluginSettings } from "../shared/installed-plugin-settings"
 import { createMigrationFs } from "./naming-migration-fs"
 import { openJournal } from "./naming-migration-journal"
@@ -98,7 +100,7 @@ test("manifest resumes staging publication with conflicts preserved and target p
   expect(readFileSync(join(migrationDirectory(input.userData), "user-data/staging/codepuppy-auth.json"), "utf8")).toBe("opaque encrypted sentinel")
 })
 
-test("embedded, lexical, canonical and historical credential references remap to lexical target and survive real GC", () => {
+test("embedded, lexical, canonical and historical credential references remap to lexical target while retired credentials stay out of the new table", () => {
   const input = fixture()
   const alias = `${input.legacyUserData}-alias`
   symlinkSync(input.legacyUserData, alias)
@@ -109,6 +111,9 @@ test("embedded, lexical, canonical and historical credential references remap to
   const version = newMcpSecretVersionId()
   const secret = writeMcpSecretVersioned(input.legacyUserData, "github", version, "TOKEN", "test-only-secret")
   expect(secret.ok).toBe(true)
+  // Preserve the historical directory spelling used by the S14 source image.
+  renameSync(join(input.legacyUserData, "credentials/mcp"), join(input.legacyUserData, "codepuppy-mcp-secrets"))
+  rmdirSync(join(input.legacyUserData, "credentials"))
   const rewrite = credentialRefRemap(alias, target)
   const legacyRef = `{file:${join(alias, "alpha-mcp-secrets", "github", version, "TOKEN")}}`
   const newFile = join(resolve(target), "codepuppy-mcp-secrets", "github", version, "TOKEN")
@@ -126,11 +131,8 @@ test("embedded, lexical, canonical and historical credential references remap to
   finishUserDataMigration({ ...input, legacyUserData: alias, migration })
   const actual = join(input.userData, "codepuppy-mcp-secrets", "github", version, "TOKEN")
   expect(readFileSync(join(input.globalRoot, "codepuppy.jsonc"), "utf8")).toContain(`Bearer {file:${actual}}`)
-  const table = readCredentialTable(credentialStores({ userDataPath: input.userData }))
-  expect(JSON.stringify(table)).toContain("test-only-secret")
-  utimesSync(actual, 0, 0)
-  utimesSync(dirname(actual), 0, 0)
-  expect(gcMcpSecretVersionsLocked(input.userData, "github", [actual]).removed).toEqual([])
+  const table = readCredentialTable(credentialLayout({ userDataPath: input.userData }).tables)
+  expect(Object.keys(table)).not.toContain(actual) // copied legacy package secrets are retired, never imported into the new table
   expect(existsSync(actual)).toBe(true)
 })
 
@@ -168,4 +170,67 @@ test("package settings references and dataHome remain accepted by the strict ins
     expect(result).toEqual({ ...settings, dataHome: input.dataHome, secretRefs: { private: `{file:${join(input.userData, "codepuppy-secrets", "TOKEN")}}` } })
     expect(validInstalledPluginSettings(JSON.parse(readFileSync(file, "utf8")))).toBe(true)
   }
+})
+
+// Fast layer: real files in the existing migration fixture. Auth envelope is the production persist shape.
+test("layout cleanup after S14 preserves only R1=1A items and never changes source roots or migration records", () => {
+  const input = fixture()
+  const encrypted = JSON.stringify({ v: 1, enc: Buffer.from("encrypted fixture bytes").toString("base64") })
+  put(join(input.legacyUserData, USER_DATA_LAYOUT.auth), encrypted)
+  put(join(input.legacyUserData, USER_DATA_LAYOUT.byokKeys), encrypted)
+  put(join(input.legacyUserData, USER_DATA_LAYOUT.envFile), "DEEPSEEK_API_KEY=fixture-only")
+  put(join(input.legacyUserData, USER_DATA_LAYOUT.dbBackups, "snapshot.db"), "opaque backup fixture")
+  put(join(input.legacyUserData, "default.dat"), "old settings")
+  const migration = prepareUserDataMigration(input)
+  finishUserDataMigration({ ...input, migration })
+  const marker = migrationMarker(input.userData, "user-data")
+  const before = readFileSync(marker, "utf8")
+  const paths = layoutPaths(input.userData)
+  cleanupLegacyLayout({ userDataPath: input.userData, appDataPath: dirname(input.userData), environment: "dev", log: () => {} })
+  expect(readFileSync(paths.auth, "utf8")).toBe(encrypted)
+  expect(readFileSync(paths.byokKeys, "utf8")).toBe(encrypted)
+  expect(readFileSync(paths.envFile, "utf8")).toBe("DEEPSEEK_API_KEY=fixture-only")
+  expect(readFileSync(join(paths.backups, "snapshot.db"), "utf8")).toBe("opaque backup fixture")
+  expect(readFileSync(marker, "utf8")).toBe(before)
+  expect(readFileSync(join(input.legacyUserData, USER_DATA_LAYOUT.auth), "utf8")).toBe(encrypted)
+  expect(existsSync(join(input.userData, "default.dat"))).toBe(false)
+  expect(existsSync(join(input.userData, USER_DATA_LAYOUT.auth))).toBe(false)
+  expect(existsSync(paths.layoutCleanup)).toBe(true)
+  put(join(input.userData, "default.dat"), "later marker guard")
+  cleanupLegacyLayout({ userDataPath: input.userData, appDataPath: dirname(input.userData), environment: "dev", log: () => {} })
+  expect(readFileSync(join(input.userData, "default.dat"), "utf8")).toBe("later marker guard")
+})
+
+test("layout cleanup deletes plain login forms and a preexisting package database suppresses cleanup", () => {
+  const input = fixture()
+  put(join(input.userData, USER_DATA_LAYOUT.auth), JSON.stringify({ v: 1, plain: "retired-refresh" }))
+  cleanupLegacyLayout({ userDataPath: input.userData, appDataPath: dirname(input.userData), environment: "dev", log: () => {} })
+  expect(existsSync(layoutPaths(input.userData).auth)).toBe(false)
+  expect(existsSync(join(input.userData, USER_DATA_LAYOUT.auth))).toBe(false)
+  rmSync(layoutPaths(input.userData).layoutCleanup)
+  put(layoutPaths(input.userData).packagesDb, "opaque existing database")
+  put(join(input.userData, "default.dat"), "db guard")
+  cleanupLegacyLayout({ userDataPath: input.userData, appDataPath: dirname(input.userData), environment: "dev", log: () => {} })
+  expect(readFileSync(join(input.userData, "default.dat"), "utf8")).toBe("db guard")
+})
+
+test.each(["fence-workspaces/prod.json", "custom-providers/prod.json", "project-trust/prod.json", "egress-grants/sites.prod.json", "unknown-entry"])("layout cleanup retains a sibling channel and shared CAS while %s remains", (entry) => {
+  const input = fixture()
+  const appData = dirname(input.userData)
+  const base = join(appData, "codepuppy-state")
+  for (const env of ["dev", "beta", "prod"]) mkdirSync(join(base, "env", env), { recursive: true })
+  put(join(base, "cas", "blob"), "shared cache")
+  put(join(base, entry), "preserved other channel")
+  put(join(base, "env", "dev", "codepuppy.jsonc"), "current channel")
+  put(join(base, "egress-grants", "passes.dev.jsonl"), "current channel passes")
+  mkdirSync(input.userData, { recursive: true })
+  cleanupLegacyLayout({ userDataPath: input.userData, appDataPath: appData, environment: "dev", log: () => {} })
+  expect(readFileSync(join(base, entry), "utf8")).toBe("preserved other channel")
+  expect(existsSync(join(base, "env"))).toBe(false)
+  expect(existsSync(join(base, "egress-grants", "passes.dev.jsonl"))).toBe(false)
+  expect(readFileSync(join(base, "cas", "blob"), "utf8")).toBe("shared cache")
+  if (entry === "unknown-entry") return
+  rmSync(layoutPaths(input.userData).layoutCleanup)
+  cleanupLegacyLayout({ userDataPath: input.userData, appDataPath: appData, environment: "prod", log: () => {} })
+  expect(existsSync(base)).toBe(false)
 })

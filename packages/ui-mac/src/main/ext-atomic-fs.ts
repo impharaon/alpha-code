@@ -92,7 +92,7 @@ export function fsyncDirRequiredSync(dir: string): void {
  *  (rename 保留权限位 —— 供 0o600 级私有状态文件复用本原语而不降权)。 */
 export function writeFileAtomicSync(file: string, data: string | Buffer, opts?: { mode?: fs.Mode }): void {
   const dir = path.dirname(file)
-  fs.mkdirSync(dir, { recursive: true })
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const tmp = path.join(dir, `.${path.basename(file)}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`)
   fs.writeFileSync(tmp, data, { mode: opts?.mode })
   fsyncFileSync(tmp)
@@ -102,7 +102,7 @@ export function writeFileAtomicSync(file: string, data: string | Buffer, opts?: 
 
 /** 原子改名(同卷保证由调用方负责:staging 与 store 同根即同卷)+ fsync 目的父目录。 */
 export function renameAtomicSync(from: string, to: string): void {
-  fs.mkdirSync(path.dirname(to), { recursive: true })
+  fs.mkdirSync(path.dirname(to), { recursive: true, mode: 0o700 })
   fs.renameSync(from, to)
   fsyncDirSync(path.dirname(to))
 }

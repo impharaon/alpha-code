@@ -1,5 +1,6 @@
+import { layoutPaths } from "./user-data-layout"
 import { resolveEngineStoragePaths } from "./engine-paths"
-// SPEC-stored-credentials-fence §4.3 / §4.5(实现期修订 2,片 ③ 审查 Minor 1 / 3):main 的存放点清单 mainCredentialStores 与读表
+// SPEC-stored-credentials-fence §4.3 / §4.5(实现期修订 2,片 ③ 审查 Minor 1 / 3):main 的存放点清单 mainCredentialLayout 与读表
 // buildCredentialTable —— 测的就是这两个生产函数,不是另拼的一份清单。官方连接器运行期目录的路径恒按纯计算列入:工作区真源里有一个项目的文件夹包含系统临时
 // 目录(这时物化路径上的可用性检查 officialRuntimeParent 抛,令牌写不出去)也照样在 C1 与表的清单里,计划照常渲染、不抛;之后那份项目关掉、
 // 连接器写出明文,规则早已在 profile 里。只有算不出路径(没有环境根)时不列 —— 那时物化路径同样走不通。
@@ -9,7 +10,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { __resetCodePuppyEnvironmentForTests, initCodePuppyEnvironment, tryGetCodePuppyEnvironment } from "./codepuppy-environment"
-import { buildCredentialTable, mainCredentialStores } from "./codepuppy-credential-table"
+import { buildCredentialTable, mainCredentialLayout } from "./codepuppy-credential-table"
 import { codepuppyGlobalRoot } from "./engine-config-truth"
 import { officialRuntimeParent } from "./official-connector-recipes"
 import { planProcessFence } from "./process-fence-plan"
@@ -35,21 +36,21 @@ test.skipIf(process.platform !== "darwin")("官方连接器运行期目录:没�
   __resetCodePuppyEnvironmentForTests()
   delete process.env.CODEPUPPY_GLOBAL_DIR
   expect(tryGetCodePuppyEnvironment()).toBeUndefined()
-  expect(mainCredentialStores(userData).some((store) => store.table === "connector-by-run")).toBe(false)
+  expect(mainCredentialLayout(userData).tables.some((store) => store.table === "connector-by-run")).toBe(false)
 
-  const environment = initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: tmp, baseRoot: join(tmp, "codepuppy-state"), homeDir: home })
+  const environment = initCodePuppyEnvironment({ userDataPath: tmp + "/userData", isPackaged: false, channel: "dev", appDataDir: tmp, baseRoot: join(tmp, "codepuppy-state"), homeDir: home })
   const root = codepuppyGlobalRoot()
   // the user has a project open whose folder contains the system temp directory (official-connector-recipes.ts: a workspace that
   // contains realpath(tmpdir)): the availability check on the materialising path throws now
   const project = dirname(realpathSync.native(tmpdir()))
-  const truth = join(environment.casBaseRoot, "fence-workspaces", `${environment.environment}.json`)
+  const truth = layoutPaths(environment.userDataPath).workspaces
   mkdirSync(dirname(truth), { recursive: true })
   writeFileSync(truth, JSON.stringify({ v: 1, workspaces: [project] }))
   expect(() => officialRuntimeParent(root)).toThrow(/official-connector-needs-reentry/)
 
   const runtime = runtimeDirectoryOf(root)
-  const stores = mainCredentialStores(userData)
-  expect(stores.filter((store) => store.table === "connector-by-run")).toEqual([{ path: runtime, kind: "dir", table: "connector-by-run" }])
+  const stores = mainCredentialLayout(userData)
+  expect(stores.tables.filter((store) => store.table === "connector-by-run")).toEqual([{ path: runtime, table: "connector-by-run" }])
 
   // the table reads that directory too (a token materialised there earlier, or after the project is closed, is in the next table)
   const token = join(runtime, `${process.pid}-00000000-0000-0000-0000-000000000000`, "github-official", "v1", "GITHUB_PERSONAL_ACCESS_TOKEN")
@@ -67,7 +68,7 @@ test.skipIf(process.platform !== "darwin")("官方连接器运行期目录:没�
         egressProxyPort: 59999,
         carriedWorkspaces: [],
         engineConfigDirectory: join(home, ".config", "opencode"),
-        homebrewFence: [], credentialStores: stores,
+        homebrewFence: [], credentialStores: stores.fence,
       },
       {
         homeDir: () => home,

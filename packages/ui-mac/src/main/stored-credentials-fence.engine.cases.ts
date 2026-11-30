@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import "../../test-component/engine-sandbox.preload"
 import { resolveEngineStoragePaths } from "./engine-paths"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
@@ -22,7 +23,7 @@ import { installEngineExecutionFence } from "../../test-component/engine-executi
 import { trialCompileProfile } from "./process-fence-compile"
 import { planProcessFence } from "./process-fence-plan"
 import { processFenceWriteRules, resolveEngineRoots } from "./process-fence-profile"
-import { credentialStores, customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
+import { credentialLayout, customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
 import { writeMcpSecretVersioned } from "./codepuppy-mcp-secrets"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
 import { engineModelsPath, explicitConfigPath, writeEngineConfigForFork } from "./engine-explicit-config"
@@ -136,9 +137,7 @@ async function machine() {
   const platformKey = secretFilePath(userData, "CODEPUPPY_API_KEY")
   // the runtime BYOK flow: a custom provider whose key is not stored yet (its key arrives at run time through main); its own address
   // (the platform header hook treats a provider whose baseURL equals the platform's as the platform)
-  writeCustomProviderTruth(path.join(stateRoot, "custom-providers", "dev.json"), [{ id: "scfbyok", name: "scfbyok", compat: "openai", baseURL: `${baseURL.replace(/\/v1$/, "")}/byok/v1`, models: ["m"] }], {
-    mkdirSync: fs.mkdirSync, writeFileSync: fs.writeFileSync, renameSync: fs.renameSync, rmSync: fs.rmSync,
-  })
+  writeCustomProviderTruth(path.join(stateRoot, "custom-providers", "dev.json"), [{ id: "scfbyok", name: "scfbyok", compat: "openai", baseURL: `${baseURL.replace(/\/v1$/, "")}/byok/v1`, models: ["m"] }], writeLayerFile)
   for (const [server, desiredState] of [["alpha", "enabled"], ["beta", "disabled"]] as const) {
     const written = upsertRecordV2(globalRoot, { id: `user:${server}`, name: server, kind: "mcp", environment: "dev", scope: { kind: "global" }, desiredState, origin: "created", configKey: `mcp.${server}`, installedAt: "2026-11-20T00:00:00.000Z" })
     if (!written.ok) throw Error(written.reason)
@@ -160,7 +159,7 @@ async function machine() {
     const jsonc = path.join(globalRoot, "codepuppy.jsonc")
     const user = JSON.parse(fs.readFileSync(jsonc, "utf8"))
     fs.writeFileSync(jsonc, JSON.stringify({ ...user, agents: { build: { system: `EXPLICIT-SYSTEM[{file:${platformKey}}]` } } }))
-    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
+    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument)
   }
   // aliases computed outside the fence (inside it, stat on a store is refused)
   const keyMeta = fs.statSync(path.join(userData, "codepuppy-auth.json"))
@@ -186,7 +185,7 @@ async function machine() {
       egressProxyPort: gateway.port!,
       carriedWorkspaces: [],
       engineConfigDirectory: codepuppyBootstrap().paths.engineConfigDirectory,
-      homebrewFence: [], credentialStores: credentialStores({ userDataPath: userData, officialRuntimeParent: runtimeParent }),
+      homebrewFence: [], credentialStores: credentialLayout({ userDataPath: userData, officialRuntimeParent: runtimeParent }).fence,
     },
     {
       homeDir: () => home,

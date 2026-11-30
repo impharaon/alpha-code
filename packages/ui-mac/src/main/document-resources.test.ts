@@ -110,7 +110,7 @@ test("the document bootstrap projection carries the host's resolved paths and on
   expect([projection.python, projection.templates]).toEqual([host.python, host.templates])
   expect(projection.assets).toBe(join(input.resourcesRoot, "document-assets"))
   expect(projection.verify).toBe(documentRuntimeResources(input.resourcesRoot).verify)
-  expect(projection.documentRuntimeRoot).toBe(join(userData, "document-runtime"))
+  expect(projection.documentRuntimeRoot).toBe(join(userData, "runtimes", "document-runtime"))
   expect(projection.libreoffice.map((file) => file.id).sort()).toEqual(manifest.files.filter((file) => file.family === "libreoffice").map((file) => file.id).sort())
   expect(projection.libreoffice.length).toBeGreaterThan(0)
   expect(() => documentBootstrap({ ...input, userData, manifest, platform: "linux" })).toThrow("no document resources")

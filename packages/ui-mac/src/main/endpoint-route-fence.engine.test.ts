@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { expect, test } from "bun:test"
 import fs from "node:fs"
 import { join } from "node:path"
@@ -13,7 +14,7 @@ test.skipIf(process.platform !== "darwin")("generated profile protects the route
       cwd: join(import.meta.dir, "../.."), env: { ...process.env, CODEPUPPY_TEST_ROUTE_FENCE_APP_DATA: appDataDir }, stdout: "pipe", stderr: "pipe",
       ipc(message, subprocess) {
         const input = message as { type?: string; file?: string }
-        if (input.type !== "route-direct" || input.file !== join(appDataDir, "codepuppy-state/endpoint-route/dev")) return
+        if (input.type !== "route-direct" || input.file !== layoutPaths(join(appDataDir, "user-data")).endpointRoute) return
         // This host is the unfenced main-process side. The engine child never acquires this write.
         fs.writeFileSync(`${input.file}.parent`, "direct", { mode: 0o600 })
         fs.renameSync(`${input.file}.parent`, input.file)

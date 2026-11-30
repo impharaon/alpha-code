@@ -160,7 +160,7 @@ const { publishPluginDataHome, publishPluginEnvironment } = await import("../src
 const { codepuppyGlobalRoot } = await import("../src/main/codepuppy-installs")
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({
+initCodePuppyEnvironment({ userDataPath: root + "/userData",
   isPackaged: false,
   channel: "dev",
   appDataDir: root,
@@ -467,7 +467,7 @@ test("A3 canary stays in main secret files while the production tool/bridge/main
  const walk=(dir:string):void=>{for(const item of readdirSync(dir,{withFileTypes:true})){const path=join(dir,item.name);if(item.isDirectory())walk(path);else if(readFileSync(path).includes(value))hits.push(path)}}
  walk(root)
  expect(hits.length).toBeGreaterThan(0)
- expect(hits.every(path=>/secret/i.test(path)),JSON.stringify(hits)).toBe(true)
+ expect(hits.every(path=>path.startsWith(join(root, "user-data", "credentials") + "/")),JSON.stringify(hits)).toBe(true)
 })
 
 

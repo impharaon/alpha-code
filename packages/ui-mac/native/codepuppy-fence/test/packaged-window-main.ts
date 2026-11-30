@@ -1,3 +1,4 @@
+import { writeLayerFile } from "../../../src/main/layer-file"
 // V4/V5/V6: production renderer/preload, main registry/IPC/listener and signed utilityProcess.
 // Account/background-service boundaries use inert fixtures; no real account is loaded.
 import { app, BrowserWindow, ipcMain, utilityProcess } from "electron"
@@ -48,7 +49,7 @@ import { unattendedRuns } from "../../../src/main/codepuppy-unattended"
 import { parseUnattendedAck } from "../../../src/main/codepuppy-sidecar-messages"
 import type { FenceAddon } from "../../../src/main/process-fence-apply"
 import { dict } from "../../../src/renderer/i18n/zh"
-import { credentialStores } from "../../../src/main/codepuppy-secret-files"
+import { credentialLayout } from "../../../src/main/codepuppy-secret-files"
 const root = process.env.CODEPUPPY_WINDOW_RUN!
 const report: Record<string, unknown> = { mainPid: process.pid, arms: [], events: [], console: [] }
 const events = report.events as Array<Record<string, unknown>>
@@ -75,6 +76,7 @@ process.env.OPENCODE_DB = join(engineData, "engine.db")
 process.env.CODEPUPPY_MODELS_DISABLE = "1"
 process.env.OPENCODE_ENABLE_FILEWATCH = "0"
 const env = initCodePuppyEnvironment({
+  userDataPath: userData,
   isPackaged: true,
   channel: "dev",
   appDataDir: join(root, "app-data"),
@@ -82,7 +84,7 @@ const env = initCodePuppyEnvironment({
   homeDir: home,
 })
 const truthPath = join(userData, "workspace-truth.json")
-writeWorkspaceTruth(truthPath, [A], { mkdirSync, writeFileSync, renameSync, rmSync })
+writeWorkspaceTruth(truthPath, [A], { writeLayerFile })
 const eligibility = {
   homeDir: home,
   appStateRoot: env.casBaseRoot,
@@ -99,7 +101,7 @@ const eligibility = {
 const tracker = bootFenceWorkspaceTruth({
   truthPath,
   store: { tabs: [], recent: undefined, info: undefined },
-  fs: { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync },
+  fs: { readFileSync, writeLayerFile },
   eligibility,
   log: (line) => record("truth", { line }),
   onWritableChanged: (change) => {
@@ -391,7 +393,7 @@ async function run() {
         roots,
         egressProxyPort: modelPort,
         configFence: fenceSet.configFence,
-        homebrewFence: [], credentialStores: planCredentialStores(credentialStores({ userDataPath: engineData }), { realpath: (p) => realpathSync.native(p) }),
+        homebrewFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: engineData }).fence, { realpath: (p) => realpathSync.native(p) }),
       }),
       }
     },

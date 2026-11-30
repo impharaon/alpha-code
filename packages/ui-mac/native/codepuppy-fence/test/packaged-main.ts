@@ -5,7 +5,7 @@ import { app, utilityProcess } from "electron"
 import { mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync, existsSync } from "node:fs"
 import { join } from "node:path"
 import { buildCodePuppyBootstrap } from "../../../src/main/codepuppy-bootstrap-build"
-import { credentialStores, readCredentialTable } from "../../../src/main/codepuppy-secret-files"
+import { credentialLayout, readCredentialTable } from "../../../src/main/codepuppy-secret-files"
 import { engineAuthorization } from "../../../src/main/engine-authorization"
 import { loadFenceAddon } from "../../../src/main/process-fence-apply"
 import { renderProcessFenceProfile, resolveEngineRoots, WORKSPACE_WRITE_EXTENSION_CLASS } from "../../../src/main/process-fence-profile"
@@ -62,7 +62,7 @@ async function boot(name: string, variant = "production") {
     {standaloneConfigDirectory: join(roots.configHome, "opencode"),  userDataPath: userData, appStateRoot: join(root, "codepuppy-state"), codepuppyGlobalRoot: globalRoot, engineConfigDirectory: join(roots.configHome, "opencode"), roots },
     { realpath: (path) => realpathSync.native(path), mkdirp: (path) => void mkdirSync(path, { recursive: true }) },
   ).configFence
-  let profile = renderProcessFenceProfile({ workspaces: [A], codepuppyGlobalRoot: globalRoot, userDataPath: userData, stateHome: env.XDG_STATE_HOME, roots, egressProxyPort: 59999, configFence, homebrewFence: [], credentialStores: planCredentialStores(credentialStores({ userDataPath: userData }), { realpath: (path) => realpathSync.native(path) }) })
+  let profile = renderProcessFenceProfile({ workspaces: [A], codepuppyGlobalRoot: globalRoot, userDataPath: userData, stateHome: env.XDG_STATE_HOME, roots, egressProxyPort: 59999, configFence, homebrewFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: userData }).fence, { realpath: (path) => realpathSync.native(path) }) })
   if (variant === "file-only") profile = profile.replace(/\(deny file-issue-extension[\s\S]*?\(extension-class "[^"]+"\)\)/, `(deny file-issue-extension (extension-class "${WORKSPACE_WRITE_EXTENSION_CLASS}"))`)
   if (variant === "no-deny") profile = profile.replace(/\(deny file-issue-extension[\s\S]*?\(extension-class "[^"]+"\)\)/, "")
   // Keep the test helper outside asar: it is an independently executed Mach-O signed with the package.
@@ -91,7 +91,7 @@ async function boot(name: string, variant = "production") {
   child.postMessage({
     type: "start", hostname: "127.0.0.1", port, password, fence: { profile, addonPath },
     // SPEC-stored-credentials-fence T1:start 必带 main 交来的凭据整表(生产读法)
-    credentials: readCredentialTable(credentialStores({ userDataPath: userData })),
+    credentials: readCredentialTable(credentialLayout({ userDataPath: userData }).tables),
     bootstrap: buildCodePuppyBootstrap({standaloneConfigDirectory: join(userData, "engine-config"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { CODEPUPPY_JSONC_TRUTH_DISABLE: "1", CODEPUPPY_MODELS_DISABLE: "1", OPENCODE_ENABLE_FILEWATCH: "0" }, home: userData, userDataPath: userData }), database: join(userData, "engine.db"), config: join(userData, "engine-config") },
       userDataPath: userData, globalRoot, userConfig: join(globalRoot, "codepuppy.jsonc"), initialDirectory: A,
       databasePath: join(userData, "engine.db"), engineConfigDirectory: join(userData, "engine-config"),

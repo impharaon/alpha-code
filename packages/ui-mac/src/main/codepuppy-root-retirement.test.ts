@@ -40,7 +40,7 @@ describe("retired global-root operational ratchet", () => {
     process.env.CODEPUPPY_JSONC_TRUTH_DISABLE = "1"
     try {
       expect(() =>
-        initCodePuppyEnvironment({
+        initCodePuppyEnvironment({ userDataPath: join(alias, ".alpha"),
           isPackaged: true,
           channel: "prod",
           appDataDir: appData,

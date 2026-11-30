@@ -264,7 +264,7 @@ export async function retireTransactionJournal(ref: JournalRootRef, req: RetireJ
   try {
     // journal-retired/ 目录项本身持久化(review r1 Blocker B2:新建后须 fsync 其父 ext-tx/,
     // 否则掉电后 receipt 目录项可能随目录消失,形成「已移动而无 prepared 审计」窗口)。
-    mkdirSync(layout.retiredDir, { recursive: true })
+    mkdirSync(layout.retiredDir, { recursive: true, mode: 0o700 })
     fsyncDirSync(dirname(layout.retiredDir))
     reconcilePreparedReceipts(ref, layout.retiredDir, layout.journalDir, now, log)
     refresh() // review r3 Major:reconcile 后续租(reconcile 可能遍历多张残留 receipt)

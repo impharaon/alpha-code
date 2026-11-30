@@ -194,7 +194,7 @@ last_reviewed: 2026-11-30
 | `codepuppy-engine-config/`、`codepuppy-behavior.md`、`codepuppy-identity.md` | `state/engine/`;旧位置删。identity / behavior 今天由 sidecar 写(P-23),而 `state/` 在 CF 里拒写:二者改由**主进程**在拉起 sidecar 之前写好(与 S14 的 I-45 同一方向),搬路径与改写方是同一个改动,不得分开落地 |
 | `pinned-files/`、`connector-launchers/`、`connector-runtime/`(其下 `first-party-cache/` 随之,`connector-launchers.ts:186`)、`document-runtime/` | `runtimes/<同名>`;旧位置删 |
 | `codepuppy-db-backups/` | `state/backups/`;1A 改名 / 1B 删 |
-| `codepuppy-surfaces.json` | `settings.json` `.surfaces`;旧文件删 |
+| `codepuppy-surfaces.json` | `state/app.json` `.surfaceFailures`(REQ-089 后仅脱敏故障诊断);旧文件删 |
 | `codepuppy-auth.json` | `credentials/auth.json`;1A:仅当内容为 `{ v: 1, enc }` 时改名,`plain` 形态删;1B 删 |
 | `codepuppy-byok-keys.json` | `credentials/byok-keys.json`;1A 改名(格式不变)/ 1B 删 |
 | `codepuppy.env` | `credentials/codepuppy.env`;1A 改名 / 1B 删 |
@@ -435,10 +435,9 @@ export type UserSettingsV1 = {
   desktop: { defaultServerUrl?: string; wslServers?: unknown[]; pinchZoomEnabled?: boolean }
   updater: Record<string, unknown>                         // 原 opencode.updater 的键值,读写方不变
   endpoints: Partial<CodePuppyEndpoints>                   // codepuppy-endpoints.ts 的五键类型(P-20),原端点钉选;解析顺序仍为 env > 本字段 > 登录发现 > 内置
-  surfaces: Record<string, "alpha" | "legacy" | "auto-fallback">
 }
 // state/app.json
-export type AppStateV1 = { v: 1; cloudScheduleLastPull?: string; newLayoutSeeded?: boolean; customAgentsSeeded?: boolean; cloudPendingRuns: unknown[] }
+export type AppStateV1 = { v: 1; cloudScheduleLastPull?: string; newLayoutSeeded?: boolean; customAgentsSeeded?: boolean; cloudPendingRuns: unknown[]; surfaceFailures?: Partial<Record<SurfaceId, SurfaceFailure>> }
 // state/custom-providers.json —— 读写拆分照今天三文件,全归 lane L:custom-provider-truth.ts 只读与校验、零写盘(custom-provider-truth-write.test.ts
 //   判它不进 sidecar 写盘闭包);custom-provider-truth-write.ts 是唯一写方,改调 writeLayerFile;custom-provider-records.ts 的路径改由 layoutPaths 给出。
 //   provider-lifecycle.ts、network-egress-derived.ts 经读端读,API 不变
@@ -821,3 +820,8 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 | 同上 | 同上 | **R2-m5** 同一 `SecretNeed` 两份时 `secretRefs` 指哪份未定 —— 采纳 | 有非 MCP 消费方 ⇒ 指 `credentials/packages/…`;只被 MCP 引用 ⇒ 指第一个 MCP 条目那份(§4.7) | — |
 | 同上 | 同上 | 跨设计对齐(S14 I-45)identity / behavior 由 sidecar 写,迁入 CF 拒写的 `state/engine/` 后写不了 —— 采纳 | 改由主进程在拉起 sidecar 前写入,与搬路径同一改动,归 lane D(§4.1、§8,P-23) | S14 设计不在本仓,对齐依据为派发书转述的 I-45 |
 | 同上 | 同上 | 新发现(本轮作者自查):`passes.jsonl` 是追加写,不能走整份替换的 `writeLayerFile`;两份真源测试的「不在可写集固定行之下」判据迁入 `state/` 后不再成立 | §4.6 列为只收权限的例外(`appendFileSync` 带 `0o600`);判据改为 CF 的 `state/` 行覆盖,由 V3 判 | — |
+
+### S11-L Step 2 编排裁定（2026-11-30）
+
+- REQ-089 已退役 surface 模式；`SurfaceFailure` 是运行状态，归 `AppStateV1.surfaceFailures`，更新保留兄弟字段，损坏按空并记一行，写失败照旧 fail-closed。
+- `endpoint-routing.ts`、注册表加载器及 `endpointRouteSelection()` 独占归 S13-C；S11-L 保留端点 API，仅迁移钉选、发现缓存与引擎路线文件。

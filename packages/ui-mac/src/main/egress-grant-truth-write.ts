@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 // `#1412` —— 用户批准的出网目的地真源的**写端**。只有 main 进程会 import 本文件;它**不得**进 sidecar 的
 // import 闭包(判据:egress-grant-truth.test.ts 对着 process-fence-write-sites.ts 的 sidecarSourceFiles 实测),
 // 理由在 egress-grant-truth.ts 文件头 —— 围栏内的代码能写它,就等于能给自己批准出网。
@@ -9,31 +10,12 @@
 import { dirname } from "node:path"
 import { EGRESS_GRANT_TRUTH_VERSION, canonicalEgressGrantRecord, invalidEgressGrantList, type EgressGrantRecord } from "./egress-grant-truth"
 
-export type EgressGrantTruthWriteFs = {
-  mkdirSync: (path: string, options: { recursive: true }) => unknown
-  writeFileSync: (path: string, data: string) => void
-  renameSync: (from: string, to: string) => void
-  rmSync: (path: string, options: { force: true }) => void
-}
-
-let tmpSeq = 0
+export type EgressGrantTruthWriteFs = typeof writeLayerFile
 
 /** 原子写(见文件头)。父目录 `egress-grants/` 不在 codepuppy-environment.ts 的拓扑预检里,不在就建。 */
-export function writeEgressGrantTruth(path: string, sites: readonly EgressGrantRecord[], fs: EgressGrantTruthWriteFs): void {
+export function writeEgressGrantTruth(path: string, sites: readonly EgressGrantRecord[], write: EgressGrantTruthWriteFs = writeLayerFile): void {
   const bad = invalidEgressGrantList(sites)
   if (bad) throw new Error(`egress grants: refusing to write ${path} — ${bad}`)
   const text = JSON.stringify({ v: EGRESS_GRANT_TRUTH_VERSION, sites: sites.map(canonicalEgressGrantRecord) }) + "\n"
-  fs.mkdirSync(dirname(path), { recursive: true })
-  const tmp = `${path}.${process.pid}.${++tmpSeq}.tmp`
-  try {
-    fs.writeFileSync(tmp, text)
-    fs.renameSync(tmp, path)
-  } catch (error) {
-    try {
-      fs.rmSync(tmp, { force: true })
-    } catch {
-      // 临时文件留着无害(读端只认 sites.<env>.json);真正要报的是下面那个错
-    }
-    throw error
-  }
+  write(path, text)
 }

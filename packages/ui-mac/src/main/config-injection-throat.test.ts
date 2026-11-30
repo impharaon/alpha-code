@@ -1,5 +1,6 @@
+import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
-import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 // REQ-157 `#1305` —— ui-mac 交给引擎的**整份** config 的一道咽喉(父票 `#1284` AC1 的收口)。
 //
 // 前三张票在 ui-mac 侧留下的是两道**按键**的判据(`#1296` 只看 cfg.instructions,`#1299` 只看 cfg.agent.*):各自只看
@@ -305,7 +306,7 @@ function run(extPluginPath?: string): Run {
   // `#1698` G2:平台地址 / 默认模型 / 云 MCP / kill-switch 由 main 的构建器从它的环境(这里就是 process.env)写进启动文档,sidecar 在注入前发布
   publishMainBootstrap({ userData, factorySkillDirs })
   // SPEC-engine-config-fence BR-03:显式文件那一层由 main 在 fork 前按同一份文档写(与生产同序),sidecar 再注入
-  const { layer } = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument).watch
+  const { layer } = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument).watch
   handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1)
   const result = injectCodePuppyConfig(userData, extPluginPath, "stable", codepuppyBootstrap().paths.userConfig ?? null)
   expect(result.ok).toBe(true)
@@ -318,7 +319,7 @@ function run(extPluginPath?: string): Run {
     ...(layer.skills.length ? { skills: layer.skills } : {}),
     ...(Object.keys(layer.commands).length ? { commands: layer.commands } : {}),
   }
-  const importedDir = path.join(codepuppyRoot, "instructions")
+  const importedDir = layoutPaths(userData).instructions
   return {
     before,
     after,
@@ -504,7 +505,7 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
   // `#1667`:注入不再从继承的 OPENCODE_CONFIG_CONTENT 起步(每次 fork 从零起;引擎也不读那个变量),用户的字只剩 REQ-063 导入目录
   // 这一个来源;kill-switch 往每个 agent 与顶层钉的 deny 是生产新写的规则叶子,走动词那条路。
   test("用户的字不判:REQ-063 导入目录按来源放行;继承来的 OPENCODE_CONFIG_CONTENT 一个字都不进产物;kill-switch 钉的 deny 走动词;同一轮判官照样点名 rogue", () => {
-    const importedDir = path.join(codepuppyRoot, "instructions")
+    const importedDir = layoutPaths(userData).instructions
     fs.mkdirSync(importedDir, { recursive: true })
     const imported = path.join(importedDir, "CLAUDE.md")
     fs.writeFileSync(imported, "# user's imported global instructions\n")

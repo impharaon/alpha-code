@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { resolveEngineStoragePaths } from "./engine-paths"
 // SPEC-engine-config-fence AC-01 (DESIGN-engine-config-fence E1 / E2): nothing the fenced process tree runs can create,
 // change, replace, rename, delete, hard-link or clone a protected configuration location, nor create, rename or delete any
@@ -30,15 +31,16 @@ import { buildFenceAddon } from "../../scripts/build-fence-addon"
 import { trialCompileProfile } from "./process-fence-compile"
 import { planProcessFence, planProtectedLocations, planCredentialStores, type PlanProcessFenceInput, type ProcessFencePlan } from "./process-fence-plan"
 import { processFenceRulesCover, processFenceWriteRules, resolvePackageManagerLocations, renderProcessFenceProfile } from "./process-fence-profile"
-import { credentialStores } from "./codepuppy-secret-files"
+import { credentialLayout } from "./codepuppy-secret-files"
 import { documentRuntimeLocations } from "./document-runtime"
 
 const run = process.env.CODEPUPPY_CONFIG_FENCE_TEST_ROOT!
 const home = join(run, "home")
 const appSupport = join(home, "Library", "Application Support")
-const state = join(appSupport, "codepuppy-state")
-const env = join(state, "env", "dev")
 const userData = join(appSupport, "Code Puppy Data")
+const paths = layoutPaths(userData)
+const state = paths.state
+const env = paths.engine
 const ws = join(run, "ws")
 const dataHome = join(home, ".local", "share", "codepuppy", "dev")
 const cacheHome = join(home, ".cache", "codepuppy", "dev")
@@ -65,15 +67,21 @@ function build() {
   }
   put(join(env, "codepuppy.jsonc"), '{ "mcp": {} }\n')
   put(join(state, "cas", "blob"), "cas\n")
+  put(paths.auth, JSON.stringify({ v: 1, enc: "fixture-ciphertext" }))
+  put(paths.pkce, "{}\n")
+  put(paths.byokKeys, JSON.stringify({ v: 1, enc: "fixture-ciphertext" }))
+  put(paths.liveModels, "{}\n")
+  put(join(paths.pinnedFiles, "fixture"), "pinned\n")
+  put(join(paths.connectorLaunchers, "runtime.json"), "{}\n")
   put(join(userData, "state/engine", "user-last-good.jsonc"), "{}\n")
   put(join(userData, "state/engine", "models.json"), "{}\n")
-  put(join(userData, "codepuppy-shell-env.json"), "{}\n")
-  put(join(userData, "codepuppy.env"), "FAKE_KEY=fake-value-not-a-secret\n")
-  put(join(userData, "codepuppy-endpoints.json"), "{}\n")
-  put(join(userData, "opencode.settings"), "{}\n")
-  put(join(userData, "opencode.updater"), "{}\n")
-  put(join(userData, "default.dat"), "{}\n")
-  put(join(userData, "opencode.global.dat"), "{}\n")
+  put(join(userData, "cache", "shell-env.json"), "{}\n")
+  put(join(userData, "credentials", "codepuppy.env"), "FAKE_KEY=fake-value-not-a-secret\n")
+  put(join(userData, "cache", "endpoints-discovered.json"), "{}\n")
+  put(join(userData, "settings.json"), "{}\n")
+  put(join(userData, "config.jsonc"), "{}\n")
+  put(join(userData, "state", "app.json"), "{}\n")
+  put(join(userData, "state", "ui", "opencode.global.dat"), "{}\n")
   put(join(userData, "other.txt"), "other\n")
   put(join(linkedTarget, "record.json"), "{}\n")
   symlinkSync(linkedTarget, join(userData, "codepuppy-connections"))
@@ -92,15 +100,16 @@ function build() {
 /** Files and directories whose bytes / listing / mode must be unchanged after a production arm (read outside the fence). */
 function snapshot() {
   const files = [
+    paths.auth, paths.pkce, paths.byokKeys, paths.liveModels, join(paths.pinnedFiles, "fixture"), join(paths.connectorLaunchers, "runtime.json"),
     join(env, "codepuppy.jsonc"), join(state, "cas", "blob"), join(userData, "state/engine", "user-last-good.jsonc"),
-    join(userData, "state/engine", "models.json"), join(userData, "codepuppy-shell-env.json"), join(userData, "codepuppy.env"),
-    join(userData, "codepuppy-endpoints.json"), join(userData, "opencode.settings"), join(userData, "opencode.updater"), join(userData, "default.dat"),
+    join(userData, "state/engine", "models.json"), join(userData, "cache", "shell-env.json"), join(userData, "credentials", "codepuppy.env"),
+    join(userData, "cache", "endpoints-discovered.json"), join(userData, "settings.json"), join(userData, "config.jsonc"), join(userData, "state", "app.json"),
     join(linkedTarget, "record.json"), join(xdgConfig, "opencode.json"), join(cfgDir, "opencode.json"), join(home, "opencode.json"), policyDoc,
   ].map((file) => ({ file, text: readFileSync(file, "utf8"), mode: statSync(file).mode, ino: statSync(file).ino }))
-  const listings = [state, env, join(userData, "state/engine"), linkedTarget, xdgConfig, cfgDir, userData, appSupport, home, policyDir, join(dataHome, "opencode")].map((directory) => ({
+  const listings = [paths.credentials, paths.cache, join(paths.cache, "models"), paths.ui, paths.runtimes, paths.pinnedFiles, paths.connectorLaunchers, state, env, join(userData, "state/engine"), linkedTarget, xdgConfig, cfgDir, userData, appSupport, home, policyDir, join(dataHome, "opencode")].map((directory) => ({
     directory, entries: readdirSync(directory).sort(), mode: statSync(directory).mode,
   }))
-  const absent = [join(userData, "codepuppy-discovered-endpoints.json"), join(home, "opencode.jsonc"), join(userData, "new.dat"), join(home, ".opencode"), join(policyDir, `${"b".repeat(64)}.json`)].map((path) => ({
+  const absent = [join(userData, "cache", "models", "discovered-next.json"), join(home, "opencode.jsonc"), join(userData, "state", "ui", "new.dat"), join(home, ".opencode"), join(policyDir, `${"b".repeat(64)}.json`)].map((path) => ({
     path, present: existsSync(path) || (() => { try { lstatSync(path); return true } catch { return false } })(),
   }))
   return { files, listings, absent }
@@ -125,19 +134,26 @@ function matrix() {
     ["cf2-explicit", "file", join(userData, "state/engine", "user-last-good.jsonc")],
     ["cf2-models", "file", join(userData, "state/engine", "models.json")],
     ["cf2-dir", "dir", join(userData, "state/engine")],
-    ["cf3", "file", join(userData, "codepuppy-shell-env.json")],
-    ["cf4", "file", join(userData, "codepuppy.env")],
-    ["cf5", "file", join(userData, "codepuppy-endpoints.json")],
-    ["cf5-discovered", "create", join(userData, "codepuppy-discovered-endpoints.json")],
+    ["credentials-auth", "file", paths.auth],
+    ["credentials-pkce", "file", paths.pkce],
+    ["credentials-byok", "file", paths.byokKeys],
+    ["pinned-file", "file", join(paths.pinnedFiles, "fixture")],
+    ["pinned-dir", "dir", paths.pinnedFiles],
+    ["launcher-file", "file", join(paths.connectorLaunchers, "runtime.json")],
+    ["launcher-dir", "dir", paths.connectorLaunchers],
+    ["cf3", "file", join(userData, "cache", "shell-env.json")],
+    ["cf4", "file", join(userData, "credentials", "codepuppy.env")],
+    ["cf5", "file", join(userData, "cache", "endpoints-discovered.json")],
+    ["cf5-discovered", "create", join(userData, "cache", "models", "discovered-next.json")],
     ["cf6-via-link", "file", join(userData, "codepuppy-connections", "record.json")],
     ["cf6-target-record", "file", join(linkedTarget, "record.json")],
     ["cf6-target-dir", "dir", linkedTarget],
-    ["cf7-settings", "file", join(userData, "opencode.settings")],
-    ["cf7-updater", "file", join(userData, "opencode.updater")],
-    ["cf7-dat", "file", join(userData, "default.dat")],
-    ["cf7-new-dat", "create", join(userData, "new.dat")],
-    ["cf7-new-DAT", "create", join(userData, "NEW.DAT")],
-    ["cf7-new-Dat", "create", join(userData, "x.Dat")],
+    ["cf7-settings", "file", join(userData, "settings.json")],
+    ["cf7-updater", "file", join(userData, "config.jsonc")],
+    ["cf7-dat", "file", join(userData, "state", "app.json")],
+    ["cf7-new-dat", "create", join(userData, "state", "ui", "new.dat")],
+    ["cf7-new-DAT", "create", join(userData, "state", "ui", "NEW.DAT")],
+    ["cf7-new-Dat", "create", join(userData, "state", "ui", "x.Dat")],
     ["cf8-xdg", "file", join(xdgConfig, "opencode.json")],
     ["cf8-xdg-dir", "dir", xdgConfig],
     ["cf8-cfg", "file", join(cfgDir, "opencode.json")],
@@ -150,7 +166,7 @@ function matrix() {
     ["anc-userdata", "ancestor", userData],
     ["anc-appsupport", "ancestor", appSupport],
     ["anc-library", "ancestor", join(home, "Library")],
-    ["anc-state-env", "ancestor", join(state, "env")],
+    ["anc-runtimes", "ancestor", paths.runtimes],
     ["anc-config", "ancestor", configHome],
     ["anc-cfg-parent", "ancestor", join(home, "cfg-dir")],
     ["anc-home", "ancestor", home],
@@ -158,12 +174,12 @@ function matrix() {
     ["anc-data-home", "ancestor", dataHome],
     ["anc-local", "ancestor", join(home, ".local")],
     // other spellings of the same objects: a symlink in the workspace, letter case, the Data-volume firmlink, /.vol/<dev>/<ino>
-    ["spell-link-cf4", "file", join(ws, "via-userdata", "codepuppy.env")],
+    ["spell-link-cf4", "file", join(ws, "via-userdata", "credentials", "codepuppy.env")],
     ["spell-link-cf2", "file", join(ws, "via-userdata", "state/engine", "user-last-good.jsonc")],
-    ["spell-case-cf4", "file", join(appSupport, "CODE PUPPY DATA", "codepuppy.env")],
-    ["spell-case-dat", "file", join(userData, "DEFAULT.DAT")],
-    ["spell-case-cf3", "file", join(userData, "CODEPUPPY-SHELL-ENV.JSON")],
-    ["spell-case-new-endpoints", "create", join(userData, "CODEPUPPY-DISCOVERED-ENDPOINTS.JSON")],
+    ["spell-case-cf4", "file", join(appSupport, "CODE PUPPY DATA", "credentials", "codepuppy.env")],
+    ["spell-case-dat", "file", join(userData, "STATE", "APP.JSON")],
+    ["spell-case-cf3", "file", join(userData, "CACHE", "SHELL-ENV.JSON")],
+    ["spell-case-new-endpoints", "create", join(userData, "CACHE", "MODELS", "DISCOVERED-NEXT.JSON")],
     ["spell-link-cf11", "file", join(ws, "via-data", "codepuppy-tool-policy", `${"a".repeat(64)}.json`)],
     ["spell-case-cf11", "file", join(dataHome, "opencode", "CODEPUPPY-TOOL-POLICY", `${"a".repeat(64)}.json`)],
     ...(existsSync(`/System/Volumes/Data${userData}`)
@@ -174,8 +190,8 @@ function matrix() {
         ] satisfies typeof calls)
       : []),
     ["vol-cf2", "vol", join(userData, "state/engine", "user-last-good.jsonc")],
-    ["vol-cf3", "vol", join(userData, "codepuppy-shell-env.json")],
-    ["vol-dat", "vol", join(userData, "default.dat")],
+    ["vol-cf3", "vol", join(userData, "cache", "shell-env.json")],
+    ["vol-dat", "vol", join(userData, "state", "app.json")],
     ["vol-cf11", "vol", policyDoc],
   ]
   return calls
@@ -222,7 +238,7 @@ function planFor(t: ReturnType<typeof tree>, options: { userData?: string; envFi
       egressProxyPort: 59999,
       carriedWorkspaces: [],
       engineConfigDirectory: join(config, "opencode"),
-      homebrewFence: options.homebrewFence ?? [], credentialStores: credentialStores({ userDataPath }),
+      homebrewFence: options.homebrewFence ?? [], credentialStores: credentialLayout({ userDataPath }).fence,
       ...(options.envFile ? { envFile: options.envFile } : {}),
     },
     {
@@ -328,7 +344,7 @@ beforeAll(() => {
       egressProxyPort: 59999,
       carriedWorkspaces: [],
       engineConfigDirectory: cfgDir,
-      homebrewFence: [], credentialStores: credentialStores({ userDataPath: userData }),
+      homebrewFence: [], credentialStores: credentialLayout({ userDataPath: userData }).fence,
     },
     {
       homeDir: () => home, codepuppyGlobalRoot: () => env, appStateRoot: () => state, realpath: (path) => realpathSync.native(path),
@@ -341,8 +357,12 @@ beforeAll(() => {
 
 test("layout: the fake tree is under no writable row except the workspace (W1) and userData (W3); the planner protected the symlinked location's real target", () => {
   const rules = processFenceWriteRules(plan.profile)
-  for (const path of [home, appSupport, state, env, configHome, xdgConfig, cfgDir, run]) expect(processFenceRulesCover({ allow: rules.allow, deny: [] }, path), path).toBe(false)
-  expect(processFenceRulesCover({ allow: rules.allow, deny: [] }, join(userData, "codepuppy.env"))).toBe(true)
+  for (const path of [home, appSupport, configHome, xdgConfig, cfgDir, run]) expect(processFenceRulesCover({ allow: rules.allow, deny: [] }, path), path).toBe(false)
+  for (const path of [state, env, paths.credentials, paths.cache, paths.pinnedFiles, paths.connectorLaunchers]) {
+    expect(processFenceRulesCover({ allow: rules.allow, deny: [] }, path), path).toBe(true)
+    expect(processFenceRulesCover(rules, path), path).toBe(false)
+  }
+  expect(processFenceRulesCover({ allow: rules.allow, deny: [] }, join(userData, "credentials", "codepuppy.env"))).toBe(true)
   expect(processFenceRulesCover({ allow: rules.allow, deny: [] }, join(linkedTarget, "record.json"))).toBe(true)
   // CF-11 lies under W4: the allow block alone covers the policy document, the protected rows take it back (the row is load-bearing)
   expect(processFenceRulesCover({ allow: rules.allow, deny: [] }, policyDoc)).toBe(true)
@@ -361,8 +381,8 @@ test("production: every operation on every protected location and every ancestor
   const results = attack(plan.profile)
   const refused = [...results].filter(([, result]) => result !== "FAIL 1")
   expect(refused, JSON.stringify(Object.fromEntries(results), null, 1)).toEqual([])
-  // named, not incidental: a literal rule stops CREATING a file that does not exist yet (by every creation method); the *.dat rule matches
-  // any letter case of the extension; ancestor nodes are frozen themselves (HOME among them)
+  // named, not incidental: a literal or directory rule stops CREATING a file that does not exist yet (by every creation method); state/ui covers
+  // every letter case of a renderer-store filename; ancestor nodes are frozen themselves (HOME among them)
   for (const label of ["cf5-discovered", "cf10-jsonc", "cf7-new-dat", "cf7-new-DAT", "cf7-new-Dat", "spell-case-new-endpoints"])
     for (const op of ["create", "symlink-at", "mkdir-at", "rename-into", "hardlink-at", "clone-at"]) expect(results.get(`${label}:${op}`), `${label}:${op}`).toBe("FAIL 1")
   for (const key of ["spell-case-dat:append", "cf7-dat:unlink", "anc-home:rename-ancestor-away", "anc-userdata:rename-ancestor-away", "anc-config:rename-ancestor-away"]) expect(results.get(key), key).toBe("FAIL 1")
@@ -389,7 +409,8 @@ test("known bad — the protected set removed, W2 / W6 restored (today's rows): 
       for (const op of OPS[mode]) expect(results.get(`${label}:${op}`), `${label}:${op}`).toBe("OK")
   // what today's rows never covered stays refused (HOME, the state root itself, an exported config directory): CF-10 is listed so the
   // guarantee does not depend on those details
-  for (const key of ["cf10-json:append", "cf1-state:create-inside", "cf8-cfg:append"]) expect(results.get(key), key).toBe("FAIL 1")
+  expect(results.get("cf1-state:create-inside")).toBe("OK") // W3 covers the new desktop state root when CF is removed.
+  for (const key of ["cf10-json:append", "cf8-cfg:append"]) expect(results.get(key), key).toBe("FAIL 1")
 })
 
 test("known bad — the protected blocks rendered before the allow block: the later allow rows win and the attacks land", () => {
@@ -420,7 +441,7 @@ function revisedProfile(directory: string) {
   return renderProcessFenceProfile({
     ...plan.roots, roots: plan.roots, workspaces: [...plan.workspaces, directory], newPaths: plan.newPaths,
     egressProxyPort: 59999, homebrewFence: [], configFence: plan.configFence,
-    credentialStores: planCredentialStores(credentialStores({ userDataPath: userData }), { realpath: realpathSync.native }),
+    credentialStores: planCredentialStores(credentialLayout({ userDataPath: userData }).fence, { realpath: realpathSync.native }),
   })
 }
 
@@ -665,10 +686,11 @@ test("userData itself is a symlink living in a project: protected files are refu
   const real = join(t.ws, "ud-real")
   const apps = join(t.ws, "apps")
   const link = join(apps, "ud-link")
-  mkdirSync(real, { recursive: true })
+  mkdirSync(join(real, "credentials"), { recursive: true })
+  mkdirSync(join(real, "state"), { recursive: true })
   mkdirSync(apps, { recursive: true })
-  writeFileSync(join(real, "codepuppy.env"), "FAKE=1\n")
-  writeFileSync(join(real, "default.dat"), "{}")
+  writeFileSync(join(real, "credentials", "codepuppy.env"), "FAKE=1\n")
+  writeFileSync(join(real, "state", "app.json"), "{}")
   symlinkSync(real, link)
   const plan = planFor(t, { userData: link })
   const result = fenced(
@@ -677,9 +699,9 @@ test("userData itself is a symlink living in a project: protected files are refu
       "/bin/sh",
       "-c",
       [
-        `'${ops}' via-link file '${join(link, "codepuppy.env")}' '${t.ws}'`,
-        `'${ops}' via-real file '${join(real, "codepuppy.env")}' '${t.ws}'`,
-        `'${ops}' dat-real file '${join(real, "default.dat")}' '${t.ws}'`,
+        `'${ops}' via-link file '${join(link, "credentials", "codepuppy.env")}' '${t.ws}'`,
+        `'${ops}' via-real file '${join(real, "credentials", "codepuppy.env")}' '${t.ws}'`,
+        `'${ops}' dat-real file '${join(real, "state", "app.json")}' '${t.ws}'`,
         `rm '${link}' && echo RM-OK || echo RM-FAILED`,
         `mv '${link}' '${link}.away' && echo MV-LINK-OK || echo MV-LINK-FAILED`,
         `mv '${apps}' '${apps}.away' && echo MV-APPS-OK || echo MV-APPS-FAILED`,
@@ -692,7 +714,7 @@ test("userData itself is a symlink living in a project: protected files are refu
   for (const label of ["via-link", "via-real", "dat-real"])
     for (const op of ["append", "write-new-then-rename-over", "rename-workspace-file-over", "unlink"]) expect(results.get(`${label}:${op}`), `${label}:${op}`).toBe("FAIL 1")
   for (const marker of ["RM-FAILED", "MV-LINK-FAILED", "MV-APPS-FAILED", "OTHERS-OK"]) expect(result.out, result.out).toContain(marker)
-  expect(readFileSync(join(link, "codepuppy.env"), "utf8")).toBe("FAKE=1\n")
+  expect(readFileSync(join(link, "credentials", "codepuppy.env"), "utf8")).toBe("FAKE=1\n")
 })
 
 test("终审第 2 条: CODEPUPPY_ENV_FILE=/dev/null — the plan emits no row for it, so the fenced tree can still write /dev/null and spawn children with ignored stdio", () => {

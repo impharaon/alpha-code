@@ -3,6 +3,7 @@
 // 只证明生产 renderer 路径可达，不声称线上已经有 package 流量。
 
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
+import { layoutPaths } from "../src/main/user-data-layout"
 import { engineGlobalConfigDirectory } from "../src/main/engine-paths"
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test"
 import { transformAsync } from "@babel/core"
@@ -1264,7 +1265,7 @@ describe("package detail production renderer path", () => {
       expectNoCanaryAnywhere(secretCanary, consoleOutput)
       click(document.querySelector('[role="dialog"] .a-dialog-footer button'))
       await waitFor(() => expect(document.querySelector('input[type="password"]')).toBeNull())
-      const versions = join(harness.userData, "codepuppy-mcp-secrets", "generic-remote")
+      const versions = join(layoutPaths(harness.userData).mcpSecrets, "generic-remote")
       const version = readdirSync(versions)[0]!
       const file = join(versions, version, "A_KEY")
       expect(readFileSync(file, "utf8")).toBe(secretCanary)
@@ -1301,7 +1302,7 @@ describe("package detail production renderer path", () => {
     click(document.querySelector('[role="dialog"] .a-dialog-close'))
     await waitFor(() => expect(document.querySelector('input[type="password"]')).toBeNull())
     expect(readPackageLedgerStateV1(harness.globalRoot)).toMatchObject({ ok: true, packageGraphs: [{ packageId: "package:renderer-prerequisite" }] })
-    expect(existsSync(join(harness.userData, "codepuppy-mcp-secrets", "generic-remote"))).toBe(false)
+    expect(existsSync(join(layoutPaths(harness.userData).mcpSecrets, "generic-remote"))).toBe(false)
     await openToken()
     expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe("")
     expectNoCanaryAnywhere(secretCanary, consoleOutput)
@@ -1320,7 +1321,7 @@ describe("package detail production renderer path", () => {
     fillManagementToken("invalid-replacement-canary-r2")
     click(document.querySelector('[role="dialog"] .a-dialog-footer button'))
     await waitFor(() => expect(document.querySelector('[role="dialog"] [role="alert"]')).toBeInstanceOf(HTMLElement))
-    expect(readFileSync(join(harness.userData, "codepuppy-mcp-secrets", "generic-remote", "v-0badcafe", "A_KEY"), "utf8")).toBe(secretCanary)
+    expect(readFileSync(join(layoutPaths(harness.userData).mcpSecrets, "generic-remote", "v-0badcafe", "A_KEY"), "utf8")).toBe(secretCanary)
     expect(document.body.textContent).not.toContain("invalid-replacement-canary-r2")
     expect(harness.installIntents).toHaveLength(1)
   })

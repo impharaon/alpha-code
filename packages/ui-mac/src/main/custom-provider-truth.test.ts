@@ -1,3 +1,6 @@
+import { layoutPaths } from "./user-data-layout"
+import { configFenceLocations, processFenceWriteRules } from "./process-fence-profile"
+import { writeLayerFile } from "./layer-file"
 // `#1391` —— 自定义节点真源(读端)的判据。
 //   ① I2:真源路径不在可写集任何**固定行**之下 —— 对着生产渲染器渲染的 profile(受保护集 CF 按空渲染:本文件只判别的行),枚举 `(allow file-write*` 块里每条规则的 W-id
 //      (13 个固定 id 手写登记 —— 基线 18 条去掉 W10/W19(D15)与 W2/W6(SPEC-engine-config-fence D2);W1 是运行时成员,由 `#1390` 规则 5b 兜,本条不含),默认 base 与 dev 覆盖 base、XDG_STATE_HOME
@@ -74,7 +77,7 @@ const profileFor = (stateRoot: string, env: "prod" | "dev", over: Partial<Proces
     stateHome: USER_DATA,
     roots: { home: HOME, dataHome: `${HOME}/.local/share`, cacheHome: `${HOME}/.cache`, configHome: `${HOME}/.config` },
     egressProxyPort: 4443,
-    configFence: [],
+    configFence: configFenceLocations({ userDataPath: USER_DATA, appStateRoot: stateRoot, codepuppyGlobalRoot: environmentMutableRoot(env, stateRoot), engineConfigDirectory: `${USER_DATA}/state/engine/engine-global`, standaloneConfigDirectory: `${HOME}/.config/opencode`, configHome: `${HOME}/.config`, dataHome: `${HOME}/.local/share`, home: HOME }),
     homebrewFence: [], credentialStores: [],
     ...over,
   })
@@ -82,65 +85,24 @@ const profileFor = (stateRoot: string, env: "prod" | "dev", over: Partial<Proces
 /** 可写集的固定行(`#1383` 基线 §1.1「18 条静态行」;W10/W19 后由 D15 删掉,W2/W6 由 SPEC-engine-config-fence D2 删掉,W16 由同一规格 D13 删掉),手写 —— 将来加一行,这里先红,再回答「它罩不罩得到真源」。 */
 const FIXED_ROW_IDS = ["W3", "W4", "W5", "W8", "W11", "W12", "W13", "W14", "W15"]
 
-describe("真源位置(I2):<casBaseRoot>/custom-providers/<env>.json 不在可写集任何固定行之下", () => {
-  test("路径 = <casBaseRoot>/custom-providers/<env>.json;与三个 env 根、cas/、fence-workspaces/ 同级(相对每个都以 .. 开头)", () => {
-    expect(customProviderTruthPath(DEFAULT_STATE_ROOT, "prod")).toBe("/Users/alpha/Library/Application Support/codepuppy-state/custom-providers/prod.json")
-    expect(customProviderTruthPath(DEFAULT_STATE_ROOT, "beta")).toBe("/Users/alpha/Library/Application Support/codepuppy-state/custom-providers/beta.json")
-    expect(customProviderTruthPath(OVERRIDE_STATE_ROOT, "dev")).toBe("/Users/alpha/dev/codepuppy-base/custom-providers/dev.json")
-    for (const env of ["prod", "beta", "dev"] as const) {
-      const truth = customProviderTruthPath(DEFAULT_STATE_ROOT, env)
-      for (const sibling of [environmentMutableRoot(env, DEFAULT_STATE_ROOT), join(DEFAULT_STATE_ROOT, "cas"), join(DEFAULT_STATE_ROOT, "fence-workspaces")]) {
-        expect(relative(sibling, truth).startsWith(".."), `${env}: ${sibling}`).toBe(true)
-      }
+describe("真源位置:四层 state 的 CF 行在 W3 放行之后拒写", () => {
+  test("真源来自当前 userData 的布局;渠道各自拥有独立 userData", () => {
+    expect(customProviderTruthPath(USER_DATA)).toBe(`${USER_DATA}/state/custom-providers.json`)
+    expect(customProviderTruthPath("/channels/dev")).not.toBe(customProviderTruthPath("/channels/prod"))
+  })
+  test("生产 CF state 行覆盖真源，即使 W3 覆盖其父目录", () => {
+    for (const stateRoot of [DEFAULT_STATE_ROOT, OVERRIDE_STATE_ROOT]) {
+      const profile = profileFor(stateRoot, "dev")
+      const truth = customProviderTruthPath(USER_DATA)
+      const rules = processFenceWriteRules(profile)
+      expect(fileWriteRules(profile).filter(rule => covers(rule, truth)).map(describeRule)).toContain(`W3 subpath ${USER_DATA}`)
+      expect(rules.deny.some(rule => rule.kind === "subpath" && rule.value === layoutPaths(USER_DATA).state)).toBe(true)
+      expect(profile.lastIndexOf('(subpath "' + layoutPaths(USER_DATA).state + '")')).toBeGreaterThan(profile.indexOf('(allow file-write*'))
     }
   })
-
-  test("固定行的枚举是完备的:WRITABLE_ROOT_IDS 去掉 W1、X1 与按 R7 输入的 W20/W21 = 手写的 9 个 id(+W3 的 XDG_STATE_HOME 形态仍是 W3)= 渲染出的 profile 里的 id 集合", () => {
-    // W1 (start-time union) and X1 (runtime grant class, its own extension line outside the block) are runtime
-    // membership, not fixed rows; X1 is registered so the write-site registry can name the probe's root W1+X1.
-    expect(Object.keys(WRITABLE_ROOT_IDS).filter((id) => id !== "W1" && id !== "X1" && id !== "W20" && id !== "W21").sort()).toEqual([...FIXED_ROW_IDS].sort())
-    for (const stateHome of [USER_DATA, `${HOME}/.local/state`]) {
-      const ids = [...new Set(fileWriteRules(profileFor(DEFAULT_STATE_ROOT, "prod", { stateHome })).map((r) => r.id))]
-      expect(ids.filter((id) => id !== "W1").sort(), `stateHome=${stateHome}`).toEqual([...FIXED_ROW_IDS].sort())
-      expect(ids).toContain("W1")
-    }
-  })
-
-  test("默认 base 与覆盖 base、两种 XDG_STATE_HOME 形态:没有任何固定行覆盖真源文件或它的目录(逐条规则,W1 除外)", () => {
-    for (const [stateRoot, env] of [
-      [DEFAULT_STATE_ROOT, "prod"],
-      [OVERRIDE_STATE_ROOT, "dev"],
-    ] as const) {
-      for (const stateHome of [USER_DATA, `${HOME}/.local/state`]) {
-        const rules = fileWriteRules(profileFor(stateRoot, env, { stateHome })).filter((r) => r.id !== "W1")
-        // 至少要真的看过 17 条规则以上,否则「没覆盖」是空集上的真
-        expect(rules.length, `${stateRoot}/${env}/${stateHome}`).toBe(stateHome === USER_DATA ? 13 : 14)
-        const truth = customProviderTruthPath(stateRoot, env)
-        const dir = join(stateRoot, "custom-providers")
-        expect(rules.filter((r) => covers(r, truth)).map(describeRule), `truth file ${truth}`).toEqual([])
-        expect(rules.filter((r) => covers(r, dir)).map(describeRule), `truth dir ${dir}`).toEqual([])
-        // 对照:同一批规则里 W3 确实罩着 userData 里的文件(手段不是对什么都答「没覆盖」;W2 已删,SPEC-engine-config-fence D2)
-        expect(rules.filter((r) => covers(r, join(USER_DATA, "codepuppy-identity.md"))).map(describeRule)).toEqual([`W3 subpath ${USER_DATA}`])
-      }
-    }
-  })
-
-  test("控制臂:往 profile 里塞一行罩住状态根 / 大小写变形 / regex / literal,判据各自点名;没 W-id 或解析不出的行让手段抛,不算「没覆盖」", () => {
-    const profile = profileFor(DEFAULT_STATE_ROOT, "prod")
-    const truth = customProviderTruthPath(DEFAULT_STATE_ROOT, "prod")
-    const inject = (line: string) => profile.replace("(allow file-write*\n", `(allow file-write*\n${line}\n`)
-    const offenders = (p: string) => fileWriteRules(p).filter((r) => r.id !== "W1" && covers(r, truth)).map(describeRule)
-    expect(offenders(profile)).toEqual([])
-    expect(offenders(inject(`  (subpath "${DEFAULT_STATE_ROOT}")   ; W99`))).toEqual([`W99 subpath ${DEFAULT_STATE_ROOT}`])
-    expect(offenders(inject(`  (subpath "/users/alpha/library/application support/codepuppy-state/custom-providers")   ; W3`))).toEqual([
-      "W3 subpath /users/alpha/library/application support/codepuppy-state/custom-providers",
-    ])
-    expect(offenders(inject(`  (regex #"^/Users/alpha/Library")   ; W8`))).toEqual(["W8 regex ^/Users/alpha/Library"])
-    expect(offenders(inject(`  (literal "${truth}")   ; W13`))).toEqual([`W13 literal ${truth}`])
-    // 字符串前缀不算覆盖:`codepuppy-state-2` 不是 `codepuppy-state` 的子路径(按段比,不是 startsWith)
-    expect(offenders(inject(`  (subpath "${DEFAULT_STATE_ROOT}-2")   ; W99`))).toEqual([])
-    expect(() => fileWriteRules(inject(`  (subpath "${DEFAULT_STATE_ROOT}")`))).toThrow("without a W-id")
-    expect(() => fileWriteRules(inject(`  (allow-something "${DEFAULT_STATE_ROOT}")   ; W99`))).toThrow("no parsable rule")
+  test("控制臂:撤掉 CF state 行后同一保护判据失败", () => {
+    const rules = processFenceWriteRules(profileFor(DEFAULT_STATE_ROOT, "prod", { configFence: [] }))
+    expect(rules.deny.some(rule => rule.kind === "subpath" && rule.value === layoutPaths(USER_DATA).state)).toBe(false)
   })
 })
 
@@ -178,7 +140,7 @@ describe("严格读:缺失 = 没有记录;坏了 = 没问出来(不是空数组)
       if (read.ok) expect(Object.keys(read.providers[0]!)).toEqual(["id", "name", "compat", "baseURL", "models"])
       expect(logs).toEqual([])
       // 写端写出来的也读得回(往返)
-      writeCustomProviderTruth(path, [anthropic], fs)
+      writeCustomProviderTruth(path, [anthropic], writeLayerFile)
       expect(readCustomProviderTruth(path, { ...fs, log: (l) => void logs.push(l) })).toEqual({ ok: true, absent: false, providers: [anthropic] })
       expect(logs).toEqual([])
     })
@@ -250,7 +212,7 @@ describe("REQ-228 #1420:imageInput 的严格形状", () => {
         expect(Object.keys(read.providers[0]!)).toEqual(["id", "name", "compat", "baseURL", "models", "imageInput"])
         expect("imageInput" in read.providers[1]!).toBe(false)
       }
-      writeCustomProviderTruth(path, [vision], fs)
+      writeCustomProviderTruth(path, [vision], writeLayerFile)
       expect(readFileSync(path, "utf8")).toBe(
         '{"v":1,"providers":[{"id":"my-openai","name":"My OpenAI","compat":"openai","baseURL":"https://api.openai.com/v1","models":["gpt-5.4","gpt-5.4-mini"],"imageInput":["gpt-5.4"]}]}\n',
       )

@@ -1,5 +1,6 @@
+import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 // #1713 / ADR-040 后果 4:项目来源的引擎插件跟随生产信任记录;用户全局来源照 OpenCode 原样加载。
 // 样本沿用 #1708 真引擎探针的目录、包缓存、同名别名与通配路径写法。每个插件求值第一行写标记,断言实际执行。
 // 允许臂先跑;两臂的包使用不同版本与缓存地址,避免模块缓存把第二次装载伪装成「没有执行」。
@@ -28,7 +29,7 @@ const engines: Array<{ close: () => Promise<void> }> = []
 const root = path.join(sandbox.root, "cp-1713-plugins")
 const userData = path.join(root, "userdata")
 const ext = path.join(root, "app", "codepuppy-ext")
-const globalRoot = path.join(root, "state", "codepuppy-state", "env", "dev")
+const globalRoot = layoutPaths(userData).engine
 const global = path.join(sandbox.home, ".config", "opencode")
 
 const llm = Bun.serve({
@@ -71,8 +72,8 @@ beforeAll(async () => {
   write(path.join(global, "plugins", "denied.js"), probe("global-user-denied", "cp1713.global-user-denied"))
   write(path.join(sandbox.home, ".opencode", "plugins", "h.js"), probe("home-file", "cp1713.home-file"))
   write(path.join(root, "factory", "cp-1713-factory-skill", "SKILL.md"), "---\nname: cp-1713-factory-skill\ndescription: factory probe\n---\n\nprobe\n")
-  publishTestBootstrap({ globalRoot, userData, engineConfigDirectory: global, engine: { filewatcher: false }, factoryDirs: [path.join(root, "factory")] })
-  write(path.join(globalRoot, "..", "..", "custom-providers", "dev.json"), JSON.stringify({ v: 1, providers: [{ id: "cp-1713-model", name: "Probe", compat: "openai", baseURL: `http://127.0.0.1:${llm.port}/v1`, models: ["m"] }] }))
+  publishTestBootstrap({ registryChannel: "dev", globalRoot, userData, engineConfigDirectory: global, engine: { filewatcher: false }, factoryDirs: [path.join(root, "factory")] })
+  write(layoutPaths(userData).customProviders, JSON.stringify({ v: 1, providers: [{ id: "cp-1713-model", name: "Probe", compat: "openai", baseURL: `http://127.0.0.1:${llm.port}/v1`, models: ["m"] }] }))
   write(secretFilePath(userData, customProviderSecretName("cp-1713-model")), "sk-cp-1713-probe")
 })
 
@@ -158,7 +159,7 @@ for (const arm of ["allowed", "unallowed"] as const) {
     test("项目插件:目录、配置条目、自带已同意、自写 allow、上级目录与同名 / 包名 / 通配路径按生产信任生效", async () => {
       projects = await fixture(arm)
       // 与生产同序(SPEC-engine-config-fence BR-03):main 在 fork 前写显式文件,sidecar 再注入
-      explicit = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument).watch
+      explicit = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument).watch
       handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1),引擎装载前现拉(P)
       injection = injectCodePuppyConfig(userData, ext, "stable", codepuppyBootstrap().paths.userConfig ?? null)
       expect(injection.ok).toBe(true)

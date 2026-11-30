@@ -1,3 +1,7 @@
+import { configureUserDataPath } from "./user-data-path"
+import { desktopUserDataPath } from "./user-data-path"
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 import type { EngineStoragePaths } from "@opencode/util/codepuppy-bootstrap"
 import { createFenceRevisionRequester } from "./execution-fence-revision"
 import { requestSidecarStop } from "./sidecar-stop"
@@ -44,7 +48,7 @@ import { exportedFlag } from "@opencode/util/codepuppy-bootstrap"
 import { factorySkillDirsForFork } from "./factory-skills"
 import { resourcesRoot } from "./ext-fs-installer"
 import { syncSecretFiles } from "./codepuppy-secret-files"
-import { buildCredentialTable, mainCredentialStores } from "./codepuppy-credential-table"
+import { buildCredentialTable, mainCredentialLayout } from "./codepuppy-credential-table"
 import { answerCredentialsMessage, attachCredentialPublication, type CredentialsMessage } from "./sidecar-credentials"
 import { customProviderSecretValues } from "./codepuppy-byok-keys"
 import { ignoredConfigProviderBlocks, ignoredConfigRemoteMcpEntries } from "./ext-config"
@@ -398,7 +402,7 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
   const roots = { ...resolveEngineRoots(exported.env, exported.home), dataHome: input.engineStorage.dataHome, cacheHome: input.engineStorage.cacheHome }
   const userEnvironment = packageManagerUserEnvironments.get(input.userDataPath) ?? { xdgCacheHome: exported.env.XDG_CACHE_HOME || null, bunInstall: input.sidecarEnv.BUN_INSTALL || null }
   const locationInput = { platform: "darwin" as const, goInstallBin: null, xdgCacheHome: userEnvironment.xdgCacheHome, bunInstall: userEnvironment.bunInstall, home: roots.home, userDataPath: input.userDataPath, configHome: roots.configHome,
-    appData: electronNs.app.getPath("appData"), localAppData: join(roots.home, "Library", "Caches"), truthPath: writableLocationTruthPath(info.casBaseRoot, info.environment),
+    appData: electronNs.app.getPath("appData"), localAppData: join(roots.home, "Library", "Caches"), truthPath: layoutPaths(desktopUserDataPath()).writeLocations,
     eligibility: { homeDir: roots.home, appStateRoot: info.casBaseRoot, configFenceRoots: () => preplanConfigFenceRoots({ env: input.sidecarEnv, home: roots.home, userDataPath: input.userDataPath, appStateRoot: info.casBaseRoot, codepuppyGlobalRoot: codepuppyGlobalRoot() }), realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory() },
   } satisfies Parameters<typeof planPackageManagerCaches>[0]
   const prepareCaches = (goInstallBin: string | null) => planPackageManagerCaches({ ...locationInput, goInstallBin })
@@ -422,7 +426,7 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
       standaloneConfigDirectory: input.standaloneConfigDirectory,
       ...(input.envFile ? { envFile: input.envFile } : {}),
       // DESIGN-stored-credentials-fence §4.5:C1 的存放点与 T1 / P / T2 的表同一份清单
-      homebrewFence, credentialStores: mainCredentialStores(input.userDataPath),
+      homebrewFence, credentialStores: mainCredentialLayout(input.userDataPath).fence,
     },
     {
       homeDir: () => roots.home,
@@ -444,7 +448,7 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
       readWorkspaces: () => {
         const info = tryGetCodePuppyEnvironment()
         if (!info) throw new Error("alpha environment not initialized — the workspace truth location is unknown")
-        return readWorkspaceTruthOrThrow(fenceWorkspaceTruthPath(info.casBaseRoot, info.environment), { readFileSync })
+        return readWorkspaceTruthOrThrow(layoutPaths(desktopUserDataPath()).workspaces, { readFileSync })
       },
       isDirectory: (p) => {
         try {
@@ -555,7 +559,7 @@ export async function prepareShellProbeFence(): Promise<ShellProbeFenceContext> 
   const info = tryGetCodePuppyEnvironment()
   if (!info) throw new Error("shell probe fence: application environment not initialized")
   // A probe may not take the engine planner's missing-truth fallback.
-  readWorkspaceTruthOrThrow(fenceWorkspaceTruthPath(info.casBaseRoot, info.environment), { readFileSync })
+  readWorkspaceTruthOrThrow(layoutPaths(desktopUserDataPath()).workspaces, { readFileSync })
   capturePackageManagerUserEnvironment(userDataPath, process.env)
   const snapshot = resolveShellProbeRoots({ env: { ...process.env }, home: homedir(), userDataPath })
   const port = process.platform === "darwin" ? (await ensureEgressPolicyProxy()).port : undefined
@@ -650,6 +654,7 @@ export async function spawnLocalServer(
   // REQ-053 `#982`: refuse fork unless this generation credited a dangling sweep
   // (boot / respawn). Fail closed before secrets sync or utilityProcess.fork.
   consumeDanglingSweepCredit()
+  configureUserDataPath(options.userDataPath)
   clearOfficialConnectorRuntime()
 
   // A6: mirror the secret env vars into the {file:} channel on EVERY fork (login/logout/key changes
@@ -797,7 +802,7 @@ export async function spawnLocalServer(
     const envFile = userEnvFile(process.env)
     // 求不出凭据存放点的真实路径时不影响本代引擎;查找命令随后如实报「围栏未就绪」,不退回无围栏执行。
     try {
-      configureCommandSourceFence({ egressProxyPort, configFence: fence.configFence, credentialStores: planCredentialStores([...mainCredentialStores(options.userDataPath), ...(envFile ? [{ path: envFile, kind: "file" as const }] : [])], { realpath: realpathSync.native }) })
+      configureCommandSourceFence({ egressProxyPort, configFence: fence.configFence, credentialStores: planCredentialStores([...mainCredentialLayout(options.userDataPath).fence, ...(envFile ? [{ path: envFile, kind: "file" as const }] : [])], { realpath: realpathSync.native }) })
     } catch (error) {
       getLogger()?.warn(`plugin command source fence could not be prepared: ${serializeError(error).message}`)
     }

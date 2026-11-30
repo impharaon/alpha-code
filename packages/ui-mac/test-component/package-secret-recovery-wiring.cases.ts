@@ -146,7 +146,7 @@ const { claimMcpSecretVersionDir, newMcpSecretVersionId, writeMcpSecretVersioned
 const { readTransactionJournal } = await import("../src/main/ext-transaction")
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({
+initCodePuppyEnvironment({ userDataPath: tmp + "/userData",
   isPackaged: false,
   channel: "dev",
   appDataDir: tmp,
@@ -190,7 +190,7 @@ async function install(attemptId: string, secrets: Record<string, string>) {
   )
 }
 
-const serverDir = () => join(userData, "codepuppy-mcp-secrets", "recovery-mcp")
+const serverDir = () => join(userData, "credentials", "mcp", "recovery-mcp")
 
 test("the production recovery wiring releases a crashed transaction's prepared secret version and spares the live one", async () => {
   const root = getCodePuppyEnvironment().mutableRoot

@@ -5,7 +5,7 @@ import { LEGACY_APP_IDS } from "./user-data-migration"
 // 只在 main 里跑(它 import 官方连接器配方,那会把钥匙串带进 sidecar 闭包;存放点清单与读表本身在 codepuppy-secret-files.ts)。
 import type { CodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
 import { tryGetCodePuppyEnvironment } from "./codepuppy-environment"
-import { credentialStores, readCredentialTable } from "./codepuppy-secret-files"
+import { credentialLayout, readCredentialTable } from "./codepuppy-secret-files"
 import { codepuppyGlobalRoot } from "./engine-config-truth"
 import { officialRuntimeParentPath } from "./official-connector-recipes"
 
@@ -14,14 +14,14 @@ import { officialRuntimeParentPath } from "./official-connector-recipes"
  * 路径(实现期修订 1:从不抛);不记录任何值。`log` 由调用方去重(server.ts 每代一次)。
  */
 export function buildCredentialTable(userDataPath: string, log: (line: string) => void): CodePuppyCredentials {
-  return readCredentialTable(mainCredentialStores(userDataPath), log)
+  return readCredentialTable(mainCredentialLayout(userDataPath).tables, log)
 }
 
 /**
  * main 的存放点清单,表与 C1 用同一份。官方连接器运行期目录按纯计算的路径恒列(设计 §4.5 实现期修订 2:可用性检查只留在物化路径上,
  * 计划时判一次与运行中现判会错开)。不列只有两种情况,都是路径本身算不出、物化路径也同样走不通:没有环境根,或系统临时目录求不出真实路径。
  */
-export function mainCredentialStores(userDataPath: string) {
+export function mainCredentialLayout(userDataPath: string) {
   let runtimeParent: string | undefined
   if (tryGetCodePuppyEnvironment()) {
     try {
@@ -32,5 +32,5 @@ export function mainCredentialStores(userDataPath: string) {
   }
   const environment = tryGetCodePuppyEnvironment()?.environment
   const legacy = environment && join(dirname(userDataPath), LEGACY_APP_IDS[environment])
-  return credentialStores({ userDataPath, ...(legacy && existsSync(legacy) ? { legacyUserDataPath: legacy } : {}), ...(runtimeParent ? { officialRuntimeParent: runtimeParent } : {}) })
+  return credentialLayout({ userDataPath, ...(legacy && existsSync(legacy) ? { legacyUserDataPath: legacy } : {}), ...(runtimeParent ? { officialRuntimeParent: runtimeParent } : {}) })
 }

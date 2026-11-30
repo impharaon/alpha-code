@@ -184,7 +184,7 @@ function applyBuiltinPolicyEditsUnlocked(edits: BuiltinPolicyEdit[]): BuiltinPol
     return { ok: false, reason: "failed to read config" }
   }
   try {
-    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
     if (fs.existsSync(target)) fs.writeFileSync(bak, text)
     const preParsed = (parse(text) as Record<string, unknown> | undefined) ?? {}
     const nodeAt = (obj: unknown, p: string[]): unknown => {
@@ -419,7 +419,7 @@ export function writeConfigTextAtomic(target: string, before: string, result: st
   const bak = `${target}.bak`
   const tmp = `${target}.tmp`
   try {
-    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
     if (fs.existsSync(target)) fs.writeFileSync(bak, before)
     const errors: ParseError[] = []
     parse(result, errors, { allowTrailingComma: true })

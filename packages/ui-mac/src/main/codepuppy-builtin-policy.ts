@@ -1,3 +1,6 @@
+import { layoutPaths } from "./user-data-layout"
+import { desktopUserDataPath } from "./user-data-path"
+import { writeLayerFile } from "./layer-file"
 import { UNSANDBOXED_AGENT } from "../shared/permission-tier"
 // codepuppy-governance — 上游能力治理层(REQ-037):原生 agent/skill/command 的隐藏/禁用/重写。
 //
@@ -62,7 +65,7 @@ export const CONFIRM_AGENTS = ["build"] as const
 /** agent 字段级覆盖允许的字段(上游 ConfigAgentV1 已验证面;prompt 即 system prompt)。 */
 const AGENT_OVERRIDE_FIELDS = new Set(["prompt", "model", "permission", "description", "temperature", "steps", "variant", "color"])
 const govPath = () => path.join(codepuppyGlobalRoot(), "governance.json")
-const materializedPath = () => path.join(codepuppyGlobalRoot(), "governance-materialized.json")
+const materializedPath = () => layoutPaths(desktopUserDataPath()).governanceMaterialized
 
 /** 任意输入 → 合法 BuiltinPolicy(字段级白名单清洗;renderer 传入的 gov 一律过此关)。 */
 export function normalizeBuiltinPolicy(raw: unknown): BuiltinPolicy {
@@ -225,20 +228,20 @@ export function applyBuiltinPolicy(gov: BuiltinPolicy, visibleAgents: string[], 
 
   // codex M1:记账先行(prev ∪ desired 超集)再写 jsonc —— jsonc 写成功而记账失败的孤儿叶子不可清;
   // 反向(记账超集 + jsonc 失败)只是 reset 时多删几个不存在的键,无害。成功后再收敛为精确 applied 集。
-  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true })
+  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true, mode: 0o700 })
   const superset = [...new Map([...prev.keys, ...desired.map((e) => e.path)].map((k) => [k.join(" "), k])).values()]
-  fs.writeFileSync(materializedPath(), JSON.stringify({ keys: superset }, null, 2))
+  writeLayerFile(materializedPath(), JSON.stringify({ keys: superset }, null, 2))
 
   const r = applyBuiltinPolicyEdits([...stale, ...desired])
   if (!r.ok) {
     // 回滚记账到 prev(jsonc 未动,超集记账无害但收敛回去更干净)
-    fs.writeFileSync(materializedPath(), JSON.stringify({ keys: prev.keys }, null, 2))
+    writeLayerFile(materializedPath(), JSON.stringify({ keys: prev.keys }, null, 2))
     return { ok: false, reason: r.reason, violations: [], written: 0, removedStale: 0 }
   }
 
   // codex H1:只记**实际写入**的叶子(onlyIfAbsent 被跳过 = 用户自有键,绝不入账 → reset 不碰)
-  fs.writeFileSync(govPath(), JSON.stringify(gov, null, 2))
-  fs.writeFileSync(materializedPath(), JSON.stringify({ keys: r.applied }, null, 2))
+  writeLayerFile(govPath(), JSON.stringify(gov, null, 2))
+  writeLayerFile(materializedPath(), JSON.stringify({ keys: r.applied }, null, 2))
   return { ok: true, violations: [], written: r.applied.length, removedStale: stale.length }
 }
 
@@ -247,9 +250,9 @@ export function resetBuiltinPolicy(): ApplyResult {
   const prev = readMaterialized()
   const r = applyBuiltinPolicyEdits(prev.keys.map((k) => ({ path: k, value: undefined })))
   if (!r.ok) return { ok: false, reason: r.reason, violations: [], written: 0, removedStale: 0 }
-  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true })
-  fs.writeFileSync(govPath(), JSON.stringify(DEFAULT_BUILTIN_POLICY, null, 2))
-  fs.writeFileSync(materializedPath(), JSON.stringify({ keys: [] }, null, 2))
+  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true, mode: 0o700 })
+  writeLayerFile(govPath(), JSON.stringify(DEFAULT_BUILTIN_POLICY, null, 2))
+  writeLayerFile(materializedPath(), JSON.stringify({ keys: [] }, null, 2))
   return { ok: true, violations: [], written: 0, removedStale: prev.keys.length }
 }
 

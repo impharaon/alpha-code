@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 // Real filesystem identities in an isolated tree. No owner files are read or written.
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { createRequire } from "node:module"
@@ -24,7 +25,7 @@ const eligibility = {
   isDirectory: (path: string) => statSync(path).isDirectory(),
 }
 const tab = (directory: string) => ({ type: "draft", draftID: "identity", server: "sidecar", directory })
-const create = (truthPath: string, tabs: unknown[] = []) => bootFenceWorkspaceTruth({ truthPath, store: { tabs, recent: undefined, info: undefined }, fs, log: (line) => { logs.push(line) }, eligibility, onWritableChanged: () => {} })
+const create = (truthPath: string, tabs: unknown[] = []) => bootFenceWorkspaceTruth({ truthPath, store: { tabs, recent: undefined, info: undefined }, fs: { ...fs, writeLayerFile }, log: (line) => { logs.push(line) }, eligibility, onWritableChanged: () => {} })
 const writable = new Set<string>([A])
 const issues: string[] = []
 const sidecar = {
@@ -51,7 +52,7 @@ test("a replaced truth entry is neither seeded nor granted on a new app start", 
   const directory = join(A, "seeded")
   mkdirSync(directory)
   const truthPath = join(root, "seeding.json")
-  writeWorkspaceTruth(truthPath, [directory], fs)
+  writeWorkspaceTruth(truthPath, [directory], { ...fs, writeLayerFile })
   renameSync(directory, `${directory}-old`)
   symlinkSync(join(root, "LaunchAgents"), directory)
   const tracker = await create(truthPath, [tab(directory)])
@@ -67,7 +68,7 @@ test("a replaced truth entry is neither seeded nor granted on a new app start", 
 test("a truth entry missing at start (unmounted volume) stays opened and in the truth, and is writable once it appears", async () => {
   const directory = join(root, "volume", "project")
   const truthPath = join(root, "missing.json")
-  writeWorkspaceTruth(truthPath, [directory], fs)
+  writeWorkspaceTruth(truthPath, [directory], { ...fs, writeLayerFile })
   writable.clear(); writable.add(A)
   const tracker = await create(truthPath, [tab(directory)])
   const before = issues.length
@@ -109,7 +110,7 @@ for (const [name, directory] of [["symlink", join(root, "work")], ["tmp", "/tmp"
   test(`honest ${name} identity survives two restarts without quarantine or truth loss`, async () => {
     const canonical = nativeRealpath(directory!)
     const truthPath = join(root, `honest-${name}.json`)
-    writeWorkspaceTruth(truthPath, [], fs)
+    writeWorkspaceTruth(truthPath, [], { ...fs, writeLayerFile })
     let tracker = await create(truthPath)
     expect((await tracker.userOpened.register({ server: "sidecar", directory: directory! })).eligible).toBe(true)
     await tracker.noteRendererStoreSet(GLOBAL_RENDERER_STORE, TABS_KEY, [tab(directory!)])
@@ -128,7 +129,7 @@ for (const [name, directory] of [["symlink", join(root, "work")], ["tmp", "/tmp"
 
 test("seen literal tab paths do not cause another disk walk on every store update", async () => {
   const truthPath = join(root, "cached.json")
-  writeWorkspaceTruth(truthPath, [], fs)
+  writeWorkspaceTruth(truthPath, [], { ...fs, writeLayerFile })
   const tracker = await create(truthPath)
   await tracker.userOpened.register({ server: "sidecar", directory: cached })
   await tracker.noteRendererStoreSet(GLOBAL_RENDERER_STORE, TABS_KEY, [tab(cached)])

@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 import { afterAll, expect, test, vi } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -25,14 +27,14 @@ for (const key of ["WEB", "PLATFORM", "ACCOUNT", "CLOUD", "MCP"]) delete process
 const endpoints = await import("./codepuppy-endpoints")
 const root = mkdtempSync(join(tmpdir(), "endpoint-route-"))
 mkdirSync(join(root, "home"))
-const environment = initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: join(root, "appData"), homeDir: join(root, "home") })
+const environment = initCodePuppyEnvironment({ userDataPath: join(root, "appData") + "/userData", isPackaged: true, channel: "prod", appDataDir: join(root, "appData"), homeDir: join(root, "home") })
 const data = join(root, "data")
 mkdirSync(data)
 const logs: string[] = []
 const preferred = { platform: "https://gateway.test", cloud: "https://cloud.test", mcp: "https://cloud.test/mcp" }
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve() }
 const configure = (pin: Record<string, string> = {}) => {
-  writeFileSync(join(data, "codepuppy-endpoints.json"), JSON.stringify(pin))
+  writeLayerFile(layoutPaths(data).settings, JSON.stringify({ v: 1, endpoints: pin }))
   endpoints.initEndpoints(data, () => {}, (line) => logs.push(line))
 }
 afterAll(() => { configure(); vi.useRealTimers(); globalThis.fetch = originalFetch })
@@ -73,7 +75,7 @@ test("R1 no relay and explicit environment override stay inert", async () => {
       const data = mkdtempSync(join(tmpdir(), "inherited-"));
       process.env.DEV_PLATFORM_TOKEN = Buffer.from('{}').toString('base64url') + '.' + Buffer.from(JSON.stringify({ schema_version: 1, iss: 'codepuppy-web', aud: 'codepuppy-platform-api', sub: 'fixture', token_use: 'platform_access', purpose: 'model.invoke', scope: ['model.invoke'], iat: 1, exp: 2, jti: 'export' })).toString('base64url') + '.signature';
       for (const version of ['one', 'two']) {
-        writeFileSync(join(data, 'codepuppy-endpoints.json'), JSON.stringify({ platform: 'https://gateway-' + version + '.test', cloud: 'https://cloud-' + version + '.test' }));
+        writeFileSync(join(data, 'settings.json'), JSON.stringify({ v: 1, endpoints: { platform: 'https://gateway-' + version + '.test', cloud: 'https://cloud-' + version + '.test' } }));
         endpoints.initEndpoints(data, () => {});
         initAuthEnv(data);
         applyAuthEnv();
@@ -173,7 +175,7 @@ test("R4 initial, periodic and coalesced immediate probes obey the deadline and 
 test("R5 route file is canonical, private, atomic-word-only and reset on initialization", async () => {
   configure(preferred)
   await flush()
-  const file = join(environment.casBaseRoot, "endpoint-route", "prod")
+  const file = layoutPaths(data).endpointRoute
   expect(endpoints.endpointRouteRef()).toBe(`{file:${file}}`)
   expect(readFileSync(file, "utf8")).toBe("preferred")
   expect(statSync(file).mode & 0o777).toBe(0o600)

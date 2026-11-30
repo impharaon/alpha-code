@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 // remote-catalog — 定制中心 catalog 的远程分发客户端(REQ-032,收编 E10;REQ-101 A 侧接线)。
 //
 // 端点 = alpha-web(C)静态发布:`https://codepuppy.cn/catalog/v1/catalog.json`(+ .sig)。
@@ -147,7 +149,7 @@ export async function evaluateRemoteCatalogPackages(
   return { ...result, packageViews: evaluated.views }
 }
 
-const cachePath = (userDataPath: string) => path.join(userDataPath, "remote-catalog.json")
+const cachePath = (userDataPath: string) => layoutPaths(userDataPath).remoteCatalog
 
 export function verifySignature(body: Buffer, sigB64: string, pubKeyB64: string = CATALOG_PUBKEY_B64): boolean {
   try {
@@ -388,7 +390,7 @@ async function refreshRemoteCatalogV1(
   }
   try {
     fs.mkdirSync(userDataPath, { recursive: true })
-    fs.writeFileSync(cachePath(userDataPath), JSON.stringify(record))
+    writeLayerFile(cachePath(userDataPath), JSON.stringify(record))
   } catch {
     /* 缓存写失败不阻断本次使用 */
   }

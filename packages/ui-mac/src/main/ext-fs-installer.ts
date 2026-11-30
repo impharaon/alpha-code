@@ -122,7 +122,7 @@ function legacyWrite(kindDir: "skills" | "agent", name: string, write: (dir: str
   const dir = safeResolveUnder(root, kindDir === "skills" ? path.join("skills", name) : "agent")
   if (!dir) return { ok: false, reason: "refused: path escapes config dir" }
   try {
-    fs.mkdirSync(dir, { recursive: true })
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     const file = write(dir)
     return { ok: true, files: [file] }
   } catch (error) {
@@ -160,7 +160,7 @@ export function writeSkill(
   const dirExisted = fs.existsSync(dir)
   const prevMd = dirExisted && fs.existsSync(mdPath) ? fs.readFileSync(mdPath) : null
   try {
-    fs.mkdirSync(dir, { recursive: true })
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     fs.writeFileSync(mdPath, content, "utf8")
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : "failed to write skill" }
@@ -226,7 +226,7 @@ export function writeAgent(name: string, content: string, target?: InstallTarget
     }
   }
   try {
-    fs.mkdirSync(dir, { recursive: true })
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     fs.writeFileSync(file, normalized, "utf8")
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : "failed to write agent" }
@@ -324,7 +324,7 @@ export function installBuiltinSkill(
   const destDir = safeResolveUnder(roots.codepuppyDir, "skills", name)
   if (!destDir) return { ok: false, reason: "refused: path escapes Code Puppy root" }
   try {
-    fs.mkdirSync(destDir, { recursive: true })
+    fs.mkdirSync(destDir, { recursive: true, mode: 0o700 })
     // Bundled content is trusted (we authored/vendored it); copy the whole skill dir.
     fs.cpSync(srcDir, destDir, { recursive: true })
   } catch (error) {
@@ -357,12 +357,12 @@ export function installRemoteSkill(
   const destDir = safeResolveUnder(roots.codepuppyDir, "skills", name)
   if (!destDir) return { ok: false, reason: "refused: path escapes Code Puppy root" }
   try {
-    fs.mkdirSync(destDir, { recursive: true })
+    fs.mkdirSync(destDir, { recursive: true, mode: 0o700 })
     for (const c of contents) {
       // 清单路径已在下载层拒绝 .. / 绝对路径;这里再过 safeResolve 双保险
       const dst = safeResolveUnder(destDir, ...c.path.split("/"))
       if (!dst) return { ok: false, reason: `refused: asset path escapes skill dir: ${c.path}` }
-      fs.mkdirSync(path.dirname(dst), { recursive: true })
+      fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 })
       fs.writeFileSync(dst, c.data)
     }
   } catch (error) {
@@ -697,7 +697,7 @@ export function importSkillFolder(
   try {
     for (const rel of listed.files) {
       const destFile = path.join(destDir, rel)
-      fs.mkdirSync(path.dirname(destFile), { recursive: true })
+      fs.mkdirSync(path.dirname(destFile), { recursive: true, mode: 0o700 })
       fs.copyFileSync(path.join(real, rel), destFile)
     }
   } catch (error) {
@@ -896,7 +896,7 @@ export function stageVendoredPluginVersioned(
   // 碰撞/预占时会覆盖既有目录、失败清理再整树误删。非递归 mkdir EEXIST 换名重试;清理只删
   // 自己认领到的目录。
   try {
-    fs.mkdirSync(path.join(codepuppyGlobalRoot(), "plugins"), { recursive: true })
+    fs.mkdirSync(path.join(codepuppyGlobalRoot(), "plugins"), { recursive: true, mode: 0o700 })
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : "failed to prepare plugins root" }
   }
@@ -918,7 +918,7 @@ export function stageVendoredPluginVersioned(
     for (const f of files) {
       const target = safeResolveUnder(destDir, ...f.path.split("/"))
       if (!target) throw new Error(`refused: payload path escapes staging dir: ${f.path}`)
-      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
       fs.writeFileSync(target, f.data)
     }
   } catch (error) {

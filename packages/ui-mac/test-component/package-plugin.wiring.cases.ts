@@ -1,5 +1,5 @@
 import { normalizeEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialStores } from "../src/main/codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "../src/main/codepuppy-secret-files"
 // REQ-128 Phase 4 `#809` —— managed OpenCode Plugin 的**生产接线**闸。
 //
 // 判据不是「builder 能拼出几条 item」——那是单元测试。判据是走 `registerExtIpcHandlers` 注册的
@@ -153,7 +153,7 @@ const { decodePackageEnvelopeHeaderV1 } = await import(
 )
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({
+initCodePuppyEnvironment({ userDataPath: tmp + "/userData",
   isPackaged: false,
   channel: "dev",
   appDataDir: tmp,
@@ -439,7 +439,7 @@ test("@codepuppy/ext 不受影响:引擎侧接缝走 start() 的 config.content,
   publishMainBootstrap({ userData }) // sidecar 在注入之前发布启动文档(`#1698`)
   // main 在 fork 前写种子与显式文件(SPEC-engine-config-fence BR-03),sidecar 再注入
   const { writeEngineConfigForFork } = await import("../src/main/engine-explicit-config")
-  writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
+  writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument)
   const injected = injectCodePuppyConfig(userData, extPath, "dev", codepuppyBootstrap().paths.userConfig ?? null)
   unpublishTestBootstrap()
   expect(injected.ok).toBe(true)

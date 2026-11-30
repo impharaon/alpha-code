@@ -655,12 +655,12 @@ describe("releasePreparedMcpSecretVersion — #712 合并引用视图", () => {
       const written = writeMcpSecretVersioned(userData, server, vid, name, value)
       if (!written.ok) throw new Error(written.reason)
     }
-    file = path.join(userData, "codepuppy-mcp-secrets", server, vid, "Z_TOK")
+    file = path.join(userData, "credentials/mcp", server, vid, "Z_TOK")
     // 另一个版本目录:引用集里恒排在目标之前,且必须**始终**零接触。
     const decoyVid = newMcpSecretVersionId()
     const decoy = writeMcpSecretVersioned(userData, server, decoyVid, "TOK", "OTHER_VERSION")
     if (!decoy.ok) throw new Error(decoy.reason)
-    decoyFile = path.join(userData, "codepuppy-mcp-secrets", server, decoyVid, "TOK")
+    decoyFile = path.join(userData, "credentials/mcp", server, decoyVid, "TOK")
   })
 
   const writeRaw = (target: string, text: string) => {
@@ -776,7 +776,7 @@ describe("releasePreparedMcpSecretVersion — #712 合并引用视图", () => {
     const other = newMcpSecretVersionId()
     const otherWritten = writeMcpSecretVersioned(userData, server, other, "TOK", "SECOND_ORPHAN")
     if (!otherWritten.ok) throw new Error(otherWritten.reason)
-    const otherFile = path.join(userData, "codepuppy-mcp-secrets", server, other, "TOK")
+    const otherFile = path.join(userData, "credentials/mcp", server, other, "TOK")
     // 主 leaf 引用目标版本,不引用另外两个 —— 一批里同时有「必须保留」「必须删」「必须拒」。
     writeCodePuppyConfig(leaf(path.join(codepuppyTmp, "not-a-secret"), file))
     expect(() =>

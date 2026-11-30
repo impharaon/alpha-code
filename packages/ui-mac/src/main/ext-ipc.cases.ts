@@ -66,7 +66,7 @@ describe("plugin folder picker — CODEPUPPY_OPEN_DIR (#1850)", () => {
   })
 
   const pickFolder = async (packaged: boolean) => {
-    initCodePuppyEnvironment({ isPackaged: packaged, channel: "dev", appDataDir: userDataPath, baseRoot: join(userDataPath, "codepuppy-state"), homeDir: join(userDataPath, "home") })
+    initCodePuppyEnvironment({ userDataPath: userDataPath + "/userData", isPackaged: packaged, channel: "dev", appDataDir: userDataPath, baseRoot: join(userDataPath, "codepuppy-state"), homeDir: join(userDataPath, "home") })
     registerExtIpcHandlers(userDataPath, "dev", async () => { throw new Error("no engine in this unit") }, join(userDataPath, "home"), undefined, async () => undefined)
     const folder = join(userDataPath, "planted")
     mkdirSync(folder)

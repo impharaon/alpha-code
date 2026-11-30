@@ -1,3 +1,6 @@
+import { writeLayerFile } from "./layer-file"
+import { configureUserDataPath } from "./user-data-path"
+import { layoutPaths } from "./user-data-layout"
 // REQ-037 — 治理层单测:保护名单硬校验、物化叶子计算(denylist/allowlist)、apply/reset 端到端
 // (真临时目录:CODEPUPPY_GLOBAL_DIR + 受控 home jsonc;验收③⑥⑦ 的机制面)。
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
@@ -23,8 +26,15 @@ const gov = (over: Partial<BuiltinPolicy> = {}): BuiltinPolicy => ({
   ...over,
 })
 
+test("the first policy write creates a private state directory", () => {
+  process.env.CODEPUPPY_GLOBAL_DIR = layoutPaths(tmp).engine
+  expect(applyBuiltinPolicy(gov(), []).ok).toBe(true)
+  expect(require("node:fs").statSync(layoutPaths(tmp).state).mode & 0o777).toBe(0o700)
+})
+
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "codepuppy-gov-"))
+  configureUserDataPath(tmp)
   process.env.CODEPUPPY_GLOBAL_DIR = join(tmp, "codepuppy-global")
   // ext-config 的 home jsonc 目标经 opencodeHomeDir() —— 测试用 CODEPUPPY_OPENCODE_HOME 隔离(现成覆盖点)
   process.env.CODEPUPPY_OPENCODE_HOME = join(tmp, "home", ".opencode")
@@ -236,9 +246,9 @@ describe("REQ-067 — 出厂默认禁内置化(deny 零明文)", () => {
 // codepuppy.jsonc 没这些键但旧账还在 → normalize 洗掉 deny 使 4 键全变 stale 删除 → 修前
 // jsonc-parser 对缺父路径的删除 throw,任何 apply/reset 永久失败(治理面全砖)。
 describe("O4 — 幽灵旧账不砖治理面,成功 apply 后记账自愈", () => {
-  const ledgerPath = () => join(tmp, "codepuppy-global", "governance-materialized.json")
+  const ledgerPath = () => layoutPaths(tmp).governanceMaterialized
   const phantomLedger = () =>
-    writeFileSync(
+    writeLayerFile(
       ledgerPath(),
       JSON.stringify({
         keys: [

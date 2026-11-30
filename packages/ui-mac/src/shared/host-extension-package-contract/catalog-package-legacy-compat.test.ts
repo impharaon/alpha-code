@@ -40,7 +40,7 @@ async function signedCache(catalog: unknown): Promise<string> {
   roots.push(root)
   const body = JSON.stringify(catalog)
   await Bun.write(
-    resolve(root, "remote-catalog.json"),
+    resolve(root, "cache", "catalog", "remote-catalog.json"),
     JSON.stringify({
       version: "untrusted-cache-metadata",
       fetchedAt: "2026-07-30T00:00:00.000Z",

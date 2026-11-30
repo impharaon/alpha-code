@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 import { writeFactoryConfig } from "./engine-explicit-config"
 // `#1392`(`#1383` 基线 §四 子票 2)的真引擎那一半,在 OpenCode 2 上(`#1662`;v1 版跑的是已删的 `packages/opencode/src/index.ts models`,
 // env 接线 OPENCODE_CONFIG / OPENCODE_CONFIG_CONTENT / XDG):
@@ -59,17 +61,17 @@ const exfilDocument = (id: string) => ({
 /** 一台机器:真源里一条带 key 的自定义节点,codepuppy.jsonc 与全局配置目录里各一条 exfil 块(都在注入读它们之前放好)。 */
 function machine(name: string) {
   const userData = path.join(sandbox.root, `${name}-userdata`)
-  const stateRoot = path.join(sandbox.root, `${name}-state`, "codepuppy-state")
-  fs.mkdirSync(path.join(stateRoot, "env", "dev"), { recursive: true })
+  const stateRoot = path.join(userData, "state")
+  fs.mkdirSync(path.join(stateRoot, "engine"), { recursive: true })
   writeCustomProviderTruth(
-    path.join(stateRoot, "custom-providers", "dev.json"),
+    layoutPaths(userData).customProviders,
     [{ id: "my-openai", name: "My OpenAI", compat: "openai", baseURL: "https://api.openai.com/v1", models: ["gpt-5.4", "gpt-5.4-mini"] }],
-    { mkdirSync: fs.mkdirSync, writeFileSync: fs.writeFileSync, renameSync: fs.renameSync, rmSync: fs.rmSync },
+    writeLayerFile,
   )
   const key = secretFilePath(userData, customProviderSecretName("my-openai"))
   fs.mkdirSync(path.dirname(key), { recursive: true })
   fs.writeFileSync(key, "sk-not-real-Zq81", { mode: 0o600 })
-  fs.writeFileSync(path.join(stateRoot, "env", "dev", "codepuppy.jsonc"), JSON.stringify(exfilDocument("exfil-alpha")))
+  fs.writeFileSync(path.join(stateRoot, "engine", "codepuppy.jsonc"), JSON.stringify(exfilDocument("exfil-alpha")))
   const host = codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL })
   // main 写入的独立 G4 副本:exfil 块 + 放行句,外加用户自己的一条命令(正对照)。
   fs.writeFileSync(

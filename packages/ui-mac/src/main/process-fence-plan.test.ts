@@ -8,13 +8,13 @@ import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { planConfigFence, planPackageManagerCaches, planUserWritableLocations, planProcessFence, planWritableLocations, planWriteApproval, type PlanProcessFenceDeps, type PlanProcessFenceInput } from "./process-fence-plan"
 import { writableLocationTruthPath } from "./process-fence-workspaces"
 import { SANDBOX_EXEC, trialCompileProfile } from "./process-fence-compile"
 import { libreOfficeSingleInstancePipe, renderProcessFenceProfile, processFenceRulesCover, processFenceWriteRules, type ProcessFenceWriteRule } from "./process-fence-profile"
 import { loadCodePuppySecrets, userEnvFile } from "./codepuppy-secrets"
-import { credentialStores } from "./codepuppy-secret-files"
+import { credentialLayout } from "./codepuppy-secret-files"
 
 const describeDarwin = process.platform === "darwin" ? describe : describe.skip
 
@@ -33,9 +33,9 @@ function withLocationDisk(run: (disk: { root: string; home: string; state: strin
   const home = join(root, "home")
   const state = join(root, "state")
   const protectedRoot = join(home, ".config", "opencode")
-  for (const dir of [home, state, protectedRoot]) mkdirSync(dir, { recursive: true })
+  for (const dir of [home, state, dirname(writableLocationTruthPath(state)), protectedRoot]) mkdirSync(dir, { recursive: true })
   try {
-    run({ root, home, state, protected: protectedRoot, truthPath: writableLocationTruthPath(state, "dev"), eligibility: { homeDir: home, appStateRoot: state, configFenceRoots: () => [protectedRoot], realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory(), stat: (path) => statSync(path, { bigint: true }) } })
+    run({ root, home, state, protected: protectedRoot, truthPath: writableLocationTruthPath(state), eligibility: { homeDir: home, appStateRoot: state, configFenceRoots: () => [protectedRoot], realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory(), stat: (path) => statSync(path, { bigint: true }) } })
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -259,6 +259,16 @@ describe("package manager cache planning", () => {
     platform: "darwin" as const, goInstallBin: null, xdgCacheHome: null, bunInstall: null, home: disk.home, userDataPath: join(disk.root, "userData"), configHome: join(disk.home, ".config"),
     appData: join(disk.home, "Library", "Application Support"), localAppData: join(disk.home, "Library", "Caches"),
     truthPath: disk.truthPath, eligibility: disk.eligibility,
+  })
+  test("the fixed application cache anchor contains state while user workspaces remain excluded", () => {
+    withLocationDisk((disk) => {
+      const input = inputFor(disk)
+      mkdirSync(join(input.userDataPath, "state"), { recursive: true })
+      input.eligibility = { ...input.eligibility, appStateRoot: join(input.userDataPath, "state") }
+      const plan = planPackageManagerCaches(input)
+      expect(plan.cacheEnv.GOCACHE).toBe(join(input.userDataPath, "package-managers", "go", "build"))
+      expect(planWriteApproval(input.eligibility, { absolute: input.userDataPath, directory: disk.home })).toMatchObject({ eligible: false, reason: "home-or-app-state" })
+    })
   })
   test("prepares and binds every cache before exposing one environment projection", () => {
     withLocationDisk((disk) => {
@@ -513,7 +523,7 @@ function harness(overrides: Partial<PlanProcessFenceDeps> = {}, existing = new S
     ...overrides,
   }
   const input: PlanProcessFenceInput = {
-    engineStorage: { dataHome: `${HOME}/.local/share/codepuppy/dev`, cacheHome: `${HOME}/.cache/codepuppy/dev`, stateHome: `${HOME}/.local/state/codepuppy/dev`, data: `${HOME}/.local/share/codepuppy/dev/opencode`, cache: `${HOME}/.cache/codepuppy/dev/opencode`, state: `${HOME}/.local/state/codepuppy/dev/opencode`, database: `${HOME}/.local/share/codepuppy/dev/opencode/opencode.db`, config: `${USER_DATA}/state/engine/engine-global` },
+    engineStorage: { dataHome: `${HOME}/.local/share/codepuppy/dev`, cacheHome: `${HOME}/.cache/codepuppy/dev`, stateHome: `${HOME}/.local/state/codepuppy/dev`, data: `${HOME}/.local/share/codepuppy/dev/opencode`, cache: `${HOME}/.cache/codepuppy/dev/opencode`, state: `${HOME}/.local/state/codepuppy/dev/opencode`, database: `${HOME}/.local/share/codepuppy/dev/opencode/opencode.db`, config: `${USER_DATA}/state/engine-global` },
     standaloneConfigDirectory: `${HOME}/.config/opencode`,
     userDataPath: USER_DATA,
     sidecarEnv: { HOME },
@@ -540,17 +550,18 @@ function ancestorsOf(anchors: string[]): string[] {
 describeDarwin("planProcessFence", () => {
   test("SPEC-stored-credentials-fence C1:存放点清单经 planCredentialStores 落到真实路径,渲染成 profile 最后两块(拒读拒写块 + 上级目录拒写块);日志带条数(存放点真实路径求不出 ⇒ planCredentialStores 抛:process-fence-credential-stores.test.ts)", () => {
     const h = harness()
-    h.input.credentialStores = credentialStores({ userDataPath: USER_DATA, officialRuntimeParent: OFFICIAL_RUNTIME })
+    h.input.credentialStores = credentialLayout({ userDataPath: USER_DATA, officialRuntimeParent: OFFICIAL_RUNTIME }).fence
     const plan = planProcessFence(h.input, h.deps)
-    const tail = plan.profile.trimEnd().split("\n").slice(-11)
+    const tail = plan.profile.slice(plan.profile.indexOf("(deny file-read* file-write*\n")).trimEnd().split("\n")
     expect(tail[0]).toBe("(deny file-read* file-write*")
-    expect(tail.slice(1, 10).map((line) => line.replace(/\)?\)\s*(;.*)?$/, "").trim())).toEqual([
-      `(subpath "${USER_DATA}/codepuppy-secrets"`, `(subpath "${USER_DATA}/codepuppy-mcp-secrets"`, `(literal "${USER_DATA}/codepuppy.env"`,
-      `(literal "${USER_DATA}/codepuppy-auth.json"`, `(literal "${USER_DATA}/codepuppy-pkce.json"`, `(literal "${USER_DATA}/codepuppy-byok-keys.json"`,
-      `(subpath "${USER_DATA}/Crashpad"`, `(subpath "${USER_DATA}/state/migrations"`, `(subpath "${OFFICIAL_RUNTIME}"`,
+    expect(tail.slice(1, 8).map((line) => line.replace(/\)?\)\s*(;.*)?$/, "").trim())).toEqual([
+      `(subpath "${USER_DATA}/credentials"`, `(subpath "${USER_DATA}/Crashpad"`,
+      `(subpath "${USER_DATA}/state/migrations"`,
+      `(literal "${USER_DATA}/codepuppy-auth.json"`, `(literal "${USER_DATA}/codepuppy-byok-keys.json"`, `(literal "${USER_DATA}/codepuppy.env"`,
+      `(subpath "${OFFICIAL_RUNTIME}"`,
     ])
-    expect(tail[10]!.startsWith("(deny file-write* ")).toBe(true)
-    expect(h.logs.some((l) => /credentialStores=9 rules/.test(l))).toBe(true)
+    expect(tail[8]!.startsWith("(deny file-write* ")).toBe(true)
+    expect(h.logs.some((l) => /credentialStores=7 rules/.test(l))).toBe(true)
   })
 
   test("正向:并集 = 默认 → recent → tab 栏;父目录 W4/W5 与受保护目录预建;addonPath 解析到 extraResources;日志一行账", () => {
@@ -564,11 +575,11 @@ describeDarwin("planProcessFence", () => {
     // SPEC-engine-config-fence I4:围栏冻结的每个目录节点在 fork 前已存在(引擎 Global 的 mkdir 只会得到 EEXIST);~/.opencode 谁都不建
     expect(h.made).toEqual([
       `${HOME}/.local/share/codepuppy/dev/opencode`, `${HOME}/.cache/codepuppy/dev/opencode`, `${HOME}/.local/state/codepuppy/dev/opencode`,
-      STATE_ROOT, GLOBAL, `${USER_DATA}/state/engine`, `${USER_DATA}/codepuppy-connections`, `${HOME}/.config/opencode`,
+      `${USER_DATA}/state`, `${USER_DATA}/cache`, `${USER_DATA}/codepuppy-connections`, `${USER_DATA}/runtimes/pinned-files`, `${USER_DATA}/runtimes/connector-launchers`, `${HOME}/.config/opencode`,
       // CF-11(片 ③):工具策略目录,像其它目录位置一样预建
       `${HOME}/.local/share/codepuppy/dev/opencode/codepuppy-tool-policy`,
     ])
-    expect(h.logs.some((l) => /process fence planned: workspaces=3 \(candidates=3, excluded=0, dropped=0\), egressProxyPort=4443, configFence=16 rules/.test(l))).toBe(true)
+    expect(h.logs.some((l) => /process fence planned: workspaces=3 \(candidates=3, excluded=0, dropped=0\), egressProxyPort=4443, configFence=12 rules/.test(l))).toBe(true)
     // `#1337`:计划里的 profile 带着那扇门(N4 = 传入的代理端口),不是别的端口
     expect(plan.profile).toContain('(allow network-outbound (remote ip "localhost:4443"))')
     expect(plan.profile).toContain("(deny network*)")
@@ -715,7 +726,7 @@ describeDarwin("planProcessFence", () => {
     const userPipe = `/private/tmp/${libreOfficeSingleInstancePipe(process.getuid!(), `${HOME}/Library/Application Support/LibreOffice/4`)}`
     expect(processFenceWriteRules(plan.profile).deny).toEqual([{ kind: "literal", value: userPipe }, ...cf.configFence.map(asRule), ...ancestorsOf(anchors).map((value) => ({ kind: "literal" as const, value }))])
     expect(plan.profile.indexOf("(deny file-write*\n", plan.profile.indexOf("(allow network-outbound"))).toBeGreaterThan(0)
-    expect(plan.configFenceRoots).toEqual([STATE_ROOT, GLOBAL, `${USER_DATA}/state/engine`, `${USER_DATA}/codepuppy-connections`, `${HOME}/.config/opencode`, `${HOME}/.opencode`, `${HOME}/.local/share/codepuppy/dev/opencode/codepuppy-tool-policy`])
+    expect(plan.configFenceRoots).toEqual([`${USER_DATA}/state`, `${USER_DATA}/cache`, `${USER_DATA}/codepuppy-connections`, `${USER_DATA}/runtimes/pinned-files`, `${USER_DATA}/runtimes/connector-launchers`, `${HOME}/.config/opencode`, `${HOME}/.opencode`, `${HOME}/.local/share/codepuppy/dev/opencode/codepuppy-tool-policy`])
     expect(plan.configFenceRoots).toEqual(cf.configFenceRoots)
   })
 
@@ -723,24 +734,24 @@ describeDarwin("planProcessFence", () => {
     const REAL_UD = "/Volumes/data/userdata"
     const TARGET = `${HOME}/dotfiles/engine-config`
     const realpath = (p: string) => {
-      if (p === `${USER_DATA}/state/engine`) return TARGET
-      if (p === `${USER_DATA}/codepuppy.env`) throw enoent(p)
+      if (p === `${USER_DATA}/state`) return TARGET
+      if (p === `${USER_DATA}/settings.json`) throw enoent(p)
       return p.startsWith(USER_DATA) ? REAL_UD + p.slice(USER_DATA.length) : p
     }
     const h = harness({ realpath })
     const plan = planProcessFence(h.input, h.deps)
     const deny = processFenceWriteRules(plan.profile).deny
     // 软链位置:链本身(真实上级目录 + 名字)与真实目标都在
-    expect(deny).toContainEqual({ kind: "subpath", value: `${REAL_UD}/state/engine` })
+    expect(deny).toContainEqual({ kind: "subpath", value: `${REAL_UD}/state` })
     expect(deny).toContainEqual({ kind: "subpath", value: TARGET })
     expect(plan.configFenceRoots).toContain(TARGET)
     // 不在盘上的 literal 只写「真实上级目录 + 名字」(literal 对尚不存在的文件同样挡住新建)
-    expect(deny).toContainEqual({ kind: "literal", value: `${REAL_UD}/codepuppy.env` })
+    expect(deny).toContainEqual({ kind: "literal", value: `${REAL_UD}/settings.json` })
     // 经软链的 userData:规则里只有真实路径;链路径只以节点出现在上级目录块里 —— 链节点本身与它上面配置路径上的目录(修订 2 B)
     expect(deny.filter((rule) => rule.kind !== "literal" && rule.value.includes(USER_DATA))).toEqual([])
     expect(deny.filter((rule) => rule.kind === "literal" && rule.value.includes(USER_DATA))).toEqual([{ kind: "literal", value: USER_DATA }])
     for (const node of [`${HOME}/Library/Application Support`, `${HOME}/Library`]) expect(deny).toContainEqual({ kind: "literal", value: node })
-    expect(deny).toContainEqual({ kind: "regex", value: "^/Volumes/data/userdata/[^/]+\\.[dD][aA][tT]$" })
+    expect(deny.some(rule => rule.kind === "regex")).toBe(false)
     // 别的 realpath 错误 ⇒ 抛(既有「计划失败 ⇒ 拒 fork」路径)
     const denied = harness({ realpath: (p) => { if (p === `${HOME}/opencode.json`) throw Object.assign(new Error("EACCES"), { code: "EACCES" }); return p } })
     expect(() => planProcessFence(denied.input, denied.deps)).toThrow(/EACCES/)
@@ -750,7 +761,7 @@ describeDarwin("planProcessFence", () => {
     const outside = harness({ codepuppyGlobalRoot: () => "/Volumes/dev/codepuppy-env" })
     outside.input.engineConfigDirectory = "/Volumes/cfg/opencode"
     const plan = planProcessFence(outside.input, outside.deps)
-    expect(plan.configFenceRoots).toEqual([STATE_ROOT, "/Volumes/dev/codepuppy-env", `${USER_DATA}/state/engine`, `${USER_DATA}/codepuppy-connections`, "/Volumes/cfg/opencode", `${HOME}/.config/opencode`, `${HOME}/.opencode`, `${HOME}/.local/share/codepuppy/dev/opencode/codepuppy-tool-policy`])
+    expect(plan.configFenceRoots).toEqual([`${USER_DATA}/state`, `${USER_DATA}/cache`, `${USER_DATA}/codepuppy-connections`, `${USER_DATA}/runtimes/pinned-files`, `${USER_DATA}/runtimes/connector-launchers`, "/Volumes/cfg/opencode", `${HOME}/.config/opencode`, `${HOME}/.opencode`, `${HOME}/.local/share/codepuppy/dev/opencode/codepuppy-tool-policy`])
     expect(outside.made).toContain("/Volumes/cfg/opencode")
     expect(outside.made.some((d) => d.endsWith("/.opencode"))).toBe(false)
   })
@@ -765,11 +776,11 @@ describeDarwin("planProcessFence", () => {
     expect(deny).toContainEqual({ kind: "literal", value: `${HOME}/secrets/cp.env` })
     expect(deny).toContainEqual({ kind: "literal", value: `${HOME}/secrets` })
     expect(processFenceWriteRules(unset.profile).deny.some((rule) => rule.value.includes("/secrets"))).toBe(false)
-    expect(set.logs.some((line) => /configFence=17 rules/.test(line))).toBe(true)
+    expect(set.logs.some((line) => /configFence=13 rules/.test(line))).toBe(true)
     // 与 <userData>/codepuppy.env 是同一份 ⇒ 不重复
     const same = harness()
-    same.input.envFile = `${USER_DATA}/codepuppy.env`
-    expect(processFenceWriteRules(planProcessFence(same.input, same.deps).profile).deny.filter((rule) => rule.value === `${USER_DATA}/codepuppy.env`)).toHaveLength(1)
+    same.input.envFile = `${USER_DATA}/settings.json`
+    expect(processFenceWriteRules(planProcessFence(same.input, same.deps).profile).deny.filter((rule) => rule.value === `${USER_DATA}/settings.json`)).toHaveLength(1)
     // 本身是软链 ⇒ 再加真实目标
     const linked = harness({ realpath: (p) => (p === `${HOME}/secrets/cp.env` ? `${HOME}/dotfiles/cp.env` : p) })
     linked.input.envFile = `${HOME}/secrets/cp.env`

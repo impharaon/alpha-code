@@ -1017,15 +1017,15 @@ describe("#315 review 回归:advisories 演进纪律 / 高水位 / 持久化失�
   test("advisories 持久化失败 → security 回退(不采信配着旧 deny-list 的新内容)", async () => {
     const k1 = genKey()
     await seedWithAdvisories(k1, [REC("adv-p-1")], 30)
-    // 让 state 原子写失败:预置同名 tmp 目录(writeFileSync 对目录报错)
-    const tmp = `${channelStatePath(dir)}.tmp-${process.pid}`
-    fs.mkdirSync(tmp, { recursive: true })
+    // The layer writer preserves a read-only owner directory; fail the real publication syscall.
+    const cacheDirectory = path.dirname(channelStatePath(dir))
+    fs.chmodSync(cacheDirectory, 0o500)
     const trust = trustDoc(k1)
     const payload = payloadOf("2.0.0")
     const doc2 = channelDoc(k1, payload, { sequence: 6 })
     const adv2 = advisoriesDocWith(k1, [REC("adv-p-1"), REC("adv-p-2")], 31)
     const r = await refreshChannelCatalog(dir, "stable", depsOf(serve(worldRoutes(trust, doc2, payload, k1, { advisories: adv2 })).fetchImpl, k1))
-    fs.rmSync(tmp, { recursive: true, force: true })
+    fs.chmodSync(cacheDirectory, 0o700)
     expect(r.source).toBe("cache")
     if (r.source !== "cache") throw new Error("unreachable")
     expect(r.error ?? "").toContain("persistence FAILED")

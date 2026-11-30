@@ -149,7 +149,7 @@ describe("`#1195` 生产注入面", () => {
     expect(decoded.disabled).toBeUndefined()
     expect(decoded.oauth).toBe(false)
     // 引用逐字面量重建(独立于生产的 secretFileRef 拼接也一致 —— 双轴)。
-    const expectedRef = `{file:${path.join(userData, "codepuppy-secrets", "CODEPUPPY_MCP_TOKEN")}}`
+    const expectedRef = `{file:${path.join(userData, "credentials/secrets", "CODEPUPPY_MCP_TOKEN")}}`
     expect(secretFileRef(userData, "CODEPUPPY_MCP_TOKEN")).toBe(expectedRef)
     expect(decoded.headers).toEqual({ Authorization: `Bearer ${expectedRef}` })
 

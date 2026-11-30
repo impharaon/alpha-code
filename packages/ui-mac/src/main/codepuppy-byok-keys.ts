@@ -17,7 +17,7 @@
 // The sidecar never sees values: buildCodePuppyModelConfig emits {file:} refs gated on file presence.
 // Changing a key takes effect on the next (re)fork (onChanged → structural respawn).
 
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { keychainBackend } from "./codepuppy-keychain-backend"
 import { computeByokEnvMutations } from "./codepuppy-byok-env"
@@ -25,9 +25,9 @@ import { customProviderSecretName } from "./codepuppy-secret-files"
 import { BYOK_ADAPTERS, byokAdapter } from "./byok-adapters"
 import { getLogger } from "./logging"
 import type { StoredSecretProbe } from "./keychain-name-migration"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 
-const FILE = USER_DATA_LAYOUT.byokKeys
 
 export type ByokStoreResult = { ok: true } | { ok: false; reason: string }
 
@@ -42,7 +42,7 @@ function warn(message: string, meta?: unknown) {
 }
 
 function filePath() {
-  return join(userDataPath, FILE)
+  return layoutPaths(userDataPath).byokKeys
 }
 
 /** keyEnv for a catalog BYOK provider (e.g. deepseek -> DEEPSEEK_API_KEY). undefined for off-catalog ids.
@@ -66,7 +66,7 @@ function persist(): ByokStoreResult {
     }
     mkdirSync(userDataPath, { recursive: true, mode: 0o700 })
     const enc = keychain.encryptString(JSON.stringify(keys)).toString("base64")
-    writeFileSync(filePath(), JSON.stringify({ v: 1, enc }), { encoding: "utf8", mode: 0o600 })
+    writeLayerFile(filePath(), JSON.stringify({ v: 1, enc }))
     chmodSync(filePath(), 0o600)
     return { ok: true }
   } catch (error) {
@@ -109,7 +109,7 @@ function load() {
  */
 export function probeByokVaultDecryption(dataPath: string): StoredSecretProbe {
   try {
-    return readVault(join(dataPath, FILE)).state
+    return readVault(layoutPaths(dataPath).byokKeys).state
   } catch {
     return "failed"
   }

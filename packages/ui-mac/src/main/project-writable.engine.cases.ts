@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { resolveEngineStoragePaths } from "./engine-paths"
 // Backend leg of V3/V4/V5. Production main listener/registry/IPC, real native module and child
@@ -15,7 +16,7 @@ import { planConfigFence, planProcessFence, planCredentialStores } from "./proce
 import { createWorkspaceWritableTracker } from "../renderer/codepuppy-ui/workspace-writable-core"
 import { workspaceReadonlyMessage } from "../renderer/codepuppy-ui/workspace-writable"
 import { setLocale } from "../renderer/i18n"
-import { credentialStores } from "./codepuppy-secret-files"
+import { credentialLayout } from "./codepuppy-secret-files"
 
 const run = process.env.CODEPUPPY_WRITABLE_TEST_ROOT!
 const A = join(run, "A"), B = join(run, "B"), C = join(run, "C"), D = join(run, "D"), E = join(run, "rewritten")
@@ -163,7 +164,7 @@ async function boot() {
     // Both planners take main's carried run set from the spawn input, as the production planner does.
     planFence: (input) => {
       const carried = input.carriedWorkspaces
-      if (useProductionPlanner) return preparedPlan = planProcessFence({standaloneConfigDirectory: join(protectedHome, ".config", "opencode"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => protectedHome)(), userDataPath: install }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => protectedHome)(), userDataPath: install }).database, config: join(protectedHome, ".config", "opencode") },  userDataPath: install, sidecarEnv: { XDG_STATE_HOME: join(install, "state") }, egressProxyPort: modelProxy.port!, addon: { packaged: true, resourcesPath: run, moduleDir: run, exists: existsSync }, carriedWorkspaces: carried, engineConfigDirectory: join(protectedHome, ".config", "opencode"), homebrewFence: [], credentialStores: credentialStores({ userDataPath: install }) }, {
+      if (useProductionPlanner) return preparedPlan = planProcessFence({standaloneConfigDirectory: join(protectedHome, ".config", "opencode"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => protectedHome)(), userDataPath: install }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => protectedHome)(), userDataPath: install }).database, config: join(protectedHome, ".config", "opencode") },  userDataPath: install, sidecarEnv: { XDG_STATE_HOME: join(install, "state") }, egressProxyPort: modelProxy.port!, addon: { packaged: true, resourcesPath: run, moduleDir: run, exists: existsSync }, carriedWorkspaces: carried, engineConfigDirectory: join(protectedHome, ".config", "opencode"), homebrewFence: [], credentialStores: credentialLayout({ userDataPath: install }).fence }, {
         homeDir: () => protectedHome, appStateRoot: () => join(run, "state"), codepuppyGlobalRoot: () => join(install, "state/env/dev"), defaultWorkspace: () => A,
         readWorkspaces: () => readWorkspaceTruthOrThrow(truthPath, { readFileSync }), realpath: realpathSync.native, isDirectory: (path) => { try { return readdirSync(path) !== undefined } catch { return false } },
         mkdirp: (path) => { mkdirSync(path, { recursive: true }) }, compile: () => ({ ok: true }), log: (line) => { log.push(line) },
@@ -176,7 +177,7 @@ async function boot() {
         {standaloneConfigDirectory: join(run, "user-config", "opencode"),  userDataPath: install, appStateRoot: join(run, "state"), codepuppyGlobalRoot: join(install, "state/env/dev"), engineConfigDirectory: join(run, "user-config", "opencode"), roots },
         { realpath: (path) => realpathSync.native(path), mkdirp: (path) => { mkdirSync(path, { recursive: true }) } },
       )
-      return { addonPath: addon, workspaces, configFenceRoots: fenceSet.configFenceRoots, profile: renderProcessFenceProfile({ workspaces, codepuppyGlobalRoot: join(install, "state/env/dev"), userDataPath: install, stateHome: join(install, "state"), roots, egressProxyPort: modelProxy.port!, configFence: fenceSet.configFence, homebrewFence: [], credentialStores: planCredentialStores(credentialStores({ userDataPath: install }), { realpath: (path) => realpathSync.native(path) }) }) }
+      return { addonPath: addon, workspaces, configFenceRoots: fenceSet.configFenceRoots, profile: renderProcessFenceProfile({ workspaces, codepuppyGlobalRoot: join(install, "state/env/dev"), userDataPath: install, stateHome: join(install, "state"), roots, egressProxyPort: modelProxy.port!, configFence: fenceSet.configFence, homebrewFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: install }).fence, { realpath: (path) => realpathSync.native(path) }) }) }
     },
     fork: ((_file: string, _args: string[], options: { env: Record<string, string> }) => {
       const peer = new EventEmitter() as EventEmitter & { pid: number; stdout: unknown; stderr: unknown; postMessage: (message: { type: string; id?: number; directory?: string }) => void; kill: () => void }
@@ -213,9 +214,9 @@ async function boot() {
 
 beforeAll(async () => {
   for (const directory of [A, B, C, D, E, join(run, "self-check-outside"), install, protectedHome, join(install, "home"), userData, join(run, "state/env/dev")]) mkdirSync(directory, { recursive: true })
-  writeWorkspaceTruth(truthPath, [A], { mkdirSync, writeFileSync, renameSync, rmSync })
+  writeWorkspaceTruth(truthPath, [A], { ...{ mkdirSync, writeFileSync, renameSync, rmSync }, writeLayerFile })
   tracker = bootFenceWorkspaceTruth({
-    truthPath, store: { tabs: [{ type: "draft", draftID: "a", server: "sidecar", directory: A }], recent: undefined, info: undefined }, fs: { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }, log: (line) => { log.push(line) },
+    truthPath, store: { tabs: [{ type: "draft", draftID: "a", server: "sidecar", directory: A }], recent: undefined, info: undefined }, fs: { ...{ readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }, writeLayerFile }, log: (line) => { log.push(line) },
     eligibility: { homeDir: protectedHome, appStateRoot: join(run, "state"), configFenceRoots: currentConfigFenceRoots, realpath: realpathSync.native, isDirectory: (directory) => { try { return readdirSync(directory) !== undefined } catch { return false } } },
     onWritableChanged: (change) => { record("changed", change); writable.invalidate(change); writable.observe(observation(change.directory)) },
   })
@@ -468,7 +469,7 @@ test("production planner and a new app start exclude a registered entry rebound 
   generation++
   useProductionPlanner = true
   await boot()
-  const fresh = await bootFenceWorkspaceTruth({ truthPath, store: { tabs: [{ type: "draft", draftID: "restored", server: "sidecar", directory }], recent: undefined, info: undefined }, fs: { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }, eligibility: { homeDir: protectedHome, appStateRoot: join(run, "state"), configFenceRoots: currentConfigFenceRoots, realpath: realpathSync.native, isDirectory: (path) => { try { return readdirSync(path) !== undefined } catch { return false } } }, log: (line) => { log.push(line) }, onWritableChanged: () => {} })
+  const fresh = await bootFenceWorkspaceTruth({ truthPath, store: { tabs: [{ type: "draft", draftID: "restored", server: "sidecar", directory }], recent: undefined, info: undefined }, fs: { ...{ readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }, writeLayerFile }, eligibility: { homeDir: protectedHome, appStateRoot: join(run, "state"), configFenceRoots: currentConfigFenceRoots, realpath: realpathSync.native, isDirectory: (path) => { try { return readdirSync(path) !== undefined } catch { return false } } }, log: (line) => { log.push(line) }, onWritableChanged: () => {} })
   const seeded = await fresh.userOpened.has("sidecar", directory)
   const result = await fresh.probeWrite({ server: "sidecar", directory }, listener)
   await write(directory, "planner-escape.txt")

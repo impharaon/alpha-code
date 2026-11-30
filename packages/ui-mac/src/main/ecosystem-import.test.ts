@@ -1,3 +1,5 @@
+import { configureUserDataPath } from "./user-data-path"
+import { layoutPaths } from "./user-data-layout"
 // REQ-063 — 外部生态继承 default-deny + consent 导入(检测/转换/记账纯逻辑,temp 目录)。
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
@@ -31,6 +33,7 @@ const ENV_KEYS = ["CODEPUPPY_ECOSYSTEM_INHERIT", "OPENCODE_DISABLE_EXTERNAL_SKIL
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-eco-"))
+  configureUserDataPath(tmp)
   for (const k of ENV_KEYS) {
     savedEnv[k] = process.env[k]
     delete process.env[k]
@@ -166,7 +169,7 @@ describe("记账 — 项目 prefs 版本化 + 全局 marker 一次性", () => {
     expect(readGlobalGateMarker()).toBeNull()
     writeGlobalGateMarker({ version: EXTERNAL_IMPORT_VERSION, decision: "imported", at: "2026-07-08T00:00:00Z", imported: ["graphify"] })
     expect(readGlobalGateMarker()?.decision).toBe("imported")
-    fs.writeFileSync(path.join(tmp, PROJECT_HIDDEN_DIR, "ecosystem-import.json"), "{corrupt")
+    fs.writeFileSync(layoutPaths(tmp).ecosystemImport, "{corrupt")
     expect(readGlobalGateMarker()).toBeNull()
   })
 })

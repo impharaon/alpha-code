@@ -1,3 +1,6 @@
+import { layoutPaths } from "./user-data-layout"
+import { desktopUserDataPath } from "./user-data-path"
+import { writeLayerFile } from "./layer-file"
 // ecosystem-import — REQ-063(ADR-024):外部生态继承 default-deny 的「同意 = 安装期转换导入」后端。
 //
 // 上游静默继承面只有两类(源码钉死,skill/index.ts:21-22 + instruction.ts:62-66):
@@ -161,15 +164,15 @@ export function importProjectClaudeMd(projectDir: string, claudeMdPath: string):
 
 /** 全局 CLAUDE.md → `<current-environment-root>/instructions/imported-claude-code.md`(sidecar 注入通道)。 */
 export function importGlobalClaudeMd(claudeMdPath: string): string {
-  const dir = path.join(codepuppyGlobalRoot(), "instructions")
-  fs.mkdirSync(dir, { recursive: true })
+  const dir = layoutPaths(desktopUserDataPath()).instructions
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const dest = path.join(dir, "imported-claude-code.md")
-  fs.writeFileSync(dest, fs.readFileSync(claudeMdPath, "utf8"))
+  writeLayerFile(dest, fs.readFileSync(claudeMdPath, "utf8"))
   return dest
 }
 
 /** `<current-environment-root>/instructions/*.md` 清单(sidecar injectCodePuppyConfig 消费;缺目录 = 空)。 */
-export function listCodePuppyInstructionFiles(root: string = codepuppyGlobalRoot()): string[] {
+export function listCodePuppyInstructionFiles(root: string = layoutPaths(desktopUserDataPath()).engine): string[] {
   const dir = path.join(root, "instructions")
   try {
     return fs
@@ -280,7 +283,7 @@ export type GlobalGateMarker = {
   skipped?: Array<{ name: string; reason: string }>
 }
 
-const markerPath = () => path.join(codepuppyGlobalRoot(), "ecosystem-import.json")
+const markerPath = () => layoutPaths(desktopUserDataPath()).ecosystemImport
 
 export function readGlobalGateMarker(): GlobalGateMarker | null {
   try {
@@ -292,8 +295,6 @@ export function readGlobalGateMarker(): GlobalGateMarker | null {
 }
 
 export function writeGlobalGateMarker(m: GlobalGateMarker): void {
-  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true })
-  const tmp = markerPath() + ".tmp"
-  fs.writeFileSync(tmp, JSON.stringify(m, null, 2))
-  fs.renameSync(tmp, markerPath())
+  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true, mode: 0o700 })
+  writeLayerFile(markerPath(), JSON.stringify(m, null, 2))
 }

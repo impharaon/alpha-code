@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 // Main owns the G4 factory document, explicit user last-good, identity/behavior and models base.
 // G4 loads before the explicit user layer and project configuration. Factory provider policies keep
 // their earlier authority; user commands keep normal explicit-layer precedence. Sidecar reads only.
@@ -34,12 +36,12 @@ export type ExplicitCommand = { template: string; description?: string; subagent
 export type ExplicitLayer = { policies: ExplicitPolicy[]; commands: Record<string, ExplicitCommand>; skills: string[] }
 
 export function explicitConfigPath(userDataPath: string): string {
-  return path.join(userDataPath, USER_DATA_LAYOUT.engineState, EXPLICIT_CONFIG_FILE)
+  return layoutPaths(userDataPath).engineConfig
 }
 
 /** 模型底表(#857):与显式文件同目录;main 写,sidecar 以「文件在」判这一代有没有底表。 */
 export function engineModelsPath(userDataPath: string): string {
-  return path.join(userDataPath, USER_DATA_LAYOUT.engineState, "models.json")
+  return layoutPaths(userDataPath).engineModels
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
@@ -77,10 +79,7 @@ export function writeFactoryConfig(file: string, layer: ExplicitLayer, root: str
 }
 
 function writeAtomic(file: string, text: string) {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  const temporary = `${file}.${process.pid}.tmp`
-  fs.writeFileSync(temporary, text, { mode: 0o600 })
-  fs.renameSync(temporary, file)
+  writeLayerFile(file, text)
 }
 
 function readUser(userConfig: string | undefined): string | undefined {
@@ -327,7 +326,7 @@ function governedModelsBase(config: { enabled_providers?: unknown; provider?: un
 }
 
 export function materializeGovernedModelsBase(userDataPath: string, config: CodePuppyModelConfig): string | undefined {
-  const dir = path.join(userDataPath, USER_DATA_LAYOUT.engineState)
+  const dir = layoutPaths(userDataPath).engine
   const modelsPath = engineModelsPath(userDataPath)
   const base = governedModelsBase(config)
   if (!Object.keys(base).length) {
@@ -335,7 +334,7 @@ export function materializeGovernedModelsBase(userDataPath: string, config: Code
     return undefined
   }
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
-  fs.writeFileSync(modelsPath, `${JSON.stringify(base, null, 2)}\n`, { mode: 0o600 })
+  writeLayerFile(modelsPath, `${JSON.stringify(base, null, 2)}\n`)
   return modelsPath
 }
 
@@ -361,12 +360,12 @@ export function writeEngineConfigFiles(input: {
 }): EngineConfigFiles {
   // 引擎配置目录 0700(模型底表与显式文件都在里面)。生产顺序里计划器先按 umask 预建了它(planConfigFence),mkdir 的 mode 不再起作用,
   // 所以建完再收一次权限(同 codepuppy-connection-store.ts 的写法)。
-  const engineConfigDirectory = path.join(input.userDataPath, USER_DATA_LAYOUT.engineState)
+  const engineConfigDirectory = layoutPaths(input.userDataPath).engine
   fs.mkdirSync(engineConfigDirectory, { recursive: true, mode: 0o700 })
   fs.chmodSync(engineConfigDirectory, 0o700)
   if (input.userConfig !== undefined) {
-    fs.mkdirSync(path.dirname(input.userConfig), { recursive: true })
-    if (!fs.existsSync(input.userConfig)) fs.writeFileSync(input.userConfig, SEED_DOCUMENT)
+    fs.mkdirSync(path.dirname(input.userConfig), { recursive: true, mode: 0o700 })
+    if (!fs.existsSync(input.userConfig)) writeLayerFile(input.userConfig, SEED_DOCUMENT)
   }
   const explicitConfig = explicitConfigPath(input.userDataPath)
   const { userError } = writeUserEngineConfig(explicitConfig, input.userConfig, input.normalize, input.root)
@@ -407,10 +406,10 @@ export function writeEngineConfigForFork(bootstrap: CodePuppyBootstrap, credenti
   applyWebSearchDenies(denyProbe, { killSwitch: bootstrap.webSearch.killSwitch, platformPays: cloud.platformPays }, () => {})
   const denied = (tool: string) => denyProbe.permissions?.some(rule => rule.action === tool && rule.effect === "deny") === true
   const instructions = [
-    ...(!bootstrap.switches.identityDisabled ? [[USER_DATA_LAYOUT.identity, buildCodePuppyIdentity(buildCodePuppyCapabilities({ localWebSearch: !denied(LOCAL_WEB_SEARCH_TOOL_ID), cloudWebSearch: !denied(CLOUD_WEB_SEARCH_TOOL_ID) && cloud.enabled, cloudDispatch: cloud.platformPays }))]] : []),
-    ...(!bootstrap.switches.behaviorDisabled ? [[USER_DATA_LAYOUT.behavior, CODEPUPPY_BEHAVIOR_MD]] : []),
+    ...(!bootstrap.switches.identityDisabled ? [[layoutPaths(bootstrap.paths.userData).identity, buildCodePuppyIdentity(buildCodePuppyCapabilities({ localWebSearch: !denied(LOCAL_WEB_SEARCH_TOOL_ID), cloudWebSearch: !denied(CLOUD_WEB_SEARCH_TOOL_ID) && cloud.enabled, cloudDispatch: cloud.platformPays }))]] : []),
+    ...(!bootstrap.switches.behaviorDisabled ? [[layoutPaths(bootstrap.paths.userData).behavior, CODEPUPPY_BEHAVIOR_MD]] : []),
   ]
-  for (const [name, body] of instructions) writeAtomic(path.join(bootstrap.paths.userData, USER_DATA_LAYOUT.engineState, name!), body!)
+  for (const [name, body] of instructions) writeLayerFile(name!, body!)
   const legacyExplicit = path.join(bootstrap.paths.userData, USER_DATA_LAYOUT.engineConfig, "codepuppy-explicit.json")
   if (fs.existsSync(legacyExplicit)) fs.rmSync(legacyExplicit)
   const files = writeEngineConfigFiles({ userDataPath: bootstrap.paths.userData, root, normalize, configDirectory: bootstrap.paths.engineConfigDirectory, ...(userConfig ? { userConfig } : {}), layer, models })

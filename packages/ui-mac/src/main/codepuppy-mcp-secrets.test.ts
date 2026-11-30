@@ -24,7 +24,7 @@ import {
   writeMcpSecret,
   writeMcpSecretVersioned,
 } from "./codepuppy-mcp-secrets"
-import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 import { attachCredentialPublication, type CredentialsMessage } from "./sidecar-credentials"
 
 let userData = ""
@@ -35,7 +35,7 @@ afterEach(() => {
   fs.rmSync(userData, { recursive: true, force: true })
 })
 
-const secretFile = (server: string, v: string) => path.join(userData, "codepuppy-mcp-secrets", server, v)
+const secretFile = (server: string, v: string) => path.join(userData, "credentials/mcp", server, v)
 
 describe("writeMcpSecret", () => {
   test("writes 0600 and returns a {file:} ref to the abs path", () => {
@@ -71,7 +71,7 @@ describe("isFileRef / mcpSecretRef", () => {
 
 // ── #378(Codex 裁决 Q1):版本化布局 —— 只增不覆盖、硬化写、纯替换、引用收集、锁内 GC ──────────
 
-const verFile = (server: string, verId: string, v: string) => path.join(userData, "codepuppy-mcp-secrets", server, verId, v)
+const verFile = (server: string, verId: string, v: string) => path.join(userData, "credentials/mcp", server, verId, v)
 const strMap = (v: unknown): Record<string, string> => {
   if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("not a string map")
   return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, String(x)]))
@@ -91,7 +91,7 @@ describe("writeMcpSecretVersioned — 硬化写(tmp→rename、0600/0700、lstat
   // secrets design v3.6 §4.3.2: a store write is the registration point; the current generation gets the whole table at once.
   test("a successful write publishes the table with the new value; a refused write publishes nothing", () => {
     const posted: CredentialsMessage[] = []
-    const port = attachCredentialPublication({ table: () => readCredentialTable(credentialStores({ userDataPath: userData })), post: (message) => void posted.push(message) })
+    const port = attachCredentialPublication({ table: () => readCredentialTable(credentialLayout({ userDataPath: userData }).tables), post: (message) => void posted.push(message) })
     try {
       const vid = newMcpSecretVersionId()
       expect(writeMcpSecretVersioned(userData, "srv", vid, "OK", "").ok).toBe(false)
@@ -117,8 +117,8 @@ describe("writeMcpSecretVersioned — 硬化写(tmp→rename、0600/0700、lstat
     const outside = path.join(userData, "outside")
     fs.mkdirSync(outside, { recursive: true, mode: 0o755 })
     fs.chmodSync(outside, 0o755)
-    fs.mkdirSync(path.join(userData, "codepuppy-mcp-secrets"), { recursive: true })
-    fs.symlinkSync(outside, path.join(userData, "codepuppy-mcp-secrets", "linked"))
+    fs.mkdirSync(path.join(userData, "credentials/mcp"), { recursive: true })
+    fs.symlinkSync(outside, path.join(userData, "credentials/mcp", "linked"))
     const r = writeMcpSecretVersioned(userData, "linked", newMcpSecretVersionId(), "V", "x")
     expect(r.ok).toBe(false)
     if (!r.ok) expect(r.reason).toContain("symlink")
@@ -133,7 +133,7 @@ describe("writeMcpSecretVersioned — 硬化写(tmp→rename、0600/0700、lstat
     const again = claimMcpSecretVersionDir(userData, "s", vid)
     expect(again.ok).toBe(false)
     if (!again.ok) expect(again.exists).toBe(true)
-    expect(fs.statSync(path.join(userData, "codepuppy-mcp-secrets", "s", vid)).mode & 0o777).toBe(0o700)
+    expect(fs.statSync(path.join(userData, "credentials/mcp", "s", vid)).mode & 0o777).toBe(0o700)
     // 认领 + 写:既有版本内容不被后续安装触碰
     writeMcpSecretVersioned(userData, "s", vid, "TOK", "v1")
     const vid2 = newMcpSecretVersionId()
@@ -152,7 +152,7 @@ describe("writeMcpSecretVersioned — 硬化写(tmp→rename、0600/0700、lstat
     // removeMcpSecretVersionDir 只删指定版本
     expect(removeMcpSecretVersionDir(userData, "s", v2).ok).toBe(true)
     expect(fs.existsSync(verFile("s", v1, "TOK"))).toBe(true)
-    expect(fs.existsSync(path.join(userData, "codepuppy-mcp-secrets", "s", v2))).toBe(false)
+    expect(fs.existsSync(path.join(userData, "credentials/mcp", "s", v2))).toBe(false)
   })
 })
 
@@ -227,7 +227,7 @@ describe("gcMcpSecretVersionsLocked — 引用对账 + 宽限", () => {
     writeMcpSecretVersioned(userData, "s", vDrop, "TOK", "drop")
     writeMcpSecretVersioned(userData, "s", vFresh, "TOK", "fresh")
     writeMcpSecret(userData, "s", "LEGACY_FLAT", "legacy") // flat 布局残留
-    const sDir = path.join(userData, "codepuppy-mcp-secrets", "s")
+    const sDir = path.join(userData, "credentials/mcp", "s")
     fs.mkdirSync(`${sDir}.bak-deadbeef`, { recursive: true }) // 历史快照 = 兄弟级(r3/r4)
     fs.writeFileSync(path.join(sDir, "unknown.file!"), "x") // 未知名(不匹配 SAFE_VAR/版本)
     for (const p of [path.join(sDir, vKeep), path.join(sDir, vDrop), path.join(sDir, "LEGACY_FLAT"), `${sDir}.bak-deadbeef`]) age(p)
@@ -243,7 +243,7 @@ describe("gcMcpSecretVersionsLocked — 引用对账 + 宽限", () => {
   })
 
   test("r3:兄弟级 <server>.bak-* 历史快照 —— GC 过宽限收、卸载连带吊销", () => {
-    const base = path.join(userData, "codepuppy-mcp-secrets")
+    const base = path.join(userData, "credentials/mcp")
     const bak = path.join(base, "s.bak-deadbeef")
     fs.mkdirSync(bak, { recursive: true })
     fs.writeFileSync(path.join(bak, "TOK"), "old-secret")
@@ -280,7 +280,7 @@ describe("gcMcpSecretVersionsLocked — 引用对账 + 宽限", () => {
     const vid = newMcpSecretVersionId()
     writeMcpSecretVersioned(userData, "s", vid, "TOK", "v")
     const old2 = new Date(Date.now() - 3600_000)
-    fs.utimesSync(path.join(userData, "codepuppy-mcp-secrets", "s", vid), old2, old2)
+    fs.utimesSync(path.join(userData, "credentials/mcp", "s", vid), old2, old2)
     // 别名链:引用指向 symlink,symlink 指向真实版本文件
     const aliasDir = path.join(userData, "alias")
     fs.mkdirSync(aliasDir, { recursive: true })
@@ -295,7 +295,7 @@ describe("gcMcpSecretVersionsLocked — 引用对账 + 宽限", () => {
     if (typeof process.getuid === "function" && process.getuid() === 0) return // root 无视权限,场景不可构造
     const vid = newMcpSecretVersionId()
     writeMcpSecretVersioned(userData, "s", vid, "TOK", "v")
-    age(path.join(userData, "codepuppy-mcp-secrets", "s", vid)) // 未引用 + 过宽限 = 正常应收
+    age(path.join(userData, "credentials/mcp", "s", vid)) // 未引用 + 过宽限 = 正常应收
     const lockedDir = path.join(userData, "locked")
     fs.mkdirSync(lockedDir, { recursive: true })
     const unresolvable = path.join(lockedDir, "ref")
@@ -320,7 +320,7 @@ describe("gcMcpSecretVersionsLocked — 引用对账 + 宽限", () => {
     const vid = newMcpSecretVersionId()
     writeMcpSecretVersioned(userData, "s", vid, "A", "1")
     writeMcpSecretVersioned(userData, "s", vid, "B", "2")
-    age(path.join(userData, "codepuppy-mcp-secrets", "s", vid))
+    age(path.join(userData, "credentials/mcp", "s", vid))
     const r = gcMcpSecretVersionsLocked(userData, "s", [verFile("s", vid, "B")])
     expect(r.removed).toEqual([])
     expect(fs.existsSync(verFile("s", vid, "A"))).toBe(true)
@@ -425,7 +425,7 @@ describe("removeMcpServerSecrets", () => {
     const vid = newMcpSecretVersionId()
     writeMcpSecretVersioned(userData, "github", vid, "TOKEN", "v")
     removeMcpServerSecrets(userData, "github")
-    expect(fs.existsSync(path.join(userData, "codepuppy-mcp-secrets", "github"))).toBe(false)
+    expect(fs.existsSync(path.join(userData, "credentials/mcp", "github"))).toBe(false)
   })
 })
 
@@ -483,7 +483,7 @@ describe("removeUnreferencedMcpSecretVersion — #712 prepared resource 释放�
       // 不可判的那条排在**最后**,前面两条都完全可判 —— 「只看第一条引用的身份」必须转红。
       const r = removeUnreferencedMcpSecretVersion(userData, "s", vid, [
         path.join(userData, "plainly-absent"),
-        path.join(userData, "codepuppy-mcp-secrets"),
+        path.join(userData, "credentials/mcp"),
         path.join(lockedDir, "ref"),
       ])
       expect(r.ok).toBe(false)

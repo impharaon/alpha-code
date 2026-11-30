@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { engineStoragePaths } from "./engine-paths"
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
@@ -93,9 +94,9 @@ describe("planDanglingSweep", () => {
   })
 
   test("strips only {file:} values resolved inside a guard root", () => {
-    const guarded = join(roots.userData, "codepuppy-mcp-secrets", "demo", "TOKEN")
+    const guarded = join(layoutPaths(roots.userData).mcpSecrets, "demo", "TOKEN")
     const foreign = join(temporary, "user-secrets", "TOKEN")
-    const relativeGuarded = relative(roots.codepuppyGlobal, join(roots.userData, "codepuppy-mcp-secrets", "demo", "RELATIVE"))
+    const relativeGuarded = relative(roots.codepuppyGlobal, join(layoutPaths(roots.userData).mcpSecrets, "demo", "RELATIVE"))
     const resolvedRelative = resolve(roots.codepuppyGlobal, relativeGuarded)
     const plan = planDanglingSweep(
       {
@@ -125,8 +126,8 @@ describe("planDanglingSweep", () => {
   })
 
   test("keeps an EACCES/uncertain reference for fail-closed enforcement", () => {
-    const guarded = join(roots.userData, "codepuppy-mcp-secrets", "demo", "TOKEN")
-    const absent = join(roots.userData, "codepuppy-mcp-secrets", "demo", "ABSENT")
+    const guarded = join(layoutPaths(roots.userData).mcpSecrets, "demo", "TOKEN")
+    const absent = join(layoutPaths(roots.userData).mcpSecrets, "demo", "ABSENT")
     const plan = planDanglingSweep(
       { mcp: { demo: { environment: { TOKEN: `{file:${guarded}}:{file:${absent}}` } } } },
       {
@@ -183,8 +184,8 @@ describe("config target safety and writes", () => {
   })
 
   test("trailing-comma configs match engine parsing for healthy and dangling refs", () => {
-    const live = join(roots.userData, "codepuppy-mcp-secrets", "demo", "LIVE")
-    const dangling = join(roots.userData, "codepuppy-mcp-secrets", "demo", "GONE")
+    const live = join(layoutPaths(roots.userData).mcpSecrets, "demo", "LIVE")
+    const dangling = join(layoutPaths(roots.userData).mcpSecrets, "demo", "GONE")
     const target = join(roots.codepuppyGlobal, "codepuppy.jsonc")
     mkdirSync(dirname(live), { recursive: true })
     writeFileSync(live, "secret")
@@ -400,8 +401,8 @@ describe("config target safety and writes", () => {
 // `data-clear-boot.ts` 里那次 sweep 调用整段删掉,它仍然全绿(本仓假闸形态⑧)。
 // 生产接线的判据在 `subprocess-cases.test.ts`。
 test("credential-level clear leaves codepuppy.jsonc with no guarded dangling refs and preserves the mcp leaf", () => {
-  const plugin = join(roots.userData, "codepuppy-secrets", "plugin.js")
-  const secret = join(roots.userData, "codepuppy-mcp-secrets", "demo", "TOKEN")
+  const plugin = join(layoutPaths(roots.userData).secrets, "plugin.js")
+  const secret = join(layoutPaths(roots.userData).mcpSecrets, "demo", "TOKEN")
   mkdirSync(dirname(plugin), { recursive: true })
   mkdirSync(dirname(secret), { recursive: true })
   writeFileSync(plugin, "export default {}")

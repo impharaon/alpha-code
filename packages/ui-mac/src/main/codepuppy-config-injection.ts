@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 // #607:注入组合体的执行级可测面。injectCodePuppyConfig 与 materializeV2EngineConfig 从
 // sidecar.ts 逐字搬来(含那层函数级 catch)。#613:catch 仍在(裸崩溃是票面明令禁止的另一种谎),
 // 但失败不再只是进程内一行 warn —— 结果作为返回值交给 sidecar.ts,随 ready IPC 上报 main,
@@ -278,14 +279,14 @@ export function injectCodePuppyConfig(
     // ADR-053: main wrote these documents before fork; the fenced sidecar only consumes their paths.
     config.instructions = [
       ...(Array.isArray(config.instructions) ? config.instructions : []),
-      ...(wantIdentity ? [path.join(userDataPath, USER_DATA_LAYOUT.engineState, USER_DATA_LAYOUT.identity)] : []),
-      ...(wantBehavior ? [path.join(userDataPath, USER_DATA_LAYOUT.engineState, USER_DATA_LAYOUT.behavior)] : []),
+      ...(wantIdentity ? [layoutPaths(userDataPath).identity] : []),
+      ...(wantBehavior ? [layoutPaths(userDataPath).behavior] : []),
     ]
 
     // REQ-063:`<current-environment-root>/instructions/*.md` = 用户经导入门转换的全局指令(如 ~/.claude/CLAUDE.md
     // 快照)。存在即注入 —— 它们只在用户显式「导入」后出现,是 alpha 原生资产(非继承通道)。
     try {
-      const instrDir = path.join(codepuppyGlobalRoot(), "instructions")
+      const instrDir = layoutPaths(userDataPath).instructions
       const imported = fs.existsSync(instrDir)
         ? fs
             .readdirSync(instrDir)

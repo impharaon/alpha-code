@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -39,7 +41,7 @@ describe("loadCodePuppySecrets — runtime injection keys (#1850)", () => {
 
   test("codepuppy.env fills the user's own keys and refuses every injection key, naming them in the log", () => {
     const lines = [...Object.entries(ordinary), ...Object.entries(injection)].map(([key, value], index) => (index % 2 ? `export ${key}="${value}"` : `${key}=${value}`))
-    writeFileSync(join(userData, "codepuppy.env"), lines.join("\n") + "\n")
+    writeLayerFile(layoutPaths(userData).envFile, lines.join("\n") + "\n")
     const log: string[] = []
     loadCodePuppySecrets(userData, { log: (line) => log.push(line) })
     for (const [key, value] of Object.entries(ordinary)) expect(process.env[key]).toBe(value)

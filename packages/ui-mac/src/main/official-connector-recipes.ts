@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { desktopUserDataPath } from "./user-data-path"
 // Closed official recipes and read-only install prerequisites (also used by Catalog evaluation).
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -49,7 +51,7 @@ export function officialRuntimeParent(root: string) {
   if (!base) throw officialConnectorFailure()
   // Read the main-only workspace truth at this synchronous secret boundary. Importing the
   // tracker also imports renderer contract checks through tabs-preclean (Window.api order).
-  const truthPath = join(base.casBaseRoot, "fence-workspaces", `${base.environment}.json`)
+  const truthPath = layoutPaths(desktopUserDataPath()).workspaces
   if (existsSync(truthPath)) {
     const truth = JSON.parse(readFileSync(truthPath, "utf8"))
     if (

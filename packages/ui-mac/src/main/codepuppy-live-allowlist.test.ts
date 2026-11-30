@@ -23,6 +23,7 @@ import {
 let tmp = ""
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-catalog-snapshot-"))
+  fs.mkdirSync(path.dirname(liveAllowlistPath(tmp)), { recursive: true })
 })
 afterEach(() => {
   fs.rmSync(tmp, { recursive: true, force: true })
@@ -142,7 +143,7 @@ describe("write → read 回路(写侧与读侧共用同一个校验函数)", ()
 
   test("写入是原子的:目录里不留 tmp 残片", () => {
     writeCatalogSnapshot(tmp, valid())
-    expect(fs.readdirSync(tmp)).toEqual(["codepuppy-live-models.json"])
+    expect(fs.readdirSync(path.dirname(liveAllowlistPath(tmp)))).toEqual([path.basename(liveAllowlistPath(tmp))])
   })
 })
 

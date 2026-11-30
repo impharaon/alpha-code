@@ -1,3 +1,4 @@
+import { desktopUserDataPath } from "./user-data-path"
 // `#1392`(`#1383` 基线 §四 子票 2)—— 自定义节点真源的**生产读取绑定**:把 `#1391` 的严格读端(custom-provider-truth.ts,
 // fs 与日志都靠注入)接到真实的文件系统与「这个进程知道的环境根」上。注入面(codepuppy-models.ts)、fork 前的密钥物化与
 // 出网派生(server.ts)、添加 / 删除(provider-lifecycle.ts)都从这里取记录 —— 一处真源、一处解析,不留镜像。
@@ -32,7 +33,7 @@ export type CustomProviderTruthLocation =
 export function resolveCustomProviderTruthLocation(): CustomProviderTruthLocation {
   const base = resolveCodePuppyStateBase("custom-provider truth")
   if (!base.ok) return base
-  return { ok: true, path: customProviderTruthPath(base.casBaseRoot, base.environment), casBaseRoot: base.casBaseRoot, environment: base.environment }
+  return { ok: true, path: customProviderTruthPath(desktopUserDataPath()), casBaseRoot: base.casBaseRoot, environment: base.environment }
 }
 
 export type CustomProviderTruthLookup = CustomProviderTruthRead | { ok: false; reason: string; unresolved: true }

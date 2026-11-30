@@ -10,7 +10,7 @@ import { dirname } from "node:path"
 import { MCP_SERVER_TRUTH_VERSION, canonicalMcpServerRecord, invalidMcpServerList, type McpServerRecord } from "./mcp-server-truth"
 
 export type McpServerTruthWriteFs = {
-  mkdirSync: (path: string, options: { recursive: true }) => unknown
+  mkdirSync: (path: string, options: { recursive: true; mode: number }) => unknown
   writeFileSync: (path: string, data: string) => void
   renameSync: (from: string, to: string) => void
   rmSync: (path: string, options: { force: true }) => void
@@ -23,7 +23,7 @@ export function writeMcpServerTruth(path: string, servers: readonly McpServerRec
   const bad = invalidMcpServerList(servers)
   if (bad) throw new Error(`remote MCP servers: refusing to write ${path} — ${bad}`)
   const text = JSON.stringify({ v: MCP_SERVER_TRUTH_VERSION, servers: servers.map(canonicalMcpServerRecord) }) + "\n"
-  fs.mkdirSync(dirname(path), { recursive: true })
+  fs.mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   const tmp = `${path}.${process.pid}.${++tmpSeq}.tmp`
   try {
     fs.writeFileSync(tmp, text)

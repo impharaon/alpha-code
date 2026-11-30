@@ -238,7 +238,7 @@ const { readMcpLeafStrict } = await import("../src/main/ext-config")
 const { findRecordV2 } = await import("../src/main/ext-receipt-v2")
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({
+initCodePuppyEnvironment({ userDataPath: tmp + "/userData",
   isPackaged: false,
   channel: "dev",
   appDataDir: tmp,
@@ -317,7 +317,7 @@ test("the real ext-install-catalog IPC installs a secret-bearing MCP package thr
   expect(builderCalls.mcp - before.mcp).toBe(1)
   expect(builderCalls.agent - before.agent).toBe(0)
   const root = getCodePuppyEnvironment().mutableRoot
-  const serverDir = join(userData, "codepuppy-mcp-secrets", "wired-mcp")
+  const serverDir = join(userData, "credentials", "mcp", "wired-mcp")
   const versions = readdirSync(serverDir)
   expect(versions).toHaveLength(1)
   const secretFile = join(serverDir, versions[0]!, "A_KEY")
@@ -344,7 +344,7 @@ test("reinstalling an already-registered MCP package keeps the ledger exemption 
   expect(liveLeaf.ok && liveLeaf.value).toBeTruthy()
   expect(findRecordV2(root, "mcp", "wired-mcp")).toBeTruthy()
 
-  const serverDir = join(userData, "codepuppy-mcp-secrets", "wired-mcp")
+  const serverDir = join(userData, "credentials", "mcp", "wired-mcp")
   const versionsBefore = readdirSync(serverDir)
   const before = { ...builderCalls }
   const txRunsBefore = txCalls.runs

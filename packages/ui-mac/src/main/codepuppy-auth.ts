@@ -16,7 +16,7 @@
 // dev:DEV_PLATFORM_TOKEN 把"已登录 + platform"静态短路,跳过 ①②(doc §A,不等 web)。
 
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { app, safeStorage, shell, type BrowserWindow } from "electron"
 import {
@@ -37,7 +37,8 @@ import { errorOutcome, markStartupTimeline } from "./startup-timeline"
 import type { HotApplyOutcome } from "./codepuppy-secret-files"
 import type { SidecarRespawnTrigger } from "./sidecar-lifecycle"
 import type { StoredSecretProbe } from "./keychain-name-migration"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 
 export { parseAccessTokenIdentity } from "./codepuppy-auth-identity"
 
@@ -133,7 +134,6 @@ const AUTH_ENV_PURPOSES = [
 // 不并认。回调地址由路由清单派生(`codepuppy://auth/callback`),打包协议声明取同一份清单。
 const CLIENT_ID = "codepuppy"
 const REDIRECT_URI = deepLinkFor.authCallback()
-const AUTH_FILE = USER_DATA_LAYOUT.auth
 
 // Endpoints come from the resolver (codepuppy-endpoints.ts): env override > userData pin > login discovery
 // > shared/codepuppy-config default. webBase = alpha-web (C, identity/login/token).
@@ -192,25 +192,17 @@ function warn(message: string, meta?: unknown) {
 }
 
 function authFilePath() {
-  return join(userDataPath, AUTH_FILE)
+  return layoutPaths(userDataPath).auth
 }
 
 function persist() {
   try {
-    // Credentials → owner-only perms (0o600 file, 0o700 dir). Matters most for the no-keychain
-    // fallback (plaintext tokens), but apply to both so another local account can't read the file.
-    mkdirSync(userDataPath, { recursive: true, mode: 0o700 })
-    const json = JSON.stringify(stored)
-    if (safeStorage.isEncryptionAvailable()) {
-      const enc = safeStorage.encryptString(json).toString("base64")
-      writeFileSync(authFilePath(), JSON.stringify({ v: 1, enc }), { encoding: "utf8", mode: 0o600 })
-    } else {
-      // No OS keychain (e.g. headless Linux): tokens are short-lived; flag the fallback loudly.
-      warn("codepuppy-auth: safeStorage unavailable, persisting auth without encryption")
-      writeFileSync(authFilePath(), JSON.stringify({ v: 1, plain: json }), { encoding: "utf8", mode: 0o600 })
+    if (!safeStorage.isEncryptionAvailable()) {
+      warn("codepuppy-auth: safeStorage unavailable, keeping auth in memory only")
+      return
     }
-    // mode on writeFileSync only applies when CREATING the file — chmod to tighten a pre-existing one.
-    chmodSync(authFilePath(), 0o600)
+    const enc = safeStorage.encryptString(JSON.stringify(stored)).toString("base64")
+    writeLayerFile(authFilePath(), JSON.stringify({ v: 1, enc }))
   } catch (error) {
     warn("codepuppy-auth: persist failed", error)
   }
@@ -245,7 +237,7 @@ function load() {
  */
 export function probeStoredAuthDecryption(dataPath: string): StoredSecretProbe {
   try {
-    const read = readStoredAuth(join(dataPath, AUTH_FILE))
+    const read = readStoredAuth(layoutPaths(dataPath).auth)
     return read.state === "corrupt" ? "absent" : read.state
   } catch {
     return "failed"
@@ -275,7 +267,7 @@ function readStoredAuth(
     return { state: "corrupt", error }
   }
   if (parsed === null) return { state: "corrupt", error: new Error("credential envelope is null") }
-  if (!parsed.enc) return { state: "unencrypted", json: parsed.plain }
+  if (parsed.v !== 1 || typeof parsed.enc !== "string" || "plain" in parsed) return { state: "absent" }
   if (!safeStorage.isEncryptionAvailable()) return { state: "failed" }
   return { state: "decrypted", json: safeStorage.decryptString(Buffer.from(parsed.enc, "base64")) }
 }
@@ -527,12 +519,11 @@ function base64url(buf: Buffer) {
 // PKCE(verifier+state)落盘,使其跨「app 冷启动/重启」存活:授权回调若把 app 从未运行状态
 // 唤醒(macOS open-url 冷启动),内存里的 pkce 为空会误判 state mismatch。文件短命、单次、用后即删。
 function pkceFilePath() {
-  return join(userDataPath, USER_DATA_LAYOUT.pkce)
+  return layoutPaths(userDataPath).pkce
 }
 function savePkce(p: { verifier: string; state: string }) {
   try {
-    mkdirSync(userDataPath, { recursive: true, mode: 0o700 })
-    writeFileSync(pkceFilePath(), JSON.stringify(p), { encoding: "utf8", mode: 0o600 })
+    writeLayerFile(pkceFilePath(), JSON.stringify(p))
   } catch (error) {
     warn("codepuppy-auth: pkce persist failed", error)
   }

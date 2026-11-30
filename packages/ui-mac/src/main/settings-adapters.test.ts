@@ -1,3 +1,6 @@
+import { createLayerStore } from "./layer-store"
+import { layoutPaths } from "./user-data-layout"
+import { SETTINGS_STORE, UPDATER_STORE, NEW_LAYOUT_SEEDED_KEY, CLOUD_PENDING_RUNS_KEY } from "./store-keys"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import {
   closeSync,
@@ -75,8 +78,9 @@ function readInChild(file: string) {
 }
 
 function writeAuthority(file: string, raw: unknown, extra: Record<string, unknown> = {}) {
+  if (typeof raw === "string") { try { raw = JSON.parse(raw) } catch {} }
   mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, JSON.stringify({ ...extra, [RENDERER_SETTINGS_KEY]: raw }, null, "\t"))
+  writeFileSync(file, JSON.stringify({ v: 1, ...extra, ui: raw }, null, "\t"))
 }
 
 function readDocument(file: string) {
@@ -120,7 +124,7 @@ describe("Settings typed adapter", () => {
 
   beforeEach(() => {
     userData = mkdtempSync(join(tmpdir(), "req090-settings-"))
-    file = join(userData, "default.dat")
+    file = join(userData, "settings.json")
   })
 
   afterEach(() => {
@@ -614,12 +618,45 @@ describe("Settings typed adapter", () => {
     expect(readInChild(file).ok).toBe(true)
   })
 
-  test("real file read failures return only a stable redacted code", () => {
+  test("an unreadable settings document is quarantined and starts with defaults", () => {
     mkdirSync(file)
     const result = createSettingsAdapter(file).read()
-    expect(result).toEqual({ ok: false, code: "read-failed" })
+    expect(result.ok).toBe(true)
+    if (result.ok) expect(result.value).toEqual(CODEPUPPY_SETTINGS_DEFAULTS)
+    expect(readdirSync(userData).some(name => name.startsWith("settings.json.corrupt-"))).toBe(true)
     expect(JSON.stringify(result)).not.toContain(userData)
   })
+})
+
+test("layer stores preserve Settings siblings and route one-time flags and renderer memory to state", () => {
+  const userData = mkdtempSync(join(tmpdir(), "layer-stores-"))
+  try {
+    const store = createLayerStore(userData, SETTINGS_STORE)
+    const updater = createLayerStore(userData, UPDATER_STORE)
+    store.set("defaultServerUrl", "http://localhost:4096")
+    updater.set("automatic", false)
+    const before = createSettingsAdapter(layoutPaths(userData).settings).read()
+    if (!before.ok) throw new Error("missing UI defaults")
+    const value = settings()
+    value.appearance.fontSize = 18
+    expect(createSettingsAdapter(layoutPaths(userData).settings).write({ value, expectedRevision: before.revision }).ok).toBe(true)
+    store.set(NEW_LAYOUT_SEEDED_KEY, true)
+    store.set(CLOUD_PENDING_RUNS_KEY, [{ id: "run-1" }])
+    const saved = JSON.parse(readFileSync(layoutPaths(userData).settings, "utf8"))
+    expect(saved).toMatchObject({ v: 1, desktop: { defaultServerUrl: "http://localhost:4096" }, updater: { automatic: false }, ui: { appearance: { fontSize: 18 } } })
+    expect(saved).not.toHaveProperty(NEW_LAYOUT_SEEDED_KEY)
+    expect(JSON.parse(readFileSync(layoutPaths(userData).app, "utf8"))).toMatchObject({ v: 1, newLayoutSeeded: true, cloudPendingRuns: [{ id: "run-1" }] })
+    createLayerStore(userData, "opencode.global.dat").set("tabs", ["tab-1"])
+    expect(JSON.parse(readFileSync(join(layoutPaths(userData).ui, "opencode.global.dat"), "utf8"))).toEqual({ tabs: ["tab-1"] })
+    expect(store.get(NEW_LAYOUT_SEEDED_KEY)).toBe(true)
+    createLayerStore(userData, "default.dat").set("view-memory", "retained")
+    expect(createLayerStore(userData, "default.dat").get("view-memory")).toBe("retained")
+    expect(createSettingsAdapter(layoutPaths(userData).settings).read()).toMatchObject({ ok: true, value: { appearance: { fontSize: 18 } } })
+    store.set("wslServers", { servers: [{ name: "local" }] })
+    expect(JSON.parse(readFileSync(layoutPaths(userData).settings, "utf8")).desktop.wslServers).toEqual([{ name: "local" }])
+    expect(store.get("wslServers")).toEqual({ servers: [{ name: "local" }] })
+    expect(createLayerStore(userData, "opencode.global.dat").path).toBe(join(layoutPaths(userData).ui, "opencode.global.dat"))
+  } finally { rmSync(userData, { recursive: true, force: true }) }
 })
 
 const gcConfig: CasGcSchedulerConfig = {

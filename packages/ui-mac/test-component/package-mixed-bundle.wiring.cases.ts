@@ -213,7 +213,7 @@ const { initCodePuppyEnvironment, getCodePuppyEnvironment } = await import("../s
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({
+initCodePuppyEnvironment({ userDataPath: tmp + "/userData",
   isPackaged: false,
   channel: "dev",
   appDataDir: tmp,
@@ -341,7 +341,7 @@ const configText = () => {
 
 const secretVersions = () => {
   try {
-    return readdirSync(join(userData, "codepuppy-mcp-secrets", "generic-bundle-remote"))
+    return readdirSync(join(userData, "credentials", "mcp", "generic-bundle-remote"))
   } catch {
     return []
   }
@@ -569,7 +569,7 @@ test("the production ext-install-catalog channel activates a mixed Bundle in one
 
   // 密钥:一个版本目录、明文只在那一个 0600 文件里,config 只引用它。
   expect(secretVersions()).toHaveLength(1)
-  const secretFile = join(userData, "codepuppy-mcp-secrets", "generic-bundle-remote", secretVersions()[0]!, "C_TOKEN")
+  const secretFile = join(userData, "credentials", "mcp", "generic-bundle-remote", secretVersions()[0]!, "C_TOKEN")
   expect(readFileSync(secretFile, "utf8")).toBe(secretCanary)
   expect(configText()).toContain(`{file:${secretFile}}`)
   expect(configText()).not.toContain(secretCanary)
@@ -698,8 +698,8 @@ test("named production faults leave the disk entirely old", async () => {
   // 那种夹具会安静地变成「什么都没注入」。
   resetDisk()
   fixture = mixedBundleFixture()
-  mkdirSync(join(userData, "codepuppy-mcp-secrets"), { recursive: true })
-  writeFileSync(join(userData, "codepuppy-mcp-secrets", "generic-bundle-remote"), "not a directory\n")
+  mkdirSync(join(userData, "credentials", "mcp"), { recursive: true })
+  writeFileSync(join(userData, "credentials", "mcp", "generic-bundle-remote"), "not a directory\n")
   const secretFault = await installBundle("mixed-bundle-secret", grants())
   expect(secretFault.result).toMatchObject({ ok: false })
   expect(expectAllOldOrAllNew("secret populate fault")).toBe("old")
@@ -769,7 +769,7 @@ test("every TX_CRASH_POINT converges through the real ext-ipc recovery to all-ol
     if (outcomes[point] === "old") expect(versions, `crash at ${point}: secret orphan`).toEqual([])
     else {
       expect(versions, `crash at ${point}`).toHaveLength(1)
-      expect(configText()).toContain(join(userData, "codepuppy-mcp-secrets", "generic-bundle-remote", versions[0]!, "C_TOKEN"))
+      expect(configText()).toContain(join(userData, "credentials", "mcp", "generic-bundle-remote", versions[0]!, "C_TOKEN"))
     }
     expect(logLines.join("\n"), `crash at ${point}: 明文不得进日志`).not.toContain(secretCanary)
   }

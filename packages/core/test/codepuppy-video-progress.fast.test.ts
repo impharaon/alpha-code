@@ -54,7 +54,7 @@ test("rapid progress coalesces into the latest frame while a report is in flight
   const first = Promise.withResolvers<void>()
   const latest = Promise.withResolvers<void>()
   const result = await withCallProgress(new AbortController().signal, async (update) => {
-    const progress = update[MCP_PROGRESS_KEY]!.progress
+    const progress = (MCP_PROGRESS_KEY in update ? update[MCP_PROGRESS_KEY].progress : -1)
     received.push(progress)
     if (progress === 0) await first.promise
     if (progress === 1000) latest.resolve()
@@ -88,7 +88,7 @@ test("tool completion drops queued progress without waiting for a stuck report",
   const received: number[] = []
   let finished = false
   const result = withCallProgress(new AbortController().signal, async (update) => {
-    received.push(update[MCP_PROGRESS_KEY]!.progress)
+    received.push((MCP_PROGRESS_KEY in update ? update[MCP_PROGRESS_KEY].progress : -1))
     await report.promise
   }, async (onprogress) => {
     onprogress({ progress: 1 })

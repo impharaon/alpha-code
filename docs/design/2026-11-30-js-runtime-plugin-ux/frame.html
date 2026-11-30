@@ -66,11 +66,11 @@
           <div class="a-dialog-header"><h3 class="a-dialog-title" id="risk-title">启用「oh-my-opencode」？</h3></div>
           <div class="a-dialog-body">
             <p class="plugin-id"><b>oh-my-opencode</b> · 来自 npm</p>
-            <p class="risk-copy" id="risk-copy">这个插件会随对话在你的电脑上运行代码，可以读写本机文件、访问网络。只启用你信任的插件。</p>
+            <p class="risk-copy" id="risk-copy">这个插件会随对话在你的电脑上运行代码（不受沙盒保护），可以读写本机文件、访问网络。后台自动化不会加载此类插件。只安装你信任的插件。</p>
           </div>
           <div class="a-dialog-footer">
             <button class="a-btn" data-variant="secondary" id="cancel-install" autofocus>取消</button>
-            <button class="a-btn" data-variant="primary" id="confirm-install">确认并启用</button>
+            <button class="a-btn" data-variant="primary" id="confirm-install">允许并安装</button>
           </div>
         </div>
         <p class="feedback" id="install-result" role="status" hidden></p>
@@ -82,15 +82,15 @@
   <section id="runtime-list-states" aria-labelledby="list-section">
     <h2 id="list-section">装好之后，列表里的三种状态</h2>
     <div class="fr fr-comp list-surface">
-      <div class="list-heading">定制中心 · 连接器 · 已安装</div>
+      <div class="list-heading">定制中心 · 插件 · 已安装</div>
       <div class="state-grid">
         <div class="sample">
           <div class="item"><span class="mono" aria-hidden="true">G</span><div class="txt"><div class="nm"><span>Git 版本管理</span></div><div class="ds">查看仓库状态与提交历史</div></div><button class="iact" aria-label="管理 Git 版本管理" aria-expanded="false" data-menu="git-menu">···</button></div>
-          <div class="menu" id="git-menu" hidden><button class="a-btn" data-variant="ghost" data-disable>关闭</button><button class="a-btn" data-variant="ghost" data-uninstall>卸载</button></div>
+          <div class="menu" id="git-menu" hidden><button class="a-btn" data-variant="ghost" data-disable>停用</button><button class="a-btn" data-variant="ghost" data-uninstall>卸载</button></div>
         </div>
         <div class="sample">
-          <div class="item"><span class="mono" aria-hidden="true">N</span><div class="txt"><div class="nm"><span>opencode-notify</span></div><div class="ds">任务完成时通知你</div><span class="runtime-tag">运行代码</span></div><button class="iact" aria-label="管理 opencode-notify" aria-expanded="false" data-menu="notify-menu">···</button></div>
-          <div class="menu" id="notify-menu" hidden><button class="a-btn" data-variant="ghost" data-disable>关闭</button><button class="a-btn" data-variant="ghost" data-uninstall>卸载</button></div>
+          <div class="item"><span class="mono" aria-hidden="true">N</span><div class="txt"><div class="nm"><span>opencode-notify</span></div><div class="ds">任务完成时通知你</div><span class="runtime-tag">运行代码 · 无沙盒</span></div><button class="iact" aria-label="管理 opencode-notify" aria-expanded="false" data-menu="notify-menu">···</button></div>
+          <div class="menu" id="notify-menu" hidden><button class="a-btn" data-variant="ghost" data-disable>停用</button><button class="a-btn" data-variant="ghost" data-uninstall>卸载</button></div>
         </div>
         <div class="sample" id="quarantined-plugin" tabindex="-1">
           <div class="item"><span class="mono" aria-hidden="true">O</span><div class="txt"><div class="nm"><span>oh-my-opencode</span></div><div class="ds">协助安排对话中的任务</div><span class="st err quarantine" id="quarantine-status"><i></i>已因异常停用</span></div></div>
@@ -117,8 +117,8 @@
 
   <details class="review-notes">
     <summary>评审与实现对照（帧外）</summary>
-    <p>依据：<a href="../../specs/opencode-js-runtime-plugins/design.md">技术设计 v3 §4.3、§5.2</a>、<a href="../../decisions/ADR-040-host-code-amendment.md">修订草案</a>。本稿把技术提议「宿主代码 · 无沙盒」改为用户读得懂的「运行代码」并在确认窗明示文件和网络风险；文案以本稿和并行规格一同评审。现有入口是 install-confirm.tsx / extension-hub.tsx，新通知尚未实现。</p>
-    <p>本地交互只模拟结果：取消不启用；确认后显示启用结果；卸载移除对应条目；重新启用直接恢复为「运行代码」，失败应回到原停用态，不加确认步骤。不归咎于单个插件的启动失败沿用相同布局，正文写「启动失败后已暂时停用相关插件，对话可以继续」，按实际名单列名，不声称已定位肇因。关闭通知不清除隔离，不重放对话。</p>
+    <p>依据：<a href="../../specs/opencode-js-runtime-plugins/design.md">技术设计 v3 §4.3、§5.2</a>、<a href="../../decisions/ADR-040-host-code-amendment.md">修订草案</a>。列表标签用直白中文「运行代码 · 无沙盒」兑现已签署修订的无沙盒明示要求，确认窗同步说明不受沙盒保护与后台自动化不加载。现有入口是 install-confirm.tsx / extension-hub.tsx，新通知尚未实现。</p>
+    <p>本地交互只模拟结果：取消不启用；确认后显示启用结果；卸载移除对应条目；重新启用直接恢复为「运行代码 · 无沙盒」，失败应回到原停用态，不加确认步骤。不归咎于单个插件的启动失败沿用相同布局，正文写「启动失败后已暂时停用相关插件，对话可以继续」，按实际名单列名，不声称已定位肇因。关闭通知不清除隔离，不重放对话。</p>
     <p>首次使用者删减：安装只作一次选择；正常列表只留既有「…」；异常行只保留卸载和重新启用；通知仅管理与关闭。复核浅色 1280×900、900×800，并补查深色与键盘焦点。深色预览：<a href="?theme=dark">?theme=dark</a>；重新载入可还原全部示例。</p>
   </details>
 </main>
@@ -148,7 +148,7 @@
   }))
   document.querySelectorAll("[data-disable]").forEach((button) => button.addEventListener("click", () => {
     const sample = button.closest(".sample")
-    sample.querySelector(".ds").textContent = "已关闭"
+    sample.querySelector(".ds").textContent = "已停用"
     sample.querySelector(".runtime-tag")?.remove()
     sample.querySelector(".menu").hidden = true
     sample.querySelector("[data-menu]").setAttribute("aria-expanded", "false")
@@ -162,7 +162,7 @@
   })
   byId("retry-plugin").addEventListener("click", () => {
     byId("quarantine-status").className = "runtime-tag"
-    byId("quarantine-status").textContent = "运行代码"
+    byId("quarantine-status").textContent = "运行代码 · 无沙盒"
     byId("recovery-actions").hidden = true
     byId("recovery-notice").hidden = true
     byId("notice-result").hidden = false

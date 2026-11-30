@@ -102,7 +102,7 @@
         <div class="s9-platform-note">此设备不提供项目沙盒保护。</div>
         <div class="s9-automation"><span>自动化任务</span><span>自动</span></div>
       </div></div>
-      <p class="review-caption">Windows / Linux 示例：可正常选档，不画假开关；「自动」不写“项目内受保护”。确认写“这台电脑”，不写 Mac。自动化任务只有「自动」且不提供会话切档入口。Mac 无法提供保护时也使用如实说明，不能展示受保护状态。</p>
+      <p class="review-caption">Windows / Linux 示例：可正常选档，不画假开关；「自动」不写“项目内沙盒”。确认写“这台电脑”，不写 Mac。自动化任务只有「自动」且不提供会话切档入口。Mac 无法提供保护时也使用如实说明，不能展示受保护状态。</p>
     </section>
   </div>
   <aside class="review-note">
@@ -112,7 +112,7 @@
 <template id="confirm-content">
   <div class="a-dialog-panel s9-panel">
     <div class="a-dialog-header"><h3 class="a-dialog-title">开启全部批准（无沙盒）？</h3></div>
-    <div class="a-dialog-body"><p>本次会话的命令和文件修改将直接在<span data-device>你的 Mac</span>上执行，不再询问，也不受项目沙盒保护。第三方扩展仍保持隔离。</p></div>
+    <div class="a-dialog-body"><p>本次会话的命令和文件修改将直接在<span data-device>你的 Mac</span>上执行，不再询问，也不受项目沙盒保护。终端、连接器和扩展启动的程序仍受沙盒限制，联网工具规则不变。</p></div>
     <div class="a-dialog-footer"><button class="a-btn s9-cancel" type="button" data-cancel>取消</button><button class="a-btn s9-confirm" type="button" data-confirm>开启无沙盒</button></div>
   </div>
 </template>
@@ -122,7 +122,7 @@ const tiers = [
   { id: 'read-only', title: '只读', desc: '只看文件，不改文件、不运行命令。' },
   { id: 'ask', title: '请求审批', desc: '改文件、运行命令前先问你。' },
   { id: 'auto', title: '自动', desc: '项目内自动执行，项目外操作仍需批准。' },
-  { id: 'allow-all-unsandboxed', title: '全部批准 · 无沙盒', desc: '命令和文件修改直接执行，不再询问。' }
+  { id: 'allow-all-unsandboxed', title: '全部批准 · 无沙盒', desc: '命令和文件修改直接执行、可能联网，不再询问。' }
 ]
 const icon = '<svg class="a-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 18H2Z"/><path d="M12 9v5m0 3v.1"/></svg>'
 const chevron = '<svg class="a-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>'
@@ -157,7 +157,7 @@ for (const root of document.querySelectorAll('[data-selector]')) {
   const menu = root.querySelector('[role="menu"]')
   const trigger = root.querySelector('.s9-pill')
   menu.innerHTML = '<div class="a-pop-label">会话权限</div>' + tiers.map(tier => {
-    const title = tier.id === 'auto' && root.dataset.selector === 'mac' ? '自动（项目内受保护）' : tier.title
+    const title = tier.id === 'auto' && root.dataset.selector === 'mac' ? '自动（项目内沙盒）' : tier.title
     const desc = tier.id === 'auto' && root.dataset.selector === 'other' ? '项目外文件、私密文件仍需批准。' : tier.desc
     return '<button class="a-pop-item s9-option" role="menuitemradio" data-option data-tier="' + tier.id + '" aria-checked="' + (tier.id === 'auto') + '"><span class="tick" aria-hidden="true">✓</span><span class="s9-title">' + title + '</span><span class="s9-desc">' + desc + '</span></button>'
   }).join('')

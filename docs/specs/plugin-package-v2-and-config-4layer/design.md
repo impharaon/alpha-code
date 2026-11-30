@@ -1,14 +1,14 @@
 ---
 id: DESIGN-plugin-package-v2-and-config-4layer
 title: 单一插件包格式、单一包账本与桌面四层数据布局 技术设计
-summary: 桌面 userData 收成四层(settings.json / config.jsonc / credentials/ / state+cache),凭据只进 credentials/ 且不再有明文登录令牌;21 套扩展存储收成主进程独占的一份 SQLite WAL 账本 state/packages.db 加按内容寻址的只读包目录,安装 / 更新 / 启停 / 卸载各是一次真事务;插件包格式收成 @codepuppy/kernel 的 PluginPackageV2 一份加五个纯适配器;alpha-web 只发一份按现有签名链签的 PluginPackageV2 目录,经 vendored 内核校验,不再钉 alpha-code 主进程源码
+summary: 桌面 userData 收成四层(settings.json / config.jsonc / credentials/ / state+cache+runtimes),凭据只进 credentials/ 且不再有明文登录令牌;21 套扩展存储收成主进程独占的一份 SQLite WAL 账本 state/packages.db 加按内容寻址的只读包目录,安装 / 更新 / 启停 / 卸载各是一次真事务;插件包格式 = 现有 PluginPackage 文法整体迁入 @codepuppy/kernel 并升为 PluginPackageV2,适配器随迁;alpha-web 只发一份按现有签名链签的 PluginPackageV2 目录,经 vendored 内核校验,不再钉 alpha-code 主进程源码
 kind: tech-design
 status: draft
 spec: ""                 # 内部工作,无 spec。来源:impharaon/alpha-work INT-mcp-and-plugin-platform I-08、I-10 与 INT-unified-config I-05(owner 2026-11-30 U-02)
 spec_version: ""
 review:
-  rounds: 0
-  reviewed_sha: ""
+  rounds: 1              # 第 1 轮 Gemini 4 Neon xhigh 跨家族对抗审计 = REVISE(6 Blocker / 4 Major / 4 Minor),本版逐条处置,待复审
+  reviewed_sha: "eb6e97c656"
   verdict: ""
 owners: [owner]
 last_reviewed: 2026-11-30
@@ -20,39 +20,42 @@ last_reviewed: 2026-11-30
 
 ## 1. 基线
 
-- Spec:无。三项都是内部架构工作(用户可见行为只有 §4.7 的一处,见 R8),按派发书不建 spec;授权来源
+- Spec:无。三项都是内部架构工作(用户可见行为只有 §4.7 的一处,见 R8,与 R1 的首启结果),按派发书不建 spec;授权来源
   [INT-mcp-and-plugin-platform @9fdabe4](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/INT-mcp-and-plugin-platform.md)
   I-08、I-10 与 [INT-unified-config @9fdabe4](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/INT-unified-config.md)
   I-05(owner 2026-11-30 U-02「批准」;I-05 原文「仅确认意图方向,待后续立规格/工单」)。规模 L。
-- 覆盖:I-05 四层布局、原子写 + `0600`、凭据与普通配置物理隔离、不再明文落 `refreshToken`;I-08 单一 IR、五个薄适配器、单一账本取代
+- 覆盖:I-05 四层布局、原子写 + `0600`、凭据与普通配置物理隔离、不再明文落 `refreshToken`;I-08 单一 IR、薄适配器、单一账本取代
   21 套存储与 `ext-transaction.ts` / `tx.lock` / CAS GC、卸载走事务;I-10 alpha-web 目录契约四合一、消费同一校验器、废除 8 读方钉死。
 - 不覆盖(相邻、各自另有设计):I-09 主进程直推 `ExtensionRuntimeSnapshot` 与统一沙盒派生器;I-06 OpenCode JS/TS 运行时插件的装载与四道护栏
-  的执行(本设计只给它们在 IR 与账本里的表示,§4.2 / §4.3);I-05(MCP 平台意图)三生态转换规则本身;INT-unified-config I-02 端点注册表。
+  的执行(本设计只给它们在 IR、账本与 sidecar→主进程上报通道里的表示,§4.2 / §4.3 / §4.5);I-05(MCP 平台意图)三生态转换规则本身;
+  INT-unified-config I-02 端点注册表。
 - 背景:审计 [Scope 16 §3](https://github.com/impharaon/alpha-work/blob/7ecd2f3af66eb188620352328d0967dba66b1eb3/governance/audits/2026-11-30-full-portfolio/scope-16-mcp-plugin-ecosystem-audit.md)、
   [Scope 13 H-7/H-8/H-9/M-3](https://github.com/impharaon/alpha-work/blob/7ecd2f3af66eb188620352328d0967dba66b1eb3/governance/audits/2026-11-30-full-portfolio/scope-13-unified-configuration.md);
   ADR-019、ADR-028、ADR-040、ADR-044、ADR-048;已批设计 DESIGN-stored-credentials-fence、DESIGN-engine-config-fence、
   DESIGN-upgrade-extension-manifest、DESIGN-upgrade-bootstrap-config(本设计与它们的交界与改动逐条在 §10)。
+- 本版是第 1 轮审查后的修订:依据审计报告的 finding 编号 B1–B6 / M1–M4 / m1–m4,处置逐条在 §10 下表。
 
 ## 2. 地面真相
 
-源码基线 `alpha` @ `a628288895`;alpha-web @ `29b2937`(只读)。
+源码基线 `alpha` @ `a628288895`(本分支的父);I-57 相关事实另读 `origin/alpha` @ `ce806350d1`(P-18);alpha-web @ `d385197`(只读)。
 
-- **P-01 userData 已按渠道隔离。** `index.ts:506-507` 以 `APP_NAMES[CHANNEL]` 设应用名,三渠道为 `Code Puppy Dev` / `Code Puppy Beta` /
-  `Code Puppy`(`brand-guard.test.ts:31` 钉住);Electron 的 `<userData>` = `<appData>/<应用名>`,因此三环境的 `<userData>` 互为兄弟、天然隔离。
-  单实例锁在 `index.ts:597`。
+- **P-01 userData 已按渠道隔离。** `index.ts:517-520`:`app.setPath("userData", join(app.getPath("appData"), appId))`(测试经 `onboardingTestRoot`
+  另设);`appId` 每渠道不同,因此三环境的 `<userData>` = `<appData>/<appId>`,互为兄弟、天然隔离。`index.ts:506-507` 设的是**显示名**
+  `APP_NAMES[CHANNEL]`,不参与路径 —— 测试不得按 `APP_NAMES` 拼 `<userData>`。单实例锁在 `index.ts:597`。
 - **P-02 今天有两套根。** ① `<userData>`:名字唯一来源 `user-data-layout.ts:4-27`(23 项)+ electron-store 文件 `opencode.settings` /
   `opencode.updater` / `default.dat`(`store-keys.ts`)+ 前端通用 store(`opencode.global.dat`、`opencode.workspace.*.dat`、`opencode.draft.*.dat`,
   经 `store.ts:12-23` 的 `getStore(name)`,`cwd = userData`)+ `remote-catalog.json`(`remote-catalog.ts:150`)+ 目录通道状态文件
-  (`catalog-channels.ts:731` `writeState(userDataPath)`)。② `<appData>/codepuppy-state`(`codepuppy-environment.ts:72-77`):`env/{prod,beta,dev}/`
-  (`codepuppy.jsonc`、`installs.json`、`skills-enabled.json`、`ext-store/<key>/{current.json,grants.json,plugin-settings.json}`、`ext-tx/{journal,tx.lock}`、
-  `governance.json`)+ 兄弟 `cas/v1/`、`mcp-servers/<env>.json`、`custom-providers/<env>.json`、`project-trust/<env>.json`、`connector-secrets/`。
-  第二套根存在的理由之一是「引擎写不到」(`custom-provider-truth.ts:6`),因为 `<userData>` 属围栏可写集 W3(DESIGN-stored-credentials-fence P-06),
-  靠两张拒绝清单开洞:CF(`process-fence-profile.ts:124` `configFenceLocations`,拒写)与 C1(`codepuppy-secret-files.ts:216` `credentialStores`,拒读写)。
-- **P-03 凭据明文面。** `codepuppy-auth.ts:205-210`:safeStorage 不可用时以 `{ v:1, plain }` 明文写登录凭据(含 30 天 `refreshToken`),且用裸
-  `writeFileSync`。`shell-env-cache.ts:88` 以裸 `writeFileSync`、默认 umask 写整份 shell 环境。审计 H-9 另列 7 处裸写(`codepuppy-byok-keys.ts:69`、
-  `codepuppy-endpoints.ts:124`、`remote-catalog.ts:391`、`codepuppy-migrate.ts:146`、`engine-explicit-config.ts:108,357`、`catalog-channels.ts:733`;审计引用,未逐行复测)。
-- **P-04 原子写原语已存在。** `ext-atomic-fs.ts:93` `writeFileAtomicSync(file, data, { mode })`:同目录 tmp → fsync → rename → fsync 父目录,
-  `mode` 施加在 tmp 创建时,rename 保留权限位。
+  (`catalog-channels.ts:731` `writeState(userDataPath)`)+ `chat-archive-cursor.json`(`index.ts:1141`)。② `<appData>/codepuppy-state`
+  (`codepuppy-environment.ts:72-77`):见 P-15 的完整居民清单。第二套根存在的理由之一是「引擎写不到」(`custom-provider-truth.ts:6`),
+  因为 `<userData>` 属围栏可写集 W3(DESIGN-stored-credentials-fence P-06),靠两张拒绝清单开洞:CF(`process-fence-profile.ts:124`
+  `configFenceLocations`,拒写)与 C1(`codepuppy-secret-files.ts:216-228` `credentialStores`,拒读写)。
+- **P-03 凭据明文面。** `codepuppy-auth.ts:204-210`:safeStorage 可用时写 `{ v: 1, enc }`,不可用时以 `{ v: 1, plain }` 明文写登录凭据
+  (含 30 天 `refreshToken`),两者都是裸 `writeFileSync`;`savePkce`(`codepuppy-auth.ts:532-537`)也是裸写。`shell-env-cache.ts:88` 以裸
+  `writeFileSync`、默认 umask 写整份 shell 环境。审计 H-9 另列 7 处裸写(`codepuppy-byok-keys.ts:69`、`codepuppy-endpoints.ts:124`、
+  `remote-catalog.ts:391`、`codepuppy-migrate.ts:146`、`engine-explicit-config.ts:108,357`、`catalog-channels.ts:733`;审计引用,未逐行复测)。
+- **P-04 原子写原语已存在,但改名原语不刷盘内容。** `ext-atomic-fs.ts:93` `writeFileAtomicSync(file, data, { mode })`:同目录 tmp → fsync →
+  rename → fsync 父目录。`renameAtomicSync`(`:104-108`)只 rename + fsync 目的父目录,**不** fsync 被移动树内的文件与子目录;
+  `fsyncFileSync`(`:58`)与 `fsyncDirTreeSync`(`:116`)已存在。
 - **P-05 卸载走不了事务的根因是两把非重入锁。** `ext-package-uninstall.ts:29-36`:事务引擎持 bundle 锁(`ext-bundle-lock.ts:59-60`,`ext-tx/tx.lock`)
   跑 `removeArtifacts`,agent 与 MCP 的配置删除内部再取 `withConfigWriteLock` ⇒「config busy」;于是卸载绕开 journal,先删盘再去账。
   两把锁都源于「安装器往 JSONC 配置里写条目」。
@@ -60,48 +63,103 @@ last_reviewed: 2026-11-30
   `codepuppy.jsonc` 与出厂层合成一份写进 `<userData>/codepuppy-engine-config/`(CF 拒写),引擎自己的显式文件监听(`packages/core/src/config/watch.ts`)
   重载;技能允许集变化靠 `engine-explicit-config.ts:201` 的 100ms `fs.watchFile` 轮询。安装器把装上的 agent / command / mcp 条目直接写进用户
   `codepuppy.jsonc`(如 `ext-package-tx-builders.ts:114-127`、`ext-install-planner.ts:1341`)。
-- **P-07 主进程能直接用 SQLite,无新依赖。** 引擎在同一个 Electron 42(Node 24)运行时里用 `node:sqlite`:`packages/core/src/database/sqlite.node.ts:1`
-  → `@effect/sql-sqlite-node@4.1.0`(`dist/SqliteClient.js:34` `import { DatabaseSync } from "node:sqlite"`)。`node:sqlite` 是 Node 内置,
-  macOS / Windows 同一份(区别于 DB 安全带依赖的 `/usr/bin/sqlite3` CLI,`db-safety-boot.ts:21-22`)。
-- **P-08 WAL 读者需要写 `-shm`。** SQLite WAL 模式下读连接要能写 `-shm` 共享内存文件;围栏内进程对 `state/` 拒写(本设计 §4.6)时,sidecar
+- **P-07 主进程能直接用 SQLite,无新依赖。** `electron@42.3.3`(`packages/ui-mac/package.json:81`)内嵌 Node 24;引擎在同一运行时里用 `node:sqlite`:
+  `packages/core/src/database/sqlite.node.ts:1` → `@effect/sql-sqlite-node@4.1.0`(`dist/SqliteClient.js:34` `import { DatabaseSync } from "node:sqlite"`);
+  上游桌面主进程同样直接用(`packages/desktop/src/main/storage/database.ts:1`)。`node:sqlite` 是 Node 内置,macOS / Windows 同一份。
+- **P-08 WAL 读者需要写 `-shm`。** SQLite WAL 模式下读连接要能写 `-shm` 共享内存文件;围栏内进程对 `state/` 拒写(§4.6)时,sidecar
   无法以 WAL 方式打开同一个库。这是 §4.5「sidecar 永不打开 packages.db」的直接原因(SQLite 文档 `wal.html` §「Read-Only Databases」;推断,未在围栏内实测)。
 - **P-09 签名链已是 TUF 简化版。** alpha-web `contracts/catalog-channels/CONTRACT.md`:trust / snapshot / channel 指针 / advisories 四类文档,
-  ed25519 签精确字节,`sequence` 防回滚、`expires` 防冻结,R1–R14 拒绝矩阵两端执行,snapshot 钉集合一致性(§1、§4、§5)。§7 写有兼容红线
-  「`GET /catalog/v1/catalog.json` + 现行验签不变」。
+  ed25519 签精确字节,`sequence` 防回滚、`expires` 防冻结,R1–R14 拒绝矩阵两端执行,snapshot 钉集合一致性。与本设计直接相关的三条:
+  R6 `target.catalogVersion` 低于 last-known ⇒ 拒;R7 同 `catalogVersion` 不同 `sha256` ⇒ 拒;R9 载荷内 `version` ≠ `target.catalogVersion` ⇒ 拒装
+  (`CONTRACT.md:65-68`)。
 - **P-10 8 读方钉死仪式的来源。** alpha-web `contracts/extension-package/CONTRACT.md` §Host contract pin:编译器、生成物与每次构建钉
   alpha-code 的 `packages/ui-mac/src/shared/host-extension-package-contract` 聚合 SHA-256 与 producer commit,需要两个 alpha-code checkout
-  验字节;`scripts/lib/host-asset-parsers.mjs` 引用 alpha-code 主进程模块(审计 §3.1:`agent-md-entry.ts` / `ext-skill-generations.ts`)。
-  依赖方向是「alpha-code 宿主文法 → alpha-web 编译 → alpha-code 再 vendor 回去」的环。
+  验字节;`scripts/lib/host-asset-parsers.mjs` 引用 alpha-code 主进程模块。依赖方向是「alpha-code 宿主文法 → alpha-web 编译 → alpha-code 再 vendor 回去」的环。
 - **P-11 `@codepuppy/kernel` 不存在。** `ls packages` 无此包;`git ls-tree origin/dev packages/` 无 `kernel`。north-star 守卫的自有包清单在
   `scripts/north-star-guard.sh:105` `CODEPUPPY_OWNED_PACKAGES`(ADR-044:声明的包若在上游镜像存在则守卫自红)。
 - **P-12 已批「登记集合」尚未实现。** DESIGN-upgrade-extension-manifest §4.1 的 `CodePuppyExtensionSet` 落点 `packages/ext/src/codepuppy-extensions/`
   不存在。本设计因此不依赖它(§4.5)。
+- **P-13 凭据表按首段认连接器。** `codepuppy-secret-files.ts:303-304`:`connector-by-server` 存放点里的文件须至少两层,`use = { kind: "connector",
+  server: rel[0] }`;`codepuppy-credentials.ts:77`(util)只在 `entry.use.server === 正在装载的 MCP 服务器名` 时代入,`:145` 同规则用于引擎配置装载。
+  现行 MCP 密钥落 `<mcpSecrets>/<server>/v-<hex>/<VAR>`(`codepuppy-mcp-secrets.ts:25`)。包级敏感选项也写在同一存放点,`server = graph.root.name`
+  (`plugin-package-config.ts:102-110,153`)—— 与同名 MCP 服务器共用命名空间。ext 读包密钥按**精确路径**查进程内表、不看 `use`
+  (`codepuppy-credentials.ts:125-133` `codepuppyCredential`;`plugin-package-hooks.ts:149-150`)。
+- **P-14 围栏「末条胜出」,`<userData>` 下有必须围栏内可写的运行目录。** profile 先渲染放行(含 W3 `<userData>`)、再渲染 CF、最后渲染 C1
+  (`process-fence-profile.ts:444-445`)。文档运行时只把程序目录 `document-runtime/libreoffice/` 拒写(`server.ts:461-467`,#1759 RT2;
+  `document-runtime.ts:27-31`),每次校验在 `document-runtime/jobs/<uuid>` 写作业(`document-runtime.ts:73`),Python 宿主在其目录下建 `jobs/`
+  (`document-python.ts:128`)。连接器子进程的 `TMPDIR` / `XDG_CACHE_HOME` / `XDG_DATA_HOME` / uv 目录与首方缓存都在 `connector-runtime/` 下
+  (`connector-launchers.ts:178-190`)。`$CODEPUPPY_ENV_FILE` 是 CF-4 的一条(`process-fence-profile.ts:135,145`)。
+- **P-15 `codepuppy-state` 的完整居民。** 每环境 `env/<env>/`:`codepuppy.jsonc`、`installs.json`、`skills-enabled.json`、`ext-store/`、`ext-tx/`、
+  `plugins/`(`ext-fs-installer.ts:902`)、`automations/`(`codepuppy-automations.ts:16-17`)、`governance.json` 与 `governance-materialized.json`
+  (`codepuppy-builtin-policy.ts:63-64`)、`instructions/` 与 `ecosystem-import.json`(`ecosystem-import.ts:162,207`);base 下按环境分文件:
+  `mcp-servers/<env>.json`、`custom-providers/<env>.json`、`project-trust/<env>.json`、`fence-workspaces/<env>.json` 与 `<env>-write-locations.json`
+  (`process-fence-workspaces.ts:51-62`)、`endpoint-route/<env>`(`codepuppy-endpoints.ts:198-202`,以 `{file:}` 交给引擎)、
+  `connector-config/<env>/<name>/<ver>` 与 `connector-secrets/<env>/<name>/<ver>`(`official-connector-resources.ts:92-93`);跨环境共享 `cas/`。
+  启动时一次性预建 `env/{dev,prod,beta}` 三个目录(`codepuppy-environment.ts:174,256-262`)。
+- **P-16 统一插件包文法已存在。** `shared/host-extension-package-contract/plugin-package.ts:161` `PluginPackage`(`codepuppy.plugin-package.v1`):
+  `Entry`(`:115`)覆盖 skill / command / agent(带 `Invocation`,`:43`)、stdio 与 http/sse MCP(`timeouts`、`forwardEnvironment`、`floatingVersion`、
+  `oauth: false | LoginNeed`)、hook(`matcher` / `if` / `timeoutSeconds` / `onFailure` / `order` / `scope`,`:84`)、monitor(`when`)、lsp
+  (`LanguageServer` 含 `env` / `settings` / `initializationOptions`,`:98`)、output-style;值是带绑定的 `Text`(`pluginRoot` / `skillDir` / `projectDir` /
+  `pluginData` / `secret` / `option` / `environment`,`:33`);`secrets: SecretNeed[]`、`options`、`materialization: "copy"(tree + treeDigest) | "link"`;
+  `pluginTreeDigest` 用 `node:crypto`(`:4,198-204`)。`packages/ext/src/` 有 10 个非测试文件直接 import 该目录(`grep -rln host-extension-package-contract packages/ext/src | grep -v test`)。
+  OpenCode 2 装插件接受绝对路径或 npm 规格(`packages/core/src/plugin/module.ts:107-113`)。包 id 规则 `^[a-z][a-z0-9-]{0,31}:[a-z0-9][a-z0-9._-]{0,127}$`
+  (`codepuppy-package-envelope-v1.schema.json:29`)。
+- **P-17 ext 运行期读盘真源。** `plugin-package-hooks.ts:134-153`:按包读 `ext-store/<key>/{current.json, plugin-settings.json}`、`skills-enabled.json`,
+  各挂 100ms `watchFile`;language / skills / invocation / styles 同形。
+- **P-18 凭据写盘后有回执推送(I-57)。** `origin/alpha` @ `ce806350d1`(本分支尚未包含):`sidecar-credentials.ts` 增 `credentialStoreWritten()`
+  (主进程按当前磁盘建整表、带 `revision` 推给 sidecar)与 `credentialsPublished()`(等 sidecar 回执 `credentials.published`);`ext-ipc.ts` 的保存包密钥
+  在返回前 `await credentialsPublished()` —— 保存返回时新凭据已在 sidecar 进程内表里。
+- **P-19 BYOK 与钥匙串迁移的现行语义。** `codepuppy-byok-keys.ts:60-70`:safeStorage 不可用 ⇒ 拒存;`:194-207` 拒存时回滚内存(fail-closed)。
+  `keychain-name-migration.ts:20-21` import `naming-migration` 与 `naming-migration-journal`,仅由 `index.ts:619-666` 调用。
+- **P-20 端点与自定义节点的现行形状。** `CodePuppyEndpoints` 五键 `web / platform / account / cloud / mcp`(`codepuppy-endpoints.ts:34-41`);
+  `CustomProviderRecord` 含 `compat` 与 `imageInput`(`custom-provider-truth.ts:41-49`)。
+- **P-21 alpha-web 发布链的两处硬约束。** ECS 远端没有 `node_modules`,只收 3 个文件 `deploy/catalog-switch.mjs`、`scripts/lib/catalog-intake-core.mjs`、
+  `scripts/lib/catalog-channels-core.mjs`(`scripts/catalog-publish.mjs:50`),`catalog-switch.mjs:28` 从 intake-core import `canonicalJsonBytes`;
+  发布前比对已发布集合,任一已发布路径在候选里缺失 ⇒ `E_IMMUTABLE_REMOVED`(`scripts/lib/catalog-publish-core.mjs:204`)。
 
 ## 4. 接口契约
 
 ### 4.1 `<userData>` 四层布局与旧文件去向
 
-`<userData>` 即每渠道一份的 Electron userData(P-01)。`<appData>/codepuppy-state` 整棵退役,内容并入下表(R2)。
+`<userData>` 即每渠道一份的 Electron userData(P-01)。`<appData>/codepuppy-state` 整棵退役(R2),居民去向在下表。
 
 ```
 <userData>/
   settings.json          L1 用户偏好与应用级设置   UserSettingsV1(§4.4)      主进程写;CF 拒写
   config.jsonc           L2 能力配置(用户手写)    CodePuppyConfigV2(§4.4)   用户 / 主进程写;CF 拒写
-  credentials/           L3 凭据(0700,文件 0600)  §4.7                       仅主进程;C1 拒读拒写
+  credentials/           L3 凭据(目录 0700,文件 0600)  §4.7                仅主进程;C1 拒读拒写
+    auth.json  pkce.json  byok-keys.json  codepuppy.env
+    secrets/                          凭据表 inline 来源
+    mcp/<server>/<txId>/<secretId>    凭据表 connector-by-server 来源(rel[0] = 引擎 MCP 服务器名,P-13)
+    packages/<packageKey>/<txId>/<secretId>   凭据表 package-by-key 来源(§4.7)
+    connectors/<name>/<version>/      官方连接器密文(不进凭据表)
   state/                 L4 应用自写状态(不手改;丢了等于丢「装过的东西 / 界面记忆」,不丢配置与凭据)   CF 拒写
-    packages.db(-wal,-shm)  单一包账本(§4.3)
-    packages/<digest>/      按内容寻址、只读的已装包目录
-    staging/<txId>/         事务暂存(§5)
-    engine/                 主进程合成给引擎的文件(显式配置、模型底表、behavior / identity 提示)
-    runtimes/<name>/        随需下载的运行环境(pinned files、连接器启动器与运行时、首方缓存、文档运行时)
-    ui/<storeName>          前端通用 store(IPC 名不变)
-    app.json                AppStateV1:一次性标记与待取回的云任务(§4.4)
-    backups/                DB 安全带备份
+    packages.db(-wal,-shm)            单一包账本(§4.3)
+    packages/<hex>/                   按内容寻址、只读的已装包目录
+    staging/<txId>/                   事务暂存(§5)
+    engine/                           主进程写给引擎 / sidecar 读的文件:显式配置、模型底表、behavior / identity、
+                                      runtime-snapshot.json(§4.5)、instructions/、endpoint-route、governance-materialized.json
+    connectors/<name>/<version>/      官方连接器配置
+    automations/                      自动化任务(文件形状不变)
+    fence/                            workspaces.json、write-locations.json(形状不变)
+    custom-providers.json             自定义节点记录(§4.4)
+    ecosystem-import.json             生态导入一次性标记(形状不变)
+    ui/<storeName>                    前端通用 store(IPC 名不变)
+    app.json                          AppStateV1:一次性标记与待取回的云任务(§4.4)
+    backups/                          DB 安全带备份
   cache/                 L4 缓存:任何时刻可删,下次自动重建   CF 拒写
     catalog/  models/  endpoints-discovered.json  shell-env.json
+  runtimes/              L4 随需下载的运行环境(可重建)。围栏:只拒写程序目录,作业与临时目录围栏内可写(§4.6,P-14)
+    pinned-files/                     CF 拒写
+    connector-launchers/              CF 拒写
+    document-runtime/libreoffice/     CF 拒写(#1759 RT2 既有机制,只换路径)
+    document-runtime/jobs/ 与其余      围栏内可写
+    connector-runtime/(含 first-party-cache/)   围栏内可写
+  根下保留、本设计不动:Crashpad/(C1 照旧)、logs/、Partitions/ 与其它 Electron 自有项、engine-scratch-cwd/、package-managers/、
+  opencode/(引擎 W3 锁)、chat-archive-cursor.json
 ```
 
-旧 → 新(「删」= 新版本首次启动由 §5 的一次性清理删除;**不迁移、不回读**,R1):
+旧 → 新。「删」= 新版本首次启动由 §5 的一次性清理删除;「改名」只在 R1 选 1A 时发生、选 1B 时同样是「删」(§10 R1):
 
 | 旧位置 | 去向 |
 | --- | --- |
@@ -113,163 +171,158 @@ last_reviewed: 2026-11-30
 | `codepuppy-endpoints.json`(端点钉选) | `settings.json` `.endpoints`;旧文件删 |
 | `codepuppy-discovered-endpoints.json` | `cache/endpoints-discovered.json`;旧文件删 |
 | `codepuppy-live-models.json`、`codepuppy-byok-catalog.json`、`codepuppy-applied-catalog.json` | `cache/models/`;旧文件删 |
-| `remote-catalog.json`、目录通道缓存 | `cache/catalog/`(载荷字节);序号与 LKG 摘要进 `packages.db` `channel_state`;旧文件删 |
+| `remote-catalog.json`、目录通道缓存 | `cache/catalog/`(载荷字节);序号、版本与指针摘要进 `packages.db` `channel_state`;旧文件删 |
 | `codepuppy-shell-env.json` | `cache/shell-env.json`(0600);旧文件删 |
 | `codepuppy-engine-config/`、`codepuppy-behavior.md`、`codepuppy-identity.md` | `state/engine/`;旧位置删 |
-| `pinned-files/`、`connector-launchers/`、`connector-runtime/`、`first-party-cache/`、`document-runtime/` | `state/runtimes/<同名>`;旧位置删 |
-| `codepuppy-db-backups/` | `state/backups/`;旧位置删 |
+| `pinned-files/`、`connector-launchers/`、`connector-runtime/`、`first-party-cache/`、`document-runtime/` | `runtimes/<同名>`;旧位置删 |
+| `codepuppy-db-backups/` | `state/backups/`;1A 改名 / 1B 删 |
 | `codepuppy-surfaces.json` | `settings.json` `.surfaces`;旧文件删 |
-| `codepuppy-auth.json`、`codepuppy-pkce.json`、`codepuppy-byok-keys.json` | `credentials/auth.json`、`credentials/pkce.json`、`credentials/byok-keys.json`;旧文件删 |
-| `codepuppy-secrets/`、`codepuppy-mcp-secrets/`、`codepuppy.env` | `credentials/secrets/`、`credentials/mcp/`、`credentials/codepuppy.env`;旧位置删 |
+| `codepuppy-auth.json` | `credentials/auth.json`;1A:仅当内容为 `{ v: 1, enc }` 时改名,`plain` 形态删;1B 删 |
+| `codepuppy-byok-keys.json` | `credentials/byok-keys.json`;1A 改名(格式不变)/ 1B 删 |
+| `codepuppy.env` | `credentials/codepuppy.env`;1A 改名 / 1B 删 |
+| `codepuppy-pkce.json` | 删(握手临时值) |
+| `codepuppy-secrets/`、`codepuppy-mcp-secrets/` | 删;新位置 `credentials/secrets/`、`credentials/mcp/`、`credentials/packages/` 随新装写入 |
 | `codepuppy-connections/records.json` | `packages.db` `connections`;旧位置删 |
+| `chat-archive-cursor.json` | 不动(根下保留) |
 | `codepuppy-state/env/<env>/codepuppy.jsonc` 中用户手写部分 | `config.jsonc`;安装器写进去的 agent / command / mcp 条目不再存在于任何配置文件(§4.5);旧根删 |
-| `codepuppy-state/env/<env>/{installs.json, skills-enabled.json, ext-store/, ext-tx/, governance.json}`、`codepuppy-state/{cas/, mcp-servers/, project-trust/}` | `packages.db` + `state/packages/`;CAS GC 调度与 worker 退役;旧根删 |
-| `codepuppy-state/custom-providers/<env>.json` | `config.jsonc` `provider`(非密钥字段;密钥在 `credentials/byok-keys.json`);旧根删 |
-| `codepuppy-state/connector-secrets/` | `credentials/connectors/`;旧根删 |
+| `codepuppy-state/env/<env>/{installs.json, skills-enabled.json, ext-store/, ext-tx/, plugins/}`、`codepuppy-state/{cas/, mcp-servers/, project-trust/}` | `packages.db` + `state/packages/`;CAS GC 调度与 worker 退役;旧根删 |
+| `codepuppy-state/env/<env>/governance.json` | `packages.db` `builtin_governance`;旧根删 |
+| `codepuppy-state/env/<env>/governance-materialized.json` | `state/engine/governance-materialized.json`(读者不变,只换路径);旧根删 |
+| `codepuppy-state/env/<env>/automations/` | `state/automations/`(文件形状不变);旧根删 |
+| `codepuppy-state/env/<env>/instructions/`、`ecosystem-import.json` | `state/engine/instructions/`、`state/ecosystem-import.json`(形状不变);旧根删 |
+| `codepuppy-state/fence-workspaces/<env>.json`、`<env>-write-locations.json` | `state/fence/workspaces.json`、`state/fence/write-locations.json`(形状不变);旧根删 |
+| `codepuppy-state/endpoint-route/<env>` | `state/engine/endpoint-route`(仍以 `{file:}` 交给引擎);旧根删 |
+| `codepuppy-state/custom-providers/<env>.json` | `state/custom-providers.json`(§4.4);旧根删 |
+| `codepuppy-state/connector-config/<env>/…`、`connector-secrets/<env>/…` | `state/connectors/…`、`credentials/connectors/…`;旧根删 |
 | `<project>/.codepuppy/installs.json` | `packages.db`(项目作用域行,§4.3);旧文件删(该项目首次被打开时) |
 | `<project>/.codepuppy/codepuppy.jsonc` | 不动(用户 / 仓库所有);安装器只在其中维护本账本投影出的条目(§4.5) |
 | 引擎数据目录(会话库、`auth.json` 处置等) | 不动(OpenCode 权威,ADR-047 第 2 层) |
-| `Crashpad/` | 不动(Electron 所有;C1 照旧拒读写) |
 
-路径的唯一来源:`user-data-layout.ts` 改为导出四层路径函数(`layoutPaths(userDataPath): LayoutPaths`,字段与上树一一对应),
-仍保持零依赖(其 AC8 不变)。任何模块不得自行拼上述路径。
+路径的唯一来源:`user-data-layout.ts` 改为导出四层路径函数 `layoutPaths(userDataPath): LayoutPaths`(字段与上树一一对应,含上表「根下保留」
+各项的名字,供一次性清理与 `data-clear` 判定),仍保持零依赖(其 AC8 不变)。任何模块不得自行拼上述路径。`codepuppy-environment.ts` 退化为
+「本进程是哪个环境」(由渠道决定),不再建任何目录;`codepuppyGlobalRoot()` / `casBaseRoot` 的全部调用方改用 `layoutPaths`。
 
 ### 4.2 `PluginPackageV2`(`@codepuppy/kernel`,新包 `packages/codepuppy-kernel/`)
 
-内核是纯 TS:零运行时依赖,不 import `node:*`、Electron、`@opencode/*`;ui-mac、ext、alpha-web 三方共用同一份字节。
+内核是纯 TS:零运行时依赖,不 import `node:*`、Electron、`@opencode/*`;ui-mac 主进程、`packages/ext`、alpha-web 三方共用同一份字节。
+
+**IR 不另造**:`PluginPackageV2` = 现行 `PluginPackage` v1(P-16,`plugin-package.ts:161`)连同它的全部子类型(`Source`、`TreeNode`、`LinkedNode`、
+`Text`、`PluginOption`、`McpTimeouts`、`Invocation`、`SecretNeed`、`LoginNeed`、`Hook`、`JsonTemplate`、`LanguageServer`、`Entry`、`PluginDefaults`、
+`Diagnostic`、`MarketplaceEntry`)原样迁入内核,只做下列增量。现行 `decoder.ts` / `plugin-conversion.ts` 的解码与转换逻辑随迁;迁后
+`host-extension-package-contract/` 删除(§8 lane C,排在 lane D 之后)。
 
 ```ts
 export const KERNEL_REVISION = 1            // 每次给 PluginPackageV2 / 目录加字段或枚举值 +1;只增不减
 
-export type Sha256 = `sha256:${string}`     // 小写 64 hex
-export type PackageId = string              // `<PackageSource.kind>:<名>`;名同组件名规则(下),catalog / marketplace 允许以 "/" 分段
+export type PackageId = string              // 沿用 codepuppy-package-envelope-v1.schema.json:29 的 pattern(P-16)
 
-export type PackageSource =
-  | { kind: "catalog"; channel: "stable" | "preview" | "dev"; catalogSequence: number }
-  | { kind: "git"; url: string; ref: string; commit: string; subdir?: string }
-  | { kind: "local-folder"; path: string }
-  | { kind: "npm" | "pip"; name: string; version: string }
-  | { kind: "marketplace"; ecosystem: "claude-code" | "codex" | "opencode"; marketplace: string; entry: string }
-  | { kind: "manual" }                                   // 用户在定制中心手填的单个 MCP 服务器
-  | { kind: "bundled"; resource: string }                // 随 app 的 appResources 相对路径
-
-export type PackageFile = { path: string; sha256: Sha256; size: number; executable: boolean }   // path:相对、正斜杠、无 ".."
-
-export type McpServerSpec =
-  | { transport: "stdio"; command: string; args: string[]; env: Record<string, string>; cwd?: string }
-  | { transport: "http" | "sse"; url: string; headers: Record<string, string> }
-// env / headers 里的值是字面量或 `{secret:<VAR>}`(安装时填,§4.7),永不内联密钥
-
-export type Component =
-  | { kind: "skill"; name: string; dir: string }
-  | { kind: "agent"; name: string; file: string }
-  | { kind: "command"; name: string; file: string }
-  | { kind: "mcp"; name: string; server: McpServerSpec }
-  | { kind: "hook"; name: string; event: string; handler: { type: "command"; command: string } | { type: "http"; url: string } | { type: "agent"; agent: string } }
-  | { kind: "lsp"; name: string; command: string; args: string[]; extensions: string[] }
-  | { kind: "monitor"; name: string; command: string; args: string[] }
-  | { kind: "opencode-plugin"; name: string; entry: string }   // 宿主内运行的 JS/TS(I-06 选 B),见 risk.hostCode
-// name:沿用 shared/extension-name.ts:1 的 isExtensionName(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/);dir/file/entry 必须是 files[] 里的路径或其前缀目录
-
-export type UserConfigField = {
-  key: string; label: string; secret: boolean; required: boolean
-  default?: string | number | boolean; type: "string" | "number" | "boolean"
-}
-
+// 增量 ①:身份、要求、来源归属、宿主代码风险。其余字段与 v1 逐个同名同型(显式列出,不用 Omit:v1 是带 materialization 判别的联合)
 export type PluginPackageV2 = {
   schema: "codepuppy.plugin-package.v2"
   id: PackageId
-  version: string                       // semver;local-folder 为 "0.0.0+<content digest 前 12 位>"
-  displayName: string                   // 作者声明,只管显示(ADR 级既有裁决:不从它读来源)
-  description?: string
-  source: PackageSource
+  provider: Provider | "bundled"
+  name: string; version?: string; description?: string                 // 同 v1
+  source: SourceV2
+  entries: EntryV2[]
+  secrets: SecretNeed[]; options?: Record<string, PluginOption>; defaults?: PluginDefaults; diagnostics: Diagnostic[]   // 同 v1
   ownership: { authored: string; curated: boolean; distributed: "codepuppy" | "third-party"; supportTier: "first-party" | "curated" | "community" }
   requires: { kernelRevision: number; platforms?: ("darwin" | "win32")[] }
-  components: Component[]               // 1..32(沿用现行信封 schema 的上限,codepuppy-package-envelope-v1.schema.json:68-70)
-  files: PackageFile[]                  // 包目录的完整文件表;contentDigest 由它算(下)
-  userConfig: UserConfigField[]         // Secrets 与 userConfig 合一(I-07)
-  risk: { hostCode: boolean }           // 有 opencode-plugin 组件 ⇔ true,解码时强制一致
-}
+  risk: { hostCode: boolean }               // 有 opencode-plugin 条目 ⇔ true,解码时强制一致
+} & (                                       // 同 v1(plugin-package.ts:173-176)
+  | { materialization: "copy"; tree: TreeNode[]; treeDigest: Sha256 }
+  | { materialization: "link"; link: { bindingId: Sha256; topLevel: LinkedNode[] } }
+)
+
+// 增量 ②:来源加一种随包形态;其余 kind(folder / git / listing / marketplace / mcp-registry / npm / created)原样
+export type SourceV2 = Source | { kind: "bundled"; locator: string }   // locator = appResources 相对路径
+
+// 增量 ③:I-06 选 B 的宿主代码条目
+export type OpenCodePluginTarget =
+  | { kind: "file"; entry: RelPath }                    // copy:必须是 tree 里的文件;link:相对链接根
+  | { kind: "npm"; package: string; version: string }   // version = prepare 时解析出的确切版本(用户可填范围,账本只存确切值)
+export type EntryV2 = Entry | (EntryBase & { kind: "opencode-plugin"; target: OpenCodePluginTarget; options?: Json })
 
 export type KernelError = { code: KernelErrorCode; path: string; detail: string }
 export type KernelErrorCode =
-  | "schema" | "unknown-field" | "bad-id" | "bad-name" | "duplicate-component" | "path-escape"
-  | "missing-file" | "risk-mismatch" | "kernel-too-old" | "too-many-components"
+  | "schema" | "unknown-field" | "bad-id" | "bad-name" | "duplicate-entry" | "path-escape"
+  | "missing-file" | "risk-mismatch" | "kernel-too-old" | "too-many-entries"
 export function decodePluginPackageV2(input: unknown): { ok: true; value: PluginPackageV2 } | { ok: false; errors: KernelError[] }
-export function canonicalJson(value: unknown): string        // 键排序、无空白;manifestDigest = sha256(canonicalJson(pkg))
-export function contentDigest(files: readonly PackageFile[]): Sha256   // sha256(canonicalJson(files 按 path 排序))
+export function canonicalJson(value: unknown): string        // = 现行 canonicalPluginJson(plugin-package.ts:204)迁入
+export function sha256Hex(bytes: Uint8Array): string        // 纯 TS 同步实现(FIPS 180-4),内核唯一哈希;不用 WebCrypto(异步)也不用 node:crypto
+export function pluginTreeDigest(tree: readonly TreeNode[]): Sha256   // 现行算法不变,只把 node:crypto 换成 sha256Hex
+// manifestDigest = "sha256:" + sha256Hex(utf8(canonicalJson(pkg)))
 ```
 
 - 解码严格:未知键 ⇒ `unknown-field`(ADR-028 §3 照旧);`requires.kernelRevision > KERNEL_REVISION` ⇒ `kernel-too-old`,不再往下解。
-- `hook` 的 `event` 是来源生态的事件名原文,本内核不解释(事件映射归 I-05 / I-09);`handler.type` 三选一覆盖 I-05 的 `http` / `agent` 钩子。
-- I-06 四道护栏在 IR 里只有 `risk.hostCode`;护栏的状态在账本(§4.3 `grants` 的 `host-code` 授权、`components.tripped_at`),执行归 I-06 / I-09。
+  条目上限与名字规则沿用现行解码器与信封(`isExtensionName`;条目 ≤ 32,`codepuppy-package-envelope-v1.schema.json:68-70`),本设计不新定。
+- `hook.event` 是来源生态的事件名原文,本内核不解释(事件映射归 I-05 / I-09)。
+- I-06 四道护栏在 IR 里只有 `risk.hostCode` 与 `opencode-plugin` 条目;护栏状态在账本(§4.3 `grants` 的 `host-code` 授权、`components.crash_count` /
+  `tripped_at`),上报通道在 §4.5,执行归 I-06 / I-09。
 
-**五个适配器**(同包,纯函数,输入是已读入内存的规范化文件表,不碰盘、不联网 —— ADR-040 方案 B 的纯度要求):
-
-```ts
-export type SourceTree = { files: ReadonlyMap<string, Uint8Array>; executable: ReadonlySet<string> }
-export type AdapterResult = { ok: true; value: PluginPackageV2; report: CompatibilityNote[] } | { ok: false; errors: KernelError[] }
-export type CompatibilityNote = { component?: string; level: "info" | "dropped"; message: string }   // 映射不到的一律 "dropped",不静默丢
-export type AdapterInput = { tree: SourceTree; source: PackageSource; id: PackageId }
-
-export const adapters: {
-  "claude-code": (i: AdapterInput) => AdapterResult    // .claude-plugin/plugin.json、.mcp.json、hooks/hooks.json、skills/、agents/、commands/
-  "codex": (i: AdapterInput) => AdapterResult          // .codex-plugin/plugin.json、.agents/skills/
-  "opencode": (i: AdapterInput) => AdapterResult       // opencode.json(c) 的 agent/command/mcp(含 2.x mcp.servers)、plugins/*.{js,ts}
-  "mcp-server": (i: AdapterInput & { name: string; server: McpServerSpec }) => AdapterResult   // manual 与单 server .mcp.json
-  "bundled": (i: AdapterInput) => AdapterResult        // 读 appResources 下 codepuppy-package.json(声明式,取代 Office/Video/Official 重锚定胶水)
-}
-export function detectFormat(tree: SourceTree): keyof typeof adapters | undefined
-```
-
-`bundled` 的声明文件 `codepuppy-package.json` 就是一份 `PluginPackageV2` 的 JSON,路径在 `files[]` 中写相对路径;主进程运行期把它们
-解析到 `realpath(resourcesRoot())/<resource>/`,不再在启动时改写任何已存配置(取代 `codepuppy-office-instance.ts` 等的重锚定)。
+**适配器**(同包,纯函数,不碰盘、不联网 —— ADR-040 方案 B 的纯度要求):输入沿用现行 `Capture`(P-16 `plugin-package.ts` 的 copy / link 两形)
+由调用方读好后以内存形式交入,产出 `PluginPackageV2` 与 `Diagnostic[]`(映射不到的一律以诊断交出,不静默丢)。适配器集合 = 现行
+`plugin-conversion.ts` 已有的 claude-code / codex / opencode / mcp-registry / skill 转换 + 新增 `bundled`(读 appResources 下的
+`codepuppy-package.json`,即一份 `PluginPackageV2` JSON;主进程运行期把它解析到 `realpath(resourcesRoot())/<locator>/`,不再在启动时改写
+任何已存配置,取代 `codepuppy-office-instance.ts` 等的重锚定)。`opencode` 适配器对 OpenCode JS/TS 插件产出 `opencode-plugin` 条目,
+替代今天的 `native-js-plugin` 诊断;是否装载由 I-06 的授权与护栏决定。
 
 ### 4.3 `state/packages.db`(主进程独占)
 
-打开方式:`node:sqlite` `DatabaseSync`(P-07),主进程启动时打开一次,整个进程生命周期复用;`PRAGMA journal_mode=WAL; synchronous=FULL;
-foreign_keys=ON; busy_timeout=5000;` 文件模式 `0600`。版本 = `PRAGMA user_version`;不等于本二进制认识的版本 ⇒ 拒绝打开、loud(不降级、不重建)。
+**打开**(P-07):`node:sqlite` `DatabaseSync`,主进程启动时打开一次、整个进程生命周期复用。
+
+1. `state/` 以 `0o700` 建;`packages.db` 不存在时先以 `openSync(path, "wx", 0o600)` 建空文件再关闭(umask 无关)。
+2. `new DatabaseSync(path)`;`PRAGMA journal_mode=WAL; synchronous=FULL; foreign_keys=ON; busy_timeout=5000;`。
+3. 读 `PRAGMA user_version`:0 ⇒ 建表并置 1;不等于本二进制认识的版本 ⇒ 拒绝打开、loud(不降级、不重建)。
+4. 建表提交之后、以及每次打开时:对 `packages.db`、`-wal`、`-shm` 中存在者 `chmod 0o600`。
 
 ```sql
 -- user_version = 1
 CREATE TABLE packages (
-  pkg            INTEGER PRIMARY KEY,                        -- 行身份,只在库内使用
-  package_id     TEXT NOT NULL,
-  scope          TEXT NOT NULL CHECK (scope IN ('global','project')),
-  scope_key      TEXT NOT NULL,                              -- global:'';project:sha256(realpath(project))
-  project_path   TEXT,                                       -- project 时必填:安装时的 realpath(显示 + 移动后 fail-closed)
-  manifest_json  TEXT NOT NULL,                              -- canonicalJson(PluginPackageV2)
+  pkg             INTEGER PRIMARY KEY,                       -- 行身份,只在库内使用
+  package_id      TEXT NOT NULL,
+  scope           TEXT NOT NULL CHECK (scope IN ('global','project')),
+  scope_key       TEXT NOT NULL,                             -- global:'';project:sha256(realpath(project))
+  project_path    TEXT,                                      -- project 时必填:安装时的 realpath(显示 + 移动后 fail-closed)
+  manifest_json   TEXT NOT NULL,                             -- canonicalJson(PluginPackageV2)
   manifest_digest TEXT NOT NULL,
-  content_digest TEXT NOT NULL,                              -- = state/packages/<content_digest 的 hex>/
-  generation     INTEGER NOT NULL CHECK (generation >= 1),
+  materialization TEXT NOT NULL CHECK (materialization IN ('copy','link')),
+  content_digest  TEXT,                                      -- copy:= treeDigest,目录 state/packages/<hex>/;link:NULL
+  link_root       TEXT,                                      -- link:链接根的 realpath;copy:NULL
+  generation      INTEGER NOT NULL CHECK (generation >= 1),
   previous_digest TEXT,                                      -- 上一代 manifest_digest
-  desired_state  TEXT NOT NULL CHECK (desired_state IN ('enabled','disabled')),
-  installed_at   TEXT NOT NULL, updated_at TEXT NOT NULL,    -- ISO-8601 UTC
+  desired_state   TEXT NOT NULL CHECK (desired_state IN ('enabled','disabled')),
+  installed_at    TEXT NOT NULL, updated_at TEXT NOT NULL,   -- ISO-8601 UTC
   UNIQUE (package_id, scope, scope_key),
-  CHECK ((scope = 'global' AND scope_key = '' AND project_path IS NULL) OR (scope = 'project' AND scope_key <> '' AND project_path IS NOT NULL))
+  CHECK ((scope = 'global' AND scope_key = '' AND project_path IS NULL) OR (scope = 'project' AND scope_key <> '' AND project_path IS NOT NULL)),
+  CHECK ((materialization = 'copy' AND content_digest IS NOT NULL AND link_root IS NULL) OR (materialization = 'link' AND content_digest IS NULL AND link_root IS NOT NULL))
 );
-CREATE TABLE package_files (                                 -- 「package_assets」:内容目录的文件表,供落盘校验与 GC
-  content_digest TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, executable INTEGER NOT NULL,
+CREATE TABLE package_files (                                 -- 内容目录的节点表(= TreeNode),供落盘校验与 GC;无引用即在 commit 事务内删
+  content_digest TEXT NOT NULL, path TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('directory','file','symlink')), mode INTEGER NOT NULL,
+  bytes INTEGER, digest TEXT, target TEXT,
   PRIMARY KEY (content_digest, path)
 );
-CREATE TABLE components (                                    -- 组件归属 = owner 集合(沿用 V3 claims 语义,每行一个 owner)
+CREATE TABLE components (                                    -- 条目归属 = owner 集合(沿用 V3 claims 语义,每行一个 owner)
   pkg        INTEGER NOT NULL REFERENCES packages(pkg) ON DELETE CASCADE,
   scope      TEXT NOT NULL, scope_key TEXT NOT NULL,
-  kind       TEXT NOT NULL CHECK (kind IN ('skill','agent','command','mcp','hook','lsp','monitor','opencode-plugin')),
-  name       TEXT NOT NULL,
-  component_digest TEXT NOT NULL,                            -- sha256(canonicalJson(component + 其文件表))
-  enabled    INTEGER NOT NULL DEFAULT 1,                     -- 取代 skills-enabled.json 与逐组件停用
-  crash_count INTEGER NOT NULL DEFAULT 0, tripped_at TEXT,   -- I-06 护栏④ 熔断状态
+  kind       TEXT NOT NULL CHECK (kind IN ('skill','agent','command','mcp','hook','lsp','monitor','output-style','opencode-plugin')),
+  name       TEXT NOT NULL,                                  -- 条目的 sourceName
+  entry_id   TEXT NOT NULL,                                  -- 条目的 id(包内唯一)
+  component_digest TEXT NOT NULL,                            -- sha256(canonicalJson(entry + 其引用的节点))
+  enabled    INTEGER NOT NULL DEFAULT 1,                     -- 取代 skills-enabled.json 与逐条目停用
+  crash_count INTEGER NOT NULL DEFAULT 0, tripped_at TEXT,   -- I-06 护栏④ 熔断状态,只经 'report-crash' 写(§4.5)
   PRIMARY KEY (scope, scope_key, kind, name, pkg)
 );
 CREATE TABLE package_options (                               -- 取代 ext-store/*/plugin-settings.json 的非密钥值
   pkg INTEGER NOT NULL REFERENCES packages(pkg) ON DELETE CASCADE, key TEXT NOT NULL, value_json TEXT NOT NULL,
   PRIMARY KEY (pkg, key)
 );
-CREATE TABLE package_secrets (                               -- 只存名字与引用,永不存值
-  pkg INTEGER NOT NULL REFERENCES packages(pkg) ON DELETE CASCADE, key TEXT NOT NULL,
-  credential_path TEXT NOT NULL,                             -- credentials/mcp/<pkg>/<generation>/<key> 的绝对路径
-  PRIMARY KEY (pkg, key)
+CREATE TABLE package_secrets (                               -- 只存引用,永不存值;一个 SecretNeed 可按消费方落多处(§4.7)
+  pkg INTEGER NOT NULL REFERENCES packages(pkg) ON DELETE CASCADE,
+  secret_id TEXT NOT NULL,                                   -- SecretNeed.id
+  credential_path TEXT NOT NULL,                             -- credentials/mcp/<server>/<txId>/<secretId> 或 credentials/packages/<packageKey>/<txId>/<secretId> 的绝对路径
+  tx_id TEXT NOT NULL,
+  PRIMARY KEY (pkg, secret_id, credential_path)
 );
 CREATE TABLE grants (                                        -- 取代 ext-store/*/grants.json;'host-code' 即 I-06 护栏①
   pkg INTEGER NOT NULL REFERENCES packages(pkg) ON DELETE CASCADE, capability TEXT NOT NULL,
@@ -283,39 +336,54 @@ CREATE TABLE project_trust (                                 -- 取代 project-t
 CREATE TABLE connections (                                   -- 取代 codepuppy-connections/records.json;record_json = ConnectionRecordV1
   connection_id TEXT PRIMARY KEY, pkg INTEGER REFERENCES packages(pkg) ON DELETE SET NULL, record_json TEXT NOT NULL
 );
-CREATE TABLE channel_state (                                 -- 目录签名链的防回滚状态(缓存可删,序号不可丢)
+CREATE TABLE builtin_governance (                            -- 取代 env/<env>/governance.json;policy_json = 现行 BuiltinPolicy(normalizeBuiltinPolicy 清洗后)
+  id INTEGER PRIMARY KEY CHECK (id = 1), policy_json TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE channel_state (                                 -- 目录签名链的防回滚状态(缓存可删,本表不可丢)
   document TEXT PRIMARY KEY,                                 -- 'trust' | 'snapshot' | 'channel:stable' | 'channel:preview' | 'channel:dev' | 'advisories'
-  sequence INTEGER NOT NULL, sha256 TEXT NOT NULL, expires TEXT NOT NULL, verified_at TEXT NOT NULL
+  sequence INTEGER NOT NULL, sha256 TEXT NOT NULL, expires TEXT NOT NULL, verified_at TEXT NOT NULL,
+  catalog_version TEXT,                                      -- channel:* 必填:last-known target.catalogVersion(R6)
+  target_sha256 TEXT,                                        -- channel:* 必填:该版本载荷的 sha256(R7)
+  CHECK ((document LIKE 'channel:%') = (catalog_version IS NOT NULL AND target_sha256 IS NOT NULL))
 );
 CREATE TABLE tx_log (                                        -- 取代 ext-tx/ journal 与 tx.lock
-  tx_id TEXT PRIMARY KEY, op TEXT NOT NULL CHECK (op IN ('install','update','uninstall','set-state','save-config')),
+  tx_id TEXT PRIMARY KEY,
+  op TEXT NOT NULL CHECK (op IN ('install','update','uninstall','set-state','save-config','report-crash')),
   state TEXT NOT NULL CHECK (state IN ('prepared','committed','done','aborted')),
-  staging_dir TEXT, after_commit_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, finished_at TEXT
+  staging_dir TEXT,
+  prepared_secret_dirs_json TEXT NOT NULL DEFAULT '[]',      -- 本 tx 将要新建的凭据代目录(建目录之前登记,§5)
+  after_commit_json TEXT NOT NULL DEFAULT '[]',              -- AfterCommit 动作数组;不含任何待删路径
+  created_at TEXT NOT NULL, finished_at TEXT
 );
 ```
 
-- 「用户自添 MCP 服务器」不设 `mcp_servers` 表:它是 `source.kind = "manual"` 的单组件包(ADR-040「单组件包是组件数为 1 的 Bundle」,R7)。
-- 同一作用域同名组件:`component_digest` 相同 ⇒ 多个 owner 共存(V3 语义);不同 ⇒ 安装被拒,`code: "component-conflict"`,点名占用方。
-- 包目录 `state/packages/<hex>/` 一经落盘只读(文件 `0444` / 目录 `0555`,Windows 设只读属性),内容 = `package_files` 的文件表。
-  不再有跨环境共享 CAS(三环境各自一份 userData,P-01);GC 不是后台进程,而是事务内的一条查询(§5)。
+- 「用户自添 MCP 服务器」不设 `mcp_servers` 表:它是 `source.kind = "created"` 的单条目包(ADR-040「单组件包是组件数为 1 的 Bundle」,R7)。
+- 同一作用域同名条目:`component_digest` 相同 ⇒ 多个 owner 共存(V3 语义);不同 ⇒ 安装被拒,`code: "component-conflict"`,点名占用方。
+- copy 包目录 `state/packages/<hex>/` 一经落盘只读:文件 `mode & 0o111 ? 0o555 : 0o444`(保留 `TreeNode.mode` 的可执行位),目录 `0o555`,
+  Windows 上文件设只读属性;内容 = `package_files` 的节点表。link 包不落盘、不改权限、不 GC(链接根是用户的目录)。
+  不再有跨环境共享 CAS(三环境各自一份 userData,P-01);GC 不是后台进程,而是 after-commit 里按活引用现算的一步(§5)。
+- `packageKey` = `sha256Hex(scope + "\n" + scope_key + "\n" + package_id)` 的前 32 位,prepare 时即可算出,跨代稳定。
 
 **唯一写口**(`packages/ui-mac/src/main/packages-store/`,主进程):
 
 ```ts
 export type PackagesStore = {
-  /** 全部写操作串行进同一队列;fn 在一个 BEGIN IMMEDIATE 事务里跑,返回值进 after-commit 动作 */
+  /** 全部写操作串行进同一队列;commit 在一个 BEGIN IMMEDIATE 事务里跑;返回于 after-commit 的 (a)(b) 完成之后(§5) */
   mutate<T>(op: TxOp, prepare: (tx: Staging) => Promise<Prepared>, commit: (db: Writer, prepared: Prepared) => CommitResult<T>): Promise<T>
   read<T>(fn: (db: Reader) => T): T
-  recover(): RecoveryReport          // 启动时一次,见 §5
+  recover(): RecoveryReport          // 启动时一次,在引擎启动之前,见 §5
+  close(): void                      // wal_checkpoint(TRUNCATE) 后关闭;之后任何调用抛 closed。data-clear 删 state/ 前调用
 }
-export type AfterCommit =
-  | { kind: "delete-dir"; path: string }                         // 不再被引用的包目录 / 旧凭据代 / staging
-  | { kind: "project-projection"; scopeKey: string }             // 重写该项目文档里由本账本投影的条目
+export type AfterCommit =                                        // 只描述动作,不携带待删路径
+  | { kind: "credential-push" }                                  // 本 tx 写或删了凭据:I-57 推送并等回执
+  | { kind: "runtime-snapshot" }                                 // 重写 state/engine/runtime-snapshot.json
   | { kind: "engine-projection" }                                // 重写 state/engine/ 的显式文件
+  | { kind: "project-projection"; scopeKey: string }             // 重写该项目文档里由本账本投影的条目
   | { kind: "engine-reload"; scope: "global" | { project: string } }
+  | { kind: "gc" }                                               // 按活引用现算并删除(§5)
 ```
 
-`TxOp` = `tx_log.op`。错误统一为 `PackagesStoreError { code: "busy" | "component-conflict" | "scope-moved" | "integrity" | "db-version" | "io", detail }`;
+`TxOp` = `tx_log.op`。错误统一为 `PackagesStoreError { code: "busy" | "component-conflict" | "scope-moved" | "integrity" | "db-version" | "io" | "closed", detail }`;
 `scope-moved` = 项目行的 `project_path` 与当前 realpath 不符(ADR-028 §5 fail-closed 语义照旧,绝不退化为 global)。
 
 ### 4.4 L1 / L2 的形状
@@ -327,31 +395,36 @@ export type UserSettingsV1 = {
   ui: CodePuppySettings                                    // shared/settings-adapters.ts:2,形状与 typed Settings adapter 权威不变
   desktop: { defaultServerUrl?: string; wslServers?: unknown[]; pinchZoomEnabled?: boolean }
   updater: Record<string, unknown>                         // 原 opencode.updater 的键值,读写方不变
-  endpoints: { gateway?: string; account?: string; web?: string }   // 原端点钉选;解析顺序仍为 env > 本字段 > 登录发现 > 内置
+  endpoints: Partial<CodePuppyEndpoints>                   // codepuppy-endpoints.ts 的五键类型(P-20),原端点钉选;解析顺序仍为 env > 本字段 > 登录发现 > 内置
   surfaces: Record<string, "alpha" | "legacy" | "auto-fallback">
 }
 // state/app.json
 export type AppStateV1 = { v: 1; cloudScheduleLastPull?: string; newLayoutSeeded?: boolean; customAgentsSeeded?: boolean; cloudPendingRuns: unknown[] }
+// state/custom-providers.json —— custom-provider-truth.ts 是唯一读写方(writeLayerFile);provider-lifecycle.ts、network-egress-derived.ts 经它读,API 不变
+export type CustomProvidersV1 = { v: 1; providers: CustomProviderRecord[] }   // custom-provider-truth.ts:41-49 原类型(含 compat、imageInput)
 ```
 
 - `config.jsonc` = `CodePuppyConfigV2`:**就是引擎 OpenCode 2 的配置文档 schema**(V2 键),用户手写;全局与项目(`<project>/.codepuppy/codepuppy.jsonc`)同一份 schema、
   同一个读取器。V1 单数键(`agent` / `command` / `mcp` 的 v1 写法)不再被 Code Puppy 读取或改写(H-7);出现时定制中心与启动日志报
-  「config.jsonc 第 n 行使用了旧写法 `<键>`,请改为 `<V2 键>`」,引擎照常启动、该键不生效。
+  「config.jsonc 第 n 行使用了旧写法 `<键>`,请改为 `<V2 键>`」,引擎照常启动、该键不生效。**应用不改写用户的 `config.jsonc`**;
+  自定义节点不进它,由主进程从 `state/custom-providers.json` 合成进 `state/engine/` 的显式文件(§4.5 同一条投影)。
 - 前端 store IPC 不变:`window.api.store` 接受的名字与 `store-keys.ts` 的校验原样;`SETTINGS_STORE` / `UPDATER_STORE` / `RENDERER_SETTINGS_STORE` 三个名字
   在主进程被路由到 `settings.json` 的对应段(typed Settings adapter 的保护 `isRendererSettingsAuthorityTarget` 照旧);其余名字 ⇒ `state/ui/<名>`。
 
-### 4.5 引擎看到已装包的方式(I-09 落地前)
+### 4.5 引擎与 sidecar 看到已装包的方式(I-09 落地前)
 
-账本是唯一真源;引擎读的都是主进程从账本**投影**出来的文件,每次提交后由 after-commit 动作重写,不再轮询:
+账本是唯一真源;引擎与 ext 读的都是主进程从账本**投影**出来的文件,每次提交后由 after-commit 动作重写,不再轮询:
 
 - **全局作用域** ⇒ `state/engine/` 的显式文件(P-06 的既有通道,`engine-explicit-config.ts` 的 `writeExplicitConfig`)。以用户 `config.jsonc` 原文
-  为底,合入已装包条目(enabled 的 agent / command / mcp、技能目录并入 `skills`)与出厂层;合并规则沿用 `composeExplicitDocument`
-  (`engine-explicit-config.ts:80`):同名以用户条目为准、`skills` 取并集(与今天「条目在用户文档里」的优先级一致)。100ms `watchFile` 删除;用户手改 `config.jsonc` 仍由 `watchExplicitSources` 的文件监听触发重写。
+  为底,合入已装包条目(enabled 的 agent / command / mcp、技能目录并入 `skills`)、自定义节点与出厂层;合并规则沿用 `composeExplicitDocument`
+  (`engine-explicit-config.ts:80`):同名以用户条目为准、`skills` 取并集。100ms `watchFile` 删除;用户手改 `config.jsonc` 仍由 `watchExplicitSources` 的文件监听触发重写。
+  投影写进 `mcp.servers` 的键 = 该 MCP 条目凭据目录的 `<server>`(同一函数算出,唯一权威在 packages-store;命名规则沿用今天受管 MCP 的命名)。
 - **项目作用域** ⇒ 只在 `<project>/.codepuppy/codepuppy.jsonc` 中维护本账本投影的条目(ADR-030 MCP-only 例外照旧),由 after-commit
   `project-projection` 一次性写入;不在启动时补写、不覆盖用户手删(用户手删后定制中心显示该包「配置条目缺失」,用户点移除即收敛)。
-- **sidecar 永不打开 `packages.db`**(P-08)。今天在 sidecar 里直接读盘的真源(`project-trust-truth.ts`、`mcp-server-records.ts` 的读侧)改读
-  主进程每次提交后写出的只读投影 `state/engine/runtime-snapshot.json`(`ExtensionRuntimeSnapshotV1`,下),路径经启动文档下发。
-  I-09 落地后同一结构改为经 SPI 推送,文件随之删除;字段在此冻结供 I-09 复用。
+- **sidecar 永不打开 `packages.db`**(P-08、R9)。今天在 sidecar 里直接读盘的真源 —— `project-trust-truth.ts`、`mcp-server-records.ts` 的读侧,以及 ext 的
+  `plugin-package-{hooks,language,skills,invocation,styles}.ts` 读的 `ext-store/` 与 `skills-enabled.json`(P-17)—— 一律改读主进程每次提交后写出的
+  只读投影 `state/engine/runtime-snapshot.json`(下),路径经启动文档下发。ext 对 `state/engine/` 目录挂一个变化监听(原子改名写),
+  读到 `revision` 不大于已读者即丢弃。I-09 落地后同一结构改为经 SPI 推送,文件随之删除;字段在此冻结供 I-09 复用。
 
 ```ts
 export type ExtensionRuntimeSnapshotV1 = {
@@ -360,40 +433,83 @@ export type ExtensionRuntimeSnapshotV1 = {
   projectTrust: Array<{ scopeKey: string; projectPath: string; decision: "trusted" | "denied" }>
   enabledSkillDirs: Array<{ scope: "global" | { scopeKey: string }; dir: string }>
   packages: Array<{
-    packageId: string; scope: "global" | { scopeKey: string }; hostCode: boolean
-    components: Array<{ kind: Component["kind"]; name: string; enabled: boolean; tripped: boolean }>
+    packageId: PackageId
+    scope: "global" | { scopeKey: string; projectPath: string }
+    manifestDigest: Sha256
+    packageRoot: string                                      // 绝对路径:copy ⇒ state/packages/<hex>;link ⇒ link_root
+    pluginData: string                                       // 今天 InstalledPluginSettingsV1.dataHome 的同一值
+    hostCode: boolean
+    entries: Array<{ entry: EntryV2; enabled: boolean; tripped: boolean }>   // 条目原样:command / args / event / matcher / handler / server …
+    secrets: SecretNeed[]                                    // 包的密钥声明原样
+    options: Record<string, string | number | boolean>      // 非密钥值(package_options)
+    secretRefs: Record<string, string>                       // SecretNeed.id → credentials/ 下的 {file:} 引用;不含值
     grants: string[]
   }>
 }
 ```
 
+- 不变量:快照里没有任何凭据值;`hostCode = true` 且无 `host-code` 授权的包不出现在快照与投影里(§6 安全面 ⑤)。
+- **I-06 护栏④ 的上报通道**:sidecar → 主进程新增一条 parentPort 消息(与 `credentials.request` 同一条既有窄通道、同一套「形状不对即丢」解析):
+
+```ts
+export type PackageCrashReport = { type: "package.crash"; packageId: PackageId; scopeKey: string; entryId: string; at: string }
+```
+
+  主进程收到后以 `mutate("report-crash", …)` 对 `components` 该行 `crash_count + 1`,达到 I-06 的阈值时写 `tripped_at`;阈值与是否重置归 I-06,
+  本设计只冻结消息形状与写口。
+
 ### 4.6 写入与权限边界
 
-- 四层内每一次写都经 `writeLayerFile(path, data)`(`user-data-layout.ts` 旁的新函数,内部即 `writeFileAtomicSync(path, data, { mode: 0o600 })` + 写后 `chmod 0o600`
-  兜既有文件);目录以 `0o700` 建。`packages.db` 例外:由 SQLite 自己保证原子性,打开前 `umask`-无关地 `chmod 0o600` 三个文件。
-  审计 H-9 列出的 9 处裸写全部改走它;`core/src/config.ts:450` 的跨进程锁不在本设计(引擎侧,另议)。
+- 四层内每一次写都经 `writeLayerFile(path, data)`(`user-data-layout.ts` 旁的新函数,内部即 `writeFileAtomicSync(path, data, { mode: 0o600 })` + 写后
+  `chmod 0o600` 兜既有文件);目录以 `0o700` 建。写失败抛出,原文件保持原样(原子写的性质)。`packages.db` 的文件模式见 §4.3「打开」。
+  审计 H-9 列出的 9 处裸写与 `savePkce`(P-03)全部改走它;`core/src/config.ts:450` 的跨进程锁不在本设计(引擎侧,另议)。
 - Windows:`mode` 在 NTFS 上无效。`credentials/` 的保护靠 safeStorage(DPAPI)密文 + 目录只在用户 profile 下(ADR-026 §5 诚实降级口径);
   其它层在 Windows 上不额外加 ACL。
-- 围栏两张清单改为按层给出,数量从逐文件变为四条:
-  - C1(`credentialStores`):`credentials/` 整个目录(拒读写,`table` 规则不变:`credentials/secrets/` ⇒ inline、`credentials/mcp/<server>/` ⇒ connector)
-    + `Crashpad/` + 官方连接器运行期临时目录(三项保持 DESIGN-stored-credentials-fence §4.5 的规则与「最后的文件规则」位置)。
-  - CF(`configFenceLocations`):`settings.json`、`config.jsonc`、`state/`、`cache/` 四项替换今天 userData 下的逐项(其余 CF 项 —— 引擎全局配置目录、
-    `~/.opencode`、主目录级 `opencode.json`、工具策略文档 —— 不变)。`<appData>/codepuppy-state` 一项随根退役删去。
-- `{file:}` 引用:安装器投影出的条目只引用 `credentials/` 下的绝对路径;凭据表的读取规则、三个交接点(T1 / T2 / P / T2a)与代入位置清单
-  全部照 DESIGN-stored-credentials-fence §4.1–§4.4,只换存放点路径。
+- **C1 围栏清单与凭据读表清单分开**(取代今天 `credentialStores()` 一张表两用):
+
+```ts
+export type CredentialLayout = {
+  /** C1:拒读拒写;也是主进程 isStoreTarget 的判定集(落在其中的 {file:} 路径从不 readFile) */
+  fence: Array<{ path: string; kind: "dir" | "file" }>
+  /** 凭据表的来源:只读这些子目录;credentials/ 下其余文件(auth / pkce / byok-keys / codepuppy.env / connectors/)永不进表 */
+  tables: Array<{ path: string; table: "secrets" | "connector-by-server" | "connector-by-run" | "package-by-key" }>
+}
+export function credentialLayout(input: { userDataPath: string; officialRuntimeParent?: string }): CredentialLayout
+//  fence  = [credentials/(dir), Crashpad/(dir), officialRuntimeParent(dir,给出时)]
+//  tables = [credentials/secrets → secrets, credentials/mcp → connector-by-server, credentials/packages → package-by-key,
+//            officialRuntimeParent → connector-by-run]
+```
+
+  C1 规则在 profile 里的位置(最后的文件规则)与 DESIGN-stored-credentials-fence §4.5 一致,只换路径。
+- **CF 清单**(`configFenceLocations`)对 `<userData>` 的部分换成:`settings.json`、`config.jsonc`、`state/`(subpath)、`cache/`(subpath)、
+  `runtimes/pinned-files/`(subpath)、`runtimes/connector-launchers/`(subpath);`runtimes/document-runtime/libreoffice/` 照 #1759 RT2 由
+  `planProtectedLocations` 保护(机制不变,只换路径);`$CODEPUPPY_ENV_FILE` 一条照旧保留(P-14);`credentials/codepuppy.env` 由 C1 覆盖。
+  其余 CF 项 —— 引擎全局配置目录、`~/.opencode`、主目录级 `opencode.json`、工具策略文档 —— 不变。`<appData>/codepuppy-state` 两条(CF-1)
+  与 `dat-files` 一条(前端 store 已进 `state/ui/`)随之删去。`runtimes/` 下作业与临时目录、`connector-runtime/` 不在任何拒绝规则里,
+  经 W3 在围栏内可写。
+- `{file:}` 引用:安装器投影出的条目只引用 `credentials/` 下的绝对路径;凭据表的读取规则、交接点(T1 / T2 / P / T2a)与代入位置清单
+  全部照 DESIGN-stored-credentials-fence §4.1–§4.4 与 I-57(P-18),只换存放点路径与新增 `package-by-key` 一种来源。
 
 ### 4.7 凭据层
 
 | 文件 | 内容 | 形式 |
 | --- | --- | --- |
-| `credentials/auth.json` | 登录凭据(含 `refreshToken`) | 仅 safeStorage 密文 `{ v: 2, enc }`。safeStorage 不可用 ⇒ **不落盘**,本次运行内存保有,下次启动需重新登录(R8) |
-| `credentials/pkce.json` | 登录握手临时值 | 0600 明文,握手结束即删(今天语义) |
-| `credentials/byok-keys.json` | BYOK 与自定义节点密钥 | safeStorage 密文(今天语义);不可用时不落盘,同上 |
-| `credentials/connectors/` | 官方连接器密文 | 今天 `connector-secrets/` 的语义 |
-| `credentials/secrets/`、`credentials/mcp/<pkg>/<generation>/` | 引擎凭据表的来源(明文,0600) | 今天 `codepuppy-secrets/` / `codepuppy-mcp-secrets/` 的语义;包密钥按代目录,随 tx 提交与 GC |
+| `credentials/auth.json` | 登录凭据(含 `refreshToken`) | 仅 safeStorage 密文 `{ v: 1, enc }`(与今天密文形态同字节;`plain` 形态不再写也不再读)。safeStorage 不可用 ⇒ **不落盘**,本次运行内存保有,下次启动需重新登录(R8)。写失败不覆盖已有密文 |
+| `credentials/pkce.json` | 登录握手临时值 | 0600 明文,经 `writeLayerFile`,握手结束即删(今天语义) |
+| `credentials/byok-keys.json` | BYOK 与自定义节点密钥 | safeStorage 密文 `{ v: 1, enc }`(今天格式);不可用 ⇒ 拒存并回滚内存(今天的 fail-closed,P-19) |
+| `credentials/connectors/<name>/<version>/` | 官方连接器密文 | 今天 `connector-secrets/` 的语义;不进凭据表 |
+| `credentials/secrets/` | 引擎凭据表 inline 来源 | 今天 `codepuppy-secrets/` 的语义 |
+| `credentials/mcp/<server>/<txId>/<secretId>` | 包内被 MCP 条目引用的密钥 | 明文 0600;`rel[0] = <server>` = 投影进 `mcp.servers` 的键(P-13 判据不变);代目录名 = 写它的 tx 的 `txId` |
+| `credentials/packages/<packageKey>/<txId>/<secretId>` | 包内被 hook / lsp / monitor / 选项等非 MCP 消费方引用的密钥 | 明文 0600;进表为 `use: { kind: "package"; key: <packageKey> }` |
 | `credentials/codepuppy.env` | 用户手写的 BYOK 密钥文件 | 只接受 INT-unified-config I-01 的 BYOK 前缀白名单键,其余键忽略并记名字 |
 
-钥匙串名(`keychain-name-migration.ts`)与 safeStorage 的使用方不变;本设计不引入新的钥匙串条目。
+- **一个 `SecretNeed` 按消费方落位**:被某 MCP 条目引用 ⇒ 在该条目的 `mcp/<server>/<txId>/` 下写一份;被非 MCP 条目或 `options` 引用 ⇒ 在
+  `packages/<packageKey>/<txId>/` 下写一份;两类都有则两处各一份(同一值)。`package_secrets` 每处一行。
+- **新凭据用途 `package`**:`@opencode/util/codepuppy-credentials.ts` 的 `CodePuppyCredentialEntry["use"]` 增 `{ kind: "package"; key: string }`。
+  引擎配置装载的代入判据(`connectorOf` / `inlineEntry`,P-13)对它恒不匹配 —— 任何 MCP 服务器(哪怕与包同名)都拿不到包级密钥;ext 照今天
+  按精确路径 `codepuppyCredential(path)` 取值(该函数不看 `use`)。这同时消除今天「包级选项与同名 MCP 服务器共用 `<server>` 目录」的混淆(P-13)。
+- 钥匙串条目名与 safeStorage 的使用方不变,本设计不引入新的钥匙串条目。`keychain-name-migration.ts` 随 `naming-migration*` 一并退役(它依赖后者,P-19):
+  从未跑过它的机器上旧密文解不开,等同不存在(重新登录 / 重填密钥),与 R1 的 1B 结果一致。
 
 ### 4.8 alpha-web 目录 V2
 
@@ -402,23 +518,34 @@ export type ExtensionRuntimeSnapshotV1 = {
 ```ts
 export type PluginCatalogV2 = {
   schema: "codepuppy.plugin-catalog.v2"
+  version: string                        // = channel 指针的 target.catalogVersion(R9);版本比较规则沿用 CONTRACT.md 现行
   generatedAt: string
   kernelRevision: number                 // 生成时所用内核的 KERNEL_REVISION
-  packages: Array<{ id: PackageId; minKernelRevision: number; manifest: unknown; payloadUrl?: string; payloadSha256?: Sha256 }>
+  packages: Array<{
+    id: PackageId; minKernelRevision: number; manifest: unknown
+    payloadUrl?: string; payloadSha256?: Sha256; payloadBytes?: number   // 包文件归档(ZIP);下载后按字节数与 sha256 校验,再按 tree 逐项校验
+  }>
   // manifest 在 minKernelRevision <= 本机 KERNEL_REVISION 时以 decodePluginPackageV2 严格解码;否则不解、只保留 id 与 minKernelRevision
 }
 export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): { ok: true; usable: PluginPackageV2[]; needsNewerApp: PackageId[] } | { ok: false; errors: KernelError[] }
 ```
 
 - **签名与发布链不变**:trust / snapshot / channel 指针 / advisories 四类文档、ed25519 签精确字节、R1–R14 两端执行,全部照 alpha-web
-  `contracts/catalog-channels/CONTRACT.md` 现行条款;channel 指针所指的载荷换成 `PluginCatalogV2` 字节。命名空间改为 `/catalog/v2/`(与 v1 序号互不干扰)。
+  `contracts/catalog-channels/CONTRACT.md` 现行条款;channel 指针所指的载荷换成 `PluginCatalogV2` 字节。桌面端 R5 / R6 / R7 的 last-known 值
+  全部读写 `packages.db` `channel_state`(§4.3),删掉 `cache/` 不影响防回滚。
+- **命名空间与切换**:v2 发布在 `/catalog/v2/`,与 v1 处于同一个 `/srv/codepuppy-catalog` 代(generation)树里、序号互不干扰。v1 **冻结不删**:
+  已发布的 v1 文件在之后每一代里逐字节保留(发布端的不可变集合检查 `E_IMMUTABLE_REMOVED` 原样执行,P-21),v1 指针不再续签;过了 `expires`,
+  旧桌面按既有过期规则拒用并回落随包快照(ADR-023)。
+- **ECS 远端保持零依赖**:`catalog-switch.mjs` 与送到 ECS 的工具文件不 import `@codepuppy/kernel` 或任何 `node_modules`;`canonicalJsonBytes` / `utf8Compare`
+  在 `catalog-intake-core.mjs` 退役前移入 `catalog-channels-core.mjs`,`SERVER_TOOL_FILES`(`scripts/catalog-publish.mjs:50`)保持为一张只含零依赖文件的封闭清单。
+  内核只在发布机(alpha-web 本地 / CI)上用于生成与校验载荷。
 - **一个载荷取代四套契约**:`catalog.json` 的 `CatalogEntry`、`extension-package` 的 `HostExtensionPackageV1` 编译产物、`extension-seed` 的 seed lock、
-  `catalog-intake` 的策展 / 来源记录 —— 前三者合入 `packages[].manifest` + `payloadUrl/payloadSha256`(包文件归档,ZIP,按 `files[]` 逐项校验);
-  策展 / 来源记录是 alpha-web 内部的发布输入,不再是跨仓契约。
+  `catalog-intake` 的策展 / 来源记录 —— 前三者合入 `packages[].manifest` + `payload*`;策展 / 来源记录是 alpha-web 内部的发布输入,不再是跨仓契约。
+  alpha-web 的 `catalog-publish-core.mjs`、`bin/check`、`deploy/deploy.sh` 中硬编码的 `v1/`、`entries[].remoteAsset.files`、`seed:check` 与双 checkout 钉
+  由 lane W 改接(成员设计细节)。
 - **alpha-web 消费内核**:alpha-code 每次 `KERNEL_REVISION` 变更构建 `@codepuppy/kernel` 的自包含 ESM 包(tarball);alpha-web 把它放进自己仓库的
   `vendor/` 并以 `file:` 依赖引用,**锁文件里的完整性哈希是唯一的钉**。alpha-web 不 import、不执行 alpha-code 的任何其它文件;不需要第二个 checkout。
-- **不再有双 PR 窗口**:alpha-web 用新语法发的包标 `minKernelRevision = 新值`;老版本桌面把它们列为「需要更新 Code Puppy」,其余包照常可装;
-  新版本桌面装得上。发布方不必等桌面先行。
+- **不再有双 PR 窗口**:alpha-web 用新语法发的包标 `minKernelRevision = 新值`;老版本桌面把它们列为「需要更新 Code Puppy」,其余包照常可装。
 - **随包离线快照**:桌面打包时按 ADR-023 修订的既有做法,把已发布的 v2 集合(trust + snapshot + channel + 载荷,原字节)拷进资源目录,
   启动无网时按同一套验签读取;`extension-seed` 契约与 seed lock 退役,随包首方包由 `bundled` 适配器从 appResources 声明解析。
 
@@ -426,118 +553,167 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 
 **事务协议**(全部经 `PackagesStore.mutate`,单队列串行,主进程独占):
 
-1. prepare(不在 DB 事务内):取源 → 适配器 / 解码 → 下载或拷贝到 `state/staging/<txId>/` → 逐文件按 `files[]` 校验 → 需要的密钥写进
-   `credentials/mcp/<pkg>/<新 generation>/`。开始前先在一个小事务里插 `tx_log(state='prepared', staging_dir)`。
-2. materialize:`state/packages/<hex>/` 不存在 ⇒ 同卷 rename staging 过去(`renameAtomicSync`,`ext-atomic-fs.ts`)并设只读;已存在 ⇒ 按
-   `package_files` 复核后丢弃 staging(同内容复用)。
-3. commit:一个 `BEGIN IMMEDIATE` 事务内完成 packages / components / options / secrets / grants 的全部改动,计算本次不再被引用的
-   `content_digest` 与旧凭据代目录,写进 `tx_log.after_commit_json` 并置 `state='committed'`。
-4. after-commit(幂等):删目录、写投影、通知引擎重载;全部完成置 `done`。
+1. **begin**:一个小事务插 `tx_log(state='prepared', staging_dir, prepared_secret_dirs_json)` —— 本 tx 将要建的全部凭据代目录(`credentials/mcp/<server>/<txId>/`、
+   `credentials/packages/<packageKey>/<txId>/`)在这里先登记、后创建。`<server>` 与 `packageKey` 在此时已可算出(§4.3、§4.5),不依赖尚未分配的 `pkg`。
+2. **prepare**(不在 DB 事务内):取源 → 适配器 / 解码 → 写进 `state/staging/<txId>/` → 逐节点按 tree 校验 → 按 §4.3 设权限
+   (文件 `mode & 0o111 ? 0o555 : 0o444`、目录 `0o555`、Windows 只读属性)→ 对每个文件 `fsyncFileSync`、对整树 `fsyncDirTreeSync`(P-04)→
+   经 `writeLayerFile` 写密钥。link 包跳过落盘,只记 `link_root = realpath`。
+3. **materialize**:`state/packages/<hex>/` 不存在 ⇒ `renameAtomicSync(staging, target)`;已存在 ⇒ 按 `package_files` 复核后丢弃 staging(同内容复用)。
+4. **commit**:一个 `BEGIN IMMEDIATE` 事务内完成 packages / components / options / secrets / grants 的全部改动;删除不再被任何 `packages` 行引用的
+   `package_files` 行与被替换的 `package_secrets` 行;写 `after_commit_json`(只含动作,不含路径)并置 `state='committed'`。
+5. **after-commit**(幂等,固定顺序):
+   - (a) `credential-push`:`credentialStoreWritten()` 后 `await credentialsPublished()`(I-57,P-18)—— 引擎在 (b)(c) 之后读到新 `{file:}` 引用时,
+     sidecar 进程内表里已有它;
+   - (b) `runtime-snapshot`、`engine-projection`、`project-projection`;
+   - (c) `engine-reload`(发出请求,不等待重载完成);**`mutate()` 在此返回**(保存返回时新凭据已登记,与 I-57 语义一致);
+   - (d) `gc`:现算三类无活引用的路径 —— `state/packages/` 下不被任何 `packages.content_digest` 引用的目录、`credentials/{mcp,packages}/` 下不被任何
+     `package_secrets.credential_path` 引用的 `<txId>` 目录、`state/staging/` 下没有非终态 `tx_log` 行的目录;删除前递归恢复可写位(Windows 清只读属性);
+     遇 `EBUSY` / `EPERM` / `EACCES`(典型:Windows 上运行中的 MCP / LSP 二进制锁住包目录)记一行、跳过,留给下次启动的 `recover()`,不阻断本 tx;
+   - (e) 置 `done`。
 
-**启动恢复**(`recover()`,在任何读写之前):`prepared` ⇒ 删 staging 与该 tx 新建的凭据代目录,置 `aborted`;`committed` ⇒ 重放
-`after_commit_json`,置 `done`;另删 `state/staging/` 下无 tx_log 行的目录、`state/packages/` 下无 `packages` 行引用的目录。
-可达的失败窗口只剩两类:提交前崩溃(用户看到的仍是旧状态,staging 垃圾被收)与提交后崩溃(新状态已生效,投影下次启动补齐)。
+**启动恢复**(`recover()`,在任何读写与引擎启动之前):`prepared` ⇒ 删 staging 与 `prepared_secret_dirs_json` 列出的目录,置 `aborted`;
+`committed` ⇒ 重放 (b)(不重放 (a)(c):引擎尚未启动,启动时 T1 交出的整表即包含当前凭据),置 `done`;最后跑一次 (d)。
+因为 GC 永远按**当时**的活引用现算、`after_commit_json` 里没有待删路径,一个旧 tx 的重放不可能删掉后来的 tx 又引用起来的同内容目录。
+可达的失败窗口只剩两类:提交前崩溃(用户看到的仍是旧状态,staging 与新凭据代被收)与提交后崩溃(新状态已生效,投影下次启动补齐)。
 
 | 失败 | 结果 | 用户看到 |
 | --- | --- | --- |
-| prepare 中取源 / 校验 / 写密钥失败 | 不进 commit;staging 与新凭据代删 | 原因原文(I-07「透出真实错误」) |
-| commit 违反约束(组件冲突、作用域移动) | 事务回滚,无盘面改动 | 具名错误 |
+| prepare 中取源 / 校验 / 写密钥失败 | 不进 commit;staging 与本 tx 登记的凭据代删,置 `aborted` | 原因原文(I-07「透出真实错误」) |
+| commit 违反约束(条目冲突、作用域移动) | 事务回滚,无盘面改动;staging 与凭据代按 `aborted` 收 | 具名错误 |
 | `SQLITE_BUSY` 超过 5s | `busy`;不重试 | 「正在处理另一个扩展操作,稍后再试」 |
-| after-commit 某步失败 | 状态保持 `committed`,记一行;下次启动重放 | 操作显示成功;引擎侧在重放后生效 |
+| (a) 回执超时(sidecar 不在或重启中) | 照 I-57 现行处理;不回滚已提交状态 | 照 I-57 |
+| (b)(c) 某步失败 | 状态保持 `committed`,记一行;下次启动重放 | 操作显示成功;引擎侧在重放后生效 |
+| (d) 某目录删不掉 | 记一行,本 tx 照常 `done`;下次启动再收 | 无 |
 | `packages.db` 损坏 / 版本不识 | 不打开、不重建;定制中心整体只读并报错,其余功能照常 | 「扩展记录无法读取」 |
 
-卸载与安装走同一协议(P-05 的死锁随「安装器不写全局配置」与单队列一起消失);整包卸载删 `packages` 一行即级联删组件、选项、密钥引用、授权,
-对应的包目录与凭据代在 after-commit 删除。
+卸载与安装走同一协议(P-05 的死锁随「安装器不写全局配置」与单队列一起消失);整包卸载删 `packages` 一行即级联删条目、选项、密钥引用、授权,
+对应的包目录与凭据代在 (d) 删除。`data-clear` 删 `state/` 前先调 `PackagesStore.close()`(Windows 上打开的库文件删不掉)。
 
-**一次性清理**(新布局首次启动,在 `recover()` 之前、`initCodePuppyEnvironment` 之前):判据 = `<userData>/state/packages.db` 不存在。删除 §4.1
-表中标「删」的全部旧位置。`<appData>/codepuppy-state` 是三环境共用的 base:本环境只删自己的部分(`env/<本环境>/` 与
-`mcp-servers/`、`custom-providers/`、`project-trust/` 下的 `<本环境>.json`);删完后 `env/` 为空(三环境都已升级)才删整棵 base(含共享 `cas/`、`connector-secrets/`)。
-删除失败记一行、继续启动;旧文件不被任何代码读取。项目目录里的 `installs.json` 在该项目首次被打开时删除。
+**一次性清理**(新布局首次启动,在 `recover()` 之前、任何四层读写之前):判据 = `<userData>/state/packages.db` 不存在。
+
+1. 若 R1 选 1A:对 §4.1 表标「1A 改名」的四项,在新位置不存在时 `renameSync(旧, 新)`(同卷;`auth` 只在内容为 `{ v: 1, enc }` 时改名);失败记一行、继续。
+2. 删除 §4.1 表中标「删」的 `<userData>` 下全部旧位置(R1 选 1B 时连同上一步的四项)。
+3. `<appData>/codepuppy-state`(三渠道共用的旧 base):删本环境的部分 —— `env/<本环境>/` 与 base 下各目录里以 `<本环境>` 命名的文件 / 子目录
+   (`mcp-servers/`、`custom-providers/`、`project-trust/`、`fence-workspaces/`、`endpoint-route/`、`connector-config/`、`connector-secrets/`);
+   然后对 `env/` 下每个子目录、以及上述每个按环境分文件的目录做**非递归** `rmdir`(`ENOTEMPTY` ⇒ 另一渠道的旧版本仍有数据,保留);
+   若 `env/` 由此变空(旧版本启动时预建的空 `env/{dev,prod,beta}` 已被收,P-15),删整棵 base(含共享 `cas/`)。
+4. 删除失败记一行、继续启动;旧文件不被任何代码读取。项目目录里的 `installs.json` 在该项目首次被打开时删除。
 
 ## 6. 架构落点
 
 | 新增/改动的代码 | 落在哪个模块 | 依赖谁 | 复用的已有权威 |
 | --- | --- | --- | --- |
-| `PluginPackageV2`、解码、五个适配器、目录 V2 解码、`KERNEL_REVISION` | 新包 `packages/codepuppy-kernel/`(`@codepuppy/kernel`) | 无 | `canonicalJson` 现于 `ext-manifest-v2.ts`,迁入内核后原处删除 |
-| 四层路径、`writeLayerFile`、一次性清理 | `packages/ui-mac/src/main/user-data-layout.ts`(+ 同目录清理模块) | `ext-atomic-fs.ts` | `USER_DATA_LAYOUT`(改造,仍零依赖) |
-| `PackagesStore`、schema、事务、恢复、投影 | `packages/ui-mac/src/main/packages-store/`(新目录) | `@codepuppy/kernel`、`node:sqlite`、`user-data-layout.ts` | `engine-explicit-config.ts`(投影写出)、`renameAtomicSync` |
-| 凭据层路径与 C1 / CF 清单 | `codepuppy-secret-files.ts`、`process-fence-profile.ts` | `user-data-layout.ts` | 两张清单的现有权威函数 |
+| `PluginPackageV2`、解码、适配器、目录 V2 解码、`KERNEL_REVISION`、纯 TS SHA-256 | 新包 `packages/codepuppy-kernel/`(`@codepuppy/kernel`) | 无 | `host-extension-package-contract/plugin-package.ts` 的类型与 `canonicalPluginJson` / `pluginTreeDigest`、`decoder.ts`、`plugin-conversion.ts`(迁入后原处删) |
+| 四层路径、`writeLayerFile`、一次性清理、环境选择 | `packages/ui-mac/src/main/user-data-layout.ts`(+ 同目录清理模块)、`codepuppy-environment.ts`(退化) | `ext-atomic-fs.ts` | `USER_DATA_LAYOUT`(改造,仍零依赖) |
+| `PackagesStore`、schema、事务、恢复、投影、快照 | `packages/ui-mac/src/main/packages-store/`(新目录) | `@codepuppy/kernel`、`node:sqlite`、`user-data-layout.ts`、`sidecar-credentials.ts` | `engine-explicit-config.ts`(投影写出)、`renameAtomicSync` / `fsyncDirTreeSync`、I-57 推送回执 |
+| 凭据层布局、C1 / CF 清单、`package` 用途 | `codepuppy-secret-files.ts`、`process-fence-profile.ts`、`@opencode/util/codepuppy-credentials.ts` | `user-data-layout.ts` | 两张清单与凭据表的现有权威函数 |
+| ext 运行期读快照、崩溃上报 | `packages/ext/src/plugin-package-*.ts`、`policy/*`、`plugin.ts` | `@codepuppy/kernel` | 现行 `plugin-package-*` 运行逻辑(只换输入源与 import 路径) |
 | 目录 V2 消费 | `catalog-channels.ts`、`remote-catalog.ts` | `@codepuppy/kernel` | 现有验签与 R1–R14 实现 |
-| 目录 V2 生成与发布 | alpha-web `scripts/` | vendored `@codepuppy/kernel` | alpha-web 现有 channel 发布脚本 |
+| 目录 V2 生成与发布 | alpha-web `scripts/` | vendored `@codepuppy/kernel`(仅发布机) | alpha-web 现有 channel 发布脚本 |
 
 - 新目录 / 新模块:`packages/codepuppy-kernel/` —— 跨仓与跨进程(main / sidecar / alpha-web)共用的唯一插件包文法;放在 ui-mac 里会让 alpha-web
-  继续 vendor 主进程源码(P-10)。落地该包的切片同改 `scripts/north-star-guard.sh:105` 的 `CODEPUPPY_OWNED_PACKAGES` 与 `docs/architecture/modules.md`。
-  `packages-store/` 收拢今天分散在 20 余个 `ext-*` 文件里的账本、锁、journal、CAS 与授权读写。
-- 收敛(本设计授权内的删除):`ext-transaction.ts`、`ext-bundle-lock.ts`、`ext-cas.ts`、`ext-cas-gc*.ts`、`ext-receipt-v2.ts` 的账本读写、`ext-package-ledger-v3.ts`、
-  `ext-capability-grants.ts`、`ext-skill-generations.ts` 的允许集、`mcp-server-records.ts`、`project-trust-truth.ts` 的写侧、`codepuppy-connection-store.ts` 的文件读写、
-  `claude-plugin-intake.ts`(审计称 702 行死代码)、`packages/ui-mac/src/shared/host-extension-package-contract/`、`codepuppy-office-instance.ts` 的重锚定。
-- 架构约束:K2 更好 —— 插件包文法、账本、授权、作用域身份各剩一个权威;`naming-migration*` 与 `project-hidden-dir-migration.ts` 的旧名改写随旧根退役而无事可做
-  (constraints.md 中这两行偏离届时由删除它们的切片一并移除)。K1 不涉及。
-- 工程标准:新契约按领域命名(`PluginPackageV2`、`PackagesStore`、`UserSettingsV1`);名字规则与组件上限(32)都沿用现行权威
-  (`isExtensionName`、现行信封 schema),本设计不新定上限。
+  继续 vendor 主进程源码(P-10)。落地该包的切片同改 `scripts/north-star-guard.sh:105` 的 `CODEPUPPY_OWNED_PACKAGES`、`docs/architecture/modules.md`
+  与 `packages/ui-mac/electron.vite.config.ts` 的打包配置。`packages-store/` 收拢今天分散在 20 余个 `ext-*` 文件里的账本、锁、journal、CAS 与授权读写。
+- 收敛(本设计授权内的删除):`ext-transaction.ts`、`ext-bundle-lock.ts`、`ext-cas.ts`、`ext-cas-gc*.ts`(含 `electron.vite.config.ts:59` 的 worker 入口)、
+  `ext-receipt-v2.ts` 的账本读写、`ext-package-ledger-v3.ts`、`ext-capability-grants.ts`、`ext-skill-generations.ts` 的允许集、`mcp-server-records.ts`、
+  `project-trust-truth.ts` 的写侧、`codepuppy-connection-store.ts` 的文件读写、`claude-plugin-intake.ts`(审计称 702 行死代码)、
+  `packages/ui-mac/src/shared/host-extension-package-contract/`、`codepuppy-office-instance.ts` 的重锚定、`naming-migration*`、`keychain-name-migration.ts`。
+- 架构约束:K2 更好 —— 插件包文法、账本、授权、作用域身份、凭据读表各剩一个权威;`naming-migration*` 与 `project-hidden-dir-migration.ts` 的旧名改写随旧根
+  退役而无事可做(constraints.md 中这两行偏离届时由删除它们的切片一并移除)。K1 不涉及。
+- 工程标准:新契约按领域命名(`PluginPackageV2`、`PackagesStore`、`UserSettingsV1`、`CredentialLayout`、`ExtensionRuntimeSnapshotV1`);名字规则、
+  条目上限都沿用现行权威,本设计不新定上限。
 - 被否决的替代:
+  - 另造一份精简 IR(本设计初稿)—— 丢掉已交付的 hook / lsp / monitor / output-style / Invocation / Text 绑定 / link 模式(第 1 轮 B5);沿用现行 `PluginPackage` 只做增量。
   - 保留 JSON 文件、只给它们加锁 —— 21 份文件之间的一致性仍要自研 journal,即 P-05 的形状。
-  - 每个环境 / 每个项目各一个 `.db` —— 项目作用域行需要与全局行在同一事务里判组件冲突。
+  - 每个环境 / 每个项目各一个 `.db` —— 项目作用域行需要与全局行在同一事务里判条目冲突。
   - sidecar 以只读方式直接读 `packages.db` —— P-08;且等于给围栏内进程一个第二读者。
-  - 把已装条目继续写进用户 `config.jsonc` —— 用户配置与安装账本两份真源(H-7 的根)。
+  - 把已装条目或自定义节点写进用户 `config.jsonc` —— 用户配置与应用状态两份真源(H-7 的根)。
+  - 自定义节点进 `packages.db` —— 它与包之间没有需要同事务判定的关系;放文件让 lane L 不依赖 lane D 的写口。
+  - 包目录 GC 存待删路径、提交后重放 —— 同内容重装会被旧 tx 的重放删掉(第 1 轮 B2)。
+  - `runtimes/` 并进 `state/` —— 围栏内必须可写的作业目录会被 CF 整目录拒写(第 1 轮 B3,P-14)。
   - alpha-web 以 npm 公共发布消费内核 —— 多一个对外发布面;vendored tarball + 锁文件完整性已足够。
-- 安全面:不变量 ① 凭据值只在 `credentials/` 与主进程内存,账本只存引用;② 围栏内进程对四层全部拒写、对 `credentials/` 拒读;③ 包目录只读且逐文件
-  校验,装后被改 ⇒ 下次启用前复核不过 ⇒ `integrity`;④ 授权绑定 `manifest_digest`,版本变更新增的能力不被旧授权覆盖;⑤ `hostCode = true` 的包
-  没有 `host-code` 授权行就不出现在投影里。
+- 安全面:不变量 ① 凭据值只在 `credentials/` 与主进程 / sidecar 进程内表,账本与快照只存引用;② 围栏内进程对 L1 / L2 / `state/` / `cache/` / `runtimes/` 的
+  程序目录拒写、对 `credentials/` 拒读写;③ copy 包目录只读且逐节点校验,装后被改 ⇒ 下次启用前复核不过 ⇒ `integrity`;④ 授权绑定 `manifest_digest`,
+  版本变更新增的能力不被旧授权覆盖;⑤ `hostCode = true` 的包没有 `host-code` 授权行就不出现在投影与快照里;⑥ 包级密钥(`use.kind = "package"`)不会被代入
+  任何 MCP 服务器的配置。
 
 ## 8. 拆分决定
 
-跨仓一处(alpha-web),仓内按文件所有权分四条并行 lane;各 lane 的文件清单与提交顺序写在各自 plan.md。
+跨仓一处(alpha-web),仓内按文件所有权分四条并行 lane 加一条内核 lane;各 lane 的文件清单与提交顺序写在各自 plan.md。
 
 | 产出方(仓/负责) | 产出与设计小节 | 消费的契约 | 开工依赖 | 集成/验收依赖 |
 | --- | --- | --- | --- | --- |
-| alpha-code · lane K(内核) | `packages/codepuppy-kernel/` 全部:§4.2、§4.8 的解码与类型;tarball 构建脚本;守卫清单与模块地图 | 本设计 §4.2 / §4.8 | 无 | D、C、W 消费其导出 |
-| alpha-code · lane L(布局与凭据,I-05) | `user-data-layout.ts`、一次性清理、`store.ts` / `store-keys.ts` 路由、settings 读写、`codepuppy-auth.ts`、`codepuppy-byok-keys.ts`、`codepuppy-secret-files.ts`、`codepuppy-secrets.ts`、`shell-env-cache.ts`、`codepuppy-endpoints.ts`、`process-fence-profile.ts` 两张清单、`data-clear*.ts`:§4.1、§4.4、§4.6、§4.7 | §4.1 路径函数 | 无(路径函数是它的第一个提交) | D 用其 `layoutPaths`;真引擎围栏判据随它 |
-| alpha-code · lane D(账本,I-08) | `packages-store/` 新目录与全部 `ext-*` / `plugin-package-*` / `engine-explicit-config.ts` 的改接与删除:§4.3、§4.5、§5 | K 的类型;L 的 `layoutPaths` | K 的 §4.2 类型可先按本文实现,不等 K 合入 | 与 L 同版本发布(两者共用一次性清理) |
-| alpha-code · lane C(目录消费) | `catalog-channels.ts`、`remote-catalog.ts`、`catalog-refresher.ts`、随包快照脚本、删除 `host-extension-package-contract/`:§4.8 桌面侧 | K 的 `decodePluginCatalogV2` | K 合入 | W 的 v2 发布可达 |
-| alpha-web · lane W(I-10) | v2 载荷生成、沿用签名链发布到 `/catalog/v2/`、删除四套契约与 host pin、vendored 内核;其成员设计引用本文 §4.8 | §4.8 + vendored 内核 | K 的首个 tarball | C 的真机取数 |
+| alpha-code · lane K(内核) | `packages/codepuppy-kernel/` 全部(§4.2 迁入与增量、纯 TS SHA-256、§4.8 解码);tarball 构建脚本;守卫清单、模块地图与 `electron.vite.config.ts` 的内核打包配置 | 本设计 §4.2 / §4.8 | 无 | D、C、W 消费其导出 |
+| alpha-code · lane L(布局与凭据,I-05) | `user-data-layout.ts`(`layoutPaths`、`writeLayerFile`)、一次性清理、`codepuppy-environment.ts` 退化、`store.ts` / `store-keys.ts` 路由、settings 读写、`codepuppy-auth.ts`(含 `savePkce`)、`codepuppy-byok-keys.ts`、`codepuppy-secret-files.ts` 与 util `codepuppy-credentials.ts`(`CredentialLayout`、`package` 用途)、`codepuppy-secrets.ts`、`shell-env-cache.ts`、`codepuppy-endpoints.ts`(含 endpoint-route)、`process-fence-{profile,plan,workspaces}.ts`、`document-runtime.ts` / `document-python.ts` / `connector-launchers.ts` 的路径、`custom-provider-truth.ts` / `provider-lifecycle.ts` / `network-egress-derived.ts`、`codepuppy-automations.ts`、`ecosystem-import.ts`、`catalog-refresher.ts`(模型目录缓存)、`data-clear*.ts`(经注入的关闭钩子调 `PackagesStore.close()`)、`naming-migration*` 与 `keychain-name-migration.ts` 的退役:§4.1、§4.4、§4.6、§4.7、§5 一次性清理 | §4.1 路径函数 | 无 | **第一个提交 = `layoutPaths` + `CredentialLayout` + CF 清单冻结**,合入后 D 才开工;真引擎围栏判据随它 |
+| alpha-code · lane D(账本,I-08) | `packages-store/` 新目录;ui-mac 全部 `ext-*` / `plugin-package-*` / `engine-explicit-config.ts` / `codepuppy-config-injection.ts` / `codepuppy-builtin-policy.ts`(`builtin_governance`)/ `mcp-server-records.ts` / `project-trust-truth.ts` / `codepuppy-connection-store.ts` / `official-connector-resources.ts` 的改接与删除;`electron.vite.config.ts:59` 的 worker 入口删除;**`packages/ext/src/` 的迁移**(import 改 `@codepuppy/kernel`、改读运行期快照、发 `package.crash`):§4.3、§4.5、§5 事务与恢复 | K 的类型;L 第一个提交的 `layoutPaths` / `CredentialLayout` | L 的第一个提交合入;K 的 §4.2 类型可先按本文实现,不等 K 合入 | 与 L 同版本发布(两者共用一次性清理) |
+| alpha-code · lane C(目录消费) | `catalog-channels.ts`、`remote-catalog.ts`(`channel_state` 读写)、随包快照脚本、删除 `host-extension-package-contract/`:§4.8 桌面侧 | K 的 `decodePluginCatalogV2`;D 的 `PackagesStore` | K 合入 | **删除旧合同目录排在 D 合入之后**;W 的 v2 发布可达 |
+| alpha-web · lane W(I-10) | v2 载荷生成、沿用签名链发布到 `/catalog/v2/`、v1 冻结保留、`catalog-channels-core.mjs` 收 `canonicalJsonBytes`、删除四套契约与 host pin、`catalog-publish-core.mjs` / `bin/check` / `deploy.sh` 改接、vendored 内核;其成员设计引用本文 §4.8 | §4.8 + vendored 内核 | K 的首个 tarball | C 的真机取数 |
 
-仓内共享文件:`index.ts`、`server.ts`、`ext-ipc.ts` 由 L、D 各自只改一处启动 / 接线调用,冲突由后合入者解决;`ext-ipc.ts` 的 IPC 名字与载荷形状不变,只换实现。
-发布顺序:K → (L、D 同一个桌面版本) → C 与 W 同一天切换(C 的桌面版发出前,W 不删 v1;W 删 v1 即 R6 的切换点)。
+仓内共享文件逐处归属:`index.ts`、`server.ts` 由 L、D 各自只改一处启动 / 接线调用;`ext-ipc.ts` 归 D(IPC 名字与载荷形状不变,只换实现);
+`sidecar.ts` 归 D(`package.crash` 路由);`electron.vite.config.ts` 的内核配置归 K、worker 入口删除归 D。冲突由后合入者解决。
+发布顺序:K → L 第一个提交 → (L 其余、D 并行,同一个桌面版本)→ C(删旧合同目录在 D 之后)→ C 与 W 同一天切换(C 的桌面版发出前 W 不停续签 v1)。
 
 **验证判据**(每条都能对已知的坏变红):
 
 | # | 判据 | 已知的坏 |
 | --- | --- | --- |
 | V1 | 强制 safeStorage 不可用时登录:`<userData>` 下任何文件不含 refresh token 字节;重启后需要重新登录 | 今天 `codepuppy-auth.ts:209` 写出 `plain` |
-| V2 | 四层内主进程写出的每个文件在 POSIX 上为 `0600`、目录 `0700`;H-9 九处无一处仍是裸 `writeFileSync` | 今天 `shell-env-cache.ts:88` 为默认 umask |
-| V3 | 真引擎 + 生产围栏:读 `credentials/` 任一文件 EPERM;写 `settings.json` / `config.jsonc` / `state/` 下任一位置 EPERM;引擎照常回答 | 从 CF 删去 `state/` 后写成功 |
-| V4 | 在 prepare / materialize / commit / after-commit 四处各注入一次进程退出,重启后账本、包目录、投影要么全旧要么全新 | 今天 `ext-transaction.ts` 的 16 个崩溃点之间的组合 |
-| V5 | 整包卸载(含 agent + MCP 组件)在一次事务内完成,无 `config busy` | P-05 |
-| V6 | sidecar 进程树中无任何打开 `packages.db` 的句柄;引擎照常列出已装 MCP | — |
-| V7 | 目录含一个 `minKernelRevision = KERNEL_REVISION + 1` 的包:其余包可装,它显示「需要更新 Code Puppy」;篡改载荷一个字节 ⇒ 整个集合被拒(R13);删掉 `cache/` 后喂旧序号 ⇒ 被拒(R5) | 序号存缓存时删缓存即可回滚 |
-| V8 | alpha-web 发布脚本闭包中不含 alpha-code 除内核 tarball 以外的任何文件;钉只有锁文件完整性一处 | 今天 `host-asset-parsers.mjs` |
-| V9 | 新版本首启后 §4.1 标「删」的旧位置全部不存在;应用以干净状态启动、可登录、可安装 | — |
+| V2 | 四层内主进程写出的每个文件在 POSIX 上为 `0600`、目录 `0700`;首启新建的 `packages.db` / `-wal` / `-shm` 均为 `0600`;H-9 九处与 `savePkce` 无一处仍是裸 `writeFileSync` | 今天 `shell-env-cache.ts:88` 为默认 umask;只在打开前 chmod 时首建文件为 `0644` |
+| V3 | 真引擎 + 生产围栏:读 `credentials/` 任一文件 EPERM;写 `settings.json` / `config.jsonc` / `state/` / `cache/` / `runtimes/pinned-files/` / `runtimes/connector-launchers/` 任一位置 EPERM;**同时**一次文档转换(LibreOffice 作业写 `runtimes/document-runtime/jobs/`)与一个连接器启动(`connector-runtime/` 下 TMPDIR)成功;引擎照常回答 | 从 CF 删去 `state/` 后写成功;把 `runtimes/` 并进 `state/` 后文档转换 / 连接器 EPERM |
+| V4 | 在 begin / prepare / materialize / commit / after-commit 各点注入一次进程退出,重启后账本、包目录、凭据代、投影要么全旧要么全新;卸载后同会话重装同内容包、再在 GC 前退出,重启后该包目录仍在且可用 | 今天 `ext-transaction.ts` 的 16 个崩溃点之间的组合;按存储路径重放 GC 删掉活包 |
+| V5 | 整包卸载(含 agent + MCP 条目)在一次事务内完成,无 `config busy` | P-05 |
+| V6 | sidecar 进程树中无任何打开 `packages.db` 的句柄;引擎照常列出已装 MCP;ext 的 hook / LSP / 技能在 `ext-store/` 与 `skills-enabled.json` 不存在时照常工作(只读快照) | 快照缺 `packageRoot` / 条目定义时 hook / LSP 失去输入源 |
+| V7 | 目录含一个 `minKernelRevision = KERNEL_REVISION + 1` 的包:其余包可装,它显示「需要更新 Code Puppy」;篡改载荷一个字节 ⇒ 整个集合被拒(R13);删掉 `cache/` 后喂旧序号(R5)、旧版本(R6)、同版本换字节(R7)⇒ 被拒;载荷 `version` ≠ 指针版本(R9)⇒ 拒装 | 序号 / 版本存缓存时删缓存即可回滚;载荷缺 `version` 时 R9 无从判 |
+| V8 | alpha-web 发布脚本闭包中不含 alpha-code 除内核 tarball 以外的任何文件;钉只有锁文件完整性一处;送到 ECS 的文件不 import `node_modules` | 今天 `host-asset-parsers.mjs`;`catalog-switch.mjs` import 已删的 intake-core |
+| V9 | 新版本首启后 §4.1 标「删」的旧位置全部不存在、`codepuppy-state` 在所有渠道都升级后不存在;应用以干净状态启动、可安装;选 1A 时无需重新登录、BYOK 仍可用 | 只在 `env/` 为空时删 base,而旧版本预建的空 `env/{dev,beta}` 让它永不为空 |
+| V10 | 装一个带 MCP 密钥与 hook 密钥的包:引擎装载该 MCP 时代入成功(连接器认证通过);一个与包同名的另一个 MCP 服务器引用包级密钥路径 ⇒ 代入空串 | 密钥目录首段为 `<pkg>` 整数时 MCP 代入恒为空串 |
+| V11 | macOS 上装一个带可执行 MCP / LSP 二进制的 copy 包,启用后能启动 | 全部文件设 `0444` 抹掉可执行位 ⇒ `EACCES` |
 
 ## 9. 回滚
 
-本设计删除旧位置的数据(§5 一次性清理),不可逆。回滚 = 装回旧版本:旧版本看到的是空的旧根,等同新装 —— 需重新登录、重新填 BYOK 密钥、
-重新安装扩展;新布局的四层文件留在原处、不被旧版本读取。不设兼容期、不做双写(R1)。alpha-web 侧回滚 = 重新发布 v1 命名空间的最后一份产物。
+本设计删除旧位置的数据(§5 一次性清理),不可逆。回滚 = 装回旧版本:旧版本看到的是空的旧根,等同新装 —— 需重新安装扩展、重新登录;
+选 1A 时登录凭据、BYOK 密钥、`codepuppy.env` 与 DB 备份已被改名到新位置,旧版本同样读不到(需重新登录 / 重填);新布局的四层文件留在原处、
+不被旧版本读取。不设兼容期、不做双写(R1)。alpha-web 侧回滚 = 恢复续签 v1 命名空间的指针(v1 文件始终在,§4.8)。
 
 ## 10. 裁决与审查结论
 
 | 送审前裁决 | 依据与适用版本 |
 | --- | --- |
-| R1 **不迁移旧数据**;新版本首启删旧位置。owner 本人升级后需重新登录一次、重填 BYOK 密钥、重装扩展。**需 owner 确认**:删除本机用户数据属 CLAUDE.md 原则 9 的破坏性数据改动;编排器派发书要求的「哪些迁移 / 哪些首读回退」按原则 6 不设 | CLAUDE.md 原则 6(owner 2026-11-13「不要考虑向后兼容」)、原则 9;先例 ADR-019 #428 修订「零读取、零迁移、零 dual-read」 |
-| R2 `<appData>/codepuppy-state` 退役,四层统一在每渠道一份的 `<userData>`;需一条新 ADR 取代 ADR-019 的全局根条款与 ADR-028 §4/§5 的落盘部分(lane L 起草,受保护规则资产,owner 批) | P-01、P-02 |
-| R3 凭据存放点物理迁入 `credentials/`。DESIGN-stored-credentials-fence「凭据文件留在原处」是那份工作为免迁移所做的范围选择,不是不变量;它的 C1 规则、最后文件规则位置、凭据表与交接点全部原样沿用,只换路径 | 该设计 §5「不做迁移:存放点的位置、格式、权限都不变」 |
+| R1 **不迁移旧数据、不设双读**;新版本首启一次性清理旧位置。**需 owner 在两个选项中拍板**(删除本机用户数据属 CLAUDE.md 原则 9 的破坏性数据改动):**1A(推荐)**:在同一次清理里把已加密的 `codepuppy-auth.json`(仅 `{ v:1, enc }`)、已加密的 `codepuppy-byok-keys.json`、`codepuppy.env` 与 `codepuppy-db-backups/` 一次性 `rename` 到新位置(约 15 行,格式不变、无双读、无兼容层),21 套扩展旧存储照样清空 —— owner 升级后不用重新登录、不用重填 BYOK,只需重装扩展;**1B**:全部清空 —— 升级后需重新登录、重填 BYOK 密钥、重装扩展,DB 备份丢失。两者都不读旧扩展数据。未拍板前实现按 1A / 1B 都要求的部分推进,§5 步骤 1 留待裁决 | CLAUDE.md 原则 6(owner 2026-11-13「不要考虑向后兼容」)、原则 9;先例 ADR-019 #428 修订「零读取、零迁移、零 dual-read」;第 1 轮审计核实 1A 技术可行(P-03、P-19:密文格式与钥匙串条目不变) |
+| R2 `<appData>/codepuppy-state` 退役,四层统一在每渠道一份的 `<userData>`;全部现役居民有去向(P-15、§4.1);需一条新 ADR 取代 ADR-019 的全局根条款与 ADR-028 §4/§5 的落盘部分(lane L 起草,受保护规则资产,owner 批) | P-01、P-02、P-15 |
+| R3 凭据存放点物理迁入 `credentials/`。DESIGN-stored-credentials-fence「凭据文件留在原处」是那份工作为免迁移所做的范围选择,不是不变量;它的 C1 规则、最后文件规则位置、凭据表与交接点全部原样沿用,只换路径并新增 `package-by-key` 来源 | 该设计 §5「不做迁移:存放点的位置、格式、权限都不变」;P-13 |
 | R4 DESIGN-upgrade-extension-manifest「磁盘上的文件不改形状」对安装器写入的条目不再成立:已装条目改由账本投影,不在用户文档里;用户文档由引擎直接读这一条不变。其 `CodePuppyExtensionSet` 未实现(P-12),本设计不依赖它;它实现时,§4.5 的两种投影即其「用户 / 项目作用域登记」的来源 | P-06、P-12 |
 | R5 项目作用域安装记录从 `<project>/.codepuppy/installs.json` 移入主账本(随项目移动 ⇒ `scope-moved` fail-closed,与 ADR-028 §5 同语义) | ADR-028 §5 |
-| R6 alpha-web 的 v1 兼容红线(channel 契约 §7)随切换撤销;旧桌面取 v1 得 404 ⇒ 回落随包快照(ADR-023 既有行为),自动更新走另一条 feed 不受影响。派发书「过渡期兼容 v0.2.x」不设 | CLAUDE.md 原则 6;P-09 |
-| R7 不设 `mcp_servers` 表:用户自添服务器是 `manual` 来源的单组件包 | ADR-040;K2 |
-| R8 safeStorage 不可用时不落盘登录与 BYOK 凭据。受影响平台只有无钥匙串的 Linux(未支持);macOS 钥匙串与 Windows DPAPI 恒可用,支持平台上用户无感 | P-03;ADR-026 §1 |
-| R9 sidecar 永不打开 `packages.db` | P-08 |
-| R10 alpha-web 以 vendored tarball + 锁文件完整性消费内核,不做 npm 公共发布 | P-10 |
+| R6 alpha-web 的 v1 命名空间冻结不删、不再续签;旧桌面在 v1 指针过期后按既有规则回落随包快照,自动更新走另一条 feed 不受影响。派发书「过渡期兼容 v0.2.x」不设(冻结不是兼容层:v1 不再更新) | CLAUDE.md 原则 6;P-09、P-21(删 v1 会被 `E_IMMUTABLE_REMOVED` 拒) |
+| R7 不设 `mcp_servers` 表:用户自添服务器是 `created` 来源的单条目包 | ADR-040;K2 |
+| R8 safeStorage 不可用时不落盘登录与 BYOK 凭据。受影响平台只有无钥匙串的 Linux(未支持);macOS 钥匙串与 Windows DPAPI 恒可用,支持平台上用户无感 | P-03、P-19;ADR-026 §1 |
+| R9 sidecar 永不打开 `packages.db`;它需要的一切经 `ExtensionRuntimeSnapshotV1` 投影,它要写的(崩溃上报)经 `package.crash` 消息交主进程 | P-08、P-17 |
+| R10 alpha-web 以 vendored tarball + 锁文件完整性消费内核,不做 npm 公共发布;ECS 远端不依赖内核 | P-10、P-21 |
 | R11 目录按包携带 `minKernelRevision`,取代整份目录严格拒绝,消除双 PR 窗口 | P-10;ADR-028 §3 的严格性在包级保留 |
-| R12 ADR-040「任何安装路径不写 `plugin[]`、不在引擎进程内跑第三方代码」与 I-06 选 B 的冲突不在本设计;本设计只在 IR / 账本里表示 `hostCode` 与授权,不新增装载路径 | INT-mcp-and-plugin-platform U-03;ADR-040 判据① |
-| R13 组件上限沿用现行信封的 32,不另定;ADR-040 后果 6 实测最大 25,已在界内 | `codepuppy-package-envelope-v1.schema.json:68-70` |
-| R14 「state/ 可重建」措辞订正:I-05 原文的「可重建」只适用于 `cache/`;`state/` 是应用自写、不手改的状态,丢失等于丢装过的扩展,但不丢配置与凭据 | I-05 原文 |
+| R12 ADR-040「任何安装路径不写 `plugin[]`、不在引擎进程内跑第三方代码」与 I-06 选 B 的冲突不在本设计;本设计只在 IR / 账本 / 上报通道里表示 `hostCode`、`opencode-plugin` 条目与授权,不新增装载路径 | INT-mcp-and-plugin-platform U-03;ADR-040 判据① |
+| R13 条目上限沿用现行信封的 32,不另定;ADR-040 后果 6 实测最大 25,已在界内 | `codepuppy-package-envelope-v1.schema.json:68-70` |
+| R14 「state/ 可重建」措辞订正:I-05 原文的「可重建」只适用于 `cache/` 与 `runtimes/`;`state/` 是应用自写、不手改的状态,丢失等于丢装过的扩展,但不丢配置与凭据 | I-05 原文 |
+| R15 IR 不另造:`PluginPackageV2` = 现行 `PluginPackage` v1 迁入内核 + 身份 / 要求 / 归属 / 宿主代码风险 / `bundled` 来源 / `opencode-plugin` 条目的增量 | P-16;CLAUDE.md 原则 6「复用现有权威」 |
+| R16 `runtimes/` 是 `<userData>` 下与 `state/`、`cache/` 并列的 L4 目录,只把程序目录列入 CF;`runtimes/pinned-files/` 与 `connector-launchers/` 新入 CF 是**推断**围栏内进程不写这两处,由 V3 的真连接器启动验证,不成立时退回今天的不拒写 | P-14 |
+| R17 凭据读表清单与 C1 围栏清单分开(`CredentialLayout`);新增 `package` 凭据用途,包级密钥永不被代入 MCP 配置 | P-13 |
+| R18 事务 GC 不存待删路径,按活引用现算并容忍删不掉;after-commit 顺序 = 凭据推送回执 → 快照与投影 → 重载请求 → GC;`mutate()` 在重载请求发出后返回 | P-04、P-18;第 1 轮 B2 |
+| R19 自定义节点放 `state/custom-providers.json`,不进用户 `config.jsonc`、也不进 `packages.db` | P-20;§6 被否决的替代 |
 
 | 轮/审查版本与范围 | 审计方 | finding 及处置 | 改了什么/验证证据 | 没改的及去向 |
 | --- | --- | --- | --- | --- |
-| — | — | 尚未送审 | — | — |
+| 第 1 轮 · `eb6e97c656` · 全文(§4.3/§5 事务恢复、§4.6 围栏与凭据、§4.8/§10 目录与 I-06 边界、§8 lane、R1) | Gemini 4 Neon(xhigh,跨家族只读对抗审计),`RECOMMEND: REVISE` | **B1** 凭据代目录 `<pkg>/<generation>` 在 prepare 时不可知、恢复找不到、破坏 `rel[0]=<server>` —— 采纳 | 改 `credentials/mcp/<server>/<txId>/` + 非 MCP 的 `credentials/packages/<packageKey>/<txId>/` 与 `package` 用途;`tx_log.prepared_secret_dirs_json` 先登记后创建(§4.3、§4.7、§5,P-13,R17,V10) | — |
+| 同上 | 同上 | **B2** Windows 锁 / 只读位 / 未 fsync / 重放删活包 —— 采纳 | prepare 内按可执行位落权并逐文件 + 整树 fsync;after-commit 改为推送 → 投影 → 重载 → 按活引用现算 GC,删前恢复可写位、`EBUSY` 等留待下次;commit 内删无引用 `package_files`(§4.3、§5,P-04,R18,V4,V11) | — |
+| 同上 | 同上 | **B3** CF 整拒 `state/` 打断文档作业与连接器写盘、漏 `$CODEPUPPY_ENV_FILE`、C1 与读表耦合 —— 采纳 | 新增 L4 `runtimes/`(程序目录入 CF、作业与临时目录可写);保留 `$CODEPUPPY_ENV_FILE` CF 条;`CredentialLayout` 分 `fence` / `tables`(§4.1、§4.6,P-14,R16,R17,V3) | `pinned-files/` 与 `connector-launchers/` 入 CF 为推断,由 V3 验证(R16) |
+| 同上 | 同上 | **B4** 旧根遗漏现役居民、`env/` 永不为空 —— 采纳,且补齐审计之外的 `instructions/`、`ecosystem-import.json`、`plugins/`、`governance-materialized.json`、`connector-config/`、`connector-secrets/` | §4.1 全部居民有去向(含 `builtin_governance` 表);清理改为删本环境部分后逐个非递归 `rmdir` 空目录再判 `env/` 空(§4.1、§4.3、§5,P-15,V9) | — |
+| 同上 | 同上 | **B5** IR 与快照缺运行期字段、`opencode-plugin` 装不下 npm 源、无崩溃上报、ext 迁移无主 —— 采纳 | IR 改为现行 `PluginPackage` 迁入 + 增量(含 `opencode-plugin` 的 `file | npm` 与 `options`);快照带 `packageRoot` / 条目原样 / `options` / `secretRefs`;新增 `package.crash` 与 `report-crash`;ext 迁移归 lane D、C 删旧合同排在 D 后(§4.2、§4.3、§4.5、§8,P-16,P-17,R15,V6) | 护栏阈值与执行归 I-06 |
+| 同上 | 同上 | **B6** 目录 V2 缺 `version` / `payloadBytes`、`channel_state` 不能判 R6/R7、ECS 零依赖与 v1 切换撞 `E_IMMUTABLE_REMOVED` —— 采纳 | 载荷加 `version` 与 `payloadBytes`;`channel_state` 加 `catalog_version` / `target_sha256`;v1 冻结不删;ECS 工具文件保持零依赖、`canonicalJsonBytes` 移入 `catalog-channels-core.mjs`(§4.3、§4.8,P-21,R6,R10,V7,V8) | alpha-web 脚本改接细节归 lane W 成员设计 |
+| 同上 | 同上 | **M1** 端点键名不符、自定义节点回写用户配置 —— 采纳 | `endpoints: Partial<CodePuppyEndpoints>`;自定义节点进 `state/custom-providers.json`,经显式文件投影;三个读写模块归 L(§4.4、§4.5,P-20,R19) | — |
+| 同上 | 同上 | **M2** 首建 `.db` / `-wal` / `-shm` 落默认 umask —— 采纳 | 预建 `0600` + 建表后与每次打开 chmod 三文件(§4.3,V2) | — |
+| 同上 | 同上 | **M3** BYOK 语义写错、`keychain-name-migration.ts` 依赖被删模块 —— 采纳 | BYOK 明示 fail-closed + 回滚内存、`auth.json` 写失败不覆盖密文;`keychain-name-migration.ts` 随 `naming-migration*` 退役(§4.7,P-19) | — |
+| 同上 | 同上 | **M4** lane 文件错配与漏主、L/D 耦合未解 —— 采纳 | §8 重排:`catalog-refresher.ts` 归 L;漏项逐个落主;共享文件逐处归属;L 第一个提交冻结路径与围栏清单后 D 开工;`PackagesStore.close()` 接 data-clear;C 删旧合同在 D 后(§4.3、§8) | — |
+| 同上 | 同上 | **m1** `<userData>` 公式 —— 采纳 | P-01 订正为 `<appData>/<appId>`,注明测试勿按 `APP_NAMES` 拼 | — |
+| 同上 | 同上 | **m2** 漏列根下子项 —— 采纳 | §4.1 增「根下保留」行,`layoutPaths` 带其名字 | — |
+| 同上 | 同上 | **m3** 内核同步 SHA-256 与零依赖矛盾 —— 采纳 | 内核内置纯 TS 同步 `sha256Hex`(§4.2) | — |
+| 同上 | 同上 | **m4** `savePkce` 裸写 —— 采纳 | 改走 `writeLayerFile`(§4.6、§4.7,P-03,V2) | — |
+| 同上 | 同上 | ARCH-NOTE I-57 回执时序 —— 采纳 | after-commit (a) 推送并等回执,`mutate()` 返回语义与 I-57 一致(§5,P-18,R18) | 本分支基线尚不含 `ce806350d1`,lane D 开工前须 rebase 到含它的 `alpha` |
+| 同上 | 同上 | ARCH-NOTE Bun Windows `node:sqlite` 关闭后钉住 WAL 句柄 | 不改设计;lane D 单测清理按 `packages/desktop/src/main/storage/state.test.ts:11` 同法处理 | 归 lane D plan.md |

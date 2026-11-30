@@ -792,11 +792,22 @@ test("linked Codex plugins discover .agents/skills with the same definitions as 
     "skills/temporal-developer/SKILL.md": null,
     ".agents/skills/temporal-developer/SKILL.md": new TextDecoder().decode(await original.readFile("skills/temporal-developer/SKILL.md")),
   })
+  const { mkdtemp, mkdir, writeFile, readdir, lstat, readFile } = await import("node:fs/promises")
+  const { dirname } = await import("node:path")
+  const root = await mkdtemp(join(tmpdir(), "plugin-linked-codex-"))
+  for (const node of copy.nodes) if (node.kind === "file") {
+    await mkdir(dirname(join(root, node.path)), { recursive: true })
+    await writeFile(join(root, node.path), await copy.readFile(node.path))
+  }
+  const list = async (directory: string) => Promise.all((await readdir(join(root, directory))).sort().map(async name => {
+    const path = directory ? directory + "/" + name : name
+    const info = await lstat(join(root, path))
+    return { kind: info.isDirectory() ? "directory" as const : "file" as const, path, mode: info.mode & 0o7777 }
+  }))
   const linked = (await (await converter()).convertPluginTree({
     source: copy.source, materialization: "link", bindingId: `sha256:${"a".repeat(64)}`,
-    topLevel: copy.nodes.filter(node => !node.path.includes("/")).map(node => node.kind === "symlink" ? { ...node, mode: 0o777 } : { kind: node.kind, path: node.path, mode: node.mode }),
-    readDirectory: async directory => copy.nodes.filter(node => node.path.startsWith(directory + "/") && !node.path.slice(directory.length + 1).includes("/")),
-    readFile: copy.readFile,
+    topLevel: await list(""), readDirectory: list,
+    readFile: async path => new Uint8Array(await readFile(join(root, path))),
   })).package
   expect(linked.entries.find(entry => entry.kind === "skill" && entry.sourceName === "temporal-developer")).toMatchObject({ directory: ".agents/skills/temporal-developer" })
   expect(linked.entries).toEqual((await (await converter()).convertPluginTree(copy)).package.entries)

@@ -1,14 +1,26 @@
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { app, dialog } from "electron"
+import { app, dialog, net } from "electron"
 import pkg from "electron-updater"
+import releaseTrust from "../../../../docs/contracts/desktop-release-manifest.trust.json"
+import { CODEPUPPY_ENDPOINTS } from "../shared/codepuppy-config"
 import { UPDATER_ENABLED } from "./constants"
-import { getCodePuppyEnvironment, parseAppUpdateYml, verifyUpdaterFeed, type PackagedFeed } from "./codepuppy-environment"
+import {
+  getCodePuppyEnvironment,
+  parseAppUpdateYml,
+  UPDATE_FEED_HOSTS,
+  UPDATE_FEED_OWNER,
+  UPDATE_FEED_REPO,
+  verifyUpdaterFeed,
+  type AppEnvironment,
+  type PackagedFeed,
+} from "./codepuppy-environment"
 import { createUpdaterController, feedHostBackend, type UpdaterReadyRecord } from "./updater-controller"
 import { getLogger } from "./logging"
 import { getStore } from "./store"
 import { UPDATER_STORE } from "./store-keys"
 import { windowClose } from "./window-close"
+import { verifyReleaseManifestBytes } from "./release-manifest"
 
 const { autoUpdater } = pkg
 const key = "ready"
@@ -29,6 +41,9 @@ function readPackagedFeed(): PackagedFeed | null {
 export function setupAutoUpdater(stop: () => Promise<void>) {
   const logger = getLogger()
   const envInfo = getCodePuppyEnvironment()
+  // No production Windows build is formally Authenticode-certified yet (#1855).
+  // Keep this closed until certification supplies a verified installed-build signing fact.
+  const manualWindows = app.isPackaged && process.platform === "win32" && envInfo.environment === "prod"
   autoUpdater.logger = logger
   // REQ-098 T4:feed channel 由唯一环境映射派生(prod→latest=stable feed;beta→beta=preview feed,
   // 维持 ADR-012 休眠语义 —— 机制对齐、不启用发布,#232 拍板 B;dev 不启用 updater,UPDATER_ENABLED)。
@@ -72,11 +87,20 @@ export function setupAutoUpdater(stop: () => Promise<void>) {
   })
 
   const store = getStore(UPDATER_STORE)
+  let feedHost: string = UPDATE_FEED_HOSTS[0]
   // DESIGN-domestic-cloud-connectivity §4.6:每次检查先经香港转发入口、再 github.com;经转发下载失败时同一轮改走直连一次。
   const feeds = feedHostBackend({
     updater: {
-      setFeedURL: (options) => autoUpdater.setFeedURL(options),
-      checkForUpdates: () => autoUpdater.checkForUpdates(),
+      setFeedURL: (options) => {
+        feedHost = options.host
+        autoUpdater.setFeedURL(options)
+      },
+      async checkForUpdates() {
+        const result = await autoUpdater.checkForUpdates()
+        // Also runs on the direct-host recheck after a relayed download fails.
+        if (result?.isUpdateAvailable) await verifyUpdateManifest(result.updateInfo, feedHost, envInfo.environment)
+        return result
+      },
       downloadUpdate: () => autoUpdater.downloadUpdate(),
     },
     log: (message, data) => logger.log(message, data),
@@ -85,7 +109,13 @@ export function setupAutoUpdater(stop: () => Promise<void>) {
     enabled,
     currentVersion: app.getVersion(),
     backend: {
-      checkForUpdates: feeds.checkForUpdates,
+      checkForUpdates: () => {
+        if (manualWindows)
+          throw new Error(
+            `此 Windows 版本尚未通过正式代码签名，已停用自动更新。请前往 ${CODEPUPPY_ENDPOINTS.web}/download 核对版本并手动下载安装。`,
+          )
+        return feeds.checkForUpdates()
+      },
       downloadUpdate: feeds.downloadUpdate,
       quitAndInstall: () => {
         // #1753:quitAndInstall 先逐个关窗、再 app.quit();不先标记,macOS 上关窗会被拦成隐藏而装不上。
@@ -97,6 +127,8 @@ export function setupAutoUpdater(stop: () => Promise<void>) {
     },
     persistence: {
       get() {
+        // An old ready record must not expose an install path on uncertified Windows.
+        if (manualWindows) return
         const value = store.get(key)
         if (!value || typeof value !== "object" || !("version" in value) || typeof value.version !== "string") return
         return { version: value.version } satisfies UpdaterReadyRecord
@@ -109,11 +141,53 @@ export function setupAutoUpdater(stop: () => Promise<void>) {
   })
 }
 
+async function verifyUpdateManifest(
+  info: NonNullable<Awaited<ReturnType<typeof autoUpdater.checkForUpdates>>>["updateInfo"],
+  host: string,
+  channel: AppEnvironment,
+) {
+  // Use electron-updater's own SemVer comparator, including prerelease ordering.
+  if (autoUpdater.currentVersion.compare(info.version) >= 0) throw new Error("更新版本必须高于当前版本。")
+  const base = `https://${host}/${UPDATE_FEED_OWNER}/${UPDATE_FEED_REPO}/releases/download/v${encodeURIComponent(info.version)}/codepuppy-release-manifest.json`
+  const [body, signature] = await Promise.all([net.fetch(base), net.fetch(`${base}.sig`)])
+  if (!body.ok || !signature.ok) throw new Error("无法取得已签名的发行清单，已停止更新。")
+  const verified = verifyReleaseManifestBytes(
+    Buffer.from(await body.arrayBuffer()),
+    await signature.text(),
+    releaseTrust,
+  )
+  if (!verified.ok) throw new Error(`发行清单验证失败，已停止更新：${verified.error}`)
+  const manifest = verified.manifest
+  if (manifest.channel !== channel) throw new Error("发行清单的更新通道不匹配，已停止更新。")
+  // Remove jinjunnn/alpha-code after the next release cut; live signed v0.2.8 still names it.
+  if (manifest.repo !== "impharaon/alpha-code" && manifest.repo !== "jinjunnn/alpha-code")
+    throw new Error("发行清单的发布仓库不受信任，已停止更新。")
+  if (manifest.version !== info.version || manifest.releaseTag !== `v${info.version}`)
+    throw new Error("发行清单与更新版本不一致，已停止更新。")
+  if (
+    !Array.isArray(manifest.artifacts) ||
+    !Array.isArray(info.files) ||
+    info.files.length === 0 ||
+    !info.files.every((file) =>
+      manifest.artifacts.some(
+        (artifact) =>
+          artifact?.platform === process.platform &&
+          artifact.kind !== "blockmap" &&
+          !artifact.manualDownloadOnly &&
+          artifact.filename === file.url &&
+          artifact.sha512 === file.sha512 &&
+          artifact.size === file.size,
+      ),
+    )
+  )
+    throw new Error("更新文件与已签名的发行清单不一致，已停止更新。")
+}
+
 export async function showUpdaterDialog(controller: ReturnType<typeof setupAutoUpdater>, alertOnFail: boolean) {
   const state = await controller.check()
   if (state.status === "error") {
     if (!alertOnFail) return
-    await dialog.showMessageBox({ type: "error", message: "Update check failed.", title: "Update Error" })
+    await dialog.showMessageBox({ type: "error", message: state.message, title: "更新提示" })
     return
   }
   if (state.status === "up-to-date") {

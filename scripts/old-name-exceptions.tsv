@@ -1249,3 +1249,6 @@ packages/ui-mac/resources/pinned-files.json	https://github.com/impharaon/alpha-c
 packages/ui-mac/resources/pinned-files.json	https://github.com/impharaon/alpha-code/releases/download/v0.2.8/LibreOffice_26.8.3_Win_x86-64.msi	1	external-anchor	#1760 r2:已公开的 LibreOffice 原字节副本；仓库 URL 是固定发布外部锚点，不能改品牌词元
 packages/ui-mac/scripts/document-quality/SOURCES.md	/.cache/alpha-orch/2026-11-26/doc-pilot/harness/ /.cache/alpha-orch/2026-11-25/office-pilot/	1	historical	#1761 切片八:实测任务与评分材料的出处,记录 2026-11-25/26 两次 pilot 的本机证据目录(带日期的历史事实),不改
 packages/ui-mac/scripts/document-quality/host.ts	alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+docs/contracts/desktop-release-manifest.md	impharaon/alpha-code jinjunnn/alpha-code	1	external-anchor	#1855 已批准的发布仓库切换窗口；旧仓库值随下一次发版切出后移除
+packages/ui-mac/src/main/updater.ts	jinjunnn/alpha-code	1	external-anchor	#1855 仍在线 v0.2.8 签名清单的仓库值与移除注释
+packages/ui-mac/src/main/updater.ts	impharaon/alpha-code jinjunnn/alpha-code	1	external-anchor	#1855 明确允许的两个发布仓库；拒绝外部仓库

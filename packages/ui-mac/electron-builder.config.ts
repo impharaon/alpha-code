@@ -357,7 +357,6 @@ const getBase = (appId: string): Configuration => ({
       sign: signWindows,
     },
     target: ["nsis"],
-    verifyUpdateCodeSignature: false,
   },
   nsis: {
     oneClick: true,

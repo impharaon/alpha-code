@@ -7,8 +7,17 @@
 // 输出体有界(I7,tool-card-model 的双帽);CSS 只用 --a-* 令牌(I5)。
 // 未知工具 fail-closed:有界纯文本通用卡。
 import type { ToolPart } from "../../../../engine-adapter/contract/v1"
-import { createMemo, createSignal, For, type JSX, Show } from "solid-js"
+import { createMemo, createSignal, For, onMount, type JSX, Show } from "solid-js"
 import { t } from "../../../i18n"
+import { accountSummary, refreshAccountSummary } from "../../../account-summary"
+import {
+  allowanceMessageKey,
+  allowanceResetDate,
+  exhaustedWindowsFromPlan,
+  formatAllowanceReset,
+  showOverflowAction,
+  type AllowanceFacts,
+} from "../../../allowance-presentation"
 import { netFailureCopy } from "../../net-failure-copy"
 import { routeArtifact } from "../../artifact-workbench/renderers/registry"
 import { CopyButton } from "../../CopyButton"
@@ -827,7 +836,8 @@ function turnNetCopy(row: Extract<TimelineRow, { kind: "turnError" }>): string |
 // 只进「开发者详情」。按钮的 intent 缺席即不出(fail-closed);「换模型」= 输入框模型选择器,composer 没登记时不出。
 const TURN_ERROR_TITLE: Record<TurnErrorCause, Parameters<typeof t>[0]> = {
   billing: "codepuppy.timeline.turnErrorBilling",
-  modelUnavailable: "codepuppy.timeline.turnErrorModelUnavailable",
+  allowance: "codepuppy.timeline.turnErrorAllowancePlain",
+  routeStopped: "codepuppy.timeline.turnErrorRouteStopped",
   auth: "codepuppy.timeline.turnErrorAuth",
   rateLimit: "codepuppy.timeline.turnErrorRateLimit",
   contextOverflow: "codepuppy.timeline.turnErrorContextOverflow",
@@ -855,7 +865,7 @@ function TurnErrorActions(props: { cause: TurnErrorCause }) {
     }
   }
   const buttons = createMemo(() => {
-    if (props.cause === "modelUnavailable") return [action("codepuppy.timeline.turnErrorChooseModel", intents.chooseModel)]
+    if (props.cause === "allowance" || props.cause === "routeStopped") return []
     if (props.cause === "billing")
       return [
         action("codepuppy.timeline.turnErrorRecharge", intents.recharge),
@@ -901,7 +911,65 @@ function TurnErrorDevDetails(props: { row: Extract<TimelineRow, { kind: "turnErr
   )
 }
 
+function resolvedAllowance(given: AllowanceFacts | undefined): AllowanceFacts | undefined {
+  const dated = given?.resetAt !== undefined || given?.resetsInMin !== undefined
+  if (given && dated && given.windows.length > 0) return given
+  const fromPlan = exhaustedWindowsFromPlan(accountSummary()?.plan)
+  if (!fromPlan) return given
+  return {
+    windows: given && given.windows.length > 0 ? given.windows : fromPlan.windows,
+    ...(given?.resetAt ? { resetAt: given.resetAt } : {}),
+    ...(given?.resetsInMin !== undefined || fromPlan.resetsInMin !== undefined
+      ? { resetsInMin: given?.resetsInMin ?? fromPlan.resetsInMin }
+      : {}),
+    ...(given?.walletOverflowEnabled !== undefined ? { walletOverflowEnabled: given.walletOverflowEnabled } : {}),
+    ...(given?.walletOverflowAvailable !== undefined ? { walletOverflowAvailable: given.walletOverflowAvailable } : {}),
+  }
+}
+
+function AllowanceExhaustedBody(props: { row: Extract<TimelineRow, { kind: "turnError" }> }) {
+  const intents = useTimelineIntents()
+  // 旧服务端的 402 没有 allowance.reset_at。过渡：再读 GET /v1/account/summary 的 resetsInMin。
+  onMount(() => {
+    const given = props.row.allowance
+    if (given?.resetAt || given?.resetsInMin !== undefined) return
+    if (typeof window.api?.account?.summary !== "function") return
+    refreshAccountSummary()
+  })
+  const facts = createMemo(() => resolvedAllowance(props.row.allowance))
+  const headline = createMemo(() => {
+    const item = facts()
+    const when = item ? allowanceResetDate(item) : undefined
+    const key = allowanceMessageKey(item?.windows ?? [], when !== undefined)
+    if (!when) return t(key)
+    return t(key, { when: formatAllowanceReset(when) })
+  })
+  const recharge = () => intents.recharge
+  const overflow = () => (showOverflowAction(props.row.allowance) ? intents.enableOverflow : undefined)
+  return (
+    <>
+      <b>{headline()}</b>
+      <Show when={recharge() || overflow()}>
+        <span class="a-turn-err-acts" data-codepuppy-turn-error-actions>
+          <Show when={recharge()}>
+            <button type="button" class="a-turn-err-act" onClick={() => intents.recharge?.()}>
+              {t("codepuppy.timeline.turnErrorRecharge")}
+            </button>
+          </Show>
+          <Show when={overflow()}>
+            <button type="button" class="a-turn-err-act" onClick={() => intents.enableOverflow?.()}>
+              {t("codepuppy.timeline.turnErrorEnableOverflow")}
+            </button>
+          </Show>
+        </span>
+      </Show>
+      <TurnErrorDevDetails row={props.row} />
+    </>
+  )
+}
+
 function TurnErrorCauseBody(props: { row: Extract<TimelineRow, { kind: "turnError" }>; cause: TurnErrorCause }) {
+  if (props.cause === "allowance") return <AllowanceExhaustedBody row={props.row} />
   return (
     <>
       <b>{t(TURN_ERROR_TITLE[props.cause])}</b>

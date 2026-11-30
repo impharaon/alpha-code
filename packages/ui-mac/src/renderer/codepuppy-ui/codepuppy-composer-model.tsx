@@ -4,8 +4,6 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js"
 import type { AccountSummary, AuthState } from "../../preload/types"
 import type { EffectiveCatalog, ProviderKeyStatus } from "../../shared/codepuppy-model-types"
-import { CODEPUPPY_PATHS } from "../../shared/codepuppy-config"
-import { useCodePuppyEndpoints } from "../use-codepuppy-endpoints"
 import {
   composerModelProjection,
   composerModelSuspended,
@@ -71,7 +69,6 @@ export function ModelPickPop(props: {
   const [configureId, setConfigureId] = createSignal<string | null>(null)
   const [switching, setSwitching] = createSignal<string | null>(null)
   const [switchError, setSwitchError] = createSignal(false)
-  const endpoints = useCodePuppyEndpoints()
 
   let search: HTMLInputElement | undefined
   let retryTimer: ReturnType<typeof setTimeout> | undefined
@@ -478,7 +475,7 @@ export function ModelPickPop(props: {
     }
     if (row.availability === "needs-credit") {
       markAccountSummaryStale() // #1739:充值回来可能不到 30 秒
-      window.api.openLink(`${endpoints().web}${CODEPUPPY_PATHS.wallet}?tab=recharge`)
+      void window.api.cloud.openBillingPage("recharge")
       return
     }
     if (row.availability !== "available" || switching()) return

@@ -241,6 +241,10 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
       markAccountSummaryStale() // #1739
       void window.api.cloud.openBillingPage("recharge")
     },
+    enableOverflow: () => {
+      markAccountSummaryStale()
+      void window.api.cloud.openBillingPage("overflow")
+    },
     signIn: () => void window.api.auth.start(),
     openSettings: () => setSettingsOpen(true),
     get newSession() {

@@ -15,6 +15,35 @@ type SentRecord = { window: string; channel: string; payload: unknown }
 const order: string[] = []
 const sent: SentRecord[] = []
 const opened: string[] = []
+const walletLoads: string[] = []
+
+class WalletBrowserWindow {
+  static getAllWindows() {
+    return windows
+  }
+  static fromWebContents() {
+    return undefined
+  }
+  webContents = {
+    setWindowOpenHandler() {},
+    on() {},
+  }
+  loadURL(url: string) {
+    walletLoads.push(url)
+  }
+  isDestroyed() {
+    return false
+  }
+  isMinimized() {
+    return false
+  }
+  restore() {}
+  show() {}
+  focus() {}
+  on() {
+    return this
+  }
+}
 
 function fakeWindow(name: string, destroyed = false) {
   return {
@@ -50,10 +79,7 @@ let downloadOutcome: unknown = { ok: false, error: "unused" }
 const reserveCalls: { desiredName: string; disambiguator: string; claimedByOther?: (candidateName: string) => boolean }[] = []
 
 mock.module("electron", () => ({
-  BrowserWindow: {
-    getAllWindows: () => windows,
-    fromWebContents: () => undefined,
-  },
+  BrowserWindow: WalletBrowserWindow,
   // #420:cloud-ipc 现在静态 import cloud-job-notify(它 import electron.Notification);本 harness 里
   // isTerminalCloudEvent 恒 false、saveCloudRun 被桩掉 ⇒ 永远走不到 new Notification,这里只需让 import 解析。
   // 通知本身的接线判据在 cloud-job-notify.cases.ts。
@@ -150,13 +176,20 @@ registerCloudIpcHandlers()
 const saveRun = handlers.get("cloud-save-run")!
 const artifactDownload = handlers.get("cloud-artifact-download")!
 
-test("REQ-232 AC5 billing actions use the resolved web endpoint and frozen portal paths", async () => {
+test("REQ-232 AC5 billing actions open the resolved portal pages in the in-app wallet window", async () => {
   const previous = process.env.CODEPUPPY_WEB_URL
   process.env.CODEPUPPY_WEB_URL = "https://portal.invalid"
   try {
     await handlers.get("cloud-open-billing-page")!({}, "recharge")
     await handlers.get("cloud-open-billing-page")!({}, "overflow")
-    expect(opened).toEqual(["https://portal.invalid/wallet?tab=recharge", "https://portal.invalid/account"])
+    await handlers.get("cloud-open-billing-page")!({}, "subscription")
+    await handlers.get("cloud-open-billing-page")!({}, "https://evil.example")
+    expect(walletLoads).toEqual([
+      "https://portal.invalid/wallet?tab=recharge",
+      "https://portal.invalid/account",
+      "https://portal.invalid/wallet?tab=subscription",
+    ])
+    expect(opened).toEqual([])
   } finally {
     if (previous === undefined) delete process.env.CODEPUPPY_WEB_URL
     if (previous !== undefined) process.env.CODEPUPPY_WEB_URL = previous
@@ -166,6 +199,7 @@ test("REQ-232 AC5 billing actions use the resolved web endpoint and frozen porta
 beforeEach(() => {
   order.length = 0
   sent.length = 0
+  walletLoads.length = 0
   reserveCalls.length = 0
   ledgerOwners.clear()
   saveResult = { ok: true, dir: "/proj/.alpha/runs/job_abc", files: ["artifacts/a.md"], warnings: [], failures: [] }

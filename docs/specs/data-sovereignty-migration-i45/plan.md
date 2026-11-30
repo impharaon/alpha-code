@@ -381,3 +381,7 @@ Major 负臂提交 `2bc28e96f6`：`bun test src/main/process-fence-credential-st
 Minor 1：三条 hosted/no-host 判据移至 `packages/core/test/codepuppy-{config,discovery,plugin-console}-sovereignty.test.ts`，经已有 Code Puppy runner 选择，三文件 3 pass。三个上游测试逐字恢复 `origin/alpha`，从 UPSTREAM_EXCLUDES 与精确临时 runner 移除，authority registry 路径同步；生产 L3 接管不变。
 
 Minor 2/3：显式 OPENCODE_DB 的非 DB 历史回归先提交 `badbc64b92`，未修复时 target/artifacts/sentinel 为 ENOENT；修复只跳过两个 SQLite 快照，七个白名单目录仍按 manifest、目标优先与 marker-last 发布。`bun test src/main/user-data-migration.test.ts src/main/engine-data-migration.test.ts` 10 pass；包含既有 Electron WAL Case A/B。凭据引用改用 USER_DATA_LAYOUT 六个明确键，取消位置切片。package-settings 的 dataHome 是 strict decoder 必需且允许的键；真实 readInstalledPluginSettings 验证有/无原 dataHome 两臂迁后均完整解码，secretRefs 指向新根，无需改 decoder 或增加兼容路径。
+
+### 审计后引擎夹具重采
+
+`bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` exit 0，以当前提交 `df45e4b781` 的真实 CLI 引擎、隔离 HOME/XDG、本机脚本模型重采 17 份 JSON；没有手改 `_engine` 身份。`sessionScopedAlways` 的三个观测均为 1、回复 200。`fixture-identity.test.ts` 随六文件固定守卫运行（61 pass）；15 个直接读取夹具的适配器测试文件 180 pass。这里只同步授权 Core/S9 事实产生的真实样本，不改变翻译器或断言。

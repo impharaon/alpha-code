@@ -324,7 +324,7 @@ status.
 | `⚠️ 缺 id` | [design/current/session-workspace/components.md](design/current/session-workspace/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/settings/components.md](design/current/settings/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/shell-sidebar/components.md](design/current/shell-sidebar/components.md) | ⚠️ 缺 summary | active |
-| `DESIGN-data-sovereignty-migration-i45` | [design/data-sovereignty-migration-i45.md](design/data-sovereignty-migration-i45.md) | 独立桌面目录、引擎数据与配置根，首次启动只复制并保留来源；冻结启动同步/异步分段、凭据引用改写与旧根 C1、WAL 快照、G4 由 main 写、与四层布局的边界、最小 L3 接缝及降级与清空的数据语义。 | draft |
+| `DESIGN-data-sovereignty-migration-i45` | [design/data-sovereignty-migration-i45.md](design/data-sovereignty-migration-i45.md) | 独立桌面目录、引擎数据与配置根，首次启动只复制并保留来源；冻结启动同步/异步分段、凭据引用改写与旧根 C1、WAL 快照、G4 由 main 写、与四层布局的边界、最小 L3 接缝及降级与清空的数据语义。 | approved |
 | `⚠️ 缺 id` | [design/debates/2026-07-05-c28-honest-controls-brief.md](design/debates/2026-07-05-c28-honest-controls-brief.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [design/debates/2026-07-05-req008-positioning-briefs.md](design/debates/2026-07-05-req008-positioning-briefs.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [design/extension-hub.md](design/extension-hub.md) | ⚠️ 缺 summary | ? |
@@ -340,7 +340,7 @@ status.
 | `⚠️ 缺 id` | [design/req236-network-diagnosis.md](design/req236-network-diagnosis.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [design/req236-permissions-and-provenance.md](design/req236-permissions-and-provenance.md) | ⚠️ 缺 summary | draft |
 | `⚠️ 缺 id` | [design/req236-results-and-attachments.md](design/req236-results-and-attachments.md) | ⚠️ 缺 summary | draft |
-| `DESIGN-safety-4tier-scheme-b` | [design/safety-4tier-scheme-b.md](design/safety-4tier-scheme-b.md) | 引擎进程不再给自己套 Seatbelt；改为在引擎进程里装一层「派生地板」，凡是从引擎进程派生的子进程默认以 `sandbox-exec -p <当前 profile>`（profile 只走参数，不落任何可写盘）套上与今天同一份引擎围栏；只有「全部批准（无沙盒）」会话里白名单内置交互工具（shell/read/write/edit/patch/glob/grep）的执行，经主进程确认后才不套。执行来源以调用级作用域显式传给这几个工具，跨过 Promise 插件包装时由不可伪造句柄恢复，其余工具与内部钩子一律清空。受围栏档的内置文件操作与引擎进程里一切按路径读写盘的 FSUtil 调用交给受围栏文件工作进程（内核判定，不写 TypeScript 路径替身）。第三方扩展子进程在类型上只能受围栏；无人值守自动化由主进程拒绝。新增一处上游接管（core environment.ts 的驱动分派），扩展三处既有接管（core tool.ts、core shell.ts、plugin promise/adapter.ts），新增一处构建期模块替换（FSUtil，L1）。 | draft |
+| `DESIGN-safety-4tier-scheme-b` | [design/safety-4tier-scheme-b.md](design/safety-4tier-scheme-b.md) | 引擎进程不再给自己套 Seatbelt；改为在引擎进程里装一层「派生地板」，凡是从引擎进程派生的子进程默认以 `sandbox-exec -p <当前 profile>`（profile 只走参数，不落任何可写盘）套上与今天同一份引擎围栏；只有「全部批准（无沙盒）」会话里白名单内置交互工具（shell/read/write/edit/patch/glob/grep）的执行，经主进程确认后才不套。执行来源以调用级作用域显式传给这几个工具，跨过 Promise 插件包装时由不可伪造句柄恢复，其余工具与内部钩子一律清空。受围栏档的内置文件操作与引擎进程里一切按路径读写盘的 FSUtil 调用交给受围栏文件工作进程（内核判定，不写 TypeScript 路径替身）。第三方扩展子进程在类型上只能受围栏；无人值守自动化由主进程拒绝。新增一处上游接管（core environment.ts 的驱动分派），扩展三处既有接管（core tool.ts、core shell.ts、plugin promise/adapter.ts），新增一处构建期模块替换（FSUtil，L1）。 | approved |
 | `⚠️ 缺 id` | [design/system/color.md](design/system/color.md) | ⚠️ 缺 summary | active |
 | `UI-component-library` | [design/system/components.md](design/system/components.md) | Code Puppy component sources, variants and states | active |
 | `⚠️ 缺 id` | [design/system/contributing.md](design/system/contributing.md) | ⚠️ 缺 summary | active |
@@ -399,7 +399,7 @@ status.
 | `SPEC-conversation-process-fold` | [specs/conversation-process-fold/spec.md](specs/conversation-process-fold/spec.md) | 把回答前的工作步骤收成一行，用户可展开核对，回答和待处理操作保持可见。 | approved |
 | `SPEC-current-turn-file-review` | [specs/current-turn-file-review/spec.md](specs/current-turn-file-review/spec.md) | 右栏审查显示本回合的真实文件修改，按历史条文与实际证明登记范围。 | draft |
 | `SPEC-custom-provider-keychain` | [specs/custom-provider-keychain/spec.md](specs/custom-provider-keychain/spec.md) | 自定义模型密钥由系统安全存储保护，保留历史条款、有效裁决和交付证据边界。 | approved |
-| `SPEC-data-sovereignty-migration-i45` | [specs/data-sovereignty-migration-i45/spec.md](specs/data-sovereignty-migration-i45/spec.md) | Code Puppy 使用独立桌面、会话与配置根，一次复制保留既有对话和来源；与独立 OpenCode 共存，降级不覆盖两边数据。 | draft |
+| `SPEC-data-sovereignty-migration-i45` | [specs/data-sovereignty-migration-i45/spec.md](specs/data-sovereignty-migration-i45/spec.md) | Code Puppy 使用独立桌面、会话与配置根，一次复制保留既有对话和来源；与独立 OpenCode 共存，降级不覆盖两边数据。 | approved |
 | `SPEC-desktop-navigation` | [specs/desktop-navigation/spec.md](specs/desktop-navigation/spec.md) | 新对话、项目切换和搜索入口真正可用，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-document-authoring-guidance` | [specs/document-authoring-guidance/spec.md](specs/document-authoring-guidance/spec.md) | 文档任务使用完整的产出质量指导，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `DESIGN-document-output-quality` | [specs/document-output-quality/design.md](specs/document-output-quality/design.md) | 固定引入 Anthropic 技能并适配随包运行环境，以 LibreOffice、PDFium 和内置 Chromium 生成自检图；复用固定文件下载与云端识图，归并 Excel 操作，保留中文模板和离线成品。 | frozen |
@@ -427,8 +427,8 @@ status.
 | `SPEC-office-content-preview` | [specs/office-content-preview/spec.md](specs/office-content-preview/spec.md) | Office 文件内容可在应用内安全查看，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-office-layout-preview` | [specs/office-layout-preview/spec.md](specs/office-layout-preview/spec.md) | Office 文件在隔离预览里显示真实版式，按历史条文与实际证明登记范围。 | approved |
 | `SPEC-opencode-generation-switch` | [specs/opencode-generation-switch/spec.md](specs/opencode-generation-switch/spec.md) | 升级引擎后保留当前桌面体验与整体撤回能力，保留历史条款、有效裁决和交付证据边界。 | approved |
-| `DESIGN-opencode-js-runtime-plugins` | [specs/opencode-js-runtime-plugins/design.md](specs/opencode-js-runtime-plugins/design.md) | Option B 的宿主代码准入、独立自动化引擎、完整性绑定与进程外崩溃熔断；附实现分工和可证伪判据。 | draft |
-| `SPEC-opencode-js-runtime-plugins` | [specs/opencode-js-runtime-plugins/spec.md](specs/opencode-js-runtime-plugins/spec.md) | 用户明确同意本地代码风险后安装和管理 OpenCode 运行时插件，异常时隔离恢复对话，后台自动化不加载这些代码。 | draft |
+| `DESIGN-opencode-js-runtime-plugins` | [specs/opencode-js-runtime-plugins/design.md](specs/opencode-js-runtime-plugins/design.md) | Option B 的宿主代码准入、独立自动化引擎、完整性绑定与进程外崩溃熔断；附实现分工和可证伪判据。 | approved |
+| `SPEC-opencode-js-runtime-plugins` | [specs/opencode-js-runtime-plugins/spec.md](specs/opencode-js-runtime-plugins/spec.md) | 用户明确同意本地代码风险后安装和管理 OpenCode 运行时插件，异常时隔离恢复对话，后台自动化不加载这些代码。 | approved |
 | `SPEC-owned-route-surfaces` | [specs/owned-route-surfaces/spec.md](specs/owned-route-surfaces/spec.md) | 应用页面通过受控入口接入导航，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-owned-session-page` | [specs/owned-session-page/spec.md](specs/owned-session-page/spec.md) | 会话页保持自己的完整交互与工具卡，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-owned-settings-and-dialogs` | [specs/owned-settings-and-dialogs/spec.md](specs/owned-settings-and-dialogs/spec.md) | 设置、模型选择、审批与恢复使用一致交互，保留历史条款、有效裁决和交付证据边界。 | approved |
@@ -436,8 +436,8 @@ status.
 | `PLAN-permission-risk-display` | [specs/permission-risk-display/plan.md](specs/permission-risk-display/plan.md) | #1314 的实施计划:风险标签组件进组件库,批准面板与能力授权框共用;只做呈现,分类器不动 | active |
 | `SPEC-permission-risk-display` | [specs/permission-risk-display/spec.md](specs/permission-risk-display/spec.md) | 用户在授权时能看出动作的风险档位，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `PLAN-plugin-helper-and-hub` | [specs/plugin-helper-and-hub/plan.md](specs/plugin-helper-and-hub/plan.md) | 切片 A 的 Claude 来源、统一安装入口、对话安装与时间线证据，以及对切片 H 的接缝依赖 | active |
-| `DESIGN-plugin-package-v2-and-config-4layer` | [specs/plugin-package-v2-and-config-4layer/design.md](specs/plugin-package-v2-and-config-4layer/design.md) | 桌面 userData 收成四层(settings.json / config.jsonc / credentials/ / state+cache+runtimes),凭据只进 credentials/ 且不再有明文登录令牌;21 套扩展存储收成主进程独占的一份 SQLite WAL 账本 state/packages.db 加按内容寻址的只读包目录,安装 / 更新 / 启停 / 卸载各是一次真事务;插件包格式 = 现有 PluginPackage 文法整体迁入 @codepuppy/kernel 并升为 PluginPackageV2,适配器随迁;alpha-web 只发一份按现有签名链签的 PluginPackageV2 目录,经 vendored 内核校验,不再钉 alpha-code 主进程源码 | draft |
-| `SPEC-plugin-package-v2-and-config-4layer` | [specs/plugin-package-v2-and-config-4layer/spec.md](specs/plugin-package-v2-and-config-4layer/spec.md) | 用户通过一致的安装记录管理插件，配置与凭据分层保存；一次升级保留加密登录和 BYOK，旧扩展重新安装。 | draft |
+| `DESIGN-plugin-package-v2-and-config-4layer` | [specs/plugin-package-v2-and-config-4layer/design.md](specs/plugin-package-v2-and-config-4layer/design.md) | 桌面 userData 收成四层(settings.json / config.jsonc / credentials/ / state+cache+runtimes),凭据只进 credentials/ 且不再有明文登录令牌;21 套扩展存储收成主进程独占的一份 SQLite WAL 账本 state/packages.db 加按内容寻址的只读包目录,安装 / 更新 / 启停 / 卸载各是一次真事务;插件包格式 = 现有 PluginPackage 文法整体迁入 @codepuppy/kernel 并升为 PluginPackageV2,适配器随迁;alpha-web 只发一份按现有签名链签的 PluginPackageV2 目录,经 vendored 内核校验,不再钉 alpha-code 主进程源码 | approved |
+| `SPEC-plugin-package-v2-and-config-4layer` | [specs/plugin-package-v2-and-config-4layer/spec.md](specs/plugin-package-v2-and-config-4layer/spec.md) | 用户通过一致的安装记录管理插件，配置与凭据分层保存；一次升级保留加密登录和 BYOK，旧扩展重新安装。 | approved |
 | `PLAN-project-agent-fields` | [specs/project-agent-fields/plan.md](specs/project-agent-fields/plan.md) | alpha-code#1700 一段 —— 项目助手的 disable、temperature、top_p、steps(maxSteps)、hidden、color、variant 在 OpenCode 2 上生效,用不上的字段记一行日志,写坏的条目整条不装(tools 已由 | active |
 | `SPEC-project-agent-fields` | [specs/project-agent-fields/spec.md](specs/project-agent-fields/spec.md) | 项目文档里给 agent 写的 disable、tools、temperature 等字段在新引擎上重新生效,用不上的字段有记录可查 | approved |
 | `PLAN-project-consent-store` | [specs/project-consent-store/plan.md](specs/project-consent-store/plan.md) | #1709 一段:项目扩展的信任只认用户在确认框里的决定,记录存在 Code Puppy 自己的状态目录,项目目录里的任何文件都不再算数 | active |
@@ -451,7 +451,7 @@ status.
 | `SPEC-resident-project-watchers` | [specs/resident-project-watchers/spec.md](specs/resident-project-watchers/spec.md) | 长期使用项目时监听与内存保持受控，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-responsive-session-rail` | [specs/responsive-session-rail/spec.md](specs/responsive-session-rail/spec.md) | 右栏可以调宽并为聊天区保留空间，按历史条文与实际证明登记范围。 | approved |
 | `SPEC-route-manifest-authority` | [specs/route-manifest-authority/spec.md](specs/route-manifest-authority/spec.md) | 应用导航由一份页面清单决定，保留历史条款、有效裁决和交付证据边界。 | approved |
-| `SPEC-safety-4tier-scheme-b` | [specs/safety-4tier-scheme-b/spec.md](specs/safety-4tier-scheme-b/spec.md) | 用户按会话选择只读、请求审批、自动或无沙盒执行，无需重启；自动化与扩展保持沙盒边界，密钥输出继续遮盖。 | draft |
+| `SPEC-safety-4tier-scheme-b` | [specs/safety-4tier-scheme-b/spec.md](specs/safety-4tier-scheme-b/spec.md) | 用户按会话选择只读、请求审批、自动或无沙盒执行，无需重启；自动化与扩展保持沙盒边界，密钥输出继续遮盖。 | approved |
 | `DESIGN-secrets-usable-not-visible` | [specs/secrets-usable-not-visible/design.md](specs/secrets-usable-not-visible/design.md) | v3.6 冻结：消费规格 v7——应用登记过的平台凭据值取自引擎进程内凭据表，按 env 凭据名变量的同一单位并入 SecretFiles 的保留集合，读、命令输出（含实时段）、连接器结果、审批卡与记录同一处遮盖，读到的值保留至 Location 释放；主进程写入凭据存放点后发有回执的整表推送，回执即登记完成，连接器启用生效与保存返回各自等它、停用不等；两处匹配循环复用下一命中位置（R1 修订）。v3.5 冻结内容不变：命令里字面写出的项目外名单文件在 Shell create.before 登记、capture start 读出，第一段输出起遮盖；项目外按项目规则命中的名单文件经 match 认定、读过后计入采集；env 只取凭据名变量与值里内嵌的连接地址密码；值里凭据名键的 key=value 段同样只遮其值；写回按位置换回每个遮盖符。SC-01/SC-02 与两处引擎授权不变。 | frozen |
 | `PLAN-secrets-usable-not-visible` | [specs/secrets-usable-not-visible/plan.md](specs/secrets-usable-not-visible/plan.md) | 五段实施；①②③及 SC-02 已核，④按 v3.3 接同一回调内流式发布与终态收口，⑤规划真引擎全部 AC。 | active |
 | `SPEC-secrets-usable-not-visible` | [specs/secrets-usable-not-visible/spec.md](specs/secrets-usable-not-visible/spec.md) | 项目里和电脑上的密钥文件，程序照常使用；助手读不到其中的值，命令输出里出现时先遮盖；「自动（项目内沙盒）」档读项目外的文件不再询问；应用里登记过的凭据值出现在任何文件或输出里也遮盖（v7）。 | approved |

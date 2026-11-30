@@ -3,9 +3,9 @@ id: DESIGN-safety-4tier-scheme-b
 title: 四档权限与方案 B（沙盒下沉到子进程）技术设计
 summary: 引擎进程不再给自己套 Seatbelt；改为在引擎进程里装一层「派生地板」，凡是从引擎进程派生的子进程默认以 `sandbox-exec -p <当前 profile>`（profile 只走参数，不落任何可写盘）套上与今天同一份引擎围栏；只有「全部批准（无沙盒）」会话里白名单内置交互工具（shell/read/write/edit/patch/glob/grep）的执行，经主进程确认后才不套。执行来源以调用级作用域显式传给这几个工具，跨过 Promise 插件包装时由不可伪造句柄恢复，其余工具与内部钩子一律清空。受围栏档的内置文件操作与引擎进程里一切按路径读写盘的 FSUtil 调用交给受围栏文件工作进程（内核判定，不写 TypeScript 路径替身）。第三方扩展子进程在类型上只能受围栏；无人值守自动化由主进程拒绝。新增一处上游接管（core environment.ts 的驱动分派），扩展三处既有接管（core tool.ts、core shell.ts、plugin promise/adapter.ts），新增一处构建期模块替换（FSUtil，L1）。
 kind: tech-design
-status: draft
+status: approved
 spec: SPEC-safety-4tier-scheme-b
-spec_version: 0
+spec_version: 1
 review:
   rounds: 2
   reviewed_sha: "d8423525ec"   # R2 审的是 d8423525ec 上的 R1 修订稿（只审改动段落）

@@ -6,7 +6,7 @@ kind: spec
 status: approved
 version: 8
 approved_by: owner
-approved_at: 2026-11-28
+approved_at: 2026-11-30
 owners: [owner]
 last_reviewed: 2026-11-30
 ---
@@ -105,7 +105,7 @@ last_reviewed: 2026-11-30
 | 1 | 2026-11-25 | Claude Fable 5.2：BR 与 AC 一一对应；限制三条都有出处；补入 Windows | owner | 「批准。」；「还需要考虑 windows 系统，现在没发 windows 包后续是需要发的。」（alpha-work INT-safety U-34） | Windows 真机验收随 Windows 包发布 |
 | 0 | 2026-11-25 | Claude Fable 5.2：BR 与 AC 一一对应；限制三条都有出处或标明待批 | — | 草稿 | 无 |
 | 7 | 2026-11-28 | Claude Opus 5.5：BR-03 补应用里登记过的平台凭据值也是遮盖对象（任何工具结果），限制表增一行（每次多一次比对、短值可能误遮），新增 AC-14；其余不变 | owner | 选「遮盖（推荐）」，选项说明原文：「代价：每次读文件多一次比对；值很短的凭据可能把普通文字误遮。」（impharaon/alpha-work INT-safety U-47，问题原文：「I-57：某个已登记的平台凭据被写进了普通文件（日志、笔记）时，助手读这个文件看到的是原文。要不要在读任何文件时都把已登记的凭据值遮盖掉？」） | 无 |
-| 8（待批修订） | 2026-11-30 | Codex（GPT-6）+ Claude Opus 审计自查 | 待 owner | 依据 2026-11-30 原话「全部按照你的推荐。」授权起草四档命名与执行单元边界修订；当前已批准基线仍为 v7，v8 随 `SPEC-safety-4tier-scheme-b` 与 UX 帧一并待 owner 确认。 | 随 S9 规格批准 |
+| 8 | 2026-11-30 | Codex（GPT-6）+ Claude Opus 审计自查 | owner | 依据 2026-11-30 原话「全部按照你的推荐。」授权起草四档命名与执行单元边界修订；已随 S9 规格批准生效（原基线为 v7，v8 随 `SPEC-safety-4tier-scheme-b` 与 UX 帧一并已由 owner 「确认。」（2026-11-30 18:19+08:00，owner 批准联审包 wave2-specs-and-ux-review-2026-11-30.md） 批准。 | 随 S9 规格批准 |
 | 6 | 2026-11-27 | Claude Opus 5.5：BR-05 补命令里字面写出的项目外名单文件先登记、再放出输出（含实时输出），限制表增一行（拼出来的路径不认、多等一次读取），新增 AC-13；其余不变 | owner | 「补上：命令里写出的路径先登记（推荐）」（impharaon/alpha-work INT-safety U-44（owner 2026-11-27「补上：命令里写出的路径先登记（推荐）」）；选项原文见 I-54） | 无 |
 | 5 | 2026-11-27 | Claude Opus 5.5：BR-05 补项目外读到的名单文件按同一规则处理、读过的值计入遮盖，BR-06 的环境变量文件改为只遮凭据字段（含值里内嵌的密码），新增 AC-11、AC-12；其余不变 | owner | 「intent 全部按照你的建议。」（impharaon/alpha-work INT-safety U-43（owner 2026-11-27「intent 全部按照你的建议。」）；Claude 对 I-50、I-51 的建议原文见该条） | 助手用命令打印项目外、读文件工具尚未读过的名单文件时不遮（BR-05 v5 的边界），交编排器回流意图 |
 | 4 | 2026-11-27 | Claude Opus 5.5：限制表增一行（说明文件里的密钥不遮盖） | owner | 「同意。」（impharaon/alpha-work INT-safety U-42（owner 2026-11-27「同意。」）） | 无 |

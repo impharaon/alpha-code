@@ -3,10 +3,10 @@ id: SPEC-plugin-package-v2-and-config-4layer
 title: 单一插件包与四层配置
 summary: 用户通过一致的安装记录管理插件，配置与凭据分层保存；一次升级保留加密登录和 BYOK，旧扩展重新安装。
 kind: spec
-status: draft
-version: 0
-approved_by: ""
-approved_at: ""
+status: approved
+version: 1
+approved_by: owner
+approved_at: 2026-11-30
 owners: [owner]
 last_reviewed: 2026-11-30
 ---
@@ -72,3 +72,4 @@ last_reviewed: 2026-11-30
 | 版本 | 日期 | 自查(模型) | 批准人 | 原话或链接 | 遗留去向 |
 | --- | --- | --- | --- | --- | --- |
 | 0 | 2026-11-30 | Codex（GPT-6），来源、必要性与边界自查 | 待 owner | 设计 R1/R2 裁决已记录；本规格尚未批准 | 无 |
+| 1 | 2026-11-30 | Codex（GPT-6）起草 + Claude Opus 独立审计闭环 | owner | 「确认。」（2026-11-30 18:19+08:00，owner 批准联审包 wave2-specs-and-ux-review-2026-11-30.md） | 进入 Wave 2 实施 |

@@ -3,10 +3,10 @@ id: DESIGN-opencode-js-runtime-plugins
 title: OpenCode JS/TS 运行时插件托管技术设计
 summary: Option B 的宿主代码准入、独立自动化引擎、完整性绑定与进程外崩溃熔断；附实现分工和可证伪判据。
 kind: tech-design
-status: draft
+status: approved
 version: 3
 spec: spec.md
-spec_version: 0
+spec_version: 1
 review:
   rounds: 2              # 第 1 轮 Gemini 4 Neon 跨家族审计 REVISE(5B/4M/3m),v2 处置;第 2 轮聚焦复审确认其全部关闭、新发现 2B/1M/3m,v3 逐条处置见 §10,待复审
   reviewed_sha: "6e6dbc7d37"

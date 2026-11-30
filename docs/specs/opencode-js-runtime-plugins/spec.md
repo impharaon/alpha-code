@@ -3,10 +3,10 @@ id: SPEC-opencode-js-runtime-plugins
 title: OpenCode JS/TS 运行时插件托管
 summary: 用户明确同意本地代码风险后安装和管理 OpenCode 运行时插件，异常时隔离恢复对话，后台自动化不加载这些代码。
 kind: spec
-status: draft
-version: 0
-approved_by: ""
-approved_at: ""
+status: approved
+version: 1
+approved_by: owner
+approved_at: 2026-11-30
 owners: [owner]
 last_reviewed: 2026-11-30
 ---
@@ -83,3 +83,4 @@ last_reviewed: 2026-11-30
 | 版本 | 日期 | 自查(模型) | 批准人 | 原话或链接 | 遗留去向 |
 | --- | --- | --- | --- | --- | --- |
 | 0（draft） | 2026-11-30 | Codex（GPT-6）：核对 I-06 / U-02 / U-03、已签署修订 v3 与设计 v3；保留四护栏，限定可检测故障边界，逐项检查可观察性与必要性 | 待 owner | 尚未批准本规格；来源中的方向批准不替代本稿与界面批准 | 配套 UX 任务补齐帧版本并与本稿一起送批 |
+| 1 | 2026-11-30 | Codex（GPT-6）起草 + Claude Opus 独立审计闭环 | owner | 「确认。」（2026-11-30 18:19+08:00，owner 批准联审包 wave2-specs-and-ux-review-2026-11-30.md） | 进入 Wave 2 实施 |

@@ -6,7 +6,7 @@ kind: spec
 status: approved
 version: 3
 approved_by: owner
-approved_at: 2026-11-13
+approved_at: 2026-11-30
 owners: [owner]
 last_reviewed: 2026-11-30
 ---
@@ -99,7 +99,7 @@ owner 问的「还有哪些地方是同样的情况」,逐条结论:
 | 0 | 2026-11-12 | 意图与规格整理会话(Claude Fable 5.2)自查 | — | 草稿,待 owner 批准 | 时间线的「批准超时」卡片可能认不出新引擎的超时文案(推断,未实测),已转告换代会话核对 |
 | 1 | 2026-11-12 | 意图与规格整理会话(Claude Fable 5.2)自查 | owner | 「四份规格草稿都批准，#293 加一轮审计；等你批;要先定「单独设为每次询问的工具在自动化里是拒绝还是放行 放行；」(会话 ac275c97) | 无 |
 | 2 | 2026-11-13 | #1699 技术设计会话(Claude Opus 5.5)自查:只补体验约定两句文案与 BR-06 措辞,BR/AC 的范围与义务不变 | owner | U-17「等你定的两句文案(#1699) 按你推荐。」(会话 ac275c97;[alpha-work `977b6d4`](https://github.com/impharaon/alpha-work/commit/977b6d4)) | #1699 的 Issue 正文依据版本由编排会话改到 v2 |
-| 3（待批修订） | 2026-11-30 | Codex（GPT-6）+ Claude Opus 审计自查 | 待 owner | 依据 2026-11-30 原话「全部按照你的推荐。」授权起草四档命名与执行单元边界修订；当前已批准基线仍为 v2，v3 随 `SPEC-safety-4tier-scheme-b` 与 UX 帧一并待 owner 确认。 | 随 S9 规格批准 |
+| 3 | 2026-11-30 | Codex（GPT-6）+ Claude Opus 审计自查 | owner | 依据 2026-11-30 原话「全部按照你的推荐。」授权起草四档命名与执行单元边界修订；已随 S9 规格批准生效（原基线为 v2，v3 随 `SPEC-safety-4tier-scheme-b` 与 UX 帧一并已由 owner 「确认。」（2026-11-30 18:19+08:00，owner 批准联审包 wave2-specs-and-ux-review-2026-11-30.md） 批准。 | 随 S9 规格批准 |
 
 ## 变更记录
 

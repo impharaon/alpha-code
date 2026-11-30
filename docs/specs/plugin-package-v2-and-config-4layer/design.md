@@ -3,9 +3,9 @@ id: DESIGN-plugin-package-v2-and-config-4layer
 title: 单一插件包格式、单一包账本与桌面四层数据布局 技术设计
 summary: 桌面 userData 收成四层(settings.json / config.jsonc / credentials/ / state+cache+runtimes),凭据只进 credentials/ 且不再有明文登录令牌;21 套扩展存储收成主进程独占的一份 SQLite WAL 账本 state/packages.db 加按内容寻址的只读包目录,安装 / 更新 / 启停 / 卸载各是一次真事务;插件包格式 = 现有 PluginPackage 文法整体迁入 @codepuppy/kernel 并升为 PluginPackageV2,适配器随迁;alpha-web 只发一份按现有签名链签的 PluginPackageV2 目录,经 vendored 内核校验,不再钉 alpha-code 主进程源码
 kind: tech-design
-status: draft
+status: approved
 spec: "spec.md"
-spec_version: "0（draft，待 owner 批准）"
+spec_version: 1
 review:
   rounds: 2              # 第 1 轮 REVISE(6B/4M/4m,eb6e97c656);第 2 轮聚焦复审 REVISE(4B/3M/5m,0faf7e5644),本版逐条处置,待复核
   reviewed_sha: "0faf7e5644"

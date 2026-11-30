@@ -6,7 +6,7 @@ kind: spec
 status: approved
 version: 4
 approved_by: owner
-approved_at: 2026-11-20
+approved_at: 2026-11-30
 owners: [owner]
 last_reviewed: 2026-11-30
 ---
@@ -87,7 +87,7 @@ last_reviewed: 2026-11-30
 | 1 | 2026-11-20 | owner | 「两份都批准」（编排器把本规格与 SPEC-stored-credentials-fence 的业务规则、用户会碰到的限制与不包括项一并列给 owner 之后的回答） |
 | 2 | 2026-11-20 | owner | 「两件都同意」（编排器列出的两件：同意新接管上游文件 `packages/core/src/session/context.ts` 的一行，使 BR-02 在会话记录的每一处读取都成立；BR-06 / AC-07 写明 oh-my-zsh 例外、保留修复。v2 相对 v1 只改 BR-06、AC-07 与「用户会碰到的限制」一条） |
 | 3 | 2026-11-20 | owner | 「同意补这一条（我的建议）」（v3 相对 v2 只在「不包括」增加一条：只出现在软链目标文字里的软链目录，以及名字写不进围栏规则的上级目录节点；BR-01 文字不变） |
-| 4（待批修订） | 2026-11-30 | 待 owner | 依据 2026-11-30 原话「全部按照你的推荐。」授权起草四档命名与执行单元边界修订；当前已批准基线仍为 v3，v4 随 `SPEC-safety-4tier-scheme-b` 与 UX 帧一并待 owner 确认。 |
+| 4 | 2026-11-30 | owner | 依据 2026-11-30 原话「全部按照你的推荐。」授权起草四档命名与执行单元边界修订；已随 S9 规格批准生效（原基线为 v3，v4 随 `SPEC-safety-4tier-scheme-b` 与 UX 帧一并已由 owner 「确认。」（2026-11-30 18:19+08:00，owner 批准联审包 wave2-specs-and-ux-review-2026-11-30.md） 批准。 |
 
 ## 变更记录
 

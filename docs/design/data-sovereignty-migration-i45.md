@@ -3,10 +3,10 @@ id: DESIGN-data-sovereignty-migration-i45
 title: 数据、存储与会话主权迁移技术设计
 summary: 独立桌面目录、引擎数据与配置根，首次启动只复制并保留来源；冻结启动同步/异步分段、凭据引用改写与旧根 C1、WAL 快照、G4 由 main 写、与四层布局的边界、最小 L3 接缝及降级与清空的数据语义。
 kind: tech-design
-status: draft
+status: approved
 version: 3
 spec: "../specs/data-sovereignty-migration-i45/spec.md"
-spec_version: "0（draft，待 owner 批准）"
+spec_version: 1
 review:
   rounds: 2
   reviewed_sha: "3412b973ea"

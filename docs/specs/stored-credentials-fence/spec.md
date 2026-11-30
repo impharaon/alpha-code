@@ -6,7 +6,7 @@ kind: spec
 status: approved
 version: 2
 approved_by: owner
-approved_at: 2026-11-19
+approved_at: 2026-11-30
 owners: [owner]
 last_reviewed: 2026-11-30
 ---
@@ -67,7 +67,7 @@ last_reviewed: 2026-11-30
 | 1 | 2026-11-19 | owner | 「按照你的建议，不要设计的过于复杂。」（批准的是结果与从简的做法；范围收窄见「待决」） |
 | 1 | 2026-11-20 | owner | 「同意：两份规格一起给我批。」（同意范围收窄、分两部分交付） |
 | 1 | 2026-11-20 | owner | 「两份都批准」（编排器把两份规格的业务规则、用户会碰到的限制与不包括项一并列给 owner 之后的回答） |
-| 2（待批修订） | 2026-11-30 | 待 owner | 依据 2026-11-30 原话「全部按照你的推荐。」授权起草四档命名与执行单元边界修订；当前已批准基线仍为 v1，v2 随 `SPEC-safety-4tier-scheme-b` 与 UX 帧一并待 owner 确认。 |
+| 2 | 2026-11-30 | owner | 依据 2026-11-30 原话「全部按照你的推荐。」授权起草四档命名与执行单元边界修订；已随 S9 规格批准生效（原基线为 v1，v2 随 `SPEC-safety-4tier-scheme-b` 与 UX 帧一并已由 owner 「确认。」（2026-11-30 18:19+08:00，owner 批准联审包 wave2-specs-and-ux-review-2026-11-30.md） 批准。 |
 
 ## 变更记录
 

@@ -3,10 +3,10 @@ id: SPEC-data-sovereignty-migration-i45
 title: 数据与会话主权迁移
 summary: Code Puppy 使用独立桌面、会话与配置根，一次复制保留既有对话和来源；与独立 OpenCode 共存，降级不覆盖两边数据。
 kind: spec
-status: draft
-version: 0
-approved_by: ""
-approved_at: ""
+status: approved
+version: 1
+approved_by: owner
+approved_at: 2026-11-30
 owners: [owner]
 last_reviewed: 2026-11-30
 ---
@@ -73,3 +73,4 @@ last_reviewed: 2026-11-30
 | 版本 | 日期 | 自查(模型) | 批准人 | 原话或链接 | 遗留去向 |
 | --- | --- | --- | --- | --- | --- |
 | 0 | 2026-11-30 | Codex（GPT-6），来源、必要性与边界自查 | 待 owner | 独立根与 §9 裁决已记录；本规格尚未批准 | 无 |
+| 1 | 2026-11-30 | Codex（GPT-6）起草 + Claude Opus 独立审计闭环 | owner | 「确认。」（2026-11-30 18:19+08:00，owner 批准联审包 wave2-specs-and-ux-review-2026-11-30.md） | 进入 Wave 2 实施 |

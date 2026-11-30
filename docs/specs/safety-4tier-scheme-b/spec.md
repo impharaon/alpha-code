@@ -3,10 +3,10 @@ id: SPEC-safety-4tier-scheme-b
 title: 会话四档权限与无沙盒执行
 summary: 用户按会话选择只读、请求审批、自动或无沙盒执行，无需重启；自动化与扩展保持沙盒边界，密钥输出继续遮盖。
 kind: spec
-status: draft
-version: 0
-approved_by: ""
-approved_at: ""
+status: approved
+version: 1
+approved_by: owner
+approved_at: 2026-11-30
 owners: [owner]
 last_reviewed: 2026-11-30
 ---
@@ -79,3 +79,4 @@ owner 审阅本草稿与配套 UX 界面稿（[frame.html](../../design/2026-11-
 | 版本 | 日期 | 自查(模型) | 批准人 | 原话或链接 | 遗留去向 |
 | --- | --- | --- | --- | --- | --- |
 | 0 | 2026-11-30 | Codex（GPT-6）：按 I-71 与设计核对范围、用户路径和必要 AC | — | owner「全部按照你的推荐。」授权起草，不是本稿批准 | UX 与规格交 owner 一并批准；实测剩余项归设计 §2 |
+| 1 | 2026-11-30 | Codex（GPT-6）起草 + Claude Opus 独立审计闭环 | owner | 「确认。」（2026-11-30 18:19+08:00，owner 批准联审包 wave2-specs-and-ux-review-2026-11-30.md） | 进入 Wave 2 实施 |

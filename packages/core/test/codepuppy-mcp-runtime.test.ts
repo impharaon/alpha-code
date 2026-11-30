@@ -261,14 +261,14 @@ describe("I-02: a local server that exits restarts in the background, at most th
     until(Effect.sync(() => (launches() >= count ? true : undefined)), `launch ${count}`).pipe(Effect.andThen(connected("flaky")))
 
   testEffect(mcpLayer({ flaky: local({ CODEPUPPY_MCP_TOOLS_FILE: crash, CODEPUPPY_MCP_CRASH_STDERR: "bye", CODEPUPPY_MCP_STARTUP_LOG: log }) })).effect(
-    "relaunched 30 s after each exit; after the third the server waits for the user, whose reconnect renews the allowance",
+    "relaunched after 30 s, 60 s, then 120 s; after the third the server waits for the user, whose reconnect renews the allowance",
     () =>
       Effect.gen(function* () {
         yield* connected("flaky")
         for (const launch of [2, 3, 4]) {
           const status: any = yield* exit
           expect(status.error).toStartWith("[codepuppy:spawn_failed]")
-          yield* TestClock.adjust("29 seconds")
+          yield* TestClock.adjust(`${30 * 2 ** (launch - 2) - 1} seconds`)
           yield* quiet
           expect(launches()).toBe(launch - 1)
           yield* TestClock.adjust("1 second")
@@ -320,6 +320,34 @@ describe("AC3: a reconnect timer from an earlier failure", () => {
         expect(answer.hits).toBe(hits)
       }).pipe(Effect.ensuring(Effect.sync(() => endpoint.stop(true)))),
   )
+})
+
+describe("a pending background reconnect belongs to its server entry", () => {
+  for (const operation of ["disconnect", "remove"] as const) {
+    const answer = { hits: 0 }
+    const pending = Promise.withResolvers<Response>()
+    const endpoint = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => {
+      answer.hits++
+      return answer.hits === 1 ? new Response("no", { status: 501 }) : pending.promise
+    } })
+    testEffect(mcpLayer({ hanging: new ConfigMCP.Remote({ type: "remote", url: `http://127.0.0.1:${endpoint.port}/mcp`, oauth: false }) })).effect(
+      `${operation} interrupts a pending reconnect handshake before taking its lock`,
+      () => Effect.gen(function* () {
+        const mcp = yield* Mcp.Service
+        yield* until(statusOf("hanging").pipe(Effect.map((s) => s?.status === "failed" ? s : undefined)), "first failure")
+        yield* TestClock.adjust("30 seconds")
+        yield* until(Effect.sync(() => answer.hits > 1 ? true : undefined), "reconnect handshake")
+        const action = yield* mcp[operation]("hanging").pipe(Effect.forkChild)
+        yield* Effect.promise(() => Bun.sleep(100))
+        const completed = action.pollUnsafe()
+        pending.resolve(new Response("no", { status: 401 }))
+        yield* Fiber.interrupt(action)
+        expect(completed).toBeDefined()
+        if (completed) expect(Exit.isSuccess(completed)).toBe(true)
+        expect((yield* mcp.servers()).some((server) => server.name === "hanging" && server.status.status === "pending")).toBe(false)
+      }).pipe(Effect.ensuring(Effect.sync(() => endpoint.stop(true)))),
+    )
+  }
 })
 
 // ── AC5 ──────────────────────────────────────────────────────────────────────────────────────────────────────────

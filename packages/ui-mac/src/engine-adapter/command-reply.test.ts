@@ -98,7 +98,7 @@ describe("GET /command labels MCP prompts", () => {
     const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(new Request(input, init).url)
       if (url.pathname === "/api/command")
-        return Response.json({ data: [{ name: "init" }, { name: "docs_server:summarize" }, { name: "deploy:prod" }, { name: "docs_server:a:b" }] })
+        return Response.json({ data: [{ name: "init" }, { name: "docs_server:summarize" }, { name: "deploy:prod" }, { name: "docs_server:a:b" }, { name: "docs_server:" }] })
       if (url.pathname === "/api/skill") return Response.json({ data: [{ id: "pdf" }] })
       if (url.pathname === "/api/mcp") return servers()
       return new Response(`unexpected ${url.pathname}`, { status: 500 })
@@ -117,11 +117,19 @@ describe("GET /command labels MCP prompts", () => {
       ["docs_server:summarize", "mcp"],
       ["deploy:prod", "command"],
       ["docs_server:a:b", "command"],
+      ["docs_server:", "command"],
       ["pdf", "skill"],
     ])
   })
 
+  test("a disconnected server does not label project commands as MCP prompts", async () => {
+    for (const status of ["disabled", "failed", "pending", "needs_auth"]) {
+      const result = await list(() => Response.json({ data: [{ name: "docs.server", status: { status } }] }))
+      expect(result.find(([name]) => name === "docs_server:summarize")).toEqual(["docs_server:summarize", "command"])
+    }
+  })
+
   test("an unreadable server list still lists every command", async () => {
-    expect((await list(() => new Response("down", { status: 500 }))).map(([name]) => name)).toEqual(["init", "docs_server:summarize", "deploy:prod", "docs_server:a:b", "pdf"])
+    expect((await list(() => new Response("down", { status: 500 }))).map(([name]) => name)).toEqual(["init", "docs_server:summarize", "deploy:prod", "docs_server:a:b", "docs_server:", "pdf"])
   })
 })

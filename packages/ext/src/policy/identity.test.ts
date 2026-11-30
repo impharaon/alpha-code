@@ -89,9 +89,10 @@ describe("identity derivation", () => {
   })
 
   test("I-02: the server's annotations on an MCP-layer registration reach the facts; a plugin tool's never do", () => {
-    const annotations = { destructiveHint: true, readOnlyHint: false }
+    const annotations = { destructiveHint: true, readOnlyHint: false, idempotentHint: true, openWorldHint: false, title: "x".repeat(300), arbitrary: { payload: "untrusted" } }
     const mcp = toolFacts({ id: "files_list", name: "list", options: { namespace: "files" }, ...mcpToolMark("files", "list"), annotations }, base())
-    expect(mcp.annotations).toEqual(annotations)
+    expect(mcp.annotations).toEqual({ destructiveHint: true, readOnlyHint: false, idempotentHint: true, openWorldHint: false, title: "x".repeat(200) })
+    expect(toolFacts({ id: "files_list", name: "list", options: { namespace: "files" }, ...mcpToolMark("files", "list"), annotations: { destructiveHint: "true", title: 7 } }, base()).annotations).toEqual({})
     expect(toolFacts({ id: "files_list", name: "list", options: { namespace: "files" }, ...mcpToolMark("files", "list"), annotations: ["destructive"] }, base()).annotations).toBeUndefined()
     // Same shape without the MCP layer's mark ⇒ a plugin tool, and a plugin's self-reported hints are not carried.
     expect(toolFacts({ id: "files_list", name: "list", options: { namespace: "files" }, annotations }, base()).annotations).toBeUndefined()

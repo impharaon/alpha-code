@@ -31,12 +31,12 @@ function mount(items: PackageAuthorizationItemV1[], needId = "FIRST", result = {
   disposers.push(web.render(()=>solid.createComponent(PackageAccountDialog,{packageId:"main-package",label:"Docs",needId,save:async(input:unknown)=>{writes.push(input);return result},onClose:()=>{closed++},onSaved:()=>{}}),host))
   return { reads, writes, closed:()=>closed }
 }
-test("BC4 shared password dialog re-reads package needs, keeps fields optional, and submits only nonempty selected-component values",async()=>{
+test("BC4 shared password dialog re-reads package needs, keeps fields optional, and submits only nonempty values",async()=>{
  const h=mount([field("FIRST"),field("SECOND"),field("OTHER","other_component")]);await flush()
  expect(h.reads).toEqual(["main-package"])
  const inputs=Array.from(document.querySelectorAll<HTMLInputElement>('input[type="password"]'))
- expect(inputs).toHaveLength(2)
- expect(inputs.map(input=>input.closest("label")?.textContent?.trim())).toEqual(["FIRST","SECOND"])
+ expect(inputs).toHaveLength(3)
+ expect(inputs.map(input=>input.closest("label")?.textContent?.trim())).toEqual(["FIRST","SECOND","OTHER"])
  for(const input of inputs){expect(input.required).toBe(false);expect(input.autocomplete).toBe("off")}
  const canary="BC4_DIALOG_PRIVATE_CANARY_398d"
  inputs[0]!.value=canary;inputs[0]!.dispatchEvent(new Event("input",{bubbles:true}))
@@ -160,4 +160,32 @@ test("connector suggestion refreshes an open dialog without replacing user input
   expect(input().value).toBe("my-version")
   dispose(); disposers.pop()
   expect(disposed).toBe(true)
+})
+
+test("one save carries connector credentials, service settings and connector versions together", async () => {
+  const base = { componentId: "bundle:grafana", serviceName: "grafana", configured: false, required: false, sensitive: false, description: "Source option description" }
+  const h = mount([
+    { kind: "secret", componentId: "mcp:grafana", prerequisiteId: "TOKEN", serviceName: "grafana", label: "TOKEN", saved: false },
+    { ...base, kind: "option", prerequisiteId: "url", key: "grafana_url", label: "Grafana URL", type: "string", value: "http://localhost:3000" },
+    { kind: "mcp-version", componentId: "mcp:grafana", prerequisiteId: "version", serviceName: "grafana", label: "grafana", key: "mcp:grafana", token: "mcp-grafana", value: "1.2.0", suggestion: "1.2.0" },
+  ], "TOKEN")
+  await flush()
+  const token = document.querySelector<HTMLInputElement>('input[type="password"]')!
+  token.value = "PRIVATE_TOKEN_VALUE"; token.dispatchEvent(new Event("input", { bubbles: true }))
+  const url = document.querySelector<HTMLInputElement>('input[type="text"]')!
+  url.value = "http://localhost:4000"; url.dispatchEvent(new Event("input", { bubbles: true }))
+  document.querySelector<HTMLButtonElement>(".a-dialog-footer button")!.click(); await flush()
+  expect(h.writes).toEqual([{ packageId: "main-package", secrets: { TOKEN: "PRIVATE_TOKEN_VALUE" }, options: { grafana_url: "http://localhost:4000" }, mcpVersions: { "mcp:grafana": "1.2.0" } }])
+})
+
+test("a sensitive setting that names where its token is issued gets a plain link to that host", async () => {
+  const opened: string[] = []
+  mount([{ kind: "option", componentId: "bundle:svc", prerequisiteId: "key", serviceName: "svc", key: "API_KEY", label: "API key", type: "string", sensitive: true, required: true, configured: false,
+    description: "Create one at https://console.example.com/settings/keys. Keep it private." }], "key")
+  Object.assign((window as unknown as { api: Record<string, unknown> }).api, { openLink: async (url: string) => { opened.push(url) } })
+  await flush()
+  const link = Array.from(document.querySelectorAll<HTMLButtonElement>("button.codepuppy-ext-link")).find(button => button.textContent === "去 console.example.com 获取")
+  expect(link).toBeDefined()
+  link!.click(); await flush()
+  expect(opened).toEqual(["https://console.example.com/settings/keys"])
 })

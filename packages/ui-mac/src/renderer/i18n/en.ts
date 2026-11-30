@@ -170,6 +170,7 @@ export const dict = {
   "codepuppy.ext.packageLoginBrowser": "After you log in, the assistant can use {{name}}.",
   "codepuppy.ext.packageTokenPurpose": "The assistant uses this to access your {{name}}. It is saved in dedicated secret storage on this computer.",
   "codepuppy.ext.packageGithubTokenLink": "Get one from GitHub",
+  "codepuppy.ext.packageTokenLinkHost": "Get one at {{host}}",
   "codepuppy.ext.packageToken": "{{name}} access token",
   "codepuppy.ext.packageSqliteAddress": "{{name}} database file address",
   "codepuppy.ext.packagePendingSqliteAddress": "File address required",

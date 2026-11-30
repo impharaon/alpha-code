@@ -42,6 +42,7 @@ const MCP_REGISTRY = "https://registry.modelcontextprotocol.io/v0.1/servers"
 // DESIGN-domestic-cloud-connectivity §4.7:市场清单经香港转发入口的那一次最多等这么久,之后改取原地址。
 const MARKETPLACE_RELAY_TIMEOUT_MS = 10_000
 const NPM_REGISTRY = "https://registry.npmjs.org"
+const PYPI_REGISTRY = "https://pypi.org/pypi"
 // Largest recorded marketplace download is 25.8MB; leave ample room for real bundles.
 const SOURCE_DOWNLOAD_MAX_BYTES = 128 * 1024 * 1024
 const SOURCE_UNPACK_MAX_BYTES = 512 * 1024 * 1024
@@ -863,13 +864,19 @@ function pax(bytes: Uint8Array): Record<string, string> {
 
 /** A hint from the same metadata authority as source discovery; unavailable metadata never pins a command. */
 export async function suggestPluginVersion(entry: Extract<import("../shared/host-extension-package-contract/plugin-package").Entry, { kind: "mcp" }>, request: (url: string, init?: RequestInit) => Promise<Response> = fetch) {
-  if (entry.transport !== "stdio" || !entry.floatingVersion || entry.command[0]?.[0] !== "npx") return
-  const name = entry.floatingVersion.token.replace(/(?<!^)@[^@/]*$/, "")
-  if (!/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i.test(name)) return
+  const launcher = entry.command[0]?.[0]
+  if (entry.transport !== "stdio" || !entry.floatingVersion || (launcher !== "npx" && launcher !== "uvx")) return
+  // npx names a package `name@version`, uvx `name==version`; each asks its own registry for the latest release.
+  const npm = launcher === "npx"
+  const name = npm ? entry.floatingVersion.token.replace(/(?<!^)@[^@/]*$/, "") : entry.floatingVersion.token.split("==")[0]!
+  if (!(npm ? /^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i : /^[a-z0-9][a-z0-9._-]*$/i).test(name)) return
   try {
-    const response = await request(NPM_REGISTRY + "/" + encodeURIComponent(name) + "/latest", { signal: AbortSignal.timeout(PLUGIN_SOURCE_DEADLINE_MS) })
+    const response = await request(npm ? NPM_REGISTRY + "/" + encodeURIComponent(name) + "/latest" : PYPI_REGISTRY + "/" + encodeURIComponent(name) + "/json", { signal: AbortSignal.timeout(PLUGIN_SOURCE_DEADLINE_MS) })
     if (!response.ok) return
     const metadata: unknown = await response.json()
-    return metadata && typeof metadata === "object" && "name" in metadata && metadata.name === name && "version" in metadata && typeof metadata.version === "string" ? metadata.version : undefined
+    const published = npm ? metadata : metadata && typeof metadata === "object" && "info" in metadata ? metadata.info : undefined
+    // PyPI treats `-`, `_` and `.` as one character in a project name.
+    const same = (left: string, right: string) => npm ? left === right : left.toLowerCase().replace(/[-_.]+/g, "-") === right.toLowerCase().replace(/[-_.]+/g, "-")
+    return published && typeof published === "object" && "name" in published && typeof published.name === "string" && same(published.name, name) && "version" in published && typeof published.version === "string" ? published.version : undefined
   } catch { return }
 }

@@ -169,6 +169,7 @@ export const dict = {
   "codepuppy.ext.packageLoginBrowser": "登录后，助手就能使用 {{name}}。",
   "codepuppy.ext.packageTokenPurpose": "助手用它访问你的 {{name}}，保存在这台电脑的专用密钥存储中。",
   "codepuppy.ext.packageGithubTokenLink": "去 GitHub 获取",
+  "codepuppy.ext.packageTokenLinkHost": "去 {{host}} 获取",
   "codepuppy.ext.packageToken": "{{name}} 访问令牌",
   "codepuppy.ext.packageSqliteAddress": "{{name}} 数据库文件地址",
   "codepuppy.ext.packagePendingSqliteAddress": "待填文件地址",

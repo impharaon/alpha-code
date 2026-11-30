@@ -857,6 +857,13 @@ test("plugin service settings save typed values and keep sensitive values out of
       expect(await savePackageSecretsV1({ packageId: installed.packageId, options: { CC_LANGFUSE_DEBUG: "false" } }, deps)).toMatchObject({ ok: false })
     }
     expect(readFileSync(join(h.root, "installs.json"), "utf8")).not.toContain("fixture-secret-do-not-publish")
+    if (name.includes("grafana")) {
+      // The settings dialog saves service settings and connector credentials in one action: the settings land, and an
+      // undeclared credential is then refused by name instead of the whole save being rejected before anything is written.
+      expect(await savePackageSecretsV1({ packageId: installed.packageId, options: { grafana_url: "http://localhost:4000" }, secrets: { NOT_DECLARED: "x" } }, deps)).toEqual({ ok: false, reason: "undeclared package credential" })
+      const combined = await readPackageAuthorizationV1(installed.packageId, deps)
+      expect(combined.ok && combined.items.find(item => item.kind === "option" && item.key === "grafana_url")).toMatchObject({ value: "http://localhost:4000" })
+    }
   }
 }))
 

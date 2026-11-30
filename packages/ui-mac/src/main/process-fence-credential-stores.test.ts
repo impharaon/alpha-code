@@ -86,19 +86,31 @@ describe("credentialReferenceGuard.isStoreTarget", () => {
   })
 })
 
-// Integration: the retained legacy six stores and migration state are deny-only, never credential inputs.
-test("legacy six sensitive stores and migration journals are protected without importing their credentials", () => {
-  const legacy=path.join(base,"legacy")
+// Integration: current and historical stores retained in L are deny-only credential locations.
+test("current and historical legacy sensitive stores are protected without importing their credentials", () => {
+  const legacy = path.join(base, "legacy")
   fs.mkdirSync(legacy)
-  const stores=credentialStores({userDataPath:userData,legacyUserDataPath:legacy})
-  const rules=planCredentialStores(stores,{realpath})
-  for(const name of ["codepuppy-secrets","codepuppy-mcp-secrets","codepuppy.env","codepuppy-auth.json","codepuppy-pkce.json","codepuppy-byok-keys.json"]) {
-    const entry=stores.find(store=>store.path===path.join(legacy,name))
-    expect(entry?.table).toBe(false)
-    expect(rules).toContainEqual({kind:entry!.kind==="dir"?"subpath":"literal",path:path.join(legacy,name)})
+  const stores = credentialStores({ userDataPath: userData, legacyUserDataPath: legacy })
+  const rules = planCredentialStores(stores, { realpath })
+  const files = [
+    ...["codepuppy-secrets", "codepuppy-mcp-secrets", "alpha-secrets", "alpha-mcp-secrets"].map(name => {
+      fs.mkdirSync(path.join(legacy, name))
+      return { name, kind: "subpath" as const, file: path.join(legacy, name, "TOKEN") }
+    }),
+    ...["codepuppy.env", "codepuppy-auth.json", "codepuppy-pkce.json", "codepuppy-byok-keys.json", "alpha.env", "alpha-auth.json", "alpha-pkce.json", "alpha-byok-keys.json"].map(name => ({ name, kind: "literal" as const, file: path.join(legacy, name) })),
+  ]
+  for (const { name, kind, file } of files) {
+    fs.writeFileSync(file, "FAKE-legacy-not-imported")
+    const entry = stores.find(store => store.path === path.join(legacy, name))
+    expect(entry?.table, name).toBe(false)
+    expect(rules).toContainEqual({ kind, path: path.join(legacy, name) })
   }
-  expect(rules).toContainEqual({kind:"subpath",path:path.join(userData,"state/migrations")})
-  fs.mkdirSync(path.join(legacy,"codepuppy-secrets"))
-  fs.writeFileSync(path.join(legacy,"codepuppy-secrets","CODEPUPPY_API_KEY"),"FAKE-legacy-not-imported")
-  expect(readCredentialTable(stores)).not.toHaveProperty(path.join(legacy,"codepuppy-secrets","CODEPUPPY_API_KEY"))
+  const table = readCredentialTable(stores)
+  const guard = credentialReferenceGuard(rules, new Set(), { realpath, stat, readRegular: readRegularFileNoFollow })
+  for (const { file } of files) {
+    expect(guard.isStoreTarget(file), file).toBe(true)
+    expect(table).not.toHaveProperty(file)
+  }
+  expect(Object.keys(table).some(file => file.startsWith(legacy + path.sep))).toBe(false)
+  expect(rules).toContainEqual({ kind: "subpath", path: path.join(userData, "state/migrations") })
 })

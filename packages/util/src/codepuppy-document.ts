@@ -86,6 +86,13 @@ export type DocumentCheckReport = { checkId: string; renderId: string; revision:
 export type DeferredDocumentCheck = { id: string; location: Location.Ref; sessionID: import("../../schema/src/session.js").Session.ID; notificationID: import("../../schema/src/session-message.js").SessionMessage.ID; request: RenderRequest; sourceSha256: string; artifact: DocumentArtifactRecord; revision: 0 | 1; state: "waiting-runtime" | "admitting" | "admitted" | "complete"; report?: DocumentCheckReport }
 export type DocumentCaller = { location: Location.Ref; sessionID: import("../../schema/src/session.js").Session.ID }
 export type DocumentCheckAdmission = { status: "admitted"; checkId: string; notificationID: import("../../schema/src/session-message.js").SessionMessage.ID } | { status: "session-missing" | "conflict"; checkId: string }
+/** #1564: the app-bundled Office interpreter as bundled commands and declarations name it (`{codepuppyResources}`-relative). */
+export const CODEPUPPY_OFFICE_PYTHON_SLOT = "{codepuppyResources}/office-runtime/bin/python3"
+/** Where the app-bundled interpreter sits inside `office-runtime/` (build-office-runtime.ts's layout): the Windows
+ *  runtime has `python.exe` at its root, the POSIX one `bin/python3`. The python slot resolves to this. */
+export function officeRuntimePython(platform: string): string {
+  return platform === "win32" ? "python.exe" : "bin/python3"
+}
 export const DOCUMENT_PYTHON_HOST = "CODEPUPPY_DOCUMENT_HOST"
 export type DocumentPythonEnvironment = { CODEPUPPY_DOCUMENT_HOST: string }
 export type DocumentPythonProjection = { schemaVersion: 1; sequence: number; sidecarGeneration: number; registrationId: string; location: Location.Ref } & (

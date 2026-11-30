@@ -391,3 +391,12 @@ jobs:
           judge="src/policy/authority-registry.test.ts"
           if ! bash scripts/bun-test-floor.sh 1 packages/ext "$judge"; then
             echo "::error title=authority not held::合并后的树上有 Code Puppy 权威没被握住(或判官本身一条都没跑)—— 逐条原因见上面的测试输出。本次不推送。Aborting sync."
+            exit 1
+          fi
+
+      # `#1662`(INT-upstream-upgrade-readiness I-02):判官只核对证明测试在位;这一步把登记册里每个已握住的
+      # 权威的证明测试**真的跑一遍**(清单取自登记册 JSON,逐文件经 bun-test-floor.sh 至少跑 1 条)。
+      # 任何一个红、缺失或一条都没跑 ⇒ 点名受影响的权威 id ⇒ 本 job 红、不推送。
+      # 2026-11-12 本机实测(bun 1.4.4,21 个文件)约 72 秒。行为闸:packages/ui-mac/src/main/sync-upstream-takeover-isolation.test.ts。
+      - name: Authority proofs pass (#1662 — an authority that loses its passing proof stops the sync)
+        run: bash scripts/assert-authority-proofs.sh

@@ -74,3 +74,17 @@ test("the locator runs fenced with an environment built from nothing", async () 
     other.stop(true)
   }
 })
+
+// INT-mcp-and-plugin-platform I-04: the locator only ever runs inside the macOS process fence (DESIGN-local-plugin-install §4.16, no
+// unfenced fallback). Elsewhere there is no fence to wait for, so the failure says so instead of "not ready".
+test("off macOS a source command fails by name: this platform has no process fence for it", async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+  try {
+    for (const value of ["win32", "linux"] as const) {
+      Object.defineProperty(process, "platform", { ...platform, value })
+      await expect(locateCommandSource(command("xcrun --show-sdk-path"))).rejects.toThrow('Command "xcrun --show-sdk-path" could not run: source commands need the macOS process fence, which this platform does not have')
+    }
+  } finally {
+    Object.defineProperty(process, "platform", platform)
+  }
+})

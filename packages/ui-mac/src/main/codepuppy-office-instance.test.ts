@@ -246,6 +246,22 @@ describe("reanchorOfficeCommand", () => {
   })
 })
 
+describe("Office commands on Windows", () => {
+  test("migration and re-anchoring point at office-runtime/python.exe", () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+    const resources = CURRENT_SERVER.slice(0, -"/office-mcp/server.py".length)
+    const windowsCommand = (server: string) => officeCommand("word", server).map((argument) => argument.replace(join("office-runtime", "bin", "python3"), join("office-runtime", "python.exe")))
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+    try {
+      expect(migrateLegacyOfficeCommand("word", legacyCommand("word", STALE_SERVER), CURRENT_SERVER)![0]).toBe(join(resources, "office-runtime", "python.exe"))
+      expect(reanchorOfficeCommand("word", windowsCommand(STALE_SERVER), CURRENT_SERVER)).toEqual(windowsCommand(CURRENT_SERVER))
+      expect(reanchorOfficeCommand("word", windowsCommand(CURRENT_SERVER), CURRENT_SERVER)).toBeNull()
+    } finally {
+      Object.defineProperty(process, "platform", platform)
+    }
+  })
+})
+
 describe("reconcileCodePuppyOfficeInstalls — adopt from a sibling channel root", () => {
   test("empty dev root adopts the four committed prod records and inventory shows them enabled", () => {
     const { prod, dev } = base()

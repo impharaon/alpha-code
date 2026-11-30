@@ -7,7 +7,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { WORKSPACE_MARKER, codepuppyOfficeInstallCommand } from "../shared/office-advisories"
 import { aggregateFilesDigest } from "./ext-manifest-v2"
-import { BUNDLED_OFFICE_SERVER_PATH, applyMcpWritePolicy, bundledOfficeServerDigest, persistMcpWithPolicy } from "./ext-mcp-policy"
+import { BUNDLED_OFFICE_SERVER_PATH, applyMcpWritePolicy, bundledOfficeServerDigest, officeRuntimeReadiness, persistMcpWithPolicy } from "./ext-mcp-policy"
 
 let tmp: string
 let prevWorkspace: string | undefined
@@ -107,6 +107,35 @@ describe("persistMcpWithPolicy — REQ-133 Alpha Office workspace sandbox", () =
         path.join(resources, "office-runtime", "bin", "python3"), "-I", "-B", path.join(resources, "office-mcp", "server.py"), format, WORKSPACE_MARKER,
       ])
     }
+  })
+})
+
+// INT-mcp-and-plugin-platform I-04:Windows 的随包解释器是 office-runtime/python.exe(build-office-runtime.ts 的布局),
+// 没有 bin/python3。写进命令的、就绪判断查的,都是这台机器上真有的那一个。
+describe("Office runtime interpreter per platform", () => {
+  test("on Windows the written command runs office-runtime/python.exe and passes the safety check", () => {
+    const resources = fs.realpathSync(path.resolve(import.meta.dir, "../../resources"))
+    const server = { type: "local", command: codepuppyOfficeInstallCommand("word") } as Record<string, unknown>
+    expect(applyMcpWritePolicy("codepuppy-word", server, "win32").ok).toBe(true)
+    expect((server.command as string[])[0]).toBe(path.join(resources, "office-runtime", "python.exe"))
+    const mac = { type: "local", command: codepuppyOfficeInstallCommand("word") } as Record<string, unknown>
+    expect(applyMcpWritePolicy("codepuppy-word", mac, "darwin").ok).toBe(true)
+    expect((mac.command as string[])[0]).toBe(path.join(resources, "office-runtime", "bin", "python3"))
+  })
+
+  test("readiness looks for the platform's interpreter", () => {
+    const windows = path.join(tmp, "windows-resources")
+    const mac = path.join(tmp, "mac-resources")
+    for (const [root, python] of [[windows, ["python.exe"]], [mac, ["bin", "python3"]]] as const) {
+      fs.mkdirSync(path.join(root, "office-mcp"), { recursive: true })
+      fs.writeFileSync(path.join(root, "office-mcp", "server.py"), "")
+      fs.mkdirSync(path.join(root, "office-runtime", ...python.slice(0, -1)), { recursive: true })
+      fs.writeFileSync(path.join(root, "office-runtime", ...python), "", { mode: 0o755 })
+    }
+    expect(officeRuntimeReadiness(windows, "win32")).toEqual({ ok: true })
+    expect(officeRuntimeReadiness(mac, "win32")).toEqual({ ok: false, reason: "office-runtime-missing" })
+    expect(officeRuntimeReadiness(mac, "darwin")).toEqual({ ok: true })
+    expect(officeRuntimeReadiness(windows, "darwin")).toEqual({ ok: false, reason: "office-runtime-missing" })
   })
 })
 

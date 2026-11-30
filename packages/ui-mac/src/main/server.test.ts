@@ -816,6 +816,32 @@ describe("spawnLocalServer", () => {
     })
   }
 
+  // INT-mcp-and-plugin-platform I-04: the policy proxy also hosts the per-plugin MCP proxy (configurePluginMcpProxy). Windows and Linux
+  // have no fence, so the engine is not routed through it, but it must still start or every loopback plugin MCP fails "unavailable".
+  test("on Windows and Linux the fork still starts the policy proxy that hosts plugin MCP proxies, without routing the engine through it", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+    try {
+      for (const value of ["win32", "linux"] as const) {
+        Object.defineProperty(process, "platform", { ...platform, value })
+        let started = 0
+        creditDanglingSweepForSpawn()
+        const result = await spawnLocalServer("127.0.0.1", 4096, "password", {
+          userDataPath,
+          healthCheck: async () => true,
+          planFence: () => undefined,
+          fork: fakeFork,
+          egressProxy: async () => (started++, { port: 4433 }),
+        })
+        await result.health.wait
+        await result.listener.stop()
+        expect(started).toBe(1)
+        expect(Object.values(forkCalls.at(-1)!.options.env as Record<string, string>).filter((value) => value.includes(":4433"))).toEqual([])
+      }
+    } finally {
+      Object.defineProperty(process, "platform", platform)
+    }
+  })
+
   test("plugin MCP proxy publication waits for its sidecar acknowledgement and revokes on exit", async () => {
     const { startEgressPolicyProxy } = await import("./network-egress-proxy")
     const { configurePluginMcpProxy, bindPluginMcpProxy, pluginMcpProxySnapshot } = await import("./plugin-mcp-proxy")

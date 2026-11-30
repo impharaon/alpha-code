@@ -1,4 +1,4 @@
-import { DOCUMENT_PYTHON_HOST, matchesDocumentPythonEnvironment, type DocumentPythonEnvironment } from "../../../util/src/codepuppy-document"
+import { CODEPUPPY_OFFICE_PYTHON_SLOT, DOCUMENT_PYTHON_HOST, matchesDocumentPythonEnvironment, officeRuntimePython, type DocumentPythonEnvironment } from "../../../util/src/codepuppy-document"
 // office-advisories — REQ-105 archived Office guidance + REQ-133 Code Puppy first-party registry +
 // REQ-135 retired community Office denial.
 //
@@ -107,8 +107,9 @@ export const CODEPUPPY_OFFICE_CONNECTORS = [
   extension: string
 }>
 
-/** #1564: the app-bundled interpreter and the shared server, as `{codepuppyResources}`-relative slots. */
-export const CODEPUPPY_OFFICE_PYTHON_SLOT = "{codepuppyResources}/office-runtime/bin/python3"
+/** #1564: the app-bundled interpreter and the shared server, as `{codepuppyResources}`-relative slots. The interpreter
+ *  facts live with the engine's document contract, which also reads them (codepuppy-first-party-mcp). */
+export { CODEPUPPY_OFFICE_PYTHON_SLOT, officeRuntimePython }
 export const CODEPUPPY_OFFICE_SERVER_SLOT = "{codepuppyResources}/office-mcp/server.py"
 
 /** The only command the four first-party Office entries run (#1564 AC1): the app-bundled Python in
@@ -180,6 +181,7 @@ export function checkCodePuppyOfficeMcpSafety(
   workspace?: string,
   codepuppyResources?: string,
   pythonEnvironment?: DocumentPythonEnvironment,
+  platform: string = process.platform,
 ): OfficeSafetyVerdict {
   const command = Array.isArray(server.command) ? (server.command as unknown[]).filter((argument): argument is string => typeof argument === "string") : []
   const connector = codepuppyOfficeConnector(name, command)
@@ -194,7 +196,7 @@ export function checkCodePuppyOfficeMcpSafety(
     return { ok: false, reason: `${connector.name} path contains traversal segments (REQ-133)` }
   }
   const expected = codepuppyOfficeInstallCommand(connector.format).map((argument) =>
-    argument
+    (argument === CODEPUPPY_OFFICE_PYTHON_SLOT ? `{codepuppyResources}/office-runtime/${officeRuntimePython(platform)}` : argument)
       .split("{codepuppyResources}")
       .join(normalizeSlashes(codepuppyResources).replace(/\/+$/, ""))
       .split(WORKSPACE_MARKER)

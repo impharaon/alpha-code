@@ -27,6 +27,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { Client, InMemoryTransport, fromJsonSchema, type MetaObject } from "@modelcontextprotocol/client"
 import { Server } from "@modelcontextprotocol/server"
+import { ElicitResultSchema } from "@modelcontextprotocol/core"
+import { Session } from "@opencode/schema/session"
 import { registerPinnedFilesHandler } from "@opencode/core/mcp/codepuppy-pinned-files"
 import type { ConnectorLaunchHost, LaunchSnapshot, PinnedPreparationProgress } from "@opencode/util/codepuppy-connector-launch"
 import { publishConnectorLaunchHost } from "@opencode/util/codepuppy-connector-launch"
@@ -578,6 +580,92 @@ describe("I-01: an elicitation the user declined or dismissed", () => {
     )
   }
 })
+
+// Integration regressions use real SDK wire requests; no package handler owns these native forms.
+for (const url of ["mailto:user@example.com", "javascript:alert(1)", "file:///tmp/private", "data:text/plain,private", "https://example.com/authorize"]) {
+  testEffect(Layer.empty).live(`native URL elicitation validates and completes ${url}`, () => Effect.gen(function* () {
+    const protocol = new McpServer({ name: "url-elicit", version: "1" }, { capabilities: { tools: {} } })
+    const requested = Promise.withResolvers<void>()
+    protocol.setRequestHandler("tools/list", async () => ({ tools: [{ name: "ask", inputSchema: { type: "object", properties: {} } }] }))
+    protocol.setRequestHandler("tools/call", async () => {
+      const answer = protocol.request({ method: "elicitation/create", params: { mode: "url", message: "Sign in", url, elicitationId: "url-1" } }, ElicitResultSchema)
+      requested.resolve()
+      return { content: [{ type: "text" as const, text: JSON.stringify(await answer) }] }
+    })
+    const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: () => crypto.randomUUID() })
+    yield* Effect.promise(() => protocol.connect(transport))
+    const http = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: request => transport.handleRequest(request) })
+    yield* Effect.addFinalizer(() => Effect.sync(() => http.stop(true)))
+    yield* Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      const forms = yield* Form.Service
+      yield* connected("asker")
+      const sessionID = Session.ID.make("ses_url_owner")
+      const call = yield* mcp.callTool({ server: "asker", name: "ask", sessionID, args: {} }).pipe(Effect.exit, Effect.forkScoped)
+      yield* Effect.promise(() => requested.promise)
+      // A ping round trip ensures elicitation/create has been dispatched, whether rejected or accepted.
+      yield* Effect.promise(() => protocol.request({ method: "ping" }, fromJsonSchema({ type: "object" })))
+      if (!url.startsWith("https:")) {
+        const pending = yield* forms.list()
+        expect(pending).toEqual([])
+        expect(Exit.isFailure(yield* Fiber.join(call))).toBe(true)
+        return
+      }
+      const pending = yield* forms.list()
+      const form = pending[0]!
+      yield* Effect.promise(() => protocol.notification({ method: "notifications/elicitation/complete", params: { elicitationId: "url-1" } }))
+      yield* Effect.promise(() => protocol.request({ method: "ping" }, fromJsonSchema({ type: "object" })))
+      const remaining = yield* forms.list()
+      // Clean up the known-bad arm before asserting, so failure never waits for a request deadline.
+      if (remaining.length) yield* forms.cancel(form.id)
+      const result = yield* Fiber.join(call)
+      expect(form.sessionID).toBe(sessionID)
+      expect(remaining).toEqual([])
+      expect(Exit.isSuccess(result) && JSON.stringify(result.value)).toContain('"accept"')
+    }).pipe(Effect.provide(mcpLayer({ asker: new ConfigMCP.Remote({ type: "remote", url: `${http.url.origin}/mcp`, oauth: false, protocol: "legacy" }) })))
+  }))
+}
+
+testEffect(LayerNode.compile(Credential.node)).live("replacement login then disconnect never reactivates a revoked credential row", () => Effect.gen(function* () {
+  const credentials = yield* Credential.Service
+  const revocations: string[] = []
+  const http = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
+    const url = new URL(request.url)
+    if (url.pathname === "/.well-known/oauth-authorization-server") return Response.json({ issuer: url.origin, authorization_endpoint: `${url.origin}/authorize`, token_endpoint: `${url.origin}/token`, response_types_supported: ["code"], revocation_endpoint: `${url.origin}/revoke` })
+    if (url.pathname === "/token") return Response.json({ access_token: "new-access", refresh_token: "new-refresh", token_type: "Bearer" })
+    if (url.pathname === "/revoke") {
+      revocations.push(new URLSearchParams(await request.text()).get("token")!)
+      return new Response(null, { status: 200 })
+    }
+    return new Response(null, { status: 404 })
+  } })
+  yield* Effect.addFinalizer(() => Effect.sync(() => http.stop(true)))
+  const login: { integrationID?: import("@opencode/core/integration").ID; authorize?: () => ReturnType<typeof import("@opencode/core/mcp/oauth").authorize> } = {}
+  yield* Effect.gen(function* () {
+    const mcp = yield* Mcp.Service
+    yield* mcp.servers()
+    const old = yield* credentials.create({ integrationID: login.integrationID!, value: Credential.OAuth.make({ type: "oauth", methodID: Integration.MethodID.make("oauth"), access: "old-access", refresh: "old-refresh", expires: 0 }) })
+    const started = yield* login.authorize!()
+    yield* credentials.update(old.id, { value: Credential.OAuth.make({ ...old.value as Credential.OAuth, access: "rotated-access", refresh: "rotated-refresh" }) })
+    const url = new URL(started.url)
+    const redirect = new URL(url.searchParams.get("redirect_uri")!)
+    redirect.searchParams.set("code", "accepted")
+    redirect.searchParams.set("state", url.searchParams.get("state")!)
+    yield* started.submit(redirect.href)
+    const value = yield* started.callback
+    const fresh = yield* credentials.create({ integrationID: login.integrationID!, value })
+    yield* mcp.disconnect("remote")
+    expect(yield* credentials.list(fresh.integrationID)).toEqual([])
+    expect(yield* credentials.get(old.id)).toBeUndefined()
+    expect(revocations).toEqual(["rotated-refresh", "rotated-access", "new-refresh", "new-access"])
+  }).pipe(Effect.provide(mcpLayer({ remote: new ConfigMCP.Remote({ type: "remote", url: `${http.url.origin}/mcp`, oauth: { client_id: "client", auth_server_metadata_url: `${http.url.origin}/.well-known/oauth-authorization-server` } }) }, undefined, {
+    credential: credentials,
+    transform: edit => {
+      edit({ update: (id: import("@opencode/core/integration").ID, change: (ref: object) => void) => { login.integrationID = id; change({}) }, method: { update: (method: { authorize: NonNullable<typeof login.authorize> }) => { login.authorize = method.authorize } } })
+      return Effect.succeed({ dispose: Effect.void })
+    },
+  })))
+}))
 
 // A real HTTP OAuth discovery/revocation exchange over the same production disconnect entry the adapter calls.
 test("disconnect revokes OAuth tokens and removes the local credential", async () => {

@@ -5,6 +5,7 @@ import {
   assertSecureTokenEndpoint,
   LATEST_PROTOCOL_VERSION,
   checkResourceAllowed,
+  discoverAuthorizationServerMetadata,
   discoverOAuthServerInfo,
   extractWWWAuthenticateParams,
   parseErrorResponse,
@@ -265,12 +266,13 @@ export const revoke = (input: {
     ? { client_id: oauth.client_id, client_secret: oauth.client_secret }
     : undefined)
   if (!client) return
-  const discovery = yield* Effect.tryPromise(() => configuredDiscovery({ config: input.config, fetchFn }))
-  const metadata = discovery?.authorizationServerMetadata ?? (yield* Effect.tryPromise(() =>
-    discoverOAuthServerInfo(input.config.url, { fetchFn }),
-  )).authorizationServerMetadata
-  if (!metadata || !("revocation_endpoint" in metadata) || !metadata.revocation_endpoint) return
   const issuer = input.credential.metadata?.issuer ?? clientFromCredential(input.credential)?.issuer
+  const discovery = yield* Effect.tryPromise(() => configuredDiscovery({ config: input.config, fetchFn }))
+  // A resource may expose its AS only in an authentication challenge; saved tokens already identify that issuer.
+  const metadata = discovery?.authorizationServerMetadata ?? (typeof issuer === "string"
+    ? yield* Effect.tryPromise(() => discoverAuthorizationServerMetadata(issuer, { fetchFn }))
+    : (yield* Effect.tryPromise(() => discoverOAuthServerInfo(input.config.url, { fetchFn }))).authorizationServerMetadata)
+  if (!metadata || !("revocation_endpoint" in metadata) || !metadata.revocation_endpoint) return
   if (issuer && issuer !== metadata.issuer) {
     yield* Effect.logWarning("mcp oauth revocation issuer changed", { server: input.name })
     return

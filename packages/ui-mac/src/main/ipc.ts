@@ -39,7 +39,7 @@ import { getPinchZoomEnabled, setPinchZoomEnabled, setTitlebar, updateTitlebar }
 import type { UpdaterController } from "./updater-controller"
 import { createUpdaterSubscriptions } from "./updater-subscriptions"
 import { isManagedRunArtifactPath } from "./artifact-external-open"
-import { assertGenericStoreAccess } from "./store-keys"
+import { assertGenericStoreAccess, assertGenericStoreName } from "./store-keys"
 import { devSwitch } from "./env-injection-guard"
 import { registerStartupTimelineIpc } from "./startup-timeline"
 import type { FenceWorkspaceTracker } from "./process-fence-workspaces"
@@ -228,10 +228,12 @@ export function registerIpcHandlers(deps: Deps) {
     deps.fenceWorkspaces.noteRendererStoreClear(name)
   })
   ipcMain.handle("store-keys", (_event: IpcMainInvokeEvent, name: string) => {
+    assertGenericStoreName(name)
     const store = getStore(name)
     return Object.keys(store.store)
   })
   ipcMain.handle("store-length", (_event: IpcMainInvokeEvent, name: string) => {
+    assertGenericStoreName(name)
     const store = getStore(name)
     return Object.keys(store.store).length
   })

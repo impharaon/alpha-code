@@ -34,6 +34,13 @@ mockElectron(() => ({
 }))
 mock.module("./windows", () => ({ createMainWindow: () => {}, getPinchZoomEnabled: () => false, setPinchZoomEnabled: () => {}, setTitlebar: () => {}, updateTitlebar: () => {} }))
 mock.module("./logging", () => ({ getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {} }), write: () => {} }))
+const openedStores: string[] = []
+mock.module("./store", () => ({
+  getStore: (name: string) => {
+    openedStores.push(name)
+    return { store: { k: "v" }, get: () => "v", set: () => {}, delete: () => {}, clear: () => {} }
+  },
+}))
 
 const { registerIpcHandlers } = await import("./ipc")
 const opened: string[] = []
@@ -71,5 +78,33 @@ describe("open-directory-picker — CODEPUPPY_OPEN_DIR (#1850)", () => {
     expect(await invoke("open-directory-picker", { defaultPath: "/tmp" })).toBe("/tmp/x")
     expect(dialogCalls).toHaveLength(0)
     expect(opened).toEqual(["/tmp/x"])
+  })
+})
+
+// #1857:六个通用 store 通道都只开 renderer 自己的 store;main 的文件在 getStore 之前就被拒。
+describe("generic store IPC — store names (#1857)", () => {
+  afterEach(() => {
+    openedStores.length = 0
+  })
+  const calls: Array<[string, (name: string) => unknown[]]> = [
+    ["store-get", (name) => [name, "k"]],
+    ["store-set", (name) => [name, "k", "v"]],
+    ["store-delete", (name) => [name, "k"]],
+    ["store-clear", (name) => [name]],
+    ["store-keys", (name) => [name]],
+    ["store-length", (name) => [name]],
+  ]
+
+  test("main-owned files are refused on every channel before a store is opened", async () => {
+    for (const [channel, args] of calls)
+      for (const name of ["codepuppy-endpoints.json", "catalog-channel-state.json", "codepuppy-auth.json", "opencode.updater"])
+        await expect(Promise.resolve().then(() => invoke(channel, ...args(name)))).rejects.toThrow(/generic renderer store name/)
+    expect(openedStores).toEqual([])
+  })
+
+  test("the renderer's own static and dynamic stores still open on every channel", async () => {
+    for (const [channel, args] of calls)
+      for (const name of ["opencode.global.dat", "opencode.workspace.abc.0123abcd.dat", "opencode.draft.d-1.42.dat"]) await invoke(channel, ...args(name))
+    expect(openedStores).toHaveLength(calls.length * 3)
   })
 })

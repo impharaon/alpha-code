@@ -17,7 +17,8 @@ import { removeOfficialConnector, releaseOfficialConnectorResources } from "./of
 import { listAdvisoryBlockedFacts, makeAdvisoryGate } from "./ext-advisory-gate"
 import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from "electron"
 import * as fs from "node:fs"
-import { homedir } from "node:os"
+import { homedir, tmpdir } from "node:os"
+import { sanitizeTransportError } from "./codepuppy-artifact-download"
 import * as path from "node:path"
 import { extensionsGranted, hasExtensionsDecision, listProjectExecutables } from "./codepuppy-ext-trust"
 import { readProjectPrefs, writeProjectPrefs } from "./codepuppy-workdir"
@@ -1140,13 +1141,22 @@ export function registerExtIpcHandlers(
   const packageUpdates = createPackageUpdateChecker({
     installed: () => {
       const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
-      return state.ok ? state.packageGraphs.map(graph => ({ graph, version: packageVersionFromRecordsV1(graph, state.records) })) : []
+      return state.ok ? state.packageGraphs.map(graph => ({
+        graph: !graph.source && state.records.find(record => record.kind === graph.root.kind && record.name === graph.root.name)?.origin === "catalog" ? { ...graph, source: { kind: "catalog" as const } } : graph,
+        version: packageVersionFromRecordsV1(graph, state.records),
+      })) : []
     },
     sources: pluginSources,
-    catalogVersion: async id => (await catalogPackageFacts(id))?.envelope.prelude.version,
+    catalogVersion: async id => {
+      const facts = await catalogPackageFacts(id)
+      if (facts) return facts.envelope.prelude.version
+      const catalog = await resolveEffectiveCatalog()
+      const entry = catalog.entries.find(entry => entry.id === id)
+      return entry ? entry.version || catalog.version : undefined
+    },
   })
   ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.preflightPackageSource, async (_event: IpcMainInvokeEvent, candidateId: unknown): Promise<string[]> => {
-    if (typeof candidateId !== "string") return []
+    if (typeof candidateId !== "string" || pluginSources.isCommandCandidate(candidateId)) return []
     try {
       const converted = await pluginSources.convertCandidate(candidateId)
       return converted.ok ? await missingPackagePrograms(converted.package.entries, hostProgramEnvironment()) : []
@@ -1168,8 +1178,12 @@ export function registerExtIpcHandlers(
     } catch { return undefined }
   }
   /** The reason a source could not be read, as the source reported it (one short line), or the fallback when it gave none. */
-  const sourceFailureDetail = (error: unknown, fallback: string) => {
-    const line = error instanceof Error ? error.message.split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 200) : ""
+  const sourceFailureDetail = (error: unknown, fallback: string, paths: readonly string[] = []) => {
+    const detail = error instanceof Error ? error.message
+      .replace(/Cloning into '[^']*'\.{0,3}\s*/gi, "")
+      .replace(/:\/\/[^\s/@]+@/g, "://[redacted]@")
+      .replace(/[^\s"'<>]*codepuppy-import-git-[^\s"'<>]*/g, "[redacted]") : ""
+    const line = sanitizeTransportError(detail, [...paths, tmpdir()]).split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 200)
     return line || fallback
   }
   // Preparation never holds the recovery mutex, writes package state or exposes the picked path.
@@ -1183,7 +1197,7 @@ export function registerExtIpcHandlers(
       try {
         return { ok: true, prepared: await pluginSources.prepareCapture(await pluginSources.captureFolder(picked.srcDir)) }
       } catch (error) {
-        return { ok: false, detail: sourceFailureDetail(error, "The selected folder could not be read as a plugin package") }
+        return { ok: false, detail: sourceFailureDetail(error, "The selected folder could not be read as a plugin package", [picked.srcDir]) }
       }
     }
     if (raw.kind !== "git" || typeof raw.url !== "string" || !Object.keys(raw).every(key => key === "kind" || key === "url"))

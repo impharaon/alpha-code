@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, mock, spyOn, test } from "bun:test"
 import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -73,12 +73,12 @@ test("a local folder is behind when its content changed on disk since it was ins
   } finally { rmSync(directory, { recursive: true, force: true }) }
 })
 
-test("a catalog package compares its installed version with the catalog's current one", async () => {
+test.each(["package:github", "mcp:playwright"])("catalog package %s compares its installed version with the catalog's current one", async packageId => {
   const source: PackageSourceV1 = { kind: "catalog" }
-  const run = (installed: string, latest: string | undefined) => checker([graphOf("pkg", source)], fixtureFetch, { pkg: installed }, async () => latest).check()
-  expect(await run("1.0.0", "1.1.0")).toEqual([{ packageId: "pkg", status: "available", installed: "1.0.0", latest: "1.1.0", upgrade: { kind: "catalog", catalogId: "pkg" } }])
-  expect(await run("1.1.0", "1.1.0")).toEqual([{ packageId: "pkg", status: "current", installed: "1.1.0" }])
-  expect(await run("1.1.0", undefined)).toEqual([{ packageId: "pkg", status: "unknown", reason: "unreachable" }])
+  const run = (installed: string, latest: string | undefined) => checker([graphOf(packageId, source)], fixtureFetch, { [packageId]: installed }, async () => latest).check()
+  expect(await run("1.0.0", "1.1.0")).toEqual([{ packageId, status: "available", installed: "1.0.0", latest: "1.1.0", upgrade: { kind: "catalog", catalogId: packageId } }])
+  expect(await run("1.1.0", "1.1.0")).toEqual([{ packageId, status: "current", installed: "1.1.0" }])
+  expect(await run("1.1.0", undefined)).toEqual([{ packageId, status: "unknown", reason: "unreachable" }])
 })
 
 test("an unreachable source or a package without a source is unknown, never reported as current", async () => {
@@ -89,4 +89,54 @@ test("an unreachable source or a package without a source is unknown, never repo
     { packageId: "b", status: "unknown", reason: "no-source" },
     { packageId: "c", status: "unknown", reason: "no-source" },
   ])
+})
+
+test("a recorded local-folder without a path has no update source", async () => {
+  expect(await checker([graphOf("local:old", { kind: "local-folder" })], fixtureFetch).check()).toEqual([
+    { packageId: "local:old", status: "unknown", reason: "no-source" },
+  ])
+})
+
+test("checking a command marketplace entry compares its archive commit without running its locator", async () => {
+  // xcode is the source: command entry in the recorded official marketplace (fixture provenance.json).
+  const locateCommand = mock(async () => { throw Error("locator must never run") })
+  const sources = createPluginSources({ catalog: async () => [], fetch: fetchLatest({
+    "https://codeload.github.com/anthropics/claude-plugins-official/tar.gz/HEAD": "https://codeload.github.com/anthropics/claude-plugins-official/tar.gz/refs/heads/main",
+  }), locateCommand })
+  const conversion = spyOn(sources, "convertCandidate")
+  const updates = createPackageUpdateChecker({ sources, catalogVersion: async () => undefined, installed: () => [{ graph: graphOf("claude:xcode", {
+    kind: "marketplace", ecosystem: "claude", repository: "https://github.com/anthropics/claude-plugins-official", commit: fixtureCommit, path: "", entryName: "xcode",
+  }), version: null }] })
+  expect(await updates.check()).toEqual([{ packageId: "claude:xcode", status: "current", installed: fixtureCommit.slice(0, 12) }])
+  expect(conversion).not.toHaveBeenCalled()
+  expect(locateCommand).not.toHaveBeenCalled()
+})
+
+test("checking a local marketplace command entry has no source and never runs its locator", async () => {
+  const h = checker([graphOf("local:xcode", { kind: "local-folder", path: fixtureRoot })], fixtureFetch)
+  const convert = spyOn(h.sources, "convertCandidate")
+  expect(await h.check()).toEqual([{ packageId: "local:xcode", status: "unknown", reason: "no-source" }])
+  expect(convert).not.toHaveBeenCalled()
+})
+
+test("repeated Git and marketplace update checks refetch mutable refs and retain pinned archives", async () => {
+  const { trees } = await Bun.file(join(fixtureRoot, "opencode/provenance.json")).json() as { trees: { repository: string; commit: string }[] }
+  const tree = trees.find(item => item.repository.endsWith("/superpowers"))!
+  const fetched: string[] = []
+  const head = fetchLatest({
+    "https://codeload.github.com/obra/superpowers/tar.gz/HEAD": `https://codeload.github.com/obra/superpowers/tar.gz/${tree.commit}`,
+    "https://codeload.github.com/obra/superpowers/tar.gz/refs/heads/main": `https://codeload.github.com/obra/superpowers/tar.gz/${tree.commit}`,
+    "https://codeload.github.com/anthropics/claude-plugins-official/tar.gz/HEAD": "https://codeload.github.com/anthropics/claude-plugins-official/tar.gz/refs/heads/main",
+  })
+  const h = checker([
+    graphOf("local:head", { kind: "git", repository: tree.repository, commit: tree.commit, path: "" }),
+    graphOf("local:branch", { kind: "git", repository: tree.repository, ref: "refs/heads/main", commit: tree.commit, path: "" }),
+    graphOf("local:pinned", { kind: "git", repository: tree.repository, ref: tree.commit, commit: tree.commit, path: "" }),
+    graphOf("claude:context7", { kind: "marketplace", ecosystem: "claude", repository: "https://github.com/anthropics/claude-plugins-official", commit: fixtureCommit, path: "external_plugins/context7", entryName: "context7" }),
+  ], async url => { fetched.push(url); return head(url) })
+  await h.check()
+  await h.check()
+  for (const ref of ["HEAD", "refs/heads/main"]) expect(fetched.filter(url => url === `https://codeload.github.com/obra/superpowers/tar.gz/${ref}`)).toHaveLength(2)
+  expect(fetched.filter(url => url === `https://codeload.github.com/obra/superpowers/tar.gz/${tree.commit}`)).toHaveLength(1)
+  expect(fetched.filter(url => url === "https://codeload.github.com/anthropics/claude-plugins-official/tar.gz/HEAD")).toHaveLength(2)
 })

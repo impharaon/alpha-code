@@ -52,7 +52,7 @@ type IndexedSourceCandidate = { candidate: CandidateV1 } & (
   | { kind: "mcp-registry"; serverName: string; version: string }
   | { kind: "npm"; name: string; version: string }
 )
-type SourceCandidate = IndexedSourceCandidate | { kind: "captured"; candidate: { id: string; displayName?: string }; capture(): Promise<Capture> }
+type SourceCandidate = IndexedSourceCandidate | { kind: "captured"; candidate: { id: string; displayName?: string }; source?: MarketplaceEntry["source"]; capture(): Promise<Capture> }
 export type PreparedPluginSourceV1 =
   | { kind: "package"; candidateId: string; displayName: string }
   | { kind: "marketplace"; entries: { id: string; displayName: string; description: string; source: "local-folder" | "claude-marketplace" | "codex-marketplace" }[] }
@@ -164,7 +164,9 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
   }
   const loadArchive = (repository: string, revision: string) => {
     const key = repository + "@" + revision
-    const known = archives.get(key)
+    // Branches and HEAD can move between read-only checks; only resolved commits have reusable bytes.
+    const pinned = /^[a-f0-9]{40}$/i.test(revision)
+    const known = pinned ? archives.get(key) : undefined
     if (known) return known
     const pending = get("https://codeload.github.com/" + repository.slice("https://github.com/".length) + "/tar.gz/" + revision.split("/").map(encodeURIComponent).join("/"))
       .then(async (bytes) => {
@@ -173,7 +175,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         return archive
       })
       .catch((error: unknown) => { archives.delete(key); throw error })
-    archives.set(key, pending)
+    if (pinned) archives.set(key, pending)
     return pending
   }
   const loadRegistry = (query: string, signal?: AbortSignal) => {
@@ -386,7 +388,10 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     if (requestKey) catalogComparisonRequests.set(requestKey, pending)
     return pending
   }
+  const isCommandCandidate = (candidateId: string) => [...candidates.values()].some(entry => entry.candidate.id === candidateId &&
+    (entry.kind === "marketplace" ? entry.entry.source.kind === "command" : entry.kind === "captured" && entry.source?.kind === "command"))
   return {
+    isCommandCandidate,
     /** I-15: an install of this candidate finished (either way). Its captured and converted bytes and the fetched archives are
      *  dropped instead of living until the app exits; a later use of any candidate fetches again (robustness, not a limit). */
     release(candidateId: string) {
@@ -397,9 +402,9 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     searchedSources(searchId: string) { return searches.get(searchId) },
     displayNameForId(id: string) { return [...candidates.values()].find(entry => entry.candidate.id === id)?.candidate.displayName ?? catalogRows.get(id)?.displayName },
     async prepareCapture(capture: Extract<Capture, { materialization: "copy" }>): Promise<PreparedPluginSourceV1> {
-      const issue = (getCapture: () => Promise<Capture>) => {
+      const issue = (getCapture: () => Promise<Capture>, source?: MarketplaceEntry["source"]) => {
         const id = "cand_" + randomUUID()
-        candidates.set("captured:" + id, { kind: "captured", candidate: { id }, capture: getCapture })
+        candidates.set("captured:" + id, { kind: "captured", candidate: { id }, source, capture: getCapture })
         return id
       }
       const manifest = [".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"].find(path => capture.nodes.some(node => node.kind === "file" && node.path === path))
@@ -415,7 +420,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
             const origin: Omit<Source, "locator"> = capture.source.kind === "folder"
               ? { kind: "folder", ecosystem, entryName: entry.name }
               : { kind: "marketplace", ...(capture.source.repository ? { repository: capture.source.repository } : {}), ...(capture.source.commit ? { commit: capture.source.commit } : {}), ecosystem, entryName: entry.name }
-            return [{ id: issue(() => captureCommand(source, origin)), displayName: entry.name, description: entry.description, source: label }]
+            return [{ id: issue(() => captureCommand(source, origin), source), displayName: entry.name, description: entry.description, source: label }]
           }
           const prefix = source.kind === "path" ? source.path.replace(/\/$/, "") : source.path ?? ""
           const provenance: Source = capture.source.kind === "folder"
@@ -502,7 +507,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       const convertedForSearch = async (candidate: CandidateV1) => {
         if (Date.now() >= expires) return
         // BR-27: a command source runs only when the user chooses that entry, never to decorate a search.
-        if ([...candidates.values()].some(entry => entry.candidate.id === candidate.id && entry.kind === "marketplace" && entry.entry.source.kind === "command")) return
+        if (isCommandCandidate(candidate.id)) return
         if (groups.find(group => group.status.source === candidate.source)?.status.status === "failed") return
         try {
           const result = await withinSource(candidate.source, convertCandidate(candidate.id))

@@ -18,7 +18,7 @@ export async function missingPackagePrograms(entries: readonly Entry[], environm
     const command = entry.kind === "mcp" && entry.transport === "stdio" ? entry.command.map(literal) : entry.kind === "lsp" ? [literal(entry.server.command)] : []
     const program = command[0]
     if (!program) continue
-    const runner = command.every((part): part is string => part !== undefined) ? connectorPackageRunner(command) : undefined
+    const runner = connectorPackageRunner(command.map(part => part ?? ""))
     const facts = await checkConnectorRuntimeDependencies({ runtimeDep: [program], runner, environment })
     for (const name of facts.missing) missing.add(name)
   }

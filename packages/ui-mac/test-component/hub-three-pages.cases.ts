@@ -1260,13 +1260,14 @@ test("R14 B12 a non-search catalog plus installs directly without the unreviewed
 })
 
 
-test("review B7 one search finds own agents and local/created packages across tabs", async () => {
+test("review B7 one search finds own agents and local/created/Git packages across tabs", async () => {
   reset()
   await realInstalledPackage(0)
   const original = installedPackages[0]!
   installedPackages = [
     { ...original, packageId: "local:github", origin: "imported", source: { kind: "local-folder", path: "/Users/me/plugins/local" } },
     { ...original, packageId: "mine:github", origin: "created", source: { kind: "created" } },
+    { ...original, packageId: "local:git-github", origin: "imported", source: { kind: "git", repository: "https://github.com/acme/plugin", commit: "a".repeat(40), path: "" } },
   ]
   const previous = window.api.ext.sourcesSearch
   Object.assign(window.api.ext, { sourcesSearch: async (query: string) => ({ searchId: "local-search", query, sources: [], candidates: [] }) })
@@ -1275,9 +1276,10 @@ test("review B7 one search finds own agents and local/created packages across ta
     const input = q<HTMLInputElement>('input[type="search"]')!
     const search = (query: string) => { input.value = query; input.dispatchEvent(new Event("input", { bubbles: true })) }
     search("GitHub")
-    await waitFor(() => expect(qa('[data-installed-package]')).toHaveLength(2))
+    await waitFor(() => expect(qa('[data-installed-package]')).toHaveLength(3))
     expect(q('[data-installed-package="local:github"]')?.textContent).toContain("本地文件夹")
     expect(q('[data-installed-package="mine:github"]')?.textContent).toContain("我的插件")
+    expect(q('[data-installed-package="local:git-github"]')?.textContent).toContain("Git 仓库")
     expect(document.body.textContent).not.toContain(zh["codepuppy.ext.sourceNoMatches"])
     search("docs-writer")
     await waitFor(() => expect(document.body.textContent).toContain("docs-writer"))

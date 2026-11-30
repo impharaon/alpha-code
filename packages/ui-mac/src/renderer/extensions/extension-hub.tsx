@@ -1691,7 +1691,7 @@ export function ExtensionHub(props: {
   const localSearchPackages = createMemo(() => {
     const state = installedPackages()
     return state?.ok ? state.packages.filter(pack =>
-      (pack.source?.kind === "local-folder" || pack.source?.kind === "created") &&
+      (pack.source?.kind === "local-folder" || pack.source?.kind === "created" || pack.source?.kind === "git") &&
       matchesAgent({ name: packLabel(pack), description: pack.components.map(component => component.name).join(" ") }),
     ) : []
   })

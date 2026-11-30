@@ -29,3 +29,23 @@ test("programs the app's own runners supply, remote connectors and unresolved co
     expect(await missingPackagePrograms(entries, { PATH: empty })).toEqual([])
   } finally { rmSync(empty, { recursive: true, force: true }) }
 })
+
+test("bundled npx and uvx runners remain available with dynamic plugin, setting and secret arguments", async () => {
+  const entries = ["npx", "uvx"].flatMap(program => [
+    { binding: "pluginRoot" }, { option: "launcher" }, { secret: "api-key" },
+  ].map(binding => ({ kind: "mcp", transport: "stdio", command: [[program], ["example-mcp"], [binding]] }))) as unknown as Entry[]
+  expect(await missingPackagePrograms(entries, { PATH: "" })).toEqual([])
+})
+
+test("absolute executable paths work without PATH and absent or nonexecutable files are missing", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "preflight-absolute-"))
+  try {
+    const program = join(directory, "python3")
+    writeFileSync(program, "#!/bin/sh\n")
+    chmodSync(program, 0o755)
+    expect(await missingPackagePrograms([mcp(program), lsp(program)], { PATH: "" })).toEqual([])
+    chmodSync(program, 0o644)
+    expect(await missingPackagePrograms([mcp(program)], { PATH: "" })).toEqual([program])
+    expect(await missingPackagePrograms([mcp(join(directory, "absent"))], { PATH: "" })).toEqual([join(directory, "absent")])
+  } finally { rmSync(directory, { recursive: true, force: true }) }
+})

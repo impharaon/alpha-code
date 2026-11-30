@@ -4,7 +4,7 @@ import type { PackageGraphV1 } from "./ext-package-ledger-v3"
 import { pluginContentDigest, sourceOf } from "./install-from-source"
 import { MARKETPLACE_REPOSITORIES, type createPluginSources } from "./plugin-sources"
 
-type Sources = Pick<ReturnType<typeof createPluginSources>, "latestRelease" | "captureGit" | "captureFolder" | "prepareCapture" | "convertCandidate">
+type Sources = Pick<ReturnType<typeof createPluginSources>, "latestRelease" | "captureGit" | "captureFolder" | "prepareCapture" | "convertCandidate" | "isCommandCandidate">
 export type InstalledPackageForUpdate = { graph: PackageGraphV1; version: string | null }
 
 /**
@@ -41,8 +41,13 @@ export function createPackageUpdateChecker(deps: {
       // or the ecosystem's official one when the entry points at a repository of its own.
       const roots = [...new Set([source.repository, MARKETPLACE_REPOSITORIES[source.ecosystem]])]
       for (const root of roots) {
-        const prepared = await deps.sources.prepareCapture(await deps.sources.captureGit(root, "HEAD")).catch(() => undefined)
+        const capture = await deps.sources.captureGit(root, "HEAD").catch(() => undefined)
+        const prepared = capture && await deps.sources.prepareCapture(capture).catch(() => undefined)
         const entry = prepared?.kind === "marketplace" ? prepared.entries.find(item => item.displayName === source.entryName) : undefined
+        if (entry && deps.sources.isCommandCandidate(entry.id)) {
+          const commit = capture?.source.commit
+          return commit ? { candidateId: entry.id, installed: source.commit.slice(0, 12), latest: commit.slice(0, 12), changed: commit !== source.commit } : null
+        }
         const latest = entry && (await converted(entry.id))
         const next = latest && sourceOf(latest.capture)
         if (entry && next?.kind === "marketplace") return { candidateId: entry.id, installed: source.commit.slice(0, 12), latest: next.commit.slice(0, 12), changed: next.commit !== source.commit }
@@ -50,8 +55,10 @@ export function createPackageUpdateChecker(deps: {
       return
     }
     // A local folder: the same path captured again; changed content is a different content digest.
+    if (!source.path) return
     const prepared = await deps.sources.prepareCapture(await deps.sources.captureFolder(source.path))
     const candidateId = prepared.kind === "package" ? prepared.candidateId : prepared.entries.find(item => "local:" + item.displayName.toLowerCase().replace(/[^a-z0-9._-]/g, "-") === graph.packageId)?.id
+    if (candidateId && deps.sources.isCommandCandidate(candidateId)) return null
     const latest = candidateId && (await converted(candidateId))
     if (!candidateId || !latest) return
     const digest = pluginContentDigest(latest.package)
@@ -60,7 +67,7 @@ export function createPackageUpdateChecker(deps: {
 
   async function checkOne({ graph, version }: InstalledPackageForUpdate): Promise<PackageUpdateCheckV1> {
     const source = graph.source
-    if (!source || source.kind === "created") return unknown(graph.packageId, "no-source")
+    if (!source || source.kind === "created" || (source.kind === "local-folder" && !source.path)) return unknown(graph.packageId, "no-source")
     try {
       if (source.kind === "catalog") {
         const latest = await deps.catalogVersion(graph.packageId)
@@ -70,6 +77,7 @@ export function createPackageUpdateChecker(deps: {
           : { packageId: graph.packageId, status: "current", installed: version }
       }
       const found = await latestCandidate(graph, source)
+      if (found === null) return unknown(graph.packageId, "no-source")
       if (!found) return unknown(graph.packageId, "unreachable")
       return found.changed
         ? { packageId: graph.packageId, status: "available", installed: found.installed, latest: found.latest, upgrade: { kind: "candidate", candidateId: found.candidateId } }

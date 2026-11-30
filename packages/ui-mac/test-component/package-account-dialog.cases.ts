@@ -189,3 +189,9 @@ test("a sensitive setting that names where its token is issued gets a plain link
   link!.click(); await flush()
   expect(opened).toEqual(["https://console.example.com/settings/keys"])
 })
+
+for (const address of ["javascript:alert(1)", "file:///tmp/token", "http://console.example.com/keys", "https://user:password@console.example.com/keys"]) test("token issue links reject " + address.split(":")[0] + (address.includes("@") ? " userinfo" : ""), async () => {
+  mount([{ kind: "option", componentId: "bundle:svc", prerequisiteId: "key", serviceName: "svc", key: "API_KEY", label: "API key", type: "string", sensitive: true, required: true, configured: false, description: "Create one at " + address }], "key")
+  await flush()
+  expect(document.querySelector("button.codepuppy-ext-link")).toBeNull()
+})

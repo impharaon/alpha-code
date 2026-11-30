@@ -779,3 +779,74 @@ test("an explicit package off immediately after content completion cancels its q
   expect([graph.root,...graph.children].map(node=>state.records.find(record=>record.kind===node.kind&&record.name===node.name)!.desiredState)).toEqual(["disabled","disabled"])
  } finally {fetchSpy.mockRestore()}
 })
+
+
+test("source preparation redacts picked paths, clone temp paths, URL credentials, queries and bearer tokens", async () => {
+ const processModule=await import("node:child_process")
+ const capture=spyOn(pluginSources,"captureFolder").mockImplementation(async directory=>{throw Error("EACCES reading '"+directory+"/private.json' https://audit-user:audit-password@gitlab.com/acme/plugin?token=audit-query bearer audit-token '"+join(tmpdir(),"codepuppy-import-git-audit","private.json")+"'")})
+ pickedDirectory=root
+ try {
+  const result=await handlers.get("ext-prepare-plugin-source")!({sender:{id:1}},{kind:"folder"})
+  expect(result).toMatchObject({ok:false})
+  expect(JSON.stringify(result)).not.toContain(root)
+  for(const privateValue of ["audit-user","audit-password","audit-query","audit-token","codepuppy-import-git-",tmpdir()])expect(JSON.stringify(result)).not.toContain(privateValue)
+ } finally {capture.mockRestore();pickedDirectory=undefined}
+ const clone=spyOn(processModule,"execFile").mockImplementation((command,args,options,callback)=>{
+  if(command!=="git"||!Array.isArray(args)||typeof callback!=="function")throw Error("unexpected clone boundary")
+  callback(Error("Cloning into '"+String(args.at(-1))+"'...\nfailed https://audit-user:audit-password@gitlab.com/acme/plugin?token=audit-query bearer audit-token"),"","");return {} as never
+ })
+ try {
+  const result=await handlers.get("ext-prepare-plugin-source")!({sender:{id:1}},{kind:"git",url:"https://gitlab.com/acme/plugin"})
+  expect(result).toMatchObject({ok:false})
+  const wire=JSON.stringify(result)
+  for(const privateValue of ["codepuppy-import-git-","Cloning into","audit-user","audit-password","audit-query","audit-token",tmpdir()])expect(wire).not.toContain(privateValue)
+  expect(wire).toContain("failed")
+ }finally{clone.mockRestore()}
+})
+
+test("preflight never converts or executes searched and prepared command candidates", async () => {
+ const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureRoot}=await import("../test-fixtures/plugin-helper/fixture")
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch)
+ const commands=await import("../src/main/plugin-command-source")
+ const locate=spyOn(commands,"locateCommandSource").mockImplementation(async()=>{throw Error("must never run")})
+ const processModule=await import("node:child_process")
+ const exec=spyOn(processModule,"spawn").mockImplementation(()=>{throw Error("preflight must never execute sandbox-exec")})
+ try {
+  const searched=await pluginSources.searchSources("xcode")
+  const prepared=await pluginSources.prepareCapture(await pluginSources.captureFolder(fixtureRoot))
+  if(prepared.kind!=="marketplace")throw Error("expected recorded marketplace")
+  const ids=[searched.candidates.find(item=>item.source==="claude-marketplace"&&item.name==="xcode")!.id,prepared.entries.find(item=>item.displayName==="xcode")!.id]
+  const conversion=spyOn(pluginSources,"convertCandidate")
+  try {
+   for(const id of ids)expect(await handlers.get("ext-preflight-package-source")!({sender:{id:1}},id)).toEqual([])
+   expect(conversion).not.toHaveBeenCalled()
+   expect(locate).not.toHaveBeenCalled()
+   expect(exec).not.toHaveBeenCalled()
+  }finally{conversion.mockRestore()}
+ }finally{fetchSpy.mockRestore();locate.mockRestore();exec.mockRestore()}
+})
+
+
+test("native catalog graphs infer their catalog source and compare entry or catalog versions", async () => {
+ expect(await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"native_catalog_update",source:{kind:"catalog",catalogId:chatEntry.id},effect:{kind:"all-projects"},via:"hub"})).toMatchObject({ok:true,packageId:chatEntry.id})
+ const {readPackageLedgerStateV1}=await import("../src/main/ext-receipt-v2")
+ const state=readPackageLedgerStateV1(codepuppyGlobalRoot())
+ if(!state.ok)throw Error(state.error)
+ const {computeInstalledGraphDigest}=await import("../src/main/ext-package-ledger-v3")
+ const file=join(codepuppyGlobalRoot(),"installs.json")
+ const bytes=await Bun.file(file).text()
+ // Controlled variant of the real installed ledger: older native catalog graphs have no source annotation.
+ const ledger=JSON.parse(bytes) as {packageGraphs:import("../src/main/ext-package-ledger-v3").PackageGraphV1[]}
+ const graph=ledger.packageGraphs.find(graph=>graph.packageId===chatEntry.id)!
+ delete graph.source
+ graph.installedGraphDigest=computeInstalledGraphDigest(graph)
+ await Bun.write(file,JSON.stringify(ledger))
+ expect(readPackageLedgerStateV1(codepuppyGlobalRoot()).ok).toBe(true)
+ try {
+  for(const version of ["9999.0.0",undefined]) {
+   catalogOverride={...currentCatalog,version:"9999.1.0",packages:[],entries:[{...chatEntry,version}]}
+   expect(await handlers.get("ext-check-package-updates")!({sender:{id:1}},chatEntry.id)).toMatchObject([{packageId:chatEntry.id,status:"available",latest:version??"9999.1.0",upgrade:{kind:"catalog",catalogId:chatEntry.id}}])
+  }
+ }finally{catalogOverride=undefined;await Bun.write(file,bytes)}
+})

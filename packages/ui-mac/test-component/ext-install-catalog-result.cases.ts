@@ -652,6 +652,13 @@ test("R14 B3 current Registry package account state crosses the real tool bridge
  }finally{fetchSpy.mockRestore()}
 })
 
+test("I-07 a Git source that cannot be read reports the status it failed with, not a generic failure", async () => {
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(async()=>new Response("missing",{status:404}))
+ try{
+  expect(await handlers.get("ext-prepare-plugin-source")!({sender:{id:1}},{kind:"git",url:"https://github.com/acme/missing"})).toEqual({ok:false,detail:"Source returned HTTP 404"})
+ }finally{fetchSpy.mockRestore()}
+})
+
 test("R14 source progress is sent only to its correlated renderer request", async () => {
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch)

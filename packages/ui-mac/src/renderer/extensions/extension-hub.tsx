@@ -31,6 +31,7 @@ import { projectLabel } from "../sidebar/route"
 import { subscribeAuthState } from "../auth-recovery"
 import { PluginSourceResults, PluginSourceChoices } from "./plugin-source-results"
 import type { PreparedPluginSourceV1, PreparePluginSourceInputV1 } from "../../main/plugin-sources"
+import type { PackageUpdateCheckV1 } from "../../shared/plugin-install"
 import { BuiltinControlsPanel } from "./builtin-controls-panel"
 import { catalog, catalogSource, entryVersion, refreshCatalog } from "./catalog-source"
 import { installableCatalogEntries, installableCatalogPackages } from "./catalog-installable-view"
@@ -590,7 +591,7 @@ export function ExtensionHub(props: {
     try {
       const result = await extIpc.preparePluginSource(input)
       if (!result.ok) {
-        if (!result.canceled) setImportErr(t(input.kind === "git" ? "codepuppy.ext.sourceGitFailed" : "codepuppy.ext.sourceFolderFailed"))
+        if (!result.canceled) setImportErr(t(input.kind === "git" ? "codepuppy.ext.sourceGitFailed" : "codepuppy.ext.sourceFolderFailed") + (result.detail ? " " + t("codepuppy.ext.sourceFailureDetail", { detail: result.detail }) : ""))
         return
       }
       if (result.prepared.kind === "marketplace") {
@@ -619,6 +620,57 @@ export function ExtensionHub(props: {
     return row ? <InstalledRow row={row} /> : <p class="codepuppy-ext-dnote">{t("codepuppy.ext.sourceInstallReadPending")}</p>
   }
   const runImportFolder = () => runPrepareSource({ kind: "folder" })
+  // ── I-07:检查更新 / 一键更新 ───────────────────────────────────────────────────────────────
+  // main 逐包对照来源(目录版本 / 仓库提交 / 注册表最新版 / 文件夹内容)给出结果;「有更新」的行直接带着安装它的入口,
+  // 一键更新就是走既有安装通道装那个更新 —— 不另开写通道。检查结果只在这次打开期间有效,更新后重新检查才有新结果。
+  const [updateChecks, setUpdateChecks] = createSignal<Record<string, PackageUpdateCheckV1>>({})
+  const [checkingUpdates, setCheckingUpdates] = createSignal(false)
+  const runCheckUpdates = async (packageId?: string) => {
+    if (checkingUpdates()) return
+    setCheckingUpdates(true)
+    try {
+      const rows = await extIpc.checkPackageUpdates(packageId)
+      setUpdateChecks((current) => ({ ...current, ...Object.fromEntries(rows.map((row) => [row.packageId, row])) }))
+      const available = rows.filter((row) => row.status === "available").length
+      const unreachable = rows.filter((row) => row.status === "unknown" && row.reason === "unreachable").length
+      flash(
+        available > 0
+          ? t("codepuppy.ext.updatesAvailable", { count: String(available) })
+          : unreachable > 0
+            ? t("codepuppy.ext.updatesUnreachable", { count: String(unreachable) })
+            : t("codepuppy.ext.updatesNone"),
+        available > 0 ? "info" : unreachable > 0 ? "error" : "success",
+      )
+    } catch {
+      flash(t("codepuppy.ext.updatesCheckFailed"), "error")
+    } finally {
+      setCheckingUpdates(false)
+    }
+  }
+  const runUpgradePackage = async (packageId: string) => {
+    const check = updateChecks()[packageId]
+    if (check?.status !== "available" || packBusy(packageId)) return
+    const state = installedPackages()
+    const target = state && state.ok ? state.packages.find((pack) => pack.packageId === packageId) : undefined
+    markPackBusy(packageId, true)
+    setPackErr((prev) => ({ ...prev, [packageId]: "" }))
+    try {
+      const failure = check.upgrade.kind === "catalog"
+        ? await ext.installPackage(check.upgrade.catalogId).then((result) => result.ok ? undefined : extensionError(result.reason, "codepuppy.ext.error.installPackage"))
+        : await installSourceChoice({ id: check.upgrade.candidateId }).then((result) => result.ok ? undefined : t(pluginInstallFailureKey(result.code)))
+      if (failure) {
+        setPackErr((prev) => ({ ...prev, [packageId]: failure }))
+        return
+      }
+      setUpdateChecks((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== packageId)))
+      await refetchPackages()
+      flash(t("codepuppy.ext.packageUpdatedName", { name: target ? packLabel(target) : packageId }), "success")
+    } catch {
+      setPackErr((prev) => ({ ...prev, [packageId]: t("codepuppy.ext.error.installUnknown") }))
+    } finally {
+      markPackBusy(packageId, false)
+    }
+  }
   // ── `#784` 第 7 跳:整包移除 ─────────────────────────────────────────────────────────────
   const runRemovePackage = async (packageId: string): Promise<void> => {
     if (packBusy(packageId)) return
@@ -1647,6 +1699,12 @@ export function ExtensionHub(props: {
       onSelect: () => void runPackageToggle(pack),
     },
     {
+      key: "check-update",
+      label: t("codepuppy.ext.checkUpdates"),
+      disabled: checkingUpdates() || packBusy(pack.packageId),
+      onSelect: () => void runCheckUpdates(pack.packageId),
+    },
+    {
       key: "manage",
       label: t("codepuppy.ext.packageManage"),
       onSelect: () => {
@@ -1809,6 +1867,10 @@ export function ExtensionHub(props: {
       return current && "raw" in current ? current.raw : undefined
     }
     const ic = () => iconForRow(undefined, "bundle", packLabel(pack()))
+    const availableUpdate = () => {
+      const check = updateChecks()[pack().packageId]
+      return check?.status === "available" ? check : undefined
+    }
     return (
       <div
         class="codepuppy-ext-kit"
@@ -1866,6 +1928,21 @@ export function ExtensionHub(props: {
             )}
           </Show>
         </div>
+        <Show when={availableUpdate()}>
+          {(update) => (
+            <button
+              class="codepuppy-ext-updbtn"
+              data-package-upgrade={pack().packageId}
+              disabled={packBusy(pack().packageId)}
+              onClick={(event) => {
+                event.stopPropagation()
+                void runUpgradePackage(pack().packageId)
+              }}
+            >
+              {packBusy(pack().packageId) ? t("codepuppy.ext.adding") : t("codepuppy.ext.upgradeTo", { version: update().latest })}
+            </button>
+          )}
+        </Show>
         <MoreMenu
           id={`package:${pack().packageId}`}
           label={t("codepuppy.ext.packageManageName", { name: packLabel(pack()) })}
@@ -2422,6 +2499,13 @@ export function ExtensionHub(props: {
       id="installed"
       label={t("codepuppy.ext.tabInstalled")}
       count={cp.count}
+      aside={
+        <Show when={orderedPackages().length > 0}>
+          <button class="codepuppy-ext-link" data-check-updates="" disabled={checkingUpdates()} onClick={() => void runCheckUpdates()}>
+            {checkingUpdates() ? t("codepuppy.ext.checkingUpdates") : t("codepuppy.ext.checkUpdates")}
+          </button>
+        </Show>
+      }
       actionLabel={pageHasUpdates() ? t("codepuppy.ext.updateAll") : undefined}
       onAction={() => void runUpdateAll()}
     >

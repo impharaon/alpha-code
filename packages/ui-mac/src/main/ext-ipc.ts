@@ -1159,6 +1159,11 @@ export function registerExtIpcHandlers(
       return fs.readFileSync(path.join(directory, ".git", "packed-refs"), "utf8").split("\n").find(line => line.endsWith(" " + ref))?.slice(0, 40)
     } catch { return undefined }
   }
+  /** The reason a source could not be read, as the source reported it (one short line), or the fallback when it gave none. */
+  const sourceFailureDetail = (error: unknown, fallback: string) => {
+    const line = error instanceof Error ? error.message.split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 200) : ""
+    return line || fallback
+  }
   // Preparation never holds the recovery mutex, writes package state or exposes the picked path.
   const preparePluginSource = async (input: unknown): Promise<PreparePluginSourceResultV1> => {
     if (!input || typeof input !== "object" || Array.isArray(input))
@@ -1169,8 +1174,8 @@ export function registerExtIpcHandlers(
       if (!picked.ok) return { ok: false, canceled: true, detail: picked.reason }
       try {
         return { ok: true, prepared: await pluginSources.prepareCapture(await pluginSources.captureFolder(picked.srcDir)) }
-      } catch {
-        return { ok: false, detail: "The selected folder could not be read as a plugin package" }
+      } catch (error) {
+        return { ok: false, detail: sourceFailureDetail(error, "The selected folder could not be read as a plugin package") }
       }
     }
     if (raw.kind !== "git" || typeof raw.url !== "string" || !Object.keys(raw).every(key => key === "kind" || key === "url"))
@@ -1180,7 +1185,7 @@ export function registerExtIpcHandlers(
       if (url.hostname !== "github.com") {
         if (!validGitUrl(raw.url)) return { ok: false, detail: "This address is not a supported Git repository" }
         const cloned = await cloneSkillGitToTmp(raw.url)
-        if (!cloned.ok) return { ok: false, detail: "The Git source could not be read as a plugin package or marketplace" }
+        if (!cloned.ok) return { ok: false, detail: sourceFailureDetail(new Error(cloned.reason), "The Git source could not be read as a plugin package or marketplace") }
         try {
           const folder = await pluginSources.captureFolder(cloned.srcDir)
           // The clone directory is temporary: the package's provenance is the address and the commit it resolved to.
@@ -1195,8 +1200,8 @@ export function registerExtIpcHandlers(
       const repository = "https://github.com/" + parts.slice(0, 2).join("/").replace(/\.git$/, "")
       const capture = await pluginSources.captureGit(repository, parts[3] ?? "HEAD", parts.slice(4).join("/"))
       return { ok: true, prepared: await pluginSources.prepareCapture(capture) }
-    } catch {
-      return { ok: false, detail: "The Git source could not be read as a plugin package or marketplace" }
+    } catch (error) {
+      return { ok: false, detail: sourceFailureDetail(error, "The Git source could not be read as a plugin package or marketplace") }
     }
   }
   ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.preparePluginSource, (_event: IpcMainInvokeEvent, input: unknown) => preparePluginSource(input))

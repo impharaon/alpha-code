@@ -1234,7 +1234,7 @@ test("BC2b Git market shows real per-entry source rows and installs only the cli
  }finally{Object.assign(window.api.ext,previous)}
 })
 
-test("R14 B6 Git import failure uses localised copy rather than main detail", async () => {
+test("R14 B6 Git import failure shows the localised copy and the reason the source reported", async () => {
  reset();mount()
  const previous=window.api.ext.preparePluginSource
  Object.assign(window.api.ext,{preparePluginSource:async()=>({ok:false,detail:"RAW_MAIN_GIT_FAILURE"})})
@@ -1243,7 +1243,7 @@ test("R14 B6 Git import failure uses localised copy rather than main detail", as
   const input=q<HTMLInputElement>('[role="dialog"] input')!;input.value="https://gitlab.com/anthropics/claude-plugins-official";input.dispatchEvent(new Event("input",{bubbles:true}))
   click(qa('[role="dialog"] .a-dialog-footer button')[1]!)
   await waitFor(()=>expect(document.body.textContent).toContain("未能读取 Git 插件来源"))
-  expect(document.body.textContent).not.toContain("RAW_MAIN_GIT_FAILURE")
+  expect(document.body.textContent).toContain("原因：RAW_MAIN_GIT_FAILURE")
  }finally{Object.assign(window.api.ext,{preparePluginSource:previous})}
 })
 
@@ -1289,6 +1289,54 @@ test("review B7 one search finds own agents and local/created packages across ta
     expect(document.body.textContent).not.toContain("docs-writer")
     expect(calls.installPackage).toEqual([])
   } finally { Object.assign(window.api.ext, { sourcesSearch: previous }) }
+})
+
+test("I-07 checking for updates marks the package that is behind, and its one-click update installs the newer source", async () => {
+  reset()
+  await realInstalledPackage(0)
+  const original = installedPackages[0]!
+  installedPackages = [{ ...original, packageId: "local:github", origin: "imported", source: { kind: "git", repository: "https://github.com/acme/plug", commit: "a".repeat(40), path: "" } }]
+  const previous = { check: window.api.ext.checkPackageUpdates, install: window.api.ext.installFromSource }
+  const wire: unknown[] = []
+  Object.assign(window.api.ext, {
+    checkPackageUpdates: async () => [{ packageId: "local:github", status: "available", installed: "aaaaaaaaaaaa", latest: "bbbbbbbbbbbb", upgrade: { kind: "candidate", candidateId: "cand_newer" } }],
+    installFromSource: async (input: unknown) => { wire.push(input); return { ok: true, packageId: "local:github", displayName: "github", source: { kind: "local-folder", path: "/Users/me/plugins/local" }, installed: [], notRunning: [] } },
+  })
+  try {
+    mount()
+    await waitFor(() => expect(q('[data-installed-package="local:github"]')).toBeTruthy())
+    expect(q("[data-package-upgrade]")).toBeNull()
+    click(q("[data-check-updates]")!)
+    await waitFor(() => expect(q('[data-package-upgrade="local:github"]')?.textContent).toContain("bbbbbbbbbbbb"))
+    click(q('[data-package-upgrade="local:github"]')!)
+    await waitFor(() => expect(wire).toHaveLength(1))
+    expect(wire[0]).toMatchObject({ source: { kind: "candidate", candidateId: "cand_newer" }, effect: { kind: "all-projects" }, via: "hub" })
+    await waitFor(() => expect(q("[data-package-upgrade]")).toBeNull())
+  } finally { Object.assign(window.api.ext, { checkPackageUpdates: previous.check, installFromSource: previous.install }) }
+})
+
+test("I-07 a catalog package that is behind updates through the catalog install, and a package whose source cannot be reached shows no update", async () => {
+  reset()
+  await realInstalledPackage(0)
+  const original = installedPackages[0]!
+  installedPackages = [
+    { ...original, packageId: "package:behind", source: { kind: "catalog" } },
+    { ...original, packageId: "local:offline", origin: "imported", source: { kind: "local-folder", path: "/Users/me/plugins/offline" } },
+  ]
+  const previous = window.api.ext.checkPackageUpdates
+  Object.assign(window.api.ext, { checkPackageUpdates: async () => [
+    { packageId: "package:behind", status: "available", installed: "1.0.0", latest: "1.1.0", upgrade: { kind: "catalog", catalogId: "package:behind" } },
+    { packageId: "local:offline", status: "unknown", reason: "unreachable" },
+  ] })
+  try {
+    mount()
+    await waitFor(() => expect(qa("[data-installed-package]")).toHaveLength(2))
+    click(q("[data-check-updates]")!)
+    await waitFor(() => expect(q('[data-package-upgrade="package:behind"]')?.textContent).toContain("1.1.0"))
+    expect(q('[data-package-upgrade="local:offline"]')).toBeNull()
+    click(q('[data-package-upgrade="package:behind"]')!)
+    await waitFor(() => expect(calls.installPackage).toEqual(["package:behind"]))
+  } finally { Object.assign(window.api.ext, { checkPackageUpdates: previous }) }
 })
 
 // ── D6 片 6b(活稿 #hub-native):本机文件条目行 ───────────────────────────────────────────────────────────────────────

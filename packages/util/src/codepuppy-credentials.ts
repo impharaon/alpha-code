@@ -139,6 +139,19 @@ export function readCodePuppyCredential(file: string): string {
   return value
 }
 
+let valuesMemo: { table: CodePuppyCredentials; values: readonly string[] } | undefined
+/**
+ * 本 bundle 已发布表里每一项实际被使用的值:trim 后、去掉空串、去重(secrets 设计 v3.6 §4.3.2,结果遮盖的登记值)。不看 use,不返回路径。
+ * 没发布(仓内 CLI、单测)⇒ []。表对象形状不对 ⇒ 抛 Error(与 parseCodePuppyCredentials 同一校验,消息不含值)。
+ */
+export function codepuppyCredentialValues(): readonly string[] {
+  const table = publishedTable()
+  if (!table) return []
+  if (valuesMemo?.table !== table)
+    valuesMemo = { table, values: Object.freeze([...new Set(Object.values(table).map((entry) => entry.value.trim()))].filter(Boolean)) }
+  return valuesMemo.values
+}
+
 // ── 引擎配置装载:封闭清单位置上的代入(设计 §4.4)─────────────────────────────────────────────────────────
 
 type Allowed = (entry: CodePuppyCredentialEntry) => boolean

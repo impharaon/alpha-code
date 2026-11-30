@@ -967,7 +967,7 @@ PLAN 阶段只提交本文件。下表和命令均为实施安排，不代表已
 ## 交付切片八｜v8（I-58）文档用的 LibreOffice 运行时助手改不了
 
 - 依据：#1759；spec v9 BR-12、AC-15 与限制段 v9 行 @ `311969e1b5`；design v8 增量 §2 RT-P01–RT-P08、§4.1 RT1、§4.2 RT2、§4.3 RT3、§5、§6（实施证据 1、1a、2–6）、§10 送审前裁决 1–8 与「R1 审查及处置」R1-F1、R1-F2 @ `5c4e18071c`（#1848）。INT-safety I-58（owner U-47 做法 A）。
-- 核对：待填（实施的第一个提交按编排者 brief 的 `Phase:` 行填写）。
+- 核对：`0f89c51359` · 编排者 brief（`Phase: PLAN, then IMPLEMENT in the same round`）授权同轮计划并直接实施；Claude Opus 5.5 实施自核，未另收到编排者计划审查回执，不宣称独立审查通过。
 
 ### 改动
 

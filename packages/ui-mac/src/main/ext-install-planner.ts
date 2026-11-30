@@ -990,7 +990,7 @@ async function classifyBundleChild(
     // 这条早退分支从此再没有实际拦截作用之外的东西可拦,只是把本该走到
     // applyMcpWritePolicy(单装同款策略闸,已经正确处理 {workspace} 字面量与 Code Puppy Office
     // 校验)的合法安装,挡在了一句过期文案后面。四条随包套件全部经这条路被拒
-    // (jinjunnn/alpha-code#823)。
+    // (impharaon/alpha-code#823)。
     if ((spec.requiredEnvVars?.length ?? 0) > 0)
       return { status: "skip", id, reason: "secret-bearing MCP not supported in atomic bundle (phase 1)" }
     const derived = deriveMcpConfig(spec, {}, undefined, entry.id)

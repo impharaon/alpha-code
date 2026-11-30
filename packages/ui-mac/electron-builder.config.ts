@@ -400,9 +400,9 @@ export function getConfig(target: Channel = channel) {
         appId,
         productName: "Code Puppy Beta",
         protocols: { name: "Code Puppy Beta", schemes: [...DEEP_LINK_SCHEMES] },
-        // Own public release repo (jinjunnn/alpha-code) — NOT anomalyco/opencode, which would auto-
+        // Own public release repo (impharaon/alpha-code) — NOT anomalyco/opencode, which would auto-
         // download upstream OpenCode over alpha (B9). `beta` channel = pre-release feed.
-        publish: { provider: "github", owner: "jinjunnn", repo: "alpha-code", channel: "beta" },
+        publish: { provider: "github", owner: "impharaon", repo: "alpha-code", channel: "beta" },
         rpm: { packageName: "codepuppy-beta" },
       }
     }
@@ -412,9 +412,9 @@ export function getConfig(target: Channel = channel) {
         appId,
         productName: "Code Puppy",
         protocols: { name: "Code Puppy", schemes: [...DEEP_LINK_SCHEMES] },
-        // Own public release repo (jinjunnn/alpha-code) — NOT anomalyco/opencode (B9 wrong-owner feed,
+        // Own public release repo (impharaon/alpha-code) — NOT anomalyco/opencode (B9 wrong-owner feed,
         // which would auto-download upstream OpenCode over alpha). `latest` = stable feed.
-        publish: { provider: "github", owner: "jinjunnn", repo: "alpha-code", channel: "latest" },
+        publish: { provider: "github", owner: "impharaon", repo: "alpha-code", channel: "latest" },
         deb: { fpm: [legacyDesktopEntryFpm] },
         rpm: { packageName: "codepuppy", fpm: [legacyDesktopEntryFpm] },
       }

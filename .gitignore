@@ -5,6 +5,11 @@ node_modules
 .sst
 .env
 .env.local
+.env.*
+!.env.example
+.dev.vars
+*.key
+*.pem
 .idea
 .vscode
 .codex

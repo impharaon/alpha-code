@@ -284,6 +284,7 @@ test("encrypted HOME, 0600 ephemeral refs, no sidecar env values, restart and fu
     prepareOfficialConnector(root, name, "v-one", value)
     const paths = officialConnectorPaths(root, name, "v-one")
     const config = officialConnectorConfig(root, name, "v-one")
+    if (name === "dbhub-readonly") expect(statSync(join(paths.config, "dbhub.toml")).mode & 0o777).toBe(0o400)
     expect(readFileSync(join(paths.secret, "secret.enc")).includes(value)).toBe(false)
     expect(readFileSync(config.file, "utf8")).toBe(value)
     expect(statSync(config.file).mode & 0o777).toBe(0o600)

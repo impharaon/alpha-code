@@ -39,6 +39,12 @@ function receipt(overrides: Partial<InstallReceipt> = {}): InstallReceipt {
 
 const ledgerFile = () => path.join(root, "installs.json")
 
+test("the first ledger write creates a private state directory", () => {
+  const engine = path.join(root, "state", "engine")
+  expect(addReceipt(engine, receipt()).ok).toBe(true)
+  expect(fs.statSync(path.join(root, "state")).mode & 0o777).toBe(0o700)
+})
+
 describe("readLedger", () => {
   test("missing file → empty, no warning", () => {
     const read = readLedger(root)

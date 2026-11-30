@@ -3,7 +3,7 @@
 // load-bearing — which get REVOKED (logout / key removal must delete the file, or a dead provider
 // keeps resurrecting with a stale key).
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -20,6 +20,14 @@ import {
 } from "./codepuppy-secret-files"
 
 let tmp = ""
+
+test("secret synchronization uses one atomic replacement per value", () => {
+  const rename = spyOn(fs, "renameSync")
+  try {
+    syncSecretFiles(tmp, { CODEPUPPY_API_KEY: "fixture-token" })
+    expect(rename.mock.calls).toHaveLength(1)
+  } finally { rename.mockRestore() }
+})
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-secret-files-"))

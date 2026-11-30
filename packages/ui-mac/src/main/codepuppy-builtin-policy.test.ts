@@ -26,6 +26,12 @@ const gov = (over: Partial<BuiltinPolicy> = {}): BuiltinPolicy => ({
   ...over,
 })
 
+test("the first policy write creates a private state directory", () => {
+  process.env.CODEPUPPY_GLOBAL_DIR = layoutPaths(tmp).engine
+  expect(applyBuiltinPolicy(gov(), []).ok).toBe(true)
+  expect(require("node:fs").statSync(layoutPaths(tmp).state).mode & 0o777).toBe(0o700)
+})
+
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "codepuppy-gov-"))
   configureUserDataPath(tmp)

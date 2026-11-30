@@ -84,6 +84,29 @@ const locationInput = {
   goInstallBin: null, xdgCacheHome: null, bunInstall: null,
 }
 
+test.skipIf(process.platform !== "darwin")("the engine profile refuses writes to retained connection records", () => {
+  const parent = resolve(import.meta.dir, "../../node_modules/.cache")
+  mkdirSync(parent, { recursive: true })
+  const root = realpathSync.native(mkdtempSync(join(parent, "connection-fence-")))
+  try {
+    const userData = join(root, "userData")
+    const home = join(root, "home")
+    const engineRoots = resolveEngineRoots({}, home)
+    const file = join(userData, "codepuppy-connections", "records.json")
+    mkdirSync(join(userData, "codepuppy-connections"), { recursive: true })
+    mkdirSync(home)
+    writeFileSync(file, "original")
+    const profile = renderProcessFenceProfile({
+      ...base, userDataPath: userData, roots: engineRoots, stateHome: userData,
+      workspaces: [], codepuppyGlobalRoot: join(userData, "state", "engine"), credentialStores: [],
+      configFence: configFenceLocations({ userDataPath: userData, appStateRoot: join(userData, "state"), codepuppyGlobalRoot: join(userData, "state", "engine"), engineConfigDirectory: join(userData, "state", "engine", "engine-global"), standaloneConfigDirectory: join(home, ".config", "opencode"), ...engineRoots }),
+    })
+    const child = spawnSync("/usr/bin/sandbox-exec", ["-p", profile, process.execPath, "-e", 'try { require("node:fs").appendFileSync(process.argv[1], "unsafe"); console.log("written") } catch (error) { console.log(error.code) }', file], { encoding: "utf8" })
+    expect(child.status, child.stderr).toBe(0)
+    expect(child.stdout.trim()).toBe("EPERM")
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 describe("package manager locations", () => {
   test("Bun global locations follow the trusted user root before application XDG defaults", () => {
     for (const [xdgCacheHome, bunInstall, root] of [

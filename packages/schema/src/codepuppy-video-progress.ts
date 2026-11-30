@@ -1,4 +1,4 @@
-/** Video processing facts, shared by the local producer, MCP adapter and card. */
+/** Video processing facts and standard MCP progress, shared by the local producer, MCP adapter and card. */
 export const VIDEO_PROGRESS_KEY = "codepuppy.video.progress"
 export const VIDEO_FRAME_KEY = "codepuppy.video.frame"
 const phases = [
@@ -48,3 +48,22 @@ export function videoFrameReference(value: unknown): VideoFrameReference | undef
     return
   return { sourceId: frame.sourceId, frameId: frame.frameId, actualMs: frame.actualMs }
 }
+
+/** I-02: a standard MCP `notifications/progress` from any server (no Code Puppy meta). The card shows only the numbers. */
+export const MCP_PROGRESS_KEY = "codepuppy.mcp.progress"
+export type McpProgress = { progress: number; total?: number; message?: string }
+const PROGRESS_MESSAGE_MAX = 200
+
+export function mcpProgress(value: unknown): McpProgress | undefined {
+  if (!value || typeof value !== "object") return
+  const { progress, total, message } = value as Record<string, unknown>
+  if (typeof progress !== "number" || !Number.isFinite(progress) || progress < 0) return
+  return {
+    progress,
+    ...(typeof total === "number" && Number.isFinite(total) && total > 0 ? { total } : {}),
+    ...(typeof message === "string" && message !== "" ? { message: message.slice(0, PROGRESS_MESSAGE_MAX) } : {}),
+  }
+}
+
+/** One progress notification of an MCP tool call, as the tool part metadata it becomes. */
+export type ToolCallProgress = { readonly [VIDEO_PROGRESS_KEY]: VideoProgress } | { readonly [MCP_PROGRESS_KEY]: McpProgress }

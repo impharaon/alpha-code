@@ -1,6 +1,6 @@
 import { pluginMcpFetch } from "@opencode/util/codepuppy-plugin-mcp" // codepuppy(#1776): OAuth retains the same instance-private fetch boundary
 import { documentPythonEnvironmentFor } from "@opencode/util/codepuppy-document"
-import type { VideoProgress } from "@opencode/schema/codepuppy-video-progress"
+import type { ToolCallProgress } from "@opencode/schema/codepuppy-video-progress"
 export * as Mcp from "./index.js"
 
 import { Mcp } from "@opencode/schema/mcp"
@@ -194,7 +194,7 @@ export interface Interface extends State.Transformable<Editor> {
     readonly name: string
     readonly args?: Record<string, unknown>
     readonly sessionID?: Session.ID
-  }, videoProgress?: (update: VideoProgress) => Promise<void>, preparation?: PinnedFilesCallPreparation) => Effect.Effect<ToolResult, NotFoundError | ToolCallError> // codepuppy(#1775, #1760): callbacks stay outside request data
+  }, progress?: (update: ToolCallProgress) => Promise<void>, preparation?: PinnedFilesCallPreparation) => Effect.Effect<ToolResult, NotFoundError | ToolCallError> // codepuppy(#1775, #1760): callbacks stay outside request data
   readonly instructions: () => Effect.Effect<ServerInstructions[]>
   readonly prompts: () => Effect.Effect<Prompt[]>
   readonly prompt: (input: {
@@ -1010,10 +1010,10 @@ export const layer = (options?: Options) =>
             { concurrency: "unbounded", discard: true },
           )
         }),
-        callTool: Effect.fn("MCP.callTool")(function* (input, videoProgress, preparation) {
+        callTool: Effect.fn("MCP.callTool")(function* (input, progress, preparation) {
           const server = ServerName.make(input.server)
           const call = (connection: McpClient.Connection) =>
-            connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID, preparation }, videoProgress) // codepuppy(#1775, #1760)
+            connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID, preparation }, progress) // codepuppy(#1775, #1760, I-02)
           const failed = (owner: string) =>
             Effect.mapError(
               (error: Error) =>

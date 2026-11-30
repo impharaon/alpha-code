@@ -49,7 +49,8 @@ describe("REQ-125 C5/C6 时间线真实 Solid 挂载(happy-dom 子进程)", () =
     // `#1588`:对话读取四态(生产绑定层)/ 更早消息失败 / 回合错误五类三条 / 脚注档名 / 发送后回到最新两臂(91 → 102)。
     // 0.2.4 owner 报告:实时重试行的连接超时写短语、原文只进悬停提示(123 → 124)。
     // #1775: processing progress in the existing tool card.
-    expect(output).toContain("125 pass")
+    // I-02: a third-party server's standard MCP progress on its running step (125 → 126).
+    expect(output).toContain("126 pass")
     expect(output).toContain("0 fail")
   })
 })

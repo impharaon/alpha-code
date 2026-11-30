@@ -5001,3 +5001,17 @@ test("video progress updates the existing card with actual coverage and unknown-
   expect(host.textContent).not.toContain("1:00 / 60:00")
   expect(host.textContent).not.toContain("%")
 })
+
+// I-02: red if the running step drops a third-party server's standard progress, or shows its message.
+test("standard MCP progress from a third-party server shows on its running step as a percentage", async () => {
+  const host = mount()
+  const [state, setState] = solidStore.createStore<Record<string, unknown>>({ status: "running", input: {}, time: { start: 1 }, metadata: { "codepuppy.mcp.progress": { progress: 3, total: 10, message: "server words" } } })
+  const display = { identity: { source: "mcp", origin: "docs", name: "index" }, technicalId: "docs_index", authority: { kind: "not-asserted" } }
+  runtime.setTimelineRows(assistantFixture([toolPartFixture("prt_mcp_progress", "docs_index", state, display)], "busy"))
+  await flush()
+  expect(host.querySelector("[data-codepuppy-step-progress]")?.textContent).toBe("30%")
+  setState("metadata", { "codepuppy.mcp.progress": { progress: 7, total: 10 } })
+  await flush()
+  expect(host.querySelector("[data-codepuppy-step-progress]")?.textContent).toBe("70%")
+  expect(host.textContent).not.toContain("server words")
+})

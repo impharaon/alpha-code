@@ -25,6 +25,7 @@ import { emptyMcp } from "./fixture/mcp"
 import { tempGlobalLayer } from "./fixture/global"
 import { imagePassthrough } from "./lib/image"
 import { testEffect } from "./lib/effect"
+import { MCP_PROGRESS_KEY, VIDEO_PROGRESS_KEY } from "@opencode/schema/codepuppy-video-progress"
 
 const mcpTool = (server: string, name: string) =>
   ({ server: Mcp.ServerName.make(server), name, description: name, codemode: true, inputSchema: { type: "object", properties: {} } }) satisfies Mcp.Tool
@@ -39,8 +40,9 @@ const mcp = Layer.succeed(
   Mcp.Service.of({
     ...emptyMcp,
     tools: () => Deferred.await(gate).pipe(Effect.as(CATALOG)),
-    callTool: (_input, videoProgress, preparation) => Effect.promise(async () => {
-      await videoProgress?.({ phase: "transcribing", completed: 1000, total: 2000, unit: "ms" })
+    callTool: (_input, progress, preparation) => Effect.promise(async () => {
+      await progress?.({ [VIDEO_PROGRESS_KEY]: { phase: "transcribing", completed: 1000, total: 2000, unit: "ms" } })
+      await progress?.({ [MCP_PROGRESS_KEY]: { progress: 1, total: 4 } }) // I-02: standard progress from any server
       await preparation?.report({ id: "speech-model/any/owned-fixture", phase: "download", sequence: 1, receivedBytes: 10, totalBytes: 20 })
       return { isError: false, content: [{ type: "text" as const, text: "answer" }] }
     }),
@@ -152,6 +154,7 @@ it.live("video and pinned progress bind the whole current invocation context ins
     }).pipe(Effect.provideService(ProgressContext, { location }))
     expect(received).toEqual(["first", "second"].flatMap((location) => [
       { location, update: { "codepuppy.video.progress": { phase: "transcribing", completed: 1000, total: 2000, unit: "ms" } } },
+      { location, update: { "codepuppy.mcp.progress": { progress: 1, total: 4 } } },
       { location, update: { preparation: { id: "speech-model/any/owned-fixture", phase: "download", sequence: 1, receivedBytes: 10, totalBytes: 20 } } },
     ]))
     gate = Deferred.makeUnsafe<void>()

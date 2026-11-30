@@ -1,5 +1,5 @@
-import { withVideoProgress } from "./codepuppy-video-progress.js" // codepuppy(#1775)
-import type { VideoProgress } from "@opencode/schema/codepuppy-video-progress"
+import { withCallProgress } from "./codepuppy-video-progress.js" // codepuppy(#1775, I-02)
+import type { ToolCallProgress } from "@opencode/schema/codepuppy-video-progress"
 import {
   connectorLaunchHost,
   isConnectorLaunchFailure,
@@ -223,7 +223,7 @@ export interface Connection {
       readonly args?: Record<string, unknown>
       readonly sessionID?: Session.ID
     } & PerRequest,
-    videoProgress?: (update: VideoProgress) => Promise<void>, // codepuppy(#1775): callback is not request data
+    progress?: (update: ToolCallProgress) => Promise<void>, // codepuppy(#1775, I-02): callback is not request data
   ) => Effect.Effect<CallToolResult, Error>
   readonly onClose: (callback: (reason: string) => void) => void
   readonly onSessionExpired: (callback: () => void) => void
@@ -616,10 +616,10 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
             { signal: claim(signal, input), timeout: execution },
           ),
         ),
-      callTool: (input, videoProgress) => {
+      callTool: (input, progress) => {
         const call = Effect.tryPromise({
           try: (signal) => {
-            const run = (meta: Record<string, string | number>, callSignal: AbortSignal) => withVideoProgress(callSignal, videoProgress, (onprogress) => client.callTool(
+            const run = (meta: Record<string, string | number>, callSignal: AbortSignal) => withCallProgress(callSignal, progress, (onprogress) => client.callTool(
               {
                 name: input.name,
                 arguments: input.args ?? {},

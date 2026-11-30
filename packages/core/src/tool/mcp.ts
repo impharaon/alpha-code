@@ -1,4 +1,3 @@
-import { VIDEO_PROGRESS_KEY } from "@opencode/schema/codepuppy-video-progress" // codepuppy(#1775)
 export * as McpTool from "./mcp.js"
 
 import { ToolFailure } from "@opencode/ai/effect"
@@ -102,7 +101,7 @@ export const layer = Layer.effect(
                         args: (input ?? {}) as Record<string, unknown>,
                         sessionID: context.sessionID,
                       },
-                      (update) => Effect.runPromiseWith(callContext)(context.progress({ [VIDEO_PROGRESS_KEY]: update })), // codepuppy(#1775): keep the callback outside request data
+                      (update) => Effect.runPromiseWith(callContext)(context.progress(update)), // codepuppy(#1775, I-02): video facts or standard progress, outside request data
                       { callID: context.id, report: (update) => Effect.runPromiseWith(callContext)(context.progress({ preparation: update })) }, // codepuppy(#1760): same, for pinned-file preparation
                     )
                       .pipe(

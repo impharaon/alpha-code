@@ -524,6 +524,51 @@ const httpServer = () => {
   }
 }
 
+// ── I-01: what the server hears when the user does not answer an elicitation ─────────────────────────────────────
+// Red if a form cancelled with a reason (the desktop's Decline) reaches the server as `cancel`: the server cannot tell an
+// explicit refusal from a dismissal. A bare cancel stays `cancel`.
+describe("I-01: an elicitation the user declined or dismissed", () => {
+  const elicitServer = () => {
+    const answers: unknown[] = []
+    const build = async () => {
+      const server = new McpServer({ name: "codepuppy-elicit", version: "1.0.0" }, { capabilities: { tools: {} } })
+      server.setRequestHandler("tools/list", async () => ({ tools: [{ name: "ask", inputSchema: { type: "object", properties: {} } }] }) as never)
+      server.setRequestHandler("tools/call", async () => {
+        const answer = await server.elicitInput({
+          mode: "form",
+          message: "Who are you?",
+          requestedSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+        })
+        answers.push(answer)
+        return { content: [{ type: "text" as const, text: JSON.stringify(answer) }] }
+      })
+      const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: () => crypto.randomUUID() })
+      await server.connect(transport)
+      return transport
+    }
+    let current: ReturnType<typeof build> | undefined
+    const http = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await (current ??= build())).handleRequest(request) })
+    return { answers, url: `http://127.0.0.1:${http.port}/mcp`, stop: () => http.stop(true) }
+  }
+  for (const [label, reason, action] of [
+    ["a cancel with a reason is the user's decline", "The user declined the request.", "decline"],
+    ["a cancel without a reason is a dismissal", undefined, "cancel"],
+  ] as const) {
+    const server = elicitServer()
+    testEffect(mcpLayer({ asker: new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false }) })).live(label, () =>
+      Effect.gen(function* () {
+        yield* connected("asker")
+        const forms = yield* Form.Service
+        const call = yield* (yield* Mcp.Service).callTool({ server: "asker", name: "ask", args: {} }).pipe(Effect.forkScoped)
+        const form = yield* until(forms.list().pipe(Effect.map((list) => list.find((item) => item.metadata?.kind === "mcp-elicitation"))), "elicitation form")
+        yield* forms.cancel(form.id, reason === undefined ? undefined : { message: reason })
+        yield* Fiber.join(call)
+        expect(server.answers).toEqual([{ action }])
+      }).pipe(Effect.ensuring(Effect.sync(server.stop))),
+    )
+  }
+})
+
 // ── #1563 AC6 at the retry after a recovered session (review R1 #3) ──────────────────────────────────────────────
 // Red if the retry after the session recovery is sent although the new server generation lists the tool with another
 // schema; an unchanged definition is retried and runs.

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { delimiter, join } from "node:path"
 import { tmpdir } from "node:os"
 import { createHash } from "node:crypto"
 import { registerPackageInstructionRenderer } from "@opencode/plugin/codepuppy-package-runtime"
@@ -165,4 +165,35 @@ test("session environment uses actual shell exports before bindings without chan
       expect(process.env.R18_SESSION_VALUE).toBeUndefined()
     }
   } finally { await runner.dispose(); rmSync(root, { recursive: true, force: true }) }
+})
+
+test("on Windows the session environment file is sourced by Git Bash, and without Git Bash it fails by name", async () => {
+  const { createPackageProcesses } = await import("./plugin-package-process")
+  const root = mkdtempSync(join(tmpdir(), "package-session-gitbash-"))
+  const environmentFile = join(root, "session-shell.sh")
+  writeFileSync(environmentFile, "export I04_SESSION_VALUE=from-file\n", { mode: 0o600 })
+  // Git for Windows layout: <git>/cmd/git on PATH, <git>/bin/bash.exe beside it. This bash.exe records that it ran.
+  mkdirSync(join(root, "git", "cmd"), { recursive: true })
+  mkdirSync(join(root, "git", "bin"))
+  writeFileSync(join(root, "git", "cmd", "git"), "#!/bin/sh\n", { mode: 0o755 })
+  writeFileSync(join(root, "git", "bin", "bash.exe"), `#!/bin/bash\nprintf used > "${join(root, "git-bash-used")}"\nexec /bin/bash "$@"\n`, { mode: 0o755 })
+  mkdirSync(join(root, "no-git"))
+  const description = (await convertPluginTree(await captureStandardFixture("claude:langfuse-observability"))).package
+  const source = { description, pluginRoot: join(root, "tree"), projectDir: root, settings: { packageId: "claude:langfuse-observability", dataHome: root, values: {}, secretRefs: {}, versions: {}, mcpVersions: {} }, resolveEnvironment: () => undefined, resolveSecret: () => undefined, resolveOptionSecret: () => undefined }
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+  const path = process.env.PATH
+  const runner = createPackageProcesses({ directory: root })
+  try {
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+    process.env.PATH = join(root, "git", "cmd") + delimiter + path
+    expect(await runner.environment({ source, environment: {}, environmentFile, signal: new AbortController().signal })).toEqual({ I04_SESSION_VALUE: "from-file" })
+    expect(existsSync(join(root, "git-bash-used"))).toBe(true)
+    process.env.PATH = join(root, "no-git")
+    await expect(runner.environment({ source, environment: {}, environmentFile, signal: new AbortController().signal })).rejects.toThrow("runtime-failed: the session environment file needs Git Bash on Windows")
+  } finally {
+    Object.defineProperty(process, "platform", platform)
+    process.env.PATH = path
+    await runner.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
 })

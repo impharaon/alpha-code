@@ -2,6 +2,7 @@ import { Effect, ManagedRuntime, Redacted, Stream } from "effect"
 import { ChildProcess } from "effect/process"
 import { AppProcess } from "../../util/src/process"
 import { LayerNode } from "../../util/src/effect/layer-node"
+import { ShellSelect } from "../../core/src/shell/select"
 import { bindPackageShellCommand, type RuntimeLocation } from "@opencode/plugin/codepuppy-package-runtime"
 import { pluginProcessConfig } from "../../ui-mac/src/shared/plugin-mcp-config"
 import type { Text } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-package"
@@ -15,6 +16,11 @@ type PackageProcessInput = {
   signal: AbortSignal
 }
 
+/** CLAUDE_ENV_FILE holds POSIX-shell exports (Claude Code sources it in bash; on Windows that bash is Git Bash). PowerShell and cmd cannot source it. */
+function sessionEnvironmentShell() {
+  return process.platform === "win32" ? ShellSelect.gitbash() : "bash"
+}
+
 /** Source/value binding stays in core; AppProcess owns the only spawn, stdin and cancellation path. */
 export function createPackageProcesses(location: RuntimeLocation) {
   const runtime = ManagedRuntime.make(LayerNode.compile(AppProcess.node))
@@ -22,9 +28,11 @@ export function createPackageProcesses(location: RuntimeLocation) {
     if (!input.environmentFile || Bun.file(input.environmentFile).size === 0) return {}
     const config = pluginProcessConfig(input.source)
     const owned = config.environment()
+    const shell = sessionEnvironmentShell()
+    if (!shell) throw Error("runtime-failed: the session environment file needs Git Bash on Windows; install Git for Windows")
     const result = await runtime.runPromise(Effect.gen(function* () {
       const processes = yield* AppProcess.Service
-      return yield* processes.run(ChildProcess.make("bash", ["-c", '"$(command -p -v env)" -0; printf "\\0"; . "$1" >/dev/null; "$(command -p -v env)" -0', "package-session-environment", input.environmentFile!], {
+      return yield* processes.run(ChildProcess.make(shell, ["-c", '"$(command -p -v env)" -0; printf "\\0"; . "$1" >/dev/null; "$(command -p -v env)" -0', "package-session-environment", input.environmentFile!], {
         cwd: input.source.projectDir, extendEnv: true, env: { ...owned, ...input.environment },
       }), { signal: input.signal, timeout })
     }))

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
-import { officeRuntimePython } from "./office-advisories"
+import { officeRuntimePython } from "@opencode/util/codepuppy-document"
 
 export const DOCUMENT_ASSET_BUILD_DIR = join("native", "document-assets", "build")
 export const OFFICE_RUNTIME_BUILD_DIR = join("native", "office-runtime", "build")

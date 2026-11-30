@@ -33,6 +33,7 @@ let failDownload = false
 let alterDirectFeed = false
 const requests: string[] = []
 const dialogs: { message: string }[] = []
+const errorBoxes: { title: string; content: string }[] = []
 const { SemVer } = createRequire(createRequire(import.meta.url).resolve("electron-updater"))("semver") as {
   SemVer: new (value: string) => { compare(value: string): number }
 }
@@ -103,7 +104,7 @@ const autoUpdater = {
 mock.module("electron", () => {
   const electron = {
     app: { get isPackaged() { return packaged }, getVersion: () => currentVersion, getPath: () => tmpdir() },
-    dialog: { showErrorBox() {}, showMessageBox: async (options: { message: string }) => { dialogs.push(options); return { response: 1 } } },
+    dialog: { showErrorBox(title: string, content: string) { errorBoxes.push({ title, content }) }, showMessageBox: async (options: { message: string }) => { dialogs.push(options); return { response: 1 } } },
     net: { async fetch(url: string) {
       requests.push(url)
       return url.endsWith(".sig") ? new Response(signature, { status: signatureStatus }) : new Response(body)
@@ -116,6 +117,13 @@ mock.module("electron-updater", () => ({ default: { autoUpdater }, autoUpdater }
 const windowCloseModule = await import("./window-close")
 const darwinWindowClose = windowCloseModule.createWindowClose("darwin")
 mock.module("./window-close", () => ({ ...windowCloseModule, windowClose: darwinWindowClose }))
+// constants.ts computes UPDATER_ENABLED once from app.isPackaged at import; re-mock it with `packaged` so the unpackaged
+// case takes the real disabled path instead of the feed-mapping error dialog.
+function setPackaged(value: boolean) {
+  packaged = value
+  mock.module("./constants", () => ({ CHANNEL: "prod", UPDATER_ENABLED: value }))
+}
+setPackaged(true)
 mock.module("./logging", () => ({ getLogger: () => ({ log() {}, warn() {}, error() {} }) }))
 mock.module("./store", () => ({ getStore: () => ({ get: () => record, set(_key: string, value: { version: string }) { record = value }, delete() { record = undefined } }) }))
 mock.module("../../../../docs/contracts/desktop-release-manifest.trust.json", () => ({ default: trust }))
@@ -133,7 +141,7 @@ beforeEach(() => {
   updateAvailable = false
   version = "0.3.0"
   currentVersion = "0.2.7"
-  packaged = true
+  setPackaged(true)
   record = undefined
   downloads = 0
   installs = 0
@@ -141,6 +149,7 @@ beforeEach(() => {
   alterDirectFeed = false
   requests.length = 0
   dialogs.length = 0
+  errorBoxes.length = 0
   signatureStatus = 200
   Object.defineProperty(process, "platform", { value: "darwin", configurable: true })
   __resetCodePuppyEnvironmentForTests()
@@ -183,13 +192,13 @@ test.each(["impharaon/alpha-code", "jinjunnn/alpha-code"])("签名发行清单:�
   const controller = setupAutoUpdater(async () => {})
   expect(await controller.check()).toEqual({ status: "ready", version })
   expect(downloads).toBe(1)
-  expect(requests).toContain(`https://${RELAY}/jinjunnn/alpha-code/releases/download/v${version}/codepuppy-release-manifest.json`)
-  expect(requests).toContain(`https://${RELAY}/jinjunnn/alpha-code/releases/download/v${version}/codepuppy-release-manifest.json.sig`)
+  expect(requests).toContain(`https://${RELAY}/impharaon/alpha-code/releases/download/v${version}/codepuppy-release-manifest.json`)
+  expect(requests).toContain(`https://${RELAY}/impharaon/alpha-code/releases/download/v${version}/codepuppy-release-manifest.json.sig`)
   await controller.install()
   expect(installs).toBe(1)
 })
 
-test.each(["unsigned", "missing-signature", "tampered", "unknown-key", "beta", "dev", "downgrade", "equal", "foreign-repo", "version-mismatch", "invalid-version", "feed-digest", "feed-size", "feed-url", "missing-files"])(
+test.each(["unsigned", "missing-signature", "tampered", "unknown-key", "beta", "dev", "downgrade", "equal", "foreign-repo", "version-mismatch", "invalid-version", "feed-digest", "feed-size", "feed-url", "missing-files", "manual-only", "blockmap"])(
   "签名发行清单拒绝 %s,不下载也不安装", async (bad) => {
     updateAvailable = true
     if (bad === "beta" || bad === "dev") manifest.channel = bad
@@ -199,6 +208,9 @@ test.each(["unsigned", "missing-signature", "tampered", "unknown-key", "beta", "
     if (bad === "downgrade") version = manifest.version = "0.2.6"
     if (bad === "equal") version = manifest.version = currentVersion
     if (bad === "invalid-version") version = manifest.version = "not-semver"
+    // The feed still lists this artifact, but the signed manifest says it is not an updater payload.
+    if (bad === "manual-only") manifest.artifacts[0].manualDownloadOnly = true
+    if (bad === "blockmap") manifest.artifacts[0].kind = "blockmap"
     manifest.releaseTag = `v${manifest.version}`
     signedManifest()
     if (bad === "unsigned") signature = ""
@@ -261,10 +273,11 @@ test("生产 Windows 未获正式签名:启动/检查/安装均不下载执行,�
 
 test("未打包 Windows 开发 harness 保持 disabled,不误套生产手动下载保护", async () => {
   Object.defineProperty(process, "platform", { value: "win32", configurable: true })
-  packaged = false
+  setPackaged(false)
   __resetCodePuppyEnvironmentForTests()
   initCodePuppyEnvironment({ isPackaged: false, channel: "prod", appDataDir: appData, env: {} })
   const controller = setupAutoUpdater(async () => {})
   expect(await controller.check()).toEqual({ status: "disabled" })
   expect(feeds).toHaveLength(0)
+  expect(errorBoxes).toEqual([])
 })

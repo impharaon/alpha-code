@@ -5,8 +5,8 @@ summary: Option B 的宿主代码准入、独立自动化引擎、完整性绑�
 kind: tech-design
 status: draft
 version: 3
-spec: "alpha-work:INT-mcp-and-plugin-platform I-06 (U-02/U-03)"
-spec_version: e0eebb026901837688e1a713ba29f797976ec36c
+spec: spec.md
+spec_version: 0
 review:
   rounds: 2              # 第 1 轮 Gemini 4 Neon 跨家族审计 REVISE(5B/4M/3m),v2 处置;第 2 轮聚焦复审确认其全部关闭、新发现 2B/1M/3m,v3 逐条处置见 §10,待复审
   reviewed_sha: "6e6dbc7d37"
@@ -19,11 +19,12 @@ last_reviewed: 2026-11-30
 
 ## 1. 基线
 
+- 用户可见规格：[OpenCode JS/TS 运行时插件托管规格 v0](spec.md)（`draft`），与配套 `docs/design/2026-11-30-js-runtime-plugin-ux/frame.html` 一起待 owner 批准；当前工作树尚无帧文件，待 UX 任务补齐版本引用。本设计保持 `status: draft`，不以 ADR 签署代替规格与界面批准。
 - 产品依据：[已接受意图 I-06、I-08、I-09](https://github.com/impharaon/alpha-work/blob/e0eebb026901837688e1a713ba29f797976ec36c/docs/intents/INT-mcp-and-plugin-platform.md)，[U-02/U-03 原话](https://github.com/impharaon/alpha-work/blob/e0eebb026901837688e1a713ba29f797976ec36c/docs/intents/originals/INT-mcp-and-plugin-platform.chat.md#u-03)。U-03：「选 b，确认。」四道护栏按 I-06 原文执行。
 - 运行权限依据：[alpha-work:INT-safety I-71（Scheme B）](https://github.com/impharaon/alpha-work/blob/e0eebb026901837688e1a713ba29f797976ec36c/docs/intents/INT-safety.md)：后台自动化仅 Auto；其他第三方扩展子进程在所有档位始终沙盒运行。
 - 账本与 IR 依据：S11 单一插件包格式与单一包账本设计 `docs/specs/plugin-package-v2-and-config-4layer/design.md`（本仓分支 `design/plugin-pkg-v2-and-config-4layer` @ `0faf7e5644`，draft，round 1 已修订；该提交尚未推送，故不给链接）。本稿**只对其 §4.2 IR、§4.3 DDL、§4.5 上报通道做增量**（§4.2），不另建类型族或表。
 - 代码勘察基线：`alpha-code@6e6dbc7d37`（与 `ce806350d1` 之间只有本特性的两次文档提交，`git diff --stat ce806350d1 6e6dbc7d37` 只列 3 个文档文件）。本稿覆盖 brief 的 D1 ADR、D2 生命周期、D3 四护栏、D4 平台协调、D5 分工/验证；不虚构 SPEC 或 AC 编号，不重做 S4a 声明式半片。
-- **冻结前置（缺一不得升 `approved`）**：① owner 签署 [ADR 修订草案](../../decisions/ADR-040-host-code-amendment.md) v3；② 本特性用户可见部分（风险页、列表标签、隔离与恢复状态、各写通道的拒绝表现）先按 `delivery-spec` 写成 `docs/specs/opencode-js-runtime-plugins/spec.md` 并获批，再按 `delivery-ux` 出渲染稿并获批；③ 独立复审本稿 v3。§4.3 的文案与流程在 ②之前只是**提议**，不是冻结项；本稿冻结的是 main/Core 的契约与失败语义。本提交不改生产代码、现行 ADR、Issue 或 Project。
+- **冻结前置（缺一不得升 `approved`）**：① owner 签署 [ADR 修订草案](../../decisions/ADR-040-host-code-amendment.md) v3（2026-11-30 签署已记录于该稿）；② 本特性用户可见部分（风险页、列表标签、隔离与恢复状态、各写通道的拒绝表现）以 [规格 v0](spec.md)（`draft`）及配套 UX 渲染稿一起送 owner 批准；③ 独立复审本稿 v3。§4.3 的文案与流程在 ②之前只是**提议**，不是冻结项；本稿冻结的是 main/Core 的契约与失败语义。本提交不改生产代码、现行 ADR、Issue 或 Project。
 
 ## 2. 地面真相
 

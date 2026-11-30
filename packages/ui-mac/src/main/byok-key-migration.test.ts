@@ -1,3 +1,5 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
+import { cleanupLegacyLayout } from "./layout-cleanup"
 // REQ-237 `#1556` AC5(方案 §2.3 读者迁移表 / I11)—— 迁移前已配置的 BYOK Key 在目录格式迁移后仍然可用。
 //
 // 迁移把 `keyEnv` / `baseURL` / `compat` 从随包目录搬进 App 内置适配器表(byok-adapters.ts),随包 BYOK 段改成
@@ -63,6 +65,7 @@ beforeAll(() => {
   fs.mkdirSync(process.env.CODEPUPPY_GLOBAL_DIR, { recursive: true })
   process.env.OPENCODE_CONFIG_DIR = path.join(root, "config-dir")
   fs.mkdirSync(process.env.OPENCODE_CONFIG_DIR, { recursive: true })
+  configureMainEngineStorage(userData, process.env.OPENCODE_CONFIG_DIR)
 })
 
 afterAll(() => {
@@ -85,6 +88,7 @@ test("`#1556` AC5:迁移前已存的 BYOK Key → 物化为密钥文件、注入
   fs.mkdirSync(path.dirname(keyFile), { recursive: true, mode: 0o700 })
   fs.writeFileSync(keyFile, STORED_KEY, { mode: 0o600 })
 
+  cleanupLegacyLayout({ userDataPath: userData, appDataPath: path.join(root, "appData"), environment: "dev", log: () => {} })
   // ② 新版启动:读金库 → 按适配器表的 Key 名注入 main env → fork 前物化 → 钉住目录 → 装配引擎配置。
   initByokKeys(userData)
   expect(getByokKey("deepseek")).toBe(STORED_KEY)

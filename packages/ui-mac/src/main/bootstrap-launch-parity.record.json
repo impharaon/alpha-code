@@ -642,7 +642,7 @@
             "type": "remote",
             "url": "http://<cloud>/mcp",
             "headers": {
-              "Authorization": "Bearer {file:<root>/parity-userdata/codepuppy-secrets/CODEPUPPY_MCP_TOKEN}"
+              "Authorization": "Bearer {file:<root>/parity-userdata/credentials/secrets/CODEPUPPY_MCP_TOKEN}"
             },
             "oauth": false,
             "codemode": false
@@ -654,7 +654,7 @@
               "<repo>/packages/ui-mac/resources/video-mcp/server.js",
               "{workspace}",
               "--cache-root",
-              "<root>/parity-userdata/connector-runtime/first-party-cache/video"
+              "<root>/parity-userdata/runtimes/connector-runtime/first-party-cache/video"
             ],
             "environment": {},
             "enabled": true,

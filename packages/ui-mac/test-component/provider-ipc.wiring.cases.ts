@@ -1,3 +1,4 @@
+import { layoutPaths } from "../src/main/user-data-layout"
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // provider-ipc wiring (REQ-226 `#1343`, R1 audit finding 1 + R2 blocker) — run by src/main/subprocess-cases.test.ts
 // in a SUBPROCESS, because `mock.module("electron")` is process-global (same reason as app-version-ipc.wiring).
@@ -90,8 +91,8 @@ beforeEach(() => {
   process.env.CODEPUPPY_GLOBAL_DIR = path.join(fs.realpathSync(tmp), "codepuppy-state", "env", "dev")
   fs.mkdirSync(process.env.CODEPUPPY_GLOBAL_DIR, { recursive: true })
   process.env.OPENCODE_CONFIG_DIR = tmp
-  configureMainEngineStorage(tmp,tmp)
   userData = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-provider-ipc-userdata-"))
+  configureMainEngineStorage(userData,tmp)
   notified = 0
   refreshes = 0
   clearByokKeys()
@@ -200,7 +201,7 @@ describe("providers-set-key — re-entering a key retires ONLY the legacy plaint
   // `#1392`:providers-add / providers-remove 走真源文件(<casBaseRoot>/custom-providers/<env>.json),codepuppy.jsonc 不参与 ——
   // 即使 codepuppy.jsonc 里躺着同名旧块,添加与删除都不碰它(基线 I3:旧记录只忽略 + 一行日志,server.ts)。
   test("⑤ providers-add writes the truth file, providers-remove goes store → truth → refresh; codepuppy.jsonc is never written", async () => {
-    const truth = path.join(fs.realpathSync(tmp), "codepuppy-state", "custom-providers", "dev.json")
+    const truth = layoutPaths(userData).customProviders
     const old = { "my-endpoint": { options: { baseURL: "https://stale.invalid/v1", apiKey: "alpha-keychain" } } }
     writeProviders(primary(), old)
     const before = fs.readFileSync(primary(), "utf8")

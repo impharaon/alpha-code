@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { expect, mock, test } from "bun:test"
 import fs from "node:fs"
@@ -16,7 +17,7 @@ const name = "fence-route"
 // Keep engine temporary writes together; route state is separately placed outside temp roots.
 process.env.TMPDIR = path.join(sandbox.root, `${name}-state`, "codepuppy-state", "env", "dev", "test-tmp")
 fs.mkdirSync(process.env.TMPDIR, { recursive: true })
-const userDataPath = path.join(sandbox.root, `${name}-userdata`)
+const userDataPath = path.join(process.env.CODEPUPPY_TEST_ROUTE_FENCE_APP_DATA!, "user-data")
 mockElectron(() => ({ app: { isPackaged: false, on: () => {}, off: () => {}, getPath: () => userDataPath, getVersion: () => "test" }, BrowserWindow: class {}, dialog: {}, ipcMain: { handle: () => {} }, utilityProcess: { fork: () => { throw new Error("fixture fork required") } } }))
 mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mock.module("./logging", () => ({ getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {} }), write: () => {}, rotateServerLogs: () => {} }))
@@ -45,7 +46,7 @@ test("F1 actual generation profile: engine reads main's atomic route; child writ
   delete process.env.CODEPUPPY_BASE_URL
   delete process.env.CODEPUPPY_CLOUD_MCP_URL
   for (const key of ["WEB", "PLATFORM", "ACCOUNT", "CLOUD", "MCP"]) delete process.env[`CODEPUPPY_${key}_URL`]
-  const environment = initCodePuppyEnvironment({ userDataPath: process.env.CODEPUPPY_TEST_ROUTE_FENCE_APP_DATA! + "/userData", isPackaged: false, channel: "dev", appDataDir: process.env.CODEPUPPY_TEST_ROUTE_FENCE_APP_DATA!, homeDir: sandbox.home })
+  initCodePuppyEnvironment({ userDataPath: userDataPath, isPackaged: false, channel: "dev", appDataDir: process.env.CODEPUPPY_TEST_ROUTE_FENCE_APP_DATA!, homeDir: sandbox.home })
   const model = scriptedModel()
   const originalFetch = globalThis.fetch
   const sent: string[] = []
@@ -66,7 +67,7 @@ test("F1 actual generation profile: engine reads main's atomic route; child writ
   initEndpoints(userDataPath, () => {})
   const ref = endpointRouteRef()!
   const file = ref.slice(6, -1)
-  const host = codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL, databasePath: path.join(sandbox.data, "opencode", "fence-route.db"), directModelProxyBaseURL: `${CODEPUPPY_ENDPOINTS.platform}/v1`, routeRef: ref })
+  const host = codepuppyEngine({ sandbox, name, userDataPath, modelBaseURL: model.baseURL, databasePath: path.join(sandbox.data, "codepuppy", "dev", "opencode", "fence-route.db"), directModelProxyBaseURL: `${CODEPUPPY_ENDPOINTS.platform}/v1`, routeRef: ref })
   process.env.CODEPUPPY_BASE_URL = model.baseURL
   process.env.CODEPUPPY_API_KEY = `sk-cp-${name}`
   process.env.CODEPUPPY_USER_WORKSPACE_DIR = host.projectDirectory
@@ -78,9 +79,9 @@ test("F1 actual generation profile: engine reads main's atomic route; child writ
   await generation.listener.stop()
   expect(start?.bootstrap.platform.routeRef).toBe(ref)
   expect(start?.fence.profile).toBeDefined()
-  expect(file.startsWith(environment.casBaseRoot + path.sep)).toBe(true)
-  expect(file.startsWith(userDataPath + path.sep)).toBe(false)
-  expect(file.startsWith(environment.mutableRoot + path.sep)).toBe(false)
+  expect(file).toBe(layoutPaths(userDataPath).endpointRoute)
+  expect(file.startsWith(userDataPath + path.sep)).toBe(true)
+  expect(file.startsWith(layoutPaths(userDataPath).engine + path.sep)).toBe(true)
   expect(fs.readFileSync(file, "utf8")).toBe("preferred")
   // SPEC-stored-credentials-fence: server.ts's planProductionFence fed C1 — this generation's credential stores are in the profile, last
   expect(processFenceWriteRules(start!.fence.profile).deny).toContainEqual({ kind: "subpath", value: path.join(fs.realpathSync.native(userDataPath), "credentials") })

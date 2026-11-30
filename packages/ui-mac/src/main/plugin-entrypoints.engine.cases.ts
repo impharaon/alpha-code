@@ -157,7 +157,7 @@ beforeAll(async () => {
   root = codepuppyBootstrap().paths.globalRoot
   const { initCodePuppyEnvironment, environmentFromMutableRoot } = await import("./codepuppy-environment")
   delete process.env.CODEPUPPY_GLOBAL_DIR
-  initCodePuppyEnvironment({ userDataPath: sandbox.root + "/userData", isPackaged: false, channel: "dev", appDataDir: sandbox.root, baseRoot: environmentFromMutableRoot(root)!.casBaseRoot, homeDir: sandbox.home })
+  initCodePuppyEnvironment({ userDataPath: host.userData, isPackaged: false, channel: "dev", appDataDir: sandbox.root, baseRoot: environmentFromMutableRoot(root)!.casBaseRoot, homeDir: sandbox.home })
   // main creates the default workspace before every fork (server.ts, the fence planner's `defaultWorkspace`); its managed MCP
   // convergence (ext-ipc) addresses that directory, and a location reload cannot rebuild a Location whose directory is missing.
   const { ensureUserWorkspaceDir } = await import("./codepuppy-user-workspace")
@@ -325,8 +325,8 @@ test("BC5 standalone official Registry GitHub uses main-owned credentials, runti
   if (!account.ok) throw Error(account.reason)
   expect(account.items).toMatchObject([{ kind: "secret", saved: false }])
   expect(await invoke("ext-save-package-secrets", { packageId, secrets: { [account.items[0]!.prerequisiteId]: TOKEN } })).toMatchObject({ ok: true })
-  const { USER_DATA_LAYOUT } = await import("./user-data-layout")
-  const secretRoot = join(host.userData, USER_DATA_LAYOUT.mcpSecrets)
+  const { layoutPaths } = await import("./user-data-layout")
+  const secretRoot = layoutPaths(host.userData).mcpSecrets
   const tokenFiles: string[] = []
   const scan = (directory: string): void => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {

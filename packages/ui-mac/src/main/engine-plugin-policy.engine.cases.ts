@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 // #1713 / ADR-040 后果 4:项目来源的引擎插件跟随生产信任记录;用户全局来源照 OpenCode 原样加载。
@@ -28,7 +29,7 @@ const engines: Array<{ close: () => Promise<void> }> = []
 const root = path.join(sandbox.root, "cp-1713-plugins")
 const userData = path.join(root, "userdata")
 const ext = path.join(root, "app", "codepuppy-ext")
-const globalRoot = path.join(root, "state", "codepuppy-state", "env", "dev")
+const globalRoot = layoutPaths(userData).engine
 const global = path.join(sandbox.home, ".config", "opencode")
 
 const llm = Bun.serve({
@@ -71,8 +72,8 @@ beforeAll(async () => {
   write(path.join(global, "plugins", "denied.js"), probe("global-user-denied", "cp1713.global-user-denied"))
   write(path.join(sandbox.home, ".opencode", "plugins", "h.js"), probe("home-file", "cp1713.home-file"))
   write(path.join(root, "factory", "cp-1713-factory-skill", "SKILL.md"), "---\nname: cp-1713-factory-skill\ndescription: factory probe\n---\n\nprobe\n")
-  publishTestBootstrap({ globalRoot, userData, engineConfigDirectory: global, engine: { filewatcher: false }, factoryDirs: [path.join(root, "factory")] })
-  write(path.join(globalRoot, "..", "..", "custom-providers", "dev.json"), JSON.stringify({ v: 1, providers: [{ id: "cp-1713-model", name: "Probe", compat: "openai", baseURL: `http://127.0.0.1:${llm.port}/v1`, models: ["m"] }] }))
+  publishTestBootstrap({ registryChannel: "dev", globalRoot, userData, engineConfigDirectory: global, engine: { filewatcher: false }, factoryDirs: [path.join(root, "factory")] })
+  write(layoutPaths(userData).customProviders, JSON.stringify({ v: 1, providers: [{ id: "cp-1713-model", name: "Probe", compat: "openai", baseURL: `http://127.0.0.1:${llm.port}/v1`, models: ["m"] }] }))
   write(secretFilePath(userData, customProviderSecretName("cp-1713-model")), "sk-cp-1713-probe")
 })
 

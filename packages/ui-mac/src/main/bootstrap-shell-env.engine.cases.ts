@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 // `#1698` R33:随包技能交给模型的 shell 命令仍使用 $CODEPUPPY_GLOBAL_DIR。真实引擎 + 真 ext + 模型桩发起一次真实 shell 工具调用,
 // 回显 0.2.0 上观察到的全局根和三份技能使用的路径;进程本身前后都没有这个键。夹具来自实际随包内容:
 // resources/factory-skills/customize-codepuppy/SKILL.md:17、agent-creator/SKILL.md:70、integrate-project/SKILL.md:22。
@@ -16,7 +17,7 @@ test("随包技能的 shell 路径与 0.2.0 相同;变量只进入工具子进�
   delete process.env.CODEPUPPY_GLOBAL_DIR
   const model = scriptedModel()
   const host = codepuppyEngine({ sandbox, name: "shell-r33", modelBaseURL: model.baseURL })
-  const expected = path.join(sandbox.root, "shell-r33-state", "codepuppy-state", "env", "dev")
+  const expected = layoutPaths(path.join(sandbox.root, "shell-r33-userdata")).engine
   expect(createSidecarEnv({ ...process.env, CODEPUPPY_GLOBAL_DIR: expected })).not.toHaveProperty("CODEPUPPY_GLOBAL_DIR")
   expect(process.env.CODEPUPPY_GLOBAL_DIR).toBeUndefined()
   const engine = await host.start()

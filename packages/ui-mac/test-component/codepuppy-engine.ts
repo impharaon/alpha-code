@@ -170,6 +170,7 @@ async function nativeSyncReply(message: unknown) {
 export type HostOptions = {
   sandbox: EngineSandbox
   name: string
+  userDataPath?: string
   modelBaseURL: string
   egressProxy?: string
   directModelProxyBaseURL?: string
@@ -248,7 +249,7 @@ export type Running = {
 /** 准备一台 Code Puppy 的嵌入式引擎;`start()` 可以在同一个库与配置上起多次(停掉之后再起 = 重启)。 */
 export function codepuppyEngine(options: HostOptions) {
   const { sandbox, name } = options
-  const userData = path.join(sandbox.root, `${name}-userdata`)
+  const userData = options.userDataPath ?? path.join(sandbox.root, `${name}-userdata`)
   const globalRoot = layoutPaths(userData).engine
   fs.mkdirSync(globalRoot, { recursive: true })
   // `#1698`:sidecar 在注入、装 ext 之前发布启动文档(R14):全局根、平台节点地址(这里指向模型桩)与平台凭据的 {file:} 引用(ext 的

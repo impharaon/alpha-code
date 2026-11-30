@@ -1,3 +1,4 @@
+import { layoutPaths } from "../src/main/user-data-layout"
 // SPEC-stored-credentials-fence AC-04 / BR-04(DESIGN-stored-credentials-fence §1 (d)、§4.1 resolveConnectorLeaf、§6 E10 后半)的真入口证明。
 // 宿主:嵌进 sidecar 的那台 OpenCode 2,配置是生产 `injectCodePuppyConfig` 的产物,装着真 ext(test-component/codepuppy-engine.ts)。
 // 用户在设置里启用连接器 = 生产持久写(setInstallStateByKey)+ main 的唯一运行时入口 createManagedMcpConvergence(与 ext-ipc 同一顺序)。
@@ -57,8 +58,8 @@ type Body = { config: { environment?: Record<string, string>; headers?: Record<s
 test("AC-04: enabling connectors in settings substitutes only each connector's own credential in its exact spelling; symlink / relative / case-variant / firmlink spellings, another connector's token, the platform credential and a BYOK key all reach the engine as empty strings, and the log names them without values", async () => {
   const name = "leaf-alias"
   const userData = path.join(sandbox.root, `${name}-userdata`)
-  const stateRoot = path.join(sandbox.root, `${name}-state`, "codepuppy-state")
-  const root = path.join(stateRoot, "env", "dev")
+  const stateRoot = layoutPaths(userData).state
+  const root = layoutPaths(userData).engine
   fs.mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root // main's own view of the environment root (the remote truth lookup reads it)
 
@@ -83,7 +84,7 @@ test("AC-04: enabling connectors in settings substitutes only each connector's o
   const plain = path.join(workspace, "plain.txt")
   fs.writeFileSync(plain, FAKE.plain)
   const relative = path.relative(process.cwd(), alphaToken)
-  const caseVariant = alphaToken.replace("codepuppy-mcp-secrets", "CODEPUPPY-MCP-SECRETS")
+  const caseVariant = alphaToken.replace("credentials/mcp", "CREDENTIALS/MCP")
   const firmlink = path.join("/System/Volumes/Data", fs.realpathSync.native(alphaToken))
   // Every alias really opens the same file from here (otherwise the refusal below would prove nothing)
   for (const alias of [link, relative, caseVariant, firmlink]) expect(fs.readFileSync(alias, "utf8")).toBe(FAKE.alpha)
@@ -199,7 +200,7 @@ test("AC-04: enabling connectors in settings substitutes only each connector's o
 test("① 审查 R1 第 3 / 7 条、实现期修订 1:连接器自己的令牌读不出(EACCES)⇒ 不带 {file:} 的连接器照常应用;带 {file:} 的照常应用、那个引用为空,不退回无条件读文件", async () => {
   const name = "leaf-unreadable"
   const userData = path.join(sandbox.root, `${name}-userdata`)
-  const root = path.join(sandbox.root, `${name}-state`, "codepuppy-state", "env", "dev")
+  const root = layoutPaths(userData).engine
   fs.mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root
   const own = writeMcpSecretVersioned(userData, "secretc", "v-0000aaaa", "TOKEN", FAKE.alpha)

@@ -1,3 +1,4 @@
+import { configureUserDataPath } from "./user-data-path"
 // REQ-160 AC2(`#1353`)—— 自动化那两个发送入口的判据。
 //
 // 已批稿 `docs/design/2026-09-19-req160-send-blocked-notice/design.md` §3「自动化」一行:
@@ -17,6 +18,7 @@ import { join } from "node:path"
 import type { AutomationTask } from "../shared/automation-types"
 
 const ROOT = fs.mkdtempSync(join(os.tmpdir(), "codepuppy-1353-"))
+configureUserDataPath(ROOT)
 const PROJECT = fs.mkdtempSync(join(os.tmpdir(), "codepuppy-1353-project-"))
 
 /** 引擎侧被调用过什么。断言的核心是它**空着**。 */

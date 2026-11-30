@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 // SPEC-stored-credentials-fence AC-02(功能部分)/ AC-05(DESIGN-stored-credentials-fence §4.2–§4.4、§5,E4 / E6 / E11 / E12)的真引擎证明。
@@ -83,7 +84,7 @@ function channel() {
 
 async function machine(name: string) {
   const userData = path.join(sandbox.root, `${name}-userdata`)
-  const root = path.join(sandbox.root, `${name}-state`, "codepuppy-state", "env", "dev")
+  const root = layoutPaths(path.join(sandbox.root, `${name}-userdata`)).engine
   const dump = path.join(sandbox.root, `${name}-env.jsonl`)
   const token = (version: string, value: string) => {
     const written = writeMcpSecretVersioned(userData, "alpha", version, "TOKEN", value)
@@ -197,7 +198,7 @@ test(`AC-05 / E12:main ${CREDENTIALS_PULL_TIMEOUT_MS / 1000} 秒不回复 ⇒ �
   wire.install()
   expect((await m.load()).token).toBe("FAKE-CRED-alpha-1")
   // the published table now holds alpha-1; rewrite the same file on disk in place (old table ≠ disk)
-  const first = path.join(m.userData, "codepuppy-mcp-secrets", "alpha", "v-0000aaaa", "TOKEN")
+  const first = path.join(m.userData, "credentials", "mcp", "alpha", "v-0000aaaa", "TOKEN")
   fs.writeFileSync(first, "FAKE-CRED-alpha-rewritten")
   wire.drop()
   const started = Date.now()

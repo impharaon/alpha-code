@@ -1,3 +1,4 @@
+import { layoutPaths } from "../src/main/user-data-layout"
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // 独立进程运行：隔离仓内其他测试预先缓存的 Solid server 条件导出。
 import { afterAll, afterEach, describe, expect, mock, setSystemTime, test } from "bun:test"
@@ -1639,9 +1640,9 @@ describe("ModelPickPop production component", () => {
     // 真源位置由 CODEPUPPY_GLOBAL_DIR 逆映射(<base>/env/<env>)得出 —— 与 sidecar 的处境相同。
     process.env.CODEPUPPY_GLOBAL_DIR = join(root, "codepuppy-state", "env", "dev")
     process.env.OPENCODE_CONFIG_DIR = join(root, "xdg")
-    configureMainEngineStorage(root, join(root,"xdg"))
+    configureMainEngineStorage(join(root, "user-data"), join(root,"xdg"))
     const userData = join(root, "user-data")
-    const truthPath = join(root, "codepuppy-state", "custom-providers", "dev.json")
+    const truthPath = layoutPaths(userData).customProviders
     initByokKeys(userData)
     let runtimeModels = [...platformModels]
     let refreshes = 0
@@ -1752,7 +1753,7 @@ describe("ModelPickPop production component", () => {
     tempDirs.push(root)
     process.env.CODEPUPPY_GLOBAL_DIR = join(root, "codepuppy-state", "env", "dev")
     process.env.OPENCODE_CONFIG_DIR = join(root, "xdg")
-    configureMainEngineStorage(root, join(root,"xdg"))
+    configureMainEngineStorage(join(root, "user-data"), join(root,"xdg"))
     initByokKeys(join(root, "user-data"))
     let refreshes = 0
     setProviderLifecycleDeps({
@@ -1794,7 +1795,7 @@ describe("ModelPickPop production component", () => {
     await waitFor(() => expect(dialog().querySelector(".a-csd-status.err")?.textContent).toBe(zh["codepuppy.provider.address.loopback"]))
     // 拒在存密钥之前:库里没有它、真源没建、没 respawn;表单还开着(用户可以改地址再试)
     expect(getByokKey("local-ollama")).toBeUndefined()
-    expect(existsSync(join(root, "codepuppy-state", "custom-providers"))).toBe(false)
+    expect(existsSync(layoutPaths(join(root, "user-data")).customProviders)).toBe(false)
     expect(refreshes).toBe(0)
     expect(dialog().querySelector<HTMLInputElement>('input[placeholder="https://api.example.com/v1"]')?.value).toBe("http://localhost:11434")
     mounted.dispose()

@@ -200,7 +200,7 @@ describe("single-install builders: MCP secret handling and probe verdicts", () =
     expect(item.key).toBe("mcp--demo")
     expect(item.action).toBe("config")
     expect(item.capabilities).toEqual(["codepuppy.secret-prerequisite.v1"])
-    const secretFile = join(userData, "codepuppy-mcp-secrets", "demo", SECRET_VERSION, "A_KEY")
+    const secretFile = join(userData, "credentials", "mcp", "demo", SECRET_VERSION, "A_KEY")
     expect(item.config).toEqual({
       target: join(root, "codepuppy.jsonc"),
       edits: [
@@ -221,7 +221,7 @@ describe("single-install builders: MCP secret handling and probe verdicts", () =
     hooks.populatePrepared!()
     expect(hooks.probePrepared!()).toEqual({ healthy: true, reason: "prepared secret file is missing" })
     expect(readFileSync(secretFile, "utf8")).toBe("PARITY_SECRET_VALUE")
-    expect(readdirSync(join(userData, "codepuppy-mcp-secrets", "demo"))).toEqual([SECRET_VERSION])
+    expect(readdirSync(join(userData, "credentials", "mcp", "demo"))).toEqual([SECRET_VERSION])
     expect(hooks.precondition!()).toEqual({ ok: true })
     // 计划与账本模板都不得携带密钥明文。
     expect(JSON.stringify(plan)).not.toContain("PARITY_SECRET_VALUE")

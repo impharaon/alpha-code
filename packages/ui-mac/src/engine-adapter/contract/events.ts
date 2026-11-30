@@ -7,6 +7,7 @@
 // (codepuppy-app/src/context/global-sync/event-reducer.ts)只读发出的那些,所以按实际发出的形状收窄,不为凑类型补字段。
 import type * as Legacy from "@opencode-ai/client/promise"
 import type * as V1 from "@opencode-ai/sdk/v2/client"
+import type { McpElicitationRequest, McpElicitationSettled } from "./elicitation"
 
 /** SSE:每帧 `data: <JSON>\n\n`,JSON = ContractFrame;directory 为 "global" 表示不属于某个目录。 */
 export type ContractFrame = { directory: string; payload: ContractEvent }
@@ -48,6 +49,9 @@ export type ContractEventMap = {
   "session.status": V1.EventSessionStatus["properties"]
   "session.error": V1.EventSessionError["properties"]
   "session.idle": V1.EventSessionIdle["properties"]
+  // I-01:MCP 服务端要用户输入(规则 2 自声明,contract/elicitation.ts)。settled 对每个结束的表单都发(含提问),消费方按 id 认。
+  "codepuppy.elicitation.asked": McpElicitationRequest
+  "codepuppy.elicitation.settled": McpElicitationSettled
 }
 
 export type ContractEventType = keyof ContractEventMap

@@ -43,6 +43,7 @@ import {
   toV1ModelList,
   toV1ProviderList,
   toV1Queued,
+  toMcpElicitation,
   toV1Question,
   todosOf,
   turnAnchor,
@@ -110,6 +111,9 @@ async function decide(context: SharedContext, input: DecisionInput, success: (re
   const outcome = await context.receipts.decide(approvals(context), input)
   return outcome.type === "receipt" ? success(outcome.receipt) : errorResponse(decisionError(outcome.type, input.requestID))
 }
+
+/** I-01:用户明确拒绝时告诉 MCP 服务端的理由。 */
+const ELICITATION_DECLINED = "The user declined the request."
 
 /** 提问(2.x 表单)的 requestID → sessionID:v1 回答只带 requestID,2.x 要会话。先查列表,再查全局。 */
 async function questionOf(context: SharedContext, requestID: string) {
@@ -548,6 +552,29 @@ export const ROUTES: Translator<Opencode2Engine>["routes"] = {
     const found = await questionOf(context, requestID)
     if (!found) return json({ name: "NotFoundError", data: { message: `Question not found: ${requestID}` } }, { status: 404 })
     await context.api.session.form.cancel({ sessionID: found.sessionID, formID: requestID })
+    return context.reply(true)
+  }),
+
+  // ── I-01:MCP 服务端要用户输入(contract/elicitation.ts)──
+  "GET /codepuppy/elicitation": bind(async (context) => {
+    const forms = await context.api.form.list(at(context))
+    return context.reply(forms.data.flatMap((form) => toMcpElicitation(form) ?? []))
+  }),
+  "POST /codepuppy/elicitation/:requestID/reply": bind(async (context) => {
+    const requestID = context.params.requestID!
+    const form = (await context.api.form.list(at(context))).data.find((item) => item.id === requestID)
+    if (!form || !toMcpElicitation(form))
+      return json({ name: "NotFoundError", data: { message: `Elicitation not found: ${requestID}` } }, { status: 404 })
+    const reply = context.body
+    if (reply?.action !== "accept" && reply?.action !== "decline" && reply?.action !== "cancel")
+      return json({ name: "BadRequestError", data: { message: "action must be accept, decline or cancel" } }, { status: 400 })
+    const target = { sessionID: form.sessionID, formID: requestID }
+    // 不归会话的表单("global")按目录找(automation-elicitation.ts 同一做法)。
+    const located = context.directory ? { headers: { "x-opencode-directory": encodeURIComponent(context.directory) } } : undefined
+    if (reply.action === "accept") await context.api.session.form.reply({ ...target, answer: reply.content }, located)
+    // 引擎把「带着理由的取消」回成 MCP 的 decline,不带理由的回成 cancel(core/src/mcp/index.ts unanswered)。
+    else if (reply.action === "decline") await context.api.session.form.cancel({ ...target, message: ELICITATION_DECLINED }, located)
+    else await context.api.session.form.cancel(target, located)
     return context.reply(true)
   }),
 

@@ -1565,6 +1565,29 @@ test("acknowledges completed MCP URL elicitations without returning internal con
   )
 })
 
+// I-01: a cancel that states why the user refused is the user's explicit decline; a bare cancel is a dismissal.
+for (const [reason, action] of [["The user declined the request.", "decline"], [undefined, "cancel"]] as const)
+  test(`answers a ${action === "decline" ? "declined" : "dismissed"} MCP elicitation form with ${action}`, async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const server = yield* resourceServer({ resources: false, urlElicitation: true })
+          const created = yield* Deferred.make<CreatedForm>()
+          const result = yield* Effect.gen(function* () {
+            const service = yield* Mcp.Service
+            const forms = yield* Form.Service
+            const call = yield* service.callTool({ server: "resources", name: "url-elicitation" }).pipe(Effect.forkScoped)
+            const { form } = yield* Deferred.await(created)
+            yield* forms.cancel(form.id, reason === undefined ? undefined : { message: reason })
+            return yield* Fiber.join(call)
+          }).pipe(Effect.provide(resourceMcpLayer(server.url, (form) => recordForm(created, form))))
+
+          expect(result.structured).toEqual({ action })
+        }),
+      ),
+    )
+  })
+
 test("cancels MCP elicitation forms when the server gives up on them", async () => {
   await Effect.runPromise(
     Effect.scoped(

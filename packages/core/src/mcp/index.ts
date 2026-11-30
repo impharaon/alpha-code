@@ -395,7 +395,7 @@ export const layer = (options?: Options) =>
                   Effect.ensuring(Effect.sync(() => key && urlElicitations.delete(key))),
                   Effect.map(
                     (state): McpClient.ElicitationResult => ({
-                      action: state.status === "answered" ? "accept" : "cancel",
+                      action: state.status === "answered" ? "accept" : unanswered(state),
                     }),
                   ),
                 )
@@ -415,7 +415,7 @@ export const layer = (options?: Options) =>
               .pipe(
                 Effect.raceFirst(waitForAbort(input.signal)),
                 Effect.map((state): McpClient.ElicitationResult => {
-                  if (state.status !== "answered") return { action: "cancel" }
+                  if (state.status !== "answered") return { action: unanswered(state) }
                   return {
                     action: "accept",
                     content: Object.fromEntries(
@@ -1256,3 +1256,9 @@ function toElicitationField(key: string, property: ElicitationProperty, required
 }
 
 type ElicitationProperty = McpClient.ElicitationFormParams["requestedSchema"]["properties"][string]
+
+// codepuppy(I-01): a cancel that tells the server why it was not answered is the user's explicit refusal (MCP `decline`);
+// a bare cancel is a dismissal or a server that gave up (MCP `cancel`).
+function unanswered(state: Form.TerminalState): "decline" | "cancel" {
+  return state.status === "cancelled" && state.message !== undefined ? "decline" : "cancel"
+}

@@ -1,4 +1,4 @@
-import { standaloneOpenCodeConfigDirectory } from "../src/main/engine-paths"
+import { resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "../src/main/engine-paths"
 import { normalizeEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
 import { readCredentialTable, credentialStores } from "../src/main/codepuppy-secret-files"
 // `#1662` parity:几份 `*.engine.cases.ts` 共用的宿主 —— 嵌进 sidecar 的那台 OpenCode 2,配置是生产 `injectCodePuppyConfig` 的产物
@@ -151,7 +151,7 @@ export function testNativeMain() {
 }
 // The engine's R5 directory-access facts reach the ext, which asks main for the write scope; main answers a generation without
 // the process fence as server.ts's readWriteScope does: every target is "no-fence", so the engine's own decision stands.
-function writeScopeReplyWithoutFence(message: unknown) {
+export function writeScopeReplyWithoutFence(message: unknown) {
   const request = parseWriteScopeRequest(message)
   if (!request) return
   return buildWriteScopeReply(request.id, {
@@ -257,6 +257,8 @@ export function codepuppyEngine(options: HostOptions) {
     globalRoot,
     userData,
     engineConfigDirectory: engineGlobalConfigDirectory(userData),
+    // Use the sandbox's raw homes even when a Scheme B preload has projected the child environment already.
+    engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_DATA_HOME: sandbox.data, XDG_CACHE_HOME: sandbox.cache, XDG_STATE_HOME: sandbox.state }, home: sandbox.home, userDataPath: userData }), database: ":memory:" },
     platform: { credentialRef: secretFileRef(userData, "CODEPUPPY_API_KEY"), modelProxyBaseURL: options.modelBaseURL, ...(options.directModelProxyBaseURL ? { directModelProxyBaseURL: options.directModelProxyBaseURL } : {}), ...(options.routeRef ? { routeRef: options.routeRef } : {}) },
     policyAccount: `acct:${createHash("sha256").update(`${name}-${Math.random()}`).digest("hex")}`,
     cloudMcp: options.cloudMcp,

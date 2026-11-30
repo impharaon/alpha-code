@@ -92,7 +92,7 @@ export function prepareUserDataMigration(input: UserDataMigrationInput): UserDat
 
 export function credentialRefRemap(source: string, target: string) {
   const fromPrefixes = [...new Set([resolve(source), realpathSync(source)])]
-  const stores = [USER_DATA_LAYOUT.secrets, USER_DATA_LAYOUT.mcpSecrets, USER_DATA_LAYOUT.envFile, USER_DATA_LAYOUT.auth, USER_DATA_LAYOUT.pkce, USER_DATA_LAYOUT.byokKeys]
+  const stores: readonly string[] = [USER_DATA_LAYOUT.secrets, USER_DATA_LAYOUT.mcpSecrets, USER_DATA_LAYOUT.envFile, USER_DATA_LAYOUT.auth, USER_DATA_LAYOUT.pkce, USER_DATA_LAYOUT.byokKeys]
   const names = new Map([...stores.map(name => [name, name] as const), ...Object.entries(LEGACY_USER_DATA).filter(([key]) => stores.includes(USER_DATA_LAYOUT[key as keyof typeof LEGACY_USER_DATA])).map(([key, name]) => [name, USER_DATA_LAYOUT[key as keyof typeof LEGACY_USER_DATA]] as const)])
   const to = resolve(target)
   return (value: string) => value.replace(/\{file:([^}]+)\}/g, (token, file: string) => {

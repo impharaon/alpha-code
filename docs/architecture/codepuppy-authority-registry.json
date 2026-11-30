@@ -1130,7 +1130,7 @@
         },
         {
           "file": "packages/ui-mac/src/main/engine-config-fence.engine.scenario.test.ts",
-          "name": "AC-04 / AC-06 / AC-08 real engine inside the production fence: attacks refused, ordinary work and restart fine, cold start on 0.2.6 data and a fresh machine, the plan file under the engine data directory with ~/.opencode never created; known-bad arms flip; no protected-location denial from the engine process"
+          "name": "AC-04 / AC-06 / AC-08 real engine with production subprocess and file-worker fences: attacks refused, ordinary work and restart fine, cold start on 0.2.6 data and a fresh machine, the plan file under the engine data directory with ~/.opencode never created; known-bad arms flip; no protected-location denial from the engine process"
         }
       ],
       "note": "Reverse arm (ADR-048): with the upstream plan.ts restored (git show 33f94fce96:packages/core/src/plugin/plan.ts) the three plan.test.ts cases turn red (the reminder, the edit allowance and the refusal text name ~/.opencode/plan), and the real-engine host turns red in its fresh arm: the Plan-mode reminder names <HOME>/.opencode/plan, the model's write there is refused by CF-9 and no plan file appears under the engine data directory. Reproduce: cd packages/core && bun test test/plugin/plan.test.ts; cd packages/ui-mac && bun test src/main/engine-config-fence.engine.scenario.test.ts."

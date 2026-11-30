@@ -385,3 +385,27 @@ Minor 2/3：显式 OPENCODE_DB 的非 DB 历史回归先提交 `badbc64b92`，�
 ### 审计后引擎夹具重采
 
 `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` exit 0，以当前提交 `df45e4b781` 的真实 CLI 引擎、隔离 HOME/XDG、本机脚本模型重采 17 份 JSON；没有手改 `_engine` 身份。`sessionScopedAlways` 的三个观测均为 1、回复 200。`fixture-identity.test.ts` 随六文件固定守卫运行（61 pass）；15 个直接读取夹具的适配器测试文件 180 pass。这里只同步授权 Core/S9 事实产生的真实样本，不改变翻译器或断言。
+
+### S9 合并后的 V5 闭合与最终复核
+
+本节取代上文旧回执的三个 V5 未闭合项；没有改规格/设计或增加生产 API。`engine-sandbox.preload.ts` 在任何 Core 静态导入前冻结隔离根，并按生产 EngineStoragePaths 投影子进程 XDG；两层 Global 捕获同一组路径。共享宿主从 sandbox 的原始 homes 构建 bootstrap，避免预载后再次嵌套。Bun 的 tsconfig alias 不经 runtime onResolve，因此预载对 Config 消费方复用真实 `fenced-fs-util.ts`，不是伪造文件系统。新 helper 只用于场景夹具，仍在 nightly；读盘依赖在 `.gate-tests` 明写。
+
+S9 下引擎自身不关进 Seatbelt：两个源引擎场景改用生产 execution host / file worker，记录实际 worker PID，保留攻击断言、坏臂、来源字节不变与引擎零拒绝；拒绝校准改判真实 file-worker PID。缺失预建目录的坏臂改问 worker，不能再断言未自封的引擎会被内核拦住。注入失败臂从实际 read-boundary 故障保留 main 的 last-good；空表坏臂明确交空 T1/P，不能把引擎自己读盘当作主进程交表。CF 假 main 补齐包管理器与 R5 write-scope 的真实回复，复用原宿主实现；早期等待超时的诊断运行均停止，未提高超时或放松断言。
+
+`process-fence-engine.test.ts` 现在编译当前生产 engine/ext/worker，运行 Electron Node 42.3.3；退役其旧自封预载。W1 增加界外探针目录作已知坏臂，同一工作负载在生产 profile 下 shell/PTY/MCP 界内落盘、界外零落盘，shell 仍输出 EPERM 与 done。真实原生资源复制到隔离目录，保留 PTY canonical 模块身份。S9 引擎不自封，所以 TCP 与进程内交接均能重载；生产交接仍为进程内。合并冲突同调用链的 net-failure 宿主补齐 standaloneConfigDirectory 与同一 storage profile，驱动在引擎 import 前投影 XDG。
+
+实测命令（测试/类型检查从对应包目录运行，仓库脚本从根目录运行）：
+
+- `bun test src/main/engine-config-fence.engine.scenario.test.ts`：1 pass，四个臂全部通过；普通窗口 engine PID 0 次拒绝、攻击子进程 9 次，窗口后的真实 file worker 有 1 次策略目录写拒绝。
+- `bun test src/main/stored-credentials-fence.engine.scenario.test.ts`：1 pass，五个臂全部通过；production/tools 的 engine PID 均 0 次存放点拒绝，子进程分别 38/10 次，tools 的 worker PID 正校准通过。
+- `bun test src/main/process-fence-engine.test.ts`：7 pass；`bun test src/main/process-fence-config-fence.test.ts`：1 pass。
+- 共享宿主最终接线后 `bun test src/main/engine-cases.test.ts`：26 pass，含 11 条包生命周期子例与 last-good 命令停用/恢复。
+- 六文件固定守卫（old-name/local-gate-parity/write-sites/execution-file-sites/north-star-drift-metrics/fixture-identity）：61 pass；authority registry：5 pass；适配器真实夹具读方：180 pass。
+- core/ext/ui-mac/util 各自 `bun run typecheck` exit 0：2096 files/2 projects、1391、2112、119；`bash scripts/north-star-guard.sh` exit 0；`git diff --check` exit 0。
+- Major 一次性内核证据 `bun /tmp/s14-audit-legacy-c1.ts`：Electron 42.3.3，L 下 12 个现行/历史名称共 24 次 read/write 全部 EPERM，凭据表为空；去掉 C1 的同脚本 24 次全部成功。只用临时合成值，不碰 owner 数据。
+
+最终 `affected-tests --list` exit 0，scope：`all tests: .gate-tests changed (gate or declared global input)`，785 个 PR 层文件。去掉本票临时接管的上游 runner，保留既有 codepuppy-* runner；新增动态编译/读盘依赖声明仍使本 PR 选择全量 PR 层，不改变其它 PR 的默认范围。本轮未跑 full gate、未重复全仓 affected run。
+
+AC-01/V1、AC-02/V3、AC-03/V2/V4、AC-05/V8、AC-06/V7 的原迁移与负臂证据保持；AC-04/V5/V6 现在由上述 S9 真内核场景与既有 Core 双臂/false 字面量证据闭合。四项审计发现均已处理。本轮新增范围限于三份自有 Core 测试、17 份授权重采样本及真实围栏夹具/冲突调用链；没有修改新生产架构、依赖、迁移 ID 或 owner 决策。
+
+收口补充：真实网络栈 `bun test src/main/net-failure-real-stack.test.ts` 5 pass；路径/凭据/启动参数/SQLite 的七个直接相关文件 180 pass；最终 server 文件 63 pass / 1 个既有 skip；最终六文件守卫再次 61 pass，文档索引 exit 0。上述均为修复后实际结果，不包含被终止的诊断运行。约 45 分钟的本轮工作限于六项指令；17 份样本的生成差异单独提交 `6a0db32142`。截至本节，本轮审计项及 V5 无未解项；未执行 push、PR 或 PR merge。

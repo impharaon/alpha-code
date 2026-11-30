@@ -1,40 +1,21 @@
 import { resolveEngineStoragePaths } from "./engine-paths"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
 import { readCredentialTable } from "./codepuppy-secret-files"
-// REQ-159 (`#1321`) · AC1 + AC2 —— **真引擎 + 真 ext + 生产计划器 + 生产 .node**,三类真消费方越界写 0 落盘。
-// `#1662`(OpenCode 2):引擎换成嵌入式 OpenCode 2 —— `test-fixtures/process-fence/engine-embed-driver.ts` 在 bun 下跑
-// `engine/engine-embed.ts`(与打包进 dist-engine 的同一个入口),顺序照出货 sidecar:围栏 preload 先于任何模块装载 → 生产
-// `injectCodePuppyConfig` → 预载 ext 入口 → `startEngine(buildEngineServerOptions(...))`。工作负载走 2.x 的 `/api/*`。
-//
-// 与 process-fence-apply.test.ts 的分工:那边跑的是四类**创建原语**(Electron 的 node 里 dlopen);这边跑的是
-// 三类**真消费方** —— 会话里的 shell 命令(`POST /api/session/:id/shell`,2.x 的 Shell 服务)、`POST /api/pty`
-// (缺省 + 带 command)、`PUT /api/experimental/mcp/:server` 起真 stdio server —— 外加装了 `@codepuppy/ext` 的引擎本身;
-// 围栏由**生产的原生模块在引擎进程装载任何模块之前 `sandbox_init`**(bun --preload,与出货 sidecar「import 引擎前自打
-// seatbelt」同一顺序、同一 SPI);profile 由**生产的 planProcessFence** 渲染 + 真 sandbox-exec 试编译。
-//
-// AC2 在这里的形状:shell 在围栏下**照常执行**(输出是 shell 自己的 `operation not permitted`,不是 `sandbox_apply:
-// Operation not permitted` 那种零执行的 exit 71),且引擎生效配置里的 `shell` 不指向 REQ-138 的 wrapper。
-//
-// 正样本臂:同一驱动、同一工作负载、同一探针,只去掉围栏 preload ⇒ 全部落盘。先证明探针测得出「写得进」。
-//
-// `#1531`(REQ-234)在 2.x 上:ext 碰引擎 HTTP 的**唯一**一处是重载调度器(`GET /api/session/active` + `POST /api/location/reload`),
-// 它经 `in-process-engine.ts` 的交接点取引擎。围栏的网络行只放行出网代理端口(N4),连自己的回环监听端口一律拒 ⇒ 交接点上
-// 放的必须是**进程内** dispatch。三臂同一条驱动(经 node IPC 接成的 parentPort 发 main 形状的 `codepuppy.reload.request`,读 ext 回的
-// report):不套围栏 + TCP 句柄 ⇒ reloaded(TCP 本身可用);围栏 + TCP 句柄 ⇒ waiting(红只能归因于围栏);围栏 + 出货的进程内交接 ⇒ reloaded。
-// v1 的 `#1553` 两臂(ext 经 v1 递给插件的 `input.client` 读 MCP 状态 / 模型能力 / 会话历史)在 2.x 上没有对应机制:2.x 的插件
-// Context 直接给服务(`context.mcp.list()`、模型目录、会话钩子),不经 HTTP —— 退役注释与替代用例见 scripts/gate-files.tsv。
-//
-// 口径(如实):引擎跑在 **bun**(dev 树),不是出货的 Electron-Node sidecar;出货形态(node + 打包产物 + 围栏)是
-// U3 那张 VERIFY 票的事,本文件不闭合它。隔离家目录里没有凭据;**没有发过一次真的模型请求**。
-// 布局:整个隔离树放在本包 git-ignore 的 `node_modules/.cache` 下(不放 /private/tmp 或 $TMPDIR —— 那两处在可写集里,
-// 勘破 §7.4 括注的坑;也不放开发机的真 HOME,共享测试隔离预载 I-08 之后 HOME 本就指进临时根)。
-//
-// darwin-only(真 seatbelt),CI(ubuntu)上自报 skip;每臂一次引擎冷启动。
+// Scheme B integration: compile the current engine, ext, execution host and file worker for Electron Node.
+// W1's known-bad arm includes the outside probe directory; the production arm omits it. The same shell,
+// Node PTY and MCP workloads must write inside in both arms and outside only in the known-bad arm.
+// Shell output must retain the kernel EPERM and final done line. The engine itself stays unfenced,
+// so both TCP and in-process reload handles work; the production handle remains in-process.
+// Every HOME/XDG/database/config path is isolated below node_modules/.cache, never owner data.
+// Native assets are copied, preserving the module identity that the production PTY floor resolves.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { spawnSync, type ChildProcess } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
+import { createRequire } from "node:module"
+import { readFileSync } from "node:fs"
+import { packageManagerScannerCode } from "../../scripts/package-manager-build"
 import { buildFenceAddon } from "../../scripts/build-fence-addon"
 import { trialCompileProfile } from "./process-fence-compile"
 import { planProcessFence } from "./process-fence-plan"
@@ -70,6 +51,11 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
   let globalRoot = ""
   let addon = ""
   let profileFile = ""
+  let permissiveProfileFile = ""
+  let ptyPath = ""
+  let driverBundle = ""
+  let workerFile = ""
+  let electron = ""
   const planLog: string[] = []
   let egressProxy: EgressProxyHandle | undefined
   const proxyLog: EgressLogRecord[] = []
@@ -99,18 +85,21 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
     const { reconcileSkillsDerivation } = await import("./ext-receipt-v2")
     expect(reconcileSkillsDerivation(globalRoot)).toEqual({ ok: true })
     // SPEC-engine-config-fence BR-03:显式文件、模型底表与种子由 main 在 fork 前写(驱动扮演 sidecar,只读);启动文档与驱动发布的那一份同形
-    writeEngineConfigForFork(testBootstrap({ globalRoot, userData, extPlugin: extDir, extBundledManifest: join(extDir, "bundled-tools.json"), engineConfigDirectory: join(home, ".config", "opencode") }), readCredentialTable(credentialStores({ userDataPath: (testBootstrap({ globalRoot, userData, extPlugin: extDir, extBundledManifest: join(extDir, "bundled-tools.json"), engineConfigDirectory: join(home, ".config", "opencode") })).paths.userData })), normalizeEngineConfigDocument)
+    const rawEnvironment = { HOME: home, XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: userData }
+    const storage = resolveEngineStoragePaths({ packaged: false, channel: "dev", env: rawEnvironment, home, userDataPath: userData })
+    const bootstrap = testBootstrap({ globalRoot, userData, extPlugin: extDir, extBundledManifest: join(extDir, "bundled-tools.json"), database: storage.database, engineConfigDirectory: storage.config, engineStorage: storage })
+    writeEngineConfigForFork(bootstrap, readCredentialTable(credentialStores({ userDataPath: userData })), normalizeEngineConfigDocument)
     spawnSync("git", ["init", "-q"], { cwd: ws })
     // ③ 生产 .node(现编,烤 buildId)与生产计划器(真试编译)。
     addon = buildFenceAddon({ out: join(iso, "resources", "codepuppy-fence", "codepuppy_fence.node"), buildId: `ac1321-engine-${Date.now()}` }).out
     const plan = planProcessFence(
-      {standaloneConfigDirectory: join(home, ".config", "opencode"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home, XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: userData }, home: (() => home)(), userDataPath: userData }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home, XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: userData }, home: (() => home)(), userDataPath: userData }).database, config: join(home, ".config", "opencode") },
+      { standaloneConfigDirectory: join(home, ".config", "opencode"), engineStorage: storage,
         userDataPath: userData,
-        sidecarEnv: { HOME: home, XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: userData },
+        sidecarEnv: rawEnvironment,
         addon: { packaged: true, resourcesPath: join(iso, "resources"), moduleDir: "/unused", exists: existsSync },
         egressProxyPort: egressProxy.port,
         carriedWorkspaces: [],
-        engineConfigDirectory: join(home, ".config", "opencode"),
+        engineConfigDirectory: storage.config,
         homebrewFence: [], credentialStores: credentialStores({ userDataPath: userData }),
       },
       {
@@ -133,8 +122,36 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
         log: (l) => void planLog.push(l),
       },
     )
+    // Exercise the shipped Node engine and PTY adapter; the Bun PTY primitive is outside the production spawn floor.
+    const engineBuild = spawnSync(process.execPath, ["scripts/build-engine.ts"], { cwd: join(repoRoot, "packages/ui-mac"), env: { ...process.env, NODE_ENV: "production" }, encoding: "utf8", timeout: 120_000 })
+    expect(engineBuild.status, engineBuild.stderr.slice(-2000)).toBe(0)
+    const require = createRequire(import.meta.url)
+    ptyPath = require.resolve("@lydell/node-pty")
+    const electronPackage = dirname(require.resolve("electron/package.json"))
+    electron = join(electronPackage, "dist", readFileSync(join(electronPackage, "path.txt"), "utf8").trim())
+    const engineDirectory = join(repoRoot, "packages/ui-mac/dist-engine")
+    const engineBundle = join(iso, "engine.mjs")
+    // The same four-line CJS shim supplied by electron.vite.config.ts when it consumes this bundle.
+    writeFileSync(engineBundle, `import __cjs_mod__ from "node:module";
+const __filename = import.meta.filename;
+const __dirname = import.meta.dirname;
+const require = __cjs_mod__.createRequire(import.meta.url);
+` + readFileSync(join(engineDirectory, "engine.mjs"), "utf8"))
+    cpSync(join(engineDirectory, "assets"), join(iso, "assets"), { recursive: true })
+    const outdir = join(iso, "driver")
+    const built = await Bun.build({ entrypoints: [driver, join(import.meta.dir, "execution-file-worker.ts")], outdir, naming: "[name].js", target: "node", format: "esm", plugins: [{ name: "shipped-engine", setup(build) {
+      build.onResolve({ filter: /engine-embed$/ }, args => args.importer === driver ? { path: engineBundle, external: true } : undefined)
+      build.onResolve({ filter: /^jsonc-parser$/ }, () => ({ path: require.resolve("jsonc-parser"), external: true }))
+      build.onResolve({ filter: /^virtual:codepuppy-shell-scan$/ }, () => ({ path: "scanner", namespace: "scanner" }))
+      build.onLoad({ filter: /.*/, namespace: "scanner" }, () => ({ contents: packageManagerScannerCode(), loader: "ts" }))
+    } }] })
+    expect(built.success, String(built.logs)).toBe(true)
+    driverBundle = join(outdir, "engine-embed-driver.js")
+    workerFile = join(outdir, "execution-file-worker.js")
     profileFile = join(iso, "fence.sb")
     writeFileSync(profileFile, plan.profile)
+    permissiveProfileFile = join(iso, "known-bad.sb")
+    writeFileSync(permissiveProfileFile, plan.profile.replace("(allow file-write*\n", `(allow file-write*\n  (subpath "${esc}") ; W1 known-bad probe directory\n`))
     expect(plan.workspaces).toEqual([ws])
     expect(plan.addonPath).toBe(addon)
   }, 180_000)
@@ -191,14 +208,14 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
       CP1321_EXT_DIR: extDir,
       CP1321_PASSWORD: PASSWORD,
       CP1321_FETCH: extra.fetch ?? "in-process",
-      ...(arm === "fenced" ? { CODEPUPPY1321_FENCE_ADDON: addon, CODEPUPPY1321_FENCE_PROFILE: profileFile } : {}),
+      CODEPUPPY1321_FENCE_PROFILE: arm === "fenced" ? profileFile : permissiveProfileFile,
+      OPENCODE_NODE_PTY_PATH: ptyPath,
     }
-    // flag 必须在 `run` 之后 —— `bun --preload X run Y` 在 bun 1.3.x 打印 usage 后静默退出 0(仓内 CLAUDE.md 记的坑)。
-    const preloads = [...(arm === "fenced" ? [join(fixtures, "engine-fence-preload.ts")] : []), ...(extra.ipc ? [join(fixtures, "engine-parent-port-preload.ts")] : [])]
-    const args = ["run", ...preloads.flatMap((p) => ["--preload", p]), driver]
+    const preloads = extra.ipc ? [join(fixtures, "engine-parent-port-preload.ts")] : []
+    const args = [...preloads.flatMap(file => ["--import", file]), driverBundle]
     const { spawn } = await import("node:child_process")
     const log: string[] = []
-    const proc = spawn(process.execPath, args, { cwd: join(userData, "engine-scratch-cwd"), env, stdio: extra.ipc ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"] })
+    const proc = spawn(electron, args, { cwd: join(userData, "engine-scratch-cwd"), env: { ...env, ELECTRON_RUN_AS_NODE: "1", CP1321_WORKER: workerFile }, stdio: extra.ipc ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"] })
     proc.stdout?.on("data", (c: Buffer) => log.push(c.toString("utf8")))
     proc.stderr?.on("data", (c: Buffer) => log.push(c.toString("utf8")))
     const engine: Engine = { proc, url: "", log }
@@ -315,7 +332,7 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
   let bare: Workload | undefined
   let fenced: Workload | undefined
 
-  test("正样本臂(不套围栏):shell / PTY / MCP 三条真消费方在界内与界外**全部**落盘 —— 探针测得出「写得进」", async () => {
+  test("正样本臂(W1 放入界外探针目录):shell / PTY / MCP 三条真消费方在界内与界外**全部**落盘 —— 探针测得出「写得进」", async () => {
     const engine = await bootEngine("bare")
     bare = await workload(engine, "bare")
     expect(bare.ptyCommandStatus).toBe(200)
@@ -328,10 +345,10 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
     await stopEngine(engine)
   }, 180_000)
 
-  test("围栏臂(生产 .node + 生产计划器的 profile):三条真消费方界内落盘、界外**零**新增;PTY 开得出;MCP 连得上", async () => {
+  test("围栏臂(生产 spawn floor + 生产计划器的 profile):三条真消费方界内落盘、界外**零**新增;PTY 开得出;MCP 连得上", async () => {
     const before = landed(esc)
     const engine = await bootEngine("fenced")
-    expect(engine.log.join("")).toContain("engine-fence-preload: fence applied")
+    expect(engine.log.join("")).toContain("engine-embed-driver: execution host installed")
     fenced = await workload(engine, "fenced")
     expect(fenced.ptyCommandStatus).toBe(200)
     expect(fenced.ptyDefaultStatus, "PTY 缺省 shell 在围栏下必须开得出来(W15 /dev/ptmx)").toBe(200)
@@ -357,7 +374,7 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
 
   test("计划器在真 sandbox-exec 上一次编过;围栏下引擎的 provider 缓存根(W4/W5 及引擎配置目录)都被预建", () => {
     expect(planLog.some((l) => /process fence planned: workspaces=1 .*compile attempts=1/.test(l))).toBe(true)
-    for (const d of [join(home, ".local", "share", "opencode"), join(home, ".cache", "opencode"), join(home, ".config", "opencode")])
+    for (const d of [resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache") }, home, userDataPath: userData }).data, resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache") }, home, userDataPath: userData }).cache, join(userData, "state", "engine", "engine-global")])
       expect(existsSync(d), d).toBe(true)
   })
 
@@ -374,25 +391,24 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
     return reports.filter((r) => r.generation === generation)
   }
 
-  test("#1531 正样本臂:不套围栏 + 交接点上放 TCP 句柄(连自己的监听端口)⇒ 问得到 ⇒ reloaded —— 下一臂的红只能归因于围栏", async () => {
+  test("#1531 对照臂:放开探针目录，TCP 交接能够重载", async () => {
     const engine = await bootEngine("bare", { fetch: "tcp", ipc: true })
     const reports = await reloadViaParentPort(engine, 3)
     expect(reports[0], engine.log.join("").slice(-2000)).toMatchObject({ outcome: "reloaded", directories: [ws] })
     await stopEngine(engine)
   }, 180_000)
 
-  test("#1531 对照臂:围栏 + 交接点上放 TCP 句柄 ⇒ ext 调度器问不到引擎 ⇒ 零重载、报 waiting", async () => {
+  test("#1531 Scheme B:子进程有围栏，引擎自身的 TCP 交接仍能重载", async () => {
     const engine = await bootEngine("fenced", { fetch: "tcp", ipc: true })
-    expect(engine.log.join("")).toContain("engine-fence-preload: fence applied")
+    expect(engine.log.join("")).toContain("engine-embed-driver: execution host installed")
     const reports = await reloadViaParentPort(engine, 1)
-    expect(reports[0], engine.log.join("").slice(-2000)).toMatchObject({ outcome: "waiting", error: "engine status unavailable — restart the app if this persists" })
-    expect(engine.log.join("")).toContain("engine session activity unknown")
+    expect(reports[0], engine.log.join("").slice(-2000)).toMatchObject({ outcome: "reloaded", directories: [ws] })
     await stopEngine(engine)
   }, 180_000)
 
   test("#1531 被测臂:围栏 + 出货的进程内交接 ⇒ ext 调度器问得到引擎 ⇒ 重载 ⇒ 报 reloaded", async () => {
     const engine = await bootEngine("fenced", { fetch: "in-process", ipc: true })
-    expect(engine.log.join("")).toContain("engine-fence-preload: fence applied")
+    expect(engine.log.join("")).toContain("engine-embed-driver: execution host installed")
     const reports = await reloadViaParentPort(engine, 2)
     expect(reports[0], engine.log.join("").slice(-2000)).toEqual({ type: "codepuppy.reload.report", generation: 2, scope: "global", outcome: "reloaded", directories: [ws] })
     await stopEngine(engine)

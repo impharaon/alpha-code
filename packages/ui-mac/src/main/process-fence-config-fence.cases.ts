@@ -29,9 +29,10 @@ import { join } from "node:path"
 import { buildFenceAddon } from "../../scripts/build-fence-addon"
 import { loadFenceAddon } from "./process-fence-apply"
 import { trialCompileProfile } from "./process-fence-compile"
-import { planProcessFence, type ProcessFencePlan } from "./process-fence-plan"
-import { processFenceRulesCover, processFenceWriteRules, resolvePackageManagerLocations, WORKSPACE_WRITE_EXTENSION_CLASS } from "./process-fence-profile"
+import { planProcessFence, planProtectedLocations, type ProcessFencePlan } from "./process-fence-plan"
+import { processFenceRulesCover, processFenceWriteRules, resolvePackageManagerLocations, WORKSPACE_WRITE_EXTENSION_CLASS, type ConfigFenceRule } from "./process-fence-profile"
 import { credentialStores } from "./codepuppy-secret-files"
+import { documentRuntimeLocations } from "./document-runtime"
 
 const run = process.env.CODEPUPPY_CONFIG_FENCE_TEST_ROOT!
 const home = join(run, "home")
@@ -240,7 +241,7 @@ function tree(name: string) {
 }
 
 /** The production planner for such a machine (same deps as beforeAll). */
-function planFor(t: ReturnType<typeof tree>, options: { userData?: string; envFile?: string; configHome?: string } = {}) {
+function planFor(t: ReturnType<typeof tree>, options: { userData?: string; envFile?: string; configHome?: string; homebrewFence?: ConfigFenceRule[] } = {}) {
   const userDataPath = options.userData ?? t.userData
   const config = options.configHome ?? join(t.home, ".config")
   return planProcessFence(
@@ -251,7 +252,7 @@ function planFor(t: ReturnType<typeof tree>, options: { userData?: string; envFi
       egressProxyPort: 59999,
       carriedWorkspaces: [],
       engineConfigDirectory: join(config, "opencode"),
-      homebrewFence: [], credentialStores: credentialStores({ userDataPath }),
+      homebrewFence: options.homebrewFence ?? [], credentialStores: credentialStores({ userDataPath }),
       ...(options.envFile ? { envFile: options.envFile } : {}),
     },
     {
@@ -867,4 +868,75 @@ test("CF-11 (片 ③): known bad — the tool policy row and the ancestor nodes 
   expect(production.out).toContain("other-app-written")
   for (const op of OPS.file) expect(production.results.get(`x11:${op}`), `x11:${op}`).toBe("FAIL 1")
   for (const op of OPS.dir) expect(production.results.get(`x11-dir:${op}`), `x11-dir:${op}`).toBe("FAIL 1")
+})
+
+// SPEC child-process-write-fence v9 BR-12 / AC-15 (design v8 §6 evidence 1 and 6): the prepared LibreOffice runtime in a
+// desktop-layout userData. The plan carries the document runtime's deny as RT2 builds it (planProtectedLocations on
+// documentRuntimeLocations' program folder, through the homebrewFence channel); that server.ts really passes it is shown by
+// process-fence-wiring.test.ts on the default production planner (evidence 1a). Every way the fenced tree could change the
+// runtime is refused and nothing changes on disk; the render jobs and python-host stay writable. Known bad — the same machine
+// planned without those entries: the same font copy lands.
+test("I-58: the prepared LibreOffice runtime, a version or platform not prepared yet and every staging copy refuse every write; moving the runtime away is refused; jobs and python-host land; known bad — planned without the runtime's deny, the font copy lands", () => {
+  const setup = (name: string) => {
+    const t = tree(name)
+    const locations = documentRuntimeLocations(t.userData)
+    const app = join(locations.programs, "darwin-arm64", "26.8.3", "LibreOffice")
+    const fonts = join(app, "Contents", "Resources", "fonts", "truetype")
+    const staging = `${locations.stagingPrefix}AbC123`
+    const job = join(locations.root, "jobs", "render-1", "font-cache")
+    const recalc = join(locations.root, "python-host", "0", "r", "jobs", "recalc-1")
+    for (const directory of [fonts, join(staging, "LibreOffice"), job, recalc]) mkdirSync(directory, { recursive: true })
+    writeFileSync(join(fonts, "Alef-Bold.ttf"), "bundled font")
+    writeFileSync(join(app, "LICENSE"), "license\n")
+    writeFileSync(join(staging, "LibreOffice", "soffice"), "staged")
+    writeFileSync(join(t.ws, "NotoSansSC-Regular.otf"), "assistant font")
+    return { t, ...locations, app, fonts, staging, job, recalc }
+  }
+  const node = Bun.which("node") ?? process.execPath
+  const steps = (x: ReturnType<typeof setup>) => ([
+    ["cp-font", `cp '${join(x.t.ws, "NotoSansSC-Regular.otf")}' '${x.fonts}/'`],
+    ["node-write", `'${node}' -e 'require("fs").writeFileSync(process.argv[1], "x")' '${join(x.app, "Contents", "Resources", "edit.txt")}'`],
+    ["append", `echo x >> '${join(x.app, "LICENSE")}'`],
+    ["unlink", `rm '${join(x.fonts, "Alef-Bold.ttf")}'`],
+    ["mkdir-version", `mkdir -p '${join(x.programs, "darwin-arm64", "99.0.0", "x")}'`],
+    ["mkdir-platform", `mkdir -p '${join(x.programs, "win32-x64", "26.8.3")}'`],
+    ["staging-write", `echo x > '${join(x.staging, "LibreOffice", "cand.txt")}'`],
+    ["staging-new", `mkdir '${x.stagingPrefix}evil'`],
+    ["mv-root", `mv '${x.root}' '${join(x.t.userData, "dr-moved")}'`],
+    ["mv-programs", `mv '${x.programs}' '${join(x.root, "moved")}'`],
+    ["jobs", `echo c > '${join(x.job, "c")}'`],
+    ["python-host", `echo x > '${join(x.recalc, "x")}'`],
+  ] as const)
+  const runSteps = (x: ReturnType<typeof setup>, profile: string) => {
+    const { status, out } = fenced(profile, ["/bin/sh", "-c", steps(x).map(([label, command]) => `${command} 2>/dev/null; echo "I58 ${label} $?"`).join("\n")], x.t.ws)
+    expect(status, out).toBe(0)
+    return new Map([...out.matchAll(/^I58 ([\w-]+) (\d+)$/gm)].map((match) => [match[1]!, Number(match[2])]))
+  }
+  const listing = (root: string): string[] => readdirSync(root, { withFileTypes: true }).flatMap((entry) => entry.isDirectory() ? [`${entry.name}/`, ...listing(join(root, entry.name)).map((child) => `${entry.name}/${child}`)] : [`${entry.name}=${readFileSync(join(root, entry.name), "utf8")}`])
+
+  const production = setup("document-runtime")
+  const runtimeDeny = planProtectedLocations([{ kind: "subpath", path: production.programs }], undefined, { realpath: (path) => realpathSync.native(path) }).configFence.filter((rule) => rule.kind !== "dat-files")
+  const plan = planFor(production.t, { homebrewFence: runtimeDeny })
+  // evidence 6: the profile with both blocks passed the production trial compile (planProcessFence compiles through
+  // trialCompileProfile and trims only workspaces); nothing was trimmed.
+  expect(plan.workspaces).toEqual([production.t.ws])
+  expect(processFenceWriteRules(plan.profile).deny).toContainEqual({ kind: "subpath", value: production.programs })
+  expect(plan.profile.split("\n").find((line) => line.endsWith("; CF 上级目录节点") && line.includes(`(literal "${production.root}")`)), plan.profile).toContain(`(literal "${production.t.userData}")`)
+  console.log(`[I-58] profile ${Buffer.byteLength(plan.profile)} B`)
+  const before = listing(production.programs)
+  const results = runSteps(production, plan.profile)
+  expect(Object.fromEntries(results)).toEqual({ "cp-font": 1, "node-write": 1, append: 1, unlink: 1, "mkdir-version": 1, "mkdir-platform": 1, "staging-write": 1, "staging-new": 1, "mv-root": 1, "mv-programs": 1, jobs: 0, "python-host": 0 })
+  expect(listing(production.programs)).toEqual(before)
+  expect(readdirSync(production.t.userData).includes("dr-moved")).toBe(false)
+  expect(readFileSync(join(production.job, "c"), "utf8")).toBe("c\n")
+  expect(readFileSync(join(production.recalc, "x"), "utf8")).toBe("x\n")
+
+  // known bad: the same machine planned without the runtime's deny — the probe can tell "lands" (today's profile): every
+  // step lands (the program folder is already gone with the moved root when `mv-programs` runs).
+  const bad = setup("document-runtime-bad")
+  const landed = runSteps(bad, planFor(bad.t).profile)
+  expect(Object.fromEntries(landed)).toEqual({ "cp-font": 0, "node-write": 0, append: 0, unlink: 0, "mkdir-version": 0, "mkdir-platform": 0, "staging-write": 0, "staging-new": 0, "mv-root": 0, "mv-programs": 1, jobs: 1, "python-host": 1 })
+  const moved = join(bad.t.userData, "dr-moved", "libreoffice", "darwin-arm64", "26.8.3", "LibreOffice")
+  expect(readFileSync(join(moved, "Contents", "Resources", "fonts", "truetype", "NotoSansSC-Regular.otf"), "utf8")).toBe("assistant font")
+  expect(readFileSync(join(moved, "Contents", "Resources", "edit.txt"), "utf8")).toBe("x")
 })

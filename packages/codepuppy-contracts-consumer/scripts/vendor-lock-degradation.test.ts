@@ -102,7 +102,7 @@ describe("#769 · check:vendor degrades without a producer checkout instead of b
         .some(
           (line) =>
             line.includes(`against ${LOCK}`) &&
-            line.includes("no staged checkout of jinjunnn/alpha-web@9516f68c34b05da9d63a0fa500cc0f2f19746c54"),
+            line.includes("no staged checkout of jinjunnn/alpha-web@9c4e824be650b7f04fc7a8c35b63ff48605fe0f5"),
         ),
     ).toBe(true)
     expect(clean.stdout).not.toContain("verified 36 contract artifacts from")

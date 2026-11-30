@@ -297,43 +297,6 @@ jobs:
       - name: bun test (app rolling pin, alpha 判据入门)
         if: needs.detect.outputs.code == 'true'
         run: bash scripts/bun-test-app.sh
-      # ── 第二层:闸门文件逐个点名 ────────────────────────────────────────────
-      # 上面那些是**整包地板**,只抓灾难性丢失。它们抓不到「少了一个文件」——已两次实测:
-      #   ui-mac 删掉 stream-read-hygiene.test.ts → 3077 条 ≥ 地板 3000 → 全绿
-      #   ext    删掉 prompt-rebrand.test.ts      →  106 条 ≥ 地板  100 → 全绿
-      # 「闸门文件」= 删掉它就移除某条**具体保证**(而不只是减少覆盖率)。它们逐个登记在
-      # scripts/gate-files.tsv,由下面这一步逐个跑 + 逐个判**精确条数**(`#844`:下界留余量时,
-      # 新加进闸门文件的用例可以被整段删掉而登记簿全绿 —— 实测 35/87 条有余量;现在少一条 =
-      # 有用例被删,多一条 = 新增未登记,均当场红;写回用 assert-gate-files.sh --update)。
-      # 新增闸门文件忘了登记,会被
-      # packages/ui-mac/src/main/gate-file-registry.test.ts 判红(它自己也在登记簿里)。
-      #
-      # 这一步同时覆盖了 alpha 自有的 opencode web search 闸 —— 那份行为闸住在
-      # packages/opencode/test,而本 job 的整包地板都不覆盖 opencode(全量 opencode 测试不属 alpha)。
-      #
-      # `#777`:这一步**不得**因为前一步红而被跳过。GitHub 的 step 默认条件是 `success()`,
-      # 于是 2026-08-02 起 `bun test (ui-mac)` 连红两天,把 77 个登记闸门一起带走 —— 其中
-      # llm / core / opencode 那几个**只在这一步执行**,别处再没有第二次机会。一步失败
-      # 连带 77 道门集体消失,是「主线红」这一件坏事自动升级成两件。
-      # 用 `!cancelled()` 而不是 `always()`:cancel-in-progress 取消掉的 run 不必再跑一遍。
-      - name: assert gate files (逐个点名,整包地板抓不到单文件消失)
-        if: ${{ !cancelled() && needs.detect.outputs.code == 'true' }}
-        # `#1153`:脚本退出码三档(0 已验证 / 1 真失守 / 2 门绿但存在「本平台不适用」的平台
-        # 条件行)。darwin-only 行(真 sandbox-exec 语料)在本 runner(ubuntu)上结构性不适用:
-        # 登记簿仍会真跑那些文件并要求它们**自报 0 条**(标注不是免检牌 —— 该跑的文件被误标
-        # 会 >0 条当场红,文件被删也当场红),但它们的保证只能在 darwin 本地门 [6/10] 被验证。
-        # 硬红会训练下一个人把它们摘出登记簿(#1153 的病根),故把 2 消费为「不拦 + 留痕」;
-        # 1 照旧红。与本地 codepuppy-check [6/10] 的三档消费同形。
-        run: |
-          set +e
-          bash scripts/assert-gate-files.sh
-          rc=$?
-          set -e
-          if [ "$rc" -eq 2 ]; then
-            echo "::notice::平台条件闸在本 runner 不适用(见上方 ⊘ 清单)—— 本 run 不构成它们的证据;它们由 darwin 本地门执行"
-            exit 0
-          fi
-          exit "$rc"
 
   seed-assets:
     name: seed assets present

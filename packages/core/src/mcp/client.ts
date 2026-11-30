@@ -1,5 +1,5 @@
-import { withVideoProgress } from "./codepuppy-video-progress.js" // codepuppy(#1775)
-import type { VideoProgress } from "@opencode/schema/codepuppy-video-progress"
+import { withCallProgress } from "./codepuppy-video-progress.js" // codepuppy(#1775, I-02)
+import type { ToolCallProgress } from "@opencode/schema/codepuppy-video-progress"
 import {
   connectorLaunchHost,
   isConnectorLaunchFailure,
@@ -25,8 +25,6 @@ import {
   UnsupportedProtocolVersionError,
   type CallToolRequestOptions,
   type CallToolResult as SdkCallToolResult,
-  type ElicitRequestFormParams,
-  type ElicitRequestParams,
   type ElicitRequestURLParams,
   type ElicitResult,
   type GetPromptResult,
@@ -40,6 +38,8 @@ import {
   type VersionNegotiationOptions,
 } from "@modelcontextprotocol/client"
 import { Cause, Clock, Duration, Effect, Exit, PlatformError, Schedule, Schema } from "effect"
+import { ElicitRequestFormParamsSchema, ElicitRequestURLParamsSchema, ElicitResultSchema, PrimitiveSchemaDefinitionSchema } from "@modelcontextprotocol/core"
+import z from "zod"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { Environment } from "../environment/index.js"
 import { ConfigMCP } from "@opencode/schema/config/mcp"
@@ -159,8 +159,19 @@ export interface CallToolResult {
   readonly content: ReadonlyArray<CallToolContent>
 }
 
-export type ElicitationFormParams = ElicitRequestFormParams
-export type ElicitationParams = ElicitRequestParams
+// codepuppy(I-01): the SDK's standard string schema strips JSON Schema pattern. Its custom-handler seam preserves
+// that constraint while retaining every standard field and the SDK's mode/result validation.
+const elicitationFormParams = ElicitRequestFormParamsSchema.extend({
+  requestedSchema: ElicitRequestFormParamsSchema.shape.requestedSchema.extend({
+    properties: z.record(z.string(), PrimitiveSchemaDefinitionSchema.and(z.object({ pattern: z.string().optional() }))),
+  }),
+})
+// The SDK's era validation requires elicitationId on legacy requests; the modern protocol removed it.
+const elicitationParams = z.union([elicitationFormParams, ElicitRequestURLParamsSchema.partial({ elicitationId: true }).extend({
+  url: z.url({ protocol: /^https?$/ }),
+})])
+export type ElicitationFormParams = z.infer<typeof elicitationFormParams>
+export type ElicitationParams = z.infer<typeof elicitationParams>
 export type ElicitationResult = ElicitResult
 export type ElicitationOwner = { readonly sessionID: Session.ID } | { readonly ambiguous: true }
 
@@ -223,7 +234,7 @@ export interface Connection {
       readonly args?: Record<string, unknown>
       readonly sessionID?: Session.ID
     } & PerRequest,
-    videoProgress?: (update: VideoProgress) => Promise<void>, // codepuppy(#1775): callback is not request data
+    progress?: (update: ToolCallProgress) => Promise<void>, // codepuppy(#1775, I-02): callback is not request data
   ) => Effect.Effect<CallToolResult, Error>
   readonly onClose: (callback: (reason: string) => void) => void
   readonly onSessionExpired: (callback: () => void) => void
@@ -351,7 +362,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
       // A 2026-07-28 server asks for input in the result of the request that needs it. Our SDK patch puts
       // that request's options on the context (`mcpReq.origin`, see patches/@modelcontextprotocol%2Fclient),
       // so its signal finds the handler it brought. Anything else goes to the connection's handler.
-      client.setRequestHandler("elicitation/create", (request, ctx) => {
+      client.setRequestHandler("elicitation/create", { params: elicitationParams, result: ElicitResultSchema }, (params, ctx) => {
         const origin = (ctx.mcpReq as { readonly origin?: { readonly options?: { readonly signal?: AbortSignal } } })
           .origin?.options?.signal
         const caller = origin ? callers.get(origin) : undefined
@@ -361,10 +372,10 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
           : sessions.size > 1 && !sessions.has(undefined)
             ? { ambiguous: true }
             : sessions.size === 1 && !sessions.has(undefined) ? { sessionID: [...sessions][0]! } : undefined
-        const id = request.params.mode === "url" ? request.params.elicitationId : undefined
+        const id = params.mode === "url" ? params.elicitationId : undefined
         if (id !== undefined) urlOwners.set(id, owner)
         const create = caller?.elicitation ?? elicitation.create
-        return runPromise(create({ server, params: request.params, signal: ctx.mcpReq.signal, owner }).pipe(
+        return runPromise(create({ server, params, signal: ctx.mcpReq.signal, owner }).pipe(
           Effect.ensuring(Effect.sync(() => { if (id !== undefined) urlOwners.delete(id) })),
         ))
       })
@@ -616,10 +627,10 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
             { signal: claim(signal, input), timeout: execution },
           ),
         ),
-      callTool: (input, videoProgress) => {
+      callTool: (input, progress) => {
         const call = Effect.tryPromise({
           try: (signal) => {
-            const run = (meta: Record<string, string | number>, callSignal: AbortSignal) => withVideoProgress(callSignal, videoProgress, (onprogress) => client.callTool(
+            const run = (meta: Record<string, string | number>, callSignal: AbortSignal) => withCallProgress(callSignal, progress, (onprogress) => client.callTool(
               {
                 name: input.name,
                 arguments: input.args ?? {},
@@ -654,7 +665,13 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
               (error) => connection.modern && error instanceof ProtocolError && error.code === HEADER_MISMATCH,
               () => connection.tools().pipe(Effect.andThen(call)),
             ),
-            Effect.mapError(failure),
+            // codepuppy(I-01): an OAuth server that answered the call with 401, or with a 403 insufficient_scope the
+            // provider could not step up (it cannot open a browser), needs a login again; the owner shows needs_auth.
+            Effect.mapError((error) =>
+              options.authProvider && error instanceof UnauthorizedError
+                ? new NeedsAuthError({ server, message: `MCP server "${server}" needs authorization: ${error.message}` })
+                : failure(error),
+            ),
             Effect.tapError((error) => Effect.logWarning("failed to call MCP tool", { server, error: safeDescription(error) })), // codepuppy(#1645)
             Effect.map(toCallToolResult),
           ),
@@ -742,6 +759,14 @@ function negotiation(protocol: ConfigMCP.Protocol | undefined): VersionNegotiati
   return { mode: { pin: protocol } }
 }
 
+// codepuppy(I-02) ── a link keeps what the server said about the resource (name, type, size, description), not just its URI.
+function resourceLinkText(link: { uri: string; name: string; title?: string; description?: string; mimeType?: string; size?: number }) {
+  const facts = [link.mimeType, Number.isFinite(link.size) ? `${link.size} bytes` : undefined].filter(Boolean).join(", ")
+  const head = `[Resource link: ${link.title || link.name} <${link.uri}>${facts ? ` (${facts})` : ""}]`
+  return link.description ? `${head}\n${link.description}` : head
+}
+// codepuppy ── end
+
 function toCallToolResult(result: SdkCallToolResult): CallToolResult {
   return {
     isError: result.isError === true,
@@ -750,7 +775,7 @@ function toCallToolResult(result: SdkCallToolResult): CallToolResult {
       if (part.type === "text") return [{ type: "text", text: part.text }]
       if (part.type === "image" || part.type === "audio")
         return [{ type: "media", data: part.data, mimeType: part.mimeType }]
-      if (part.type === "resource_link") return [{ type: "text", text: part.uri }]
+      if (part.type === "resource_link") return [{ type: "text", text: resourceLinkText(part) }] // codepuppy(I-02)
       if (part.type === "resource") {
         const resource = part.resource
         if ("text" in resource) return [{ type: "text", text: resource.text }]

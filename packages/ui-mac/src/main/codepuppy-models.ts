@@ -321,9 +321,14 @@ function engineModel(model: V1Model, npm: string | undefined) {
   }
   return {
     name: model.name,
+    // Unknown limits must not inherit Model.Info.default's fictional token budgets.
+    limit: { context: 0, output: 0 },
     capabilities: {
       ...(model.modalities ? { input: model.modalities.input } : {}),
-      ...(model.reasoning ? { reasoning: { supported: true as const } } : {}),
+      // I-46: once opencode.models.dev is disabled, omitting capabilities.reasoning lets
+      // OpenCode 2's custom-model fallback (core/src/config/plugin/provider.ts) synthesize
+      // default low/medium/high variants on non-reasoning models. Declare supported explicitly.
+      reasoning: { supported: Boolean(model.reasoning) },
     },
     ...(model.variants ? { variants: withTitleAlias(Object.entries(model.variants).map(([id, options]) => ({ id, ...split(options) }))) } : {}),
   }

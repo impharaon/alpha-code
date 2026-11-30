@@ -2123,6 +2123,31 @@
       "note": "Residual window: between the end of plugin activation and the transform being placed (one poll of the plugin list, about 20 ms) GET /api/provider can still list such a provider; OpenCode's own provider.use policy is likewise not in effect before activation ends. A request in that window is refused by the model.request hook. Egress (measured 2026-11-12, before this fix): a request to a non-whitelisted provider's host does not leave through the egress proxy (403 unregistered, zero dials) unless the user grants the host in the #1412 prompt or the block points at a host that is already authorized."
     },
     {
+      "id": "upstream-model-sources-not-loaded",
+      "decision": "Models and providers come only from Code Puppy's catalog and its BYOK catalog. The engine loads none of OpenCode's 29 provider plugins (upstream ProviderPlugins except the guarded opencode.provider.opencode), nor opencode.models.dev, opencode.wellknown or opencode.browser, and the embedded engine bundle carries an empty models.dev snapshot instead of upstream's (INT-upstream-upgrade-readiness I-46, owner U-21 2026-11-30).",
+      "lane": "I-46 (Scope 14 Phase 1)",
+      "takeovers": [],
+      "mechanism": {
+        "file": "packages/ui-mac/src/main/codepuppy-config-injection.ts",
+        "ladder": "L0 config. The governance floor (written on success and on injection failure) adds one plugin remove directive per UPSTREAM_ONLY_PLUGINS id; the inline document loads last, so its removals outrank plugin additions in user and project documents. packages/ui-mac/scripts/build-engine.ts passes \"{}\" as the models snapshot, so the bundle's snapshotText is an empty catalog. Code Puppy's platform, BYOK and custom nodes use aisdk: packages loaded by opencode.provider.dynamic and opencode.config.provider, which stay."
+      },
+      "tests": [
+        {
+          "file": "packages/ui-mac/src/main/codepuppy-config-injection.test.ts",
+          "name": "I-46:不装的上游插件 = 上游 ProviderPlugins 除 guarded 的 opencode.provider.opencode 外的全部 29 个 + models.dev / wellknown / browser,逐条与上游自己的 id 相同"
+        },
+        {
+          "file": "packages/ui-mac/src/main/codepuppy-config-injection.test.ts",
+          "name": "反向闸门:注入内部抛错时失败必须出声、以 ok:false 离开,产物只剩治理底线,且正向闸门的断言体真的转红"
+        },
+        {
+          "file": "packages/ui-mac/src/main/codepuppy-config-injection-engine.scenario.test.ts",
+          "name": "注入产物交给真引擎:外部技能、provider 白名单、实验开关仍由 Code Puppy 决定;出厂技能、/init、/review、显式文件层、项目导入的技能(codepuppy-config-injection-engine.cases.ts,26 条)"
+        }
+      ],
+      "note": "opencode.provider.opencode is not removed: upstream lists it in PluginInternal.guarded (packages/core/src/plugin/internal.ts) and the supervisor skips remove directives for guarded ids; disabling it needs a seam change (L1 build transform or L3 takeover) with its own ADR. Its provider is still unusable through the provider.use deny-all policy (provider-allowlist)."
+    },
+    {
       "id": "project-opencode-config-trust",
       "decision": "项目 OpenCode 配置的内容直接可用;会运行程序、加载代码、换程序或扩大 agent 权限的设置随同一项目允许决定放行,清单不完整不产生决定。",
       "adr": [
@@ -2926,6 +2951,89 @@
         {
           "file": "packages/ui-mac/src/main/engine-cases.test.ts",
           "name": "#1647 AC1:等审批时停引擎 ⇒ 这一轮被释放、工具零执行(sidecar-stop-pending-approval.engine.cases.ts,3 条)"
+        }
+      ]
+    },
+    {
+      "id": "mcp-elicitation-reaches-user",
+      "decision": "An MCP server's request for user input (form or URL elicitation) reaches the session dock and is answered accept, decline or cancel; a cancel that states a reason answers the server decline (INT-mcp-and-plugin-platform I-01).",
+      "adr": [
+        "ADR-047"
+      ],
+      "lane": "INT-mcp-and-plugin-platform I-01",
+      "takeovers": [
+        "packages/core/src/mcp/client.ts",
+        "packages/core/src/mcp/index.ts"
+      ],
+      "mechanism": {
+        "file": "packages/ui-mac/src/engine-adapter/opencode2/v1-shapes.ts",
+        "ladder": "L6 adapter projection and routes (codepuppy.elicitation.*) + L3 (client.ts preserves pattern through the SDK custom-handler schema; index.ts carries it into Form and maps a reasoned cancel to decline)"
+      },
+      "tests": [
+        {
+          "file": "packages/ui-mac/src/engine-adapter/event-projection.test.ts",
+          "name": "form.created(表单与网址两种)⇒ codepuppy.elicitation.asked;结束的表单 ⇒ codepuppy.elicitation.settled"
+        },
+        {
+          "file": "packages/ui-mac/src/engine-adapter/event-projection.test.ts",
+          "name": "回复:accept 带答案、decline 带理由取消、cancel 不带理由取消;不归会话的按目录找"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "a cancel with a reason is the user's decline"
+        }
+      ]
+    },
+    {
+      "id": "mcp-step-up-needs-auth",
+      "decision": "A tool call an OAuth MCP server refuses with 401 or 403 insufficient_scope shows the server as needs_auth, and the next login requests the scope the step-up challenge asked for (INT-mcp-and-plugin-platform I-01).",
+      "adr": [
+        "ADR-047"
+      ],
+      "lane": "INT-mcp-and-plugin-platform I-01",
+      "takeovers": [
+        "packages/core/src/mcp/client.ts",
+        "packages/core/src/mcp/index.ts"
+      ],
+      "mechanism": {
+        "file": "packages/core/src/mcp/codepuppy-step-up.ts",
+        "ladder": "L3 (re-taken client.ts maps the call's UnauthorizedError to NeedsAuthError; re-taken index.ts records the scope and flips the status)"
+      },
+      "tests": [
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "the server shows needs_auth, and the next login asks for the wider scope"
+        }
+      ]
+    },
+    {
+      "id": "mcp-oauth-client-and-revocation",
+      "decision": "DCR identifies the client as Code Puppy; explicit MCP disconnect revokes advertised RFC 7009 tokens and clears the selected credential, and a completed replacement login revokes its old tokens (INT-mcp-and-plugin-platform I-01).",
+      "adr": [
+        "ADR-047"
+      ],
+      "lane": "INT-mcp-and-plugin-platform I-01",
+      "takeovers": [
+        "packages/core/src/mcp/oauth.ts",
+        "packages/core/test/mcp-oauth.test.ts",
+        "packages/core/src/mcp/index.ts"
+      ],
+      "mechanism": {
+        "file": "packages/core/src/mcp/oauth.ts",
+        "ladder": "L3: the existing OAuth owner shares discovery and instance-private fetch with revocation; MCP.disconnect invokes it before removing the selected credential."
+      },
+      "tests": [
+        {
+          "file": "packages/core/test/mcp-oauth.test.ts",
+          "name": "registers dynamically when the server does not accept public clients"
+        },
+        {
+          "file": "packages/core/test/mcp-oauth.test.ts",
+          "name": "successful reauthorization revokes the previous tokens after the exchange"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "disconnect revokes OAuth tokens and removes the local credential"
         }
       ]
     }

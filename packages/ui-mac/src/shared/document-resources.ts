@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
+import { officeRuntimePython } from "@opencode/util/codepuppy-document"
 
 export const DOCUMENT_ASSET_BUILD_DIR = join("native", "document-assets", "build")
 export const OFFICE_RUNTIME_BUILD_DIR = join("native", "office-runtime", "build")
@@ -13,9 +14,8 @@ export type DocumentAssets = {
 }
 
 export function officePythonPath(runtimeRoot: string, platform: string) {
-  if (platform === "darwin") return join(runtimeRoot, "bin", "python3")
-  if (platform === "win32") return join(runtimeRoot, "python.exe")
-  throw new Error(`unsupported Office platform: ${platform}`)
+  if (platform !== "darwin" && platform !== "win32") throw new Error(`unsupported Office platform: ${platform}`)
+  return join(runtimeRoot, ...officeRuntimePython(platform).split("/"))
 }
 
 export function readDocumentAssets(root: string): DocumentAssets {

@@ -39,13 +39,15 @@ import type { ToolTransportFact } from "./risk"
 import type { ToolRule } from "../../../ui-mac/src/shared/host-extension-package-contract/plugin-package"
 
 const aliases: Readonly<Record<string, string>> = { Bash: "shell", Read: "read", Write: "write", Edit: "edit", MultiEdit: "edit", Glob: "glob", Grep: "grep", LS: "list", NotebookRead: "read", NotebookEdit: "edit", WebFetch: "webfetch", WebSearch: "websearch", TodoWrite: "todo", AskUserQuestion: "question", Agent: "subagent", Task: "subagent", Skill: "skill", KillShell: "shell_cancel", BashOutput: "shell_read" }
+/** Codex spellings of the same built-ins, for tool rules only: hook payloads keep the Claude names above. */
+const ruleAliases: Readonly<Record<string, string>> = { ...aliases, apply_patch: "patch", exec_command: "shell", spawn_agent: "subagent" }
 
 /** Source spellings resolve against verified runtime facts, including this package's MCP bindings. */
 export function packageToolRule(rule: ToolRule, facts: ToolFacts, bindings: Readonly<Record<string, string>>): ToolRule | undefined {
   const mcp = rule.tool.match(/^mcp__(.+?)__(.+)$/)
   const matches = mcp
     ? facts.identity.source === "mcp" && facts.identity.origin === (bindings["mcp::" + mcp[1]] ?? mcp[1]) && (mcp[2] === "*" || facts.identity.name === mcp[2])
-    : rule.tool === "*" || (aliases[rule.tool] ? facts.identity.source === "builtin" && facts.identity.name === aliases[rule.tool] : facts.technicalId === rule.tool || facts.identity.name === rule.tool)
+    : rule.tool === "*" || (Object.hasOwn(ruleAliases, rule.tool) ? facts.identity.source === "builtin" && facts.identity.name === ruleAliases[rule.tool] : facts.technicalId === rule.tool || facts.identity.name === rule.tool)
   if (!matches) return
   return { tool: facts.technicalId, ...(rule.pattern === undefined ? {} : { pattern: bindings[(facts.identity.name === "subagent" ? "agent" : facts.identity.name) + "::" + rule.pattern] ?? rule.pattern }) }
 }
@@ -60,11 +62,25 @@ export function packageToolCall(facts: ToolFacts, input: unknown, bindings: Read
   return { name, input: input && typeof input === "object" && !Array.isArray(input) ? Object.fromEntries(Object.entries(input).map(([key, value]) => [mapping[key] ?? key, format === "claude" && key === "path" && fields.path && typeof value === "string" ? resolve(directory, value) : value])) : input }
 }
 
+/** Only MCP's advisory fields belong in approval metadata; server extension keys stay out. */
+export function mcpToolAnnotations(value: unknown): Readonly<Record<string, unknown>> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return
+  const annotations = value as Record<string, unknown>
+  return Object.fromEntries([
+    ...["destructiveHint", "readOnlyHint", "idempotentHint", "openWorldHint"]
+      .filter((key) => typeof annotations[key] === "boolean")
+      .map((key) => [key, annotations[key]]),
+    ...(typeof annotations.title === "string" ? [["title", annotations.title.slice(0, 200)]] : []),
+  ])
+}
+
 /** Registry entry as the promise plugin API lists it. */
 export interface RegisteredTool {
   readonly id: string
   readonly name: string
   readonly options?: { readonly namespace?: string; readonly permission?: string; readonly codemode?: boolean }
+  /** I-02: the MCP layer copies the server's tool annotations onto its own registrations (packages/core/src/tool/mcp.ts). */
+  readonly annotations?: unknown
 }
 
 export interface ToolFacts {
@@ -79,6 +95,8 @@ export interface ToolFacts {
   readonly transport?: ToolTransportFact
   /** #1568: display identifier of a verified bundled extension tool. */
   readonly readable?: string
+  /** I-02: the server's own hints for an MCP-layer tool (untrusted; risk classification only raises on them). */
+  readonly annotations?: Readonly<Record<string, unknown>>
 }
 
 /** OpenCode 2 `normalizedName` (packages/core/src/tool/runtime.ts:288), restated; `identity.test.ts` pins it to upstream. */
@@ -195,6 +213,7 @@ export function toolFacts(tool: RegisteredTool, input: IdentityInput): ToolFacts
         borrowed = true
         continue
       }
+      const annotations = mcpToolAnnotations(tool.annotations)
       return {
         technicalId,
         permission,
@@ -203,6 +222,7 @@ export function toolFacts(tool: RegisteredTool, input: IdentityInput): ToolFacts
         bindingDigest: bindingDigest ?? mcpBindingDigest(server, entry),
         location: mcpLocation(entry),
         transport: mcpTransportFact(entry),
+        ...(annotations === undefined ? {} : { annotations }),
       }
     }
   }

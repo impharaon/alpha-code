@@ -158,7 +158,7 @@ test("A2 marketplace context7 commits one real enabled package and durable decla
   expect(state.ok && state.packageGraphs[0]?.declarations?.[0]?.mcp).toMatchObject({ type: "remote", url: "https://mcp.context7.com/mcp?client=claude-code-plugin" })
   expect(readMcpLeafStrict("context7-de6dee1ccd")).toMatchObject({ ok: true, value: { url: "https://mcp.context7.com/mcp?client=claude-code-plugin" } })
   expect(h.activation).toEqual(["claude:context7"])
-  // Ruling on AC-14 ("沿既有 reload 发布"): a source tree reloads only when it carries skills; this MCP-only package activates without one.
+  // Ruling on AC-14 ("沿既有 reload 发布"): a source tree reloads only when it carries skills, commands or agents; this MCP-only package activates without one.
   expect(h.reloads).toEqual([])
   expect(await h.install(input)).toEqual(outcome)
   expect(await h.install(h.request(input.source.candidateId, "request_a2_02"))).toMatchObject({ ok: true, packageId: "claude:context7", alreadyInstalled: true })
@@ -517,7 +517,7 @@ test("BC2a real local package captures install through the entry without replaci
     expect(prepared.kind).toBe("package")
     if (prepared.kind !== "package") throw Error("expected single package")
     expect(JSON.stringify(prepared)).not.toContain(directory)
-    expect(await h.install(h.request(prepared.candidateId, "bc2_local_" + name))).toMatchObject({ ok: true, packageId: "local:" + name, source: { kind: "local-folder" } })
+    expect(await h.install(h.request(prepared.candidateId, "bc2_local_" + name))).toMatchObject({ ok: true, packageId: "local:" + name, source: { kind: "local-folder", path: directory } })
     const file = original.nodes.find(node => node.kind === "file")!
     expect(await captured.readFile(file.path)).toEqual(await original.readFile(file.path))
   }
@@ -544,9 +544,24 @@ test("BC2a pinned marketplace prepares opaque choices and only the selected real
   expect(state.ok && state.packageGraphs.map(graph => graph.packageId)).toEqual(["claude:context7"])
   expect(state.ok && state.records.map(record => record.name)).toEqual([state.ok && state.packageGraphs[0]!.root.name, "context7-de6dee1ccd"])
   expect(h.activation).toEqual(["claude:context7"])
-  // Ruling on AC-14 ("沿既有 reload 发布"): a source tree reloads only when it carries skills; this MCP-only package activates without one.
+  // Ruling on AC-14 ("沿既有 reload 发布"): a source tree reloads only when it carries skills, commands or agents; this MCP-only package activates without one.
   expect(h.reloads).toEqual([])
 }))
+
+test("a Git source persists its address, requested ref and resolved commit in the ledger", () => installerHarness(async h => {
+  const { trees } = await Bun.file(join(fixtureRoot, "opencode/provenance.json")).json() as { trees: { repository: string; commit: string }[] }
+  const tree = trees.find(item => item.repository.endsWith("/superpowers"))!
+  const captured = await h.sources.captureGit(tree.repository, tree.commit)
+  const prepared = await h.sources.prepareCapture(captured)
+  if (prepared.kind !== "package") throw Error("expected a single package")
+  const result = await h.install(h.request(prepared.candidateId, "git_provenance"))
+  if (!result.ok) throw Error(result.detail)
+  // A pinned commit names no ref; the address and commit are the coordinates a later update check compares against.
+  const expected = { kind: "git", repository: tree.repository, commit: tree.commit, path: "" }
+  expect(result.source).toEqual(expected)
+  const state = readPackageLedgerStateV1(h.root)
+  expect(state.ok && state.packageGraphs[0]!.source).toEqual(expected)
+}), 90_000)
 
 test("BC2a captured local bytes remain usable after the original directory moves and source bytes stay unchanged", () => installerHarness(async h => {
   const { cpSync, renameSync } = await import("node:fs")
@@ -720,9 +735,9 @@ test("review AC11 local marketplace folder installs only the selected real plugi
   if (!state.ok) throw Error(state.reason)
   expect(state.packageGraphs.map(graph => graph.packageId)).toEqual([result.packageId])
   expect(state.records.filter(record => record.kind !== "bundle").map(record => record.name)).toEqual(result.installed.map(entry => entry.hostName))
-  expect(result.source).toEqual({ kind: "local-folder" })
+  expect(result.source).toEqual({ kind: "local-folder", path: directory })
   expect(h.activation).toEqual([result.packageId])
-  // Ruling on AC-14 ("沿既有 reload 发布"): a source tree reloads only when it carries skills; this MCP-only package activates without one.
+  // Ruling on AC-14 ("沿既有 reload 发布"): a source tree reloads only when it carries skills, commands or agents; this MCP-only package activates without one.
   expect(h.reloads).toEqual([])
   expect(state.records.some(record => ["github", "playwright", "frontend-design"].includes(record.name))).toBe(false)
 }))
@@ -843,6 +858,13 @@ test("plugin service settings save typed values and keep sensitive values out of
       expect(await savePackageSecretsV1({ packageId: installed.packageId, options: { CC_LANGFUSE_DEBUG: "false" } }, deps)).toMatchObject({ ok: false })
     }
     expect(readFileSync(join(h.root, "installs.json"), "utf8")).not.toContain("fixture-secret-do-not-publish")
+    if (name.includes("grafana")) {
+      // The settings dialog saves service settings and connector credentials in one action: the settings land, and an
+      // undeclared credential is then refused by name instead of the whole save being rejected before anything is written.
+      expect(await savePackageSecretsV1({ packageId: installed.packageId, options: { grafana_url: "http://localhost:4000" }, secrets: { NOT_DECLARED: "x" } }, deps)).toEqual({ ok: false, reason: "undeclared package credential" })
+      const combined = await readPackageAuthorizationV1(installed.packageId, deps)
+      expect(combined.ok && combined.items.find(item => item.kind === "option" && item.key === "grafana_url")).toMatchObject({ value: "http://localhost:4000" })
+    }
   }
 }))
 
@@ -1223,4 +1245,31 @@ test("real xcode command failure names the command and its error while the marke
   const other = await h.candidate("frontend-design")
   const installed = await h.install(h.request(other, "request_same_market"))
   expect(installed.ok && installed.installed.map(entry => entry.sourceName)).toEqual(["frontend-design"])
+}))
+
+test("a command/agent-only plugin reloads so its commands and agents appear without a restart (I-05)", () => installerHarness(async h => {
+  const capture = await captureStandardFixture("claude:feature-dev")
+  const converted = await convertPluginTree(capture)
+  expect(converted.package.entries.some(entry => entry.kind === "skill")).toBe(false)
+  h.sources.convertCandidate = async () => ({ ok: true, ...converted, capture, runtimeIdentity: undefined })
+  const outcome = await h.install(h.request("real_feature_dev"))
+  if (!outcome.ok) throw Error(outcome.detail)
+  expect(outcome.installed.map(entry => entry.kind).sort()).toEqual(["agent", "agent", "agent", "command"])
+  expect(h.reloads).toEqual([outcome.packageId])
+}))
+
+test("a declarative OpenCode package installs whole; native-only OpenCode stays nothing-runnable (I-06)", () => installerHarness(async h => {
+  const capture = await captureFixture("superpowers", { ".opencode/commands/ship.md": "---\ndescription: Ship\n---\nShip $ARGUMENTS\n", "agents/reviewer.md": "---\ndescription: Review\n---\nReview\n" }, "opencode")
+  const converted = await convertPluginTree(capture)
+  h.sources.convertCandidate = async () => ({ ok: true, ...converted, capture, runtimeIdentity: undefined })
+  const outcome = await h.install(h.request("real_superpowers"))
+  if (!outcome.ok) throw Error(outcome.detail)
+  expect(outcome.installed).toEqual(expect.arrayContaining([expect.objectContaining({ kind: "command", sourceName: "ship" }), expect.objectContaining({ kind: "agent", sourceName: "reviewer" })]))
+  expect(outcome.installed.filter(entry => entry.kind === "skill").length).toBeGreaterThan(0)
+  expect(outcome.notRunning.filter(entry => entry.reason === "kind-not-supported-yet" || entry.reason === "needs-plugin-files")).toEqual([])
+  expect(outcome.notRunning).toContainEqual(expect.objectContaining({ reason: "native-js-plugin" }))
+  const state = readPackageLedgerStateV1(h.root)
+  if (!state.ok) throw Error(state.reason)
+  expect(state.packageGraphs.find(graph => graph.packageId === outcome.packageId)?.root.kind).toBe("bundle")
+  expect(h.reloads).toEqual([outcome.packageId])
 }))

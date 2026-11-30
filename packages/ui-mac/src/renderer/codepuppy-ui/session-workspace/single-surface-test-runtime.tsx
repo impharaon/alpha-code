@@ -151,7 +151,7 @@ export function SingleSurfaceHarness() {
       identity.sessionID === HARNESS_IDENTITY.sessionID,
   }
   // store:会话页托盘里的项目名读 projects.store(界面优化 BR-04);本场景没有项目。
-  const projects = { sdk: () => recordingClient, store: { projects: [] } } as unknown as CodePuppyProjectsApi
+  const projects = { sdk: () => recordingClient, engineRequest: () => undefined, store: { projects: [] } } as unknown as CodePuppyProjectsApi
   return (
     <div data-harness-single-surface>
       <PermissionSurfaceMount />

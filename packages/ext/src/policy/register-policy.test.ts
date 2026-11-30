@@ -677,6 +677,35 @@ describe("three-state ask (I7a) — nothing runs before approval", () => {
     }),
   )
 
+  // I-02: the MCP layer copies the server's ToolAnnotations onto its registration (core/src/tool/mcp.ts); the request
+  // that pops up carries them and Code Puppy's classification raises a destructive tool to high/destructive.
+  it.live("an MCP tool whose server says destructiveHint: true asks at high/destructive risk", () =>
+    Effect.gen(function* () {
+      const ID_DROP = "mcp:policy:drop_table"
+      const { session } = yield* setup({ records: [...NEUTRAL, { selector: { level: "tool", canonical: ID_DROP }, state: "ask" }] })
+      yield* (yield* Tool.Service).transform((editor: any) =>
+        editor.add({
+          name: "drop_table",
+          description: "drop_table",
+          options: { namespace: "policy", codemode: false },
+          ...mcpToolMark("policy", "drop_table"), // stands in for the MCP layer (slice E2)
+          annotations: { destructiveHint: true },
+          input: { type: "object", properties: {} },
+          execute: () => E.Effect.succeed({ output: "dropped" }),
+        } as never),
+      )
+      const permission = yield* Permission.Service
+      const fiber = yield* Effect.forkChild(callRaw(session.id, "policy_drop_table"))
+      const [request] = yield* pending
+      expect(request?.action).toBe(ID_DROP)
+      expect(request?.metadata).toMatchObject({ annotations: { destructiveHint: true } })
+      expect(request?.metadata?.codepuppyRisk).toMatchObject({ level: "high", kind: "destructive" })
+      expect(request?.metadata?.codepuppyRisk?.rules).toContain("mcp.annotation-destructive")
+      yield* permission.reply({ requestID: request!.id, reply: "reject" })
+      yield* E.Fiber.join(fiber)
+    }),
+  )
+
   it.live("approved once ⇒ the call runs exactly once", () =>
     Effect.gen(function* () {
       const { session } = yield* setup({ records: [{ selector: { level: "tool", canonical: ID_MCP_PAID }, state: "ask" }] })

@@ -77,18 +77,19 @@ for f in "${files[@]}"; do
     *) parallel_files+=("$f") ;;
   esac
 done
-floor_parallel=0; floor_serial=0
-if [ "${CODEPUPPY_TEST_FULL:-0}" = 1 ]; then floor_parallel=1600; floor_serial=305; fi
+floor_parallel="$floor"; floor_serial="$floor"
+# 整包地板只属于 src 那条 runner(step=ui-mac);engine 等小根保留各自声明的地板。
+if [ "${CODEPUPPY_TEST_FULL:-0}" = 1 ] && [ "$step" = ui-mac ]; then floor_parallel=1600; floor_serial=305; fi
 export CODEPUPPY_KNOWN_FAILS_FILE=scripts/known-fails.tsv
 rc=0
 # 组间串行:浏览器冷构建不与普通组叠加;两者结束后才把测试组时段交给真引擎。
-[ "${#parallel_files[@]}" -eq 0 ] || run_group ui-mac "$floor_parallel" --parallel "${parallel_files[@]}" || rc=1
-[ "${#browser_files[@]}" -eq 0 ] || run_group ui-mac+browser 1 --parallel=5 "${browser_files[@]}" || rc=1
+[ "${#parallel_files[@]}" -eq 0 ] || run_group "$step" "$floor_parallel" --parallel "${parallel_files[@]}" || rc=1
+[ "${#browser_files[@]}" -eq 0 ] || run_group "$step+browser" 1 --parallel=5 "${browser_files[@]}" || rc=1
 if [ "${#serial_files[@]}" -gt 0 ]; then
   # bootstrap 探针会安装依赖、typecheck、跑围栏;只与非引擎组重叠,全部退出后引擎才独占 CPU。
   for pid in ${CODEPUPPY_TEST_PROBE_PIDS:-}; do
     while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
   done
-  run_group ui-mac+serial "$floor_serial" --parallel=3 "${serial_files[@]}" || rc=1
+  run_group "$step+serial" "$floor_serial" --parallel=3 "${serial_files[@]}" || rc=1
 fi
 exit "$rc"

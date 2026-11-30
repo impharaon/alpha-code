@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { applyBuiltinPolicyEdits, configHealth, ignoredConfigProviderBlocks, ignoredConfigRemoteMcpEntries, persistMcp, PROVIDER_KEYCHAIN_MARKER, readConfiguredProviderKeys, readMcpLeaf, releasePreparedMcpSecretVersion, releasePreparedTxResources, removeMcp, removeMcpConfigInLock, removePlugin, removePluginPath, removeProjectMcpConfigInLock, readMcpLeafStrict, readAgentEntryStrict, readPluginArrayStrict, restoreMcpLeaf, validateProviderInput } from "./ext-config"
+import { applyBuiltinPolicyEdits, configHealth, ignoredConfigProviderBlocks, ignoredConfigRemoteMcpEntries, persistMcp, PROVIDER_KEYCHAIN_MARKER, readConfiguredProviderKeys, readMcpLeaf, releasePreparedMcpSecretVersion, releasePreparedTxResources, removeMcp, removeMcpConfigInLock, removePlugin, removePluginPath, removeProjectMcpConfigInLock, readMcpLeafStrict, readAgentEntryStrict, readPluginArrayStrict, removeCommandEntry, restoreMcpLeaf, validateProviderInput } from "./ext-config"
 import { classifyBaseUrl, egressDestinationFromBaseUrl } from "./network-egress-derived"
 import { readMcpServerTruth } from "./mcp-server-truth"
 import { writeMcpServerTruth } from "./mcp-server-truth-write"
@@ -1029,4 +1029,26 @@ describe("#1381 远程 MCP 的记录住在真源:写、读前像、失败补偿�
     writeMcpServerTruth(mcpTruthFile(), [{ name: "truth", url: "https://truth.example/mcp" }], fs)
     expect(ignoredConfigRemoteMcpEntries().flatMap((e) => e.names)).not.toContain("truth")
   })
+})
+
+test("removing a command that has no config leaf is a no-op, not a failure (whole-package commands never write one)", () => {
+  const target = path.join(codepuppyTmp, "codepuppy.jsonc")
+  fs.mkdirSync(codepuppyTmp, { recursive: true })
+  const text = '{\n  // kept\n  "agent": { "reviewer": { "mode": "subagent" } }\n}\n'
+  fs.writeFileSync(target, text)
+  expect(removeCommandEntry("continue")).toEqual({ ok: true })
+  expect(fs.readFileSync(target, "utf8")).toBe(text)
+  fs.writeFileSync(target, '{ "command": { "continue": { "template": "x" }, "other": { "template": "y" } } }')
+  expect(removeCommandEntry("continue")).toEqual({ ok: true })
+  expect(JSON.parse(fs.readFileSync(target, "utf8"))).toEqual({ command: { other: { template: "y" } } })
+})
+
+
+test("removing an absent command from JSONC with trailing commas is an exact no-op", () => {
+  const file = path.join(codepuppyTmp, "codepuppy.jsonc")
+  fs.mkdirSync(codepuppyTmp, { recursive: true })
+  const text = '{ // existing user config\n "mcp": { "keep": { "type": "local", "command": ["bun",], }, },\n}\n'
+  fs.writeFileSync(file, text)
+  expect(removeCommandEntry("absent")).toEqual({ ok: true })
+  expect(fs.readFileSync(file, "utf8")).toBe(text)
 })

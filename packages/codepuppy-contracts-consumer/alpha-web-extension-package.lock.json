@@ -1,8 +1,8 @@
 {
   "repo": "jinjunnn/alpha-web",
-  "commit": "29b2937178a0324ed9e425ec1e13b4fadb02ed58",
+  "commit": "9516f68c34b05da9d63a0fa500cc0f2f19746c54",
   "artifactPath": "contracts/extension-package/artifact",
-  "artifactSha256": "8cff37b2699bf438825681f2bc0e3685ed370962940c3abcf6610ce169e81743",
+  "artifactSha256": "3b8f93d86a4a18e0c6faed20b3488057a52326c91836d3a4440be437c4f2c8e3",
   "files": [
     {
       "path": "asset.generic-bundle-agent.md",
@@ -18,15 +18,15 @@
     },
     {
       "path": "claude-code.rules.v1.json",
-      "sha256": "c3896ef8664225a1aa091a223a022187414ce0eafc7192d4f0c9fcb8eea734ef"
+      "sha256": "104d2c4f19cce09b141a0b730ca17bbf0e3d37d6106f8fbf0c4b4afaa330443c"
     },
     {
       "path": "codex.rules.v1.json",
-      "sha256": "660d8fb4a316dc246d144f6b01d67c2569642d2939e2a81ed187ab87d0a8606c"
+      "sha256": "2635418f935b3742515d7f303eba38313c54bc768a2ba1f6f495f6d67089ca13"
     },
     {
       "path": "codepuppy-package-compatibility-report-v1.schema.json",
-      "sha256": "c8156bc29cb21b88124e9c650849bc8e95117ca146390a57b6812594e8f536e3"
+      "sha256": "b30964fcd9267c1a1258c7cd4f845781e472a1f2ed32f9e646a85b383dd9b78b"
     },
     {
       "path": "codepuppy-package-declaration-v1.schema.json",
@@ -34,23 +34,23 @@
     },
     {
       "path": "expected.bundle.compiled.json",
-      "sha256": "1eedcb6b48cfba123bd9d2e68302f8d78af5ceb49645bc3e802177d5ef5f9cdb"
+      "sha256": "264aa64ec66fad2ebee9a9455dabcfc3316b33433089ec0d1e7d716c6e0d5853"
     },
     {
       "path": "expected.cloud.compiled.json",
-      "sha256": "0322cdcc290c6698a7697fb7195ece591f3953e5c3421d57c32e14156d0556cc"
+      "sha256": "bd96f0933c47588bd561f42feaa741b1f1fa513c1c64bd097390cdd4c0cca45c"
     },
     {
       "path": "expected.mcp-remote.compiled.json",
-      "sha256": "5a3bc44fec07de43002f9439d9b750a49699da3794011dcfee9ac79d5fe5e455"
+      "sha256": "3f9cca0bb4ae34e4a1b2e5507d2ab3333c32e70c67ecf815ef458ed24e589086"
     },
     {
       "path": "expected.remote-connection.compiled.json",
-      "sha256": "cba240cc4a6a21da7d01a199e31bda9a40069a66cf0282791273d74a4c5240c5"
+      "sha256": "cd349fedc75993bb5b07075d24d6906f7f50eaa8a855b053d6636c88c57ab510"
     },
     {
       "path": "expected.remote-oauth.compiled.json",
-      "sha256": "27d08d6e4d0f72f4178342652a5eb07e2bb8265de1128d943bc0341f0d85175a"
+      "sha256": "18d4316512eb373a562b82343b06ed1a5b6b0f1461de85c3ca6547ca9821c633"
     },
     {
       "path": "extension-package-error-v1.schema.json",
@@ -58,7 +58,7 @@
     },
     {
       "path": "extension-package-producer-artifact.v1.json",
-      "sha256": "98ae2b6aaa439586c6142883c642ffbb2696be8ff7fa653fcbd39d65f2d555d4"
+      "sha256": "44da66210c259701b7d1abedd26e2ced17195b8d1d0c8b4331d1816f646c4721"
     },
     {
       "path": "generic-profiles.v1.json",
@@ -66,15 +66,15 @@
     },
     {
       "path": "generic-rules.v1.json",
-      "sha256": "7058f02835979439b61eaae76eb7041953bcf9690bcf32013380d798da6100d1"
+      "sha256": "c54631359f5a2a0696a784ea2031ce6674dae98b076a26c5af8ef3d2bfacb25e"
     },
     {
       "path": "host-contract-pin.v1.json",
-      "sha256": "30833073483194bd73bde615f2e34be7c159fe07aa4f4f0695deea9844027f0c"
+      "sha256": "96a2501023ee36d4adf28f7d631c918a2ccb7cb7dabdeba49eabfb24db92006e"
     },
     {
       "path": "host-extension-package-artifact.v1.json",
-      "sha256": "02f1b3bed82253d2ed078a55556406c711f6bb860f36196812eaa76c53e0bea7"
+      "sha256": "0612948787d407a1bc15b3061b113bb9f833c2a456adce1cb5d98113b8ec0145"
     },
     {
       "path": "host-extension-package.registry.v1.json",
@@ -162,15 +162,15 @@
     },
     {
       "path": "report.blocked.json",
-      "sha256": "4ef5089db50a53d519047d41c40f625ca51482591797e1de387bad35fd03bc99"
+      "sha256": "9e84af3ee400a906b7d6f8a9abc28e51ca157c7869e90166b99b9b1b2bedbb52"
     },
     {
       "path": "report.compatible.json",
-      "sha256": "6e117b6a2d2ee12fa74d4eec09061cd92dd471780e6341ecc345bdb06ad1302f"
+      "sha256": "65d5a23208d29665135663ecfb7c76b7073e4254edaf93c9175f526ab510896b"
     },
     {
       "path": "report.review-required.json",
-      "sha256": "19ba3bcbfa318a6c2515d38bae0ce97d515221c8de8ed022845361152417c45d"
+      "sha256": "04ffee6a1744664ab2a68e89f1013e78d0260653d1a014cdafc734372a827ba4"
     },
     {
       "path": "vectors.v1.json",

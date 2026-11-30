@@ -27,6 +27,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { Client, InMemoryTransport, fromJsonSchema, type MetaObject } from "@modelcontextprotocol/client"
 import { Server } from "@modelcontextprotocol/server"
+import { ElicitResultSchema } from "@modelcontextprotocol/core"
+import { Session } from "@opencode/schema/session"
 import { registerPinnedFilesHandler } from "@opencode/core/mcp/codepuppy-pinned-files"
 import type { ConnectorLaunchHost, LaunchSnapshot, PinnedPreparationProgress } from "@opencode/util/codepuppy-connector-launch"
 import { publishConnectorLaunchHost } from "@opencode/util/codepuppy-connector-launch"
@@ -82,7 +84,12 @@ const toolsFile = (tools: unknown[]) => {
 const unused = () => Effect.die("unused integration service")
 
 /** The production MCP service over the given configured servers (the upstream mcp.test.ts wiring). */
-const mcpLayer = (servers: Record<string, unknown>, busLayer = Layer.mock(Bus.Service, { subscribe: () => Stream.never, publish: (definition: any, data: any) => Effect.succeed({ id: "evt", type: definition.type, data } as never) })) =>
+const mcpLayer = (
+  servers: Record<string, unknown>,
+  busLayer = Layer.mock(Bus.Service, { subscribe: () => Stream.never, publish: (definition: any, data: any) => Effect.succeed({ id: "evt", type: definition.type, data } as never) }),
+  // I-01: a stored credential and the integration editor, for the OAuth cases.
+  overrides: { credential?: object; transform?: (edit: (editor: any) => void) => unknown } = {},
+) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const bus = yield* Bus.Service
@@ -107,12 +114,12 @@ const mcpLayer = (servers: Record<string, unknown>, busLayer = Layer.mock(Bus.Se
         busLayer,
         Layer.mock(Integration.Service, {
           revision: () => 0,
-          transform: () => Effect.succeed({ dispose: Effect.void }),
+          transform: overrides.transform ?? (() => Effect.succeed({ dispose: Effect.void })),
           connection: { active: unused, resolve: unused, key: unused, external: unused, activate: unused, update: unused, remove: unused, status: unused },
           oauth: { connect: unused, status: unused, complete: unused, cancel: unused },
           command: { connect: unused, status: unused, cancel: unused },
         } as never),
-        Layer.mock(Credential.Service, { list: () => Effect.succeed([]) } as never),
+        Layer.mock(Credential.Service, (overrides.credential ?? { list: () => Effect.succeed([]) }) as never),
         hostEnvironmentLayer,
       ),
     ),
@@ -244,6 +251,60 @@ describe("AC3: background reconnect", () => {
   )
 })
 
+// ── I-02 ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+// Red if a local process that exits stays failed (no relaunch after 30 s), if the restarts are unbounded (a fifth
+// launch without the user), or if the user's reconnect does not renew them.
+describe("I-02: a local server that exits restarts in the background, at most three times", () => {
+  const log = file("launches")
+  const crash = toolsFile([{ name: "crash", inputSchema: { type: "object" } }])
+  const launches = () => (fs.existsSync(log) ? [...fs.readFileSync(log, "utf8")].filter((mark) => mark === "+").length : 0)
+  const quiet = Effect.promise(() => Bun.sleep(300))
+  const failed = until(statusOf("flaky").pipe(Effect.map((s: any) => (s?.status === "failed" ? s : undefined))), "flaky failed")
+  const exit = Effect.gen(function* () {
+    yield* (yield* Mcp.Service).callTool({ server: "flaky", name: "crash" }).pipe(Effect.exit)
+    return yield* failed
+  })
+  const relaunched = (count: number) =>
+    until(Effect.sync(() => (launches() >= count ? true : undefined)), `launch ${count}`).pipe(Effect.andThen(connected("flaky")))
+
+  testEffect(mcpLayer({ flaky: local({ CODEPUPPY_MCP_TOOLS_FILE: crash, CODEPUPPY_MCP_CRASH_STDERR: "bye", CODEPUPPY_MCP_STARTUP_LOG: log }) })).effect(
+    "relaunched after 30 s, 60 s, then 120 s; after the third the server waits for the user, whose reconnect renews the allowance",
+    () =>
+      Effect.gen(function* () {
+        yield* connected("flaky")
+        for (const launch of [2, 3, 4]) {
+          const status: any = yield* exit
+          expect(status.error).toStartWith("[codepuppy:spawn_failed]")
+          yield* TestClock.adjust(`${30 * 2 ** (launch - 2) - 1} seconds`)
+          yield* quiet
+          expect(launches()).toBe(launch - 1)
+          yield* TestClock.adjust("1 second")
+          yield* relaunched(launch)
+        }
+        yield* exit
+        yield* TestClock.adjust("15 minutes")
+        yield* quiet
+        expect(launches()).toBe(4)
+        yield* (yield* Mcp.Service).connect("flaky")
+        yield* relaunched(5)
+        yield* exit
+        yield* TestClock.adjust("30 seconds")
+        yield* relaunched(6)
+      }),
+  )
+})
+
+// I-02: red if a `resource_link` reaches the model as its bare URI again (name, type, size and description dropped).
+testEffect(mcpLayer({ links: local({ CODEPUPPY_MCP_TOOLS_FILE: toolsFile([{ name: "link", inputSchema: { type: "object" } }]) }) })).live(
+  "I-02: a resource_link result keeps the server's name, title, type, size and description",
+  () =>
+    Effect.gen(function* () {
+      yield* connected("links")
+      const result = yield* (yield* Mcp.Service).callTool({ server: "links", name: "link" })
+      expect(result.content).toEqual([{ type: "text", text: "[Resource link: Setup guide <docs://guide> (text/markdown, 42 bytes)]\nHow to set it up" }])
+    }),
+)
+
 // Review R1 #6: a reconnect timer belongs to the failure that scheduled it. 501 schedules one; a manual reconnect then
 // gets an auth answer (401, never retried); the old timer must not send a third request when its 30 s come.
 describe("AC3: a reconnect timer from an earlier failure", () => {
@@ -266,6 +327,34 @@ describe("AC3: a reconnect timer from an earlier failure", () => {
         expect(answer.hits).toBe(hits)
       }).pipe(Effect.ensuring(Effect.sync(() => endpoint.stop(true)))),
   )
+})
+
+describe("a pending background reconnect belongs to its server entry", () => {
+  for (const operation of ["disconnect", "remove"] as const) {
+    const answer = { hits: 0 }
+    const pending = Promise.withResolvers<Response>()
+    const endpoint = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => {
+      answer.hits++
+      return answer.hits === 1 ? new Response("no", { status: 501 }) : pending.promise
+    } })
+    testEffect(mcpLayer({ hanging: new ConfigMCP.Remote({ type: "remote", url: `http://127.0.0.1:${endpoint.port}/mcp`, oauth: false }) })).effect(
+      `${operation} interrupts a pending reconnect handshake before taking its lock`,
+      () => Effect.gen(function* () {
+        const mcp = yield* Mcp.Service
+        yield* until(statusOf("hanging").pipe(Effect.map((s) => s?.status === "failed" ? s : undefined)), "first failure")
+        yield* TestClock.adjust("30 seconds")
+        yield* until(Effect.sync(() => answer.hits > 1 ? true : undefined), "reconnect handshake")
+        const action = yield* mcp[operation]("hanging").pipe(Effect.forkChild)
+        yield* Effect.promise(() => Bun.sleep(100))
+        const completed = action.pollUnsafe()
+        pending.resolve(new Response("no", { status: 401 }))
+        yield* Fiber.interrupt(action)
+        expect(completed).toBeDefined()
+        if (completed) expect(Exit.isSuccess(completed)).toBe(true)
+        expect((yield* mcp.servers()).some((server) => server.name === "hanging" && server.status.status === "pending")).toBe(false)
+      }).pipe(Effect.ensuring(Effect.sync(() => endpoint.stop(true)))),
+    )
+  }
 })
 
 // ── AC5 ──────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -524,6 +613,285 @@ const httpServer = () => {
   }
 }
 
+// ── I-01: what the server hears when the user does not answer an elicitation ─────────────────────────────────────
+// Red if a form cancelled with a reason (the desktop's Decline) reaches the server as `cancel`: the server cannot tell an
+// explicit refusal from a dismissal. A bare cancel stays `cancel`.
+describe("I-01: an elicitation the user declined or dismissed", () => {
+  const elicitServer = () => {
+    const answers: unknown[] = []
+    const requestedSchema: import("@opencode/core/mcp/client").ElicitationFormParams["requestedSchema"] = {
+      type: "object", properties: { name: { type: "string", pattern: "^[a-z]+$" } }, required: ["name"],
+    }
+    const build = async () => {
+      const server = new McpServer({ name: "codepuppy-elicit", version: "1.0.0" }, { capabilities: { tools: {} } })
+      server.setRequestHandler("tools/list", async () => ({ tools: [{ name: "ask", inputSchema: { type: "object", properties: {} } }] }) as never)
+      server.setRequestHandler("tools/call", async () => {
+        const answer = await server.elicitInput({
+          mode: "form",
+          message: "Who are you?",
+          // Real SDK elicitation request; same string constraint the desktop projection case consumes.
+          requestedSchema,
+        })
+        answers.push(answer)
+        return { content: [{ type: "text" as const, text: JSON.stringify(answer) }] }
+      })
+      const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: () => crypto.randomUUID() })
+      await server.connect(transport)
+      return transport
+    }
+    let current: ReturnType<typeof build> | undefined
+    const http = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: async (request) => (await (current ??= build())).handleRequest(request) })
+    return { answers, url: `http://127.0.0.1:${http.port}/mcp`, stop: () => http.stop(true) }
+  }
+  for (const [label, reason, action] of [
+    ["a cancel with a reason is the user's decline", "The user declined the request.", "decline"],
+    ["a cancel without a reason is a dismissal", undefined, "cancel"],
+  ] as const) {
+    const server = elicitServer()
+    testEffect(mcpLayer({ asker: new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false }) })).live(label, () =>
+      Effect.gen(function* () {
+        yield* connected("asker")
+        const forms = yield* Form.Service
+        const call = yield* (yield* Mcp.Service).callTool({ server: "asker", name: "ask", args: {} }).pipe(Effect.forkScoped)
+        const form = yield* until(forms.list().pipe(Effect.map((list) => list.find((item) => item.metadata?.kind === "mcp-elicitation"))), "elicitation form")
+        expect(form.fields[0]).toMatchObject({ key: "name", type: "string", pattern: "^[a-z]+$" })
+        yield* forms.cancel(form.id, reason === undefined ? undefined : { message: reason })
+        yield* Fiber.join(call)
+        expect(server.answers).toEqual([{ action }])
+      }).pipe(Effect.ensuring(Effect.sync(server.stop))),
+    )
+  }
+})
+
+// Integration regressions use real SDK wire requests; no package handler owns these native forms.
+for (const url of ["mailto:user@example.com", "javascript:alert(1)", "file:///tmp/private", "data:text/plain,private", "https://example.com/authorize"]) {
+  testEffect(Layer.empty).live(`native URL elicitation validates and completes ${url}`, () => Effect.gen(function* () {
+    const protocol = new McpServer({ name: "url-elicit", version: "1" }, { capabilities: { tools: {} } })
+    const requested = Promise.withResolvers<void>()
+    protocol.setRequestHandler("tools/list", async () => ({ tools: [{ name: "ask", inputSchema: { type: "object", properties: {} } }] }))
+    protocol.setRequestHandler("tools/call", async () => {
+      const answer = protocol.request({ method: "elicitation/create", params: { mode: "url", message: "Sign in", url, elicitationId: "url-1" } }, ElicitResultSchema)
+      requested.resolve()
+      return { content: [{ type: "text" as const, text: JSON.stringify(await answer) }] }
+    })
+    const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: () => crypto.randomUUID() })
+    yield* Effect.promise(() => protocol.connect(transport))
+    const http = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: request => transport.handleRequest(request) })
+    yield* Effect.addFinalizer(() => Effect.sync(() => http.stop(true)))
+    yield* Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      const forms = yield* Form.Service
+      yield* connected("asker")
+      const sessionID = Session.ID.make("ses_url_owner")
+      const call = yield* mcp.callTool({ server: "asker", name: "ask", sessionID, args: {} }).pipe(Effect.exit, Effect.forkScoped)
+      yield* Effect.promise(() => requested.promise)
+      // A ping round trip ensures elicitation/create has been dispatched, whether rejected or accepted.
+      yield* Effect.promise(() => protocol.request({ method: "ping" }, fromJsonSchema({ type: "object" })))
+      if (!url.startsWith("https:")) {
+        const pending = yield* forms.list()
+        expect(pending).toEqual([])
+        expect(Exit.isFailure(yield* Fiber.join(call))).toBe(true)
+        return
+      }
+      const pending = yield* forms.list()
+      const form = pending[0]!
+      yield* Effect.promise(() => protocol.notification({ method: "notifications/elicitation/complete", params: { elicitationId: "url-1" } }))
+      yield* Effect.promise(() => protocol.request({ method: "ping" }, fromJsonSchema({ type: "object" })))
+      const remaining = yield* forms.list()
+      // Clean up the known-bad arm before asserting, so failure never waits for a request deadline.
+      if (remaining.length) yield* forms.cancel(form.id)
+      const result = yield* Fiber.join(call)
+      expect(form.sessionID).toBe(sessionID)
+      expect(remaining).toEqual([])
+      expect(Exit.isSuccess(result) ? result.value : undefined).toMatchObject({ content: [{ type: "text", text: '{"action":"accept"}' }] })
+    }).pipe(Effect.provide(mcpLayer({ asker: new ConfigMCP.Remote({ type: "remote", url: `${http.url.origin}/mcp`, oauth: false, protocol: "legacy" }) })))
+  }))
+}
+
+testEffect(LayerNode.compile(Credential.node)).live("replacement login then disconnect never reactivates a revoked credential row", () => Effect.gen(function* () {
+  const credentials = yield* Credential.Service
+  const revocations: string[] = []
+  const http = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
+    const url = new URL(request.url)
+    if (url.pathname === "/.well-known/oauth-authorization-server") return Response.json({ issuer: url.origin, authorization_endpoint: `${url.origin}/authorize`, token_endpoint: `${url.origin}/token`, response_types_supported: ["code"], revocation_endpoint: `${url.origin}/revoke` })
+    if (url.pathname === "/token") return Response.json({ access_token: "new-access", refresh_token: "new-refresh", token_type: "Bearer" })
+    if (url.pathname === "/revoke") {
+      revocations.push(new URLSearchParams(await request.text()).get("token")!)
+      return new Response(null, { status: 200 })
+    }
+    return new Response(null, { status: 404 })
+  } })
+  yield* Effect.addFinalizer(() => Effect.sync(() => http.stop(true)))
+  const login: { integrationID?: import("@opencode/core/integration").ID; authorize?: () => ReturnType<typeof import("@opencode/core/mcp/oauth").authorize> } = {}
+  yield* Effect.gen(function* () {
+    const mcp = yield* Mcp.Service
+    yield* mcp.servers()
+    const old = yield* credentials.create({ integrationID: login.integrationID!, value: Credential.OAuth.make({ type: "oauth", methodID: Integration.MethodID.make("oauth"), access: "old-access", refresh: "old-refresh", expires: 0 }) })
+    const started = yield* login.authorize!()
+    yield* credentials.update(old.id, { value: Credential.OAuth.make({ ...old.value as import("@opencode/core/credential").OAuth, access: "rotated-access", refresh: "rotated-refresh" }) })
+    const url = new URL(started.url)
+    const redirect = new URL(url.searchParams.get("redirect_uri")!)
+    redirect.searchParams.set("code", "accepted")
+    redirect.searchParams.set("state", url.searchParams.get("state")!)
+    yield* started.submit(redirect.href)
+    const value = yield* started.callback
+    const fresh = yield* credentials.create({ integrationID: login.integrationID!, value })
+    yield* mcp.disconnect("remote")
+    expect(yield* credentials.list(fresh.integrationID)).toEqual([])
+    expect(yield* credentials.get(old.id)).toBeUndefined()
+    expect(revocations).toEqual(["rotated-refresh", "rotated-access", "new-refresh", "new-access"])
+  }).pipe(Effect.provide(mcpLayer({ remote: new ConfigMCP.Remote({ type: "remote", url: `${http.url.origin}/mcp`, oauth: { client_id: "client", auth_server_metadata_url: `${http.url.origin}/.well-known/oauth-authorization-server` } }) }, undefined, {
+    credential: credentials,
+    transform: edit => {
+      edit({ update: (id: import("@opencode/core/integration").ID, change: (ref: object) => void) => { login.integrationID = id; change({}) }, method: { update: (method: { authorize: NonNullable<typeof login.authorize> }) => { login.authorize = method.authorize } } })
+      return Effect.succeed({ dispose: Effect.void })
+    },
+  })))
+}))
+
+// A real HTTP OAuth discovery/revocation exchange over the same production disconnect entry the adapter calls.
+test("disconnect revokes OAuth tokens and removes the local credential", async () => {
+  const revocations: URLSearchParams[] = []
+  const http = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
+    const url = new URL(request.url)
+    if (url.pathname === "/.well-known/oauth-authorization-server") return Response.json({
+      issuer: url.origin, authorization_endpoint: `${url.origin}/authorize`, token_endpoint: `${url.origin}/token`,
+      response_types_supported: ["code"], revocation_endpoint: `${url.origin}/revoke`,
+    })
+    if (url.pathname === "/revoke") {
+      revocations.push(new URLSearchParams(await request.text()))
+      return new Response(null, { status: 200 })
+    }
+    return new Response(null, { status: 404 })
+  } })
+  const stored = new Credential.Info({
+    id: Credential.ID.make("cred_disconnect"), integrationID: Integration.ID.make("mcp_disconnect"), label: "test",
+    value: { type: "oauth", methodID: Integration.MethodID.make("oauth"), access: "old-access", refresh: "old-refresh", expires: 0 },
+  })
+  const removed: import("@opencode/core/credential").ID[] = []
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const mcp = yield* Mcp.Service
+    yield* mcp.disconnect("remote")
+    expect((yield* mcp.servers()).find((server) => server.name === "remote")?.status).toEqual({ status: "disabled" })
+    expect(removed).toEqual([stored.id])
+    expect(revocations.map((body) => Object.fromEntries(body))).toEqual([
+      { token: "old-refresh", token_type_hint: "refresh_token", client_id: "client" },
+      { token: "old-access", token_type_hint: "access_token", client_id: "client" },
+    ])
+  }).pipe(Effect.provide(mcpLayer({ remote: new ConfigMCP.Remote({ type: "remote", url: `${http.url.origin}/mcp`, oauth: { client_id: "client" } }) }, undefined, {
+    credential: { list: () => Effect.succeed([stored]), get: () => Effect.succeed(stored), remove: (id: import("@opencode/core/credential").ID) => Effect.sync(() => { removed.push(id) }) },
+  }))))).finally(() => http.stop(true))
+})
+
+// ── I-01: OAuth 2.1 step-up (403 insufficient_scope) on a tool call ──────────────────────────────────────────────
+// Red if the server stays connected after a call the server refused for scope (the user is never asked to sign in
+// again), or if the next login asks for the same scope as before (signing in again cannot fix the call).
+describe("I-01: a tool call refused for insufficient scope", () => {
+  const guarded = () => {
+    const seen = { calls: 0, scope: "files:write" }
+    const build = async () => {
+      const server = new McpServer({ name: "codepuppy-guarded", version: "1.0.0" }, { capabilities: { tools: {} } })
+      server.setRequestHandler("tools/list", async () => ({ tools: [{ name: "write", inputSchema: { type: "object", properties: {} } }] }) as never)
+      const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: () => crypto.randomUUID(), enableJsonResponse: true })
+      await server.connect(transport)
+      return transport
+    }
+    let current: ReturnType<typeof build> | undefined
+    const http = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: async (request) => {
+        const url = new URL(request.url)
+        const origin = url.origin
+        if (url.pathname.startsWith("/.well-known/oauth-protected-resource"))
+          return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin] })
+        if (url.pathname === "/.well-known/oauth-authorization-server")
+          return Response.json({
+            issuer: origin,
+            authorization_endpoint: `${origin}/authorize`,
+            token_endpoint: `${origin}/token`,
+            response_types_supported: ["code"],
+            code_challenge_methods_supported: ["S256"],
+          })
+        const body: any = request.method === "POST" ? await request.clone().json().catch(() => undefined) : undefined
+        if (body?.method === "tools/call") {
+          seen.calls += 1
+          return new Response("insufficient scope", {
+            status: 403,
+            headers: { "WWW-Authenticate": `Bearer error="insufficient_scope", scope="${seen.scope}", resource_metadata="${origin}/.well-known/oauth-protected-resource"` },
+          })
+        }
+        return (await (current ??= build())).handleRequest(request)
+      },
+    })
+    return { seen, url: `http://127.0.0.1:${http.port}/mcp`, stop: () => http.stop(true), restart: () => { current = undefined } }
+  }
+  const server = guarded()
+  const stored = new Credential.Info({
+    id: Credential.ID.make("cred_stepup"),
+    integrationID: Integration.ID.make("mcp_stepup"),
+    label: "guarded",
+    value: {
+      type: "oauth",
+      methodID: Integration.MethodID.make("mcp_stepup"),
+      access: "token",
+      refresh: "",
+      expires: 0,
+      metadata: { serverUrl: server.url, tokenType: "Bearer", scope: "files:read", client: { client_id: "registered" } },
+    },
+  })
+  const login: { authorize?: () => import("effect").Effect.Effect<{ url: string }, Error> } = {}
+  testEffect(
+    mcpLayer({ guarded: new ConfigMCP.Remote({ type: "remote", url: server.url }) }, undefined, {
+      credential: { list: () => Effect.succeed([stored]), get: () => Effect.succeed(stored), update: () => Effect.void, remove: () => Effect.void },
+      transform: (edit) => {
+        edit({ update: (_id: unknown, change: (ref: object) => void) => change({}), method: { update: (method: any) => void (login.authorize = method.authorize) } })
+        return Effect.succeed({ dispose: Effect.void })
+      },
+    }),
+  ).live("the server shows needs_auth, and the next login asks for the wider scope", () =>
+    Effect.gen(function* () {
+      yield* connected("guarded")
+      const exit = yield* (yield* Mcp.Service).callTool({ server: "guarded", name: "write", args: {} }).pipe(Effect.exit)
+      expect(server.seen.calls).toBe(1)
+      expect(String(Exit.isFailure(exit) ? exit.cause : "")).toContain("needs authorization")
+      yield* until(statusOf("guarded").pipe(Effect.map((s: any) => (s?.status === "needs_auth" ? s : undefined))), "needs_auth")
+      const started = yield* Effect.scoped(login.authorize!())
+      expect(new URL(started.url).searchParams.get("scope")?.split(" ").sort()).toEqual(["files:read", "files:write"])
+    }).pipe(Effect.ensuring(Effect.sync(server.stop))),
+  )
+
+  testEffect(Layer.empty).live("successive scope challenges accumulate until an explicit disconnect clears them", () => Effect.gen(function* () {
+    const next = guarded()
+    yield* Effect.addFinalizer(() => Effect.sync(next.stop))
+    const login: { authorize?: () => import("effect").Effect.Effect<{ url: string }, Error, import("effect").Scope.Scope> } = {}
+    yield* Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      for (const scope of ["files:write", "tasks:write"]) {
+        next.seen.scope = scope
+        next.restart()
+        if (scope === "tasks:write") yield* mcp.connect("guarded")
+        yield* connected("guarded")
+        yield* mcp.callTool({ server: "guarded", name: "write", args: {} }).pipe(Effect.exit)
+        yield* until(statusOf("guarded").pipe(Effect.map(status => status?.status === "needs_auth" ? true : undefined)), "step-up required")
+      }
+      const requested = yield* Effect.scoped(login.authorize!())
+      const scopes = new URL(requested.url).searchParams.get("scope")?.split(" ").sort()
+      yield* mcp.disconnect("guarded")
+      const reset = yield* Effect.scoped(login.authorize!())
+      expect(scopes).toEqual(["files:read", "files:write", "tasks:write"])
+      expect(new URL(reset.url).searchParams.get("scope")).toBeNull()
+    }).pipe(Effect.provide(mcpLayer({ guarded: new ConfigMCP.Remote({ type: "remote", url: next.url }) }, undefined, {
+      credential: { list: () => Effect.succeed([stored]), get: () => Effect.succeed(stored), update: () => Effect.void, remove: () => Effect.void },
+      transform: edit => {
+        edit({ update: (_id: unknown, change: (ref: object) => void) => change({}), method: { update: (method: { authorize: NonNullable<typeof login.authorize> }) => { login.authorize = method.authorize } } })
+        return Effect.succeed({ dispose: Effect.void })
+      },
+    })))
+  }))
+
+})
+
 // ── #1563 AC6 at the retry after a recovered session (review R1 #3) ──────────────────────────────────────────────
 // Red if the retry after the session recovery is sent although the new server generation lists the tool with another
 // schema; an unchanged definition is retried and runs.
@@ -643,6 +1011,22 @@ describe("#1565: the shipped Office manifest and server", () => {
       expect(declaredNames([...afterExtension, "--debug"])).toEqual([])
     }),
   )
+
+  // Windows: main writes the runtime's python.exe and the server with path.join's backslashes (ext-mcp-policy).
+  testEffect(Layer.empty).effect("on Windows the command main writes gets the declaration and the document host", () => Effect.sync(() => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+    const expected = { CODEPUPPY_DOCUMENT_HOST: "C:\\python-host\\7\\registration\\host.json" }
+    const command = [path.win32.join(resources, "office-runtime", "python.exe"), "-I", "-B", path.win32.join(resources, "office-mcp", "server.py"), "word", "{workspace}"]
+    try {
+      Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+      expect(declaredNames(command)).toEqual(["read_docx"])
+      expect(declaredNames(command.map((token) => token.replaceAll("\\", "/")))).toEqual(["read_docx"])
+      expect(declaredListedTools("codepuppy-word", { type: "local", command, environment: expected }, manifest, fs.readFileSync, expected)?.length).toBeGreaterThan(0)
+      expect(declaredNames(asWritten)).toEqual([])
+    } finally {
+      Object.defineProperty(process, "platform", platform)
+    }
+  }))
 
   testEffect(Layer.empty).effect("Office declarations bind the exact trusted Python environment", () => Effect.sync(() => {
     const expected = { CODEPUPPY_DOCUMENT_HOST: "/private/python-host/7/registration/host.json" }
@@ -1021,8 +1405,10 @@ describe("video progress", () => {
         mcp.callTool({ server: "progress", name: "video_progress", args: { completed: 1000 } }, async (update) => { first.push(update) }),
         mcp.callTool({ server: "progress", name: "video_progress", args: { completed: 2000 } }, async (update) => { second.push(update) }),
       ], { concurrency: 2 })
-      expect(first).toEqual([{ phase: "decoding", completed: 1000, total: 10000, unit: "ms" }, { phase: "transcribing", completed: 1000, total: 10000, unit: "ms" }])
-      expect(second).toEqual([{ phase: "decoding", completed: 2000, total: 10000, unit: "ms" }, { phase: "transcribing", completed: 2000, total: 10000, unit: "ms" }])
+      // I-02: the callback receives the metadata patch; a notification with valid video facts yields only those.
+      const video = (completed: number) => ["decoding", "transcribing"].map((phase) => ({ "codepuppy.video.progress": { phase, completed, total: 10000, unit: "ms" } }))
+      expect(first).toEqual(video(1000))
+      expect(second).toEqual(video(2000))
     }),
   )
 })

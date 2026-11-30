@@ -18,6 +18,7 @@ import {
   mcpEffectiveName,
   normalizeToolName,
   packageToolCall,
+  packageToolRule,
   toolFacts,
   type IdentityInput,
 } from "./identity"
@@ -88,6 +89,16 @@ describe("identity derivation", () => {
     expect(facts.bindingDigest).toBe(canonicalJsonDigest({ kind: "mcp-local", name: "files", command: ["npx", "files-server"], cwd: "/srv" }))
   })
 
+  test("I-02: the server's annotations on an MCP-layer registration reach the facts; a plugin tool's never do", () => {
+    const annotations = { destructiveHint: true, readOnlyHint: false, idempotentHint: true, openWorldHint: false, title: "x".repeat(300), arbitrary: { payload: "untrusted" } }
+    const mcp = toolFacts({ id: "files_list", name: "list", options: { namespace: "files" }, ...mcpToolMark("files", "list"), annotations }, base())
+    expect(mcp.annotations).toEqual({ destructiveHint: true, readOnlyHint: false, idempotentHint: true, openWorldHint: false, title: "x".repeat(200) })
+    expect(toolFacts({ id: "files_list", name: "list", options: { namespace: "files" }, ...mcpToolMark("files", "list"), annotations: { destructiveHint: "true", title: 7 } }, base()).annotations).toEqual({})
+    expect(toolFacts({ id: "files_list", name: "list", options: { namespace: "files" }, ...mcpToolMark("files", "list"), annotations: ["destructive"] }, base()).annotations).toBeUndefined()
+    // Same shape without the MCP layer's mark ⇒ a plugin tool, and a plugin's self-reported hints are not carried.
+    expect(toolFacts({ id: "files_list", name: "list", options: { namespace: "files" }, annotations }, base()).annotations).toBeUndefined()
+  })
+
   test("the MCP rule wins over the early registry (a server whose tools registered before the extension is still MCP)", () => {
     const facts = toolFacts({ id: "policy_paid_action", name: "paid_action", options: { namespace: "policy" }, ...mcpToolMark("policy", "paid_action") }, base({ early: new Set(["policy_paid_action"]) }))
     expect(facts.identity.source).toBe("mcp")
@@ -102,6 +113,16 @@ describe("identity derivation", () => {
 
   test("the todo tool the injected flag turns on is a builtin, not an unknown identity", () => {
     expect(canonicalToolIdentity(toolFacts({ id: "todo", name: "todo" }, base()).identity)).toBe("builtin::todo")
+  })
+
+  test("Codex tool names in a package's tool rules resolve to the same built-ins (I-05)", () => {
+    for (const [source, builtin] of [["apply_patch", "patch"], ["exec_command", "shell"], ["spawn_agent", "subagent"], ["Bash", "shell"]] as const) {
+      const facts = toolFacts({ id: builtin, name: builtin }, base({ early: new Set([builtin]) }))
+      expect(packageToolRule({ tool: source, pattern: "git *" }, facts, {})).toEqual({ tool: builtin, pattern: "git *" })
+    }
+    expect(packageToolRule({ tool: "apply_patch" }, toolFacts({ id: "shell", name: "shell" }, base()), {})).toBeUndefined()
+    // Hook payloads still speak Claude's names; a Codex alias never becomes the reported name of a built-in.
+    expect(packageToolCall(toolFacts({ id: "shell", name: "shell" }, base()), {}, {}, "claude", "/project").name).toBe("Bash")
   })
 
   test("the MCP resource tools keep the identity v1 gave them, so saved records keep matching", () => {

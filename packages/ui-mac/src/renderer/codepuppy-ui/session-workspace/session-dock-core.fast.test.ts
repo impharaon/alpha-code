@@ -2,6 +2,7 @@
 
 import { describe, expect, test } from "bun:test"
 import type { Message, ModelV2Info, QuestionInfo, Session, Todo } from "@opencode-ai/sdk/v2/client"
+import type { ElicitationField, McpElicitationRequest } from "../../../engine-adapter/contract/elicitation"
 import { hrefFor } from "../../../shared/route-manifest"
 import { projectTimelineRows } from "../session-timeline/timeline-model"
 import {
@@ -9,6 +10,11 @@ import {
   childSessionFacts,
   contextUsagePercent,
   createComposerDraftStash,
+  elicitationAnswer,
+  elicitationComplete,
+  elicitationDraft,
+  elicitationFieldValid,
+  headPendingElicitation,
   headPendingQuestion,
   questionAnswersComplete,
   revertDockFacts,
@@ -516,5 +522,69 @@ describe("#953 斜杠命令 chip 活过重启:来源落盘,回放按落盘的字
       }),
     )
     expect(slash).toEqual({ command: "spellcheck" })
+  })
+})
+
+// I-01:MCP 服务端要用户输入(字段形状照 core/src/mcp/index.ts toElicitationField 发出的那样)。
+describe("elicitation:挑哪一条、能不能交、交什么", () => {
+  const FIELDS: ElicitationField[] = [
+    { key: "name", title: "Name", type: "string", required: true, pattern: "^[a-z]+$", maxLength: 8 },
+    { key: "age", title: "Age", type: "integer", minimum: 0 },
+    { key: "plan", title: "Plan", type: "string", options: [{ value: "pro", label: "Pro" }] },
+    { key: "subscribe", title: "Subscribe", type: "boolean", default: true },
+    { key: "tags", title: "Tags", type: "multiselect", options: [{ value: "a", label: "A" }, { value: "b", label: "B" }], maxItems: 1 },
+  ]
+  const request = (id: string, sessionID: string): McpElicitationRequest => ({ id, sessionID, server: "docs", title: "t", fields: FIELDS })
+
+  test("本会话的先答;没有时答这个目录里不归会话的;别的会话的不答", () => {
+    expect(headPendingElicitation([request("g", "global"), request("mine", "ses_a")], "ses_a")?.id).toBe("mine")
+    expect(headPendingElicitation([request("other", "ses_b"), request("g", "global")], "ses_a")?.id).toBe("g")
+    expect(headPendingElicitation([request("other", "ses_b")], "ses_a")).toBeUndefined()
+  })
+
+  test("pattern 照引擎的判法:不合的交不了,合的能交", () => {
+    const name = FIELDS[0]!
+    expect(elicitationFieldValid(name, "Ada")).toBe(false)
+    expect(elicitationFieldValid(name, "ada")).toBe(true)
+    expect(elicitationFieldValid(name, "adalovelace")).toBe(false)
+    expect(elicitationFieldValid({ key: "x", type: "string", pattern: "(" }, "anything")).toBe(false)
+    expect(elicitationFieldValid(name, "")).toBe(false)
+  })
+
+  test.each([
+    ["email", "ada@example.com", "not-email"],
+    ["uri", "https://example.com/path", "not a URI"],
+    ["date", "2024-02-29", "2023-02-29"],
+    ["date-time", "2026-11-30T10:00:00Z", "not a date-time"],
+  ] as const)("format %s prevents invalid answers and preserves pattern validation", (format, valid, invalid) => {
+    const field: ElicitationField = { key: "value", type: "string", required: true, format }
+    expect(elicitationFieldValid(field, valid)).toBe(true)
+    expect(elicitationFieldValid(field, invalid)).toBe(false)
+    expect(elicitationFieldValid({ ...field, pattern: "^never$" }, valid)).toBe(false)
+    expect(elicitationComplete([field], { value: invalid })).toBe(false)
+  })
+
+  test("数字、选项与多选的边界", () => {
+    expect(elicitationFieldValid(FIELDS[1]!, "-1")).toBe(false)
+    expect(elicitationFieldValid(FIELDS[1]!, "1.5")).toBe(false)
+    expect(elicitationFieldValid(FIELDS[1]!, "36")).toBe(true)
+    expect(elicitationFieldValid(FIELDS[1]!, "")).toBe(true)
+    expect(elicitationFieldValid(FIELDS[2]!, "enterprise")).toBe(false)
+    expect(elicitationFieldValid(FIELDS[4]!, ["a", "b"])).toBe(false)
+  })
+
+  test("默认值进草稿;必填没填不能交;答案只带填了的格,数字是数", () => {
+    const draft = elicitationDraft(FIELDS)
+    expect(draft).toEqual({ name: "", age: "", plan: "", subscribe: true, tags: [] })
+    expect(elicitationComplete(FIELDS, draft)).toBe(false)
+    const filled = { ...draft, name: " ada ", age: "36" }
+    expect(elicitationComplete(FIELDS, filled)).toBe(true)
+    expect(elicitationAnswer(FIELDS, filled)).toEqual({ name: "ada", age: 36, subscribe: true })
+  })
+
+  test("网址模式:唯一的 external 字段答 true(= 已在浏览器里完成)", () => {
+    const url: ElicitationField[] = [{ key: "elicitation", type: "external", url: "https://example.com/authorize" }]
+    expect(elicitationComplete(url, elicitationDraft(url))).toBe(true)
+    expect(elicitationAnswer(url, elicitationDraft(url))).toEqual({ elicitation: true })
   })
 })

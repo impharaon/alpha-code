@@ -102,7 +102,10 @@ export function createSourceInstaller(deps: Dependencies) {
       const captured = { capture: converted.capture }
       const contentDigest = pluginContentDigest(converted.package)
       const tree = converted.package.materialization === "copy" ? converted.package.tree : []
-      const wholePackage = ["folder", "git", "listing", "marketplace"].includes(captured.capture.source.kind) && converted.package.provider !== "opencode"
+      // A declarative OpenCode package (skills, commands, agents) installs whole like a Claude plugin; an OpenCode package with only
+      // native code still reports nothing-runnable rather than installing an empty package.
+      const wholePackage = ["folder", "git", "listing", "marketplace", "npm"].includes(captured.capture.source.kind) &&
+        (converted.package.provider !== "opencode" || converted.package.entries.some(entry => entry.kind === "skill" || entry.kind === "command" || entry.kind === "agent"))
       const before = readPackageLedgerStateV1(deps.globalRoot(), { sideEffectFree: true })
       if (!before.ok)
         return { ok: false, code: "transaction-failed", detail: "Package installation state is unreadable" }
@@ -438,9 +441,9 @@ export function createSourceInstaller(deps: Dependencies) {
             : await setPackageStateV1({ packageId: result.packageId, state: "enabled" }, deps)
           if (!enabled.ok) console.warn("[plugin-install] Package activation failed", { packageId: result.packageId })
           await deps.activateMcp(result.packageId)
-          // AC-14 keeps each path's existing reload rule: catalog content reloads for any non-MCP node (its cloud startup
-          // refresh, d28545a02e); a source tree only when it carries skills, so an MCP-only package activates without a reload.
-          const reload = result.source.kind === "catalog" ? nodes.some(node => node.kind !== "mcp") : nodes.some(node => node.kind === "skill")
+          // Catalog content reloads for any non-MCP node (its cloud startup refresh, d28545a02e); a source tree when it carries
+          // skills, commands or agents (I-05: command/agent-only plugins were invisible until restart), so MCP-only skips the reload.
+          const reload = result.source.kind === "catalog" ? nodes.some(node => node.kind !== "mcp") : nodes.some(node => node.kind === "skill" || node.kind === "command" || node.kind === "agent")
           if (reload) deps.reloadSkills(result.packageId)
         })().catch(() => console.warn("[plugin-install] Package runtime could not be applied", { packageId: result.packageId }))
       }))
@@ -456,7 +459,7 @@ export function createSourceInstaller(deps: Dependencies) {
  * The content identity a graph and its nodes bind: a copy's tree digest, or for a link the digest of its normalized control
  * declarations, which includes the binding identity (DESIGN §4.16; no content digest pretends a linked directory is immutable).
  */
-function pluginContentDigest(pkg: PluginPackage): string {
+export function pluginContentDigest(pkg: PluginPackage): string {
   return pkg.materialization === "copy" ? pkg.treeDigest : "sha256:" + sha256Hex(canonicalPluginJson(pkg))
 }
 
@@ -464,10 +467,14 @@ function renderText(text: Text): string {
   return renderPluginText(text, { pluginRoot: "${CLAUDE_PLUGIN_ROOT}", projectDir: "." })
 }
 
-function sourceOf(capture: Capture, publisher?: import("./plugin-sources").CandidateV1["publisher"]): PackageSourceV1 {
+export function sourceOf(capture: Capture, publisher?: import("./plugin-sources").CandidateV1["publisher"]): PackageSourceV1 {
   const source = capture.source
   if (source.kind === "created") return { kind: "created" }
-  if (source.kind === "folder" || source.kind === "git") return { kind: "local-folder" }
+  if (source.kind === "folder") return { kind: "local-folder", path: source.locator }
+  if (source.kind === "git") {
+    const ref = (source as { ref?: string }).ref
+    return { kind: "git", repository: source.repository ?? source.locator, ...(ref ? { ref } : {}), commit: source.commit!, path: source.pluginPath ?? "" }
+  }
   if (source.kind === "mcp-registry")
     return { kind: "mcp-registry", serverName: source.serverName!, version: source.version!, publisher: publisher! }
   if (source.kind === "npm")
@@ -492,11 +499,15 @@ function sourceIdentity(source: PackageSourceV1): string {
   return canonicalJson(
     source.kind === "marketplace"
       ? { ...source, commit: undefined }
-      : source.kind === "npm"
-        ? { kind: source.kind, name: source.name }
-        : source.kind === "mcp-registry"
-          ? { kind: source.kind, serverName: source.serverName }
-          : source,
+      : source.kind === "git"
+        ? { kind: source.kind, repository: source.repository, path: source.path }
+        : source.kind === "local-folder"
+          ? { kind: source.kind }
+          : source.kind === "npm"
+            ? { kind: source.kind, name: source.name }
+            : source.kind === "mcp-registry"
+              ? { kind: source.kind, serverName: source.serverName }
+              : source,
   )
 }
 function outcomeOf(graph: PackageGraphV1, alreadyInstalled?: true): InstallOutcomeV1 {

@@ -69,12 +69,17 @@ export function installedPackagePresentation(pack: Pick<InstalledPackageV1, "sou
   const sourceKey = source?.kind === "created" ? "codepuppy.ext.packageSourceMine"
     : !source ? pack.origin === "catalog" ? pluginSourceLabelKey("catalog") : "codepuppy.ext.packageSourceLocal"
     : source.kind === "local-folder" ? "codepuppy.ext.packageSourceLocal"
+    : source.kind === "git" ? "codepuppy.ext.packageSourceGit"
     : pluginSourceLabelKey(source.kind === "marketplace" ? source.ecosystem === "claude" ? "claude-marketplace" : "codex-marketplace" : source.kind === "npm" ? "opencode-npm" : source.kind)
 
   return {
     sourceKey,
     sourceDetail:
-      source?.kind === "marketplace"
+      source?.kind === "local-folder"
+        ? source.path
+        : source?.kind === "git"
+          ? [source.repository, source.ref, source.commit.slice(0, 12), source.path].filter(Boolean).join(" · ")
+          : source?.kind === "marketplace"
         ? `${source.repository} · ${source.commit} · ${source.path}`
         : source?.kind === "npm"
           ? `${source.name} · ${source.version}`

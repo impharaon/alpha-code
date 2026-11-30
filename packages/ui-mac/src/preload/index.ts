@@ -337,6 +337,8 @@ const api: ElectronAPI = {
     },
     preparePluginSource: (input) => ipcRenderer.invoke("ext-prepare-plugin-source", input),
     installFromSource: (request) => ipcRenderer.invoke("ext-install-from-source", request),
+    checkPackageUpdates: (packageId) => ipcRenderer.invoke("ext-check-package-updates", packageId),
+    preflightPackageSource: (candidateId) => ipcRenderer.invoke("ext-preflight-package-source", candidateId),
     onHubViewChanged: (cb) => {
       const handler = () => cb()
       ipcRenderer.on("ext-hub-view-changed", handler)

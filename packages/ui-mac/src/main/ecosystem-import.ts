@@ -17,9 +17,11 @@
 // 记账:项目决策 = `.codepuppy/prefs.json` 的 externalImport(版本化,REQ-060 extensionsConsent 同款);
 // 全局一次性迁移门 = `<current-environment-root>/ecosystem-import.json`(marker,防重复弹)。
 
+import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { parse as parseJsonc } from "jsonc-parser"
+import { parse as parseJsonc, type ParseError } from "jsonc-parser"
+import type { Capture } from "../shared/host-extension-package-contract/plugin-package"
 import { exportedFlag } from "@opencode/util/codepuppy-bootstrap"
 import { codepuppyGlobalRoot } from "./codepuppy-installs"
 import { importSkillFolder } from "./ext-fs-installer"
@@ -180,6 +182,77 @@ export function listCodePuppyInstructionFiles(root: string = codepuppyGlobalRoot
   }
 }
 
+// ── I-05/I-06:已装 Claude 插件与 MCP 配置的全局迁移导入 ─────────────────────────────────────
+// 插件与 MCP 走与定制中心同一条转换 + 安装管线(shared converter → installFromSource),本模块只负责找到它们
+// 并把 MCP 那一段配置切成一棵最小的捕获树 —— 其它配置(~/.claude.json 里的会话、项目记录等)不读也不复制。
+
+export type ExternalPlugin = { name: string; dir: string }
+export type ExternalMcpConfig = { ecosystem: "claude" | "opencode"; file: string; servers: string[]; mcp: Record<string, unknown> }
+
+function readJsonObject(file: string, jsonc = false): Record<string, unknown> | undefined {
+  try {
+    const errors: ParseError[] = []
+    const value: unknown = jsonc ? parseJsonc(fs.readFileSync(file, "utf8"), errors, { allowTrailingComma: true }) : JSON.parse(fs.readFileSync(file, "utf8"))
+    if (errors.length) return undefined
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
+  } catch {
+    return undefined
+  }
+}
+const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
+
+/** Claude Code 用户级已装插件(`~/.claude/plugins/installed_plugins.json` 的 installPath);项目/本地级安装归各自项目,不在全局导入。 */
+export function detectClaudePlugins(home: string): ExternalPlugin[] {
+  const plugins = readJsonObject(path.join(home, ".claude", "plugins", "installed_plugins.json"))?.plugins
+  if (!record(plugins)) return []
+  return Object.entries(plugins).flatMap(([id, installs]): ExternalPlugin[] => {
+    const install = (Array.isArray(installs) ? installs : [installs]).find((item): item is Record<string, unknown> & { installPath: string } => {
+      if (!record(item) || typeof item.installPath !== "string" || !path.isAbsolute(item.installPath) || (item.scope !== undefined && item.scope !== "user")) return false
+      try { return fs.statSync(item.installPath).isDirectory() } catch { return false }
+    })
+    if (!install) return []
+    return [{ name: id.split("@")[0] || id, dir: install.installPath }]
+  })
+}
+
+/** 用户级 MCP:`~/.claude.json` 的顶层 mcpServers,与 OpenCode 全局配置 `~/.config/opencode/opencode.json(c)` 的 mcp(两种写法)。 */
+export function detectExternalMcp(home: string): ExternalMcpConfig[] {
+  const found: ExternalMcpConfig[] = []
+  const claudeFile = path.join(home, ".claude.json")
+  const claude = readJsonObject(claudeFile)?.mcpServers
+  if (record(claude) && Object.keys(claude).length) found.push({ ecosystem: "claude", file: claudeFile, servers: Object.keys(claude), mcp: claude })
+  for (const name of ["opencode.json", "opencode.jsonc"]) {
+    const file = path.join(home, ".config", "opencode", name)
+    const mcp = readJsonObject(file, true)?.mcp
+    if (!record(mcp)) continue
+    const nested = record(mcp.servers) && mcp.servers.type !== "local" && mcp.servers.type !== "remote" ? mcp.servers : {}
+    const servers = [...Object.entries(nested), ...Object.entries(mcp).filter(([key, value]) => key !== "servers" && key !== "timeout" || record(value) && (value.type === "local" || value.type === "remote"))]
+      .filter(([, value]) => record(value) && !(value.enabled === false && Object.keys(value).length === 1)).map(([name]) => name)
+    if (servers.length) found.push({ ecosystem: "opencode", file, servers, mcp })
+  }
+  return found
+}
+
+/** 只含该文件 MCP 那一段的捕获树,交给共享转换器(凭据字段按其既有规则转成密钥需求,不进公开字节)。 */
+export function externalMcpCapture(config: ExternalMcpConfig): Extract<Capture, { materialization: "copy" }> {
+  const file = config.ecosystem === "claude" ? ".mcp.json" : "opencode.json"
+  const bytes = new TextEncoder().encode(JSON.stringify(config.ecosystem === "claude" ? { mcpServers: config.mcp } : { mcp: config.mcp }, null, 2) + "\n")
+  const digest = ("sha256:" + createHash("sha256").update(bytes).digest("hex")) as `sha256:${string}`
+  return {
+    source: { kind: "folder", locator: config.file, ecosystem: config.ecosystem, entryName: config.ecosystem === "claude" ? "claude-code-mcp" : "opencode-mcp-" + path.extname(config.file).slice(1) },
+    materialization: "copy",
+    nodes: [{ kind: "file", path: file, mode: 0o600, bytes: bytes.length, digest }],
+    readFile: async (requested) => {
+      if (requested !== file) throw new Error("Captured file is missing")
+      return bytes
+    },
+  }
+}
+
+/** 由 main 注入:把一个插件目录或一棵捕获树经定制中心同一条安装管线装上(全局、所有项目)。 */
+export type EcosystemPackageInstaller = (source: { dir: string } | { capture: Extract<Capture, { materialization: "copy" }> }) =>
+  Promise<{ ok: true; name: string } | { ok: false; reason: string }>
+
 // ── 项目决策记账(T2;REQ-060 extensionsConsent 同款版本化)────────────────────────
 import type { ProjectPrefs } from "./codepuppy-cloud-consent"
 import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
@@ -196,6 +269,9 @@ export function withExternalImportDecision(prefs: ProjectPrefs, decision: "impor
 }
 
 // ── 全局一次性迁移门 marker(T4)────────────────────────────────────────────────
+/** 2 = 迁移门也覆盖已装插件与 MCP;只做过 1 版决策的用户再被问一次,且只问这两类新内容。 */
+export const GLOBAL_GATE_VERSION = 2
+
 export type GlobalGateMarker = {
   version: number
   decision: "imported" | "declined"
@@ -209,7 +285,7 @@ const markerPath = () => path.join(codepuppyGlobalRoot(), "ecosystem-import.json
 export function readGlobalGateMarker(): GlobalGateMarker | null {
   try {
     const m = JSON.parse(fs.readFileSync(markerPath(), "utf8")) as GlobalGateMarker
-    return m && typeof m === "object" && m.version === EXTERNAL_IMPORT_VERSION ? m : null
+    return m && typeof m === "object" && (m.version === EXTERNAL_IMPORT_VERSION || m.version === GLOBAL_GATE_VERSION) ? m : null
   } catch {
     return null
   }

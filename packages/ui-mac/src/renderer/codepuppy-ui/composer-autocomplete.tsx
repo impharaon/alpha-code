@@ -38,6 +38,7 @@ const PERM_LABEL_KEY: Record<PermMode, "codepuppy.composer.permAllow" | "codepup
 import {
   applyMention,
   buildAssembleRows,
+  mcpResourceMention,
   buildSlashList,
   commandOrigin,
   detectTrigger,
@@ -233,11 +234,37 @@ export function createComposerAutocomplete(opts: {
     const rel = (p: string) => (p.startsWith(base + "/") ? p.slice(base.length + 1) : p)
     setChangedFiles(!error && Array.isArray(data) ? data.map((f) => rel(f.file)).slice(0, 10) : [])
   }
+  // I-02:已连接 MCP 服务的资源与资源模板 —— 与 git 变更文件同节奏,@ 弹窗打开时拉一次;失败 / 无目录 → 空(不留上个工作区的)。
+  const [mcpResources, setMcpResources] = createSignal<Array<{ server: string; name: string; uri: string }>>([])
+  let resourceRequest = 0
+  const refreshResources = async () => {
+    const request = ++resourceRequest
+    const dir = opts.directory()
+    const c = opts.sdk()
+    if (!dir || !c) {
+      setMcpResources([])
+      return
+    }
+    const { data, error } = await c.experimental.resource.list({ directory: dir }).catch(() => ({ data: undefined, error: true }) as const)
+    if (request !== resourceRequest || dir !== opts.directory()) return
+    setMcpResources(!error && data ? Object.values(data).map((r) => ({ server: r.client, name: r.name, uri: r.uri })) : [])
+  }
   let wasAt = false
   createEffect(() => {
     const isAt = view()?.mode === "at"
-    if (isAt && !wasAt) void refreshChanged()
+    if (isAt && !wasAt) {
+      void refreshChanged()
+    }
     wasAt = isAt
+  })
+
+  const resourceMenuOpen = createMemo(() => view()?.mode === "at" && !viaButton())
+  createEffect(() => {
+    opts.directory()
+    resourceRequest++
+    onCleanup(() => { resourceRequest++ })
+    setMcpResources([])
+    if (resourceMenuOpen()) void refreshResources()
   })
 
   // ── item lists ──────────────────────────────────────────────────────────
@@ -296,6 +323,7 @@ export function createComposerAutocomplete(opts: {
       primaries: list.filter((a) => a.mode === "primary" && a.id !== "build" && a.id !== "plan").map((a) => a.id),
       files: fileResults(),
       changedFiles: changedFiles(),
+      resources: mcpResources(),
       terminal: opts.surface === "session",
       scope: viaButton() ? buttonScope() : "at",
     })
@@ -317,7 +345,9 @@ export function createComposerAutocomplete(opts: {
           ? `m:${it.id}`
           : it.kind === "agent"
             ? `a:${it.name}`
-            : `f:${it.path}`
+            : it.kind === "resource"
+              ? `r:${mcpResourceMention(it)}`
+              : `f:${it.path}`
   const itemKey = (it: Item) =>
     it.kind === "action"
       ? `${itemIdentity(it)}:${it.label}`
@@ -431,6 +461,13 @@ export function createComposerAutocomplete(opts: {
       }
       return
     }
+    // I-02:MCP 资源只插引用文本(2.x 的附件只收本地文件);模型按服务与 URI 去读它,不记 mention part。
+    if (it.kind === "resource") {
+      const applied = applyMention(opts.text(), v, mcpResourceMention(it))
+      opts.setText(applied.text)
+      focusEnd(applied.caret)
+      return
+    }
     // @ mention: replace the @token [tokenStart, caret) with "@name " and record the real part
     const t = opts.text()
     const content = it.kind === "agent" ? `@${it.name}` : `@${it.path}`
@@ -514,9 +551,10 @@ export function createComposerAutocomplete(opts: {
     mcp: "M6 2v3.2 M10 2v3.2 M4.5 5.2h7v2.6a3.5 3.5 0 0 1-7 0z M8 11.3V14",
   }
   // 装配弹窗里的图标(界面优化稿 #plus-menu 的线性图标,24 栅格;斜杠命令的节图标仍是上面 16 栅格那一套)。
-  const AT_ICON: Record<"agent" | "file", string> = {
+  const AT_ICON: Record<"agent" | "file" | "resource", string> = {
     agent: "M8.4 12a3.6 3.6 0 1 0 7.2 0 3.6 3.6 0 1 0-7.2 0M15.6 8.5v4.8a2.6 2.6 0 0 0 5.2 0V12a8.8 8.8 0 1 0-3.5 7",
     file: "M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5ZM14 3.5v5h5",
+    resource: "M9 3.5V8M15 3.5V8M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0ZM12 17v3.5",
   }
   // 装配弹窗动作/模式行 icon(回形针 / 终端 / 清单 / 插件 / 模式)
   const ACTION_ICON: Record<string, string> = {
@@ -643,6 +681,17 @@ export function createComposerAutocomplete(opts: {
               {sourceLabel(it.tag)}
             </span>
           </Show>
+        </>
+      )
+    if (it.kind === "resource")
+      return (
+        <>
+          <Ic wide d={AT_ICON.resource} />
+          <span class="a-auto-nm">{it.name}</span>
+          <Tooltip label={it.uri}>
+            <span class="a-auto-desc">{it.template ? t("codepuppy.autocomplete.mcpResourceTemplate", { server: it.server }) : `${it.server} · ${it.uri}`}</span>
+          </Tooltip>
+          <span class="a-auto-tag">MCP</span>
         </>
       )
     return (
@@ -796,6 +845,7 @@ function groupLabel(label: string) {
   if (label === "AGENT") return t("codepuppy.autocomplete.groupAgent")
   if (label === "添加") return t("codepuppy.autocomplete.groupAdd")
   if (label === "文件") return t("codepuppy.autocomplete.groupFiles")
+  if (label === "MCP 资源") return t("codepuppy.autocomplete.groupMcpResources")
   if (label === "扩展") return t("codepuppy.autocomplete.groupExtensions")
   return label
 }

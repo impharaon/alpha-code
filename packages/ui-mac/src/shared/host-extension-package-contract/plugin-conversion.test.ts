@@ -678,3 +678,152 @@ test("sensitive structured credentials preserve each path binding and hide neste
     }
   }
 })
+
+test("marketplace github, npm and shorthand sources resolve to fetchable sources (I-05)", async () => {
+  const document = JSON.parse(new TextDecoder().decode(await Bun.file(join(fixtureRoot, ".claude-plugin/marketplace.json")).arrayBuffer())) as { plugins: { name: string; source: unknown }[] }
+  const real = document.plugins.find(entry => entry.name === "42crunch-api-security-testing")!
+  // Controlled variants of a real entry: only `source` changes, using the documented plugin source shapes.
+  const variant = async (source: unknown) => (await converter()).readMarketplace(new TextEncoder().encode(JSON.stringify({ plugins: [{ ...real, source }] })), "claude").entries[0]!.source
+  const sha = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"
+  expect(await variant({ source: "github", repo: "your-org/formatter", ref: "v2.0.0", sha })).toEqual({ kind: "git", url: "https://github.com/your-org/formatter", commit: sha, ref: "v2.0.0" })
+  expect(await variant({ source: "git-subdir", url: "your-org/monorepo", path: "tools/formatter" })).toEqual({ kind: "git", url: "https://github.com/your-org/monorepo", path: "tools/formatter" })
+  expect(await variant({ source: "url", url: "git@github.com:your-org/formatter.git" })).toEqual({ kind: "git", url: "https://github.com/your-org/formatter" })
+  expect(await variant({ source: "url", url: "https://gitlab.example.com/group/formatter.git", ref: "main" })).toEqual({ kind: "git", url: "https://gitlab.example.com/group/formatter.git", ref: "main" })
+  expect(await variant({ source: "npm", package: "@scope/formatter", version: "2.0.0", registry: "https://registry.npmjs.org/" })).toEqual({ kind: "npm", package: "@scope/formatter", version: "2.0.0", registry: "https://registry.npmjs.org" })
+  expect(await variant({ source: "npm", package: "formatter@1.2.3" })).toEqual({ kind: "npm", package: "formatter@1.2.3" })
+  expect(await variant({ source: "npm", package: "formatter", registry: "http://npm.example.com" })).toMatchObject({ kind: "unsupported" })
+  for (const source of [
+    { source: "npm", package: "formatter", registry: "https://127.0.0.1:8443" },
+    { source: "npm", package: "formatter", registry: "https://npm.example.com" },
+    { source: "npm", package: "formatter", registry: "https://registry.npmjs.org.evil.example" },
+    { source: "npm", package: "https://127.0.0.1/private.tgz" },
+    { source: "npm", package: "https://registry.npmjs.org/formatter/-/formatter.tgz" },
+  ]) expect(await variant(source)).toMatchObject({ kind: "unsupported" })
+  expect(await variant({ source: "npm", package: "file:../formatter" })).toMatchObject({ kind: "unsupported" })
+  expect(await variant({ source: "github", repo: "formatter" })).toMatchObject({ kind: "unsupported" })
+})
+
+test("real marketplace entries carry their inline plugin.json fields and strict mode", async () => {
+  const read = (await converter()).readMarketplace(new Uint8Array(await Bun.file(join(fixtureRoot, ".claude-plugin/marketplace.json")).arrayBuffer()), "claude")
+  expect(read.entries.find(entry => entry.name === "pyright-lsp")?.inline).toEqual({ strict: false, fields: { version: "1.0.0", lspServers: { pyright: { command: "pyright-langserver", args: ["--stdio"], extensionToLanguage: { ".py": "python", ".pyi": "python" } } } } })
+  expect(read.entries.find(entry => entry.name === "box")?.inline).toMatchObject({ strict: true, fields: { skills: expect.arrayContaining(["./skills/box"]) } })
+  expect(read.entries.find(entry => entry.name === "learn-with-coursera")?.inline).toEqual({ strict: false, fields: { skills: ["./learn-with-coursera"] } })
+  expect(read.entries.find(entry => entry.name === "playwright")?.inline).toBeUndefined()
+})
+
+test("a marketplace entry is the manifest without plugin.json and appends components to one in strict mode", async () => {
+  const convert = (await converter()).convertPluginTree
+  const read = (await converter()).readMarketplace(new Uint8Array(await Bun.file(join(fixtureRoot, ".claude-plugin/marketplace.json")).arrayBuffer()), "claude")
+  const pyright = read.entries.find(entry => entry.name === "pyright-lsp")!.inline!
+  // Real pyright plugin.json + its real strict:false entry: lspServers is not a component field, so no conflict and plugin.json rules.
+  const withManifest = (await convert({ ...(await captureStandardFixture("claude:pyright-lsp")), marketplaceEntry: pyright })).package
+  expect(withManifest.entries.filter(entry => entry.kind === "lsp")).toMatchObject([{ sourceName: "pyright", sourcePath: ".claude-plugin/plugin.json" }])
+  expect(withManifest.diagnostics).toEqual([])
+  // Without plugin.json the entry is the manifest: its lspServers apply.
+  const alone = (await convert({ ...(await captureStandardFixture("claude:pyright-lsp", { ".claude-plugin/plugin.json": null, "README.md": "pyright" })), marketplaceEntry: pyright })).package
+  expect(alone.entries.filter(entry => entry.kind === "lsp")).toMatchObject([{ sourceName: "pyright", sourcePath: ".claude-plugin/marketplace.json", server: { command: ["pyright-langserver"] } }])
+  expect(alone.version).toBe("1.0.0")
+  // Real coursera shape (strict:false, no plugin.json, skills naming one of several directories).
+  const skill = "---\nname: learn-with-coursera\ndescription: Find courses\n---\nBody\n"
+  const coursera = await captureStandardFixture("claude:pyright-lsp", { ".claude-plugin/plugin.json": null, "learn-with-coursera/SKILL.md": skill, "other/SKILL.md": skill.replace("learn-with-coursera", "other") })
+  expect((await convert(coursera)).package.entries.filter(entry => entry.kind === "skill")).toHaveLength(0)
+  expect((await convert({ ...coursera, marketplaceEntry: { strict: false, fields: { skills: ["./learn-with-coursera"] } } })).package.entries.filter(entry => entry.kind === "skill")).toMatchObject([{ sourceName: "learn-with-coursera" }])
+  // plugin.json present: strict appends entry components; entry hooks replace plugin.json matchers per event; strict:false conflicts.
+  const original = await captureStandardFixture("claude:feature-dev")
+  const manifest = JSON.parse(new TextDecoder().decode(await original.readFile(".claude-plugin/plugin.json")))
+  const hook = (command: string) => [{ hooks: [{ type: "command", command }] }]
+  const devTree = await captureStandardFixture("claude:feature-dev", { ".claude-plugin/plugin.json": JSON.stringify({ ...manifest, hooks: { PreToolUse: hook("manifest-pre"), Stop: hook("manifest-stop") } }), "extra/review.md": "---\ndescription: Extra\n---\nReview\n", "hooks/hooks.json": JSON.stringify({ hooks: { PreToolUse: hook("default-pre") } }) })
+  const fields = { commands: ["./extra/review.md"], hooks: { PreToolUse: hook("entry-pre") }, lspServers: { ignored: { command: "x", extensionToLanguage: { ".x": "x" } } } }
+  const strict = (await convert({ ...devTree, marketplaceEntry: { strict: true, fields } })).package
+  expect(strict.entries.filter(entry => entry.kind === "command").map(entry => entry.sourcePath)).toEqual(expect.arrayContaining(["commands/feature-dev.md", "extra/review.md"]))
+  expect(strict.entries.flatMap(entry => entry.kind === "hook" && entry.hook.type === "command" ? [entry.hook.event + ":" + entry.hook.command[0]] : []).sort()).toEqual(["PreToolUse:entry-pre", "Stop:manifest-stop"])
+  expect(strict.entries.some(entry => entry.kind === "lsp")).toBe(false)
+  const conflict = (await convert({ ...devTree, marketplaceEntry: { strict: false, fields } })).package
+  expect(conflict.diagnostics).toContainEqual(expect.objectContaining({ path: ".claude-plugin/marketplace.json", code: "invalid-definition" }))
+  expect(conflict.entries.some(entry => entry.sourcePath === "extra/review.md")).toBe(false)
+})
+
+test("manifest commands and agents paths supplement the default directories", async () => {
+  const original = await captureStandardFixture("claude:feature-dev")
+  const manifest = JSON.parse(new TextDecoder().decode(await original.readFile(".claude-plugin/plugin.json")))
+  const markdown = (description: string) => "---\ndescription: " + description + "\n---\nBody\n"
+  const converted = (await (await converter()).convertPluginTree(await captureStandardFixture("claude:feature-dev", {
+    ".claude-plugin/plugin.json": JSON.stringify({ ...manifest, commands: ["./tools/ship.md", "./more-commands"], agents: "./specialists" }),
+    "tools/ship.md": markdown("Ship"), "more-commands/nested/check.md": markdown("Check"), "specialists/auditor.md": markdown("Audit"), "notes/readme.md": markdown("Not declared"),
+  }))).package
+  const located = converted.entries.flatMap(entry => entry.kind === "command" || entry.kind === "agent" ? [entry.kind + ":" + entry.sourcePath + ":" + entry.sourceName] : []).sort()
+  expect(located).toEqual(["agent:agents/code-architect.md:code-architect", "agent:agents/code-explorer.md:code-explorer", "agent:agents/code-reviewer.md:code-reviewer", "agent:specialists/auditor.md:auditor",
+    "command:commands/feature-dev.md:feature-dev", "command:more-commands/nested/check.md:nested/check", "command:tools/ship.md:ship"])
+})
+
+test("Codex plugins and manifestless trees discover skills under .agents/skills", async () => {
+  const original = await captureStandardFixture("codex:temporal")
+  const skill = new TextDecoder().decode(await original.readFile("skills/temporal-developer/SKILL.md"))
+  const moved = (await (await converter()).convertPluginTree(await captureStandardFixture("codex:temporal", { "skills/temporal-developer/SKILL.md": null, ".agents/skills/temporal-developer/SKILL.md": skill }))).package
+  expect(moved.entries.find(entry => entry.kind === "skill" && entry.sourceName === "temporal-developer")).toMatchObject({ directory: ".agents/skills/temporal-developer" })
+  const bare = (await (await converter()).convertPluginTree({ ...(await captureStandardFixture("codex:temporal", Object.fromEntries((await captureStandardFixture("codex:temporal")).nodes.map(node => [node.path, null])))), source: { kind: "folder", locator: "/tmp/skills" } }))
+  expect(bare.package.entries).toEqual([])
+  const loose = await captureStandardFixture("codex:temporal", { ...Object.fromEntries((await captureStandardFixture("codex:temporal")).nodes.map(node => [node.path, null])), ".agents/skills/a/SKILL.md": skill, ".agents/skills/b/SKILL.md": skill })
+  expect((await (await converter()).convertPluginTree({ ...loose, source: { kind: "folder", locator: "/tmp/skills" } })).package.entries.filter(entry => entry.kind === "skill")).toHaveLength(2)
+})
+
+test("OpenCode 2 nested mcp.servers and plural agents/commands convert like the earlier layout", async () => {
+  const { parse } = await import("jsonc-parser/lib/esm/main.js")
+  const config = parse(await Bun.file(join(fixtureRoot, "opencode/local-config.jsonc")).text()) as { mcp: Record<string, Json> }
+  // Controlled variant of the pinned user config: the same servers in OpenCode 2's mcp.servers / mcp.timeout shape.
+  const nested = JSON.stringify({ ...config, mcp: { timeout: { startup: 30000 }, servers: config.mcp } })
+  const flat = (await (await converter()).convertPluginTree(await captureFixture("superpowers", { ".opencode/opencode.jsonc": JSON.stringify(config) }, "opencode"))).package
+  const converted = (await (await converter()).convertPluginTree(await captureFixture("superpowers", { ".opencode/opencode.jsonc": nested, "agents/reviewer.md": "---\ndescription: Review\n---\nReview\n", ".opencode/commands/ship.md": "---\ndescription: Ship\n---\nShip $ARGUMENTS\n" }, "opencode"))).package
+  const servers = (pkg: typeof flat) => pkg.entries.flatMap(entry => entry.kind === "mcp" ? [entry.sourceName + ":" + entry.transport] : []).sort()
+  expect(servers(converted)).toEqual(servers(flat))
+  expect(servers(converted).length).toBeGreaterThan(3)
+  expect(converted.diagnostics.filter(item => item.code === "invalid-definition")).toEqual([])
+  expect(converted.secrets).toContainEqual(expect.objectContaining({ targets: [{ file: ".opencode/opencode.jsonc", pointer: "/mcp/servers/zai-mcp-server/environment/Z_AI_API_KEY" }] }))
+  expect(converted.entries).toContainEqual(expect.objectContaining({ kind: "agent", sourcePath: "agents/reviewer.md", sourceName: "reviewer" }))
+  expect(converted.entries).toContainEqual(expect.objectContaining({ kind: "command", sourcePath: ".opencode/commands/ship.md", sourceName: "ship", invocation: expect.objectContaining({ argumentSyntax: "opencode" }) }))
+  const sse = (await (await converter()).convertPluginTree(await captureFixture("superpowers", { "opencode.json": JSON.stringify({ mcp: { servers: { docs: { type: "remote", transport: "sse", url: "https://example.com/sse" } } } }) }, "opencode"))).package
+  expect(sse.entries).toContainEqual(expect.objectContaining({ kind: "mcp", sourceName: "docs", transport: "sse" }))
+})
+
+
+test("linked Codex plugins discover .agents/skills with the same definitions as copy mode", async () => {
+  const original = await captureStandardFixture("codex:temporal")
+  const copy = await captureStandardFixture("codex:temporal", {
+    ...Object.fromEntries(original.nodes.filter(node => node.path.startsWith("skills/")).map(node => [node.path, null])),
+    ".agents/skills/temporal-developer/SKILL.md": new TextDecoder().decode(await original.readFile("skills/temporal-developer/SKILL.md")),
+  })
+  const { mkdtemp, mkdir, writeFile, readdir, lstat, readFile } = await import("node:fs/promises")
+  const { dirname } = await import("node:path")
+  const root = await mkdtemp(join(tmpdir(), "plugin-linked-codex-"))
+  for (const node of copy.nodes) if (node.kind === "file") {
+    await mkdir(dirname(join(root, node.path)), { recursive: true })
+    await writeFile(join(root, node.path), await copy.readFile(node.path))
+  }
+  const list = async (directory: string) => Promise.all((await readdir(join(root, directory))).sort().map(async name => {
+    const path = directory ? directory + "/" + name : name
+    const info = await lstat(join(root, path))
+    return { kind: info.isDirectory() ? "directory" as const : "file" as const, path, mode: info.mode & 0o7777 }
+  }))
+  const linked = (await (await converter()).convertPluginTree({
+    source: copy.source, materialization: "link", bindingId: `sha256:${"a".repeat(64)}`,
+    topLevel: await list(""), readDirectory: list,
+    readFile: async path => new Uint8Array(await readFile(join(root, path))),
+  })).package
+  expect(linked.entries.find(entry => entry.kind === "skill" && entry.sourceName === "temporal-developer")).toMatchObject({ directory: ".agents/skills/temporal-developer" })
+  expect(linked.entries).toEqual((await (await converter()).convertPluginTree(copy)).package.entries)
+})
+
+test("OpenCode direct servers named servers and timeout retain object timeouts", async () => {
+  const { parse } = await import("jsonc-parser/lib/esm/main.js")
+  const config = parse(await Bun.file(join(fixtureRoot, "opencode/local-config.jsonc")).text()) as { mcp: Record<string, Json> }
+  // Rename actual local/remote definitions from the pinned OpenCode config to the reserved property names.
+  const local = Object.values(config.mcp).find(value => typeof value === "object" && value !== null && "type" in value && value.type === "local")
+  const remote = Object.values(config.mcp).find(value => typeof value === "object" && value !== null && "type" in value && value.type === "remote")
+  expect(local).toBeDefined()
+  expect(remote).toBeDefined()
+  const converted = (await (await converter()).convertPluginTree(await captureFixture("superpowers", {
+    "opencode.json": JSON.stringify({ mcp: { servers: { ...local as object, timeout: { startup: 1200, execution: 3400 } }, timeout: remote } }),
+  }, "opencode"))).package
+  expect(converted.entries.find(entry => entry.kind === "mcp" && entry.sourceName === "servers")).toMatchObject({ transport: "stdio", timeouts: { startupMs: 1200, executionMs: 3400 } })
+  expect(converted.entries.find(entry => entry.kind === "mcp" && entry.sourceName === "timeout")).toMatchObject({ transport: "http" })
+})

@@ -101,6 +101,7 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
     // 真 ext 与真引擎:生产构建脚本原样跑(prebuild.ts 同两步),产物落在 dev 下 main / electron-vite 取它们的位置。
     build([process.execPath, "run", "build"], EXT, "ext bundle (packages/ext scripts/build.ts)")
     build([process.execPath, join(UI_MAC, "scripts/build-engine.ts")], UI_MAC, "engine bundle (scripts/build-engine.ts)")
+    expect(readFileSync(join(UI_MAC, "dist-engine/engine.mjs"), "utf8")).toContain('const snapshotText = "{}";')
     const extDir = join(EXT, "dist")
     // 驱动放进 ui-mac 的 node_modules 底下:external 的 jsonc-parser(UMD 包,内联后找不到它自己的 ./impl/*)要像出货包那样从 ui-mac 的依赖里解析到。
     mkdirSync(join(UI_MAC, "node_modules/.cache"), { recursive: true })

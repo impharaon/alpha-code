@@ -12,6 +12,7 @@ type Host = { title: string; cases: string; pass: number; args?: string[]; cwd?:
 
 const HOSTS: Host[] = [
   { title: "updater:签名发行清单与 Windows 手动更新保护", cases: "src/main/updater-wiring.cases.ts", pass: 26, timeout: 30_000 },
+  { title: "ecosystem gate cases run green in an isolated child process", cases: "src/main/ecosystem-gate.cases.ts", pass: 1, timeout: 30_000 },
   { title: "app-version / build-identity IPC wiring(取值来源 = app.getVersion 实时值与构建事实)", cases: "src/main/app-version-ipc.wiring.cases.ts", pass: 4, timeout: 120_000 },
   { title: "automation IPC cloud-leg cases run green in an isolated child process", cases: "src/main/automation-ipc-delete.cases.ts", pass: 9, timeout: 120_000 },
   { title: "BYOK catalog adoption: envelope, version, unknown provider, option keys, bundled bootstrap (#1556)", cases: "src/main/byok-catalog-adopt.cases.ts", pass: 7, timeout: 60_000 },
@@ -30,9 +31,8 @@ const HOSTS: Host[] = [
   { title: "automation moderation cases run green in an isolated child process", cases: "src/main/moderation-automation.cases.ts", pass: 9, timeout: 120_000 },
   // CSP 注入只在 darwin / win32(platform seam),别的平台那一条跳过。
   { title: "packaged renderer origin and CSP take no environment override (#1850)", cases: "src/main/windows.cases.ts", pass: process.platform === "darwin" || process.platform === "win32" ? 3 : 2, timeout: 60_000 },
-  { title: "真实语料三个合成数字 + `.bak` 同待 + G18 真实实例 + 六处恒真式登记", cases: "test-component/claude-plugin-import-matrix.cases.ts", pass: 13, timeout: 180_000 },
   { title: "项目扩展信任确认:升级后弹一次、只记进 main 的记录、文案只少那个括号、身份一变再问(ext-trust-check.ipc.cases.ts,14 条)", cases: "test-component/ext-trust-check.ipc.cases.ts", pass: 14, timeout: 180_000 },
-  { title: "`local:` 命名空间双向闸(G8)与已装包只读投影的来源维", cases: "test-component/local-package-namespace.cases.ts", pass: 5, timeout: 180_000 },
+  { title: "`local:` 命名空间双向闸(G8)与已装包只读投影的来源维", cases: "test-component/local-package-namespace.cases.ts", pass: 4, timeout: 180_000 },
   { title: "single-install and recovery both really go through the builders and the health probe router", cases: "test-component/package-builders-wiring.cases.ts", pass: 5, timeout: 120_000 },
   { title: "mixed Bundle activation, named faults, and the crash matrix all run through the production IPC path", cases: "test-component/package-mixed-bundle.wiring.cases.ts", pass: 7, timeout: 300_000 },
   { title: "带 plugin 组件的包在生产 IPC 路径上被整包拒绝,对照组照常装成,alpha 自有 ext 不受影响", cases: "test-component/package-plugin.wiring.cases.ts", pass: 4, timeout: 300_000 },

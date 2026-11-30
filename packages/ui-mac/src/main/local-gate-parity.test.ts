@@ -3,8 +3,7 @@
 // 为什么存在:`CLAUDE.md` 的铁律是「合并门在本地验证,本地绿 ⇒ 直接合」。这条铁律的全部
 // 依据,是 `scripts/codepuppy-check.sh` 抬头那句「This mirrors codepuppy-ci's jobs 1:1」。
 // 2026-08-03 实读:那句话是**散文**,而实际本地只跑了 CI 十二个代码步里的九个,其中三个
-// 还是降级档(裸 `bun test`,跑 0 条照样 exit 0)。缺的三步里有 `assert-gate-files.sh` ——
-// 77 个登记闸门中 llm / core / opencode 那几个**只在那一步执行**。
+// 还是降级档(裸 `bun test`,跑 0 条照样 exit 0)。
 //
 // 一句没人核对的「1:1」比没有这句话更坏:它让「本地绿」被当成「CI 会绿」的证据。
 // 所以这里把它变成断言:
@@ -16,7 +15,7 @@
 //       本地 north-star 在干净 alpha 上恒假红、人人 `--no-verify`;`#889` 把那一类漂移从结构上消掉);
 //   ③′ (`#889`)守卫的比较基准 = 这个 workflow 服务的那条分支,且 fetch 与 diff 用同一条 ref
 //       —— 守卫的**行为**判据不在本文件,在 packages/ui-mac/src/main/north-star-guard.test.ts;
-//   ④  `assert gate files` 这一步不得因为前一步红而被跳过(GitHub step 默认条件是 success())。
+//   ④  (已退役,INT-test-suite-health I-13:`assert gate files` 步骤随登记簿一起删除。)
 //   ⑤  (`#717`)`alpha` 分支保护要求的每个 context,都必须等于 codepuppy-ci 某个 job 的 `name:`,
 //       或等于本地门签下的 commit status(docs/runbooks/ci.md 写明的 `check`);
 //       反过来每个 job 要么在那份记录里、要么在本文件里显式写明「不必需」。
@@ -222,7 +221,7 @@ const NOT_REQUIRED_JOBS: Record<string, string> = {
   "north-star guard (zero upstream edits)":
     "本地门 `[1/14]` 承担(scripts/north-star-guard.sh);必需的是本地门签的 `check`,不再是这个 job 名。",
   "typecheck (alpha packages)": "本地门 `[4/14]` 承担;必需的是本地门签的 `check`,不再是这个 job 名。",
-  "unit tests (alpha packages)": "本地门 `[5/14]` / `[6/14]` 承担;必需的是本地门签的 `check`,不再是这个 job 名。",
+  "unit tests (alpha packages)": "本地门 `[5/14]` 承担;必需的是本地门签的 `check`,不再是这个 job 名。",
   "docs gate": "本地门 `[8/14]` 承担;必需的是本地门签的 `check`,不再是这个 job 名。",
   "seed assets present":
     "B7 打包资源在位闸。合并前它的缺失不改变仓库正确性(打包期才吃到),历史上一直不在 required 里;要提必需是独立裁决,不在 `#717` 范围内。`#895` 刻意不给它加 !cancelled():它不是必需 context,detect 失败时它显示 skipped 不会让任何东西被误判成通过。",
@@ -546,13 +545,6 @@ describe("#777 本地门与 codepuppy-ci 的对照表", () => {
     } finally {
       rmSync(emptyRoot, { recursive: true, force: true })
     }
-  })
-
-  test("`assert gate files` 不因前一步失败而被跳过", () => {
-    const step = parseWorkflowSteps(WORKFLOW).find((s) => s.name.startsWith("assert gate files"))
-    expect(step, "codepuppy-ci.yml 里找不到 `assert gate files` 步骤").toBeDefined()
-    // GitHub 的 step 默认条件是 success():前一步红 ⇒ 这一步 skipped ⇒ 77 个登记闸门集体消失。
-    expect(step!.condition, "assert gate files 缺 !cancelled() —— 前一步一红,77 个闸门就一起没了").toContain("!cancelled()")
   })
 
   // ── `#895`:detect 没结论时,四道必需检查不得被折成「skipped = 通过」───────────────

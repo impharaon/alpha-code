@@ -1198,7 +1198,7 @@ test("BC2b folder menu installs the main-minted whole package without an install
  expect(prepared.kind).toBe("package")
  const wire:unknown[]=[]
  const previous={preparePluginSource:window.api.ext.preparePluginSource,installFromSource:window.api.ext.installFromSource}
- Object.assign(window.api.ext,{preparePluginSource:async(input:unknown)=>{wire.push(input);return {ok:true,prepared}},installFromSource:async(input:unknown)=>{wire.push(input);return {ok:true,packageId:"local:frontend-design",displayName:"frontend-design",source:{kind:"local-folder"},installed:[],notRunning:[]}}})
+ Object.assign(window.api.ext,{preparePluginSource:async(input:unknown)=>{wire.push(input);return {ok:true,prepared}},installFromSource:async(input:unknown)=>{wire.push(input);return {ok:true,packageId:"local:frontend-design",displayName:"frontend-design",source:{kind:"local-folder",path:"/Users/me/plugins/local"},installed:[],notRunning:[]}}})
  try{
   await openMenu(q("[data-more='add']"));click(q("[data-menu-item='folder']"))
   await waitFor(()=>expect(wire).toHaveLength(2))
@@ -1234,7 +1234,7 @@ test("BC2b Git market shows real per-entry source rows and installs only the cli
  }finally{Object.assign(window.api.ext,previous)}
 })
 
-test("R14 B6 Git import failure uses localised copy rather than main detail", async () => {
+test("R14 B6 Git import failure shows the localised copy and the reason the source reported", async () => {
  reset();mount()
  const previous=window.api.ext.preparePluginSource
  Object.assign(window.api.ext,{preparePluginSource:async()=>({ok:false,detail:"RAW_MAIN_GIT_FAILURE"})})
@@ -1243,7 +1243,7 @@ test("R14 B6 Git import failure uses localised copy rather than main detail", as
   const input=q<HTMLInputElement>('[role="dialog"] input')!;input.value="https://gitlab.com/anthropics/claude-plugins-official";input.dispatchEvent(new Event("input",{bubbles:true}))
   click(qa('[role="dialog"] .a-dialog-footer button')[1]!)
   await waitFor(()=>expect(document.body.textContent).toContain("未能读取 Git 插件来源"))
-  expect(document.body.textContent).not.toContain("RAW_MAIN_GIT_FAILURE")
+  expect(document.body.textContent).toContain("原因：RAW_MAIN_GIT_FAILURE")
  }finally{Object.assign(window.api.ext,{preparePluginSource:previous})}
 })
 
@@ -1260,13 +1260,14 @@ test("R14 B12 a non-search catalog plus installs directly without the unreviewed
 })
 
 
-test("review B7 one search finds own agents and local/created packages across tabs", async () => {
+test("review B7 one search finds own agents and local/created/Git packages across tabs", async () => {
   reset()
   await realInstalledPackage(0)
   const original = installedPackages[0]!
   installedPackages = [
-    { ...original, packageId: "local:github", origin: "imported", source: { kind: "local-folder" } },
+    { ...original, packageId: "local:github", origin: "imported", source: { kind: "local-folder", path: "/Users/me/plugins/local" } },
     { ...original, packageId: "mine:github", origin: "created", source: { kind: "created" } },
+    { ...original, packageId: "local:git-github", origin: "imported", source: { kind: "git", repository: "https://github.com/acme/plugin", commit: "a".repeat(40), path: "" } },
   ]
   const previous = window.api.ext.sourcesSearch
   Object.assign(window.api.ext, { sourcesSearch: async (query: string) => ({ searchId: "local-search", query, sources: [], candidates: [] }) })
@@ -1275,9 +1276,10 @@ test("review B7 one search finds own agents and local/created packages across ta
     const input = q<HTMLInputElement>('input[type="search"]')!
     const search = (query: string) => { input.value = query; input.dispatchEvent(new Event("input", { bubbles: true })) }
     search("GitHub")
-    await waitFor(() => expect(qa('[data-installed-package]')).toHaveLength(2))
+    await waitFor(() => expect(qa('[data-installed-package]')).toHaveLength(3))
     expect(q('[data-installed-package="local:github"]')?.textContent).toContain("本地文件夹")
     expect(q('[data-installed-package="mine:github"]')?.textContent).toContain("我的插件")
+    expect(q('[data-installed-package="local:git-github"]')?.textContent).toContain("Git 仓库")
     expect(document.body.textContent).not.toContain(zh["codepuppy.ext.sourceNoMatches"])
     search("docs-writer")
     await waitFor(() => expect(document.body.textContent).toContain("docs-writer"))
@@ -1289,6 +1291,60 @@ test("review B7 one search finds own agents and local/created packages across ta
     expect(document.body.textContent).not.toContain("docs-writer")
     expect(calls.installPackage).toEqual([])
   } finally { Object.assign(window.api.ext, { sourcesSearch: previous }) }
+})
+
+test("I-07 checking for updates marks the package that is behind, and its one-click update installs the newer source", async () => {
+  reset()
+  await realInstalledPackage(0)
+  const original = installedPackages[0]!
+  installedPackages = [{ ...original, packageId: "local:github", origin: "imported", source: { kind: "git", repository: "https://github.com/acme/plug", commit: "a".repeat(40), path: "" } }]
+  const previous = { check: window.api.ext.checkPackageUpdates, install: window.api.ext.installFromSource, preflight: window.api.ext.preflightPackageSource }
+  const wire: unknown[] = []
+  const preflighted: string[] = []
+  Object.assign(window.api.ext, {
+    preflightPackageSource: async (candidateId: string) => { preflighted.push(candidateId); return ["docker"] },
+    checkPackageUpdates: async () => [{ packageId: "local:github", status: "available", installed: "aaaaaaaaaaaa", latest: "bbbbbbbbbbbb", upgrade: { kind: "candidate", candidateId: "cand_newer" } }],
+    installFromSource: async (input: unknown) => { wire.push(input); return { ok: true, packageId: "local:github", displayName: "github", source: { kind: "local-folder", path: "/Users/me/plugins/local" }, installed: [], notRunning: [] } },
+  })
+  try {
+    mount()
+    mountToasts()
+    await waitFor(() => expect(q('[data-installed-package="local:github"]')).toBeTruthy())
+    expect(q("[data-package-upgrade]")).toBeNull()
+    click(q("[data-check-updates]")!)
+    await waitFor(() => expect(q('[data-package-upgrade="local:github"]')?.textContent).toContain("bbbbbbbbbbbb"))
+    click(q('[data-package-upgrade="local:github"]')!)
+    await waitFor(() => expect(wire).toHaveLength(1))
+    expect(wire[0]).toMatchObject({ source: { kind: "candidate", candidateId: "cand_newer" }, effect: { kind: "all-projects" }, via: "hub" })
+    await waitFor(() => expect(q("[data-package-upgrade]")).toBeNull())
+    // A program the package starts that this computer lacks is said before the install, which still goes ahead.
+    expect(preflighted).toEqual(["cand_newer"])
+    expect(document.body.textContent).toContain("这台电脑上没找到 docker")
+  } finally { Object.assign(window.api.ext, { checkPackageUpdates: previous.check, installFromSource: previous.install, preflightPackageSource: previous.preflight }) }
+})
+
+test("I-07 a catalog package that is behind updates through the catalog install, and a package whose source cannot be reached shows no update", async () => {
+  reset()
+  await realInstalledPackage(0)
+  const original = installedPackages[0]!
+  installedPackages = [
+    { ...original, packageId: "package:behind", source: { kind: "catalog" } },
+    { ...original, packageId: "local:offline", origin: "imported", source: { kind: "local-folder", path: "/Users/me/plugins/offline" } },
+  ]
+  const previous = window.api.ext.checkPackageUpdates
+  Object.assign(window.api.ext, { checkPackageUpdates: async () => [
+    { packageId: "package:behind", status: "available", installed: "1.0.0", latest: "1.1.0", upgrade: { kind: "catalog", catalogId: "package:behind" } },
+    { packageId: "local:offline", status: "unknown", reason: "unreachable" },
+  ] })
+  try {
+    mount()
+    await waitFor(() => expect(qa("[data-installed-package]")).toHaveLength(2))
+    click(q("[data-check-updates]")!)
+    await waitFor(() => expect(q('[data-package-upgrade="package:behind"]')?.textContent).toContain("1.1.0"))
+    expect(q('[data-package-upgrade="local:offline"]')).toBeNull()
+    click(q('[data-package-upgrade="package:behind"]')!)
+    await waitFor(() => expect(calls.installPackage).toEqual(["package:behind"]))
+  } finally { Object.assign(window.api.ext, { checkPackageUpdates: previous }) }
 })
 
 // ── D6 片 6b(活稿 #hub-native):本机文件条目行 ───────────────────────────────────────────────────────────────────────

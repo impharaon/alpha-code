@@ -173,6 +173,10 @@ UPSTREAM_EXCLUDES=(
   ':(exclude)packages/core/src/mcp/client.ts'
   ':(exclude)packages/core/src/mcp/connection.ts'
   ':(exclude)packages/core/src/mcp/index.ts'
+  # INT-mcp-and-plugin-platform I-01: DCR consent uses Code Puppy; RFC 7009 revokes tokens on disconnect/re-auth.
+  # Paired OAuth regression replaces the upstream brand assertion; no SDK or Protocol generation change.
+  ':(exclude)packages/core/src/mcp/oauth.ts'
+  ':(exclude)packages/core/test/mcp-oauth.test.ts'
   # #1572 settle(#1666 裁决 6737930969、6756103246 第 2 项 (b)):模型请求的网络失败在 toSessionError 结算,插件到不了 ——
   # `session.hook.retry` 的 `error` 是只读的。接管面只有 Transport 分支(`codepuppy(#1572)` 标注块):调 Code Puppy 自有的
   # 分类器,把层作为登记码前缀写进 message(packages/schema/src/codepuppy-net-failure.ts)。上游

@@ -5,7 +5,10 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import {
+  detectClaudePlugins,
   detectExternal,
+  detectExternalMcp,
+  externalMcpCapture,
   EXTERNAL_IMPORT_VERSION,
   hasExternalImportDecision,
   importExternalSkills,
@@ -190,5 +193,83 @@ describe("registerProjectSkillsPath — 项目 skills 注册(2026-07-08 真机�
     const cfg3 = JSON.parse(fs.readFileSync(path.join(proj3, PROJECT_HIDDEN_DIR, "codepuppy.jsonc"), "utf8"))
     expect(cfg3.mcp.x.url).toBe("https://e") // 既有条目保留
     expect(cfg3.skills.paths).toEqual(["./.codepuppy/skills"])
+  })
+})
+
+describe("I-05/I-06 —— 已装 Claude 插件与 MCP 配置的全局迁移导入", () => {
+  const home = () => path.join(tmp, "home")
+  const write = (file: string, value: unknown) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value))
+  }
+  test("installed_plugins.json:只取用户级、目录真实存在的安装", () => {
+    const user = path.join(home(), ".claude", "plugins", "cache", "official", "feature-dev", "1.0.0")
+    const project = path.join(home(), ".claude", "plugins", "cache", "official", "proj", "1.0.0")
+    fs.mkdirSync(user, { recursive: true })
+    fs.mkdirSync(project, { recursive: true })
+    write(path.join(home(), ".claude", "plugins", "installed_plugins.json"), { version: 2, plugins: {
+      "feature-dev@claude-plugins-official": [{ scope: "user", installPath: user, version: "1.0.0" }],
+      "proj@claude-plugins-official": [{ scope: "project", projectPath: "/work", installPath: project }],
+      "gone@claude-plugins-official": [{ scope: "user", installPath: path.join(home(), "missing") }],
+    } })
+    expect(detectClaudePlugins(home())).toEqual([{ name: "feature-dev", dir: user }])
+    expect(detectClaudePlugins(path.join(tmp, "nobody"))).toEqual([])
+  })
+  test("installed plugin detection skips relative, missing and file installs before finding a valid directory", () => {
+    const dir = path.join(home(), "valid")
+    fs.mkdirSync(dir, { recursive: true })
+    write(path.join(home(), "file"), {})
+    // Controlled installed_plugins.json variants of the user-level sample above.
+    write(path.join(home(), ".claude/plugins/installed_plugins.json"), { version: 2, plugins: {
+      "feature-dev@official": [
+        { scope: "user", installPath: "packages" },
+        { scope: "user", installPath: path.join(home(), "missing") },
+        { scope: "user", installPath: path.join(home(), "file") },
+        { scope: "user", installPath: dir },
+      ],
+      "relative@official": [{ scope: "user", installPath: "." }],
+    } })
+    expect(detectClaudePlugins(home())).toEqual([{ name: "feature-dev", dir }])
+  })
+  test("dual OpenCode config captures keep distinct package identities", async () => {
+    // Two variants of the actual OpenCode local server shape; separate file captures must not overwrite each other.
+    for (const extension of ["json", "jsonc"]) write(path.join(home(), ".config/opencode/opencode." + extension), { mcp: { [extension]: { type: "local", command: ["bun", extension] } } })
+    const found = detectExternalMcp(home())
+    const { convertPluginTree } = await import("../shared/host-extension-package-contract/plugin-conversion")
+    const converted = await Promise.all(found.map(config => convertPluginTree(externalMcpCapture(config))))
+    expect(found).toHaveLength(2)
+    expect(new Set(converted.map(result => result.package.name)).size).toBe(2)
+    expect(converted.flatMap(result => result.package.entries.map(entry => entry.sourceName))).toEqual(["json", "jsonc"])
+  })
+  test("OpenCode detection distinguishes reserved server names, ignores overrides and rejects parse errors", () => {
+    const file = path.join(home(), ".config/opencode/opencode.jsonc")
+    write(file, '{ "mcp": { "servers": { "type": "local", "command": ["bun"] }, "timeout": { "type": "remote", "url": "https://docs.example.com/mcp" }, "disabled": { "enabled": false }, }, }')
+    expect(detectExternalMcp(home()).map(config => config.servers)).toEqual([["servers", "timeout"]])
+    write(file, { mcp: { servers: { disabled: { enabled: false } }, disabled: { enabled: false } } })
+    expect(detectExternalMcp(home())).toEqual([])
+    write(file, '{ "mcp": { "docs": { "type": "local", "command": ["bun"] } }')
+    expect(detectExternalMcp(home())).toEqual([])
+  })
+  test("~/.claude.json 的用户级 MCP 与 OpenCode 两种写法都被发现;捕获树只含 MCP 那一段,凭据转成密钥需求", async () => {
+    // ~/.claude.json 实测形状:mcpServers.<name> = { type, command, args, env };同文件里还有与 MCP 无关的大量记录。
+    write(path.join(home(), ".claude.json"), { numStartups: 3, projects: { "/work": { history: ["private prompt"] } }, mcpServers: {
+      playwright: { type: "stdio", command: "npx", args: ["@playwright/mcp@0.0.40"], env: {} },
+      search: { type: "stdio", command: "npx", args: ["-y", "search-mcp@1.0.0"], env: { SEARCH_API_KEY: "sk-live-123" } },
+    } })
+    write(path.join(home(), ".config", "opencode", "opencode.jsonc"), '{ // OpenCode 2\n "mcp": { "timeout": { "startup": 30000 }, "servers": { "docs": { "type": "remote", "url": "https://docs.example.com/mcp" } } } }')
+    const found = detectExternalMcp(home())
+    expect(found.map((config) => [config.ecosystem, config.servers])).toEqual([["claude", ["playwright", "search"]], ["opencode", ["docs"]]])
+    const { convertPluginTree } = await import("../shared/host-extension-package-contract/plugin-conversion")
+    const claude = externalMcpCapture(found[0]!)
+    const bytes = new TextDecoder().decode(await claude.readFile(".mcp.json"))
+    expect(bytes).not.toContain("private prompt")
+    const converted = await convertPluginTree(claude)
+    expect(converted.package.entries.map((entry) => entry.kind + ":" + entry.sourceName)).toEqual(["mcp:playwright", "mcp:search"])
+    expect(converted.package.secrets.map((need) => need.label)).toEqual(["SEARCH_API_KEY"])
+    expect(new TextDecoder().decode(converted.replacements.get(".mcp.json"))).not.toContain("sk-live-123")
+    expect(new TextDecoder().decode(converted.privateCredentials.values().next().value)).toBe("sk-live-123")
+    const opencode = await convertPluginTree(externalMcpCapture(found[1]!))
+    expect(opencode.package.provider).toBe("opencode")
+    expect(opencode.package.entries).toMatchObject([{ kind: "mcp", sourceName: "docs", transport: "http" }])
   })
 })

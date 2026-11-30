@@ -217,8 +217,9 @@ const UPSTREAMS = [
     // older optional staged fixtures above, an unavailable checkout or missing commit is a hard
     // failure:provenance cannot be proved by a self-consistent replacement lock.
     // #1776: 29b2937 (producer #323) closes the window and pins squash f6df1b0b5f (host aggregate 254dee98…).
+    // Wave 1 (S4a/S4b): 9516f68 (producer #334) opens the checkpoint window on 1fb25df160 (host aggregate d5f4c9b7…).
     repo: "jinjunnn/alpha-web",
-    commit: "29b2937178a0324ed9e425ec1e13b4fadb02ed58",
+    commit: "9516f68c34b05da9d63a0fa500cc0f2f19746c54",
     lock: "alpha-web-extension-package.lock.json",
     vendor: "vendor/alpha-web-extension-package",
     sourceEnv: "CODEPUPPY_WEB_EXTENSION_PACKAGE_SOURCE",
@@ -226,7 +227,7 @@ const UPSTREAMS = [
     sourceFallback: "../../../alpha-web",
     sourcePrefix: "contracts/extension-package/artifact",
     artifactPath: "contracts/extension-package/artifact",
-    artifactSha256: "8cff37b2699bf438825681f2bc0e3685ed370962940c3abcf6610ce169e81743",
+    artifactSha256: "3b8f93d86a4a18e0c6faed20b3488057a52326c91836d3a4440be437c4f2c8e3",
     commitBound: true,
     // #759 / alpha-web#109:producer 追平宿主合同 v2。语料从 22 个文件长到 36 个 —— 新增的是
     // flat Bundle 正/负向、OAuth 与 Code Puppy Connection 的正向语料(旧的 `input.remote-oauth.invalid.json`

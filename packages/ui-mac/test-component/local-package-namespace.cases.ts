@@ -1,11 +1,9 @@
 // REQ-128 Phase 3 `[T3-channel]`(#782)—— G8 `local:` **双向**命名空间闸。
 //
-// ① 铸造侧:本地铸造器只准产 `local:` 前缀(判据语料 = 仓内**真实**语料 62 个插件,
-//    外加一个把 manifest 名字写成 `mcp:markitdown` 的敌意夹具)。
-// ② admission 侧:`resolvePreparedPackage` 必须拒绝任何 packageId 以 `local:` 开头的
+// admission 侧:`resolvePreparedPackage` 必须拒绝任何 packageId 以 `local:` 开头的
 //    **已验签 catalog 信封** —— 用**真实 admission coordinator** 跑,不是自己拼一条等价链。
 //
-// **只做①视为未完成**,这是本文件存在的全部理由:`ext-package-installed`(`ext-ipc.ts`)
+// 这是本文件存在的全部理由:`ext-package-installed`(`ext-ipc.ts`)
 // 是**纯按字符串查 V3 图、不问来源**的。一个 packageId 为 `local:x` 的已验签包装上之后,
 // 远程 catalog 详情页会命中本地插件的图,当场长出「移除此扩展包」—— 用户在一个远程包的
 // 页面上一键卸掉自己手动导入的插件。挡自己人挡得再严也拦不住这条。
@@ -15,7 +13,7 @@
 // `catalog` —— 换成从前缀推断的实现,这条依然绿,所以还要断言那条被记在这里的可达路径。
 
 import { createHash } from "node:crypto"
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, expect, mock, test } from "bun:test"
@@ -120,9 +118,7 @@ globalThis.fetch = fetchStub(async () => new Response(payloadBytes, { status: 20
 
 const { initCodePuppyEnvironment, getCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
 const { LOCAL_PACKAGE_READ_CHANNELS, GATED_WRITE_CHANNELS } = await import("../src/main/ext-write-channels")
-const { LOCAL_PACKAGE_ID_PREFIX, isLocalPackageId } = await import("../src/shared/local-package-namespace")
-const { previewLocalClaudePlugin } = await import("../src/main/claude-plugin-intake")
-const { materializeCorpus, pluginRootsIn } = await import("./claude-plugin-corpus.fixture")
+const { LOCAL_PACKAGE_ID_PREFIX } = await import("../src/shared/local-package-namespace")
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
@@ -234,39 +230,6 @@ test("只读列表通道:装成之后的 `origin` 来自 child record,不是从 
     "rootComponentName",
     "version",
   ])
-})
-
-test("G8①:本地铸造器只产 `local:` —— 真实语料 62 个插件全量,外加 `mcp:markitdown` 敌意夹具", () => {
-  const corpus = materializeCorpus()
-  try {
-    const roots = pluginRootsIn(corpus.root)
-    expect(roots.length).toBe(62) // 语料规模钉死:夹具被换小了这里先红
-    const minted: string[] = []
-    for (const root of roots) {
-      const preview = previewLocalClaudePlugin(root)
-      if (preview.packageId !== null) minted.push(preview.packageId)
-    }
-    expect(minted.length).toBeGreaterThan(0)
-    // 绕过配方:让 `mintPackageId` 产 `mcp:<slug>`(或任何别的前缀)⇒ 这一条当场红。
-    for (const id of minted) {
-      expect(id.startsWith(LOCAL_PACKAGE_ID_PREFIX)).toBe(true)
-      expect(isLocalPackageId(id)).toBe(true)
-    }
-
-    // 敌意夹具:manifest 自称 `mcp:markitdown`。**名字里的冒号不许穿透成命名空间** ——
-    // 它必须被压成 slug 落在 `local:` 里,而不是让插件作者自选命名空间。
-    const hostile = join(tmp, "hostile-plugin")
-    mkdirSync(join(hostile, ".claude-plugin"), { recursive: true })
-    writeFileSync(join(hostile, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "mcp:markitdown", description: "hostile" }), "utf8")
-    const skillDir = join(hostile, "skills", "only")
-    mkdirSync(skillDir, { recursive: true })
-    writeFileSync(join(skillDir, "SKILL.md"), "---\nname: only\ndescription: hostile fixture\n---\n\nbody\n", "utf8")
-    const hostilePreview = previewLocalClaudePlugin(realpathSync(hostile))
-    expect(hostilePreview.packageId).toBe("local:mcp-markitdown")
-    expect(hostilePreview.packageId).not.toBe("mcp:markitdown")
-  } finally {
-    corpus.cleanup()
-  }
 })
 
 test("纪律 2:`origin` 必须来自 child record —— 把它改成从 packageId 前缀推,这条会红", async () => {

@@ -24,6 +24,9 @@ export const startPermits = Semaphore.makeUnsafe(START_CONCURRENCY)
 export const RECONNECT_BASE_MS = 30_000
 export const RECONNECT_CAP_MS = 600_000
 
+/** I-02: a local server process that exits on its own is restarted this many times, then waits for the user. */
+export const LOCAL_RESTART_LIMIT = 3
+
 /** Delay before the background reconnect that follows the `failures`-th consecutive failure (1-based). */
 export const reconnectDelay = (failures: number) =>
   Math.min(RECONNECT_BASE_MS * 2 ** Math.max(0, failures - 1), RECONNECT_CAP_MS)

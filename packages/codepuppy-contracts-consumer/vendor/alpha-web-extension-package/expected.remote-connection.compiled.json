@@ -59,7 +59,7 @@
     ],
     "root": {
       "compatibility": {
-        "reportSha256": "edb75ac3ff38e0d319aaa4a426e80527b555cbbf1fece6b439debbd005e89495",
+        "reportSha256": "73d11bde18792414efb827453245d259bfdeadebd07d7deb8bc4cb39b6798548",
         "verdict": "compatible"
       },
       "componentId": "mcp:generic-remote-connection",

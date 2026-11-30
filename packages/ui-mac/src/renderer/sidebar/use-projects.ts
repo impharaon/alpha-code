@@ -105,6 +105,8 @@ export interface CodePuppyProjectsApi {
    *  surfaces (home slash/@ menus, REQ-038) query command/agent/find with the SAME client + auth
    *  the store uses instead of instantiating a second one. */
   sdk(): ReturnType<typeof createOpencodeClient> | undefined
+  /** I-01:向同一个引擎源发 Code Puppy 自有的请求(经壳注入的同一个 fetch);引擎还没连上 = undefined。 */
+  engineRequest(path: string, init?: RequestInit): Promise<Response> | undefined
   /** Per-session actions via the SDK; the global event stream reconciles the store. Rename/delete
    *  resolve `false` on a transport failure so the caller can surface a toast (B11 row 13); a no-op
    *  (empty title) still resolves `true` — it is a cancel, not a failure to report. */
@@ -798,6 +800,7 @@ export function useCodePuppyProjects(
     createSession,
     startChat,
     sdk: () => client,
+    engineRequest: (path, init) => (client && serverInfo ? (serverInfo.fetch ?? fetch)(new URL(path, serverInfo.baseUrl), init) : undefined),
     renameSession,
     deleteSession,
     copySession,

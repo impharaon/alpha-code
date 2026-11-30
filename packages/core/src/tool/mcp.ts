@@ -1,4 +1,3 @@
-import { VIDEO_PROGRESS_KEY } from "@opencode/schema/codepuppy-video-progress" // codepuppy(#1775)
 export * as McpTool from "./mcp.js"
 
 import { ToolFailure } from "@opencode/ai/effect"
@@ -67,6 +66,11 @@ export const layer = Layer.effect(
                 name: tool.name,
                 options: { namespace: namespace(tool.server), codemode: tool.codemode !== false },
                 ...mcpToolMark(tool.server, tool.name), // codepuppy(ADR-041): this layer's own mark; ext identity.ts gives an MCP identity only to marked tools
+                // codepuppy(I-02) ── the server's display title and behaviour hints stay on the registration; the extension's
+                // risk classification reads `annotations.destructiveHint` (raise-only) from tools this layer marked.
+                ...(tool.title === undefined ? {} : { title: tool.title }),
+                ...(tool.annotations === undefined ? {} : { annotations: tool.annotations }),
+                // codepuppy ── end
                 description: tool.description ?? "",
                 input: tool.inputSchema as JsonSchema.JsonSchema,
                 output: (tool.outputSchema ?? {}) as JsonSchema.JsonSchema,
@@ -97,7 +101,7 @@ export const layer = Layer.effect(
                         args: (input ?? {}) as Record<string, unknown>,
                         sessionID: context.sessionID,
                       },
-                      (update) => Effect.runPromiseWith(callContext)(context.progress({ [VIDEO_PROGRESS_KEY]: update })), // codepuppy(#1775): keep the callback outside request data
+                      (update) => Effect.runPromiseWith(callContext)(context.progress(update)), // codepuppy(#1775, I-02): video facts or standard progress, outside request data
                       { callID: context.id, report: (update) => Effect.runPromiseWith(callContext)(context.progress({ preparation: update })) }, // codepuppy(#1760): same, for pinned-file preparation
                     )
                       .pipe(

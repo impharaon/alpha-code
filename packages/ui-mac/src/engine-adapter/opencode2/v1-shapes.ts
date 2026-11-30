@@ -32,6 +32,7 @@ import type {
   ProviderListResponse,
   QuestionRequest,
 } from "../contract/v1"
+import type { ElicitationField, McpElicitationRequest } from "../contract/elicitation"
 import { isNetFailureLayer, parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { MEDIA_ATTACHMENT_PART_NAME, mediaAttachmentPart, STAGED_ATTACHMENT_PART_NAME, stagedAttachmentPart } from "../../../../ext/src/staged-attachment-part"
 import { MEDIA_METADATA_KEY, mediaAttachmentOf } from "../../shared/media-attachment"
@@ -545,16 +546,27 @@ export function v1ErrorData(message: string): { message: string; metadata?: { co
   return { message: parsed.text, ...(isNetFailureLayer(parsed.code) ? { metadata: { codepuppyNetLayer: parsed.code } } : {}) }
 }
 
-/** 2.x 的命令(只有名字和说明)与技能 → v1 Command。v1 引擎的 `/command` 把技能列成 source=skill 的命令。 */
+/**
+ * I-02:2.x 把每个 MCP prompt 注册成名为 `<server>:<prompt>` 的命令(两段都把 [^a-zA-Z0-9_-] 换成 `_`,
+ * packages/core/src/plugin/command.ts `mcpCommandName`),命令表本身不带来源;按已配置的 MCP 服务名认回来。
+ */
+function mcpPromptCommand(name: string, servers: ReadonlySet<string>): boolean {
+  const colon = name.indexOf(":")
+  return colon > 0 && colon < name.length - 1 && name.indexOf(":", colon + 1) < 0 && servers.has(name.slice(0, colon))
+}
+
+/** 2.x 的命令(只有名字和说明)与技能 → v1 Command。v1 引擎的 `/command` 把技能列成 source=skill 的命令、MCP prompt 列成 source=mcp。 */
 export function toV1Commands(
   commands: readonly CommandInfo[],
   skills: ReadonlyArray<{ id: string; description?: string }>,
+  mcpServers: readonly string[] = [],
 ): Command[] {
+  const servers = new Set(mcpServers.map((server) => server.replace(/[^a-zA-Z0-9_-]/g, "_")))
   return [
     ...commands.map((command) => ({
       name: command.name,
       description: command.description,
-      source: "command" as const,
+      source: mcpPromptCommand(command.name, servers) ? ("mcp" as const) : ("command" as const),
       template: "",
       hints: [],
     })),
@@ -593,6 +605,23 @@ export function toV1Question(form: FormInfo): QuestionRequest | undefined {
       metadata.tool?.messageID && metadata.tool.id
         ? { messageID: metadata.tool.messageID, callID: metadata.tool.id }
         : undefined,
+  }
+}
+
+/**
+ * I-01:2.x 里 MCP 服务端要用户输入是一张 `metadata.kind === "mcp-elicitation"` 的表单(core/src/mcp/index.ts 的 nativeElicitation),
+ * v1 没有对应 —— 投成 Code Puppy 自有的形状(contract/elicitation.ts)。字段原样(表单字段是它的超集:隐藏与条件显示两项 MCP 不用)。
+ */
+export function toMcpElicitation(form: FormInfo): McpElicitationRequest | undefined {
+  const metadata = form.metadata as { kind?: string; server?: unknown; message?: unknown } | undefined
+  if (metadata?.kind !== "mcp-elicitation") return undefined
+  return {
+    id: form.id,
+    sessionID: form.sessionID,
+    server: typeof metadata.server === "string" ? metadata.server : "",
+    title: form.title,
+    ...(typeof metadata.message === "string" ? { message: metadata.message } : {}),
+    fields: form.fields as readonly ElicitationField[],
   }
 }
 

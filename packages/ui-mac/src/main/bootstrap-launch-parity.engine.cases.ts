@@ -2,6 +2,7 @@
 // 观察到的样子。决定记录钉在同目录的 `bootstrap-launch-parity.record.json`(由改动前的代码实跑一次产出);启动配置迁移的每一段只许改
 // 下面「sidecar 这一步」的接法,记录文件一字不改 —— 评审看那份文件在各段之间的 diff 为零,就是「用户看到的行为不变」的证据。
 // 产品改动另记出处:注入里的 `codepuppy-video`(随包 Node 启动的首方视频连接器)由 #1760 产出启动器描述后出现(编排器接受)。
+// 产品改动另记出处:注入的 `plugins` 多出 UPSTREAM_ONLY_PLUGINS 的 32 条移除指令(I-46,owner U-21:29 个上游服务商插件与 models.dev / wellknown / browser 不装)。
 //
 // 供数方全是生产的:main 的 `preferAppEnv` + `spawnLocalServer`(假 fork 记下交给 sidecar 的 env 与 start 消息;围栏计划与出网代理端口
 // 由测试给定,同 server.test.ts)→「sidecar 这一步」(sidecar.ts 顶层取 parentPort,结构上不能 import;这里照它 `start()` 的顺序做:

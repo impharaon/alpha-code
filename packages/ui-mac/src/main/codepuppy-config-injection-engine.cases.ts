@@ -30,7 +30,7 @@ import * as path from "node:path"
 import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
 import { buildEngineServerOptions, ENGINE_RELEASE_CHANNEL } from "./engine-server-options"
 import { withEngineAuthorization } from "./engine-authorization"
-import { injectCodePuppyConfig } from "./codepuppy-config-injection"
+import { UPSTREAM_ONLY_PLUGINS, injectCodePuppyConfig } from "./codepuppy-config-injection"
 import { registerProjectSkillsPath } from "./ecosystem-import"
 import { watchExplicitSources, writeEngineConfigForFork, writeExplicitConfig } from "./engine-explicit-config"
 import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
@@ -263,7 +263,33 @@ describe("C7 模型与提供方清单由 Code Puppy 投影", () => {
     const engine = await engineWith("c7-governed", injection.config, injection.models.file)
     const ids = await settledIds(engine.get, "/api/provider")
     expect(ids).toEqual(expect.arrayContaining(["codepuppy", "deepseek-byok"]))
-    expect(ids).not.toContain("openai")
+    expect(ids).not.toContain("lmstudio")
+  }, 60_000)
+
+  // I-46(INT-upstream-upgrade-readiness,owner U-21):29 个上游服务商插件与 models.dev / wellknown / browser 不在引擎的插件清单里,
+  // 平台节点与 BYOK 节点(连同 BYOK 模型)照常可用 —— 它们走 opencode.provider.dynamic 与 opencode.config.provider,不靠被关掉的那些。
+  test("I-46:真引擎的 GET /api/plugin 里没有 UPSTREAM_ONLY_PLUGINS 的任何一个;平台与 BYOK 节点、BYOK 模型照常在", async () => {
+    givenLoggedInWithByok()
+    const injection = inject()
+    expect(injection.ok).toBe(true)
+    const engine = await engineWith("i46-removed", injection.config, injection.models.file)
+    const plugins = await settledIds(engine.get, "/api/plugin", "id", (ids) => ids.includes("opencode.config.policy"))
+    for (const id of UPSTREAM_ONLY_PLUGINS) expect(plugins).not.toContain(id)
+    expect(plugins).toEqual(expect.arrayContaining(["opencode.provider.dynamic", "opencode.config.provider"]))
+    expect(await settledIds(engine.get, "/api/provider")).toEqual(expect.arrayContaining(["codepuppy", "deepseek-byok"]))
+    const models = (await engine.get("/api/model")).data as Array<{ providerID?: string }>
+    expect(models.some((model) => model.providerID === "deepseek-byok")).toBe(true)
+  }, 60_000)
+
+  test("I-46 反向臂:去掉注入的这些移除指令 ⇒ 它们都回到插件清单里", async () => {
+    givenLoggedInWithByok()
+    const injection = inject()
+    const removals = new Set(UPSTREAM_ONLY_PLUGINS.map((id) => `-${id}`))
+    const content = JSON.parse(injection.config.content) as { plugins: string[] }
+    content.plugins = content.plugins.filter((entry) => !removals.has(entry))
+    const engine = await engineWith("i46-kept", { ...injection.config, content: JSON.stringify(content) }, injection.models.file)
+    const plugins = await settledIds(engine.get, "/api/plugin", "id", (ids) => ids.includes("opencode.config.policy"))
+    for (const id of UPSTREAM_ONLY_PLUGINS) expect(plugins).toContain(id)
   }, 60_000)
 
   test("反向臂:去掉注入的 provider.use 语句 ⇒ OpenCode 自己目录里的 provider 也出现", async () => {

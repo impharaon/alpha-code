@@ -831,7 +831,8 @@ describe("REQ-125 C5 Major-2:截断等值稳定 + streaming 冻结", () => {
 
 // ═══════════════════ REQ-125 C6 — 卡片全集(工具/错误/重试/组/媒体/产物) ═══════════════════
 
-const solidStore = await import("solid-js/store/dist/store.js")
+type SolidStore = { createStore: <T extends object>(v: T) => [T, import("solid-js/store").SetStoreFunction<T>] }
+const solidStore = (await import("solid-js/store/dist/store.js")) as unknown as SolidStore
 
 // #879:引擎(#878)为每次调用铸造不可变 identity 快照;专用卡分派只认它。
 // 夹具默认带 builtin 快照(与真实 builtin 调用同形状);显式传 display 覆盖,
@@ -4946,6 +4947,8 @@ describe("#1649 对话小字", () => {
 test("BC4 production timeline intent reaches the existing SDK OAuth adapter and opens the system browser with one click",async()=>{
  const {createEngineFetch}=await import("../src/engine-adapter/index")
  const {createOpencodeClient}=await import("../src/engine-adapter/contract/v1")
+ // Keep the OAuth attempt shape from the final real-engine sample; vary only this case's identity and URL.
+ const samples=await import("../src/engine-adapter/fixtures/passthrough.json")
  const opened:string[]=[]
  const requests:Request[]=[]
  let authenticated=false
@@ -4955,14 +4958,14 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
   const path=new URL(request.url).pathname
   if(path==="/api/integration")return Response.json({data:[{id:"mcp_docs",name:"docs",metadata:{source:"mcp"}}]})
   if(path==="/api/integration/mcp_docs")return Response.json({data:{methods:[{type:"oauth",id:"oauth"}]}})
-  if(path==="/api/integration/mcp_docs/connect/oauth")return Response.json({data:{attemptID:"attempt",url:"https://auth.example/authorize",mode:"auto",paste:true}})
+  if(path==="/api/integration/mcp_docs/connect/oauth")return Response.json({data:{...samples.default.exchanges["POST /api/integration/:integrationID/connect/oauth"].body.data,attemptID:"attempt",url:"https://auth.example/authorize"}})
   if(path==="/api/integration/mcp_docs/connect/oauth/attempt"){authenticated=true;return Response.json({data:{status:"complete"}})}
   if(path==="/api/mcp")return Response.json({data:[{name:"docs",status:{status:authenticated?"connected":"needs_auth"}}]})
   return new Response("Unexpected engine route",{status:500})
  })})
  bindingAccountClient=createOpencodeClient({baseUrl:engine,directory:"/tmp/workspace",fetch:fetch as typeof globalThis.fetch})
  const previous=window.api
- const pack={packageId:"bc4-main-package",displayName:"Docs",rootComponentName:"docs",version:"recorded",origin:"local-import",source:{kind:"local-folder"},desiredState:"enabled",installedGraphDigest:"digest",components:[]}
+ const pack={packageId:"bc4-main-package",displayName:"Docs",rootComponentName:"docs",version:"recorded",origin:"local-import",source:{kind:"local-folder",path:"/Users/me/plugins/local"},desiredState:"enabled",installedGraphDigest:"digest",components:[]}
  Object.assign(window,{api:{...previous,openLink:(url:string)=>{opened.push(url)},ext:{hubRequest:async()=>null,installedPackages:async()=>({ok:true,packages:[pack]}),hubView:async()=>({directory:"/tmp/workspace",rows:[],warnings:[]}),packageAuthorization:async()=>({ok:true,packageId:pack.packageId,items:[{kind:"mcp-oauth",componentId:"mcp_docs",prerequisiteId:"oauth",serviceName:"docs",label:"Docs",authenticated,status:authenticated?"connected":"needs_auth"}]}),onHubViewChanged:()=>()=>{}}}})
  bindingData.message[BINDING_SESSION_ID]=[
   {id:"bc4_u",sessionID:BINDING_SESSION_ID,role:"user",time:{created:1},agent:"build",model:{providerID:"test",modelID:"test"}},
@@ -5004,4 +5007,18 @@ test("video progress updates the existing card with actual coverage and unknown-
   expect(host.textContent).toContain("2048 B")
   expect(host.textContent).not.toContain("1:00 / 60:00")
   expect(host.textContent).not.toContain("%")
+})
+
+// I-02: red if the running step drops a third-party server's standard progress, or shows its message.
+test("standard MCP progress from a third-party server shows on its running step as a percentage", async () => {
+  const host = mount()
+  const [state, setState] = solidStore.createStore<ToolStateStore>({ status: "running", input: {}, time: { start: 1 }, metadata: { "codepuppy.mcp.progress": { progress: 3, total: 10, message: "server words" } } })
+  const display = { identity: { source: "mcp", origin: "docs", name: "index" }, technicalId: "docs_index", authority: { kind: "not-asserted" } }
+  runtime.setTimelineRows(assistantFixture([toolPartFixture("prt_mcp_progress", "docs_index", state, display)], "busy"))
+  await flush()
+  expect(host.querySelector("[data-codepuppy-step-progress]")?.textContent).toBe("30%")
+  setState("metadata", { "codepuppy.mcp.progress": { progress: 7, total: 10 } })
+  await flush()
+  expect(host.querySelector("[data-codepuppy-step-progress]")?.textContent).toBe("70%")
+  expect(host.textContent).not.toContain("server words")
 })

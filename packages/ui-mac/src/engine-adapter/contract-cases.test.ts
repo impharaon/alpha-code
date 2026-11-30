@@ -144,9 +144,12 @@ const CHECKS: Record<string, (r: Replayed) => void> = {
   },
   "GET /agent": (r) => expect(r.body).toEqual(normalizeAgentList(r.raw(0).data)),
   "GET /command": (r) => {
+    // Parallel catalog requests can finish in any order; identify their real samples by route.
+    const commands = CASES["GET /command"]!.upstream.findIndex((exchange) => exchange.path.split("?")[0] === "/api/command")
+    const skills = CASES["GET /command"]!.upstream.findIndex((exchange) => exchange.path.split("?")[0] === "/api/skill")
     expect(r.body.map((command: any) => [command.name, command.source])).toEqual([
-      ...r.raw(0).data.map((command: any) => [command.name, "command"]),
-      ...r.raw(1).data.map((skill: any) => [skill.id, "skill"]),
+      ...r.raw(commands).data.map((command: any) => [command.name, "command"]),
+      ...r.raw(skills).data.map((skill: any) => [skill.id, "skill"]),
     ])
   },
   "GET /mcp": (r) =>
@@ -154,7 +157,10 @@ const CHECKS: Record<string, (r: Replayed) => void> = {
       r.raw(0).data.map((server: any) => [server.name, server.status.status]),
     ),
   "GET /experimental/resource": (r) =>
-    expect(Object.keys(r.body)).toEqual(r.raw(0).data.resources.map((resource: any) => `${resource.server}:${resource.uri}`)),
+    expect(Object.keys(r.body)).toEqual([
+      ...r.raw(0).data.resources.map((resource: any) => `${resource.server}:${resource.uri}`),
+      ...r.raw(0).data.templates.map((template: any) => `${template.server}:${template.uriTemplate}`), // I-02
+    ]),
   "POST /mcp/:name/connect": (r) => {
     expect(sentTo(r, "POST", `/api/experimental/mcp/${pathOf(r).split("/")[2]}/connect`)).toBeDefined()
     expect(r.body).toBe(true)
@@ -241,6 +247,8 @@ const EXISTING: Record<string, { file: string; test: string }> = {
   "POST /permission/:requestID/reply": { file: "permission-reply.test.ts", test: "v1 通道(审批卡的实际路径):once 经 replyPermissionV1 落到引擎,冻结 feed 收卡;v2 入口回 `{data: 收据}`,收据各字段齐" },
   "POST /session/:sessionID/permissions/:permissionID": { file: "permission-shape.test.ts", test: "三个回复入口都接到回执逻辑(不再是 501 桩):这个窗口没交出过的请求 ⇒ 409,一个字节都不发往引擎" },
   "POST /api/session/:sessionID/permission/:requestID/reply": { file: "permission-reply.test.ts", test: "同一命令再来一次 ⇒ 同一张收据,引擎只收到一次;反向臂:真引擎对同一 id 的第二次回复是 404(采样)" },
+  "GET /codepuppy/elicitation": { file: "event-projection.test.ts", test: "GET /codepuppy/elicitation:这个目录里等回答的 MCP 请求(含不归会话的),不含提问" },
+  "POST /codepuppy/elicitation/:requestID/reply": { file: "event-projection.test.ts", test: "回复:accept 带答案、decline 带理由取消、cancel 不带理由取消;不归会话的按目录找" },
 }
 
 /** 约定里的翻译路由(非直通、非固定答复)。 */
@@ -408,6 +416,8 @@ const EXISTING_EVENTS: Partial<Record<ContractEventType, { file: string; test: s
   "file.watcher.updated": { file: "file-watcher.test.ts", test: "filesystem.changed(不带 sessionID)→ 那个目录频道上的 file.watcher.updated,面板照原样收下" },
   "permission.asked": { file: "engine-cases.test.ts", test: "命令卡标题与记忆范围、patch 改文件卡(command-approval.engine.cases.ts,2 条)" },
   "permission.replied": { file: "permission-reply.test.ts", test: "v1 通道:连带的 replied 帧经投影器成为 v1 permission.replied,冻结 feed 逐条收卡" },
+  "codepuppy.elicitation.asked": { file: "event-projection.test.ts", test: "form.created(表单与网址两种)⇒ codepuppy.elicitation.asked;结束的表单 ⇒ codepuppy.elicitation.settled" },
+  "codepuppy.elicitation.settled": { file: "event-projection.test.ts", test: "form.created(表单与网址两种)⇒ codepuppy.elicitation.asked;结束的表单 ⇒ codepuppy.elicitation.settled" },
 }
 
 /**
@@ -424,6 +434,7 @@ const EVENT_TYPES: ContractEventType[] = [
   "permission.replied", "question.asked", "question.replied", "question.rejected", "file.watcher.updated",
   "session.created", "session.updated", "session.deleted", "session.usage.updated", "message.updated", "message.removed",
   "message.part.updated", "message.part.delta", "todo.updated", "session.status", "session.error", "session.idle",
+  "codepuppy.elicitation.asked", "codepuppy.elicitation.settled",
 ] satisfies ContractEventType[]
 
 /** 约定里声明的事件表的键(读 contract/events.ts 的 ContractEventMap,台账据此核「恰好全部」)。 */
@@ -436,7 +447,7 @@ function declaredEventTypes() {
 describe("#1697 事件表里每种事件都有用例(设计 §4.10 c)", () => {
   test("台账:事件表里每种事件恰好一处 —— 回放用例或已有测试;引擎不发的四种不在表里", async () => {
     expect([...EVENT_TYPES].sort()).toEqual(declaredEventTypes())
-    expect(EVENT_TYPES.length).toBe(30)
+    expect(EVENT_TYPES.length).toBe(32)
     expect(declaredEventTypes().filter((type) => (ENGINE_DOES_NOT_EMIT as readonly string[]).includes(type))).toEqual([])
     const covered = (type: ContractEventType) => [type in EVENT_CHECKS, type in EXISTING_EVENTS].filter(Boolean).length
     expect(EVENT_TYPES.filter((type) => covered(type) !== 1)).toEqual([])
@@ -454,4 +465,25 @@ describe("#1697 事件表里每种事件都有用例(设计 §4.10 c)", () => {
   })
 
   for (const type of Object.keys(EVENT_CHECKS).sort() as ContractEventType[]) test(`回放事件 ${type}`, () => EVENT_CHECKS[type]!())
+})
+
+// I-02: the sampled catalog has no templates, so this pins them with a stand-in upstream. Red if the route drops the
+// templates again (the composer's `@` list then never offers them).
+test("GET /experimental/resource lists resource templates next to resources, keyed and shaped like a resource", async () => {
+  const catalog = {
+    resources: [{ server: "docs", name: "guide", uri: "docs://guide", mimeType: "text/markdown" }],
+    templates: [{ server: "docs", name: "record", uriTemplate: "docs://records/{id}", description: "One record" }],
+  }
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(new Request(input, init).url)
+    if (url.pathname === "/api/mcp/resource") return Response.json({ location: { directory: "/tmp/proj" }, data: catalog })
+    return new Response(`unexpected ${url.pathname}`, { status: 500 })
+  }) as typeof globalThis.fetch
+  const engineFetch = createEngineFetch({ isEngineOrigin: (origin) => origin === ENGINE, fetch })
+  const response = await engineFetch(`${ENGINE}/experimental/resource?directory=%2Ftmp%2Fproj`)
+  expect(response.status).toBe(200)
+  expect(await response.json()).toMatchObject({
+    "docs:docs://guide": { name: "guide", uri: "docs://guide", mimeType: "text/markdown", client: "docs" },
+    "docs:docs://records/{id}": { name: "record", uri: "docs://records/{id}", description: "One record", client: "docs" },
+  })
 })

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { delimiter, join } from "node:path"
 import { tmpdir } from "node:os"
 import { createHash } from "node:crypto"
 import { registerPackageInstructionRenderer } from "@opencode/plugin/codepuppy-package-runtime"
@@ -186,4 +186,98 @@ test("a session file another package wrote cannot read this package's secret opt
     expect(JSON.parse(result.stdout)).toEqual({ shared: join(root, "tree"), own: true })
     expect(readFileSync(stolen, "utf8")).toBe("")
   } finally { await runner.dispose(); rmSync(root, { recursive: true, force: true }) }
+})
+
+test("missing and empty session environment files return no exports", async () => {
+  const { createPackageProcesses } = await import("./plugin-package-process")
+  const root = mkdtempSync(join(tmpdir(), "package-session-empty-"))
+  const description = (await convertPluginTree(await captureStandardFixture("claude:langfuse-observability"))).package
+  const source = { description, pluginRoot: root, projectDir: root, settings: { packageId: "claude:langfuse-observability", dataHome: root, values: {}, secretRefs: {}, versions: {}, mcpVersions: {} }, resolveEnvironment: () => undefined, resolveSecret: () => undefined, resolveOptionSecret: () => undefined }
+  const runner = createPackageProcesses({ directory: root })
+  try {
+    for (const file of ["missing.sh", "empty.sh"]) {
+      if (file === "empty.sh") writeFileSync(join(root, file), "")
+      expect(await runner.environment({ source, environment: {}, environmentFile: join(root, file), signal: new AbortController().signal })).toEqual({})
+    }
+  } finally { await runner.dispose(); rmSync(root, { recursive: true, force: true }) }
+})
+
+// The Git Bash fakes below are POSIX shell scripts standing in for bash.exe; a Windows host cannot run them.
+test.skipIf(process.platform === "win32")("on Windows the session environment file is sourced by Git Bash, and without Git Bash it fails by name", async () => {
+  const { createPackageProcesses } = await import("./plugin-package-process")
+  const root = mkdtempSync(join(tmpdir(), "package-session-gitbash-"))
+  const environmentFile = join(root, "session-shell.sh")
+  writeFileSync(environmentFile, "export I04_SESSION_VALUE=from-file\n", { mode: 0o600 })
+  // Git for Windows layout: <git>/cmd/git on PATH, <git>/bin/bash.exe beside it. This bash.exe records that it ran.
+  mkdirSync(join(root, "git", "cmd"), { recursive: true })
+  mkdirSync(join(root, "git", "bin"))
+  writeFileSync(join(root, "git", "cmd", "git"), "#!/bin/sh\n", { mode: 0o755 })
+  writeFileSync(join(root, "git", "bin", "bash.exe"), `#!/bin/bash\nprintf used > "${join(root, "git-bash-used")}"\nexec /bin/bash "$@"\n`, { mode: 0o755 })
+  mkdirSync(join(root, "no-git"))
+  const description = (await convertPluginTree(await captureStandardFixture("claude:langfuse-observability"))).package
+  const source = { description, pluginRoot: join(root, "tree"), projectDir: root, settings: { packageId: "claude:langfuse-observability", dataHome: root, values: {}, secretRefs: {}, versions: {}, mcpVersions: {} }, resolveEnvironment: () => undefined, resolveSecret: () => undefined, resolveOptionSecret: () => undefined }
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+  const prevPath = process.env.PATH
+  const runner = createPackageProcesses({ directory: root })
+  try {
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+    process.env.PATH = join(root, "git", "cmd") + (prevPath === undefined ? "" : delimiter + prevPath)
+    expect(await runner.environment({ source, environment: { POSIXLY_CORRECT: "1" }, environmentFile: environmentFile.replaceAll("/", "\\"), signal: new AbortController().signal })).toEqual({ I04_SESSION_VALUE: "from-file" })
+    expect(existsSync(join(root, "git-bash-used"))).toBe(true)
+    process.env.PATH = join(root, "no-git")
+    await expect(runner.environment({ source, environment: {}, environmentFile, signal: new AbortController().signal })).rejects.toThrow("runtime-failed: the session environment file needs Git Bash on Windows")
+  } finally {
+    Object.defineProperty(process, "platform", platform)
+    if (prevPath === undefined) delete process.env.PATH
+    else process.env.PATH = prevPath
+    await runner.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test.skipIf(process.platform === "win32").each([
+  { pathKey: "Path", convert: true, change: "append" },
+  { pathKey: "PATH", convert: true, change: "append" },
+  { pathKey: "Path", convert: true, change: "replace" },
+  { pathKey: "Path", convert: false, change: "append" },
+  { pathKey: "Path", convert: true, change: "none" },
+])("Windows CRLF session exports at a backslash path: %j", async ({ pathKey, convert, change }) => {
+  const { createPackageProcesses } = await import("./plugin-package-process")
+  const root = mkdtempSync(join(tmpdir(), "package-session-msys-"))
+  mkdirSync(join(root, "env"))
+  writeFileSync(join(root, "env", "session.sh"), 'export SESSION_VALUE=from-file\r\n' + (change === "none" ? "" : change === "replace" ? 'export PATH="/session-extra"\r\n' : 'export PATH="$PATH:/session-extra"\r\n'), { mode: 0o600 })
+  // Git for Windows: <git>/cmd/git on the host's Path, <git>/bin/bash.exe beside it. Like MSYS on start, this bash.exe
+  // turns Path into PATH with <git>/usr/bin (cygpath) in front, and `set -o igncr` makes `.` drop each line's \r.
+  mkdirSync(join(root, "git", "cmd"), { recursive: true })
+  mkdirSync(join(root, "git", "bin"))
+  mkdirSync(join(root, "git", "usr", "bin"), { recursive: true })
+  writeFileSync(join(root, "git", "cmd", "git"), "#!/bin/sh\n", { mode: 0o755 })
+  if (convert) writeFileSync(join(root, "git", "usr", "bin", "cygpath"), '#!/bin/sh\n[ "$1" = -wp ] && printf "WIN<%s>" "$2"\n', { mode: 0o755 })
+  writeFileSync(join(root, "msys.sh"), 'set() { if [ "$1 $2" = "-o igncr" ]; then IGNCR=1; return 0; fi; builtin set "$@"; }\n.() { if [ -n "$IGNCR" ]; then tr -d "\\r" < "$1" > "$1.lf" && builtin . "$1.lf"; else builtin . "$1"; fi; }\n')
+  writeFileSync(join(root, "git", "bin", "bash.exe"), `#!/bin/bash\nexport PATH="${join(root, "git", "usr", "bin")}:$${pathKey}" BASH_ENV="${join(root, "msys.sh")}"\nunset Path\nexec /bin/bash "$@"\n`, { mode: 0o755 })
+  const description = (await convertPluginTree(await captureStandardFixture("claude:langfuse-observability"))).package
+  const source = { description, pluginRoot: join(root, "tree"), projectDir: root, settings: { packageId: "claude:langfuse-observability", dataHome: root, values: {}, secretRefs: {}, versions: {}, mcpVersions: {} }, resolveEnvironment: () => undefined, resolveSecret: () => undefined, resolveOptionSecret: () => undefined }
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+  const prevPath = process.env.PATH
+  const prevMixedPath = process.env.Path
+  const runner = createPackageProcesses({ directory: root })
+  try {
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+    delete process.env.PATH
+    delete process.env.Path
+    process.env[pathKey] = join(root, "git", "cmd") + (prevPath === undefined ? "" : delimiter + prevPath)
+    const environmentFile = join(root, "env", "session.sh").replaceAll("/", "\\")
+    expect(await runner.environment({ source, environment: {}, environmentFile, signal: new AbortController().signal })).toEqual({
+      SESSION_VALUE: "from-file",
+      ...(change === "none" ? {} : { [pathKey]: `${convert ? "WIN<" : ""}${change === "replace" ? "" : `${join(root, "git", "usr", "bin")}:${process.env[pathKey]}:`}/session-extra${convert ? ">" : ""}` }),
+    })
+  } finally {
+    Object.defineProperty(process, "platform", platform)
+    if (prevMixedPath === undefined) delete process.env.Path
+    else process.env.Path = prevMixedPath
+    if (prevPath === undefined) delete process.env.PATH
+    else process.env.PATH = prevPath
+    await runner.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
 })

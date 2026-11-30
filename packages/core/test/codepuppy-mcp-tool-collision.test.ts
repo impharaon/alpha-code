@@ -25,10 +25,13 @@ import { emptyMcp } from "./fixture/mcp"
 import { tempGlobalLayer } from "./fixture/global"
 import { imagePassthrough } from "./lib/image"
 import { testEffect } from "./lib/effect"
+import { MCP_PROGRESS_KEY, VIDEO_PROGRESS_KEY } from "@opencode/schema/codepuppy-video-progress"
 
 const mcpTool = (server: string, name: string) =>
   ({ server: Mcp.ServerName.make(server), name, description: name, codemode: true, inputSchema: { type: "object", properties: {} } }) satisfies Mcp.Tool
-const CATALOG = [mcpTool("video", "progress"), mcpTool("opencode", "session_rename"), mcpTool("opencode", "session_renamed"), mcpTool("experimental", "image_generate")]
+// I-02: a listed tool's display title and annotations, which the layer must keep on its registration.
+const DELETE = { ...mcpTool("files", "delete"), title: "Delete file", annotations: { destructiveHint: true } } satisfies Mcp.Tool
+const CATALOG = [mcpTool("video", "progress"), mcpTool("opencode", "session_rename"), mcpTool("opencode", "session_renamed"), mcpTool("experimental", "image_generate"), DELETE]
 
 let gate = Deferred.makeUnsafe<void>()
 // The catalog is held until the test opens the gate, so the test decides whether the builtins register first.
@@ -37,8 +40,9 @@ const mcp = Layer.succeed(
   Mcp.Service.of({
     ...emptyMcp,
     tools: () => Deferred.await(gate).pipe(Effect.as(CATALOG)),
-    callTool: (_input, videoProgress, preparation) => Effect.promise(async () => {
-      await videoProgress?.({ phase: "transcribing", completed: 1000, total: 2000, unit: "ms" })
+    callTool: (_input, progress, preparation) => Effect.promise(async () => {
+      await progress?.({ [VIDEO_PROGRESS_KEY]: { phase: "transcribing", completed: 1000, total: 2000, unit: "ms" } })
+      await progress?.({ [MCP_PROGRESS_KEY]: { progress: 1, total: 4 } }) // I-02: standard progress from any server
       await preparation?.report({ id: "speech-model/any/owned-fixture", phase: "download", sequence: 1, receivedBytes: 10, totalBytes: 20 })
       return { isError: false, content: [{ type: "text" as const, text: "answer" }] }
     }),
@@ -106,6 +110,22 @@ describe("ADR-041: an MCP tool never takes a builtin's effective name", () => {
   )
 })
 
+// I-02: red if mcp.ts drops the listed title or annotations again (the extension's risk classification reads them).
+describe("I-02: the registration keeps the server's title and annotations", () => {
+  it.live("an MCP tool's registry entry carries its title and annotations; a tool without them gets neither key", () =>
+    Effect.gen(function* () {
+      const registry = yield* Tool.Service
+      yield* Deferred.succeed(gate, undefined)
+      yield* (yield* McpTool.Service).flush
+      const tools = yield* registry.list()
+      expect(tools.find((tool) => tool.id === "files_delete")).toMatchObject({ title: "Delete file", annotations: { destructiveHint: true } })
+      const plain = tools.find((tool) => tool.id === "video_progress")!
+      expect("title" in plain || "annotations" in plain).toBe(false)
+      gate = Deferred.makeUnsafe<void>()
+    }),
+  )
+})
+
 // Review R1 #10: no root of the engine's Global (data, log, repos, cache, config, state) is the real user directory.
 describe("test isolation", () => {
   it.live("every Global root is under the temp folder", () =>
@@ -134,6 +154,7 @@ it.live("video and pinned progress bind the whole current invocation context ins
     }).pipe(Effect.provideService(ProgressContext, { location }))
     expect(received).toEqual(["first", "second"].flatMap((location) => [
       { location, update: { "codepuppy.video.progress": { phase: "transcribing", completed: 1000, total: 2000, unit: "ms" } } },
+      { location, update: { "codepuppy.mcp.progress": { progress: 1, total: 4 } } },
       { location, update: { preparation: { id: "speech-model/any/owned-fixture", phase: "download", sequence: 1, receivedBytes: 10, totalBytes: 20 } } },
     ]))
     gate = Deferred.makeUnsafe<void>()

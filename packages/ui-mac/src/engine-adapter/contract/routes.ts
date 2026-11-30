@@ -9,6 +9,7 @@
 // 翻译器经 `RouteContext.reply` 出 JSON 时,body 的类型就是这里的响应类型(设计 §4.4、§4.8)。
 import type * as Legacy from "@opencode-ai/client/promise"
 import type * as V1 from "@opencode-ai/sdk/v2/client"
+import type { McpElicitationReply, McpElicitationRequest } from "./elicitation"
 import type { ContractFrame } from "./events"
 
 export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
@@ -84,6 +85,9 @@ export const SERVED = {
   "GET /question": entry<Ok<V1.QuestionListResponses>>(),
   "POST /question/:requestID/reply": entry<Ok<V1.QuestionReplyResponses>, BodyOf_<V1.QuestionReplyData>>(),
   "POST /question/:requestID/reject": entry<Ok<V1.QuestionRejectResponses>>(),
+  // I-01:MCP 服务端要用户输入(contract/elicitation.ts,规则 2 自声明);列表含这个目录不归会话的那些。
+  "GET /codepuppy/elicitation": entry<McpElicitationRequest[]>(),
+  "POST /codepuppy/elicitation/:requestID/reply": entry<true, McpElicitationReply>(),
   "GET /pty": entry<Ok<V1.PtyListResponses>>(),
   "POST /pty": entry<Ok<V1.PtyCreateResponses>, BodyOf_<V1.PtyCreateData>>(),
   "GET /pty/shells": entry<Ok<V1.PtyShellsResponses>>(),

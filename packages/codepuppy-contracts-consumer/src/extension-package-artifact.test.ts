@@ -45,9 +45,9 @@ describe("alpha-web extension package producer artifact pin", () => {
 
     expect(lock).toMatchObject({
       repo: "jinjunnn/alpha-web",
-      commit: "29b2937178a0324ed9e425ec1e13b4fadb02ed58",
+      commit: "9516f68c34b05da9d63a0fa500cc0f2f19746c54",
       artifactPath: "contracts/extension-package/artifact",
-      artifactSha256: "8cff37b2699bf438825681f2bc0e3685ed370962940c3abcf6610ce169e81743",
+      artifactSha256: "3b8f93d86a4a18e0c6faed20b3488057a52326c91836d3a4440be437c4f2c8e3",
     })
     // 固定条数,不留余量:上游悄悄少发一个语料文件时,只比对「lock ↔ manifest 两边一致」是
     // 抓不到的 —— 两边会一起变小并保持自洽。

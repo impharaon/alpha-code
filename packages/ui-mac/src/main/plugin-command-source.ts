@@ -28,8 +28,10 @@ const TIMER_MAX_MS = 2 ** 31 - 1
  */
 export async function locateCommandSource(source: CommandPluginSource): Promise<string> {
   const fail = (reason: string) => new Error(sourceCommandFailure(sanitizeTransportError(source.command), reason))
+  // §4.16: no unfenced fallback. Off macOS there is no fence to become ready, so say that rather than "not ready".
+  if (process.platform !== "darwin") throw fail("could not run: source commands need the macOS process fence, which this platform does not have")
   const fence = commandSourceFence()
-  if (process.platform !== "darwin" || !fence) throw fail("could not run: the process fence for source commands is not ready")
+  if (!fence) throw fail("could not run: the process fence for source commands is not ready")
   const home = homedir()
   const env: Record<string, string> = {
     ...Object.fromEntries((["PATH", "LANG", "TMPDIR"] as const).flatMap(name => process.env[name] ? [[name, process.env[name]!]] : [])),

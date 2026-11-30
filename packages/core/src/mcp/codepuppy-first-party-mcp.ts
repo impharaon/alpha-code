@@ -1,5 +1,5 @@
 /** Bundled declarations bind explicit configuration and protected resource bytes, never a server name. */
-import type { DocumentPythonEnvironment } from "@opencode/util/codepuppy-document"
+import { CODEPUPPY_OFFICE_PYTHON_SLOT, officeRuntimePython, type DocumentPythonEnvironment } from "@opencode/util/codepuppy-document"
 import type { BundledFirstPartyDeclaration, DeclaredFirstParty, LauncherEnvironment } from "@opencode/util/codepuppy-connector-launch"
 import { canonicalJsonDigest } from "@opencode/util/codepuppy-hash"
 import { createHash } from "node:crypto"
@@ -9,6 +9,9 @@ const RESOURCES_SLOT = "{codepuppyResources}"
 const WORKSPACE_SLOT = "{workspace}"
 const NODE_SLOT = "{codepuppyNode}"
 const CACHE_SLOT = "{codepuppyCacheRoot}"
+
+/** A resource path as this platform writes it: Windows commands carry path.join's backslashes (either separator names the same file). */
+const nativeSeparators = (file: string) => (process.platform === "win32" ? file.replaceAll("/", "\\") : file)
 
 export function expandFirstPartyCommand(template: readonly string[], resources: string, launchers: LauncherEnvironment, declarationId: string): string[] {
   return expandCommand(template, resources, launchers, declarationId)
@@ -26,7 +29,10 @@ function expandCommand(template: readonly string[], resources: string, launchers
       return root
     }
     if (token.includes(WORKSPACE_SLOT) && (index === 0 || token !== WORKSPACE_SLOT)) throw new Error("invalid bundled workspace slot")
-    return token.split(RESOURCES_SLOT).join(resources)
+    if (!token.includes(RESOURCES_SLOT)) return token
+    // Declarations name the POSIX interpreter; the Windows runtime's is python.exe (officeRuntimePython).
+    const member = token === CODEPUPPY_OFFICE_PYTHON_SLOT ? `${RESOURCES_SLOT}/office-runtime/${officeRuntimePython(process.platform)}` : token
+    return nativeSeparators(member.split(RESOURCES_SLOT).join(resources))
   })
 }
 
@@ -40,6 +46,7 @@ function matchesCommand(template: readonly string[], command: readonly unknown[]
     return expanded.length === command.length && expanded.every((token, index) => {
       const actual = command[index]
       if (index > 0 && token === WORKSPACE_SLOT) return actual === WORKSPACE_SLOT || (typeof actual === "string" && path.isAbsolute(actual) && !actual.split(/[\\/]/).includes(".."))
+      if (template[index]!.includes(RESOURCES_SLOT)) return typeof actual === "string" && nativeSeparators(actual) === token
       return token === actual
     })
   } catch {

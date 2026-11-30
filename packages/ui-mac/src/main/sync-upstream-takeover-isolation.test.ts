@@ -26,7 +26,7 @@
 //
 // 删掉本文件会失去什么:这条每天只在 GitHub 上跑的同步链回到零行为判据 —— intake 被删、清单改成
 // 工作流里手抄、合并后核对被删、报错文案退回「only-add discipline was broken」,都不会有东西变红。
-// 它因此登记在 scripts/gate-files.tsv 里,拿精确条数。
+// 它由 .gate-tests 的 ui-mac runner 收集。
 
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -470,21 +470,19 @@ describe("#1662 F10 空接管清单照常同步;守卫读不出条数才中止",
 // ── `#1662`:合并后的树上权威登记册判官不绿 ⇒ 不出推送包 ─────────────────────────────────────
 // 生产判官(packages/ext/src/policy/authority-registry.test.ts)要读真仓历史与锚点修订,在缩比夹具里跑不起来;
 // 这里换成同一路径上的合成判官(两条用例),跑的是生产的那一步 body 与 scripts/bun-test-floor.sh 原样副本,
-// 条数来自夹具里的 scripts/gate-files.tsv 登记行 —— 被测的是「这一步怎么消费判官的结局」,判官自身的
+// 不创建逐文件条数登记簿 —— 被测的是「这一步怎么消费判官的结局」,判官自身的
 // 判据由它自己的文件证明(每条规则先在合成登记册上判红)。
 
 const JUDGE_FILE = "packages/ext/src/policy/authority-registry.test.ts"
 const judgeSource = (cases: string[]) => `import { test, expect } from "bun:test"\n${cases.join("\n")}\n`
 const GREEN = ['test("held a", () => expect(1).toBe(1))', 'test("held b", () => expect(1).toBe(1))']
 const RED = ['test("held a", () => expect(1).toBe(1))', 'test("blocked b", () => expect(["b: blocked"]).toEqual([]))']
-const ONE_SHORT = ['test("held a", () => expect(1).toBe(1))', 'test.skip("held b", () => expect(1).toBe(1))']
-const gateRow = (count: string) => `${count}\tpackages/ext\tsrc/policy/authority-registry.test.ts\t-\tfixture\n`
+const SKIPPED = ['test.skip("held a", () => expect(1).toBe(1))', 'test.skip("held b", () => expect(1).toBe(1))']
 
-function judgeFixture(cases: string[], row: string = gateRow("2")): Fixture {
+function judgeFixture(cases: string[]): Fixture {
   return fixture("plain", {
     alphaFiles: {
       [JUDGE_FILE]: judgeSource(cases),
-      "scripts/gate-files.tsv": row,
       "scripts/bun-test-floor.sh": readFileSync(resolve(REPO_ROOT, "scripts/bun-test-floor.sh"), "utf8"),
     },
   })
@@ -507,24 +505,20 @@ describe("#1662 合并后的树上有权威没握住 ⇒ 判官步或证明步�
     expect(failed.output, "没把判官的逐条原因带进日志").toContain("b: blocked")
   })
 
-  test("判官少跑一条(被 skip / 删掉)⇒ 同样中止;变异臂:退回裸 `bun test` ⇒ 同一夹具放行", () => {
-    const fx = judgeFixture(ONE_SHORT)
-    const run = runSteps(fx, WITH_JUDGE)
-    expect(run.failedAt, run.output).toBe(JUDGE)
-    expect(run.output).toContain("实际 1 条 < 登记 2 条")
-
-    const bare = 'cd packages/ext && bun test src/policy/authority-registry.test.ts\n'
-    const fx2 = judgeFixture(ONE_SHORT)
-    const mutated = runSteps(fx2, WITH_JUDGE, { [JUDGE]: bare })
-    expect(mutated.failedAt, `裸 bun test 应当放过少一条的判官 —— 否则这条变异臂证明不了条数核对有用:\n${mutated.output}`).toBeNull()
-  })
-
-  test("gate-files.tsv 里读不出判官的登记条数 ⇒ 测量作废,中止", () => {
-    for (const row of ["", gateRow(">=2"), "2\tpackages/ext\tsrc/policy/other.test.ts\t-\tfixture\n"]) {
-      const fx = judgeFixture(GREEN, row)
+  test("判官一条都没跑(全 skip / 删掉)⇒ 中止;变异臂:退回裸 `bun test` ⇒ 同一夹具放行", () => {
+    for (const cases of [SKIPPED, []]) {
+      const fx = judgeFixture(cases)
       const run = runSteps(fx, WITH_JUDGE)
-      expect(run.failedAt, `登记行「${row.trim()}」:\n${run.output}`).toBe(JUDGE)
-      expect(run.output).toContain("读不出")
+      expect(run.failedAt, run.output).toBe(JUDGE)
+      expect(run.output).toContain("只跑了 0 条断言,低于下界 1")
+
+      const bare = "cd packages/ext && bun test src/policy/authority-registry.test.ts\n"
+      const fx2 = judgeFixture(cases)
+      const mutated = runSteps(fx2, WITH_JUDGE, { [JUDGE]: bare })
+      expect(
+        mutated.failedAt,
+        `裸 bun test 应当放过零条的判官 —— 否则这条变异臂证明不了条数下界有用:\n${mutated.output}`,
+      ).toBeNull()
     }
   })
 
@@ -550,7 +544,7 @@ describe("#1662 合并后的树上有权威没握住 ⇒ 判官步或证明步�
 
 // ── `#1662` I-02:权威失去通过的证明 ⇒ 证明步中止 ─────────────────────────────────────────────
 // 夹具里放合成登记册与合成证明文件,外加生产的 scripts/assert-authority-proofs.sh 与 bun-test-floor.sh 原样副本;
-// 证明文件清单只来自登记册 JSON,条数只来自夹具的 gate-files.tsv —— 改登记册即改判决,证明清单没有第二份。
+// 证明文件清单只来自登记册 JSON —— 改登记册即改判决,证明清单没有第二份。
 
 const PROOF_A = "packages/ext/src/policy/proof-a.test.ts"
 const PROOF_B = "packages/core/test/proof-b.test.ts"
@@ -558,7 +552,7 @@ const PROOF_RETIRED = "packages/ext/src/policy/proof-retired.test.ts"
 const passing = (name: string) => judgeSource([`test("${name}", () => expect(1).toBe(1))`])
 const failing = (name: string) => judgeSource([`test("${name}", () => expect("proof broke").toBe("held"))`])
 
-function proofFixture(opts: { b?: string | null; registerB?: boolean; extraEntries?: object[] } = {}): Fixture {
+function proofFixture(opts: { b?: string | null; extraEntries?: object[] } = {}): Fixture {
   const entries = [
     { id: "auth-a", decision: "a", tests: [{ file: PROOF_A, name: "holds a" }] },
     { id: "auth-b", decision: "b", tests: [{ file: PROOF_B, name: "holds b" }] },
@@ -566,11 +560,8 @@ function proofFixture(opts: { b?: string | null; registerB?: boolean; extraEntri
     { id: "auth-retired", decision: "r", tests: [{ file: PROOF_RETIRED, name: "gone" }], retired: { quote: "不要了", date: "2026-11-09", by: "owner" } },
     ...(opts.extraEntries ?? []),
   ]
-  const rows = [gateRow("2"), `1\tpackages/ext\tsrc/policy/proof-a.test.ts\t-\tfixture\n`]
-  if (opts.registerB !== false) rows.push(`1\tpackages/core\ttest/proof-b.test.ts\t-\tfixture\n`)
   const files: Record<string, string> = {
     [JUDGE_FILE]: judgeSource(GREEN),
-    "scripts/gate-files.tsv": rows.join(""),
     "scripts/bun-test-floor.sh": readFileSync(resolve(REPO_ROOT, "scripts/bun-test-floor.sh"), "utf8"),
     "scripts/assert-authority-proofs.sh": readFileSync(resolve(REPO_ROOT, "scripts/assert-authority-proofs.sh"), "utf8"),
     "docs/architecture/codepuppy-authority-registry.json": `${JSON.stringify({ anchor: { takeoverListRevision: "x" }, entries }, null, 2)}\n`,
@@ -593,7 +584,7 @@ describe("#1662 I-02 权威失去通过的证明 ⇒ 证明步中止,点名权�
     const bad = proofFixture({ b: failing("holds b") })
     const failed = runSteps(bad, WITH_PROOFS)
     expect(failed.failedAt, failed.output).toBe(PROOFS)
-    expect(failed.output).toContain(`::error title=authority proof failed::auth-b —— 证明测试没通过(或没跑满 1 条):${PROOF_B}`)
+    expect(failed.output).toContain(`::error title=authority proof failed::auth-b —— 证明测试没通过(或一条都没跑):${PROOF_B}`)
     expect(failed.output, "绿的那项被误点名").not.toContain("authority proof failed::auth-a")
 
     // 已知的坏:判官只核对在位 —— 去掉证明步,同一个红证明让本 run 绿(⇒ 会被推送)。
@@ -615,17 +606,12 @@ describe("#1662 I-02 权威失去通过的证明 ⇒ 证明步中止,点名权�
     expect(run2.output).toContain("authority proof missing::auth-new")
   })
 
-  test("证明文件没在 gate-files.tsv 登记、或少跑了一条 ⇒ 中止并点名(条数无从核对 / 被 skip 掉)", () => {
-    const unregistered = proofFixture({ registerB: false })
-    const run = runSteps(unregistered, WITH_PROOFS)
-    expect(run.failedAt, run.output).toBe(PROOFS)
-    expect(run.output).toContain("::error title=authority proof unregistered::auth-b")
-
+  test("证明文件一条都没跑(整文件 skip) ⇒ 中止并点名(bun 对跑 0 条也 exit 0)", () => {
     const skipped = proofFixture({ b: judgeSource(['test.skip("holds b", () => expect(1).toBe(1))']) })
-    const run2 = runSteps(skipped, WITH_PROOFS)
-    expect(run2.failedAt, run2.output).toBe(PROOFS)
-    expect(run2.output).toContain("实际 0 条 < 登记 1 条")
-    expect(run2.output).toContain("authority proof failed::auth-b")
+    const run = runSteps(skipped, WITH_PROOFS)
+    expect(run.failedAt, run.output).toBe(PROOFS)
+    expect(run.output).toContain("低于下界 1")
+    expect(run.output).toContain("authority proof failed::auth-b")
   })
 })
 

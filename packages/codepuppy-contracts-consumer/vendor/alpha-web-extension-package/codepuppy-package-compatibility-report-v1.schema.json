@@ -44,7 +44,7 @@
           "const": "packages/ui-mac/src/shared/host-extension-package-contract"
         },
         "artifactSha256": {
-          "const": "254dee98bd8480cb55de26d1bbf85a8eb17cfd2b1dc3736bedeaf67b171f23c9"
+          "const": "d5f4c9b7663484c38ec6257b825a3bc96cc932df6536417cb52d3e9ed3df967b"
         },
         "repo": {
           "const": "jinjunnn/alpha-code"

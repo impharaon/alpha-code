@@ -29,8 +29,6 @@ for arg in "$@"; do
   esac
 done
 export CODEPUPPY_TEST_FULL="$full"
-unset CODEPUPPY_TEST_FILES
-test_files=""
 
 # [9/14] 的输入(I-06):「新建的 worktree 能不能跑出可信 typecheck」只随这几样变 —— bootstrap 与它的判据脚本、依赖清单与锁、
 # 模块解析配置(任何深度的 tsconfig*.json / bunfig.toml / .npmrc、patches/)、husky,以及判据拿来当探针的东西:围栏 addon 的
@@ -87,9 +85,6 @@ CI_STEPS=(
   "test|bun test (ext)|MIRRORED"
   "test|bun test (ui-mac)|MIRRORED"
   "test|bun test (app rolling pin, alpha 判据入门)|MIRRORED"
-    # `#1153`:同一脚本、两个平台档 —— darwin-only 平台条件闸(真 sandbox-exec 语料)只在本地
-  # (darwin)真执行;CI(ubuntu)对那几行按「本平台不适用」(exit 2)消费为不拦。本地严格更强。
-  "test|assert gate files (逐个点名,整包地板抓不到单文件消失)|SUPERSET:darwin-only 平台条件闸只在本地(darwin)真执行,CI(ubuntu)对它们判「本平台不适用」(exit 2 不拦,#1153)"
   "seed-assets|Assert seed/vendored resources present (B7)|MIRRORED"
   "docs-gate|Relative-link validity in changed Markdown|MIRRORED"
 )
@@ -227,7 +222,7 @@ echo "▶ [5/14] contract lock + unit tests (contracts-consumer + ext + ui-mac +
 # (判官 = scripts/known-fails-compare.py;junit 为权威、console 双轴交叉,轴打架即测量作废)。
 # 此前这里对「基线既有红」一票否决 ⇒ 每条 lane 只能手工重导基线,不导的默认动作是
 # `--no-verify`(一次关掉全部十道门,#754 演过)。与 CI 的 `bun test (ui-mac)` 同一条命令、
-# 同一份清单。注意清单只罩这一条全量;[6/14] 登记簿的逐文件精确点名**不**吸收已知红。
+# 同一份清单。注意清单只罩这一条全量。
 # 并行(owner 2026-11-23:门控不许单核;实测 2026-11-23,bun 1.3.14,10 核):`bun test --parallel[=N]` = worker 进程、
 # 隐含 --isolate,汇总行/junit/条数判据与串行同形(bun-test-floor.sh 原样适用)。
 #   · contracts-consumer:--parallel(默认核数),65 条不变,7s → 4s。
@@ -249,14 +244,11 @@ unit_tests() {
   if [ "$full" -eq 1 ]; then
     affected-tests run --full || rc=1
   else
-    test_files="$GATE_REPORT_DIR/selected-files.txt"
-    affected-tests --list > "$test_files" || return 1
     affected-tests run || rc=1
   fi
   return $rc
 }
-# 每次 bun 调用的 junit 都写进 $GATE_REPORT_DIR;gate 没设(本地手跑)就用一个临时目录 —— [6/14] 登记簿从这些报告
-# 读逐文件条数,所以每个测试文件每次门只跑一次(此前登记簿把 ~400 个登记文件逐个重跑一遍,真引擎文件也跑两次)。
+# 每次 bun 调用的 junit 都写进 $GATE_REPORT_DIR;gate 没设(本地手跑)就用一个临时目录。
 temporary_reports=0
 if [ -z "${GATE_REPORT_DIR:-}" ]; then
   GATE_REPORT_DIR="$(mktemp -d)"
@@ -421,22 +413,9 @@ else
   echo "    ✗ tests failed"; fail=1
 fi
 
-# `#777`:下面三步此前**本地完全没有**,而 CI 有。缺 [6/14] 尤其贵 —— 登记闸门里
-# llm / core / opencode 那几个只在这一步执行,别的步骤一条都不覆盖它们。(ADR-0014 起它们在 [5/14] 跑一次。)
-# 串行 [6] 依赖 [5] 写完全部 JUnit;不能与测试报告的写入重叠。
-echo "▶ [6/14] assert gate files (逐个点名;整包地板抓不到单个闸门文件消失)"
-# `#1153`:三档结局(与 [2/14]/[9/14]/[10/14] 同形):0 全部适用行已验证 / 1 真失守拦住 /
-# 2 门绿但有条件行的保证本次未验证:平台不适用或签名发布宿主未显式启用时,
-# 自报 0 条,登记簿验证与条件相符。darwin 未开签名开关也会到第 2 档。
-# 判定读 [5/14] 的 junit 报告(--from-reports);PR 还逐个运行未选中但本分支登记行改动的文件,避免条数漂移等到夜间。
-CODEPUPPY_TEST_FILES="$test_files" bash scripts/assert-gate-files.sh --from-reports "$GATE_REPORT_DIR"
-gate_files_rc=$?
-case "$gate_files_rc" in
-0) echo "    ✓ gate files" ;;
-2) unverified=1 ;; # 脚本打印「本次未验证」清单;不拦 push,但总结行不许再说「全绿」
-*) echo "    ✗ gate files failed"; fail=1 ;;
-esac
-unset gate_files_rc
+# [6/14] 已退役(INT-test-suite-health I-13):原「assert gate files」逐条点名手写登记簿的精确条数,
+# 每加删一个测试都要手改、夜间因此反复断。测试发现唯一声明在 `.gate-tests`([5/14] 与 `--full` 都按它跑),
+# 步号保留空位以免全仓 `[N/14]` 引用整体漂移。
 
 # 串行 [7]/[8]/[12]/[14]:短静态检查与库存输出顺序打印;后台探针仍在运行,不占测试 worker。
 echo "▶ [7/14] seed assets present (B7)"

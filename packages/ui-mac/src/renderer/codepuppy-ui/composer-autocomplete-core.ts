@@ -148,9 +148,25 @@ export type AssembleRow =
   | { kind: "mode"; id: string; label: string; desc: string; on: boolean }
   | { kind: "agent"; name: string; desc: string; tag: "内置" | "个人" }
   | { kind: "file"; path: string }
+  /** I-02:MCP 服务公开的资源;`template` = uri 里还有要填的 `{…}` 占位。 */
+  | { kind: "resource"; server: string; name: string; uri: string; template: boolean }
 export type AssembleGroup = { label: string; rows: AssembleRow[]; hint?: string }
 
-/** 装配弹窗分节:添加(动作)/ AGENT(引用)/ 文件(引用)/ 扩展(动作)。
+/** I-02:「MCP 资源」节最多列这么多条(有查询时先过滤再截)。 */
+export const MCP_RESOURCE_ROWS = 20
+
+/** RFC 6570 资源模板:uri 里带 `{…}` 表达式(具体 URI 不含花括号)。 */
+export function isUriTemplate(uri: string): boolean {
+  return /\{[^{}]+\}/.test(uri)
+}
+
+/** I-02:选中一条 MCP 资源插进输入框的引用 —— `@服务:URI`,与适配器给资源列表用的键同形;模型按服务与 URI 用
+ *  read_mcp_resource 读它(2.x 的附件只收本地文件,资源不作为附件发送)。 */
+export function mcpResourceMention(resource: { server: string; uri: string }): string {
+  return `@${resource.server}:${resource.uri}`
+}
+
+/** 装配弹窗分节:添加(动作)/ AGENT(引用)/ 文件(引用)/ MCP 资源(引用)/ 扩展(动作)。
  *  - `scope`(界面优化 BR-04):`plus` = 「+」按钮的菜单,只有 添加附件 / 计划模式 / 助手(文件、扩展、终端搬去输入框
  *    下的托盘或右栏);`files` = 托盘「文件」,只有文件一节;`at` = 键入 `@` 的列表,保持原样(含文件搜索)。
  *  - 计划模式行随 planOn 变文案;权限档压 agent 时(readonly / ask,`#1413`)禁用并给出如实原因(不静默失效,C28);
@@ -172,6 +188,8 @@ export function buildAssembleRows(input: {
   changedFiles?: string[]
   /** 终端面板在本表面是否可用(session=true / home=false)。 */
   terminal?: boolean
+  /** I-02:已连接 MCP 服务的资源与资源模板(`@` 列表的「MCP 资源」节;最多列 MCP_RESOURCE_ROWS 条)。 */
+  resources?: ReadonlyArray<{ server: string; name: string; uri: string }>
   scope: "plus" | "files" | "at"
 }): { groups: AssembleGroup[]; flat: AssembleRow[] } {
   const q = input.query.toLowerCase()
@@ -216,6 +234,11 @@ export function buildAssembleRows(input: {
       hint: pinned.length ? "git 变更文件 · 输入 @关键词 搜索全部项目文件" : "输入 @关键词 搜索项目文件…",
     })
   }
+  const resources = (input.resources ?? [])
+    .filter((r) => hit(r.name, r.uri, r.server))
+    .slice(0, MCP_RESOURCE_ROWS)
+    .map((r): AssembleRow => ({ kind: "resource", server: r.server, name: r.name, uri: r.uri, template: isUriTemplate(r.uri) }))
+  if (input.scope === "at" && resources.length) groups.push({ label: "MCP 资源", rows: resources })
   const ext: AssembleRow = { kind: "action", id: "ext-market", label: "扩展市场…", desc: "浏览连接器 / 技能 / 插件" }
   if (input.scope === "at" && hit(ext.kind === "action" ? ext.label : "", "连接器 技能 插件 扩展")) groups.push({ label: "扩展", rows: [ext] })
 

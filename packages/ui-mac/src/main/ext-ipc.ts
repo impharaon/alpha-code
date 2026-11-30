@@ -18,7 +18,8 @@ import { listAdvisoryBlockedFacts, makeAdvisoryGate } from "./ext-advisory-gate"
 import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from "electron"
 import { devSwitch } from "./env-injection-guard"
 import * as fs from "node:fs"
-import { homedir } from "node:os"
+import { homedir, tmpdir } from "node:os"
+import { sanitizeTransportError } from "./codepuppy-artifact-download"
 import * as path from "node:path"
 import { extensionsGranted, hasExtensionsDecision, listProjectExecutables } from "./codepuppy-ext-trust"
 import { readProjectPrefs, writeProjectPrefs } from "./codepuppy-workdir"
@@ -56,6 +57,7 @@ import {
   importExternalSkills,
   importProjectClaudeMd,
   withExternalImportDecision,
+  type EcosystemPackageInstaller,
 } from "./ecosystem-import"
 // REQ-099(ADR-028):main-only 安装计划 + v2 账本。随包 catalog 快照 = 验签远端/缓存不可用时的
 // 兜底真源(ADR-023 两级真源;与 renderer 的 B20 兜底同一字节)。
@@ -95,6 +97,8 @@ import { getLogger } from "./logging"
 import { resolveVerifiedPackageV1, runCatalogInstallWithPackagePreflight } from "./package-installability"
 import { readPackageAuthorizationV1, savePackageSecretsV1, type PackageAdmissionDeps, createPackageAdmissionCoordinator } from "./package-admission"
 import { createPackageMcpOauthEngineV1 } from "./package-mcp-oauth"
+import { createPackageUpdateChecker } from "./package-updates"
+import { missingPackagePrograms } from "./package-preflight"
 import { createPluginSources, installedPackageIdentity, suggestPluginVersion, type PreparePluginSourceResultV1 } from "./plugin-sources"
 import { locateCommandSource } from "./plugin-command-source"
 import { locatedFiles } from "./plugin-command-fence"
@@ -1111,6 +1115,17 @@ export function registerExtIpcHandlers(
       },
     }
   }
+  const catalogPackageFacts = async (id: string, version?: string) => {
+    const loaded = await packageAdmissionDeps.loadVerifiedCatalog()
+    if (loaded.source === "none") return
+    const decoded = validateCatalogPackageShape(loaded.catalog)
+    if (!decoded.ok) return
+    const selected = decoded.packages.find((item) => item.prelude.packageId === id && (version === undefined || item.prelude.version === version))
+    if (!selected) return
+    let accepted: PackageAcceptedFactsV1 | undefined
+    await evaluatePackageForHost(selected.envelope, { ...packageAdmissionDeps.installability, accepted: (facts) => { accepted = facts } })
+    return accepted
+  }
   const pluginSources = createPluginSources({
     locateCommand: locateCommandSource,
     locatedFiles,
@@ -1126,18 +1141,56 @@ export function registerExtIpcHandlers(
       const catalog = await resolveEffectiveCatalog()
       return [...catalog.entries.map((entry) => ({ id: entry.id, source: "catalog" as const, name: entry.name, displayName: entry.displayName, description: entry.description, kind: entry.type === "mcp" ? "mcp" as const : "plugin" as const, upstream: { version: entry.version } })), ...(catalog.packages ?? []).map((entry) => ({ id: entry.catalogId, source: "catalog" as const, name: entry.presentation.displayName, displayName: entry.presentation.displayName, description: entry.presentation.description, kind: "plugin" as const, upstream: { version: entry.presentation.version } }))]
     },
-    catalogPackage: async (id, version) => {
-      const loaded = await packageAdmissionDeps.loadVerifiedCatalog()
-      if (loaded.source === "none") return
-      const decoded = validateCatalogPackageShape(loaded.catalog)
-      if (!decoded.ok) return
-      const selected = decoded.packages.find((item) => item.prelude.packageId === id && (version === undefined || item.prelude.version === version))
-      if (!selected) return
-      let accepted: PackageAcceptedFactsV1 | undefined
-      await evaluatePackageForHost(selected.envelope, { ...packageAdmissionDeps.installability, accepted: (facts) => { accepted = facts } })
-      return accepted
+    catalogPackage: (id, version) => catalogPackageFacts(id, version),
+  })
+  const packageUpdates = createPackageUpdateChecker({
+    installed: () => {
+      const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
+      return state.ok ? state.packageGraphs.map(graph => ({
+        graph: !graph.source && state.records.find(record => record.kind === graph.root.kind && record.name === graph.root.name)?.origin === "catalog" ? { ...graph, source: { kind: "catalog" as const } } : graph,
+        version: packageVersionFromRecordsV1(graph, state.records),
+      })) : []
+    },
+    sources: pluginSources,
+    catalogVersion: async id => {
+      const facts = await catalogPackageFacts(id)
+      if (facts) return facts.envelope.prelude.version
+      const catalog = await resolveEffectiveCatalog()
+      const entry = catalog.entries.find(entry => entry.id === id)
+      return entry ? entry.version || catalog.version : undefined
     },
   })
+  ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.preflightPackageSource, async (_event: IpcMainInvokeEvent, candidateId: unknown): Promise<string[]> => {
+    if (typeof candidateId !== "string" || pluginSources.isCommandCandidate(candidateId)) return []
+    try {
+      const converted = await pluginSources.convertCandidate(candidateId)
+      return converted.ok ? await missingPackagePrograms(converted.package.entries, hostProgramEnvironment()) : []
+    } catch { return [] }
+  })
+  ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.checkPackageUpdates, async (_event: IpcMainInvokeEvent, packageId: unknown) => {
+    await ledgerReady
+    return packageUpdates.check(typeof packageId === "string" ? packageId : undefined)
+  })
+  /** The commit a fresh `git clone` checked out, read from its own metadata (a loose ref, or packed-refs after a clone). */
+  const readClonedCommit = (directory: string): string | undefined => {
+    try {
+      const head = fs.readFileSync(path.join(directory, ".git", "HEAD"), "utf8").trim()
+      if (/^[0-9a-f]{40}$/.test(head)) return head
+      const ref = head.replace(/^ref: /, "")
+      const loose = path.join(directory, ".git", ref)
+      if (fs.existsSync(loose)) return fs.readFileSync(loose, "utf8").trim()
+      return fs.readFileSync(path.join(directory, ".git", "packed-refs"), "utf8").split("\n").find(line => line.endsWith(" " + ref))?.slice(0, 40)
+    } catch { return undefined }
+  }
+  /** The reason a source could not be read, as the source reported it (one short line), or the fallback when it gave none. */
+  const sourceFailureDetail = (error: unknown, fallback: string, paths: readonly string[] = []) => {
+    const detail = error instanceof Error ? error.message
+      .replace(/Cloning into '[^']*'\.{0,3}\s*/gi, "")
+      .replace(/:\/\/[^\s/@]+@/g, "://[redacted]@")
+      .replace(/[^\s"'<>]*codepuppy-import-git-[^\s"'<>]*/g, "[redacted]") : ""
+    const line = sanitizeTransportError(detail, [...paths, tmpdir()]).split("\n")[0]!.replace(/\s+/g, " ").trim().slice(0, 200)
+    return line || fallback
+  }
   // Preparation never holds the recovery mutex, writes package state or exposes the picked path.
   const preparePluginSource = async (input: unknown): Promise<PreparePluginSourceResultV1> => {
     if (!input || typeof input !== "object" || Array.isArray(input))
@@ -1148,8 +1201,8 @@ export function registerExtIpcHandlers(
       if (!picked.ok) return { ok: false, canceled: true, detail: picked.reason }
       try {
         return { ok: true, prepared: await pluginSources.prepareCapture(await pluginSources.captureFolder(picked.srcDir)) }
-      } catch {
-        return { ok: false, detail: "The selected folder could not be read as a plugin package" }
+      } catch (error) {
+        return { ok: false, detail: sourceFailureDetail(error, "The selected folder could not be read as a plugin package", [picked.srcDir]) }
       }
     }
     if (raw.kind !== "git" || typeof raw.url !== "string" || !Object.keys(raw).every(key => key === "kind" || key === "url"))
@@ -1159,9 +1212,13 @@ export function registerExtIpcHandlers(
       if (url.hostname !== "github.com") {
         if (!validGitUrl(raw.url)) return { ok: false, detail: "This address is not a supported Git repository" }
         const cloned = await cloneSkillGitToTmp(raw.url)
-        if (!cloned.ok) return { ok: false, detail: "The Git source could not be read as a plugin package or marketplace" }
+        if (!cloned.ok) return { ok: false, detail: sourceFailureDetail(new Error(cloned.reason), "The Git source could not be read as a plugin package or marketplace") }
         try {
-          return { ok: true, prepared: await pluginSources.prepareCapture(await pluginSources.captureFolder(cloned.srcDir)) }
+          const folder = await pluginSources.captureFolder(cloned.srcDir)
+          // The clone directory is temporary: the package's provenance is the address and the commit it resolved to.
+          const commit = readClonedCommit(cloned.srcDir)
+          if (!commit) return { ok: false, detail: "The Git source could not be read as a plugin package or marketplace" }
+          return { ok: true, prepared: await pluginSources.prepareCapture({ ...folder, source: { kind: "git", locator: raw.url as string, repository: raw.url as string, commit, pluginPath: "" } }) }
         } finally { cloned.cleanup() }
       }
       const parts = url.pathname.replace(/\/$/, "").split("/").filter(Boolean)
@@ -1170,8 +1227,8 @@ export function registerExtIpcHandlers(
       const repository = "https://github.com/" + parts.slice(0, 2).join("/").replace(/\.git$/, "")
       const capture = await pluginSources.captureGit(repository, parts[3] ?? "HEAD", parts.slice(4).join("/"))
       return { ok: true, prepared: await pluginSources.prepareCapture(capture) }
-    } catch {
-      return { ok: false, detail: "The Git source could not be read as a plugin package or marketplace" }
+    } catch (error) {
+      return { ok: false, detail: sourceFailureDetail(error, "The Git source could not be read as a plugin package or marketplace") }
     }
   }
   ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.preparePluginSource, (_event: IpcMainInvokeEvent, input: unknown) => preparePluginSource(input))
@@ -1647,5 +1704,17 @@ export function registerExtIpcHandlers(
     const bundled = bundledCatalogJson as unknown as BundledCatalogSnapshotV1
     return [...(cached ? [{ entries: (cached.catalog as Catalog).entries ?? [], version: cached.version }] : []), { entries: bundled.entries, version: bundled.version }]
   }
-  return { ledgerReady, ecosystemGlobalSkillInstaller, codepuppySidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, connectorCatalogs }
+  // I-05/I-06:首启迁移门把 Claude Code 已装插件与 MCP 配置经同一条来源安装管线装上(全局、所有项目,同一账本闸)。
+  const ecosystemPackageInstaller: EcosystemPackageInstaller = async (source) => {
+    try {
+      const prepared = await pluginSources.prepareCapture("dir" in source ? await pluginSources.captureFolder(source.dir) : source.capture)
+      if (prepared.kind !== "package") return { ok: false, reason: "The folder is a marketplace, not a single plugin" }
+      const result = await installFromSource({ requestId: "hub_" + randomUUID(), source: { kind: "candidate", candidateId: prepared.candidateId }, effect: { kind: "all-projects" }, via: "hub" })
+      if (!isInstallOutcomeV1(result)) return { ok: false, reason: "Installation was refused" }
+      return result.ok ? { ok: true, name: result.displayName } : { ok: false, reason: result.detail }
+    } catch (error) {
+      return { ok: false, reason: error instanceof Error ? error.message : String(error) }
+    }
+  }
+  return { ledgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, connectorCatalogs }
 }

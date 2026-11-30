@@ -39,6 +39,18 @@ export function managedPackageEntryAllowedHere(kind: "command" | "agent" | "bund
   return !!allowSet && (allowSet.keys.includes(kind + "--" + name) || scopedPackageAllowedHere(kind, name, allowSet, projectRoot))
 }
 
+/**
+ * An enabled plugin package's `bin/` goes on the shell PATH (Claude Code plugin layout), under the same enablement as its
+ * hooks; `isDirectory` keeps the filesystem probe with the caller.
+ */
+export function enabledPluginBinDirectories(packages: readonly { key: string; pluginRoot: string }[], allowSet: PackageAllowSetV3 | undefined, projectRoot: string | undefined, isDirectory: (path: string) => boolean): string[] {
+  return packages.flatMap((installed) => {
+    if (!installed.key.startsWith("bundle--") || !managedPackageEntryAllowedHere("bundle", installed.key.slice("bundle--".length), allowSet, projectRoot)) return []
+    const bin = join(installed.pluginRoot, "bin")
+    return isDirectory(bin) ? [bin] : []
+  })
+}
+
 /** Only for skills inside ext-store; factory, native and project skills bypass this predicate. */
 export function managedSkillAllowedHere(
   skill: { key: string; name: string },

@@ -37,7 +37,7 @@
 
 import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
-import { basename, join, relative, resolve } from "node:path"
+import { basename, join, matchesGlob, relative, resolve } from "node:path"
 import ts from "typescript"
 
 /** 时钟读数的 callee 文本(属性链归一化后逐字比对)。 */
@@ -367,13 +367,11 @@ export function parseLedger(text: string): LedgerRow[] {
 // 判为「不是 Code Puppy 自有」,于是它拿不到 keep / load-sensitive 之外的任何处置也不会被误放行。
 export const CODEPUPPY_OWNED_PACKAGES = ["ext", "ui-mac", "codepuppy-contracts-consumer"] as const
 export const CODEPUPPY_OWNED_MARKER = "north-star:codepuppy-owned"
-/** 每个 PR 都会跑到的套件根(codepuppy-check 第 [5/14] 步的四条命令 + [6/14] 登记簿点名)。 */
-export const PER_PR_GATE_PREFIXES = [
-  "packages/codepuppy-contracts-consumer/",
-  "packages/ext/",
-  "packages/ui-mac/src/",
-  "packages/ui-mac/test-component/",
-] as const
+/**
+ * 每个 PR 都会跑到、但不由 `.gate-tests` 的 runner 根直接收集的路径:宿主测试(`*.test.ts`)经 `reads`
+ * 声明去跑的 `test-component/*.cases.ts`。其余每 PR 套件的根唯一声明在 `.gate-tests`(见 gateTestRoots)。
+ */
+export const PER_PR_GATE_PREFIXES = ["packages/ui-mac/test-component/"] as const
 
 export function isCodePuppyOwned(file: string, content: string): boolean {
   if (CODEPUPPY_OWNED_PACKAGES.some((pkg) => file.startsWith(`packages/${pkg}/`))) return true
@@ -382,23 +380,18 @@ export function isCodePuppyOwned(file: string, content: string): boolean {
   return content.includes(CODEPUPPY_OWNED_MARKER)
 }
 
-export function inPerPrGate(file: string, gateRegistered: ReadonlySet<string>): boolean {
-  return PER_PR_GATE_PREFIXES.some((p) => file.startsWith(p)) || gateRegistered.has(file)
+export function inPerPrGate(file: string, gateRoots: readonly string[]): boolean {
+  return PER_PR_GATE_PREFIXES.some((p) => file.startsWith(p)) || gateRoots.some((root) => file.startsWith(`${root}/`) || matchesGlob(file, root))
 }
 
-/** 读 scripts/gate-files.tsv 的 `<workdir>/<path>` 集合(登记簿点名的闸门文件也属于每 PR 套件)。 */
-export function gateRegisteredFiles(gateFilesTsv: string): Set<string> {
-  const out = new Set<string>()
-  for (const raw of gateFilesTsv.split("\n")) {
-    if (!raw.trim() || raw.trimStart().startsWith("#")) continue
-    const [, workdir, path] = raw.split("\t")
-    if (workdir && path) out.add(`${workdir}/${path}`)
-  }
-  return out
+/** 读根 `.gate-tests` 的 runner 根(目录或测试文件 glob):每 PR 套件的唯一声明,本模块不另抄一份。 */
+export function gateTestRoots(gateTestsJson: string): string[] {
+  const parsed = JSON.parse(gateTestsJson) as { runners: { root: string }[] }
+  return parsed.runners.map((r) => r.root)
 }
 
 export type LedgerContext = {
-  gateRegistered: ReadonlySet<string>
+  gateRoots: readonly string[]
   /** 读一份仓内文件(判 marker 用);读不到返回 undefined。 */
   read: (file: string) => string | undefined
 }
@@ -417,8 +410,8 @@ export function dispositionError(row: LedgerRow, ctx: LedgerContext): string | u
   if (row.disposition === "keep" && reason.length < 40) return "keep 的理由必须 ≥ 40 字符:写清余量倍数与它守住的失败签名"
   if (row.disposition === "not-elapsed" && reason.length < 20) return "not-elapsed 的理由必须 ≥ 20 字符:写清被约束的是什么"
   if (reason.length === 0) return "理由不许空"
-  if (row.disposition === "load-sensitive" && inPerPrGate(row.file, ctx.gateRegistered))
-    return "load-sensitive 只许给每 PR 套件之外的文件(PER_PR_GATE_PREFIXES 之外且不在 gate-files.tsv 里);在套件里的要么改写要么搬出去"
+  if (row.disposition === "load-sensitive" && inPerPrGate(row.file, ctx.gateRoots))
+    return "load-sensitive 只许给每 PR 套件之外的文件(不在 PER_PR_GATE_PREFIXES 与 .gate-tests 的 runner 根里);在套件里的要么改写要么搬出去"
   if (row.disposition === "upstream") {
     const content = ctx.read(row.file) ?? ""
     if (isCodePuppyOwned(row.file, content)) return "upstream 只许给不是 Code Puppy 自有的文件(不在 ext/ui-mac/codepuppy-contracts-consumer,basename 不以 codepuppy- 开头,正文无 north-star:codepuppy-owned)"

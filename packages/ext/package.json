@@ -16,7 +16,7 @@
   ],
   "scripts": {
     "build": "bun ./scripts/build.ts",
-    "typecheck": "tsgo --noEmit"
+    "typecheck": "tsgo --noEmit && bun check --no-script -p tsconfig.cases.json"
   },
   "dependencies": {
     "@ai-sdk/provider": "3.0.16",

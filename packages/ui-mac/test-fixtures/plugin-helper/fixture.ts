@@ -45,7 +45,7 @@ export async function captureWholeFixture(name: string, select?: (path: string) 
 }
 
 /** Captures our boundary from the recorded upstream files, with explicit controlled byte/path variants. */
-export async function captureFixture(plugin: string, changes: Record<string, string | null> = {}, ecosystem: "claude" | "codex" | "opencode" = "claude"): Promise<Capture> {
+export async function captureFixture(plugin: string, changes: Record<string, string | null> = {}, ecosystem: "claude" | "codex" | "opencode" = "claude"): Promise<Extract<Capture, { materialization: "copy" }>> {
   const recorded = ecosystem === "opencode" ? opencode.trees.find((tree) => tree.root === plugin)! : ecosystem === "codex" ? codex : provenance
   const root = ecosystem === "opencode" ? join(fixtureRoot, "opencode", plugin) : ecosystem === "codex" ? join(fixtureRoot, "codex") : fixtureRoot
   const files = new Map<string, Uint8Array>()

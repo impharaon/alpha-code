@@ -19,6 +19,7 @@
 // 本文件由同名 `.test.ts` 宿主起独立 `bun test` 子进程跑。HOME / XDG 全在临时沙箱里,绝不碰 owner 的数据目录。
 import { engineProjectTrust } from "./engine-project-trust"
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test"
+import type { EngineFetch } from "./in-process-engine"
 import { createHash } from "node:crypto"
 import { EventEmitter } from "node:events"
 import fs from "node:fs"
@@ -234,7 +235,7 @@ async function observe(inputs: ReturnType<typeof sidecarStep>, fence: unknown) {
   ;(process as unknown as { parentPort?: unknown }).parentPort ??= { postMessage: () => {}, on: () => {} }
   fs.mkdirSync(inputs.initialDirectory, { recursive: true })
   const { startEngine } = await import("../../engine/engine-embed")
-  let fetch: ((request: Request) => Promise<Response>) | undefined
+  let fetch: EngineFetch | undefined
   const engine = await startEngine({ ...options, config: { ...options.config, content: JSON.stringify(runnable) } }, {
     onDispatch: (dispatch) => (fetch = withEngineAuthorization(dispatch, "cp-parity")),
     packageManagerEnvironment: {}, projectTrust: engineProjectTrust,

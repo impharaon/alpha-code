@@ -46,7 +46,7 @@ export function officialConnectorScenario(
       for (const run of runs) {
         const pattern = run.names.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")
         const result = spawn(run.remainder ? `^(?!(?:${pattern})$)` : `^(?:${pattern})$`)
-        const output = `${result.stdout.toString()}${result.stderr.toString()}`
+        const output = `${result.stdout?.toString() ?? ""}${result.stderr?.toString() ?? ""}`
         if (result.exitCode !== 0) throw new Error(output)
         // Bun 1.4.4 reports an empty name-pattern match as "matched 0 tests", without a pass summary.
         const pass =

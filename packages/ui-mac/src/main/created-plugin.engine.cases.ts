@@ -9,10 +9,10 @@ import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
 import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
 import { createPluginSources } from "./plugin-sources"
 import { createSourceInstaller } from "./install-from-source"
-import { makeRecoveryGate } from "./ext-recovery-gate"
 import { factorySkillSources } from "./factory-skills"
 import { writeExplicitConfig, watchExplicitSources } from "./engine-explicit-config"
 import { buildEngineServerOptions } from "./engine-server-options"
+import type { JsonValue } from "@opencode/client"
 import { engineClient } from "./engine-client"
 import { readPackageLedgerStateV1 } from "./ext-receipt-v2"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
@@ -76,9 +76,11 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
     const client = engineClient({ url: engine.url, username: "opencode", password: "created-plugin-test" })
     const session = await client.session.create({ permissions: [{ action: "*", resource: "*", effect: "allow" }] })
     await until(() => client.plugin.list(), (result) => ["codepuppy.ext", "opencode.config.policy", "test.created-plugin"].every((id) => result.data.some((plugin) => plugin.id === id && plugin.state.status === "active")))
-    const rpc = async (method: string, value?: unknown) => (await client.rpc.call({ rpcID: "created-plugin", method, input: value })).output
-    const builtins = await until(() => rpc("skills"), (skills) => skills.some((skill) => skill.name === "plugin-helper"))
-    const helper = builtins.find((skill) => skill.name === "plugin-helper")
+    const rpc = async (method: string, value?: JsonValue) => (await client.rpc.call({ rpcID: "created-plugin", method, input: value })).output
+    // The fixture plugin's `skills` result; the engine's RPC output is untyped.
+    const listSkills = async (): Promise<Array<{ id: string; name: string; path: string }>> => rpc("skills")
+    const builtins = await until(() => listSkills(), (skills) => skills.some((skill) => skill.name === "plugin-helper"))
+    const helper = builtins.find((skill) => skill.name === "plugin-helper")!
     expect(helper.path).toBe(join(factory, "SKILL.md"))
     expect((await rpc("use", { id: helper.id, sessionID: session.id })).output.name).toBe("plugin-helper")
     expect(existsSync(join(root, "installs.json"))).toBe(false)
@@ -86,7 +88,7 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
     const search = await sources.searchSources("frontend-design")
     expect(search.sources.every((source) => source.status === "ok")).toBe(true)
     const reloaded: string[] = []
-    const install = createSourceInstaller({ globalRoot: () => root, casBaseRoot: () => join(sandbox.root, "created", "state"), environment: () => "dev", userDataPath: sandbox.root, sources, advisoryGate: () => ({ allowed: true }), resolvePackage: async () => { throw Error("created content is not a signed catalog package") }, catalogInstall: async () => { throw Error("the controlled catalog is empty") }, gate: makeRecoveryGate(() => ({})), activateMcp: async () => [], reloadSkills: (id) => { reloaded.push(id) }, removeDeparting: () => {} })
+    const install = createSourceInstaller({ globalRoot: () => root, casBaseRoot: () => join(sandbox.root, "created", "state"), environment: () => "dev", userDataPath: sandbox.root, sources, advisoryGate: () => ({ allowed: true }), resolvePackage: async () => { throw Error("created content is not a signed catalog package") }, catalogInstall: async () => { throw Error("the controlled catalog is empty") }, activateMcp: async () => [], reloadSkills: (id) => { reloaded.push(id) }, removeDeparting: () => {} })
     expect(await install({ requestId: "create_real_task", via: "chat", effect: { kind: "all-projects" }, source: { kind: "created", draft: {
       searchId: search.searchId, name: "own-report", description: "Group my input rows by fruit and count",
       files: [
@@ -96,8 +98,8 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
     } } })).toMatchObject({ ok: true, packageId: "mine:own-report", source: { kind: "created" } })
     // AC-14 (docs/specs/local-plugin-install/plan.md r3): the content transaction returns first; activation and the skill reload run one event turn later.
     expect(await until(async () => [...reloaded], (ids) => ids.length > 0)).toEqual(["mine:own-report"])
-    const skills = await until(() => rpc("skills"), (items) => items.some((skill) => skill.name === REPORT))
-    const report = skills.find((skill) => skill.name === REPORT)
+    const skills = await until(() => listSkills(), (items) => items.some((skill) => skill.name === REPORT))
+    const report = skills.find((skill) => skill.name === REPORT)!
     const result = await rpc("run", { id: report.id, sessionID: session.id, file: input })
     expect(result.output.exit).toBe(0)
     expect(JSON.stringify(result)).toContain("柚子=7|苹果=3")
@@ -106,7 +108,7 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
     expect(state.ok && state.records[0]).toMatchObject({ origin: "created", desiredState: "enabled", scope: { kind: "global" } })
     const unexpected = (): never => { throw Error("unexpected non-skill removal") }
     expect(uninstallPackageV1("mine:own-report", { globalRoot: () => root, installers: { removeFsInstall: unexpected, removeMcpConfig: unexpected, removeCommandConfig: unexpected, removeMcpSecretsStrict: unexpected, releaseCodePuppyConnectionBindings: unexpected, removePluginPath: unexpected, removeInstallGrants } })).toMatchObject({ ok: true, removed: [{ kind: "skill", name: REPORT }] })
-    await until(() => rpc("skills"), (items) => !items.some((skill) => skill.name === REPORT))
+    await until(() => listSkills(), (items) => !items.some((skill) => skill.name === REPORT))
     expect(existsSync(join(root, "ext-store", "skill--" + REPORT))).toBe(false)
     expect(readPackageLedgerStateV1(root)).toMatchObject({ ok: true, packageGraphs: [], records: [] })
     expect(snapshot(slot.projectDirectory)).toEqual(before)

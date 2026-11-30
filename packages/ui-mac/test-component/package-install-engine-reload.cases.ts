@@ -24,6 +24,8 @@ import bundledCatalog from "../src/renderer/extensions/codepuppy-catalog.json"
 import { LEAF_MCP_ID, MIXED_BUNDLE_PACKAGE_ID, mixedBundleFixture } from "./package-mixed-bundle.fixture"
 import { pinShippedPlatform } from "./pin-shipped-platform"
 import { hubPackageFixture } from "./hub-package.fixture"
+// codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
+const unexpectedSidecarCall = (): never => { throw Error("unexpected main-side write-scope or package-manager request") }
 
 // 本文件要验的是**发布平台上**的安装行为,而它会走到生产平台闸
 // (套件/条目 `compatibility.platforms` = darwin/win32,ADR-026):linux runner 上套件安装被
@@ -235,7 +237,7 @@ globalThis.fetch = (async (input: string | URL | Request) => {
   const url = String(input)
   const bytes = bytesByUrl.get(url)
   if (!bytes) throw new Error(`unexpected network fetch: ${url}`)
-  return new Response(bytes, { status: 200 })
+  return new Response(bytes.slice(), { status: 200 })
 }) as typeof fetch
 const solid = await import("solid-js/dist/solid.js")
 mock.module("solid-js", () => solid)
@@ -317,6 +319,7 @@ const { deriveMcpEgressDestinations, setConfiguredEgressDestinations, isEgressAu
 const { generationMcpServerNames, readMcpServerRecordsForGeneration } = await import("../src/main/mcp-server-records")
 const { readPackageAllowSet } = await import("../../ext/src/gen-skill-paths")
 const { createReloadScheduler } = await import("../../ext/src/reload-scheduler")
+const { parseReloadRequest } = await import("../src/main/codepuppy-sidecar-messages")
 const { codepuppyGlobalRoot } = await import("../src/main/codepuppy-installs")
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
@@ -563,7 +566,7 @@ test("I-11 v9-9 replacing the credential of a remote connector this generation s
   await waitFor(() => expect(q('input[type="password"]')).toBeNull())
   await waitFor(() => expect(reloadRequests.length).toBe(reloadsBefore + 1))
   const request = reloadRequests.at(-1)!
-  codepuppySidecar.receive({ type: "codepuppy.reload.report", generation: request.generation!, scope: "global", outcome: "reloaded", directories: [] }, () => {})
+  codepuppySidecar.receive({ type: "codepuppy.reload.report", generation: request.generation!, scope: "global", outcome: "reloaded", directories: [] }, () => {}, unexpectedSidecarCall, unexpectedSidecarCall)
   await waitFor(() => expect(connectorRefreshes).toBe(refreshesBefore + 1))
   click(q('.codepuppy-ext-crumb-link'))
 })
@@ -598,6 +601,8 @@ test("④ `#1529` AC3:ext 报告重载失败 ⇒ 已安装列表如实「待重�
     codepuppySidecar.receive(
       { type: "codepuppy.reload.report", generation: request.generation, scope: "global", outcome: "failed", directories: [], error: "dispose refused (fixture)" },
       () => {},
+      unexpectedSidecarCall,
+      unexpectedSidecarCall,
     )
   // `#1594`:已装行分在三页各自的「已安装」组(技能、命令进技能页,助手进助手页,其余进连接器页)。
   // 夹具自检:列表上真的有没核验通过的已装行(引擎替身答不出技能 / agent / 命令清单),否则下面那几条恒成立。
@@ -638,7 +643,7 @@ test("⑤ 出站计数相等:到达 IPC 的每一次安装都经过了收口方�
   // 不把一个在途的换代留给后面的用例。
   const before = connectorRefreshes
   busy = false
-  codepuppySidecar.attach((request) => scheduler.request(request))
+  codepuppySidecar.attach(forwardReloadRequests)
   await waitFor(() => expect(connectorRefreshes).toBe(before + 1))
   await scheduler.settled()
   busy = true
@@ -659,8 +664,13 @@ const scheduler = createReloadScheduler({
     return new Response("not found", { status: 404 })
   },
   log: () => {}, error: () => {},
-  report: (report) => codepuppySidecar.receive({ type: "codepuppy.reload.report", ...report }, () => {}),
+  report: (report) => codepuppySidecar.receive({ type: "codepuppy.reload.report", ...report }, () => {}, unexpectedSidecarCall, unexpectedSidecarCall),
 })
+// As the ext's hub bridge does: only reload requests reach the scheduler.
+const forwardReloadRequests = (message: unknown) => {
+  const request = parseReloadRequest(message)
+  if (request) scheduler.request(request)
+}
 const pdfRow = () => q('[data-installed-row="mcp:codepuppy-pdf"]')!
 // Same staged attachment metadata as attachment-reader-hooks.test.ts / attachment-cards.cases.ts.
 const meta = { v: 1 as const, name: "a.pdf", mime: "application/pdf", size: 2048, path: "attachments/00000000-0000-4000-8000-000000000000/a.pdf", reader: "pdf" as const }
@@ -669,7 +679,7 @@ const meta = { v: 1 as const, name: "a.pdf", mime: "application/pdf", size: 2048
 // I-11 方案 A(design v9 §5「MCP 组件开关」):第一方 Office 的开关 = 持久写 + main 收敛;不重载、不换代、渲染进程不碰运行时。
 // 引擎侧的效果(重建与新 Location 仍随开关、已有会话调不到)由 managed-mcp-toggle.engine 的真引擎用例判。
 test("I-11 Office PDF switch from the Hub: durable write and allow-set flip both ways, with no reload, no connector restart and no renderer runtime call", async () => {
-  for (const request of reloadRequests) codepuppySidecar.receive({ type: "codepuppy.reload.report", generation: request.generation, scope: "global", outcome: "reloaded", directories: [] }, () => {})
+  for (const request of reloadRequests) codepuppySidecar.receive({ type: "codepuppy.reload.report", generation: request.generation, scope: "global", outcome: "reloaded", directories: [] }, () => {}, unexpectedSidecarCall, unexpectedSidecarCall)
   await flush()
   connectorRefreshes = 0
   liveMcpCalls = 0
@@ -681,7 +691,7 @@ test("I-11 Office PDF switch from the Hub: durable write and allow-set flip both
   }).ok).toBe(true)
   startup = {}
   scheduler.register(join(tmp, "project"), {})
-  codepuppySidecar.attach((request) => scheduler.request(request))
+  codepuppySidecar.attach(forwardReloadRequests)
   busy = true
   setHubSection("connectors")
   document.dispatchEvent(new Event("visibilitychange"))
@@ -782,7 +792,7 @@ test("busy package switch forces the existing scheduler without a second reload 
   const reloadsBefore = locationReloads
   busy = true
   scheduler.register(join(tmp, "project"), {})
-  codepuppySidecar.attach((request) => scheduler.request(request))
+  codepuppySidecar.attach(forwardReloadRequests)
   for (const state of ["disabled", "enabled"] as const) {
     expect(await call("ext-set-package-state", { packageId: "package:supabase", state })).toMatchObject({ ok: true })
     await scheduler.settled()
@@ -803,14 +813,14 @@ test("busy package switch forces the existing scheduler without a second reload 
     expect(await call("ext-install-package", "package:supabase")).toMatchObject({ ok: true })
     // Activation and its reload are published one event turn after the install returns (plan r3 AC-14, design §4.2).
     await waitFor(() => expect(requests.at(-1)?.items?.map((item) => item.id)).toEqual(expect.arrayContaining(["package:supabase", "skill:supabase", "mcp:supabase", "skill:supabase-postgres-best-practices"])))
-  } finally { detach() }
+  } finally { detach("test end") }
 })
 
 // I-11 证明 6(对照):含 cloud 组件的包开关仍换代(云组件的启停决定每代冻结的注入与身份事实,design v9 §5)。
 test("I-11 proof 6 (control): a package with a cloud component still requests a new generation when toggled", async () => {
   busy = false
   scheduler.register(join(tmp, "project"), {})
-  codepuppySidecar.attach((request) => scheduler.request(request))
+  codepuppySidecar.attach(forwardReloadRequests)
   // The catalog cannot install a cloud package in this harness; the production ledger writer records the same graph.
   const { applyPackageMutation } = await import("../src/main/ext-receipt-v2")
   const { bundleOwner, computeInstalledGraphDigest } = await import("../src/main/ext-package-ledger-v3")

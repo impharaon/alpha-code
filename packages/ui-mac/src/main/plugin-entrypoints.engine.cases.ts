@@ -8,10 +8,13 @@ import { engineSandbox, assertEngineSandboxed } from "../../test-component/engin
 import { publishPluginDataHome } from "./plugin-package-data"
 import { pluginHostName } from "./plugin-package-install"
 import { entrypointsFetch, provenance, verifyEntrySamples } from "../../test-fixtures/plugin-helper/entrypoints/fixture"
+import type { PackageNotRunningV1 } from "../shared/plugin-install"
 import type { Running } from "../../test-component/codepuppy-engine"
 import type { InstallOutcomeV1 } from "../shared/plugin-install"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
 import type { SourceSearchResultV1, PreparePluginSourceResultV1 } from "./plugin-sources"
+// codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
+const unexpectedSidecarCall = (): never => { throw Error("unexpected main-side write-scope or package-manager request") }
 
 const sandbox = engineSandbox()
 // server.ts publishes the generation's engine data home before main installs anything (#1776 793de9eb96, plugin-package-data.ts);
@@ -74,7 +77,7 @@ async function chatTools() {
       main.codepuppySidecar.receive(message, reply => {
         wire.push(reply)
         for (const listener of replies) listener({ data: reply })
-      })
+      }, unexpectedSidecarCall, unexpectedSidecarCall)
     },
     on: (_event, listener) => { replies.add(listener) },
   }, { log: () => {} })
@@ -142,7 +145,7 @@ beforeAll(async () => {
   processPort.parentPort = {
     on: (_event: string, listener: (event: { data: unknown }) => void) => listeners.add(listener),
     off: (_event: string, listener: (event: { data: unknown }) => void) => listeners.delete(listener),
-    postMessage: (message: Parameters<typeof main.codepuppySidecar.receive>[0]) => { wire.push(message); main?.codepuppySidecar.receive(message, () => {}) },
+    postMessage: (message: Parameters<typeof main.codepuppySidecar.receive>[0]) => { wire.push(message); main?.codepuppySidecar.receive(message, () => {}, unexpectedSidecarCall, unexpectedSidecarCall) },
   }
   const { codepuppyEngine, scriptedModel } = await import("../../test-component/codepuppy-engine")
   model = scriptedModel()
@@ -199,6 +202,7 @@ beforeAll(async () => {
   const candidate = (await main.pluginSources.searchSources(provenance.opencode.name)).candidates.find(candidate => candidate.source === "opencode-npm")!
   const capture = await main.pluginSources.captureCandidate(candidate.id)
   if (!capture.ok) throw Error(capture.detail)
+  if (capture.capture.materialization !== "copy") throw Error("an npm package capture is a copied tree")
   const directory = join(sandbox.root, "real-npm-folder")
   for (const node of capture.capture.nodes.filter(node => node.kind === "file")) {
     const file = join(directory, node.path)
@@ -229,7 +233,7 @@ afterAll(async () => {
   Object.assign(console, consoleOriginal)
 })
 
-async function verifyOpenCodeLifecycle(packageId: string, unsupported: { kind: string; sourceName: string; reason: string }) {
+async function verifyOpenCodeLifecycle(packageId: string, unsupported: PackageNotRunningV1) {
   const state = await ledger()
   expect(state.packageGraphs).toHaveLength(1)
   const graph = state.packageGraphs[0]!

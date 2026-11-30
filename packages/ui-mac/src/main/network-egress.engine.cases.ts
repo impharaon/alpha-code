@@ -126,7 +126,7 @@ async function begin(sessionID: string, name: string, args: Record<string, unkno
 async function card(sessionID: string, host: string) {
   return until(async () => {
     const result = await service.api.listApprovals({ session: ref(sessionID) })
-    return result.ok && result.value.find((item) => item.destination.host === host && item.state === "pending")
+    return result.ok ? result.value.find((item) => item.destination.host === host && item.state === "pending") : undefined
   }, `missing CONNECT approval for ${host}`)
 }
 function mount(sessionID: string) {
@@ -213,14 +213,15 @@ beforeAll(async () => {
   publishTestBootstrap({ globalRoot: prepared.globalRoot, userData: prepared.userData })
   renewService()
   buildFenceAddon({ out: join(outside, "codepuppy-fence", "codepuppy_fence.node"), buildId: `egress-${process.pid}` })
-  const plan = planProcessFence({ userDataPath: prepared.userData, sidecarEnv: prepared.env, addon: { packaged: true, resourcesPath: outside, moduleDir: outside, exists: existsSync }, egressProxyPort: proxy.port, carriedWorkspaces: [], engineConfigDirectory: prepared.config, credentialStores: credentialStores({ userDataPath: prepared.userData }) }, {
+  const plan = planProcessFence({ userDataPath: prepared.userData, sidecarEnv: prepared.env, addon: { packaged: true, resourcesPath: outside, moduleDir: outside, exists: existsSync }, egressProxyPort: proxy.port, carriedWorkspaces: [], engineConfigDirectory: prepared.config, homebrewFence: [], credentialStores: credentialStores({ userDataPath: prepared.userData }) }, {
     homeDir: () => prepared.sandbox.home, codepuppyGlobalRoot: () => prepared.globalRoot, appStateRoot: () => base.casBaseRoot, realpath: realpathSync.native, defaultWorkspace: () => prepared.project, readWorkspaces: () => [], isDirectory: (file) => statSync(file).isDirectory(), mkdirp: (file) => { mkdirSync(file, { recursive: true }) }, compile: trialCompileProfile, log: console.log,
   })
   child.send({ type: "fixture.start", fence: { addonPath: plan.addonPath, profile: plan.profile } })
   attach(await readiness)
   await until(() => activity.snapshot().complete, "initial activity snapshot")
   const out = join(root, "render")
-  await build({ configFile: false, logLevel: "silent", plugins: [appPlugin.at(-1)!], build: { outDir: out, lib: { entry: join(import.meta.dir, "../renderer/codepuppy-ui/network-egress-test-runtime.tsx"), formats: ["es"], fileName: () => "runtime.js" }, rollupOptions: { output: { inlineDynamicImports: true } } } })
+  // @opencode-ai/app/vite is typed against its own vite copy; its last entry is the Solid plugin.
+  await build({ configFile: false, logLevel: "silent", plugins: [(appPlugin as unknown as import("vite").PluginOption[]).at(-1)], build: { outDir: out, lib: { entry: join(import.meta.dir, "../renderer/codepuppy-ui/network-egress-test-runtime.tsx"), formats: ["es"], fileName: () => "runtime.js" }, rollupOptions: { output: { inlineDynamicImports: true } } } })
   GlobalRegistrator.register()
   Object.assign(globalThis, nativeHTTP)
   runtime = await import(pathToFileURL(join(out, "runtime.js")).href)
@@ -473,7 +474,7 @@ test("AC-14 没有在看任何对话：不出卡片，等待期满后这次连�
   const [ended] = await until(() => reached(target).length ? reached(target) : undefined, "the unviewed connection ends", 60_000)
   expect(ended!.connect).toStartWith("HTTP/1.1 403")
   expect(connects.slice(asked)).toEqual(["198.18.0.16"])
-  expect(logs.slice(before).filter((record) => record.event === "egress.connect" && record.host === "198.18.0.16").map((record) => record.detail)).toEqual(["approval-unavailable"])
+  expect(logs.slice(before).filter((record) => record.event === "egress.connect" && record.host === "198.18.0.16").map((record) => ("detail" in record ? record.detail : undefined))).toEqual(["approval-unavailable"])
   const a = await session()
   const opened = view(a)
   expect(await service.api.listApprovals({ session: ref(a) })).toEqual({ ok: true, value: [] })

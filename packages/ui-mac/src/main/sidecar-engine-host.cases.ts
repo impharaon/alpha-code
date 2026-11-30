@@ -11,6 +11,7 @@
 // 改指临时目录,而上游在模块装载时就按它们算全局根目录 —— 放在独立进程里,既不会被同进程里先装载的上游模块抢先,
 // 也不会把改过的环境留给整包测试里排在后面的文件。
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import type { Effect as EffectModule } from "effect"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
@@ -139,7 +140,7 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
         Effect.provide(LayerNode.compile(LayerNode.group([Global.node, AppProcess.node]))),
         Effect.provide(NodeServices.layer),
         Scope.provide(scope),
-      ) as Effect.Effect<(request: Request) => Promise<Response>>,
+      ) as EffectModule.Effect<(request: Request) => Promise<Response>>,
     )
     engines.push({ close: () => Effect.runPromise(Scope.close(scope, Exit.void)) })
     const stream = listen(engine.url, slot.projectDirectory)

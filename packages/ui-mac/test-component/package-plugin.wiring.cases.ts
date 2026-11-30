@@ -124,11 +124,11 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   if (url.endsWith("/codepuppy-package/payload.json")) {
     const component = fixture.envelope.components.find((entry) => entry.payloadRef.url === url)
     if (!component) throw new Error(`unexpected payload fetch: ${url}`)
-    return new Response(fixture.payloadByDigest.get(component.payloadRef.sha256)!, { status: 200 })
+    return new Response(fixture.payloadByDigest.get(component.payloadRef.sha256)!.slice(), { status: 200 })
   }
   const asset = fixture.assetByUrl.get(url)
   if (!asset) throw new Error(`unexpected asset fetch: ${url}`)
-  return new Response(asset, { status: 200 })
+  return new Response(asset.slice(), { status: 200 })
 }) as typeof fetch
 
 // electron 等基础 mock **之后**才装载 ext-transaction(依赖链会牵出 electron)。这里只截计划,

@@ -234,8 +234,7 @@ async function machine(arm: Arm) {
     buildFenceAddon({ out: path.join(resources, "codepuppy-fence", "codepuppy_fence.node"), buildId: `cf-engine-${arm}-${Date.now()}` })
     const protectedDirectories = new Set(
       configFenceLocations({ userDataPath: userData, appStateRoot: stateRoot, codepuppyGlobalRoot: globalRoot, engineConfigDirectory: configDir, configHome: roots.configHome, home, dataHome: roots.dataHome })
-        .filter((location) => location.kind === "subpath")
-        .map((location) => location.path),
+        .flatMap((location) => (location.kind === "subpath" ? [location.path] : [])),
     )
     const log: string[] = []
     const plan = planProcessFence(

@@ -8,6 +8,7 @@ import { afterEach, describe, expect, mock, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import type { ByokCatalogV1 } from "@codepuppy/contracts-consumer"
 
 mock.module("electron", () => ({
   app: { getPath: () => tmpdir(), getVersion: () => "9.9.9", getName: () => "alpha-code", isPackaged: false, on: () => {} },
@@ -23,7 +24,8 @@ mock.module("./codepuppy-auth", () => ({ getAccessToken: () => undefined, isStor
 const { adoptByokCatalog } = await import("./catalog-refresher")
 const { BYOK_ADAPTERS } = await import("./byok-adapters")
 const { downloadedByokCatalog, pinAppliedCatalog, readAppliedByokCatalog, writeByokCatalogLkg } = await import("./codepuppy-live-allowlist")
-const bundled = (await import("./codepuppy-models.json")).default.byokCatalog
+// The shipped JSON; its literal fields (schema_version: 1) widen to number on import.
+const bundled = (await import("./codepuppy-models.json")).default.byokCatalog as ByokCatalogV1
 
 const PRODUCER = join(
   import.meta.dir,

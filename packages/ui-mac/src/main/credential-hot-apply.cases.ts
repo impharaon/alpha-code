@@ -6,6 +6,7 @@
 // 子进程宿主:subprocess-cases.test.ts(本文件要 mock electron,同进程会污染别的测试文件)。
 
 import { afterEach, beforeEach, describe, expect, mock, test, vi } from "bun:test"
+import { fetchStub } from "../../test-component/fetch-stub"
 import * as fs from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -134,7 +135,7 @@ function serveRenewal(generation: string, withMcp: boolean) {
   const tokens = bundle(generation)
   const mcp = `SENTINEL-MCP-${generation}`
   issued.push(mcp)
-  globalThis.fetch = (async () =>
+  globalThis.fetch = fetchStub(async () =>
     new Response(
       JSON.stringify({
         platform_access_tokens: tokens,
@@ -143,7 +144,7 @@ function serveRenewal(generation: string, withMcp: boolean) {
         expires_in: 900,
       }),
       { status: 200, headers: { "content-type": "application/json" } },
-    )) as typeof fetch
+    ))
   return { tokens, mcp }
 }
 

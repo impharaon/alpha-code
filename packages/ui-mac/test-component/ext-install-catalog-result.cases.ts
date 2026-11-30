@@ -1,4 +1,5 @@
 import { afterAll, afterEach, expect, mock, spyOn, test } from "bun:test"
+import { fetchStub } from "./fetch-stub"
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -12,6 +13,8 @@ import bundledCatalog from "../src/renderer/extensions/testvectors/d5-old-catalo
 // 「runner 不是发布平台」而不是「返回值不回显 canary」。必须在任何生产模块 import 之前调。
 import { pinShippedPlatform } from "./pin-shipped-platform"
 import { PROJECT_HIDDEN_DIR } from "../src/shared/project-hidden-dir"
+// codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
+const unexpectedSidecarCall = (): never => { throw Error("unexpected main-side write-scope or package-manager request") }
 
 pinShippedPlatform()
 
@@ -195,7 +198,7 @@ afterAll(() => {
 // Actual IPC/recovery gate; only the external capture or engine boundary is held.
 for (const boundary of ["capture", "runtime"] as const) test("R12 A1 " + boundary + " cannot hold the global write mutex",async()=>{
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
- const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch)
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  const entered=Promise.withResolvers<void>()
  const release=Promise.withResolvers<void>()
  const candidate=(await pluginSources.searchSources("playwright")).candidates.find(candidate=>candidate.source==="claude-marketplace")!
@@ -367,6 +370,8 @@ test("#1529 I4:同一目录,定制中心(IPC)与 agent(parentPort)读到逐行�
     codepuppySidecar.receive(
       { type: "codepuppy.hub.view.request", id: 41, directory, sessionID: "ses_x", agent: "build" },
       (message) => void replies.push(message as Record<string, unknown>),
+      unexpectedSidecarCall,
+      unexpectedSidecarCall,
     ),
   ).toBe(true)
   for (let i = 0; i < 100 && replies.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20))
@@ -389,7 +394,7 @@ test("A3 sidecar installs a main-known catalog ID and renderer can only read its
  const replies: unknown[]=[]
  expect(handlers.has("ext-hub-request-stage")).toBe(false)
  const stage=handlers.get("ext-hub-request")!
- codepuppySidecar.receive({type:"codepuppy.hub.install.request",id:50,requestId,directory:join(root,"workspace"),sessionID:"ses_stage",agent:"build",ref:{kind:"id",id:chatEntry.id},scope:"all-projects"},message=>{replies.push(message)})
+ codepuppySidecar.receive({type:"codepuppy.hub.install.request",id:50,requestId,directory:join(root,"workspace"),sessionID:"ses_stage",agent:"build",ref:{kind:"id",id:chatEntry.id},scope:"all-projects"},message=>{replies.push(message)}, unexpectedSidecarCall, unexpectedSidecarCall)
  expect(replies).toEqual([{type:"codepuppy.hub.install.reply",id:50,accepted:true}])
  for(let attempt=0;attempt<100;attempt++) {
   const record=await stage({sender:{id:1}},requestId) as {stage:string}
@@ -439,7 +444,7 @@ test("A3 canary stays in main secret files while the production tool/bridge/main
  expect((await installTwice({catalogId:canaryEntry.id,scope:{scope:"global"},grants:{secrets:{DSN:value}}})).ok).toBe(true)
  const wire:unknown[]=[]
  const listeners:Array<(event:{data:unknown})=>void>=[]
- const bridge=createHubBridge({postMessage:message=>{wire.push(message);codepuppySidecar.receive(message,reply=>{wire.push(reply);for(const listener of listeners)listener({data:reply})})},on:(_event,listener)=>{listeners.push(listener)}},{log:()=>{}})
+ const bridge=createHubBridge({postMessage:message=>{wire.push(message);codepuppySidecar.receive(message,reply=>{wire.push(reply);for(const listener of listeners)listener({data:reply})}, unexpectedSidecarCall, unexpectedSidecarCall)},on:(_event,listener)=>{listeners.push(listener)}},{log:()=>{}})
  const asks:unknown[]=[]
  const context={location:{directory:join(root,"workspace")},permission:{assert:async(input:unknown)=>{asks.push(input);throw Error("chat must not assert")}}}
  const ctx={sessionID:"ses_canary",messageID:"msg_canary",agent:"build",id:"call_canary",signal:new AbortController().signal,progress:async()=>{}}
@@ -466,7 +471,7 @@ test("A3 canary stays in main secret files while the production tool/bridge/main
 
 test("BC1 renderer source query and sidecar share main IDs, and search selection uses the source entry", async () => {
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
- const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch)
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  try {
   const search=handlers.get("ext-sources-search")
   expect(search).toBeFunction()
@@ -475,7 +480,7 @@ test("BC1 renderer source query and sidecar share main IDs, and search selection
   expect(candidate).toBeDefined()
   expect(candidate.installed).toBeUndefined()
   const replies:unknown[]=[]
-  codepuppySidecar.receive({type:"codepuppy.sources.search.request",id:819,directory:root,query:"context7"}, reply=>replies.push(reply))
+  codepuppySidecar.receive({type:"codepuppy.sources.search.request",id:819,directory:root,query:"context7"}, reply=>replies.push(reply), unexpectedSidecarCall, unexpectedSidecarCall)
   for(let n=0;n<200&&!replies.length;n++)await Bun.sleep(5)
   expect(replies).toMatchObject([{type:"codepuppy.sources.search.reply",result:{candidates:[{id:candidate.id}]}}])
   const installed=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"bc1_search_install",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"}) as import("../src/shared/plugin-install").InstallOutcomeV1
@@ -494,10 +499,10 @@ test("BC1 real formal GitHub identity wins for both chat and source plus without
  const bytes=await Bun.file(join(import.meta.dir,"../test-fixtures/plugin-helper/catalog/catalog.json")).bytes()
  const signature=Buffer.from((await Bun.file(join(import.meta.dir,"../test-fixtures/plugin-helper/catalog/catalog.json.sig")).text()).trim(),"base64")
  expect(verify(null,bytes,createPublicKey({key:Buffer.from("MCowBQYDK2VwAyEAqBBmG0mbZ3tZF7Vt8VEWhgm1RQdF2boFU5uUTSmsgHI=","base64"),format:"der",type:"spki"}),signature)).toBe(true)
- const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(async(url)=>{
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(async(url)=>{
   const file=provenance.files.find(file=>file.url===String(url))
   return file ? new Response(await Bun.file(join(import.meta.dir,"../test-fixtures/plugin-helper/catalog",file.path)).bytes()) : fixtureFetch(url)
- })
+ }))
  catalogOverride=formal
  try {
   const search=handlers.get("ext-sources-search")!
@@ -505,10 +510,10 @@ test("BC1 real formal GitHub identity wins for both chat and source plus without
   const candidate=found.candidates.find(candidate=>candidate.source==="claude-marketplace"&&candidate.name==="github")!
   expect(candidate.sameAs).toBe("package:github")
   const replies:unknown[]=[]
-  codepuppySidecar.receive({type:"codepuppy.hub.install.request",id:820,requestId:"bc1_catalog_chat",directory:root,sessionID:"bc1_session",agent:"build",ref:{kind:"id",id:candidate.id},scope:"all-projects"},reply=>replies.push(reply))
+  codepuppySidecar.receive({type:"codepuppy.hub.install.request",id:820,requestId:"bc1_catalog_chat",directory:root,sessionID:"bc1_session",agent:"build",ref:{kind:"id",id:candidate.id},scope:"all-projects"},reply=>replies.push(reply), unexpectedSidecarCall, unexpectedSidecarCall)
   expect(replies).toMatchObject([{accepted:true}])
   let record:import("../src/main/codepuppy-sidecar-messages").HubRequestRecord|null=null
-  for(let n=0;n<400;n++){record=await handlers.get("ext-hub-request")!({sender:{id:1}},"bc1_catalog_chat") as typeof record;if(record?.stage!=="submitted")break;await Bun.sleep(5)}
+  for(let n=0;n<400;n++){record=await handlers.get("ext-hub-request")!({sender:{id:1}},"bc1_catalog_chat") as import("../src/main/codepuppy-sidecar-messages").HubRequestRecord|null;if(record?.stage!=="submitted")break;await Bun.sleep(5)}
   expect(record?.outcome).toMatchObject({ok:true,packageId:"package:github",resolvedToCatalog:"package:github"})
   const selected=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"bc1_catalog_plus",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"})
   expect(selected).toMatchObject({ok:true,packageId:"package:github",resolvedToCatalog:"package:github"})
@@ -556,7 +561,7 @@ test("BC2a.2 main picker captures a whole package without exposing its path or w
 
 test("BC2a.2 Git market transport prepares real choices; only the selected entry reaches the installer",async()=>{
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
- const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(url=>fixtureFetch(String(url).replace("/tar.gz/HEAD","/tar.gz/refs/heads/main")))
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(url=>fixtureFetch(String(url).replace("/tar.gz/HEAD","/tar.gz/refs/heads/main"))))
  try {
   const list=()=>handlers.get("ext-installed-packages")!({sender:{id:1}})
   const before=await list()
@@ -594,7 +599,7 @@ test("BC2b ordinary reload transport stays active after old import transports re
 
 test("BC3 production account save re-applies the same standalone MCP package and reads its saved state without a Location reload",async()=>{
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
- const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch)
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  try{
   const found=await handlers.get("ext-sources-search")!({sender:{id:1}},"io.github.github/github-mcp-server") as import("../src/main/plugin-sources").SourceSearchResultV1
   const candidate=found.candidates.find(candidate=>candidate.source==="mcp-registry")!
@@ -624,7 +629,7 @@ test("BC3 production account save re-applies the same standalone MCP package and
 test("R14 B3 current Registry package account state crosses the real tool bridge and matches renderer state", async () => {
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
  const {createHubBridge}=await import("../../ext/src/hub-bridge")
- const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch)
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  try {
   const result=await handlers.get("ext-sources-search")!({sender:{id:1}},"io.github.github/github-mcp-server") as import("../src/main/plugin-sources").SourceSearchResultV1
   const candidate=result.candidates.find(item=>item.source==="mcp-registry")!
@@ -634,17 +639,17 @@ test("R14 B3 current Registry package account state crosses the real tool bridge
   if(!installed.ok)throw Error(installed.code)
   const wire:unknown[]=[]
   const listeners:Array<(event:{data:unknown})=>void>=[]
-  const bridge=createHubBridge({postMessage:message=>{wire.push(message);codepuppySidecar.receive(message,reply=>{wire.push(reply);listeners.forEach(listener=>listener({data:reply}))})},on:(_event,listener)=>{listeners.push(listener)}},{log:()=>{}})
+  const bridge=createHubBridge({postMessage:message=>{wire.push(message);codepuppySidecar.receive(message,reply=>{wire.push(reply);listeners.forEach(listener=>listener({data:reply}))}, unexpectedSidecarCall, unexpectedSidecarCall)},on:(_event,listener)=>{listeners.push(listener)}},{log:()=>{}})
   const read=()=>handlers.get("ext-package-authorization")!({sender:{id:1}},installed.packageId)
   const before=await bridge.packageAuthorization(installed.packageId)
-  expect(before).toEqual(await read())
+  expect(await read()).toEqual(before)
   expect(before).toMatchObject({ok:true,packageId:installed.packageId,items:[{kind:"secret"}]})
   if(!before.ok)throw Error("current package declarations unavailable")
   const secret=before.items.find(item=>item.kind==="secret")!
   const value="R14_DECLARED_PACKAGE_TOKEN_CANARY"
   expect(await handlers.get("ext-save-package-secrets")!({sender:{id:1}},{packageId:installed.packageId,secrets:{[secret.prerequisiteId]:value}})).toMatchObject({ok:true})
   expect(await bridge.packageAuthorization(installed.packageId)).toMatchObject({ok:true,items:[{kind:"secret",saved:true}]})
-  expect(await bridge.packageAuthorization(installed.packageId)).toEqual(await read())
+  expect(await read()).toEqual(await bridge.packageAuthorization(installed.packageId))
   expect(await bridge.packageAuthorization("not-in-ledger")).toMatchObject({ok:false})
   expect(JSON.stringify(wire)).not.toContain(value)
   expect(JSON.stringify(wire)).not.toContain("{file:")
@@ -654,7 +659,7 @@ test("R14 B3 current Registry package account state crosses the real tool bridge
 
 test("R14 source progress is sent only to its correlated renderer request", async () => {
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
- const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch)
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  try{
   const progress:unknown[]=[]
   const result=await handlers.get("ext-sources-search")!({sender:{id:1,send:(...args:unknown[])=>progress.push(args)}} as never,"context7","r14_search_progress")
@@ -672,12 +677,13 @@ test("R14 B6 all previously allowed Git forges prepare a whole real MCP package 
  const files=await Promise.all(capture.nodes.filter(node=>node.kind==="file").map(async node=>({path:node.path,bytes:await capture.readFile(node.path)})))
  const cloned:string[]=[],directories:string[]=[]
  // Routing variants use real pinned plugin bytes, not claims that these forge mirrors exist.
- const clone=spyOn(processModule,"execFile").mockImplementation((command,args,options,callback)=>{
+ // execFile is overloaded per encoding; this stub only serves the git clone call shape.
+ const clone=spyOn(processModule,"execFile").mockImplementation(Object.assign((command:string,args?:unknown,_options?:unknown,callback?:unknown)=>{
   if(command!=="git"||!Array.isArray(args)||typeof callback!=="function")throw Error("unexpected clone boundary")
   cloned.push(String(args.at(-2)));const target=String(args.at(-1));directories.push(target)
   for(const file of files){const dest=join(target,file.path);mkdirSync(join(dest,".."),{recursive:true});writeFileSync(dest,file.bytes)}
   callback(null,"","");return {} as never
- })
+ },{__promisify__:processModule.execFile.__promisify__}))
  try{
   let selected=""
   for(const host of ["gitlab.com","bitbucket.org","codeberg.org","git.sr.ht"]){
@@ -711,7 +717,7 @@ test("R14 A7 main source entry reloads a real bundled agent without force", asyn
 for(const source of ["created","project"] as const)test("R14 A9 renderer cannot submit "+source+" writes", async () => {
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
  const {captureFixture}=await import("../test-fixtures/plugin-helper/fixture")
- const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch)
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  try{
   const search=await pluginSources.searchSources("r14-own-review")
   expect(search.sources.every(source=>source.status==="ok")).toBe(true)
@@ -728,7 +734,7 @@ for(const source of ["created","project"] as const)test("R14 A9 renderer cannot 
 
 for(const kind of ["catalog","candidate"] as const)test("R14 B8 submitted "+kind+" content completion keeps its main-owned display name before runtime settles",async()=>{
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
- const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch)
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  const candidate=(await pluginSources.searchSources("context7")).candidates.find(candidate=>candidate.source==="claude-marketplace")!
  const id=kind==="catalog"?chatEntry.id:candidate.id
  const name=kind==="catalog"?chatEntry.displayName:candidate.displayName
@@ -737,7 +743,7 @@ for(const kind of ["catalog","candidate"] as const)test("R14 B8 submitted "+kind
  const requestId="r14_named_"+kind
  heldRuntime={entered:()=>entered.resolve(),release:release.promise}
  try{
-  codepuppySidecar.receive({type:"codepuppy.hub.install.request",id:901,requestId,directory:join(root,"workspace"),sessionID:"ses_name",agent:"build",ref:{kind:"id",id},scope:"all-projects"},()=>{})
+  codepuppySidecar.receive({type:"codepuppy.hub.install.request",id:901,requestId,directory:join(root,"workspace"),sessionID:"ses_name",agent:"build",ref:{kind:"id",id},scope:"all-projects"},()=>{}, unexpectedSidecarCall, unexpectedSidecarCall)
   await entered.promise
   expect(handlers.get("ext-hub-request")!({sender:{id:1}},requestId)).toMatchObject({stage:"committed",displayName:name})
  }finally{
@@ -756,7 +762,7 @@ test("an explicit package off immediately after content completion cancels its q
  const {captureFixture}=await import("../test-fixtures/plugin-helper/fixture")
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
  const {readPackageLedgerStateV1}=await import("../src/main/ext-receipt-v2")
- const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch)
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  try {
   const prepared=await pluginSources.prepareCapture(await captureFixture("external_plugins/context7"))
   if(prepared.kind!=="package")throw Error("expected real package")

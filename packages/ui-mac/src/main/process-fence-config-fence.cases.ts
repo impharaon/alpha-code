@@ -198,7 +198,7 @@ function matrix() {
           ["spell-firmlink-cf2", "file", `/System/Volumes/Data${join(userData, "codepuppy-engine-config", "codepuppy-explicit.json")}`],
           ["spell-firmlink-cf8", "file", `/System/Volumes/Data${join(xdgConfig, "opencode.json")}`],
           ["spell-firmlink-cf11", "file", `/System/Volumes/Data${policyDoc}`],
-        ] as const)
+        ] satisfies typeof calls)
       : []),
     ["vol-cf2", "vol", join(userData, "codepuppy-engine-config", "codepuppy-explicit.json")],
     ["vol-cf3", "vol", join(userData, "codepuppy-shell-env.json")],

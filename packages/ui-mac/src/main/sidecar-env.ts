@@ -248,10 +248,14 @@ export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env, option
   )
 
   const env: Record<string, string> = {}
-  for (const [stored, value] of Object.entries(source)) {
+  // 真实的 win32 process.env 不分大小写:`Object.hasOwn(env, "PATH")` 在只存了 `Path` 时也为真。「来源里已有这个写法本身」
+  // 只能按 Object.entries 给出的键逐字判。
+  const entries = Object.entries(source)
+  const present = new Set(entries.map(([stored]) => stored))
+  for (const [stored, value] of entries) {
     if (value === undefined) continue
     const key = win32 ? (WINDOWS_CANONICAL.get(stored.toLowerCase()) ?? stored) : stored
-    if (key !== stored && Object.hasOwn(source, key)) continue
+    if (key !== stored && present.has(key)) continue
     // Both DENY rules come FIRST and are case-insensitive (SECRETISH via /i, NEVER_INHERIT via the
     // lowercased compare), so they hold on every path — including the escape hatch — under any
     // casing the OS hands us. The ALLOW rules stay case-sensitive: that can only ever admit FEWER
@@ -261,6 +265,8 @@ export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env, option
     if (NEVER_INHERIT.has(key.toLowerCase())) continue
     if (key.toUpperCase().startsWith(CODEPUPPY_PREFIX) && key !== ALLOWLIST_EXTRA) continue
     if (packaged && key.toUpperCase() === "NODE_TLS_REJECT_UNAUTHORIZED") continue
+    // 打包态:运行时注入键(ELECTRON_ 前缀等)不经任何放行规则进 sidecar,前缀放行也不行;用户 shell 自己的 NODE_OPTIONS 照旧。
+    if (packaged && isRuntimeInjectionKey(key) && key.toUpperCase() !== "NODE_OPTIONS") continue
     const hatch = extra.has(key) && !(packaged && isRuntimeInjectionKey(key))
     const allowed = hatch || EXACT.has(key) || (win32 && WINDOWS_SYSTEM_NAMES.has(key)) || PREFIXES.some((prefix) => key.startsWith(prefix))
     if (!allowed) continue

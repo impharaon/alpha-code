@@ -230,6 +230,16 @@ describe("createSidecarEnv — escape hatch", () => {
     expect(development).toMatchObject({ DYLD_INSERT_LIBRARIES: "/tmp/x.dylib", LD_PRELOAD: "/tmp/x.so", NODE_TLS_REJECT_UNAUTHORIZED: "0" })
   })
 
+  // ELECTRON_ 是放行前缀,但打包态它下面的运行时注入键(ELECTRON_RUN_AS_NODE、开发开关 ELECTRON_RENDERER_URL)也不进 sidecar。
+  test("packaged: the ELECTRON_ prefix admits no runtime injection key; development keeps them (control)", () => {
+    const source = { ELECTRON_RUN_AS_NODE: "1", ELECTRON_RENDERER_URL: "http://127.0.0.1:5173", PATH: "/usr/bin" }
+    const packaged = createSidecarEnv(source, { packaged: true })
+    expect(packaged.ELECTRON_RUN_AS_NODE).toBeUndefined()
+    expect(packaged.ELECTRON_RENDERER_URL).toBeUndefined()
+    expect(packaged.PATH).toBe("/usr/bin")
+    expect(createSidecarEnv(source)).toMatchObject({ ELECTRON_RUN_AS_NODE: "1", ELECTRON_RENDERER_URL: "http://127.0.0.1:5173" })
+  })
+
   // R1 Minor, third path: EXACT is module-private, so a credential-shaped member cannot be injected
   // from a test. What makes the EXACT path safe is the pair (a) the veto runs before the EXACT check
   // and (b) no EXACT member is credential-shaped. (a) is structural; this guard holds (b) — so the
@@ -678,6 +688,28 @@ describe("createSidecarEnv — Windows system variables (#1859)", () => {
 
   test("win32: a source that already holds the canonical spelling keeps it", () => {
     expect(createSidecarEnv({ PATH: "canonical", Path: "stored" }, { platform: "win32" })).toEqual({ PATH: "canonical" })
+  })
+
+  // 真实的 win32 process.env 不分大小写:`Object.keys` 给 `Path`,`Object.hasOwn(env, "PATH")` 也为真。用普通对象测不出这一格。
+  test("win32: a case-insensitive process.env (the real one) still passes Path and ComSpec", () => {
+    const find = (target: Record<string, string>, name: string | symbol) =>
+      typeof name === "string" ? Object.keys(target).find((key) => key.toLowerCase() === name.toLowerCase()) : undefined
+    const processEnv = new Proxy({ ...windows } as Record<string, string>, {
+      get: (target, name) => {
+        const key = find(target, name)
+        return key === undefined ? undefined : target[key]
+      },
+      has: (target, name) => find(target, name) !== undefined,
+      getOwnPropertyDescriptor: (target, name) => {
+        const key = find(target, name)
+        return key === undefined ? undefined : Object.getOwnPropertyDescriptor(target, key)
+      },
+    })
+    expect(Object.hasOwn(processEnv, "PATH")).toBe(true)
+    const env = createSidecarEnv(processEnv, { platform: "win32" })
+    expect(env.PATH).toBe(windows.Path)
+    expect(env.COMSPEC).toBe(windows.ComSpec)
+    expect(env.SystemRoot).toBe(windows.SystemRoot)
   })
 
   test("other platforms: no rewrite, and only PATH among them is allowed (control)", () => {

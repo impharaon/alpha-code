@@ -145,7 +145,7 @@ export function planPackageManagerExecution(input: {
         return parsed ? [parsed] : []
       })
       if (index > leaf.builtin && envAssignments.length !== index - leaf.builtin - 1) return { success: state, failure: state }
-      // #1857:brew 在围栏外跑。这一条要的是任意代码执行,或命令自己给 brew 带了会加载代码的变量 ⇒ 不代理,原命令留在围栏里。
+      // #1857:brew 在围栏外跑。这一条不是包管理活儿,或命令自己给 brew 带了白名单外的变量 ⇒ 不代理,原命令留在围栏里。
       if (!delegableBrew(args, [...node.assignments, ...envAssignments])) return { success: state, failure: state }
       const first = Math.min(leaf.words[0].start, ...leaf.redirects.map((redir) => redir.start))
       const last = Math.max(...leaf.words.map((raw) => raw.end), ...leaf.redirects.map((redir) => redir.end))
@@ -195,24 +195,35 @@ export function planPackageManagerExecution(input: {
 }
 
 // #1857 (INT-safety U-41): what main may run outside the fence is brew doing package-manager work with the user's own
-// inherited environment (PATH, HOMEBREW_BOTTLE_DOMAIN and other mirror settings all stay). Refused, the leaf is simply not
-// planned and the original command runs fenced:
-//   · brew commands whose purpose is running code the caller supplies or picks;
-//   · a variable the command itself hands brew (prefix assignment, or an export earlier in the same command) that makes
-//     Ruby, the dynamic linker, git or brew load code from elsewhere.
-// brew picks its command as the first argument that is not a help flag (brew.rb), so the same position is read here; a
-// help flag before it only shows help, refusing that is harmless.
-// Known residual, not closed here: `brew install <local .rb / URL>`, `brew tap` and external `brew-*` commands still run
-// formula / tap Ruby outside the fence.
-const CODE_RUNNING_COMMANDS = new Set(["ruby", "irb", "sh", "edit"])
+// inherited environment (PATH, HOMEBREW_BOTTLE_DOMAIN and other mirror settings all stay, untouched). Only what the command
+// itself adds is judged, and both lists below are allow lists — a command or a name not on them is simply not planned, and
+// the original command runs fenced:
+//   · the brew command must be package-manager work. brew.sh moves a leading `-v` to the end and dispatches on the first
+//     argument; brew.rb takes the first argument that is not a help word. The same position is read here, so a leading
+//     flag cannot hide `ruby` / `exec` / `bundle` / `alias` and the like behind it. A help word before it only shows help.
+//   · a variable the command itself hands brew (prefix assignment, or an export earlier in the same command) must be one
+//     that cannot make brew, Ruby, curl, git, an editor or the dynamic linker load code or config from elsewhere.
+// Known residual, not closed here: `brew install <local .rb / URL>`, `brew tap`, formula post_install / builds from source,
+// and a package source chosen through HOMEBREW_BOTTLE_DOMAIN / HOMEBREW_API_DOMAIN still run formula / tap code outside
+// the fence.
+const PACKAGE_COMMANDS = new Set([
+  "install", "instal", "reinstall", "upgrade", "uninstall", "uninstal", "rm", "remove", "update", "up", "update-reset",
+  "cleanup", "autoremove", "link", "ln", "unlink", "pin", "unpin", "fetch", "tap", "untap", "tap-info", "postinstall", "post_install",
+  "migrate", "missing", "doctor", "dr", "config", "--config", "info", "abv", "list", "ls", "search", "-S", "outdated", "deps", "uses",
+  "leaves", "desc", "options", "formulae", "casks", "which-formula", "commands", "analytics", "shellenv",
+  "--prefix", "--cellar", "--cache", "--caskroom", "--repository", "--repo", "--env", "environment", "--taps", "--version", "-v",
+])
 const HELP_WORDS = new Set(["-h", "--help", "--usage", "-?", "help"])
-const CODE_LOADING_NAMES = new Set(["PATH", "HOMEBREW_RUBY_PATH", "HOMEBREW_LIBRARY", "HOMEBREW_GIT_PATH"])
-const CODE_LOADING_PREFIXES = ["RUBY", "DYLD_", "LD_", "GIT_"]
+// PWD / OLDPWD are maintained by the shell itself; the HOMEBREW_ names are switches and mirror locations, no paths to code.
+const SAFE_ASSIGNMENTS = new Set(["PWD", "OLDPWD", "LANG", "HOMEBREW_NO_AUTO_UPDATE", "HOMEBREW_BOTTLE_DOMAIN", "HOMEBREW_API_DOMAIN",
+  "HOMEBREW_NO_INSTALL_CLEANUP", "HOMEBREW_NO_ANALYTICS", "HOMEBREW_NO_ENV_HINTS"])
+const SAFE_PROXY_ASSIGNMENTS = new Set(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"])
 
 function delegableBrew(argv: readonly string[], assignments: readonly PackageManagerAssignment[]): boolean {
-  const command = argv.find((arg) => !HELP_WORDS.has(arg))
-  if (command !== undefined && CODE_RUNNING_COMMANDS.has(command)) return false
-  return !assignments.some(({ name }) => CODE_LOADING_NAMES.has(name) || CODE_LOADING_PREFIXES.some((prefix) => name.startsWith(prefix)))
+  const words = argv[0] === "-v" ? [...argv.slice(1), "-v"] : argv
+  const command = words.find((arg) => !HELP_WORDS.has(arg))
+  if (command !== undefined && !PACKAGE_COMMANDS.has(command)) return false
+  return assignments.every(({ name }) => SAFE_ASSIGNMENTS.has(name) || name.startsWith("LC_") || SAFE_PROXY_ASSIGNMENTS.has(name.toUpperCase()))
 }
 
 function assigned(state: State, value: PackageManagerAssignment): State {

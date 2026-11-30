@@ -39,7 +39,7 @@ grep -cE '(^|[^A-Za-z0-9_])ALPHA_|\.alpha-code-signing' ~/.codepuppy-signing/sig
 
 **打包配置**(`packages/ui-mac/electron-builder.config.ts` + `scripts/*`,零改上游):
 - prod/beta productName `Code Puppy`、appId `com.tide.codepuppy`(dev/beta 加后缀)、Electron 应用名 `Code Puppy` / `Code Puppy Beta` / `Code Puppy Dev`(决定钥匙串条目名)、登录 URL scheme `codepuppy`、artifact `codepuppy-*`。
-- 更新源 = 自有 public repo `jinjunnn/alpha-code`(prod=`latest` 渠道,beta=`beta`),**不是** `anomalyco/opencode`。
+- 更新源 = 自有 public repo `impharaon/alpha-code`(prod=`latest` 渠道,beta=`beta`),**不是** `anomalyco/opencode`。
   每次检查先经香港 GitHub 转发入口 `alpha-github-hk.tidelabs.click`(只转发本仓发行物与插件助手的两份市场清单,
   [DESIGN-domestic-cloud-connectivity §4.5–§4.7](https://github.com/impharaon/alpha-work/blob/afcfa35e08688bc7cf28c1e8e21caf7a172cd3aa/docs/specs/domestic-cloud-connectivity/design.md)),
   转发不通时同一次检查改走 github.com;经转发下载失败时同一轮改走 github.com 重查一次、版本相同才再下载(主进程日志 `updater feed reroute`)。
@@ -147,12 +147,12 @@ gh release create v0.1.25 \
   latest-mac.yml \
   codepuppy-release-manifest.json codepuppy-release-manifest.json.sig \
   codepuppy-0.1.25-sbom.cdx.json \
-  --repo jinjunnn/alpha-code --target <produce 打印的 source commit 完整 SHA> \
+  --repo impharaon/alpha-code --target <produce 打印的 source commit 完整 SHA> \
   --title "Code Puppy 0.1.25" --notes "……"
 
 # ⑤ 确认自动更新 feed 通(electron-updater 就读这个 URL)
 curl -sL -o /dev/null -w "%{http_code}\n" \
-  https://github.com/jinjunnn/alpha-code/releases/latest/download/latest-mac.yml   # 期望 200
+  https://github.com/impharaon/alpha-code/releases/latest/download/latest-mac.yml   # 期望 200
 ```
 
 **要点**

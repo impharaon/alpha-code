@@ -323,6 +323,20 @@ describe("#1860 推送前独立核验:被改过的推送包(清单与校验和�
     expect(r2.log).toContain("differs: bun.lock")
   })
 
+  // 路径是不可信内容:按空格拼起来的名单做子串比对时,名字里带空格的 `CHANGELOG.md bun.lock` 会被当成预期冲突放行。
+  // `*.md` 一并在:case 模式里它是字面量,这一格钉住「逐字比较」不会退化成通配。
+  test("偷塞名字里带空格或像通配的文件 ⇒ 拒绝并点名它,不被当成预期冲突", () => {
+    for (const name of ["CHANGELOG.md bun.lock", "*.md"]) {
+      const w = world("lock-and-changelog")
+      honestMerge(w)
+      sneakCommit(w, name, "evil\n")
+      artifact(w)
+      const r = pushSide(w)
+      expect(r.exitCode, r.log).not.toBe(0)
+      expect(r.log).toContain(`differs: ${name}`)
+    }
+  })
+
   test("推送包字节与候选阶段记下的 sha256 不符 / 校验和文件不是 sha256 ⇒ 在跑核验脚本之前拒绝", () => {
     const w = world("none")
     honestMerge(w)

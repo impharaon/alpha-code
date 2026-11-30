@@ -38,6 +38,16 @@ fail() {
   exit 1
 }
 is_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
+# 路径是不可信内容,只能逐字比较:在空格拼起来的名单里找子串,名字里带空格的路径(`CHANGELOG.md bun.lock`)会冒充名单成员。
+# 名单本身只有我们的常量(下面只把逐字等于 EXPECTED_CONFLICTS 成员的路径放进 allowed),按空格拆开是安全的。
+listed() {
+  local needle="$1" item
+  shift
+  for item in "$@"; do
+    [ "$item" = "$needle" ] && return 0
+  done
+  return 1
+}
 
 for v in "$trusted_alpha" "$old_alpha" "$new_dev" "$new_alpha"; do
   is_sha "$v" || fail "参数不是 40 位小写十六进制 sha —— 无从核对,不推。"
@@ -74,10 +84,10 @@ is_sha "$expected_tree" || fail "git merge-tree 没给出合并树 —— 无从
 allowed=""
 while IFS= read -r path; do
   [ -n "$path" ] || continue
-  case " $EXPECTED_CONFLICTS " in
-    *" $path "*) allowed="$allowed $path" ;;
-    *) fail "重算合并在不是预期冲突的路径上冲突:$path —— 候选阶段本该在合并步中止,不推。" ;;
-  esac
+  # shellcheck disable=SC2086 # 按空格拆常量名单
+  listed "$path" $EXPECTED_CONFLICTS ||
+    fail "重算合并在不是预期冲突的路径上冲突:$path —— 候选阶段本该在合并步中止,不推。"
+  allowed="$allowed $path"
 done <<<"$(tail -n +2 <<<"$merge")"
 [ -z "$allowed" ] || allowed="$allowed $REGENERATED"
 
@@ -86,10 +96,8 @@ changed="$(git diff --name-only --no-renames "$expected_tree" "$new_alpha^{tree}
 extra=()
 while IFS= read -r path; do
   [ -n "$path" ] || continue
-  case " $allowed " in
-    *" $path "*) ;;
-    *) extra+=("$path") ;;
-  esac
+  # shellcheck disable=SC2086 # allowed 只含 EXPECTED_CONFLICTS 的成员
+  listed "$path" $allowed || extra+=("$path")
 done <<<"$changed"
 if [ "${#extra[@]}" -gt 0 ]; then
   echo "候选 alpha 与重算的合并结果($trusted_alpha + $new_dev)在这些路径上不同:" >&2
@@ -97,11 +105,10 @@ if [ "${#extra[@]}" -gt 0 ]; then
   fail "候选 alpha 里有合并之外的改动(${#extra[@]} 条路径)—— 推送包被改过,不推。"
 fi
 
-case " $allowed " in
-  *" CHANGELOG.md "*)
-    [ "$(git rev-parse "$new_alpha:CHANGELOG.md")" = "$(git rev-parse "$trusted_alpha:CHANGELOG.md")" ] ||
-      fail "CHANGELOG.md 冲突时合并步取我方,候选里的却不是 $trusted_alpha 那份,不推。"
-    ;;
-esac
+# shellcheck disable=SC2086 # allowed 只含 EXPECTED_CONFLICTS 的成员
+if listed CHANGELOG.md $allowed; then
+  [ "$(git rev-parse "$new_alpha:CHANGELOG.md")" = "$(git rev-parse "$trusted_alpha:CHANGELOG.md")" ] ||
+    fail "CHANGELOG.md 冲突时合并步取我方,候选里的却不是 $trusted_alpha 那份,不推。"
+fi
 
 echo "候选核对通过:dev = 上游 HEAD $new_dev;alpha $new_alpha = $trusted_alpha 合并 $new_dev${allowed:+(预期冲突:$allowed)}。"

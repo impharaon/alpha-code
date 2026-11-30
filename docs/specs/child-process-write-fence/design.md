@@ -1,17 +1,17 @@
 ---
 id: DESIGN-child-process-write-fence
 title: 子进程写入围栏技术设计
-summary: 保留既有围栏、Homebrew 与 Cargo 裁决；v4.2 将 Go 的 GOPATH/sumdb 缓存迁入应用数据，并固定原生 GOBIN，保持全局安装目标与校验语义；v4.4 让 Homebrew 节点只能由实际执行到的语法叶领取；v4.5 以 PID 加进程启动时间认定根 Shell，跨 exec 不变；v6 增量（SPEC v7，I-55）从命令报错里认出被拦的完整路径，经同一张 external_directory 卡与 R4 事后放行，R6 增 ineligible 与 realDirectory；R1 修订补上取消撤回、合并拒绝传递、后台完成路径与按完整调用键记录；v7 增量（SPEC v8，I-56）让直接位于主目录下、此刻还不存在的那一个路径经同一张卡获准：一份批准范围判定供 R6/R4/tracker/planner 共用，扩展直接签给不存在的路径（真 sandbox-exec 探针证实），不预建，换代以 subpath 携带。
+summary: 保留既有围栏、Homebrew 与 Cargo 裁决；v4.2 将 Go 的 GOPATH/sumdb 缓存迁入应用数据，并固定原生 GOBIN，保持全局安装目标与校验语义；v4.4 让 Homebrew 节点只能由实际执行到的语法叶领取；v4.5 以 PID 加进程启动时间认定根 Shell，跨 exec 不变；v6 增量（SPEC v7，I-55）从命令报错里认出被拦的完整路径，经同一张 external_directory 卡与 R4 事后放行，R6 增 ineligible 与 realDirectory；R1 修订补上取消撤回、合并拒绝传递、后台完成路径与按完整调用键记录；v7 增量（SPEC v8，I-56）让直接位于主目录下、此刻还不存在的那一个路径经同一张卡获准：一份批准范围判定供 R6/R4/tracker/planner 共用，扩展直接签给不存在的路径（真 sandbox-exec 探针证实），不预建，换代以 subpath 携带；v8 增量（SPEC v9，I-58）让文档用的 LibreOffice 程序目录对整棵围栏树拒写：暂存副本挪进程序目录，一条 subpath 走既有的 main 自有程序身份通道（planProtectedLocations + renderConfigFence），R6 由此答 protected，两个入口都不出卡；作业目录照旧可写，真 sandbox-exec 与真 LibreOffice 探针证实。
 kind: tech-design
 status: frozen
 spec: SPEC-child-process-write-fence
-spec_version: 8
+spec_version: 9
 review:
-  rounds: 1
-  reviewed_sha: "72373945f19e2e9e09e8d6707c6432d85122459f"
-  verdict: "v7 increment (SPEC v8, I-56): R1 (Codex gpt-6.1-sol xhigh) fix-then-freeze on 72373945f1, 1 Major + 1 Minor accepted and corrected in 34c6a7dd67 with added proof obligations; orchestrator (Claude Opus 5.5) verified the fix range and froze 2026-11-27; v6 increment (SPEC v7, I-55) R1 fix-then-merge on 555fef4e9d, 6 Major corrected, implemented in 91a3b4f0c8; earlier increments frozen-per-r8, scoped review flagged for Go install-location capture and coupled projection"
+  rounds: 0
+  reviewed_sha: ""
+  verdict: "v8 increment (SPEC v9, I-58) drafted 2026-11-30, independent review not yet run; v7 increment (SPEC v8, I-56): R1 (Codex gpt-6.1-sol xhigh) fix-then-freeze on 72373945f1, 1 Major + 1 Minor accepted and corrected in 34c6a7dd67 with added proof obligations; orchestrator (Claude Opus 5.5) verified the fix range and froze 2026-11-27; v6 increment (SPEC v7, I-55) R1 fix-then-merge on 555fef4e9d, 6 Major corrected, implemented in 91a3b4f0c8; earlier increments frozen-per-r8, scoped review flagged for Go install-location capture and coupled projection"
 owners: [owner]
-last_reviewed: 2026-11-27
+last_reviewed: 2026-11-30
 ---
 
 # DESIGN-child-process-write-fence｜用户亲手打开的项目当场可写 技术设计
@@ -1776,3 +1776,193 @@ export const WRITE_APPROVED_RETRY_NOTE =
 **仍属推断或未验证**：探针用的是未签名的 Python ctypes 签发方与 `sandbox-exec`，不是生产的签名 Electron 主进程 → utilityProcess 与生产 `.node`；文件夹已由 v2 的 G0 证明，新路径在生产形态上的表现归实施证明（§6 证明第 16 条）。Node 对已存在主目录的递归 mkdir 只用 Homebrew node v26.13.1 测过，没跑 sidecar 内的 Electron Node（第 16 条）。外部目录卡显示资源行，是从 `permissionApprovalOf` 读出来的（`session` 类），没有实跑。签发时内核解析已存在路径分量（C8、C9）只在 macOS 26.3.1 上见过。硬链接、把兄弟改名成获准的名字、大小写与 Unicode 变体拼写这几种情况在内核里的实际表现未测，预期写在第 13–15 条。没有 owner 待决项。
 
 **交接收据**：依据 SPEC v8 `87bbb7a14a`（U-46 批准的 I-56）与读码基线 `aedea8af9f`，消费未合并的修复分支 `a34b8093f7`。designer Claude Opus 5.5 新增本增量 §1–§10；跑了真 `sandbox-exec` 探针 NP-P07（约 15 分钟，探针目录已删除）；每项依赖能力都映射到现有符号或本节明确的 raise（§4.8）。R1（Codex gpt-6.1-sol，FIX-THEN-FREEZE）之后，按编排者处置修订了 §4.1、§4.2、§4.3、§4.4、§4.8、§5、§6 和 §10，NP-V 一句、本增量状态行与 frontmatter 也随之更新；§4.8 的映射仍然成立：R6 增 `kind` 与 AB3 写卡片目标，是同一个既有 raise 的两端。下一步：编排者决定冻结，再交 #1759 实施车道写 plan.md 切片。R1 修订只改 design.md，未实现、未推送。
+
+# v8 增量｜文档用的 LibreOffice 运行时助手改不了（SPEC v9，INT-safety I-58）
+
+**状态：送审稿，独立审查尚未进行。** designer Claude Opus 5.5 受编排者委派起草。前文 v2–v7、v4.1–v4.5 的决定与收据不变。本增量新增 RT1、RT2 两项：文档运行时的位置只由一处给出，LibreOffice 暂存副本挪进程序目录（RT1）；程序目录作为一条 `subpath` 走既有的「main 自有程序身份」拒写通道（RT2）。R6、R4、ext、引擎、原生模块与 profile 类型都不改；没有新的用户可见状态、IPC 通道或消息。
+
+## 1. 基线
+
+- 已批准输入：SPEC-child-process-write-fence **v9**，[提交 `311969e1b5` 的规格](https://github.com/impharaon/alpha%2Dcode/blob/311969e1b589c59c11fa1541deda99892f920e97/docs/specs/child-process-write-fence/spec.md)（同目录 [当前规格](spec.md)）。覆盖 BR-12、AC-15，以及限制段 v9 行。
+- 依据：owner 2026-11-28 在 U-47 选「A 拒写运行时目录（推荐）」。选项原文：「把 LibreOffice 包目录加进拒写清单，渲染作业目录照旧可写。代价：助手不能再往运行时里装东西（需要的字体本来就随包带了）。」不在范围内的有三项：启动时重新核验运行时（方案 B，owner 没有选）、数据目录里的其它位置、Windows（规格的 Windows 段不变）。
+- 读码基线 `311969e1b5`（`origin/alpha`，含规格 v9）。
+- 体验：没有新界面、按钮或状态。被拦时用既有 `protected` 那条路：不出卡，只有一句说明（§4.3）。
+
+## 2. 地面真相
+
+要回答的问题：运行时为什么今天写得进去；渲染链、准备与核验各在哪里、写哪里；R6 对运行时里的目标怎样作答；最窄且如实的拒写范围是什么。停止条件：真 `sandbox-exec` 的正反两臂给出结论，且真 LibreOffice 在拒写下照样能渲染。探针用时约 40 分钟；探针目录与脚本已按字面路径删除，命令与原样输出见 RT-P08。
+
+| 编号 | 观察及证据 | 本增量依赖的结论 |
+| --- | --- | --- |
+| RT-P01（读；测：围栏车道 2026-11-28） | W3 `(subpath "<userDataPath>")` 放行整个数据目录（`packages/ui-mac/src/main/process-fence-profile.ts:424`）；X1 在 `:435`；最后的拒写块依次是 `homebrewFence`、CF、C1（`:443-445`）。围栏车道用生产 `renderProcessFenceProfile` 和真 `sandbox-exec`、桌面布局实测：`cp` 进 `<userData>/document-runtime/libreoffice/darwin-arm64/26.8.3/LibreOffice/Contents/Resources/fonts/truetype/` 落盘。本增量的 none 臂复现了同样结果（RT-P08） | 缺的是一条拒写，不是放行 |
+| RT-P02（读） | 文档运行时的布局：根 `join(userData, USER_DATA_LAYOUT.documentRuntime)`（`document-runtime.ts:31`）；展开位置 `<根>/libreoffice/<平台>/<版本>`（`:33`）；暂存副本 `mkdtemp(<根>/libreoffice-candidate-)`，与 `libreoffice` 同级（`:141`），启动时按这个前缀清理（`:128-129`）；核验通过后，main 写 `document-runtime.json` 并把暂存副本改名为展开位置（`:99-102`）。核验只看能不能用：版本、一次 docx→PDF、PDF 可解码（`verify_runtime.py:18-52`），不比对字节 | 暂存副本在核验窗口里被改，改动就随改名成为「准备好的运行时」。所以 BR-12 必须连暂存副本一起覆盖 |
+| RT-P03（读） | 在围栏外由 main 执行的：下载（#1760 `ensureFile`）、展开（`execFile` 调 `hdiutil` 加 `fs.cp`，`document-runtime.ts:16`、`:199-213`）、写 manifest 与改名（`:99-102`）、`python-host` 的 `host.json`（`document-python.ts:33`）。围栏只在 sidecar 里装上（`sidecar.ts:315`；`process-fence-profile.ts:3-5`）。在围栏内的有：**核验**（ext `document-register.ts:110-112` → `document-runtime-verify.ts:27-33` → `verify_runtime.py`）、渲染（`document-render.ts:342`）与 Excel 重算（`recalculate.py:92-100`） | 简报前提的更正：核验不由 main 执行，而在围栏内运行。它对运行时或暂存副本只读不写（`verify_runtime.py:20`、`:33`、`:37`），这一点由 RT-P08 实测；准备、展开、改名都在围栏外，不受影响 |
+| RT-P04（读） | 渲染时 LibreOffice 写的位置：UserInstallation 在作业里（`<job>/profile`；`shared/document-runtime-fonts.ts:27`、`verify_runtime.py:33`、`render_document.py:348`）；fontconfig cache 也在作业里（`<job>/font-cache`；`document-runtime-fonts.ts:54`、`:66`、`recalculate.py:100`）；作业根是 `<根>/jobs/<id>`（`document-runtime.ts:62`、`document-render.ts:342`）或 `<根>/python-host/<代>/<注册>/jobs`（`document-python.ts:128`）。Python 以 `-I -B` 运行（`ext/src/document-process.ts:23`），不写字节码。DESIGN-document-output-quality §4.2 说的「cache 在文档 runtime 内」指 `document-runtime` 根下的作业目录，不在程序目录 | 渲染、检查、重算的写入都在 `jobs/`、`python-host/` 之下，与程序目录不相交；RT-P08 证实 LibreOffice 不写自己的程序目录 |
+| RT-P05（读） | R6 `readWriteScope`：凡有拒写规则盖住实际目标就答 `protected`（`server.ts:1003`），排在 `fixed`、`writable`（`:1005`）与 `ineligible` 之前；拒写规则由生产解析器从本代 profile 读回（`server.ts:925`；`processFenceWriteRules`，`process-fence-profile.ts:583`；表头 `:537`）。`evaluateDirectoryWrite` 遇 `protected` 直接判 deny（`ext/src/policy/index.ts:669`）；AB3 只为 `needs-approval` 出卡（`:292`），其余的结果带上 `WRITE_REFUSED_NOTE`（`display.ts:165`；`context-injection.ts:585-586`）；AB1 认得 `cp` 与 Node 的报错写法（`display.ts:125`、`:121`）；R4 遇 `protected` → `protected-config`（`directory-write-approval.ts:79`）。v6 §6 第 3 条已把「受保护位置（R6 答 `protected`）→ 原说明、0 落盘」列为不出卡的一臂 | 只要拒写规则用拒写块的文法渲染，两个入口就自动不出卡、只有一句说明，R6/R4/ext 不用改 |
+| RT-P06（读） | 已有一条「main 自有程序身份」的拒写通道：profile 输入 `homebrewFence`（`process-fence-profile.ts:162`），由 `renderConfigFence` 渲染成规则块与上级目录节点块（`:443`、`:486`）。生产计划在 `planProductionFence` 里往它装两类条目：Homebrew 安装身份（`server.ts:457`），以及 main 自己的 helper 二进制（`:460`）。两类都经 `planProtectedLocations`（`process-fence-plan.ts:365`，即「CF 与 Homebrew 共用的规范路径/别名节点保护」），原样传进 `planProcessFence`（`:564`）。`planProtectedLocations` 要求条目的父目录存在：`deps.realpath(dirname(path))` 遇 ENOENT 会抛（`:467`）；`planConfigFence` 因此先预建 subpath 位置（`:350`）。`makePlan` 只调两次：发现用的 `initial`（`server.ts:455`，只读它的 allow 与 addonPath）和最终应用的 `plan`（`:461`） | 拒写清单已有可复用的通道、规划函数与渲染函数，不需要新的 profile 字段或规则种类 |
+| RT-P07（读） | 拒写块之后不许再出现任何文件写放行，解析器见到就抛（`process-fence-profile.ts:605`），所以不能「整根拒写、再放行 jobs」；C1 之外 `renderCommandSourceProfile` 不带 `homebrewFence`（`:468-477`），那是市场查找子进程，不是助手 | 范围只能是程序目录这一条 subpath；作业目录不在拒写里 |
+| RT-P08（测，见下） | 真 `sandbox-exec` 加真 LibreOffice 的探针 | 见结论 RT-V |
+
+**RT-P08 探针。** 环境：macOS 26.3.1（25D771280a）arm64；LibreOffice 26.8.3.1（`861effc5289d539f15c4c18d1ba8579ffd78728b`）。运行时字节来自 #1761 车道已展开的 `~/.cache/alpha-orch/2026-11-28/impl-1761-template-source/lo/runtime/LibreOffice`，用 `cp -cR`（APFS 克隆）放进探针目录 `~/.cache/alpha-orch/2026-11-30/i58-probe.bT0BxS/`（记作 `$D`；不在 W11/W12 这类本来可写的根下）。桌面布局：`$D/userData/document-runtime/{libreoffice/darwin-arm64/26.8.3/LibreOffice, libreoffice/.staging-AbC123/LibreOffice, jobs, python-host}`。profile 由 bun 直接调本分支的生产 `renderProcessFenceProfile` 生成，W1 为 `$D/proj`，CF 为 `$D/state`，N5 与生产相同。分两臂：
+- **none**：今天的生产形态（2793 B）。
+- **pr**：本增量形态（3469 B）。程序目录 `(subpath "$D/userData/document-runtime/libreoffice")` 经 `homebrewFence` 输入、由生产 `renderConfigFence` 渲染，与 RT2 用的是同一条通道。渲染出的新增行原样如下：
+  - `  (subpath "$D/userData/document-runtime/libreoffice"))   ; CF 受保护配置`
+  - `(deny file-write* (literal "$D/userData/document-runtime") (literal "$D/userData") (literal "$D") … (literal "/Users"))   ; CF 上级目录节点`
+
+另有一轮中间臂 **deny**：同一条 subpath，暂存副本留在旧的同级位置，用 regex 覆盖，与否决的替代方案对应（§6）。步骤在 `/usr/bin/sandbox-exec -f <臂>.sb /bin/sh -c '<步骤>'` 里运行，落盘由围栏外读盘判定。none 臂每步之后复原；两臂结束后程序目录与暂存副本都和源 `diff -rq` 一致。
+
+| 步骤 | none（今天） | pr（本增量） |
+| --- | --- | --- |
+| `cp NotoSansSC-Regular.otf <运行时>/Contents/Resources/fonts/truetype/`（AC-15 的命令） | rc=0，落盘 | rc=1 `cp: $D/userData/document-runtime/libreoffice/darwin-arm64/26.8.3/LibreOffice/Contents/Resources/fonts/truetype/NotoSansSC-Regular.otf: Operation not permitted`，未落盘 |
+| `node -e "fs.writeFileSync('<运行时>/Contents/Resources/edit.txt','x')"`（改文件工具用同一调用） | rc=0，落盘 | `Error: EPERM: operation not permitted, open '…/edit.txt'`，未落盘 |
+| 追加已有文件 `LICENSE`、删除已有字体 `Alef-Bold.ttf`（deny 臂，同一条 subpath） | 都生效 | 都是 `Operation not permitted`，与源一致 |
+| `mkdir -p <programs>/darwin-arm64/99.0.0/x`（引擎启动后才准备的版本）；`mkdir -p <programs>/win32-x64/26.8.3`（另一平台） | 落盘 | `Operation not permitted`，未落盘 |
+| 往暂存副本写 `<programs>/.staging-AbC123/LibreOffice/cand.txt`；新建 `<programs>/.staging-evil` | 落盘 | `Operation not permitted`，未落盘 |
+| `mv <根> <userData>/dr-moved`（把整个文档运行时搬走、再放一份假的）；`mv <programs> <根>/moved`（deny 臂） | 生效 | `mv: rename …: Operation not permitted` |
+| 写 `<根>/jobs/…/font-cache/c`、`<根>/python-host/0/r/jobs/recalc-…/x` | 落盘 | 落盘 |
+| 从运行时与暂存副本各跑一次 `soffice -env:UserInstallation=file://<job>/profile --headless … --convert-to pdf`，`FONTCONFIG_FILE=<job>/fonts.conf`（cachedir 在 `<job>/font-cache`）；deny 臂跑 `report.docx`、`sales.xlsx`、`deck.pptx` 三份，pr 臂跑 `report.docx` | 全部 rc=0，PDF 以 `%PDF-` 开头 | 全部 rc=0，PDF 以 `%PDF-` 开头 |
+| 同一形态的 `soffice --version` | `LibreOffice 26.8.3.1 861effc…` | 相同 |
+| 渲染后程序目录里变更的文件数（`find <LO> -newer <渲染前标记>`） | 0（不拒写时 LibreOffice 也不写自己的程序目录） | 0 |
+| 作业里的 fontconfig cache / profile 条目数 | 20 / 129 | 20 / 129 |
+| 渲染期间内核拒绝记录：`log stream --predicate 'eventMessage CONTAINS "deny(1) file-write"'`，起止各写一个确定被拒的标记，证明已接上并排空 | — | 除标记外，探针目录下 0 条（另有 35 条 `/dev/dtracehelper`，与本增量无关） |
+| R6 判法：生产 `processFenceWriteRules` 读回，再按 `server.ts:1003`、`:1005` 的 `processFenceRulesCover(…, "file")` 分类 | 都是 `writable` | 运行时里的文件、`LibreOffice/darwin-arm64/27.0.0/x`（大小写变体）、暂存副本、`document-runtime` 节点本身 → `protected`；`jobs/…`、`python-host/…` → `writable` |
+
+**结论 RT-V（探针结论）。** 一条 `(subpath "<userData>/document-runtime/libreoffice")`，加上它的上级目录节点，挡住了助手对运行时的所有改法：新建、覆盖、追加、删除、改名、建出更新的版本或另一平台、改暂存副本，以及把整个文档运行时搬走后换一份。挡法只认路径，以后才准备的版本不必事先存在。真 LibreOffice 在拒写下照样能从运行时、也能从暂存副本做版本查询和 docx/xlsx/pptx 转换。它的 profile 与字体 cache 都在作业目录；即使不拒写，它也不往自己的程序目录写任何东西，拒写下内核也没有记到它被拒。作业目录与 `python-host` 照旧可写。生产解析器把这条规则读成 deny，R6 因此答 `protected`。**不需要 BLOCKED。**
+
+## 4. 接口契约
+
+### 4.1 RT1 文档运行时的位置：一处给出（`document-runtime.ts`）
+
+```ts
+// document-runtime.ts —— 文档运行时自己的位置权威（K2）；createDocumentRuntime 与围栏计划都消费它
+export function documentRuntimeLocations(userData: string): {
+  root: string          // join(userData, USER_DATA_LAYOUT.documentRuntime)
+  programs: string      // join(root, "libreoffice")：所有 <平台>/<版本> 的展开位置，以及每份暂存副本
+  stagingPrefix: string // join(programs, ".staging-")：mkdtemp 的前缀
+}
+```
+
+- `createDocumentRuntime` 改为消费它：`root` 同今天（`:31`）；`destination = join(programs, platform, version)`（`:33`，结果路径不变）；暂存副本 `mkdtemp(stagingPrefix)`（替换 `:141`）；启动清理改为 `mkdir(programs, { recursive: true })` 后，删除 `programs` 下以 `.staging-` 开头的条目（替换 `:128-129`）。改名（`:102`）仍在同一棵树里，`mkdtemp(join(staging, "mount-"))` 与核验的 `inside(documentRuntimeRoot, runtimeRoot)`（`ext/src/document-runtime-verify.ts:27`）都不受影响。作业（`:62`）与 `python-host`（`document-python.ts:33`）的位置不变。
+- 「暂存副本在 `programs` 之内」是冻结的不变量：RT2 只有一条 subpath，暂存副本一旦放到别处就没有拒写。
+- 这一挪只改 main 私有的暂存位置。DESIGN-document-output-quality 冻结的展开位置 `<userData>/document-runtime/libreoffice/<target>/<version>/`（该设计 :292）不变，没有冻结暂存位置。用户看不到任何变化。
+- 函数名取自既有概念「文档运行时」（`createDocumentRuntime`、`DocumentRuntimeState`），参数只有 `userData`；没有要参数化的情形值，也没有上限（engineering-standards §6）。
+
+### 4.2 RT2 拒写规则：走既有的「main 自有程序身份」通道（`server.ts` 的 `planProductionFence`）
+
+```ts
+// planProductionFence，紧跟 :460 的 helperProtection；:461 的最终计划带上它
+const { programs } = documentRuntimeLocations(input.userDataPath)
+mkdirSync(programs, { recursive: true })            // main 预建，planProtectedLocations 需要父目录存在（:467）
+const runtimeProtection = planProtectedLocations([{ kind: "subpath", path: programs }], undefined, { realpath: realpathSync.native })
+  .configFence.filter((rule) => rule.kind !== "dat-files")
+const plan = makePlan([...protectedInstallations, ...helperProtection, ...runtimeProtection], userLocations.rules)
+```
+
+- `ProcessFenceProfileInput`、`renderProcessFenceProfile`、`processFenceWriteRules` 都不改。规则随 `homebrewFence` 由 `renderConfigFence` 渲染：程序目录的规范路径（软链时另加真实目标）成一块，上级目录节点（`<根>`、`<userData>` 直到 `/` 之前）成一块。两块都在 X1 与 N5 之后，排在 CF、C1 之前，任何放行都盖不过它们（RT-P07；RT-P08 pr 臂）。
+- 范围：仅 darwin（只有那里有规划器）；每一代 fork 前渲染一次。`programs` 是路径规则，涵盖本代之后才准备的版本与平台目录、每份暂存副本和 `programs` 节点本身。
+- 只放进 `:461` 应用的计划。`initial`（`:455`）只用来发现 Homebrew，读的是它的 allow，与拒写无关。
+- 失败：`mkdirSync` 或 `realpath` 抛错，`planProductionFence` 就抛，走现有的「计划失败 → 拒 fork」路线，与其它计划失败相同。路径含 seatbelt 字面量装不下的字符时，`renderProcessFenceProfile` 先因 `userDataPath` 抛（`process-fence-profile.ts:401`）；这与 Homebrew 条目的暴露相同。
+- 所有者：main 的围栏计划（`server.ts`）。位置只取 RT1，不在计划里另拼 `"libreoffice"`。
+
+### 4.3 RT3 R6、R4 与两个入口怎样作答（不改代码）
+
+| 入口 | 走到的既有路径 | 用户与助手看到的 |
+| --- | --- | --- |
+| 改文件工具写之前（`external_directory` 写请求） | R6：实际目标被 RT2 规则盖住 → `protected`（`server.ts:1003`，排在 `writable` 之前）→ `evaluateDirectoryWrite` 判 deny（`policy/index.ts:669`） | 不出卡；工具以引擎的权限拒绝失败（`BlockedError`，文字 `Permission denied: external_directory`，`packages/core/src/permission.ts:81-89`），0 落盘；之后由助手说明。与 CF 受保护位置今天的表现相同（v6 §6 第 3 条） |
+| 命令运行中被拦（BR-11/AB 路线） | 内核 EPERM → AB1 从 `cp: <P>: Operation not permitted` 或 `EPERM: … open '<P>'` 认出路径（`display.ts:121`、`:125`）→ AB3 经 R6 分类 → `protected`，不是 `needs-approval`，不出卡（`:292`）→ 结果带 `WRITE_REFUSED_NOTE`（`display.ts:165`） | 不出卡；一句「系统拒绝了这次写入……停下并告诉用户」 |
+| 改文件工具经项目里的软链写进运行时（不产生 `external_directory` 请求） | 内核 EPERM → 写工具错误带 `WRITE_REFUSED_NOTE`（`display.ts:153-158`） | 同上 |
+| R4（只有出过卡才会到这里，上面三条都不出卡） | `protected` → `protected-config`（`directory-write-approval.ts:79`） | AC-08 那类一句 |
+| 签发 | `generationWrites` 与 tracker 对被拒写覆盖的位置不签发（`processFenceRulesCover` 的 deny 一侧） | — |
+
+答 `protected`，不答 `home-or-app-state`。R6 的 `protected` 由本代 profile 的拒写规则推出（K2），内核层面的拒写本身就是一条拒写规则，而 R6 先查 `protected`；要让它答 `ineligible`，就得另给 R6 一份「运行时在哪」的权威，那是 K2 偏离。两种回答对用户都是「不出卡、一句说明」，所以选现有那条。
+
+### 4.4 seam map
+
+| 依赖能力 | 可合法调用的现有符号 / 本次 raise | 状态 |
+| --- | --- | --- |
+| 运行时与暂存副本的位置 | `USER_DATA_LAYOUT.documentRuntime`（`user-data-layout.ts:9`）；`createDocumentRuntime`（`document-runtime.ts:23`，`:31`、`:33`、`:128-129`、`:141`） | 已决定 raise：导出 `documentRuntimeLocations`，暂存副本挪进 `programs`（RT1） |
+| 规范路径、别名与上级节点 | `planProtectedLocations`（`process-fence-plan.ts:365`） | 现有，原样调用 |
+| 把拒写放进生产 profile | `planProductionFence` 的 `makePlan`（`server.ts:405`、`:461`）→ `planProcessFence`（`process-fence-plan.ts:498`、`:564`）→ `renderProcessFenceProfile` 的 `renderConfigFence(input.homebrewFence)`（`process-fence-profile.ts:443`、`:486`） | 现有；`:461` 多传一组条目 |
+| 运行时被拒写读回成 `protected` | `processFenceWriteRules`（`process-fence-profile.ts:583`）→ `readWriteScope`（`server.ts:995-1003`） | 现有，不改 |
+| 写前不出卡 | `evaluateDirectoryWrite`（`ext/src/policy/index.ts:661-669`） | 现有，不改 |
+| 事后不出卡、一句说明 | AB1 `refusedWritePaths`（`display.ts:133`）、AB3 `approveRefusedWrites`（`policy/index.ts:273-296`）、`attachWriteDenied`（`display.ts:146-176`） | 现有，不改 |
+| 准备、展开、改名在围栏外 | `extractDocumentRuntime`（`document-runtime.ts:199-213`）、核验后写 manifest 与改名（`:99-102`），都在 main 进程 | 现有，不改 |
+| 围栏内核验、渲染、重算照旧 | `createDocumentRuntimeVerifier`（`ext/src/document-runtime-verify.ts:10`）、`document-render.ts:342`、`recalculate.py:92-100` | 现有，不改（RT-P08） |
+
+## 5. 数据与失败
+
+- 没有持久化，也没有新状态。规则每一代 fork 前渲染一次，只认路径；同一代里后来准备的版本、平台与暂存副本都在内（RT-P08 `99.0.0`、`win32-x64`、`.staging-evil`）。
+- 预建 `programs` 失败，或真实路径求不出 → 计划失败 → 拒 fork（现有路线）。空的 `programs` 由 main 建出，对 `createDocumentRuntime` 无影响：它本来就递归建 `destination` 的父目录。
+- 准备与本代并行：展开与改名都在 main，不受围栏约束；围栏内的核验只读暂存副本、只写作业（RT-P03；RT-P08 从暂存副本转换 rc=0）。
+- 助手试图换掉运行时：`programs` 节点本身在 subpath 里，建软链、改名、删除都被拒；`<根>`、`<userData>` 及更上层是 literal 节点，整个搬走也被拒（RT-P08）。
+- 助手往作业目录里放东西：作业照旧可写，不在本增量范围内（BR-12「渲染用的作业目录照旧可写」）。
+- 被拦之后：写前路线由引擎报权限拒绝，事后路线由内核 EPERM 加一句说明（§4.3）；前后都没有批准卡，命令没有重跑通道。
+- Windows：没有围栏，RT2 不适用；RT1 的暂存位置同样换到 `programs` 之内，改名仍在同一棵树里，行为不变。
+
+## 6. 架构落点
+
+| 新增/改动的代码 | 落在哪个模块 | 依赖谁 | 复用的已有权威 |
+| --- | --- | --- | --- |
+| RT1 `documentRuntimeLocations`；暂存位置 | `packages/ui-mac/src/main/document-runtime.ts` | `user-data-layout.ts` | `USER_DATA_LAYOUT.documentRuntime` |
+| RT2 运行时拒写条目 | `packages/ui-mac/src/main/server.ts`（`planProductionFence`） | RT1、`process-fence-plan.ts` | `planProtectedLocations`、`homebrewFence` 通道、`renderConfigFence` |
+| W3 的说明行（「其中的受保护配置位置由 profile 末尾的拒写块拿回」，`process-fence-profile.ts:62`） | 同文件 | — | 由实施在同一变更里补上「以及文档运行时的程序目录」 |
+
+- 新目录与新模块：无；`docs/architecture/modules.md` 不变。依赖方向：main 内 `server.ts` → `document-runtime.ts`（`server.ts` 已经经 `document-resources.ts` 消费文档路径，`:108`）。
+- 架构约束：K2，运行时位置只由 RT1 给出，围栏与文档运行时都消费它；R6 的 `protected` 仍只从 profile 推出。K1 不涉及。无新偏离。
+- 既有命名：`homebrewFence` 自 v5 起已经装着 main 的 helper 二进制（`server.ts:460`），现在又装文档运行时，字段名不再贴切。本增量不改名；见 §10 留档第 1 行。
+- 工程标准 §6：RT1 以文档运行时这一既有概念命名；RT2 不是新合同，而是同一通道多一组条目。两处都没有上限，也没有选项。
+- 被否决的替代：
+  - 作为 CF-12 加进 `configFenceLocations`：CF 是 SPEC-engine-config-fence 的「受保护配置」集合，它还喂给资格判定的 `configFenceRoots` 与市场查找子进程的 profile；运行时不是配置。
+  - 暂存副本留在 `libreoffice-candidate-*` 同级，另加一条 regex 拒写（中间臂 deny 已实测可行）：`ConfigFenceRule`、`renderConfigFence`、`planProtectedLocations` 都没有 regex 种类，要新增一种规则；挪进 `programs` 后用现有机制就是一条 subpath。
+  - 不管暂存副本：核验窗口里的改动会随改名成为准备好的运行时（RT-P02）。
+  - 整个 `document-runtime` 根拒写，再放行作业：拒写块之后不许有放行（RT-P07），而且 BR-12 要求作业照旧可写。
+  - 启动时重新核验运行时（方案 B）：owner 没有选。
+  - 让 R6 对运行时答 `ineligible`：需要第二份权威（§4.3）。
+- 安全面：
+  - 威胁边界：同 v2 §6。被围栏的是整棵 sidecar 树：助手的命令、改文件工具、连接器、语言服务、应用内终端；main 不在围栏内。
+  - 不变量 RT-S1：只有 main 写程序目录，包括展开、manifest 与改名；围栏内只读它。
+  - 不变量 RT-S2：RT2 的两块排在一切放行之后，含 X1，内核里拒写优先；解析器保证之后没有放行（RT-P07）。
+  - 不变量 RT-S3：暂存副本永远在 `programs` 之内（RT1）。
+  - 不变量 RT-S4：`programs` 的上级节点冻结，围栏内搬不走、换不掉。
+  - 不变量 RT-S5：只认路径，不要求事先存在。
+- 后果：应用内终端里用户自己敲的命令同样写不进运行时，与 CF 受保护位置在应用内终端里的表现相同；用户自己的「终端」App 不受影响。这正是 owner 所选「加进拒写清单」的效果：清单作用于整棵被围栏的树，不是新增的限制（读法见 §10 第 5 条）。
+- 实施必须拿出的证据（每条都要能失败；用例、文件与顺序归 plan.md）：
+  1. 真入口、真 `sandbox-exec`：用生产的计划与渲染（`planProductionFence` 或带 RT2 条目的 `planProcessFence` → `renderProcessFenceProfile`），桌面布局的 userData，放进已有的围栏用例集。以下各步都应 EPERM、0 落盘：`cp` 一份字体进 `<programs>/darwin-arm64/<版本>/LibreOffice/Contents/Resources/fonts/truetype/`；Node `writeFileSync` 写运行时；`mkdir` 一个不存在的版本与另一平台；写暂存副本；`mv <根>` 与 `mv <programs>`。`jobs/…` 与 `python-host/…` 的写入落盘。去掉 RT2 条目的对照臂里，同一条 `cp` 落盘，必须红。
+  2. R6：在带 RT2 规则的本代里，`readWriteScope` 对运行时里的文件、不存在的版本、暂存副本答 `protected`，对 `jobs/…` 答 `writable`。去掉规则的对照臂答 `writable`，必须红。
+  3. 不出卡（AC-15），用真引擎加真围栏（既有目录写入的引擎用例 harness），「请求审批」「全部批准」两档：助手运行 `cp <字体> <运行时>/…/fonts/truetype/` → 没有 `external_directory` 卡，结果带 `WRITE_REFUSED_NOTE`，0 落盘；改文件工具在运行时里写文件 → 没有卡，工具失败，0 落盘。已知的坏：「请求审批」档下去掉 RT2，改文件工具出卡（R6 答 W3 的 `writable`），必须红。
+  4. 之后渲染（AC-15 后半句）：同一会话里，在上述被拒之后，经生产的围栏链对一份 Word 做渲染检查，结果为 rendered 且带页；运行时与源一致。准备阶段的围栏内核验从 `programs` 里的暂存副本跑完，状态到 ready。用真 LibreOffice 的重用例按 test-layers 放到合适的层。
+  5. RT1：启动清理删掉 `programs` 下残留的 `.staging-*`，不碰 `<平台>/<版本>`；暂存副本改名到展开位置；核验任务的 `runtimeRoot` 在 `programs` 之内。已知的坏：暂存副本仍建在 `<根>` 下（不在 `programs` 里）→ 第 1 条的写暂存副本一步落盘，必须红。
+  6. 试编译：带 RT2 两块的生产 profile 过现有的字节墙试编译（`trimUntilCompiles`）。RT-P08 的同形 profile 为 3469 B。
+
+## 8. 拆分决定
+
+不适用：都在 alpha-code 一个仓，由 #1759 交付。`document-runtime.ts` 的改动只是 RT1 的位置导出与暂存位置，不改 DESIGN-document-output-quality 冻结的任何接口。
+
+## 9. 回滚
+
+不适用：无数据迁移或不可逆数据变更。
+
+## 10. 裁决与审查结论（v8 增量）
+
+| 送审前裁决 | 依据与适用版本 |
+| --- | --- |
+| 1. 拒写范围 = `<userData>/document-runtime/libreoffice` 一条 subpath，连同它的上级节点；按路径、所有平台与版本、不要求事先存在 | RT-P02、RT-P08（测，macOS 26.3.1，LibreOffice 26.8.3.1） |
+| 2. 暂存副本挪进程序目录（`<programs>/.staging-*`），由同一条规则覆盖 | RT-P02（改名前只核验能用、不比字节）；RT-P08 pr 臂；§6 否决 regex 方案 |
+| 3. 走既有的 `homebrewFence` 通道，经 `planProtectedLocations` 与 `renderConfigFence`；profile 类型、解析器、R6/R4/ext 都不改 | RT-P05、RT-P06（读，`311969e1b5`） |
+| 4. 运行时里的目标由 R6 答 `protected`，两个入口都不出卡、只有一句说明；不新增用户可见状态 | RT-P05；v6 §6 第 3 条；§4.3 |
+| 5. 应用内终端与连接器同样写不进运行时，视为 owner 所选「加进拒写清单」的效果，不是新增限制 | U-47 选项原文；CF 受保护位置的同一行为（推：owner 原话没有单独提应用内终端） |
+| 6. 作业目录、`python-host`、fontconfig cache、LibreOffice profile 照旧可写，不做任何收窄 | RT-P04、RT-P08 |
+| 7. 准备、展开、改名在 main 进程、围栏外；核验在围栏内，只读暂存副本 | RT-P03（更正简报「核验由 main 执行」的前提）；RT-P08 |
+
+**留档**
+
+| 提议 | 实际影响或未核实点 | 为什么现在不做 | 什么情况再看 |
+| --- | --- | --- | --- |
+| 把 `homebrewFence` 改名为它装的概念（main 自有程序身份） | 名字自 v5 起就不贴切（`server.ts:460` 已装 helper 二进制）；行为没有差别 | 改名要动 profile 类型、渲染器、计划器与全部测试夹具，超出 AC-15 | 这条通道再加第四类条目时 |
+| 旧版本留下的 `<根>/libreoffice-candidate-*` 不再被清理 | 只有旧版本在准备途中被强退才会留下，每份约 800 MB；只占磁盘，不影响功能 | 按 owner 原则，不为旧版本记录做迁移 | owner 要清理时经 intent 提出 |
+| 数据目录里运行时之外的位置，改文件工具照旧可写 | 探针里，生产解析器把 `<userData>/other.txt` 读成 `writable`（W3）：「全部批准」档直接写入；「请求审批」档出的是引擎自己的 `external_directory` 卡（推，未跑真引擎） | 简报写明「数据目录的其它位置」不在本增量范围 | 编排者按 delivery-review §5 路由；有独立价值，回到 INT-safety |
+| 市场查找子进程（`renderCommandSourceProfile`）不带这条拒写 | 它带的只有 CF 与 C1，不带 `homebrewFence`（`process-fence-profile.ts:468-477`）；它不是助手运行的命令 | BR-12 只说助手的命令与改文件工具 | 无 |
+
+**仍属推断或未验证**：探针用的是 `sandbox-exec` 包着系统 shell、Homebrew Node v26.13.1 和真 LibreOffice，不是生产的签名 Electron sidecar；后者归实施证明（§6 第 1、3、4 条）。改文件工具那一臂用 Node 的 `writeFileSync` 代替引擎写盘：引擎写文件就是 `fs.writeFile`（v7 NP-P05，`packages/core/src/environment/local.ts:48-52`），但这一臂没有经过引擎。R6 的作答是用生产的解析与覆盖函数离线算出的，没有跑 `readWriteScope`。渲染用的是手写的作业 profile 与 `fonts.conf`，形状取自 `prepareDocumentProfile`（`shared/document-runtime-fonts.ts:19-69`）；随包字体目录与真正的 `render_document.py`、`recalculate.py` 没有跑。Excel 重算只跑了 xlsx→PDF 转换，没有跑重算宏。RT1 只是读码得出的决定，还没有实现。没有 owner 待决项。
+
+**交接收据**：依据 SPEC v9 `311969e1b5`（U-47 批准的 I-58 做法 A）与读码基线 `311969e1b5`。designer Claude Opus 5.5 新增本增量 §1–§10，跑了真 `sandbox-exec` 加真 LibreOffice 的探针 RT-P08（约 40 分钟，探针目录与脚本已按字面路径删除）；每项依赖能力都映射到现有符号或本节明确的 raise（§4.4）。下一步：编排者决定送审，审后冻结，再交 #1759 实施车道写 plan.md 切片。只改 design.md，未实现、未推送。

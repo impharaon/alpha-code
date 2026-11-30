@@ -71,8 +71,14 @@ const UPSTREAMS = [
     // #1686 / platform#582:前移到平台合并提交 491707f,拿到云任务表单预检的 `AccountStatusV1`
     // 与它的 producer fixture(真路由 + 真 accountApp 采集)。3f2f0dd..491707f 之间已钉文件里只有 wire
     // schema 变,且只增 $defs、不改既有定义 —— 桌面已经在解码的形状一个都没动。
-    repo: "jinjunnn/alpha-platform",
-    commit: "491707fc72694506ca9bd4af24f1daaeb06a2438",
+    //
+    // #1851:前移到平台主线 7b5e4fd,吞下 491707f..7b5e4fd 之间的 wire schema 变更 —— `AccountStatusV1` 的
+    // `tool.video_understand` reserve、11 个视频/供应商拒码、`PriceSnapshotV1.video_understanding` 与
+    // `usage_status="void"`(桌面此前解码线上视频预检即抛 ContractIncompatibleError)。已钉文件里只有 wire schema、
+    // account-status 与 byok-catalog 的 producer fixture 变;byok-catalog 那份不在本 pin。视频理解独立契约仍按
+    // ADR-039 走自己的 pin,本 pin 不混动它。仓库属主一并由旧属主 jinjunnn 改为 impharaon。
+    repo: "impharaon/alpha-platform",
+    commit: "7b5e4fdb35a6fbd095de934399c9f5cc9313f45d",
     lock: "alpha-platform-contract.lock.json",
     vendor: "vendor/alpha-platform",
     sourceEnv: "CODEPUPPY_PLATFORM_CONTRACT_SOURCE",
@@ -143,8 +149,11 @@ const UPSTREAMS = [
     // 与它逐行一致)。桌面远端名表 ⊆ 这份清单由 ui-mac `cloud-remote-names-pin.test.ts` 断言;读的是本 pin
     // 的字节,不是手抄名单。源:alpha-platform PR #567(分支 feat/560-short-tool-names)的 239a7cb —— 平台
     // 维护窗口内以 merge commit 合入,SHA 保持可达;合入后不必重钉,工具集再变才重钉。
-    repo: "jinjunnn/alpha-platform",
-    commit: "239a7cb9f85d618ce3e00bffb70c984960fd306a",
+    //
+    // #1851:前移到平台主线 7b5e4fd(239a7cb 之后 `dispatch` 增 `video-understanding` kind、`account_status` 增 task 取值);
+    // 仓库属主一并改为 impharaon。
+    repo: "impharaon/alpha-platform",
+    commit: "7b5e4fdb35a6fbd095de934399c9f5cc9313f45d",
     lock: "alpha-platform-cloud-mcp.lock.json",
     vendor: "vendor/alpha-platform-cloud-mcp",
     sourceEnv: "CODEPUPPY_PLATFORM_CLOUD_MCP_SOURCE",

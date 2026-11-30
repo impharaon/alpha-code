@@ -54,6 +54,30 @@ test("official MCP recipes decode and reject tampered definitions and secret req
   }
 })
 
+test.each([
+  { transport: "stdio", field: "forwardEnvironment", value: [{ name: "NODE_OPTIONS", source: "local" }] },
+  { transport: "stdio", field: "floatingVersion", value: { commandIndex: 2, token: "@bytebase/dbhub@1.5.0" } },
+  { transport: "stdio", field: "cwd", value: ["workdir"] },
+  { transport: "stdio", field: "timeoutMs", value: 1000 },
+  { transport: "stdio", field: "timeouts", value: { startupMs: 1000 } },
+  { transport: "http", field: "timeoutMs", value: 1000 },
+  { transport: "http", field: "timeouts", value: { catalogMs: 1000 } },
+  { transport: "sse", field: "timeoutMs", value: 1000 },
+  { transport: "sse", field: "timeouts", value: { catalogMs: 1000 } },
+])("official $transport recipe rejects extra $field", ({ transport, field, value }) => {
+  const entry = transport === "stdio"
+    ? { kind: "mcp", transport, officialRecipe: samples.dbhub.behavior.officialRecipe,
+      command: samples.dbhub.behavior.command.map(token => [token]), environment: samples.dbhub.behavior.environment }
+    : { kind: "mcp", transport, officialRecipe: samples.github.behavior.officialRecipe, url: [samples.github.behavior.url],
+      headers: { Authorization: ["Bearer ", { secret: "GITHUB_PERSONAL_ACCESS_TOKEN" }],
+        "X-MCP-Toolsets": [samples.github.behavior.headersTemplate["X-MCP-Toolsets"]],
+        "X-MCP-Readonly": [samples.github.behavior.headersTemplate["X-MCP-Readonly"]] } }
+  const secret = transport === "stdio" ? "DSN" : "GITHUB_PERSONAL_ACCESS_TOKEN"
+  expect(codes(samplePackage({ ...entry, [field]: value }, secret))).toContain("schema")
+  // The execution options remain available to ordinary MCP definitions.
+  expect(decodePluginPackageV2(samplePackage({ ...entry, officialRecipe: undefined, [field]: value }, secret)).ok).toBe(true)
+})
+
 test("cloud form entries decode published image behavior and reject invalid fields", () => {
   const entry = { kind: "cloud", behavior: samples.image }
   expect(decodePluginPackageV2(samplePackage(entry)).ok).toBe(true)
@@ -88,6 +112,19 @@ test("cloud entries preserve all live catalog input contracts and budgets", () =
       { ...entry.behavior, fields: [] },
     ]) expect(decodePluginPackageV2(samplePackage({ ...entry, kind: "cloud", behavior })).ok).toBe(false)
   }
+})
+
+test.each([
+  { name: "duplicate input field", behavior: { inputContract: [samples.legacy[0]!.behavior.inputContract[0], samples.legacy[0]!.behavior.inputContract[0]] } },
+  { name: "empty disclosure", behavior: { upstreamData: [""] } },
+  { name: "overlong disclosure", behavior: { upstreamData: ["x".repeat(501)] } },
+  ...(["max_iter", "max_tokens", "max_wall_clock_sec"] as const).map(key => ({ name: "default exceeds " + key,
+    behavior: { budgetDefaults: { ...samples.legacy[0]!.behavior.budgetDefaults, [key]: samples.legacy[0]!.behavior.budgetLimits[key] + 1 } } })),
+])("legacy cloud rejects $name", ({ behavior }) => {
+  const entry = { ...samples.legacy[0]!, kind: "cloud" }
+  expect(codes(samplePackage({ ...entry, behavior: { ...entry.behavior, ...behavior } }))).toContain("schema")
+  expect(decodePluginPackageV2(samplePackage({ ...entry, behavior: { ...entry.behavior,
+    budgetDefaults: entry.behavior.budgetLimits, upstreamData: ["x".repeat(500)] } })).ok).toBe(true)
 })
 
 test("V2 real package and all preserved subtypes round-trip through canonical JSON", () => {

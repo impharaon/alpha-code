@@ -510,7 +510,7 @@ describe("#1662 合并后的树上有权威没握住 ⇒ 判官步或证明步�
     const fx = judgeFixture(ONE_SHORT)
     const run = runSteps(fx, WITH_JUDGE)
     expect(run.failedAt, run.output).toBe(JUDGE)
-    expect(run.output).toContain("实际 1 条 < 登记 2 条")
+    expect(run.output).toContain("实际 1 条 < 期望 2 条")
     expect(bundleProduced(fx)).toBe(false)
 
     const bare = 'cd packages/ext && bun test src/policy/authority-registry.test.ts\n'
@@ -553,7 +553,7 @@ describe("#1662 合并后的树上有权威没握住 ⇒ 判官步或证明步�
 
 // ── `#1662` I-02:权威失去通过的证明 ⇒ 证明步中止 ─────────────────────────────────────────────
 // 夹具里放合成登记册与合成证明文件,外加生产的 scripts/assert-authority-proofs.sh 与 bun-test-floor.sh 原样副本;
-// 证明文件清单只来自登记册 JSON,条数只来自夹具的 gate-files.tsv —— 改登记册即改判决,证明清单没有第二份。
+// 证明文件清单只来自登记册 JSON —— 改登记册即改判决,证明清单没有第二份。
 
 const PROOF_A = "packages/ext/src/policy/proof-a.test.ts"
 const PROOF_B = "packages/core/test/proof-b.test.ts"
@@ -561,7 +561,7 @@ const PROOF_RETIRED = "packages/ext/src/policy/proof-retired.test.ts"
 const passing = (name: string) => judgeSource([`test("${name}", () => expect(1).toBe(1))`])
 const failing = (name: string) => judgeSource([`test("${name}", () => expect("proof broke").toBe("held"))`])
 
-function proofFixture(opts: { b?: string | null; registerB?: boolean; extraEntries?: object[] } = {}): Fixture {
+function proofFixture(opts: { b?: string | null; extraEntries?: object[] } = {}): Fixture {
   const entries = [
     { id: "auth-a", decision: "a", tests: [{ file: PROOF_A, name: "holds a" }] },
     { id: "auth-b", decision: "b", tests: [{ file: PROOF_B, name: "holds b" }] },
@@ -569,11 +569,9 @@ function proofFixture(opts: { b?: string | null; registerB?: boolean; extraEntri
     { id: "auth-retired", decision: "r", tests: [{ file: PROOF_RETIRED, name: "gone" }], retired: { quote: "不要了", date: "2026-11-09", by: "owner" } },
     ...(opts.extraEntries ?? []),
   ]
-  const rows = [gateRow("2"), `1\tpackages/ext\tsrc/policy/proof-a.test.ts\t-\tfixture\n`]
-  if (opts.registerB !== false) rows.push(`1\tpackages/core\ttest/proof-b.test.ts\t-\tfixture\n`)
   const files: Record<string, string> = {
     [JUDGE_FILE]: judgeSource(GREEN),
-    "scripts/gate-files.tsv": rows.join(""),
+    "scripts/gate-files.tsv": gateRow("2"), // 判官步(sync-upstream.yml)读它的条数;证明步不读
     "scripts/bun-test-floor.sh": readFileSync(resolve(REPO_ROOT, "scripts/bun-test-floor.sh"), "utf8"),
     "scripts/assert-authority-proofs.sh": readFileSync(resolve(REPO_ROOT, "scripts/assert-authority-proofs.sh"), "utf8"),
     "docs/architecture/codepuppy-authority-registry.json": `${JSON.stringify({ anchor: { takeoverListRevision: "x" }, entries }, null, 2)}\n`,
@@ -596,7 +594,7 @@ describe("#1662 I-02 权威失去通过的证明 ⇒ 证明步中止,点名权�
     const bad = proofFixture({ b: failing("holds b") })
     const failed = runSteps(bad, WITH_PROOFS)
     expect(failed.failedAt, failed.output).toBe(PROOFS)
-    expect(failed.output).toContain(`::error title=authority proof failed::auth-b —— 证明测试没通过(或没跑满 1 条):${PROOF_B}`)
+    expect(failed.output).toContain(`::error title=authority proof failed::auth-b —— 证明测试没通过(或一条都没跑):${PROOF_B}`)
     expect(failed.output, "绿的那项被误点名").not.toContain("authority proof failed::auth-a")
     expect(bundleProduced(bad), "证明红了却产出了推送包").toBe(false)
 
@@ -620,17 +618,12 @@ describe("#1662 I-02 权威失去通过的证明 ⇒ 证明步中止,点名权�
     expect(run2.output).toContain("authority proof missing::auth-new")
   })
 
-  test("证明文件没在 gate-files.tsv 登记、或少跑了一条 ⇒ 中止并点名(条数无从核对 / 被 skip 掉)", () => {
-    const unregistered = proofFixture({ registerB: false })
-    const run = runSteps(unregistered, WITH_PROOFS)
-    expect(run.failedAt, run.output).toBe(PROOFS)
-    expect(run.output).toContain("::error title=authority proof unregistered::auth-b")
-
+  test("证明文件一条都没跑(整文件 skip) ⇒ 中止并点名(bun 对跑 0 条也 exit 0)", () => {
     const skipped = proofFixture({ b: judgeSource(['test.skip("holds b", () => expect(1).toBe(1))']) })
-    const run2 = runSteps(skipped, WITH_PROOFS)
-    expect(run2.failedAt, run2.output).toBe(PROOFS)
-    expect(run2.output).toContain("实际 0 条 < 登记 1 条")
-    expect(run2.output).toContain("authority proof failed::auth-b")
+    const run = runSteps(skipped, WITH_PROOFS)
+    expect(run.failedAt, run.output).toBe(PROOFS)
+    expect(run.output).toContain("低于下界 1")
+    expect(run.output).toContain("authority proof failed::auth-b")
   })
 })
 

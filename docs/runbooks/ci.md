@@ -20,7 +20,7 @@ gate run
 
 **轻量门(只改文档类文件的 push)**:一次 push 的全部改动都落在 [`.gate-light`](../../.gate-light) 圈定的文档类路径里(外加 `*.md`,扣除 `!` 行标出的 PR 测试输入)时,`gate` 跑 [`bin/check-light`](../../bin/check-light)(约 10 秒)而不是全量门,通过后照样签 `check`。它跑三件事:NUL 字节闸、改动 Markdown 的相对链接(这两个的函数体在 [`scripts/docs-gates.sh`](../../scripts/docs-gates.sh),全量门的 `[3/14]` / `[8/14]` 调的是同一份),以及五个输入在文档或旧名登记表里的测试(`old-name-scan`、`naming-migration-wiring`、`local-gate-parity`、`network-egress-disclosure`、`gate-file-registry`;清单在同一个文件里)。`.gate-light` 的收录规则:一个非 `.md` 文件只有在读它的每个测试、脚本与门步骤都在 `bin/check-light` 里时才收;只被便宜的文档锚定测试读的,文件与那几个测试一起收。控制门本身、产品行为或发版信任的文件留在全量门(闸门登记簿 `scripts/gate-files.tsv`、模块体积棘轮、注入库存快照、锁文件、`package.json`、发版清单)。所以它只收文档类,不含 `scripts/` `.github/` `packages/` `frontend/` 与根配置,唯一例外是旧名登记表 `scripts/old-name-exceptions.tsv`(它跟着文档编辑走,读它的两个测试 `old-name-scan` 与 `naming-migration-wiring` 都在上面那份清单里);`docs/` 里被门的测试在运行时按名字读取的非 `.md` 文件(`docs/architecture/codepuppy-authority-registry.json`,所以 `docs/architecture` 只收 `diagrams/`;`docs/contracts/desktop-release-manifest.trust.json`;`docs/verification/` 下被点名的 json / html / tsv / txt)故意不收,照常走全量门。被 PR 门 `plugin-search-layout.browser.test.ts` 读的 `docs/design/2026-11-15-plugin-package-install-and-card/frame.html` 用 `.gate-light` 里的 `!` 行留在全量门。改了 `.gate-light` 或 `bin/check-light` 本身的 push 永远走全量门。新增一个被测试读取的 docs 文件时,先看它该不该排除在 `.gate-light` 之外。
 
-**测试分层与选择(ADR-0014)**:唯一声明是根 [`.gate-tests`](../../.gate-tests):`*.scenario.test.ts(x)` = scenario,`*.fast.test.ts(x)` = fast,其余 `*.test.ts(x)` = integration。共享 `affected-tests` 校验每个文件恰好一层;`bin/check` 调 `affected-tests run`,只跑相对 origin/alpha 分叉点的改动经导入、字面路径或声明的 `reads` 可达的 fast / integration 文件;`bin/check --full` 调 `affected-tests run --full`,跑三层。锁文件、依赖清单、runner / 编译配置、全局准备或门自身改动才保守跑全部 PR 层,范围行由工具写入 `$GATE_SCOPE_FILE`。缺工具时先在 agent-config-sync 执行 `./sync.sh pull`。`affected-tests check` 给出七类真实文件探针;`affected-tests --list` 只列选择结果。ui-mac 保留并行组、真引擎串行组和 `--parallel=1` 浏览器组;ext 保持串行。每次调用的 JUnit 仍拆为 `$GATE_REPORT_DIR/<step>.<layer>.xml`。`[6/14]` 从报告核对本次选中的登记文件精确条数,未选中则写明不判;`--full` 核对全部登记,缺文件、漏跑或重复跑仍红。新测试放在最低能抓住缺陷的层、模块已有文件里,读取输入使用 import、字面路径或 `.gate-tests` 的 `reads`;被 PR 测试读取的 Markdown 必须用 `.gate-light` 的 `!` 行走 PR 门。慢而必要的场景放 scenario 层。
+**测试分层与选择(ADR-0014)**:唯一声明是根 [`.gate-tests`](../../.gate-tests):`*.scenario.test.ts(x)` = scenario,`*.fast.test.ts(x)` = fast,其余 `*.test.ts(x)` = integration。共享 `affected-tests` 校验每个文件恰好一层;`bin/check` 调 `affected-tests run`,只跑相对 origin/alpha 分叉点的改动经导入、字面路径或声明的 `reads` 可达的 fast / integration 文件;`bin/check --full` 调 `affected-tests run --full`,跑三层。锁文件、依赖清单、runner / 编译配置、全局准备或门自身改动才保守跑全部 PR 层,范围行由工具写入 `$GATE_SCOPE_FILE`。缺工具时先在 agent-config-sync 执行 `./sync.sh pull`。`affected-tests check` 给出七类真实文件探针;`affected-tests --list` 只列选择结果。ui-mac 保留并行组、真引擎串行组和 `--parallel=1` 浏览器组;ext 保持串行。每次调用的 JUnit 仍拆为 `$GATE_REPORT_DIR/<step>.<layer>.xml`。`[6/14]` 已退役(INT-test-suite-health I-13):不再有手写的逐文件精确条数登记簿,某个测试文件是否被收集只由 `.gate-tests` 的 runner 根决定,新增测试文件落在已声明的根下即被 PR 门(按可达性)与夜间 `--full` 收集;新增一个根外的位置(新包 / 新目录)必须同时往 `.gate-tests` 加 runner。新测试放在最低能抓住缺陷的层、模块已有文件里,读取输入使用 import、字面路径或 `.gate-tests` 的 `reads`;被 PR 测试读取的 Markdown 必须用 `.gate-light` 的 `!` 行走 PR 门。慢而必要的场景放 scenario 层。
 
 **ext 进真引擎的两条选择与静态规则(`#1804`)**:真引擎从磁盘按路径装 ext(`packages/ext/src/plugin.ts`),cases 文件又由宿主按路径串起子进程,导入图里两段都看不见。所以 `.gate-tests` 的 `reads` 声明:ext 的生产 `.ts`(不含 `*.test.ts` / `*.cases.ts`)改了,选中装真 ext 的 PR 层宿主 —— `packages/ui-mac/src/main/engine-cases.test.ts`、`packages/ui-mac/src/engine-adapter/engine-cases.test.ts` 与 `packages/ui-mac/src/main/*.engine.test.ts`;代价是改 ext 生产代码的 PR 都会跑这几个慢宿主。静态的一半在 [`packages/ext/src/ext-imports.test.ts`](../../packages/ext/src/ext-imports.test.ts):ext 生产代码不得以运行期相对路径 import 会载入 `packages/schema/src/tool.ts` 的 schema 模块(直接,或经 schema 内的相对 import,如 `session-message.ts` 的 `./tool.js`)—— 引擎里会出现第二个 `Tool.Error`,只读拒绝丢原因、无人值守运行记成 ok(#1783、#1812、#1776)。改用 `import type` 或包名 `@opencode/schema/<模块>`;它也由 `reads` 在改 ext 或 schema 源码时选中。同理,[`packages/ui-mac/src/engine-adapter/fixture-identity.test.ts`](../../packages/ui-mac/src/engine-adapter/fixture-identity.test.ts) 用 git tree id 核对采样夹具记下的引擎包身份,导入图里同样看不见:`reads` 让 `packages/` 下除 ext、ui-mac 与 `codepuppy-*` 之外的改动选中它,改了引擎包的 PR 当场看到要重采夹具。
 
@@ -49,7 +49,7 @@ gate run
 
 > `#777` 起,「与 codepuppy-ci 1:1」不再是散文。2026-08-03 实读:此前这句话写在三处
 > (本文件、`CLAUDE.md`、`scripts/codepuppy-check.sh` 抬头),而脚本实际只跑了 12 步里的 9 步 ——
-> 缺 `assert-gate-files.sh`(登记闸门里 llm / core / opencode 那几个**只在这一步执行**)、
+> 缺 `assert-gate-files.sh`(该脚本与它的登记簿已于 I-13 退役)、
 > 缺 `assert-seed-assets.sh`、缺 `check-doc-links.py`;而且三条测试用的是裸 `bun test`
 > (跑 0 条照样 exit 0 —— CI 早在 `#647` 修掉的假绿形态,本地原样留着)。
 > **「本地绿 ⇒ 可以合」这条铁律的全部依据就是这句 1:1**,所以它现在由
@@ -73,7 +73,7 @@ gate run
 | **NUL 字节闸** | `[3/14]` `scripts/assert-no-nul-bytes.py` | 同上 job | 字面 NUL 让 `grep` 对整个文件静默失明(`#760`) |
 | **typecheck**(三个 alpha 包) | `[4/14]` contracts-consumer + ext + ui-mac | `typecheck (alpha packages)` | 类型不过 |
 | **契约锁 + 单元测试** | `[5/14]` `check:vendor` + `bun-test-floor.sh` × 3(15 / 100 / 3000)+ `bun-test-app.sh`;其中 ui-mac 全量带 **base fail-set 棘轮**(`#1086`):`CODEPUPPY_KNOWN_FAILS_FILE=scripts/known-fails.tsv` ⇒ [`scripts/known-fails.tsv`](../../scripts/known-fails.tsv) 里逐测试点名的已知红放行(逐条打出理由),**清单外的红拦住并点名**,无法逐测试归因的失败(如模块加载崩溃)一律拦住。失败名的权威是外层 junit 报告(host 回显的子进程 `(fail)` 行不算),并与 console 双轴交叉,轴打架即测量作废 —— 判官在 [`scripts/known-fails-compare.py`](../../scripts/known-fails-compare.py)。清单是**静态文件**:没有 --update、没有运行时写回,加长只能发生在人手写的 diff 里;某行的红修绿后判官提示「清单可缩短」,删行即收紧。行为闸(双向,含「清单外必须拦」)= `packages/ui-mac/src/main/known-fails-ratchet.test.ts`。注意清单只罩这一条全量;`[6/14]` 登记簿的逐文件精确点名**不**吸收已知红(`#946`:滚动 pin 的 packages/app 以 CI=1 钉上游 CI 口径 —— pin 自带的 i18n parity 红被上游自己的 skipIf 治住、新红默认拒;另把 codepuppy-frontend.patch 里的 alpha 判据文件逐个点名重跑、逐文件判**精确条数**(登记在脚本内,与 CI=1 钉在同一处)—— 删文件/删用例/skipIf 包住都当场红) | `unit tests (alpha packages)` | vendored hash、producer/consumer fixture 或运行时守卫回归;packages/app 半场 = alpha 改动打穿了随 pin 而来的上游测试(#933 形态)或 alpha 判据文件消失 |
-| **闸门文件点名** | `[6/14]` `scripts/assert-gate-files.sh`(全量见 `scripts/gate-files.tsv`) | 同上 job | 某个闸门文件被删/被清空/条数偏离登记 —— 整包地板抓不到。`#844` 起逐条判**精确条数**(少=删了用例,多=新增未登记);改动闸门文件后跑 `bash scripts/assert-gate-files.sh --update` 从实测写回登记簿(all-or-nothing、幂等,写回后打印 diff),例外语法与理由要求见 TSV 抬头或脚本 `--help`。**测试文件已删的行**:先在登记簿里写一条同时含「退役」与 `<工作目录>/<路径>` 的注释(替代测试或理由),`--update` 才会在写回时删掉那一行;缺注释的行一次列全后中止。检查模式不受影响,文件消失照样红(I-09)。**平台条件闸**(`#1153`):guarantee 列逐字 `[平台:darwin]`/`[平台:linux]` = 该行只在那个平台适用 —— 适用平台照常精确条数;不适用平台**仍真跑该文件**并要求它自报 0 条(标注不是免检牌:该跑的文件被误标 ⇒ >0 条当场红,文件被删也当场红)。**三档结局**(与 `[2/14]`/`[9/14]`/`[10/14]` 同形):全部适用行已验证 / 真失守(红,拦住)/ **存在「本平台不适用」行**(exit 2 —— 门绿但那几行的保证本次未被验证;本地 `[6/14]` 与 CI 的 assert gate files 步都记「未验证」不拦,恒红只会训练人把 darwin-only 判据摘出登记簿) |
+| ~~闸门文件点名~~(已退役) | ~~`[6/14]` `scripts/assert-gate-files.sh`~~ | — | INT-test-suite-health I-13:385 KB 的手写精确条数登记簿 `scripts/gate-files.tsv` 与 `assert-gate-files.sh`、`gate-file-registry.test.ts`、`source-text-anchors.ts` 一并删除。每加删一个测试都要手改一行条数,夜间因此反复断;「文件被整个删掉」由 `.gate-tests` 收集 + 整包地板抓灾难性丢失,单文件消失交给评审读 diff。原先只靠登记簿才跑到的文件(ui-mac/engine、schema/src/codepuppy-*、codepuppy-session-ui/src)现在由 `.gate-tests` 的 runner 根直接收集。 |
 | **seed assets** | `[7/14]` `scripts/assert-seed-assets.sh` | `seed assets present` | 打包资源被静默删除(B7/B15) |
 | **docs gate** | `[8/14]` `scripts/check-doc-links.py <改动的 md>` | `docs gate` | Markdown 相对链接断了 |
 | **worktree bootstrap 能力**(`#916`) | `[9/14]` `scripts/assert-worktree-bootstrap.sh` | **无 —— CI 结构上没有 worktree**(每个 job 都是全新 checkout + `bun install`) | 新建的 worktree 里跑不出可信 typecheck ⇒ 每条 lane 为了下结论都得去动**共享**主 checkout ⇒ 并行时互相污染彼此的门测量(2026-08-02 把一道真闸门误诊成「1/5 间歇性 flaky」是同一形态)。判据是**能力**不是产物:真建 worktree、真跑 typecheck,并且**先证明没 bootstrap 的树确实会红**,再判 bootstrap 过的树绿。PR 门只在本分支碰到它的输入时跑(`WORKTREE_BOOTSTRAP_INPUTS`,跳过时步骤输出写明),`--full` 总跑。**三档结局**:已验证 / 真失守(红,拦住)/ **未验证**(registry 不可达 ⇒ `bun install` 装不上 ⇒ 本跑什么都没证明;不拦 push,但不报绿)|
@@ -82,43 +82,6 @@ gate run
 | **north-star 漂移度量**(`#1288`) | `[13/14]` `scripts/north-star-drift-metrics.sh`:每次本地闸打印三个量 —— **收编面**(守卫 `UPSTREAM_EXCLUDES` 的条目数)/ **上游漂移**(`merge-base(origin/dev, HEAD)` → `HEAD`,辖区内被改/删的上游文件数与行数,`--diff-filter=DMR --no-renames`,**收编白名单里的文件照样计入**)/ **merge-base 年龄**(天)。辖区与白名单长度由 `north-star-guard.sh --print-jurisdiction` 给出,本步一个字都不解释(抄一份就是 `#637` 那个形状) | **无 —— 它不判任何东西**,不该占一个 required context | 第 `[1/14]` 步的守卫基准是 `origin/alpha`,只回答「**这个 PR 自己**有没有新增偏离」;白名单里的每一条它都按设计放行,`origin/dev` 的日期它连问都没问过。于是偏离一点一点长大而没有任何一次 push 提示过 —— 账在某一次 sync 时一次性付(2026-08 那次积到四周 / 375 个提交 ⇒ `#1248`)。**只量不拦**(先量后闸,`#1288` out of scope 明写不新设阈值闸)。三档:0 三个量都量到 / **2 未测量**(取不到 `origin/dev` —— 明说「未测量」并**拒绝打印 0**,给 0 会被读成「零漂移」)/ 1 脚本自己坏了。行为闸 = `packages/ui-mac/src/main/north-star-drift-metrics.test.ts` |
 | **模块体积棘轮 + 阈值告警**(`#1289`) | `[14/14]` `scripts/assert-module-size.sh`:① 棘轮 —— [`scripts/module-size-ratchet.tsv`](../../scripts/module-size-ratchet.tsv) 点名的文件/目录**只许降不许升**(目录那一行是关键:只钉单文件的话,把行搬进一个新文件就能全绿);①′ **交叉判据**(`#1435`)—— **抬高** tree 行基线的那一次,树下每条被单独登记的 file 行必须跟着改:抬了 tree 行、而树下某个 file 行实测已超它自己的基线且那一行一个字没动 ⇒ **exit 1** 并点名是第几行(缺陷本体:`#1381` / PR `#1409` 抬 tree 行、理由里逐字写了 `ext-install-planner.ts` 的增量,却没改那个文件自己那一行 ⇒ 主干自身超基线三个月,每条分支都背一条不属于自己的 ⚠,而当时**没有任何东西**会发现这种漏);② 阈值告警 —— 本分支新增/修改的非测试 `.ts`/`.tsx` 超过 800 行就点名(codex harness 口径:目标 <500,超 800 必须新开模块),辖区取守卫的 `CODEPUPPY_OWNED_PACKAGES` | **无 —— 按裁决不拦**,做成 required context 只会是一格永远绿的装饰 | 2026-09-08 实测 `packages/ui-mac/src/main` 非测试 TS **53,539 行**,`ext-install-planner.ts` **3,525**、`ext-transaction.ts` **2,825**,而没有任何东西会在它们继续变大时说一句话。**不硬红**(`#1289` out of scope 明写;今天全仓 27 个非测试文件超过 800 行,硬红 = 开局恒红 ⇒ `--no-verify` ⇒ 十几道门一起关掉,`#754` 形态)。约束力不在退出码,在**登记簿是静态的**:没有 `--update`、没有运行时写回,抬高基线只能发生在人手写的 diff 里(与 `known-fails.tsv` 同一条纪律)。三档:0 都在基线内 / **2 闸响了**(不拦,但总结行不许再说「全绿」)/ 1 登记簿或度量自己坏了 —— 含 `#1435` 的**登记只做了一半**(半份登记不是「量到了、结果不好看」,是**登记簿在骗人**,与「点名的路径不存在」同一族;它结构上到不了「主干恒红」:合并之后登记簿 diff 归零,这一条自动闭嘴,能红的只有正在改登记簿的那条分支,而那正是唯一能修它的人)。行为闸 = `packages/ui-mac/src/main/module-size-ratchet.test.ts`,含反向用例(把登记文件加长到超基线,闸必须响并点名;抬 tree 行漏改树下那条 file 行,必须 exit 1 并点名第几行)|
 
-- **写了一个起子进程跑 `bun test` 的测试(仓内惯例 `*.cases.ts`)?必须把宿主登记进
-  `scripts/gate-files.tsv`。** `#893` 起这是**默认拒**:不登记,
-  [`gate-file-registry.test.ts`](../../packages/ui-mac/src/main/gate-file-registry.test.ts) 当场红,
-  且这一层**没有** `NOT_GATES` 出口。理由是整包地板对这一类结构性失明 —— 子进程跑的那个文件
-  不进任何整包计数(`bun test src` 只收 `*.test.ts`,`test-component/` 还整个在 `src` 之外),
-  删掉宿主 ui-mac 只掉 1~2 条(地板 3000 照样过),而子进程里十几到几十条断言一次全没。
-  「它算不算闸门」在这一层不是问题,「删掉它会不会红」才是,而只有登记能回答后者。
-  做法:加一行(`delegates_to` 通常是 `-`),再跑
-  `bash scripts/assert-gate-files.sh --update` 把精确条数写回。反向那一半同样成立:
-  每个 `*.cases.ts` 必须被至少一个**已登记**的宿主跑到,删掉宿主留下 cases 文件 = 孤儿 = 红。
-- **在 `packages/ui-mac/src/main/` 或 `packages/ui-mac/test-component/` 下写了一个读仓内
-  `.ts`/`.tsx` **源码文本**做断言的测试?必须显式分类。** `#968` 起这是**默认拒**:不分类,
-  [`gate-file-registry.test.ts`](../../packages/ui-mac/src/main/gate-file-registry.test.ts) 的第 ⑤ 层
-  当场红。两张表在
-  [`source-text-anchors.ts`](../../packages/ui-mac/src/main/source-text-anchors.ts)(刻意是**非测试模块**
-  —— 它们以测试文件路径为键,写进闸门文件正文会被第 ③ 层的引用绊线全部要求分类,而三条出口没有一条诚实)。
-  按**断言的主语**二选一:
-  - 主语是**运行期行为**(顺序 / 接线 / 生命周期 / 呈现)而算子是文本 → `DOWNGRADED_ANCHORS`。
-    这是**减速带不是闸门**:把接线掏空、把返回值丢掉、把分支包进恒假条件,被比较的文本一个字符
-    都不变,断言照绿。登记时必须点名 **≥2 个不会让它变红的具体变异**,并把测试标题改成
-    `ANCHOR (not a gate): …`(只写在注释里不算 —— 注释拆得掉,CI 输出里下一个人只读得到标题)。
-  - 主语**就是文本本身**(负全称「全仓不存在第二处 X」、唯一性计数、跨文件/跨包逐字一致、
-    声明式配置的字面声明)→ `KEPT_SOURCE_TEXT_READS`。这类没有更细的粒度,文本正是正确的粒度。
-    **选它要连带把这个测试文件登记进 `scripts/gate-files.tsv`**(`.cases.ts` 除外,它归上一条的
-    反向那半):这张表说它是真闸门,而真闸门不许「删掉不红」—— 把文件连同表里那一行一起删掉,
-    第 ⑤ 层其余几条全绿、第 ① 层对这些名字失明、整包地板也吸收得掉。
-  **两张表都不是免费出口**:都要写 `why`(> 40 字)、都要给一个能解析的证据指针(`#<数字>` 或一个
-  盘上真实存在的 `docs/…` 路径)、都要登记**精确命中行数** —— 只按文件分类的话,一个已在册的文件里
-  再加第 8 处同形态锚是默认放行的,而这道闸要治的正是「默认放行」。
-  为什么这一类值得单独一层:最贵的一批锚的是 `src/main/index.ts`,而它在 bun 1.3.14 下**结构上**
-  链接不起来(`index.ts:8` 静态具名 import `node:tls` 的 `setDefaultCACertificates`;实测直接 import、
-  `mock.module`、`Bun.plugin` 三条路径全败,最后一条被 bun 明文拒绝覆盖 builtin)⇒ 那批锚不是
-  「还没写真判据」,是**写不了**。把它们变回真闸门的唯一路子登记在 `#982`;辖区往全仓推是 `#981`;
-  谓词的两支已知盲区登记在 `#983` —— ①路径经变量/助手间接传入;②**目录遍历**(`readdirSync`
-  递归枚举后逐个 `readFileSync(join(dir, f))`,行内没有路径字面量),今天的活实例是
-  [`platform-error-code-gate.test.ts`](../../packages/ui-mac/src/main/platform-error-code-gate.test.ts)。
-  两支都不靠放宽正则修(实测会把精度打崩)。
 - **写了一条「断言一段真实耗时 < 上界」的判据(`expect(Date.now() - t0).toBeLessThan(100)` 及其变体)?
   默认动作是改写,不是登记。** `#1300` 起这是**默认拒**:
   [`wall-clock-assertions.test.ts`](../../packages/ui-mac/src/main/wall-clock-assertions.test.ts)
@@ -139,8 +102,6 @@ gate run
   `not-elapsed` 只给扫描器过报。**不许**登记进 `scripts/known-fails.tsv`(`#1094` AC3/AC4),**不许**把上界
   放宽成更大的数(形态不变,只是掷骰子的赢面大了)。
   `bun packages/ui-mac/scripts/wall-clock-assertions.ts --list` 打印全部命中与轴;`--write` 重生签名(新行 TODO)。
-- **同一个路径不得同时出现在 `scripts/gate-files.tsv` 和 `NOT_GATES` 里。** 两张表互斥(`#893`)。
-  此前它们在代码里从不相遇,于是一个路径可以同时被登记为闸门、又被写明「不是闸门」而无人吭声。
 - **上游包** = `packages/{opencode,core,server,tui,sdk,protocol,schema,client}`(**8 个**;`app`/`ui`
   已按 ADR-020 移出守卫,`protocol`/`schema`/`client` 按 ADR-033 补入)。这份清单与 ADR-033 收编
   白名单的**唯一真源**是 [`scripts/north-star-guard.sh`](../../scripts/north-star-guard.sh) ——

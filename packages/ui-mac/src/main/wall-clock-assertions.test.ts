@@ -23,7 +23,7 @@ import {
   DISPOSITIONS,
   diffLedger,
   dispositionError,
-  gateRegisteredFiles,
+  gateTestRoots,
   listTestFiles,
   parseLedger,
   scanRepository,
@@ -35,10 +35,10 @@ import {
 
 const repoRoot = resolve(import.meta.dir, "../../../..")
 const ledgerPath = resolve(repoRoot, "scripts", "wall-clock-assertions.tsv")
-const gateFilesPath = resolve(repoRoot, "scripts", "gate-files.tsv")
+const gateTestsPath = resolve(repoRoot, ".gate-tests")
 
 const repoContext: LedgerContext = {
-  gateRegistered: gateRegisteredFiles(readFileSync(gateFilesPath, "utf8")),
+  gateRoots: gateTestRoots(readFileSync(gateTestsPath, "utf8")),
   read: (file) => {
     try {
       return readFileSync(join(repoRoot, file), "utf8")
@@ -94,7 +94,7 @@ describe("登记簿 == 扫描(全仓测试文件)", () => {
 
   test("扫描集合自证:含 src 下的 .test.ts、宿主跑的 .cases.ts、门外的 test-live;不含 node_modules", () => {
     const files = listTestFiles(repoRoot)
-    expect(files).toContain("packages/ui-mac/src/main/gate-file-registry.test.ts")
+    expect(files).toContain("packages/ui-mac/src/main/wall-clock-assertions.test.ts")
     expect(files.some((f) => f.endsWith(".cases.ts"))).toBe(true)
     expect(files.some((f) => f.startsWith("packages/ui-mac/test-live/"))).toBe(true)
     expect(files.some((f) => f.startsWith("packages/core/test/"))).toBe(true)
@@ -203,13 +203,13 @@ describe("控制臂:处置合法性(默认拒)", () => {
     expect(DISPOSITIONS).not.toContain("rewrite")
   })
 
-  test("load-sensitive 不许给每 PR 套件里的文件:ui-mac/src、ext、contracts-consumer、test-component、gate-files 点名的", () => {
+  test("load-sensitive 不许给每 PR 套件里的文件:ui-mac/src、ext、contracts-consumer、test-component、.gate-tests 根里的", () => {
     for (const file of [
       "packages/ui-mac/src/main/synthetic.test.ts",
       "packages/ext/src/synthetic.test.ts",
       "packages/codepuppy-contracts-consumer/src/synthetic.test.ts",
       "packages/ui-mac/test-component/synthetic.cases.ts",
-      // gate-files 点名、但不在上面四个前缀里的文件(`#1662` 起 #652 的审计钉在 packages/ai)。
+      // .gate-tests 的 glob 根(packages/ai/test/codepuppy-*.test.ts)收的、但不在上面四个前缀里的文件(`#1662` 起 #652 的审计钉在 packages/ai)。
       "packages/ai/test/codepuppy-auth-fail-closed.test.ts",
     ])
       expect(dispositionError(row({ file, disposition: "load-sensitive", reason: "负载敏感" }), repoContext), file).toContain("load-sensitive")
@@ -269,7 +269,7 @@ describe("反向夹具:临时仓里新增一条墙钟上界断言,棘轮必须�
     const hits = scanRepository(fixture)
     expect(hits.map((h) => `${h.file}:${h.line}`)).toEqual(["packages/x/test/fresh.test.ts:6"])
 
-    const ctx: LedgerContext = { gateRegistered: new Set(), read: () => "" }
+    const ctx: LedgerContext = { gateRoots: [], read: () => "" }
     const unregistered = diffLedger(hits, [], ctx)
     expect(unregistered.unregistered.map((h) => `${h.file}:${h.line} ${h.assertion}`)).toEqual([
       "packages/x/test/fresh.test.ts:6 expect(Date.now() - t0).toBeLessThan(50)",

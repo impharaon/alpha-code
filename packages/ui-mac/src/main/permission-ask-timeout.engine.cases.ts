@@ -36,6 +36,7 @@ beforeAll(async () => {
     engineConfigDirectory: sandbox.root,
     officeMcpManifest: `${sandbox.root}/office-mcp/tools.json`,
     factorySkillDirs: [],
+    sidecarGeneration: 0,
     env: { CODEPUPPY_PERMISSION_ASK_TIMEOUT_MS: "500" },
     log: () => {},
   })

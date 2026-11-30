@@ -9,7 +9,7 @@
   "properties": {
     "schema_version": { "const": 1 },
     "schema": { "const": "codepuppy.web-account.summary.v1" },
-    "balanceFen": { "type": "integer", "minimum": 0 },
+    "balanceFen": { "type": "integer", "description": "Signed wallet balance in fen. A negative value is debt, reported exactly as the ledger holds it and never clamped to 0." },
     "walletUsedFen": { "type": "integer", "minimum": 0 },
     "plan": {
       "type": "object",

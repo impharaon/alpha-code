@@ -19,7 +19,7 @@
 // 在隔离子进程里跑(codepuppy-cloud-jobs.cases.ts / subprocess-cases.test.ts 同款)。
 
 import { expect, mock, test } from "bun:test"
-import type { CloudJobEnvelope } from "../preload/types"
+import type { CloudDispatchResult, CloudJobEnvelope } from "../preload/types"
 
 const BASE = "https://cloud.invalid"
 const JOB = "job_gate_0001"
@@ -121,7 +121,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
 
 const jobs = await import("./codepuppy-cloud-jobs")
 
-const accepted = (kind: string) => ({
+const accepted = (kind: string): CloudDispatchResult => ({
   schema_version: 1,
   job_id: JOB,
   status: "queued",

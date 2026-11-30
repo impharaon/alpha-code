@@ -1,0 +1,14 @@
+{
+  "balanceFen": -50,
+  "walletUsedFen": 650,
+  "plan": {
+    "id": "none",
+    "status": "none"
+  },
+  "usage": {
+    "todayTokens": 0,
+    "weekTokens": 0,
+    "tasksThisMonth": 0
+  },
+  "usageSeries": []
+}

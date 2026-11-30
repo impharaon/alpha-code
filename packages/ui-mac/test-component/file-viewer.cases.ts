@@ -183,7 +183,7 @@ describe("REQ-108 file viewer real Solid mount", () => {
   })
 
   test("read failure renders the fail state and retry recovers (AC6)", async () => {
-    const files: Record<string, runtime.ViewerFakeFile> = { "flaky.txt": { refusal: "read-failed" } }
+    const files: Record<string, import("../src/renderer/codepuppy-ui/session-rail/files/files-test-runtime").ViewerFakeFile> = { "flaky.txt": { refusal: "read-failed" } }
     const harness = runtime.createViewerHarness({ files })
     const host = mount(harness.View)
     await flush()

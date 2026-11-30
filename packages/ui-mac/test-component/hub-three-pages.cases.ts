@@ -659,7 +659,7 @@ test("AC7 进不了详情页的默认关闭行:行上「开启」,「…」里�
 
 // #1658: prod installs.json, captured read-only on 2026-11-06; package uses ext-ipc.ts's real projection.
 const cloudReceipt: Receipt = { id: "cloud:image", name: "image", type: "cloud", scope: "global", version: "1.0.0", installedAt: "2026-11-06T03:45:05.599Z", origin: "catalog" }
-const cloudPackage: InstalledPackageV1 = { packageId: "package:cloud-image", installedGraphDigest: "sha256:041379893d634d990cbff7aa630239eaf7d92cfd668c41f3bfebd6a4d58e1e19", displayName: null, rootComponentName: "image", version: "1.0.0", origin: "catalog", components: [{ componentId: "cloud:image", kind: "cloud", name: "image", required: true, desiredState: "enabled" }] }
+const cloudPackage: InstalledPackageV1 = { packageId: "package:cloud-image", desiredState: "enabled", installedGraphDigest: "sha256:041379893d634d990cbff7aa630239eaf7d92cfd668c41f3bfebd6a4d58e1e19", displayName: null, rootComponentName: "image", version: "1.0.0", origin: "catalog", components: [{ componentId: "cloud:image", kind: "cloud", name: "image", required: true, desiredState: "enabled" }] }
 async function installedCloud() {
   reset()
   receipts = [cloudReceipt]

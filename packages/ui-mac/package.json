@@ -12,7 +12,7 @@
   },
   "main": "./out/main/index.js",
   "scripts": {
-    "typecheck": "tsgo -b",
+    "typecheck": "tsgo -b && bun check --no-script -p tsconfig.cases.json",
     "test": "bun test src",
     "bench:timeline": "bun ./benchmarks/timeline/run.ts",
     "test:live:req087": "bun test --timeout 300000 test-live/req087",

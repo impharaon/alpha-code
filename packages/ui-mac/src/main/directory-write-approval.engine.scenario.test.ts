@@ -15,7 +15,7 @@ test.skipIf(process.platform !== "darwin")("AC-13 / AC-14 after-the-fact and new
     const output = `${stdout}${stderr}`
     writeFileSync(join(base, "results", `${basename(run)}.log`), output.slice(-65536))
     expect(code, output).toBe(0)
-    expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("14")
+    expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("16")
     expect(output.match(/(\d+) fail\b/)?.[1], output).toBe("0")
   } finally {
     for (const file of ["main.log", "engine.log", "model-requests.json"]) if (existsSync(join(run, file))) copyFileSync(join(run, file), join(base, "results", `${basename(run)}-${file}`))

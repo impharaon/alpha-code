@@ -3,6 +3,15 @@ import { stripAnsi } from "../../session-ui/src/tools/ansi"
 import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
 import { createSecretSpool, type SecretSpool } from "./secret-spool"
 
+/** Where the longest suffix of `source[from..]` that is a proper prefix of `value` starts; `source.length` when none. */
+function prefixStart(source: Buffer, value: Buffer, from: number) {
+  for (let size = Math.min(value.length - 1, source.length - from); size > 0; size--) {
+    const start = source.length - size
+    if (source.subarray(start).equals(value.subarray(0, size))) return start
+  }
+  return source.length
+}
+
 /** Incremental text normalization; only undecided escape bytes spill to authenticated storage. */
 export function createSecretStream(capture: string, id: string, values: () => readonly Uint8Array[], publish: (bytes: Uint8Array) => Promise<void>) {
   const decoder = new TextDecoder()
@@ -20,19 +29,20 @@ export function createSecretStream(capture: string, id: string, values: () => re
     }
     const pieces: Uint8Array[] = []
     let cursor = 0
+    // Design v3.6 §4.5: each pattern's next hit and genuine-prefix start are kept across replacements and worked out again
+    // only once the cursor passed them; the prefix depends only on this segment's end.
+    const hits = patterns.map((value) => source.indexOf(value))
+    const prefixes = patterns.map((value) => (eof ? source.length : prefixStart(source, value, 0)))
     while (cursor < source.length) {
       let position = source.length
       let length = 0
       let prefix = source.length
-      for (const value of patterns) {
-        const index = source.indexOf(value, cursor)
-        if (index !== -1 && (index < position || index === position && value.length > length)) { position = index; length = value.length }
-        if (!eof) {
-          for (let size = Math.min(value.length - 1, source.length - cursor); size > 0; size--) {
-            const start = source.length - size
-            if (source.subarray(start).equals(value.subarray(0, size))) { prefix = Math.min(prefix, start); break }
-          }
-        }
+      for (const [index, value] of patterns.entries()) {
+        if (hits[index] !== -1 && hits[index]! < cursor) hits[index] = source.indexOf(value, cursor)
+        const hit = hits[index]!
+        if (hit !== -1 && (hit < position || hit === position && value.length > length)) { position = hit; length = value.length }
+        if (prefixes[index]! < cursor) prefixes[index] = prefixStart(source, value, cursor)
+        prefix = Math.min(prefix, prefixes[index]!)
       }
       if (prefix <= position) { pieces.push(source.subarray(cursor, prefix)); cursor = prefix; break }
       pieces.push(source.subarray(cursor, position))

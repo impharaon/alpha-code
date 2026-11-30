@@ -3,7 +3,7 @@ import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import presetSolid from "babel-preset-solid"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
-import type { PackageAuthorizationItemV1 } from "../src/shared/package-admission"
+import type { PackageActionResultV1, PackageAuthorizationItemV1 } from "../src/shared/package-admission"
 GlobalRegistrator.register()
 const solid = await import("solid-js/dist/solid.js")
 mock.module("solid-js", () => solid)
@@ -22,13 +22,13 @@ const disposers: (() => void)[] = []
 afterEach(() => { while (disposers.length) disposers.pop()!(); document.body.innerHTML = "" })
 const flush = async () => { for (let n=0;n<8;n++) await Bun.sleep(0) }
 const field = (id: string, componentId = "mcp_docs"): PackageAuthorizationItemV1 => ({ kind: "secret", componentId, prerequisiteId: id, serviceName: "docs", label: id, saved: false })
-function mount(items: PackageAuthorizationItemV1[], needId = "FIRST", result = { ok: true }) {
+function mount(items: PackageAuthorizationItemV1[], needId = "FIRST", result: PackageActionResultV1 = { ok: true }) {
   const reads: string[] = []
   const writes: unknown[] = []
   let closed = 0
   Object.assign(window, { api: { ext: { onHubViewChanged: () => () => {}, packageAuthorization: async (id: string) => { reads.push(id); return { ok: true, packageId: id, items } } } } })
   const host=document.createElement("div");document.body.append(host)
-  disposers.push(web.render(()=>solid.createComponent(PackageAccountDialog,{packageId:"main-package",label:"Docs",needId,save:async(input:unknown)=>{writes.push(input);return result},onClose:()=>{closed++},onSaved:()=>{}}),host))
+  disposers.push(web.render(()=>solid.createComponent(PackageAccountDialog,{packageId:"main-package",source:undefined,label:"Docs",needId,save:async(input:unknown)=>{writes.push(input);return result},onClose:()=>{closed++},onSaved:()=>{}}),host))
   return { reads, writes, closed:()=>closed }
 }
 test("BC4 shared password dialog re-reads package needs, keeps fields optional, and submits only nonempty selected-component values",async()=>{
@@ -54,7 +54,7 @@ test("BC4 a removed need cannot submit a stale token and reports the same packag
  expect(h.writes).toEqual([]);expect(h.closed()).toBe(0)
 })
 test("BC4 account save failure stays in the shared dialog and never displays the submitted value",async()=>{
- const h=mount([field("FIRST")],"FIRST",{ok:false});await flush()
+ const h=mount([field("FIRST")],"FIRST",{ok:false,reason:""});await flush()
  const input=document.querySelector<HTMLInputElement>('input[type="password"]')!
  input.value="BC4_REFUSED_PRIVATE_TOKEN";input.dispatchEvent(new Event("input",{bubbles:true}))
  document.querySelector<HTMLButtonElement>('.a-dialog-footer button')!.click();await flush()
@@ -68,7 +68,7 @@ test("BC4 changing the package target clears the previous input before a differe
  const writes:unknown[]=[]
  Object.assign(window,{api:{ext:{onHubViewChanged:()=>()=>{},packageAuthorization:async(id:string)=>({ok:true,packageId:id,items:[field("FIRST")]})}}})
  const host=document.createElement("div");document.body.append(host)
- disposers.push(web.render(()=>solid.createComponent(PackageAccountDialog,{get packageId(){return packageId()},label:"Docs",needId:"FIRST",save:async(input:unknown)=>{writes.push(input);return {ok:true}},onClose:()=>{},onSaved:()=>{}}),host))
+ disposers.push(web.render(()=>solid.createComponent(PackageAccountDialog,{get packageId(){return packageId()},source:undefined,label:"Docs",needId:"FIRST",save:async(input:unknown)=>{writes.push(input);return {ok:true}},onClose:()=>{},onSaved:()=>{}}),host))
  await flush()
  const fieldBefore=document.querySelector<HTMLInputElement>('input[type="password"]')!
  fieldBefore.value="BC4_FIRST_PACKAGE_PRIVATE_TOKEN";fieldBefore.dispatchEvent(new Event("input",{bubbles:true}))

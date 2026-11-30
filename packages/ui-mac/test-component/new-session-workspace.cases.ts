@@ -16,6 +16,8 @@ import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
 import type { CodePuppyProject, CodePuppyProjectsApi } from "../src/renderer/sidebar/use-projects"
+import type { AccountSummary } from "../src/preload/types"
+import type { ProviderKeyStatus } from "../src/shared/codepuppy-model-types"
 import type { ComposerAttachment } from "../src/renderer/codepuppy-ui/composer-attachments-core"
 import type { MentionPart } from "../src/renderer/codepuppy-ui/composer-autocomplete-core"
 import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../src/shared/codepuppy-config"
@@ -202,10 +204,10 @@ const modelInfo = (providerID: string, id: string, name = id) => ({
 const platformModels = (catalog.platformModels as Array<{ id: string; name: string }>).map((model) =>
   modelInfo((catalog.platformProvider as { id: string }).id, model.id, model.name),
 )
-const providerKeys = Object.fromEntries(
+const providerKeys: ProviderKeyStatus = Object.fromEntries(
   (catalog.byokProviders as Array<{ id: string }>).map((provider) => [provider.id, { configured: false, source: "none" }]),
 )
-const accountSummary = {
+const accountSummary: AccountSummary = {
   balanceFen: 100_000,
   walletUsedFen: 0,
   plan: {

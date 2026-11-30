@@ -341,9 +341,9 @@ const projects = {
   },
   sdk: () => sdkClient as never,
   renameSession: async () => false,
-  shareSession: async () => undefined,
   deleteSession: async () => false,
   copySession: async () => undefined,
+  ensureDefaultWorkspace: async () => true,
 } satisfies CodePuppyProjectsApi
 
 const disposers: Array<() => void> = []

@@ -319,7 +319,8 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
         return result
       } catch {
         if (state) state.failed = true
-        const safe = hiddenMetadata(state, input.result.metadata)
+        // Design §5: the dynamic payload is replaced, the verified execution state stays (AC-08: the exit code remains visible).
+        const safe = { ...hiddenMetadata(state, input.result.metadata), ...shellRuntime(input.result.metadata, input.facts).fields }
         try {
           await finishProgress(state, true)
         } catch {
@@ -466,19 +467,24 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
   return service
 }
 
-/** Leftmost, then longest at the same position; replacements are never rescanned. */
+/**
+ * Leftmost, then longest at the same position; replacements are never rescanned. Each value's next hit is kept across
+ * replacements and searched again only once the cursor passed it (design v3.6 §4.5), so no remainder is rescanned per hit.
+ */
 export function replaceSecretBytes(bytes: Uint8Array, values: readonly Uint8Array[]): Uint8Array {
   const source = Buffer.from(bytes)
+  const patterns = values.filter((value) => value.length > 0)
+  const hits = patterns.map((value) => source.indexOf(value))
   const pieces: Uint8Array[] = []
   let cursor = 0
   while (cursor < source.length) {
     let position = source.length
     let length = 0
-    for (const value of values) {
-      if (!value.length) continue
-      const index = source.indexOf(value, cursor)
-      if (index !== -1 && (index < position || (index === position && value.length > length))) {
-        position = index
+    for (const [index, value] of patterns.entries()) {
+      if (hits[index] !== -1 && hits[index]! < cursor) hits[index] = source.indexOf(value, cursor)
+      const hit = hits[index]!
+      if (hit !== -1 && (hit < position || (hit === position && value.length > length))) {
+        position = hit
         length = value.length
       }
     }

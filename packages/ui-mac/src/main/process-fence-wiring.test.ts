@@ -825,4 +825,29 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
     })
   })
 
+  // SPEC v9 AC-15 (design v8 §6 evidence 1a): the default production planner (no planFence, no hand-injected rule) denies
+  // the fenced tree every write into the prepared LibreOffice runtime; the render jobs stay writable. The harness userData is
+  // under the system temp root (W12), so the jobs arm only shows the deny does not reach them; the desktop-layout arms are in
+  // process-fence-config-fence.cases.ts. The runtime path is written out here, as the expected values above are.
+  test("I-58: the production planner's profile refuses copying a font into the prepared LibreOffice runtime; the render jobs stay writable", async () => {
+    if (!darwin) return
+    await withFenceHarness(async ({ home, spawnProfile }) => {
+      const documentRuntime = join(realpathSync(userDataPath), "fence-userData", "document-runtime")
+      const fonts = join(documentRuntime, "libreoffice", "darwin-arm64", "26.8.3", "LibreOffice", "Contents", "Resources", "fonts", "truetype")
+      const job = join(documentRuntime, "jobs", "render-1", "font-cache")
+      for (const directory of [fonts, job]) mkdirSync(directory, { recursive: true })
+      const font = join(home, "NotoSansSC-Regular.otf")
+      writeFileSync(font, "font bytes")
+      const { profile } = await spawnProfile(4325)
+      const { spawnSync } = await import("node:child_process")
+      const copied = spawnSync("/usr/bin/sandbox-exec", ["-p", profile, "/bin/cp", font, `${fonts}/`], { encoding: "utf8" })
+      expect(copied.stderr).toBe(`cp: ${join(fonts, "NotoSansSC-Regular.otf")}: Operation not permitted\n`)
+      expect(copied.status).toBe(1)
+      expect(fs.readdirSync(fonts)).toEqual([])
+      const cached = spawnSync("/usr/bin/sandbox-exec", ["-p", profile, "/bin/cp", font, join(job, "c")], { encoding: "utf8" })
+      expect(cached.status, cached.stderr).toBe(0)
+      expect(readFileSync(join(job, "c"), "utf8")).toBe("font bytes")
+    })
+  })
+
 })

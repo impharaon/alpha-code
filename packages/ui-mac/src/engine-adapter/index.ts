@@ -39,7 +39,8 @@ export function createEngineFetch(options: {
   /** `#1669`:main 持有的 Code Puppy 自己的目录;生产经 preload 问 main(下面的 engineFetch),不传 = 一个也不认。 */
   internalDirectories?: () => Promise<EngineInternalDirectories>
 }): EngineFetch {
-  const upstreamFetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init))
+  // Bun's `typeof fetch` also has `fetch.preconnect`, which the bun-run cases program sees; the forwarder is only the call.
+  const upstreamFetch = options.fetch ?? (((input, init) => globalThis.fetch(input, init)) as typeof globalThis.fetch)
   // 静态选用当前那一代翻译器(R5)。
   const translator = createOpencode2Translator({ internalDirectories: options.internalDirectories })
   // 回执账本按引擎源一本,活在这个 engineFetch 里(窗口寿命、不落盘)。

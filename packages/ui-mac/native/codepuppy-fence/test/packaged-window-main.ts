@@ -20,6 +20,7 @@ import { execFileSync } from "node:child_process"
 import { currentConfigFenceRoots, spawnLocalServer } from "../../../src/main/server"
 import { planConfigFence, planCredentialStores } from "../../../src/main/process-fence-plan"
 import { registerIpcHandlers } from "../../../src/main/ipc"
+import { createDirectoryWriteApproval } from "../../../src/main/directory-write-approval"
 import { initCodePuppyEnvironment } from "../../../src/main/codepuppy-environment"
 import {
   bootFenceWorkspaceTruth,
@@ -82,23 +83,24 @@ const env = initCodePuppyEnvironment({
 })
 const truthPath = join(userData, "workspace-truth.json")
 writeWorkspaceTruth(truthPath, [A], { mkdirSync, writeFileSync, renameSync, rmSync })
+const eligibility = {
+  homeDir: home,
+  appStateRoot: env.casBaseRoot,
+  configFenceRoots: currentConfigFenceRoots,
+  realpath: realpathSync.native,
+  isDirectory: (path: string) => {
+    try {
+      return statSync(path).isDirectory()
+    } catch {
+      return false
+    }
+  },
+}
 const tracker = bootFenceWorkspaceTruth({
   truthPath,
   store: { tabs: [], recent: undefined, info: undefined },
   fs: { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync },
-  eligibility: {
-    homeDir: home,
-    appStateRoot: env.casBaseRoot,
-    configFenceRoots: currentConfigFenceRoots,
-    realpath: realpathSync.native,
-    isDirectory: (path) => {
-      try {
-        return statSync(path).isDirectory()
-      } catch {
-        return false
-      }
-    },
-  },
+  eligibility,
   log: (line) => record("truth", { line }),
   onWritableChanged: (change) => {
     record("writable-changed", change)
@@ -328,11 +330,9 @@ async function run() {
   const configDirectory = join(engineData, "config")
   mkdirSync(configDirectory, { recursive: true })
   process.env.OPENCODE_CONFIG_DIR = configDirectory
-  assert(
-    process.env.CODEPUPPY_WINDOW_MODEL_URL?.startsWith("http://127.0.0.1:"),
-    "scripted loopback model endpoint required",
-  )
-  const modelPort = Number(new URL(process.env.CODEPUPPY_WINDOW_MODEL_URL).port)
+  const modelURL = process.env.CODEPUPPY_WINDOW_MODEL_URL ?? ""
+  assert(modelURL.startsWith("http://127.0.0.1:"), "scripted loopback model endpoint required")
+  const modelPort = Number(new URL(modelURL).port)
   // Same native projection used by codepuppy-engine.ts; only the model endpoint is scripted.
   writeFileSync(
     join(configDirectory, "opencode.json"),
@@ -342,7 +342,7 @@ async function run() {
           fixture: {
             name: "fixture",
             npm: "@ai-sdk/openai-compatible",
-            options: { baseURL: process.env.CODEPUPPY_WINDOW_MODEL_URL!, apiKey: "fixture" },
+            options: { baseURL: modelURL, apiKey: "fixture" },
             models: { m: { name: "m" } },
           },
         },
@@ -366,6 +366,8 @@ async function run() {
         unattendedRuns.acknowledge(ack)
         return true
       },
+      openLanguageFile: () => {},
+      languageServers: () => [],
     },
     egressProxy: async () => ({ port: modelPort }),
     fenceRun: tracker,
@@ -456,11 +458,19 @@ async function run() {
     })
   }
   registerIpcHandlers({
+    // Same wiring as the app's main (src/main/index.ts): directory write approval and the renderer check.
+    directoryWrites: createDirectoryWriteApproval({
+      eligibility,
+      tracker,
+      sidecar: () => listener ?? null,
+      current: (sessionID, requestID) => listener?.permissionRequest(sessionID, requestID) ?? Promise.resolve(undefined),
+    }),
+    isAppRenderer: (id) => BrowserWindow.getAllWindows().some((window) => window.webContents.id === id),
     killSidecar: () => listener!.stop(),
     sidecarGenerationState: () => generation,
-    probeWorkspaceWrite: (input) => tracker.probeWrite(input, listener),
+    probeWorkspaceWrite: (input) => tracker.probeWrite(input, listener ?? null),
     grantWorkspaceWrite: async (input) => {
-      await tracker.grantWrite(input, listener)
+      await tracker.grantWrite(input, listener ?? null)
     },
     fenceWorkspaces: tracker,
     relaunch: () => {
@@ -545,7 +555,9 @@ async function run() {
       backgroundThrottling: false,
     },
   })
-  trackRendererLifecycle(win.webContents, links)
+  const contents = win.webContents
+  // Electron types `on` per event; the lifecycle source takes the union, as src/main/deep-links.ts adapts it.
+  trackRendererLifecycle({ id: contents.id, on: (event, listener) => (contents as NodeJS.EventEmitter).on(event, listener) }, links)
   win.webContents.on("did-start-navigation", (_event, _url, inPlace, mainFrame) => {
     if (mainFrame && !inPlace) loads++
   })

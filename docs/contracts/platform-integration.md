@@ -73,13 +73,15 @@ and runs both producer and consumer fixtures. Missing, unknown, future, or
 otherwise invalid versions fail closed; no compatibility shim is selected.
 
 The same package holds a second, independent pin for the surfaces `alpha-web`
-owns. `alpha-web-contract.lock.json` pins repository `jinjunnn/alpha-web` at
-immutable commit `a7f79c667c71b03a4ae54350dd061a116a2c4080` and records the
+owns. `alpha-web-contract.lock.json` pins repository `impharaon/alpha-web` at
+immutable commit `d385197dc4bdb7de158780b949b2cd0b716a3d16` and records the
 SHA-256 of the two consumer fixtures that repository publishes for this desktop —
 endpoint discovery (`codepuppy.web-identity.endpoint-discovery.v1`) and the account
 summary display projection (`codepuppy.web-account.summary.v1`) — plus the account
-summary schema itself. All three are vendored byte-identically under
-`vendor/alpha-web/`.
+summary schema itself and the valid/invalid test vectors published with it. All of
+them are vendored byte-identically under `vendor/alpha-web/`. In that schema
+`balanceFen` is a signed integer: a negative balance is debt and is shown as the
+ledger holds it, never clamped to 0 (#1853).
 
 Those fixtures are exercised through the shipped decoders, not through a second
 statement of the shape:

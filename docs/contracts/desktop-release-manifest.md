@@ -6,7 +6,7 @@ kind: contract
 status: active
 owners:
   - alpha-code maintainers
-last_reviewed: 2026-09-29
+last_reviewed: 2026-11-30
 review_after: 2026-12-29
 ---
 
@@ -115,3 +115,20 @@ fallback。REQ-106 的明确 manual-only Windows installer 不是兼容回退：
 signed manifest、准确的 unsigned facts、无 updater feed 和下载前风险提示。未知/不合规输入
 一律 fail closed。web 消费半场归 alpha-web#251;seed 完整性归 alpha-work#5;runtime/public
 reachability 证据归共享 RC verification issue。
+
+## 9. 桌面自动更新消费
+
+桌面更新器从本轮 feed 主机取得候选版本对应 Release 的 manifest 与 `.sig`，复用
+`verifyReleaseManifestBytes`，以本目录的固定信任根验证精确字节，不接收远程信任根。
+下载前须满足：清单通道与构建环境一致（生产只认 `prod`），版本与候选版本一致且按
+electron-updater 自身的 SemVer 比较严格高于当前应用版本，发布 tag 为 `v<version>`。
+发布仓库只认 `impharaon/alpha-code` 或暂留的 `jinjunnn/alpha-code`；后者用于仍在线的
+已签名 v0.2.8 清单，在下一次发版切出后移除。
+
+feed 中的下载文件名、大小和 SHA-512 必须与已验签清单中的当前平台产物逐项一致，
+`manualDownloadOnly` 产物不进入自动更新。转发下载失败后改走直连时重新验签并核对
+该次 feed；跨重启恢复的 ready 记录也必须重走校验和下载，之后才可安装。
+
+正式 Authenticode 认证到位前，打包的生产 Windows 构建不查询、下载或执行自动更新，
+旧 ready 记录不恢复为安装入口。检查更新返回现有错误状态及官网 `/download` 的手动
+核对下载指引，菜单提示框与侧栏均显示该消息。macOS 的签名更新路径和开发环境规则不变。

@@ -6,6 +6,7 @@ import path from "node:path"
 import { answerCredentialsMessage, type CredentialsMessage } from "../src/main/sidecar-credentials"
 import { buildCredentialTable } from "../src/main/codepuppy-credential-table"
 import { applyPlatformCredentialsHot, syncSecretFiles, writeSecretFileAtomic } from "../src/main/codepuppy-secret-files"
+import { credentialsPublished } from "../src/main/sidecar-credentials"
 
 const input = JSON.parse(process.argv[2] ?? "{}") as { userData: string[] }
 const table = () => Object.assign({}, ...input.userData.map((userDataPath) => buildCredentialTable(userDataPath, (line) => process.stderr.write(`[main] ${line}\n`))))
@@ -38,7 +39,7 @@ process.on("message", async (message: any) => {
       process.env.CODEPUPPY_GLOBAL_DIR = message.root
       const written = await setInstallStateByKey({ type: "mcp", name: message.server, scope: "global", state: message.state }, { globalRoot: () => message.root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw new Error("a user connector has no catalog package") } })
       if (!written.ok) throw new Error(written.reason)
-      result = await createManagedMcpConvergence({ root: () => message.root, awaitServer: async () => message.connection, directory: () => message.directory, userDataPath: () => message.userData })([message.server])
+      result = await createManagedMcpConvergence({ credentialsPublished,  root: () => message.root, awaitServer: async () => message.connection, directory: () => message.directory, userDataPath: () => message.userData })([message.server])
     } else if (message.op === "respawns") result = respawns
     send({ op: "reply", id: message.id, result })
   } catch (error) {

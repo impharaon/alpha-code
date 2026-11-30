@@ -16,6 +16,7 @@ import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
 import type { ModelV2Info } from "@opencode-ai/sdk/v2/client"
+import type { JSX } from "solid-js"
 import type { SidecarGenerationState, AccountSummary, AuthState } from "../src/preload/types"
 import type { EffectiveCatalog, ProviderKeyStatus } from "../src/shared/codepuppy-model-types"
 import type { CodePuppyProjectsApi, ServerInfo } from "../src/renderer/sidebar/use-projects"
@@ -345,7 +346,7 @@ function mountHook(probeDelayMs: number): { api: CodePuppyProjectsApi } {
   activeDisposals.push(dispose)
   return { api }
 }
-function mountView(view: () => HTMLElement) {
+function mountView(view: () => JSX.Element) {
   const host = document.createElement("div")
   document.body.append(host)
   const dispose = render(view, host)

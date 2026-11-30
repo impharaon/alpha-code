@@ -513,15 +513,12 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 | R19（R2）PTY 只在地板的 `Module._load` 里包一次（按原模块对象去重），`package-manager-pty.ts` 不改 | P-26 |
 | R20（R2）白名单判据 = 工具名在 `SESSION_TOOL_NAMES` 且无命名空间；`tool.ts` 不新增同名拒绝，进程内插件顶替归 F9 | P-27 |
 
-**留给 owner / 编排的事（不得作为已批记录）：**
+**owner 2026-11-30 裁决记录（原话「全部按照你的推荐。」）：**
 
-1. **BLOCKED — 规格**：I-71 尚无规格；冻结前需 `delivery-spec` 立规格并同批改写 §1 列出的已批规格。
-2. **BLOCKED — 新上游接管**：`packages/core/src/environment/environment.ts` 新 L3 需 owner 批准（ADR-029 §3 / ADR-048），连同 ADR-051 与 `tool.ts`、`shell.ts`、`adapter.ts` 三处既有接管的扩展范围。
-3. **待验 U-1..U-4**：S0 证据齐之前不冻结。
-4. **owner 决定 — AC-05 末句**：`SPEC-child-process-write-fence` AC-05 末句（owner 2026-11-19：「如果第二条可行，就选第二条，这样才是真正的无感」）在本设计下不再成立：用户在一个终端或连接器已经开着时打开新项目，那个终端 / 连接器写不进新项目，要新开终端或重连连接器后才行（P-10：今天的放行作用于共享沙盒实例的整棵树；方案 B 下每个子进程各有一份）。两条路：
-   - (a) 改写 AC-05 末句为「之后新开的终端和新启动的连接器能写」—— 本设计按此可直接实现；代价即上面这段用户可见的回退。
-   - (b) 保住 AC-05：长驻的 Location 子进程（终端、本地 MCP、插件 LSP / monitor）改由一个长驻的受围栏宿主进程派生，宿主消费主进程签给它 pid 的 X1 扩展，放宽传到它已在跑的子孙（P-10 的同一机制）；代价是引擎与这些子进程之间的标准输入输出与 PTY 要经宿主转接（新的承重未知数，需另一轮实验），本设计未展开它的契约。
-   选 (b) 则 §4.7 与 §4.11 ④ 退回设计；选 (a) 则随规格变更改写 AC-05。
+1. **规格（已授权起草）**：owner 2026-11-30 批准为 I-71 立规格并同批改写 §1 列出的 6 份既有规格中的「全部批准」口径；冻结前仍须完成 `delivery-spec` 落盘。
+2. **新上游接管（已批准）**：owner 2026-11-30 批准新增 `packages/core/src/environment/environment.ts` L3 接管（暂编 ADR-051）及扩展 `tool.ts`、`shell.ts`、`adapter.ts` 三处既有接管范围；实施 PR 落盘 ADR 与登记册。
+3. **待验 U-1..U-4**：S0 实测证据齐之前仍保持 `status: draft`，不提前冻结。
+4. **AC-05 末句（已裁决选 (a)）**：owner 2026-11-30 采纳选项 (a) —— 改写 `SPEC-child-process-write-fence` AC-05 末句为「新开终端与新启动的连接器对新项目立刻生效，已经开着的终端或连接器需新开或重连」；本设计按 (a) 进入 S0 实验与规格落盘。
 
 **留档**
 

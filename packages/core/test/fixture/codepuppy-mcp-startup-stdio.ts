@@ -10,6 +10,7 @@
 //   CODEPUPPY_MCP_LIST_DELAY_MS   wait this long before answering tools/list
 //   CODEPUPPY_MCP_EXIT_STDERR     write this to stderr and exit with code 3 before the handshake
 //   a tools/call named `slow`     answers after `ms` milliseconds (list it through CODEPUPPY_MCP_TOOLS_FILE)
+//   a tools/call named `link`     answers with one `resource_link` content block carrying every optional field
 import { spawn } from "node:child_process"
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
 import { Server } from "@modelcontextprotocol/server"
@@ -62,6 +63,8 @@ server.setRequestHandler("tools/call", async (request, context) => {
     process.exit(17)
   }
   if (env.CODEPUPPY_MCP_CALL_LOG) appendFileSync(env.CODEPUPPY_MCP_CALL_LOG, `${request.params.name}\n`)
+  if (request.params.name === "link")
+    return { content: [{ type: "resource_link" as const, uri: "docs://guide", name: "guide.md", title: "Setup guide", description: "How to set it up", mimeType: "text/markdown", size: 42 }] }
   const args = (request.params.arguments ?? {}) as Record<string, unknown>
   if (typeof args.ensure_pin === "string") {
     const result = await server.request({ method: "codepuppy/pinned-files.ensure", params: { ids: [args.ensure_pin], _meta: context.mcpReq._meta } }, fromJsonSchema({ type: "object" }))

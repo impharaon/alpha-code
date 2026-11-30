@@ -742,6 +742,14 @@ function negotiation(protocol: ConfigMCP.Protocol | undefined): VersionNegotiati
   return { mode: { pin: protocol } }
 }
 
+// codepuppy(I-02) ── a link keeps what the server said about the resource (name, type, size, description), not just its URI.
+function resourceLinkText(link: { uri: string; name: string; title?: string; description?: string; mimeType?: string; size?: number }) {
+  const facts = [link.mimeType, typeof link.size === "number" ? `${link.size} bytes` : undefined].filter(Boolean).join(", ")
+  const head = `[Resource link: ${link.title ?? link.name} <${link.uri}>${facts ? ` (${facts})` : ""}]`
+  return link.description ? `${head}\n${link.description}` : head
+}
+// codepuppy ── end
+
 function toCallToolResult(result: SdkCallToolResult): CallToolResult {
   return {
     isError: result.isError === true,
@@ -750,7 +758,7 @@ function toCallToolResult(result: SdkCallToolResult): CallToolResult {
       if (part.type === "text") return [{ type: "text", text: part.text }]
       if (part.type === "image" || part.type === "audio")
         return [{ type: "media", data: part.data, mimeType: part.mimeType }]
-      if (part.type === "resource_link") return [{ type: "text", text: part.uri }]
+      if (part.type === "resource_link") return [{ type: "text", text: resourceLinkText(part) }] // codepuppy(I-02)
       if (part.type === "resource") {
         const resource = part.resource
         if ("text" in resource) return [{ type: "text", text: resource.text }]

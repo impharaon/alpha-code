@@ -244,6 +244,60 @@ describe("AC3: background reconnect", () => {
   )
 })
 
+// ── I-02 ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+// Red if a local process that exits stays failed (no relaunch after 30 s), if the restarts are unbounded (a fifth
+// launch without the user), or if the user's reconnect does not renew them.
+describe("I-02: a local server that exits restarts in the background, at most three times", () => {
+  const log = file("launches")
+  const crash = toolsFile([{ name: "crash", inputSchema: { type: "object" } }])
+  const launches = () => (fs.existsSync(log) ? [...fs.readFileSync(log, "utf8")].filter((mark) => mark === "+").length : 0)
+  const quiet = Effect.promise(() => Bun.sleep(300))
+  const failed = until(statusOf("flaky").pipe(Effect.map((s: any) => (s?.status === "failed" ? s : undefined))), "flaky failed")
+  const exit = Effect.gen(function* () {
+    yield* (yield* Mcp.Service).callTool({ server: "flaky", name: "crash" }).pipe(Effect.exit)
+    return yield* failed
+  })
+  const relaunched = (count: number) =>
+    until(Effect.sync(() => (launches() >= count ? true : undefined)), `launch ${count}`).pipe(Effect.andThen(connected("flaky")))
+
+  testEffect(mcpLayer({ flaky: local({ CODEPUPPY_MCP_TOOLS_FILE: crash, CODEPUPPY_MCP_CRASH_STDERR: "bye", CODEPUPPY_MCP_STARTUP_LOG: log }) })).effect(
+    "relaunched 30 s after each exit; after the third the server waits for the user, whose reconnect renews the allowance",
+    () =>
+      Effect.gen(function* () {
+        yield* connected("flaky")
+        for (const launch of [2, 3, 4]) {
+          const status: any = yield* exit
+          expect(status.error).toStartWith("[codepuppy:spawn_failed]")
+          yield* TestClock.adjust("29 seconds")
+          yield* quiet
+          expect(launches()).toBe(launch - 1)
+          yield* TestClock.adjust("1 second")
+          yield* relaunched(launch)
+        }
+        yield* exit
+        yield* TestClock.adjust("15 minutes")
+        yield* quiet
+        expect(launches()).toBe(4)
+        yield* (yield* Mcp.Service).connect("flaky")
+        yield* relaunched(5)
+        yield* exit
+        yield* TestClock.adjust("30 seconds")
+        yield* relaunched(6)
+      }),
+  )
+})
+
+// I-02: red if a `resource_link` reaches the model as its bare URI again (name, type, size and description dropped).
+testEffect(mcpLayer({ links: local({ CODEPUPPY_MCP_TOOLS_FILE: toolsFile([{ name: "link", inputSchema: { type: "object" } }]) }) })).live(
+  "I-02: a resource_link result keeps the server's name, title, type, size and description",
+  () =>
+    Effect.gen(function* () {
+      yield* connected("links")
+      const result = yield* (yield* Mcp.Service).callTool({ server: "links", name: "link" })
+      expect(result.content).toEqual([{ type: "text", text: "[Resource link: Setup guide <docs://guide> (text/markdown, 42 bytes)]\nHow to set it up" }])
+    }),
+)
+
 // Review R1 #6: a reconnect timer belongs to the failure that scheduled it. 501 schedules one; a manual reconnect then
 // gets an auth answer (401, never retried); the old timer must not send a third request when its 30 s come.
 describe("AC3: a reconnect timer from an earlier failure", () => {
@@ -1021,8 +1075,10 @@ describe("video progress", () => {
         mcp.callTool({ server: "progress", name: "video_progress", args: { completed: 1000 } }, async (update) => { first.push(update) }),
         mcp.callTool({ server: "progress", name: "video_progress", args: { completed: 2000 } }, async (update) => { second.push(update) }),
       ], { concurrency: 2 })
-      expect(first).toEqual([{ phase: "decoding", completed: 1000, total: 10000, unit: "ms" }, { phase: "transcribing", completed: 1000, total: 10000, unit: "ms" }])
-      expect(second).toEqual([{ phase: "decoding", completed: 2000, total: 10000, unit: "ms" }, { phase: "transcribing", completed: 2000, total: 10000, unit: "ms" }])
+      // I-02: the callback receives the metadata patch; a notification with valid video facts yields only those.
+      const video = (completed: number) => ["decoding", "transcribing"].map((phase) => ({ "codepuppy.video.progress": { phase, completed, total: 10000, unit: "ms" } }))
+      expect(first).toEqual(video(1000))
+      expect(second).toEqual(video(2000))
     }),
   )
 })

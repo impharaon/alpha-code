@@ -48,7 +48,7 @@ import { declaredFirstPartyTools, listedFirstPartyTools, listsDeclaration, sameT
 import { connectorLocalLaunch } from "./codepuppy-local-launch.js" // codepuppy(#1760)
 import { publishedConnectorLaunchHost } from "@opencode/util/codepuppy-connector-launch"
 import type { PinnedFilesCallPreparation } from "@opencode/util/codepuppy-connector-launch"
-import { reconnectDelay, type StartFailure } from "./codepuppy-startup.js"
+import { LOCAL_RESTART_LIMIT, reconnectDelay, type StartFailure } from "./codepuppy-startup.js"
 import { packageRuntime, registerPackageMcpRuntime } from "@opencode/plugin/codepuppy-package-runtime" // codepuppy(S-07)
 import { SessionEvent } from "../session/event.js"
 import { effectiveName, normalizedName } from "../tool/runtime.js"
@@ -125,6 +125,8 @@ type ServerEntry = {
   // codepuppy(#1563): why the last attempt failed, and consecutive failures for the background reconnect backoff.
   cause?: StartFailure
   failures?: number
+  // codepuppy(I-02): times a local process exited on its own since the user last (re)connected it.
+  exits?: number
   // codepuppy(#1563 AC3, review R1 #6): bumped on every settled attempt; a reconnect timer runs only for its own.
   generation?: number
   // codepuppy(#1565): the bundled declaration offered while the server starts, until a connection contradicts it.
@@ -629,9 +631,12 @@ export const layer = (options?: Options) =>
               }),
               closed: (reason) =>
                 Effect.gen(function* () {
-                  // codepuppy(#1563, #1564): a remote connection that drops reconnects in the background; a local process
-                  // does not. The failed status carries that cause for the desktop.
-                  entry.cause = { code: entry.config.type === "remote" ? "transport" : "spawn_failed", reconnect: entry.config.type === "remote" }
+                  // codepuppy(#1563, #1564, I-02): a remote connection that drops reconnects in the background; a local process
+                  // that exits is restarted the same way at most LOCAL_RESTART_LIMIT times until the user reconnects it.
+                  // The failed status carries that cause for the desktop.
+                  const local = entry.config.type !== "remote"
+                  if (local) entry.exits = (entry.exits ?? 0) + 1
+                  entry.cause = { code: local ? "spawn_failed" : "transport", reconnect: !local || (entry.exits ?? 0) <= LOCAL_RESTART_LIMIT }
                   entry.generation = (entry.generation ?? 0) + 1 // codepuppy(review R1 #6)
                   entry.status = { status: "failed", error: withFailureCode(entry.cause.code, reason) }
                   yield* entry.connection.stop
@@ -961,6 +966,7 @@ export const layer = (options?: Options) =>
             Effect.gen(function* () {
               const entry = yield* requireServer(name)
               yield* releaseEntrySessions(entry)
+              entry.exits = 0 // codepuppy(I-02): the user's reconnect renews the local restart allowance
               yield* entry.connection.stop
               yield* entry.connection.start
             }).pipe(locks.withLock(name)),

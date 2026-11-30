@@ -4,11 +4,18 @@
 # `sync-upstream.yml`. It holds `contents: write` and the repo push token, but it
 # never fetches, builds, or executes anything from the untrusted upstream tree —
 # it only downloads the immutable `sync-bundle` artifact that the candidate job
-# produced *after* the merge, every guard/tripwire, and the engine smoke test all
-# passed, verifies it, and pushes the exact `dev`/`alpha` commits it contains. No
+# built right after the merge (pure git, before any upstream code ran there),
+# verifies it, and pushes the exact `dev`/`alpha` commits it contains. No
 # `bun install`, no running the merged engine, no arbitrary shell over untrusted
 # content happens in this job — so the push credential is never in the same
 # process as code that came from `anomalyco/opencode`.
+#
+# `#1860`(SEC): the candidate job DOES run upstream code after it built the bundle
+# (`bun install` + engine smoke, upstream tests), so nothing it hands
+# over is trusted on its own. Before pushing, this job checks the candidate against
+# what it can obtain independently: upstream `dev` HEAD via `git ls-remote`, and the
+# alpha tree recomputed with `git merge-tree` from its own checkout of `alpha` —
+# see `scripts/sync-upstream-verify-candidate.sh`. Fully automatic, no human step.
 #
 # Triggered by `workflow_run` so it only runs when `sync-upstream` (the candidate
 # workflow) reports `success` — a candidate run that failed a guard or the smoke
@@ -97,6 +104,34 @@ jobs:
           echo "new_dev=$new_dev" >> "$GITHUB_OUTPUT"
           echo "old_alpha=$old_alpha" >> "$GITHUB_OUTPUT"
           echo "new_alpha=$new_alpha" >> "$GITHUB_OUTPUT"
+
+      # `#1860`(SEC):上面只证明了「解包出来的就是清单写的」—— 推送包与清单出自同一个跑过上游代码的
+      # 候选 job,两者可以一起被改。这一步只认推送 job 自己能独立拿到的东西:上游 dev 的 HEAD(`git ls-remote`)
+      # 与本 job 检出的 alpha;候选 alpha 的树必须等于两者重算的合并(只有合并步本来就会改的 bun.lock /
+      # CHANGELOG.md 例外)。改了 `.github/workflows/**` 或任何自有文件的推送包在这里被拒,永远到不了下面的推送。
+      # 上游地址与 sync-upstream.yml 的 `git remote add upstream` 相同由
+      # packages/ui-mac/src/main/sync-upstream-verify-candidate.test.ts 判。
+      - name: Verify candidate independently (upstream dev + recomputed merge)
+        if: steps.download.outcome == 'success'
+        env:
+          UPSTREAM_URL: https://github.com/anomalyco/opencode.git
+          OLD_ALPHA: ${{ steps.unbundle.outputs.old_alpha }}
+          NEW_DEV: ${{ steps.unbundle.outputs.new_dev }}
+          NEW_ALPHA: ${{ steps.unbundle.outputs.new_alpha }}
+        run: |
+          set -euo pipefail
+          # 候选阶段在跑任何上游代码之前记下的校验和(sync-upstream.yml「Build sync bundle artifact」)。
+          expected="$(cat sync-artifact/sync.bundle.sha256)"
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::推送包的校验和文件不是一个 64 位十六进制 sha256 —— artifact 可能被篡改。Aborting."
+            exit 1
+          fi
+          actual="$(sha256sum sync-artifact/sync.bundle | cut -d' ' -f1)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::推送包的 sha256($actual)与候选阶段记下的($expected)不一致 —— artifact 被改过或损坏。Aborting."
+            exit 1
+          fi
+          bash scripts/sync-upstream-verify-candidate.sh "$UPSTREAM_URL" "$(git rev-parse HEAD)" "$OLD_ALPHA" "$NEW_DEV" "$NEW_ALPHA"
 
       # 推送凭据仅在这一步、仅为这一次 push 而配置——checkout 用的是
       # `persist-credentials: false`,这之前的每一步(下载/校验/解包)全程无凭据。

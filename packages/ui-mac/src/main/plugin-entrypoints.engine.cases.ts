@@ -257,7 +257,8 @@ async function verifyOpenCodeLifecycle(packageId: string, unsupported: PackageNo
   const skillTool = () => probe().ctx.tool.list().then((tools: Array<{ name: string; execute: (input: unknown, context: unknown) => Promise<{ content: string; output: { name: string } }> }>) => tools.find(tool => tool.name === "skill")!)
   const instruction = await (await skillTool()).execute({ id: selected.id }, skillContext)
   expect(instruction.output.name).toBe(selected.name)
-  expect(instruction.content).toContain(selected.content.trim())
+  // A whole package lists the skill file as written (frontmatter included, as for Claude packages); the tool returns its body.
+  expect(instruction.content).toContain(selected.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim())
   // AC-14 (docs/specs/local-plugin-install/plan.md r3): the content transaction returns disabled first and activation enables
   // it one event turn later, so the enabled state is read after the skills became available, not from the post-install snapshot.
   expect((await ledger()).records.every(record => record.desiredState === "enabled")).toBe(true)

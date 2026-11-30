@@ -7,8 +7,8 @@ import { DOCUMENT_PYTHON_HOST, documentHost, documentPythonEnvironmentFor } from
 import { declaredFirstPartyTools } from "../../core/src/mcp/codepuppy-first-party-mcp"
 import { checkCodePuppyOfficeMcpSafety } from "../../ui-mac/src/shared/office-advisories"
 import { videoUnderstandingTransform } from "./video-understanding"
-import { existsSync, readFileSync, readdirSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
+import { delimiter, dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import type { Plugin } from "@opencode/plugin"
 import { codepuppyBootstrap, routePlatformUrl } from "../../util/src/codepuppy-bootstrap"
@@ -56,7 +56,7 @@ import { renderPluginText } from "../../ui-mac/src/shared/host-extension-package
 import { Skill } from "../../schema/src/skill"
 import { AbsolutePath } from "../../schema/src/schema"
 import { readPackageAllowSet } from "./gen-skill-paths"
-import { managedMcpAllowedHere, managedSkillAllowedHere, managedSkillIdentity } from "./package-scope"
+import { enabledPluginBinDirectories, managedMcpAllowedHere, managedSkillAllowedHere, managedSkillIdentity } from "./package-scope"
 import { modelFacts } from "./model-facts"
 import { documentSessionActive, publishedDocumentHost, recordDocumentPageView, registerDocumentTools } from "./document-register"
 import { cloudVisionToolId } from "./cloud-vision"
@@ -156,6 +156,13 @@ export const CodePuppyExt: Plugin.Plugin = {
         if (document) event.env[DOCUMENT_PYTHON_HOST] = document.CODEPUPPY_DOCUMENT_HOST
         else delete event.env[DOCUMENT_PYTHON_HOST]
         event.env.CODEPUPPY_GLOBAL_DIR = codepuppyBootstrap().paths.globalRoot
+        // I-05: each enabled plugin's bin/ is on PATH for this project's shell commands, after the inherited PATH so system commands retain precedence.
+        const root = codepuppyBootstrap().paths.globalRoot
+        const project = projectDirectoryIdentity(directory)
+        const bins = enabledPluginBinDirectories(allInstalledPluginPackages(root), readPackageAllowSet(root), project.status === "project" ? project.directory : undefined,
+          (path) => { try { return statSync(path).isDirectory() } catch { return false } })
+        const pathKey = Object.keys(event.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH"
+        if (bins.length) event.env[pathKey] = [...(event.env[pathKey] ? [event.env[pathKey]] : []), ...bins].join(delimiter)
       })
       // The prepared-Shell seam exists only in the engine build (scripts/build-engine.ts, drift fails that build);
       // an engine loaded from source keeps its original Shell spawn.

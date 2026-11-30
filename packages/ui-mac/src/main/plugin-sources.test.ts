@@ -936,3 +936,79 @@ test("a linked plugin follows a top-level component directory that links elsewhe
     "skills/plugin-settings/SKILL.md", "skills/plugin-structure/SKILL.md", "skills/skill-development/SKILL.md",
   ])
 })
+
+test("Claude marketplace npm and unpinned github entries capture with their inline fields (I-05)", async () => {
+  const superpowers = opencode.trees.find((tree) => tree.root === "superpowers")!
+  const owner = superpowers.repository.slice("https://github.com/".length)
+  // Controlled index: the documented npm and github plugin sources, pointed at pinned real package/repository bytes.
+  const index = JSON.stringify({ name: "fixture", plugins: [
+    { name: "hub-from-npm", description: "skills hub", source: { source: "npm", package: npm.name, version: npm.version }, mcpServers: { context: { command: "npx", args: ["-y", "@upstash/context7-mcp@1.0.0"] } } },
+    { name: "superpowers-from-github", description: "skills superpowers", source: { source: "github", repo: owner } },
+  ] })
+  const requests: string[] = []
+  const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: async (url) => {
+    requests.push(String(url))
+    if (String(url).includes("raw.githubusercontent.com/anthropics/")) return new Response(index)
+    // The repository's default branch, whatever it is called: an unpinned entry must not assume main.
+    if (url === "https://codeload.github.com/" + owner + "/tar.gz/HEAD") return new Response(await Bun.file(join(fixtureRoot, "opencode/superpowers", superpowers.archive.path)).bytes())
+    return fixtureFetch(url)
+  } })
+  const result = await sources.searchSources("skills")
+  const npmEntry = result.candidates.find((entry) => entry.name === "hub-from-npm")!
+  expect(npmEntry).toMatchObject({ source: "claude-marketplace", upstream: { npm: npm.name, version: npm.version } })
+  const captured = await sources.captureCandidate(npmEntry.id)
+  if (!captured.ok) throw new Error(captured.code)
+  expect(captured.capture.source).toMatchObject({ kind: "marketplace", ecosystem: "claude", entryName: "hub-from-npm", repository: "https://registry.npmjs.org/" + npm.name, commit: npm.version, pluginPath: "" })
+  expect(captured.capture.marketplaceEntry).toEqual({ strict: true, fields: { mcpServers: { context: { command: "npx", args: ["-y", "@upstash/context7-mcp@1.0.0"] } } } })
+  const converted = await sources.convertCandidate(npmEntry.id)
+  if (!converted.ok) throw new Error(converted.code)
+  // No plugin.json in the package: the entry is the manifest, so its MCP server is installed.
+  expect(converted.package.entries).toContainEqual(expect.objectContaining({ kind: "mcp", sourceName: "context", transport: "stdio" }))
+  const github = result.candidates.find((entry) => entry.name === "superpowers-from-github")!
+  expect(github).toMatchObject({ upstream: { repository: superpowers.repository } })
+  const githubCapture = await sources.captureCandidate(github.id)
+  if (!githubCapture.ok) throw new Error(githubCapture.code)
+  expect(githubCapture.capture.source).toMatchObject({ kind: "marketplace", repository: superpowers.repository, commit: superpowers.commit })
+  expect(requests).toContain("https://codeload.github.com/" + owner + "/tar.gz/HEAD")
+  expect(requests.some((url) => url.endsWith(owner + "/tar.gz/refs/heads/main"))).toBe(false)
+})
+
+
+test("marketplace npm sources reject custom registries and package URLs before any request", async () => {
+  const index = JSON.parse(await marketplace())
+  const real = index.plugins.find((entry: { name: string }) => entry.name === "playwright")
+  // Controlled variants of the recorded marketplace source; no private destination may be requested.
+  index.plugins = [
+    { ...real, name: "skills-registry", source: { source: "npm", package: npm.name, registry: "https://127.0.0.1:8443" } },
+    { ...real, name: "skills-url", source: { source: "npm", package: "https://127.0.0.1/private.tgz" } },
+  ]
+  const requests: string[] = []
+  const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: async url => {
+    requests.push(url)
+    if (url.includes("claude-plugins-official/main/")) return Response.json(index)
+    return fixtureFetch(url)
+  } })
+  const result = await sources.searchSources("skills")
+  expect(result.candidates.filter(entry => entry.source === "claude-marketplace")).toEqual([])
+  expect(requests.some(url => url.includes("127.0.0.1"))).toBe(false)
+})
+
+test("npm distribution fetch rejects private or insecure tarballs and disables redirects", async () => {
+  const metadata = await Bun.file(join(fixtureRoot, "opencode/npm/metadata.json")).json()
+  // Registry response variants use the pinned metadata, changing only its untrusted tarball destination.
+  for (const tarball of ["https://127.0.0.1/private.tgz", "http://registry.npmjs.org/private.tgz", "https://registry.npmjs.org.evil.example/private.tgz", npm.tarballUrl]) {
+    const requests: { url: string; redirect?: RequestRedirect }[] = []
+    const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: async (url, init) => {
+      requests.push({ url, redirect: init?.redirect })
+      if (url === "https://registry.npmjs.org/opencode-skills-hub/0.0.5") return Response.json({ ...metadata, dist: { ...metadata.dist, tarball } })
+      if (url === npm.tarballUrl) return new Response(null, { status: 302, headers: { location: "https://127.0.0.1/private.tgz" } })
+      return fixtureFetch(url)
+    } })
+    const result = await sources.searchSources("skills")
+    const candidate = result.candidates.find(entry => entry.upstream.npm === npm.name)!
+    expect(await sources.captureCandidate(candidate.id)).toMatchObject({ ok: false, code: "source-unreachable" })
+    if (tarball === npm.tarballUrl) expect(requests.find(request => request.url === tarball)?.redirect).toBe("error")
+    if (tarball !== npm.tarballUrl) expect(requests.some(request => request.url === tarball)).toBe(false)
+    expect(requests.some(request => request.url === "https://127.0.0.1/private.tgz")).toBe(false)
+  }
+})

@@ -1,7 +1,7 @@
 // REQ-128 Phase 3 `[T3-channel]`(#782)—— `local:` 命名空间的**唯一真源**。
 //
 // 为什么这个常量要单独立一个模块:它有**两个方向相反**的消费方,分居闸的两侧 ——
-//   ① 本地铸造器(`claude-plugin-intake.ts` 的 `mintPackageId`)只准产这个前缀;
+//   ① 本地铸造器只准产这个前缀(2026-11-30 起无生产铸造器:死代码 `claude-plugin-intake.ts` 已删,I-05);
 //   ② catalog admission(`package-admission.ts` 的 `resolvePreparedPackage`)必须**拒绝**
 //      任何带这个前缀的已验签信封。
 // 两处各写一份字面量 `"local:"` 就是「手写替身」:漂移的那一天,①仍然只产 `local:`、

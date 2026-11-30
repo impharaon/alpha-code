@@ -12,14 +12,18 @@
 import { dialog, type BrowserWindow } from "electron"
 import * as os from "node:os"
 import {
+  detectClaudePlugins,
   detectExternal,
+  detectExternalMcp,
   ecosystemInheritEnabled,
-  EXTERNAL_IMPORT_VERSION,
+  externalMcpCapture,
+  GLOBAL_GATE_VERSION,
   importExternalSkills,
   importGlobalClaudeMd,
   readGlobalGateMarker,
   writeGlobalGateMarker,
   type EcosystemGlobalSkillInstaller,
+  type EcosystemPackageInstaller,
 } from "./ecosystem-import"
 
 type Logger = { log: (m: string, meta?: unknown) => void; warn: (m: string, meta?: unknown) => void }
@@ -29,20 +33,30 @@ export async function runGlobalEcosystemGate(
   logger: Logger,
   // #390:恢复-gate 包装的 global 技能安装器(main 注入;走事务安装,不绕恢复准入)。
   installGlobal: EcosystemGlobalSkillInstaller,
+  // I-05/I-06:已装插件与 MCP 走定制中心同一条安装管线(main 注入);缺省时只处理技能与指令。
+  installPackage?: EcosystemPackageInstaller,
 ): Promise<void> {
   if (ecosystemInheritEnabled()) return
-  if (readGlobalGateMarker()) return // 已决策(任一方向),不再弹
-  const detected = detectExternal(os.homedir(), "global")
-  if (detected.skills.length === 0 && !detected.claudeMd) return // 无存量,无需打扰(也不写 marker:将来出现再弹)
+  const marker = readGlobalGateMarker()
+  if (marker?.version === GLOBAL_GATE_VERSION) return // 已决策(任一方向),不再弹
+  const home = os.homedir()
+  // 只做过上一版决策的用户:技能与指令已问过,这次只问新覆盖的插件与 MCP。
+  const detected = marker ? { skills: [], claudeMd: null } : detectExternal(home, "global")
+  const plugins = installPackage ? detectClaudePlugins(home) : []
+  const mcp = installPackage ? detectExternalMcp(home) : []
+  const count = detected.skills.length + (detected.claudeMd ? 1 : 0) + plugins.length + mcp.reduce((sum, config) => sum + config.servers.length, 0)
+  if (count === 0) return // 无存量,无需打扰(也不写 marker:将来出现再弹)
 
   const items = [
     ...detected.skills.map((s) => `· 技能:~/${s.source === "claude" ? ".claude" : ".agents"}/skills/${s.name}`),
     ...(detected.claudeMd ? ["· 全局指令:~/.claude/CLAUDE.md"] : []),
+    ...plugins.map((plugin) => `· 插件:${plugin.name}(Claude Code 已装)`),
+    ...mcp.map((config) => `· 连接器:${config.servers.join("、")}(${config.ecosystem === "claude" ? "~/.claude.json" : "~/.config/opencode/" + config.file.split(/[\\/]/).at(-1)})`),
   ].join("\n")
   const opts = {
     type: "info" as const,
     title: "外部技能/指令处理(本版本起,一次性)",
-    message: `检测到 ${detected.skills.length + (detected.claudeMd ? 1 : 0)} 项其它工具的全局内容,导入为 Code Puppy 原生内容?`,
+    message: `检测到 ${count} 项其它工具的全局内容,导入为 Code Puppy 原生内容?`,
     detail:
       "本版本起,Code Puppy 默认不再读取其它工具的目录(~/.claude、~/.agents)——防止未经确认的内容进入模型上下文。\n" +
       `发现:\n${items}\n\n` +
@@ -56,7 +70,7 @@ export async function runGlobalEcosystemGate(
   const doImport = res.response === 0
 
   if (!doImport) {
-    writeGlobalGateMarker({ version: EXTERNAL_IMPORT_VERSION, decision: "declined", at: new Date().toISOString() })
+    writeGlobalGateMarker({ version: GLOBAL_GATE_VERSION, decision: "declined", at: new Date().toISOString() })
     logger.log("[req063] global ecosystem content declined — external dirs stay invisible (files untouched)")
     return
   }
@@ -72,7 +86,17 @@ export async function runGlobalEcosystemGate(
       skipped.push({ name: "CLAUDE.md", reason: error instanceof Error ? error.message : String(error) })
     }
   }
-  writeGlobalGateMarker({ version: EXTERNAL_IMPORT_VERSION, decision: "imported", at: new Date().toISOString(), imported, skipped })
+  for (const plugin of plugins) {
+    const result = await installPackage!({ dir: plugin.dir })
+    if (result.ok) imported.push("插件 " + result.name)
+    else skipped.push({ name: "插件 " + plugin.name, reason: result.reason })
+  }
+  for (const config of mcp) {
+    const result = await installPackage!({ capture: externalMcpCapture(config) })
+    if (result.ok) imported.push("连接器 " + config.servers.join("、"))
+    else skipped.push({ name: "连接器 " + config.servers.join("、"), reason: result.reason })
+  }
+  writeGlobalGateMarker({ version: GLOBAL_GATE_VERSION, decision: "imported", at: new Date().toISOString(), imported, skipped })
   logger.log("[req063] global ecosystem content imported", { imported, skipped })
   if (skipped.length) {
     // 部分失败 loud(C28):导入成功的已生效,失败项列明原因,不装全成

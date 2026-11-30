@@ -18,6 +18,7 @@ import {
   mcpEffectiveName,
   normalizeToolName,
   packageToolCall,
+  packageToolRule,
   toolFacts,
   type IdentityInput,
 } from "./identity"
@@ -112,6 +113,16 @@ describe("identity derivation", () => {
 
   test("the todo tool the injected flag turns on is a builtin, not an unknown identity", () => {
     expect(canonicalToolIdentity(toolFacts({ id: "todo", name: "todo" }, base()).identity)).toBe("builtin::todo")
+  })
+
+  test("Codex tool names in a package's tool rules resolve to the same built-ins (I-05)", () => {
+    for (const [source, builtin] of [["apply_patch", "patch"], ["exec_command", "shell"], ["spawn_agent", "subagent"], ["Bash", "shell"]] as const) {
+      const facts = toolFacts({ id: builtin, name: builtin }, base({ early: new Set([builtin]) }))
+      expect(packageToolRule({ tool: source, pattern: "git *" }, facts, {})).toEqual({ tool: builtin, pattern: "git *" })
+    }
+    expect(packageToolRule({ tool: "apply_patch" }, toolFacts({ id: "shell", name: "shell" }, base()), {})).toBeUndefined()
+    // Hook payloads still speak Claude's names; a Codex alias never becomes the reported name of a built-in.
+    expect(packageToolCall(toolFacts({ id: "shell", name: "shell" }, base()), {}, {}, "claude", "/project").name).toBe("Bash")
   })
 
   test("the MCP resource tools keep the identity v1 gave them, so saved records keep matching", () => {

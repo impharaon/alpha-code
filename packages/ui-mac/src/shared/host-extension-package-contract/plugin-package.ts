@@ -26,7 +26,12 @@ export type TreeNode =
   | { kind: "symlink"; path: RelPath; target: string }
 /** A node of a link-mode directory; ordinary file contents are never read or hashed for it. */
 export type LinkedNode = { path: RelPath; mode: number } & ({ kind: "directory" | "file" } | { kind: "symlink"; target: string })
-export type Capture = { source: Source; readFile(path: RelPath): Promise<Uint8Array> } & (
+/**
+ * A Claude marketplace entry's own plugin.json fields (marketplace-reference "How an entry combines with plugin.json"):
+ * with no plugin.json the entry is the manifest; with one, `strict` decides whether its component fields are appended.
+ */
+export type MarketplaceInline = { strict: boolean; fields: { [key: string]: Json } }
+export type Capture = { source: Source; marketplaceEntry?: MarketplaceInline; readFile(path: RelPath): Promise<Uint8Array> } & (
   | { materialization: "copy"; nodes: readonly TreeNode[] }
   | { materialization: "link"; bindingId: Sha256; topLevel: readonly LinkedNode[]; readDirectory(path: RelPath): Promise<readonly LinkedNode[]> }
 )
@@ -181,9 +186,11 @@ export type MarketplaceEntry = {
   name: string
   description: string
   category?: string
+  inline?: MarketplaceInline
   source:
     | { kind: "path"; path: RelPath }
     | { kind: "git"; url: string; commit?: string; ref?: string; path?: RelPath }
+    | { kind: "npm"; package: string; version?: string; registry?: string }
     | CommandPluginSource
     | { kind: "unsupported"; detail: string }
 }

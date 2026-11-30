@@ -1,5 +1,6 @@
-export type { Sha256, RelPath, Json, JsonTemplate, LanguageServer, Source, Provider, TreeNode, LinkedNode, Capture, Text, ToolRule, ModelHint, ArgumentSyntax, SkillDisplay, McpToolDependency, Invocation, SecretNeed, LoginNeed, HookEvent, Hook, Entry, Diagnostic, PluginDefaults, PluginPackage, CopiedPluginPackage, CommandPluginSource, MarketplaceEntry } from "./plugin-package";
+export type { Sha256, RelPath, Json, JsonTemplate, LanguageServer, Source, Provider, TreeNode, LinkedNode, Capture, Text, ToolRule, ModelHint, ArgumentSyntax, SkillDisplay, McpToolDependency, Invocation, SecretNeed, LoginNeed, HookEvent, Hook, Entry, Diagnostic, PluginDefaults, PluginPackage, CopiedPluginPackage, CommandPluginSource, MarketplaceEntry, MarketplaceInline } from "./plugin-package";
 import type { RelPath, Json, Source, Capture, Text, ToolRule, Entry, Diagnostic, PluginPackage, MarketplaceEntry } from "./plugin-package";
+export declare const PLUGIN_NPM_REGISTRY = "https://registry.npmjs.org";
 export declare class CaptureError extends Error {
     readonly code: "invalid-path" | "duplicate-path" | "invalid-node" | "read-failed" | "digest-mismatch";
     readonly path: string;

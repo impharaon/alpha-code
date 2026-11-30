@@ -55,6 +55,7 @@ import {
   importExternalSkills,
   importProjectClaudeMd,
   withExternalImportDecision,
+  type EcosystemPackageInstaller,
 } from "./ecosystem-import"
 // REQ-099(ADR-028):main-only 安装计划 + v2 账本。随包 catalog 快照 = 验签远端/缓存不可用时的
 // 兜底真源(ADR-023 两级真源;与 renderer 的 B20 兜底同一字节)。
@@ -1638,5 +1639,17 @@ export function registerExtIpcHandlers(
     const bundled = bundledCatalogJson as unknown as BundledCatalogSnapshotV1
     return [...(cached ? [{ entries: (cached.catalog as Catalog).entries ?? [], version: cached.version }] : []), { entries: bundled.entries, version: bundled.version }]
   }
-  return { ledgerReady, ecosystemGlobalSkillInstaller, codepuppySidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, connectorCatalogs }
+  // I-05/I-06:首启迁移门把 Claude Code 已装插件与 MCP 配置经同一条来源安装管线装上(全局、所有项目,同一账本闸)。
+  const ecosystemPackageInstaller: EcosystemPackageInstaller = async (source) => {
+    try {
+      const prepared = await pluginSources.prepareCapture("dir" in source ? await pluginSources.captureFolder(source.dir) : source.capture)
+      if (prepared.kind !== "package") return { ok: false, reason: "The folder is a marketplace, not a single plugin" }
+      const result = await installFromSource({ requestId: "hub_" + randomUUID(), source: { kind: "candidate", candidateId: prepared.candidateId }, effect: { kind: "all-projects" }, via: "hub" })
+      if (!isInstallOutcomeV1(result)) return { ok: false, reason: "Installation was refused" }
+      return result.ok ? { ok: true, name: result.displayName } : { ok: false, reason: result.detail }
+    } catch (error) {
+      return { ok: false, reason: error instanceof Error ? error.message : String(error) }
+    }
+  }
+  return { ledgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, connectorCatalogs }
 }

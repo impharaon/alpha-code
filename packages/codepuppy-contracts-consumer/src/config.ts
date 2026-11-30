@@ -85,6 +85,12 @@ export function loadLimits(value: unknown): typeof LIMITS {
   require(t.document_default_wall_s <= t.document_max_wall_s, "/timeouts/document_default_wall_s", "default <= max")
   require(t.relay_read_s * 1000 > Math.max(t.model_chunk_ms, t.relay_wait_ms + t.relay_upstream_wait_ms), "/timeouts/relay_read_s", "read > max(chunk, wait + upstream wait)")
   require(55 + data.auth.upload_consent_clock_tolerance_s <= 60, "/auth/upload_consent_clock_tolerance_s", "55 + tolerance <= 60")
-  require(Number.isSafeInteger(data.archive.turn_json_max_bytes + data.archive.attachment_max_bytes * data.archive.attachments_per_turn_max + data.archive.multipart_overhead_bytes), "/archive", "safe request size")
+  archiveRequestMaxBytes(data.archive)
   return freeze(data)
+}
+
+export function archiveRequestMaxBytes(archive: typeof LIMITS.archive): number {
+  const bytes = archive.turn_json_max_bytes + archive.attachment_max_bytes * archive.attachments_per_turn_max + archive.multipart_overhead_bytes
+  if (!Number.isSafeInteger(bytes)) throw new Error("[limits] /archive safe request size")
+  return bytes
 }

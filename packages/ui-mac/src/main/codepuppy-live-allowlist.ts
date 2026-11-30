@@ -141,7 +141,7 @@ export function byokCatalogPath(userDataPath: string): string {
 /** 本机 BYOK 目录文件(LKG 与钉住副本)的判据,写前与读回同一份。完整 schema 在采纳时已由 ByokCatalogV2 decoder 判过;
  *  这里只守「读回来的还是那个形状」(sidecar 也读,不在它的模块图里引 Ajv)。 */
 export function isValidByokCatalog(value: unknown): value is ByokCatalogV2 {
-  if (!isRecord(value) || value.schema_version !== 1) return false
+  if (!isRecord(value) || value.schema_version !== 2) return false
   if (typeof value.catalog_version !== "number" || !Number.isSafeInteger(value.catalog_version) || value.catalog_version <= 0)
     return false
   if (!Array.isArray(value.providers)) return false
@@ -158,6 +158,7 @@ export function isValidByokCatalog(value: unknown): value is ByokCatalogV2 {
           typeof model.id === "string" &&
           typeof model.name === "string" &&
           typeof model.image_input === "boolean" &&
+          (model.max_output_tokens === undefined || (typeof model.max_output_tokens === "number" && Number.isSafeInteger(model.max_output_tokens) && model.max_output_tokens > 0)) &&
           (model.reasoning === undefined || typeof model.reasoning === "boolean") &&
           (model.variants === undefined || (isRecord(model.variants) && Object.values(model.variants).every(isRecord))),
       ),

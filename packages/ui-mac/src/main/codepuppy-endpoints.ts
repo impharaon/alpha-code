@@ -153,21 +153,21 @@ export function decodeEndpointDiscovery(payload: unknown): CodePuppyEndpoints {
  *  `${cloud}/mcp`. */
 export function resolveEndpoints(): CodePuppyEndpoints {
   const selection = endpointRouteSelection()
-  return selection.routeMode === "relay" && currentRoute() === "direct" ? selection.direct : selection.preferred
+  return selection.routeMode === "relay" && currentRoute(selection) === "direct" ? selection.direct : selection.preferred
 }
 
 export function endpointRouteSelection(): RouteSelection {
-  const direct = environmentRegistry.environments[alphaEnvironment]!.direct
+  const environment = alphaEnvironment()
+  const direct = environmentRegistry.environments[environment]!.direct
   const pick = (key: keyof CodePuppyEndpoints) => strip(process.env[ENV_KEYS[key]]) ?? override[key] ?? discovered[key]
   const triple = ["platform", "cloud", "mcp"] as const
   const source = triple.some((key) => strip(process.env[ENV_KEYS[key]])) ? { kind: "env" as const }
     : triple.some((key) => override[key]) ? { kind: "pin" as const }
     : triple.some((key) => discovered[key]) ? { kind: "discovery" as const }
     : { kind: "registry" as const, edition: environmentRegistry.regionRouting.otherEdition }
-  const cloud = pick("cloud") ?? direct.cloud
-  const selection = resolveEndpointRoute({ environment: alphaEnvironment, source, endpoints: {
+  const selection = resolveEndpointRoute({ environment, source, endpoints: {
     web: pick("web") ?? direct.web, platform: pick("platform") ?? direct.platform,
-    account: pick("account") ?? direct.account, cloud, mcp: pick("mcp") ?? `${cloud}/mcp`,
+    account: pick("account") ?? direct.account, cloud: pick("cloud") ?? direct.cloud, mcp: pick("mcp"),
   } }, environmentRegistry)
   return { ...selection, preferred: { ...selection.preferred, web: pick("web") ?? selection.preferred.web, account: pick("account") ?? selection.preferred.account } }
 }
@@ -176,18 +176,18 @@ export function preferredEndpoints(): CodePuppyEndpoints {
   return endpointRouteSelection().preferred
 }
 
-export function relayConfigured(): boolean {
+export function relayConfigured(selection: RouteSelection = endpointRouteSelection()): boolean {
   const exported = inheritedEngineEndpointEnv()
-  return !exported.model && !exported.cloud && endpointRouteSelection().routeMode === "relay"
+  return !exported.model && !exported.cloud && selection.routeMode === "relay"
 }
 
-export function currentRoute(): EndpointRoute {
-  return relayConfigured() ? route : "preferred"
+export function currentRoute(selection: RouteSelection = endpointRouteSelection()): EndpointRoute {
+  return relayConfigured(selection) ? route : "preferred"
 }
 
 /** Same path is published to the engine; no consumer derives it a second time. */
-export function endpointRouteRef(): `{file:${string}}` | undefined {
-  if (!relayConfigured()) return undefined
+export function endpointRouteRef(selection: RouteSelection = endpointRouteSelection()): `{file:${string}}` | undefined {
+  if (!relayConfigured(selection)) return undefined
   return userDataPath ? `{file:${layoutPaths(userDataPath).endpointRoute}}` : undefined
 }
 

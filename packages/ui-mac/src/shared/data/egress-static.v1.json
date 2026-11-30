@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "destinations": [
+    {
+      "host": "models.opencode.ai",
+      "port": 443,
+      "category": "引擎:模型目录",
+      "source": "packages/core/src/models-dev.ts:160(§2.2 写 models.dev,以代码为准)"
+    },
+    {
+      "host": "registry.npmjs.org",
+      "port": 443,
+      "category": "子进程:包管理(npm / bun;sidecar 内 @npmcli/arborist 装 provider)",
+      "source": "§2.2 E13 实测 CONNECT;#1334 Q1.3 provider 安装"
+    },
+    {
+      "host": "pypi.org",
+      "port": 443,
+      "category": "子进程:包管理(uv)",
+      "source": "§2.2 E13 实测 CONNECT"
+    },
+    {
+      "host": "files.pythonhosted.org",
+      "port": 443,
+      "category": "子进程:包管理(uv)",
+      "source": "§2.2 E13 实测 CONNECT"
+    },
+    {
+      "host": "github.com",
+      "port": 443,
+      "category": "子进程:git(https 形态)+ LSP 下载",
+      "source": "§2.2 E13;packages/opencode/src/lsp/server.ts:183"
+    },
+    {
+      "host": "api.githubcopilot.com",
+      "port": 443,
+      "category": "连接器:GitHub 官方 remote",
+      "source": "alpha-web#256 编排器裁决 2; https://github.com/github/github-mcp-server/blob/v2.0.2/docs/remote-server.md"
+    },
+    {
+      "host": "api.github.com",
+      "port": 443,
+      "category": "子进程:gh + LSP 下载",
+      "source": "§2.2 E13;packages/opencode/src/lsp/server.ts:600"
+    },
+    {
+      "host": "download-cdn.jetbrains.com",
+      "port": 443,
+      "category": "子进程:LSP 自动下载",
+      "source": "packages/opencode/src/lsp/server.ts:1330"
+    },
+    {
+      "host": "api.releases.hashicorp.com",
+      "port": 443,
+      "category": "子进程:LSP 自动下载",
+      "source": "packages/opencode/src/lsp/server.ts:1632"
+    },
+    {
+      "host": "www.eclipse.org",
+      "port": 443,
+      "category": "子进程:LSP 自动下载(jdtls)",
+      "source": "packages/opencode/src/lsp/server.ts:1207(§2.2 静态枚举漏列,按出处补)"
+    },
+    {
+      "host": "release-assets.githubusercontent.com",
+      "port": 443,
+      "category": "子进程:GitHub release 资产下载(装工具 / 下二进制)",
+      "source": "#1334 Q4 choke 臂实拍(shell 工具子进程发起);#1073 owner 裁决二(2026-09-10)"
+    },
+    {
+      "host": "mcp.exa.ai",
+      "port": 443,
+      "category": "引擎:本地 keyless websearch(Exa MCP 端点)",
+      "source": "EXA_ENDPOINT @ packages/ext/src/exa-websearch.ts(Code Puppy 的默认 keyless 供应商;与上游 packages/core/src/plugin/websearch/exa.ts 同值,派生闸在 network-egress-registry.test.ts)"
+    },
+    {
+      "host": "search.parallel.ai",
+      "port": 443,
+      "category": "引擎:本地 keyless websearch(Parallel MCP 端点)",
+      "source": "endpoint @ packages/core/src/plugin/websearch/parallel.ts(上游供应商,用户选它时走;派生闸在 network-egress-registry.test.ts)"
+    }
+  ]
+}

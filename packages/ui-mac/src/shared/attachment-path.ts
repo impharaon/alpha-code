@@ -1,3 +1,4 @@
+import { LIMITS } from "@codepuppy/contracts-consumer"
 // REQ-236 `#1553`:暂存附件的路径语义与 metadata 形状 —— main(暂存)、ext(读取指令)、renderer(「已读取」判定)
 // 共用这一份,不各写一份(方案 §2.6「本机存一份」与路径语义)。纯模块:无 node / electron 依赖,ext 经相对路径 import。
 //
@@ -28,7 +29,7 @@ export type AttachmentStageResult =
   | { ok: false; reason: "too-large" | "not-project" | "write-failed" | "invalid" }
 
 /** 一个附件(选择器读盘 / 文档暂存)的字节上限;main 的 attachment-picker 与暂存、renderer 的分类共读这一份。 */
-export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+export const MAX_ATTACHMENT_BYTES = LIMITS.archive.attachment_max_bytes
 
 const ATTACHMENTS_DIR = "attachments"
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/

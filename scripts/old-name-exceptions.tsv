@@ -810,7 +810,6 @@ packages/ui-mac/src/shared/project-directory-identity.ts	.alpha	1	retired-guard	
 packages/ext/src/prompt-rebrand.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ext/src/staged-attachment-part.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ext/src/vision-image.ts	alpha-platform	6	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ext/src/byok-output-cap.ts	alpha-platform	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/plugin/src/alpha-cloud-authority.ts	文件名	1	upstream	导出路径由未接管的上游文件 packages/plugin/package.json 声明,改名要先接管那个文件(另需 ADR)
 packages/ui-mac/bunfig.toml	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/electron-builder.config.ts	ALPHA_SIGN ALPHA_SIGN_IDENTITY ALPHA_MAC_SIGN_IDENTITY	1	retired-guard	退役签名变量名守卫:环境里出现旧名 ALPHA_SIGN / ALPHA_SIGN_IDENTITY / ALPHA_MAC_SIGN_IDENTITY 即拒绝打包(否则静默打出未签名包)
@@ -983,9 +982,7 @@ packages/ui-mac/src/main/naming-migration-map.ts	alpha_ping	1	migration-source	�
 packages/ui-mac/src/main/naming-migration-map.ts	alpha_vision	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
 packages/ui-mac/src/main/naming-migration.ts	alpha-code	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
 packages/ui-mac/src/main/network-egress-derived.ts	alpha-cloud.tidelabs.click:443	1	external-anchor	Cloudflare worker / 主机名(alpha-gateway / alpha-cloud.tidelabs.click),owner D2 未裁,不改
-packages/ui-mac/src/main/network-egress-registry.ts	alpha-gateway.tidelabs.click	2	external-anchor	Cloudflare worker / 主机名(alpha-gateway / alpha-cloud.tidelabs.click),owner D2 未裁,不改
-packages/ui-mac/src/main/network-egress-registry.ts	alpha-cloud.tidelabs.click	1	external-anchor	Cloudflare worker / 主机名(alpha-gateway / alpha-cloud.tidelabs.click),owner D2 未裁,不改
-packages/ui-mac/src/main/network-egress-registry.ts	alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
+packages/ui-mac/src/main/network-egress-registry.ts	alpha-gateway.tidelabs.click	1	external-anchor	Cloudflare worker / 主机名(alpha-gateway / alpha-cloud.tidelabs.click),owner D2 未裁,不改
 packages/ui-mac/src/main/official-connector-resources.ts	alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/old-name-scan.ts	sk-alpha- code-puppy	1	retired-guard	旧名扫描门的判据本身(正则各分支与它们的说明),按定义写满旧名;I-09 把判据从测试文件搬进这个非测试模块后在这里登记
 packages/ui-mac/src/main/old-name-scan.ts	.alpha /.alpha	1	retired-guard	旧名扫描门的判据本身(正则各分支与它们的说明),按定义写满旧名;I-09 把判据从测试文件搬进这个非测试模块后在这里登记
@@ -1230,8 +1227,6 @@ packages/ui-mac/src/main/codepuppy-endpoints.ts	ALPHA_ACCOUNT_URL	1	external-anc
 packages/ui-mac/src/main/codepuppy-endpoints.ts	ALPHA_CLOUD_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/src/main/codepuppy-endpoints.ts	ALPHA_MCP_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/src/main/env.d.ts	ALPHA_ENV:	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/src/shared/codepuppy-config.ts	ALPHA_WEB_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/src/shared/codepuppy-config.ts	ALPHA_PLATFORM_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/src/shared/codepuppy-config.ts	ALPHA_ENV.	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/codepuppy-contracts-consumer/src/config.ts	../vendor/alpha-platform/contracts/config/environments.v1.json	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/codepuppy-contracts-consumer/src/config.ts	../vendor/alpha-platform/contracts/config/environments.v1.schema.json	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
@@ -1241,3 +1236,13 @@ packages/codepuppy-contracts-consumer/src/config.ts	ALPHA_ENV	1	external-anchor	
 packages/ui-mac/src/main/platform-config.ts	import.meta.env.ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/codepuppy-contracts-consumer/alpha-platform-contract.lock.json	文件名	1	external-anchor	文件名由别的仓定义并按锁文件 / vendor 逐字节钉住:仓库名派生的锁文件名、alpha-platform 产出的 vendor 文件名,owner D3 未裁仓库名,不改
 packages/codepuppy-contracts-consumer/alpha-platform-model-catalog.lock.json	文件名	1	external-anchor	文件名由别的仓定义并按锁文件 / vendor 逐字节钉住:仓库名派生的锁文件名、alpha-platform 产出的 vendor 文件名,owner D3 未裁仓库名,不改
+
+docs/architecture/modules.md	alpha-platform	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
+packages/ui-mac/scripts/document-quality/host.ts	process.env.ALPHA_PLATFORM_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
+packages/ui-mac/scripts/document-quality/host.ts	process.env.ALPHA_CLOUD_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
+packages/ui-mac/scripts/document-quality/host.ts	process.env.ALPHA_MCP_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
+packages/ui-mac/src/renderer/i18n/en.ts	ALPHA_CLOUD_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
+packages/ui-mac/src/renderer/i18n/zh.ts	ALPHA_CLOUD_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
+packages/ui-mac/src/shared/data/egress-static.v1.json	alpha-web	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
+
+packages/ui-mac/src/shared/codepuppy-config.ts	ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.

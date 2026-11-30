@@ -1,3 +1,4 @@
+import { CN_MIRROR_ENV } from "../shared/cn-mirrors"
 // Main-only install planner — REQ-099 Phase 0 (ADR-028 §1/§2) + Phase 1 integration (§3-§5).
 //
 // The renderer's catalog install request is narrowed to `{ catalogId, scope, grants }` and its
@@ -499,13 +500,6 @@ async function verifyNativeCatalogPackage(graph: PackageGraphV1, resolveEntry: P
 }
 
 // ── grants → MCP config 派生(main 重建安装事实;renderer 只供用户输入)────────────────────────
-
-/** 中国镜像 env(main 侧常量 —— renderer 只表达 cnMirror 偏好,值无通道可改)。 */
-const CN_MIRROR_ENV: Record<string, string> = {
-  UV_DEFAULT_INDEX: "https://pypi.tuna.tsinghua.edu.cn/simple",
-  PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple",
-  npm_config_registry: "https://registry.npmmirror.com",
-}
 
 export function deriveMcpConfig(
   spec: McpInstallSpec,

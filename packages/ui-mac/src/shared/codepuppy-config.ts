@@ -1,15 +1,9 @@
 import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
 
-// Single source of truth for alpha's backend endpoint defaults. Change a domain HERE — not in
-// individual pages/modules. Main-process callers layer env overrides on top (ALPHA_WEB_URL /
-// ALPHA_PLATFORM_URL) for dev/staging; the renderer imports these defaults directly (it has no
-// process.env). Pure constants only — NO electron/node imports — so both the main and renderer
-// bundles can import this module.
+// Public, credential-free defaults come from the locked platform registry. Main chooses ALPHA_ENV
+// and resolves ALPHA_* overrides, L1 pins and discovery; renderer receives that selection over IPC.
 
-/** Resolved alpha backend endpoints. `mcp` is optional; callers derive `${cloud}/mcp` when absent.
- *  The constants below are bootstrap DEFAULTS only — main resolves env > userData pin > login discovery
- *  > default (see main/codepuppy-endpoints.ts), and the renderer reads the resolved set over IPC
- *  (window.api.endpoints). Change a domain HERE only to move the default. */
+/** `mcp` may be omitted by discovery; main derives it from cloud. */
 export type CodePuppyEndpoints = { web: string; platform: string; account: string; cloud: string; mcp?: string }
 
 /**
@@ -49,7 +43,7 @@ export const CODEPUPPY_PATHS = {
   modelProxy: "/v1",
   /** platform: live model allowlist (B gateway 真相源;A 用于同步/校验模型目录,解 codepuppy-models.json 占位漂移)。 */
   models: "/v1/models",
-  /** platform: BYOK preset catalog(`#1556`,ByokCatalogV1;从不带凭据,结构上无法按账户收窄)。 */
+  /** platform: BYOK preset catalog(`#1556`,ByokCatalogV2;从不带凭据,结构上无法按账户收窄)。 */
   byokCatalog: "/v1/byok-catalog",
   /** cloud: MCP facade → CODEPUPPY_CLOUD_MCP_URL (on the `cloud` worker, NOT the model gateway). */
   mcpGateway: "/mcp",

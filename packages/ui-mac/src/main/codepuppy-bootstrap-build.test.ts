@@ -50,6 +50,8 @@ describe("buildCodePuppyBootstrap(G1:路径与通道)", () => {
   test("每个字段取自给定输入;随包清单是 ext 目录旁边的 bundled-tools.json(ext 读的就是这个字段)", () => {
     expect(buildCodePuppyBootstrap(input())).toEqual({
       v: 2,
+      byokOutputCaps: expect.arrayContaining([expect.objectContaining({ engineProviderID: "deepseek-byok", apiModelID: "deepseek-flash", baseURL: "https://api.deepseek.com/v1", value: 393216 })]),
+      modelTimeouts: { headersMs: 300000, chunkMs: 900000 },
       paths: {
         userData: "/u/data",
         globalRoot: "/u/state/env/prod",

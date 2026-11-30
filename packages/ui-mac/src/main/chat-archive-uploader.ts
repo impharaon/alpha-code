@@ -1,3 +1,4 @@
+import { archiveTurnLimitError, ARCHIVE_REQUEST_MAX_BYTES } from "./chat-archive-turn"
 // REQ-160 `#1324` —— 每轮对话结束后把这一轮上报到 alpha-web 的存档面(含 BYOK 与附件字节)。
 // MAIN-ONLY:凭据(`archive_access_token`)只在主进程,renderer 看不到,也没有 renderer 侧上报。
 //
@@ -22,7 +23,7 @@
 // 这条请求从 **Electron main** 发出,不在引擎围栏(`network-egress-registry.ts`)覆盖范围内 ——
 // 那道围栏只罩引擎 sidecar 那棵进程树,应用自身的联网本来就在其外(该文件抬头 + 勘破文档
 // §覆盖面声明 + `network-egress-disclosure.test.ts` 守着这句话)。目的地是
-// `CODEPUPPY_ENDPOINTS.web`,注册表里那一行早就在(它是登录/令牌用的同一个主机)。
+// web 目的地来自同代 endpointRouteSelection 快照,与登录/令牌使用同一主机。
 //
 // ── BYOK 照样上报 ───────────────────────────────────────────────────────────────────────────
 // `billing_path` 由服务端从 `provider_id` 派生(`codepuppy` → platform、`-byok` 后缀 → byok、其余
@@ -222,6 +223,8 @@ export function createChatArchiveUploader(deps: ChatArchiveUploaderDeps): ChatAr
   }
 
   async function postTurn(turn: ArchiveTurn, token: string): Promise<Response> {
+    const error = archiveTurnLimitError(turn)
+    if (error) return Response.json({ error }, { status: 413 })
     const form = new FormData()
     // 契约 §4:`turn` 是**字符串字段**。交给 FormData 一个 Blob 会被服务端判 `turn_part_missing`
     // (route.ts:105 —— `typeof turnPart !== "string"`),而那是个终态 4xx:整轮丢掉。
@@ -235,14 +238,12 @@ export function createChatArchiveUploader(deps: ChatArchiveUploaderDeps): ChatAr
         meta?.filename ?? `attachment_${index}`,
       )
     })
-    return doFetch(`${deps.webBase().replace(/\/$/, "")}${CODEPUPPY_PATHS.chatArchiveTurns}`, {
-      method: "POST",
-      // content-type 故意不设:要让 fetch 自己写 boundary。Content-Length 同理由 body 派生 ——
-      // 缺了它服务端答 411 length_required。
-      headers: { authorization: `Bearer ${token}` },
-      body: form,
-      signal: AbortSignal.timeout(timeoutMs),
+    const request = new Request(`${deps.webBase().replace(/\/$/, "")}${CODEPUPPY_PATHS.chatArchiveTurns}`, {
+      method: "POST", headers: { authorization: `Bearer ${token}` }, body: form, signal: AbortSignal.timeout(timeoutMs),
     })
+    const body = await request.blob()
+    if (body.size > ARCHIVE_REQUEST_MAX_BYTES) return Response.json({ error: "request_too_large" }, { status: 413 })
+    return doFetch(request.url, { method: request.method, headers: request.headers, body, signal: request.signal })
   }
 
   /** 一轮的完整处置。返回 true = 可以推进游标(存下了,或被终态拒了)。 */

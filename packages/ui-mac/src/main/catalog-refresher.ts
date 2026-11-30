@@ -119,7 +119,7 @@ export type ByokAdoption =
   | { kind: "rejected" }
 
 /** 方案 §2.3 的采纳规则(纯函数):
- *  1. 信封不合 schema(含 `schema_version` 不是 1)→ 整份拒绝。ByokCatalogV2 每层 `additionalProperties:false`,
+ *  1. 信封不合 schema(含 `schema_version` 不是 2)→ 整份拒绝。ByokCatalogV2 每层 `additionalProperties:false`,
  *     所以带 `baseURL` / `keyEnv` / `compat` / `npm` 的文档在这里就被拒(I3);
  *  2. `catalog_version` ≤ `current`(= max(LKG, 随包首启引导))→ 不采纳(防回滚;撤一次坏发布 = 发一个更高版本);
  *  3. provider 不在 App 适配器表 → 跳过该 provider(调用方记日志);
@@ -159,6 +159,7 @@ async function fetchByokCatalog(attempt: number): Promise<ByokFetch> {
   const base = resolveEndpoints().platform
   if (!base) return { error: "no-platform-endpoint" }
   const url = new URL(`${base}${CODEPUPPY_PATHS.byokCatalog}`)
+  url.searchParams.set("schema_version", "2")
   const started = Date.now()
   let status: number | undefined
   let exception: string | undefined

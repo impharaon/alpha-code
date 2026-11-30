@@ -1,3 +1,6 @@
+import type { ByokCatalogV2 } from "@codepuppy/contracts-consumer"
+import { byokEngineId } from "../shared/codepuppy-model-types"
+
 // REQ-237 `#1556`(方案 docs/design/req236-catalog-and-model.md §2.3)—— BYOK 的 **App 内置适配器表**。
 //
 // 决定「用户的 Key 发去哪」的三样东西只在这里:端点 `baseURL`、Key 名 `keyEnv`(钥匙串 → env → 密钥文件名)、
@@ -60,4 +63,12 @@ export const BYOK_ADAPTERS: readonly ByokAdapter[] = [
 
 export function byokAdapter(id: string): ByokAdapter | undefined {
   return BYOK_ADAPTERS.find((adapter) => adapter.id === id)
+}
+
+/** Catalog values never choose a credential destination; pairing belongs to this built-in table. */
+export function byokOutputCaps(catalog: ByokCatalogV2) {
+  return catalog.providers.flatMap((provider) => {
+    const adapter = byokAdapter(provider.id)
+    return adapter ? provider.models.flatMap((model) => model.max_output_tokens === undefined ? [] : [{ engineProviderID: byokEngineId(provider.id), apiModelID: model.id, baseURL: adapter.baseURL, value: model.max_output_tokens }]) : []
+  })
 }

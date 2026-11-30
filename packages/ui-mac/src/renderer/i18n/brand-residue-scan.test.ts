@@ -8,7 +8,7 @@
 // 丁类技术标识符(AC3:出现在文案里的 env var 名 / 文件名 / 目录名,标识本体还活着,改文案 = 失实)
 // 在匹配前整 token 剥离;剥离用非词占位符防拼接歧义。坐标对照(2026-08-31 勘破):
 //   CODEPUPPY_FACTORY_SKILLS_DISABLE = src/main/factory-skills.ts:40
-//   CODEPUPPY_CLOUD_URL              = src/main/codepuppy-endpoints.ts:24
+//   ALPHA_CLOUD_URL              = src/main/codepuppy-endpoints.ts:24
 //   codepuppy-workspace              = resources/factory-skills/codepuppy-workspace/ 目录名
 //   codepuppy.env                    = BYOK env 文件名(codepuppy-byok-env.ts)
 //
@@ -20,7 +20,7 @@ import { dict as en } from "./en"
 import { dict as zh } from "./zh"
 import { dict as zht } from "./zht"
 
-const TECH_TOKENS = ["CODEPUPPY_FACTORY_SKILLS_DISABLE", "CODEPUPPY_CLOUD_URL", "codepuppy-workspace", "codepuppy.env"] as const
+const TECH_TOKENS = ["CODEPUPPY_FACTORY_SKILLS_DISABLE", "ALPHA_CLOUD_URL", "codepuppy-workspace", "codepuppy.env"] as const
 
 // 独立词 Alpha/ALPHA/alpha;词边界 = 非 [A-Za-z0-9_](AC4 钉死的边界)
 const BRAND_WORD = /(?<![A-Za-z0-9_])(?:Alpha|ALPHA|alpha)(?![A-Za-z0-9_])/
@@ -60,7 +60,7 @@ describe("brand residue scan gate (REQ-139 / ac#1198)", () => {
       scan(
         {
           p: {
-            a: "可用 CODEPUPPY_CLOUD_URL 覆盖",
+            a: "可用 ALPHA_CLOUD_URL 覆盖",
             b: "已被 CODEPUPPY_FACTORY_SKILLS_DISABLE 关闭",
             c: "按 codepuppy-workspace 技能的目录约定",
             d: "请在 codepuppy.env 中删除 {{key}}",

@@ -1,3 +1,4 @@
+import { platformLimits } from "./platform-config"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 // Main owns the G4 factory document, explicit user last-good, identity/behavior and models base.
@@ -51,7 +52,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> => !!value &
  * (markitdown 经 uvx 约 100 MB,0.2.1 实测本机网络 166 s),默认 30 s 的握手时钟会先到,而且每次超时都杀掉下载重来。
  * 只放宽它们的 `timeout.startup`(目录 / 执行两段照旧);代价已接受:首次下载占着引擎的一个启动名额,真卡死的晚些报失败。
  */
-export const RUNNER_FIRST_FETCH_STARTUP_MS = 300_000
+export const RUNNER_FIRST_FETCH_STARTUP_MS = platformLimits.timeouts.runner_first_fetch_startup_ms
 // #1760 §4.4: uvx/npx now prepare before any start permit and outside the handshake clock, so they keep the default handshake;
 // the other runners keep this first-fetch allowance.
 const PACKAGE_RUNNERS = new Set(["bunx", "pnpx"])

@@ -864,7 +864,7 @@ export const dict = {
   "codepuppy.ext.preflightOff": "关",
   "codepuppy.ui.kvPending": "正在读取",
   "codepuppy.ui.kvUnavailable": "暂时读不到",
-  "codepuppy.ext.cloudErrEndpoint": "暂时无法找到云服务地址。请登录平台账号后重试；如果你自行设置了 CODEPUPPY_CLOUD_URL，请检查该地址。",
+  "codepuppy.ext.cloudErrEndpoint": "暂时无法找到云服务地址。请登录平台账号后重试；如果你自行设置了 ALPHA_CLOUD_URL，请检查该地址。",
   "codepuppy.ext.cloudErrNetwork": "暂时连不上云端服务，稍后重试",
   "codepuppy.ext.cloudErrConsentDeclined": "未同意上传，未发送",
   "codepuppy.ext.cloudErrDeniedPaths": "任务未被云端接收，因为无法执行你设置的路径访问限制（denied_paths）。如果必须保留此限制，请不要发送；若你接受没有此限制，再移除该设置并重试。",

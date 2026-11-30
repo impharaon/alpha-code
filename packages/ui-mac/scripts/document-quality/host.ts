@@ -190,9 +190,9 @@ async function boot() {
   if (input.dryRun) {
     // The product's endpoint overrides point the model proxy and cloud MCP at a closed loopback port. An override also turns off
     // the relay/direct fallback (codepuppy-endpoints.ts relayConfigured), so no model request can reach a paid gateway.
-    process.env.CODEPUPPY_PLATFORM_URL = "http://127.0.0.1:9"
-    process.env.CODEPUPPY_CLOUD_URL = "http://127.0.0.1:9"
-    process.env.CODEPUPPY_MCP_URL = "http://127.0.0.1:9/mcp"
+    process.env.ALPHA_PLATFORM_URL = "http://127.0.0.1:9"
+    process.env.ALPHA_CLOUD_URL = "http://127.0.0.1:9"
+    process.env.ALPHA_MCP_URL = "http://127.0.0.1:9/mcp"
   }
   // In place of initAuthEnv (the service-only key is not a purpose token): the same variables applyAuthEnv derives.
   const endpoints = preferredEndpoints()

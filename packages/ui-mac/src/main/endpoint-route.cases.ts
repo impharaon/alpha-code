@@ -1,11 +1,16 @@
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
-import { afterAll, expect, test, vi } from "bun:test"
+import { afterAll, expect, mock, test, vi } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
-import { CODEPUPPY_ENDPOINTS } from "../shared/codepuppy-config"
+import { ENVIRONMENTS, LIMITS, loadEnvironments } from "@codepuppy/contracts-consumer"
+// Controlled staging mutation of platform@1bb0924 environments.v1.json, following the producer's
+// canonical-origin-surface test. These fixture hosts do not claim a staging deployment exists.
+const CODEPUPPY_ENDPOINTS = { web: "https://staging-web.test", platform: "https://staging-gateway.test", account: "https://staging-account.test", cloud: "https://staging-cloud.test", mcp: "https://staging-cloud.test/mcp" }
+const stagingRelay = { platform: "https://staging-gateway-relay.test", cloud: "https://staging-cloud-relay.test", mcp: "https://staging-cloud-relay.test/mcp" }
+const environmentRegistry = loadEnvironments({ ...ENVIRONMENTS, environments: { ...ENVIRONMENTS.environments, staging: { ...ENVIRONMENTS.environments.prod!, issuer: "https://staging-issuer.test", direct: CODEPUPPY_ENDPOINTS, relay: stagingRelay } } })
+mock.module("./platform-config", () => ({ environmentRegistry, alphaEnvironment: () => "staging", platformLimits: LIMITS }))
 import { initCodePuppyEnvironment } from "./codepuppy-environment"
 
 // Frozen endpoint functions have no test-only transport option. Intercept the one IO boundary;
@@ -32,7 +37,7 @@ const environment = initCodePuppyEnvironment({ userDataPath: join(root, "appData
 const data = join(root, "data")
 mkdirSync(data)
 const logs: string[] = []
-const preferred = ENVIRONMENTS.environments.prod!.relay!
+const preferred = stagingRelay
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve() }
 const configure = (pin: Record<string, string> = {}) => {
   writeLayerFile(layoutPaths(data).settings, JSON.stringify({ v: 1, endpoints: pin === preferred ? {} : pin }))

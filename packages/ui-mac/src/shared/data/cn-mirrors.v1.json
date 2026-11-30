@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "environment": {
+    "UV_DEFAULT_INDEX": "https://pypi.tuna.tsinghua.edu.cn/simple",
+    "PIP_INDEX_URL": "https://pypi.tuna.tsinghua.edu.cn/simple",
+    "npm_config_registry": "https://registry.npmmirror.com"
+  }
+}

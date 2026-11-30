@@ -23,6 +23,7 @@ test("limits reject unsafe values and broken cross-layer budgets with field and 
     [(data: typeof LIMITS) => { data.billing.settle_first_retry_delay_s = 1801 }, "L1"],
     [(data: typeof LIMITS) => { data.timeouts.model_chunk_ms = 1000000 }, "/timeouts/relay_read_s"],
     [(data: typeof LIMITS) => { data.archive.attachment_max_bytes = Number.MAX_SAFE_INTEGER + 1 }, "[limits] /archive"],
+    [(data: typeof LIMITS) => { data.archive.attachment_max_bytes = Number.MAX_SAFE_INTEGER }, "safe request size"],
   ] as const) {
     const data = structuredClone(LIMITS)
     change(data)

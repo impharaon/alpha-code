@@ -1,3 +1,5 @@
+import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
+import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { testEgressDial } from "../../test-component/egress-upstream-fixture"
@@ -22,7 +24,7 @@ import { CODEPUPPY_ENDPOINTS } from "../shared/codepuppy-config"
 const sandbox = engineSandbox()
 const name = "relay-live"
 const userData = path.join(sandbox.root, `${name}-userdata`)
-const preferred = { platform: "https://model-relay.test", cloud: "https://cloud-relay.test" }
+const preferred = ENVIRONMENTS.environments.prod!.relay!
 const modelKey = `sk-cp-${name}`
 const cloudKey = "relay-cloud-sentinel"
 const requestBudget = 500
@@ -180,17 +182,18 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
     return originalFetch(input, { ...init, proxy: `http://127.0.0.1:${proxy!.port}`, tls: { rejectUnauthorized: false } })
   }) as typeof fetch
   fs.mkdirSync(userData)
-  fs.writeFileSync(path.join(userData, "settings.json"), JSON.stringify({ v: 1, endpoints: options.directOnly ? {} : preferred }))
+  fs.writeFileSync(path.join(userData, "settings.json"), JSON.stringify({ v: 1 }))
+  writeLayerFile(layoutPaths(userData).discoveredEndpoints, JSON.stringify({ schema_version: 1, ...CODEPUPPY_ENDPOINTS, ...(options.directOnly ? {} : preferred) }))
   // No network is started before the proxy: initialize with an explicit default override, capture
   // inherited engine exports, then activate the pinned route after production proxy assembly.
-  process.env.CODEPUPPY_PLATFORM_URL = CODEPUPPY_ENDPOINTS.platform
+  process.env.ALPHA_PLATFORM_URL = CODEPUPPY_ENDPOINTS.platform
   initEndpoints(userData, () => {})
-  delete process.env.CODEPUPPY_PLATFORM_URL
+  delete process.env.ALPHA_PLATFORM_URL
   process.env.CODEPUPPY_BASE_URL = `${options.directOnly ? CODEPUPPY_ENDPOINTS.platform : preferred.platform}/v1`
   process.env.CODEPUPPY_CLOUD_MCP_URL = `${options.directOnly ? CODEPUPPY_ENDPOINTS.cloud : preferred.cloud}/mcp`
   process.env.CODEPUPPY_API_KEY = modelKey
   process.env.CODEPUPPY_MCP_TOKEN = cloudKey
-  const lookalikes = options.lookalikes ? { "look-suffix": "https://model-relay.test.evil/v1", "look-path": "https://model-relay.test/v1x", "look-byok": "https://byok.test/v1" } : {}
+  const lookalikes = options.lookalikes ? { "look-suffix": `https://${new URL(preferred.platform).hostname}.evil/v1`, "look-path": `${preferred.platform}/v1x`, "look-byok": "https://byok.test/v1" } : {}
   initByokKeys(userData)
   writeCustomProviderTruth(path.join(environment.casBaseRoot, "custom-providers", "dev.json"), Object.entries(lookalikes).map(([id, baseURL]) => ({ id, name: id, compat: "openai", baseURL, models: ["m"] })), writeLayerFile)
   for (const [id, base] of Object.entries(lookalikes)) {
@@ -245,7 +248,7 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
     async close() {
       for (const id of sessions) await running.send("POST", `/api/session/${id}/interrupt`, {})
       await running.close()
-      process.env.CODEPUPPY_PLATFORM_URL = CODEPUPPY_ENDPOINTS.platform
+      process.env.ALPHA_PLATFORM_URL = CODEPUPPY_ENDPOINTS.platform
       initEndpoints(userData, () => {})
       await proxy?.close()
       for (const target of targets.keys()) await closeTarget(target)

@@ -63,7 +63,7 @@ const origin = Bun.serve({
     return new Response(body, { status: 200, headers: { "content-type": "application/json" } })
   },
 })
-process.env.CODEPUPPY_CLOUD_URL = `http://127.0.0.1:${origin.port}`
+process.env.ALPHA_CLOUD_URL = `http://127.0.0.1:${origin.port}`
 afterAll(() => origin.stop(true))
 
 const { registerCloudIpcHandlers } = await import("./cloud-ipc")

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import lsp from "../test/plugin-package-lsp-description.v1.json"
-import { KERNEL_REVISION, canonicalJson, decodePluginPackageV2, pluginTreeDigest, validPluginTree } from "./index"
+import { KERNEL_REVISION, canonicalJson, decodePluginPackageV2, pluginTreeDigest, requiredKernelRevision, validPluginTree } from "./index"
 import { manifest } from "../test/fixture"
 import samples from "../test/official-cloud-samples.json"
 
@@ -182,4 +182,58 @@ test("link packages retain bindings, original hook events, and escaping trees fa
   const escaped = [...tree, { kind: "symlink" as const, path: "escape", target: "../outside" }]
   expect(codes({ ...value, tree: escaped, treeDigest: pluginTreeDigest(escaped) })).toContain("path-escape")
   expect(validPluginTree([{ kind: "file", path: "x", bytes: 0, mode: 0o644, digest: treeDigest, extra: 1 }])).toBe(false)
+})
+
+// Fast: the public barrel import keeps decoder and revision dependencies visible to the PR selector.
+test("presentation round-trips localized metadata with closed bounded fields", () => {
+  const presentation = { displayName: "Word 文档读写", category: "文档", license: "MIT", tools: ["read_document"], runtimeDep: "Node.js" }
+  const value = { ...manifest(), presentation }
+  expect(decodePluginPackageV2(JSON.parse(canonicalJson(value)))).toEqual({ ok: true, value })
+  expect(decodePluginPackageV2({ ...value, presentation: {} }).ok).toBe(true)
+  for (const field of ["displayName", "category", "license", "runtimeDep"]) {
+    expect(decodePluginPackageV2({ ...value, presentation: { [field]: "x".repeat(256) } }).ok).toBe(true)
+    for (const invalid of ["", "x".repeat(257), null, 1, []])
+      expect(codes({ ...value, presentation: { [field]: invalid } })).toContain("schema")
+  }
+  for (const invalid of [null, [], "name", { tools: "read" }, { tools: [""] }, { tools: [1] }, { tools: ["x".repeat(257)] }])
+    expect(codes({ ...value, presentation: invalid })).toContain("schema")
+  expect(decodePluginPackageV2({ ...value, presentation: { tools: [] } }).ok).toBe(true)
+  expect(decodePluginPackageV2({ ...value, presentation: { tools: ["x".repeat(256)] } }).ok).toBe(true)
+  expect(decodePluginPackageV2({ ...value, presentation: { "extra/key": true } })).toMatchObject({
+    ok: false, errors: [{ code: "unknown-field", path: "/presentation/extra~1key" }],
+  })
+})
+
+test("requiredKernelRevision computes the feature minimum independently of declared revision", () => {
+  const value = manifest()
+  expect(KERNEL_REVISION).toBe(3)
+  expect(requiredKernelRevision(value)).toBe(1)
+  expect(requiredKernelRevision({ ...value, requires: { kernelRevision: 99 } })).toBe(1)
+  const dbhub = { kind: "mcp", transport: "stdio", officialRecipe: samples.dbhub.behavior.officialRecipe,
+    command: samples.dbhub.behavior.command.map(token => [token]), environment: samples.dbhub.behavior.environment }
+  const github = { kind: "mcp", transport: "http", officialRecipe: samples.github.behavior.officialRecipe,
+    url: [samples.github.behavior.url], headers: { Authorization: ["Bearer ", { secret: "GITHUB_PERSONAL_ACCESS_TOKEN" }],
+      "X-MCP-Toolsets": [samples.github.behavior.headersTemplate["X-MCP-Toolsets"]],
+      "X-MCP-Readonly": [samples.github.behavior.headersTemplate["X-MCP-Readonly"]] } }
+  for (const sample of [samplePackage(dbhub, "DSN"), samplePackage(github, "GITHUB_PERSONAL_ACCESS_TOKEN"),
+    samplePackage({ kind: "cloud", behavior: samples.image }), ...samples.legacy.map(entry => samplePackage({ ...entry, kind: "cloud" }))]) {
+    const decoded = decodePluginPackageV2(sample)
+    expect(decoded.ok).toBe(true)
+    if (!decoded.ok) throw Error("Expected valid feature fixture")
+    expect(requiredKernelRevision(decoded.value)).toBe(2)
+    expect(requiredKernelRevision({ ...decoded.value, presentation: {} })).toBe(3)
+  }
+  const ordinary = decodePluginPackageV2(samplePackage({ ...dbhub, officialRecipe: undefined }))
+  expect(ordinary.ok).toBe(true)
+  if (!ordinary.ok) throw Error("Expected ordinary MCP fixture")
+  expect(requiredKernelRevision(ordinary.value)).toBe(1)
+  expect(requiredKernelRevision({ ...value, presentation: {} })).toBe(3)
+  expect(requiredKernelRevision({ ...value, presentation: { displayName: "GitHub（官方，只读）" } })).toBe(3)
+})
+
+test("requires kernelRevision accepts positive safe integers and rejects invalid numbers", () => {
+  for (const kernelRevision of [1, 2, 3])
+    expect(decodePluginPackageV2({ ...manifest(), requires: { kernelRevision } }).ok).toBe(true)
+  for (const kernelRevision of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "1"])
+    expect(codes({ ...manifest(), requires: { kernelRevision } })).toContain("schema")
 })

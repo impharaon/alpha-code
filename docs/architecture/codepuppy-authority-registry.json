@@ -2937,11 +2937,12 @@
       ],
       "lane": "INT-mcp-and-plugin-platform I-01",
       "takeovers": [
+        "packages/core/src/mcp/client.ts",
         "packages/core/src/mcp/index.ts"
       ],
       "mechanism": {
         "file": "packages/ui-mac/src/engine-adapter/opencode2/v1-shapes.ts",
-        "ladder": "L6 adapter projection and routes (codepuppy.elicitation.*) + L3 (re-taken packages/core/src/mcp/index.ts maps a reasoned cancel to decline)"
+        "ladder": "L6 adapter projection and routes (codepuppy.elicitation.*) + L3 (client.ts preserves pattern through the SDK custom-handler schema; index.ts carries it into Form and maps a reasoned cancel to decline)"
       },
       "tests": [
         {

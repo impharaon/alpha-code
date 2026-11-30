@@ -25,8 +25,6 @@ import {
   UnsupportedProtocolVersionError,
   type CallToolRequestOptions,
   type CallToolResult as SdkCallToolResult,
-  type ElicitRequestFormParams,
-  type ElicitRequestParams,
   type ElicitRequestURLParams,
   type ElicitResult,
   type GetPromptResult,
@@ -40,6 +38,8 @@ import {
   type VersionNegotiationOptions,
 } from "@modelcontextprotocol/client"
 import { Cause, Clock, Duration, Effect, Exit, PlatformError, Schedule, Schema } from "effect"
+import { ElicitRequestFormParamsSchema, ElicitRequestURLParamsSchema, ElicitResultSchema, PrimitiveSchemaDefinitionSchema } from "@modelcontextprotocol/core"
+import z from "zod"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { Environment } from "../environment/index.js"
 import { ConfigMCP } from "@opencode/schema/config/mcp"
@@ -159,8 +159,16 @@ export interface CallToolResult {
   readonly content: ReadonlyArray<CallToolContent>
 }
 
-export type ElicitationFormParams = ElicitRequestFormParams
-export type ElicitationParams = ElicitRequestParams
+// codepuppy(I-01): the SDK's standard string schema strips JSON Schema pattern. Its custom-handler seam preserves
+// that constraint while retaining every standard field and the SDK's mode/result validation.
+const elicitationFormParams = ElicitRequestFormParamsSchema.extend({
+  requestedSchema: ElicitRequestFormParamsSchema.shape.requestedSchema.extend({
+    properties: z.record(z.string(), PrimitiveSchemaDefinitionSchema.and(z.object({ pattern: z.string().optional() }))),
+  }),
+})
+const elicitationParams = z.union([elicitationFormParams, ElicitRequestURLParamsSchema])
+export type ElicitationFormParams = z.infer<typeof elicitationFormParams>
+export type ElicitationParams = z.infer<typeof elicitationParams>
 export type ElicitationResult = ElicitResult
 export type ElicitationOwner = { readonly sessionID: Session.ID } | { readonly ambiguous: true }
 
@@ -351,7 +359,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
       // A 2026-07-28 server asks for input in the result of the request that needs it. Our SDK patch puts
       // that request's options on the context (`mcpReq.origin`, see patches/@modelcontextprotocol%2Fclient),
       // so its signal finds the handler it brought. Anything else goes to the connection's handler.
-      client.setRequestHandler("elicitation/create", (request, ctx) => {
+      client.setRequestHandler("elicitation/create", { params: elicitationParams, result: ElicitResultSchema }, (params, ctx) => {
         const origin = (ctx.mcpReq as { readonly origin?: { readonly options?: { readonly signal?: AbortSignal } } })
           .origin?.options?.signal
         const caller = origin ? callers.get(origin) : undefined
@@ -361,10 +369,10 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
           : sessions.size > 1 && !sessions.has(undefined)
             ? { ambiguous: true }
             : sessions.size === 1 && !sessions.has(undefined) ? { sessionID: [...sessions][0]! } : undefined
-        const id = request.params.mode === "url" ? request.params.elicitationId : undefined
+        const id = params.mode === "url" ? params.elicitationId : undefined
         if (id !== undefined) urlOwners.set(id, owner)
         const create = caller?.elicitation ?? elicitation.create
-        return runPromise(create({ server, params: request.params, signal: ctx.mcpReq.signal, owner }).pipe(
+        return runPromise(create({ server, params, signal: ctx.mcpReq.signal, owner }).pipe(
           Effect.ensuring(Effect.sync(() => { if (id !== undefined) urlOwners.delete(id) })),
         ))
       })

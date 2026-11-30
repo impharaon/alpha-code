@@ -1272,6 +1272,7 @@ function toElicitationField(key: string, property: ElicitationProperty, required
         format: "format" in property ? property.format : undefined,
         minLength: "minLength" in property ? property.minLength : undefined,
         maxLength: "maxLength" in property ? property.maxLength : undefined,
+        pattern: property.pattern,
         default: property.default,
         options,
         custom: options ? false : undefined,

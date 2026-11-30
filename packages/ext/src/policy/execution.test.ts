@@ -13,11 +13,82 @@ import { Location } from "../../../core/src/location"
 import { Bus } from "../../../core/src/bus"
 import { SessionEvent } from "../../../core/src/session/event"
 import { Tool } from "../../../core/src/tool"
+import { Permission } from "../../../core/src/permission"
 import { SessionMessage } from "../../../schema/src/session-message"
 import { fenceDecider } from "../../../util/src/codepuppy-execution"
 import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
 import { activate, packageIt } from "../plugin-host.harness"
 import { registerExecutionPolicy, type ExecutionBinding } from "./execution"
+
+packageIt.live("downgrading to Auto denies command and subagent attempts to select the unsandboxed agent", () =>
+  Effect.gen(function* () {
+    let dispose: (() => void) | undefined
+    yield* activate({
+      id: "execution-permission",
+      async setup(context) {
+        dispose = await registerExecutionPolicy(context, new Map())
+        await context.agent.transform((editor) => {
+          for (const id of ["build", UNSANDBOXED_AGENT])
+            editor.update(id, (agent) => {
+              agent.permissions.push({ action: "*", resource: "*", effect: "allow" })
+            })
+        })
+      },
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(() => dispose?.()))
+    const sessions = yield* Session.Service
+    const location = yield* Location.Service
+    const permission = yield* Permission.Service
+    const session = yield* sessions.create({
+      location: { directory: location.directory },
+      agent: Agent.ID.make(UNSANDBOXED_AGENT),
+    })
+    yield* sessions.switchAgent({ sessionID: session.id, agent: Agent.ID.make("build") })
+    for (const source of [
+      undefined,
+      { type: "tool" as const, id: Tool.CallID.make("delegate"), messageID: SessionMessage.ID.make("msg_delegate") },
+    ]) {
+      const result = yield* permission
+        .assert({
+          sessionID: session.id,
+          agent: Agent.ID.make("build"),
+          action: "subagent",
+          resources: [UNSANDBOXED_AGENT],
+          save: [],
+          ...(source ? { source } : {}),
+        })
+        .pipe(Effect.result)
+      expect(result).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "Permission.BlockedError", permission: "subagent" },
+      })
+    }
+    expect(yield* permission.list()).toEqual([])
+    expect((yield* sessions.get(session.id)).agent).toBe("build")
+    yield* permission.assert({
+      sessionID: session.id,
+      agent: Agent.ID.make("build"),
+      action: "subagent",
+      resources: ["general"],
+      save: [],
+    })
+    // Explicit per-prompt selection still enters the tier through the normal session selection path.
+    yield* sessions.switchAgent({ sessionID: session.id, agent: Agent.ID.make(UNSANDBOXED_AGENT) })
+    expect(
+      yield* Effect.promise(() =>
+        fenceDecider(location.directory)!({
+          kind: "session-tool",
+          directory: location.directory,
+          sessionID: session.id,
+          agent: UNSANDBOXED_AGENT,
+          messageID: "msg_explicit",
+          callID: "read",
+          tool: "read",
+        }),
+      ),
+    ).toEqual({ candidate: true, rootSessionID: session.id })
+  }),
+)
 
 packageIt.live(
   "subagents keep the driving step tier through switches, nesting, background work and independent call identities",

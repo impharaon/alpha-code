@@ -5,6 +5,75 @@ import { dirname, join, resolve } from "node:path"
 import { tmpdir, homedir } from "node:os"
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { EventEmitter } from "node:events"
+import { PassThrough, Writable } from "node:stream"
+import { Effect, Layer, ManagedRuntime } from "effect"
+import { layer } from "@effect/platform-node/NodeFileSystem"
+import { FSUtil } from "@opencode/util/fs-util"
+import { createExecutionFileClient } from "./execution-file-client"
+import { fileMessageReader, frameFileMessage } from "./execution-file-protocol"
+
+// The client's own framed protocol, with readiness controlled at the child-process boundary.
+function controlledWorkers() {
+  const outputs = new Map<string, PassThrough>()
+  const calls: string[] = []
+  const start = (_file: string, profile: string) => {
+    const stdout = new PassThrough()
+    const receive = fileMessageReader((request) => {
+      if (!("port" in request)) return
+      calls.push(profile)
+      stdout.write(frameFileMessage({ id: request.id, ok: true, value: undefined }))
+    })
+    const stdin = new Writable({
+      write(bytes, _encoding, done) {
+        receive(bytes)
+        done()
+      },
+    })
+    const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr: new PassThrough() })
+    stdin.on("finish", () => child.emit("exit", 0))
+    outputs.set(profile, stdout)
+    if (profile === "initial") queueMicrotask(() => stdout.write(frameFileMessage({ ready: true })))
+    return child as ReturnType<typeof import("node:child_process").spawn>
+  }
+  return { start, calls, ready: (profile: string) => outputs.get(profile)!.write(frameFileMessage({ ready: true })) }
+}
+
+test("a late older worker revision cannot replace a newer ready revision and stale revisions launch nothing", async () => {
+  const workers = controlledWorkers()
+  const client = await createExecutionFileClient("initial", workers.start, "worker.js")
+  try {
+    const older = client.revise({ revision: 1, profile: "older" })
+    const newer = client.revise({ revision: 2, profile: "newer" })
+    workers.ready("newer")
+    expect(await newer).toBe(true)
+    workers.ready("older")
+    expect(await older).toBe(false)
+    await Effect.runPromise(client.files.write("/probe", new Uint8Array()))
+    expect(workers.calls).toEqual(["newer"])
+    expect(await client.revise({ revision: 2, profile: "duplicate" })).toBe(false)
+    expect(await client.revise({ revision: 1, profile: "stale" })).toBe(false)
+    expect(await client.revise({ revision: 0, profile: "initial" })).toBe(false)
+  } finally {
+    client.close()
+  }
+})
+
+test("non-throwing FSUtil helpers return their upstream fallbacks when the file worker is unavailable", async () => {
+  const workers = controlledWorkers()
+  const client = await createExecutionFileClient("initial", workers.start, "worker.js")
+  const runtime = ManagedRuntime.make(FSUtil.layer.pipe(Layer.provide(layer)))
+  try {
+    const fs = client.fsUtil(await runtime.runPromise(FSUtil.Service))
+    client.close()
+    for (const method of [fs.isDir, fs.isFile, fs.existsSafe])
+      expect(await Effect.runPromise(method("./unavailable"))).toBe(false)
+    expect(await Effect.runPromise(fs.resolve("./unavailable"))).toBe("./unavailable")
+  } finally {
+    client.close()
+    await runtime.dispose()
+  }
+})
 
 test.skipIf(process.platform !== "darwin")(
   "file workers enforce kernel reads and writes, preserve metadata and errno, and drain the previous revision",

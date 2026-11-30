@@ -430,7 +430,7 @@
     <iframe title="已批准四档权限设计" src="../../2026-11-30-safety-4tier-selector/frame.html#tier-popover" style="width:100%;height:900px;border:1px solid var(--a-border);border-radius:16px"></iframe>
     <div class="note" id="unsandboxed-confirm"><b>无沙盒确认</b>：<a href="../../2026-11-30-safety-4tier-selector/frame.html#unsandboxed-confirm">批准稿</a>。仅进入该档时确认一次；取消或 Esc 保留原档。实现使用既有 Dialog，默认焦点为取消。</div>
     <div class="note" id="active-pill-states"><b>持续提示</b>：<a href="../../2026-11-30-safety-4tier-selector/frame.html#active-pill-states">亮暗主题批准稿</a>。启用后显示红底、警告图标和「全部批准 · 无沙盒」，不随菜单关闭消失。</div>
-    <div class="note" id="non-mac-honest-state"><b>非 macOS</b>：<a href="../../2026-11-30-safety-4tier-selector/frame.html#non-mac-honest-state">批准稿</a>。自动档不带项目沙盒标签，并说明「此设备不提供项目沙盒保护。」；无人值守不出现无沙盒选项。确认框中关于其它进程仍受沙盒的冻结边界句与平台规则冲突，待裁定。</div>
+    <div class="note" id="non-mac-honest-state"><b>非 macOS</b>：<a href="../../2026-11-30-safety-4tier-selector/frame.html#non-mac-honest-state">批准稿</a>。自动档不带项目沙盒标签，并说明「此设备不提供项目沙盒保护。」；无人值守不出现无沙盒选项。非 macOS 确认框使用「本次会话的命令和文件修改将直接在这台电脑上执行，不再询问。此设备不提供项目沙盒保护，联网工具规则不变。」；macOS 保留其它程序仍受沙盒的批准文案（2026-11-30 平台文案修订）。</div>
     <div class="note"><b>行为检查</b>：<a href="../../../../packages/ui-mac/src/renderer/sidebar/shell-commands.test.ts">真实组件菜单与确认交互</a>、<a href="../../../../packages/ui-mac/src/renderer/codepuppy-ui/composer-popover-gap.browser.test.ts">Chromium 亮暗主题、对比度与窄屏</a>。审批卡继续使用<a href="../conversation-timeline/design.html#approval-states">时间线活稿</a>。</div>
   </section>
 

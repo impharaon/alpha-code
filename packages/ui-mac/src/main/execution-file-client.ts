@@ -3,6 +3,7 @@ import { ByteSize, Effect, PlatformError, Stream, Sink } from "effect"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Failed } from "@opencode/core/environment/files"
 import type { ExecutionFiles } from "@opencode/util/codepuppy-execution"
+import type { FenceRevisionCommand } from "../shared/execution-wire"
 import {
   decodeFileError,
   decodeFileValue,
@@ -22,6 +23,7 @@ export async function createExecutionFileClient(
   let sequence = 0
   let closed = false
   let profile = initialProfile
+  let appliedRevision = 0
   async function launch(nextProfile = profile) {
     const child = start(workerFile, nextProfile)
     const pending = new Map<
@@ -166,10 +168,11 @@ export async function createExecutionFileClient(
       return {
         ...remote,
         globMatch: original.globMatch,
-        isDir: (path) => fsError("isDir", [path]).pipe(Effect.orDie) as Effect.Effect<boolean>,
-        isFile: (path) => fsError("isFile", [path]).pipe(Effect.orDie) as Effect.Effect<boolean>,
-        existsSafe: (path) => fsError("existsSafe", [path]).pipe(Effect.orDie) as Effect.Effect<boolean>,
-        resolve: (path) => fsError("resolve", [path]).pipe(Effect.orDie) as Effect.Effect<string>,
+        isDir: (path) => fsError("isDir", [path]).pipe(Effect.orElseSucceed(() => false)) as Effect.Effect<boolean>,
+        isFile: (path) => fsError("isFile", [path]).pipe(Effect.orElseSucceed(() => false)) as Effect.Effect<boolean>,
+        existsSafe: (path) =>
+          fsError("existsSafe", [path]).pipe(Effect.orElseSucceed(() => false)) as Effect.Effect<boolean>,
+        resolve: (path) => fsError("resolve", [path]).pipe(Effect.orElseSucceed(() => path)) as Effect.Effect<string>,
         open: (path) => Effect.fail(unavailable("open", path)),
         watch: (path) => Stream.fail(unavailable("watch", path)),
         sink: (path, options) =>
@@ -196,13 +199,22 @@ export async function createExecutionFileClient(
           ),
       }
     },
-    async revise(nextProfile: string) {
+    async revise(next: Pick<FenceRevisionCommand, "revision" | "profile">) {
       if (closed) throw new Error("file worker unavailable")
-      const next = await launch(nextProfile)
-      profile = nextProfile
+      if (next.revision <= appliedRevision) return false
+      const ready = await launch(next.profile)
+      // Readiness may finish after a newer worker has already become current.
+      if (closed || next.revision <= appliedRevision) {
+        ready.retire()
+        if (closed) throw new Error("file worker unavailable")
+        return false
+      }
+      profile = next.profile
       const previous = current
-      current = next
+      current = ready
+      appliedRevision = next.revision
       previous.retire()
+      return true
     },
     close() {
       closed = true

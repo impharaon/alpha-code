@@ -13,6 +13,9 @@ export type ExecutionBinding = {
 
 /** Bind subagents to the invoking step; a Session's mutable current agent is never consulted. */
 export async function registerExecutionPolicy(context: Plugin.Context, bindings: Map<string, ExecutionBinding>) {
+  await context.permission.hook("evaluate", (event) => {
+    if (event.action === "subagent" && event.resources.includes(UNSANDBOXED_AGENT)) event.effect = "deny"
+  })
   const tierOf = async (call: { sessionID: string; agent: string }) => {
     const session = await context.session.get({ sessionID: call.sessionID }).catch(() => undefined)
     if (!session) return

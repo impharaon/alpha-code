@@ -648,3 +648,5 @@ export { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT }
 export function submittedAgent(): string | undefined {
   return buildPromptRequest({ text: "hi", model: null, effort: null, perm: composerPerm(), agent: null }).agent
 }
+
+export { setLocale } from "../i18n"

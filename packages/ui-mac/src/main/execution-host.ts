@@ -19,7 +19,7 @@ import { refreshPackageManagerEnvironment } from "../shared/package-manager-envi
 import { projectPackageManagerCommand } from "../../engine/package-manager-spawner"
 import { createExecutionFileClient } from "./execution-file-client"
 import { installExecutionSpawnFloor } from "./execution-spawn-floor"
-import { parseUnfenceReply, type UnfenceRequest } from "../shared/execution-wire"
+import { parseUnfenceReply, type UnfenceRequest, type FenceRevisionCommand } from "../shared/execution-wire"
 import { WRITE_PROBE_TIMEOUT_MS, type WorkspaceWriteProbeFact } from "./workspace-write-probe"
 
 export async function installExecutionHost(input: {
@@ -180,7 +180,7 @@ export async function installExecutionHost(input: {
     }
   }
   publishExecutionHost(host)
-  let revision = 0
+  let revisions = Promise.resolve()
   return {
     receive(value: unknown) {
       if (
@@ -197,11 +197,13 @@ export async function installExecutionHost(input: {
       pending.get(reply.id)?.(reply.granted)
       return true
     },
-    async revise(next: { revision: number; profile: string }) {
-      if (next.revision <= revision) throw new Error("stale fence revision")
-      await worker.revise(next.profile)
-      floor.revise(next.profile)
-      revision = next.revision
+    revise(next: Pick<FenceRevisionCommand, "revision" | "profile">) {
+      const applied = revisions.then(async () => {
+        if (await worker.revise(next)) floor.revise(next.profile)
+      })
+      // A failed revision must not prevent the next valid revision from applying.
+      revisions = applied.catch(() => {})
+      return applied
     },
     probe,
     async close() {

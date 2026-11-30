@@ -73,6 +73,7 @@ beforeEach(() => {
   runtime.installRootHost()
   runtime.installPreloadStub()
   runtime.resetHarness()
+  runtime.setLocale("zh")
 })
 
 afterEach(async () => {
@@ -489,6 +490,38 @@ describe("composer 权限档位:四档、确认与平台披露", () => {
     expect(document.querySelector('[data-perm="allow"]')?.textContent).not.toContain("项目内沙盒")
     expect(document.querySelector('[data-perm-platform]')?.textContent).toBe("此设备不提供项目沙盒保护。")
   })
+  for (const locale of ["zh", "en"] as const)
+    for (const platform of ["macos", "windows", "linux"] as const)
+      test(`确认文案只在 macOS 声明其它程序受沙盒保护 (${locale}/${platform})`, async () => {
+        runtime.setLocale(locale)
+        await mountShell(() => runtime.PermChipHost({ platform }))
+        document.querySelector<HTMLButtonElement>(".a-chip-perm")!.click()
+        await flush()
+        document.querySelector<HTMLButtonElement>('[data-perm="unsandboxed"]')!.click()
+        await flush()
+        const body = document.querySelector(".a-dialog-description")!.textContent!
+        const expected =
+          locale === "zh"
+            ? platform === "macos"
+              ? "本次会话的命令和文件修改将直接在你的 Mac 上执行，不再询问，也不受项目沙盒保护。终端、连接器和扩展启动的程序仍受沙盒限制，联网工具规则不变。"
+              : "本次会话的命令和文件修改将直接在这台电脑上执行，不再询问。此设备不提供项目沙盒保护，联网工具规则不变。"
+            : platform === "macos"
+              ? "Commands and file changes in this session will run directly on your Mac, without asking or project sandbox protection. Programs launched by terminals, connectors and extensions remain sandboxed. Network tool rules stay the same."
+              : "Commands and file changes in this session will run directly on this computer without asking. This device does not provide project sandbox protection; network tool rules still apply."
+        expect(body).toBe(expected)
+        if (platform !== "macos")
+          expect(body).not.toMatch(/终端|连接器|扩展|terminals|connectors|extensions|remain sandboxed/)
+      })
+  test.each(["zh", "en"] as const)("权限菜单标题采用批准稿的会话权限 (%s)", async (locale) => {
+    runtime.setLocale(locale)
+    await mountShell(() => runtime.PermChipHost({ platform: "macos" }))
+    document.querySelector<HTMLButtonElement>(".a-chip-perm")!.click()
+    await flush()
+    expect(document.querySelector('[role="menu"] .a-pop-label')!.textContent).toBe(
+      locale === "zh" ? "会话权限" : "Session permissions",
+    )
+  })
+
 
 })
 

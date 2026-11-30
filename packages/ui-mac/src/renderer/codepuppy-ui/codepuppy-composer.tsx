@@ -513,7 +513,7 @@ export function PermChip(props: { platform?: ReturnType<typeof desktopOS> } = {}
         </ChipPopover>
       </Show>
       <Dialog open={confirming()} onClose={() => setConfirming(false)} title={t("codepuppy.composer.permUnsandboxedConfirm")}
-        description={t("codepuppy.composer.permUnsandboxedBody", { device: mac() ? t("codepuppy.composer.permDeviceMac") : t("codepuppy.composer.permDeviceOther") })}
+        description={t(mac() ? "codepuppy.composer.permUnsandboxedBody" : "codepuppy.composer.permUnsandboxedBodyOther")}
         restoreFocus={() => btn}
         footer={<><button class="a-btn" type="button" autofocus onClick={() => setConfirming(false)}>{t("codepuppy.composer.permCancel")}</button><button class="a-btn a-perm-confirm" type="button" onClick={() => { setComposerPerm("unsandboxed"); setConfirming(false) }}>{t("codepuppy.composer.permUnsandboxedEnable")}</button></>}
       />

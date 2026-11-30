@@ -65,7 +65,7 @@ try {
   const fifo = join(scratch, "pending-read")
   assert.equal(spawnSync("/usr/bin/mkfifo", [fifo]).status, 0)
   const reading = Effect.runPromise(fs.readFileString(fifo))
-  await client.revise(input.revision)
+  await client.revise({ revision: 1, profile: input.revision })
   await writeFile(fifo, "old worker completed")
   assert.equal(await reading, "old worker completed")
   await Effect.runPromise(client.files.write(join(outside, "after"), Buffer.from("new scope")))

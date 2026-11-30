@@ -646,7 +646,7 @@ testEffect(LayerNode.compile(Credential.node)).live("replacement login then disc
     yield* mcp.servers()
     const old = yield* credentials.create({ integrationID: login.integrationID!, value: Credential.OAuth.make({ type: "oauth", methodID: Integration.MethodID.make("oauth"), access: "old-access", refresh: "old-refresh", expires: 0 }) })
     const started = yield* login.authorize!()
-    yield* credentials.update(old.id, { value: Credential.OAuth.make({ ...old.value as Credential.OAuth, access: "rotated-access", refresh: "rotated-refresh" }) })
+    yield* credentials.update(old.id, { value: Credential.OAuth.make({ ...old.value as import("@opencode/core/credential").OAuth, access: "rotated-access", refresh: "rotated-refresh" }) })
     const url = new URL(started.url)
     const redirect = new URL(url.searchParams.get("redirect_uri")!)
     redirect.searchParams.set("code", "accepted")
@@ -782,7 +782,7 @@ describe("I-01: a tool call refused for insufficient scope", () => {
   testEffect(Layer.empty).live("successive scope challenges accumulate until an explicit disconnect clears them", () => Effect.gen(function* () {
     const next = guarded()
     yield* Effect.addFinalizer(() => Effect.sync(next.stop))
-    const login: { authorize?: () => ReturnType<typeof import("@opencode/core/mcp/oauth").authorize> } = {}
+    const login: { authorize?: () => import("effect").Effect.Effect<{ url: string }, Error, import("effect").Scope.Scope> } = {}
     yield* Effect.gen(function* () {
       const mcp = yield* Mcp.Service
       for (const scope of ["files:write", "tasks:write"]) {

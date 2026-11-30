@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test"
+import { OAuthMetadataSchema } from "@modelcontextprotocol/core"
 import { auth, refreshAuthorization } from "@modelcontextprotocol/client"
 import { ConfigMCP } from "@opencode/schema/config/mcp"
 import { Credential } from "@opencode/core/credential"
@@ -758,7 +759,7 @@ describe("MCP OAuth", () => {
   test("revocation retains the raw OIDC endpoint and its client authentication methods", async () => {
     const { server, revocations } = authorizationServer({})
     // Derive from the live AS fixture above and add the OIDC-required metadata fields.
-    const metadata = await (await fetch(`${server.url.origin}/.well-known/oauth-authorization-server`)).json()
+    const metadata = OAuthMetadataSchema.parse(await (await fetch(`${server.url.origin}/.well-known/oauth-authorization-server`)).json())
     const send: typeof fetch = Object.assign((input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input))
       if (url.pathname === "/.well-known/oauth-authorization-server") return Promise.resolve(new Response(null, { status: 404 }))

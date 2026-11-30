@@ -26,6 +26,13 @@
 //
 // DEBUG and LD_PRELOAD, which the old copy-everything implementation deleted case-by-case, now fall
 // out via default-deny like everything else.
+//
+// Packaged app (#1850): the hatch no longer admits runtime injection keys (DYLD_* / LD_* / … —
+// env-injection-guard.ts), and NODE_TLS_REJECT_UNAUTHORIZED never reaches the sidecar, so no
+// inherited value can switch the engine's TLS verification off. A NODE_OPTIONS exported by the
+// user's own shell still passes through EXACT, as in a development run.
+
+import { isRuntimeInjectionKey } from "./env-injection-guard"
 
 const EXACT = new Set([
   // POSIX/system basics the server, node, git and package managers need
@@ -222,7 +229,8 @@ export function isSecretish(name: string): boolean {
 // 所以它与 OPENCODE_CONFIG_CONTENT 同列,永不继承。
 const NEVER_INHERIT = new Set(["opencode_config_content", "opencode_flags"])
 
-export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env, options: { packaged?: boolean } = {}): Record<string, string> {
+  const packaged = options.packaged === true
   const extra = new Set(
     (source.CODEPUPPY_ENV_ALLOWLIST_EXTRA ?? "")
       .split(",")
@@ -241,7 +249,9 @@ export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env): Recor
     if (isSecretish(key)) continue
     if (NEVER_INHERIT.has(key.toLowerCase())) continue
     if (key.toUpperCase().startsWith(CODEPUPPY_PREFIX) && key !== ALLOWLIST_EXTRA) continue
-    const allowed = extra.has(key) || EXACT.has(key) || PREFIXES.some((prefix) => key.startsWith(prefix))
+    if (packaged && key.toUpperCase() === "NODE_TLS_REJECT_UNAUTHORIZED") continue
+    const hatch = extra.has(key) && !(packaged && isRuntimeInjectionKey(key))
+    const allowed = hatch || EXACT.has(key) || PREFIXES.some((prefix) => key.startsWith(prefix))
     if (!allowed) continue
     env[key] = String(value)
   }

@@ -1,6 +1,7 @@
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { isRuntimeInjectionKey } from "./env-injection-guard"
 
 // alpha-code secrets loader. Reads a plain KEY=VALUE file (".env" style) at main-process startup
 // and fills any MISSING environment variables from it -- so app users can keep their API keys
@@ -22,6 +23,10 @@ import { USER_DATA_LAYOUT } from "./user-data-layout"
 //   # OPENCODE_WEBSEARCH_PROVIDER=exa   # pin the provider, optional
 //
 // Escape hatch: CODEPUPPY_SECRETS_DISABLE=1 skips loading entirely.
+//
+// #1850: a file only ever supplies ordinary keys (API keys, provider pins). Names that make Node /
+// Electron / the dynamic linker load other code, switch TLS verification off, or flip a developer
+// switch (env-injection-guard.ts) are skipped and logged by name — a file is not a way to inject them.
 
 type SecretsLogger = { log: (message: string) => void }
 
@@ -49,13 +54,15 @@ export function loadCodePuppySecrets(userDataPath: string, logger?: SecretsLogge
     } catch {
       continue // missing / unreadable -> try the next candidate
     }
-    const count = applyEnvFile(text)
+    const { count, refused } = applyEnvFile(text)
     logger?.log(`[server] Loaded ${count} secret(s) from ${file}`)
+    if (refused.length) logger?.log(`[server] Ignored ${refused.join(", ")} in ${file}: runtime injection keys are never read from an env file`)
   }
 }
 
-function applyEnvFile(text: string): number {
+function applyEnvFile(text: string): { count: number; refused: string[] } {
   let count = 0
+  const refused: string[] = []
   for (const rawLine of text.split(/\r?\n/)) {
     let line = rawLine.trim()
     if (!line || line.startsWith("#")) continue
@@ -63,7 +70,12 @@ function applyEnvFile(text: string): number {
     const eq = line.indexOf("=")
     if (eq <= 0) continue
     const key = line.slice(0, eq).trim()
-    if (!key || process.env[key]) continue // never override an already-set variable (shell wins)
+    if (!key) continue
+    if (isRuntimeInjectionKey(key)) {
+      refused.push(key)
+      continue
+    }
+    if (process.env[key]) continue // never override an already-set variable (shell wins)
     let value = line.slice(eq + 1).trim()
     if (
       value.length >= 2 &&
@@ -73,5 +85,5 @@ function applyEnvFile(text: string): number {
     process.env[key] = value
     count++
   }
-  return count
+  return { count, refused }
 }

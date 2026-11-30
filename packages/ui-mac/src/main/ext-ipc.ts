@@ -16,6 +16,7 @@ import { removeOfficialConnector, releaseOfficialConnectorResources } from "./of
 
 import { listAdvisoryBlockedFacts, makeAdvisoryGate } from "./ext-advisory-gate"
 import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from "electron"
+import { devSwitch } from "./env-injection-guard"
 import * as fs from "node:fs"
 import { homedir } from "node:os"
 import * as path from "node:path"
@@ -470,7 +471,9 @@ export function registerExtIpcHandlers(
   // 非安全边界)。合并「弹窗+导入」为一个 IPC,renderer 全程拿不到可回传的授权路径。
   // #347:目录选择对话框在 gate 之外(mutex 决不能横跨用户交互);持久化阶段经写通道表过 gate。
   const pickImportSkillDir = async (): Promise<{ ok: true; srcDir: string } | { ok: false; canceled: true; reason: string }> => {
-    if (process.env.CODEPUPPY_OPEN_DIR) return { ok: true, srcDir: process.env.CODEPUPPY_OPEN_DIR } // headless/测试短路(main 控制的 env)
+    // headless/测试短路;打包态不读(#1850,打包事实取启动时冻结的环境快照),目录只能由用户在系统对话框里选
+    const fixed = devSwitch("CODEPUPPY_OPEN_DIR", getCodePuppyEnvironment().packaged)
+    if (fixed) return { ok: true, srcDir: fixed }
     const result = await dialog.showOpenDialog({
       properties: ["openDirectory"],
       title: "选择要添加的插件文件夹",

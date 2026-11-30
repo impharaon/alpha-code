@@ -40,6 +40,7 @@ import type { UpdaterController } from "./updater-controller"
 import { createUpdaterSubscriptions } from "./updater-subscriptions"
 import { isManagedRunArtifactPath } from "./artifact-external-open"
 import { assertGenericStoreAccess } from "./store-keys"
+import { devSwitch } from "./env-injection-guard"
 import { registerStartupTimelineIpc } from "./startup-timeline"
 import type { FenceWorkspaceTracker } from "./process-fence-workspaces"
 import { parseWorkspaceTarget } from "./workspace-write-probe"
@@ -239,10 +240,12 @@ export function registerIpcHandlers(deps: Deps) {
     "open-directory-picker",
     async (_event: IpcMainInvokeEvent, opts?: { multiple?: boolean; title?: string; defaultPath?: string }) => {
       // alpha-code: CODEPUPPY_OPEN_DIR short-circuits the native dialog with a fixed
-      // directory (used to auto-open a default project / for headless verification).
+      // directory (used to auto-open a default project / for headless verification); a packaged
+      // app never reads it (#1850), the user always picks.
       // REQ-071/ADR-025:全部目录选择器统一默认落 ~/Alpha(调用方显式 defaultPath 优先)。
       // 打开选择器即「首次需要」→ lazy 供给;供给失败(如同名文件占位)退回系统默认,不阻断。
-      const result = process.env.CODEPUPPY_OPEN_DIR ? { canceled: false, filePaths: [process.env.CODEPUPPY_OPEN_DIR] } : await dialog.showOpenDialog({
+      const fixed = devSwitch("CODEPUPPY_OPEN_DIR", app.isPackaged)
+      const result = fixed ? { canceled: false, filePaths: [fixed] } : await dialog.showOpenDialog({
         properties: ["openDirectory", ...(opts?.multiple ? ["multiSelections" as const] : []), "createDirectory"],
         title: opts?.title ?? "Choose a folder",
         defaultPath: opts?.defaultPath ?? ensureUserWorkspaceDir() ?? undefined,

@@ -210,6 +210,26 @@ describe("createSidecarEnv — escape hatch", () => {
     expect(JSON.stringify(env)).not.toContain("forged-")
   })
 
+  // #1850:打包态逃生阀放不进运行时注入键,NODE_TLS_REJECT_UNAUTHORIZED 不进 sidecar;用户 shell 自己的 NODE_OPTIONS 与普通
+  // 点名变量照旧。开发态(默认)同一份输入照旧放行 —— 这是控制组,证明夹具测得出打包态这一刀。
+  test("packaged: the hatch admits no runtime injection key and TLS verification cannot be switched off", () => {
+    const source = {
+      CODEPUPPY_ENV_ALLOWLIST_EXTRA: "DYLD_INSERT_LIBRARIES,LD_PRELOAD,dyld_library_path,MY_TOOL_HOME",
+      DYLD_INSERT_LIBRARIES: "/tmp/x.dylib",
+      LD_PRELOAD: "/tmp/x.so",
+      dyld_library_path: "/tmp/lib",
+      MY_TOOL_HOME: "/opt/tool",
+      NODE_TLS_REJECT_UNAUTHORIZED: "0",
+      NODE_OPTIONS: "--max-old-space-size=4096",
+      PATH: "/usr/bin",
+    }
+    const packaged = createSidecarEnv(source, { packaged: true })
+    for (const name of ["DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "dyld_library_path", "NODE_TLS_REJECT_UNAUTHORIZED"]) expect(packaged[name]).toBeUndefined()
+    expect(packaged).toMatchObject({ MY_TOOL_HOME: "/opt/tool", NODE_OPTIONS: "--max-old-space-size=4096", PATH: "/usr/bin" })
+    const development = createSidecarEnv(source)
+    expect(development).toMatchObject({ DYLD_INSERT_LIBRARIES: "/tmp/x.dylib", LD_PRELOAD: "/tmp/x.so", NODE_TLS_REJECT_UNAUTHORIZED: "0" })
+  })
+
   // R1 Minor, third path: EXACT is module-private, so a credential-shaped member cannot be injected
   // from a test. What makes the EXACT path safe is the pair (a) the veto runs before the EXACT check
   // and (b) no EXACT member is credential-shaped. (a) is structural; this guard holds (b) — so the

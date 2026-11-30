@@ -290,7 +290,7 @@ Word / Excel / PowerPoint / PDF 四个文档工具的命令是 `<Resources>/offi
 ## 5. 硬化面(C27/C24,2026-07-04,S11 T6/T7)
 - **Electron fuses**(`electron-builder.config.ts` electronFuses):`RunAsNode` / `NODE_OPTIONS` / node-inspect 三注入原语关闭;`EmbeddedAsarIntegrityValidation` + `OnlyLoadAppFromAsar` + `CookieEncryption` 开启。sidecar 走 utilityProcess 不受影响;全仓无 `ELECTRON_RUN_AS_NODE` 用法。
 - **entitlements 收紧**(`resources/entitlements.plist`):移除 `disable-executable-page-protection`、`allow-dyld-environment-variables`、`disable-library-validation`(dylib 注入组合);保留 `allow-jit`/`allow-unsigned-executable-memory`(V8)+ `audio-input`。**若签名包 native 模块(node-pty/ghostty)加载失败 → 仅回补 `disable-library-validation` 一项并在此记账。**
-- **打包态 CSP + 回环-only CORS**(C24,`renderer-security.ts`):排障逃生 `CODEPUPPY_CSP_DISABLE=1`。
+- **打包态 CSP + 回环-only CORS**(C24,`renderer-security.ts`):没有环境逃生门(#1850)。打包态同样不读其它开发开关(界面地址 `ELECTRON_RENDERER_URL`、截图 `CODEPUPPY_SHOT*`、目录短路 `CODEPUPPY_OPEN_DIR`)、不开 9222 远程调试端口(`env-injection-guard.ts`);要在打包版上用 CDP,启动时直接传 Chromium 的 `--remote-debugging-port`。
 - **引擎进程围栏**(REQ-159 `#1321`,2026-09-09):引擎 sidecar 在 import 引擎前用自己的 N-API 模块
   `sandbox_init` 把整个进程关进 seatbelt,派生的 shell / MCP / LSP / PTY 全部继承;可写集 = 工作区并集 +
   应用目录 + 引擎缓存根(`packages/ui-mac/src/main/process-fence-profile.ts`,唯一权威)。

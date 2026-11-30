@@ -267,7 +267,7 @@ export function readCredentialTable(stores: readonly CredentialStore[]): Record<
 | T1 种子 | `server.ts` fork 之后发 `start` 时同步建表(在 `restoreCommittedOfficialConnectors`(`server.ts:555`)之后) | 注入的在场判断、ext 与云的首读 | 读不出的条目按不在表里(实现期修订 1);start 消息缺表或形状不对 ⇒ 本代失败 |
 | T2 续期推送 | `applyPlatformCredentialsHot` 写入与回读摘要通过之后,推整表 | C-b–C-e 每请求现读 | 没有子进程 ⇒ 跳过;发送抛 ⇒ `needs-structural` |
 | P 装载前拉取 | 引擎每次装载显式文件或内联内容、且文档里有清单位置上的 `{file:}` 时,先 `refreshCodePuppyCredentials()`;每次装载各自请求,不合并 | C-a | 回错误 / 超时 / 端口关闭 ⇒ 这次按「表里没有」解析,绝不用旧表;错误与超时都接既有 `credential-change` 重启,新一代重新装载 |
-| T2a 写盘后有回执推送(secrets v3.6 同步) | `writeMcpSecretVersioned` 写成功、`restoreOfficialConnector` 写出非空明文之后调 `credentialStoreWritten()`;converge 在 `applyAt` 前、`savePackageSecrets` 在返回前 `await credentialsPublished()` | ext 的结果遮盖(登记集合);引擎其余读者照常读同一张已发布表 | 没有子进程 ⇒ 不做事;回执前该代退出 ⇒ 等待收尾,下一代 T1 含它;活着却不回执时不另设时限(同插件 MCP 代理发布) |
+| T2a 写盘后有回执推送(secrets v3.6 同步) | `writeMcpSecretVersioned` 写成功、`restoreOfficialConnector` 写出非空明文之后调 `credentialStoreWritten()`;converge 只在启用路径于 `applyAt` 前、`savePackageSecrets` 在返回前各自 `await credentialsPublished()`(停用路径不等,secrets v3.6 R2 Minor) | ext 的结果遮盖(登记集合);引擎其余读者照常读同一张已发布表 | 没有子进程 ⇒ 不做事;回执前该代退出 ⇒ 等待收尾,下一代 T1 含它;活着却不回执时不另设时限(同插件 MCP 代理发布) |
 
 为什么 C-a 用拉取、C-b–C-e 留推送:配置引用的凭据有十余个写者、在运行中任何时候变(下表),而 P-18 证明推送无法排在消费者前面;拉取让每一次装载都看到装载那一刻盘上的内容,写者不需要任何钩子,也不存在「推送失败后缓存了空串」的窗口。C-b–C-e 只读平台凭据与云 MCP 令牌,它们在运行中只有续期一个写者;续期提前 5 分钟,推送晚到期间旧令牌仍有效(P-20),改成每请求拉取要在五处同步读法上加异步往返,不划算。(secrets v3.6 同步)上句「写者不需要任何钩子」只就 C-a 而言;结果遮盖要在保存返回、连接器生效之前认得新值,由 secrets 设计在两个写盘原语后加 T2a 通知,C-a 不消费它。
 
@@ -385,7 +385,7 @@ C-a 的代入只在下列位置(F1);两份文档以外(全局、项目、托管�
   - BYOK / 自定义节点改占位 apiKey + 请求时补头:认证头各异,连接器解决不了。
   - 主进程代发请求(凭据代理):新子系统。
   - 在 sidecar 里全局替换 `fs` 读函数:隐式、脆弱。
-  - **R0 的「写入时推送(T3)+ 端口先进先出」**:P-18 实测推送排在文件监听与请求之后;补救要给十余个写者加回执与提交前等待(F3、F6)。(secrets v3.6 同步)这条否决只针对 C-a 的配置代入,仍有效;结果遮盖另用 T2a(两个写盘原语后发、带回执、保存入口与 converge 等待),见 §4.2 同步记录。
+  - **R0 的「写入时推送(T3)+ 端口先进先出」**:P-18 实测推送排在文件监听与请求之后;补救要给十余个写者加回执与提交前等待(F3、F6)。(secrets v3.6 同步)这条否决只针对 C-a 的配置代入,仍有效;结果遮盖另用 T2a(两个写盘原语后发、带回执、保存入口与 converge 的启用路径等待),见 §4.2 同步记录。
   - 推送后由 sidecar 触发配置重载:续期每 10 分钟一次也会重载,连接器反复重连。
   - 每次请求都拉:每个模型 / 云 MCP 请求多一次进程间往返,五处同步读法改异步;续期提前量已覆盖推送晚到(P-20)。
   - R0 的「全文预处理」:把围栏可写的显式文件变成取值入口(F1)。
@@ -457,7 +457,7 @@ C-a 的代入只在下列位置(F1);两份文档以外(全局、项目、托管�
 | D11(编排器裁决,2026-11-20)与已合入主线的运行期放行相容。C1 的拒绝行渲染在放行块之后,而主线 `origin/alpha@887748b52c` 的 `processFenceWriteRules`(`packages/ui-mac/src/main/process-fence-profile.ts:214`)对放行块之后的任何 `(deny file-write*` 抛错,`server.ts:624-628` 随即停用运行期放行。实现 C1 时按 DESIGN-engine-config-fence §4.2 的同一条解析规则处理(只认唯一渲染点渲染出的拒绝块,其余照旧抛错),两份设计任一先合入都成立;证据加一条:C1 在场时新打开的项目仍拿得到放行。 | DESIGN-engine-config-fence 设计审查 R1 的范围外观察(Claude Opus 审查员,2026-11-20);编排器核对了 `:214` |
 | 实现期修订 1(编排器裁决,2026-11-20,② 审查区外观察):存放点里单项读不出或目录列不出 ⇒ 按该项不在表里处理并记名字,不拒 fork;理由:规格没有这条限制(「用户会碰到的限制:无」、BR-05),改动前只影响那一个凭据。仍拒 fork 的只剩 userData 真实路径求不出(C1 要它)与 start 消息坏了;主进程直接应用路径同理(读不出的那一项引用为空、不退回无条件读) | §4.3、§5 两行随之改写;`readCredentialTable` 从不抛 |
 | 实现期修订 2（编排器裁决，2026-11-20，③ 审查 Minor 1）：官方连接器运行期目录的路径恒按纯计算列入 C1 与表，可用性检查只留在物化路径；理由：计划时判一次与运行中现判会错开，错开时令牌明文在围栏内可读 | §4.3 `credentialStores` 注释与 §4.5 一句随之改写;`officialRuntimeParentPath()` 是路径,`officialRuntimeParent()` = 检查 + 同一路径;证明 `packages/ui-mac/src/main/codepuppy-credential-table.test.ts` |
-| 同步记录(2026-11-30,不是本设计的决定):[DESIGN-secrets-usable-not-visible](../secrets-usable-not-visible/design.md) v3.6 §4.3.2 / §10 SPEC7-03(审查 R1-1「发送不等于发布」、R1-2「首次读连接器凭据不是所有登记入口」)增补 T2a:`{type:"credentials"; revision; credentials}` → `credentials.published` 的有回执整表推送,main 侧 `credentialStoreWritten()` / `credentialsPublished()`;converge 与 `savePackageSecrets` 等回执 | 本设计 §4.2 同步记录、§4.3 T2a 行、§6 两处注记、D1/D4 注记随之改写;T1、无回执 T2、P、C-a 的封闭代入与 C1 都不变;决定与证明义务归 secrets 设计 |
+| 同步记录(2026-11-30,不是本设计的决定):[DESIGN-secrets-usable-not-visible](../secrets-usable-not-visible/design.md) v3.6 §4.3.2 / §10 SPEC7-03(审查 R1-1「发送不等于发布」、R1-2「首次读连接器凭据不是所有登记入口」)增补 T2a:`{type:"credentials"; revision; credentials}` → `credentials.published` 的有回执整表推送,main 侧 `credentialStoreWritten()` / `credentialsPublished()`;converge 的启用路径与 `savePackageSecrets` 各自等回执(停用路径不等,R2 Minor) | 本设计 §4.2 同步记录、§4.3 T2a 行、§6 两处注记、D1/D4 注记随之改写;T1、无回执 T2、P、C-a 的封闭代入与 C1 都不变;决定与证明义务归 secrets 设计 |
 
 
 | 轮/审查版本与范围 | 审计方 | finding 及处置 | 改了什么/验证证据 | 没改的及去向 |

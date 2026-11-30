@@ -1,23 +1,23 @@
 ---
 id: DESIGN-secrets-usable-not-visible
 title: 密钥文件程序可用、助手不可见 技术设计
-summary: v3.6 草稿：消费规格 v7——应用登记过的平台凭据值取自引擎进程内凭据表，按 env 凭据名变量的同一单位并入 SecretFiles 的保留集合，读、命令输出（含实时段）、连接器结果、审批卡与记录同一处遮盖，读到的值保留至 Location 释放；主进程写入凭据存放点后发有回执的整表推送，回执即登记完成，连接器生效与保存返回都等它；两处匹配循环复用下一命中位置（R1 修订）。v3.5 冻结内容不变：命令里字面写出的项目外名单文件在 Shell create.before 登记、capture start 读出，第一段输出起遮盖；项目外按项目规则命中的名单文件经 match 认定、读过后计入采集；env 只取凭据名变量与值里内嵌的连接地址密码；值里凭据名键的 key=value 段同样只遮其值；写回按位置换回每个遮盖符。SC-01/SC-02 与两处引擎授权不变。
+summary: v3.6 冻结：消费规格 v7——应用登记过的平台凭据值取自引擎进程内凭据表，按 env 凭据名变量的同一单位并入 SecretFiles 的保留集合，读、命令输出（含实时段）、连接器结果、审批卡与记录同一处遮盖，读到的值保留至 Location 释放；主进程写入凭据存放点后发有回执的整表推送，回执即登记完成，连接器启用生效与保存返回各自等它、停用不等；两处匹配循环复用下一命中位置（R1 修订）。v3.5 冻结内容不变：命令里字面写出的项目外名单文件在 Shell create.before 登记、capture start 读出，第一段输出起遮盖；项目外按项目规则命中的名单文件经 match 认定、读过后计入采集；env 只取凭据名变量与值里内嵌的连接地址密码；值里凭据名键的 key=value 段同样只遮其值；写回按位置换回每个遮盖符。SC-01/SC-02 与两处引擎授权不变。
 kind: tech-design
-status: draft
+status: frozen
 design_version: "3.6"
 spec: SPEC-secrets-usable-not-visible
 spec_version: 7
 review:
-  rounds: 3
-  reviewed_sha: "c70233028f"
-  verdict: "v3.6 R1 (Codex gpt-6.1-sol, read-only) FIX-THEN-FREEZE: three Majors accepted by the orchestrator and corrected in this revision (acknowledged table publication triggered at the two store writers; converge and the save entry wait for it; matcher reuses next-hit positions); freeze pending orchestrator ruling; v3.5 and earlier frozen content unchanged; earlier R1/R2 receipts in §10"
+  rounds: 4
+  reviewed_sha: "929ede45f7"
+  verdict: "v3.6 frozen; spec v7 sync (registered credential values join the shared mask set; acknowledged table publication T2a after the two store writers, awaited by the save entry and the enable path of converge; matcher reuses next-hit positions), no new masking path or engine change; R1 FIX-THEN-FREEZE (3 Majors corrected), R2 FREEZE + 1 Minor corrected, orchestrator froze 2026-11-30"
 owners: [owner]
 last_reviewed: 2026-11-30
 ---
 
 # DESIGN-secrets-usable-not-visible｜密钥文件程序可用、助手不可见 技术设计
 
-本设计对应 #1758；**v3.6 为草稿，消费规格 v7**，v3.5 及更早内容为 frozen、不重开。v3.6 只增加规格 v7 BR-03 的 v7 句：应用登记过的平台凭据值取自引擎进程内凭据表、并入同一遮盖集合（§2「v3.6」、§4.3.2、§4.5 的 v3.6 段，§4.3/§4.7/§5/§6/§8 各补一处）；公开形状只新增 `codepuppyCredentialValues()`、fence §4.2 的一种有回执推送、main 侧 `credentialStoreWritten`/`credentialsPublished` 与 `ManagedMcpConvergenceDeps.credentialsPublished`，并要求两处匹配循环复用下一命中位置（R1 修订）；不新增遮盖路径、引擎挂点或配置，SC-01/SC-02 与授权不变，裁决见 §10「v3.6」。v3.5 只把 §4.1/§4.3/§4.5 与规格 v6 BR-05 的 v6 句对齐：命令里字面写出的项目外名单文件在 Shell create.before 登记、capture start 读出，第一段输出起遮盖；公开签名只新增 `ProtectedFiles.named` 与 `SecretMask.command`，SC-01/SC-02 与授权不变，裁决见 §10「v3.5」。v3.4 只把 §4.1/§4.3/§4.3.1/§4.4 与规格 v5 的 BR-05、BR-06 对齐（项目外按项目规则命中的名单文件、env 只取凭据字段、值里内嵌的连接地址密码），公开签名、SC-01/SC-02 与授权不变，裁决见 §10「v3.4」。以下为 v3.3 增量说明：v3.3 只修订 SC-01 的单槽发布形状：同一 capture 回调可逐段 await Core 的 publish，不聚合全部安全字节。原顺序、背压、故障锁存与终态仅说明保证不变，沿用 U-38 的同一引擎接管，不新增 hook 或 owner 项。v3.2 的原 read 分页/after 安全视图及 U-42 不新增 SC-03 的说明文件边界继承；SC-02 及其余已定契约不变。review 轮数/版本保留真实 R2 收据，不冒报本轮独立审查。
+本设计对应 #1758；**v3.6 为 frozen，消费规格 v7**（R2 FREEZE + 1 Minor 已修正，编排器 2026-11-30 冻结）；v3.5 及更早内容不重开。v3.6 只增加规格 v7 BR-03 的 v7 句：应用登记过的平台凭据值取自引擎进程内凭据表、并入同一遮盖集合（§2「v3.6」、§4.3.2、§4.5 的 v3.6 段，§4.3/§4.7/§5/§6/§8 各补一处）；公开形状只新增 `codepuppyCredentialValues()`、fence §4.2 的一种有回执推送、main 侧 `credentialStoreWritten`/`credentialsPublished` 与 `ManagedMcpConvergenceDeps.credentialsPublished`，并要求两处匹配循环复用下一命中位置（R1 修订）；不新增遮盖路径、引擎挂点或配置，SC-01/SC-02 与授权不变，裁决见 §10「v3.6」。v3.5 只把 §4.1/§4.3/§4.5 与规格 v6 BR-05 的 v6 句对齐：命令里字面写出的项目外名单文件在 Shell create.before 登记、capture start 读出，第一段输出起遮盖；公开签名只新增 `ProtectedFiles.named` 与 `SecretMask.command`，SC-01/SC-02 与授权不变，裁决见 §10「v3.5」。v3.4 只把 §4.1/§4.3/§4.3.1/§4.4 与规格 v5 的 BR-05、BR-06 对齐（项目外按项目规则命中的名单文件、env 只取凭据字段、值里内嵌的连接地址密码），公开签名、SC-01/SC-02 与授权不变，裁决见 §10「v3.4」。以下为 v3.3 增量说明：v3.3 只修订 SC-01 的单槽发布形状：同一 capture 回调可逐段 await Core 的 publish，不聚合全部安全字节。原顺序、背压、故障锁存与终态仅说明保证不变，沿用 U-38 的同一引擎接管，不新增 hook 或 owner 项。v3.2 的原 read 分页/after 安全视图及 U-42 不新增 SC-03 的说明文件边界继承；SC-02 及其余已定契约不变。review 轮数/版本保留真实 R2 收据，不冒报本轮独立审查。
 
 ## 1. 基线
 
@@ -376,7 +376,7 @@ export function credentialsPublished(): Promise<void>
 // packages/ui-mac/src/main/package-mcp-activation.ts
 export type ManagedMcpConvergenceDeps = {
   // …既有字段不变
-  /** 接 credentialsPublished。必填。 */
+  /** 接 credentialsPublished。必填。converge 只在启用路径调用（R2 Minor）。 */
   credentialsPublished(): Promise<void>
 }
 ```
@@ -385,7 +385,7 @@ export type ManagedMcpConvergenceDeps = {
 - **单位**：与 env 凭据名变量同一规则（§4.1；§2「v3.6」单位规则行）：整值、每个非空行（按 `\r?\n` 拆）、值里内嵌凭据字段的书写形与解码形。登记值本身就是凭据字段，不套公开豁免；不设最短长度或熵门槛，短值误遮按规格 v7 限制表处理；trim 后为空的项不贡献单位。匹配沿 §4.5 的同一 stripAnsi 归一化与左到右、同位置最长优先替换，替换结果不再扫描；匹配循环按 §4.5（v3.6，R1-3）复用各模式的下一命中位置。实现可按已发布表对象缓存单位。
 - **时效**：每次 refresh 读当刻的表，T1/T2/P 发布的新值从下一次 refresh 起计入。读到的单位与其它来源一样保留到 Location 释放（§4.3、§10 SPEC5-03）：表里撤掉或续期换下的值在本 Location 内仍遮盖，续期前的令牌到期前仍有效（fence P-20）。新一代 sidecar 从它自己的 T1 表开始。
 - **登记完成（R1-1、R1-2）**：一个值的登记完成 = main 收到含它的那张整表的 `credentials.published` 回执；当时没有活着的一代时，下一代的 T1 含它，也算完成。触发点在写盘处，不在 converge：`writeMcpSecretVersioned`（`codepuppy-mcp-secrets.ts:250-282`）写成功、`restoreOfficialConnector`（`official-connector-resources.ts:206-242`）写出非空明文之后，各同步调一次 `credentialStoreWritten()`，于是停用时保存、安装、启用物化都覆盖。sidecar 收到带 revision 的推送时，`publishCodePuppyCredentials` 之后在同一处理函数里回 `credentials.published`，中间没有 await（同插件 MCP 代理的先例，`sidecar.ts:158-163`）；形状不对的记一行丢弃，不回执。续期仍走既有无回执 T2：新令牌只在 main 与表里，存放点对引擎拒读，发布之前没有引擎输出能含它。
-- **保证**：(a) 登记完成之后开始的每次遮盖都认它：每个消费点先 `refresh()`，refresh 只在调用之后开始的扫描完成时才返回，扫描内读表（`secret-files.ts:203-214`），而 sidecar 先发布、后回执。(b) 引擎不会先于登记完成拿到连接器凭据：converge 在物化（`package-mcp-activation.ts:90`）之后、`applyAt` 之前 `await deps.credentialsPublished()`。(c) 保存入口在登记完成之后才返回：`savePackageSecrets` 的处理函数（`ext-ipc.ts:1520-1530`）在返回前 `await credentialsPublished()`，不论连接器启用、停用，也不论这个包有没有 MCP 名字要收敛；安装等其它写入口的推送同样在写盘时发起，它们应用连接器时经 converge 的 (b) 等待。单纯停用没有写入、没有在途，`credentialsPublished()` 立即返回，不建表、不读存放点。等待不加新的时限：这一代退出即收尾；活着却不回执时，与插件 MCP 代理发布的既有等待同样没有时限（`server.ts:1141-1158`），这种 sidecar 是否会被既有看门狗回收未核实。
+- **保证**：(a) 登记完成之后开始的每次遮盖都认它：每个消费点先 `refresh()`，refresh 只在调用之后开始的扫描完成时才返回，扫描内读表（`secret-files.ts:203-214`），而 sidecar 先发布、后回执。(b) 引擎不会先于登记完成拿到连接器凭据：converge 只在启用路径（本次运行读到的意图为启用，与 `package-mcp-activation.ts:90` 的物化同一条件）于物化之后、`applyAt` 之前 `await deps.credentialsPublished()`；停用路径不等。(c) 保存入口在登记完成之后才返回：`savePackageSecrets` 的处理函数（`ext-ipc.ts:1520-1530`）在返回前 `await credentialsPublished()`，不论连接器启用、停用，也不论这个包有没有 MCP 名字要收敛；安装等其它写入口的推送同样在写盘时发起，它们应用连接器时经 converge 的 (b) 等待。单纯停用的 converge 不等待：不同名字的 converge 可以并行（`package-mcp-activation.ts:54-79`），停用 B 不因 A 的登记回执未到而推迟断开（R2 Minor）；它也不建表、不读存放点。等待不加新的时限：这一代退出即收尾；活着却不回执时，与插件 MCP 代理发布的既有等待同样没有时限（`server.ts:1141-1158`），这种 sidecar 是否会被既有看门狗回收未核实。
 - **边界**：登记完成之前已经开始的遮盖不认这个值，因为那一刻它还没登记。跨过登记完成仍在运行的命令，终态与对话记录在 end 用并集重遮盖（§4.5）；登记完成之前已经发出的直播段不回撤，与 LIVE-01 同形，见 §10「v3.6」留档。
 - **失败**：表读取抛 ⇒ 这次 refresh 拒绝 ⇒ §5 既有隐藏分支（BR-07 的一句话）。没发布表不算失败，登记集合为空。
 - **不暴露**：值只在引擎进程内存里，与名单值同一保留集合，§4.3 末段的约束同样适用（不写诊断或 trace，不记 hash）；推送沿既有 main→sidecar 窄通道，回执只带 revision，不进渲染进程、日志或模型。
@@ -513,7 +513,7 @@ SC-01 的接管仍仅是 Core Shell 捕获生命周期和 Effect/Promise ShellHo
 | 判定路径 / 凭据字段 / 非密钥 | **新增** ProtectedFiles.sources/match/probe/isPublicValue 及 §4.1 profile 发布数据 | Schema 一份权威；相同依赖树边界、KUBECONFIG 拆分和列/字段选择由所有消费者共用 |
 | 采集与变化检测 | **新增** §4.3 的 SecretMask 方法；Node `fs/promises.readdir/realpath/readFile/stat({bigint:true})`、`node:util.parseEnv` | 文件/目录 stat 五元组缓存；变目录逐层 readdir 发现新来源，已知文件独立 stat；已读项目外名单文件经 `createSecretFiles().track`（`packages/ext/src/secret-files.ts:146-148`）只 stat 不 readdir；SQLite 含 WAL/SHM；不收集任意 scalar |
 | 登记凭据值（v3.6） | **新增** `codepuppyCredentialValues()`（`packages/util/src/codepuppy-credentials.ts`，读既有 `publishedTable`，`:101-108`）；既有 `createSecretFiles().refresh/remember/values`（`packages/ext/src/secret-files.ts:58-63,202-214`）；单位沿 `secretScalar` 与内嵌字段（`secret-values.ts:70-83,142-147,207-214`） | ext SecretFiles 每次 refresh 并入同一保留集合；不读存放点、不发 IPC；全部 BR-03 消费面经既有 `values()` 取用 |
-| 登记完成：写盘后的有回执推送（v3.6，R1-1/R1-2） | 既有 T2 通道与 sidecar 接收（`server.ts:1138`；`sidecar.ts:166-169`）、既有回执先例（`server.ts:1141-1150,1158`；`sidecar.ts:158-163`）、既有单写者原语（`codepuppy-mcp-secrets.ts:250-282`；`official-connector-resources.ts:206-242`）；**新增** 带 revision 的推送变体与 `credentials.published` 回执、main 侧 `credentialStoreWritten`/`credentialsPublished`、`ManagedMcpConvergenceDeps.credentialsPublished` 及 converge 在 `:90` 之后、`applyAt` 之前的等待 | main 与 sidecar 的 Code Puppy 自有消息，不是引擎挂点；单纯停用不建表；续期沿既有无回执 T2 |
+| 登记完成：写盘后的有回执推送（v3.6，R1-1/R1-2） | 既有 T2 通道与 sidecar 接收（`server.ts:1138`；`sidecar.ts:166-169`）、既有回执先例（`server.ts:1141-1150,1158`；`sidecar.ts:158-163`）、既有单写者原语（`codepuppy-mcp-secrets.ts:250-282`；`official-connector-resources.ts:206-242`）；**新增** 带 revision 的推送变体与 `credentials.published` 回执、main 侧 `credentialStoreWritten`/`credentialsPublished`、`ManagedMcpConvergenceDeps.credentialsPublished` 及 converge 启用路径在 `:90` 之后、`applyAt` 之前的等待 | main 与 sidecar 的 Code Puppy 自有消息，不是引擎挂点；单纯停用不建表；续期沿既有无回执 T2 |
 | 匹配复用下一命中位置（v3.6，R1-3） | **修订**既有 `replaceSecretBytes`（`secret-mask.ts:470-491`）与流式 `match`（`secret-stream.ts:14-45`） | 语义不变；不加门槛或上限 |
 | SQLite 明文单元格 | 已有 Node 内建 `DatabaseSync` 的 readOnly、prepare/iterate/close；仓内使用点 `packages/core/node_modules/@effect/sql-sqlite-node/src/SqliteClient.ts:36`；**新增**发布 profile 查询投影 | 扩展直接用 Node 内建，只读打开来源库；官方 gcloud schema 与只读/反例探针见 §2 |
 | env 写回恢复 | 已有 ToolEditor.update/execute 包装；write Input `packages/core/src/tool/plugin/write.ts:19-24`、edit Input `:24-33`、Patch.parse/Hunk `packages/util/src/patch.ts:27-49`；**新增** SecretMask.prepareMutation | 传局部恢复副本给原执行器，不改 pin 后事件；old/new/context 按对应文件的键出现序号恢复；只遮内嵌字段的值按 §4.3.1 v3.4 句经 `envView` 按位置恢复（`packages/ext/src/secret-mutations.ts:136-182`）。重建 patch 的私有序列化能力明确在扩展写回边界新增，不声称 Patch 已有 format API |
@@ -580,7 +580,7 @@ const hiddenResult: Tool.Result = {
 | end 的采集、认证、重遮盖、staging 构建失败 | 删除不完整 staging，由 Core 生成仅说明文件并原子替换最终 capture；outputDone 在收口之后，不能保留运行文件前缀作为终态，也不重调故障 masker。 |
 | end 成功 | 关闭 writer、替换完整安全文件、更新计数、完成 outputDone；Job/后台 synthetic、Shell.result 和存储消费同一重遮盖终态。 |
 | env 恢复 | 原 writer 前按文件/键/出现序号恢复局部副本，保持权限/原错误契约；不从 parseEnv 的末值或跨键历史补写。错误/输出/审批预览也遮盖。 |
-| （v3.6）登记凭据表 | 读表抛 ⇒ 本次 refresh 拒绝 ⇒ 按上列同一隐藏收口；没发布表 ⇒ 登记集合为空。（R1-1/R1-2）写盘后的推送在回执前，sidecar 可能先处理别的事件（fence P-18），这段时间里开始的遮盖不认新值——那时登记尚未完成；保存入口与 converge 都等回执，所以引擎拿到连接器凭据、用户看到保存成功都在登记完成之后。sidecar 在回执前退出 ⇒ 等待收尾，下一代 T1 含它。活着却不回执的 sidecar 不另设时限（同插件 MCP 代理发布），是否被既有看门狗回收未核实。 |
+| （v3.6）登记凭据表 | 读表抛 ⇒ 本次 refresh 拒绝 ⇒ 按上列同一隐藏收口；没发布表 ⇒ 登记集合为空。（R1-1/R1-2）写盘后的推送在回执前，sidecar 可能先处理别的事件（fence P-18），这段时间里开始的遮盖不认新值——那时登记尚未完成；保存入口与 converge 的启用路径都等回执，所以引擎拿到连接器凭据、用户看到保存成功都在登记完成之后；停用路径不等，别的名字在途的回执不推迟断开。sidecar 在回执前退出 ⇒ 等待收尾，下一代 T1 含它。活着却不回执的 sidecar 不另设时限（同插件 MCP 代理发布），是否被既有看门狗回收未核实。 |
 | 并发与 ext reload | 根事务键与 shellID 分区。重载丢失 key/状态即锁存 withheld；后台进程继续 drain，end 由 Core 不依赖扩展替换为仅说明文件。新调用不继承旧调用锁存。 |
 | 崩溃 | key 随进程丢失；Core 在下次启动首次 cleanup 和既有周期清理回收确定孤立的专用密文，无恢复/迁移或新 TTL。 |
 
@@ -600,7 +600,7 @@ const hiddenResult: Tool.Result = {
 | read 页与说明文件 | 原 read/分页为权威；Ext 投影工具结果；原指令 loader 不改 | U-42/规格 v4 明确说明文件中的值不遮盖；无 SC-03，不复制分页或导入 Core 服务 |
 | 历史、模型与卡片 | 现有投影、终态降层和直播跟随文本区 | 直播继续，终态成功重遮盖、故障仅说明；已见缓存不回撤、不写回终态；先打印后落盘仅 LIVE-01；不添 UI redactor/frames/客户端协议 |
 | （v3.6）登记凭据值的读法与并入 | util 的 Code Puppy 自有表模块新增一个只读导出；Ext 的 SecretFiles 消费，Ext → util 的依赖已存在（`cloud-access.ts:1`） | K2 不变：表是唯一权威，ext 不另读存放点、不复制表解析；遮盖集合仍只有 SecretFiles 一份 |
-| （v3.6）登记完成的有回执推送（R1-1/R1-2） | ui-mac main 的两个单写者原语写盘后调 `credentialStoreWritten`，server.ts 每代登记发送口；sidecar 发布后回执；converge 经 deps 等待 | fence §4.2 的消息表增补一种推送与一种回执，既有三种不变；沿插件 MCP 代理的回执先例，不新增通道 |
+| （v3.6）登记完成的有回执推送（R1-1/R1-2） | ui-mac main 的两个单写者原语写盘后调 `credentialStoreWritten`，server.ts 每代登记发送口；sidecar 发布后回执；converge 的启用路径经 deps 等待 | fence §4.2 的消息表增补一种推送与一种回执，既有三种不变；沿插件 MCP 代理的回执先例，不新增通道 |
 
 复用原则：固定名单是业务常量，roots 是已有宿主路径事实，均不是新增用户配置；跨平台路径在共享权威实现一次；所有数据错误不含秘密。现有风险探针的输入扫描 cap 不得继承给秘密结果遮盖，不能借性能理由新加秘密长度或结果长度限制。
 
@@ -649,7 +649,7 @@ const hiddenResult: Tool.Result = {
 | --- | --- |
 | SPEC7-01：登记过的平台凭据 = 引擎进程内凭据表当刻的每一项；ext 经新增的 `codepuppyCredentialValues()` 读这张表，不读存放点、不另发拉取 | 产品依据为规格 v7 BR-03 的 v7 句（`311969e1b5`）：协调仓安全意图 I-57，owner 2026-11-28 U-47 选「遮盖（推荐）」，选项说明原文「代价：每次读文件多一次比对；值很短的凭据可能把普通文字误遮。」技术依据为 §2「v3.6」前三行：在 fence 保证 (b) 下，表是引擎进程里凭据值的唯一来源，存放点对引擎拒读。后果：§4.3.2；util 表模块新增一个只读导出。 |
 | SPEC7-02：登记值在 `createSecretFiles().refresh()` 并入同一保留集合；单位同 env 凭据名变量（整值、各行、内嵌字段），不享公开豁免、不设长度门槛；读到即保留至 Location 释放 | §2「v3.6」汇合点与单位规则两行；规格 v7 限制表的短值误遮行。后果：读文件、命令输出（含每段直播）、连接器结果、审批卡与对话记录都经既有 `values()` 消费，不新增遮盖路径；表里撤掉的值在本 Location 内仍遮盖。 |
-| SPEC7-03（R1 修订）：登记完成 = main 收到含该值整表的 `credentials.published` 回执；两个单写者原语写盘后立即发起有回执的推送；converge 在 `applyAt` 前、保存入口在返回前都等它 | §2「v3.6」缺口、R1-1、R1-2 三行；规格 v7 BR-03 明列连接器令牌。后果：fence §4.2 增补一种带 revision 的推送与一种回执（沿插件 MCP 代理的先例）；main 侧 `credentialStoreWritten`/`credentialsPublished`；`ManagedMcpConvergenceDeps.credentialsPublished`（必填）。单纯停用不建表；续期沿既有无回执 T2。登记完成之前开始的遮盖不认该值（§4.3.2 边界）。取代 R1 前「converge 第一次读凭据前发无回执 T2」的写法。 |
+| SPEC7-03（R1 修订）：登记完成 = main 收到含该值整表的 `credentials.published` 回执；两个单写者原语写盘后立即发起有回执的推送；converge 的启用路径在 `applyAt` 前、保存入口在返回前各自等它（R2 Minor：停用路径不等） | §2「v3.6」缺口、R1-1、R1-2 三行；规格 v7 BR-03 明列连接器令牌。后果：fence §4.2 增补一种带 revision 的推送与一种回执（沿插件 MCP 代理的先例）；main 侧 `credentialStoreWritten`/`credentialsPublished`；`ManagedMcpConvergenceDeps.credentialsPublished`（必填）。单纯停用不建表；续期沿既有无回执 T2。登记完成之前开始的遮盖不认该值（§4.3.2 边界）。取代 R1 前「converge 第一次读凭据前发无回执 T2」的写法。 |
 | SPEC7-04：读表故障按 BR-07 隐藏这一次输出 | §2「v3.6」失败口行；规格 BR-07。没发布表不算故障。 |
 | SPEC7-05（R1-3）：两处匹配循环跨替换复用每个模式的下一命中位置，流式真前缀尾部每段只算一次 | §2「v3.6」R1-3 行。后果：§4.5 的 v3.6 段；匹配语义不变，不加门槛、模式数或输出上限。 |
 | 不新增 | 引擎挂点、遮盖路径、配置、用户步骤、选项或限制；新增的只有 fence §4.2 的一种推送变体与一种回执（Code Puppy 自有的 main↔sidecar 消息）。SC-01/SC-02 与 U-38/U-40 授权不变；v3.5 及更早裁决不重开。 |
@@ -660,7 +660,7 @@ const hiddenResult: Tool.Result = {
 2. 去掉本条的对照臂：同一用例去掉 refresh 里的登记值并入，两次结果里该值原样出现。
 3. 时效臂：Location 已开始之后才进表的值，从下一次工具调用起遮盖；从表里撤掉的值在同一 Location 内仍遮盖。
 4. 无门槛臂：一个很短的登记值同样被遮盖。
-5. 真实保存入口（R1-1、R1-2）：经生产 `savePackageSecrets` 入口，在连接器停用、启用两种状态下各保存一枚新令牌；sidecar 是真实进程边界，推送到达时它的主线程被压忙（同 fence P-18 的搭层），使 parentPort 消息可排在随后的 HTTP 之后。保存入口返回之后：读一份含该令牌的普通文件、运行打印它的命令（含返回之后发布的后台 shell 实时段），结果与对话记录里都是 `[REDACTED]`；启用时连接器的首个结果也是。对照臂：照发推送、去掉回执等待，同一忙线程下保存返回后立即发起的读取里令牌原样出现。另一臂：单纯停用不建表、不读存放点。
+5. 真实保存入口（R1-1、R1-2）：经生产 `savePackageSecrets` 入口，在连接器停用、启用两种状态下各保存一枚新令牌；sidecar 是真实进程边界，推送到达时它的主线程被压忙（同 fence P-18 的搭层），使 parentPort 消息可排在随后的 HTTP 之后。保存入口返回之后：读一份含该令牌的普通文件、运行打印它的命令（含返回之后发布的后台 shell 实时段），结果与对话记录里都是 `[REDACTED]`；启用时连接器的首个结果也是。对照臂：照发推送、去掉回执等待，同一忙线程下保存返回后立即发起的读取里令牌原样出现。另一臂：单纯停用不建表、不读存放点；另一个名字的登记回执被扣住时，停用照常断开、不等它（R2 Minor）。
 6. BR-07：注入一次读表故障，那次输出只有「这次输出没能遮盖，已隐藏」，命令照常执行完。
 7. 性能（R1-3，一次性）：按 R1 探针的形状（64 个单位、含合法单字符值，64 KiB 与 128 KiB 重复文本）对修正后的两处匹配各跑一次，记下耗时并与修正前对照；修正后 128 KiB 的耗时约为 64 KiB 的两倍量级（近线性），修正前的对照约四倍。记一次收据，不进门禁、不设阈值。
 
@@ -670,12 +670,15 @@ const hiddenResult: Tool.Result = {
 | 同上 | 同上 | R1-2 Major「首次读连接器凭据不是所有登记入口」（原 §4.3.2 连接器条）：接受，修正 | 触发点从 converge 移到两个单写者原语；converge 只等、不建表；保存入口在返回前自己等登记完成；单纯停用不读存放点；§2 R1-2 行；证明义务 5 从真实保存入口驱动 | 无 |
 | 同上 | 同上 | R1-3 Major「全局单位放大同步重扫」（原 §4.3.2 单位条）：接受，修正 | §4.5 的 v3.6 段要求两处匹配复用下一命中位置；§2 R1-3 行（探针数字为 R1 收据，本轮未重跑）；SPEC7-05；证明义务 7；不加门槛或上限 | 无 |
 | 同上 | 同上 | 其余核对（暴露面、消费覆盖、匹配与保留、契约形状）：无 finding | 不改 | 无 |
+| R2 / `c70233028f..929ede45f7` / R1 三项修正与 fence 同步 | Codex gpt-6.1-sol，独立只读；RECOMMEND FREEZE | R1-1、R1-2、R1-3：FIXED（证明义务 5、7 属实施验证） | — | — |
+| 同上 | 同上 | R2 Minor「单纯停用没有在途、立即返回」不覆盖并发：converge 等全局在途推送，不同名字并行收敛（`package-mcp-activation.ts:54-79`），B 的停用会等 A 的回执：编排器接受，修正 | converge 只在启用路径等待，保存入口照旧独立等待；§4.3.2 契约注释与「保证」(b)(c)、§4.7、§5、§6 各一处、SPEC7-03、证明义务 5 加一臂；fence 设计 §4.3 T2a 行、§6 注记与 §10 同步记录随之改写 | 无 |
 
 | 本增量收据 | 检查方 / 结论 | 遗留去向 |
 | --- | --- | --- |
 | v3.6 / 工作树 `/Users/pharaon/app/wt/alpha-code-docs-1758-i57-registered-credential-mask-design`，基线 origin/alpha `311969e1b5`，规格 v7；首版 `c70233028f` | Claude Opus 5.5 设计方：按派单五项决定逐项对照 §2「v3.6」所列代码行，只读代码，没有运行探针或测试 | 送 R1 |
 | v3.6 R1 修订 / 同一工作树 | Claude Opus 5.5 设计方：按 R1 三项逐项修正，并对照 §2「v3.6」新增四行的代码位置；只读代码，没有运行探针或测试；只改 v3.6 句与元数据，design_version 仍为 3.6，status draft | **v3.6 draft**：冻结由编排器裁决；review 元数据记 R1（`c70233028f`，FIX-THEN-FREEZE），R1/R2 的历史收据不改写。没有阻塞本增量的 owner-only 决定；下表三项是观察，交编排器。 |
 | v3.6 R1 后同步 / 同一工作树 | Claude Opus 5.5 设计方：按编排器 R1 接受后的三项跟进，同步 fence 设计（§4.2、§4.3、§6、§10，只记同步、不新增决定）；留档第二、三行改记为编排器登记的一条待决意图；status 仍为 draft | 送 R2；冻结由编排器在 R2 后裁决 |
+| v3.6 R2 Minor 修正与冻结 / 同一工作树 | Claude Opus 5.5 设计方：按 R2 Minor 只改 converge 的等待条件及其直接后果，同步 fence 设计；只读代码，没有运行探针或测试 | **v3.6 frozen**（R2 FREEZE + 1 Minor 已修正，编排器 2026-11-30 冻结）；review 元数据 rounds 4、reviewed_sha `929ede45f7`。无 owner-only 决定；留档三项观察的去向不变 |
 
 **留档（v3.6）**：以下是观察，不是裁决。
 

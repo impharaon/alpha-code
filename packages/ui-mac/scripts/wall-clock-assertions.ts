@@ -6,7 +6,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import {
   diffLedger,
-  gateRegisteredFiles,
+  gateTestRoots,
   parseLedger,
   renderLedgerRows,
   scanRepository,
@@ -16,7 +16,7 @@ import {
 
 const repoRoot = resolve(import.meta.dir, "../../..")
 export const LEDGER_PATH = resolve(repoRoot, "scripts", "wall-clock-assertions.tsv")
-const GATE_FILES_PATH = resolve(repoRoot, "scripts", "gate-files.tsv")
+const GATE_TESTS_PATH = resolve(repoRoot, ".gate-tests")
 
 const mode = process.argv.includes("--write") ? "write" : process.argv.includes("--list") ? "list" : "check"
 const hits = scanRepository(repoRoot)
@@ -30,7 +30,7 @@ if (mode === "list") {
 const previousText = existsSync(LEDGER_PATH) ? readFileSync(LEDGER_PATH, "utf8") : ""
 const previous = previousText ? parseLedger(previousText) : []
 const ctx: LedgerContext = {
-  gateRegistered: gateRegisteredFiles(readFileSync(GATE_FILES_PATH, "utf8")),
+  gateRoots: gateTestRoots(readFileSync(GATE_TESTS_PATH, "utf8")),
   read: (file) => (existsSync(join(repoRoot, file)) ? readFileSync(join(repoRoot, file), "utf8") : undefined),
 }
 

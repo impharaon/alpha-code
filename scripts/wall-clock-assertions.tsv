@@ -1,5 +1,5 @@
 # `#1300` —— 墙钟上界断言登记簿。判官 = packages/ui-mac/src/main/wall-clock-assertions.test.ts
-# (跑在 `bun test src`,即 codepuppy-check 第 [5/14] 步;并登记在 scripts/gate-files.tsv,第 [6/14] 步逐条点名)。
+# (跑在 `bun test src`,即 codepuppy-check 第 [5/14] 步;由 `.gate-tests` 的 runner 根收集)。
 # 扫描器 = packages/ui-mac/src/main/wall-clock-assertions.ts(TypeScript AST,三条互相独立的检索轴,
 # 每轴各有控制臂);CLI = packages/ui-mac/scripts/wall-clock-assertions.ts(--check / --list / --write)。
 #
@@ -16,7 +16,7 @@
 # ── 处置(默认拒;判官 dispositionError 逐条校验)────────────────────────────────────
 #   keep            真正在测性能/时序契约。理由 ≥ 40 字符:写清余量倍数与它守住的失败签名。
 #   load-sensitive  负载敏感档:显式声明它依赖机器闲忙,**只许**给不在每 PR 套件里的文件
-#                   (PER_PR_GATE_PREFIXES 之外且不在 gate-files.tsv 里,如 test-live/,由单独命令跑)。
+#                   (PER_PR_GATE_PREFIXES 与 .gate-tests 的 runner 根之外,如 test-live/,由单独命令跑)。
 #   upstream        上游文件(north-star:本仓不改)。**只许**给不是 alpha 自有的文件。
 #   not-elapsed     扫描器过报:被约束的不是耗时。理由 ≥ 20 字符,写清它是什么。
 #   rewrite 不是合法登记值:改写 = 那条断言不再存在 = 不该有这一行。改写的留痕写在下面。

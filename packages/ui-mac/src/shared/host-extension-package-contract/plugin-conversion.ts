@@ -7,6 +7,9 @@ import { ConfigMarkdown } from "@opencode/core/config/markdown"
 export type { Sha256, RelPath, Json, JsonTemplate, LanguageServer, Source, Provider, TreeNode, LinkedNode, Capture, Text, ToolRule, ModelHint, ArgumentSyntax, SkillDisplay, McpToolDependency, Invocation, SecretNeed, LoginNeed, HookEvent, Hook, Entry, Diagnostic, PluginDefaults, PluginPackage, CopiedPluginPackage, CommandPluginSource, MarketplaceEntry, MarketplaceInline } from "./plugin-package"
 import type { Sha256, RelPath, Json, JsonTemplate, LanguageServer, Source, TreeNode, LinkedNode, Capture, Text, ToolRule, Invocation, McpToolDependency, SkillDisplay, ArgumentSyntax, SecretNeed, LoginNeed, HookEvent, Hook, Entry, Diagnostic, PluginDefaults, PluginPackage, MarketplaceEntry, MarketplaceInline } from "./plugin-package"
 
+// #335: npm metadata and distributions share this public registry allowlist.
+export const PLUGIN_NPM_REGISTRY = "https://registry.npmjs.org"
+
 export class CaptureError extends Error {
   constructor(readonly code: "invalid-path" | "duplicate-path" | "invalid-node" | "read-failed" | "digest-mismatch", readonly path: string) {
     super("Plugin capture " + code + ": " + path)
@@ -112,6 +115,7 @@ async function convertLinkedPlugin(input: Extract<Capture, { materialization: "l
   for (const path of LINKED_DEFINITION_FILES) await read(path)
   for (const node of input.topLevel) if (node.kind === "directory") await read(node.path + "/SKILL.md")
   await walk("skills", skill)
+  await walk(".agents/skills", skill)
   await walk("commands", path => path.endsWith(".md"))
   await walk("agents", path => path.endsWith(".md"))
   let styleRoots: string[] | undefined
@@ -253,8 +257,8 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
       const config = json(path)
       // OpenCode 2 nests servers under mcp.servers beside mcp.timeout; the earlier spelling keys servers directly under mcp.
       const mcp = object(config?.mcp) ? config.mcp : undefined
-      if (mcp && object(mcp.servers)) for (const [name, value] of Object.entries(mcp.servers)) definitions.push({ name, path, pointer: "/mcp/servers/" + escapePointer(name), value })
-      if (mcp) for (const [name, value] of Object.entries(mcp)) if (name !== "servers" && name !== "timeout") definitions.push({ name, path, pointer: "/mcp/" + escapePointer(name), value })
+      if (mcp && object(mcp.servers) && mcp.servers.type !== "local" && mcp.servers.type !== "remote") for (const [name, value] of Object.entries(mcp.servers)) definitions.push({ name, path, pointer: "/mcp/servers/" + escapePointer(name), value })
+      if (mcp) for (const [name, value] of Object.entries(mcp)) if ((name !== "servers" && name !== "timeout") || object(value) && (value.type === "local" || value.type === "remote")) definitions.push({ name, path, pointer: "/mcp/" + escapePointer(name), value })
     }
     const modules = new Map([...files.keys()].filter((path) => /^(?:\.opencode\/)?plugins?\/.+\.(?:js|mjs|cjs|ts)$/.test(path)).map((path) => [path, path.split("/").at(-1)!.replace(/\.[^.]+$/, "")]))
     const exports = object(manifest?.exports) ? manifest.exports["."] : undefined
@@ -329,10 +333,10 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
     }
   }
   if (!opencode) {
-    if (files.has("hooks/hooks.json")) addHooks("hooks/hooks.json", "hooks/hooks.json", { kind: "package" })
     // A strict entry's hook matchers replace plugin.json's per event (marketplace-reference "Strict mode").
     const entryHooks = object(appended?.hooks) ? appended.hooks : undefined
     const replaced = entryHooks ? new Set(Object.keys(object(entryHooks.hooks) ? entryHooks.hooks : entryHooks)) : undefined
+    if (files.has("hooks/hooks.json")) addHooks("hooks/hooks.json", "hooks/hooks.json", { kind: "package" }, replaced)
     for (const item of manifests) if (item.value?.hooks !== undefined) addHooks(item.path, item.value.hooks, { kind: "package" }, item.value === appended ? undefined : replaced)
     for (const source of scopedHooks) addHooks(source.path, source.value, source.scope)
     const monitorSources = manifests.flatMap(item => object(item.value?.experimental) && item.value.experimental.monitors !== undefined ? [{ path: item.path, value: item.value.experimental.monitors }] : [])
@@ -504,10 +508,9 @@ function marketplaceSource(value: unknown): MarketplaceEntry["source"] {
     return { kind: "command", command: value.command, timeoutSeconds: Number.isSafeInteger(value.timeout) && Number(value.timeout) > 0 ? Number(value.timeout) : 60, mode: value.mode === "link" ? "link" : "copy" }
   }
   if (object(value) && value.source === "npm") {
-    // A registry name (optionally name@version) or an https tarball link; install scripts never run because nothing is installed.
-    if (typeof value.package !== "string" || !value.package || value.package.includes("..")) return { kind: "unsupported", detail: "npm source has no package" }
-    if (value.package.includes(":") && !/^https:\/\//.test(value.package)) return { kind: "unsupported", detail: "npm package must be a registry name or an https tarball link" }
-    if (value.registry !== undefined && (typeof value.registry !== "string" || !URL.canParse(value.registry) || new URL(value.registry).protocol !== "https:")) return { kind: "unsupported", detail: "npm registry must use https" }
+    // Marketplace npm sources name packages on the public registry; arbitrary URLs are not package identities.
+    if (typeof value.package !== "string" || !/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[^\s/:]+)?$/i.test(value.package) || value.package.includes("..")) return { kind: "unsupported", detail: "npm source must name a public registry package" }
+    if (value.registry !== undefined && value.registry !== PLUGIN_NPM_REGISTRY && value.registry !== PLUGIN_NPM_REGISTRY + "/") return { kind: "unsupported", detail: "npm registry is not allowlisted" }
     return { kind: "npm", package: value.package, ...(typeof value.version === "string" ? { version: value.version } : {}), ...(typeof value.registry === "string" ? { registry: value.registry.replace(/\/$/, "") } : {}) }
   }
   const github = object(value) && value.source === "github"
@@ -539,7 +542,7 @@ function declaredPaths(value: unknown, path: string, field: string, diagnostics:
 function mcpEntry(definition: { name: string; path: string; pointer: string; value: unknown }, id: string, text: (value: string, pointer: string, sensitive?: boolean) => Text): Entry | undefined {
   const value = definition.value
   if (!object(value)) return
-  const base = { kind: "mcp" as const, id, sourcePath: definition.path, sourceName: definition.name, ...(typeof value.timeout === "number" && value.timeout > 0 ? { timeoutMs: value.timeout } : {}), ...((typeof value.startup_timeout_sec === "number" || typeof value.tool_timeout_sec === "number") ? { timeouts: { ...(typeof value.startup_timeout_sec === "number" ? { startupMs: value.startup_timeout_sec * 1000 } : {}), ...(typeof value.tool_timeout_sec === "number" ? { executionMs: value.tool_timeout_sec * 1000 } : {}) } } : {}) }
+  const base = { kind: "mcp" as const, id, sourcePath: definition.path, sourceName: definition.name, ...(typeof value.timeout === "number" && value.timeout > 0 ? { timeoutMs: value.timeout } : {}), ...((typeof value.startup_timeout_sec === "number" || typeof value.tool_timeout_sec === "number") ? { timeouts: { ...(typeof value.startup_timeout_sec === "number" ? { startupMs: value.startup_timeout_sec * 1000 } : {}), ...(typeof value.tool_timeout_sec === "number" ? { executionMs: value.tool_timeout_sec * 1000 } : {}) } } : {}), ...(object(value.timeout) ? { timeouts: { ...(typeof value.timeout.startup === "number" ? { startupMs: value.timeout.startup } : {}), ...(typeof value.timeout.execution === "number" ? { executionMs: value.timeout.execution } : {}) } } : {}) }
   if ((value.type === "local" && Array.isArray(value.command)) || (typeof value.command === "string" && value.command && (value.type === undefined || value.type === "stdio"))) {
     if (Array.isArray(value.command) && (!value.command.length || !value.command.every((arg) => typeof arg === "string"))) return
     if (value.args !== undefined && (!Array.isArray(value.args) || !value.args.every((arg) => typeof arg === "string"))) return

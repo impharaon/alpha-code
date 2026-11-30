@@ -156,13 +156,13 @@ export const CodePuppyExt: Plugin.Plugin = {
         if (document) event.env[DOCUMENT_PYTHON_HOST] = document.CODEPUPPY_DOCUMENT_HOST
         else delete event.env[DOCUMENT_PYTHON_HOST]
         event.env.CODEPUPPY_GLOBAL_DIR = codepuppyBootstrap().paths.globalRoot
-        // I-05: each enabled plugin's bin/ is on PATH for this project's shell commands, ahead of the inherited PATH.
+        // I-05: each enabled plugin's bin/ is on PATH for this project's shell commands, after the inherited PATH so system commands retain precedence.
         const root = codepuppyBootstrap().paths.globalRoot
         const project = projectDirectoryIdentity(directory)
         const bins = enabledPluginBinDirectories(allInstalledPluginPackages(root), readPackageAllowSet(root), project.status === "project" ? project.directory : undefined,
           (path) => { try { return statSync(path).isDirectory() } catch { return false } })
         const pathKey = Object.keys(event.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH"
-        if (bins.length) event.env[pathKey] = [...bins, ...(event.env[pathKey] ? [event.env[pathKey]] : [])].join(delimiter)
+        if (bins.length) event.env[pathKey] = [...(event.env[pathKey] ? [event.env[pathKey]] : []), ...bins].join(delimiter)
       })
       // The prepared-Shell seam exists only in the engine build (scripts/build-engine.ts, drift fails that build);
       // an engine loaded from source keeps its original Shell spawn.

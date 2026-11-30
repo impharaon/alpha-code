@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { posix, join } from "node:path"
 import { readdir, lstat, readFile, readlink } from "node:fs/promises"
 import { gunzip } from "node:zlib"
-import { readMarketplace, convertPluginTree, convertMcpServerDefinition } from "../shared/host-extension-package-contract/plugin-conversion.mjs"
+import { readMarketplace, convertPluginTree, convertMcpServerDefinition, PLUGIN_NPM_REGISTRY } from "../shared/host-extension-package-contract/plugin-conversion.mjs"
 import type { Capture, CommandPluginSource, Json, LinkedNode, MarketplaceEntry, Source, TreeNode, PluginPackage, Text } from "../shared/host-extension-package-contract/plugin-conversion"
 import { canonicalPluginJson, pluginRelativePath } from "../shared/host-extension-package-contract/plugin-package"
 import type { CommandSourceBinding } from "../shared/installed-plugin-package"
@@ -39,7 +39,7 @@ const MARKETPLACES = [
 const MCP_REGISTRY = "https://registry.modelcontextprotocol.io/v0.1/servers"
 // DESIGN-domestic-cloud-connectivity §4.7:市场清单经香港转发入口的那一次最多等这么久,之后改取原地址。
 const MARKETPLACE_RELAY_TIMEOUT_MS = 10_000
-const NPM_REGISTRY = "https://registry.npmjs.org"
+const NPM_REGISTRY = PLUGIN_NPM_REGISTRY
 // Largest recorded marketplace download is 25.8MB; leave ample room for real bundles.
 const SOURCE_DOWNLOAD_MAX_BYTES = 128 * 1024 * 1024
 const SOURCE_UNPACK_MAX_BYTES = 512 * 1024 * 1024
@@ -98,7 +98,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         // A rate-limit answer (npm's Cloudflare 429 hits paging through thousands of opencode-plugin packages) is waited
         // out and the same page asked again until the request deadline; it is not the source being unavailable.
         for (let attempt = 1; ; attempt++) {
-          response = await (deps.fetch ?? fetch)(url, { signal: live }).catch(() => { throw new SourceError("network", "Source request failed") })
+          response = await (deps.fetch ?? fetch)(url, { signal: live, ...(new URL(url).origin === NPM_REGISTRY ? { redirect: "error" } : {}) }).catch(() => { throw new SourceError("network", "Source request failed") })
           if (response.status !== 429 || !waitOutRateLimit) break
           void response.body?.cancel().catch(() => undefined)
           await rateLimitPause(Number(response.headers.get("retry-after")) * 1000, attempt, live)
@@ -239,6 +239,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     const metadata = registryDocument(await get(registry + "/" + encodeURIComponent(name) + "/" + encodeURIComponent(version)))
     if (metadata.name !== name || typeof metadata.version !== "string") throw new SourceChanged()
     if (!isRecord(metadata.dist) || typeof metadata.dist.tarball !== "string" || typeof metadata.dist.integrity !== "string") throw new SourceError("format", "npm distribution metadata is missing")
+    if (!URL.canParse(metadata.dist.tarball) || new URL(metadata.dist.tarball).origin !== NPM_REGISTRY || new URL(metadata.dist.tarball).username || new URL(metadata.dist.tarball).password) throw new SourceError("format", "npm tarball destination is not allowlisted")
     const bytes = await get(metadata.dist.tarball)
     const integrity = metadata.dist.integrity.split(/\s+/).find((value) => /^(sha512|sha384|sha256|sha1)-/.test(value))
     if (!integrity) throw new SourceError("format", "npm integrity is not readable")
@@ -249,10 +250,6 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
   /** A Claude marketplace `source: npm` entry: the unpacked package root is the plugin root; nothing in it is installed or run. */
   const captureMarketplaceNpm = async (source: Extract<MarketplaceEntry["source"], { kind: "npm" }>, provenance: Pick<Source, "ecosystem" | "entryName">, entry: MarketplaceEntry): Promise<Extract<Capture, { materialization: "copy" }>> => {
     const registry = source.registry ?? NPM_REGISTRY
-    if (/^https:\/\//.test(source.package)) {
-      const members = (await readArchive(await get(source.package))).members
-      return { ...treeCapture({ kind: "marketplace", locator: source.package, repository: source.package, commit: source.version ?? "tarball", pluginPath: "", ...provenance }, members), ...(entry.inline ? { marketplaceEntry: entry.inline } : {}) }
-    }
     const at = source.package.lastIndexOf("@")
     const name = at > 0 ? source.package.slice(0, at) : source.package
     const fetched = await fetchNpm(registry, name, at > 0 ? source.package.slice(at + 1) : source.version ?? "latest")

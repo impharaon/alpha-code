@@ -353,7 +353,7 @@ function writeKeyUnlocked(target: string, keyPath: string[], value: unknown): Co
   // Deleting a key path that is absent has nothing to delete; jsonc modify throws when its parent is missing (cf. #1381, MCP arm).
   if (value === undefined) {
     const errors: ParseError[] = []
-    const tree = parseTree(text, errors)
+    const tree = parseTree(text, errors, { allowTrailingComma: true })
     if (!errors.length && (!tree || findNodeAtLocation(tree, keyPath) === undefined)) return { ok: true }
   }
   try {

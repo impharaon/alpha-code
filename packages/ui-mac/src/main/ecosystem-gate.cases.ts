@@ -1,5 +1,5 @@
 // 全局迁移门:已装 Claude 插件与 MCP 配置经注入的安装器导入;只做过上一版决策的用户只被问这两类新内容。
-import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
+import { afterAll, afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -8,13 +8,14 @@ const shown: { message: string; detail: string }[] = []
 mock.module("electron", () => ({ dialog: { showMessageBox: async (options: { message: string; detail: string }) => { shown.push(options); return { response: 0 } } } }))
 
 let tmp: string
-const homedir = spyOn(os, "homedir")
+const homedirSpy = spyOn(os, "homedir")
+afterAll(() => homedirSpy.mockRestore())
 const saved: Record<string, string | undefined> = {}
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-eco-gate-"))
   for (const key of ["HOME", "CODEPUPPY_GLOBAL_DIR", "CODEPUPPY_ECOSYSTEM_INHERIT"]) saved[key] = process.env[key]
   process.env.HOME = path.join(tmp, "home")
-  homedir.mockReturnValue(process.env.HOME)
+  homedirSpy.mockReturnValue(process.env.HOME)
   process.env.CODEPUPPY_GLOBAL_DIR = path.join(tmp, "root")
   delete process.env.CODEPUPPY_ECOSYSTEM_INHERIT
   shown.length = 0

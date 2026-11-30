@@ -20,7 +20,7 @@
 import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { parse as parseJsonc } from "jsonc-parser"
+import { parse as parseJsonc, type ParseError } from "jsonc-parser"
 import type { Capture } from "../shared/host-extension-package-contract/plugin-package"
 import { exportedFlag } from "@opencode/util/codepuppy-bootstrap"
 import { codepuppyGlobalRoot } from "./codepuppy-installs"
@@ -191,7 +191,9 @@ export type ExternalMcpConfig = { ecosystem: "claude" | "opencode"; file: string
 
 function readJsonObject(file: string, jsonc = false): Record<string, unknown> | undefined {
   try {
-    const value: unknown = jsonc ? parseJsonc(fs.readFileSync(file, "utf8")) : JSON.parse(fs.readFileSync(file, "utf8"))
+    const errors: ParseError[] = []
+    const value: unknown = jsonc ? parseJsonc(fs.readFileSync(file, "utf8"), errors, { allowTrailingComma: true }) : JSON.parse(fs.readFileSync(file, "utf8"))
+    if (errors.length) return undefined
     return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
   } catch {
     return undefined
@@ -204,15 +206,12 @@ export function detectClaudePlugins(home: string): ExternalPlugin[] {
   const plugins = readJsonObject(path.join(home, ".claude", "plugins", "installed_plugins.json"))?.plugins
   if (!record(plugins)) return []
   return Object.entries(plugins).flatMap(([id, installs]): ExternalPlugin[] => {
-    const install = (Array.isArray(installs) ? installs : [installs]).find((item): item is Record<string, unknown> =>
-      record(item) && typeof item.installPath === "string" && (item.scope === undefined || item.scope === "user"))
+    const install = (Array.isArray(installs) ? installs : [installs]).find((item): item is Record<string, unknown> & { installPath: string } => {
+      if (!record(item) || typeof item.installPath !== "string" || !path.isAbsolute(item.installPath) || (item.scope !== undefined && item.scope !== "user")) return false
+      try { return fs.statSync(item.installPath).isDirectory() } catch { return false }
+    })
     if (!install) return []
-    try {
-      if (!fs.statSync(install.installPath as string).isDirectory()) return []
-    } catch {
-      return []
-    }
-    return [{ name: id.split("@")[0] || id, dir: install.installPath as string }]
+    return [{ name: id.split("@")[0] || id, dir: install.installPath }]
   })
 }
 
@@ -226,7 +225,9 @@ export function detectExternalMcp(home: string): ExternalMcpConfig[] {
     const file = path.join(home, ".config", "opencode", name)
     const mcp = readJsonObject(file, true)?.mcp
     if (!record(mcp)) continue
-    const servers = [...(record(mcp.servers) ? Object.keys(mcp.servers) : []), ...Object.keys(mcp).filter((key) => key !== "servers" && key !== "timeout")]
+    const nested = record(mcp.servers) && mcp.servers.type !== "local" && mcp.servers.type !== "remote" ? mcp.servers : {}
+    const servers = [...Object.entries(nested), ...Object.entries(mcp).filter(([key, value]) => key !== "servers" && key !== "timeout" || record(value) && (value.type === "local" || value.type === "remote"))]
+      .filter(([, value]) => record(value) && !(value.enabled === false && Object.keys(value).length === 1)).map(([name]) => name)
     if (servers.length) found.push({ ecosystem: "opencode", file, servers, mcp })
   }
   return found
@@ -238,7 +239,7 @@ export function externalMcpCapture(config: ExternalMcpConfig): Extract<Capture, 
   const bytes = new TextEncoder().encode(JSON.stringify(config.ecosystem === "claude" ? { mcpServers: config.mcp } : { mcp: config.mcp }, null, 2) + "\n")
   const digest = ("sha256:" + createHash("sha256").update(bytes).digest("hex")) as `sha256:${string}`
   return {
-    source: { kind: "folder", locator: config.file, ecosystem: config.ecosystem, entryName: config.ecosystem === "claude" ? "claude-code-mcp" : "opencode-mcp" },
+    source: { kind: "folder", locator: config.file, ecosystem: config.ecosystem, entryName: config.ecosystem === "claude" ? "claude-code-mcp" : "opencode-mcp-" + path.extname(config.file).slice(1) },
     materialization: "copy",
     nodes: [{ kind: "file", path: file, mode: 0o600, bytes: bytes.length, digest }],
     readFile: async (requested) => {

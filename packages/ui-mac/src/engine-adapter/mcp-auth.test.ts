@@ -91,7 +91,8 @@ describe("#1668 H1 MCP OAuth 完成后等 MCP 离开 pending", () => {
 
 // I-01:登录进行中界面看得到它(contract/mcp-sign-in.ts)—— 取消、粘贴回调地址;调用方中止也把引擎那边的尝试收掉。
 describe("I-01 进行中的 MCP 登录:取消、粘贴回调地址", () => {
-  function pendingEngine() {
+  function pendingEngine(inFlight = false) {
+    const reading = Promise.withResolvers<void>()
     const sent: string[] = []
     let completed: string | undefined
     const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -106,12 +107,18 @@ describe("I-01 进行中的 MCP 登录:取消、粘贴回调地址", () => {
         completed = ((await request.json()) as { code?: string }).code
         return new Response(null, { status: 204 })
       }
+      if (path === "/api/integration/mcp_1/connect/oauth/att_1" && request.method === "GET" && inFlight) {
+        reading.resolve()
+        return new Promise<Response>((_resolve, reject) => {
+          request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true })
+        })
+      }
       if (path === "/api/integration/mcp_1/connect/oauth/att_1")
         return request.method === "DELETE" ? new Response(null, { status: 204 }) : Response.json({ data: { status: completed ? "complete" : "pending" } })
       if (path === "/api/mcp") return Response.json({ data: [{ name: "docs", status: { status: "connected" } }] })
       return new Response(`unexpected ${path}`, { status: 500 })
     }) as typeof globalThis.fetch
-    return { engineFetch: createEngineFetch({ isEngineOrigin: (origin) => origin === ENGINE, fetch }), sent, completed: () => completed }
+    return { engineFetch: createEngineFetch({ isEngineOrigin: (origin) => origin === ENGINE, fetch }), sent, reading: reading.promise, completed: () => completed }
   }
   const signedIn = async () => {
     for (let i = 0; i < 100 && mcpSignIns.list().length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 10))
@@ -149,4 +156,16 @@ describe("I-01 进行中的 MCP 登录:取消、粘贴回调地址", () => {
     expect(sent).toContain("DELETE /api/integration/mcp_1/connect/oauth/att_1")
     expect(mcpSignIns.list()).toEqual([])
   })
+
+  test("aborting while OAuth status is in flight still cancels the engine attempt", async () => {
+    const { engineFetch, sent, reading } = pendingEngine(true)
+    const controller = new AbortController()
+    const call = engineFetch(`${ENGINE}/mcp/docs/auth/authenticate`, { method: "POST", signal: controller.signal })
+    await reading
+    controller.abort()
+    await expect(call).rejects.toThrow()
+    expect(sent).toContain("DELETE /api/integration/mcp_1/connect/oauth/att_1")
+    expect(mcpSignIns.list()).toEqual([])
+  })
+
 })

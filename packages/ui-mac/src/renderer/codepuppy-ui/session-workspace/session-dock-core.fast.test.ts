@@ -551,6 +551,19 @@ describe("elicitation:挑哪一条、能不能交、交什么", () => {
     expect(elicitationFieldValid(name, "")).toBe(false)
   })
 
+  test.each([
+    ["email", "ada@example.com", "not-email"],
+    ["uri", "https://example.com/path", "not a URI"],
+    ["date", "2024-02-29", "2023-02-29"],
+    ["date-time", "2026-11-30T10:00:00Z", "not a date-time"],
+  ] as const)("format %s prevents invalid answers and preserves pattern validation", (format, valid, invalid) => {
+    const field: ElicitationField = { key: "value", type: "string", required: true, format }
+    expect(elicitationFieldValid(field, valid)).toBe(true)
+    expect(elicitationFieldValid(field, invalid)).toBe(false)
+    expect(elicitationFieldValid({ ...field, pattern: "^never$" }, valid)).toBe(false)
+    expect(elicitationComplete([field], { value: invalid })).toBe(false)
+  })
+
   test("数字、选项与多选的边界", () => {
     expect(elicitationFieldValid(FIELDS[1]!, "-1")).toBe(false)
     expect(elicitationFieldValid(FIELDS[1]!, "1.5")).toBe(false)

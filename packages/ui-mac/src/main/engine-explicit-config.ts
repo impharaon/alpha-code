@@ -1,3 +1,5 @@
+import { explicitConfigPath, engineModelsPath, disabledPackageComponents } from "./engine-config-inputs"
+export { explicitConfigPath, engineModelsPath, disabledPackageComponents } from "./engine-config-inputs"
 import { platformLimits } from "./platform-config"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
@@ -25,7 +27,6 @@ import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
 import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../shared/codepuppy-config"
 import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 import { buildCodePuppyModelConfig, engineModelConfig, type CodePuppyModelConfig } from "./codepuppy-models"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import { mergePackageEngineDocument, packageEngineDocument } from "./packages-store/projections"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
 
@@ -35,15 +36,6 @@ export type ExplicitPolicy = { action: string; resource: string; effect: string 
 export type ExplicitCommand = { template: string; description?: string; subagent?: boolean }
 /** main 写进显式层的几样(都出自注入那一次计算)。 */
 export type ExplicitLayer = { policies: ExplicitPolicy[]; commands: Record<string, ExplicitCommand>; skills: string[] }
-
-export function explicitConfigPath(userDataPath: string): string {
-  return layoutPaths(userDataPath).engineConfig
-}
-
-/** 模型底表(#857):与显式文件同目录;main 写,sidecar 以「文件在」判这一代有没有底表。 */
-export function engineModelsPath(userDataPath: string): string {
-  return layoutPaths(userDataPath).engineModels
-}
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
 
@@ -194,11 +186,6 @@ export function watchExplicitSources(input: {
  */
 export function syncExplicitConfig(): void {
   for (const sync of runningWatches) sync()
-}
-
-/** Package state is owned by the ledger root; runtime projections consume the same graph membership. */
-export function disabledPackageComponents(root: string) {
-  return (readRuntimeSnapshot(root)?.packages ?? []).flatMap(pkg => pkg.entries.filter(item => !item.enabled || item.tripped).map(item => ({ kind: item.entry.kind, name: item.hostName ?? item.entry.sourceName })))
 }
 
 /**

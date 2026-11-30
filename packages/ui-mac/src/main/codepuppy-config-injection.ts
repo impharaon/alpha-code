@@ -47,7 +47,7 @@ import { materializeCloudMcpConfig } from "./cloud-sidecar-config"
 import type { ChannelName } from "./catalog-channels"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
 import { publishProviderAllowList } from "../../../ext/src/provider-allow"
-import { disabledPackageComponents, engineModelsPath, explicitConfigPath } from "./engine-explicit-config"
+import { disabledPackageComponents, engineModelsPath, explicitConfigPath } from "./engine-config-inputs"
 import { HUB_READ_ACTIONS } from "../../../ext/src/hub-tools"
 
 // Inject alpha-code's customizations into opencode via OPENCODE_CONFIG_CONTENT. This env var is

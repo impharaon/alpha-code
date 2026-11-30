@@ -25,7 +25,6 @@ import type { EngineFetch } from "../src/main/in-process-engine"
 import { engineProjectTrust } from "../src/main/engine-project-trust"
 import { projectTrustIdentity } from "../src/main/project-trust-truth"
 import { publishRuntimeTrust } from "../../ext/test/runtime-fixture"
-import { reconcileSkillsDerivation, skillsEnabledPath } from "../src/main/ext-receipt-v2"
 import { createNativeSources } from "../src/main/native-sources"
 import { sidecarNativeSources } from "../src/main/sidecar-native-sources"
 import { installEngineBuildRewrites } from "./engine-build-rewrites"
@@ -288,13 +287,6 @@ export function codepuppyEngine(options: HostOptions) {
       }),
     )
   fakeMainPort()
-  // 生产启动对账在 fork 之前按账本发布允许集(ext-install-planner 的 boot reconcile → reconcileSkillsDerivation);
-  // ext 的 MCP 收口读它,读不到即停用一切非云、非项目 MCP(I-11,design v9 §4.4)。用例已经发布过的(账本写或手写的投影)原样留着。
-  if (!fs.existsSync(skillsEnabledPath(globalRoot))) {
-    const derived = reconcileSkillsDerivation(globalRoot)
-    if (!derived.ok) throw new Error(`allow-set publication failed: ${derived.reason}`)
-  }
-
   // 真 ext:2.x 只装目录形式的本地插件,入口 server.js 的 default 导出(packages/core/src/plugin/module.ts)
   const ext = path.join(sandbox.root, `${name}-ext`)
   fs.mkdirSync(ext, { recursive: true })

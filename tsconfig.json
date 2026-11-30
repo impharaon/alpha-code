@@ -2,6 +2,10 @@
   "$schema": "https://json.schemastore.org/tsconfig",
   "extends": "@tsconfig/bun/tsconfig.json",
   "compilerOptions": {
-    "types": ["bun"]
+    "types": ["bun"],
+    "paths": {
+      "@codepuppy/kernel": ["./packages/codepuppy-kernel/src/index.ts"],
+      "@codepuppy/kernel/*": ["./packages/codepuppy-kernel/src/*.ts"]
+    }
   }
 }

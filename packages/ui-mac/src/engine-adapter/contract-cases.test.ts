@@ -144,9 +144,12 @@ const CHECKS: Record<string, (r: Replayed) => void> = {
   },
   "GET /agent": (r) => expect(r.body).toEqual(normalizeAgentList(r.raw(0).data)),
   "GET /command": (r) => {
+    // Parallel catalog requests can finish in any order; identify their real samples by route.
+    const commands = CASES["GET /command"]!.upstream.findIndex((exchange) => exchange.path.split("?")[0] === "/api/command")
+    const skills = CASES["GET /command"]!.upstream.findIndex((exchange) => exchange.path.split("?")[0] === "/api/skill")
     expect(r.body.map((command: any) => [command.name, command.source])).toEqual([
-      ...r.raw(0).data.map((command: any) => [command.name, "command"]),
-      ...r.raw(1).data.map((skill: any) => [skill.id, "skill"]),
+      ...r.raw(commands).data.map((command: any) => [command.name, "command"]),
+      ...r.raw(skills).data.map((skill: any) => [skill.id, "skill"]),
     ])
   },
   "GET /mcp": (r) =>

@@ -1047,11 +1047,11 @@ Schema 的 `codepuppy-protected-files.test.ts` 不在任何 `.gate-tests` 根下
 
 ### 偏离记录
 
-2026-11-30 · tier-matrix 场景宿主的标题按条数改为「AC-01..12 与 AC-14…53 条」，`docs/architecture/codepuppy-authority-registry.json` 两处按标题钉住的登记随之同步（ext authority-registry 判据要求，`8fcf26d064`）；本节改动表未列该文件。证明 7 的文本形状是重建的：R1 收据只给了单位数、含单字符值与两档大小，没给文本，本节用 `"x"+7 个普通字节` 重复。真引擎三例的红证据取自实现后的移除臂（同一用例、只去掉对应行为），不在未改实现上另占一次 gate 槽位（本机队列排满）。读表故障例原断言退出码 7 可见：设计 §5 对 refresh 失败（含进度）走整份隐藏，义务 6 只要求「只有说明、命令照常执行完」，改为判这两点（`88100bdd78`）。
+2026-11-30 · tier-matrix 场景宿主的标题按条数改为「AC-01..12 与 AC-14…53 条」，`docs/architecture/codepuppy-authority-registry.json` 两处按标题钉住的登记随之同步（ext authority-registry 判据要求，`8fcf26d064`）；本节改动表未列该文件。证明 7 的文本形状是重建的：R1 收据只给了单位数、含单字符值与两档大小，没给文本，本节用 `"x"+7 个普通字节` 重复。真引擎三例的红证据取自实现后的移除臂（同一用例、只去掉对应行为），不在未改实现上另占一次 gate 槽位（本机队列排满）。
 
 ### ⑧ 实施收据
 
-- 已核：Claude Opus 5.5 作者自查；开始 2026-11-30 12:02 CST。提交：计划 `fc45946404`；红 `60200635ce` → 实现 `c25dfcef4d`；匹配循环 `e42ccc1421`；红 `199fcda582` → 实现 `d170595f50`；条数 `d2c3d5b7a9`；登记簿 `8fcf26d064`；读表故障例 `88100bdd78`；采样 `69a4f24197`；本收据。红例提交之后未改其断言。
+- 已核：Claude Opus 5.5 作者自查；开始 2026-11-30 12:02 CST。提交：计划 `fc45946404`；红 `60200635ce` → 实现 `c25dfcef4d`；匹配循环 `e42ccc1421`；红 `199fcda582` → 实现 `d170595f50`；条数 `d2c3d5b7a9`；登记簿 `8fcf26d064`；采样 `69a4f24197`；本收据。红例提交之后未改其断言。
 - 红例（未改实现）：util `codepuppy-credentials` 导出缺失，0 pass / 1 fail（`/tmp/i57-red-util.log`）；ext secret-files 13 pass / 3 fail，三条新例都在断言处失败（`/tmp/i57-red-secret-files.log`）；ui-mac sidecar-credentials 与 codepuppy-mcp-secrets 导出缺失，各 0 pass / 1 fail；package-mcp-activation 2 pass / 1 fail，启用路径在回执前就请求了 `debug/location` 与 `mcp`（`/tmp/i57-red-converge.log`）；ext-install-catalog-result 新例 0 pass / 1 fail（`/tmp/i57-red-save-entry.log`）。
 - 步骤结束完整文件：util credentials 14/14；ext secret-files + secret-values + secret-mask 42/42；secret-mask + secret-stream 26/26；ui-mac sidecar-credentials + codepuppy-mcp-secrets + package-mcp-activation 51/51；ext-write-channels 的 catalog 子进程例（28 条）通过。
 - 移除臂（提交后在工作树临时改写、跑具名例、`git restore`，生产文件与 HEAD 一致）：scan 不并入登记值 → secret-files 两例红；单位加 ≥4 字节门槛 → 「however short」红；吞掉读表错误 → 「cannot parse」红；值撤出表即删 → 「leaves the table」红；`replaceSecretBytes` 不重查已被越过的命中 → 重叠例死循环，60 s 硬限 exit 142；流式不重算越过游标的真前缀 → 重叠例红（`x[REDACTED]` ≠ `x[REDACTED]c`）；`savePackageSecrets` 不等 → 保存例红（27 pass / 1 fail）；converge 启用不等 → 红；converge 停用也等 → 扣住时超时红；写盘不推 → codepuppy-mcp-secrets 新例红；sidecar 先回执后发布 → 红；`credentialsPublished` 不等回执 → 红。日志 `/tmp/i57-arm-*.log`。
@@ -1059,6 +1059,13 @@ Schema 的 `codepuppy-protected-files.test.ts` 不在任何 `.gate-tests` 根下
 - 一次扩大相关集：ext register-policy、plugin-host、context-injection、cloud-vision、platform-credential-header、plugin-package-language、ext-imports、secret-values/read/mutations/diff/spool/stream/files/mask 共 426；ext authority-registry 5；ui-mac server.test、codepuppy-config-injection、connector-credential-read、package-admission（含 parity）、install-from-source.test、process-fence-write-sites、process-fence-workspaces、codepuppy-secret-files、plugin-package-accounts、ext-config、package-secret-prerequisite、codepuppy-sidecar-wiring 共 362。均 exit 0。
 - 静态：ui-mac、ext、util typecheck exit 0；改动 TS 的 oxlint 0 warnings / 0 errors；`git diff --check` 通过；`core.hooksPath` 仍为 `.githooks`。
 - gate-files：scoped `CODEPUPPY_TEST_FILES=… bash scripts/assert-gate-files.sh --update` 写回 util codepuppy-credentials 12→14，其余登记不变。
-- 真引擎与场景（编排器 2026-11-30 改令：不经 `gate slot`，直接运行）：tier-matrix 三例（`bun test --max-concurrency 2 --timeout 90000 ./src/main/composer-tier-matrix.engine.cases.ts -t 'protected files (registered credential…|a credential table that cannot be read|a connector token saved while a shell runs)'`）首跑 2 pass / 1 fail：读表故障例断言了退出码 7，而进度的 refresh 在同一窗口失败、整份结果走设计 §5 既有隐藏分支、退出码字段不在；改为只判隐藏与命令执行完（`88100bdd78`，见偏离记录）后 1 pass。official-connectors ipc 场景 1 pass；stored-credentials 真引擎四例 4 pass；采样器 exit 0（`69a4f24197`），fixture-identity 5 pass。
+- 真引擎与场景（编排器 2026-11-30 改令：不经 `gate slot`，直接运行）：tier-matrix 三例（`bun test --max-concurrency 2 --timeout 90000 ./src/main/composer-tier-matrix.engine.cases.ts -t 'protected files (registered credential…|a credential table that cannot be read|a connector token saved while a shell runs)'`）首跑 2 pass / 1 fail：读表故障例的退出码 7 不在——隐藏分支把核实过的执行字段一并丢了；见下面「⑧ 审查 R1 修正」第 3 项。official-connectors ipc 场景 1 pass；stored-credentials 真引擎四例 4 pass；采样器 exit 0（`69a4f24197`），fixture-identity 5 pass。
 - 真引擎移除臂（同上命令、具名一例、`git restore`）：scan 不并入 → AC-14 例红（`model contains a protected value`）；`credentialsPublished` 不等回执 → 保存例红（`live contains a protected value`）；吞掉读表错误 → 读表故障例红；`restoreOfficialConnector` 写后不推 → official ipc 例红。日志 `/tmp/i57-heavy-*.log`。
 - `affected-tests --list`：`affected tests: 235 of 772 test files`。
+
+### ⑧ 审查 R1 修正（FIX-THEN-SHIP）
+
+- 依据：独立审查 R1（Codex，只读，于 `2f85cd0fce`）三项 Major，编排器全部接受；偏离（推送扣在端口上代替 Electron 跨进程竞态）接受，真应用竞态归发布验收；`88100bdd78` 那条偏离不接受、已从偏离记录撤回。按改令不经 `gate slot`、不加新的重例。
+- 第 1、2 项同一原因（收敛轮次与它拥有的回执不对应），一处结构修正 `8a2d2ff08d`：轮次在等回执之前同步取下本轮全部输入（允许集、连接器定义、插件描述与设置、启用时的凭据表），随即等待，之后只应用这份输入，之后的写入归下一轮；一轮还在等回执时到来的同名请求取代它，这一轮放弃等待、不应用启用状态，调用方拿到新一轮结果。红 `d547baea56`（未修前）：同名停用 1 s 内不断开（Received "still waiting"）；等待期间写入的新定义被这一轮应用（detail 为 "Connector could not be applied…"）。修后 package-mcp-activation 5/5。
+- 第 3 项 `7536331ee8`：隐藏分支保留 shellRuntime 核实过的执行字段（exit/signal/timeout/status/shellID）。红 `238373fa35`（未修前）：ext secret-mask 新例无 exit；tier-matrix 读表故障例恢复 `metadata.exit === 7` 后在该处红。修后 secret-mask 21/21，tier-matrix 三例 3/3。
+- 相关检查：ui-mac package-mcp-activation、install-from-source.test、sidecar-credentials、ext-write-channels 共 90；ext secret-mask、register-policy、secret-files 共 162；ui-mac、ext typecheck exit 0。

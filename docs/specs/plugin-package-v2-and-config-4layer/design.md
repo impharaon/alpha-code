@@ -4,8 +4,8 @@ title: 单一插件包格式、单一包账本与桌面四层数据布局 技术
 summary: 桌面 userData 收成四层(settings.json / config.jsonc / credentials/ / state+cache+runtimes),凭据只进 credentials/ 且不再有明文登录令牌;21 套扩展存储收成主进程独占的一份 SQLite WAL 账本 state/packages.db 加按内容寻址的只读包目录,安装 / 更新 / 启停 / 卸载各是一次真事务;插件包格式 = 现有 PluginPackage 文法整体迁入 @codepuppy/kernel 并升为 PluginPackageV2,适配器随迁;alpha-web 只发一份按现有签名链签的 PluginPackageV2 目录,经 vendored 内核校验,不再钉 alpha-code 主进程源码
 kind: tech-design
 status: draft
-spec: ""                 # 内部工作,无 spec。来源:impharaon/alpha-work INT-mcp-and-plugin-platform I-08、I-10 与 INT-unified-config I-05(owner 2026-11-30 U-02)
-spec_version: ""
+spec: "spec.md"
+spec_version: "0（draft，待 owner 批准）"
 review:
   rounds: 2              # 第 1 轮 REVISE(6B/4M/4m,eb6e97c656);第 2 轮聚焦复审 REVISE(4B/3M/5m,0faf7e5644),本版逐条处置,待复核
   reviewed_sha: "0faf7e5644"
@@ -20,20 +20,21 @@ last_reviewed: 2026-11-30
 
 ## 1. 基线
 
-- Spec:无。三项都是内部架构工作(用户可见行为只有 §4.7 的一处,见 R8,与 R1 的首启结果),按派发书不建 spec;授权来源
-  [INT-mcp-and-plugin-platform @9fdabe4](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/INT-mcp-and-plugin-platform.md)
-  I-08、I-10 与 [INT-unified-config @9fdabe4](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/INT-unified-config.md)
+- Spec:[SPEC-plugin-package-v2-and-config-4layer v0](spec.md)（draft，待 owner 批准），覆盖安装生命周期、四层配置与 R1 首启结果；本设计保持 `status: draft`。授权来源
+  [impharaon/alpha-work:INT-mcp-and-plugin-platform @9fdabe4](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/INT-mcp-and-plugin-platform.md)
+  I-08、I-10 与 [impharaon/alpha-work:INT-unified-config @9fdabe4](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/INT-unified-config.md)
   I-05(owner 2026-11-30 U-02「批准」;I-05 原文「仅确认意图方向,待后续立规格/工单」)。规模 L。
 - 覆盖:I-05 四层布局、原子写 + `0600`、凭据与普通配置物理隔离、不再明文落 `refreshToken`;I-08 单一 IR、薄适配器、单一账本取代
   21 套存储与 `ext-transaction.ts` / `tx.lock` / CAS GC、卸载走事务;I-10 alpha-web 目录契约四合一、消费同一校验器、废除 8 读方钉死。
 - 不覆盖(相邻、各自另有设计):I-09 主进程直推 `ExtensionRuntimeSnapshot` 与统一沙盒派生器;I-06 OpenCode JS/TS 运行时插件的装载与四道护栏
   的执行(本设计只给它们在 IR、账本与 sidecar→主进程上报通道里的表示,§4.2 / §4.3 / §4.5);I-05(MCP 平台意图)三生态转换规则本身;
-  INT-unified-config I-02 端点注册表。
+  impharaon/alpha-work:INT-unified-config I-02 端点注册表。
 - 背景:审计 [Scope 16 §3](https://github.com/impharaon/alpha-work/blob/7ecd2f3af66eb188620352328d0967dba66b1eb3/governance/audits/2026-11-30-full-portfolio/scope-16-mcp-plugin-ecosystem-audit.md)、
   [Scope 13 H-7/H-8/H-9/M-3](https://github.com/impharaon/alpha-work/blob/7ecd2f3af66eb188620352328d0967dba66b1eb3/governance/audits/2026-11-30-full-portfolio/scope-13-unified-configuration.md);
   ADR-019、ADR-028、ADR-040、ADR-044、ADR-048;已批设计 DESIGN-stored-credentials-fence、DESIGN-engine-config-fence、
   DESIGN-upgrade-extension-manifest、DESIGN-upgrade-bootstrap-config(本设计与它们的交界与改动逐条在 §10)。
 - 本版是第 2 轮审查后的修订:第 1 轮 finding B1–B6 / M1–M4 / m1–m4 与第 2 轮 finding R2-B1–B4 / R2-M1–M3 / R2-m1–m5 及跨设计对齐一条,处置逐条在 §10 下表。
+- 已裁决的长期决定登记在 [ADR-052](../../../.claude/rules/adrs/ADR-052-plugin-package-v2-and-config-4layer.md)；桌面独立身份、会话迁移与源保留边界由 [ADR-053](../../../.claude/rules/adrs/ADR-053-data-sovereignty-independent-roots.md)及 [S14 设计](../../design/data-sovereignty-migration-i45.md)持有。ADR accepted 不代替规格批准或实现证据。
 
 ## 2. 地面真相
 
@@ -137,7 +138,7 @@ last_reviewed: 2026-11-30
 
 ### 4.1 `<userData>` 四层布局与旧文件去向
 
-`<userData>` 即每渠道一份的 Electron userData(P-01)。`<appData>/codepuppy-state` 整棵退役(R2),居民去向在下表。
+`<userData>` 即每渠道一份的 Electron userData(P-01)，独立身份取 S14 §4.1 的 U。S14 先把有资格的旧桌面来源复制到新 U，本节布局转换与清理只操作新 U 内副本；旧共享桌面根、旧会话源库及 S14 原始一致快照保留。`<appData>/codepuppy-state` 的扩展存储按 R2/§5 分渠道退役，居民去向在下表。
 
 ```
 <userData>/
@@ -176,7 +177,7 @@ last_reviewed: 2026-11-30
   opencode/(引擎 W3 锁)、chat-archive-cursor.json
 ```
 
-旧 → 新。「删」= 新版本首次启动由 §5 的一次性清理删除;「改名」只在 R1 选 1A 时发生、选 1B 时同样是「删」(§10 R1):
+旧 → 新。「删」= 新版本首次启动由 §5 的一次性清理删除（受上文 S14 源保留边界约束）；R1 已选 1A，表中 1B 仅为历史方案对照，不是实现分支(§10 R1)：
 
 | 旧位置 | 去向 |
 | --- | --- |
@@ -214,7 +215,7 @@ last_reviewed: 2026-11-30
 | `codepuppy-state/connector-config/<env>/…`、`connector-secrets/<env>/…` | `state/connectors/…`、`credentials/connectors/…`;旧根删 |
 | `<project>/.codepuppy/installs.json` | `packages.db`(项目作用域行,§4.3);旧文件删(该项目首次被打开时) |
 | `<project>/.codepuppy/codepuppy.jsonc` | 不动(用户 / 仓库所有);安装器只在其中维护本账本投影出的条目(§4.5) |
-| 引擎数据目录(会话库、`auth.json` 处置等) | 不动(OpenCode 权威,ADR-047 第 2 层) |
+| 引擎数据目录(会话库、`auth.json` 处置等) | 由 S14 §4.3/§5 一次复制至独立根并保留源；ADR-053 局部取代 ADR-047 的共享根后果，不由本设计清理 |
 
 路径的唯一来源:`user-data-layout.ts` 改为导出四层路径函数 `layoutPaths(userDataPath): LayoutPaths`(字段与上树一一对应,含上表「根下保留」
 各项的名字,供一次性清理与 `data-clear` 判定),仍保持零依赖(其 AC8 不变)。任何模块不得自行拼上述路径。`codepuppy-environment.ts` 退化为
@@ -548,7 +549,7 @@ export function credentialLayout(input: { userDataPath: string; officialRuntimeP
 | `credentials/secrets/` | 引擎凭据表 inline 来源 | 今天 `codepuppy-secrets/` 的语义 |
 | `credentials/mcp/<server>/<txId>/<secretId>` | 包内被 MCP 条目引用的密钥 | 明文 0600;`rel[0] = <server>` = 投影进 `mcp.servers` 的键(P-13 判据不变);代目录名 = 写它的 tx 的 `txId` |
 | `credentials/packages/<packageKey>/<txId>/<secretId>` | 包内被 hook / lsp / monitor / 选项等非 MCP 消费方引用的密钥 | 明文 0600;进表为 `use: { kind: "package"; key: <packageKey> }` |
-| `credentials/codepuppy.env` | 用户手写的 BYOK 密钥文件 | 只接受 INT-unified-config I-01 的 BYOK 前缀白名单键,其余键忽略并记名字 |
+| `credentials/codepuppy.env` | 用户手写的 BYOK 密钥文件 | 只接受 impharaon/alpha-work:INT-unified-config I-01 的 BYOK 前缀白名单键,其余键忽略并记名字 |
 
 - **一个 `SecretNeed` 按消费方落位**:被某 MCP 条目引用 ⇒ 在该条目的 `mcp/<server>/<txId>/` 下写一份;被非 MCP 条目或 `options` 引用 ⇒ 在
   `packages/<packageKey>/<txId>/` 下写一份;两类都有则两处各一份(同一值)。`package_secrets` 每处一行。
@@ -659,8 +660,8 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 
 **一次性清理**(新布局首次启动,在 `recover()` 之前、任何四层读写之前):判据 = `<userData>/state/packages.db` 不存在。
 
-1. 若 R1 选 1A:对 §4.1 表标「1A 改名」的四项,在新位置不存在时 `renameSync(旧, 新)`(同卷;`auth` 只在内容为 `{ v: 1, enc }` 时改名);失败记一行、继续。
-2. 删除 §4.1 表中标「删」的 `<userData>` 下全部旧位置(R1 选 1B 时连同上一步的四项)。
+1. R1 已选 1A：对 §4.1 表标「1A 改名」的四项,在新位置不存在时 `renameSync(旧, 新)`(同卷;`auth` 只在内容为 `{ v: 1, enc }` 时改名);失败记一行、继续。
+2. 删除 §4.1 表中标「删」的新 `<userData>` 下旧位置，不清理 S14 保留的旧共享来源。
 3. `<appData>/codepuppy-state`(三渠道共用的旧 base)。按环境分文件的目录集合记为 **E** = `mcp-servers/`、`custom-providers/`、`project-trust/`、
    `fence-workspaces/`、`endpoint-route/`、`connector-config/`、`connector-secrets/`、`egress-grants/`(P-15)。
    - (a) 只删本环境的部分:递归删 `env/<本环境>/`;删 E 中每个目录里属于本环境的条目 —— `<env>.json`、`<env>`、`<env>/`、
@@ -769,7 +770,7 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 | R9 sidecar 永不打开 `packages.db`;它需要的一切经 `ExtensionRuntimeSnapshotV1` 投影,它要写的(崩溃上报)经 `package.crash` 消息交主进程 | P-08、P-17 |
 | R10 alpha-web 以 vendored tarball + 锁文件完整性消费内核,不做 npm 公共发布;ECS 远端不依赖内核 | P-10、P-21 |
 | R11 目录按包携带 `minKernelRevision`,取代整份目录严格拒绝,消除双 PR 窗口 | P-10;ADR-028 §3 的严格性在包级保留 |
-| R12 ADR-040「任何安装路径不写 `plugin[]`、不在引擎进程内跑第三方代码」与 I-06 选 B 的冲突不在本设计;本设计只在 IR / 账本 / 上报通道里表示 `hostCode`、`opencode-plugin` 条目与授权,不新增装载路径 | INT-mcp-and-plugin-platform U-03;ADR-040 判据① |
+| R12 ADR-040「任何安装路径不写 `plugin[]`、不在引擎进程内跑第三方代码」与 I-06 选 B 的冲突不在本设计;本设计只在 IR / 账本 / 上报通道里表示 `hostCode`、`opencode-plugin` 条目与授权,不新增装载路径 | impharaon/alpha-work:INT-mcp-and-plugin-platform U-03;ADR-040 判据① |
 | R13 条目上限沿用现行信封的 32,不另定;ADR-040 后果 6 实测最大 25,已在界内 | `codepuppy-package-envelope-v1.schema.json:68-70` |
 | R14 「state/ 可重建」措辞订正:I-05 原文的「可重建」只适用于 `cache/` 与 `runtimes/`;`state/` 是应用自写、不手改的状态,丢失等于丢装过的扩展,但不丢配置与凭据 | I-05 原文 |
 | R15 IR 不另造:`PluginPackageV2` = 现行 `PluginPackage` v1 迁入内核 + 身份 / 要求 / 归属 / 宿主代码风险 / `bundled` 来源 / `opencode-plugin` 条目的增量 | P-16;CLAUDE.md 原则 6「复用现有权威」 |

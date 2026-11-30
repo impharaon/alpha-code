@@ -1,6 +1,7 @@
 // REQ-125 C7:composer dock 的纯逻辑核(typed 数据 → UI 判定,零 DOM)。
 
 import type { Message, ModelV2Info, QuestionInfo, QuestionRequest, Session, Todo } from "../../../engine-adapter/contract/v1"
+import type { ElicitationField, ElicitationValue, McpElicitationRequest } from "../../../engine-adapter/contract/elicitation"
 import type { TimelineTurnWait } from "../session-timeline/timeline-model"
 
 /**
@@ -72,6 +73,73 @@ export function turnWaitOf(input: {
 /** 头部挂起提问:只认携带至少一条完整问题的请求。 */
 export function headPendingQuestion(requests: readonly QuestionRequest[] | undefined): QuestionRequest | undefined {
   return requests?.find((request) => Array.isArray(request.questions) && request.questions.length > 0)
+}
+
+// ── I-01:MCP 服务端要用户输入(交互照上游 packages/app 的 SessionElicitationDock)────────────────────────────────────
+
+/** 当前会话要回答的那一条:先认本会话的,再认这个目录里不归会话的("global",连接或列工具时问的)。 */
+export function headPendingElicitation(requests: readonly McpElicitationRequest[], sessionID: string) {
+  return requests.find((request) => request.sessionID === sessionID) ?? requests.find((request) => request.sessionID === "global")
+}
+
+/** 草稿:文本与数字存原文(半截的「-」不丢),开关存布尔,多选存值列表;网址字段没有草稿。 */
+export type ElicitationDraft = Readonly<Record<string, string | boolean | readonly string[]>>
+
+export function elicitationDraft(fields: readonly ElicitationField[]): ElicitationDraft {
+  return Object.fromEntries(
+    fields.flatMap((field): Array<[string, string | boolean | readonly string[]]> => {
+      if (field.type === "string") return [[field.key, field.default ?? ""]]
+      if (field.type === "number" || field.type === "integer") return [[field.key, field.default === undefined ? "" : String(field.default)]]
+      if (field.type === "boolean") return [[field.key, field.default ?? false]]
+      if (field.type === "multiselect") return [[field.key, [...(field.default ?? [])]]]
+      return []
+    }),
+  )
+}
+
+/** 这一格能不能交:必填有值、文本合 `pattern` 与长度、数字是数且在范围、多选个数在范围。引擎仍会再判一次(core/src/form.ts)。 */
+export function elicitationFieldValid(field: ElicitationField, value: string | boolean | readonly string[] | undefined): boolean {
+  if (field.type === "external" || field.type === "boolean") return true
+  if (field.type === "multiselect") {
+    const picked = Array.isArray(value) ? value : []
+    if (picked.length === 0) return !field.required
+    return picked.length >= (field.minItems ?? 0) && picked.length <= (field.maxItems ?? Infinity)
+  }
+  const text = typeof value === "string" ? value.trim() : ""
+  if (!text) return !field.required
+  if (field.type === "string") {
+    if (text.length < (field.minLength ?? 0) || text.length > (field.maxLength ?? Infinity)) return false
+    if (field.options?.length && !field.options.some((option) => option.value === text)) return false
+    if (field.pattern === undefined) return true
+    // 与引擎同一判法(JSON Schema 的 pattern 不自动加首尾锚);写错的正则引擎也拒,这里一样交不了。
+    try {
+      return new RegExp(field.pattern).test(text)
+    } catch {
+      return false
+    }
+  }
+  const number = Number(text)
+  if (!Number.isFinite(number) || (field.type === "integer" && !Number.isInteger(number))) return false
+  return number >= (field.minimum ?? -Infinity) && number <= (field.maximum ?? Infinity)
+}
+
+export function elicitationComplete(fields: readonly ElicitationField[], draft: ElicitationDraft) {
+  return fields.every((field) => elicitationFieldValid(field, draft[field.key]))
+}
+
+/** 交给引擎的答案:网址字段 = 已完成;没填的可选格不带。 */
+export function elicitationAnswer(fields: readonly ElicitationField[], draft: ElicitationDraft): Record<string, ElicitationValue> {
+  return Object.fromEntries(
+    fields.flatMap((field): Array<[string, ElicitationValue]> => {
+      if (field.type === "external") return [[field.key, true]]
+      const value = draft[field.key]
+      if (field.type === "boolean") return [[field.key, value === true]]
+      if (field.type === "multiselect") return Array.isArray(value) && value.length ? [[field.key, [...value]]] : []
+      const text = typeof value === "string" ? value.trim() : ""
+      if (!text) return []
+      return [[field.key, field.type === "string" ? text : Number(text)]]
+    }),
+  )
 }
 
 /**

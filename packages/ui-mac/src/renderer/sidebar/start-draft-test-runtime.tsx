@@ -126,6 +126,7 @@ const projects: CodePuppyProjectsApi = {
   createSession: async () => undefined,
   startChat: async () => undefined,
   sdk: () => undefined,
+  engineRequest: () => undefined,
   renameSession: async () => true,
   deleteSession: async () => true,
   copySession: async () => undefined,

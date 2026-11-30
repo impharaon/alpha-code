@@ -89,6 +89,10 @@ app.setPath("userData", userData)
 app.setPath("sessionData", join(E, "session"))
 app.setPath("logs", join(E, "electron-logs"))
 app.dock?.hide()
+// This host has no window of its own. Electron quits when its last window closes unless someone listens here; the product's
+// Chromium render opens and destroys an offscreen window per HTML/design render, which ended the 2026-11-30 run mid-H1. (The
+// desktop app always keeps its main window: on macOS closing the last one only hides it, windows.ts #1753.)
+app.on("window-all-closed", () => {})
 
 const hostLog = join(E, "host.log")
 const log = (line: string) => {
@@ -533,16 +537,24 @@ async function offscreen<T>(url: string, width: number, height: number, offline:
   })
   ses.webRequest.onCompleted(filter, (details) => loaded.push(`${details.statusCode} ${details.url}`))
   const window = new BrowserWindow({ show: false, width, height, useContentSize: true, paintWhenInitiallyHidden: true, webPreferences: { offscreen: true, session: ses, sandbox: true, contextIsolation: true, nodeIntegration: false } })
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
     if (offline) {
       window.webContents.debugger.attach("1.3")
       await window.webContents.debugger.sendCommand("Network.enable")
       await window.webContents.debugger.sendCommand("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 })
     }
-    await window.loadURL(url)
-    const size = (await window.webContents.executeJavaScript(READY)) as { width: number; height: number }
-    return { size, external, loaded, value: await work(window) }
+    // In this windowless host offscreen painting has been seen to stall (2026-11-30 H1: the product's own Chromium render failed
+    // and this check never returned); a stalled check becomes a scoring error instead of holding the run.
+    const stalled = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`offscreen check of ${url} did not finish within 120 s`)), 120_000)))
+    const checked = (async () => {
+      await window.loadURL(url)
+      const size = (await window.webContents.executeJavaScript(READY)) as { width: number; height: number }
+      return { size, external, loaded, value: await work(window) }
+    })()
+    return await Promise.race([checked, stalled])
   } finally {
+    clearTimeout(timer)
     window.destroy()
   }
 }

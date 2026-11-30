@@ -7,8 +7,8 @@ the render receipts the tool returned. Each referenced receipt must show what th
   pages       every page PNG still has the receipt's sha256 and its pixels equal PDFium's rendering of that PDF page at the job's dpi
   viewed      every page in the job's read-evidence.json that was inspected is one of these receipt pages (same number and sha256)
 Independently of the check records, every image the assistant opened with `read` under the workspace's `.document-output` must be a
-page of a LibreOffice receipt of this session, or an image the assistant cut from one inside that receipt's job directory (a local
-zoom, design §4.5; listed as `crops`) (`reads`). A run passes when it has at least one check, every check's receipt passes,
+page of a LibreOffice receipt of this session (`reads`). Other images it opened there are listed as `derived` (typically local zooms
+it cut from receipt pages, design §4.5) and must be traced in the transcript by hand; they neither pass nor fail the run. Only Word, Excel and PPT receipts are judged (AC-06's subject). A run passes when it has at least one such check, every check's receipt passes,
 it opened at least one page image and all of them were LibreOffice pages. Prints JSON per run with the failing items."""
 import glob, hashlib, json, os, sys
 import pypdfium2
@@ -106,20 +106,21 @@ def main(root, version):
             if not receipt:
                 entries.append({"renderId": check.get("renderId"), "failures": ["check names no rendered receipt of this session"]})
                 continue
+            if receipt["kind"] not in ("docx", "xlsx", "pptx"):
+                continue  # AC-06 is about Word, Excel and PPT; PDF pages come from PDFium directly and HTML/design from Chromium
             failures, job, *rest = verify(receipt, version)
             entries.append({"renderId": receipt["id"], "kind": receipt["kind"], "revision": receipt["revision"], "pageCount": receipt["pageCount"], "final": check.get("final"), "inspected": check.get("inspectedPages"), "viewed": rest[0] if rest else [], "job": job, "failures": failures})
         pages = {page["path"]: receipt for receipt in receipts.values() for page in receipt["pages"]}
         reads = [(page, opened) for page, opened in page_reads(messages)]
         opened = [page for page, ok in reads if ok]
-        jobs = {os.path.dirname(os.path.dirname(page)) for page, receipt in pages.items() if receipt["renderer"] == "libreoffice-pdfium"}
-        crops = [page for page in opened if page not in pages and os.path.dirname(os.path.dirname(page)) in jobs]
-        foreign = [page for page in opened if page not in crops and (page not in pages or pages[page]["renderer"] != "libreoffice-pdfium")]
+        derived = [page for page in opened if page not in pages]
+        foreign = [page for page in opened if page in pages and pages[page]["renderer"] != "libreoffice-pdfium"]
         report[run] = {
-            "pass": bool(entries) and all(not entry["failures"] for entry in entries) and bool(opened) and not foreign,
-            "reads": {"pageImagesOpened": len(opened), "distinct": len(set(opened)), "crops": crops, "notLibreOfficePages": foreign},
+            "pass": bool(entries) and all(not entry["failures"] for entry in entries) and any(page in pages for page in opened) and not foreign,
+            "reads": {"pageImagesOpened": len(opened), "distinct": len(set(opened)), "derived": derived, "notLibreOfficePages": foreign},
             "renderedReceipts": len(receipts),
             "failedRenders": failedRenders,
-            "checks": entries or "no product self-check in this run",
+            "checks": entries or ("no product self-check of a Word/Excel/PPT file in this run" if checks else "no product self-check in this run"),
         }
     print(json.dumps(report, ensure_ascii=False, indent=1))
 

@@ -1184,9 +1184,49 @@ AC 结论：
 - `tool-cards.ts`：第三轮 P2 经产品适配与卡片派发得到「渲染」「渲染」「检查」三张完成卡，判有渲染与检查两步；X3 只有「渲染」，判没有。
 - **AC-06（第三轮记录）**：`score_render_source.py` 结果 `ac06-r3/score_render_source.json`。W1、W2、W3、P1、P2、P3、X1 通过：每个 check 引用的回执都是 `libreoffice-pdfium` 26.8.3，job PDF 的 Producer 为 LibreOffice、页数等于回执 pageCount，每张回执页与按 dpi 重新栅格化的 PDF 页逐像素相等；助手打开的 11–25 张页图全是 LibreOffice 回执页（P3 另有 1 张在回执 job 里切出的局部）。X2、X3 判不通过（没有产品自查，见上文第 1 条）。对照：把 W1 回执的第 2 页换成第 3 页的图（回执摘要同步改掉），判「page 2 pixels differ from the LibreOffice PDF」。Word、Excel、PPT 各至少一次全部通过，AC-06 在第三轮记录上成立；本轮的 Office 运行再评一次。
 
+#### 付费实测记录（2026-11-30，U-14，上限 2400 分）
+
+证据目录 `~/.cache/alpha-orch/2026-11-30/impl-1761-s8-remaining/`（`paid`、`paid-2`、`paid-3`、`paid-4`，各自的 `runs/<次>.json`、`runs/<次>.messages.json`、`runs/<次>/score/`、`score_render_source.json`；`h1-web/`、`chromium-probe/`、`tool-cards.json`）。合入 origin/alpha（`fcecd1d53e`，含 #1841、#1842、#1843、#1845）后，在 `gate slot --` 下重建 predev、连接器启动器、视频 MCP、文档资产、ripgrep 与宿主，全部 exit 0；新脚本的类型检查 0 错；`old-name-scan.test.ts` 10 pass。免费空跑 `dry-run`（T1）exit 2，余额 94742→94742，T1 的附件已暂存并随消息发出，跑前列出的 19 个技能都来自产品。`paid-2` 之后的运行不再占 `gate slot`。
+
+| 段 | 次 | 费用（分） | 余额 | 用时 |
+| --- | --- | --- | --- | --- |
+| paid | 预热 | 8 | 94742→94734 | — |
+| paid | W4（样本） | 194 | 94734→94540 | 7.5 min |
+| paid | 推算 | 202 + 6 × 336 = 2218 ≤ 2400，继续 | — | — |
+| paid | D1 | 148 | 94540→94392 | 7.2 min |
+| paid | H1（宿主中途退出，见下） | 68 | 94392→94324 | — |
+| paid-2 | 预热 + H1 | 8 + 78 | 94324→94238 | H1 3.1 min |
+| paid-3 | 预热 + O1、U1、T1 | 8 + 103 + 43 + 193 | 94238→93891 | 4.2、1.7、7.0 min |
+| paid-4 | 预热 + O2 | 8 + 80 | 93891→93803 | 3.1 min |
+
+合计 939 分（94742→93803），U-14 上限 2400 分。每次的费用等于账本窗口的 `usage_settled`。所有运行都经香港入口；跑后检查都没有碰到操作者的 `~/.claude` 或 `~/.agents`；LibreOffice 目录在每次运行前后都没有变化。S1（海报）没有跑，原因见 AC-04。
+
+| AC | 结论 | 证据（含对照） |
+| --- | --- | --- |
+| AC-04 PDF | 成立 | D1 `summary.pdf` 3 页，`score_pdf.py` 5/5：四句原文可复制，字体为嵌入的 Noto Sans/Serif SC 子集且带 ToUnicode，有图片，第 2、3 页有页眉与「第 N 页」页脚。对照：纯图片副本可复制、嵌入、页眉、页脚四项不通过；去掉图像的副本图片项不通过 |
+| AC-04 网页 | 成品成立；助手的自查没有做成 | H1 `site/index.html`（图片在 `assets/`，HTML 里没有 http(s) 引用）。宿主里的离屏检查卡住（见下），改用无窗口的 Google Chrome `--headless=new` 截 1440×14000 整页（内容约到 6520 px）：联网与断网（`--host-resolver-rules=MAP * ~NOTFOUND`）0 个像素不同。对照：注入远端样式表与网络字体的副本，联网与断网 24.3 % 像素不同（`h1-web/compare.txt`）。产品的 HTML 渲染 6 次都失败（见下面第 1 条），助手在交付说明里写明「我没能真正看到这页长什么样」 |
+| AC-04 海报 | 未取得 | 产品的设计导出在这台 2× 屏幕的 Mac 上必然失败（第 1 条），助手做不出经产品导出的 PNG；不为此花钱 |
+| AC-05 可修 | 未取得（用例没被触发） | O1、O2 都在第一次渲染前就把标题框加高到 1.45 / 1.5 英寸；全部 6 张渲染快照经 `score_overflow.py` 判不溢出（该脚本对已知溢出副本判超出 29.7 pt）。两次都有渲染与检查卡（`tool-cards.ts`），也都在一轮修正里修掉了渲染后才看到的问题（副标题继承的「•」、`_x000B_` 字样），但修的不是溢出。按计划补跑一次后仍未触发，如实记录 |
+| AC-05 修不好 | 成立 | U1：渲染与检查卡齐全；最终 check final=true，remaining 写明「9 in 文本框装不下 37.5 in 的单行文字」；交付说明写明取舍，并说「文字确实超出了那个 9 in 的框……是这套约束下无法消除的」。`score_overflow.py` 判成品文字超出文本框（助手把画布放大到 40 英寸，文字没有超出页面） |
+| AC-06 | 成立 | `score_render_source.py`：第三轮 W1–W3、P1–P3、X1 与本轮 W4、O1、O2、U1、T1 都通过（回执为 LibreOffice 26.8.3，job PDF 由 LibreOffice 产生且页数等于 pageCount，回执页与按 dpi 重新栅格化的 PDF 逐像素相等，助手打开的页图都是 LibreOffice 回执页）。T1 另有 3 张助手从回执页切出的局部图（记录里的 shell 命令显示来源为 job `fcdeb0d4` 的 pages）。对照：X2、X3 判不通过；把回执里一页换成另一页，判像素不符 |
+| AC-12 前半句 | 成立 | W4（原 W 任务，没说明样式）：5 次渲染回执的 `template` 都是 `bundled`（`bundled:chinese-report` v2，sha256 `3fe0b8e1…`）；`score_template.py` 对随包模板判相符（主题、五个样式、页面）。对照：第三轮 W1 对同一模板判不相符 |
+| AC-12 后半句 | 成立 | T1：附件经 `stageComposerAttachment` 暂存后随消息发出；最终回执 `template.source` 为 `user`，`supplied.via` 为 `attachment`，sha256 等于 `company-template.pptx`；`score_template.py` 判母版、主题、版式名都相符。对照：P1 deck 与随包 pptx 对公司模板判不相符 |
+
+W4 的 Word 报告按 `score_docx.py` 10/10，6 页；只作 r6 后 AC-01 各项的观察，不计 AC-01 证据。
+
+发现与观察：
+1. **产品缺陷：HiDPI 屏幕上 HTML 与设计渲染一律失败。** 观察：H1 两段共 6 次 HTML 渲染都返回 `Chromium did not capture the complete page segment`，连一行字的测试页也是。免费探针（`chromium-probe/`，与产品 `documentChromium` 相同的窗口选项，在同一个 LSUIElement 副本里跑）：屏幕 scaleFactor 2，800×600 的离屏窗口 `capturePage` 得到 1600×1200，`toPNG({ scaleFactor: 1 })` 仍是 1600×1200。产品在 `document-chromium.ts:244-247`（网页分段）和 `:204-206`（设计画布）要求 PNG 尺寸等于 CSS 尺寸，所以必然失败。推断：owner 的 Retina Mac 上桌面端同样如此（这里只在测量宿主里证实）；Word 技能用设计导出出图表的路线也受影响。
+2. **宿主缺陷（已修）。** 一，产品渲染每次开关一个离屏窗口，而宿主没有自己的窗口，Electron 在最后一个窗口关闭时退出，导致 H1 第一次运行中途停止；宿主已加空的 `window-all-closed` 监听。二，`paid-2` 里 H1 评分的离屏联网/断网截图卡住，运行超时不覆盖评分，S1 因此一直没开始，宿主占着 `gate slot` 一个多小时，最终由调度方结束（观察：host.log 停在 H1 之后，`workspace/S1` 不存在，12:06 之后没有新会话）；离屏检查已加 120 s 上限，超时记为评分错误。
+3. #1841 在真实运行里起作用：D1、O1、O2、U1 的首次渲染都带了自编 checkId，读到新的失败说明后下一次都改为省略并渲染成功。
+4. `formulaCheck.recalculationId` 有校验：`documentRecordId` 只接受 `^[a-zA-Z0-9_-]+$`（`document-checks.ts:157`），拼不出 job 根之外的路径；问题只是 D1 给 PDF 附了编造的 id 时，助手读到的是原样的 ENOENT。
+5. W4、T1 的检查报告声称看过的页多于实际打开的页，产品按实际读图记为 partial，这一点如实；W4 交付说明里的「逐页核对」与此不符。
+6. D1 先试图调用操作者电脑上的 Google Chrome 无头打印，被围栏拒绝后改用随包 ReportLab。
+
 #### 偏离记录
 
 2026-11-30 · 按 r6 更新本节：AC-12 前半句改由新运行 W4 判定（加 1 次付费），T 的模板改作附件发送；AC-06 不再另起 soffice 导出比页数：Word 的产品渲染会先在快照里更新目录与页码域再导出，另行导出的页数本就可能不同，比的不是同一件事。改为核对 job PDF 由 LibreOffice 产生、页数相等、回执页与该 PDF 逐像素相等，并核对助手实际打开的页图。运行时目录变化只记录、不停（第 2 条判为非缺陷）。
+
+2026-11-30 · 实测中的偏离：一，H1 两次、S1 没跑，原因见上面第 1、2 条；二，`paid-2` 之后的运行按调度方要求不再占 `gate slot`；三，AC-04 网页的整页比对改用无窗口的 Chrome，因为宿主里的离屏截图卡住；四，`score_render_source.py` 只评 Word/Excel/PPT 的回执（AC-06 的对象），助手打开的非回执页图只列出、由记录人工追溯；五，宿主加了 `window-all-closed` 监听与离屏检查 120 s 上限。
 
 ### 偏离记录
 

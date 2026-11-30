@@ -103,6 +103,7 @@ async function locateProgram(
   platform: NodeJS.Platform,
   developerDirectory: () => Promise<string | undefined>,
 ) {
+  if (path.isAbsolute(program)) return executableFile(program, platform === "win32") ? realpathSync(program) : undefined
   if (!/^[A-Za-z0-9._-]+$/.test(program)) return undefined
   const windows = platform === "win32"
   const search = Object.entries(environment).find(([key]) => (windows ? key.toUpperCase() === "PATH" : key === "PATH"))?.[1] ?? ""

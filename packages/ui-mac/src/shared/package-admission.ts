@@ -27,7 +27,8 @@ export type PackageSourceV1 =
     }
   | { kind: "npm"; ecosystem: "opencode"; name: string; version: string; integrity: string }
   | { kind: "created" }
-  | { kind: "local-folder" }
+  | { kind: "local-folder"; path?: string }
+  | { kind: "git"; repository: string; ref?: string; commit: string; path: string }
 
 
 /** Installed package account view: declarations and presence/status only, never secret references. */

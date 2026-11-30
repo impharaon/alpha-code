@@ -2,7 +2,7 @@ import type { ConnectorLaunchApi } from "../../../util/src/codepuppy-connector-l
 import type { DirectoryAccessDescriptionInput, DirectoryAccessDescription, DirectoryWriteApproval, DirectoryWriteApprovalResult } from "../shared/directory-write-approval"
 import type { NetworkEgressApi } from "../shared/network-egress-wire"
 import type { SourceSearchResultV1, PreparePluginSourceInputV1, PreparePluginSourceResultV1 } from "../main/plugin-sources"
-import type { InstallRequestV1, InstallOutcomeV1 } from "../shared/plugin-install"
+import type { InstallRequestV1, InstallOutcomeV1, PackageUpdateCheckV1 } from "../shared/plugin-install"
 import type { DesktopMenuAction } from "@opencode-ai/app/desktop-menu"
 import type { WslServersPlatform } from "@opencode-ai/app/wsl/types"
 import type { UpdaterState } from "@opencode-ai/app/updater"
@@ -1198,6 +1198,10 @@ export type ElectronAPI = {
     onSourcesSearchProgress: (callback: (requestId: string, result: SourceSearchResultV1) => void) => () => void
     preparePluginSource: (input: PreparePluginSourceInputV1) => Promise<PreparePluginSourceResultV1>
     installFromSource: (request: InstallRequestV1) => Promise<InstallOutcomeV1>
+    /** Compares installed packages with where each came from; an `available` row names the install that upgrades it. */
+    checkPackageUpdates: (packageId?: string) => Promise<PackageUpdateCheckV1[]>
+    /** Programs the candidate's connectors / language servers start that this computer lacks (empty when none or unknown). */
+    preflightPackageSource: (candidateId: string) => Promise<string[]>
     /** REQ-234 `#1529`:「待重载」的原因变了(重载请求 / ext 报告 / 引擎连上或断开)—— 重读 `hubView`。返回退订函数。 */
     onHubViewChanged: (cb: () => void) => () => void
   }

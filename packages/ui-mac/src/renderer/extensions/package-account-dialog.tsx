@@ -18,6 +18,22 @@ function tokenUrl(packageId: string, source: InstalledPackageV1["source"]) {
   if (source?.kind === "mcp-registry" && source.serverName === "io.github.github/github-mcp-server") return GITHUB_TOKEN_URL
 }
 
+/**
+ * Where a token is issued, for any package that says so: the first https address in the description of a sensitive
+ * setting. The text is the package's own, so it is shown as a plain link to that host and never opened automatically.
+ */
+function declaredTokenUrl(items: readonly { kind: string; sensitive?: boolean; description?: string }[]) {
+  for (const item of items) {
+    if (item.kind !== "option" || !item.sensitive) continue
+    for (const candidate of item.description?.match(/https:\/\/[^\s)>\]"'`]+/g) ?? []) {
+      try {
+        const url = new URL(candidate.replace(/[.,;:]+$/, ""))
+        if (url.protocol === "https:" && !url.username && !url.password) return url
+      } catch { /* not an address */ }
+    }
+  }
+}
+
 /** Management and timeline use the same package-bound input and the existing main credential writer. */
 export function PackageAccountDialog(props: {
   packageId: string
@@ -36,7 +52,8 @@ export function PackageAccountDialog(props: {
     return value?.ok ? value.items.filter(item => item.kind === "secret" || item.kind === "option" || item.kind === "mcp-version") : []
   }
   const selected = () => items().find(item => item.prerequisiteId === props.needId)
-  const fields = () => items().filter(item => selected() && item.componentId === selected()!.componentId && item.serviceName === selected()!.serviceName)
+  // One dialog edits everything the package asks for (connector credentials, service settings, connector versions), saved together.
+  const fields = () => selected() ? items() : []
   const [values, setValues] = createSignal<Record<string, string | number | boolean>>({})
   createEffect(on(() => [props.packageId, props.needId], () => setValues({})))
   const [busy, setBusy] = createSignal(false)
@@ -59,7 +76,9 @@ export function PackageAccountDialog(props: {
         return item.kind === "secret" && typeof value === "string" && value.length ? [[item.prerequisiteId, value]] : []
       }))
       const mcpVersions = Object.fromEntries(fields().flatMap(item => item.kind === "mcp-version" ? [[item.key, String(values()[item.prerequisiteId] ?? item.value)]] : []))
-      const result = await props.save({ packageId: props.packageId, ...(selected()?.kind === "mcp-version" ? { mcpVersions } : selected()?.kind === "option" ? { options } : { secrets }) })
+      const settings = fields().some(item => item.kind === "option")
+      const versions = fields().some(item => item.kind === "mcp-version")
+      const result = await props.save({ packageId: props.packageId, ...(fields().some(item => item.kind === "secret") ? { secrets } : {}), ...(settings ? { options } : {}), ...(versions ? { mcpVersions } : {}) })
       if (!result.ok) {
         setError(extensionError(result.reason, "codepuppy.ext.packageCredentialSaveFailed"))
         return
@@ -79,6 +98,9 @@ export function PackageAccountDialog(props: {
       <p>{t(selected()?.kind === "option" || selected()?.kind === "mcp-version" ? "codepuppy.ext.packageSettingsPurpose" : props.needId === "mcp:dbhub-readonly#DSN" ? "codepuppy.ext.packageSqlitePurpose" : "codepuppy.ext.packageTokenPurpose", { name: props.label })}</p>
       <Show when={tokenUrl(props.packageId, props.source)}>
         {url => <button class="codepuppy-ext-link" onClick={() => void window.api.openLink(url())}>{t("codepuppy.ext.packageGithubTokenLink")}</button>}
+      </Show>
+      <Show when={!tokenUrl(props.packageId, props.source) && declaredTokenUrl(fields())}>
+        {url => <button class="codepuppy-ext-link" onClick={() => void window.api.openLink(url().href)}>{t("codepuppy.ext.packageTokenLinkHost", { host: url().hostname })}</button>}
       </Show>
       <For each={fields()}>
         {item => (

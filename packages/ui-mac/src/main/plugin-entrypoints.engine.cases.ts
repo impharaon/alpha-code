@@ -299,7 +299,7 @@ test("BC5 the main folder picker installs the same real OpenCode package as one 
   const prepared = await invoke<PreparePluginSourceResultV1>("ext-prepare-plugin-source", { kind: "folder" })
   if (!prepared.ok || prepared.prepared.kind !== "package") throw Error(JSON.stringify(prepared))
   const packageId = await sourceInstall(prepared.prepared.candidateId)
-  expect((await ledger()).packageGraphs[0]!.source).toEqual({ kind: "local-folder" })
+  expect((await ledger()).packageGraphs[0]!.source).toMatchObject({ kind: "local-folder", path: expect.any(String) })
   await verifyOpenCodeLifecycle(packageId, { kind: "plugin", sourceName: provenance.opencode.name, reason: "native-js-plugin" })
 }, 90_000)
 

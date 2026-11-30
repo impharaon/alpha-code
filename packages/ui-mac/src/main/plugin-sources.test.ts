@@ -868,6 +868,25 @@ test("a connector version suggestion uses the real npm metadata and remains opti
   expect(await suggestPluginVersion(entry, async () => new Response("unavailable", { status: 503 }))).toBeUndefined()
 })
 
+test("a uvx connector's version suggestion comes from the real PyPI metadata, matched on the normalized project name", async () => {
+  const { suggestPluginVersion } = await import("./plugin-sources")
+  const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { convertPluginTree } = await import("../shared/host-extension-package-contract/plugin-conversion.mjs")
+  const converted = await convertPluginTree(await captureStandardFixture("codex:build-ios-apps"))
+  const original = converted.package.entries.find(entry => entry.kind === "mcp")!
+  if (original.kind !== "mcp" || original.transport !== "stdio") throw Error("XcodeBuildMCP is stdio")
+  const published = await Bun.file(join(import.meta.dir, "../../test-fixtures/plugin-helper/pypi/mcp-server-git.json")).json()
+  const uvx = (token: string) => ({ ...original, command: [["uvx"], [token]], floatingVersion: { commandIndex: 1, token } })
+  const urls: string[] = []
+  expect(await suggestPluginVersion(uvx("mcp-server-git"), async url => { urls.push(url); return Response.json(published) })).toBe(published.info.version)
+  expect(urls).toEqual(["https://pypi.org/pypi/mcp-server-git/json"])
+  // `_` and `.` name the same project as `-`; a different project's metadata is never a suggestion.
+  expect(await suggestPluginVersion(uvx("mcp_server.git"), async () => Response.json(published))).toBe(published.info.version)
+  expect(await suggestPluginVersion(uvx("another-project"), async () => Response.json(published))).toBeUndefined()
+  expect(await suggestPluginVersion(uvx("mcp-server-git"), async () => new Response("unavailable", { status: 503 }))).toBeUndefined()
+  expect(await suggestPluginVersion(uvx("../escape"), async () => { throw Error("must not be requested") })).toBeUndefined()
+})
+
 test("link identity follows the printed path and top-level entries, not file contents", async () => {
   const sandbox = realpathSync.native(await mkdtemp(join(tmpdir(), "plugin-linked-")))
   const printed = join(sandbox, "linked-plugin-dev")

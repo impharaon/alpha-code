@@ -528,9 +528,15 @@ export async function savePackageSecretsV1(input: unknown, deps: PackageAdmissio
   const raw = input as Record<string, unknown>
   if (Object.keys(raw).some((key) => key !== "packageId" && key !== "secrets" && key !== "options" && key !== "mcpVersions")) return { ok: false, reason: "invalid package credential action" }
   if (raw.options !== undefined || raw.mcpVersions !== undefined) {
-    if (raw.secrets !== undefined && (!decodeStringMap(raw.secrets) || Object.keys(raw.secrets as object).length)) return { ok: false, reason: "invalid plugin settings action" }
+    // One save from the package's settings dialog carries every kind it shows: service settings first, then connector credentials.
+    const credentials = raw.secrets === undefined ? {} : decodeStringMap(raw.secrets)
+    if (!credentials) return { ok: false, reason: "invalid plugin settings action" }
     const resolved = await resolveInstalledPackage(raw.packageId, deps)
-    return resolved.ok ? savePluginOptions(resolved.graph, raw.options ?? {}, deps, raw.mcpVersions) : { ok: false, reason: resolved.reason }
+    if (!resolved.ok) return { ok: false, reason: resolved.reason }
+    const settings = await savePluginOptions(resolved.graph, raw.options ?? {}, deps, raw.mcpVersions)
+    if (!settings.ok || !Object.keys(credentials).length) return settings
+    const saved = await savePackageSecretsV1({ packageId: raw.packageId, secrets: credentials }, deps)
+    return saved.ok && settings.warning && !saved.warning ? { ...saved, warning: settings.warning } : saved
   }
   const secrets = decodeStringMap(raw.secrets)
   if (!secrets || Object.values(secrets).some((value) => !value.length)) return { ok: false, reason: "invalid package credentials" }

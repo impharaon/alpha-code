@@ -459,7 +459,7 @@ export function createSourceInstaller(deps: Dependencies) {
  * The content identity a graph and its nodes bind: a copy's tree digest, or for a link the digest of its normalized control
  * declarations, which includes the binding identity (DESIGN §4.16; no content digest pretends a linked directory is immutable).
  */
-function pluginContentDigest(pkg: PluginPackage): string {
+export function pluginContentDigest(pkg: PluginPackage): string {
   return pkg.materialization === "copy" ? pkg.treeDigest : "sha256:" + sha256Hex(canonicalPluginJson(pkg))
 }
 
@@ -467,10 +467,14 @@ function renderText(text: Text): string {
   return renderPluginText(text, { pluginRoot: "${CLAUDE_PLUGIN_ROOT}", projectDir: "." })
 }
 
-function sourceOf(capture: Capture, publisher?: import("./plugin-sources").CandidateV1["publisher"]): PackageSourceV1 {
+export function sourceOf(capture: Capture, publisher?: import("./plugin-sources").CandidateV1["publisher"]): PackageSourceV1 {
   const source = capture.source
   if (source.kind === "created") return { kind: "created" }
-  if (source.kind === "folder" || source.kind === "git") return { kind: "local-folder" }
+  if (source.kind === "folder") return { kind: "local-folder", path: source.locator }
+  if (source.kind === "git") {
+    const ref = (source as { ref?: string }).ref
+    return { kind: "git", repository: source.repository ?? source.locator, ...(ref ? { ref } : {}), commit: source.commit!, path: source.pluginPath ?? "" }
+  }
   if (source.kind === "mcp-registry")
     return { kind: "mcp-registry", serverName: source.serverName!, version: source.version!, publisher: publisher! }
   if (source.kind === "npm")
@@ -495,11 +499,15 @@ function sourceIdentity(source: PackageSourceV1): string {
   return canonicalJson(
     source.kind === "marketplace"
       ? { ...source, commit: undefined }
-      : source.kind === "npm"
-        ? { kind: source.kind, name: source.name }
-        : source.kind === "mcp-registry"
-          ? { kind: source.kind, serverName: source.serverName }
-          : source,
+      : source.kind === "git"
+        ? { kind: source.kind, repository: source.repository, path: source.path }
+        : source.kind === "local-folder"
+          ? { kind: source.kind }
+          : source.kind === "npm"
+            ? { kind: source.kind, name: source.name }
+            : source.kind === "mcp-registry"
+              ? { kind: source.kind, serverName: source.serverName }
+              : source,
   )
 }
 function outcomeOf(graph: PackageGraphV1, alreadyInstalled?: true): InstallOutcomeV1 {

@@ -36,10 +36,13 @@ const MARKETPLACES = [
   { source: "claude-marketplace", ecosystem: "claude", repository: "https://github.com/anthropics/claude-plugins-official", manifest: ".claude-plugin/marketplace.json" },
   { source: "codex-marketplace", ecosystem: "codex", repository: "https://github.com/openai/plugins", manifest: ".agents/plugins/marketplace.json" },
 ] as const
+/** The official marketplace of each ecosystem, where an entry that points at its own repository is listed. */
+export const MARKETPLACE_REPOSITORIES = { claude: MARKETPLACES[0].repository, codex: MARKETPLACES[1].repository } as const
 const MCP_REGISTRY = "https://registry.modelcontextprotocol.io/v0.1/servers"
 // DESIGN-domestic-cloud-connectivity §4.7:市场清单经香港转发入口的那一次最多等这么久,之后改取原地址。
 const MARKETPLACE_RELAY_TIMEOUT_MS = 10_000
 const NPM_REGISTRY = PLUGIN_NPM_REGISTRY
+const PYPI_REGISTRY = "https://pypi.org/pypi"
 // Largest recorded marketplace download is 25.8MB; leave ample room for real bundles.
 const SOURCE_DOWNLOAD_MAX_BYTES = 128 * 1024 * 1024
 const SOURCE_UNPACK_MAX_BYTES = 512 * 1024 * 1024
@@ -49,7 +52,7 @@ type IndexedSourceCandidate = { candidate: CandidateV1 } & (
   | { kind: "mcp-registry"; serverName: string; version: string }
   | { kind: "npm"; name: string; version: string }
 )
-type SourceCandidate = IndexedSourceCandidate | { kind: "captured"; candidate: { id: string; displayName?: string }; capture(): Promise<Capture> }
+type SourceCandidate = IndexedSourceCandidate | { kind: "captured"; candidate: { id: string; displayName?: string }; source?: MarketplaceEntry["source"]; capture(): Promise<Capture> }
 export type PreparedPluginSourceV1 =
   | { kind: "package"; candidateId: string; displayName: string }
   | { kind: "marketplace"; entries: { id: string; displayName: string; description: string; source: "local-folder" | "claude-marketplace" | "codex-marketplace" }[] }
@@ -161,7 +164,9 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
   }
   const loadArchive = (repository: string, revision: string) => {
     const key = repository + "@" + revision
-    const known = archives.get(key)
+    // Branches and HEAD can move between read-only checks; only resolved commits have reusable bytes.
+    const pinned = /^[a-f0-9]{40}$/i.test(revision)
+    const known = pinned ? archives.get(key) : undefined
     if (known) return known
     const pending = get("https://codeload.github.com/" + repository.slice("https://github.com/".length) + "/tar.gz/" + revision.split("/").map(encodeURIComponent).join("/"))
       .then(async (bytes) => {
@@ -170,7 +175,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         return archive
       })
       .catch((error: unknown) => { archives.delete(key); throw error })
-    archives.set(key, pending)
+    if (pinned) archives.set(key, pending)
     return pending
   }
   const loadRegistry = (query: string, signal?: AbortSignal) => {
@@ -401,7 +406,10 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     if (requestKey) catalogComparisonRequests.set(requestKey, pending)
     return pending
   }
+  const isCommandCandidate = (candidateId: string) => [...candidates.values()].some(entry => entry.candidate.id === candidateId &&
+    (entry.kind === "marketplace" ? entry.entry.source.kind === "command" : entry.kind === "captured" && entry.source?.kind === "command"))
   return {
+    isCommandCandidate,
     /** I-15: an install of this candidate finished (either way). Its captured and converted bytes and the fetched archives are
      *  dropped instead of living until the app exits; a later use of any candidate fetches again (robustness, not a limit). */
     release(candidateId: string) {
@@ -412,9 +420,9 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     searchedSources(searchId: string) { return searches.get(searchId) },
     displayNameForId(id: string) { return [...candidates.values()].find(entry => entry.candidate.id === id)?.candidate.displayName ?? catalogRows.get(id)?.displayName },
     async prepareCapture(capture: Extract<Capture, { materialization: "copy" }>): Promise<PreparedPluginSourceV1> {
-      const issue = (getCapture: () => Promise<Capture>) => {
+      const issue = (getCapture: () => Promise<Capture>, source?: MarketplaceEntry["source"]) => {
         const id = "cand_" + randomUUID()
-        candidates.set("captured:" + id, { kind: "captured", candidate: { id }, capture: getCapture })
+        candidates.set("captured:" + id, { kind: "captured", candidate: { id }, source, capture: getCapture })
         return id
       }
       const manifest = [".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"].find(path => capture.nodes.some(node => node.kind === "file" && node.path === path))
@@ -431,7 +439,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
             const origin: Omit<Source, "locator"> = capture.source.kind === "folder"
               ? { kind: "folder", ecosystem, entryName: entry.name }
               : { kind: "marketplace", ...(capture.source.repository ? { repository: capture.source.repository } : {}), ...(capture.source.commit ? { commit: capture.source.commit } : {}), ecosystem, entryName: entry.name }
-            return [{ id: issue(async () => Object.assign(await captureCommand(source, origin), inline)), displayName: entry.name, description: entry.description, source: label }]
+            return [{ id: issue(async () => Object.assign(await captureCommand(source, origin), inline), source), displayName: entry.name, description: entry.description, source: label }]
           }
           if (source.kind === "npm")
             return [{ id: issue(() => captureMarketplaceNpm(source, { ecosystem, entryName: entry.name }, entry)), displayName: entry.name, description: entry.description, source: label }]
@@ -468,6 +476,32 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       if (catalogRows.has(id) || (await deps.catalog()).some((row) => row.id === id)) return { kind: "catalog", catalogId: id }
     },
     captureFolder,
+    /**
+     * The newest published release of an installed npm / Registry package, issued as an ordinary candidate so an
+     * upgrade installs through the same path as the first install. The caller compares versions.
+     */
+    async latestRelease(source: { kind: "npm"; name: string } | { kind: "mcp-registry"; serverName: string }): Promise<{ candidateId: string; version: string }> {
+      if (source.kind === "npm") {
+        const metadata = registryDocument(await get(NPM_REGISTRY + "/" + encodeURIComponent(source.name) + "/latest"))
+        if (metadata.name !== source.name || typeof metadata.version !== "string" || !metadata.version) throw new SourceError("format", "npm metadata is not readable")
+        const version = metadata.version
+        const identity = "npm:" + source.name + "@" + version
+        const known = candidates.get(identity)
+        if (known && known.kind !== "captured") return { candidateId: known.candidate.id, version }
+        const candidate: CandidateV1 = { id: "cand_" + randomUUID(), source: "opencode-npm", name: source.name, displayName: source.name, description: typeof metadata.description === "string" ? metadata.description : "", kind: "plugin", upstream: { npm: source.name, version } }
+        candidates.set(identity, { kind: "npm", candidate, name: source.name, version })
+        return { candidateId: candidate.id, version }
+      }
+      const record = registryRecord(registryDocument(await get(MCP_REGISTRY + "/" + encodeURIComponent(source.serverName) + "/versions/latest")))
+      if (record.server.name !== source.serverName) throw new SourceChanged()
+      const identity = "mcp-registry:" + record.server.name + "@" + record.server.version
+      const known = candidates.get(identity)
+      if (known && known.kind !== "captured") return { candidateId: known.candidate.id, version: record.server.version }
+      const candidate: CandidateV1 = { id: "cand_" + randomUUID(), source: "mcp-registry", name: record.server.name, displayName: typeof record.server.title === "string" ? record.server.title : record.server.name,
+        description: typeof record.server.description === "string" ? record.server.description : "", kind: "mcp", publisher: record.publisher, upstream: { serverName: record.server.name, version: record.server.version } }
+      candidates.set(identity, { kind: "mcp-registry", candidate, serverName: record.server.name, version: record.server.version })
+      return { candidateId: candidate.id, version: record.server.version }
+    },
     async captureGit(repository: string, revision: string, path = ""): Promise<Extract<Capture, { materialization: "copy" }>> {
       const canonical = githubRepository(repository)
       if (!canonical) throw new SourceError("format", "Git source is not a supported repository")
@@ -475,7 +509,9 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       const archive = await loadArchive(canonical, revision)
       if (/^[a-f0-9]{40}$/.test(revision) && archive.commit !== revision) throw new SourceChanged()
       const members = new Map([...archive.members].filter(([name]) => !path || name.startsWith(path + "/")).map(([name, member]) => [path ? name.slice(path.length + 1) : name, member]))
-      return treeCapture({ kind: "git", locator: canonical, repository: canonical, commit: archive.commit, pluginPath: path }, members)
+      // The requested branch/tag is provenance beside the resolved commit; a bare commit or HEAD names no ref.
+      const origin: Source & { ref?: string } = { kind: "git", locator: canonical, repository: canonical, commit: archive.commit, pluginPath: path, ...(revision === "HEAD" || /^[a-f0-9]{40}$/.test(revision) ? {} : { ref: revision }) }
+      return treeCapture(origin, members)
     },
     async searchSources(query: string, onProgress?: (result: SourceSearchResultV1) => void): Promise<SourceSearchResultV1> {
       const searchId = "search_" + randomUUID()
@@ -492,7 +528,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       const convertedForSearch = async (candidate: CandidateV1) => {
         if (Date.now() >= expires) return
         // BR-27: a command source runs only when the user chooses that entry, never to decorate a search.
-        if ([...candidates.values()].some(entry => entry.candidate.id === candidate.id && entry.kind === "marketplace" && entry.entry.source.kind === "command")) return
+        if (isCommandCandidate(candidate.id)) return
         if (groups.find(group => group.status.source === candidate.source)?.status.status === "failed") return
         try {
           const result = await withinSource(candidate.source, convertCandidate(candidate.id))
@@ -854,13 +890,19 @@ function pax(bytes: Uint8Array): Record<string, string> {
 
 /** A hint from the same metadata authority as source discovery; unavailable metadata never pins a command. */
 export async function suggestPluginVersion(entry: Extract<import("../shared/host-extension-package-contract/plugin-package").Entry, { kind: "mcp" }>, request: (url: string, init?: RequestInit) => Promise<Response> = fetch) {
-  if (entry.transport !== "stdio" || !entry.floatingVersion || entry.command[0]?.[0] !== "npx") return
-  const name = entry.floatingVersion.token.replace(/(?<!^)@[^@/]*$/, "")
-  if (!/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i.test(name)) return
+  const launcher = entry.command[0]?.[0]
+  if (entry.transport !== "stdio" || !entry.floatingVersion || (launcher !== "npx" && launcher !== "uvx")) return
+  // npx names a package `name@version`, uvx `name==version`; each asks its own registry for the latest release.
+  const npm = launcher === "npx"
+  const name = npm ? entry.floatingVersion.token.replace(/(?<!^)@[^@/]*$/, "") : entry.floatingVersion.token.split("==")[0]!
+  if (!(npm ? /^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i : /^[a-z0-9][a-z0-9._-]*$/i).test(name)) return
   try {
-    const response = await request(NPM_REGISTRY + "/" + encodeURIComponent(name) + "/latest", { signal: AbortSignal.timeout(PLUGIN_SOURCE_DEADLINE_MS) })
+    const response = await request(npm ? NPM_REGISTRY + "/" + encodeURIComponent(name) + "/latest" : PYPI_REGISTRY + "/" + encodeURIComponent(name) + "/json", { signal: AbortSignal.timeout(PLUGIN_SOURCE_DEADLINE_MS) })
     if (!response.ok) return
     const metadata: unknown = await response.json()
-    return metadata && typeof metadata === "object" && "name" in metadata && metadata.name === name && "version" in metadata && typeof metadata.version === "string" ? metadata.version : undefined
+    const published = npm ? metadata : metadata && typeof metadata === "object" && "info" in metadata ? metadata.info : undefined
+    // PyPI treats `-`, `_` and `.` as one character in a project name.
+    const same = (left: string, right: string) => npm ? left === right : left.toLowerCase().replace(/[-_.]+/g, "-") === right.toLowerCase().replace(/[-_.]+/g, "-")
+    return published && typeof published === "object" && "name" in published && typeof published.name === "string" && same(published.name, name) && "version" in published && typeof published.version === "string" ? published.version : undefined
   } catch { return }
 }

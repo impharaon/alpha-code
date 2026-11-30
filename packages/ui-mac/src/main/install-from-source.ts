@@ -102,7 +102,10 @@ export function createSourceInstaller(deps: Dependencies) {
       const captured = { capture: converted.capture }
       const contentDigest = pluginContentDigest(converted.package)
       const tree = converted.package.materialization === "copy" ? converted.package.tree : []
-      const wholePackage = ["folder", "git", "listing", "marketplace"].includes(captured.capture.source.kind) && converted.package.provider !== "opencode"
+      // A declarative OpenCode package (skills, commands, agents) installs whole like a Claude plugin; an OpenCode package with only
+      // native code still reports nothing-runnable rather than installing an empty package.
+      const wholePackage = ["folder", "git", "listing", "marketplace", "npm"].includes(captured.capture.source.kind) &&
+        (converted.package.provider !== "opencode" || converted.package.entries.some(entry => entry.kind === "skill" || entry.kind === "command" || entry.kind === "agent"))
       const before = readPackageLedgerStateV1(deps.globalRoot(), { sideEffectFree: true })
       if (!before.ok)
         return { ok: false, code: "transaction-failed", detail: "Package installation state is unreadable" }
@@ -438,9 +441,9 @@ export function createSourceInstaller(deps: Dependencies) {
             : await setPackageStateV1({ packageId: result.packageId, state: "enabled" }, deps)
           if (!enabled.ok) console.warn("[plugin-install] Package activation failed", { packageId: result.packageId })
           await deps.activateMcp(result.packageId)
-          // AC-14 keeps each path's existing reload rule: catalog content reloads for any non-MCP node (its cloud startup
-          // refresh, d28545a02e); a source tree only when it carries skills, so an MCP-only package activates without a reload.
-          const reload = result.source.kind === "catalog" ? nodes.some(node => node.kind !== "mcp") : nodes.some(node => node.kind === "skill")
+          // Catalog content reloads for any non-MCP node (its cloud startup refresh, d28545a02e); a source tree when it carries
+          // skills, commands or agents (I-05: command/agent-only plugins were invisible until restart), so MCP-only skips the reload.
+          const reload = result.source.kind === "catalog" ? nodes.some(node => node.kind !== "mcp") : nodes.some(node => node.kind === "skill" || node.kind === "command" || node.kind === "agent")
           if (reload) deps.reloadSkills(result.packageId)
         })().catch(() => console.warn("[plugin-install] Package runtime could not be applied", { packageId: result.packageId }))
       }))

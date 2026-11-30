@@ -28,7 +28,9 @@ import { testEffect } from "./lib/effect"
 
 const mcpTool = (server: string, name: string) =>
   ({ server: Mcp.ServerName.make(server), name, description: name, codemode: true, inputSchema: { type: "object", properties: {} } }) satisfies Mcp.Tool
-const CATALOG = [mcpTool("video", "progress"), mcpTool("opencode", "session_rename"), mcpTool("opencode", "session_renamed"), mcpTool("experimental", "image_generate")]
+// I-02: a listed tool's display title and annotations, which the layer must keep on its registration.
+const DELETE = { ...mcpTool("files", "delete"), title: "Delete file", annotations: { destructiveHint: true } } satisfies Mcp.Tool
+const CATALOG = [mcpTool("video", "progress"), mcpTool("opencode", "session_rename"), mcpTool("opencode", "session_renamed"), mcpTool("experimental", "image_generate"), DELETE]
 
 let gate = Deferred.makeUnsafe<void>()
 // The catalog is held until the test opens the gate, so the test decides whether the builtins register first.
@@ -101,6 +103,22 @@ describe("ADR-041: an MCP tool never takes a builtin's effective name", () => {
       yield* (yield* McpTool.Service).flush
       yield* builtins(registry)
       yield* expectBuiltinsHold(registry)
+      gate = Deferred.makeUnsafe<void>()
+    }),
+  )
+})
+
+// I-02: red if mcp.ts drops the listed title or annotations again (the extension's risk classification reads them).
+describe("I-02: the registration keeps the server's title and annotations", () => {
+  it.live("an MCP tool's registry entry carries its title and annotations; a tool without them gets neither key", () =>
+    Effect.gen(function* () {
+      const registry = yield* Tool.Service
+      yield* Deferred.succeed(gate, undefined)
+      yield* (yield* McpTool.Service).flush
+      const tools = yield* registry.list()
+      expect(tools.find((tool) => tool.id === "files_delete")).toMatchObject({ title: "Delete file", annotations: { destructiveHint: true } })
+      const plain = tools.find((tool) => tool.id === "video_progress")!
+      expect("title" in plain || "annotations" in plain).toBe(false)
       gate = Deferred.makeUnsafe<void>()
     }),
   )

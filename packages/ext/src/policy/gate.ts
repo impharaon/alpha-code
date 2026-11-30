@@ -193,6 +193,7 @@ export async function confirm(deps: GateDeps, decision: GateDecision, call: Gate
     identity: facts.identity,
     authority: facts.authority,
     ...(facts.transport ? { transport: facts.transport } : {}),
+    ...(facts.annotations ? { annotations: facts.annotations } : {}),
     ...(facts.location && facts.identity.source === "mcp" ? { location: facts.location } : {}),
     ...(call.input !== undefined ? { args: call.input } : {}),
     // No digest (plugin and builtin tools) ⇒ no key: the engine lists pending requests over HTTP, and its encoder rejects

@@ -65,6 +65,8 @@ export interface RegisteredTool {
   readonly id: string
   readonly name: string
   readonly options?: { readonly namespace?: string; readonly permission?: string; readonly codemode?: boolean }
+  /** I-02: the MCP layer copies the server's tool annotations onto its own registrations (packages/core/src/tool/mcp.ts). */
+  readonly annotations?: unknown
 }
 
 export interface ToolFacts {
@@ -79,6 +81,8 @@ export interface ToolFacts {
   readonly transport?: ToolTransportFact
   /** #1568: display identifier of a verified bundled extension tool. */
   readonly readable?: string
+  /** I-02: the server's own hints for an MCP-layer tool (untrusted; risk classification only raises on them). */
+  readonly annotations?: Readonly<Record<string, unknown>>
 }
 
 /** OpenCode 2 `normalizedName` (packages/core/src/tool/runtime.ts:288), restated; `identity.test.ts` pins it to upstream. */
@@ -203,6 +207,9 @@ export function toolFacts(tool: RegisteredTool, input: IdentityInput): ToolFacts
         bindingDigest: bindingDigest ?? mcpBindingDigest(server, entry),
         location: mcpLocation(entry),
         transport: mcpTransportFact(entry),
+        ...(typeof tool.annotations === "object" && tool.annotations !== null && !Array.isArray(tool.annotations)
+          ? { annotations: tool.annotations as Readonly<Record<string, unknown>> }
+          : {}),
       }
     }
   }

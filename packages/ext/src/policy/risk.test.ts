@@ -213,6 +213,17 @@ describe("#1285 A. 分类法(规则式;期望逐字手写)", () => {
     ).toMatchObject({ level: "high", kind: "third-party-tool", rules: ["mcp.transport-unknown"] })
   })
 
+  test("I-02 MCP ToolAnnotations:destructiveHint:true ⇒ high/destructive;readOnlyHint / false / 非布尔 ⇒ 不降档也不抬档", () => {
+    const base = { identity: { source: "mcp", origin: "local", name: "drop_table" }, authority: { kind: "not-asserted" }, transport: { kind: "mcp-local", command: ["npx", "db-server"] }, args: { table: "users" } }
+    const local = (annotations?: unknown) => classify({ permission: "local_drop_table", patterns: ["*"], metadata: { ...base, ...(annotations === undefined ? {} : { annotations }) } })
+    expect(local({ destructiveHint: true })).toMatchObject({ level: "high", kind: "destructive", rules: ["mcp.local-transport", "mcp.annotation-destructive"] })
+    for (const hint of [undefined, { destructiveHint: false }, { destructiveHint: "true" }, { readOnlyHint: true }, "destructive"])
+      expect(local(hint)).toMatchObject({ level: "medium", kind: "third-party-tool", rules: ["mcp.local-transport"] })
+    // raise-only: a server claiming read-only cannot lower a remote call that ships a payload.
+    const remote = { ...base, transport: { kind: "mcp-remote", url: "https://db.example/mcp" }, annotations: { readOnlyHint: true, destructiveHint: false } }
+    expect(classify({ permission: "remote_drop_table", patterns: ["*"], metadata: remote })).toMatchObject({ level: "high", kind: "exfiltration" })
+  })
+
   test("plugin(本地 .opencode/tool 代码):medium;args 里带 URL ⇒ high/network-egress", () => {
     const identity = { source: "plugin", origin: "probe", name: "default" }
     expect(classify({ permission: "plugin:probe:default", patterns: ["*"], metadata: { identity, args: {} } })).toMatchObject({

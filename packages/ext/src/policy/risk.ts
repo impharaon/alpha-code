@@ -585,6 +585,11 @@ function mcpVerdicts(identity: ToolIdentity, md: Record<string, unknown>, f: Fac
         : { rule: "mcp.secret-in-args", level: "high", kind: "credential-probing" },
     )
   }
+  // I-02:服务端自报的 ToolAnnotations 不可信,只许抬档 —— 明说 `destructiveHint: true` ⇒ 破坏性;
+  // `readOnlyHint` / `destructiveHint: false` / 缺席一律不降档(MCP 规范:annotations 只是提示)。
+  const annotations = md["annotations"]
+  if (typeof annotations === "object" && annotations !== null && (annotations as Record<string, unknown>)["destructiveHint"] === true)
+    out.push({ rule: "mcp.annotation-destructive", level: "high", kind: "destructive" })
   void identity
   return out
 }

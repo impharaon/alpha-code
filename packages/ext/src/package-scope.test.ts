@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { decodePackageAllowSet, managedMcpAllowedHere, managedSkillAllowedHere, managedSkillIdentity, scopedPackageAllowedHere } from "./package-scope"
+import { decodePackageAllowSet, enabledPluginBinDirectories, managedMcpAllowedHere, managedSkillAllowedHere, managedSkillIdentity, scopedPackageAllowedHere } from "./package-scope"
 import type { PackageAllowSetV3 } from "./package-scope"
 
 // Synthetic states of our own frozen v3 projection, not third-party format fixtures.
@@ -186,4 +186,13 @@ test("bundle root membership decodes without enabling its same-named instruction
   expect(scopedPackageAllowedHere("bundle", skill.name, decoded, alpha)).toBe(true)
   expect(scopedPackageAllowedHere("bundle", skill.name, decoded, beta)).toBe(false)
   expect(managedSkillAllowedHere(skill, decoded, alpha)).toBe(false)
+})
+
+test("enabledPluginBinDirectories lists bin/ of enabled bundles only (global key or this project's scope)", () => {
+  const packages = [{ key: "bundle--a", pluginRoot: "/store/a/tree" }, { key: "bundle--b", pluginRoot: "/store/b/tree" }, { key: "bundle--c", pluginRoot: "/store/c/tree" }, { key: "skill--d", pluginRoot: "/store/d/tree" }]
+  const allowSet = { v: 3 as const, keys: ["bundle--a", "bundle--c", "skill--d"], scoped: [{ kind: "bundle" as const, name: "b", projectPath: "/work" }], mcp: [] }
+  const directories = new Set(["/store/a/tree/bin", "/store/b/tree/bin", "/store/d/tree/bin"])
+  expect(enabledPluginBinDirectories(packages, allowSet, "/work", path => directories.has(path))).toEqual(["/store/a/tree/bin", "/store/b/tree/bin"])
+  expect(enabledPluginBinDirectories(packages, allowSet, "/elsewhere", path => directories.has(path))).toEqual(["/store/a/tree/bin"])
+  expect(enabledPluginBinDirectories(packages, undefined, "/work", () => true)).toEqual([])
 })

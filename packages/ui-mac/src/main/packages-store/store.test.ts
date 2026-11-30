@@ -162,6 +162,7 @@ test("content and runtime trees use the same live-reference union in node cleanu
     const pkg = insert(db)
     db.prepare("UPDATE packages SET manifest_json = '{\"risk\":{\"hostCode\":true}}', source_key = 'source' WHERE pkg = ?").run(pkg)
     component(db, pkg, "opencode-plugin", "sha256:" + runtime)
+    db.prepare("INSERT INTO grants (pkg,capability,granted_at,manifest_digest,source_key) VALUES (?,'host-code','now','manifest','source')").run(pkg)
     for (const digest of [content, runtime, dead]) db.prepare("INSERT INTO package_files (content_digest,path,kind,mode) VALUES (?,'file','file',420)").run("sha256:" + digest)
     return { value: pkg, afterCommit: [{ kind: "gc" }] }
   })
@@ -310,8 +311,21 @@ test("host-code snapshots require digest and source-bound consent and updates pr
   const hostCode = { sourceKey: "git:obra/superpowers", policyResources, runtime: { tree: manifest.tree, readFile } }
   const install = (grants?: string[], sourceKey = hostCode.sourceKey) => installPackage(f.store, f.root, { manifest, scope: "global", readFile, hostCode: { ...hostCode, sourceKey }, grants })
   const snapshot = () => f.store.read((db) => extensionRuntimeSnapshot(db, f.root, "/engine-data"))
-  await install()
-  expect(snapshot().packages).toEqual([])
+  await installPackage(f.store, f.root, { manifest, scope: "global", readFile })
+  expect(snapshot().packages[0]!.hostCode).toBe(false)
+  expect(snapshot().packages[0]!.entries.some(item => item.entry.kind === "opencode-plugin")).toBe(false)
+  expect(snapshot().packages[0]!.entries.length).toBeGreaterThan(0)
+  expect(f.store.read(db => db.prepare("SELECT enabled, runtime_digest FROM components WHERE kind = 'opencode-plugin'").all()).every(row => row.enabled === 0 && row.runtime_digest === null)).toBe(true)
+  const { setPackageState } = await import("./packages")
+  await setPackageState(f.store, f.root, manifest.id, "global", false)
+  expect(snapshot().packages[0]!.entries.every(item => !item.enabled)).toBe(true)
+  await setPackageState(f.store, f.root, manifest.id, "global", true)
+  expect(snapshot().packages[0]!.entries.every(item => item.enabled)).toBe(true)
+  expect(f.store.read(db => db.prepare("SELECT enabled FROM components WHERE kind = 'opencode-plugin'").all()).every(row => row.enabled === 0)).toBe(true)
+  await expect(f.store.mutate("set-state", async () => {}, db => {
+    db.prepare("UPDATE components SET enabled = 1 WHERE kind = 'opencode-plugin'").run()
+    return { value: undefined, afterCommit: [] }
+  })).rejects.toThrow("host-code")
   await install(["host-code"])
   const binding = snapshot().packages[0]!.entries.find((entry) => entry.entry.kind === "opencode-plugin")!.hostCode!
   expect(binding.materialization).toBe("copy")
@@ -327,7 +341,11 @@ test("host-code snapshots require digest and source-bound consent and updates pr
   expect(snapshot().packages[0]!.entries.filter((entry) => entry.entry.kind === "opencode-plugin").every((entry) => entry.tripped)).toBe(true)
   expect(snapshot().packages[0]!.grants).toContain("host-code")
   await install(undefined, "git:another/source")
-  expect(snapshot().packages).toEqual([])
+  expect(snapshot().packages[0]!.hostCode).toBe(false)
+  expect(snapshot().packages[0]!.entries.some(item => item.entry.kind === "opencode-plugin")).toBe(false)
+  const native = { ...manifest, id: "opencode:native-only", entries: manifest.entries.filter(entry => entry.kind === "opencode-plugin") }
+  await installPackage(f.store, f.root, { manifest: native, scope: "global", readFile })
+  expect(snapshot().packages.some(pkg => pkg.packageId === native.id)).toBe(false)
 })
 
 // Integration: recorded agentforce plugin defaults, used by BR-25's lead-agent invocation.

@@ -49,7 +49,7 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
     const tree = manifest.materialization === "copy" ? await materializePackageTree({ tx, userDataPath, kind: "packages", tree: manifest.tree, readFile: input.readFile }) : undefined
     const linkRoot = manifest.materialization === "link" ? realpathSync(input.linkRoot ?? manifest.source.locator) : null
     const runtime = input.hostCode?.runtime ? await materializePackageTree({ tx, userDataPath, kind: "runtime", ...input.hostCode.runtime }) : undefined
-    if (manifest.risk.hostCode && (!input.hostCode?.sourceKey || manifest.materialization === "copy" && !runtime)) throw new PackagesStoreError("integrity", "Host-code installation requires its prepared source and runtime binding")
+    if ((input.hostCode || input.grants?.includes("host-code")) && (!input.hostCode?.sourceKey || manifest.materialization === "copy" && !runtime)) throw new PackagesStoreError("integrity", "Host-code installation requires its prepared source and runtime binding")
     const current = store.read((db) => installedRow(db, manifest.id, scope))
     const options = input.options ?? Object.fromEntries(Object.entries(current ? store.read((db) => packageOptions(db, Number(current.pkg))) : {}).filter(([key]) => !!manifest.options?.[key]))
     validateOptions(manifest, options)
@@ -65,9 +65,14 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
       manifest_json=excluded.manifest_json, manifest_digest=excluded.manifest_digest, materialization=excluded.materialization,
       content_digest=excluded.content_digest,link_root=excluded.link_root,generation=packages.generation+1,previous_digest=packages.manifest_digest,updated_at=excluded.updated_at,source_key=excluded.source_key,install_metadata_json=excluded.install_metadata_json RETURNING pkg`).get(
       manifest.id, scope.scope, scope.scopeKey, scope.projectPath, canonicalJson(manifest), manifestDigest, manifest.materialization,
-      prepared.tree?.digest ?? null, prepared.linkRoot, at, at, manifest.risk.hostCode ? input.hostCode!.sourceKey : null, canonicalJson(prepared.metadata),
+      prepared.tree?.digest ?? null, prepared.linkRoot, at, at, manifest.risk.hostCode ? input.hostCode?.sourceKey ?? null : null, canonicalJson(prepared.metadata),
     )!
     const pkg = Number(row.pkg)
+    // Host-code consent survives same-source updates; every other grant remains digest-bound.
+    db.prepare("DELETE FROM grants WHERE pkg = ? AND ((capability <> 'host-code' AND manifest_digest <> ?) OR (capability = 'host-code' AND (source_key <> ? OR ? = 0)))").run(pkg, manifestDigest, input.hostCode?.sourceKey ?? "", manifest.risk.hostCode ? 1 : 0)
+    if (previous && manifest.risk.hostCode) db.prepare("UPDATE grants SET manifest_digest = ? WHERE pkg = ? AND capability = 'host-code' AND source_key = ?").run(manifestDigest, pkg, input.hostCode?.sourceKey ?? "")
+    for (const capability of input.grants ?? []) db.prepare("INSERT OR REPLACE INTO grants VALUES (?,?,?,?,?)").run(pkg, capability, at, manifestDigest, capability === "host-code" ? input.hostCode?.sourceKey ?? null : null)
+    const nativeAdmitted = db.prepare("SELECT 1 FROM grants WHERE pkg = ? AND capability = 'host-code' AND manifest_digest = ? AND source_key = ?").get(pkg, manifestDigest, input.hostCode?.sourceKey ?? null) !== undefined
     const states = new Map(db.prepare("SELECT entry_id, kind, enabled, crash_count, tripped_at, trip_reason FROM components WHERE pkg = ?").all(pkg).map((row) => [row.entry_id, row]))
     db.prepare("DELETE FROM components WHERE pkg = ?").run(pkg)
     const occupied = new Set<string>()
@@ -76,10 +81,10 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
       const previousState = states.get(entry.id)
       const state = previousState?.kind === entry.kind ? previousState : undefined
       const resources = input.hostCode?.policyResources.get(entry.id)
-      if (entry.kind === "opencode-plugin" && !resources) throw new PackagesStoreError("integrity", `Missing policy resources for ${entry.id}`)
+      if (entry.kind === "opencode-plugin" && nativeAdmitted && !resources) throw new PackagesStoreError("integrity", `Missing policy resources for ${entry.id}`)
       const nodes = manifest.materialization === "copy" ? manifest.tree.filter((node) => node.path === entry.sourcePath || entry.kind === "skill" && node.path.startsWith(entry.directory + "/")) : manifest.link.topLevel
       const digest = `sha256:${sha256Hex(new TextEncoder().encode(canonicalJson({ entry, nodes })))}`
-      db.prepare("INSERT INTO components (pkg,scope,scope_key,kind,name,entry_id,component_digest,enabled,runtime_digest,policy_resources_json,crash_count,tripped_at,trip_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run(pkg, scope.scope, scope.scopeKey, entry.kind, name, entry.id, digest, state?.enabled ?? 1, entry.kind === "opencode-plugin" ? prepared.runtime?.digest ?? null : null, entry.kind === "opencode-plugin" ? canonicalJson(resources) : null, state?.crash_count ?? 0, state?.tripped_at ?? null, state?.trip_reason ?? null)
+      db.prepare("INSERT INTO components (pkg,scope,scope_key,kind,name,entry_id,component_digest,enabled,runtime_digest,policy_resources_json,crash_count,tripped_at,trip_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run(pkg, scope.scope, scope.scopeKey, entry.kind, name, entry.id, digest, entry.kind === "opencode-plugin" && !nativeAdmitted ? 0 : state?.enabled ?? 1, entry.kind === "opencode-plugin" ? prepared.runtime?.digest ?? null : null, entry.kind === "opencode-plugin" ? canonicalJson(resources ?? []) : null, state?.crash_count ?? 0, state?.tripped_at ?? null, state?.trip_reason ?? null)
     }
     if (prepared.tree) recordPackageFiles(db, prepared.tree.digest, prepared.tree.tree)
     if (prepared.runtime) recordPackageFiles(db, prepared.runtime.digest, prepared.runtime.tree)
@@ -87,10 +92,6 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
     for (const [key, value] of Object.entries(prepared.options)) db.prepare("INSERT INTO package_options VALUES (?,?,?)").run(pkg, key, canonicalJson(value))
     db.prepare("DELETE FROM package_secrets WHERE pkg = ?").run(pkg)
     for (const secret of prepared.secrets) db.prepare("INSERT INTO package_secrets VALUES (?,?,?,?)").run(pkg, secret.id, secret.path, secret.txId)
-    // Host-code consent survives same-source updates; every other grant remains digest-bound.
-    db.prepare("DELETE FROM grants WHERE pkg = ? AND ((capability <> 'host-code' AND manifest_digest <> ?) OR (capability = 'host-code' AND (source_key <> ? OR ? = 0)))").run(pkg, manifestDigest, input.hostCode?.sourceKey ?? "", manifest.risk.hostCode ? 1 : 0)
-    if (previous && manifest.risk.hostCode) db.prepare("UPDATE grants SET manifest_digest = ? WHERE pkg = ? AND capability = 'host-code' AND source_key = ?").run(manifestDigest, pkg, input.hostCode!.sourceKey)
-    for (const capability of input.grants ?? []) db.prepare("INSERT OR REPLACE INTO grants VALUES (?,?,?,?,?)").run(pkg, capability, at, manifestDigest, capability === "host-code" ? input.hostCode?.sourceKey ?? null : null)
     return { value: { packageId: manifest.id, manifestDigest, pkg }, afterCommit: packageAfterCommit(scope) }
   })
 }
@@ -122,6 +123,7 @@ export function setPackageState(store: PackagesStore, userDataPath: string, pack
   }, (db) => {
     verifyScope(scope)
     db.prepare("UPDATE packages SET desired_state = ?, updated_at = ? WHERE package_id = ? AND scope = ? AND scope_key = ?").run(enabled ? "enabled" : "disabled", new Date().toISOString(), packageId, scope.scope, scope.scopeKey)
+    db.prepare("UPDATE components SET enabled = CASE WHEN kind <> 'opencode-plugin' THEN ? ELSE ? AND EXISTS (SELECT 1 FROM grants g JOIN packages p ON p.pkg = g.pkg WHERE g.pkg = components.pkg AND g.capability = 'host-code' AND g.manifest_digest = p.manifest_digest AND g.source_key = p.source_key) END WHERE pkg IN (SELECT pkg FROM packages WHERE package_id = ? AND scope = ? AND scope_key = ?)").run(Number(enabled), Number(enabled), packageId, scope.scope, scope.scopeKey)
     return { value: undefined, afterCommit: packageAfterCommit(scope) }
   })
 }

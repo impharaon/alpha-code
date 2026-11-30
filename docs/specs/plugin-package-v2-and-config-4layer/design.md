@@ -494,7 +494,7 @@ export type ExtensionRuntimeSnapshotV1 = {
     manifestDigest: Sha256
     packageRoot: string                                      // 绝对路径:copy ⇒ state/packages/<hex>;link ⇒ link_root
     pluginData: string                                       // 今天 InstalledPluginSettingsV1.dataHome 的同一值
-    hostCode: boolean
+    hostCode: boolean                                        // 本快照中有已获授权的 opencode-plugin 条目时才为 true
     entries: Array<{
       entry: EntryV2                                         // 条目原样:command / args / event / matcher / handler / server …
       hostName?: string                                      // 该条目在引擎里的名字(MCP 服务器键 / 技能目录名…),今天 hostNames[entry.id],见 P-24;未投影进引擎的条目缺省
@@ -512,7 +512,7 @@ export type ExtensionRuntimeSnapshotV1 = {
 }
 ```
 
-- 不变量:快照里没有任何凭据值;`hostCode = true` 且无 `host-code` 授权的包不出现在快照与投影里(§6 安全面 ⑤)。
+- 不变量:快照里没有任何凭据值。`opencode-plugin` 条目仅在包持有匹配当前 `manifest_digest` 的有效 `host-code` 授权时才可启用或进入快照 / 投影；未授权时其组件行保持 `enabled = 0`，尚未由 S17 准备的运行树与来源绑定为空。混合包仍安装并发布声明式条目，快照 `hostCode = false`；只有原生代码条目的包整体扣住。S11-D 不提供写入 `host-code` 授权的用户路径，只有存储测试显式种入授权；S17 接管风险同意与准备。
 - **I-06 护栏④ 的上报通道**:sidecar → 主进程新增一条 parentPort 消息(与 `credentials.request` 同一条既有窄通道、同一套「形状不对即丢」解析):
 
 ```ts
@@ -741,7 +741,7 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
   - alpha-web 以 npm 公共发布消费内核 —— 多一个对外发布面;vendored tarball + 锁文件完整性已足够。
 - 安全面:不变量 ① 凭据值只在 `credentials/` 与主进程 / sidecar 进程内表,账本与快照只存引用;② 围栏内进程对 L1 / L2 / `state/` / `cache/` / `runtimes/` 的
   程序目录拒写、对 `credentials/` 拒读写;③ copy 包目录只读且逐节点校验,装后被改 ⇒ 下次启用前复核不过 ⇒ `integrity`;④ 授权绑定 `manifest_digest`,
-  版本变更新增的能力不被旧授权覆盖;⑤ `hostCode = true` 的包没有 `host-code` 授权行就不出现在投影与快照里;⑥ 包级密钥(`use.kind = "package"`)不会被代入
+  版本变更新增的能力不被旧授权覆盖;⑤ 无匹配当前 `manifest_digest` 的有效 `host-code` 授权时，`opencode-plugin` 条目保持停用且不进入投影与快照；混合包的声明式条目照常生效、快照 `hostCode = false`，纯原生包整体扣住;⑥ 包级密钥(`use.kind = "package"`)不会被代入
   任何 MCP 服务器的配置。
 
 ## 8. 拆分决定
@@ -802,7 +802,7 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 | R10 alpha-web 以 vendored tarball + 锁文件完整性消费内核,不做 npm 公共发布;ECS 远端不依赖内核 | P-10、P-21 |
 | R11 目录按包携带 `minKernelRevision`,取代整份目录严格拒绝,消除双 PR 窗口 | P-10;ADR-028 §3 的严格性在包级保留 |
 | R12 ADR-040「任何安装路径不写 `plugin[]`、不在引擎进程内跑第三方代码」与 I-06 选 B 的冲突不在本设计;本设计只在 IR / 账本 / 上报通道里表示 `hostCode`、`opencode-plugin` 条目与授权,不新增装载路径 | impharaon/alpha-work:INT-mcp-and-plugin-platform U-03;ADR-040 判据① |
-| R13 条目上限沿用现行信封的 32,不另定;ADR-040 后果 6 实测最大 25,已在界内 | `codepuppy-package-envelope-v1.schema.json:68-70` |
+| R13 PluginPackage 条目上限为 256；旧 V1 目录信封的 32 项上限不适用于真实插件包；`KERNEL_REVISION = 3` 不变 | S11-D 编排修订；真实 `@unfrgivn/opencode-config@3.0.6` 含 60 项 |
 | R14 「state/ 可重建」措辞订正:I-05 原文的「可重建」只适用于 `cache/` 与 `runtimes/`;`state/` 是应用自写、不手改的状态,丢失等于丢装过的扩展,但不丢配置与凭据 | I-05 原文 |
 | R15 IR 不另造:`PluginPackageV2` = 现行 `PluginPackage` v1 迁入内核 + 身份 / 要求 / 归属 / 宿主代码风险 / `bundled` 来源 / `opencode-plugin` 条目的增量 | P-16;CLAUDE.md 原则 6「复用现有权威」 |
 | R16 `runtimes/` 是 `<userData>` 下与 `state/`、`cache/` 并列的 L4 目录,只把程序目录列入 CF;`runtimes/pinned-files/` 与 `connector-launchers/` 新入 CF 是**推断**围栏内进程不写这两处,由 V3 的真连接器启动验证,不成立时退回今天的不拒写 | P-14 |

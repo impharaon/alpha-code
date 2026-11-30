@@ -17,11 +17,12 @@ export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, plugi
     const manifest = decoded.value
     const metadata = readInstallMetadata(row.install_metadata_json)
     const grants = db.prepare("SELECT capability FROM grants WHERE pkg = ? AND manifest_digest = ? AND (capability <> 'host-code' OR source_key = ?)").all(row.pkg!, row.manifest_digest!, row.source_key!).map((grant) => String(grant.capability))
-    if (manifest.risk.hostCode && !grants.includes("host-code")) return []
+    const admitted = manifest.entries.filter(entry => entry.kind !== "opencode-plugin" || grants.includes("host-code"))
+    if (!admitted.length) return []
     const occupied = new Set<string>()
     const packageRoot = manifest.materialization === "copy" ? join(paths.packages, String(row.content_digest).replace(/^sha256:/, "")) : String(row.link_root)
     const components = db.prepare("SELECT * FROM components WHERE pkg = ?").all(row.pkg!)
-    const entries = manifest.entries.map((entry) => {
+    const entries = admitted.map((entry) => {
       const component = components.find((component) => component.entry_id === entry.id)
       if (!component) throw new PackagesStoreError("integrity", `Missing installed component ${entry.id}`)
       const hostCode: OpenCodePluginBinding | undefined = entry.kind !== "opencode-plugin" ? undefined : manifest.materialization === "link"
@@ -42,7 +43,7 @@ export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, plugi
     }))
     return [{ packageId: manifest.id, provider: manifest.provider, name: manifest.name,
       scope: row.scope === "global" ? "global" as const : { scopeKey: String(row.scope_key), projectPath: String(row.project_path) },
-      manifestDigest: String(row.manifest_digest) as Sha256, packageRoot, pluginData, hostCode: manifest.risk.hostCode,
+      manifestDigest: String(row.manifest_digest) as Sha256, packageRoot, pluginData, hostCode: admitted.some(entry => entry.kind === "opencode-plugin"),
       entries, secrets: manifest.secrets, ...(manifest.options ? { optionDefs: manifest.options } : {}), ...(manifest.defaults ? { defaults: manifest.defaults } : {}), ...(metadata.mcpVersions ? { mcpVersions: metadata.mcpVersions } : {}), options, secretRefs, grants,
     }]
   })

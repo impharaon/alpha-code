@@ -282,10 +282,14 @@ export function openPackagesStore(input: {
 function assertLedgerInvariants(db: Writer) {
   for (const row of db.prepare("SELECT install_metadata_json FROM packages").all()) readInstallMetadata(row.install_metadata_json)
   const invalid = db.prepare(`SELECT p.package_id FROM packages p WHERE
-    (json_extract(p.manifest_json, '$.risk.hostCode') = 1) <> (p.source_key IS NOT NULL)
+    (p.source_key IS NOT NULL AND json_extract(p.manifest_json, '$.risk.hostCode') <> 1)
     OR EXISTS (SELECT 1 FROM components c WHERE c.pkg = p.pkg AND
       (c.scope <> p.scope OR c.scope_key <> p.scope_key OR
-      (c.kind = 'opencode-plugin' AND ((c.runtime_digest IS NOT NULL) <> (p.materialization = 'copy')))))`).get()
+      (c.kind = 'opencode-plugin' AND (
+        (p.materialization = 'link' AND c.runtime_digest IS NOT NULL)
+        OR (c.enabled = 1 AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.pkg = p.pkg AND g.capability = 'host-code' AND g.manifest_digest = p.manifest_digest AND g.source_key = p.source_key))
+        OR (EXISTS (SELECT 1 FROM grants g WHERE g.pkg = p.pkg AND g.capability = 'host-code' AND g.manifest_digest = p.manifest_digest AND g.source_key = p.source_key) AND p.materialization = 'copy' AND c.runtime_digest IS NULL)
+      ))))`).get()
   if (invalid) throw new PackagesStoreError("integrity", `Invalid host-code or scope binding for ${invalid.package_id}`)
   const conflict = db.prepare(`SELECT a.name, p.package_id FROM components a JOIN components b
     ON a.scope = b.scope AND a.scope_key = b.scope_key AND a.kind = b.kind AND a.name = b.name AND a.pkg <> b.pkg

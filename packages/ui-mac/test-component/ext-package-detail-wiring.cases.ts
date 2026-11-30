@@ -16,6 +16,7 @@ import d5OldCatalog from "../src/renderer/extensions/testvectors/d5-old-catalog.
 import type { CatalogPackageViewV1 } from "../src/shared/catalog-package-view"
 import type {
   CodePuppyPackageEnvelopeV1,
+  McpRemotePayloadV1,
   PackageProfilePayloadV1,
 } from "../src/shared/host-extension-package-contract/decoder"
 import { evaluatePackageForHost, runCatalogInstallWithPackagePreflight, resolveVerifiedPackageV1 } from "../src/main/package-installability"
@@ -195,7 +196,7 @@ const producerCorpus = async () => ({
       requiredSecrets: ["A_KEY", "B_TOKEN"],
       auth: "none",
     },
-  } as unknown as PackageProfilePayloadV1,
+  } as unknown as McpRemotePayloadV1,
 })
 
 const bindPayload = (envelope: CodePuppyPackageEnvelopeV1, payload: PackageProfilePayloadV1) => {
@@ -391,10 +392,11 @@ async function mountHarness(options?: {
       txId: "preauthorized",
       grantedAt: "2026-07-31T00:00:00.000Z",
     })
-  const admissionDeps = {
+  // The install path's dependencies (admission plus the planner's gate and resolver).
+  const admissionDeps: Parameters<typeof installDesktopPackageV1>[1] = {
     loadVerifiedCatalog: async () => ({
       source: "remote",
-      catalog: fixture.raw.source === "none" ? {} : fixture.raw.catalog,
+      catalog: fixture.raw.catalog,
       snapshotDigest: "a".repeat(64),
     }),
     root: () => globalRoot,
@@ -407,7 +409,7 @@ async function mountHarness(options?: {
     secretVersionId: () => "v-0badcafe",
     now: () => new Date("2026-07-31T12:00:00.000Z"),
     advisoryGate: () => ({ allowed: true as const }),
-    resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(fixture.raw.source === "none" ? {} : fixture.raw.catalog, id, version), channel: "cache" as const }),
+    resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(fixture.raw.catalog, id, version), channel: "cache" as const }),
   }
   const admitPackage = createPackageAdmissionCoordinator(admissionDeps)
   const handlers = new Map<string, Handler>()
@@ -524,7 +526,7 @@ async function mountHarness(options?: {
           const result = await runCatalogInstallWithPackagePreflight(intent, {
             loadVerifiedCatalog: async () => ({
               source: "remote",
-              catalog: fixture.raw.source === "none" ? {} : fixture.raw.catalog,
+              catalog: fixture.raw.catalog,
             }),
             installLegacy: async () => {
               throw new Error("package renderer intent fell through to legacy planner")
@@ -1141,7 +1143,7 @@ describe("package detail production renderer path", () => {
     expect(rows.map((row) => row.getAttribute('data-package-component'))).toEqual([ROOT_AGENT_ID, LEAF_SKILL_ID, LEAF_MCP_ID, LEAF_COMMAND_ID, LEAF_UNSUPPORTED_ID])
     // ② 「会装 / 不会装」是**用户能读到的中文**,不是一个 data 属性(属性可以在没有任何文案的
     //    情况下写对 —— 那正是 `#749` 之后的现状)。
-    const stateText = (row: HTMLElement) =>
+    const stateText = (row: Element) =>
       row.querySelector(".codepuppy-ext-package-component-state")?.textContent
     expect(rows.map(stateText)).toEqual([
       zh["codepuppy.ext.packageComponentIncluded"],

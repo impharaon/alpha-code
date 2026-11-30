@@ -12,6 +12,7 @@
 // logging 拖入 electron,mock.module 在同一进程内会泄漏到别的测试文件,故整体隔离。
 
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import { fetchStub } from "../../test-component/fetch-stub"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -169,7 +170,7 @@ describe("#595 退出条件 4:BYOK 目录不受 live allowlist / 平台连通性
 
 describe("#595 退出条件 5:平台目录契约不兼容不得阻断本地目录", () => {
   test("contract-incompatible 上报到 contract-health,但 models-catalog 仍返回本地 BYOK", async () => {
-    globalThis.fetch = (async () => new Response(JSON.stringify({ schema_version: 999, data: "nope" }))) as typeof fetch
+    globalThis.fetch = fetchStub(async () => new Response(JSON.stringify({ schema_version: 999, data: "nope" })))
     const result = await fetchPlatformModels()
     expect(result).toEqual({ error: "contract-incompatible" })
     // 上报仍然发生(独立失败域:renderer 的 a-contract-failure 面照常亮)。
@@ -191,7 +192,7 @@ describe("#595 退出条件 5:平台目录契约不兼容不得阻断本地目�
       pricingBasisModelId: "deepseek-v4-flash",
       models: [{ id: "deepseek-v4-flash", pricing: { input: 1, output: 1 }, display: { name: "DeepSeek V4 Flash", brand: "deepseek" } }],
     })
-    globalThis.fetch = (async () => new Response("{ not json")) as typeof fetch
+    globalThis.fetch = fetchStub(async () => new Response("{ not json"))
     await fetchPlatformModels()
     pinAppliedCatalog(userData, 1) // `#1555`:picker 读 fork 前钉住的已应用目录;这里模拟那次 fork
     const effective = getEffectiveCatalog(userData)

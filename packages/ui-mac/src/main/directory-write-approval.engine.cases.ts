@@ -155,7 +155,7 @@ beforeAll(async () => {
   const codepuppySidecar = createCodePuppySidecarHost({
     view: undefined as never, requests: undefined as never, installName: () => undefined,
     packageAuthorization: async () => ({ ok: false, reason: "not in this scenario" }), searchSources: async () => { throw new Error("not in this scenario") }, install: async () => { throw new Error("not in this scenario") },
-    reloads: { attach: () => () => {}, locationReady: () => {}, receiveReport: () => {} } as never, log: (line) => { log.push(line) },
+    reloads: { attach: () => () => {}, locationReady: () => {}, receiveReport: () => {} } as never, languageStatusChanged: () => {}, log: (line) => { log.push(line) },
   })
   codepuppySidecarHost = codepuppySidecar
   fixedProfile = profile

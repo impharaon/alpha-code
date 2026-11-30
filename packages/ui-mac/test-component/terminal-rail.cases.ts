@@ -3,6 +3,7 @@ import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import presetSolid from "babel-preset-solid"
+import type { JSX } from "solid-js"
 
 GlobalRegistrator.register()
 const solid = await import("solid-js/dist/solid.js")
@@ -49,7 +50,7 @@ async function flush() {
   await Promise.resolve()
 }
 
-function mount(component: () => unknown) {
+function mount(component: () => JSX.Element) {
   const host = document.createElement("div")
   document.body.append(host)
   disposers.push(solidWeb.render(() => component(), host))
@@ -115,7 +116,7 @@ describe("REQ-125 terminal rail panel real Solid mount", () => {
     // 移动即激活:与点击同一条通道,且 DOM 焦点跟到新页签。
     expect(runtime.channelCalls).toContain("open:pty_2")
     expect(tabButton(host, "pty_2")?.getAttribute("aria-selected")).toBe("true")
-    expect(document.activeElement).toBe(tabButton(host, "pty_2"))
+    expect<Element | null | undefined>(document.activeElement).toBe(tabButton(host, "pty_2"))
     expect(tabButton(host, "pty_2")?.tabIndex).toBe(0)
     expect(tabButton(host, "pty_1")?.tabIndex).toBe(-1)
 
@@ -172,7 +173,7 @@ describe("REQ-125 terminal rail panel real Solid mount", () => {
     expect(del.defaultPrevented).toBe(true)
     expect(runtime.channelCalls).toContain("close:pty_1")
     expect(tab(host, "pty_1")).toBeNull()
-    expect(document.activeElement).toBe(tabButton(host, "pty_2"))
+    expect<Element | null | undefined>(document.activeElement).toBe(tabButton(host, "pty_2"))
 
     // 关掉最后一个实例:面板落到空态,焦点交给空态的「新建」按钮,不掉回 body。
     const last = key("Delete")

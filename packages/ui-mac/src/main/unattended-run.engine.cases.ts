@@ -21,6 +21,8 @@ import type { FormInfo } from "@opencode/client"
 import type { AutomationTask } from "../shared/automation-types"
 import type { CodePuppySidecarHost } from "./hub-view"
 import { parseUnattendedLive } from "./codepuppy-sidecar-messages"
+// codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
+const unexpectedSidecarCall = (): never => { throw Error("unexpected main-side write-scope or package-manager request") }
 
 const sandbox = engineSandbox()
 mock.module("electron", () => ({
@@ -56,7 +58,7 @@ const post = (data: unknown) => {
 // 唯一替代的是 Electron 的进程传输,两侧仍用生产 host/bridge 与生产消息解析器。
 ;(process as unknown as { parentPort: unknown }).parentPort = {
   on: (_event: string, listener: (event: { data: unknown }) => void) => listeners.push(listener),
-  postMessage: (data: unknown) => mainHost.receive(data, post),
+  postMessage: (data: unknown) => mainHost.receive(data, post, unexpectedSidecarCall, unexpectedSidecarCall),
 }
 const model = scriptedModel()
 const modelProxy = Bun.serve({
@@ -92,7 +94,7 @@ let detach: (reason: string) => void
 
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
-  mainHost = createCodePuppySidecarHost({ installName: () => undefined, packageAuthorization: async () => ({ ok: false, reason: "not installed" }),
+  mainHost = createCodePuppySidecarHost({ installName: () => undefined, packageAuthorization: async () => ({ ok: false, reason: "not installed" }), searchSources: unexpectedSidecarCall, install: unexpectedSidecarCall,
     view: {
       view: async () => ({ directory, rows: [], warnings: [] }),
       viewForAgent: async () => ({ directory, rows: [], warnings: [] }),

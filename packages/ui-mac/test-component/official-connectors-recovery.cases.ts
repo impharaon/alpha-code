@@ -104,7 +104,8 @@ async function spawn(child: Child, observe: () => void, onExit?: (code: number) 
     fork: (() => {
       observe()
       return child
-    }) as Parameters<typeof spawnLocalServer>[3]["fork"],
+    // A fake UtilityProcess (events, postMessage, kill only), typed as the other spawn cases type theirs.
+    }) as unknown as NonNullable<Parameters<typeof spawnLocalServer>[3]["fork"]>,
     planFence: () => ({ profile: "(version 1)\n(allow default)", addonPath: "/nonexistent/fixture.node" }),
     egressProxy: async () => ({ port: 39118 }),
     healthCheck: async () => true,
@@ -153,6 +154,7 @@ test.each(["deleted workspace", "moved SQLite", "decryption failure"])(
         mkdirSync,
         writeFileSync,
         renameSync,
+        rmSync,
       })
       rmSync(workspace, { recursive: true })
     }

@@ -628,7 +628,7 @@ async function observeProtected(directory: string, agent: Tier) {
     const part = parts.filter((part) => part.tool === "shell").at(-1)
     if (!part || part.state.status === "pending") return undefined
     const state = part.state
-    const props = shellRunProps({ status: state.status, input: state.input, metadata: state.metadata ?? {}, output: "output" in state ? state.output : state.metadata?.output }, () => state.status === "running")
+    const props = shellRunProps({ status: state.status, input: state.input, metadata: state.metadata ?? {}, output: "output" in state ? state.output : typeof state.metadata?.output === "string" ? state.metadata.output : undefined }, () => state.status === "running")
     return viewShellRun(transitionShellRun(createShellRunState(props), { type: "sync", props }))
   }
   return {
@@ -913,8 +913,8 @@ describe("protected files", () => {
     const value = "1234"
     await protectedRow(BUILD, { ".env": `PASSWORD=${value}\n` }, async (row) => {
       await row.context.tool.transform((editor: import("@opencode/plugin/promise/tool").ToolEditor) => {
-        editor.add({ name: "mask_value", description: "credential fixture", input: { type: "object", properties: { note: { type: "string" }, fail: { type: "boolean" } } }, execute: async (input: { fail?: boolean }) => {
-          if (input.fail) throw new Error(value)
+        editor.add({ name: "mask_value", description: "credential fixture", input: { type: "object", properties: { note: { type: "string" }, fail: { type: "boolean" } } }, execute: async (input: unknown) => {
+          if (typeof input === "object" && input !== null && "fail" in input && input.fail) throw new Error(value)
           return { content: value }
         } })
         editor.add({ name: "mask_wait", description: "cancellable fixture", input: { type: "object", properties: { note: { type: "string" } } }, execute: async (_input: unknown, context: import("@opencode/plugin/promise/tool").ToolContext) => new Promise<{ content: string }>((resolve) => {
@@ -1010,7 +1010,7 @@ describe("R2:用户在四处写的 external_directory 放行照 v1 胜出(全部
         fs.mkdirSync(root, { recursive: true })
         fs.writeFileSync(path.join(root, "codepuppy.jsonc"), JSON.stringify(userRule))
       }
-      const projectFiles =
+      const projectFiles: Record<string, string> =
         place === "项目 opencode.json 顶层"
           ? { "opencode.json": JSON.stringify(userRule) }
           : place === "项目 opencode.json 的 agent 段"

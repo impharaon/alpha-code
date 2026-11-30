@@ -29,6 +29,9 @@ import { setPackageStateV1 } from "./ext-install-planner"
 import { mkdtempSync, rmSync } from "node:fs"
 
 
+// The observer plugin's `tools` result (server.js below); the engine's RPC output is untyped.
+type ObserverTools = { setup: number; tools: Array<{ name: string }> }
+
 test('A2 real package installation updates two loaded Locations without reload, persists after rebuild, and disconnects', async () => {
  await assertEngineSandboxed(sandbox)
  const slot = engineSlot(sandbox, 'slice-a-runtime')
@@ -97,7 +100,7 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
  if(state&&state.status.status!=='pending')throw Error(JSON.stringify(state))
  if(Date.now()>end)throw Error('MCP connect timed out')
  }
- let after
+ let after:ObserverTools
  for(const end=Date.now()+10000;;await Bun.sleep(100)){
  after=(await client.rpc.call({rpcID:'slice-a-observer',method:'tools'})).output
  if(after.tools.some(t=>t.name==='browser_navigate'))break
@@ -105,10 +108,10 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
  }
  expect(after.setup).toBe(before.setup)
  expect(after.tools.some(t=>t.name==='browser_close')).toBe(true)
- const otherTools=()=>client.rpc.call({rpcID:'slice-a-observer',method:'tools',location:{directory:other}}).then(result=>result.output)
+ const otherTools=():Promise<ObserverTools>=>client.rpc.call({rpcID:'slice-a-observer',method:'tools',location:{directory:other}}).then(result=>result.output)
  for(const end=Date.now()+15000;!(await otherTools()).tools.some(t=>t.name==='browser_navigate');await Bun.sleep(50))if(Date.now()>end)throw Error('second Location has no browser tool')
  expect((await otherTools()).setup).toBe(beforeOther.setup)
- const result=(await client.rpc.call({rpcID:'slice-a-observer',method:'call',input:session.id})).output
+ const result:{content:Array<{type:string;text:string}>}=(await client.rpc.call({rpcID:'slice-a-observer',method:'call',input:session.id})).output
 
  expect(result.content.some(part=>part.type==='text'&&part.text.length>0)).toBe(true)
  expect(reloads).toBe(0)
@@ -126,7 +129,8 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
  if(Date.now()>end)throw Error('rebuild not active')
  }
  for(const end=Date.now()+60000;;await Bun.sleep(50)){
- if((await client.rpc.call({rpcID:'slice-a-observer',method:'tools'})).output.tools.some(t=>t.name==='browser_close'))break
+ const tools:ObserverTools=(await client.rpc.call({rpcID:'slice-a-observer',method:'tools'})).output
+ if(tools.tools.some(t=>t.name==='browser_close'))break
  if(Date.now()>end)throw Error('persistent definition did not load after rebuild')
  }
  expect(readMcpLeafStrict(PLAYWRIGHT)).toEqual(durable)
@@ -170,7 +174,7 @@ test('A2 real engine startup failure keeps the enabled package and exposes faile
  const connect=async()=>({url:engine.url,username:'opencode',password:'a2-failure'})
  const skillReloads:string[]=[]
  const activated=Promise.withResolvers<void>()
- const installer=createSourceInstaller({globalRoot:()=>root,casBaseRoot:()=>join(sandbox.root,'failed-state'),environment:()=> 'dev',userDataPath:sandbox.root,advisoryGate:()=>({allowed:true}),resolvePackage:async()=>{throw Error('not catalog')},sources:{convertCandidate:async()=>({ok:true,...converted,capture,runtimeIdentity:pluginRuntimeIdentity(converted.package)}),catalogComparisons:async()=>[],release:()=>{}},catalogInstall:async()=>{throw Error('not catalog')},activateMcp:async(id)=>{try{return await createManagedMcpConvergence({root:()=>root,awaitServer:connect,directory:()=>slot.projectDirectory,userDataPath:()=>sandbox.root})(managedMcpNamesOf(root,id))}finally{activated.resolve()}},reloadSkills:(id)=>{skillReloads.push(id)},removeDeparting:()=>{}})
+ const installer=createSourceInstaller({globalRoot:()=>root,casBaseRoot:()=>join(sandbox.root,'failed-state'),environment:()=> 'dev',userDataPath:sandbox.root,advisoryGate:()=>({allowed:true}),resolvePackage:async()=>{throw Error('not catalog')},sources:{convertCandidate:async()=>({ok:true,...converted,capture,runtimeIdentity:pluginRuntimeIdentity(converted.package)}),catalogComparisons:async()=>[],searchedSources:()=>undefined,release:()=>{}},catalogInstall:async()=>{throw Error('not catalog')},activateMcp:async(id)=>{try{return await createManagedMcpConvergence({root:()=>root,awaitServer:connect,directory:()=>slot.projectDirectory,userDataPath:()=>sandbox.root})(managedMcpNamesOf(root,id))}finally{activated.resolve()}},reloadSkills:(id)=>{skillReloads.push(id)},removeDeparting:()=>{}})
  expect(await installer({requestId:'failed_start_a2',source:{kind:'candidate',candidateId:'cand_controlled_failure'},effect:{kind:'all-projects'},via:'chat'})).toMatchObject({ok:true,packageId:'claude:playwright'})
  const client=engineClient(await connect())
  let observed

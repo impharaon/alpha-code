@@ -1,0 +1,7 @@
+// Bun-run scenario files (`*.cases.ts`) that tsconfig.json leaves out of the bundle program (#1846).
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "allowImportingTsExtensions": true },
+  "include": ["src/**/*.cases.ts", "src/**/*.d.ts"],
+  "exclude": []
+}

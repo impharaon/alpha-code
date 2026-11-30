@@ -58,12 +58,12 @@ test("disabled local MCP survives startup and the installed-list enable path con
     fetch: createEngineFetch({
       isEngineOrigin: (value) => value === origin,
       fetch: ((input, init) => engine.fetch(new Request(input, init))) as typeof fetch,
-    }),
+    }) as typeof fetch,
   })
   expect((await client.mcp.status({}, { throwOnError: true })).data?.["local-files"]).toEqual({ status: "disabled" })
   expect(fs.existsSync(pidFile)).toBe(false)
   expect(await setInstallStateByKey({ type: "mcp", name: "local-files", scope: "global", state: "enabled" }, {
-    globalRoot: () => root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null,
+    globalRoot: () => root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
   })).toEqual({ ok: true })
   expect(findRecordV2(root, "mcp", "local-files")?.desiredState).toBe("enabled")
   await client.mcp.connect({ name: "local-files" }, { throwOnError: true })

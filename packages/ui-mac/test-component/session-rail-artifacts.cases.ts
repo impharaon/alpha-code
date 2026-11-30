@@ -4,6 +4,8 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, describe, expect, mock, test } from "bun:test"
 import presetSolid from "babel-preset-solid"
 import { existsSync } from "node:fs"
+import type { Part, ToolPart } from "../src/engine-adapter/contract/v1"
+import type { SessionMessageWithParts } from "../src/renderer/codepuppy-ui/session-rail/artifacts/local-artifacts"
 
 GlobalRegistrator.register()
 const solid = await import("solid-js/dist/solid.js")
@@ -1208,18 +1210,19 @@ describe("REQ-236 #1552 本次对话 / 项目全部(真容器,真 shell)", () =>
 
 // ── DESIGN-local-session-artifacts:本机产物(真容器、真 shell;消息页形状取自真引擎经生产适配器读回的那一页)──────────────
 const LOCAL_DIR = DIR
-const builtinDisplay = (name: string) => ({ identity: { source: "builtin", origin: "", name }, technicalId: name, authority: { kind: "not-asserted" }, location: { kind: "local" } })
+const builtinDisplay = (name: string) => ({ identity: { source: "builtin", origin: "", name }, technicalId: name, authority: { kind: "not-asserted" }, location: { kind: "local" } }) as const
 let localSeq = 0
-function writePart(path: string, end: number) {
-  return { id: `prt_l${++localSeq}`, sessionID: "ses_a", messageID: "msg_l", type: "tool", tool: "write", callID: `c${localSeq}`, display: builtinDisplay("write"), state: { status: "completed", input: { path, filePath: path, content: "x" }, metadata: {}, time: { start: end - 1, end } } }
+function writePart(path: string, end: number): ToolPart {
+  return { id: `prt_l${++localSeq}`, sessionID: "ses_a", messageID: "msg_l", type: "tool", tool: "write", callID: `c${localSeq}`, display: builtinDisplay("write"), state: { status: "completed", input: { path, filePath: path, content: "x" }, output: "", title: "", metadata: {}, time: { start: end - 1, end } } }
 }
-function officePart(path: string, end: number) {
+function officePart(path: string, end: number): ToolPart {
   const id = ++localSeq
   // Application-owned persisted metadata contract, matching the production document tool receipt.
-  return { id: `prt_l${id}`, sessionID: "ses_a", messageID: "msg_l", type: "tool", tool: "codepuppy_document", callID: `c${id}`, display: { identity: { source: "plugin", origin: "app", name: "codepuppy_document" }, technicalId: "codepuppy_document", readable: "codepuppy:document", authority: { kind: "codepuppy-bundled", bindingId: "app", evidenceDigest: "b".repeat(64) }, location: { kind: "local" } }, state: { status: "completed", input: {}, metadata: { codepuppyDocument: { schemaVersion: 1, artifact: { checkId: `check-${id}`, kind: "xlsx", sourcePath: path, artifactPath: path, sourceSha256: "a".repeat(64), artifactSha256: "a".repeat(64) } } }, time: { start: end - 1, end } } }
+  return { id: `prt_l${id}`, sessionID: "ses_a", messageID: "msg_l", type: "tool", tool: "codepuppy_document", callID: `c${id}`, display: { identity: { source: "plugin", origin: "app", name: "codepuppy_document" }, technicalId: "codepuppy_document", readable: "codepuppy:document", authority: { kind: "codepuppy-bundled", bindingId: "app", evidenceDigest: "b".repeat(64) }, location: { kind: "local" } }, state: { status: "completed", input: {}, output: "", title: "", metadata: { codepuppyDocument: { schemaVersion: 1, artifact: { checkId: `check-${id}`, kind: "xlsx", sourcePath: path, artifactPath: path, sourceSha256: "a".repeat(64), artifactSha256: "a".repeat(64) } } }, time: { start: end - 1, end } } }
 }
 
-const localPage = (...parts: unknown[]) => [{ info: { id: "msg_l", sessionID: "ses_a", role: "assistant" }, parts }]
+// Only the assistant message identity matters to the local scan (as local-artifacts.test.ts builds its page).
+const localPage = (...parts: Part[]): SessionMessageWithParts[] => [{ info: { id: "msg_l", sessionID: "ses_a", role: "assistant" } as never, parts }]
 const at = (hour: number, minute: number) => new Date(2026, 10, 19, hour, minute).getTime()
 
 describe("DESIGN-local-session-artifacts 产物页的本机产物(真容器,真 shell)", () => {
@@ -1283,7 +1286,7 @@ describe("DESIGN-local-session-artifacts 产物页的本机产物(真容器,真 
 
   test("同步 store 出现新的写成事实 ⇒ 重读全量,新文档出现;读失败:有 run 时只在本机区说读不到 + 重试,没有 run 时是 error", async () => {
     installFakeRunArtifacts({})
-    let parts: unknown[] = [writePart("a.md", at(9, 0))]
+    let parts: Part[] = [writePart("a.md", at(9, 0))]
     let reads = 0
     const [revision, setRevision] = solid.createSignal("a")
     const shell = runtime.createArtifactsShellHarness({

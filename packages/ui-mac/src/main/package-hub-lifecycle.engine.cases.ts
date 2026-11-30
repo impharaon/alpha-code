@@ -13,6 +13,9 @@ import { hubPackageFixture } from "../../test-component/hub-package.fixture"
 import type { Running } from "../../test-component/codepuppy-engine"
 import type { ReloadRequestMessage, ReloadReportMessage } from "./codepuppy-sidecar-messages"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
+import type { InstallOutcomeV1 } from "../shared/plugin-install"
+// codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
+const unexpectedSidecarCall = (): never => { throw Error("unexpected main-side write-scope or package-manager request") }
 
 const reloadEndpoint = ClientApi.groups["server.location"].endpoints["location.reload"]
 const sandbox = engineSandbox()
@@ -44,6 +47,8 @@ let beforeReady: (() => Promise<void>) | undefined
 let locationReloads = 0
 const reloadRequests: ReloadRequestMessage[] = []
 const reloadReports: ReloadReportMessage[] = []
+const isReloadReport = (message: unknown): message is ReloadReportMessage =>
+  typeof message === "object" && message !== null && "type" in message && message.type === "codepuppy.reload.report"
 let toolCalls = 0
 let runtimeInitializes = 0
 let cloudEndpoint: ReturnType<typeof Bun.serve> | undefined
@@ -116,7 +121,7 @@ beforeAll(async () => {
   globalThis.fetch = (async (input, init) => {
     const request = new Request(input, init)
     const payload = bytes.get(request.url)
-    if (payload) return new Response(payload)
+    if (payload) return new Response(payload.slice())
     if (urls.some((url) => new URL(url).origin === new URL(request.url).origin)) {
       if (!request.url.includes("githubcopilot"))
         return new Response(null, { status: 401, headers: { "www-authenticate": "Bearer" } })
@@ -179,8 +184,8 @@ beforeAll(async () => {
     on: (_event: string, listener: (event: { data: unknown }) => void) => listeners.add(listener),
     off: (_event: string, listener: (event: { data: unknown }) => void) => listeners.delete(listener),
     postMessage: (message: Parameters<typeof main.codepuppySidecar.receive>[0]) => {
-      if (message.type === "codepuppy.reload.report") reloadReports.push(message)
-      main?.codepuppySidecar.receive(message, () => {})
+      if (isReloadReport(message)) reloadReports.push(message)
+      main?.codepuppySidecar.receive(message, () => {}, unexpectedSidecarCall, unexpectedSidecarCall)
     },
   }
   const { codepuppyEngine, scriptedModel } = await import("../../test-component/codepuppy-engine")
@@ -216,7 +221,7 @@ beforeAll(async () => {
   })
   const { registerExtIpcHandlers } = await import("./ext-ipc")
   const postToSidecar = (message: Parameters<Parameters<typeof main.codepuppySidecar.attach>[0]>[0]) => {
-    if (message.type === "codepuppy.reload.request") reloadRequests.push(message)
+    if ("type" in message && message.type === "codepuppy.reload.request") reloadRequests.push(message)
     for (const listener of listeners) listener({ data: message })
   }
   // The sidecar's connector refresh: a fresh engine with a freshly injected launch config.
@@ -595,7 +600,8 @@ test("cold engine generations bind plugin MCP ROOT options secrets and DATA only
   })
   const converted = await convertPluginTree(capture)
   main.pluginSources.convertCandidate = async () => ({ ok: true, ...converted, capture, runtimeIdentity: pluginRuntimeIdentity(converted.package) })
-  const installed = await main.installFromSource({ requestId: "cold_grafana", source: { kind: "candidate", candidateId: "captured_grafana" }, effect: { kind: "all-projects" }, via: "chat" })
+  // gated write channels return unknown; this one is the source installer's outcome.
+  const installed = (await main.installFromSource({ requestId: "cold_grafana", source: { kind: "candidate", candidateId: "captured_grafana" }, effect: { kind: "all-projects" }, via: "chat" })) as InstallOutcomeV1
   expect(installed).toMatchObject({ ok: true })
   if (!installed.ok || !("packageId" in installed)) throw Error("Grafana tree not installed")
   const state = readPackageLedgerStateV1(root)
@@ -646,7 +652,8 @@ async function installLocationPluginFixture(requestId: string, environment: Reco
   })
   const converted = await convertPluginTree(capture)
   main.pluginSources.convertCandidate = async () => ({ ok: true, ...converted, capture, runtimeIdentity: pluginRuntimeIdentity(converted.package) })
-  const installed = await main.installFromSource({ requestId, source: { kind: "candidate", candidateId: requestId }, effect: { kind: "all-projects" }, via: "chat" })
+  // gated write channels return unknown; this one is the source installer's outcome.
+  const installed = (await main.installFromSource({ requestId, source: { kind: "candidate", candidateId: requestId }, effect: { kind: "all-projects" }, via: "chat" })) as InstallOutcomeV1
   expect(installed).toMatchObject({ ok: true })
   if (!installed.ok || !("packageId" in installed)) throw Error("Plugin fixture not installed")
   const state = readPackageLedgerStateV1(root)
@@ -686,7 +693,8 @@ test("plugin MCP remains connected after a skills-only package reload", async ()
     expect(converted.package.entries.some(entry => entry.kind === "mcp")).toBe(false)
     main.pluginSources.convertCandidate = async () => ({ ok: true, ...converted, capture, runtimeIdentity: pluginRuntimeIdentity(converted.package) })
     const before = reloadRequests.length
-    const installed = await main.installFromSource({ requestId: "skills_only_reload", source: { kind: "candidate", candidateId: "skills_only_reload" }, effect: { kind: "all-projects" }, via: "chat" })
+    // gated write channels return unknown; this one is the source installer's outcome.
+    const installed = (await main.installFromSource({ requestId: "skills_only_reload", source: { kind: "candidate", candidateId: "skills_only_reload" }, effect: { kind: "all-projects" }, via: "chat" })) as InstallOutcomeV1
     expect(installed).toMatchObject({ ok: true })
     if (!installed.ok || !("packageId" in installed)) throw Error("Skills fixture not installed")
     skills = installed.packageId

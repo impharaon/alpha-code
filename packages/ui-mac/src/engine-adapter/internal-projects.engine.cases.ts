@@ -116,7 +116,7 @@ beforeAll(async () => {
   expect(defaultWorkspace).toEndWith("/code-puppy")
   const slot = engineSlot(sandbox, "internal-projects")
   const { startEngine } = await import("../../engine/engine-embed")
-  let published: EngineFetch | undefined
+  let published: ReturnType<typeof withEngineAuthorization> | undefined
   engine = await startEngine(
     buildEngineServerOptions({
       hostname: "127.0.0.1",

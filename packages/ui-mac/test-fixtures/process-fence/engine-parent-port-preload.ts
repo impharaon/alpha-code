@@ -9,3 +9,6 @@ if (typeof process.send !== "function") {
   postMessage: (message: unknown) => process.send!(message),
   on: (_event: "message", listener: (event: { data: unknown }) => void) => process.on("message", (data) => listener({ data })),
 }
+
+// A module, so callers can `await import()` it.
+export {}

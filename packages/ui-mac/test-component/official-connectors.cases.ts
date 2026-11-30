@@ -1,5 +1,6 @@
 import { testEgressDial } from "./egress-upstream-fixture"
 import { afterEach, beforeEach, expect, mock, test } from "bun:test"
+import { fetchStub } from "./fetch-stub"
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto"
 import {
   chmodSync,
@@ -19,6 +20,8 @@ import { dirname, join, resolve } from "node:path"
 import { Database } from "bun:sqlite"
 import { engineSandbox, assertEngineSandboxed, engineSlot } from "./engine-sandbox"
 import { createRequire } from "node:module"
+// codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
+const unexpectedSidecarCall = (): never => { throw Error("unexpected main-side write-scope or package-manager request") }
 
 // `#1662`(OpenCode 2):v1 引擎 packages/opencode 随换代删除。「引擎真的那份 {file:} 实现」换成 2.x 的
 // `@opencode/core/config/variable`(Effect,读文件走 FSUtil);MCP 客户端换成 2.x 引擎自己用的 `@modelcontextprotocol/client`。
@@ -79,6 +82,7 @@ import type {
   McpLocalPayloadV1,
   McpRemotePayloadV1,
 } from "../src/shared/host-extension-package-contract/decoder"
+import type { PackageCapabilityV1, PackageProfileIdV1 } from "../src/shared/host-extension-package-contract/registry"
 let iso = "",
   root = "",
   home = ""
@@ -211,14 +215,18 @@ function contents(dir: string): Buffer[] {
   )
 }
 
+// The signed envelope keeps profileId and capabilities as strings; this fixture's component and capabilities are registered ones.
+const profileOf = (f: Awaited<ReturnType<typeof fixture>>) => f.envelope.components[0]!.profileId as PackageProfileIdV1
+const capabilitiesOf = (f: Awaited<ReturnType<typeof fixture>>) => f.envelope.capabilities as PackageCapabilityV1[]
+
 test("closed recipe and capability reject altered endpoint, argv, secret, auth and unknown recipe before installation", async () => {
   for (const name of ["github-official", "dbhub-readonly"] as const) {
     const f = await fixture(name)
     expect(
-      decodePackageProfilePayloadV1(f.envelope.components[0]!.profileId, f.bytes, f.envelope.capabilities).ok,
+      decodePackageProfilePayloadV1(profileOf(f), f.bytes, capabilitiesOf(f)).ok,
     ).toBe(true)
     expect(
-      decodePackageProfilePayloadV1(f.envelope.components[0]!.profileId, f.bytes, ["codepuppy.secret-prerequisite.v1"]).ok,
+      decodePackageProfilePayloadV1(profileOf(f), f.bytes, ["codepuppy.secret-prerequisite.v1"]).ok,
     ).toBe(false)
     for (const change of [
       { officialRecipe: "unknown" },
@@ -238,7 +246,7 @@ test("closed recipe and capability reject altered endpoint, argv, secret, auth a
         JSON.stringify({ ...f.payload, behavior: { ...f.payload.behavior, ...change } }),
       )
       expect(
-        decodePackageProfilePayloadV1(f.envelope.components[0]!.profileId, bytes, f.envelope.capabilities).ok,
+        decodePackageProfilePayloadV1(profileOf(f), bytes, capabilitiesOf(f)).ok,
       ).toBe(false)
     }
     const unknown = structuredClone(f.envelope)
@@ -310,7 +318,7 @@ test("deleted registered workspace does not block either recipe at installation"
   const workspace = join(home, "deleted-workspace")
   mkdirSync(workspace)
   writeWorkspaceTruth(fenceWorkspaceTruthPath(getCodePuppyEnvironment().casBaseRoot, "dev"), [workspace], {
-    mkdirSync, writeFileSync, renameSync: require("node:fs").renameSync,
+    mkdirSync, writeFileSync, renameSync: require("node:fs").renameSync, rmSync,
   })
   rmSync(workspace, { recursive: true })
   for (const name of ["github-official", "dbhub-readonly"] as const) {
@@ -859,6 +867,7 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
   await ready.ledgerReady
   let busy = true
   const { createReloadScheduler } = await import("../../ext/src/reload-scheduler")
+  const { parseReloadRequest } = await import("../src/main/codepuppy-sidecar-messages")
   // `#1662`(#1665):2.x 的调度器问进程内引擎的 `GET /api/session/active`(进程级忙闲),重载打 `POST /api/location/reload`;
   // 登记只认目录。v1 那种按实例的 `session.status` / `instance.dispose` 客户端已不存在。
   const scheduler = createReloadScheduler({
@@ -870,13 +879,17 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
       return new Response("not found", { status: 404 })
     },
     log: () => {}, error: () => {},
-    report: (report) => ready.codepuppySidecar.receive({ type: "codepuppy.reload.report", ...report }, () => {}),
+    report: (report) => ready.codepuppySidecar.receive({ type: "codepuppy.reload.report", ...report }, () => {}, unexpectedSidecarCall, unexpectedSidecarCall),
   })
   scheduler.register(home, {})
-  ready.codepuppySidecar.attach((request) => scheduler.request(request))
+  // As the ext's hub bridge does: only reload requests reach the scheduler.
+  ready.codepuppySidecar.attach((message) => {
+    const request = parseReloadRequest(message)
+    if (request) scheduler.request(request)
+  })
   const original = globalThis.fetch
   // Catalog fetch is the external seam: production admission and both registered IPC bodies run.
-  globalThis.fetch = (async () => new Response(current.bytes, { status: 200 })) as typeof fetch
+  globalThis.fetch = fetchStub(async () => new Response(current.bytes, { status: 200 }))
   const dbfile = join(home, "ipc sqlite.db")
   new Database(dbfile).close()
   try {
@@ -1046,7 +1059,7 @@ export default {id:"test.official-runtime",setup:async(ctx)=>{
   const previous = process.cwd()
   process.chdir(slot.projectDirectory)
   let reloads = 0
-  const engine = await startEngine(buildEngineServerOptions({ hostname: "127.0.0.1", port: 0, password: "official-runtime-proof", engineVersion: "test", databasePath: slot.databasePath, configDirectory: slot.configDirectory, config: { content: JSON.stringify({ plugins: [observer] }) }, models: { fetch: false }, filewatcher: false, platform: process.platform }), { packageManagerEnvironment: {}, projectTrust: () => true, onDispatch: dispatch => async request => { if (new URL(request.url).pathname.endsWith("/location/reload")) reloads++; return dispatch(request) } })
+  const engine = await startEngine(buildEngineServerOptions({ hostname: "127.0.0.1", port: 0, password: "official-runtime-proof", engineVersion: "test", databasePath: slot.databasePath, configDirectory: slot.configDirectory, config: { content: JSON.stringify({ plugins: [observer] }) }, models: { fetch: false }, filewatcher: false, platform: process.platform }), { packageManagerEnvironment: {}, projectTrust: () => true, onDispatch: dispatch => async (request: Request) => { if (new URL(request.url).pathname.endsWith("/location/reload")) reloads++; return dispatch(request) } })
   try {
     const connection = { url: engine.url, username: "opencode", password: "official-runtime-proof" }
     const client = engineClient(connection)

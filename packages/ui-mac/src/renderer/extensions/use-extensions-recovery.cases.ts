@@ -1,6 +1,7 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { createOpencodeClient } from "@opencode-ai/sdk/v2/client"
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test"
+import { fetchStub } from "../../../test-component/fetch-stub"
 import { mkdtemp, mkdir, rm } from "node:fs/promises"
 import { realpathSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -33,11 +34,11 @@ let projectDirectory: string
 /** 生产的引擎适配器:v1 路径 → 2.x `/api/*`;出网前补上引擎口令(生产里由 main 的 onBeforeSendHeaders 补)。 */
 const adapter = createEngineFetch({
   isEngineOrigin: (origin) => origin === new URL(engineUrl).origin,
-  fetch: (input, init) => {
+  fetch: fetchStub(async (input, init) => {
     const request = new Request(input, init)
     request.headers.set("authorization", engineAuthorization(PASSWORD))
     return transport(request)
-  },
+  }),
 })
 let statusPath: string
 let captured: Record<string, { status: string }>
@@ -122,7 +123,6 @@ beforeAll(async () => {
     packageManagerEnvironment: {},
     // `#1713` 契约 C:这套用例读的是一个已允许项目的 MCP 状态形状,信任本身由 project-config-commands.engine.cases.ts 判。
     projectTrust: (directory) => directory === realpathSync(projectDirectory),
-    packageManagerEnvironment: {},
   })
   engineUrl = engine.url
   // The 2.x engine boots a Location (and loads its MCP configuration) on the first request for that directory: wait for
@@ -134,10 +134,11 @@ beforeAll(async () => {
     return ((await listed.json()) as { data?: Array<{ name: string }> }).data?.some((server) => server.name === "recovery-sample") === true
   })
   // Derive the observed HTTP path from the SDK operation that the production hook uses.
-  const client = createOpencodeClient({ baseUrl: engineUrl, fetch: async (request) => {
+  const client = createOpencodeClient({ baseUrl: engineUrl, fetch: fetchStub(async (request) => {
     statusPath = new URL(request instanceof Request ? request.url : String(request)).pathname
-    return adapter(request)
-  } })
+    // The SDK client hands its fetch a Request.
+    return adapter(request as Request)
+  }) })
   const response = await client.mcp.status({ directory: projectDirectory }, { signal: AbortSignal.timeout(10_000) })
   expect(response.response.ok).toBe(true)
   captured = response.data!

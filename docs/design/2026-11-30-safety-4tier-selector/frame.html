@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>四档权限选择器 · 组件增量</title>
+<!-- 继承 composer 的令牌；与其 direction-2026-11 子帧使用同一组正式组件与方向样式。 -->
+<link rel="stylesheet" href="../../../packages/ui-mac/src/renderer/codepuppy-ui/home.css">
+<link rel="stylesheet" href="../../../packages/ui-mac/src/renderer/codepuppy-ui/dialog.css">
+<link rel="stylesheet" href="../../../packages/ui-mac/src/renderer/codepuppy-ui/button.css">
+<link rel="stylesheet" href="../current/composer/design.css">
+<link rel="stylesheet" href="../system/direction.css">
+<style>
+.review{max-width:1120px;margin:auto;padding:var(--a-space-8) var(--a-space-6) var(--a-space-12)}
+.review h1{font-size:var(--a-text-2xl)}
+.review p{margin:var(--a-space-2) 0;color:var(--a-text-secondary)}
+.review a{color:var(--a-text-secondary)}
+.review-note{margin:var(--a-space-4) 0 var(--a-space-6);padding:var(--a-space-4);border:1px solid var(--a-border);border-radius:var(--a-radius-md);background:var(--a-surface);font-size:var(--a-text-sm)}
+.review-grid{display:grid;grid-template-columns:1fr 1fr;gap:var(--a-space-6)}
+.review-section{min-width:0;scroll-margin-top:var(--a-space-4)}
+.review-section h2{font-size:var(--a-text-lg);margin-bottom:var(--a-space-2)}
+.review-caption{font-size:var(--a-text-sm);line-height:var(--a-leading-normal)}
+.s9-frame.fr{width:100%;height:auto;display:block;overflow:visible;flex:initial;border-radius:var(--a-radius-xl);background:var(--a-bg-canvas);box-shadow:var(--a-shadow-sm);border:1px solid var(--a-border)}
+.s9-content{padding:var(--a-space-5)}
+.s9-selector{display:flex;flex-direction:column;justify-content:flex-end;min-height:390px}
+.s9-frame .s9-menu{position:static;display:block;min-width:0;width:100%;margin:0 0 var(--a-space-3);box-shadow:var(--a-shadow-md);border:1px solid var(--a-border);padding:var(--a-space-2);border-radius:var(--a-radius-lg)}
+.s9-frame .s9-menu[hidden]{display:none}
+.s9-frame .s9-option{height:auto;min-height:54px;width:100%;display:grid;grid-template-columns:16px 1fr;gap:0 var(--a-space-2);padding:var(--a-space-2);text-align:left;font-size:var(--a-text-sm);line-height:var(--a-leading-normal)}
+.s9-option .tick{grid-row:1/3;align-self:start;color:var(--a-text)}
+.s9-option .s9-desc{grid-column:2;color:var(--a-text-secondary);font-size:var(--a-text-xs)}
+.s9-frame .s9-option[aria-checked="true"]{background:var(--a-overlay-selected)}
+.s9-option[aria-checked="false"] .tick{visibility:hidden}
+.s9-frame .s9-option[data-tier="allow-all-unsandboxed"] .s9-title{color:var(--a-error);font-weight:var(--a-weight-medium)}
+.s9-frame .s9-pill{border:0;display:inline-flex;align-items:center;gap:var(--a-space-2);height:30px;padding:0 var(--a-space-2);border-radius:var(--a-radius-md);font-size:var(--a-text-sm);font-weight:var(--a-weight-medium);white-space:nowrap;background:transparent;color:var(--a-perm-allow)}
+.s9-frame .s9-pill[data-tier="read-only"]{color:var(--a-perm-readonly)}
+.s9-frame .s9-pill[data-tier="ask"]{color:var(--a-perm-ask)}
+.s9-frame .s9-pill[data-tier="allow-all-unsandboxed"],.s9-frame .s9-confirm{background:var(--a-error);color:var(--a-text-on-accent)}
+/* 深色错误色为浅红；深色文字继承方向稿令牌以保持对比度。 */
+.s9-frame.is-dark .s9-pill[data-tier="allow-all-unsandboxed"]{color:var(--a-bg-canvas)}
+.s9-pill .a-ic{width:14px;height:14px;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.s9-frame .s9-pill:hover{box-shadow:inset 0 0 0 1px currentColor}
+.s9-frame button:focus-visible{outline:2px solid var(--a-accent);outline-offset:2px}
+.s9-comp .comp-row{flex-wrap:wrap}
+.s9-comp .s9-draft{min-height:48px;padding:var(--a-space-3) var(--a-space-4);font-size:var(--a-text-md)}
+.s9-frame .s9-panel{position:static;inset:auto;margin:0;width:100%;max-height:none;box-shadow:var(--a-shadow-md)}
+.s9-frame .s9-panel .a-dialog-title{margin:0}
+.s9-frame .s9-panel .a-dialog-body p{margin:0;color:var(--a-text-secondary);font-size:var(--a-text-sm);line-height:var(--a-leading-normal)}
+.s9-frame .s9-panel .a-dialog-footer{border-top:0}
+.s9-frame .s9-panel .a-btn{padding:0 var(--a-space-3);font-size:var(--a-text-sm)}
+.s9-confirm-stage{min-height:390px;display:flex;align-items:center;background:var(--a-bg-subtle);border-radius:inherit}
+.s9-frame .s9-cancel{background:var(--a-surface);border:1px solid var(--a-border)}
+.s9-state-list{display:grid;gap:var(--a-space-3)}
+.s9-state-row{display:flex;align-items:center;justify-content:space-between;gap:var(--a-space-3)}
+.s9-frame .s9-detail{color:var(--a-text-secondary);font-size:var(--a-text-xs);margin:0}
+.s9-dark{margin-top:var(--a-space-3)}
+.s9-platform .s9-menu{margin-top:var(--a-space-3)}
+.s9-platform-note{padding:0 var(--a-space-2) var(--a-space-2);font-size:var(--a-text-xs);color:var(--a-text-secondary)}
+.s9-automation{border-top:1px solid var(--a-border);margin-top:var(--a-space-4);padding-top:var(--a-space-3);display:flex;justify-content:space-between;align-items:center;font-size:var(--a-text-sm)}
+.s9-live-dialog{padding:0;border:0;background:transparent;max-width:calc(100vw - 48px);width:420px;overflow:visible}
+.s9-live-dialog::backdrop{background:var(--a-scrim)}
+.s9-live-dialog .s9-frame{box-shadow:var(--a-shadow-overlay);border-radius:var(--a-radius-2xl)}
+@media(max-width:740px){.review-grid{grid-template-columns:1fr}.review{padding:var(--a-space-5)}.s9-state-row{flex-wrap:wrap}}
+</style>
+</head>
+<body>
+<main class="review">
+  <h1>四档权限选择器</h1>
+  <p>会话输入框组件增量 · 2026-11-30 · 待与规格共同审阅</p>
+  <aside class="review-note">
+    <b>与上一稿的关系</b>：继承 <a href="../current/composer/design.html#direction-2026-11">composer 新视觉方向</a>的输入框、按钮与中性选中态，复用其 CSS 令牌和共享样式；参考 <a href="../current/conversation-timeline/design.html#approval-states">批准面板</a>的简短动作措辞。现行 <a href="../current/composer/design.html#perm">三档菜单</a>中「全部批准」改称「自动」，新增无沙盒档、一次确认及持续红色状态；删除已不适用于四档的「任何档都越不过」共同说明。只展示组件，不复制会话页面，未经批准不并入活稿。
+  </aside>
+  <div class="review-grid">
+    <section class="review-section" id="tier-popover">
+      <h2>01 · 选择本次会话的权限</h2>
+      <div class="fr s9-frame" data-selector="mac">
+        <div class="s9-content s9-selector">
+          <div class="a-pop s9-menu" id="mac-menu" role="menu" aria-label="会话权限"></div>
+          <div class="comp s9-comp">
+            <div class="s9-draft">帮我整理这个项目的文件</div>
+            <div class="comp-row"><span class="grow"></span><button class="s9-pill" data-tier="auto" aria-haspopup="menu" aria-expanded="true" aria-controls="mac-menu"></button></div>
+          </div>
+        </div>
+      </div>
+      <p class="review-caption">可操作：点击档位；菜单初始展开供审阅。普通切换 2 次点击，进入无沙盒 3 次（含打开菜单）。新会话默认「自动」；保留已选「请求审批」。</p>
+    </section>
+    <section class="review-section" id="unsandboxed-confirm">
+      <h2>02 · 只确认一次</h2>
+      <div class="fr s9-frame"><div class="s9-content s9-confirm-stage" id="confirm-preview"></div></div>
+      <p class="review-caption">取消 / Esc 保留原档位；确认后直接更新当前会话的权限胶囊，不再加成功提示或第二次确认。无沙盒只作用于会话命令与文件操作，不将终端面板、联网工具或扩展一并承诺为无保护。</p>
+    </section>
+    <section class="review-section" id="active-pill-states">
+      <h2>03 · 收起后仍看得见</h2>
+      <div class="fr s9-frame"><div class="s9-content s9-state-list" id="pill-examples"></div></div>
+      <div class="fr s9-frame is-dark s9-dark"><div class="s9-content"><span class="s9-pill" data-tier="allow-all-unsandboxed" id="dark-pill"></span></div></div>
+      <p class="review-caption">常规档沿用现有权限色；无沙盒用实底、警示图标和完整文字持续显示，不靠色点或悬停说明。深色主题同样保持高对比。示例条不作为额外产品按钮。</p>
+    </section>
+    <section class="review-section" id="non-mac-honest-state">
+      <h2>04 · 设备不提供保护时如实说明</h2>
+      <div class="fr s9-frame s9-platform" data-selector="other"><div class="s9-content">
+        <button class="s9-pill" data-tier="auto" aria-haspopup="menu" aria-expanded="true" aria-controls="other-menu"></button>
+        <div class="a-pop s9-menu" id="other-menu" role="menu" aria-label="会话权限"></div>
+        <div class="s9-platform-note">此设备不提供项目沙盒保护。</div>
+        <div class="s9-automation"><span>自动化任务</span><span>自动</span></div>
+      </div></div>
+      <p class="review-caption">Windows / Linux 示例：可正常选档，不画假开关；「自动」不写“项目内沙盒”。确认写“这台电脑”，不写 Mac。自动化任务只有「自动」且不提供会话切档入口。Mac 无法提供保护时也使用如实说明，不能展示受保护状态。</p>
+    </section>
+  </div>
+  <aside class="review-note">
+    <b>首次用户精简检查</b>：主路径只有“权限档位”一个选择概念；无沙盒多一个“本次会话直接操作电脑”的风险概念。四项各一行说明、一个选中勾；无默认徽标、推荐徽标、保护开关、逐工具矩阵或重复边界段落。确认仅保留必要的取消与确认。菜单支持 ↑↓ / Home / End、回车、Esc、点外关闭；关闭后焦点回入口，确认框锁定键盘焦点。两个设备示例为相互独立的会话，不读取或更改真实系统权限。
+  </aside>
+</main>
+<template id="confirm-content">
+  <div class="a-dialog-panel s9-panel">
+    <div class="a-dialog-header"><h3 class="a-dialog-title">开启全部批准（无沙盒）？</h3></div>
+    <div class="a-dialog-body"><p>本次会话的命令和文件修改将直接在<span data-device>你的 Mac</span>上执行，不再询问，也不受项目沙盒保护。终端、连接器和扩展启动的程序仍受沙盒限制，联网工具规则不变。</p></div>
+    <div class="a-dialog-footer"><button class="a-btn s9-cancel" type="button" data-cancel>取消</button><button class="a-btn s9-confirm" type="button" data-confirm>开启无沙盒</button></div>
+  </div>
+</template>
+<dialog class="s9-live-dialog" aria-label="开启全部批准（无沙盒）？"><div class="fr s9-frame"></div></dialog>
+<script>
+const tiers = [
+  { id: 'read-only', title: '只读', desc: '只看文件，不改文件、不运行命令。' },
+  { id: 'ask', title: '请求审批', desc: '改文件、运行命令前先问你。' },
+  { id: 'auto', title: '自动', desc: '项目内自动执行，项目外操作仍需批准。' },
+  { id: 'allow-all-unsandboxed', title: '全部批准 · 无沙盒', desc: '命令和文件修改直接执行、可能联网，不再询问。' }
+]
+const icon = '<svg class="a-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 18H2Z"/><path d="M12 9v5m0 3v.1"/></svg>'
+const chevron = '<svg class="a-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>'
+function pill(tier, interactive = true) {
+  return (tier.id === 'allow-all-unsandboxed' ? icon : '') + '<span>' + tier.title + '</span>' + (interactive ? chevron : '')
+}
+const dialog = document.querySelector('dialog')
+const template = document.querySelector('#confirm-content')
+document.querySelector('#confirm-preview').append(template.content.cloneNode(true))
+let pending
+function closeDialog() {
+  dialog.close()
+  pending?.querySelector('.s9-pill').focus()
+}
+function apply(root, tier) {
+  const button = root.querySelector('.s9-pill')
+  button.dataset.tier = tier.id
+  button.innerHTML = pill(tier)
+  root.querySelectorAll('[data-option]').forEach(item => item.setAttribute('aria-checked', String(item.dataset.tier === tier.id)))
+}
+function openConfirmation(root) {
+  pending = root
+  const host = dialog.querySelector('.s9-frame')
+  host.replaceChildren(template.content.cloneNode(true))
+  if (root.dataset.selector === 'other') host.querySelector('[data-device]').textContent = '这台电脑'
+  host.querySelector('[data-cancel]').onclick = closeDialog
+  host.querySelector('[data-confirm]').onclick = () => { apply(root, tiers[3]); closeDialog() }
+  dialog.showModal()
+  host.querySelector('[data-cancel]').focus()
+}
+for (const root of document.querySelectorAll('[data-selector]')) {
+  const menu = root.querySelector('[role="menu"]')
+  const trigger = root.querySelector('.s9-pill')
+  menu.innerHTML = '<div class="a-pop-label">会话权限</div>' + tiers.map(tier => {
+    const title = tier.id === 'auto' && root.dataset.selector === 'mac' ? '自动（项目内沙盒）' : tier.title
+    const desc = tier.id === 'auto' && root.dataset.selector === 'other' ? '项目外文件、私密文件仍需批准。' : tier.desc
+    return '<button class="a-pop-item s9-option" role="menuitemradio" data-option data-tier="' + tier.id + '" aria-checked="' + (tier.id === 'auto') + '"><span class="tick" aria-hidden="true">✓</span><span class="s9-title">' + title + '</span><span class="s9-desc">' + desc + '</span></button>'
+  }).join('')
+  function close() { menu.hidden = true; trigger.setAttribute('aria-expanded', 'false') }
+  trigger.innerHTML = pill(tiers[2])
+  trigger.onclick = () => { menu.hidden = !menu.hidden; trigger.setAttribute('aria-expanded', String(!menu.hidden)); if (!menu.hidden) menu.querySelector('[aria-checked="true"]').focus() }
+  trigger.onkeydown = event => { if (event.key === 'ArrowDown') { event.preventDefault(); menu.hidden = false; trigger.setAttribute('aria-expanded', 'true'); menu.querySelector('[aria-checked="true"]').focus() } }
+  menu.onclick = event => {
+    const item = event.target.closest('[data-option]')
+    if (!item) return
+    const tier = tiers.find(value => value.id === item.dataset.tier)
+    close()
+    if (tier.id === 'allow-all-unsandboxed' && trigger.dataset.tier !== tier.id) { openConfirmation(root); return }
+    apply(root, tier)
+    trigger.focus()
+  }
+  root.onkeydown = event => {
+    if (event.key === 'Escape') { close(); trigger.focus(); return }
+    if (menu.hidden || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    const items = [...menu.querySelectorAll('[data-option]')]
+    const current = items.indexOf(document.activeElement)
+    const index = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length
+    items[index].focus()
+  }
+  document.addEventListener('click', event => { if (!root.contains(event.target)) close() })
+}
+dialog.addEventListener('cancel', event => { event.preventDefault(); closeDialog() })
+dialog.addEventListener('click', event => { if (event.target === dialog) closeDialog() })
+document.querySelector('#confirm-preview [data-cancel]').onclick = () => document.querySelector('[data-selector="mac"] .s9-pill').focus()
+document.querySelector('#confirm-preview [data-confirm]').onclick = () => apply(document.querySelector('[data-selector="mac"]'), tiers[3])
+document.querySelector('#pill-examples').innerHTML = tiers.map(tier => '<div class="s9-state-row"><span class="s9-pill" data-tier="' + tier.id + '">' + pill(tier, false) + '</span><span class="s9-detail">' + (tier.id === 'allow-all-unsandboxed' ? '本次会话直接操作 Mac' : tier.id === 'auto' ? '新会话默认' : tier.id === 'ask' ? '改动前先问你' : '只查看') + '</span></div>').join('')
+document.querySelector('#dark-pill').innerHTML = pill(tiers[3], false)
+</script>
+</body>
+</html>

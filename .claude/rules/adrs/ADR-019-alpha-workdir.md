@@ -2,9 +2,12 @@
 id: ADR-019
 title: ".alpha 项目工作目录:alpha harness 产物全量收敛"
 status: accepted
+superseded_by: ADR-052
 date: 2026-07-03
 related: [ADR-002, ADR-005, ADR-006, ADR-014]
 ---
+
+> **2026-11-30 局部取代：** [ADR-052](ADR-052-plugin-package-v2-and-config-4layer.md) 取代本文的全局根、全局安装物及旧桥接/配置落盘条款；项目自有目录与用户内容边界仍有效。`superseded_by` 指这些条款，历史正文保留。
 
 ## 背景
 用户问 alpha 是否应像 codex(`.codex`)/ Claude Code(`.claude`)那样有自己的项目工作目录、harness 落点是否该设计。事实核查:opencode **已有** `.opencode/`(tool/plugin/agent/command/skill/theme/opencode.jsonc,引擎运行时自动发现)+ 全局 `~/.config/opencode`;真问题 = **alpha 自有 harness 产物**(云任务 contract/artifact、run 记录、alpha 项目偏好、dispatch 状态)无固定落点。2026-07-03 用户拍板:**全部进 `.alpha/`**(否决「混合」作主案)。

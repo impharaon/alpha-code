@@ -5,6 +5,7 @@ import { DatabaseSync, type StatementSync } from "node:sqlite"
 import { sha256Hex } from "@codepuppy/kernel"
 import { layoutPaths } from "../user-data-layout"
 import { PACKAGES_SCHEMA } from "./schema"
+import { OFFICIAL_CONNECTOR_NAMES, isOfficialConnector } from "../official-connector-names"
 
 export type TxOp = "install" | "update" | "uninstall" | "set-state" | "save-config" | "host-code-attempt" | "host-code-quarantine" | "host-code-retry"
 export type AfterCommit =
@@ -92,9 +93,10 @@ export function openPackagesStore(input: {
 
   function secretDirectory(dir: string, txId: string) {
     if (!isAbsolute(dir) || resolve(dir) !== dir || basename(dir) !== txId) throw new PackagesStoreError("integrity", "Invalid prepared credential directory")
-    const valid = [paths.mcpSecrets, paths.packageSecrets].some((root) => {
+    const valid = [paths.mcpSecrets, paths.packageSecrets, paths.connectorSecrets, paths.connectors].some((root) => {
       const parts = relative(root, dir).split(sep)
-      return parts.length === 2 && parts[0] !== ".." && parts[0] !== "" && parts[1] === txId
+      return parts.length === 2 && parts[0] !== ".." && parts[0] !== "" && parts[1] === txId &&
+        (root !== paths.connectorSecrets && root !== paths.connectors || isOfficialConnector(parts[0]!))
     })
     if (!valid) throw new PackagesStoreError("integrity", "Prepared credentials must belong to this transaction")
   }
@@ -129,6 +131,30 @@ export function openPackagesStore(input: {
           if (!secrets.has(dir)) remove(dir, report)
         }
       }
+    }
+    const official = new Set<string>()
+    const retainOfficial = (file: string) => {
+      for (const root of [paths.connectorSecrets, paths.connectors]) for (const name of OFFICIAL_CONNECTOR_NAMES) {
+        const prefix = join(root, name) + sep
+        const offset = file.indexOf(prefix)
+        if (offset < 0) continue
+        const generation = file.slice(offset + prefix.length).split(sep)[0]
+        if (generation && generation !== "." && generation !== "..") official.add(join(name, generation))
+      }
+    }
+    for (const dir of secrets) retainOfficial(dir)
+    for (const row of db.prepare("SELECT p.manifest_json, c.entry_id FROM components c JOIN packages p ON p.pkg = c.pkg").all()) {
+      const manifest = JSON.parse(String(row.manifest_json)) as { entries?: Array<{ id: string }> }
+      const visit = (value: unknown): void => {
+        if (typeof value === "string") { retainOfficial(value); return }
+        if (value && typeof value === "object") Object.values(value).forEach(visit)
+      }
+      visit(manifest.entries?.find(entry => entry.id === row.entry_id))
+    }
+    for (const root of [paths.connectorSecrets, paths.connectors]) for (const name of OFFICIAL_CONNECTOR_NAMES) {
+      const parent = join(root, name)
+      if (!existsSync(parent)) continue
+      for (const generation of readdirSync(parent)) if (!official.has(join(name, generation))) remove(join(parent, generation), report)
     }
     const staging = new Set(active.map((row) => row.staging_dir))
     if (existsSync(paths.staging)) for (const tx of readdirSync(paths.staging)) {

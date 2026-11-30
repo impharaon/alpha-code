@@ -223,7 +223,7 @@ test("recorded agent and MCP payload install and uninstall atomically with isola
 })
 
 test("process exits at every durable boundary recover the whole old or new revision and collect sealed staging", async () => {
-  for (const phase of ["begin", "register-before", "register-after", "mkdir", "secret", "prepare", "materialize", "commit", "after-commit", "reinstall"]) {
+  for (const phase of ["begin", "register-before", "register-after", "mkdir", "secret", "prepare", "materialize", "commit", "after-commit", "reinstall", "official"]) {
     const f = fixture()
     await f.store.close()
     const child = Bun.spawn([process.execPath, new URL("./crash.cases.ts", import.meta.url).pathname, f.root, phase], { stdout: "ignore", stderr: "pipe" })
@@ -239,6 +239,10 @@ test("process exits at every durable boundary recover the whole old or new revis
     expect(report.aborted.length).toBe(committed ? 0 : 1)
     expect(report.completed.length).toBe(phase === "reinstall" ? 2 : committed ? 1 : 0)
     expect(readdirSync(f.paths.staging)).toEqual([])
+    for (const root of [f.paths.connectorSecrets, f.paths.connectors]) {
+      const parent = join(root, "dbhub-readonly")
+      if (existsSync(parent)) expect(readdirSync(parent)).toEqual([])
+    }
     const secretDirs = existsSync(join(f.paths.packageSecrets, "key")) ? readdirSync(join(f.paths.packageSecrets, "key")) : []
     expect(secretDirs).toHaveLength(committed ? 1 : 0)
     const contentDirs = existsSync(f.paths.packages) ? readdirSync(f.paths.packages) : []
@@ -314,4 +318,60 @@ test("runtime snapshot keeps manifest defaults and publishes read-only discovery
   for (const entry of snapshot.enabledSkillDirs) expect(existsSync(join(entry.dir, "SKILL.md"))).toBe(true)
   expect(existsSync(join(f.paths.engine, "ext-store"))).toBe(false)
   expect(existsSync(join(f.paths.engine, "skills-enabled.json"))).toBe(false)
+})
+
+// Integration: the application's own DBHub recipe and ledger schema.
+test("official connector generations register before creation and GC retains both roots through either live reference", async () => {
+  const f = fixture()
+  const generation = (txId: string) => ({ secret: join(f.paths.connectorSecrets, "dbhub-readonly", txId), config: join(f.paths.connectors, "dbhub-readonly", txId) })
+  const prepare = async (tx: import("./index").Staging) => {
+    const dirs = generation(tx.txId)
+    for (const dir of [dirs.secret, dirs.config]) {
+      tx.registerSecretDir(dir)
+      expect(existsSync(dir)).toBe(false)
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+    }
+    writeFileSync(join(dirs.secret, "secret.enc"), "fixture-ciphertext", { mode: 0o600 })
+    writeFileSync(join(dirs.config, "dbhub.toml"), require("../official-connector-recipes").DBHUB_READONLY_TOML, { mode: 0o400 })
+    chmodSync(dirs.config, 0o555)
+    return { ...dirs, txId: tx.txId }
+  }
+  let aborted: ReturnType<typeof generation> | undefined
+  await expect(f.store.mutate("install", async tx => {
+    expect(() => tx.registerSecretDir(join(f.paths.connectorSecrets, "unknown", tx.txId))).toThrow("transaction")
+    expect(() => tx.registerSecretDir(join(f.paths.connectors, "dbhub-readonly", "different-tx"))).toThrow("directory")
+    aborted = await prepare(tx)
+    throw Error("abort official prepare")
+  }, () => ({ value: undefined, afterCommit: [] }))).rejects.toThrow("abort official prepare")
+  expect(existsSync(aborted!.secret)).toBe(false)
+  expect(existsSync(aborted!.config)).toBe(false)
+  const first = await f.store.mutate("install", prepare, (db, prepared) => {
+    const pkg = insert(db, "created:official")
+    db.prepare("INSERT INTO package_secrets VALUES (?,'ciphertext',?,?)").run(pkg, join(prepared.secret, "secret.enc"), prepared.txId)
+    return { value: { ...prepared, pkg }, afterCommit: [{ kind: "gc" }] }
+  })
+  const second = await f.store.mutate("update", prepare, (db, prepared) => {
+    db.prepare("UPDATE packages SET manifest_json = ? WHERE pkg = ?").run(JSON.stringify({ risk: { hostCode: false }, entries: [{ id: "mcp", command: [[join(prepared.config, "dbhub.toml")]] }] }), first.pkg)
+    component(db, first.pkg, "mcp")
+    return { value: prepared, afterCommit: [{ kind: "gc" }] }
+  })
+  const orphan = await f.store.mutate("update", prepare, (_db, prepared) => ({ value: prepared, afterCommit: [{ kind: "gc" }] }))
+  expect(existsSync(orphan.config)).toBe(true)
+  f.store.recover()
+  for (const live of [first, second]) for (const dir of [live.secret, live.config]) expect(existsSync(dir)).toBe(true)
+  for (const dir of [orphan.secret, orphan.config]) expect(existsSync(dir)).toBe(false)
+  expect(statSync(join(second.config, "dbhub.toml")).mode & 0o777).toBe(0o400)
+  expect(JSON.stringify(credentialLayout({ userDataPath: f.root }).tables)).not.toContain(f.paths.connectorSecrets)
+  await f.store.mutate("uninstall", async () => {}, db => {
+    db.prepare("DELETE FROM package_secrets").run()
+    return { value: undefined, afterCommit: [{ kind: "gc" }] }
+  })
+  for (const dir of [first.secret, first.config]) expect(existsSync(dir)).toBe(false)
+  for (const dir of [second.secret, second.config]) expect(existsSync(dir)).toBe(true)
+  await f.store.mutate("uninstall", async () => {}, db => {
+    db.prepare("DELETE FROM components").run()
+    return { value: undefined, afterCommit: [{ kind: "gc" }] }
+  })
+  for (const dir of [second.secret, second.config]) expect(existsSync(dir)).toBe(false)
+  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(1)
 })

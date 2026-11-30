@@ -37,6 +37,16 @@ const install = () => {
   crash("mkdir")
   writeFileSync(join(secret, "token"), "fixture-value", { mode: 0o600 })
   crash("secret")
+  if (phase === "official") {
+    for (const root of [paths.connectorSecrets, paths.connectors]) {
+      const dir = join(root, "dbhub-readonly", tx.txId)
+      tx.registerSecretDir(dir)
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      writeFileSync(join(dir, root === paths.connectors ? "dbhub.toml" : "secret.enc"), "fixture", { mode: root === paths.connectors ? 0o400 : 0o600 })
+      chmodSync(dir, 0o555)
+    }
+    crash("official")
+  }
   mkdirSync(join(tx.dir, "sealed"))
   writeFileSync(join(tx.dir, "sealed", "file"), bytes, { mode: 0o444 })
   chmodSync(join(tx.dir, "sealed"), 0o555)

@@ -410,7 +410,9 @@ export type Staging = {
   readonly txId: string
   readonly dir: string               // state/staging/<txId>/,begin 时已登记进 tx_log.staging_dir
   /** 在 mkdir 一个凭据代目录之前调用:用一个独立的小事务把 dir 追加进本 tx 的 tx_log.prepared_secret_dirs_json,提交后才返回。
-   *  dir 必须恰为 credentials/mcp/<server>/<txId> 或 credentials/packages/<packageKey>/<txId>(本 tx 的 txId),否则抛 integrity */
+   *  dir 必须恰为 credentials/mcp/<server>/<txId>、credentials/packages/<packageKey>/<txId>、
+   * credentials/connectors/<name>/<txId> 或 state/connectors/<name>/<txId>;后两者 name ∈ OFFICIAL_CONNECTOR_NAMES。
+   * 末段必须等于本 tx 的 txId,否则抛 integrity;全部登记仍使用 prepared_secret_dirs_json,不新增 DDL */
   registerSecretDir(dir: string): void
 }
 export type AfterCommit =                                        // 只描述动作,不携带待删路径
@@ -627,7 +629,8 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
    staging 目录;包 id、MCP 条目的 `<server>` 与 `packageKey` 要等 prepare 解码之后才知道。
 2. **prepare**(不在 commit 事务内):取源 → 适配器 / 解码 → 写进 `state/staging/<txId>/` → 逐节点按 tree 校验 → 按 §4.3 设权限
    (文件 `mode & 0o111 ? 0o555 : 0o444`、目录 `0o555`、Windows 只读属性)→ 对每个文件 `fsyncFileSync`、对整树 `fsyncDirTreeSync`(P-04)→
-   写密钥:每个凭据代目录(`credentials/mcp/<server>/<txId>/`、`credentials/packages/<packageKey>/<txId>/`)先 `tx.registerSecretDir(dir)`(§4.3,
+   写密钥及官方配方:每个代目录(`credentials/mcp/<server>/<txId>/`、`credentials/packages/<packageKey>/<txId>/`、
+   `credentials/connectors/<name>/<txId>/`、`state/connectors/<name>/<txId>/`,后两者 name ∈ OFFICIAL_CONNECTOR_NAMES)先 `tx.registerSecretDir(dir)`(§4.3,
    提交后返回)、再 `mkdir(0o700)`、再经 `writeLayerFile` 写文件 —— 盘上出现的每个凭据代目录在此之前都已登记在 `tx_log` 里。
    link 包跳过落盘,只记 `link_root = realpath`。
 3. **materialize**:`state/packages/<hex>/` 不存在 ⇒ `renameAtomicSync(staging, target)`;已存在 ⇒ 按 `package_files` 复核后丢弃 staging(同内容复用)。
@@ -641,6 +644,12 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
    - (d) `gc`:现算三类无活引用的路径 —— `state/packages/` 下不被任何 `packages.content_digest` 引用的目录、`credentials/{mcp,packages}/` 下不被任何
      `package_secrets.credential_path` 引用的 `<txId>` 目录、`state/staging/` 下没有非终态 `tx_log` 行的目录;删除前递归恢复可写位(Windows 清只读属性);
      遇 `EBUSY` / `EPERM` / `EACCES`(典型:Windows 上运行中的 MCP / LSP 二进制锁住包目录)记一行、跳过,留给下次启动的 `recover()`,不阻断本 tx;
+     官方连接器代另按 `(name, txId)` 的活引用并集处理:来自 `package_secrets.credential_path` 中
+     `credentials/connectors/<name>/<txId>/<file>`、存活 `components` 对应 manifest 条目引用的
+     `state/connectors/<name>/<txId>/`、以及非终态 `tx_log` 登记路径。并集中的每一代同时保留密文与配置两处;
+     GC 对 `credentials/connectors/` 与 `state/connectors/` 收集无引用代,删除前递归恢复写位(含 `0o400` 的 `dbhub.toml`),
+     同样跳过并记录 `EBUSY` / `EPERM` / `EACCES`。官方密文路径记入现有 `package_secrets`,
+     仍不属于 `credentialLayout().tables`,不会推入 sidecar 凭据表。
    - (e) 置 `done`。**`mutate()` 在 (e) 之后返回,队列也在此时才放行下一个操作**:紧接着的重装或 `close()` 不会与本 tx 的 (d) 交错
      (否则 tx2 刚提交引用的同内容目录可能被 tx1 现算时的旧活引用集删掉)。(d) 只做本地删除且对删不掉的目录不等待,时长有界;
      保存返回时新凭据已在 sidecar 进程内表里(a),与 I-57 语义一致。
@@ -648,7 +657,7 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 **删除暂存与凭据代的统一做法**(恢复、prepare 失败收尾、(d) 共用):删之前先递归恢复可写位 —— POSIX 上目录 `chmod u+rwx`、文件 `chmod u+w`
 (staging 里的节点已按 §4.3 设成 `0o555` / `0o444`,macOS 上不恢复就 `rm` 会 `EACCES`),Windows 上清只读属性;然后递归删除。
 
-**启动恢复**(`recover()`,在任何读写与引擎启动之前):`prepared` ⇒ 按上述做法删 staging 与 `prepared_secret_dirs_json` 列出的目录,置 `aborted`;
+**启动恢复**(`recover()`,在任何读写与引擎启动之前):`prepared` ⇒ 按上述做法删 staging 与 `prepared_secret_dirs_json` 列出的全部目录(含官方密文与配置目录,先恢复写位),置 `aborted`;
 `committed` ⇒ 重放 (b)(不重放 (a)(c):引擎尚未启动,启动时 T1 交出的整表即包含当前凭据),置 `done`;最后跑一次 (d)。
 因为 GC 永远按**当时**的活引用现算、`after_commit_json` 里没有待删路径,一个旧 tx 的重放不可能删掉后来的 tx 又引用起来的同内容目录。
 可达的失败窗口只剩两类:提交前崩溃(用户看到的仍是旧状态,staging 与新凭据代被收)与提交后崩溃(新状态已生效,投影下次启动补齐)。

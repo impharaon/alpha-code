@@ -1,6 +1,6 @@
 {
   "artifactPath": "contracts/extension-package/artifact",
-  "artifactSha256": "3b8f93d86a4a18e0c6faed20b3488057a52326c91836d3a4440be437c4f2c8e3",
+  "artifactSha256": "eb9a97e6f16b552f0988874382bb039a808b75dab334498242b63a18422c0e77",
   "files": [
     {
       "bytes": 118,
@@ -20,7 +20,7 @@
     {
       "bytes": 6822,
       "path": "claude-code.rules.v1.json",
-      "sha256": "104d2c4f19cce09b141a0b730ca17bbf0e3d37d6106f8fbf0c4b4afaa330443c"
+      "sha256": "70c20537f273a3c1bf3d63635061d7e6fac26defdef07eea44c2980ef15222d0"
     },
     {
       "bytes": 2220,
@@ -35,7 +35,7 @@
     {
       "bytes": 15886,
       "path": "codex.rules.v1.json",
-      "sha256": "2635418f935b3742515d7f303eba38313c54bc768a2ba1f6f495f6d67089ca13"
+      "sha256": "bb1284c6ab5b22401287219a136e6f47151de1f447f0552f5f893590fb7d74e7"
     },
     {
       "bytes": 9247,
@@ -75,12 +75,12 @@
     {
       "bytes": 1762,
       "path": "generic-rules.v1.json",
-      "sha256": "c54631359f5a2a0696a784ea2031ce6674dae98b076a26c5af8ef3d2bfacb25e"
+      "sha256": "3947d98c4dac59c4e0131f6c02c18fa711755c3dd3c4cbd0ebbeb51e649821a9"
     },
     {
       "bytes": 315,
       "path": "host-contract-pin.v1.json",
-      "sha256": "96a2501023ee36d4adf28f7d631c918a2ccb7cb7dabdeba49eabfb24db92006e"
+      "sha256": "68e994bab70abdc88eeedac8d0162054878fb1c4488217b217692f6ae7a1ebee"
     },
     {
       "bytes": 3677,

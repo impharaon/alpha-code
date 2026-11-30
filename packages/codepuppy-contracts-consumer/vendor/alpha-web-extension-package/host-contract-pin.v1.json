@@ -1,7 +1,7 @@
 {
   "artifactPath": "packages/ui-mac/src/shared/host-extension-package-contract",
   "artifactSha256": "d5f4c9b7663484c38ec6257b825a3bc96cc932df6536417cb52d3e9ed3df967b",
-  "commit": "1fb25df16063ec33dc68d39fb963e959cc73315b",
+  "commit": "c943742b17fcf0c71b66c7cd07215892dd0eec1d",
   "repo": "jinjunnn/alpha-code",
   "schema": "codepuppy.host-extension-package.pin.v1"
 }

@@ -408,4 +408,6 @@ S9 下引擎自身不关进 Seatbelt：两个源引擎场景改用生产 executi
 
 AC-01/V1、AC-02/V3、AC-03/V2/V4、AC-05/V8、AC-06/V7 的原迁移与负臂证据保持；AC-04/V5/V6 现在由上述 S9 真内核场景与既有 Core 双臂/false 字面量证据闭合。四项审计发现均已处理。本轮新增范围限于三份自有 Core 测试、17 份授权重采样本及真实围栏夹具/冲突调用链；没有修改新生产架构、依赖、迁移 ID 或 owner 决策。
 
-收口补充：真实网络栈 `bun test src/main/net-failure-real-stack.test.ts` 5 pass；路径/凭据/启动参数/SQLite 的七个直接相关文件 180 pass；最终 server 文件 63 pass / 1 个既有 skip；最终六文件守卫再次 61 pass，文档索引 exit 0。上述均为修复后实际结果，不包含被终止的诊断运行。约 45 分钟的本轮工作限于六项指令；17 份样本的生成差异单独提交 `6a0db32142`。截至本节，本轮审计项及 V5 无未解项；未执行 push、PR 或 PR merge。
+收口补充：真实网络栈 `bun test src/main/net-failure-real-stack.test.ts` 5 pass；路径/凭据/启动参数/SQLite 的七个直接相关文件 180 pass；最终 server 文件 63 pass / 1 个既有 skip；最终六文件守卫再次 61 pass，文档索引 exit 0。上述均为修复后实际结果，不包含被终止的诊断运行。约 50 分钟的本轮工作（含收尾 origin 增量）限于六项指令；17 份样本的生成差异单独提交 `6a0db32142`。截至本节，本轮审计项及 V5 无未解项；未执行 push、PR 或 PR merge。
+
+收尾时共享 origin/alpha 前进到 `4f24d0f2c8`（Kernel revision 3 的可选 presentation 与 requiredKernelRevision），已用 `ce72f03c9b` 干净合并；不涉及 S14/S9 接线。Kernel 两个变更测试文件 26 pass，四包 typecheck 再次 exit 0，fixture identity 5 pass、north-star exit 0。引擎运行时依赖闭包未变，无须再改或重采夹具身份。最终状态 DONE：本轮六项全部完成，原三个 V5 缺口已闭合。

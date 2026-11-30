@@ -66,10 +66,15 @@ export function documentStage(value: unknown): DocumentStage | undefined {
 }
 export type DocumentKind = "docx" | "xlsx" | "pptx" | "pdf" | "html" | "design"
 export type DocumentEnvironment = { python: string; node: string; nodeModules: string; skills: string; templates: string; fonts: string; workRoot: string; renderState: DocumentRuntimeState; pythonEnvironment: DocumentPythonEnvironment }
-export type RenderRequest = { kind: DocumentKind; path: string; outputPath?: string; dpi?: number; viewport?: { width: number; height: number } }
+/** `templatePath` (r6, docx/pptx only): the user-supplied or user-named file of this session the artifact follows; it only selects among the host's candidates (design §4.2 r6). */
+export type RenderRequest = { kind: DocumentKind; path: string; outputPath?: string; dpi?: number; viewport?: { width: number; height: number }; templatePath?: string }
 export type RenderPage = { number: number; path: string; sha256: string; width: number; height: number }
 export type DocumentArtifactRecord = { checkId: string; kind: DocumentKind; sourcePath: string; sourceSha256: string; artifactPath: string; artifactSha256: string }
-export type RenderReceipt = DocumentArtifactRecord & { id: string; revision: 0 | 1; renderer: "libreoffice-pdfium" | "pdfium" | "chromium"; rendererVersion: string; pages: RenderPage[]; pageCount: number; template: { source: "bundled" | "user"; path: string; sha256: string } | null; diagnostics: string[] }
+/** r6: derived by the renderer's style-identity check against host-recorded candidates (design §4.2 r6); id/version are the bundled template's own properties. */
+export type RenderTemplateSource =
+  | { source: "bundled"; id: string; version: string; path: string; sha256: string }
+  | { source: "user"; path: string; sha256: string; supplied: { via: "attachment" | "message-path"; messageID: import("../../schema/src/session-message.js").SessionMessage.ID } }
+export type RenderReceipt = DocumentArtifactRecord & { id: string; revision: 0 | 1; renderer: "libreoffice-pdfium" | "pdfium" | "chromium"; rendererVersion: string; pages: RenderPage[]; pageCount: number; template: RenderTemplateSource | null; diagnostics: string[] }
 export type RenderResult =
   | { status: "rendered"; receipt: RenderReceipt }
   | { status: "pending"; checkId: string; artifact: DocumentArtifactRecord; runtime: DocumentRuntimeState }
@@ -106,6 +111,16 @@ export function matchesDocumentPythonEnvironment(environment: unknown, expected?
   const actual = documentRecord(environment) ? environment[DOCUMENT_PYTHON_HOST] : undefined
   return expected ? actual === expected.CODEPUPPY_DOCUMENT_HOST : actual === undefined
 }
+/** R15f (design §4.2 r6): a file the host recorded as supplied or named by the user in the caller's session. */
+export type DocumentUserFile =
+  | { via: "attachment"; messageID: import("../../schema/src/session-message.js").SessionMessage.ID
+      path: string; size: number; reader: "word" | "excel" | "powerpoint" | "pdf" }
+  | { via: "message-path"; messageID: import("../../schema/src/session-message.js").SessionMessage.ID; path: string }
+export function isDocumentUserFile(value: unknown): value is DocumentUserFile {
+  if (!documentRecord(value) || typeof value.messageID !== "string" || !value.messageID.startsWith("msg_") || !absolute(value.path)) return false
+  if (value.via === "message-path") return true
+  return value.via === "attachment" && count(value.size) && ["word", "excel", "powerpoint", "pdf"].includes(String(value.reader))
+}
 export type DocumentHost = {
   pythonEnvironment(location: Location.Ref): Promise<DocumentPythonEnvironment>
   environment(caller: DocumentCaller): Promise<DocumentEnvironment>
@@ -114,6 +129,7 @@ export type DocumentHost = {
   recordCheck(input: { caller: DocumentCaller; checkId: string; report: DocumentCheckReport }): Promise<void>
   subscribeReady(location: Location.Ref, listener: (check: DeferredDocumentCheck) => Promise<DocumentCheckAdmission>): () => void
   subscribeRuntimeVerify(location: Location.Ref, run: (task: DocumentRuntimeVerifyTask, signal: AbortSignal) => Promise<DocumentRuntimeVerifyReceipt>): () => Promise<void>
+  userFiles(input: { caller: DocumentCaller; templatePath?: string }): Promise<DocumentUserFile[]>
 }
 const hostKey = Symbol.for("codepuppy.document.host")
 export function publishDocumentHost(host: DocumentHost) {
@@ -129,7 +145,13 @@ export function documentHost(): DocumentHost {
 export function isRenderRequest(value: unknown): value is RenderRequest {
   if (!Schema.is(RenderRequestSchema)(value) || !absolute(value.path)) return false
   if (value.kind === "design" ? !absolute(value.outputPath) : value.outputPath !== undefined) return false
-  return Object.keys(value).every((key) => ["kind", "path", "outputPath", "dpi", "viewport"].includes(key))
+  if (value.templatePath !== undefined && (!absolute(value.templatePath) || (value.kind !== "docx" && value.kind !== "pptx"))) return false
+  return Object.keys(value).every((key) => ["kind", "path", "outputPath", "dpi", "viewport", "templatePath"].includes(key))
+}
+export function isRenderTemplateSource(value: unknown): value is RenderTemplateSource {
+  if (!documentRecord(value) || !absolute(value.path) || !documentDigest(value.sha256)) return false
+  if (value.source === "bundled") return text(value.id) && text(value.version)
+  return value.source === "user" && documentRecord(value.supplied) && ["attachment", "message-path"].includes(String(value.supplied.via)) && typeof value.supplied.messageID === "string" && value.supplied.messageID.startsWith("msg_")
 }
 export function isDocumentArtifactRecord(value: unknown): value is DocumentArtifactRecord {
   return documentRecord(value) && text(value.checkId) && ["docx", "xlsx", "pptx", "pdf", "html", "design"].includes(String(value.kind)) && absolute(value.sourcePath) && absolute(value.artifactPath) && documentDigest(value.sourceSha256) && documentDigest(value.artifactSha256)
@@ -152,7 +174,7 @@ export function isRenderResult(value: unknown): value is RenderResult {
   if (value.status === "failed") return ["invalid-input", "source-missing", "runtime", "conversion", "raster", "disk", "source-changed", "timeout"].includes(String(value.code)) && typeof value.detail === "string" && (value.artifact === undefined || isDocumentArtifactRecord(value.artifact))
   if (value.status !== "rendered" || !isDocumentArtifactRecord(value.receipt)) return false
   const receipt = value.receipt as DocumentArtifactRecord & Record<string, unknown>
-  return text(receipt.id) && (receipt.revision === 0 || receipt.revision === 1) && ["libreoffice-pdfium", "pdfium", "chromium"].includes(String(receipt.renderer)) && typeof receipt.rendererVersion === "string" && Array.isArray(receipt.pages) && receipt.pages.length > 0 && receipt.pageCount === receipt.pages.length && receipt.pages.every((page, index) => documentRecord(page) && page.number === index + 1 && absolute(page.path) && documentDigest(page.sha256) && count(page.width) && page.width > 0 && count(page.height) && page.height > 0) && Array.isArray(receipt.diagnostics) && receipt.diagnostics.every((item) => typeof item === "string") && (receipt.template === null || (documentRecord(receipt.template) && ["bundled", "user"].includes(String(receipt.template.source)) && absolute(receipt.template.path) && documentDigest(receipt.template.sha256)))
+  return text(receipt.id) && (receipt.revision === 0 || receipt.revision === 1) && ["libreoffice-pdfium", "pdfium", "chromium"].includes(String(receipt.renderer)) && typeof receipt.rendererVersion === "string" && Array.isArray(receipt.pages) && receipt.pages.length > 0 && receipt.pageCount === receipt.pages.length && receipt.pages.every((page, index) => documentRecord(page) && page.number === index + 1 && absolute(page.path) && documentDigest(page.sha256) && count(page.width) && page.width > 0 && count(page.height) && page.height > 0) && Array.isArray(receipt.diagnostics) && receipt.diagnostics.every((item) => typeof item === "string") && (receipt.template === null || isRenderTemplateSource(receipt.template))
 }
 export function isDocumentCaller(value: unknown): value is DocumentCaller & Record<string, unknown> {
   return documentRecord(value) && text(value.sessionID) && documentRecord(value.location) && absolute(value.location.directory) && (value.location.workspaceID === undefined || text(value.location.workspaceID))
@@ -165,6 +187,7 @@ export type DocumentHostRequest =
   | { operation: "recordCheck"; input: Parameters<DocumentHost["recordCheck"]>[0] }
   | { operation: "verify-register" | "verify-unregister"; location: Location.Ref; registrationId: string }
   | { operation: "ready-register" | "ready-unregister"; location: Location.Ref }
+  | { operation: "user-files"; input: Parameters<DocumentHost["userFiles"]>[0] }
 export type DocumentHostRequestMessage = { type: "codepuppy.document.host.request"; id: number; sidecarGeneration: number; request: DocumentHostRequest }
 export type DocumentHostReplyMessage = { type: "codepuppy.document.host.reply"; id: number; sidecarGeneration: number } & ({ ok: true; value: unknown } | { ok: false; detail: string })
 
@@ -181,6 +204,7 @@ export function parseDocumentHostRequest(value: unknown): DocumentHostRequestMes
     : request.operation === "chromiumRender" ? documentRecord(request.input) && isDocumentCaller(request.input.caller) && text(request.input.checkId) && (request.input.revision === 0 || request.input.revision === 1) && isRenderRequest(request.input.request) && documentDigest(request.input.sourceSha256)
     : request.operation === "defer" ? isDeferredDocumentCheck(request.input)
     : request.operation === "recordCheck" ? documentRecord(request.input) && isDocumentCaller(request.input.caller) && text(request.input.checkId) && isDocumentCheckReport(request.input.report)
+    : request.operation === "user-files" ? documentRecord(request.input) && isDocumentCaller(request.input.caller) && (request.input.templatePath === undefined || absolute(request.input.templatePath))
     : ["python-environment", "verify-register", "verify-unregister", "ready-register", "ready-unregister"].includes(String(request.operation)) && (!["verify-register", "verify-unregister"].includes(String(request.operation)) || text(request.registrationId)) && documentRecord(request.location) && absolute(request.location.directory) && (request.location.workspaceID === undefined || text(request.location.workspaceID))
   return valid ? value as unknown as DocumentHostRequestMessage : undefined
 }
@@ -191,7 +215,7 @@ export function parseDocumentHostReply(value: unknown): DocumentHostReplyMessage
 }
 
 const positive = Schema.Int.check(Schema.isGreaterThan(0))
-export const RenderRequestSchema = Schema.Struct({ kind: Schema.Literals(["docx", "xlsx", "pptx", "pdf", "html", "design"]), path: Schema.String, outputPath: Schema.optionalKey(Schema.String), dpi: Schema.optionalKey(Schema.Number.check(Schema.isFinite(), Schema.isGreaterThan(0))), viewport: Schema.optionalKey(Schema.Struct({ width: positive, height: positive })) })
+export const RenderRequestSchema = Schema.Struct({ kind: Schema.Literals(["docx", "xlsx", "pptx", "pdf", "html", "design"]), path: Schema.String, outputPath: Schema.optionalKey(Schema.String), dpi: Schema.optionalKey(Schema.Number.check(Schema.isFinite(), Schema.isGreaterThan(0))), viewport: Schema.optionalKey(Schema.Struct({ width: positive, height: positive })), templatePath: Schema.optionalKey(Schema.String) })
 const issue = Schema.Struct({ page: positive, detail: Schema.String })
 export const DocumentCheckReportSchema = Schema.Struct({ checkId: Schema.String, renderId: Schema.String, revision: Schema.Literals([0, 1]), final: Schema.Boolean, inspectedPages: Schema.Array(positive), uninspected: Schema.Array(Schema.Struct({ page: positive, reason: Schema.String })), observations: Schema.Array(issue), fixes: Schema.Array(Schema.String), remaining: Schema.Array(issue), formulaCheck: Schema.optionalKey(Schema.Struct({ recalculationId: Schema.String, errors: Schema.Array(Schema.Struct({ sheet: Schema.String, cell: Schema.String, formula: Schema.String, error: Schema.String })) })) })
 export const DocumentToolInputSchema = Schema.Union([

@@ -1084,6 +1084,8 @@ export async function spawnLocalServer(
         node: () => (launcher ? launcher.resolveAssets().then((assets) => assets.node) : Promise.reject(new Error("this build has no bundled connector launchers"))),
         ensureFile: (id, signal, progress) => spawned.files.ensureFile(id, signal, progress),
         writable: (directory) => generationWrites(directory),
+        // The same engine serverReady hands out (EngineConnection); the document host is composed per generation here.
+        engine: async () => ({ url: `http://${hostname}:${port}`, username: "opencode", password }),
         launches,
       })
     : undefined

@@ -57,7 +57,12 @@ async function applyTheme(deckPath, theme, nodeModules, outPath = deckPath) {
 	const part = "ppt/theme/theme1.xml"; // the one theme part pptxgenjs writes; the slide master and the notes master share it
 	if (!zip.file(part)) throw new Error(`${deckPath} has no ${part}; this script is for decks pptxgenjs wrote. Nothing was changed.`);
 	zip.file(part, themeXml(await zip.file(part).async("string"), theme));
+	await checkDeck(zip);
+	await publishDeck(zip, outPath);
+}
 
+// The whole-deck checks and mends for a deck pptxgenjs wrote; ../../scripts/template.cjs runs the same ones.
+async function checkDeck(zip) {
 	// A scheme color given to a hex-only option is written as <a:srgbClr val="bg2"/>, which is
 	// not a color. pptxgenjs does not warn; stop here instead.
 	for (const name of Object.keys(zip.files)) {
@@ -78,13 +83,17 @@ async function applyTheme(deckPath, theme, nodeModules, outPath = deckPath) {
 	// A cloud co-editing service reported issues editing decks that carry them. They are dropped
 	// here for that reason, not to save space. (zip.remove() would take the folder's files too.)
 	for (const name of Object.keys(zip.files)) if (zip.files[name].dir) delete zip.files[name];
+}
 
+// Publish through a temporary sibling and an atomic rename.
+async function publishDeck(zip, outPath) {
 	const temporary = path.join(path.dirname(outPath), `.${path.basename(outPath)}.${randomUUID()}.tmp`);
 	fs.writeFileSync(temporary, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }));
 	fs.renameSync(temporary, outPath);
 }
 
-module.exports = { applyTheme };
+// ../../scripts/template.cjs shares the JSZip resolution, the checks and the publication.
+module.exports = { applyTheme, loadJSZip, checkDeck, publishDeck };
 
 if (require.main === module) {
 	const [deck, themeFile, nodeModules, out] = process.argv.slice(2);

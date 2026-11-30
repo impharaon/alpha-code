@@ -7,9 +7,9 @@ status: draft
 spec: pending
 spec_version: 0
 review:
-  rounds: 1
-  reviewed_sha: "d9945eb250"   # R1 审的是 d9945eb250 上的草案
-  verdict: "revise; R1 (agy gemini-4-neon xhigh) on d9945eb250 REVISE: 4 Blocker + 5 Major + 5 Minor, all dispositioned in §10 (13 adopted, 1 partially adopted); re-review of the changed sections pending, freeze still blocked on spec + new L3 approval + S0 evidence"
+  rounds: 2
+  reviewed_sha: "d8423525ec"   # R2 审的是 d8423525ec 上的 R1 修订稿（只审改动段落）
+  verdict: "revise; R1 (agy gemini-4-neon xhigh) on d9945eb250 REVISE: 4 Blocker + 5 Major + 5 Minor, all dispositioned; R2 (agy gemini-4-neon) on d8423525ec confirmed R1 decisions and AC-05 framing, REVISE on 2 Blocker + 2 Major + 1 Minor introduced by R1, all adopted in §10; freeze still blocked on spec + new L3 approval + S0 evidence + owner AC-05 choice"
 owners: [owner]
 last_reviewed: 2026-11-30
 ---
@@ -63,6 +63,11 @@ last_reviewed: 2026-11-30
 - **P-20 主进程已经有一份档位登记（R1 新增）。** `ui-mac/src/main/network-egress-activity.ts:94-115`：`setTier(session, tier)` 记到 `tiers: Map<SessionRef, RuntimeTier>`，`tier(session)` 沿 `inspect.session` 的父链（`:104-113`）找到第一个登记，链上任一会话在 `unattendedRuns` 里即返回 `"unknown"`；渲染端三个提交点在发给引擎之前都 await 登记：`codepuppy-composer.tsx:1968`、`sidebar/use-projects.ts:485`、`session-timeline/session-timeline.tsx:284`（共用 `renderer/codepuppy-ui/network-egress.ts:20-29` `setSessionNetworkTier`，失败只告警不阻断）；出网自动放行判据 `network-egress-approval.ts:110` `tiers.some((tier) => tier !== "allow")`，IPC 校验 `network-egress-ipc.ts:16`。（读）
 - **P-21 档位相关的四处既有白名单（R1 新增）。** ①`ext/src/policy/index.ts:455` → `:661-678` `evaluateDirectoryWrite`：工作区外写入按围栏结果改成 `ask` / `deny`；②`ui-mac/src/main/codepuppy-builtin-policy.ts:57` `CODEPUPPY_INJECTED_AGENTS`（`:142-166` 拒绝治理禁用 / 隐藏）；③`composer-state.ts:40` `INTERNAL_AGENTS`（不进任何选择器）；④插件助手只读动作豁免：build 由 `ext/src/plugin.ts:557-564` 插入，ask / readonly 由 `codepuppy-config-injection.ts:383-385,416` 写入；注入的 agent 字样登记在 `ext/src/context-injection.ts`（`:273` 说明 `codepuppy-ask` 无 prompt）与 `context-injection-inventory.snapshot.txt`。（读）
 - **P-22 子会话的父链与「谁在驱动它」都有现成符号（R1 新增，原 U-4）。** `schema/src/session.ts:34,40` `Session.Info.parentID` / `agent`；ext 已经能读会话（`ext/src/policy/index.ts:134,218` `context.session.get`）；子代理工具在建好子会话之后、给它发消息之前先报一次进度 `context.progress({ sessionID: child.id, status: "running" })`（`core/tool/plugin/subagent.ts:201`，`.prompt` 在 `:206`）；根进度在交给发布者之前先触发 ext 的 `execute.progress` 钩子（ADR-050 SC-02）。（读）
+- **P-23 `packages/util` 在依赖图最底层（R2 新增）。** `util/package.json` 的依赖里没有任何 `@opencode/*`；`core/package.json:113-114` 依赖 `schema` 与 `util`；`util/tsconfig.build.json` `rootDir: "src"`。util 里既有的跨包引用只有两处、都是只引类型的相对路径（`codepuppy-connector-launch.ts:5` → `schema/src/tool.js`，`codepuppy-document.ts:2` → `schema/src/location.js`），没有一处引 `core`。core 的 `Files`（`core/src/environment/files.ts:31-52`）只有 7 个方法（`read`/`write`/`stat`（不跟随软链）/`list`/`remove`/`move`/`mkdir`），没有 `realPath`、`readLink`、`chmod`、`copy`、跟随软链的 `stat`、`scan`；这些都在 `FSUtil.Interface`（`util/src/fs-util.ts:33-48`，extends effect `FileSystem`）里。（读）
+- **P-24 ext 的 `setup` 每个 Location 跑一次（R2 新增）。** `ext/src/plugin.ts:71-77` 注释：OpenCode 2 给每个 Location 各求值一次本模块，两个目录 ⇒ 求值 2 次、`setup` 2 次，重载后再各 1 次；进程级对象挂在 `globalThis` 的 `Symbol.for("codepuppy.ext.process")` 上复用（`processState()`，`:77-99`）；sidecar 在 `start()` 之前先预载一次（`ui-mac/src/main/sidecar.ts:236-243`），之后 prewarm 初始 Location（`:275-278`）。每个 Location 的清理挂在 `cleanups`（`plugin.ts:138`）。重载调度器只看进程级「前台运行」的会话（`ext/src/reload-scheduler.ts:12-19`），后台会话可能跨过一次重载。（读）
+- **P-25 子代理有后台与嵌套两种形态（R2 新增）。** `subagent.ts:200-243`：`background: true` 或运行中被转入后台时工具立即返回 `backgroundResult`，结果元数据 `status: "running"`（`:19-24`、`:264`）；前台完成时为 `"completed"`。嵌套深度由 `experimental.subagent_depth` 放开（`:135-138`），嵌套子代理那一层的工具调用里 `context.agent` 是子代理类型（如 `general`），不是用户选的档位 agent。会话一轮执行的三个终止事件 `session.execution.succeeded` / `failed` / `interrupted` 都带 `sessionID`（`schema/src/session-event.ts:29-31,248-259`），ext 已按同一组事件订阅（`plugin.ts:109,589`）。（读）
+- **P-26 打包态 PTY 与引擎在同一个 chunk 里（R2 新增）。** 引擎包被打进 `out/main/chunks/` 的某个 ESM chunk（`ui-mac/electron.vite.config.ts:100-103` 注释：其 `import.meta.url` 落在 `chunks/`），`#pty` 指向的 `ui-mac/engine/package-manager-pty.ts` 与它 `await import` 的 `core/src/pty/pty.node.ts`（`package-manager-pty.ts:7`）随之进同一个 chunk；`@lydell/node-pty` 被改指平台包并作为外部依赖保留（`electron.vite.config.ts:80,86-90`）。⇒ 运行期没有一个文件名叫 `pty.node.ts`，按 `require` 调用方文件名区分模块的判据在打包态必然失配。（读）
+- **P-27 工具注册的同名覆盖与命名空间（R2 新增）。** `core/src/tool.ts:231-245`：`editor.add` 经 `commit`（`:419-434`）直接 `editor.tools.set(id, tool)`，不拒绝同名；`editor.update` 保留原 `id` 与原命名空间（`:242-243`）。内置工具由 core 内部插件不带命名空间地 `editor.add`（如 `tool/plugin/shell.ts:102,180`，插件 id `opencode.tool.shell`）；MCP 工具恒带命名空间（`tool/mcp.ts:68`），`effectiveName` 于是是 `<server>_<name>`（`tool/runtime.ts:290-293`）。ext 用 `editor.update("shell", …)` 包装内置工具（P-17），命名空间仍为空。ADR-041 的同名拒绝在 ext 扇出（`plugin-fanout.ts`）与 MCP 注册（`tool/mcp.ts`）两处，不在 `tool.ts` 的 `add`。（读）
 
 **待验（承重，冻结前由切片 S0 给出证据）：**
 
@@ -70,7 +75,7 @@ last_reviewed: 2026-11-30
 | --- | --- | --- | --- |
 | U-1 | 每次派生经 `sandbox-exec -p` 重新编译 profile 的开销 | 默认档的每条命令、每个 MCP/LSP 启动都付这笔 | 测 p50/p95；可感知时改用原生跳板（同一份 profile 字节，契约不变，§4.6） |
 | U-2 | 受围栏文件工作进程处理两类调用的开销：内置文件工具的读→改→写，以及 FSUtil 适配器转过去的引擎读盘（启动时配置装载、技能扫描、`up`/`globUp`/`scan`） | 默认档每次文件工具调用与每次引擎启动都付这笔 | 对真实编辑回合与冷启动测往返；可感知时把 `up`/`globUp`/`scan` 改成工作进程端一次往返批量执行，契约不变 |
-| U-3 | 在 Electron utilityProcess（Node 24）里，模块级改写 `node:child_process` + `syncBuiltinESMExports()`、`engine/package-manager-pty.ts` 包装与 CJS `Module._load` 钩子，是否覆盖引擎与 ext 的全部派生 | 「默认受围栏」的唯一保证 | 照 REQ-159 §6.2 的五条原语，**加** `spawn({shell:true})`、`exec`、`execSync`、`fork`（IPC 往返一次、`ELECTRON_RUN_AS_NODE` 生效）、打包态 PTY（平台包 + `OPENCODE_NODE_PTY_PATH`）、Code Mode 嵌套 shell，各派生一次全部落在围栏里；反向臂去掉地板后全部落在围栏外 |
+| U-3 | 在 Electron utilityProcess（Node 24）里，模块级改写 `node:child_process` + `syncBuiltinESMExports()` 与 CJS `Module._load` 钩子（含打包 chunk 里 `createRequire` 装载的 node-pty），是否覆盖引擎与 ext 的全部派生 | 「默认受围栏」的唯一保证 | 照 REQ-159 §6.2 的五条原语，**加** `spawn({shell:true})`、`exec`、`execSync`、`fork`（IPC 往返一次、`ELECTRON_RUN_AS_NODE` 生效）、打包态 PTY（平台包 + `OPENCODE_NODE_PTY_PATH`；子进程的 argv 里 `sandbox-exec` 恰好出现一次）、Code Mode 嵌套 shell，各派生一次全部落在围栏里；反向臂去掉地板后全部落在围栏外 |
 | U-4 | 一个助手步骤内，工具上下文的 `context.agent` 是否恒等于该步骤 `Assistant.agent`（会话中途被 `switchAgent` 改写时，已开始的步骤不跟着变） | §4.3 第 2 步用它把调用绑到步骤 | 一个运行中的 auto 步骤期间对会话 `switchAgent` 到 `codepuppy-unsandboxed`，该步骤后续调用的 `context.agent` 仍为原值；不成立则改为在步骤开始时由 ext 记录绑定（`execute.before` 首次见到该 `messageID` 时），契约不变 |
 
 ## 4. 接口契约
@@ -115,12 +120,22 @@ O2 同时要求四处既有白名单认它（P-21），缺一处即 O2 失效：
 3. `composer-state.ts:40` `INTERNAL_AGENTS` 加入它（不进 agent 选择器）。
 4. `ext/src/context-injection.ts` 登记 `agent.codepuppy-unsandboxed.description`（无 prompt 那格），`context-injection-inventory.snapshot.txt` 同步。
 
-### 4.3 执行来源与围栏判定（新文件 `packages/schema/src/codepuppy-execution-trust.ts`，Code Puppy 自有）
+### 4.3 执行来源与围栏判定（新文件 `packages/util/src/codepuppy-execution.ts`，Code Puppy 自有；与 §4.4、§4.5 同一文件）
+
+类型全部定义在 util 自己的文件里，**不 import `@opencode/schema` 也不 import `@opencode/core`**（R2-B1；P-23：util 在依赖图最底层，`core` 依赖它）。需要这些类型的 core / ext / ui-mac 都从 `@opencode/util/codepuppy-execution` 引；schema 里不放它们。
 
 ```ts
 /** 谁要派生进程或碰文件。只有 session-tool 一种来源可能被判为 unfenced —— 其余来源在类型上没有这条路。 */
 export type ExecutionOrigin =
-  | { readonly kind: "session-tool"; readonly sessionID: string; readonly agent: string; readonly messageID: string; readonly callID: string; readonly tool: SessionToolName }
+  | {
+      readonly kind: "session-tool"
+      readonly directory: string   // 调用所在 Location 的目录（tool.ts 从 Location.Service 取，§4.4）；用来选该 Location 的判定函数（§4.5）与组成 SessionRef（§4.8）
+      readonly sessionID: string
+      readonly agent: string
+      readonly messageID: string
+      readonly callID: string
+      readonly tool: SessionToolName
+    }
   | {
       readonly kind: "extension"
       readonly packageId: string
@@ -140,10 +155,21 @@ export type FenceDecision =
 判定规则（单一实现：ext policy 给出前两步，宿主做第 3 步，§4.5）：
 
 1. 来源不是 `session-tool` ⇒ `fenced: origin`。
-2. 这次调用的档位（R4 取代：不读会话当前的 agent）：
-   - 会话没有 `parentID`（P-22）⇒ 档位 = 这次调用自己的 `origin.agent`，即它所在助手步骤开始时的 agent（U-4）。用户在本轮运行中改档并提交，只影响之后开始的步骤，不改已开始的步骤。
-   - 会话有 `parentID` ⇒ 查子会话绑定表：子代理工具调用报出 `{ sessionID: child.id }` 进度时（P-22），ext 把 `child.id → { rootSessionID, 该子代理调用自己的档位 }` 写入表（冻结，不随根会话之后改档而变）；该子代理调用结束时（`execute.after`）删除这一项，之后续跑这个子会话的调用重新写入。表里没有 ⇒ `fenced: tier`（命令子任务等不经子代理工具建的子会话恒受围栏；须写进规格，§1）。
+2. 这次调用的档位 `tierOf(call)`（R4 取代：不读会话当前的 agent；R2-M1：递归、按子代理生命周期维护）：
+   - 调用所在会话没有 `parentID`（P-22）⇒ `tierOf = { tier: call.agent, root: call.sessionID }`，`call.agent` 即它所在助手步骤开始时的 agent（U-4）。用户在本轮运行中改档并提交，只影响之后开始的步骤，不改已开始的步骤。
+   - 调用所在会话有 `parentID` ⇒ `tierOf = bindings.get(call.sessionID)`；表里没有 ⇒ `fenced: tier`（命令子任务等不经子代理工具建的子会话恒受围栏；须写进规格，§1）。**不读 `call.agent`**：嵌套子代理那一层的 `context.agent` 是子代理类型（P-25），不是档位。
    - 档位不是 `unsandboxed` ⇒ `fenced: tier`。
+
+   **子会话绑定表**（进程级，ext 的 `processState()` 上，P-24；键 = 子会话 ID，值 = `{ directory, root, tier, drivingCallID }`，冻结，不随根会话之后改档而变）：
+
+   | 时机 | 动作 |
+   | --- | --- |
+   | 子代理工具调用报出 `{ sessionID: child.id, status: "running" }` 进度（`execute.progress`，`subagent.ts:201`） | 写入 `child.id → { directory, ...tierOf(这次子代理调用), drivingCallID: 这次调用的 id }`。`tierOf` 用的是**驱动它的那次调用**的档位：根会话里的调用取它自己的 agent，嵌套的调用取它所在子会话的绑定（递归一层，表里已有）。续跑同一个子会话的新一次子代理调用覆盖旧值 |
+   | 该子代理调用的 `execute.after` | 仅当 `event.status === "error"` 或 `event.result.metadata?.status !== "running"` 时删除 `drivingCallID` 等于本次调用的那一项；`metadata.status === "running"` = 已转入后台（P-25），保留 |
+   | 子会话自己的 `session.execution.succeeded` / `failed` / `interrupted`（P-25，与 `plugin.ts:589` 同一订阅方式，按 `event.data.sessionID` 找） | 删除该子会话的绑定。覆盖后台子代理跑完、以及前台子代理被打断而跳过 `execute.after` 两种情形 |
+   | 某个 Location 的 `dispose` | 不删绑定（后台子会话可能跨过一次重载，P-24）；只注销该 Location 的判定函数（§4.5） |
+
+   漏删（终止事件恰好落在某次重载的订阅空档里）的后果是该子会话之后的调用仍按驱动它的那次调用的档位判定 —— 不会高于那次调用本身，且第 3 步仍要主进程确认根会话在本代里被用户选过无沙盒（§4.8）。
 3. 宿主向主进程请求解除（§4.8）；主进程不确认 ⇒ `fenced: not-authorized`。
 4. 否则 `fenced: false`。
 
@@ -153,7 +179,7 @@ export type FenceDecision =
 
 ```ts
 import { Context } from "effect"
-import type { ExecutionOrigin } from "@opencode/schema/codepuppy-execution-trust"
+// ExecutionOrigin / SessionToolName / FenceDecision 定义在本文件（§4.3），不从 schema 或 core 引（P-23）
 
 /** 不可伪造的调用级句柄：只有 mintExecutionOrigin 造得出，isExecutionOrigin 只认本模块造的对象（模块私有 WeakSet，不挂 globalThis）。 */
 export interface ExecutionOriginHandle { readonly origin: Extract<ExecutionOrigin, { kind: "session-tool" }> }
@@ -169,7 +195,7 @@ export const EXECUTION_ORIGIN_KEY: unique symbol
 
 作用域只在一处被造、在四处被显式处理（B2 + M1 同根：作用域不再宽挂在 `executeTool` 入口）：
 
-- **造**：`tool.ts` `executeTool`（`:161` 的 `execute(...)` 外层）。工具名在 `SESSION_TOOL_NAMES` 里、且该名字的注册来自 core 内置集合（ADR-041 的同名拒绝保证别人登记不了这些名字）⇒ `Effect.provideService(ExecutionScope, mintExecutionOrigin({ kind: "session-tool", sessionID, agent, messageID, callID: context.id, tool: name }))`；**其它任何工具（MCP、第三方插件、`skill`、`subagent`、`codemode` 外层、`list_mcp_resources` 等）显式 `provideService(ExecutionScope, undefined)`** —— Code Mode 嵌套进来的 MCP 调用因此一定被清空，即使外层带着作用域。只包工具体，不包 `execute.before/after` 钩子。
+- **造**：`tool.ts` `executeTool`（`:161` 的 `execute(...)` 外层）。判据就一条：`SESSION_TOOL_NAMES.includes(tool.name) && tool.options?.namespace === undefined`（MCP 工具恒带命名空间，P-27，所以 MCP 服务器上同名的 `read` / `shell` 不会命中；ext 用 `editor.update` 包装后命名空间仍为空，照常命中）⇒ `Effect.provideService(ExecutionScope, mintExecutionOrigin({ kind: "session-tool", directory, sessionID, agent, messageID, callID: context.id, tool: tool.name }))`，其中 `directory` 由 `tool.ts` 的 layer 取一次 `Location.Service`（`core/src/location.ts:16`；`tool.ts:477-480` 的 `deps` 加 `Location.node`，Tool 本就是 Location 节点）。`tool.ts` **不**新增同名拒绝：进程内插件经 `editor.add` / `editor.update` 顶替这几个名字的工具体（P-27），其代码本就是 I-06 标示的「宿主代码 · 无沙盒」（F9），它在这个作用域里能拿到的无围栏执行不超过 §4.8 主进程对该根会话的确认；在 `add` 里按先到者拒绝同名，若第三方插件先于内置插件装载就会拒掉内置工具本身（推：装载先后未核实），而它挡不住 `update` 顶替，换不来任何边界；**其它任何工具（MCP、第三方插件、`skill`、`subagent`、`codemode` 外层、`list_mcp_resources` 等）显式 `provideService(ExecutionScope, undefined)`** —— Code Mode 嵌套进来的 MCP 调用因此一定被清空，即使外层带着作用域。只包工具体，不包 `execute.before/after` 钩子。
 - **跨 Promise 边界**：`adapter.ts` `executePromiseTool`（`:708`）在调用方 fiber 读出 `ExecutionScope`，非空时写进传给 Promise 工具的上下文 `[EXECUTION_ORIGIN_KEY]`；`promiseExecutor`（`:255-264`）从收到的上下文取出它，`isExecutionOrigin` 通过才以 `Effect.runPromiseWith(Context.add(runtime, ExecutionScope, handle))` 跑内置工具体，否则照旧 `runtime`（受围栏）。ext 的包装体都是 `{ ...context }` 透传（P-17），句柄自然随行；某个包装体新造上下文丢了它 ⇒ 受围栏，方向安全。
 - **shell**：`shell.ts` `create` 一进来就读出作用域存成局部常量，然后在 `provideService(ExecutionScope, undefined)` 下触发 `create.before`（`:303`）、`codepuppy.prepared`、`capture`（`:334`）三个钩子；只在 `runFork` 的派生 fiber 里、包住 `environment.spawner.spawn`（`:362-370`）那一段重新提供它。后台 shell 同理，作用域在 `create` 那一刻定格。
 - **Homebrew 委派**：`shell.ts` 在触发 `codepuppy.prepared` 之前先取围栏判定（§4.5 `decide`）；判为 `fenced: false` 时不触发它，`brew` 在无围栏 shell 里原生执行。`PreparedShellExecution`（`@opencode/plugin/codepuppy-package-manager`，Code Puppy 自有）加 `readonly fenced: true` 字面量字段，`ext/src/hub-bridge.ts` `delegatePackageManagerShell` 见到 `fenced !== true` 直接返回 `undefined`（纵深；构建期改写 `package-manager-shell-transform.ts` 的锚点随之更新）。
@@ -181,26 +207,50 @@ export const EXECUTION_ORIGIN_KEY: unique symbol
 `core` 不能依赖 `ui-mac` 或 `ext`，sidecar 又先于 ext 装载，所以宿主与判定函数都经 util 的进程级槽位接线，发布形状同 `publishConnectorLaunchHost`（`util/src/codepuppy-connector-launch.ts:96-111`）：
 
 ```ts
+import type { Effect } from "effect"
 import type { ChildProcessSpawner } from "effect/process/ChildProcessSpawner"
-import type { Files } from "@opencode/core/environment/files"   // 既有类型：NotFound | WrongKind | Failed{ path, cause }
+import type { FSUtil } from "./fs-util.js"   // 同包（util/src/fs-util.ts:33-48），只引类型
+
+/** core Files（core/src/environment/files.ts:31-52）的结构化镜像。core 的 Files 结构上可赋给它；util 不 import core（P-23）。 */
+export type ExecutionFileType = "file" | "directory" | "symlink" | "other"
+export interface ExecutionFileInfo { readonly type: ExecutionFileType; readonly size: number; readonly mtimeMs: number }
+export interface ExecutionDirEntry { readonly name: string; readonly type: ExecutionFileType }
+export type ExecutionFileError =
+  | { readonly _tag: "Environment.NotFound"; readonly path: string }
+  | { readonly _tag: "Environment.WrongKind"; readonly path: string; readonly actual: ExecutionFileType }
+  | { readonly _tag: "Environment.Failed"; readonly path: string; readonly cause: unknown }   // cause 保留 errno，§4.9
+export interface ExecutionFiles {
+  readonly read: (path: string, range?: { readonly offset: number; readonly length: number }) => Effect.Effect<{ readonly info: ExecutionFileInfo; readonly bytes: Uint8Array }, ExecutionFileError>
+  readonly write: (path: string, bytes: Uint8Array) => Effect.Effect<void, ExecutionFileError>
+  readonly stat: (path: string) => Effect.Effect<ExecutionFileInfo, ExecutionFileError>
+  readonly list: (path: string) => Effect.Effect<ReadonlyArray<ExecutionDirEntry>, ExecutionFileError>
+  readonly remove: (path: string) => Effect.Effect<void, ExecutionFileError>
+  readonly move: (from: string, to: string) => Effect.Effect<void, ExecutionFileError>
+  readonly mkdir: (path: string) => Effect.Effect<void, ExecutionFileError>
+}
 
 export interface ExecutionLifecycleHost {
   /** I-09 的唯一派生入口。返回的就是 effect ChildProcessSpawner 服务：Command 原样（Redacted 参数、流式 stdin、forceKillAfter、additionalFds）、错误仍为 PlatformError。 */
   readonly spawner: (origin: ExecutionOrigin | undefined) => ChildProcessSpawner["Service"]
-  /** 受围栏 = 文件工作进程；不受围栏 = 本进程 makeLocalDriver 的同一份实现。错误类型与 local.ts 相同（§4.9 保留 errno）。 */
-  readonly files: (origin: ExecutionOrigin | undefined) => Files
-  /** 判定（§4.3），含第 3 步向主进程确认；同一 callID 的确认在该调用结束前缓存。 */
+  /** Environment 的 7 个文件方法。受围栏 = 文件工作进程；不受围栏 = 本进程 makeLocalDriver 的同一份实现（core 的 Files 原样，结构上即 ExecutionFiles）。 */
+  readonly files: (origin: ExecutionOrigin | undefined) => ExecutionFiles
+  /** §4.10 FSUtil 适配器的后端：完整的 FSUtil.Interface（含 realPath / readLink / chmod / copy / 跟随软链的 stat / up / globUp / scan / readDirectory …）。
+   *  受围栏 = 由文件工作进程执行的实现；不受围栏 = 原 FSUtil 实现（本进程）。错误类型即 FSUtil.Error。 */
+  readonly fsUtil: (origin: ExecutionOrigin | undefined) => FSUtil.Interface
+  /** 判定（§4.3），含第 3 步向主进程确认；同一 callID 的确认在该调用结束前缓存。按 origin.directory 选判定函数。 */
   readonly decide: (origin: ExecutionOrigin | undefined) => Effect.Effect<FenceDecision>
 }
-export function publishExecutionHost(host: ExecutionLifecycleHost): void   // globalThis Symbol.for("codepuppy.execution.host")；重复发布抛错
+export function publishExecutionHost(host: ExecutionLifecycleHost): void   // globalThis Symbol.for("codepuppy.execution.host")；每个 sidecar 进程恰好发布一次，重复发布抛错
 export function executionHost(): ExecutionLifecycleHost | undefined         // 未发布（上游测试、非 Code Puppy 宿主）⇒ 消费者退回上游原行为
 
 /** ext policy 提供 §4.3 第 1–2 步。只能把结果往 fenced 收：返回 { candidate: true } 之后，宿主仍要做第 3 步。 */
 export type FenceDecider = (origin: Extract<ExecutionOrigin, { kind: "session-tool" }>) => Promise<{ candidate: true; rootSessionID: string } | { candidate: false; reason: "tier" }>
-export function registerFenceDecider(decider: FenceDecider): void   // globalThis 槽；已注册再注册抛错（先到者生效）
+/** 按 Location 登记（R2-B2）：键 = Location 目录。同一目录再登记 = 替换（重载）；返回的注销函数只在该目录的当前登记仍是本次这一个时才删除。 */
+export function registerFenceDecider(directory: string, decider: FenceDecider): () => void   // globalThis Symbol.for("codepuppy.execution.deciders") 上的 Map<string, FenceDecider>
 ```
 
-- **默认 fail-closed**：判定函数未注册（ext 未装载、装载失败、注册之前）⇒ `fenced: no-decider`。冒充的判定函数最多把候选交给宿主，第 3 步仍由主进程确认（§4.8），所以先注册者是谁不改变安全边界。
+- **ext 的登记方式**（P-24）：每个 Location 的 `setup` 都调 `registerFenceDecider(directory, decider)`，把返回的注销函数推进该 Location 的 `cleanups`（`plugin.ts:138`）。prewarm 的初始 Location、之后每个项目、每次重载各登记一次，互不抛错；`decider` 读会话用的是该 Location 自己的 `context.session.get`。子会话绑定表（§4.3）挂在 `processState()` 上，跨 Location、跨重载共用一份。
+- **默认 fail-closed**：`origin.directory` 没有登记的判定函数（ext 未装载、装载失败、该 Location 尚未 `setup` 或已 `dispose`）⇒ `fenced: no-decider`。冒充或替换的判定函数最多把候选交给宿主，第 3 步仍由主进程确认（§4.8），所以登记者是谁不改变安全边界。
 - **`spawner(origin)` 对 `fenced: false` 的额外动作**，签发点在最内层（m5）：先套 `projectPackageManagerCommand`（`ui-mac/engine/package-manager-spawner.ts:10-17`）→ 再把八个代理变量还原成 `originalProxies`（P-11：原来没设的删掉，原来设了的保留；仅 darwin 且本代启用了策略代理时做，非 darwin 不动）→ 最后写入派生凭证（§4.6）→ 直接交给基础 `CrossSpawnSpawner`。`originalProxies` 由主进程经 `StartCommand.fence.originalProxyEnvironment` 交给 sidecar（与 `server.ts:831-835` 同一份值）。
 - **对 `fenced: true` 不做任何包装**：包装由地板统一做（§4.6），宿主不第二次实现；`spawner` 就是基础 `CrossSpawnSpawner`。
 - **错误保真**：`spawner` 的错误是基础 spawner 的 `PlatformError` 原样；`files` 的错误见 §4.9。宿主自己的故障（文件工作进程起不来）映射为 `Failed{ path, cause: Error("file worker unavailable") }`，不新增错误类型。
@@ -221,7 +271,7 @@ export function registerFenceDecider(decider: FenceDecider): void   // globalThi
   | `fork(modulePath, args, opts)` | 原 `fork(modulePath, args, { ...opts, execPath: SANDBOX_EXEC, execArgv: ["-p", profile, "--", opts.execPath ?? process.execPath, ...(opts.execArgv ?? process.execArgv)] })` —— Node 自己建 IPC 通道、设 `NODE_CHANNEL_FD`，`sandbox-exec` 以 exec 替换自身，fd 与环境原样到目标；`ELECTRON_RUN_AS_NODE` 随 `opts.env` 走（U-3 实测） |
 
   每个被包装的调用都带 `--`；`opts.argv0` 在包装下不生效（目标的 `argv[0]` 是目标路径），记一行日志。`exec`/`execFile` 在 Node 内部调用的是模块私有的 `spawn`，所以每个导出函数都在入口改写，不靠只改 `spawn`。改写后 `syncBuiltinESMExports()`。`cross-spawn-spawner.ts:551` 传进来的 `shell` 由上表第二行处理。
-- **PTY（B4）**：唯一出口 `ui-mac/engine/package-manager-pty.ts` 的 `spawn(file, args, options)`（P-19）改为 `nativePty.spawn(SANDBOX_EXEC, ["-p", profile, "--", file, ...args], …)`；来源恒为 `location/terminal`，不签凭证。纵深：地板装一个 CJS `Module._load` 钩子，任何来自 `pty.node.ts` 以外的模块对 `@lydell/node-pty`、`@lydell/node-pty-*` 或 `process.env.OPENCODE_NODE_PTY_PATH` 所指路径的 `require`，拿到的都是同样包装过 `spawn` 的模块对象。
+- **PTY（B4；R2-M2 改为只包一处）**：包装只在地板的 CJS `Module._load` 钩子里做一次，不分调用方：请求是 `@lydell/node-pty`、匹配 `@lydell/node-pty-*`，或解析后等于 `process.env.OPENCODE_NODE_PTY_PATH` 所指路径时，钩子返回一个 `spawn` 已改为 `orig.spawn(SANDBOX_EXEC, ["-p", profile, "--", file, ...args], …)` 的模块对象；按原模块对象记在一张 `WeakMap` 里，同一原生模块被 `require` 多少次都拿到同一个包装对象，绝不二次包装。`core/src/pty/pty.node.ts:8` 的 `createRequire(import.meta.url)(…)` 经 `Module._load`，所以引擎终端也由它覆盖。**`ui-mac/engine/package-manager-pty.ts` 不改**（今天只做包管理器环境投影，`:9-11`），也不按 `pty.node.ts` 文件名判定调用方 —— 打包后两者在同一个 chunk 里，运行期没有这个文件名（P-26）。来源恒为 `location/terminal`，不签凭证。
 - **派生凭证与生命周期（m5）**：环境变量 `CODEPUPPY_EXEC_GRANT`，256 位随机，只存在引擎进程内存的一张表里，绑定 `{ command, argsHash, rootSessionID, callID }`。宿主在 §4.5 的最内层写入；地板命中即删除并从子进程环境里剥掉；宿主那次 `spawn` Effect 以 `Effect.ensuring` 删除条目（同步抛错、失败、被打断都删）。**没有 TTL**：凭证只在「宿主签发 → 这一次派生调用返回」之间存在。不匹配、已用、已删一律按受围栏执行（不报错、不放行），并记一行不含凭证值的日志。
 - **启动自证搬到地板**：装好之后、import 引擎之前，经地板派生两个探针子进程（集合外写不进、集合内写得进），沿用 `process-fence-apply.ts` 的四种失败与原文；任何一步失败 = 本代引擎不起（与今天 AC4 同语义）。`applyProcessFence` 不再对引擎进程自己调用。
 - 地板装不上（模块钩子注册失败、`sandbox-exec` 不在）= 本代引擎不起，不降级。
@@ -255,6 +305,9 @@ authorizeUnfence(session: SessionRef): Promise<{ granted: true; root: string } |
 
 // sidecar ↔ main（同一条 codepuppy.network.* 通道）
 type UnfenceRequest = { type: "codepuppy.execution.unfence"; id: string; session: SessionRef; messageID: string; callID: string; tool: SessionToolName }
+// session = { generation, sessionID: origin.sessionID, directory: origin.directory }（network-egress-wire.ts:7 的既有 SessionRef）：
+//   generation 取 sidecar 本代网络通道握手时的代次（`codepuppy.network.attached`，network-egress-wire.ts:62，与出网活动消息同一个值）；
+//   directory 取 §4.3 origin.directory（R2-B2）；sessionID 是调用所在会话（可能是子会话），主进程沿父链走到根，与 tier() 同一循环。
 type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; granted: boolean; reason?: "automation" | "undeclared" | "unknown-session" }
 ```
 
@@ -268,6 +321,8 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 ```ts
 // 接管后的唯一改动：本地分支（无 workspaceID）不再直接用 makeLocalDriver(spawner)，而是：
 //   宿主已发布 ⇒ files / spawner 的每个方法在调用时读 ExecutionScope，交给 executionHost().files(origin) / .spawner(origin)；
+//     files 的错误从 util 的结构化 ExecutionFileError 还原成本文件 import 的 files.ts 类（已是该类实例则原样，否则按 _tag 重建
+//     new NotFound({ path }) / new WrongKind({ path, actual }) / new Failed({ path, cause })），Interface 的类型不变；
 //   宿主未发布 ⇒ 原样 makeLocalDriver(spawner)（上游行为）。
 // 远端工作区分支（location.workspaceID）一字不改。
 ```
@@ -281,7 +336,7 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
     | { tag: "NotFound"; path: string }
     | { tag: "WrongKind"; path: string; actual: FileType }
     | { tag: "Failed"; path: string; cause: { code?: string; errno?: number; syscall?: string; path?: string; message: string } }
-  // 调用方还原为 files.ts 的同名错误；Failed 的 cause = Object.assign(new Error(message), { code, errno, syscall, path })。
+  // 文件工作进程的客户端（ui-mac，可 import core）还原为 files.ts 的同名错误类；Failed 的 cause = Object.assign(new Error(message), { code, errno, syscall, path })。
   // 映射与 local.ts:90,98 相同：ENOENT / ENOTDIR ⇒ NotFound，其余（含 EPERM / EACCES / EISDIR）⇒ Failed 且保留 code。
   ```
 
@@ -292,9 +347,9 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 
 方案 B 下引擎进程本身不受内核约束，所以凡是**路径可能由模型或仓库左右**的读写盘都必须经受围栏的读写端，否则一个指向 C1 的软链（仓库自带，或自动档里受围栏 shell 自己建的）就能让引擎进程把凭据读出来。不逐个改上游文件，而是收在一个结构点上：
 
-1. **FSUtil 构建期替换（L1）**：在 `build-engine.ts:35-38` 的替换表加一行 `@opencode/util/fs-util` → `ui-mac/engine/fenced-fs-util.ts`。适配器保留原 `FSUtil.Service` 的接口与错误类型，把所有带路径参数的方法转成：
+1. **FSUtil 构建期替换（L1）**：在 `build-engine.ts:35-38` 的替换表加一行 `@opencode/util/fs-util` → `ui-mac/engine/fenced-fs-util.ts`。适配器保留原 `FSUtil.Service` 的接口与错误类型（`FSUtil.Interface` / `FSUtil.Error`，`util/src/fs-util.ts:22,33-48`），每个带路径参数的方法在调用时读 `ExecutionScope`，转给 `executionHost().fsUtil(origin)`（§4.5；R2-B1：Environment 的 7 个 `Files` 方法不够用，P-23）：
    - 作用域判为 `fenced: false` ⇒ 原实现（本进程）；
-   - 否则 ⇒ 文件工作进程执行同一操作（读、写、`stat`/`exists`/`isFile`/`isDir`、`readDirectory`、`realPath`/`readLink`、`resolve`、`up`/`findUp`/`globUp`/`scan`、`makeDirectory`/`remove`/`rename`/`copy`、`writeWithDirs`/`writeJson`）；errno 按 §4.9 原样回传，effect `PlatformError` 的 `reason` 按 errno 还原（与 effect node FileSystem 的 errno 映射同一张表，推）；
+   - 否则 ⇒ 文件工作进程执行同一操作（读、写、`stat`（跟随软链）/`exists`/`isFile`/`isDir`、`readDirectory`、`realPath`/`readLink`、`chmod`、`resolve`、`up`/`findUp`/`globUp`/`scan`、`makeDirectory`/`remove`/`rename`/`copy`、`writeWithDirs`/`writeJson`）；errno 按 §4.9 原样回传，effect `PlatformError` 的 `reason` 按 errno 还原（与 effect node FileSystem 的 errno 映射同一张表，推）；
    - 返回长期句柄的方法（`open`、`stream`、`watch`）：`stream` 由适配器以工作进程的区间读实现；`open` / `watch` 对工作进程之外的实现不存在，调用方必须在下面第 3 条的清单里登记（工作进程不支持 ⇒ 受围栏调用返回 `Failed`，不退回本进程）。
    
    覆盖 P-05 点名的 `read.ts` 向上找 `AGENTS.md`、`instructions.ts` 读全文、`config/variable.ts` 的 `{file:…}`、`prompt.ts` 附件、`skill.ts` 的 `Skill.prepare`、`filesystem.ts` 的文件面板读写，以及今后上游新增的 FSUtil 调用（默认走工作进程）。在白名单工具体里（例如无沙盒档的 `read` 触发 `AGENTS.md` 发现）作用域非空，按该调用的判定走。引擎配置文件（CF）由工作进程照常读出（CF 只拒写），凭据由主进程经进程内表交付（`SPEC-stored-credentials-fence`），引擎不需要读 C1。
@@ -342,9 +397,16 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 | 文件实现复用与错误映射 | `core/src/environment/local.ts` `makeLocalDriver`、`:90,98`；`files.ts:17-29` | 已映射 |
 | FSUtil 替换 | `ui-mac/scripts/build-engine.ts:35-38` 替换表 | 已映射（L1，同机制） |
 | 地板的模块钩子 | `sidecar.ts:3` `registerHooks`；`node:module` `syncBuiltinESMExports`、`Module._load` | 已映射；覆盖面待 U-3 |
-| PTY 唯一出口 | `ui-mac/engine/package-manager-pty.ts:9-11`（`build-engine.ts:67`） | 已映射 |
+| PTY 原生模块的唯一包装点 | 地板 `Module._load`；`core/src/pty/pty.node.ts:8` 的 `createRequire` 经它；打包态同 chunk（P-26） | 已映射；只包一次待 U-3 |
+| PTY 包管理器环境投影（不变） | `ui-mac/engine/package-manager-pty.ts:9-11`（`build-engine.ts:67`） | 已映射（不改） |
 | profile 渲染、试编译、只走参数 | `process-fence-profile.ts:399` `renderProcessFenceProfile`；`process-fence-plan.ts:498` `planProcessFence`、`trimUntilCompiles`；`plugin-command-source.ts:40` 先例 | 已映射 |
 | 宿主与判定函数的发布 | `util/src/codepuppy-connector-launch.ts:96-111` 同形 | 已映射（同形新文件） |
+| 执行来源、判定结果、文件端口的类型定义在 util 内、零上行依赖 | `util/package.json`（无 `@opencode/*`）、`util/tsconfig.build.json` `rootDir: "src"`、`core/package.json:113-114`；结构化镜像对象 `core/src/environment/files.ts:31-52` | 已映射（P-23） |
+| FSUtil 全量端口 | `util/src/fs-util.ts:22,33-48` `FSUtil.Interface` / `FSUtil.Error` | 已映射（同包类型） |
+| 调用所在 Location 的目录 | `core/src/location.ts:16` `Location.Service`；`tool.ts:477-480` Tool 是 Location 节点 | 已映射（既有接管内扩展） |
+| 判定函数按 Location 登记与注销 | `ext/src/plugin.ts:77-99` `processState()`、`:138` `cleanups` | 已映射（P-24） |
+| 后台 / 嵌套子代理与子会话终止事件 | `subagent.ts:19-24,135-138,200-243,264`；`schema/src/session-event.ts:29-31,248-259`；`plugin.ts:109,589` 订阅方式；`plugin/src/effect/tool.ts:34-50` `execute.after` 形状 | 已映射（P-25） |
+| 白名单工具判据 | `tool/runtime.ts:290-293` `effectiveName`、`tool/mcp.ts:68` MCP 命名空间、`tool.ts:231-245` | 已映射（P-27） |
 | 主进程档位真源与父链 | `network-egress-activity.ts:94-115` | 已映射（演进） |
 | 三个提交点 | `codepuppy-composer.tsx:1968`、`use-projects.ts:485`、`session-timeline.tsx:284` | 已映射 |
 | 自动化会话登记 | `automation-scheduler.ts:291` `unattendedRuns` | 已映射 |
@@ -367,10 +429,12 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 | F6 | 文件工作进程崩溃 | 当前操作重启一次后重试，再失败返回 `Failed` |
 | F7 | 修订替换与文件操作并发 | 新工作进程就绪后才回 ack；进行中的操作在旧工作进程完成，下一次用新的 |
 | F8 | 自动化会话请求解除 | 主进程拒绝（`automation`）；记为缺陷日志 |
-| F9 | 进程内第三方 JS 绕过地板或适配器（`process.binding`、原生模块、FFI、直接 `node:fs`） | 不封堵：它本就是 I-06 标示的「宿主代码 · 无沙盒」；残余如实登记 |
+| F9 | 进程内第三方 JS 绕过地板或适配器（`process.binding`、原生模块、FFI、直接 `node:fs`），或经 `editor.add` / `editor.update` 顶替白名单工具名的工具体（P-27） | 不封堵：它本就是 I-06 标示的「宿主代码 · 无沙盒」；顶替者在作用域里拿到的无围栏执行仍要过 §4.8 主进程确认；残余如实登记 |
 | F10 | 引擎进程退出时还有无围栏子进程 | 沿用今天的作用域终结与进程组清理（`shell.ts` `detached` + `forceKillAfter`） |
-| F11 | ext 未装载 / 判定函数未注册 | 一律 `fenced: no-decider`；无沙盒档的命令受围栏，按 F4 的说明路径呈现 |
+| F11 | ext 未装载 / 调用所在目录没有登记的判定函数（该 Location 未 `setup` 或已 `dispose`） | 一律 `fenced: no-decider`；无沙盒档的命令受围栏，按 F4 的说明路径呈现 |
 | F12 | 参数 + 环境超过 `ARG_MAX` | `spawn` 以 `E2BIG` 失败，作为派生失败上报，不降级为不包装 |
+| F13 | 子会话的终止事件落在重载的订阅空档里，绑定没删 | 该子会话之后的调用沿用驱动它那次调用的档位，不会更高；第 3 步主进程确认照做（§4.3 末段）。同一子会话再被子代理续跑时覆盖 |
+| F14 | 子代理调用失败或前台完成 / 转入后台 / 被打断 | 失败或前台完成：`execute.after` 删；转入后台：保留到子会话终止事件；被打断（跳过 `execute.after`）：子会话的 `interrupted` 事件删（§4.3 表） |
 
 **落地原子性（决定，不是顺序计划）：**
 
@@ -385,15 +449,14 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 | 档位枚举、无沙盒 agent 名 | `ui-mac/src/shared/permission-tier.ts`；默认与顺序 `renderer/codepuppy-ui/composer-state.ts` | — | 同文件 |
 | 无沙盒 agent 注入 | `ui-mac/src/main/codepuppy-config-injection.ts` | permission-tier | `:362`、`:410` 的 ask/readonly 注入 |
 | 四处白名单 | `ext/src/policy/index.ts`、`ui-mac/src/main/codepuppy-builtin-policy.ts`、`composer-state.ts`、`ext/src/context-injection.ts` | permission-tier | 各自既有清单 |
-| 执行来源与判定类型 | `schema/src/codepuppy-execution-trust.ts`（新） | — | schema 的 `codepuppy-*` 自有文件约定（ADR-043） |
-| 执行作用域、句柄、宿主与判定函数槽 | `util/src/codepuppy-execution.ts`（新，自有） | effect、schema | `codepuppy-connector-launch.ts` 的发布形状 |
-| `executeTool` 造 / 清作用域 | `core/src/tool.ts`（既有 L3，ADR-050） | util | 同文件既有 `codepuppy(...)` 块 |
+| 执行来源与判定类型、执行作用域、句柄、文件端口镜像、宿主与按 Location 的判定函数槽 | `util/src/codepuppy-execution.ts`（新，自有，ADR-043 `codepuppy-*` 命名） | 只依赖 effect 与同包 `fs-util.ts` 的类型；**不依赖 schema、不依赖 core**（P-23） | `codepuppy-connector-launch.ts` 的发布形状 |
+| `executeTool` 造 / 清作用域；layer 取 `Location.Service` 的目录 | `core/src/tool.ts`（既有 L3，ADR-050） | util、`core/src/location.ts` | 同文件既有 `codepuppy(...)` 块 |
 | Promise 边界恢复作用域 | `plugin/src/promise/adapter.ts`（既有 L3，#1776 S-01 / ADR-050 SC-02） | util | 同上 |
 | shell 派生 fiber 重新提供、钩子清空、委派开关 | `core/src/shell.ts`（既有 L3）；`ui-mac/engine/package-manager-shell-transform.ts`；`plugin/src/codepuppy-package-manager` | util | 同上 |
 | Environment 分派 | `core/src/environment/environment.ts`（**新 L3**） | util | `makeLocalDriver` |
 | FSUtil 适配器 | `ui-mac/engine/fenced-fs-util.ts`（新） + `build-engine.ts` 替换表一行（L1） | util | `packageManagerAdapters` 同机制 |
-| 围栏判定第 1–2 步、子会话绑定表 | `ext/src/policy/` | schema、util | 工具策略同一所有者（gate 已持有 session/agent） |
-| 宿主、地板、文件工作进程 | `ui-mac/src/main/` sidecar 侧新模块；PTY 包装在 `ui-mac/engine/package-manager-pty.ts` | profile、addon | `process-fence-apply.ts` 的自证与失败原文；`renderProcessFenceProfile` |
+| 围栏判定第 1–2 步（每个 Location 登记一次）、子会话绑定表（进程级） | `ext/src/policy/`；绑定表挂在 `ext/src/plugin.ts` 的 `processState()` | util | 工具策略同一所有者（gate 已持有 session/agent）；`processState()` 的进程级对象约定 |
+| 宿主、地板（含 PTY 的唯一包装点 `Module._load`）、文件工作进程 | `ui-mac/src/main/` sidecar 侧新模块；`ui-mac/engine/package-manager-pty.ts` 不改 | profile、addon、core `files.ts` 错误类 | `process-fence-apply.ts` 的自证与失败原文；`renderProcessFenceProfile` |
 | 修订推送、授权 | `ui-mac/src/main/server.ts`、`network-egress-activity.ts` 与 sidecar 消息 | 计划器 | `codepuppy-sidecar-messages.ts` 的消息形状；`networkEgressActivity` |
 | 扩展派生改道、LSP 读改道 | `ext/src/plugin-package-{process,language}.ts` | 宿主 | — |
 | 引擎读写盘清单与守卫 | `scripts/` 下新 tsv + `ui-mac` 守卫测试 | — | `process-fence-write-sites` 同形 |
@@ -412,6 +475,9 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
   - *profile 写进主进程独写目录、引擎只读*：可行，但要新开一个受保护位置并让每次派生都读盘；`-p` 已有先例且不落盘，更简单。
   - *逐个接管 `instructions.ts` / `variable.ts` / `prompt.ts` / `skill.ts` / `filesystem.ts` 改走 Environment*：五处新 L3，且上游以后每新增一处 FSUtil 读盘都要再接管；FSUtil 构建期替换是 L1、一处、默认覆盖新增调用。
   - *用 AsyncLocalStorage 传档位*：Effect 调度器不保证透传，丢了就是静默失效。
+  - *执行来源类型放 schema、文件类型从 core 引*（R1 稿）：util 在依赖图最底层（P-23），引 core 成环；镜像类型放 util，core 的 `Files` 结构上可赋给它。
+  - *进程内只登记一个判定函数、重复登记抛错*（R1 稿）：每个 Location 都跑一次 `setup`（P-24），第二个项目即崩；按目录登记、可替换、随 `dispose` 注销。
+  - *PTY 在 `package-manager-pty.ts` 里包、钩子按调用方文件名排除*（R1 稿）：打包后同在一个 chunk（P-26），文件名判据失配即二次包装；只在 `Module._load` 包一次。
   - *主进程按「每次提交的纪元」核对调用属于哪一轮*：引擎进程内代码能伪称任何纪元，主进程核对纪元不比「会话是否登记过无沙盒」多挡任何东西；步骤精度放在引擎侧判定。
 
 ## 8. 拆分决定
@@ -441,6 +507,11 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 | R13 执行作用域只造给白名单内置交互工具，其它工具与内部钩子显式清空，跨 Promise 边界由不可伪造句柄恢复 | P-04、P-06、P-17 |
 | R14 引擎按路径的读写盘经 FSUtil 构建期替换走受围栏读写端；直接 `node:fs` 调用点进清单守卫 | P-05、P-19 |
 | R15 Auto 档内部值保留 `"allow"`，只改界面标签 | P-03：出网放行记录落盘；改值等于制造迁移 |
+| R16（R2）执行来源、判定结果与文件端口的类型都定义在 `util/src/codepuppy-execution.ts`，零上行依赖；宿主另出 `fsUtil(origin)` 端口供 FSUtil 适配器用 | P-23 |
+| R17（R2）判定函数按 Location 目录登记、可替换、随该 Location 的 `dispose` 注销；`session-tool` 来源带 `directory`；子会话绑定表是进程级的一份 | P-24 |
+| R18（R2）子会话绑定随子代理生命周期维护：前台完成或失败时在 `execute.after` 删，转入后台保留到子会话终止事件，被打断由 `interrupted` 删；嵌套子代理的档位按绑定表递归取，不读 `context.agent` | P-25 |
+| R19（R2）PTY 只在地板的 `Module._load` 里包一次（按原模块对象去重），`package-manager-pty.ts` 不改 | P-26 |
+| R20（R2）白名单判据 = 工具名在 `SESSION_TOOL_NAMES` 且无命名空间；`tool.ts` 不新增同名拒绝，进程内插件顶替归 F9 | P-27 |
 
 **留给 owner / 编排的事（不得作为已批记录）：**
 
@@ -479,3 +550,9 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 | 同上 | 同上 | **m3** 规格版本与清单：部分采纳 | §1 改 `tool-network-egress` v3、补 `engine-config-fence` v3 等版本、补 `SPEC-plugin-helper-and-hub` | 不采纳把 `SPEC-tool-write-fence` / `SPEC-tool-permission-policy` / `SPEC-permission-risk-classification` 列入：`grep -n "档\|全部批准"` 三份均无权限档位指代（后者的「档」是风险等级） |
 | 同上 | 同上 | **m4** 平台表漏 Linux、池化 MCP：采纳 | §4.13；§4.9、§4.11 ④；P-07、P-16 | — |
 | 同上 | 同上 | **m5** 凭证失效边界与签发顺序：采纳 | §4.6 凭证生命周期（无 TTL，`Effect.ensuring` 注销）；§4.5 最内层签发 | — |
+| R2 / `d8423525ec` / R1 改动段落 | agy · Gemini 4 Neon，独立跨家族只读 | 确认 R1 的架构决定与 AC-05 的处理方式成立 | — | — |
+| 同上 | 同上 | **R2-B1** `util` 上行引用 schema / core，且 `Files` 不够 FSUtil 适配器用：采纳 | §4.3 类型移入 util、删 schema 新文件；§4.5 结构化 `ExecutionFiles` 镜像 + `fsUtil(origin)` 端口；§4.9 错误还原；§4.10 改走 `fsUtil`；P-23；R16 | — |
+| 同上 | 同上 | **R2-B2** 判定函数一次性全局登记在第二个 Location 即抛错，且授权缺 `directory`：采纳 | §4.3 `session-tool` 加 `directory`；§4.4 `tool.ts` 取 `Location.Service`；§4.5 `registerFenceDecider(directory, …)` 返回注销函数；§4.8 `SessionRef` 来源；F11；P-24；R17 | — |
+| 同上 | 同上 | **R2-M1** 后台、嵌套、被打断的子代理绑定：采纳 | §4.3 绑定表生命周期表与递归 `tierOf`；F13、F14；P-25；R18 | 订阅空档漏删的后果登记为 F13（不高于驱动调用的档位，仍过主进程确认） |
+| 同上 | 同上 | **R2-M2** 打包态 PTY 二次包装：采纳 | §4.6 PTY 只在 `Module._load` 包一次、`WeakMap` 去重，`package-manager-pty.ts` 不改；U-3 加「`sandbox-exec` 恰好一次」；P-26；R19 | — |
+| 同上 | 同上 | **R2-m1** `tool.ts` 内置判据不实：采纳（选「判据写实 + 顶替归 F9」，不在 `add` 里拒同名） | §4.4 判据；F9 扩写；P-27；R20 | `add` 拒同名不做：内置与第三方插件装载先后未核实，且挡不住 `update` 顶替 |

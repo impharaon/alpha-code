@@ -97,6 +97,7 @@ export const dict = {
   "codepuppy.ext.updatesCheckFailed": "Checking for updates failed. Try again later.",
   "codepuppy.ext.upgradeTo": "Update to {{version}}",
   "codepuppy.ext.packageUpdatedName": "Updated {{name}}",
+  "codepuppy.ext.preflightMissing": "{{programs}} was not found on this computer. Installing continues, but the related connectors cannot start until it is installed.",
   "codepuppy.ext.sourceFolderFailed": "Could not read the selected plugin folder. Try again.",
   "codepuppy.ext.sourceInstallFailed": "Installation failed. Try again.",
   "codepuppy.ext.sourceSearchFailed": "Could not search sources. Try again.",

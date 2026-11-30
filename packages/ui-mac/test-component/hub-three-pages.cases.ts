@@ -1296,14 +1296,17 @@ test("I-07 checking for updates marks the package that is behind, and its one-cl
   await realInstalledPackage(0)
   const original = installedPackages[0]!
   installedPackages = [{ ...original, packageId: "local:github", origin: "imported", source: { kind: "git", repository: "https://github.com/acme/plug", commit: "a".repeat(40), path: "" } }]
-  const previous = { check: window.api.ext.checkPackageUpdates, install: window.api.ext.installFromSource }
+  const previous = { check: window.api.ext.checkPackageUpdates, install: window.api.ext.installFromSource, preflight: window.api.ext.preflightPackageSource }
   const wire: unknown[] = []
+  const preflighted: string[] = []
   Object.assign(window.api.ext, {
+    preflightPackageSource: async (candidateId: string) => { preflighted.push(candidateId); return ["docker"] },
     checkPackageUpdates: async () => [{ packageId: "local:github", status: "available", installed: "aaaaaaaaaaaa", latest: "bbbbbbbbbbbb", upgrade: { kind: "candidate", candidateId: "cand_newer" } }],
     installFromSource: async (input: unknown) => { wire.push(input); return { ok: true, packageId: "local:github", displayName: "github", source: { kind: "local-folder", path: "/Users/me/plugins/local" }, installed: [], notRunning: [] } },
   })
   try {
     mount()
+    mountToasts()
     await waitFor(() => expect(q('[data-installed-package="local:github"]')).toBeTruthy())
     expect(q("[data-package-upgrade]")).toBeNull()
     click(q("[data-check-updates]")!)
@@ -1312,7 +1315,10 @@ test("I-07 checking for updates marks the package that is behind, and its one-cl
     await waitFor(() => expect(wire).toHaveLength(1))
     expect(wire[0]).toMatchObject({ source: { kind: "candidate", candidateId: "cand_newer" }, effect: { kind: "all-projects" }, via: "hub" })
     await waitFor(() => expect(q("[data-package-upgrade]")).toBeNull())
-  } finally { Object.assign(window.api.ext, { checkPackageUpdates: previous.check, installFromSource: previous.install }) }
+    // A program the package starts that this computer lacks is said before the install, which still goes ahead.
+    expect(preflighted).toEqual(["cand_newer"])
+    expect(document.body.textContent).toContain("这台电脑上没找到 docker")
+  } finally { Object.assign(window.api.ext, { checkPackageUpdates: previous.check, installFromSource: previous.install, preflightPackageSource: previous.preflight }) }
 })
 
 test("I-07 a catalog package that is behind updates through the catalog install, and a package whose source cannot be reached shows no update", async () => {

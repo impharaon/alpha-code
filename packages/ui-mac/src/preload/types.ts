@@ -1200,6 +1200,8 @@ export type ElectronAPI = {
     installFromSource: (request: InstallRequestV1) => Promise<InstallOutcomeV1>
     /** Compares installed packages with where each came from; an `available` row names the install that upgrades it. */
     checkPackageUpdates: (packageId?: string) => Promise<PackageUpdateCheckV1[]>
+    /** Programs the candidate's connectors / language servers start that this computer lacks (empty when none or unknown). */
+    preflightPackageSource: (candidateId: string) => Promise<string[]>
     /** REQ-234 `#1529`:「待重载」的原因变了(重载请求 / ext 报告 / 引擎连上或断开)—— 重读 `hubView`。返回退订函数。 */
     onHubViewChanged: (cb: () => void) => () => void
   }

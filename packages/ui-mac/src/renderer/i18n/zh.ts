@@ -97,6 +97,7 @@ export const dict = {
   "codepuppy.ext.updatesCheckFailed": "检查更新失败，请稍后重试。",
   "codepuppy.ext.upgradeTo": "更新到 {{version}}",
   "codepuppy.ext.packageUpdatedName": "已更新 {{name}}",
+  "codepuppy.ext.preflightMissing": "这台电脑上没找到 {{programs}}：现在继续安装，但相关连接器要等装好它之后才能启动。",
   "codepuppy.ext.sourceFolderFailed": "未能读取所选插件文件夹，请重试。",
   "codepuppy.ext.sourceInstallFailed": "未能安装，请重试。",
   "codepuppy.ext.sourceSearchFailed": "未能查询来源，请重试。",

@@ -95,6 +95,7 @@ import { resolveVerifiedPackageV1, runCatalogInstallWithPackagePreflight } from 
 import { readPackageAuthorizationV1, savePackageSecretsV1, type PackageAdmissionDeps, createPackageAdmissionCoordinator } from "./package-admission"
 import { createPackageMcpOauthEngineV1 } from "./package-mcp-oauth"
 import { createPackageUpdateChecker } from "./package-updates"
+import { missingPackagePrograms } from "./package-preflight"
 import { createPluginSources, installedPackageIdentity, suggestPluginVersion, type PreparePluginSourceResultV1 } from "./plugin-sources"
 import { locateCommandSource } from "./plugin-command-source"
 import { locatedFiles } from "./plugin-command-fence"
@@ -1143,6 +1144,13 @@ export function registerExtIpcHandlers(
     },
     sources: pluginSources,
     catalogVersion: async id => (await catalogPackageFacts(id))?.envelope.prelude.version,
+  })
+  ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.preflightPackageSource, async (_event: IpcMainInvokeEvent, candidateId: unknown): Promise<string[]> => {
+    if (typeof candidateId !== "string") return []
+    try {
+      const converted = await pluginSources.convertCandidate(candidateId)
+      return converted.ok ? await missingPackagePrograms(converted.package.entries, hostProgramEnvironment()) : []
+    } catch { return [] }
   })
   ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.checkPackageUpdates, async (_event: IpcMainInvokeEvent, packageId: unknown) => {
     await ledgerReady

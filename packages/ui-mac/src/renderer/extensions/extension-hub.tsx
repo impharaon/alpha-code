@@ -577,6 +577,11 @@ export function ExtensionHub(props: {
   const [rowRefusal, setRowRefusal] = createSignal<Record<string, string>>({})
 
   const installSourceChoice = async (candidate: { id: string; source?: string }) => {
+    // 安装前先看一眼包里要启动的程序本机有没有;缺了只提醒、不拦 —— 装好以后补上程序即可。
+    if (candidate.source !== "catalog") {
+      const missing = await Promise.resolve().then(() => extIpc.preflightPackageSource(candidate.id)).catch(() => [] as string[])
+      if (missing.length > 0) flash(t("codepuppy.ext.preflightMissing", { programs: missing.join("、") }), "info")
+    }
     const result = await ext.installFromSource({ requestId: "hub_" + crypto.randomUUID(), source: candidate.source === "catalog" ? { kind: "catalog", catalogId: candidate.id } : { kind: "candidate", candidateId: candidate.id }, effect: { kind: "all-projects" }, via: "hub" })
     if (result.ok) {
       setHighlightPackage(result.packageId)

@@ -67,6 +67,8 @@ export const LOCAL_PACKAGE_READ_CHANNELS = {
   listNativeSources: "ext-native-sources",
   /** 逐包对照来源查有没有更新;只发出候选,安装仍走既有写通道。 */
   checkPackageUpdates: "ext-check-package-updates",
+  /** 安装前核对包里的连接器与语言服务要启动的程序,本机缺哪些(不执行任何程序)。 */
+  preflightPackageSource: "ext-preflight-package-source",
 } as const
 
 export type WriteChannelRoots = {

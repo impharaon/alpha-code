@@ -789,7 +789,7 @@ test("OpenCode 2 nested mcp.servers and plural agents/commands convert like the 
 test("linked Codex plugins discover .agents/skills with the same definitions as copy mode", async () => {
   const original = await captureStandardFixture("codex:temporal")
   const copy = await captureStandardFixture("codex:temporal", {
-    "skills/temporal-developer/SKILL.md": null,
+    ...Object.fromEntries(original.nodes.filter(node => node.path.startsWith("skills/")).map(node => [node.path, null])),
     ".agents/skills/temporal-developer/SKILL.md": new TextDecoder().decode(await original.readFile("skills/temporal-developer/SKILL.md")),
   })
   const { mkdtemp, mkdir, writeFile, readdir, lstat, readFile } = await import("node:fs/promises")

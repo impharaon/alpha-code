@@ -315,9 +315,9 @@ status.
 | `⚠️ 缺 id` | [design/current/artifact-workbench/components.md](design/current/artifact-workbench/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/assemble-popup/components.md](design/current/assemble-popup/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/automations/components.md](design/current/automations/components.md) | ⚠️ 缺 summary | active |
-| `⚠️ 缺 id` | [design/current/composer/components.md](design/current/composer/components.md) | ⚠️ 缺 summary | active |
+| `UI-composer-components` | [design/current/composer/components.md](design/current/composer/components.md) | 会话输入框组件的设计增量、批准版本与实现入口。 | active |
 | `⚠️ 缺 id` | [design/current/conversation-timeline/components.md](design/current/conversation-timeline/components.md) | ⚠️ 缺 summary | active |
-| `⚠️ 缺 id` | [design/current/customization-center/components.md](design/current/customization-center/components.md) | ⚠️ 缺 summary | active |
+| `UI-customization-center-components` | [design/current/customization-center/components.md](design/current/customization-center/components.md) | 定制中心组件的设计增量、批准依据与实现入口。 | active |
 | `⚠️ 缺 id` | [design/current/model-picker/components.md](design/current/model-picker/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/onboarding/components.md](design/current/onboarding/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/session-search/components.md](design/current/session-search/components.md) | ⚠️ 缺 summary | active |
@@ -399,6 +399,7 @@ status.
 | `SPEC-conversation-process-fold` | [specs/conversation-process-fold/spec.md](specs/conversation-process-fold/spec.md) | 把回答前的工作步骤收成一行，用户可展开核对，回答和待处理操作保持可见。 | approved |
 | `SPEC-current-turn-file-review` | [specs/current-turn-file-review/spec.md](specs/current-turn-file-review/spec.md) | 右栏审查显示本回合的真实文件修改，按历史条文与实际证明登记范围。 | draft |
 | `SPEC-custom-provider-keychain` | [specs/custom-provider-keychain/spec.md](specs/custom-provider-keychain/spec.md) | 自定义模型密钥由系统安全存储保护，保留历史条款、有效裁决和交付证据边界。 | approved |
+| `SPEC-data-sovereignty-migration-i45` | [specs/data-sovereignty-migration-i45/spec.md](specs/data-sovereignty-migration-i45/spec.md) | Code Puppy 使用独立桌面、会话与配置根，一次复制保留既有对话和来源；与独立 OpenCode 共存，降级不覆盖两边数据。 | draft |
 | `SPEC-desktop-navigation` | [specs/desktop-navigation/spec.md](specs/desktop-navigation/spec.md) | 新对话、项目切换和搜索入口真正可用，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-document-authoring-guidance` | [specs/document-authoring-guidance/spec.md](specs/document-authoring-guidance/spec.md) | 文档任务使用完整的产出质量指导，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `DESIGN-document-output-quality` | [specs/document-output-quality/design.md](specs/document-output-quality/design.md) | 固定引入 Anthropic 技能并适配随包运行环境，以 LibreOffice、PDFium 和内置 Chromium 生成自检图；复用固定文件下载与云端识图，归并 Excel 操作，保留中文模板和离线成品。 | frozen |
@@ -436,6 +437,7 @@ status.
 | `SPEC-permission-risk-display` | [specs/permission-risk-display/spec.md](specs/permission-risk-display/spec.md) | 用户在授权时能看出动作的风险档位，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `PLAN-plugin-helper-and-hub` | [specs/plugin-helper-and-hub/plan.md](specs/plugin-helper-and-hub/plan.md) | 切片 A 的 Claude 来源、统一安装入口、对话安装与时间线证据，以及对切片 H 的接缝依赖 | active |
 | `DESIGN-plugin-package-v2-and-config-4layer` | [specs/plugin-package-v2-and-config-4layer/design.md](specs/plugin-package-v2-and-config-4layer/design.md) | 桌面 userData 收成四层(settings.json / config.jsonc / credentials/ / state+cache+runtimes),凭据只进 credentials/ 且不再有明文登录令牌;21 套扩展存储收成主进程独占的一份 SQLite WAL 账本 state/packages.db 加按内容寻址的只读包目录,安装 / 更新 / 启停 / 卸载各是一次真事务;插件包格式 = 现有 PluginPackage 文法整体迁入 @codepuppy/kernel 并升为 PluginPackageV2,适配器随迁;alpha-web 只发一份按现有签名链签的 PluginPackageV2 目录,经 vendored 内核校验,不再钉 alpha-code 主进程源码 | draft |
+| `SPEC-plugin-package-v2-and-config-4layer` | [specs/plugin-package-v2-and-config-4layer/spec.md](specs/plugin-package-v2-and-config-4layer/spec.md) | 用户通过一致的安装记录管理插件，配置与凭据分层保存；一次升级保留加密登录和 BYOK，旧扩展重新安装。 | draft |
 | `PLAN-project-agent-fields` | [specs/project-agent-fields/plan.md](specs/project-agent-fields/plan.md) | alpha-code#1700 一段 —— 项目助手的 disable、temperature、top_p、steps(maxSteps)、hidden、color、variant 在 OpenCode 2 上生效,用不上的字段记一行日志,写坏的条目整条不装(tools 已由 | active |
 | `SPEC-project-agent-fields` | [specs/project-agent-fields/spec.md](specs/project-agent-fields/spec.md) | 项目文档里给 agent 写的 disable、tools、temperature 等字段在新引擎上重新生效,用不上的字段有记录可查 | approved |
 | `PLAN-project-consent-store` | [specs/project-consent-store/plan.md](specs/project-consent-store/plan.md) | #1709 一段:项目扩展的信任只认用户在确认框里的决定,记录存在 Code Puppy 自己的状态目录,项目目录里的任何文件都不再算数 | active |

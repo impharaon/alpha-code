@@ -273,8 +273,9 @@ export function pluginTreeDigest(tree: readonly TreeNode[]): Sha256   // 现行�
 // manifestDigest = "sha256:" + sha256Hex(utf8(canonicalJson(pkg)))
 ```
 
+- `LoginNeed.oauth.redirectUri?: string` 保留 MCP 的自定义 OAuth 回调地址；只接受无 userinfo、无控制字符的 HTTP(S) URL，转换与引擎投影保留到 `redirect_uri`。此可选字段不改变 `KERNEL_REVISION = 3` 或 SQLite DDL。
 - 解码严格:未知键 ⇒ `unknown-field`(ADR-028 §3 照旧);`requires.kernelRevision > KERNEL_REVISION` ⇒ `kernel-too-old`,不再往下解。
-  条目上限与名字规则沿用现行解码器与信封(`isExtensionName`;条目 ≤ 32,`codepuppy-package-envelope-v1.schema.json:68-70`),本设计不新定。
+  名字规则沿用现行解码器(`isExtensionName`)，PluginPackage 条目上限为 256；旧 V1 目录信封的 32 项上限不适用（R13 编排修订）。
 - `hook.event` 是来源生态的事件名原文,本内核不解释(事件映射归 I-05 / I-09)。
 - Revision 3 (`KERNEL_REVISION = 3`) 新增 `presentation?: PackagePresentation`，可带 `displayName`、`category`、`license`、`runtimeDep`（非空、至多 256 字符）及 `tools`（同样约束的字符串数组），拒绝未知键；导出 `requiredKernelRevision(pkg: PluginPackageV2): number`，有 `presentation` 返回 3，否则有 cloud 或 MCP `officialRecipe` 返回 2，其余返回 1。发布方用该值填写 `requires.kernelRevision` 与目录 `minKernelRevision`，不以全局 revision 代替。
 - Revision 2 补齐现役一方载荷:stdio MCP 可带 `officialRecipe: "dbhub-readonly-v1"`,http/sse MCP 可带

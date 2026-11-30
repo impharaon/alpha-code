@@ -238,3 +238,16 @@ test("requires kernelRevision accepts positive safe integers and rejects invalid
   for (const kernelRevision of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "1"])
     expect(codes({ ...manifest(), requires: { kernelRevision } })).toContain("schema")
 })
+
+// Fast layer: callback samples from ui-mac's existing MCP OAuth configuration contract.
+test("MCP OAuth callback URLs retain HTTP callbacks and reject invalid or credential-bearing URLs", () => {
+  const oauth = { id: "login:sample", componentId: "sample", kind: "mcp-oauth", required: true, serviceId: "sample", serverUrl: "https://mcp.example.com/mcp" }
+  const entry = { kind: "mcp", transport: "http", url: [oauth.serverUrl], headers: {}, oauth }
+  for (const redirectUri of ["https://client.example.com/callback", "http://127.0.0.1:4321/callback"]) {
+    const decoded = decodePluginPackageV2(samplePackage({ ...entry, oauth: { ...oauth, oauth: { redirectUri } } }))
+    expect(decoded).toMatchObject({ ok: true, value: { entries: [{ oauth: { oauth: { redirectUri } } }] } })
+  }
+  for (const redirectUri of ["file:///tmp/callback", "javascript:alert(1)", "/callback", "https://user:password@client.example.com/callback", "https://client.example.com/\ncallback", "https://client.example.com/\u007fcallback", 12, null])
+    expect(codes(samplePackage({ ...entry, oauth: { ...oauth, oauth: { redirectUri } } }))).toContain("schema")
+  expect(codes(samplePackage({ ...entry, oauth: { ...oauth, oauth: { redirectURI: "https://client.example.com/callback" } } }))).toContain("unknown-field")
+})

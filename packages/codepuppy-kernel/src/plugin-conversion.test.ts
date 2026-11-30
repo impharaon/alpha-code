@@ -181,3 +181,16 @@ test("recorded v1 converter parity covers Claude, Codex, OpenCode, registry, ski
   const bundled = { ...manifest(), provider: "bundled", source: { kind: "bundled", locator: "plugins/sample" } }
   expect(digest((await convertBundledPlugin({ source: { kind: "folder", locator: "resources" }, materialization: "copy", nodes: [], readFile: async () => new TextEncoder().encode(canonicalJson(bundled)) })).package)).toBe(parity.samples.bundled)
 })
+
+// Integration layer: controlled OAuth variant of the pinned OpenCode config capture,
+// using the existing ui-mac mcp-server-derivation callback sample.
+test("OpenCode MCP conversion preserves OAuth callback URLs through strict V2 decoding", async () => {
+  const redirectUri = "https://client.example.com/callback"
+  for (const callback of [{ redirectUri }, { redirect_uri: redirectUri }]) {
+    const capture = await captureFixture("superpowers", { "opencode.json": JSON.stringify({ mcp: { callback: { type: "remote", url: "https://mcp.example.com/mcp", oauth: { clientId: "public-client-id", scope: "read", ...callback } } } }) }, "opencode")
+    const converted = await convertPluginTree(capture, identity)
+    const entry = converted.package.entries.find(entry => entry.kind === "mcp" && entry.sourceName === "callback")
+    expect(entry).toMatchObject({ oauth: { oauth: { clientId: "public-client-id", scopes: ["read"], redirectUri } } })
+    expect(decodePluginPackageV2(converted.package)).toMatchObject({ ok: true })
+  }
+})

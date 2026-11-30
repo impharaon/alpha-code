@@ -81,6 +81,7 @@ export type LoginNeed = {
     scopes?: string[]
     resource?: string
     authorizationServerUrl?: string
+    redirectUri?: string
   }
 }
 export type HookEvent = string
@@ -402,12 +403,13 @@ function validEntryShape(value: unknown): value is EntryV2 {
           typeof value.oauth.serverUrl === "string" &&
           (value.oauth.oauth === undefined ||
             (object(value.oauth.oauth) &&
-              keys(value.oauth.oauth, ["clientId", "clientSecret", "scopes", "resource", "authorizationServerUrl"]) &&
+              keys(value.oauth.oauth, ["clientId", "clientSecret", "scopes", "resource", "authorizationServerUrl", "redirectUri"]) &&
               optionalString(value.oauth.oauth.clientId) &&
               (value.oauth.oauth.clientSecret === undefined || text(value.oauth.oauth.clientSecret)) &&
               (value.oauth.oauth.scopes === undefined || strings(value.oauth.oauth.scopes)) &&
               optionalString(value.oauth.oauth.resource) &&
-              optionalString(value.oauth.oauth.authorizationServerUrl))))) &&
+              optionalString(value.oauth.oauth.authorizationServerUrl) &&
+              (value.oauth.oauth.redirectUri === undefined || oauthRedirectUri(value.oauth.oauth.redirectUri)))))) &&
       officialMcpRecipe(value)
     )
   }
@@ -572,6 +574,11 @@ function textMap(value: unknown): boolean {
 }
 function strings(value: unknown): boolean {
   return Array.isArray(value) && value.every((part) => typeof part === "string")
+}
+function oauthRedirectUri(value: unknown): boolean {
+  if (typeof value !== "string" || /[\u0000-\u001f\u007f-\u009f]/.test(value) || !URL.canParse(value)) return false
+  const url = new URL(value)
+  return (url.protocol === "http:" || url.protocol === "https:") && !url.username && !url.password
 }
 function optionalString(value: unknown): boolean {
   return value === undefined || typeof value === "string"

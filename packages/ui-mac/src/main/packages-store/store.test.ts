@@ -187,7 +187,11 @@ test("recorded agent and MCP payload install and uninstall atomically with isola
   for (const node of agent.package.tree) if (node.kind === "file") bytes.set(node.path, agent.replacements.get(node.path) ?? await capture.readFile(node.path))
   for (const [path, value] of registry.replacements) bytes.set(path, value)
   const tree = [...agent.package.tree, ...registry.package.tree, { kind: "symlink" as const, path: "definition-link", target: registry.package.tree[0]!.path }]
-  const manifest: PluginPackageV2 = { ...agent.package, entries: [...agent.package.entries, ...registry.package.entries], tree, treeDigest: pluginTreeDigest(tree), secrets: registry.package.secrets,
+  const originalMcp = registry.package.entries.find(entry => entry.kind === "mcp")!
+  if (originalMcp.kind !== "mcp") throw Error("Expected registry MCP")
+  const optionMcp = { ...originalMcp, id: originalMcp.id + "-option", sourceName: originalMcp.sourceName + "-option",
+    ...(originalMcp.transport === "stdio" ? { environment: { TOKEN: [{ option: "token" }] } } : { headers: { Authorization: [{ option: "token" }] } }) }
+  const manifest: PluginPackageV2 = { ...agent.package, entries: [...agent.package.entries, ...registry.package.entries, optionMcp], tree, treeDigest: pluginTreeDigest(tree), secrets: registry.package.secrets,
     // Controlled package option consumer of the recorded registry need exercises the shared-secret branch.
     options: { token: { type: "string", title: "Token", description: "Token", required: true, sensitive: true, default: { secret: need.id } } },
   }
@@ -198,7 +202,9 @@ test("recorded agent and MCP payload install and uninstall atomically with isola
   const mcp = pkg.entries.find((entry) => entry.entry.kind === "mcp")!
   expect(pkg.secretRefs[need.id]).toContain(f.paths.packageSecrets + "/")
   const secretRows = f.store.read((db) => db.prepare("SELECT credential_path FROM package_secrets WHERE secret_id = ?").all(need.id))
-  expect(secretRows).toHaveLength(2)
+  expect(secretRows).toHaveLength(3)
+  const optionHost = pkg.entries.find(item => item.entry.id === optionMcp.id)!.hostName!
+  expect(secretRows.some(row => String(row.credential_path).includes("/" + optionHost + "/"))).toBe(true)
   const connector = secretRows.find((row) => String(row.credential_path).startsWith(f.paths.mcpSecrets + "/"))!
   expect(String(connector.credential_path)).toContain("/" + mcp.hostName + "/")
   const table = readCredentialTable(credentialLayout({ userDataPath: f.root }).tables)
@@ -292,4 +298,20 @@ test("host-code snapshots require digest and source-bound consent and updates pr
   expect(snapshot().packages[0]!.grants).toContain("host-code")
   await install(undefined, "git:another/source")
   expect(snapshot().packages).toEqual([])
+})
+
+// Integration: recorded agentforce plugin defaults, used by BR-25's lead-agent invocation.
+test("runtime snapshot keeps manifest defaults and publishes read-only discovery references", async () => {
+  const f = fixture()
+  const capture = await captureStandardFixture("claude:agentforce-adlc")
+  const converted = await convertPluginTree(capture, { id: "claude-code:agentforce-adlc", ownership: { authored: "recorded upstream", curated: false, distributed: "third-party", supportTier: "community" } })
+  expect(converted.package.defaults?.agent).toBeDefined()
+  await installPackage(f.store, f.root, { manifest: converted.package, scope: "global", readFile: async path => converted.replacements.get(path) ?? await capture.readFile(path) })
+  f.store.read(db => writeRuntimeSnapshot(db, f.root, "/engine-data"))
+  const snapshot = JSON.parse(readFileSync(f.paths.runtimeSnapshot, "utf8"))
+  expect(snapshot.packages[0].defaults).toEqual(converted.package.defaults)
+  expect(statSync(f.paths.runtimeSnapshot).mode & 0o777).toBe(0o400)
+  for (const entry of snapshot.enabledSkillDirs) expect(existsSync(join(entry.dir, "SKILL.md"))).toBe(true)
+  expect(existsSync(join(f.paths.engine, "ext-store"))).toBe(false)
+  expect(existsSync(join(f.paths.engine, "skills-enabled.json"))).toBe(false)
 })

@@ -1,3 +1,4 @@
+import { syncExplicitConfig } from "./engine-explicit-config"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
@@ -1061,14 +1062,13 @@ describe("spawnLocalServer", () => {
     await new Promise((resolve) => setTimeout(resolve, 250)) // 递归目录监听起来要一点时间
     edit("while-alive")
     expect(await waitFor(() => commands().includes("while-alive"))).toBe(true)
-    // main 装一个技能(ext-transaction 的姿势:生成目录 + current.json 指向它 + 允许集里有这个键)⇒ 显式文件的 skills 跟着重写
-    const root = process.env.CODEPUPPY_GLOBAL_DIR!
-    const generation = join(root, "ext-store", "skill--installed", "generations", "gen-000001-abcdef")
+    // A package commit publishes its snapshot then synchronizes the explicit files before reload.
+    const generation = join(layoutPaths(userDataPath).engineSkills, "installed", "entry")
     mkdirSync(generation, { recursive: true })
-    writeFileSync(join(root, "ext-store", "skill--installed", "current.json"), JSON.stringify({ generation: "gen-000001-abcdef" }))
-    writeFileSync(join(root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: ["skill--installed"], scoped: [], mcp: [] }))
+    writeLayerFile(layoutPaths(userDataPath).runtimeSnapshot, JSON.stringify({ v: 1, revision: 1, packages: [], projectTrust: [], enabledSkillDirs: [{ scope: "global", dir: generation }] }))
+    syncExplicitConfig()
     const skills = () => (JSON.parse(readFileSync(join(userDataPath,"state/engine/engine-global/opencode.jsonc"), "utf8")) as { skills?: string[] }).skills ?? []
-    expect(await waitFor(() => skills().some((entry) => entry.endsWith(join("skill--installed", "generations", "gen-000001-abcdef"))))).toBe(true)
+    expect(await waitFor(() => skills().some((entry) => entry === generation))).toBe(true)
     await result.listener.stop()
     edit("after-exit")
     await new Promise((resolve) => setTimeout(resolve, 400))

@@ -485,9 +485,11 @@ export type ExtensionRuntimeSnapshotV1 = {
       entry: EntryV2                                         // 条目原样:command / args / event / matcher / handler / server …
       hostName?: string                                      // 该条目在引擎里的名字(MCP 服务器键 / 技能目录名…),今天 hostNames[entry.id],见 P-24;未投影进引擎的条目缺省
       enabled: boolean; tripped: boolean
+      hostCode?: OpenCodePluginBinding                        // S17 §4.2：宿主代码条目的运行树与策略绑定
     }>
     secrets: SecretNeed[]                                    // 包的密钥声明原样
     optionDefs?: Record<string, PluginOption>                // = manifest.options(publicPluginOption 判 sensitive 与取 default 用)
+    defaults?: PluginDefaults                               // = manifest.defaults；保留包的默认助手（BR-25 / S-11，S11-D 编排修订已批准）
     options: Record<string, string | number | boolean | { secret: string }>   // = 今天 PluginOptionValues(package_options);敏感选项只存 { secret } 占位
     secretRefs: Record<string, string>                       // SecretNeed.id → credentials/ 下的 {file:} 引用;不含值;选哪一份见 §4.7
     grants: string[]

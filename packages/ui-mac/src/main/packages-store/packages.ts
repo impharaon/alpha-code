@@ -141,12 +141,13 @@ function preparePackageSecrets(store: PackagesStore, userDataPath: string, tx: S
   const key = packageKey(scope.scope, scope.scopeKey, manifest.id)
   const occupied = new Set<string>()
   const names = new Map(manifest.entries.map((entry) => [entry.id, pluginHostName(entry, manifest.id, occupied, () => true)]))
+  const optionValues = { ...Object.fromEntries(Object.entries(manifest.options ?? {}).flatMap(([key, option]) => option.default === undefined ? [] : [[key, option.default]])), ...options }
   const previous = pkg === undefined ? [] : store.read((db) => db.prepare("SELECT secret_id, credential_path FROM package_secrets WHERE pkg = ?").all(pkg))
   return manifest.secrets.flatMap((need) => {
     const old = previous.find((row) => row.secret_id === need.id)
     const value = values?.get(need.id) ?? (old ? readFileSync(String(old.credential_path), "utf8") : undefined)
     if (value === undefined) return []
-    const consumers = manifest.entries.filter((entry) => entry.id === need.componentId || referencesSecret(entry, need.id))
+    const consumers = manifest.entries.filter((entry) => entry.id === need.componentId || referencesSecret(entry, need.id, optionValues))
     const directories = [...consumers.flatMap((entry) => entry.kind === "mcp" ? [join(paths.mcpSecrets, names.get(entry.id)!, tx.txId)] : []),
       ...(need.componentId === "$package" || consumers.some((entry) => entry.kind !== "mcp") || referencesSecret(options, need.id) || Object.values(manifest.options ?? {}).some((option) => referencesSecret(option.default, need.id)) ? [join(paths.packageSecrets, key, tx.txId)] : [])]
     return [...new Set(directories)].map((dir) => {
@@ -159,8 +160,9 @@ function preparePackageSecrets(store: PackagesStore, userDataPath: string, tx: S
   })
 }
 
-function referencesSecret(value: unknown, id: string): boolean {
+function referencesSecret(value: unknown, id: string, options?: PackageOptions): boolean {
   if (!value || typeof value !== "object") return false
   if ("secret" in value && value.secret === id) return true
-  return Object.values(value).some((child) => referencesSecret(child, id))
+  if ("option" in value && typeof value.option === "string" && referencesSecret(options?.[value.option], id)) return true
+  return Object.values(value).some((child) => referencesSecret(child, id, options))
 }

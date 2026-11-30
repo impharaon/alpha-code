@@ -1,4 +1,5 @@
 import { cleanupLegacyLayout } from "./layout-cleanup"
+import { initializePackagesStore, closePackagesStore } from "./packages-store/service"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 import { configureUserDataPath } from "./user-data-path"
@@ -708,6 +709,12 @@ const main = Effect.gen(function* () {
     return
   }
   cleanupLegacyLayout({ userDataPath: app.getPath("userData"), appDataPath: onboardingTestRoot || app.getPath("appData"), environment: codepuppyEnv.environment, log: line => logger.warn(line) })
+  try { initializePackagesStore(app.getPath("userData"), engineStorage.dataHome, line => logger.warn(line)) }
+  catch (cause) {
+    logger.error(`扩展记录无法读取: ${cause instanceof Error ? cause.message : String(cause)}`)
+    app.exit(1)
+    return
+  }
   logger.log("alpha environment resolved", {
     environment: codepuppyEnv.environment,
     registryChannel: codepuppyEnv.registryChannel,
@@ -1796,7 +1803,7 @@ const main = Effect.gen(function* () {
       // S17 T3(B14①②):「数据」菜单 —— DB 手动备份/导出/打开备份文件夹
       data: createDbMenuActions({ userDataPath: app.getPath("userData"), databasePath: engineStorage.database, getWindow: () => mainWindow }),
       // S23(C16):清除数据(分级:仅凭证 / 全部数据)—— B14 同屏(验收④)
-      dataClear: createDataClearAction({ userDataPath: app.getPath("userData"), stopSidecars }),
+      dataClear: createDataClearAction({ userDataPath: app.getPath("userData"), stopSidecars, closePackagesStore }),
     })
   }
 })

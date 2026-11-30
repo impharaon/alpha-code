@@ -335,11 +335,11 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
 
   test("user and factory stay separate; invalid edits retain last-good and the user command keeps its own layer", () => {
     const truth = path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc")
-    fs.writeFileSync(truth, `{ "command": { "init": { "template": "my own init" } }, "mcp": { "tool": { "type": "local", "command": ["t"] } } }`)
+    fs.writeFileSync(truth, `{ "commands": { "init": { "template": "my own init" } }, "mcp": { "servers": { "tool": { "transport": "stdio", "command": "t" } } } }`)
     const { user, explicit } = inject(EXT_DIR)
-    expect(user?.command).toEqual({ init: { template: "my own init" } })
+    expect(user?.commands).toEqual({ init: { template: "my own init" } })
     expect(Object.keys(explicit?.commands ?? {})).toEqual(["init", "review"])
-    expect(user?.mcp).toEqual({ tool: { type: "local", command: ["t"] } } as never)
+    expect(user?.mcp).toEqual({ servers: { tool: { transport: "stdio", command: "t" } } } as never)
     fs.writeFileSync(truth, "{ broken")
     const next = inject(EXT_DIR)
     expect(next.user).toEqual(user)
@@ -383,13 +383,15 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     expect(ENGINE_EXPERIMENTAL_FLAGS.todo).toBe(true)
   })
 
-  /** 按 main 的 ext-transaction 姿势种一个已启用的技能生成目录(current.json 指向这一代,skills-enabled.json 里有这个键)。 */
-  const plantGeneration = (key: string, generation: string, enabled: string[]) => {
+  /** Main's snapshot publishes enabled skill discovery directories, with no legacy pointers. */
+  const plantGeneration = (key: string, enabled: string[]) => {
     const root = process.env.CODEPUPPY_GLOBAL_DIR!
-    const dir = path.join(root, "ext-store", key, "generations", generation)
+    const dir = path.join(root, "snapshot-skills", key)
     fs.mkdirSync(dir, { recursive: true })
-    fs.writeFileSync(path.join(root, "ext-store", key, "current.json"), JSON.stringify({ generation }))
-    fs.writeFileSync(path.join(root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: enabled, scoped: [], mcp: [] }))
+    const file = layoutPaths(userData).runtimeSnapshot
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const revision = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")).revision + 1 : 1
+    fs.writeFileSync(file, JSON.stringify({ v: 1, revision, packages: [], projectTrust: [], enabledSkillDirs: enabled.map(name => ({ scope: "global", dir: path.join(root, "snapshot-skills", name) })) }))
     return dir
   }
 
@@ -398,13 +400,13 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     expect(inject(EXT_DIR).explicit?.skills).toEqual(["./.codepuppy/skills"])
     const factory = [path.join(tmp, "factory", "a"), path.join(tmp, "factory", "b")]
     doc.factoryDirs = factory
-    const live = plantGeneration("skill--enabled-one", "gen-000001-abcdef", ["skill--enabled-one"])
-    plantGeneration("skill--not-enabled", "gen-000002-abcdef", ["skill--enabled-one"])
+    const live = plantGeneration("skill--enabled-one", ["skill--enabled-one"])
+    plantGeneration("skill--not-enabled", ["skill--enabled-one"])
     expect(inject(EXT_DIR).explicit?.skills).toEqual([...factory, live, "./.codepuppy/skills"])
     // 不再有任何软链(owner 2026-07-07「不用 symlink」)
     expect(fs.existsSync(path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "skills-live"))).toBe(false)
     // 账本缺失 ⇒ 生成目录一个都不写(ext 的 fail-closed 门原样生效),出厂目录照旧
-    fs.rmSync(path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "skills-enabled.json"))
+    fs.rmSync(layoutPaths(userData).runtimeSnapshot)
     expect(inject(EXT_DIR).explicit?.skills).toEqual([...factory, "./.codepuppy/skills"])
   })
 

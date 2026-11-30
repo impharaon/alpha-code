@@ -1,14 +1,15 @@
 import { canonicalJson, decodePluginPackageV2, sha256Hex, type Sha256 } from "@codepuppy/kernel"
 import { join } from "node:path"
+import { readFileSync, readdirSync, existsSync, rmSync, chmodSync } from "node:fs"
 import type { ExtensionRuntimeSnapshotV1, OpenCodePluginBinding } from "../../shared/extension-runtime-snapshot"
 import { layoutPaths } from "../user-data-layout"
 import { writeLayerFile } from "../layer-file"
 import { PackagesStoreError, type Reader } from "./index"
-import { pluginHostName } from "./names"
+import { packageKey, pluginHostName } from "./names"
 
 export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, pluginData: string): ExtensionRuntimeSnapshotV1 {
   const paths = layoutPaths(userDataPath)
-  const packages: ExtensionRuntimeSnapshotV1["packages"] = db.prepare("SELECT * FROM packages WHERE desired_state = 'enabled' ORDER BY pkg").all().flatMap((row) => {
+  const packages: ExtensionRuntimeSnapshotV1["packages"] = db.prepare("SELECT * FROM packages ORDER BY pkg").all().flatMap((row) => {
     const decoded = decodePluginPackageV2(JSON.parse(String(row.manifest_json)))
     if (!decoded.ok) throw new PackagesStoreError("integrity", `Invalid installed manifest for ${row.package_id}`)
     const manifest = decoded.value
@@ -27,7 +28,7 @@ export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, plugi
           runtimeRoot: join(paths.runtime, String(component.runtime_digest).replace(/^sha256:/, "")),
           loadTarget: join(paths.runtime, String(component.runtime_digest).replace(/^sha256:/, ""), ".entries", sha256Hex(new TextEncoder().encode(entry.id)).slice(0, 32)),
         }
-      return { entry, ...( ["skill", "agent", "command", "mcp"].includes(entry.kind) ? { hostName: pluginHostName(entry, manifest.id, occupied, () => true) } : {}), enabled: component.enabled === 1, tripped: component.tripped_at !== null, ...(hostCode ? { hostCode } : {}) }
+      return { entry, ...( ["skill", "agent", "command", "mcp"].includes(entry.kind) ? { hostName: pluginHostName(entry, manifest.id, occupied, () => true) } : {}), enabled: row.desired_state === "enabled" && component.enabled === 1, tripped: component.tripped_at !== null, ...(hostCode ? { hostCode } : {}) }
     })
     const options = Object.fromEntries(db.prepare("SELECT key, value_json FROM package_options WHERE pkg = ?").all(row.pkg!).map((option) => [String(option.key), JSON.parse(String(option.value_json))]))
     const secrets = db.prepare("SELECT secret_id, credential_path FROM package_secrets WHERE pkg = ? ORDER BY rowid").all(row.pkg!)
@@ -39,16 +40,30 @@ export function extensionRuntimeSnapshot(db: Reader, userDataPath: string, plugi
     return [{ packageId: manifest.id, provider: manifest.provider, name: manifest.name,
       scope: row.scope === "global" ? "global" as const : { scopeKey: String(row.scope_key), projectPath: String(row.project_path) },
       manifestDigest: String(row.manifest_digest) as Sha256, packageRoot, pluginData, hostCode: manifest.risk.hostCode,
-      entries, secrets: manifest.secrets, ...(manifest.options ? { optionDefs: manifest.options } : {}), options, secretRefs, grants,
+      entries, secrets: manifest.secrets, ...(manifest.options ? { optionDefs: manifest.options } : {}), ...(manifest.defaults ? { defaults: manifest.defaults } : {}), options, secretRefs, grants,
     }]
   })
   return {
     v: 1, revision: Number(db.prepare("SELECT count(*) AS revision FROM tx_log WHERE state IN ('committed','done')").get()?.revision ?? 0),
     projectTrust: db.prepare("SELECT scope_key, project_path, decision FROM project_trust ORDER BY scope_key").all().map((row) => ({ scopeKey: String(row.scope_key), projectPath: String(row.project_path), decision: row.decision === "trusted" ? "trusted" : "denied" })),
-    enabledSkillDirs: packages.flatMap((pkg) => pkg.entries.flatMap(({ entry, enabled, tripped }) => entry.kind === "skill" && enabled && !tripped ? [{ scope: pkg.scope === "global" ? "global" as const : { scopeKey: pkg.scope.scopeKey }, dir: join(pkg.packageRoot, entry.directory) }] : [])), packages,
+    enabledSkillDirs: packages.flatMap((pkg) => pkg.entries.flatMap(({ entry, enabled, tripped }) => entry.kind === "skill" && enabled && !tripped ? [{ scope: pkg.scope === "global" ? "global" as const : { scopeKey: pkg.scope.scopeKey }, dir: skillProjectionDirectory(userDataPath, pkg, entry.id) }] : [])), packages,
   }
 }
 
 export function writeRuntimeSnapshot(db: Reader, userDataPath: string, pluginData: string) {
-  writeLayerFile(layoutPaths(userDataPath).runtimeSnapshot, canonicalJson(extensionRuntimeSnapshot(db, userDataPath, pluginData)) + "\n")
+  const snapshot = extensionRuntimeSnapshot(db, userDataPath, pluginData)
+  const live = new Set<string>()
+  for (const pkg of snapshot.packages) for (const item of pkg.entries) if (item.entry.kind === "skill" && item.enabled && !item.tripped) {
+    const dir = skillProjectionDirectory(userDataPath, pkg, item.entry.id)
+    live.add(packageKey(pkg.scope === "global" ? "global" : "project", pkg.scope === "global" ? "" : pkg.scope.scopeKey, pkg.packageId))
+    writeLayerFile(join(dir, "SKILL.md"), readFileSync(join(pkg.packageRoot, item.entry.sourcePath)))
+  }
+  const paths = layoutPaths(userDataPath)
+  if (existsSync(paths.engineSkills)) for (const key of readdirSync(paths.engineSkills)) if (!live.has(key)) rmSync(join(paths.engineSkills, key), { recursive: true, force: true })
+  writeLayerFile(paths.runtimeSnapshot, canonicalJson(snapshot) + "\n")
+  chmodSync(paths.runtimeSnapshot, 0o400)
+}
+
+function skillProjectionDirectory(userDataPath: string, pkg: ExtensionRuntimeSnapshotV1["packages"][number], entryId: string) {
+  return join(layoutPaths(userDataPath).engineSkills, packageKey(pkg.scope === "global" ? "global" : "project", pkg.scope === "global" ? "" : pkg.scope.scopeKey, pkg.packageId), sha256Hex(new TextEncoder().encode(entryId)).slice(0, 32))
 }

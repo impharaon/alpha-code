@@ -53,6 +53,7 @@ describe("buildCodePuppyBootstrap(G1:路径与通道)", () => {
       paths: {
         userData: "/u/data",
         globalRoot: "/u/state/env/prod",
+        runtimeSnapshot: layoutPaths("/u/data").runtimeSnapshot,
         userConfig: "/u/state/env/prod/codepuppy.jsonc",
         initialDirectory: "/u/code-dir",
         database: "/u/share/opencode/opencode.db",

@@ -17,12 +17,13 @@ test("engine filesystem inventory rejects an unregistered primitive, including c
 })
 
 test("every direct engine filesystem site has one owner and a reason", () => {
-  const sites = roots.flatMap((root) =>
+  const files = roots.flatMap((root) =>
     readdirSync(join(repo, root), { recursive: true })
       .map((entry) => join(root, String(entry)))
       .filter((file) => file.endsWith(".ts") && !/\.(?:test|cases|harness|d)\.ts$/.test(file))
-      .flatMap((file) => scanFileSites(file, readFileSync(join(repo, file), "utf8"))),
   )
+  files.push("packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts")
+  const sites = files.flatMap(file => scanFileSites(file, readFileSync(join(repo, file), "utf8")))
   const actual = new Set(sites.map(signatureOf))
   const rows = readFileSync(join(repo, ledger), "utf8")
     .split("\n")

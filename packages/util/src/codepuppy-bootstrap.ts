@@ -33,6 +33,8 @@ export type CodePuppyBootstrap = {
     userData: string
     /** 当前环境 mutable root 的 canonical 绝对路径(原 CODEPUPPY_GLOBAL_DIR) */
     globalRoot: string
+    /** Main-owned extension projection; sidecar never opens the package database. */
+    runtimeSnapshot?: string
     /** 当前环境 codepuppy.jsonc;缺席 = 逃生阀 CODEPUPPY_JSONC_TRUTH_DISABLE / CODEPUPPY_LEGACY_INSTALL_ROOT 置位 */
     userConfig?: string
     initialDirectory: string
@@ -204,7 +206,7 @@ export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
   if (root.v !== CODEPUPPY_BOOTSTRAP_VERSION) throw new CodePuppyBootstrapError("version", "v")
   only(root, ["v", "paths", "registryChannel", "engine", "platform", "cloudMcp", "webSearch", "skills", "policy", "permission", "network", "switches", "sidecarGeneration", "documents", "launchers"], "")
   const paths = record(root.paths, "paths")
-  only(paths, ["userData", "globalRoot", "userConfig", "initialDirectory", "database", "engineConfigDirectory", "engineStorage", "standaloneConfigDirectory", "extPlugin", "extBundledManifest", "officeMcpManifest"], "paths")
+  only(paths, ["userData", "globalRoot", "runtimeSnapshot", "userConfig", "initialDirectory", "database", "engineConfigDirectory", "engineStorage", "standaloneConfigDirectory", "extPlugin", "extBundledManifest", "officeMcpManifest"], "paths")
   const storage = record(paths.engineStorage, "paths.engineStorage")
   const storageKeys = ["dataHome", "cacheHome", "stateHome", "data", "cache", "state", "database", "config"] as const
   only(storage, storageKeys, "paths.engineStorage")
@@ -251,6 +253,7 @@ export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
     paths: {
       userData: absolute(paths.userData, "paths.userData"),
       globalRoot: absolute(paths.globalRoot, "paths.globalRoot"),
+      ...(paths.runtimeSnapshot === undefined ? {} : { runtimeSnapshot: absolute(paths.runtimeSnapshot, "paths.runtimeSnapshot") }),
       ...(userConfig === undefined ? {} : { userConfig }),
       initialDirectory: absolute(paths.initialDirectory, "paths.initialDirectory"),
       database: paths.database === ":memory:" ? ":memory:" : absolute(paths.database, "paths.database"),

@@ -14,6 +14,7 @@ import { secretFileRef } from "./codepuppy-secret-files"
 import { engineDesktopToggles } from "./engine-server-options"
 import { CODEPUPPY_ENDPOINTS, CODEPUPPY_PATHS } from "../shared/codepuppy-config"
 import { endpointRouteRef } from "./codepuppy-endpoints"
+import { layoutPaths } from "./user-data-layout"
 
 export type CodePuppyBootstrapInput = {
   userDataPath: string
@@ -85,6 +86,7 @@ export function buildCodePuppyBootstrap(input: CodePuppyBootstrapInput): CodePup
     paths: {
       userData: input.userDataPath,
       globalRoot: input.globalRoot,
+      runtimeSnapshot: layoutPaths(input.userDataPath).runtimeSnapshot,
       ...(escapeHatch ? {} : { userConfig: input.userConfig }),
       initialDirectory: input.initialDirectory,
       database: input.databasePath,

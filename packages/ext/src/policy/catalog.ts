@@ -22,7 +22,7 @@ import { CODE_MODE_TOOL, type ToolFacts } from "./identity"
 import type { ToolPolicySnapshot } from "./resolver"
 import { HUB_READ_ACTIONS } from "../hub-tools"
 import { packageToolRule } from "./identity"
-import type { Invocation } from "../../../ui-mac/src/shared/host-extension-package-contract/plugin-package"
+import type { Invocation } from "@codepuppy/kernel"
 
 export type PackageAgentPolicy = { invocation: Pick<Invocation, "availableTools" | "deniedTools">; bindings: Readonly<Record<string, string>> }
 

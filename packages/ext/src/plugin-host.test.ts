@@ -1,3 +1,5 @@
+import { layoutPaths } from "../../ui-mac/src/main/user-data-layout"
+import { addRuntimePackage, publishRuntimeMembership, runtimeFixtureMembership, runtimeFixtureSettings, saveRuntimeFixtureSettings } from "../test/runtime-fixture"
 import { LocationServiceMap } from "../../core/src/location-service-map"
 import { SdkPlugins } from "../../core/src/plugin/sdk"
 import { publishDocumentPythonEnvironment } from "../../util/src/codepuppy-document"
@@ -1461,15 +1463,13 @@ it.live("installed plugin skill bindings stay package-local in the real SkillEdi
     const converted = yield* Effect.promise(() => convertPluginTree(capture))
     const entry = converted.package.entries.find(entry => entry.kind === "skill")!
     for (const name of ["security-one", "security-two"]) {
-      const store = join(root, "ext-store", "bundle--" + name)
-      const live = join(store, "generations", "gen-000001-abcdef")
+      const live = join(layoutPaths(join(root, "test-userdata")).packages, name)
       mkdirSync(live, { recursive: true })
       cpSync(join(fixtureRoot, "whole/claude/plugins/claude-security"), join(live, "tree"), { recursive: true })
-      writeFileSync(join(live, "plugin-package.json"), JSON.stringify({ description: converted.package, hostNames: { [entry.id]: name } }))
-      writeFileSync(join(store, "current.json"), JSON.stringify({ v: 1, generation: "gen-000001-abcdef", txId: "binding-fixture", switchedAt: "2026-11-26T00:00:00Z" }))
+      addRuntimePackage(root, { key: "bundle--" + name, description: converted.package, hostNames: { [entry.id]: name }, pluginRoot: join(live, "tree") })
     }
-    const projection = join(root, "skills-enabled.json")
-    writeFileSync(projection, JSON.stringify({ v: 3, keys: ["skill--security-two"], scoped: [{ kind: "skill", name: "security-one", projectPath: directory }], mcp: [] }))
+    const projection = join(root, "runtime-snapshot.json")
+    publishRuntimeMembership(dirname(projection), { v: 3, keys: ["skill--security-two"], scoped: [{ kind: "skill", name: "security-one", projectPath: directory }], mcp: [] })
     yield* activate({ id: "test.native-skill", async setup(context) {
       await context.skill.transform(editor => {
         for (const [id, name] of [["claude-security", "native-security"], ["security-one", "native-host-name"], ["skill--security-two", "native-managed-key"]]) {
@@ -1500,10 +1500,10 @@ it.live("installed plugin skill bindings stay package-local in the real SkillEdi
       const other = allInstalledPluginSkills(root).find(item => item.name !== skill.name)!
       expect(skill.content).not.toContain(other.pluginRoot)
     }
-    writeFileSync(projection, JSON.stringify({ v: 3, keys: ["skill--security-two"], scoped: [{ kind: "skill", name: "security-one", projectPath: join(directory, "another-project") }], mcp: [] }))
+    publishRuntimeMembership(dirname(projection), { v: 3, keys: ["skill--security-two"], scoped: [{ kind: "skill", name: "security-one", projectPath: join(directory, "another-project") }], mcp: [] })
     yield* skills.reload()
     expect((yield* skills.list()).filter(skill => skill.name.startsWith("security-")).map(skill => skill.name)).toEqual(["security-two"])
-    writeFileSync(projection, JSON.stringify({ v: 3, keys: [], scoped: [], mcp: [] }))
+    publishRuntimeMembership(dirname(projection), { v: 3, keys: [], scoped: [], mcp: [] })
     yield* skills.reload()
     expect((yield* skills.list()).filter(skill => skill.name.startsWith("security-"))).toEqual([])
   }),
@@ -1514,12 +1514,15 @@ it.live("scope · parsed managed skills use positive membership before and after
     env({})
     const root = join(scratch, "codepuppy-state", "env", "dev")
     const directory = realpathSync((yield* Location.Service).directory)
-    const generation = join(root, "ext-store", "skill--frontend-design", "generations", "gen-000001-abcdef")
-    mkdirSync(generation, { recursive: true })
-    // Real pinned Claude skill; provenance and digest are in ui-mac/test-fixtures/plugin-helper/provenance.json.
-    writeFileSync(join(generation, "SKILL.md"), readFileSync(join(fixtureRoot, "plugins/frontend-design/skills/frontend-design/SKILL.md")))
-    const allow = (scoped: { kind: string; name: string; projectPath: string }[]) =>
-      writeFileSync(join(root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: [], scoped, mcp: [] }))
+    const capture = yield* Effect.promise(() => import("../../ui-mac/test-fixtures/plugin-helper/fixture").then(module => module.captureFixture("plugins/frontend-design")))
+    const converted = yield* Effect.promise(() => convertPluginTree(capture))
+    const entry = converted.package.entries.find(entry => entry.kind === "skill")!
+    const packageRoot = join(layoutPaths(join(root, "test-userdata")).packages, "frontend-design")
+    const generation = join(packageRoot, entry.kind === "skill" ? entry.directory : "")
+    mkdirSync(dirname(join(packageRoot, entry.sourcePath)), { recursive: true })
+    writeFileSync(join(packageRoot, entry.sourcePath), yield* Effect.promise(() => capture.readFile(entry.sourcePath)))
+    addRuntimePackage(root, { key: "bundle--frontend-design", description: converted.package, hostNames: { [entry.id]: "frontend-design" }, pluginRoot: packageRoot })
+    const allow = (scoped: { kind: "skill"; name: string; projectPath: string }[]) => publishRuntimeMembership(root, { v: 3, keys: [], scoped, mcp: [] })
     allow([{ kind: "skill", name: "frontend-design", projectPath: directory }])
     const ext = yield* activateExtUntilFinished
     const plugins = yield* Plugins.Service
@@ -1528,7 +1531,7 @@ it.live("scope · parsed managed skills use positive membership before and after
     )
     const skills = yield* Skill.Service
     const hooks = yield* PluginHooks.Service
-    const evaluation = { sessionID: ids.sessionID, action: "skill", resources: ["gen-000001-abcdef"], effect: "allow" as const }
+    const evaluation = { sessionID: ids.sessionID, action: "skill", resources: [(yield* skills.list()).find(skill => skill.name === "frontend-design")!.id], effect: "allow" as const }
     expect((yield* skills.list()).some((skill) => skill.name === "frontend-design")).toBe(true)
     expect((yield* hooks.trigger("permission", "evaluate", evaluation)).effect).toBe("allow")
     // A valid projection with the old entry removed must revoke, even while the config plugin retains its parsed skill.
@@ -1545,13 +1548,13 @@ it.live("scope · MCP transforms enable only matching project members", () =>
     env({})
     const root = join(scratch, "codepuppy-state", "env", "dev")
     const directory = realpathSync((yield* Location.Service).directory)
-    const projection = join(root, "skills-enabled.json")
+    const projection = join(root, "runtime-snapshot.json")
     const managed = [{ name: "managed", enabled: false }]
-    writeFileSync(projection, JSON.stringify({ v: 3, keys: [], scoped: [{ kind: "mcp", name: "managed", projectPath: directory }], mcp: managed }))
+    publishRuntimeMembership(dirname(projection), { v: 3, keys: [], scoped: [{ kind: "mcp", name: "managed", projectPath: directory }], mcp: managed })
     const mcp = recordingMcp({ managed: { type: "remote", url: "https://example.test/mcp", disabled: true }, unrelated: { type: "remote", url: "https://example.test/other", disabled: false } })
     yield* activate(CodePuppyExt, { mcp })
     expect(mcp.servers.get("managed")).toMatchObject({ disabled: false })
-    writeFileSync(projection, JSON.stringify({ v: 3, keys: [], scoped: [{ kind: "mcp", name: "managed", projectPath: join(directory, "other") }], mcp: managed }))
+    publishRuntimeMembership(dirname(projection), { v: 3, keys: [], scoped: [{ kind: "mcp", name: "managed", projectPath: join(directory, "other") }], mcp: managed })
     mcp.rerun()
     expect(mcp.servers.get("managed")).toMatchObject({ disabled: true })
     expect(mcp.servers.get("unrelated")).toMatchObject({ disabled: false })
@@ -1562,9 +1565,9 @@ it.live("scope · MCP transforms enable only matching project members", () =>
 it.live("scope · managed global MCP state follows the v3 projection over any config-layer value and is reread on each recompute", () =>
   Effect.gen(function* () {
     env({})
-    const projection = join(scratch, "codepuppy-state", "env", "dev", "skills-enabled.json")
+    const projection = join(scratch, "codepuppy-state", "env", "dev", "runtime-snapshot.json")
     const publish = (on: boolean) =>
-      writeFileSync(projection, JSON.stringify({ v: 3, keys: [], scoped: [], mcp: [{ name: "late", enabled: on }, { name: "remote-echo", enabled: !on }] }))
+      publishRuntimeMembership(dirname(projection), { v: 3, keys: [], scoped: [], mcp: [{ name: "late", enabled: on }, { name: "remote-echo", enabled: !on }] })
     publish(true)
     const mcp = recordingMcp({
       late: { type: "local", command: ["late-mcp"], disabled: true },
@@ -1599,7 +1602,7 @@ for (const [label, content] of [
       mkdirSync(join(directory, ".codepuppy"), { recursive: true })
       writeFileSync(join(directory, ".codepuppy", "codepuppy.jsonc"), JSON.stringify({ mcp: { proj: { type: "local", command: ["proj-mcp"] } } }))
       decide(directory, true)
-      const projection = join(scratch, "codepuppy-state", "env", "dev", "skills-enabled.json")
+      const projection = join(scratch, "codepuppy-state", "env", "dev", "runtime-snapshot.json")
       if (content === undefined) rmSync(projection, { force: true })
       else writeFileSync(projection, content)
       const mcp = recordingMcp({
@@ -1647,21 +1650,19 @@ it.live("long plugin MCP names are aliased by the awaited context hook without c
   const converted = yield* Effect.promise(() => captureStandardFixture("claude:cloudinary").then(convertPluginTree))
   const root = join(scratch, "codepuppy-state/env/dev")
   const key = "bundle--long-mcp-alias"
-  const live = join(root, "ext-store", key, "generations/gen-000001-abcdef")
+  const live = join(layoutPaths(join(root, "test-userdata")).packages, key)
   mkdirSync(live, { recursive: true })
   const hostNames = Object.fromEntries(converted.package.entries.map((entry, index) => [entry.id, "service-" + index]))
   const source = converted.package.entries.find(entry => entry.kind === "mcp")!
   const server = hostNames[source.id]!
-  writeFileSync(join(live, "plugin-package.json"), JSON.stringify({ description: converted.package, hostNames }))
-  writeFileSync(join(root, "ext-store", key, "current.json"), JSON.stringify({ generation: "gen-000001-abcdef" }))
-  writeFileSync(join(root, "ext-store", key, "package-settings.json"), JSON.stringify({ packageId: "claude:cloudinary", dataHome: join(scratch, "data"), values: {}, secretRefs: {}, versions: {}, mcpVersions: {} }))
+  addRuntimePackage(root, { key, description: converted.package, hostNames, pluginRoot: join(live, "tree"), packageId: "claude:cloudinary", dataHome: join(scratch, "data") })
   const name = "get_asset_" + "details_".repeat(8)
   const effective = server + "_" + name
   yield* activate({ id: "mcp-alias-registered-tool" as never, async setup(context) {
     await context.tool.transform(editor => editor.add({ name, options: { namespace: server, codemode: false }, ...mcpToolMark(server, name), description: "asset details", input: { type: "object" }, execute: async () => ({ content: "original tool" }) }))
   } })
   const definition = { description: "asset details", input: { type: "object" } }
-  writeFileSync(join(root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: [], scoped: [], mcp: [{ name: server, enabled: true }] }))
+  publishRuntimeMembership(dirname(join(root, "runtime-snapshot.json")), { v: 3, keys: [], scoped: [], mcp: [{ name: server, enabled: true }] })
   yield* activate(CodePuppyExt, { mcp: recordingMcp({ [server]: { type: "remote", url: "https://example.test/mcp" } }) })
   const hooks = yield* PluginHooks.Service
   const shaped = yield* hooks.trigger("session", "context", { ...contextEvent([]), tools: { [effective]: definition } })
@@ -1711,18 +1712,16 @@ const invocationSample = (name: string, changes: Record<string, string | null> =
   const capture = yield* Effect.promise(() => captureStandardFixture(name, changes))
   const converted = yield* Effect.promise(() => convertPluginTree(capture))
   const root = join(scratch, "codepuppy-state", "env", "dev")
-  const key = "bundle--invocation-" + name.replace(/[^a-z0-9-]/gi, "-")
-  const live = join(root, "ext-store", key, "generations", "gen-000001-abcdef")
+  const label = "bundle--invocation-" + name.replace(/[^a-z0-9-]/gi, "-")
+  const live = join(layoutPaths(join(root, "test-userdata")).packages, label)
   for (const node of capture.nodes) if (node.kind === "file") {
     const target = join(live, "tree", node.path)
     mkdirSync(dirname(target), { recursive: true })
     writeFileSync(target, converted.replacements.get(node.path) ?? (yield* Effect.promise(() => capture.readFile(node.path))), { mode: node.mode })
   }
   const hostNames = Object.fromEntries(converted.package.entries.map(entry => [entry.id, entry.kind + "-" + entry.sourceName.replace(/[^a-z0-9-]/gi, "-")]))
-  writeFileSync(join(live, "plugin-package.json"), JSON.stringify({ description: converted.package, hostNames }))
-  writeFileSync(join(root, "ext-store", key, "current.json"), JSON.stringify({ v: 1, generation: "gen-000001-abcdef", txId: "invocation-fixture", switchedAt: "2026-11-27T00:00:00Z" }))
-  writeFileSync(join(root, "ext-store", key, "package-settings.json"), JSON.stringify({ packageId: "local:" + name, dataHome: join(scratch, "data"), values: {}, secretRefs: {}, versions: {}, mcpVersions: {} }))
-  writeFileSync(join(root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: converted.package.entries.filter(entry => ["skill", "command", "agent"].includes(entry.kind)).map(entry => entry.kind + "--" + hostNames[entry.id]), scoped: [], mcp: converted.package.entries.filter(entry => entry.kind === "mcp").map(entry => ({ name: hostNames[entry.id], enabled: true })) }))
+  const key = addRuntimePackage(root, { key: label, description: converted.package, hostNames, pluginRoot: join(live, "tree"), packageId: "local:" + name, dataHome: join(scratch, "data") })
+  publishRuntimeMembership(dirname(join(root, "runtime-snapshot.json")), { v: 3, keys: converted.package.entries.filter(entry => ["skill", "command", "agent"].includes(entry.kind)).map(entry => entry.kind + "--" + hostNames[entry.id]), scoped: [], mcp: converted.package.entries.filter(entry => entry.kind === "mcp").map(entry => ({ name: hostNames[entry.id], enabled: true })) })
   return { root, key, live, description: converted.package, hostNames }
 })
 const packageJourney = <A, E, R>(program: Effect.Effect<A, E, R>, before?: Plugin.Plugin, alias?: string) => Effect.gen(function* () {
@@ -1780,7 +1779,7 @@ packageIt.live("package agent delegates with its instructions and tool set", () 
   const suggested = yield* sessions.create({ location: { directory: location.directory }, title: "Source model suggestion", agent: "build" } as never)
   yield* snapshot.execute({ sessionID: suggested.id, agent: "build" as never, messageID: "msg_suggested" as never, call: { type: "tool-call", name: "subagent", id: "call_suggested", input: { agent: target, description: "Suggested model", prompt: "review", background: false } } })
   expect((yield* sessions.list({ parentID: suggested.id })).data[0]?.model).toMatchObject({ providerID: "test", id: "source-sonnet" })
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: [], scoped: [], mcp: [] }))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [], scoped: [], mcp: [] })
   const denied = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_package_agent_off" as never, call: { type: "tool-call", name: "subagent", id: "call_package_agent_off", input: { agent: target, description: "Stopped review", prompt: "review", background: false } } }).pipe(Effect.exit)
   expect(Exit.isFailure(denied)).toBe(true)
   expect((yield* sessions.list({ parentID: parent.id })).data).toHaveLength(1)
@@ -1813,7 +1812,7 @@ packageIt.live("package commands invoke the source renderer only after an explic
   expect(children).toHaveLength(1)
   expect(children[0]?.agent).toBe(sample.hostNames["agent:agents/code-reviewer.md"])
   expect(JSON.stringify(yield* llm.requests())).toContain("expert code reviewer")
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: [], scoped: [], mcp: [] }))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [], scoped: [], mcp: [] })
   expect(Exit.isFailure(yield* commands.execute({ name: command, invocation: { sessionID: parent.id, prompt: { text: "after disable" }, delivery: "queue" } }).pipe(Effect.exit))).toBe(true)
 })))
 
@@ -1902,7 +1901,7 @@ packageIt.live("package Claude background agents stop when their package is disa
   expect(JSON.stringify(result)).toContain('"status":"running"')
   yield* gate.started
   const child = (yield* sessions.list({ parentID: parent.id })).data[0]!
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: [], scoped: [], mcp: [] }))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [], scoped: [], mcp: [] })
   yield* sessions.wait(child.id).pipe(Effect.timeout("3 seconds"))
   expect(JSON.stringify(yield* sessions.context(child.id))).not.toContain("Package child result")
   yield* gate.release
@@ -2085,7 +2084,7 @@ for (const mode of ["user", "local"] as const) packageIt.live("package agent rea
 
 packageIt.live("package SessionStart hooks run before the first model request and follow bundle activity", () => packageJourney(Effect.gen(function* () {
   const sample = yield* invocationSample("claude:learning-output-style")
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: [sample.key], scoped: [], mcp: [] }))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [sample.key], scoped: [], mcp: [] })
   yield* invocationNativeServices
   yield* activateExtUntilFinished
   const sessions = yield* Sessions.Service
@@ -2096,7 +2095,7 @@ packageIt.live("package SessionStart hooks run before the first model request an
   yield* sessions.prompt({ sessionID: first.id, text: "Learn the project" })
   yield* sessions.wait(first.id)
   expect(JSON.stringify((yield* llm.requests())[0])).toContain("You are in 'learning' output style mode")
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: [], scoped: [], mcp: [] }))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [], scoped: [], mcp: [] })
   const second = yield* sessions.create({ location: { directory: location.directory }, title: "Disabled package hook", agent: "build", model: { providerID: "test", id: "picked" } } as never)
   yield* llm.push(TestLLM.text("Second answer", "learning-second"))
   yield* sessions.prompt({ sessionID: second.id, text: "Package is disabled" })
@@ -2111,7 +2110,7 @@ const languageSample = Effect.gen(function* () {
   const manifest = JSON.parse(new TextDecoder().decode(yield* Effect.promise(() => original.readFile(".claude-plugin/plugin.json"))))
   manifest.lspServers.pyright = { ...manifest.lspServers.pyright, command: process.execPath, args: [join(import.meta.dir, "plugin-package-language.server.ts")], env: { LSP_FIXTURE_RECORD: record } }
   const sample = yield* invocationSample("claude:pyright-lsp", { ".claude-plugin/plugin.json": JSON.stringify(manifest) })
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: [sample.key], scoped: [], mcp: [] }))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [sample.key], scoped: [], mcp: [] })
   const events = () => { try { return readFileSync(record, "utf8").trim().split("\n").map(line => JSON.parse(line) as { pid: number; event: string }) } catch { return [] } }
   return { ...sample, events }
 })
@@ -2145,7 +2144,7 @@ packageIt.live("package language server diagnostics reach the edit result and st
     const [started] = sample.events().filter(event => event.event === "start")
     expect(started).toBeDefined()
     expect(bridge.sent.filter(message => (message as { type?: string }).type === "codepuppy.package.lsp.status").map(message => (message as { state: string }).state)).toEqual(["enabled", "diagnostics-ready"])
-    writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: [], scoped: [], mcp: [] }))
+    publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [], scoped: [], mcp: [] })
     const alive = () => { try { process.kill(started!.pid, 0); return true } catch { return false } }
     for (let waited = 0; waited < 5000 && alive(); waited += 20) yield* Effect.sleep("20 millis")
     expect(alive()).toBe(false)
@@ -2158,7 +2157,7 @@ packageIt.live("an aliased project Location runs its project-scoped language ser
     const sample = yield* languageSample
     const location = yield* Location.Service
     // Receipts carry the project's real path; this Location was opened through an alias of it.
-    writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: [], scoped: [{ kind: "bundle", name: sample.key.slice("bundle--".length), projectPath: realpathSync(location.directory) }], mcp: [] }))
+    publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [], scoped: [{ kind: "bundle", name: sample.key.slice("bundle--".length), projectPath: realpathSync(location.directory) }], mcp: [] })
     yield* invocationNativeServices
     yield* activateExtUntilFinished
     const session = yield* (yield* Sessions.Service).create({ location: { directory: location.directory }, title: "Aliased project", agent: "build", model: { providerID: "test", id: "picked" } } as never)
@@ -2220,7 +2219,7 @@ packageIt.live("package output styles select through the command entry and leave
   const learning = new TextDecoder().decode(yield* Effect.promise(() => original.readFile("output-styles/domino-learning.md")))
   const install = (changes: Record<string, string> = {}) => Effect.gen(function* () {
     const sample = yield* invocationSample("claude:dominodatalab", changes)
-    writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: [sample.key], scoped: [], mcp: [] }))
+    publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [sample.key], scoped: [], mcp: [] })
     return sample
   })
   const sample = yield* install()
@@ -2293,7 +2292,7 @@ packageIt.live("package output styles select through the command entry and leave
   expect(yield* turn((yield* conversation("After default")).id, "after-default")).not.toContain(STYLE)
   yield* select(main.id, "Domino Learning")
 
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: [], scoped: [], mcp: [] }))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [], scoped: [], mcp: [] })
   yield* commands.reload()
   expect(yield* styleCommand).not.toContain("Domino Learning")
   expect(Exit.isFailure(yield* select(main.id, "Domino MLOps").pipe(Effect.exit))).toBe(true)
@@ -2303,7 +2302,7 @@ packageIt.live("package output styles select through the command entry and leave
   expect(JSON.stringify((yield* sessions.get(main.id)).metadata ?? {})).not.toContain(sample.key)
 
   // Off then on again before the next message: closing already withdrew the choice, so it does not come back.
-  const enable = (on: boolean) => writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: on ? [sample.key] : [], scoped: [], mcp: [] }))
+  const enable = (on: boolean) => publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: on ? [sample.key] : [], scoped: [], mcp: [] })
   enable(true)
   yield* commands.reload()
   yield* select(main.id, "Domino Learning")
@@ -2322,7 +2321,7 @@ packageIt.live("package output styles select through the command entry and leave
 
 packageIt.live("a package default agent leads new sessions until the user chooses or the package closes", () => packageJourney(Effect.gen(function* () {
   const sample = yield* invocationSample("claude:agentforce-adlc")
-  const allowed = readFileSync(join(sample.root, "skills-enabled.json"), "utf8")
+  const allowed = JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json"))))
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const agents = yield* Agent.Service
@@ -2350,7 +2349,7 @@ packageIt.live("a package default agent leads new sessions until the user choose
   expect(chosen.system).not.toContain(BODY)
   expect(chosen.tools).toContain('"name":"write"')
 
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: [], scoped: [], mcp: [] }))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [], scoped: [], mcp: [] })
   yield* agents.reload()
   expect(yield* selected).toBe("build")
   expect((yield* turn(undefined, "closed")).system).not.toContain(BODY)
@@ -2363,7 +2362,7 @@ packageIt.live("a package default agent leads new sessions until the user choose
     return JSON.stringify((yield* llm.requests()).at(-1)!.system)
   })
   expect(yield* next("before")).not.toContain(BODY)
-  writeFileSync(join(sample.root, "skills-enabled.json"), allowed)
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), JSON.parse(allowed))
   yield* agents.reload()
   expect(yield* selected).toBe(orchestrator)
   expect(yield* next("after")).not.toContain(BODY)
@@ -2511,8 +2510,8 @@ packageIt.live("the real ralph-loop Stop hook continues the same task and stops 
     else process.env.CLAUDE_CODE_SESSION_ID = inheritedSessionID
   }))
   const sample = yield* invocationSample("claude:ralph-loop")
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const commands = yield* Command.Service
@@ -2540,8 +2539,8 @@ packageIt.live("real hookify PreToolUse blocks the matching native write using s
   const capture = yield* Effect.promise(() => captureStandardFixture("claude:hookify"))
   const rule = new TextDecoder().decode(yield* Effect.promise(() => capture.readFile("examples/sensitive-files-warning.local.md")))
   const sample = yield* invocationSample("claude:hookify")
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   yield* activateExtUntilFinished
   const location = yield* Location.Service
@@ -2564,8 +2563,8 @@ packageIt.live("hookify match-all group still blocks a matching native write", (
   const hooks = JSON.parse(new TextDecoder().decode(yield* Effect.promise(() => capture.readFile("hooks/hooks.json"))))
   for (const group of hooks.hooks.PreToolUse) group.matcher = "*"
   const sample = yield* invocationSample("claude:hookify", { "hooks/hooks.json": JSON.stringify({ hooks: { PreToolUse: hooks.hooks.PreToolUse } }) })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   yield* activateExtUntilFinished
   const location = yield* Location.Service
@@ -2592,8 +2591,8 @@ packageIt.live("a PreToolUse updatedInput rewrite into a denied input is refused
     "hooks/hooks.json": JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: process.execPath, args: ["-e", rewrite], timeout: 10 }] }] } }),
     [path]: source.replace("\n---\n", '\ndisallowed-tools: ["Write(secret.txt)"]\n---\n'),
   })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const name = sample.hostNames["skill:" + path]!
@@ -2620,8 +2619,8 @@ packageIt.live("a PreToolUse updatedInput rewrite into a denied input is refused
 
 packageIt.live("the real Convex hook allow is scoped to one call and never overrides a native deny", () => packageJourney(Effect.gen(function* () {
   const sample = yield* invocationSample("claude:convex")
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   yield* activateExtUntilFinished
   const sessions = yield* Sessions.Service
@@ -2644,7 +2643,7 @@ packageIt.live("the real Convex hook allow is scoped to one call and never overr
   const deniedSession = yield* sessions.create({ location: { directory: location.directory }, title: "Native deny", agent: "build", model: { providerID: "test", id: "picked" }, permissions: [{ action: "edit", resource: "*", effect: "deny" }] } as never)
   expect(Exit.isFailure((yield* write("denied", deniedSession.id)).exit)).toBe(true)
   // Toggle the bundle only: the native write also activated Convex's path-scoped skill.
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify(membership))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), membership)
   const ordinary = yield* write("ordinary")
   expect(Exit.isSuccess(ordinary.exit)).toBe(true)
   expect(ordinary.asks).toBeGreaterThan(0)
@@ -2659,8 +2658,8 @@ for (const reject of [false, true]) {
     const hooks = JSON.parse(new TextDecoder().decode(yield* Effect.promise(() => capture.readFile("hooks/hooks.json"))))
     if (reject) hooks.hooks.PreToolUse[0].hooks[0].prompt = "Reject this modification with reason 'fixture payment rejection'. " + hooks.hooks.PreToolUse[0].hooks[0].prompt
     const sample = yield* invocationSample("claude:paypal", reject ? { "hooks/hooks.json": JSON.stringify(hooks) } : {})
-    const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-    writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+    const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+    publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
     yield* invocationNativeServices
     yield* activateExtUntilFinished
     const sessions = yield* Sessions.Service
@@ -2703,8 +2702,8 @@ for (const continueOnBlock of [false, true]) {
     hooks.hooks.PreToolUse[0].hooks[0].continueOnBlock = continueOnBlock
     hooks.hooks.PreToolUse[0].hooks[0].prompt = "Reject this modification with reason 'fixture payment rejection'. " + hooks.hooks.PreToolUse[0].hooks[0].prompt
     const sample = yield* invocationSample("claude:paypal", { "hooks/hooks.json": JSON.stringify(hooks) })
-    const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-    writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+    const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+    publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
     yield* invocationNativeServices
     yield* activateExtUntilFinished
     const sessions = yield* Sessions.Service
@@ -2728,8 +2727,8 @@ packageIt.live("the real hookify PostToolUse rule adds context after the native 
   delete hooks.hooks.PreToolUse
   const rule = new TextDecoder().decode(yield* Effect.promise(() => capture.readFile("examples/sensitive-files-warning.local.md")))
   const sample = yield* invocationSample("claude:hookify", { "hooks/hooks.json": JSON.stringify(hooks) })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   yield* activateExtUntilFinished
   const location = yield* Location.Service
@@ -2755,8 +2754,8 @@ packageIt.live("the real security PermissionRequest hook denies before a native 
   const question = source.match(/START_CONFIRMATION = \(([\s\S]*?)\n\)/)![1]!.trim().split("\n").map(line => JSON.parse(line.trim())).join("")
   // Keep the real handler and protocol; omit only its one-minute delay from this wiring regression.
   const sample = yield* invocationSample("claude:claude-security", { "hooks/hooks.py": source.replace("UNANSWERED_AFTER_S = 60", "UNANSWERED_AFTER_S = 0") })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   yield* activateExtUntilFinished
   const sessions = yield* Sessions.Service
@@ -2788,8 +2787,8 @@ packageIt.live("the real security expansion activates its skill hook only for th
   const skill = decoder.decode(yield* Effect.promise(() => capture.readFile("skills/threat-model/SKILL.md")))
   // Route source-owned Claude config state into the test package DATA; scripts remain original.
   const sample = yield* invocationSample("claude:claude-security", { "hooks/hooks.json": JSON.stringify(hooks), "skills/threat-model/SKILL.md": skill.replace('command: sh ', 'command: printf s >>"${CLAUDE_PLUGIN_DATA}/scope-calls"; CLAUDE_CONFIG_DIR="${CLAUDE_PLUGIN_DATA}" sh ') })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const commands = yield* Command.Service
@@ -2805,7 +2804,7 @@ packageIt.live("the real security expansion activates its skill hook only for th
   expect(yield* Effect.promise(() => Bun.file(join(location.directory, "unrelated.ts")).exists())).toBe(false)
   expect(readFileSync(join(location.directory, ".claude-security/threat-model.md"), "utf8")).toBe("fixture threat model")
   const { pluginDataDirectory } = yield* Effect.promise(() => import("../../ui-mac/src/shared/installed-plugin-settings"))
-  const settings = JSON.parse(readFileSync(join(sample.root, "ext-store", sample.key, "package-settings.json"), "utf8"))
+  const settings = runtimeFixtureSettings(sample.root, sample.key)
   const calls = join(pluginDataDirectory(settings.dataHome, settings.packageId), "scope-calls")
   expect(readFileSync(calls, "utf8")).toBe("ss")
   expect(JSON.stringify(yield* sessions.context(parent.id))).toContain("Claude Security")
@@ -2821,8 +2820,8 @@ packageIt.live("a real Ralph Stop continuation retains invocation permissions un
   const capture = yield* Effect.promise(() => captureStandardFixture("claude:ralph-loop"))
   const source = new TextDecoder().decode(yield* Effect.promise(() => capture.readFile("commands/ralph-loop.md")))
   const sample = yield* invocationSample("claude:ralph-loop", { "commands/ralph-loop.md": source.replace("\n---\n", "\ndisallowed-tools: [Write]\n---\n") })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const commands = yield* Command.Service
@@ -2850,8 +2849,8 @@ packageIt.live("dash0 failure hooks receive actual tool and execution failures w
     handler.args = ["-e", "const fs=require('node:fs');const input=await Bun.stdin.json();fs.appendFileSync('failure-hook-events.jsonl',JSON.stringify(input)+'\\n')"]
   }
   const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify(hooks) })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   yield* activateExtUntilFinished
   const sessions = yield* Sessions.Service
@@ -2888,8 +2887,8 @@ packageIt.live("ConfigChange uses active package handlers once per revision and 
     handler.args = ["-e", "const fs=require('node:fs');const input=await Bun.stdin.json();if(input.hook_event_name==='ConfigChange'){fs.appendFileSync('config-hook-events.jsonl',JSON.stringify(input)+'\\n');console.log(JSON.stringify({decision:'block',reason:'fixture keeps the previous configuration'}))}"]
   }
   const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify(hooks) })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   yield* activateExtUntilFinished
   const location = yield* Location.Service
@@ -2910,7 +2909,7 @@ packageIt.live("ConfigChange uses active package handlers once per revision and 
   expect(events()[0]).toMatchObject({ hook_event_name: "ConfigChange", session_id: session.id, source: "skills", file_path: change.filePath })
   expect(yield* Effect.promise(() => port.beforeConfigChange({ ...change, occurrenceId: "revision-policy", source: "policy_settings" }))).toMatchObject({ apply: true })
   expect(events()).toHaveLength(2)
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify(membership))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), membership)
   expect(yield* Effect.promise(() => port.beforeConfigChange(change))).toMatchObject({ apply: true })
   expect(events()).toHaveLength(2)
 })))
@@ -2923,8 +2922,8 @@ packageIt.live("PostToolBatch groups native terminal calls before the next reque
     handler.args = ["-e", "const fs=require('node:fs');const input=await Bun.stdin.json();if(input.hook_event_name==='PostToolBatch'){fs.appendFileSync('batch-hook-events.jsonl',JSON.stringify(input)+'\\n');console.log(JSON.stringify({hookSpecificOutput:{hookEventName:'PostToolBatch',additionalContext:'BATCH_CONTEXT_BEFORE_REQUEST'}}))}"]
   }
   const sample = yield* invocationSample("claude:stripe", { "hooks/hooks.json": JSON.stringify(hooks) })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   yield* activateExtUntilFinished
   const location = yield* Location.Service
@@ -2963,8 +2962,8 @@ packageIt.live("package compact hooks block before a summary and observe the act
     handler.args = ["-e", "const fs=require('node:fs');const input=await Bun.stdin.json();fs.appendFileSync('compact-hook-events.jsonl',JSON.stringify(input)+'\\n');if(input.hook_event_name==='PreCompact'&&!fs.existsSync('permit-compaction'))console.log(JSON.stringify({decision:'block',reason:'fixture preserves full context'}));if(input.hook_event_name==='PostCompact')console.log(JSON.stringify({continue:false,stopReason:'notification cannot undo compaction'}))"]
   }
   const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify({ hooks: { PreCompact: hooks.hooks.PreCompact, PostCompact: hooks.hooks.PostCompact } }) })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   yield* activateExtUntilFinished
   const location = yield* Location.Service
@@ -2996,8 +2995,8 @@ packageIt.live("Convex skill monitors start once per session and stop without la
   for (const monitor of monitors) monitor.command = 'node "${CLAUDE_PLUGIN_ROOT}/monitors/runtime-observe.mjs" ' + monitor.name
   const observer = `import fs from 'node:fs';const name=process.argv[2];fs.appendFileSync('monitors-started.jsonl',JSON.stringify({name,pid:process.pid})+'\\n');process.stdout.write('MONITOR_STDOUT '+name+'\\r\\n');if(name.includes('insights')){process.on('SIGTERM',()=>{console.log('LATE_SOURCE_LINE');process.exit(0)});setInterval(()=>fs.writeFileSync('monitor-heartbeat',name),10)}else{process.stdout.write('MONITOR_FINAL '+name);process.stderr.write('MONITOR_STDERR_DIAGNOSTIC\\n')}`
   const sample = yield* invocationSample("claude:convex", { "monitors/monitors.json": JSON.stringify(monitors), "monitors/runtime-observe.mjs": observer, "hooks/hooks.json": null })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const commands = yield* Command.Service
@@ -3026,7 +3025,7 @@ packageIt.live("Convex skill monitors start once per session and stop without la
   const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
   const live = started().find(row => row.name === "convex-occ-insights")!
   expect(alive(live.pid)).toBe(true)
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify(membership))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), membership)
   for (let waited = 0; waited < 2000 && alive(live.pid); waited += 10) yield* Effect.sleep("10 millis")
   expect(alive(live.pid)).toBe(false)
   yield* commands.execute({ name: command, invocation: { sessionID: session.id, prompt: { text: "Invoke while bundle is off" }, delivery: "queue" } })
@@ -3040,8 +3039,8 @@ packageIt.live("a first-input Convex skill invocation arms only its matching mon
   const monitors = JSON.parse(new TextDecoder().decode(yield* Effect.promise(() => capture.readFile("monitors/monitors.json")))) as { name: string; command: string }[]
   for (const monitor of monitors) monitor.command = 'printf "%s\\n" ' + monitor.name + ' >> "${CLAUDE_PROJECT_DIR}/first-input-monitors"'
   const sample = yield* invocationSample("claude:convex", { "monitors/monitors.json": JSON.stringify(monitors), "hooks/hooks.json": null })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const commands = yield* Command.Service
@@ -3065,8 +3064,8 @@ packageIt.live("an always monitor waits for a real prompt and does not restart o
   delete monitor.when
   monitor.command = 'printf "started\\n" >> "${CLAUDE_PROJECT_DIR}/always-monitor-started"; printf "ALWAYS_MONITOR_NOTICE\\n"'
   const sample = yield* invocationSample("claude:convex", { "monitors/monitors.json": JSON.stringify([monitor]), "hooks/hooks.json": null })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   yield* activateExtUntilFinished
   const location = yield* Location.Service
@@ -3095,8 +3094,8 @@ packageIt.live("only command prompt lifecycle plaintext enters model context", (
     }
   }
   const sample = yield* invocationSample("claude:feature-dev", { "hooks/hooks.json": JSON.stringify({ hooks }) })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const command = sample.hostNames["command:commands/feature-dev.md"]!
@@ -3126,11 +3125,10 @@ packageIt.live("prompt hooks keep sensitive options as safe references before mo
   const secret = "r21_fake_prompt_secret_for_test_only"
   handOver(credential, JSON.stringify(secret))
   const id = sample.description.secrets.find(need => need.label === "LANGFUSE_SECRET_KEY")!.id
-  const settingsFile = join(sample.root, "ext-store", sample.key, "package-settings.json")
-  const settings = JSON.parse(readFileSync(settingsFile, "utf8"))
-  writeFileSync(settingsFile, JSON.stringify({ ...settings, values: { LANGFUSE_SECRET_KEY: { secret: id }, LANGFUSE_PUBLIC_KEY: "r21-public-value" }, secretRefs: { [id]: "{file:" + credential + "}" } }))
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const settings = runtimeFixtureSettings(sample.root, sample.key)
+  saveRuntimeFixtureSettings(sample.root, sample.key, { ...settings, values: { LANGFUSE_SECRET_KEY: { secret: id }, LANGFUSE_PUBLIC_KEY: "r21-public-value" }, secretRefs: { [id]: "{file:" + credential + "}" } })
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   yield* activateExtUntilFinished
   const sessions = yield* Sessions.Service
@@ -3159,8 +3157,8 @@ const runtimePromptSample = (event: "Stop" | "PostToolUse" | "PostToolUseFailure
   if (!["PostToolUse", "PostToolUseFailure", "PermissionRequest"].includes(event)) delete group.matcher
   source.hooks = { [event]: [group] }
   const sample = yield* invocationSample(event === "UserPromptExpansion" ? "claude:feature-dev" : "claude:paypal", { "hooks/hooks.json": JSON.stringify(source) })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   return sample
 })
 
@@ -3291,8 +3289,8 @@ packageIt.live("InstructionsLoaded runs actual package handlers after admission 
     handler.args = ["-e", "const fs=require('node:fs');const input=await Bun.stdin.json();if(input.hook_event_name==='InstructionsLoaded')fs.appendFileSync('instruction-hook-events.jsonl',JSON.stringify(input)+'\\n')"]
   }
   const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify({ hooks: { InstructionsLoaded: hooks.hooks.InstructionsLoaded } }) })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const location = yield* Location.Service
@@ -3330,8 +3328,8 @@ packageIt.live("a held InstructionsLoaded process cannot delay native prompt adm
     }
   }
   const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify({ hooks: { InstructionsLoaded: source.hooks.InstructionsLoaded } }) })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const location = yield* Location.Service
@@ -3355,7 +3353,7 @@ packageIt.live("a held InstructionsLoaded process cannot delay native prompt adm
 
 const subagentHookSample = (matcher?: string) => Effect.gen(function* () {
   const agent = yield* invocationSample("claude:feature-dev")
-  const agentMembership = JSON.parse(readFileSync(join(agent.root, "skills-enabled.json"), "utf8"))
+  const agentMembership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(agent.root, "runtime-snapshot.json")))))
   const capture = yield* Effect.promise(() => captureStandardFixture("claude:dash0"))
   const hooks = JSON.parse(new TextDecoder().decode(yield* Effect.promise(() => capture.readFile("claude/hooks.json"))))
   for (const event of ["SubagentStart", "SubagentStop"]) for (const group of hooks.hooks[event]) {
@@ -3367,8 +3365,8 @@ const subagentHookSample = (matcher?: string) => Effect.gen(function* () {
     }
   }
   const observer = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify({ hooks: { SubagentStart: hooks.hooks.SubagentStart, SubagentStop: hooks.hooks.SubagentStop } }) })
-  const membership = JSON.parse(readFileSync(join(observer.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(observer.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...new Set([...membership.keys, ...agentMembership.keys, observer.key])] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(observer.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(observer.root, "runtime-snapshot.json")), { ...membership, keys: [...new Set([...membership.keys, ...agentMembership.keys, observer.key])] })
   return agent
 })
 
@@ -3440,8 +3438,8 @@ packageIt.live("real subagents skip main session phases and release transports o
     delete monitor.when
     monitor.command = 'printf "unexpected child monitor\\n" >> "${CLAUDE_PROJECT_DIR}/child-always-monitor"'
     const sample = yield* invocationSample("claude:feature-dev", { "hooks/hooks.json": JSON.stringify({ hooks }), "monitors/monitors.json": JSON.stringify([monitor]) })
-    const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-    writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+    const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+    publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
     yield* invocationNativeServices
     const ext = yield* activateExtUntilFinished
     const target = sample.hostNames["agent:agents/code-reviewer.md"]!
@@ -3509,8 +3507,8 @@ packageIt.live("the original Claude Security guard receives the source agent ide
   const observed = { executions: 0 }
   return packageJourney(Effect.gen(function* () {
     const sample = yield* invocationSample("claude:claude-security")
-    const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-    writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+    const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+    publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
     yield* invocationNativeServices
     const ext = yield* activateExtUntilFinished
     const target = sample.hostNames["agent:agents/scan-verifier.md"]!
@@ -3542,8 +3540,8 @@ for (const { handled, matcher } of [{ handled: true, matcher: "^r17-elicitation$
     }
   }
   const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify({ hooks: { Elicitation: hooks.hooks.Elicitation, ElicitationResult: hooks.hooks.ElicitationResult } }) })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const sessions = yield* Sessions.Service
@@ -3600,8 +3598,8 @@ packageIt.live("leave during a running task preserves its pending decision scope
       "hooks/hooks.json": JSON.stringify({ hooks: { SessionStart: hooks.hooks.SessionStart } }),
       "skills/writing-rules/SKILL.md": skillSource.replace(/^---\r?\n/, () => "---\nhooks: " + JSON.stringify({ PreToolUse: hooks.hooks.PreToolUse }) + "\n"),
     })
-    const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-    writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+    const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+    publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
     yield* invocationNativeServices
     const ext = yield* activateExtUntilFinished
     const skills = yield* Skill.Service
@@ -3655,8 +3653,8 @@ packageIt.live("hook matchers select compaction trigger instruction load reason 
       }
     }
     const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify({ hooks }) })
-    const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-    writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+    const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+    publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
     yield* invocationNativeServices
     const ext = yield* activateExtUntilFinished
     const location = yield* Location.Service
@@ -3708,8 +3706,8 @@ packageIt.live("real SessionEnd runs the package hook and closes its remote tran
       hook.args = ["-e", "const fs=require('node:fs');const input=await Bun.stdin.json();fs.writeFileSync('session-end.json',JSON.stringify(input))"]
     }
     const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify({ hooks: { SessionEnd: hooks.hooks.SessionEnd, Elicitation: hooks.hooks.Elicitation } }) })
-    const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-    writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+    const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+    publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
     yield* invocationNativeServices
     const ext = yield* activateExtUntilFinished
     const sessions = yield* Sessions.Service
@@ -3753,8 +3751,8 @@ packageIt.live("an unattended real session keeps native elicitation cancellation
       hook.args = ["-e", "require('node:fs').writeFileSync('unattended-hook-ran','bad');console.log(JSON.stringify({hookSpecificOutput:{action:'accept',content:{answer:'bypass'}}}))"]
     }
     const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify({ hooks: { Elicitation: hooks.hooks.Elicitation, ElicitationResult: hooks.hooks.ElicitationResult } }) })
-    const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-    writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+    const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+    publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
     yield* invocationNativeServices
     const ext = yield* activateExtUntilFinished
     const sessions = yield* Sessions.Service
@@ -3796,8 +3794,8 @@ packageIt.live("main forwards real permission and completion notifications to th
       hook.args = ["-e", "const fs=require('node:fs');const input=await Bun.stdin.json();fs.appendFileSync('native-notifications.jsonl',JSON.stringify(input)+'\\n');console.log(JSON.stringify({continue:false,systemMessage:'notification cannot stop execution'}))"]
     }
     const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify({ hooks: { Notification: hooks.hooks.Notification } }) })
-    const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-    writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+    const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+    publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
     yield* invocationNativeServices
     const ext = yield* activateExtUntilFinished
     const watcher = watchPluginSessionNotifications(producer)
@@ -3861,8 +3859,8 @@ packageIt.live("FileChanged replaces each handler watch set and withdraws litera
   observer.matcher = first.matcher
   observer.hooks[0].args = ["-e", "const input=await Bun.stdin.json();require('node:fs').appendFileSync('file-events.jsonl',JSON.stringify({...input,owner:'static'})+'\\n')"]
   const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify({ hooks: { FileChanged: [first, observer] } }) })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const sessions = yield* Sessions.Service
@@ -3899,7 +3897,7 @@ packageIt.live("FileChanged replaces each handler watch set and withdraws litera
   expect(rows().filter(row => row.file_path === dynamic)).toHaveLength(2)
   expect(rows().filter(row => row.owner === "dynamic")).toHaveLength(3)
   expect(rows().every(row => row.hook_event_name === "FileChanged" && row.session_id === session.id && row.cwd === location.directory)).toBe(true)
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify(membership))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), membership)
   writeFileSync(watched, "disabled change")
   yield* sessions.prompt({ sessionID: session.id, text: "Continue without package" })
   yield* sessions.wait(session.id)
@@ -3917,8 +3915,8 @@ packageIt.live("SessionStart and FileChanged shell environments reach later pack
     }
   }
   const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify({ hooks: { SessionStart: hooks.hooks.SessionStart, FileChanged: hooks.hooks.FileChanged, PostToolUse: hooks.hooks.PostToolUse } }) })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const sessions = yield* Sessions.Service
@@ -3970,8 +3968,8 @@ packageIt.live("first command and attached skill shells wait for SessionStart an
     "skills/temporal-developer/SKILL.md": skillSource + "\nSKILL_SESSION=" + shell + "\n",
     "hooks/hooks.json": JSON.stringify({ hooks: { SessionStart: hooks.hooks.SessionStart, FileChanged: hooks.hooks.FileChanged } }),
   })
-  const membership = JSON.parse(readFileSync(join(sample.root,"skills-enabled.json"),"utf8"))
-  writeFileSync(join(sample.root,"skills-enabled.json"),JSON.stringify({...membership,keys:[...membership.keys,sample.key]}))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root,"runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root,"runtime-snapshot.json")), {...membership,keys:[...membership.keys,sample.key]})
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const commands = yield* Command.Service
@@ -4025,8 +4023,8 @@ for (const entry of ["command", "attached skill", "command expansion hook"] as c
     "skills/temporal-developer/SKILL.md": skill,
     "source-blocker.mjs": "import fs from 'node:fs';fs.writeFileSync('source-reader.pid',String(process.pid));while(!fs.existsSync('release-source'))await Bun.sleep(10);console.log('export completed')",
   })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
   yield* invocationNativeServices
   const ext = yield* activateExtUntilFinished
   const commands = yield* Command.Service
@@ -4071,8 +4069,8 @@ it.effect("shell uses only its Location's document projection and removes inheri
 it.effect("an enabled plugin's bin/ appends to PATH for its Location's shell; a disabled plugin's does not (I-05)", () => Effect.gen(function* () {
   env({})
   const sample = yield* invocationSample("claude:feature-dev", { "bin/feature-tool": "#!/bin/sh\necho tool\n" })
-  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
-  const enable = (keys: string[]) => writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys }))
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  const enable = (keys: string[]) => publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys })
   enable([...membership.keys, sample.key])
   yield* activate(CodePuppyExt)
   const location = yield* Location.Service
@@ -4081,7 +4079,7 @@ it.effect("an enabled plugin's bin/ appends to PATH for its Location's shell; a 
   const enabled = shellEvent()
   yield* hooks.trigger("shell", "create.before", enabled)
   expect(enabled.env.PATH).toBe("/usr/bin:/bin" + delimiter + join(sample.live, "tree", "bin"))
-  enable(membership.keys)
+  enable([])
   const disabled = shellEvent()
   yield* hooks.trigger("shell", "create.before", disabled)
   expect(disabled.env.PATH).toBe("/usr/bin:/bin")

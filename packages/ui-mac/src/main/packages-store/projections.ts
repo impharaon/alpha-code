@@ -1,0 +1,95 @@
+import { pluginInstructionDefinition, renderPluginText } from "@codepuppy/kernel"
+import { basename, dirname, join } from "node:path"
+import { existsSync, readFileSync } from "node:fs"
+import { applyEdits, modify, parse, type ParseError } from "jsonc-parser"
+import { readRuntimeSnapshot } from "../../shared/extension-runtime-snapshot-read"
+import type { ExtensionRuntimeSnapshotV1 } from "../../shared/extension-runtime-snapshot"
+import { pluginDataDirectory } from "../../shared/installed-plugin-settings"
+import { pluginMcpConfig } from "../../shared/plugin-mcp-config"
+import { projectServerConfig } from "../../../../ext/src/engine-transforms"
+import { layoutPaths } from "../user-data-layout"
+import { writeLayerFile } from "../layer-file"
+import { PROJECT_HIDDEN_DIR } from "../../shared/project-hidden-dir"
+
+/** Definitions contain only private file references. Credential values never enter a projection. */
+export function packageEngineDocument(userDataPath: string, scope: "global" | { scopeKey: string; projectPath: string }): Record<string, unknown> {
+  const snapshot = readRuntimeSnapshot(layoutPaths(userDataPath).engine)
+  const agents: Record<string, unknown> = {}, commands: Record<string, unknown> = {}, servers: Record<string, unknown> = {}
+  for (const pkg of snapshot?.packages ?? []) {
+    if (scope === "global" ? pkg.scope !== "global" : pkg.scope === "global" || pkg.scope.scopeKey !== scope.scopeKey) continue
+    for (const item of pkg.entries) {
+      if (!item.enabled || item.tripped || !item.hostName) continue
+      const bindings = { pluginRoot: pkg.packageRoot, projectDir: scope === "global" ? userDataPath : scope.projectPath,
+        pluginData: pluginDataDirectory(pkg.pluginData, pkg.packageId), resolveEnvironment: (name: string) => process.env[name],
+        resolveSecret: (id: string) => item.entry.kind === "mcp" ? consumerSecretReference(userDataPath, pkg, item.hostName!, id) : undefined,
+        resolveOption: (key: string) => {
+          const value = pkg.options[key] ?? pkg.optionDefs?.[key]?.default
+          if (pkg.optionDefs?.[key]?.sensitive && item.entry.kind !== "mcp") return undefined
+          return typeof value === "object" ? consumerSecretReference(userDataPath, pkg, item.hostName!, value.secret) : value
+        },
+      }
+      if (item.entry.kind === "mcp") {
+        const server = projectServerConfig(pluginMcpConfig(item.entry, bindings))
+        if (server) servers[item.hostName] = server
+      }
+      if (item.entry.kind === "agent" || item.entry.kind === "command") {
+        const definition = pluginInstructionDefinition(item.entry.instruction)
+        const text = renderPluginText(definition.body, bindings)
+        if (item.entry.kind === "agent") agents[item.hostName] = { prompt: text, description: definition.description ?? item.entry.sourceName, mode: "subagent" }
+        if (item.entry.kind === "command") commands[item.hostName] = { template: text, description: definition.description ?? item.entry.sourceName }
+      }
+    }
+  }
+  const skills = snapshot?.enabledSkillDirs.filter(item => scope === "global" ? item.scope === "global" : item.scope !== "global" && item.scope.scopeKey === scope.scopeKey).map(item => item.dir) ?? []
+  return { ...(skills.length ? { skills } : {}), ...(Object.keys(agents).length ? { agents } : {}), ...(Object.keys(commands).length ? { commands } : {}), ...(Object.keys(servers).length ? { mcp: { servers } } : {}) }
+}
+
+function consumerSecretReference(userDataPath: string, pkg: ExtensionRuntimeSnapshotV1["packages"][number], server: string, id: string) {
+  const reference = pkg.secretRefs[id]
+  if (!reference) return undefined
+  const file = reference.slice(6, -1)
+  return `{file:${join(layoutPaths(userDataPath).mcpSecrets, server, basename(dirname(file)), basename(file))}}`
+}
+
+const OWNED = /^\/\/ codepuppy-packages:([^\r\n]*)\r?\n/m
+/** The comment records only the last projection's owned keys so removal can leave user entries intact. */
+export function writeProjectPackageProjection(userDataPath: string, scopeKey: string, projectPath: string) {
+  const file = join(projectPath, PROJECT_HIDDEN_DIR, "codepuppy.jsonc")
+  const original = existsSync(file) ? readFileSync(file, "utf8") : "{}\n"
+  const errors: ParseError[] = []
+  const user: unknown = parse(original, errors, { allowTrailingComma: true })
+  if (errors.length || !record(user)) throw Error(`Project extension configuration cannot be read: ${file}`)
+  const match = original.match(OWNED)
+  const previous: unknown = match ? JSON.parse(match[1]!) : []
+  const owned = Array.isArray(previous) ? previous.filter((key): key is string => typeof key === "string") : []
+  const projected = packageEngineDocument(userDataPath, { scopeKey, projectPath })
+  // ADR-030: managed project projections are MCP-only. User agents/commands remain user-owned.
+  const servers = record(projected.mcp) && record(projected.mcp.servers) ? projected.mcp.servers : {}
+  let text = original.replace(OWNED, "")
+  for (const name of owned) text = applyEdits(text, modify(text, ["mcp", "servers", name], undefined, { formattingOptions: { insertSpaces: true, tabSize: 2 } }))
+  const maintained: string[] = []
+  for (const [name, value] of Object.entries(servers)) {
+    const existing = record(user.mcp) && record(user.mcp.servers) ? user.mcp.servers[name] : undefined
+    if (existing !== undefined && !owned.includes(name)) continue
+    text = applyEdits(text, modify(text, ["mcp", "servers", name], value, { formattingOptions: { insertSpaces: true, tabSize: 2 } }))
+    maintained.push(name)
+  }
+  writeLayerFile(file, `// codepuppy-packages:${JSON.stringify(maintained)}\n` + text)
+}
+
+export function mergePackageEngineDocument(user: Record<string, unknown>, installed: Record<string, unknown>): Record<string, unknown> {
+  const userMcp = record(user.mcp) ? user.mcp : {}
+  const installedMcp = record(installed.mcp) ? installed.mcp : {}
+  return { ...installed, ...user,
+    ...(Array.isArray(installed.skills) ? { skills: [...new Set([...installed.skills, ...(Array.isArray(user.skills) ? user.skills : record(user.skills) && Array.isArray(user.skills.paths) ? user.skills.paths : [])])] } : {}),
+    ...(["agents", "commands", "providers"].reduce<Record<string, unknown>>((result, key) => {
+      const base = record(installed[key]) ? installed[key] : {}
+      const added = record(user[key]) ? user[key] : {}
+      if (record(installed[key]) || record(user[key])) result[key] = Object.fromEntries([...new Set([...Object.keys(base), ...Object.keys(added)])].map(name => [name, record(base[name]) && record(added[name]) ? { ...base[name], ...added[name] } : added[name] ?? base[name]]))
+      return result
+    }, {})),
+    ...(record(installedMcp.servers) || record(userMcp.servers) ? { mcp: { ...installedMcp, ...userMcp, servers: { ...(record(installedMcp.servers) ? installedMcp.servers : {}), ...(record(userMcp.servers) ? userMcp.servers : {}) } } } : {}),
+  }
+}
+
+function record(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value) }

@@ -1,3 +1,4 @@
+import { initializePackagesStore, closePackagesStore } from "../src/main/packages-store/service"
 import { layoutPaths } from "../src/main/user-data-layout"
 import { writeLayerFile } from "../src/main/layer-file"
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
@@ -442,14 +443,18 @@ test("full data clear removes owned configs and preserves standalone before app.
   writeLayerFile(layoutPaths(userDataPath).app, JSON.stringify({ v: 1, cloudPendingRuns: [] }))
   let closeStarted = false
   let releaseClose: () => void = () => {}
-  const closing = new Promise<void>(resolve => { releaseClose = resolve })
-  action(async () => { closeStarted = true; await closing }).clearData()
+  const preparing = new Promise<void>(resolve => { releaseClose = resolve })
+  const store = initializePackagesStore(userDataPath, engineStoragePaths().dataHome, line => logged.push({ level: "warn", line }))
+  const writing = store.mutate("save-config", async () => { await preparing }, () => ({ value: undefined, afterCommit: [{ kind: "runtime-snapshot" }] }))
+  action(async () => { closeStarted = true; await closePackagesStore() }).clearData()
   await waitFor("PackagesStore.close hook", () => closeStarted)
   expect(existsSync(layoutPaths(userDataPath).app)).toBe(true)
   expect(exitCalls).toEqual([])
   releaseClose()
+  await writing
   await waitFor("app.exit(0)", () => exitCalls.length > 0)
   expect(existsSync(layoutPaths(userDataPath).app)).toBe(false)
+  expect(() => store.read(db => db.prepare("SELECT 1").get())).toThrow("closed")
   const snapshot = exitSnapshot!
   console.log(
     `[req053-drill] at-exit still-present=${JSON.stringify(incidentRefsStillIn(snapshot.legacy))} exitCalls=${JSON.stringify(exitCalls)}`,

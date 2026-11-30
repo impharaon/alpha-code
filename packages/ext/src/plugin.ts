@@ -53,7 +53,7 @@ import { postActivationTail } from "./post-activation-tail"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
 import type { SkillEditor } from "@opencode/plugin/promise/skill"
 import { allInstalledPluginSkills, allInstalledPluginPackages, installedPluginSkill } from "./plugin-package-skills"
-import { renderPluginText } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-package"
+import { renderPluginText } from "@codepuppy/kernel"
 import { Skill } from "../../schema/src/skill"
 import { AbsolutePath } from "../../schema/src/schema"
 import { readPackageAllowSet } from "./gen-skill-paths"
@@ -484,16 +484,13 @@ export const CodePuppyExt: Plugin.Plugin = {
           const projectMcp = new Set(applyProjectMcp(editor, extConfig().mcp, error))
           // I-11(design v9 §4.4「收口」):受管全局 MCP 开不开只看允许集,排在所有配置文档之后。读不到 ⇒ 非云、非项目 MCP 全停。
           const allowSet = readPackageAllowSet(bootstrap.paths.globalRoot)
-          const managed = new Set(allowSet?.mcp.map((entry) => entry.name))
-          const pluginMcp = new Set(allInstalledPluginPackages(bootstrap.paths.globalRoot).flatMap(installed =>
-            installed.description.entries.flatMap(entry => entry.kind === "mcp" ? [installed.hostNames[entry.id]!] : []),
-          ))
+          const managed = new Set([...(allowSet?.mcp.map((entry) => entry.name) ?? []), ...(allowSet?.scoped.filter(entry => entry.kind === "mcp").map(entry => entry.name) ?? [])])
           for (const [name] of editor.list()) {
             if (name === bootstrap.cloudMcp?.name || projectMcp.has(name) || (allowSet && !managed.has(name))) continue
             const disabled = !managedMcpAllowedHere(name, allowSet, projectRootFor(directory)?.directory)
             editor.update(name, (config) => {
-              // Keep startup templates disabled; an enabled runtime override is already bound by main.
-              config.disabled = disabled || (pluginMcp.has(name) && config.disabled === true)
+              // Main publishes real definitions only after the credential acknowledgement.
+              config.disabled = disabled
             })
           }
           for (const [name, config] of editor.list()) {

@@ -152,10 +152,10 @@ describe("scopedPackageAllowedHere", () => {
 })
 
 
-test("managed skill identity uses the store path boundary, independent of the engine-generated skill ID", () => {
-  expect(managedSkillIdentity("/state/ext-store/skill--frontend-design/generations/gen-000001-abcdef/SKILL.md", "/state")).toEqual({ key: "skill--frontend-design", name: "frontend-design" })
-  for (const path of ["/state/factory-skills/plugin-helper/SKILL.md", "/project/.codepuppy/skills/native/SKILL.md", "/other/ext-store/skill--frontend-design/generations/gen-000001-abcdef/SKILL.md", "/state/ext-store-backup/skill--frontend-design/generations/gen-000001-abcdef/SKILL.md"])
-    expect(managedSkillIdentity(path, "/state")).toBeUndefined()
+test("unlisted content stays managed and native paths bypass the package boundary", () => {
+  expect(managedSkillIdentity("/desktop/state/packages/digest/SKILL.md", "/desktop/state/engine")).toEqual({ key: "", name: "" })
+  for (const path of ["/state/factory-skills/plugin-helper/SKILL.md", "/project/.codepuppy/skills/native/SKILL.md", "/other/state/packages/digest/SKILL.md", "/desktop/state/packages-backup/digest/SKILL.md"])
+    expect(managedSkillIdentity(path, "/desktop/state/engine")).toBeUndefined()
 })
 
 describe("managedMcpAllowedHere", () => {

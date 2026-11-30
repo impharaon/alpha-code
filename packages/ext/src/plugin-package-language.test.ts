@@ -1,3 +1,5 @@
+import { layoutPaths } from "../../ui-mac/src/main/user-data-layout"
+import { addRuntimePackage, publishRuntimeMembership } from "../test/runtime-fixture"
 import { afterEach, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -30,18 +32,15 @@ async function languagePackage(override: (pyright: Record<string, unknown>) => R
   manifest.lspServers.pyright = override({ ...manifest.lspServers.pyright, env: { LSP_FIXTURE_RECORD: record } })
   const capture = await captureStandardFixture("claude:pyright-lsp", { ".claude-plugin/plugin.json": JSON.stringify(manifest) })
   const converted = await convertPluginTree(capture)
-  const key = "bundle--pyright-lsp"
-  const live = join(root, "ext-store", key, "generations", "gen-000001-abcdef")
+  const live = join(layoutPaths(join(root, "test-userdata")).packages, "pyright-lsp")
   for (const node of capture.nodes) if (node.kind === "file") {
     mkdirSync(dirname(join(live, "tree", node.path)), { recursive: true })
     writeFileSync(join(live, "tree", node.path), await capture.readFile(node.path))
   }
-  writeFileSync(join(live, "plugin-package.json"), JSON.stringify({ description: converted.package, hostNames: {} }))
-  writeFileSync(join(root, "ext-store", key, "current.json"), JSON.stringify({ v: 1, generation: "gen-000001-abcdef", txId: "language-fixture", switchedAt: "2026-11-27T00:00:00Z" }))
-  writeFileSync(join(root, "ext-store", key, "package-settings.json"), JSON.stringify({ packageId: "claude:pyright-lsp", dataHome: join(scratch, "data"), values: {}, secretRefs: {}, versions: {}, mcpVersions: {} }))
-  const enable = (on: boolean) => writeFileSync(join(root, "skills-enabled.json"), JSON.stringify(options.alias
+  const key = addRuntimePackage(root, { key: "bundle--pyright-lsp", description: converted.package, hostNames: {}, pluginRoot: join(live, "tree"), packageId: "claude:pyright-lsp", dataHome: join(scratch, "data") })
+  const enable = (on: boolean) => publishRuntimeMembership(root, options.alias
     ? { v: 3, keys: [], scoped: on ? [{ kind: "bundle", name: key.slice("bundle--".length), projectPath: projectRoot }] : [], mcp: [] }
-    : { v: 3, keys: on ? [key] : [], scoped: [], mcp: [] }))
+    : { v: 3, keys: on ? [key] : [], scoped: [], mcp: [] })
   enable(true)
   const statuses: LanguageServerStatus[] = []
   const logs: string[] = []

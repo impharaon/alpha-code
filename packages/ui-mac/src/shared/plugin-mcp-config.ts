@@ -35,7 +35,7 @@ function renderMcpConfig(entry: Extract<Entry, { kind: "mcp" }>, render: (text: 
 }
 
 type PluginProcessSource = {
-  description: import("./host-extension-package-contract/plugin-package").PluginPackage
+  description: Pick<import("@codepuppy/kernel").PluginPackageV2, "options">
   settings: import("./installed-plugin-settings").InstalledPluginSettingsV1
   pluginRoot: string
   projectDir: string

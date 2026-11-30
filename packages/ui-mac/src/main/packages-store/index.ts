@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { DatabaseSync, type StatementSync } from "node:sqlite"
+import { sha256Hex } from "@codepuppy/kernel"
 import { layoutPaths } from "../user-data-layout"
 import { PACKAGES_SCHEMA } from "./schema"
 
@@ -33,7 +34,7 @@ export function openPackagesStore(input: {
   credentialPush(): Promise<void>
   runtimeSnapshot(db: Reader): void
   engineProjection(db: Reader): void
-  projectProjection(db: Reader, scopeKey: string): void
+  projectProjection(db: Reader, scopeKey: string, projectPath?: string): void
   engineReload(scope: "global" | { project: string }): void
   log(line: string): void
 }) {
@@ -139,7 +140,10 @@ export function openPackagesStore(input: {
   function projections(actions: AfterCommit[]) {
     if (actions.some((action) => action.kind === "runtime-snapshot")) input.runtimeSnapshot(reader)
     if (actions.some((action) => action.kind === "engine-projection")) input.engineProjection(reader)
-    for (const action of actions) if (action.kind === "project-projection") input.projectProjection(reader, action.scopeKey)
+    for (const action of actions) if (action.kind === "project-projection") {
+      const reload = actions.find((candidate) => candidate.kind === "engine-reload" && candidate.scope !== "global" && sha256Hex(new TextEncoder().encode(candidate.scope.project)) === action.scopeKey)
+      input.projectProjection(reader, action.scopeKey, reload?.kind === "engine-reload" && reload.scope !== "global" ? reload.scope.project : undefined)
+    }
   }
 
   function finish(txId: string) {

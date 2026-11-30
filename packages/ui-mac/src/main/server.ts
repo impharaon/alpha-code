@@ -890,6 +890,7 @@ export async function spawnLocalServer(
   }
   if (engineConfig.files.userError)
     getLogger()?.warn(`[alpha-code#1667] ${bootstrap.paths.userConfig} is not valid (${engineConfig.files.userError}); the engine sees only Code Puppy's explicit layer`)
+  engineConfig.files.diagnostics?.forEach(line => getLogger()?.warn(line))
   explicitConfigWatch?.()
   const stopExplicitConfigWatch = watchExplicitSources({ ...engineConfig.watch, log: (line) => getLogger()?.warn(line) })
   explicitConfigWatch = stopExplicitConfigWatch

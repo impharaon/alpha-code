@@ -31,7 +31,7 @@ export function pluginOptionValue(option: PluginOption, value: PluginOptionValue
   return value === undefined ? option.default : value
 }
 /** Model-facing text has access to ordinary values only. */
-export function publicPluginOption(description: PluginPackage, settings: InstalledPluginSettingsV1 | undefined, key: string) {
+export function publicPluginOption(description: Pick<PluginPackage, "options">, settings: InstalledPluginSettingsV1 | undefined, key: string) {
   const option = description.options?.[key]
   if (!option || option.sensitive) return
   const value = pluginOptionValue(option, storedPluginOption(settings, key))

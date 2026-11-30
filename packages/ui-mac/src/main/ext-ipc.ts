@@ -1,3 +1,4 @@
+import { setPackagesReload } from "./packages-store/service"
 import { verifyVideoCall } from "./codepuppy-video-call"
 import { videoCacheRoot } from "./codepuppy-video-environment"
 import { checkConnectorRuntimeDependencies, hostProgramEnvironment } from "./connector-runtime-dependencies"
@@ -178,6 +179,7 @@ export function registerExtIpcHandlers(
     log: (line) => getLogger()?.log(line),
     onChange: notifyHubViewChanged,
   })
+  setPackagesReload(scope => { reloads.request({ scope: scope === "global" ? "global" : { directory: scope.project }, items: [], reason: "package ledger committed" }) })
   const hubRequests = createHubRequestStages({ log: (line) => getLogger()?.warn(line), onChange: notifyHubViewChanged })
   // D6 片 6b:本机文件条目(sync 落账、定制中心列表与开关 / 移除 / 重新加入)。项目同意沿 projectMcpState 的同一份 #1709 记录。
   const nativeSources = createNativeSources({

@@ -1,3 +1,5 @@
+import { writeLayerFile } from "./layer-file"
+import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
 import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
@@ -216,14 +218,11 @@ function judge(before: unknown, after: unknown, importedDir: string): Judgement 
     const rel = path.relative(importedDir, file)
     return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel)
   }
-  // 技能目录的两个来源:这一轮交给注入的出厂目录(测试自己给的输入),与当前环境根的 ext-store(已安装技能当前那一代的真实目录)。
+  // Skill references come only from factory inputs or the main-published snapshot.
   const factorySkillDirs = [...(tryCodePuppyBootstrap()?.skills.factoryDirs ?? [])]
   const projectSkillsSource = "./.codepuppy/skills"
-  const storeRoot = path.join(codepuppyRoot, "ext-store")
-  const insideStore = (dir: string) => {
-    const rel = path.relative(storeRoot, dir)
-    return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel)
-  }
+  const snapshotSkillDirs = readRuntimeSnapshot(layoutPaths(userData).engine)?.enabledSkillDirs.map(item => item.dir) ?? []
+  const insideStore = (dir: string) => snapshotSkillDirs.includes(dir)
   const verb = (l: Leaf, set: readonly string[]) => {
     if (set.includes(l.value)) out.verbs++
     else out.bad.push({ pointer: l.pointer, reason: "not an engine verb" })
@@ -354,13 +353,11 @@ const BYOK_KEY = "sk-deepseek-config-throat"
 const DEFAULT_MODEL = "deepseek-byok/deepseek-v4-flash"
 const FACTORY_SKILL_DIR = "/Applications/Code Puppy.app/Contents/Resources/factory-skills/docx"
 
-/** 按 main 的 ext-transaction 姿势种一个已启用的技能生成目录;返回它的路径。 */
+/** Main publishes this rebuildable discovery location in the runtime snapshot. */
 function givenEnabledGeneration() {
-  const generation = "gen-000001-abcdef"
-  const dir = path.join(codepuppyRoot, "ext-store", "skill--throat", "generations", generation)
+  const dir = path.join(codepuppyRoot, "snapshot-skills", "throat")
   fs.mkdirSync(dir, { recursive: true })
-  fs.writeFileSync(path.join(codepuppyRoot, "ext-store", "skill--throat", "current.json"), JSON.stringify({ generation }))
-  fs.writeFileSync(path.join(codepuppyRoot, "skills-enabled.json"), JSON.stringify({ v: 3, keys: ["skill--throat"], scoped: [], mcp: [] }))
+  writeLayerFile(layoutPaths(userData).runtimeSnapshot, JSON.stringify({ v: 1, revision: 1, packages: [], projectTrust: [], enabledSkillDirs: [{ scope: "global", dir }] }))
   return dir
 }
 
@@ -664,7 +661,7 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
     ]))
   })
 
-  test("已知的坏 ⑥(接缝裁决 A / C 的两个新键):commands 里塞登记过但不是这一格的字、两条出厂命令互换模板、多一条出厂命令、模板多一个字节;skills 里塞一个不是出厂目录、也不在 ext-store 下的路径 —— 各点名,其余照常", () => {
+  test("已知的坏 ⑥(接缝裁决 A / C 的两个新键):commands 里塞登记过但不是这一格的字、两条出厂命令互换模板、多一条出厂命令、模板多一个字节;skills 里塞一个不是出厂目录、也不在快照中的路径 —— 各点名,其余照常", () => {
     givenFullStack()
     const r = run(EXT_BUNDLE)
     expect(r.bad).toEqual([])

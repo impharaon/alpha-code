@@ -4,7 +4,7 @@ title: ADR-040 修订草案：受管 OpenCode JS/TS 宿主代码例外
 summary: 待 owner 签署的精确替代条款；保留磁盘插件数组封口，以四道护栏准入唯一宿主代码例外。
 kind: adr
 status: proposed
-version: 2
+version: 3
 amends: ADR-040
 owners: [owner]
 last_reviewed: 2026-11-30
@@ -16,7 +16,7 @@ last_reviewed: 2026-11-30
 
 **这是送签草案，不是生效 ADR。** 不修改或替换运行时加载的 [ADR-040](../../.claude/rules/adrs/ADR-040-extension-package-taxonomy.md)，不借草案宣称此前被否决的 Phase 4 已恢复。生效条文须由 owner 明确签署本版本；编排器才可把下列替代条款并入原 ADR，保留原文历史与本稿/设计链接，并在原 ADR 标明受替代的小节。ADR 修改合并前必须有签署记录；本草案合并也不得被当作放行生产宿主代码的授权。
 
-产品选择已经批准：[alpha-work:INT-mcp-and-plugin-platform I-06 U-02/U-03](https://github.com/impharaon/alpha-work/blob/e0eebb026901837688e1a713ba29f797976ec36c/docs/intents/INT-mcp-and-plugin-platform.md)，U-03 原话「选 b，确认。」本稿只把该选择的架构边界具体化，不把作者的数值、接口和实现判断写成 owner 原话。技术细节的唯一来源是 [设计 v2](../specs/opencode-js-runtime-plugins/design.md) §4–6；v1 经第 1 轮跨家族独立审查（REVISE）后修订为 v2，复审待安排。
+产品选择已经批准：[alpha-work:INT-mcp-and-plugin-platform I-06 U-02/U-03](https://github.com/impharaon/alpha-work/blob/e0eebb026901837688e1a713ba29f797976ec36c/docs/intents/INT-mcp-and-plugin-platform.md)，U-03 原话「选 b，确认。」本稿只把该选择的架构边界具体化，不把作者的数值、接口和实现判断写成 owner 原话。技术细节的唯一来源是 [设计 v3](../specs/opencode-js-runtime-plugins/design.md) §4–6；v1 经第 1 轮跨家族独立审查（REVISE）修订为 v2，v2 经第 2 轮聚焦复审修订为 v3，复审待安排。
 
 ## 替代清单
 
@@ -44,11 +44,11 @@ last_reviewed: 2026-11-30
 
 ### 新增窄接管与不变边界
 
-为使前述准入发生在模块顶层代码之前，进入引擎的唯一通道是 ADR-049 闸门 `finish` 在每次配置装载时追加的一份 Code Puppy 自有内存文档（目标为已准备运行树的目录）；任何宿主代码状态变化都换代重启交互引擎。准入规则本体在新的 Code Puppy 自有模块 `packages/plugin/src/codepuppy-runtime-plugins.ts`（进程级槽，两份 ESM bundle 共享），上游文件只调用。须新增以下三处 L3 窄接管，各在 `scripts/north-star-guard.sh` 的 `UPSTREAM_EXCLUDES` 加一条，并按 ADR-048 登记进权威登记册、带反向臂测试：
+为使前述准入发生在模块顶层代码之前，进入引擎的唯一通道是 ADR-049 闸门 `finish` 在每次配置装载时追加的一份 Code Puppy 自有内存文档，只投影托管 `copy` 包的条目（全局包，或作用域等于当前已信任 Location 的项目包），目标是该条目在已准备运行树里的入口目录；原生 `link` 来源（`.opencode/plugin(s)`、配置路径、`.codepuppy/plugins`）不经此文档，仍由引擎原发现路径或既有扇出装载，并过同一准入；任何宿主代码状态变化都换代重启交互引擎。准入规则本体在新的 Code Puppy 自有模块 `packages/plugin/src/codepuppy-runtime-plugins.ts`（进程级槽，两份 ESM bundle 共享），上游文件只调用。须新增以下三处 L3 窄接管，各在 `scripts/north-star-guard.sh` 的 `UPSTREAM_EXCLUDES` 加一条，并按 ADR-048 登记进权威登记册、带反向臂测试：
 
 | 文件 | 为什么挂不了钩子 | 唯一改动 |
 | --- | --- | --- |
-| `packages/core/src/plugin/supervisor.ts` | `PluginModule` 拿不到 Location，准入需要当前目录 | `nodeDeps` 加 `Location.node`，把 `directory` 传给 `modules.load` |
+| `packages/core/src/plugin/supervisor.ts` | `PluginModule` 拿不到 Location，准入需要当前目录；按 id 去重发生在全部装载之后，被丢弃者的 setup 永不调用 | `nodeDeps` 加 `Location.node`，把 `directory` 传给 `modules.load`；去重丢弃宿主代码 generation 时回报装载失败检查点 |
 | `packages/core/src/plugin/module.ts` | 插件 API 没有求值前挂点；`plugin.use` 判定是唯一早于求值的位置 | 求值前准入、只装 server 入口、保留 id 拒绝、装载检查点；所有拒绝/失败返回 `blocked`，不让 supervisor 保留旧代 |
 | `packages/core/src/plugin.ts` | setup 失败后恢复旧代发生在内核激活循环内 | 宿主代码 generation 失败时不恢复旧代 |
 
@@ -62,4 +62,4 @@ last_reviewed: 2026-11-30
 
 ## 签署条件
 
-签署对象是本稿 v2 及设计 v2 §4–6 的具体边界；记录 owner 原话、日期与审查 commit 后再并入生效 ADR。没有该记录时保持 `status: proposed`、设计 `status: draft`，不把签署栏预填为“已批准”。并入后在现行 ADR 链接此稿及设计，标注仅上述条款被部分替代，其他条款不整体废止。
+签署对象是本稿 v3 及设计 v3 §4–6 的具体边界；记录 owner 原话、日期与审查 commit 后再并入生效 ADR。没有该记录时保持 `status: proposed`、设计 `status: draft`，不把签署栏预填为“已批准”。并入后在现行 ADR 链接此稿及设计，标注仅上述条款被部分替代，其他条款不整体废止。

@@ -433,7 +433,9 @@ function languageServer(value: unknown): value is LanguageServer {
 }
 function officialMcpRecipe(value: Record<string, unknown>): boolean {
   if (value.officialRecipe === undefined) return true
+  if (value.timeoutMs !== undefined || value.timeouts !== undefined) return false
   if (value.transport === "stdio") return value.officialRecipe === "dbhub-readonly-v1" &&
+    ["forwardEnvironment", "floatingVersion", "cwd"].every(key => value[key] === undefined) &&
     Array.isArray(value.command) && value.command.length === 5 &&
     value.command.every((part, index) => literalText(part, ["npx", "-y", "@bytebase/dbhub@1.5.0", "--transport", "stdio"][index]!)) &&
     object(value.environment) && Object.keys(value.environment).length === 0
@@ -449,13 +451,20 @@ function literalText(value: unknown, literal: string): boolean {
 
 function cloudBehavior(value: unknown): boolean {
   if (!object(value) || typeof value.pipelineKind !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(value.pipelineKind)) return false
-  if ("inputContract" in value) return keys(value, ["pipelineKind", "inputContract", "budgetDefaults", "budgetLimits", "tier", "upstreamData"]) &&
+  if ("inputContract" in value) {
+    const defaults = value.budgetDefaults
+    const limits = value.budgetLimits
+    return keys(value, ["pipelineKind", "inputContract", "budgetDefaults", "budgetLimits", "tier", "upstreamData"]) &&
     ["research", "code-review", "docs", "office-report"].includes(value.pipelineKind) &&
     Array.isArray(value.inputContract) && value.inputContract.every(item => object(item) && keys(item, ["field", "description", "required"]) &&
       typeof item.field === "string" && typeof item.description === "string" && (item.required === undefined || typeof item.required === "boolean")) &&
-    [value.budgetDefaults, value.budgetLimits].every(budget => object(budget) && keys(budget, ["max_iter", "max_tokens", "max_wall_clock_sec"]) &&
+    new Set(value.inputContract.map(item => item.field)).size === value.inputContract.length &&
+    object(defaults) && object(limits) &&
+    [defaults, limits].every(budget => keys(budget, ["max_iter", "max_tokens", "max_wall_clock_sec"]) &&
       [budget.max_iter, budget.max_tokens, budget.max_wall_clock_sec].every(item => Number.isSafeInteger(item) && Number(item) > 0)) &&
-    typeof value.tier === "string" && strings(value.upstreamData)
+    Object.entries(defaults).every(([key, amount]) => Number(amount) <= Number(limits[key])) &&
+    typeof value.tier === "string" && Array.isArray(value.upstreamData) && value.upstreamData.every(item => boundedString(item, 500))
+  }
   if (!keys(value, ["pipelineKind", "fields", "fixed", "holdUsd", "upstreamData"]) ||
     !Array.isArray(value.fields) || value.fields.length > 16 || !value.fields.every(cloudField) ||
     !Array.isArray(value.fixed) || value.fixed.length > 16 || !value.fixed.every(item => object(item) && keys(item, ["name", "value"]) && cloudInputName(item.name) && boundedString(item.value, 4096)) ||

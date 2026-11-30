@@ -278,9 +278,11 @@ export function pluginTreeDigest(tree: readonly TreeNode[]): Sha256   // 现行�
 - `hook.event` 是来源生态的事件名原文,本内核不解释(事件映射归 I-05 / I-09)。
 - Revision 2 补齐现役一方载荷:stdio MCP 可带 `officialRecipe: "dbhub-readonly-v1"`,http/sse MCP 可带
   `officialRecipe: "github-remote-v1"`;严格沿用既有固定命令、空环境、GitHub URL/三项只读 headers、无 OAuth 与对应密钥要求,不匹配返回 `schema`。
+  两种 recipe 均不接受 `timeoutMs`/`timeouts`;stdio recipe 另不接受 `forwardEnvironment`/`floatingVersion`/`cwd`。
   `EntryV2` 另含 `EntryBase & { kind: "cloud"; behavior: CloudBehaviorV1 | CloudPipelineBehavior }`:
   前者沿用 REQ-235 的表单 fields/fixed、holdUsd、upstreamData 及重名/选项/长度不变量;
-  后者原样承载现用 catalog 的 pipelineKind、inputContract、budgetDefaults、budgetLimits、tier、upstreamData,两形均拒未知键。
+  后者原样承载现用 catalog 的 pipelineKind、inputContract、budgetDefaults、budgetLimits、tier、upstreamData;
+  inputContract 的 field 不重名、upstreamData 每项非空且 ≤ 500 字符、各项默认预算 ≤ 对应上限,两形均拒未知键。
 - I-06 四道护栏在 IR 里只有 `risk.hostCode` 与 `opencode-plugin` 条目;护栏状态在账本(§4.3 `grants` 的 `host-code` 授权、`components.crash_count` /
   `tripped_at`),上报通道在 §4.5,执行归 I-06 / I-09。
 

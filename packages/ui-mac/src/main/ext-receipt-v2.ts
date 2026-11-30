@@ -821,7 +821,7 @@ function writeLedgerFile(
   const invariants = validateV3State({ recordKeys: recordKeysOf(records), packageGraphs: v3.packageGraphs, claims: v3.claims })
   if (!invariants.ok) return { ok: false, reason: `refusing ledger write: ${invariants.reason}` }
   try {
-    fs.mkdirSync(root, { recursive: true })
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 })
     const file = ledgerPath(root)
     const derivationFile = skillsEnabledPath(root)
     const next = enabledPackageAllowSet(records, v3.packageGraphs, v3.claims)

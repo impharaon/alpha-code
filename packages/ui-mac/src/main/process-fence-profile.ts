@@ -44,7 +44,7 @@ import { createHash } from "node:crypto"
 import { statSync } from "node:fs"
 import { dirname, isAbsolute, join, posix, resolve, win32 } from "node:path"
 import { defaultPolicyBaseDir } from "../../../ext/src/policy/resolver"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths, USER_DATA_LAYOUT } from "./user-data-layout"
 
 export const WORKSPACE_WRITE_EXTENSION_CLASS = "app.codepuppy.workspace-write"
 
@@ -140,6 +140,8 @@ export function configFenceLocations(input: {
     { kind: "literal", path: paths.config },
     { kind: "subpath", path: paths.state },
     { kind: "subpath", path: paths.cache },
+    // S11-D moves these records into packages.db; the current main-owned store stays protected until then.
+    { kind: "subpath", path: join(input.userDataPath, USER_DATA_LAYOUT.connections) },
     { kind: "subpath", path: paths.pinnedFiles },
     { kind: "subpath", path: paths.connectorLaunchers },
     ...(input.envFile ? [{ kind: "literal" as const, path: resolve(input.envFile) }] : []), // CF-4 $CODEPUPPY_ENV_FILE

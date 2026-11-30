@@ -36,14 +36,17 @@ export function cleanupLegacyLayout(input: {
     chmodSync(file, stat.isDirectory() ? 0o700 : 0o600)
     if (stat.isDirectory()) readdirSync(file).forEach((name) => tighten(join(file, name)))
   }
-  for (const key of ["auth", "byokKeys", "envFile", "dbBackups"] as const) {
+  const preserved = ["auth", "byokKeys", "envFile", "dbBackups"] as const
+  for (const key of preserved) {
     const source = join(input.userDataPath, USER_DATA_LAYOUT[key])
     const destination = key === "dbBackups" ? paths.backups : paths[key]
-    if (!existsSync(source) || existsSync(destination)) continue
+    if (!existsSync(source)) continue
     attempt(key, () => {
       if (lstatSync(source).isSymbolicLink()) return
       if (key === "auth") {
-        const value: unknown = JSON.parse(readFileSync(source, "utf8"))
+        const text = readFileSync(source, "utf8")
+        let value: unknown
+        try { value = JSON.parse(text) } catch { value = undefined }
         if (
           !value ||
           typeof value !== "object" ||
@@ -53,15 +56,29 @@ export function cleanupLegacyLayout(input: {
           value.v !== 1 ||
           !("enc" in value) ||
           typeof value.enc !== "string"
-        )
+        ) {
+          rmSync(source, { force: true })
           return
+        }
       }
       mkdirSync(dirname(destination), { recursive: true, mode: 0o700 })
+      if (lstatSync(destination, { throwIfNoEntry: false })) {
+        if (key !== "dbBackups") return
+        const target = lstatSync(destination)
+        if (!target.isDirectory() || target.isSymbolicLink() || !lstatSync(source).isDirectory()) return
+        for (const name of readdirSync(source)) {
+          if (lstatSync(join(destination, name), { throwIfNoEntry: false })) continue
+          renameSync(join(source, name), join(destination, name))
+          tighten(join(destination, name))
+        }
+        if (readdirSync(source).length === 0) rmdirSync(source)
+        return
+      }
       renameSync(source, destination)
       tighten(destination)
     })
   }
-  const retained = new Set<string>([USER_DATA_LAYOUT.engineState, USER_DATA_LAYOUT.migrations])
+  const retained = new Set<string>([USER_DATA_LAYOUT.engineState, USER_DATA_LAYOUT.migrations, ...preserved.map(key => USER_DATA_LAYOUT[key])])
   const legacy = Object.values(USER_DATA_LAYOUT).filter((name) => !retained.has(name))
   const stores: string[] = []
   attempt("old stores", () =>
@@ -140,6 +157,11 @@ export function cleanupLegacyLayout(input: {
       rmSync(join(base, "cas"), { recursive: true, force: true })
       removeEmpty(base)
     })
+  }
+  const remaining = preserved.filter(key => existsSync(join(input.userDataPath, USER_DATA_LAYOUT[key])))
+  if (remaining.length) {
+    input.log(`layout cleanup: retained ${remaining.join(", ")}; cleanup will retry`)
+    return
   }
   attempt("marker", () => writeLayerFile(paths.layoutCleanup, JSON.stringify({ v: 1 })))
 }

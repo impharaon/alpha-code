@@ -24,7 +24,7 @@ import { writeLayerFile } from "./layer-file"
 // Electron-free on purpose: main calls syncSecretFiles; the sidecar (utilityProcess) reaches
 // hasSecretFile/secretFileRef through codepuppy-models.ts/sidecar.ts.
 
-import { createHash, randomBytes } from "node:crypto"
+import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import type { CodePuppyCredentialEntry } from "@opencode/util/codepuppy-credentials"
@@ -134,21 +134,7 @@ export function syncSecretFiles(
  * 写失败时删掉它,不留半截文件(残留也会被下一次 syncSecretFiles 的清扫收走)。
  */
 export function writeSecretFileAtomic(dir: string, name: string, value: string): void {
-  const file = path.join(dir, name)
-  const temp = path.join(dir, `.${name}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`)
-  try {
-    const fd = fs.openSync(temp, "wx", 0o600)
-    try {
-      writeLayerFile(temp, value)
-    } finally {
-      fs.closeSync(fd)
-    }
-    fs.chmodSync(temp, 0o600)
-    fs.renameSync(temp, file)
-  } catch (error) {
-    fs.rmSync(temp, { force: true })
-    throw error
-  }
+  writeLayerFile(path.join(dir, name), value)
 }
 
 /** 续期热应用只重写这两份:平台模型请求(ext 的 `session.hook["http.request"]` 经启动文档 `platform.credentialRef`)与云 MCP
@@ -213,6 +199,8 @@ export function credentialLayout(input: { userDataPath: string; officialRuntimeP
       { path: paths.credentials, kind: "dir" },
       { path: paths.crashpad, kind: "dir" },
       { path: paths.migrations, kind: "dir" },
+      // A skipped or failed R1 rename leaves these sources in the new desktop root.
+      ...(["auth", "byokKeys", "envFile"] as const).map(key => ({ path: path.join(input.userDataPath, USER_DATA_LAYOUT[key]), kind: "file" as const })),
       ...(input.legacyUserDataPath ? (["secrets", "mcpSecrets", "envFile", "auth", "pkce", "byokKeys"] as const).flatMap(key =>
         [USER_DATA_LAYOUT[key], LEGACY_USER_DATA[key]].map(name => ({ path: path.join(input.legacyUserDataPath!, name), kind: key === "secrets" || key === "mcpSecrets" ? "dir" as const : "file" as const }))) : []),
       ...(input.officialRuntimeParent ? [{ path: input.officialRuntimeParent, kind: "dir" as const }] : []),

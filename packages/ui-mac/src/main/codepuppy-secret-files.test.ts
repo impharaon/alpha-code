@@ -169,7 +169,9 @@ describe("credentialStores / readCredentialTable", () => {
     const layout = credentialLayout({ userDataPath: "/u", officialRuntimeParent: "/runtime" })
     expect(layout.fence).toEqual([
       { path: "/u/credentials", kind: "dir" }, { path: "/u/Crashpad", kind: "dir" },
-      { path: "/u/state/migrations", kind: "dir" }, { path: "/runtime", kind: "dir" },
+      { path: "/u/state/migrations", kind: "dir" },
+      { path: "/u/codepuppy-auth.json", kind: "file" }, { path: "/u/codepuppy-byok-keys.json", kind: "file" }, { path: "/u/codepuppy.env", kind: "file" },
+      { path: "/runtime", kind: "dir" },
     ])
     expect(layout.tables).toEqual([
       { path: "/u/credentials/secrets", table: "secrets" }, { path: "/u/credentials/mcp", table: "connector-by-server" },

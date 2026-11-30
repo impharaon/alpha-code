@@ -38,6 +38,9 @@ describe("planCredentialStores", () => {
       { kind: "subpath", path: elsewhere },
       { kind: "subpath", path: path.join(userData, "Crashpad") },
       { kind: "subpath", path: path.join(userData, "state/migrations") },
+      { kind: "literal", path: path.join(userData, "codepuppy-auth.json") },
+      { kind: "literal", path: path.join(userData, "codepuppy-byok-keys.json") },
+      { kind: "literal", path: path.join(userData, "codepuppy.env") },
     ])
   })
 

@@ -52,7 +52,7 @@ export function bridgeItem(codepuppyDir: string, opencodeDir: string, kind: Brid
   const truthDir = path.join(codepuppyDir, kind)
   const bridgePath = path.join(opencodeDir, kind)
   try {
-    fs.mkdirSync(truthDir, { recursive: true })
+    fs.mkdirSync(truthDir, { recursive: true, mode: 0o700 })
     let stat: fs.Stats | null = null
     try {
       stat = fs.lstatSync(bridgePath)

@@ -1442,7 +1442,7 @@ export async function runExtensionTransaction(root: string, plan: TxPlan, hooks:
       const kind = actionOf(item)
       if (kind === "generation") {
         const dir = path.join(txStagingDir(root, txId), item.key)
-        fs.mkdirSync(dir, { recursive: true })
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
         await hooks.populate(item, dir)
       } else if (kind === "config") {
         stageConfigImage(txStagingDir(root, txId), i, configImages.get(item.key)!)

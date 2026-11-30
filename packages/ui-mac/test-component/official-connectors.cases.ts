@@ -1114,6 +1114,7 @@ export default {id:"test.official-runtime",setup:async(ctx)=>{
     expect((await tools()).names).toEqual([])
     const save = (value: string) => savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": value } }, deps)
     expect(await save(pat)).toMatchObject({ ok: true })
+    expect(await setPackageStateV1({ packageId: "package:github-official", state: "enabled" }, deps)).toMatchObject({ ok: true })
     await apply()
     await waitForTools(true)
     expect((await tools()).names.length).toBeGreaterThan(0)
@@ -1156,6 +1157,7 @@ async function githubOfficialDeps(rootOf: () => string, homeOf: () => string) {
 test("I-11 proof 7: a project-only dbhub whose SQLite file moved stays off in its matching project after startup; back in place, convergence turns it on", async () => {
   const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
   const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
+  const { setPackageStateV1 } = await import("../src/main/ext-install-planner")
   const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
   const { officialAvailabilityPublished } = await import("../src/main/official-connector-resources")
   const { projectScopeIdentity } = await import("../src/main/ext-receipt-v2")
@@ -1178,6 +1180,7 @@ test("I-11 proof 7: a project-only dbhub whose SQLite file moved stays off in it
   const database = join(home, "project-a.db")
   new Database(database).close()
   expect(await savePackageSecretsV1({ packageId: "package:dbhub-readonly", secrets: { "mcp:dbhub-readonly#DSN": `sqlite://${database}` } }, deps)).toMatchObject({ ok: true })
+  expect(await setPackageStateV1({ packageId: "package:dbhub-readonly", state: "enabled" }, deps)).toMatchObject({ ok: true })
   const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => { throw Error("no engine in this case") }, directory: () => home, userDataPath: () => join(home, "userData") })
   await converge(["dbhub-readonly"])
   const allowedInProject = () => managedMcpAllowedHere("dbhub-readonly", readPackageAllowSet(root), identity.scope.projectPath)

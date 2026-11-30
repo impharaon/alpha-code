@@ -159,7 +159,7 @@ function writeLedger(root: string, receipts: InstallReceipt[]): LedgerWriteResul
   const v3 = refuseIfV3(root)
   if (v3) return { ok: false, reason: v3 }
   try {
-    fs.mkdirSync(root, { recursive: true })
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 })
     const file = ledgerPath(root)
     const records = readCarriedRecords(root)
     const payload = records.length > 0 ? { v: 2, receipts, records } : { v: LEDGER_VERSION, receipts }

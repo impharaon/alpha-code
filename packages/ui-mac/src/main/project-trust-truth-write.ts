@@ -48,7 +48,7 @@ export function recordProjectTrustDecision(
   if (!check.ok) return { ok: false, reason: `refusing to write ${path} — ${check.reason}` }
   const tmp = `${path}.${process.pid}.${++tmpSeq}.tmp`
   try {
-    mkdirSync(dirname(path), { recursive: true })
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     writeFileSync(tmp, text)
     renameSync(tmp, path)
     return { ok: true }

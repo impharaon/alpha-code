@@ -20,6 +20,7 @@ import { removeMcpServerRecord, upsertMcpServerRecord } from "./mcp-server-lifec
 import { createHash, randomUUID } from "node:crypto"
 import {
   constants,
+  chmodSync,
   closeSync,
   existsSync,
   fstatSync,
@@ -78,12 +79,8 @@ function readProtected(file: string) {
   }
 }
 function writeProtected(file: string, bytes: string | Buffer, mode = 0o600) {
-  const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode)
-  try {
-    writeLayerFile(file, bytes)
-  } finally {
-    closeSync(fd)
-  }
+  writeLayerFile(file, bytes)
+  chmodSync(file, mode)
 }
 
 export function officialConnectorPaths(root: string, name: string, version: string) {

@@ -228,7 +228,7 @@ export function applyBuiltinPolicy(gov: BuiltinPolicy, visibleAgents: string[], 
 
   // codex M1:记账先行(prev ∪ desired 超集)再写 jsonc —— jsonc 写成功而记账失败的孤儿叶子不可清;
   // 反向(记账超集 + jsonc 失败)只是 reset 时多删几个不存在的键,无害。成功后再收敛为精确 applied 集。
-  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true })
+  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true, mode: 0o700 })
   const superset = [...new Map([...prev.keys, ...desired.map((e) => e.path)].map((k) => [k.join(" "), k])).values()]
   writeLayerFile(materializedPath(), JSON.stringify({ keys: superset }, null, 2))
 
@@ -250,7 +250,7 @@ export function resetBuiltinPolicy(): ApplyResult {
   const prev = readMaterialized()
   const r = applyBuiltinPolicyEdits(prev.keys.map((k) => ({ path: k, value: undefined })))
   if (!r.ok) return { ok: false, reason: r.reason, violations: [], written: 0, removedStale: 0 }
-  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true })
+  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true, mode: 0o700 })
   writeLayerFile(govPath(), JSON.stringify(DEFAULT_BUILTIN_POLICY, null, 2))
   writeLayerFile(materializedPath(), JSON.stringify({ keys: [] }, null, 2))
   return { ok: true, violations: [], written: 0, removedStale: prev.keys.length }

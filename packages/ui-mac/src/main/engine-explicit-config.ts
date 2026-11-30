@@ -364,7 +364,7 @@ export function writeEngineConfigFiles(input: {
   fs.mkdirSync(engineConfigDirectory, { recursive: true, mode: 0o700 })
   fs.chmodSync(engineConfigDirectory, 0o700)
   if (input.userConfig !== undefined) {
-    fs.mkdirSync(path.dirname(input.userConfig), { recursive: true })
+    fs.mkdirSync(path.dirname(input.userConfig), { recursive: true, mode: 0o700 })
     if (!fs.existsSync(input.userConfig)) writeLayerFile(input.userConfig, SEED_DOCUMENT)
   }
   const explicitConfig = explicitConfigPath(input.userDataPath)

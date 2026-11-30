@@ -30,14 +30,10 @@ packages/ui-mac/src/main/codepuppy-installs.ts	mkdirSync	root	main-only
 packages/ui-mac/src/main/codepuppy-installs.ts	renameSync	file	main-only
 packages/ui-mac/src/main/codepuppy-live-allowlist.ts	mkdirSync	userDataPath	W3
 packages/ui-mac/src/main/codepuppy-secret-files.ts	chmodSync	dir	main-only
-packages/ui-mac/src/main/codepuppy-secret-files.ts	chmodSync	temp	main-only
 packages/ui-mac/src/main/codepuppy-secret-files.ts	mkdirSync	dir	main-only
 packages/ui-mac/src/main/codepuppy-secret-files.ts	openSync	file	main-only
-packages/ui-mac/src/main/codepuppy-secret-files.ts	openSync	temp	main-only
-packages/ui-mac/src/main/codepuppy-secret-files.ts	renameSync	temp	main-only
 packages/ui-mac/src/main/codepuppy-secret-files.ts	rmSync	file	main-only
 packages/ui-mac/src/main/codepuppy-secret-files.ts	rmSync	path.join(dir, leftover)	main-only
-packages/ui-mac/src/main/codepuppy-secret-files.ts	rmSync	temp	main-only
 packages/ui-mac/src/main/codepuppy-workdir.ts	mkdirSync	artifactsDir	W1
 packages/ui-mac/src/main/codepuppy-workdir.ts	mkdirSync	dir	W1
 packages/ui-mac/src/main/codepuppy-workdir.ts	mkdirSync	root	W1

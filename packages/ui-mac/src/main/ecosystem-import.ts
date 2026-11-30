@@ -165,7 +165,7 @@ export function importProjectClaudeMd(projectDir: string, claudeMdPath: string):
 /** 全局 CLAUDE.md → `<current-environment-root>/instructions/imported-claude-code.md`(sidecar 注入通道)。 */
 export function importGlobalClaudeMd(claudeMdPath: string): string {
   const dir = layoutPaths(desktopUserDataPath()).instructions
-  fs.mkdirSync(dir, { recursive: true })
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const dest = path.join(dir, "imported-claude-code.md")
   writeLayerFile(dest, fs.readFileSync(claudeMdPath, "utf8"))
   return dest
@@ -295,6 +295,6 @@ export function readGlobalGateMarker(): GlobalGateMarker | null {
 }
 
 export function writeGlobalGateMarker(m: GlobalGateMarker): void {
-  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true })
+  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true, mode: 0o700 })
   writeLayerFile(markerPath(), JSON.stringify(m, null, 2))
 }

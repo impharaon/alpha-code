@@ -300,6 +300,7 @@ const CF_LINES = [
   `(literal "${USER_DATA}/config.jsonc")`,
   `(subpath "${USER_DATA}/state")`,
   `(subpath "${USER_DATA}/cache")`,
+  `(subpath "${USER_DATA}/codepuppy-connections")`,
   `(subpath "${USER_DATA}/runtimes/pinned-files")`,
   `(subpath "${USER_DATA}/runtimes/connector-launchers")`,
   `(subpath "${HOME}/.config/opencode")`,

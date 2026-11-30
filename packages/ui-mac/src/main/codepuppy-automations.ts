@@ -104,7 +104,7 @@ export function saveAutomation(task: AutomationTask): { ok: true } | ({ ok: fals
   const invalid = validateAutomation(task)
   if (invalid) return { ok: false, ...invalid }
   try {
-    fs.mkdirSync(automationsRoot(), { recursive: true })
+    fs.mkdirSync(automationsRoot(), { recursive: true, mode: 0o700 })
     writeFileAtomic(path.join(automationsRoot(), `${task.id}.json`), JSON.stringify(task, null, 2))
     return { ok: true }
   } catch (error) {
@@ -143,7 +143,7 @@ export function readAutomationState(): AutomationGlobalState {
 
 export function writeAutomationState(state: AutomationGlobalState): void {
   try {
-    fs.mkdirSync(automationsRoot(), { recursive: true })
+    fs.mkdirSync(automationsRoot(), { recursive: true, mode: 0o700 })
     writeFileAtomic(path.join(automationsRoot(), "_state.json"), JSON.stringify(state, null, 2))
   } catch (error) {
     getLogger().warn("codepuppy-automations: state write failed", error)

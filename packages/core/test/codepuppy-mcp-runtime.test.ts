@@ -579,6 +579,40 @@ describe("I-01: an elicitation the user declined or dismissed", () => {
   }
 })
 
+// A real HTTP OAuth discovery/revocation exchange over the same production disconnect entry the adapter calls.
+test("disconnect revokes OAuth tokens and removes the local credential", async () => {
+  const revocations: URLSearchParams[] = []
+  const http = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
+    const url = new URL(request.url)
+    if (url.pathname === "/.well-known/oauth-authorization-server") return Response.json({
+      issuer: url.origin, authorization_endpoint: `${url.origin}/authorize`, token_endpoint: `${url.origin}/token`,
+      response_types_supported: ["code"], revocation_endpoint: `${url.origin}/revoke`,
+    })
+    if (url.pathname === "/revoke") {
+      revocations.push(new URLSearchParams(await request.text()))
+      return new Response(null, { status: 200 })
+    }
+    return new Response(null, { status: 404 })
+  } })
+  const stored = new Credential.Info({
+    id: Credential.ID.make("cred_disconnect"), integrationID: Integration.ID.make("mcp_disconnect"), label: "test",
+    value: { type: "oauth", methodID: Integration.MethodID.make("oauth"), access: "old-access", refresh: "old-refresh", expires: 0 },
+  })
+  const removed: Credential.ID[] = []
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const mcp = yield* Mcp.Service
+    yield* mcp.disconnect("remote")
+    expect((yield* mcp.servers()).find((server) => server.name === "remote")?.status).toEqual({ status: "disabled" })
+    expect(removed).toEqual([stored.id])
+    expect(revocations.map((body) => Object.fromEntries(body))).toEqual([
+      { token: "old-refresh", token_type_hint: "refresh_token", client_id: "client" },
+      { token: "old-access", token_type_hint: "access_token", client_id: "client" },
+    ])
+  }).pipe(Effect.provide(mcpLayer({ remote: new ConfigMCP.Remote({ type: "remote", url: `${http.url.origin}/mcp`, oauth: { client_id: "client" } }) }, undefined, {
+    credential: { list: () => Effect.succeed([stored]), get: () => Effect.succeed(stored), remove: (id: Credential.ID) => Effect.sync(() => { removed.push(id) }) },
+  }))))).finally(() => http.stop(true))
+})
+
 // ── I-01: OAuth 2.1 step-up (403 insufficient_scope) on a tool call ──────────────────────────────────────────────
 // Red if the server stays connected after a call the server refused for scope (the user is never asked to sign in
 // again), or if the next login asks for the same scope as before (signing in again cannot fix the call).

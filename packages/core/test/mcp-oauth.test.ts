@@ -64,6 +64,7 @@ const connectProvider = (config: typeof ConfigMCP.Remote.Type, store: ReturnType
 const authorizationServer = (metadata: Record<string, unknown>) => {
   const registrations: unknown[] = []
   const tokenRequests: URLSearchParams[] = []
+  const revocations: URLSearchParams[] = []
   const server = Bun.serve({
     port: 0,
     async fetch(request) {
@@ -74,6 +75,7 @@ const authorizationServer = (metadata: Record<string, unknown>) => {
           authorization_endpoint: `${url.origin}/authorize`,
           token_endpoint: `${url.origin}/token`,
           registration_endpoint: `${url.origin}/register`,
+          revocation_endpoint: `${url.origin}/revoke`,
           response_types_supported: ["code"],
           ...metadata,
         })
@@ -85,10 +87,14 @@ const authorizationServer = (metadata: Record<string, unknown>) => {
         tokenRequests.push(new URLSearchParams(await request.text()))
         return Response.json({ access_token: "access", token_type: "Bearer" })
       }
+      if (request.method === "POST" && url.pathname === "/revoke") {
+        revocations.push(new URLSearchParams(await request.text()))
+        return new Response(null, { status: 200 })
+      }
       return new Response(null, { status: 404 })
     },
   })
-  return { server, registrations, tokenRequests }
+  return { server, registrations, tokenRequests, revocations }
 }
 
 const start = (
@@ -647,9 +653,8 @@ describe("MCP OAuth", () => {
       expect(url.searchParams.get("client_id")).toBe("registered")
       expect(registrations).toHaveLength(1)
       expect(registrations[0]).toMatchObject({
-        client_name: "opencode",
-        client_uri: "https://opencode.ai",
-        logo_uri: "https://opencode.ai/web-app-manifest-512x512.png",
+        client_name: "Code Puppy",
+        client_uri: "https://codepuppy.cn",
       })
     })
 
@@ -675,5 +680,24 @@ describe("MCP OAuth", () => {
       expect(url.searchParams.get("client_id")).toBe("registered")
       expect(registrations).toHaveLength(1)
     })
+  })
+
+  test("successful reauthorization revokes the previous tokens after the exchange", async () => {
+    const { server, revocations } = authorizationServer({})
+    const store = memoryCredentials([credential({ access: "old-access", refresh: "old-refresh", url: server.url.href })])
+    const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const { authorization, url } = yield* start(server, { client_id: "client" }, store)
+      expect(revocations).toHaveLength(0)
+      const redirect = new URL(url.searchParams.get("redirect_uri")!)
+      redirect.searchParams.set("code", "accepted")
+      redirect.searchParams.set("state", url.searchParams.get("state")!)
+      yield* Effect.promise(() => fetch(redirect))
+      return yield* authorization.callback
+    }))).finally(() => server.stop(true))
+    expect(result.access).toBe("access")
+    expect(revocations.map((body) => Object.fromEntries(body))).toEqual([
+      { token: "old-refresh", token_type_hint: "refresh_token", client_id: "client" },
+      { token: "old-access", token_type_hint: "access_token", client_id: "client" },
+    ])
   })
 })

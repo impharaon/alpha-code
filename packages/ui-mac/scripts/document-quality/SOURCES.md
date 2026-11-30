@@ -24,12 +24,13 @@ AC-01..03 实测（[plan 切片八「AC-01..03 实测」](../../../../docs/specs
 
 ## AC-04/05/06/12 实测新增（[plan 切片八「AC-04/05/06/12 实测」](../../../../docs/specs/document-output-quality/plan.md)，2026-11-30）
 
-`tasks.json` 新增 D、H、S、O、U、T 六个任务，文本由本节编写（W/P/X 三条原字节不变，只在其后追加）；T 的 `attachments` 按桌面端输入框的做法暂存后随消息发送。
+`tasks.json` 新增 D、H、S、O、U、T 六个任务（2026-11-30 又加 R），文本由本节编写（W/P/X 三条原字节不变，只在其后追加）；T 的 `attachments` 按桌面端输入框的做法暂存后随消息发送。
 
 | 文件 | 来源 | sha256 |
 | --- | --- | --- |
 | `overflow-template.pptx` | `make_fixtures.py templates`（AC-05：封面标题框单行高、40 磅、不自动缩放） | `1273aa6c71d77c9fac92b3890adc1c9f151db885672e4d8474b8a1c012e6fb9b` |
 | `company-template.pptx` | `make_fixtures.py templates`（AC-12：用户自有模板，独有配色、字体方案、母版色带与标识、命名版式） | `dcacf844c5454c2ae05ae1e082834d5f9d59460c7ae650715ac6ddc2780e74ee` |
+| `launch-cover.pptx` | `make_fixtures.py controls` 的 `overflow-control.pptx` 原字节（R 任务：标题溢出文字框的现有封面） | `63ae4533f24b3e46516e215fe773b04fe87568ad786bd33ee53e7d1c4fdaceff` |
 | `make_fixtures.py` | 本节编写：上面两份模板、溢出与排好的对照 deck、PDF 的两种对照副本 | — |
 | `score_pdf.py`、`score_overflow.py`、`score_template.py`、`score_render_source.py`、`tool-cards.ts` | 本节编写；各自的判定写在文件头 | — |
 

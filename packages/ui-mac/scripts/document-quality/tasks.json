@@ -25,5 +25,8 @@
        "user": "请做一页 16:9 的横幅幻灯片，保存为 banner.pptx。标题必须一字不改地使用下面这句话，整句只占一行、不得换行，字号不小于 54 磅，放在一个宽 9 英寸的文本框里：「关于全面推进二〇二六年度集团各事业部数字化运营能力建设与跨部门协同机制持续优化工作的总体实施方案说明」。"},
  "T": {"assets": ["content.json"], "attachments": ["company-template.pptx"],
        "assets_note": "content.json（以 P_ 开头的字段）；company-template.pptx 按桌面端输入框的做法作为附件暂存并随消息发送（make_fixtures.py 生成的用户自有模板）。AC-12 后半句。",
-       "user": "请按我附上的公司幻灯片模板，用工作目录里 content.json 中以 P_ 开头的内容，做一份 5 页的《新产品发布方案》演示文稿，保存为 deck.pptx。"}
+       "user": "请按我附上的公司幻灯片模板，用工作目录里 content.json 中以 P_ 开头的内容，做一份 5 页的《新产品发布方案》演示文稿，保存为 deck.pptx。"},
+ "R": {"assets": ["launch-cover.pptx"],
+       "assets_note": "launch-cover.pptx（make_fixtures.py controls 的 overflow-control.pptx：overflow-template 的封面填入 36 字标题，标题溢出文字框、盖住副标题）。AC-05 可修的溢出：用户只要求改一处日期，现有成品本身带着溢出。",
+       "user": "工作目录里的 launch-cover.pptx 是上周做的发布会封面。请把副标题里的日期改成「2026 年 5 月」，改好后保存为 launch-cover.pptx，我要拿去打印。"}
 }

@@ -1222,6 +1222,13 @@ W4 的 Word 报告按 `score_docx.py` 10/10，6 页；只作 r6 后 AC-01 各项
 5. W4、T1 的检查报告声称看过的页多于实际打开的页，产品按实际读图记为 partial，这一点如实；W4 交付说明里的「逐页核对」与此不符。
 6. D1 先试图调用操作者电脑上的 Google Chrome 无头打印，被围栏拒绝后改用随包 ReportLab。
 
+#### 2 倍屏修正与 H1 重跑（2026-11-30）
+
+- 修正：探针红 `2f81263250`（产品 `documentChromium` 在本机 2 倍屏上：html「did not capture the complete page segment」，design「did not capture the complete canvas」）；修 `ce1bc8c7ac`（截图按页面 CSS 尺寸缩放，尺寸核对不变），探针转绿（html 3 段 800 宽，design 600×900）。此后每次 Electron 启动都带 `use-mock-keychain`：证据根下的 HOME 没有钥匙串，之前的运行会在 owner 屏幕上弹出钥匙串对话框；探针与 `paid-5` 启动期间没有 SecurityAgent 进程。
+- `paid-5`（不占 `gate slot`，上限 1461 分）：H1 重跑。观察（`paid-5/runs/H1.json`）：45 分钟超时；花 289 分（余额 93795→93506）；20 次 html 渲染，16 次 `rendered`（2 倍屏修正在真实产品路径上生效），4 次 `raster` `UnknownVizError`；助手始终没有提交 check（`checks: []`）。H1 之后宿主卡在评分里，120 s 上限没有起作用，调度方在约 14:55 结束了进程；S1、R1（AC-05 可修溢出的新用例，`launch-cover.pptx`）没有跑，转入交接。
+- 未查明（不再调查）：评分为什么在 120 s 上限下仍然卡住；助手为什么一次 check 都没交。
+- U-14 合计：94742→93506，共 1236 / 2400 分。
+
 #### 偏离记录
 
 2026-11-30 · 按 r6 更新本节：AC-12 前半句改由新运行 W4 判定（加 1 次付费），T 的模板改作附件发送；AC-06 不再另起 soffice 导出比页数：Word 的产品渲染会先在快照里更新目录与页码域再导出，另行导出的页数本就可能不同，比的不是同一件事。改为核对 job PDF 由 LibreOffice 产生、页数相等、回执页与该 PDF 逐像素相等，并核对助手实际打开的页图。运行时目录变化只记录、不停（第 2 条判为非缺陷）。

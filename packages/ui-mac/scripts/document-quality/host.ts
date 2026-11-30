@@ -83,6 +83,9 @@ const input = JSON.parse(readFileSync(process.env.DOCUMENT_QUALITY_INPUT!, "utf8
 const E = input.evidence
 const userData = join(E, "userData")
 for (const dir of ["appData", "userData", "session", "electron-logs", "runs"]) mkdirSync(join(E, dir), { recursive: true })
+// HOME is under the evidence root, which has no login keychain: without a mock keychain Chromium's safeStorage asks macOS for one
+// and a keychain dialog appears on the owner's screen (2026-11-30).
+app.commandLine.appendSwitch("use-mock-keychain")
 app.setName("Code Puppy document quality host")
 app.setPath("appData", join(E, "appData"))
 app.setPath("userData", userData)
@@ -483,7 +486,7 @@ async function score(documents: ReturnType<typeof documentBootstrap>, taskKey: s
     const checklist = await scorer(documents, "score_pptx.py", [copy], join(out, "checklist.json"))
     Object.assign(result, { score: checklist._score, of: 11, items: items(checklist) })
   }
-  if (kind === "pptx" && (taskKey === "O" || taskKey === "U")) {
+  if (kind === "pptx" && (taskKey === "O" || taskKey === "U" || taskKey === "R")) {
     const final = await scorer(documents, "score_overflow.py", [copy, rendered.pdf], join(out, "overflow-final.json"))
     // Without the self-check the assistant would have delivered what it first rendered: the product keeps that snapshot.
     const first = receipts.find((entry) => entry.revision === 0)

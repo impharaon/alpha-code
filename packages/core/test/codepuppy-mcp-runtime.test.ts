@@ -542,7 +542,8 @@ describe("I-01: an elicitation the user declined or dismissed", () => {
         const answer = await server.elicitInput({
           mode: "form",
           message: "Who are you?",
-          requestedSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+          // Real SDK elicitation request; same string constraint the desktop projection case consumes.
+          requestedSchema: { type: "object", properties: { name: { type: "string", pattern: "^[a-z]+$" } }, required: ["name"] },
         })
         answers.push(answer)
         return { content: [{ type: "text" as const, text: JSON.stringify(answer) }] }
@@ -566,6 +567,7 @@ describe("I-01: an elicitation the user declined or dismissed", () => {
         const forms = yield* Form.Service
         const call = yield* (yield* Mcp.Service).callTool({ server: "asker", name: "ask", args: {} }).pipe(Effect.forkScoped)
         const form = yield* until(forms.list().pipe(Effect.map((list) => list.find((item) => item.metadata?.kind === "mcp-elicitation"))), "elicitation form")
+        expect(form.fields[0]).toMatchObject({ key: "name", type: "string", pattern: "^[a-z]+$" })
         yield* forms.cancel(form.id, reason === undefined ? undefined : { message: reason })
         yield* Fiber.join(call)
         expect(server.answers).toEqual([{ action }])

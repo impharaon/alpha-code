@@ -408,8 +408,13 @@ export const ROUTES: Translator<Opencode2Engine>["routes"] = {
   // ── 目录内的只读查询 ──
   "GET /agent": bind(async (context) => context.reply(toV1Agents((await context.api.agent.list(at(context))).data))),
   "GET /command": bind(async (context) => {
-    const [commands, skills] = await Promise.all([context.api.command.list(at(context)), context.api.skill.list(at(context))])
-    return context.reply(toV1Commands(commands.data, skills.data))
+    // I-02: the server list only labels MCP prompts; when it cannot be read the menu still lists every command.
+    const [commands, skills, servers] = await Promise.all([
+      context.api.command.list(at(context)),
+      context.api.skill.list(at(context)),
+      context.api.mcp.list(at(context)).then((list) => list.data.map((server) => server.name), () => []),
+    ])
+    return context.reply(toV1Commands(commands.data, skills.data, servers))
   }),
   "GET /provider": bind(async (context) => {
     const [providers, models, defaultModel] = await Promise.all([

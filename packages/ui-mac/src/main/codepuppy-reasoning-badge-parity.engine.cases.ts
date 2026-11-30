@@ -351,7 +351,7 @@ describe("REQ-153 #1266/#1267:手段自证(嵌入式 OpenCode 2 · 本机桩)", 
   test("手段自证:注入丢了推理转发 ⇒ 判据逐档点名红(整张档位表不进引擎 / 档位在、内容丢了)", async () => {
     const dropped = await machine("badge-dropped", (model) => {
       // 形状一:模型的 variants 与 capabilities.reasoning 都没写进引擎配置(engineModel 不转发)
-      for (const [providerID, id] of [["codepuppy", "qwen4-max"], ["zhipuai-byok", "glm-4.5-air"]] as const) {
+      for (const [providerID, id] of [["codepuppy", "qwen4-max"], ["zhipuai-byok", "glm-5.3-flash"]] as const) {
         const injected = model(providerID, id)
         delete injected.variants
         delete injected.capabilities?.reasoning
@@ -362,11 +362,11 @@ describe("REQ-153 #1266/#1267:手段自证(嵌入式 OpenCode 2 · 本机桩)", 
         delete variant.body
       }
     })
-    const rows = ["codepuppy:qwen4-max", "zhipuai-byok:glm-4.5-air", "deepseek-byok:deepseek-v4-pro"].map((key) => findRow(dropped, key))
+    const rows = ["codepuppy:qwen4-max", "zhipuai-byok:glm-5.3-flash", "deepseek-byok:deepseek-v4-pro"].map((key) => findRow(dropped, key))
     // picker 侧没动:三行仍亮徽标、chip 照旧 —— 只有引擎那一头丢了
     expect(rows.map((row) => ({ key: rowKey(row), badge: row.reasoning, chip: row.model.variants }))).toEqual([
       { key: "codepuppy:qwen4-max", badge: true, chip: ["关", "开"] },
-      { key: "zhipuai-byok:glm-4.5-air", badge: true, chip: ["关", "开"] },
+      { key: "zhipuai-byok:glm-5.3-flash", badge: true, chip: ["低", "高", "最高"] },
       { key: "deepseek-byok:deepseek-v4-pro", badge: true, chip: ["低", "中", "高", "最高"] },
     ])
     const result = await matrix(dropped, rows)
@@ -376,45 +376,42 @@ describe("REQ-153 #1266/#1267:手段自证(嵌入式 OpenCode 2 · 本机桩)", 
 
   test("手段自证:无此能力的模型亮徽标 ⇒ 判据点名红(默认那格:chip 零档;硬塞一档:引擎拒绝)", async () => {
     const target = await real()
-    const plain = findRow(target, "minimax-byok:MiniMax-M2")
+    const plain = findRow(target, "minimax-byok:MiniMax-M3")
     expect({ badge: plain.reasoning, chip: plain.model.variants }).toEqual({ badge: false, chip: [] })
     const badged: ModelPickerRow = { ...plain, reasoning: true }
     const sent = await target.send(badged)
     expect({ error: sent.error, main: sent.main !== null }).toEqual({ error: undefined, main: true })
-    expect(judge(target.userData, badged, undefined, sent)).toEqual(["minimax-byok:MiniMax-M2(默认): 有徽标但档位 chip 一档都没有(#1266)"])
+    expect(judge(target.userData, badged, undefined, sent)).toEqual(["minimax-byok:MiniMax-M3(默认): 有徽标但档位 chip 一档都没有(#1266)"])
     const tiered: ModelPickerRow = { ...plain, reasoning: true, model: { ...plain.model, variants: ["高"] } }
     const forced = await target.send(tiered, "高")
     expect(forced.main).toBeNull()
-    expect(judge(target.userData, tiered, "高", forced)).toEqual([`minimax-byok:MiniMax-M2@高: 引擎拒绝了这次发送(${forced.error})`])
+    expect(judge(target.userData, tiered, "高", forced)).toEqual([`minimax-byok:MiniMax-M3@高: 引擎拒绝了这次发送(${forced.error})`])
     expect(forced.error).toContain("Variant unavailable")
   }, 120_000)
 
   test("手段自证(#1267 方向):无徽标的模型被注入无条件的 thinking:enabled ⇒ 默认那格点名红", async () => {
     const forced = await machine("badge-unconditional", (model) => {
-      model("minimax-byok", "MiniMax-M2").body = { thinking: { type: "enabled" } }
+      model("minimax-byok", "MiniMax-M3").body = { thinking: { type: "enabled" } }
     })
-    const row = findRow(forced, "minimax-byok:MiniMax-M2")
+    const row = findRow(forced, "minimax-byok:MiniMax-M3")
     expect({ badge: row.reasoning, chip: row.model.variants }).toEqual({ badge: false, chip: [] })
     const result = await matrix(forced, [row])
     expect(result.harness).toEqual([])
     // 模型级的请求体参数主请求与标题请求都带着 —— 两条判据各点一次名
     expect(result.failures).toEqual([
-      'minimax-byok:MiniMax-M2(默认): 无徽标,默认请求却带 {"thinking":{"type":"enabled"}}(#1267)',
-      'minimax-byok:MiniMax-M2(默认)(标题辅助调用): 应同无档 {"controls":{},"thinking":null},标题请求 {"controls":{"thinking":{"type":"enabled"}},"thinking":{"type":"enabled"}}',
+      'minimax-byok:MiniMax-M3(默认): 无徽标,默认请求却带 {"thinking":{"type":"enabled"}}(#1267)',
+      'minimax-byok:MiniMax-M3(默认)(标题辅助调用): 应同无档 {"controls":{},"thinking":null},标题请求 {"controls":{"thinking":{"type":"enabled"}},"thinking":{"type":"enabled"}}',
     ])
   }, 120_000)
 
   test("手段自证(#1237 标题调用):注入里有 `none` 那一档 ⇒ 两类参数的标题都取第一档;去掉它(2.x 原样)⇒ 标题跟着所选的档走,逐格点名红", async () => {
-    // 生产注入:选「开」时标题请求是第一档「关」—— reasoning_effort 一类与请求体 thinking 一类都成立
+    // 生产注入:选「开」时标题请求是第一档「关」(qwen4-max);选「高」时标题请求是第一档「低」(glm-5.3-flash,始终思考、没有关档)。
+    // #1851:BYOK 目录 v4 里没有 thinking 请求体一类的直连模型了,那一类只剩判据代码本身(declaredControl / judgeTitle 的 thinking 分支)。
     const target = await real()
     const qwenOn = await target.send(findRow(target, "codepuppy:qwen4-max"), "开")
-    const airOn = await target.send(findRow(target, "zhipuai-byok:glm-4.5-air"), "开")
+    const flashHigh = await target.send(findRow(target, "zhipuai-byok:glm-5.3-flash"), "高")
     expect({ main: qwenOn.main?.reasoning_effort, title: qwenOn.title?.reasoning_effort }).toEqual({ main: "medium", title: "none" })
-    expect({ main: airOn.main?.thinking, title: airOn.title?.thinking, controls: reasoningControls(airOn.title ?? {}) }).toEqual({
-      main: { type: "enabled" },
-      title: { type: "disabled" },
-      controls: {},
-    })
+    expect({ main: flashHigh.main?.reasoning_effort, title: flashHigh.title?.reasoning_effort }).toEqual({ main: "high", title: "low" })
     // 反向臂:同一份注入,只去掉每个模型档位表里的 `none`
     let removed = 0
     const bare = await machine("badge-no-alias", (_model, all) => {
@@ -428,7 +425,7 @@ describe("REQ-153 #1266/#1267:手段自证(嵌入式 OpenCode 2 · 本机桩)", 
     })
     // 生产注入里每个有档位的模型都带着它(否则这条反向臂是空对空)
     expect(removed).toBe(bare.rows.filter((row) => row.model.variants.length > 0).length)
-    const rows = ["codepuppy:qwen4-max", "zhipuai-byok:glm-4.5-air", "codepuppy:claude-opus-5.5"].map((key) => findRow(bare, key))
+    const rows = ["codepuppy:qwen4-max", "zhipuai-byok:glm-5.3-flash", "codepuppy:claude-opus-5.5"].map((key) => findRow(bare, key))
     const result = await matrix(bare, rows)
     expect(result.harness).toEqual([])
     expect(result.failures).toEqual(NO_ALIAS_FAILURES)
@@ -439,8 +436,9 @@ describe("REQ-153 #1266/#1267:手段自证(嵌入式 OpenCode 2 · 本机桩)", 
 const NO_ALIAS_FAILURES = [
   'codepuppy:qwen4-max(默认)(标题辅助调用): 应同第一档 关 {"controls":{"reasoning_effort":"none"},"thinking":null},标题请求 {"controls":{},"thinking":null}',
   'codepuppy:qwen4-max@开(标题辅助调用): 应同第一档 关 {"controls":{"reasoning_effort":"none"},"thinking":null},标题请求 {"controls":{"reasoning_effort":"medium"},"thinking":null}',
-  'zhipuai-byok:glm-4.5-air(默认)(标题辅助调用): 应同第一档 关 {"controls":{},"thinking":{"type":"disabled"}},标题请求 {"controls":{},"thinking":null}',
-  'zhipuai-byok:glm-4.5-air@开(标题辅助调用): 应同第一档 关 {"controls":{},"thinking":{"type":"disabled"}},标题请求 {"controls":{"thinking":{"type":"enabled"}},"thinking":{"type":"enabled"}}',
+  'zhipuai-byok:glm-5.3-flash(默认)(标题辅助调用): 应同第一档 低 {"controls":{"reasoning_effort":"low"},"thinking":null},标题请求 {"controls":{},"thinking":null}',
+  'zhipuai-byok:glm-5.3-flash@高(标题辅助调用): 应同第一档 低 {"controls":{"reasoning_effort":"low"},"thinking":null},标题请求 {"controls":{"reasoning_effort":"high"},"thinking":null}',
+  'zhipuai-byok:glm-5.3-flash@最高(标题辅助调用): 应同第一档 低 {"controls":{"reasoning_effort":"low"},"thinking":null},标题请求 {"controls":{"reasoning_effort":"max"},"thinking":null}',
   'codepuppy:claude-opus-5.5(默认)(标题辅助调用): 应同第一档 低 {"controls":{"reasoning":{"effort":"low"}},"thinking":null},标题请求 {"controls":{},"thinking":null}',
   'codepuppy:claude-opus-5.5@中(标题辅助调用): 应同第一档 低 {"controls":{"reasoning":{"effort":"low"}},"thinking":null},标题请求 {"controls":{"reasoning":{"effort":"medium"}},"thinking":null}',
   'codepuppy:claude-opus-5.5@高(标题辅助调用): 应同第一档 低 {"controls":{"reasoning":{"effort":"low"}},"thinking":null},标题请求 {"controls":{"reasoning":{"effort":"high"}},"thinking":null}',
@@ -451,8 +449,9 @@ const NO_ALIAS_FAILURES = [
 const DROPPED_FAILURES = [
   "codepuppy:qwen4-max@关: 引擎拒绝了这次发送(provider.no-route: Variant unavailable for codepuppy/qwen4-max: 关)",
   "codepuppy:qwen4-max@开: 引擎拒绝了这次发送(provider.no-route: Variant unavailable for codepuppy/qwen4-max: 开)",
-  "zhipuai-byok:glm-4.5-air@关: 引擎拒绝了这次发送(provider.no-route: Variant unavailable for zhipuai-byok/glm-4.5-air: 关)",
-  "zhipuai-byok:glm-4.5-air@开: 引擎拒绝了这次发送(provider.no-route: Variant unavailable for zhipuai-byok/glm-4.5-air: 开)",
+  "zhipuai-byok:glm-5.3-flash@低: 引擎拒绝了这次发送(provider.no-route: Variant unavailable for zhipuai-byok/glm-5.3-flash: 低)",
+  "zhipuai-byok:glm-5.3-flash@高: 引擎拒绝了这次发送(provider.no-route: Variant unavailable for zhipuai-byok/glm-5.3-flash: 高)",
+  "zhipuai-byok:glm-5.3-flash@最高: 引擎拒绝了这次发送(provider.no-route: Variant unavailable for zhipuai-byok/glm-5.3-flash: 最高)",
   ...[
     ["低", "low"],
     ["中", "medium"],

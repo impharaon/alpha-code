@@ -216,6 +216,20 @@ describe("buildCodePuppyModelConfig — BYOK direct nodes (only when the key FIL
     expect(Object.keys(p.models).length).toBeGreaterThan(0)
   })
 
+  // #1851/#1852:引擎的原生协议包按 **providerID** 查表(core/src/aisdk-native.ts HOSTS:`moonshotai` / `minimax`),
+  // 而直连节点的引擎 id 是 `<id>-byok` —— 查不到,于是 moonshot / minimax 落到通用 openai-compatible:
+  // MiniMax 少发 `reasoning_split: true`(`<think>` 漏进正文)、Moonshot 的 max_tokens 字段与消息整理走错。
+  // 修法在注入面:这两家的 `package` 直接写原生协议包(上游 `resolve()` 对内置包原样放行),其余仍是 openai-compatible。
+  test("#1852:moonshot / minimax 直连节点注入原生协议包,其余直连节点仍是 aisdk openai-compatible", () => {
+    plantSecret("MOONSHOT_API_KEY", "sk-m")
+    plantSecret("MINIMAX_API_KEY", "sk-x")
+    plantSecret("DEEPSEEK_API_KEY", "sk-d")
+    const providers = engineModelConfig(buildCodePuppyModelConfig(userData, platformInputs)!).providers as Record<string, { package?: string }>
+    expect(providers["moonshot-byok"]?.package).toBe("@opencode/ai/providers/moonshot/chat")
+    expect(providers["minimax-byok"]?.package).toBe("@opencode/ai/providers/minimax/chat")
+    expect(providers["deepseek-byok"]?.package).toBe("aisdk:@ai-sdk/openai-compatible")
+  })
+
   test("zhipuai (catalog BYOK) is openai-compat with the paas/v4 endpoint", () => {
     plantSecret("ZHIPU_API_KEY", "sk-zhipu-xyz")
     const p = buildCodePuppyModelConfig(userData, platformInputs)!.provider["zhipuai-byok"] as any
@@ -767,13 +781,13 @@ describe("REQ-153 #1236:目录 `reasoning` 转发进引擎配置,徽标与引擎
     // REQ-228 #1420 / alpha-platform#565:deepseek-flash 直连 2026-10-31 带图实测 200 ⇒ BYOK 目录 catalog_version 2 取能看图
     // (出处见 docs/runbooks/model-catalog-updates.md §B)。
     expect(deepseek["deepseek-flash"]).toEqual({ name: "deepseek-flash", modalities: { input: ["text", "image"] } })
-    expect(zhipu["glm-5.2"]).toMatchObject({ name: "glm-5.2", reasoning: true })
-    // #1267:glm-4.5-air 的徽标来自 BYOK 目录自己的元数据(下一节逐字判)。
-    expect(zhipu["glm-4.5-air"]).toMatchObject({ name: "glm-4.5-air", reasoning: true })
+    expect(zhipu["glm-5.3"]).toMatchObject({ name: "glm-5.3", reasoning: true })
+    // #1267:glm-5.3-flash 的徽标来自 BYOK 目录自己的元数据(下一节逐字判)。
+    expect(zhipu["glm-5.3-flash"]).toMatchObject({ name: "glm-5.3-flash", reasoning: true })
   })
 
   // REQ-153 #1266:BYOK 段的 `variants` 逐字注入,且与 picker BYOK 行的档位列表同源(byokModelMeta)。
-  // 此前注入不写 variants、picker 写死 `[]` ⇒ 直连 deepseek-v4-pro / glm-5.2 亮着徽标一档都选不到。
+  // 此前注入不写 variants、picker 写死 `[]` ⇒ 直连 deepseek-v4-pro / glm-5.3 亮着徽标一档都选不到。
   // 档位表的 wire 形状按 openai-compatible 写,前提是每个 BYOK 适配器都是 openai-compat(上面那条钉着)——
   // 这里再钉 npm 与平台 provider 逐字相等。`#1556`:元数据只来自 BYOK 目录自己(下一条判「不借平台同名条目」)。
   test("BYOK 段:BYOK 目录自己的 variants 逐字注入;npm 与平台 provider 相同", () => {
@@ -790,7 +804,7 @@ describe("REQ-153 #1236:目录 `reasoning` 转发进引擎配置,徽标与引擎
         if (expected) own++
       }
     }
-    // 空集会让上面的逐项断言空转:deepseek-v4-pro / glm-5.2 / glm-4.5-air 三个直连模型真的拿到了自己的档位。
+    // 空集会让上面的逐项断言空转:deepseek-v4-pro / glm-5.3 / glm-5.3-flash 三个直连模型真的拿到了自己的档位。
     expect(own).toBeGreaterThanOrEqual(3)
   })
 
@@ -823,25 +837,27 @@ describe("REQ-153 #1236:目录 `reasoning` 转发进引擎配置,徽标与引擎
     expect({ name: row.model.name, reasoning: row.reasoning, variants: row.model.variants }).toEqual({ name: "deepseek-v4-pro", reasoning: false, variants: [] })
   })
 
-  // REQ-153 #1267:glm-4.5-air 的徽标 / 档位来自 BYOK 目录自己的逐模型元数据(`byokProviders[].modelMeta`)。上游
-  // transform.options() 对 zhipuai* + openai-compatible 无条件写 thinking:enabled,此前 glm-4.5-air 无徽标、
-  // 零档,请求却锁在思考档;`关` 档(thinking.type=disabled)是用户关掉它的唯一途径,而它要被引擎查到就必须
+  // REQ-153 #1267:BYOK 模型的徽标 / 档位来自 BYOK 目录自己的逐模型元数据(`byokProviders[].modelMeta`)。上游
+  // transform.options() 对 zhipuai* + openai-compatible 无条件写 thinking:enabled,所以目录里凡有 thinking 档的
+  // 模型,`关` 档(thinking.type=disabled)是用户关掉它的唯一途径,而它要被引擎查到就必须
   // 从这里逐字注入(engine provider.ts:1507 把 config variants 与自己派生的表 mergeDeep)。
+  // #1851:BYOK 目录 v4 里智谱两个模型(glm-5.3 / glm-5.3-flash)都改成 reasoningEffort 档(始终思考、没有关档),
+  // 这里以 glm-5.3-flash 为样本逐字判注入;thinking 的 enabled/disabled 值域判据保留在下面的逐槽循环里。
   // 元数据的形状纪律(读它的只有 byokModelMeta,所以这里必须替它把关):
   //   · 键恰好是该 provider 的 models(`#1556` 起每个模型都有自己的元数据,不再借平台同名条目);
   //   · 显式关闭档的 wire 值必须逐字 `disabled`:智谱 2026-09-06 实打,`type` 写错会被上游静默忽略并继续思考(HTTP 仍 200)。
-  test("#1267:glm-4.5-air 的元数据逐字注入(reasoning:true + 开/关);元数据键恰好是 models;关档 wire 值逐字 disabled", () => {
+  test("#1267:glm-5.3-flash 的元数据逐字注入(reasoning:true + 低/高/最高);元数据键恰好是 models;凡有 thinking 档的关档 wire 值逐字 disabled", () => {
     keyEverything()
     const cfg = buildCodePuppyModelConfig(userData, platformInputs)!
     const catalog = getModelCatalog(userData)
     const zhipu = (cfg.provider["zhipuai-byok"] as { models: Record<string, { name: string; reasoning?: boolean; variants?: Record<string, Record<string, unknown>> }> }).models
-    const slot = catalog.byokProviders.find((provider) => provider.id === "zhipuai")!.modelMeta["glm-4.5-air"]!
+    const slot = catalog.byokProviders.find((provider) => provider.id === "zhipuai")!.modelMeta["glm-5.3-flash"]!
     expect(slot).toEqual({
-      name: "GLM-4.5-Air",
+      name: "GLM-5.3-Flash",
       reasoning: true,
-      variants: { 开: { thinking: { type: "enabled" } }, 关: { thinking: { type: "disabled" } } },
+      variants: { 低: { reasoningEffort: "low" }, 高: { reasoningEffort: "high" }, 最高: { reasoningEffort: "max" } },
     })
-    expect(zhipu["glm-4.5-air"]).toEqual({ name: "glm-4.5-air", reasoning: true, variants: slot.variants, modalities: { input: ["text"] } })
+    expect(zhipu["glm-5.3-flash"]).toEqual({ name: "glm-5.3-flash", reasoning: true, variants: slot.variants, modalities: { input: ["text", "image"] } })
 
     let slots = 0
     for (const provider of catalog.byokProviders) {
@@ -900,9 +916,9 @@ describe("REQ-153 #1236:目录 `reasoning` 转发进引擎配置,徽标与引擎
     expect(badged).not.toContain("codepuppy:claude-fable-5.2")
     expect(badged).not.toContain("deepseek-byok:deepseek-flash")
     expect(badged).toContain("codepuppy:glm-5.3")
-    expect(badged).toContain("zhipuai-byok:glm-5.2")
+    expect(badged).toContain("zhipuai-byok:glm-5.3")
     // BYOK 目录的元数据也在同一集合里 —— 平台快照收窄不影响它(它根本不从平台派生,`#1556`)。
-    expect(badged).toContain("zhipuai-byok:glm-4.5-air")
+    expect(badged).toContain("zhipuai-byok:glm-5.3-flash")
   })
 })
 
@@ -1010,25 +1026,25 @@ describe("REQ-153 #1237:档位形状逐腿取自实打表;未实打的模型钉�
       variants: effort(["低", "low"], ["中", "medium"], ["高", "high"], ["最高", "max"]),
       evidence: `${DOC} §3.3:直连 bogus-value → 400、none 真关(与 codepuppy:deepseek-v4-pro 的直连腿同一格读数)`,
     },
-    "zhipuai-byok:glm-5.2": {
-      leg: "zhipu 直连(BYOK 目录自带,byokModelMeta)",
-      variants: effort(["高", "high"], ["最高", "max"]),
-      evidence: `${DOC} §3.1:直连 bogus-value → 400(受理已验),none 仍思考、七值非单调(效果未证)—— #1266 已声明,本票不动;见 ${REACH} §8`,
+    "zhipuai-byok:glm-5.3": {
+      leg: "zhipu 直连(BYOK 目录自带,byokModelMeta;#1851 起取代 glm-5.2)",
+      variants: effort(["低", "low"], ["高", "high"], ["最高", "max"]),
+      evidence: `${SUM}(zhipu:glm-5.3 行):直连只受理 low / high / max,none / minimal / medium / xhigh → 400「始终思考」;thinking 只 enabled。三档就是直连受理域 —— 与 ${CFG} glm-5.3 直连 route 同一组读数`,
     },
-    "zhipuai-byok:glm-4.5-air": {
-      leg: "zhipu 直连(BYOK 目录自带,#1267)",
-      variants: thinking(["关", "disabled"], ["开", "enabled"]),
-      evidence: `${REACH} §5:disabled → 无 reasoning_content、completion 128 → 4;type 写错 → 200 且照常思考(上游不校验)。#1237 把「关」调到第一位:此前「开」在前 ⇒ 标题辅助调用带 thinking:enabled(本判官在未调序的目录上当场点名)`,
+    "zhipuai-byok:glm-5.3-flash": {
+      leg: "zhipu 直连(BYOK 目录自带,#1851;gateway byok-catalog v4 逐字)",
+      variants: effort(["低", "low"], ["高", "high"], ["最高", "max"]),
+      evidence: `${SUM}(zhipu:glm-5.3-flashx 行,**同族兄弟 id**,不是 glm-5.3-flash 本身):直连 low / high / max 受理、其余 → 400「始终思考」。目录里的 id 是 glm-5.3-flash,本机无凭据未对它打过 —— 档位表只是逐字承接网关 BYOK 目录 v4,受理域未对该 id 复核`,
     },
   }
   /** 本机无凭据、一格没打成 ⇒ 显式无档。键同样是引擎侧 id;值 = 为什么没验(不是文法结论,是可达性)。 */
   const UNVERIFIED_TIERLESS: Record<string, string> = {
-    "minimax-byok:MiniMax-M2": "MINIMAX_API_KEY 本机无(alpha-platform .env 与 owner 提供的 key 都没有);上游黑名单族(transform.ts variants() 的 minimax),一格没打",
-    "alibaba-byok:qwen3.8-max": "DASHSCOPE_API_KEY 本机无;且上游 enable_thinking 只对 providerID === \"alibaba-cn\" 严格等号写,alibaba-byok 永不匹配 —— 猜 enable_thinking 会让整个节点报错(票面 Out of scope)",
-    "alibaba-byok:qwen-plus": "同 qwen3.8-max",
-    "alibaba-byok:qwen3-coder-plus": "同 qwen3.8-max",
-    "moonshot-byok:kimi-k3": "MOONSHOT_API_KEY 本机无;上游黑名单族(kimi),一格没打。#1281 起由 kimi-k2 换来 —— 后者上游 2026-05-25 已停用",
-    "moonshot-byok:kimi-k2.6": "MOONSHOT_API_KEY 本机无。#1281 起由 moonshot-v1-128k 换来 —— 后者上游 2026-08-31 已退役",
+    "minimax-byok:MiniMax-M3.1-Flash": "MINIMAX_API_KEY 本机无(alpha-platform .env 与 owner 提供的 key 都没有);平台只打过 OpenRouter 腿,没打过 api.minimaxi.com 直连;上游黑名单族(transform.ts variants() 的 minimax)",
+    "minimax-byok:MiniMax-M3": "同 MiniMax-M3.1-Flash",
+    "alibaba-byok:qwen4-max": "DASHSCOPE_API_KEY 本机无;且上游 enable_thinking 只对 providerID === \"alibaba-cn\" 严格等号写,alibaba-byok 永不匹配 —— 猜 enable_thinking 会让整个节点报错(票面 Out of scope);平台侧 codepuppy:qwen4-max 的档位是 OpenRouter 腿的读数,不借给直连",
+    "alibaba-byok:qwen3.7-plus": "同 qwen4-max",
+    "alibaba-byok:qwen3.8-flash": "同 qwen4-max",
+    "moonshot-byok:kimi-k3.1-pro": "MOONSHOT_API_KEY 本机无;平台只打过 OpenRouter 腿(codepuppy:kimi-k3.1-pro),没打过 api.moonshot.cn 直连;上游黑名单族(kimi)",
   }
   const isOffTier = (options: Record<string, unknown>) =>
     (options.thinking as { type?: unknown } | undefined)?.type === "disabled" || options.reasoningEffort === "none"
@@ -1076,13 +1092,13 @@ describe("REQ-153 #1237:档位形状逐腿取自实打表;未实打的模型钉�
     // 空表会让上面的判据空转:实打表至少覆盖本票三个模型 + #1266/#1267 已声明的那些。
     expect(Object.keys(VERIFIED_TIERS).length).toBeGreaterThanOrEqual(11)
     const alpha = cfg.provider.codepuppy!.models
-    // glm-4.5-air:智谱直连只认 thinking 开关(BYOK 目录自带,平台清单已没有 thinking 形状的模型)。
+    // glm-5.3-flash:智谱直连只受理 low / high / max(始终思考,没有「关」档;BYOK 目录自带,#1851)。
     const zhipu = cfg.provider["zhipuai-byok"]!.models
-    expect(zhipu["glm-4.5-air"]).toEqual({ name: "glm-4.5-air", reasoning: true, variants: { 关: { thinking: { type: "disabled" } }, 开: { thinking: { type: "enabled" } } }, modalities: { input: ["text"] } })
+    expect(zhipu["glm-5.3-flash"]).toEqual({ name: "glm-5.3-flash", reasoning: true, variants: { 低: { reasoningEffort: "low" }, 高: { reasoningEffort: "high" }, 最高: { reasoningEffort: "max" } }, modalities: { input: ["text", "image"] } })
     expect(alpha["qwen4-max"]).toEqual({ name: "Qwen4 Max", reasoning: true, variants: { 关: { reasoningEffort: "none" }, 开: { reasoningEffort: "medium" } }, modalities: { input: ["text"] } })
     expect(alpha["qwen3.7-plus"]).toEqual({ name: "Qwen3.7 Plus", reasoning: true, variants: { 关: { reasoningEffort: "none" }, 开: { reasoningEffort: "medium" } }, modalities: { input: ["text"] } })
-    // 同一模型经不同腿形状不同:GLM 直连只认 thinking,qwen 经 OR 只走 reasoning_effort —— 两者不得互换。
-    expect(Object.keys(zhipu["glm-4.5-air"]!.variants!)).toEqual(["关", "开"])
+    // 同一模型经不同腿受理域不同:GLM 直连始终思考(三档、无「关」),qwen 经 OR 有真关的「关 / 开」—— 两者不得互换。
+    expect(Object.keys(zhipu["glm-5.3-flash"]!.variants!)).toEqual(["低", "高", "最高"])
     expect(Object.keys(alpha["qwen4-max"]!.variants!)).toEqual(["关", "开"])
   })
 
@@ -1098,8 +1114,8 @@ describe("REQ-153 #1237:档位形状逐腿取自实打表;未实打的模型钉�
       pinned++
     }
     expect(pinned).toBe(6)
-    // 平台侧 qwen4-max / qwen3.7-plus 经 OR 有档,直连 alibaba-byok 的是另一组 id(qwen3.8-max / qwen-plus / qwen3-coder-plus),
-    // 不存在同名派生;这里钉住「平台的 qwen 档位没有漏进 alibaba 直连节点」这条不变量。
+    // 平台侧 qwen4-max / qwen3.7-plus 经 OR 有档;BYOK v4 里 alibaba 直连也有同名 id(qwen4-max / qwen3.7-plus / qwen3.8-flash),
+    // 但 BYOK 目录没给它们任何元数据、`#1556` 起也不借平台同名条目;这里钉住「平台的 qwen 档位没有漏进 alibaba 直连节点」这条不变量。
     for (const model of Object.values(cfg.provider["alibaba-byok"]!.models)) expect(model.variants).toBeUndefined()
   })
 
@@ -1108,15 +1124,15 @@ describe("REQ-153 #1237:档位形状逐腿取自实打表;未实打的模型钉�
     const base = buildCodePuppyModelConfig(userData, platformInputs)! as unknown as Injected
     expect(judgeTierProvenance(base)).toEqual([])
 
-    const v1 = clone(base) // v1 票面的形状:按 reasoningEffort 给 GLM(glm-4.5-air)声明档位 —— 直连腿 accepted-and-ignored
-    v1.provider["zhipuai-byok"]!.models["glm-4.5-air"]!.variants = { 高: { reasoningEffort: "high" }, 最高: { reasoningEffort: "max" } }
-    expect(judgeTierProvenance(v1).map((line) => line.split(":").slice(0, 2).join(":"))).toEqual(["zhipuai-byok:glm-4.5-air"])
+    const v1 = clone(base) // 给 GLM 直连声明它不受理的档位(medium:直连只受理 low / high / max,其余 → 400「始终思考」)
+    v1.provider["zhipuai-byok"]!.models["glm-5.3"]!.variants = { 中: { reasoningEffort: "medium" }, 最高: { reasoningEffort: "max" } }
+    expect(judgeTierProvenance(v1).map((line) => line.split(":").slice(0, 2).join(":"))).toEqual(["zhipuai-byok:glm-5.3"])
     expect(judgeTierProvenance(v1)[0]).toContain("≠ 实打表")
 
     const guessed = clone(base) // 照 models.dev 文案给 MiniMax 直连补档
-    guessed.provider["minimax-byok"]!.models["MiniMax-M2"] = { name: "MiniMax-M2", reasoning: true, variants: { 开: { thinking: { type: "enabled" } } } }
+    guessed.provider["minimax-byok"]!.models["MiniMax-M3"] = { name: "MiniMax-M3", reasoning: true, variants: { 开: { thinking: { type: "enabled" } } } }
     const guessedFailures = judgeTierProvenance(guessed)
-    expect(guessedFailures.map((line) => line.split(":").slice(0, 2).join(":"))).toEqual(["minimax-byok:MiniMax-M2", "minimax-byok:MiniMax-M2"])
+    expect(guessedFailures.map((line) => line.split(":").slice(0, 2).join(":"))).toEqual(["minimax-byok:MiniMax-M3", "minimax-byok:MiniMax-M3"])
     expect(guessedFailures.some((line) => line.includes("没有实打记录"))).toBe(true)
     expect(guessedFailures.some((line) => line.includes("本机未实打"))).toBe(true)
 
@@ -1124,8 +1140,8 @@ describe("REQ-153 #1237:档位形状逐腿取自实打表;未实打的模型钉�
     typo.provider.codepuppy!.models["qwen4-max"]!.variants = { 关: { reasoningEffort: "off" }, 开: { reasoningEffort: "medium" } }
     expect(judgeTierProvenance(typo).map((line) => line.split(":").slice(0, 2).join(":"))).toEqual(["codepuppy:qwen4-max"])
 
-    const reordered = clone(base) // 开排第一 ⇒ 标题辅助调用会带 thinking:enabled
-    reordered.provider["zhipuai-byok"]!.models["glm-4.5-air"]!.variants = { 开: { thinking: { type: "enabled" } }, 关: { thinking: { type: "disabled" } } }
+    const reordered = clone(base) // 开排第一 ⇒ 标题辅助调用会带上「开」档的参数(qwen4-max 有真关的「关」档)
+    reordered.provider.codepuppy!.models["qwen4-max"]!.variants = { 开: { reasoningEffort: "medium" }, 关: { reasoningEffort: "none" } }
     const reorderedFailures = judgeTierProvenance(reordered)
     expect(reorderedFailures.length).toBe(2) // 逐字不等(顺序也是表的一部分)+ 关档不在第一位
     expect(reorderedFailures.some((line) => line.includes("smallOptions"))).toBe(true)
@@ -1211,11 +1227,16 @@ describe("REQ-228 #1420:直连 / 平台 / 自定义三段的图片输入能力",
     expect(total).toBeGreaterThanOrEqual(20)
     // 手写,抄自 models.dev 2026-09-23(alibaba-cn / moonshotai-cn 同名模型的 modalities.input 含 image);deepseek-flash
     // 取 2026-10-31 直连带图实测(200,alpha-platform#565,runbook §B)。
+    // #1851:BYOK 目录 v4(alpha-platform packages/gateway/src/byok-catalog.json,catalog_version 4)逐字承接。
     expect(image.sort()).toEqual([
-      "alibaba-byok/qwen3.8-max",
+      "alibaba-byok/qwen3.7-plus",
+      "alibaba-byok/qwen3.8-flash",
+      "alibaba-byok/qwen4-max",
       "deepseek-byok/deepseek-flash",
-      "moonshot-byok/kimi-k2.6",
-      "moonshot-byok/kimi-k3",
+      "minimax-byok/MiniMax-M3",
+      "minimax-byok/MiniMax-M3.1-Flash",
+      "moonshot-byok/kimi-k3.1-pro",
+      "zhipuai-byok/glm-5.3-flash",
     ])
     expect(Object.keys((cfg.provider.codepuppy as { models: Models }).models)).toContain("claude-sonnet-5.5")
   })
@@ -1224,11 +1245,15 @@ describe("REQ-228 #1420:直连 / 平台 / 自定义三段的图片输入能力",
     keyEverything()
     pinByok((doc) => {
       const moonshot = doc.providers.find((p) => p.id === "moonshot")!
-      moonshot.models = moonshot.models.map((m) => ({ ...m, image_input: m.id === "kimi-k2.6" })) as never
+      moonshot.models = moonshot.models.map((m) => ({ ...m, image_input: false })) as never
+      const zhipu = doc.providers.find((p) => p.id === "zhipuai")!
+      zhipu.models = zhipu.models.map((m) => ({ ...m, image_input: m.id === "glm-5.3" })) as never
     })
-    const models = (buildCodePuppyModelConfig(userData, platformInputs)!.provider["moonshot-byok"] as { models: Models }).models
-    expect(models["kimi-k3"]!.modalities).toEqual({ input: ["text"] })
-    expect(models["kimi-k2.6"]!.modalities).toEqual({ input: ["text", "image"] })
+    const provider = buildCodePuppyModelConfig(userData, platformInputs)!.provider as Record<string, { models: Models }>
+    // 出货目录里 kimi-k3.1-pro 能看图、glm-5.3 不能;已应用目录翻转后,注入跟着翻转(不是硬编码)。
+    expect(provider["moonshot-byok"]!.models["kimi-k3.1-pro"]!.modalities).toEqual({ input: ["text"] })
+    expect(provider["zhipuai-byok"]!.models["glm-5.3"]!.modalities).toEqual({ input: ["text", "image"] })
+    expect(provider["zhipuai-byok"]!.models["glm-5.3-flash"]!.modalities).toEqual({ input: ["text"] })
   })
 
   test("自定义节点:providers.add 带 imageInput ⇒ 真源逐字记下(去空白去重)、注入只给声明的那个 image;不在 models 里的 id ⇒ 拒,钥匙与真源都不动", async () => {

@@ -23,6 +23,8 @@ export type ByokProvider = {
   compat: "openai" | "anthropic"
   baseURL: string
   keyEnv: string
+  /** 适配器表给的引擎原生协议包(见 byok-adapters.ts `nativePackage`);缺省 = 按 `compat` 走 aisdk 通用包。 */
+  nativePackage?: string
   /** 品牌(BYOK 目录 provider 的 `brand`),picker 据它出图标(alpha-code#1558)。 */
   brand: string
   models: string[]

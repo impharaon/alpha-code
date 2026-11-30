@@ -185,7 +185,7 @@ describe("已应用目录 → picker 两组", () => {
 })
 
 // REQ-153 #1266:BYOK 行的档位与 sidecar 注入同一派生(byokModelMeta)。
-// 此前这里写死 `variants: []` —— 直连 deepseek-v4-pro / glm-5.2 亮着徽标却一档都选不到。
+// 此前这里写死 `variants: []` —— 直连 deepseek-v4-pro / glm-5.3 亮着徽标却一档都选不到。
 // REQ-237 `#1556`:徽标 / 档位 / 展示名只来自 BYOK 目录自己的逐模型元数据,不再借平台同名条目。
 describe("BYOK 行的推理档位只从 BYOK 目录派生(#1266 / #1267 / `#1556`)", () => {
   test("有徽标的直连模型列出 BYOK 目录给的档位;未标推理的直连模型零档", () => {
@@ -197,7 +197,7 @@ describe("BYOK 行的推理档位只从 BYOK 目录派生(#1266 / #1267 / `#1556
       return catalog.byokProviders.find((provider) => provider.id === providerID)?.modelMeta[id!]
     }
     expect(Object.keys(own("deepseek:deepseek-v4-pro")?.variants ?? {}).length).toBeGreaterThan(0) // 夹具自证:目录真有档位
-    expect(Object.keys(own("zhipuai:glm-4.5-air")?.variants ?? {}).length).toBeGreaterThan(0)
+    expect(Object.keys(own("zhipuai:glm-5.3-flash")?.variants ?? {}).length).toBeGreaterThan(0)
     for (const row of actual) {
       const expected = Object.keys(own(row.key)?.variants ?? {})
       expect({ key: row.key, variants: row.model.variants }).toEqual({ key: row.key, variants: expected })
@@ -206,11 +206,11 @@ describe("BYOK 行的推理档位只从 BYOK 目录派生(#1266 / #1267 / `#1556
     }
     expect(actual.find((row) => row.key === "deepseek:deepseek-v4-pro")?.model.variants).toEqual(["低", "中", "高", "最高"])
     expect(actual.find((row) => row.key === "deepseek:deepseek-flash")?.model.variants).toEqual([])
-    const air = actual.find((row) => row.key === "zhipuai:glm-4.5-air")!
-    expect({ reasoning: air.reasoning, name: air.model.name, variants: air.model.variants, providerID: air.model.providerID }).toEqual({
+    const flash = actual.find((row) => row.key === "zhipuai:glm-5.3-flash")!
+    expect({ reasoning: flash.reasoning, name: flash.model.name, variants: flash.model.variants, providerID: flash.model.providerID }).toEqual({
       reasoning: true,
-      name: "GLM-4.5-Air",
-      variants: ["关", "开"], // #1237:关在第一位 —— 上游 smallOptions() 把档位表第一项喂给标题辅助调用
+      name: "GLM-5.3-Flash",
+      variants: ["低", "高", "最高"], // #1851:BYOK 目录 v4 —— 智谱直连始终思考,没有「关」档
       providerID: byokEngineId("zhipuai"),
     })
   })
@@ -222,11 +222,11 @@ describe("BYOK 行的推理档位只从 BYOK 目录派生(#1266 / #1267 / `#1556
     expect(withModelVariant(projected, "不存在").variant).toBeUndefined()
     // 无目录(冷启动首次投影)时仍是空档,不发明。
     expect(composerModelFromRef({ providerID: byokEngineId("deepseek"), id: "deepseek-v4-pro" }, null).variants).toEqual([])
-    // #1267:glm-4.5-air 的会话投影从 BYOK 目录拿档位 —— 否则进会话后 chip 又变回「不支持」。
-    expect(composerModelFromRef({ providerID: byokEngineId("zhipuai"), id: "glm-4.5-air", variant: "关" }, catalog)).toMatchObject({
-      name: "glm-4.5-air",
-      variants: ["关", "开"], // #1237:关在第一位 —— 上游 smallOptions() 把档位表第一项喂给标题辅助调用
-      variant: "关",
+    // #1267:glm-5.3-flash 的会话投影从 BYOK 目录拿档位 —— 否则进会话后 chip 又变回「不支持」。
+    expect(composerModelFromRef({ providerID: byokEngineId("zhipuai"), id: "glm-5.3-flash", variant: "高" }, catalog)).toMatchObject({
+      name: "glm-5.3-flash",
+      variants: ["低", "高", "最高"],
+      variant: "高",
     })
   })
 })
@@ -560,9 +560,9 @@ describe("品牌图标:品牌从目录来,经固定映射落到现有图标集(#
 
   test("AC4 模型按钮的品牌与行同源:平台 / 直连 BYOK 取目录品牌,自定义节点 / 未选 / 目录未到为中性", () => {
     expect(modelBrandOf({ providerID: catalog.platformProvider.id, id: "qwen4-max" }, catalog)).toBe("qwen")
-    expect(modelBrandOf({ providerID: byokEngineId("zhipuai"), id: "glm-5.2" }, catalog)).toBe("zhipu")
+    expect(modelBrandOf({ providerID: byokEngineId("zhipuai"), id: "glm-5.3" }, catalog)).toBe("zhipu")
     expect(modelBrandOf({ providerID: "office-gateway", id: "qwen2.5-72b-instruct" }, catalog)).toBeUndefined()
-    expect(modelBrandOf({ providerID: "zhipuai", id: "glm-5.2" }, catalog)).toBeUndefined()
+    expect(modelBrandOf({ providerID: "zhipuai", id: "glm-5.3" }, catalog)).toBeUndefined()
     expect(modelBrandOf(null, catalog)).toBeUndefined()
     expect(modelBrandOf({ providerID: catalog.platformProvider.id, id: "qwen4-max" }, null)).toBeUndefined()
   })

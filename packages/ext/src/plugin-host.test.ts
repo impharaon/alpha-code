@@ -495,16 +495,17 @@ it.live("P5:直连 BYOK 节点按逐模型实读上限抬(同一 provider 的两
   Effect.gen(function* () {
     env({})
     const ZHIPU = "https://open.bigmodel.cn/api/paas/v4"
-    yield* activate(providerPlugin("zhipuai-byok", ZHIPU, "glm-5.2", "glm-4.5-air"))
-    yield* activate(providerPlugin("my-own", "https://my.proxy.example/v1", "glm-5.2"))
+    yield* activate(providerPlugin("zhipuai-byok", ZHIPU, "glm-5.3", "glm-5.3-flash"))
+    yield* activate(providerPlugin("my-own", "https://my.proxy.example/v1", "glm-5.3"))
     yield* activate(providerPlugin("codepuppy", "https://gateway.codepuppy.test/v1", "route-a"))
     yield* activate(CodePuppyExt)
     const hooks = yield* PluginHooks.Service
     const cap = (providerID: string, id: string) =>
       hooks.trigger("session", "context", contextEvent([], { providerID, id })).pipe(Effect.map((event) => event.options.maxTokens))
-    expect(yield* cap("zhipuai-byok", "glm-5.2")).toBe(131072)
-    expect(yield* cap("zhipuai-byok", "glm-4.5-air")).toBe(98304)
-    expect(yield* cap("my-own", "glm-5.2")).toBe(32000)
+    expect(yield* cap("zhipuai-byok", "glm-5.3")).toBe(131072)
+    // 同一 provider 里没有读数的模型(glm-5.3-flash)保持上游 32000,不借 glm-5.3 的数。
+    expect(yield* cap("zhipuai-byok", "glm-5.3-flash")).toBe(32000)
+    expect(yield* cap("my-own", "glm-5.3")).toBe(32000)
     expect(yield* cap("zhipuai-byok", "not-in-catalog")).toBe(32000)
     expect(yield* cap("codepuppy", "route-a")).toBe(32000)
   }),

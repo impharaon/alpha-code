@@ -16,7 +16,8 @@ import { buildFenceAddon } from "../../scripts/build-fence-addon"
 import { mockElectron } from "../../test-component/electron-mock"
 import { scriptedModel, textOf } from "../../test-component/codepuppy-engine"
 import { LOCAL_SIDECAR_SERVER_KEY, renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
-import { planConfigFence, planCredentialStores, planProcessFence } from "./process-fence-plan"
+import { planConfigFence, planCredentialStores, planProcessFence, planProtectedLocations } from "./process-fence-plan"
+import { documentRuntimeLocations } from "./document-runtime"
 import { trialCompileProfile } from "./process-fence-compile"
 import { credentialStores } from "./codepuppy-secret-files"
 import { toV1PermissionRequest } from "../engine-adapter/opencode2/v1-shapes"
@@ -28,6 +29,11 @@ const run = process.env.CODEPUPPY_APPROVAL_TEST_ROOT!
 // none of them under another's writable root, so every refusal below is the fence's own.
 const P = join(run, "project"), install = join(run, "engine-install"), home = join(run, "home"), stateRoot = join(run, "state"), userData = join(run, "main-user-data")
 const userConfig = join(run, "user-config", "opencode")
+// SPEC v9 BR-12: the engine's userData (W3, `install`) holds a prepared LibreOffice runtime; the profile carries its deny as
+// RT2 builds it (that server.ts passes it is process-fence-wiring.test.ts's evidence 1a on the default production planner).
+const documentRuntime = documentRuntimeLocations(install)
+const runtimeApp = join(documentRuntime.programs, "darwin-arm64", "26.8.3", "LibreOffice")
+const runtimeFonts = join(runtimeApp, "Contents", "Resources", "fonts", "truetype")
 const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`
 const log: string[] = []
 const appEvents = new EventEmitter()
@@ -133,6 +139,9 @@ beforeAll(async () => {
   for (const directory of [P, install, home, stateRoot, userData, join(install, "home"), join(run, "self-check-outside"), join(stateRoot, "env/dev")]) mkdirSync(directory, { recursive: true })
   // AC-14: an entry that already exists directly in the test HOME (v8: not a new path).
   writeFileSync(join(home, "existing.txt"), "keep\n")
+  mkdirSync(runtimeFonts, { recursive: true })
+  writeFileSync(join(runtimeFonts, "Alef-Bold.ttf"), "bundled font")
+  writeFileSync(join(P, "NotoSansSC-Regular.otf"), "assistant font")
   // The run root sits inside this repository's worktree. The project is its own repository, as a user's project is, so the
   // engine's project root is P and the test HOME is outside it: the write tool asks before writing there (BR-08).
   execFileSync("git", ["init", "-q"], { cwd: P })
@@ -150,12 +159,12 @@ beforeAll(async () => {
   addon = buildFenceAddon({ out: join(run, "codepuppy-fence/codepuppy_fence.node"), buildId: `refused-write-${Date.now()}` }).out
   const roots = resolveEngineRoots({}, home)
   fenceSet = planConfigFence({ userDataPath: install, appStateRoot: stateRoot, codepuppyGlobalRoot: join(install, "state/env/dev"), engineConfigDirectory: userConfig, roots }, { realpath: (path) => realpathSync.native(path), mkdirp: (path) => { mkdirSync(path, { recursive: true }) } })
-  const profile = renderProcessFenceProfile({ workspaces: [P], codepuppyGlobalRoot: join(install, "state/env/dev"), userDataPath: install, stateHome: join(install, "state"), roots, egressProxyPort: modelProxy.port!, configFence: fenceSet.configFence, homebrewFence: [], credentialStores: planCredentialStores(credentialStores({ userDataPath: install }), { realpath: (path) => realpathSync.native(path) }) })
+  const profile = renderProcessFenceProfile({ workspaces: [P], codepuppyGlobalRoot: join(install, "state/env/dev"), userDataPath: install, stateHome: join(install, "state"), roots, egressProxyPort: modelProxy.port!, configFence: fenceSet.configFence, homebrewFence: planProtectedLocations([{ kind: "subpath", path: documentRuntime.programs }], undefined, { realpath: (path) => realpathSync.native(path) }).configFence.filter((rule) => rule.kind !== "dat-files"), credentialStores: planCredentialStores(credentialStores({ userDataPath: install }), { realpath: (path) => realpathSync.native(path) }) })
   // The production sidecar host routes the ext's messages (R6 here); hub routes are not exercised in this scenario.
   const codepuppySidecar = createCodePuppySidecarHost({
     view: undefined as never, requests: undefined as never, installName: () => undefined,
     packageAuthorization: async () => ({ ok: false, reason: "not in this scenario" }), searchSources: async () => { throw new Error("not in this scenario") }, install: async () => { throw new Error("not in this scenario") },
-    reloads: { attach: () => () => {}, locationReady: () => {}, receiveReport: () => {} } as never, log: (line) => { log.push(line) },
+    reloads: { attach: () => () => {}, locationReady: () => {}, receiveReport: () => {} } as never, languageStatusChanged: () => {}, log: (line) => { log.push(line) },
   })
   codepuppySidecarHost = codepuppySidecar
   fixedProfile = profile
@@ -182,7 +191,7 @@ async function boot() {
     },
     fork: ((_file: string, _args: string[], options: { env: Record<string, string> }) => {
       const peer = new EventEmitter() as EventEmitter & { pid: number; stdout: unknown; stderr: unknown; postMessage: (message: unknown) => void; kill: () => void }
-      child = fork(join(import.meta.dir, "../../native/codepuppy-fence/test/project-writable-engine.fixture.ts"), [], { execPath: process.execPath, env: { ...options.env, HOME: join(install, "home"), TMPDIR: install, CODEPUPPY_WRITABLE_ENGINE_ROOT: install, CODEPUPPY_WRITABLE_A: P, CODEPUPPY_WRITABLE_OUTSIDE: join(run, "self-check-outside"), CODEPUPPY_WRITABLE_MODEL_URL: `http://127.0.0.1:${modelProxy.port}/v1`, CODEPUPPY_WRITABLE_PARENT_PORT: "1", CODEPUPPY_WRITABLE_DIRECTORY_ACCESS: "1" }, stdio: ["ignore", "pipe", "pipe", "ipc"] })
+      child = fork(join(import.meta.dir, "../../native/codepuppy-fence/test/project-writable-engine.fixture.ts"), [], { execPath: process.execPath, env: { ...options.env, HOME: join(install, "home"), TMPDIR: install, CODEPUPPY_WRITABLE_ENGINE_ROOT: install, CODEPUPPY_WRITABLE_A: P, CODEPUPPY_WRITABLE_OUTSIDE: join(run, "self-check-outside"), CODEPUPPY_WRITABLE_MODEL_URL: `http://127.0.0.1:${modelProxy.port}/v1`, CODEPUPPY_WRITABLE_PARENT_PORT: "1" }, stdio: ["ignore", "pipe", "pipe", "ipc"] })
       peer.pid = child.pid!
       peer.stdout = child.stdout; peer.stderr = child.stderr
       child.stdout?.on("data", (chunk) => { childLogs.push(String(chunk)) })
@@ -301,6 +310,24 @@ test("a background command asks nothing while it runs; its result asks when it r
   expect(read).toContain("Operation not permitted")
   await api("POST", `/api/experimental/session/${sessionID}/wait`)
 }, 120_000)
+
+// SPEC v9 AC-15 (design v8 §6 evidence 3): the prepared LibreOffice runtime answers `protected` (R6), so neither entry offers
+// a card: the command gets the stop instruction after the kernel refuses it, the write tool is refused before it writes.
+for (const agent of ["build", "codepuppy-ask"] as const) test(`${agent === "build" ? "全部批准" : "请求审批"}: copying a font into the prepared LibreOffice runtime and the write tool writing there offer no card; nothing is written`, async () => {
+  const edit = join(runtimeApp, "Contents", "Resources", `edit-${agent}.txt`)
+  const copied = await turn(await session(agent), call(`cp ${quote(join(P, "NotoSansSC-Regular.otf"))} ${quote(`${runtimeFonts}/`)}`), () => "once")
+  // 请求审批: only the command's own card.
+  expect(copied.cards.map((card) => card.action === "external_directory" ? "folder" : "command")).toEqual(agent === "build" ? [] : ["command"])
+  expect(copied.tools[0]).toContain("Operation not permitted")
+  expect(copied.tools[0]).toContain(WRITE_REFUSED_NOTE)
+  expect(copied.tools[0]).not.toContain(WRITE_APPROVED_RETRY_NOTE)
+  expect(readdirSync(runtimeFonts)).toEqual(["Alef-Bold.ttf"])
+  const written = await turn(await session(agent), write(edit, "x"), () => "once")
+  writeFileSync(join(run, `runtime-write-${agent}.json`), JSON.stringify({ cards: written.cards.map((card) => card.action), tools: written.tools }, null, 2))
+  expect(written.cards.filter((card) => card.action === "external_directory")).toEqual([])
+  expect(written.tools[0]).toContain("Permission denied: external_directory")
+  expect(existsSync(edit)).toBe(false)
+}, 180_000)
 
 // ── SPEC v8 AC-14 (design v7 §6 evidence 1–12): a new folder or file directly in main's HOME ──────────────────────────────
 const stopOnFolderCard = (request: Request) => (request.action === "external_directory" ? "reject" : "once")

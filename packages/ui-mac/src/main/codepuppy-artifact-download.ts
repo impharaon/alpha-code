@@ -246,7 +246,7 @@ async function* bodyChunks(body: ReadableStream<Uint8Array>, idleMs?: number): A
   const reader = body.getReader()
   try {
     for (;;) {
-      let r: ReadableStreamReadResult<Uint8Array>
+      let r: Awaited<ReturnType<typeof reader.read>>
       if (idleMs === undefined) {
         r = await reader.read()
       } else {

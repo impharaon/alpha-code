@@ -106,6 +106,7 @@ import { attributeConnectorEgress, isConnectorAttributionHeader } from "./connec
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { openDocumentGeneration } from "./document-generation"
 import { documentBootstrap } from "./document-resources"
+import { documentRuntimeLocations } from "./document-runtime"
 import { readPinnedFiles } from "./pinned-files"
 
 export type HealthCheck = { wait: Promise<void> }
@@ -458,7 +459,12 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
   const userLocations = planUserWritableLocations(locationInput)
   if (userLocations.excluded.length) getLogger()?.warn(`process fence: excluded fixed writable locations ${JSON.stringify(userLocations.excluded)}`)
   const helperProtection = planProtectedLocations([{ kind: "literal", path: packageManagerHelperPath(initial.addonPath) }], undefined, { realpath: realpathSync.native }).configFence.filter((rule) => rule.kind !== "dat-files")
-  const plan = makePlan([...protectedInstallations, ...helperProtection], userLocations.rules)
+  // SPEC v9 BR-12 (design v8 RT2): the prepared LibreOffice runtime, its staging copies and the versions prepared later are
+  // main's own program identity, like the helper; main pre-creates the folder because planProtectedLocations needs its parent.
+  const { programs } = documentRuntimeLocations(input.userDataPath)
+  mkdirSync(programs, { recursive: true })
+  const runtimeProtection = planProtectedLocations([{ kind: "subpath", path: programs }], undefined, { realpath: realpathSync.native }).configFence.filter((rule) => rule.kind !== "dat-files")
+  const plan = makePlan([...protectedInstallations, ...helperProtection, ...runtimeProtection], userLocations.rules)
   const cancellation = new AbortController()
   // The Go query and main's own helper commands run under this generation's profile and command environment.
   const generation: ShellProbeFenceContext = { profile: plan.profile, env: originalEnv, roots: { ...roots, stateHome: plan.roots.stateHome, engineConfigDirectory: input.engineConfigDirectory } }

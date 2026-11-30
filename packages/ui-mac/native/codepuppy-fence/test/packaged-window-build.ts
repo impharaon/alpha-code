@@ -20,7 +20,13 @@ export async function runPackagedWindowProof(input: { appDir: string; run: strin
   const require = createRequire(join(ui, "package.json"))
   const builder = createRequire(require.resolve("electron-builder/package.json"))
   const lib = createRequire(builder.resolve("app-builder-lib/package.json"))
-  const asar = lib("@electron/asar") as typeof import("@electron/asar")
+  // electron-builder's own @electron/asar (not a ui-mac dependency): only the calls below, as @electron/asar 3.x declares them.
+  const asar = lib("@electron/asar") as {
+    extractAll(archivePath: string, dest: string): void
+    createPackageWithOptions(src: string, dest: string, options: { unpackDir?: string }): Promise<unknown>
+    uncacheAll(): void
+    getRawHeader(archivePath: string): { headerString: string }
+  }
   const command = (name: string, executable: string, args: string[], env = process.env) => {
     const result = spawnSync(executable, args, { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] })
     const safe = `${result.stdout ?? ""}${result.stderr ?? ""}`

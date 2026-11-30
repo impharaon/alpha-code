@@ -111,10 +111,11 @@ beforeEach(async () => {
     onWritableChanged: (change) => { changed.push(change) },
   })
   await spawnGeneration()
-  registerIpcHandlers({ isAppRenderer: (id) => id === 1, directoryWrites: createDirectoryWriteApproval({
+  registerIpcHandlers({ isAppRenderer: (id: number) => id === 1, directoryWrites: createDirectoryWriteApproval({
     eligibility: { homeDir: join(run, "home"), appStateRoot: join(run, "state"), configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: () => true }, tracker, sidecar: () => listener,
-    current: async () => toV1PermissionRequest({ ...sample.frame.data, action: "external_directory", resources: [join(run,"B/*")], save: [join(run,"B/*")], metadata: { directoryAccess: { access: "write", targets: [{ absolute: join(run,"B/a"), directory: join(run,"B") }] } } }),
-  }), fenceWorkspaces: tracker, probeWorkspaceWrite: probe, grantWorkspaceWrite: async (input) => { await tracker.grantWrite(input, listener) },
+    // The sampled JSON widens the source tag to string; it is the tool source.
+    current: async () => toV1PermissionRequest({ ...sample.frame.data, source: { ...sample.frame.data.source, type: "tool" }, action: "external_directory", resources: [join(run,"B/*")], save: [join(run,"B/*")], metadata: { directoryAccess: { access: "write", targets: [{ absolute: join(run,"B/a"), directory: join(run,"B") }] } } }),
+  }), fenceWorkspaces: tracker, probeWorkspaceWrite: probe, grantWorkspaceWrite: async (input: Parameters<typeof tracker.grantWrite>[0]) => { await tracker.grantWrite(input, listener) },
     updater: { subscribe: () => () => {} },
   } as unknown as Parameters<typeof registerIpcHandlers>[0])
 })

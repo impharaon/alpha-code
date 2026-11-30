@@ -19,6 +19,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, expect, mock, test } from "bun:test"
+import { fetchStub } from "./fetch-stub"
 import type { CodePuppyPackageEnvelopeV1, PackageProfilePayloadV1 } from "../src/shared/host-extension-package-contract/decoder"
 
 type IpcHandler = (event: { sender: { id: number } }, ...args: unknown[]) => unknown
@@ -115,7 +116,7 @@ mock.module("../src/main/ext-mcp-activation", () => ({
 }))
 
 const originalFetch = globalThis.fetch
-globalThis.fetch = (async () => new Response(payloadBytes, { status: 200 })) as typeof fetch
+globalThis.fetch = fetchStub(async () => new Response(payloadBytes, { status: 200 }))
 
 const { initCodePuppyEnvironment, getCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
 const { LOCAL_PACKAGE_READ_CHANNELS, GATED_WRITE_CHANNELS } = await import("../src/main/ext-write-channels")

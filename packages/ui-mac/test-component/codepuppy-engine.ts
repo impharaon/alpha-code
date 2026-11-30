@@ -15,7 +15,8 @@ import { injectCodePuppyConfig } from "../src/main/codepuppy-config-injection"
 import { writeEngineConfigForFork } from "../src/main/engine-explicit-config"
 import { secretFilePath, secretFileRef } from "../src/main/codepuppy-secret-files"
 import { handOverCredentials, startCredentials } from "./credential-table"
-import { buildHubRequestReply, buildHubViewReply, buildNativeFileSyncReply, buildPackageManagerControlReply, buildSourcesSearchReply, parseNativeFileSync } from "../src/main/codepuppy-sidecar-messages"
+import { buildHubRequestReply, buildHubViewReply, buildNativeFileSyncReply, buildPackageManagerControlReply, buildSourcesSearchReply, buildWriteScopeReply, parseNativeFileSync, parseWriteScopeRequest } from "../src/main/codepuppy-sidecar-messages"
+import { plannedWritableTarget } from "../src/main/process-fence-plan"
 import type { EngineFetch } from "../src/main/in-process-engine"
 import { engineProjectTrust } from "../src/main/engine-project-trust"
 import { projectTrustIdentity } from "../src/main/project-trust-truth"
@@ -23,9 +24,9 @@ import { recordProjectTrustDecision } from "../src/main/project-trust-truth-writ
 import { reconcileSkillsDerivation, skillsEnabledPath } from "../src/main/ext-receipt-v2"
 import { createNativeSources } from "../src/main/native-sources"
 import { sidecarNativeSources } from "../src/main/sidecar-native-sources"
-import { installPreparedShellSeam } from "./prepared-shell-seam"
+import { installEngineBuildRewrites } from "./engine-build-rewrites"
 
-installPreparedShellSeam()
+installEngineBuildRewrites()
 
 /** 真 stdio MCP 服务器(#1563 的夹具):列一个 `echo`,`CODEPUPPY_MCP_CALL_LOG` 记下每次 tools/call。 */
 export const MCP_FIXTURE = path.resolve(import.meta.dir, "../../core/test/fixture/codepuppy-mcp-startup-stdio.ts")
@@ -119,6 +120,8 @@ function fakeMainPort() {
                   ? buildPackageManagerControlReply(message.id, { ok: false, error: "unavailable" })
                 : message.type === "codepuppy.package.source"
                   ? await nativeSyncReply(message)
+                : message.type === "codepuppy.write-scope.request"
+                  ? writeScopeReplyWithoutFence(message)
                   : undefined
         if (reply) for (const listener of listeners) listener({ data: reply })
       }),
@@ -142,6 +145,16 @@ export function testNativeMain() {
     requestReload: () => {},
     log: () => {},
   }))
+}
+// The engine's R5 directory-access facts reach the ext, which asks main for the write scope; main answers a generation without
+// the process fence as server.ts's readWriteScope does: every target is "no-fence", so the engine's own decision stands.
+function writeScopeReplyWithoutFence(message: unknown) {
+  const request = parseWriteScopeRequest(message)
+  if (!request) return
+  return buildWriteScopeReply(request.id, {
+    revision: 0,
+    targets: request.targets.map((target) => ({ absolute: target.absolute, outcome: "no-fence" as const, realDirectory: plannedWritableTarget(target.directory, fs.realpathSync.native).target, kind: "directory" as const })),
+  })
 }
 async function nativeSyncReply(message: unknown) {
   const sync = parseNativeFileSync(message)

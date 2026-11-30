@@ -60,7 +60,8 @@ beforeAll(async () => {
   await build({
     configFile: false,
     logLevel: "silent",
-    plugins: [appPlugin.at(-1)!],
+    // @opencode-ai/app/vite is typed against its own vite copy; its last entry is the Solid plugin.
+    plugins: [(appPlugin as unknown as import("vite").PluginOption[]).at(-1)],
     build: {
       emptyOutDir: true,
       outDir: runtimeDirectory,

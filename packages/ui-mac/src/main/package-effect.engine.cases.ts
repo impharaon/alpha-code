@@ -8,8 +8,8 @@ import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
 import { createPluginSources } from "./plugin-sources"
 import { createSourceInstaller, installCatalogFromSource } from "./install-from-source"
 import { buildEngineServerOptions } from "./engine-server-options"
+import type { JsonValue } from "@opencode/client"
 import { engineClient } from "./engine-client"
-import { makeRecoveryGate } from "./ext-recovery-gate"
 import { applyMcpWritePolicy } from "./ext-mcp-policy"
 import { collectLegacyMcpRefPathsStrict, gcMcpSecretsAgainstConfig, mcpConfigTruthPath, readMcpLeafStrict } from "./ext-config"
 import type { PlannerDeps } from "./ext-install-planner"
@@ -53,7 +53,7 @@ async function harness(name: string, scoped: boolean) {
   const awaitServer = async () => { if (!connection) throw Error("engine not started"); return connection }
   const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer, directory: () => slot.projectDirectory, userDataPath: () => join(sandbox.root, name) })
   const apply = (packageId: string) => converge(managedMcpNamesOf(root, packageId))
-  const install = createSourceInstaller({ ...planner, casBaseRoot: () => join(sandbox.root, name, "state"), environment: () => "dev", userDataPath: join(sandbox.root, name), sources, gate: makeRecoveryGate(() => ({})), catalogInstall: async () => { throw Error("empty catalog") }, activateMcp: (packageId) => apply(packageId), reloadSkills: () => {}, removeDeparting: () => {} })
+  const install = createSourceInstaller({ ...planner, casBaseRoot: () => join(sandbox.root, name, "state"), environment: () => "dev", userDataPath: join(sandbox.root, name), sources, catalogInstall: async () => { throw Error("empty catalog") }, activateMcp: (packageId) => apply(packageId), reloadSkills: () => {}, removeDeparting: () => {} })
   const candidate = (await sources.searchSources("frontend-design")).candidates.find((row) => row.source === "claude-marketplace")!
   const installed = await install({ requestId: "effect_" + name, source: { kind: "candidate", candidateId: candidate.id }, effect: scoped ? { kind: "project", directory: slot.projectDirectory } : { kind: "all-projects" }, via: "chat" })
   expect(installed.ok).toBe(true)
@@ -82,13 +82,13 @@ export default {id:"test.package-effect",setup:async(ctx)=>{
   const previous = process.cwd()
   process.chdir(slot.projectDirectory)
   const { startEngine } = await import("../../engine/engine-embed")
-  const engine = await startEngine(buildEngineServerOptions({ hostname: "127.0.0.1", port: 0, password, engineVersion: "test", databasePath: slot.databasePath, configDirectory: slot.configDirectory, config: { file }, models: { fetch: false }, filewatcher: false, platform: process.platform }), { packageManagerEnvironment: {}, projectTrust: () => true })
+  const engine = await startEngine(buildEngineServerOptions({ hostname: "127.0.0.1", port: 0, password, engineVersion: "test", databasePath: slot.databasePath, configDirectory: slot.configDirectory, config: { file, content: "{}" }, models: { fetch: false }, filewatcher: false, platform: process.platform }), { packageManagerEnvironment: {}, projectTrust: () => true })
   connection = { url: engine.url, username: "opencode", password }
   const client = engineClient(connection)
   const session = await client.session.create({ permissions: [{ action: "*", resource: "*", effect: "allow" }] })
   await client.session.create({ location: { directory: other } })
   for (const directory of [slot.projectDirectory, other]) await until(() => client.plugin.list({ location: { directory } }), (result) => ["codepuppy.ext", "opencode.config.policy", "test.package-effect"].every((id) => result.data.some((plugin) => plugin.id === id && plugin.state.status === "active")))
-  const rpc = async (method: string, directory = slot.projectDirectory, input?: unknown) => (await client.rpc.call({ rpcID: "package-effect", method, input, location: { directory } })).output
+  const rpc = async <M extends keyof FixtureRpc>(method: M, directory = slot.projectDirectory, input?: JsonValue): Promise<FixtureRpc[M]> => (await client.rpc.call({ rpcID: "package-effect", method, input, location: { directory } })).output
   let refreshes = 0
   const watch = () => watchExplicitSources({ file, userConfig: user, root, layer, skills: () => { refreshes++; return skillGenerationLiveDirs(root) }, log: (line) => { throw Error(line) } })
   let stop = watch()
@@ -102,11 +102,20 @@ export default {id:"test.package-effect",setup:async(ctx)=>{
   return { root, other, slot, planner, installed, apply, converge, rpc, session, file, snapshots, sources, install, awaitServer, client, pauseWatcher, resumeWatcher, refreshes: () => refreshes, close: async () => { stop(); await engine.close(); process.chdir(previous) } }
 }
 
+// The observer plugin's RPC results (server.js in harness()); the engine's RPC output is untyped.
+type FixtureRpc = {
+  skills: Array<{ id: string; name: string }>
+  rebuild: Array<{ id: string; name: string }>
+  tools: string[]
+  close: { content: Array<{ type: string; text: string }> }
+  use: { content?: string; denied?: true }
+}
+
 for (const initial of ["global", "project"] as const) test(`disabled managed skill stays absent with stale explicit config (${initial})`, async () => {
   const h = await harness("scope-off-" + initial, initial === "project")
   try {
     const skills = await until(() => h.rpc("skills"), (items) => items.some((skill) => skill.name === "frontend-design"))
-    const skill = skills.find((skill) => skill.name === "frontend-design")
+    const skill = skills.find((skill) => skill.name === "frontend-design")!
     expect((await h.rpc("use", undefined, { sessionID: h.session.id, id: skill.id })).content).toContain("Frontend Design")
     expect((await h.rpc("skills", h.other)).some((skill) => skill.name === "frontend-design")).toBe(initial === "global")
     h.pauseWatcher()
@@ -240,14 +249,14 @@ test("catalog item is usable only in project A and leaves both projects' config 
       mcpSecretRefFor: unexpected, claimMcpSecretVersionDir: unexpected, writeMcpSecretVersioned: unexpected, removeMcpSecretVersionDir: unexpected,
       removeMcpConfigInLock: unexpected, removeProjectMcpConfigInLock: unexpected, removeMcpSecretsStrict: unexpected,
       releaseCodePuppyConnectionBindings: unexpected, findPluginBaseConflictStrict: unexpected, readPluginArrayStrict: unexpected, readLegacyPluginArrayStrict: unexpected,
-      removePlugin: unexpected, collectVendoredPluginPayload: unexpected, removePluginPath: unexpected,
+      removePlugin: unexpected, collectVendoredPluginPayload: unexpected, stageVendoredPluginVersioned: unexpected, removePluginPath: unexpected,
       installBuiltinSkill: unexpected, collectBuiltinSkillPayload: unexpected, collectBuiltinAgentPayload: unexpected,
       installRemoteSkill: unexpected, removeFsInstall: unexpected, agentPresent: unexpected, downloadRemoteAsset: unexpected,
     },
   }
   const apply = h.apply
   const install = createSourceInstaller({
-    ...native, userDataPath: h.root, sources: h.sources, gate: makeRecoveryGate(() => ({})), activateMcp: apply, reloadSkills: unexpected, removeDeparting: unexpected,
+    ...native, userDataPath: h.root, sources: h.sources, activateMcp: apply, reloadSkills: unexpected, removeDeparting: unexpected,
     catalogInstall: (id, request) => installCatalogFromSource(id, request, {
       planner: native, admission: { root: () => h.root, userDataPath: h.root, casBaseRoot: native.casBaseRoot, environment: native.environment, loadVerifiedCatalog: unexpected },
       activateMcp: apply, reloadSkills: unexpected, removeDeparting: unexpected,

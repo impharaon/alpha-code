@@ -110,7 +110,7 @@ async function machine(
   const otherProject = path.join(sandbox.root, `${name}-other-project`)
   fs.mkdirSync(otherProject, { recursive: true })
   const write = (server: string, state: "enabled" | "disabled") => setInstallStateByKey({ type: "mcp", name: server, scope: "global", state }, {
-    globalRoot: () => root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null,
+    globalRoot: () => root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
   })
   const convergence = (through: EngineConnection = connection) =>
     createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => through, directory: () => project, userDataPath: () => host.userData })

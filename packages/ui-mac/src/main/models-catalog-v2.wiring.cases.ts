@@ -96,7 +96,7 @@ const { liveAllowlistPath, pinAppliedCatalog } = await import("./codepuppy-live-
 const { getContractFailure } = await import("./codepuppy-contract-health")
 const { registerCatalogHealthIpcHandlers } = await import("./codepuppy-catalog-health")
 const { initCodePuppyEnvironment } = await import("./codepuppy-environment")
-import type { EffectiveCatalog } from "../shared/codepuppy-model-types"
+import type { EffectiveCatalog, PricingMultiplier } from "../shared/codepuppy-model-types"
 
 // buildCodePuppyModelConfig 经 readCustomProviderRecords → resolveCodePuppyGlobalRoot 解析 alpha 全局根。用 main 自己的
 // composition root 冻结一份临时环境(**不是**给 process.env.CODEPUPPY_GLOBAL_DIR 赋值 —— 那条路
@@ -259,7 +259,7 @@ describe("#681 生产 wiring:models-catalog IPC 经真实目录 decoder(`#1556` 
     // 每一行都带着平台的 pair 落到 IPC —— 少一行都说明 pin 里有生产跑不动的数据。
     expect(catalog.platformModels.every((model) => model.pricing !== undefined)).toBe(true)
     // pin 的每一行倍数逐字段原样穿过整条链(不 rounding、不折叠)。
-    const wire = new Map<string, unknown>(consumerPin().data.map((m: any) => [m.id, m.pricing_multiplier]))
+    const wire = new Map<string, PricingMultiplier>(consumerPin().data.map((m: any) => [m.id, m.pricing_multiplier]))
     for (const model of catalog.platformModels) expect(model.pricing, model.id).toEqual(wire.get(model.id))
   })
 
@@ -409,7 +409,7 @@ describe("#1500 真实 HTTP 超时的后台补试与状态仲裁", () => {
     expect(existsSync(liveAllowlistPath(userData))).toBe(false)
     expect(invokeRefreshHealth()).toMatchObject({ code: "timeout" })
     retry.resolve(Response.json(catalogV3()))
-    expect((await round).error).toBeUndefined()
+    expect(await round).not.toHaveProperty("error")
     pinAppliedCatalog(userData, ++generation)
     expect(completed()).toHaveLength(2)
     expect(requests).toEqual(["GET", "GET"])
@@ -562,7 +562,7 @@ describe("#1500 真实 HTTP 超时的后台补试与状态仲裁", () => {
       expect(requests).toHaveLength(1)
       if (change === "refresh") {
         phase = "new"
-        expect((await syncLiveAllowlist(userData)).error).toBeUndefined()
+        expect(await syncLiveAllowlist(userData)).not.toHaveProperty("error")
       }
       if (change === "account") identity = "account-b"
       expect(await round).toEqual({ error: "timeout" })
@@ -613,7 +613,7 @@ describe("#1500 真实 HTTP 超时的后台补试与状态仲裁", () => {
       await waitFor(() => completed().length === 1)
       expect(requests).toHaveLength(1)
       await waitFor(() => requests.length === 2)
-      if (race.change === "refresh") expect((await syncLiveAllowlist(userData)).error).toBeUndefined()
+      if (race.change === "refresh") expect(await syncLiveAllowlist(userData)).not.toHaveProperty("error")
       if (race.change === "account") identity = "account-b"
       const bytes = readFileSync(liveAllowlistPath(userData))
       const health = invokeRefreshHealth()

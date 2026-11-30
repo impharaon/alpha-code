@@ -26,7 +26,7 @@ const sandbox = engineSandbox()
 class FakeChild extends EventEmitter {
   stdout = new EventEmitter()
   stderr = new EventEmitter()
-  postMessage(message: { type: string }) {
+  postMessage(message: { type: string } & Partial<(typeof starts)[number]>) {
     if (message.type === "start") starts.push(message as (typeof starts)[number])
     if (message.type === "start") queueMicrotask(() => this.emit("message", { type: "ready" }))
     if (message.type === "stop") queueMicrotask(() => this.emit("exit", 0))

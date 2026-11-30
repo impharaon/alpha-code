@@ -153,7 +153,7 @@ test("AC-04: enabling connectors in settings substitutes only each connector's o
     })
     for (const server of ["alpha", "gamma"]) {
       expect(await setInstallStateByKey({ type: "mcp", name: server, scope: "global", state: "enabled" }, {
-        globalRoot: () => root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null,
+        globalRoot: () => root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
       })).toMatchObject({ ok: true })
       await converge([server])
     }
@@ -244,7 +244,7 @@ test("① 审查 R1 第 3 / 7 条、实现期修订 1:连接器自己的令牌�
     })
     for (const server of ["plainc", "secretc"]) {
       expect(await setInstallStateByKey({ type: "mcp", name: server, scope: "global", state: "enabled" }, {
-        globalRoot: () => root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null,
+        globalRoot: () => root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
       })).toMatchObject({ ok: true })
       results[server] = await converge([server])
     }

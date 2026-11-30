@@ -6,7 +6,7 @@ import https from "node:https"
 import net from "node:net"
 import path from "node:path"
 import type { IncomingMessage, ServerResponse } from "node:http"
-import type { Socket } from "node:net"
+import type { Duplex } from "node:stream"
 import type { ConfigProvider } from "@opencode/schema/config/provider"
 import type { CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import type { EgressLogRecord, EgressProxyHandle } from "./network-egress-proxy"
@@ -86,7 +86,8 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
   const log = (event: string, fields: Record<string, unknown> = {}) => timeline.push({ at: Date.now(), event, ...fields })
   const wire: Wire[] = []
   const retries: Array<{ at: number; attempt: number; timeout: boolean; delay: number | undefined }> = []
-  const sockets = new Set<Socket>()
+  // An https server's "connection" hands over the raw stream (a Duplex in @types/node).
+  const sockets = new Set<Duplex>()
   const tlsDir = path.join(sandbox.root, "tls")
   fs.mkdirSync(tlsDir)
   const generated = Bun.spawnSync(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-keyout", path.join(tlsDir, "key.pem"), "-out", path.join(tlsDir, "cert.pem")], { stdout: "pipe", stderr: "pipe" })

@@ -143,7 +143,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
     payloadFetches++
     const component = fixture.envelope.components.find((entry) => entry.payloadRef.url === url)
     if (!component) throw new Error(`unexpected payload fetch: ${url}`)
-    return new Response(fixture.payloadByDigest.get(component.payloadRef.sha256)!, { status: 200 })
+    return new Response(fixture.payloadByDigest.get(component.payloadRef.sha256)!.slice(), { status: 200 })
   }
   assetFetches++
   // `#828`:技能载荷现在是**一份清单**,取用按 URL 的尾段路由到那一条的字节。
@@ -152,12 +152,12 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   if (url.includes("AGENT.md")) {
     const agent = fixture.assetByDigest.get(sha(fixture.agentAsset))
     if (!agent) throw new Error(`unexpected asset fetch: ${url}`)
-    return new Response(agent, { status: 200 })
+    return new Response(agent.slice(), { status: 200 })
   }
   if (url.includes("COMMAND.md")) {
     const command = fixture.assetByDigest.get(sha(fixture.commandAsset))
     if (!command) throw new Error(`unexpected asset fetch: ${url}`)
-    return new Response(command, { status: 200 })
+    return new Response(command.slice(), { status: 200 })
   }
   const prefix = "https://alphacodeone.com/catalog/assets/skill.generic-bundle-skill/1.0.0/"
   if (url.startsWith(prefix)) {
@@ -165,7 +165,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
     // 按 **URL 那一侧**路由(逃逸用例里 `urlPath` 与 `path` 刻意不同)。
     const file = fixture.skillFiles.find((candidate) => (candidate.urlPath ?? candidate.path) === relative)
     if (!file) throw new Error(`unexpected asset fetch: ${url}`)
-    return new Response(file.data, { status: 200 })
+    return new Response(file.data.slice(), { status: 200 })
   }
   throw new Error(`unexpected asset fetch: ${url}`)
 }) as typeof fetch

@@ -6,9 +6,11 @@ import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import { fetchStub } from "./fetch-stub"
 import presetSolid from "babel-preset-solid"
 import { resolveObjectURL } from "node:buffer"
 import { dict as zhDict } from "../src/renderer/i18n/zh"
+import type { Part } from "../src/engine-adapter/contract/v1"
 
 // The image renderer's native URL.createObjectURL requires Bun's Blob, not happy-dom's Blob.
 const nativeBlob = Blob
@@ -293,8 +295,7 @@ function conversationRows(status = "idle") {
         model: { providerID: "deepseek", modelID: "deepseek-reasoner" },
       },
     ],
-    partsOf: (messageID: string) =>
-      ({
+    partsOf: partsBy({
         msg_u1: [
           { id: "prt_u1", sessionID: "ses_1", messageID: "msg_u1", type: "text", text: "对照 README.md 改一版" },
           {
@@ -358,11 +359,16 @@ function conversationRows(status = "idle") {
           { id: "prt_t1", sessionID: "ses_1", messageID: "msg_a1", type: "text", text: "**发现**:结构完好" },
         ],
         msg_u2: [{ id: "prt_u2", sessionID: "ses_1", messageID: "msg_u2", type: "text", text: "继续" }],
-      })[messageID] ?? [],
+      }),
     status,
   }
   return model.projectTimelineRows(fixture)
 }
+
+// A message-id → parts table as the timeline's `partsOf`.
+// A tool part's live state as these cases drive it through the store.
+type ToolStateStore = { status: string; input: Record<string, unknown>; metadata: Record<string, unknown>; time: { start: number; end?: number }; output?: string; title?: string }
+const partsBy = (table: Record<string, Part[]>) => (messageID: string): readonly Part[] => table[messageID] ?? []
 
 describe("REQ-125 C5 会话内空态", () => {
   test("就绪且零行 → 渲染空态(会话名 + 引导),容器仍是可滚动 log", async () => {
@@ -740,14 +746,13 @@ describe("REQ-125 C5 Major-1:Markdown 引擎窗口化", () => {
           tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
         },
       ],
-      partsOf: (messageID: string) =>
-        ({
+      partsOf: partsBy({
           msg_u1: [{ id: "prt_u1", sessionID: "ses_1", messageID: "msg_u1", type: "text", text: "两段回答" }],
           msg_a1: [
             { id: "prt_t1", sessionID: "ses_1", messageID: "msg_a1", type: "text", text: "第一段" },
             { id: "prt_t2", sessionID: "ses_1", messageID: "msg_a1", type: "text", text: "第二段" },
           ],
-        })[messageID] ?? [],
+        }),
       status: "idle",
     })
   }
@@ -826,8 +831,7 @@ describe("REQ-125 C5 Major-2:截断等值稳定 + streaming 冻结", () => {
 
 // ═══════════════════ REQ-125 C6 — 卡片全集(工具/错误/重试/组/媒体/产物) ═══════════════════
 
-type SolidStore = { createStore: <T extends object>(v: T) => [T, (...args: never[]) => void] }
-const solidStore = (await import("solid-js/store/dist/store.js")) as unknown as SolidStore
+const solidStore = await import("solid-js/store/dist/store.js")
 
 // #879:引擎(#878)为每次调用铸造不可变 identity 快照;专用卡分派只认它。
 // 夹具默认带 builtin 快照(与真实 builtin 调用同形状);显式传 display 覆盖,
@@ -889,7 +893,7 @@ function assistantFixture(rowsParts: unknown[], status = "idle") {
 describe("REQ-125 C6 通用工具卡四态与分派", () => {
   test("bash 流式:运行中输出实时增行 + 块状光标;完成翻「退出 0」、光标熄灭、卡不重建", async () => {
     const host = mount()
-    const [state, setState] = solidStore.createStore<Record<string, unknown>>({
+    const [state, setState] = solidStore.createStore<ToolStateStore>({
       status: "running",
       input: { command: "bun test src", description: "跑一遍单元测试" },
       metadata: { output: "✓ one\n" },
@@ -4946,7 +4950,7 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
  const requests:Request[]=[]
  let authenticated=false
  const engine="http://127.0.0.1:47007"
- const fetch=createEngineFetch({isEngineOrigin:origin=>origin===engine,fetch:async(input,init)=>{
+ const fetch=createEngineFetch({isEngineOrigin:origin=>origin===engine,fetch:fetchStub(async(input,init)=>{
   const request=new Request(input,init);requests.push(request)
   const path=new URL(request.url).pathname
   if(path==="/api/integration")return Response.json({data:[{id:"mcp_docs",name:"docs",metadata:{source:"mcp"}}]})
@@ -4955,8 +4959,8 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
   if(path==="/api/integration/mcp_docs/connect/oauth/attempt"){authenticated=true;return Response.json({data:{status:"complete"}})}
   if(path==="/api/mcp")return Response.json({data:[{name:"docs",status:{status:authenticated?"connected":"needs_auth"}}]})
   return new Response("Unexpected engine route",{status:500})
- }})
- bindingAccountClient=createOpencodeClient({baseUrl:engine,directory:"/tmp/workspace",fetch})
+ })})
+ bindingAccountClient=createOpencodeClient({baseUrl:engine,directory:"/tmp/workspace",fetch:fetch as typeof globalThis.fetch})
  const previous=window.api
  const pack={packageId:"bc4-main-package",displayName:"Docs",rootComponentName:"docs",version:"recorded",origin:"local-import",source:{kind:"local-folder"},desiredState:"enabled",installedGraphDigest:"digest",components:[]}
  Object.assign(window,{api:{...previous,openLink:(url:string)=>{opened.push(url)},ext:{hubRequest:async()=>null,installedPackages:async()=>({ok:true,packages:[pack]}),hubView:async()=>({directory:"/tmp/workspace",rows:[],warnings:[]}),packageAuthorization:async()=>({ok:true,packageId:pack.packageId,items:[{kind:"mcp-oauth",componentId:"mcp_docs",prerequisiteId:"oauth",serviceName:"docs",label:"Docs",authenticated,status:authenticated?"connected":"needs_auth"}]}),onHubViewChanged:()=>()=>{}}}})
@@ -4986,7 +4990,7 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
 
 test("video progress updates the existing card with actual coverage and unknown-total bytes", async () => {
   const host = mount()
-  const [state, setState] = solidStore.createStore<Record<string, unknown>>({ status: "running", input: {}, time: { start: 1 }, metadata: { "codepuppy.video.progress": { phase: "transcribing", completed: 60000, total: 3600000, unit: "ms" } } })
+  const [state, setState] = solidStore.createStore<ToolStateStore>({ status: "running", input: {}, time: { start: 1 }, metadata: { "codepuppy.video.progress": { phase: "transcribing", completed: 60000, total: 3600000, unit: "ms" } } })
   const display = { identity: { source: "mcp", origin: "codepuppy-video", name: "transcript" }, technicalId: "video", authority: { kind: "codepuppy-bundled", bindingId: "video", evidenceDigest: "sha256:abc" } }
   runtime.setTimelineRows(assistantFixture([toolPartFixture("prt_video", "video_transcript", state, display)], "busy"))
   await flush()

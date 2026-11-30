@@ -19,6 +19,17 @@ const execute = promisify(execFile)
 const executable = (root: string, platform: LauncherPlatform) => join(root, platform === "darwin-arm64" ? "LibreOffice/Contents/MacOS/soffice" : "program/soffice.com")
 const key = (location: Location.Ref) => JSON.stringify([location.directory, location.workspaceID ?? null])
 
+/**
+ * Where the document runtime lives (K2): createDocumentRuntime and the fence plan both read it. `programs` holds every
+ * <platform>/<version> LibreOffice and every staging copy (`stagingPrefix`); the fence denies the whole of it (SPEC
+ * child-process-write-fence v9 BR-12, design v8 RT1/RT2), so a staging copy must never be made anywhere else.
+ */
+export function documentRuntimeLocations(userData: string) {
+  const root = join(userData, USER_DATA_LAYOUT.documentRuntime)
+  const programs = join(root, "libreoffice")
+  return { root, programs, stagingPrefix: join(programs, ".staging-") }
+}
+
 /** Consumers supply #1760's validated manifest and ID-only acquisition/classification authorities. */
 export function createDocumentRuntime(input: {
   manifest: PinnedFiles; platform: LauncherPlatform; userData: string; assets: string; resources: string; python: string; sidecarGeneration: number
@@ -28,9 +39,9 @@ export function createDocumentRuntime(input: {
 }) {
   const pin = input.manifest.files.find((file) => file.family === "libreoffice" && file.target === input.platform)
   const selected = pin
-  const root = join(input.userData, USER_DATA_LAYOUT.documentRuntime)
+  const { root, programs, stagingPrefix } = documentRuntimeLocations(input.userData)
   const projections = selected ? createDocumentPythonProjections({ root, generation: input.sidecarGeneration, pin: selected, assets: input.assets, resources: input.resources, platform: input.platform === "darwin-arm64" ? "darwin" : "win32" }) : undefined
-  const destination = selected ? join(root, "libreoffice", input.platform, selected.version) : undefined
+  const destination = selected ? join(programs, input.platform, selected.version) : undefined
   const registrations = new Map<string, { id: string; location: Location.Ref; run: (task: DocumentRuntimeVerifyTask, signal: AbortSignal) => Promise<DocumentRuntimeVerifyReceipt> }>()
   const requests = new Set<string>()
   const listeners = new Set<(state: DocumentRuntimeState, sequence: number) => void>()
@@ -125,8 +136,8 @@ export function createDocumentRuntime(input: {
   const prepare = async () => {
     if (!selected || !destination) return
     try {
-      await mkdir(root, { recursive: true })
-      for (const entry of await readdir(root, { withFileTypes: true })) if (entry.name.startsWith("libreoffice-candidate-")) await rm(join(root, entry.name), { recursive: true, force: true })
+      await mkdir(programs, { recursive: true })
+      for (const entry of await readdir(programs)) if (entry.startsWith(".staging-")) await rm(join(programs, entry), { recursive: true, force: true })
       const delivery = await input.ensureFile(selected.id, controller.signal, (received, total) => publish({ phase: "preparing", stage: "download", received, total }))
       if (disposed) return
       if (!delivery.result.ok) {
@@ -138,7 +149,7 @@ export function createDocumentRuntime(input: {
       const prior = await readFile(join(destination, "document-runtime.json"), "utf8").then((value) => JSON.parse(value) as { pinId: string; pinSha256: string }).catch(() => undefined)
       if (prior?.pinId === selected.id && prior.pinSha256 === selected.sha256) candidate = await realpath(destination)
       if (!candidate) {
-        const staging = await mkdtemp(join(root, "libreoffice-candidate-"))
+        const staging = await mkdtemp(stagingPrefix)
         candidate = staging
         await (input.extract ?? extractDocumentRuntime)({ archive: delivery.result.path, destination: staging, platform: input.platform, python: input.python, resources: input.resources, signal: controller.signal })
         candidate = await realpath(staging)

@@ -2,12 +2,93 @@ import { expect, test } from "bun:test"
 import lsp from "../test/plugin-package-lsp-description.v1.json"
 import { KERNEL_REVISION, canonicalJson, decodePluginPackageV2, pluginTreeDigest, validPluginTree } from "./index"
 import { manifest } from "../test/fixture"
+import samples from "../test/official-cloud-samples.json"
 
 function codes(value: unknown) {
   const result = decodePluginPackageV2(value)
   expect(result.ok).toBe(false)
   return result.ok ? [] : result.errors.map(error => error.code)
 }
+
+// Fast decoder cases. Samples: catalog-src/packages/package.{dbhub-readonly,github-official}/1.0.1,
+// catalog-src/catalog.json cloud installSpecs, and the published cloud.image/1.0.0
+// codepuppy-package/66b13419d0459a8186c88508913deea78ddacd66dc9d871839139349c63671b4.json.
+// Only MCP transport/Text/SecretNeed and EntryBase are normalized to the V2 grammar.
+function samplePackage(entry: Record<string, unknown>, secret?: string) {
+  const value = manifest()
+  return { ...value, entries: [{ id: "sample", sourceName: "sample", sourcePath: value.entries[0]!.sourcePath, ...entry }],
+    secrets: secret ? [{ id: secret, componentId: "sample", label: secret, targets: [] }] : [] }
+}
+
+test("official MCP recipes decode and reject tampered definitions and secret requirements", () => {
+  const dbhub = { kind: "mcp", transport: "stdio", officialRecipe: samples.dbhub.behavior.officialRecipe,
+    command: samples.dbhub.behavior.command.map(token => [token]), environment: samples.dbhub.behavior.environment }
+  const github = { kind: "mcp", transport: "http", officialRecipe: samples.github.behavior.officialRecipe,
+    url: [samples.github.behavior.url], oauth: false,
+    headers: { Authorization: ["Bearer ", { secret: "GITHUB_PERSONAL_ACCESS_TOKEN" }],
+      "X-MCP-Toolsets": [samples.github.behavior.headersTemplate["X-MCP-Toolsets"]],
+      "X-MCP-Readonly": [samples.github.behavior.headersTemplate["X-MCP-Readonly"]] } }
+  expect(decodePluginPackageV2(samplePackage(dbhub, "DSN")).ok).toBe(true)
+  for (const transport of ["http", "sse"]) for (const oauth of [false, undefined])
+    expect(decodePluginPackageV2(samplePackage({ ...github, transport, oauth }, "GITHUB_PERSONAL_ACCESS_TOKEN")).ok).toBe(true)
+  for (const entry of [
+    { ...dbhub, officialRecipe: "unknown" }, { ...dbhub, officialRecipe: "github-remote-v1" },
+    { ...dbhub, command: [["npx"], ["-y"], ["@bytebase/dbhub@latest"], ["--transport"], ["stdio"]] },
+    { ...dbhub, command: [[{ environment: { name: "COMMAND" } }], ...dbhub.command.slice(1)] },
+    { ...dbhub, environment: { DSN: [{ secret: "DSN" }] } },
+  ]) expect(codes(samplePackage(entry, "DSN"))).toContain("schema")
+  for (const entry of [
+    { ...github, officialRecipe: "unknown" }, { ...github, officialRecipe: "dbhub-readonly-v1" },
+    { ...github, url: ["https://example.test/mcp/"] }, { ...github, url: [{ environment: { name: "URL" } }] },
+    { ...github, oauth: { id: "login", componentId: "sample", kind: "mcp-oauth", required: true, serviceId: "github", serverUrl: samples.github.behavior.url } },
+    { ...github, headers: { ...github.headers, extra: ["value"] } },
+    ...Object.keys(github.headers).map(key => ({ ...github, headers: { ...github.headers, [key]: ["tampered"] } })),
+    { ...github, headers: { ...github.headers, Authorization: ["Bearer ", { secret: "OTHER" }] } },
+  ]) expect(codes(samplePackage(entry, "GITHUB_PERSONAL_ACCESS_TOKEN"))).toContain("schema")
+  for (const entry of [dbhub, github]) {
+    expect(codes(samplePackage(entry))).toContain("schema")
+    expect(codes(samplePackage(entry, "OTHER"))).toContain("schema")
+    const value = samplePackage(entry, entry === dbhub ? "DSN" : "GITHUB_PERSONAL_ACCESS_TOKEN")
+    expect(codes({ ...value, secrets: [...value.secrets, { id: "OTHER", componentId: "sample", label: "Other", targets: [] }] })).toContain("schema")
+    expect(codes({ ...value, secrets: value.secrets.map(secret => ({ ...secret, componentId: "unrelated" })) })).toContain("schema")
+  }
+})
+
+test("cloud form entries decode published image behavior and reject invalid fields", () => {
+  const entry = { kind: "cloud", behavior: samples.image }
+  expect(decodePluginPackageV2(samplePackage(entry)).ok).toBe(true)
+  const field = samples.image.fields[0]!
+  const select = { name: "style", control: "select", required: false, label: "Style", options: [{ value: "plain", label: "Plain" }], default: "plain" }
+  expect(decodePluginPackageV2(samplePackage({ ...entry, behavior: { ...entry.behavior, fields: [field, select], fixed: [{ name: "format", value: "png" }] } })).ok).toBe(true)
+  for (const behavior of [
+    { ...samples.image, fields: [{ ...field, control: "slider" }] },
+    { ...samples.image, fields: [{ ...field, name: "Invalid.name" }] },
+    { ...samples.image, fields: [field, field] },
+    { ...samples.image, fixed: [{ name: "prompt", value: "duplicate" }] },
+    { ...samples.image, fixed: [{ name: "format", value: "png" }, { name: "format", value: "jpg" }] },
+    { ...samples.image, fields: [{ ...field, minChars: field.maxChars + 1 }] },
+    { ...samples.image, fields: [{ ...field, maxChars: 65537 }] },
+    { ...samples.image, fields: [{ ...select, options: [select.options[0], select.options[0]] }] },
+    { ...samples.image, fields: [{ ...select, default: "missing" }] },
+    { ...samples.image, pipelineKind: "Invalid" }, { ...samples.image, holdUsd: -1 },
+    { ...samples.image, holdUsd: Infinity }, { ...samples.image, upstreamData: [] },
+    { ...samples.image, fields: Array.from({ length: 17 }, (_, index) => ({ ...field, name: "field" + index })) },
+  ]) expect(codes(samplePackage({ ...entry, behavior }))).toContain("schema")
+  expect(codes(samplePackage({ ...entry, behavior: { ...samples.image, extra: true } }))).toContain("unknown-field")
+  expect(codes(samplePackage({ ...entry, behavior: { ...samples.image, fields: [{ ...field, extra: true }] } }))).toContain("unknown-field")
+})
+
+test("cloud entries preserve all live catalog input contracts and budgets", () => {
+  expect(samples.legacy.map(entry => entry.id)).toEqual(["cloud:code-review", "cloud:research", "cloud:docs"])
+  for (const entry of samples.legacy) {
+    expect(decodePluginPackageV2(samplePackage({ ...entry, kind: "cloud" })).ok).toBe(true)
+    for (const behavior of [
+      { ...entry.behavior, inputContract: [{ field: "input.diff", description: "Diff", required: "yes" }] },
+      { ...entry.behavior, budgetDefaults: { ...entry.behavior.budgetDefaults, max_iter: -1 } },
+      { ...entry.behavior, fields: [] },
+    ]) expect(decodePluginPackageV2(samplePackage({ ...entry, kind: "cloud", behavior })).ok).toBe(false)
+  }
+})
 
 test("V2 real package and all preserved subtypes round-trip through canonical JSON", () => {
   expect(decodePluginPackageV2(JSON.parse(canonicalJson(manifest())))).toEqual({ ok: true, value: manifest() })

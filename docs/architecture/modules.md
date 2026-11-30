@@ -21,6 +21,7 @@ review_after: 2027-05-09
 | `packages/cli/` | 新引擎命令行入口 | `core`, `server`, `tui` | 见架构约束 | [入口](../../packages/cli/package.json) |
 | `packages/client/` | 新引擎客户端和生成的协议接线 | `protocol`, `schema` | Core、Server 的运行时代码 | [入口](../../packages/client/package.json) |
 | `packages/codemode/` | 工具编排的代码执行模块 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/codemode/package.json) |
+| `packages/codepuppy-kernel/` | 纯 TS 插件包 V2 文法、生态适配器、目录解码、规范 JSON 与同步 SHA-256；跨进程和官网目录发布链共用 | 无运行时依赖 | Node、Electron、`@opencode/*` | [IR 与修订号](../../packages/codepuppy-kernel/src/plugin-package.ts)、[严格解码](../../packages/codepuppy-kernel/src/decoder.ts)、[目录](../../packages/codepuppy-kernel/src/plugin-catalog.ts)、[适配器](../../packages/codepuppy-kernel/src/plugin-conversion.ts)、[自包含 tarball](../../scripts/build-kernel-tarball.ts) |
 | `packages/codepuppy-contracts-consumer/` | Code Puppy 消费跨仓固定契约的接线和测试 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/codepuppy-contracts-consumer/package.json) |
 | `packages/console/` | 上游控制台 | 无已核实的同仓清单依赖 | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/5de6a1399db0a236190d2febdb3457b9660c9754/packages/console) |
 | `packages/containers/` | 上游容器资料 | 无已核实的同仓清单依赖 | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/44fc9d2a651e72f8c9649d9a33555687d19c1a30/packages/containers) |

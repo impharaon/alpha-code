@@ -1,0 +1,153 @@
+{
+  "dbhub": {
+    "behavior": {
+      "command": [
+        "npx",
+        "-y",
+        "@bytebase/dbhub@1.5.0",
+        "--transport",
+        "stdio"
+      ],
+      "environment": {},
+      "officialRecipe": "dbhub-readonly-v1",
+      "requiredSecrets": [
+        "DSN"
+      ]
+    },
+    "id": "mcp:dbhub-readonly",
+    "kind": "mcp",
+    "transport": "local",
+    "version": "1.0.0"
+  },
+  "github": {
+    "behavior": {
+      "auth": "none",
+      "headersTemplate": {
+        "Authorization": "Bearer {GITHUB_PERSONAL_ACCESS_TOKEN}",
+        "X-MCP-Readonly": "true",
+        "X-MCP-Toolsets": "repos"
+      },
+      "officialRecipe": "github-remote-v1",
+      "requiredSecrets": [
+        "GITHUB_PERSONAL_ACCESS_TOKEN"
+      ],
+      "url": "https://api.githubcopilot.com/mcp/"
+    },
+    "id": "mcp:github-official",
+    "kind": "mcp",
+    "transport": "remote",
+    "version": "1.0.0"
+  },
+  "image": {
+    "fields": [
+      {
+        "control": "textarea",
+        "help": "说明画面主体、构图、颜色和风格。",
+        "label": "图片要求",
+        "maxChars": 4000,
+        "minChars": 1,
+        "name": "prompt",
+        "required": true
+      }
+    ],
+    "fixed": [],
+    "holdUsd": 0.3,
+    "pipelineKind": "image-generation",
+    "upstreamData": [
+      "发送你填写的图片要求（prompt）。",
+      "派发信封包含 autonomy、kind、input 与 constraints.network=restricted；不带 budget。",
+      "主进程补入 schema_version、artifact_policy 与幂等键。"
+    ]
+  },
+  "legacy": [
+    {
+      "id": "cloud:code-review",
+      "behavior": {
+        "pipelineKind": "code-review",
+        "inputContract": [
+          {
+            "field": "input.diff",
+            "description": "需要审查的 Git 代码改动文本；云端最多处理前 12,000 个字符。",
+            "required": true
+          }
+        ],
+        "budgetDefaults": {
+          "max_iter": 25,
+          "max_tokens": 300000,
+          "max_wall_clock_sec": 600
+        },
+        "budgetLimits": {
+          "max_iter": 50,
+          "max_tokens": 500000,
+          "max_wall_clock_sec": 1800
+        },
+        "tier": "云端运行,无沙箱",
+        "upstreamData": [
+          "要审查的代码改动(git diff 文本,最多 256 KB;超出 1.2 万字的部分云端不会读)",
+          "云端会生成改动目的摘要和审查结论，并保存在任务结果中。",
+          "任务设置"
+        ]
+      }
+    },
+    {
+      "id": "cloud:research",
+      "behavior": {
+        "pipelineKind": "research",
+        "inputContract": [
+          {
+            "field": "input.question",
+            "description": "你想调研的问题",
+            "required": true
+          }
+        ],
+        "budgetDefaults": {
+          "max_iter": 25,
+          "max_tokens": 300000,
+          "max_wall_clock_sec": 600
+        },
+        "budgetLimits": {
+          "max_iter": 50,
+          "max_tokens": 500000,
+          "max_wall_clock_sec": 1800
+        },
+        "tier": "云端运行,无沙箱",
+        "upstreamData": [
+          "发送你填写的调研问题（input.question）。",
+          "任务设置"
+        ]
+      }
+    },
+    {
+      "id": "cloud:docs",
+      "behavior": {
+        "pipelineKind": "docs",
+        "inputContract": [
+          {
+            "field": "input.code",
+            "description": "提供代码片段，不要上传整个仓库；云端最多处理前 12,000 个字符。",
+            "required": true
+          },
+          {
+            "field": "input.type",
+            "description": "要生成的文档类型，如 readme 或 api；未指定时使用 readme。"
+          }
+        ],
+        "budgetDefaults": {
+          "max_iter": 25,
+          "max_tokens": 300000,
+          "max_wall_clock_sec": 600
+        },
+        "budgetLimits": {
+          "max_iter": 50,
+          "max_tokens": 500000,
+          "max_wall_clock_sec": 1800
+        },
+        "tier": "云端运行,无沙箱",
+        "upstreamData": [
+          "发送代码片段（input.code），云端最多处理前 12,000 个字符。",
+          "任务设置"
+        ]
+      }
+    }
+  ]
+}

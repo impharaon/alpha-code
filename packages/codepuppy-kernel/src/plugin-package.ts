@@ -130,6 +130,7 @@ export type Entry = EntryBase &
     | {
         kind: "mcp"
         transport: "stdio"
+        officialRecipe?: "dbhub-readonly-v1"
         command: Text[]
         environment: Record<string, Text>
         forwardEnvironment?: EnvironmentForward[]
@@ -141,6 +142,7 @@ export type Entry = EntryBase &
     | {
         kind: "mcp"
         transport: "http" | "sse"
+        officialRecipe?: "github-remote-v1"
         url: Text
         headers: Record<string, Text>
         timeouts?: McpTimeouts
@@ -161,14 +163,42 @@ export type Diagnostic = {
   sourceName?: string
   message: string
 }
-export const KERNEL_REVISION = 1
+export const KERNEL_REVISION = 2
 export type PackageId = string
 export type Sri = `sha512-${string}`
 export type SourceV2 = Source | { kind: "bundled"; locator: string }
 export type OpenCodePluginTarget =
   | { kind: "file"; entry: RelPath }
   | { kind: "npm"; package: string; version: string; integrity: Sri }
-export type EntryV2 = Entry | (EntryBase & { kind: "opencode-plugin"; target: OpenCodePluginTarget; options?: Json })
+export type CloudFieldV1 = {
+  name: string
+  required: boolean
+  label: string
+  help?: string
+} & (
+  | { control: "text" | "textarea"; minChars?: number; maxChars: number }
+  | { control: "select"; options: { value: string; label: string }[]; default?: string }
+)
+/** REQ-235 cloud@1 presentation; the service owns dispatch policy and pricing. */
+export type CloudBehaviorV1 = {
+  pipelineKind: string
+  fields: CloudFieldV1[]
+  fixed: { name: string; value: string }[]
+  holdUsd: number
+  upstreamData: string[]
+}
+/** Live catalog cloud pipeline definitions, carried without converting their input contracts. */
+export type CloudPipelineBehavior = {
+  pipelineKind: "research" | "code-review" | "docs" | "office-report"
+  inputContract: { field: string; description: string; required?: boolean }[]
+  budgetDefaults: { max_iter: number; max_tokens: number; max_wall_clock_sec: number }
+  budgetLimits: { max_iter: number; max_tokens: number; max_wall_clock_sec: number }
+  tier: string
+  upstreamData: string[]
+}
+export type EntryV2 = Entry
+  | (EntryBase & { kind: "opencode-plugin"; target: OpenCodePluginTarget; options?: Json })
+  | (EntryBase & { kind: "cloud"; behavior: CloudBehaviorV1 | CloudPipelineBehavior })
 
 export type PluginPackageV2 = {
   schema: "codepuppy.plugin-package.v2"
@@ -302,6 +332,7 @@ function validEntryShape(value: unknown): value is EntryV2 {
   )
     return false
   const base = ["id", "kind", "sourcePath", "sourceName"]
+  if (value.kind === "cloud") return keys(value, [...base, "behavior"]) && cloudBehavior(value.behavior)
   if (value.kind === "opencode-plugin") return keys(value, [...base, "target", "options"]) && openCodePluginTarget(value.target) &&
     (value.options === undefined || json(value.options))
   if (value.kind === "skill" || value.kind === "command" || value.kind === "agent") {
@@ -324,7 +355,7 @@ function validEntryShape(value: unknown): value is EntryV2 {
       return false
     if (value.transport === "stdio")
       return (
-        keys(value, [...base, "transport", "command", "environment", "cwd", "timeoutMs", "floatingVersion", "forwardEnvironment", "timeouts"]) &&
+        keys(value, [...base, "transport", "officialRecipe", "command", "environment", "cwd", "timeoutMs", "floatingVersion", "forwardEnvironment", "timeouts"]) &&
         Array.isArray(value.command) &&
         value.command.every(text) &&
         textMap(value.environment) &&
@@ -335,10 +366,11 @@ function validEntryShape(value: unknown): value is EntryV2 {
             Number.isSafeInteger(value.floatingVersion.commandIndex) &&
             Number(value.floatingVersion.commandIndex) >= 0 &&
             Number(value.floatingVersion.commandIndex) < value.command.length &&
-            typeof value.floatingVersion.token === "string"))
+            typeof value.floatingVersion.token === "string")) &&
+        officialMcpRecipe(value)
       )
     return (
-      keys(value, [...base, "transport", "url", "headers", "timeoutMs", "oauth", "timeouts"]) &&
+      keys(value, [...base, "transport", "officialRecipe", "url", "headers", "timeoutMs", "oauth", "timeouts"]) &&
       (value.transport === "http" || value.transport === "sse") &&
       text(value.url) &&
       textMap(value.headers) &&
@@ -359,7 +391,8 @@ function validEntryShape(value: unknown): value is EntryV2 {
               (value.oauth.oauth.clientSecret === undefined || text(value.oauth.oauth.clientSecret)) &&
               (value.oauth.oauth.scopes === undefined || strings(value.oauth.oauth.scopes)) &&
               optionalString(value.oauth.oauth.resource) &&
-              optionalString(value.oauth.oauth.authorizationServerUrl)))))
+              optionalString(value.oauth.oauth.authorizationServerUrl))))) &&
+      officialMcpRecipe(value)
     )
   }
   if (value.kind === "output-style") return keys(value, [...base, "instruction", "description", "keepCodingInstructions"]) && text(value.instruction) && optionalString(value.description) && typeof value.keepCodingInstructions === "boolean"
@@ -398,6 +431,65 @@ function languageServer(value: unknown): value is LanguageServer {
     typeof value.restartOnCrash === "boolean" && (value.maxRestarts === undefined || Number.isSafeInteger(value.maxRestarts) && Number(value.maxRestarts) >= 0) &&
     typeof value.diagnostics === "boolean"
 }
+function officialMcpRecipe(value: Record<string, unknown>): boolean {
+  if (value.officialRecipe === undefined) return true
+  if (value.timeoutMs !== undefined || value.timeouts !== undefined) return false
+  if (value.transport === "stdio") return value.officialRecipe === "dbhub-readonly-v1" &&
+    ["forwardEnvironment", "floatingVersion", "cwd"].every(key => value[key] === undefined) &&
+    Array.isArray(value.command) && value.command.length === 5 &&
+    value.command.every((part, index) => literalText(part, ["npx", "-y", "@bytebase/dbhub@1.5.0", "--transport", "stdio"][index]!)) &&
+    object(value.environment) && Object.keys(value.environment).length === 0
+  return value.officialRecipe === "github-remote-v1" && literalText(value.url, "https://api.githubcopilot.com/mcp/") &&
+    (value.oauth === undefined || value.oauth === false) && object(value.headers) && Object.keys(value.headers).length === 3 &&
+    Array.isArray(value.headers.Authorization) && value.headers.Authorization.length === 2 && value.headers.Authorization[0] === "Bearer " &&
+    object(value.headers.Authorization[1]) && keys(value.headers.Authorization[1], ["secret"]) && value.headers.Authorization[1].secret === "GITHUB_PERSONAL_ACCESS_TOKEN" &&
+    literalText(value.headers["X-MCP-Toolsets"], "repos") && literalText(value.headers["X-MCP-Readonly"], "true")
+}
+function literalText(value: unknown, literal: string): boolean {
+  return Array.isArray(value) && value.length === 1 && value[0] === literal
+}
+
+function cloudBehavior(value: unknown): boolean {
+  if (!object(value) || typeof value.pipelineKind !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(value.pipelineKind)) return false
+  if ("inputContract" in value) {
+    const defaults = value.budgetDefaults
+    const limits = value.budgetLimits
+    return keys(value, ["pipelineKind", "inputContract", "budgetDefaults", "budgetLimits", "tier", "upstreamData"]) &&
+    ["research", "code-review", "docs", "office-report"].includes(value.pipelineKind) &&
+    Array.isArray(value.inputContract) && value.inputContract.every(item => object(item) && keys(item, ["field", "description", "required"]) &&
+      typeof item.field === "string" && typeof item.description === "string" && (item.required === undefined || typeof item.required === "boolean")) &&
+    new Set(value.inputContract.map(item => item.field)).size === value.inputContract.length &&
+    object(defaults) && object(limits) &&
+    [defaults, limits].every(budget => keys(budget, ["max_iter", "max_tokens", "max_wall_clock_sec"]) &&
+      [budget.max_iter, budget.max_tokens, budget.max_wall_clock_sec].every(item => Number.isSafeInteger(item) && Number(item) > 0)) &&
+    Object.entries(defaults).every(([key, amount]) => Number(amount) <= Number(limits[key])) &&
+    typeof value.tier === "string" && Array.isArray(value.upstreamData) && value.upstreamData.every(item => boundedString(item, 500))
+  }
+  if (!keys(value, ["pipelineKind", "fields", "fixed", "holdUsd", "upstreamData"]) ||
+    !Array.isArray(value.fields) || value.fields.length > 16 || !value.fields.every(cloudField) ||
+    !Array.isArray(value.fixed) || value.fixed.length > 16 || !value.fixed.every(item => object(item) && keys(item, ["name", "value"]) && cloudInputName(item.name) && boundedString(item.value, 4096)) ||
+    typeof value.holdUsd !== "number" || !Number.isFinite(value.holdUsd) || value.holdUsd < 0 ||
+    !Array.isArray(value.upstreamData) || value.upstreamData.length < 1 || value.upstreamData.length > 16 || !value.upstreamData.every(item => boundedString(item, 500))) return false
+  const names = [...value.fields, ...value.fixed].map(item => item.name)
+  return new Set(names).size === names.length
+}
+function cloudField(value: unknown): boolean {
+  if (!object(value) || !cloudInputName(value.name) || typeof value.required !== "boolean" || !boundedString(value.label, 80) ||
+    (value.help !== undefined && !boundedString(value.help, 500))) return false
+  const base = ["name", "control", "required", "label", "help"]
+  if (value.control === "select") {
+    if (!keys(value, [...base, "options", "default"]) || !Array.isArray(value.options) || value.options.length < 1 || value.options.length > 32 ||
+      !value.options.every(item => object(item) && keys(item, ["value", "label"]) && boundedString(item.value, 256) && boundedString(item.label, 80))) return false
+    const values = value.options.map(item => item.value)
+    return new Set(values).size === values.length && (value.default === undefined || boundedString(value.default, 256) && values.includes(value.default))
+  }
+  return keys(value, [...base, "minChars", "maxChars"]) && (value.control === "text" || value.control === "textarea") &&
+    Number.isInteger(value.maxChars) && Number(value.maxChars) >= 1 && Number(value.maxChars) <= 65536 &&
+    (value.minChars === undefined || Number.isInteger(value.minChars) && Number(value.minChars) >= 0 && Number(value.minChars) <= Number(value.maxChars))
+}
+function cloudInputName(value: unknown): boolean { return typeof value === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(value) }
+function boundedString(value: unknown, max: number): boolean { return typeof value === "string" && value.length > 0 && value.length <= max }
+
 function json(value: unknown): value is Json {
   if (value === null || typeof value === "string" || typeof value === "boolean") return true
   if (typeof value === "number") return Number.isFinite(value)

@@ -1,15 +1,15 @@
 {
- "_source": "Sampled by `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` (alpha-code#1668 L6) at 8fcf26d064: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. The build agent's `read *.env` ask fired on a mock `read .env`. `frame` is the raw permission.asked frame; `list` is GET /api/permission/request right after it. No ext runs here, so metadata is empty; tests add the four I7a keys.",
+ "_source": "Sampled by `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` (alpha-code#1668 L6) at d03c4a62e9: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. The build agent's `read *.env` ask fired on a mock `read .env`. `frame` is the raw permission.asked frame; `list` is GET /api/permission/request right after it. No ext runs here, so metadata is empty; tests add the four I7a keys.",
  "frame": {
-  "id": "evt_22ae8d211002u15jP30p9LOay9",
-  "created": 1796016230929,
+  "id": "evt_22b758c5d001ew0ppvEU2HIbzl",
+  "created": 1796025453661,
   "type": "permission.asked",
   "location": {
-   "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-0TWAvj/proj"
+   "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-gOT1nj/proj"
   },
   "data": {
-   "id": "per_22ae8d2110013TaJZhGCd9pjFu",
-   "sessionID": "ses_dd5172eb3ffeG0u2qdPpbUGdyI",
+   "id": "per_22b758c5c002b2vz5Sy44OrzUQ",
+   "sessionID": "ses_dd48a7467ffeliiEkU2AqprYgr",
    "action": "read",
    "resources": [
     ".env"
@@ -19,19 +19,19 @@
    ],
    "source": {
     "type": "tool",
-    "messageID": "msg_22ae8d154001yw4w3Hp8CqFJ9D",
-    "id": "call_mock_env_l2wlx"
+    "messageID": "msg_22b758ba10014X116p2FCNT10u",
+    "id": "call_mock_env_eeq5v"
    }
   }
  },
  "list": {
   "location": {
-   "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-0TWAvj/proj"
+   "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-gOT1nj/proj"
   },
   "data": [
    {
-    "id": "per_22ae8d2110013TaJZhGCd9pjFu",
-    "sessionID": "ses_dd5172eb3ffeG0u2qdPpbUGdyI",
+    "id": "per_22b758c5c002b2vz5Sy44OrzUQ",
+    "sessionID": "ses_dd48a7467ffeliiEkU2AqprYgr",
     "action": "read",
     "resources": [
      ".env"
@@ -41,8 +41,8 @@
     ],
     "source": {
      "type": "tool",
-     "messageID": "msg_22ae8d154001yw4w3Hp8CqFJ9D",
-     "id": "call_mock_env_l2wlx"
+     "messageID": "msg_22b758ba10014X116p2FCNT10u",
+     "id": "call_mock_env_eeq5v"
     }
    }
   ]
@@ -54,19 +54,19 @@
    "packages/cli": "544883d154af3d90d64f2638bef467852fe252aa",
    "packages/client": "e26577f3039069a20df20d8c12f792a3531418e8",
    "packages/codemode": "eb7ca2279c0d93a2e967709e18346f3aa31a8e23",
-   "packages/core": "ac2b70dff13571ea104ee18caa0511c268e57a32",
+   "packages/core": "eb09a03e72f32d725169d57b55ab8e4f12abb046",
    "packages/latex": "abcd38e17eb09d996d975964f46be0a2e758fdf4",
    "packages/merman": "3feaef89d940956096deb30e2b9f85f3fabdfe15",
    "packages/plugin": "975307f3e7e5e953b5ffd49840b69ab4ac200f9d",
    "packages/plugin-browser": "a3fd121205a803d1a82d97514cc09245010656cb",
    "packages/protocol": "3117071f374c96909ccc2250cd5333a11d521854",
-   "packages/schema": "935f6d8a0da4e68ffb7fec8b8002b2431e7155d1",
+   "packages/schema": "b64f2980f41d7560a301a4bbc8e880cb1e227711",
    "packages/server": "48bfa1e931af6e4c7d973119e173d28124aaa53d",
    "packages/simulation": "7b707eb9b69aa826e91677a8416cfb8cda3efcf5",
    "packages/theme": "0afba31d85d03fa7e34f8a98a38ccf355d6ec6c5",
    "packages/tui": "ceda52b2e7ba2f5d9c2a74814879eca606586a56",
    "packages/ui": "f2726368d2f8590af83a2101579f38be14d3497f",
-   "packages/util": "048c3d2572db81c2d98dc44df37fbfd2721b51e0"
+   "packages/util": "5b3cb22ef9507f0718e53fd5b0b0bb5ebdab7eb2"
   }
  }
 }

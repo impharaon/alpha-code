@@ -182,7 +182,7 @@ async function boot() {
     },
     fork: ((_file: string, _args: string[], options: { env: Record<string, string> }) => {
       const peer = new EventEmitter() as EventEmitter & { pid: number; stdout: unknown; stderr: unknown; postMessage: (message: unknown) => void; kill: () => void }
-      child = fork(join(import.meta.dir, "../../native/codepuppy-fence/test/project-writable-engine.fixture.ts"), [], { execPath: process.execPath, env: { ...options.env, HOME: join(install, "home"), TMPDIR: install, CODEPUPPY_WRITABLE_ENGINE_ROOT: install, CODEPUPPY_WRITABLE_A: P, CODEPUPPY_WRITABLE_OUTSIDE: join(run, "self-check-outside"), CODEPUPPY_WRITABLE_MODEL_URL: `http://127.0.0.1:${modelProxy.port}/v1`, CODEPUPPY_WRITABLE_PARENT_PORT: "1", CODEPUPPY_WRITABLE_DIRECTORY_ACCESS: "1" }, stdio: ["ignore", "pipe", "pipe", "ipc"] })
+      child = fork(join(import.meta.dir, "../../native/codepuppy-fence/test/project-writable-engine.fixture.ts"), [], { execPath: process.execPath, env: { ...options.env, HOME: join(install, "home"), TMPDIR: install, CODEPUPPY_WRITABLE_ENGINE_ROOT: install, CODEPUPPY_WRITABLE_A: P, CODEPUPPY_WRITABLE_OUTSIDE: join(run, "self-check-outside"), CODEPUPPY_WRITABLE_MODEL_URL: `http://127.0.0.1:${modelProxy.port}/v1`, CODEPUPPY_WRITABLE_PARENT_PORT: "1" }, stdio: ["ignore", "pipe", "pipe", "ipc"] })
       peer.pid = child.pid!
       peer.stdout = child.stdout; peer.stderr = child.stderr
       child.stdout?.on("data", (chunk) => { childLogs.push(String(chunk)) })

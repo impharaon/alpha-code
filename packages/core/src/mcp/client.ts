@@ -744,8 +744,8 @@ function negotiation(protocol: ConfigMCP.Protocol | undefined): VersionNegotiati
 
 // codepuppy(I-02) ── a link keeps what the server said about the resource (name, type, size, description), not just its URI.
 function resourceLinkText(link: { uri: string; name: string; title?: string; description?: string; mimeType?: string; size?: number }) {
-  const facts = [link.mimeType, typeof link.size === "number" ? `${link.size} bytes` : undefined].filter(Boolean).join(", ")
-  const head = `[Resource link: ${link.title ?? link.name} <${link.uri}>${facts ? ` (${facts})` : ""}]`
+  const facts = [link.mimeType, Number.isFinite(link.size) ? `${link.size} bytes` : undefined].filter(Boolean).join(", ")
+  const head = `[Resource link: ${link.title || link.name} <${link.uri}>${facts ? ` (${facts})` : ""}]`
   return link.description ? `${head}\n${link.description}` : head
 }
 // codepuppy ── end

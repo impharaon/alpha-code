@@ -60,6 +60,18 @@ export function packageToolCall(facts: ToolFacts, input: unknown, bindings: Read
   return { name, input: input && typeof input === "object" && !Array.isArray(input) ? Object.fromEntries(Object.entries(input).map(([key, value]) => [mapping[key] ?? key, format === "claude" && key === "path" && fields.path && typeof value === "string" ? resolve(directory, value) : value])) : input }
 }
 
+/** Only MCP's advisory fields belong in approval metadata; server extension keys stay out. */
+export function mcpToolAnnotations(value: unknown): Readonly<Record<string, unknown>> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return
+  const annotations = value as Record<string, unknown>
+  return Object.fromEntries([
+    ...["destructiveHint", "readOnlyHint", "idempotentHint", "openWorldHint"]
+      .filter((key) => typeof annotations[key] === "boolean")
+      .map((key) => [key, annotations[key]]),
+    ...(typeof annotations.title === "string" ? [["title", annotations.title.slice(0, 200)]] : []),
+  ])
+}
+
 /** Registry entry as the promise plugin API lists it. */
 export interface RegisteredTool {
   readonly id: string
@@ -199,6 +211,7 @@ export function toolFacts(tool: RegisteredTool, input: IdentityInput): ToolFacts
         borrowed = true
         continue
       }
+      const annotations = mcpToolAnnotations(tool.annotations)
       return {
         technicalId,
         permission,
@@ -207,9 +220,7 @@ export function toolFacts(tool: RegisteredTool, input: IdentityInput): ToolFacts
         bindingDigest: bindingDigest ?? mcpBindingDigest(server, entry),
         location: mcpLocation(entry),
         transport: mcpTransportFact(entry),
-        ...(typeof tool.annotations === "object" && tool.annotations !== null && !Array.isArray(tool.annotations)
-          ? { annotations: tool.annotations as Readonly<Record<string, unknown>> }
-          : {}),
+        ...(annotations === undefined ? {} : { annotations }),
       }
     }
   }

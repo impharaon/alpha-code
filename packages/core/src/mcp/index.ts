@@ -135,6 +135,7 @@ type ServerEntry = {
   declaredTools?: ReadonlyArray<Tool>
   // codepuppy(#1690): the initial start, which holds the server lock through its handshake.
   starting?: Fiber.Fiber<void>
+  reconnect?: Fiber.Fiber<void>
 }
 
 // A client-hosted MCP server attached over a connection the client opened. Internal: never listed,
@@ -515,11 +516,19 @@ export const layer = (options?: Options) =>
 
       // codepuppy(#1563 AC3) ── a failed remote server reconnects in the background: 30 s, doubling, capped at 10 min.
       // Runs only if the entry is still the live one and still failed when its turn comes.
-      const scheduleReconnect = (name: ServerName, entry: ServerEntry) => {
+      const interruptReconnect = Effect.fnUntraced(function* (entry: ServerEntry) {
+        const reconnect = entry.reconnect
+        entry.reconnect = undefined
+        // A failed reconnect schedules its successor inline; it must finish rather than interrupt itself.
+        if (reconnect && reconnect.id !== (yield* Effect.withFiber(Effect.succeed)).id)
+          yield* Fiber.interrupt(reconnect)
+      })
+      const scheduleReconnect = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
+        yield* interruptReconnect(entry)
         entry.failures = (entry.failures ?? 0) + 1
         const generation = entry.generation
-        fork(
-          Effect.sleep(reconnectDelay(entry.failures)).pipe(
+        entry.reconnect = fork(
+          Effect.sleep(reconnectDelay(entry.config.type === "local" && entry.exits ? entry.exits : entry.failures)).pipe(
             Effect.andThen(
               Effect.gen(function* () {
                 if (entries.get(name) !== entry || entry.status.status !== "failed" || entry.config.disabled) return
@@ -531,7 +540,7 @@ export const layer = (options?: Options) =>
             ),
           ),
         )
-      }
+      })
       // codepuppy ── end
 
       const makeEntry = (name: ServerName, config: Mcp.ServerConfig, started: number): ServerEntry => {
@@ -621,7 +630,7 @@ export const layer = (options?: Options) =>
                   entry.generation = (entry.generation ?? 0) + 1 // codepuppy(review R1 #6)
                   yield* Effect.logWarning("mcp connect failed", { server: name, status: entry.status, code: cause?.code })
                   yield* bus.publish(McpEvent.StatusChanged, { server: name })
-                  if (failure.status === "failed" && cause?.reconnect) scheduleReconnect(name, entry) // codepuppy(#1563)
+                  if (failure.status === "failed" && cause?.reconnect) yield* scheduleReconnect(name, entry) // codepuppy(#1563)
                 }),
               // Every start runs under the server lock, so the attempt read here is the one it began.
               settled: Effect.suspend(() => {
@@ -641,7 +650,7 @@ export const layer = (options?: Options) =>
                   entry.status = { status: "failed", error: withFailureCode(entry.cause.code, reason) }
                   yield* entry.connection.stop
                   yield* bus.publish(McpEvent.StatusChanged, { server: name })
-                  if (entry.cause.reconnect) scheduleReconnect(name, entry)
+                  if (entry.cause.reconnect) yield* scheduleReconnect(name, entry)
                 }),
               changed: (kind) => bus.publish(changes[kind], { server: name }),
             },
@@ -709,6 +718,7 @@ export const layer = (options?: Options) =>
         })
 
       const disposeServer = Effect.fnUntraced(function* (entry: ServerEntry) {
+        yield* interruptReconnect(entry)
         yield* releaseEntrySessions(entry)
         yield* entry.connection.stop
         if (entry.registration) yield* entry.registration.dispose
@@ -882,6 +892,7 @@ export const layer = (options?: Options) =>
           // codepuppy(#1690): a start still in its handshake would hold the lock until the startup timeout (30 s by
           // default), so removal on Location shutdown waited it out. Interrupt it first: the client closes the transport
           // on the way out (stdin, grace, SIGTERM, SIGKILL) and the removal below closes the attempt's scope.
+          yield* interruptReconnect(entry)
           if (entry.starting) yield* Fiber.interrupt(entry.starting)
           yield* (updated ? replaceServer(name, updated) : removeServer(name, entry)).pipe(locks.withLock(name))
         }
@@ -897,6 +908,7 @@ export const layer = (options?: Options) =>
           const match = Array.from(entries).find(([, entry]) => entry.integrationID === integrationID)
           if (!match) return
           const name = match[0]
+          yield* interruptReconnect(match[1])
           yield* Effect.gen(function* () {
             // add() or remove() may have replaced or deleted the entry while we waited for the lock.
             const entry = entries.get(name)
@@ -962,6 +974,7 @@ export const layer = (options?: Options) =>
         }),
         connect: Effect.fn("MCP.connect")(function* (server) {
           const name = ServerName.make(server)
+          yield* interruptReconnect(yield* requireServer(name))
           yield* transition(
             Effect.gen(function* () {
               const entry = yield* requireServer(name)
@@ -974,6 +987,7 @@ export const layer = (options?: Options) =>
         }),
         disconnect: Effect.fn("MCP.disconnect")(function* (server) {
           const name = ServerName.make(server)
+          yield* interruptReconnect(yield* requireServer(name))
           yield* transition(
             Effect.gen(function* () {
               const entry = yield* requireServer(name)

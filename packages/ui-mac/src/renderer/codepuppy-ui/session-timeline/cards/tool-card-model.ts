@@ -1559,7 +1559,7 @@ export function mcpProgressTextOf(part: ToolPart): string | undefined {
   const update = mcpProgress(metadataOf(part)[MCP_PROGRESS_KEY])
   if (!update) return undefined
   if (update.total !== undefined) return `${Math.min(100, Math.round((update.progress / update.total) * 100))}%`
-  return String(Math.round(update.progress * 100) / 100)
+  return Number.isFinite(update.progress * 100) ? String(Math.round(update.progress * 100) / 100) : String(update.progress)
 }
 
 export function toolStepLineOf(part: ToolPart): ToolStepLine {

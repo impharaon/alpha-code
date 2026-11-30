@@ -236,7 +236,9 @@ export function createComposerAutocomplete(opts: {
   }
   // I-02:已连接 MCP 服务的资源与资源模板 —— 与 git 变更文件同节奏,@ 弹窗打开时拉一次;失败 / 无目录 → 空(不留上个工作区的)。
   const [mcpResources, setMcpResources] = createSignal<Array<{ server: string; name: string; uri: string }>>([])
+  let resourceRequest = 0
   const refreshResources = async () => {
+    const request = ++resourceRequest
     const dir = opts.directory()
     const c = opts.sdk()
     if (!dir || !c) {
@@ -244,6 +246,7 @@ export function createComposerAutocomplete(opts: {
       return
     }
     const { data, error } = await c.experimental.resource.list({ directory: dir }).catch(() => ({ data: undefined, error: true }) as const)
+    if (request !== resourceRequest || dir !== opts.directory()) return
     setMcpResources(!error && data ? Object.values(data).map((r) => ({ server: r.client, name: r.name, uri: r.uri })) : [])
   }
   let wasAt = false
@@ -251,9 +254,17 @@ export function createComposerAutocomplete(opts: {
     const isAt = view()?.mode === "at"
     if (isAt && !wasAt) {
       void refreshChanged()
-      void refreshResources()
     }
     wasAt = isAt
+  })
+
+  const resourceMenuOpen = createMemo(() => view()?.mode === "at" && !viaButton())
+  createEffect(() => {
+    opts.directory()
+    resourceRequest++
+    onCleanup(() => { resourceRequest++ })
+    setMcpResources([])
+    if (resourceMenuOpen()) void refreshResources()
   })
 
   // ── item lists ──────────────────────────────────────────────────────────

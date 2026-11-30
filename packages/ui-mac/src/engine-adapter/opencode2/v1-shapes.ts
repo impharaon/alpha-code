@@ -551,7 +551,7 @@ export function v1ErrorData(message: string): { message: string; metadata?: { co
  */
 function mcpPromptCommand(name: string, servers: ReadonlySet<string>): boolean {
   const colon = name.indexOf(":")
-  return colon > 0 && name.indexOf(":", colon + 1) < 0 && servers.has(name.slice(0, colon))
+  return colon > 0 && colon < name.length - 1 && name.indexOf(":", colon + 1) < 0 && servers.has(name.slice(0, colon))
 }
 
 /** 2.x 的命令(只有名字和说明)与技能 → v1 Command。v1 引擎的 `/command` 把技能列成 source=skill 的命令、MCP prompt 列成 source=mcp。 */

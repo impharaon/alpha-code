@@ -412,7 +412,7 @@ export const ROUTES: Translator<Opencode2Engine>["routes"] = {
     const [commands, skills, servers] = await Promise.all([
       context.api.command.list(at(context)),
       context.api.skill.list(at(context)),
-      context.api.mcp.list(at(context)).then((list) => list.data.map((server) => server.name), () => []),
+      context.api.mcp.list(at(context)).then((list) => list.data.filter((server) => server.status.status === "connected").map((server) => server.name), () => []),
     ])
     return context.reply(toV1Commands(commands.data, skills.data, servers))
   }),

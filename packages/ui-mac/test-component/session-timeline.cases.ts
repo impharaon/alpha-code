@@ -826,7 +826,8 @@ describe("REQ-125 C5 Major-2:截断等值稳定 + streaming 冻结", () => {
 
 // ═══════════════════ REQ-125 C6 — 卡片全集(工具/错误/重试/组/媒体/产物) ═══════════════════
 
-type SolidStore = { createStore: <T extends object>(v: T) => [T, (...args: never[]) => void] }
+type ToolStateStore = { status: string; input: Record<string, unknown>; metadata: Record<string, unknown>; time: { start: number; end?: number }; output?: string; title?: string }
+type SolidStore = { createStore: <T extends object>(v: T) => [T, import("solid-js/store").SetStoreFunction<T>] }
 const solidStore = (await import("solid-js/store/dist/store.js")) as unknown as SolidStore
 
 // #879:引擎(#878)为每次调用铸造不可变 identity 快照;专用卡分派只认它。
@@ -889,7 +890,7 @@ function assistantFixture(rowsParts: unknown[], status = "idle") {
 describe("REQ-125 C6 通用工具卡四态与分派", () => {
   test("bash 流式:运行中输出实时增行 + 块状光标;完成翻「退出 0」、光标熄灭、卡不重建", async () => {
     const host = mount()
-    const [state, setState] = solidStore.createStore<Record<string, unknown>>({
+    const [state, setState] = solidStore.createStore<ToolStateStore>({
       status: "running",
       input: { command: "bun test src", description: "跑一遍单元测试" },
       metadata: { output: "✓ one\n" },
@@ -4986,7 +4987,7 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
 
 test("video progress updates the existing card with actual coverage and unknown-total bytes", async () => {
   const host = mount()
-  const [state, setState] = solidStore.createStore<Record<string, unknown>>({ status: "running", input: {}, time: { start: 1 }, metadata: { "codepuppy.video.progress": { phase: "transcribing", completed: 60000, total: 3600000, unit: "ms" } } })
+  const [state, setState] = solidStore.createStore<ToolStateStore>({ status: "running", input: {}, time: { start: 1 }, metadata: { "codepuppy.video.progress": { phase: "transcribing", completed: 60000, total: 3600000, unit: "ms" } } })
   const display = { identity: { source: "mcp", origin: "codepuppy-video", name: "transcript" }, technicalId: "video", authority: { kind: "codepuppy-bundled", bindingId: "video", evidenceDigest: "sha256:abc" } }
   runtime.setTimelineRows(assistantFixture([toolPartFixture("prt_video", "video_transcript", state, display)], "busy"))
   await flush()
@@ -5005,7 +5006,7 @@ test("video progress updates the existing card with actual coverage and unknown-
 // I-02: red if the running step drops a third-party server's standard progress, or shows its message.
 test("standard MCP progress from a third-party server shows on its running step as a percentage", async () => {
   const host = mount()
-  const [state, setState] = solidStore.createStore<Record<string, unknown>>({ status: "running", input: {}, time: { start: 1 }, metadata: { "codepuppy.mcp.progress": { progress: 3, total: 10, message: "server words" } } })
+  const [state, setState] = solidStore.createStore<ToolStateStore>({ status: "running", input: {}, time: { start: 1 }, metadata: { "codepuppy.mcp.progress": { progress: 3, total: 10, message: "server words" } } })
   const display = { identity: { source: "mcp", origin: "docs", name: "index" }, technicalId: "docs_index", authority: { kind: "not-asserted" } }
   runtime.setTimelineRows(assistantFixture([toolPartFixture("prt_mcp_progress", "docs_index", state, display)], "busy"))
   await flush()

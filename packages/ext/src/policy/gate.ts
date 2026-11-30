@@ -25,7 +25,7 @@ import { TOOL_POLICY_REQUEST_KEY } from "../../../schema/src/codepuppy-tool-poli
 import { match } from "../../../core/src/util/wildcard"
 import type { PermissionRule } from "./managed"
 import { resolveToolPolicy, subjectBindingDigest, type EffectiveToolPolicy, type EffectiveToolPolicyReason, type ToolPolicyStore } from "./resolver"
-import type { ToolFacts } from "./identity"
+import { mcpToolAnnotations, type ToolFacts } from "./identity"
 import { classifyPermissionRequest, withRiskClassification } from "./risk"
 import { displaySnapshot } from "./display"
 
@@ -189,11 +189,12 @@ export async function confirm(deps: GateDeps, decision: GateDecision, call: Gate
   const bindingDigest = subjectBindingDigest({ identity: facts.identity, authority: facts.authority, bindingDigest: facts.bindingDigest })
   const askedBy = install ? INSTALL_ASKED_BY : rulesetAsks ? "ruleset" : "policy"
   const patterns = askedBy === "policy" ? [`${bindingDigest ?? "binding:unknown"}@${decision.revision}`] : [`call:${call.id}`]
+  const annotations = mcpToolAnnotations(facts.annotations)
   const metadata: Record<string, unknown> = {
     identity: facts.identity,
     authority: facts.authority,
     ...(facts.transport ? { transport: facts.transport } : {}),
-    ...(facts.annotations ? { annotations: facts.annotations } : {}),
+    ...(annotations === undefined ? {} : { annotations }),
     ...(facts.location && facts.identity.source === "mcp" ? { location: facts.location } : {}),
     ...(call.input !== undefined ? { args: call.input } : {}),
     // No digest (plugin and builtin tools) ⇒ no key: the engine lists pending requests over HTTP, and its encoder rejects

@@ -124,12 +124,12 @@ export async function migrateEngineData(input: { userData: string; environment: 
     return saved.record
   }
   if (input.explicitDatabase) record.outcome = "explicit-database"
-  else if (existsSync(input.targetDatabase)) record.outcome = "existing-target"
+  if (!input.explicitDatabase && existsSync(input.targetDatabase)) record.outcome = "existing-target"
   else if (input.eligible) {
-    if (!existsSync(input.sourceDatabase) && ["-wal", "-shm"].some(suffix => existsSync(`${input.sourceDatabase}${suffix}`))) throw new Error(`db-snapshot-unreadable-wal: missing main database: ${input.sourceDatabase}`)
+    if (!input.explicitDatabase && !existsSync(input.sourceDatabase) && ["-wal", "-shm"].some(suffix => existsSync(`${input.sourceDatabase}${suffix}`))) throw new Error(`db-snapshot-unreadable-wal: missing main database: ${input.sourceDatabase}`)
     if (existsSync(staging)) rmSync(staging, { recursive: true })
     mkdirSync(staging, { recursive: true, mode: 0o700 })
-    if (existsSync(input.sourceDatabase)) {
+    if (!input.explicitDatabase && existsSync(input.sourceDatabase)) {
       const database = join(staging, input.targetDatabase.slice(input.targetData.length + 1))
       const snapshot = await backupEngineDatabase(input.sourceDatabase, database)
       await validateEngineDatabase(database, snapshot.image)
@@ -155,7 +155,7 @@ export async function migrateEngineData(input: { userData: string; environment: 
       if (existsSync(source)) stageMigrationTree(source, root, staging, name)
     }
     const next = join(input.sourceData, "opencode-next.db")
-    if (existsSync(next)) {
+    if (!input.explicitDatabase && existsSync(next)) {
       const snapshot = await backupEngineDatabase(next, join(staging, "opencode-next.db"))
       await validateEngineDatabase(join(staging, "opencode-next.db"), snapshot.image)
     }
@@ -168,7 +168,7 @@ export async function migrateEngineData(input: { userData: string; environment: 
     }
     const manifest = migrationManifest(staging)
     record.files = manifest.map(entry => entry.path)
-    record.outcome = manifest.length ? "copied" : "empty"
+    record.outcome = input.explicitDatabase ? "explicit-database" : manifest.length ? "copied" : "empty"
     writeMigrationJson(journal, { record, manifest, phase: "staged" })
     publishMigrationFiles(staging, input.targetData, manifest)
     writeMigrationJson(journal, { record, manifest, phase: "published" })

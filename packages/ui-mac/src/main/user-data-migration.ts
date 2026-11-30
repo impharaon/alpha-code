@@ -4,7 +4,6 @@ import { join, relative, resolve, sep } from "node:path"
 import { applyEdits, modify, parseTree, type Node, type ParseError } from "jsonc-parser"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
 import { LEGACY_USER_DATA } from "./naming-migration-map"
-import { credentialStores } from "./codepuppy-secret-files"
 import { tryAcquireBundleLock } from "./ext-bundle-lock"
 import { mcpServerTruthPath } from "./mcp-server-truth"
 import { writeFileAtomicSync } from "./ext-atomic-fs"
@@ -93,7 +92,7 @@ export function prepareUserDataMigration(input: UserDataMigrationInput): UserDat
 
 export function credentialRefRemap(source: string, target: string) {
   const fromPrefixes = [...new Set([resolve(source), realpathSync(source)])]
-  const stores = credentialStores({ userDataPath: source }).slice(0, 6).map(store => relative(source, store.path))
+  const stores = [USER_DATA_LAYOUT.secrets, USER_DATA_LAYOUT.mcpSecrets, USER_DATA_LAYOUT.envFile, USER_DATA_LAYOUT.auth, USER_DATA_LAYOUT.pkce, USER_DATA_LAYOUT.byokKeys]
   const names = new Map([...stores.map(name => [name, name] as const), ...Object.entries(LEGACY_USER_DATA).filter(([key]) => stores.includes(USER_DATA_LAYOUT[key as keyof typeof LEGACY_USER_DATA])).map(([key, name]) => [name, USER_DATA_LAYOUT[key as keyof typeof LEGACY_USER_DATA]] as const)])
   const to = resolve(target)
   return (value: string) => value.replace(/\{file:([^}]+)\}/g, (token, file: string) => {

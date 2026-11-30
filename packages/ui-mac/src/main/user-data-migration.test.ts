@@ -6,6 +6,7 @@ import { APP_IDS, LEGACY_APP_IDS, credentialRefRemap, finishUserDataMigration, h
 import { migrationDirectory, migrationMarker, readMigrationRecord, writeMigrationRecord } from "./sovereignty-migration"
 import { writeMcpSecretVersioned, gcMcpSecretVersionsLocked, newMcpSecretVersionId } from "./codepuppy-mcp-secrets"
 import { credentialStores, readCredentialTable } from "./codepuppy-secret-files"
+import { readInstalledPluginSettings, validInstalledPluginSettings } from "../shared/installed-plugin-settings"
 import { createMigrationFs } from "./naming-migration-fs"
 import { openJournal } from "./naming-migration-journal"
 
@@ -151,4 +152,20 @@ test("source symlink outside the eligible root fails honestly and never writes s
   expect(() => prepareUserDataMigration(input)).toThrow("source link escapes")
   expect(readFileSync(outside, "utf8")).toBe("outside sentinel")
   expect(existsSync(migrationMarker(input.userData, "user-data"))).toBe(false)
+})
+
+// Integration: use the installed settings image from preparePluginSettings and its actual strict reader.
+test("package settings references and dataHome remain accepted by the strict installed-settings decoder", () => {
+  for (const withDataHome of [true, false]) {
+    const input = fixture()
+    put(join(input.legacyUserData, "codepuppy-auth.json"), "opaque encrypted sentinel")
+    const file = join(input.globalRoot, "ext-store", "bundle--settings", "package-settings.json")
+    const settings = { packageId: "local:settings", ...(withDataHome ? { dataHome: join(input.legacyUserData, "data") } : {}), values: { TOKEN: { secret: "private" } }, secretRefs: { private: `{file:${join(input.legacyUserData, "alpha-secrets", "TOKEN")}}` }, versions: {}, mcpVersions: {} }
+    expect(validInstalledPluginSettings(settings)).toBe(withDataHome)
+    put(file, JSON.stringify(settings))
+    finishUserDataMigration({ ...input, migration: prepareUserDataMigration(input) })
+    const result = readInstalledPluginSettings(input.globalRoot, "bundle--settings")
+    expect(result).toEqual({ ...settings, dataHome: input.dataHome, secretRefs: { private: `{file:${join(input.userData, "codepuppy-secrets", "TOKEN")}}` } })
+    expect(validInstalledPluginSettings(JSON.parse(readFileSync(file, "utf8")))).toBe(true)
+  }
 })

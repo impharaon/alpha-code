@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import {
   __resetCodePuppyCredentialsForTests,
   codepuppyCredential,
+  codepuppyCredentialValues,
   installCodePuppyCredentialSource,
   parseCodePuppyCredentials,
   publishCodePuppyCredentials,
@@ -168,6 +169,33 @@ describe("进程内表与读者", () => {
     next = new Error("no reply")
     await expect(refreshCodePuppyCredentials()).rejects.toThrow("no reply")
     expect(codepuppyCredential(INLINE)).toBe("FAKE-renewed")
+  })
+})
+
+describe("codepuppyCredentialValues —— 结果遮盖的登记值(secrets 设计 v3.6 §4.3.2)", () => {
+  test("没发布 ⇒ [];发布后每项值 trim、去空、去重,不看 use、不带路径;换表即换值", () => {
+    expect(codepuppyCredentialValues()).toEqual([])
+    publishCodePuppyCredentials({
+      ...table,
+      "/u/data/codepuppy-secrets/OPENAI_API_KEY": { value: "  FAKE-platform\n", use: { kind: "inline" } },
+      "/u/data/codepuppy-secrets/EMPTY": { value: " \n\t", use: { kind: "inline" } },
+      "/u/data/codepuppy-mcp-secrets/alpha/v-0000bbbb/TOKEN": { value: "FAKE-two\nlines", use: { kind: "connector", server: "alpha" } },
+    })
+    expect([...codepuppyCredentialValues()].sort()).toEqual(["FAKE-alpha", "FAKE-bravo", "FAKE-platform", "FAKE-two\nlines"])
+    publishCodePuppyCredentials({ [INLINE]: { value: "FAKE-renewed", use: { kind: "inline" } } })
+    expect(codepuppyCredentialValues()).toEqual(["FAKE-renewed"])
+  })
+
+  test("已发布的对象形状不对 ⇒ 抛,消息不带值", () => {
+    ;(globalThis as Record<symbol, unknown>)[Symbol.for("codepuppy.credentials")] = { relative: { value: "FAKE-hidden", use: { kind: "inline" } } }
+    let message = ""
+    try {
+      codepuppyCredentialValues()
+    } catch (error) {
+      message = (error as Error).message
+    }
+    expect(message).toMatch(/^Code Puppy credentials: /)
+    expect(message).not.toContain("FAKE-hidden")
   })
 })
 

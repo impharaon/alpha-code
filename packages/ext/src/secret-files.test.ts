@@ -5,10 +5,12 @@ import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { createSecretFiles, sourceVersion } from "./secret-files"
 import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
+import { __resetCodePuppyCredentialsForTests, publishCodePuppyCredentials } from "../../util/src/codepuppy-credentials"
 
 const owned: string[] = []
 const fixture = (name: string) => new URL(`./fixtures/secret-files/${name}`, import.meta.url)
 afterEach(async () => {
+  __resetCodePuppyCredentialsForTests()
   for (const root of owned.splice(0)) await rm(root, { recursive: true, force: true })
 })
 async function setup() {
@@ -371,4 +373,42 @@ test("encrypted stores retain only the latest bytes at each path", async () => {
   const snapshot = files.values()
   await files.refresh()
   expect(files.values()).toBe(snapshot)
+})
+
+// Spec v7 BR-03 (design v3.6 §4.3.2): the values the app registered, read from the engine process's credential table.
+const registered = (values: Record<string, string>) =>
+  publishCodePuppyCredentials(Object.fromEntries(Object.entries(values).map(([name, value]) => [`/u/data/codepuppy-secrets/${name}`, { value, use: { kind: "inline" as const } }])))
+
+test("registered credential values join collection with the env credential units, however short", async () => {
+  const { files } = await setup()
+  const key = randomUUID()
+  registered({ BYOK_KEY: `${key}\n`, MULTI: "first-line\nsecond-line", DSN: "postgres://app:p%40ss@db/x", SHORT: "x" })
+  await files.refresh()
+  for (const value of [key, "first-line\nsecond-line", "first-line", "second-line", "postgres://app:p%40ss@db/x", "p%40ss", "p@ss", "x"])
+    expect([value, contains(files, value)]).toEqual([value, true])
+  expect(contains(files, `${key}\n`)).toBe(false)
+  files.dispose()
+})
+
+test("a value registered after collection began counts from the next refresh and stays once it leaves the table", async () => {
+  const { files } = await setup()
+  const late = randomUUID()
+  await files.refresh()
+  expect(contains(files, late)).toBe(false)
+  registered({ LATE: late })
+  await files.refresh()
+  expect(contains(files, late)).toBe(true)
+  registered({})
+  await files.refresh()
+  expect(contains(files, late)).toBe(true)
+  files.dispose()
+})
+
+test("a credential table this bundle cannot parse rejects the refresh", async () => {
+  const { files } = await setup()
+  ;(globalThis as Record<symbol, unknown>)[Symbol.for("codepuppy.credentials")] = { relative: { value: "x", use: { kind: "inline" } } }
+  await expect(files.refresh()).rejects.toThrow(/^Code Puppy credentials: /)
+  registered({})
+  await files.refresh()
+  files.dispose()
 })

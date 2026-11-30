@@ -465,8 +465,9 @@ ADR-043 的结构性谓词(不在 `origin/dev` 里 ∧ 自报家门)。两条独
 
 ⇒ **写下来的口径**:*`.test.ts` / `.cases.ts` 是否进 typecheck,由拥有该 tsconfig 的一方决定;
 但凡一个包的 tsconfig 把它们收进来了,该包的 typecheck 就必须在门里。*
-今天的取值:`packages/opencode` **收进 + 在门里**(本节);`packages/ui-mac` **不收**
-(存量成本 1264 / 129 条,登记在 §6「已知不修」)。
+今天的取值:`packages/opencode` **收进 + 在门里**(本节);`packages/ui-mac` 与 `packages/ext` 的
+`*.cases.ts`(ui-mac 另含 `native/*/test`)由各自的 `tsconfig.cases.json` 收进,包的 `typecheck` 在 tsgo 之后
+用 `bun check` 检查,仍是门的 [4/14] 步(`#1846`);ui-mac 的 `*.test.ts` 仍不收。
 
 #### 门与防漂
 
@@ -746,10 +747,8 @@ darwin 与 linux 同为 posix,钉 `win32` 会把路径语义改坏。
 - **CI 仍跑在 ubuntu**。换 macOS runner 能让平台那一格从「模拟」变成「真验」,代价是 10 倍
   Actions 分钟数。本票不做,记在这里;真要做是一张独立票。
 - **`#649` 的三份 opencode 测试仍无人执行**。逐份取舍要付 CI 时间的账,归 `#649`。
-- **`packages/ui-mac` 的 `*.test.ts` / `*.cases.ts` 仍在 typecheck 之外**(§3.11)。实测代价
-  1264 条(含 test)/ 129 条(只含 cases),首条是 `Cannot find module 'bun:test'` —— 要先给
-  ui-mac 的 `compilerOptions.types` 加 bun 类型再逐条收。`#1134` 不做,记在这里;真要做是一张
-  独立票。**在那之前,ui-mac 的 `.cases.ts` 写错类型不会有任何东西变红。**
+- **`packages/ui-mac` 的 `*.test.ts` 仍在 typecheck 之外**(§3.11)。`*.cases.ts` 与 `native/*/test`
+  已由 `#1846` 收进 `tsconfig.cases.json`,写错类型在 [4/14] 步变红。
 - ~~**分支保护的幽灵 context** 归 `#717`~~ —— **已闭合**(§3.5)。owner 2026-08-03 改掉分支保护设置,
   `#717` 补上仓内记录 [`.github/required-contexts.txt`](../../.github/required-contexts.txt) 与两条防漂断言。
   **残余缺口(有意留着,不假装闭合)**:真源是仓外的 GitHub 设置,CI 够不着 ⇒ 「只改 GitHub 设置」

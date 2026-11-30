@@ -921,13 +921,31 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
       // I-11(design v9 §5「MCP 组件开关」):an official toggle is the durable write plus convergence — no reload
       // request and no restart, whether or not answers are running. The credential step follows the ledger intent.
       busy = true
-      for (const [state, expected] of [["enabled", value], ["disabled", ""]] as const) {
-        const toggled = await handlers.get("ext-set-install-state")!({}, { type: "mcp", name, scope: "global", state })
-        expect(toggled).toMatchObject({ ok: true })
-        expect(toggled).not.toHaveProperty("reason")
-        await scheduler.settled()
-        expect(events).toEqual([])
-        expect(readFileSync(officialConnectorConfig(root, name, versions[0]!).file, "utf8")).toBe(expected)
+      // secrets design v3.6 §4.3.2: materialising the runtime plaintext pushes the whole table to the generation (acknowledged
+      // here at once); writing the disabled empty file pushes nothing.
+      const { attachCredentialPublication } = await import("../src/main/sidecar-credentials")
+      const { buildCredentialTable } = await import("../src/main/codepuppy-credential-table")
+      const pushed: Array<{ revision: number; credentials: Record<string, { value: string }> }> = []
+      const publication = attachCredentialPublication({
+        table: () => buildCredentialTable(join(home, "userData"), () => {}),
+        post: (message) => {
+          pushed.push(message as never)
+          queueMicrotask(() => publication.receive({ type: "credentials.published", revision: (message as { revision: number }).revision }))
+        },
+      })
+      try {
+        for (const [state, expected] of [["enabled", value], ["disabled", ""]] as const) {
+          pushed.length = 0
+          const toggled = await handlers.get("ext-set-install-state")!({}, { type: "mcp", name, scope: "global", state })
+          expect(toggled).toMatchObject({ ok: true })
+          expect(toggled).not.toHaveProperty("reason")
+          await scheduler.settled()
+          expect(events).toEqual([])
+          expect(readFileSync(officialConnectorConfig(root, name, versions[0]!).file, "utf8")).toBe(expected)
+          expect([state, pushed.length, pushed.some((message) => Object.values(message.credentials).some((entry) => entry.value === value))]).toEqual(state === "enabled" ? [state, 1, true] : [state, 0, false])
+        }
+      } finally {
+        publication.detach()
       }
       busy = false
       // Make cleanup fail after configuration removal. The receipt must survive for retry.

@@ -39,7 +39,9 @@ import { createShellRunState, shellRunProps, transitionShellRun, viewShellRun } 
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { allowProject, codepuppyEngine, fakeMainReceived, policyStore, probe, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
 import { watchExplicitSources } from "./engine-explicit-config"
-import { handOverCredentials } from "../../test-component/credential-table"
+import { handOverCredentials, mainCredentialTable } from "../../test-component/credential-table"
+import { writeMcpSecretVersioned } from "./codepuppy-mcp-secrets"
+import { attachCredentialPublication, credentialsPublished, publishAcknowledged, type CredentialsMessage } from "./sidecar-credentials"
 import { customProviderSecretName, secretFilePath, writeSecretFileAtomic } from "./codepuppy-secret-files"
 import { BYOK_ADAPTERS } from "./byok-adapters"
 
@@ -992,6 +994,45 @@ describe("protected files", () => {
       } finally { restore() }
     })
   })
+
+  test("protected files a connector token saved while a shell runs is masked once its table is acknowledged", async () => {
+    // Design v3.6 §4.3.2: saving writes through main's store writer, which pushes the whole table to this generation. On a
+    // busy sidecar thread that push waits (fence P-18); here the port delivers it 1.5 s later. Once the save's wait returned,
+    // the background shell's next print and a read both show the mask.
+    const token = `tok-${randomUUID()}`
+    const server = "notes-connector"
+    await protectedRow(BUILD, {
+      "notes.txt": `log: ${token}\nplain line stays\n`,
+      "print.mjs": "import fs from 'node:fs'; const wait=async f=>{while(!fs.existsSync(f)) await new Promise(r=>setTimeout(r,20))}; console.log('waiting'); await wait('go'); console.log(fs.readFileSync('notes.txt','utf8')); await wait('done');",
+    }, async (row) => {
+      const held: Array<Extract<CredentialsMessage, { revision: number }>> = []
+      const port = attachCredentialPublication({ table: mainCredentialTable, post: (message) => void held.push(message as Extract<CredentialsMessage, { revision: number }>) })
+      try {
+        expect(await row.call("shell", { command: "node print.mjs", background: true })).toEqual([])
+        await eventually(() => row.captures.length > 0 && fs.readFileSync(row.captures[0]!.file, "utf8").includes("waiting"), "background shell running")
+        const capture = row.captures[0]!
+        expect(writeMcpSecretVersioned(userData, server, "v-0000aaaa", "TOKEN", token)).toMatchObject({ ok: true })
+        expect(held).toHaveLength(1)
+        setTimeout(() => { for (const message of held.splice(0)) publishAcknowledged(message, (reply) => port.receive(reply)) }, 1500)
+        await credentialsPublished()
+        fs.writeFileSync(path.join(row.directory, "go"), "")
+        await eventually(() => fs.readFileSync(capture.file, "utf8").includes("plain line stays"), "background print after the save")
+        const live = fs.readFileSync(capture.file, "utf8")
+        expect(await row.call("read", { path: "notes.txt" })).toEqual([])
+        const read = await row.snapshot()
+        hidden({ live, ...read }, [token])
+        expect(live.includes("log: [REDACTED]")).toBe(true)
+        for (const line of ["log: [REDACTED]", "plain line stays"]) expect([line, read.model.includes(line)]).toEqual([line, true])
+        fs.writeFileSync(path.join(row.directory, "done"), "")
+        await eventually(() => row.captures.some((event) => event.id === capture.id && event.phase === "end"), "background shell end")
+        hidden({ disk: fs.readFileSync(capture.file, "utf8") }, [token])
+      } finally {
+        port.detach()
+        fs.rmSync(path.join(userData, "codepuppy-mcp-secrets", server), { recursive: true, force: true })
+        handOverCredentials()
+      }
+    })
+  }, 60_000)
 
   test("protected files Code Mode results errors and cancelled progress", async () => {
     const value = "1234"

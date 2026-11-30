@@ -243,3 +243,10 @@ describe("applyPlatformCredentialsHot —— T2 推送", () => {
     expect(pushed).toBe(1)
   })
 })
+
+// Retried R1 renames may leave these files beside credentials/; they remain main-only.
+test("unmigrated preserved credentials remain in the deny-read/write fence", () => {
+  const layout = credentialLayout({ userDataPath: tmp })
+  for (const name of ["codepuppy-auth.json", "codepuppy-byok-keys.json", "codepuppy.env"])
+    expect(layout.fence).toContainEqual({ path: path.join(tmp, name), kind: "file" })
+})

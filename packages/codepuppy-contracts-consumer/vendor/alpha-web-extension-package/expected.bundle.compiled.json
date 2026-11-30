@@ -157,7 +157,7 @@
     ],
     "root": {
       "compatibility": {
-        "reportSha256": "1ece39b971250dcf8bf9374a9495d8ea8a75335b4d134f72781b2db3659fd864",
+        "reportSha256": "1c243c46b15bc7fd7c6632ac5df94f921e559f7bcac6ea3dbd30aa079c88a6b9",
         "verdict": "compatible"
       },
       "componentId": "agent:generic-bundle-agent",

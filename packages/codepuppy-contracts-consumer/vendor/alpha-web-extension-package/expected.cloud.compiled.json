@@ -50,7 +50,7 @@
     ],
     "root": {
       "compatibility": {
-        "reportSha256": "5592467026fbc76702f692413ff619b3a0d53a3c002fc6d483ce5b3cb594e897",
+        "reportSha256": "f362a3a93bb7d74a0f2f961721a9c9668ca99d608603bce08e1f6823b79e640b",
         "verdict": "compatible"
       },
       "componentId": "cloud:html",

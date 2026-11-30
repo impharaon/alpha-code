@@ -8,7 +8,7 @@
   ],
   "hostContract": {
     "artifactPath": "packages/ui-mac/src/shared/host-extension-package-contract",
-    "artifactSha256": "254dee98bd8480cb55de26d1bbf85a8eb17cfd2b1dc3736bedeaf67b171f23c9",
+    "artifactSha256": "d5f4c9b7663484c38ec6257b825a3bc96cc932df6536417cb52d3e9ed3df967b",
     "repo": "jinjunnn/alpha-code"
   },
   "inputSha256": "2755ce416842f8174c06b5e0b90f37653ce927de7c19497c3a5584157ea0568a",

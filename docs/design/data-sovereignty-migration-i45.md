@@ -4,7 +4,7 @@ title: 数据、存储与会话主权迁移技术设计
 summary: 独立桌面目录、引擎数据与配置根，首次启动只复制并保留来源；冻结启动同步/异步分段、凭据引用改写与旧根 C1、WAL 快照、G4 由 main 写、与四层布局的边界、最小 L3 接缝及降级与清空的数据语义。
 kind: tech-design
 status: approved
-version: 3
+version: 4
 spec: "../specs/data-sovereignty-migration-i45/spec.md"
 spec_version: 1
 review:
@@ -320,10 +320,10 @@ type SovereigntyMigrationRecord = {
 
 迁库源为旧规则实际选中的同渠道 DB（打包 prod/beta 历史上都为 `Bdata/opencode/opencode.db`；未打包为旧分支后缀库）。仅在 §4.2 证明这是存量 Code Puppy 安装、无本片 marker 且新默认目标尚未被使用时首拷。旧 `.db` 不存在但有 `-wal/-shm` 残件属于恢复错误，不能记 `empty`；三者都不存在才由新引擎正常建库。
 
-1. **打开与快照**：`new DatabaseSync(source, { readOnly: true, timeout: 5000 })`（busy 等待 5000 ms）。`BEGIN` 后在同一连接读取实际表、迁移水位、会话/消息/part 等行数与 ID 范围，固定读快照；随即 `await backup(sourceConnection, stagingPath)`。`backup` 因 `SQLITE_BUSY`/`SQLITE_LOCKED` 失败时，在同一读事务内重试，至多 3 次、间隔 500 ms；仍失败返回具名错误 `db-snapshot-busy`（含源路径与阶段）。不加 `immutable=1`，不对源执行迁移/UPDATE/DELETE/checkpoint，不把源 `-wal/-shm` 作为普通文件复制。API 缺失/源无法读时返回真实错误，不回退裸 `copyFile`。
+1. **打开前检查与快照**：首次 `DatabaseSync` 打开来源之前，以只读 fd 读取 SQLite 100 字节头（第 18、19 字节均为 `2` 即 WAL 模式），并 stat 主库、`-wal`、`-shm`。**Case A：WAL 模式且 SHM 缺席**，无论只有主库还是同时有 WAL，均不得打开来源 SQLite，直接进入步骤 3。**Case B：非 WAL 模式，或 WAL 模式且 SHM 已存在**，执行 `new DatabaseSync(source, { readOnly: true, timeout: 5000 })`（busy 等待 5000 ms）。`BEGIN` 后在同一连接读取实际表、迁移水位、会话/消息/part 等行数与 ID 范围，固定读快照；随即 `await backup(sourceConnection, stagingPath)`。`backup` 因 `SQLITE_BUSY`/`SQLITE_LOCKED` 失败时，在同一读事务内重试，至多 3 次、间隔 500 ms；仍失败返回具名错误 `db-snapshot-busy`（含源路径与阶段）。不加 `immutable=1`，不对源执行迁移/UPDATE/DELETE/checkpoint。API 缺失/源无法读时返回真实错误，不回退裸 `copyFile`。
 2. **立即释放源**：`backup` 返回后**立刻** `COMMIT` 结束源读事务并 `close()` 源连接，再做任何校验；`integrity_check` 与 checkpoint 只在已释放源读标记之后、对暂存库执行，不让源 WAL 因本进程的读标记无法回收。
-3. **WAL 非空但 `-shm` 缺失**：此时只读打开会返回 `SQLITE_CANTOPEN` 或 `SQLITE_READONLY_*`。任何以 WAL 模式打开该库的进程都会建立 `-shm`，因此「复制开始与结束时 `-shm` 都不存在，且 `.db`/`-wal` 的身份、大小、mtime 前后一致」作为「无活跃写者」的可观测判据；满足时把 `.db` 与 `-wal` 两个文件复制进暂存目录，**在暂存副本上**读写打开让 SQLite 重放 WAL，然后走步骤 4–6，marker `notes` 记 `db-wal-without-shm-recovered`。判据不满足（期间出现 `-shm` 或文件变化）则回到步骤 1 的只读路径重试一次；仍失败返回具名错误 `db-snapshot-unreadable-wal`。源文件在任何分支都不被写、删或改名。这是本节唯一的文件级复制例外，且只发生在暂存目录。
-4. **暂存库校验与命名改写**：从步骤 1–2 进入时，在暂存库验证 `integrity_check=ok`，迁移水位、行数/ID 与步骤 1 在源事务内取得的值一致；不在活源上用两个时间点的 COUNT 当一致性证据。从步骤 3 的残件恢复进入时没有源事务（只读打开已失败），不存在可比的步骤 1 计数：只在 WAL 重放后的暂存库上验证 `integrity_check=ok`、schema 与迁移水位可读，不与任何源计数比较，也不为取计数再去打开源；水位与本版引擎的前后关系照旧由步骤 6 发布后的 DB 安全带预检判定。随后在暂存库上执行 `naming-migration-db.ts` 的同一组改写语句（映射式改写，对已是新名的行无变化——推断，由切片 B 的用例核实）；失败即丢弃暂存，不需要 undo 日志。不凭模型/provider 字段猜测会话归属，不重写会话 ID。
+3. **Case A：打开前缺 SHM**：只读 fd 复制前后，立即确认 SHM 均缺席，主库与 WAL（若有）的 `(dev, ino, size, mtimeMs)` 相同，且 WAL 的存在性未改变。满足时仅在暂存复制主库及存在的 WAL，**只打开暂存副本**读写重放 WAL，继续步骤 4–6。非空 WAL 存在才在 marker `notes` 记 `db-wal-without-shm-recovered`；干净关闭、无非空 WAL 时 `notes: []`。若期间出现 SHM 或文件变化，立即进入 Case B，只读 backup 路径重试一次；仍不可读返回 `db-snapshot-unreadable-wal`。来源目录不得因迁移创建 SHM/WAL；源文件在任何分支都不被删除或改名。这是本节唯一文件级复制例外；不能先尝试打开来源再判断是否需要该例外。
+4. **暂存库校验与命名改写**：从步骤 1–2 进入时，在暂存库验证 `integrity_check=ok`，迁移水位、行数/ID 与步骤 1 在源事务内取得的值一致；不在活源上用两个时间点的 COUNT 当一致性证据。从步骤 3 的 Case A 进入时没有源事务（从未打开来源 SQLite），不存在可比的步骤 1 计数：只在 WAL 重放后的暂存库上验证 `integrity_check=ok`、schema 与迁移水位可读，不与任何源计数比较，也不为取计数再去打开源；水位与本版引擎的前后关系照旧由步骤 6 发布后的 DB 安全带预检判定。随后在暂存库上执行 `naming-migration-db.ts` 的同一组改写语句（映射式改写，对已是新名的行无变化——推断，由切片 B 的用例核实）；失败即丢弃暂存，不需要 undo 日志。不凭模型/provider 字段猜测会话归属，不重写会话 ID。
 5. **完整快照**保留所有历史表，包括已有 credential/KV；复制不等于准许其激活。旧磁盘 `auth.json` 永不带入 D，Console/integrated/wellknown 读方由 §4.4–4.5 关闭。MCP 的合法 OAuth credential 继续存在，不得为移除上游登录而整表清空（`core/src/mcp/index.ts:234,346`）。
 6. **checkpoint 与发布**：在暂存库连接上执行 `PRAGMA wal_checkpoint(TRUNCATE)`，要求 `busy=0` 且 WAL 页全部 checkpoint（非 WAL 的 `log=checkpointed=-1` 也有效）。关闭全部暂存连接并重新验证可独立打开；不发布非空目标 WAL，不混入源 SHM，仅清理自己暂存的零长 WAL/SHM。原始一致快照另留 `U/state/backups/sovereignty-import.db`，不受普通备份轮转删除。fsync 暂存库，确认最终目标不存在，原子发布到 D；若目标已被使用，保留它与旧源，不覆盖。发布后在目标上执行既有 DB 安全带预检（需前进时先备份），然后写 marker、启动引擎。
 
@@ -412,7 +412,7 @@ type SovereigntyMigrationRecord = {
 | R1 复用 `com.tide.codepuppy[.beta/.dev]` 作桌面数据 ID；不换 bundle/密钥身份 | P-01/P-02；派发书已定 |
 | R2 有限复制、marker-last、源保留；共享历史无法伪造逐行产品归属 | P-02/P-03；本次明确迁移与零数据损失要求 |
 | R3 XDG 投影加完整外层 Global；不新增 server/routes L3；main 不改自身 XDG，消费方收结构化输入 | P-04/P-05/P-18；内部 Global 默认须与外层一致 |
-| R4 SQLite backup 读 WAL，源事务在备份后立即释放，checkpoint 只作用暂存；缺 SHM 残件只在暂存恢复 | P-08/P-12；目标独立验证，不裸拷日志 |
+| R4 SQLite backup 读 WAL，源事务在备份后立即释放，checkpoint 只作用暂存；打开前头检查发现 WAL 模式缺 SHM 时，只在暂存恢复（含干净关闭库） | P-08/P-12；v4 编排器技术修订及下述实际 Electron 探针；不在来源创建 SHM/WAL |
 | R5 G4 位于 `U/state/engine/engine-global`，采用 discovery/config 最小 L3；G4、last-good、identity/behavior 全部 main 写 | P-09/P-16；旧 G4 的允许清单/层序保留，取代其 R17 目录、写方及数据不动条款 |
 | R6 Console 在内置候选处排除，guarded policy 不动，桌面 models fetch 在启动文档层只能为 `false` | P-10/P-11；消费 S10 已交付部分 |
 | R7 降级保留两边分叉，不反向覆盖共享库；凭据引用改写的降级代价如 §9 | §9；数据迁移的明确回退范围 |
@@ -455,3 +455,12 @@ v3 只改上表第 2 轮各行指向的段落，R1–R10 未重开。是否对 v
 **owner 2026-11-30 裁决记录（原话「全部按照你的推荐。」）**：批准取代 `ADR-047`/R17、批准 `packages/core/src/config/discovery.ts` 与 `packages/core/src/plugin/internal.ts` 两处最小 L3 接管，并接受 §9 凭据引用改写后的降级边界（新目录完整保留字节；退回旧版时旧版里 MCP/插件凭据需重填，重新升级后立即可用）。
 
 **交接**：依据版本见 §1；已核为 P-01–P-24；已定勿重开为 R1–R10 及派发书四条已定决定；下一步待规格批准后按 §8 分派，先统一 bootstrap v2、路径与启动分段，再集成数据/G4；遗留去向为实现 PR 的精确接管/registry 同步，以及真实打包验收。I-47 的单 Effect/内核抽取不构成本稿实施前提，也不在本稿设计或实施。仍属推断、待实现期核实的：Code Puppy 无 Tauri 前身（P-13）；命名改写对已改名行无变化（§5.2 步骤 4）；缺 SHM 的残件判据在 Windows 上的可观测性（§5.2 步骤 3）。
+
+**v4 编排器技术修订（2026-11-30，实施恢复 brief）**：批准 §5.2 打开前 Case A/Case B 分流；规格 v1 不变，强化 AC-02/AC-04，R1–R3/R5–R10 不变。依据 Electron **42.3.3 / Node 24.15.0 / SQLite 3.51.3** 实测，只读连接并不会因缺 SHM 而必然失败，反而创建来源 SHM/WAL。探针原始结果（临时目录路径省略，文件名与值逐字保留）：
+
+```json
+{"before":["source.db","source.db-wal"],"whileOpen":["source.db","source.db-shm","source.db-wal"],"row":{"n":1},"after":["source.db","source.db-shm","source.db-wal"]}
+{"before":["source.db"],"count":1,"whileOpen":["source.db","source.db-shm","source.db-wal"],"after":["source.db","source.db-shm","source.db-wal"]}
+```
+
+复现命令为 ui-mac 下 `ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron /tmp/alpha-code-s14-sqlite-source-mutation.cjs`，exit 0（成功复现矛盾，不代表迁移通过）。实现期据本修订分别证明两种 Case A 来源目录文件与字节不变，以及 Case B 尾消息一致与 backup 后立即释放源读事务。编排器已授权实施者同步本节、§5.2 与 plan.md；未归因于 owner 的新决定。

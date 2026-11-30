@@ -222,3 +222,7 @@ A/B 生产切根因此未执行；C/D 接线依赖同一结构及顺序，未发
 - 文档：canonical `docs_index.py --repo-dir . --check`、ui-mac `bun test src/main/docs-gates.test.ts`（3 pass）、`git diff --check` 均 exit 0；不等同于整个文档合同债已清零。
 - `affected-tests --list`，exit 0，scope 原文 `affected tests: 80 of 796 test files`；只列范围，没有运行整套。
 - AC-01/03/04/06 的 V1/V2/V5/V7 仅有 A 模块的局部证据；AC-02 的完整 V3、生产 V4/V5/V6、AC-05 的 V8 与整体验收均未完成。未触发的检查/场景不报告通过。原有文档合同债沿计划阶段记录交编排器处理；本次不修历史文档。
+
+### 2026-11-30 编排器修订后恢复
+
+`Phase: IMPLEMENT`：编排器已批准设计 v4 §5.2/§10 的打开前 Case A/Case B 技术修订，解除上文 SQLite seam 阻断；spec v1 与其余冻结决定不变。先提交修订，再恢复草稿，按 A/B 原子接线 → C → D 顺序。Case A 同时验证干净关闭 WAL 主库与非空 WAL 残件：来源文件清单/内容不变、暂存尾行完整；Case B 验证活跃 writer 的 backup 与立即释放。草稿不是已验收实现，逐项接线并核验后才提交；完成后清理本次 `/tmp/alpha-code-s14-*` 工件。

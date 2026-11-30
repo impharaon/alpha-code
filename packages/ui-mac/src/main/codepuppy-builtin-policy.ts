@@ -4,10 +4,8 @@ import { writeLayerFile } from "./layer-file"
 import { UNSANDBOXED_AGENT } from "../shared/permission-tier"
 // codepuppy-governance — 上游能力治理层(REQ-037):原生 agent/skill/command 的隐藏/禁用/重写。
 //
-// 真源 = `codepuppyGlobalRoot()/governance.json`(用户意图);物化 = `~/.opencode/opencode.jsonc` 的受控**叶子键**
-// (ADR-014 v3 文件通道,dispose 后引擎重读 → 热生效)。只写叶子(agent.<n>.hidden 而非整个 agent.<n>)
-// → 用户自有的同名兄弟字段不被清除(验收⑥);`_materialized` 记录我们写过的每个叶子路径,重放时
-// 先移除 stale、重置时全量净除(卸载净除纪律,同 REQ-023)。
+// 真源是 state/packages.db 的 builtin_governance。knownAgents 与策略一起提交，恢复时重建
+// state/engine/governance-materialized.json；用户 config.jsonc 始终由用户持有。
 //
 // 保护名单(硬校验,loud 拒绝):
 //   - 上游 load-bearing:compaction(禁则自动压缩必崩,compaction.ts:328)/ title / summary → 拒 disable;
@@ -18,11 +16,10 @@ import { UNSANDBOXED_AGENT } from "../shared/permission-tier"
 // skill 走全局 `permission.skill` 按名 deny(泄漏:斜杠菜单仍见 → 同名 command 占位模板诚实缓解);
 // command 只可同名覆盖不可移除(内置 /init /review)。
 
-import * as fs from "node:fs"
-import * as path from "node:path"
 import { isExtensionName } from "../shared/extension-name"
-import { codepuppyGlobalRoot } from "./codepuppy-installs"
-import { applyBuiltinPolicyEdits, type BuiltinPolicyEdit } from "./ext-config"
+import type { BuiltinPolicyEdit } from "./ext-config"
+import type { Reader } from "./packages-store"
+import { packagesStore } from "./packages-store/service"
 // REQ-067 / #1522:上游自带、Code Puppy 出厂即禁的技能(customize-opencode 永久禁用)。`#1698`(design §10 R7):常量住在 ext
 // (禁用由 ext 的技能 / 权限钩子执行),main 直接 import 同一份;旧治理里的解禁记录一律不认。
 import { FACTORY_DENIED_SKILLS } from "../../../ext/src/factory-deny"
@@ -64,9 +61,6 @@ export const CONFIRM_AGENTS = ["build"] as const
 
 /** agent 字段级覆盖允许的字段(上游 ConfigAgentV1 已验证面;prompt 即 system prompt)。 */
 const AGENT_OVERRIDE_FIELDS = new Set(["prompt", "model", "permission", "description", "temperature", "steps", "variant", "color"])
-const govPath = () => path.join(codepuppyGlobalRoot(), "governance.json")
-const materializedPath = () => layoutPaths(desktopUserDataPath()).governanceMaterialized
-
 /** 任意输入 → 合法 BuiltinPolicy(字段级白名单清洗;renderer 传入的 gov 一律过此关)。 */
 export function normalizeBuiltinPolicy(raw: unknown): BuiltinPolicy {
   const r = raw as Partial<BuiltinPolicy> | undefined
@@ -93,7 +87,7 @@ export function normalizeBuiltinPolicy(raw: unknown): BuiltinPolicy {
 
 export function readBuiltinPolicy(): BuiltinPolicy {
   try {
-    return normalizeBuiltinPolicy(JSON.parse(fs.readFileSync(govPath(), "utf8")))
+    return packagesStore().read(db => policyRecord(db).policy)
   } catch {
     /* missing/corrupt → default(诚实:空治理,不猜) */
   }
@@ -196,64 +190,47 @@ export function materializeEdits(gov: BuiltinPolicy, visibleAgents: string[]): B
   return edits
 }
 
-type Materialized = { keys: string[][] }
-const readMaterialized = (): Materialized => {
-  try {
-    const raw = JSON.parse(fs.readFileSync(materializedPath(), "utf8"))
-    if (Array.isArray(raw?.keys)) return { keys: raw.keys.filter((k: unknown) => Array.isArray(k) && (k as unknown[]).every((s) => typeof s === "string")) }
-  } catch {
-    /* none yet */
-  }
-  return { keys: [] }
-}
-
 export type ApplyResult = { ok: boolean; reason?: string; violations: Violation[]; written: number; removedStale: number }
 
-/** 应用治理:校验 → 计算 desired → 移除 stale 叶子 → 写入 → 持久化真源与 _materialized。 */
-export function applyBuiltinPolicy(gov: BuiltinPolicy, visibleAgents: string[], confirmBuildDisable = false): ApplyResult {
-  const violations = validateBuiltinPolicy(gov, confirmBuildDisable)
-  if (violations.length) return { ok: false, reason: violations.map((v) => v.reason).join("; "), violations, written: 0, removedStale: 0 }
-
-  const prev = readMaterialized()
-  // allowlist 漂移环防护:被 allowlist 隐藏的 agent 下次就不在 renderer 的可见列表里 —— 若只按
-  // visibleAgents 计算,重放会把 hidden 叶子当 stale 清掉 → agent 复现 → 再 apply 又隐藏,来回震荡。
-  // 已知面 = 可见 ∪ 上次物化过 hidden 的名字,声明式收敛。
-  const prevHidden = prev.keys.filter((k) => k[0] === "agent" && k[2] === "hidden").map((k) => k[1])
-  const knownAgents = [...new Set([...visibleAgents, ...prevHidden])]
-  const desired = materializeEdits(gov, knownAgents)
-  const desiredKeys = new Set(desired.map((e) => e.path.join("\u0000")))
-  const stale: BuiltinPolicyEdit[] = prev.keys
-    .filter((k) => !desiredKeys.has(k.join("\u0000")))
-    .map((k) => ({ path: k, value: undefined }))
-
-  // codex M1:记账先行(prev ∪ desired 超集)再写 jsonc —— jsonc 写成功而记账失败的孤儿叶子不可清;
-  // 反向(记账超集 + jsonc 失败)只是 reset 时多删几个不存在的键,无害。成功后再收敛为精确 applied 集。
-  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true, mode: 0o700 })
-  const superset = [...new Map([...prev.keys, ...desired.map((e) => e.path)].map((k) => [k.join(" "), k])).values()]
-  writeLayerFile(materializedPath(), JSON.stringify({ keys: superset }, null, 2))
-
-  const r = applyBuiltinPolicyEdits([...stale, ...desired])
-  if (!r.ok) {
-    // 回滚记账到 prev(jsonc 未动,超集记账无害但收敛回去更干净)
-    writeLayerFile(materializedPath(), JSON.stringify({ keys: prev.keys }, null, 2))
-    return { ok: false, reason: r.reason, violations: [], written: 0, removedStale: 0 }
-  }
-
-  // codex H1:只记**实际写入**的叶子(onlyIfAbsent 被跳过 = 用户自有键,绝不入账 → reset 不碰)
-  writeLayerFile(govPath(), JSON.stringify(gov, null, 2))
-  writeLayerFile(materializedPath(), JSON.stringify({ keys: r.applied }, null, 2))
-  return { ok: true, violations: [], written: r.applied.length, removedStale: stale.length }
+export async function applyBuiltinPolicy(gov: BuiltinPolicy, visibleAgents: string[], confirmBuildDisable = false): Promise<ApplyResult> {
+  const policy = normalizeBuiltinPolicy(gov)
+  const violations = validateBuiltinPolicy(policy, confirmBuildDisable)
+  if (violations.length) return { ok: false, reason: violations.map(item => item.reason).join("; "), violations, written: 0, removedStale: 0 }
+  try {
+    return await packagesStore().mutate("save-config", async () => {}, db => {
+      const previous = policyRecord(db)
+      const knownAgents = [...new Set([...previous.knownAgents, ...visibleAgents.filter(isExtensionName)])]
+      const edits = materializeEdits(policy, knownAgents)
+      const desired = new Set(edits.map(edit => edit.path.join("\0")))
+      const stale = materializeEdits(previous.policy, previous.knownAgents).filter(edit => !desired.has(edit.path.join("\0")))
+      db.prepare("INSERT INTO builtin_governance (id,policy_json,updated_at) VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET policy_json=excluded.policy_json,updated_at=excluded.updated_at").run(JSON.stringify({ ...policy, knownAgents }), new Date().toISOString())
+      return { value: { ok: true, violations: [], written: edits.length, removedStale: stale.length }, afterCommit: [{ kind: "runtime-snapshot" }, { kind: "engine-projection" }, { kind: "engine-reload", scope: "global" }] }
+    })
+  } catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : String(cause), violations: [], written: 0, removedStale: 0 } }
 }
 
-/** 重置治理:净除全部受控叶子 + 真源回默认(用户自有 jsonc 内容不动)。 */
-export function resetBuiltinPolicy(): ApplyResult {
-  const prev = readMaterialized()
-  const r = applyBuiltinPolicyEdits(prev.keys.map((k) => ({ path: k, value: undefined })))
-  if (!r.ok) return { ok: false, reason: r.reason, violations: [], written: 0, removedStale: 0 }
-  fs.mkdirSync(codepuppyGlobalRoot(), { recursive: true, mode: 0o700 })
-  writeLayerFile(govPath(), JSON.stringify(DEFAULT_BUILTIN_POLICY, null, 2))
-  writeLayerFile(materializedPath(), JSON.stringify({ keys: [] }, null, 2))
-  return { ok: true, violations: [], written: 0, removedStale: prev.keys.length }
+export function resetBuiltinPolicy() { return applyBuiltinPolicy(DEFAULT_BUILTIN_POLICY, [], true) }
+
+function policyRecord(db: Reader) {
+  const row = db.prepare("SELECT policy_json FROM builtin_governance WHERE id = 1").get()
+  const raw = row ? JSON.parse(String(row.policy_json)) : undefined
+  return { policy: normalizeBuiltinPolicy(raw), knownAgents: asNames(raw?.knownAgents) }
+}
+
+/** A disposable projection: replay needs only the committed policy and known agent names. */
+export function projectBuiltinPolicy(db: Reader, userDataPath: string) {
+  const record = policyRecord(db)
+  const edits = materializeEdits(record.policy, record.knownAgents)
+  const document: Record<string, unknown> = {}
+  for (const edit of edits) {
+    let parent = document
+    for (const key of edit.path.slice(0, -1)) {
+      parent[key] ??= {}
+      parent = parent[key] as Record<string, unknown>
+    }
+    parent[edit.path.at(-1)!] = edit.value
+  }
+  writeLayerFile(layoutPaths(userDataPath).governanceMaterialized, JSON.stringify({ keys: edits.map(edit => edit.path), document }))
 }
 
 export function protectionInfo() {

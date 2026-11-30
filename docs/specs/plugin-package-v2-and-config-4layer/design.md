@@ -365,7 +365,18 @@ CREATE TABLE project_trust (                                 -- 取代 project-t
 CREATE TABLE connections (                                   -- 取代 codepuppy-connections/records.json;record_json = ConnectionRecordV1
   connection_id TEXT PRIMARY KEY, pkg INTEGER REFERENCES packages(pkg) ON DELETE SET NULL, record_json TEXT NOT NULL
 );
-CREATE TABLE builtin_governance (                            -- 取代 env/<env>/governance.json;policy_json = 现行 BuiltinPolicy(normalizeBuiltinPolicy 清洗后)
+CREATE TABLE native_source_bindings (
+  scope_key TEXT NOT NULL,            -- '' for global, else project scope_key
+  file TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  entry TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT '',    -- '' when optional target is absent
+  desired_state TEXT NOT NULL CHECK (desired_state IN ('enabled','disabled')),
+  removed INTEGER NOT NULL CHECK (removed IN (0,1)),
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (scope_key, file, kind, entry, target)
+);
+CREATE TABLE builtin_governance (                            -- 取代 env/<env>/governance.json;policy_json = 现行 BuiltinPolicy(normalizeBuiltinPolicy 清洗后)加私有 knownAgents;公开读取剥离 knownAgents，提交后从账本重建 governance-materialized.json，allowlist 恢复不依赖内存或旧投影
   id INTEGER PRIMARY KEY CHECK (id = 1), policy_json TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE TABLE channel_state (                                 -- 目录签名链的防回滚状态(缓存可删,本表不可丢)

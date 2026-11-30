@@ -77,6 +77,17 @@ CREATE TABLE project_trust (
 CREATE TABLE connections (
   connection_id TEXT PRIMARY KEY, pkg INTEGER REFERENCES packages(pkg) ON DELETE SET NULL, record_json TEXT NOT NULL
 );
+CREATE TABLE native_source_bindings (
+  scope_key TEXT NOT NULL,
+  file TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  entry TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT '',
+  desired_state TEXT NOT NULL CHECK (desired_state IN ('enabled','disabled')),
+  removed INTEGER NOT NULL CHECK (removed IN (0,1)),
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (scope_key, file, kind, entry, target)
+);
 CREATE TABLE builtin_governance (
   id INTEGER PRIMARY KEY CHECK (id = 1), policy_json TEXT NOT NULL, updated_at TEXT NOT NULL
 );

@@ -7,7 +7,8 @@ import { nativeFileBlocked, nativeFileKey, NATIVE_FILE_KINDS, type NativeFileRef
 import { nativeDirectoryLabel, nativeSourceScope, type NativeSourceActionResultV1, type NativeSourceRowV1 } from "../shared/native-source-view"
 import { realpathSync } from "node:fs"
 import { basename, dirname } from "node:path"
-import { readNativeSourcesV2, setNativeSourceStateV2, syncNativeSourcesV2, type NativeSourceSyncWrite } from "./ext-receipt-v2"
+import { readNativeSources, setNativeSourceState, syncNativeSources, type NativeSourceSyncWrite } from "./packages-store/native-sources"
+import { sha256Hex } from "@codepuppy/kernel"
 
 export type NativeDescriptions = (directory: string) => Promise<{ skills: Record<string, unknown>[]; agents: Record<string, unknown>[]; commands: Record<string, unknown>[] }>
 
@@ -49,7 +50,7 @@ export function createNativeSources(deps: {
   return {
     async sync(location: string, sources: NativeFileSource[]): Promise<NativeSourceSyncWrite> {
       const directory = canonical(location)
-      const written = syncNativeSourcesV2(deps.root(), sources)
+      const written = await syncNativeSources(sources.map(source => ({ source, scopeKey: nativeSourceScope(canonical(source.file), { home: deps.home, project: directory }) === "global" ? "" : sha256Hex(new TextEncoder().encode(directory)) })))
       if (written.ok)
         for (const source of sources) {
           const id = nativeFileKey(source)
@@ -61,13 +62,12 @@ export function createNativeSources(deps: {
     },
     async rows(requested?: string): Promise<NativeSourceRowV1[]> {
       const directory = requested === undefined ? undefined : canonical(requested)
-      const read = readNativeSourcesV2(deps.root())
-      if (!read.ok) throw new Error(read.reason)
+      const bindings = [...readNativeSources(""), ...(directory ? readNativeSources(sha256Hex(new TextEncoder().encode(directory))) : [])]
       const pending = deps.pending(directory)
       if (!pending) changed.clear()
       const context = { home: deps.home, ...(directory ? { project: directory } : {}) }
       const consent = directory ? deps.consent(directory) : "granted"
-      const rows = read.bindings.flatMap((binding): NativeSourceRowV1[] => {
+      const rows = bindings.flatMap((binding): NativeSourceRowV1[] => {
         const id = nativeFileKey(binding)
         const file = canonical(binding.file)
         const scope = nativeSourceScope(file, context)
@@ -96,7 +96,9 @@ export function createNativeSources(deps: {
     async setState(intent: unknown): Promise<NativeSourceActionResultV1> {
       const action = decodeAction(intent)
       if (!action) return { ok: false, reason: "invalid native source action" }
-      const written = setNativeSourceStateV2(deps.root(), action.ref, action.action)
+      const project = action.projectDir ? canonical(action.projectDir) : undefined
+      const scopeKey = nativeSourceScope(canonical(action.ref.file), { home: deps.home, project }) === "global" ? "" : sha256Hex(new TextEncoder().encode(project!))
+      const written = await setNativeSourceState(scopeKey, action.ref, action.action)
       if (!written.ok) return { ok: false, reason: written.reason }
       changed.add(nativeFileKey(action.ref))
       deps.requestReload(`native source ${action.action} ${action.ref.kind}:${action.ref.entry}`)
@@ -126,7 +128,7 @@ function underHomeDotDirectory(file: string, home: string): boolean {
   return file.startsWith(home + "/.")
 }
 
-function decodeAction(value: unknown): { ref: NativeFileRef; action: "enable" | "disable" | "remove" | "rejoin" } | undefined {
+function decodeAction(value: unknown): { ref: NativeFileRef; action: "enable" | "disable" | "remove" | "rejoin"; projectDir?: string } | undefined {
   if (!value || typeof value !== "object") return
   const input = value as Record<string, unknown>
   if (!["enable", "disable", "remove", "rejoin"].includes(input.action as string)) return
@@ -135,5 +137,6 @@ function decodeAction(value: unknown): { ref: NativeFileRef; action: "enable" | 
   return {
     ref: { file: input.file, kind: input.kind as NativeFileRef["kind"], entry: input.entry, ...(input.target !== undefined ? { target: input.target as string } : {}) },
     action: input.action as "enable" | "disable" | "remove" | "rejoin",
+    ...(typeof input.projectDir === "string" ? { projectDir: input.projectDir } : {}),
   }
 }

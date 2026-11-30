@@ -115,7 +115,12 @@ export function writeUserEngineConfig(file: string, userConfig: string | undefin
   const models = buildCodePuppyModelConfig(userDataPath, bootstrap?.paths.userData === userDataPath ? { disabled: bootstrap.switches.modelsDisabled, baseURL: bootstrap.platform.modelProxyBaseURL, defaultModel: bootstrap.platform.defaultModelOverride } : {})
   const custom = models ? engineModelConfig(models).providers : {}
   const projected = mergePackageEngineDocument(JSON.parse(rebased) as Record<string, unknown>, { ...installed, ...(Object.keys(custom).some(key => key !== CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID) ? { providers: custom } : {}) })
-  const timed = withRunnerStartup(projected)
+  const governancePath = layoutPaths(userDataPath).governanceMaterialized
+  const governance = fs.existsSync(governancePath) ? JSON.parse(fs.readFileSync(governancePath, "utf8")).document : undefined
+  const governed = isRecord(governance) ? normalize(JSON.stringify(governance)).encoded : undefined
+  const combined = governed ? mergePackageEngineDocument(governed, projected) : projected
+  if (governed && Array.isArray(governed.permissions)) combined.permissions = [...(Array.isArray(projected.permissions) ? projected.permissions : []), ...governed.permissions]
+  const timed = withRunnerStartup(combined)
   const next = JSON.stringify(timed) !== JSON.stringify(clean) || diagnostics.length ? JSON.stringify(timed, null, 2) + "\n" : text.replace(/\{file:([^}]+)\}/g, (token, ref: string) => path.isAbsolute(ref) || ref.startsWith("~/") || !userConfig ? token : `{file:${path.resolve(path.dirname(userConfig), ref)}}`)
   if (readUser(file) !== next) writeAtomic(file, next)
   return diagnostics.length ? { diagnostics } : {}

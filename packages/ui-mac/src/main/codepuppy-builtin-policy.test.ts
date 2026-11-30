@@ -1,4 +1,6 @@
-import { writeLayerFile } from "./layer-file"
+import { initializePackagesStore, closePackagesStore, packagesStore } from "./packages-store/service"
+import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
+import { writeUserEngineConfig } from "./engine-explicit-config"
 import { configureUserDataPath } from "./user-data-path"
 import { layoutPaths } from "./user-data-layout"
 // REQ-037 — 治理层单测:保护名单硬校验、物化叶子计算(denylist/allowlist)、apply/reset 端到端
@@ -16,6 +18,7 @@ import {
   materializeEdits,
   normalizeBuiltinPolicy,
   resetBuiltinPolicy,
+  readBuiltinPolicy,
   validateBuiltinPolicy,
   type BuiltinPolicy,
 } from "./codepuppy-builtin-policy"
@@ -26,21 +29,23 @@ const gov = (over: Partial<BuiltinPolicy> = {}): BuiltinPolicy => ({
   ...over,
 })
 
-test("the first policy write creates a private state directory", () => {
+test("the first policy write creates a private state directory", async () => {
   process.env.CODEPUPPY_GLOBAL_DIR = layoutPaths(tmp).engine
-  expect(applyBuiltinPolicy(gov(), []).ok).toBe(true)
+  expect((await applyBuiltinPolicy(gov(), [])).ok).toBe(true)
   expect(require("node:fs").statSync(layoutPaths(tmp).state).mode & 0o777).toBe(0o700)
 })
 
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "codepuppy-gov-"))
   configureUserDataPath(tmp)
+  initializePackagesStore(tmp, join(tmp, "engine-data"), () => {})
   process.env.CODEPUPPY_GLOBAL_DIR = join(tmp, "codepuppy-global")
   // ext-config 的 home jsonc 目标经 opencodeHomeDir() —— 测试用 CODEPUPPY_OPENCODE_HOME 隔离(现成覆盖点)
   process.env.CODEPUPPY_OPENCODE_HOME = join(tmp, "home", ".opencode")
   mkdirSync(join(tmp, "home"), { recursive: true })
 })
-afterEach(() => {
+afterEach(async () => {
+  await closePackagesStore()
   delete process.env.CODEPUPPY_GLOBAL_DIR
   delete process.env.CODEPUPPY_OPENCODE_HOME
   rmSync(tmp, { recursive: true, force: true })
@@ -55,9 +60,8 @@ function skillEffect(permission: unknown, skill: string) {
   return Permission.evaluate("skill", skill, normalized.encoded.permissions as Permission.Ruleset).effect
 }
 
-// REQ-059:治理键(mcpPluginTargetPath)随 alpha 真源迁 ~/.alpha/codepuppy.jsonc(默认无逃生)。
-const jsoncPath = () => join(tmp, "codepuppy-global", "codepuppy.jsonc")
-const readJsonc = () => JSON.parse(readFileSync(jsoncPath(), "utf8"))
+const jsoncPath = () => layoutPaths(tmp).config
+const projection = () => JSON.parse(readFileSync(layoutPaths(tmp).governanceMaterialized, "utf8")) as { keys: string[][]; document: Record<string, unknown> }
 
 describe("validateBuiltinPolicy — 保护名单硬校验(验收③)", () => {
   test("disable compaction/title/summary → loud 拒绝", () => {
@@ -123,67 +127,43 @@ describe("materializeEdits — 物化叶子计算", () => {
   })
 })
 
-describe("applyBuiltinPolicy / resetBuiltinPolicy — 端到端(叶子写入不破坏用户内容,验收⑥)", () => {
-  test("apply 写入受控叶子;用户自有兄弟字段保留;重放清 stale;reset 全量净除", () => {
-    // 用户已有的 jsonc 内容(同名 agent 的兄弟字段 + 无关顶键)
-    mkdirSync(join(tmp, "codepuppy-global"), { recursive: true })
-    writeFileSync(jsoncPath(), JSON.stringify({ theme: "dark", agent: { explore: { temperature: 0.5 } } }, null, 2))
-
-    const g1 = gov({ agents: { hide: [], disable: ["explore"], allow: [], override: {} }, skills: { deny: ["customize-opencode"] } })
-    const r1 = applyBuiltinPolicy(g1, ["build", "explore"])
-    expect(r1.ok).toBe(true)
-    let cfg = readJsonc()
-    expect(cfg.agent.explore.disable).toBe(true)
-    expect(cfg.agent.explore.temperature).toBe(0.5) // 用户兄弟字段保留
-    expect(cfg.theme).toBe("dark")
-    expect(cfg.permission.skill["customize-opencode"]).toBe("deny")
-    expect(cfg.command["customize-opencode"].template).toContain("禁用")
-
-    // 重放:撤掉 skill deny → stale 键(permission/command 占位)应被移除,disable 保留
-    const g2 = gov({ agents: { hide: [], disable: ["explore"], allow: [], override: {} } })
-    const r2 = applyBuiltinPolicy(g2, ["build", "explore"])
-    expect(r2.ok).toBe(true)
-    expect(r2.removedStale).toBeGreaterThan(0)
-    cfg = readJsonc()
-    expect(cfg.agent.explore.disable).toBe(true)
-    expect(cfg.permission).toBeUndefined() // 空壳剪枝
-    expect(cfg.command).toBeUndefined()
-
-    // reset:全量净除,用户内容原样
-    const r3 = resetBuiltinPolicy()
-    expect(r3.ok).toBe(true)
-    cfg = readJsonc()
-    expect(cfg.agent.explore.disable).toBeUndefined()
-    expect(cfg.agent.explore.temperature).toBe(0.5)
-    expect(cfg.theme).toBe("dark")
+// Integration: actual SQLite writer, recoverable projection and engine normalizer.
+describe("builtin governance commits and projects without editing user configuration", () => {
+  test("apply, replay and reset preserve user bytes and sibling fields in the engine projection", async () => {
+    const original = '{"agents":{"explore":{"temperature":0.5}},"permissions":[{"action":"skill","resource":"*","effect":"deny"}]}\n'
+    writeFileSync(jsoncPath(), original)
+    const policy = gov({ agents: { hide: ["explore"], disable: [], allow: [], override: {} }, skills: { deny: ["review"] } })
+    expect((await applyBuiltinPolicy(policy, ["build", "explore"])).ok).toBe(true)
+    const file = layoutPaths(tmp).engineConfig
+    expect(writeUserEngineConfig(file, jsoncPath(), normalizeEngineConfigDocument, layoutPaths(tmp).engine).userError).toBeUndefined()
+    const image = JSON.parse(readFileSync(file, "utf8"))
+    expect(image.agents.explore).toMatchObject({ hidden: true, temperature: 0.5 })
+    expect(Permission.evaluate("skill", "review", image.permissions).effect).toBe("deny")
+    expect((await applyBuiltinPolicy(gov(), [])).removedStale).toBeGreaterThan(0)
+    expect((await resetBuiltinPolicy()).ok).toBe(true)
+    writeUserEngineConfig(file, jsoncPath(), normalizeEngineConfigDocument, layoutPaths(tmp).engine)
+    expect(JSON.parse(readFileSync(file, "utf8")).agents.explore).toEqual({ temperature: 0.5 })
+    expect(readFileSync(jsoncPath(), "utf8")).toBe(original)
+    expect(readBuiltinPolicy()).toEqual(DEFAULT_BUILTIN_POLICY)
   })
-  test("codex H1 回归:用户预设 permission.skill.* 不入账,reset 不删(用户全局 deny 保留)", () => {
-    mkdirSync(join(tmp, "codepuppy-global"), { recursive: true })
-    writeFileSync(jsoncPath(), JSON.stringify({ permission: { skill: { "*": "deny" } } }, null, 2))
-    const g = gov({ skills: { deny: ["customize-opencode"] } })
-    expect(applyBuiltinPolicy(g, []).ok).toBe(true)
-    let cfg = readJsonc()
-    expect(cfg.permission.skill["*"]).toBe("deny") // onlyIfAbsent 跳过,用户值不动
-    expect(applyBuiltinPolicy(gov(), []).ok).toBe(true) // 撤 deny → stale 清除
-    cfg = readJsonc()
-    expect(cfg.permission.skill["*"]).toBe("deny") // 用户通配保留(未入账 → 未被当 stale 删)
-    expect(cfg.permission.skill["customize-opencode"]).toBeUndefined()
+  test("allowlist names survive restart and deletion of the materialized image without oscillation", async () => {
+    const policy = gov({ mode: "allowlist", agents: { hide: [], disable: [], allow: ["build"], override: {} } })
+    expect((await applyBuiltinPolicy(policy, ["build", "plan"])).ok).toBe(true)
+    expect(projection().keys).toContainEqual(["agent", "plan", "hidden"])
+    const raw = packagesStore().read(db => JSON.parse(String(db.prepare("SELECT policy_json FROM builtin_governance").get()!.policy_json)))
+    expect(raw.knownAgents).toEqual(["build", "plan"])
+    expect(readBuiltinPolicy()).not.toHaveProperty("knownAgents")
+    await closePackagesStore()
+    rmSync(layoutPaths(tmp).governanceMaterialized)
+    initializePackagesStore(tmp, join(tmp, "engine-data"), () => {})
+    expect(projection().keys).toContainEqual(["agent", "plan", "hidden"])
+    expect((await applyBuiltinPolicy(policy, ["build"])).ok).toBe(true)
+    expect(projection().keys).toContainEqual(["agent", "plan", "hidden"])
   })
-  test("allowlist 漂移环防护:被隐藏 agent 从可见列表消失后,重放不清其 hidden 叶子", () => {
-    const g = gov({ mode: "allowlist", agents: { hide: [], disable: [], allow: ["build"], override: {} } })
-    expect(applyBuiltinPolicy(g, ["build", "plan"]).ok).toBe(true)
-    let cfg = readJsonc()
-    expect(cfg.agent.plan.hidden).toBe(true)
-    // 第二次 apply:renderer 只报可见的 build(plan 已被隐)—— hidden 叶子必须保留,不得被当 stale 清掉
-    expect(applyBuiltinPolicy(g, ["build"]).ok).toBe(true)
-    cfg = readJsonc()
-    expect(cfg.agent.plan.hidden).toBe(true)
-  })
-  test("保护违规 → apply 整体拒绝,jsonc 不动", () => {
-    const g = gov({ agents: { hide: [], disable: ["compaction"], allow: [], override: {} } })
-    const r = applyBuiltinPolicy(g, [])
-    expect(r.ok).toBe(false)
-    expect(r.reason).toContain("compaction")
+  test("protected policy rejection leaves committed truth untouched", async () => {
+    const before = readBuiltinPolicy()
+    expect((await applyBuiltinPolicy(gov({ agents: { hide: [], disable: ["compaction"], allow: [], override: {} } }), [])).ok).toBe(false)
+    expect(readBuiltinPolicy()).toEqual(before)
   })
 })
 
@@ -216,14 +196,14 @@ describe("REQ-067 — 出厂默认禁内置化(deny 零明文)", () => {
     expect(g.skills.deny).toEqual(["my-own"]) // 出厂项不入用户 deny
     expect(g.skills.allowFactory).toEqual([])
   })
-  test("#1522 AC2:旧 allowFactory 不能恢复技能或同名斜杠命令,保存后清洗", () => {
+  test("#1522 AC2:旧 allowFactory 不能恢复技能或同名斜杠命令,保存后清洗", async () => {
     // 旧治理形状来自本文件 REQ-067 解禁用例;权限/command 是现有出厂禁注入的同名键。
     const legacy = gov({ skills: { deny: [], allowFactory: ["customize-opencode"] } })
     // `#1698` R7:菜单过滤与 ext 的钩子读同一个常量(factoryDeniedSkills),治理记录(含旧的解禁)不进来
     expect(factoryDeniedSkills()).toEqual(["customize-opencode"])
     const cleaned = normalizeBuiltinPolicy(legacy)
-    expect(applyBuiltinPolicy(cleaned, []).ok).toBe(true)
-    expect(JSON.parse(readFileSync(join(tmp, "codepuppy-global", "governance.json"), "utf8")).skills.allowFactory).toEqual([])
+    expect((await applyBuiltinPolicy(cleaned, [])).ok).toBe(true)
+    expect(readBuiltinPolicy().skills.allowFactory).toEqual([])
     const cfg = {
       permission: { skill: { "customize-opencode": "allow", "*": "allow" } },
       command: { "customize-opencode": { template: "user's own" } },
@@ -241,55 +221,3 @@ describe("REQ-067 — 出厂默认禁内置化(deny 零明文)", () => {
   })
 })
 
-// ── O4 钉测 — 账实分离自愈(S50 真机白捡)────────────────────────────────────────────
-// 现场:REQ-067 前的老 governance 把出厂禁物化进当时的目标文件;REQ-059 迁真源后,新真源
-// codepuppy.jsonc 没这些键但旧账还在 → normalize 洗掉 deny 使 4 键全变 stale 删除 → 修前
-// jsonc-parser 对缺父路径的删除 throw,任何 apply/reset 永久失败(治理面全砖)。
-describe("O4 — 幽灵旧账不砖治理面,成功 apply 后记账自愈", () => {
-  const ledgerPath = () => layoutPaths(tmp).governanceMaterialized
-  const phantomLedger = () =>
-    writeLayerFile(
-      ledgerPath(),
-      JSON.stringify({
-        keys: [
-          ["permission", "skill", "*"],
-          ["permission", "skill", "customize-opencode"],
-          ["command", "customize-opencode", "description"],
-          ["command", "customize-opencode", "template"],
-        ],
-      }),
-    )
-
-  test("apply:幽灵 stale 跳过、真实写入生效、记账收敛只剩实际写入", () => {
-    mkdirSync(join(tmp, "codepuppy-global"), { recursive: true })
-    writeFileSync(jsoncPath(), JSON.stringify({ theme: "dark" }, null, 2))
-    phantomLedger()
-    // 老 governance.json 形状(deny 含出厂项)→ normalize 自愈洗掉 deny
-    const legacy = normalizeBuiltinPolicy({
-      version: 1,
-      mode: "denylist",
-      agents: { hide: ["plan"], disable: [], allow: [], override: {} },
-      skills: { deny: ["customize-opencode"] },
-      commands: { override: {} },
-    })
-    const r = applyBuiltinPolicy(legacy, ["build", "plan"])
-    expect(r.ok).toBe(true)
-    const cfg = readJsonc()
-    expect(cfg.agent.plan.hidden).toBe(true)
-    expect(cfg.theme).toBe("dark") // 用户内容不动
-    expect(cfg.permission).toBeUndefined() // 幽灵删除零副作用
-    expect(cfg.command).toBeUndefined()
-    const ledger = JSON.parse(readFileSync(ledgerPath(), "utf8"))
-    expect(ledger.keys).toEqual([["agent", "plan", "hidden"]]) // 幽灵键出账
-  })
-
-  test("reset:同样现场不砖,记账清空、用户内容原样", () => {
-    mkdirSync(join(tmp, "codepuppy-global"), { recursive: true })
-    writeFileSync(jsoncPath(), JSON.stringify({ theme: "dark" }, null, 2))
-    phantomLedger()
-    const r = resetBuiltinPolicy()
-    expect(r.ok).toBe(true)
-    expect(JSON.parse(readFileSync(ledgerPath(), "utf8")).keys).toEqual([])
-    expect(readJsonc().theme).toBe("dark")
-  })
-})

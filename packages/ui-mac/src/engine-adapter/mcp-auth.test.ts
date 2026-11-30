@@ -3,7 +3,7 @@
 // 变成 connected。定制中心(use-extensions.ts authenticateMcp)在调用返回后立刻重读 `/mcp`,要 `connected === true` 才报成功;
 // 所以适配器必须等这台 MCP 离开 pending 再返回。假引擎的重连比一个轮询间隔长,让「仍是 pending ⇒ 再读」这一支也走到。
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { createEngineFetch } from "./index"
+import { createEngineFetch, mcpSignIns } from "./index"
 
 const ENGINE = "http://127.0.0.1:47007"
 const RECONNECT_MS = 1_200
@@ -18,7 +18,7 @@ function engine(terminal: "complete" | "failed" | "expired", disabled = false) {
     if (path === "/api/integration") return Response.json({ data: [{ id: "mcp_1", name: "docs", metadata: { source: "mcp" } }] })
     if (path === "/api/integration/mcp_1") return Response.json({ data: { methods: [{ type: "oauth", id: "oauth" }] } })
     if (path === "/api/integration/mcp_1/connect/oauth")
-      return Response.json({ data: { attemptID: "att_1", url: "https://auth.example/authorize", mode: "auto", paste: true } })
+      return Response.json({ data: { attemptID: "att_1", url: "https://auth.example/authorize", instructions: "", mode: "auto", paste: true, time: { created: 0, expires: 600_000 } } })
     if (path === "/api/integration/mcp_1/connect/oauth/att_1") {
       statusPolls++
       if (statusPolls < 2) return Response.json({ data: { status: "pending" } })
@@ -87,4 +87,85 @@ describe("#1668 H1 MCP OAuth 完成后等 MCP 离开 pending", () => {
     },
     { timeout: 10_000 },
   )
+})
+
+// I-01:登录进行中界面看得到它(contract/mcp-sign-in.ts)—— 取消、粘贴回调地址;调用方中止也把引擎那边的尝试收掉。
+describe("I-01 进行中的 MCP 登录:取消、粘贴回调地址", () => {
+  function pendingEngine(inFlight = false) {
+    const reading = Promise.withResolvers<void>()
+    const sent: string[] = []
+    let completed: string | undefined
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      const path = new URL(request.url).pathname
+      if (request.method !== "GET") sent.push(`${request.method} ${path}`)
+      if (path === "/api/integration") return Response.json({ data: [{ id: "mcp_1", name: "docs", metadata: { source: "mcp" } }] })
+      if (path === "/api/integration/mcp_1") return Response.json({ data: { methods: [{ type: "oauth", id: "oauth" }] } })
+      if (path === "/api/integration/mcp_1/connect/oauth")
+        return Response.json({ data: { attemptID: "att_1", url: "https://auth.example/authorize", instructions: "", mode: "auto", paste: true, time: { created: 1, expires: 600_001 } } })
+      if (path === "/api/integration/mcp_1/connect/oauth/att_1/complete") {
+        completed = ((await request.json()) as { code?: string }).code
+        return new Response(null, { status: 204 })
+      }
+      if (path === "/api/integration/mcp_1/connect/oauth/att_1" && request.method === "GET" && inFlight) {
+        reading.resolve()
+        return new Promise<Response>((_resolve, reject) => {
+          request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true })
+        })
+      }
+      if (path === "/api/integration/mcp_1/connect/oauth/att_1")
+        return request.method === "DELETE" ? new Response(null, { status: 204 }) : Response.json({ data: { status: completed ? "complete" : "pending" } })
+      if (path === "/api/mcp") return Response.json({ data: [{ name: "docs", status: { status: "connected" } }] })
+      return new Response(`unexpected ${path}`, { status: 500 })
+    }) as typeof globalThis.fetch
+    return { engineFetch: createEngineFetch({ isEngineOrigin: (origin) => origin === ENGINE, fetch }), sent, reading: reading.promise, completed: () => completed }
+  }
+  const signedIn = async () => {
+    for (let i = 0; i < 100 && mcpSignIns.list().length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 10))
+    return mcpSignIns.list()
+  }
+
+  test("界面取消 ⇒ 引擎收到取消,长调用回 failed / cancelled,登记撤下", async () => {
+    const { engineFetch, sent } = pendingEngine()
+    const call = engineFetch(`${ENGINE}/mcp/docs/auth/authenticate`, { method: "POST" })
+    expect(await signedIn()).toEqual([{ id: "att_1", name: "docs", url: "https://auth.example/authorize", paste: true, expires: 600_001 }])
+    mcpSignIns.cancel("att_1")
+    expect(await (await call).json()).toEqual({ status: "failed", error: "cancelled" })
+    expect(sent).toContain("DELETE /api/integration/mcp_1/connect/oauth/att_1")
+    expect(mcpSignIns.list()).toEqual([])
+  })
+
+  test("粘贴回调地址 ⇒ 引擎收到 complete(code = 那个地址),登录照常完成", async () => {
+    const { engineFetch, completed } = pendingEngine()
+    const call = engineFetch(`${ENGINE}/mcp/docs/auth/authenticate`, { method: "POST" })
+    const [signIn] = await signedIn()
+    await mcpSignIns.complete(signIn!.id, "http://127.0.0.1:50123/callback?code=abc&state=xyz")
+    expect(completed()).toBe("http://127.0.0.1:50123/callback?code=abc&state=xyz")
+    expect(await (await call).json()).toEqual({ status: "connected" })
+    expect(mcpSignIns.list()).toEqual([])
+  }, 10_000)
+
+  test("调用方中止请求 ⇒ 引擎那边的尝试同样取消", async () => {
+    const { engineFetch, sent } = pendingEngine()
+    const controller = new AbortController()
+    const call = engineFetch(`${ENGINE}/mcp/docs/auth/authenticate`, { method: "POST", signal: controller.signal })
+    await signedIn()
+    controller.abort()
+    await expect(call).rejects.toThrow()
+    for (let i = 0; i < 100 && !sent.includes("DELETE /api/integration/mcp_1/connect/oauth/att_1"); i++) await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(sent).toContain("DELETE /api/integration/mcp_1/connect/oauth/att_1")
+    expect(mcpSignIns.list()).toEqual([])
+  })
+
+  test("aborting while OAuth status is in flight still cancels the engine attempt", async () => {
+    const { engineFetch, sent, reading } = pendingEngine(true)
+    const controller = new AbortController()
+    const call = engineFetch(`${ENGINE}/mcp/docs/auth/authenticate`, { method: "POST", signal: controller.signal })
+    await reading
+    controller.abort()
+    await expect(call).rejects.toThrow()
+    expect(sent).toContain("DELETE /api/integration/mcp_1/connect/oauth/att_1")
+    expect(mcpSignIns.list()).toEqual([])
+  })
+
 })

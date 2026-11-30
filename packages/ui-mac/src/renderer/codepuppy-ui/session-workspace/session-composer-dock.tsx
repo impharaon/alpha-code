@@ -13,6 +13,7 @@ import { SessionNetworkEgressCards } from "../network-egress-card"
 import { createPermissionChannelSource, useServerSDK, useServerSync } from "@opencode-ai/app"
 import type { ModelV2Info, Todo } from "../../../engine-adapter/contract/v1"
 import { useNavigate } from "@solidjs/router"
+import type { McpElicitationReply, McpElicitationRequest, McpElicitationSettled } from "../../../engine-adapter/contract/elicitation"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
 import { hrefFor } from "../../../shared/route-manifest"
 import { t } from "../../i18n"
@@ -26,6 +27,7 @@ import {
   childSessionFacts,
   contextUsagePercent,
   createComposerDraftStash,
+  headPendingElicitation,
   headPendingQuestion,
   revertDockFacts,
   sdkResultFailed,
@@ -34,6 +36,7 @@ import {
   turnWaitOf,
 } from "./session-dock-core"
 import { createPermissionV2Feed, type PermissionV2Feed } from "./session-permission-feed"
+import { SessionElicitationCard } from "./session-elicitation-card"
 import { SessionQuestionCard } from "./session-question-card"
 import { recordSessionSlashOrigin } from "./session-slash-origin"
 import { type CodePuppySessionIdentity, identityKey } from "./session-workspace-core"
@@ -133,13 +136,80 @@ export function SessionComposerDock(props: {
     const bound = identity()
     return bound ? headPendingQuestion(serverSync().session.data.question[bound.sessionID]) : undefined
   })
+  /* ── I-01:MCP 服务端要用户输入。这个目录的待答列表 + 事件增量,重连后重拉;本会话的先答,再答不归会话的。
+        身份切换即整份丢弃(I8)。 ────────────────────────────────────────────────────────────────────── */
+  const [elicitations, setElicitations] = createSignal<readonly McpElicitationRequest[]>([])
+  const elicitationPath = (directory: string, path: string) => `${path}?directory=${encodeURIComponent(directory)}`
+  createEffect(
+    on(
+      () => identityKey(identity()),
+      () => {
+        setElicitations([])
+        const bound = identity()
+        const sdk = dirSDK()
+        if (!bound || !sdk) return
+        const accepted = () => props.live.accepts(bound)
+        let generation = 0
+        const load = () => {
+          const mine = ++generation
+          void props.projects
+            .engineRequest(elicitationPath(bound.directory, "/codepuppy/elicitation"))
+            ?.then((response) => (response.ok ? (response.json() as Promise<McpElicitationRequest[]>) : undefined))
+            .then(
+              (listed) => {
+                if (listed && mine === generation && accepted()) setElicitations(listed)
+              },
+              () => {},
+            )
+        }
+        // 自有事件不在冻结界面的事件类型表里;目录频道按类型分发,运行时照收(server.connected 也转到目录频道,#1214)。
+        const listen = sdk.event.on as unknown as (type: string, handler: (event: { properties: unknown }) => void) => () => void
+        const stops = [
+          listen("codepuppy.elicitation.asked", (event) => {
+            if (!accepted()) return
+            const request = event.properties as McpElicitationRequest
+            setElicitations((list) => [...list.filter((item) => item.id !== request.id), request])
+          }),
+          listen("codepuppy.elicitation.settled", (event) => {
+            if (!accepted()) return
+            const { requestID } = event.properties as McpElicitationSettled
+            setElicitations((list) => list.filter((item) => item.id !== requestID))
+          }),
+          listen("server.connected", () => load()),
+        ]
+        load()
+        onCleanup(() => {
+          generation++
+          stops.forEach((stop) => stop())
+        })
+      },
+    ),
+  )
+  const elicitation = createMemo(() => {
+    const bound = identity()
+    return bound && !question() ? headPendingElicitation(elicitations(), bound.sessionID) : undefined
+  })
+  const replyElicitation = (request: McpElicitationRequest) => async (reply: McpElicitationReply) => {
+    const bound = identity()
+    const pending = bound && props.live.accepts(bound)
+      ? props.projects.engineRequest(elicitationPath(bound.directory, `/codepuppy/elicitation/${encodeURIComponent(request.id)}/reply`), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(reply),
+        })
+      : undefined
+    const response = await pending
+    if (!response?.ok) throw new Error(`elicitation reply failed: ${response?.status ?? "not connected"}`)
+    setElicitations((list) => list.filter((item) => item.id !== request.id))
+  }
+
   // `#1399`:两个投影都已按当前身份收窄(feed 随身份重建、question 按 sessionID 读),发布值天然 I8;
   // 卸载时收回 —— 不让上一个 dock 的「在等你」挂在下一个时间线上。
   createEffect(() =>
     props.publishTurnWait?.(turnWaitOf({
       approvalPending: approvalPending(),
       approvalSource: feed()?.state.requests[0]?.source,
-      questionPending: question() !== undefined,
+      questionPending: question() !== undefined || elicitation() !== undefined,
     })),
   )
   onCleanup(() => props.publishTurnWait?.(undefined))
@@ -236,6 +306,11 @@ export function SessionComposerDock(props: {
             accepts={props.live.accepts}
             client={() => dirSDK()?.client}
           />
+        )}
+      </Show>
+      <Show when={elicitation()} keyed>
+        {(request) => (
+          <SessionElicitationCard request={request} reply={replyElicitation(request)} openLink={(url) => window.api.openLink(url)} />
         )}
       </Show>
       <Show when={todoDockVisible({ todos: todos(), running: running() })}>

@@ -12,6 +12,7 @@ import todo from "./fixtures/todo.json"
 import question from "./fixtures/question.json"
 import { createProjector, SNAPSHOT_EVENTS, TURN_DIFF_EVENTS, TURN_END_EVENTS, type V1Payload } from "./opencode2/events"
 import { createReceiptLedger } from "./contract/receipts"
+import { createEngineFetch } from "./index"
 import { toV1Messages } from "./opencode2/v1-shapes"
 
 type Fixture = {
@@ -247,5 +248,119 @@ describe("#1668 GET /global/event 经适配器的生产链", () => {
     await reader.cancel().catch(() => {})
     await new Promise((resolve) => setTimeout(resolve, 10))
     expect(upstreamAborted).toBe(true)
+  })
+})
+
+// ── I-01:MCP 服务端要用户输入(contract/elicitation.ts)──────────────────────────────────────────────────────────────
+// 表单形状照 core/src/mcp/index.ts nativeElicitation 发出的那样(表单模式逐字段 toElicitationField,网址模式一个 external 字段),
+// 外层照 fixtures/routes.json 里真引擎回的 GET /api/form。此前 `form.created` 里非提问的表单整张被丢,工具调用一直等到 12 小时时限。
+describe("I-01 MCP elicitation 经适配器", () => {
+  const DIRECTORY = "/w/proj"
+  const SESSION = "ses_elicit"
+  const FORM_MODE = {
+    id: "frm_form",
+    sessionID: SESSION,
+    title: "docs is requesting input",
+    metadata: { kind: "mcp-elicitation", server: "docs", message: "Who are you?" },
+    fields: [
+      { key: "name", title: "Name", type: "string", required: true, pattern: "^[a-z]+$" },
+      { key: "age", title: "Age", type: "integer", minimum: 0 },
+      { key: "subscribe", title: "Subscribe", type: "boolean", default: false },
+    ],
+  }
+  const URL_MODE = {
+    id: "frm_url",
+    sessionID: "global",
+    title: "docs is requesting input",
+    metadata: { kind: "mcp-elicitation", server: "docs", elicitationID: "e1", message: "Authorize access" },
+    fields: [{ key: "elicitation", type: "external", url: "https://example.com/authorize" }],
+  }
+  const QUESTION = {
+    id: "frm_question",
+    sessionID: SESSION,
+    title: "Questions",
+    metadata: { kind: "question" },
+    fields: [{ key: "q0", title: "Color", description: "Which color?", type: "string", options: [{ value: "Red", label: "Red" }] }],
+  }
+
+  test("form.created(表单与网址两种)⇒ codepuppy.elicitation.asked;结束的表单 ⇒ codepuppy.elicitation.settled", async () => {
+    const events: Array<{ directory: string; payload: V1Payload }> = []
+    const projector = createProjector({} as never, (directory, payload) => events.push({ directory, payload }), createReceiptLedger())
+    for (const form of [FORM_MODE, URL_MODE, QUESTION])
+      await projector({ type: "form.created", location: { directory: DIRECTORY }, data: { form } } as never)
+    await projector({ type: "form.cancelled", location: { directory: DIRECTORY }, data: { id: "frm_url", sessionID: "global" } } as never)
+    expect(events.filter((event) => event.payload.type === "codepuppy.elicitation.asked")).toEqual([
+      {
+        directory: DIRECTORY,
+        payload: {
+          type: "codepuppy.elicitation.asked",
+          properties: { id: "frm_form", sessionID: SESSION, server: "docs", title: FORM_MODE.title, message: "Who are you?", fields: FORM_MODE.fields },
+        },
+      },
+      {
+        directory: DIRECTORY,
+        payload: {
+          type: "codepuppy.elicitation.asked",
+          properties: { id: "frm_url", sessionID: "global", server: "docs", title: URL_MODE.title, message: "Authorize access", fields: URL_MODE.fields },
+        },
+      },
+    ])
+    expect(events.map((event) => event.payload.type)).toEqual([
+      "codepuppy.elicitation.asked",
+      "codepuppy.elicitation.asked",
+      "question.asked",
+      "codepuppy.elicitation.settled",
+      "question.rejected",
+    ])
+    expect(events.find((event) => event.payload.type === "codepuppy.elicitation.settled")!.payload.properties).toEqual({ sessionID: "global", requestID: "frm_url" })
+  })
+
+  function engineWithForms() {
+    const ENGINE = "http://127.0.0.1:47021"
+    const sent: Array<{ method: string; path: string; body: unknown; directory: string | null }> = []
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      const url = new URL(request.url)
+      const text = request.method === "GET" ? "" : await request.text()
+      sent.push({ method: request.method, path: `${url.pathname}${url.search}`, body: text ? JSON.parse(text) : undefined, directory: request.headers.get("x-opencode-directory") })
+      if (request.method === "GET" && url.pathname === "/api/form")
+        return Response.json({ location: { directory: DIRECTORY }, data: [FORM_MODE, URL_MODE, QUESTION] })
+      if (url.pathname.startsWith("/api/session/")) return new Response(null, { status: 204 })
+      return new Response(`unexpected ${url.pathname}`, { status: 500 })
+    }) as typeof globalThis.fetch
+    const engineFetch = createEngineFetch({ isEngineOrigin: (origin) => origin === ENGINE, fetch })
+    const reply = (id: string, body: unknown) =>
+      engineFetch(`${ENGINE}/codepuppy/elicitation/${id}/reply?directory=${encodeURIComponent(DIRECTORY)}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      })
+    return { ENGINE, engineFetch, reply, sent }
+  }
+
+  test("GET /codepuppy/elicitation:这个目录里等回答的 MCP 请求(含不归会话的),不含提问", async () => {
+    const { ENGINE, engineFetch } = engineWithForms()
+    const response = await engineFetch(`${ENGINE}/codepuppy/elicitation?directory=${encodeURIComponent(DIRECTORY)}`)
+    expect((await response.json()).map((item: { id: string }) => item.id)).toEqual(["frm_form", "frm_url"])
+  })
+
+  test("回复:accept 带答案、decline 带理由取消、cancel 不带理由取消;不归会话的按目录找", async () => {
+    const { reply, sent } = engineWithForms()
+    expect(await (await reply("frm_form", { action: "accept", content: { name: "ada", age: 36, subscribe: true } })).json()).toBe(true)
+    expect(await (await reply("frm_url", { action: "decline" })).json()).toBe(true)
+    expect(await (await reply("frm_url", { action: "cancel" })).json()).toBe(true)
+    const writes = sent.filter((item) => item.method !== "GET")
+    expect(writes.map((item) => [item.method, item.path, item.body, item.directory])).toEqual([
+      ["POST", `/api/session/${SESSION}/form/frm_form/reply`, { answer: { name: "ada", age: 36, subscribe: true } }, encodeURIComponent(DIRECTORY)],
+      ["DELETE", "/api/session/global/form/frm_url?message=The+user+declined+the+request.", undefined, encodeURIComponent(DIRECTORY)],
+      ["DELETE", "/api/session/global/form/frm_url", undefined, encodeURIComponent(DIRECTORY)],
+    ])
+  })
+
+  test("回复:不是 MCP 请求的表单 ⇒ 404、动作不认得 ⇒ 400,都不碰引擎的表单", async () => {
+    const { reply, sent } = engineWithForms()
+    expect((await reply("frm_question", { action: "cancel" })).status).toBe(404)
+    expect((await reply("frm_form", { action: "maybe" })).status).toBe(400)
+    expect(sent.filter((item) => item.method !== "GET")).toEqual([])
   })
 })

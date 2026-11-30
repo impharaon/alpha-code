@@ -6,7 +6,7 @@ kind: architecture
 status: active
 owners:
   - alpha-code maintainers
-last_reviewed: 2026-11-12
+last_reviewed: 2026-11-30
 review_after: 2027-05-12
 ---
 
@@ -37,7 +37,7 @@ the engine's `credential` table owns an MCP OAuth credential.
 
 | Fact | Owner | Where |
 | --- | --- | --- |
-| Discovery, DCR, PKCE, state, loopback callback listener, token exchange, credential store | engine | `packages/core/src/mcp/oauth.ts`, `packages/core/src/integration.ts`; one integration per remote MCP, keyed on name + URL |
+| Discovery, DCR, PKCE, state, loopback callback listener, token exchange, credential store, RFC 7009 revocation | engine | `packages/core/src/mcp/oauth.ts`, `packages/core/src/integration.ts`; one integration per remote MCP, keyed on name + URL |
 | Callback page (success and failure) | engine | `packages/core/src/oauth/page.ts` ([ADR-042](../../.claude/rules/adrs/ADR-042-oauth-callback-brand.md)) |
 | Driving a sign-in (list, get, `connect/oauth`, open the browser, poll the attempt, wait for the MCP to leave `pending`) | renderer adapter | the U6 route behind v1 `POST /mcp/:name/auth/authenticate` in `packages/ui-mac/src/engine-adapter/routes.ts` |
 | Opening the browser | main | the `open-link` IPC in `packages/ui-mac/src/main/ipc.ts` (http / https / mailto only) |
@@ -50,6 +50,23 @@ state or token. Its engine seam has one verb, `add`, and no way to remove a
 credential. Removing a credential is a separate, explicit user action. It is
 never a side effect of a failed install or an uninstall
 (`uninstallPackageV1`'s installer surface has no OAuth verb at all).
+
+## Explicit disconnect and replacement login
+
+DCR consent identifies the client as Code Puppy. Explicit MCP disconnect stops
+its connections, revokes the selected account's refresh and access tokens when
+the authorization server advertises `revocation_endpoint`, and removes that
+local credential. Ordinary transport teardown and Location shutdown do not log
+the account out. A successful replacement login re-reads the previous credential
+after the exchange, revokes its latest tokens, and removes its local row so a
+later disconnect cannot select it again. Cancellation or a failed exchange leaves
+it alone. Revocation uses
+the same engine discovery and instance-private fetch as login, honors the
+endpoint's client authentication methods, and logs failures without tokens or
+response bodies. OAuth and OIDC discovery both retain the advertised revocation
+endpoint and authentication methods. Revocation POSTs never follow redirects;
+an HTTP loopback endpoint requires a loopback issuer. A failed revocation does not prevent local disconnect or a
+successful replacement login.
 
 ## Readiness is asked, never cached
 

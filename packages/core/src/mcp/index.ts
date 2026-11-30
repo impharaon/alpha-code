@@ -8,6 +8,7 @@ import { McpEvent } from "@opencode/schema/mcp-event"
 import { ephemeral } from "@opencode/schema/event"
 import type { Session } from "@opencode/schema/session"
 import type { Transport } from "@modelcontextprotocol/client"
+import { computeScopeUnion } from "@modelcontextprotocol/client"
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import {
@@ -49,6 +50,7 @@ import { connectorLocalLaunch } from "./codepuppy-local-launch.js" // codepuppy(
 import { publishedConnectorLaunchHost } from "@opencode/util/codepuppy-connector-launch"
 import type { PinnedFilesCallPreparation } from "@opencode/util/codepuppy-connector-launch"
 import { LOCAL_RESTART_LIMIT, reconnectDelay, type StartFailure } from "./codepuppy-startup.js"
+import { recordStepUpScope, withStepUpScope } from "./codepuppy-step-up.js" // codepuppy(I-01)
 import { packageRuntime, registerPackageMcpRuntime } from "@opencode/plugin/codepuppy-package-runtime" // codepuppy(S-07)
 import { SessionEvent } from "../session/event.js"
 import { effectiveName, normalizedName } from "../tool/runtime.js"
@@ -136,6 +138,8 @@ type ServerEntry = {
   // codepuppy(#1690): the initial start, which holds the server lock through its handshake.
   starting?: Fiber.Fiber<void>
   reconnect?: Fiber.Fiber<void>
+  // codepuppy(I-01): the scope a 403 insufficient_scope asked for; the next login requests it (codepuppy-step-up.ts).
+  stepUpScope?: string
 }
 
 // A client-hosted MCP server attached over a connection the client opened. Internal: never listed,
@@ -324,7 +328,8 @@ export const layer = (options?: Options) =>
               authorize: () =>
                 Effect.gen(function* () {
                   const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
-                  return yield* McpOAuth.authorize({ name, config: remote, integrationID, methodID }).pipe(
+                  // codepuppy(I-01): a login after a step-up challenge asks for the scope the challenge needed.
+                  return yield* McpOAuth.authorize({ name, config: withStepUpScope(remote, entry.stepUpScope), integrationID, methodID }).pipe(
                     Effect.provideService(Credential.Service, credentials),
                     Effect.provideService(FetchHttpClient.Fetch, pluginMcpFetch(name, remote.url, fetch)),
                   )
@@ -333,6 +338,17 @@ export const layer = (options?: Options) =>
           })
           .pipe(Scope.provide(scope))
       })
+      // codepuppy(I-01) ── a connected server that a request found unauthorized: stopped and shown as needs_auth.
+      const needsAuth = (name: ServerName, entry: ServerEntry, error: string) =>
+        Effect.gen(function* () {
+          if (entries.get(name) !== entry || entry.status.status !== "connected") return
+          yield* releaseEntrySessions(entry)
+          yield* entry.connection.stop
+          entry.status = { status: "needs_auth", error }
+          entry.generation = (entry.generation ?? 0) + 1
+          yield* bus.publish(McpEvent.StatusChanged, { server: name })
+        }).pipe(locks.withLock(name))
+      // codepuppy(I-01) ── end
       const requireServer = Effect.fnUntraced(function* (name: ServerName) {
         const entry = entries.get(name)
         if (!entry) return yield* new NotFoundError({ server: name })
@@ -358,10 +374,14 @@ export const layer = (options?: Options) =>
       ) {
         if (entry.config.type !== "remote" || !entry.integrationID) return undefined
         const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
-        return yield* McpOAuth.connectProvider({ config: entry.config, credential }).pipe(
+        const provider = yield* McpOAuth.connectProvider({ config: entry.config, credential }).pipe(
           Effect.provideService(Credential.Service, credentials),
           Effect.provideService(FetchHttpClient.Fetch, pluginMcpFetch(name, entry.config.url, fetch)),
         )
+        // codepuppy(I-01): remember the scope a step-up challenge asked this connection to authorize.
+        return recordStepUpScope(provider, (scope) => {
+          entry.stepUpScope = computeScopeUnion(entry.stepUpScope, scope)
+        })
       })
 
       const elicitationSession = (owner: McpClient.ElicitationOwner | undefined) => owner && "sessionID" in owner ? owner.sessionID : GLOBAL_ELICITATION_SESSION_ID
@@ -398,7 +418,7 @@ export const layer = (options?: Options) =>
                   Effect.ensuring(Effect.sync(() => key && urlElicitations.delete(key))),
                   Effect.map(
                     (state): McpClient.ElicitationResult => ({
-                      action: state.status === "answered" ? "accept" : "cancel",
+                      action: state.status === "answered" ? "accept" : unanswered(state),
                     }),
                   ),
                 )
@@ -418,7 +438,7 @@ export const layer = (options?: Options) =>
               .pipe(
                 Effect.raceFirst(waitForAbort(input.signal)),
                 Effect.map((state): McpClient.ElicitationResult => {
-                  if (state.status !== "answered") return { action: "cancel" }
+                  if (state.status !== "answered") return { action: unanswered(state) }
                   return {
                     action: "accept",
                     content: Object.fromEntries(
@@ -446,7 +466,7 @@ export const layer = (options?: Options) =>
         complete: nativeElicitation.complete,
         create: input => Effect.gen(function* () {
           const runtime = packageRuntime(location)
-          if (!runtime?.hasElicitationHandlers(input.server)) return yield* nativeElicitation.create({ ...input, owner: undefined })
+          if (!runtime?.hasElicitationHandlers(input.server)) return yield* nativeElicitation.create(input)
           if (input.owner && "ambiguous" in input.owner) {
             yield* Effect.logWarning("runtime-failed: ambiguous MCP elicitation ownership", { server: input.server, hook: "Elicitation/ElicitationResult" })
             return yield* nativeElicitation.create(input)
@@ -994,6 +1014,16 @@ export const layer = (options?: Options) =>
               yield* releaseEntrySessions(entry)
               yield* entry.connection.stop
               entry.status = { status: "disabled" }
+              // codepuppy(I-01): explicit disconnect logs this MCP account out; ordinary transport teardown does not.
+              entry.stepUpScope = undefined
+              const credential = yield* selectCredential(entry)
+              if (entry.config.type === "remote" && credential?.value.type === "oauth") {
+                const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
+                yield* McpOAuth.revoke({ name, config: entry.config, credential: credential.value }).pipe(
+                  Effect.provideService(FetchHttpClient.Fetch, pluginMcpFetch(name, entry.config.url, fetch)),
+                )
+                yield* credentials.remove(credential.id)
+              }
               yield* bus.publish(McpEvent.StatusChanged, { server: name })
             }).pipe(locks.withLock(name)),
           )
@@ -1100,6 +1130,12 @@ export const layer = (options?: Options) =>
               return live && sameTool(basis, live) ? call(currentClient) : Effect.fail(changed)
             })
           return yield* connection.recovering(activeClient, send).pipe(
+            // codepuppy(I-01): the server wants a login again (a step-up challenge, or a token it no longer accepts). The
+            // connection cannot sign in on its own, so the server shows needs_auth until the user does.
+            Effect.tapError((error) =>
+              // The client module is loaded lazily, so match the tagged error by tag rather than class.
+              "_tag" in error && error._tag === "MCP.NeedsAuthError" ? transition(needsAuth(server, target.entry, error.message)) : Effect.void,
+            ),
             Effect.mapError((error: Error) =>
               error === changed ? new ToolCallError({ server, tool: input.name, message: changed.message }) : error,
             ),
@@ -1267,6 +1303,7 @@ function toElicitationField(key: string, property: ElicitationProperty, required
         format: "format" in property ? property.format : undefined,
         minLength: "minLength" in property ? property.minLength : undefined,
         maxLength: "maxLength" in property ? property.maxLength : undefined,
+        pattern: property.pattern,
         default: property.default,
         options,
         custom: options ? false : undefined,
@@ -1276,3 +1313,9 @@ function toElicitationField(key: string, property: ElicitationProperty, required
 }
 
 type ElicitationProperty = McpClient.ElicitationFormParams["requestedSchema"]["properties"][string]
+
+// codepuppy(I-01): a cancel that tells the server why it was not answered is the user's explicit refusal (MCP `decline`);
+// a bare cancel is a dismissal or a server that gave up (MCP `cancel`).
+function unanswered(state: Form.TerminalState): "decline" | "cancel" {
+  return state.status === "cancelled" && state.message !== undefined ? "decline" : "cancel"
+}

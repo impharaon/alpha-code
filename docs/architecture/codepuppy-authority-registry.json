@@ -2953,6 +2953,89 @@
           "name": "#1647 AC1:等审批时停引擎 ⇒ 这一轮被释放、工具零执行(sidecar-stop-pending-approval.engine.cases.ts,3 条)"
         }
       ]
+    },
+    {
+      "id": "mcp-elicitation-reaches-user",
+      "decision": "An MCP server's request for user input (form or URL elicitation) reaches the session dock and is answered accept, decline or cancel; a cancel that states a reason answers the server decline (INT-mcp-and-plugin-platform I-01).",
+      "adr": [
+        "ADR-047"
+      ],
+      "lane": "INT-mcp-and-plugin-platform I-01",
+      "takeovers": [
+        "packages/core/src/mcp/client.ts",
+        "packages/core/src/mcp/index.ts"
+      ],
+      "mechanism": {
+        "file": "packages/ui-mac/src/engine-adapter/opencode2/v1-shapes.ts",
+        "ladder": "L6 adapter projection and routes (codepuppy.elicitation.*) + L3 (client.ts preserves pattern through the SDK custom-handler schema; index.ts carries it into Form and maps a reasoned cancel to decline)"
+      },
+      "tests": [
+        {
+          "file": "packages/ui-mac/src/engine-adapter/event-projection.test.ts",
+          "name": "form.created(表单与网址两种)⇒ codepuppy.elicitation.asked;结束的表单 ⇒ codepuppy.elicitation.settled"
+        },
+        {
+          "file": "packages/ui-mac/src/engine-adapter/event-projection.test.ts",
+          "name": "回复:accept 带答案、decline 带理由取消、cancel 不带理由取消;不归会话的按目录找"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "a cancel with a reason is the user's decline"
+        }
+      ]
+    },
+    {
+      "id": "mcp-step-up-needs-auth",
+      "decision": "A tool call an OAuth MCP server refuses with 401 or 403 insufficient_scope shows the server as needs_auth, and the next login requests the scope the step-up challenge asked for (INT-mcp-and-plugin-platform I-01).",
+      "adr": [
+        "ADR-047"
+      ],
+      "lane": "INT-mcp-and-plugin-platform I-01",
+      "takeovers": [
+        "packages/core/src/mcp/client.ts",
+        "packages/core/src/mcp/index.ts"
+      ],
+      "mechanism": {
+        "file": "packages/core/src/mcp/codepuppy-step-up.ts",
+        "ladder": "L3 (re-taken client.ts maps the call's UnauthorizedError to NeedsAuthError; re-taken index.ts records the scope and flips the status)"
+      },
+      "tests": [
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "the server shows needs_auth, and the next login asks for the wider scope"
+        }
+      ]
+    },
+    {
+      "id": "mcp-oauth-client-and-revocation",
+      "decision": "DCR identifies the client as Code Puppy; explicit MCP disconnect revokes advertised RFC 7009 tokens and clears the selected credential, and a completed replacement login revokes its old tokens (INT-mcp-and-plugin-platform I-01).",
+      "adr": [
+        "ADR-047"
+      ],
+      "lane": "INT-mcp-and-plugin-platform I-01",
+      "takeovers": [
+        "packages/core/src/mcp/oauth.ts",
+        "packages/core/test/mcp-oauth.test.ts",
+        "packages/core/src/mcp/index.ts"
+      ],
+      "mechanism": {
+        "file": "packages/core/src/mcp/oauth.ts",
+        "ladder": "L3: the existing OAuth owner shares discovery and instance-private fetch with revocation; MCP.disconnect invokes it before removing the selected credential."
+      },
+      "tests": [
+        {
+          "file": "packages/core/test/mcp-oauth.test.ts",
+          "name": "registers dynamically when the server does not accept public clients"
+        },
+        {
+          "file": "packages/core/test/mcp-oauth.test.ts",
+          "name": "successful reauthorization revokes the previous tokens after the exchange"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "disconnect revokes OAuth tokens and removes the local credential"
+        }
+      ]
     }
   ]
 }

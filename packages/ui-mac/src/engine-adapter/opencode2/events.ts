@@ -36,6 +36,7 @@ import {
   toV1PermissionRequest,
   toV1Project,
   toV1Queued,
+  toMcpElicitation,
   toV1Question,
   turnAnchor,
   v1ErrorData,
@@ -374,7 +375,10 @@ export function createProjector(
     if (type === "permission.replied") return emit(directory, { type, properties: data })
     if (type === "form.created") {
       const question = toV1Question(data.form)
-      return question ? emit(directory, { type: "question.asked", properties: question }) : undefined
+      if (question) return emit(directory, { type: "question.asked", properties: question })
+      // I-01:MCP 服务端要用户输入 —— 不投出去,工具调用就一直等到执行时限(12 小时)。
+      const elicitation = toMcpElicitation(data.form)
+      return elicitation ? emit(directory, { type: "codepuppy.elicitation.asked", properties: elicitation }) : undefined
     }
     if (event.type === "form.replied") {
       const answer = event.data.answer as Record<string, string | string[]>
@@ -382,10 +386,14 @@ export function createProjector(
         .filter((key) => /^q\d+$/.test(key))
         .sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)))
         .map((key) => (Array.isArray(answer[key]) ? answer[key] : [String(answer[key])]))
+      emit(directory, { type: "codepuppy.elicitation.settled", properties: { sessionID: event.data.sessionID, requestID: event.data.id } })
       return emit(directory, { type: "question.replied", properties: { sessionID: event.data.sessionID, requestID: event.data.id, answers } })
     }
-    if (event.type === "form.cancelled")
+    if (event.type === "form.cancelled") {
+      // 事件不带表单的种类:结束的每张表单两边各发一次,消费方按 id 认(没见过的 id 不动)。
+      emit(directory, { type: "codepuppy.elicitation.settled", properties: { sessionID: event.data.sessionID, requestID: event.data.id } })
       return emit(directory, { type: "question.rejected", properties: { sessionID: event.data.sessionID, requestID: event.data.id } })
+    }
     // F3:不带 sessionID,按帧的位置投到那个目录的频道(载荷两代同形:file + add/change/unlink)。
     if (type === "filesystem.changed")
       return emit(directory, { type: "file.watcher.updated", properties: { file: data.file, event: data.event } })

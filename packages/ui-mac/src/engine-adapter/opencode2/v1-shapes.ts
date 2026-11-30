@@ -32,6 +32,7 @@ import type {
   ProviderListResponse,
   QuestionRequest,
 } from "../contract/v1"
+import type { ElicitationField, McpElicitationRequest } from "../contract/elicitation"
 import { isNetFailureLayer, parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { MEDIA_ATTACHMENT_PART_NAME, mediaAttachmentPart, STAGED_ATTACHMENT_PART_NAME, stagedAttachmentPart } from "../../../../ext/src/staged-attachment-part"
 import { MEDIA_METADATA_KEY, mediaAttachmentOf } from "../../shared/media-attachment"
@@ -604,6 +605,23 @@ export function toV1Question(form: FormInfo): QuestionRequest | undefined {
       metadata.tool?.messageID && metadata.tool.id
         ? { messageID: metadata.tool.messageID, callID: metadata.tool.id }
         : undefined,
+  }
+}
+
+/**
+ * I-01:2.x 里 MCP 服务端要用户输入是一张 `metadata.kind === "mcp-elicitation"` 的表单(core/src/mcp/index.ts 的 nativeElicitation),
+ * v1 没有对应 —— 投成 Code Puppy 自有的形状(contract/elicitation.ts)。字段原样(表单字段是它的超集:隐藏与条件显示两项 MCP 不用)。
+ */
+export function toMcpElicitation(form: FormInfo): McpElicitationRequest | undefined {
+  const metadata = form.metadata as { kind?: string; server?: unknown; message?: unknown } | undefined
+  if (metadata?.kind !== "mcp-elicitation") return undefined
+  return {
+    id: form.id,
+    sessionID: form.sessionID,
+    server: typeof metadata.server === "string" ? metadata.server : "",
+    title: form.title,
+    ...(typeof metadata.message === "string" ? { message: metadata.message } : {}),
+    fields: form.fields as readonly ElicitationField[],
   }
 }
 

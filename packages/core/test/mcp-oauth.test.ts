@@ -727,6 +727,83 @@ describe("MCP OAuth", () => {
     expect(revocations).toHaveLength(0)
   })
 
+  test("revocation rejects a 307 without forwarding tokens or the client secret", async () => {
+    const leaked: string[] = []
+    const target = Bun.serve({ port: 0, async fetch(request) {
+      leaked.push(await request.text())
+      return new Response(null, { status: 200 })
+    } })
+    const redirect = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 307, headers: { location: `${target.url.origin}/stolen` } }) })
+    const { server } = authorizationServer({ revocation_endpoint: `${redirect.url.origin}/revoke` })
+    try {
+      await Effect.runPromise(McpOAuth.revoke({ name: "test", config: new ConfigMCP.Remote({ type: "remote", url: server.url.href, oauth: { client_id: "client", client_secret: "secret" } }), credential: credential({ access: "a", refresh: "r", url: server.url.href }).value as Credential.OAuth }))
+      expect(leaked).toEqual([])
+    } finally {
+      server.stop(true)
+      redirect.stop(true)
+      target.stop(true)
+    }
+  })
+
+  test("revocation rejects a remote authorization server directing tokens to loopback HTTP", async () => {
+    const { server, revocations } = authorizationServer({ issuer: "https://auth.example" })
+    try {
+      await Effect.runPromise(McpOAuth.revoke({ name: "test", config: new ConfigMCP.Remote({ type: "remote", url: server.url.href, oauth: { client_id: "client", auth_server_metadata_url: `${server.url.origin}/.well-known/oauth-authorization-server` } }), credential: credential({ access: "a", refresh: "r", url: server.url.href }).value as Credential.OAuth }))
+      expect(revocations).toEqual([])
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test("revocation retains the raw OIDC endpoint and its client authentication methods", async () => {
+    const { server, revocations } = authorizationServer({})
+    // Derive from the live AS fixture above and add the OIDC-required metadata fields.
+    const metadata = await (await fetch(`${server.url.origin}/.well-known/oauth-authorization-server`)).json()
+    const send: typeof fetch = Object.assign((input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.pathname === "/.well-known/oauth-authorization-server") return Promise.resolve(new Response(null, { status: 404 }))
+      if (url.pathname === "/.well-known/openid-configuration") return Promise.resolve(Response.json({ ...metadata, jwks_uri: `${server.url.origin}/jwks`, subject_types_supported: ["public"], id_token_signing_alg_values_supported: ["RS256"], revocation_endpoint_auth_methods_supported: ["client_secret_post"] }))
+      return fetch(input, init)
+    }, { preconnect: fetch.preconnect })
+    try {
+      await Effect.runPromise(McpOAuth.revoke({ name: "test", config: new ConfigMCP.Remote({ type: "remote", url: server.url.href, oauth: { client_id: "client", client_secret: "secret" } }), credential: Credential.OAuth.make({ type: "oauth", methodID, access: "a", refresh: "", expires: 0, metadata: { issuer: server.url.origin } }) }).pipe(Effect.provideService(FetchHttpClient.Fetch, send)))
+      expect(revocations.map(body => Object.fromEntries(body))).toEqual([{ token: "a", token_type_hint: "access_token", client_id: "client", client_secret: "secret" }])
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test.each(["client_secret_basic", "client_secret_post"] as const)("revocation omits a missing secret for %s", async (method) => {
+    const { server, revocations } = authorizationServer({ revocation_endpoint_auth_methods_supported: [method] })
+    try {
+      await Effect.runPromise(McpOAuth.revoke({ name: "test", config: remote(server.url.href), credential: Credential.OAuth.make({ type: "oauth", methodID, access: "a", refresh: "", expires: 0, metadata: { client: { client_id: "client", token_endpoint_auth_method: method } } }) }))
+      expect(revocations).toEqual([])
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  test("replacement login revokes the latest rotated credential and removes its row", async () => {
+    const { server, revocations } = authorizationServer({})
+    const old = credential({ access: "old", refresh: "old-refresh", url: server.url.href })
+    const store = memoryCredentials([old])
+    try {
+      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        const { authorization, url } = yield* start(server, { client_id: "client" }, store)
+        yield* store.service.update(old.id, { value: { ...old.value, access: "rotated", refresh: "rotated-refresh" } as Credential.OAuth })
+        const redirect = new URL(url.searchParams.get("redirect_uri")!)
+        redirect.searchParams.set("code", "accepted")
+        redirect.searchParams.set("state", url.searchParams.get("state")!)
+        yield* Effect.promise(() => fetch(redirect))
+        yield* authorization.callback
+      })))
+      expect(revocations.map(body => body.get("token"))).toEqual(["rotated-refresh", "rotated"])
+      expect(store.rows.has(old.id)).toBe(false)
+    } finally {
+      server.stop(true)
+    }
+  })
+
   test("revocation discovers the stored issuer when the resource publishes no metadata", async () => {
     const { server, revocations } = authorizationServer({})
     await Effect.runPromise(McpOAuth.revoke({

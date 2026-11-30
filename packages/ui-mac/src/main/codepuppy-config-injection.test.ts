@@ -223,7 +223,7 @@ function assertInjectedFacts(content: string, userDataPath: string): void {
   // 白名单里的每个 id 必须真有节点定义,否则白名单是空头支票。
   expect(Object.keys(config.providers ?? {})).toEqual(expect.arrayContaining(["codepuppy", "deepseek-byok"]))
   expect(Object.keys(config.agents ?? {})).toEqual(
-    expect.arrayContaining(["codepuppy-automation", "codepuppy-readonly", "codepuppy-automation-standard", "codepuppy-ask"]),
+    expect.arrayContaining(["codepuppy-automation", "codepuppy-readonly", "codepuppy-automation-standard", "codepuppy-ask", "codepuppy-unsandboxed"]),
   )
   for (const agent of ["codepuppy-ask", "codepuppy-automation", "codepuppy-automation-standard"])
     expect(allows(config.agents?.[agent]?.permissions, "tool-policy-default")).toBe("ask")
@@ -758,4 +758,14 @@ test("interactive env read rules preserve automation denies", () => {
     expect(config.agents?.[name]?.permissions?.filter((rule) => rule.action === "read" && rule.resource.includes(".env"))).toEqual([])
   for (const name of ["codepuppy-automation", "codepuppy-automation-standard"])
     expect(config.agents?.[name]?.permissions).toContainEqual({ action: "read", resource: "*.env*", effect: "deny" })
+})
+
+test("unsandboxed agent permits interactive external and env access, retains doom protection and hub read authority", () => {
+  const config = inject().config
+  const rules = config.agents?.["codepuppy-unsandboxed"]?.permissions
+  expect(allows(rules, "external_directory")).toBe("allow")
+  expect(allows(rules, "read")).toBe("allow")
+  expect(allows(rules, "doom_loop")).toBe("ask")
+  expect(allows(rules, "tool-policy-default")).toBe("allow")
+  expect(config.agents?.["codepuppy-unsandboxed"]?.system).toBeUndefined()
 })

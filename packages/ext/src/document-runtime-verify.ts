@@ -1,5 +1,6 @@
+import { readExecutionFile } from "./execution"
 import { createHash } from "node:crypto"
-import { readFile, realpath } from "node:fs/promises"
+import { realpath } from "node:fs/promises"
 import { isAbsolute, join, relative, sep } from "node:path"
 import { runDocumentPython } from "./document-process"
 import type { Location } from "../../schema/src/location"
@@ -26,10 +27,10 @@ export function createDocumentRuntimeVerifier(input: {
         if (!pin) throw new Error("verification pin is not in the trusted manifest")
         await inside(input.documentRuntimeRoot, task.runtimeRoot)
         await inside(join(input.documentRuntimeRoot, "jobs"), task.jobRoot)
-        const descriptor = JSON.parse(await readFile(join(task.jobRoot, "verify.json"), "utf8")) as { version: string; template: string; templateSha256: string }
+        const descriptor = JSON.parse((await readExecutionFile(join(task.jobRoot, "verify.json"))).toString("utf8")) as { version: string; template: string; templateSha256: string }
         if (descriptor.version !== pin.version) throw new Error("verification version does not match the pin")
         await inside(input.templates, descriptor.template)
-        if (createHash("sha256").update(await readFile(descriptor.template)).digest("hex") !== descriptor.templateSha256) throw new Error("verification template changed")
+        if (createHash("sha256").update(await readExecutionFile(descriptor.template)).digest("hex") !== descriptor.templateSha256) throw new Error("verification template changed")
         const output = await runDocumentPython({ operation: "verify", python: input.python, script: input.script, directory: input.location.directory, runtimeRoot: task.runtimeRoot, jobRoot: task.jobRoot }, AbortSignal.any([signal, controller.signal]))
         stderr = output.stderr; exitCode = output.exitCode
         if (signal.aborted) return { ...task, status: "cancelled", reason: "requested" }
@@ -38,7 +39,7 @@ export function createDocumentRuntimeVerifier(input: {
         const receipt = { ...task, status: "completed", version: value.version, pdfPath: value.pdfPath, pdfSha256: value.pdfSha256, pageCount: value.pageCount }
         if (!isDocumentRuntimeVerifyReceipt(receipt) || receipt.status !== "completed" || receipt.version !== pin.version) throw new Error("invalid fixed verification output")
         await inside(task.jobRoot, receipt.pdfPath)
-        if (createHash("sha256").update(await readFile(receipt.pdfPath)).digest("hex") !== receipt.pdfSha256) throw new Error("probe PDF digest mismatch")
+        if (createHash("sha256").update(await readExecutionFile(receipt.pdfPath)).digest("hex") !== receipt.pdfSha256) throw new Error("probe PDF digest mismatch")
         return receipt
       } catch (error) {
         if (signal.aborted) return { ...task, status: "cancelled", reason: "requested" }

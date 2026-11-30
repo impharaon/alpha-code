@@ -122,6 +122,10 @@ done
 # 等),随之出清单(能力清点表 §9)。M0 把这 15 个文件也取成了上游原样;L4 逐条重判「退回 L0 / 重新接管」,
 # 定出最终清单并在 ADR-047「精确接管面」写理由。
 UPSTREAM_EXCLUDES=(
+  # ADR-051: call-scoped execution host dispatch in the local Environment driver.
+  ':(exclude)packages/core/src/environment/environment.ts'
+  # Paired test fixtures bind Tool's newly required Location; no additional runtime seam (ADR-051).
+  ':(exclude)packages/core/test/mcp.test.ts'
   # #1776 S-01 / r22: native Effect cancellation reaches the approved promise command/hook callback context.
   ':(exclude)packages/plugin/src/promise/adapter.ts'
   ':(exclude)packages/plugin/src/promise/command.ts'

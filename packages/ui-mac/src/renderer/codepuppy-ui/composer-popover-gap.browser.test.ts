@@ -71,3 +71,45 @@ for (const size of [{ width: 1440, height: 900 }, { width: 1280, height: 800 }])
     }
   })
 }
+
+test("unsandboxed confirmation and persistent warning pill render with contrast in both themes", async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, locale: "zh-CN" })
+  try {
+    await page.goto(`${base}?scene=composer-session`, { waitUntil: "networkidle" })
+    await page.waitForFunction(() => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true)
+    await page.locator(".a-chip-perm").click()
+    expect(await page.getByRole("menuitemradio").count()).toBe(4)
+    await page.locator('[data-perm="unsandboxed"]').click()
+    await page.getByRole("dialog").waitFor()
+    await page.getByRole("dialog").evaluate(async (dialog) => { await Promise.all(dialog.getAnimations({ subtree: true }).map(animation => animation.finished)) })
+    await page.screenshot({ path: "/tmp/codepuppy-safety-4tier-confirm.png" })
+    expect(await page.locator(".a-chip-perm").getAttribute("data-mode")).toBe("allow")
+    await page.getByRole("button", { name: "取消", exact: true }).click()
+    await page.locator(".a-chip-perm").click()
+    await page.locator('[data-perm="unsandboxed"]').click()
+    await page.getByRole("button", { name: "开启无沙盒", exact: true }).click()
+    expect(await page.locator(".a-chip-perm").getAttribute("data-mode")).toBe("unsandboxed")
+    expect(await page.locator(".a-chip-perm [data-perm-warning]").count()).toBe(1)
+    for (const theme of ["light", "dark"] as const) {
+      await page.evaluate((theme) => document.documentElement.setAttribute("data-color-scheme", theme), theme)
+      const colors = await page.locator(".a-chip-perm").evaluate(async (pill) => {
+        await Promise.all(pill.getAnimations().map((animation) => animation.finished))
+        const style = getComputedStyle(pill)
+        const token = document.createElement("span")
+        token.style.color = "var(--a-error)"
+        document.body.append(token)
+        const expected = getComputedStyle(token).color
+        token.remove()
+        return { foreground: style.color, background: style.backgroundColor, expected }
+      })
+      expect(colors.background).toBe(colors.expected)
+      const luminance = (color: string) => color.match(/[\d.]+/g)!.slice(0, 3).map(Number).map((value) => value / 255).map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4).reduce((sum, value, i) => sum + value * [0.2126, 0.7152, 0.0722][i]!, 0)
+      const light = Math.max(luminance(colors.foreground), luminance(colors.background))
+      const dark = Math.min(luminance(colors.foreground), luminance(colors.background))
+      expect((light + 0.05) / (dark + 0.05)).toBeGreaterThanOrEqual(4.5)
+      await page.screenshot({ path: `/tmp/codepuppy-safety-4tier-${theme}.png` })
+    }
+    await page.setViewportSize({ width: 900, height: 800 })
+    await page.screenshot({ path: "/tmp/codepuppy-safety-4tier-narrow.png" })
+  } finally { await page.close() }
+})

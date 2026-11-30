@@ -1,3 +1,5 @@
+import { tempLocationLayer } from "./fixture/location"
+import { Location } from "@opencode/core/location"
 // ADR-041 decision 2 on OpenCode 2 (#1662 L4 Unit C; #1666 ruling 6756103246 item 4): an MCP tool whose effective name
 // a builtin already holds is refused, never last-wins. The re-taken file is packages/core/src/tool/mcp.ts; the registry
 // and the McpTool layer are production (`Tool.node` + `McpTool.node`), only the MCP runtime is a stand-in catalog.
@@ -50,6 +52,7 @@ const mcp = Layer.succeed(
 )
 const it = testEffect(
   AppNodeBuilder.build(LayerNode.group([Tool.node, McpTool.node, Global.node]), [
+    Location.node.replace(tempLocationLayer),
     Mcp.node.replace(mcp),
     Permission.node.replace(Layer.mock(Permission.Service, { assert: () => Effect.void })),
     Bus.node.replace(Layer.mock(Bus.Service, { subscribe: () => Stream.never })),

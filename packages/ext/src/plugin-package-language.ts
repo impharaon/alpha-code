@@ -1,10 +1,10 @@
 import { Effect, ManagedRuntime, Redacted, Stream } from "effect"
 import { ChildProcess } from "effect/process"
-import { readFileSync, realpathSync, statSync, unwatchFile, watchFile } from "node:fs"
+import { realpathSync, statSync, unwatchFile, watchFile } from "node:fs"
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { AppProcess } from "../../util/src/process"
-import { LayerNode } from "../../util/src/effect/layer-node"
+import { ExtensionExecutionOrigin, extensionProcessLayer, readExecutionFile } from "./execution"
 import { codepuppyCredential } from "../../util/src/codepuppy-credentials"
 import { pluginProcessConfig } from "../../ui-mac/src/shared/plugin-mcp-config"
 import { renderPluginText, type Entry, type Json, type JsonTemplate, type PluginPackage, type Text } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-package"
@@ -118,7 +118,7 @@ function diagnosticsOf(value: unknown): LanguageDiagnostic[] {
  * the workspace, process cwd and every document URI use it, or the Location directory when there is none.
  */
 export function createPackageLanguageServices(input: { root: string; directory: string; projectRoot(): string | undefined; report(status: LanguageServerStatus): void; log(line: string): void }) {
-  const runtime = ManagedRuntime.make(LayerNode.compile(AppProcess.node))
+  const runtime = ManagedRuntime.make(extensionProcessLayer())
   const servers = new Map<string, Server>()
   const documentUpdates = new Map<string, Promise<number>>()
   const observed = new Set<string>()
@@ -336,7 +336,7 @@ export function createPackageLanguageServices(input: { root: string; directory: 
       yield* Effect.forkScoped(handle.stderr.pipe(Stream.runForEach(chunk => Effect.sync(() => { stderr = (stderr + new TextDecoder().decode(chunk)).slice(-500) }))))
       yield* Effect.forkScoped(handle.stdout.pipe(Stream.runForEach(chunk => Effect.sync(() => read(chunk)))))
       return yield* handle.exitCode
-    })), { signal: abort.signal }).then(exit => {
+    })).pipe(Effect.provideService(ExtensionExecutionOrigin, { kind: "extension", packageId: server.packageId, role: "language-server" })), { signal: abort.signal }).then(exit => {
       running.alive = false
       for (const call of pending.values()) { clearTimeout(call.timer); call.reject(Error("language server exited")) }
       pending.clear()
@@ -417,7 +417,7 @@ export function createPackageLanguageServices(input: { root: string; directory: 
     const matching = [...servers.values()].filter(server => Object.hasOwn(server.entry.server.extensionToLanguage, extname(file)))
     if (!matching.length) return []
     const uri = pathToFileURL(file).href
-    const text = (() => { try { return statSync(file).isFile() ? readFileSync(file, "utf8") : undefined } catch { return } })()
+    const text = await readExecutionFile(file, { kind: "location", role: "language-server" }).then((bytes) => new TextDecoder().decode(bytes)).catch(() => undefined)
     return Promise.all(matching.map(async (server): Promise<LanguageFileResult> => {
       const ref = { packageId: server.packageId, entryId: server.entry.id, projectRoot: workspaceRoot(), fileUri: uri }
       const display = relative(workspaceRoot(), file) || file
@@ -447,7 +447,7 @@ export function createPackageLanguageServices(input: { root: string; directory: 
   async function refresh(path: string) {
     const file = canonicalFile(path)
     const uri = pathToFileURL(file).href
-    const text = (() => { try { return statSync(file).isFile() ? readFileSync(file, "utf8") : undefined } catch { return } })()
+    const text = await readExecutionFile(file, { kind: "location", role: "language-server" }).then((bytes) => new TextDecoder().decode(bytes)).catch(() => undefined)
     for (const server of servers.values()) {
       const running = server.running
       const current = running?.alive ? running.documents.get(uri) : undefined

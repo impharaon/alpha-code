@@ -1,8 +1,8 @@
 // REQ-159 (`#1321`) —— 引擎进程围栏的可写集:**唯一权威**。
 //
-// 引擎 sidecar 在 import 引擎之前把自己关进 seatbelt(sidecar.ts → process-fence-apply.ts),之后它
-// 派生的一切(shell 工具 / MCP stdio / LSP / PTY / formatter …)自动继承(勘破 §6.2 五条原语实测)。
-// 启动根在 apply 前确定;运行期只接受主进程绑定当前引擎签发的 X1 私有类扩展(设计 child-process-write-fence §4)。
+// ADR-051:sidecar 导入引擎前安装子进程 spawn floor 与文件工作进程,每次派生按当前 profile 包装。
+// 引擎本身不自封;仅主进程确认过的白名单交互调用可以跳过包装。
+// 启动根由 main 确定;运行期通过 profile 修订应用到新进程(ADR-051)。
 //
 // ── 行的来源:勘破 §8.2 的 19 行,逐字照抄,不照 §7.6(其后 W10 / W19 按 D15 删掉)────────
 // §8.2 是「跑通过的 profile」(装了 ext 的引擎在围栏里跑完五步工作负载),§7.6 是「写入面枚举」;
@@ -50,7 +50,7 @@ import { USER_DATA_LAYOUT } from "./user-data-layout"
 export const WORKSPACE_WRITE_EXTENSION_CLASS = "app.codepuppy.workspace-write"
 
 /**
- * 可写集的行 id(勘破 §8.2 的 W 行及运行期 X1,W9 在那一轮就不存在)。W2(当前环境根)与 W6(`<XDG_CONFIG_HOME>/opencode`)已删:
+ * 可写集的行 id(勘破 §8.2 的 W 行,W9 在那一轮就不存在)。W2(当前环境根)与 W6(`<XDG_CONFIG_HOME>/opencode`)已删:
  * 两处都是受保护配置位置,写者已在 main(DESIGN-engine-config-fence §4.2、D2)。W10 `~/.zsh_sessions` 与 W19 `~/.zcompdump*` 已删
  * (DESIGN-engine-config-fence D15):围栏外的 shell 会执行它们的内容(Apple Terminal 的 zsh 恢复会话、带 compinit 的 rc 读 dump),
  * 应用内终端不需要它们(process-fence-zsh-startup.test.ts)。W16 `~/.opencode` 已删(D13):计划助手的计划目录移到了引擎数据目录(W4 之下),
@@ -70,7 +70,6 @@ export const WRITABLE_ROOT_IDS = {
   W15: "/dev/ptmx ^/dev/ttys:PTY 靠它(§6.4)",
   W21: "R1/R3/R7 绑定的固定全局安装与用户配置位置",
   W20: "R1/R7 绑定的包管理器缓存;Cargo 原生 Home 的精确缓存/锁/数据库",
-  X1: "用户本次应用运行亲手打开的项目(主进程绑定当前引擎签发的私有类扩展)",
 } as const
 export type WritableRootId = keyof typeof WRITABLE_ROOT_IDS
 
@@ -185,7 +184,7 @@ export type ProcessFenceProfileInput = {
   egressProxyPort: number
   /**
    * SPEC-engine-config-fence BR-01:受保护配置集(已是真实路径,含软链位置的真实目标)。渲染成 N4 之后的两块拒写 —— 规则一块、
-   * 它们每一级上级目录节点一块 —— 放在最后,任何放行都盖不过它们(X1 在前)。生产计划器恒给非空;空列表两块都不渲染。
+   * 它们每一级上级目录节点一块 —— 放在最后,任何放行都盖不过它们(全部写入放行在前)。生产计划器恒给非空;空列表两块都不渲染。
    */
   configFence: readonly ConfigFenceRule[]
   /**
@@ -432,7 +431,6 @@ export function renderProcessFenceProfile(input: ProcessFenceProfileInput): stri
     `  (literal "/dev/tty") (regex #"^/dev/fd/")              ; W14`,
     `  (literal "/dev/ptmx") (regex #"^/dev/ttys")            ; W15`,
     ")",
-    `(allow file-write* (extension "${WORKSPACE_WRITE_EXTENSION_CLASS}"))                       ; X1 用户本次运行亲手打开的项目`,
     `(deny file-issue-extension generic-issue-extension mach-issue-extension iokit-issue-extension ipc-posix-issue-extension (extension-class "${WORKSPACE_WRITE_EXTENSION_CLASS}")) ; X2 围栏内五种方式都签不出本类`,
     // ── 网络行:`#1334` Q1.2 逐字(顺序、形状都不改;`network-bind` 按 Q1.1 是冗余的,但它是 bind() 语义的显式声明)
     "(deny network*)                                          ; N1 出网默认全拒(含 DNS 的 unix socket,Q2)",
@@ -574,7 +572,7 @@ function denyBlock(lines: readonly string[], start: number, header: string): { b
 }
 
 /**
- * renderProcessFenceProfile 的严格逆。放行块:形状照旧(表头单独一行、条目带 `; Wn` 注释、`)` 单独一行),X1 扩展行不算规则。
+ * renderProcessFenceProfile 的严格逆。放行块:形状照旧(表头单独一行、条目带 `; Wn` 注释、`)` 单独一行),运行期项目通过同一可写块表达。
  * 放行块之后只认渲染点写出的拒写块 —— 表头在行首、恰为 `(deny file-write*` 或 `(deny file-read* file-write*`;条目只有
  * `(subpath "…")`、`(literal "…")`、`(regex #"…")`;块在引号外括号配平处结束,收尾括号可以落在最后一条条目的行末,其后只许 `;` 注释;
  * 整块写在一行同样合法;条目进 deny。第一个拒写块之后再出现任何文件写的放行(含 X1 行),或任何别的含 `file-write` 的行、表头、条目,都抛。
@@ -582,7 +580,6 @@ function denyBlock(lines: readonly string[], start: number, header: string): { b
  */
 export function processFenceWriteRules(profile: string): ProcessFenceWriteRules {
   const lines = profile.split("\n")
-  const extension = `(allow file-write* (extension "${WORKSPACE_WRITE_EXTENSION_CLASS}"))`
   const allow: ProcessFenceWriteRule[] = []
   const deny: ProcessFenceWriteRule[] = []
   let allowed = false
@@ -605,7 +602,6 @@ export function processFenceWriteRules(profile: string): ProcessFenceWriteRules 
     if (denied) throw new Error(`process fence: file-write rule after the protected deny blocks: ${line}`)
     if (!line.includes("(allow file-write*")) throw new Error(`process fence: unrecognised file-write rule form: ${line}`)
     allowed = true
-    if (line.startsWith(extension)) continue // X1 grants exist only through main's own ledger.
     if (line !== "(allow file-write*") throw new Error(`process fence: unrecognised file-write rule form: ${line}`)
     const end = lines.indexOf(")", index + 1)
     if (end < 0) throw new Error("process fence: unterminated (allow file-write* block")
@@ -707,7 +703,7 @@ export type WorkspaceUnionInput = {
   /**
    * SPEC-engine-config-fence BR-05 / DESIGN §4.3:受保护配置集里的目录位置(含软链位置的真实目标)—— 计划器渲染进 profile 的同一份;
    * 本运行尚未计划时由同一个位置清单按主进程环境现算(server.ts 的 currentConfigFenceRoots);非 darwin 为空。每次判定都调一次。
-   * 与其中某个根是同一对象或在其内的候选不合格(原因 protected-config);包含它们的照常(末尾的拒写块盖过 X1)。
+   * 与其中某个根是同一对象或在其内的候选不合格(原因 protected-config);包含它们的照常(末尾的拒写块盖过新增项目范围)。
    */
   configFenceRoots: () => readonly string[]
   /**

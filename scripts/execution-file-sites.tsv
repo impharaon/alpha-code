@@ -1,0 +1,155 @@
+# ADR-051 engine direct filesystem inventory.
+# file<TAB>API<TAB>normalized first argument<TAB>owner<TAB>reason
+# engine-fixed: fixed runtime-owned location; execution-host: worker dispatch; metadata: no file-content I/O.
+packages/core/src/artifact.ts	mkdir	parent	engine-fixed	出货配置以 features.artifacts=false 禁用；根由 Global.data 持有，不向模型发布工具
+packages/core/src/artifact.ts	mkdir	path.dirname(dest)	engine-fixed	出货配置以 features.artifacts=false 禁用；根由 Global.data 持有，不向模型发布工具
+packages/core/src/artifact.ts	mkdir	staging	engine-fixed	出货配置以 features.artifacts=false 禁用；根由 Global.data 持有，不向模型发布工具
+packages/core/src/artifact.ts	readFile	full	engine-fixed	出货配置以 features.artifacts=false 禁用；根由 Global.data 持有，不向模型发布工具
+packages/core/src/artifact.ts	readFile	target	engine-fixed	出货配置以 features.artifacts=false 禁用；根由 Global.data 持有，不向模型发布工具
+packages/core/src/artifact.ts	readdir	current	engine-fixed	出货配置以 features.artifacts=false 禁用；根由 Global.data 持有，不向模型发布工具
+packages/core/src/artifact.ts	rename	backup	engine-fixed	出货配置以 features.artifacts=false 禁用；根由 Global.data 持有，不向模型发布工具
+packages/core/src/artifact.ts	rename	baseDir	engine-fixed	出货配置以 features.artifacts=false 禁用；根由 Global.data 持有，不向模型发布工具
+packages/core/src/artifact.ts	rename	staging	engine-fixed	出货配置以 features.artifacts=false 禁用；根由 Global.data 持有，不向模型发布工具
+packages/core/src/artifact.ts	rm	backup	engine-fixed	出货配置以 features.artifacts=false 禁用；根由 Global.data 持有，不向模型发布工具
+packages/core/src/artifact.ts	rm	itemDir(id)	engine-fixed	出货配置以 features.artifacts=false 禁用；根由 Global.data 持有，不向模型发布工具
+packages/core/src/artifact.ts	rm	staging	engine-fixed	出货配置以 features.artifacts=false 禁用；根由 Global.data 持有，不向模型发布工具
+packages/core/src/artifact.ts	stat	baseDir	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/artifact.ts	stat	target	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/artifact.ts	writeFile	dest	engine-fixed	出货配置以 features.artifacts=false 禁用；根由 Global.data 持有，不向模型发布工具
+packages/core/src/config/codepuppy-project-gate.ts	realpathSync	target	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/database/database.ts	chmod	file	engine-fixed	main 启动文档确定的会话数据库及权限位；不消费模型文件路径
+packages/core/src/database/database.ts	chmod	filename	engine-fixed	main 启动文档确定的会话数据库及权限位；不消费模型文件路径
+packages/core/src/database/database.ts	closeSync	openSync(filename, "a", 0o600)	engine-fixed	main 启动文档确定的会话数据库及权限位；不消费模型文件路径
+packages/core/src/database/database.ts	existsSync	filename	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/database/database.ts	openSync	filename	engine-fixed	main 启动文档确定的会话数据库及权限位；不消费模型文件路径
+packages/core/src/database/migration/20260805200742_import_legacy_credentials.ts	readFile	filepath	engine-fixed	已应用迁移的旧 auth.json 位置；main foreignOpenCodeCredentialSources 在 fork 前拒绝，不修改迁移
+packages/core/src/database/v1-migration.bun.ts	existsSync	sourcePath	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/environment/local.ts	lstat	value	execution-host	原 FilesImpl：受围栏调用只在文件工作进程运行；有效无沙盒调用在引擎运行
+packages/core/src/environment/local.ts	mkdir	path.dirname(value)	execution-host	原 FilesImpl：受围栏调用只在文件工作进程运行；有效无沙盒调用在引擎运行
+packages/core/src/environment/local.ts	mkdir	value	execution-host	原 FilesImpl：受围栏调用只在文件工作进程运行；有效无沙盒调用在引擎运行
+packages/core/src/environment/local.ts	open	value	execution-host	原 FilesImpl：受围栏调用只在文件工作进程运行；有效无沙盒调用在引擎运行
+packages/core/src/environment/local.ts	readFile	value	execution-host	原 FilesImpl：受围栏调用只在文件工作进程运行；有效无沙盒调用在引擎运行
+packages/core/src/environment/local.ts	readdir	value	execution-host	原 FilesImpl：受围栏调用只在文件工作进程运行；有效无沙盒调用在引擎运行
+packages/core/src/environment/local.ts	rename	from	execution-host	原 FilesImpl：受围栏调用只在文件工作进程运行；有效无沙盒调用在引擎运行
+packages/core/src/environment/local.ts	rm	value	execution-host	原 FilesImpl：受围栏调用只在文件工作进程运行；有效无沙盒调用在引擎运行
+packages/core/src/environment/local.ts	stat	value	execution-host	原 FilesImpl：受围栏调用只在文件工作进程运行；有效无沙盒调用在引擎运行
+packages/core/src/environment/local.ts	writeFile	value	execution-host	原 FilesImpl：受围栏调用只在文件工作进程运行；有效无沙盒调用在引擎运行
+packages/core/src/filesystem/watcher.ts	watch	directory	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/persistent-pty/binary.bun.ts	Bun.file	input.path	engine-fixed	已授权 PTY 可执行程序的缓存／SHA256 验证；Node 出货构建使用 binary.node.ts
+packages/core/src/persistent-pty/binary.bun.ts	chmod	directory	engine-fixed	已授权 PTY 可执行程序的缓存／SHA256 验证；Node 出货构建使用 binary.node.ts
+packages/core/src/persistent-pty/binary.bun.ts	chmod	file	engine-fixed	已授权 PTY 可执行程序的缓存／SHA256 验证；Node 出货构建使用 binary.node.ts
+packages/core/src/persistent-pty/binary.bun.ts	chmod	temporary	engine-fixed	已授权 PTY 可执行程序的缓存／SHA256 验证；Node 出货构建使用 binary.node.ts
+packages/core/src/persistent-pty/binary.bun.ts	lstat	directory	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/persistent-pty/binary.bun.ts	lstat	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/persistent-pty/binary.bun.ts	mkdir	directory	engine-fixed	已授权 PTY 可执行程序的缓存／SHA256 验证；Node 出货构建使用 binary.node.ts
+packages/core/src/persistent-pty/binary.bun.ts	open	temporary	engine-fixed	已授权 PTY 可执行程序的缓存／SHA256 验证；Node 出货构建使用 binary.node.ts
+packages/core/src/persistent-pty/binary.bun.ts	readFile	file	engine-fixed	已授权 PTY 可执行程序的缓存／SHA256 验证；Node 出货构建使用 binary.node.ts
+packages/core/src/persistent-pty/binary.bun.ts	rename	temporary	engine-fixed	已授权 PTY 可执行程序的缓存／SHA256 验证；Node 出货构建使用 binary.node.ts
+packages/core/src/persistent-pty/binary.bun.ts	rm	temporary	engine-fixed	已授权 PTY 可执行程序的缓存／SHA256 验证；Node 出货构建使用 binary.node.ts
+packages/core/src/persistent-pty/daemon.ts	mkdir	target	engine-fixed	PTY 守护进程专属 service.json 与锁目录，不返回文件内容给模型
+packages/core/src/persistent-pty/daemon.ts	readFile	path.join(directory, "service.json")	engine-fixed	PTY 守护进程专属 service.json 与锁目录，不返回文件内容给模型
+packages/core/src/persistent-pty/daemon.ts	rename	path.join(directory, "service.json")	engine-fixed	PTY 守护进程专属 service.json 与锁目录，不返回文件内容给模型
+packages/core/src/persistent-pty/daemon.ts	rename	path.join(directory, "service.lock")	engine-fixed	PTY 守护进程专属 service.json 与锁目录，不返回文件内容给模型
+packages/core/src/persistent-pty/index.ts	stat	cwd	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/plugin.ts	readFile	fileURLToPath(gui.file)	engine-fixed	已授权插件的 GUI 程序入口；执行宿主代码的已披露边界（设计 F9）
+packages/core/src/plugin/module.ts	readFile	gui	engine-fixed	已授权插件程序加载、GUI 内容哈希；属于 F9 宿主代码加载边界
+packages/core/src/plugin/module.ts	stat	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/plugin/module.ts	stat	operation.target	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/plugin/vcs/git.ts	lstat	path.join(ctx.worktree, file)	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/plugin/vcs/git.ts	readdir	ctx.directory	engine-fixed	Location 绑定的仓库元数据；临时 Git index/list 由随机 nonce 在系统临时目录持有
+packages/core/src/plugin/vcs/git.ts	rm	file	engine-fixed	Location 绑定的仓库元数据；临时 Git index/list 由随机 nonce 在系统临时目录持有
+packages/core/src/plugin/vcs/git.ts	writeFile	`${base}.list`	engine-fixed	Location 绑定的仓库元数据；临时 Git index/list 由随机 nonce 在系统临时目录持有
+packages/core/src/shell/parse.ts	readFileSync	"/etc/passwd"	engine-fixed	固定系统 /etc/passwd，用于 shell 账户解析
+packages/core/src/shell/parse.ts	statSync	candidate	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/shell/select.ts	readFile	"/etc/shells"	engine-fixed	固定系统 /etc/shells，用于 shell 选择
+packages/core/src/shell/select.ts	statSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/util/git-executable.ts	existsSync	link	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/util/git-executable.ts	realpathSync	link	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/util/which.ts	existsSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/core/src/util/which.ts	lstatSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/codepuppy-tools.ts	existsSync	join(root, "codepuppy.jsonc")	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/codepuppy-tools.ts	mkdirSync	root	engine-fixed	projectDirectoryIdentity 绑定的 .codepuppy/codepuppy.jsonc 配置；参数不提供文件路径
+packages/ext/src/codepuppy-tools.ts	readFileSync	join(root, "codepuppy.jsonc")	engine-fixed	projectDirectoryIdentity 绑定的 .codepuppy/codepuppy.jsonc 配置；参数不提供文件路径
+packages/ext/src/codepuppy-tools.ts	renameSync	join(root, "codepuppy.jsonc.tmp")	engine-fixed	projectDirectoryIdentity 绑定的 .codepuppy/codepuppy.jsonc 配置；参数不提供文件路径
+packages/ext/src/codepuppy-tools.ts	writeFileSync	join(root, "codepuppy.jsonc.tmp")	engine-fixed	projectDirectoryIdentity 绑定的 .codepuppy/codepuppy.jsonc 配置；参数不提供文件路径
+packages/ext/src/document-render.ts	mkdir	job	engine-fixed	文档宿主绑定的 jobRoot/render.json；原文输入已走 readExecutionFile
+packages/ext/src/document-render.ts	realpath	calculated.path	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/document-render.ts	realpath	environment.workRoot	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/document-render.ts	realpath	job	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/document-render.ts	realpath	source.file.abs	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/document-render.ts	realpath	value.path	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/document-render.ts	realpath	work	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/document-render.ts	writeFile	join(job, "render.json")	engine-fixed	文档宿主绑定的 jobRoot/render.json；原文输入已走 readExecutionFile
+packages/ext/src/document-runtime-verify.ts	realpath	path	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/document-runtime-verify.ts	realpath	root	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/execution.ts	readFile	path	execution-host	readExecutionFile 优先宿主 files；直接 readFile 仅用于未发布宿主的 CLI／非 macOS
+packages/ext/src/external-directory-rule.ts	realpathSync	dir	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/gen-skill-paths.ts	readFileSync	join(codepuppyRoot, "skills-enabled.json")	engine-fixed	main 管理并由 CF 保护的 skills-enabled.json 与安装目录
+packages/ext/src/gen-skill-paths.ts	readdirSync	storeRoot	engine-fixed	main 管理并由 CF 保护的 skills-enabled.json 与安装目录
+packages/ext/src/plugin-package-hooks.ts	chmodSync	transcript	engine-fixed	插件调用自有随机 transcript／CLAUDE_ENV_FILE／membership 目录；transcript 从会话历史生成
+packages/ext/src/plugin-package-hooks.ts	mkdtempSync	join(tmpdir(), "codepuppy-plugin-session-")	engine-fixed	插件调用自有随机 transcript／CLAUDE_ENV_FILE／membership 目录；transcript 从会话历史生成
+packages/ext/src/plugin-package-hooks.ts	rmSync	directory	engine-fixed	插件调用自有随机 transcript／CLAUDE_ENV_FILE／membership 目录；transcript 从会话历史生成
+packages/ext/src/plugin-package-hooks.ts	rmSync	environment.file	engine-fixed	插件调用自有随机 transcript／CLAUDE_ENV_FILE／membership 目录；transcript 从会话历史生成
+packages/ext/src/plugin-package-hooks.ts	unwatchFile	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-hooks.ts	unwatchFile	membership	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-hooks.ts	unwatchFile	pointer	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-hooks.ts	watchFile	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-hooks.ts	watchFile	membership	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-hooks.ts	watchFile	pointer	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-hooks.ts	writeFileSync	file	engine-fixed	插件调用自有随机 transcript／CLAUDE_ENV_FILE／membership 目录；transcript 从会话历史生成
+packages/ext/src/plugin-package-hooks.ts	writeFileSync	transcript	engine-fixed	插件调用自有随机 transcript／CLAUDE_ENV_FILE／membership 目录；transcript 从会话历史生成
+packages/ext/src/plugin-package-invocation.ts	existsSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-invocation.ts	mkdirSync	root	engine-fixed	main 管理的插件 membership 与会话资源目录；程序化调用状态
+packages/ext/src/plugin-package-invocation.ts	realpathSync	input.projectRoot() ?? context.location.directory	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-invocation.ts	unwatchFile	membershipFile	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-invocation.ts	watchFile	membershipFile	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-language.server.ts	appendFileSync	recordFile	engine-fixed	仅测试使用的协议记录器，不是生产引擎装载模块
+packages/ext/src/plugin-package-language.ts	realpathSync	dirname(file)	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-language.ts	realpathSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-language.ts	unwatchFile	membership	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-language.ts	unwatchFile	pointer	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-language.ts	watchFile	membership	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-language.ts	watchFile	pointer	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-process.ts	statSync	environmentFile	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-skills.ts	readFileSync	join(live, INSTALLED_PLUGIN_PACKAGE_FILE)	engine-fixed	main 管理并由 CF 保护的安装 current.json／包描述；不读模型路径
+packages/ext/src/plugin-package-skills.ts	readFileSync	join(root, "ext-store", key, "current.json")	engine-fixed	main 管理并由 CF 保护的安装 current.json／包描述；不读模型路径
+packages/ext/src/plugin-package-skills.ts	readdirSync	join(root, "ext-store")	engine-fixed	main 管理并由 CF 保护的安装 current.json／包描述；不读模型路径
+packages/ext/src/plugin-package-skills.ts	statSync	dir	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-styles.ts	unwatchFile	membership	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-styles.ts	watchFile	membership	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin.ts	existsSync	join(root, "codepuppy.jsonc")	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin.ts	readFileSync	join(root, "codepuppy.jsonc")	engine-fixed	projectDirectoryIdentity 校验的项目配置固定路径；信任闸之后合成配置
+packages/ext/src/plugin.ts	statSync	path	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/policy/managed.ts	existsSync	source	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/policy/managed.ts	existsSync	systemDir	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/policy/managed.ts	readFileSync	source	engine-fixed	固定的系统托管策略与 CF 保护的全局策略文件
+packages/ext/src/policy/store.ts	existsSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/policy/store.ts	mkdirSync	path.dirname(file)	engine-fixed	固定 CF 策略文件；应用中的写入仅由 main receiveToolPolicyWrite 调用
+packages/ext/src/policy/store.ts	readFileSync	file	engine-fixed	固定 CF 策略文件；应用中的写入仅由 main receiveToolPolicyWrite 调用
+packages/ext/src/policy/store.ts	renameSync	file	engine-fixed	固定 CF 策略文件；应用中的写入仅由 main receiveToolPolicyWrite 调用
+packages/ext/src/policy/store.ts	renameSync	tmp	engine-fixed	固定 CF 策略文件；应用中的写入仅由 main receiveToolPolicyWrite 调用
+packages/ext/src/policy/store.ts	writeFileSync	tmp	engine-fixed	固定 CF 策略文件；应用中的写入仅由 main receiveToolPolicyWrite 调用
+packages/ext/src/project-config.ts	lstatSync	candidate	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/project-config.ts	realpathSync	candidate	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/project-config.ts	realpathSync	homeDir	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/project-config.ts	realpathSync	retired	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/secret-files.ts	readdir	directory	metadata	凭据来源的目录枚举；内容经 readExecutionFile，不直接读文件字节
+packages/ext/src/secret-files.ts	readlink	current	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/secret-files.ts	realpath	absolute	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/secret-files.ts	realpath	candidate	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/secret-files.ts	realpath	source.root	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/secret-files.ts	stat	candidate	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/secret-files.ts	stat	directory	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/secret-files.ts	stat	file.path	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/secret-files.ts	stat	file.path.replace(/-(?:wal|shm)$/, "") + suffix	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/secret-files.ts	stat	parent	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/secret-mask.ts	access	target	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/secret-mask.ts	open	staging	engine-fixed	遮盖捕获器自有随机 staging 文件；路径只用于发布已遮盖内容
+packages/ext/src/secret-mask.ts	stat	target	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/secret-mask.ts	unlink	staging	engine-fixed	遮盖捕获器自有随机 staging 文件；路径只用于发布已遮盖内容
+packages/ext/src/secret-spool.ts	open	file	engine-fixed	遮盖捕获器自有随机暂存文件，字节只在捕获器中使用
+packages/ext/src/secret-spool.ts	unlink	file	engine-fixed	遮盖捕获器自有随机暂存文件，字节只在捕获器中使用
+packages/core/src/mcp/index.ts	readFileSync:callback	name	engine-fixed	第一方连接器的声明清单读取回调；路径来自 main 启动文档，不消费模型路径
+packages/ext/src/plugin.ts	readFileSync:callback	name	engine-fixed	第一方连接器的声明清单读取回调；路径来自 main 启动文档，不消费模型路径
+packages/ext/src/policy/identity.ts	readFileSync:callback	name	engine-fixed	第一方连接器的声明清单读取回调；路径来自 main 启动文档，不消费模型路径
+packages/ext/src/policy/identity.ts	readFileSync:callback	{ source: "file", entry: moduleUrl }	engine-fixed	第一方连接器的声明清单读取回调；路径来自 main 启动文档，不消费模型路径

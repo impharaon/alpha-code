@@ -16,7 +16,7 @@ import { codepuppyVideoDefinition } from "./codepuppy-video"
 import { VIDEO_MCP_NAME } from "../shared/media-attachment"
 import { pluginPackageStoreKey } from "./ext-package-ledger-v3"
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
-import { ASK_AGENT, READONLY_AGENT } from "../shared/permission-tier"
+import { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT } from "../shared/permission-tier"
 import { AUTOMATION_DEFAULTS } from "../shared/automation-types"
 import * as fs from "node:fs"
 import * as path from "node:path"
@@ -455,6 +455,21 @@ export function injectCodePuppyConfig(
     //       常驻闸:packages/opencode/test/permission/codepuppy-composer-tiers.test.ts(真 Agent + 真 Permission.ask)。
     config.agents = {
       ...config.agents,
+      [UNSANDBOXED_AGENT]: {
+        description: CODEPUPPY_AGENT_TEXT[UNSANDBOXED_AGENT].description,
+        hidden: true,
+        mode: "primary",
+        permissions: rules([
+          ["tool-policy-default", { "*": "allow", ...Object.fromEntries(HUB_READ_ACTIONS.map((name) => [`plugin:*:${name}`, "allow" as const])) }],
+          ["external_directory", "allow"],
+          ["read", "allow"],
+          ["question", "allow"],
+          ["plan_enter", "allow"],
+          ["websearch", "allow"],
+          ["doom_loop", "ask"],
+          ...HUB_READ_ACTIONS.map((name): [string, "allow"] => [`plugin:*:${name}`, "allow"]),
+        ]),
+      },
       [ASK_AGENT]: {
         description: CODEPUPPY_AGENT_TEXT[ASK_AGENT].description,
         hidden: true,

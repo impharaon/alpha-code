@@ -1,3 +1,5 @@
+import { tempLocationLayer } from "./fixture/location"
+import { Location } from "@opencode/core/location"
 import { describe, expect } from "bun:test"
 import { ProtectedFiles } from "@opencode/schema/codepuppy-protected-files"
 import { Agent } from "@opencode/core/agent"
@@ -40,6 +42,7 @@ const imageStore = Layer.mock(Image.Service, {
   },
 })
 const registryLayer = AppNodeBuilder.build(LayerNode.group([Tool.node, PluginHooks.node]), [
+  Location.node.replace(tempLocationLayer),
   Image.node.replace(imageStore),
   Permission.node.replace(permissionLayer()),
 ])

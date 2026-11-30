@@ -7,8 +7,8 @@
 // - 纯函数(buildPromptRequest / routeSlash / filterAgents)与 signals 分离,前者可直接单测。
 
 import { createSignal } from "solid-js"
-import { ASK_AGENT, READONLY_AGENT, PERM_AGENT, tierAgent, type PermMode } from "../../shared/permission-tier"
-export { ASK_AGENT, READONLY_AGENT, PERM_AGENT, tierAgent, type PermMode } from "../../shared/permission-tier"
+import { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT, PERM_AGENT, tierAgent, type PermMode } from "../../shared/permission-tier"
+export { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT, PERM_AGENT, tierAgent, type PermMode } from "../../shared/permission-tier"
 import type { ModelRef } from "../../engine-adapter/contract/v1"
 
 /* ── 类型 ─────────────────────────────────────────────────────────────────── */
@@ -32,12 +32,12 @@ export function permLocksAgent(mode: PermMode): boolean {
  *  活稿 docs/design/current/composer/design.html §07 的默认选中项也是这一档。 */
 export const DEFAULT_PERM: PermMode = "allow"
 
-/** 菜单里的排列顺序(活稿 §07:最宽到最窄)。 */
-export const PERM_MODES: readonly PermMode[] = ["allow", "ask", "readonly"]
+/** 菜单里的排列顺序(批准稿:只读、请求审批、自动、无沙盒)。 */
+export const PERM_MODES: readonly PermMode[] = ["readonly", "ask", "allow", "unsandboxed"]
 
 /** alpha 内部 agent —— 永不出现在任何用户可见选择列表(用户报障 2026-07-07:「为什么会出现这个」)。
  *  它们仍可被程序化 prompt(调度器/只读档/请求审批档),隐藏只影响列表。 */
-export const INTERNAL_AGENTS = new Set(["codepuppy-automation", "codepuppy-automation-standard", READONLY_AGENT, ASK_AGENT])
+export const INTERNAL_AGENTS = new Set(["codepuppy-automation", "codepuppy-automation-standard", READONLY_AGENT, ASK_AGENT, UNSANDBOXED_AGENT])
 
 /* #652:会话档位推送账本(recordPushedAgent / pushedAgentFor / DEFAULT_AGENT)随 v2 durable
  * 发送一起退役。它只为「v2 引擎无 per-prompt agent、档位是会话级属性」而存在:composer 发送前

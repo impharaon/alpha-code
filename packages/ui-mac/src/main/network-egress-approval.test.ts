@@ -3,13 +3,13 @@ import { createNetworkEgressActivity } from "./network-egress-activity"
 import { createNetworkEgressApproval } from "./network-egress-approval"
 import type { EgressApproval, EgressChange, NetworkActivity, NetworkOutbound, RememberedSite, SessionRef } from "../shared/network-egress-wire"
 
-test("通放只取非空完整的全 allow 快照，等待窗口恢复后无用户点击也能继续", async () => {
+test.each(["allow", "unsandboxed"] as const)("%s 通放只取非空完整的全自动快照，等待窗口恢复后无用户点击也能继续", async (automatic) => {
   const f = await approvalFixture()
   try {
     expect(await f.service.pass()).toBeUndefined()
     await f.setActivities([])
     const waiting = f.service.request("recover.example.com", 443)
-    await f.service.api.setTier({ session: f.session(), tier: "allow" })
+    await f.service.api.setTier({ session: f.session(), tier: automatic })
     expect(await f.service.pass()).toBeUndefined()
     await f.setActivities(["ses_a"])
     expect(await waiting).toBe("granted")
@@ -21,7 +21,7 @@ test("通放只取非空完整的全 allow 快照，等待窗口恢复后无用�
       await f.service.api.setTier({ session: f.session("ses_b"), tier })
       expect(await f.service.pass()).toBeUndefined()
     }
-    await f.service.api.setTier({ session: f.session("ses_b"), tier: "allow" })
+    await f.service.api.setTier({ session: f.session("ses_b"), tier: automatic })
     expect((await f.service.pass())?.sessions).toHaveLength(2)
     f.activity.attach(2, () => {}, { session: async () => ({}), shell: async () => true })
     expect(await f.service.pass()).toBeUndefined()

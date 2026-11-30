@@ -54,7 +54,7 @@ export type LedgerRow = { file: string; api: string; firstArg: string; root: str
 const normalize = (text: string) => text.replace(/\s+/g, " ").trim()
 
 /** 扫描一份源码,返回全部经 fs 绑定发出的写盘调用。 */
-export function scanWriteSites(file: string, source: string): WriteSite[] {
+export function scanFileSites(file: string, source: string): WriteSite[] {
   const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
   // 绑定名 → { kind: "named", api } | { kind: "namespace" }
   const bindings = new Map<string, { kind: "named"; api: string } | { kind: "namespace" }>()
@@ -75,11 +75,10 @@ export function scanWriteSites(file: string, source: string): WriteSite[] {
         else bindings.set(el.name.text, { kind: "named", api })
       }
   }
-  if (bindings.size === 0) return []
+  if (bindings.size === 0 && !source.includes("Bun.file")) return []
 
   const sites: WriteSite[] = []
   const record = (api: string, call: ts.CallExpression) => {
-    if (!FS_WRITE_APIS.has(api)) return
     const first = call.arguments[0]
     sites.push({
       file,
@@ -90,6 +89,11 @@ export function scanWriteSites(file: string, source: string): WriteSite[] {
   }
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node)) {
+      for (const arg of node.arguments) {
+        if (!ts.isIdentifier(arg)) continue
+        const binding = bindings.get(arg.text)
+        if (binding?.kind === "named") record(`${binding.api}:callback`, node)
+      }
       const callee = node.expression
       if (ts.isIdentifier(callee)) {
         const b = bindings.get(callee.text)
@@ -99,12 +103,18 @@ export function scanWriteSites(file: string, source: string): WriteSite[] {
         let root: ts.Expression = callee.expression
         if (ts.isPropertyAccessExpression(root) && root.name.text === "promises") root = root.expression
         if (ts.isIdentifier(root) && bindings.get(root.text)?.kind === "namespace") record(callee.name.text, node)
+        if (ts.isIdentifier(root) && root.text === "Bun" && callee.name.text === "file") record("Bun.file", node)
       }
     }
     ts.forEachChild(node, visit)
   }
   visit(sf)
   return sites
+}
+
+/** The existing write ledger and the engine's all-I/O ledger share binding and call-site discovery. */
+export function scanWriteSites(file: string, source: string): WriteSite[] {
+  return scanFileSites(file, source).filter((site) => FS_WRITE_APIS.has(site.api))
 }
 
 const isProductionSource = (p: string) => p.endsWith(".ts") && !p.endsWith(".test.ts") && !p.endsWith(".cases.ts") && !p.endsWith(".d.ts")

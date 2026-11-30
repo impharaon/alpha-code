@@ -8,7 +8,8 @@
     "registryChannel": "dev",
     "fence": {
       "profile": "(version 1)\n(allow default)\n(deny file-write*)\n",
-      "addonPath": "/nonexistent/codepuppy_fence.node"
+      "addonPath": "/nonexistent/codepuppy_fence.node",
+      "originalProxyEnvironment": {}
     }
   },
   "start": {
@@ -569,6 +570,68 @@
               "action": "subagent",
               "resource": "*",
               "effect": "deny"
+            }
+          ]
+        },
+        "codepuppy-unsandboxed": {
+          "description": "全部批准（无沙盒）：本次会话的交互式命令和文件操作直接执行，保留失控循环保护与密钥输出遮盖。",
+          "hidden": true,
+          "mode": "primary",
+          "permissions": [
+            {
+              "action": "tool-policy-default",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_hub_search",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_hub_status",
+              "effect": "allow"
+            },
+            {
+              "action": "external_directory",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "read",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "question",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "plan_enter",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "websearch",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "doom_loop",
+              "resource": "*",
+              "effect": "ask"
+            },
+            {
+              "action": "plugin:*:codepuppy_hub_search",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "plugin:*:codepuppy_hub_status",
+              "resource": "*",
+              "effect": "allow"
             }
           ]
         }

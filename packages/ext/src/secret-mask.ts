@@ -1,8 +1,9 @@
+import { readExecutionFile } from "./execution"
 import { restoreEnvMutation, type EnvMutation, type EnvSnapshot } from "./secret-mutations"
 import { ShellResult } from "../../core/src/shell/result"
 import { projectEnvDiff } from "./secret-diff"
 import { constants } from "node:fs"
-import { access, open, readFile, stat, unlink } from "node:fs/promises"
+import { access, open, stat, unlink } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
 import type { ShellCapture } from "@opencode/plugin/promise/shell"
 import { createSecretSpool, type SecretSpool } from "./secret-spool"
@@ -170,7 +171,7 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
   }
   const mutationProjection = async (value: unknown, state?: CallState): Promise<unknown> => {
     if (!state?.mutations?.length) return value
-    const sources = new Map(await Promise.all(state.mutations.map(async (snapshot) => [snapshot.path, [snapshot.before, snapshot.after, await readFile(snapshot.path).then((bytes) => new TextDecoder("utf-8", { fatal: true }).decode(bytes)).catch(() => undefined)].filter((source): source is string => source !== undefined)] as const)))
+    const sources = new Map(await Promise.all(state.mutations.map(async (snapshot) => [snapshot.path, [snapshot.before, snapshot.after, await readExecutionFile(snapshot.path).then((bytes) => new TextDecoder("utf-8", { fatal: true }).decode(bytes)).catch(() => undefined)].filter((source): source is string => source !== undefined)] as const)))
     const visit = (item: unknown): unknown => {
       if (Array.isArray(item)) return item.map(visit)
       if (typeof item !== "object" || item === null) return item
@@ -273,7 +274,7 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
       if (running) files.track(input.file)
       try {
         if (!running) throw new Error("Location released")
-        const after = input.file.view === "variables" ? new TextDecoder("utf-8", { fatal: true }).decode(await readFile(state?.read?.target ?? input.file.path)) : undefined
+        const after = input.file.view === "variables" ? new TextDecoder("utf-8", { fatal: true }).decode(await readExecutionFile(state?.read?.target ?? input.file.path)) : undefined
         if (after !== undefined) files.remember(credentialValues(input.file, Buffer.from(after)))
         const render = () => projectSecretRead({ file: input.file, result: input.result, sources: [state?.read?.before, after].filter((source): source is string => source !== undefined), requested: state?.read?.requested ?? input.file.path, target: state?.read?.target ?? input.file.path, mask: text })
         const safe = render()
@@ -421,7 +422,7 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
                   // The schema's own `make` runs the engine's Effect; this bundle's Effect cannot decode an engine schema.
                   return { output: draft.output.make({ type: "text-page", content: ProtectedFiles.PROTECTED_FILE_TEXT, mime: "text/plain", offset: 1, truncated: false }), content: [{ type: "text", text: ProtectedFiles.PROTECTED_FILE_TEXT }], metadata: { truncated: false } }
                 }
-                const before = await readFile(file.path).then((bytes) => new TextDecoder("utf-8", { fatal: true }).decode(bytes)).catch(() => undefined)
+                const before = await readExecutionFile(file.path).then((bytes) => new TextDecoder("utf-8", { fatal: true }).decode(bytes)).catch(() => undefined)
                 if (state) state.read = { before, requested: request.path, target: file.path }
                 return inner({ ...request, path: file.path }, context)
               }

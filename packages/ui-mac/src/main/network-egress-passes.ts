@@ -13,7 +13,7 @@ function parsePass(value: unknown): EgressPass | undefined {
   if (typeof value.id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[1-9][0-9]*$/.test(value.id) || !isEgressTimestamp(value.at) || !isEgressSequence(value.tierRevision)) return
   if (!hasEgressKeys(value.destination, ["host", "port"]) || !admitUserEgressGrant(value.destination.host, value.destination.port)) return
   if (!hasEgressKeys(value.attribution, ["kind"]) || value.attribution.kind !== "unknown" || !Array.isArray(value.sessions) || !value.sessions.length) return
-  if (value.sessions.some((entry) => !hasEgressKeys(entry, ["session", "tier"]) || entry.tier !== "allow" || !parseSessionRef(entry.session))) return
+  if (value.sessions.some((entry) => !hasEgressKeys(entry, ["session", "tier"]) || (entry.tier !== "allow" && entry.tier !== "unsandboxed") || !parseSessionRef(entry.session))) return
   return value as EgressPass
 }
 

@@ -3,8 +3,9 @@
 // 代理变量 + `http.setGlobalProxyFromEnv()`(必须在 import 引擎之前,sidecar.ts useEnvProxy)→ import 引擎(测试给的是生产 main 构建打出的
 // engine chunk,`#1662`)→ 引擎关口(assertEngineReadsBootstrap)→ `startEngine(buildEngineServerOptions(…))`
 // → 生产 `assertExtPluginActive`(ext 没装上 sidecar 不报 ready,这里同样不报 LISTENING)。
-// 不同于 sidecar 的只有:不装进程围栏(另有 process-fence-* 判据)、引擎经监听端口而不是 parentPort 对外。
+// 与 sidecar 一样先安装 Scheme B 执行宿主和文件 worker；引擎经监听端口而不是 parentPort 对外。
 // 由测试用 Bun.build 打成 node 脚本再交给 Electron 跑;argv[2] 是一个 JSON(见 DriverInput)。
+import { installExecutionHost } from "../../src/main/execution-host"
 import http from "node:http"
 import { pathToFileURL } from "node:url"
 import { injectCodePuppyConfig } from "../../src/main/codepuppy-config-injection"
@@ -19,6 +20,7 @@ import { parseCodePuppyCredentials, publishCodePuppyCredentials } from "@opencod
 export type DriverInput = {
   engine: string
   password: string
+  fence: { profile: string; workerFile: string }
   /** start 消息里的启动文档(测试用 main 的生产构建器构建)。 */
   bootstrap: unknown
   /** start 消息里的凭据整表(SPEC-stored-credentials-fence T1;测试用 main 的生产读法建)。本驱动不接主进程,没有装载前拉取。 */
@@ -28,6 +30,8 @@ export type DriverInput = {
 const input = JSON.parse(process.argv[2]!) as DriverInput
 const bootstrap = acceptCodePuppyBootstrap(input.bootstrap)
 publishCodePuppyCredentials(parseCodePuppyCredentials(input.credentials ?? {}))
+// The L1 FSUtil replacement requires the same host that production sidecar installs before engine import.
+await installExecutionHost({ ...input.fence, originalProxyEnvironment: {}, post: () => {} })
 const injection = injectCodePuppyConfig(bootstrap.paths.userData, bootstrap.paths.extPlugin, bootstrap.registryChannel, bootstrap.paths.userConfig ?? null)
 const content = JSON.parse(injection.config.content) as { providers: Record<string, { models?: Record<string, unknown> }> }
 // 沙箱里没有已应用的平台目录,平台节点的模型表是空的(`#1556`);补一个模型只为能发出请求(同 test-component/codepuppy-engine.ts)

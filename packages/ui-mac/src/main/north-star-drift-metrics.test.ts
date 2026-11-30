@@ -170,7 +170,7 @@ const AGE = /③ merge-base 年龄:(\d+) 天/
 function whitelistEntriesFromGuardSource(source: string): number {
   const block = /^UPSTREAM_EXCLUDES=\(\n([\s\S]*?)^\)$/m.exec(source)
   if (!block) throw new Error("守卫脚本里找不到 UPSTREAM_EXCLUDES=( … ) —— 本次测量作废")
-  return [...block[1].matchAll(/'([^']+)'/g)].length
+  return [...block[1].replace(/^\s*#.*$/gm, "").matchAll(/'([^']+)'/g)].length
 }
 
 describe("#1288 north-star 漂移度量:① 收编面", () => {

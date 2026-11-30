@@ -22,7 +22,7 @@ import { CodePuppySettings } from "../codepuppy-ui/settings"
 import { CodePuppySessionSearch } from "../codepuppy-ui/codepuppy-session-search"
 import { setSettingsOpen, settingsOpen } from "../codepuppy-ui/settings-state"
 import { PermChip } from "../codepuppy-ui/codepuppy-composer"
-import { ASK_AGENT, DEFAULT_PERM, READONLY_AGENT, buildPromptRequest, composerPerm, setComposerPerm } from "../codepuppy-ui/composer-state"
+import { ASK_AGENT, DEFAULT_PERM, READONLY_AGENT, UNSANDBOXED_AGENT, buildPromptRequest, composerPerm, setComposerPerm } from "../codepuppy-ui/composer-state"
 import { setSidebarCollapsed, setProjectExpanded, markSessionViewed } from "./sidebar-state"
 import { AutomationPanel } from "../automations/automation-panel"
 import { setAutomationOpen } from "../automations/automation-state"
@@ -634,11 +634,11 @@ export function ShellWithLegacySettingsEntryOnly() {
 }
 
 /** 权限档位 chip 的最小宿主(生产组件,零替身 —— 它已经不再依赖命令总线)。 */
-export function PermChipHost() {
-  return <PermChip />
+export function PermChipHost(props: Parameters<typeof PermChip>[0] = {}) {
+  return <PermChip {...props} />
 }
 
-export { ASK_AGENT, READONLY_AGENT }
+export { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT }
 
 /**
  * 当前档位下**提交层真正会发出的** agent 参数(undefined = 不带)。权限档位的判据必须落在这里:
@@ -648,3 +648,5 @@ export { ASK_AGENT, READONLY_AGENT }
 export function submittedAgent(): string | undefined {
   return buildPromptRequest({ text: "hi", model: null, effort: null, perm: composerPerm(), agent: null }).agent
 }
+
+export { setLocale } from "../i18n"

@@ -2,7 +2,8 @@ import { Tool } from "@opencode/schema/tool"
 import type { Rpc } from "@opencode/schema/rpc"
 import type { OpenCodeEvent } from "@opencode/client"
 import type { RpcCallOptions, RpcEventPayload, SelectedEvent, SubscribeOptions } from "@opencode/client/promise/api"
-import { Effect, Schema, SchemaAST, Stream } from "effect"
+import { Context, Effect, Schema, SchemaAST, Stream } from "effect"
+import { EXECUTION_ORIGIN_KEY, ExecutionScope, isExecutionOrigin } from "@opencode/util/codepuppy-execution"
 import type { Scope } from "effect"
 import { HttpApiEndpoint, HttpApiSchema } from "effect/http-api"
 import { define } from "../effect/plugin.js"
@@ -254,14 +255,16 @@ export function fromPromise(plugin: Plugin) {
 
         const promiseExecutor =
           (execute: Tool.Info["execute"]): Info["execute"] =>
-          (input, context) =>
-            Effect.runPromiseWith(runtime)(
+          (input, context) => {
+            const handle = (context as typeof context & { [EXECUTION_ORIGIN_KEY]?: unknown })[EXECUTION_ORIGIN_KEY]
+            return Effect.runPromiseWith(Context.add(runtime, ExecutionScope, isExecutionOrigin(handle) ? handle : undefined))(
               execute(input, {
                 ...context,
                 progress: (update) => Effect.promise(() => context.progress(update)),
               }),
               { signal: context.signal },
             )
+          }
 
         const adaptApiMethod = <PromiseMethod>(
           endpoint: HttpApiEndpoint.Top,
@@ -706,12 +709,15 @@ const toolHook: {
 }
 
 const executePromiseTool = (tool: Info, input: any, context: Tool.Context) =>
-  Effect.tryPromise({
-    try: (signal) =>
-      tool.execute(input, {
+  Effect.gen(function* () {
+    const handle = yield* ExecutionScope
+    return yield* Effect.tryPromise({
+      try: (signal) => tool.execute(input, {
         ...context,
+        ...(handle ? { [EXECUTION_ORIGIN_KEY]: handle } : {}),
         signal,
-        progress: (update) => Effect.runPromise(context.progress(update), { signal }),
+        progress: (update) => Effect.runPromise(context.progress(update).pipe(Effect.provideService(ExecutionScope, undefined)), { signal }),
       }),
-    catch: toolError,
+      catch: toolError,
+    })
   })

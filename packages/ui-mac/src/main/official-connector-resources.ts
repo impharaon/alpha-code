@@ -33,6 +33,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 
 import { environmentFromMutableRoot } from "./codepuppy-environment"
+import { credentialStoreWritten } from "./sidecar-credentials"
 import {
   DBHUB_READONLY_TOML,
   OFFICIAL_CONNECTOR_NAMES,
@@ -218,12 +219,13 @@ export function restoreOfficialConnector(
     if (state === "enabled") assertOfficialConnectorSecret(name, value)
     const next = officialConnectorConfig(root, name, version)
     managedDirectory(officialRuntimeRoot(root), dirname(next.file))
-    if (existsSync(next.file)) {
-      if (readProtected(next.file).toString() !== value) {
-        rmSync(next.file)
-        writeProtected(next.file, value)
-      }
-    } else writeProtected(next.file, value)
+    const written = !existsSync(next.file) || readProtected(next.file).toString() !== value
+    if (written) {
+      if (existsSync(next.file)) rmSync(next.file)
+      writeProtected(next.file, value)
+      // secrets 设计 v3.6 §4.3.2:写出的非空明文随整表推给当前这一代;停用的空串不推
+      if (value) credentialStoreWritten()
+    }
     // A disabled definition is never spawned; before its DSN is saved the template does not exist yet.
     // The engine still needs the complete leaf (an enabled-only leaf is dropped). Enabling re-checks it.
     if (name === "dbhub-readonly" && state === "enabled") {

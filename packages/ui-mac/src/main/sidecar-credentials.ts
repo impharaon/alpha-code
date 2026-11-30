@@ -1,9 +1,11 @@
 // DESIGN-stored-credentials-fence §4.2:主进程 ↔ sidecar 的凭据消息(既有窄通道)与两侧的小件。
 //   main → sidecar:`credentials`(无 id = 续期推送 T2;有 id = 回复拉取,带表或带错误)
 //   sidecar → main:`credentials.request`(拉取 P)、`credentials.unavailable`(这个 id 的拉取 10 秒没等到回复)
+//   secrets 设计 v3.6 §4.3.2 增补(T2a):main → sidecar 带 `revision` 的 `credentials`(写盘后有回执的整表推送),sidecar → main
+//   `credentials.published`(这张表已发布)。
 // sidecar.ts 顶层取 parentPort、测试 import 不了,所以合同与请求方、应答方住在这里;两侧与真引擎测试的「main」辅助方跑的是同一份代码。
 // 不碰文件系统、不带 electron;任何一行日志都不含值。
-import { parseCodePuppyCredentials, type CodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
+import { parseCodePuppyCredentials, publishCodePuppyCredentials, type CodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
 
 /** 拉取等待上限(设计 §4.1:代码常量,不是配置)。 */
 export const CREDENTIALS_PULL_TIMEOUT_MS = 10_000
@@ -12,7 +14,9 @@ export type CredentialsMessage =
   | { type: "credentials"; credentials: CodePuppyCredentials }
   | { type: "credentials"; id: number; credentials: CodePuppyCredentials }
   | { type: "credentials"; id: number; error: string }
+  | { type: "credentials"; revision: number; credentials: CodePuppyCredentials }
 export type CredentialsRequest = { type: "credentials.request"; id: number }
+export type CredentialsPublished = { type: "credentials.published"; revision: number }
 export type CredentialsUnavailable = { type: "credentials.unavailable"; id: number }
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
@@ -25,6 +29,7 @@ export function parseCredentialsMessage(value: unknown): CredentialsMessage | un
   try {
     if (keys === "credentials,type") return { type: "credentials", credentials: parseCodePuppyCredentials(value.credentials) }
     if (keys === "credentials,id,type" && validId(value.id)) return { type: "credentials", id: value.id, credentials: parseCodePuppyCredentials(value.credentials) }
+    if (keys === "credentials,revision,type" && validId(value.revision)) return { type: "credentials", revision: value.revision, credentials: parseCodePuppyCredentials(value.credentials) }
   } catch {
     return
   }
@@ -133,4 +138,67 @@ export function answerCredentialsMessage(
   }
   deps.post({ type: "credentials", id: parsed.id, credentials: table })
   return true
+}
+
+// ── 写盘后有回执的整表推送(secrets 设计 v3.6 §4.3.2,fence 设计 §4.2 同步记录 T2a)──────────────────────────────────
+
+/** sidecar 侧:发布整表,随即在同一处理函数里回执(中间没有 await;同插件 MCP 代理发布的先例)。 */
+export function publishAcknowledged(message: Extract<CredentialsMessage, { revision: number }>, post: (reply: CredentialsPublished) => void): void {
+  publishCodePuppyCredentials(message.credentials)
+  post({ type: "credentials.published", revision: message.revision })
+}
+
+type Publication = { table: () => CodePuppyCredentials; post: (message: CredentialsMessage) => void }
+let current: Publication | undefined
+let revisions = 0
+const inFlight = new Map<number, { generation: Publication; done: PromiseWithResolvers<void> }>()
+const settle = (generation: Publication, upTo = Number.POSITIVE_INFINITY) => {
+  for (const [revision, entry] of inFlight)
+    if (entry.generation === generation && revision <= upTo) {
+      inFlight.delete(revision)
+      entry.done.resolve()
+    }
+}
+
+/**
+ * main 侧,server.ts 每代 start 发出之后登记这一代的发送口(发送时现建整表);`receive` 接 `credentials.published`(别的消息 ⇒ false,交还接收链),
+ * 回执 r 结清这一代 r 及之前的推送(端口先进先出,r 的整表含之前写下的一切);子进程退出时 `detach`,在途的随之收尾。
+ */
+export function attachCredentialPublication(publication: Publication): { receive(message: unknown): boolean; detach(): void } {
+  const generation = { ...publication }
+  current = generation
+  const detach = () => {
+    if (current === generation) current = undefined
+    settle(generation)
+  }
+  return {
+    receive(message) {
+      if (!record(message) || message.type !== "credentials.published" || !validId(message.revision) || Object.keys(message).length !== 2) return false
+      settle(generation, message.revision)
+      return true
+    },
+    detach,
+  }
+}
+
+/**
+ * 表内存放点写入非空值之后同步调用:当前这一代在场 ⇒ 现建整表、带新 revision 发出并记入在途;不在场 ⇒ 不做事(下一代的 T1 含它);
+ * 发送抛 ⇒ 按该代已退出处理。从不抛,不让写入失败。
+ */
+export function credentialStoreWritten(): void {
+  const generation = current
+  if (!generation) return
+  const revision = ++revisions
+  inFlight.set(revision, { generation, done: Promise.withResolvers<void>() })
+  try {
+    generation.post({ type: "credentials", revision, credentials: generation.table() })
+  } catch {
+    if (current === generation) current = undefined
+    settle(generation)
+  }
+}
+
+/** 等此刻之前发起的每次推送都收到回执,或它那一代已退出。没有在途 ⇒ 立即 resolve。不读存放点,不加超时。 */
+export function credentialsPublished(): Promise<void> {
+  return Promise.all([...inFlight.values()].map((entry) => entry.done.promise)).then(() => undefined)
 }

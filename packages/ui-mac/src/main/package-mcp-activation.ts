@@ -38,6 +38,11 @@ export type ManagedMcpConvergenceDeps = {
   userDataPath(): string
   /** Names only, never values: credential references this path refused to read (design §5). */
   log?(line: string): void
+  /**
+   * secrets design v3.6 §4.3.2 (b): resolves once every table push started before the call was acknowledged by its generation
+   * (sidecar-credentials `credentialsPublished`). Awaited only on the enable path (R2 Minor).
+   */
+  credentialsPublished(): Promise<void>
 }
 
 /** MCP names of an installed package (by package ID) or of one standalone record (by record ID). */
@@ -89,6 +94,9 @@ async function converge(name: string, deps: ManagedMcpConvergenceDeps): Promise<
   // Official recipe: materialize before applying an enabled intent, and clear after disconnecting a disabled one.
   const materialized = official && record?.desiredState === "enabled" ? settleOfficialConnectorCredential(official, "enabled") : true
   if (official && record?.desiredState === "enabled") await officialAvailabilityPublished()
+  // secrets design v3.6 §4.3.2 (b): the engine gets an enabled definition's credentials only once the table holding them is
+  // registered; a disable or removal never waits (another name's acknowledgement must not delay a disconnect).
+  if (record?.desiredState === "enabled") await deps.credentialsPublished()
   const allowSet = readPackageAllowSet(deps.root())
   let results: PackageMcpActivationV1[]
   try {

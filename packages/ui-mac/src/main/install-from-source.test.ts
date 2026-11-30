@@ -22,6 +22,7 @@ import { makeRecoveryGate } from "./ext-recovery-gate"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { parse } from "jsonc-parser"
 import { resolveLiveGenerationDir } from "./ext-transaction"
+import { credentialsPublished } from "./sidecar-credentials"
 
 function persistedMcp(root: string, name: string) {
   return (parse(readFileSync(join(root, "codepuppy.jsonc"), "utf8")) as { mcp?: Record<string, unknown> }).mcp?.[name]
@@ -1011,7 +1012,7 @@ test("a nonlocal plain HTTP plugin connector fails by itself after the whole pac
     return new Response(null, { status: 500 })
   } })
   try {
-    const converge = createManagedMcpConvergence({ root: () => h.root, directory: () => h.temporary, userDataPath: () => h.temporary, awaitServer: async () => ({ url: engine.url.href, username: null, password: null }) })
+    const converge = createManagedMcpConvergence({ credentialsPublished, root: () => h.root, directory: () => h.temporary, userDataPath: () => h.temporary, awaitServer: async () => ({ url: engine.url.href, username: null, password: null }) })
     expect(await converge([name])).toMatchObject([{ name, status: "failed", detail: "only https:// server URLs are supported" }])
     expect(requests.some(request => request.startsWith("PUT "))).toBe(false)
     expect(readPackageLedgerStateV1(h.root)).toMatchObject({ ok: true, packageGraphs: [{ packageId: installed.packageId }] })

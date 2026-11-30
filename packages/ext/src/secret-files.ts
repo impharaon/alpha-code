@@ -31,7 +31,7 @@ export async function resolveProtectedFile(file: string, roots: ProtectedFiles.P
 
 type EntryPlan = { readonly candidate: string; readonly descend: boolean; readonly link: boolean; resolved?: readonly (ProtectedFiles.ProtectedFile | undefined)[] }
 
-/** The app's own credential stores, the list the fence plans into C1 (ui-mac codepuppy-secret-files.ts credentialStores()). */
+/** The app's own credential stores, the list the fence plans into C1 (ui-mac codepuppy-secret-files.ts credentialLayout().fence). */
 export type CredentialStorePaths = readonly { readonly path: string; readonly kind: "dir" | "file" }[]
 
 export function createSecretFiles(roots: ProtectedFiles.ProtectedRoots, credentialStores: CredentialStorePaths = []) {

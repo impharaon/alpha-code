@@ -164,7 +164,7 @@ describe("secretFileRef", () => {
 })
 
 // DESIGN-stored-credentials-fence §4.3:存放点清单与进程内凭据表(值都是一眼可辨的假值)。
-describe("credentialStores / readCredentialTable", () => {
+describe("credentialLayout / readCredentialTable", () => {
   test("fence and table sources stay separate", () => {
     const layout = credentialLayout({ userDataPath: "/u", officialRuntimeParent: "/runtime" })
     expect(layout.fence).toEqual([

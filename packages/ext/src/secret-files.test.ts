@@ -296,15 +296,16 @@ console.log(JSON.stringify({touched:audit.touched,chain:has('fixture-chain-token
   expect(result).toEqual({ touched: [`readlink ${path.join(locked, ".env")}`], chain: true, linked: false, registered: true, linkTarget: true, locked: false })
 })
 
-// Design §10 SPEC5-04 with the fence's own credential stores (credentialStores(), the list C1 is planned from): HOME is a
+// Design §10 SPEC5-04 with the fence's own credential stores (credentialLayout().fence, the list C1 is planned from): HOME is a
 // source root, and in production the stores live under it, so a link into a store must never count as inside a source.
 test("links into the app's credential stores under HOME are never followed", async () => {
   const { root, roots } = await setup()
-  const { credentialStores } = await import("../../ui-mac/src/main/codepuppy-secret-files")
+  const { credentialLayout } = await import("../../ui-mac/src/main/codepuppy-secret-files")
   const userData = path.join(roots.home, "Library", "Application Support", "Code Puppy")
-  const stores = credentialStores({ userDataPath: userData })
+  const stores = credentialLayout({ userDataPath: userData }).fence
   await mkdir(userData, { recursive: true })
-  const auth = path.join(userData, "codepuppy-auth.json")
+  const auth = path.join(userData, "credentials", "auth.json")
+  await mkdir(path.dirname(auth), { recursive: true })
   await writeFile(auth, "{}")
   await mkdir(path.join(roots.home, "links"))
   await symlink(auth, path.join(roots.project, "link-auth"))

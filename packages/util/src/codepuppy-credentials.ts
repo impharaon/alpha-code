@@ -1,7 +1,7 @@
 // north-star:codepuppy-owned — Code Puppy 自有文件,住在上游包目录里(ADR-043)。
 //
 // 进程内凭据表(DESIGN-stored-credentials-fence §4.1):Code Puppy 存在本机的凭据(存放点清单在 ui-mac
-// `codepuppy-secret-files.ts` 的 credentialStores)由主进程读成一张表,键是与 `{file:}` 引用同一写法的绝对路径,每项带「它的接收方由哪份记录
+// `codepuppy-secret-files.ts` 的 credentialLayout.tables)由主进程读成一张表,键是与 `{file:}` 引用同一写法的绝对路径,每项带「它的接收方由哪份记录
 // 定义」(`use`)。本文件不碰文件系统;值永不进日志与错误消息。
 //
 // 主进程直接应用连接器(`package-mcp-activation.ts`)用 resolveConnectorLeaf 解析一片 MCP 叶子里的 `{file:}`:指向存放点的引用只在同名连接器

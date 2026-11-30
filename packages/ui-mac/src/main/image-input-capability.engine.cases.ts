@@ -100,7 +100,7 @@ describe("REQ-228 #1420:真引擎的 capabilities.input.image —— 直连按�
     expect(result["openai/gpt-5.4"]).toBe(false)
   }, 90_000)
 
-  test("手段自证:同一份注入只删掉每个模型的输入能力 ⇒ 直连与自定义里能看图的全部退回 false", async () => {
+  test("手段自证:同一份注入只删掉每个模型的输入能力 ⇒ 包括非视觉模型都退回上游默认 image:true", async () => {
     const host = machine("image-stripped")
     const strip = (providers: Record<string, { models?: Record<string, { capabilities?: Record<string, unknown> }> }>) => {
       for (const def of Object.values(providers)) for (const item of Object.values(def.models ?? {})) delete item.capabilities?.input
@@ -116,6 +116,9 @@ describe("REQ-228 #1420:真引擎的 capabilities.input.image —— 直连按�
       fs.writeFileSync(file, JSON.stringify(base))
     }
     const result = await verdicts(host)
-    expect(Object.entries(result).filter(([, value]) => value === true).map(([key]) => key)).toEqual([])
+    expect(Object.keys(result).length).toBeGreaterThan(EXPECTED_IMAGE.length)
+    for (const [key, image] of Object.entries(result)) expect({ key, image }).toEqual({ key, image: true })
+    expect(result["my-vision/text-b"]).toBe(true)
+    expect(result["openai/gpt-5.4"]).toBe(true)
   }, 90_000)
 })

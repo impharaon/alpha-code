@@ -263,7 +263,7 @@ describe("C7 模型与提供方清单由 Code Puppy 投影", () => {
     const engine = await engineWith("c7-governed", injection.config, injection.models.file)
     const ids = await settledIds(engine.get, "/api/provider")
     expect(ids).toEqual(expect.arrayContaining(["codepuppy", "deepseek-byok"]))
-    expect(ids).not.toContain("openai")
+    expect(ids).not.toContain("lmstudio")
   }, 60_000)
 
   // I-46(INT-upstream-upgrade-readiness,owner U-21):29 个上游服务商插件与 models.dev / wellknown / browser 不在引擎的插件清单里,

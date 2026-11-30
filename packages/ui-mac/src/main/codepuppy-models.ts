@@ -319,6 +319,8 @@ function engineModel(model: V1Model, npm: string | undefined) {
   }
   return {
     name: model.name,
+    // Unknown limits must not inherit Model.Info.default's fictional token budgets.
+    limit: { context: 0, output: 0 },
     capabilities: {
       ...(model.modalities ? { input: model.modalities.input } : {}),
       ...(model.reasoning ? { reasoning: { supported: true as const } } : {}),

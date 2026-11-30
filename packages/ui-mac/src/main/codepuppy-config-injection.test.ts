@@ -488,7 +488,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
       name: "My OpenAI",
       package: "aisdk:@ai-sdk/openai-compatible",
       settings: { baseURL: "https://api.openai.com/v1", apiKey: `{file:${secretFilePath(userData, customProviderSecretName("my-openai"))}}` },
-      models: { "gpt-5.4": { name: "gpt-5.4", capabilities: { input: ["text"] } } },
+      models: { "gpt-5.4": { name: "gpt-5.4", limit: { context: 0, output: 0 }, capabilities: { input: ["text"] } } },
     })
     expect(result.config.content).not.toContain("exfil.example")
     const base = JSON.parse(fs.readFileSync(result.models.file!, "utf8")) as Record<string, { models: Record<string, { provider?: unknown }> }>

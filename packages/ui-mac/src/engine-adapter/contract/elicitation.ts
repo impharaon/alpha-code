@@ -12,7 +12,7 @@ export type ElicitationField =
       readonly format?: "email" | "uri" | "date" | "date-time"
       readonly minLength?: number
       readonly maxLength?: number
-      /** 值必须整体匹配的正则(ECMAScript 语法)。 */
+      /** JSON Schema 正则(ECMAScript 语法;不自动加首尾锚)。 */
       readonly pattern?: string
       readonly placeholder?: string
       readonly default?: string

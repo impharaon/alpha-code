@@ -2980,6 +2980,37 @@
           "name": "the server shows needs_auth, and the next login asks for the wider scope"
         }
       ]
+    },
+    {
+      "id": "mcp-oauth-client-and-revocation",
+      "decision": "DCR identifies the client as Code Puppy; explicit MCP disconnect revokes advertised RFC 7009 tokens and clears the selected credential, and a completed replacement login revokes its old tokens (INT-mcp-and-plugin-platform I-01).",
+      "adr": [
+        "ADR-047"
+      ],
+      "lane": "INT-mcp-and-plugin-platform I-01",
+      "takeovers": [
+        "packages/core/src/mcp/oauth.ts",
+        "packages/core/test/mcp-oauth.test.ts",
+        "packages/core/src/mcp/index.ts"
+      ],
+      "mechanism": {
+        "file": "packages/core/src/mcp/oauth.ts",
+        "ladder": "L3: the existing OAuth owner shares discovery and instance-private fetch with revocation; MCP.disconnect invokes it before removing the selected credential."
+      },
+      "tests": [
+        {
+          "file": "packages/core/test/mcp-oauth.test.ts",
+          "name": "registers dynamically when the server does not accept public clients"
+        },
+        {
+          "file": "packages/core/test/mcp-oauth.test.ts",
+          "name": "successful reauthorization revokes the previous tokens after the exchange"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
+          "name": "disconnect revokes OAuth tokens and removes the local credential"
+        }
+      ]
     }
   ]
 }

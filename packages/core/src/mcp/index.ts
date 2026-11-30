@@ -993,6 +993,15 @@ export const layer = (options?: Options) =>
               yield* releaseEntrySessions(entry)
               yield* entry.connection.stop
               entry.status = { status: "disabled" }
+              // codepuppy(I-01): explicit disconnect logs this MCP account out; ordinary transport teardown does not.
+              const credential = yield* selectCredential(entry)
+              if (entry.config.type === "remote" && credential?.value.type === "oauth") {
+                const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
+                yield* McpOAuth.revoke({ name, config: entry.config, credential: credential.value }).pipe(
+                  Effect.provideService(FetchHttpClient.Fetch, pluginMcpFetch(name, entry.config.url, fetch)),
+                )
+                yield* credentials.remove(credential.id)
+              }
               yield* bus.publish(McpEvent.StatusChanged, { server: name })
             }).pipe(locks.withLock(name)),
           )

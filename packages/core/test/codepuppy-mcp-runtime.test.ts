@@ -535,7 +535,7 @@ const httpServer = () => {
 describe("I-01: an elicitation the user declined or dismissed", () => {
   const elicitServer = () => {
     const answers: unknown[] = []
-    const requestedSchema: McpClient.ElicitationFormParams["requestedSchema"] = {
+    const requestedSchema: import("@opencode/core/mcp/client").ElicitationFormParams["requestedSchema"] = {
       type: "object", properties: { name: { type: "string", pattern: "^[a-z]+$" } }, required: ["name"],
     }
     const build = async () => {
@@ -598,7 +598,7 @@ test("disconnect revokes OAuth tokens and removes the local credential", async (
     id: Credential.ID.make("cred_disconnect"), integrationID: Integration.ID.make("mcp_disconnect"), label: "test",
     value: { type: "oauth", methodID: Integration.MethodID.make("oauth"), access: "old-access", refresh: "old-refresh", expires: 0 },
   })
-  const removed: Credential.ID[] = []
+  const removed: import("@opencode/core/credential").ID[] = []
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     const mcp = yield* Mcp.Service
     yield* mcp.disconnect("remote")
@@ -609,7 +609,7 @@ test("disconnect revokes OAuth tokens and removes the local credential", async (
       { token: "old-access", token_type_hint: "access_token", client_id: "client" },
     ])
   }).pipe(Effect.provide(mcpLayer({ remote: new ConfigMCP.Remote({ type: "remote", url: `${http.url.origin}/mcp`, oauth: { client_id: "client" } }) }, undefined, {
-    credential: { list: () => Effect.succeed([stored]), get: () => Effect.succeed(stored), remove: (id: Credential.ID) => Effect.sync(() => { removed.push(id) }) },
+    credential: { list: () => Effect.succeed([stored]), get: () => Effect.succeed(stored), remove: (id: import("@opencode/core/credential").ID) => Effect.sync(() => { removed.push(id) }) },
   }))))).finally(() => http.stop(true))
 })
 

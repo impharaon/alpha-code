@@ -2,12 +2,14 @@ export * as McpOAuth from "./oauth.js"
 
 import {
   auth,
+  assertSecureTokenEndpoint,
   LATEST_PROTOCOL_VERSION,
   checkResourceAllowed,
   discoverOAuthServerInfo,
   extractWWWAuthenticateParams,
   parseErrorResponse,
   resourceUrlFromServerUrl,
+  selectClientAuthMethod,
   UnauthorizedError,
   type FetchLike,
   type OAuthClientProvider,
@@ -190,9 +192,9 @@ const provider = (options: Options): OAuthClientProvider => {
     ...(redirect ? { state: () => redirect.state } : {}),
     clientMetadata: {
       redirect_uris: [redirectUrl],
-      client_name: "opencode",
-      client_uri: "https://opencode.ai",
-      logo_uri: "https://opencode.ai/web-app-manifest-512x512.png",
+      // codepuppy(I-01): DCR consent identifies the shipped client; no upstream logo is claimed.
+      client_name: "Code Puppy",
+      client_uri: "https://codepuppy.cn",
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: client?.client_secret ? "client_secret_post" : "none",
@@ -247,6 +249,53 @@ const memoryStore = (): Store => {
 
 export const clientFromCredential = (credential: Credential.OAuth) =>
   credential.metadata?.client as StoredOAuthClientInformation | undefined
+
+// codepuppy(I-01): one RFC 7009 path for explicit disconnect and a completed replacement login.
+// Use the same discovery and host-private fetch as login. Failure must not strand disconnect or discard a new login;
+// logs carry only server/status, never the token, client secret, response body or a fetch exception containing them.
+export const revoke = (input: {
+  readonly name: string
+  readonly config: typeof ConfigMCP.Remote.Type
+  readonly credential: Credential.OAuth
+}) => Effect.gen(function* () {
+  if (!input.credential.access && !input.credential.refresh) return
+  const fetchFn = yield* sender
+  const oauth = input.config.oauth || undefined
+  const client = clientFromCredential(input.credential) ?? (oauth?.client_id
+    ? { client_id: oauth.client_id, client_secret: oauth.client_secret }
+    : undefined)
+  if (!client) return
+  const discovery = yield* Effect.tryPromise(() => configuredDiscovery({ config: input.config, fetchFn }))
+  const metadata = discovery?.authorizationServerMetadata ?? (yield* Effect.tryPromise(() =>
+    discoverOAuthServerInfo(input.config.url, { fetchFn }),
+  )).authorizationServerMetadata
+  if (!metadata || !("revocation_endpoint" in metadata) || !metadata.revocation_endpoint) return
+  const issuer = input.credential.metadata?.issuer ?? clientFromCredential(input.credential)?.issuer
+  if (issuer && issuer !== metadata.issuer) {
+    yield* Effect.logWarning("mcp oauth revocation issuer changed", { server: input.name })
+    return
+  }
+  const endpoint = assertSecureTokenEndpoint(metadata.revocation_endpoint)
+  const method = selectClientAuthMethod(client, metadata.revocation_endpoint_auth_methods_supported ?? [])
+  yield* Effect.forEach([
+    { token: input.credential.refresh, token_type_hint: "refresh_token" },
+    { token: input.credential.access, token_type_hint: "access_token" },
+  ].filter((value) => value.token), (value) => Effect.gen(function* () {
+    const body = new URLSearchParams({ ...value, client_id: client.client_id })
+    const headers = new Headers({ "content-type": "application/x-www-form-urlencoded" })
+    if (method === "client_secret_basic") {
+      const encode = (value: string) => new URLSearchParams({ value }).toString().slice(6)
+      headers.set("authorization", `Basic ${Buffer.from(`${encode(client.client_id)}:${encode(client.client_secret!)}`).toString("base64")}`)
+      body.delete("client_id")
+    }
+    if (method === "client_secret_post") body.set("client_secret", client.client_secret!)
+    const response = yield* Effect.tryPromise((signal) => fetchFn(endpoint, { method: "POST", headers, body, signal }))
+    if (!response.ok) yield* Effect.logWarning("mcp oauth revocation rejected", { server: input.name, status: response.status })
+  }), { discard: true })
+}).pipe(
+  Effect.timeout("5 seconds"),
+  Effect.catchCause(() => Effect.logWarning("mcp oauth revocation failed", { server: input.name })),
+)
 
 const toCredential = (input: {
   readonly methodID: Integration.MethodID
@@ -489,7 +538,14 @@ export const authorize = (input: {
         hasRefreshToken: Boolean(tokens.refresh_token),
         expiresIn: tokens.expires_in,
       })
-      return toCredential({ methodID: input.methodID, serverUrl: input.config.url, tokens, client })
+      const credential = toCredential({ methodID: input.methodID, serverUrl: input.config.url, tokens, client })
+      // A cancelled/failed login never reaches here. Some servers return the same token on reauthorization.
+      if (previous?.type === "oauth") yield* revoke({ name: input.name, config: input.config, credential: {
+        ...previous,
+        access: previous.access === credential.access ? "" : previous.access,
+        refresh: previous.refresh === credential.refresh ? "" : previous.refresh,
+      } })
+      return credential
     })
 
     yield* Effect.tryPromise({

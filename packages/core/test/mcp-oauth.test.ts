@@ -6,6 +6,7 @@ import { Integration } from "@opencode/core/integration"
 import { McpClient } from "@opencode/core/mcp/client"
 import { McpOAuth } from "@opencode/core/mcp/oauth"
 import { Cause, Effect, Exit } from "effect"
+import { FetchHttpClient } from "effect/http"
 import { hostEnvironmentLayer } from "./fixture/environment"
 
 const authServer = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 404 }) })
@@ -699,5 +700,30 @@ describe("MCP OAuth", () => {
       { token: "old-refresh", token_type_hint: "refresh_token", client_id: "client" },
       { token: "old-access", token_type_hint: "access_token", client_id: "client" },
     ])
+  })
+
+  test.each(["client_secret_basic", "client_secret_post", "none"] as const)("revocation uses the advertised %s client authentication", async (method) => {
+    const { server, revocations } = authorizationServer({ revocation_endpoint_auth_methods_supported: [method] })
+    const headers: Headers[] = []
+    const send: typeof fetch = Object.assign((input: string | URL | Request, init?: RequestInit) => {
+      if (new URL(String(input)).pathname === "/revoke") headers.push(new Headers(init?.headers))
+      return fetch(input, init)
+    }, { preconnect: fetch.preconnect })
+    await Effect.runPromise(McpOAuth.revoke({
+      name: "test", config: new ConfigMCP.Remote({ type: "remote", url: server.url.href, oauth: { client_id: "client", ...(method === "none" ? {} : { client_secret: "s+e:cret" }) } }),
+      credential: credential({ access: "access-only", refresh: "", url: server.url.href }).value as Credential.OAuth,
+    }).pipe(Effect.provideService(FetchHttpClient.Fetch, send))).finally(() => server.stop(true))
+    expect(revocations).toHaveLength(1)
+    expect(revocations[0]?.get("token_type_hint")).toBe("access_token")
+    expect(headers[0]?.get("authorization")).toBe(method === "client_secret_basic" ? `Basic ${Buffer.from("client:s%2Be%3Acret").toString("base64")}` : null)
+    expect(revocations[0]?.get("client_secret")).toBe(method === "client_secret_post" ? "s+e:cret" : null)
+  })
+
+  test.each(["unadvertised", "unreachable"] as const)("an %s revocation endpoint does not fail logout", async (mode) => {
+    const { server, revocations } = authorizationServer({ revocation_endpoint: mode === "unreachable" ? "http://127.0.0.1:1/revoke" : undefined })
+    const exit = await Effect.runPromise(McpOAuth.revoke({ name: "test", config: remote(server.url.href), credential: credential({ access: "a", refresh: "r", url: server.url.href }).value as Credential.OAuth }).pipe(Effect.exit))
+      .finally(() => server.stop(true))
+    expect(Exit.isSuccess(exit)).toBe(true)
+    expect(revocations).toHaveLength(0)
   })
 })

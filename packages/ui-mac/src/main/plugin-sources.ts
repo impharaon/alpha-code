@@ -890,8 +890,9 @@ function pax(bytes: Uint8Array): Record<string, string> {
 
 /** A hint from the same metadata authority as source discovery; unavailable metadata never pins a command. */
 export async function suggestPluginVersion(entry: Extract<import("../shared/host-extension-package-contract/plugin-package").Entry, { kind: "mcp" }>, request: (url: string, init?: RequestInit) => Promise<Response> = fetch) {
+  if (entry.transport !== "stdio" || !entry.floatingVersion) return
   const launcher = entry.command[0]?.[0]
-  if (entry.transport !== "stdio" || !entry.floatingVersion || (launcher !== "npx" && launcher !== "uvx")) return
+  if (launcher !== "npx" && launcher !== "uvx") return
   // npx names a package `name@version`, uvx `name==version`; each asks its own registry for the latest release.
   const npm = launcher === "npx"
   const name = npm ? entry.floatingVersion.token.replace(/(?<!^)@[^@/]*$/, "") : entry.floatingVersion.token.split("==")[0]!

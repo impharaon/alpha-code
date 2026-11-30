@@ -35,6 +35,7 @@
 // 登记簿:scripts/wall-clock-assertions.tsv。判据:wall-clock-assertions.test.ts(含控制臂 + 反向夹具)。
 // 重生:`bun packages/ui-mac/scripts/wall-clock-assertions.ts --write`(新行处置填 TODO,评审必须改成真处置)。
 
+import { Glob } from "bun"
 import { spawnSync } from "node:child_process"
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { basename, join, relative, resolve } from "node:path"
@@ -381,7 +382,7 @@ export function isCodePuppyOwned(file: string, content: string): boolean {
 }
 
 export function inPerPrGate(file: string, gateRoots: readonly string[]): boolean {
-  return PER_PR_GATE_PREFIXES.some((p) => file.startsWith(p)) || gateRoots.some((root) => file.startsWith(`${root}/`) || new Bun.Glob(root).match(file))
+  return PER_PR_GATE_PREFIXES.some((p) => file.startsWith(p)) || gateRoots.some((root) => file.startsWith(`${root}/`) || new Glob(root).match(file))
 }
 
 /** 读根 `.gate-tests` 的 runner 根(目录或测试文件 glob):每 PR 套件的唯一声明,本模块不另抄一份。 */

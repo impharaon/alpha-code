@@ -1474,8 +1474,11 @@ test("external write scope uses the actual rendered rules for files and keeps pr
 // directory R4 could never grant (HOME, the app state root) answers `ineligible`. v8 BR-08 (design v7 NP2, §6 evidence 10): a
 // path directly in HOME that does not exist yet asks for that path itself (`kind: "new-path"`); an existing one stays
 // `ineligible`. Real directories outside every writable root of the rendered profile (not under the tmp roots the profile writes).
+// v9 BR-12 (design v8 §6 evidence 2): with the document runtime's deny (RT2's entries, from the same call) in this generation,
+// a file in the prepared runtime, a version not prepared yet and a staging copy answer `protected`; the render jobs `writable`.
 test("external write scope resolves the real directory on disk and marks folders R4 cannot grant as ineligible", async () => {
   const { renderProcessFenceProfile } = await import("./process-fence-profile")
+  const { documentRuntimeLocations } = await import("./document-runtime")
   const { statSync, symlinkSync } = await import("node:fs")
   const base = join(import.meta.dir, "../../node_modules/.cache")
   mkdirSync(base, { recursive: true })
@@ -1483,14 +1486,18 @@ test("external write scope resolves the real directory on disk and marks folders
   const [home, state, project, outside] = ["home", "state", "project", "outside"].map((name) => join(root, name)) as [string, string, string, string]
   for (const directory of [home, state, project, join(outside, "sub")]) mkdirSync(directory, { recursive: true })
   symlinkSync(join(outside, "sub"), join(project, "link"))
-  const profile = renderProcessFenceProfile({ roots: { home, configHome: join(home, ".config"), dataHome: join(home, ".local/share"), cacheHome: join(home, ".cache") }, workspaces: [project], userWritableLocations: [], userDataPath: join(root, "data"), stateHome: join(root, "state-home"), codepuppyGlobalRoot: join(root, "global"), egressProxyPort: 4443, configFence: [{ kind: "literal", path: join(project, "protected") }], homebrewFence: [], credentialStores: [] })
+  const runtime = documentRuntimeLocations(join(root, "data"))
+  mkdirSync(join(runtime.programs, "darwin-arm64", "26.8.3", "LibreOffice"), { recursive: true })
+  const runtimeDeny = fencePlanner.planProtectedLocations([{ kind: "subpath", path: runtime.programs }], undefined, { realpath: realpathSync.native }).configFence.filter((rule) => rule.kind !== "dat-files")
+  const profile = renderProcessFenceProfile({ roots: { home, configHome: join(home, ".config"), dataHome: join(home, ".local/share"), cacheHome: join(home, ".cache") }, workspaces: [project], userWritableLocations: [], userDataPath: join(root, "data"), stateHome: join(root, "state-home"), codepuppyGlobalRoot: join(root, "global"), egressProxyPort: 4443, configFence: [{ kind: "literal", path: join(project, "protected") }], homebrewFence: runtimeDeny, credentialStores: [] })
   const eligibility = { homeDir: home, appStateRoot: state, configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: (path: string) => statSync(path).isDirectory() }
   creditDanglingSweepForSpawn()
   const result = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: () => ({ ...fakePlanFence(), profile, eligibility }), fork: fakeFork })
   try {
     await result.health.wait
     writeFileSync(join(home, "existing"), "keep")
-    const targets = [join(project, "file"), join(outside, "file"), `${project}/link/../b.txt`, join(outside, "new", "file"), join(home, "file"), join(state, "file"), join(project, "protected"), join(home, "existing")]
+    const targets = [join(project, "file"), join(outside, "file"), `${project}/link/../b.txt`, join(outside, "new", "file"), join(home, "file"), join(state, "file"), join(project, "protected"), join(home, "existing"),
+      join(runtime.programs, "darwin-arm64", "26.8.3", "LibreOffice", "font.otf"), join(runtime.programs, "darwin-arm64", "99.0.0", "x"), `${runtime.stagingPrefix}AbC123/LibreOffice/x`, join(runtime.root, "jobs", "render-1", "font-cache", "c")]
     const reply = await result.listener.readWriteScope({ access: "write", targets: targets.map((absolute) => ({ absolute, directory: absolute.slice(0, absolute.lastIndexOf("/")) })) })
     expect(reply).toMatchObject({ targets: [
       { absolute: targets[0], outcome: "writable", realDirectory: project, kind: "directory" },
@@ -1504,6 +1511,10 @@ test("external write scope resolves the real directory on disk and marks folders
       { absolute: targets[6], outcome: "protected", realDirectory: project, kind: "directory" },
       // An entry already in HOME is not new: HOME's refusal (AC-08).
       { absolute: targets[7], outcome: "ineligible", realDirectory: home, kind: "directory" },
+      { absolute: targets[8], outcome: "protected" },
+      { absolute: targets[9], outcome: "protected" },
+      { absolute: targets[10], outcome: "protected" },
+      { absolute: targets[11], outcome: "writable" },
     ] })
     expect(existsSync(join(home, "file"))).toBe(false)
   } finally {

@@ -36,7 +36,7 @@ describe("immutable Alpha contract pin", () => {
     // 3f2f0dd..491707f only adds $defs to the wire schema, nothing the desktop already decodes moves.
     // alpha-code#1851: re-pinned to platform main 7b5e4fd — AccountStatusV1 now carries tool.video_understand,
     // the eleven video/provider refusal codes and usage_status "void"; owner migrated to impharaon.
-    expect(lock.commit).toBe("7b5e4fdb35a6fbd095de934399c9f5cc9313f45d")
+    expect(lock.commit).toBe("1bb0924a61c916d53703267828617e30134ab48e")
     expect(CODEPUPPY_CONTRACT_VERSION).toBe(1)
   })
 
@@ -47,7 +47,11 @@ describe("immutable Alpha contract pin", () => {
     // 22 = 17 (#681 moved the model-catalog producer fixture onto its own pin) + 5 from
     // platform#255: cancel-result + cancelling-status producers and the three invalid
     // idempotency-key fixtures; + 1 from platform#582: the account-status producer.
-    expect(lock.files.length).toBe(23)
+    expect(lock.files.length).toBe(27)
+    expect(lock.files.map((file) => file.path)).toEqual(expect.arrayContaining([
+      "contracts/config/environments.v1.json", "contracts/config/environments.v1.schema.json",
+      "contracts/config/limits.v1.json", "contracts/config/limits.v1.schema.json",
+    ]))
     for (const file of lock.files) {
       const bytes = new Uint8Array(await Bun.file(resolve(vendor, file.path)).arrayBuffer())
       expect(createHash("sha256").update(bytes).digest("hex"), file.path).toBe(file.sha256)

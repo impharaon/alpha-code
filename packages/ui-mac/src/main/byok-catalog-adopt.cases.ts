@@ -8,7 +8,7 @@ import { afterEach, describe, expect, mock, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { ByokCatalogV1 } from "@codepuppy/contracts-consumer"
+import type { ByokCatalogV2 } from "@codepuppy/contracts-consumer"
 
 mock.module("electron", () => ({
   app: { getPath: () => tmpdir(), getVersion: () => "9.9.9", getName: () => "alpha-code", isPackaged: false, on: () => {} },
@@ -25,7 +25,7 @@ const { adoptByokCatalog } = await import("./catalog-refresher")
 const { BYOK_ADAPTERS } = await import("./byok-adapters")
 const { downloadedByokCatalog, pinAppliedCatalog, readAppliedByokCatalog, writeByokCatalogLkg } = await import("./codepuppy-live-allowlist")
 // The shipped JSON; its literal fields (schema_version: 1) widen to number on import.
-const bundled = (await import("./codepuppy-models.json")).default.byokCatalog as ByokCatalogV1
+const bundled = (await import("./codepuppy-models.json")).default.byokCatalog as ByokCatalogV2
 
 const PRODUCER = join(
   import.meta.dir,
@@ -84,7 +84,7 @@ describe("`#1556` AC2:采纳规则 1–5", () => {
     expect(result.catalog.providers.map((provider) => provider.id)).toEqual(BYOK_ADAPTERS.map((adapter) => adapter.id))
   })
 
-  test("规则 4:档位出现允许集外的选项键 ⇒ 不采纳,不会半应用(选项键集合由 ByokCatalogV1 封闭,整份拒绝)", () => {
+  test("规则 4:档位出现允许集外的选项键 ⇒ 不采纳,不会半应用(选项键集合由 ByokCatalogV2 封闭,整份拒绝)", () => {
     // 允许集 reasoningEffort | reasoning | thinking;temperature 越界。schema 在档位对象上 additionalProperties:false,
     // 所以越界键在规则 1 那一步就让整份文档不合 —— 不存在「这个模型被跳过、其余模型照用」的中间态。
     expect(adopt(doc((value) => (value.providers[1].models[0].variants["高"] = { reasoningEffort: "high", temperature: 0 })))).toEqual({

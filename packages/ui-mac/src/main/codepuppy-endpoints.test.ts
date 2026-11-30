@@ -11,7 +11,7 @@ import { ContractIncompatibleError } from "@codepuppy/contracts-consumer"
 import { CODEPUPPY_ENDPOINTS } from "../shared/codepuppy-config"
 import { initEndpoints, resolveEndpoints, setDiscoveredEndpoints } from "./codepuppy-endpoints"
 
-const ENV_KEYS = ["CODEPUPPY_WEB_URL", "CODEPUPPY_PLATFORM_URL", "CODEPUPPY_ACCOUNT_URL", "CODEPUPPY_CLOUD_URL", "CODEPUPPY_MCP_URL"]
+const ENV_KEYS = ["ALPHA_WEB_URL", "ALPHA_PLATFORM_URL", "ALPHA_ACCOUNT_URL", "ALPHA_CLOUD_URL", "ALPHA_MCP_URL"]
 const saved: Record<string, string | undefined> = {}
 const contractFailures: unknown[] = []
 // These existing parser fixtures deliberately use nonlocal addresses. The new health IO must
@@ -52,24 +52,24 @@ afterEach(() => {
 
 describe("env override precedence + guards", () => {
   test("accepts https override", () => {
-    process.env.CODEPUPPY_PLATFORM_URL = "https://good.example"
+    process.env.ALPHA_PLATFORM_URL = "https://good.example"
     expect(resolveEndpoints().platform).toBe("https://good.example")
   })
 
   test("strips trailing slashes", () => {
-    process.env.CODEPUPPY_WEB_URL = "https://x.example/"
+    process.env.ALPHA_WEB_URL = "https://x.example/"
     expect(resolveEndpoints().web).toBe("https://x.example")
   })
 
   test("accepts loopback http (dev)", () => {
-    process.env.CODEPUPPY_ACCOUNT_URL = "http://localhost:8787"
+    process.env.ALPHA_ACCOUNT_URL = "http://localhost:8787"
     expect(resolveEndpoints().account).toBe("http://localhost:8787")
   })
 
   test.each([["http://evil.example/v1"], ["ftp://evil.example"], ["not-a-url"], ["javascript:alert(1)"]])(
     "rejects tampered override %p → falls through to hardcoded default",
     (bad) => {
-      process.env.CODEPUPPY_PLATFORM_URL = bad
+      process.env.ALPHA_PLATFORM_URL = bad
       expect(resolveEndpoints().platform).toBe(CODEPUPPY_ENDPOINTS.platform)
     },
   )
@@ -160,7 +160,7 @@ describe("login discovery persistence", () => {
       account: "https://disco.example",
       cloud: "https://cloud.example",
     })
-    process.env.CODEPUPPY_ACCOUNT_URL = "https://env.example"
+    process.env.ALPHA_ACCOUNT_URL = "https://env.example"
     expect(resolveEndpoints().account).toBe("https://env.example")
   })
 })

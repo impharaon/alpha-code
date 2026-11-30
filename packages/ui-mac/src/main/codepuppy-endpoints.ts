@@ -1,20 +1,9 @@
-// Single endpoint RESOLVER (main process). Replaces "hardcoded constant baked into every bundle" with
-// a layered resolution so a moved gateway/account URL needs NO code change or repackage:
-//
-//   env override  >  settings.json endpoints  >  login discovery (①)  >  hardcoded default (bootstrap)
-//   CODEPUPPY_*_URL      <userData>/           token response          shared/codepuppy-config.ts
-//                    codepuppy-endpoints.json   { endpoints: {...} }
-//
-// Why this exists (the bug it prevents): `platform` was once hardcoded to a wrong host and shipped
-// baked-in (pre-REQ-070 history: api.tidelabs.click 404 → workers.dev → now the real custom domain
-// alpha-gateway.tidelabs.click). The volatile URLs
-// (gateway/account) now come from discovery/pin so the platform can move clients without a release.
-// The renderer no longer imports the constant directly — it reads the resolved set over IPC
-// (endpoints-ipc.ts → window.api.endpoints). Pure node (fs only); no electron import.
-
+// Endpoint precedence: ALPHA_*_URL > settings pin > discovery > selected environment registry.
 import fs from "node:fs"
 import { ContractIncompatibleError } from "@codepuppy/contracts-consumer"
-import { CODEPUPPY_ENDPOINTS, CODEPUPPY_PATHS, type CodePuppyEndpoints } from "../shared/codepuppy-config"
+import { type CodePuppyEndpoints } from "../shared/codepuppy-config"
+import { environmentRegistry, alphaEnvironment } from "./platform-config"
+import { resolveEndpointRoute, type RouteSelection } from "./endpoint-routing"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 import { readUserSettings } from "./layer-state"
@@ -32,11 +21,11 @@ let probe: Promise<void> | undefined
 let routeLog: (line: string) => void = () => {}
 
 const ENV_KEYS: Record<keyof CodePuppyEndpoints, string> = {
-  web: "CODEPUPPY_WEB_URL",
-  platform: "CODEPUPPY_PLATFORM_URL",
-  account: "CODEPUPPY_ACCOUNT_URL",
-  cloud: "CODEPUPPY_CLOUD_URL",
-  mcp: "CODEPUPPY_MCP_URL",
+  web: "ALPHA_WEB_URL",
+  platform: "ALPHA_PLATFORM_URL",
+  account: "ALPHA_ACCOUNT_URL",
+  cloud: "ALPHA_CLOUD_URL",
+  mcp: "ALPHA_MCP_URL",
 }
 const KEYS = ["web", "platform", "account", "cloud", "mcp"] as const
 
@@ -163,29 +152,33 @@ export function decodeEndpointDiscovery(payload: unknown): CodePuppyEndpoints {
  *  login discovery > hardcoded default. `mcp` is omitted unless someone provides it; callers derive
  *  `${cloud}/mcp`. */
 export function resolveEndpoints(): CodePuppyEndpoints {
-  const endpoints = preferredEndpoints()
-  if (currentRoute() !== "direct") return endpoints
-  return { ...endpoints, platform: CODEPUPPY_ENDPOINTS.platform, cloud: CODEPUPPY_ENDPOINTS.cloud, mcp: `${CODEPUPPY_ENDPOINTS.cloud}${CODEPUPPY_PATHS.mcpGateway}` }
+  const selection = endpointRouteSelection()
+  return selection.routeMode === "relay" && currentRoute() === "direct" ? selection.direct : selection.preferred
+}
+
+export function endpointRouteSelection(): RouteSelection {
+  const direct = environmentRegistry.environments[alphaEnvironment]!.direct
+  const pick = (key: keyof CodePuppyEndpoints) => strip(process.env[ENV_KEYS[key]]) ?? override[key] ?? discovered[key]
+  const triple = ["platform", "cloud", "mcp"] as const
+  const source = triple.some((key) => strip(process.env[ENV_KEYS[key]])) ? { kind: "env" as const }
+    : triple.some((key) => override[key]) ? { kind: "pin" as const }
+    : triple.some((key) => discovered[key]) ? { kind: "discovery" as const }
+    : { kind: "registry" as const, edition: environmentRegistry.regionRouting.otherEdition }
+  const cloud = pick("cloud") ?? direct.cloud
+  const selection = resolveEndpointRoute({ environment: alphaEnvironment, source, endpoints: {
+    web: pick("web") ?? direct.web, platform: pick("platform") ?? direct.platform,
+    account: pick("account") ?? direct.account, cloud, mcp: pick("mcp") ?? `${cloud}/mcp`,
+  } }, environmentRegistry)
+  return { ...selection, preferred: { ...selection.preferred, web: pick("web") ?? selection.preferred.web, account: pick("account") ?? selection.preferred.account } }
 }
 
 export function preferredEndpoints(): CodePuppyEndpoints {
-  const pick = (k: keyof CodePuppyEndpoints): string | undefined =>
-    strip(process.env[ENV_KEYS[k]]) ?? override[k] ?? discovered[k]
-  const mcp = pick("mcp")
-  return {
-    web: pick("web") ?? CODEPUPPY_ENDPOINTS.web,
-    platform: pick("platform") ?? CODEPUPPY_ENDPOINTS.platform,
-    account: pick("account") ?? CODEPUPPY_ENDPOINTS.account,
-    cloud: pick("cloud") ?? CODEPUPPY_ENDPOINTS.cloud,
-    ...(mcp ? { mcp } : {}),
-  }
+  return endpointRouteSelection().preferred
 }
 
 export function relayConfigured(): boolean {
   const exported = inheritedEngineEndpointEnv()
-  if (exported.model || exported.cloud || Object.values(ENV_KEYS).some((key) => strip(process.env[key]))) return false
-  const endpoints = preferredEndpoints()
-  return endpoints.platform !== CODEPUPPY_ENDPOINTS.platform || endpoints.cloud !== CODEPUPPY_ENDPOINTS.cloud
+  return !exported.model && !exported.cloud && endpointRouteSelection().routeMode === "relay"
 }
 
 export function currentRoute(): EndpointRoute {

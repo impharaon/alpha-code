@@ -17,6 +17,9 @@ import { setDefaultTimeout } from "bun:test"
 // (codepuppy-composer-model.component.test.ts) inherit this via process.env.
 process.env.CODEPUPPY_UI_LOCALE ||= "zh"
 
+// Main source tests run without Vite; declare their build environment explicitly.
+process.env.ALPHA_ENV ||= "prod"
+
 // ── ② 每条用例的默认超时(**只管单文件运行**,权威在 scripts/bun-test-floor.sh)────────
 // bun 默认 5000ms,对「在子进程里跑一整套 `.cases.ts`」的 host 用例来说,那不是超时,
 // 是**机器速度在替断言下判决**(2026-08-02 主线连红两天,三条即此)。

@@ -121,8 +121,8 @@ export type ModelCatalogV3 = {
 
 // `#1556` / platform#559: `GET /v1/byok-catalog` — the BYOK preset catalog. Data only: no endpoint, key
 // name or protocol adapter (those are the App's built-in adapter table); `catalog_version` is monotonic.
-export type ByokCatalogV1 = {
-  schema_version: 1
+export type ByokCatalogV2 = {
+  schema_version: 2
   catalog_version: number
   published_at: string
   providers: Array<{
@@ -130,7 +130,7 @@ export type ByokCatalogV1 = {
     name: string
     brand: ModelBrandV1
     preset: boolean
-    models: Array<{ id: string; name: string; reasoning?: boolean; variants?: ModelVariants; image_input: boolean }>
+    models: Array<{ id: string; name: string; reasoning?: boolean; variants?: ModelVariants; image_input: boolean; max_output_tokens?: number }>
   }>
 }
 
@@ -270,7 +270,7 @@ export type ContractValues = {
   UploadManifestV1: UploadManifestV1
   LedgerPageV1: LedgerPageV1
   ModelCatalogV3: ModelCatalogV3
-  ByokCatalogV1: ByokCatalogV1
+  ByokCatalogV2: ByokCatalogV2
   CloudJobRequestV1: CloudJobRequestV1
   CloudJobAcceptedV1: CloudJobAcceptedV1
   CloudJobStatusV1: CloudJobStatusV1

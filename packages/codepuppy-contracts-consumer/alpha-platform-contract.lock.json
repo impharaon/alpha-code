@@ -1,14 +1,14 @@
 {
   "repo": "impharaon/alpha-platform",
-  "commit": "7b5e4fdb35a6fbd095de934399c9f5cc9313f45d",
+  "commit": "1bb0924a61c916d53703267828617e30134ab48e",
   "files": [
     {
       "path": "contracts/v1/alpha-wire-contracts.schema.json",
-      "sha256": "068760140b3d7abb147a44d501e25e4d5195de18f84ac4a69ad066d7c77b4206"
+      "sha256": "a9d0fadc37f4ee927579588f3501c599d1f40b8a8d1ecac66ca4ee1c72ad3f46"
     },
     {
       "path": "contracts/v1/artifact-descriptor.schema.json",
-      "sha256": "4eba1cc5ba812d8f088f129e8419b667a51ed62d5d0c7f2229c54f341b38d086"
+      "sha256": "b1abf8a07d4099e726b05f0cce5bc38c655ed997ea28856435d353e50f19761b"
     },
     {
       "path": "contracts/v1/limits.json",
@@ -93,6 +93,22 @@
     {
       "path": "contracts/v1/fixtures/limits/payload-max-plus-one.json",
       "sha256": "25bc6281271a38ef0bd528d51ab5016e8dbaba3174e075a2a69879c376f5d195"
+    },
+    {
+      "path": "contracts/config/environments.v1.json",
+      "sha256": "42e36def065efc32e180ea4054254d7143ecb59f6721e661d737d3094b3666df"
+    },
+    {
+      "path": "contracts/config/environments.v1.schema.json",
+      "sha256": "0f99ca1a47b560466b7e0bca413d93e5fc120d645dd75894cc47efb736833555"
+    },
+    {
+      "path": "contracts/config/limits.v1.json",
+      "sha256": "d92a10a2351f02a16192e68e60a50004e0f60f953543d41d29e8b059ea1cddfb"
+    },
+    {
+      "path": "contracts/config/limits.v1.schema.json",
+      "sha256": "76351af6f3dc0fc9df2fa46e64ecd945b6df27796a8d48e82989a77e8e586972"
     }
   ]
 }

@@ -1,6 +1,6 @@
 {
-  "repo": "jinjunnn/alpha-platform",
-  "commit": "6f04c6ded4abd9ca9a4ac316b04e85a6f72baf06",
+  "repo": "impharaon/alpha-platform",
+  "commit": "1bb0924a61c916d53703267828617e30134ab48e",
   "files": [
     {
       "path": "contracts/v3/model-catalog.schema.json",
@@ -15,12 +15,12 @@
       "sha256": "b8c04e8e3966038bf78308d31643acf979c2604a47dc67130fd3d005dce52e9a"
     },
     {
-      "path": "contracts/v1/byok-catalog.schema.json",
-      "sha256": "c6c9e2c0ecfa332a0b00d5cd08d58d9a1c76957aceeb695af1cb692a0e789d8e"
+      "path": "contracts/v2/byok-catalog.schema.json",
+      "sha256": "0dae9f7ee348922dc21bfd28937b13fac4f7ff088948146a293fc8740b4b0b4b"
     },
     {
-      "path": "contracts/v1/fixtures/producer/byok-catalog.json",
-      "sha256": "787ee862157f68436b42e8d3230325b181468da26e107cfc36c90a69cb9826b4"
+      "path": "contracts/v2/fixtures/producer/byok-catalog.json",
+      "sha256": "087e925370255a767d5fd6f9bc53ffe31148a2fc4664eb09e454759cbd06798c"
     }
   ]
 }

@@ -4,6 +4,7 @@ import { afterAll, expect, test, vi } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
 import { CODEPUPPY_ENDPOINTS } from "../shared/codepuppy-config"
 import { initCodePuppyEnvironment } from "./codepuppy-environment"
 
@@ -17,13 +18,13 @@ const calls: string[] = []
 let respond: (url: string, init?: RequestInit) => Promise<Response> = async (url) => new Response(sample(url), { headers: { "content-type": "application/json" } })
 globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) => {
   const url = String(input)
-  if (!new URL(url).hostname.endsWith(".test")) throw new Error("unexpected test destination")
+  if (!new URL(url).hostname.endsWith(".test") && !Object.values(ENVIRONMENTS.environments.prod!.relay!).some((base) => url.startsWith(base))) throw new Error("unexpected test destination")
   calls.push(url)
   return respond(url, init)
 }) as typeof fetch
 delete process.env.CODEPUPPY_BASE_URL
 delete process.env.CODEPUPPY_CLOUD_MCP_URL
-for (const key of ["WEB", "PLATFORM", "ACCOUNT", "CLOUD", "MCP"]) delete process.env[`CODEPUPPY_${key}_URL`]
+for (const key of ["WEB", "PLATFORM", "ACCOUNT", "CLOUD", "MCP"]) delete process.env[`ALPHA_${key}_URL`]
 const endpoints = await import("./codepuppy-endpoints")
 const root = mkdtempSync(join(tmpdir(), "endpoint-route-"))
 mkdirSync(join(root, "home"))
@@ -31,10 +32,11 @@ const environment = initCodePuppyEnvironment({ userDataPath: join(root, "appData
 const data = join(root, "data")
 mkdirSync(data)
 const logs: string[] = []
-const preferred = { platform: "https://gateway.test", cloud: "https://cloud.test", mcp: "https://cloud.test/mcp" }
+const preferred = ENVIRONMENTS.environments.prod!.relay!
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve() }
 const configure = (pin: Record<string, string> = {}) => {
-  writeLayerFile(layoutPaths(data).settings, JSON.stringify({ v: 1, endpoints: pin }))
+  writeLayerFile(layoutPaths(data).settings, JSON.stringify({ v: 1, endpoints: pin === preferred ? {} : pin }))
+  writeLayerFile(layoutPaths(data).discoveredEndpoints, JSON.stringify({ schema_version: 1, ...CODEPUPPY_ENDPOINTS, ...(pin === preferred ? preferred : {}) }))
   endpoints.initEndpoints(data, () => {}, (line) => logs.push(line))
 }
 afterAll(() => { configure(); vi.useRealTimers(); globalThis.fetch = originalFetch })
@@ -45,14 +47,14 @@ test("R1 no relay and explicit environment override stay inert", async () => {
   expect(endpoints.resolveEndpoints()).toEqual(CODEPUPPY_ENDPOINTS)
   expect(endpoints.endpointRouteRef()).toBeUndefined()
   expect(calls).toEqual([])
-  process.env.CODEPUPPY_PLATFORM_URL = "https://exported.test"
+  process.env.ALPHA_PLATFORM_URL = "https://exported.test"
   configure(preferred)
   endpoints.noteRelayFailureSignal()
   await flush()
   expect(endpoints.relayConfigured()).toBe(false)
   expect(endpoints.resolveEndpoints().platform).toBe("https://exported.test")
   expect(calls).toEqual([])
-  delete process.env.CODEPUPPY_PLATFORM_URL
+  delete process.env.ALPHA_PLATFORM_URL
   // A fresh process is essential: capture the user exports before the application's first fill.
   const fixture = join(root, "inherited-endpoints.test.ts")
   writeFileSync(fixture, `
@@ -81,7 +83,7 @@ test("R1 no relay and explicit environment override stay inert", async () => {
         applyAuthEnv();
         expect(process.env.CODEPUPPY_BASE_URL).toBe(model || 'https://gateway-' + version + '.test/v1');
         expect(process.env.CODEPUPPY_CLOUD_MCP_URL).toBe(cloud || 'https://cloud-' + version + '.test/mcp');
-        expect(endpoints.relayConfigured()).toBe(!Boolean(model || cloud));
+        expect(endpoints.relayConfigured()).toBe(false);
       }
     });
   `)
@@ -204,5 +206,5 @@ test("R6 a late old probe cannot overwrite the route for newly discovered prefer
   expect(endpoints.currentRoute()).toBe("preferred")
   expect(logs.slice(before).some((line) => line.includes("-> direct"))).toBe(false)
   expect(endpoints.preferredEndpoints().platform).toBe("https://new-gateway.test")
-  expect(calls.some((url) => url === "https://new-cloud.test/health")).toBe(true)
+  expect(calls.some((url) => url === "https://new-cloud.test/health")).toBe(false)
 })

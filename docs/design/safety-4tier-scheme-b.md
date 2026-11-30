@@ -4,12 +4,12 @@ title: 四档权限与方案 B（沙盒下沉到子进程）技术设计
 summary: 引擎进程不再给自己套 Seatbelt；改为在引擎进程里装一层「派生地板」，凡是从引擎进程派生的子进程默认以 `sandbox-exec -p <当前 profile>`（profile 只走参数，不落任何可写盘）套上与今天同一份引擎围栏；只有「全部批准（无沙盒）」会话里白名单内置交互工具（shell/read/write/edit/patch/glob/grep）的执行，经主进程确认后才不套。执行来源以调用级作用域显式传给这几个工具，跨过 Promise 插件包装时由不可伪造句柄恢复，其余工具与内部钩子一律清空。受围栏档的内置文件操作与引擎进程里一切按路径读写盘的 FSUtil 调用交给受围栏文件工作进程（内核判定，不写 TypeScript 路径替身）。第三方扩展子进程在类型上只能受围栏；无人值守自动化由主进程拒绝。新增一处上游接管（core environment.ts 的驱动分派），扩展三处既有接管（core tool.ts、core shell.ts、plugin promise/adapter.ts），新增一处构建期模块替换（FSUtil，L1）。
 kind: tech-design
 status: draft
-spec: pending
+spec: SPEC-safety-4tier-scheme-b
 spec_version: 0
 review:
   rounds: 2
   reviewed_sha: "d8423525ec"   # R2 审的是 d8423525ec 上的 R1 修订稿（只审改动段落）
-  verdict: "revise; R1 (agy gemini-4-neon xhigh) on d9945eb250 REVISE: 4 Blocker + 5 Major + 5 Minor, all dispositioned; R2 (agy gemini-4-neon) on d8423525ec confirmed R1 decisions and AC-05 framing, REVISE on 2 Blocker + 2 Major + 1 Minor introduced by R1, all adopted in §10; freeze still blocked on spec + new L3 approval + S0 evidence + owner AC-05 choice"
+  verdict: "revise; R1 (agy gemini-4-neon xhigh) on d9945eb250 REVISE: 4 Blocker + 5 Major + 5 Minor, all dispositioned; R2 (agy gemini-4-neon) on d8423525ec confirmed R1 decisions and AC-05 framing, REVISE on 2 Blocker + 2 Major + 1 Minor introduced by R1, all adopted in §10; historical verdict retained; owner has authorized L3 and AC-05(a); draft spec and bounded S0 recorded 2026-11-30; freeze awaits spec + UX approval and remaining evidence"
 owners: [owner]
 last_reviewed: 2026-11-30
 ---
@@ -18,24 +18,22 @@ last_reviewed: 2026-11-30
 
 只放决定：契约、落点、失败处理、裁决。文件清单、提交顺序与测试归实施方的 `plan.md`。§3、§7 已退役，编号不复用。
 
-坐标约定：`A` = `origin/alpha@63fcac160c`（本设计的读码基线，R1 修订沿用同一基线）。「读」= 读码得出；「测」= 本次实跑；「推」= 推断，未验证（集中列在 §2 末尾的待验表）。本设计除 §2 标「测」的一条命令外**没有跑实验**，所有运行期性能与覆盖面结论都标为待验。
+坐标约定：`A` = `origin/alpha@63fcac160c`（本设计的读码基线，R1 修订沿用同一基线）。「读」= 读码得出；「测」= 本次实跑；「推」= 推断，未验证（集中列在 §2 末尾的待验表）。§2 记录 2026-11-30 本机限定 S0 实测；未测的完整 profile、Electron 派生覆盖与文件工作进程性能仍列待验，不用最小命令实测替代。
 
 ## 1. 基线
 
-- **Spec：尚无已批规格。** 本设计只能以已批意图为输入：impharaon/alpha-work@`9fdabe4` 的 [INT-safety](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/INT-safety.md) I-71（U-49 批四档，U-50 选方案 B）、[INT-mcp-and-plugin-platform](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/INT-mcp-and-plugin-platform.md) I-09（U-02）与 I-06（U-03 选 B + 4 道护栏），以及审计 [scope-16 §3.2](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/governance/audits/2026-11-30-full-portfolio/scope-16-mcp-plugin-ecosystem-audit.md)。I-71 原文写明「后续随 Scope 14 Phase 2 协同立规格」，规格未立。
-  - **冻结前置（BLOCKED 范围，见 §10）**：
-    1. 由 `delivery-spec` 立 I-71 规格（用户可见：档位名、四档各自说明、非 macOS 上的如实说明、终端面板与联网工具的边界、命令子任务在无沙盒档仍受围栏）。
-    2. 同一规格变更改写已批规格里「全部批准」的指代与「引擎进程被内核拒绝」类 AC（改为「执行单元被内核拒绝」）。本仓已批规格（`grep -rln "全部批准" docs/specs/*/spec.md` 命中 6 份，版本取各文件第 7 行）：`SPEC-child-process-write-fence` v9（**含 AC-05 末句，见第 4 条**）、`SPEC-tool-network-egress` v3、`SPEC-unattended-run-permissions` v2、`SPEC-engine-config-fence` v3、`SPEC-stored-credentials-fence` v1、`SPEC-secrets-usable-not-visible` v7。另有 `SPEC-plugin-helper-and-hub`（`ext/src/plugin.ts:557` 注释引作 v5 的 BR-01/BR-10「全部批准档同请求审批 / 只读档一样……」；正文不在本仓，`docs/specs/plugin-helper-and-hub/` 只有 `plan.md`，版本未核）。
-    3. owner 批准 §6 的新上游接管（`environment.ts`）与既有接管的扩展范围。
-    4. **owner 对 AC-05 末句的取舍**（§4.7、§10 待决 4）：`SPEC-child-process-write-fence` AC-05 要求「打开之前就开着的终端和已在运行的连接器子进程也能写进这个文件夹」，按本设计的逐子进程套围栏，这一句不再成立。它是 owner 原话批准的能力，本设计不得自行删减。
-    四项齐之前本设计只供技术审查，不得 `approved`。
-- **覆盖（意图结论编号，规格立好后替换为 AC 编号）**：
-  - O1 现行「全部批准」改名「自动（Auto，带沙盒）」并为默认档；
-  - O2 新增「全部批准（无沙盒）」：不套 OS 写入沙盒、不走出网代理围栏、无审批拦截；
-  - O3 会话级零重启切换（U-50）；
-  - O4 主进程保管凭据 + 工具输出密钥遮盖在四档都开着；
-  - O5 无人值守自动化只跑 Auto；
-  - O6 第三方扩展子进程在任何档位都受围栏，无沙盒只作用于用户会话的交互式 shell / 文件操作（I-09）；
+- **Spec：[SPEC-safety-4tier-scheme-b v0（draft）](../specs/safety-4tier-scheme-b/spec.md)**：本次将 INT-safety I-71（U-49 四档、U-50 方案 B）落为草稿，与 `docs/design/2026-11-30-safety-4tier-selector/frame.html` 配套界面稿一并待 owner 批准；界面稿尚未提供。意图基线为 impharaon/alpha-work@`9fdabe4` 的 [INT-safety](https://github.com/impharaon/alpha-work/blob/9fdabe47be64653985081d9946738babeac25492/docs/intents/INT-safety.md) I-71，以及 INT-mcp-and-plugin-platform I-09（U-02）与 I-06（U-03）。
+  - owner 2026-11-30「全部按照你的推荐。」已授权起草及同批六规格改写：child-process-write-fence v10、tool-network-egress v4、unattended-run-permissions v3、engine-config-fence v4、stored-credentials-fence v2、secrets-usable-not-visible v8。历史批准原话保留，新增四档规格仍是草稿。
+  - 新增 environment.ts L3 及 tool.ts/shell.ts/adapter.ts 扩展已授权，登记于 [ADR-051](../../.claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md)；守卫与权威册随实现登记，本次不改生产代码。
+  - AC-05 已选 (a)：新开终端与新启动连接器对新项目立即生效，已有终端或连接器需新开或重连；已有进程保持当前状态，不静默终止。
+  - **冻结前置仍未齐**：规格与 UX 待 owner 批准；§2 的最小命令 S0 已测，完整应用证据仍待验。因此保持 `status: draft`，不得据本次登记提前冻结。
+- **覆盖（草稿 AC 映射，待规格批准后作为冻结基线）**：
+  - AC-01 / O1 现行「全部批准」改名「自动（Auto，带沙盒）」并为默认档；
+  - AC-02 / O2 新增「全部批准（无沙盒）」：不套 OS 写入沙盒、不走出网代理围栏、无审批拦截；
+  - AC-03 / O3 会话级零重启切换（U-50）；
+  - AC-08 / O4 主进程保管凭据 + 工具输出密钥遮盖在四档都开着；
+  - AC-07 / O5 无人值守自动化只跑 Auto；
+  - AC-04～06 / O6 第三方扩展子进程在任何档位都受围栏，无沙盒只作用于用户会话的交互式 shell / 文件操作（I-09）；
   - O7 scope-16 §3.2 四条逃逸路径关闭。
 - 不覆盖：I-06 的 4 道护栏本身（归 I-06 的设计，这里只保证与之一致）；I-63 的插件环境变量隔离（同一派生入口可承载，规则归 I-63）；I-08/I-09 的 `ExtensionRuntimeSnapshot` 直推与 Scope 14 Phase 2 的 `@codepuppy/engine-host` 合包（本设计不依赖它们落地，见 §6）。
 
@@ -45,7 +43,7 @@ last_reviewed: 2026-11-30
 - **P-02 嵌套 Seatbelt 只在策略逐字相同时放行。** `process-fence-profile.ts:15-19`：否则 `sandbox_apply: Operation not permitted`。⇒ 受围栏的进程**派生不出**无围栏子进程，也给不了子进程另一份策略。方案 B 要求的「无沙盒档的 shell 原生执行」因此只能由一个**本身不受围栏**的进程派生。（读）
 - **P-03 档位的载体（R1 订正）。** 渲染端：`shared/permission-tier.ts:1-9` `PermMode = "allow" | "ask" | "readonly"`、`PERM_AGENT`、`tierAgent`；默认档与菜单顺序在 `renderer/codepuppy-ui/composer-state.ts:33,36`（不在 `permission-tier.ts`，R0 写错）；档位不落盘，从最后一条用户消息恢复（`composer-state.ts:214`）。**引擎端不是「每条消息的 agent」**：OpenCode 2 适配层在提交时立即改会话级字段 —— `engine-adapter/opencode2/routes.ts:130-147` `selectAgent` → `session.switchAgent`，然后才 `prompt`；会话忙时提交的消息被并进正在跑的这一轮（`schema/src/session-message.ts:291-296` Idle 注释：「every step since the previous marker belongs to one turn, including prompts steered in while it was busy」）。每个助手步骤自己记录它跑在哪个 agent 上（`session-message.ts:224` `Assistant.agent`）。（读）**档位值 `"allow"` 会落盘**：出网放行记录 `network-egress-passes.ts:16` 校验 `entry.tier !== "allow"`、`network-egress-wire.ts:40`。（读）
 - **P-04 引擎执行工具只有一个入口，且带会话与 agent。** `core/src/tool.ts:148-161` `executeTool`（`:161` 调 `execute(tool, input, context)`），`context.sessionID` / `context.agent` / `context.messageID` / `context.id`（`tool.ts:165-172`）；该文件已是 L3 接管（ADR-050，`north-star-guard.sh:141`）。Code Mode 的嵌套调用经 `codemode/tool.ts:143-147` 回到同一条执行路径（`tool.ts:334` 注释「shared root boundary, including synthetic Code Mode」）。（读）
-- **P-05 Environment 是文件与派生的上游接缝，按 Location 绑定、不认会话；但引擎进程里还有大量绕过它的读写盘（R1 订正）。** `core/src/environment/environment.ts:11-34` 只在「远端工作区驱动 / `makeLocalDriver(spawner)`」之间选；本地文件操作是裸 `node:fs`（`local.ts:8-13`），`ENOENT/ENOTDIR` 映射为 `NotFound`、其余为 `Failed{ path, cause }`（`local.ts:90,98`；错误类 `files.ts:17-29`）。`environment.ts` **不在**接管清单里。R0 把 `local.ts` 注释「Nothing above the environment seam touches node:fs」当成全引擎事实，**不成立**：`FSUtil.Service`（`util/src/fs-util.ts:33-50`，extends effect `FileSystem`）被 core 39 个文件使用（`grep -rln "FSUtil.Service" packages/core/src | wc -l` = 39），其中模型或仓库能左右路径的读：`tool/plugin/read.ts:132-149`（读文件后沿目录向上 `fs.up` 找 `AGENTS.md`）→ `session/instructions.ts:64-83`（`fs.readFileStringSafe` 读出全文，以 `SessionEvent.Synthetic` 进上下文，不经 `tool.execute.after`）；`config/variable.ts:65`（`{file:…}` 替换 `fs.readFileString`）；`session/prompt.ts:172-222`（附件 `readFileAttachment`）；`tool/plugin/skill.ts:58`（`Skill.prepare(fs, …)`）；`filesystem.ts:150-208`（文件面板读写）。ext 里 `plugin-package-language.ts:420,450` 直接 `readFileSync` 并把全文经 `textDocument/didOpen` 发给第三方 LSP 进程。另有 18 个 core 文件直接 import `node:fs`（`grep -rln 'from "node:fs"\|from "node:fs/promises"\|from "fs/promises"\|from "fs"' packages/core/src`）。（读）
+- **P-05 Environment 是文件与派生的上游接缝，按 Location 绑定、不认会话；但引擎进程里还有大量绕过它的读写盘（R1 订正）。** `core/src/environment/environment.ts:11-34` 只在「远端工作区驱动 / `makeLocalDriver(spawner)`」之间选；本地文件操作是裸 `node:fs`（`local.ts:8-13`），`ENOENT/ENOTDIR` 映射为 `NotFound`、其余为 `Failed{ path, cause }`（`local.ts:90,98`；错误类 `files.ts:17-29`）。`environment.ts` **不在**接管清单里。R0 把 `local.ts` 注释「Nothing above the environment seam touches node:fs」当成全引擎事实，**不成立**：`FSUtil.Service`（`util/src/fs-util.ts:33-50`，extends effect `FileSystem`）被 core 39 个文件使用（`grep -rln "FSUtil.Service" packages/core/src | wc -l` = 39；2026-11-30 复测 44 命中行 / 39 文件，见本节 S0），其中模型或仓库能左右路径的读：`tool/plugin/read.ts:132-149`（读文件后沿目录向上 `fs.up` 找 `AGENTS.md`）→ `session/instructions.ts:64-83`（`fs.readFileStringSafe` 读出全文，以 `SessionEvent.Synthetic` 进上下文，不经 `tool.execute.after`）；`config/variable.ts:65`（`{file:…}` 替换 `fs.readFileString`）；`session/prompt.ts:172-222`（附件 `readFileAttachment`）；`tool/plugin/skill.ts:58`（`Skill.prepare(fs, …)`）；`filesystem.ts:150-208`（文件面板读写）。ext 里 `plugin-package-language.ts:420,450` 直接 `readFileSync` 并把全文经 `textDocument/didOpen` 发给第三方 LSP 进程。另有 18 个 core 文件直接 import `node:fs`（`grep -rln 'from "node:fs"\|from "node:fs/promises"\|from "fs/promises"\|from "fs"' packages/core/src`）。（读）
 - **P-06 shell 工具的派生跑在另一个 fiber 上，调用方的上下文到不了。** `core/src/shell.ts:150-151` `runFork = Effect.runForkWith(context)`（层建立时捕获的上下文），`:362-370` 在该 fork 里 `environment.spawner.spawn`（带 `forceKillAfter`）；`create.before` 钩子在 `:303` 于调用方 fiber 触发，`capture` 钩子在 `:334`；`create.before` 入参没有会话（`plugin/src/effect/shell.ts:15-21`）。`shell.ts` 与 `plugin/src/effect/shell.ts` 已是 L3（`north-star-guard.sh:130-131`）。（读）
 - **P-07 本地 MCP 走 Environment 派生，在 Location 作用域；池化连接另起驱动。** `core/src/mcp/stdio.ts:103`；断线重连在当前 fiber 里 `stop`/`start`（`mcp/connection.ts:161-178`，准备步骤 `:255-268`）；池化 MCP 直接 `Environment.makeLocalDriver(yield* ChildProcessSpawner)`，**绕过** `Environment.Service`（`mcp/pool.ts:113-114`）。（读）
 - **P-08 大量派生不经 Environment。** `AppProcess` 使用者：`core/src/{project,worktree,integration,git,config,formatter}.ts`、插件 vcs、`ext/src/plugin-package-process.ts:20-30,56-62`（hook / `CLAUDE_ENV_FILE` / monitor，私有 `ManagedRuntime(AppProcess.node)` + `extendEnv: true`，参数里的密钥值包成 `Redacted`，`:59`）、`ext/src/plugin-package-language.ts:121,329-333`（插件 LSP，同形，流式 `stdin`）；`node-pty`；ripgrep 走 `environment.spawner`（`core/src/ripgrep.ts:121`）。今天它们全靠继承受围栏。（读）
@@ -69,11 +67,27 @@ last_reviewed: 2026-11-30
 - **P-26 打包态 PTY 与引擎在同一个 chunk 里（R2 新增）。** 引擎包被打进 `out/main/chunks/` 的某个 ESM chunk（`ui-mac/electron.vite.config.ts:100-103` 注释：其 `import.meta.url` 落在 `chunks/`），`#pty` 指向的 `ui-mac/engine/package-manager-pty.ts` 与它 `await import` 的 `core/src/pty/pty.node.ts`（`package-manager-pty.ts:7`）随之进同一个 chunk；`@lydell/node-pty` 被改指平台包并作为外部依赖保留（`electron.vite.config.ts:80,86-90`）。⇒ 运行期没有一个文件名叫 `pty.node.ts`，按 `require` 调用方文件名区分模块的判据在打包态必然失配。（读）
 - **P-27 工具注册的同名覆盖与命名空间（R2 新增）。** `core/src/tool.ts:231-245`：`editor.add` 经 `commit`（`:419-434`）直接 `editor.tools.set(id, tool)`，不拒绝同名；`editor.update` 保留原 `id` 与原命名空间（`:242-243`）。内置工具由 core 内部插件不带命名空间地 `editor.add`（如 `tool/plugin/shell.ts:102,180`，插件 id `opencode.tool.shell`）；MCP 工具恒带命名空间（`tool/mcp.ts:68`），`effectiveName` 于是是 `<server>_<name>`（`tool/runtime.ts:290-293`）。ext 用 `editor.update("shell", …)` 包装内置工具（P-17），命名空间仍为空。ADR-041 的同名拒绝在 ext 扇出（`plugin-fanout.ts`）与 MCP 注册（`tool/mcp.ts`）两处，不在 `tool.ts` 的 `add`。（读）
 
-**待验（承重，冻结前由切片 S0 给出证据）：**
+**S0 本机实测（测，2026-11-30；macOS 26.3.1 / arm64）：**
+
+本次只运行命令行临时实验，不修改生产代码。Python `subprocess.run` 等待退出，用 `time.perf_counter_ns()` 记录端到端墙钟耗时；裸命令与沙盒命令交替各 10 次，无预热。median 取中间两值均值；p95 用 nearest-rank（10 样本的最大值），不作为稳定性能预算。
+
+| 项目 | 实测结果 |
+| --- | --- |
+| `/usr/bin/true` | 10 样本（ms）：1.770、1.437、1.374、1.272、1.288、1.372、1.280、1.352、1.328、1.342；median **1.347 ms**，p95 **1.770 ms** |
+| `/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true` | 10 样本（ms）：6.495、6.023、5.894、5.876、6.228、5.767、5.809、5.900、5.822、5.826；median **5.885 ms**，p95 **6.495 ms**；median 差 **4.538 ms** |
+| 工具可用性 | `/usr/bin/sandbox-exec` 存在且可执行；上述 10 次均 rc=0 |
+| `-p` 真实拒写与放行 | `TemporaryDirectory` 下建 allowed/outside 两目录，根取 resolve 后的真实路径；profile 为 `(version 1)(allow default)(deny file-write*)(allow file-write* (subpath "<allowed>"))`，执行 `/bin/sh -c 'printf s0 > "$1"' s0 <目标>`。allowed/probe：rc=0、内容 s0；outside/probe：rc=1、`Operation not permitted`、文件不存在。临时目录退出即清理。profile 只经参数传入，无 profile 文件 |
+| `rg -n 'FSUtil\.Service' packages/core/src` | **44 命中行 / 39 文件** |
+| `rg -n 'FSUtil\.Service' packages/util/src` | **3 命中行 / 2 文件** |
+| `rg -n '\bFSUtil\b'`，同上两目录 | core **183 行 / 56 文件**；util **13 行 / 4 文件**。四次 grep 共 **0.045 s**，未追读调用链 |
+
+计数是源码文本命中行数，不冒充运行期调用次数；`FSUtil.Service` 与所有 FSUtil 引用两种口径分开。最小 profile 的测量不能推出生产完整 profile 编译、IPC 文件操作或 Electron 打包派生地板的性能与覆盖。
+
+**剩余待验（承重，冻结前补齐）：**
 
 | 编号 | 问题 | 为什么承重 | 停止条件 |
 | --- | --- | --- | --- |
-| U-1 | 每次派生经 `sandbox-exec -p` 重新编译 profile 的开销 | 默认档的每条命令、每个 MCP/LSP 启动都付这笔 | 测 p50/p95；可感知时改用原生跳板（同一份 profile 字节，契约不变，§4.6） |
+| U-1 | 最小 profile 已测 median 5.885 / p95 6.495 ms（上表）；生产完整 profile 的编译开销仍待验 | 默认档的每条命令、每个 MCP/LSP 启动都付这笔 | 测 p50/p95；可感知时改用原生跳板（同一份 profile 字节，契约不变，§4.6） |
 | U-2 | 受围栏文件工作进程处理两类调用的开销：内置文件工具的读→改→写，以及 FSUtil 适配器转过去的引擎读盘（启动时配置装载、技能扫描、`up`/`globUp`/`scan`） | 默认档每次文件工具调用与每次引擎启动都付这笔 | 对真实编辑回合与冷启动测往返；可感知时把 `up`/`globUp`/`scan` 改成工作进程端一次往返批量执行，契约不变 |
 | U-3 | 在 Electron utilityProcess（Node 24）里，模块级改写 `node:child_process` + `syncBuiltinESMExports()` 与 CJS `Module._load` 钩子（含打包 chunk 里 `createRequire` 装载的 node-pty），是否覆盖引擎与 ext 的全部派生 | 「默认受围栏」的唯一保证 | 照 REQ-159 §6.2 的五条原语，**加** `spawn({shell:true})`、`exec`、`execSync`、`fork`（IPC 往返一次、`ELECTRON_RUN_AS_NODE` 生效）、打包态 PTY（平台包 + `OPENCODE_NODE_PTY_PATH`；子进程的 argv 里 `sandbox-exec` 恰好出现一次）、Code Mode 嵌套 shell，各派生一次全部落在围栏里；反向臂去掉地板后全部落在围栏外 |
 | U-4 | 一个助手步骤内，工具上下文的 `context.agent` 是否恒等于该步骤 `Assistant.agent`（会话中途被 `switchAgent` 改写时，已开始的步骤不跟着变） | §4.3 第 2 步用它把调用绑到步骤 | 一个运行中的 auto 步骤期间对会话 `switchAgent` 到 `codepuppy-unsandboxed`，该步骤后续调用的 `context.agent` 仍为原值；不成立则改为在步骤开始时由 ext 记录绑定（`execute.before` 首次见到该 `messageID` 时），契约不变 |
@@ -287,7 +301,7 @@ type FenceRevisionAck = { type: "fence-revision-ack"; revision: number } | { typ
 
 - 修订 = 用同一个计划器把本代已放行目录作为 W1 之后的 `(subpath …)` 重新渲染、试编译（`trimUntilCompiles`）。**裁后存活校验（m2②）**：试编译成功后，主进程逐条确认 `granted` 的每个目录都还在裁后的 profile 里；任何一条被裁掉 ⇒ 该次放行判失败，走今天放行失败的那条路（卡片如实说没生效），上一份修订继续有效。
 - **回执时序（m2①）**：sidecar 收到修订后，先用新 profile 拉起新的文件工作进程并等它就绪（握手一次），把新 profile 设为地板的当前修订，**然后**才回 `fence-revision-ack`；主进程收到 ack 才跑写入探针（`write-probe`，改在文件工作进程里跑）。进行中的文件操作在旧工作进程上做完，旧进程随后退出。
-- 新派生用最新修订；**已在跑的子进程保持派生时的 profile**。这与今天不同（P-10：今天扩展作用于整棵共享沙盒实例的进程树），`SPEC-child-process-write-fence` AC-05 末句因此不再成立 —— 列入 §1 冻结前置 2 与 §10 待决 4，本设计不自行改写它。
+- 新派生用最新修订；**已在跑的子进程保持派生时的 profile**。这与旧实现不同（P-10：扩展作用于整棵共享沙盒实例的进程树）；按 owner 2026-11-30 选 (a)，`SPEC-child-process-write-fence` v10 AC-05 已改为新开终端、连接器新启动或重连后生效，原进程不静默终止。
 - `server.ts:950-980` 的 X1 签发与 `sidecar.ts:183-191` 的 `grant-write` 消费在 darwin 上随之退役（同一变更内，§5 A1）。
 
 ### 4.8 解除围栏的授权（渲染进程 → 主进程 → 引擎进程；既有权威：`networkEgressActivity`）
@@ -461,7 +475,7 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 | 扩展派生改道、LSP 读改道 | `ext/src/plugin-package-{process,language}.ts` | 宿主 | — |
 | 引擎读写盘清单与守卫 | `scripts/` 下新 tsv + `ui-mac` 守卫测试 | — | `process-fence-write-sites` 同形 |
 
-- **上游接管（ADR-029 / ADR-048）**：`environment.ts` 是新的 L3 —— Environment 是唯一同时握着「文件实现」与「派生器」、又被所有内置文件工具使用的点（P-05），插件钩子到不了它；不接管它就只能在每个内置文件工具里加判定（多份接管，且必然写路径替身）。`tool.ts`、`shell.ts`、`adapter.ts` 是既有接管内扩展（`adapter.ts` 已在 `UPSTREAM_EXCLUDES`，`north-star-guard.sh:126`）。FSUtil 适配器是 L1 构建期替换（磁盘上的 `util/src/fs-util.ts` 一字不动），不进 `UPSTREAM_EXCLUDES`。同一变更里登记 `north-star-guard.sh` 的 `UPSTREAM_EXCLUDES`（仅 `environment.ts` 一行）与权威登记册（新条目 `execution-fence-scope`：机制 = 本设计 §4.4/§4.6/§4.9/§4.10，证明 = U-3 的原语覆盖测试 + 文件工作进程拒读 C1 + §4.10 软链用例 + 撤掉地板 / 适配器的反向臂）。随实现提交一份 ADR（暂编 ADR-051）记录：接管理由、威胁边界的移动、回退方式。
+- **上游接管（ADR-029 / ADR-048）**：`environment.ts` 是新的 L3 —— Environment 是唯一同时握着「文件实现」与「派生器」、又被所有内置文件工具使用的点（P-05），插件钩子到不了它；不接管它就只能在每个内置文件工具里加判定（多份接管，且必然写路径替身）。`tool.ts`、`shell.ts`、`adapter.ts` 是既有接管内扩展（`adapter.ts` 已在 `UPSTREAM_EXCLUDES`，`north-star-guard.sh:126`）。FSUtil 适配器是 L1 构建期替换（磁盘上的 `util/src/fs-util.ts` 一字不动），不进 `UPSTREAM_EXCLUDES`。同一变更里登记 `north-star-guard.sh` 的 `UPSTREAM_EXCLUDES`（仅 `environment.ts` 一行）与权威登记册（新条目 `execution-fence-scope`：机制 = 本设计 §4.4/§4.6/§4.9/§4.10，证明 = U-3 的原语覆盖测试 + 文件工作进程拒读 C1 + §4.10 软链用例 + 撤掉地板 / 适配器的反向臂）。接管授权与威胁边界已登记于 [ADR-051](../../.claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md)；守卫与权威册随实现提交。
 - **威胁边界的移动（方案 B 的本质代价，如实写进 ADR）**：今天内核边界是「引擎进程」；方案 B 后内核边界是「由模型或仓库驱动的执行单元」—— 子进程、受围栏文件工作进程，以及经 FSUtil 适配器的引擎读写盘。引擎进程内直接调用 `node:fs` 与网络的代码（上游引擎里登记在清单上的固定位置访问、ext、进程内第三方 JS）不再受内核约束：凭据存放点与受保护配置对这部分代码只靠清单守卫与「它不去读写」，出网对进程内代码只靠全局代理约定。由模型驱动的路径（shell、文件工具、MCP、扩展子进程、按模型或仓库给出的路径读写盘）在自动 / 请求审批 / 只读三档仍由内核判定。这正是 U-50 选定的「引擎主进程本身不全局套 Seatbelt」。
 - **安全面不变量**：①除 `session-tool` 外没有任何来源能被判为不受围栏（类型保证）；②作用域只在白名单内置工具体里存在，其它工具与内部钩子里恒为空（§4.4 显式清空）；③地板对没有有效凭证的派生恒包围栏，profile 只走参数、不在任何可写盘上（运行期保证，U-3 证明）；④不受围栏需要主进程确认「用户在本代里对这个会话亲手选过无沙盒」，自动化会话恒被拒；⑤受围栏三档的内置文件操作与引擎按路径的读写盘由内核判定；⑥输出遮盖与凭据保管不依赖派生方式。
 - **Scope 14 Phase 2 的关系**：`ExecutionLifecycleHost` 就是 Phase 2 的同名 SPI 的第一个实现；Phase 2 合包时它的实现从 ui-mac sidecar 模块搬进 `@codepuppy/engine-host`，`util` 的槽位与契约不变。本设计不等 Phase 2。
@@ -498,7 +512,7 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 | R4（R1 取代）档位载体：渲染端仍是每条消息的 agent；引擎端按「调用所在步骤开始时的 agent」与「子会话被子代理调用驱动时冻结的档位」判定，不读会话当前 agent；新增 `codepuppy-unsandboxed` | P-03（2.x 会话级 `switchAgent` + 忙时并入本轮）、P-22；R0 的「只看每条消息的 agent」与 2.x 不符 |
 | R5（R1 修订）子会话继承驱动它的那次子代理调用的档位，在调用期间冻结；不经子代理工具建的子会话受围栏 | P-22；避免排队改档把在途子会话提权 |
 | R6（R1 修订）解除围栏需主进程确认「本代里用户对该根会话亲手登记过无沙盒」，自动化会话恒拒；主进程档位真源 = `networkEgressActivity`，不另建 | P-12、P-20 |
-| R7 运行期放行从「给引擎进程签扩展」改为「推送 profile 修订」，ack 在新工作进程就绪之后，裁后逐条校验存活 | P-10；已在跑的子进程不随之放宽，AC-05 末句交 owner（待决 4） |
+| R7 运行期放行从「给引擎进程签扩展」改为「推送 profile 修订」，ack 在新工作进程就绪之后，裁后逐条校验存活 | P-10；已在跑的子进程不随之放宽，AC-05 末句按 owner 2026-11-30 选 (a)，见 v10 |
 | R8 第三方扩展与 Location 共享进程在类型上只能受围栏 | I-09 原文「强制第三方扩展子进程在任意会话档位下始终运行在沙盒内」 |
 | R9 无沙盒 agent 去掉 `external_directory` 与 `*.env` 询问，保留 `doom_loop`；四处既有白名单认它 | O2；P-21；doom_loop 归 I-70（pending） |
 | R10（R1 修订）无沙盒只把它所跑命令的代理变量还原成用户原值（仅 macOS 启用策略代理时）；进程内 webfetch / websearch 与终端面板维持现状 | P-11；`server.ts:831-835` 同一做法 |
@@ -515,10 +529,10 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 
 **owner 2026-11-30 裁决记录（原话「全部按照你的推荐。」）：**
 
-1. **规格（已授权起草）**：owner 2026-11-30 批准为 I-71 立规格并同批改写 §1 列出的 6 份既有规格中的「全部批准」口径；冻结前仍须完成 `delivery-spec` 落盘。
-2. **新上游接管（已批准）**：owner 2026-11-30 批准新增 `packages/core/src/environment/environment.ts` L3 接管（暂编 ADR-051）及扩展 `tool.ts`、`shell.ts`、`adapter.ts` 三处既有接管范围；实施 PR 落盘 ADR 与登记册。
-3. **待验 U-1..U-4**：S0 实测证据齐之前仍保持 `status: draft`，不提前冻结。
-4. **AC-05 末句（已裁决选 (a)）**：owner 2026-11-30 采纳选项 (a) —— 改写 `SPEC-child-process-write-fence` AC-05 末句为「新开终端与新启动的连接器对新项目立刻生效，已经开着的终端或连接器需新开或重连」；本设计按 (a) 进入 S0 实验与规格落盘。
+1. **规格（已授权起草）**：owner 2026-11-30 批准为 I-71 立规格并同批改写 §1 列出的 6 份既有规格中的「全部批准」口径；已落盘 [SPEC-safety-4tier-scheme-b v0（draft）](../specs/safety-4tier-scheme-b/spec.md) 与上述六份规格修订，新增规格与 UX 仍待 owner 审批。
+2. **新上游接管（已批准）**：owner 2026-11-30 批准新增 `packages/core/src/environment/environment.ts` L3 接管（[ADR-051](../../.claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md)）及扩展 `tool.ts`、`shell.ts`、`adapter.ts` 三处既有接管范围；[ADR-051](../../.claude/rules/adrs/ADR-051-scheme-b-subprocess-sandbox.md) 已落盘 accepted，仅登记接管授权；实施 PR 再改登记册与守卫。
+3. **待验 U-1..U-4**：本次限定 S0 结果见 §2；U-1 仅最小 profile 已测，U-2/U-3/U-4 仍未验证。规格与 UX 未批前继续 `status: draft`，不提前冻结。
+4. **AC-05 末句（已裁决选 (a)）**：owner 2026-11-30 采纳选项 (a) —— 改写 `SPEC-child-process-write-fence` AC-05 末句为「新开终端与新启动的连接器对新项目立刻生效，已经开着的终端或连接器需新开或重连」；本设计按 (a) 已修订 [child-process-write-fence v10](../specs/child-process-write-fence/spec.md) AC-05 与 BR-03；已有进程不静默终止。
 
 **留档**
 

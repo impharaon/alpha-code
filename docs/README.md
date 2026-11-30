@@ -138,7 +138,6 @@ status.
 | `ARCH-alpha-code-2026-09-24-cloud-vision-client-seam` | [architecture/2026-09-24-cloud-vision-client-seam.md](architecture/2026-09-24-cloud-vision-client-seam.md) | 云端识图的客户端半场:凭据从哪来、图走哪条钩子、看不了图的模型怎么被喂(REQ-228 `#1419`) | active |
 | `ARCH-alpha-code-2026-09-24-exa-mcp-failure-signal-recon` | [architecture/2026-09-24-exa-mcp-failure-signal-recon.md](architecture/2026-09-24-exa-mcp-failure-signal-recon.md) | Exa MCP 的失败信号 —— 实读(2026-09-24) | active |
 | `ARCH-alpha-code-2026-09-27-exa-entry-shape-fail-open-recon` | [architecture/2026-09-27-exa-entry-shape-fail-open-recon.md](architecture/2026-09-27-exa-entry-shape-fail-open-recon.md) | Exa 条目形状 × fail-open —— 认得出才说一句,认不出一律放行(2026-09-27) | active |
-| `PLAN-connector-launchers` | [specs/connector-launchers/plan.md](specs/connector-launchers/plan.md) | 固定文件下载、随包运行时、持久准备、连接器呈现和受管调用的分片计划与实施证据。 | active |
 | `⚠️ 缺 id` | [architecture/2026-11-09-1662-l1-engine-host-spike.md](architecture/2026-11-09-1662-l1-engine-host-spike.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [architecture/2026-11-09-1662-permission-reply-measurements.md](architecture/2026-11-09-1662-permission-reply-measurements.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [architecture/2026-11-12-1662-takeover-candidates.md](architecture/2026-11-12-1662-takeover-candidates.md) | ⚠️ 缺 summary | ? |
@@ -286,7 +285,7 @@ status.
 | `⚠️ 缺 id` | [design/2026-08-28-req108-rail-file-viewer/design.md](design/2026-08-28-req108-rail-file-viewer/design.md) | ⚠️ 缺 summary | proposed |
 | `⚠️ 缺 id` | [design/2026-08-28-req140-rail-width/design.md](design/2026-08-28-req140-rail-width/design.md) | ⚠️ 缺 summary | proposed |
 | `⚠️ 缺 id` | [design/2026-08-29-req123-office-extraction/baseline.md](design/2026-08-29-req123-office-extraction/baseline.md) | ⚠️ 缺 summary | proposed |
-| `⚠️ 缺 id` | [design/2026-09-09-req159-process-fence-baseline.md](design/2026-09-09-req159-process-fence-baseline.md) | ⚠️ 缺 summary | accepted |
+| `UI-req159-process-fence-baseline` | [design/2026-09-09-req159-process-fence-baseline.md](design/2026-09-09-req159-process-fence-baseline.md) | REQ-159 进程围栏基线与后续受控项目写扩展的不变量。 | accepted |
 | `⚠️ 缺 id` | [design/2026-09-10-req159-sandbox-disclosure/design.md](design/2026-09-10-req159-sandbox-disclosure/design.md) | ⚠️ 缺 summary | accepted |
 | `⚠️ 缺 id` | [design/2026-09-11-req160-empty-turn-row/design.md](design/2026-09-11-req160-empty-turn-row/design.md) | ⚠️ 缺 summary | accepted |
 | `⚠️ 缺 id` | [design/2026-09-17-req226-custom-provider-keychain-baseline.md](design/2026-09-17-req226-custom-provider-keychain-baseline.md) | ⚠️ 缺 summary | accepted |
@@ -308,15 +307,20 @@ status.
 | `⚠️ 缺 id` | [design/2026-11-09-1662-lane-seams.md](design/2026-11-09-1662-lane-seams.md) | ⚠️ 缺 summary | proposed |
 | `⚠️ 缺 id` | [design/2026-11-09-1668-l6-engine-dependency-inventory.md](design/2026-11-09-1668-l6-engine-dependency-inventory.md) | ⚠️ 缺 summary | proposed |
 | `⚠️ 缺 id` | [design/2026-11-09-1668-l6-ui-stays-alpha.md](design/2026-11-09-1668-l6-ui-stays-alpha.md) | ⚠️ 缺 summary | proposed |
+| `⚠️ 缺 id` | [design/2026-11-18-ui-refresh/audit.md](design/2026-11-18-ui-refresh/audit.md) | ⚠️ 缺 summary | draft |
 | `⚠️ 缺 id` | [design/PAGE-MAP.md](design/PAGE-MAP.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/codepuppy-runtime-authority.md](design/codepuppy-runtime-authority.md) | ⚠️ 缺 summary | draft |
 | `⚠️ 缺 id` | [design/consume-alpha-contracts-v1.plan.md](design/consume-alpha-contracts-v1.plan.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [design/create-upload-manifest-v1.plan.md](design/create-upload-manifest-v1.plan.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [design/current/artifact-workbench/components.md](design/current/artifact-workbench/components.md) | ⚠️ 缺 summary | active |
+| `⚠️ 缺 id` | [design/current/assemble-popup/components.md](design/current/assemble-popup/components.md) | ⚠️ 缺 summary | active |
+| `⚠️ 缺 id` | [design/current/automations/components.md](design/current/automations/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/composer/components.md](design/current/composer/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/conversation-timeline/components.md](design/current/conversation-timeline/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/customization-center/components.md](design/current/customization-center/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/model-picker/components.md](design/current/model-picker/components.md) | ⚠️ 缺 summary | active |
+| `⚠️ 缺 id` | [design/current/onboarding/components.md](design/current/onboarding/components.md) | ⚠️ 缺 summary | active |
+| `⚠️ 缺 id` | [design/current/session-search/components.md](design/current/session-search/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/session-workspace/components.md](design/current/session-workspace/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/settings/components.md](design/current/settings/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/shell-sidebar/components.md](design/current/shell-sidebar/components.md) | ⚠️ 缺 summary | active |
@@ -336,8 +340,9 @@ status.
 | `⚠️ 缺 id` | [design/req236-network-diagnosis.md](design/req236-network-diagnosis.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [design/req236-permissions-and-provenance.md](design/req236-permissions-and-provenance.md) | ⚠️ 缺 summary | draft |
 | `⚠️ 缺 id` | [design/req236-results-and-attachments.md](design/req236-results-and-attachments.md) | ⚠️ 缺 summary | draft |
+| `DESIGN-safety-4tier-scheme-b` | [design/safety-4tier-scheme-b.md](design/safety-4tier-scheme-b.md) | 引擎进程不再给自己套 Seatbelt；改为在引擎进程里装一层「派生地板」，凡是从引擎进程派生的子进程默认以 `sandbox-exec -p <当前 profile>`（profile 只走参数，不落任何可写盘）套上与今天同一份引擎围栏；只有「全部批准（无沙盒）」会话里白名单内置交互工具（shell/read/write/edit/patch/glob/grep）的执行，经主进程确认后才不套。执行来源以调用级作用域显式传给这几个工具，跨过 Promise 插件包装时由不可伪造句柄恢复，其余工具与内部钩子一律清空。受围栏档的内置文件操作与引擎进程里一切按路径读写盘的 FSUtil 调用交给受围栏文件工作进程（内核判定，不写 TypeScript 路径替身）。第三方扩展子进程在类型上只能受围栏；无人值守自动化由主进程拒绝。新增一处上游接管（core environment.ts 的驱动分派），扩展三处既有接管（core tool.ts、core shell.ts、plugin promise/adapter.ts），新增一处构建期模块替换（FSUtil，L1）。 | draft |
 | `⚠️ 缺 id` | [design/system/color.md](design/system/color.md) | ⚠️ 缺 summary | active |
-| `⚠️ 缺 id` | [design/system/components.md](design/system/components.md) | ⚠️ 缺 summary | active |
+| `UI-component-library` | [design/system/components.md](design/system/components.md) | Code Puppy component sources, variants and states | active |
 | `⚠️ 缺 id` | [design/system/contributing.md](design/system/contributing.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/system/patterns.md](design/system/patterns.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/system/principles.md](design/system/principles.md) | ⚠️ 缺 summary | active |
@@ -373,20 +378,21 @@ status.
 | `PLAN-1662-opencode2-parity` | [specs/1662-opencode2/plan-parity.md](specs/1662-opencode2/plan-parity.md) | alpha-code#1662 对账遗留的九项行为(web search 失败诚实与「没搜 / 没搜到」、三档权限矩阵与两条委派入口、长期记忆接缝、云连接器凭据现读、平台凭据错误不重试、改名后的三条续写、停止释放待审批回合、web search 副本普查与账户态工具表合成)逐项在 2.x 上补证明或实测报告;外加六个仍指向已删 v1 引擎的测试移植到 2.x 宿主 | active |
 | `PLAN-1662-opencode2-project-config` | [specs/1662-opencode2/plan-project-config.md](specs/1662-opencode2/plan-project-config.md) | alpha-code#1662 跟进(lane/1662-project-config)——项目 `.codepuppy/codepuppy.jsonc` 的四个缺陷:同意后项目 agent 的权限规则不生效、JSONC 读法改坏字符串、项目 MCP 字段丢失或形状不对、项目 agent 的旧 provider id 不改名 | active |
 | `PLAN-1662-opencode2` | [specs/1662-opencode2/plan.md](specs/1662-opencode2/plan.md) | alpha-code#1662 各实施线的分段计划;目前含 L4(#1666)Unit B(具名失败原因到桌面)与 Unit C(MCP 与内置重名、子任务与附件、命令模型优先级、工具网络失败标记);以及整合 Unit 1(真策略进 ext、登记册握满、引擎开启回合的审阅 diff、接缝文档补记) | active |
-| `SPEC-account-balance-presentation` | [specs/account-balance-presentation/spec.md](specs/account-balance-presentation/spec.md) | 账户面板按订阅与余额显示真实状态，按历史条文与实际证明登记范围。 | approved |
+| `SPEC-account-balance-presentation` | [specs/account-balance-presentation/spec.md](specs/account-balance-presentation/spec.md) | 账户面板按订阅与余额显示真实状态；付款或消耗之后不重新登录就显示当前值（v2）；按历史条文与实际证明登记范围。 | approved |
 | `SPEC-agent-approved-extension-install` | [specs/agent-approved-extension-install/spec.md](specs/agent-approved-extension-install/spec.md) | 目录查询、授权确认、安装状态和当前会话中后续使用。 | approved |
 | `SPEC-atomic-extension-lifecycle` | [specs/atomic-extension-lifecycle/spec.md](specs/atomic-extension-lifecycle/spec.md) | 扩展安装失败可恢复且不会留下半装状态，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-bounded-artifact-preview` | [specs/bounded-artifact-preview/spec.md](specs/bounded-artifact-preview/spec.md) | 常见产物按安全边界预览，超限有明确说明，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `PLAN-build-identity` | [specs/build-identity/plan.md](specs/build-identity/plan.md) | alpha-code#237 一段:账户浮层版本行可点复制一行构建身份,非正式发布包带标记 | active |
 | `SPEC-build-identity` | [specs/build-identity/spec.md](specs/build-identity/spec.md) | 报问题时能复制准确的构建身份，验收边界来自原始需求。 | approved |
 | `SPEC-byok-output-limits` | [specs/byok-output-limits/spec.md](specs/byok-output-limits/spec.md) | 自带密钥的模型按自己的实测上限输出，保留历史条款、有效裁决和交付证据边界。 | approved |
-| `DESIGN-child-process-write-fence` | [specs/child-process-write-fence/design.md](specs/child-process-write-fence/design.md) | 保留 v4 冻结裁决；v5 经 R1 修正受保护的 Homebrew 安装身份、helper 单次叶授权与 main 自有执行计划后冻结，保留围栏外执行的已知残留。 | frozen |
-| `SPEC-child-process-write-fence` | [specs/child-process-write-fence/spec.md](specs/child-process-write-fence/spec.md) | 连接器与语言服务的子进程也受写入范围约束，保留历史条款、有效裁决和交付证据边界。 | approved |
-| `SPEC-engine-config-fence` | [specs/engine-config-fence/spec.md](specs/engine-config-fence/spec.md) | 被围栏的进程树写不进决定「运行什么程序、哪些工具不问就放行、凭据交给谁」的配置位置；引擎不采用引擎库里三类跨回合的放行记录；写者改在主进程；计划文件改存引擎数据目录。 | approved |
-| `SPEC-stored-credentials-fence` | [specs/stored-credentials-fence/spec.md](specs/stored-credentials-fence/spec.md) | 被围栏的进程树读不到、拷不走、挪不走、改不了 Code Puppy 存在本机的凭据文件；引擎只从主进程交来的内存表取值；改写配置把凭据引到别处由 SPEC-engine-config-fence 关闭。 | approved |
+| `DESIGN-child-process-write-fence` | [specs/child-process-write-fence/design.md](specs/child-process-write-fence/design.md) | 保留既有围栏、Homebrew 与 Cargo 裁决；v4.2 将 Go 的 GOPATH/sumdb 缓存迁入应用数据，并固定原生 GOBIN，保持全局安装目标与校验语义；v4.4 让 Homebrew 节点只能由实际执行到的语法叶领取；v4.5 以 PID 加进程启动时间认定根 Shell，跨 exec 不变；v6 增量（SPEC v7，I-55）从命令报错里认出被拦的完整路径，经同一张 external_directory 卡与 R4 事后放行，R6 增 ineligible 与 realDirectory；R1 修订补上取消撤回、合并拒绝传递、后台完成路径与按完整调用键记录；v7 增量（SPEC v8，I-56）让直接位于主目录下、此刻还不存在的那一个路径经同一张卡获准：一份批准范围判定供 R6/R4/tracker/planner 共用，扩展直接签给不存在的路径（真 sandbox-exec 探针证实），不预建，换代以 subpath 携带；v8 增量（SPEC v9，I-58）让文档用的 LibreOffice 程序目录对整棵围栏树拒写：暂存副本挪进程序目录，一条 subpath 走既有的 main 自有程序身份通道（planProtectedLocations + renderConfigFence），R6 由此答 protected，两个入口都不出卡；作业目录照旧可写，真 sandbox-exec 与真 LibreOffice 探针证实。 | frozen |
+| `PLAN-child-process-write-fence` | [specs/child-process-write-fence/plan.md](specs/child-process-write-fence/plan.md) | INT-safety 项目可写增量的文件、提交顺序、风险和 AC-05 至 AC-08 的正反验据。 | active |
+| `SPEC-child-process-write-fence` | [specs/child-process-write-fence/spec.md](specs/child-process-write-fence/spec.md) | 连接器与语言服务的子进程也受写入范围约束；用户亲手打开的项目当场可写、不重启引擎（v2）；包管理器安装依赖、批准过的项目外文件夹、全局安装与用户级配置文件在围栏下可用（v4）；命令运行中被拦下、报错写出了被拦位置的写入，事后弹出同一张批准卡（v7）；直接在主目录下新建的那一个文件夹或文件可经同一张卡批准（v8）；文档用的 LibreOffice 运行时助手改不了（v9）；保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-cloud-job-desktop-notifications` | [specs/cloud-job-desktop-notifications/spec.md](specs/cloud-job-desktop-notifications/spec.md) | 用户能收到任务结果并在桌面设置里关闭通知。 | approved |
 | `PLAN-cloud-job-form-preflight` | [specs/cloud-job-form-preflight/plan.md](specs/cloud-job-form-preflight/plan.md) | alpha-code#1686 一段:拷入 AccountStatusV1、主进程只读预检 IPC、组件库卡片与名称 — 值列表(账户弹层改用)、两种发送框的预检区与按钮行右移 | active |
 | `DESIGN-connector-launchers` | [specs/connector-launchers/design.md](specs/connector-launchers/design.md) | 统一连接器启动器与固定文件准备；v2 接纳两平台文档 Node 读取及受管第一方 MCP 的运行期按 ID 准备，核验声明身份与逐调用进度归属。 | frozen |
+| `PLAN-connector-launchers` | [specs/connector-launchers/plan.md](specs/connector-launchers/plan.md) | 固定文件下载、随包运行时、持久准备、连接器呈现和受管调用的分片计划与实施证据。 | active |
+| `SPEC-connector-launchers` | [specs/connector-launchers/spec.md](specs/connector-launchers/spec.md) | 用户安装连接器后，不用自己装 Python、Node 或别的开发工具就能连上；连不上时应用先自己处理，处理不了的写明原因并给一个动作，或交给助手排查。 | approved |
 | `SPEC-connector-workspace-following` | [specs/connector-workspace-following/spec.md](specs/connector-workspace-following/spec.md) | 连接器跟随当前会话所在项目目录，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-context-injection-budgets` | [specs/context-injection-budgets/spec.md](specs/context-injection-budgets/spec.md) | 应用注入的对话内容有明确大小上限，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-conversation-overlays` | [specs/conversation-overlays/spec.md](specs/conversation-overlays/spec.md) | 统一对话浮层交互，并让用户批准工具时还能翻看时间线。 | approved |
@@ -396,8 +402,13 @@ status.
 | `SPEC-desktop-navigation` | [specs/desktop-navigation/spec.md](specs/desktop-navigation/spec.md) | 新对话、项目切换和搜索入口真正可用，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-document-authoring-guidance` | [specs/document-authoring-guidance/spec.md](specs/document-authoring-guidance/spec.md) | 文档任务使用完整的产出质量指导，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `DESIGN-document-output-quality` | [specs/document-output-quality/design.md](specs/document-output-quality/design.md) | 固定引入 Anthropic 技能并适配随包运行环境，以 LibreOffice、PDFium 和内置 Chromium 生成自检图；复用固定文件下载与云端识图，归并 Excel 操作，保留中文模板和离线成品。 | frozen |
+| `PLAN-document-output-quality` | [specs/document-output-quality/plan.md](specs/document-output-quality/plan.md) | 列出八个交付切片，细化前三片的技能许可、制作环境与模板、LibreOffice 准备及固定文件接入。 | active |
+| `SPEC-document-output-quality` | [specs/document-output-quality/spec.md](specs/document-output-quality/spec.md) | 用户让助手做 Word、Excel、PPT、PDF、网页或设计类成品，助手按成熟的做法生成，生成后自己看一遍成品并修一轮，交到用户手里的是版面完整、中文正常的文件。 | approved |
+| `PLAN-domestic-cloud-connectivity` | [specs/domestic-cloud-connectivity/plan.md](specs/domestic-cloud-connectivity/plan.md) | alpha-work#159 的 alpha-code 桌面切片：改动顺序、相关检查、运行中故障与路线文件围栏的证据；跨仓规格和设计只链接。 | active |
 | `SPEC-draft-to-session` | [specs/draft-to-session/spec.md](specs/draft-to-session/spec.md) | 未发送草稿可在正式路由里转成对话，保留历史条款、有效裁决和交付证据边界。 | approved |
-| `DESIGN-engine-config-fence` | [specs/engine-config-fence/design.md](specs/engine-config-fence/design.md) | INT-safety I-13:围栏末尾只拒写的 CF 块(Code Puppy 状态根、合成的引擎配置、登录 shell 环境快照、端点钉选、连接记录、界面设置存储、引擎全局配置目录、整个 ~/.opencode、工具策略文档)连同真实目标与上级目录节点;运行期放行认得 CF;删 W10/W19 两个 shell 出口;计划目录移到引擎数据目录、整个 ~/.opencode 受保护;原围栏内写者移到主进程;引擎库里已存批准、会话行放行规则与 wellknown 缓存文档不再生效 | approved |
+| `DESIGN-engine-config-fence` | [specs/engine-config-fence/design.md](specs/engine-config-fence/design.md) | 围栏 profile 最末加一块只拒写的 CF(一张封闭清单:Code Puppy 状态根、合成的引擎配置目录、登录 shell 环境快照与密钥环境文件、端点钉选、连接记录、界面设置存储、引擎全局配置目录、整个 ~/.opencode、主目录级 opencode.json、工具策略文档),连同各自真实目标与每一级上级目录节点;运行期放行的解析器认得 CF,放行判定扣掉拒写位置;W2/W6/W10/W16/W19 行删掉;计划助手的计划目录改到引擎数据目录(接管上游 plan.ts 的路径一行,owner 2026-11-20 选定),谁都不再建 ~/.opencode;原来在围栏里写这些位置的写者(合成显式文件与模型底表、种子 codepuppy.jsonc、显式文件监听、ext 的工具策略写入)改在主进程,工具策略写入复用既有 codepuppy.* 窄消息;引擎库里三类会让授权或配置活过本回合的记录(已存批准、会话行上的放行规则、wellknown 缓存文档)在引擎装载时不再生效;用户无感 | approved |
+| `PLAN-engine-config-fence` | [specs/engine-config-fence/plan.md](specs/engine-config-fence/plan.md) | 片 ①:引擎不再采用引擎库里的项目级已存批准、会话行上的 allow / ask 规则与 wellknown 缓存的配置文档(L1–L3),只改两个已接管的引擎文件;片 ②——受保护配置集渲染进围栏 profile 末尾，运行期放行认得拒写块，资格判定拦受保护位置之内，围栏内写者移到主进程；片 ④——计划文件移到引擎数据目录(接管上游 plan.ts 的路径一值)，`~/.opencode` 整个受保护、谁都不建，删 W16；片 ③——工具策略改写由主进程经既有窄消息执行，工具策略目录进受保护集(CF-11);其余各片另起一节。 | active |
+| `SPEC-engine-config-fence` | [specs/engine-config-fence/spec.md](specs/engine-config-fence/spec.md) | 受围栏执行单元写不进决定「运行什么程序、哪些工具不问就放行、凭据交给谁」的配置位置；引擎不再采用引擎库里三类会让放行或配置活过本回合的记录；原来在围栏内写这些位置的写者改在主进程；用户自己的流程不变；计划文件改存到引擎数据目录。 | approved |
 | `PLAN-error-message-lifetime` | [specs/error-message-lifetime/plan.md](specs/error-message-lifetime/plan.md) | alpha-code#1687 两段:弹出提示的去留与同因合并;未恢复问题入口与启动静默 | active |
 | `SPEC-error-message-lifetime` | [specs/error-message-lifetime/spec.md](specs/error-message-lifetime/spec.md) | 桌面端用户看到的报错,恢复了就自己消失,没恢复的收进一个安静的入口,启动时不再冒出一堆 | approved |
 | `SPEC-extension-environments` | [specs/extension-environments/spec.md](specs/extension-environments/spec.md) | 开发、测试与正式扩展状态相互隔离，保留历史条款、有效裁决和交付证据边界。 | approved |
@@ -410,6 +421,8 @@ status.
 | `SPEC-local-cloud-task-routing` | [specs/local-cloud-task-routing/spec.md](specs/local-cloud-task-routing/spec.md) | 助手根据任务选择本机或云端处理，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-local-memory` | [specs/local-memory/spec.md](specs/local-memory/spec.md) | 本机记忆可查看、修改、删除并按项目用于对话，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `PLAN-local-plugin-install` | [specs/local-plugin-install/plan.md](specs/local-plugin-install/plan.md) | 片 1 桌面部分：目录包合并展示、整包启停、安装授权说明及装后凭据操作的改动顺序和行为证据 | active |
+| `DESIGN-local-session-artifacts` | [specs/local-session-artifacts/design.md](specs/local-session-artifacts/design.md) | 右栏「产物」在云端任务结果之外，列出助手在本次对话(含子代理会话)里用第一方 Office 工具或引擎 write/patch 写成的文档;来源只读引擎已持久化的消息 part，不新建记录;打开走文件面板现成的查看器;文件挪走或删掉时如实显示「文件缺失」 | draft |
+| `PLAN-local-session-artifacts` | [specs/local-session-artifacts/plan.md](specs/local-session-artifacts/plan.md) | 一段交付:右栏「产物 → 本次对话」列出助手在本对话(含子代理会话)里于本机写成的文档,和云端结果并列 | active |
 | `SPEC-office-content-preview` | [specs/office-content-preview/spec.md](specs/office-content-preview/spec.md) | Office 文件内容可在应用内安全查看，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-office-layout-preview` | [specs/office-layout-preview/spec.md](specs/office-layout-preview/spec.md) | Office 文件在隔离预览里显示真实版式，按历史条文与实际证明登记范围。 | approved |
 | `SPEC-opencode-generation-switch` | [specs/opencode-generation-switch/spec.md](specs/opencode-generation-switch/spec.md) | 升级引擎后保留当前桌面体验与整体撤回能力，保留历史条款、有效裁决和交付证据边界。 | approved |
@@ -421,7 +434,7 @@ status.
 | `PLAN-permission-risk-display` | [specs/permission-risk-display/plan.md](specs/permission-risk-display/plan.md) | #1314 的实施计划:风险标签组件进组件库,批准面板与能力授权框共用;只做呈现,分类器不动 | active |
 | `SPEC-permission-risk-display` | [specs/permission-risk-display/spec.md](specs/permission-risk-display/spec.md) | 用户在授权时能看出动作的风险档位，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `PLAN-plugin-helper-and-hub` | [specs/plugin-helper-and-hub/plan.md](specs/plugin-helper-and-hub/plan.md) | 切片 A 的 Claude 来源、统一安装入口、对话安装与时间线证据，以及对切片 H 的接缝依赖 | active |
-| `DESIGN-plugin-package-v2-and-config-4layer` | [specs/plugin-package-v2-and-config-4layer/design.md](specs/plugin-package-v2-and-config-4layer/design.md) | 桌面 userData 收成四层(settings.json / config.jsonc / credentials/ / state+cache+runtimes),凭据不再明文落登录令牌;21 套扩展存储收成主进程独占的 SQLite WAL 账本 state/packages.db 与只读包目录,安装 / 卸载各是一次真事务;插件包格式 = 现有 PluginPackage 文法迁入 @codepuppy/kernel 升为 PluginPackageV2;目录发布端只发一份按现有签名链签的 v2 目录(第 2 轮审查后修订) | draft |
+| `DESIGN-plugin-package-v2-and-config-4layer` | [specs/plugin-package-v2-and-config-4layer/design.md](specs/plugin-package-v2-and-config-4layer/design.md) | 桌面 userData 收成四层(settings.json / config.jsonc / credentials/ / state+cache+runtimes),凭据只进 credentials/ 且不再有明文登录令牌;21 套扩展存储收成主进程独占的一份 SQLite WAL 账本 state/packages.db 加按内容寻址的只读包目录,安装 / 更新 / 启停 / 卸载各是一次真事务;插件包格式 = 现有 PluginPackage 文法整体迁入 @codepuppy/kernel 并升为 PluginPackageV2,适配器随迁;alpha-web 只发一份按现有签名链签的 PluginPackageV2 目录,经 vendored 内核校验,不再钉 alpha-code 主进程源码 | draft |
 | `PLAN-project-agent-fields` | [specs/project-agent-fields/plan.md](specs/project-agent-fields/plan.md) | alpha-code#1700 一段 —— 项目助手的 disable、temperature、top_p、steps(maxSteps)、hidden、color、variant 在 OpenCode 2 上生效,用不上的字段记一行日志,写坏的条目整条不装(tools 已由 | active |
 | `SPEC-project-agent-fields` | [specs/project-agent-fields/spec.md](specs/project-agent-fields/spec.md) | 项目文档里给 agent 写的 disable、tools、temperature 等字段在新引擎上重新生效,用不上的字段有记录可查 | approved |
 | `PLAN-project-consent-store` | [specs/project-consent-store/plan.md](specs/project-consent-store/plan.md) | #1709 一段:项目扩展的信任只认用户在确认框里的决定,记录存在 Code Puppy 自己的状态目录,项目目录里的任何文件都不再算数 | active |
@@ -435,15 +448,20 @@ status.
 | `SPEC-resident-project-watchers` | [specs/resident-project-watchers/spec.md](specs/resident-project-watchers/spec.md) | 长期使用项目时监听与内存保持受控，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-responsive-session-rail` | [specs/responsive-session-rail/spec.md](specs/responsive-session-rail/spec.md) | 右栏可以调宽并为聊天区保留空间，按历史条文与实际证明登记范围。 | approved |
 | `SPEC-route-manifest-authority` | [specs/route-manifest-authority/spec.md](specs/route-manifest-authority/spec.md) | 应用导航由一份页面清单决定，保留历史条款、有效裁决和交付证据边界。 | approved |
-| `DESIGN-secrets-usable-not-visible` | [specs/secrets-usable-not-visible/design.md](specs/secrets-usable-not-visible/design.md) | 消费规格 v3；实时输出按匹配前缀保留尾部，故障终态只留隐藏说明；统一 ANSI、env 逐次写回和凭据字段规则，R2 修正后冻结。 | frozen |
+| `SPEC-safety-4tier-scheme-b` | [specs/safety-4tier-scheme-b/spec.md](specs/safety-4tier-scheme-b/spec.md) | 用户按会话选择只读、请求审批、自动或无沙盒执行，无需重启；自动化与扩展保持沙盒边界，密钥输出继续遮盖。 | draft |
+| `DESIGN-secrets-usable-not-visible` | [specs/secrets-usable-not-visible/design.md](specs/secrets-usable-not-visible/design.md) | v3.6 冻结：消费规格 v7——应用登记过的平台凭据值取自引擎进程内凭据表，按 env 凭据名变量的同一单位并入 SecretFiles 的保留集合，读、命令输出（含实时段）、连接器结果、审批卡与记录同一处遮盖，读到的值保留至 Location 释放；主进程写入凭据存放点后发有回执的整表推送，回执即登记完成，连接器启用生效与保存返回各自等它、停用不等；两处匹配循环复用下一命中位置（R1 修订）。v3.5 冻结内容不变：命令里字面写出的项目外名单文件在 Shell create.before 登记、capture start 读出，第一段输出起遮盖；项目外按项目规则命中的名单文件经 match 认定、读过后计入采集；env 只取凭据名变量与值里内嵌的连接地址密码；值里凭据名键的 key=value 段同样只遮其值；写回按位置换回每个遮盖符。SC-01/SC-02 与两处引擎授权不变。 | frozen |
 | `PLAN-secrets-usable-not-visible` | [specs/secrets-usable-not-visible/plan.md](specs/secrets-usable-not-visible/plan.md) | 五段实施；①②③及 SC-02 已核，④按 v3.3 接同一回调内流式发布与终态收口，⑤规划真引擎全部 AC。 | active |
+| `SPEC-secrets-usable-not-visible` | [specs/secrets-usable-not-visible/spec.md](specs/secrets-usable-not-visible/spec.md) | 项目里和电脑上的密钥文件，程序照常使用；助手读不到其中的值，命令输出里出现时先遮盖；「自动（项目内沙盒）」档读项目外的文件不再询问；应用里登记过的凭据值出现在任何文件或输出里也遮盖（v7）。 | approved |
 | `SPEC-session-results-workspace` | [specs/session-results-workspace/spec.md](specs/session-results-workspace/spec.md) | 会话右栏统一查看文件、产物和修改，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-startup-model-availability` | [specs/startup-model-availability/spec.md](specs/startup-model-availability/spec.md) | 启动时及时出现可用模型且不显示虚假失败，保留历史条款、有效裁决和交付证据边界。 | approved |
-| `DESIGN-stored-credentials-fence` | [specs/stored-credentials-fence/design.md](specs/stored-credentials-fence/design.md) | 凭据文件留在原处;围栏对 Code Puppy 的凭据存放点与崩溃转储目录一律拒读拒写,连同它们的真实目标,并禁止改名其上的每一级目录(profile 最后的文件规则);引擎进程的值只来自主进程:启动消息带全表,续期后推全表,每次引擎配置装载各自向主进程拉全表再解析,只在一张封闭清单的凭据位置代入(内联文档 / 同名连接器条目);主进程不替别名读凭据;经可写引擎配置改变交付去向的一类残留由 INT-safety I-13 关闭;配置里的 {file:} 引用一字不变;用户无感 | approved |
+| `DESIGN-stored-credentials-fence` | [specs/stored-credentials-fence/design.md](specs/stored-credentials-fence/design.md) | 凭据文件留在原处;围栏对 Code Puppy 的凭据存放点与崩溃转储目录一律拒读拒写,连同它们的真实目标,并禁止改名其上的每一级目录(profile 最后的文件规则);引擎进程的值只来自主进程:启动消息带全表,续期后推全表,每次引擎配置装载各自向主进程拉全表再解析,只在一张封闭清单的凭据位置代入(内联文档 / 同名连接器条目);主进程不替别名读凭据;经可写引擎配置改变交付去向的一类残留由 INT-safety I-13 关闭;配置里的 {file:} 引用一字不变;用户无感;(2026-11-30 同步)连接器存放点写入后另有一种有回执的整表推送,供结果遮盖用,由 DESIGN-secrets-usable-not-visible v3.6 决定 | approved |
+| `PLAN-stored-credentials-fence` | [specs/stored-credentials-fence/plan.md](specs/stored-credentials-fence/plan.md) | 三片，各自单独成 PR、各自留下可用的产品。片 ①——主进程直接应用连接器时不替别名读凭据(AC-04)；片 ②——引擎与 ext 只从主进程交来的内存表取凭据(启动种子、续期推送、装载前拉取、封闭位置代入，AC-02 功能部分、AC-05)；片 ③——围栏 profile 末尾加 C1，凭据存放点拒读拒写、上级目录拒写(AC-01、AC-03、AC-02 「不从盘读」、D11)。 | active |
+| `SPEC-stored-credentials-fence` | [specs/stored-credentials-fence/spec.md](specs/stored-credentials-fence/spec.md) | 受围栏执行单元读不到、拷不走、挪不走、改不了 Code Puppy 存在本机的凭据文件；引擎只从主进程交来的内存表取值；模型、连接器、登录与运行中增删密钥照常；改写围栏内可写的引擎配置把凭据引到别处这一类不在本规格内，由 INT-safety I-13 关闭。 | approved |
 | `SPEC-timeline-artifact-links` | [specs/timeline-artifact-links/spec.md](specs/timeline-artifact-links/spec.md) | 对话中的本地产物可以直接打开右栏预览，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-tool-card-provenance` | [specs/tool-card-provenance/spec.md](specs/tool-card-provenance/spec.md) | 工具卡按真实来源展示调用并保护敏感字段，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-tool-inventory-identity` | [specs/tool-inventory-identity/spec.md](specs/tool-inventory-identity/spec.md) | 工具清单和授权身份随实际来源变化，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `DESIGN-tool-network-egress` | [specs/tool-network-egress/design.md](specs/tool-network-egress/design.md) | 共享策略代理按运行工具集合投递对话卡片，由 main 判定档位、保管站点授权与放行记录，并按系统代理建立上游隧道。 | frozen |
+| `PLAN-tool-network-egress` | [specs/tool-network-egress/plan.md](specs/tool-network-egress/plan.md) | 分两片交付对话联网增量；本轮展开卡片、站点记忆、即时撤销和模型说明的文件、顺序、风险与证明。 | active |
 | `SPEC-tool-network-egress` | [specs/tool-network-egress/spec.md](specs/tool-network-egress/spec.md) | 本机工具只连接获准的网络目的地，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-tool-permission-policy` | [specs/tool-permission-policy/spec.md](specs/tool-permission-policy/spec.md) | 用户可按来源、服务和工具设置停用、询问或允许，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-tool-policy-settings` | [specs/tool-policy-settings/spec.md](specs/tool-policy-settings/spec.md) | 用户在设置里管理并保存工具权限，保留历史条款、有效裁决和交付证据边界。 | approved |
@@ -462,6 +480,7 @@ status.
 | `PLAN-upstream-upgrade-readiness-i08` | [specs/upstream-upgrade-readiness/plan-i08.md](specs/upstream-upgrade-readiness/plan-i08.md) | INT-upstream-upgrade-readiness I-08 的隔离一半——ext、ui-mac 与 core / schema / plugin / ai 里的 Code Puppy 测试,在任何模块求值之前就把 HOME、XDG_*、OPENCODE_DB、TMPDIR 指进新建的临时根;每个包一条守卫测试 | active |
 | `PLAN-upstream-upgrade-readiness-i09` | [specs/upstream-upgrade-readiness/plan-i09.md](specs/upstream-upgrade-readiness/plan-i09.md) | INT-upstream-upgrade-readiness I-09 的两段计划:旧名例外登记表改按内容定位(不再按行号);闸门文件登记簿的写回模式能处理已删文件,并把本分支的两道登记闸带回全绿 | active |
 | `PLAN-upstream-upgrade-readiness` | [specs/upstream-upgrade-readiness/plan.md](specs/upstream-upgrade-readiness/plan.md) | INT-upstream-upgrade-readiness 先做批(I-02、I-03、I-08、I-09)的分段计划;目前含 I-03 上游行为探针 | active |
+| `PLAN-video-understanding` | [specs/video-understanding/plan.md](specs/video-understanding/plan.md) | alpha-code 的 D1–D5 交付切片，以及 D1 媒体附件、D2 完整本机处理与持久结果的文件、顺序、风险和证明。 | active |
 | `SPEC-visible-update-state` | [specs/visible-update-state/spec.md](specs/visible-update-state/spec.md) | 检查更新的状态与重启安装入口可见，按历史条文与实际证明登记范围。 | approved |
 | `SPEC-windows-renderer-origins` | [specs/windows-renderer-origins/spec.md](specs/windows-renderer-origins/spec.md) | Windows 界面只能读取受准许的服务来源，保留历史条款、有效裁决和交付证据边界。 | approved |
 | `SPEC-word-layout-and-typography` | [specs/word-layout-and-typography/spec.md](specs/word-layout-and-typography/spec.md) | 生成的 Word 有正确中文字体、标题与纸张设置，保留历史条款、有效裁决和交付证据边界。 | approved |

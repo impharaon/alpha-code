@@ -371,3 +371,9 @@ A/B 生产切根因此未执行；C/D 接线依赖同一结构及顺序，未发
 | `packages/ui-mac/test-live/packaged-natives/packaged-engine-natives.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
 | `packages/util/src/codepuppy-bootstrap.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
 | `scripts/old-name-exceptions.tsv` | 改变事实后的真实样本、精确写点/旧名或权威登记机械同步。 |
+
+### 2026-11-30 独立审计修复：历史 C1 名称
+
+依据 Claude Opus 审计 `2d2ccf52-0e50-450d-bade-21f301b9ae33` 与本轮修复指令：已合并 `origin/alpha` 的 S9 Scheme B / kernel，merge `4caa74695e`。保留 S14 independent roots、main-only G4 和 S9 spawn floor / file worker；合并验证 `bun test src/main/process-fence-profile.test.ts src/main/server.test.ts` 114 pass / 1 skip，ui-mac typecheck exit 0。
+
+Major 负臂提交 `2bc28e96f6`：`bun test src/main/process-fence-credential-stores.test.ts -t 'current and historical legacy'` exit 1，`alpha-secrets` 缺少 deny-only 行。修复从命名迁移权威映射增加 L 下六个历史名称，全部 `table: false`；同文件全跑 4 pass，12 个现行/历史位置全部在 C1 且凭据表不含 L 项。

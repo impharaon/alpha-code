@@ -29,6 +29,7 @@ import * as path from "node:path"
 import type { CodePuppyCredentialEntry } from "@opencode/util/codepuppy-credentials"
 import { BYOK_ADAPTERS } from "./byok-adapters"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { LEGACY_USER_DATA } from "./naming-migration-map"
 
 const SECRET_DIR = USER_DATA_LAYOUT.secrets
 
@@ -224,7 +225,8 @@ export function credentialStores(input: { userDataPath: string; officialRuntimeP
     { path: at(USER_DATA_LAYOUT.byokKeys), kind: "file", table: false },
     { path: at(CRASH_DUMPS_DIR), kind: "dir", table: false },
     { path: at(USER_DATA_LAYOUT.migrations), kind: "dir", table: false },
-    ...(input.legacyUserDataPath ? [USER_DATA_LAYOUT.secrets, USER_DATA_LAYOUT.mcpSecrets, USER_DATA_LAYOUT.envFile, USER_DATA_LAYOUT.auth, USER_DATA_LAYOUT.pkce, USER_DATA_LAYOUT.byokKeys].map((name, index) => ({ path: path.join(input.legacyUserDataPath!, name), kind: index < 2 ? "dir" as const : "file" as const, table: false as const })) : []),
+    ...(input.legacyUserDataPath ? (["secrets", "mcpSecrets", "envFile", "auth", "pkce", "byokKeys"] as const).flatMap(key =>
+      [USER_DATA_LAYOUT[key], LEGACY_USER_DATA[key]].map(name => ({ path: path.join(input.legacyUserDataPath!, name), kind: key === "secrets" || key === "mcpSecrets" ? "dir" as const : "file" as const, table: false as const }))) : []),
     ...(input.officialRuntimeParent ? [{ path: input.officialRuntimeParent, kind: "dir" as const, table: "connector-by-run" as const }] : []),
   ]
 }

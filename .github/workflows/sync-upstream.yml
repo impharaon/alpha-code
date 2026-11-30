@@ -25,15 +25,19 @@
 # `.git/config` and push/exfiltrate with it. This job now has NO push credential at
 # all — `permissions: contents: read`, no `secrets.SYNC_TOKEN` reference anywhere in
 # this file, and every `actions/checkout` carries `persist-credentials: false`. It
-# does the merge, runs every guard/tripwire and the engine smoke test, and — only if
-# all of that succeeds — packages the resulting `dev`/`alpha` commits into an
-# immutable git-bundle artifact. It never pushes anything itself.
+# does the merge, then — `#1860`, before any step runs code from the merged tree
+# (the only earlier install is the lockfile regeneration, with `--ignore-scripts`) —
+# packages the resulting `dev`/`alpha` commits into an immutable git-bundle artifact,
+# records its sha256 and uploads it; only then does it run the tripwires, the engine
+# smoke test, the upstream probes and the authority gates. It never pushes anything
+# itself.
 #
 # The privileged half lives in `sync-upstream-push.yml`: a separate workflow, with
 # `contents: write` and the short-lived push token, triggered by `workflow_run` only
 # after this job reports `success` (i.e. only after every guard/smoke step passed).
-# It downloads the bundle this job produced, verifies it, and pushes the exact
-# commits validated here — it never executes any code from the merged tree, so the
+# It downloads the bundle this job produced, checks it against upstream `dev` HEAD
+# (`git ls-remote`) and a merge it recomputes from its own `alpha` checkout, and
+# pushes the exact commits — it never executes any code from the merged tree, so the
 # push credential is never in the same process as untrusted code.
 name: sync-upstream
 
@@ -234,7 +238,9 @@ jobs:
             # 这一步的 run 体、在真 git 仓上跑它本体。
             git add -A
             git commit --no-edit
-            bun install
+            # `#1860`(SEC):这是推送包打出来之前唯一一次 install,只为重生 lockfile —— 不许跑任何依赖的安装脚本
+            # (那是上游代码;它跑过之后,本 job 之后打的任何东西都不能再信)。
+            bun install --ignore-scripts
             # 上面 `--theirs` 取的是上游的 bun.lock,它不含 alpha 的 workspace 包 —— 只有结束合并之后
             # 的这次 install 才按最终这棵树重生它。变了就单独落一个提交,否则这次 sync
             # 会把一份对不上的 lockfile 推上 alpha。
@@ -284,6 +290,54 @@ jobs:
           fi
           echo "Merge left all ${#paths[@]} takeover paths unchanged."
 
+      # `#899` / `#1860`(SEC):产出**不可变**的推送候选 —— 把这次合并出来的 `dev`/`alpha` 提交打包成 git bundle,
+      # 记下它的 sha256,并**立刻**上传。这一步与上传排在任何执行合并后树里代码的步骤(锚点测试、引擎冒烟、
+      # 上游探针、权威判官与证明)**之前**:那些步骤跑的是上游代码,跑过之后这台机器上的一切(含 .git 与这份包)
+      # 都可能被改。之后哪一步红,本 run 就不是 success,推送 workflow 不会动它;推送阶段还会独立重算一遍
+      # (上游 dev HEAD + 重新合并,见 scripts/sync-upstream-verify-candidate.sh),不靠这里的任何东西。
+      # 范围严格限定在这次 sync 新增的提交(排除 sync 开始前 origin 已有的历史)。
+      # 行为闸:packages/ui-mac/src/main/sync-upstream-takeover-isolation.test.ts。
+      - name: Build sync bundle artifact
+        id: bundle
+        run: |
+          NEW_ALPHA="$(git rev-parse alpha)"
+          if [ "$OLD_DEV" = "$NEW_DEV" ] && [ "$OLD_ALPHA" = "$NEW_ALPHA" ]; then
+            echo "Nothing to sync this run — dev and alpha are unchanged. Skipping bundle/push." >> "$GITHUB_STEP_SUMMARY"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p sync-artifact
+          git bundle create sync-artifact/sync.bundle \
+            "$OLD_DEV..refs/heads/dev" "$OLD_ALPHA..refs/heads/alpha"
+          {
+            echo "old_dev=$OLD_DEV"
+            echo "new_dev=$NEW_DEV"
+            echo "old_alpha=$OLD_ALPHA"
+            echo "new_alpha=$NEW_ALPHA"
+          } > sync-artifact/manifest.env
+          bundle_sha256="$(sha256sum sync-artifact/sync.bundle | cut -d' ' -f1)"
+          echo "$bundle_sha256" > sync-artifact/sync.bundle.sha256
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "## sync-upstream candidate ready to push"
+            echo ""
+            echo "| ref | before | after |"
+            echo "|---|---|---|"
+            echo "| dev | \`$OLD_DEV\` | \`$NEW_DEV\` |"
+            echo "| alpha | \`$OLD_ALPHA\` | \`$NEW_ALPHA\` |"
+            echo ""
+            echo "sync.bundle sha256(记于任何上游代码运行之前):\`$bundle_sha256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload sync bundle
+        if: steps.bundle.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sync-bundle
+          path: sync-artifact/
+          retention-days: 1
+          if-no-files-found: error
+
       # REQ-012 前端锚点 tripwire(镜像上面的 ADR-015 prompt tripwire):reskin 挂的上游 data-* 锚点
       # 是非公开契约,sync 改名/删除不产生 git 冲突 → file-diff 守卫测不出(546-sync 静默回归实锤,
       # 见 docs/audits/2026-07-03-frontend-reskin-regression.md)。合并后跑锚点契约测试(纯 node 内建,
@@ -313,22 +367,22 @@ jobs:
       # typecheck 测不全,真机冒烟兜底」——此前冒烟从未机械化,sync 后引擎行为变化只能等真机撞见
       # (REQ-083 复验实锤:同一验收脚本 7-10 绿、合 sync 后 stage5 僵死)。本步无头启动合并后的
       # 引擎 → 打关键端点 → 硬杀 → 同端口重启 → 再打(respawn 族覆盖)。任一步失败 → 本 job 红,
-      # 不产出下面的 sync 产物 artifact,推送阶段永远不会看到这次改动(`#899`:smoke 通过之前
-      # 这个 job 连推送凭据都没有,失败即天然阻断推送,不需要额外的"先推后报警")。
+      # 推送 workflow 只认 success,永远不会推这次改动(`#899`:这个 job 连推送凭据都没有,
+      # 失败即天然阻断推送,不需要额外的"先推后报警")。
       - name: Engine runtime smoke (S39 — boot/probe/kill/reboot)
         run: |
           bun install
           bash scripts/engine-smoke.sh
 
       # INT-upstream-upgrade-readiness I-03:Code Puppy 依赖的上游行为探针,跑在合并后的树上。任一条红 ⇒ 本 job 红、
-      # 不出推送包(同引擎冒烟);失败行开头的 [路径] 是依赖那条行为的 Code Puppy 文件。sync-upstream-alert 照常开告警。
+      # 不推送(同引擎冒烟);失败行开头的 [路径] 是依赖那条行为的 Code Puppy 文件。sync-upstream-alert 照常开告警。
       - name: Upstream behaviour probes (I-03)
         run: bash scripts/bun-test-floor.sh 1 packages/ext src/upstream-probes src/policy/permission-reply-premises.test.ts
 
       # `#1662`:Code Puppy 权威登记册(docs/architecture/codepuppy-authority-registry.json)列着换代前
       # Code Puppy 握着的每一个决定、以及它现在由哪个机制文件 + 哪条证明测试握住。判官
       # packages/ext/src/policy/authority-registry.test.ts 在**合并后的树**上跑:有决定没映射、机制文件
-      # 或证明测试不见了、项处于 blocked、或项被删却没有 owner 原话的 retired 记录 ⇒ 红 ⇒ 不出推送包。
+      # 或证明测试不见了、项处于 blocked、或项被删却没有 owner 原话的 retired 记录 ⇒ 红 ⇒ 本 job 红、不推送。
       # 判官只核对机制文件与证明测试**在位**(测试名在那个文件里),不执行证明测试本身。
       # 条数取自 scripts/gate-files.tsv 的登记行(本地门第 [6/14] 步用同一行):判官被清空或用例被删
       # 时 bun 照样 exit 0,只看退出码会放行。行为闸:packages/ui-mac/src/main/sync-upstream-takeover-isolation.test.ts。
@@ -342,54 +396,13 @@ jobs:
               exit 1 ;;
           esac
           if ! bash scripts/bun-test-floor.sh "=$count" packages/ext "$judge"; then
-            echo "::error title=authority not held::合并后的树上有 Code Puppy 权威没被握住(或判官本身没跑满 $count 条)—— 逐条原因见上面的测试输出。不出推送包。Aborting sync."
+            echo "::error title=authority not held::合并后的树上有 Code Puppy 权威没被握住(或判官本身没跑满 $count 条)—— 逐条原因见上面的测试输出。本次不推送。Aborting sync."
             exit 1
           fi
 
       # `#1662`(INT-upstream-upgrade-readiness I-02):判官只核对证明测试在位;这一步把登记册里每个已握住的
       # 权威的证明测试**真的跑一遍**(清单取自登记册 JSON,条数取自 scripts/gate-files.tsv,逐文件经
-      # bun-test-floor.sh)。任何一个红、缺失、没登记或没跑满 ⇒ 点名受影响的权威 id ⇒ 不出推送包。
+      # bun-test-floor.sh)。任何一个红、缺失、没登记或没跑满 ⇒ 点名受影响的权威 id ⇒ 本 job 红、不推送。
       # 2026-11-12 本机实测(bun 1.4.4,21 个文件)约 72 秒。行为闸:packages/ui-mac/src/main/sync-upstream-takeover-isolation.test.ts。
       - name: Authority proofs pass (#1662 — an authority that loses its passing proof stops the sync)
         run: bash scripts/assert-authority-proofs.sh
-
-      # `#899`(SEC):产出**不可变**的推送候选——把这次 sync 验证过的 `dev`/`alpha` 提交打包成
-      # git bundle。推送阶段只会解包并推送这些确切的 commit object,不会重新执行任何合并/安装/
-      # 冒烟逻辑(那些只发生在本 job、本 job 从不持有推送凭据)。范围严格限定在这次 sync 新增的
-      # 提交(排除 sync 开始前 origin 已有的历史),避免把整个 opencode 历史打进 artifact。
-      - name: Build sync bundle artifact
-        id: bundle
-        run: |
-          NEW_ALPHA="$(git rev-parse alpha)"
-          if [ "$OLD_DEV" = "$NEW_DEV" ] && [ "$OLD_ALPHA" = "$NEW_ALPHA" ]; then
-            echo "Nothing to sync this run — dev and alpha are unchanged. Skipping bundle/push." >> "$GITHUB_STEP_SUMMARY"
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          mkdir -p sync-artifact
-          git bundle create sync-artifact/sync.bundle \
-            "$OLD_DEV..refs/heads/dev" "$OLD_ALPHA..refs/heads/alpha"
-          {
-            echo "old_dev=$OLD_DEV"
-            echo "new_dev=$NEW_DEV"
-            echo "old_alpha=$OLD_ALPHA"
-            echo "new_alpha=$NEW_ALPHA"
-          } > sync-artifact/manifest.env
-          echo "changed=true" >> "$GITHUB_OUTPUT"
-          {
-            echo "## sync-upstream candidate ready to push"
-            echo ""
-            echo "| ref | before | after |"
-            echo "|---|---|---|"
-            echo "| dev | \`$OLD_DEV\` | \`$NEW_DEV\` |"
-            echo "| alpha | \`$OLD_ALPHA\` | \`$NEW_ALPHA\` |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload sync bundle
-        if: steps.bundle.outputs.changed == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: sync-bundle
-          path: sync-artifact/
-          retention-days: 1
-          if-no-files-found: error

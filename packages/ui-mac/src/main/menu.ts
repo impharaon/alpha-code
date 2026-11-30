@@ -57,7 +57,7 @@ export function createMenu(deps: Deps) {
         { label: "清除数据…", click: () => dataClear.clearData() },
         {
           label: "卸载与数据残留说明",
-          click: () => shell.openExternal("https://github.com/jinjunnn/alpha-code/blob/alpha/docs/runbooks/uninstall.md"),
+          click: () => shell.openExternal("https://github.com/impharaon/alpha-code/blob/alpha/docs/runbooks/uninstall.md"),
         },
       )
     }

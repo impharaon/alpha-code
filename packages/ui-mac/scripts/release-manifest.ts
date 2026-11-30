@@ -128,7 +128,7 @@ const { values } = parseArgs({
     "windows-dir": { type: "string" },
     "allow-unsigned-windows": { type: "boolean", default: false },
     key: { type: "string" },
-    repo: { type: "string", default: "jinjunnn/alpha-code" },
+    repo: { type: "string", default: "impharaon/alpha-code" },
     out: { type: "string" },
   },
 })

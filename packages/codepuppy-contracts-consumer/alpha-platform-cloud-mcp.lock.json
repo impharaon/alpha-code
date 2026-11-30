@@ -1,10 +1,10 @@
 {
-  "repo": "jinjunnn/alpha-platform",
-  "commit": "239a7cb9f85d618ce3e00bffb70c984960fd306a",
+  "repo": "impharaon/alpha-platform",
+  "commit": "7b5e4fdb35a6fbd095de934399c9f5cc9313f45d",
   "files": [
     {
       "path": "mcp-legacy-tools-list.json",
-      "sha256": "69a2724d3875fb76277a669dfd22499829072427adabfde7af1989f26997fb05"
+      "sha256": "2f10e3d175cfb9e2c16cb9b5fe4bb42e241e90f5476f994acd962d961c97db9f"
     }
   ]
 }

@@ -17,25 +17,24 @@ const ZHIPU = "https://open.bigmodel.cn/api/paas/v4"
 const DEEPSEEK = "https://api.deepseek.com/v1"
 
 describe("byokOutputCap —— 判据形状域", () => {
-  const base = { engineProviderID: "zhipuai-byok", apiModelID: "glm-5.2", providerBaseURL: ZHIPU, current: 32000 }
+  const base = { engineProviderID: "zhipuai-byok", apiModelID: "glm-5.3", providerBaseURL: ZHIPU, current: 32000 }
 
   test("有读数 + baseURL 逐字 + 当前值更低 ⇒ 抬到实读上限", () => {
     expect(byokOutputCap(base)).toEqual({ raise: true, value: 131072 })
-    expect(byokOutputCap({ ...base, apiModelID: "glm-4.5-air" })).toEqual({ raise: true, value: 98304 })
     expect(
       byokOutputCap({ engineProviderID: "deepseek-byok", apiModelID: "deepseek-v4-pro", providerBaseURL: DEEPSEEK, current: 32000 }),
     ).toEqual({ raise: true, value: 393216 })
   })
 
-  test("每个模型拿的是自己的那个数,不是全表最大值(glm-4.5-air 的 98304 ≠ glm-5.2 的 131072)", () => {
-    // 这条锁的是「一刀切发一个数」这种修法:98304+1 在智谱侧是硬 400,实测见 verification 目录。
-    const air = byokOutputCap({ ...base, apiModelID: "glm-4.5-air" })
-    const pro = byokOutputCap({ ...base, apiModelID: "glm-5.2" })
-    expect(air).not.toEqual(pro)
+  test("每个模型拿的是自己的那个数,不是全表最大值(glm-5.3 的 131072 ≠ deepseek 的 393216)", () => {
+    // 这条锁的是「一刀切发一个数」这种修法:131072 对 deepseek 太低、393216 对智谱是硬 400。
+    const zhipu = byokOutputCap(base)
+    const deepseek = byokOutputCap({ engineProviderID: "deepseek-byok", apiModelID: "deepseek-v4-pro", providerBaseURL: DEEPSEEK, current: 32000 })
+    expect(zhipu).not.toEqual(deepseek)
   })
 
   test("表里没有这个模型 ⇒ 一个字节都不改(fail-closed,保持上游 32000)", () => {
-    expect(byokOutputCap({ ...base, apiModelID: "kimi-k3" })).toEqual({ raise: false, reason: "no-reading" })
+    expect(byokOutputCap({ ...base, apiModelID: "kimi-k3.1-pro" })).toEqual({ raise: false, reason: "no-reading" })
     expect(byokOutputCap({ ...base, engineProviderID: "moonshot-byok" })).toEqual({ raise: false, reason: "no-reading" })
     expect(byokOutputCap({ ...base, engineProviderID: undefined })).toEqual({ raise: false, reason: "no-reading" })
   })
@@ -116,8 +115,8 @@ describe("双向漂移锁:实读表 ↔ 出货目录 codepuppy-models.json", () 
     }
   })
 
-  test("实打过的那四个仍是 probed —— 把它们降级或把 catalog 冒充成 probed,这里都红", () => {
+  test("实打过的那三个仍是 probed —— 把它们降级或把 catalog 冒充成 probed,这里都红", () => {
     const probed = BYOK_OUTPUT_CAP_READINGS.filter((r) => r.grade === "probed").map((r) => r.apiModelID).sort()
-    expect(probed).toEqual(["deepseek-flash", "deepseek-v4-pro", "glm-4.5-air", "glm-5.2"])
+    expect(probed).toEqual(["deepseek-flash", "deepseek-v4-pro", "glm-5.3"])
   })
 })

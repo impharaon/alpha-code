@@ -8,7 +8,7 @@
   "author": "Code Puppy",
   "repository": {
     "type": "git",
-    "url": "https://github.com/jinjunnn/alpha-code"
+    "url": "https://github.com/impharaon/alpha-code"
   },
   "main": "./out/main/index.js",
   "scripts": {

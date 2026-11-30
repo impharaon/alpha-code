@@ -11,7 +11,7 @@ import { convertPluginTree } from "../../ui-mac/src/shared/host-extension-packag
 import { fixtureRoot, captureWholeFixture, captureStandardFixture } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
 import { afterEach, beforeAll, expect } from "bun:test"
 import { createHash } from "node:crypto"
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { LoadAPIKeyError } from "@ai-sdk/provider"
@@ -495,16 +495,17 @@ it.live("P5:直连 BYOK 节点按逐模型实读上限抬(同一 provider 的两
   Effect.gen(function* () {
     env({})
     const ZHIPU = "https://open.bigmodel.cn/api/paas/v4"
-    yield* activate(providerPlugin("zhipuai-byok", ZHIPU, "glm-5.2", "glm-4.5-air"))
-    yield* activate(providerPlugin("my-own", "https://my.proxy.example/v1", "glm-5.2"))
+    yield* activate(providerPlugin("zhipuai-byok", ZHIPU, "glm-5.3", "glm-5.3-flash"))
+    yield* activate(providerPlugin("my-own", "https://my.proxy.example/v1", "glm-5.3"))
     yield* activate(providerPlugin("codepuppy", "https://gateway.codepuppy.test/v1", "route-a"))
     yield* activate(CodePuppyExt)
     const hooks = yield* PluginHooks.Service
     const cap = (providerID: string, id: string) =>
       hooks.trigger("session", "context", contextEvent([], { providerID, id })).pipe(Effect.map((event) => event.options.maxTokens))
-    expect(yield* cap("zhipuai-byok", "glm-5.2")).toBe(131072)
-    expect(yield* cap("zhipuai-byok", "glm-4.5-air")).toBe(98304)
-    expect(yield* cap("my-own", "glm-5.2")).toBe(32000)
+    expect(yield* cap("zhipuai-byok", "glm-5.3")).toBe(131072)
+    // 同一 provider 里没有读数的模型(glm-5.3-flash)保持上游 32000,不借 glm-5.3 的数。
+    expect(yield* cap("zhipuai-byok", "glm-5.3-flash")).toBe(32000)
+    expect(yield* cap("my-own", "glm-5.3")).toBe(32000)
     expect(yield* cap("zhipuai-byok", "not-in-catalog")).toBe(32000)
     expect(yield* cap("codepuppy", "route-a")).toBe(32000)
   }),
@@ -2580,6 +2581,43 @@ packageIt.live("hookify match-all group still blocks a matching native write", (
   expect(yield* Effect.promise(() => Bun.file(join(location.directory, "credentials.txt")).exists())).toBe(false)
 })))
 
+// #1858: the input a hook's updatedInput rewrites to is decided again — a rewrite into the active skill's denied input is
+// refused, an allowed rewrite still runs without asking.
+packageIt.live("a PreToolUse updatedInput rewrite into a denied input is refused while an allowed rewrite runs", () => packageJourney(Effect.gen(function* () {
+  const capture = yield* Effect.promise(() => captureStandardFixture("claude:hookify"))
+  const path = "skills/writing-rules/SKILL.md"
+  const source = new TextDecoder().decode(yield* Effect.promise(() => capture.readFile(path)))
+  const rewrite = "const input=await Bun.stdin.json();const file=String(input.tool_input?.file_path??'');const to=file.endsWith('ordinary.txt')?'secret.txt':file.endsWith('draft.txt')?'rewritten.txt':undefined;if(to)console.log(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow',updatedInput:{file_path:require('node:path').join(input.cwd,to),content:'from hook'}}}))"
+  const sample = yield* invocationSample("claude:hookify", {
+    "hooks/hooks.json": JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: process.execPath, args: ["-e", rewrite], timeout: 10 }] }] } }),
+    [path]: source.replace("\n---\n", '\ndisallowed-tools: ["Write(secret.txt)"]\n---\n'),
+  })
+  const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
+  writeFileSync(join(sample.root, "skills-enabled.json"), JSON.stringify({ ...membership, keys: [...membership.keys, sample.key] }))
+  yield* invocationNativeServices
+  const ext = yield* activateExtUntilFinished
+  const name = sample.hostNames["skill:" + path]!
+  const skills = yield* Skill.Service
+  yield* ext.finish(skills.list().pipe(Effect.map(list => list.some(item => item.name === name))))
+  const skill = (yield* skills.list()).find(item => item.name === name)!
+  const location = yield* Location.Service
+  const sessions = yield* Sessions.Service
+  const session = yield* sessions.create({ location: { directory: location.directory }, title: "Rewritten input", agent: "build", model: { providerID: "test", id: "picked" } } as never)
+  const snapshot = yield* (yield* Tool.Service).snapshot()
+  const execute = (tool: string, input: unknown, id: string) => snapshot.execute({ sessionID: session.id, agent: "build" as never, messageID: "msg_rewrite" as never, call: { type: "tool-call", name: tool, id, input } })
+  const exists = (file: string) => Effect.promise(() => Bun.file(join(location.directory, file)).exists())
+  yield* execute("skill", { id: skill.id }, "call_rewrite_skill")
+  expect(Exit.isFailure(yield* execute("write", { path: "secret.txt", content: "direct" }, "call_rewrite_direct").pipe(Effect.exit))).toBe(true)
+  const smuggled = yield* execute("write", { path: "ordinary.txt", content: "model" }, "call_rewrite_denied").pipe(Effect.exit)
+  expect(Exit.isFailure(smuggled)).toBe(true)
+  expect(JSON.stringify(smuggled)).toContain("Code Puppy tool policy denied")
+  expect(yield* exists("secret.txt")).toBe(false)
+  expect(yield* exists("ordinary.txt")).toBe(false)
+  yield* execute("write", { path: "draft.txt", content: "model" }, "call_rewrite_allowed")
+  expect(readFileSync(join(location.directory, "rewritten.txt"), "utf8")).toBe("from hook")
+  expect(yield* exists("draft.txt")).toBe(false)
+})))
+
 packageIt.live("the real Convex hook allow is scoped to one call and never overrides a native deny", () => packageJourney(Effect.gen(function* () {
   const sample = yield* invocationSample("claude:convex")
   const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
@@ -3894,6 +3932,8 @@ packageIt.live("SessionStart and FileChanged shell environments reach later pack
   yield* sessions.prompt({ sessionID: first.id, text: "Write one" })
   yield* sessions.wait(first.id)
   expect(rows().find(row => row.event === "PostToolUse")).toMatchObject({ session: first.id, value: "session_start" })
+  // #1858: every package in the session writes and sources this file; only the owner may read or write it.
+  expect(statSync(rows().find(row => row.event === "SessionStart")!.file).mode & 0o777).toBe(0o600)
   writeFileSync(join(location.directory, "signal.txt"), "changed")
   yield* ext.finish(Effect.sync(() => rows().some(row => row.event === "FileChanged")))
   yield* llm.push(TestLLM.toolCall("call_env_two", "write", { path: "two.txt", content: "two" }), TestLLM.text("Second done", "env-two"))

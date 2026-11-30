@@ -60,6 +60,7 @@ export function projectByokProviders(byok: ByokCatalogV1): ByokProvider[] {
         compat: adapter.compat,
         baseURL: adapter.baseURL,
         keyEnv: adapter.keyEnv,
+        ...(adapter.nativePackage ? { nativePackage: adapter.nativePackage } : {}),
         brand: provider.brand,
         models: provider.models.map((model) => model.id),
         modelMeta: Object.fromEntries(
@@ -187,6 +188,7 @@ export function buildCodePuppyModelConfig(userDataPath: string, platform: ModelC
     }
     provider[engineId] = {
       npm,
+      ...(p.nativePackage ? { nativePackage: p.nativePackage } : {}),
       name: p.name,
       options: { baseURL: p.baseURL, apiKey: secretFileRef(userDataPath, p.keyEnv) },
       models,
@@ -306,7 +308,7 @@ export function buildCodePuppyModelConfig(userDataPath: string, platform: ModelC
 //     TITLE_VARIANT_ALIAS(`none`)= 第一档的原样拷贝,2.x 自己就挑它:settings 与 body 两类参数都由引擎合并,不另写参数映射。
 //     用户看不见它:桌面 chip 读目录不读引擎,冻结界面的 v1 provider 列表由适配器剥掉(engine-adapter/v1-shapes.ts)。目录自己已有 `none` 档 ⇒ 不加。
 type V1Model = { name: string; reasoning?: boolean; variants?: Record<string, Record<string, unknown>>; modalities?: { input: string[] } }
-type V1Provider = { npm?: string; name?: string; options?: { baseURL?: unknown; apiKey?: unknown }; models?: Record<string, V1Model> }
+type V1Provider = { npm?: string; nativePackage?: string; name?: string; options?: { baseURL?: unknown; apiKey?: unknown }; models?: Record<string, V1Model> }
 
 const AISDK_PREFIX = "aisdk:"
 const OPENAI_COMPATIBLE = "@ai-sdk/openai-compatible"
@@ -349,7 +351,7 @@ export function engineModelConfig(models: CodePuppyModelConfig): CodePuppyEngine
     }
     providers[id] = {
       ...(provider.name ? { name: provider.name } : {}),
-      ...(provider.npm ? { package: `${AISDK_PREFIX}${provider.npm}` } : {}),
+      ...(provider.nativePackage ? { package: provider.nativePackage } : provider.npm ? { package: `${AISDK_PREFIX}${provider.npm}` } : {}),
       ...(Object.keys(settings).length ? { settings } : {}),
       models: Object.fromEntries(Object.entries(provider.models ?? {}).map(([modelID, model]) => [modelID, engineModel(model, provider.npm)])),
     }

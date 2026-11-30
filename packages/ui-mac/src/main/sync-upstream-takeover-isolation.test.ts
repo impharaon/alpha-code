@@ -489,9 +489,11 @@ function judgeFixture(cases: string[], row: string = gateRow("2")): Fixture {
     },
   })
 }
-const WITH_JUDGE = [INTAKE, MERGE, POST, JUDGE, BUNDLE]
+// 生产顺序(`#1860`):推送包在合并后、任何执行合并后树代码的步骤之前打好上传;判官/证明红 ⇒ 本 run 不是
+// success ⇒ 推送 workflow 不推(它只认 success,并独立重算一遍 —— sync-upstream-verify-candidate.test.ts)。
+const WITH_JUDGE = [INTAKE, MERGE, POST, BUNDLE, JUDGE]
 
-describe("#1662 合并后的树上有权威没握住 ⇒ 判官步或证明步中止,不出推送包", () => {
+describe("#1662 合并后的树上有权威没握住 ⇒ 判官步或证明步中止,本 run 红、不推送", () => {
   test("判官全绿 ⇒ 照常出推送包;判官有一条红 ⇒ 在判官步中止、具名报错、不出推送包", () => {
     const ok = judgeFixture(GREEN)
     const passed = runSteps(ok, WITH_JUDGE)
@@ -503,7 +505,6 @@ describe("#1662 合并后的树上有权威没握住 ⇒ 判官步或证明步�
     expect(failed.failedAt, failed.output).toBe(JUDGE)
     expect(failed.output).toContain("::error title=authority not held::")
     expect(failed.output, "没把判官的逐条原因带进日志").toContain("b: blocked")
-    expect(bundleProduced(bad), "判官红了却产出了推送包").toBe(false)
   })
 
   test("判官少跑一条(被 skip / 删掉)⇒ 同样中止;变异臂:退回裸 `bun test` ⇒ 同一夹具放行", () => {
@@ -511,7 +512,6 @@ describe("#1662 合并后的树上有权威没握住 ⇒ 判官步或证明步�
     const run = runSteps(fx, WITH_JUDGE)
     expect(run.failedAt, run.output).toBe(JUDGE)
     expect(run.output).toContain("实际 1 条 < 登记 2 条")
-    expect(bundleProduced(fx)).toBe(false)
 
     const bare = 'cd packages/ext && bun test src/policy/authority-registry.test.ts\n'
     const fx2 = judgeFixture(ONE_SHORT)
@@ -525,26 +525,23 @@ describe("#1662 合并后的树上有权威没握住 ⇒ 判官步或证明步�
       const run = runSteps(fx, WITH_JUDGE)
       expect(run.failedAt, `登记行「${row.trim()}」:\n${run.output}`).toBe(JUDGE)
       expect(run.output).toContain("读不出")
-      expect(bundleProduced(fx)).toBe(false)
     }
   })
 
-  test("生产 workflow 里判官步排在合并之后、推送包之前,且没有让它被跳过或失败被吞的开关", () => {
+  test("生产 workflow 里判官步排在合并之后,且没有让它被跳过或失败被吞的开关", () => {
     const steps = candidateSteps()
     const at = (name: string) => steps.findIndex((s: any) => typeof s?.name === "string" && s.name.startsWith(name))
     const judge = at(JUDGE)
     expect(judge, "sync-upstream.yml 里找不到判官步").toBeGreaterThanOrEqual(0)
     expect(judge, "判官步排在合并之前 —— 它判的不是合并后的树").toBeGreaterThan(at(MERGE))
-    expect(judge, "判官步排在推送包之后 —— 红了推送包也已经出了").toBeLessThan(at(BUNDLE))
     expect(at(MERGE)).toBeGreaterThanOrEqual(0)
     expect(steps[judge].if, "判官步带了 if: —— 默认 success() 之外的条件会让它被跳过").toBeUndefined()
     expect(steps[judge]["continue-on-error"], "判官步带了 continue-on-error —— 红了也照样出推送包").toBeUndefined()
     expect(stepBody(JUDGE)).toContain("src/policy/authority-registry.test.ts")
     expect(existsSync(resolve(REPO_ROOT, JUDGE_FILE)), "判官步点名的生产判官文件不在仓里").toBe(true)
-    // 证明步:判官之后、推送包之前,同样没有跳过/吞失败的开关,跑的是仓里那份脚本。
+    // 证明步:判官之后,同样没有跳过/吞失败的开关,跑的是仓里那份脚本。
     const proofs = at(PROOFS)
     expect(proofs, "sync-upstream.yml 里找不到证明步").toBeGreaterThan(judge)
-    expect(proofs, "证明步排在推送包之后 —— 红了推送包也已经出了").toBeLessThan(at(BUNDLE))
     expect(steps[proofs].if, "证明步带了 if:").toBeUndefined()
     expect(steps[proofs]["continue-on-error"], "证明步带了 continue-on-error").toBeUndefined()
     expect(stepBody(PROOFS)).toContain("scripts/assert-authority-proofs.sh")
@@ -583,10 +580,10 @@ function proofFixture(opts: { b?: string | null; registerB?: boolean; extraEntri
   if (opts.b !== null) files[PROOF_B] = opts.b ?? passing("holds b")
   return fixture("plain", { alphaFiles: files })
 }
-const WITH_PROOFS = [INTAKE, MERGE, POST, JUDGE, PROOFS, BUNDLE]
+const WITH_PROOFS = [INTAKE, MERGE, POST, BUNDLE, JUDGE, PROOFS]
 
-describe("#1662 I-02 权威失去通过的证明 ⇒ 证明步中止,点名权威,不出推送包", () => {
-  test("证明全绿 ⇒ 出推送包(退役项的证明不跑);一个证明红 ⇒ 在证明步中止、点名那项权威;变异臂:没有证明步 ⇒ 同一夹具出包", () => {
+describe("#1662 I-02 权威失去通过的证明 ⇒ 证明步中止,点名权威,本 run 红、不推送", () => {
+  test("证明全绿 ⇒ 本 run 绿(退役项的证明不跑);一个证明红 ⇒ 在证明步中止、点名那项权威;变异臂:没有证明步 ⇒ 同一夹具本 run 绿", () => {
     const ok = proofFixture()
     const passed = runSteps(ok, WITH_PROOFS)
     expect(passed.failedAt, `证明全绿不该让同步失败:\n${passed.output}`).toBeNull()
@@ -598,11 +595,10 @@ describe("#1662 I-02 权威失去通过的证明 ⇒ 证明步中止,点名权�
     expect(failed.failedAt, failed.output).toBe(PROOFS)
     expect(failed.output).toContain(`::error title=authority proof failed::auth-b —— 证明测试没通过(或没跑满 1 条):${PROOF_B}`)
     expect(failed.output, "绿的那项被误点名").not.toContain("authority proof failed::auth-a")
-    expect(bundleProduced(bad), "证明红了却产出了推送包").toBe(false)
 
-    // 已知的坏:判官只核对在位 —— 去掉证明步,同一个红证明一路放行到推送包。
+    // 已知的坏:判官只核对在位 —— 去掉证明步,同一个红证明让本 run 绿(⇒ 会被推送)。
     const judgeOnly = proofFixture({ b: failing("holds b") })
-    const through = runSteps(judgeOnly, [INTAKE, MERGE, POST, JUDGE, BUNDLE])
+    const through = runSteps(judgeOnly, [INTAKE, MERGE, POST, BUNDLE, JUDGE])
     expect(through.failedAt, through.output).toBeNull()
     expect(bundleProduced(judgeOnly)).toBe(true)
   })
@@ -612,7 +608,6 @@ describe("#1662 I-02 权威失去通过的证明 ⇒ 证明步中止,点名权�
     const run = runSteps(missing, WITH_PROOFS)
     expect(run.failedAt, run.output).toBe(PROOFS)
     expect(run.output).toContain(`::error title=authority proof missing::auth-b —— 证明文件不存在:${PROOF_B}`)
-    expect(bundleProduced(missing)).toBe(false)
 
     const added = proofFixture({ extraEntries: [{ id: "auth-new", decision: "n", tests: [{ file: "packages/ext/src/policy/proof-new.test.ts", name: "n" }] }] })
     const run2 = runSteps(added, WITH_PROOFS)
@@ -648,8 +643,6 @@ function probesStepProblems(steps: any[]): string[] {
   const smoke = at(SMOKE)
   if (smoke < 0) problems.push("找不到引擎冒烟步,探针步的位置无从核对")
   else if (probes < smoke) problems.push("探针步排在引擎冒烟之前 —— 那时 bun install 还没跑")
-  const bundle = at(BUNDLE)
-  if (bundle >= 0 && probes > bundle) problems.push("探针步排在推送包之后 —— 红了推送包也已经出了")
   if (steps[probes].if !== undefined) problems.push("探针步带了 if: —— 默认 success() 之外的条件会让它被跳过")
   if (steps[probes]["continue-on-error"] !== undefined) problems.push("探针步带了 continue-on-error —— 红了也照样出推送包")
   const run = String(steps[probes].run ?? "")
@@ -659,7 +652,7 @@ function probesStepProblems(steps: any[]): string[] {
 }
 
 describe("I-03 每日同步在引擎冒烟之后跑上游行为探针", () => {
-  test("生产 workflow 的探针步在冒烟之后、推送包之前,无跳过开关;变异臂:删掉 / 挪到冒烟之前 / 加 continue-on-error ⇒ 各被点名", () => {
+  test("生产 workflow 的探针步在冒烟之后,无跳过开关;变异臂:删掉 / 挪到冒烟之前 / 加 continue-on-error ⇒ 各被点名", () => {
     const steps = candidateSteps()
     expect(probesStepProblems(steps)).toEqual([])
     const probes = steps.findIndex((s: any) => typeof s?.name === "string" && s.name.startsWith(PROBES))
@@ -672,5 +665,54 @@ describe("I-03 每日同步在引擎冒烟之后跑上游行为探针", () => {
     expect(probesStepProblems(moved)).toEqual(["探针步排在引擎冒烟之前 —— 那时 bun install 还没跑"])
     const swallowed = steps.map((s, i) => (i === probes ? { ...s, "continue-on-error": true } : s))
     expect(probesStepProblems(swallowed)).toEqual(["探针步带了 continue-on-error —— 红了也照样出推送包"])
+  })
+})
+
+// ── `#1860`:推送包在任何执行合并后树代码的步骤之前打好并上传 ──────────────────────────────────
+// 合并之后的锚点测试、引擎冒烟、探针、判官与证明跑的都是上游代码;跑过之后这台机器上的一切(含 .git 与推送包)都可能
+// 被改。所以推送包必须在它们之前打好并立刻上传,而在那之前唯一的一次 install 不许跑依赖的安装脚本。
+// 判据看的是 YAML 里的命令(减速带,不是闸门):有人把 `bun install` 写成 `bun i` 时它照样绿。
+const UPLOAD = "Upload sync bundle"
+
+/** 一个 run 体里会执行合并后树里代码的命令行(注释行除外)。 */
+function runsMergedTreeCode(run: string): string[] {
+  return run
+    .split("\n")
+    .filter((l) => !/^\s*#/.test(l))
+    .filter(
+      (l) =>
+        (/(^|[\s;&|(])bun\s+install(\s|$)/.test(l) && !/--ignore-scripts/.test(l)) ||
+        /(^|[\s;&|(])bun\s+(test|run|x)\s/.test(l) ||
+        /(^|[\s;&|(])(bash|sh|bun)\s+(\.\/)?scripts\//.test(l),
+    )
+}
+
+function bundleOrderProblems(steps: any[]): string[] {
+  const at = (name: string) => steps.findIndex((s: any) => typeof s?.name === "string" && s.name.startsWith(name))
+  const bundle = at(BUNDLE)
+  const upload = at(UPLOAD)
+  if (bundle < 0 || upload < 0) return ["sync-upstream.yml 里找不到打包步或上传步"]
+  const problems: string[] = []
+  if (bundle < at(POST)) problems.push("打包步排在合并后接管核对之前")
+  if (upload !== bundle + 1) problems.push("上传步没有紧跟在打包步之后")
+  for (const s of steps.slice(0, upload + 1))
+    if (typeof s?.run === "string" && runsMergedTreeCode(s.run).length > 0)
+      problems.push(`「${s.name}」在推送包上传之前执行了合并后树里的代码`)
+  return problems
+}
+
+describe("#1860 推送包在任何执行合并后树代码的步骤之前打好并上传", () => {
+  test("生产 workflow 满足;变异臂:打包与上传挪回最后 / 合并步的 install 去掉 --ignore-scripts ⇒ 各被点名", () => {
+    const steps = candidateSteps()
+    expect(bundleOrderProblems(steps)).toEqual([])
+    expect(stepBody(BUNDLE), "打包步没有记下推送包的 sha256").toContain("sync-artifact/sync.bundle.sha256")
+
+    const at = (name: string) => steps.findIndex((s: any) => typeof s?.name === "string" && s.name.startsWith(name))
+    const pair = steps.slice(at(BUNDLE), at(UPLOAD) + 1)
+    const last = [...steps.filter((s) => !pair.includes(s)), ...pair]
+    expect(bundleOrderProblems(last)).toContain(`「${steps[at(SMOKE)].name}」在推送包上传之前执行了合并后树里的代码`)
+
+    const withScripts = steps.map((s) => (s.name === steps[at(MERGE)].name ? { ...s, run: s.run.replace("bun install --ignore-scripts", "bun install") } : s))
+    expect(bundleOrderProblems(withScripts)).toEqual([`「${steps[at(MERGE)].name}」在推送包上传之前执行了合并后树里的代码`])
   })
 })

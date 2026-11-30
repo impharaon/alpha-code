@@ -27,14 +27,16 @@ const authored = async (path: string) => Bun.file(resolve(root, "fixtures", path
 describe("immutable Alpha contract pin", () => {
   test("contract lock resolves to the exact immutable alpha-platform commit", async () => {
     const lock = await Bun.file(resolve(root, "alpha-platform-contract.lock.json")).json()
-    expect(lock.repo).toBe("jinjunnn/alpha-platform")
+    expect(lock.repo).toBe("impharaon/alpha-platform")
     // #400 / platform#255: idempotency_key becomes required, the public status enum gains
     // `cancelling`, and CloudJobCancelResultV1 appears. The desktop client moved in the same PR.
     // alpha-web#283 (REQ-236): issuer/audience move to codepuppy-web / codepuppy-platform-*; the
     // desktop decoder moved in the same PR (alpha-platform feat/283-codepuppy-identity @ 3f2f0dd).
     // alpha-code#1686 / platform#582: AccountStatusV1 (the form preflight) joins the bundle at 491707f;
     // 3f2f0dd..491707f only adds $defs to the wire schema, nothing the desktop already decodes moves.
-    expect(lock.commit).toBe("491707fc72694506ca9bd4af24f1daaeb06a2438")
+    // alpha-code#1851: re-pinned to platform main 7b5e4fd — AccountStatusV1 now carries tool.video_understand,
+    // the eleven video/provider refusal codes and usage_status "void"; owner migrated to impharaon.
+    expect(lock.commit).toBe("7b5e4fdb35a6fbd095de934399c9f5cc9313f45d")
     expect(CODEPUPPY_CONTRACT_VERSION).toBe(1)
   })
 
@@ -83,6 +85,34 @@ describe("producer and consumer fixtures", () => {
     const refused = structuredClone(producer.value)
     refused.task.admission = { ok: false, code: "route_usage_stopped", reason: "x" }
     expect(decodeContract("AccountStatusV1", refused, "cloud-http").task?.admission.code).toBe("route_usage_stopped")
+  })
+
+  // alpha-code#1851: the video-understanding preflight is a real online AccountStatusV1 — its
+  // reserve is `tool.video_understand` and a refusal can carry any of the eleven video/provider codes.
+  test("AccountStatusV1 decodes the video-understanding reserve and its eleven refusal codes", async () => {
+    const producer = (await fixture("contracts/v1/fixtures/producer/account-status.json")).value
+    const reserved = structuredClone(producer)
+    reserved.task.task = "video-understanding"
+    reserved.task.reserve.action_id = "tool.video_understand"
+    expect(decodeContract("AccountStatusV1", reserved, "cloud-http").task?.reserve?.action_id).toBe("tool.video_understand")
+    const codes = [
+      "video_request_invalid",
+      "unsupported_model",
+      "video_invalid",
+      "video_mime_mismatch",
+      "video_input_exceeds_upstream",
+      "video_backend_unavailable",
+      "provider_timeout",
+      "provider_rate_limited",
+      "provider_unavailable",
+      "provider_bad_response",
+      "content_refused",
+    ]
+    for (const code of codes) {
+      const refused = structuredClone(producer)
+      refused.task.admission = { ok: false, code, reason: "x" }
+      expect(decodeContract("AccountStatusV1", refused, "cloud-http").task?.admission.code, code).toBe(code)
+    }
   })
 
   // platform#255: `cancelling` is "cancel accepted, stop protocol not yet closed" — a live state.

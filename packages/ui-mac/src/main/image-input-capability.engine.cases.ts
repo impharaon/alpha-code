@@ -3,8 +3,8 @@
 // (`#1419`)也按它决定原样放行还是转写。所以只判 buildCodePuppyModelConfig 的产物不够 —— 这里把生产注入交给嵌进 sidecar 的引擎,
 // 问它的 `GET /api/model`(每个模型的完整 2.x 形状,`capabilities.input` 是输入模态数组),逐个模型取它最终认的值。
 //
-// 期望值手写字面量(抄自 models.dev 2026-09-23 快照与 2026-10-31 直连带图实测,出处同 v1 版):直连能看图的是 qwen3.8-max / kimi-k3 /
-// kimi-k2.6 / deepseek-flash;平台模型一个都不能(网关聊天入口拒收图片);自定义节点只有用户声明的那个。
+// 期望值手写字面量(抄自 models.dev 2026-09-23 快照与 2026-10-31 直连带图实测,出处同 v1 版):直连能看图的是 BYOK 目录 v4 里 image_input 为 true 的那些(#1851:
+// glm-5.3-flash / MiniMax-M3 / MiniMax-M3.1-Flash / qwen4-max / qwen3.7-plus / qwen3.8-flash / kimi-k3.1-pro / deepseek-flash);平台模型一个都不能(网关聊天入口拒收图片);自定义节点只有用户声明的那个。
 // 手段自证:同一份注入只删掉每个模型的输入能力(内联文档与 models 底表两处)⇒ 直连能看图的全部退回 false —— 证明「能看」来自注入,
 // 不是引擎自己知道。v1 的第二个反向臂(id 恰好叫 `openai` 的自定义节点从 models.dev 继承到 image:true)在 2.x 上没有对象:注入给
 // 引擎的 models 底表是 Code Puppy 自己的投影(`materializeGovernedModelsBase`),引擎离线、不合并外来的 models.dev 行,这里改判
@@ -26,7 +26,17 @@ const model = scriptedModel()
 const engines: Running[] = []
 
 /** 手写期望:引擎应判「能看图」的全部 (provider, model)。 */
-const EXPECTED_IMAGE = ["alibaba-byok/qwen3.8-max", "deepseek-byok/deepseek-flash", "moonshot-byok/kimi-k2.6", "moonshot-byok/kimi-k3", "my-vision/vl-a"]
+const EXPECTED_IMAGE = [
+  "alibaba-byok/qwen3.7-plus",
+  "alibaba-byok/qwen3.8-flash",
+  "alibaba-byok/qwen4-max",
+  "deepseek-byok/deepseek-flash",
+  "minimax-byok/MiniMax-M3",
+  "minimax-byok/MiniMax-M3.1-Flash",
+  "moonshot-byok/kimi-k3.1-pro",
+  "my-vision/vl-a",
+  "zhipuai-byok/glm-5.3-flash",
+]
 
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)

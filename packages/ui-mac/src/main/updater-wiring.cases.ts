@@ -88,7 +88,7 @@ test("生产 setupAutoUpdater:第一次 setFeedURL 带香港转发入口;转发�
   const controller = setupAutoUpdater(async () => {})
   expect(await controller.check()).toEqual({ status: "up-to-date" })
   expect(feeds.map((feed) => feed.host)).toEqual([RELAY, "github.com"])
-  expect(feeds.every((feed) => feed.provider === "github" && feed.owner === "jinjunnn" && feed.repo === "alpha-code")).toBe(true)
+  expect(feeds.every((feed) => feed.provider === "github" && feed.owner === "impharaon" && feed.repo === "alpha-code")).toBe(true)
   expect(autoUpdater.channel).toBe("latest")
   expect(autoUpdater.allowDowngrade).toBe(false)
 })

@@ -16,6 +16,11 @@ export type ByokAdapter = {
   compat: "openai" | "anthropic"
   baseURL: string
   keyEnv: string
+  /** 引擎的**原生**协议包(`@opencode/ai/providers/...`),缺省 = 按 `compat` 走 aisdk 通用包。
+   *  引擎只按 providerID 给原生包(core/src/aisdk-native.ts HOSTS:`moonshotai` / `minimax`),而直连节点的引擎 id 是
+   *  `<id>-byok`,永远查不到 —— 于是 MiniMax 少发 `reasoning_split`、Moonshot 的 max_tokens 字段走错(#1852)。
+   *  这里直接点名包,上游 `resolve()` 对内置包原样放行。 */
+  nativePackage?: string
 }
 
 export const BYOK_ADAPTERS: readonly ByokAdapter[] = [
@@ -36,6 +41,7 @@ export const BYOK_ADAPTERS: readonly ByokAdapter[] = [
     compat: "openai",
     baseURL: "https://api.minimaxi.com/v1",
     keyEnv: "MINIMAX_API_KEY",
+    nativePackage: "@opencode/ai/providers/minimax/chat",
   },
   {
     id: "alibaba",
@@ -48,6 +54,7 @@ export const BYOK_ADAPTERS: readonly ByokAdapter[] = [
     compat: "openai",
     baseURL: "https://api.moonshot.cn/v1",
     keyEnv: "MOONSHOT_API_KEY",
+    nativePackage: "@opencode/ai/providers/moonshot/chat",
   },
 ]
 

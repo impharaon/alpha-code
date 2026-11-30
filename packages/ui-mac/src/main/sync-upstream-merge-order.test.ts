@@ -105,7 +105,7 @@ function commitAll(repo: string, message: string): string {
   return git(repo, ["rev-parse", "HEAD"])
 }
 
-/** 假 `bun`:只实现 install —— 记下这次调用,并像真 install 一样重写 lockfile。 */
+/** 假 `bun`:只实现 install —— 记下这次调用(连同参数),并像真 install 一样重写 lockfile。 */
 const BUN_STUB = `#!/usr/bin/env bash
 set -u
 log="\${BUN_STUB_LOG:?}"
@@ -114,7 +114,7 @@ if [ "\${1:-}" != "install" ]; then
   echo "stub bun: 只实现了 install,收到:\$*" >&2
   exit 2
 fi
-echo "install" >> "\$log"
+echo "\$*" >> "\$log"
 printf '  "//": "regenerated-by-install"\\n' >> bun.lock
 exit 0
 `
@@ -223,7 +223,10 @@ describe("#1272 / #1668 sync-upstream 合并步", () => {
     const run = runStep(fx, mergeStepBody())
     expect(run.exitCode, `冲突分支跑不到底:\n${run.output}`).toBe(0)
     // 假 bun 一次都没被调用 = PATH 没生效 / install 被删掉,两种都让下面的断言变成空话。
-    expect(run.calls, `\`bun install\` 没有恰好跑一次(PATH 没生效?install 被删了?):\n${run.output}`).toEqual(["install"])
+    // `#1860`:这是推送包打出来之前唯一一次 install,不许跑依赖的安装脚本(那是上游代码)。
+    expect(run.calls, `\`bun install --ignore-scripts\` 没有恰好跑一次(PATH 没生效?install 被删了?跑了安装脚本?):\n${run.output}`).toEqual([
+      "install --ignore-scripts",
+    ])
     expect(midMerge(fx.repo), "install 之后树仍停在半合并状态 —— 合并没有先结束").toBe(false)
     const lock = showFile(fx.repo, "alpha", "bun.lock")
     // 「把 install 删掉」是最省事的错误修法;那样这一条会红。

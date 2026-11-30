@@ -62,7 +62,7 @@ function make(script: Record<string, HostScript>) {
 describe("§4.6 更新主机顺序", () => {
   test("生产常量:先香港转发入口,再 github.com;owner/repo 是自有发布仓", () => {
     expect([...UPDATE_FEED_HOSTS]).toEqual([RELAY, DIRECT])
-    expect(UPDATE_FEED_OWNER).toBe("jinjunnn")
+    expect(UPDATE_FEED_OWNER).toBe("impharaon")
     expect(UPDATE_FEED_REPO).toBe("alpha-code")
   })
 

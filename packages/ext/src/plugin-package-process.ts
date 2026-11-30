@@ -22,10 +22,12 @@ export function createPackageProcesses(location: RuntimeLocation) {
     if (!input.environmentFile || Bun.file(input.environmentFile).size === 0) return {}
     const config = pluginProcessConfig(input.source)
     const owned = config.environment()
+    // Every package in the session writes this file: source it without this package's decrypted secret options.
+    const neutral = Object.fromEntries(Object.entries(owned).filter(([, value]) => !config.secretValues.has(value)))
     const result = await runtime.runPromise(Effect.gen(function* () {
       const processes = yield* AppProcess.Service
       return yield* processes.run(ChildProcess.make("bash", ["-c", '"$(command -p -v env)" -0; printf "\\0"; . "$1" >/dev/null; "$(command -p -v env)" -0', "package-session-environment", input.environmentFile!], {
-        cwd: input.source.projectDir, extendEnv: true, env: { ...owned, ...input.environment },
+        cwd: input.source.projectDir, extendEnv: true, env: { ...neutral, ...input.environment },
       }), { signal: input.signal, timeout })
     }))
     if (result.exitCode !== 0) throw Error("runtime-failed: session environment shell exited " + result.exitCode)

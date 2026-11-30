@@ -10,7 +10,7 @@ are never modified. The North Star is "conflict files = 0" after every sync. Thi
 sync and the one check CI cannot do for you.
 
 ## 1. Pull upstream into the mirror, then merge
-- `gh repo sync jinjunnn/alpha-code --branch dev` — fast-forward the read-only `dev` mirror.
+- `gh repo sync impharaon/alpha-code --branch dev` — fast-forward the read-only `dev` mirror.
 - `git checkout alpha && git merge dev` — bring it into the product branch.
 - If git reports a conflict inside any `packages/opencode/**` file, STOP: an upstream file was
   edited locally at some point, which breaks the fork discipline. Fix it by moving the local change

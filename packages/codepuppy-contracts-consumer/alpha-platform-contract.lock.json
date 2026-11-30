@@ -1,10 +1,10 @@
 {
-  "repo": "jinjunnn/alpha-platform",
-  "commit": "491707fc72694506ca9bd4af24f1daaeb06a2438",
+  "repo": "impharaon/alpha-platform",
+  "commit": "7b5e4fdb35a6fbd095de934399c9f5cc9313f45d",
   "files": [
     {
       "path": "contracts/v1/alpha-wire-contracts.schema.json",
-      "sha256": "fef51a77e585443a8244c2f94f49711f225eff5c960d70a4cfac747589989619"
+      "sha256": "068760140b3d7abb147a44d501e25e4d5195de18f84ac4a69ad066d7c77b4206"
     },
     {
       "path": "contracts/v1/artifact-descriptor.schema.json",
@@ -44,7 +44,7 @@
     },
     {
       "path": "contracts/v1/fixtures/producer/account-status.json",
-      "sha256": "aaf43ca519630068778c816fdc8471411531d9bbf1312a14bbaf462b6a2216b7"
+      "sha256": "998c8df778d69ce5fa94d8ab58d702d4683d56bc3ceef9423b969d1945d1ac38"
     },
     {
       "path": "contracts/v1/fixtures/consumers/alpha-code-224/cloud-and-artifact.json",

@@ -41,7 +41,7 @@ export type CodePuppyEnvironmentInfo = {
 }
 
 // updater feed 只允许指向自有发布仓(B9:错 owner = 会把上游 OpenCode 当更新装回来)。
-export const UPDATE_FEED_OWNER = "jinjunnn"
+export const UPDATE_FEED_OWNER = "impharaon"
 export const UPDATE_FEED_REPO = "alpha-code"
 /** 每次检查依次尝试的主机:先香港转发入口,再 GitHub 直连(DESIGN-domestic-cloud-connectivity §4.6)。 */
 export const UPDATE_FEED_HOSTS = [CODEPUPPY_GITHUB_RELAY_HOST, "github.com"] as const

@@ -120,6 +120,10 @@ test("overlapping values and dynamic key collisions never rescan replacements", 
       ]),
     ).toString(),
   ).toBe(`${ProtectedFiles.REDACTED}-${ProtectedFiles.REDACTED}`)
+  // A value's remembered hit inside a consumed span is searched again from the cursor (its next hit stays usable).
+  expect(Buffer.from(replaceSecretBytes(Buffer.from("abcbc-c"), ["ab", "bc", "c"].map((value) => Buffer.from(value)))).toString()).toBe(
+    `${ProtectedFiles.REDACTED}${ProtectedFiles.REDACTED}${ProtectedFiles.REDACTED}-${ProtectedFiles.REDACTED}`,
+  )
   const {
     mask,
     values: [first, second],

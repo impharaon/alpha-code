@@ -874,7 +874,7 @@ export const dict = {
   "codepuppy.ext.preflightOff": "Off",
   "codepuppy.ui.kvPending": "Loading",
   "codepuppy.ui.kvUnavailable": "Unavailable right now",
-  "codepuppy.ext.cloudErrEndpoint": "The cloud service address could not be found. Sign in to a platform account and try again. If you set ALPHA_CLOUD_URL yourself, check that address.",
+  "codepuppy.ext.cloudErrEndpoint": "The cloud service address could not be found. Sign in to a platform account and try again. If you set CODEPUPPY_CLOUD_URL yourself, check that address.",
   "codepuppy.ext.cloudErrNetwork": "Can't reach the cloud service right now — try again later",
   "codepuppy.ext.cloudErrConsentDeclined": "Upload not approved, nothing was sent",
   "codepuppy.ext.cloudErrDeniedPaths": "The cloud did not accept the task because it cannot enforce your path access restrictions (denied_paths). Do not send it if those restrictions are required. If you accept running without them, remove the setting and try again.",

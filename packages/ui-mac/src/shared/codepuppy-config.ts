@@ -1,7 +1,7 @@
 import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
 
 // Public, credential-free defaults come from the locked platform registry. Main chooses ALPHA_ENV
-// and resolves ALPHA_* overrides, L1 pins and discovery; renderer receives that selection over IPC.
+// and resolves CODEPUPPY_* overrides, L1 pins and discovery; renderer receives that selection over IPC.
 
 /** `mcp` may be omitted by discovery; main derives it from cloud. */
 export type CodePuppyEndpoints = { web: string; platform: string; account: string; cloud: string; mcp?: string }

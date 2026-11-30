@@ -46,7 +46,7 @@ test("F1 actual generation profile: engine reads main's atomic route; child writ
   delete process.env.CODEPUPPY_GLOBAL_DIR
   delete process.env.CODEPUPPY_BASE_URL
   delete process.env.CODEPUPPY_CLOUD_MCP_URL
-  for (const key of ["WEB", "PLATFORM", "ACCOUNT", "CLOUD", "MCP"]) delete process.env[`ALPHA_${key}_URL`]
+  for (const key of ["WEB", "PLATFORM", "ACCOUNT", "CLOUD", "MCP"]) delete process.env[`CODEPUPPY_${key}_URL`]
   initCodePuppyEnvironment({ userDataPath: userDataPath, isPackaged: false, channel: "dev", appDataDir: process.env.CODEPUPPY_TEST_ROUTE_FENCE_APP_DATA!, homeDir: sandbox.home })
   const model = scriptedModel()
   const originalFetch = globalThis.fetch

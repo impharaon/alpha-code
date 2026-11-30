@@ -276,9 +276,9 @@ test("relay bootstrap carries selected same-environment direct addresses and the
     expect(document.cloudMcp?.directUrl).toBe(direct.mcp)
     expect(document.cloudMcp?.definition.url).toBe(relay.mcp)
   } finally {
-    process.env.ALPHA_PLATFORM_URL = CODEPUPPY_ENDPOINTS.platform
+    process.env.CODEPUPPY_PLATFORM_URL = CODEPUPPY_ENDPOINTS.platform
     initEndpoints(root, () => {})
-    delete process.env.ALPHA_PLATFORM_URL
+    delete process.env.CODEPUPPY_PLATFORM_URL
     __resetCodePuppyEnvironmentForTests()
     if (originalRoot === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
     else process.env.CODEPUPPY_GLOBAL_DIR = originalRoot

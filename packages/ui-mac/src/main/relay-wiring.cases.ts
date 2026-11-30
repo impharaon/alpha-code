@@ -18,7 +18,7 @@ process.env.CODEPUPPY_GLOBAL_DIR = join(root, "codepuppy-state", "env", "dev")
 fs.mkdirSync(process.env.CODEPUPPY_GLOBAL_DIR, { recursive: true })
 delete process.env.CODEPUPPY_BASE_URL
 delete process.env.CODEPUPPY_CLOUD_MCP_URL
-for (const key of ["WEB", "PLATFORM", "ACCOUNT", "CLOUD", "MCP"]) delete process.env[`ALPHA_${key}_URL`]
+for (const key of ["WEB", "PLATFORM", "ACCOUNT", "CLOUD", "MCP"]) delete process.env[`CODEPUPPY_${key}_URL`]
 const starts: CodePuppyBootstrap[] = []
 class Child extends EventEmitter {
   stdout = new EventEmitter()

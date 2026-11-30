@@ -186,9 +186,9 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
   writeLayerFile(layoutPaths(userData).discoveredEndpoints, JSON.stringify({ schema_version: 1, ...CODEPUPPY_ENDPOINTS, ...(options.directOnly ? {} : preferred) }))
   // No network is started before the proxy: initialize with an explicit default override, capture
   // inherited engine exports, then activate the pinned route after production proxy assembly.
-  process.env.ALPHA_PLATFORM_URL = CODEPUPPY_ENDPOINTS.platform
+  process.env.CODEPUPPY_PLATFORM_URL = CODEPUPPY_ENDPOINTS.platform
   initEndpoints(userData, () => {})
-  delete process.env.ALPHA_PLATFORM_URL
+  delete process.env.CODEPUPPY_PLATFORM_URL
   process.env.CODEPUPPY_BASE_URL = `${options.directOnly ? CODEPUPPY_ENDPOINTS.platform : preferred.platform}/v1`
   process.env.CODEPUPPY_CLOUD_MCP_URL = `${options.directOnly ? CODEPUPPY_ENDPOINTS.cloud : preferred.cloud}/mcp`
   process.env.CODEPUPPY_API_KEY = modelKey
@@ -248,7 +248,7 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
     async close() {
       for (const id of sessions) await running.send("POST", `/api/session/${id}/interrupt`, {})
       await running.close()
-      process.env.ALPHA_PLATFORM_URL = CODEPUPPY_ENDPOINTS.platform
+      process.env.CODEPUPPY_PLATFORM_URL = CODEPUPPY_ENDPOINTS.platform
       initEndpoints(userData, () => {})
       await proxy?.close()
       for (const target of targets.keys()) await closeTarget(target)

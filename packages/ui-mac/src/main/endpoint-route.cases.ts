@@ -29,7 +29,7 @@ globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) =>
 }) as typeof fetch
 delete process.env.CODEPUPPY_BASE_URL
 delete process.env.CODEPUPPY_CLOUD_MCP_URL
-for (const key of ["WEB", "PLATFORM", "ACCOUNT", "CLOUD", "MCP"]) delete process.env[`ALPHA_${key}_URL`]
+for (const key of ["WEB", "PLATFORM", "ACCOUNT", "CLOUD", "MCP"]) delete process.env[`CODEPUPPY_${key}_URL`]
 const endpoints = await import("./codepuppy-endpoints")
 const root = mkdtempSync(join(tmpdir(), "endpoint-route-"))
 mkdirSync(join(root, "home"))
@@ -52,14 +52,14 @@ test("R1 no relay and explicit environment override stay inert", async () => {
   expect(endpoints.resolveEndpoints()).toEqual(CODEPUPPY_ENDPOINTS)
   expect(endpoints.endpointRouteRef()).toBeUndefined()
   expect(calls).toEqual([])
-  process.env.ALPHA_PLATFORM_URL = "https://exported.test"
+  process.env.CODEPUPPY_PLATFORM_URL = "https://exported.test"
   configure(preferred)
   endpoints.noteRelayFailureSignal()
   await flush()
   expect(endpoints.relayConfigured()).toBe(false)
   expect(endpoints.resolveEndpoints().platform).toBe("https://exported.test")
   expect(calls).toEqual([])
-  delete process.env.ALPHA_PLATFORM_URL
+  delete process.env.CODEPUPPY_PLATFORM_URL
   // A fresh process is essential: capture the user exports before the application's first fill.
   const fixture = join(root, "inherited-endpoints.test.ts")
   writeFileSync(fixture, `

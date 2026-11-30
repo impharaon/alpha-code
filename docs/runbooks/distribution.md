@@ -164,7 +164,7 @@ curl -sL -o /dev/null -w "%{http_code}\n" \
 - 从 Release 下载 `codepuppy-<版本>-sbom.cdx.json`,读取 `metadata.properties` 中
   `codepuppy:release:source-commit` 的 `value`,就是该发布物的来源提交;例如:
   `jq -r '.metadata.properties[] | select(.name == "codepuppy:release:source-commit") | .value' codepuppy-<版本>-sbom.cdx.json`。
-- 只想本机自己用、不分发 → 用 `bun run ship:mac`(= build + package + 装到 `/Applications`);发布用 `package:mac`(只出产物,不动你在用的 app)。
+- 只想本机自己用、不分发 → 用 `ALPHA_ENV=prod bun run ship:mac`(= build + package + 装到 `/Applications`);发布用 `package:mac`(只出产物,不动你在用的 app)。
 
 ### 应用身份切换的那一版(#1571):只能手动安装
 

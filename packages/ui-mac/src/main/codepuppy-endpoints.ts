@@ -1,4 +1,4 @@
-// Endpoint precedence: ALPHA_*_URL > settings pin > discovery > selected environment registry.
+// Endpoint precedence: CODEPUPPY_*_URL > settings pin > discovery > selected environment registry.
 import fs from "node:fs"
 import { ContractIncompatibleError } from "@codepuppy/contracts-consumer"
 import { type CodePuppyEndpoints } from "../shared/codepuppy-config"
@@ -21,11 +21,11 @@ let probe: Promise<void> | undefined
 let routeLog: (line: string) => void = () => {}
 
 const ENV_KEYS: Record<keyof CodePuppyEndpoints, string> = {
-  web: "ALPHA_WEB_URL",
-  platform: "ALPHA_PLATFORM_URL",
-  account: "ALPHA_ACCOUNT_URL",
-  cloud: "ALPHA_CLOUD_URL",
-  mcp: "ALPHA_MCP_URL",
+  web: "CODEPUPPY_WEB_URL",
+  platform: "CODEPUPPY_PLATFORM_URL",
+  account: "CODEPUPPY_ACCOUNT_URL",
+  cloud: "CODEPUPPY_CLOUD_URL",
+  mcp: "CODEPUPPY_MCP_URL",
 }
 const KEYS = ["web", "platform", "account", "cloud", "mcp"] as const
 

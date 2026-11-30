@@ -1650,6 +1650,7 @@ test("one fork authorizes the complete relay and same-environment direct snapsho
   const health = await Bun.file(new URL("./fixtures/relay-route/health-cloud.json", import.meta.url)).text()
   globalThis.fetch = (async () => new Response(health, { headers: { "content-type": "application/json" } })) as typeof fetch
   const originalModel = process.env.CODEPUPPY_BASE_URL
+  const originalCloudMcp = process.env.CODEPUPPY_CLOUD_MCP_URL
   delete process.env.CODEPUPPY_BASE_URL
   initEndpoints(userDataPath, () => {})
   setDiscoveredEndpoints({ schema_version: 1, ...prod.direct, ...prod.relay })
@@ -1681,6 +1682,9 @@ test("one fork authorizes the complete relay and same-environment direct snapsho
     setDiscoveredEndpoints({ schema_version: 1, ...prod.direct })
     if (originalModel === undefined) delete process.env.CODEPUPPY_BASE_URL
     else process.env.CODEPUPPY_BASE_URL = originalModel
+    if (originalCloudMcp === undefined) delete process.env.CODEPUPPY_CLOUD_MCP_URL
+    else process.env.CODEPUPPY_CLOUD_MCP_URL = originalCloudMcp
+    initEndpoints(userDataPath, () => {})
     globalThis.fetch = originalFetch
   }
 })

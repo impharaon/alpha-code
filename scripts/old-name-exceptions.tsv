@@ -1213,7 +1213,7 @@ docs/contracts/desktop-release-manifest.md	impharaon/alpha-code jinjunnn/alpha-c
 packages/ui-mac/src/main/updater.ts	jinjunnn/alpha-code	1	external-anchor	#1855 仍在线 v0.2.8 签名清单的仓库值与移除注释
 packages/ui-mac/src/main/updater.ts	impharaon/alpha-code jinjunnn/alpha-code	1	external-anchor	#1855 明确允许的两个发布仓库；拒绝外部仓库
 
-docs/runbooks/distribution.md	ALPHA_ENV	2	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
+docs/runbooks/distribution.md	ALPHA_ENV	3	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/codepuppy-contracts-consumer/alpha-platform-model-catalog.lock.json	impharaon/alpha-platform	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/codepuppy-contracts-consumer/src/decode.ts	../vendor/alpha-platform-model-catalog/contracts/v2/byok-catalog.schema.json	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/electron.vite.config.ts	process.env.ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
@@ -1221,11 +1221,6 @@ packages/ui-mac/electron.vite.config.ts	ALPHA_ENV	1	external-anchor	S13: consume
 packages/ui-mac/electron.vite.config.ts	import.meta.env.ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/package.json	ALPHA_ENV	2	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/scripts/test-preload.ts	process.env.ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/src/main/codepuppy-endpoints.ts	ALPHA_WEB_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/src/main/codepuppy-endpoints.ts	ALPHA_PLATFORM_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/src/main/codepuppy-endpoints.ts	ALPHA_ACCOUNT_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/src/main/codepuppy-endpoints.ts	ALPHA_CLOUD_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/src/main/codepuppy-endpoints.ts	ALPHA_MCP_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/src/main/env.d.ts	ALPHA_ENV:	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/src/shared/codepuppy-config.ts	ALPHA_ENV.	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/codepuppy-contracts-consumer/src/config.ts	../vendor/alpha-platform/contracts/config/environments.v1.json	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
@@ -1238,11 +1233,9 @@ packages/codepuppy-contracts-consumer/alpha-platform-contract.lock.json	文件�
 packages/codepuppy-contracts-consumer/alpha-platform-model-catalog.lock.json	文件名	1	external-anchor	文件名由别的仓定义并按锁文件 / vendor 逐字节钉住:仓库名派生的锁文件名、alpha-platform 产出的 vendor 文件名,owner D3 未裁仓库名,不改
 
 docs/architecture/modules.md	alpha-platform	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/scripts/document-quality/host.ts	process.env.ALPHA_PLATFORM_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/scripts/document-quality/host.ts	process.env.ALPHA_CLOUD_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/scripts/document-quality/host.ts	process.env.ALPHA_MCP_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/src/renderer/i18n/en.ts	ALPHA_CLOUD_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
-packages/ui-mac/src/renderer/i18n/zh.ts	ALPHA_CLOUD_URL	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 packages/ui-mac/src/shared/data/egress-static.v1.json	alpha-web	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
 
 packages/ui-mac/src/shared/codepuppy-config.ts	ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
+
+.github/workflows/codepuppy-windows-build.yml	ALPHA_ENV:	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.
+CLAUDE.md	ALPHA_ENV	1	external-anchor	S13: consumed platform contract paths, published ALPHA environment keys and repository identifiers; exact external names remain authoritative.

@@ -784,6 +784,9 @@ export async function spawnLocalServer(
   if (!fence && process.platform === "darwin")
     throw new Error("process fence plan returned nothing on darwin — sidecar fork refused (an unfenced engine must not start)")
   if (fence?.configFenceRoots) plannedConfigFenceRoots = fence.configFenceRoots
+  // #1859:插件数据根在 fork 之前定下,按与启动文档同一个主目录(exported.home)推导 —— Windows 默认没有 HOME,
+  // 拿 sidecarEnv.HOME 推导会在 fork 之后抛 ERR_INVALID_ARG_TYPE,留下一个永远等不到 start 的子进程。
+  const pluginDataHome = (fence?.roots ?? resolveEngineRoots(sidecarEnv, exported.home)).dataHome
   // DESIGN-local-plugin-install §4.16:命令来源的查找子进程用这一代的同一组 CF 规则与同一个代理端口;C1 另含主进程实际加载的自定义 env 文件。
   if (fence?.configFence && egressProxyPort !== undefined) {
     const envFile = userEnvFile(process.env)
@@ -915,7 +918,7 @@ export async function spawnLocalServer(
   // literal deny keeps it uncovered), which can be issued once more; a second extension for the same directory is
   // harmless (DESIGN-engine-config-fence D14). A definite consume failure, or a failure before any token existed, may retry.
   const possiblyConsumed = new Set<string>()
-  publishPluginDataHome((fence?.roots ?? resolveEngineRoots(sidecarEnv, sidecarEnv.HOME!)).dataHome)
+  publishPluginDataHome(pluginDataHome)
   publishPluginEnvironment(sidecarEnv)
   // The one source of this generation's write roots: the exact profile bytes it applies, parsed by the renderer's
   // module (its allow rules and, after them, the protected deny blocks). An unrecognised form leaves this undefined, and

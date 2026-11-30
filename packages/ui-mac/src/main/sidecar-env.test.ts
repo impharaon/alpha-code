@@ -649,6 +649,42 @@ describe("createSidecarEnv — container-valued vars", () => {
 })
 
 // ── REQ-137 `#1337`:sidecar 的代理栈由策略代理独占决定 ─────────────────────────────────
+// #1859:Windows 交来的是系统存的写法(`Path`、`ComSpec`…)。win32 上七个系统变量按一种写法放行(区分大小写的放行规则判的是改写后的
+// 名字),拒绝规则照旧不分大小写;别的平台同一份输入不改写 —— 控制组,证明夹具测得出改写这一步。
+describe("createSidecarEnv — Windows system variables (#1859)", () => {
+  const windows = {
+    Path: "C:\\Windows\\system32;C:\\Windows",
+    USERPROFILE: "C:\\Users\\u",
+    SystemRoot: "C:\\Windows",
+    ComSpec: "C:\\Windows\\system32\\cmd.exe",
+    PATHEXT: ".COM;.EXE;.BAT;.CMD",
+    APPDATA: "C:\\Users\\u\\AppData\\Roaming",
+    windir: "C:\\Windows",
+    opencode_config_content: '{"provider":{"x":{"options":{"apiKey":"leak"}}}}',
+    Some_Token: "leak",
+  }
+
+  test("win32: the seven system variables pass under one spelling; the deny rules still hold in any casing", () => {
+    expect(createSidecarEnv(windows, { platform: "win32" })).toEqual({
+      PATH: windows.Path,
+      USERPROFILE: windows.USERPROFILE,
+      SystemRoot: windows.SystemRoot,
+      COMSPEC: windows.ComSpec,
+      PATHEXT: windows.PATHEXT,
+      APPDATA: windows.APPDATA,
+      windir: windows.windir,
+    })
+  })
+
+  test("win32: a source that already holds the canonical spelling keeps it", () => {
+    expect(createSidecarEnv({ PATH: "canonical", Path: "stored" }, { platform: "win32" })).toEqual({ PATH: "canonical" })
+  })
+
+  test("other platforms: no rewrite, and only PATH among them is allowed (control)", () => {
+    expect(createSidecarEnv({ ...windows, PATH: "/usr/bin" }, { platform: "darwin" })).toEqual({ PATH: "/usr/bin" })
+  })
+})
+
 describe("sidecarEgressProxyEnv (#1337)", () => {
   test("八个代理变量整份给出:六个指向 loopback 策略代理、两个 NO_PROXY 只留 loopback;叠在 createSidecarEnv 之上时用户导出的值不存活", () => {
     const env = sidecarEgressProxyEnv(51337)

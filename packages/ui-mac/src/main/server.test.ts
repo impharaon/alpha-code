@@ -640,6 +640,29 @@ describe("spawnLocalServer", () => {
     }
   })
 
+  // #1859:Windows 默认没有 HOME,也没有 XDG_DATA_HOME。修前插件数据根按 sidecarEnv.HOME! 推导,在 fork 之后抛 ERR_INVALID_ARG_TYPE,
+  // 子进程留着等不到 start。现在它在 fork 之前按启动文档同一个主目录推导。bun 的 os.homedir() 取进程启动时的 HOME(测试隔离预载钉
+  // 不住具名导入),所以这一条在子进程里跑:子进程以临时目录为启动 HOME、环境里没有 XDG_DATA_HOME,用例里再删掉 HOME —— 推导出的路径
+  // 全在临时目录里,开发机真实的主目录一个字节都不读。
+  test.skipIf(process.env.CODEPUPPY_TEST_NO_HOME_CHILD !== "1")("#1859 child: no HOME and no XDG data home, the sidecar still forks and starts", async () => {
+    delete process.env.HOME
+    process.env.CODEPUPPY_USER_WORKSPACE_DIR = join(userDataPath, "workspace")
+    const env = await forkSidecar()
+    expect(forkCalls).toHaveLength(1)
+    expect(startCalls).toHaveLength(1)
+    expect(env.HOME).toBeUndefined()
+  })
+  test.skipIf(process.env.CODEPUPPY_TEST_NO_HOME_CHILD === "1")("#1859 Windows defaults (no HOME, no XDG_DATA_HOME): the sidecar forks and starts", () => {
+    const home = join(userDataPath, "account-home")
+    mkdirSync(home)
+    const env: Record<string, string | undefined> = { ...process.env, HOME: home, CODEPUPPY_TEST_NO_HOME_CHILD: "1" }
+    delete env.XDG_DATA_HOME
+    const run = Bun.spawnSync({ cmd: [process.execPath, "test", import.meta.path, "-t", "#1859 child"], cwd: join(import.meta.dir, "../.."), env, stdout: "pipe", stderr: "pipe" })
+    const output = run.stdout.toString() + run.stderr.toString()
+    expect(output).toContain(" 1 pass")
+    expect([run.exitCode, output]).toEqual([0, expect.any(String)])
+  })
+
   // #223 对抗审计 Major 4(2026-07-25):密钥文件同步失败后仍继续 fork —— 登出删不掉旧 token
   // 文件时只写日志继续,主权闸读到旧文件仍判 platformPays=true,新 sidecar 带着已作废的 token
   // 注册云工具;反向地登录写失败会静默回落 keyless。密钥同步是 fork 的前置条件,不是尽力而为。

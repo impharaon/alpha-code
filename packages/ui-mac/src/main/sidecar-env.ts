@@ -229,8 +229,17 @@ export function isSecretish(name: string): boolean {
 // 所以它与 OPENCODE_CONFIG_CONTENT 同列,永不继承。
 const NEVER_INHERIT = new Set(["opencode_config_content", "opencode_flags"])
 
-export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env, options: { packaged?: boolean } = {}): Record<string, string> {
+// #1859:Windows 的环境变量不分大小写,Object.entries() 给的是系统存的写法(`Path`、`ComSpec`、`SystemRoot`、`windir`)。
+// 下面七个是 win32 上 node、cmd.exe 与子进程必需的系统变量;win32 上先把它们的键改写成这一种写法,再走(区分大小写的)放行规则
+// —— 放行判的仍是确定的一个名字(I3 不变:不把 ALLOW 改成不分大小写),main 自己读 `sidecarEnv.PATH` 也读得到。同一来源里已有这个
+// 写法本身时以它为准。别的平台不改写,也不放行除 PATH 外的这几个名字。
+const WINDOWS_SYSTEM = ["PATH", "USERPROFILE", "SystemRoot", "COMSPEC", "PATHEXT", "APPDATA", "windir"]
+const WINDOWS_CANONICAL = new Map(WINDOWS_SYSTEM.map((name) => [name.toLowerCase(), name]))
+const WINDOWS_SYSTEM_NAMES: ReadonlySet<string> = new Set(WINDOWS_SYSTEM)
+
+export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env, options: { packaged?: boolean; platform?: NodeJS.Platform } = {}): Record<string, string> {
   const packaged = options.packaged === true
+  const win32 = (options.platform ?? process.platform) === "win32"
   const extra = new Set(
     (source.CODEPUPPY_ENV_ALLOWLIST_EXTRA ?? "")
       .split(",")
@@ -239,8 +248,10 @@ export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env, option
   )
 
   const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries(source)) {
+  for (const [stored, value] of Object.entries(source)) {
     if (value === undefined) continue
+    const key = win32 ? (WINDOWS_CANONICAL.get(stored.toLowerCase()) ?? stored) : stored
+    if (key !== stored && Object.hasOwn(source, key)) continue
     // Both DENY rules come FIRST and are case-insensitive (SECRETISH via /i, NEVER_INHERIT via the
     // lowercased compare), so they hold on every path — including the escape hatch — under any
     // casing the OS hands us. The ALLOW rules stay case-sensitive: that can only ever admit FEWER
@@ -251,7 +262,7 @@ export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env, option
     if (key.toUpperCase().startsWith(CODEPUPPY_PREFIX) && key !== ALLOWLIST_EXTRA) continue
     if (packaged && key.toUpperCase() === "NODE_TLS_REJECT_UNAUTHORIZED") continue
     const hatch = extra.has(key) && !(packaged && isRuntimeInjectionKey(key))
-    const allowed = hatch || EXACT.has(key) || PREFIXES.some((prefix) => key.startsWith(prefix))
+    const allowed = hatch || EXACT.has(key) || (win32 && WINDOWS_SYSTEM_NAMES.has(key)) || PREFIXES.some((prefix) => key.startsWith(prefix))
     if (!allowed) continue
     env[key] = String(value)
   }

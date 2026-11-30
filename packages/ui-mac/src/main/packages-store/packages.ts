@@ -1,3 +1,4 @@
+import { releaseConnectionBindings } from "../codepuppy-connection-store"
 import { canonicalJson, decodePluginPackageV2, sha256Hex, type PluginPackageV2, type Sha256, type TreeNode } from "@codepuppy/kernel"
 import { mkdirSync, readFileSync, realpathSync } from "node:fs"
 import { join } from "node:path"
@@ -5,7 +6,7 @@ import type { ExtensionRuntimeSnapshotV1 } from "../../shared/extension-runtime-
 import { writeLayerFile } from "../layer-file"
 import { layoutPaths } from "../user-data-layout"
 import { PackagesStoreError, type AfterCommit, type PackagesStore, type Reader, type Staging, type Writer } from "./index"
-import { packageKey, pluginHostName } from "./names"
+import { packageKey, pluginHostName, packageComponentId } from "./names"
 import { materializePackageTree, recordPackageFiles, verifyPackageTree } from "./trees"
 
 export type PackageScope = "global" | { project: string }
@@ -66,14 +67,16 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
     const pkg = Number(row.pkg)
     const states = new Map(db.prepare("SELECT entry_id, kind, enabled, crash_count, tripped_at, trip_reason FROM components WHERE pkg = ?").all(pkg).map((row) => [row.entry_id, row]))
     db.prepare("DELETE FROM components WHERE pkg = ?").run(pkg)
+    const occupied = new Set<string>()
     for (const entry of manifest.entries) {
+      const name = pluginHostName(entry, manifest.id, occupied, () => true)
       const previousState = states.get(entry.id)
       const state = previousState?.kind === entry.kind ? previousState : undefined
       const resources = input.hostCode?.policyResources.get(entry.id)
       if (entry.kind === "opencode-plugin" && !resources) throw new PackagesStoreError("integrity", `Missing policy resources for ${entry.id}`)
       const nodes = manifest.materialization === "copy" ? manifest.tree.filter((node) => node.path === entry.sourcePath || entry.kind === "skill" && node.path.startsWith(entry.directory + "/")) : manifest.link.topLevel
       const digest = `sha256:${sha256Hex(new TextEncoder().encode(canonicalJson({ entry, nodes })))}`
-      db.prepare("INSERT INTO components (pkg,scope,scope_key,kind,name,entry_id,component_digest,enabled,runtime_digest,policy_resources_json,crash_count,tripped_at,trip_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run(pkg, scope.scope, scope.scopeKey, entry.kind, entry.sourceName, entry.id, digest, state?.enabled ?? 1, entry.kind === "opencode-plugin" ? prepared.runtime?.digest ?? null : null, entry.kind === "opencode-plugin" ? canonicalJson(resources) : null, state?.crash_count ?? 0, state?.tripped_at ?? null, state?.trip_reason ?? null)
+      db.prepare("INSERT INTO components (pkg,scope,scope_key,kind,name,entry_id,component_digest,enabled,runtime_digest,policy_resources_json,crash_count,tripped_at,trip_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run(pkg, scope.scope, scope.scopeKey, entry.kind, name, entry.id, digest, state?.enabled ?? 1, entry.kind === "opencode-plugin" ? prepared.runtime?.digest ?? null : null, entry.kind === "opencode-plugin" ? canonicalJson(resources) : null, state?.crash_count ?? 0, state?.tripped_at ?? null, state?.trip_reason ?? null)
     }
     if (prepared.tree) recordPackageFiles(db, prepared.tree.digest, prepared.tree.tree)
     if (prepared.runtime) recordPackageFiles(db, prepared.runtime.digest, prepared.runtime.tree)
@@ -94,7 +97,13 @@ export function uninstallPackage(store: PackagesStore, packageId: string, scopeI
   return store.mutate("uninstall", async () => {}, (db) => {
     verifyScope(scope)
     const row = installedRow(db, packageId, scope)
-    if (row) db.prepare("DELETE FROM packages WHERE pkg = ?").run(row.pkg!)
+    if (row) {
+      const decoded = decodePluginPackageV2(JSON.parse(String(row.manifest_json)))
+      if (!decoded.ok) throw new PackagesStoreError("integrity", "Installed package definition cannot be read")
+      const ids = decoded.value.entries.map(entry => packageComponentId(decoded.value.id, scope.scopeKey, entry.id))
+      releaseConnectionBindings(db, ids, new Date().toISOString())
+      db.prepare("DELETE FROM packages WHERE pkg = ?").run(row.pkg!)
+    }
     return { value: { removed: !!row }, afterCommit: packageAfterCommit(scope) }
   })
 }

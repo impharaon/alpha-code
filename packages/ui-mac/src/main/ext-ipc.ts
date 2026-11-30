@@ -966,7 +966,7 @@ export function registerExtIpcHandlers(
    * 它们的 config 键由事务自己的 config item 删掉(在引擎的锁与 before-image 回滚里),所以这条
    * 路径按构造不碰配置,**不可能**重入 `withConfigWriteLock`(R2 Blocker 1 正是那次重入)。
    */
-  const packageChildFileCleanup = (children: Array<{ kind: string; name: string }>): PackageArtifactRemovalV1 =>
+  const packageChildFileCleanup = (children: Array<{ kind: string; name: string }>): Promise<PackageArtifactRemovalV1> =>
     removePackageChildArtifactsV1(codepuppyGlobalRoot(), children, { ...packageArtifactInstallers(), removeFsInstall: removeFsInstallFilesOnly }, {
       skipConfig: true,
     })
@@ -1240,7 +1240,7 @@ export function registerExtIpcHandlers(
   const activatePackageMcp = (packageId: string) => convergeManagedMcp(managedMcpNamesOf(codepuppyGlobalRoot(), packageId))
   const reloadPackageSkills = (packageId: string) => reloads.request({ scope: "global", items: packageReloadItems(packageId), reason: `installed package content ${packageId}`, connectorChange: packageNeedsStartupRefresh(packageId) })
   const removeDepartingPackageComponents = async (children: Array<{ kind: string; name: string }>) => {
-    const removed = packageChildFileCleanup(children)
+    const removed = await packageChildFileCleanup(children)
     if (!removed.ok) getLogger().warn("Package departing content cleanup is pending")
     await convergeManagedMcp(children.filter((child) => child.kind === "mcp").map((child) => child.name)).catch(() => undefined)
   }

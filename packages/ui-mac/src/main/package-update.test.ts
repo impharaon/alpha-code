@@ -617,18 +617,18 @@ function materialiseDepartingAgent(): void {
   writeFileSync2(join(root, "agents", "departing-agent.md"), "---\ndescription: d\n---\nsys")
 }
 
-test("R2 Blocker 1:持 root bundle 锁时,update 的 files-only 生产接缝必须成功(结构上碰不到配置锁)", () => {
+test("R2 Blocker 1:持 root bundle 锁时,update 的 files-only 生产接缝必须成功(结构上碰不到配置锁)", async () => {
   materialiseDepartingAgent()
   const held = tryAcquireBundleLock(root, { txId: "probe-files-only" })
   expect(held.ok).toBe(true)
   if (!held.ok) return
   try {
-    const outcome = removePackageChildArtifactsV1(
+    const outcome = (await removePackageChildArtifactsV1(
       root,
       [{ kind: "agent", name: "departing-agent" }],
       { ...productionInstallers(), removeFsInstall: removeFsInstallFilesOnly },
       { skipConfig: true },
-    )
+    ))
     expect(outcome.ok, JSON.stringify(outcome).slice(0, 300)).toBe(true)
     expect(existsSync(join(root, "agents", "departing-agent.md"))).toBe(false)
   } finally {
@@ -636,13 +636,13 @@ test("R2 Blocker 1:持 root bundle 锁时,update 的 files-only 生产接缝必�
   }
 })
 
-test("R2 Blocker 1 的区分度:同一把锁下,整包卸载用的**完整**接缝会因 config busy 失败", () => {
+test("R2 Blocker 1 的区分度:同一把锁下,整包卸载用的**完整**接缝会因 config busy 失败", async () => {
   materialiseDepartingAgent()
   const held = tryAcquireBundleLock(root, { txId: "probe-full-seam" })
   expect(held.ok).toBe(true)
   if (!held.ok) return
   try {
-    const outcome = removePackageChildArtifactsV1(root, [{ kind: "agent", name: "departing-agent" }], productionInstallers())
+    const outcome = (await removePackageChildArtifactsV1(root, [{ kind: "agent", name: "departing-agent" }], productionInstallers()))
     // 这正是 R1 那版把删除搬进 commitReceipt 之后会发生的事 —— 而当时它被 warning 吞掉、报成功。
     expect(outcome.ok).toBe(false)
     if (!outcome.ok) expect(outcome.reason).toContain("busy")

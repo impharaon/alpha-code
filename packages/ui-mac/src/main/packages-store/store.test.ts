@@ -1,3 +1,4 @@
+import { packageComponentId } from "./names"
 import { afterEach, expect, test } from "bun:test"
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -216,10 +217,34 @@ test("recorded agent and MCP payload install and uninstall atomically with isola
   expect(readFileSync(f.paths.runtimeSnapshot, "utf8")).not.toContain("fixture-credential-value")
   expect(f.store.read((db) => db.prepare("SELECT * FROM package_files WHERE kind = 'symlink'").get()?.mode)).toBe(null)
   expect(pkg.entries.some((entry) => entry.entry.kind === "agent")).toBe(true)
+  // App-owned record shape from package-codepuppy-connection.test.ts; uninstall releases only this package's bindings.
+  const connection = { schema: "codepuppy.connection-record.v1", connectionId: "c-" + "a".repeat(32), handlerId: "test-handler", serviceId: "example", accountLabel: "fixture account", reuseKey: "fixture-account", state: "ready", packageBindings: [packageComponentId(manifest.id, "", manifest.entries.find(entry => entry.kind === "agent")!.id), packageComponentId(manifest.id, "", originalMcp.id), "mcp:other"], createdAt: "2026-07-31T00:00:00.000Z", updatedAt: "2026-07-31T00:00:00.000Z" }
+  await f.store.mutate("save-config", async () => {}, db => { db.prepare("INSERT INTO connections (connection_id,record_json) VALUES (?,?)").run(connection.connectionId, JSON.stringify(connection)); return { value: undefined, afterCommit: [] } })
   expect(await uninstallPackage(f.store, manifest.id, "global")).toEqual({ removed: true })
+  const remaining = f.store.read(db => JSON.parse(String(db.prepare("SELECT record_json FROM connections").get()!.record_json)))
+  expect(remaining.packageBindings).toEqual(["mcp:other"])
+  expect(remaining.state).toBe("ready")
+  expect(f.store.read(db => db.prepare("SELECT count(*) AS total FROM tx_log WHERE op = 'uninstall'").get()?.total)).toBe(1)
+
   expect(f.store.read((db) => db.prepare("SELECT count(*) AS n FROM components").get()?.n)).toBe(0)
   expect(existsSync(pkg.packageRoot)).toBe(false)
   expect(f.events.some((line) => line.includes("config busy"))).toBe(false)
+})
+
+// Module layer: source names belong to their packages; the installed engine name owns collision checks.
+test("different packages keep distinct installed component names for the same source name", async () => {
+  const f = fixture()
+  const capture = await captureStandardFixture("claude:feature-dev")
+  const converted = await convertPluginTree(capture, { id: "local:first", ownership: { authored: "recorded upstream", curated: false, distributed: "third-party", supportTier: "community" } })
+  const second: PluginPackageV2 = { ...converted.package, id: "local:second", entries: converted.package.entries.map(entry => entry.kind === "agent" ? { ...entry, instruction: [...entry.instruction, "\nPackage-specific instruction."] } : entry) }
+  for (const manifest of [converted.package, second]) await installPackage(f.store, f.root, { manifest, scope: "global", readFile: async file => converted.replacements.get(file) ?? capture.readFile(file) })
+  const snapshot = f.store.read(db => extensionRuntimeSnapshot(db, f.root, "/engine-data"))
+  expect(snapshot.packages).toHaveLength(2)
+  const names = snapshot.packages.map(pkg => pkg.entries.find(item => item.entry.kind === "agent")!.hostName)
+  expect(new Set(names).size).toBe(2)
+  const persisted = f.store.read(db => db.prepare("SELECT name FROM components WHERE kind = 'agent'").all().map(row => row.name))
+  expect(persisted).toContain(names[0])
+  expect(persisted).toContain(names[1])
 })
 
 test("process exits at every durable boundary recover the whole old or new revision and collect sealed staging", async () => {

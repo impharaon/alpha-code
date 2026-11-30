@@ -200,7 +200,7 @@ describe("#840 engine visibility —— 判据是引擎真的读它的那条路"
         removeInstallGrants,
         removePluginPath: never("removePluginPath"),
       }
-      const uninstalled = uninstallPackageV1(PACKAGE_ID, { globalRoot: () => root, installers })
+      const uninstalled = (await uninstallPackageV1(PACKAGE_ID, { globalRoot: () => root, installers }))
       expect(uninstalled.ok, JSON.stringify(uninstalled).slice(0, 400)).toBe(true)
 
       // config 叶回到卸载前(缺席)、grants 消失、账本记录消失。

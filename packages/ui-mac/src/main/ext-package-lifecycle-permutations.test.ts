@@ -228,14 +228,14 @@ afterEach(() => {
 // ── ① canonical permutations ─────────────────────────────────────────────────────────────────
 
 describe("REQ-128 #698 —— canonical permutations", () => {
-  test("整包卸载:独占 child 真删、共享 child 保留并说得出理由、一次 mutation", () => {
+  test("整包卸载:独占 child 真删、共享 child 保留并说得出理由、一次 mutation", async () => {
     seedPackage(GRAPH_A, A_CHILDREN, OWNER_A, DIGEST_A)
     seedPackage(GRAPH_B, B_CHILDREN, OWNER_B, DIGEST_B)
     expect(claimOwnersOf(root, "skill", "shared").sort()).toEqual([OWNER_A, OWNER_B].sort())
 
     const calls: Calls = []
     const writes = countLedgerWrites()
-    const outcome = uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) })
+    const outcome = (await uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) }))
 
     expect(outcome.ok).toBe(true)
     if (!outcome.ok) return
@@ -259,7 +259,7 @@ describe("REQ-128 #698 —— canonical permutations", () => {
     expect(graphsOf(root).map((graph) => graph.packageId)).toEqual([PKG_B])
 
     // 再卸 B:共享 child 此刻没有别的 owner ⇒ 该删了。
-    const outcomeB = uninstallPackageV1(PKG_B, { globalRoot: () => root, installers: installers(calls) })
+    const outcomeB = (await uninstallPackageV1(PKG_B, { globalRoot: () => root, installers: installers(calls) }))
     expect(outcomeB.ok).toBe(true)
     if (!outcomeB.ok) return
     expect(outcomeB.removed.map((entry) => `${entry.kind}:${entry.name}`).sort()).toEqual(["agent:b-root", "skill:shared"])
@@ -268,14 +268,14 @@ describe("REQ-128 #698 —— canonical permutations", () => {
     expect(graphsOf(root)).toEqual([])
   })
 
-  test("standalone → Bundle:用户先单装,再被包收编;卸包时它留下,理由是「你自己也装过」", () => {
+  test("standalone → Bundle:用户先单装,再被包收编;卸包时它留下,理由是「你自己也装过」", async () => {
     // 用户先自己装 skill:shared(standalone claim 由生产写器在 V3 激活后自然产生)。
     seedPackage(GRAPH_B, B_CHILDREN, OWNER_B, DIGEST_B)
     expect(upsertRecordsV2(root, [upsertInput(A_CHILDREN[2]!, DIGEST_A)]).ok).toBe(true)
     expect(claimOwnersOf(root, "skill", "shared").sort()).toEqual([OWNER_B, standaloneOwner("skill", "shared")].sort())
 
     const calls: Calls = []
-    const outcome = uninstallPackageV1(PKG_B, { globalRoot: () => root, installers: installers(calls) })
+    const outcome = (await uninstallPackageV1(PKG_B, { globalRoot: () => root, installers: installers(calls) }))
     expect(outcome.ok).toBe(true)
     if (!outcome.ok) return
     expect(outcome.retained).toEqual([
@@ -292,11 +292,11 @@ describe("REQ-128 #698 —— canonical permutations", () => {
     expect(claimOwnersOf(root, "skill", "shared")).toEqual([standaloneOwner("skill", "shared")])
   })
 
-  test("Bundle → standalone:卸包之后,那个 child 变回一件普通的单装物,能被正常卸载", () => {
+  test("Bundle → standalone:卸包之后,那个 child 变回一件普通的单装物,能被正常卸载", async () => {
     seedPackage(GRAPH_B, B_CHILDREN, OWNER_B, DIGEST_B)
     expect(upsertRecordsV2(root, [upsertInput(A_CHILDREN[2]!, DIGEST_A)]).ok).toBe(true)
     const calls: Calls = []
-    expect(uninstallPackageV1(PKG_B, { globalRoot: () => root, installers: installers(calls) }).ok).toBe(true)
+    expect((await uninstallPackageV1(PKG_B, { globalRoot: () => root, installers: installers(calls) })).ok).toBe(true)
     // 现在它只剩 standalone owner ⇒ 直接卸载的判决是「删」,不再是「被 Bundle 拥有,去卸包」。
     const state = readPackageLedgerStateV1(root)
     expect(state.ok).toBe(true)
@@ -305,7 +305,7 @@ describe("REQ-128 #698 —— canonical permutations", () => {
     expect(state.packageGraphs).toEqual([])
   })
 
-  test("legacy-protected 存量永不被整包卸载带走", () => {
+  test("legacy-protected 存量永不被整包卸载带走", async () => {
     // V3 激活时,账本里已有的、没人认领的 record 一律 legacy-protected(生产行为)。
     expect(upsertRecordsV2(root, [upsertInput({ componentId: "skill:ancient", kind: "skill", name: "ancient" }, DIGEST_A)]).ok).toBe(true)
     seedPackage(GRAPH_A, A_CHILDREN, OWNER_A, DIGEST_A)
@@ -323,7 +323,7 @@ describe("REQ-128 #698 —— canonical permutations", () => {
     expect(applied).toMatchObject({ ok: true, replayed: true })
 
     const calls: Calls = []
-    expect(uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) }).ok).toBe(true)
+    expect((await uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) })).ok).toBe(true)
     expect(findRecordV2(root, "skill", "ancient")).not.toBeNull()
     expect(claimOwnersOf(root, "skill", "ancient")).toEqual([LEGACY_PROTECTED_OWNER])
     expect(calls.filter((call) => call.includes("ancient"))).toEqual([])
@@ -340,7 +340,7 @@ describe("REQ-128 #698 —— canonical permutations", () => {
    * 既有的 standalone 用例避开了这一格:它先用**另一个包**激活 V3,于是 `upsertRecordsV2` 走的是
    * 「V3 已激活 ⇒ 自带 standalone claim」那条路。首包碰撞是另一格。
    */
-  test("首个 V3 Bundle 与用户既有同名安装碰撞:那份存量必须拿到 legacy 保护,卸包时一件都不许动", () => {
+  test("首个 V3 Bundle 与用户既有同名安装碰撞:那份存量必须拿到 legacy 保护,卸包时一件都不许动", async () => {
     // ① V3 尚未激活:用户自己装的 skill:shared 在账上,没有任何 claim。
     expect(upsertRecordsV2(root, [upsertInput(A_CHILDREN[2]!, DIGEST_A)]).ok).toBe(true)
     materialise([A_CHILDREN[2]!])
@@ -353,7 +353,7 @@ describe("REQ-128 #698 —— canonical permutations", () => {
 
     // ③ 卸掉这个 Bundle:用户那份存量一件都不许动。
     const calls: Calls = []
-    const outcome = uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) })
+    const outcome = (await uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) }))
     expect(outcome.ok).toBe(true)
     if (!outcome.ok) return
     expect(outcome.retained).toEqual([
@@ -379,17 +379,17 @@ describe("REQ-128 #698 —— canonical permutations", () => {
 // ── ② 顺序与故障:判决 → 删实物 → 一次 mutation ────────────────────────────────────────────────
 
 describe("REQ-128 #698 —— 顺序与故障", () => {
-  test("实物删除失败 ⇒ 账本逐字节不变、图仍在、重试收敛", () => {
+  test("实物删除失败 ⇒ 账本逐字节不变、图仍在、重试收敛", async () => {
     seedPackage(GRAPH_A, A_CHILDREN, OWNER_A, DIGEST_A)
     const before = readRaw()
     const calls: Calls = []
     const writes = countLedgerWrites()
 
     // 失败的不是第一个 child(a-root 排第一):部分删除已经发生,而账本仍必须一个字节都不动。
-    const failed = uninstallPackageV1(PKG_A, {
+    const failed = (await uninstallPackageV1(PKG_A, {
       globalRoot: () => root,
       installers: installers(calls, { failFsFor: "skill:a-only" }),
-    })
+    }))
     expect(failed.ok).toBe(false)
     if (!failed.ok) {
       expect(failed.stage).toBe("artifacts")
@@ -402,7 +402,7 @@ describe("REQ-128 #698 —— 顺序与故障", () => {
     expect(fs.existsSync(artifactPath("agent", "a-root"))).toBe(false)
 
     // 重试:同一份判决重新算出来,已删的部分幂等,这次收敛。
-    const retried = uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) })
+    const retried = (await uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) }))
     expect(retried.ok).toBe(true)
     expect(writes()).toBe(1)
     expect(graphsOf(root)).toEqual([])
@@ -414,16 +414,16 @@ describe("REQ-128 #698 —— 顺序与故障", () => {
   // 清除接缝的 kind —— `bundle` 是合法的 `InstallReceiptType` 且不在 `packageChildKindV1` 的表里,
   // 正是「package 通道装不出来、也就没接缝」的那一格。
   // 拿一个已经有接缝的 kind 当负例,是负向覆盖**数量够了但轴不对**:错误实现照样全绿。
-  test("不认识的 child kind ⇒ 实物阶段响亮拒绝(不静默跳过)", () => {
+  test("不认识的 child kind ⇒ 实物阶段响亮拒绝(不静默跳过)", async () => {
     const calls: Calls = []
-    const outcome = removePackageChildArtifactsV1(
+    const outcome = (await removePackageChildArtifactsV1(
       root,
       [
         { kind: "skill", name: "a-only" },
         { kind: "unknown-kind", name: "not-a-package-child" }, // 违规项不放第一个
       ],
       installers(calls),
-    )
+    ))
     expect(outcome.ok).toBe(false)
     if (!outcome.ok) expect(outcome.reason).toContain("no artifact removal seam")
   })
@@ -431,16 +431,16 @@ describe("REQ-128 #698 —— 顺序与故障", () => {
   // `#809`:plugin 的落点是内容寻址的,名字算不出目录 —— 唯一真源是账本 record 的
   // `plugin-path:` configKey。它不在(或不是 plugin-path 形态)时**必须拒**,不能猜一个
   // `plugins/<name>/` 去删:猜错就是任意目录删除。
-  test("plugin child 没有 plugin-path 账本记录 ⇒ 拒绝(不猜落点)", () => {
+  test("plugin child 没有 plugin-path 账本记录 ⇒ 拒绝(不猜落点)", async () => {
     const calls: Calls = []
-    const outcome = removePackageChildArtifactsV1(
+    const outcome = (await removePackageChildArtifactsV1(
       root,
       [
         { kind: "skill", name: "a-only" },
         { kind: "plugin", name: "no-record-here" },
       ],
       installers(calls),
-    )
+    ))
     expect(outcome.ok).toBe(false)
     if (!outcome.ok) expect(outcome.reason).toContain("cannot prove which file to remove")
     expect(calls.filter((call) => call.startsWith("removePluginPath:"))).toEqual([])
@@ -448,7 +448,7 @@ describe("REQ-128 #698 —— 顺序与故障", () => {
 
   // 账本 record 在,但 `plugin-path:` 指到了受控树之外 ⇒ 圈禁判据必须拒。
   // 一本被改过的账本不得成为任意目录删除通道。
-  test("plugin 的账本路径指向 plugins 根之外 ⇒ 拒绝(圈禁 fail-closed)", () => {
+  test("plugin 的账本路径指向 plugins 根之外 ⇒ 拒绝(圈禁 fail-closed)", async () => {
     upsertRecordsV2(root, [
       {
         id: "plugin:escapee",
@@ -465,18 +465,18 @@ describe("REQ-128 #698 —— 顺序与故障", () => {
       },
     ])
     const calls: Calls = []
-    const outcome = removePackageChildArtifactsV1(root, [{ kind: "plugin", name: "escapee" }], installers(calls))
+    const outcome = (await removePackageChildArtifactsV1(root, [{ kind: "plugin", name: "escapee" }], installers(calls)))
     expect(outcome.ok).toBe(false)
     if (!outcome.ok) expect(outcome.reason).toContain("is not under")
     expect(calls.filter((call) => call.startsWith("removePluginPath:"))).toEqual([])
   })
 
-  test("卸载一个没装过的 packageId / 非法 packageId ⇒ 计划期失败,零副作用", () => {
+  test("卸载一个没装过的 packageId / 非法 packageId ⇒ 计划期失败,零副作用", async () => {
     seedPackage(GRAPH_A, A_CHILDREN, OWNER_A, DIGEST_A)
     const before = readRaw()
     const calls: Calls = []
     for (const bad of ["package:never-installed", "NOT A PACKAGE ID", ""]) {
-      const outcome = uninstallPackageV1(bad, { globalRoot: () => root, installers: installers(calls) })
+      const outcome = (await uninstallPackageV1(bad, { globalRoot: () => root, installers: installers(calls) }))
       expect(outcome.ok, bad).toBe(false)
       if (!outcome.ok) expect(outcome.stage).toBe("plan")
     }
@@ -496,13 +496,13 @@ describe("REQ-128 #698 —— 篡改与越权一律响亮失败", () => {
     return readRaw()
   }
 
-  test("被篡改的 graph 节点 ⇒ 整包卸载在计划期就失败,字节零改动", () => {
+  test("被篡改的 graph 节点 ⇒ 整包卸载在计划期就失败,字节零改动", async () => {
     const before = mutate((ledger) => {
       const graphs = ledger.packageGraphs as PackageGraphV1[]
       graphs[0]!.children[1]!.name = "hijacked" // 第二个 child,不是第一个
     })
     const calls: Calls = []
-    const outcome = uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) })
+    const outcome = (await uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) }))
     expect(outcome.ok).toBe(false)
     // 图解码失败 ⇒ 这张图根本读不出来 ⇒ 「没装」而不是「装了但坏了」不可接受:必须报出来。
     if (!outcome.ok) expect(outcome.stage).toBe("plan")
@@ -510,14 +510,14 @@ describe("REQ-128 #698 —— 篡改与越权一律响亮失败", () => {
     expect(readRaw()).toBe(before)
   })
 
-  test("dangling claim(claim 指向一个没有 record 的 child)⇒ **计划期**拒绝:零删除调用、实物全在", () => {
+  test("dangling claim(claim 指向一个没有 record 的 child)⇒ **计划期**拒绝:零删除调用、实物全在", async () => {
     // 违规项追加在 claims 集合的**末尾** —— 「只检查第一个」必须红。
     const before = mutate((ledger) => {
       const claims = ledger.claims as PackageClaimV1[]
       claims.push({ kind: "skill", name: "never-installed", owners: [standaloneOwner("skill", "never-installed")] })
     })
     const calls: Calls = []
-    const outcome = uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) })
+    const outcome = (await uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) }))
     expect(outcome.ok).toBe(false)
     if (!outcome.ok) {
       expect(outcome.reason).toContain("dangling claim")
@@ -531,13 +531,13 @@ describe("REQ-128 #698 —— 篡改与越权一律响亮失败", () => {
     expect(readRaw()).toBe(before)
   })
 
-  test("认不出的 owner token(混在合法 owner 后面)⇒ 计划期拒绝:零删除调用、实物全在", () => {
+  test("认不出的 owner token(混在合法 owner 后面)⇒ 计划期拒绝:零删除调用、实物全在", async () => {
     const before = mutate((ledger) => {
       const claims = ledger.claims as PackageClaimV1[]
       claims[claims.length - 1]!.owners = [OWNER_A, "bundle:evil"] // 违规项在第二位
     })
     const calls: Calls = []
-    const outcome = uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) })
+    const outcome = (await uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) }))
     expect(outcome.ok).toBe(false)
     if (!outcome.ok) expect(outcome.stage).toBe("plan")
     expect(calls).toEqual([])
@@ -583,10 +583,10 @@ describe("REQ-128 #698 —— 篡改与越权一律响亮失败", () => {
         ;(ledger.packageGraphs as PackageGraphV1[])[0]!.children[1]!.name = "hijacked"
       },
     ],
-  ])("账本不自洽的每一种形态:%s ⇒ 计划期拒、零删除调用、实物全在", (_label, edit) => {
+  ])("账本不自洽的每一种形态:%s ⇒ 计划期拒、零删除调用、实物全在", async (_label, edit) => {
     const before = mutate(edit)
     const calls: Calls = []
-    const outcome = uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) })
+    const outcome = (await uninstallPackageV1(PKG_A, { globalRoot: () => root, installers: installers(calls) }))
     expect(outcome.ok).toBe(false)
     if (!outcome.ok) expect(outcome.stage).toBe("plan")
     expect(calls).toEqual([])

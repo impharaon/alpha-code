@@ -22,3 +22,8 @@ export function pluginHostName(
   }
   throw Error("Plugin component identity collision")
 }
+
+/** Public component identities remain opaque while installations in different scopes stay distinct. */
+export function packageComponentId(packageId: string, scopeKey: string, entryId: string) {
+  return "component:" + sha256Hex(new TextEncoder().encode(JSON.stringify([packageId, scopeKey, entryId]))).slice(0, 32)
+}

@@ -211,7 +211,7 @@ describe("REQ-235 cloud@1 package: authorization, receipts-only install, uninsta
     expect(installed.ok).toBe(true)
     expect(readCapabilityGrant(root, grantKey)).not.toBeNull()
 
-    const removed = uninstallPackageV1(packageId, { globalRoot: () => root, installers: refusingInstallers() })
+    const removed = (await uninstallPackageV1(packageId, { globalRoot: () => root, installers: refusingInstallers() }))
     expect(removed, JSON.stringify(removed)).toMatchObject({ ok: true, removed: [{ kind: "cloud", name: componentName }] })
     expect(findRecordV2(root, "cloud", componentName)).toBeNull()
     expect(readCapabilityGrant(root, grantKey)).toBeNull()

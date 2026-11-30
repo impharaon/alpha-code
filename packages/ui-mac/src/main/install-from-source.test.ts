@@ -141,7 +141,7 @@ test("whole plugin removal deletes its owned tree without treating member skills
   const bytes = Buffer.from(await capture.readFile("skills/using-superpowers/SKILL.md"))
   writeFileSync(flat, bytes)
   const unused = () => { throw Error("No independent component files may be removed") }
-  expect(uninstallPackageV1(installed.packageId, { globalRoot: () => h.root, installers: { removeFsInstall: unused, removeMcpConfig: unused, removeCommandConfig: unused, removeMcpSecretsStrict: unused, releaseCodePuppyConnectionBindings: unused, removePluginPath: unused, removeInstallGrants } })).toMatchObject({ ok: true })
+  expect((await uninstallPackageV1(installed.packageId, { globalRoot: () => h.root, installers: { removeFsInstall: unused, removeMcpConfig: unused, removeCommandConfig: unused, removeMcpSecretsStrict: unused, releaseCodePuppyConnectionBindings: unused, removePluginPath: unused, removeInstallGrants } }))).toMatchObject({ ok: true })
   expect(existsSync(store)).toBe(false)
   expect(existsSync(data)).toBe(false)
   expect(readFileSync(join(neighbor, "state"), "utf8")).toBe("neighbor")
@@ -1151,7 +1151,7 @@ test("command marketplace source installs the printed plugin in place", () => in
   expect((await setPackageStateV1({ packageId: outcome.packageId, state: "disabled" }, { globalRoot: () => h.root, environment: () => "dev", advisoryGate: () => ({ allowed: true }), resolvePackage: async () => { throw Error("not catalog") } })).ok).toBe(true)
   const unused = () => { throw Error("No connector or plugin path belongs to this package") }
   // Command/agent registrations are config entries outside the view; their removal is the existing installers' concern.
-  expect(uninstallPackageV1(outcome.packageId, { globalRoot: () => h.root, installers: { removeFsInstall: () => ({ ok: true as const, files: [] }), removeMcpConfig: unused, removeCommandConfig: () => ({ ok: true as const }), removeMcpSecretsStrict: unused, releaseCodePuppyConnectionBindings: unused, removePluginPath: unused, removeInstallGrants } })).toMatchObject({ ok: true })
+  expect((await uninstallPackageV1(outcome.packageId, { globalRoot: () => h.root, installers: { removeFsInstall: () => ({ ok: true as const, files: [] }), removeMcpConfig: unused, removeCommandConfig: () => ({ ok: true as const }), removeMcpSecretsStrict: unused, releaseCodePuppyConnectionBindings: unused, removePluginPath: unused, removeInstallGrants } }))).toMatchObject({ ok: true })
   expect(existsSync(join(h.root, "ext-store", graph.pluginLink!.storeKey))).toBe(false)
   expect(listTree(printed)).toEqual(original)
   expect(readFileSync(join(printed, script), "utf8")).toBe("#!/bin/sh\necho changed in place\n")

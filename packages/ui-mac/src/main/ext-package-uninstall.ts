@@ -74,7 +74,7 @@ export type PackageArtifactInstallersV1 = {
    *  实现自取锁)。command 无盘上实物 —— 叶就是它的全部。 */
   removeCommandConfig(name: string): { ok: true } | { ok: false; reason: string }
   removeMcpSecretsStrict(name: string): { ok: true } | { ok: false; reason: string }
-  releaseCodePuppyConnectionBindings(componentId: string): { ok: true } | { ok: false; reason: string }
+  releaseCodePuppyConnectionBindings(componentId: string): Promise<{ ok: true } | { ok: false; reason: string }> | { ok: true } | { ok: false; reason: string }
   removeInstallGrants(root: string, keys: string[]): { ok: true; removed: string[] } | { ok: false; reason: string }
   /** `#809`:managed plugin 的 `plugin[]` 条目摘除。与 `PlannerInstallers.removePluginPath` 同名
    *  同签名(`uninstallByKey` 的 plugin 臂用的就是它)—— 两条卸载路径摘的必须是同一个东西,
@@ -99,7 +99,7 @@ export type PackageArtifactRemovalV1 =
  * 「失败即失败」),因为「在 Bundle 里装的」与「单装的」删的必须是同一堆东西。任何一件删不掉
  * 就整体失败并**立刻返回** —— 继续删下去只会扩大「实物没了、账本还在」的面。
  */
-export function removePackageChildArtifactsV1(
+export async function removePackageChildArtifactsV1(
   root: string,
   children: ReadonlyArray<{ kind: string; name: string }>,
   installers: PackageArtifactInstallersV1,
@@ -109,7 +109,7 @@ export function removePackageChildArtifactsV1(
    * 重入 `withConfigWriteLock`。整包卸载不传:它没有事务,配置删除本来就归它,且它在锁外跑。
    */
   options?: { skipConfig?: boolean },
-): PackageArtifactRemovalV1 {
+): Promise<PackageArtifactRemovalV1> {
   const removed: string[] = []
   const warnings: string[] = []
   for (const child of children) {
@@ -203,7 +203,7 @@ export function removePackageChildArtifactsV1(
       removed.push(...grants.removed)
       // `#704`:**只释放绑定**,绝不 disconnect/revoke —— 连接是共享的,真实撤销在 provider 那边。
       // 释放失败不阻断卸载(陈旧绑定只让连接看起来还被用着,那是保守方向)。
-      const released = installers.releaseCodePuppyConnectionBindings(`mcp:${child.name}`)
+      const released = await installers.releaseCodePuppyConnectionBindings(`mcp:${child.name}`)
       if (!released.ok) warnings.push(`connection binding not released for mcp:${child.name}: ${released.reason}`)
       continue
     }
@@ -356,14 +356,14 @@ export type PackageUninstallDepsV1 = {
  * 整包卸载的生产入口。renderer 只运输 packageId;要删什么、能不能删,全部由 main 从**自己的账本**
  * 重新算(与 `uninstallByKey` 同一信任边界:调用方给不出 receipt、给不出路径、给不出 owner)。
  */
-export function uninstallPackageV1(rawPackageId: unknown, deps: PackageUninstallDepsV1): PackageUninstallOutcomeV1 {
+export async function uninstallPackageV1(rawPackageId: unknown, deps: PackageUninstallDepsV1): Promise<PackageUninstallOutcomeV1> {
   const root = deps.globalRoot()
   const txId = (deps.newTransactionId ?? defaultTransactionId)()
   const planned = planPackageUninstallV1(root, typeof rawPackageId === "string" ? rawPackageId : "", txId)
   if (!planned.ok) return { ok: false, reason: planned.reason, stage: "plan" }
 
   const doomed = planned.verdicts.filter((verdict) => verdict.decision === "delete")
-  const artifacts = removePackageChildArtifactsV1(root, doomed, deps.installers)
+  const artifacts = await removePackageChildArtifactsV1(root, doomed, deps.installers)
   if (!artifacts.ok)
     return {
       ok: false,

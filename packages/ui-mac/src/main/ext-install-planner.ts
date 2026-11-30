@@ -604,7 +604,7 @@ export type PlannerInstallers = {
    *  连接是共享的、且真实副作用在 provider 那边,所以「最后一个绑定消失」不是删除条件 ——
    *  它只是「当前没有已安装的包在用」。释放失败不阻断卸载(陈旧绑定只会让连接被多留一会儿,
    *  那是安全的方向);删除只有显式 disconnect 一条路。 */
-  releaseCodePuppyConnectionBindings(componentId: string): { ok: true } | { ok: false; reason: string }
+  releaseCodePuppyConnectionBindings(componentId: string): Promise<{ ok: true } | { ok: false; reason: string }> | { ok: true } | { ok: false; reason: string }
   /** #378(Codex 裁决 Q5):npm plugin 跨配置源(主 + legacy XDG)同 base 严格检查 —— 任一侧
    *  在场都不是 fresh;任一侧不可读即拒(不能当不存在)。计划前与锁内 precondition 双调。 */
   findPluginBaseConflictStrict(pkg: string): { ok: true; existing: { spec: string; source: "main" | "legacy" } | undefined } | { ok: false; reason: string }
@@ -2726,7 +2726,7 @@ export async function uninstallByKey(rawIntent: unknown, deps: PlannerDeps): Pro
     ;(deps.transaction ?? passthroughTx).commit(tx.txId) // 外层通知钩子无副作用;真事务在引擎内
     const r = await uninstallExtensionTransaction(root, `mcp--${intent.name}`, {
       action: "config",
-      removeArtifacts: () => {
+      removeArtifacts: async () => {
         if (intent.scope === "project") {
           // REQ-136 C6:project journals own only D's config leaf and D's authorization record.
           // Global/legacy config, global secret stores and shared connection bindings are
@@ -2751,7 +2751,7 @@ export async function uninstallByKey(rawIntent: unknown, deps: PlannerDeps): Pro
         // Code Puppy Connection 不是。它是共享的、跨安装的,真实撤销发生在 provider 侧。所以这里
         // **只释放绑定**,而且**不抛错**:释放失败最多让连接看起来还被人用着(保守方向),
         // 而抛错会把一个成功的卸载卡在 uninstalling 上。
-        deps.installers.releaseCodePuppyConnectionBindings(`mcp:${intent.name}`)
+        await deps.installers.releaseCodePuppyConnectionBindings(`mcp:${intent.name}`)
       },
       commitLedger: () => {
         if (intent.scope === "project") {

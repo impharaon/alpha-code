@@ -213,7 +213,7 @@ export type PackageAdmissionDeps = {
    * 配同一组 installer)。可选,但**不是可跳过**:真有东西要删而接缝缺席时 admission 响亮拒绝,
    * 绝不让「账本说没了、实物还在跑」这种状态发生。
    */
-  removePackageChildArtifacts?: (children: Array<{ kind: string; name: string }>) => PackageArtifactRemovalV1
+  removePackageChildArtifacts?: (children: Array<{ kind: string; name: string }>) => Promise<PackageArtifactRemovalV1> | PackageArtifactRemovalV1
   /**
    * `#703`:MCP OAuth readiness 的引擎接缝(生产 = `createPackageMcpOauthEngineV1(awaitServer)`)。
    * 可选,但**不是可跳过**:包声明了 mcp-oauth 前置而接缝缺席时,required 直接拒、optional 落
@@ -1404,7 +1404,7 @@ async function executePreparedPackage(
     }
   }
   if (result.ok && doomed.length > 0 && deps.removePackageChildArtifacts) {
-    const removal = deps.removePackageChildArtifacts(doomed.map((verdict) => ({ kind: verdict.kind, name: verdict.name })))
+    const removal = await deps.removePackageChildArtifacts(doomed.map((verdict) => ({ kind: verdict.kind, name: verdict.name })))
     if (!removal.ok)
       cleanupWarnings.push(
         `removed package components are no longer active, but their leftover files could not be deleted: ${removal.reason} — they are inert; nothing retries this automatically`,
@@ -1417,7 +1417,7 @@ async function executePreparedPackage(
     builds,
     connection,
     oauth,
-    [bindConnectionsAfterCommit(result, connection, deps), ...cleanupWarnings].filter((entry): entry is string => !!entry).join("; ") || undefined,
+    [await bindConnectionsAfterCommit(result, connection, deps), ...cleanupWarnings].filter((entry): entry is string => !!entry).join("; ") || undefined,
   )
 }
 
@@ -1662,18 +1662,19 @@ function transactionOutcome(
  * is reported, not fatal: the install really did happen, and an unrecorded binding only makes the
  * connection look less used than it is — which errs toward keeping it, the safe direction.
  */
-function bindConnectionsAfterCommit(
+async function bindConnectionsAfterCommit(
   result: TxResult,
   connection: ResolvedPackageConnectionV1,
   deps: PackageAdmissionDeps,
-): string | undefined {
+): Promise<string | undefined> {
   if (!result.ok || connection.references.length === 0) return
   const scope = connectionScope(deps)
   const now = (deps.now?.() ?? new Date()).toISOString()
-  const failures = connection.references.flatMap((reference) => {
-    const bound = bindCodePuppyConnectionPackageV1(scope, reference.connectionId, reference.componentId, now)
-    return bound.ok ? [] : [bound.reason]
-  })
+  const failures: string[] = []
+  for (const reference of connection.references) {
+    const bound = await bindCodePuppyConnectionPackageV1(scope, reference.connectionId, reference.componentId, now)
+    if (!bound.ok) failures.push(bound.reason)
+  }
   return failures.length ? `connection binding not recorded: ${failures.join("; ")}` : undefined
 }
 

@@ -1,5 +1,8 @@
+import { initializePackagesStore, closePackagesStore, packagesStore } from "./packages-store/service"
+import { configureUserDataPath } from "./user-data-path"
+import { layoutPaths } from "./user-data-layout"
 import { createHash } from "node:crypto"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
@@ -25,8 +28,6 @@ import {
   lookupCodePuppyConnectionHandlerV1,
 } from "./codepuppy-connection-handlers"
 import {
-  codepuppyConnectionStorePath,
-  assertCodePuppyConnectionStoreIndependenceV1,
   bindCodePuppyConnectionPackageV1,
   readCodePuppyConnectionRecordsV1,
   releaseCodePuppyConnectionBindingsV1,
@@ -59,9 +60,12 @@ beforeEach(() => {
   mkdirSync(root, { recursive: true })
   scope = { userDataPath: userData, extensionRoot: root }
   process.env.CODEPUPPY_GLOBAL_DIR = root
+  configureUserDataPath(userData)
+  initializePackagesStore(userData, join(tmp, "engine-data"), () => {})
 })
 
-afterEach(() => {
+afterEach(async () => {
+  await closePackagesStore()
   if (previousRoot === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
   else process.env.CODEPUPPY_GLOBAL_DIR = previousRoot
   rmSync(tmp, { recursive: true, force: true })
@@ -142,7 +146,7 @@ function readyResult(reuseKey = "acct-primary") {
   return { serviceIdentity: { serviceId: "example", accountLabel: "user@example.com" }, reuseKey }
 }
 
-function seedConnection(overrides: Partial<ConnectionRecordV1> = {}): ConnectionRecordV1 {
+async function seedConnection(overrides: Partial<ConnectionRecordV1> = {}): Promise<ConnectionRecordV1> {
   const record: ConnectionRecordV1 = {
     schema: CODEPUPPY_CONNECTION_RECORD_SCHEMA_V1,
     connectionId: `c-${"a".repeat(32)}`,
@@ -156,7 +160,7 @@ function seedConnection(overrides: Partial<ConnectionRecordV1> = {}): Connection
     updatedAt: "2026-07-31T00:00:00.000Z",
     ...overrides,
   }
-  const written = upsertCodePuppyConnectionRecordV1(scope, record)
+  const written = await upsertCodePuppyConnectionRecordV1(scope, record)
   if (!written.ok) throw new Error(written.reason)
   return record
 }
@@ -523,7 +527,7 @@ describe("reuse key decides identity, the renderer never does", () => {
       { begin: 0, status: 0, disconnect: [] },
       { statuses: [{ ok: true, state: "ready", result: readyResult("acct-secondary") }] },
     )
-    seedConnection()
+    await seedConnection()
     const coordinator = coordinatorFor(table, envelope, bytes)
     const begun = await coordinator.begin({ catalogId: CATALOG_ID, prerequisiteId: PREREQUISITE_ID })
     if (!begun.ok) throw new Error(begun.reason)
@@ -574,7 +578,7 @@ describe("admission binds a connection id and nothing else", () => {
   }) {
     const { envelope, bytes } = fixture({ required: options.required })
     const { table } = fakeHandler({ begin: 0, status: 0, disconnect: [] })
-    if (options.seeded) seedConnection()
+    if (options.seeded) await seedConnection()
     let transactionCalls = 0
     const admit = admissionCoordinator({
       envelope,
@@ -656,7 +660,7 @@ describe("admission binds a connection id and nothing else", () => {
   ])("a %s record blocks a required connection with a named reason", async (_name, overrides, reasonCode) => {
     const { envelope, bytes } = fixture()
     const { table } = fakeHandler({ begin: 0, status: 0, disconnect: [] })
-    seedConnection(overrides)
+    await seedConnection(overrides)
     let transactionCalls = 0
     const admit = admissionCoordinator({ envelope, bytes, handlers: table, onTransaction: () => transactionCalls++ })
     const preview = await admit({ catalogId: CATALOG_ID, scope: { scope: "global" }, attemptId: "attempt-degraded" })
@@ -675,7 +679,7 @@ describe("admission binds a connection id and nothing else", () => {
   test("the renderer cannot name a connection in the admission intent", async () => {
     const { envelope, bytes } = fixture()
     const { table } = fakeHandler({ begin: 0, status: 0, disconnect: [] })
-    seedConnection()
+    await seedConnection()
     let transactionCalls = 0
     const admit = admissionCoordinator({ envelope, bytes, handlers: table, onTransaction: () => transactionCalls++ })
     for (const key of ["connectionId", "reuseKey", "serviceIdentity"])
@@ -703,23 +707,11 @@ describe("admission binds a connection id and nothing else", () => {
 })
 
 describe("a connection outlives the packages bound to it", () => {
-  /**
-   * The independence guard. The tempting home for this store is beside the ledger, and everything
-   * under the extension root is owned by install/uninstall transactions — a record there is not
-   * stored badly, it is scheduled for deletion. Deleting the guard makes both halves of this go
-   * green with the store sitting exactly where an uninstall would wipe it.
-   */
-  test("the store refuses to live inside the extension root", () => {
-    const captured: CodePuppyConnectionStoreScope = { userDataPath: join(root, "state"), extensionRoot: root }
-    expect(assertCodePuppyConnectionStoreIndependenceV1(captured).ok).toBe(false)
-    expect(upsertCodePuppyConnectionRecordV1(captured, seedConnection()).ok).toBe(false)
-    expect(readCodePuppyConnectionRecordsV1(captured).ok).toBe(false)
-    expect(assertCodePuppyConnectionStoreIndependenceV1(scope)).toEqual({ ok: true })
-  })
-
-  test("the production store path is outside the extension root", () => {
-    expect(codepuppyConnectionStorePath(userData).startsWith(root)).toBe(false)
-    expect(codepuppyConnectionStorePath(userData)).toBe(join(userData, "codepuppy-connections", "records.json"))
+  test("connection records use the current channel database and reject a different userData root", async () => {
+    const record = await seedConnection()
+    expect(packagesStore().read(db => JSON.parse(String(db.prepare("SELECT record_json FROM connections WHERE connection_id = ?").get(record.connectionId)?.record_json)))).toEqual(record)
+    expect(existsSync(join(userData, "codepuppy-connections", "records.json"))).toBe(false)
+    expect(readCodePuppyConnectionRecordsV1({ ...scope, userDataPath: join(root, "other") }).ok).toBe(false)
   })
 
   /**
@@ -729,13 +721,13 @@ describe("a connection outlives the packages bound to it", () => {
    * second half of this red.
    */
   test("releasing one package's binding leaves the connection ready for the other", async () => {
-    const record = seedConnection()
+    const record = await seedConnection()
     const calls: HandlerCalls = { begin: 0, status: 0, disconnect: [] }
     fakeHandler(calls)
-    expect(bindCodePuppyConnectionPackageV1(scope, record.connectionId, COMPONENT_ID, "2026-07-31T01:00:00.000Z").ok).toBe(true)
-    expect(bindCodePuppyConnectionPackageV1(scope, record.connectionId, "mcp:other-remote", "2026-07-31T01:00:00.000Z").ok).toBe(true)
+    expect((await bindCodePuppyConnectionPackageV1(scope, record.connectionId, COMPONENT_ID, "2026-07-31T01:00:00.000Z")).ok).toBe(true)
+    expect((await bindCodePuppyConnectionPackageV1(scope, record.connectionId, "mcp:other-remote", "2026-07-31T01:00:00.000Z")).ok).toBe(true)
 
-    expect(releaseCodePuppyConnectionBindingsV1(scope, COMPONENT_ID, "2026-07-31T02:00:00.000Z")).toEqual({ ok: true })
+    expect(await releaseCodePuppyConnectionBindingsV1(scope, COMPONENT_ID, "2026-07-31T02:00:00.000Z")).toEqual({ ok: true })
     const afterOne = readCodePuppyConnectionRecordsV1(scope)
     expect(afterOne.ok && afterOne.records).toHaveLength(1)
     expect(afterOne.ok && afterOne.records[0]).toMatchObject({
@@ -744,17 +736,17 @@ describe("a connection outlives the packages bound to it", () => {
       packageBindings: ["mcp:other-remote"],
     })
 
-    expect(releaseCodePuppyConnectionBindingsV1(scope, "mcp:other-remote", "2026-07-31T03:00:00.000Z")).toEqual({ ok: true })
+    expect(await releaseCodePuppyConnectionBindingsV1(scope, "mcp:other-remote", "2026-07-31T03:00:00.000Z")).toEqual({ ok: true })
     const afterAll = readCodePuppyConnectionRecordsV1(scope)
     expect(afterAll.ok && afterAll.records).toHaveLength(1)
     expect(afterAll.ok && afterAll.records[0]).toMatchObject({ state: "ready", packageBindings: [] })
     expect(calls.disconnect).toEqual([])
   })
 
-  test("an unrelated component id releases nothing", () => {
-    const record = seedConnection()
-    bindCodePuppyConnectionPackageV1(scope, record.connectionId, COMPONENT_ID, "2026-07-31T01:00:00.000Z")
-    expect(releaseCodePuppyConnectionBindingsV1(scope, "mcp:not-installed", "2026-07-31T02:00:00.000Z")).toEqual({ ok: true })
+  test("an unrelated component id releases nothing", async () => {
+    const record = await seedConnection()
+    await bindCodePuppyConnectionPackageV1(scope, record.connectionId, COMPONENT_ID, "2026-07-31T01:00:00.000Z")
+    expect(await releaseCodePuppyConnectionBindingsV1(scope, "mcp:not-installed", "2026-07-31T02:00:00.000Z")).toEqual({ ok: true })
     const stored = readCodePuppyConnectionRecordsV1(scope)
     expect(stored.ok && stored.records[0]?.packageBindings).toEqual([COMPONENT_ID])
   })
@@ -762,8 +754,8 @@ describe("a connection outlives the packages bound to it", () => {
   /** Disconnect is the only deletion path, and it is allowed while packages are still bound. */
   test("explicit disconnect calls the handler and removes the record even with live bindings", async () => {
     const { envelope, bytes } = fixture()
-    const record = seedConnection()
-    bindCodePuppyConnectionPackageV1(scope, record.connectionId, COMPONENT_ID, "2026-07-31T01:00:00.000Z")
+    const record = await seedConnection()
+    await bindCodePuppyConnectionPackageV1(scope, record.connectionId, COMPONENT_ID, "2026-07-31T01:00:00.000Z")
     const calls: HandlerCalls = { begin: 0, status: 0, disconnect: [] }
     const { table } = fakeHandler(calls)
     const coordinator = createCodePuppyConnectionCoordinator({
@@ -784,13 +776,13 @@ describe("a connection outlives the packages bound to it", () => {
     expect(readCodePuppyConnectionRecordsV1(scope)).toEqual({ ok: true, records: [] })
   })
 
-  test("a corrupt store is an error, never an empty connection list", () => {
-    seedConnection()
-    const raw = JSON.parse(readFileSync(codepuppyConnectionStorePath(userData), "utf8")) as {
-      records: Array<Record<string, unknown>>
-    }
-    raw.records[0]!.accessToken = TOKEN_CANARY
-    Bun.write(codepuppyConnectionStorePath(userData), JSON.stringify(raw))
+  test("a corrupt store is an error, never an empty connection list", async () => {
+    await seedConnection()
+    await packagesStore().mutate("save-config", async () => {}, db => {
+      const row = db.prepare("SELECT connection_id,record_json FROM connections").get()!
+      db.prepare("UPDATE connections SET record_json = ? WHERE connection_id = ?").run(JSON.stringify({ ...JSON.parse(String(row.record_json)), accessToken: TOKEN_CANARY }), row.connection_id!)
+      return { value: undefined, afterCommit: [] }
+    })
     const read = readCodePuppyConnectionRecordsV1(scope)
     expect(read.ok).toBe(false)
     expect(read.ok === false && read.reason).toContain("unknown key")

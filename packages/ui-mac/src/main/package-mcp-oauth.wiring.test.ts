@@ -348,10 +348,10 @@ describe("credentials outlive local installs", () => {
     const callsAfterInstall = [...fake.calls]
 
     const uninstallCalls: string[] = []
-    const outcome = uninstallPackageV1(CATALOG_ID, {
+    const outcome = (await uninstallPackageV1(CATALOG_ID, {
       globalRoot: () => root,
       installers: uninstallInstallers(uninstallCalls),
-    })
+    }))
     expect(outcome.ok).toBe(true)
     expect(fake.calls).toEqual(callsAfterInstall)
     expect(fake.tokens.get(SERVICE_ID)).toEqual({ serverUrl: SIGNED_URL, secret: TOKEN_CANARY })

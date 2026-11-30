@@ -621,7 +621,7 @@ for (const url of ["mailto:user@example.com", "javascript:alert(1)", "file:///tm
       const result = yield* Fiber.join(call)
       expect(form.sessionID).toBe(sessionID)
       expect(remaining).toEqual([])
-      expect(Exit.isSuccess(result) && JSON.stringify(result.value)).toContain('"accept"')
+      expect(Exit.isSuccess(result) ? result.value : undefined).toMatchObject({ content: [{ type: "text", text: '{"action":"accept"}' }] })
     }).pipe(Effect.provide(mcpLayer({ asker: new ConfigMCP.Remote({ type: "remote", url: `${http.url.origin}/mcp`, oauth: false, protocol: "legacy" }) })))
   }))
 }
@@ -706,7 +706,7 @@ test("disconnect revokes OAuth tokens and removes the local credential", async (
 // again), or if the next login asks for the same scope as before (signing in again cannot fix the call).
 describe("I-01: a tool call refused for insufficient scope", () => {
   const guarded = () => {
-    const seen = { calls: 0 }
+    const seen = { calls: 0, scope: "files:write" }
     const build = async () => {
       const server = new McpServer({ name: "codepuppy-guarded", version: "1.0.0" }, { capabilities: { tools: {} } })
       server.setRequestHandler("tools/list", async () => ({ tools: [{ name: "write", inputSchema: { type: "object", properties: {} } }] }) as never)
@@ -736,13 +736,13 @@ describe("I-01: a tool call refused for insufficient scope", () => {
           seen.calls += 1
           return new Response("insufficient scope", {
             status: 403,
-            headers: { "WWW-Authenticate": `Bearer error="insufficient_scope", scope="files:write", resource_metadata="${origin}/.well-known/oauth-protected-resource"` },
+            headers: { "WWW-Authenticate": `Bearer error="insufficient_scope", scope="${seen.scope}", resource_metadata="${origin}/.well-known/oauth-protected-resource"` },
           })
         }
         return (await (current ??= build())).handleRequest(request)
       },
     })
-    return { seen, url: `http://127.0.0.1:${http.port}/mcp`, stop: () => http.stop(true) }
+    return { seen, url: `http://127.0.0.1:${http.port}/mcp`, stop: () => http.stop(true), restart: () => { current = undefined } }
   }
   const server = guarded()
   const stored = new Credential.Info({
@@ -778,6 +778,36 @@ describe("I-01: a tool call refused for insufficient scope", () => {
       expect(new URL(started.url).searchParams.get("scope")?.split(" ").sort()).toEqual(["files:read", "files:write"])
     }).pipe(Effect.ensuring(Effect.sync(server.stop))),
   )
+
+  testEffect(Layer.empty).live("successive scope challenges accumulate until an explicit disconnect clears them", () => Effect.gen(function* () {
+    const next = guarded()
+    yield* Effect.addFinalizer(() => Effect.sync(next.stop))
+    const login: { authorize?: () => ReturnType<typeof import("@opencode/core/mcp/oauth").authorize> } = {}
+    yield* Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      for (const scope of ["files:write", "tasks:write"]) {
+        next.seen.scope = scope
+        next.restart()
+        if (scope === "tasks:write") yield* mcp.connect("guarded")
+        yield* connected("guarded")
+        yield* mcp.callTool({ server: "guarded", name: "write", args: {} }).pipe(Effect.exit)
+        yield* until(statusOf("guarded").pipe(Effect.map(status => status?.status === "needs_auth" ? true : undefined)), "step-up required")
+      }
+      const requested = yield* Effect.scoped(login.authorize!())
+      const scopes = new URL(requested.url).searchParams.get("scope")?.split(" ").sort()
+      yield* mcp.disconnect("guarded")
+      const reset = yield* Effect.scoped(login.authorize!())
+      expect(scopes).toEqual(["files:read", "files:write", "tasks:write"])
+      expect(new URL(reset.url).searchParams.get("scope")).toBeNull()
+    }).pipe(Effect.provide(mcpLayer({ guarded: new ConfigMCP.Remote({ type: "remote", url: next.url }) }, undefined, {
+      credential: { list: () => Effect.succeed([stored]), get: () => Effect.succeed(stored), update: () => Effect.void, remove: () => Effect.void },
+      transform: edit => {
+        edit({ update: (_id: unknown, change: (ref: object) => void) => change({}), method: { update: (method: { authorize: NonNullable<typeof login.authorize> }) => { login.authorize = method.authorize } } })
+        return Effect.succeed({ dispose: Effect.void })
+      },
+    })))
+  }))
+
 })
 
 // ── #1563 AC6 at the retry after a recovered session (review R1 #3) ──────────────────────────────────────────────

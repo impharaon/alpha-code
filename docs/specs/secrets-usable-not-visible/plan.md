@@ -972,3 +972,79 @@ Schema 的 `codepuppy-protected-files.test.ts` 不在任何 `.gate-tests` 根下
 - 拒绝上限：secret-files 链接例加三条经 `trackLink` 的登记，并审计来源外的 readlink。指向来源外 store 的软链零触碰；读不了的名单目标（父目录 chmod 0）在两次 refresh 中总共恰好 readlink 一次、不登记；来源外真实 `.env` 采集到。移除臂：`trackLink` 不做事 → 该例与 register-policy 软链行都红；逐跳不限制 → 该例红（readlink 到 `outside/store.json`）。日志 `/tmp/secrets-i54-link-*.log`。
 - 相关检查：ext register-policy（106）、secret-*、risk、plugin-host、no-shell-layer 共 253，Schema 8；场景（`gate slot`，AC-11、AC-12、AC-02 shell 行）3 pass / 47 filtered / 0 fail；schema/ext/ui-mac `bun typecheck` 均 exit 0；改动 TS 的 oxlint 0/0；文档链接 17 条可解析；`affected-tests --list`：`affected tests: 124 of 752 test files`。stored-credentials-fence 场景是夜间层的重例，本轮未跑；零拒绝的论证见上面的偏离与审计例。
 - 文档：规格 v6 限制表软链行（`2a15ee14a6` 所加）改为收窄后的事实；设计 §4.3 在 SPEC5-04 句旁补登记软链的规则，§4.1 声明加 `literalPaths` 一行（同一同步所需的公开签名）。
+
+## ⑧ 设计 v3.6（I-57）：登记过的平台凭据值在任何工具结果里遮盖
+
+- 依据：[规格 v7](spec.md) @ `311969e1b5`：BR-03 的 v7 句、限制表 v7 行与 AC-14（来源：协调仓安全意图 I-57，owner 2026-11-28 U-47 选「遮盖（推荐）」）；[冻结设计](design.md) v3.6 @ `63fcac160c` 的 §4.3.2、§4.5（v3.6 段）、§4.7、§5、§6 与 §10 SPEC7-01..05 及 R1/R2 行，同步的 [DESIGN-stored-credentials-fence](../stored-credentials-fence/design.md) §4.2 同步记录与 §4.3 T2a 行；#1758。代码基线 origin/alpha `63fcac160c`。继承 ①..⑦ 收据，不重开 v3.5 及更早决定；I-59、I-61 不在本段。
+- 核对：本轮按派单计划与实施同轮，本节未经编排器单独核对；由编排器在审查时核对。
+
+### 改动
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/util/src/codepuppy-credentials.ts` | 新增 `codepuppyCredentialValues()`（SPEC7-01）：读本 bundle 已发布表的每项值，trim、去空、去重；没发布 ⇒ `[]`；表形状不对经既有 `parseCodePuppyCredentials` 抛（消息不含值）。按已发布表对象缓存结果。 |
+| `packages/util/src/codepuppy-credentials.test.ts` | 表例：trim/去空/去重与未发布 `[]`；坏表抛且消息不含值；换表后取新值。 |
+| `packages/ext/src/secret-values.ts` | env 凭据名变量的单位（整值、每个非空行、内嵌字段的书写形与解码形）提成一个函数，env 与登记值共用，不另写第二份单位规则。 |
+| `packages/ext/src/secret-files.ts` | `scan()` 开头读一次 `codepuppyCredentialValues()`，按上行的单位交既有 `remember`（SPEC7-02，无门槛、保留到 Location 释放）；读表抛 ⇒ 本次 refresh 拒绝，由各消费点既有隐藏分支收口（SPEC7-04）；同一表对象不重算单位。 |
+| `packages/ext/src/secret-files.test.ts` | 表例：登记值并入（含各行与内嵌字段）；Location 开始后才进表的值下次 refresh 起计入、撤出表的值仍在；单字符值；坏表 ⇒ refresh 拒绝。 |
+| `packages/ext/src/secret-mask.ts`、`secret-stream.ts` | 两处匹配循环复用每个模式的下一命中位置；流式真前缀尾部每次 `match` 算一次，缓存起点不早于游标时照用（§4.5 v3.6，SPEC7-05）。语义不变。 |
+| `packages/ext/src/secret-mask.test.ts`、`secret-stream.test.ts` | 各加一例重叠值：缓存命中落进已消费跨度时必须从新游标重查。 |
+| `packages/ui-mac/src/main/sidecar-credentials.ts` | 设计 §4.3.2 指定的消息增补所在：带 `revision` 的 `credentials` 解析与 `credentials.published`；sidecar 侧「发布后同一处理函数里回执」；main 侧 `credentialStoreWritten()`、`credentialsPublished()` 与每代发送口的登记/回执接收/撤销（server.ts 用，写盘原语不反向 import server.ts）。 |
+| `packages/ui-mac/src/main/sidecar-credentials.test.ts` | 合同；没有在场的一代 ⇒ 不发、立即 resolve；在途等回执；回执 r 结清 ≤ r；该代退出或发送抛 ⇒ 收尾；sidecar 侧先发布后回执。 |
+| `packages/ui-mac/src/main/sidecar.ts` | 带 `revision` 的推送调上一行的 sidecar 侧处理函数；`SidecarMessage` 加回执。 |
+| `packages/ui-mac/src/main/server.ts` | start 发出之后登记本代发送口（发送时现建整表），`child.on("message")` 收回执，子进程退出即撤。 |
+| `packages/ui-mac/src/main/codepuppy-mcp-secrets.ts` | `writeMcpSecretVersioned` 写成功后调 `credentialStoreWritten()`。 |
+| `packages/ui-mac/src/main/official-connector-resources.ts` | `restoreOfficialConnector` 写出非空明文后调 `credentialStoreWritten()`；停用写空串不调。 |
+| `packages/ui-mac/src/main/package-mcp-activation.ts` | `ManagedMcpConvergenceDeps.credentialsPublished`（必填）；converge 在启用路径（本次读到的意图为启用）于物化之后、取引擎与 `applyAt` 之前 await；停用与删除不等。 |
+| `packages/ui-mac/src/main/ext-ipc.ts` | converge 的 deps 接 `credentialsPublished`；`savePackageSecrets` 处理函数在返回前（含没有包 ID、converge 抛的情形）await `credentialsPublished()`。 |
+| converge 的既有构造点（`test-component/` 下 managed-mcp-toggle、connector-leaf-alias、official-connectors、credential-main-helper，`src/main/` 下 install-from-source.test/.engine.cases、package-effect.engine.cases） | 只补必填字段，接生产 `credentialsPublished`（没有登记的一代时立即 resolve，行为不变）。 |
+| `packages/ui-mac/src/main/package-mcp-activation.test.ts` | 假引擎 HTTP：启用路径在回执前不向引擎发任何请求；另一名字的回执扣住时停用照常断开。 |
+| `packages/ui-mac/src/main/codepuppy-mcp-secrets.test.ts` | 写成功 ⇒ 推一次、表里有新值；写失败 ⇒ 不推。 |
+| `packages/ui-mac/test-component/official-connectors.cases.ts` | 既有 IPC 例里登记发送口，判启用推送、停用不推。 |
+| `packages/ui-mac/test-component/ext-install-catalog-result.cases.ts` | 真 `ext-save-package-secrets` IPC：登记一代扣住回执的发送口，保存在回执前不返回、推出的整表含新令牌；回执后返回。 |
+| `packages/ui-mac/src/main/ext-write-channels.test.ts` | 子进程用例数 27→28。 |
+| `packages/ui-mac/src/main/composer-tier-matrix.engine.cases.ts`、同名 `.scenario.test.ts` | 真引擎（protectedRow）三例：AC-14 主例（含时效臂与短值臂）、读表故障臂、保存后读与后台 shell 实时段（扣住推送的端口）；场景宿主条数 50→53。 |
+| `scripts/gate-files.tsv` | 受影响文件的精确条数，经 scoped `assert-gate-files.sh --update`。 |
+| `packages/ui-mac/test-fixtures/engine-adapter-sampler/` 产物 | util 改动改变引擎工作区闭包，按派单 `gate slot --` 重新采样；只提交采样器写出的变化。 |
+| 本 `plan.md` | 本节与收据。 |
+
+### 顺序
+
+1. 本节单独一提交。
+2. **红例（登记值并入）**：util `codepuppyCredentialValues` 表例、secret-files 表例、tier-matrix 的 AC-14 与读表故障两例，在未改实现上跑一次并记录（util 因导出缺失整文件红；secret-files 与真引擎在断言处红）。
+3. **实现（登记值并入）**：util 导出、secret-values 单位函数、secret-files 并入。结束时完整跑 util credentials、ext secret-files/secret-values/secret-mask 各一次；`gate slot --` 跑 tier-matrix 这两例一次。
+4. **匹配循环**：两处复用下一命中位置与重叠用例；secret-mask、secret-stream 完整各一次；证明 7 的一次性计时（修正前已在基线记下）。
+5. **红例（登记完成）**：sidecar-credentials、codepuppy-mcp-secrets、package-mcp-activation、ext-install-catalog-result 的新例与 tier-matrix 保存例，在未改实现上跑一次并记录。
+6. **实现（登记完成）**：sidecar-credentials、sidecar.ts、server.ts、两个写盘原语、converge 与 deps 构造点、ext-ipc。结束时完整跑上一步各文件一次，`gate slot --` 跑 tier-matrix 保存例一次。
+7. **同步与收据**：gate-files 条数、场景宿主条数、采样器重新采样；一次扩大相关集（见证明后的说明）、移除臂、typecheck、ext-imports 守卫、`affected-tests --list`，写本节收据。
+
+### 风险
+
+- 登记值现在对每个 Location 的每次输出生效（包括平台密钥）：既有测试里工具输出恰好含表中值的会变遮盖符。返回前一次扩大相关集覆盖发布表的 ext 用例（plugin-host、context-injection、cloud-*、platform-credential-header、register-policy）与 stored-credentials 真引擎例；真引擎三例结束时恢复原表，短值只用不会出现在标识符里的字符组合。
+- 读表抛会让该 Location 的每次输出按 BR-07 隐藏；真引擎故障臂只在 shell 的 capture 期间换上坏表，结束前恢复，避免平台请求头的读者在同一回合里失败。
+- 推送顺序证明：派单要求的「真实进程边界 + 忙线程」在本机运行时下测不出移除臂：一次性探针（`/tmp/i57-probe`，Bun 子进程与 Node 子进程各 10 轮，子进程同步阻塞 400 ms，其间父进程先发 IPC、再发 HTTP）10/10 都是 IPC 先处理；fence P-18 的「后发 HTTP 先到」只在 Electron 的 parentPort 上观察到，而 owner 在机器前不起 Electron。所以真引擎保存例用一条扣住推送的端口复现 P-18 的效果（推送晚到、回执随之晚到），去掉等待的移除臂因此确定会红；保存入口本身的等待由真 `ext-save-package-secrets` IPC 例判。
+- converge 在取引擎之前等回执：启用路径的 `debug.location.list` 也排在回执之后，比设计写的「`applyAt` 之前」更早一步，不改变保证 (b)，也不让停用等待。
+- 活着却不回执的一代没有时限（设计 §4.3.2 已接受，同插件 MCP 代理）；本段不加超时。
+
+### 证明
+
+| AC / 义务 | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-14 主例（义务 1） | tier-matrix `protected files registered credential in an ordinary file`：生产 `writeSecretFileAtomic` 写一把 BYOK 密钥进 userData 的 `codepuppy-secrets/`，`buildCredentialTable` 发布；`notes.txt` 含它与一行普通文字；read 与 `cat notes.txt` 的模型结果、记录、卡片与运行文件 | scenario（夜间）；本轮 `gate slot --` 跑一次 | 去掉 scan 里的并入（义务 2）：两次结果里密钥原样 |
+| AC-14 下层 | secret-files `registered credential values join collection with the env credential units` | integration（受影响 PR 与夜间） | 同上：`values()` 里没有它的整值、各行与内嵌字段 |
+| 时效臂（义务 3） | tier-matrix 同一例：密钥在 Location 开始之后进表，下一次调用即遮；撤出表后同一 Location 再读仍遮；secret-files 表例同形 | 同上两行 | 只在 Location 开始时读表：后进表的值原样；撤表即丢：撤出后原样 |
+| 短值臂（义务 4） | tier-matrix 同一例的三字符登记值；secret-files 单字符值 | 同上两行 | 加最短长度门槛：短值原样 |
+| BR-07 读表故障（义务 6，SPEC7-04） | tier-matrix `protected files a credential table that cannot be read hides that output`：shell 运行期间换上本 bundle 解析器拒绝的表，命令照常写完标记、退出码 7 可见，结果、记录与卡片只有「这次输出没能遮盖，已隐藏」；secret-files 坏表 ⇒ refresh 拒绝 | 同上两行 | 吞掉读表错误：普通文字原样交出 |
+| 义务 5：保存入口等登记完成 | ext-install-catalog-result `the account save returns only after the engine acknowledged the table with the new token`（真 `registerExtIpcHandlers`） | integration（经 ext-write-channels 子进程，受影响 PR 与夜间） | 去掉 `savePackageSecrets` 的等待：回执扣住时保存已返回 |
+| 义务 5：写盘即推送 | codepuppy-mcp-secrets `a successful write publishes the table with the new value`（integration）；official-connectors 既有 `real IPC previews/cancels…` 例里登记发送口：启用写出非空明文推一次且表含令牌，停用写空串不推（scenario，本轮 `gate slot --` 跑一次） | 见左 | 去掉写盘后的调用：没有在途推送、表里没有新值，等待立即返回 |
+| 义务 5：sidecar 先发布后回执、回执结清 | sidecar-credentials 合同与两侧用例 | integration | 回执先于发布、或回执不结清在途：对应断言红 |
+| 义务 5：真引擎，保存返回后读与后台 shell 实时段 | tier-matrix `protected files a connector token saved during a running shell is masked once acknowledged`：后台 shell 先跑起来，生产 `writeMcpSecretVersioned` 推送被端口扣住 1.5 s（P-18 的忙线程效果），生产 `credentialsPublished()` 返回后放出打印、再 read | scenario（夜间）；本轮 `gate slot --` 跑一次 | `credentialsPublished` 不等回执（移除臂）：实时段与 read 结果里令牌原样 |
+| 义务 5：启用路径等、停用不等（R2 Minor） | package-mcp-activation `the enable path waits for the table publication before reaching the engine; a disable does not wait on another name's held acknowledgement` | integration | 去掉启用等待：回执前已有引擎请求；停用也等：扣住时不断开、用例超时 |
+| SPEC7-05 语义 | secret-mask、secret-stream 重叠值各一例 | fast 语义 / integration | 缓存命中落进已消费跨度却照用：输出错位或漏遮 |
+| 义务 7（一次性） | `/tmp/i57-proof7/probe.ts`：64 单位（含单字符值 `x`），`"x"+7 字节` 重复到 64 KiB 与 128 KiB，两处匹配各一次；修正前（`63fcac160c`）replace 625→2436 ms（3.9×）、stream 1158→3548 ms（3.1×） | one-time 收据，不进门禁 | 修正后应约 2× |
+
+返回前一次扩大相关集：ext register-policy、plugin-host、context-injection、cloud-access/cloud-vision、platform-credential-header、secret-*；ui-mac sidecar-credentials、server.test、codepuppy-config-injection、connector-credential-read、package-admission、install-from-source.test、codepuppy-sidecar-wiring；stored-credentials.engine.cases.ts 直接跑一次。移除臂均在工作树临时改写、跑具名例、`git restore`。
+
+### 偏离记录
+
+暂无

@@ -128,6 +128,19 @@ describe("REQ-133 Alpha Office connector registry and stdio safety", () => {
     expect(isWorkspacePolicyMcp("excel-mcp-server", { type: "local", command: ["uvx", "excel-mcp-server@0.1.8", "stdio"] })).toBe(false)
   })
 
+  test("the interpreter slot is the platform's bundled interpreter: python.exe on Windows, bin/python3 elsewhere (I-04)", () => {
+    const windows = (format: "word" | "excel" | "powerpoint" | "pdf") => ({
+      ...config(format),
+      command: config(format).command.map((argument) => argument.replace("/office-runtime/bin/python3", "/office-runtime/python.exe")),
+    })
+    for (const connector of CODEPUPPY_OFFICE_CONNECTORS) {
+      expect(checkCodePuppyOfficeMcpSafety(connector.name, windows(connector.format), workspace, resources, undefined, "win32")).toEqual({ ok: true })
+      expect(checkCodePuppyOfficeMcpSafety(connector.name, config(connector.format), workspace, resources, undefined, "win32").ok).toBe(false)
+      expect(checkCodePuppyOfficeMcpSafety(connector.name, windows(connector.format), workspace, resources, undefined, "darwin").ok).toBe(false)
+      expect(checkCodePuppyOfficeMcpSafety(connector.name, config(connector.format), workspace, resources, undefined, "linux")).toEqual({ ok: true })
+    }
+  })
+
   test("remote, unpinned, extra transport flags, traversal, and network env fail closed", () => {
     for (const connector of CODEPUPPY_OFFICE_CONNECTORS) {
       expect(checkCodePuppyOfficeMcpSafety(connector.name, { type: "remote", url: "http://127.0.0.1/mcp" }, workspace, resources).ok).toBe(false)

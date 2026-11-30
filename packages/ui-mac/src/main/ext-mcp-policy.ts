@@ -19,6 +19,7 @@ import {
   checkCodePuppyOfficeMcpSafety,
   isCodePuppyOfficeMcp,
   isRetiredOfficeMcp,
+  officeRuntimePython,
   type OfficeRuntimeReadiness,
 } from "../shared/office-advisories"
 import { resourcesRoot } from "./ext-fs-installer"
@@ -44,11 +45,16 @@ export function bundledOfficeServerDigest(serverPath: string): string {
  *  means "not recorded", never "audited". */
 export type McpWritePolicyResult = { ok: true; artifactDigest?: string } | { ok: false; reason: string }
 
+/** The bundled interpreter under Code Puppy's resources on `platform` (I-04: Windows has `python.exe`, not `bin/python3`). */
+export function officeRuntimePythonPath(codepuppyResources: string, platform: string): string {
+  return path.join(codepuppyResources, "office-runtime", ...officeRuntimePython(platform).split("/"))
+}
+
 /** #1564 AC1: the four first-party Office entries always persist main's template — the app-bundled
  *  interpreter and server resolved against Code Puppy's resources, the `{workspace}` spawn-time marker —
  *  whatever command the catalog card (or a legacy uv-era card) carried. Card tokens are not compared or
  *  consumed. Boot reconciliation owns migrating already-installed entries. */
-function applyCodePuppyOfficeWorkspacePolicy(name: string, server: Record<string, unknown>): McpWritePolicyResult {
+function applyCodePuppyOfficeWorkspacePolicy(name: string, server: Record<string, unknown>, platform: string): McpWritePolicyResult {
   if (!isCodePuppyOfficeMcp(name, server)) return { ok: true }
   const command = Array.isArray(server.command) && server.command.every((argument) => typeof argument === "string")
     ? (server.command as string[])
@@ -67,10 +73,10 @@ function applyCodePuppyOfficeWorkspacePolicy(name: string, server: Record<string
       argument === CODEPUPPY_OFFICE_SERVER_SLOT
         ? serverPath
         : argument === CODEPUPPY_OFFICE_PYTHON_SLOT
-          ? path.join(codepuppyResources, "office-runtime", "bin", "python3")
+          ? officeRuntimePythonPath(codepuppyResources, platform)
           : argument,
     )
-    const safety = checkCodePuppyOfficeMcpSafety(name, server, WORKSPACE_MARKER, codepuppyResources)
+    const safety = checkCodePuppyOfficeMcpSafety(name, server, WORKSPACE_MARKER, codepuppyResources, undefined, platform)
     if (!safety.ok) return safety
     // REQ-105 (#319) fail-closed: a Code Puppy Office install never persists without the content
     // address of the bytes it will execute. readFileSync failing here lands in the same catch as a
@@ -81,14 +87,15 @@ function applyCodePuppyOfficeWorkspacePolicy(name: string, server: Record<string
   }
 }
 
-/** #1564 AC3: the bundled Office runtime is ready when its `python3` is executable and the shared server
- *  resolves inside Code Puppy's resources — the same two paths the write policy puts into the command. */
-export function officeRuntimeReadiness(codepuppyResourcesRoot: string = resourcesRoot()): OfficeRuntimeReadiness {
+/** #1564 AC3: the bundled Office runtime is ready when its interpreter is executable and the shared server
+ *  resolves inside Code Puppy's resources — the same two paths the write policy puts into the command.
+ *  (Node treats X_OK as F_OK on Windows, which has no execute bit.) */
+export function officeRuntimeReadiness(codepuppyResourcesRoot: string = resourcesRoot(), platform: string = process.platform): OfficeRuntimeReadiness {
   try {
     const codepuppyResources = fs.realpathSync(codepuppyResourcesRoot)
     const serverPath = fs.realpathSync(path.join(codepuppyResources, "office-mcp", "server.py"))
     if (path.relative(codepuppyResources, serverPath).startsWith(`..${path.sep}`)) return { ok: false, reason: "office-runtime-missing" }
-    fs.accessSync(path.join(codepuppyResources, "office-runtime", "bin", "python3"), fs.constants.X_OK)
+    fs.accessSync(officeRuntimePythonPath(codepuppyResources, platform), fs.constants.X_OK)
     return { ok: true }
   } catch {
     return { ok: false, reason: "office-runtime-missing" }
@@ -97,12 +104,12 @@ export function officeRuntimeReadiness(codepuppyResourcesRoot: string = resource
 
 /** #378(Codex 裁决 Q2):策略闸口的持久化剥离面 —— 单装事务先应用策略再把最终 durable 交
  *  config action(引擎落盘),不得经 persistMcp 直写。 */
-export function applyMcpWritePolicy(name: string, server: Record<string, unknown>): McpWritePolicyResult {
+export function applyMcpWritePolicy(name: string, server: Record<string, unknown>, platform: string = process.platform): McpWritePolicyResult {
   if (server && typeof server === "object") {
     if (isRetiredOfficeMcp(name, server)) {
       return { ok: false, reason: "community excel-mcp-server is retired; use mcp:codepuppy-excel (REQ-135)" }
     }
-    return applyCodePuppyOfficeWorkspacePolicy(name, server)
+    return applyCodePuppyOfficeWorkspacePolicy(name, server, platform)
   }
   return { ok: false, reason: "invalid server config" }
 }

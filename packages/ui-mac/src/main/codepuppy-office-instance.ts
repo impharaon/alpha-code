@@ -46,6 +46,7 @@ import {
   CODEPUPPY_OFFICE_SERVER_SLOT,
   WORKSPACE_MARKER,
   codepuppyOfficeInstallCommand,
+  officeRuntimePython,
   type CodePuppyOfficeFormat,
 } from "../shared/office-advisories"
 import { codepuppySiblingEnvironmentRoots, getCodePuppyEnvironment, type AppEnvironment } from "./codepuppy-environment"
@@ -53,11 +54,10 @@ import { codepuppyGlobalRoot } from "./codepuppy-installs"
 import { readCapabilityGrant, writeCapabilityGrantSync } from "./ext-capability-grants"
 import { mcpPluginTargetPath, validateServer, writeConfigTextAtomic } from "./ext-config"
 import { resourcesRoot } from "./ext-fs-installer"
-import { applyMcpWritePolicy } from "./ext-mcp-policy"
+import { applyMcpWritePolicy, officeRuntimePythonPath } from "./ext-mcp-policy"
 import { probeLedgerForWrite, readLedgerV2, removeRecordV2, upsertRecordV2, type InstallRecordV2 } from "./ext-receipt-v2"
 
 const SERVER_SUFFIX = "/office-mcp/server.py"
-const PYTHON_SUFFIX = "/office-runtime/bin/python3"
 /** #1564 AC4:改成随包运行时之前,每条已安装的第一方 Office 条目都是这个 uv 形态(钉版即当年 catalog 卡片
  *  与 0.1.x 出货的那几个,样本见 codepuppy-office-instance.test.ts)。冻结在这里,只用来认出它、迁走它。 */
 const LEGACY_UV_PINS: Record<CodePuppyOfficeFormat, readonly string[]> = {
@@ -100,7 +100,8 @@ export type OfficeInstanceReconcileOutcome = {
 type Connector = (typeof CODEPUPPY_OFFICE_CONNECTORS)[number]
 
 /** 认出一条第一方 Office 命令的形态:`current` = main 模板(#1564),`legacy` = 迁移前的 uv 模板。逐 token
- *  比对,只放过资源槽(任意绝对 `…/office-runtime/bin/python3`、`…/office-mcp/server.py`)与 workspace 槽
+ *  比对,只放过资源槽(任意绝对的本平台解释器 `…/office-runtime/bin/python3`,Windows 为 `…/office-runtime/python.exe`;
+ *  `…/office-mcp/server.py`)与 workspace 槽
  *  (`{workspace}` 或绝对路径)。别的形状(模板漂移、多参、相对路径)⇒ null,一个字都不碰。 */
 export function officeCommandForm(format: CodePuppyOfficeFormat, command: unknown): "current" | "legacy" | null {
   if (matchesTemplate(codepuppyOfficeInstallCommand(format), command)) return "current"
@@ -132,7 +133,7 @@ function currentOfficeCommand(format: CodePuppyOfficeFormat, currentServer: stri
   const resources = currentServer.slice(0, -SERVER_SUFFIX.length)
   return codepuppyOfficeInstallCommand(format).map((argument) =>
     argument === CODEPUPPY_OFFICE_PYTHON_SLOT
-      ? join(resources, "office-runtime", "bin", "python3")
+      ? officeRuntimePythonPath(resources, process.platform)
       : argument === CODEPUPPY_OFFICE_SERVER_SLOT
         ? currentServer
         : argument === WORKSPACE_MARKER
@@ -146,7 +147,7 @@ function matchesTemplate(template: string[], command: unknown): boolean {
   return template.every((want, index) => {
     const got = command[index]!
     if (want === CODEPUPPY_OFFICE_SERVER_SLOT) return isAbsoluteAny(got) && normalizeSlashes(got).endsWith(SERVER_SUFFIX)
-    if (want === CODEPUPPY_OFFICE_PYTHON_SLOT) return isAbsoluteAny(got) && normalizeSlashes(got).endsWith(PYTHON_SUFFIX)
+    if (want === CODEPUPPY_OFFICE_PYTHON_SLOT) return isAbsoluteAny(got) && normalizeSlashes(got).endsWith(`/office-runtime/${officeRuntimePython(process.platform)}`)
     if (want === WORKSPACE_MARKER) return got === WORKSPACE_MARKER || isAbsoluteAny(got)
     return got === want
   })

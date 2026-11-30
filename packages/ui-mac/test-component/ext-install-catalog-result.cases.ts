@@ -676,6 +676,8 @@ test("R14 B6 all previously allowed Git forges prepare a whole real MCP package 
   if(command!=="git"||!Array.isArray(args)||typeof callback!=="function")throw Error("unexpected clone boundary")
   cloned.push(String(args.at(-2)));const target=String(args.at(-1));directories.push(target)
   for(const file of files){const dest=join(target,file.path);mkdirSync(join(dest,".."),{recursive:true});writeFileSync(dest,file.bytes)}
+  // A real clone leaves its checked-out commit in .git; main records it as the package's provenance.
+  mkdirSync(join(target,".git"),{recursive:true});writeFileSync(join(target,".git","HEAD"),"0123456789abcdef0123456789abcdef01234567\n")
   callback(null,"","");return {} as never
  })
  try{
@@ -687,7 +689,7 @@ test("R14 B6 all previously allowed Git forges prepare a whole real MCP package 
   }
   expect(cloned).toHaveLength(4)
   expect(directories.every(directory=>!existsSync(directory))).toBe(true)
-  expect(await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"r14_forge_package",source:{kind:"candidate",candidateId:selected},effect:{kind:"all-projects"},via:"hub"})).toMatchObject({ok:true,installed:[{kind:"mcp",sourceName:"playwright"}]})
+  expect(await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"r14_forge_package",source:{kind:"candidate",candidateId:selected},effect:{kind:"all-projects"},via:"hub"})).toMatchObject({ok:true,source:{kind:"git",commit:"0123456789abcdef0123456789abcdef01234567"},installed:[{kind:"mcp",sourceName:"playwright"}]})
   const before=cloned.length
   expect(await handlers.get("ext-prepare-plugin-source")!({sender:{id:1}},{kind:"git",url:"https://localhost/private"})).toMatchObject({ok:false})
   expect(cloned).toHaveLength(before)

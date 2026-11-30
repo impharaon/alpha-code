@@ -36,6 +36,8 @@ const MARKETPLACES = [
   { source: "claude-marketplace", ecosystem: "claude", repository: "https://github.com/anthropics/claude-plugins-official", manifest: ".claude-plugin/marketplace.json" },
   { source: "codex-marketplace", ecosystem: "codex", repository: "https://github.com/openai/plugins", manifest: ".agents/plugins/marketplace.json" },
 ] as const
+/** The official marketplace of each ecosystem, where an entry that points at its own repository is listed. */
+export const MARKETPLACE_REPOSITORIES = { claude: MARKETPLACES[0].repository, codex: MARKETPLACES[1].repository } as const
 const MCP_REGISTRY = "https://registry.modelcontextprotocol.io/v0.1/servers"
 // DESIGN-domestic-cloud-connectivity §4.7:市场清单经香港转发入口的那一次最多等这么久,之后改取原地址。
 const MARKETPLACE_RELAY_TIMEOUT_MS = 10_000
@@ -447,6 +449,32 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       if (catalogRows.has(id) || (await deps.catalog()).some((row) => row.id === id)) return { kind: "catalog", catalogId: id }
     },
     captureFolder,
+    /**
+     * The newest published release of an installed npm / Registry package, issued as an ordinary candidate so an
+     * upgrade installs through the same path as the first install. The caller compares versions.
+     */
+    async latestRelease(source: { kind: "npm"; name: string } | { kind: "mcp-registry"; serverName: string }): Promise<{ candidateId: string; version: string }> {
+      if (source.kind === "npm") {
+        const metadata = registryDocument(await get(NPM_REGISTRY + "/" + encodeURIComponent(source.name) + "/latest"))
+        if (metadata.name !== source.name || typeof metadata.version !== "string" || !metadata.version) throw new SourceError("format", "npm metadata is not readable")
+        const version = metadata.version
+        const identity = "npm:" + source.name + "@" + version
+        const known = candidates.get(identity)
+        if (known && known.kind !== "captured") return { candidateId: known.candidate.id, version }
+        const candidate: CandidateV1 = { id: "cand_" + randomUUID(), source: "opencode-npm", name: source.name, displayName: source.name, description: typeof metadata.description === "string" ? metadata.description : "", kind: "plugin", upstream: { npm: source.name, version } }
+        candidates.set(identity, { kind: "npm", candidate, name: source.name, version })
+        return { candidateId: candidate.id, version }
+      }
+      const record = registryRecord(registryDocument(await get(MCP_REGISTRY + "/" + encodeURIComponent(source.serverName) + "/versions/latest")))
+      if (record.server.name !== source.serverName) throw new SourceChanged()
+      const identity = "mcp-registry:" + record.server.name + "@" + record.server.version
+      const known = candidates.get(identity)
+      if (known && known.kind !== "captured") return { candidateId: known.candidate.id, version: record.server.version }
+      const candidate: CandidateV1 = { id: "cand_" + randomUUID(), source: "mcp-registry", name: record.server.name, displayName: typeof record.server.title === "string" ? record.server.title : record.server.name,
+        description: typeof record.server.description === "string" ? record.server.description : "", kind: "mcp", publisher: record.publisher, upstream: { serverName: record.server.name, version: record.server.version } }
+      candidates.set(identity, { kind: "mcp-registry", candidate, serverName: record.server.name, version: record.server.version })
+      return { candidateId: candidate.id, version: record.server.version }
+    },
     async captureGit(repository: string, revision: string, path = ""): Promise<Extract<Capture, { materialization: "copy" }>> {
       const canonical = githubRepository(repository)
       if (!canonical) throw new SourceError("format", "Git source is not a supported repository")
@@ -454,7 +482,9 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       const archive = await loadArchive(canonical, revision)
       if (/^[a-f0-9]{40}$/.test(revision) && archive.commit !== revision) throw new SourceChanged()
       const members = new Map([...archive.members].filter(([name]) => !path || name.startsWith(path + "/")).map(([name, member]) => [path ? name.slice(path.length + 1) : name, member]))
-      return treeCapture({ kind: "git", locator: canonical, repository: canonical, commit: archive.commit, pluginPath: path }, members)
+      // The requested branch/tag is provenance beside the resolved commit; a bare commit or HEAD names no ref.
+      const origin: Source & { ref?: string } = { kind: "git", locator: canonical, repository: canonical, commit: archive.commit, pluginPath: path, ...(revision === "HEAD" || /^[a-f0-9]{40}$/.test(revision) ? {} : { ref: revision }) }
+      return treeCapture(origin, members)
     },
     async searchSources(query: string, onProgress?: (result: SourceSearchResultV1) => void): Promise<SourceSearchResultV1> {
       const searchId = "search_" + randomUUID()

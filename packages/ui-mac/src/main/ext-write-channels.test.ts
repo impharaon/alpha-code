@@ -131,6 +131,7 @@ describe("GATED_WRITE_CHANNELS — 表完整性", () => {
       "ext-prepare-plugin-source",
       "ext-installed-packages",
       "ext-native-sources",
+      "ext-check-package-updates",
     ])
     const write = new Set<string>(Object.values(GATED_WRITE_CHANNELS))
     // 集合级互斥:将来往读表里加通道的人,若顺手也登进写表,这条一起红。

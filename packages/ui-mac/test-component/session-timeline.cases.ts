@@ -4958,7 +4958,7 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
  }})
  bindingAccountClient=createOpencodeClient({baseUrl:engine,directory:"/tmp/workspace",fetch})
  const previous=window.api
- const pack={packageId:"bc4-main-package",displayName:"Docs",rootComponentName:"docs",version:"recorded",origin:"local-import",source:{kind:"local-folder"},desiredState:"enabled",installedGraphDigest:"digest",components:[]}
+ const pack={packageId:"bc4-main-package",displayName:"Docs",rootComponentName:"docs",version:"recorded",origin:"local-import",source:{kind:"local-folder",path:"/Users/me/plugins/local"},desiredState:"enabled",installedGraphDigest:"digest",components:[]}
  Object.assign(window,{api:{...previous,openLink:(url:string)=>{opened.push(url)},ext:{hubRequest:async()=>null,installedPackages:async()=>({ok:true,packages:[pack]}),hubView:async()=>({directory:"/tmp/workspace",rows:[],warnings:[]}),packageAuthorization:async()=>({ok:true,packageId:pack.packageId,items:[{kind:"mcp-oauth",componentId:"mcp_docs",prerequisiteId:"oauth",serviceName:"docs",label:"Docs",authenticated,status:authenticated?"connected":"needs_auth"}]}),onHubViewChanged:()=>()=>{}}}})
  bindingData.message[BINDING_SESSION_ID]=[
   {id:"bc4_u",sessionID:BINDING_SESSION_ID,role:"user",time:{created:1},agent:"build",model:{providerID:"test",modelID:"test"}},

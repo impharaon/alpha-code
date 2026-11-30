@@ -1,0 +1,92 @@
+import { expect, test } from "bun:test"
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { fixtureCommit, fixtureRoot } from "../../test-fixtures/plugin-helper/fixture"
+import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
+import type { PackageSourceV1 } from "../shared/plugin-install"
+import type { PackageGraphV1 } from "./ext-package-ledger-v3"
+import { pluginContentDigest } from "./install-from-source"
+import { createPackageUpdateChecker } from "./package-updates"
+import { createPluginSources } from "./plugin-sources"
+
+// `latest` aliases are what a live registry/codeload answers; the recorded fixtures only hold pinned addresses.
+const fetchLatest = (aliases: Record<string, string>) => async (url: string | URL | Request) => {
+  const address = String(url)
+  return fixtureFetch(aliases[address] ?? address)
+}
+const graphOf = (packageId: string, source: PackageSourceV1 | undefined, envelopeDigest = "sha256:" + "0".repeat(64)) => ({ packageId, source, envelopeDigest }) as unknown as PackageGraphV1
+function checker(graphs: PackageGraphV1[], fetch: (url: string) => Promise<Response>, versions: Record<string, string | null> = {}, catalogVersion: (id: string) => Promise<string | undefined> = async () => undefined) {
+  const sources = createPluginSources({ catalog: async () => [], fetch })
+  return { sources, ...createPackageUpdateChecker({ installed: () => graphs.map(graph => ({ graph, version: versions[graph.packageId] ?? null })), sources, catalogVersion }) }
+}
+const npmLatest = { "https://registry.npmjs.org/opencode-skills-hub/latest": "https://registry.npmjs.org/opencode-skills-hub/0.0.5" }
+
+test("an npm package is behind when the registry's latest version differs, and current when it matches", async () => {
+  const npm = (version: string): PackageSourceV1 => ({ kind: "npm", ecosystem: "opencode", name: "opencode-skills-hub", version, integrity: "sha512-x" })
+  const behind = await checker([graphOf("opencode:hub", npm("0.0.4"))], fetchLatest(npmLatest)).check()
+  expect(behind).toMatchObject([{ packageId: "opencode:hub", status: "available", installed: "0.0.4", latest: "0.0.5", upgrade: { kind: "candidate" } }])
+  expect(await checker([graphOf("opencode:hub", npm("0.0.5"))], fetchLatest(npmLatest)).check()).toEqual([{ packageId: "opencode:hub", status: "current", installed: "0.0.5" }])
+})
+
+test("the candidate an update names installs the newer release through the ordinary candidate capture", async () => {
+  const source: PackageSourceV1 = { kind: "npm", ecosystem: "opencode", name: "opencode-skills-hub", version: "0.0.4", integrity: "sha512-x" }
+  const h = checker([graphOf("opencode:hub", source)], fetchLatest(npmLatest))
+  const [update] = await h.check()
+  if (update?.status !== "available" || update.upgrade.kind !== "candidate") throw Error("expected an available candidate update")
+  const converted = await h.sources.convertCandidate(update.upgrade.candidateId)
+  expect(converted.ok && converted.capture.source).toMatchObject({ kind: "npm", version: "0.0.5" })
+})
+
+test("a Git package is behind when the repository's current commit differs from the installed one", async () => {
+  const { trees } = await Bun.file(join(fixtureRoot, "opencode/provenance.json")).json() as { trees: { repository: string; commit: string }[] }
+  const tree = trees.find(item => item.repository.endsWith("/superpowers"))!
+  const head = fetchLatest({ [`https://codeload.github.com/obra/superpowers/tar.gz/HEAD`]: `https://codeload.github.com/obra/superpowers/tar.gz/${tree.commit}` })
+  const git = (commit: string): PackageSourceV1 => ({ kind: "git", repository: tree.repository, commit, path: "" })
+  expect(await checker([graphOf("local:sp", git("a".repeat(40)))], head).check()).toMatchObject([{ status: "available", installed: "a".repeat(12), latest: tree.commit.slice(0, 12), upgrade: { kind: "candidate" } }])
+  expect(await checker([graphOf("local:sp", git(tree.commit))], head).check()).toMatchObject([{ status: "current" }])
+})
+
+test("a marketplace plugin is found again through its marketplace and compared by commit", async () => {
+  const head = fetchLatest({
+    "https://codeload.github.com/anthropics/claude-plugins-official/tar.gz/HEAD": "https://codeload.github.com/anthropics/claude-plugins-official/tar.gz/refs/heads/main",
+  })
+  const market = (commit: string): PackageSourceV1 => ({ kind: "marketplace", ecosystem: "claude", repository: "https://github.com/anthropics/claude-plugins-official", commit, path: "external_plugins/context7", entryName: "context7" })
+  expect(await checker([graphOf("claude:context7", market("b".repeat(40)))], head).check()).toMatchObject([{ status: "available", latest: fixtureCommit.slice(0, 12) }])
+  expect(await checker([graphOf("claude:context7", market(fixtureCommit))], head).check()).toMatchObject([{ status: "current" }])
+})
+
+test("a local folder is behind when its content changed on disk since it was installed", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "update-local-"))
+  try {
+    cpSync(join(fixtureRoot, "plugins/frontend-design"), directory, { recursive: true })
+    const probe = createPluginSources({ catalog: async () => [], fetch: fixtureFetch })
+    const prepared = await probe.prepareCapture(await probe.captureFolder(directory))
+    if (prepared.kind !== "package") throw Error("expected a single package")
+    const converted = await probe.convertCandidate(prepared.candidateId)
+    if (!converted.ok) throw Error("fixture must convert")
+    const source: PackageSourceV1 = { kind: "local-folder", path: directory }
+    const graph = graphOf("local:frontend-design", source, pluginContentDigest(converted.package))
+    expect(await checker([graph], fixtureFetch).check()).toMatchObject([{ status: "current" }])
+    writeFileSync(join(directory, "added-after-install.md"), "# new\n")
+    expect(await checker([graph], fixtureFetch).check()).toMatchObject([{ status: "available", upgrade: { kind: "candidate" } }])
+  } finally { rmSync(directory, { recursive: true, force: true }) }
+})
+
+test("a catalog package compares its installed version with the catalog's current one", async () => {
+  const source: PackageSourceV1 = { kind: "catalog" }
+  const run = (installed: string, latest: string | undefined) => checker([graphOf("pkg", source)], fixtureFetch, { pkg: installed }, async () => latest).check()
+  expect(await run("1.0.0", "1.1.0")).toEqual([{ packageId: "pkg", status: "available", installed: "1.0.0", latest: "1.1.0", upgrade: { kind: "catalog", catalogId: "pkg" } }])
+  expect(await run("1.1.0", "1.1.0")).toEqual([{ packageId: "pkg", status: "current", installed: "1.1.0" }])
+  expect(await run("1.1.0", undefined)).toEqual([{ packageId: "pkg", status: "unknown", reason: "unreachable" }])
+})
+
+test("an unreachable source or a package without a source is unknown, never reported as current", async () => {
+  const down = async () => new Response("unavailable", { status: 503 })
+  const npm: PackageSourceV1 = { kind: "npm", ecosystem: "opencode", name: "opencode-skills-hub", version: "0.0.4", integrity: "sha512-x" }
+  expect(await checker([graphOf("a", npm), graphOf("b", { kind: "created" }), graphOf("c", undefined)], down).check()).toEqual([
+    { packageId: "a", status: "unknown", reason: "unreachable" },
+    { packageId: "b", status: "unknown", reason: "no-source" },
+    { packageId: "c", status: "unknown", reason: "no-source" },
+  ])
+})

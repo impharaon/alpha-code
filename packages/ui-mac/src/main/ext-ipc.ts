@@ -94,6 +94,7 @@ import { getLogger } from "./logging"
 import { resolveVerifiedPackageV1, runCatalogInstallWithPackagePreflight } from "./package-installability"
 import { readPackageAuthorizationV1, savePackageSecretsV1, type PackageAdmissionDeps, createPackageAdmissionCoordinator } from "./package-admission"
 import { createPackageMcpOauthEngineV1 } from "./package-mcp-oauth"
+import { createPackageUpdateChecker } from "./package-updates"
 import { createPluginSources, installedPackageIdentity, suggestPluginVersion, type PreparePluginSourceResultV1 } from "./plugin-sources"
 import { locateCommandSource } from "./plugin-command-source"
 import { locatedFiles } from "./plugin-command-fence"
@@ -1107,6 +1108,17 @@ export function registerExtIpcHandlers(
       },
     }
   }
+  const catalogPackageFacts = async (id: string, version?: string) => {
+    const loaded = await packageAdmissionDeps.loadVerifiedCatalog()
+    if (loaded.source === "none") return
+    const decoded = validateCatalogPackageShape(loaded.catalog)
+    if (!decoded.ok) return
+    const selected = decoded.packages.find((item) => item.prelude.packageId === id && (version === undefined || item.prelude.version === version))
+    if (!selected) return
+    let accepted: PackageAcceptedFactsV1 | undefined
+    await evaluatePackageForHost(selected.envelope, { ...packageAdmissionDeps.installability, accepted: (facts) => { accepted = facts } })
+    return accepted
+  }
   const pluginSources = createPluginSources({
     locateCommand: locateCommandSource,
     locatedFiles,
@@ -1122,18 +1134,31 @@ export function registerExtIpcHandlers(
       const catalog = await resolveEffectiveCatalog()
       return [...catalog.entries.map((entry) => ({ id: entry.id, source: "catalog" as const, name: entry.name, displayName: entry.displayName, description: entry.description, kind: entry.type === "mcp" ? "mcp" as const : "plugin" as const, upstream: { version: entry.version } })), ...(catalog.packages ?? []).map((entry) => ({ id: entry.catalogId, source: "catalog" as const, name: entry.presentation.displayName, displayName: entry.presentation.displayName, description: entry.presentation.description, kind: "plugin" as const, upstream: { version: entry.presentation.version } }))]
     },
-    catalogPackage: async (id, version) => {
-      const loaded = await packageAdmissionDeps.loadVerifiedCatalog()
-      if (loaded.source === "none") return
-      const decoded = validateCatalogPackageShape(loaded.catalog)
-      if (!decoded.ok) return
-      const selected = decoded.packages.find((item) => item.prelude.packageId === id && (version === undefined || item.prelude.version === version))
-      if (!selected) return
-      let accepted: PackageAcceptedFactsV1 | undefined
-      await evaluatePackageForHost(selected.envelope, { ...packageAdmissionDeps.installability, accepted: (facts) => { accepted = facts } })
-      return accepted
-    },
+    catalogPackage: (id, version) => catalogPackageFacts(id, version),
   })
+  const packageUpdates = createPackageUpdateChecker({
+    installed: () => {
+      const state = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
+      return state.ok ? state.packageGraphs.map(graph => ({ graph, version: packageVersionFromRecordsV1(graph, state.records) })) : []
+    },
+    sources: pluginSources,
+    catalogVersion: async id => (await catalogPackageFacts(id))?.envelope.prelude.version,
+  })
+  ipcMain.handle(LOCAL_PACKAGE_READ_CHANNELS.checkPackageUpdates, async (_event: IpcMainInvokeEvent, packageId: unknown) => {
+    await ledgerReady
+    return packageUpdates.check(typeof packageId === "string" ? packageId : undefined)
+  })
+  /** The commit a fresh `git clone` checked out, read from its own metadata (a loose ref, or packed-refs after a clone). */
+  const readClonedCommit = (directory: string): string | undefined => {
+    try {
+      const head = fs.readFileSync(path.join(directory, ".git", "HEAD"), "utf8").trim()
+      if (/^[0-9a-f]{40}$/.test(head)) return head
+      const ref = head.replace(/^ref: /, "")
+      const loose = path.join(directory, ".git", ref)
+      if (fs.existsSync(loose)) return fs.readFileSync(loose, "utf8").trim()
+      return fs.readFileSync(path.join(directory, ".git", "packed-refs"), "utf8").split("\n").find(line => line.endsWith(" " + ref))?.slice(0, 40)
+    } catch { return undefined }
+  }
   // Preparation never holds the recovery mutex, writes package state or exposes the picked path.
   const preparePluginSource = async (input: unknown): Promise<PreparePluginSourceResultV1> => {
     if (!input || typeof input !== "object" || Array.isArray(input))
@@ -1157,7 +1182,11 @@ export function registerExtIpcHandlers(
         const cloned = await cloneSkillGitToTmp(raw.url)
         if (!cloned.ok) return { ok: false, detail: "The Git source could not be read as a plugin package or marketplace" }
         try {
-          return { ok: true, prepared: await pluginSources.prepareCapture(await pluginSources.captureFolder(cloned.srcDir)) }
+          const folder = await pluginSources.captureFolder(cloned.srcDir)
+          // The clone directory is temporary: the package's provenance is the address and the commit it resolved to.
+          const commit = readClonedCommit(cloned.srcDir)
+          if (!commit) return { ok: false, detail: "The Git source could not be read as a plugin package or marketplace" }
+          return { ok: true, prepared: await pluginSources.prepareCapture({ ...folder, source: { kind: "git", locator: raw.url as string, repository: raw.url as string, commit, pluginPath: "" } }) }
         } finally { cloned.cleanup() }
       }
       const parts = url.pathname.replace(/\/$/, "").split("/").filter(Boolean)

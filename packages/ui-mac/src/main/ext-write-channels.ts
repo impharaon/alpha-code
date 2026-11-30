@@ -65,6 +65,8 @@ export const LOCAL_PACKAGE_READ_CHANNELS = {
   listInstalledPackages: "ext-installed-packages",
   /** D6 片 6b:本机文件条目行(账本绑定 + 本进程见过的来源 + 说明 + 项目同意)。 */
   listNativeSources: "ext-native-sources",
+  /** 逐包对照来源查有没有更新;只发出候选,安装仍走既有写通道。 */
+  checkPackageUpdates: "ext-check-package-updates",
 } as const
 
 export type WriteChannelRoots = {

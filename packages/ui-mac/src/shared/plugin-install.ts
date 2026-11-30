@@ -13,7 +13,9 @@ export type PackageSourceV1 =
   | { kind: "marketplace"; ecosystem: "claude" | "codex"; repository: string; commit: string; path: string; entryName: string }
   | { kind: "mcp-registry"; serverName: string; version: string; publisher: { kind: "github"; account: string } | { kind: "domain"; domain: string } }
   | { kind: "npm"; ecosystem: "opencode"; name: string; version: string; integrity: string }
-  | { kind: "created" } | { kind: "local-folder" }
+  | { kind: "created" }
+  | { kind: "local-folder"; path: string }
+  | { kind: "git"; repository: string; ref?: string; commit: string; path: string }
 export type PackageEffectV1 = { kind: "project"; projectPath: string; projectPathHash: string }
 export type PackageDeclarationV1 = {
   componentId: string; kind: "skill" | "mcp" | "command" | "agent"; hostName: string; sourceName: string
@@ -29,6 +31,15 @@ export type InstallOutcomeV1 =
   | { ok: true; packageId: string; displayName: string; source: PackageSourceV1; installed: { kind: "skill" | "mcp" | "command" | "agent"; hostName: string; sourceName: string }[]; notRunning: PackageNotRunningV1[]; alreadyInstalled?: true; resolvedToCatalog?: string }
   | { ok: false; code: "nothing-runnable"; detail: string; notRunning: PackageNotRunningV1[] }
   | { ok: false; code: "unknown-id" | "source-unreachable" | "source-changed" | "invalid-draft" | "not-searched" | "transaction-failed"; detail: string }
+
+/**
+ * One installed package's update state. `available` carries how to install the newer content through the ordinary install
+ * channels (a catalog id, or a candidate main already issued and captured), so an upgrade is that install with nothing new.
+ */
+export type PackageUpdateCheckV1 =
+  | { packageId: string; status: "current"; installed: string }
+  | { packageId: string; status: "available"; installed: string; latest: string; upgrade: { kind: "catalog"; catalogId: string } | { kind: "candidate"; candidateId: string } }
+  | { packageId: string; status: "unknown"; reason: "unreachable" | "no-source" }
 
 const REASONS = new Set<string>(["kind-not-supported-yet", "needs-plugin-files", "unresolved-app-id", "native-js-plugin", "invalid-definition", "missing-entry", "unavailable-trigger", "unsupported-host-capability", "unsupported-setting"])
 
@@ -71,7 +82,9 @@ function validDeclaration(input: unknown): boolean {
 
 function validSource(input: unknown): boolean {
   if (!record(input)) return false
-  if (input.kind === "catalog" || input.kind === "created" || input.kind === "local-folder") return exact(input, ["kind"])
+  if (input.kind === "catalog" || input.kind === "created") return exact(input, ["kind"])
+  if (input.kind === "local-folder") return exact(input, ["kind", "path"]) && nonempty(input.path)
+  if (input.kind === "git") return exact(input, ["kind", "repository", "ref", "commit", "path"]) && nonempty(input.repository) && (input.ref === undefined || nonempty(input.ref)) && nonempty(input.commit) && typeof input.path === "string"
   if (input.kind === "marketplace") return exact(input, ["kind", "ecosystem", "repository", "commit", "path", "entryName"]) && (input.ecosystem === "claude" || input.ecosystem === "codex") && nonempty(input.repository) && nonempty(input.commit) && typeof input.path === "string" && nonempty(input.entryName)
   if (input.kind === "npm") return exact(input, ["kind", "ecosystem", "name", "version", "integrity"]) && input.ecosystem === "opencode" && nonempty(input.name) && nonempty(input.version) && nonempty(input.integrity)
   return input.kind === "mcp-registry" && exact(input, ["kind", "serverName", "version", "publisher"]) && nonempty(input.serverName) && nonempty(input.version) && record(input.publisher) && (input.publisher.kind === "github" ? exact(input.publisher, ["kind", "account"]) && nonempty(input.publisher.account) : input.publisher.kind === "domain" && exact(input.publisher, ["kind", "domain"]) && nonempty(input.publisher.domain))

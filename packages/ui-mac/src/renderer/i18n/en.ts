@@ -149,6 +149,7 @@ export const dict = {
   "codepuppy.ext.packageSource": "Source",
   "codepuppy.ext.packageSourceHub": "Customization center",
   "codepuppy.ext.packageSourceLocal": "Local folder",
+  "codepuppy.ext.packageSourceGit": "Git repository",
   "codepuppy.ext.packagePendingToken": "Token required",
   "codepuppy.ext.packagePendingLogin": "Sign-in required",
   "codepuppy.ext.packageAccountReady": "Signed in",

@@ -27,7 +27,8 @@ test("installed graph source owns labels over origin and preserves the no-source
     [{ kind: "npm", ecosystem: "opencode", name: "opencode-skills-hub", version: "0.0.5", integrity: "opaque-main-verified-integrity" }, "codepuppy.ext.packageSourceOpenCode"],
     [{ kind: "mcp-registry", serverName: "GitHub", version: "1.0.0", publisher: { kind: "github", account: "github" } }, "codepuppy.ext.packageSourceOfficialMcp"],
     [{ kind: "created" }, "codepuppy.ext.packageSourceMine"],
-    [{ kind: "local-folder" }, "codepuppy.ext.packageSourceLocal"],
+    [{ kind: "local-folder", path: "/Users/me/plugins/mine" }, "codepuppy.ext.packageSourceLocal"],
+    [{ kind: "git", repository: "https://github.com/acme/plug", ref: "v2", commit: "0123456789abcdef0123456789abcdef01234567", path: "plugins/x" }, "codepuppy.ext.packageSourceGit"],
   ]
   for (const [source, key] of sources) {
     expect(installedPackagePresentation({ source, origin: "imported-claude" }).sourceKey).toBe(key)
@@ -38,6 +39,12 @@ test("installed graph source owns labels over origin and preserves the no-source
   expect(installedPackagePresentation({ origin: "catalog" }).sourceKey).toBe("codepuppy.ext.packageSourceHub")
   expect(installedPackagePresentation({ origin: "imported-claude" }).sourceKey).toBe("codepuppy.ext.packageSourceLocal")
   expect(installedPackagePresentation({ origin: "catalog" }).notRunning).toEqual([])
+})
+
+test("local and Git sources show where the package really came from", () => {
+  expect(installedPackagePresentation({ origin: "imported", source: { kind: "local-folder", path: "/Users/me/plugins/mine" } }).sourceDetail).toBe("/Users/me/plugins/mine")
+  expect(installedPackagePresentation({ origin: "imported", source: { kind: "git", repository: "https://github.com/acme/plug", ref: "v2", commit: "0123456789abcdef0123456789abcdef01234567", path: "plugins/x" } }).sourceDetail)
+    .toBe("https://github.com/acme/plug · v2 · 0123456789ab · plugins/x")
 })
 
 test("each graph notRunning reason has human display data without interpreting its kind or source name", () => {

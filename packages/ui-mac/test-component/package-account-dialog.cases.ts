@@ -97,7 +97,7 @@ test("I-15 the official Registry GitHub server's token form links to where GitHu
   link()!.click(); await flush()
  }
  expect(opened).toEqual(Array(3).fill("https://github.com/settings/personal-access-tokens/new"))
- for (const [packageId, source] of [["mcpreg:mcp", { kind: "mcp-registry", serverName: "com.figma.mcp/mcp", version: "1.0.3", publisher: { kind: "domain", domain: "figma.com" } }], ["local:github", { kind: "local-folder" }]] as const) {
+ for (const [packageId, source] of [["mcpreg:mcp", { kind: "mcp-registry", serverName: "com.figma.mcp/mcp", version: "1.0.3", publisher: { kind: "domain", domain: "figma.com" } }], ["local:github", { kind: "local-folder", path: "/Users/me/plugins/local" }]] as const) {
   show(packageId, source); await flush()
   expect([packageId, !!link()]).toEqual([packageId, false])
  }

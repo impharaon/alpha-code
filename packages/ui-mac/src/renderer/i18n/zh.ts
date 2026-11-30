@@ -149,6 +149,7 @@ export const dict = {
   "codepuppy.ext.packageSource": "来源",
   "codepuppy.ext.packageSourceHub": "定制中心",
   "codepuppy.ext.packageSourceLocal": "本地文件夹",
+  "codepuppy.ext.packageSourceGit": "Git 仓库",
   "codepuppy.ext.packagePendingToken": "待填令牌",
   "codepuppy.ext.packagePendingLogin": "待登录",
   "codepuppy.ext.packageAccountReady": "已登录",

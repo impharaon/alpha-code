@@ -1198,7 +1198,7 @@ test("BC2b folder menu installs the main-minted whole package without an install
  expect(prepared.kind).toBe("package")
  const wire:unknown[]=[]
  const previous={preparePluginSource:window.api.ext.preparePluginSource,installFromSource:window.api.ext.installFromSource}
- Object.assign(window.api.ext,{preparePluginSource:async(input:unknown)=>{wire.push(input);return {ok:true,prepared}},installFromSource:async(input:unknown)=>{wire.push(input);return {ok:true,packageId:"local:frontend-design",displayName:"frontend-design",source:{kind:"local-folder"},installed:[],notRunning:[]}}})
+ Object.assign(window.api.ext,{preparePluginSource:async(input:unknown)=>{wire.push(input);return {ok:true,prepared}},installFromSource:async(input:unknown)=>{wire.push(input);return {ok:true,packageId:"local:frontend-design",displayName:"frontend-design",source:{kind:"local-folder",path:"/Users/me/plugins/local"},installed:[],notRunning:[]}}})
  try{
   await openMenu(q("[data-more='add']"));click(q("[data-menu-item='folder']"))
   await waitFor(()=>expect(wire).toHaveLength(2))
@@ -1265,7 +1265,7 @@ test("review B7 one search finds own agents and local/created packages across ta
   await realInstalledPackage(0)
   const original = installedPackages[0]!
   installedPackages = [
-    { ...original, packageId: "local:github", origin: "imported", source: { kind: "local-folder" } },
+    { ...original, packageId: "local:github", origin: "imported", source: { kind: "local-folder", path: "/Users/me/plugins/local" } },
     { ...original, packageId: "mine:github", origin: "created", source: { kind: "created" } },
   ]
   const previous = window.api.ext.sourcesSearch

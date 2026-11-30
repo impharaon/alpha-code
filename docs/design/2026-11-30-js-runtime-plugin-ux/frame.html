@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-color-scheme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>运行代码的插件 · 安装与异常恢复组件稿</title>
+  <link rel="stylesheet" href="../../../packages/ui-mac/src/renderer/codepuppy-ui/base.css">
+  <link rel="stylesheet" href="../../../packages/ui-mac/src/renderer/codepuppy-ui/button.css">
+  <link rel="stylesheet" href="../../../packages/ui-mac/src/renderer/codepuppy-ui/dialog.css">
+  <link rel="stylesheet" href="../../../packages/ui-mac/src/renderer/codepuppy-ui/banner.css">
+  <link rel="stylesheet" href="../current/customization-center/design.css">
+  <link rel="stylesheet" href="../system/direction.css">
+  <style>
+    .s17 { max-width: 1160px; margin: 0 auto; padding: var(--a-space-5); }
+    .s17 h1 { font-size: var(--a-text-xl); }
+    .s17 .relation { margin: var(--a-space-2) 0 var(--a-space-4); color: var(--a-text-secondary); font-size: var(--a-text-sm); }
+    .s17 a { color: var(--a-accent); text-underline-offset: 3px; }
+    .s17 section { margin-top: var(--a-space-3); scroll-margin-top: var(--a-space-4); }
+    .s17 h2 { margin-bottom: var(--a-space-2); font-size: var(--a-text-md); }
+    .s17 .fr.fr-comp { width: 100%; height: auto; box-shadow: var(--a-shadow-xs); }
+    .s17 .risk-stage { display: grid; place-items: center; min-height: 238px; padding: var(--a-space-4); background: var(--a-scrim); }
+    .s17 .a-dialog-panel { position: relative; inset: auto; margin: 0; width: min(520px, 100%); max-height: none; animation: none; }
+    .s17 .a-dialog-header { border-bottom: 0; padding-bottom: 0; }
+    .s17 .a-dialog-body { padding-top: var(--a-space-3); }
+    .s17 .plugin-id { margin: 0 0 var(--a-space-3); color: var(--a-text-tertiary); font-size: var(--a-text-sm); overflow-wrap: anywhere; }
+    .s17 .plugin-id b { color: var(--a-text); font-weight: var(--a-weight-medium); }
+    .s17 .risk-copy { margin: 0; color: var(--a-text-secondary); font-size: var(--a-text-base); line-height: var(--a-leading-normal); }
+    .s17 .list-surface { padding: var(--a-space-4) var(--a-space-5); }
+    .s17 .list-heading { color: var(--a-text-secondary); font-size: var(--a-text-xs); margin-bottom: var(--a-space-2); }
+    .s17 .state-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--a-space-8); }
+    .s17 .sample { min-width: 0; }
+    .s17 .item { height: auto; min-height: 60px; align-items: flex-start; padding-top: var(--a-space-2); padding-bottom: var(--a-space-2); }
+    .s17 .item .nm { white-space: normal; overflow-wrap: anywhere; }
+    .s17 .item .ds { white-space: normal; overflow: visible; }
+    .s17 .item .iact { margin-left: auto; }
+    .s17 .runtime-tag { display: inline-flex; margin-top: var(--a-space-1); padding: 0 var(--a-space-1); border-radius: var(--a-radius-sm); background: var(--a-bg-muted); color: var(--a-text-secondary); font-size: var(--a-text-xs); }
+    .s17 .quarantine { display: flex; margin-top: var(--a-space-1); }
+    .s17 .row-actions { display: flex; align-items: center; gap: var(--a-space-2); margin: var(--a-space-2) 0 0 46px; flex-wrap: wrap; }
+    .s17 .menu { margin: var(--a-space-2) 0 0 46px; display: flex; gap: var(--a-space-2); }
+    .s17 [hidden] { display: none !important; }
+    .s17 .banner-surface { padding: var(--a-space-4) var(--a-space-5); }
+    .s17 .notice-link { flex: none; font-size: var(--a-text-sm); font-weight: var(--a-weight-medium); }
+    .s17 .notice-close { flex: none; }
+    .s17 .feedback { margin: 0; font-size: var(--a-text-base); color: var(--a-text-secondary); }
+    .s17 .caption { margin: var(--a-space-2) 0 0; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+    .s17 .review-notes { margin-top: var(--a-space-4); }
+    .s17 .review-notes summary { color: var(--a-text-secondary); font-size: var(--a-text-xs); cursor: pointer; }
+    .s17 .review-notes p { font-size: var(--a-text-sm); color: var(--a-text-secondary); }
+    .s17 :is(button, a, summary):focus-visible { outline: none; box-shadow: var(--a-ring-focus); }
+    .s17 .sample:target { outline: 1px solid var(--a-accent); outline-offset: var(--a-space-2); border-radius: var(--a-radius-md); }
+    @media (max-width: 700px) { .s17 .state-grid { grid-template-columns: 1fr; } .s17 .a-banner { flex-wrap: wrap; } }
+  </style>
+</head>
+<body>
+<main class="s17">
+  <header>
+    <h1>运行代码的插件：安装确认与异常恢复</h1>
+    <p class="relation"><b>与上一稿的关系：</b>继承 <a href="../current/customization-center/design.html#direction-2026-11">11 月定制中心方向</a>的无框列表、灰色图标与按钮；仅新增下列三个组件。基础令牌直接引用原 <a href="../current/customization-center/design.css">design.css</a>，画框沿用其批准方向的 <a href="../system/direction.css">共享覆盖</a>。本稿待与配套规格一同评审，批准前不并入活稿。</p>
+  </header>
+
+  <section id="runtime-install-risk" aria-labelledby="risk-section">
+    <h2 id="risk-section">安装时，一次确认</h2>
+    <div class="fr fr-comp">
+      <div class="risk-stage" id="risk-stage">
+        <div class="a-dialog-panel" role="dialog" aria-labelledby="risk-title" aria-describedby="risk-copy">
+          <div class="a-dialog-header"><h3 class="a-dialog-title" id="risk-title">启用「oh-my-opencode」？</h3></div>
+          <div class="a-dialog-body">
+            <p class="plugin-id"><b>oh-my-opencode</b> · 来自 npm</p>
+            <p class="risk-copy" id="risk-copy">这个插件会随对话在你的电脑上运行代码，可以读写本机文件、访问网络。只启用你信任的插件。</p>
+          </div>
+          <div class="a-dialog-footer">
+            <button class="a-btn" data-variant="secondary" id="cancel-install" autofocus>取消</button>
+            <button class="a-btn" data-variant="primary" id="confirm-install">确认并启用</button>
+          </div>
+        </div>
+        <p class="feedback" id="install-result" role="status" hidden></p>
+      </div>
+    </div>
+    <p class="caption">初始焦点在「取消」；Esc 同样取消。没有额外勾选或下一步。下方是独立状态对照。</p>
+  </section>
+
+  <section id="runtime-list-states" aria-labelledby="list-section">
+    <h2 id="list-section">装好之后，列表里的三种状态</h2>
+    <div class="fr fr-comp list-surface">
+      <div class="list-heading">定制中心 · 连接器 · 已安装</div>
+      <div class="state-grid">
+        <div class="sample">
+          <div class="item"><span class="mono" aria-hidden="true">G</span><div class="txt"><div class="nm"><span>Git 版本管理</span></div><div class="ds">查看仓库状态与提交历史</div></div><button class="iact" aria-label="管理 Git 版本管理" aria-expanded="false" data-menu="git-menu">···</button></div>
+          <div class="menu" id="git-menu" hidden><button class="a-btn" data-variant="ghost" data-disable>关闭</button><button class="a-btn" data-variant="ghost" data-uninstall>卸载</button></div>
+        </div>
+        <div class="sample">
+          <div class="item"><span class="mono" aria-hidden="true">N</span><div class="txt"><div class="nm"><span>opencode-notify</span></div><div class="ds">任务完成时通知你</div><span class="runtime-tag">运行代码</span></div><button class="iact" aria-label="管理 opencode-notify" aria-expanded="false" data-menu="notify-menu">···</button></div>
+          <div class="menu" id="notify-menu" hidden><button class="a-btn" data-variant="ghost" data-disable>关闭</button><button class="a-btn" data-variant="ghost" data-uninstall>卸载</button></div>
+        </div>
+        <div class="sample" id="quarantined-plugin" tabindex="-1">
+          <div class="item"><span class="mono" aria-hidden="true">O</span><div class="txt"><div class="nm"><span>oh-my-opencode</span></div><div class="ds">协助安排对话中的任务</div><span class="st err quarantine" id="quarantine-status"><i></i>已因异常停用</span></div></div>
+          <div class="row-actions" id="recovery-actions"><button class="a-btn" data-variant="danger" id="uninstall-plugin">卸载</button><button class="a-btn" data-variant="ghost" id="retry-plugin">重新启用</button></div>
+        </div>
+      </div>
+    </div>
+    <p class="caption">普通插件不贴标签；运行中的代码插件一个轻标签；异常停用用一个状态替代标签，「卸载」为主要操作。</p>
+  </section>
+
+  <section id="quarantine-banner" aria-labelledby="banner-section">
+    <h2 id="banner-section">对话恢复后，一条安静的通知</h2>
+    <div class="fr fr-comp banner-surface">
+      <div class="a-banner warning" role="status" id="recovery-notice">
+        <span class="a-banner-dot" aria-hidden="true"></span>
+        <div class="a-banner-body"><span class="a-banner-title">已暂停「oh-my-opencode」，对话可以继续</span><span class="a-banner-detail">插件运行出错，已为你停用。</span></div>
+        <a class="notice-link" href="#quarantined-plugin" id="manage-plugin">管理插件</a>
+        <button class="iact notice-close" aria-label="关闭插件恢复通知" id="dismiss-notice">×</button>
+      </div>
+      <p class="feedback" id="notice-result" role="status" hidden>通知已关闭，对话可以继续。</p>
+    </div>
+    <p class="caption">「管理插件」直达上方对应条目的卸载 / 重新启用；关闭通知不改变停用状态，不要求用户重发消息。</p>
+  </section>
+
+  <details class="review-notes">
+    <summary>评审与实现对照（帧外）</summary>
+    <p>依据：<a href="../../specs/opencode-js-runtime-plugins/design.md">技术设计 v3 §4.3、§5.2</a>、<a href="../../decisions/ADR-040-host-code-amendment.md">修订草案</a>。本稿把技术提议「宿主代码 · 无沙盒」改为用户读得懂的「运行代码」并在确认窗明示文件和网络风险；文案以本稿和并行规格一同评审。现有入口是 install-confirm.tsx / extension-hub.tsx，新通知尚未实现。</p>
+    <p>本地交互只模拟结果：取消不启用；确认后显示启用结果；卸载移除对应条目；重新启用直接恢复为「运行代码」，失败应回到原停用态，不加确认步骤。不归咎于单个插件的启动失败沿用相同布局，正文写「启动失败后已暂时停用相关插件，对话可以继续」，按实际名单列名，不声称已定位肇因。关闭通知不清除隔离，不重放对话。</p>
+    <p>首次使用者删减：安装只作一次选择；正常列表只留既有「…」；异常行只保留卸载和重新启用；通知仅管理与关闭。复核浅色 1280×900、900×800，并补查深色与键盘焦点。深色预览：<a href="?theme=dark">?theme=dark</a>；重新载入可还原全部示例。</p>
+  </details>
+</main>
+<script>
+  const byId = (id) => document.getElementById(id)
+  if (new URLSearchParams(location.search).get("theme") === "dark") {
+    document.documentElement.dataset.theme = "dark"
+    document.documentElement.dataset.colorScheme = "dark"
+    document.querySelectorAll(".fr").forEach((frame) => frame.classList.add("is-dark"))
+  }
+  const settleInstall = (confirmed) => {
+    byId("risk-stage").querySelector("[role=dialog]").hidden = true
+    byId("install-result").hidden = false
+    byId("install-result").textContent = confirmed ? "已启用「oh-my-opencode」。" : "已取消，插件未启用。"
+  }
+  byId("cancel-install").addEventListener("click", () => settleInstall(false))
+  byId("confirm-install").addEventListener("click", () => settleInstall(true))
+  byId("risk-stage").addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return
+    event.preventDefault()
+    settleInstall(false)
+  })
+  document.querySelectorAll("[data-menu]").forEach((button) => button.addEventListener("click", () => {
+    const menu = byId(button.dataset.menu)
+    menu.hidden = !menu.hidden
+    button.setAttribute("aria-expanded", String(!menu.hidden))
+  }))
+  document.querySelectorAll("[data-disable]").forEach((button) => button.addEventListener("click", () => {
+    const sample = button.closest(".sample")
+    sample.querySelector(".ds").textContent = "已关闭"
+    sample.querySelector(".runtime-tag")?.remove()
+    sample.querySelector(".menu").hidden = true
+    sample.querySelector("[data-menu]").setAttribute("aria-expanded", "false")
+  }))
+  document.querySelectorAll("[data-uninstall]").forEach((button) => button.addEventListener("click", () => button.closest(".sample").remove()))
+  byId("uninstall-plugin").addEventListener("click", () => {
+    byId("quarantined-plugin").innerHTML = '<p class="feedback" role="status">已卸载「oh-my-opencode」。</p>'
+    byId("recovery-notice").hidden = true
+    byId("notice-result").hidden = false
+    byId("notice-result").textContent = "插件已卸载，对话可以继续。"
+  })
+  byId("retry-plugin").addEventListener("click", () => {
+    byId("quarantine-status").className = "runtime-tag"
+    byId("quarantine-status").textContent = "运行代码"
+    byId("recovery-actions").hidden = true
+    byId("recovery-notice").hidden = true
+    byId("notice-result").hidden = false
+    byId("notice-result").textContent = "已重新启用「oh-my-opencode」。"
+  })
+  byId("manage-plugin").addEventListener("click", () => byId("quarantined-plugin").focus({ preventScroll: true }))
+  byId("dismiss-notice").addEventListener("click", () => {
+    byId("recovery-notice").hidden = true
+    byId("notice-result").hidden = false
+  })
+</script>
+</body>
+</html>

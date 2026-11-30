@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 // MCP connector secrets → {file:} channel (REQ-018 T5). Catalog connectors that need a token
 // (GITHUB_PERSONAL_ACCESS_TOKEN, APP_ID/APP_SECRET, YUQUE_TOKEN, …) must NOT land as plaintext in
 // opencode.jsonc. Instead each secret value is written to <userData>/codepuppy-mcp-secrets/<server>/<VAR>
@@ -59,7 +60,7 @@ export function writeMcpSecret(
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
     fs.chmodSync(dir, 0o700) // mkdir mode ignored when dir already exists
     const file = path.join(dir, varName)
-    fs.writeFileSync(file, value, { mode: 0o600 })
+    writeLayerFile(file, value)
     fs.chmodSync(file, 0o600) // writeFile mode ignored when file already exists
     return { ok: true, ref: mcpSecretRef(userDataPath, server, varName) }
   } catch (error) {
@@ -267,9 +268,7 @@ export function writeMcpSecretVersioned(
   }
   const tmp = path.join(vDir, `.tmp-${crypto.randomBytes(4).toString("hex")}`)
   try {
-    fs.writeFileSync(tmp, value, { mode: 0o600 })
-    fs.chmodSync(tmp, 0o600)
-    fs.renameSync(tmp, path.join(vDir, varName)) // 同目录 rename:原子,且替换目录项本身不追 symlink
+    writeLayerFile(path.join(vDir, varName), value) // 同目录 rename:原子,且替换目录项本身不追 symlink
     credentialStoreWritten() // secrets 设计 v3.6 §4.3.2:当前这一代 sidecar 收到含它的整表、回执之后,它才算登记完成
     return { ok: true, ref: mcpSecretVersionedRef(userDataPath, server, verId, varName) }
   } catch (error) {

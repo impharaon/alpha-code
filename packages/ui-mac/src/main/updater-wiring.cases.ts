@@ -130,7 +130,7 @@ mock.module("../../../../docs/contracts/desktop-release-manifest.trust.json", ()
 
 const appData = mkdtempSync(join(tmpdir(), "updater-wiring-"))
 const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
-initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: appData, env: {} })
+initCodePuppyEnvironment({ userDataPath: appData + "/userData", isPackaged: true, channel: "prod", appDataDir: appData, env: {} })
 const { setupAutoUpdater, showUpdaterDialog } = await import("./updater")
 
 afterAll(() => rmSync(appData, { recursive: true, force: true }))
@@ -153,7 +153,7 @@ beforeEach(() => {
   signatureStatus = 200
   Object.defineProperty(process, "platform", { value: "darwin", configurable: true })
   __resetCodePuppyEnvironmentForTests()
-  initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: appData, env: {} })
+  initCodePuppyEnvironment({ userDataPath: appData + "/userData", isPackaged: true, channel: "prod", appDataDir: appData, env: {} })
   feedFiles = files()
   manifest = { ...structuredClone(sample), keyId, version, releaseTag: `v${version}` }
   manifest.updater.feeds.forEach((feed) => { feed.version = version })
@@ -275,7 +275,7 @@ test("未打包 Windows 开发 harness 保持 disabled,不误套生产手动下�
   Object.defineProperty(process, "platform", { value: "win32", configurable: true })
   setPackaged(false)
   __resetCodePuppyEnvironmentForTests()
-  initCodePuppyEnvironment({ isPackaged: false, channel: "prod", appDataDir: appData, env: {} })
+  initCodePuppyEnvironment({ userDataPath: appData + "/userData", isPackaged: false, channel: "prod", appDataDir: appData, env: {} })
   const controller = setupAutoUpdater(async () => {})
   expect(await controller.check()).toEqual({ status: "disabled" })
   expect(feeds).toHaveLength(0)

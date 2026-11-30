@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 // Unit tests for alpha's encrypted key store (codepuppy-byok-keys.ts) — REQ-226 `#1343`.
 //
 // These drive the REAL module: only the one-function keychain seam (`./codepuppy-keychain-backend`, a fake
@@ -50,14 +51,13 @@ mock.module("./logging", () => ({
 
 const store = await import("./codepuppy-byok-keys")
 
-const VAULT = "codepuppy-byok-keys.json"
 // A deliberately non-key-shaped test value (never a real credential) — asserted absent from disk/log.
 const SECRET = "test-value-not-a-real-key-Zq81"
 const savedXdg = process.env.XDG_DATA_HOME
 let userData = ""
 let xdgHome = ""
 
-const vaultPath = () => path.join(userData, VAULT)
+const vaultPath = () => layoutPaths(userData).byokKeys
 const serializedLog = () => JSON.stringify(logCalls, (_k, v) => (v instanceof Error ? { message: v.message } : v))
 
 beforeEach(() => {
@@ -65,6 +65,7 @@ beforeEach(() => {
   decryptFails = false
   logCalls.length = 0
   userData = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-byok-keys-"))
+  fs.mkdirSync(layoutPaths(userData).credentials, { mode: 0o700 })
   // Point the (retired) auth.json lookup at a temp XDG home so the test never touches a real one.
   xdgHome = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-byok-xdg-"))
   process.env.XDG_DATA_HOME = xdgHome

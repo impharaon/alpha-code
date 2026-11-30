@@ -12,7 +12,7 @@ import * as path from "node:path"
 import { environmentFromMutableRoot } from "./codepuppy-environment"
 import { engineGlobalConfigDirectory } from "./engine-paths"
 import { migrationMarker, type SovereigntyMigrationRecord } from "./sovereignty-migration"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { layoutPaths } from "./user-data-layout"
 
 export type ClearLevel = "credentials" | "data"
 
@@ -48,12 +48,14 @@ export type ManifestItem = {
 }
 
 export const CREDENTIAL_ITEMS: ManifestItem[] = [
-  { id: "codepuppy-auth", root: "userData", rel: USER_DATA_LAYOUT.auth, desc: "平台登录 token(safeStorage 加密)" },
-  { id: "codepuppy-pkce", root: "userData", rel: USER_DATA_LAYOUT.pkce, desc: "登录握手临时凭证(PKCE)" },
-  { id: "byok-keys", root: "userData", rel: USER_DATA_LAYOUT.byokKeys, desc: "BYOK 密钥库(safeStorage 加密)" },
-  { id: "secret-files", root: "userData", rel: USER_DATA_LAYOUT.secrets, desc: "密钥文件通道(A6 {file:})" },
-  { id: "mcp-secrets", root: "userData", rel: USER_DATA_LAYOUT.mcpSecrets, desc: "连接器密钥({file:} 通道)" },
-  { id: "codepuppy-env", root: "userData", rel: USER_DATA_LAYOUT.envFile, desc: "手写密钥 env 文件(codepuppy.env)" },
+  { id: "codepuppy-auth", root: "userData", rel: layoutPaths("").auth.slice(1), desc: "平台登录 token(safeStorage 加密)" },
+  { id: "codepuppy-pkce", root: "userData", rel: layoutPaths("").pkce.slice(1), desc: "登录握手临时凭证(PKCE)" },
+  { id: "byok-keys", root: "userData", rel: layoutPaths("").byokKeys.slice(1), desc: "BYOK 密钥库(safeStorage 加密)" },
+  { id: "secret-files", root: "userData", rel: layoutPaths("").secrets.slice(1), desc: "密钥文件通道(A6 {file:})" },
+  { id: "mcp-secrets", root: "userData", rel: layoutPaths("").mcpSecrets.slice(1), desc: "连接器密钥({file:} 通道)" },
+  { id: "codepuppy-env", root: "userData", rel: layoutPaths("").envFile.slice(1), desc: "手写密钥 env 文件(codepuppy.env)" },
+  { id: "package-secrets", root: "userData", rel: layoutPaths("").packageSecrets.slice(1), desc: "插件包密钥" },
+  { id: "connector-secrets", root: "userData", rel: layoutPaths("").connectorSecrets.slice(1), desc: "官方连接器密文" },
   { id: "engine-auth", root: "engineData", rel: "auth.json", desc: "Code Puppy 引擎凭证存储" },
   // MCP OAuth is scoped to the same independent EngineStoragePaths.data as the database.
   {

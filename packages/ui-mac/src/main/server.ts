@@ -1,3 +1,7 @@
+import { configureUserDataPath } from "./user-data-path"
+import { desktopUserDataPath } from "./user-data-path"
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 import type { EngineStoragePaths } from "@opencode/util/codepuppy-bootstrap"
 import { createFenceRevisionRequester } from "./execution-fence-revision"
 import { requestSidecarStop } from "./sidecar-stop"
@@ -398,7 +402,7 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
   const roots = { ...resolveEngineRoots(exported.env, exported.home), dataHome: input.engineStorage.dataHome, cacheHome: input.engineStorage.cacheHome }
   const userEnvironment = packageManagerUserEnvironments.get(input.userDataPath) ?? { xdgCacheHome: exported.env.XDG_CACHE_HOME || null, bunInstall: input.sidecarEnv.BUN_INSTALL || null }
   const locationInput = { platform: "darwin" as const, goInstallBin: null, xdgCacheHome: userEnvironment.xdgCacheHome, bunInstall: userEnvironment.bunInstall, home: roots.home, userDataPath: input.userDataPath, configHome: roots.configHome,
-    appData: electronNs.app.getPath("appData"), localAppData: join(roots.home, "Library", "Caches"), truthPath: writableLocationTruthPath(info.casBaseRoot, info.environment),
+    appData: electronNs.app.getPath("appData"), localAppData: join(roots.home, "Library", "Caches"), truthPath: layoutPaths(desktopUserDataPath()).writeLocations,
     eligibility: { homeDir: roots.home, appStateRoot: info.casBaseRoot, configFenceRoots: () => preplanConfigFenceRoots({ env: input.sidecarEnv, home: roots.home, userDataPath: input.userDataPath, appStateRoot: info.casBaseRoot, codepuppyGlobalRoot: codepuppyGlobalRoot() }), realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory() },
   } satisfies Parameters<typeof planPackageManagerCaches>[0]
   const prepareCaches = (goInstallBin: string | null) => planPackageManagerCaches({ ...locationInput, goInstallBin })
@@ -444,7 +448,7 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
       readWorkspaces: () => {
         const info = tryGetCodePuppyEnvironment()
         if (!info) throw new Error("alpha environment not initialized — the workspace truth location is unknown")
-        return readWorkspaceTruthOrThrow(fenceWorkspaceTruthPath(info.casBaseRoot, info.environment), { readFileSync })
+        return readWorkspaceTruthOrThrow(layoutPaths(desktopUserDataPath()).workspaces, { readFileSync })
       },
       isDirectory: (p) => {
         try {
@@ -555,7 +559,7 @@ export async function prepareShellProbeFence(): Promise<ShellProbeFenceContext> 
   const info = tryGetCodePuppyEnvironment()
   if (!info) throw new Error("shell probe fence: application environment not initialized")
   // A probe may not take the engine planner's missing-truth fallback.
-  readWorkspaceTruthOrThrow(fenceWorkspaceTruthPath(info.casBaseRoot, info.environment), { readFileSync })
+  readWorkspaceTruthOrThrow(layoutPaths(desktopUserDataPath()).workspaces, { readFileSync })
   capturePackageManagerUserEnvironment(userDataPath, process.env)
   const snapshot = resolveShellProbeRoots({ env: { ...process.env }, home: homedir(), userDataPath })
   const port = process.platform === "darwin" ? (await ensureEgressPolicyProxy()).port : undefined
@@ -650,6 +654,7 @@ export async function spawnLocalServer(
   // REQ-053 `#982`: refuse fork unless this generation credited a dangling sweep
   // (boot / respawn). Fail closed before secrets sync or utilityProcess.fork.
   consumeDanglingSweepCredit()
+  configureUserDataPath(options.userDataPath)
   clearOfficialConnectorRuntime()
 
   // A6: mirror the secret env vars into the {file:} channel on EVERY fork (login/logout/key changes

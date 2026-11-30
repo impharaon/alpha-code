@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 // REQ-101 #315 —— advisory 激活闸:匹配语义(向量钉住)+ 新鲜度 + 生产链 wiring
 // (真实 refreshChannelCatalog 落盘 → makeAdvisoryGate 真信任链 → planner 真函数)。
 //
@@ -280,7 +281,7 @@ describe("#315 review B1:懒冻结顺序(刷新后首次取用;冻结后不再�
     // 首次调用:看到刷新后的公示 → 拦
     expect(lazy({ catalogId: "skill:lazy", provenance: "remote" }).allowed).toBe(false)
     // 冻结后清空 state:本操作视图不变(仍拦)
-    fs.rmSync(path.join(dir, "catalog-channel-state.json"))
+    fs.rmSync(layoutPaths(dir).catalogChannels)
     expect(lazy({ catalogId: "skill:lazy", provenance: "remote" }).allowed).toBe(false)
   })
 })

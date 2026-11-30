@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 // Legacy-install migration (REQ-018 T3). Before T2, the extension hub wrote skills/agents into the
 // shared XDG config dir (~/.config/opencode/{skills,agent}) and MCP/plugin into that dir's
@@ -95,8 +96,7 @@ function removeConfigKey(keyPath: string[]): void {
     const edits = modify(text, keyPath, undefined, { formattingOptions: { tabSize: 2, insertSpaces: true } })
     const result = applyEdits(text, edits)
     const tmp = `${file}.tmp`
-    fs.writeFileSync(tmp, result, "utf8")
-    fs.renameSync(tmp, file)
+    writeLayerFile(file, result)
   } catch {
     /* best-effort — the new install already exists; leaving a stale legacy entry is non-fatal */
   }
@@ -142,7 +142,7 @@ export function removeLegacy(type: "skill" | "agent" | "mcp" | "plugin", name: s
         if (next.length !== current.length) {
           const text = fs.readFileSync(file, "utf8")
           const edits = modify(text, ["plugin"], next, { formattingOptions: { tabSize: 2, insertSpaces: true } })
-          fs.writeFileSync(file, applyEdits(text, edits), "utf8")
+          writeLayerFile(file, applyEdits(text, edits))
           removed.push(`plugin:${name}`)
         }
       }

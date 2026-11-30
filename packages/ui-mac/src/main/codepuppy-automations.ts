@@ -1,3 +1,6 @@
+import { layoutPaths } from "./user-data-layout"
+import { desktopUserDataPath } from "./user-data-path"
+import { writeLayerFile } from "./layer-file"
 // 自动化任务存储(REQ-021 A1)——<current-environment-root>/automations/<id>.json + _state.json。
 // 形制对齐 codepuppy-installs.ts(codepuppyGlobalRoot 同根、校验后原子写、坏文件跳过不清库)。
 // 纯存储层:不含调度逻辑(automation-scheduler.ts)、不触达引擎。
@@ -14,7 +17,7 @@ import { getLogger } from "./logging"
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
 
 export function automationsRoot(): string {
-  return path.join(codepuppyGlobalRoot(), "automations")
+  return layoutPaths(desktopUserDataPath()).automations
 }
 
 export function newAutomationId(): string {
@@ -63,9 +66,7 @@ export function validateAutomation(task: AutomationTask): AutomationStoreRefusal
 }
 
 function writeFileAtomic(file: string, data: string): void {
-  const tmp = `${file}.tmp-${process.pid}`
-  fs.writeFileSync(tmp, data)
-  fs.renameSync(tmp, file)
+  writeLayerFile(file, data)
 }
 
 export function listAutomations(): AutomationTask[] {

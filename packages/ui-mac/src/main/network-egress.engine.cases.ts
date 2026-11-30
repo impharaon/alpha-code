@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import { resolveEngineStoragePaths } from "./engine-paths"
 import { testEgressDial } from "../../test-component/egress-upstream-fixture"
 // Scenario only: real engine, real ext lifecycle, production proxy and native fence. No Electron/window.
@@ -206,10 +207,10 @@ beforeAll(async () => {
   void (async () => { for await (const chunk of child.stdout as ReadableStream<Uint8Array>) stderr += new TextDecoder().decode(chunk) })()
   await preparation
   const base = environmentFromMutableRoot(prepared.globalRoot)!
-  siteFile = egressGrantTruthPath(base.casBaseRoot, "dev")
-  passFile = egressPassPath(base.casBaseRoot, "dev")
+  siteFile = egressGrantTruthPath(base.casBaseRoot)
+  passFile = egressPassPath(base.casBaseRoot)
   mkdirSync(dirname(siteFile), { recursive: true })
-  writeEgressGrantTruth(siteFile, [], { mkdirSync, writeFileSync, renameSync, rmSync })
+  writeEgressGrantTruth(siteFile, [], writeLayerFile)
   symlinkSync(siteFile, join(prepared.project, "sites-link"))
   publishTestBootstrap({ globalRoot: prepared.globalRoot, userData: prepared.userData })
   renewService()

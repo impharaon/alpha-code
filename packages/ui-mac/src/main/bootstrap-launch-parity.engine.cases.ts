@@ -144,7 +144,7 @@ async function launch() {
   fs.writeFileSync(path.join(userDataPath, ARTIFACT_QUOTA_MACHINE_ID_FILE), "6f1c2a8e-3b4d-4c5e-8f60-71829a0b1c2d\n", { mode: 0o600 })
   expect((await initializeArtifactQuotaEnvironment(userDataPath)).ok).toBe(true)
   for (const key of Object.keys(process.env)) if (key.startsWith("CODEPUPPY_")) delete process.env[key]
-  initCodePuppyEnvironment({ isPackaged: false, channel: "prod", appDataDir: path.join(sandbox.root, "parity-appdata"), homeDir: sandbox.home })
+  initCodePuppyEnvironment({ userDataPath: path.join(sandbox.root, "parity-appdata") + "/userData", isPackaged: false, channel: "prod", appDataDir: path.join(sandbox.root, "parity-appdata"), homeDir: sandbox.home })
   Object.assign(process.env, {
     SHELL: "nu", // 跳过登录 shell 探测(同 server.test.ts)
     // 初始目录(main 交给 sidecar 的 initialDirectory)默认取 os.homedir(),不随沙箱的 HOME 走:改指沙箱

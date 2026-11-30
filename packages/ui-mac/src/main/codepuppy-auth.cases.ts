@@ -1,6 +1,8 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 import { afterEach, beforeEach, describe, expect, mock, setSystemTime, test, vi } from "bun:test"
 import { fetchStub } from "../../test-component/fetch-stub"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, readdirSync, statSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { ContractIncompatibleError, type RoutePurpose } from "@codepuppy/contracts-consumer"
@@ -159,11 +161,12 @@ function storeAuth(value: {
   clientId?: string | null
 }) {
   const { clientId = "codepuppy", ...rest } = value
-  writeFileSync(
-    join(dataPath, "codepuppy-auth.json"),
+  safeStorageAvailable = true
+  writeLayerFile(
+    layoutPaths(dataPath).auth,
     JSON.stringify({
       v: 1,
-      plain: JSON.stringify({ mode: "platform", ...rest, ...(clientId === null ? {} : { clientId }) }),
+      enc: Buffer.from(JSON.stringify({ mode: "platform", ...rest, ...(clientId === null ? {} : { clientId }) })).toString("base64"),
     }),
   )
   initAuthEnv(dataPath)
@@ -205,9 +208,9 @@ function jsonResponse(body: Record<string, unknown>) {
 }
 
 function readStoredAuth() {
-  const envelope: unknown = JSON.parse(readFileSync(join(dataPath, "codepuppy-auth.json"), "utf8"))
-  if (!isRecord(envelope) || typeof envelope.plain !== "string") throw new Error("invalid stored auth envelope")
-  const auth: unknown = JSON.parse(envelope.plain)
+  const envelope: unknown = JSON.parse(readFileSync(layoutPaths(dataPath).auth, "utf8"))
+  if (!isRecord(envelope) || typeof envelope.enc !== "string") throw new Error("invalid stored auth envelope")
+  const auth: unknown = JSON.parse(Buffer.from(envelope.enc as string, "base64").toString("utf8"))
   if (!isRecord(auth)) throw new Error("invalid stored auth payload")
   return auth
 }
@@ -887,6 +890,7 @@ describe("alpha-web#283 client id cut-over", () => {
   // 回调地址只经路由清单取(本文件不写 scheme 字面量 —— route-authority-ratchet 守这一条);
   // 它的值是 `codepuppy://auth/callback`、旧 scheme 不再属于登录,由 route-manifest.test.ts 钉住。
   test("login asks for client codepuppy with the manifest callback and records the client marker", async () => {
+    safeStorageAvailable = true
     initAuthEnv(dataPath)
     openedUrls.length = 0
     const exchanges: Record<string, unknown>[] = []
@@ -895,8 +899,10 @@ describe("alpha-web#283 client id cut-over", () => {
     const authorize = new URL(openedUrls.at(-1)!)
     expect(authorize.searchParams.get("client_id")).toBe("codepuppy")
     expect(authorize.searchParams.get("redirect_uri")).toBe(deepLinkFor.authCallback())
-    const pkce: unknown = JSON.parse(readFileSync(join(dataPath, "codepuppy-pkce.json"), "utf8"))
+    const pkce: unknown = JSON.parse(readFileSync(layoutPaths(dataPath).pkce, "utf8"))
     if (!isRecord(pkce) || typeof pkce.state !== "string") throw new Error("expected a persisted pkce state")
+    expect(statSync(layoutPaths(dataPath).pkce).mode & 0o777).toBe(0o600)
+    expect(statSync(layoutPaths(dataPath).credentials).mode & 0o777).toBe(0o700)
     const callback = new URL(deepLinkFor.authCallback())
     callback.searchParams.set("code", "code-1")
     callback.searchParams.set("state", pkce.state)
@@ -911,6 +917,8 @@ describe("alpha-web#283 client id cut-over", () => {
       }),
     ])
     expect(readStoredAuth()).toMatchObject({ clientId: "codepuppy" })
+    expect(Object.keys(JSON.parse(readFileSync(layoutPaths(dataPath).auth, "utf8"))).sort()).toEqual(["enc", "v"])
+    expect(statSync(layoutPaths(dataPath).auth).mode & 0o777).toBe(0o600)
     expect(getAuthState()).toMatchObject({ status: "logged-in", platformStatus: "ready" })
   })
 
@@ -1081,7 +1089,7 @@ describe("refresh compare-and-set before commit", () => {
 
     const pending = refreshTokens()
     await startAuth()
-    const pkce: unknown = JSON.parse(readFileSync(join(dataPath, "codepuppy-pkce.json"), "utf8"))
+    const pkce: unknown = JSON.parse(readFileSync(layoutPaths(dataPath).pkce, "utf8"))
     if (!isRecord(pkce) || typeof pkce.state !== "string") throw new Error("expected a persisted pkce state")
     const callback = new URL(deepLinkFor.authCallback())
     callback.searchParams.set("code", "code-b")
@@ -1166,7 +1174,7 @@ describe("expiry fail-closed", () => {
       }))
 
     await startAuth()
-    const pkce: unknown = JSON.parse(readFileSync(join(dataPath, "codepuppy-pkce.json"), "utf8"))
+    const pkce: unknown = JSON.parse(readFileSync(layoutPaths(dataPath).pkce, "utf8"))
     if (!isRecord(pkce) || typeof pkce.state !== "string") throw new Error("expected a persisted pkce state")
     const callback = new URL(deepLinkFor.authCallback())
     callback.searchParams.set("code", "code-a")
@@ -1224,7 +1232,7 @@ describe("late refresh rejections must not act on a newer identity", () => {
 
     const pending = refreshTokens()
     await startAuth()
-    const pkce: unknown = JSON.parse(readFileSync(join(dataPath, "codepuppy-pkce.json"), "utf8"))
+    const pkce: unknown = JSON.parse(readFileSync(layoutPaths(dataPath).pkce, "utf8"))
     if (!isRecord(pkce) || typeof pkce.state !== "string") throw new Error("expected a persisted pkce state")
     const callback = new URL(deepLinkFor.authCallback())
     callback.searchParams.set("code", "code-b")
@@ -1491,7 +1499,7 @@ describe("alpha-code#1686 the auth-state broadcast follows the account identity"
         expires_in: 3600,
       }))
     await startAuth()
-    const pkce: unknown = JSON.parse(readFileSync(join(dataPath, "codepuppy-pkce.json"), "utf8"))
+    const pkce: unknown = JSON.parse(readFileSync(layoutPaths(dataPath).pkce, "utf8"))
     if (!isRecord(pkce) || typeof pkce.state !== "string") throw new Error("expected a persisted pkce state")
     const callback = new URL(deepLinkFor.authCallback())
     callback.searchParams.set("code", "code-b")
@@ -1530,7 +1538,7 @@ describe("#1686 the auth-state broadcast reaches every product window", () => {
     globalThis.fetch = fetchStub(async () =>
       jsonResponse({ platform_access_tokens: tokenBundle("b", "tenant-b"), refresh_token: "refresh-b", expires_in: 3600 }))
     await startAuth()
-    const pkce: unknown = JSON.parse(readFileSync(join(dataPath, "codepuppy-pkce.json"), "utf8"))
+    const pkce: unknown = JSON.parse(readFileSync(layoutPaths(dataPath).pkce, "utf8"))
     if (!isRecord(pkce) || typeof pkce.state !== "string") throw new Error("expected a persisted pkce state")
     const callback = new URL(deepLinkFor.authCallback())
     callback.searchParams.set("code", "code-b")
@@ -1547,8 +1555,8 @@ describe("#1686 the auth-state broadcast reaches every product window", () => {
 
 describe("#1571 probeStoredAuthDecryption — 改名后自检,与 load() 同一判据", () => {
   const writeEncrypted = (auth: Record<string, unknown>) =>
-    writeFileSync(
-      join(dataPath, "codepuppy-auth.json"),
+    writeLayerFile(
+      layoutPaths(dataPath).auth,
       JSON.stringify({ v: 1, enc: Buffer.from(JSON.stringify(auth)).toString("base64") }),
     )
 
@@ -1556,9 +1564,11 @@ describe("#1571 probeStoredAuthDecryption — 改名后自检,与 load() 同一�
     expect(probeStoredAuthDecryption(dataPath)).toBe("absent")
   })
 
-  test("unencrypted:明文信封", () => {
-    storeAuth({ platformAccessTokens: tokenBundle() })
-    expect(probeStoredAuthDecryption(dataPath)).toBe("unencrypted")
+  test("plain envelopes are never restored", () => {
+    writeLayerFile(layoutPaths(dataPath).auth, JSON.stringify({ v: 1, plain: JSON.stringify({ platformAccessTokens: tokenBundle(), refreshToken: "retired-refresh" }) }))
+    initAuthEnv(dataPath)
+    expect(probeStoredAuthDecryption(dataPath)).toBe("absent")
+    expect(getAuthState().status).toBe("logged-out")
   })
 
   test("decrypted:密文解得开,且同一份文件 load() 读得出", () => {
@@ -1583,7 +1593,7 @@ describe("#1571 probeStoredAuthDecryption — 改名后自检,与 load() 同一�
   test("信封解析不出 ⇒ absent(与改名无关,不能让每次启动都撤销迁移);load() 照旧当未登录", () => {
     safeStorageAvailable = true
     for (const body of ["{not json", "null"]) {
-      writeFileSync(join(dataPath, "codepuppy-auth.json"), body)
+      writeLayerFile(layoutPaths(dataPath).auth, body)
       expect(probeStoredAuthDecryption(dataPath)).toBe("absent")
       initAuthEnv(dataPath)
       expect(process.env.CODEPUPPY_API_KEY).toBeUndefined()
@@ -1595,14 +1605,37 @@ describe("#1571 probeStoredAuthDecryption — 改名后自检,与 load() 同一�
 test("app-filled engine addresses follow the latest preferred endpoints on the next generation", async () => {
   const { initEndpoints } = await import("./codepuppy-endpoints")
   process.env.DEV_PLATFORM_TOKEN = jwt("model.invoke", "relay-route")
-  const pin = join(dataPath, "codepuppy-endpoints.json")
-  writeFileSync(pin, JSON.stringify({ platform: "http://127.0.0.1:1/first", cloud: "http://127.0.0.1:1/first-cloud" }))
+  const pin = layoutPaths(dataPath).settings
+  writeFileSync(pin, JSON.stringify({ v: 1, endpoints: { platform: "http://127.0.0.1:1/first", cloud: "http://127.0.0.1:1/first-cloud" } }))
   initEndpoints(dataPath, () => {})
   initAuthEnv(dataPath)
   expect(process.env.CODEPUPPY_BASE_URL).toBe("http://127.0.0.1:1/first/v1")
-  writeFileSync(pin, JSON.stringify({ platform: "http://127.0.0.1:1/second", cloud: "http://127.0.0.1:1/second-cloud" }))
+  writeFileSync(pin, JSON.stringify({ v: 1, endpoints: { platform: "http://127.0.0.1:1/second", cloud: "http://127.0.0.1:1/second-cloud" } }))
   initEndpoints(dataPath, () => {})
   applyAuthEnv()
   expect(process.env.CODEPUPPY_BASE_URL).toBe("http://127.0.0.1:1/second/v1")
   expect(process.env.CODEPUPPY_CLOUD_MCP_URL).toBe("http://127.0.0.1:1/second-cloud/mcp")
+})
+
+// Integration layer: the production PKCE/token exchange, using this file's existing token-service fixture.
+test("safeStorage unavailable keeps login tokens in memory only and restart requires login", async () => {
+  initAuthEnv(dataPath)
+  safeStorageAvailable = false
+  openedUrls.length = 0
+  globalThis.fetch = fetchStub(async () => jsonResponse({ platform_access_tokens: tokenBundle("memory-only"), mcp_access_token: "mcp-new", archive_access_token: "archive-new", refresh_token: "refresh-new", expires_in: 900, session_id: "session-new" }))
+  await startAuth()
+  const authorize = new URL(openedUrls.at(-1)!)
+  const callback = new URL(deepLinkFor.authCallback())
+  callback.searchParams.set("code", "code-memory-only")
+  callback.searchParams.set("state", authorize.searchParams.get("state")!)
+  expect(handleAuthDeepLink(callback.toString())).toBe(true)
+  for (let tick = 0; tick < 500 && getAuthState().status !== "logged-in"; tick++) await new Promise(resolve => setTimeout(resolve, 1))
+  expect(getAuthState().status).toBe("logged-in")
+  expect(existsSync(layoutPaths(dataPath).auth)).toBe(false)
+  for (const name of readdirSync(dataPath, { recursive: true })) {
+    const file = join(dataPath, String(name))
+    if (statSync(file).isFile()) expect(readFileSync(file, "utf8")).not.toContain("refresh-new")
+  }
+  initAuthEnv(dataPath)
+  expect(getAuthState().status).toBe("logged-out")
 })

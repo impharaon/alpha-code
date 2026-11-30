@@ -1,3 +1,4 @@
+import { configureUserDataPath } from "../src/main/user-data-path"
 import { mkdirSync } from "node:fs"
 import { configureEngineStoragePaths } from "../src/main/engine-paths"
 import type { NormalizeEngineConfigDocument, EngineDocumentCheck } from "@opencode/core/config/codepuppy-document-shape"
@@ -157,6 +158,7 @@ export function checkEngineConfigDocument(text: string): EngineDocumentCheck {
 
 /** Test main hosts publish the same storage owner before invoking config consumers. */
 export function configureMainEngineStorage(userData: string, config: string) {
+  configureUserDataPath(userData)
   mkdirSync(path.join(userData,"state"),{recursive:true,mode:0o700})
   const paths = { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: {}, home: userData, userDataPath: userData }), config }
   configureEngineStoragePaths(paths)

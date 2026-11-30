@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 // B1:登录 shell env 探测的缓存与异步刷新(electron-free,读写与形状校验单测覆盖)。
 //
 // 痛点:preferAppEnv 在启动关键路径上**同步** spawn 登录 shell(-il 5s 超时,失败再 -l 5s,最坏 ~10s)
@@ -11,9 +12,8 @@ import { spawn } from "node:child_process"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { isNushell, parseShellEnv, type ShellProbeFenceContext } from "./shell-env"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { layoutPaths } from "./user-data-layout"
 
-const FILE = USER_DATA_LAYOUT.shellEnv
 const PROBE_TIMEOUT = 5_000
 
 type ShellEnvCacheLog = (message: string, extra?: Record<string, unknown>) => void
@@ -51,7 +51,7 @@ export function sanitizeCachedShellEnv(env: Record<string, string>): {
 export type ShellEnvCache = { probedAt: string; shell: string; env: Record<string, string> }
 
 export function shellEnvCachePath(userDataPath: string): string {
-  return path.join(userDataPath, FILE)
+  return layoutPaths(userDataPath).shellEnv
 }
 
 /** 读缓存;缺失/坏 JSON/形状不对/shell 不匹配 → null(调用方回退同步探测)。 */
@@ -85,7 +85,7 @@ export function writeShellEnvCache(
   if (Object.keys(env).length === 0) return // 失败/空探测不缓存 —— 下次启动重试
   fs.mkdirSync(userDataPath, { recursive: true })
   const cache: ShellEnvCache = { probedAt: new Date().toISOString(), shell, env }
-  fs.writeFileSync(shellEnvCachePath(userDataPath), JSON.stringify(cache))
+  writeLayerFile(shellEnvCachePath(userDataPath), JSON.stringify(cache))
   log?.("req047: rebuilt shell env cache after successful probe")
 }
 

@@ -153,7 +153,7 @@ const { decodePackageEnvelopeHeaderV1 } = await import(
 )
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({
+initCodePuppyEnvironment({ userDataPath: tmp + "/userData",
   isPackaged: false,
   channel: "dev",
   appDataDir: tmp,

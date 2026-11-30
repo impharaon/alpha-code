@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 // `#1698`(DESIGN-upgrade-bootstrap-config §4.4,G1 / G2 / G3):main 的启动文档构建器 —— 字段来自给定的权威输入,逃生阀与 G2 各键按今天
 // 读方的判法,随包清单与 ext 目录同在同缺,形状不对在 main 这一侧就抛;对用户导出的地址从不抛,不合格就省略并记一行。
 import { describe, expect, test } from "bun:test"
@@ -258,8 +259,8 @@ test("relay bootstrap carries compiled direct addresses and the single authority
   try {
     delete process.env.CODEPUPPY_GLOBAL_DIR
     mkdirSync(join(root, "home"))
-    initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: join(root, "appData"), homeDir: join(root, "home") })
-    writeFileSync(join(root, "codepuppy-endpoints.json"), JSON.stringify({ platform: "https://relay-model.test", cloud: "https://relay-cloud.test" }))
+    initCodePuppyEnvironment({ userDataPath: join(root, "appData") + "/userData", isPackaged: true, channel: "prod", appDataDir: join(root, "appData"), homeDir: join(root, "home") })
+    writeFileSync(layoutPaths(root).settings, JSON.stringify({ v: 1, endpoints: { platform: "https://relay-model.test", cloud: "https://relay-cloud.test" } }))
     initEndpoints(root, () => {})
     const document = buildCodePuppyBootstrap(input({ env: { CODEPUPPY_BASE_URL: "https://relay-model.test/v1", CODEPUPPY_CLOUD_MCP_URL: "https://relay-cloud.test/mcp" } }))
     expect(document.platform.directModelProxyBaseURL).toBe(`${CODEPUPPY_ENDPOINTS.platform}${CODEPUPPY_PATHS.modelProxy}`)

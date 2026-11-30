@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
 import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 // REQ-157 `#1305` —— ui-mac 交给引擎的**整份** config 的一道咽喉(父票 `#1284` AC1 的收口)。
@@ -318,7 +319,7 @@ function run(extPluginPath?: string): Run {
     ...(layer.skills.length ? { skills: layer.skills } : {}),
     ...(Object.keys(layer.commands).length ? { commands: layer.commands } : {}),
   }
-  const importedDir = path.join(codepuppyRoot, "instructions")
+  const importedDir = layoutPaths(userData).instructions
   return {
     before,
     after,
@@ -504,7 +505,7 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
   // `#1667`:注入不再从继承的 OPENCODE_CONFIG_CONTENT 起步(每次 fork 从零起;引擎也不读那个变量),用户的字只剩 REQ-063 导入目录
   // 这一个来源;kill-switch 往每个 agent 与顶层钉的 deny 是生产新写的规则叶子,走动词那条路。
   test("用户的字不判:REQ-063 导入目录按来源放行;继承来的 OPENCODE_CONFIG_CONTENT 一个字都不进产物;kill-switch 钉的 deny 走动词;同一轮判官照样点名 rogue", () => {
-    const importedDir = path.join(codepuppyRoot, "instructions")
+    const importedDir = layoutPaths(userData).instructions
     fs.mkdirSync(importedDir, { recursive: true })
     const imported = path.join(importedDir, "CLAUDE.md")
     fs.writeFileSync(imported, "# user's imported global instructions\n")

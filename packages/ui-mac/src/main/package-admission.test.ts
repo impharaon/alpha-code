@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { pluginDataDirectory } from "../shared/installed-plugin-settings"
 import corpus from "../shared/host-extension-package-contract/testvectors/decoder-corpus.v1.json"
@@ -236,11 +237,11 @@ test("installed GitHub package saves and changes its token while off and on with
     expect(view).toMatchObject({ ok: true, items: [{ kind: "secret", saved: true }] })
     expect(JSON.stringify(view)).not.toContain(value)
     expect(await Bun.file(join(root, "codepuppy.jsonc")).text()).not.toContain(value)
-    const versions = join(userData, "codepuppy-mcp-secrets", "github")
+    const versions = join(layoutPaths(userData).mcpSecrets, "github")
     expect(readdirSync(versions).some((version) => readFileSync(join(versions, version, "GITHUB_PERSONAL_ACCESS_TOKEN"), "utf8") === value)).toBe(true)
   }
   const previous = await Bun.file(join(root, "codepuppy.jsonc")).text()
-  const collision = readdirSync(join(userData, "codepuppy-mcp-secrets", "github"))[0]!
+  const collision = readdirSync(join(layoutPaths(userData).mcpSecrets, "github"))[0]!
   expect((await savePackageSecretsV1({ packageId: "package:github", secrets: { [id]: "invalid-hub-token-failed-write" } }, { ...deps, secretVersionId: () => collision })).ok).toBe(false)
   expect(await Bun.file(join(root, "codepuppy.jsonc")).text()).toBe(previous)
 })
@@ -311,7 +312,9 @@ test("package activation and switch work when main-owned remote definitions requ
   const { setPackageStateV1 } = await import("./ext-install-planner")
   const deps = desktopDeps()
   delete process.env.CODEPUPPY_GLOBAL_DIR
-  initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: tmp, baseRoot: join(tmp, "codepuppy-state"), homeDir: join(tmp, "home") })
+  const environment = initCodePuppyEnvironment({ userDataPath: userData, isPackaged: false, channel: "dev", appDataDir: tmp, homeDir: join(tmp, "home") })
+  root = environment.mutableRoot
+  mkdirSync(root, { recursive: true })
   try {
     expect((await installDesktopPackageV1("package:supabase", deps)).ok).toBe(true)
     expect(readMcpServerRecords(() => {}).map((record) => record.name)).toContain("supabase")
@@ -569,7 +572,7 @@ describe("package admission", () => {
         fetchPayload: async () => {
           payloadFetches++
           order.push(payloadFetches === 1 ? "preview" : "revalidate")
-          expect(existsSync(join(userData, "codepuppy-mcp-secrets"))).toBe(false)
+          expect(existsSync(layoutPaths(userData).mcpSecrets)).toBe(false)
           return bytes
         },
       },
@@ -614,13 +617,13 @@ describe("package admission", () => {
       reason: expect.stringContaining("only after the authorization preview"),
     })
     expect(transactionCalls).toBe(0)
-    expect(existsSync(join(userData, "codepuppy-mcp-secrets"))).toBe(false)
+    expect(existsSync(layoutPaths(userData).mcpSecrets)).toBe(false)
 
     const first = await admit(intent)
     expect(first).toMatchObject({ ok: false, stage: "authorize" })
     if (first.ok || first.stage !== "authorize") throw new Error("expected package authorization preview")
     expect(transactionCalls).toBe(0)
-    expect(existsSync(join(userData, "codepuppy-mcp-secrets"))).toBe(false)
+    expect(existsSync(layoutPaths(userData).mcpSecrets)).toBe(false)
 
     const second = await admit({
       ...intent,
@@ -636,7 +639,7 @@ describe("package admission", () => {
     expect(transactionCalls).toBe(1)
     // 语料声明了几个密钥就要落几个。只钉第一个名字的话,宿主静默丢掉第二个密钥仍然全绿 ——
     // 而用户拿到的是一个连不上的 MCP。名字来自**产物自己**,不是这里手打的常量。
-    const versionDir = join(userData, "codepuppy-mcp-secrets", "generic-remote", "v-12345678")
+    const versionDir = join(layoutPaths(userData).mcpSecrets, "generic-remote", "v-12345678")
     const declaredSecrets = (payload.behavior as { requiredSecrets: string[] }).requiredSecrets
     expect(declaredSecrets.length).toBeGreaterThan(1)
     expect(readdirSync(versionDir).sort()).toEqual([...declaredSecrets].sort())
@@ -814,7 +817,7 @@ describe("package admission", () => {
     ).toMatchObject({ ok: false, reason: expect.stringContaining("replayed") })
     expect(transactionCalls).toBe(1)
     expect(
-      readdirSync(join(userData, "codepuppy-mcp-secrets", "generic-remote")).filter((name) => name.startsWith("v-")),
+      readdirSync(join(layoutPaths(userData).mcpSecrets, "generic-remote")).filter((name) => name.startsWith("v-")),
     ).toHaveLength(1)
   })
 
@@ -877,9 +880,9 @@ describe("package admission", () => {
       failCanary,
     )
     expect(failOutcome).toMatchObject({ ok: false })
-    expect(existsSync(join(userData, "codepuppy-mcp-secrets", "generic-remote", "v-2222bbbb"))).toBe(false)
+    expect(existsSync(join(layoutPaths(userData).mcpSecrets, "generic-remote", "v-2222bbbb"))).toBe(false)
 
-    const secretStore = join(userData, "codepuppy-mcp-secrets")
+    const secretStore = layoutPaths(userData).mcpSecrets
     const liveConfig = join(root, "codepuppy.jsonc")
     const files: string[] = []
     const walk = (dir: string) => {
@@ -923,7 +926,7 @@ describe("package admission", () => {
 
   test("prepared secret failures abort and remove every unreferenced version", async () => {
     const { envelope, bytes } = await fixture()
-    const secretRoot = join(userData, "codepuppy-mcp-secrets", "generic-remote")
+    const secretRoot = join(layoutPaths(userData).mcpSecrets, "generic-remote")
     const dependencies = {
       loadVerifiedCatalog: async () => ({
         source: "remote" as const,

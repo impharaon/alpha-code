@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 // catalog-channels — signed channel metadata 消费端验证机器(REQ-101 A 侧,issue #193;#314 snapshot)。
 //
 // 合同:alpha-web `contracts/catalog-channels/CONTRACT.md` @ 6a11567(§4 拒绝矩阵 R1–R13,§5 校验顺序)。
@@ -554,7 +556,7 @@ type StateFile = {
   channels?: Partial<Record<ChannelName, ChannelStateEntry>>
 }
 
-export const channelStatePath = (userDataPath: string): string => path.join(userDataPath, "catalog-channel-state.json")
+export const channelStatePath = (userDataPath: string): string => layoutPaths(userDataPath).catalogChannels
 
 function readStateFile(userDataPath: string): StateFile {
   try {
@@ -734,9 +736,7 @@ function writeState(userDataPath: string, mutate: (st: StateFile) => void): bool
     mutate(st)
     fs.mkdirSync(userDataPath, { recursive: true })
     const target = channelStatePath(userDataPath)
-    const tmp = `${target}.tmp-${process.pid}`
-    fs.writeFileSync(tmp, JSON.stringify(st))
-    fs.renameSync(tmp, target) // 原子替换:中断不留截断 state(coherent set 可用性)
+    writeLayerFile(target, JSON.stringify(st))
     return true
   } catch {
     /* 一般缓存写失败不阻断本次使用(同 remote-catalog);advisories 持久化是例外,调用方检查 */

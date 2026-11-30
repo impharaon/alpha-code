@@ -1,3 +1,6 @@
+import { layoutPaths } from "./user-data-layout"
+import { configFenceLocations } from "./process-fence-profile"
+import { writeLayerFile } from "./layer-file"
 // `#1391` —— I2 的真裁判:生产渲染器渲染的 profile(受保护集 CF 按空渲染:本文件只判别的行)交给真 /usr/bin/sandbox-exec(与 sidecar 里 sandbox_init 同一个 libsandbox,
 // process-fence-compile.ts 文件头),围栏内往真源写 / 在真源目录建文件 / 在状态根建目录 / 从 W3 mv 进来 ⇒ Operation not permitted、
 // 盘上零落盘;控制臂:同一 profile 下往 W3(userData)写 ⇒ 落盘(围栏是活的,不是「什么都写不进」),env/<env> 不再可写(W2 已删);
@@ -32,13 +35,13 @@ describeSandbox("I2 真围栏:custom-providers/<env>.json 在生产 profile 下�
     stateRoot = join(scratch, "codepuppy-state")
     envRoot = environmentMutableRoot("prod", stateRoot)
     userData = join(scratch, "userData")
-    truthDir = join(stateRoot, "custom-providers")
+    truthDir = layoutPaths(userData).state
     for (const d of [envRoot, join(stateRoot, "cas"), truthDir, userData, join(scratch, "ws")]) mkdirSync(d, { recursive: true })
     profileFile = join(scratch, "fence.sb")
     writeFileSync(
       profileFile,
       // `#1337`:生产 profile 含网络行;这里不出网,给一个没人听的端口即可。
-      renderProcessFenceProfile({ workspaces: [join(scratch, "ws")], codepuppyGlobalRoot: envRoot, userDataPath: userData, stateHome: userData, roots: resolveEngineRoots({}, homedir()), egressProxyPort: 4443 , configFence: [], homebrewFence: [], credentialStores: [] }),
+      renderProcessFenceProfile({ workspaces: [join(scratch, "ws")], codepuppyGlobalRoot: envRoot, userDataPath: userData, stateHome: userData, roots: resolveEngineRoots({}, homedir()), egressProxyPort: 4443 , configFence: configFenceLocations({ userDataPath: userData, appStateRoot: stateRoot, codepuppyGlobalRoot: envRoot, engineConfigDirectory: join(userData, "state/engine/engine-global"), standaloneConfigDirectory: join(scratch, "cfg"), configHome: join(scratch, "cfg"), dataHome: join(scratch, "data"), home: homedir() }), homebrewFence: [], credentialStores: [] }),
     )
   })
 
@@ -54,11 +57,11 @@ describeSandbox("I2 真围栏:custom-providers/<env>.json 在生产 profile 下�
   }
 
   test("围栏内:写真源文件 / 在真源目录建文件 / 在状态根建目录 / 从 W3 mv 进真源 ⇒ 全部 Operation not permitted,盘上零落盘", () => {
-    const truth = customProviderTruthPath(stateRoot, "prod")
+    const truth = customProviderTruthPath(userData)
     const denied = [
       [`printf '{"v":1,"providers":[]}' > "${truth}"`, truth],
       [`printf x > "${truthDir}/forged.json"`, join(truthDir, "forged.json")],
-      [`mkdir "${stateRoot}/custom-providers-forged"`, join(stateRoot, "custom-providers-forged")],
+      [`mkdir "${truthDir}/forged"`, join(truthDir, "forged")],
       // 先在可写处(W3;W2 已删,SPEC-engine-config-fence D2)造好,再 rename 进来 —— 目录项的写在目标目录上,同样拦住
       [`printf x > "${userData}/staged.json" && mv "${userData}/staged.json" "${truth}"`, truth],
     ] as const
@@ -80,12 +83,12 @@ describeSandbox("I2 真围栏:custom-providers/<env>.json 在生产 profile 下�
     const envProbe = attempt(true, `printf x > "${join(envRoot, "probe")}"`)
     expect(envProbe.stderr).toContain("Operation not permitted")
     expect(existsSync(join(envRoot, "probe"))).toBe(false)
-    const truth = customProviderTruthPath(stateRoot, "prod")
+    const truth = customProviderTruthPath(userData)
     const bare = attempt(false, `printf x > "${truthDir}/bare-probe.json"`)
     expect(bare.status).toBe(0)
     expect(readFileSync(join(truthDir, "bare-probe.json"), "utf8")).toBe("x")
     rmSync(join(truthDir, "bare-probe.json"))
-    writeCustomProviderTruth(truth, [{ id: "my-openai", name: "My OpenAI", compat: "openai", baseURL: "https://api.openai.com/v1", models: ["gpt-5.4"] }], fs)
+    writeCustomProviderTruth(truth, [{ id: "my-openai", name: "My OpenAI", compat: "openai", baseURL: "https://api.openai.com/v1", models: ["gpt-5.4"] }], writeLayerFile)
     expect(readCustomProviderTruth(truth, { ...fs, log: () => {} })).toEqual({
       ok: true,
       absent: false,

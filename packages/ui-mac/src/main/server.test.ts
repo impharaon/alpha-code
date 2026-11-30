@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { writeMigrationRecord } from "./sovereignty-migration"
 import { engineGlobalConfigDirectory } from "./engine-paths"
@@ -781,9 +783,9 @@ describe("spawnLocalServer", () => {
     // provider 块从此**既不注入也不物化**。本用例因此播在真源上 —— 播错地方时这条用例就不再驱动 fork 前物化那一步
     // (2026-09-22 `#1392` 合入后实测转红,`#1416`)。用生产写端落盘,不在这里手抄它的字节。
     writeCustomProviderTruth(
-      join(base, "custom-providers", "dev.json"),
+      layoutPaths(userDataPath).customProviders,
       [{ id: "my-endpoint", name: "Mine", compat: "openai", baseURL: "https://x.invalid/v1", models: ["m"] }],
-      { mkdirSync, writeFileSync, renameSync, rmSync },
+      writeLayerFile,
     )
     process.env.CODEPUPPY_GLOBAL_DIR = root
     const value = "test-value-not-a-real-key-Zq81"
@@ -946,7 +948,7 @@ describe("spawnLocalServer", () => {
   // 实现期修订 1(编排器裁决 2026-11-20,② 审查区外观察):存放点里单项读不出或目录列不出 ⇒ 按该项不在表里处理并记名字,不拒 fork、不回错误
   test("I-20 修订 1:存放点里一项读不出(mode 000)、一个目录列不出(mode 000)⇒ start 照常带其余整表;拉取照常回复(不回 error、不请求重启);日志点名路径与 errno、不含值", async () => {
     process.env.CODEPUPPY_API_KEY = "FAKE-platform-readable"
-    const store = join(userDataPath, "codepuppy-mcp-secrets")
+    const store = join(layoutPaths(userDataPath).mcpSecrets)
     const readable = join(store, "alpha", "v-0000aaaa", "OK")
     const locked = join(store, "alpha", "v-0000aaaa", "TOKEN")
     const unlistable = join(store, "bravo")
@@ -1352,12 +1354,12 @@ describe("审查 B 第 2 条:计划之前的受保护配置目录 = 计划器的
         const home = join(userDataPath, "home")
         const truthPath = join(userDataPath, "fence-workspaces", "dev.json")
         const fs = { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }
-        writeWorkspaceTruth(truthPath, [project, other], fs)
+        writeWorkspaceTruth(truthPath, [project, other], { ...fs, writeLayerFile })
         const draft = (id: string, directory: string) => ({ type: "draft", draftID: id, server: "sidecar", directory })
         const tracker = bootFenceWorkspaceTruth({
           truthPath,
           store: { tabs: JSON.stringify([draft("p", project), draft("o", other)]), recent: undefined, info: undefined },
-          fs,
+          fs: { ...fs, writeLayerFile },
           log: () => {},
           eligibility: {
             homeDir: home,

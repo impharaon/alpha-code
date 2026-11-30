@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 // REQ-101 A 侧接线测试 —— refreshRemoteCatalog 的 channel-first + #314 fail-closed 语义。
 //
 // 断言面:① channel(stable)全链路过 → 走 channel;② **security 失败绝不碰 v1**(零 V1 请求),
@@ -365,8 +367,8 @@ describe("refreshRemoteCatalog 接线(channel-first + #314 fail-closed before v1
     const k = genKey()
     const v1 = payloadOf("2026-07-13.1", "legacy")
     fs.mkdirSync(dir, { recursive: true })
-    fs.writeFileSync(
-      path.join(dir, "remote-catalog.json"),
+    writeLayerFile(
+      layoutPaths(dir).remoteCatalog,
       JSON.stringify({ version: "2026-07-13.1", fetchedAt: "2026-07-13T00:00:00.000Z", body: v1, sig: signB64(v1, k) }),
     )
     const opts = { pubKeyB64: k.publicKeyB64 }

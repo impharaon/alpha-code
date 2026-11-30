@@ -124,7 +124,7 @@ const { LOCAL_PACKAGE_ID_PREFIX } = await import("../src/shared/local-package-na
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({
+initCodePuppyEnvironment({ userDataPath: tmp + "/userData",
   isPackaged: false,
   channel: "dev",
   appDataDir: tmp,

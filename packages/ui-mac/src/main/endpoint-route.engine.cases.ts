@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { testEgressDial } from "../../test-component/egress-upstream-fixture"
 import { expect, mock, test } from "bun:test"
@@ -81,7 +82,7 @@ type Wire = { at: number; target: string; host: string; path: string; method: st
 async function startFixture(label: string, options: { directOnly?: boolean; lookalikes?: boolean } = {}) {
   await assertEngineSandboxed(sandbox)
   for (const key of ["BASE_URL", "CLOUD_MCP_URL", "GLOBAL_DIR", "API_KEY", "MCP_TOKEN", "WEB_URL", "PLATFORM_URL", "ACCOUNT_URL", "CLOUD_URL", "MCP_URL"]) delete process.env[`CODEPUPPY_${key}`]
-  const environment = initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: path.join(sandbox.root, `${name}-state`), homeDir: sandbox.home })
+  const environment = initCodePuppyEnvironment({ userDataPath: path.join(sandbox.root, `${name}-userdata`), isPackaged: false, channel: "dev", appDataDir: path.join(sandbox.root, `${name}-state`), homeDir: sandbox.home })
   const defaults = Provider.timeouts({})
   console.log(`RELAY_EVIDENCE ${label} defaults_header_ms=${defaults.headerTimeout} defaults_chunk_ms=${defaults.chunkTimeout} fixture_provider_budget_ms=${requestBudget} retry_policy=unchanged`)
   const timeline: Array<{ at: number; event: string; [key: string]: unknown }> = []
@@ -179,7 +180,7 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
     return originalFetch(input, { ...init, proxy: `http://127.0.0.1:${proxy!.port}`, tls: { rejectUnauthorized: false } })
   }) as typeof fetch
   fs.mkdirSync(userData)
-  fs.writeFileSync(path.join(userData, "codepuppy-endpoints.json"), JSON.stringify(options.directOnly ? {} : preferred))
+  fs.writeFileSync(path.join(userData, "settings.json"), JSON.stringify({ v: 1, endpoints: options.directOnly ? {} : preferred }))
   // No network is started before the proxy: initialize with an explicit default override, capture
   // inherited engine exports, then activate the pinned route after production proxy assembly.
   process.env.CODEPUPPY_PLATFORM_URL = CODEPUPPY_ENDPOINTS.platform
@@ -191,7 +192,7 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
   process.env.CODEPUPPY_MCP_TOKEN = cloudKey
   const lookalikes = options.lookalikes ? { "look-suffix": "https://model-relay.test.evil/v1", "look-path": "https://model-relay.test/v1x", "look-byok": "https://byok.test/v1" } : {}
   initByokKeys(userData)
-  writeCustomProviderTruth(path.join(environment.casBaseRoot, "custom-providers", "dev.json"), Object.entries(lookalikes).map(([id, baseURL]) => ({ id, name: id, compat: "openai", baseURL, models: ["m"] })), { mkdirSync: fs.mkdirSync, writeFileSync: fs.writeFileSync, renameSync: fs.renameSync, rmSync: fs.rmSync })
+  writeCustomProviderTruth(path.join(environment.casBaseRoot, "custom-providers", "dev.json"), Object.entries(lookalikes).map(([id, baseURL]) => ({ id, name: id, compat: "openai", baseURL, models: ["m"] })), writeLayerFile)
   for (const [id, base] of Object.entries(lookalikes)) {
     expect(storeByokKey(id, `byok-${id}`).ok).toBe(true)
     dialPorts.set(new URL(base).hostname, targets.get("model-relay")!.port)

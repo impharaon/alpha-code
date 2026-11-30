@@ -61,7 +61,7 @@ const { creditDanglingSweepForSpawn } = await import("./dangling-sweep-latch")
 const { getConfiguredEgressDestinations, isEgressAuthorizedForSidecar } = await import("./network-egress-derived")
 const flush = async () => { for (let i = 0; i < 40; i++) await Promise.resolve() }
 const configure = (generation: string) => {
-  fs.writeFileSync(join(userDataPath, "codepuppy-endpoints.json"), JSON.stringify({ platform: `https://gateway-${generation}.test`, cloud: `https://cloud-${generation}.test` }))
+  fs.writeFileSync(join(userDataPath, "settings.json"), JSON.stringify({ v: 1, endpoints: { platform: `https://gateway-${generation}.test`, cloud: `https://cloud-${generation}.test` } }))
   initEndpoints(userDataPath, () => {})
 }
 const spawn = async () => {

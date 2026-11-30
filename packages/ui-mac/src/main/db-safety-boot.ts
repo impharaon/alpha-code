@@ -3,7 +3,7 @@
 // 子菜单调用，不属于启动恢复面。
 
 import { spawn } from "node:child_process"
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs"
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { app, dialog, Notification, shell, type BrowserWindow } from "electron"
@@ -12,7 +12,7 @@ import { RECOVERY_ACTIONS, type RecoveryAction, type RecoveryIncidentWire } from
 import { getLogger } from "./logging"
 import * as DbSafety from "./db-safety"
 import type { RecoveryService } from "./recovery-service"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { layoutPaths } from "./user-data-layout"
 
 // spawn + 固定绝对路径 + 参数数组(无 shell)—— 无注入面;SQL 内路径由 db-safety.sqlQuote 转义
 const exec: DbSafety.Exec = (args) =>
@@ -33,16 +33,16 @@ const exec: DbSafety.Exec = (args) =>
 
 const fsDeps: DbSafety.FsDeps = {
   exists: existsSync,
-  mkdir: (p) => mkdirSync(p, { recursive: true }),
+  mkdir: (p) => { mkdirSync(p, { recursive: true, mode: 0o700 }); chmodSync(p, 0o700) },
   readdir: (p) => readdirSync(p),
-  rename: renameSync,
-  copy: copyFileSync,
+  rename: (from, to) => { chmodSync(from, 0o600); renameSync(from, to) },
+  copy: (from, to) => { copyFileSync(from, to); chmodSync(to, 0o600) },
   remove: (p) => rmSync(p, { force: true }),
   readText: (p) => readFileSync(p, "utf8"),
 }
 
 function backupDirOf(userDataPath: string) {
-  return join(userDataPath, USER_DATA_LAYOUT.dbBackups)
+  return layoutPaths(userDataPath).backups
 }
 
 // ── 启动预检(index.ts 初次 spawn sidecar 前调用;respawn 不重跑)────────────

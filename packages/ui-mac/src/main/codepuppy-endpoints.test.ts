@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 // Unit tests for the endpoint resolver's strip() guard (C26): a pinned/discovered/env endpoint
 // resolves into CODEPUPPY_BASE_URL — the bearer-carrying proxy target — so a tampered plain-http or
 // attacker host must be REJECTED (fall through to the hardcoded default), never exfil the JWT.
@@ -76,13 +77,13 @@ describe("env override precedence + guards", () => {
 
 describe("userData pin file", () => {
   test("honors an https pin", () => {
-    fs.writeFileSync(path.join(tmp, "codepuppy-endpoints.json"), JSON.stringify({ platform: "https://pinned.example" }))
+    fs.writeFileSync(layoutPaths(tmp).settings, JSON.stringify({ v: 1, endpoints: { platform: "https://pinned.example" } }))
     initEndpoints(tmp, reportContractFailure)
     expect(resolveEndpoints().platform).toBe("https://pinned.example")
   })
 
   test("rejects a plain-http pin → default", () => {
-    fs.writeFileSync(path.join(tmp, "codepuppy-endpoints.json"), JSON.stringify({ platform: "http://evil.example" }))
+    fs.writeFileSync(layoutPaths(tmp).settings, JSON.stringify({ v: 1, endpoints: { platform: "http://evil.example" } }))
     initEndpoints(tmp, reportContractFailure)
     expect(resolveEndpoints().platform).toBe(CODEPUPPY_ENDPOINTS.platform)
   })
@@ -104,7 +105,7 @@ describe("login discovery persistence", () => {
   })
 
   test("app start with an unversioned or corrupt persisted discovery file resolves default endpoints and surfaces a contract failure instead of crashing", () => {
-    const file = path.join(tmp, "codepuppy-discovered-endpoints.json")
+    const file = layoutPaths(tmp).discoveredEndpoints
     const persisted = [
       JSON.stringify({
         web: "https://web.example",
@@ -116,6 +117,7 @@ describe("login discovery persistence", () => {
     ]
 
     persisted.forEach((contents) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
       fs.writeFileSync(file, contents)
       expect(() => initEndpoints(tmp, reportContractFailure)).not.toThrow()
       expect(resolveEndpoints()).toEqual(CODEPUPPY_ENDPOINTS)

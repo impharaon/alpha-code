@@ -1,3 +1,6 @@
+import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "./user-data-layout"
+import { desktopUserDataPath } from "./user-data-path"
 import { applyEdits, modify } from "jsonc-parser"
 import {
   collectMergedMcpRefPathsStrict,
@@ -28,7 +31,6 @@ import {
   realpathSync,
   rmSync,
   rmdirSync,
-  writeFileSync,
 } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 
@@ -78,7 +80,7 @@ function readProtected(file: string) {
 function writeProtected(file: string, bytes: string | Buffer, mode = 0o600) {
   const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode)
   try {
-    writeFileSync(fd, bytes)
+    writeLayerFile(file, bytes)
   } finally {
     closeSync(fd)
   }
@@ -89,9 +91,9 @@ export function officialConnectorPaths(root: string, name: string, version: stri
   if (!base || !isOfficialConnector(name) || !/^[a-zA-Z0-9][a-zA-Z0-9-]{0,95}$/.test(version))
     throw officialConnectorFailure()
   return {
-    base: base.casBaseRoot,
-    secret: join(base.casBaseRoot, "connector-secrets", base.environment, name, version),
-    config: join(base.casBaseRoot, "connector-config", base.environment, name, version),
+    base: desktopUserDataPath(),
+    secret: join(layoutPaths(desktopUserDataPath()).connectorSecrets, name, version),
+    config: join(layoutPaths(desktopUserDataPath()).connectors, name, version),
   }
 }
 

@@ -31,6 +31,7 @@ describe("shell env cache", () => {
   })
 
   test("坏 JSON / 坏形状 → null", () => {
+    fs.mkdirSync(`${tmp}/cache`, { recursive: true })
     fs.writeFileSync(shellEnvCachePath(tmp), "{nope")
     expect(readShellEnvCache(tmp, "/bin/zsh")).toBeNull()
     fs.writeFileSync(shellEnvCachePath(tmp), JSON.stringify({ shell: "/bin/zsh", env: [1, 2] }))

@@ -1,6 +1,6 @@
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { layoutPaths } from "./user-data-layout"
 import { isRuntimeInjectionKey } from "./env-injection-guard"
 
 // alpha-code secrets loader. Reads a plain KEY=VALUE file (".env" style) at main-process startup
@@ -44,7 +44,7 @@ export function loadCodePuppySecrets(userDataPath: string, logger?: SecretsLogge
 
   const candidates = [
     userEnvFile(process.env),
-    path.join(userDataPath, USER_DATA_LAYOUT.envFile),
+    layoutPaths(userDataPath).envFile,
   ].filter((value): value is string => Boolean(value))
 
   for (const file of candidates) {

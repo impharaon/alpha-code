@@ -1,3 +1,5 @@
+import { writeLayerFile } from "./layer-file"
+import { readUserSettingsFile } from "./layer-state"
 import { createHash } from "node:crypto"
 import {
   closeSync,
@@ -48,8 +50,14 @@ export function createSettingsAdapter(file: string, options?: SettingsAdapterOpt
   // Resolve once to the same fixed syscall shape used by tests; the private default identity cannot cross this boundary.
   const durableAtomicOptions: DurableAtomicWriteOptions = {
     fileSystem: options?.fileSystem ?? {
-      mkdirSync: (dir, mkdirOptions) => mkdirSync(dir, mkdirOptions),
-      writeFileSync: (writtenFile, data, writeOptions) => writeFileSync(writtenFile, data, writeOptions),
+      mkdirSync: (dir, mkdirOptions) => mkdirSync(dir, { ...mkdirOptions, mode: 0o700 }),
+      writeFileSync: (writtenFile, data) => {
+        // Keep the existing exclusive temporary-file boundary and crash probes. All content writes
+        // use the layer writer; the outer writer still requires the final directory fsync.
+        const fd = openSync(writtenFile, "wx", 0o600)
+        closeSync(fd)
+        writeLayerFile(writtenFile, data)
+      },
       openSync: (openedFile, flags) => openSync(openedFile, flags),
       fsyncSync: (fd) => fsyncSync(fd),
       closeSync: (fd) => closeSync(fd),
@@ -106,7 +114,7 @@ export function createSettingsAdapter(file: string, options?: SettingsAdapterOpt
       }
       try {
         const document = readSettingsDocument(file)
-        document[RENDERER_SETTINGS_KEY] = json
+        document.ui = value
         writeFileDurableAtomicSync(file, JSON.stringify(document, null, "\t"), durableAtomicOptions)
       } catch {
         return writeFailure(readCurrent(file))
@@ -163,8 +171,8 @@ type CurrentSettings =
 
 function readCurrent(file: string): CurrentSettings {
   try {
-    const raw = readSettingsDocument(file)[RENDERER_SETTINGS_KEY]
-    const parsed = parseStored(raw)
+    const raw = readSettingsDocument(file).ui
+    const parsed = raw ?? {}
     if (parsed === INVALID) return { kind: "invalid", revision: revision(raw) }
     const value = decodeSettings(parsed, true)
     if (!value) return { kind: "invalid", revision: revision(raw) }
@@ -175,21 +183,7 @@ function readCurrent(file: string): CurrentSettings {
 }
 
 function readSettingsDocument(file: string) {
-  if (!existsSync(file)) return {} as Record<string, unknown>
-  const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown
-  const document = object(parsed)
-  if (!document) throw new Error("invalid settings document")
-  return document
-}
-
-function parseStored(raw: unknown): unknown | typeof INVALID {
-  if (raw === undefined || raw === null) return {}
-  if (typeof raw !== "string") return raw
-  try {
-    return JSON.parse(raw) as unknown
-  } catch {
-    return INVALID
-  }
+  return readUserSettingsFile(file) as unknown as Record<string, unknown>
 }
 
 function revision(value: unknown) {

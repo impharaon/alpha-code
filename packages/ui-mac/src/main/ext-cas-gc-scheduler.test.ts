@@ -440,14 +440,12 @@ describe("worker 构建入口 wiring(#367)", () => {
 describe("productionCasGcConfig(#318 composition root 权威取值点)", () => {
   test("未初始化环境即抛(fail-fast);初始化后 = 冻结共享根 + 三环境根固定顺序 + 无条件 seed lock + 显式非零 grace", () => {
     expect(() => productionCasGcConfig()).toThrow()
-    initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: base, homeDir: path.join(base, "home") })
+    initCodePuppyEnvironment({ userDataPath: base + "/userData", isPackaged: true, channel: "prod", appDataDir: base, homeDir: path.join(base, "home") })
     const cfg = productionCasGcConfig()
-    const expectedBase = fs.realpathSync(path.join(base, "codepuppy-state"))
+    const expectedBase = path.join(fs.realpathSync(base), "userData", "state")
     expect(cfg.casBaseRoot).toBe(expectedBase) // 冻结共享 CAS 基根(≠ prod mutable root)
     expect(cfg.envRoots).toEqual([
-      environmentMutableRoot("dev", expectedBase),
-      environmentMutableRoot("prod", expectedBase),
-      environmentMutableRoot("beta", expectedBase),
+      path.join(expectedBase, "engine"),
     ])
     // 无条件传入(不做存在性检查 —— 缺包 = collector 整轮 fail-closed,不静默退化)。
     expect(cfg.seedLockPaths).toEqual([path.join(resourcesRoot(), "extension-seed", "seed.lock.json")])

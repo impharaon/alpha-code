@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto"
 import { createReadStream, readFileSync, realpathSync } from "node:fs"
-import { lstat, mkdir, realpath, rename } from "node:fs/promises"
+import { chmod, lstat, mkdir, realpath, rename } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, sep } from "node:path"
 import type { EnsurePinnedFileResult, PinnedFileId, PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
 import type { DownloadFailureEvidence, PinnedFileDelivery } from "../../../util/src/codepuppy-connector-launch"
 import { CODEPUPPY_GITHUB_RELAY_HOST } from "../shared/codepuppy-config"
 import { sanitizeTransportError, writeChunksChecked } from "./codepuppy-artifact-download"
 import { resourcesRoot } from "./ext-fs-installer"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { layoutPaths } from "./user-data-layout"
 
 /** Same acceptance rules as domestic-cloud-connectivity §4.11.1's relay parser. */
 export function parsePinnedFiles(value: unknown): PinnedFiles {
@@ -68,9 +68,10 @@ export async function ensurePinnedDirectory(root: string, directory: string) {
   let current = root
   for (const segment of relative(root, directory).split(sep).filter(Boolean)) {
     current = join(current, segment)
-    await mkdir(current).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error })
+    await mkdir(current, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error })
     const info = await lstat(current)
     if (info.isSymbolicLink() || !info.isDirectory() || !inside(root, await realpath(current))) throw new Error("pinned file directory is a symlink or not a directory")
+    await chmod(current, info.mode & 0o700)
   }
 }
 
@@ -81,7 +82,8 @@ export function createPinnedFileAuthority(input: {
   fetchImpl?: (url: string, init: RequestInit) => Promise<Response>
 }) {
   const manifest = parsePinnedFiles(input.manifest)
-  const root = join(realpathSync(input.userData), USER_DATA_LAYOUT.pinnedFiles)
+  const userData = realpathSync(input.userData)
+  const root = layoutPaths(userData).pinnedFiles
   const files = new Map(manifest.files.map((file) => [file.id, file]))
   const fetchImpl = input.fetchImpl ?? fetch
   const inflight = new Map<PinnedFileId, {
@@ -144,13 +146,14 @@ export function createPinnedFileAuthority(input: {
   async function acquire(file: PinnedFiles["files"][number], path: string, signal: AbortSignal, progress: NonNullable<Request["onProgress"]>): Promise<PinnedFileDelivery> {
     try {
       // Walk before mkdir: a cache ancestor must never redirect the main downloader outside userData.
-      await ensurePinnedDirectory(dirname(root), dirname(path))
+      await ensurePinnedDirectory(userData, dirname(path))
       const cached = await lstat(path).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return undefined })
       if (cached?.isSymbolicLink() || (cached && !cached.isFile())) throw new Error("pinned cache is not a regular file")
       if (cached?.size === file.bytes) {
         const hash = createHash("sha256")
         for await (const chunk of createReadStream(path, { signal })) hash.update(chunk)
         if (hash.digest("hex") === file.sha256) {
+          await chmod(path, 0o600)
           progress(file.bytes, file.bytes)
           return { result: { ok: true, path, via: "cache" } }
         }
@@ -178,6 +181,7 @@ export function createPinnedFileAuthority(input: {
                 if (signal.aborted) return { ok: false, error: "disk", detail: "pinned download cancelled before publication" }
                 // Recheck the parent after streaming as well as before opening the part.
                 if (await realpath(dirname(path)) !== dirname(path)) throw new Error("pinned directory changed during download")
+                await chmod(partPath, 0o600)
                 await rename(partPath, targetPath)
                 return { ok: true }
               },

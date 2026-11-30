@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { resolveEngineStoragePaths } from "./engine-paths"
 // SPEC child-process-write-fence v7 AC-13 (design v6 §6 evidence 1–4, 7) on the real chain: a scripted model sends a real
@@ -149,8 +150,8 @@ beforeAll(async () => {
   // engine's project root is P and the test HOME is outside it: the write tool asks before writing there (BR-08).
   execFileSync("git", ["init", "-q"], { cwd: P })
   process.env.CODEPUPPY_GLOBAL_DIR = join(stateRoot, "env/dev")
-  writeWorkspaceTruth(truthPath, [P], { mkdirSync, writeFileSync, renameSync, rmSync })
-  tracker = bootFenceWorkspaceTruth({ truthPath, store: { tabs: [{ type: "draft", draftID: "p", server: "sidecar", directory: P }], recent: undefined, info: undefined }, fs: { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }, log: (line) => { log.push(line) }, eligibility, onWritableChanged: () => {} })
+  writeWorkspaceTruth(truthPath, [P], { ...{ mkdirSync, writeFileSync, renameSync, rmSync }, writeLayerFile })
+  tracker = bootFenceWorkspaceTruth({ truthPath, store: { tabs: [{ type: "draft", draftID: "p", server: "sidecar", directory: P }], recent: undefined, info: undefined }, fs: { ...{ readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }, writeLayerFile }, log: (line) => { log.push(line) }, eligibility, onWritableChanged: () => {} })
   directoryWrites = createDirectoryWriteApproval({
     eligibility, tracker, sidecar: () => sidecarOverride ?? listener,
     // The renderer's request read, against the engine this scenario started (main's own reader targets its fixed port).

@@ -1,3 +1,5 @@
+import { configureUserDataPath } from "./user-data-path"
+import { layoutPaths } from "./user-data-layout"
 // REQ-153 #1266 / #1267 —— 「推理」徽标 ⇔ 引擎实际带推理参数,**双向**、走桌面可达路径、用真引擎判。
 //
 // 上一道闸(codepuppy-models.test.ts,#1236)判的是「徽标集合 == 注入 `reasoning:true` 的集合」——
@@ -66,6 +68,7 @@ beforeAll(() => {
   }
   root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-reasoning-parity-")))
   userData = path.join(root, "userdata")
+  configureUserDataPath(userData)
   // `#1556` AC1:平台段只来自已应用快照 —— 上游 V3 producer fixture 的 12 行写成 LKG 并钉住(一次 fork)。
   fs.mkdirSync(userData, { recursive: true })
   writeCatalogSnapshot(userData, v3Snapshot())

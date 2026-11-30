@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument, configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import sample from "../engine-adapter/fixtures/permission-asked.json"
 import { toV1PermissionRequest } from "../engine-adapter/opencode2/v1-shapes"
@@ -104,7 +105,7 @@ beforeEach(async () => {
   mkdirSync(process.env.CODEPUPPY_GLOBAL_DIR, { recursive: true })
   tracker = bootFenceWorkspaceTruth({
     truthPath: join(run, "truth.json"), store: { tabs: undefined, recent: undefined, info: undefined },
-    fs: { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }, log: (line) => { logs.push(line) },
+    fs: { ...{ readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }, writeLayerFile }, log: (line) => { logs.push(line) },
     eligibility: { homeDir: join(run, "home"), appStateRoot: join(run, "state"), configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: () => true },
     onWritableChanged: (change) => { changed.push(change) },
   })

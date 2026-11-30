@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import { createHash, randomUUID } from "node:crypto"
 import {
   copyFileSync,
@@ -34,9 +35,7 @@ export function createDocumentPythonProjections(input: {
   const entries = new Map<string, { path: string; value: DocumentPythonProjection; cleanup: () => void }>()
   const key = (location: Location.Ref) => JSON.stringify([location.directory, location.workspaceID ?? null])
   const write = (path: string, value: DocumentPythonProjection) => {
-    const temporary = path + "." + randomUUID() + ".tmp"
-    writeFileSync(temporary, JSON.stringify(value), { flag: "wx" })
-    renameSync(temporary, path)
+    writeLayerFile(path, JSON.stringify(value))
   }
   // A new runtime invalidates old generations before accepting new Python consumers.
   if (existsSync(root))
@@ -79,7 +78,7 @@ export function createDocumentPythonProjections(input: {
       if (!registrationId || /[\\/]/.test(registrationId) || registrationId === "." || registrationId === "..")
         throw Error("invalid document registration identity")
       const directory = join(root, String(input.generation), registrationId)
-      mkdirSync(directory, { recursive: true })
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
       const configuration = join(directory, "configuration")
       prepareDocumentProfile({
         assets: input.assets,
@@ -89,20 +88,20 @@ export function createDocumentPythonProjections(input: {
       })
       const seed = join(configuration, "profile")
       const basic = join(seed, "user", "basic")
-      mkdirSync(join(basic, "Standard"), { recursive: true })
+      mkdirSync(join(basic, "Standard"), { recursive: true, mode: 0o700 })
       // App-authored Basic catalogue; document-provided macros remain disabled by the shared profile.
-      writeFileSync(
+      writeLayerFile(
         join(basic, "script.xlc"),
         '<?xml version="1.0"?><library:libraries xmlns:library="http://openoffice.org/2000/library" xmlns:xlink="http://www.w3.org/1999/xlink"><library:library library:name="Standard" library:link="false"/></library:libraries>',
       )
-      writeFileSync(
+      writeLayerFile(
         join(basic, "Standard", "script.xlb"),
         '<?xml version="1.0"?><library:library xmlns:library="http://openoffice.org/2000/library" library:name="Standard" library:readonly="false" library:passwordprotected="false"><library:element library:name="Module1"/></library:library>',
       )
       copyFileSync(join(input.resources, "document-runtime/recalculate.xba"), join(basic, "Standard/Module1.xba"))
       const fontconfigTemplate = input.platform === "darwin" ? join(configuration, "fonts.conf") : null
       if (fontconfigTemplate)
-        writeFileSync(
+        writeLayerFile(
           fontconfigTemplate,
           readFileSync(fontconfigTemplate, "utf8").replace(
             /<cachedir>[^<]*<\/cachedir>/,
@@ -126,7 +125,7 @@ export function createDocumentPythonProjections(input: {
         )
         .digest("hex")
       const jobs = join(directory, "jobs")
-      mkdirSync(jobs, { recursive: true })
+      mkdirSync(jobs, { recursive: true, mode: 0o700 })
       const value: DocumentPythonProjection = {
         schemaVersion: 1,
         sequence: 0,

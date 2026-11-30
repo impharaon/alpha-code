@@ -159,6 +159,7 @@ export type DataClearAction = { clearData(): void }
 export function createDataClearAction(opts: {
   userDataPath: string
   stopSidecars: () => Promise<void>
+  closePackagesStore?: () => Promise<void>
 }): DataClearAction {
   const clearCredentials = async () => {
     assertCodePuppyEnvironmentIdentity()
@@ -246,6 +247,7 @@ export function createDataClearAction(opts: {
 
     getLogger()?.warn("[c16-data-clear] full data clear confirmed — stopping sidecars")
     await opts.stopSidecars()
+    await opts.closePackagesStore?.()
     assertCodePuppyEnvironmentIdentity()
     const results = executeClearWithDanglingSweep("data", plan, roots)
     logResults("data", results)

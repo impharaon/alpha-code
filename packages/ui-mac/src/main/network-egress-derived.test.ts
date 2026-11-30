@@ -1,3 +1,6 @@
+import { configureUserDataPath } from "./user-data-path"
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 // REQ-137 (`#1379`) —— 出网授权的**动态半场**:自带 Key 直连的目的地由用户的有效配置派生。
 //
 // 本文件守四件事,每一件都带一条「本该被拒」的对照臂:
@@ -68,6 +71,7 @@ beforeEach(() => {
   fs.mkdirSync(process.env.CODEPUPPY_GLOBAL_DIR, { recursive: true })
   process.env.OPENCODE_CONFIG_DIR = tmp
   userData = fs.mkdtempSync(path.join(os.tmpdir(), "egress-derived-userdata-"))
+  configureUserDataPath(userData)
   setConfiguredEgressDestinations([])
 })
 
@@ -281,9 +285,9 @@ describe("B1 配置文件里的 provider 一条都进不了放行集合(那三�
     // `#1667`(裁决 r3 第 2 条):没有可用 key 的自定义节点不注入、也就不放行;这里给它一把。
     plantSecret(customProviderSecretName("my-openai"))
     writeCustomProviderTruth(
-      path.join(fs.realpathSync(tmp), "codepuppy-state", "custom-providers", "dev.json"),
+      layoutPaths(userData).customProviders,
       [{ id: "my-openai", name: "My OpenAI", compat: "openai", baseURL: "https://api.openai.com/v1", models: ["gpt-5.4"] }],
-      fs,
+      writeLayerFile,
     )
     const config = buildCodePuppyModelConfig(userData)!
     expect(config.enabled_providers).toEqual(["deepseek-byok", "my-openai"])

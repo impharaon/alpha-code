@@ -45,7 +45,7 @@ test("F1 actual generation profile: engine reads main's atomic route; child writ
   delete process.env.CODEPUPPY_BASE_URL
   delete process.env.CODEPUPPY_CLOUD_MCP_URL
   for (const key of ["WEB", "PLATFORM", "ACCOUNT", "CLOUD", "MCP"]) delete process.env[`CODEPUPPY_${key}_URL`]
-  const environment = initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: process.env.CODEPUPPY_TEST_ROUTE_FENCE_APP_DATA!, homeDir: sandbox.home })
+  const environment = initCodePuppyEnvironment({ userDataPath: process.env.CODEPUPPY_TEST_ROUTE_FENCE_APP_DATA! + "/userData", isPackaged: false, channel: "dev", appDataDir: process.env.CODEPUPPY_TEST_ROUTE_FENCE_APP_DATA!, homeDir: sandbox.home })
   const model = scriptedModel()
   const originalFetch = globalThis.fetch
   const sent: string[] = []
@@ -62,7 +62,7 @@ test("F1 actual generation profile: engine reads main's atomic route; child writ
     throw new Error("nonfixture network refused")
   }) as typeof fetch
   fs.mkdirSync(userDataPath)
-  fs.writeFileSync(path.join(userDataPath, "codepuppy-endpoints.json"), JSON.stringify({ platform: new URL(model.baseURL).origin }))
+  fs.writeFileSync(path.join(userDataPath, "settings.json"), JSON.stringify({ v: 1, endpoints: { platform: new URL(model.baseURL).origin } }))
   initEndpoints(userDataPath, () => {})
   const ref = endpointRouteRef()!
   const file = ref.slice(6, -1)
@@ -83,7 +83,7 @@ test("F1 actual generation profile: engine reads main's atomic route; child writ
   expect(file.startsWith(environment.mutableRoot + path.sep)).toBe(false)
   expect(fs.readFileSync(file, "utf8")).toBe("preferred")
   // SPEC-stored-credentials-fence: server.ts's planProductionFence fed C1 — this generation's credential stores are in the profile, last
-  expect(processFenceWriteRules(start!.fence.profile).deny).toContainEqual({ kind: "subpath", value: path.join(fs.realpathSync.native(userDataPath), "codepuppy-secrets") })
+  expect(processFenceWriteRules(start!.fence.profile).deny).toContainEqual({ kind: "subpath", value: path.join(fs.realpathSync.native(userDataPath), "credentials") })
   expect(start!.fence.profile.trimEnd().split("\n").at(-1)).toContain("; C1 上级目录节点")
   // C1 refuses this process its own credential stores once fenced — main (outside the fence) answers the pulls
   await serveCredentialsFromOutside()

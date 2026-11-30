@@ -1,3 +1,5 @@
+import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
+import { writeLayerFile } from "../src/main/layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto"
@@ -64,7 +66,8 @@ beforeEach(() => {
   scratch = mkdtempSync(join(tmpdir(), "official-recovery-"))
   home = join(scratch, "home")
   mkdirSync(home)
-  initCodePuppyEnvironment({
+  mkdirSync(join(home, "userData"), { mode: 0o700 })
+  initCodePuppyEnvironment({ userDataPath: home + "/userData",
     isPackaged: false,
     channel: "dev",
     appDataDir: home,
@@ -72,6 +75,8 @@ beforeEach(() => {
     homeDir: home,
   })
   root = getCodePuppyEnvironment().mutableRoot
+  configureMainEngineStorage(join(home, "userData"), join(home, "userData", "state", "engine", "engine-global"))
+  mkdirSync(join(home, "userData", "state"), { recursive: true, mode: 0o700 })
   process.env.SHELL = "nu"
   process.env.CODEPUPPY_SECRETS_DISABLE = "1"
   process.env.XDG_DATA_HOME = join(home, "xdg-data")
@@ -152,12 +157,12 @@ test.each(["deleted workspace", "moved SQLite", "decryption failure"])(
     const failed = failure === "decryption failure" ? "github-official" : "dbhub-readonly"
     const healthy = failed === "github-official" ? "dbhub-readonly" : "github-official"
     if (failure === "deleted workspace") {
-      writeWorkspaceTruth(fenceWorkspaceTruthPath(getCodePuppyEnvironment().casBaseRoot, "dev"), [workspace], {
+      writeWorkspaceTruth(fenceWorkspaceTruthPath(join(home, "userData")), [workspace], { ...{
         mkdirSync,
         writeFileSync,
         renameSync,
         rmSync,
-      })
+      }, writeLayerFile })
       rmSync(workspace, { recursive: true })
     }
     if (failure === "moved SQLite") renameSync(database, database + ".moved")

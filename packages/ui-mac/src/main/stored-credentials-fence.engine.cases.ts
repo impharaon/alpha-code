@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import "../../test-component/engine-sandbox.preload"
 import { resolveEngineStoragePaths } from "./engine-paths"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
@@ -136,9 +137,7 @@ async function machine() {
   const platformKey = secretFilePath(userData, "CODEPUPPY_API_KEY")
   // the runtime BYOK flow: a custom provider whose key is not stored yet (its key arrives at run time through main); its own address
   // (the platform header hook treats a provider whose baseURL equals the platform's as the platform)
-  writeCustomProviderTruth(path.join(stateRoot, "custom-providers", "dev.json"), [{ id: "scfbyok", name: "scfbyok", compat: "openai", baseURL: `${baseURL.replace(/\/v1$/, "")}/byok/v1`, models: ["m"] }], {
-    mkdirSync: fs.mkdirSync, writeFileSync: fs.writeFileSync, renameSync: fs.renameSync, rmSync: fs.rmSync,
-  })
+  writeCustomProviderTruth(path.join(stateRoot, "custom-providers", "dev.json"), [{ id: "scfbyok", name: "scfbyok", compat: "openai", baseURL: `${baseURL.replace(/\/v1$/, "")}/byok/v1`, models: ["m"] }], writeLayerFile)
   for (const [server, desiredState] of [["alpha", "enabled"], ["beta", "disabled"]] as const) {
     const written = upsertRecordV2(globalRoot, { id: `user:${server}`, name: server, kind: "mcp", environment: "dev", scope: { kind: "global" }, desiredState, origin: "created", configKey: `mcp.${server}`, installedAt: "2026-11-20T00:00:00.000Z" })
     if (!written.ok) throw Error(written.reason)

@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 // `#1394`(REQ-159 `#1390` 第二步)—— 围栏可写集的**工作区清单**:真源在围栏写不到的地方,只有 main 写。
 //
 // ── 为什么要搬 ────────────────────────────────────────────────────────────────────
@@ -48,8 +50,8 @@ export const FENCE_WORKSPACES_DIRNAME = "fence-workspaces"
 export const FENCE_WORKSPACE_TRUTH_VERSION = 1
 
 /** `<casBaseRoot>/fence-workspaces/<env>.json` —— 与 `env/`、`cas/` 同级(见文件头)。 */
-export function fenceWorkspaceTruthPath(casBaseRoot: string, environment: AppEnvironment): string {
-  return resolve(casBaseRoot, FENCE_WORKSPACES_DIRNAME, `${environment}.json`)
+export function fenceWorkspaceTruthPath(userDataPath: string): string {
+  return layoutPaths(userDataPath).workspaces
 }
 
 export type WritableLocationTruth = {
@@ -57,17 +59,12 @@ export type WritableLocationTruth = {
   entries: readonly { sourcePath: string; targetPath: string; kind: "directory" | "file" }[]
 }
 
-export function writableLocationTruthPath(casBaseRoot: string, environment: AppEnvironment): string {
-  return resolve(casBaseRoot, FENCE_WORKSPACES_DIRNAME, `${environment}-write-locations.json`)
+export function writableLocationTruthPath(userDataPath: string): string {
+  return layoutPaths(userDataPath).writeLocations
 }
 
 export type WorkspaceTruthReadFs = { readFileSync: (path: string, encoding: "utf8") => string }
-export type WorkspaceTruthWriteFs = {
-  mkdirSync: (path: string, options: { recursive: true }) => unknown
-  writeFileSync: (path: string, data: string) => void
-  renameSync: (from: string, to: string) => void
-  rmSync: (path: string, options: { force: true }) => void
-}
+export type WorkspaceTruthWriteFs = { writeLayerFile: typeof writeLayerFile }
 
 export type WorkspaceTruthRead = { ok: true; workspaces: string[] } | { ok: false; absent: boolean; reason: string }
 export type WritableLocationTruthRead = { ok: true; entries: WritableLocationTruth["entries"] } | { ok: false; absent: boolean; reason: string }
@@ -146,8 +143,6 @@ export function readWritableLocationTruth(path: string, fs: WorkspaceTruthReadFs
   return { ok: true, entries }
 }
 
-let tmpSeq = 0
-
 /** 原子写:临时文件 + rename;父目录不在就建(`fence-workspaces/` 本身不在 codepuppy-environment 的拓扑预检里)。 */
 export function writeWorkspaceTruth(path: string, workspaces: readonly string[], fs: WorkspaceTruthWriteFs): void {
   writeTruth(path, { v: FENCE_WORKSPACE_TRUTH_VERSION, workspaces: [...workspaces] }, fs)
@@ -158,19 +153,7 @@ export function writeWritableLocationTruth(path: string, truth: WritableLocation
 }
 
 function writeTruth(path: string, value: unknown, fs: WorkspaceTruthWriteFs): void {
-  fs.mkdirSync(dirname(path), { recursive: true })
-  const tmp = `${path}.${process.pid}.${++tmpSeq}.tmp`
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(value) + "\n")
-    fs.renameSync(tmp, path)
-  } catch (error) {
-    try {
-      fs.rmSync(tmp, { force: true })
-    } catch {
-      // 临时文件留着无害;真正要报的是下面那个错
-    }
-    throw error
-  }
+  fs.writeLayerFile(path, JSON.stringify(value) + "\n")
 }
 
 /** renderer tab 状态 → 清单:与 planner 此前直接吃 store 时同一顺序(recent → tab 栏 → info),只留绝对路径,resolve 后去重。 */

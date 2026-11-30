@@ -15,7 +15,7 @@ summary: "卸载 Code Puppy 与数据残留清单(C16)"
 
 1. **先在 app 内清除数据**:菜单 **数据 ▸ 清除数据… ▸ 全部数据(为卸载做准备)**。
    会依次:提示先导出会话数据库 → 列出将删内容与体积、红色终确认（包含本应用独立引擎目录）→
-   停止内嵌引擎 → 删除 → 退出应用。逐项结果留痕 main.log(`[c16-data-clear]`,日志目录最后删)。
+   停止内嵌引擎 → 等待包存储关闭 → 删除 → 退出应用。逐项结果留痕 main.log(`[c16-data-clear]`,日志目录最后删)。
 2. **再把 Code Puppy.app 拖进废纸篓**。
 
 本页用 `U` 表示本渠道桌面根：macOS prod 为 `~/Library/Application Support/com.tide.codepuppy`，beta/dev 分别追加 `.beta` / `.dev`；Windows/Linux 取 Electron 的 appData，再拼同一 ID。`D` 为 `($XDG_DATA_HOME || ~/.local/share)/codepuppy/<环境>/opencode`。G4 位于 `U/state/engine/engine-global`。旧 `ai.opencode.desktop*` 桌面根与独立 OpenCode 的 data/config 根是升级来源，清空不删除它们；来源保留和降级语义见 [S14 §9](../design/data-sovereignty-migration-i45.md#9-回退与零数据丢失的含义)。
@@ -26,12 +26,13 @@ summary: "卸载 Code Puppy 与数据残留清单(C16)"
 
 | 路径 | 内容 |
 |---|---|
-| `<U>/codepuppy-auth.json` | 平台登录 token(safeStorage 加密) |
-| `<U>/codepuppy-pkce.json` | 登录握手临时凭证(短命) |
-| `<U>/codepuppy-byok-keys.json` | BYOK 密钥库(safeStorage 加密) |
-| `<U>/codepuppy-secrets/` | 密钥文件通道(A6 {file:},0600) |
-| `<U>/codepuppy-mcp-secrets/` | 连接器(MCP)密钥({file:} 通道) |
-| `<U>/codepuppy.env` | 手写密钥 env 文件 |
+| `<U>/credentials/auth.json` | 平台登录 token(safeStorage 加密) |
+| `<U>/credentials/pkce.json` | 登录握手临时凭证(短命) |
+| `<U>/credentials/byok-keys.json` | BYOK 密钥库(safeStorage 加密) |
+| `<U>/credentials/secrets/` | 密钥文件通道(A6 {file:},0600) |
+| `<U>/credentials/mcp/` | 连接器(MCP)密钥({file:} 通道) |
+| `<U>/credentials/codepuppy.env` | 手写密钥 env 文件 |
+| `<U>/credentials/packages/`、`<U>/credentials/connectors/` | 插件包密钥与官方连接器密文 |
 | `<D>/auth.json` | 本应用独立引擎凭证存储 |
 | `<D>/mcp-auth.json` | 本应用 MCP 服务登录令牌(OAuth access/refresh token 与客户端注册)，删除后需重新授权各连接器 |
 
@@ -39,8 +40,8 @@ summary: "卸载 Code Puppy 与数据残留清单(C16)"
 
 | 路径 | 内容 | 备注 |
 |---|---|---|
-| `<U>/` 的数据子项 | 设置(opencode.settings)、日志(logs/)、DB 备份(codepuppy-db-backups/)、端点/模型缓存、远程 catalog 缓存等 | 保留三个 cleared 收据，删除其余本应用数据、暂存与备份 |
-| `~/Library/Application Support/codepuppy-state/env/<当前环境>/` | 当前 dev/prod/beta 环境的安装物(installs.json 账本、skills/agents/plugins)、自动化任务与状态 | 只删当前 frozen 环境 root；不会删另外两个环境或共享 CAS |
+| `<U>/` 的数据子项 | 设置(settings.json)、日志(logs/)、状态(state/)、缓存(cache/)、运行环境(runtimes/)等 | 保留三个 cleared 收据，删除其余本应用数据、暂存与备份 |
+| `<U>/state/engine/` | 当前渠道安装物与主进程派生的引擎文件 | 随本渠道 U 清除；迁移收据保留 |
 | `~/.opencode/` 内文件与历史链接 | 独立 OpenCode 的配置与保留来源 | 清空不修改或删除 |
 | `<D>/` | 本应用会话数据库及 -wal/-shm、项目元数据、快照、plugin-data 与引擎凭证 | 随全部数据级清除，不涉及 standalone OpenCode |
 
@@ -53,8 +54,8 @@ summary: "卸载 Code Puppy 与数据残留清单(C16)"
 | 旧桌面根 `ai.opencode.desktop[.beta/.dev]`、旧 `$XDG_DATA_HOME/opencode` 与 standalone 配置根 | 迁移来源保留，清空和降级均不反向覆盖或删除它们 |
 | 引擎独立 cache/state 根 | 不在 data-clear 删除清单内；可重建缓存与运行锁按各自生命周期处理 |
 | 你的项目文件、各项目内 `.codepuppy/` 目录 | ADR-019 §4:项目级产物属用户项目(云任务 run 记录、项目偏好);清理=进各项目手删 `.codepuppy/` |
-| `~/Library/Application Support/codepuppy-state/cas/` | dev/prod/beta 共享的可重建 CAS，由 GC 管理；app 内 data-clear 不删除，避免跨环境误删。彻底卸载全部 channel 后可手动删除整个 `codepuppy-state/` |
-| `~/Library/Application Support/codepuppy-state/env/<其它环境>/` | 其它 channel 的 mutable root；必须从对应 channel 清除，或在全部 channel 均卸载后手动删除共享 base |
+| `~/Library/Application Support/codepuppy-state/cas/` | 旧版共享 CAS；布局首启清理只删除当前渠道条目，确认 base 只剩 cas 或已空时才回收它。其他旧渠道仍有数据时保留 |
+| `~/Library/Application Support/codepuppy-state/env/<其它环境>/` | 未升级旧渠道的来源；当前渠道的布局清理和 data-clear 不删除这些条目 |
 | `~/.alpha/` | 已退休旧根；当前版本零读取、零迁移、零 dual-read，也不会替用户删除其中历史内容 |
 | `~/.opencode/opencode.jsonc` | 独立 OpenCode 的配置与保留来源；当前 Code Puppy 不读写或清理 |
 | `~/.opencode/` 内你自建的 skill/agent/command 等 | 用户内容红线,永不代删 |

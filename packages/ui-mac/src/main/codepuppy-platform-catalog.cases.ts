@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 // REQ-109 #595:effective catalog 的**失败域隔离**与 BYOK 主权(main 侧)。
 // REQ-127 #681:同一条链上再加硬切的行为闸 —— fetch 只解一代目录(`#1556` 起 V3)、LKG 只存已验证的 basis +
 // 逐行 pair + display、契约不兼容时旧 LKG 字节不变。
@@ -103,8 +105,8 @@ afterEach(() => {
 
 describe("#595 退出条件 4:BYOK 目录不受 live allowlist / 平台连通性收窄", () => {
   test("live 清单只放行一个平台模型、且残留旧 BYOK 白名单字段 → 全部本地 BYOK 供应商仍在目录中", () => {
-    writeFileSync(
-      join(userData, "codepuppy-live-models.json"),
+    writeLayerFile(
+      layoutPaths(userData).liveModels,
       JSON.stringify({
         fetchedAt: "2026-07-24T00:00:00Z",
         edition: "cn",

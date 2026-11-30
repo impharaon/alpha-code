@@ -74,7 +74,7 @@ const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
 const { locateProjectTrustTruth, readProjectTrustTruth } = await import("../src/main/project-trust-truth")
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: tmp, baseRoot: join(tmp, "codepuppy-state"), homeDir: home })
+initCodePuppyEnvironment({ userDataPath: tmp + "/userData", isPackaged: false, channel: "dev", appDataDir: tmp, baseRoot: join(tmp, "codepuppy-state"), homeDir: home })
 let viewCalls = 0
 let readView: (directory: string) => Promise<ProjectConfigView | undefined> = async (directory) => ({ directory, trusted: false, complete: true, points: { config: "done" }, withheld: [] })
 registerExtIpcHandlers(userData, "dev", async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "route-password" }), home, undefined, (directory) => { viewCalls++; return readView(directory) })

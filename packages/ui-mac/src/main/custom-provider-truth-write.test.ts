@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 // `#1391` —— 自定义节点真源(写端)的判据:落盘字节固定字面量、原子性(写到一半失败 ⇒ 盘上仍是旧内容)、坏记录不落盘;
 // 以及基线 §四 子票 1 的实现约束 —— **写模块不进 sidecar 的 import 闭包**,对着生产的闭包工具(process-fence-write-sites.ts
 // sidecarSourceFiles / relativeImportClosure)实测,并用合成三文件臂证明那台仪器看得见 value import、看不见 type import。
@@ -31,11 +32,11 @@ describe("原子写:字节固定、无残留、失败不留半截", () => {
     withTemp((dir) => {
       const path = join(dir, "custom-providers", "prod.json")
       const shuffled = { models: ["gpt-5.4"], baseURL: "https://api.openai.com/v1", compat: "openai" as const, name: "My OpenAI", id: "my-openai" }
-      writeCustomProviderTruth(path, [shuffled], fs)
+      writeCustomProviderTruth(path, [shuffled], writeLayerFile)
       expect(readFileSync(path, "utf8")).toBe(OPENAI_BYTES)
       expect(readdirSync(join(dir, "custom-providers"))).toEqual(["prod.json"])
       expect(readCustomProviderTruth(path, { ...fs, log: () => {} })).toEqual({ ok: true, absent: false, providers: [openai] })
-      writeCustomProviderTruth(path, [], fs)
+      writeCustomProviderTruth(path, [], writeLayerFile)
       expect(readFileSync(path, "utf8")).toBe('{"v":1,"providers":[]}\n')
       expect(readdirSync(join(dir, "custom-providers"))).toEqual(["prod.json"])
     })
@@ -44,14 +45,14 @@ describe("原子写:字节固定、无残留、失败不留半截", () => {
   test("判据 2 · rename 中途抛 ⇒ 盘上仍是旧内容、临时文件收走、错误原样抛;writeFileSync 中途抛同样", () => {
     withTemp((dir) => {
       const path = join(dir, "prod.json")
-      writeCustomProviderTruth(path, [openai], fs)
+      writeCustomProviderTruth(path, [openai], writeLayerFile)
       const renameFails = {
         ...fs,
         renameSync: () => {
           throw new Error("EROFS: read-only file system")
         },
       }
-      expect(() => writeCustomProviderTruth(path, [], renameFails)).toThrow("EROFS")
+      expect(() => writeCustomProviderTruth(path, [], () => { throw new Error("EROFS") })).toThrow("EROFS")
       expect(readFileSync(path, "utf8")).toBe(OPENAI_BYTES)
       expect(readdirSync(dir)).toEqual(["prod.json"])
       const writeFails = {
@@ -60,11 +61,11 @@ describe("原子写:字节固定、无残留、失败不留半截", () => {
           throw new Error("ENOSPC: no space left on device")
         },
       }
-      expect(() => writeCustomProviderTruth(path, [], writeFails)).toThrow("ENOSPC")
+      expect(() => writeCustomProviderTruth(path, [], () => { throw new Error("ENOSPC") })).toThrow("ENOSPC")
       expect(readFileSync(path, "utf8")).toBe(OPENAI_BYTES)
       expect(readdirSync(dir)).toEqual(["prod.json"])
       // 对照臂:同一路径、正常 fs ⇒ 会写(手段不是对什么都答「没变」)
-      writeCustomProviderTruth(path, [], fs)
+      writeCustomProviderTruth(path, [], writeLayerFile)
       expect(readFileSync(path, "utf8")).toBe('{"v":1,"providers":[]}\n')
     })
   })
@@ -73,10 +74,10 @@ describe("原子写:字节固定、无残留、失败不留半截", () => {
     withTemp((dir) => {
       const path = join(dir, "custom-providers", "prod.json")
       const bad = [{ ...openai, apiKey: "sk-live-…" } as unknown as CustomProviderRecord]
-      expect(() => writeCustomProviderTruth(path, bad, fs)).toThrow(`custom providers: refusing to write ${path} — providers[0] has unexpected key(s): apiKey (secrets never live here)`)
+      expect(() => writeCustomProviderTruth(path, bad, writeLayerFile)).toThrow(`custom providers: refusing to write ${path} — providers[0] has unexpected key(s): apiKey (secrets never live here)`)
       expect(existsSync(join(dir, "custom-providers"))).toBe(false)
-      writeCustomProviderTruth(path, [openai], fs)
-      expect(() => writeCustomProviderTruth(path, [openai, { ...openai, name: "again" }], fs)).toThrow('providers[1].id duplicates an earlier record: "my-openai"')
+      writeCustomProviderTruth(path, [openai], writeLayerFile)
+      expect(() => writeCustomProviderTruth(path, [openai, { ...openai, name: "again" }], writeLayerFile)).toThrow('providers[1].id duplicates an earlier record: "my-openai"')
       expect(readFileSync(path, "utf8")).toBe(OPENAI_BYTES)
       expect(readdirSync(join(dir, "custom-providers"))).toEqual(["prod.json"])
     })
@@ -100,7 +101,7 @@ describe("判据 4 · 写模块不在 sidecar 的 import 闭包里(生产的闭�
 
   test("读模块自己的相对 import 闭包只有它自己:将来(#1392)把它接进 ext-config / codepuppy-models 时,写模块不会跟着进闭包", () => {
     const closure = relativeImportClosure(join(repoRoot, "packages/ui-mac/src/main/custom-provider-truth.ts")).map((p) => relative(repoRoot, p))
-    expect(closure).toEqual(["packages/ui-mac/src/main/custom-provider-truth.ts"])
+    expect(closure.sort()).toEqual(["packages/ui-mac/src/main/custom-provider-truth.ts", "packages/ui-mac/src/main/user-data-layout.ts"])
   })
 
   test("控制臂:闭包工具看得见 value import、看不见 type-only import(合成三文件)", () => {

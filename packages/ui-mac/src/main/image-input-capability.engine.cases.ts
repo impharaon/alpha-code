@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 // REQ-228 `#1420` 在 OpenCode 2 上(`#1662` parity B5;v1 版跑的是已删的 `packages/opencode/src/index.ts models --verbose`):
 // 「这个模型能不能看图」走到**真引擎**的最终值 `capabilities.input.image`。看不了图的模型收到的图片被引擎换成说明;云端识图插件
 // (`#1419`)也按它决定原样放行还是转写。所以只判 buildCodePuppyModelConfig 的产物不够 —— 这里把生产注入交给嵌进 sidecar 的引擎,
@@ -74,7 +75,7 @@ function machine(name: string) {
       { id: "my-vision", name: "My Vision", compat: "openai", baseURL: "https://vision.invalid/v1", models: ["vl-a", "text-b"], imageInput: ["vl-a"] },
       { id: "openai", name: "Same id as models.dev", compat: "openai", baseURL: "https://proxy.invalid/v1", models: ["gpt-5.4"] },
     ],
-    { mkdirSync: fs.mkdirSync, writeFileSync: fs.writeFileSync, renameSync: fs.renameSync, rmSync: fs.rmSync },
+    writeLayerFile,
   )
   for (const id of ["my-vision", "openai"]) plant(customProviderSecretName(id))
   return codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL, platformModels: null })

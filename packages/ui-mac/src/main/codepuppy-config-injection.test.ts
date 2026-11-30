@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { parse as parseJsonc } from "jsonc-parser"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
 import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
@@ -475,7 +476,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
         },
       }),
     )
-    const truthPath = path.join(tmp, "codepuppy-state", "custom-providers", "dev.json")
+    const truthPath = layoutPaths(userData).customProviders
     fs.mkdirSync(path.dirname(truthPath), { recursive: true })
     fs.writeFileSync(
       truthPath,
@@ -503,7 +504,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
 
   test("`#1667` 裁决 r3 第 2 条:BYOK / 自定义节点的 key 缺失或为空 ⇒ 整个不注入(不在 providers、不在 provider.use 放行里);平台节点(占位 apiKey,凭据走 ext 请求头)照常注入", () => {
     givenLoggedInWithByok()
-    const truthPath = path.join(tmp, "codepuppy-state", "custom-providers", "dev.json")
+    const truthPath = layoutPaths(userData).customProviders
     fs.mkdirSync(path.dirname(truthPath), { recursive: true })
     fs.writeFileSync(truthPath, JSON.stringify({ v: 1, providers: [{ id: "keyless", name: "Keyless", compat: "openai", baseURL: "https://keyless.example/v1", models: ["m"] }] }))
     const absent = (config: Injected, id: string) => {
@@ -525,7 +526,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     givenLoggedInWithByok()
     plantSecret("CODEPUPPY_MCP_TOKEN", "mcp-token-value")
     doc.cloudMcpUrl = "https://cloud.example/mcp"
-    const truthPath = path.join(tmp, "codepuppy-state", "custom-providers", "dev.json")
+    const truthPath = layoutPaths(userData).customProviders
     fs.mkdirSync(path.dirname(truthPath), { recursive: true })
     fs.writeFileSync(truthPath, JSON.stringify({ v: 1, providers: [{ id: "on-disk", name: "On Disk", compat: "openai", baseURL: "https://on-disk.example/v1", models: ["m"] }] }))
     plantSecret(customProviderSecretName("on-disk"), "sk-on-disk-only")

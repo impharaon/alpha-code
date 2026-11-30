@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 // A6 (sidecar env allowlist): the {file:} secret channel that replaces secret env inheritance.
 //
 // Upstream spawns every MCP/LSP child with `{ ...process.env }` (mcp/index.ts:334, lsp/lsp.ts:176) —
@@ -138,8 +139,7 @@ export function writeSecretFileAtomic(dir: string, name: string, value: string):
   try {
     const fd = fs.openSync(temp, "wx", 0o600)
     try {
-      fs.writeFileSync(fd, value)
-      fs.fsyncSync(fd)
+      writeLayerFile(temp, value)
     } finally {
       fs.closeSync(fd)
     }

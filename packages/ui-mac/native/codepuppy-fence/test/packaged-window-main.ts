@@ -1,3 +1,4 @@
+import { writeLayerFile } from "../../../src/main/layer-file"
 // V4/V5/V6: production renderer/preload, main registry/IPC/listener and signed utilityProcess.
 // Account/background-service boundaries use inert fixtures; no real account is loaded.
 import { app, BrowserWindow, ipcMain, utilityProcess } from "electron"
@@ -75,6 +76,7 @@ process.env.OPENCODE_DB = join(engineData, "engine.db")
 process.env.CODEPUPPY_MODELS_DISABLE = "1"
 process.env.OPENCODE_ENABLE_FILEWATCH = "0"
 const env = initCodePuppyEnvironment({
+  userDataPath: userData,
   isPackaged: true,
   channel: "dev",
   appDataDir: join(root, "app-data"),
@@ -82,7 +84,7 @@ const env = initCodePuppyEnvironment({
   homeDir: home,
 })
 const truthPath = join(userData, "workspace-truth.json")
-writeWorkspaceTruth(truthPath, [A], { mkdirSync, writeFileSync, renameSync, rmSync })
+writeWorkspaceTruth(truthPath, [A], { writeLayerFile })
 const eligibility = {
   homeDir: home,
   appStateRoot: env.casBaseRoot,
@@ -99,7 +101,7 @@ const eligibility = {
 const tracker = bootFenceWorkspaceTruth({
   truthPath,
   store: { tabs: [], recent: undefined, info: undefined },
-  fs: { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync },
+  fs: { readFileSync, writeLayerFile },
   eligibility,
   log: (line) => record("truth", { line }),
   onWritableChanged: (change) => {

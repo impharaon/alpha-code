@@ -828,7 +828,7 @@ export function canonicalWorkspacePath(input: Pick<WorkspaceDirectoryInput, "rea
  *    cannot be resolved now is `missing`: never eligible now, but a stored entry is not dropped for it.
  * Synchronous by contract (design §4). Every call re-resolves; a caller that caches literal paths owns it.
  */
-export function checkWorkspaceDirectory(input: WorkspaceDirectoryInput, raw: string, mode: "open" | "stored" = "open"): WorkspaceDirectoryCheck {
+export function checkWorkspaceDirectory(input: WorkspaceDirectoryInput, raw: string, mode: "open" | "stored" | "application" = "open"): WorkspaceDirectoryCheck {
   if (!raw || !isAbsolute(raw)) return { eligible: false, reason: "not-a-directory", detail: "not an absolute path" }
   const stat = input.stat ?? ((path: string) => statSync(path, { bigint: true }))
   const objectId = (path: string) => {
@@ -882,7 +882,9 @@ export function checkWorkspaceDirectory(input: WorkspaceDirectoryInput, raw: str
       // Not on disk yet: nothing can be inside it; containing it is checked through its ancestors below.
     }
     const stateId = state === undefined ? undefined : objectId(state)
-    if (protectedIds(input.appStateRoot).has(self) || (stateId !== undefined && chain(directory).some((entry) => objectId(entry) === stateId)))
+    // Main validates its fixed W3 application anchor through the same HOME/config identity checks.
+    // It contains state/ by construction; that relation still excludes all user workspace candidates.
+    if (mode !== "application" && (protectedIds(input.appStateRoot).has(self) || (stateId !== undefined && chain(directory).some((entry) => objectId(entry) === stateId))))
       return {
         eligible: false,
         reason: "home-or-app-state",

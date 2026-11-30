@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 // Custom provider lifecycle (REQ-226 `#1343`; `#1392` moved the definition to the truth file): a custom provider is
 // two durable writes, in a fixed order, followed by ONE runtime refresh. MAIN-PROCESS ONLY — this is the only
 // module besides the write module itself that imports custom-provider-truth-write.ts, and neither may enter the
@@ -65,7 +66,7 @@ function currentTruth(): { ok: true; path: string; providers: CustomProviderReco
 
 function writeTruth(path: string, providers: readonly CustomProviderRecord[]): ProviderResult {
   try {
-    writeCustomProviderTruth(path, providers, truthFs)
+    writeCustomProviderTruth(path, providers)
     return { ok: true }
   } catch (error) {
     return { ok: false, reason: `custom-provider truth write failed — ${errorMessage(error)}` }

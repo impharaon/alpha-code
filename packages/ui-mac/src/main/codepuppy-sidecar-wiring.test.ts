@@ -347,7 +347,7 @@ test("native source sync crosses the production sidecar hook and main host into 
   const { codepuppyGlobalRoot } = await import("./codepuppy-installs")
   delete process.env.CODEPUPPY_GLOBAL_DIR
   __resetCodePuppyEnvironmentForTests()
-  initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: userDataPath, baseRoot: join(userDataPath, "codepuppy-state"), homeDir: join(userDataPath, "home") })
+  initCodePuppyEnvironment({ userDataPath: userDataPath + "/userData", isPackaged: false, channel: "dev", appDataDir: userDataPath, baseRoot: join(userDataPath, "codepuppy-state"), homeDir: join(userDataPath, "home") })
   const main = registerExtIpcHandlers(userDataPath, "dev", async () => { throw new Error("no engine in this unit") }, join(userDataPath, "home"), undefined, async () => undefined)
   await main.ledgerReady
   const listeners: Array<(event: { data: unknown }) => void> = []

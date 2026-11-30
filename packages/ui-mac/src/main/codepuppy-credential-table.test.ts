@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { resolveEngineStoragePaths } from "./engine-paths"
 // SPEC-stored-credentials-fence §4.3 / §4.5(实现期修订 2,片 ③ 审查 Minor 1 / 3):main 的存放点清单 mainCredentialLayout 与读表
 // buildCredentialTable —— 测的就是这两个生产函数,不是另拼的一份清单。官方连接器运行期目录的路径恒按纯计算列入:工作区真源里有一个项目的文件夹包含系统临时
@@ -37,12 +38,12 @@ test.skipIf(process.platform !== "darwin")("官方连接器运行期目录:没�
   expect(tryGetCodePuppyEnvironment()).toBeUndefined()
   expect(mainCredentialLayout(userData).tables.some((store) => store.table === "connector-by-run")).toBe(false)
 
-  const environment = initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: tmp, baseRoot: join(tmp, "codepuppy-state"), homeDir: home })
+  const environment = initCodePuppyEnvironment({ userDataPath: tmp + "/userData", isPackaged: false, channel: "dev", appDataDir: tmp, baseRoot: join(tmp, "codepuppy-state"), homeDir: home })
   const root = codepuppyGlobalRoot()
   // the user has a project open whose folder contains the system temp directory (official-connector-recipes.ts: a workspace that
   // contains realpath(tmpdir)): the availability check on the materialising path throws now
   const project = dirname(realpathSync.native(tmpdir()))
-  const truth = join(environment.casBaseRoot, "fence-workspaces", `${environment.environment}.json`)
+  const truth = layoutPaths(environment.userDataPath).workspaces
   mkdirSync(dirname(truth), { recursive: true })
   writeFileSync(truth, JSON.stringify({ v: 1, workspaces: [project] }))
   expect(() => officialRuntimeParent(root)).toThrow(/official-connector-needs-reentry/)

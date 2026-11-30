@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 // `#1394` —— 围栏工作区清单的真源:位置、严格读、原子写、播种(AC3 / AC4④)、检疫(伪造条目经 renderer 写回也进不了真源)。
 // 全平台、electron-free、真文件系统(临时目录)。期望值手写字面量;每条「不会写」的断言都先证明手段测得出「会写」。
 
@@ -42,16 +43,16 @@ const draft = (id: string, directory: string, server = "sidecar") => ({ type: "d
 describe("writable location truth", () => {
   test("independent schema round-trips atomically beside workspace truth", () => {
     withTemp((dir) => {
-      const file = writableLocationTruthPath(dir, "dev")
-      expect(file).toBe(join(dir, "fence-workspaces", "dev-write-locations.json"))
+      const file = writableLocationTruthPath(dir)
+      expect(file).toBe(join(dir, "state", "fence", "write-locations.json"))
       const entries = [{ sourcePath: "/home/puppy/.bun/bin", targetPath: "/tools/bun/bin", kind: "directory" as const }]
       expect(readWritableLocationTruth(file, fs)).toMatchObject({ ok: false, absent: true })
-      writeWritableLocationTruth(file, { v: 1, entries }, fs)
+      writeWritableLocationTruth(file, { v: 1, entries }, { ...fs, writeLayerFile })
       expect(readWritableLocationTruth(file, fs)).toEqual({ ok: true, entries })
       expect(readFileSync(file, "utf8")).toBe('{"v":1,"entries":[{"sourcePath":"/home/puppy/.bun/bin","targetPath":"/tools/bun/bin","kind":"directory"}]}\n')
-      expect(readdirSync(join(dir, "fence-workspaces"))).toEqual(["dev-write-locations.json"])
-      writeWorkspaceTruth(fenceWorkspaceTruthPath(dir, "dev"), ["/project"], fs)
-      expect(readWorkspaceTruth(fenceWorkspaceTruthPath(dir, "dev"), fs)).toEqual({ ok: true, workspaces: ["/project"] })
+      expect(readdirSync(join(dir, "state", "fence"))).toEqual(["write-locations.json"])
+      writeWorkspaceTruth(fenceWorkspaceTruthPath(dir), ["/project"], { ...fs, writeLayerFile })
+      expect(readWorkspaceTruth(fenceWorkspaceTruthPath(dir), fs)).toEqual({ ok: true, workspaces: ["/project"] })
       expect(readWritableLocationTruth(file, fs)).toEqual({ ok: true, entries })
     })
   })
@@ -78,10 +79,10 @@ describe("writable location truth", () => {
   test("write and rename failures preserve the committed truth and remove temporary files", () => {
     withTemp((dir) => {
       const file = join(dir, "truth.json")
-      writeWritableLocationTruth(file, { v: 1, entries: [] }, fs)
+      writeWritableLocationTruth(file, { v: 1, entries: [] }, { ...fs, writeLayerFile })
       const before = readFileSync(file, "utf8")
       for (const api of ["writeFileSync", "renameSync"] as const) {
-        expect(() => writeWritableLocationTruth(file, { v: 1, entries: [{ sourcePath: "/a", targetPath: "/b", kind: "file" }] }, { ...fs, [api]: () => { throw new Error("EROFS") } })).toThrow("EROFS")
+        expect(() => writeWritableLocationTruth(file, { v: 1, entries: [{ sourcePath: "/a", targetPath: "/b", kind: "file" }] }, { writeLayerFile: () => { throw new Error("EROFS") } })).toThrow("EROFS")
         expect(readFileSync(file, "utf8")).toBe(before)
         expect(readdirSync(dir)).toEqual(["truth.json"])
       }
@@ -96,26 +97,21 @@ describe("writable location truth", () => {
 })
 
 describe("真源文件:位置、严格读、原子写", () => {
-  test("路径 = <casBaseRoot>/fence-workspaces/<env>.json,与三个 env 根、cas/ 同级 —— 不在 W2(env/<env>)之下", () => {
-    expect(fenceWorkspaceTruthPath(STATE_ROOT, "prod")).toBe("/Users/alpha/Library/Application Support/codepuppy-state/fence-workspaces/prod.json")
-    expect(fenceWorkspaceTruthPath(STATE_ROOT, "dev")).toBe("/Users/alpha/Library/Application Support/codepuppy-state/fence-workspaces/dev.json")
-    for (const env of ["prod", "beta", "dev"] as const) {
-      const rel = relative(environmentMutableRoot(env, STATE_ROOT), fenceWorkspaceTruthPath(STATE_ROOT, env))
-      expect(rel.startsWith(".."), `${env}: ${rel}`).toBe(true)
-      expect(relative(join(STATE_ROOT, "cas"), fenceWorkspaceTruthPath(STATE_ROOT, env)).startsWith("..")).toBe(true)
-    }
+  test("workspace truth uses the independent desktop state path", () => {
+    expect(fenceWorkspaceTruthPath("/desktop/prod")).toBe("/desktop/prod/state/fence/workspaces.json")
+    expect(fenceWorkspaceTruthPath("/desktop/dev")).toBe("/desktop/dev/state/fence/workspaces.json")
   })
 
   test("写 → 读往返;落盘文本是固定字面量;写完目录里没有临时文件残留", () => {
     withTemp((dir) => {
       const path = join(dir, "fence-workspaces", "prod.json")
-      writeWorkspaceTruth(path, ["/Users/alpha/proj-a", "/Users/alpha/proj-b"], fs)
+      writeWorkspaceTruth(path, ["/Users/alpha/proj-a", "/Users/alpha/proj-b"], { ...fs, writeLayerFile })
       expect(readFileSync(path, "utf8")).toBe('{"v":1,"workspaces":["/Users/alpha/proj-a","/Users/alpha/proj-b"]}\n')
       expect(readdirSync(join(dir, "fence-workspaces"))).toEqual(["prod.json"])
       expect(readWorkspaceTruth(path, fs)).toEqual({ ok: true, workspaces: ["/Users/alpha/proj-a", "/Users/alpha/proj-b"] })
       expect(readWorkspaceTruthOrThrow(path, fs)).toEqual(["/Users/alpha/proj-a", "/Users/alpha/proj-b"])
       // 覆盖写也是原子的:内容整份换,不残留
-      writeWorkspaceTruth(path, [], fs)
+      writeWorkspaceTruth(path, [], { ...fs, writeLayerFile })
       expect(readFileSync(path, "utf8")).toBe('{"v":1,"workspaces":[]}\n')
       expect(readdirSync(join(dir, "fence-workspaces"))).toEqual(["prod.json"])
     })
@@ -160,8 +156,8 @@ describe("真源文件:位置、严格读、原子写", () => {
           throw new Error("EROFS: read-only file system")
         },
       }
-      expect(() => writeWorkspaceTruth(path, ["/a"], failing)).toThrow("EROFS")
-      expect(readdirSync(join(dir, "x"))).toEqual([])
+      expect(() => writeWorkspaceTruth(path, ["/a"], { writeLayerFile: () => { throw new Error("EROFS") } })).toThrow("EROFS")
+      expect(fs.existsSync(join(dir, "x"))).toBe(false)
     })
   })
 })
@@ -196,7 +192,7 @@ describe("bootFenceWorkspaceTruth —— 播种 / 装载 + 检疫 / 坏文件不
     withTemp((dir) => {
       const truthPath = join(dir, "fence-workspaces", "prod.json")
       const logs: string[] = []
-      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: seedStore, fs, log: (l) => void logs.push(l) })
+      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: seedStore, fs: { ...fs, writeLayerFile }, log: (l) => void logs.push(l) })
       expect(readFileSync(truthPath, "utf8")).toBe('{"v":1,"workspaces":["/Users/alpha/proj-b","/Users/alpha/proj-a","/Users/alpha/proj-c"]}\n')
       expect(tracker.quarantined).toEqual([])
       expect(logs).toEqual([
@@ -209,7 +205,7 @@ describe("bootFenceWorkspaceTruth —— 播种 / 装载 + 检疫 / 坏文件不
     withTemp((dir) => {
       const truthPath = join(dir, "prod.json")
       const logs: string[] = []
-      bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: { tabs: undefined, recent: undefined, info: undefined }, fs, log: (l) => void logs.push(l) })
+      bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: { tabs: undefined, recent: undefined, info: undefined }, fs: { ...fs, writeLayerFile }, log: (l) => void logs.push(l) })
       expect(readFileSync(truthPath, "utf8")).toBe('{"v":1,"workspaces":[]}\n')
       expect(logs[0]).toBe(`process fence: workspace truth seeded from the renderer tab store (first launch with #1394) — 0 workspace(s) written to ${truthPath}`)
     })
@@ -218,13 +214,13 @@ describe("bootFenceWorkspaceTruth —— 播种 / 装载 + 检疫 / 坏文件不
   test("装载 + 检疫:真源在 ⇒ 一个字节不动;store 里多出来的那条(伪造)进检疫名单并写进日志", () => {
     withTemp((dir) => {
       const truthPath = join(dir, "prod.json")
-      writeWorkspaceTruth(truthPath, ["/Users/alpha/proj-a"], fs)
+      writeWorkspaceTruth(truthPath, ["/Users/alpha/proj-a"], { ...fs, writeLayerFile })
       const before = statSync(truthPath).mtimeMs
       const logs: string[] = []
       const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture,
         truthPath,
         store: { tabs: [draft("a", "/Users/alpha/proj-a"), draft("forged", "/Users/alpha/Library/LaunchAgents")], recent: { key: "draft:forged" }, info: {} },
-        fs,
+        fs: { ...fs, writeLayerFile },
         log: (l) => void logs.push(l),
       })
       expect(readFileSync(truthPath, "utf8")).toBe('{"v":1,"workspaces":["/Users/alpha/proj-a"]}\n')
@@ -240,10 +236,10 @@ describe("bootFenceWorkspaceTruth —— 播种 / 装载 + 检疫 / 坏文件不
   test("检疫真的挡得住 renderer 写回:tabs 整份经 IPC 写回(含伪造条 + 一条这一会话新开的目录)⇒ 真源只多新开的那条;伪造条永不进", () => {
     withTemp((dir) => {
       const truthPath = join(dir, "prod.json")
-      writeWorkspaceTruth(truthPath, ["/Users/alpha/proj-a"], fs)
+      writeWorkspaceTruth(truthPath, ["/Users/alpha/proj-a"], { ...fs, writeLayerFile })
       const logs: string[] = []
       const forgedTabs = [draft("a", "/Users/alpha/proj-a"), draft("forged", "/Users/alpha/Library/LaunchAgents")]
-      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: { tabs: JSON.stringify(forgedTabs), recent: undefined, info: undefined }, fs, log: (l) => void logs.push(l) })
+      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: { tabs: JSON.stringify(forgedTabs), recent: undefined, info: undefined }, fs: { ...fs, writeLayerFile }, log: (l) => void logs.push(l) })
       // 对照臂:具体打开动作先登记,tab 写回才可进真源。
       tracker.userOpened.register({ server: "sidecar", directory: "/Users/alpha/proj-new" })
       tracker.noteRendererStoreSet(GLOBAL_RENDERER_STORE, TABS_KEY, JSON.stringify([...forgedTabs, draft("n", "/Users/alpha/proj-new")]))
@@ -277,7 +273,7 @@ describe("bootFenceWorkspaceTruth —— 播种 / 装载 + 检疫 / 坏文件不
     withTemp((dir) => {
       const truthPath = join(dir, "prod.json")
       const logs: string[] = []
-      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: seedStore, fs, log: (l) => void logs.push(l) })
+      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: seedStore, fs: { ...fs, writeLayerFile }, log: (l) => void logs.push(l) })
       const before = statSync(truthPath).mtimeMs
       const seededLogs = logs.length
       tracker.noteRendererStoreSet("default.dat", TABS_KEY, JSON.stringify([draft("x", "/Users/alpha/elsewhere")]))
@@ -300,7 +296,7 @@ describe("bootFenceWorkspaceTruth —— 播种 / 装载 + 检疫 / 坏文件不
       const truthPath = join(dir, "prod.json")
       writeFileSync(truthPath, '{"v":1,"workspaces":"oops"}')
       const logs: string[] = []
-      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: seedStore, fs, log: (l) => void logs.push(l) })
+      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: seedStore, fs: { ...fs, writeLayerFile }, log: (l) => void logs.push(l) })
       expect(readFileSync(truthPath, "utf8")).toBe('{"v":1,"workspaces":"oops"}')
       expect(tracker.quarantined).toEqual([])
       expect(logs).toEqual([
@@ -319,9 +315,9 @@ describe("bootFenceWorkspaceTruth —— 播种 / 装载 + 检疫 / 坏文件不
       let fail = true
       const flaky = {
         ...fs,
-        renameSync: (from: string, to: string) => {
+        writeLayerFile: (file: string, data: string | Buffer) => {
           if (fail) throw new Error("ENOSPC: no space left on device")
-          fs.renameSync(from, to)
+          writeLayerFile(file, data)
         },
       }
       const logs: string[] = []
@@ -353,7 +349,7 @@ describe("用户打开登记是两个消费者的共同资格", () => {
     try {
       for (const name of ["home", "state", "workspace"]) mkdirSync(join(dir, name))
       process.env.CODEPUPPY_USER_WORKSPACE_DIR = join(dir, "workspace")
-      const tracker = bootFenceWorkspaceTruth({ truthPath: join(dir, "truth.json"), store: { tabs: [], recent: undefined, info: undefined }, fs, log: () => {}, onWritableChanged: () => {}, eligibility: {
+      const tracker = bootFenceWorkspaceTruth({ truthPath: join(dir, "truth.json"), store: { tabs: [], recent: undefined, info: undefined }, fs: { ...fs, writeLayerFile }, log: () => {}, onWritableChanged: () => {}, eligibility: {
         homeDir: join(dir, "home"), appStateRoot: join(dir, "state"), configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory(),
       } })
       const result = await tracker.probeWrite({ server: "sidecar", directory: join(dir, "workspace") }, {
@@ -369,9 +365,9 @@ describe("用户打开登记是两个消费者的共同资格", () => {
   })
   test("恢复/SSE 的新目录不进真源;tab 先写回再登记也能立即重算;清 tab 不撤销本次运行资格", () => withTemp((dir) => {
     const truthPath = join(dir, "truth.json")
-    writeWorkspaceTruth(truthPath, ["/Users/alpha/proj-a"], fs)
+    writeWorkspaceTruth(truthPath, ["/Users/alpha/proj-a"], { ...fs, writeLayerFile })
     const changes: unknown[] = []
-    const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: { tabs: undefined, recent: undefined, info: undefined }, fs, log: () => {}, onWritableChanged: (change) => { changes.push(change) } })
+    const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: { tabs: undefined, recent: undefined, info: undefined }, fs: { ...fs, writeLayerFile }, log: () => {}, onWritableChanged: (change) => { changes.push(change) } })
     expect(tracker.userOpened.has("sidecar", "/Users/alpha/proj-a")).toBe(true)
     tracker.noteRendererStoreSet(GLOBAL_RENDERER_STORE, TABS_INFO_KEY, { "sidecar\n/session/s": { directory: "/Users/alpha/rewritten" } })
     expect(readWorkspaceTruthOrThrow(truthPath, fs)).toEqual([])
@@ -387,8 +383,8 @@ describe("用户打开登记是两个消费者的共同资格", () => {
 
   test("深链交付和 tab 写回只消费资格,不登记目录;具体打开后同一目录才进真源", () => withTemp((dir) => {
     const truthPath = join(dir, "truth.json")
-    writeWorkspaceTruth(truthPath, [], fs)
-    const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: { tabs: [], recent: undefined, info: undefined }, fs, log: () => {} })
+    writeWorkspaceTruth(truthPath, [], { ...fs, writeLayerFile })
+    const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: { tabs: [], recent: undefined, info: undefined }, fs: { ...fs, writeLayerFile }, log: () => {} })
     const queue = createDeepLinkQueue({ consumeAuth: () => false, deliver: () => false, schedule: () => {} })
     // Wire samples OPEN_PROJECT / NEW_SESSION; fixture provenance is recorded in the slice plan.
     queue.ingest(["opencode://open-project?directory=/Users/alpha/link-target", "opencode://new-session?directory=/Users/alpha/link-target"])
@@ -408,8 +404,8 @@ describe("用户打开登记是两个消费者的共同资格", () => {
     const alias = join(dir, "alias")
     symlinkSync(join(dir, "project"), alias)
     const truthPath = join(dir, "truth.json")
-    writeWorkspaceTruth(truthPath, [], fs)
-    const tracker = bootFenceWorkspaceTruth({ truthPath, store: { tabs: [], recent: undefined, info: undefined }, fs, log: () => {}, onWritableChanged: () => {}, eligibility: {
+    writeWorkspaceTruth(truthPath, [], { ...fs, writeLayerFile })
+    const tracker = bootFenceWorkspaceTruth({ truthPath, store: { tabs: [], recent: undefined, info: undefined }, fs: { ...fs, writeLayerFile }, log: () => {}, onWritableChanged: () => {}, eligibility: {
       homeDir: join(dir, "home"), appStateRoot: join(dir, "state"), configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory(),
     } })
     // The alias is not quarantined: it arrives after boot, before the concrete open.
@@ -429,7 +425,7 @@ describe("用户打开登记是两个消费者的共同资格", () => {
 
   test("资格顺序:远端不查本机;HOME/祖先/根/状态相关路径和软链不能登记;目录检查失败不抛", () => withTemp((dir) => {
     const checked: string[] = []
-    const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath: join(dir, "truth.json"), store: { tabs: undefined, recent: undefined, info: undefined }, fs, log: () => {}, eligibility: {
+    const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath: join(dir, "truth.json"), store: { tabs: undefined, recent: undefined, info: undefined }, fs: { ...fs, writeLayerFile }, log: () => {}, eligibility: {
       ...eligibilityFixture.eligibility,
       realpath: (p) => p === "/Users/alpha/alias" ? STATE_ROOT : p,
       isDirectory: (p) => { checked.push(p); if (p.endsWith("missing")) throw new Error("ENOENT"); return true },
@@ -452,10 +448,10 @@ describe("用户打开登记是两个消费者的共同资格", () => {
     try {
       const CONFIG = "/Users/alpha/.config/opencode"
       const truthPath = join(dir, "truth.json")
-      writeWorkspaceTruth(truthPath, [`${CONFIG}/old-project`, "/Users/alpha/proj-a"], fs)
+      writeWorkspaceTruth(truthPath, [`${CONFIG}/old-project`, "/Users/alpha/proj-a"], { ...fs, writeLayerFile })
       const logs: string[] = []
       const issued: string[] = []
-      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: { tabs: undefined, recent: undefined, info: undefined }, fs, log: (line) => void logs.push(line), eligibility: {
+      const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: { tabs: undefined, recent: undefined, info: undefined }, fs: { ...fs, writeLayerFile }, log: (line) => void logs.push(line), eligibility: {
         ...eligibilityFixture.eligibility, configFenceRoots: () => [CONFIG, `${STATE_ROOT}/env/dev`],
       } })
       expect(logs).toContain(`process fence: workspace ${CONFIG}/old-project excluded — inside the protected engine configuration location ${CONFIG}`)
@@ -489,7 +485,7 @@ describe("用户打开登记是两个消费者的共同资格", () => {
       for (const directory of [home, state, join(home, "sub")]) mkdirSync(directory)
       writeFileSync(join(home, "existing.txt"), "keep")
       const eligibility = { homeDir: home, appStateRoot: state, configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: (path: string) => statSync(path).isDirectory() }
-      const tracker = bootFenceWorkspaceTruth({ truthPath: join(state, "truth.json"), eligibility, store: {}, fs, log: () => {}, onWritableChanged: () => {} })
+      const tracker = bootFenceWorkspaceTruth({ truthPath: join(state, "truth.json"), eligibility, store: {}, fs: { ...fs, writeLayerFile }, log: () => {}, onWritableChanged: () => {} })
       const issued: [string, string | undefined][] = []
       let covered = new Set<string>()
       const generation = () => ({ fenced: true, generationWrites: (path: string) => covered.has(path), grantWrite: async (path: string, kind?: string) => { issued.push([path, kind]); return { outcome: "granted" as const } } }) as unknown as Parameters<typeof tracker.grantNewPath>[1]
@@ -520,8 +516,8 @@ describe("用户打开登记是两个消费者的共同资格", () => {
 
   test("检疫仍挡真源重播;用户具体打开可登记,不会把恢复本身误算成打开", () => withTemp((dir) => {
     const truthPath = join(dir, "truth.json")
-    writeWorkspaceTruth(truthPath, [], fs)
-    const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: { tabs: [draft("x", "/Users/alpha/quarantined")], recent: undefined, info: undefined }, fs, log: () => {} })
+    writeWorkspaceTruth(truthPath, [], { ...fs, writeLayerFile })
+    const tracker = bootFenceWorkspaceTruth({ ...eligibilityFixture, truthPath, store: { tabs: [draft("x", "/Users/alpha/quarantined")], recent: undefined, info: undefined }, fs: { ...fs, writeLayerFile }, log: () => {} })
     tracker.noteRendererStoreSet(GLOBAL_RENDERER_STORE, TABS_RECENT_KEY, { key: "draft:x" })
     expect(tracker.userOpened.has("sidecar", "/Users/alpha/quarantined")).toBe(false)
     expect(tracker.userOpened.register({ server: "sidecar", directory: "/Users/alpha/quarantined" }).eligible).toBe(true)

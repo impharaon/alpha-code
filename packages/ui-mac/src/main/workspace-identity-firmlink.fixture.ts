@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import { resolveEngineStoragePaths } from "./engine-paths"
 // Electron Node's libc spelling is the input sample: Bun canonicalises firmlinks differently.
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, realpathSync } from "node:fs"
@@ -9,9 +10,9 @@ import { credentialLayout } from "./codepuppy-secret-files"
 const root = process.env.CODEPUPPY_IDENTITY_TEST_ROOT!
 const home = join(root, "home"), state = join(root, "state"), A = join(root, "A")
 const alternate = `/System/Volumes/Data${home}`
-const fs = { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }
-writeWorkspaceTruth(join(root, "firmlink-node.json"), [], fs)
-const tracker = await bootFenceWorkspaceTruth({ truthPath: join(root, "firmlink-node.json"), store: { tabs: [], recent: undefined, info: undefined }, fs, log: () => {}, onWritableChanged: () => {}, eligibility: { homeDir: home, appStateRoot: state, configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory() } })
+const fs = { writeLayerFile, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }
+writeWorkspaceTruth(join(root, "firmlink-node.json"), [], { ...fs, writeLayerFile })
+const tracker = await bootFenceWorkspaceTruth({ truthPath: join(root, "firmlink-node.json"), store: { tabs: [], recent: undefined, info: undefined }, fs: { ...fs, writeLayerFile }, log: () => {}, onWritableChanged: () => {}, eligibility: { homeDir: home, appStateRoot: state, configFenceRoots: () => [], realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory() } })
 const registered = await tracker.userOpened.register({ server: "sidecar", directory: alternate })
 let issues = 0
 const runtime = await tracker.probeWrite({ server: "sidecar", directory: alternate }, {

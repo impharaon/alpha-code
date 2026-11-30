@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument, configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { engineGlobalConfigDirectory } from "./engine-paths"
 import { writeMigrationRecord } from "./sovereignty-migration"
@@ -612,9 +614,9 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
       )
       // `#1392`:真源文件(<casBaseRoot>/custom-providers/dev.json,围栏写不到)里一条用户自己加的节点。
       writeCustomProviderTruth(
-        join(realpathSync(userDataPath), "codepuppy-state", "custom-providers", "dev.json"),
+        layoutPaths(userDataPath).customProviders,
         [{ id: "my-openai", name: "My OpenAI", compat: "openai", baseURL: "https://api.openai.com/v1", models: ["gpt-5.4"] }],
-        fs,
+        writeLayerFile,
       )
       // `#1667`(裁决 r3 第 2 条):用户加节点时同时存了 key(模型选择器的添加流程两样一起写)。没有 key 的节点不注入
       // (codepuppy-models.ts 的 hasUsableKey),出网放行跟着注入走,调不了的节点也就不放行 —— 去掉这把 key,下面
@@ -731,9 +733,9 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
       return { profile: start.fence!.profile, planned: logLines.find((l) => l.startsWith("process fence planned:")) ?? "" }
     }
     try {
-      const env = initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home })
-      const truthPath = fenceWorkspaceTruthPath(env.casBaseRoot, env.environment)
-      expect(truthPath).toBe(join(env.casBaseRoot, "fence-workspaces", "dev.json"))
+      const env = initCodePuppyEnvironment({ userDataPath: fenceUserData, isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home })
+      const truthPath = fenceWorkspaceTruthPath(env.userDataPath)
+      expect(truthPath).toBe(layoutPaths(env.userDataPath).workspaces)
       await run({ home, proj, forged, opened, truthPath, spawnProfile })
     } finally {
       setConfiguredEgressDestinations([])
@@ -760,7 +762,7 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
       // 启动 1(本票落地后的第一次):store 里只有用户真开过的 proj ⇒ 播种,日志一行
       store.set(TABS_KEY, JSON.stringify([draftP]))
       store.set(TABS_RECENT_KEY, JSON.stringify({ key: "draft:p" }))
-      bootFenceWorkspaceTruth({ eligibility: { homeDir: home, appStateRoot: join(home, "app-state"), configFenceRoots: () => [], realpath: fs.realpathSync.native, isDirectory: (path) => fs.statSync(path).isDirectory() }, onWritableChanged: () => {}, truthPath, store: readStore(), fs, log: (l) => void bootLogs.push(l) })
+      bootFenceWorkspaceTruth({ eligibility: { homeDir: home, appStateRoot: join(home, "app-state"), configFenceRoots: () => [], realpath: fs.realpathSync.native, isDirectory: (path) => fs.statSync(path).isDirectory() }, onWritableChanged: () => {}, truthPath, store: readStore(), fs: { ...fs, writeLayerFile }, log: (l) => void bootLogs.push(l) })
       expect(readFileSync(truthPath, "utf8")).toBe(`{"v":1,"workspaces":["${proj}"]}\n`)
       expect(bootLogs).toEqual([`process fence: workspace truth seeded from the renderer tab store (first launch with #1394) — 1 workspace(s) written to ${truthPath}: ${proj}`])
 
@@ -774,7 +776,7 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
 
       // 启动 2:真源在 ⇒ 装载 + 检疫;生产计划器算出的 profile:含用户真开过的、含 ~/code-puppy、不含伪造目录
       bootLogs.length = 0
-      const tracker = bootFenceWorkspaceTruth({ eligibility: { homeDir: home, appStateRoot: join(home, "app-state"), configFenceRoots: () => [], realpath: fs.realpathSync.native, isDirectory: (path) => fs.statSync(path).isDirectory() }, onWritableChanged: () => {}, truthPath, store: readStore(), fs, log: (l) => void bootLogs.push(l) })
+      const tracker = bootFenceWorkspaceTruth({ eligibility: { homeDir: home, appStateRoot: join(home, "app-state"), configFenceRoots: () => [], realpath: fs.realpathSync.native, isDirectory: (path) => fs.statSync(path).isDirectory() }, onWritableChanged: () => {}, truthPath, store: readStore(), fs: { ...fs, writeLayerFile }, log: (l) => void bootLogs.push(l) })
       expect(tracker.quarantined).toEqual([forged])
       expect(bootLogs[1]).toContain("quarantined for this session")
       const gen1 = await spawnProfile(4320)
@@ -798,7 +800,7 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
   test("`#1394` AC4② 端到端:同一条写进真源(只有 main 走得到的那条路)⇒ 生产计划器的 profile 含它;真源坏了 ⇒ 这一代只剩 ~/code-puppy 并说出原因", async () => {
     if (!darwin) return
     await withFenceHarness(async ({ home, proj, forged, truthPath, spawnProfile }) => {
-      writeWorkspaceTruth(truthPath, [proj, forged], fs)
+      writeWorkspaceTruth(truthPath, [proj, forged], { ...fs, writeLayerFile })
       expect(readWorkspaceTruth(truthPath, fs)).toEqual({ ok: true, workspaces: [proj, forged] })
       const gen = await spawnProfile(4322)
       expect(gen.profile).toContain(`(subpath "${proj}")`)
@@ -818,7 +820,7 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
   test("INT-safety R3:生产计划器收下运行内可写历史(不在真源也进 W1,经 stored 校验:换成软链的被排除),并把本代 W1 交回", async () => {
     if (!darwin) return
     await withFenceHarness(async ({ home, proj, opened, truthPath, spawnProfile }) => {
-      writeWorkspaceTruth(truthPath, [proj], fs)
+      writeWorkspaceTruth(truthPath, [proj], { ...fs, writeLayerFile })
       const rebound = join(home, "rebound")
       mkdirSync(join(home, "rebound-target"))
       symlinkSync(join(home, "rebound-target"), rebound)
@@ -838,7 +840,7 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
   test("I-58: the production planner's profile refuses copying a font into the prepared LibreOffice runtime; the render jobs stay writable", async () => {
     if (!darwin) return
     await withFenceHarness(async ({ home, spawnProfile }) => {
-      const documentRuntime = join(realpathSync(userDataPath), "fence-userData", "document-runtime")
+      const documentRuntime = join(realpathSync(userDataPath), "fence-userData", "runtimes", "document-runtime")
       const fonts = join(documentRuntime, "libreoffice", "darwin-arm64", "26.8.3", "LibreOffice", "Contents", "Resources", "fonts", "truetype")
       const job = join(documentRuntime, "jobs", "render-1", "font-cache")
       for (const directory of [fonts, job]) mkdirSync(directory, { recursive: true })

@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 // User-level remembered sites. Reading and validation have no filesystem writes; only main imports the writer.
 import { resolve } from "node:path"
 import type { AppEnvironment } from "./codepuppy-environment"
@@ -13,8 +14,8 @@ export function isEgressTimestamp(value: unknown): value is string {
 export type EgressGrantRecord = RememberedSite
 export type EgressGrantTruthRead = { ok: true; absent: boolean; sites: RememberedSite[] } | { ok: false; reason: string }
 
-export function egressGrantTruthPath(casBaseRoot: string, environment: AppEnvironment): string {
-  return resolve(casBaseRoot, EGRESS_GRANTS_DIRNAME, `sites.${environment}.json`)
+export function egressGrantTruthPath(userDataPath: string): string {
+  return layoutPaths(userDataPath).egressSites
 }
 
 export function invalidEgressGrantList(entries: unknown): string | undefined {

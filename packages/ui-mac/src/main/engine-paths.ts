@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
 // `#1667`(#1662 L5,基线 §2.7、清点表 D1 / E3,裁决书 F7 ARCH-NOTE ③):引擎读哪个会话库、哪个全局配置目录,由 Code Puppy
 // 算、经 `start()` 的 `database.path` / `config.directory` 显式交给引擎 —— H1 下上游 CLI 宿主的推导
@@ -47,7 +48,7 @@ export function resolveEngineStoragePaths(input: { packaged: boolean; channel: B
 }
 
 export function engineGlobalConfigDirectory(userDataPath: string): string {
-  return join(userDataPath, USER_DATA_LAYOUT.engineState, "engine-global")
+  return layoutPaths(userDataPath).engineGlobal
 }
 
 let mainStorage: Readonly<EngineStoragePaths> | undefined

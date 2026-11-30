@@ -90,11 +90,11 @@ const ROOTS: DataClear.ClearRoots = {
 
 function seed(): MemFs {
   const fs = new MemFs()
-  fs.addFile("/ud/codepuppy-auth.json", 100)
-  fs.addFile("/ud/codepuppy-byok-keys.json", 50)
-  fs.addFile("/ud/codepuppy-secrets/CODEPUPPY_API_KEY", 20)
-  fs.addFile("/ud/codepuppy-mcp-secrets/feishu/APP_SECRET", 20)
-  fs.addFile("/ud/codepuppy.env", 30)
+  fs.addFile("/ud/credentials/auth.json", 100)
+  fs.addFile("/ud/credentials/byok-keys.json", 50)
+  fs.addFile("/ud/credentials/secrets/CODEPUPPY_API_KEY", 20)
+  fs.addFile("/ud/credentials/mcp/feishu/APP_SECRET", 20)
+  fs.addFile("/ud/credentials/codepuppy.env", 30)
   fs.addFile("/ud/opencode.settings", 5)
   fs.addFile("/ud/logs/main.log", 1000)
   fs.addFile("/ud/codepuppy-db-backups/opencode-backup-1.db", 5000)
@@ -117,6 +117,8 @@ describe("planClear · credentials", () => {
       "secret-files",
       "mcp-secrets",
       "codepuppy-env",
+      "package-secrets",
+      "connector-secrets",
       "engine-auth",
       "engine-mcp-auth",
     ])
@@ -136,8 +138,8 @@ describe("planClear · credentials", () => {
     expect(engineAuth?.outcome).toBe("ok")
     expect(fs.deps().exists("/home/.local/share/codepuppy/dev/opencode/auth.json")).toBe(false)
     // 非 shared 凭证已删
-    expect(fs.deps().exists("/ud/codepuppy-auth.json")).toBe(false)
-    expect(fs.deps().exists("/ud/codepuppy-secrets")).toBe(false)
+    expect(fs.deps().exists("/ud/credentials/auth.json")).toBe(false)
+    expect(fs.deps().exists("/ud/credentials/secrets")).toBe(false)
   })
 })
 
@@ -307,7 +309,7 @@ describe("executeClear · 守卫与失败语义", () => {
     const plan = DataClear.planClear(deps, "data", ROOTS)
     const unknown: DataClear.FsDeps = { ...deps, realpath: (file) => (file === ROOTS.codepuppyGlobal ? null : deps.realpath(file)) }
     expect(() => DataClear.executeClear(unknown, plan, ROOTS)).toThrow()
-    expect(deps.exists("/ud/codepuppy-auth.json")).toBe(true)
+    expect(deps.exists("/ud/credentials/auth.json")).toBe(true)
     expect(deps.exists(ROOTS.codepuppyGlobal)).toBe(true)
   })
 
@@ -332,7 +334,7 @@ describe("executeClear · 守卫与失败语义", () => {
 
   test("单项 EACCES 失败不中断批次,逐项结果如实", () => {
     const fs = seed()
-    fs.failOn.add("/ud/codepuppy.env")
+    fs.failOn.add("/ud/credentials/codepuppy.env")
     const deps = fs.deps()
     const plan = DataClear.planClear(deps, "credentials", ROOTS)
     const results = DataClear.executeClear(deps, plan, ROOTS)

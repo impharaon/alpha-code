@@ -1,3 +1,4 @@
+import { configureUserDataPath } from "./user-data-path"
 // [#963] 自动化 IPC 的云端腿 —— 走**生产 handler** 的用户可观察判据。
 //
 // 链条:automations-delete / automations-save(automation-ipc.ts 里由 `ipcMain.handle` 真实注册的
@@ -36,6 +37,7 @@ import type { AutomationTask } from "../shared/automation-types"
 
 const BASE = "https://cloud.invalid"
 const ROOT = fs.mkdtempSync(join(os.tmpdir(), "codepuppy-963-"))
+configureUserDataPath(ROOT)
 
 const handlers = new Map<string, (...args: unknown[]) => unknown>()
 
@@ -118,7 +120,7 @@ function seed(id: string, cloudScheduleId: string): void {
   if (!w.ok) throw new Error(`seed failed: ${w.reason}`)
 }
 
-const onDisk = (id: string): boolean => fs.existsSync(join(ROOT, "automations", `${id}.json`))
+const onDisk = (id: string): boolean => fs.existsSync(join(ROOT, "state", "automations", `${id}.json`))
 
 test("云端已无该定时任务(404 无码)⇒ app 里删自动化成功,本地那条真的没了", async () => {
   wire.length = 0
@@ -226,7 +228,7 @@ test("[#994] 开关时云端状态更新被拒 ⇒ automations-toggle 的返回�
     code: "http-503",
   })
   // 云端没停掉 ⇒ 本地也不能显示成已停(否则用户以为关掉了,云端照跑照花钱)。按磁盘文件判。
-  const onDiskTask = JSON.parse(fs.readFileSync(join(ROOT, "automations", "auto-toggle-503.json"), "utf8")) as AutomationTask
+  const onDiskTask = JSON.parse(fs.readFileSync(join(ROOT, "state", "automations", "auto-toggle-503.json"), "utf8")) as AutomationTask
   expect(onDiskTask.enabled).toBe(true)
   expect(wire).toEqual([{ method: "PATCH", path: "/v1/cloud/schedules/sched_live_7" }])
 })

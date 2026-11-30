@@ -1,23 +1,12 @@
-// REQ-098 唯一环境映射(issue #190/#428)—— main 进程持有,renderer 零输入。
-//
-// App 运行环境(prod/beta/dev)只由两个构建事实推导:app.isPackaged + 构建渠道(OPENCODE_CHANNEL,
-// 打包时冻结,ADR-012)。由环境单向派生三件事,任何消费方不得自行再推:
-//   ① Registry 通道:prod → stable、beta → preview、dev → dev(preview 维持 ADR-012 休眠语义,
-//      #232 拍板 B:机制对齐、不承诺发布);
-//   ② updater feed channel:prod → latest(stable feed)、beta → beta(preview feed)、dev → 禁用;
-//   ③ 环境 mutable root(可变状态分域):<appData>/codepuppy-state/env/{prod,beta,dev};
-//      三根恒为兄弟,共享 CAS 落 <appData>/codepuppy-state/cas。
-//
-// initCodePuppyEnvironment 在任何根消费方之前校验三根的词法与 canonical 身份,创建新拓扑后复验
-// endpoint 非 symlink 且 realpath 未漂移,最后才冻结快照并派生 CODEPUPPY_GLOBAL_DIR。旧全局根不迁移、
-// 不 dual-read；CODEPUPPY_GLOBAL_DIR 不再接受外部预置。unpackaged 可用 CODEPUPPY_ENV_BASE_DIR 做 base 级
-// 隔离；packaged onboarding 只接受 composition root 传入的内部临时 base。
-//
-// electron-free:isPackaged/channel/appData 由 index.ts 注入,单测零 mock。
+import { layoutPaths } from "./user-data-layout"
+import { configureUserDataPath } from "./user-data-path"
+// Channel/registry selection is process-owned. Current mutable paths are derived from the independent
+// desktop userData; initialization creates no filesystem topology. Legacy root parsing remains for
+// the S14 copy boundary and the extension modules replaced by S11-D.
 
 import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { CODEPUPPY_GITHUB_RELAY_HOST } from "../shared/codepuppy-config"
-import { lstatSync, mkdirSync, readdirSync, realpathSync, rmdirSync, statSync } from "node:fs"
+import { lstatSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from "node:path"
 export type AppEnvironment = "prod" | "beta" | "dev"
@@ -33,6 +22,7 @@ export type CodePuppyEnvironmentInfo = {
   packaged: boolean
   /** 本环境的可变状态根(config/receipts/grants/secret refs/enabled state 的分域落点)。 */
   mutableRoot: string
+  userDataPath: string
   /** 共享 canonical 基根(REQ-102:CAS 落 <casBaseRoot>/cas,三环境 mutable root 落 env/ 下)。 */
   casBaseRoot: string
   /** base 由 unpackaged override 或内部 onboarding 隔离参数提供。 */
@@ -85,6 +75,12 @@ export function environmentMutableRoot(env: AppEnvironment, baseRoot: string): s
  * 拓扑的文法只住在本文件:这里改了,上面那条也得跟着改。
  */
 export function environmentFromMutableRoot(mutableRoot: string): { environment: AppEnvironment; casBaseRoot: string } | undefined {
+  if (current?.mutableRoot === mutableRoot) return { environment: current.environment, casBaseRoot: current.casBaseRoot }
+  const published = tryCodePuppyBootstrap()
+  if (published?.paths.globalRoot === mutableRoot && published.registryChannel) {
+    const environment = published.registryChannel === "stable" ? "prod" : published.registryChannel === "preview" ? "beta" : "dev"
+    return { environment, casBaseRoot: layoutPaths(published.paths.userData).state }
+  }
   const root = normalize(mutableRoot)
   const envDir = dirname(root)
   if (basename(envDir) !== "env") return undefined
@@ -128,82 +124,36 @@ export type InitEnvironmentInput = {
   channel: BuildChannel
   /** Electron `app.getPath("appData")`；本模块不自行推导。 */
   appDataDir: string
+  userDataPath: string
   /** 默认 process.env；注入以便单测。 */
   env?: NodeJS.ProcessEnv
   /** 仅 composition root 内部生成的 base（packaged onboarding）；不读取环境变量。 */
   baseRoot?: string
   /** 仅用于退休根 denial；默认真实 home。 */
   homeDir?: string
-  /** 单测 seam：在完整预检后、单个缺失目录创建前注入 late collision。 */
-  beforeDirectoryCreate?: (directory: string) => void
 }
 
 /**
- * 启动早期调用一次；先完整校验并创建/复验新拓扑，随后才写派生 env 与冻结快照。
+ * 启动早期调用一次；校验规范 userData 后发布路径与环境快照，不创建旧共享拓扑。
  */
 export function initCodePuppyEnvironment(input: InitEnvironmentInput): CodePuppyEnvironmentInfo {
   if (current) return current
   const env = input.env ?? process.env
   if (env.CODEPUPPY_GLOBAL_DIR !== undefined) throw new Error("external CODEPUPPY_GLOBAL_DIR override is retired")
-  if (input.isPackaged && env.CODEPUPPY_ENV_BASE_DIR !== undefined)
-    throw new Error("packaged builds refuse external alpha base overrides")
-  if (input.baseRoot !== undefined && env.CODEPUPPY_ENV_BASE_DIR !== undefined)
-    throw new Error("multiple alpha base inputs are not allowed")
-
+  if (!input.userDataPath.trim() || !isAbsolute(input.userDataPath)) throw new Error("desktop userData requires an absolute path")
+  rejectTerminalSymlink(input.userDataPath, "desktop userData")
+  assertOutsideRetiredRoot([normalize(input.userDataPath)], input.homeDir ?? homedir(), false)
+  const userDataPath = prospectiveCanonical(input.userDataPath)
+  assertOutsideRetiredRoot([userDataPath], input.homeDir ?? homedir(), true)
+  const paths = layoutPaths(userDataPath)
   const environment = resolveAppEnvironment(input)
-  const externalBase = input.isPackaged ? undefined : env.CODEPUPPY_ENV_BASE_DIR
-  const requestedBase = input.baseRoot ?? externalBase ?? defaultCodePuppyBaseRoot(input.appDataDir)
-  if (!requestedBase.trim() || !isAbsolute(requestedBase)) throw new Error("alpha base must be a non-empty absolute path")
-
-  const lexicalBase = normalize(requestedBase)
-  rejectTerminalSymlink(lexicalBase, "alpha base")
-  const lexicalRoots = environmentRoots(lexicalBase)
-  assertSiblingRoots(Object.values(lexicalRoots), "lexical")
-  assertOutsideRetiredRoot([lexicalBase, ...Object.values(lexicalRoots)], input.homeDir ?? homedir(), false)
-
-  const baseRoot = prospectiveCanonical(lexicalBase)
-  const roots = environmentRoots(baseRoot)
-  const envRoot = join(baseRoot, "env")
-  assertSiblingRoots(Object.values(roots), "canonical")
-  if (Object.values(roots).some((root) => dirname(root) !== envRoot))
-    throw new Error("canonical environment roots must share the expected env parent")
-  assertOutsideRetiredRoot([baseRoot, ...Object.values(roots)], input.homeDir ?? homedir(), true)
-
-  // 先把全部 endpoint（含创建 base 所需的缺失父链）一次性预检完，再产生任何目录副作用。
-  // prospective canonical 必须逐字等于预期 endpoint；现存 endpoint 还必须是同路径的非链实目录。
-  const topology = [baseRoot, envRoot, ...Object.values(roots), join(baseRoot, "cas")]
-  const directories = [...new Set([...missingDirectoryChain(dirname(baseRoot)), ...topology])]
-  const preflight = new Map(directories.map((directory) => [directory, inspectExpectedDirectory(directory)]))
-  const created: Array<{ directory: string; identity: DirectoryIdentity }> = []
-  try {
-    for (const directory of directories) {
-      const expected = preflight.get(directory)!
-      if (expected) {
-        assertDirectoryIdentity(directory, expected)
-        continue
-      }
-      assertCanonicalDirectory(dirname(directory), dirname(directory))
-      input.beforeDirectoryCreate?.(directory)
-      mkdirSync(directory)
-      created.push({ directory, identity: directoryIdentity(directory) })
-    }
-    topology.forEach((directory) => assertCanonicalDirectory(directory, directory))
-  } catch (error) {
-    rollbackCreatedDirectories(created)
-    throw new Error("alpha environment topology initialization failed", { cause: error })
-  }
-
-  const mutableRoot = roots[environment]
-  env.CODEPUPPY_GLOBAL_DIR = mutableRoot
+  // Environment selection is pure. S14's copy and the layer owners create only their own directories.
+  configureUserDataPath(userDataPath)
+  env.CODEPUPPY_GLOBAL_DIR = paths.engine
   current = Object.freeze({
-    environment,
-    registryChannel: registryChannelFor(environment),
-    buildChannel: input.channel,
-    packaged: input.isPackaged,
-    mutableRoot,
-    casBaseRoot: baseRoot,
-    rootOverridden: input.baseRoot !== undefined || externalBase !== undefined,
-    updaterFeedChannel: updaterFeedChannelFor(environment),
+    environment, registryChannel: registryChannelFor(environment), buildChannel: input.channel,
+    packaged: input.isPackaged, mutableRoot: paths.engine, casBaseRoot: paths.state, userDataPath,
+    rootOverridden: false, updaterFeedChannel: updaterFeedChannelFor(environment),
   })
   return current
 }
@@ -229,11 +179,10 @@ export function resolveCodePuppyGlobalRoot(env: NodeJS.ProcessEnv = process.env,
 /** 高风险批次入口调用：冻结的 base、三环境根与 CAS endpoint 身份必须仍然完全一致。 */
 export function assertCodePuppyEnvironmentIdentity(): void {
   const info = getCodePuppyEnvironment()
-  const roots = environmentRoots(info.casBaseRoot)
-  ;[info.casBaseRoot, ...Object.values(roots), join(info.casBaseRoot, "cas")].forEach((root) =>
-    assertCanonicalDirectory(root, root),
-  )
-  if (roots[info.environment] !== info.mutableRoot) throw new Error("frozen alpha root mapping changed")
+  for (const root of [info.userDataPath, info.casBaseRoot, info.mutableRoot]) {
+    if (prospectiveCanonical(root) !== root) throw new Error("frozen desktop root identity changed")
+    rejectTerminalSymlink(root, "desktop state")
+  }
 }
 
 /** 三根恒为兄弟(见文件头③):当前环境之外的另外两根,固定序 prod → beta → dev。
@@ -251,76 +200,6 @@ export function siblingEnvironmentRoots(
 export function codepuppySiblingEnvironmentRoots(): Array<{ environment: AppEnvironment; root: string }> {
   const info = getCodePuppyEnvironment()
   return siblingEnvironmentRoots(info.environment, info.casBaseRoot)
-}
-
-function environmentRoots(baseRoot: string): Record<AppEnvironment, string> {
-  return {
-    dev: environmentMutableRoot("dev", baseRoot),
-    prod: environmentMutableRoot("prod", baseRoot),
-    beta: environmentMutableRoot("beta", baseRoot),
-  }
-}
-
-function assertCanonicalDirectory(directory: string, expected: string): void {
-  try {
-    const stat = lstatSync(directory)
-    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("endpoint is not a real directory")
-    if (normalize(realpathSync(directory)) !== normalize(expected)) throw new Error("canonical identity drifted")
-  } catch {
-    throw new Error("alpha root identity cannot be confirmed")
-  }
-}
-
-type DirectoryIdentity = { dev: number; ino: number }
-
-function inspectExpectedDirectory(directory: string): DirectoryIdentity | null {
-  if (prospectiveCanonical(directory) !== directory) throw new Error("alpha endpoint does not resolve to its expected path")
-  try {
-    return directoryIdentity(directory)
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return null
-    throw error
-  }
-}
-
-function directoryIdentity(directory: string): DirectoryIdentity {
-  const stat = lstatSync(directory)
-  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("endpoint is not a real directory")
-  if (normalize(realpathSync(directory)) !== normalize(directory)) throw new Error("canonical identity drifted")
-  return { dev: stat.dev, ino: stat.ino }
-}
-
-function assertDirectoryIdentity(directory: string, expected: DirectoryIdentity): void {
-  const actual = directoryIdentity(directory)
-  if (actual.dev !== expected.dev || actual.ino !== expected.ino) throw new Error("alpha endpoint identity changed after preflight")
-}
-
-function missingDirectoryChain(directory: string): string[] {
-  const missing: string[] = []
-  let cursor = directory
-  while (true) {
-    try {
-      directoryIdentity(cursor)
-      return missing.reverse()
-    } catch (error) {
-      if (errorCode(error) !== "ENOENT") throw error
-      const parent = dirname(cursor)
-      if (parent === cursor) throw new Error("alpha root identity cannot be confirmed", { cause: error })
-      missing.push(cursor)
-      cursor = parent
-    }
-  }
-}
-
-function rollbackCreatedDirectories(created: Array<{ directory: string; identity: DirectoryIdentity }>): void {
-  created.reverse().forEach(({ directory, identity }) => {
-    try {
-      assertDirectoryIdentity(directory, identity)
-      if (readdirSync(directory).length === 0) rmdirSync(directory)
-    } catch {
-      // 只回收仍为空且 inode 未变的本次创建目录；漂移或新内容一律保留。
-    }
-  })
 }
 
 function prospectiveCanonical(input: string): string {
@@ -358,13 +237,6 @@ function rejectTerminalSymlink(directory: string, label: string): void {
 function errorCode(error: unknown): unknown {
   if (!error || typeof error !== "object" || !("code" in error)) return undefined
   return error.code
-}
-
-function assertSiblingRoots(roots: string[], kind: string): void {
-  for (const root of roots)
-    for (const other of roots)
-      if (root !== other && related(root, other)) throw new Error(`${kind} environment roots overlap`)
-  if (new Set(roots).size !== roots.length) throw new Error(`${kind} environment roots alias`)
 }
 
 function assertOutsideRetiredRoot(candidates: string[], homeDir: string, canonical: boolean): void {

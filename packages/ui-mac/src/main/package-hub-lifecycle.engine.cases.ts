@@ -203,7 +203,7 @@ beforeAll(async () => {
   root = codepuppyBootstrap().paths.globalRoot
   const { initCodePuppyEnvironment, environmentFromMutableRoot } = await import("./codepuppy-environment")
   delete process.env.CODEPUPPY_GLOBAL_DIR
-  initCodePuppyEnvironment({
+  initCodePuppyEnvironment({ userDataPath: sandbox.root + "/userData",
     isPackaged: false,
     channel: "dev",
     appDataDir: sandbox.root,

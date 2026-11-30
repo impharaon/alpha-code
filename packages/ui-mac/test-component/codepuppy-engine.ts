@@ -1,3 +1,4 @@
+import { layoutPaths } from "../src/main/user-data-layout"
 import { resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "../src/main/engine-paths"
 import { normalizeEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
 import { readCredentialTable, credentialLayout } from "../src/main/codepuppy-secret-files"
@@ -248,12 +249,13 @@ export type Running = {
 export function codepuppyEngine(options: HostOptions) {
   const { sandbox, name } = options
   const userData = path.join(sandbox.root, `${name}-userdata`)
-  const globalRoot = path.join(sandbox.root, `${name}-state`, "codepuppy-state", "env", "dev")
+  const globalRoot = layoutPaths(userData).engine
   fs.mkdirSync(globalRoot, { recursive: true })
   // `#1698`:sidecar 在注入、装 ext 之前发布启动文档(R14):全局根、平台节点地址(这里指向模型桩)与平台凭据的 {file:} 引用(ext 的
   // 请求头每次现读它)、工具策略的账户分区、云 MCP 与 kill-switch 都经它到注入与 ext。引擎全局配置目录取 #1698 之前注入自己按环境
   // 推的那一个(XDG 沙箱下的 opencode;注入的 MCP 默认拒绝枚举它),各 cases 的写法不变。
   publishTestBootstrap({
+    registryChannel: "dev",
     globalRoot,
     userData,
     engineConfigDirectory: engineGlobalConfigDirectory(userData),

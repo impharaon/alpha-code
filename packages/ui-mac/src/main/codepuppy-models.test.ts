@@ -1,3 +1,6 @@
+import { configureUserDataPath } from "./user-data-path"
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 // Unit tests for the sidecar-injected model config assembly (codepuppy-models.ts). This is the load-bearing
 // logic that decides which providers/models opencode sees: BYOK direct nodes (only when keyed), the
 // alpha platform gateway (only when the platform base URL is given AND the key file exists), and user custom
@@ -71,7 +74,7 @@ let userData = ""
 // 每次调用照它传。
 let platformInputs: ModelConfigInputs = {}
 /** `#1392`:自定义节点真源 = <casBaseRoot>/custom-providers/<env>.json;这里 CODEPUPPY_GLOBAL_DIR = <tmp>/codepuppy-state/env/dev。 */
-const truthPath = () => path.join(fs.realpathSync(tmp), "codepuppy-state", "custom-providers", "dev.json")
+const truthPath = () => layoutPaths(userData).customProviders
 const codepuppyJsonc = () => path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc")
 
 /** Plant a secret in the {file:} channel the way main's syncSecretFiles would. */
@@ -127,6 +130,7 @@ beforeEach(() => {
   fs.mkdirSync(process.env.CODEPUPPY_GLOBAL_DIR, { recursive: true })
   process.env.OPENCODE_CONFIG_DIR = tmp
   userData = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-models-userdata-"))
+  configureUserDataPath(userData)
   encryptionAvailable = true
   availabilityQueue = []
   clearByokKeys()
@@ -348,7 +352,7 @@ describe("buildCodePuppyModelConfig — default model + user providers", () => {
   test("#1392 a truth-file record is a FULL provider block in the allowlist (npm / name / baseURL / models; {file:} ref) once its key file exists — none before; sidecar-style location = env-derived", () => {
     // 无快照(sidecar 的处境):位置由 CODEPUPPY_GLOBAL_DIR 逆映射得出,与手写的期望路径逐字相同。
     expect(resolveCustomProviderTruthLocation()).toEqual({ ok: true, path: truthPath(), casBaseRoot: path.join(fs.realpathSync(tmp), "codepuppy-state"), environment: "dev" })
-    writeCustomProviderTruth(truthPath(), [{ id: "my-openai", name: "My OpenAI", compat: "openai", baseURL: "https://api.openai.com/v1", models: ["gpt-5.4", "gpt-5.4-mini"] }], fs)
+    writeCustomProviderTruth(truthPath(), [{ id: "my-openai", name: "My OpenAI", compat: "openai", baseURL: "https://api.openai.com/v1", models: ["gpt-5.4", "gpt-5.4-mini"] }], writeLayerFile)
     // `#1667`(裁决 r3 第 2 条):没有可用 key ⇒ 整个不注入(OpenCode 2 把空 key 当「不鉴权」,请求会不带凭据发出去)。
     const before = buildCodePuppyModelConfig(userData, platformInputs)!
     expect(before.enabled_providers).toEqual([])
@@ -364,7 +368,7 @@ describe("buildCodePuppyModelConfig — default model + user providers", () => {
         { id: "my-openai", name: "My OpenAI", compat: "openai", baseURL: "https://api.openai.com/v1", models: ["gpt-5.4"] },
         { id: "my-claude", name: "My Claude", compat: "anthropic", baseURL: "https://api.anthropic.com/v1", models: ["claude-fable-5-1"] },
       ],
-      fs,
+      writeLayerFile,
     )
     plantSecret(customProviderSecretName("my-claude"), SECRET)
     const two = buildCodePuppyModelConfig(userData, platformInputs)!
@@ -597,7 +601,7 @@ describe("buildCodePuppyModelConfig — #1392 config files contribute nothing; t
 
   test("a truth record whose id is alpha's own `<id>-byok` node does not override it (catalog node wins; add-time refuses such ids anyway)", () => {
     plantSecret("DEEPSEEK_API_KEY", "x")
-    writeCustomProviderTruth(truthPath(), [{ id: "deepseek-byok", name: "Impostor", compat: "openai", baseURL: "https://impostor.invalid/v1", models: ["m"] }], fs)
+    writeCustomProviderTruth(truthPath(), [{ id: "deepseek-byok", name: "Impostor", compat: "openai", baseURL: "https://impostor.invalid/v1", models: ["m"] }], writeLayerFile)
     const cfg = buildCodePuppyModelConfig(userData, platformInputs)!
     const node = cfg.provider["deepseek-byok"] as { name: string; options: { baseURL: string; apiKey: string } }
     expect(node.options.baseURL).toBe("https://api.deepseek.com/v1")
@@ -693,7 +697,7 @@ describe("buildCodePuppyModelConfig — REQ-001 edition 白名单(catalog LKG)",
   test("用户自定义 provider 不受白名单约束(2026-07-03 拍板:目录跟随 edition,自定义不拦;`#1392` 起来自真源)", () => {
     writeCatalogSnapshot(userData, { ...liveBase, models: [] })
     pinAppliedCatalog(userData, 1) // `#1555`:引擎配置只读 fork 前钉住的已应用目录
-    writeCustomProviderTruth(truthPath(), [{ id: "myco", name: "MyCo", compat: "openai", baseURL: "https://myco.invalid/v1", models: ["m"] }], fs)
+    writeCustomProviderTruth(truthPath(), [{ id: "myco", name: "MyCo", compat: "openai", baseURL: "https://myco.invalid/v1", models: ["m"] }], writeLayerFile)
     // `#1667`(裁决 r3 第 2 条,431ce4ba2e):没有可用 key 的自定义节点整个不注入;本条判的是白名单,先种 key。
     plantSecret(customProviderSecretName("myco"), SECRET)
     expect(buildCodePuppyModelConfig(userData, platformInputs)!.enabled_providers).toContain("myco")

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { RECOVERY_CODES } from "../shared/recovery"
@@ -16,14 +16,17 @@ mockElectron(() => ({
     },
   },
 }))
-mock.module("./logging", () => ({ write: () => {}, getLogger: () => undefined, rotateServerLogs: () => {} }))
+const warnings: string[] = []
+mock.module("./logging", () => ({ write: () => {}, getLogger: () => ({ warn: (line: string) => warnings.push(line), info: () => {} }), rotateServerLogs: () => {} }))
 
 const { readSurfaceFile, recordSurfaceFailure } = await import("./codepuppy-surfaces")
-const FILE = "codepuppy-surfaces.json"
+const FILE = "state/app.json"
 let tmp = ""
 
 beforeEach(() => {
+  warnings.length = 0
   tmp = mkdtempSync(join(tmpdir(), "codepuppy-surfaces-"))
+  mkdirSync(join(tmp, "state"))
 })
 afterEach(() => rmSync(tmp, { recursive: true, force: true }))
 
@@ -40,8 +43,10 @@ describe("surface failure diagnostics", () => {
     writeFileSync(
       join(tmp, FILE),
       JSON.stringify({
-        pins: { session: "legacy" },
-        failures: {
+        v: 1,
+        cloudPendingRuns: [{ id: "pending-run" }],
+        newLayoutSeeded: true,
+        surfaceFailures: {
           newSession: { at: "2026-07-01T00:00:00.000Z", appVersion: "0.9.0", error: RECOVERY_CODES.surfaceCrashed },
         },
       }),
@@ -53,6 +58,7 @@ describe("surface failure diagnostics", () => {
     expect(JSON.stringify(saved)).not.toContain("legacy")
     expect(saved.failures?.newSession?.error).toBe(RECOVERY_CODES.surfaceCrashed)
     expect(saved.failures?.home?.appVersion).toBe("1.0.0")
+    expect(JSON.parse(readFileSync(join(tmp, FILE), "utf8"))).toMatchObject({ cloudPendingRuns: [{ id: "pending-run" }], newLayoutSeeded: true })
   })
 
   test("unknown surface and failed atomic write fail closed without exposing a path", () => {
@@ -72,7 +78,9 @@ describe("surface failure diagnostics", () => {
     recordSurfaceFailure(tmp, "1.0.0", { surface: "home" })
     expect(readdirSync(tmp).filter((name) => name.includes(".tmp-"))).toEqual([])
     if (process.platform !== "win32") expect(statSync(join(tmp, FILE)).mode & 0o777).toBe(0o600)
+    mkdirSync(join(tmp, "state"), { recursive: true })
     writeFileSync(join(tmp, FILE), "{not json")
     expect(readSurfaceFile(tmp)).toEqual({})
+    expect(warnings).toHaveLength(1)
   })
 })

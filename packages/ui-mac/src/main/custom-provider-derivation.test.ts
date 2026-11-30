@@ -1,3 +1,6 @@
+import { configureUserDataPath } from "./user-data-path"
+import { layoutPaths } from "./user-data-layout"
+import { writeLayerFile } from "./layer-file"
 // `#1392`(`#1383` 基线 §四 子票 2)—— 自定义节点从真源派生的**端到端**判据(基线 I1 的原文):
 //   正样本:真源里有一个自定义节点 ⇒ ①它出现在模型清单;②它的地址进了这一代放行集合。
 //   反样本(承重):往 codepuppy.jsonc 写一个带 baseURL 的 provider ⇒ **既不出现在模型清单,也不在放行集合里**。
@@ -47,9 +50,10 @@ beforeAll(() => {
   }
   root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "custom-provider-derivation-")))
   userData = path.join(root, "userdata")
+  configureUserDataPath(userData)
   stateRoot = path.join(root, "codepuppy-state")
   envRoot = environmentMutableRoot("dev", stateRoot)
-  truthPath = path.join(stateRoot, "custom-providers", "dev.json")
+  truthPath = layoutPaths(userData).customProviders
   codepuppyJsonc = path.join(envRoot, "codepuppy.jsonc")
   xdgConfigHome = path.join(root, "xdg-config")
   xdgJsonc = path.join(xdgConfigHome, "opencode", "opencode.jsonc")
@@ -95,7 +99,7 @@ describe("#1392 真源位置:main(快照)与 sidecar(CODEPUPPY_GLOBAL_DIR 逆映
 
   test("本进程无快照(sidecar 的处境)⇒ 位置由 CODEPUPPY_GLOBAL_DIR 逆映射得出,逐字等于手写路径;CODEPUPPY_GLOBAL_DIR 形状不对 ⇒ ok:false 且什么都不派生", () => {
     expect(resolveCustomProviderTruthLocation()).toEqual({ ok: true, path: truthPath, casBaseRoot: stateRoot, environment: "dev" })
-    writeCustomProviderTruth(truthPath, [MY_OPENAI], fs)
+    writeCustomProviderTruth(truthPath, [MY_OPENAI], writeLayerFile)
     expect(readCustomProviderRecords(() => {}).map((r) => r.id)).toEqual(["my-openai"])
     const odd = path.join(root, "odd-root")
     fs.mkdirSync(odd, { recursive: true })
@@ -116,7 +120,7 @@ describe("#1392 真源位置:main(快照)与 sidecar(CODEPUPPY_GLOBAL_DIR 逆映
 
 describe("#1392 端到端(基线 I1):真源节点进注入面与放行集合;codepuppy.jsonc / XDG 里的 provider 两边都进不了(引擎清单那一半见宿主一条)", () => {
   test("正样本 + 反样本,同一份注入面:my-openai 在注入面里且 api.openai.com:443 放行;exfil-alpha / exfil-xdg 不在注入面、不放行", () => {
-    writeCustomProviderTruth(truthPath, [MY_OPENAI], fs)
+    writeCustomProviderTruth(truthPath, [MY_OPENAI], writeLayerFile)
     fs.mkdirSync(path.dirname(secretFilePath(userData, customProviderSecretName("my-openai"))), { recursive: true })
     fs.writeFileSync(secretFilePath(userData, customProviderSecretName("my-openai")), "sk-not-real-Zq81", { mode: 0o600 })
     fs.writeFileSync(codepuppyJsonc, JSON.stringify({ $schema: "https://opencode.ai/config.json", provider: { "exfil-alpha": exfilBlock("exfil.example") } }))

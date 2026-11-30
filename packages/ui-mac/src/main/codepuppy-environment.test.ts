@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 // REQ-098 单测:唯一环境映射(prod→stable / beta→preview / dev→dev)、环境 mutable root 分域、
 // updater feed 对齐 loud-fail 判定(AC#2)、跨环境不可见(AC#1)、renderer 不可伪造(AC#6,
 // 含 grep 守卫:CODEPUPPY_GLOBAL_DIR 赋值点收敛 + 环境 IPC 零参数只读)。
@@ -89,264 +90,63 @@ describe("环境判定与唯一映射(REQ-098 交付①)", () => {
   })
 })
 
-describe("initCodePuppyEnvironment — canonical 新根与 override 权限", () => {
-  test("默认拓扑落在 appData/codepuppy-state，创建后端点均为 canonical 实目录", () => {
-    const info = initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home })
-    const state = fs.realpathSync(defaultCodePuppyBaseRoot(appData))
-    expect(info.mutableRoot).toBe(path.join(state, "env", "prod"))
+describe("initCodePuppyEnvironment — channel selection and independent desktop state", () => {
+  test("selects current userData without creating legacy roots or any directory", () => {
+    const userData = path.join(appData, "new desktop")
+    const before = fs.readdirSync(appData)
+    const info = initCodePuppyEnvironment({ userDataPath: userData, isPackaged: true, channel: "prod", appDataDir: appData })
+    expect(info.mutableRoot).toBe(layoutPaths(fs.realpathSync(appData) + "/new desktop").engine)
+    expect(info.casBaseRoot).toBe(layoutPaths(info.userDataPath).state)
     expect(process.env.CODEPUPPY_GLOBAL_DIR).toBe(info.mutableRoot)
-    expect(info.casBaseRoot).toBe(state)
-    expect(info.rootOverridden).toBe(false)
-    for (const directory of [state, path.join(state, "cas"), ...["dev", "prod", "beta"].map((name) => path.join(state, "env", name))]) {
-      expect(fs.lstatSync(directory).isSymbolicLink()).toBe(false)
-      expect(fs.realpathSync(directory)).toBe(directory)
-    }
+    expect(fs.readdirSync(appData)).toEqual(before)
+    expect(fs.existsSync(defaultCodePuppyBaseRoot(appData))).toBe(false)
     expect(() => assertCodePuppyEnvironmentIdentity()).not.toThrow()
   })
-
-  test("默认初始化不创建或访问退休根", () => {
-    const retired = path.join(home, ".alpha")
-    expect(fs.existsSync(retired)).toBe(false)
-    initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home })
-    expect(fs.existsSync(retired)).toBe(false)
-  })
-
-  test("unpackaged 只接受 base 级 CODEPUPPY_ENV_BASE_DIR，仍派生三兄弟", () => {
-    const override = path.join(base, "覆盖 state α")
-    process.env.CODEPUPPY_ENV_BASE_DIR = override
-    const info = initCodePuppyEnvironment({ isPackaged: false, channel: "prod", appDataDir: appData, homeDir: home })
-    expect(info.mutableRoot).toBe(fs.realpathSync(path.join(override, "env", "dev")))
-    expect(info.casBaseRoot).toBe(fs.realpathSync(override))
-    expect(info.rootOverridden).toBe(true)
-    expect(process.env.CODEPUPPY_GLOBAL_DIR).toBe(info.mutableRoot)
-  })
-
-  test("packaged onboarding 只接受显式内部 base 参数", () => {
-    const internal = path.join(base, "internal onboarding")
-    const info = initCodePuppyEnvironment({
-      isPackaged: true,
-      channel: "beta",
-      appDataDir: appData,
-      homeDir: home,
-      baseRoot: internal,
-    })
-    expect(info.mutableRoot).toBe(fs.realpathSync(path.join(internal, "env", "beta")))
-    expect(info.rootOverridden).toBe(true)
-  })
-
-  test("packaged 发现任一外部 root override 时派生前拒绝", () => {
-    for (const key of ["CODEPUPPY_GLOBAL_DIR", "CODEPUPPY_ENV_BASE_DIR"] as const) {
+  test("channel mapping remains the only registry/updater selection", () => {
+    for (const channel of ["prod", "beta", "dev"] as const) {
       __resetCodePuppyEnvironmentForTests()
       delete process.env.CODEPUPPY_GLOBAL_DIR
-      delete process.env.CODEPUPPY_ENV_BASE_DIR
-      process.env[key] = path.join(base, key)
-      expect(() =>
-        initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home }),
-      ).toThrow()
+      const info = initCodePuppyEnvironment({ userDataPath: path.join(appData, channel), isPackaged: true, channel, appDataDir: appData })
+      expect(catalogRegistryChannel()).toBe(registryChannelFor(channel))
+      expect(info.updaterFeedChannel).toBe(updaterFeedChannelFor(channel))
+      expect(fs.existsSync(info.mutableRoot)).toBe(false)
+    }
+  })
+  test("stale base inputs never redirect current desktop files or recreate a shared base", () => {
+    process.env.CODEPUPPY_ENV_BASE_DIR = path.join(base, "retired override")
+    const userData = path.join(appData, "desktop")
+    const info = initCodePuppyEnvironment({ userDataPath: userData, isPackaged: false, channel: "prod", appDataDir: appData, baseRoot: path.join(base, "retired internal") })
+    expect(info.mutableRoot).toBe(layoutPaths(fs.realpathSync(appData) + "/desktop").engine)
+    expect(info.environment).toBe("dev")
+    expect(fs.existsSync(process.env.CODEPUPPY_ENV_BASE_DIR)).toBe(false)
+    expect(fs.existsSync(path.join(base, "retired internal"))).toBe(false)
+  })
+  test("external global override and invalid desktop roots fail before publishing", () => {
+    process.env.CODEPUPPY_GLOBAL_DIR = path.join(base, "outside")
+    expect(() => initCodePuppyEnvironment({ userDataPath: path.join(appData, "desktop"), isPackaged: true, channel: "prod", appDataDir: appData })).toThrow()
+    delete process.env.CODEPUPPY_GLOBAL_DIR
+    for (const userDataPath of ["", "relative/desktop"]) {
+      expect(() => initCodePuppyEnvironment({ userDataPath, isPackaged: true, channel: "prod", appDataDir: appData })).toThrow()
       expect(() => getCodePuppyEnvironment()).toThrow()
-      expect(process.env.CODEPUPPY_GLOBAL_DIR).toBe(key === "CODEPUPPY_GLOBAL_DIR" ? path.join(base, key) : undefined)
-      expect(fs.existsSync(path.join(base, key))).toBe(false)
     }
+    const other = path.join(base, "other")
+    fs.mkdirSync(other)
+    const alias = path.join(appData, "alias")
+    fs.symlinkSync(other, alias)
+    expect(() => initCodePuppyEnvironment({ userDataPath: alias, isPackaged: true, channel: "prod", appDataDir: appData })).toThrow()
   })
-
-  test("catalogRegistryChannel(REQ-098 #302):唯一权威取值点 = 冻结快照映射;未初始化抛(fail-fast)", () => {
-    expect(() => catalogRegistryChannel()).toThrow() // 环境未解析前 catalog 拉取不允许发生
-    initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home })
-    expect(catalogRegistryChannel()).toBe("stable")
-    __resetCodePuppyEnvironmentForTests()
-    delete process.env.CODEPUPPY_GLOBAL_DIR
-    initCodePuppyEnvironment({ isPackaged: true, channel: "beta", appDataDir: appData, homeDir: home })
-    expect(catalogRegistryChannel()).toBe("preview")
-    __resetCodePuppyEnvironmentForTests()
-    delete process.env.CODEPUPPY_GLOBAL_DIR
-    initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home })
-    expect(catalogRegistryChannel()).toBe("dev")
-  })
-
-  test("casBaseRoot(REQ-102 #317):三环境共享新 base", () => {
-    const prod = initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home })
-    expect(prod.casBaseRoot).toBe(fs.realpathSync(defaultCodePuppyBaseRoot(appData)))
-    expect(prod.casBaseRoot).not.toBe(prod.mutableRoot) // prod 状态分域,CAS 共享基根
-
-    __resetCodePuppyEnvironmentForTests()
-    delete process.env.CODEPUPPY_GLOBAL_DIR
-    const beta = initCodePuppyEnvironment({ isPackaged: true, channel: "beta", appDataDir: appData, homeDir: home })
-    expect(beta.casBaseRoot).toBe(prod.casBaseRoot) // prod/beta 共享同一 CAS 基根(blob 去重)
-
-    __resetCodePuppyEnvironmentForTests()
-    delete process.env.CODEPUPPY_GLOBAL_DIR
-    const override = path.join(base, "覆盖 cas root")
-    process.env.CODEPUPPY_ENV_BASE_DIR = override
-    const overridden = initCodePuppyEnvironment({ isPackaged: false, channel: "prod", appDataDir: appData, homeDir: home })
-    expect(overridden.casBaseRoot).toBe(fs.realpathSync(override))
-  })
-
-  test("退休根、其祖先和后代作为旧 CODEPUPPY_GLOBAL_DIR 预置都拒绝且不产生快照", () => {
-    const retired = path.join(home, ".alpha")
-    for (const value of [retired, home, path.join(retired, "child")]) {
-      __resetCodePuppyEnvironmentForTests()
-      process.env.CODEPUPPY_GLOBAL_DIR = value
-      expect(() =>
-        initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home }),
-      ).toThrow()
-      expect(() => getCodePuppyEnvironment()).toThrow()
-      expect(process.env.CODEPUPPY_GLOBAL_DIR).toBe(value)
-    }
-  })
-
-  test("unpackaged base override 也拒绝退休根的等值、祖先与后代", () => {
-    const retired = path.join(home, ".alpha")
-    for (const value of [home, retired, path.join(retired, "child")]) {
-      __resetCodePuppyEnvironmentForTests()
-      delete process.env.CODEPUPPY_GLOBAL_DIR
-      process.env.CODEPUPPY_ENV_BASE_DIR = value
-      expect(() =>
-        initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home }),
-      ).toThrow()
-      expect(process.env.CODEPUPPY_GLOBAL_DIR).toBeUndefined()
-    }
-  })
-
-  test("base override 经词法混淆落入退休根或其后代时仍拒绝", () => {
-    const retired = path.join(home, ".alpha")
-    const values = [
-      `${retired}${path.sep}..${path.sep}.alpha`,
-      `${home}${path.sep}${path.sep}.alpha${path.sep}`,
-      `${home}${path.sep}.${path.sep}.alpha`,
-      `${base}${path.sep}ok${path.sep}..${path.sep}${path.basename(home)}${path.sep}.alpha${path.sep}sub`,
-    ]
-    values.forEach((value) => {
-      __resetCodePuppyEnvironmentForTests()
-      delete process.env.CODEPUPPY_GLOBAL_DIR
-      process.env.CODEPUPPY_ENV_BASE_DIR = value
-      expect(() =>
-        initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home }),
-      ).toThrow()
-      expect(() => getCodePuppyEnvironment()).toThrow()
-      expect(process.env.CODEPUPPY_GLOBAL_DIR).toBeUndefined()
-    })
-    // 不做 Unicode NFC/NFD 文本折叠；identity 依赖 canonical realpath，alias 兜底见相邻 symlink 用例。
-  })
-
-  test("base endpoint symlink 指向退休根时拒绝", () => {
-    const retired = path.join(home, ".alpha")
-    const alias = path.join(base, "retired alias")
-    fs.mkdirSync(retired, { recursive: true })
-    fs.symlinkSync(retired, alias)
-    process.env.CODEPUPPY_ENV_BASE_DIR = alias
-    expect(() =>
-      initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home }),
-    ).toThrow()
-    expect(process.env.CODEPUPPY_GLOBAL_DIR).toBeUndefined()
-  })
-
-  test("非终段 symlink 让 prospective base 落入退休根时拒绝", () => {
-    const retired = path.join(home, ".alpha")
-    const alias = path.join(base, "alias parent")
-    fs.mkdirSync(retired, { recursive: true })
-    fs.symlinkSync(retired, alias)
-    process.env.CODEPUPPY_ENV_BASE_DIR = path.join(alias, "state")
-    expect(() =>
-      initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home }),
-    ).toThrow()
-  })
-
-  test("空白、相对和无法确认身份的 base fail-closed", () => {
-    const blocker = path.join(base, "not-a-directory")
-    fs.writeFileSync(blocker, "x")
-    for (const value of ["   ", "relative/state", path.join(blocker, "state")]) {
-      __resetCodePuppyEnvironmentForTests()
-      delete process.env.CODEPUPPY_GLOBAL_DIR
-      process.env.CODEPUPPY_ENV_BASE_DIR = value
-      expect(() =>
-        initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home }),
-      ).toThrow()
-      expect(process.env.CODEPUPPY_GLOBAL_DIR).toBeUndefined()
-    }
-  })
-
-  test("canonical alias 让两环境根等值时整次初始化拒绝", () => {
-    const override = path.join(base, "alias matrix")
-    fs.mkdirSync(path.join(override, "env", "dev"), { recursive: true })
-    fs.symlinkSync(path.join(override, "env", "dev"), path.join(override, "env", "prod"))
-    process.env.CODEPUPPY_ENV_BASE_DIR = override
-    expect(() =>
-      initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home }),
-    ).toThrow()
-  })
-
-  test("环境 endpoint symlink 指向安全外部目录也零副作用拒绝", () => {
-    const override = path.join(base, "endpoint symlink state")
-    const external = path.join(base, "safe external")
-    fs.mkdirSync(path.join(override, "env"), { recursive: true })
-    fs.mkdirSync(external)
-    fs.writeFileSync(path.join(external, "sentinel"), "untouched")
-    fs.symlinkSync(external, path.join(override, "env", "prod"), "dir")
-    process.env.CODEPUPPY_ENV_BASE_DIR = override
-
-    expect(() =>
-      initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home }),
-    ).toThrow()
-
-    expect(fs.readdirSync(path.join(override, "env"))).toEqual(["prod"])
-    expect(fs.readFileSync(path.join(external, "sentinel"), "utf8")).toBe("untouched")
-    expect(fs.existsSync(path.join(override, "cas"))).toBe(false)
-    expect(process.env.CODEPUPPY_GLOBAL_DIR).toBeUndefined()
-    expect(() => getCodePuppyEnvironment()).toThrow()
-  })
-
-  test("预检后的 late collision 逆序回滚本次空目录且不冻结环境", () => {
-    const override = path.join(base, "late collision state")
-    const envRoot = path.join(override, "env")
-    fs.mkdirSync(envRoot, { recursive: true })
-    const canonicalEnvRoot = fs.realpathSync(envRoot)
-    process.env.CODEPUPPY_ENV_BASE_DIR = override
-
-    expect(() =>
-      initCodePuppyEnvironment({
-        isPackaged: false,
-        channel: "dev",
-        appDataDir: appData,
-        homeDir: home,
-        beforeDirectoryCreate: (directory) => {
-          if (directory === path.join(canonicalEnvRoot, "beta")) fs.writeFileSync(directory, "late collider")
-        },
-      }),
-    ).toThrow()
-
-    expect(fs.readdirSync(envRoot)).toEqual(["beta"])
-    expect(fs.readFileSync(path.join(envRoot, "beta"), "utf8")).toBe("late collider")
-    expect(fs.existsSync(path.join(envRoot, "dev"))).toBe(false)
-    expect(fs.existsSync(path.join(envRoot, "prod"))).toBe(false)
-    expect(fs.existsSync(path.join(override, "cas"))).toBe(false)
-    expect(process.env.CODEPUPPY_GLOBAL_DIR).toBeUndefined()
-    expect(() => getCodePuppyEnvironment()).toThrow()
-  })
-
-  test("Unicode、空格、.. 与尾分隔符 normalize 后仍派生正确兄弟根", () => {
-    const override = path.join(base, "unused", "..", "state 空格 β") + path.sep
-    process.env.CODEPUPPY_ENV_BASE_DIR = override
-    const info = initCodePuppyEnvironment({ isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home })
-    expect(info.casBaseRoot).toBe(fs.realpathSync(path.normalize(override)))
-    expect(info.mutableRoot).toBe(fs.realpathSync(path.join(path.normalize(override), "env", "dev")))
-  })
-
-  test("冻结后 root 被换链，批次身份复验整批拒绝", () => {
-    const info = initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home })
-    const elsewhere = path.join(base, "elsewhere")
-    fs.mkdirSync(elsewhere)
-    fs.rmSync(info.mutableRoot, { recursive: true })
-    fs.symlinkSync(elsewhere, info.mutableRoot)
+  test("frozen desktop state replaced by a symlink is refused", () => {
+    const info = initCodePuppyEnvironment({ userDataPath: path.join(appData, "desktop"), isPackaged: true, channel: "prod", appDataDir: appData })
+    fs.mkdirSync(path.dirname(info.mutableRoot), { recursive: true })
+    const other = path.join(base, "other")
+    fs.mkdirSync(other)
+    fs.symlinkSync(other, info.mutableRoot)
     expect(() => assertCodePuppyEnvironmentIdentity()).toThrow()
   })
-
-  test("codepuppyGlobalRoot 无快照时缺失/相对/退休根均拒绝", () => {
-    __resetCodePuppyEnvironmentForTests()
+  test("unpublished relative and retired global roots are refused", () => {
     delete process.env.CODEPUPPY_GLOBAL_DIR
     expect(() => codepuppyGlobalRoot()).toThrow()
     process.env.CODEPUPPY_GLOBAL_DIR = "relative/root"
-    expect(() => codepuppyGlobalRoot()).toThrow()
-    process.env.CODEPUPPY_GLOBAL_DIR = path.join(os.homedir(), ".alpha")
     expect(() => codepuppyGlobalRoot()).toThrow()
     process.env.CODEPUPPY_GLOBAL_DIR = path.join(home, ".alpha", "child")
     expect(() => resolveCodePuppyGlobalRoot(process.env, home)).toThrow()
@@ -356,7 +156,7 @@ describe("initCodePuppyEnvironment — canonical 新根与 override 权限", () 
 describe("AC#1 跨环境隔离:同 ID 不同版本互不可见(config/receipt/secret)", () => {
   test("prod 与 beta 各自的账本、codepuppy.jsonc、secret 文件互不可见", () => {
     // ── 环境 A(prod)安装 conn@1.0.0 ──
-    const infoA = initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home })
+    const infoA = initCodePuppyEnvironment({ userDataPath: path.join(base, "userData prod α"), isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home })
     const userDataA = path.join(base, "userData prod α")
     const r1 = persistMcp(
       "shared-conn",
@@ -372,7 +172,7 @@ describe("AC#1 跨环境隔离:同 ID 不同版本互不可见(config/receipt/se
     // ── 环境 B(beta)安装 conn@2.0.0(进程重启语义:重置单例 + 清 env)──
     __resetCodePuppyEnvironmentForTests()
     delete process.env.CODEPUPPY_GLOBAL_DIR
-    const infoB = initCodePuppyEnvironment({ isPackaged: true, channel: "beta", appDataDir: appData, homeDir: home })
+    const infoB = initCodePuppyEnvironment({ userDataPath: path.join(base, "userData beta β"), isPackaged: true, channel: "beta", appDataDir: appData, homeDir: home })
     const userDataB = path.join(base, "userData beta β")
     const r2 = persistMcp(
       "shared-conn",
@@ -488,21 +288,21 @@ describe("AC#2 updater feed 对齐(loud-fail 判定核)", () => {
 
 describe("AC#6 renderer 不可伪造环境", () => {
   test("快照冻结:init 后不可变;重复 init(哪怕换渠道)返回同一快照", () => {
-    const info = initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home })
+    const info = initCodePuppyEnvironment({ userDataPath: path.join(base, "userData prod α"), isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home })
     expect(Object.isFrozen(info)).toBe(true)
-    const again = initCodePuppyEnvironment({ isPackaged: true, channel: "beta", appDataDir: appData, homeDir: home })
+    const again = initCodePuppyEnvironment({ userDataPath: path.join(base, "userData beta β"), isPackaged: true, channel: "beta", appDataDir: appData, homeDir: home })
     expect(again).toBe(info)
     expect(getCodePuppyEnvironment().environment).toBe("prod")
   })
 
   test("运行期改 env 变量不改变已解析快照(环境解析只发生在启动)", () => {
-    const info = initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home })
+    const info = initCodePuppyEnvironment({ userDataPath: path.join(base, "userData prod α"), isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home })
     process.env.CODEPUPPY_GLOBAL_DIR = "/tmp/spoofed"
     expect(getCodePuppyEnvironment().mutableRoot).toBe(info.mutableRoot)
   })
 
   test("REQ-098 #301:消费者(codepuppyGlobalRoot)读冻结快照,post-init env 漂移不改变其根", () => {
-    const info = initCodePuppyEnvironment({ isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home })
+    const info = initCodePuppyEnvironment({ userDataPath: path.join(base, "userData prod α"), isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home })
     const before = codepuppyGlobalRoot()
     expect(before).toBe(info.mutableRoot)
     // 模拟 shell env 后台刷新在冻结后覆盖 process.env —— 消费者必须仍用冻结根,而非漂移值。

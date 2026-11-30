@@ -223,7 +223,7 @@ test("verified signed snapshot and Envelope secret prerequisite reach the restri
       requiresConfirmation: true,
     },
   ])
-  expect(existsSync(join(userData, "codepuppy-mcp-secrets"))).toBe(false)
+  expect(existsSync(join(userData, "credentials", "mcp"))).toBe(false)
 
   const result = await admit({
     ...intent,
@@ -241,8 +241,8 @@ test("verified signed snapshot and Envelope secret prerequisite reach the restri
   })
   expect(JSON.stringify(result)).not.toContain(secretCanary)
 
-  const secretFile = join(userData, "codepuppy-mcp-secrets", "generic-remote", "v-a1b2c3d4", "A_KEY")
-  expect(readdirSync(join(userData, "codepuppy-mcp-secrets", "generic-remote"))).toEqual(["v-a1b2c3d4"])
+  const secretFile = join(userData, "credentials", "mcp", "generic-remote", "v-a1b2c3d4", "A_KEY")
+  expect(readdirSync(join(userData, "credentials", "mcp", "generic-remote"))).toEqual(["v-a1b2c3d4"])
   expect(readFileSync(secretFile, "utf8")).toBe(secretCanary)
   expect(statSync(secretFile).mode & 0o777).toBe(0o600)
   const config = readFileSync(join(root, "codepuppy.jsonc"), "utf8")

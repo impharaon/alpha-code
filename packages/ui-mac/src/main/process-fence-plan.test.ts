@@ -8,7 +8,7 @@ import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { planConfigFence, planPackageManagerCaches, planUserWritableLocations, planProcessFence, planWritableLocations, planWriteApproval, type PlanProcessFenceDeps, type PlanProcessFenceInput } from "./process-fence-plan"
 import { writableLocationTruthPath } from "./process-fence-workspaces"
 import { SANDBOX_EXEC, trialCompileProfile } from "./process-fence-compile"
@@ -33,9 +33,9 @@ function withLocationDisk(run: (disk: { root: string; home: string; state: strin
   const home = join(root, "home")
   const state = join(root, "state")
   const protectedRoot = join(home, ".config", "opencode")
-  for (const dir of [home, state, protectedRoot]) mkdirSync(dir, { recursive: true })
+  for (const dir of [home, state, dirname(writableLocationTruthPath(state)), protectedRoot]) mkdirSync(dir, { recursive: true })
   try {
-    run({ root, home, state, protected: protectedRoot, truthPath: writableLocationTruthPath(state, "dev"), eligibility: { homeDir: home, appStateRoot: state, configFenceRoots: () => [protectedRoot], realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory(), stat: (path) => statSync(path, { bigint: true }) } })
+    run({ root, home, state, protected: protectedRoot, truthPath: writableLocationTruthPath(state), eligibility: { homeDir: home, appStateRoot: state, configFenceRoots: () => [protectedRoot], realpath: realpathSync.native, isDirectory: (path) => statSync(path).isDirectory(), stat: (path) => statSync(path, { bigint: true }) } })
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -259,6 +259,16 @@ describe("package manager cache planning", () => {
     platform: "darwin" as const, goInstallBin: null, xdgCacheHome: null, bunInstall: null, home: disk.home, userDataPath: join(disk.root, "userData"), configHome: join(disk.home, ".config"),
     appData: join(disk.home, "Library", "Application Support"), localAppData: join(disk.home, "Library", "Caches"),
     truthPath: disk.truthPath, eligibility: disk.eligibility,
+  })
+  test("the fixed application cache anchor contains state while user workspaces remain excluded", () => {
+    withLocationDisk((disk) => {
+      const input = inputFor(disk)
+      mkdirSync(join(input.userDataPath, "state"), { recursive: true })
+      input.eligibility = { ...input.eligibility, appStateRoot: join(input.userDataPath, "state") }
+      const plan = planPackageManagerCaches(input)
+      expect(plan.cacheEnv.GOCACHE).toBe(join(input.userDataPath, "package-managers", "go", "build"))
+      expect(planWriteApproval(input.eligibility, { absolute: input.userDataPath, directory: disk.home })).toMatchObject({ eligible: false, reason: "home-or-app-state" })
+    })
   })
   test("prepares and binds every cache before exposing one environment projection", () => {
     withLocationDisk((disk) => {

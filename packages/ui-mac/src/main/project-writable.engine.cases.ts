@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { resolveEngineStoragePaths } from "./engine-paths"
 // Backend leg of V3/V4/V5. Production main listener/registry/IPC, real native module and child
@@ -213,9 +214,9 @@ async function boot() {
 
 beforeAll(async () => {
   for (const directory of [A, B, C, D, E, join(run, "self-check-outside"), install, protectedHome, join(install, "home"), userData, join(run, "state/env/dev")]) mkdirSync(directory, { recursive: true })
-  writeWorkspaceTruth(truthPath, [A], { mkdirSync, writeFileSync, renameSync, rmSync })
+  writeWorkspaceTruth(truthPath, [A], { ...{ mkdirSync, writeFileSync, renameSync, rmSync }, writeLayerFile })
   tracker = bootFenceWorkspaceTruth({
-    truthPath, store: { tabs: [{ type: "draft", draftID: "a", server: "sidecar", directory: A }], recent: undefined, info: undefined }, fs: { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }, log: (line) => { log.push(line) },
+    truthPath, store: { tabs: [{ type: "draft", draftID: "a", server: "sidecar", directory: A }], recent: undefined, info: undefined }, fs: { ...{ readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }, writeLayerFile }, log: (line) => { log.push(line) },
     eligibility: { homeDir: protectedHome, appStateRoot: join(run, "state"), configFenceRoots: currentConfigFenceRoots, realpath: realpathSync.native, isDirectory: (directory) => { try { return readdirSync(directory) !== undefined } catch { return false } } },
     onWritableChanged: (change) => { record("changed", change); writable.invalidate(change); writable.observe(observation(change.directory)) },
   })
@@ -468,7 +469,7 @@ test("production planner and a new app start exclude a registered entry rebound 
   generation++
   useProductionPlanner = true
   await boot()
-  const fresh = await bootFenceWorkspaceTruth({ truthPath, store: { tabs: [{ type: "draft", draftID: "restored", server: "sidecar", directory }], recent: undefined, info: undefined }, fs: { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }, eligibility: { homeDir: protectedHome, appStateRoot: join(run, "state"), configFenceRoots: currentConfigFenceRoots, realpath: realpathSync.native, isDirectory: (path) => { try { return readdirSync(path) !== undefined } catch { return false } } }, log: (line) => { log.push(line) }, onWritableChanged: () => {} })
+  const fresh = await bootFenceWorkspaceTruth({ truthPath, store: { tabs: [{ type: "draft", draftID: "restored", server: "sidecar", directory }], recent: undefined, info: undefined }, fs: { ...{ readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }, writeLayerFile }, eligibility: { homeDir: protectedHome, appStateRoot: join(run, "state"), configFenceRoots: currentConfigFenceRoots, realpath: realpathSync.native, isDirectory: (path) => { try { return readdirSync(path) !== undefined } catch { return false } } }, log: (line) => { log.push(line) }, onWritableChanged: () => {} })
   const seeded = await fresh.userOpened.has("sidecar", directory)
   const result = await fresh.probeWrite({ server: "sidecar", directory }, listener)
   await write(directory, "planner-escape.txt")

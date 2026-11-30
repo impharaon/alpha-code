@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 // `#1391`(`#1383` 基线 §四 子票 1)—— 自定义节点记录的**真源**:读端。只有 main 写(custom-provider-truth-write.ts),任何进程可读。
 //
 // ── 为什么要有这份文件 ──────────────────────────────────────────────────────────
@@ -49,8 +50,8 @@ export type CustomProviderRecord = {
 }
 
 /** `<casBaseRoot>/custom-providers/<env>.json` —— 与 `env/`、`cas/`、`fence-workspaces/` 同级(见文件头)。 */
-export function customProviderTruthPath(casBaseRoot: string, environment: AppEnvironment): string {
-  return resolve(casBaseRoot, CUSTOM_PROVIDERS_DIRNAME, `${environment}.json`)
+export function customProviderTruthPath(userDataPath: string): string {
+  return layoutPaths(userDataPath).customProviders
 }
 
 export type CustomProviderTruthReadDeps = {

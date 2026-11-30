@@ -1,3 +1,4 @@
+import { writeLayerFile } from "./layer-file"
 import { execFile, spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { createReadStream, readFileSync, realpathSync, writeFileSync } from "node:fs"
@@ -13,7 +14,7 @@ import { ensurePinnedDirectory } from "./pinned-files"
 import type { PinnedFiles, PinnedFileId, EnsurePinnedFileResult } from "../../../util/src/codepuppy-pinned-files"
 import lock from "../../resources/connector-launchers/lock.json"
 import { videoBinaryTarget } from "../../scripts/video-runtime-artifacts"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { layoutPaths } from "./user-data-layout"
 
 const execute = promisify(execFile)
 import { CONNECTOR_LAUNCHER_BUILD_DIR } from "./connector-launcher-paths"
@@ -126,7 +127,7 @@ export async function populateLauncherTree(destination: string, archives: { uv: 
 export async function writeLauncherInventory(directory: string, platform: LauncherPlatform, form: LauncherBundle["form"], preparedFiles?: Record<string, string>) {
   const files = (await launcherFiles(directory)).filter((file) => file !== "runtime.json")
   const manifest: LauncherBundle = { schemaVersion: 1, platform, pinSet: launcherPinSet, form, files: Object.fromEntries(await Promise.all(files.map(async (file) => [file, await launcherFileDigest(join(directory, file))]))), ...(form === "archives" ? { preparedFiles } : {}) }
-  await writeFile(join(directory, "runtime.json"), JSON.stringify(manifest, null, 2) + "\n")
+  writeLayerFile(join(directory, "runtime.json"), JSON.stringify(manifest, null, 2) + "\n")
   await checkLauncherBundle(directory, platform)
   return manifest
 }
@@ -175,15 +176,15 @@ export async function checkLauncherBundle(directory: string, platform: LauncherP
 export function describeLauncherEnvironment(input: { bundleDirectory: string; userData: string; platform: LauncherPlatform; bundle: LauncherBundle; pins: PinnedFiles; packageManagerEnv: LauncherEnvironment["packageManagerEnv"]; declarations: Record<string, { command: readonly string[]; recipe?: readonly PinnedEntryRecipe[] }> }): LauncherEnvironment {
   if (input.bundle.platform !== input.platform || input.bundle.pinSet !== launcherPinSet) throw Error("launcher descriptor differs from bundle")
   const userData = realpathSync(input.userData)
-  const runtimeRoot = join(userData, USER_DATA_LAYOUT.connectorRuntime)
-  const root = input.bundle.form === "expanded" ? realpathSync(input.bundleDirectory) : join(userData, USER_DATA_LAYOUT.connectorLaunchers, launcherPinSet, input.platform)
+  const runtimeRoot = layoutPaths(userData).connectorRuntime
+  const root = input.bundle.form === "expanded" ? realpathSync(input.bundleDirectory) : join(layoutPaths(userData).connectorLaunchers, launcherPinSet, input.platform)
   const pin = input.pins.files.find((file) => file.family === "python" && file.target === input.platform)
   if (!pin) throw Error("launcher Python pin missing")
   const build = new URL(pin.originUrl).pathname.split("/").at(-2)!
   if (!/^\d{8}$/.test(build)) throw Error("launcher Python build is not pinned")
   const firstPartyCacheRoots = Object.fromEntries(Object.entries(input.declarations).filter(([, value]) => value.command.includes("{codepuppyCacheRoot}")).map(([id]) => {
     if (!id || id === "." || id === ".." || /[\\/\x00-\x1f:]/.test(id)) throw Error("invalid first-party declaration ID")
-    return [id, join(runtimeRoot, USER_DATA_LAYOUT.firstPartyCache, id)]
+    return [id, join(runtimeRoot, "first-party-cache", id)]
   }))
   const entries = launcherEntries(input.platform)
   return {

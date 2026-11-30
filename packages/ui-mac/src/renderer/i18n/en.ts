@@ -1664,6 +1664,8 @@ export const dict = {
   "codepuppy.autocomplete.groupAgent": "Assistants",
   "codepuppy.autocomplete.groupAdd": "Add",
   "codepuppy.autocomplete.groupFiles": "Files",
+  "codepuppy.autocomplete.groupMcpResources": "MCP resources",
+  "codepuppy.autocomplete.mcpResourceTemplate": "{{server}} · template, fill in the braces before sending",
   "codepuppy.autocomplete.groupExtensions": "Extensions",
   "codepuppy.autocomplete.descInit": "Initialize project guidance (generates AGENTS.md)",
   "codepuppy.autocomplete.descReview": "Review code changes (uncommitted / branch / PR)",

@@ -427,8 +427,14 @@ export const ROUTES: Translator<Opencode2Engine>["routes"] = {
   "GET /mcp": bind(async (context) => context.reply(toV1McpStatus((await context.api.mcp.list(at(context))).data))),
   "GET /experimental/resource": bind(async (context) => {
     const catalog = (await context.api.mcp.resource.catalog(at(context))).data
+    // I-02: a resource template is listed like a resource whose `uri` is the template (RFC 6570 `{…}` still to fill).
     return context.reply(
-      Object.fromEntries(catalog.resources.map((resource) => [`${resource.server}:${resource.uri}`, { ...resource, client: resource.server }])),
+      Object.fromEntries([
+        ...catalog.resources.map((resource) => [`${resource.server}:${resource.uri}`, { ...resource, client: resource.server }] as const),
+        ...catalog.templates.map(
+          (template) => [`${template.server}:${template.uriTemplate}`, { ...template, uri: template.uriTemplate, client: template.server }] as const,
+        ),
+      ]),
     )
   }),
   "GET /vcs": bind(async (context) => {

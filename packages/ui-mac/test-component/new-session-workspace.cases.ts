@@ -263,6 +263,17 @@ function projectsApi(projects: CodePuppyProject[]): CodePuppyProjectsApi {
         command: { list: async () => ({ data: commandListEntries }) },
         find: { files: async () => ({ data: [] }) },
         vcs: { status: async () => ({ data: [] }) },
+        // I-02:适配器的 GET /experimental/resource 形状(资源与模板同列,键 = 服务:URI)。
+        experimental: {
+          resource: {
+            list: async () => ({
+              data: {
+                "docs:docs://guide": { name: "guide", uri: "docs://guide", client: "docs" },
+                "docs:docs://records/{id}": { name: "record", uri: "docs://records/{id}", client: "docs" },
+              },
+            }),
+          },
+        },
         // #652 起会话内发送与首页 startChat 同走 v1 session.promptAsync。
         session: {
           abort: async () => {
@@ -1946,6 +1957,27 @@ describe("界面优化 BR-04:托盘与「+」菜单", () => {
       await flush()
       expect(menu(mounted.host), "文件弹窗没有打开").not.toBeNull()
       expect(mounted.host.querySelector(".a-comp-auto .a-comp-hint")?.textContent ?? "").toContain("@")
+    } finally {
+      mounted.dispose()
+    }
+  })
+
+  // I-02:红 = @ 列表不再列已连接 MCP 服务的资源 / 模板,或选中后插进去的不是「@服务:URI」。
+  test("@ 列表列出 MCP 资源与模板;点一条资源插入 @服务:URI", async () => {
+    const mounted = await mountedSession()
+    try {
+      const input = textarea(mounted.host)!
+      input.focus()
+      type(input, "读一下 @")
+      for (let i = 0; i < 20 && !sectionLabels(mounted.host).includes("MCP 资源"); i++) await flush()
+      expect(sectionLabels(mounted.host)).toContain("MCP 资源")
+      const rows = Array.from(mounted.host.querySelectorAll<HTMLButtonElement>(".a-comp-auto .a-auto-row"))
+      const guide = rows.find((row) => row.textContent?.includes("docs · docs://guide"))
+      expect(guide, "资源行").toBeTruthy()
+      expect(rows.some((row) => row.textContent?.includes("record") && row.textContent?.includes("模板"))).toBe(true)
+      guide!.click()
+      await flush()
+      expect(input.value).toBe("读一下 @docs:docs://guide ")
     } finally {
       mounted.dispose()
     }

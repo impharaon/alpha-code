@@ -76,7 +76,6 @@ function decode(input: unknown): PackageDecodeResult {
       const path = "/entries/" + index
       checkStructure(entry, "entry", path, errors)
       if (!record(entry)) return
-      if (!extensionName(entry.sourceName)) errors.push(error("bad-name", path + "/sourceName", "Invalid entry name"))
       if (!pluginRelativePath(entry.sourcePath)) errors.push(error("path-escape", path + "/sourcePath", "Entry path must be relative"))
       if (typeof entry.id === "string") {
         if (seen.has(entry.id)) errors.push(error("duplicate-entry", path + "/id", "Duplicate entry ID"))

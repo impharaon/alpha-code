@@ -437,7 +437,7 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
   return {
     package: {
       schema: "codepuppy.plugin-package.v2", provider: opencode ? "opencode" : codex ? "codex" : !manifest && files.has("SKILL.md") ? "skill" : "claude-code",
-      name: string(manifest?.name) ?? source.entryName ?? entries.find((entry) => entry.kind === "skill")?.sourceName ?? source.pluginPath?.split("/").at(-1) ?? "plugin",
+      name: packageName(string(manifest?.name) ?? source.entryName ?? entries.find((entry) => entry.kind === "skill")?.sourceName ?? source.pluginPath?.split("/").at(-1) ?? "plugin"),
       ...(typeof (manifest?.version ?? source.version) === "string" ? { version: String(manifest?.version ?? source.version) } : {}), ...(typeof manifest?.description === "string" ? { description: manifest.description } : {}),
       source, entries, secrets: [...needs.values()], options, defaults, diagnostics,
     },
@@ -445,8 +445,13 @@ function pluginDefinitions(files: ReadonlyMap<string, Uint8Array>, source: Sourc
   }
 }
 
-/** A registry definition has no plugin tree or executable installation step. */
-export function convertMcpServerDefinition(server: Json, source: Source, identity: PluginIdentity): ConvertedPlugin {
+function packageName(value: string): string {
+  return value.replace(/[^a-zA-Z0-9._-]/g, "-").replace(/^[^a-zA-Z0-9]+/, "").slice(0, 64) || "plugin"
+}
+
+/** Registry definitions are sanitized before their exact server.json bytes are materialized. */
+export function convertMcpServerDefinition(input: Json, source: Source, identity: PluginIdentity): ConvertedPlugin {
+  const server = structuredClone(input)
   const name = (object(server) ? string(server.name) : undefined) ?? source.serverName ?? "mcp"
   const sourceName = name.split("/").at(-1)!
   const id = "mcp:server.json#" + sourceName
@@ -455,21 +460,40 @@ export function convertMcpServerDefinition(server: Json, source: Source, identit
   const entries: EntryV2[] = []
   const diagnostics: Diagnostic[] = []
   const fieldText = (field: Record<string, unknown>, pointer: string, label: string): Text => {
-    const context: CredentialContext = { componentId: id, file: "server.json", pointer, sensitive: field.isSecret === true, needs, credentials, replace: () => {} }
+    const context: CredentialContext = { componentId: id, file: "server.json", pointer, sensitive: field.isSecret === true, needs, credentials, replace: value => { field.value = value; delete field.default } }
     const value = field.value ?? field.default
-    if (typeof value !== "string") return [{ secret: credentialNeed(label, context) }]
+    if (typeof value !== "string") {
+      const secret = credentialNeed(label, context)
+      context.replace("{secret:" + secret + "}")
+      return [{ secret }]
+    }
     if (!object(field.variables)) return credentialText(value, context)
     const parts: Text[number][] = []
+    const sanitized: string[] = []
     let offset = 0
     for (const match of value.matchAll(/\{([^{}]+)\}/g)) {
       if (match.index > offset) parts.push(...pluginText(value.slice(offset, match.index)))
+      sanitized.push(value.slice(offset, match.index))
       const variable = field.variables[match[1]!]
       const fallback = object(variable) ? string(variable.value ?? variable.default) : undefined
-      parts.push(...(fallback !== undefined ? credentialText(fallback, { ...context, sensitive: object(variable) && variable.isSecret === true }) : [{ secret: credentialNeed(match[1]!, context) }]))
+      let replacement = match[0]
+      if (fallback !== undefined && object(variable)) parts.push(...credentialText(fallback, { ...context, sensitive: context.sensitive || variable.isSecret === true, replace: value => {
+        replacement = value
+        variable.value = value
+        delete variable.default
+      } }))
+      if (fallback === undefined) {
+        const secret = credentialNeed(match[1]!, context)
+        parts.push({ secret })
+        replacement = "{secret:" + secret + "}"
+      }
+      sanitized.push(replacement)
       offset = match.index + match[0].length
     }
     if (!offset) return credentialText(value, context)
     if (offset < value.length) parts.push(...pluginText(value.slice(offset)))
+    sanitized.push(value.slice(offset))
+    context.replace(sanitized.join(""))
     return parts
   }
   if (object(server)) {
@@ -478,8 +502,9 @@ export function convertMcpServerDefinition(server: Json, source: Source, identit
       if (!URL.canParse(remote.url) || !["http:", "https:"].includes(new URL(remote.url).protocol)) continue
       if (remote.headers !== undefined && (!Array.isArray(remote.headers) || remote.headers.some((header) => !object(header) || typeof header.name !== "string"))) continue
       const headers = Object.fromEntries((Array.isArray(remote.headers) ? remote.headers as Record<string, Json>[] : []).map((header, headerIndex) => {
+        const bearer = header.isSecret === true && String(header.name).toLowerCase() === "authorization" && header.value === undefined
         const value = fieldText(header, "/remotes/" + index + "/headers/" + headerIndex + "/value", String(header.name))
-        return [header.name, header.isSecret === true && String(header.name).toLowerCase() === "authorization" && header.value === undefined ? ["Bearer ", ...value] : value]
+        return [header.name, bearer ? ["Bearer ", ...value] : value]
       }))
       entries.push({ kind: "mcp", id, sourcePath: "server.json", sourceName, transport: remote.type === "sse" ? "sse" : "http", url: [remote.url], headers,
         ...(!Object.keys(headers).some((key) => /authorization|token|secret|api[_-]?key|cookie/i.test(key)) && needs.size === 0 ? { oauth: mcpLogin(id, sourceName, remote.url) } : {}) })
@@ -503,9 +528,9 @@ export function convertMcpServerDefinition(server: Json, source: Source, identit
     }
   }
   if (!entries.length) diagnostics.push({ path: "server.json", code: "invalid-definition", message: "Registry definition has no expressible MCP connection" })
-  const bytes = new TextEncoder().encode(JSON.stringify(entries))
+  const bytes = new TextEncoder().encode(JSON.stringify(server))
   const tree: TreeNode[] = [{ kind: "file", path: "server.json", mode: 0o644, bytes: bytes.length, digest: sha256(bytes) }]
-  return { package: { schema: "codepuppy.plugin-package.v2", ...identity, requires: { kernelRevision: KERNEL_REVISION }, risk: { hostCode: false }, provider: "mcp-registry", name: sourceName,
+  return { package: { schema: "codepuppy.plugin-package.v2", ...identity, requires: { kernelRevision: KERNEL_REVISION }, risk: { hostCode: false }, provider: "mcp-registry", name: packageName(sourceName),
     ...(object(server) && typeof server.version === "string" ? { version: server.version } : {}),
     ...(object(server) && typeof server.description === "string" ? { description: server.description } : {}),
     source, materialization: "copy", tree, treeDigest: pluginTreeDigest(tree), entries, secrets: [...needs.values()], diagnostics }, replacements: new Map([["server.json", bytes]]), privateCredentials: credentials }

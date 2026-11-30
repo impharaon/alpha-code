@@ -42,7 +42,9 @@ export async function buildKernelTarball(outputPath?: string): Promise<string> {
   let offset = 0
   for (const part of parts) { tar.set(part, offset); offset += part.length }
   const target = resolve(outputPath ?? resolve(root, "dist", "codepuppy-kernel-" + manifest.version + ".tgz"))
-  await Bun.write(target, gzipSync(tar, { level: 9 }))
+  const gzip = gzipSync(tar, { level: 9 })
+  gzip[9] = 0xff // RFC 1952: unknown OS; do not encode the build machine's platform.
+  await Bun.write(target, gzip)
   return target
 }
 

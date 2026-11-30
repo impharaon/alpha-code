@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import lsp from "../../ui-mac/src/shared/host-extension-package-contract/testvectors/plugin-package-lsp-description.v1.json"
+import lsp from "../test/plugin-package-lsp-description.v1.json"
 import { KERNEL_REVISION, canonicalJson, decodePluginPackageV2, pluginTreeDigest, validPluginTree } from "./index"
 import { manifest } from "../test/fixture"
 
@@ -43,9 +43,9 @@ test("S17 host code file and sha512-pinned npm entries decode exactly", () => {
   const file = { kind: "opencode-plugin", id: "plugin:server", sourceName: "server", sourcePath: path, target: { kind: "file", entry: path }, options: { nested: [null, true, 1, "value"] } }
   const host = { ...value, entries: [file], risk: { hostCode: true } }
   expect(decodePluginPackageV2(host).ok).toBe(true)
-  const npm = { kind: "npm", package: "@example/server", version: "1.2.3", integrity: "sha512-aGVsbG8=" }
+  const npm = { kind: "npm", package: "@example/server", version: "1.2.3", integrity: "sha512-" + "a".repeat(86) + "==" }
   expect(decodePluginPackageV2({ ...host, entries: [{ ...file, target: npm }] }).ok).toBe(true)
-  for (const integrity of [undefined, "sha256-aGVsbG8=", "sha512-", 1])
+  for (const integrity of [undefined, "sha256-aGVsbG8=", "sha512-", "sha512-!", "sha512-a sha1-b", 1])
     expect(codes({ ...host, entries: [{ ...file, target: { ...npm, integrity } }] })).toContain("schema")
   expect(codes({ ...host, entries: [{ ...file, target: { ...npm, version: "^1.0.0" } }] })).toContain("schema")
   expect(codes({ ...host, entries: [{ ...file, target: { kind: "file", entry: "../server.ts" } }] })).toContain("path-escape")

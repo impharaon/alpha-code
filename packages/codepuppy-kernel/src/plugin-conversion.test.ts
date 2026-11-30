@@ -2,8 +2,13 @@ import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { captureFixture, captureStandardFixture, fixtureRoot } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
 import { canonicalJson, convertPluginTree, convertMcpServerDefinition, convertBundledPlugin, decodePluginPackageV2, pluginInstructionDefinition, sha256Hex } from "./index"
-import type { Json, PluginIdentity, Capture } from "./index"
+import type { Json, PluginIdentity, Capture, PluginPackageV2 } from "./index"
 import { manifest } from "../test/fixture"
+import githubRegistry from "../../ui-mac/test-fixtures/plugin-helper/registry/github-registry-version.json"
+import pypiRegistry from "../../ui-mac/test-fixtures/plugin-helper/registry/pypi-registry-version.json"
+import { parseMarkdown } from "./markdown"
+import { ConfigMarkdown } from "../../core/src/config/markdown"
+import parity from "../test/converter-v1-parity.json"
 
 const identity: PluginIdentity = { id: "claude-code:fixture", ownership: { authored: "recorded upstream", curated: false, distributed: "third-party", supportTier: "community" } }
 
@@ -52,6 +57,76 @@ test("registry adapter supplies a valid sanitized tree and private credentials s
   expect(converted.package.materialization === "copy" && converted.package.tree[0]).toMatchObject({ bytes: bytes.length, digest: "sha256:" + sha256Hex(bytes) })
 })
 
+test("registry secret pointers resolve in the exact sanitized materialized definition", () => {
+  // Controlled credential variants of the recorded registry responses; no foreign format is invented.
+  const literal = "audit-regression-literal"
+  const remote = { ...githubRegistry.server, remotes: githubRegistry.server.remotes.map(remote => ({ ...remote,
+    headers: remote.headers.map(header => ({ ...header, value: "Bearer " + literal })),
+  })) }
+  const defaults = { ...githubRegistry.server, remotes: githubRegistry.server.remotes.map(remote => ({ ...remote,
+    headers: remote.headers.map(header => ({ ...header, default: literal })),
+  })) }
+  const variables = { ...githubRegistry.server, remotes: githubRegistry.server.remotes.map(remote => ({ ...remote,
+    headers: remote.headers.map(header => ({ ...header, value: "Bearer {token}", variables: { token: { isSecret: true, default: literal } } })),
+  })) }
+  const local = { ...pypiRegistry.server, packages: pypiRegistry.server.packages.map(pkg => ({ ...pkg,
+    environmentVariables: pkg.environmentVariables.map(env => ({ ...env, isSecret: true, value: literal })),
+  })) }
+  const command = { ...githubRegistry.server, remotes: [], packages: githubRegistry.server.packages.map(pkg => ({ ...pkg,
+    runtimeArguments: pkg.runtimeArguments.map(arg => ({ ...arg, isSecret: true, value: literal, variables: {} })),
+  })) }
+  for (const server of [githubRegistry.server, remote, defaults, variables, local, command]) {
+    const original = structuredClone(server)
+    const converted = convertMcpServerDefinition(server, { kind: "mcp-registry", locator: "https://registry.modelcontextprotocol.io" }, identity)
+    const bytes = converted.replacements.get("server.json")!
+    const materialized = JSON.parse(new TextDecoder().decode(bytes))
+    expect(materialized.name).toBe(server.name)
+    expect(new TextDecoder().decode(bytes)).not.toContain(literal)
+    expect(converted.package.secrets.length).toBeGreaterThan(0)
+    for (const need of converted.package.secrets) for (const target of need.targets) {
+      expect(target.file).toBe("server.json")
+      const value = target.pointer.slice(1).split("/").reduce((value, part) => value?.[part.replaceAll("~1", "/").replaceAll("~0", "~")], materialized)
+      expect(value).toContain("{secret:" + need.id + "}")
+    }
+    expect(converted.package.materialization === "copy" && converted.package.tree[0]).toMatchObject({ bytes: bytes.length, digest: "sha256:" + sha256Hex(bytes) })
+    expect(decodePluginPackageV2(converted.package)).toMatchObject({ ok: true })
+    expect(server).toEqual(original)
+  }
+})
+
+test("nested source command names remain raw and round-trip through V2", async () => {
+  const captured = await captureStandardFixture("claude:feature-dev")
+  const original = captured.materialization === "copy" && captured.nodes.find(node => node.path.startsWith("commands/") && node.path.endsWith(".md"))
+  if (!original) throw Error("Missing recorded command")
+  const source = new TextDecoder().decode(await captured.readFile(original.path))
+  const converted = await convertPluginTree(await captureStandardFixture("claude:feature-dev", { "commands/git/commit.md": source }), identity)
+  expect(converted.package.entries).toContainEqual(expect.objectContaining({ sourcePath: "commands/git/commit.md", sourceName: "git/commit" }))
+  expect(decodePluginPackageV2(JSON.parse(canonicalJson(converted.package)))).toEqual({ ok: true, value: converted.package })
+})
+
+test("Markdown unclosed and empty frontmatter match the v1 parser and conversion behavior", async () => {
+  const captured = await captureStandardFixture("claude:feature-dev")
+  const original = captured.materialization === "copy" && captured.nodes.find(node => node.path.startsWith("commands/") && node.path.endsWith(".md"))
+  if (!original) throw Error("Missing recorded command")
+  const source = new TextDecoder().decode(await captured.readFile(original.path))
+  const body = ConfigMarkdown.parse(source).content
+  const trimmed = body.replace(/^\n/, "")
+  for (const [header, expected] of [["---\nname: x\nbody", undefined], ["---\n---\n" + body, { data: {}, content: body }], ["---\r\n---\r" + trimmed, { data: {}, content: trimmed }]] as const) {
+    const parsed = ConfigMarkdown.parseOption(header)
+    expect(parsed && { data: parsed.data, content: parsed.content }).toEqual(expected)
+    expect(parseMarkdown(header)).toEqual(expected)
+    const converted = await convertPluginTree(await captureStandardFixture("claude:feature-dev", { [original.path]: header }), identity)
+    const entry = converted.package.entries.find(entry => entry.sourcePath === original.path)
+    if (expected) {
+      expect(entry?.kind).toBe("command")
+      expect(entry && "instruction" in entry && pluginInstructionDefinition(entry.instruction).body).toEqual([expected.content])
+    } else {
+      expect(entry).toBeUndefined()
+      expect(converted.package.diagnostics).toContainEqual(expect.objectContaining({ path: original.path, code: "invalid-definition" }))
+    }
+  }
+})
+
 test("bundled adapter decodes the in-memory appResources manifest", async () => {
   const value = { ...manifest(), provider: "bundled", source: { kind: "bundled", locator: "plugins/sample" } }
   const capture: Capture = { source: { kind: "folder", locator: "resources" }, materialization: "copy", nodes: [], readFile: async path => {
@@ -79,4 +154,30 @@ test("OpenCode npm adapter preserves the real registry version and sha512 integr
   const missing = await convertPluginTree({ ...capture, source: { ...capture.source, integrity: undefined } }, identity)
   expect(missing.package.entries).toEqual([])
   expect(missing.package.diagnostics).toContainEqual(expect.objectContaining({ code: "invalid-definition" }))
+  const scopedFiles = new Map(files)
+  scopedFiles.set("package.json", new TextEncoder().encode(JSON.stringify({ ...JSON.parse(new TextDecoder().decode(files.get("package.json")!)), name: "@scope/x" })))
+  const scoped = await convertPluginTree({ ...capture, source: { ...capture.source, locator: "@scope/x" },
+    nodes: [...scopedFiles].map(([path, bytes]) => ({ kind: "file", path, mode: 0o644, bytes: bytes.length, digest: `sha256:${sha256Hex(bytes)}` })), readFile: async path => scopedFiles.get(path)! }, identity)
+  expect(scoped.package.name).toBe("scope-x")
+  expect(scoped.package.entries).toContainEqual(expect.objectContaining({ sourceName: "@scope/x", target: expect.objectContaining({ package: "@scope/x" }) }))
+  expect(decodePluginPackageV2(JSON.parse(canonicalJson(scoped.package)))).toEqual({ ok: true, value: scoped.package })
+})
+
+test("recorded v1 converter parity covers Claude, Codex, OpenCode, registry, skill and bundled", async () => {
+  // Generated by the actual v1 converter at parity.producerCommit over the pinned shared captures.
+  // Keep the historical baselines after lane C removes that implementation; never regenerate from V2.
+  const digest = (value: PluginPackageV2) => sha256Hex(new TextEncoder().encode(canonicalJson({
+    ...Object.fromEntries(parity.fields.map(key => [key, value[key as keyof PluginPackageV2]])),
+    entries: value.entries.filter(entry => entry.kind !== "opencode-plugin"),
+    diagnostics: value.diagnostics.filter(item => item.code !== "native-js-plugin"),
+  })))
+  for (const name of ["claude:feature-dev", "claude:plugin-dev", "codex:temporal", "codex:openai-developers", "claude:hookify", "claude:pyright-lsp", "claude:learning-output-style"] as const)
+    expect(digest((await convertPluginTree(await captureStandardFixture(name), identity)).package), name).toBe(parity.samples[name])
+  expect(digest((await convertPluginTree(await captureFixture("superpowers", {}, "opencode"), identity)).package)).toBe(parity.samples.opencode)
+  const captured = await captureFixture("plugins/frontend-design")
+  expect(digest((await convertPluginTree({ ...captured, source: { kind: "folder", locator: "sample" }, nodes: captured.nodes.filter(node => node.path.endsWith("SKILL.md")) }, identity)).package)).toBe(parity.samples.skill)
+  for (const [name, server] of [["github-registry-version.json", githubRegistry.server], ["pypi-registry-version.json", pypiRegistry.server]] as const)
+    expect(digest(convertMcpServerDefinition(server, { kind: "mcp-registry", locator: "https://registry.modelcontextprotocol.io" }, identity).package), name).toBe(parity.samples[name])
+  const bundled = { ...manifest(), provider: "bundled", source: { kind: "bundled", locator: "plugins/sample" } }
+  expect(digest((await convertBundledPlugin({ source: { kind: "folder", locator: "resources" }, materialization: "copy", nodes: [], readFile: async () => new TextEncoder().encode(canonicalJson(bundled)) })).package)).toBe(parity.samples.bundled)
 })

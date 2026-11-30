@@ -12,6 +12,7 @@ test("tarball is deterministic and imports standalone with no node_modules", asy
   try {
     const first = await buildKernelTarball(join(directory, "first.tgz"))
     const second = await buildKernelTarball(join(directory, "second.tgz"))
+    expect((await Bun.file(first).bytes())[9]).toBe(0xff)
     expect(sha256Hex(await Bun.file(first).bytes())).toBe(sha256Hex(await Bun.file(second).bytes()))
     const consumer = join(directory, "consumer")
     await mkdir(consumer)

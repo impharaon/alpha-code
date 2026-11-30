@@ -17,7 +17,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
-import { applyEdits, format, modify, parse, type ParseError } from "jsonc-parser"
+import { applyEdits, findNodeAtLocation, format, modify, parse, parseTree, type ParseError } from "jsonc-parser"
 import catalog from "./codepuppy-models.json"
 import { byokEngineId, type CodePuppyModelCatalog, type ProviderAddressRejection, type ProviderInput, type ProviderResult } from "../shared/codepuppy-model-types"
 import { BYOK_ADAPTERS } from "./byok-adapters"
@@ -349,6 +349,12 @@ function writeKeyUnlocked(target: string, keyPath: string[], value: unknown): Co
     if (fs.existsSync(target)) text = fs.readFileSync(target, "utf8")
   } catch {
     return { ok: false, reason: "failed to read config" }
+  }
+  // Deleting a key path that is absent has nothing to delete; jsonc modify throws when its parent is missing (cf. #1381, MCP arm).
+  if (value === undefined) {
+    const errors: ParseError[] = []
+    const tree = parseTree(text, errors)
+    if (!errors.length && (!tree || findNodeAtLocation(tree, keyPath) === undefined)) return { ok: true }
   }
   try {
     const edits = modify(text, keyPath, value, { formattingOptions: { tabSize: 2, insertSpaces: true } })

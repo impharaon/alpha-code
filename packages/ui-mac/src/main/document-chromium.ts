@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import { mkdir, readFile, realpath, writeFile, rename } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
-import type { BrowserWindow, Session } from "electron"
+import type { BrowserWindow, NativeImage, Session } from "electron"
 import {
   DOCUMENT_WORK_DIR,
   isRenderRequest,
@@ -34,6 +34,11 @@ const mime: Record<string, string> = {
   woff2: "font/woff2",
   ttf: "font/ttf",
   otf: "font/otf",
+}
+/** capturePage returns device pixels (twice the CSS size on a 2x display); the page contract is CSS pixels on every machine. */
+function cssSized(image: NativeImage, width: number, height: number) {
+  const size = image.getSize()
+  return size.width === width && size.height === height ? image : image.resize({ width, height, quality: "best" })
 }
 const ready = `(async () => {
   await document.fonts.ready;
@@ -191,9 +196,13 @@ export async function renderDocumentChromium(
         await contents.executeJavaScript(
           "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))",
         )
-        const image = await contents.capturePage(
-          { x: 0, y: 0, width: Math.ceil(width), height: Math.ceil(height) },
-          { stayHidden: true, stayAwake: true },
+        const image = cssSized(
+          await contents.capturePage(
+            { x: 0, y: 0, width: Math.ceil(width), height: Math.ceil(height) },
+            { stayHidden: true, stayAwake: true },
+          ),
+          Math.ceil(width),
+          Math.ceil(height),
         )
         const output = input.request.outputPath!
         const directory = await realpath(dirname(output))
@@ -237,9 +246,13 @@ export async function renderDocumentChromium(
           const scroll = (await contents.executeJavaScript(
             `scrollTo(0, ${y}); new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(scrollY))))`,
           )) as number
-          const image = await contents.capturePage(
-            { x: 0, y: y - scroll, width: viewport.width, height: Math.min(viewport.height, height - y) },
-            { stayHidden: true, stayAwake: true },
+          const image = cssSized(
+            await contents.capturePage(
+              { x: 0, y: y - scroll, width: viewport.width, height: Math.min(viewport.height, height - y) },
+              { stayHidden: true, stayAwake: true },
+            ),
+            viewport.width,
+            Math.min(viewport.height, height - y),
           )
           const png = image.toPNG({ scaleFactor: 1 })
           const size = documentPngInfo(png)

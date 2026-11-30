@@ -319,7 +319,8 @@ export function createSecretMask(roots: ProtectedFiles.ProtectedRoots, credentia
         return result
       } catch {
         if (state) state.failed = true
-        const safe = hiddenMetadata(state, input.result.metadata)
+        // Design §5: the dynamic payload is replaced, the verified execution state stays (AC-08: the exit code remains visible).
+        const safe = { ...hiddenMetadata(state, input.result.metadata), ...shellRuntime(input.result.metadata, input.facts).fields }
         try {
           await finishProgress(state, true)
         } catch {

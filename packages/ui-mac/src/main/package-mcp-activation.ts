@@ -59,19 +59,30 @@ export function managedMcpNamesOf(root: string, id: string): string[] {
  * serially; a request during a run schedules exactly one rerun (coalesced); different names never wait for each
  * other. Every run reads its inputs when it starts — the published allow-set, the ledger and the loaded
  * Locations — and never the requester's intent, so the last run starts after the last publication.
+ * secrets design v3.6 §4.3.2: a run still waiting for its table acknowledgement is superseded by the rerun requested
+ * meanwhile — it abandons the wait and applies nothing, so a disable never waits behind it; its callers get the rerun's results.
  */
 export function createManagedMcpConvergence(deps: ManagedMcpConvergenceDeps) {
   const tails = new Map<string, Promise<unknown>>()
   const queued = new Map<string, Promise<PackageMcpActivationV1[]>>()
+  const running = new Map<string, (rerun: Promise<PackageMcpActivationV1[]>) => void>()
   const request = (name: string): Promise<PackageMcpActivationV1[]> => {
     const waiting = queued.get(name)
     if (waiting) return waiting
-    const run = (tails.get(name) ?? Promise.resolve()).then(() => {
+    // Boxed: resolving with the rerun's promise itself would adopt it and wait for this very round.
+    const superseded = Promise.withResolvers<{ rerun: Promise<PackageMcpActivationV1[]> }>()
+    const supersede = (rerun: Promise<PackageMcpActivationV1[]>) => superseded.resolve({ rerun })
+    const round = (tails.get(name) ?? Promise.resolve()).then(() => {
       queued.delete(name)
-      return converge(name, deps)
+      running.set(name, supersede)
+      return converge(name, deps, superseded.promise.then(() => undefined))
+    }).finally(() => {
+      if (running.get(name) === supersede) running.delete(name)
     })
+    const run = round.then((results) => results ?? superseded.promise.then((next) => next.rerun))
     queued.set(name, run)
-    const tail = run.catch(() => undefined)
+    running.get(name)?.(run)
+    const tail = round.catch(() => undefined)
     tails.set(name, tail)
     void tail.then(() => {
       if (tails.get(name) === tail) tails.delete(name)
@@ -83,7 +94,42 @@ export function createManagedMcpConvergence(deps: ManagedMcpConvergenceDeps) {
   }
 }
 
-async function converge(name: string, deps: ManagedMcpConvergenceDeps): Promise<PackageMcpActivationV1[]> {
+/**
+ * One round's inputs, read together and synchronously just before the acknowledgement it waits for (secrets design v3.6 §4.3.2 (b)):
+ * every value here was written, and its table push started, before the wait began; a later write belongs to the next round. Reads that
+ * fail stay failures of the Location that uses them, as when they were read there; the credential stores are read only for an
+ * enabled definition (a disable never opens a store) and fail only a definition that uses them (review R1 item 3).
+ */
+type RoundInputs = {
+  allowSet: ReturnType<typeof readPackageAllowSet>
+  leaf: () => ReturnType<typeof readMcpLeafStrict>
+  installed: () => ReturnType<typeof installedPluginDescription> | undefined
+  settings: () => ReturnType<typeof readInstalledPluginSettings> | undefined
+  credentials: () => ConnectorCredentials
+}
+function taken<T>(read: () => T): () => T {
+  try {
+    const value = read()
+    return () => value
+  } catch (error) {
+    return () => { throw error }
+  }
+}
+function roundInputs(name: string, enabled: boolean, graph: PackageGraphV1 | undefined, deps: ManagedMcpConvergenceDeps): RoundInputs {
+  const root = deps.root()
+  const storeKey = graph && pluginPackageStoreKey(graph)
+  return {
+    allowSet: readPackageAllowSet(root),
+    leaf: taken(() => readMcpLeafStrict(name)),
+    installed: taken(() => (storeKey ? installedPluginDescription(root, graph!) : undefined)),
+    settings: taken(() => (storeKey ? readInstalledPluginSettings(root, storeKey) : undefined)),
+    credentials: enabled ? taken(() => connectorCredentials(deps)) : () => { throw new Error("A disabled connector reads no credential") },
+  }
+}
+
+async function converge(name: string, deps: ManagedMcpConvergenceDeps, superseded: Promise<void>): Promise<PackageMcpActivationV1[] | undefined> {
+  let abandoned = false
+  void superseded.then(() => { abandoned = true })
   const directory = deps.directory()
   const state = readPackageLedgerStateV1(deps.root(), { sideEffectFree: true })
   if (!state.ok) return [{ directory, name, status: "unavailable", detail: "Package state could not be read" }]
@@ -95,17 +141,19 @@ async function converge(name: string, deps: ManagedMcpConvergenceDeps): Promise<
   const materialized = official && record?.desiredState === "enabled" ? settleOfficialConnectorCredential(official, "enabled") : true
   if (official && record?.desiredState === "enabled") await officialAvailabilityPublished()
   // secrets design v3.6 §4.3.2 (b): the engine gets an enabled definition's credentials only once the table holding them is
-  // registered; a disable or removal never waits (another name's acknowledgement must not delay a disconnect).
-  if (record?.desiredState === "enabled") await deps.credentialsPublished()
-  const allowSet = readPackageAllowSet(deps.root())
+  // registered, so this round applies only the inputs taken with the acknowledgement it waits for. A disable or removal never
+  // waits; a rerun requested meanwhile supersedes the wait and this round applies nothing.
+  const enabled = record?.desiredState === "enabled"
+  const inputs = roundInputs(name, enabled, graph, deps)
+  if (enabled) {
+    await Promise.race([deps.credentialsPublished(), superseded])
+    if (abandoned) return undefined
+  }
   let results: PackageMcpActivationV1[]
   try {
     const client = engineClient(await deps.awaitServer())
     const directories = [...new Set([directory, ...(await client.debug.location.list()).map((location) => location.directory)])]
-    // Read once per run, and only when some Location applies an enabled definition (a disable never opens a store).
-    let read: ConnectorCredentials | undefined
-    const credentials = () => (read ??= connectorCredentials(deps))
-    results = await Promise.all(directories.map((target) => applyAt(client, target, name, record, graph, allowSet, credentials, deps.root())))
+    results = await Promise.all(directories.map((target) => applyAt(client, target, name, record, graph, inputs)))
   } catch {
     results = [{ directory, name, status: "unavailable", detail: "Engine is unavailable; installed content is retained" }]
   }
@@ -122,10 +170,9 @@ async function applyAt(
   name: string,
   record: { desiredState: string } | undefined,
   graph: PackageGraphV1 | undefined,
-  allowSet: ReturnType<typeof readPackageAllowSet>,
-  credentials: () => ConnectorCredentials,
-  root: string,
+  inputs: RoundInputs,
 ): Promise<PackageMcpActivationV1> {
+  const credentials = inputs.credentials
   const location = { directory: target }
   try {
     const servers = (await client.mcp.list({ location })).data
@@ -133,15 +180,14 @@ async function applyAt(
     const project = projectDirectoryIdentity(target)
     if (!record) {
       if (listed) await client.experimental.mcp.remove({ server: name, location })
-    } else if (managedMcpAllowedHere(name, allowSet, project.status === "project" ? project.directory : undefined)) {
-      const leaf = readMcpLeafStrict(name)
+    } else if (managedMcpAllowedHere(name, inputs.allowSet, project.status === "project" ? project.directory : undefined)) {
+      const leaf = inputs.leaf()
       if (!leaf.ok || !leaf.value)
         return { directory: target, name, status: "unavailable", detail: "Installed connector definition is unavailable" }
       // The credential table is read only for a definition that references a file (review R1 item 3: one unreadable store entry must not
       // make a connector without credentials unavailable).
-      const storeKey = graph && pluginPackageStoreKey(graph)
-      const installed = storeKey ? installedPluginDescription(root, graph!) : undefined
-      const settings = storeKey && readInstalledPluginSettings(root, storeKey)
+      const installed = inputs.installed()
+      const settings = inputs.settings()
       const entry = installed && installed.description.entries.find(entry => entry.kind === "mcp" && installed.hostNames[entry.id] === name)
       const refs = collectMcpFileRefPaths(leaf.value)
       const bound = installed && settings && entry?.kind === "mcp" ? bindPluginMcp({ description: installed.description, entry, settings, pluginRoot: installed.pluginRoot, projectDir: target,
@@ -186,7 +232,7 @@ async function applyAt(
       else if (record.desiredState === "disabled" && packageAppliesAt(graph, target)) {
         // A skill/config reload can remove a runtime-only server. Keep its disabled
         // definition visible without resolving or opening any credential file.
-        const leaf = readMcpLeafStrict(name)
+        const leaf = inputs.leaf()
         const config = leaf.ok && leaf.value ? projectServerConfig(leaf.value) : undefined
         if (config) await client.experimental.mcp.add({ server: name, config: { ...config, disabled: true }, location })
       }

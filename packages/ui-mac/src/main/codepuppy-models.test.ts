@@ -1171,7 +1171,8 @@ describe("REQ-153 #1237:档位形状逐腿取自实打表;未实打的模型钉�
         },
       },
     })
-    const models = (engine.providers.p as { models: Record<string, { variants?: unknown }> }).models
+    const models = (engine.providers.p as { models: Record<string, { variants?: unknown; limit?: unknown }> }).models
+    for (const model of Object.values(models)) expect(model.limit).toEqual({ context: 0, output: 0 })
     expect(models.toggle!.variants).toEqual([
       { id: "关", body: { thinking: { type: "disabled" } } },
       { id: "开", body: { thinking: { type: "enabled" } } },

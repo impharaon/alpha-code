@@ -67,7 +67,7 @@ import {
 } from "../../../ext/src/context-injection"
 import { CODEPUPPY_AGENT_TEXT } from "./codepuppy-agents"
 import { CODEPUPPY_BEHAVIOR_MD } from "./codepuppy-behavior"
-import { injectCodePuppyConfig } from "./codepuppy-config-injection"
+import { UPSTREAM_ONLY_PLUGINS, injectCodePuppyConfig } from "./codepuppy-config-injection"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
 import { secretFilePath } from "./codepuppy-secret-files"
 import { CLOUD_MCP_SERVER_NAME, CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID, WITHHELD_CLOUD_MCP } from "./cloud-web-search"
@@ -449,7 +449,7 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
     for (const id of UI_MAC_REFERENCE_IDS) expect(CONTEXT_INJECTIONS.find((f) => f.id === id)?.kind, id).toBe("reference")
     expect(r.refs).toEqual(sorted(UI_MAC_REFERENCE_IDS))
     // 生产真的写了这些东西(证明「零点名」不是空跑):bundle 路径、平台 + BYOK provider、默认模型、代付态云 MCP 定义(带 {file:} 引用)
-    expect(r.after.plugins).toEqual([EXT_BUNDLE, "-opencode.config.compatibility"])
+    expect(r.after.plugins).toEqual([EXT_BUNDLE, "-opencode.config.compatibility", ...UPSTREAM_ONLY_PLUGINS.map((id) => `-${id}`)])
     expect(r.after.model).toBe(DEFAULT_MODEL)
     const allowed = (r.after.policies as Array<{ resource: string; effect: string }>).filter((p) => p.effect === "allow").map((p) => p.resource)
     expect(allowed).toEqual(expect.arrayContaining(["codepuppy", "deepseek-byok"]))

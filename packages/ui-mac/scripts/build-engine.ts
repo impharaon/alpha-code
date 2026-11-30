@@ -20,7 +20,6 @@ import { build } from "vite"
 import { mainConfig } from "../../cli/vite.node.config"
 import { nodeTarget } from "../../cli/src/node/target"
 import { collectNodeAssets, hashNodeAssets } from "../../cli/script/node-assets"
-import { bundledModelsSnapshot } from "../../core/script/models-snapshot"
 import { projectDirectoryAccessSource } from "../engine/file-access-transform"
 import { transformV1MigrationSource } from "../engine/v1-migration-transform"
 import { packageManagerScannerPlugin } from "./package-manager-build"
@@ -54,7 +53,10 @@ await Promise.all(
 const config = mainConfig({
   version,
   channel: "latest",
-  modelsSnapshot: await bundledModelsSnapshot(),
+  // I-46(INT-upstream-upgrade-readiness,owner U-21):不随包带 models.dev 目录(上游默认带 6,132 条)。空目录要显式给 ——
+  // 不给或给空串,上游的 raw-text 插件就读仓库里那份完整快照(cli/vite.node.config.ts 的 rawTextPlugin)。
+  // 引擎里读它的插件 opencode.models.dev 也已由注入的移除指令关掉(codepuppy-config-injection.ts 的 UPSTREAM_ONLY_PLUGINS)。
+  modelsSnapshot: "{}",
   assetHash: await hashNodeAssets(assets),
   target,
 })

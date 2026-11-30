@@ -1,6 +1,6 @@
 {
   "artifactPath": "packages/ui-mac/src/shared/host-extension-package-contract",
-  "artifactSha256": "254dee98bd8480cb55de26d1bbf85a8eb17cfd2b1dc3736bedeaf67b171f23c9",
+  "artifactSha256": "2f5a881bdc180f3338707ad057bf9fef2a88443dd76b163f078a3105193fa4c5",
   "files": [
     {
       "bytes": 25586,
@@ -18,9 +18,9 @@
       "sha256": "415dffc6993c776671848642daa795afc1cc5ec6bb38c1f224655e560fe7409a"
     },
     {
-      "bytes": 30860,
+      "bytes": 31337,
       "path": "plugin-package.ts",
-      "sha256": "ee73ac863ed35a98e78170ebc0cc4009866721f4d800e335abc70702d94927e2"
+      "sha256": "8e5be438e2f2298e7c899d2bbfa2926566244d97451cfd445e5a6c8d3996f4d4"
     },
     {
       "bytes": 884,
@@ -28,14 +28,14 @@
       "sha256": "48a0219dd28692f659d85471a8457491ec602efc56501181ee825944479c44dc"
     },
     {
-      "bytes": 101871,
+      "bytes": 105258,
       "path": "plugin-conversion.mjs",
-      "sha256": "4319857d7536141e27d240bc2d8bdc2e07f5c74ff2d555499e4ffa47df8d40eb"
+      "sha256": "07534907b895da400ec46696472c2245454d2727209a0cba61b9d426cf993be5"
     },
     {
-      "bytes": 2202,
+      "bytes": 2221,
       "path": "plugin-conversion.d.mts",
-      "sha256": "ef30fe5a1755261209ec5850ce4d40f1d10c0985406ab3521c5ede31fdcd1218"
+      "sha256": "19a7489c30a42bd0c6f25a657228b4fb237d93e5a5df8a3ea6ab87a30473489b"
     },
     {
       "bytes": 21727,

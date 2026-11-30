@@ -2124,12 +2124,14 @@
     },
     {
       "id": "upstream-model-sources-not-loaded",
-      "decision": "Models and providers come only from Code Puppy's catalog and its BYOK catalog. The engine loads none of OpenCode's 29 provider plugins (upstream ProviderPlugins except the guarded opencode.provider.opencode), nor opencode.models.dev, opencode.wellknown or opencode.browser, and the embedded engine bundle carries an empty models.dev snapshot instead of upstream's (INT-upstream-upgrade-readiness I-46, owner U-21 2026-11-30).",
+      "decision": "Models and providers come only from Code Puppy's catalog and its BYOK catalog. The engine loads none of OpenCode's 29 provider plugins (upstream ProviderPlugins except the guarded opencode.provider.opencode), nor opencode.models.dev, opencode.wellknown or opencode.browser, and the embedded engine bundle carries an empty models.dev snapshot instead of upstream's (INT-upstream-upgrade-readiness I-46, owner U-21 2026-11-30). S14：hosted 时 Console 在内置 generation 构造前排除，guarded policy 保留；modelsFetch 只接受 false。",
       "lane": "I-46 (Scope 14 Phase 1)",
-      "takeovers": [],
+      "takeovers": [
+        "packages/core/src/plugin/internal.ts"
+      ],
       "mechanism": {
         "file": "packages/ui-mac/src/main/codepuppy-config-injection.ts",
-        "ladder": "L0 config. The governance floor (written on success and on injection failure) adds one plugin remove directive per UPSTREAM_ONLY_PLUGINS id; the inline document loads last, so its removals outrank plugin additions in user and project documents. packages/ui-mac/scripts/build-engine.ts passes \"{}\" as the models snapshot, so the bundle's snapshotText is an empty catalog. Code Puppy's platform, BYOK and custom nodes use aisdk: packages loaded by opencode.provider.dynamic and opencode.config.provider, which stay."
+        "ladder": "L0 config. The governance floor (written on success and on injection failure) adds one plugin remove directive per UPSTREAM_ONLY_PLUGINS id; the inline document loads last, so its removals outrank plugin additions in user and project documents. packages/ui-mac/scripts/build-engine.ts passes \"{}\" as the models snapshot, so the bundle's snapshotText is an empty catalog. Code Puppy's platform, BYOK and custom nodes use aisdk: packages loaded by opencode.provider.dynamic and opencode.config.provider, which stay. Approved minimal L3 for Console only when bootstrap is present; no-host retains Console and guarded is unchanged. Owner ui-mac runtime/config; upstream upgrade probe removes filter and dual-arm test turns red; rollback follows DESIGN §9."
       },
       "tests": [
         {
@@ -2143,9 +2145,13 @@
         {
           "file": "packages/ui-mac/src/main/codepuppy-config-injection-engine.scenario.test.ts",
           "name": "注入产物交给真引擎:外部技能、provider 白名单、实验开关仍由 Code Puppy 决定;出厂技能、/init、/review、显式文件层、项目导入的技能(codepuppy-config-injection-engine.cases.ts,26 条)"
+        },
+        {
+          "file": "packages/core/test/plugin.test.ts",
+          "name": "desktop excludes Console before generation construction while ordinary hosts and guarded policy stay intact"
         }
       ],
-      "note": "opencode.provider.opencode is not removed: upstream lists it in PluginInternal.guarded (packages/core/src/plugin/internal.ts) and the supervisor skips remove directives for guarded ids; disabling it needs a seam change (L1 build transform or L3 takeover) with its own ADR. Its provider is still unusable through the provider.use deny-all policy (provider-allowlist)."
+      "note": "Console stays in the upstream guarded list but is excluded before generation only in a hosted Code Puppy process; ordinary hosts retain it. opencode.config.policy is always retained. Data rollback follows DESIGN §9."
     },
     {
       "id": "project-opencode-config-trust",

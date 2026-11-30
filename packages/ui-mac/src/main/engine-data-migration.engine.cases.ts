@@ -14,6 +14,7 @@ test("real engine sessions survive Electron WAL backup and independent continuat
   const observer = new Database(host.slot.databasePath)
   try {
     const plugins=(await source.send("GET","/api/plugin")).json.data as {id:string}[]
+    expect(plugins.map(plugin=>plugin.id)).not.toContain("opencode.provider.opencode")
     expect(plugins.map(plugin=>plugin.id)).toContain("opencode.config.policy")
     const created = await source.send("POST", "/api/session", {})
     expect(created.status).toBeLessThan(300)

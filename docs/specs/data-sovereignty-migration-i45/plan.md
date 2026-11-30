@@ -201,6 +201,8 @@ A/B 生产切根因此未执行；C/D 接线依赖同一结构及顺序，未发
 
 2026-11-30 最终接线：modelsFetch 字面量 false 随 A 的同一次 v2 解析切换；Console minimal L3 保持独立收口提交，guarded 集合不变。新 config 文件的 PR runner 只选本次 hosted/no-host 一例：原文件的五个 I-13 已知红此前不在门内，不借本票扩张接管。runner 使用真实计数 floor，避免路径包装把 -t 当文件名。
 
+收口提交：A/B/C 整体切根已提交为 `fe131193ed`；本次 D 提交仅收 Console 构造前过滤、host/no-host 双臂、真引擎清单断言和精确接管登记。modelsFetch 的 false 字面量已在前一提交生效。
+
 暂无。实现预估一个工作日，主要成本为迁移恢复和真实运行时证明；每 AC 核实际耗时，达到预计两倍时按 brief 返回具体缺口，不扩成仓库治理。
 
 ## 共用验证与交接

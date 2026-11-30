@@ -726,4 +726,13 @@ describe("MCP OAuth", () => {
     expect(Exit.isSuccess(exit)).toBe(true)
     expect(revocations).toHaveLength(0)
   })
+
+  test("revocation discovers the stored issuer when the resource publishes no metadata", async () => {
+    const { server, revocations } = authorizationServer({})
+    await Effect.runPromise(McpOAuth.revoke({
+      name: "test", config: remote(authServer.url.href),
+      credential: Credential.OAuth.make({ type: "oauth", methodID, access: "a", refresh: "r", expires: 0, metadata: { issuer: server.url.origin } }),
+    })).finally(() => server.stop(true))
+    expect(revocations).toHaveLength(2)
+  })
 })

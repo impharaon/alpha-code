@@ -17,12 +17,24 @@ function decode(input: unknown): PackageDecodeResult {
   if (record(input.requires) && revision(input.requires.kernelRevision) && input.requires.kernelRevision > KERNEL_REVISION)
     return failure("kernel-too-old", "/requires/kernelRevision", "Package requires a newer kernel")
   const errors: KernelError[] = []
-  checkKeys(input, ["schema", "id", "provider", "name", "version", "description", "source", "entries", "secrets", "options", "defaults", "diagnostics", "ownership", "requires", "risk", "materialization", "tree", "treeDigest", "link"], "", errors)
+  checkKeys(input, ["schema", "id", "provider", "name", "version", "description", "presentation", "source", "entries", "secrets", "options", "defaults", "diagnostics", "ownership", "requires", "risk", "materialization", "tree", "treeDigest", "link"], "", errors)
   if (input.schema !== "codepuppy.plugin-package.v2") errors.push(error("schema", "/schema", "Expected codepuppy.plugin-package.v2"))
   if (!packageId(input.id)) errors.push(error("bad-id", "/id", "Invalid package ID"))
   if (!["claude-code", "codex", "opencode", "mcp-registry", "skill", "bundled"].includes(String(input.provider))) errors.push(error("schema", "/provider", "Invalid provider"))
   if (!extensionName(input.name)) errors.push(error("bad-name", "/name", "Invalid package name"))
   if (!optionalString(input.version) || !optionalString(input.description)) errors.push(error("schema", "", "Invalid version or description"))
+  if (input.presentation !== undefined) {
+    if (!record(input.presentation)) errors.push(error("schema", "/presentation", "Expected presentation metadata"))
+    if (record(input.presentation)) {
+      checkKeys(input.presentation, ["displayName", "category", "license", "tools", "runtimeDep"], "/presentation", errors)
+      for (const field of ["displayName", "category", "license", "runtimeDep"]) {
+        const value = input.presentation[field]
+        if (value !== undefined && !presentationString(value)) errors.push(error("schema", "/presentation/" + field, "Expected a non-empty string of at most 256 characters"))
+      }
+      if (input.presentation.tools !== undefined && (!Array.isArray(input.presentation.tools) || !input.presentation.tools.every(presentationString)))
+        errors.push(error("schema", "/presentation/tools", "Expected non-empty tool names of at most 256 characters"))
+    }
+  }
   if (!record(input.source)) errors.push(error("schema", "/source", "Expected a source"))
   if (record(input.source)) {
     checkKeys(input.source, input.source.kind === "bundled" ? ["kind", "locator"] : ["kind", "locator", "repository", "commit", "pluginPath", "ecosystem", "entryName", "serverName", "version", "integrity"], "/source", errors)
@@ -144,6 +156,7 @@ export function revision(value: unknown): value is number { return Number.isSafe
 export function packageId(value: unknown): value is string { return typeof value === "string" && /^[a-z][a-z0-9-]{0,31}:[a-z0-9][a-z0-9._-]{0,127}$/.test(value) }
 export function sha256(value: unknown): value is import("./plugin-package").Sha256 { return typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value) }
 function extensionName(value: unknown): boolean { return typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(value) }
+function presentationString(value: unknown): boolean { return typeof value === "string" && value.length > 0 && value.length <= 256 }
 function optionalString(value: unknown): boolean { return value === undefined || typeof value === "string" }
 function pointer(key: string): string { return key.replaceAll("~", "~0").replaceAll("/", "~1") }
 function error(code: KernelErrorCode, path: string, detail: string): KernelError { return { code, path, detail } }

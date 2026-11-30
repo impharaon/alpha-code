@@ -163,7 +163,7 @@ export type Diagnostic = {
   sourceName?: string
   message: string
 }
-export const KERNEL_REVISION = 2
+export const KERNEL_REVISION = 3
 export type PackageId = string
 export type Sri = `sha512-${string}`
 export type SourceV2 = Source | { kind: "bundled"; locator: string }
@@ -200,6 +200,14 @@ export type EntryV2 = Entry
   | (EntryBase & { kind: "opencode-plugin"; target: OpenCodePluginTarget; options?: Json })
   | (EntryBase & { kind: "cloud"; behavior: CloudBehaviorV1 | CloudPipelineBehavior })
 
+export type PackagePresentation = {
+  displayName?: string
+  category?: string
+  license?: string
+  tools?: string[]
+  runtimeDep?: string
+}
+
 export type PluginPackageV2 = {
   schema: "codepuppy.plugin-package.v2"
   id: PackageId
@@ -207,6 +215,7 @@ export type PluginPackageV2 = {
   name: string
   version?: string
   description?: string
+  presentation?: PackagePresentation
   source: SourceV2
   entries: EntryV2[]
   secrets: SecretNeed[]
@@ -220,6 +229,13 @@ export type PluginPackageV2 = {
   | { materialization: "copy"; tree: TreeNode[]; treeDigest: Sha256 }
   | { materialization: "link"; link: { bindingId: Sha256; topLevel: LinkedNode[] } }
 )
+/** Minimum grammar revision used by this package, independent of its declared requirement. */
+export function requiredKernelRevision(pkg: PluginPackageV2): number {
+  if (pkg.presentation !== undefined) return 3
+  if (pkg.entries.some(entry => entry.kind === "cloud" || entry.kind === "mcp" && entry.officialRecipe !== undefined)) return 2
+  return 1
+}
+
 export type CopiedPluginPackage = Extract<PluginPackageV2, { materialization: "copy" }>
 /** A marketplace `source: command` entry: the command locates the plugin directory on this machine. */
 export type CommandPluginSource = { kind: "command"; command: string; timeoutSeconds: number; mode: "copy" | "link" }

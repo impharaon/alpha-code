@@ -8,6 +8,7 @@ import { McpEvent } from "@opencode/schema/mcp-event"
 import { ephemeral } from "@opencode/schema/event"
 import type { Session } from "@opencode/schema/session"
 import type { Transport } from "@modelcontextprotocol/client"
+import { computeScopeUnion } from "@modelcontextprotocol/client"
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import {
@@ -376,7 +377,7 @@ export const layer = (options?: Options) =>
         )
         // codepuppy(I-01): remember the scope a step-up challenge asked this connection to authorize.
         return recordStepUpScope(provider, (scope) => {
-          entry.stepUpScope = scope
+          entry.stepUpScope = computeScopeUnion(entry.stepUpScope, scope)
         })
       })
 
@@ -462,7 +463,7 @@ export const layer = (options?: Options) =>
         complete: nativeElicitation.complete,
         create: input => Effect.gen(function* () {
           const runtime = packageRuntime(location)
-          if (!runtime?.hasElicitationHandlers(input.server)) return yield* nativeElicitation.create({ ...input, owner: undefined })
+          if (!runtime?.hasElicitationHandlers(input.server)) return yield* nativeElicitation.create(input)
           if (input.owner && "ambiguous" in input.owner) {
             yield* Effect.logWarning("runtime-failed: ambiguous MCP elicitation ownership", { server: input.server, hook: "Elicitation/ElicitationResult" })
             return yield* nativeElicitation.create(input)
@@ -994,6 +995,7 @@ export const layer = (options?: Options) =>
               yield* entry.connection.stop
               entry.status = { status: "disabled" }
               // codepuppy(I-01): explicit disconnect logs this MCP account out; ordinary transport teardown does not.
+              entry.stepUpScope = undefined
               const credential = yield* selectCredential(entry)
               if (entry.config.type === "remote" && credential?.value.type === "oauth") {
                 const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))

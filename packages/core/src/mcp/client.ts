@@ -167,7 +167,9 @@ const elicitationFormParams = ElicitRequestFormParamsSchema.extend({
   }),
 })
 // The SDK's era validation requires elicitationId on legacy requests; the modern protocol removed it.
-const elicitationParams = z.union([elicitationFormParams, ElicitRequestURLParamsSchema.partial({ elicitationId: true })])
+const elicitationParams = z.union([elicitationFormParams, ElicitRequestURLParamsSchema.partial({ elicitationId: true }).extend({
+  url: z.url({ protocol: /^https?$/ }),
+})])
 export type ElicitationFormParams = z.infer<typeof elicitationFormParams>
 export type ElicitationParams = z.infer<typeof elicitationParams>
 export type ElicitationResult = ElicitResult

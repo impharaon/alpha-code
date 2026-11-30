@@ -69,7 +69,12 @@ export function SessionElicitationCard(props: {
                 {(external) => (
                   <div class="a-swk-question-options">
                     <span class="a-swk-question-text">{external().url}</span>
-                    <button type="button" class="a-swk-btn" disabled={sending()} onClick={() => props.openLink(external().url)}>
+                    <button type="button" class="a-swk-btn" disabled={sending()} onClick={() => {
+                      const url = external().url
+                      if (!URL.canParse(url)) return
+                      const protocol = new URL(url).protocol
+                      if (protocol === "http:" || protocol === "https:") props.openLink(url)
+                    }}>
                       {t("codepuppy.session.elicitationOpen")}
                     </button>
                   </div>
@@ -156,6 +161,9 @@ export function SessionElicitationCard(props: {
                 }}
               </Match>
             </Switch>
+            <Show when={field.title && field.description}>
+              <p class="a-swk-question-text">{field.description}</p>
+            </Show>
           </div>
         )}
       </For>

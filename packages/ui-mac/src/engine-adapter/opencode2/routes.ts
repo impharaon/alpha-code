@@ -691,23 +691,31 @@ async function authenticateMcp(context: TranslatorContext<"POST /mcp/:name/auth/
   window.api.openLink(attempt.data.url)
   const poll = () =>
     new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, MCP_AUTH_POLL_MS)
-      const stop = () => (clearTimeout(timer), resolve())
+      if (cancelled.signal.aborted || context.signal.aborted) return resolve()
+      const stop = () => {
+        clearTimeout(timer)
+        cancelled.signal.removeEventListener("abort", stop)
+        context.signal.removeEventListener("abort", stop)
+        resolve()
+      }
+      const timer = setTimeout(stop, MCP_AUTH_POLL_MS)
       cancelled.signal.addEventListener("abort", stop, { once: true })
       context.signal.addEventListener("abort", stop, { once: true })
     })
   let outcome: string
+  let settled = false
   try {
     do {
       await poll()
       if (cancelled.signal.aborted || context.signal.aborted) {
-        await cancelAttempt()
         context.signal.throwIfAborted()
         return context.reply({ status: "failed", error: "cancelled" })
       }
       outcome = (await context.api.integration.oauth.status(target)).data.status
     } while (outcome === "pending")
+    settled = true
   } finally {
+    if (!settled) await cancelAttempt()
     untrack()
   }
   // 设计 §4 第 6 步:`complete` 时引擎先写凭证、MCP 随后异步重连(实测 ~250 ms 后才从 pending 变 connected),立刻读会把

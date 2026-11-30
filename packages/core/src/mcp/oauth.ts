@@ -260,7 +260,18 @@ export const revoke = (input: {
   readonly credential: Credential.OAuth
 }) => Effect.gen(function* () {
   if (!input.credential.access && !input.credential.refresh) return
-  const fetchFn = yield* sender
+  const send = yield* sender
+  // The SDK's OIDC schema strips RFC 7009 fields. Retain only the validated extensions, keyed by issuer.
+  const revocationMetadata = OAuthMetadataSchema.pick({ issuer: true, revocation_endpoint: true, revocation_endpoint_auth_methods_supported: true }).strip()
+  const documents = new Map<string, typeof revocationMetadata._output>()
+  const fetchFn: FetchLike = async (url, init) => {
+    const response = await send(url, init)
+    if (response.ok) {
+      const parsed = revocationMetadata.safeParse(await response.clone().json().catch(() => undefined))
+      if (parsed.success) documents.set(parsed.data.issuer, parsed.data)
+    }
+    return response
+  }
   const oauth = input.config.oauth || undefined
   const client = clientFromCredential(input.credential) ?? (oauth?.client_id
     ? { client_id: oauth.client_id, client_secret: oauth.client_secret }
@@ -269,16 +280,25 @@ export const revoke = (input: {
   const issuer = input.credential.metadata?.issuer ?? clientFromCredential(input.credential)?.issuer
   const discovery = yield* Effect.tryPromise(() => configuredDiscovery({ config: input.config, fetchFn }))
   // A resource may expose its AS only in an authentication challenge; saved tokens already identify that issuer.
-  const metadata = discovery?.authorizationServerMetadata ?? (typeof issuer === "string"
+  const discovered = discovery?.authorizationServerMetadata ?? (typeof issuer === "string"
     ? yield* Effect.tryPromise(() => discoverAuthorizationServerMetadata(issuer, { fetchFn }))
     : (yield* Effect.tryPromise(() => discoverOAuthServerInfo(input.config.url, { fetchFn }))).authorizationServerMetadata)
+  const metadata = discovered && { ...discovered, ...documents.get(discovered.issuer) }
   if (!metadata || !("revocation_endpoint" in metadata) || !metadata.revocation_endpoint) return
   if (issuer && issuer !== metadata.issuer) {
     yield* Effect.logWarning("mcp oauth revocation issuer changed", { server: input.name })
     return
   }
   const endpoint = assertSecureTokenEndpoint(metadata.revocation_endpoint)
+  if (endpoint.protocol !== "https:") {
+    if (endpoint.protocol !== "http:") return
+    // Reuse the SDK's loopback policy even when the issuer itself uses HTTPS.
+    const issuerEndpoint = new URL(metadata.issuer)
+    issuerEndpoint.protocol = "http:"
+    assertSecureTokenEndpoint(issuerEndpoint)
+  }
   const method = selectClientAuthMethod(client, metadata.revocation_endpoint_auth_methods_supported ?? [])
+  if ((method === "client_secret_basic" || method === "client_secret_post") && !client.client_secret) return
   yield* Effect.forEach([
     { token: input.credential.refresh, token_type_hint: "refresh_token" },
     { token: input.credential.access, token_type_hint: "access_token" },
@@ -291,7 +311,7 @@ export const revoke = (input: {
       body.delete("client_id")
     }
     if (method === "client_secret_post") body.set("client_secret", client.client_secret!)
-    const response = yield* Effect.tryPromise((signal) => fetchFn(endpoint, { method: "POST", headers, body, signal }))
+    const response = yield* Effect.tryPromise((signal) => send(endpoint, { method: "POST", headers, body, signal, redirect: "manual" }))
     if (!response.ok) yield* Effect.logWarning("mcp oauth revocation rejected", { server: input.name, status: response.status })
   }), { discard: true })
 }).pipe(
@@ -414,7 +434,8 @@ export const authorize = (input: {
     const oauth = input.config.oauth || undefined
     const store = memoryStore()
     // Reuse the client registered by an earlier login; the SDK discards it if the issuer changed.
-    const previous = (yield* credentials.list(input.integrationID)).at(-1)?.value
+    const previousID = (yield* credentials.list(input.integrationID)).at(-1)?.id
+    const previous = previousID ? (yield* credentials.get(previousID))?.value : undefined
     if (previous?.type === "oauth") {
       const client = clientFromCredential(previous)
       if (client) yield* Effect.promise(() => store.saveClientInformation(client))
@@ -542,11 +563,15 @@ export const authorize = (input: {
       })
       const credential = toCredential({ methodID: input.methodID, serverUrl: input.config.url, tokens, client })
       // A cancelled/failed login never reaches here. Some servers return the same token on reauthorization.
-      if (previous?.type === "oauth") yield* revoke({ name: input.name, config: input.config, credential: {
-        ...previous,
-        access: previous.access === credential.access ? "" : previous.access,
-        refresh: previous.refresh === credential.refresh ? "" : previous.refresh,
-      } })
+      const latest = previousID ? (yield* credentials.get(previousID))?.value : undefined
+      if (latest?.type === "oauth") {
+        yield* revoke({ name: input.name, config: input.config, credential: {
+          ...latest,
+          access: latest.access === credential.access ? "" : latest.access,
+          refresh: latest.refresh === credential.refresh ? "" : latest.refresh,
+        } })
+        yield* credentials.remove(previousID!)
+      }
       return credential
     })
 

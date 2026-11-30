@@ -97,7 +97,7 @@ export function elicitationDraft(fields: readonly ElicitationField[]): Elicitati
   )
 }
 
-/** 这一格能不能交:必填有值、文本合 `pattern` 与长度、数字是数且在范围、多选个数在范围。引擎仍会再判一次(core/src/form.ts)。 */
+/** 这一格能不能交:必填有值、文本合 format/pattern 与长度、数字和多选在范围。引擎仍会再判一次(core/src/form.ts)。 */
 export function elicitationFieldValid(field: ElicitationField, value: string | boolean | readonly string[] | undefined): boolean {
   if (field.type === "external" || field.type === "boolean") return true
   if (field.type === "multiselect") {
@@ -110,6 +110,14 @@ export function elicitationFieldValid(field: ElicitationField, value: string | b
   if (field.type === "string") {
     if (text.length < (field.minLength ?? 0) || text.length > (field.maxLength ?? Infinity)) return false
     if (field.options?.length && !field.options.some((option) => option.value === text)) return false
+    if (field.format === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text)) return false
+    if (field.format === "uri" && !URL.canParse(text)) return false
+    if (field.format === "date") {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false
+      const date = new Date(`${text}T00:00:00.000Z`)
+      if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== text) return false
+    }
+    if (field.format === "date-time" && Number.isNaN(new Date(text).getTime())) return false
     if (field.pattern === undefined) return true
     // 与引擎同一判法(JSON Schema 的 pattern 不自动加首尾锚);写错的正则引擎也拒,这里一样交不了。
     try {

@@ -57,11 +57,15 @@ DCR consent identifies the client as Code Puppy. Explicit MCP disconnect stops
 its connections, revokes the selected account's refresh and access tokens when
 the authorization server advertises `revocation_endpoint`, and removes that
 local credential. Ordinary transport teardown and Location shutdown do not log
-the account out. A successful replacement login revokes the old tokens after the
-exchange; cancellation or a failed exchange leaves them alone. Revocation uses
+the account out. A successful replacement login re-reads the previous credential
+after the exchange, revokes its latest tokens, and removes its local row so a
+later disconnect cannot select it again. Cancellation or a failed exchange leaves
+it alone. Revocation uses
 the same engine discovery and instance-private fetch as login, honors the
 endpoint's client authentication methods, and logs failures without tokens or
-response bodies. A failed revocation does not prevent local disconnect or a
+response bodies. OAuth and OIDC discovery both retain the advertised revocation
+endpoint and authentication methods. Revocation POSTs never follow redirects;
+an HTTP loopback endpoint requires a loopback issuer. A failed revocation does not prevent local disconnect or a
 successful replacement login.
 
 ## Readiness is asked, never cached

@@ -1,3 +1,4 @@
+import { tempLocationLayer } from "./fixture/location"
 // #1563 AC6 on OpenCode 2 (#1662 L4 Units E and R1): a call the model planned against an MCP tool's definition is sent
 // only if the server still lists that definition at the moment of sending. After a server generation (reconnect,
 // restart) changed the tool under the same name — even while the call waited for approval — the call fails by name and
@@ -101,6 +102,7 @@ const world = () => {
     ),
   )
   const layer = AppNodeBuilder.build(LayerNode.group([Tool.node, McpTool.node, Mcp.node, Global.node]), [
+    Location.node.replace(tempLocationLayer),
     Mcp.node.replace(mcp as never),
     Permission.node.replace(Layer.mock(Permission.Service, { assert: () => Deferred.await(approve) })),
     // The bus never delivers, so the registry keeps the registration the call was planned against.

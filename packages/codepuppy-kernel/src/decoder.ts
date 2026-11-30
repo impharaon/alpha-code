@@ -1,0 +1,153 @@
+import { KERNEL_REVISION, pluginRelativePath, pluginTreeDigest, validatePluginStructure } from "./plugin-package"
+import type { PluginPackageV2, TreeNode } from "./plugin-package"
+
+export type KernelErrorCode =
+  | "schema" | "unknown-field" | "bad-id" | "bad-name" | "duplicate-entry" | "path-escape"
+  | "missing-file" | "risk-mismatch" | "kernel-too-old" | "too-many-entries"
+export type KernelError = { code: KernelErrorCode; path: string; detail: string }
+export type PackageDecodeResult = { ok: true; value: PluginPackageV2 } | { ok: false; errors: KernelError[] }
+
+/** Strict V2 decoding; a newer grammar is never partially interpreted. */
+export function decodePluginPackageV2(input: unknown): PackageDecodeResult {
+  try { return decode(input) } catch { return { ok: false, errors: [{ code: "schema", path: "", detail: "Invalid package value" }] } }
+}
+
+function decode(input: unknown): PackageDecodeResult {
+  if (!record(input)) return failure("schema", "", "Expected a package object")
+  if (record(input.requires) && revision(input.requires.kernelRevision) && input.requires.kernelRevision > KERNEL_REVISION)
+    return failure("kernel-too-old", "/requires/kernelRevision", "Package requires a newer kernel")
+  const errors: KernelError[] = []
+  checkKeys(input, ["schema", "id", "provider", "name", "version", "description", "source", "entries", "secrets", "options", "defaults", "diagnostics", "ownership", "requires", "risk", "materialization", "tree", "treeDigest", "link"], "", errors)
+  if (input.schema !== "codepuppy.plugin-package.v2") errors.push(error("schema", "/schema", "Expected codepuppy.plugin-package.v2"))
+  if (!packageId(input.id)) errors.push(error("bad-id", "/id", "Invalid package ID"))
+  if (!["claude-code", "codex", "opencode", "mcp-registry", "skill", "bundled"].includes(String(input.provider))) errors.push(error("schema", "/provider", "Invalid provider"))
+  if (!extensionName(input.name)) errors.push(error("bad-name", "/name", "Invalid package name"))
+  if (!optionalString(input.version) || !optionalString(input.description)) errors.push(error("schema", "", "Invalid version or description"))
+  if (!record(input.source)) errors.push(error("schema", "/source", "Expected a source"))
+  if (record(input.source)) {
+    checkKeys(input.source, input.source.kind === "bundled" ? ["kind", "locator"] : ["kind", "locator", "repository", "commit", "pluginPath", "ecosystem", "entryName", "serverName", "version", "integrity"], "/source", errors)
+    if (!["folder", "git", "listing", "marketplace", "mcp-registry", "npm", "created", "bundled"].includes(String(input.source.kind)) ||
+      typeof input.source.locator !== "string" || !Object.values(input.source).every(part => typeof part === "string") ||
+      input.source.ecosystem !== undefined && !["claude", "codex", "opencode"].includes(String(input.source.ecosystem))) errors.push(error("schema", "/source", "Invalid source"))
+    if (input.source.kind === "bundled" && !pluginRelativePath(input.source.locator)) errors.push(error("path-escape", "/source/locator", "Bundled locator must be relative"))
+  }
+  if (!record(input.ownership)) errors.push(error("schema", "/ownership", "Expected ownership"))
+  if (record(input.ownership)) {
+    checkKeys(input.ownership, ["authored", "curated", "distributed", "supportTier"], "/ownership", errors)
+    if (typeof input.ownership.authored !== "string" || typeof input.ownership.curated !== "boolean" ||
+      !["codepuppy", "third-party"].includes(String(input.ownership.distributed)) ||
+      !["first-party", "curated", "community"].includes(String(input.ownership.supportTier))) errors.push(error("schema", "/ownership", "Invalid ownership"))
+  }
+  if (!record(input.requires)) errors.push(error("schema", "/requires", "Expected requirements"))
+  if (record(input.requires)) {
+    checkKeys(input.requires, ["kernelRevision", "platforms"], "/requires", errors)
+    if (!revision(input.requires.kernelRevision) || input.requires.platforms !== undefined &&
+      (!Array.isArray(input.requires.platforms) || !input.requires.platforms.every(part => part === "darwin" || part === "win32"))) errors.push(error("schema", "/requires", "Invalid requirements"))
+  }
+  if (!record(input.risk)) errors.push(error("schema", "/risk", "Expected risk"))
+  if (record(input.risk)) {
+    checkKeys(input.risk, ["hostCode"], "/risk", errors)
+    if (typeof input.risk.hostCode !== "boolean") errors.push(error("schema", "/risk/hostCode", "Expected a boolean"))
+    if (Array.isArray(input.entries) && input.risk.hostCode !== input.entries.some(entry => record(entry) && entry.kind === "opencode-plugin")) errors.push(error("risk-mismatch", "/risk/hostCode", "Host code risk must match entries"))
+  }
+  const content = new Map<string, string>()
+  if (input.materialization === "copy") {
+    if (input.link !== undefined) errors.push(error("schema", "/link", "Copy packages cannot carry a link"))
+    checkStructure(input.tree, "tree", "/tree", errors)
+    if (Array.isArray(input.tree)) input.tree.forEach((node, index) => {
+      if (!record(node)) return
+      if (!pluginRelativePath(node.path)) errors.push(error("path-escape", "/tree/" + index + "/path", "Tree path must be relative"))
+      if (typeof node.path === "string" && node.kind !== "directory") content.set(node.path, String(node.kind))
+      if (node.kind === "symlink" && typeof node.path === "string" && typeof node.target === "string" && symlinkEscapes(node.path, node.target)) errors.push(error("path-escape", "/tree/" + index + "/target", "Symlink escapes the package"))
+    })
+    if (validatePluginStructure(input.tree, "tree").valid && input.treeDigest !== pluginTreeDigest(input.tree as TreeNode[])) errors.push(error("schema", "/treeDigest", "Tree digest does not match"))
+  } else if (input.materialization === "link") {
+    if (input.tree !== undefined || input.treeDigest !== undefined) errors.push(error("schema", "/tree", "Link packages cannot carry a copy tree"))
+    checkStructure(input.link, "link", "/link", errors)
+    if (record(input.link) && Array.isArray(input.link.topLevel)) input.link.topLevel.forEach(node => {
+      if (record(node) && typeof node.path === "string") content.set(node.path, String(node.kind))
+    })
+  } else errors.push(error("schema", "/materialization", "Expected copy or link"))
+  if (!Array.isArray(input.entries)) errors.push(error("schema", "/entries", "Expected entries"))
+  if (Array.isArray(input.entries)) {
+    if (input.entries.length > 32) errors.push(error("too-many-entries", "/entries", "At most 32 entries"))
+    const seen = new Set<string>()
+    input.entries.forEach((entry, index) => {
+      const path = "/entries/" + index
+      checkStructure(entry, "entry", path, errors)
+      if (!record(entry)) return
+      if (!pluginRelativePath(entry.sourcePath)) errors.push(error("path-escape", path + "/sourcePath", "Entry path must be relative"))
+      if (typeof entry.id === "string") {
+        if (seen.has(entry.id)) errors.push(error("duplicate-entry", path + "/id", "Duplicate entry ID"))
+        seen.add(entry.id)
+      }
+      if (typeof entry.sourcePath === "string" && !content.has(input.materialization === "link" ? entry.sourcePath.split("/")[0]! : entry.sourcePath)) errors.push(error("missing-file", path + "/sourcePath", "Entry source is missing"))
+      if (entry.kind === "opencode-plugin" && record(entry.target) && entry.target.kind === "file") {
+        if (!pluginRelativePath(entry.target.entry)) errors.push(error("path-escape", path + "/target/entry", "Plugin target must be relative"))
+        if (input.materialization === "copy" && content.get(String(entry.target.entry)) !== "file") errors.push(error("missing-file", path + "/target/entry", "Plugin target must be a tree file"))
+      }
+    })
+  }
+  if (input.options !== undefined) {
+    if (!record(input.options)) errors.push(error("schema", "/options", "Expected options"))
+    if (record(input.options)) Object.entries(input.options).forEach(([key, value]) => checkStructure(value, "option", "/options/" + pointer(key), errors))
+  }
+  if (input.defaults !== undefined) {
+    if (!record(input.defaults)) errors.push(error("schema", "/defaults", "Expected defaults"))
+    if (record(input.defaults)) {
+      checkKeys(input.defaults, ["agent"], "/defaults", errors)
+      const agent = input.defaults.agent
+      if (!optionalString(agent) || agent !== undefined && (!Array.isArray(input.entries) || !input.entries.some(entry => record(entry) && entry.kind === "agent" && entry.id === agent))) errors.push(error("schema", "/defaults/agent", "Default agent must name an agent entry"))
+    }
+  }
+  if (!Array.isArray(input.secrets)) errors.push(error("schema", "/secrets", "Expected secrets"))
+  if (Array.isArray(input.secrets)) input.secrets.forEach((need, index) => {
+    const path = "/secrets/" + index
+    if (!record(need)) { errors.push(error("schema", path, "Invalid secret need")); return }
+    checkKeys(need, ["id", "componentId", "label", "targets"], path, errors)
+    if (typeof need.id !== "string" || typeof need.label !== "string" || typeof need.componentId !== "string" ||
+      need.componentId !== "$package" && (!Array.isArray(input.entries) || !input.entries.some(entry => record(entry) && entry.id === need.componentId))) errors.push(error("schema", path, "Invalid secret identity"))
+    if (!Array.isArray(need.targets)) { errors.push(error("schema", path + "/targets", "Expected secret targets")); return }
+    need.targets.forEach((target, index) => {
+      if (!record(target)) { errors.push(error("schema", path + "/targets/" + index, "Invalid target")); return }
+      checkKeys(target, ["file", "pointer"], path + "/targets/" + index, errors)
+      if (!pluginRelativePath(target.file)) errors.push(error("path-escape", path + "/targets/" + index + "/file", "Secret target must be relative"))
+      if (typeof target.pointer !== "string") errors.push(error("schema", path + "/targets/" + index + "/pointer", "Expected a pointer"))
+    })
+  })
+  if (!Array.isArray(input.diagnostics)) errors.push(error("schema", "/diagnostics", "Expected diagnostics"))
+  if (Array.isArray(input.diagnostics)) input.diagnostics.forEach((item, index) => {
+    const path = "/diagnostics/" + index
+    if (!record(item)) { errors.push(error("schema", path, "Invalid diagnostic")); return }
+    checkKeys(item, ["path", "field", "code", "sourceName", "message"], path, errors)
+    if (typeof item.path !== "string" || !optionalString(item.field) || !optionalString(item.sourceName) || typeof item.message !== "string" ||
+      !["invalid-definition", "missing-entry", "unresolved-app-id", "native-js-plugin", "unavailable-trigger", "unsupported-host-capability", "unsupported-setting"].includes(String(item.code))) errors.push(error("schema", path, "Invalid diagnostic"))
+  })
+  return errors.length ? { ok: false, errors } : { ok: true, value: input as PluginPackageV2 }
+}
+
+function checkStructure(value: unknown, kind: Parameters<typeof validatePluginStructure>[1], path: string, errors: KernelError[]) {
+  const result = validatePluginStructure(value, kind)
+  if (!result.valid) errors.push(error(result.unknownField === undefined ? "schema" : "unknown-field", path + (result.unknownField ?? ""), "Invalid " + kind))
+}
+export function checkKeys(value: Record<string, unknown>, allowed: readonly string[], path: string, errors: KernelError[]) {
+  Object.keys(value).filter(key => !allowed.includes(key)).forEach(key => errors.push(error("unknown-field", path + "/" + pointer(key), "Unknown field")))
+}
+export function record(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value) }
+export function revision(value: unknown): value is number { return Number.isSafeInteger(value) && Number(value) >= 1 }
+export function packageId(value: unknown): value is string { return typeof value === "string" && /^[a-z][a-z0-9-]{0,31}:[a-z0-9][a-z0-9._-]{0,127}$/.test(value) }
+export function sha256(value: unknown): value is import("./plugin-package").Sha256 { return typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value) }
+function extensionName(value: unknown): boolean { return typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(value) }
+function optionalString(value: unknown): boolean { return value === undefined || typeof value === "string" }
+function pointer(key: string): string { return key.replaceAll("~", "~0").replaceAll("/", "~1") }
+function error(code: KernelErrorCode, path: string, detail: string): KernelError { return { code, path, detail } }
+function failure(code: KernelErrorCode, path: string, detail: string): PackageDecodeResult { return { ok: false, errors: [error(code, path, detail)] } }
+function symlinkEscapes(path: string, target: string): boolean {
+  if (!target || target.startsWith("/") || /^[A-Za-z]:/.test(target) || target.includes("\\") || target.includes("\0")) return true
+  let depth = path.split("/").length - 1
+  for (const part of target.split("/")) {
+    if (part === "..") { if (--depth < 0) return true; continue }
+    if (part && part !== ".") depth++
+  }
+  return false
+}

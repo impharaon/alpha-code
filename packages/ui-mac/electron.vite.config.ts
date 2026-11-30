@@ -45,6 +45,10 @@ const sentry =
 
 export default defineConfig({
   main: {
+    resolve: { alias: [
+      { find: /^@codepuppy\/kernel$/, replacement: path.resolve(import.meta.dirname, "../codepuppy-kernel/src/index.ts") },
+      { find: "@codepuppy/kernel", replacement: path.resolve(import.meta.dirname, "../codepuppy-kernel/src") },
+    ] },
     define: {
       "import.meta.env.OPENCODE_CHANNEL": JSON.stringify(channel),
       // #237:提交 / 日期 / 来源(正式发布 or 本机构建)在构建期写入,账户浮层的「复制构建身份」读它们。
@@ -78,7 +82,7 @@ const require = __cjs_mod__.createRequire(import.meta.url);
       // (ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING) and the main process crashes on
       // launch. Exclude it so rollup bundles+transpiles it (and its ajv deps) into the
       // main chunk. (`@codepuppy/ext` avoids this by shipping a built dist/plugin.js.)
-      externalizeDeps: { include: [nodePtyPkg], exclude: ["@codepuppy/contracts-consumer"] },
+      externalizeDeps: { include: [nodePtyPkg], exclude: ["@codepuppy/contracts-consumer", "@codepuppy/kernel"] },
     },
     plugins: [
       packageManagerScannerPlugin(),

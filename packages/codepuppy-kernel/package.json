@@ -1,0 +1,14 @@
+{
+  "name": "@codepuppy/kernel",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": { ".": "./src/index.ts", "./*": "./src/*.ts" },
+  "scripts": {
+    "typecheck": "bun check --no-script",
+    "test": "bun test src",
+    "pack": "bun ../../scripts/build-kernel-tarball.ts",
+    "vendor-parsers": "bun script/vendor-parsers.ts"
+  }
+}

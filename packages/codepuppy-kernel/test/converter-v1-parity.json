@@ -1,0 +1,31 @@
+{
+  "producerCommit": "f720fe24ce",
+  "source": "packages/ui-mac/src/shared/host-extension-package-contract/plugin-conversion.ts",
+  "fields": [
+    "provider",
+    "name",
+    "version",
+    "description",
+    "source",
+    "entries",
+    "secrets",
+    "options",
+    "defaults",
+    "diagnostics"
+  ],
+  "deltas": "V2 metadata and materialization are checked separately. OpenCode JS diagnostics become host-code entries. Bundled uses the recorded v1 manifest with approved provider/source overrides; v1 had no bundled adapter.",
+  "samples": {
+    "claude:feature-dev": "b05d756445d5c0678ba50021411407d350a8379b1d6c81511f31c9baa88ed340",
+    "claude:plugin-dev": "bf109abca1ba2dd410e72aa2e73370b4397c4f47889d67642e7e8fd71adaccac",
+    "codex:temporal": "2684d592c165d8665525828e184470a26f2327eb35e59c22838f3afa5694f0e3",
+    "codex:openai-developers": "ce043a344756f7796b387aa41f9eea1a020ce6d83ec1253c42f4c4fc9e561122",
+    "claude:hookify": "2037d3dbacfb1c1fcde44ba7f3f1d84d2e32124b7853a60bb287f76526576346",
+    "claude:pyright-lsp": "f728f456c3427d6a04389ed6ead22d479b9c37fc7fe254a37cc73081c6d1de07",
+    "claude:learning-output-style": "4d41092583209bc09cebf19de83d8c8ad3aa73235b61096e2dc6161e5a6e9a20",
+    "opencode": "7fd860549279736ef8e5ccd740083e895e41c1aab9e53380bbb7e64b8621f416",
+    "skill": "d5f101193dcfca62382c4119657a34612c4e2f571cf82b9292ec8f64d36759ed",
+    "github-registry-version.json": "e7fd94d32e6b0da1134bddddad4cf7e362592e3e8813abe62976839c67c348c6",
+    "pypi-registry-version.json": "bf071b488aa1f260ce0597f6b2374b89b101807215710e7f93688053a602af61",
+    "bundled": "f6297c27a4d4eef038b81cd7453a9b665cee5e196deb7f3f91be2f5cb017b928"
+  }
+}

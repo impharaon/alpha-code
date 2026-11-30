@@ -102,7 +102,7 @@ UPSTREAM_PATHS="packages"
 # 只会把「改自己的代码」变成一道恒红门。
 # **这张清单由下面的运行期自检逐条对着上游镜像验一遍**:把一个真上游包写进来,是绕开整道门
 # 最便宜的一步(一行配置换一整个包的豁免),它不能只靠人看。
-CODEPUPPY_OWNED_PACKAGES="ext ui-mac codepuppy-contracts-consumer codepuppy-app codepuppy-ui codepuppy-session-ui codepuppy-sdk-v1 codepuppy-core-util"
+CODEPUPPY_OWNED_PACKAGES="ext ui-mac codepuppy-contracts-consumer codepuppy-app codepuppy-ui codepuppy-session-ui codepuppy-sdk-v1 codepuppy-core-util codepuppy-kernel"
 
 # `#1668`:原来的 carve-out ②(ROUNDTRIP_PACKAGES="app ui")已撤。冻结前端搬到上面的 `codepuppy-{app,ui}`
 # 落点之后,`packages/{app,ui}` 是上游 2.x 原样、Code Puppy 不用,回到普通上游路径,本门照常判。

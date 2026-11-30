@@ -107,8 +107,8 @@ export function createNetworkEgressApproval(deps: {
       })
       signal?.throwIfAborted()
       if (deps.activity.snapshot().revision !== snapshot.revision) continue
-      if (tiers.some((tier) => tier !== "allow")) return
-      return { sessions: sessions.map((session) => ({ session, tier: "allow" })), tierRevision: snapshot.revision }
+      if (tiers.some((tier) => tier !== "allow" && tier !== "unsandboxed")) return
+      return { sessions: sessions.map((session, index) => ({ session, tier: tiers[index] as "allow" | "unsandboxed" })), tierRevision: snapshot.revision }
     }
   }
   function linearize<T>(operation: () => T): Promise<T> {

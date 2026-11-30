@@ -1,3 +1,4 @@
+import { desktopOS } from "./desktop-os"
 import { ConnectorAssistantHost } from "./extensions/connector-assistant-host"
 import { VideoUploadDialog } from "./extensions/video-upload-dialog"
 // @refresh reload
@@ -195,13 +196,7 @@ const listenForDeepLinks = () => {
 }
 
 const createPlatform = (): Platform => {
-  const os = (() => {
-    const ua = navigator.userAgent
-    if (ua.includes("Mac")) return "macos"
-    if (ua.includes("Windows")) return "windows"
-    if (ua.includes("Linux")) return "linux"
-    return undefined
-  })()
+  const os = desktopOS()
 
   const runDesktopMenuAction: Platform["runDesktopMenuAction"] = (action) => {
     switch (action) {

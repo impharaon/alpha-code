@@ -1,10 +1,12 @@
+import { installExecutionHost } from "./execution-host"
+import { parseFenceRevision, type FenceRevisionCommand, type FenceRevisionAck, type UnfenceRequest } from "../shared/execution-wire"
 import { publishPluginMcpProxies } from "@opencode/util/codepuppy-plugin-mcp"
 import * as fs from "node:fs"
 import { registerHooks } from "node:module"
 import * as http from "node:http"
 import * as tls from "node:tls"
 import { join } from "node:path"
-import { pathToFileURL } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 // #607:注入组合体住在自己的模块里 —— 本文件的第一个 import(registerHooks)与顶层
 // getParentPort() 让 sidecar.ts 无法被测试 import,注入因此长期零覆盖。见 codepuppy-config-injection.ts。
 import { injectCodePuppyConfig, type CodePuppyConfigInjectionResult } from "./codepuppy-config-injection"
@@ -25,7 +27,7 @@ import { buildEngineServerOptions } from "./engine-server-options"
 import { withEngineAuthorization } from "./engine-authorization"
 import { assertExtPluginActive } from "./sidecar-ext-ready"
 import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "./sidecar-bootstrap-gate"
-import { createPackageManagerEnvironmentRequester, parsePackageManagerEnvironment, type PackageManagerEnvironmentRequest } from "../shared/package-manager-environment"
+import { createPackageManagerEnvironmentRequester, installPackageManagerEnvironment, parsePackageManagerEnvironment, type PackageManagerEnvironmentRequest } from "../shared/package-manager-environment"
 import { publishConnectorLaunchHost, type ConnectorLaunchSidecarMessage, type PinnedFileCancel, type PinnedFileRequest } from "../../../util/src/codepuppy-connector-launch"
 import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
 // `#1713` 契约 C:引擎配置闸门问「这个项目文件夹用户允许过没有」,读法是 #1709 的同一个。
@@ -36,23 +38,17 @@ import { engineProjectTrust } from "./engine-project-trust"
 // 合同与请求方在 sidecar-credentials.ts(可 import、有单测);表本身挂在 util 的 globalThis 槽上,ext 与引擎各自读。
 import { installCodePuppyCredentialSource, parseCodePuppyCredentials, publishCodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
 import { createCredentialRequester, parseCredentialsMessage, publishAcknowledged, type CredentialsMessage, type CredentialsPublished, type CredentialsRequest, type CredentialsUnavailable } from "./sidecar-credentials"
-// REQ-159 `#1321`:进程围栏。本进程在 import 引擎之前把自己关进 seatbelt,之后派生的一切继承。
-// profile 由 main 渲染 + 试编译(process-fence-plan.ts),这里原样 apply;装不上 = 本进程不起
-// (fail-closed,原因经 error IPC 报给 main)。判据在 process-fence-apply.test.ts(真 .node / 真 seatbelt /
-// Electron 的 node);本文件顶层的 registerHooks / getParentPort() 让它无法被 import,接线只能锚源码。
-import { applyProcessFence, loadFenceAddon, type FenceAddon, type ProcessFenceStartInput } from "./process-fence-apply"
+// ADR-051:引擎进程不自封。导入引擎前安装默认 spawn floor 与沙盒文件工作进程;安装失败则不启动。
+// main 渲染、试编译 profile；每次修订在新文件工作进程就绪后确认。
+import { type ProcessFenceStartInput } from "./process-fence-apply"
 // REQ-159 `#1322`:工作区写探针 —— renderer 问「这个目录现在写得进去吗」,答案只能由**本进程**(被围栏的那一个)
-// 真写一次给出;main 没有被围栏,在那里探恒答可写。合同与执行都在 workspace-write-probe.ts。
+// 的沙盒文件工作进程真写一次给出;main 与引擎自身不受沙盒约束。
 import {
   buildWriteProbeReply,
-  buildWriteGrantReply,
-  parseWriteGrantCommand,
   parseWriteProbeCommand,
   runWorkspaceWriteProbe,
   type WorkspaceWriteProbeCommand,
   type WorkspaceWriteProbeReply,
-  type WorkspaceWriteGrantCommand,
-  type WorkspaceWriteGrantReply,
 } from "./workspace-write-probe"
 
 // ADR-006 bridge ("two runtime worlds"). opencode's ToolRegistry dynamically imports a project's
@@ -101,7 +97,7 @@ type StartCommand = {
    * darwin 上**必须**在场:缺席即拒绝启动(没有围栏的引擎不许起)。非 darwin 没有 seatbelt,不带。
    * 在发布启动文档之前 apply;它不是给 ext / 引擎的决定。
    */
-  fence?: ProcessFenceStartInput
+  fence?: ProcessFenceStartInput & { originalProxyEnvironment: Record<string, string | undefined> }
   /**
    * `#1698`(DESIGN-upgrade-bootstrap-config §4.2):这一代的启动文档,main 用 codepuppy-bootstrap-build.ts 构建。路径(userData /
    * 初始目录 / 会话库 / 引擎全局配置目录 / ext 目录)与 #397 的 catalog 通道都在里面。`parseCommand` 不看它;`start()` 里解析,
@@ -119,7 +115,7 @@ type StartCommand = {
 
 type StopCommand = SidecarStopCommand
 type PluginMcpProxyUpdate = { type: "plugin-mcp-proxies"; revision: number; bindings: unknown }
-type SidecarCommand = PluginMcpProxyUpdate | StartCommand | StopCommand | WorkspaceWriteProbeCommand | WorkspaceWriteGrantCommand | ProjectConfigViewRequest | CredentialsMessage
+type SidecarCommand = PluginMcpProxyUpdate | StartCommand | StopCommand | WorkspaceWriteProbeCommand | FenceRevisionCommand | ProjectConfigViewRequest | CredentialsMessage
 
 // #613:注入失败随 ready 上报(server.ts 持有同构镜像)——引擎照常起,但 main 必须知情。
 // ready 变体的形状与构造住在 sidecar-ready-message.ts(那里有真运行时闸门)。
@@ -129,7 +125,8 @@ type SidecarMessage =
   | { type: "stopped" }
   | { type: "error"; error: { message: string; stack?: string } }
   | WorkspaceWriteProbeReply
-  | WorkspaceWriteGrantReply
+  | FenceRevisionAck
+  | UnfenceRequest
   | ProjectConfigViewReply
   | CredentialsRequest
   | PackageManagerEnvironmentRequest
@@ -148,11 +145,12 @@ const parentPort = getParentPort()
 let packageManagerRequester: ReturnType<typeof createPackageManagerEnvironmentRequester> | undefined
 let connectorLaunch: ReturnType<typeof createConnectorLaunchSidecarHost> | undefined
 let engine: StoppableEngine | undefined
-let fenceAddon: FenceAddon | undefined
+let execution: Awaited<ReturnType<typeof installExecutionHost>> | undefined
 let readProjectConfigView: typeof import("virtual:opencode-server")["projectConfigView"] | undefined
 const credentials = createCredentialRequester((message) => parentPort.postMessage(message))
 
 parentPort.on("message", (event) => {
+  if (execution?.receive(event.data)) return
   if (packageManagerRequester?.receive(event.data)) return
   if (connectorLaunch?.receive(event.data)) return
   const command = parseCommand(event.data)
@@ -179,19 +177,15 @@ parentPort.on("message", (event) => {
     return
   }
   if (command.type === "write-probe") {
-    // 同步、不等引擎:探针只依赖本进程的围栏,而围栏在 start() 第一句就装好了。
-    parentPort.postMessage(buildWriteProbeReply(command.id, runWorkspaceWriteProbe(command.directory)))
+    if (process.platform !== "darwin") parentPort.postMessage(buildWriteProbeReply(command.id, runWorkspaceWriteProbe(command.directory)))
+    else void (execution?.probe(command.directory) ?? Promise.resolve({ outcome: "unknown" as const })).then((result) => parentPort.postMessage(buildWriteProbeReply(command.id, result)))
     return
   }
-  if (command.type === "grant-write") {
-    try {
-      const consumed = fenceAddon?.consumeExtension(command.token)
-      parentPort.postMessage(buildWriteGrantReply(command.id, consumed && consumed.handle >= 0
-        ? { outcome: "granted" }
-        : { outcome: "failed", detail: consumed ? `consume errno=${consumed.errno}` : "fence not installed" }))
-    } catch {
-      parentPort.postMessage(buildWriteGrantReply(command.id, { outcome: "failed", detail: "native consume failed" }))
-    }
+  if (command.type === "fence-revision") {
+    void (execution ? execution.revise(command) : Promise.reject(new Error("execution host unavailable"))).then(
+      () => parentPort.postMessage({ type: "fence-revision-ack", revision: command.revision }),
+      () => parentPort.postMessage({ type: "fence-revision-failed", revision: command.revision, detail: "file worker revision failed" }),
+    )
     return
   }
   if (command.type === "project-config-view") {
@@ -205,7 +199,10 @@ async function start(command: StartCommand) {
   try {
     // REQ-159:第一步就是把本进程关进围栏 —— 在写任何文件、import 引擎之前。装不上直接抛,
     // 走下面的 catch:error IPC + exit(1),main 据此宣告这一代失败(响亮,不静默降级成无围栏服务)。
-    fenceAddon = installProcessFence(command)
+    if (process.platform === "darwin") {
+      if (!command.fence) throw new Error("process fence missing from the start command on darwin")
+      execution = await installExecutionHost({ ...command.fence, workerFile: fileURLToPath(new URL("./execution-file-worker.js", import.meta.url)), post: (message) => parentPort.postMessage(message) })
+    } else console.warn(`process fence: not available on ${process.platform} — no OS file or network sandbox on this platform`)
     // DESIGN-stored-credentials-fence §4.2 T1:在注入与 import 引擎之前发布主进程交来的整表,再装上「装载前拉取」的来源(P)。
     publishCodePuppyCredentials(parseCodePuppyCredentials(command.credentials))
     publishPluginMcpProxies(command.pluginMcpProxies ?? {})
@@ -214,6 +211,7 @@ async function start(command: StartCommand) {
     const bootstrap = acceptCodePuppyBootstrap(command.bootstrap)
     const packageManagerEnvironment = parsePackageManagerEnvironment(command.packageManagerEnvironment)
     packageManagerRequester = createPackageManagerEnvironmentRequester((message) => parentPort.postMessage(message), packageManagerEnvironment)
+    installPackageManagerEnvironment(packageManagerEnvironment, () => packageManagerRequester!.pull())
     // #1760 §4.7: this generation's ConnectorLaunchHost, published once before the engine is imported; only data crosses the port.
     if (bootstrap.launchers && bootstrap.sidecarGeneration !== undefined) {
       connectorLaunch = createConnectorLaunchSidecarHost({ sidecarGeneration: String(bootstrap.sidecarGeneration), launchers: bootstrap.launchers, post: (message) => parentPort.postMessage(message) })
@@ -297,29 +295,12 @@ async function start(command: StartCommand) {
 async function stop() {
   try {
     await stopSidecarEngine(engine)
+    await execution?.close()
   } finally {
     engine = undefined
     parentPort.postMessage({ type: "stopped" })
     setImmediate(() => process.exit(0))
   }
-}
-
-/**
- * REQ-159 `#1321`:darwin 上没有 fence 计划 = 拒绝启动;有则原样 apply(process-fence-apply.ts 会双向
- * 自证:集合外写不进、cwd 写得进)。非 darwin 没有 seatbelt,如实不装(基线:「如实声明」,不是等价围栏)。
- */
-function installProcessFence(command: StartCommand) {
-  if (process.platform !== "darwin") {
-    console.warn(`process fence: not available on ${process.platform} — engine-derived processes run unfenced on this platform`)
-    return
-  }
-  if (!command.fence)
-    throw new Error("process fence missing from the start command on darwin — refusing to start the engine unfenced (REQ-159)")
-  const applied = applyProcessFence(command.fence)
-  console.log(
-    `process fence applied: addon=${applied.buildId} libsandbox=${applied.libsandbox} profile=${applied.profileBytes}B — every process this engine spawns inherits it`,
-  )
-  return loadFenceAddon(command.fence.addonPath)
 }
 
 function prepareSidecarEnv(bootstrap: CodePuppyBootstrap): CodePuppyConfigInjectionResult {
@@ -372,10 +353,10 @@ function useEnvProxy() {
 function parseCommand(value: unknown): SidecarCommand | undefined {
   if (!value || typeof value !== "object") return
   if ("type" in value && value.type === "plugin-mcp-proxies" && "revision" in value && Number.isSafeInteger(value.revision) && "bindings" in value) return value as PluginMcpProxyUpdate
-  const command = value as Partial<StartCommand | StopCommand | WorkspaceWriteProbeCommand | WorkspaceWriteGrantCommand | ProjectConfigViewRequest>
+  const command = value as Partial<StartCommand | StopCommand | WorkspaceWriteProbeCommand | FenceRevisionCommand | ProjectConfigViewRequest>
   if (command.type === "stop") return parseSidecarStopCommand(value)
   if (command.type === "write-probe") return parseWriteProbeCommand(value)
-  if (command.type === "grant-write") return parseWriteGrantCommand(value)
+  if (command.type === "fence-revision") return parseFenceRevision(value)
   if (command.type === "project-config-view") return parseProjectConfigViewRequest(value)
   if ((value as { type?: unknown }).type === "credentials") {
     const message = parseCredentialsMessage(value)
@@ -401,11 +382,12 @@ function parseCommand(value: unknown): SidecarCommand | undefined {
 }
 
 /** 形状不对就当没有(darwin 上随后被 installProcessFence 拒掉,而不是带着半个计划去 apply)。 */
-function parseFence(value: unknown): ProcessFenceStartInput | undefined {
+function parseFence(value: unknown): StartCommand["fence"] {
   if (!value || typeof value !== "object") return
-  const fence = value as Partial<ProcessFenceStartInput>
+  const fence = value as Partial<NonNullable<StartCommand["fence"]>>
   if (typeof fence.profile !== "string" || typeof fence.addonPath !== "string") return
-  return { profile: fence.profile, addonPath: fence.addonPath }
+  if (!fence.originalProxyEnvironment || typeof fence.originalProxyEnvironment !== "object" || Object.values(fence.originalProxyEnvironment).some((value) => value !== undefined && typeof value !== "string")) return
+  return { profile: fence.profile, addonPath: fence.addonPath, originalProxyEnvironment: fence.originalProxyEnvironment }
 }
 
 function serializeError(error: unknown) {

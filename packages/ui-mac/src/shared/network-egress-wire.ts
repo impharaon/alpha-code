@@ -1,6 +1,7 @@
 import { Schema } from "effect"
 import { SessionID } from "@opencode/schema/session-id"
 import { SessionMessage } from "@opencode/schema/session-message"
+import type { UnfenceReply } from "./execution-wire"
 import type { PermMode } from "./permission-tier"
 
 export type RuntimeTier = PermMode
@@ -37,7 +38,7 @@ export type EgressPass = {
   destination: Destination
   basis: "allow-all"
   attribution: { kind: "unknown" }
-  sessions: { session: SessionRef; tier: "allow" }[]
+  sessions: { session: SessionRef; tier: "allow" | "unsandboxed" }[]
   tierRevision: number
 }
 export type EgressSettings =
@@ -72,7 +73,7 @@ export type EgressNotice = {
   attribution: "unknown"
 }
 export type NetworkInbound = NetworkActivityCommand | NetworkActivitySnapshot
-export type NetworkOutbound = NetworkActivityReply | NetworkRuntimeAttached | NetworkSnapshotRequest | EgressNotice
+export type NetworkOutbound = NetworkActivityReply | NetworkRuntimeAttached | NetworkSnapshotRequest | EgressNotice | UnfenceReply
 
 export function hasEgressKeys(value: unknown, names: readonly string[]): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)

@@ -926,7 +926,7 @@ export function parsePackageManagerControlRequest(value: unknown): PackageManage
   if (request.op === "authorize") {
     const input = request.input
     const keys = ["shellID", "sessionID", "messageID", "callID", "command", "cwd", "shell"] as const
-    if (!closedKeys(request, ["op", "input"]) || !isRecord(input) || !closedKeys(input, keys) || !keys.every((key) => typeof input[key] === "string") || !keys.filter((key) => key !== "command").every((key) => isText(input[key]))) return
+    if (!closedKeys(request, ["op", "input"]) || !isRecord(input) || !closedKeys(input, [...keys, "fenced"]) || input.fenced !== true || !keys.every((key) => typeof input[key] === "string") || !keys.filter((key) => key !== "command").every((key) => isText(input[key]))) return
     return buildPackageManagerControlRequest(value.id, { op: "authorize", input: input as PreparedShellExecution })
   }
   if (!isText(request.executionID)) return

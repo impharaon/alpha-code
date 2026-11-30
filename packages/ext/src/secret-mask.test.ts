@@ -12,7 +12,7 @@ import { UNATTENDED_DENIAL_KEY, unattendedDenialCopy } from "../../schema/src/co
 import { createSecretMask, replaceSecretBytes } from "./secret-mask"
 import { separatelyBundledEngine } from "./engine-runtime.harness"
 import type { ToolFacts } from "./policy/identity"
-import { __resetCodePuppyCredentialsForTests } from "../../util/src/codepuppy-credentials"
+import { __resetCodePuppyCredentialsForTests, publishCodePuppyCredentials, resolveConnectorLeaf } from "../../util/src/codepuppy-credentials"
 
 const owned: string[] = []
 afterEach(async () => {
@@ -418,4 +418,24 @@ test("a protected notice read settles in an engine with its own Effect", async (
   expect(exit._tag === "Success" ? "settled" : String(exit.cause)).toBe("settled")
   expect(exit._tag === "Success" && exit.value).toMatchObject({ content: [{ type: "text", text: ProtectedFiles.PROTECTED_FILE_TEXT }], output: { type: "text-page", content: ProtectedFiles.PROTECTED_FILE_TEXT } })
   expect(inner).toBe(0)
+})
+
+// Synthetic registered credentials use the production memory table; the connector consumes the same raw value.
+test.each(["codepuppy-readonly", "codepuppy-ask", "build", "codepuppy-unsandboxed"])("registered credentials remain usable and every output surface is masked in %s", async (agent) => {
+  const { root, mask } = await setup([])
+  const value = randomUUID()
+  const store = path.join(root, "credential-fixture")
+  publishCodePuppyCredentials({ [store]: { value, use: { kind: "connector", server: "fixture" } } })
+  try {
+    expect(resolveConnectorLeaf({ server: "fixture", leaf: { environment: { TOKEN: "{file:" + store + "}" } }, table: { [store]: { value, use: { kind: "connector", server: "fixture" } } }, isStoreTarget: file => file === store, readFile: () => { throw new Error("must use memory") } })).toEqual({ environment: { TOKEN: value } })
+    const scoped = { ...call, agent }
+    await mask.begin({ call: scoped, kind: "tool" })
+    const progress = await mask.progress({ call: scoped, facts: undefined, update: { title: value, output: value } })
+    const result = await mask.result({ call: scoped, tool: "read", facts: undefined, result: { content: [{ type: "text", text: value }], output: { raw: value }, metadata: { title: value } } })
+    // These are the production root-boundary values delivered to tool cards and projected history/model context.
+    for (const surface of [progress, result, await mask.preview({ diff: value })]) {
+      expect(JSON.stringify(surface)).not.toContain(value)
+      expect(JSON.stringify(surface)).toContain(ProtectedFiles.REDACTED)
+    }
+  } finally { mask.dispose(); __resetCodePuppyCredentialsForTests() }
 })

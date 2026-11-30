@@ -1,3 +1,4 @@
+import { unattendedRuns } from "./codepuppy-unattended"
 import { expect, test } from "bun:test"
 import { createNetworkEgressActivity } from "./network-egress-activity"
 import type { NetworkActivity, NetworkInbound, NetworkOutbound } from "../shared/network-egress-wire"
@@ -47,4 +48,28 @@ test("shell 终态胜过迟到 enter，可信档位绑定及祖先继承只在�
   expect(await activity.tier({ ...session, sessionID: "ses_child" })).toBe("allow")
   expect(await activity.setTier({ ...session, sessionID: "ses_missing" }, "allow")).toBeUndefined()
   expect(await activity.tier({ ...session, generation: 0 })).toBe("unknown")
+})
+
+
+test("unfencing requires this generation's declared root and rejects automation anywhere in the parent chain", async () => {
+  const activity = createNetworkEgressActivity()
+  const root = { generation: 7, sessionID: "ses_root", directory: "/project" }
+  const child = { ...root, sessionID: "ses_child" }
+  const inspect = { session: async (ref: typeof root) => ref.sessionID === "ses_missing" ? undefined : ref.sessionID === "ses_child" ? { parentID: "ses_root" } : {}, shell: async () => true }
+  activity.attach(7, () => {}, inspect)
+  expect(await activity.authorizeUnfence(root)).toEqual({ granted: false, reason: "undeclared" })
+  await activity.setTier(root, "unsandboxed")
+  expect(await activity.authorizeUnfence(child)).toEqual({ granted: true, root: "ses_root" })
+  await activity.setTier(root, "readonly")
+  expect(await activity.authorizeUnfence(child)).toEqual({ granted: true, root: "ses_root" })
+  await unattendedRuns.register("ses_child", { agent: "codepuppy-automation-standard", promptID: "msg_automation" })
+  expect(await activity.authorizeUnfence(child)).toEqual({ granted: false, reason: "automation" })
+  unattendedRuns.unregister("ses_child")
+  await unattendedRuns.register("ses_root", { agent: "codepuppy-automation-standard", promptID: "msg_automation" })
+  expect(await activity.authorizeUnfence(child)).toEqual({ granted: false, reason: "automation" })
+  unattendedRuns.unregister("ses_root")
+  expect(await activity.authorizeUnfence({ ...root, sessionID: "ses_missing" })).toEqual({ granted: false, reason: "unknown-session" })
+  activity.attach(8, () => {}, inspect)
+  expect(await activity.authorizeUnfence(root)).toEqual({ granted: false, reason: "unknown-session" })
+  expect(await activity.authorizeUnfence({ ...root, generation: 8 })).toEqual({ granted: false, reason: "undeclared" })
 })

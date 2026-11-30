@@ -417,9 +417,9 @@ describe("空项目态「打开项目」:改走 alpha 自己的目录选择", ()
   })
 })
 
-describe("composer 权限档位:三档各自真的改变提交参数(#1413;REQ-126 曾退休一个点了不算数的「全自动」档)", () => {
-  test("弹层里三档,标签两两不同,逐档真点后提交层的 agent 三个互不相同 —— 全部批准不带、请求审批 codepuppy-ask、只读 codepuppy-readonly", async () => {
-    await mountShell(() => runtime.PermChipHost())
+describe("composer 权限档位:四档、确认与平台披露", () => {
+  test("四档逐档提交不同的 agent；无沙盒确认后才切换", async () => {
+    await mountShell(() => runtime.PermChipHost({ platform: "macos" }))
 
     const chip = document.querySelector<HTMLButtonElement>(".a-chip-perm")!
     expect(chip).not.toBeNull()
@@ -429,10 +429,10 @@ describe("composer 权限档位:三档各自真的改变提交参数(#1413;REQ-1
     await flush()
 
     const tiers = () => Array.from(document.querySelectorAll<HTMLButtonElement>("[role='menuitemradio']"))
-    expect(tiers()).toHaveLength(3)
+    expect(tiers()).toHaveLength(4)
     const labels = tiers().map((tier) => tier.textContent)
     // AC2:不是两个档共用一个标签 / 副标题。
-    expect(new Set(labels).size).toBe(3)
+    expect(new Set(labels).size).toBe(4)
     // 每一项都是「主标签 + 副标题」两行同构(副标题槽非空)。
     for (const tier of tiers()) expect(tier.querySelector(".a-pop-desc")?.textContent?.trim()).toBeTruthy()
 
@@ -446,15 +446,50 @@ describe("composer 权限档位:三档各自真的改变提交参数(#1413;REQ-1
       }
       tiers().find((candidate) => candidate.textContent === label)!.click()
       await flush()
+      const confirm = document.querySelector<HTMLButtonElement>(".a-perm-confirm")
+      if (confirm) { expect(chip.dataset.mode).not.toBe("unsandboxed"); confirm.click(); await flush() }
       seen.set(chip.dataset.mode!, runtime.submittedAgent())
     }
-    expect([...seen.keys()].sort()).toEqual(["allow", "ask", "readonly"])
+    expect([...seen.keys()].sort()).toEqual(["allow", "ask", "readonly", "unsandboxed"])
     expect(seen.get("allow")).toBeUndefined()
     expect(seen.get("ask")).toBe(runtime.ASK_AGENT)
     expect(seen.get("readonly")).toBe(runtime.READONLY_AGENT)
     // AC4 在真实壳上的那一半:三个提交层结果两两不同(undefined 也算一个值)。
-    expect(new Set(seen.values()).size).toBe(3)
+    expect(seen.get("unsandboxed")).toBe(runtime.UNSANDBOXED_AGENT)
+    expect(new Set(seen.values()).size).toBe(4)
   })
+  test("取消或 Esc 保留原档位；确认后持续显示警示图标与完整无沙盒文字", async () => {
+    await mountShell(() => runtime.PermChipHost({ platform: "macos" }))
+    const chip = document.querySelector<HTMLButtonElement>(".a-chip-perm")!
+    const choose = async () => { chip.click(); await flush(); document.querySelector<HTMLButtonElement>('[data-perm="unsandboxed"]')!.click(); await flush() }
+    await choose()
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("开启全部批准（无沙盒）？")
+    expect(document.querySelector('.a-dialog-description')?.textContent).toContain("你的 Mac")
+    document.querySelector<HTMLButtonElement>('.a-dialog-footer button')!.click()
+    await flush()
+    expect(chip.dataset.mode).toBe("allow")
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    await choose()
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    await flush()
+    expect(chip.dataset.mode).toBe("allow")
+    await choose()
+    document.querySelector<HTMLButtonElement>('.a-perm-confirm')!.click()
+    await flush()
+    expect(chip.dataset.mode).toBe("unsandboxed")
+    expect(chip.textContent).toContain("全部批准 · 无沙盒")
+    expect(chip.querySelector('[data-perm-warning]')).not.toBeNull()
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+  })
+  test("非 macOS 显示自动与没有项目沙盒保护的说明", async () => {
+    await mountShell(() => runtime.PermChipHost({ platform: "linux" }))
+    document.querySelector<HTMLButtonElement>(".a-chip-perm")!.click()
+    await flush()
+    expect(document.querySelector('[data-perm="allow"]')?.textContent).toContain("自动")
+    expect(document.querySelector('[data-perm="allow"]')?.textContent).not.toContain("项目内沙盒")
+    expect(document.querySelector('[data-perm-platform]')?.textContent).toBe("此设备不提供项目沙盒保护。")
+  })
+
 })
 
 describe("桌面菜单:发布面上的每一条在真实壳里都接得住", () => {

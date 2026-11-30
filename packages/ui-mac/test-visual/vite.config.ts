@@ -19,7 +19,7 @@ export default defineConfig({
       name: "codepuppy-visual:providers-stub",
       enforce: "pre",
       resolveId(id, importer) {
-        if (id === "./providers" && importer?.includes("/codepuppy-ui/codepuppy-composer")) return providersStub
+        if (id === "./providers" && (importer?.includes("/codepuppy-ui/codepuppy-composer") || importer?.endsWith("/codepuppy-ui/composer-autocomplete.tsx"))) return providersStub
         // #1686:Banner 的 providers 同样转口整棵前端;云预检场景只需 useContractHealth。
         if (id === "./providers" && importer?.endsWith("/codepuppy-ui/Banner.tsx")) return providersStub
       },

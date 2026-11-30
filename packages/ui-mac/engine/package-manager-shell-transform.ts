@@ -38,14 +38,15 @@ export function packageManagerShellSource(code: string, file: string): string | 
     replace("metadata: { sessionID: context.sessionID },", "metadata: { sessionID: context.sessionID, messageID: context.messageID, callID: context.id },")
     return code
   }
-  code = types + code
+  code = types + 'import { executionHost } from "@opencode/util/codepuppy-execution"\n' + code
   replace("type Active = {", "type Active = {\n  delegate?: PreparedShellDelegate")
   replace("        commands.delete(id)", '        if (command.delegate && command.info.status === "running") yield* Effect.promise(() => command.delegate!.cancel("cancelled"))\n        commands.delete(id)')
   replace("        const id = Shell.ID.ascending()\n        const args = ShellSelect.args(invocation.shell, invocation.command)", `        const id = Shell.ID.ascending()
         const metadata = input.metadata
-        const prepared: { input: PreparedShellExecution; delegate?: PreparedShellDelegate } | undefined = typeof metadata?.sessionID === "string" && typeof metadata.messageID === "string" && typeof metadata.callID === "string"
-          ? { input: { shellID: id, sessionID: metadata.sessionID, messageID: metadata.messageID, callID: metadata.callID, command: invocation.command, cwd: invocation.cwd, shell: invocation.shell } } : undefined
-        if (prepared) yield* hooks.trigger("shell", "codepuppy.prepared", prepared)
+        const decision = yield* (executionHost()?.decide(executionScope?.origin) ?? Effect.succeed({ fenced: true as const }))
+        const prepared: { input: PreparedShellExecution; delegate?: PreparedShellDelegate } | undefined = decision.fenced && typeof metadata?.sessionID === "string" && typeof metadata.messageID === "string" && typeof metadata.callID === "string"
+          ? { input: { fenced: true, shellID: id, sessionID: metadata.sessionID, messageID: metadata.messageID, callID: metadata.callID, command: invocation.command, cwd: invocation.cwd, shell: invocation.shell } } : undefined
+        if (prepared) yield* hooks.trigger("shell", "codepuppy.prepared", prepared).pipe(Effect.provideService(ExecutionScope, undefined))
         const delegate = prepared?.delegate
         const args = ShellSelect.args(invocation.shell, delegate?.executionSource ?? invocation.command)`)
   replace('                    stdin: "ignore",', `                    stdin: "ignore",

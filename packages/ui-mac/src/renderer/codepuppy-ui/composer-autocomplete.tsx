@@ -30,10 +30,11 @@ import { setExtHubOpen, setHubSection } from "../extensions/ext-hub-state"
 import { composerAgent, composerPerm, INTERNAL_AGENTS, permLocksAgent, setComposerAgent, type PermMode } from "./composer-state"
 
 /** 装配弹窗里「计划行被哪一档压住」的点名用标签(与 codepuppy-composer.tsx 的 PERM_TEXT 同一组键;穷举,少一档 typecheck 红)。 */
-const PERM_LABEL_KEY: Record<PermMode, "codepuppy.composer.permAllow" | "codepuppy.composer.permAsk" | "codepuppy.composer.permReadonly"> = {
+const PERM_LABEL_KEY: Record<PermMode, "codepuppy.composer.permAllow" | "codepuppy.composer.permAsk" | "codepuppy.composer.permReadonly" | "codepuppy.composer.permUnsandboxed"> = {
   allow: "codepuppy.composer.permAllow",
   ask: "codepuppy.composer.permAsk",
   readonly: "codepuppy.composer.permReadonly",
+  unsandboxed: "codepuppy.composer.permUnsandboxed",
 }
 import {
   applyMention,

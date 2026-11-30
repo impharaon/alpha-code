@@ -56,6 +56,7 @@ export default defineConfig({
         input: {
           index: "src/main/index.ts",
           sidecar: "src/main/sidecar.ts",
+          "execution-file-worker": "src/main/execution-file-worker.ts",
           "ext-cas-gc-worker": "src/main/ext-cas-gc-worker.ts",
         },
         // Keep this identical to electron-vite's Node 20.11+ shim. Its regex insertion can

@@ -1,3 +1,5 @@
+import { desktopOS } from "../desktop-os"
+import { Dialog } from "./Dialog"
 import { setSessionNetworkTier } from "./network-egress"
 // CodePuppyComposer — REQ-055/REQ-125 C7:alpha 唯一的 composer 组件(用户拍板 2026-07-07:「一个 CSS
 // 一个完整的组件」「自建,不再集成 opencode」)。首页(mode="home")、新会话与会话页
@@ -457,18 +459,24 @@ const PERM_TEXT: Record<PermMode, { label: DictKey; hint: DictKey }> = {
   allow: { label: "codepuppy.composer.permAllow", hint: "codepuppy.composer.permAllowHint" },
   ask: { label: "codepuppy.composer.permAsk", hint: "codepuppy.composer.permAskHint" },
   readonly: { label: "codepuppy.composer.permReadonly", hint: "codepuppy.composer.permReadonlyHint" },
+  unsandboxed: { label: "codepuppy.composer.permUnsandboxed", hint: "codepuppy.composer.permUnsandboxedHint" },
 }
-const PERM_ICON: Record<PermMode, () => JSX.Element> = { allow: ShieldOpen, ask: ShieldAsk, readonly: ShieldEye }
+const UnsandboxedWarning = () => <svg class="a-ic a-ic-sm" viewBox={ico} aria-hidden="true" data-perm-warning=""><path d="m12 3 10 18H2Z"/><path d="M12 9v5m0 3v.1"/></svg>
+const PERM_ICON: Record<PermMode, () => JSX.Element> = { allow: ShieldOpen, ask: ShieldAsk, readonly: ShieldEye, unsandboxed: UnsandboxedWarning }
 const permLabel = (mode: PermMode) => t(PERM_TEXT[mode].label)
 
 type CommandApi = ReturnType<typeof useCommand>
 
-export function PermChip() {
+export function PermChip(props: { platform?: ReturnType<typeof desktopOS> } = {}) {
+  const mac = () => (props.platform ?? desktopOS()) === "macos"
+  const [confirming, setConfirming] = createSignal(false)
   const { isOpen, toggle, close } = useChip()
   let btn: HTMLButtonElement | undefined
-  const pick = (m: PermMode) => {
-    setComposerPerm(m)
+  const pick = (mode: PermMode) => {
     close()
+    if (mode === "unsandboxed" && composerPerm() !== "unsandboxed") { setConfirming(true); return }
+    setComposerPerm(mode)
+    btn?.focus()
   }
   return (
     <div class="a-pop-wrap" data-kind="perm">
@@ -497,17 +505,18 @@ export function PermChip() {
                 data-perm={mode}
                 onClick={() => pick(mode)}
               >
-                {PERM_ICON[mode]()} {t(PERM_TEXT[mode].label)} <span class="a-pop-desc">{t(PERM_TEXT[mode].hint)}</span>
+                {PERM_ICON[mode]()} {mode === "allow" && mac() ? t("codepuppy.composer.permAutoSandbox") : permLabel(mode)} <span class="a-pop-desc">{mode === "allow" && !mac() ? t("codepuppy.composer.permAutoOtherHint") : t(PERM_TEXT[mode].hint)}</span>
               </button>
             )}
           </For>
-          {/* REQ-236:三档共同、任何档都越不过的那几样(批准稿 #tier-menu 底部一句)。 */}
-          <div class="a-pop-sep" role="separator" />
-          <div class="a-pop-note" role="presentation" data-perm-boundary="">
-            {t("codepuppy.composer.permBoundary")}
-          </div>
+          <Show when={!mac()}><div class="a-pop-note" data-perm-platform="">{t("codepuppy.composer.permNoSandbox")}</div></Show>
         </ChipPopover>
       </Show>
+      <Dialog open={confirming()} onClose={() => setConfirming(false)} title={t("codepuppy.composer.permUnsandboxedConfirm")}
+        description={t("codepuppy.composer.permUnsandboxedBody", { device: mac() ? t("codepuppy.composer.permDeviceMac") : t("codepuppy.composer.permDeviceOther") })}
+        restoreFocus={() => btn}
+        footer={<><button class="a-btn" type="button" autofocus onClick={() => setConfirming(false)}>{t("codepuppy.composer.permCancel")}</button><button class="a-btn a-perm-confirm" type="button" onClick={() => { setComposerPerm("unsandboxed"); setConfirming(false) }}>{t("codepuppy.composer.permUnsandboxedEnable")}</button></>}
+      />
     </div>
   )
 }

@@ -49,7 +49,7 @@
     <div class="sec-head">
       <div class="sec-kicker">Overview · 设计目标</div>
       <h2>一套输入框，三层模型，登录即解锁代理节点</h2>
-      <p class="lede">首页与对话页共用<strong>同一个 composer</strong>(纯白、柔和阴影、克制图标);模型选择重做成三层 —— <strong>代理节点(alpha-platform,登录解锁)</strong> · <strong>国内直连(填 Key 即用)</strong> · <strong>自定义节点(Base URL + Key + 自定义模型/等级/effort,即 OpenRouter 场景)</strong>。新增 <strong>effort</strong> 与 <strong>权限(全部批准/请求审批/只读,alpha-code#1413 起三档各自发不同请求)</strong> 两个控件,均挂在 opencode 已有的真实接缝上。</p>
+      <p class="lede">首页与对话页共用<strong>同一个 composer</strong>(纯白、柔和阴影、克制图标);模型选择重做成三层 —— <strong>代理节点(alpha-platform,登录解锁)</strong> · <strong>国内直连(填 Key 即用)</strong> · <strong>自定义节点(Base URL + Key + 自定义模型/等级/effort,即 OpenRouter 场景)</strong>。新增 <strong>effort</strong> 与 <strong>权限(只读/请求审批/自动/无沙盒，见第 07 节)</strong> 两个控件,均挂在 opencode 已有的真实接缝上。</p>
     </div>
     <div class="note"><b>顶部可切换</b>四种账号态「会员 / 仅余额 / 余额不足 / 未登录」,实时观察代理节点的<strong>开放 / 软锁 / 硬锁</strong>差异,以及「浅色 / 深色」。所有颜色取自 <span class="mono">codepuppy-ui/tokens.css</span> 真值。</div>
   </section>
@@ -197,7 +197,7 @@
       </div>
       <div class="legend">
         <div><span class="n">1</span> + 添加 — 打开「文件/终端/目标/计划/扩展」菜单</div>
-        <div><span class="n">2</span> 权限 — 一档一色:全部批准(indigo,默认档)/ 请求审批(中性)/ 只读(深绿);等待审批时 chip 不变色,由审批卡表达</div>
+        <div><span class="n">2</span> 权限 — 自动(indigo,默认档)/ 请求审批(中性)/ 只读(深绿)/ 无沙盒(红底警告);等待审批时 chip 不变色,由审批卡表达</div>
         <div><span class="n">3</span> 模型 — 三层选择器,带供应商图标</div>
         <div><span class="n">4</span> effort — 低/中/高/超高(随模型能力启停)</div>
         <div><span class="n">5</span> 发送 — 有内容时点亮 indigo</div>
@@ -422,32 +422,16 @@
 
   <!-- ============ 7 PERMISSION ============ -->
   <section class="sec" id="perm">
-    <div class="sec-head">
-      <div class="sec-kicker">07 · 权限</div>
-      <h2>全部批准 / 请求审批 / 只读 — 三档,每档提交的请求逐字节不同</h2>
-      <p class="lede">opencode 后端<strong>已有</strong>权限引擎(<span class="mono">"ask" | "allow" | "deny"</span> 三值,配 <span class="mono">permission.asked</span> 事件与 once/always/reject 回应)。工具栏开关 + 审批卡片在这里;<strong>每一档在提交层都必须发出不同的请求</strong> —— 2026-09-23 实测(<span class="mono">docs/architecture/2026-09-23-runtime-permission-tiers.md</span>)当时的「请求审批」提交时不带 agent、落到引擎默认档 <span class="mono">build</span>(<span class="mono">"*": "allow"</span>),改文件 / 跑命令一次都不问;alpha-code#1413 起三档如下。</p>
+    <div class="sec-head" id="tier-popover">
+      <div class="sec-kicker">07 · 权限 · 已落地</div>
+      <h2>只读 / 请求审批 / 自动 / 全部批准 · 无沙盒</h2>
+      <p class="lede">采用 <a href="../../2026-11-30-safety-4tier-selector/frame.html#tier-popover">2026-11-30 已批准增量稿</a>。新会话默认自动；macOS 显示「自动（项目内沙盒）」。界面实现：<a href="../../../../packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.tsx">PermChip 与确认框</a>、<a href="../../../../packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.css">样式</a>。</p>
     </div>
-    <div class="row">
-      <div style="width:300px">
-        <div class="pop up static perm-menu" style="width:300px">
-          <div class="menu-label">运行权限</div>
-          <div class="menu-item is-on"><svg class="ic" viewBox="0 0 24 24"><path d="M12 2l8 4v6c0 5-3.5 8-8 10-4.5-2-8-5-8-10V6z"/></svg>全部批准<span class="desc">所有工具直接执行,项目外文件夹和 .env 除外。</span></div>
-          <div class="menu-item"><svg class="ic" viewBox="0 0 24 24"><path d="M12 2l8 4v6c0 5-3.5 8-8 10-4.5-2-8-5-8-10V6z"/><path d="M9 12l2 2 4-4"/></svg>请求审批<span class="desc">改文件、运行命令、交给其它助手前询问。外部与云端工具按设置执行。</span></div>
-          <div class="menu-item"><svg class="ic" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="2.5"/></svg>只读<span class="desc">不能改文件、运行命令、交给其它助手。项目外文件夹不可访问;外部与云端工具每次询问。</span></div>
-          <div class="menu-sep"></div>
-          <div class="menu-note">任何档都越不过:已停用的工具、未获准的网址、项目外写入。</div>
-        </div>
-      </div>
-      <div style="flex:1;min-width:300px;display:flex;flex-direction:column;gap:14px">
-        <div class="note" id="perm-desc"><b>2026-10-31 并入</b>(增量稿 <a href="../../2026-10-30-req236-permission-cards/frame.html#tier-menu"><code>2026-10-30-req236-permission-cards/</code></a> <code>#tier-menu</code>,alpha-code#1575 已落地,与代码逐字一致):每档说明写出边界、折到第二行,菜单宽 300;底部一句三档共同的「任何档都越不过:已停用的工具、未获准的网址、项目外写入。」下面这张审批卡是早期示意,<b>现行批准面板见 <a href="../conversation-timeline/design.html#approval-states">时间线活稿 8.6.1</a></b>。</div>
-        <div class="perm-card" style="max-width:none">
-          <div class="ph"><svg class="ic sm" viewBox="0 0 24 24" style="color:var(--a-warning)"><path d="M12 2l8 4v6c0 5-3.5 8-8 10-4.5-2-8-5-8-10V6z"/></svg>请求审批 · 工具执行</div>
-          <div class="pb">agent 想运行命令:<code>rm -rf node_modules &amp;&amp; bun install</code></div>
-          <div class="pa"><button class="btn-primary">允许一次</button><button class="btn-ghost">总是允许此类</button><button class="btn-ghost">拒绝</button></div>
-        </div>
-        <div class="note"><b>映射(alpha-code#1413 落地形状)</b>:三档都是<strong>每条消息自带的 agent 字段</strong>,不写会话 / 项目配置 —— 全部批准 → 不带 agent(引擎默认 <span class="mono">build</span>,新会话默认档;它就是此前默认档的真实行为);请求审批 → <span class="mono">agent:"alpha-ask"</span>(主进程注入的 hidden agent = build + <span class="mono">edit</span>/<span class="mono">bash</span> 改 <span class="mono">ask</span>,不多不少,无 prompt);只读 → <span class="mono">agent:"alpha-readonly"</span>(<span class="mono">edit</span>/<span class="mono">bash</span> deny)。请求审批与只读都压过手选的计划 / 第三方主档(chip 置灰并点名是哪一档压的)。按钮 → SDK <span class="mono">permission.respond({response:"once|always|reject"})</span>。<b>诚实的边界</b>:「全部批准」取消的只是逐次审批那一层 —— 工作区外路径、<span class="mono">*.env</span> 读取、doom loop、非内置工具出厂仍会问;进程围栏 / 出网围栏 / 发送前拦截 / 组织下发的 deny 与本档无关。判据:<span class="mono">packages/opencode/test/permission/codepuppy-composer-tiers.test.ts</span>(引擎层真问 / 真放行 / 真拒)+ <span class="mono">composer-state.test.ts</span>(三份请求体逐字节不同)+ <span class="mono">shell-commands.test.ts</span>(真壳逐档点选)。</div>
-      </div>
-    </div>
+    <iframe title="已批准四档权限设计" src="../../2026-11-30-safety-4tier-selector/frame.html#tier-popover" style="width:100%;height:900px;border:1px solid var(--a-border);border-radius:16px"></iframe>
+    <div class="note" id="unsandboxed-confirm"><b>无沙盒确认</b>：<a href="../../2026-11-30-safety-4tier-selector/frame.html#unsandboxed-confirm">批准稿</a>。仅进入该档时确认一次；取消或 Esc 保留原档。实现使用既有 Dialog，默认焦点为取消。</div>
+    <div class="note" id="active-pill-states"><b>持续提示</b>：<a href="../../2026-11-30-safety-4tier-selector/frame.html#active-pill-states">亮暗主题批准稿</a>。启用后显示红底、警告图标和「全部批准 · 无沙盒」，不随菜单关闭消失。</div>
+    <div class="note" id="non-mac-honest-state"><b>非 macOS</b>：<a href="../../2026-11-30-safety-4tier-selector/frame.html#non-mac-honest-state">批准稿</a>。自动档不带项目沙盒标签，并说明「此设备不提供项目沙盒保护。」；无人值守不出现无沙盒选项。确认框中关于其它进程仍受沙盒的冻结边界句与平台规则冲突，待裁定。</div>
+    <div class="note"><b>行为检查</b>：<a href="../../../../packages/ui-mac/src/renderer/sidebar/shell-commands.test.ts">真实组件菜单与确认交互</a>、<a href="../../../../packages/ui-mac/src/renderer/codepuppy-ui/composer-popover-gap.browser.test.ts">Chromium 亮暗主题、对比度与窄屏</a>。审批卡继续使用<a href="../conversation-timeline/design.html#approval-states">时间线活稿</a>。</div>
   </section>
 
   <!-- ============ 8 COMPOSER SECONDARY MENUS ============ -->

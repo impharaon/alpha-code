@@ -1,0 +1,207 @@
+import childProcess from "node:child_process"
+import Module, { syncBuiltinESMExports } from "node:module"
+import { createHash, randomBytes } from "node:crypto"
+import { promisify } from "node:util"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
+import { ProcessFenceError } from "./process-fence-apply"
+
+const SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+const GRANT = "CODEPUPPY_EXEC_GRANT"
+type SpawnOptions = { env?: NodeJS.ProcessEnv; shell?: boolean | string; argv0?: string }
+type Grant = { command: string; argsHash: string; rootSessionID: string; callID: string }
+type Pty = { spawn: (file: string, args: string[], options: SpawnOptions) => unknown }
+
+/** Installed before importing the engine. Profiles and grants never leave process memory as files. */
+export function installExecutionSpawnFloor(initialProfile: string) {
+  if (process.platform !== "darwin") throw new ProcessFenceError("seatbelt is darwin-only")
+  if (!existsSync(SANDBOX_EXEC)) throw new ProcessFenceError("sandbox-exec missing")
+  if (!initialProfile.includes("(deny file-write*)"))
+    throw new ProcessFenceError("refusing a profile without (deny file-write*)")
+  let profile = initialProfile
+  const grants = new Map<string, Grant>()
+  const original = { ...childProcess }
+  const hash = (args: readonly string[]) => createHash("sha256").update(JSON.stringify(args)).digest("hex")
+  const project = (file: string, args: string[], options: SpawnOptions = {}, terminal = false) => {
+    const env = { ...(options.env ?? process.env) }
+    const token = env[GRANT]
+    delete env[GRANT]
+    const grant = token && grants.get(token)
+    if (token) grants.delete(token)
+    if (!terminal && grant && grant.command === file && grant.argsHash === hash(args))
+      return { file, args, options: { ...options, env } }
+    if (token) console.warn("execution fence: invalid or consumed spawn grant; using sandbox")
+    if (options.argv0 !== undefined) console.warn("execution fence: sandbox wrapper uses target path as argv[0]")
+    const target = options.shell
+      ? [typeof options.shell === "string" ? options.shell : "/bin/sh", "-c", [file, ...args].join(" ")]
+      : [file, ...args]
+    return { file: SANDBOX_EXEC, args: ["-p", profile, "--", ...target], options: { ...options, env, shell: false } }
+  }
+
+  childProcess.spawn = ((file: string, args?: string[] | SpawnOptions, options?: SpawnOptions) => {
+    const call = project(file, Array.isArray(args) ? args : [], Array.isArray(args) ? options : (args ?? options))
+    return original.spawn(call.file, call.args, call.options)
+  }) as typeof childProcess.spawn
+  childProcess.spawnSync = ((file: string, args?: string[] | SpawnOptions, options?: SpawnOptions) => {
+    const call = project(file, Array.isArray(args) ? args : [], Array.isArray(args) ? options : (args ?? options))
+    return original.spawnSync(call.file, call.args, call.options)
+  }) as typeof childProcess.spawnSync
+
+  childProcess.execFile = ((file: string, args?: unknown, options?: unknown, callback?: unknown) => {
+    const argv = Array.isArray(args) ? (args as string[]) : []
+    const opts = (Array.isArray(args) ? options : args) as SpawnOptions | undefined
+    const done =
+      typeof callback === "function"
+        ? callback
+        : typeof options === "function"
+          ? options
+          : typeof args === "function"
+            ? args
+            : undefined
+    const call = project(file, argv, typeof opts === "object" ? opts : undefined)
+    return original.execFile(call.file, call.args, call.options, done as Parameters<typeof original.execFile>[3])
+  }) as typeof childProcess.execFile
+  childProcess.execFileSync = ((file: string, args?: string[] | SpawnOptions, options?: SpawnOptions) => {
+    const call = project(file, Array.isArray(args) ? args : [], Array.isArray(args) ? options : (args ?? options))
+    return original.execFileSync(call.file, call.args, call.options)
+  }) as typeof childProcess.execFileSync
+  childProcess.exec = ((
+    command: string,
+    options?: SpawnOptions | ((...args: unknown[]) => void),
+    callback?: (...args: unknown[]) => void,
+  ) => {
+    const opts = typeof options === "object" ? options : undefined
+    const call = project(typeof opts?.shell === "string" ? opts.shell : "/bin/sh", ["-c", command], {
+      ...opts,
+      shell: false,
+    })
+    return original.execFile(
+      call.file,
+      call.args,
+      call.options,
+      (typeof options === "function" ? options : callback) as Parameters<typeof original.execFile>[3],
+    )
+  }) as typeof childProcess.exec
+  childProcess.execSync = ((command: string, options?: SpawnOptions) => {
+    const call = project(typeof options?.shell === "string" ? options.shell : "/bin/sh", ["-c", command], {
+      ...options,
+      shell: false,
+    })
+    return original.execFileSync(call.file, call.args, call.options)
+  }) as typeof childProcess.execSync
+  childProcess.fork = ((
+    modulePath: string | URL,
+    args?: string[] | childProcess.ForkOptions,
+    options?: childProcess.ForkOptions,
+  ) => {
+    const opts = Array.isArray(args) ? options : (args ?? options)
+    const env = { ...(opts?.env ?? process.env) }
+    delete env[GRANT]
+    return original.fork(modulePath, Array.isArray(args) ? args : [], {
+      ...opts,
+      env,
+      execPath: SANDBOX_EXEC,
+      execArgv: ["-p", profile, "--", opts?.execPath ?? process.execPath, ...(opts?.execArgv ?? process.execArgv)],
+    })
+  }) as typeof childProcess.fork
+
+  const moduleLoader = Module as unknown as {
+    _load: (request: string, parent: unknown, isMain?: boolean) => unknown
+    _resolveFilename: (request: string, parent: unknown) => string
+  }
+  const load = moduleLoader._load
+  const ptys = new WeakMap<object, object>()
+  moduleLoader._load = function (request, parent, isMain) {
+    const loaded = load.call(this, request, parent, isMain)
+    const isPty =
+      request === "@lydell/node-pty" ||
+      request.startsWith("@lydell/node-pty-") ||
+      (process.env.OPENCODE_NODE_PTY_PATH &&
+        moduleLoader._resolveFilename(request, parent) === process.env.OPENCODE_NODE_PTY_PATH)
+    if (!isPty || !loaded || typeof loaded !== "object" || !("spawn" in loaded) || typeof loaded.spawn !== "function")
+      return loaded
+    const present = ptys.get(loaded)
+    if (present) return present
+    const native = loaded as Pty
+    const wrapped = {
+      ...native,
+      spawn(file: string, args: string[], options: SpawnOptions) {
+        const call = project(file, args, options, true)
+        return native.spawn(call.file, call.args, call.options)
+      },
+    }
+    ptys.set(loaded, wrapped)
+    ptys.set(wrapped, wrapped)
+    return wrapped
+  }
+  for (const method of [childProcess.exec, childProcess.execFile]) {
+    Object.defineProperty(method, promisify.custom, {
+      value: (...args: unknown[]) => {
+        let child: childProcess.ChildProcess | undefined
+        const result = new Promise((resolve, reject) => {
+          child = Reflect.apply(method, childProcess, [
+            ...args,
+            (error: Error | null, stdout: string | Buffer, stderr: string | Buffer) => {
+              if (error) {
+                reject(Object.assign(error, { stdout, stderr }))
+                return
+              }
+              resolve({ stdout, stderr })
+            },
+          ])
+        })
+        return Object.assign(result, { child })
+      },
+    })
+  }
+  syncBuiltinESMExports()
+  const probe = (directory: string) => {
+    const file = join(directory, `codepuppy-fence-probe-${process.pid}-${randomBytes(8).toString("hex")}`)
+    const result = childProcess.spawnSync(
+      process.execPath,
+      [
+        "-e",
+        'try { const fs = require("node:fs"); fs.writeFileSync(process.argv[1], "probe"); fs.rmSync(process.argv[1]); console.log("writable") } catch(error) { console.log(error.code) }',
+        file,
+      ],
+      { encoding: "utf8", env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } },
+    )
+    if (result.error || result.status !== 0)
+      throw new ProcessFenceError(
+        `sandbox_init failed (rc=${result.status}): ${result.error?.message ?? result.stderr.trim()}`,
+      )
+    return { file, result: result.stdout.trim() }
+  }
+  const outside = probe("/private/var/tmp")
+  if (outside.result !== "EPERM")
+    throw new ProcessFenceError(
+      `sandbox_init returned 0 but a write outside the writable set landed (${outside.file}) — the fence is void, refusing to start the engine`,
+    )
+  const inside = probe(process.cwd())
+  if (inside.result !== "writable")
+    throw new ProcessFenceError(`fence applied but the engine cwd is not writable (${inside.file}): ${inside.result}`)
+
+  return {
+    revise(next: string) {
+      profile = next
+    },
+    spawnFileWorker(file: string, nextProfile: string) {
+      const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: "1" }
+      delete env[GRANT]
+      return original.spawn(SANDBOX_EXEC, ["-p", nextProfile, "--", process.execPath, "--no-warnings", file], {
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+      })
+    },
+    grant(command: string, args: readonly string[], rootSessionID: string, callID: string) {
+      const token = randomBytes(32).toString("hex")
+      grants.set(token, { command, argsHash: hash(args), rootSessionID, callID })
+      return {
+        environment: { [GRANT]: token },
+        revoke: () => {
+          grants.delete(token)
+        },
+      }
+    },
+  }
+}

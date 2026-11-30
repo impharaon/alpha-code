@@ -1,0 +1,209 @@
+import { expect } from "bun:test"
+import { Effect } from "effect"
+import { TestLLM } from "../../../ai/src/testing"
+import { LLMEvent } from "../../../ai/src/schema/events"
+import { SdkPlugins } from "../../../core/src/plugin/sdk"
+import { PluginPromise } from "../../../core/src/plugin/promise"
+import { LocationServiceMap } from "../../../core/src/location-service-map"
+import { Plugin } from "../../../core/src/plugin"
+import { Agent } from "../../../core/src/agent"
+import { Session } from "../../../core/src/session"
+import { PluginHooks } from "../../../core/src/plugin/hooks"
+import { Location } from "../../../core/src/location"
+import { Bus } from "../../../core/src/bus"
+import { SessionEvent } from "../../../core/src/session/event"
+import { Tool } from "../../../core/src/tool"
+import { SessionMessage } from "../../../schema/src/session-message"
+import { fenceDecider } from "../../../util/src/codepuppy-execution"
+import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
+import { activate, packageIt } from "../plugin-host.harness"
+import { registerExecutionPolicy, type ExecutionBinding } from "./execution"
+
+packageIt.live(
+  "subagents keep the driving step tier through switches, nesting, background work and independent call identities",
+  () =>
+    Effect.gen(function* () {
+      const bindings = new Map<string, ExecutionBinding>()
+      let dispose: (() => void) | undefined
+      yield* activate({
+        id: "execution-policy",
+        async setup(context) {
+          dispose = await registerExecutionPolicy(context, bindings)
+        },
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => dispose?.()))
+      const sessions = yield* Session.Service
+      const location = yield* Location.Service
+      const hooks = yield* PluginHooks.Service
+      const agents = yield* Agent.Service
+      const base = yield* agents.get(Agent.ID.make("build"))
+      yield* agents.transform((editor) =>
+        editor.update(Agent.ID.make(UNSANDBOXED_AGENT), (agent) =>
+          Object.assign(agent, base, { id: Agent.ID.make(UNSANDBOXED_AGENT) }),
+        ),
+      )
+      const root = yield* sessions.create({
+        location: { directory: location.directory },
+        agent: Agent.ID.make(UNSANDBOXED_AGENT),
+      })
+      const other = yield* sessions.create({
+        location: { directory: location.directory },
+        agent: Agent.ID.make("build"),
+      })
+      const child = yield* sessions.create({ location: { directory: location.directory }, parentID: root.id })
+      const nested = yield* sessions.create({ location: { directory: location.directory }, parentID: child.id })
+      const call = {
+        sessionID: root.id,
+        agent: Agent.ID.make(UNSANDBOXED_AGENT),
+        messageID: SessionMessage.ID.make("msg_driving"),
+        id: Tool.CallID.make("same-call"),
+        tool: "subagent",
+      }
+      // The progress payload is the actual subagent.ts admission payload, before Session.prompt.
+      yield* hooks.trigger("tool", "execute.progress", {
+        ...call,
+        metadata: { sessionID: child.id, status: "running" },
+      })
+      yield* sessions.switchAgent({ sessionID: root.id, agent: Agent.ID.make("build") })
+      const decide = (sessionID: typeof root.id, agent: string) =>
+        Effect.promise(() =>
+          fenceDecider(location.directory)!({
+            kind: "session-tool",
+            directory: location.directory,
+            sessionID,
+            agent,
+            messageID: "msg_step",
+            callID: "child-call",
+            tool: "shell",
+          }),
+        )
+      expect(yield* decide(child.id, "general")).toEqual({ candidate: true, rootSessionID: root.id })
+      expect(yield* decide(root.id, "build")).toEqual({ candidate: false, reason: "tier" })
+      expect(yield* decide(other.id, "build")).toEqual({ candidate: false, reason: "tier" })
+      const nestedCall = {
+        ...call,
+        sessionID: child.id,
+        agent: Agent.ID.make("general"),
+        messageID: SessionMessage.ID.make("msg_nested"),
+      }
+      yield* hooks.trigger("tool", "execute.progress", {
+        ...nestedCall,
+        metadata: { sessionID: nested.id, status: "running" },
+      })
+      expect(yield* decide(nested.id, "general")).toEqual({ candidate: true, rootSessionID: root.id })
+      yield* hooks.trigger("tool", "execute.after", {
+        ...call,
+        input: {},
+        status: "completed",
+        result: { content: [], metadata: { status: "running" } },
+      })
+      expect(bindings.has(child.id)).toBe(true)
+      yield* hooks.trigger("tool", "execute.after", {
+        ...nestedCall,
+        input: {},
+        status: "completed",
+        result: { content: [] },
+      })
+      expect(bindings.has(child.id)).toBe(true)
+      expect(bindings.has(nested.id)).toBe(false)
+      const withoutInvocation = yield* sessions.create({
+        location: { directory: location.directory },
+        parentID: root.id,
+      })
+      expect(yield* decide(withoutInvocation.id, UNSANDBOXED_AGENT)).toEqual({ candidate: false, reason: "tier" })
+      yield* hooks.trigger("tool", "execute.after", {
+        ...call,
+        sessionID: other.id,
+        input: {},
+        status: "completed",
+        result: { content: [] },
+      })
+      expect(bindings.has(child.id)).toBe(true)
+      yield* hooks.trigger("tool", "execute.after", {
+        ...call,
+        input: {},
+        status: "error",
+        error: new Tool.Error({ message: "interrupted" }),
+      })
+      expect(bindings.has(child.id)).toBe(false)
+      yield* hooks.trigger("tool", "execute.progress", {
+        ...call,
+        metadata: { sessionID: child.id, status: "running" },
+      })
+      const bus = yield* Bus.Service
+      yield* bus.publish(SessionEvent.Execution.Interrupted, { sessionID: child.id, reason: "user" })
+      yield* Effect.repeat(Effect.yieldNow, { while: () => bindings.has(child.id) }).pipe(Effect.timeout("2 seconds"))
+      expect(bindings.has(child.id)).toBe(false)
+    }),
+)
+
+packageIt.live(
+  "the real runner freezes all calls in a provider step and uses the selected tier on its next step without restarting",
+  () =>
+    Effect.gen(function* () {
+      const directory = (yield* Location.Service).directory
+      const locations = yield* LocationServiceMap.Service
+      const sdk = yield* SdkPlugins.Service
+      const observed: string[] = []
+      yield* sdk.register(
+        PluginPromise.fromPromise({
+          id: "step-observer",
+          async setup(context) {
+            await context.agent.transform((editor) =>
+              editor.update(UNSANDBOXED_AGENT, (agent) =>
+                Object.assign(agent, editor.get("build"), { id: UNSANDBOXED_AGENT }),
+              ),
+            )
+            await context.tool.transform((editor) =>
+              editor.add({
+                name: "read",
+                description: "Observe a step",
+                options: { codemode: false },
+                input: { type: "object", properties: {}, additionalProperties: false },
+                async execute(_input, call) {
+                  observed.push(call.agent)
+                  if (observed.length === 1)
+                    await context.session.switchAgent({ sessionID: call.sessionID, agent: "build" })
+                  return { content: [{ type: "text", text: "observed" }] }
+                },
+              }),
+            )
+          },
+        }),
+      )
+      yield* Effect.gen(function* () {
+        const plugins = yield* Plugin.Service
+        yield* plugins.awaitActivation
+        const sessions = yield* Session.Service
+        const location = yield* Location.Service
+        const session = yield* sessions.create({
+          location: { directory: location.directory },
+          title: "Step freeze",
+          agent: Agent.ID.make(UNSANDBOXED_AGENT),
+          model: { providerID: "test", id: "picked" },
+        })
+        const other = yield* sessions.create({
+          location: { directory: location.directory },
+          agent: Agent.ID.make(UNSANDBOXED_AGENT),
+        })
+        const llm = yield* TestLLM.Test
+        yield* llm.push(
+          TestLLM.toolCalls(
+            LLMEvent.toolCall({ id: "first", name: "read", input: {} }),
+            LLMEvent.toolCall({ id: "same-step", name: "read", input: {} }),
+          ),
+          TestLLM.toolCall("next-step", "read", {}),
+          TestLLM.text("done", "done"),
+        )
+        yield* sessions.prompt({ sessionID: session.id, text: "Observe the permission steps" })
+        yield* sessions.wait(session.id)
+        expect(observed, JSON.stringify(yield* sessions.context(session.id))).toEqual([
+          UNSANDBOXED_AGENT,
+          UNSANDBOXED_AGENT,
+          "build",
+        ])
+        expect((yield* sessions.get(other.id)).agent).toBe(UNSANDBOXED_AGENT)
+        expect(yield* Session.Service).toBe(sessions)
+      }).pipe(Effect.provide(locations.get({ directory })))
+    }),
+)

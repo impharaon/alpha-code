@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises"
+import { readExecutionFile } from "./execution"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { Result } from "effect"
@@ -20,7 +20,7 @@ export type EnvSnapshot = { path: string; file: ProtectedFiles.ProtectedFile; be
 export async function restoreEnvMutation(input: EnvMutation, roots: ProtectedFiles.ProtectedRoots) {
   const snapshots: EnvSnapshot[] = []
   const load = async (name: string, required: boolean) => {
-    try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await readFile(name)) }
+    try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await readExecutionFile(name)) }
     catch (cause) {
       if ((cause as NodeJS.ErrnoException).code === "ENOENT") return undefined
       if (required) throw new ToolError({ message: `Unable to read env file: ${name}` })

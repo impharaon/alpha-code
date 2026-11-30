@@ -5,7 +5,7 @@
 // 路径两类:无 `/api` 前缀的是 v1 SDK 发的(冻结 app 的 v1 路径与 renderer 自己的客户端);`/api/…` 是 v1 SDK
 // 的 `v2.*` 命名空间与冻结 app 自带的 1.17.13 客户端发的,在 2.x 合并目标 `33f94fce96` 上路径与形状仍在的直通,
 // 已删或挪走的改写。
-import type { OpenCodeClient } from "@opencode/client/promise"
+import { OpenCode, type OpenCodeClient } from "@opencode/client/promise"
 import type {
   AssistantMessage,
   Part,
@@ -18,6 +18,7 @@ import type { RouteContext, RouteHandler, Translator } from "../contract/transla
 import type { TranslatedKey } from "../contract/routes"
 import { toContractSession } from "../contract/session"
 import { projectEventStream } from "./events"
+import { trackMcpSignIn } from "./mcp-sign-in"
 import { decisionError, errorResponse, invalidDecision } from "../contract/errors"
 import { v1DecisionID, type DecisionInput } from "../contract/receipts"
 import { approvals } from "./approvals"
@@ -670,17 +671,45 @@ async function authenticateMcp(context: TranslatorContext<"POST /mcp/:name/auth/
   const method = detail.data.methods.find((item) => item.type === "oauth") as { type: "oauth"; id: string } | undefined
   if (!method) return json({ name: "UnknownError", data: { message: `MCP ${name} has no OAuth method` } }, { status: 400 })
   const attempt = await context.api.integration.oauth.connect({ ...at(context), integrationID: integration.id, methodID: method.id })
+  const target = { ...at(context), integrationID: integration.id, attemptID: attempt.data.attemptID }
+  // I-01:登录进行中界面看得到它(contract/mcp-sign-in.ts):可以交回粘贴的回调地址,可以取消。取消要在调用方自己的请求已中止后
+  // 也送得到引擎(否则引擎那边的尝试与回环监听要等到期才收),所以不带这个请求的取消信号。
+  const cancelled = new AbortController()
+  const cancelAttempt = () =>
+    OpenCode.make({ baseUrl: context.origin, fetch: context.fetch }).integration.oauth.cancel(target).catch(() => undefined)
+  const untrack = trackMcpSignIn({
+    id: attempt.data.attemptID,
+    name,
+    url: attempt.data.url,
+    paste: attempt.data.paste === true,
+    expires: attempt.data.time.expires,
+    complete: async (url) => {
+      await context.api.integration.oauth.complete({ ...target, code: url })
+    },
+    cancel: () => cancelled.abort(),
+  })
   window.api.openLink(attempt.data.url)
-  const poll = async () => {
-    context.signal.throwIfAborted()
-    await new Promise((resolve) => setTimeout(resolve, MCP_AUTH_POLL_MS))
-  }
+  const poll = () =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, MCP_AUTH_POLL_MS)
+      const stop = () => (clearTimeout(timer), resolve())
+      cancelled.signal.addEventListener("abort", stop, { once: true })
+      context.signal.addEventListener("abort", stop, { once: true })
+    })
   let outcome: string
-  do {
-    await poll()
-    outcome = (await context.api.integration.oauth.status({ ...at(context), integrationID: integration.id, attemptID: attempt.data.attemptID }))
-      .data.status
-  } while (outcome === "pending")
+  try {
+    do {
+      await poll()
+      if (cancelled.signal.aborted || context.signal.aborted) {
+        await cancelAttempt()
+        context.signal.throwIfAborted()
+        return context.reply({ status: "failed", error: "cancelled" })
+      }
+      outcome = (await context.api.integration.oauth.status(target)).data.status
+    } while (outcome === "pending")
+  } finally {
+    untrack()
+  }
   // 设计 §4 第 6 步:`complete` 时引擎先写凭证、MCP 随后异步重连(实测 ~250 ms 后才从 pending 变 connected),立刻读会把
   // 成功报成失败(use-extensions 要 connected)。所以 complete 之后每 POLL_MS 读一次,直到这台不是 pending;引擎用 MCP 启动
   // 超时收口,一定停在 connected / failed / needs_auth 之一。failed / expired 直接回当前状态。

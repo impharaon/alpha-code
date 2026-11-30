@@ -16,6 +16,9 @@ import type { EngineInternalDirectories } from "../preload/types"
 import { createOpencode2Translator } from "./opencode2"
 
 export { UNSUPPORTED_ERROR_NAME } from "./contract/errors"
+export type { McpSignIn, McpSignIns } from "./contract/mcp-sign-in"
+/** I-01:进行中的 MCP 登录(当前代翻译器登记);登录对话框读它。 */
+export { mcpSignIns } from "./opencode2/mcp-sign-in"
 
 export type EngineFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 

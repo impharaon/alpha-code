@@ -41,6 +41,7 @@ import { installHomeDraftDiscardNotice } from "./codepuppy-ui/home-draft-discard
 import { ContractFailureBanner } from "./codepuppy-ui/Banner"
 import { CodePuppyBoundary } from "./codepuppy-ui/codepuppy-boundary"
 import { ContractHealthProvider } from "./codepuppy-ui/providers"
+import { McpSignInDialog } from "./codepuppy-ui/mcp-sign-in-dialog"
 import { PermissionWatcher } from "./codepuppy-ui/permission-watcher"
 import { CloudRunWatcher } from "./codepuppy-ui/cloud-run-watcher"
 import { ExtTrustWatcher } from "./codepuppy-ui/ext-trust-watcher"
@@ -70,7 +71,7 @@ import { CODEPUPPY_THEME, CODEPUPPY_THEME_ID } from "./theme-codepuppy"
 import { composeRoutes } from "./route-composition"
 import { installShellBootTimeline } from "./codepuppy-ui/shell-boot-timeline"
 import { markStartupTimeline } from "./startup-timeline"
-import { engineFetch, registerEngineOrigin } from "../engine-adapter"
+import { engineFetch, mcpSignIns, registerEngineOrigin } from "../engine-adapter"
 
 // Every route composes exactly one Code Puppy surface. There is no second release state and no
 // runtime switch: a fatal render goes to Code Puppy Recovery (SurfaceBoundary), never to an
@@ -549,6 +550,10 @@ render(() => {
           {(key) => (
             <AppInterface defaultServer={key} servers={servers()} router={RestoredMemoryRouter} surfaces={surfaceComponents()}>
               <VideoUploadDialog />
+              {/* I-01:连接器登录进行中 —— 等浏览器、粘贴回调地址、取消。 */}
+              <CodePuppyBoundary name="McpSignInDialog">
+                <McpSignInDialog signIns={mcpSignIns} openLink={(url) => window.api.openLink(url)} />
+              </CodePuppyBoundary>
               {/* C28(S17 T4)崩溃边界下沉:上游 ErrorBoundary 在 AppBaseProviders 内包住全部 children,
                   alpha 任一注入件 throw 会整屏坠成上游 ErrorPage —— 逐个紧裹 CodePuppyBoundary(更内层先命中)
                   = 崩溃只降级该区域。探针 window.__codepuppyCrashProbe */}

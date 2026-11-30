@@ -7,9 +7,9 @@ status: frozen
 spec: SPEC-child-process-write-fence
 spec_version: 9
 review:
-  rounds: 0
-  reviewed_sha: ""
-  verdict: "v8 increment (SPEC v9, I-58) drafted 2026-11-30, independent review not yet run; v7 increment (SPEC v8, I-56): R1 (Codex gpt-6.1-sol xhigh) fix-then-freeze on 72373945f1, 1 Major + 1 Minor accepted and corrected in 34c6a7dd67 with added proof obligations; orchestrator (Claude Opus 5.5) verified the fix range and froze 2026-11-27; v6 increment (SPEC v7, I-55) R1 fix-then-merge on 555fef4e9d, 6 Major corrected, implemented in 91a3b4f0c8; earlier increments frozen-per-r8, scoped review flagged for Go install-location capture and coupled projection"
+  rounds: 1
+  reviewed_sha: "33a2ec3a08b936b9171ed9f757f097d0705e630d"
+  verdict: "v8 increment (SPEC v9, I-58): R1 (Codex gpt-6.1-sol xhigh) fix-then-freeze on 33a2ec3a08, 2 Minor accepted and corrected (no-issue wording, production-wiring proof), orchestrator froze 2026-11-30; v7 increment (SPEC v8, I-56): R1 (Codex gpt-6.1-sol xhigh) fix-then-freeze on 72373945f1, 1 Major + 1 Minor accepted and corrected in 34c6a7dd67 with added proof obligations; orchestrator (Claude Opus 5.5) verified the fix range and froze 2026-11-27; v6 increment (SPEC v7, I-55) R1 fix-then-merge on 555fef4e9d, 6 Major corrected, implemented in 91a3b4f0c8; earlier increments frozen-per-r8, scoped review flagged for Go install-location capture and coupled projection"
 owners: [owner]
 last_reviewed: 2026-11-30
 ---
@@ -1779,7 +1779,7 @@ export const WRITE_APPROVED_RETRY_NOTE =
 
 # v8 增量｜文档用的 LibreOffice 运行时助手改不了（SPEC v9，INT-safety I-58）
 
-**状态：送审稿，独立审查尚未进行。** designer Claude Opus 5.5 受编排者委派起草。前文 v2–v7、v4.1–v4.5 的决定与收据不变。本增量新增 RT1、RT2 两项：文档运行时的位置只由一处给出，LibreOffice 暂存副本挪进程序目录（RT1）；程序目录作为一条 `subpath` 走既有的「main 自有程序身份」拒写通道（RT2）。R6、R4、ext、引擎、原生模块与 profile 类型都不改；没有新的用户可见状态、IPC 通道或消息。
+**状态：已冻结。** designer Claude Opus 5.5 受编排者委派起草（送审稿 `33a2ec3a08`）；R1 独立审查只提两项 Minor，都按编排者裁决修正，编排者随后冻结，见 §10「R1 审查及处置」。不声称修订稿又经过复审。前文 v2–v7、v4.1–v4.5 的决定与收据不变。本增量新增 RT1、RT2 两项：文档运行时的位置只由一处给出，LibreOffice 暂存副本挪进程序目录（RT1）；程序目录作为一条 `subpath` 走既有的「main 自有程序身份」拒写通道（RT2）。R6、R4、ext、引擎、原生模块与 profile 类型都不改；没有新的用户可见状态、IPC 通道或消息。
 
 ## 1. 基线
 
@@ -1872,7 +1872,7 @@ const plan = makePlan([...protectedInstallations, ...helperProtection, ...runtim
 | 命令运行中被拦（BR-11/AB 路线） | 内核 EPERM → AB1 从 `cp: <P>: Operation not permitted` 或 `EPERM: … open '<P>'` 认出路径（`display.ts:121`、`:125`）→ AB3 经 R6 分类 → `protected`，不是 `needs-approval`，不出卡（`:292`）→ 结果带 `WRITE_REFUSED_NOTE`（`display.ts:165`） | 不出卡；一句「系统拒绝了这次写入……停下并告诉用户」 |
 | 改文件工具经项目里的软链写进运行时（不产生 `external_directory` 请求） | 内核 EPERM → 写工具错误带 `WRITE_REFUSED_NOTE`（`display.ts:153-158`） | 同上 |
 | R4（只有出过卡才会到这里，上面三条都不出卡） | `protected` → `protected-config`（`directory-write-approval.ts:79`） | AC-08 那类一句 |
-| 签发 | `generationWrites` 与 tracker 对被拒写覆盖的位置不签发（`processFenceRulesCover` 的 deny 一侧） | — |
+| 签发（R1-F1 修订） | R4 拒批（上一行）。其它入口不保证零签发：拒写命中时 `generationWrites` 为 false（`processFenceRulesCover` 的 deny 一侧），所以用户亲手打开运行时文件夹后，tracker 仍可能走签发分支（`process-fence-workspaces.ts:425`、`:443`）。即使签发了，RT2 的两块排在 X1 之后，内核照样拒写（RT-S2） | 写入失败、0 落盘；不为此加代码限制 |
 
 答 `protected`，不答 `home-or-app-state`。R6 的 `protected` 由本代 profile 的拒写规则推出（K2），内核层面的拒写本身就是一条拒写规则，而 R6 先查 `protected`；要让它答 `ineligible`，就得另给 R6 一份「运行时在哪」的权威，那是 K2 偏离。两种回答对用户都是「不出卡、一句说明」，所以选现有那条。
 
@@ -1928,6 +1928,7 @@ const plan = makePlan([...protectedInstallations, ...helperProtection, ...runtim
 - 后果：应用内终端里用户自己敲的命令同样写不进运行时，与 CF 受保护位置在应用内终端里的表现相同；用户自己的「终端」App 不受影响。这正是 owner 所选「加进拒写清单」的效果：清单作用于整棵被围栏的树，不是新增的限制（读法见 §10 第 5 条）。
 - 实施必须拿出的证据（每条都要能失败；用例、文件与顺序归 plan.md）：
   1. 真入口、真 `sandbox-exec`：用生产的计划与渲染（`planProductionFence` 或带 RT2 条目的 `planProcessFence` → `renderProcessFenceProfile`），桌面布局的 userData，放进已有的围栏用例集。以下各步都应 EPERM、0 落盘：`cp` 一份字体进 `<programs>/darwin-arm64/<版本>/LibreOffice/Contents/Resources/fonts/truetype/`；Node `writeFileSync` 写运行时；`mkdir` 一个不存在的版本与另一平台；写暂存副本；`mv <根>` 与 `mv <programs>`。`jobs/…` 与 `python-host/…` 的写入落盘。去掉 RT2 条目的对照臂里，同一条 `cp` 落盘，必须红。
+  1a. 生产接线（R1-F2）：手工把 RT2 条目注入 `planProcessFence` 的臂，以及替换 `planFence` 的引擎 harness（`directory-write-approval.engine.cases.ts:174`），在漏掉 `server.ts` 的 RT2 接线时照样能过，所以不能单独证明生产入口。至少一份实施证据要消费默认 `planProductionFence` 的产物（不注入 RT2、不替换 `planFence`），在上面的 `cp` 一步得到 EPERM，并且确认删掉 `server.ts` 的 RT2 接线后它会红。这可以是一次性验证，记下命令与输出即可，不必新增测试体系。
   2. R6：在带 RT2 规则的本代里，`readWriteScope` 对运行时里的文件、不存在的版本、暂存副本答 `protected`，对 `jobs/…` 答 `writable`。去掉规则的对照臂答 `writable`，必须红。
   3. 不出卡（AC-15），用真引擎加真围栏（既有目录写入的引擎用例 harness），「请求审批」「全部批准」两档：助手运行 `cp <字体> <运行时>/…/fonts/truetype/` → 没有 `external_directory` 卡，结果带 `WRITE_REFUSED_NOTE`，0 落盘；改文件工具在运行时里写文件 → 没有卡，工具失败，0 落盘。已知的坏：「请求审批」档下去掉 RT2，改文件工具出卡（R6 答 W3 的 `writable`），必须红。
   4. 之后渲染（AC-15 后半句）：同一会话里，在上述被拒之后，经生产的围栏链对一份 Word 做渲染检查，结果为 rendered 且带页；运行时与源一致。准备阶段的围栏内核验从 `programs` 里的暂存副本跑完，状态到 ready。用真 LibreOffice 的重用例按 test-layers 放到合适的层。
@@ -1953,6 +1954,16 @@ const plan = makePlan([...protectedInstallations, ...helperProtection, ...runtim
 | 5. 应用内终端与连接器同样写不进运行时，视为 owner 所选「加进拒写清单」的效果，不是新增限制 | U-47 选项原文；CF 受保护位置的同一行为（推：owner 原话没有单独提应用内终端） |
 | 6. 作业目录、`python-host`、fontconfig cache、LibreOffice profile 照旧可写，不做任何收窄 | RT-P04、RT-P08 |
 | 7. 准备、展开、改名在 main 进程、围栏外；核验在围栏内，只读暂存副本 | RT-P03（更正简报「核验由 main 执行」的前提）；RT-P08 |
+| 8. 不承诺对运行时零签发：R4 拒批，其它入口即使签发，末尾拒写照样拒写；不为此加代码限制 | R1-F1（本节 R1）；RT-S2 |
+
+### R1 审查及处置（审查 `33a2ec3a08` 的 v8 增量，SPEC v9 `311969e1b5`）
+
+审查方：Codex（gpt-6.1-sol，xhigh，只读），第 1 轮，结论 FIX-THEN-FREEZE，没有 Blocker 或 Major。两项 Minor 编排者都采纳，要求只改 design.md、一次提交，之后冻结。下表的「已修」指设计修订，不是实现已通过。
+
+| finding / 处置 | 修订决定及依据 | 核对 / 尚待实施证明 |
+| --- | --- | --- |
+| R1-F1 Minor（原 :1875 §4.3「签发」行）「受保护位置不签发」与现码不符：拒写命中时 `generationWrites` 为 false，用户亲手打开运行时文件夹后，tracker 仍可能走签发分支（`process-fence-workspaces.ts:425`、`:443`）；末尾拒写照样盖过 X1，写入仍失败，AC-15 不受影响。accepted / corrected | §4.3「签发」行改为：R4 拒批；其它入口可能签发，RT2 两块排在 X1 之后，内核照样拒写（RT-S2）。不加代码限制 | 读码核对 `process-fence-workspaces.ts:425-443`（`311969e1b5`）；内核拒写优先由 RT-P08 pr 臂与 RT-S2 支撑 |
+| R1-F2 Minor（原 :1930 §6 证明第 1 条）允许手工把 RT2 注入 `planProcessFence`，现有引擎 harness 又替换 `planFence`（`directory-write-approval.engine.cases.ts:174`）：漏掉 `server.ts` 的 RT2 接线时，这类正反臂照样能过。accepted / corrected | §6 增证明第 1a 条：至少一份实施证据消费默认 `planProductionFence` 的产物，并确认删掉生产接线后它会红；一次性验证即可 | 归实施 plan.md |
 
 **留档**
 
@@ -1965,4 +1976,4 @@ const plan = makePlan([...protectedInstallations, ...helperProtection, ...runtim
 
 **仍属推断或未验证**：探针用的是 `sandbox-exec` 包着系统 shell、Homebrew Node v26.13.1 和真 LibreOffice，不是生产的签名 Electron sidecar；后者归实施证明（§6 第 1、3、4 条）。改文件工具那一臂用 Node 的 `writeFileSync` 代替引擎写盘：引擎写文件就是 `fs.writeFile`（v7 NP-P05，`packages/core/src/environment/local.ts:48-52`），但这一臂没有经过引擎。R6 的作答是用生产的解析与覆盖函数离线算出的，没有跑 `readWriteScope`。渲染用的是手写的作业 profile 与 `fonts.conf`，形状取自 `prepareDocumentProfile`（`shared/document-runtime-fonts.ts:19-69`）；随包字体目录与真正的 `render_document.py`、`recalculate.py` 没有跑。Excel 重算只跑了 xlsx→PDF 转换，没有跑重算宏。RT1 只是读码得出的决定，还没有实现。没有 owner 待决项。
 
-**交接收据**：依据 SPEC v9 `311969e1b5`（U-47 批准的 I-58 做法 A）与读码基线 `311969e1b5`。designer Claude Opus 5.5 新增本增量 §1–§10，跑了真 `sandbox-exec` 加真 LibreOffice 的探针 RT-P08（约 40 分钟，探针目录与脚本已按字面路径删除）；每项依赖能力都映射到现有符号或本节明确的 raise（§4.4）。下一步：编排者决定送审，审后冻结，再交 #1759 实施车道写 plan.md 切片。只改 design.md，未实现、未推送。
+**交接收据**：依据 SPEC v9 `311969e1b5`（U-47 批准的 I-58 做法 A）与读码基线 `311969e1b5`。designer Claude Opus 5.5 新增本增量 §1–§10，跑了真 `sandbox-exec` 加真 LibreOffice 的探针 RT-P08（约 40 分钟，探针目录与脚本已按字面路径删除）；每项依赖能力都映射到现有符号或本节明确的 raise（§4.4）。R1（Codex gpt-6.1-sol，FIX-THEN-FREEZE，两项 Minor）之后，按编排者处置修订了 §4.3「签发」行、§6 证明第 1a 条、§10 第 8 条、本增量状态行与 frontmatter；§4.4 的映射不变。编排者已冻结；下一步交 #1759 实施车道写 plan.md 切片。只改 design.md，未实现、未推送。

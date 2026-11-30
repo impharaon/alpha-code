@@ -259,7 +259,7 @@ describe.each(BOXES)("alpha-code#1686 preflight in the %s send box", (box) => {
     const b = banner()!
     expect(b.kind).toBe("success")
     expect(b.title).toBe("现在可以发起")
-    expect(b.details).toEqual([HOLD("2.21")])
+    expect(b.details).toEqual([HOLD("4.75")])
     expect(b.action).toBeNull()
     if (box === "form") expect(holdLine()).toBeNull()
   })
@@ -296,7 +296,7 @@ describe.each(BOXES)("alpha-code#1686 preflight in the %s send box", (box) => {
       ["额度用完后用余额付", "开"],
     ])
     const b = banner()!
-    expect(b.details).toEqual([zh["codepuppy.ext.cloudErrWallet"], HOLD("2.21")])
+    expect(b.details).toEqual([zh["codepuppy.ext.cloudErrWallet"], HOLD("4.75")])
     expect(b.action!.textContent).toBe("去充值")
     b.action!.click()
     expect(view.actions).toEqual(["recharge"])

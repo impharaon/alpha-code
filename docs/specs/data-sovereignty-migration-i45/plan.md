@@ -411,3 +411,33 @@ AC-01/V1、AC-02/V3、AC-03/V2/V4、AC-05/V8、AC-06/V7 的原迁移与负臂证
 收口补充：真实网络栈 `bun test src/main/net-failure-real-stack.test.ts` 5 pass；路径/凭据/启动参数/SQLite 的七个直接相关文件 180 pass；最终 server 文件 63 pass / 1 个既有 skip；最终六文件守卫再次 61 pass，文档索引 exit 0。上述均为修复后实际结果，不包含被终止的诊断运行。约 50 分钟的本轮工作（含收尾 origin 增量）限于六项指令；17 份样本的生成差异单独提交 `6a0db32142`。截至本节，本轮审计项及 V5 无未解项；未执行 push、PR 或 PR merge。
 
 收尾时共享 origin/alpha 前进到 `4f24d0f2c8`（Kernel revision 3 的可选 presentation 与 requiredKernelRevision），已用 `ce72f03c9b` 干净合并；不涉及 S14/S9 接线。Kernel 两个变更测试文件 26 pass，四包 typecheck 再次 exit 0，fixture identity 5 pass、north-star exit 0。引擎运行时依赖闭包未变，无须再改或重采夹具身份。最终状态 DONE：本轮六项全部完成，原三个 V5 缺口已闭合。
+
+### 2026-11-30 ship gate 三个旧测试宿主收尾
+
+按编排器对 `4464d17c7f` 的定向退回，仅修正三个旧测试文件及其宿主契约，不改变 S14 生产行为：
+
+- `reload-coordinator.test.ts` 仍以实际 main watcher 与真实 Core normalizer 验证「发出 reload 前同步刷新」，改读用户 last-good 层，并断言用户命令未混入 factory 层。仓库代码唯一失效的 `writeExplicitConfig` import/call 已移除；历史设计文档中的旧名称不作改写。
+- `community-excel-retirement.test.ts` 的四个旧断言改为同时保留 standalone home 与 XDG 文件的原始 bytes，包括 malformed 输入和退休环境变量存在的分支；Code Puppy 自身的配置叶/收据仍按实际 teardown 验证。测试的 G 与 standalone XDG 不再共用目录。生产函数经 `removeMcpLeafCopiesUnlocked` → `legacyConfigPaths` 只枚举 Code Puppy truth 与 `EngineStoragePaths.config/opencode.json`，未发现 standalone 写入；仅纠正本函数注释。
+- `ext-package-detail-wiring.cases.ts` 的宿主缺少 main 存储所有者初始化，实际安装中的配置消费者在结果返回前因 `engine storage paths have not been initialized` 抛错；通过现有 `configureMainEngineStorage` 与 `engineGlobalConfigDirectory` 初始化实际测试 U/G。单独失败安装用例即转绿，随后所有 15 个 renderer 子进程用例通过；无放宽断言、轮询或用例计数。
+
+上述均保留原 integration 层与既有 host/import 依赖，不增加用例、全局声明或选择器规则。最初指定三文件命令复现 `28 pass / 6 fail / 1 error`；修改后验证：
+
+```text
+bun test --cwd packages/ui-mac src/main/reload-coordinator.test.ts src/main/community-excel-retirement.test.ts src/renderer/subprocess-cases.test.ts
+45 pass / 0 fail / 203 expect() calls，exit 0（18 个隔离 renderer hosts 均通过）
+bun test --cwd packages/ui-mac ./test-component/ext-package-detail-wiring.cases.ts
+15 pass / 0 fail，exit 0
+bun test --cwd packages/ui-mac src/main/engine-explicit-config.test.ts
+7 pass / 0 fail，exit 0
+bun run --cwd packages/ui-mac typecheck
+No type errors in 2,112 files，exit 0
+rg -n 'writeExplicitConfig' packages/
+零命中（rg exit 1）；全仓其余命中仅为历史设计/计划文本，无失效代码引用
+git diff --check
+exit 0
+affected-tests --list
+exit 0；all tests: .gate-tests changed (gate or declared global input)
+785 个 PR 层文件；为本分支此前 .gate-tests 改动导致的范围，本次未改变声明、未跑 full gate。
+```
+
+额外文件仅为 `community-excel-retirement.ts` 的现状注释与本计划的验证记录；无新增模块或设计偏差。已核 Codex / GPT-6；本轮未 push、开 PR 或 merge。

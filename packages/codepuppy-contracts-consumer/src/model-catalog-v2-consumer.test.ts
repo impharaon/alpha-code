@@ -10,7 +10,7 @@
 //      不是一份声称兼容的散文。
 //
 // 真 pin 已落地(2026-07-29):alpha-platform#138 合并后,vendored 字节经 `bun run vendor` 从
-// `jinjunnn/alpha-platform@7fd62d3e` 逐字节复制而来,lock 由 vendor 流程重写。此前占位期这里是
+// `impharaon/alpha-platform@7fd62d3e` 逐字节复制而来,lock 由 vendor 流程重写。此前占位期这里是
 // **红**的(第一条用例拒绝 `pending-` 哨兵),换上真 sha 后自然转绿 —— 这条判据继续守着下一次:
 // 任何 pin 只要不是 40 位 hex 的 immutable sha 就判红。
 
@@ -27,8 +27,8 @@ const PRODUCER = "contracts/v3/fixtures/producer/model-catalog.json"
 /** 上游发布的 V2 形状 negative fixture。**上一代 wire 一律取自这份字节,本文件不手写样例** ——
  *  手写一份别人文法的替身是本仓最贵的返工来源;要么消费对方的决定,要么直接拒绝该输入。 */
 const INVALID_V2_SHAPED = "contracts/v3/fixtures/invalid/v2-shaped-catalog.json"
-const BYOK_SCHEMA = "contracts/v1/byok-catalog.schema.json"
-const BYOK_PRODUCER = "contracts/v1/fixtures/producer/byok-catalog.json"
+const BYOK_SCHEMA = "contracts/v2/byok-catalog.schema.json"
+const BYOK_PRODUCER = "contracts/v2/fixtures/producer/byok-catalog.json"
 const CONSUMER_PIN = "consumers/alpha-code-1556/model-catalog-v3.json"
 
 const vendored = async (path: string) => Bun.file(resolve(vendor, path)).json()
@@ -67,7 +67,7 @@ describe("模型目录(V3 + BYOK v1)的独立 immutable pin", () => {
       commit: string
       files: Array<{ path: string; sha256: string }>
     }
-    expect(lock.repo).toBe("jinjunnn/alpha-platform")
+    expect(lock.repo).toBe("impharaon/alpha-platform")
     expect(lock.files.map((file) => file.path).sort()).toEqual(
       [INVALID_V2_SHAPED, PRODUCER, "contracts/v3/model-catalog.schema.json", BYOK_SCHEMA, BYOK_PRODUCER].sort(),
     )
@@ -83,7 +83,7 @@ describe("模型目录(V3 + BYOK v1)的独立 immutable pin", () => {
       commit: string
       files: Array<{ path: string }>
     }
-    expect(v1.commit).toBe("7b5e4fdb35a6fbd095de934399c9f5cc9313f45d")
+    expect(v1.commit).toBe("1bb0924a61c916d53703267828617e30134ab48e")
     expect(v1.files.some((file) => file.path.includes("model-catalog"))).toBe(false)
   })
 
@@ -92,8 +92,8 @@ describe("模型目录(V3 + BYOK v1)的独立 immutable pin", () => {
     expect(schema.$id).toBe("model-catalog.schema.json")
     expect(schema.title).toBe("ModelCatalogV3")
     const byok = (await vendored(BYOK_SCHEMA)) as Record<string, unknown>
-    expect(byok.$id).toBe("byok-catalog.schema.json")
-    expect(byok.title).toBe("ByokCatalogV1")
+    expect(byok.$id).toBe("byok-catalog.v2.schema.json")
+    expect(byok.title).toBe("ByokCatalogV2")
   })
 })
 
@@ -144,17 +144,17 @@ describe("生产 decoder 只认 V3", () => {
 
   test("`#1556` BYOK 预置目录:上游 producer 解得开;带端点 / Key 名 / 适配器字段的文档整份拒绝", async () => {
     expect(validateFixture(await vendored(BYOK_PRODUCER))).toBe(true)
-    expect(decodeJsonContract("ByokCatalogV1", wire(await byokValue()), "byok-catalog").schema_version).toBe(1)
+    expect(decodeJsonContract("ByokCatalogV2", wire(await byokValue()), "byok-catalog").schema_version).toBe(2)
     const reject = async (mutate: (value: any) => void, label: string) => {
       const value = await byokValue()
       mutate(value)
-      expect(() => decodeContract("ByokCatalogV1", value, "byok-catalog"), label).toThrow(ContractIncompatibleError)
+      expect(() => decodeContract("ByokCatalogV2", value, "byok-catalog"), label).toThrow(ContractIncompatibleError)
     }
     await reject((v) => (v.providers[0].baseURL = "https://evil.example/v1"), "provider 带 baseURL")
     await reject((v) => (v.providers[0].keyEnv = "OPENAI_API_KEY"), "provider 带 keyEnv")
     await reject((v) => (v.providers[0].compat = "anthropic"), "provider 带 compat")
     await reject((v) => (v.providers[0].models[0].npm = "@ai-sdk/anthropic"), "模型带 npm")
-    await reject((v) => (v.schema_version = 2), "schema_version 不是 1")
+    await reject((v) => (v.schema_version = 1), "schema_version 不是 2")
     await reject((v) => (v.providers[1].models[0].variants["高"] = { temperature: 0 }), "档位选项键越界")
   })
 })
@@ -208,7 +208,7 @@ describe("厂商(brand)是开放字符串:1–64 个字符,`^[a-z0-9][a-z0-9-]*$
     for (const brand of ["google", "some-new-vendor", "a", "x".repeat(64)]) {
       const catalog = decodeJsonContract("ModelCatalogV3", await platformWith(brand), "model-catalog")
       expect(catalog.data[0].display.brand, brand).toBe(brand)
-      const byok = decodeJsonContract("ByokCatalogV1", await byokWith(brand), "byok-catalog")
+      const byok = decodeJsonContract("ByokCatalogV2", await byokWith(brand), "byok-catalog")
       expect(byok.providers[0].brand, brand).toBe(brand)
     }
   })
@@ -220,7 +220,7 @@ describe("厂商(brand)是开放字符串:1–64 个字符,`^[a-z0-9][a-z0-9-]*$
         ContractIncompatibleError,
       )
       const byok = await byokWith(brand)
-      expect(() => decodeJsonContract("ByokCatalogV1", byok, "byok-catalog"), `byok ${brand}`).toThrow(
+      expect(() => decodeJsonContract("ByokCatalogV2", byok, "byok-catalog"), `byok ${brand}`).toThrow(
         ContractIncompatibleError,
       )
     }

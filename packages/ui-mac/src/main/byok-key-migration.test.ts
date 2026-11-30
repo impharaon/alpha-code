@@ -3,7 +3,7 @@ import { cleanupLegacyLayout } from "./layout-cleanup"
 // REQ-237 `#1556` AC5(方案 §2.3 读者迁移表 / I11)—— 迁移前已配置的 BYOK Key 在目录格式迁移后仍然可用。
 //
 // 迁移把 `keyEnv` / `baseURL` / `compat` 从随包目录搬进 App 内置适配器表(byok-adapters.ts),随包 BYOK 段改成
-// ByokCatalogV1 形状。四个直接读者若仍读旧字段,已存的 Key 会**静默**失效:映射不到 env ⇒ 不物化;更糟的是
+// ByokCatalogV2 形状。四个直接读者若仍读旧字段,已存的 Key 会**静默**失效:映射不到 env ⇒ 不物化;更糟的是
 // syncSecretFiles 的清理分支会把「不在 wanted 集」的既有密钥文件删掉 ⇒ 已配好的直连全部不可执行。
 //
 // 这里照生产 fork 的顺序走一遍(index.ts 启动 → server.ts spawnLocalServer):

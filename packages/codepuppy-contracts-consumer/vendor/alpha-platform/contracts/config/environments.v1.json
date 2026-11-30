@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "githubOwner": "impharaon",
+  "githubContentRelayHost": "alpha-github-hk.tidelabs.click",
+  "regionRouting": { "dialCodeEditions": { "86": "cn" }, "otherEdition": "intl" },
+  "environments": {
+    "prod": {
+      "issuer": "https://auth.tidelabs.click",
+      "direct": {
+        "web": "https://codepuppy.cn",
+        "platform": "https://alpha-gateway.tidelabs.click",
+        "account": "https://account.codepuppy.cn",
+        "cloud": "https://alpha-cloud.tidelabs.click",
+        "mcp": "https://alpha-cloud.tidelabs.click/mcp"
+      },
+      "relay": {
+        "platform": "https://alpha-gateway-hk.tidelabs.click",
+        "cloud": "https://alpha-cloud-hk.tidelabs.click",
+        "mcp": "https://alpha-cloud-hk.tidelabs.click/mcp"
+      },
+      "routeMode": { "cn": "relay", "intl": "direct" },
+      "serviceEndpoints": { "account": "https://account.tidelabs.click" },
+      "edgeHosts": { "cloudflare": ["auth.tidelabs.click"], "nginx": ["codepuppy.cn", "www.codepuppy.cn"] }
+    }
+  }
+}

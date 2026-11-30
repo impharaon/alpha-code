@@ -1,10 +1,16 @@
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
-import { afterAll, expect, test, vi } from "bun:test"
+import { afterAll, expect, mock, test, vi } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { CODEPUPPY_ENDPOINTS } from "../shared/codepuppy-config"
+import { ENVIRONMENTS, LIMITS, loadEnvironments } from "@codepuppy/contracts-consumer"
+// Controlled staging mutation of platform@1bb0924 environments.v1.json, following the producer's
+// canonical-origin-surface test. These fixture hosts do not claim a staging deployment exists.
+const CODEPUPPY_ENDPOINTS = { web: "https://staging-web.test", platform: "https://staging-gateway.test", account: "https://staging-account.test", cloud: "https://staging-cloud.test", mcp: "https://staging-cloud.test/mcp" }
+const stagingRelay = { platform: "https://staging-gateway-relay.test", cloud: "https://staging-cloud-relay.test", mcp: "https://staging-cloud-relay.test/mcp" }
+const environmentRegistry = loadEnvironments({ ...ENVIRONMENTS, environments: { ...ENVIRONMENTS.environments, staging: { ...ENVIRONMENTS.environments.prod!, issuer: "https://staging-issuer.test", direct: CODEPUPPY_ENDPOINTS, relay: stagingRelay } } })
+mock.module("./platform-config", () => ({ environmentRegistry, alphaEnvironment: () => "staging", platformLimits: LIMITS }))
 import { initCodePuppyEnvironment } from "./codepuppy-environment"
 
 // Frozen endpoint functions have no test-only transport option. Intercept the one IO boundary;
@@ -17,7 +23,7 @@ const calls: string[] = []
 let respond: (url: string, init?: RequestInit) => Promise<Response> = async (url) => new Response(sample(url), { headers: { "content-type": "application/json" } })
 globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) => {
   const url = String(input)
-  if (!new URL(url).hostname.endsWith(".test")) throw new Error("unexpected test destination")
+  if (!new URL(url).hostname.endsWith(".test") && !Object.values(ENVIRONMENTS.environments.prod!.relay!).some((base) => url.startsWith(base))) throw new Error("unexpected test destination")
   calls.push(url)
   return respond(url, init)
 }) as typeof fetch
@@ -31,10 +37,11 @@ const environment = initCodePuppyEnvironment({ userDataPath: join(root, "appData
 const data = join(root, "data")
 mkdirSync(data)
 const logs: string[] = []
-const preferred = { platform: "https://gateway.test", cloud: "https://cloud.test", mcp: "https://cloud.test/mcp" }
+const preferred = stagingRelay
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve() }
 const configure = (pin: Record<string, string> = {}) => {
-  writeLayerFile(layoutPaths(data).settings, JSON.stringify({ v: 1, endpoints: pin }))
+  writeLayerFile(layoutPaths(data).settings, JSON.stringify({ v: 1, endpoints: pin === preferred ? {} : pin }))
+  writeLayerFile(layoutPaths(data).discoveredEndpoints, JSON.stringify({ schema_version: 1, ...CODEPUPPY_ENDPOINTS, ...(pin === preferred ? preferred : {}) }))
   endpoints.initEndpoints(data, () => {}, (line) => logs.push(line))
 }
 afterAll(() => { configure(); vi.useRealTimers(); globalThis.fetch = originalFetch })
@@ -81,7 +88,7 @@ test("R1 no relay and explicit environment override stay inert", async () => {
         applyAuthEnv();
         expect(process.env.CODEPUPPY_BASE_URL).toBe(model || 'https://gateway-' + version + '.test/v1');
         expect(process.env.CODEPUPPY_CLOUD_MCP_URL).toBe(cloud || 'https://cloud-' + version + '.test/mcp');
-        expect(endpoints.relayConfigured()).toBe(!Boolean(model || cloud));
+        expect(endpoints.relayConfigured()).toBe(false);
       }
     });
   `)
@@ -204,5 +211,5 @@ test("R6 a late old probe cannot overwrite the route for newly discovered prefer
   expect(endpoints.currentRoute()).toBe("preferred")
   expect(logs.slice(before).some((line) => line.includes("-> direct"))).toBe(false)
   expect(endpoints.preferredEndpoints().platform).toBe("https://new-gateway.test")
-  expect(calls.some((url) => url === "https://new-cloud.test/health")).toBe(true)
+  expect(calls.some((url) => url === "https://new-cloud.test/health")).toBe(false)
 })

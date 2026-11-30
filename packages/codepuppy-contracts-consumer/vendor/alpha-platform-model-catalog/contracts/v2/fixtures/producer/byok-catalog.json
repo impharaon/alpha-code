@@ -1,11 +1,11 @@
 {
   "kind": "schema",
-  "contract": "ByokCatalogV1",
+  "contract": "ByokCatalogV2",
   "expect": "valid",
   "value": {
-    "schema_version": 1,
-    "catalog_version": 4,
-    "published_at": "2026-11-20T00:00:00Z",
+    "schema_version": 2,
+    "catalog_version": 5,
+    "published_at": "2026-11-30T00:00:00Z",
     "providers": [
       {
         "id": "deepseek",
@@ -16,7 +16,8 @@
           {
             "id": "deepseek-flash",
             "name": "deepseek-flash",
-            "image_input": true
+            "image_input": true,
+            "max_output_tokens": 393216
           },
           {
             "id": "deepseek-v4-pro",
@@ -36,7 +37,8 @@
                 "reasoningEffort": "max"
               }
             },
-            "image_input": false
+            "image_input": false,
+            "max_output_tokens": 393216
           }
         ]
       },
@@ -61,7 +63,8 @@
                 "reasoningEffort": "max"
               }
             },
-            "image_input": false
+            "image_input": false,
+            "max_output_tokens": 131072
           },
           {
             "id": "glm-5.3-flash",

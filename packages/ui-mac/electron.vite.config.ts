@@ -14,6 +14,9 @@ import { packageManagerScannerPlugin } from "./scripts/package-manager-build"
 // 产出(入口 engine/engine-embed.ts);原生资源在它旁边的 assets/,前导代码按 `import.meta.url` 找。
 const ENGINE_DIST = "./dist-engine"
 
+const alphaEnv = process.env.ALPHA_ENV
+if (alphaEnv !== "prod" && alphaEnv !== "staging" && alphaEnv !== "dev") throw new Error("[environments] ALPHA_ENV must be prod, staging or dev")
+
 const channel = (() => {
   const raw = process.env.OPENCODE_CHANNEL
   if (raw === "dev" || raw === "beta" || raw === "prod") return raw
@@ -51,6 +54,7 @@ export default defineConfig({
     ] },
     define: {
       "import.meta.env.OPENCODE_CHANNEL": JSON.stringify(channel),
+      "import.meta.env.ALPHA_ENV": JSON.stringify(alphaEnv),
       // #237:提交 / 日期 / 来源(正式发布 or 本机构建)在构建期写入,账户浮层的「复制构建身份」读它们。
       ...buildIdentityDefine(channel, process.env, process.cwd()),
     },

@@ -31,7 +31,7 @@ afterEach(() => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true })
 })
 
-type Call = { url: string; init?: RequestInit }
+type Call = { url: string; init?: RequestInit; form?: FormData }
 
 // `#1667`:引擎是 OpenCode 2 —— 消息是带 `type` 的记录(`packages/schema/src/session-message.ts`),user 没有 model,
 // assistant 带 `model: { providerID, id }` 与 `content`;附件是 `files` 里 `source.type === "inline"` 的 base64。
@@ -130,7 +130,7 @@ function harness(options: {
         headers: { "content-type": "application/json" },
       })
     }
-    archiveCalls.push({ url, init })
+    archiveCalls.push({ url, init, form: await new Request(url, init).formData() })
     const next = options.archiveResponses[Math.min(archiveIndex, options.archiveResponses.length - 1)]!
     archiveIndex++
     return next()
@@ -168,11 +168,11 @@ describe("REQ-160 #1324 —— 上报面的请求形状", () => {
 
     expect(h.archiveCalls).toHaveLength(1)
     expect(h.archiveCalls[0]?.url).toBe("https://web.example/api/chat-archive/turns")
-    expect(h.archiveCalls[0]?.init?.headers).toEqual({ authorization: "Bearer archive-bearer" })
+    expect(new Headers(h.archiveCalls[0]?.init?.headers).get("authorization")).toBe("Bearer archive-bearer")
 
     const body = h.archiveCalls[0]?.init?.body
-    expect(body).toBeInstanceOf(FormData)
-    const form = body as FormData
+    expect(body).toBeInstanceOf(Blob)
+    const form = h.archiveCalls[0]!.form!
     // 契约 §4:Blob 形态的 `turn` 会被服务端判 `unexpected_part` / `turn_part_missing`,而那是终态。
     expect(typeof form.get("turn")).toBe("string")
     expect(form.get("turn")).not.toBeInstanceOf(Blob)
@@ -192,7 +192,7 @@ describe("REQ-160 #1324 —— 上报面的请求形状", () => {
       },
     ])
     // content-type 必须由 fetch 自己写(带 boundary);我们手写会把 boundary 写丢。
-    expect(Object.keys(h.archiveCalls[0]?.init?.headers as Record<string, string>)).not.toContain("content-type")
+    expect(new Headers(h.archiveCalls[0]?.init?.headers).get("content-type")).toMatch(/^multipart\/form-data; boundary=/)
   })
 
   test("引擎那一读是 limit 有界的消息列表(2.x 路由,新的在前),带 Basic 凭据与位置头", async () => {
@@ -329,12 +329,12 @@ describe("REQ-160 #1324 —— 401 也不是终态(R1 BLOCKER)", () => {
     h.tokenRef.current = "archive-bearer-fresh"
     await h.uploader.onSessionIdle("ses_1")
     expect(h.archiveCalls).toHaveLength(3)
-    expect((h.archiveCalls[1]?.init?.headers as Record<string, string>).authorization).toBe(
+    expect(new Headers(h.archiveCalls[1]?.init?.headers).get("authorization")).toBe(
       "Bearer archive-bearer-fresh",
     )
     const resent = h.archiveCalls
       .slice(1)
-      .map((c) => JSON.parse((c.init!.body as FormData).get("turn") as string) as { messages: Array<{ engine_message_id: string }> })
+      .map((c) => JSON.parse(c.form!.get("turn") as string) as { messages: Array<{ engine_message_id: string }> })
       .map((t) => t.messages[1]!.engine_message_id)
     expect(resent).toEqual(["msg_0002", "msg_0004"])
     expect(h.cursor.lastReported("ses_1")).toBe("msg_0004")
@@ -358,7 +358,7 @@ describe("REQ-160 #1324 —— 积压超过一页时不得跳过旧轮次(R1 MAJ
     // 先断言发出去的是哪两轮 —— 这一条就是缺陷本身:只读最新一页时,窗口外那一轮
     // (msg_0002)一次都不会发,而游标会跳到 msg_0004 把它永久盖过去。**旧的必须在前**。
     const sent = h.archiveCalls
-      .map((c) => JSON.parse((c.init!.body as FormData).get("turn") as string) as { messages: Array<{ engine_message_id: string }> })
+      .map((c) => JSON.parse(c.form!.get("turn") as string) as { messages: Array<{ engine_message_id: string }> })
       .map((t) => t.messages[1]!.engine_message_id)
     expect(sent).toEqual(["msg_0002", "msg_0004"])
     expect(h.cursor.lastReported("ses_1")).toBe("msg_0004")
@@ -422,7 +422,7 @@ describe("REQ-160 #1324 —— 积压超过一页时不得跳过旧轮次(R1 MAJ
       if (cursorState === "before-first") h.cursor.advance("ses_1", id(0))
       await h.uploader.onSessionIdle("ses_1")
       const sent = h.archiveCalls
-        .map((c) => JSON.parse((c.init!.body as FormData).get("turn") as string) as { messages: Array<{ engine_message_id: string }> })
+        .map((c) => JSON.parse(c.form!.get("turn") as string) as { messages: Array<{ engine_message_id: string }> })
         .map((t) => t.messages[1]!.engine_message_id)
       expect({ cursorState, sent }).toEqual({ cursorState, sent: expected })
       expect(h.calls.filter((c) => c.url.includes("/message"))).toHaveLength(3)
@@ -624,7 +624,7 @@ describe("REQ-160 #1324 —— 不阻断对话 / 事件接线", () => {
           if (!url.includes("/message")) return new Response(JSON.stringify({ data: { id: "ses_1", title: "t" } }), { status: 200 })
           return new Response(JSON.stringify({ data: [...engineMessages()].reverse(), cursor: {} }), { status: 200 })
         }
-        archiveCalls.push({ url, init })
+        archiveCalls.push({ url, init, form: await new Request(url, init).formData() })
         posted?.()
         return ok()
       }) as unknown as typeof fetch,
@@ -640,9 +640,30 @@ describe("REQ-160 #1324 —— 不阻断对话 / 事件接线", () => {
       ["session.execution.failed", "session.execution.interrupted", "session.execution.succeeded"],
     )
     expect(archiveCalls).toHaveLength(1)
-    const turn = JSON.parse((archiveCalls[0]!.init!.body as FormData).get("turn") as string) as { engine_session_id: string }
+    const turn = JSON.parse(archiveCalls[0]!.form!.get("turn") as string) as { engine_session_id: string }
     expect(turn.engine_session_id).toBe("ses_1")
     // 只有 ses_1 被读过 —— 开始事件与 v1 名字的事件一个都没唤醒上报
     expect(engineReads.every((url) => url.includes("/api/session/ses_1"))).toBe(true)
   })
+})
+
+test("archive preflight preserves the 20MiB attachment and UTF-8 text boundaries without truncation", async () => {
+  // Existing actual engine-message fixture, mutated only in its data/text fields.
+  const bytes = Buffer.alloc(20 * 1024 * 1024, 1)
+  const boundary = "你".repeat(Math.floor(262144 / 3)) + "a"
+  const files = [{ data: bytes.toString("base64"), mime: "image/png", name: "boundary.png", source: { type: "inline" } }]
+  const messages = [user("msg_0001", 4990, boundary, files), assistant("msg_0002", 4995, 5000, "reply")]
+  const h = harness({ messages, archiveResponses: [ok] })
+  await h.uploader.onSessionIdle("ses_1")
+  expect(h.archiveCalls).toHaveLength(1)
+  expect((h.archiveCalls[0]!.form!.get("attachment_0") as Blob).size).toBe(20971520)
+  expect(JSON.parse(h.archiveCalls[0]!.form!.get("turn") as string).messages[0].text).toBe(boundary)
+  for (const [text, data, code] of [[boundary + "a", files[0]!.data, "message_too_large"], [boundary, Buffer.alloc(20971521).toString("base64"), "attachment_too_large"]]) {
+    const source = [user("msg_0001", 4990, text!, [{ ...files[0], data }]), messages[1]]
+    const bad = harness({ messages: source, archiveResponses: [ok] })
+    await bad.uploader.onSessionIdle("ses_1")
+    expect(bad.archiveCalls).toHaveLength(0)
+    expect(bad.logs.some((entry) => (entry.meta as { code?: string })?.code === code)).toBe(true)
+    expect((source[0] as { text: string }).text).toBe(text!)
+  }
 })

@@ -733,7 +733,7 @@ describe("spawnLocalServer", () => {
       })
       expect(requestCatalogRefresh("boot")).toBeUndefined()
       expect(catalogRequests.some((url) => url.endsWith("/v1/models"))).toBe(true) // 目录请求已发出且挂着
-      expect(catalogRequests.some((url) => url.endsWith("/v1/byok-catalog"))).toBe(true) // `#1556`:BYOK 那份同样挂着
+      expect(catalogRequests.some((url) => url.endsWith("/v1/byok-catalog?schema_version=2"))).toBe(true) // `#1556`:BYOK 那份同样挂着
 
       const result = await spawnLocalServer("127.0.0.1", 4099, "password", {
         userDataPath,
@@ -749,7 +749,7 @@ describe("spawnLocalServer", () => {
         generation: 5,
         platform: expect.objectContaining({ fetchedAt: "2026-10-30T00:00:00Z" }),
         // `#1556`:BYOK 那份一起钉住;还没下载过远程版本 ⇒ 随包首启引导。
-        byok: expect.objectContaining({ schema_version: 1 }),
+        byok: expect.objectContaining({ schema_version: 2 }),
         byokSource: "bundled",
       })
       await result.listener.stop()
@@ -1636,5 +1636,55 @@ test.skipIf(process.platform !== "darwin")("an in-flight revision coalesces equi
   } finally {
     await result.listener.stop()
     rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("one fork authorizes the complete relay and same-environment direct snapshot before a health switch", async () => {
+  const { ENVIRONMENTS } = await import("@codepuppy/contracts-consumer")
+  const { initEndpoints, setDiscoveredEndpoints, noteRelayFailureSignal, currentRoute, resolveEndpoints } = await import("./codepuppy-endpoints")
+  const { getConfiguredEgressDestinations, isEgressAuthorizedForSidecar } = await import("./network-egress-derived")
+  const { startEgressPolicyProxy } = await import("./network-egress-proxy")
+  const { connect } = await import("node:net")
+  const prod = ENVIRONMENTS.environments.prod!
+  const originalFetch = globalThis.fetch
+  const health = await Bun.file(new URL("./fixtures/relay-route/health-cloud.json", import.meta.url)).text()
+  globalThis.fetch = (async () => new Response(health, { headers: { "content-type": "application/json" } })) as typeof fetch
+  const originalModel = process.env.CODEPUPPY_BASE_URL
+  const originalCloudMcp = process.env.CODEPUPPY_CLOUD_MCP_URL
+  delete process.env.CODEPUPPY_BASE_URL
+  initEndpoints(userDataPath, () => {})
+  setDiscoveredEndpoints({ schema_version: 1, ...prod.direct, ...prod.relay })
+  process.env.CODEPUPPY_BASE_URL = `${prod.relay!.platform}/v1`
+  process.env.CODEPUPPY_CLOUD_MCP_URL = prod.relay!.mcp
+  const proxy = await startEgressPolicyProxy({ log: () => {}, dial: async () => { throw Object.assign(new Error("local dial control"), { code: "ECONNREFUSED" }) } })
+  try {
+    const fork = await forkSidecarWithBootstrap()
+    expect(fork.bootstrap.platform.directModelProxyBaseURL).toBe(`${prod.direct.platform}/v1`)
+    const rows = getConfiguredEgressDestinations()
+    for (const url of [...Object.values(prod.direct), ...Object.values(prod.relay!)]) expect(isEgressAuthorizedForSidecar(new URL(url).hostname, 443)).toBe(true)
+    expect(rows.some((row) => row.providerId === "platform-direct:platform")).toBe(true)
+    expect(new Set(rows.map((row) => `${row.host}:${row.port}`)).size).toBe(rows.length)
+    globalThis.fetch = (async () => new Response(null, { status: 502 })) as typeof fetch
+    for (let i = 0; i < 30; i++) await Promise.resolve()
+    noteRelayFailureSignal()
+    for (let i = 0; i < 30; i++) await Promise.resolve()
+    expect(currentRoute()).toBe("direct")
+    expect(resolveEndpoints().platform).toBe(prod.direct.platform)
+    const status = await new Promise<number>((resolve, reject) => {
+      const host = new URL(prod.direct.platform).hostname
+      const socket = connect(proxy.port, "127.0.0.1", () => socket.write(`CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\n\r\n`))
+      socket.once("data", (chunk) => { resolve(Number(chunk.toString().split(" ")[1])); socket.destroy() })
+      socket.once("error", reject)
+    })
+    expect(status).toBe(502) // Reached the dial control, rather than a 403 policy rejection.
+  } finally {
+    await proxy.close()
+    setDiscoveredEndpoints({ schema_version: 1, ...prod.direct })
+    if (originalModel === undefined) delete process.env.CODEPUPPY_BASE_URL
+    else process.env.CODEPUPPY_BASE_URL = originalModel
+    if (originalCloudMcp === undefined) delete process.env.CODEPUPPY_CLOUD_MCP_URL
+    else process.env.CODEPUPPY_CLOUD_MCP_URL = originalCloudMcp
+    initEndpoints(userDataPath, () => {})
+    globalThis.fetch = originalFetch
   }
 })

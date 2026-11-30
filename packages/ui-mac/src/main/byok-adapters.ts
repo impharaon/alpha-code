@@ -1,8 +1,11 @@
+import type { ByokCatalogV2 } from "@codepuppy/contracts-consumer"
+import { byokEngineId } from "../shared/codepuppy-model-types"
+
 // REQ-237 `#1556`(方案 docs/design/req236-catalog-and-model.md §2.3)—— BYOK 的 **App 内置适配器表**。
 //
 // 决定「用户的 Key 发去哪」的三样东西只在这里:端点 `baseURL`、Key 名 `keyEnv`(钥匙串 → env → 密钥文件名)、
 // 协议适配器 `compat`(→ 引擎 npm)。远程 BYOK 目录(`GET /v1/byok-catalog`)只提供模型与展示元数据;它若带这些
-// 字段,schema 整份拒绝(ByokCatalogV1 每层 additionalProperties:false),它列出的 provider 不在本表里就被跳过 ——
+// 字段,schema 整份拒绝(ByokCatalogV2 每层 additionalProperties:false),它列出的 provider 不在本表里就被跳过 ——
 // 所以远程数据改不了 Key 的去向,也给不了引擎新的出网放行主机(放行集合从注入的 baseURL 派生,network-egress-derived.ts)。
 //
 // 四个直接读者只认本表(方案 §2.3 读者迁移表):Key 映射(codepuppy-byok-keys.ts)、要物化的密钥文件集合
@@ -60,4 +63,12 @@ export const BYOK_ADAPTERS: readonly ByokAdapter[] = [
 
 export function byokAdapter(id: string): ByokAdapter | undefined {
   return BYOK_ADAPTERS.find((adapter) => adapter.id === id)
+}
+
+/** Catalog values never choose a credential destination; pairing belongs to this built-in table. */
+export function byokOutputCaps(catalog: ByokCatalogV2) {
+  return catalog.providers.flatMap((provider) => {
+    const adapter = byokAdapter(provider.id)
+    return adapter ? provider.models.flatMap((model) => model.max_output_tokens === undefined ? [] : [{ engineProviderID: byokEngineId(provider.id), apiModelID: model.id, baseURL: adapter.baseURL, value: model.max_output_tokens }]) : []
+  })
 }

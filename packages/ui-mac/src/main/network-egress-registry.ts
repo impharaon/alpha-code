@@ -4,8 +4,8 @@
 // CONNECT 只问一个问题 ——「这个 `host:port` 授权了吗」—— 没授权就 403 并留下结构化记录。
 //
 // ── 授权有两个半场,合起来才是权威(`#1379` 起)────────────────────────────────────────
-//   **静态半场 = 本表**。常量、冻结、评审逐行可读。要放行一个「应用自己会去连」的新目的地,只能改这里,
-//   并在 PR 里带上它的出处坐标。本表之外不存在第二张**手写**清单(散文、JSON、env 都不算)。
+//   **静态半场 = shared/data/egress-static.v1.json**。随 bundle 内联、整份校验并冻结,每行保留出处。
+//   本模块只持有准入与精确匹配判据,不另写一张地址表。
 //   **动态半场 = network-egress-derived.ts**。BYOK 直连的目的地由**用户配置了谁**决定,没有静态值可登记
 //   (见下方「刻意不在表里的」)。它不是第二张手写清单,而是从**引擎真正会去连的那个值**
 //   (有效配置里 `provider.<id>.options.baseURL`,回退 `api`)派生出来的,每次 fork 前整份替换。
@@ -18,10 +18,7 @@
 // 对着**今天树上的代码坐标**复核过再抄(全称命题跑一遍再写,不照散文立闸):
 //   · §2.2 写 `models.dev:443`(引 models-dev.ts:154);今天 `packages/core/src/models-dev.ts:160` 的默认源是
 //     `https://models.opencode.ai`(`OPENCODE_MODELS_URL` 可覆写)—— 登记的是代码里那个,不是散文里那个。
-//   · §2.2 写 `alphacodeone.com` / `account.alphacodeone.com`;平台域名已迁(shared/codepuppy-config.ts 的
-//     `CODEPUPPY_ENDPOINTS`:codepuppy.cn / account.codepuppy.cn / alpha-gateway.tidelabs.click /
-//     alpha-cloud.tidelabs.click)。这四条**从 CODEPUPPY_ENDPOINTS 派生**而不是再抄一份域名 —— 那个常量
-//     本来就是「Change a domain HERE only」的唯一落点;本表只裁决「平台族是授权目的地」,不自持第二份域名。
+//   · Platform endpoints are registered dynamically from the generation route selection in server.ts.
 //   · LSP 自动下载那一行 §2.2 说的出处是「packages/opencode/src/lsp/*.ts 静态枚举」;今天枚举出五个 host
 //     (多了 `www.eclipse.org`,server.ts:1207 的 jdtls),按出处如实登记。
 //   · 与 `#1334` Q4 代理侧实拍逐条对得上:registry.npmjs.org / codepuppy.cn / alpha-gateway.tidelabs.click /
@@ -44,7 +41,7 @@
 // 结构性无意义,§2.1)、尾点形 `github.com.` 不归一(不在表里就是不在)。端口是键的一部分:
 // `github.com:443` 在表里不代表 `github.com:22` 在。
 
-import { CODEPUPPY_ENDPOINTS } from "../shared/codepuppy-config"
+import staticAsset from "../shared/data/egress-static.v1.json"
 
 export type EgressDestination = {
   /** 小写 DNS 名或 IP 字面量;不带 scheme / path / 通配。 */
@@ -80,66 +77,27 @@ export function isLoopbackHost(host: string): boolean {
   return LOOPBACK_NAMES.has(h) || h === "localhost." || h.endsWith(".localhost") || LOOPBACK_V4.test(h)
 }
 
-function fromEndpoint(url: string, category: string, source: string): EgressDestination {
-  const u = new URL(url)
-  const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80
-  return { host: u.hostname.toLowerCase(), port, category, source }
+export function loadEgressStatic(value: unknown): readonly EgressDestination[] {
+  const doc = value as { schema_version?: unknown; destinations?: unknown } | null
+  if (!doc || typeof doc !== "object" || Array.isArray(doc) || doc.schema_version !== 1 || Object.keys(doc).some((key) => !["schema_version", "destinations"].includes(key)) || !Array.isArray(doc.destinations)) throw new Error("[egress-static] invalid document")
+  const keys = new Set<string>()
+  const rows = doc.destinations.map((value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("[egress-static] invalid destination")
+    const row = value as EgressDestination
+    if (Object.keys(row).some((key) => !["host", "port", "category", "source"].includes(key)) || typeof row.host !== "string" || !isEgressHostShape(row.host) || isLoopbackHost(row.host) || !Number.isInteger(row.port) || row.port < 1 || row.port > 65535 || typeof row.category !== "string" || !row.category.trim() || typeof row.source !== "string" || !row.source.trim()) throw new Error("[egress-static] invalid host, port or provenance")
+    const key = egressKey(row.host, row.port)
+    if (keys.has(key)) throw new Error("[egress-static] duplicate destination")
+    keys.add(key)
+    return Object.freeze({ ...row })
+  })
+  return Object.freeze(rows)
 }
 
-const https = (host: string, category: string, source: string): EgressDestination => ({ host, port: 443, category, source })
+export const EGRESS_REGISTRY = loadEgressStatic(staticAsset)
 
-export const EGRESS_REGISTRY: readonly EgressDestination[] = Object.freeze([
-  https("models.opencode.ai", "引擎:模型目录", "packages/core/src/models-dev.ts:160(§2.2 写 models.dev,以代码为准)"),
-  fromEndpoint(CODEPUPPY_ENDPOINTS.web, "引擎:平台 web(登录 / token / 上传同意)", "packages/ui-mac/src/shared/codepuppy-config.ts CODEPUPPY_ENDPOINTS.web"),
-  fromEndpoint(CODEPUPPY_ENDPOINTS.platform, "引擎:平台 gateway(/v1 模型代理)", "packages/ui-mac/src/shared/codepuppy-config.ts CODEPUPPY_ENDPOINTS.platform"),
-  fromEndpoint(CODEPUPPY_ENDPOINTS.account, "引擎:平台 account(余额 / 会员 / 用量)", "packages/ui-mac/src/shared/codepuppy-config.ts CODEPUPPY_ENDPOINTS.account"),
-  fromEndpoint(CODEPUPPY_ENDPOINTS.cloud, "引擎:平台 cloud(云任务 + MCP facade)", "packages/ui-mac/src/shared/codepuppy-config.ts CODEPUPPY_ENDPOINTS.cloud"),
-  https("registry.npmjs.org", "子进程:包管理(npm / bun;sidecar 内 @npmcli/arborist 装 provider)", "§2.2 E13 实测 CONNECT;#1334 Q1.3 provider 安装"),
-  https("pypi.org", "子进程:包管理(uv)", "§2.2 E13 实测 CONNECT"),
-  https("files.pythonhosted.org", "子进程:包管理(uv)", "§2.2 E13 实测 CONNECT"),
-  https("github.com", "子进程:git(https 形态)+ LSP 下载", "§2.2 E13;packages/opencode/src/lsp/server.ts:183"),
-  https("api.githubcopilot.com", "连接器:GitHub 官方 remote", "alpha-web#256 编排器裁决 2; https://github.com/github/github-mcp-server/blob/v2.0.2/docs/remote-server.md"),
-  https("api.github.com", "子进程:gh + LSP 下载", "§2.2 E13;packages/opencode/src/lsp/server.ts:600"),
-  https("download-cdn.jetbrains.com", "子进程:LSP 自动下载", "packages/opencode/src/lsp/server.ts:1330"),
-  https("api.releases.hashicorp.com", "子进程:LSP 自动下载", "packages/opencode/src/lsp/server.ts:1632"),
-  https("www.eclipse.org", "子进程:LSP 自动下载(jdtls)", "packages/opencode/src/lsp/server.ts:1207(§2.2 静态枚举漏列,按出处补)"),
-  https("release-assets.githubusercontent.com", "子进程:GitHub release 资产下载(装工具 / 下二进制)", "#1334 Q4 choke 臂实拍(shell 工具子进程发起);#1073 owner 裁决二(2026-09-10)"),
-  // `#1415` —— 本地 keyless `websearch` 的两个目的地。这个工具**是广告给模型的**(`#1662` 起 2.x 内置 `websearch`,
-  // ext 默认选 exa 供应商,plugin.ts 的 DEFAULT_WEBSEARCH_PROVIDER),而它的端点是
-  // **编译进包的源码常量** ⇒ 按本表抬头的定义,这正是「应用自己总会去连的地址」= 静态半场。
-  // 实测(`#1414` 原生工具全表勘破 + 本票探针):两条在静态与动态两个半场都不在 ⇒ 真 CONNECT 403 ×2,
-  // 于是那个按钮装着但**每一次都失败**。
-  // kill-switch 下 ext 的 execute.before 在请求构造之前就拒(零出网),那一态下这两行永远不会被问到;
-  // 云侧 `cloud_web_search` 的目的地是上面的平台四族,与本条无关。
-  // **这两行不是第二份清单**:值的真源是下面 source 点名的两条传输,`network-egress-registry.test.ts`
-  // 的 `#1415` 那一节**从那两个文件的源码派生**期望值再与本表比对 —— 任一侧改了域名,当场红。
-  https("mcp.exa.ai", "引擎:本地 keyless websearch(Exa MCP 端点)", "EXA_ENDPOINT @ packages/ext/src/exa-websearch.ts(Code Puppy 的默认 keyless 供应商;与上游 packages/core/src/plugin/websearch/exa.ts 同值,派生闸在 network-egress-registry.test.ts)"),
-  https("search.parallel.ai", "引擎:本地 keyless websearch(Parallel MCP 端点)", "endpoint @ packages/core/src/plugin/websearch/parallel.ts(上游供应商,用户选它时走;派生闸在 network-egress-registry.test.ts)"),
-  // 本机模型(ollama 一类)**刻意不登记** —— owner 2026-09-10 裁决。登记它会写下一句做不到的话:
-  //   围栏只放行 `(allow network-outbound (remote ip "localhost:<代理端口>"))`,别的 loopback 端口一律 EPERM
-  //   (主 session 实测:围栏下连 127.0.0.1:11434 = EPERM,连放行端口 = ECONNREFUSED,无围栏对照 = CONNECTED);
-  //   而 NO_PROXY 含 127.0.0.1/localhost/::1 ⇒ 这类目的地本来就不经代理。两边一夹,注册表对它永远不生效。
-  // **BYOK 指向 loopback 的 baseURL 撞的是同一堵墙**,且本就属于「动态」类别、静态表里登记不了。
-  // **owner 2026-09-21 裁决:不再支持本地模型(ollama 一类),本机目的地这件事不做了。**
-  // 9-10 那条「要单独设计本机目的地怎么走」就此作废 —— 不要再为它开票、也不要凭「以后可能要支持」
-  // 把 loopback 加回任何放行集合。产品面当前没有任何本地模型入口(实查:全仓 ollama 只出现在注释与文档里)。
-  // 判据:network-egress-registry.test.ts 里那条「表内不得出现 loopback 目的地」——有人凭印象加回来即红。
-])
+export function egressKey(host: string, port: number): string { return `${host.toLowerCase()}:${port}` }
 
-export const egressKey = (host: string, port: number): string => `${host.toLowerCase()}:${port}`
-
-const KEYS: ReadonlySet<string> = (() => {
-  const keys = new Set<string>()
-  for (const entry of EGRESS_REGISTRY) {
-    if (!HOST_SHAPE.test(entry.host)) throw new Error(`egress registry: malformed host ${JSON.stringify(entry.host)}`)
-    if (!Number.isInteger(entry.port) || entry.port < 1 || entry.port > 65535) throw new Error(`egress registry: bad port for ${entry.host}: ${entry.port}`)
-    if (!entry.category.trim() || !entry.source.trim()) throw new Error(`egress registry: ${entry.host}:${entry.port} lacks category/source`)
-    const key = egressKey(entry.host, entry.port)
-    if (keys.has(key)) throw new Error(`egress registry: duplicate ${key}`)
-    keys.add(key)
-  }
-  return keys
-})()
+const KEYS = new Set(EGRESS_REGISTRY.map((row) => egressKey(row.host, row.port)))
 
 /**
  * 静态半场的裁决:`host:port` 是否在本表里。**不含**动态半场 —— 代理用的是

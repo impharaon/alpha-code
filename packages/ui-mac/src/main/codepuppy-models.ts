@@ -24,7 +24,7 @@
 // Escape hatch: CODEPUPPY_MODELS_DISABLE=1 skips this entirely (the caller passes it as `disabled`: the sidecar injection from
 // the bootstrap document's switches.modelsDisabled, main's egress derivation from main's own environment — `#1698`).
 
-import type { ByokCatalogV1 } from "@codepuppy/contracts-consumer"
+import type { ByokCatalogV2 } from "@codepuppy/contracts-consumer"
 import * as fs from "node:fs"
 import catalog from "./codepuppy-models.json"
 import type { CodePuppyModelCatalog, ByokProvider } from "../shared/codepuppy-model-types"
@@ -48,7 +48,7 @@ export const PLATFORM_API_KEY_PLACEHOLDER = "codepuppy-platform-credential-from-
 /** BYOK 段的**唯一**投影:已应用 BYOK 目录 × App 内置适配器表(方案 §2.3)。provider 身份 / 名称 / preset / 模型 /
  *  逐模型元数据 / 品牌取目录;`compat` / `baseURL` / `keyEnv` 只取适配器表 —— 目录里不认识的 provider 没有适配器,
  *  投影不出来(采纳时已跳过,这里是同一判据的读侧)。 */
-export function projectByokProviders(byok: ByokCatalogV1): ByokProvider[] {
+export function projectByokProviders(byok: ByokCatalogV2): ByokProvider[] {
   return byok.providers.flatMap((provider): ByokProvider[] => {
     const adapter = byokAdapter(provider.id)
     if (!adapter) return []

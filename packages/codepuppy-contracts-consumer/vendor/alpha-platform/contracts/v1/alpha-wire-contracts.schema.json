@@ -671,11 +671,11 @@
             },
             "iss": {
               "type": "string",
-              "const": "https://auth.tidelabs.click"
+              "format": "uri"
             },
             "aud": {
               "type": "string",
-              "const": "https://alpha-cloud.tidelabs.click/mcp"
+              "format": "uri"
             },
             "token_use": {
               "type": "string",

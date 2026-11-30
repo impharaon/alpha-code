@@ -251,24 +251,33 @@ test("恢复的 ready 不能绕过签名校验", async () => {
   expect(installs).toBe(0)
 })
 
-test("生产 Windows 未获正式签名:启动/检查/安装均不下载执行,手动检查显示官网指引", async () => {
+test("生产 Windows 未获正式签名:启动/检查/安装均不下载执行,手动检查显示所选环境的下载地址", async () => {
   Object.defineProperty(process, "platform", { value: "win32", configurable: true })
   updateAvailable = true
   record = { version }
-  const controller = setupAutoUpdater(async () => {})
-  const state = await controller.start()
-  expect(state.status).toBe("error")
-  if (state.status !== "error") throw new Error("manual guidance missing")
-  expect(state.message).toContain("https://codepuppy.cn/download")
-  expect(state.message).toContain("手动")
-  await showUpdaterDialog(controller, true)
-  expect(dialogs.at(-1)?.message).toContain("https://codepuppy.cn/download")
-  await expect(controller.install()).rejects.toThrow()
-  expect(feeds).toEqual([])
-  expect(downloads).toBe(0)
-  expect(installs).toBe(0)
-  expect(autoUpdater.autoDownload).toBe(false)
-  expect(autoUpdater.autoInstallOnAppQuit).toBe(false)
+  const previousWeb = process.env.CODEPUPPY_WEB_URL
+  try {
+    for (const web of ["https://codepuppy.cn", "https://staging-web.test", "http://localhost:3000"]) {
+      process.env.CODEPUPPY_WEB_URL = web
+      const controller = setupAutoUpdater(async () => {})
+      const state = await controller.start()
+      expect(state.status).toBe("error")
+      if (state.status !== "error") throw new Error("manual guidance missing")
+      expect(state.message).toContain(`${web}/download`)
+      expect(state.message).toContain("手动")
+      await showUpdaterDialog(controller, true)
+      expect(dialogs.at(-1)?.message).toContain(`${web}/download`)
+      await expect(controller.install()).rejects.toThrow()
+      expect(feeds).toEqual([])
+      expect(downloads).toBe(0)
+      expect(installs).toBe(0)
+      expect(autoUpdater.autoDownload).toBe(false)
+      expect(autoUpdater.autoInstallOnAppQuit).toBe(false)
+    }
+  } finally {
+    if (previousWeb === undefined) delete process.env.CODEPUPPY_WEB_URL
+    else process.env.CODEPUPPY_WEB_URL = previousWeb
+  }
 })
 
 test("未打包 Windows 开发 harness 保持 disabled,不误套生产手动下载保护", async () => {

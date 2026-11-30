@@ -1,3 +1,4 @@
+import { endpointRouteSelection } from "./codepuppy-endpoints"
 import { configureUserDataPath } from "./user-data-path"
 import { desktopUserDataPath } from "./user-data-path"
 import { layoutPaths } from "./user-data-layout"
@@ -296,10 +297,17 @@ export function __resetIgnoredConfigProvidersLogForTests(): void {
 
 // `#1381`:放行集合的动态半场有两个成员 —— BYOK / 自定义节点(注入面的 provider 表)与用户自配的远程 MCP 服务器(真源
 // mcp-servers/<env>.json)。两份经同一个准入函数派生,并成**一次**整份替换;日志一句点名全部,出处标签区分(`mcp:<name>`)。
-function refreshConfiguredEgressDestinations(userDataPath: string): void {
+function refreshConfiguredEgressDestinations(userDataPath: string) {
+  const selection = endpointRouteSelection()
   try {
     const mcpServers = tryGetCodePuppyEnvironment() || process.env.CODEPUPPY_GLOBAL_DIR ? readMcpServerRecordsForGeneration((line) => getLogger()?.warn(line)) : []
+    const platform = (entries: Record<string, string>, prefix: string) => Object.entries(entries).flatMap(([key, url]) => {
+      const destination = egressDestinationFromBaseUrl(url, `${prefix}:${key}`)
+      return destination ? [destination] : []
+    })
     const accepted = setConfiguredEgressDestinations([
+      ...platform(selection.preferred, "platform"),
+      ...(selection.routeMode === "relay" ? platform(selection.direct, "platform-direct") : []),
       // main 自己的环境(applyAuthEnv 写的平台地址)—— sidecar 拿到的是同一个值经启动文档(`#1698`)
       ...deriveEgressDestinations(
         buildCodePuppyModelConfig(userDataPath, {
@@ -309,7 +317,6 @@ function refreshConfiguredEgressDestinations(userDataPath: string): void {
         })?.provider,
       ),
       ...deriveMcpEgressDestinations(mcpServers),
-      ...[egressDestinationFromBaseUrl(process.env.CODEPUPPY_CLOUD_MCP_URL, "platform:cloud-mcp")].filter((destination) => destination !== undefined),
     ])
     getLogger()?.log(
       `network egress: ${accepted.length} configured destination(s) authorized for this generation — ` +
@@ -324,6 +331,7 @@ function refreshConfiguredEgressDestinations(userDataPath: string): void {
       error,
     )
   }
+  return selection
 }
 
 /**
@@ -735,7 +743,7 @@ export async function spawnLocalServer(
   const policyAccount = accountTag && installation ? `acct:${createHash("sha256").update(`${installation}:${accountTag}`).digest("hex")}` : undefined
   // REQ-137 `#1379`:这一代的 BYOK 放行集合。平台无关(代理只在 darwin 起,但「放行集合 = 这一代的配置」
   // 这条不该长两个样子),排在密钥文件落定之后、fork 之前。
-  refreshConfiguredEgressDestinations(options.userDataPath)
+  const endpointRoute = refreshConfiguredEgressDestinations(options.userDataPath)
   // REQ-137:策略代理先于计划 —— 端口要渲染进 profile(N4)并改写进 sidecar env。起不来 = 拒 fork(fail-closed)。
   // 只在 darwin:围栏只在那里;别的平台既没有强制层也不装策略层(sidecar env 的代理变量照旧 = 用户导出的值)。
   const originalProxies = Object.fromEntries(Object.keys(sidecarEgressProxyEnv(1)).map((key) => [key, sidecarEnv[key]]))
@@ -818,6 +826,7 @@ export async function spawnLocalServer(
     log: (line) => getLogger()?.warn(line),
   })
   const bootstrap = buildCodePuppyBootstrap({
+    endpointRoute,
     userDataPath: options.userDataPath,
     globalRoot: codepuppyGlobalRoot(),
     userConfig: codepuppyJsoncPath(),

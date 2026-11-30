@@ -50,6 +50,8 @@ describe("buildCodePuppyBootstrap(G1:路径与通道)", () => {
   test("每个字段取自给定输入;随包清单是 ext 目录旁边的 bundled-tools.json(ext 读的就是这个字段)", () => {
     expect(buildCodePuppyBootstrap(input())).toEqual({
       v: 2,
+      byokOutputCaps: expect.arrayContaining([expect.objectContaining({ engineProviderID: "deepseek-byok", apiModelID: "deepseek-flash", baseURL: "https://api.deepseek.com/v1", value: 393216 })]),
+      modelTimeouts: { headersMs: 300000, chunkMs: 900000 },
       paths: {
         userData: "/u/data",
         globalRoot: "/u/state/env/prod",
@@ -246,12 +248,12 @@ test("no relay keeps direct alternatives and route reference absent", () => {
   expect(document.cloudMcp?.directUrl).toBeUndefined()
 })
 
-test("relay bootstrap carries compiled direct addresses and the single authority's route reference", async () => {
+test("relay bootstrap carries selected same-environment direct addresses and the single authority's route reference", async () => {
   const { mkdirSync, mkdtempSync, writeFileSync, rmSync } = await import("node:fs")
   const { tmpdir } = await import("node:os")
   const { join } = await import("node:path")
   const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
-  const { initEndpoints, endpointRouteRef } = await import("./codepuppy-endpoints")
+  const { initEndpoints, endpointRouteRef, setDiscoveredEndpoints } = await import("./codepuppy-endpoints")
   const { CODEPUPPY_ENDPOINTS, CODEPUPPY_PATHS } = await import("../shared/codepuppy-config")
   const root = mkdtempSync(join(tmpdir(), "bootstrap-route-"))
   const originalFetch = globalThis.fetch
@@ -261,13 +263,19 @@ test("relay bootstrap carries compiled direct addresses and the single authority
     delete process.env.CODEPUPPY_GLOBAL_DIR
     mkdirSync(join(root, "home"))
     initCodePuppyEnvironment({ userDataPath: join(root, "appData") + "/userData", isPackaged: true, channel: "prod", appDataDir: join(root, "appData"), homeDir: join(root, "home") })
-    writeFileSync(layoutPaths(root).settings, JSON.stringify({ v: 1, endpoints: { platform: "https://relay-model.test", cloud: "https://relay-cloud.test" } }))
+    writeFileSync(layoutPaths(root).settings, JSON.stringify({ v: 1 }))
     initEndpoints(root, () => {})
-    const document = buildCodePuppyBootstrap(input({ env: { CODEPUPPY_BASE_URL: "https://relay-model.test/v1", CODEPUPPY_CLOUD_MCP_URL: "https://relay-cloud.test/mcp" } }))
-    expect(document.platform.directModelProxyBaseURL).toBe(`${CODEPUPPY_ENDPOINTS.platform}${CODEPUPPY_PATHS.modelProxy}`)
+    const { ENVIRONMENTS } = await import("@codepuppy/contracts-consumer")
+    const relay = ENVIRONMENTS.environments.prod!.relay!
+    setDiscoveredEndpoints({ schema_version: 1, ...CODEPUPPY_ENDPOINTS, ...relay })
+    const { resolveEndpointRoute } = await import("./endpoint-routing")
+    const direct = { ...CODEPUPPY_ENDPOINTS, platform: "https://staging-gateway.test", cloud: "https://staging-cloud.test", mcp: "https://staging-cloud.test/mcp" }
+    const selection = resolveEndpointRoute({ environment: "staging", endpoints: { ...direct, ...relay }, source: { kind: "discovery" } }, { ...ENVIRONMENTS, environments: { staging: { ...ENVIRONMENTS.environments.prod!, direct } } })
+    const document = buildCodePuppyBootstrap(input({ endpointRoute: selection, env: { CODEPUPPY_BASE_URL: `${relay.platform}/v1`, CODEPUPPY_CLOUD_MCP_URL: relay.mcp } }))
+    expect(document.platform.directModelProxyBaseURL).toBe(`${direct.platform}${CODEPUPPY_PATHS.modelProxy}`)
     expect(document.platform.routeRef).toBe(endpointRouteRef())
-    expect(document.cloudMcp?.directUrl).toBe(`${CODEPUPPY_ENDPOINTS.cloud}${CODEPUPPY_PATHS.mcpGateway}`)
-    expect(document.cloudMcp?.definition.url).toBe("https://relay-cloud.test/mcp")
+    expect(document.cloudMcp?.directUrl).toBe(direct.mcp)
+    expect(document.cloudMcp?.definition.url).toBe(relay.mcp)
   } finally {
     process.env.CODEPUPPY_PLATFORM_URL = CODEPUPPY_ENDPOINTS.platform
     initEndpoints(root, () => {})

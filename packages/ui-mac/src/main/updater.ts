@@ -3,7 +3,7 @@ import * as path from "node:path"
 import { app, dialog, net } from "electron"
 import pkg from "electron-updater"
 import releaseTrust from "../../../../docs/contracts/desktop-release-manifest.trust.json"
-import { CODEPUPPY_ENDPOINTS } from "../shared/codepuppy-config"
+import { resolveEndpoints } from "./codepuppy-endpoints"
 import { UPDATER_ENABLED } from "./constants"
 import {
   getCodePuppyEnvironment,
@@ -112,7 +112,7 @@ export function setupAutoUpdater(stop: () => Promise<void>) {
       checkForUpdates: () => {
         if (manualWindows)
           throw new Error(
-            `此 Windows 版本尚未通过正式代码签名，已停用自动更新。请前往 ${CODEPUPPY_ENDPOINTS.web}/download 核对版本并手动下载安装。`,
+            `此 Windows 版本尚未通过正式代码签名，已停用自动更新。请前往 ${resolveEndpoints().web}/download 核对版本并手动下载安装。`,
           )
         return feeds.checkForUpdates()
       },

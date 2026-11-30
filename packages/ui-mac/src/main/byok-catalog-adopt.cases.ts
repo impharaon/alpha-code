@@ -8,7 +8,7 @@ import { afterEach, describe, expect, mock, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { ByokCatalogV1 } from "@codepuppy/contracts-consumer"
+import type { ByokCatalogV2 } from "@codepuppy/contracts-consumer"
 
 mock.module("electron", () => ({
   app: { getPath: () => tmpdir(), getVersion: () => "9.9.9", getName: () => "alpha-code", isPackaged: false, on: () => {} },
@@ -22,14 +22,14 @@ mock.module("./logging", () => ({ getLogger: () => logger, initLogging: () => lo
 mock.module("./codepuppy-auth", () => ({ getAccessToken: () => undefined, isStoredTokenExpired: () => false, getAuthIdentityTag: () => undefined }))
 
 const { adoptByokCatalog } = await import("./catalog-refresher")
-const { BYOK_ADAPTERS } = await import("./byok-adapters")
+const { BYOK_ADAPTERS, byokOutputCaps } = await import("./byok-adapters")
 const { downloadedByokCatalog, pinAppliedCatalog, readAppliedByokCatalog, writeByokCatalogLkg } = await import("./codepuppy-live-allowlist")
 // The shipped JSON; its literal fields (schema_version: 1) widen to number on import.
-const bundled = (await import("./codepuppy-models.json")).default.byokCatalog as ByokCatalogV1
+const bundled = (await import("./codepuppy-models.json")).default.byokCatalog as ByokCatalogV2
 
 const PRODUCER = join(
   import.meta.dir,
-  "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts/v1/fixtures/producer/byok-catalog.json",
+  "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts/v2/fixtures/producer/byok-catalog.json",
 )
 /** 上游 producer 文档,版本抬到随包首启引导之上(否则规则 2 先拦住,测不到后面几条)。 */
 const doc = (mutate?: (value: any) => void): any => {
@@ -56,12 +56,16 @@ describe("`#1556` AC2:采纳规则 1–5", () => {
     expect(result.kind).toBe("adopted")
     if (result.kind !== "adopted") return
     expect(result.skippedProviders).toEqual([])
+    expect(byokOutputCaps(result.catalog)).toEqual(expect.arrayContaining([
+      { engineProviderID: "deepseek-byok", apiModelID: "deepseek-flash", baseURL: "https://api.deepseek.com/v1", value: 393216 },
+      { engineProviderID: "zhipuai-byok", apiModelID: "glm-5.3", baseURL: "https://open.bigmodel.cn/api/paas/v4", value: 131072 },
+    ]))
     expect(result.catalog.providers.map((provider) => provider.id)).toEqual(BYOK_ADAPTERS.map((adapter) => adapter.id))
   })
 
-  test("规则 1:信封不合 schema 即整份拒绝(缺字段 / schema_version 不是 1 / 不是 JSON)", () => {
+  test("规则 1:信封不合 schema 即整份拒绝(缺字段 / schema_version 不是 2 / 不是 JSON)", () => {
     expect(adopt(doc((value) => delete value.published_at))).toEqual({ kind: "rejected" })
-    expect(adopt(doc((value) => (value.schema_version = 2)))).toEqual({ kind: "rejected" })
+    expect(adopt(doc((value) => (value.schema_version = 1)))).toEqual({ kind: "rejected" })
     expect(adopt(doc((value) => (value.providers[0].models = [])))).toEqual({ kind: "rejected" })
     expect(adoptByokCatalog("<html>gateway error</html>", BYOK_ADAPTERS, bundled.catalog_version)).toEqual({ kind: "rejected" })
   })
@@ -84,7 +88,7 @@ describe("`#1556` AC2:采纳规则 1–5", () => {
     expect(result.catalog.providers.map((provider) => provider.id)).toEqual(BYOK_ADAPTERS.map((adapter) => adapter.id))
   })
 
-  test("规则 4:档位出现允许集外的选项键 ⇒ 不采纳,不会半应用(选项键集合由 ByokCatalogV1 封闭,整份拒绝)", () => {
+  test("规则 4:档位出现允许集外的选项键 ⇒ 不采纳,不会半应用(选项键集合由 ByokCatalogV2 封闭,整份拒绝)", () => {
     // 允许集 reasoningEffort | reasoning | thinking;temperature 越界。schema 在档位对象上 additionalProperties:false,
     // 所以越界键在规则 1 那一步就让整份文档不合 —— 不存在「这个模型被跳过、其余模型照用」的中间态。
     expect(adopt(doc((value) => (value.providers[1].models[0].variants["高"] = { reasoningEffort: "high", temperature: 0 })))).toEqual({

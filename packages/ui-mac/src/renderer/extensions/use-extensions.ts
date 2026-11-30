@@ -1,3 +1,4 @@
+import { CN_MIRROR_ENV } from "../../shared/cn-mirrors"
 // Data layer for the Extension Hub (定制中心). Mirrors use-projects.ts: one read client + one
 // global SSE subscription, patching a Solid store in place. The "installed" truth comes from the
 // SDK (mcp.status) — alpha keeps NO separate persisted install store (ADR-014 §4). The browsable
@@ -477,20 +478,14 @@ function renderHeaders(
 // Unknown vars are ignored by the other tool, and a wrong mirror merely falls back to the default —
 // never fatal (unlike a bad config key). Users can override in opencode.jsonc.
 const IS_CN = typeof navigator !== "undefined" && /^zh\b/i.test(navigator.language ?? "")
-const CN_MIRROR_ENV: Record<string, string> = IS_CN
-  ? {
-      UV_DEFAULT_INDEX: "https://pypi.tuna.tsinghua.edu.cn/simple",
-      PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple",
-      npm_config_registry: "https://registry.npmmirror.com",
-    }
-  : {}
+const mirrorEnvironment = IS_CN ? CN_MIRROR_ENV : {}
 
 function toMcpConfig(spec: McpInstallSpec, env: Record<string, string>): McpConfig {
   if (spec.mcpType === "remote") {
     const headers = renderHeaders(spec.headersTemplate, env)
     return { type: "remote", url: spec.url ?? "", ...(headers ? { headers } : {}) }
   }
-  const environment = { ...CN_MIRROR_ENV, ...env }
+  const environment = { ...mirrorEnvironment, ...env }
   return {
     type: "local",
     command: spec.command ?? [],

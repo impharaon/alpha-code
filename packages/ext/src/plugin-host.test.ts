@@ -1,5 +1,8 @@
 import { layoutPaths } from "../../ui-mac/src/main/user-data-layout"
 import { publishRuntimeTrust, clearRuntimeTrust, addRuntimePackage, publishRuntimeMembership, runtimeFixtureMembership, runtimeFixtureSettings, saveRuntimeFixtureSettings } from "../test/runtime-fixture"
+import { Provider } from "../../core/src/provider"
+import { Bus } from "../../core/src/bus"
+import { ConfigProviderPlugin } from "../../core/src/config/plugin/provider"
 import { LocationServiceMap } from "../../core/src/location-service-map"
 import { SdkPlugins } from "../../core/src/plugin/sdk"
 import { publishDocumentPythonEnvironment } from "../../util/src/codepuppy-document"
@@ -4163,3 +4166,32 @@ it.live("an unavailable document projection cannot invalidate a successfully mer
   expect(JSON.stringify(governed)).not.toContain("by name")
   expect(mcp.servers.get("codepuppy-word")).toMatchObject({ type: "local", command })
 }))
+
+it.live("model timeout tail includes post-activation config providers, preserves explicit values and replays on plugin.updated", () =>
+  Effect.gen(function* () {
+    env({}, { modelTimeouts: { headersMs: 12345, chunkMs: 67890 } })
+    const tail = yield* activateExtUntilFinished
+    const plugins = yield* Plugins.Service
+    yield* ConfigProviderPlugin.Plugin.effect(yield* PluginHost.make(plugins, ConfigProviderPlugin.Plugin.id)).pipe(Effect.provide(Config.testLayer([configDocument({ provider: {
+      "config-default": { api: "https://config.test/v1", npm: "@ai-sdk/openai-compatible" },
+      "config-explicit": { api: "https://config.test/v1", npm: "@ai-sdk/openai-compatible", options: { headerTimeout: false, chunkTimeout: 17 } },
+    } })])))
+    const providers = yield* Provider.Service
+    const defaults = () => providers.get(Provider.ID.make("config-default"))
+    expect((yield* defaults())?.settings?.headerTimeout).toBeUndefined()
+    yield* tail.finish(defaults().pipe(Effect.map((provider) => provider?.settings?.headerTimeout === 12345)))
+    expect((yield* defaults())?.settings).toMatchObject({ headerTimeout: 12345, chunkTimeout: 67890 })
+    expect((yield* providers.get(Provider.ID.make("config-explicit")))?.settings).toMatchObject({ headerTimeout: false, chunkTimeout: 17 })
+    yield* activate({ id: "test.reloaded-provider", async setup(context) {
+      await context.provider.transform((editor) => editor.update("config-default", (provider) => {
+        delete provider.settings?.headerTimeout
+        delete provider.settings?.chunkTimeout
+      }))
+    } })
+    expect((yield* defaults())?.settings?.headerTimeout).toBeUndefined()
+    const bus = yield* Bus.Service
+    yield* bus.publish(Plugins.Event.Updated, {})
+    yield* tail.finish(defaults().pipe(Effect.map((provider) => provider?.settings?.headerTimeout === 12345)))
+    expect((yield* defaults())?.settings).toMatchObject({ headerTimeout: 12345, chunkTimeout: 67890 })
+  }),
+)

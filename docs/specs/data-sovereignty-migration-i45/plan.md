@@ -61,7 +61,7 @@ last_reviewed: 2026-11-30
 
 ### 偏离记录
 
-暂无。A 的生产切换随 B 原子接线提交，按设计 §8 的同片要求编排；不是放宽 A 验收。
+`c14a751df9` 只提交尚未进入生产调用链的 A 准备模块与模块图指针：严格收据、稳定白名单复制、1a/1b 与凭据引用改写。`user-data-migration.test.ts` 7 pass；三个临时变异（去掉嵌入 token 改写、去掉 logs 忽略、破坏 1a-published 恢复）分别 exit 1，恢复后绿色。此证据只覆盖模块行为；APP_IDS、boot、C1、clear 和 bootstrap 的生产切换仍随 B 原子接线，不宣称 A 已验收。
 
 ## B：引擎根、SQLite 快照与安全边界共同切换
 
@@ -108,7 +108,13 @@ last_reviewed: 2026-11-30
 
 ### 偏离记录
 
-暂无。临时探针只在临时目录，正式三系统打包/密钥后端验收分别报告，macOS 不代签 Windows/Linux。
+2026-11-30 实施探针返回 `SEAM-CHANGE-NEEDED`，涉及设计 v3 §5.2 步骤 1/3 及 §10 R4。实际 Electron 42.3.3 / Node 24.15.0 / SQLite 3.51.3 中，`new DatabaseSync(source, { readOnly: true, timeout: 5000 })` 并不因 WAL 库缺 SHM 而失败；读操作会在来源目录创建 SHM/WAL。首次缺 SHM 残件探针结果为 `before=[source.db,source.db-wal]`、`after=[source.db,source.db-shm,source.db-wal]`，查询成功。关闭 writer 后只留主库的 WAL 库也有同一问题，不能只处理“非空 WAL”一臂。
+
+可重复证据：在 `packages/ui-mac` 执行 `ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron /tmp/alpha-code-s14-sqlite-source-mutation.cjs`，exit 0；输出 `before=[source.db]`、`count=1`、`whileOpen=after=[source.db,source.db-shm,source.db-wal]`。脚本仅在系统临时目录使用真实 SQLite 建表/提交/关闭，再按冻结步骤只读打开；没有访问真实安装数据。上述文件列表是观察结果，不是期望迁移行为。
+
+最小待修订处：缺 SHM 的 WAL 模式来源（含主库独存）必须在首次 SQLite 打开前判定，按稳定身份/大小/时间与 SHM 缺席证据复制至暂存，仅打开暂存完成恢复/backup/验证；冻结文稿目前只允许“只读打开失败后，非空 WAL”这一文件复制例外。是否采用此修订由编排器/设计阶段裁决，实现不自行修改冻结文稿或引入其他回退。
+
+A/B 生产切根因此未执行；C/D 接线依赖同一结构及顺序，未发布半套。未完成的 B/C/D 草稿已从工作树撤回，保存在 `/tmp/alpha-code-s14-draft-20261130.patch`（127614 bytes，SHA-256 `aab6da97f1c954a8fec6e7918348d366388823177ea7f00ec8667d6aeb8ebdb5`）；在 `c14a751df9` 上 `git apply --check` exit 0，可供恢复参考，不能作为已验收实现。实际到阻断约 35 分钟（10:50 UTC 开始），未达到一个工作日预估的两倍。临时探针不代签真实会话、三系统打包/密钥或 V3 完整验收。
 
 ## C：G4 与 main 唯一写方
 
@@ -204,3 +210,15 @@ last_reviewed: 2026-11-30
 计划阶段文档检查：相对链接 4 项及生成索引通过；portfolio CLI 因默认 checkout 布局与其他仓库 ref 缺失退出 1。上述 `check_repo` 明确检查本 worktree 后仍退出 1，现有旧链接、`docs/evidence/`、历史额外 plan 文件及 README 未解析 intent ID 均在报告内；新计划无 finding。按 brief 只返回这些既有文档债，不修历史/保护资产，不称整个文档合同已通过。
 
 最终实施回执逐项列 AC 与 V1–V8 的实际 command/exit、反向结果、跨平台缺口、提交和 migration ID；保留已定 R1–R10。`affected-tests --list` 的实际 scope 原文附回执；若因 `.gate-tests` 必要变更得到 all-tests，明确原因并交 ship，lane 不运行全门。保护资产、未知问题和可选观察不借实施修改。
+
+### 本次阻断交接的实际检查
+
+以下针对保留的 `c14a751df9` A 准备代码；不将原行为的绿色冒充 S14 生产验收。
+
+- 四包各自 `bun run typecheck` 均 exit 0：core 2085 files / 2 projects、ext 1384 files、ui-mac 2088 files、util 117 files。
+- ui-mac：`bun test src/main/user-data-migration.test.ts src/main/old-name-scan.test.ts src/main/local-gate-parity.test.ts src/main/process-fence-write-sites.test.ts`，exit 0，52 pass / 4 files。
+- ext：`bun test src/policy/authority-registry.test.ts`，exit 0，5 pass。
+- 根目录：`bash scripts/north-star-guard.sh`，exit 0，zero upstream package edits。
+- 文档：canonical `docs_index.py --repo-dir . --check`、ui-mac `bun test src/main/docs-gates.test.ts`（3 pass）、`git diff --check` 均 exit 0；不等同于整个文档合同债已清零。
+- `affected-tests --list`，exit 0，scope 原文 `affected tests: 80 of 796 test files`；只列范围，没有运行整套。
+- AC-01/03/04/06 的 V1/V2/V5/V7 仅有 A 模块的局部证据；AC-02 的完整 V3、生产 V4/V5/V6、AC-05 的 V8 与整体验收均未完成。未触发的检查/场景不报告通过。原有文档合同债沿计划阶段记录交编排器处理；本次不修历史文档。

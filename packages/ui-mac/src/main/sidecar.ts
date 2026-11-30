@@ -325,7 +325,7 @@ function installProcessFence(command: StartCommand) {
 function prepareSidecarEnv(bootstrap: CodePuppyBootstrap): CodePuppyConfigInjectionResult {
   // `XDG_*` 必须在 import 引擎之前定好:上游在模块装载时就按它们算全局根目录(`@opencode/util/global-roots`,裁决书 N4)。
   // 口令不再进本进程环境(I1):ext 走进程内 fetch,包装层补口令;环境里的值会被引擎派生的每个 shell / MCP 子进程继承。
-  process.env.XDG_STATE_HOME = process.env.XDG_STATE_HOME ?? bootstrap.paths.userData
+  Object.assign(process.env, { XDG_DATA_HOME: bootstrap.paths.engineStorage.dataHome, XDG_CACHE_HOME: bootstrap.paths.engineStorage.cacheHome, XDG_STATE_HOME: bootstrap.paths.engineStorage.stateHome, OPENCODE_CONFIG_DIR: bootstrap.paths.engineStorage.config })
   // codepuppy.jsonc 缺席(null)= REQ-059 逃生阀置位,main 构建文档时已判过
   return injectCodePuppyConfig(bootstrap.paths.userData, bootstrap.paths.extPlugin, bootstrap.registryChannel, bootstrap.paths.userConfig ?? null)
 }

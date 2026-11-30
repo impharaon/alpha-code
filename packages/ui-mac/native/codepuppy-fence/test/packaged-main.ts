@@ -1,3 +1,4 @@
+import { resolveEngineStoragePaths } from "../../../src/main/engine-paths"
 // G0 main harness. It replaces only a generated main entry before packaging/signing.
 // All sidecars below execute the packaged production sidecar.js, not a test engine substitute.
 import { app, utilityProcess } from "electron"
@@ -58,7 +59,7 @@ async function boot(name: string, variant = "production") {
   // SPEC-engine-config-fence:生产 profile 带受保护配置集(生产计划器那一步落真实路径、预建目录)
   const roots = resolveEngineRoots(env, home)
   const configFence = planConfigFence(
-    { userDataPath: userData, appStateRoot: join(root, "codepuppy-state"), codepuppyGlobalRoot: globalRoot, engineConfigDirectory: join(roots.configHome, "opencode"), roots },
+    {standaloneConfigDirectory: join(roots.configHome, "opencode"),  userDataPath: userData, appStateRoot: join(root, "codepuppy-state"), codepuppyGlobalRoot: globalRoot, engineConfigDirectory: join(roots.configHome, "opencode"), roots },
     { realpath: (path) => realpathSync.native(path), mkdirp: (path) => void mkdirSync(path, { recursive: true }) },
   ).configFence
   let profile = renderProcessFenceProfile({ workspaces: [A], codepuppyGlobalRoot: globalRoot, userDataPath: userData, stateHome: env.XDG_STATE_HOME, roots, egressProxyPort: 59999, configFence, homebrewFence: [], credentialStores: planCredentialStores(credentialStores({ userDataPath: userData }), { realpath: (path) => realpathSync.native(path) }) })
@@ -91,7 +92,7 @@ async function boot(name: string, variant = "production") {
     type: "start", hostname: "127.0.0.1", port, password, fence: { profile, addonPath },
     // SPEC-stored-credentials-fence T1:start 必带 main 交来的凭据整表(生产读法)
     credentials: readCredentialTable(credentialStores({ userDataPath: userData })),
-    bootstrap: buildCodePuppyBootstrap({
+    bootstrap: buildCodePuppyBootstrap({standaloneConfigDirectory: join(userData, "engine-config"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { CODEPUPPY_JSONC_TRUTH_DISABLE: "1", CODEPUPPY_MODELS_DISABLE: "1", OPENCODE_ENABLE_FILEWATCH: "0" }, home: userData, userDataPath: userData }), database: join(userData, "engine.db"), config: join(userData, "engine-config") },
       userDataPath: userData, globalRoot, userConfig: join(globalRoot, "codepuppy.jsonc"), initialDirectory: A,
       databasePath: join(userData, "engine.db"), engineConfigDirectory: join(userData, "engine-config"),
       extPluginPath: join(process.resourcesPath, "codepuppy-ext"), officeMcpManifest: join(root, "office-tools.json"),

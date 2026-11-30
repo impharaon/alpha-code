@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // Hub DOM → real useExtensions.installPackage → one main install entry.
 // Both package and legacy-bundle plus actions are immediate; the renderer does not confirm or dispose.
 // Main applies MCP components at runtime and schedules only skill-bearing content for Location reload.
@@ -105,6 +106,7 @@ const handlers = new Map<string, IpcHandler>()
 
 const tmp = mkdtempSync(join(tmpdir(), "req128-810-reload-"))
 const userData = join(tmp, "user-data")
+configureMainEngineStorage(userData,join(userData,"state/engine/engine-global"))
 const snapshotDigest = "3".repeat(64)
 
 mock.module("electron", () => ({

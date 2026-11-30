@@ -1,3 +1,4 @@
+import { resolveEngineStoragePaths } from "./engine-paths"
 // `#1214` AC2 / ADR-038 在 OpenCode 2 上(`#1662` parity,编排器 r5 补充):一次审批等到期限无人应答,时间线上的工具卡认得出
 // 「审批超时、fail-closed」这一确定结局(`codepuppy.timeline.stepAskTimeout`),而不是退回「错误详情已隐藏」。
 //
@@ -27,7 +28,7 @@ let directory = ""
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
   // main 的那一步:运维导出的变量只在 main 的构建器里读(路径字段与本用例无关,给沙箱里的占位)
-  const operator = buildCodePuppyBootstrap({
+  const operator = buildCodePuppyBootstrap({standaloneConfigDirectory: sandbox.root, engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { CODEPUPPY_PERMISSION_ASK_TIMEOUT_MS: "500" }, home: sandbox.home, userDataPath: sandbox.root }), database: ":memory:", config: sandbox.root },
     userDataPath: sandbox.root,
     globalRoot: sandbox.root,
     userConfig: `${sandbox.root}/codepuppy.jsonc`,

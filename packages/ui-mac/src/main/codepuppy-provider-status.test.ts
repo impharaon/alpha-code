@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 // Unit tests for the picker's key-status logic (codepuppy-provider-status.ts). The source-priority
 // (keychain > env > codepuppy.jsonc reference) and the last-4 masking are what the model picker shows as
 // 已配置 / 需配置 / 需重填 — worth locking down.
@@ -55,6 +56,7 @@ beforeEach(() => {
   process.env.CODEPUPPY_GLOBAL_DIR = path.join(fs.realpathSync(tmp), "codepuppy-state", "env", "dev")
   fs.mkdirSync(process.env.CODEPUPPY_GLOBAL_DIR, { recursive: true })
   process.env.OPENCODE_CONFIG_DIR = tmp
+  configureMainEngineStorage(tmp, tmp)
   userData = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-provstatus-userdata-"))
   clearByokKeys()
   initByokKeys(userData)
@@ -76,7 +78,7 @@ afterEach(() => {
 
 /** Legacy XDG copy (providerReadPaths fallback). */
 function writeLegacyInlineKey(providerId: string, apiKey: string) {
-  fs.writeFileSync(path.join(tmp, "opencode.jsonc"), JSON.stringify({ provider: { [providerId]: { options: { apiKey } } } }))
+  fs.writeFileSync(path.join(tmp, "opencode.json"), JSON.stringify({ provider: { [providerId]: { options: { apiKey } } } }))
 }
 /** The real source: codepuppy.jsonc in the current environment root. */
 function writeCodePuppyProviders(provider: Record<string, { options?: Record<string, unknown> }>) {

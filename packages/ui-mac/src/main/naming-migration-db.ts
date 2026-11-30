@@ -12,7 +12,7 @@
 // 库路径与引擎同源:`resolveDbPath(env)`,在 preferAppEnv 之后算(R17)。electron-free。
 import { spawnSync } from "node:child_process"
 import { join } from "node:path"
-import { backupFileName, createVerifiedBackupSync, resolveDbPath, restoreFromBackup, type FsDeps } from "./db-safety"
+import { backupFileName, createVerifiedBackupSync, restoreFromBackup, type FsDeps } from "./db-safety"
 import { createMigrationFs, type MigrationFs, type WriteAllowList } from "./naming-migration-fs"
 import { journalDirectory, type JournalJson, type JournalUndo, type NamingMigrationJournal } from "./naming-migration-journal"
 import {
@@ -107,11 +107,11 @@ export function buildSessionRewriteCheckSql(): string {
 /** 会话库一步:在 preferAppEnv 之后、第一个异步边界之前调用;库路径 = resolveDbPath(env)。失败时本函数已调过 undoAll()。 */
 export function runNamingMigrationDbStep(
   journal: NamingMigrationJournal,
-  input: { packaged: boolean; env: Readonly<Record<string, string | undefined>>; home: string },
+  input: { database: string },
   portsInput?: Partial<NamingMigrationDbPorts>,
 ): { ok: true } | { ok: false; message: string } {
   const ports = resolveDbPorts(portsInput)
-  const dbPath = resolveDbPath({ packaged: input.packaged, env: { ...input.env }, home: input.home }).path
+  const dbPath = input.database === ":memory:" ? null : input.database
   if (!dbPath) return { ok: true }
   const migrationDir = journalDirectory(journal)
   const fs = ports.fs(dbAllowList(dbPath, migrationDir))

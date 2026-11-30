@@ -1,3 +1,4 @@
+import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { expect, test } from "bun:test"
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -20,7 +21,7 @@ import { computeInstalledGraphDigest } from "./ext-package-ledger-v3"
 import { createManagedMcpConvergence, managedMcpNamesOf } from "./package-mcp-activation"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
 import type { EngineConnection } from "./engine-authorization"
-import { writeExplicitConfig, watchExplicitSources } from "./engine-explicit-config"
+import { writeFactoryConfig, writeUserEngineConfig, watchExplicitSources } from "./engine-explicit-config"
 import { credentialsPublished } from "./sidecar-credentials"
 
 const sandbox = engineSandbox()
@@ -78,7 +79,8 @@ export default {id:"test.package-effect",setup:async(ctx)=>{
   const user = join(root, "codepuppy.jsonc")
   writeFileSync(user, JSON.stringify({ plugins: [ext, observer] }))
   const layer = { policies: [], commands: {}, skills: skillGenerationLiveDirs(root) }
-  writeExplicitConfig(file, user, layer, root)
+  writeFactoryConfig(join(slot.configDirectory, "opencode.jsonc"), layer, root)
+  writeUserEngineConfig(file, user, normalizeEngineConfigDocument, root)
   const previous = process.cwd()
   process.chdir(slot.projectDirectory)
   const { startEngine } = await import("../../engine/engine-embed")
@@ -90,7 +92,7 @@ export default {id:"test.package-effect",setup:async(ctx)=>{
   for (const directory of [slot.projectDirectory, other]) await until(() => client.plugin.list({ location: { directory } }), (result) => ["codepuppy.ext", "opencode.config.policy", "test.package-effect"].every((id) => result.data.some((plugin) => plugin.id === id && plugin.state.status === "active")))
   const rpc = async <M extends keyof FixtureRpc>(method: M, directory = slot.projectDirectory, input?: JsonValue): Promise<FixtureRpc[M]> => (await client.rpc.call({ rpcID: "package-effect", method, input, location: { directory } })).output
   let refreshes = 0
-  const watch = () => watchExplicitSources({ file, userConfig: user, root, layer, skills: () => { refreshes++; return skillGenerationLiveDirs(root) }, log: (line) => { throw Error(line) } })
+  const watch = () => watchExplicitSources({ file: join(slot.configDirectory, "opencode.jsonc"), userFile: file, normalize: normalizeEngineConfigDocument, userConfig: user, root, layer, skills: () => { refreshes++; return skillGenerationLiveDirs(root) }, log: (line) => { throw Error(line) } })
   let stop = watch()
   const pauseWatcher = () => stop()
   const resumeWatcher = () => {

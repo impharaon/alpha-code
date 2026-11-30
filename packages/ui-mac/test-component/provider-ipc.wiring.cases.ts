@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // provider-ipc wiring (REQ-226 `#1343`, R1 audit finding 1 + R2 blocker) — run by src/main/subprocess-cases.test.ts
 // in a SUBPROCESS, because `mock.module("electron")` is process-global (same reason as app-version-ipc.wiring).
 // It lives in test-component/ (like codepuppy-composer-model.cases.ts) because it sets CODEPUPPY_GLOBAL_DIR to a temp
@@ -72,7 +73,7 @@ let notified = 0
 let refreshes = 0
 
 const primary = () => path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc")
-const legacyCopy = () => path.join(tmp, "opencode.jsonc") // the user's own opencode CLI config (XDG read path)
+const legacyCopy = () => path.join(tmp, "opencode.json") // the user's own opencode CLI config (XDG read path)
 const writeProviders = (file: string, provider: Record<string, unknown>) => {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   fs.writeFileSync(file, JSON.stringify({ provider }, null, 2))
@@ -89,6 +90,7 @@ beforeEach(() => {
   process.env.CODEPUPPY_GLOBAL_DIR = path.join(fs.realpathSync(tmp), "codepuppy-state", "env", "dev")
   fs.mkdirSync(process.env.CODEPUPPY_GLOBAL_DIR, { recursive: true })
   process.env.OPENCODE_CONFIG_DIR = tmp
+  configureMainEngineStorage(tmp,tmp)
   userData = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-provider-ipc-userdata-"))
   notified = 0
   refreshes = 0

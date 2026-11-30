@@ -1,3 +1,4 @@
+import { USER_DATA_LAYOUT } from "./user-data-layout"
 import { createHash, randomUUID } from "node:crypto"
 import { closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
@@ -18,7 +19,7 @@ export type SovereigntyMigrationRecord = {
 export type MigrationFile = { path: string; sha256: string; size: number }
 
 export function migrationDirectory(userData: string) {
-  return join(userData, "state", "migrations")
+  return join(userData, USER_DATA_LAYOUT.migrations)
 }
 
 export function migrationMarker(userData: string, slice: SovereigntySlice) {
@@ -89,6 +90,16 @@ export function verifyMigrationFile(file: string, entry: MigrationFile) {
   const meta = lstatSync(file)
   if (!meta.isFile() || meta.size !== entry.size || createHash("sha256").update(readFileSync(file)).digest("hex") !== entry.sha256)
     throw new Error(`migration manifest mismatch: ${file}`)
+}
+
+export function migrationManifest(root: string, name = ""): MigrationFile[] {
+  return readdirSync(join(root, name)).flatMap(entry => {
+    const file = join(name, entry)
+    const meta = lstatSync(join(root, file))
+    if (meta.isDirectory()) return migrationManifest(root, file)
+    if (!meta.isFile()) throw new Error(`migration staging contains a non-file: ${file}`)
+    return [{ path: file, size: meta.size, sha256: createHash("sha256").update(readFileSync(join(root, file))).digest("hex") }]
+  })
 }
 
 /** link is atomic and cannot overwrite a newly used target. Staging retains conflict/source bytes. */

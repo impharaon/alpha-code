@@ -61,6 +61,8 @@ last_reviewed: 2026-11-30
 
 ### 偏离记录
 
+2026-11-30 最终接线：本次恢复已完成 APP_IDS/LEGACY_APP_IDS、旧 Tauri 迁移退役、同步 1a/1b、v2 bootstrap 与 C1 接线。`data-clear` 只消费已发布的 EngineStoragePaths，先写三个 cleared 收据；按 brief 的旧根不触碰要求，退役 `.opencode` 桥链删除与旧源悬空引用清理，原行为断言同片更新为来源保留。生产入口错误沿已有启动错误框报告片段与目标路径，onboarding 验证不弹框。
+
 `c14a751df9` 只提交尚未进入生产调用链的 A 准备模块与模块图指针：严格收据、稳定白名单复制、1a/1b 与凭据引用改写。`user-data-migration.test.ts` 7 pass；三个临时变异（去掉嵌入 token 改写、去掉 logs 忽略、破坏 1a-published 恢复）分别 exit 1，恢复后绿色。此证据只覆盖模块行为；APP_IDS、boot、C1、clear 和 bootstrap 的生产切换仍随 B 原子接线，不宣称 A 已验收。
 
 ## B：引擎根、SQLite 快照与安全边界共同切换
@@ -107,6 +109,8 @@ last_reviewed: 2026-11-30
 | AC-05、AC-06 / V7/V8 | A 恢复/clear 用例消费 B 的真实结构；新旧 DB/草稿分别写入再升级；保留快照与 marker | integration + 一次性桌面切换证据 | 重新导入、反灌、clear 删除 legacy 或回灌已删数据即失败。 |
 
 ### 偏离记录
+
+2026-11-30 最终接线：设计 v4 的 pre-open Case A/Case B 已接线，替代本节前述 v3 blocker。真实 Electron 验证主库独存、非空 WAL 无 SHM、活跃 writer 三臂；前两臂比较 dev/ino/size/mtime/hash/目录清单，后一臂在暂存校验之前让 writer checkpoint，busy=0。DB 安全带、W4/CF/C1 与迁移一起切根；main XDG 快照保留原值，shell probe 与 respawn 不回填投影值。
 
 2026-11-30 实施探针返回 `SEAM-CHANGE-NEEDED`，涉及设计 v3 §5.2 步骤 1/3 及 §10 R4。实际 Electron 42.3.3 / Node 24.15.0 / SQLite 3.51.3 中，`new DatabaseSync(source, { readOnly: true, timeout: 5000 })` 并不因 WAL 库缺 SHM 而失败；读操作会在来源目录创建 SHM/WAL。首次缺 SHM 残件探针结果为 `before=[source.db,source.db-wal]`、`after=[source.db,source.db-shm,source.db-wal]`，查询成功。关闭 writer 后只留主库的 WAL 库也有同一问题，不能只处理“非空 WAL”一臂。
 
@@ -157,6 +161,8 @@ A/B 生产切根因此未执行；C/D 接线依赖同一结构及顺序，未发
 
 ### 偏离记录
 
+2026-11-30 最终接线：main 的文档检查复用编译引擎导出的实际 normalizer/schema，经既有 virtual:opencode-server 边界传入；新增纯类型模块避免 ui-mac 类型程序反向装载 Bun 内核。G4、用户 last-good 与 identity/behavior 的 main 写端同 A/B 根接线落一个逻辑提交，避免中间提交缺写端。恢复原包停用命令投影到 last-good：writeUserEngineConfig 显式接收既有 globalRoot，真实包命令停用/恢复断言由红转绿。main 测试宿主补充实际 storage owner 与 state 目录初始化；所有病例独立子进程运行，未改变生产默认值。
+
 暂无。除表中明确调用链及机械登记，不扩张到其他配置/插件重构。
 
 ## D：Console 与模型来源余项
@@ -193,6 +199,8 @@ A/B 生产切根因此未执行；C/D 接线依赖同一结构及顺序，未发
 
 ### 偏离记录
 
+2026-11-30 最终接线：modelsFetch 字面量 false 随 A 的同一次 v2 解析切换；Console minimal L3 保持独立收口提交，guarded 集合不变。新 config 文件的 PR runner 只选本次 hosted/no-host 一例：原文件的五个 I-13 已知红此前不在门内，不借本票扩张接管。runner 使用真实计数 floor，避免路径包装把 -t 当文件名。
+
 暂无。实现预估一个工作日，主要成本为迁移恢复和真实运行时证明；每 AC 核实际耗时，达到预计两倍时按 brief 返回具体缺口，不扩成仓库治理。
 
 ## 共用验证与交接
@@ -226,3 +234,138 @@ A/B 生产切根因此未执行；C/D 接线依赖同一结构及顺序，未发
 ### 2026-11-30 编排器修订后恢复
 
 `Phase: IMPLEMENT`：编排器已批准设计 v4 §5.2/§10 的打开前 Case A/Case B 技术修订，解除上文 SQLite seam 阻断；spec v1 与其余冻结决定不变。先提交修订，再恢复草稿，按 A/B 原子接线 → C → D 顺序。Case A 同时验证干净关闭 WAL 主库与非空 WAL 残件：来源文件清单/内容不变、暂存尾行完整；Case B 验证活跃 writer 的 backup 与立即释放。草稿不是已验收实现，逐项接线并核验后才提交；完成后清理本次 `/tmp/alpha-code-s14-*` 工件。
+
+
+### 2026-11-30 最终实施检查回执（Phase: IMPLEMENT）
+
+依据：SPEC v1、DESIGN v4（编排器批准的 §5.2/§10 amendment，`f5c93596ab`）、ADR-053；`85cac2555f` 的 A/B/C/D 核对保持 PASSED。实现自检为 Codex / GPT-6；没有自行进行独立审查、push、PR 或 merge。
+
+| AC / V | 具名命令与实际结果 |
+| --- | --- |
+| AC-01 / V1 | ui-mac `bun test src/main/user-data-migration.test.ts`：7 pass；身份/资格、boot-created 项忽略、existing-target 优先、未完成 naming 日志隔离与恢复。新根/Global/围栏路径由同一 EngineStoragePaths 消费。 |
+| AC-02 / V3 | `bun test src/main/engine-data-migration.test.ts`：1 pass，子进程打印 Electron 42.3.3 / Node 24.15.0 / SQLite 3.51.3；Case A 干净 WAL 主库与 WAL 残件 source before===after；Case B WAL 尾行完整且备份返回后、暂存校验前来源 checkpoint busy=0。原始快照、plugin-data 与缺主库残件错误均覆盖。 |
+| AC-02 / V3/V7 | `bun test src/main/engine-data-migration.scenario.test.ts`：1 pass，真实引擎 API 产生消息与迁移水位；裸主库复制的负臂缺尾消息，backup 后原 Session ID 可读、可续写，两边后续提交互不进入另一边。 |
+| AC-03 / V2/V4 | `keychain-boot-order.test.ts` 的顺序锚及变异副本；`user-data-migration.test.ts` 的 Bearer 嵌入、lexical/canonical、alpha-secrets/alpha-mcp-secrets 与真实 GC；`server.test.ts` 63 pass / 1 skip，含 shell probe 与两次 fork 的 main XDG 不变及无双重嵌套。 |
+| AC-04 / V5 | Core discovery/document/plugin 三文件 29 pass；config 专属 runner 1 pass / 52 filtered（host/no-host 与订阅/刷新）；G4、last-good、SQLite、credential-stores 四文件 16 pass。`codepuppy-config-injection-engine.scenario.test.ts` 1 pass（子进程 26 条）；`process-fence-config-fence.test.ts` 1 pass（真实 Seatbelt，多攻击/已知坏臂，D 的正常写入保留）；Standalone auth 拒绝闸真实宿主通过。仍有下列端到端围栏缺口，不宣称 V5 全绿。 |
+| AC-05 / V8 | `data-clear.test.ts`、`req053-clear-wiring.cases.ts`：清空前写 cleared、删除中断后不回灌、来源 sentinel/链接保留；后者 5 pass。 |
+| AC-06 / V7 | user-data/G4 marker 恢复、engine-data publish/preflight 中断重启与已有目标优先；真实 WAL scenario 的新旧分叉续写。未运行真实日用安装的降级/钥匙串动作，不以源码锚冒充。 |
+| I-46 / V6 | Core Console 双臂与 guarded policy、util true/缺失/错类型拒绝、ui-mac options 的环境值不能重启 fetch；真实 WAL scenario 的 `/api/plugin` 无 Console、policy 在。 |
+
+负臂实跑并还原：禁用 pre-open Case A、以主库复制替换 backup、保留来源读事务/连接、去掉 Console 过滤、放宽 modelsFetch 为 boolean、删除 discovery hosted 隔离、恢复 integrated/wellknown 循环，分别 exit 1；还原后对应目标文件绿色。A 准备阶段另三个负臂见本节原记录。临时变异没有提交。
+
+包命令回归证据：`bun test ./src/main/package-hub-lifecycle.engine.cases.ts -t 'package command switch'`：1 pass / 7 expects；`bun test src/main/engine-cases.test.ts -t 'desktop package lifecycle'`：完整 11 条子例通过。MCP 真源测试 6 pass、自定义节点真实引擎 4 pass、包准入 26 pass、源码安装 59 pass、包账户 4 pass、包更新文件通过、main IPC builders/mixed/secret/provider 逐文件通过。旧日志轮转改为唯一 D/log，真实 fork 时归档：3 条子例通过。bootstrap parity 记录由真实运行重新采样，新增 factory 轴保留原策略/技能/命令断言，没有丢掉旧显式层的覆盖。
+
+固定检查：core/ext/ui-mac/util 各自 `bun run typecheck` exit 0（2090 files/2 projects、1387、2097、117）；`north-star-guard.sh` exit 0；authority registry 5 pass；local-gate-parity 与 write-sites 均通过；old-name 双向扫描通过；`git diff --check` 与 canonical docs index check exit 0。最终汇总数以收口命令记录为准。
+
+测试范围：`affected-tests --list` exit 0，scope 原文 **`all tests: .gate-tests changed (gate or declared global input)`**，773 个 PR 层文件。原因是精确新增 Core 三个 runner 和 lazy normalizer / 实际 schema 的 disk-read 依赖声明，选择器按自身合同扩到 all；没有改变所有 PR 的常驻全跑规则，也没有运行 `gate run`。恢复指令要求的 `affected-tests run` 已执行一次、exit 1；新根/分层导致的旧夹具失败逐文件修正并重跑，不重复整套。该次还暴露原先未纳入的 I-13 五个旧红（ADR-047 已列名），新 config runner 已实测只跑本票一例，不改旧行为或放松断言。
+
+**未完成的证明 / 遗留去向**：
+
+- `test-component/engine-sandbox.ts:60` — `engine-config-fence.engine.scenario.test.ts` 在断言全局根属于沙箱时失败；只读 onLoad 探针逐模块使用 `git show 4fc451e874:<file>` 的原始源码也失败，尚未进入本票断言。交编排器/测试隔离 intent item，不修无关 fixture；V5 保持未完成。
+- `stored-credentials-fence.engine.cases.ts:285` — C1 production 臂的假 main write-scope 调用在围栏内 realpath 凭据目录报 EPERM；另一个旧 injection 写失败触发器已按 sidecar 只读更新。一次基线确认在 fence void 探针提前失败，不能据此宣称同一错误已证实为基线；此项仍是 V5 验证缺口，交编排器判定。
+- `process-fence-engine.test.ts:347` — 6 pass / 1 fail，界外落盘为零、PTY/MCP 正常，但 shell 输出被既有遮盖流程替换为“这次输出没能遮盖，已隐藏”；唯一基线确认因先前用例未选中而 fenced 未初始化，未证明同一失败的基线。交编排器/输出遮盖测试 intent item，不删除原断言。
+- 计划阶段已记载的全仓文档合同债仍交原治理项；本次仅检查当前索引与 S14 指针，不修历史文档。
+
+因此状态为 **PARTIAL（AC-04 / V5 端到端证明未齐）**；A/B/C/D 的授权实现与其它证据均保留供独立审查。无新增 owner 决策、无外部状态变更。迁移 ID：`sovereignty-user-data-v1` / `sovereignty-engine-data-v1` / `sovereignty-engine-config-v1`。
+
+逻辑提交顺序偏离：A/B 生产根切换与 C 的 main 写端/配置隔离一起提交，原因是同一 bootstrap v2 与 G/CF/C1 输入不能落半套；D Console 接管另一个提交，modelsFetch 按冻结要求已随 A 切换。实际开发含一次运行时 amendment 与最终测试恢复，仍在原“一个工作日”预估内，没有扩为仓库治理。
+
+#### 初始文件表之外的直接调用链同步
+
+以下文件各自只为同一 root/bootstrap/main 写端合同或其枚举断言同步，不借机修其它问题：
+
+| 文件 | 必要原因 |
+| --- | --- |
+| `packages/core/src/config/codepuppy-document-shape.ts` | 同调用链的路径消费者或共享纯投影复用；避免再推导旧根或在 sidecar 写 main 所有的数据。 |
+| `packages/core/test/codepuppy-document-check.fast.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/core/test/codepuppy-local-launch.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/core/test/codepuppy-mcp-runtime.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/core/test/codepuppy-project-watch.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/native/codepuppy-fence/test/packaged-main.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/native/codepuppy-fence/test/packaged-window-main.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/boot-dangling-sweep.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/bootstrap-launch-parity.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/bootstrap-launch-parity.record.json` | 改变事实后的真实样本、精确写点/旧名或权威登记机械同步。 |
+| `packages/ui-mac/src/main/cloud-sidecar-config.ts` | 同调用链的路径消费者或共享纯投影复用；避免再推导旧根或在 sidecar 写 main 所有的数据。 |
+| `packages/ui-mac/src/main/codepuppy-behavior.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/codepuppy-bootstrap-build.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/codepuppy-config-injection-engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/codepuppy-config-injection.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/codepuppy-credential-table.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/codepuppy-credential-table.ts` | 同调用链的路径消费者或共享纯投影复用；避免再推导旧根或在 sidecar 写 main 所有的数据。 |
+| `packages/ui-mac/src/main/codepuppy-provider-status.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/codepuppy-sidecar-wiring.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/community-excel-retirement.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/config-injection-throat.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/connector-credential-read.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/connector-launch-generation.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/created-plugin.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/custom-provider-derivation.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/directory-write-approval.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/endpoint-route-fence.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/endpoint-route.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/engine-config-dangling.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/engine-config-fence.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/engine-config-truth-boot.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/engine-data-migration.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/engine-data-migration.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/engine-db-records.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/engine-legacy-credentials.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/engine-plugin-policy.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/engine-plugin-seal.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/ext-config.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/ext-fs-installer.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/ext-ipc.ts` | 同调用链的路径消费者或共享纯投影复用；避免再推导旧根或在 sidecar 写 main 所有的数据。 |
+| `packages/ui-mac/src/main/ext-security-boundaries.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/ext-uncurated-bodies.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/fence-write-denied.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/install-from-source.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/mcp-server-derivation.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/mcp-server-derivation.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/naming-before-v1-conversion.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/naming-migration-db.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/naming-migration.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/net-failure-real-stack.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/network-egress.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/package-admission.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/package-command-engine-visibility.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/package-command-engine-visibility.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/package-effect.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/package-update.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/permission-ask-timeout.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/plugin-entrypoints.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/plugin-package-accounts.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/process-fence-compile.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/process-fence-config-fence.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/process-fence-extension.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/process-fence-wiring.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/project-writable-ipc.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/project-writable.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/relay-wiring.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/sidecar-bootstrap-gate.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/sidecar-stop.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/store-keys.fast.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/stored-credentials.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/test-isolation.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/websearch-account-tool-table.engine.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/websearch-prompt-tool-parity.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/src/main/workspace-identity-firmlink.fixture.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/codepuppy-bootstrap-fixture.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/codepuppy-composer-model.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/codepuppy-engine.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/credential-main-helper.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/ext-install-catalog-result.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/generation-fence.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/local-package-namespace.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/official-connectors-recovery.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/package-builders-wiring.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/package-install-engine-reload.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/package-mixed-bundle.wiring.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/package-plugin.wiring.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/package-secret-recovery-wiring.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/provider-ipc.wiring.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/req053-spawn-rotation.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-component/req053-spawn-throat-latch.cases.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/ui-mac/test-live/packaged-natives/packaged-engine-natives.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `packages/util/src/codepuppy-bootstrap.test.ts` | 现有宿主/夹具消费 bootstrap v2、EngineStoragePaths 与 main 先写 G 的顺序；替换明确编码旧根/合成层的断言，保留原负臂。 |
+| `scripts/old-name-exceptions.tsv` | 改变事实后的真实样本、精确写点/旧名或权威登记机械同步。 |

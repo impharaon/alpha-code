@@ -1,3 +1,6 @@
+import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
+import { resolveEngineStoragePaths, configureEngineStoragePaths, engineStoragePaths } from "../src/main/engine-paths"
+import { writeMigrationJson } from "../src/main/sovereignty-migration"
 // REQ-053 AC1 `#966`:**清除时剥离 alpha 悬空配置引用** 的行为判据(生产接线闸)。
 //
 // 它替代的是 `src/main/engine-config-dangling.test.ts` 里那条读 `data-clear-boot.ts` 源码比下标的
@@ -93,12 +96,14 @@ mock.module("../src/main/codepuppy-auth", () => ({
 mock.module("../src/main/codepuppy-byok-keys", () => ({ clearByokKeys: () => {} }))
 
 const { createDataClearAction } = await import("../src/main/data-clear-boot")
-const { engineDataDir, planClear } = await import("../src/main/data-clear")
+const { planClear } = await import("../src/main/data-clear")
 const { codepuppyGlobalRoot } = await import("../src/main/codepuppy-installs")
 const { opencodeHomeDir } = await import("../src/main/codepuppy-bridge")
 const { tryAcquireBundleLock } = await import("../src/main/ext-bundle-lock")
 
 const realFs: FsDeps = {
+  readText: p => readFileSync(p, "utf8"),
+  writeJson: writeMigrationJson,
   exists: existsSync,
   lstat: (p) => {
     try {
@@ -228,9 +233,10 @@ beforeEach(() => {
   caseDir = join(SCRATCH, `case-${caseIndex}`)
   roots = {
     userData: join(caseDir, "user-data"),
-    codepuppyGlobal: join(caseDir, "codepuppy-global"),
+    codepuppyGlobal: join(caseDir, "codepuppy-state/env/dev"),
     opencodeHome: join(caseDir, "opencode-home"),
-    engineData: join(caseDir, "xdg-data", "opencode"),
+    engineData: join(caseDir, "xdg-data", "codepuppy", "dev", "opencode"),
+    database: join(caseDir,"xdg-data","codepuppy","dev","opencode","opencode-dev.db"),
   }
   xdgConfigDir = join(caseDir, "xdg-config")
   userDataPath = roots.userData
@@ -244,7 +250,9 @@ beforeEach(() => {
   process.env.CODEPUPPY_GLOBAL_DIR = roots.codepuppyGlobal
   process.env.CODEPUPPY_OPENCODE_HOME = roots.opencodeHome
   process.env.OPENCODE_CONFIG_DIR = xdgConfigDir
+  configureMainEngineStorage(roots.userData,join(roots.userData,"state/engine/engine-global"))
   process.env.XDG_DATA_HOME = join(caseDir, "xdg-data")
+  configureEngineStoragePaths({...resolveEngineStoragePaths({packaged:false,channel:"dev",env:process.env,home:caseDir,userDataPath:roots.userData}),database:roots.database})
   delete process.env.XDG_CONFIG_HOME
   delete process.env.CODEPUPPY_JSONC_TRUTH_DISABLE
   delete process.env.CODEPUPPY_LEGACY_INSTALL_ROOT
@@ -254,10 +262,10 @@ beforeEach(() => {
   secretFile = join(roots.userData, "codepuppy-mcp-secrets", MCP_NAME, DANGLING_ENV_KEY)
   liveRefTarget = join(roots.engineData, "live", LIVE_ENV_KEY)
   codepuppyConfig = join(roots.codepuppyGlobal, "codepuppy.jsonc")
-  legacyConfig = join(roots.opencodeHome, "opencode.jsonc")
+  legacyConfig = join(engineStoragePaths().config, "opencode.json")
   xdgConfig = join(xdgConfigDir, "opencode.jsonc")
 
-  for (const dir of [roots.userData, roots.codepuppyGlobal, roots.opencodeHome, roots.engineData, xdgConfigDir]) {
+  for (const dir of [roots.userData, roots.codepuppyGlobal, roots.opencodeHome, roots.engineData, engineStoragePaths().config, xdgConfigDir]) {
     mkdirSync(dir, { recursive: true })
   }
   mkdirSync(join(roots.userData, "plugins"), { recursive: true })
@@ -298,7 +306,8 @@ function assertBlastRadiusIsScratch(level: "credentials" | "data") {
     userData: userDataPath,
     codepuppyGlobal: codepuppyGlobalRoot(),
     opencodeHome: opencodeHomeDir(),
-    engineData: engineDataDir(process.env, homedir()),
+    engineData: engineStoragePaths().data,
+    database: engineStoragePaths().database,
   }
   const inside = (p: string) => resolve(p) === SCRATCH || resolve(p).startsWith(SCRATCH + sep)
   for (const [name, value] of Object.entries(resolved)) {
@@ -308,9 +317,7 @@ function assertBlastRadiusIsScratch(level: "credentials" | "data") {
   for (const item of plan.items) {
     if (!inside(item.path)) throw new Error(`REFUSING to run clearData(): plan item ${item.id}=${item.path} escapes ${SCRATCH}`)
   }
-  for (const link of plan.bridgeLinks) {
-    if (!inside(link)) throw new Error(`REFUSING to run clearData(): bridge link ${link} escapes ${SCRATCH}`)
-  }
+
 }
 
 async function waitFor(what: string, predicate: () => boolean, timeoutMs = 20_000) {
@@ -421,7 +428,7 @@ test("a busy config lock deletes the files but leaves both configs byte-identica
   }
 })
 
-test("full data clear sweeps the legacy config before app.exit(0)", async () => {
+test("full data clear removes owned configs and preserves standalone before app.exit(0)", async () => {
   packaged = true
   routeByTitle({
     清除数据: { response: 1 },
@@ -439,20 +446,9 @@ test("full data clear sweeps the legacy config before app.exit(0)", async () => 
   expectNoUnexpectedErrors()
 
   expect(exitCalls).toEqual([0])
-  // data 级把 codepuppyGlobal 整根删掉 ⇒ codepuppy.jsonc 随根消失,唯一还在盘上的 alpha 自有配置是 legacy。
   expect(snapshot.alpha).toBeNull()
+  expect(snapshot.legacy).toBeNull()
   expect(snapshot.secretExists).toBe(false)
-  expect(incidentRefsStillIn(snapshot.legacy)).toEqual([])
-
-  const config = parse(snapshot.legacy!) as {
-    plugin: string[]
-    mcp: Record<string, { type: string; environment: Record<string, string> }>
-  }
-  expect(config.plugin).toEqual([NPM_PLUGIN, foreignPlugin])
-  expect(config.mcp[MCP_NAME]!.type).toBe("local")
-  // 未勾选「同时删除引擎数据」⇒ 活引用的目标还在 ⇒ 它必须原样留着
-  expect(Object.keys(config.mcp[MCP_NAME]!.environment)).toEqual([LIVE_ENV_KEY])
-  expect(snapshot.legacy).toContain(COMMENT)
   expect(snapshot.xdg).toEqual(xdgIdentity)
 })
 

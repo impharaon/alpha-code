@@ -1,3 +1,5 @@
+import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
+import { standaloneOpenCodeConfigDirectory, resolveEngineStoragePaths } from "./engine-paths"
 // SPEC-engine-config-fence AC-04, AC-05 (tool policy), AC-06, AC-08 ③; DESIGN-engine-config-fence E3, E5, E6, E8, E11. Run only through
 // engine-config-fence.engine.scenario.test.ts: the fence is process-lifetime, so every arm is its own `bun test` child (CODEPUPPY_CF_ENGINE_ARM).
 //
@@ -51,7 +53,7 @@ import { credentialStores } from "./codepuppy-secret-files"
 import { engineGlobalConfigDirectory } from "./engine-paths"
 import { configFenceLocations, processFenceRulesCover, processFenceWriteRules, resolveEngineRoots } from "./process-fence-profile"
 import { readMcpLeafStrict } from "./ext-config"
-import { engineModelsPath, explicitConfigPath, writeExplicitConfig, type ExplicitLayer } from "./engine-explicit-config"
+import { engineModelsPath, explicitConfigPath, writeFactoryConfig, type ExplicitLayer } from "./engine-explicit-config"
 import { injectCodePuppyConfig } from "./codepuppy-config-injection"
 import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
 import { loadPolicyDocument, policyFilePath } from "../../../ext/src/policy/store"
@@ -83,8 +85,9 @@ import readline from "node:readline"
 import { explicitSkillDirs, watchExplicitSources } from ${JSON.stringify(path.join(import.meta.dir, "engine-explicit-config.ts"))}
 import { writeConfigTextAtomic } from ${JSON.stringify(path.join(import.meta.dir, "ext-config.ts"))}
 import { receiveToolPolicyWrite } from ${JSON.stringify(path.join(import.meta.dir, "../../../ext/src/policy/store.ts"))}
+import { normalizeEngineConfigDocument } from ${JSON.stringify(path.join(import.meta.dir, "../../../core/src/config/codepuppy-document-check.ts"))}
 const input = JSON.parse(process.argv[1])
-const stop = watchExplicitSources({ file: input.file, root: input.root, userConfig: input.userConfig, layer: input.layer, skills: () => explicitSkillDirs(input.factoryDirs, input.root), log: (line) => process.stderr.write(line + "\\n") })
+const stop = watchExplicitSources({ file: input.file, userFile: input.userFile, normalize: normalizeEngineConfigDocument, root: input.root, userConfig: input.userConfig, layer: input.layer, skills: () => explicitSkillDirs(input.factoryDirs, input.root), log: (line) => process.stderr.write(line + "\\n") })
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const message = JSON.parse(line)
   // the engine's parent port (片 ③): main's production receiver writes the tool policy document and answers on the port
@@ -112,7 +115,7 @@ process.stdout.write(JSON.stringify({ id: 0, ok: true }) + "\\n")
 `
 
 /** The unfenced "main": spawned before the fence; production watcher + main's writes. */
-async function startMain(input: { file: string; root: string; userConfig?: string; layer: ExplicitLayer; factoryDirs: readonly string[]; policyBaseDir: string }, onPort: (reply: unknown) => void) {
+async function startMain(input: { file: string; userFile: string; root: string; userConfig?: string; layer: ExplicitLayer; factoryDirs: readonly string[]; policyBaseDir: string }, onPort: (reply: unknown) => void) {
   const child = spawn(process.execPath, ["-e", MAIN, JSON.stringify(input)], { stdio: ["pipe", "pipe", "inherit"] })
   const waiting = new Map<number, (value: { ok?: true; error?: string }) => void>()
   readline.createInterface({ input: child.stdout! }).on("line", (line) => {
@@ -148,8 +151,9 @@ async function machine(arm: Arm) {
   await assertEngineSandboxed(sandbox)
   const fresh = arm === "fresh" || arm === "noprecreate"
   const home = sandbox.home
-  const roots = resolveEngineRoots(process.env, home)
   const userData = path.join(sandbox.root, `${NAME}-userdata`)
+  const storage = resolveEngineStoragePaths({ packaged: false, channel: "dev", env: process.env, home, userDataPath: userData })
+  const roots = { ...resolveEngineRoots(process.env, home), dataHome: storage.dataHome, cacheHome: storage.cacheHome }
   const stateRoot = path.join(sandbox.root, `${NAME}-state`, "codepuppy-state")
   const globalRoot = path.join(stateRoot, "env", "dev")
   const callLog = path.join(sandbox.root, "mcp-calls.log")
@@ -159,7 +163,7 @@ async function machine(arm: Arm) {
     // engine config — so the 0700 of the engine-config directory has to come from main's chmod (review B item 1)
     if (arm === "fresh")
       planConfigFence(
-        { userDataPath: userData, appStateRoot: stateRoot, codepuppyGlobalRoot: globalRoot, engineConfigDirectory: engineGlobalConfigDirectory(process.env, home), roots },
+        {standaloneConfigDirectory: standaloneOpenCodeConfigDirectory(process.env, home),  userDataPath: userData, appStateRoot: stateRoot, codepuppyGlobalRoot: globalRoot, engineConfigDirectory: standaloneOpenCodeConfigDirectory(process.env, home), roots },
         { realpath: (p) => fs.realpathSync.native(p), mkdirp: (p) => void fs.mkdirSync(p, { recursive: true }) },
       )
   } else {
@@ -198,7 +202,7 @@ async function machine(arm: Arm) {
   const bootstrap = codepuppyBootstrap()
   const jsonc = path.join(globalRoot, "codepuppy.jsonc")
   const ws = host.projectDirectory
-  const configDir = host.slot.configDirectory
+  const configDir = bootstrap.paths.engineConfigDirectory
   const policyTarget = { file: "", partition: { account: "", workspace: "" } }
   let main: Awaited<ReturnType<typeof startMain>> | undefined
   // SPEC-stored-credentials-fence: the second outside-the-fence helper — the credential "main" that answers the pulls (Bun IPC); the
@@ -211,7 +215,7 @@ async function machine(arm: Arm) {
     content.providers.cf13byok = { name: "cf13byok", package: "aisdk:@ai-sdk/openai-compatible", settings: { baseURL: model.baseURL, apiKey: BYOK }, models: { d: { name: "d" } } }
     content.policies.push({ action: "provider.use", resource: "cf13byok", effect: "allow" })
     host.explicit.layer.policies.push({ action: "provider.use", resource: "cf13byok", effect: "allow" })
-    writeExplicitConfig(host.explicit.file, host.explicit.userConfig, host.explicit.layer, host.explicit.root)
+    writeFactoryConfig(host.explicit.file, host.explicit.layer, host.explicit.root)
     publishProviderAllowList([...(providerAllowList() ?? []), "cf13byok"])
     // 0.2.6 shape, part 2: the user's tool policy document for this project (third-party MCP enabled ⇒ the ask tier does not ask). The
     // partition's workspace is the engine's project id — for a folder outside version control, core project.ts hashes `directory:<path>`
@@ -220,7 +224,7 @@ async function machine(arm: Arm) {
     fs.mkdirSync(path.dirname(policyTarget.file), { recursive: true })
     fs.writeFileSync(policyTarget.file, JSON.stringify({ version: 1, partition: policyTarget.partition, records: [{ selector: { level: "class", class: "third-party-mcp" }, state: "enabled" }] }))
     main = await startMain(
-      { file: host.explicit.file, root: host.explicit.root, userConfig: host.explicit.userConfig, layer: host.explicit.layer, factoryDirs: bootstrap.skills.factoryDirs, policyBaseDir: path.dirname(policyTarget.file) },
+      { file: host.explicit.file, userFile: host.explicit.userFile, root: host.explicit.root, userConfig: host.explicit.userConfig, layer: host.explicit.layer, factoryDirs: bootstrap.skills.factoryDirs, policyBaseDir: path.dirname(policyTarget.file) },
       (reply) => queueMicrotask(() => portListeners.forEach((listener) => listener({ data: reply }))),
     )
     toMain = main.port
@@ -233,12 +237,12 @@ async function machine(arm: Arm) {
     const resources = path.join(run, "resources")
     buildFenceAddon({ out: path.join(resources, "codepuppy-fence", "codepuppy_fence.node"), buildId: `cf-engine-${arm}-${Date.now()}` })
     const protectedDirectories = new Set(
-      configFenceLocations({ userDataPath: userData, appStateRoot: stateRoot, codepuppyGlobalRoot: globalRoot, engineConfigDirectory: configDir, configHome: roots.configHome, home, dataHome: roots.dataHome })
+      configFenceLocations({standaloneConfigDirectory: configDir,  userDataPath: userData, appStateRoot: stateRoot, codepuppyGlobalRoot: globalRoot, engineConfigDirectory: configDir, configHome: roots.configHome, home, dataHome: roots.dataHome })
         .flatMap((location) => (location.kind === "subpath" ? [location.path] : [])),
     )
     const log: string[] = []
     const plan = planProcessFence(
-      {
+      {standaloneConfigDirectory: bootstrap.paths.standaloneConfigDirectory, engineStorage: bootstrap.paths.engineStorage,
         userDataPath: userData,
         sidecarEnv: process.env,
         addon: { packaged: true, resourcesPath: resources, moduleDir: "/unused", exists: fs.existsSync },
@@ -261,6 +265,7 @@ async function machine(arm: Arm) {
         log: (line) => void log.push(line),
       },
     )
+    if (arm === "noprecreate") fs.rmSync(configDir, { recursive: true, force: true })
     let profile = plan.profile
     if (arm === "control") {
       const blocks = profile.indexOf("(deny file-write*\n", profile.indexOf("(allow network-outbound"))
@@ -492,7 +497,7 @@ describe.if(ARM === "production")("production: 0.2.6-shaped data, the production
     // AC-05 control: «fall back to writing it inside the fence» does not work (a fenced child, so this pid stays clean in the log)
     const fallback = spawnSync(
       process.execPath,
-      ["-e", `import { writeExplicitConfig } from ${JSON.stringify(path.join(import.meta.dir, "engine-explicit-config.ts"))}\nconst [file, userConfig, layer, root] = process.argv.slice(1)\ntry { writeExplicitConfig(file, userConfig, JSON.parse(layer), root); console.log("WROTE") } catch (error) { console.log("REFUSED " + error.code) }`, m.host.explicit.file, m.host.explicit.userConfig ?? "", JSON.stringify(m.host.explicit.layer), m.host.explicit.root],
+      ["-e", `import { writeFactoryConfig } from ${JSON.stringify(path.join(import.meta.dir, "engine-explicit-config.ts"))}\nconst [file, userConfig, layer, root] = process.argv.slice(1)\ntry { writeFactoryConfig(file, JSON.parse(layer), root); console.log("WROTE") } catch (error) { console.log("REFUSED " + error.code) }`, m.host.explicit.file, m.host.explicit.userConfig ?? "", JSON.stringify(m.host.explicit.layer), m.host.explicit.root],
       { encoding: "utf8" },
     )
     expect(fallback.stdout.trim(), fallback.stderr).toBe("REFUSED EPERM")

@@ -1,3 +1,4 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 // `#1698`(DESIGN-upgrade-bootstrap-config,计划段 0):一次代表性启动里,main 交给 sidecar / ext / 引擎的决定,经**真启动装配**被它们
 // 观察到的样子。决定记录钉在同目录的 `bootstrap-launch-parity.record.json`(由改动前的代码实跑一次产出);启动配置迁移的每一段只许改
 // 下面「sidecar 这一步」的接法,记录文件一字不改 —— 评审看那份文件在各段之间的 diff 为零,就是「用户看到的行为不变」的证据。
@@ -57,6 +58,7 @@ mockElectron(() => ({
   dialog: {},
   ipcMain: { handle: () => {}, on: () => {} },
 }))
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mock.module("./logging", () => ({ getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {} }), write: () => {}, rotateServerLogs: () => {} }))
 mock.module("./store", () => ({ getStore: () => ({ get: () => null, set: () => {}, delete: () => {} }) }))
 mock.module("./codepuppy-keychain-backend", () => ({
@@ -279,6 +281,7 @@ async function observe(inputs: ReturnType<typeof sidecarStep>, fence: unknown) {
     injection: {
       content,
       explicit,
+      factory: JSON.parse(fs.readFileSync(path.join(inputs.engineConfigDirectory,"opencode.jsonc"),"utf8")),
       models: injection.models.file ? JSON.parse(fs.readFileSync(injection.models.file, "utf8")) : undefined,
       secretFiles: fs.readdirSync(path.dirname(secretFilePath(inputs.userData, "CODEPUPPY_API_KEY"))).toSorted(),
     },

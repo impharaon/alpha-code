@@ -1,3 +1,4 @@
+import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 // Real engine + production fence/native addon + ext + local scripted model. This child has no main
 // open-register channel. A refusal therefore gets a neutral stop instruction even for a known
 // project-relative target; EPERM can also come from filesystem/privacy rules. A separately owned
@@ -50,7 +51,7 @@ describeDarwin("沙箱拒写:模型读到直说的一句并停下(真引擎 + �
       egressProxyPort: Number(new URL(model.baseURL).port),
       // SPEC-engine-config-fence:生产 profile 带受保护集(生产计划器那一步落真实路径、预建目录)
       configFence: planConfigFence(
-        { userDataPath: sandbox.root, appStateRoot: path.join(sandbox.root, "fence-denied-state", "codepuppy-state"), codepuppyGlobalRoot, engineConfigDirectory: engineGlobalConfigDirectory(process.env, sandbox.home), roots },
+        {standaloneConfigDirectory: standaloneOpenCodeConfigDirectory(process.env, sandbox.home),  userDataPath: sandbox.root, appStateRoot: path.join(sandbox.root, "fence-denied-state", "codepuppy-state"), codepuppyGlobalRoot, engineConfigDirectory: standaloneOpenCodeConfigDirectory(process.env, sandbox.home), roots },
         { realpath: (p) => fs.realpathSync.native(p), mkdirp: (p) => void fs.mkdirSync(p, { recursive: true }) },
       ).configFence,
       // SPEC-stored-credentials-fence:生产 profile 同样带 C1(这台引擎自己的凭据存放点,生产计划器那一步落真实路径)

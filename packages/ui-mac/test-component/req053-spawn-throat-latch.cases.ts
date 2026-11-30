@@ -1,3 +1,4 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
 // REQ-053 `#982`: spawnLocalServer refuses fork without a dangling-sweep credit.
 import { afterEach, beforeEach, expect, mock, test } from "bun:test"
 import { EventEmitter } from "node:events"
@@ -22,6 +23,7 @@ class FakeChild extends EventEmitter {
 }
 
 let userDataPath = ""
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mock.module("electron", () => createElectronStub({ userDataPath: () => userDataPath }))
 mock.module("../src/main/store", () => ({
   getStore: () => ({ get: () => null, set: () => {}, delete: () => {} }),

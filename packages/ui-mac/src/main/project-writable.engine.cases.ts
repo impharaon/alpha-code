@@ -1,3 +1,5 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
+import { resolveEngineStoragePaths } from "./engine-paths"
 // Backend leg of V3/V4/V5. Production main listener/registry/IPC, real native module and child
 // engine. Electron transport is substituted here; G0/V7 separately requires signed utilityProcess.
 import { afterAll, beforeAll, expect, test, mock } from "bun:test"
@@ -31,6 +33,7 @@ mockElectron(() => ({
   ipcMain: { handle: (channel: string, handler: (...args: unknown[]) => unknown) => handlers.set(channel, handler), on: () => {} },
   BrowserWindow: class {}, utilityProcess: { fork: () => { throw new Error("unexpected fork") } }, dialog: {},
 }))
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mock.module("./windows", () => ({ createMainWindow: () => {}, getPinchZoomEnabled: () => false, setPinchZoomEnabled: () => {}, setTitlebar: () => {}, updateTitlebar: () => {} }))
 mock.module("./logging", () => ({ getLogger: () => ({ log: (line: unknown) => { log.push(String(line)) }, warn: (line: unknown) => { log.push(String(line)) }, error: () => {} }), write: () => {}, rotateServerLogs: () => {} }))
 mock.module("./store", () => ({ getStore: () => ({ get: () => null, set: () => {}, delete: () => {}, clear: () => {} }) }))
@@ -160,7 +163,7 @@ async function boot() {
     // Both planners take main's carried run set from the spawn input, as the production planner does.
     planFence: (input) => {
       const carried = input.carriedWorkspaces
-      if (useProductionPlanner) return preparedPlan = planProcessFence({ userDataPath: install, sidecarEnv: { XDG_STATE_HOME: join(install, "state") }, egressProxyPort: modelProxy.port!, addon: { packaged: true, resourcesPath: run, moduleDir: run, exists: existsSync }, carriedWorkspaces: carried, engineConfigDirectory: join(protectedHome, ".config", "opencode"), homebrewFence: [], credentialStores: credentialStores({ userDataPath: install }) }, {
+      if (useProductionPlanner) return preparedPlan = planProcessFence({standaloneConfigDirectory: join(protectedHome, ".config", "opencode"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => protectedHome)(), userDataPath: install }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_STATE_HOME: join(install, "state") }, home: (() => protectedHome)(), userDataPath: install }).database, config: join(protectedHome, ".config", "opencode") },  userDataPath: install, sidecarEnv: { XDG_STATE_HOME: join(install, "state") }, egressProxyPort: modelProxy.port!, addon: { packaged: true, resourcesPath: run, moduleDir: run, exists: existsSync }, carriedWorkspaces: carried, engineConfigDirectory: join(protectedHome, ".config", "opencode"), homebrewFence: [], credentialStores: credentialStores({ userDataPath: install }) }, {
         homeDir: () => protectedHome, appStateRoot: () => join(run, "state"), codepuppyGlobalRoot: () => join(install, "state/env/dev"), defaultWorkspace: () => A,
         readWorkspaces: () => readWorkspaceTruthOrThrow(truthPath, { readFileSync }), realpath: realpathSync.native, isDirectory: (path) => { try { return readdirSync(path) !== undefined } catch { return false } },
         mkdirp: (path) => { mkdirSync(path, { recursive: true }) }, compile: () => ({ ok: true }), log: (line) => { log.push(line) },
@@ -170,7 +173,7 @@ async function boot() {
       const roots = resolveEngineRoots({}, join(install, "home"))
       const fenceSet = planConfigFence(
         // the engine's global config directory exported outside every write root (OPENCODE_CONFIG_DIR): the E9 arms open the folder that contains it
-        { userDataPath: install, appStateRoot: join(run, "state"), codepuppyGlobalRoot: join(install, "state/env/dev"), engineConfigDirectory: join(run, "user-config", "opencode"), roots },
+        {standaloneConfigDirectory: join(run, "user-config", "opencode"),  userDataPath: install, appStateRoot: join(run, "state"), codepuppyGlobalRoot: join(install, "state/env/dev"), engineConfigDirectory: join(run, "user-config", "opencode"), roots },
         { realpath: (path) => realpathSync.native(path), mkdirp: (path) => { mkdirSync(path, { recursive: true }) } },
       )
       return { addonPath: addon, workspaces, configFenceRoots: fenceSet.configFenceRoots, profile: renderProcessFenceProfile({ workspaces, codepuppyGlobalRoot: join(install, "state/env/dev"), userDataPath: install, stateHome: join(install, "state"), roots, egressProxyPort: modelProxy.port!, configFence: fenceSet.configFence, homebrewFence: [], credentialStores: planCredentialStores(credentialStores({ userDataPath: install }), { realpath: (path) => realpathSync.native(path) }) }) }

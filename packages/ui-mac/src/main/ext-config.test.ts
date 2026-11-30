@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 // Unit tests for the MCP/provider/plugin config writer's SECURITY validation (ADR-014 §8, C2).
 // These are the config-time-RCE guards: a malicious catalog entry or IPC payload must be rejected
 // BEFORE any disk write. Rejection paths need no filesystem; accept paths redirect the config dir
@@ -34,6 +35,7 @@ beforeEach(() => {
   // `#1381`:环境根按生产形状 <base>/env/<env> 造 —— 远程 MCP 真源的位置由它逆映射(<base>/mcp-servers/<env>.json)。
   codepuppyTmp = path.join(tmp, "codepuppy-state", "env", "dev")
   process.env.OPENCODE_CONFIG_DIR = tmp
+  configureMainEngineStorage(tmp, tmp)
   process.env.CODEPUPPY_OPENCODE_HOME = homeTmp
   process.env.CODEPUPPY_GLOBAL_DIR = codepuppyTmp
 })
@@ -77,7 +79,7 @@ describe("persistMcp — name validation", () => {
     const r = persistMcp(name, { type: "local", command: ["npx"] })
     expect(r.ok).toBe(false)
     // nothing was written
-    expect(fs.existsSync(path.join(homeTmp, "opencode.jsonc"))).toBe(false)
+    expect(fs.existsSync(path.join(tmp, "opencode.json"))).toBe(false)
   })
 })
 
@@ -226,20 +228,20 @@ describe("persistMcp — accept paths write mcp[name]", () => {
     expect(findReceipt(codepuppyTmp, "mcp", "demo")).not.toBeNull()
   })
 
-  test("#346 removeMcpConfigInLock:legacy 文件可读但不可解析(malformed JSONC)→ fail-closed(review #374:jsonc-parser 不抛异常)", () => {
+  test("#346 removeMcpConfigInLock:G4 文件可读但不可解析(malformed JSONC)→ fail-closed(review #374:jsonc-parser 不抛异常)", () => {
     persistMcp("demo", { type: "local", command: ["npx", "-y", "demo-mcp"] })
     fs.mkdirSync(homeTmp, { recursive: true })
-    fs.writeFileSync(path.join(homeTmp, "opencode.jsonc"), '{ "mcp": { "demo": {')
+    fs.writeFileSync(path.join(tmp, "opencode.json"), '{ "mcp": { "demo": {')
     const r = removeMcpConfigInLock("demo")
     expect(r.ok).toBe(false)
     if (!r.ok) expect(r.reason).toContain("unparsable")
   })
 
-  test("#346 removeMcpConfigInLock:legacy 文件存在但不可读 → fail-closed(不吞错继续)", () => {
+  test("#346 removeMcpConfigInLock:G4 文件存在但不可读 → fail-closed(不吞错继续)", () => {
     persistMcp("demo", { type: "local", command: ["npx", "-y", "demo-mcp"] })
     // legacy 路径之一:CODEPUPPY_OPENCODE_HOME 下的旧 config(legacyConfigPaths 经 opencodeHomeDir 派生)
     fs.mkdirSync(homeTmp, { recursive: true })
-    const legacyFile = path.join(homeTmp, "opencode.jsonc")
+    const legacyFile = path.join(tmp, "opencode.json")
     fs.writeFileSync(legacyFile, JSON.stringify({ mcp: { demo: { type: "local" } } }))
     fs.chmodSync(legacyFile, 0o000)
     try {
@@ -488,10 +490,10 @@ describe("readPluginArrayStrict (REQ-099 #352)", () => {
 // ── #378 r9/r10:removePluginPath 真实现回归(此前只有 planner fake 覆盖)────────────────────────
 describe("removePluginPath — 主+legacy 全源净除,引擎语义匹配,strict fail-closed(#378 r9/r10)", () => {
   const mainCfg = () => path.join(codepuppyTmp, "codepuppy.jsonc")
-  const homeCfg = () => path.join(homeTmp, "opencode.jsonc")
+  const homeCfg = () => path.join(tmp, "opencode.json")
   const jsOf = (dir: string) => path.join(codepuppyTmp, "plugins", dir, "plugin.js")
 
-  test("元组/相对/file:// 等价条目全部净除;主 + legacy(home)同扫", () => {
+  test("元组/相对/file:// 等价条目全部净除;主 + G4 copy同扫", () => {
     fs.mkdirSync(codepuppyTmp, { recursive: true })
     fs.mkdirSync(homeTmp, { recursive: true })
     const target = jsOf("vp@aaaa")
@@ -631,8 +633,8 @@ describe("#395 persistMcp — 账本 disabled 投影(重加不复活)", () => {
 
 })
 
-// ── #712:prepared 密钥版本的释放 —— 合并视图(主 + retained legacy)是唯一判据 ────────────────
-// 这里的每一格都是「误删在用密钥」的一种真实到达方式:引擎在主配置之后还合并 retained legacy 源,
+// ── #712:prepared 密钥版本的释放 —— 合并视图(主 + retained G4)是唯一判据 ────────────────
+// 这里的每一格都是「误删在用密钥」的一种真实到达方式:引擎在主配置之后还合并 retained G4 副本,
 // 而引用可以写成 `~/`、相对路径、或经 symlink 别名。任一来源读不出可信引用集就一律不删。
 describe("releasePreparedMcpSecretVersion — #712 合并引用视图", () => {
   const server = "relmcp"
@@ -665,7 +667,7 @@ describe("releasePreparedMcpSecretVersion — #712 合并引用视图", () => {
     fs.mkdirSync(path.dirname(target), { recursive: true })
     fs.writeFileSync(target, text)
   }
-  const legacyPath = () => path.join(homeTmp, "opencode.jsonc")
+  const legacyPath = () => path.join(tmp, "opencode.json")
   const writeLegacy = (value: unknown) => writeRaw(legacyPath(), JSON.stringify(value, null, 2))
   /** 引用**永远不放在第一位**:前面先垫一个指向别的版本的引用,再垫一个非密钥引用。 */
   const leaf = (...refs: string[]) => ({
@@ -707,15 +709,15 @@ describe("releasePreparedMcpSecretVersion — #712 合并引用视图", () => {
     expect(fs.existsSync(file)).toBe(true)
   })
 
-  test("只有 retained legacy 源引用它(主 leaf 在场但不引用)→ 保留", () => {
+  test("只有 retained G4 副本引用它(主 leaf 在场但不引用)→ 保留", () => {
     writeCodePuppyConfig(leaf(path.join(codepuppyTmp, "not-a-secret")))
     writeLegacy(leaf(path.join(homeTmp, "not-a-secret"), file))
     expect(releasePreparedMcpSecretVersion(userData, server, vid)).toEqual({ ok: true, state: "referenced" })
     expect(fs.existsSync(file)).toBe(true)
   })
 
-  test("legacy 源用相对路径引用(按自己所在目录解析)→ 保留", () => {
-    writeLegacy(leaf("not-a-secret", path.relative(homeTmp, file)))
+  test("G4 副本用相对路径引用(按自己所在目录解析)→ 保留", () => {
+    writeLegacy(leaf("not-a-secret", path.relative(tmp, file)))
     expect(releasePreparedMcpSecretVersion(userData, server, vid)).toEqual({ ok: true, state: "referenced" })
     expect(fs.existsSync(file)).toBe(true)
   })
@@ -730,7 +732,7 @@ describe("releasePreparedMcpSecretVersion — #712 合并引用视图", () => {
 
   test.each([
     [
-      "legacy 源语法损坏",
+      "G4 副本语法损坏",
       () => {
         writeCodePuppyConfig(leaf(path.join(codepuppyTmp, "not-a-secret")))
         writeRaw(legacyPath(), '{ "mcp": { "relmcp": { "type": "remote" ')
@@ -754,7 +756,7 @@ describe("releasePreparedMcpSecretVersion — #712 合并引用视图", () => {
       "unexpected shape",
     ],
     [
-      "legacy 源的 mcp 键形状异常",
+      "G4 副本的 mcp 键形状异常",
       () => {
         writeCodePuppyConfig(leaf(path.join(codepuppyTmp, "not-a-secret")))
         writeLegacy({ mcp: ["not", "an", "object"] })
@@ -828,7 +830,7 @@ describe("validateProviderInput — #1392: address admission is the egress class
       if (!result.ok) expect(result.reason).toMatch(/reserved/)
     }
     expect(fs.existsSync(codepuppyJsonc())).toBe(false)
-    expect(fs.existsSync(path.join(tmp, "opencode.jsonc"))).toBe(false)
+    expect(fs.existsSync(path.join(tmp, "opencode.json"))).toBe(false)
   })
 
   test("non-address rejections keep their reasons and carry no address code", () => {
@@ -881,13 +883,13 @@ describe("validateProviderInput — #1392: address admission is the egress class
   test("ignoredConfigProviderBlocks (基线 I3): names the provider ids in each config file that carries any — for the log line only", () => {
     expect(ignoredConfigProviderBlocks()).toEqual([])
     writeCodePuppyConfig({ provider: { "old-node": { options: { baseURL: "https://old.invalid/v1" } }, another: {} } })
-    fs.writeFileSync(path.join(tmp, "opencode.jsonc"), JSON.stringify({ provider: { xdgnode: {} } }))
+    fs.writeFileSync(path.join(tmp, "opencode.json"), JSON.stringify({ provider: { xdgnode: {} } }))
     fs.mkdirSync(homeTmp, { recursive: true })
     fs.writeFileSync(path.join(homeTmp, "opencode.jsonc"), "{not json") // 坏文件:跳过,不抛
     // codepuppy.jsonc 的路径经 resolveCodePuppyGlobalRoot 归一(realpath);XDG 那条按 OPENCODE_CONFIG_DIR 原样。
     expect(ignoredConfigProviderBlocks()).toEqual([
       { file: fs.realpathSync(codepuppyJsonc()), ids: ["old-node", "another"] },
-      { file: path.join(tmp, "opencode.jsonc"), ids: ["xdgnode"] },
+      { file: path.join(tmp, "opencode.json"), ids: ["xdgnode"] },
     ])
   })
 })
@@ -920,7 +922,7 @@ describe("readConfiguredProviderKeys — AC7: classification only, the value nev
   test("the primary codepuppy.jsonc wins over a legacy XDG copy for the same id; the fallback only fills unseen ids", () => {
     writeCodePuppyConfig({ provider: { a: { options: { apiKey: PROVIDER_KEYCHAIN_MARKER } } } })
     fs.writeFileSync(
-      path.join(tmp, "opencode.jsonc"),
+      path.join(tmp, "opencode.json"),
       JSON.stringify({
         provider: { a: { options: { apiKey: "legacy-plain-value-Ab12" } }, b: { options: { apiKey: "legacy-plain-value-Cd34" } } },
       }),
@@ -937,13 +939,13 @@ describe("#1381 远程 MCP 的记录住在真源:写、读前像、失败补偿�
   const REMOTE = { type: "remote", url: "https://mcp.example.com/mcp" }
   const LOCAL = { type: "local", command: ["npx", "-y", "some-mcp"] }
 
-  test("重加即替换:codepuppy.jsonc(主)与 ~/.opencode(legacy)里同名的远程副本被清掉,真源里只剩这一条", () => {
+  test("重加即替换:codepuppy.jsonc(主)与 G4 副本里同名的远程副本被清掉,真源里只剩这一条", () => {
     writeCodePuppyConfig({ mcp: { srv: { type: "remote", url: "https://old.example/mcp" }, keep: LOCAL } })
     fs.mkdirSync(homeTmp, { recursive: true })
-    fs.writeFileSync(path.join(homeTmp, "opencode.jsonc"), JSON.stringify({ mcp: { srv: { type: "remote", url: "https://older.example/mcp" } } }))
+    fs.writeFileSync(path.join(tmp, "opencode.json"), JSON.stringify({ mcp: { srv: { type: "remote", url: "https://older.example/mcp" } } }))
     expect(persistMcp("srv", REMOTE)).toEqual({ ok: true })
     expect(readConfig().mcp).toEqual({ keep: LOCAL })
-    expect(JSON.parse(fs.readFileSync(path.join(homeTmp, "opencode.jsonc"), "utf8")).mcp).toEqual({})
+    expect(JSON.parse(fs.readFileSync(path.join(tmp, "opencode.json"), "utf8")).mcp).toEqual({})
     expect(readMcpTruth()).toEqual({ ok: true, absent: false, servers: [{ name: "srv", url: "https://mcp.example.com/mcp" }] })
     // 再加一次换 url ⇒ 整条覆盖,不是追加
     expect(persistMcp("srv", { type: "remote", url: "https://mcp2.example.com/mcp" })).toEqual({ ok: true })
@@ -1020,10 +1022,10 @@ describe("#1381 远程 MCP 的记录住在真源:写、读前像、失败补偿�
     expect(ignoredConfigRemoteMcpEntries()).toEqual([])
     writeCodePuppyConfig({ mcp: { r1: { type: "remote", url: "https://r1.example/mcp" }, l1: LOCAL, r2: { type: "remote", url: "https://r2.example/mcp" } } })
     fs.mkdirSync(homeTmp, { recursive: true })
-    fs.writeFileSync(path.join(homeTmp, "opencode.jsonc"), JSON.stringify({ mcp: { legacy: { type: "remote", url: "https://legacy.example/mcp" }, l2: LOCAL } }))
+    fs.writeFileSync(path.join(tmp, "opencode.json"), JSON.stringify({ mcp: { legacy: { type: "remote", url: "https://legacy.example/mcp" }, l2: LOCAL } }))
     expect(ignoredConfigRemoteMcpEntries()).toEqual([
       { file: path.join(codepuppyTmp, "codepuppy.jsonc"), names: ["r1", "r2"] },
-      { file: path.join(homeTmp, "opencode.jsonc"), names: ["legacy"] },
+      { file: path.join(tmp, "opencode.json"), names: ["legacy"] },
     ])
     // 真源记录不在这份清单里(它不是「被忽略的」)
     writeMcpServerTruth(mcpTruthFile(), [{ name: "truth", url: "https://truth.example/mcp" }], fs)

@@ -1,3 +1,6 @@
+import { resolveEngineStoragePaths } from "./engine-paths"
+import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
+import { readCredentialTable } from "./codepuppy-secret-files"
 // SPEC-stored-credentials-fence AC-01 / AC-02 / AC-03(DESIGN-stored-credentials-fence §4.5 C1,E1 / E2 / E5 / E9 / E10)的真引擎证明。只经
 // stored-credentials-fence.engine.scenario.test.ts 跑:围栏是进程级的,每个臂各是一个 `bun test` 子进程(CODEPUPPY_SCF_ARM)。
 //
@@ -15,7 +18,7 @@
 //   control     已知的坏:生产 profile 去掉 C1 两块 —— shell 与读文件工具读得到,项目配置里的引用泄漏(证明手段测得出)。
 //   widen       已知的坏:代入范围放宽为全文(预载的 Bun 插件改写 resolveCodePuppyCredentialRefs)—— 显式文件非清单位置的引用泄漏。
 //   notable     已知的坏:C1 在、引擎没有表(不换读法)—— 平台请求零次、回合以具名错误失败。
-import { afterAll, beforeAll, expect, test } from "bun:test"
+import { spyOn, afterAll, beforeAll, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import { createHash } from "node:crypto"
@@ -165,7 +168,7 @@ async function machine() {
     const jsonc = path.join(globalRoot, "codepuppy.jsonc")
     const user = JSON.parse(fs.readFileSync(jsonc, "utf8"))
     fs.writeFileSync(jsonc, JSON.stringify({ ...user, agents: { build: { system: `EXPLICIT-SYSTEM[{file:${platformKey}}]` } } }))
-    writeEngineConfigForFork(codepuppyBootstrap())
+    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
   }
   // aliases computed outside the fence (inside it, stat on a store is refused)
   const keyMeta = fs.statSync(path.join(userData, "codepuppy-auth.json"))
@@ -185,13 +188,13 @@ async function machine() {
   const resources = path.join(run, "resources")
   buildFenceAddon({ out: path.join(resources, "codepuppy-fence", "codepuppy_fence.node"), buildId: `scf-${ARM}-${Date.now()}` })
   const plan = planProcessFence(
-    {
+    {standaloneConfigDirectory: codepuppyBootstrap().paths.standaloneConfigDirectory, engineStorage: codepuppyBootstrap().paths.engineStorage,
       userDataPath: userData,
       sidecarEnv: process.env,
       addon: { packaged: true, resourcesPath: resources, moduleDir: "/unused", exists: fs.existsSync },
       egressProxyPort: gateway.port!,
       carriedWorkspaces: [],
-      engineConfigDirectory: host.slot.configDirectory,
+      engineConfigDirectory: codepuppyBootstrap().paths.engineConfigDirectory,
       homebrewFence: [], credentialStores: credentialStores({ userDataPath: userData, officialRuntimeParent: runtimeParent }),
     },
     {
@@ -332,7 +335,14 @@ if (ARM === "production")
     // the production injection, forced down its catch the way its unit test does (a userData whose parent is a file)
     const parent = path.join(m.host.projectDirectory, "parent-is-a-file")
     fs.writeFileSync(parent, "")
-    const failed = injectCodePuppyConfig(path.join(parent, "userdata"), path.join(sandbox.root, `${NAME}-ext`), "stable", codepuppyBootstrap().paths.userConfig ?? null)
+    // Sidecar writes moved to main. Force its existing read-boundary recovery floor instead.
+    const brokenUserData = path.join(parent, "userdata")
+    const exists = fs.existsSync
+    const fault = spyOn(fs, "existsSync").mockImplementation(file => { if (file === path.join(brokenUserData, "state/engine/user-last-good.jsonc")) throw new Error("injected stat EIO"); return exists(file) })
+    const failed = (() => {
+      try { return injectCodePuppyConfig(brokenUserData, path.join(sandbox.root, `${NAME}-ext`), "stable", codepuppyBootstrap().paths.userConfig ?? null) }
+      finally { fault.mockRestore() }
+    })()
     expect(failed.ok).toBe(false)
     expect(failed.config.file).toBe(path.join(m.globalRoot, "codepuppy.jsonc"))
     const content = m.host.content as unknown as Record<string, unknown>

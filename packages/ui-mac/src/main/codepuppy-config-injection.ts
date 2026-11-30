@@ -23,13 +23,12 @@ import * as path from "node:path"
 // `#1299`(REQ-157):三个 alpha agent 的 description / prompt 是 alpha 的字,住在零依赖的
 // codepuppy-agents.ts,由 packages/ext 的登记簿 import 并声明上限;这里只取,不再内联字面量。
 import { CODEPUPPY_AGENT_TEXT } from "./codepuppy-agents"
-import { CODEPUPPY_BEHAVIOR_MD } from "./codepuppy-behavior"
-import { buildCodePuppyCapabilities, buildCodePuppyIdentity } from "./codepuppy-identity"
 import { buildCodePuppyModelConfig, engineModelConfig } from "./codepuppy-models"
 // `CODEPUPPY_MCP_TOKEN` 的在场是 ADR-009 的「平台代付」判据(见下方 `platformPays`,`#1195` 起 —— 凭证在场性与代付判据从此是同一件事);
 // SPEC-stored-credentials-fence 起它问进程内凭据表,不问盘上的文件。云 MCP 定义里的 `{file:…CODEPUPPY_MCP_TOKEN}` 引用由 main 写进启动文档(`#1698` R8)。
 import { codepuppyCredential } from "@opencode/util/codepuppy-credentials"
 import { secretFilePath } from "./codepuppy-secret-files"
+import { cloudMcpAvailability } from "./cloud-sidecar-config"
 import {
   applyWebSearchDenies,
   CLOUD_WEB_SEARCH_TOOL_ID,
@@ -248,7 +247,7 @@ export function injectCodePuppyConfig(
     // REQ-059 G1:引擎经显式槽加载当前环境的 codepuppy.jsonc(mcp/plugin/治理键)。全新机器上的种子 {$schema} 由 main 在 fork 前写
     // (SPEC-engine-config-fence BR-03,engine-explicit-config.ts writeEngineConfigFiles)。逃生阀置位(userConfig 为 null)不注入
     // (回 REQ-018 home walk 行为,ext-config 写入目标也随之回退,两侧一致 —— 两侧读的是 main 的同一次判定,`#1698`)。
-    if (userConfig !== null) file = userConfig
+    if (userConfig !== null && fs.existsSync(explicitConfigPath(userDataPath))) file = explicitConfigPath(userDataPath)
 
     const config: EngineConfig = { $schema: "https://opencode.ai/config.json", ...governanceFloor(extPluginPath, bootstrap.switches.ecosystemInherit) }
     // `#1698` G2:平台地址、默认模型覆盖、云 MCP 定义与 kill-switch 都来自启动文档(见函数开头)。
@@ -259,15 +258,16 @@ export function injectCodePuppyConfig(
     // `CODEPUPPY_MCP_TOKEN`(登录铸 mcp_access)—— 它同时就是云 MCP 定义要引用的那份凭证,
     // 「代付成立」与「凭证可用」从此结构上不可能分叉。main 侧同一判据在
     // DESIGN-stored-credentials-fence §4.4 C-f:本函数只在 sidecar 里跑,在场性只问主进程交来的进程内凭据表(T1),不读盘。
-    const platformPays = Boolean(cloudMcp && codepuppyCredential(secretFilePath(userDataPath, "CODEPUPPY_MCP_TOKEN")) !== undefined)
+    const cloudPackageEnabled = !disabledPackageComponents(codepuppyGlobalRoot()).some(component => component.kind === "cloud")
+    const availability = cloudMcpAvailability(bootstrap, codepuppyCredential(secretFilePath(userDataPath, "CODEPUPPY_MCP_TOKEN")) !== undefined, cloudPackageEnabled)
+    const platformPays = availability.platformPays
     // ADR-009 B2 的能力总闸:main 判一次写进启动文档(webSearch.killSwitch),ext 的最终闸读的是同一个值。
     const killSwitch = bootstrap.webSearch.killSwitch
     // 云 MCP server 这一 fork 会不会以 `enabled:true` 注册。判据与下方真正写 `config.mcp` 的那个
     // 三分支**同一组输入**(kill-switch ⇒ 中和条目 `enabled:false`;代付 ⇒ 真定义 `enabled:true`;
     // 其余 ⇒ 无凭证 `enabled:false`)。identity 的云腿在场性读它,不另算一遍(`#1414` S4)。
     const mcpUrl = cloudMcp?.definition.url
-    const cloudPackageEnabled = !disabledPackageComponents(codepuppyGlobalRoot()).some((component) => component.kind === "cloud")
-    const cloudMcpEnabled = cloudPackageEnabled && Boolean(mcpUrl) && !killSwitch && platformPays
+    const cloudMcpEnabled = availability.enabled
     // 只记录本轮函数自己新放进 mcp 的名字;继承来的 OPENCODE_CONFIG_CONTENT 不是治理授权。
     const injectedMcpNames = new Set<string>()
 
@@ -275,52 +275,12 @@ export function injectCodePuppyConfig(
     const switches = bootstrap.switches
     const wantIdentity = !switches.identityDisabled
     const wantBehavior = !switches.behaviorDisabled
-    if (wantIdentity || wantBehavior) {
-      fs.mkdirSync(userDataPath, { recursive: true })
-      const instructions: string[] = Array.isArray(config.instructions) ? config.instructions : []
-      const addInstruction = (name: string, body: string) => {
-        const file = path.join(userDataPath, name)
-        fs.writeFileSync(file, body)
-        if (!instructions.includes(file)) instructions.push(file)
-      }
-
-      if (wantIdentity) {
-        // Capability facts the base prompt can't know — purely informational (ADR-009 / ADR-002).
-        // The cloud token lives in the {file:} channel, never in this process's env (A6).
-        //
-        // `#1414` 基线 §三 **S4**(提示声称的能力必须与模型工具表里的在场性一致)。这里以前自己读
-        // `CODEPUPPY_WEBSEARCH_DISABLE` + `OPENCODE_ENABLE_EXA` 再判「能不能搜网」—— 勘破 §6 点名的
-        // **第四处各算各的**:与真闸不同源,于是可以「提示说有、工具表里没有」。改成**消费真闸的判决**:
-        //   · 本地腿消失的那道闸 = `applyWebSearchDenies` 写的 permission deny(`cloud-web-search.ts:173`
-        //     → 引擎 `Permission.disabled`,`opencode/src/session/llm/request.ts:234-244`)。拿一个空壳
-        //     config 让**同一个函数、同一组入参**判一次再读判决,不手抄它的条件 —— 那条条件将来怎么改
-        //     (`#1411` 正在改)这一行都跟着变。`denied.length === 0` 即早返回 ⇒ 空壳零副作用;
-        //     diagnostic 传 no-op,免得同一条主权日志一次 fork 打两遍。
-        //   · deny 之外还要先被引擎**注册**(`opencode/src/tool/registry.ts:63-70,335-338`
-        //     的 `webSearchEnabled`),main 每次 fork 前落定的就是这组 keyless flag。**诚实边界**:
-        //     上游 `enableExa` 还认 `OPENCODE_EXPERIMENTAL` umbrella 与 Zen provider,fork 前判不了
-        //     ⇒ 这里只会**少报**(工具在而提示没说),不会多报。
-        //   · 云腿在场性读上方的 `cloudMcpEnabled`(与写 `config.mcp` 那个三分支同源),外加它有没有被 deny。
-        //   · `cloud.*` 那一行**刻意**仍只看代付:kill-switch 下完整定义经 ARM/DEF 托管给 ext,ext 真装上
-        //     兄弟工具就在,而「ext 这一 fork 装没装」注入面判不了 —— 那一行的措辞本来就带条件。
-        //   · `#1667`:v1 时代还读 `OPENCODE_ENABLE_EXA`;那个变量 2.x 无读者(清点表 E2),工具在不在场不再取决于它,读它只会说假话。
-        const denyProbe: { permissions?: PermissionRule[] } = {}
-        applyWebSearchDenies(denyProbe, { killSwitch, platformPays }, () => {})
-        const deniedByGate = (toolId: string) => denyProbe.permissions?.some((rule) => rule.action === toolId && rule.effect === "deny") === true
-        const cloudDispatch = platformPays
-        const caps = buildCodePuppyCapabilities({
-          localWebSearch: !deniedByGate(LOCAL_WEB_SEARCH_TOOL_ID),
-          cloudWebSearch: !deniedByGate(CLOUD_WEB_SEARCH_TOOL_ID) && cloudMcpEnabled,
-          cloudDispatch,
-        })
-        addInstruction(USER_DATA_LAYOUT.identity, buildCodePuppyIdentity(caps))
-      }
-
-      // Tier-3 behavioral tuning (ADR-015), independently gated. See codepuppy-behavior.ts for the drift caveat.
-      if (wantBehavior) addInstruction(USER_DATA_LAYOUT.behavior, CODEPUPPY_BEHAVIOR_MD)
-
-      config.instructions = instructions
-    }
+    // ADR-053: main wrote these documents before fork; the fenced sidecar only consumes their paths.
+    config.instructions = [
+      ...(Array.isArray(config.instructions) ? config.instructions : []),
+      ...(wantIdentity ? [path.join(userDataPath, USER_DATA_LAYOUT.engineState, USER_DATA_LAYOUT.identity)] : []),
+      ...(wantBehavior ? [path.join(userDataPath, USER_DATA_LAYOUT.engineState, USER_DATA_LAYOUT.behavior)] : []),
+    ]
 
     // REQ-063:`<current-environment-root>/instructions/*.md` = 用户经导入门转换的全局指令(如 ~/.claude/CLAUDE.md
     // 快照)。存在即注入 —— 它们只在用户显式「导入」后出现,是 alpha 原生资产(非继承通道)。
@@ -679,7 +639,7 @@ export function injectCodePuppyConfig(
     const modelsFile = engineModelsPath(userDataPath)
     return {
       ok: true,
-      config: { content: JSON.stringify(config), file: explicitConfigPath(userDataPath) },
+      config: { content: JSON.stringify(config), ...(file ? { file } : {}) },
       models: fs.existsSync(modelsFile) ? { file: modelsFile } : {},
     }
   } catch (error) {

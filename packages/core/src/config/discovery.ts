@@ -8,6 +8,7 @@ import { Global } from "@opencode/util/global"
 import { Location } from "../location.js"
 import { AbsolutePath } from "../schema.js"
 import type { Options } from "../config.js"
+import { codepuppyIsolation } from "./codepuppy-isolation.js"
 
 export const names = ["opencode.json", "opencode.jsonc"]
 
@@ -75,8 +76,13 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
     { concurrency: "unbounded" },
   )
   const current = yield* fs.resolve(location.directory)
+  // codepuppy(ADR-053): hosted global roots, including aliases and descendants, cannot re-enter as a project.
+  const isolation = codepuppyIsolation()
+  const isolatedRoots = isolation
+    ? yield* Effect.forEach([isolation.engineConfigDirectory, isolation.standaloneConfigDirectory], root => fs.resolve(root))
+    : []
   const directories =
-    globalRoots.slice(0, configDirectories.length).includes(current) || options?.project === false
+    globalRoots.slice(0, configDirectories.length).includes(current) || isolatedRoots.some(root => FSUtil.contains(root, current)) || options?.project === false
       ? []
       : yield* fs.up({ targets: ["."], start: location.directory }).pipe(Effect.orDie)
   const candidates = [".claude", ".agents", ".opencode", ...names.toReversed()]
@@ -120,9 +126,9 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
   )
   // Global sources must not re-enter through the project walk.
   const visibleEntries = discovered.filter((entry) =>
-    globalEnabled
+    !isolatedRoots.some(root => FSUtil.contains(root, entry.resolved)) && (globalEnabled
       ? !globalRoots.includes(entry.resolved) && !globalFiles.includes(entry.resolved)
-      : !globalRoots.some((root) => entry.resolved === root || entry.resolved.startsWith(root + path.sep)),
+      : !globalRoots.some((root) => entry.resolved === root || entry.resolved.startsWith(root + path.sep))),
   )
   const visible = visibleEntries.map((entry) => entry.item)
 

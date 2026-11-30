@@ -1,3 +1,6 @@
+import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
+import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
+import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
 // `#1667`(#1662 L5,基线 §2.7 / §3 S6,裁决书 N3、R17、OOR-1,编排器 U1):注入产物交给真引擎之后,Code Puppy 握着的决定
 // 是否仍由 Code Puppy 决定 —— 每一条都带反向臂:去掉我们的注入或设置,OpenCode 的默认接管,断言随之变红。
 //
@@ -32,7 +35,7 @@ import { buildEngineServerOptions, ENGINE_RELEASE_CHANNEL } from "./engine-serve
 import { withEngineAuthorization } from "./engine-authorization"
 import { UPSTREAM_ONLY_PLUGINS, injectCodePuppyConfig } from "./codepuppy-config-injection"
 import { registerProjectSkillsPath } from "./ecosystem-import"
-import { watchExplicitSources, writeEngineConfigForFork, writeExplicitConfig } from "./engine-explicit-config"
+import { watchExplicitSources, writeEngineConfigForFork, writeFactoryConfig } from "./engine-explicit-config"
 import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
 import { PLATFORM_API_KEY_PLACEHOLDER } from "./codepuppy-models"
 import { createSidecarEnv } from "./sidecar-env"
@@ -121,7 +124,7 @@ beforeEach(() => {
 const publishMainEnv = (options: { factorySkillDirs?: string[]; env?: Record<string, string> } = {}) =>
   publishMainBootstrap({
     userData,
-    engineConfigDirectory: engineGlobalConfigDirectory(process.env, homedir()),
+    engineConfigDirectory: engineGlobalConfigDirectory(userData),
     factorySkillDirs: options.factorySkillDirs,
     env: { ...process.env, ...options.env },
   })
@@ -132,7 +135,7 @@ const publishPlatformBaseURL = (url: string) => publishMainEnv({ env: { CODEPUPP
  * writeEngineConfigForFork),sidecar 再注入。`explicit` 是 main 的监听用的输入。
  */
 const inject = () => {
-  const explicit = writeEngineConfigForFork(codepuppyBootstrap()).watch
+  const explicit = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument).watch
   handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1),引擎装载前现拉(P)
   return { ...injectCodePuppyConfig(userData, undefined, "stable", codepuppyBootstrap().paths.userConfig ?? null), explicit }
 }
@@ -147,7 +150,7 @@ async function engineWith(
   const { startEngine } = await import("../../engine/engine-embed")
   const slot = engineSlot(sandbox, name)
   // The built-in discovery plugin reads its origin from provider settings; no shared 1234 listener.
-  fs.writeFileSync(path.join(slot.configDirectory, "opencode.json"), JSON.stringify({
+  fs.writeFileSync(path.join(codepuppyBootstrap().paths.engineConfigDirectory, "opencode.json"), JSON.stringify({
     providers: { lmstudio: { settings: { baseURL: `${localModels!.url.origin}/v1` } } },
     ...opts.globalConfig,
   }))
@@ -162,7 +165,7 @@ async function engineWith(
       password: PASSWORD,
       engineVersion: "test",
       databasePath: slot.databasePath,
-      configDirectory: slot.configDirectory,
+      configDirectory: codepuppyBootstrap().paths.engineConfigDirectory,
       config,
       models: { ...(modelsFile ? { file: modelsFile } : {}), fetch: false },
       filewatcher: opts.filewatcher ?? false,
@@ -296,6 +299,7 @@ describe("C7 模型与提供方清单由 Code Puppy 投影", () => {
     givenLoggedInWithByok()
     const injection = inject()
     const { policies: _policies, ...rest } = JSON.parse(injection.config.content) as Record<string, unknown>
+    writeFactoryConfig(injection.explicit.file, { ...injection.explicit.layer, policies: [] }, injection.explicit.root)
     const engine = await engineWith("c7-ungoverned", { content: JSON.stringify(rest) }, injection.models.file)
     const ids = await settledIds(engine.get, "/api/provider")
     expect(ids.some((id) => !["codepuppy", "deepseek-byok", "codepuppy-internal-catalog-ready"].includes(id))).toBe(true)
@@ -422,7 +426,7 @@ describe("接缝裁决 A / 裁决 r3 第 1 条:技能目录经显式文件的 sk
       const g2 = generation("skill--cp-l5-a", "gen-000002-bbbbbb", "cp-l5-a-two")
       expect(await appears(engine.get, "cp-l5-a-two", 10_000)).toBe(true)
       expect(await gone(engine.get, "cp-l5-a-one", 5_000)).toBe(true)
-      expect((JSON.parse(fs.readFileSync(injection.config.file!, "utf8")) as { skills: string[] }).skills).toEqual([g2, "./.codepuppy/skills"])
+      expect((JSON.parse(fs.readFileSync(injection.explicit.file, "utf8")) as { skills: string[] }).skills).toEqual([g2, "./.codepuppy/skills"])
 
       generation("skill--cp-l5-b", "gen-000001-cccccc", "cp-l5-b-one")
       enable("skill--cp-l5-a", "skill--cp-l5-b")
@@ -489,7 +493,7 @@ describe("编排器裁决 2026-11-12:项目导入的技能经显式文件那一�
   test("反向臂(今天的代码):显式文件的 skills 里没有那一条 ⇒ 项目 A 已导入的技能不可用", async () => {
     const injection = inject()
     const explicit = injection.explicit!
-    writeExplicitConfig(injection.config.file!, explicit.userConfig, { ...explicit.layer, skills: explicit.layer.skills.filter((entry) => entry !== "./.codepuppy/skills") }, explicit.root)
+    writeFactoryConfig(explicit.file, { ...explicit.layer, skills: explicit.layer.skills.filter((entry) => entry !== "./.codepuppy/skills") }, explicit.root)
     expect(fs.readFileSync(injection.config.file!, "utf8")).not.toContain(".codepuppy/skills")
     const projectA = path.join(sandbox.root, "projects", "project-skills-today")
     fs.mkdirSync(projectA, { recursive: true })
@@ -580,8 +584,9 @@ describe("接缝裁决 C / 裁决 r1 第 2 条:出厂 /init、/review 由显式�
     expect(await userTexts(plain, (await runCommand(plain, "init")).id)).toEqual([rendered(CODEPUPPY_INIT_TEMPLATE)])
   }, 60_000)
 
-  test("不传显式文件 ⇒ 上游内置的 /init(出厂命令只在显式文件里,内联文档不再带)", async () => {
+  test("移除 G4 出厂文档 ⇒ 上游内置的 /init(内联文档不带出厂命令)", async () => {
     const injection = inject()
+    fs.unlinkSync(injection.explicit.file)
     const bare = await engineWith("commands-no-explicit", { content: injection.config.content })
     const texts = await userTexts(bare, (await runCommand(bare, "init")).id)
     expect(texts).toHaveLength(1)
@@ -649,13 +654,11 @@ describe("C7(重裁):provider 白名单的第一层在显式文件里,项目里�
     expect(ids).not.toContain("cp-l5-rogue")
   }, 60_000)
 
-  test("反向臂:显式文件里没有 policies(只剩内联那一层)⇒ 项目的 allow 胜出,这个 provider 可用", async () => {
+  test("反向臂:G4 出厂文件里没有 policies(只剩内联那一层)⇒ 项目的 allow 胜出,这个 provider 可用", async () => {
     givenLoggedIn()
     const injection = inject()
-    const { policies: _policies, ...explicit } = JSON.parse(fs.readFileSync(injection.config.file!, "utf8")) as Record<string, unknown>
-    const file = path.join(sandbox.root, "explicit-without-policies.json")
-    fs.writeFileSync(file, JSON.stringify(explicit))
-    const engine = await engineWith("c7-project-allow-bare", { content: injection.config.content, file }, injection.models.file, { projectConfig: rogue, allowProject: true })
+    writeFactoryConfig(injection.explicit.file, { ...injection.explicit.layer, policies: [] }, injection.explicit.root)
+    const engine = await engineWith("c7-project-allow-bare", injection.config, injection.models.file, { projectConfig: rogue, allowProject: true })
     const ids = await settledIds(engine.get, "/api/provider")
     expect(ids).toContain("cp-l5-rogue")
   }, 60_000)
@@ -717,11 +720,8 @@ describe("裁决 r3 第 2 条:key 缺失或为空的 BYOK / 自定义节点不�
     const content = JSON.parse(injection.config.content) as { providers?: Record<string, unknown>; policies?: unknown[] }
     content.providers = { ...content.providers, "cp-l5-keyless": { package: "aisdk:@ai-sdk/openai-compatible", settings: { baseURL: baseURL(), apiKey: "" }, models: { m: { name: "m" } } } }
     content.policies = [...(content.policies ?? []), { action: "provider.use", resource: "cp-l5-keyless", effect: "allow" }]
-    const explicit = JSON.parse(fs.readFileSync(injection.config.file!, "utf8")) as { policies?: unknown[] }
-    explicit.policies = [...(explicit.policies ?? []), { action: "provider.use", resource: "cp-l5-keyless", effect: "allow" }]
-    const file = path.join(sandbox.root, "explicit-keyless-allowed.json")
-    fs.writeFileSync(file, JSON.stringify(explicit))
-    const engine = await engineWith("keyless-legacy", { content: JSON.stringify(content), file }, injection.models.file)
+    writeFactoryConfig(injection.explicit.file, { ...injection.explicit.layer, policies: [...injection.explicit.layer.policies, { action: "provider.use", resource: "cp-l5-keyless", effect: "allow" }] }, injection.explicit.root)
+    const engine = await engineWith("keyless-legacy", { ...injection.config, content: JSON.stringify(content) }, injection.models.file)
     const { requests } = await call(engine, "cp-l5-keyless")
     expect(requests.length).toBeGreaterThan(0)
     expect(requests.every((request) => request.authorization === null)).toBe(true)

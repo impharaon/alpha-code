@@ -1,3 +1,4 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto"
 import { EventEmitter } from "node:events"
@@ -12,6 +13,7 @@ let home = "",
   scratch = ""
 const warnings: string[] = []
 const key = randomBytes(32)
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mock.module("electron", () => createElectronStub({ userDataPath: () => join(home, "userData") }))
 mock.module("../src/main/store", () => ({ getStore: () => ({ get: () => null, set: () => {}, delete: () => {} }) }))
 mock.module("../src/main/logging", () => ({
@@ -204,7 +206,7 @@ test("the explicit engine config at fork is composed after the official connecto
   expect(previous).toBeDefined()
   let atFork: { ref?: string; exists?: boolean; jsonc?: string } = {}
   const result = await spawn(new Child(), () => {
-    const ref = refOf(readFileSync(join(home, "userData", "codepuppy-engine-config", "codepuppy-explicit.json"), "utf8"))
+    const ref = refOf(readFileSync(join(home, "userData", "state/engine", "user-last-good.jsonc"), "utf8"))
     atFork = { ref, exists: ref !== undefined && existsSync(ref), jsonc: refOf(readFileSync(join(root, "codepuppy.jsonc"), "utf8")) }
   })
   expect(atFork.jsonc).not.toBe(previous)

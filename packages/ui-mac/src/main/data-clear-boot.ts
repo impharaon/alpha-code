@@ -1,3 +1,5 @@
+import { engineStoragePaths } from "./engine-paths"
+import { writeMigrationJson } from "./sovereignty-migration"
 // data-clear-boot —— C16 数据清除的 electron 接线层(逻辑核在 data-clear.ts,本层只做 IO 组装 +
 // 对话框流)。挂「数据」菜单(B14 同屏,menu.ts);文案中文硬编码(main 无 i18n,ADR-022 先例)。
 //
@@ -8,7 +10,7 @@
 //   先备份提示(B14 验收④)→ 红色终确认(列将删项 + 体积 + 共享面 checkbox)→ 停引擎 → 清除 →
 //   退出(数据已清,无可重启的状态)。
 
-import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, rmdirSync, rmSync } from "node:fs"
+import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmdirSync, rmSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { app, dialog } from "electron"
@@ -59,6 +61,8 @@ const fsDeps: DataClear.FsDeps = {
       return null
     }
   },
+  readText: p => readFileSync(p, "utf8"),
+  writeJson: writeMigrationJson,
   remove: (p) => rmSync(p, { recursive: true, force: true }),
 }
 
@@ -67,7 +71,8 @@ function resolveRoots(userDataPath: string): DataClear.ClearRoots {
     userData: userDataPath,
     codepuppyGlobal: codepuppyGlobalRoot(),
     opencodeHome: opencodeHomeDir(),
-    engineData: DataClear.engineDataDir(process.env, homedir()),
+    engineData: engineStoragePaths().data,
+    database: engineStoragePaths().database,
   }
 }
 
@@ -103,9 +108,8 @@ function executeClearWithDanglingSweep(
   level: DataClear.ClearLevel,
   plan: DataClear.ClearPlan,
   roots: DataClear.ClearRoots,
-  includeShared: boolean,
 ) {
-  const results = DataClear.executeClear(fsDeps, plan, roots, { includeShared })
+  const results = DataClear.executeClear(fsDeps, plan, roots)
   const locked = withConfigWriteLock(() => {
     const sweep = (() => {
       try {
@@ -169,8 +173,7 @@ export function createDataClearAction(opts: {
       detail:
         (present.length ? `${listing}\n\n` : "当前未发现凭证文件。\n\n") +
         "会话数据不受影响。连接器(MCP)已采集的密钥将一并删除,再次使用需在定制中心重新填写;" +
-        "引擎凭证 auth.json 与 MCP 登录令牌 mcp-auth.json 与独立安装的 opencode CLI 共享," +
-        "删除后 CLI 侧也需重新登录、各连接器需重新授权。",
+        "Code Puppy 的引擎凭证与连接器登录令牌也将清除，连接器需重新授权。",
       buttons: ["清除并登出", "取消"],
       defaultId: 1,
       cancelId: 1,
@@ -182,7 +185,7 @@ export function createDataClearAction(opts: {
     assertCodePuppyEnvironmentIdentity()
     clearByokKeys()
     for (const name of secretEnvVars()) delete process.env[name]
-    const results = executeClearWithDanglingSweep("credentials", plan, roots, true)
+    const results = executeClearWithDanglingSweep("credentials", plan, roots)
     logResults("credentials", results)
     await logout()
     const failed = results.filter((r) => r.outcome === "failed")
@@ -223,22 +226,18 @@ export function createDataClearAction(opts: {
     })
     if (backup.response !== 0) return
 
-    const sharedItems = plan.items.filter((i) => i.shared)
-    const sharedBytes = sharedItems.reduce((n, i) => n + i.bytes, 0)
-    const localBytes = plan.totalBytes - sharedBytes
+    const localBytes = plan.totalBytes
     const confirm = await dialog.showMessageBox({
       type: "warning",
       title: "永久删除全部数据?",
       message: `将删除约 ${DataClear.formatBytes(plan.totalBytes)} 数据,应用随后退出。此操作不可撤销。`,
       detail:
         `· 应用数据(设置/日志/密钥/凭证):${DataClear.formatBytes(localBytes)}\n` +
-        `· 当前环境安装物及其在 ~/.opencode 的桥接链接(${plan.bridgeLinks.length} 条)\n` +
-        `· 引擎数据(会话数据库/项目元数据/引擎凭证):${DataClear.formatBytes(sharedBytes)} —— 见下方勾选\n\n` +
-        `不会触碰:你的项目文件、各项目内 ${PROJECT_HIDDEN_DIR}/ 目录、~/.opencode 内你自建的内容。` +
+        "· 当前环境安装物\n" +
+        "· 包含本应用独立引擎目录中的会话数据库、项目元数据与引擎凭证\n\n" +
+        `不会触碰:你的项目文件、各项目内 ${PROJECT_HIDDEN_DIR}/ 目录、独立 OpenCode 的数据与配置。` +
         "Code Puppy 自有配置中指向已清除数据的悬空连接器/插件引用会一并清理。\n" +
         safeStorageResidueNote(),
-      checkboxLabel: "同时删除引擎数据(与独立安装的 opencode CLI 共享 —— 若你单独使用 opencode,请勿勾选)",
-      checkboxChecked: true,
       buttons: ["永久删除并退出", "取消"],
       defaultId: 1,
       cancelId: 1,
@@ -248,7 +247,7 @@ export function createDataClearAction(opts: {
     getLogger()?.warn("[c16-data-clear] full data clear confirmed — stopping sidecars")
     await opts.stopSidecars()
     assertCodePuppyEnvironmentIdentity()
-    const results = executeClearWithDanglingSweep("data", plan, roots, confirm.checkboxChecked)
+    const results = executeClearWithDanglingSweep("data", plan, roots)
     logResults("data", results)
     const failed = results.filter((r) => r.outcome === "failed")
     if (failed.length) {

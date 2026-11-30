@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 // Unit tests for the skill/agent installer (REQ-018 T2 rework). Rejection paths (name/asset-key
 // guards) return before disk I/O. Accept paths are now fully testable off-device: the alpha truth
 // root and engine bridge root honor CODEPUPPY_GLOBAL_DIR / CODEPUPPY_OPENCODE_HOME test inputs, so real
@@ -38,6 +39,7 @@ beforeEach(() => {
   fs.mkdirSync(codepuppyDir, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = codepuppyDir
   process.env.CODEPUPPY_OPENCODE_HOME = opencodeDir
+  configureMainEngineStorage(base, path.join(base,"engine-global"))
 })
 afterEach(() => {
   if (prevCodePuppy === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
@@ -250,14 +252,16 @@ describe("collectBuiltinAgentPayload — #361 随包 agent 载荷收集(只读;C
 })
 
 describe("CODEPUPPY_LEGACY_INSTALL_ROOT=1 escape hatch", () => {
-  test("writes the old XDG root, no bridge, no receipt", () => {
+  test("writes independent G, preserves the standalone source, no bridge or receipt", () => {
     const legacyRoot = path.join(base, "xdg-opencode")
     process.env.OPENCODE_CONFIG_DIR = legacyRoot
     process.env.CODEPUPPY_LEGACY_INSTALL_ROOT = "1"
     try {
+      configureMainEngineStorage(base,path.join(base,"engine-global"))
       const r = writeSkill("legacy-skill", "d", "b")
       expect(r.ok).toBe(true)
-      expect(fs.existsSync(path.join(legacyRoot, "skills", "legacy-skill", "SKILL.md"))).toBe(true)
+      expect(fs.existsSync(path.join(base,"engine-global", "skills", "legacy-skill", "SKILL.md"))).toBe(true)
+      expect(fs.existsSync(legacyRoot)).toBe(false)
       expect(fs.existsSync(path.join(codepuppyDir, "skills"))).toBe(false)
       expect(readLedger(codepuppyDir).receipts).toHaveLength(0)
     } finally {

@@ -1,27 +1,20 @@
-// `#1667`(#1662 L5;编排器裁决 1667 评论 6738814516 第 2 条、C7 重裁 6741122824):引擎配置的**显式文件层**。
-//
-// OpenCode 2 的配置文档加载顺序(`packages/core/src/config.ts` 的 load 返回序):managedPolicies → integrated → global →
-// explicit(`start()` 的 `config.file`)→ direct → project → content(内联)→ managedSettings(wellknown 文档不装载,I-13 L3)。设置项后加载的胜出,
-// policy 先加载的胜出(`packages/core/src/managed-policy.ts`:文档倒序拼起来,`findLast` 命中)。于是:
-//   · 出厂 `/init`、`/review` 与 `skills` 放这一层 ⇒ 项目里写的同名命令胜过出厂的,出厂的胜过上游内置的(v1 的「用户治理 >
-//     出厂 > 上游内置」);
-//   · provider 白名单的 `policies`(deny `*` + 逐个 allow,与内联文档里那份出自同一次 engineModelConfig 计算)放这一层 ⇒
-//     比项目的 `opencode.json` / `.opencode/` 先加载,项目里写的 allow 盖不过它(L3 实测场景 D)。内联文档里那份保留为第二层。
-//
-// 这一个显式槽原本装的是当前环境的 `codepuppy.jsonc`(用户经 Code Puppy 装的 agent / command / mcp 的真源,REQ-059 G1)。
-// 2.x 只有一个显式槽,所以这里每次启动把两样合成一份文件,放在 Code Puppy 自己的 userData 下(`codepuppy-engine-config/`):
-// 用户文件原样在下,上面三样按「用户已有的同名命令不覆盖、skills 取并集、我们的 policies 排在用户的之后」合进去。
-// `codepuppy.jsonc` 运行中被改(main 装东西、用户手改)、技能翻代 / 新装 / 停用时,main 的监听重写这份合成文件,引擎对显式
-// 文件的监听再重载配置(`packages/core/src/config/watch.ts`),技能插件随配置更新重新取源 —— 都不用重启。用户文件解析不了:启动时只写我们这三样并记一行;运行中改坏
-// 则保留上一份好的合成结果并记一行(不让一次手误把用户装的东西整份撤掉)。
-// 已知边界:用户文件里**相对路径**的 `{file:./x}` 引用会按合成文件所在目录解析(Code Puppy 自己写的引用都是绝对路径)。
-//
-// SPEC-engine-config-fence BR-03(DESIGN-engine-config-fence §4.4):这份文件、模型底表与种子 `codepuppy.jsonc` 只由 **main** 写 ——
-// fork 前 writeEngineConfigForFork 写一次,监听在 main 里跑;sidecar 只用同一对路径函数(explicitConfigPath / engineModelsPath)读。
-// 这些位置随后进围栏 profile 末尾的拒写块,被围栏的引擎树写不到。写或删失败原样抛,server.ts 据此拒绝 fork。
+// Main owns the G4 factory document, explicit user last-good, identity/behavior and models base.
+// G4 loads before the explicit user layer and project configuration. Factory provider policies keep
+// their earlier authority; user commands keep normal explicit-layer precedence. Sidecar reads only.
+// A rejected edit retains the last-good file across restarts; main watches user and skill inputs.
 import * as fs from "node:fs"
 import * as path from "node:path"
+import { homedir } from "node:os"
 import { parse as parseJsonc, type ParseError } from "jsonc-parser"
+import type { NormalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-shape"
+import type { CodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
+import { cloudMcpAvailability } from "./cloud-sidecar-config"
+import { secretFilePath } from "./codepuppy-secret-files"
+import { CODEPUPPY_BEHAVIOR_MD } from "./codepuppy-behavior"
+import { buildCodePuppyCapabilities, buildCodePuppyIdentity } from "./codepuppy-identity"
+import { applyWebSearchDenies, CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID } from "./cloud-web-search"
+import { migrateEngineGlobalConfig } from "./engine-global-config"
+import { environmentFromMutableRoot } from "./codepuppy-environment"
 import type { CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { applyPromptTakeover } from "../../../ext/src/codepuppy-prompts"
 import { projectServerConfig } from "../../../ext/src/engine-transforms"
@@ -33,7 +26,7 @@ import { buildCodePuppyModelConfig, engineModelConfig, type CodePuppyModelConfig
 import { readPackageLedgerStateV1 } from "./ext-receipt-v2"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
 
-export const EXPLICIT_CONFIG_FILE = "codepuppy-explicit.json"
+export const EXPLICIT_CONFIG_FILE = "user-last-good.jsonc"
 
 export type ExplicitPolicy = { action: string; resource: string; effect: string }
 export type ExplicitCommand = { template: string; description?: string; subagent?: boolean }
@@ -41,12 +34,12 @@ export type ExplicitCommand = { template: string; description?: string; subagent
 export type ExplicitLayer = { policies: ExplicitPolicy[]; commands: Record<string, ExplicitCommand>; skills: string[] }
 
 export function explicitConfigPath(userDataPath: string): string {
-  return path.join(userDataPath, USER_DATA_LAYOUT.engineConfig, EXPLICIT_CONFIG_FILE)
+  return path.join(userDataPath, USER_DATA_LAYOUT.engineState, EXPLICIT_CONFIG_FILE)
 }
 
 /** 模型底表(#857):与显式文件同目录;main 写,sidecar 以「文件在」判这一代有没有底表。 */
 export function engineModelsPath(userDataPath: string): string {
-  return path.join(userDataPath, USER_DATA_LAYOUT.engineConfig, "models.json")
+  return path.join(userDataPath, USER_DATA_LAYOUT.engineState, "models.json")
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
@@ -76,31 +69,11 @@ function withRunnerStartup(mcp: Record<string, unknown>): Record<string, unknown
   return Object.keys(servers).length ? { ...next, servers } : next
 }
 
-/** 用户文件(可缺席)+ 我们这一层 ⇒ 显式文件的内容。用户文件解析不了 ⇒ 只放我们这一层,并给出原因。 */
-export function composeExplicitDocument(userText: string | undefined, layer: ExplicitLayer): { document: Record<string, unknown>; userError?: string } {
-  let user: Record<string, unknown> = {}
-  let userError: string | undefined
-  if (userText !== undefined) {
-    const errors: ParseError[] = []
-    const parsed: unknown = parseJsonc(userText, errors, { allowTrailingComma: true })
-    if (errors.length || !isRecord(parsed)) userError = errors.length ? `JSONC parse error at offset ${errors[0]!.offset}` : "not a JSON object"
-    else user = parsed
-  }
-  const document: Record<string, unknown> = { $schema: "https://opencode.ai/config.json", ...user }
-  if (isRecord(user.mcp)) document.mcp = withRunnerStartup(user.mcp)
-  // 用户文件的 skills 可能还是 v1 形状 `{ paths, urls }`(生产 boot 的 ensureSkillsPath 就这么写):按上游 normalize 的同一规则
-  // 先摊成数组(paths 在前、urls 在后),再与出厂的取并集(审计 R1 第 3 条)。
-  const strings = (value: unknown) => (Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [])
-  const userSkills = isRecord(user.skills) ? [...strings(user.skills.paths), ...strings(user.skills.urls)] : strings(user.skills)
-  const skills = [...new Set([...userSkills, ...layer.skills])]
-  if (skills.length) document.skills = skills
-  // 用户文件里已有的同名命令(v1 的 `command` 或 2.x 的 `commands`)不覆盖:同一份文档里 2.x 的键压过 v1 的键,出厂的不能借此挤掉用户的。
-  const taken = new Set([...Object.keys(isRecord(user.command) ? user.command : {}), ...Object.keys(isRecord(user.commands) ? user.commands : {})])
-  const factory = Object.fromEntries(Object.entries(layer.commands).filter(([name]) => !taken.has(name)))
-  if (Object.keys(factory).length || isRecord(user.commands)) document.commands = { ...factory, ...(isRecord(user.commands) ? user.commands : {}) }
-  // 同一份文档里后面的 policy 胜出(`findLast`):我们的排在用户文件里的之后。
-  if (layer.policies.length) document.policies = [...(Array.isArray(user.policies) ? user.policies : []), ...layer.policies]
-  return { document, ...(userError ? { userError } : {}) }
+/** The factory document stays in its own global layer; it never merges the user's truth. */
+export function writeFactoryConfig(file: string, layer: ExplicitLayer, root: string) {
+  const document: Record<string, unknown> = { $schema: "https://opencode.ai/config.json", ...(Object.keys(layer.commands).length ? { commands: layer.commands } : {}), skills: layer.skills, ...(layer.policies.length ? { policies: layer.policies } : {}) }
+  withdrawDisabledPackageCommands(document, root)
+  writeAtomic(file, `${JSON.stringify(document, null, 2)}\n`)
 }
 
 function writeAtomic(file: string, text: string) {
@@ -119,12 +92,23 @@ function readUser(userConfig: string | undefined): string | undefined {
   }
 }
 
-/** 启动时:合成并原子写出显式文件。返回用户文件的解析问题(有的话)。 */
-export function writeExplicitConfig(file: string, userConfig: string | undefined, layer: ExplicitLayer, root: string): { userError?: string } {
-  const { document, userError } = composeExplicitDocument(readUser(userConfig), layer)
-  withdrawDisabledPackageCommands(document, root)
-  writeAtomic(file, `${JSON.stringify(document, null, 2)}\n`)
-  return userError ? { userError } : {}
+/** Keep the last document the engine can actually load, including across a cold restart. */
+export function writeUserEngineConfig(file: string, userConfig: string | undefined, normalize: NormalizeEngineConfigDocument, root: string): { userError?: string } {
+  const text = readUser(userConfig)
+  if (text === undefined) return {}
+  const checked = normalize(text).check
+  if (checked.status === "rejected") return { userError: checked.reason }
+  // The last-good image lives in state/engine, so file references keep their original document base.
+  const rebased = text.replace(/\{file:([^}]+)\}/g, (token, ref: string) => path.isAbsolute(ref) || ref.startsWith("~/") ? token : `{file:${path.resolve(path.dirname(userConfig!), ref)}}`)
+  const errors: ParseError[] = []
+  const user: unknown = parseJsonc(rebased, errors, { allowTrailingComma: true })
+  if (isRecord(user)) {
+    const projected = { ...user, ...(isRecord(user.mcp) ? { mcp: withRunnerStartup(user.mcp) } : {}) }
+    withdrawDisabledPackageCommands(projected, root)
+    if (JSON.stringify(projected) !== JSON.stringify(user)) { writeAtomic(file, `${JSON.stringify(projected, null, 2)}\n`); return {} }
+  }
+  if (readUser(file) !== rebased) writeAtomic(file, rebased)
+  return {}
 }
 
 /** 显式文件的输入里,运行中会变的那几个文件(相对当前环境根):用户文件、技能允许集、各技能键的 live 指针。 */
@@ -146,6 +130,8 @@ const runningWatches = new Set<() => void>()
  */
 export function watchExplicitSources(input: {
   file: string
+  userFile: string
+  normalize: NormalizeEngineConfigDocument
   root: string
   userConfig?: string
   layer: ExplicitLayer
@@ -155,28 +141,23 @@ export function watchExplicitSources(input: {
   let timer: ReturnType<typeof setTimeout> | undefined
   const allowSet = path.join(input.root, "skills-enabled.json")
   let lastAllowSet = readUser(allowSet)
-  let lastUser = readUser(input.userConfig)
   let lastWritten = readUser(input.file)
   const refresh = () => {
     lastAllowSet = readUser(allowSet)
-    const text = readUser(input.userConfig)
-    const { document, userError } = composeExplicitDocument(text, { ...input.layer, skills: input.skills() })
-    if (userError && text !== undefined && text !== lastUser) {
-      input.log(`[alpha-code#1667] ${input.userConfig} is not valid (${userError}); keeping the previous engine config`)
-      return
-    }
-    if (userError && text !== undefined) return
-    withdrawDisabledPackageCommands(document, input.root)
-    const next = `${JSON.stringify(document, null, 2)}\n`
-    lastUser = text
+    let userError: string | undefined
+    try { userError = writeUserEngineConfig(input.userFile, input.userConfig, input.normalize, input.root).userError } catch (error) { input.log(`[codepuppy] could not rewrite ${input.userFile}: ${error instanceof Error ? error.message : String(error)}`); return }
+    if (userError) input.log(`[alpha-code#1667] ${input.userConfig} is not valid (${userError}); keeping the previous engine config`)
+    const layer = { ...input.layer, skills: input.skills() }
+    const next = JSON.stringify(layer)
     if (next === lastWritten) return
     try {
-      writeAtomic(input.file, next)
+      writeFactoryConfig(input.file, layer, input.root)
       lastWritten = next
     } catch (error) {
       input.log(`[alpha-code#1667] could not rewrite ${input.file}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
+
   const schedule = () => {
     clearTimeout(timer)
     timer = setTimeout(refresh, 100)
@@ -346,7 +327,7 @@ function governedModelsBase(config: { enabled_providers?: unknown; provider?: un
 }
 
 export function materializeGovernedModelsBase(userDataPath: string, config: CodePuppyModelConfig): string | undefined {
-  const dir = path.join(userDataPath, USER_DATA_LAYOUT.engineConfig)
+  const dir = path.join(userDataPath, USER_DATA_LAYOUT.engineState)
   const modelsPath = engineModelsPath(userDataPath)
   const base = governedModelsBase(config)
   if (!Object.keys(base).length) {
@@ -372,13 +353,15 @@ const SEED_DOCUMENT = JSON.stringify({ $schema: "https://opencode.ai/config.json
 export function writeEngineConfigFiles(input: {
   userDataPath: string
   root: string
+  configDirectory: string
+  normalize: NormalizeEngineConfigDocument
   userConfig?: string
   layer: ExplicitLayer
   models: CodePuppyModelConfig | undefined
 }): EngineConfigFiles {
   // 引擎配置目录 0700(模型底表与显式文件都在里面)。生产顺序里计划器先按 umask 预建了它(planConfigFence),mkdir 的 mode 不再起作用,
   // 所以建完再收一次权限(同 codepuppy-connection-store.ts 的写法)。
-  const engineConfigDirectory = path.join(input.userDataPath, USER_DATA_LAYOUT.engineConfig)
+  const engineConfigDirectory = path.join(input.userDataPath, USER_DATA_LAYOUT.engineState)
   fs.mkdirSync(engineConfigDirectory, { recursive: true, mode: 0o700 })
   fs.chmodSync(engineConfigDirectory, 0o700)
   if (input.userConfig !== undefined) {
@@ -386,7 +369,8 @@ export function writeEngineConfigFiles(input: {
     if (!fs.existsSync(input.userConfig)) fs.writeFileSync(input.userConfig, SEED_DOCUMENT)
   }
   const explicitConfig = explicitConfigPath(input.userDataPath)
-  const { userError } = writeExplicitConfig(explicitConfig, input.userConfig, input.layer, input.root)
+  const { userError } = writeUserEngineConfig(explicitConfig, input.userConfig, input.normalize, input.root)
+  writeFactoryConfig(path.join(input.configDirectory, "opencode.jsonc"), input.layer, input.root)
   const models = input.models ? materializeGovernedModelsBase(input.userDataPath, input.models) : undefined
   if (!input.models) fs.rmSync(engineModelsPath(input.userDataPath), { force: true })
   return { explicitConfig, ...(models ? { models } : {}), ...(userError ? { userError } : {}) }
@@ -397,7 +381,7 @@ export function writeEngineConfigFiles(input: {
  * 与当前环境根都取文档里 main 已判好的值,与 sidecar 注入读的是同一份。policies = 模型投影的 provider 白名单(内联文档里那份是第二层),
  * commands = 出厂 /init、/review(提示词逃生门置位时不写),skills = explicitSkillDirs。写完返回监听要的输入(除 log)。
  */
-export function writeEngineConfigForFork(bootstrap: CodePuppyBootstrap) {
+export function writeEngineConfigForFork(bootstrap: CodePuppyBootstrap, credentials: CodePuppyCredentials, normalize: NormalizeEngineConfigDocument) {
   const root = bootstrap.paths.globalRoot
   const userConfig = bootstrap.paths.userConfig
   const factoryDirs = bootstrap.skills.factoryDirs
@@ -415,9 +399,23 @@ export function writeEngineConfigForFork(bootstrap: CodePuppyBootstrap) {
       Object.entries(takeover.command ?? {}).map(([name, { subtask, ...command }]) => [name, { ...command, ...(subtask ? { subagent: true } : {}) }]),
     )
   }
-  const files = writeEngineConfigFiles({ userDataPath: bootstrap.paths.userData, root, ...(userConfig ? { userConfig } : {}), layer, models })
+  const environment = environmentFromMutableRoot(root)?.environment
+  if (!environment) throw new Error("engine config migration: invalid environment root")
+  migrateEngineGlobalConfig({ userData: bootstrap.paths.userData, globalRoot: root, config: bootstrap.paths.engineConfigDirectory, standalone: bootstrap.paths.standaloneConfigDirectory, home: homedir(), environment, factoryCommands: Object.keys(layer.commands) }, normalize)
+  const cloud = cloudMcpAvailability(bootstrap, credentials[path.resolve(secretFilePath(bootstrap.paths.userData, "CODEPUPPY_MCP_TOKEN"))] !== undefined, !disabledPackageComponents(root).some(component => component.kind === "cloud"))
+  const denyProbe: Parameters<typeof applyWebSearchDenies>[0] = {}
+  applyWebSearchDenies(denyProbe, { killSwitch: bootstrap.webSearch.killSwitch, platformPays: cloud.platformPays }, () => {})
+  const denied = (tool: string) => denyProbe.permissions?.some(rule => rule.action === tool && rule.effect === "deny") === true
+  const instructions = [
+    ...(!bootstrap.switches.identityDisabled ? [[USER_DATA_LAYOUT.identity, buildCodePuppyIdentity(buildCodePuppyCapabilities({ localWebSearch: !denied(LOCAL_WEB_SEARCH_TOOL_ID), cloudWebSearch: !denied(CLOUD_WEB_SEARCH_TOOL_ID) && cloud.enabled, cloudDispatch: cloud.platformPays }))]] : []),
+    ...(!bootstrap.switches.behaviorDisabled ? [[USER_DATA_LAYOUT.behavior, CODEPUPPY_BEHAVIOR_MD]] : []),
+  ]
+  for (const [name, body] of instructions) writeAtomic(path.join(bootstrap.paths.userData, USER_DATA_LAYOUT.engineState, name!), body!)
+  const legacyExplicit = path.join(bootstrap.paths.userData, USER_DATA_LAYOUT.engineConfig, "codepuppy-explicit.json")
+  if (fs.existsSync(legacyExplicit)) fs.rmSync(legacyExplicit)
+  const files = writeEngineConfigFiles({ userDataPath: bootstrap.paths.userData, root, normalize, configDirectory: bootstrap.paths.engineConfigDirectory, ...(userConfig ? { userConfig } : {}), layer, models })
   return {
     files,
-    watch: { file: files.explicitConfig, root, ...(userConfig ? { userConfig } : {}), layer, skills: () => explicitSkillDirs(factoryDirs, root) },
+    watch: { file: path.join(bootstrap.paths.engineConfigDirectory, "opencode.jsonc"), userFile: files.explicitConfig, normalize, root, ...(userConfig ? { userConfig } : {}), layer, skills: () => explicitSkillDirs(factoryDirs, root) },
   }
 }

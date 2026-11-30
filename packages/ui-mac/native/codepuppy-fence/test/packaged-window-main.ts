@@ -376,7 +376,7 @@ async function run() {
       // SPEC-engine-config-fence:生产 profile 带受保护配置集(生产计划器那一步落真实路径、预建目录),资格判定读同一份目录位置
       const roots = resolveEngineRoots(process.env, home)
       const fenceSet = planConfigFence(
-        { userDataPath: engineData, appStateRoot: env.casBaseRoot, codepuppyGlobalRoot: env.mutableRoot, engineConfigDirectory: input.engineConfigDirectory, roots },
+        {standaloneConfigDirectory: input.engineConfigDirectory,  userDataPath: engineData, appStateRoot: env.casBaseRoot, codepuppyGlobalRoot: env.mutableRoot, engineConfigDirectory: input.engineConfigDirectory, roots },
         { realpath: (path) => realpathSync.native(path), mkdirp: (path) => void mkdirSync(path, { recursive: true }) },
       )
       return {

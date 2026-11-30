@@ -1,3 +1,4 @@
+import { resolveEngineStoragePaths } from "./engine-paths"
 // REQ-159 (`#1321`) —— planner 的接线判据(假 store / 假 fs / 假编译器;electron-free,全平台跑)。
 //
 // 它守的是 main 侧那几条会静默出错的事:父目录预建(§6.3.1 第 3 条)、store 读挂不炸 boot 但出声、
@@ -410,7 +411,7 @@ test.skipIf(process.platform !== "darwin")("writable location truth stays fenced
     const bound = planWritableLocations({ candidates: [{ sourcePath: join(disk.home, ".bun", "bin"), kind: "directory" }], truthPath: disk.truthPath, eligibility: disk.eligibility })
     expect(bound.locations).toHaveLength(1)
     const before = readFileSync(disk.truthPath, "utf8")
-    const plan = planProcessFence({
+    const plan = planProcessFence({standaloneConfigDirectory: disk.protected, engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: disk.home }, home: (() => disk.home)(), userDataPath: userData }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: disk.home }, home: (() => disk.home)(), userDataPath: userData }).database, config: disk.protected },
       userDataPath: userData, sidecarEnv: { HOME: disk.home },
       addon: { packaged: false, resourcesPath: "/unused", moduleDir: resolve(import.meta.dir, "../../out/main"), exists: existsSync },
       egressProxyPort: 4443, carriedWorkspaces: [], engineConfigDirectory: disk.protected, homebrewFence: [], credentialStores: [],
@@ -461,7 +462,7 @@ test.skipIf(process.platform !== "darwin")("carried new paths in HOME are render
     symlinkSync(outside, join(home, "linked"))
     const carried = ["missing.txt", "made.txt", "made-dir", "note.txt", "caf\u00e9.txt", "linked", "sub/nested"].map((name) => join(home, name))
     const logs: string[] = []
-    const plan = planProcessFence({
+    const plan = planProcessFence({standaloneConfigDirectory: disk.protected, engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home }, home: (() => home)(), userDataPath: userData }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home }, home: (() => home)(), userDataPath: userData }).database, config: disk.protected },
       userDataPath: userData, sidecarEnv: { HOME: home },
       addon: { packaged: false, resourcesPath: "/unused", moduleDir: resolve(import.meta.dir, "../../out/main"), exists: existsSync },
       egressProxyPort: 4443, carriedWorkspaces: [], carriedNewPaths: carried, engineConfigDirectory: disk.protected, homebrewFence: [], credentialStores: [],
@@ -512,6 +513,8 @@ function harness(overrides: Partial<PlanProcessFenceDeps> = {}, existing = new S
     ...overrides,
   }
   const input: PlanProcessFenceInput = {
+    engineStorage: { dataHome: `${HOME}/.local/share/codepuppy/dev`, cacheHome: `${HOME}/.cache/codepuppy/dev`, stateHome: `${HOME}/.local/state/codepuppy/dev`, data: `${HOME}/.local/share/codepuppy/dev/opencode`, cache: `${HOME}/.cache/codepuppy/dev/opencode`, state: `${HOME}/.local/state/codepuppy/dev/opencode`, database: `${HOME}/.local/share/codepuppy/dev/opencode/opencode.db`, config: `${USER_DATA}/state/engine/engine-global` },
+    standaloneConfigDirectory: `${HOME}/.config/opencode`,
     userDataPath: USER_DATA,
     sidecarEnv: { HOME },
     addon: { packaged: true, resourcesPath: "/App/Contents/Resources", moduleDir: "/unused", exists: (p) => existing.has(p) },
@@ -539,15 +542,15 @@ describeDarwin("planProcessFence", () => {
     const h = harness()
     h.input.credentialStores = credentialStores({ userDataPath: USER_DATA, officialRuntimeParent: OFFICIAL_RUNTIME })
     const plan = planProcessFence(h.input, h.deps)
-    const tail = plan.profile.trimEnd().split("\n").slice(-10)
+    const tail = plan.profile.trimEnd().split("\n").slice(-11)
     expect(tail[0]).toBe("(deny file-read* file-write*")
-    expect(tail.slice(1, 9).map((line) => line.replace(/\)?\)\s*(;.*)?$/, "").trim())).toEqual([
+    expect(tail.slice(1, 10).map((line) => line.replace(/\)?\)\s*(;.*)?$/, "").trim())).toEqual([
       `(subpath "${USER_DATA}/codepuppy-secrets"`, `(subpath "${USER_DATA}/codepuppy-mcp-secrets"`, `(literal "${USER_DATA}/codepuppy.env"`,
       `(literal "${USER_DATA}/codepuppy-auth.json"`, `(literal "${USER_DATA}/codepuppy-pkce.json"`, `(literal "${USER_DATA}/codepuppy-byok-keys.json"`,
-      `(subpath "${USER_DATA}/Crashpad"`, `(subpath "${OFFICIAL_RUNTIME}"`,
+      `(subpath "${USER_DATA}/Crashpad"`, `(subpath "${USER_DATA}/state/migrations"`, `(subpath "${OFFICIAL_RUNTIME}"`,
     ])
-    expect(tail[9]!.startsWith("(deny file-write* ")).toBe(true)
-    expect(h.logs.some((l) => /credentialStores=8 rules/.test(l))).toBe(true)
+    expect(tail[10]!.startsWith("(deny file-write* ")).toBe(true)
+    expect(h.logs.some((l) => /credentialStores=9 rules/.test(l))).toBe(true)
   })
 
   test("正向:并集 = 默认 → recent → tab 栏;父目录 W4/W5 与受保护目录预建;addonPath 解析到 extraResources;日志一行账", () => {
@@ -560,10 +563,10 @@ describeDarwin("planProcessFence", () => {
     expect(plan.profileBytes).toBe(Buffer.byteLength(plan.profile))
     // SPEC-engine-config-fence I4:围栏冻结的每个目录节点在 fork 前已存在(引擎 Global 的 mkdir 只会得到 EEXIST);~/.opencode 谁都不建
     expect(h.made).toEqual([
-      `${HOME}/.local/share/opencode`, `${HOME}/.cache/opencode`,
-      STATE_ROOT, GLOBAL, `${USER_DATA}/codepuppy-engine-config`, `${USER_DATA}/codepuppy-connections`, `${HOME}/.config/opencode`,
+      `${HOME}/.local/share/codepuppy/dev/opencode`, `${HOME}/.cache/codepuppy/dev/opencode`, `${HOME}/.local/state/codepuppy/dev/opencode`,
+      STATE_ROOT, GLOBAL, `${USER_DATA}/state/engine`, `${USER_DATA}/codepuppy-connections`, `${HOME}/.config/opencode`,
       // CF-11(片 ③):工具策略目录,像其它目录位置一样预建
-      `${HOME}/.local/share/opencode/codepuppy-tool-policy`,
+      `${HOME}/.local/share/codepuppy/dev/opencode/codepuppy-tool-policy`,
     ])
     expect(h.logs.some((l) => /process fence planned: workspaces=3 \(candidates=3, excluded=0, dropped=0\), egressProxyPort=4443, configFence=16 rules/.test(l))).toBe(true)
     // `#1337`:计划里的 profile 带着那扇门(N4 = 传入的代理端口),不是别的端口
@@ -614,14 +617,15 @@ describeDarwin("planProcessFence", () => {
   test("用户导出 XDG_STATE_HOME ⇒ 多建 <state>/opencode,profile 多一行 W3;XDG_DATA_HOME 跟着 env", () => {
     const h = harness()
     h.input.sidecarEnv = { HOME, XDG_STATE_HOME: "/Volumes/s", XDG_DATA_HOME: "/Volumes/d" }
+    h.input.engineStorage = resolveEngineStoragePaths({ packaged: false, channel: "dev", env: h.input.sidecarEnv, home: HOME, userDataPath: USER_DATA })
     const plan = planProcessFence(h.input, h.deps)
-    expect(h.made).toContain("/Volumes/s/opencode")
-    expect(h.made).toContain("/Volumes/d/opencode")
+    expect(h.made).toContain("/Volumes/s/codepuppy/dev/opencode")
+    expect(h.made).toContain("/Volumes/d/codepuppy/dev/opencode")
     // CF-11 follows the exported data home (where ext reads and main writes the tool policy)
-    expect(h.made).toContain("/Volumes/d/opencode/codepuppy-tool-policy")
-    expect(plan.configFenceRoots).toContain("/Volumes/d/opencode/codepuppy-tool-policy")
-    expect(plan.profile).toContain(`(subpath "/Volumes/s/opencode")`)
-    expect(plan.roots.stateHome).toBe("/Volumes/s")
+    expect(h.made).toContain("/Volumes/d/codepuppy/dev/opencode/codepuppy-tool-policy")
+    expect(plan.configFenceRoots).toContain("/Volumes/d/codepuppy/dev/opencode/codepuppy-tool-policy")
+    expect(plan.profile).toContain(`(subpath "/Volumes/s/codepuppy/dev/opencode")`)
+    expect(plan.roots.stateHome).toBe("/Volumes/s/codepuppy/dev")
   })
 
   test("`#1394` 真源拿不到(缺失 / 解析失败):不炸,并集退到默认工作区(fail-closed,不是「什么都可写」),日志点名原因", () => {
@@ -703,7 +707,7 @@ describeDarwin("planProcessFence", () => {
   test("SPEC-engine-config-fence E9:计划出的 profile 带受保护集两块(N4 之后),解析回来 deny = 计划给的规则 + 全部上级目录;configFenceRoots = 其中的目录位置", () => {
     const h = harness()
     const plan = planProcessFence(h.input, h.deps)
-    const cf = planConfigFence({ userDataPath: USER_DATA, appStateRoot: STATE_ROOT, codepuppyGlobalRoot: GLOBAL, engineConfigDirectory: `${HOME}/.config/opencode`, roots: plan.roots }, { realpath: (p) => p, mkdirp: () => {}, lstat: (p) => ({ dev: "fixture", ino: p }) })
+    const cf = planConfigFence({standaloneConfigDirectory: `${HOME}/.config/opencode`,  userDataPath: USER_DATA, appStateRoot: STATE_ROOT, codepuppyGlobalRoot: GLOBAL, engineConfigDirectory: `${HOME}/.config/opencode`, roots: plan.roots }, { realpath: (p) => p, mkdirp: () => {}, lstat: (p) => ({ dev: "fixture", ino: p }) })
     const asRule = (rule: (typeof cf.configFence)[number]): ProcessFenceWriteRule =>
       rule.kind === "dat-files" ? { kind: "regex", value: `^${rule.dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/[^/]+\\.[dD][aA][tT]$` } : { kind: rule.kind, value: rule.path }
     const anchors = cf.configFence.map((rule) => (rule.kind === "dat-files" ? `${rule.dir}/x` : rule.path))
@@ -711,7 +715,7 @@ describeDarwin("planProcessFence", () => {
     const userPipe = `/private/tmp/${libreOfficeSingleInstancePipe(process.getuid!(), `${HOME}/Library/Application Support/LibreOffice/4`)}`
     expect(processFenceWriteRules(plan.profile).deny).toEqual([{ kind: "literal", value: userPipe }, ...cf.configFence.map(asRule), ...ancestorsOf(anchors).map((value) => ({ kind: "literal" as const, value }))])
     expect(plan.profile.indexOf("(deny file-write*\n", plan.profile.indexOf("(allow network-outbound"))).toBeGreaterThan(0)
-    expect(plan.configFenceRoots).toEqual([STATE_ROOT, GLOBAL, `${USER_DATA}/codepuppy-engine-config`, `${USER_DATA}/codepuppy-connections`, `${HOME}/.config/opencode`, `${HOME}/.opencode`, `${HOME}/.local/share/opencode/codepuppy-tool-policy`])
+    expect(plan.configFenceRoots).toEqual([STATE_ROOT, GLOBAL, `${USER_DATA}/state/engine`, `${USER_DATA}/codepuppy-connections`, `${HOME}/.config/opencode`, `${HOME}/.opencode`, `${HOME}/.local/share/codepuppy/dev/opencode/codepuppy-tool-policy`])
     expect(plan.configFenceRoots).toEqual(cf.configFenceRoots)
   })
 
@@ -719,7 +723,7 @@ describeDarwin("planProcessFence", () => {
     const REAL_UD = "/Volumes/data/userdata"
     const TARGET = `${HOME}/dotfiles/engine-config`
     const realpath = (p: string) => {
-      if (p === `${USER_DATA}/codepuppy-engine-config`) return TARGET
+      if (p === `${USER_DATA}/state/engine`) return TARGET
       if (p === `${USER_DATA}/codepuppy.env`) throw enoent(p)
       return p.startsWith(USER_DATA) ? REAL_UD + p.slice(USER_DATA.length) : p
     }
@@ -727,7 +731,7 @@ describeDarwin("planProcessFence", () => {
     const plan = planProcessFence(h.input, h.deps)
     const deny = processFenceWriteRules(plan.profile).deny
     // 软链位置:链本身(真实上级目录 + 名字)与真实目标都在
-    expect(deny).toContainEqual({ kind: "subpath", value: `${REAL_UD}/codepuppy-engine-config` })
+    expect(deny).toContainEqual({ kind: "subpath", value: `${REAL_UD}/state/engine` })
     expect(deny).toContainEqual({ kind: "subpath", value: TARGET })
     expect(plan.configFenceRoots).toContain(TARGET)
     // 不在盘上的 literal 只写「真实上级目录 + 名字」(literal 对尚不存在的文件同样挡住新建)
@@ -746,7 +750,7 @@ describeDarwin("planProcessFence", () => {
     const outside = harness({ codepuppyGlobalRoot: () => "/Volumes/dev/codepuppy-env" })
     outside.input.engineConfigDirectory = "/Volumes/cfg/opencode"
     const plan = planProcessFence(outside.input, outside.deps)
-    expect(plan.configFenceRoots).toEqual([STATE_ROOT, "/Volumes/dev/codepuppy-env", `${USER_DATA}/codepuppy-engine-config`, `${USER_DATA}/codepuppy-connections`, "/Volumes/cfg/opencode", `${HOME}/.config/opencode`, `${HOME}/.opencode`, `${HOME}/.local/share/opencode/codepuppy-tool-policy`])
+    expect(plan.configFenceRoots).toEqual([STATE_ROOT, "/Volumes/dev/codepuppy-env", `${USER_DATA}/state/engine`, `${USER_DATA}/codepuppy-connections`, "/Volumes/cfg/opencode", `${HOME}/.config/opencode`, `${HOME}/.opencode`, `${HOME}/.local/share/codepuppy/dev/opencode/codepuppy-tool-policy`])
     expect(outside.made).toContain("/Volumes/cfg/opencode")
     expect(outside.made.some((d) => d.endsWith("/.opencode"))).toBe(false)
   })
@@ -955,7 +959,7 @@ describeDarwin("planProcessFence", () => {
     expect(deny.filter((rule) => rule.value.includes("PROJ-A"))).toEqual([])
     const plain = harness()
     const plan = planProcessFence(plain.input, plain.deps)
-    const cf = planConfigFence({ userDataPath: USER_DATA, appStateRoot: STATE_ROOT, codepuppyGlobalRoot: GLOBAL, engineConfigDirectory: `${HOME}/.config/opencode`, roots: plan.roots }, { realpath: (p) => p, mkdirp: () => {}, lstat: (p) => ({ dev: "fixture", ino: p }) })
+    const cf = planConfigFence({standaloneConfigDirectory: `${HOME}/.config/opencode`,  userDataPath: USER_DATA, appStateRoot: STATE_ROOT, codepuppyGlobalRoot: GLOBAL, engineConfigDirectory: `${HOME}/.config/opencode`, roots: plan.roots }, { realpath: (p) => p, mkdirp: () => {}, lstat: (p) => ({ dev: "fixture", ino: p }) })
     expect(cf.configFence.some((rule) => "via" in rule)).toBe(false)
   })
 
@@ -967,7 +971,7 @@ describeDarwin("planProcessFence", () => {
       require("node:fs").symlinkSync(join(base, "gone"), join(home, ".config", "opencode"))
       expect(() =>
         planConfigFence(
-          { userDataPath: join(base, "ud"), appStateRoot: join(base, "state"), codepuppyGlobalRoot: join(base, "state", "env", "dev"), engineConfigDirectory: join(home, ".config", "opencode"), roots: { home, dataHome: join(home, ".local", "share"), cacheHome: join(home, ".cache"), configHome: join(home, ".config") } },
+          {standaloneConfigDirectory: join(home, ".config", "opencode"),  userDataPath: join(base, "ud"), appStateRoot: join(base, "state"), codepuppyGlobalRoot: join(base, "state", "env", "dev"), engineConfigDirectory: join(home, ".config", "opencode"), roots: { home, dataHome: join(home, ".local", "share"), cacheHome: join(home, ".cache"), configHome: join(home, ".config") } },
           { realpath: (p) => realpathSync.native(p), mkdirp: (p) => void mkdirSync(p, { recursive: true }) },
         ),
       // 生产的 Electron Node 报 ENOENT(设计证据 r4/C-mkdir.out);bun 的递归 mkdir 对同一个坏软链报 EEXIST。两者都抛 ⇒ 计划失败
@@ -1003,7 +1007,7 @@ describeDarwin("planProcessFence", () => {
         symlinkSync(target, dot)
         const made: string[] = []
         const result = planConfigFence(
-          { userDataPath: join(base, "ud"), appStateRoot: join(base, "state"), codepuppyGlobalRoot: join(base, "state", "env", "dev"), engineConfigDirectory: join(home, ".config", "opencode"), roots: { home, dataHome: join(home, ".local", "share"), cacheHome: join(home, ".cache"), configHome: join(home, ".config") } },
+          {standaloneConfigDirectory: join(home, ".config", "opencode"),  userDataPath: join(base, "ud"), appStateRoot: join(base, "state"), codepuppyGlobalRoot: join(base, "state", "env", "dev"), engineConfigDirectory: join(home, ".config", "opencode"), roots: { home, dataHome: join(home, ".local", "share"), cacheHome: join(home, ".cache"), configHome: join(home, ".config") } },
           { realpath: (p) => realpathSync.native(p), mkdirp: (p) => void (made.push(p), mkdirSync(p, { recursive: true })) },
         )
         const mine = result.configFence.filter((rule) => rule.kind === "subpath" && (rule.path === dot || rule.path.startsWith(join(home, "dotfiles")) || rule.path === join(home, "afile") || rule.path === join(home, "gone")))
@@ -1044,4 +1048,20 @@ describeDarwin("planProcessFence", () => {
     h.input.addon = { packaged: false, resourcesPath: "/unused", moduleDir: "/repo/packages/ui-mac/out/main", exists: (p) => p === "/repo/packages/ui-mac/native/codepuppy-fence/build/codepuppy_fence.node" }
     expect(planProcessFence(h.input, h.deps).addonPath).toBe("/repo/packages/ui-mac/native/codepuppy-fence/build/codepuppy_fence.node")
   })
+})
+
+// Integration: protection of preserved standalone config must not create source entries.
+test("config fence protects absent standalone roots without creating them", () => {
+  const root=mkdtempSync(join(tmpdir(),"config-fence-source-"))
+  const home=join(root,"home")
+  const userData=join(root,"user")
+  const standalone=join(home,".config/opencode")
+  const config=join(userData,"state/engine/engine-global")
+  mkdirSync(home,{recursive:true})
+  try {
+    const fence=planConfigFence({userDataPath:userData,appStateRoot:join(root,"state"),codepuppyGlobalRoot:join(root,"state/env/dev"),engineConfigDirectory:config,standaloneConfigDirectory:standalone,roots:{home,configHome:join(home,".config"),dataHome:join(home,".local/share"),cacheHome:join(home,".cache"),stateHome:join(home,".local/state")}}, {realpath:realpathSync.native,mkdirp:p=>void mkdirSync(p,{recursive:true})})
+    expect(existsSync(standalone)).toBe(false)
+    expect(existsSync(config)).toBe(true)
+    expect(fence.configFence).toContainEqual({kind:"subpath",path:realpathSync(root)+"/home/.config/opencode"})
+  } finally {rmSync(root,{recursive:true,force:true})}
 })

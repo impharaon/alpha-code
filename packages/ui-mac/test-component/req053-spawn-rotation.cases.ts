@@ -1,3 +1,4 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
 // REQ-053 AC4 `#966`:**每次 spawn 前轮转引擎日志** 的行为判据(生产接线闸)。
 //
 // 它替代的是 `src/main/engine-runaway-guard.test.ts` 里那条只比较源码字符串下标的断言 ——
@@ -47,6 +48,7 @@ class FakeChild extends EventEmitter {
 }
 
 let userDataPath = ""
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mock.module("electron", () => createElectronStub({ userDataPath: () => userDataPath }))
 mock.module("../src/main/store", () => ({
   getStore: () => ({ get: () => null, set: () => {}, delete: () => {} }),
@@ -122,7 +124,7 @@ beforeEach(() => {
   process.env.CODEPUPPY_SECRETS_DISABLE = "1"
   process.env.CODEPUPPY_GLOBAL_DIR = join(scratch, "codepuppy-state", "env", "dev") // #1698:无快照的单测经环境给全局根(design §10 R31),fork 时构建启动文档要它
   process.env.SHELL = "nu"
-  expectedLogDirs = [join(xdgDataHome, "opencode", "log"), join(userDataPath, "opencode", "log")]
+  expectedLogDirs = [join(xdgDataHome, "codepuppy", "dev", "opencode", "log")]
   expectedLogDirs.forEach((dir) => mkdirSync(dir, { recursive: true }))
   resetDanglingSweepLatchForTests()
 })
@@ -177,7 +179,7 @@ test("an oversized engine log is already archived at the moment the sidecar is f
   const { forkTimeActive, forkCalls } = await forkAndObserve()
 
   expect(forkCalls).toHaveLength(1)
-  expect(forkTimeActive).toEqual(["ENOENT", "ENOENT"])
+  expect(forkTimeActive).toEqual(["ENOENT"])
 
   expectedLogDirs.forEach((dir, index) => {
     const archives = archivesIn(dir)
@@ -241,7 +243,7 @@ test("a log under the threshold survives the fork untouched (no unconditional ro
 
   const { forkTimeActive } = await forkAndObserve()
 
-  expect(forkTimeActive).toEqual([UNDER_THRESHOLD_BYTES, UNDER_THRESHOLD_BYTES])
+  expect(forkTimeActive).toEqual([UNDER_THRESHOLD_BYTES])
   expectedLogDirs.forEach((dir, index) => {
     expect(archivesIn(dir)).toEqual([])
     const stat = statSync(join(dir, "opencode.log"))

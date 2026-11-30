@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // REQ-128 `#697` —— canonical mixed Bundle 的**生产接线**闸。
 //
 // 判据不是「协调器能拼出一个多组件计划」——那是单元测试。判据是走 `registerExtIpcHandlers` 注册的
@@ -43,6 +44,7 @@ type IpcHandler = (event: { sender: { id: number } }, ...args: unknown[]) => unk
 const handlers = new Map<string, IpcHandler>()
 const tmp = mkdtempSync(join(tmpdir(), "req128-697-mixed-"))
 const userData = join(tmp, "user-data")
+configureMainEngineStorage(userData,join(userData,"state/engine/engine-global"))
 const secretCanary = "REQ128_697_BUNDLE_SECRET_5b1e07"
 const snapshotDigest = "5".repeat(64)
 

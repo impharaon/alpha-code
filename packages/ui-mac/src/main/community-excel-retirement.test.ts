@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -53,6 +54,7 @@ beforeEach(() => {
   process.env.CODEPUPPY_GLOBAL_DIR = root
   process.env.CODEPUPPY_OPENCODE_HOME = opencodeHome
   process.env.OPENCODE_CONFIG_DIR = xdgConfig
+  configureMainEngineStorage(xdgConfig, xdgConfig)
   delete process.env.CODEPUPPY_JSONC_TRUTH_DISABLE
   delete process.env.CODEPUPPY_LEGACY_INSTALL_ROOT
 })

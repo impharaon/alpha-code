@@ -1,3 +1,6 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument, configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
+import { engineGlobalConfigDirectory } from "./engine-paths"
+import { writeMigrationRecord } from "./sovereignty-migration"
 import { planPackageManagerCaches } from "./process-fence-plan"
 // REQ-159 (`#1321`) —— main 侧接线:生产 spawnLocalServer 在 fork 前做围栏计划,把它放进线上的 start 命令;
 // 计划做不出来 ⇒ **这一代 fork 被拒**(fail-closed,原因可读),fork 一次都不发生。
@@ -50,6 +53,7 @@ const electronMock = {
   dialog: {},
   ipcMain: { handle: () => {}, on: () => {} },
 }
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mockElectron(() => electronMock)
 const logLines: string[] = []
 mock.module("./logging", () => ({
@@ -114,6 +118,8 @@ const managedEnv = ["SHELL", "CODEPUPPY_SECRETS_DISABLE", "CODEPUPPY_GLOBAL_DIR"
 
 beforeEach(() => {
   userDataPath = mkdtempSync(join(tmpdir(), "fence-wiring-"))
+  configureMainEngineStorage(userDataPath,engineGlobalConfigDirectory(userDataPath))
+  writeMigrationRecord(userDataPath,{v:1,slice:"engine-config",environment:"dev",source:null,target:engineGlobalConfigDirectory(userDataPath),outcome:"empty",files:[],notes:[]})
   resetDanglingSweepLatchForTests()
   for (const key of managedEnv) {
     savedEnv[key] = process.env[key]
@@ -176,7 +182,7 @@ describe.skipIf(!darwin)("#1504 Office cache under the unchanged process fence",
       CODEPUPPY_OPENCODE_HOME: join(root, "home", ".opencode"),
       OPENCODE_CONFIG_DIR: join(root, "home", ".config", "opencode"),
       CODEPUPPY_ENV_ALLOWLIST_EXTRA: "",
-      UV_CACHE_DIR: join(root, "home", ".cache", "uv"),
+      UV_CACHE_DIR: join(root, "home", ".cache", "codepuppy", "dev", "uv"),
       UV_OFFLINE: "1", // Must not leak through the unchanged UV_ allowlist.
     }
     previous = Object.fromEntries(Object.keys(isolated).map((key) => [key, process.env[key]]))
@@ -307,7 +313,7 @@ describe.skipIf(!darwin)("#1504 Office cache under the unchanged process fence",
     delete withoutCache.UV_CACHE_DIR
     const denied = await exchange("word", withoutCache)
     expect(denied.exitCode).toBe(2)
-    expect(denied.stderr).toContain(join(root, "home", ".cache", "uv"))
+    expect(denied.stderr).toContain(join(root, "home", ".cache", "codepuppy", "dev", "uv"))
     expect(denied.stderr).toContain("Operation not permitted")
     expect(hashes()).toEqual(installedHashes)
     console.log(JSON.stringify({ issue: 1504, before: installedHashes, after: hashes(), profileSha256: createHash("sha256").update(profile).digest("hex") }))

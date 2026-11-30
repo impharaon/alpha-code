@@ -1,3 +1,4 @@
+import { resolveEngineStoragePaths } from "./engine-paths"
 // SPEC-stored-credentials-fence §4.3 / §4.5(实现期修订 2,片 ③ 审查 Minor 1 / 3):main 的存放点清单 mainCredentialStores 与读表
 // buildCredentialTable —— 测的就是这两个生产函数,不是另拼的一份清单。官方连接器运行期目录的路径恒按纯计算列入:工作区真源里有一个项目的文件夹包含系统临时
 // 目录(这时物化路径上的可用性检查 officialRuntimeParent 抛,令牌写不出去)也照样在 C1 与表的清单里,计划照常渲染、不抛;之后那份项目关掉、
@@ -59,7 +60,7 @@ test.skipIf(process.platform !== "darwin")("官方连接器运行期目录:没�
 
     // the production planner takes the same list and renders it into C1 without throwing
     const plan = planProcessFence(
-      {
+      {standaloneConfigDirectory: join(home, ".config", "opencode"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home }, home: (() => home)(), userDataPath: userData }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home }, home: (() => home)(), userDataPath: userData }).database, config: join(home, ".config", "opencode") },
         userDataPath: userData,
         sidecarEnv: { HOME: home },
         addon: { packaged: true, resourcesPath: tmp, moduleDir: tmp, exists: () => true },

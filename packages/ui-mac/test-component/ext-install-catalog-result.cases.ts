@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 import { afterAll, afterEach, expect, mock, spyOn, test } from "bun:test"
 import { fetchStub } from "./fetch-stub"
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
@@ -25,6 +26,7 @@ type IpcHandler = (event: { sender: { id: number } }, ...args: unknown[]) => unk
 
 const handlers = new Map<string, IpcHandler>()
 const root = mkdtempSync(join(tmpdir(), "ext-install-result-"))
+configureMainEngineStorage(root,join(root,"state/engine/engine-global"))
 const canary = "REQ128_IPC_CANARY_02c9f86a"
 const chatEntry = currentCatalog.entries.find((entry) => entry.id === "mcp:playwright")!
 // 两条条目覆盖 `ext-ipc.ts` 的**两条**返回分支。R2 审计实测:只测 source="codepuppy" 那条

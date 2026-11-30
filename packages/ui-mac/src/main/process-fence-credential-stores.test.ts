@@ -15,6 +15,7 @@ let userData = ""
 beforeEach(() => {
   base = realpath(fs.mkdtempSync(path.join(os.tmpdir(), "cp-credential-stores-")))
   userData = path.join(base, "userData")
+  fs.mkdirSync(path.join(userData,"state"),{recursive:true})
   fs.mkdirSync(path.join(userData, "codepuppy-mcp-secrets", "alpha", "v-0000aaaa"), { recursive: true })
   fs.writeFileSync(path.join(userData, "codepuppy-mcp-secrets", "alpha", "v-0000aaaa", "TOKEN"), "FAKE-alpha")
   fs.writeFileSync(path.join(userData, "codepuppy.env"), "FAKE_ENV=1")
@@ -40,6 +41,7 @@ describe("planCredentialStores", () => {
       { kind: "literal", path: path.join(userData, "codepuppy-pkce.json") },
       { kind: "literal", path: path.join(userData, "codepuppy-byok-keys.json") },
       { kind: "subpath", path: path.join(userData, "Crashpad") },
+      { kind: "subpath", path: path.join(userData, "state/migrations") },
     ])
   })
 
@@ -82,4 +84,21 @@ describe("credentialReferenceGuard.isStoreTarget", () => {
     expect(isStoreTarget(path.join(workspace, "notes.txt"))).toBe(false)
     expect(isStoreTarget(userData)).toBe(false)
   })
+})
+
+// Integration: the retained legacy six stores and migration state are deny-only, never credential inputs.
+test("legacy six sensitive stores and migration journals are protected without importing their credentials", () => {
+  const legacy=path.join(base,"legacy")
+  fs.mkdirSync(legacy)
+  const stores=credentialStores({userDataPath:userData,legacyUserDataPath:legacy})
+  const rules=planCredentialStores(stores,{realpath})
+  for(const name of ["codepuppy-secrets","codepuppy-mcp-secrets","codepuppy.env","codepuppy-auth.json","codepuppy-pkce.json","codepuppy-byok-keys.json"]) {
+    const entry=stores.find(store=>store.path===path.join(legacy,name))
+    expect(entry?.table).toBe(false)
+    expect(rules).toContainEqual({kind:entry!.kind==="dir"?"subpath":"literal",path:path.join(legacy,name)})
+  }
+  expect(rules).toContainEqual({kind:"subpath",path:path.join(userData,"state/migrations")})
+  fs.mkdirSync(path.join(legacy,"codepuppy-secrets"))
+  fs.writeFileSync(path.join(legacy,"codepuppy-secrets","CODEPUPPY_API_KEY"),"FAKE-legacy-not-imported")
+  expect(readCredentialTable(stores)).not.toHaveProperty(path.join(legacy,"codepuppy-secrets","CODEPUPPY_API_KEY"))
 })

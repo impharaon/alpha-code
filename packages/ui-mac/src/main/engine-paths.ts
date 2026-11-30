@@ -1,3 +1,4 @@
+import { USER_DATA_LAYOUT } from "./user-data-layout"
 // `#1667`(#1662 L5,基线 §2.7、清点表 D1 / E3,裁决书 F7 ARCH-NOTE ③):引擎读哪个会话库、哪个全局配置目录,由 Code Puppy
 // 算、经 `start()` 的 `database.path` / `config.directory` 显式交给引擎 —— H1 下上游 CLI 宿主的推导
 // (`packages/cli/src/database-path.ts`、`server-process.ts` 的 `OPENCODE_CONFIG_DIR`)不在路径上。
@@ -7,6 +8,9 @@
 // 用 `opencode-<构建渠道>.db`(db-safety 的「dev 跑分支后缀库、守卫不适用」),免得开发构建碰到日用正式版的会话库。
 import { join } from "node:path"
 import { resolveDbPath } from "./db-safety"
+import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
+import type { EngineStoragePaths } from "@opencode/util/codepuppy-bootstrap"
+import { resolveAppEnvironment, type BuildChannel } from "./codepuppy-environment"
 
 /** `OPENCODE_DB=:memory:` 时 db-safety 不守(path=null),引擎也就用内存库。 */
 const IN_MEMORY = ":memory:"
@@ -24,13 +28,35 @@ export function engineDatabasePath(input: {
   return resolveDbPath({ packaged: true, env, home: input.home }).path ?? IN_MEMORY
 }
 
-/**
- * 引擎读的全局配置目录:用户显式导出的 `OPENCODE_CONFIG_DIR` 优先,否则 `XDG_CONFIG_HOME || ~/.config` 再拼 `opencode`
- * (与上游 CLI 宿主同一规则 —— `packages/cli/src/server-process.ts` 把 `OPENCODE_CONFIG_DIR` 映射成 `config.directory`;
- * main 侧 ext-config.ts / codepuppy-migrate.ts 写用户配置时也按这条规则找目录)。本票不搬目录(裁决书 R5)。
- * v1 时代 sidecar 会把 `OPENCODE_CONFIG_DIR` 改指 Code Puppy 自有的 v2 桥目录,那座桥已随 `#1667` 删除(清点表 C4),
- * 这个变量从此只可能是用户自己导出的。mcp-default-deny.ts 枚举的就是这一个目录。
- */
-export function engineGlobalConfigDirectory(env: Record<string, string | undefined>, home: string): string {
+/** Preserved standalone source, used only by the one-time import and protection rules. */
+export function standaloneOpenCodeConfigDirectory(env: Record<string, string | undefined>, home: string): string {
   return env.OPENCODE_CONFIG_DIR || join(env.XDG_CONFIG_HOME || join(home, ".config"), "opencode")
+}
+
+export function resolveEngineStoragePaths(input: { packaged: boolean; channel: BuildChannel; env: Record<string, string | undefined>; home: string; userDataPath: string }): EngineStoragePaths {
+  const environment = resolveAppEnvironment({ isPackaged: input.packaged, channel: input.channel })
+  const dataHome = join(input.env.XDG_DATA_HOME || join(input.home, ".local", "share"), "codepuppy", environment)
+  const cacheHome = join(input.env.XDG_CACHE_HOME || join(input.home, ".cache"), "codepuppy", environment)
+  const stateHome = join(input.env.XDG_STATE_HOME || join(input.home, ".local", "state"), "codepuppy", environment)
+  return {
+    dataHome, cacheHome, stateHome,
+    data: join(dataHome, "opencode"), cache: join(cacheHome, "opencode"), state: join(stateHome, "opencode"),
+    database: engineDatabasePath({ ...input, env: { ...input.env, XDG_DATA_HOME: dataHome } }),
+    config: engineGlobalConfigDirectory(input.userDataPath),
+  }
+}
+
+export function engineGlobalConfigDirectory(userDataPath: string): string {
+  return join(userDataPath, USER_DATA_LAYOUT.engineState, "engine-global")
+}
+
+let mainStorage: Readonly<EngineStoragePaths> | undefined
+/** Main publishes the resolved structure before any path consumer; sidecar consumes its immutable bootstrap. */
+export function configureEngineStoragePaths(paths: EngineStoragePaths) {
+  mainStorage = Object.freeze({ ...paths })
+}
+export function engineStoragePaths(): Readonly<EngineStoragePaths> {
+  const paths = tryCodePuppyBootstrap()?.paths.engineStorage ?? mainStorage
+  if (!paths) throw new Error("engine storage paths have not been initialized")
+  return paths
 }

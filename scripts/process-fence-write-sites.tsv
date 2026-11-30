@@ -37,8 +37,6 @@ packages/ext/src/secret-mask.ts	open	staging	W4
 packages/ext/src/secret-mask.ts	unlink	staging	W4
 packages/ext/src/secret-spool.ts	open	file	W4
 packages/ext/src/secret-spool.ts	unlink	file	W4
-packages/ui-mac/src/main/codepuppy-config-injection.ts	mkdirSync	userDataPath	W3
-packages/ui-mac/src/main/codepuppy-config-injection.ts	writeFileSync	file	W3
 packages/ui-mac/src/main/codepuppy-environment.ts	mkdirSync	directory	main-only
 packages/ui-mac/src/main/codepuppy-environment.ts	rmdirSync	directory	main-only
 # DESIGN-engine-config-fence §4.7:安装账本(codepuppy-installs.ts、ext-receipt-v2.ts)只由 main 写;sidecar 闭包里只有读法 readPackageLedgerStateV1,
@@ -99,3 +97,18 @@ packages/ui-mac/src/main/remote-catalog.ts	writeFileSync	cachePath(userDataPath)
 # 「落不进(EPERM)」正是它要回报的事实,不是登记簿要掩盖的事实 —— 与 process-fence-apply.ts 的自证探针同一口径。
 packages/ui-mac/src/main/workspace-write-probe.ts	rmSync	p	W1+X1
 packages/ui-mac/src/main/workspace-write-probe.ts	writeFileSync	p	W1+X1
+packages/ui-mac/src/main/engine-explicit-config.ts	rmSync	legacyExplicit	main-only
+packages/ui-mac/src/main/engine-global-config.ts	renameSync	previous	main-only
+packages/ui-mac/src/main/engine-global-config.ts	rmSync	staging	main-only
+packages/ui-mac/src/main/engine-global-config.ts	mkdirSync	staging	main-only
+packages/ui-mac/src/main/engine-global-config.ts	mkdirSync	join(staging, name)	main-only
+packages/ui-mac/src/main/engine-global-config.ts	mkdirSync	dirname(target)	main-only
+packages/ui-mac/src/main/engine-global-config.ts	rmSync	previous	main-only
+packages/ui-mac/src/main/engine-global-config.ts	renameSync	target	main-only
+packages/ui-mac/src/main/engine-global-config.ts	renameSync	staging	main-only
+packages/ui-mac/src/main/sovereignty-migration.ts	mkdirSync	dirname(file)	main-only
+packages/ui-mac/src/main/sovereignty-migration.ts	mkdirSync	join(staging, name)	main-only
+packages/ui-mac/src/main/sovereignty-migration.ts	openSync	actual	main-only
+packages/ui-mac/src/main/sovereignty-migration.ts	mkdirSync	target	main-only
+packages/ui-mac/src/main/sovereignty-migration.ts	linkSync	temporary	main-only
+packages/ui-mac/src/main/sovereignty-migration.ts	unlinkSync	temporary	main-only

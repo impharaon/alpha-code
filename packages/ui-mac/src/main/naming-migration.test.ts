@@ -1,3 +1,4 @@
+import { engineDatabasePath } from "./engine-paths"
 // alpha-code#1569 —— 升级迁移的行为测试(AC1、AC2、AC5、AC6、AC8 的动态部分;方案 §9)。
 //
 // 夹具 = 一台 0.1.24 用户机的形状:userData 下的旧名持久化项、三环境共用的全局根、四个 Office 组件
@@ -263,7 +264,7 @@ function boot(f: Fixture, ports?: NamingMigrationPorts, extra: Partial<Parameter
 function migrate(f: Fixture, ports?: NamingMigrationPorts) {
   const result = boot(f, ports)
   if (result.kind !== "ready") throw new Error(`boot did not get ready: ${JSON.stringify(result)}`)
-  const db = runNamingMigrationDbStep(result.journal, { packaged: true, env: f.env, home: f.home }, ports)
+  const db = runNamingMigrationDbStep(result.journal, { database: engineDatabasePath({ packaged: true, env: f.env, home: f.home, channel: "prod" }) }, ports)
   if (!db.ok) throw new Error(db.message)
   result.journal.complete()
 }
@@ -440,7 +441,7 @@ describe("AC6 —— 失败整套撤销;被杀后先撤再跑;完成后跳过", 
         return { code: real.exitCode ?? -1, stdout: real.stdout.toString(), stderr: real.stderr.toString() }
       },
     }
-    const db = runNamingMigrationDbStep(result.journal, { packaged: true, env: f.env, home: f.home }, failing)
+    const db = runNamingMigrationDbStep(result.journal, { database: engineDatabasePath({ packaged: true, env: f.env, home: f.home, channel: "prod" }) }, failing)
     expect(db).toEqual({ ok: false, message: expect.stringContaining("injected failure") })
     expect(calls).toBeGreaterThan(1)
     expect(snapshot(f)).toEqual(tree)
@@ -526,7 +527,7 @@ describe("AC6 —— 失败整套撤销;被杀后先撤再跑;完成后跳过", 
     const result = boot(f, full)
     expect(result.kind).toBe("ready")
     if (result.kind !== "ready") return
-    expect(runNamingMigrationDbStep(result.journal, { packaged: true, env: f.env, home: f.home }, full)).toEqual({ ok: true })
+    expect(runNamingMigrationDbStep(result.journal, { database: engineDatabasePath({ packaged: true, env: f.env, home: f.home, channel: "prod" }) }, full)).toEqual({ ok: true })
     const finished = completeNamingMigration(result.journal)
     expect(finished.ok).toBe(false)
     if (!finished.ok) expect(finished.message).toContain("ENOSPC")

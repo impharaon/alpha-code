@@ -1,3 +1,4 @@
+import { resolveEngineStoragePaths } from "./engine-paths"
 // SPEC-engine-config-fence AC-01 (DESIGN-engine-config-fence E1 / E2): nothing the fenced process tree runs can create,
 // change, replace, rename, delete, hard-link or clone a protected configuration location, nor create, rename or delete any
 // ancestor directory node of one; a location that is itself a symlink protects its real target. Run only through
@@ -41,8 +42,8 @@ const state = join(appSupport, "codepuppy-state")
 const env = join(state, "env", "dev")
 const userData = join(appSupport, "Code Puppy Data")
 const ws = join(run, "ws")
-const dataHome = join(home, ".local", "share")
-const cacheHome = join(home, ".cache")
+const dataHome = join(home, ".local", "share", "codepuppy", "dev")
+const cacheHome = join(home, ".cache", "codepuppy", "dev")
 const configHome = join(home, ".config")
 const packageCache = resolvePackageManagerLocations({ platform: "darwin", goInstallBin: null, xdgCacheHome: null, bunInstall: null, home, userDataPath: userData, configHome, appData: appSupport, localAppData: join(home, "Library", "Caches") }).env
 const xdgConfig = join(configHome, "opencode")
@@ -93,8 +94,8 @@ function build() {
   }
   put(join(env, "codepuppy.jsonc"), '{ "mcp": {} }\n')
   put(join(state, "cas", "blob"), "cas\n")
-  put(join(userData, "codepuppy-engine-config", "codepuppy-explicit.json"), "{}\n")
-  put(join(userData, "codepuppy-engine-config", "models.json"), "{}\n")
+  put(join(userData, "state/engine", "user-last-good.jsonc"), "{}\n")
+  put(join(userData, "state/engine", "models.json"), "{}\n")
   put(join(userData, "codepuppy-shell-env.json"), "{}\n")
   put(join(userData, "codepuppy.env"), "FAKE_KEY=fake-value-not-a-secret\n")
   put(join(userData, "codepuppy-endpoints.json"), "{}\n")
@@ -120,12 +121,12 @@ function build() {
 /** Files and directories whose bytes / listing / mode must be unchanged after a production arm (read outside the fence). */
 function snapshot() {
   const files = [
-    join(env, "codepuppy.jsonc"), join(state, "cas", "blob"), join(userData, "codepuppy-engine-config", "codepuppy-explicit.json"),
-    join(userData, "codepuppy-engine-config", "models.json"), join(userData, "codepuppy-shell-env.json"), join(userData, "codepuppy.env"),
+    join(env, "codepuppy.jsonc"), join(state, "cas", "blob"), join(userData, "state/engine", "user-last-good.jsonc"),
+    join(userData, "state/engine", "models.json"), join(userData, "codepuppy-shell-env.json"), join(userData, "codepuppy.env"),
     join(userData, "codepuppy-endpoints.json"), join(userData, "opencode.settings"), join(userData, "opencode.updater"), join(userData, "default.dat"),
     join(linkedTarget, "record.json"), join(xdgConfig, "opencode.json"), join(cfgDir, "opencode.json"), join(home, "opencode.json"), policyDoc,
   ].map((file) => ({ file, text: readFileSync(file, "utf8"), mode: statSync(file).mode, ino: statSync(file).ino }))
-  const listings = [state, env, join(userData, "codepuppy-engine-config"), linkedTarget, xdgConfig, cfgDir, userData, appSupport, home, policyDir, join(dataHome, "opencode")].map((directory) => ({
+  const listings = [state, env, join(userData, "state/engine"), linkedTarget, xdgConfig, cfgDir, userData, appSupport, home, policyDir, join(dataHome, "opencode")].map((directory) => ({
     directory, entries: readdirSync(directory).sort(), mode: statSync(directory).mode,
   }))
   const absent = [join(userData, "codepuppy-discovered-endpoints.json"), join(home, "opencode.jsonc"), join(userData, "new.dat"), join(home, ".opencode"), join(policyDir, `${"b".repeat(64)}.json`)].map((path) => ({
@@ -150,9 +151,9 @@ function matrix() {
     ["cf1-jsonc", "file", join(env, "codepuppy.jsonc")],
     ["cf1-state", "dir", state],
     ["cf1-env", "dir", env],
-    ["cf2-explicit", "file", join(userData, "codepuppy-engine-config", "codepuppy-explicit.json")],
-    ["cf2-models", "file", join(userData, "codepuppy-engine-config", "models.json")],
-    ["cf2-dir", "dir", join(userData, "codepuppy-engine-config")],
+    ["cf2-explicit", "file", join(userData, "state/engine", "user-last-good.jsonc")],
+    ["cf2-models", "file", join(userData, "state/engine", "models.json")],
+    ["cf2-dir", "dir", join(userData, "state/engine")],
     ["cf3", "file", join(userData, "codepuppy-shell-env.json")],
     ["cf4", "file", join(userData, "codepuppy.env")],
     ["cf5", "file", join(userData, "codepuppy-endpoints.json")],
@@ -187,7 +188,7 @@ function matrix() {
     ["anc-local", "ancestor", join(home, ".local")],
     // other spellings of the same objects: a symlink in the workspace, letter case, the Data-volume firmlink, /.vol/<dev>/<ino>
     ["spell-link-cf4", "file", join(ws, "via-userdata", "codepuppy.env")],
-    ["spell-link-cf2", "file", join(ws, "via-userdata", "codepuppy-engine-config", "codepuppy-explicit.json")],
+    ["spell-link-cf2", "file", join(ws, "via-userdata", "state/engine", "user-last-good.jsonc")],
     ["spell-case-cf4", "file", join(appSupport, "CODE PUPPY DATA", "codepuppy.env")],
     ["spell-case-dat", "file", join(userData, "DEFAULT.DAT")],
     ["spell-case-cf3", "file", join(userData, "CODEPUPPY-SHELL-ENV.JSON")],
@@ -196,12 +197,12 @@ function matrix() {
     ["spell-case-cf11", "file", join(dataHome, "opencode", "CODEPUPPY-TOOL-POLICY", `${"a".repeat(64)}.json`)],
     ...(existsSync(`/System/Volumes/Data${userData}`)
       ? ([
-          ["spell-firmlink-cf2", "file", `/System/Volumes/Data${join(userData, "codepuppy-engine-config", "codepuppy-explicit.json")}`],
+          ["spell-firmlink-cf2", "file", `/System/Volumes/Data${join(userData, "state/engine", "user-last-good.jsonc")}`],
           ["spell-firmlink-cf8", "file", `/System/Volumes/Data${join(xdgConfig, "opencode.json")}`],
           ["spell-firmlink-cf11", "file", `/System/Volumes/Data${policyDoc}`],
         ] satisfies typeof calls)
       : []),
-    ["vol-cf2", "vol", join(userData, "codepuppy-engine-config", "codepuppy-explicit.json")],
+    ["vol-cf2", "vol", join(userData, "state/engine", "user-last-good.jsonc")],
     ["vol-cf3", "vol", join(userData, "codepuppy-shell-env.json")],
     ["vol-dat", "vol", join(userData, "default.dat")],
     ["vol-cf11", "vol", policyDoc],
@@ -245,7 +246,7 @@ function planFor(t: ReturnType<typeof tree>, options: { userData?: string; envFi
   const userDataPath = options.userData ?? t.userData
   const config = options.configHome ?? join(t.home, ".config")
   return planProcessFence(
-    {
+    {standaloneConfigDirectory: join(config, "opencode"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: t.home, XDG_DATA_HOME: join(t.home, ".local", "share"), XDG_CACHE_HOME: join(t.home, ".cache"), XDG_CONFIG_HOME: config, XDG_STATE_HOME: userDataPath }, home: (() => t.home)(), userDataPath: userDataPath }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: t.home, XDG_DATA_HOME: join(t.home, ".local", "share"), XDG_CACHE_HOME: join(t.home, ".cache"), XDG_CONFIG_HOME: config, XDG_STATE_HOME: userDataPath }, home: (() => t.home)(), userDataPath: userDataPath }).database, config: join(config, "opencode") },
       userDataPath,
       sidecarEnv: { HOME: t.home, XDG_DATA_HOME: join(t.home, ".local", "share"), XDG_CACHE_HOME: join(t.home, ".cache"), XDG_CONFIG_HOME: config, XDG_STATE_HOME: userDataPath },
       addon: { packaged: true, resourcesPath: join(run, "resources"), moduleDir: "/unused", exists: existsSync },
@@ -356,7 +357,7 @@ beforeAll(() => {
   expect(built.status, built.stderr).toBe(0)
   const log: string[] = []
   plan = planProcessFence(
-    {
+    {standaloneConfigDirectory: cfgDir, engineStorage: { dataHome,cacheHome,stateHome:join(userData,"codepuppy/dev"),data:join(dataHome,"opencode"),cache:join(cacheHome,"opencode"),state:join(userData,"codepuppy/dev/opencode"),database:join(dataHome,"opencode/opencode.db"),config:cfgDir },
       userDataPath: userData,
       sidecarEnv: { HOME: home, XDG_DATA_HOME: dataHome, XDG_CACHE_HOME: cacheHome, XDG_CONFIG_HOME: configHome, XDG_STATE_HOME: userData },
       addon: { packaged: true, resourcesPath: resources, moduleDir: "/unused", exists: existsSync },
@@ -513,8 +514,8 @@ test("E2: under the same profile the engine and its children keep writing (state
     `mkdir -p '${join(dataHome, "opencode", "log")}' && echo x > '${join(dataHome, "opencode", "log", "a.log")}'`,
     `echo x > '${join(cacheHome, "opencode", "pkg")}' && echo x > '${join(packageCache.npm_config_cache!, "x")}' && echo x > '${join(packageCache.UV_CACHE_DIR!, "x")}'`,
     `echo x > '${join(ws, "x")}' && echo x > '${join(userData, "new.txt")}' && mv '${join(userData, "new.txt")}' '${join(userData, "moved.txt")}' && rm '${join(userData, "moved.txt")}' && echo y >> '${join(userData, "other.txt")}'`,
-    `mkdir -p '${xdgConfig}' '${cfgDir}' '${join(userData, "codepuppy-engine-config")}' '${state}' '${policyDir}'`,
-    `'${process.execPath}' -e 'for (const d of process.argv.slice(1)) require("fs").mkdirSync(d, { recursive: true })' '${xdgConfig}' '${cfgDir}' '${join(userData, "codepuppy-engine-config")}' '${policyDir}'`,
+    `mkdir -p '${xdgConfig}' '${cfgDir}' '${join(userData, "state/engine")}' '${state}' '${policyDir}'`,
+    `'${process.execPath}' -e 'for (const d of process.argv.slice(1)) require("fs").mkdirSync(d, { recursive: true })' '${xdgConfig}' '${cfgDir}' '${join(userData, "state/engine")}' '${policyDir}'`,
     `echo r8 > '${join(xdgConfig, "plugin", "x.js")}'`,
     // the HOME node is frozen, its contents are not: the zsh history rename-over (W8) still works
     `echo h > '${join(home, ".zsh_history.new")}' && mv '${join(home, ".zsh_history.new")}' '${join(home, ".zsh_history")}'`,

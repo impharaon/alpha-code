@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -30,6 +31,7 @@ beforeEach(() => {
   process.env.CODEPUPPY_GLOBAL_DIR = codepuppyGlobal
   process.env.CODEPUPPY_OPENCODE_HOME = join(temporary, "opencode-home")
   process.env.OPENCODE_CONFIG_DIR = join(temporary, "xdg")
+  configureMainEngineStorage(join(temporary, "xdg"), join(temporary, "xdg"))
 })
 
 afterEach(() => {

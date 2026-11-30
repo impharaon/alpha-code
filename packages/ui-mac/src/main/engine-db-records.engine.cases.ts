@@ -55,7 +55,7 @@ describeDarwin("引擎库里植入的三类记录不放行、不装载(真引擎
       // SPEC-engine-config-fence slice ②: the production protected set (production planner step: real paths, pre-created
       // directories), over this engine's own userData, state root and global configuration directory
       configFence: planConfigFence(
-        { userDataPath: host.userData, appStateRoot: path.dirname(path.dirname(codepuppyGlobalRoot)), codepuppyGlobalRoot, engineConfigDirectory: host.slot.configDirectory, roots },
+        {standaloneConfigDirectory: host.slot.configDirectory,  userDataPath: host.userData, appStateRoot: path.dirname(path.dirname(codepuppyGlobalRoot)), codepuppyGlobalRoot, engineConfigDirectory: host.slot.configDirectory, roots },
         { realpath: (p) => fs.realpathSync.native(p), mkdirp: (p) => void fs.mkdirSync(p, { recursive: true }) },
       ).configFence,
       // SPEC-stored-credentials-fence:生产 profile 同样带 C1(这台引擎自己的凭据存放点,生产计划器那一步落真实路径)

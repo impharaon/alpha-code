@@ -386,8 +386,8 @@ function publishOfficeManifest(officeMcpManifest: string) {
   __resetCodePuppyBootstrapForTests()
   publishCodePuppyBootstrap(
     parseCodePuppyBootstrap({
-      v: 1,
-      paths: { userData: ROOT, globalRoot: ROOT, initialDirectory: ROOT, database: ":memory:", engineConfigDirectory: ROOT, officeMcpManifest },
+      v: 2,
+      paths: { userData: ROOT, globalRoot: ROOT, initialDirectory: ROOT, database: ":memory:", engineConfigDirectory: ROOT, engineStorage: { dataHome: ROOT, cacheHome: ROOT, stateHome: ROOT, data: ROOT, cache: ROOT, state: ROOT, database: ":memory:", config: ROOT }, standaloneConfigDirectory: ROOT, officeMcpManifest },
       // G2 / G3 fields are required in every document; this one carries no cloud MCP, no policy account, no egress proxy,
       // the desktop's default engine toggles, no factory skills, the default ask deadline and every switch off.
       platform: { credentialRef: `{file:${path.join(ROOT, "codepuppy-secrets", "CODEPUPPY_API_KEY")}}` },

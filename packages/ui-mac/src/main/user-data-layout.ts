@@ -14,6 +14,8 @@ export const USER_DATA_LAYOUT = {
   mcpSecrets: "codepuppy-mcp-secrets",
   behavior: "codepuppy-behavior.md",
   identity: "codepuppy-identity.md",
+  engineState: "state/engine",
+  migrations: "state/migrations",
   engineConfig: "codepuppy-engine-config",
   endpoints: "codepuppy-endpoints.json",
   discoveredEndpoints: "codepuppy-discovered-endpoints.json",

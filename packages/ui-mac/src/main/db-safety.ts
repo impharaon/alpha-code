@@ -8,7 +8,7 @@
 //   - 水位表  ⇔ packages/core/src/database/migration.ts(migration(id TEXT PRIMARY KEY);
 //     applyOnly 不检查未知 id —— 本守卫存在的原因)
 
-import { join } from "node:path"
+import { isAbsolute, join } from "node:path"
 import { sqliteBinary } from "./platform"
 
 export const BACKUP_KEEP = 5
@@ -44,7 +44,7 @@ export function resolveDbPath(opts: {
   const override = opts.env.OPENCODE_DB
   if (override) {
     if (override === ":memory:") return { path: null, reason: "OPENCODE_DB=:memory:(测试态)" }
-    if (override.startsWith("/")) return { path: override, reason: "OPENCODE_DB 绝对路径覆盖" }
+    if (isAbsolute(override)) return { path: override, reason: "OPENCODE_DB 绝对路径覆盖" }
     return { path: join(dataDir, override), reason: "OPENCODE_DB 相对路径覆盖" }
   }
   return { path: join(dataDir, "opencode.db"), reason: "packaged 默认(prod/beta 无后缀)" }

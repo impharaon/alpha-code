@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 // REQ-128 `#698` —— Bundle **update** 的生产路径闸:add / remove / replace 三种变化各走一遍
 // 真 admission → 真 `runExtensionTransaction` → 真 V3 账本。
 //
@@ -55,6 +56,7 @@ beforeEach(() => {
   userData = join(tmp, "user-data")
   mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root
+  configureMainEngineStorage(userData, join(userData,"state/engine/engine-global"))
 })
 
 afterEach(() => {

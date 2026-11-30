@@ -78,13 +78,10 @@ describe("Alpha Settings ownership ratchets", () => {
     }
   })
 
-  test("Tauri migration rejects the reserved Settings authority before generic writes", async () => {
-    const source = await migration.text()
-    const guard = source.indexOf("isRendererSettingsAuthorityTarget(filename, key)")
-    const write = source.indexOf("target.set(key, value)")
-    expect(guard).toBeGreaterThan(-1)
-    expect(write).toBeGreaterThan(guard)
-    expect(source).toContain("tauri migration: skipped reserved default.dat/settings.v3")
+  test("Tauri migration is retired so no second Settings import path exists", async () => {
+    expect(await migration.exists()).toBe(false)
+    const source = await Bun.file(join(root, "src/main/index.ts")).text()
+    expect(source).not.toContain('from "./migrate"')
   })
 
   test("#1550 AC2 / 新外壳:设置页铺在常驻顶栏与窄轨之外,不会落在 macOS 红绿灯下,也不画退出键", async () => {

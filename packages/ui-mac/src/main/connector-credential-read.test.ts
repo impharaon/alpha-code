@@ -18,6 +18,7 @@ const logged: string[] = []
 beforeEach(() => {
   base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "cp-connector-read-")))
   userData = path.join(base, "userData")
+  fs.mkdirSync(path.join(userData,"state"),{recursive:true})
   token = path.join(userData, "codepuppy-mcp-secrets", "alpha", "v-0000aaaa", "TOKEN")
   fs.mkdirSync(path.dirname(token), { recursive: true })
   fs.writeFileSync(token, "FAKE-CRED-alpha")

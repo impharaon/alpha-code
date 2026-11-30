@@ -1,3 +1,4 @@
+import { engineStoragePaths } from "./engine-paths"
 // Extension Hub file installer (main process) — REQ-018 T2 rework. User-authored / catalog skills
 // and agents now land in the ALPHA truth root (`<current-environment-root>/{skills,agents}` for global scope,
 // `<project>/.codepuppy/...` for project scope) and reach the engine through the `.opencode` symlink
@@ -32,11 +33,7 @@ import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 export type FsResult = { ok: true; files?: string[] } | { ok: false; reason: string }
 
 function opencodeConfigDir(): string {
-  // REQ-017:与 ext-config.userConfigDir / 上游 core/global.ts 同规则(OPENCODE_CONFIG_DIR >
-  // XDG_CONFIG_HOME/opencode > ~/.config/opencode)。REQ-018 起仅用于 legacy 逃生根(见下)。
-  if (process.env.OPENCODE_CONFIG_DIR) return process.env.OPENCODE_CONFIG_DIR
-  if (process.env.XDG_CONFIG_HOME) return path.join(process.env.XDG_CONFIG_HOME, "opencode")
-  return path.join(os.homedir(), ".config", "opencode")
+  return engineStoragePaths().config
 }
 
 // REQ-018 逃生阀:置 1 回到旧行为(写共享 XDG 根,不桥接、不记账)。

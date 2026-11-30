@@ -1,3 +1,4 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { testEgressDial } from "../../test-component/egress-upstream-fixture"
 import { afterAll, beforeAll, expect, mock, test } from "bun:test"
 import { EventEmitter } from "node:events"
@@ -28,6 +29,7 @@ class Child extends EventEmitter {
   kill() { queueMicrotask(() => this.emit("exit", 0)) }
 }
 mockElectron(() => ({ app: { isPackaged: false, on: () => {}, off: () => {}, getPath: () => userDataPath, getVersion: () => "test" }, utilityProcess: { fork: () => new Child() }, BrowserWindow: class {}, dialog: {}, ipcMain: { handle: () => {} } }))
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mock.module("./logging", () => ({ getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {} }), write: () => {}, rotateServerLogs: () => {} }))
 mock.module("./store", () => ({ getStore: () => ({ get: () => null, set: () => {}, delete: () => {} }) }))
 mock.module("./codepuppy-keychain-backend", () => ({ keychainBackend: () => undefined }))

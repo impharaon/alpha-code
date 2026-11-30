@@ -1,3 +1,4 @@
+import { engineGlobalConfigDirectory } from "./engine-paths"
 // `#1381`(`#1383` 基线 §四 子票 4)—— 远程 MCP 服务器从真源派生的**端到端**判据,与 custom-provider-derivation.test.ts 同形:
 //   正样本:真源里有一条远程 MCP ⇒ ①它的地址进了这一代放行集合;②引擎拿到的配置里有这条连接器(完整 type / url / headers,enabled:true)。
 //   反样本(承重):往 codepuppy.jsonc 写一条 `type:"remote"` 的 MCP ⇒ **既不进放行集合,也不被引擎当成已治理的连接器启用**(注入面里是
@@ -71,7 +72,7 @@ beforeAll(() => {
   truthPath = path.join(stateRoot, "mcp-servers", "dev.json")
   codepuppyJsonc = path.join(envRoot, "codepuppy.jsonc")
   xdgConfigHome = path.join(root, "xdg-config")
-  xdgUserGlobal = path.join(xdgConfigHome, "opencode", "config.json")
+  xdgUserGlobal = path.join(engineGlobalConfigDirectory(userData), "config.json")
   for (const dir of [userData, envRoot, path.dirname(xdgUserGlobal), path.join(root, "dot-opencode"), path.join(root, "xdg-data"), path.join(root, "home"), path.join(root, "proj")])
     fs.mkdirSync(dir, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = envRoot

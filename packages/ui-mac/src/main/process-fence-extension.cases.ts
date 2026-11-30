@@ -56,7 +56,7 @@ beforeAll(() => {
     workspaces: [A], codepuppyGlobalRoot: join(run, "state"), userDataPath: join(run, "userData"),
     stateHome: join(run, "userData"), roots, egressProxyPort: 59999,
     configFence: planConfigFence(
-      { userDataPath: join(run, "userData"), appStateRoot: join(run, "state"), codepuppyGlobalRoot: join(run, "state", "env", "dev"), engineConfigDirectory: join(roots.configHome, "opencode"), roots },
+      {standaloneConfigDirectory: join(roots.configHome, "opencode"),  userDataPath: join(run, "userData"), appStateRoot: join(run, "state"), codepuppyGlobalRoot: join(run, "state", "env", "dev"), engineConfigDirectory: join(roots.configHome, "opencode"), roots },
       { realpath: (p) => realpathSync.native(p), mkdirp: (p) => void mkdirSync(p, { recursive: true }) },
     ).configFence,
     // SPEC-stored-credentials-fence:生产 profile 同样带 C1(生产计划器那一步落真实路径)

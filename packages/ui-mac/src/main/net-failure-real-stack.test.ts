@@ -1,3 +1,5 @@
+import { resolveEngineStoragePaths } from "./engine-paths"
+import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
 import { testEgressDial } from "../../test-component/egress-upstream-fixture"
 // `#1572` AC4 —— 引擎在错误被压成一段文本之前取层,对着**真运行时**钉住(#1662 起是 OpenCode 2):
 //   · Electron 内嵌 node(= 出货 sidecar 的 utilityProcess 运行时;Node 自带的 undici 由 http.setGlobalProxyFromEnv 接上代理)。
@@ -201,7 +203,7 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
     const input: DriverInput = {
       engine: engineBundle,
       password: PASSWORD,
-      bootstrap: buildCodePuppyBootstrap({
+      bootstrap: buildCodePuppyBootstrap({standaloneConfigDirectory: join(scratch, "engine-config"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { CODEPUPPY_BASE_URL: `http://127.0.0.1:${llmPort}/v1` }, home: scratch, userDataPath: userData }), database: join(scratch, "engine.db"), config: join(scratch, "engine-config") },
         userDataPath: userData,
         globalRoot: globalDir,
         userConfig: join(globalDir, "codepuppy.jsonc"),
@@ -218,7 +220,7 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
       }),
     }
     // SPEC-engine-config-fence BR-03:显式文件、模型底表与种子由 main 在 fork 前按同一份启动文档写(驱动扮演的 sidecar 只读)
-    writeEngineConfigForFork(input.bootstrap as Parameters<typeof writeEngineConfigForFork>[0])
+    writeEngineConfigForFork(input.bootstrap as Parameters<typeof writeEngineConfigForFork>[0], readCredentialTable(credentialStores({ userDataPath: (input.bootstrap as Parameters<typeof writeEngineConfigForFork>[0]).paths.userData })), normalizeEngineConfigDocument)
     // SPEC-stored-credentials-fence T1:main 在 start 消息里交给 sidecar 的整表(生产读法)
     input.credentials = readCredentialTable(credentialStores({ userDataPath: userData }))
     engine = spawn(electron, [join(driverDir, "engine-driver.js"), JSON.stringify(input)], { cwd: workspace, env, stdio: ["ignore", "pipe", "pipe"] })

@@ -1,3 +1,4 @@
+import { resolveEngineStoragePaths } from "../../src/main/engine-paths"
 // `#1669`(独立审计发现 C):安装包里的引擎,终端开得出、文件监听收得到、文件搜索答得出 —— 对着**打好的包**量,不对着源码目录。
 //
 // 引擎包的原生资源(node-pty 的 pty.node 与 spawn-helper、parcel watcher、FFI 的 .node …)由前导代码按引擎 chunk 的
@@ -81,7 +82,7 @@ describeDarwin("`#1669` 安装包里的引擎原生资源:终端 / 文件监听 
     const input: DriverInput = {
       app: APP,
       password: PASSWORD,
-      bootstrap: buildCodePuppyBootstrap({
+      bootstrap: buildCodePuppyBootstrap({standaloneConfigDirectory: join(scratch, "engine-config"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: {}, home: scratch, userDataPath: join(scratch, "userdata") }), database: join(scratch, "engine.db"), config: join(scratch, "engine-config") },
         userDataPath: join(scratch, "userdata"),
         globalRoot: join(scratch, "codepuppy-state", "env", "dev"),
         userConfig: join(scratch, "codepuppy-state", "env", "dev", "codepuppy.jsonc"),

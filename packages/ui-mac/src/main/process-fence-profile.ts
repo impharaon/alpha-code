@@ -127,6 +127,7 @@ export function configFenceLocations(input: {
   codepuppyGlobalRoot: string
   /** server.ts 交给启动文档的同一个值(engineGlobalConfigDirectory:OPENCODE_CONFIG_DIR 或 <XDG_CONFIG_HOME>/opencode)。 */
   engineConfigDirectory: string
+  standaloneConfigDirectory: string
   configHome: string
   home: string
   /** 引擎的数据根(resolveEngineRoots 的 dataHome:`XDG_DATA_HOME` 或 `~/.local/share`);CF-11 在它的 `opencode/` 之下。 */
@@ -135,11 +136,11 @@ export function configFenceLocations(input: {
   envFile?: string
 }): ConfigFenceLocation[] {
   const inUserData = (name: string) => join(input.userDataPath, name)
-  const configDirectories = [...new Set([resolve(input.engineConfigDirectory), resolve(input.configHome, "opencode")])]
+  const configDirectories = [...new Set([resolve(input.engineConfigDirectory), resolve(input.standaloneConfigDirectory), resolve(input.configHome, "opencode")])]
   return [
     { kind: "subpath", path: input.appStateRoot }, // CF-1 Code Puppy 状态根
     { kind: "subpath", path: input.codepuppyGlobalRoot }, // CF-1 当前环境根
-    { kind: "subpath", path: inUserData(USER_DATA_LAYOUT.engineConfig) }, // CF-2 显式文件与模型底表
+    { kind: "subpath", path: inUserData(USER_DATA_LAYOUT.engineState) }, // CF-2 显式文件与模型底表
     { kind: "literal", path: inUserData(USER_DATA_LAYOUT.shellEnv) }, // CF-3
     { kind: "literal", path: inUserData(USER_DATA_LAYOUT.envFile) }, // CF-4
     ...(input.envFile ? [{ kind: "literal" as const, path: resolve(input.envFile) }] : []), // CF-4 $CODEPUPPY_ENV_FILE
@@ -149,7 +150,7 @@ export function configFenceLocations(input: {
     { kind: "literal", path: inUserData(SETTINGS_STORE) }, // CF-7
     { kind: "literal", path: inUserData(UPDATER_STORE) }, // CF-7
     { kind: "dat-files", dir: input.userDataPath }, // CF-7 界面设置存储 *.dat
-    ...configDirectories.map((path) => ({ kind: "subpath" as const, path })), // CF-8
+    ...configDirectories.map((path) => ({ kind: "subpath" as const, path, ...(path !== resolve(input.engineConfigDirectory) ? { neverCreate: true as const } : {}) })), // CF-8
     { kind: "subpath", path: join(input.home, ".opencode"), neverCreate: true }, // CF-9 整个 ~/.opencode(应用从不建它,计划器不预建)
     { kind: "literal", path: join(input.home, "opencode.json") }, // CF-10
     { kind: "literal", path: join(input.home, "opencode.jsonc") }, // CF-10

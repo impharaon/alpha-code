@@ -1,3 +1,6 @@
+import { resolveEngineStoragePaths } from "./engine-paths"
+import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
+import { readCredentialTable } from "./codepuppy-secret-files"
 // REQ-159 (`#1321`) · AC1 + AC2 —— **真引擎 + 真 ext + 生产计划器 + 生产 .node**,三类真消费方越界写 0 落盘。
 // `#1662`(OpenCode 2):引擎换成嵌入式 OpenCode 2 —— `test-fixtures/process-fence/engine-embed-driver.ts` 在 bun 下跑
 // `engine/engine-embed.ts`(与打包进 dist-engine 的同一个入口),顺序照出货 sidecar:围栏 preload 先于任何模块装载 → 生产
@@ -96,12 +99,12 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
     const { reconcileSkillsDerivation } = await import("./ext-receipt-v2")
     expect(reconcileSkillsDerivation(globalRoot)).toEqual({ ok: true })
     // SPEC-engine-config-fence BR-03:显式文件、模型底表与种子由 main 在 fork 前写(驱动扮演 sidecar,只读);启动文档与驱动发布的那一份同形
-    writeEngineConfigForFork(testBootstrap({ globalRoot, userData, extPlugin: extDir, extBundledManifest: join(extDir, "bundled-tools.json"), engineConfigDirectory: join(home, ".config", "opencode") }))
+    writeEngineConfigForFork(testBootstrap({ globalRoot, userData, extPlugin: extDir, extBundledManifest: join(extDir, "bundled-tools.json"), engineConfigDirectory: join(home, ".config", "opencode") }), readCredentialTable(credentialStores({ userDataPath: (testBootstrap({ globalRoot, userData, extPlugin: extDir, extBundledManifest: join(extDir, "bundled-tools.json"), engineConfigDirectory: join(home, ".config", "opencode") })).paths.userData })), normalizeEngineConfigDocument)
     spawnSync("git", ["init", "-q"], { cwd: ws })
     // ③ 生产 .node(现编,烤 buildId)与生产计划器(真试编译)。
     addon = buildFenceAddon({ out: join(iso, "resources", "codepuppy-fence", "codepuppy_fence.node"), buildId: `ac1321-engine-${Date.now()}` }).out
     const plan = planProcessFence(
-      {
+      {standaloneConfigDirectory: join(home, ".config", "opencode"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home, XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: userData }, home: (() => home)(), userDataPath: userData }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home, XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: userData }, home: (() => home)(), userDataPath: userData }).database, config: join(home, ".config", "opencode") },
         userDataPath: userData,
         sidecarEnv: { HOME: home, XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: userData },
         addon: { packaged: true, resourcesPath: join(iso, "resources"), moduleDir: "/unused", exists: existsSync },

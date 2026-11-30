@@ -44,20 +44,6 @@ export type ReconcileOutcome =
   | { skipped: true; reason: string }
   | { skipped: false; migrated: boolean; added: string[]; bailedOut?: string }
 
-/** Mirror ext-config userConfigDir()/userConfigPath() for the shared XDG provider domain. */
-function xdgConfigPath(): string {
-  const dir = process.env.OPENCODE_CONFIG_DIR
-    ? process.env.OPENCODE_CONFIG_DIR
-    : process.env.XDG_CONFIG_HOME
-      ? path.join(process.env.XDG_CONFIG_HOME, "opencode")
-      : path.join(os.homedir(), ".config", "opencode")
-  const jsonc = path.join(dir, "opencode.jsonc")
-  const json = path.join(dir, "opencode.json")
-  if (fs.existsSync(jsonc)) return jsonc
-  if (fs.existsSync(json)) return json
-  return jsonc
-}
-
 function legacyOpencodePath(): string {
   const dir = opencodeHomeDir()
   const jsonc = path.join(dir, "opencode.jsonc")
@@ -130,7 +116,6 @@ export function reconcileEngineConfigTruth(log?: Logger, opts?: ReconcileOptions
   }
   const truth = codepuppyJsoncPath()
   const legacyFile = legacyOpencodePath()
-  const xdgFile = xdgConfigPath()
 
   const existingRead = readJsonc(truth)
   if (existingRead.status === "unreadable") {
@@ -141,11 +126,7 @@ export function reconcileEngineConfigTruth(log?: Logger, opts?: ReconcileOptions
   }
   const existing = existingRead.status === "ok" ? existingRead.value : undefined
   const legacyRead = readJsonc(legacyFile)
-  const xdgRead = readJsonc(xdgFile)
-  if (xdgRead.status === "unreadable")
-    log?.warn(`[req059] XDG config unreadable — provider domain not lifted this launch: ${xdgRead.reason}`)
   const legacy = legacyRead.status === "ok" ? legacyRead.value : undefined
-  const xdg = xdgRead.status === "ok" ? xdgRead.value : undefined
 
   // Ownership judgement only gates the legacy ~/.opencode MIGRATION (alpha wrote it wholesale) — NOT the
   // skills.paths injection below. Critical: a bail-out (e.g. an mcp without a receipt) must NOT block
@@ -177,9 +158,8 @@ export function reconcileEngineConfigTruth(log?: Logger, opts?: ReconcileOptions
   }
 
   // XDG provider domain is lifted only when we're not bailing out (bail = leave the legacy world intact).
-  const xdgProvider = !bailedOut && xdg && "provider" in xdg ? { provider: xdg.provider } : undefined
 
-  const plan = planConfigMerge(existing, legacyToMerge, xdgProvider)
+  const plan = planConfigMerge(existing, legacyToMerge, undefined)
   // T3:全局 skills 经 skills.paths(文件通道生效)发现当前环境 skills —— 恒定注入(非迁移物,独立于
   // ownership bail),使桥退役后引擎仍能发现**用户装的**技能。幂等。
   const skillsAdded = ensureSkillsPath(plan.merged, codepuppySkillsDir())

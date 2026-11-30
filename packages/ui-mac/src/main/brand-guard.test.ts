@@ -1,3 +1,4 @@
+import { APP_IDS, LEGACY_APP_IDS } from "./user-data-migration"
 // [ac#1160] REQ-139 品牌守卫 —— 两半,判据都是**有限坐标清单**(不用「不再出现旧名」这种无界判据):
 //
 // ① AC5 身份面冻结:五组身份字面量逐字冻结。display rename 不许碰它们 ——
@@ -30,9 +31,9 @@ describe("AC5 身份面冻结 — 五组字面量逐字未变", () => {
     expect(src).toContain(
       'const APP_NAMES: Record<string, string> = {\n  dev: "Code Puppy Dev",\n  beta: "Code Puppy Beta",\n  prod: "Code Puppy",\n}',
     )
-    expect(src).toContain(
-      'const APP_IDS: Record<string, string> = {\n  dev: "ai.opencode.desktop.dev",\n  beta: "ai.opencode.desktop.beta",\n  prod: "ai.opencode.desktop",\n}',
-    )
+    expect(APP_IDS).toEqual({ prod: "com.tide.codepuppy", beta: "com.tide.codepuppy.beta", dev: "com.tide.codepuppy.dev" })
+    expect(LEGACY_APP_IDS).toEqual({ prod: "ai.opencode.desktop", beta: "ai.opencode.desktop.beta", dev: "ai.opencode.desktop.dev" })
+    expect(src).toContain('app.isPackaged ? APP_IDS[CHANNEL] : APP_IDS.dev')
     expect(src).toContain(
       "const electronAppName = app.isPackaged ? APP_NAMES[CHANNEL] : APP_NAMES.dev\n  app.setName(electronAppName)",
     )

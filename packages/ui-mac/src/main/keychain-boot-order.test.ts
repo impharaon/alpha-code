@@ -115,6 +115,13 @@ describe("迁移接线顺序 (ac#1571 §5.3 / AC3 / AC6 / R21-3)", () => {
   })
 })
 
+test("S14 stage boundary mutations reject early 1b and late asynchronous migration", () => {
+  const early = replaceOnce(INDEX_SOURCE, "finishUserDataMigration({", "omittedFinish({")
+  expect(migrationOrderViolations(early).join("\n")).toContain("finishUserDataMigration")
+  const late = replaceOnce(INDEX_SOURCE, "migrateEngineData({", "omittedData({")
+  expect(migrationOrderViolations(late).join("\n")).toContain("migrateEngineData")
+})
+
 // ── 别名闸 ────────────────────────────────────────────────────────────────────────────────
 // 上面两组判据按标识符名认「会碰钥匙串 / Cookie 库的代码」。`import { session as s } from "electron"` 之后
 // 写 `s.defaultSession`,名字就对不上了 —— 所以点名的标识符在 index.ts 的任何 import 里都不许起别名
@@ -169,6 +176,11 @@ function migrationOrderViolations(source: string): string[] {
     "app.requestSingleInstanceLock",
     "app.setName",
     "preferAppEnv",
+    "prepareUserDataMigration",
+    "finishUserDataMigration",
+    "migrateEngineData",
+    "runNamingMigrationBoot",
+    "spawnLocalServer",
     "runNamingMigrationDbStep",
     "runKeychainRenameStep",
     "app.whenReady",
@@ -189,6 +201,9 @@ function migrationOrderViolations(source: string): string[] {
   for (const ref of references.filter((r) => r.pos < rename && BEFORE_RENAME_FORBIDDEN.has(r.text)))
     out.push(`改名步之前引用了 ${ref.text}(index.ts:${lineOf(ref.pos)})`)
 
+  if (!(at("app.requestSingleInstanceLock") < at("prepareUserDataMigration") && at("prepareUserDataMigration") < at("runNamingMigrationBoot"))) out.push("1a 必须在锁之后、改名器之前")
+  if (!(rename < at("finishUserDataMigration") && at("finishUserDataMigration") < firstYield)) out.push("1b 必须在钥匙串之后、首个 yield 之前")
+  if (!(firstYield < at("migrateEngineData") && at("migrateEngineData") < at("spawnLocalServer"))) out.push("异步 DB 迁移必须在首个 yield 之后、fork 之前")
   // ②
   const ready = at("app.whenReady")
   const settle = at("settleNamingMigration")

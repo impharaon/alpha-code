@@ -1,3 +1,4 @@
+import type { EngineStoragePaths } from "@opencode/util/codepuppy-bootstrap"
 import { requestSidecarStop } from "./sidecar-stop"
 import { createPluginSessionRequester, watchPluginSessionNotifications } from "./plugin-session-lifecycle"
 import type { CodePuppySidecarHost } from "./hub-view"
@@ -30,8 +31,8 @@ import { fileURLToPath } from "node:url"
 import * as electronNs from "electron"
 import type { Details } from "electron"
 import { resolveExtPluginPath } from "./codepuppy-ext-plugin"
-import { engineDatabasePath, engineGlobalConfigDirectory } from "./engine-paths"
-import { engineDataDirectory, foreignOpenCodeData, legacyCredentialImportRefusal } from "./engine-legacy-credentials"
+import { engineGlobalConfigDirectory, resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "./engine-paths"
+import { legacyCredentialImportRefusal } from "./engine-legacy-credentials"
 import { CHANNEL } from "./constants"
 import { getAuthIdentityTag } from "./codepuppy-auth"
 import { noteRelayFailureSignal, preferredEndpoints, relayConfigured } from "./codepuppy-endpoints"
@@ -330,7 +331,7 @@ const packageManagerUserEnvironments = new Map<string, { xdgCacheHome: string | 
 function capturePackageManagerUserEnvironment(userDataPath: string, source: Record<string, string | undefined>) {
   const known = packageManagerUserEnvironments.get(userDataPath)
   if (known) return known
-  const exported = usableExportedPaths({ env: source, home: homedir(), log: (line) => getLogger()?.warn(line) })
+  const exported = usableExportedPaths({ env: source, home: homedir(), log: () => {} })
   const snapshot = Object.freeze({ xdgCacheHome: exported.env.XDG_CACHE_HOME || null, bunInstall: source.BUN_INSTALL || null })
   packageManagerUserEnvironments.set(userDataPath, snapshot)
   return snapshot
@@ -340,6 +341,8 @@ function capturePackageManagerUserEnvironment(userDataPath: string, source: Reco
 type PlannedFence = ProcessFenceStartInput & { workspaces?: readonly string[]; newPaths?: readonly string[]; configFenceRoots?: readonly string[]; fixedWritable?: readonly ProcessFenceWriteRule[]; eligibility?: WorkspaceDirectoryInput; cacheEnv?: Readonly<Record<string, string>>; refreshGoEnvironment?: () => Promise<Readonly<Record<string, string>>>; cancelGoQuery?: () => void; homebrewInstallations?: readonly HomebrewInstallation[]; configFence?: ProcessFencePlan["configFence"]; roots?: ProcessFencePlan["roots"] }
 
 type ProductionFenceInput = {
+  engineStorage: EngineStoragePaths
+  standaloneConfigDirectory: string
   userDataPath: string
   sidecarEnv: Record<string, string>
   egressProxyPort: number | undefined
@@ -375,10 +378,11 @@ export function preplanConfigFenceRoots(input: { env: Record<string, string | un
     userDataPath: input.userDataPath,
     appStateRoot: input.appStateRoot,
     codepuppyGlobalRoot: input.codepuppyGlobalRoot,
-    engineConfigDirectory: engineGlobalConfigDirectory(exported.env, exported.home),
+    engineConfigDirectory: engineGlobalConfigDirectory(input.userDataPath),
+    standaloneConfigDirectory: standaloneOpenCodeConfigDirectory(exported.env, exported.home),
     configHome: resolveEngineRoots(exported.env, exported.home).configHome,
     home: exported.home,
-    dataHome: resolveEngineRoots(exported.env, exported.home).dataHome,
+    dataHome: resolveEngineStoragePaths({ packaged: electronNs.app.isPackaged, channel: CHANNEL, env: exported.env, home: exported.home, userDataPath: input.userDataPath }).dataHome,
   }).flatMap((rule) => (rule.kind === "subpath" ? [rule.path] : []))
 }
 
@@ -391,7 +395,7 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
   const info = tryGetCodePuppyEnvironment()
   if (!info) throw new Error("package manager cache: application environment not initialized")
   const exported = usableExportedPaths({ env: input.sidecarEnv, home: homedir(), log: (line) => getLogger()?.warn(line) })
-  const roots = resolveEngineRoots(exported.env, exported.home)
+  const roots = { ...resolveEngineRoots(exported.env, exported.home), dataHome: input.engineStorage.dataHome, cacheHome: input.engineStorage.cacheHome }
   const userEnvironment = packageManagerUserEnvironments.get(input.userDataPath) ?? { xdgCacheHome: exported.env.XDG_CACHE_HOME || null, bunInstall: input.sidecarEnv.BUN_INSTALL || null }
   const locationInput = { platform: "darwin" as const, goInstallBin: null, xdgCacheHome: userEnvironment.xdgCacheHome, bunInstall: userEnvironment.bunInstall, home: roots.home, userDataPath: input.userDataPath, configHome: roots.configHome,
     appData: electronNs.app.getPath("appData"), localAppData: join(roots.home, "Library", "Caches"), truthPath: writableLocationTruthPath(info.casBaseRoot, info.environment),
@@ -414,6 +418,8 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
       carriedWorkspaces: input.carriedWorkspaces,
       carriedNewPaths: input.carriedNewPaths,
       engineConfigDirectory: input.engineConfigDirectory,
+      engineStorage: input.engineStorage,
+      standaloneConfigDirectory: input.standaloneConfigDirectory,
       ...(input.envFile ? { envFile: input.envFile } : {}),
       // DESIGN-stored-credentials-fence §4.5:C1 的存放点与 T1 / P / T2 的表同一份清单
       homebrewFence, credentialStores: mainCredentialStores(input.userDataPath),
@@ -467,7 +473,7 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
   const plan = makePlan([...protectedInstallations, ...helperProtection, ...runtimeProtection], userLocations.rules)
   const cancellation = new AbortController()
   // The Go query and main's own helper commands run under this generation's profile and command environment.
-  const generation: ShellProbeFenceContext = { profile: plan.profile, env: originalEnv, roots: { ...roots, stateHome: plan.roots.stateHome, engineConfigDirectory: input.engineConfigDirectory } }
+  const generation: ShellProbeFenceContext = { trustedRoots: { ...process.env }, profile: plan.profile, env: originalEnv, roots: { ...roots, stateHome: plan.roots.stateHome, engineConfigDirectory: input.engineConfigDirectory } }
   useGenerationFence(generation)
   let target: Awaited<ReturnType<typeof queryGoInstallTarget>> = null
   let projected = caches
@@ -529,13 +535,13 @@ export function setDefaultServerUrl(url: string | null) {
   getStore().delete(DEFAULT_SERVER_URL_KEY)
 }
 
-export function resolveShellProbeRoots(input: { env: Record<string, string | undefined>; home: string; userDataPath: string }): Pick<ShellProbeFenceContext, "roots" | "env" | "defaults"> {
+export function resolveShellProbeRoots(input: { env: Record<string, string | undefined>; home: string; userDataPath: string }): Pick<ShellProbeFenceContext, "roots" | "env" | "trustedRoots"> & { engineStorage: EngineStoragePaths; standaloneConfigDirectory: string } {
   const exported = usableExportedPaths({ env: input.env, home: input.home, log: (line) => getLogger()?.warn(line) })
-  const roots = resolveEngineRoots(exported.env, exported.home)
-  const stateHome = exported.env.XDG_STATE_HOME || input.userDataPath
-  const engineConfigDirectory = engineGlobalConfigDirectory(exported.env, exported.home)
-  const defaults = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_CONFIG_DIR"].filter((key) => !exported.env[key])
-  return { roots: { ...roots, stateHome, engineConfigDirectory }, defaults, env: {
+  const engineStorage = resolveEngineStoragePaths({ packaged: electronNs.app.isPackaged, channel: CHANNEL, env: exported.env, home: exported.home, userDataPath: input.userDataPath })
+  const roots = { ...resolveEngineRoots(exported.env, exported.home), dataHome: engineStorage.dataHome, cacheHome: engineStorage.cacheHome }
+  const stateHome = engineStorage.stateHome
+  const engineConfigDirectory = engineStorage.config
+  return { roots: { ...roots, stateHome, engineConfigDirectory }, trustedRoots: { ...input.env }, engineStorage, standaloneConfigDirectory: standaloneOpenCodeConfigDirectory(exported.env, exported.home), env: {
     ...minimalProbeEnv(exported.env), HOME: roots.home,
     XDG_CONFIG_HOME: roots.configHome, XDG_DATA_HOME: roots.dataHome, XDG_CACHE_HOME: roots.cacheHome, XDG_STATE_HOME: stateHome,
     OPENCODE_CONFIG_DIR: engineConfigDirectory,
@@ -554,7 +560,7 @@ export async function prepareShellProbeFence(): Promise<ShellProbeFenceContext> 
   const snapshot = resolveShellProbeRoots({ env: { ...process.env }, home: homedir(), userDataPath })
   const port = process.platform === "darwin" ? (await ensureEgressPolicyProxy()).port : undefined
   const env = { ...snapshot.env, ...(port === undefined ? {} : sidecarEgressProxyEnv(port)) }
-  const fence = await planProductionFence({ userDataPath, sidecarEnv: env, egressProxyPort: port, carriedWorkspaces: [], carriedNewPaths: [], engineConfigDirectory: snapshot.roots.engineConfigDirectory, ...(userEnvFile(process.env) ? { envFile: userEnvFile(process.env) } : {}) })
+  const fence = await planProductionFence({ userDataPath, engineStorage: snapshot.engineStorage, standaloneConfigDirectory: snapshot.standaloneConfigDirectory, sidecarEnv: env, egressProxyPort: port, carriedWorkspaces: [], carriedNewPaths: [], engineConfigDirectory: snapshot.roots.engineConfigDirectory, ...(userEnvFile(process.env) ? { envFile: userEnvFile(process.env) } : {}) })
   return { ...snapshot, env, profile: fence?.profile ?? "" }
 }
 
@@ -622,7 +628,6 @@ export function preferAppEnv(userDataPath: string, probe: ShellProbeFenceContext
   // 启动文档构建器在 main 调,结果进文档的 `engine`)里:没设 = 缺省。这里不再把缺省值写进环境 —— 引擎内核不读这两个名字(H1),
   // sidecar 读文档。v1 时代这里另写的 OPENCODE_CLIENT=desktop(→ `app.name`)、OPENCODE_EXPERIMENTAL_ICON_DISCOVERY、OPENCODE_ENABLE_EXA
   // 默认值、外部生态的两个 flag(→ 注入的移除指令)在 2.x 无读者,已删除(清点表 E2)。
-  process.env.XDG_STATE_HOME = process.env.XDG_STATE_HOME ?? userDataPath
 }
 
 // REQ-236 §2.1-1(`#1562`):最近一次 fork 时写进 {file:} 通道的凭据名。续期热应用据它判「凭据在场性
@@ -711,6 +716,7 @@ export async function spawnLocalServer(
   // REQ-159:围栏计划在 fork **之前**做(试编译失败 / 模块缺失 / 默认工作区不在 ⇒ 抛 ⇒ 这一代被拒,
   // 与上面 codepuppy-secrets sync 失败同一条 fail-closed 路径)。env 先算好:计划要读的 XDG_* / HOME
   // 必须是 sidecar 将拿到的那一份,不是 main 自己的 process.env。
+  capturePackageManagerUserEnvironment(options.userDataPath, process.env)
   const sidecarEnv = createSidecarEnv(process.env, { packaged: electronNs.app.isPackaged })
   // DESIGN-domestic-cloud-connectivity §4.8:随包 ripgrep 的目录追加在 PATH 末尾 —— 用户自己装的 rg 照旧优先;没有时引擎的 which
   // 找到随包这一份,不再从 GitHub 下载。它因此也在用户 shell 命令与 MCP 子进程的 PATH 末尾(只在用户没有 rg 时被用到)。
@@ -757,18 +763,11 @@ export async function spawnLocalServer(
   for (const name of ["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"])
     if (sidecarEnv[name] !== undefined && exported.env[name] === undefined) delete sidecarEnv[name]
   if (sidecarEnv.HOME !== undefined && sidecarEnv.HOME !== exported.home) sidecarEnv.HOME = exported.home
-  const databasePath = engineDatabasePath({ packaged: electronNs.app.isPackaged, env: exported.env, home: exported.home, channel: CHANNEL })
-  const dataDir = engineDataDirectory(exported.env, exported.home)
-  const refusal = await legacyCredentialImportRefusal({ dataDir, databasePath })
-  if (refusal) {
-    getLogger()?.error(refusal)
-    throw new Error(refusal)
-  }
-  const foreign = foreignOpenCodeData(dataDir, databasePath)
-  if (foreign.length)
-    getLogger()?.warn(
-      `engine data directory ${dataDir} also holds other OpenCode data (${foreign.join(", ")}) — Code Puppy shares this directory with standalone OpenCode installs (S7); it reads only ${databasePath}`,
-    )
+  const engineStorage = resolveEngineStoragePaths({ packaged: electronNs.app.isPackaged, env: exported.env, home: exported.home, channel: CHANNEL, userDataPath: options.userDataPath })
+  const databasePath = engineStorage.database
+  Object.assign(sidecarEnv, { XDG_DATA_HOME: engineStorage.dataHome, XDG_CACHE_HOME: engineStorage.cacheHome, XDG_STATE_HOME: engineStorage.stateHome, OPENCODE_CONFIG_DIR: engineStorage.config })
+  const refusal = await legacyCredentialImportRefusal({ dataDir: engineStorage.data, databasePath })
+  if (refusal) throw new Error(refusal)
   // `#1698`(DESIGN-upgrade-bootstrap-config §4.2 / §4.4):这一代交给 sidecar、ext 与引擎的决定收成一份启动文档,随 start 消息走,
   // 不进环境。构建失败(结构性缺陷,例如资源根 realpath 失败)⇒ 抛 ⇒ 与上面各项同一条拒 fork 路。
   // #397:catalog 通道在 MAIN 侧从冻结快照取 —— sidecar 进程没有快照。tryGet 仅为纯单测兜底(缺省 → sidecar loud 跳过 override 注入)。
@@ -776,11 +775,11 @@ export async function spawnLocalServer(
   if (!registryChannel)
     getLogger()?.warn("alpha environment not initialized at sidecar spawn — disabled-override injection will be skipped")
   // #1760: the launcher descriptor consumes this fork's #1759 location binding, so the fence is planned before the document.
-  const engineConfigDirectory = engineGlobalConfigDirectory(exported.env, exported.home)
+  const engineConfigDirectory = engineStorage.config
 
   let fence: PlannedFence | undefined
   try {
-    fence = await (options.planFence ?? planProductionFence)({ userDataPath: options.userDataPath, sidecarEnv, egressProxyPort, carriedWorkspaces: options.fenceRun?.carriedWorkspaces() ?? [], carriedNewPaths: options.fenceRun?.carriedNewPaths() ?? [], engineConfigDirectory, ...(userEnvFile(process.env) ? { envFile: userEnvFile(process.env) } : {}) })
+    fence = await (options.planFence ?? planProductionFence)({ userDataPath: options.userDataPath, engineStorage, standaloneConfigDirectory: standaloneOpenCodeConfigDirectory(exported.env, exported.home), sidecarEnv, egressProxyPort, carriedWorkspaces: options.fenceRun?.carriedWorkspaces() ?? [], carriedNewPaths: options.fenceRun?.carriedNewPaths() ?? [], engineConfigDirectory, ...(userEnvFile(process.env) ? { envFile: userEnvFile(process.env) } : {}) })
   } catch (error) {
     getLogger()?.error("process fence plan FAILED — refusing to fork the sidecar (fail closed; an unfenced engine must not start)", error)
     throw new Error(`process fence plan failed — sidecar fork refused: ${serializeError(error).message}`)
@@ -792,7 +791,7 @@ export async function spawnLocalServer(
   if (fence?.configFenceRoots) plannedConfigFenceRoots = fence.configFenceRoots
   // #1859:插件数据根在 fork 之前定下,按与启动文档同一个主目录(exported.home)推导 —— Windows 默认没有 HOME,
   // 拿 sidecarEnv.HOME 推导会在 fork 之后抛 ERR_INVALID_ARG_TYPE,留下一个永远等不到 start 的子进程。
-  const pluginDataHome = (fence?.roots ?? resolveEngineRoots(sidecarEnv, exported.home)).dataHome
+  const pluginDataHome = engineStorage.dataHome
   // DESIGN-local-plugin-install §4.16:命令来源的查找子进程用这一代的同一组 CF 规则与同一个代理端口;C1 另含主进程实际加载的自定义 env 文件。
   if (fence?.configFence && egressProxyPort !== undefined) {
     const envFile = userEnvFile(process.env)
@@ -820,6 +819,8 @@ export async function spawnLocalServer(
     initialDirectory: codepuppyUserWorkspaceDir(exported.env, exported.home),
     databasePath,
     engineConfigDirectory,
+    engineStorage,
+    standaloneConfigDirectory: standaloneOpenCodeConfigDirectory(exported.env, exported.home),
     extPluginPath: ext.path,
     // #1565:引擎在四个文档工具连上之前,用这份随包清单给出它们的声明定义(packages/core/src/mcp/codepuppy-first-party-mcp.ts)。
     // 与写策略(ext-mcp-policy)一样按资源根的 realpath 解析,配置里那四条命令才能逐 token 对上。
@@ -856,7 +857,7 @@ export async function spawnLocalServer(
     return packageManagers.control(request)
   }
   const sidecar = join(dirname(fileURLToPath(import.meta.url)), "sidecar.js")
-  rotateServerLogs()
+  rotateServerLogs(engineStorage)
   const runtimeGeneration = tryGetCodePuppyEnvironment() ? restoreCommittedOfficialConnectors() : []
   // I-11(design v9 §4.4):官方配方的可运行性进了允许集;fork 之前等这次恢复带来的重发落盘,新一代的 Location 才读到它。
   if (tryGetCodePuppyEnvironment()) await officialAvailabilityPublished()
@@ -865,9 +866,17 @@ export async function spawnLocalServer(
   // 连接器恢复会改写 codepuppy.jsonc(这一代的 {file:} 引用)与允许集,显式文件必须由改写之后的内容合成,不能指望监听去追。计划围栏不读这
   // 几个文件(受保护目录由计划器自己预建)。写或删失败 ⇒ 先清掉这一代的官方连接器运行期目录,再与密钥文件、已应用目录同一条路径拒绝 fork,
   // 不退回 sidecar 里写。写完即起显式文件的监听(codepuppy.jsonc 手改、main 装技能 ⇒ 重写,引擎不重启就生效),本代子进程退出时停。
+  // 实现期修订 1:读不出的条目、软链条目每代只记一次(拉取每次装载都来)
+  const credentialLines = new Set<string>()
+  const credentialLog = (line: string) => {
+    if (credentialLines.has(line)) return
+    credentialLines.add(line)
+    getLogger()?.warn(line)
+  }
   let engineConfig: ReturnType<typeof writeEngineConfigForFork>
   try {
-    engineConfig = writeEngineConfigForFork(bootstrap)
+    const { normalizeEngineConfigDocument } = await import("virtual:opencode-server")
+    engineConfig = writeEngineConfigForFork(bootstrap, buildCredentialTable(bootstrap.paths.userData, credentialLog), normalizeEngineConfigDocument)
   } catch (error) {
     clearOfficialConnectorRuntime(runtimeGeneration)
     const message = serializeError(error).message
@@ -1114,7 +1123,7 @@ export async function spawnLocalServer(
   // secrets 设计 v3.6 §4.3.2:这一代写盘后有回执推送的发送口(start 发出之后才登记;子进程退出即撤)
   let credentialPublication: ReturnType<typeof attachCredentialPublication> | undefined
   // SPEC-engine-config-fence BR-03(DESIGN-engine-config-fence §4.5):ext 的工具策略改写由 main 写进这一代 sidecar 环境算出的数据目录(ext 读的同一处),写完再回复
-  const toolPolicyBaseDir = defaultPolicyBaseDir(dataDir)
+  const toolPolicyBaseDir = defaultPolicyBaseDir(engineStorage.data)
   child.on("message", (message: unknown) => {
     if (pinnedFiles.receive(message)) return
     if (connectorMain?.receive(message)) return
@@ -1140,13 +1149,6 @@ export async function spawnLocalServer(
   })
   let detachCodePuppy: ((reason: string) => void) | undefined
   let detachDocuments: (() => void) | undefined
-  // 实现期修订 1:读不出的条目、软链条目每代只记一次(拉取每次装载都来)
-  const credentialLines = new Set<string>()
-  const credentialLog = (line: string) => {
-    if (credentialLines.has(line)) return
-    credentialLines.add(line)
-    getLogger()?.warn(line)
-  }
   const pushThisGeneration = () => child.postMessage({ type: "credentials", credentials: credentialTable(options.userDataPath, credentialLog) } satisfies CredentialsMessage)
   let proxyRevision = 0
   const pendingProxies = new Map<number, { resolve(): void; reject(error: Error): void }>()

@@ -31,7 +31,7 @@ describeSandbox("trialCompileProfile —— 真 sandbox-exec", () => {
     egressProxyPort: 4443,
     // SPEC-engine-config-fence:受保护集两块(regex / literal / subpath 与上级目录块)同样进真编译器;只编译,不碰盘(恒等 realpath、不建目录)
     configFence: planConfigFence(
-      { userDataPath, appStateRoot: join(home, "Library", "Application Support", "codepuppy-state"), codepuppyGlobalRoot, engineConfigDirectory: join(roots.configHome, "opencode"), roots },
+      {standaloneConfigDirectory: join(roots.configHome, "opencode"),  userDataPath, appStateRoot: join(home, "Library", "Application Support", "codepuppy-state"), codepuppyGlobalRoot, engineConfigDirectory: join(roots.configHome, "opencode"), roots },
       { realpath: (p) => p, mkdirp: () => {} },
     ).configFence,
     // SPEC-stored-credentials-fence:C1 两块(拒读拒写块 + 上级目录块)同样进真编译器;只编译,不碰盘

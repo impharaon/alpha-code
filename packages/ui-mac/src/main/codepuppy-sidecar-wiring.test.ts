@@ -1,3 +1,5 @@
+import { normalizeEngineConfigDocument, checkEngineConfigDocument, configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
+import { engineGlobalConfigDirectory } from "./engine-paths"
 // REQ-234 `#1529`(基线 §2.2 / §2.6,I6 的 main 半边)—— 生产 spawnLocalServer 把 parentPort 上的 `codepuppy.*` 交给 codepuppySidecar:
 //   · 子进程发来的 `codepuppy.*` 进 receive,应答经同一个子进程发回;write-probe 的应答**不**进 receive(两条接收者并列);
 //   · ready 之后才 attach(在途重载在这一刻重发),子进程退出时断开的是**这一次**连接。
@@ -12,6 +14,7 @@ import type { CodePuppySidecarOutbound } from "./codepuppy-sidecar-messages"
 
 const appEvents = new EventEmitter()
 let userDataPath = ""
+mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mockElectron(() => ({
   app: {
     isPackaged: false,
@@ -73,6 +76,7 @@ class RecordingChild extends EventEmitter {
 const saved: Record<string, string | undefined> = {}
 beforeEach(() => {
   userDataPath = mkdtempSync(join(tmpdir(), "codepuppy-sidecar-wiring-"))
+  configureMainEngineStorage(userDataPath,engineGlobalConfigDirectory(userDataPath))
   resetDanglingSweepLatchForTests()
   for (const key of ["SHELL", "CODEPUPPY_SECRETS_DISABLE", "CODEPUPPY_GLOBAL_DIR"]) saved[key] = process.env[key]
   process.env.SHELL = "nu"

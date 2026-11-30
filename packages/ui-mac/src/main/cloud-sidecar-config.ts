@@ -22,6 +22,14 @@
 //     (错受众)、不回退到交互式 OAuth(I6)。`enabled:false` 的条目仍要**在**:深合并里
 //     它压掉任何继承来源的同名 `cloud` 定义(#223 R6 的教训 —— 缺键不会删除先前来源的定义)。
 
+import type { CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
+
+/** The main-written instructions and the sidecar connector consume the same availability calculation. */
+export function cloudMcpAvailability(bootstrap: CodePuppyBootstrap, credentialPresent: boolean, packageEnabled: boolean) {
+  const platformPays = bootstrap.cloudMcp !== undefined && credentialPresent
+  return { platformPays, enabled: packageEnabled && Boolean(bootstrap.cloudMcp?.definition.url) && !bootstrap.webSearch.killSwitch && platformPays }
+}
+
 /**
  * 云 MCP server 定义。
  *

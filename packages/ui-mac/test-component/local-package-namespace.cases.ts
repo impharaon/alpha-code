@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // REQ-128 Phase 3 `[T3-channel]`(#782)—— G8 `local:` **双向**命名空间闸。
 //
 // admission 侧:`resolvePreparedPackage` 必须拒绝任何 packageId 以 `local:` 开头的
@@ -25,6 +26,7 @@ type IpcHandler = (event: { sender: { id: number } }, ...args: unknown[]) => unk
 const handlers = new Map<string, IpcHandler>()
 const tmp = mkdtempSync(join(tmpdir(), "local-package-namespace-"))
 const userData = join(tmp, "user-data")
+configureMainEngineStorage(userData,join(userData,"state/engine/engine-global"))
 
 const payload = {
   schema: "codepuppy.host-extension-package.payload.mcp-remote.v1",

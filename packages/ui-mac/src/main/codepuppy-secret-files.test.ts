@@ -167,6 +167,7 @@ describe("credentialStores / readCredentialTable", () => {
       { path: "/u/codepuppy-pkce.json", kind: "file", table: false },
       { path: "/u/codepuppy-byok-keys.json", kind: "file", table: false },
       { path: "/u/Crashpad", kind: "dir", table: false },
+      { path: "/u/state/migrations", kind: "dir", table: false },
     ])
     expect(credentialStores({ userDataPath: "/u", officialRuntimeParent: "/t/codepuppy-connectors-501-ab" }).at(-1)).toEqual({ path: "/t/codepuppy-connectors-501-ab", kind: "dir", table: "connector-by-run" })
   })

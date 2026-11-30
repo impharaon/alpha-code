@@ -19,7 +19,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 const valid = () => ({
-  v: 1,
+  v: 2,
   paths: {
     userData: "/u/data",
     globalRoot: "/u/state/env/dev",
@@ -27,6 +27,8 @@ const valid = () => ({
     initialDirectory: "/u/code",
     database: "/u/share/opencode/opencode.db",
     engineConfigDirectory: "/u/config/opencode",
+    standaloneConfigDirectory: "/u/standalone",
+    engineStorage: { dataHome: "/u/share", cacheHome: "/u/cache", stateHome: "/u/state", data: "/u/share/opencode", cache: "/u/cache/opencode", state: "/u/state/opencode", database: "/u/share/opencode/opencode.db", config: "/u/config/opencode" },
     extPlugin: "/app/ext",
     extBundledManifest: "/app/ext/bundled-tools.json",
     officeMcpManifest: "/app/resources/office-mcp/tools.json",
@@ -78,6 +80,16 @@ const failure = (value: unknown) => {
 afterEach(() => __resetCodePuppyBootstrapForTests())
 
 describe("parseCodePuppyBootstrap", () => {
+  test("independent storage paths are required absolute values, aliases agree, and models fetch is always false", () => {
+    for (const key of Object.keys(valid().paths.engineStorage)) {
+      const source = valid()
+      expect(failure({ ...source, paths: { ...source.paths, engineStorage: { ...source.paths.engineStorage, [key]: "relative" } } })).toMatchObject({ reason: "invalid", path: `paths.engineStorage.${key}` })
+    }
+    for (const bad of [true, undefined, 0, "false"])
+      expect(failure({ ...valid(), engine: { modelsFetch: bad, filewatcher: true } })).toMatchObject({ reason: "invalid", path: "engine.modelsFetch" })
+    expect(failure({ ...valid(), paths: { ...valid().paths, database: "/another.db" } })).toMatchObject({ path: "paths.database" })
+    expect(failure({ ...valid(), paths: { ...valid().paths, engineConfigDirectory: "/another" } })).toMatchObject({ path: "paths.engineConfigDirectory" })
+  })
   test("a valid document parses to a deep-frozen copy; optional keys may be absent; :memory: is a database", () => {
     const source = valid()
     const parsed = parseCodePuppyBootstrap(source)
@@ -87,9 +99,9 @@ describe("parseCodePuppyBootstrap", () => {
     expect(Object.isFrozen(parsed.paths)).toBe(true)
     const { userConfig, extPlugin, extBundledManifest, ...paths } = valid().paths
     const minimal = {
-      v: 1,
-      paths: { ...paths, database: ":memory:" },
-      engine: { modelsFetch: true, filewatcher: false },
+      v: 2,
+      paths: { ...paths, database: ":memory:", engineStorage: { ...paths.engineStorage, database: ":memory:" } },
+      engine: { modelsFetch: false, filewatcher: false },
       platform: { credentialRef: "{file:/k}" },
       webSearch: { killSwitch: true },
       skills: { factoryDirs: [] },
@@ -102,8 +114,8 @@ describe("parseCodePuppyBootstrap", () => {
   })
 
   test("v that is not this version ⇒ version (before any shape check)", () => {
-    expect(failure({ ...valid(), v: 2 })).toMatchObject({ reason: "version", path: "v" })
-    expect(failure({ v: 2, other: true })).toMatchObject({ reason: "version", path: "v" })
+    expect(failure({ ...valid(), v: 1 })).toMatchObject({ reason: "version", path: "v" })
+    expect(failure({ v: 1, other: true })).toMatchObject({ reason: "version", path: "v" })
   })
 
   test("extra, missing, mistyped or malformed fields ⇒ invalid with the field path and without the value", () => {
@@ -181,7 +193,7 @@ describe("G3 fields: switches and engine settings", () => {
     expect(failure({ ...valid(), switches: seven })).toMatchObject({ reason: "invalid", path: "switches.extVerbose" })
     expect(failure({ ...valid(), switches: { ...valid().switches, modelsDisabled: "1" } })).toMatchObject({ reason: "invalid", path: "switches.modelsDisabled" })
     expect(failure({ ...valid(), switches: { ...valid().switches, other: true } })).toMatchObject({ reason: "invalid", path: "switches.other" })
-    expect(failure({ ...valid(), engine: { modelsFetch: true } })).toMatchObject({ reason: "invalid", path: "engine.filewatcher" })
+    expect(failure({ ...valid(), engine: { modelsFetch: false } })).toMatchObject({ reason: "invalid", path: "engine.filewatcher" })
     expect(failure({ ...valid(), skills: { factoryDirs: "/a" } })).toMatchObject({ reason: "invalid", path: "skills.factoryDirs" })
     expect(failure({ ...valid(), skills: { factoryDirs: ["/a", "relative"] } })).toMatchObject({ reason: "invalid", path: "skills.factoryDirs.1" })
     for (const bad of [0, -5, 1.5, Number.MAX_SAFE_INTEGER + 1, "1500"])
@@ -231,7 +243,7 @@ describe("publish and read", () => {
   })
 
   test("an object another build published in a shape this bundle does not know ⇒ the first read throws", () => {
-    ;(globalThis as Record<symbol, unknown>)[Symbol.for("codepuppy.bootstrap")] = Object.freeze({ ...valid(), v: 2 })
+    ;(globalThis as Record<symbol, unknown>)[Symbol.for("codepuppy.bootstrap")] = Object.freeze({ ...valid(), v: 1 })
     expect(() => codepuppyBootstrap()).toThrow(expect.objectContaining({ reason: "version" }))
     expect(() => tryCodePuppyBootstrap()).toThrow(expect.objectContaining({ reason: "version" }))
   })

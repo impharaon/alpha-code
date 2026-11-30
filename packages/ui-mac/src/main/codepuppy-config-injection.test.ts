@@ -1,10 +1,13 @@
+import { parse as parseJsonc } from "jsonc-parser"
+import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
+import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
 // #607:alpha 注入的**执行级**闸门。#603 R2 勘破的缺口:全仓没有任何测试 import 过 sidecar.ts
 // (它的第一个 import 就是 bun 未实现的 `node:module` registerHooks,顶层还有 getParentPort()),
 // 于是「注入到底有没有跑起来」零覆盖 —— 而 injectCodePuppyConfig 有一层**函数级 catch**,内部任何
 // 抛错都被静默吞掉,可见症状只是「模型全灰 / 正在同步」(2026-07-24 事故的表现)。
 //
 // 本文件执行的是**生产 composition**:真 injectCodePuppyConfig + 真 12 个 sibling 模块 + 真临时盘,
-// **零模块/依赖 mock**、不重写任何接线(rev2c ③″3-1 禁止镜像)。
+// 不重写生产接线；异常反向臂只注入一次 existsSync 故障(rev2c ③″3-1 禁止镜像)。
 // 唯一的替身是反向闸门里拦截 `console.warn` 这个**日志 sink** —— 它证明生产代码调用了 warn,
 // 不证明真实 stderr 输出。不写「零替身」:那句话与下方的拦截冲突,而交付物不得声称未达成的状态
 // (rev2c ③″3-6/12)。
@@ -12,8 +15,7 @@
 //   · `#1667`(#1662 L5,清点表 C2 / C4 / C9,接口文档 I9):注入直接写 OpenCode 2 的配置键,不经环境变量交给引擎
 //     (结果里带着 `config.content` / `config.file` / `models.file`,sidecar 放进 `start()` 的选项);判据用上游自己的
 //     normalize 与 `Config.Info` / `Permission.Ruleset` 解码,零诊断、零改写;v2 读侧的那座 `OPENCODE_CONFIG_DIR` 桥已删除。
-//   · 反向闸门(rev2c ③″3-7):用真实故障(userDataPath 的父级是普通文件 → 生产代码 mkdirSync 抛
-//     ENOTDIR)触发那层 catch,并要求 ①失败必须出声 ②正向闸门的断言体在这条路径上**真的转红**。
+//   · 反向闸门(rev2c ③″3-7):用只读文件存在性边界的异常触发那层 catch,并要求 ①失败必须出声 ②正向闸门的断言体在这条路径上**真的转红**。
 //
 // 边界,不谎报:catch 语义本票不改(#607 明令等价搬迁),**生产端仍然会吞掉抛错**。本文件改变的
 // 是「吞掉之后无人知晓」——从此任何让注入抛错的回归都会撞红正向闸门。
@@ -26,7 +28,7 @@
 // 变异实证绕过);留在本文件的源码锚只锁 bun 无法运行时验证的接线事实(唯一通路 + 捕获值整体入参)。
 
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
-import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { Schema } from "effect"
 import * as fs from "node:fs"
 import * as os from "node:os"
@@ -198,12 +200,13 @@ type Injected = {
 /** 与生产同序(SPEC-engine-config-fence BR-03):main 在 fork 前按同一份启动文档写显式文件、模型底表与种子,sidecar 再注入。 */
 function inject(extPluginPath?: string) {
   publishDoc()
-  const main = writeEngineConfigForFork(codepuppyBootstrap())
+  const main = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
   handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1)
   const result = injectCodePuppyConfig(userData, extPluginPath, "stable", codepuppyBootstrap().paths.userConfig ?? null)
   // `#1667`(编排器裁决 r1 第 2 条、C7 重裁):`config.file` 是 main 合成的显式文件;出厂命令、skills 与第一层 policies 在那里。
-  const explicit = result.config.file && fs.existsSync(result.config.file) ? (JSON.parse(fs.readFileSync(result.config.file, "utf8")) as Injected & { $schema?: string; command?: unknown }) : undefined
-  return { result, config: JSON.parse(result.config.content) as Injected, explicit, main }
+  const explicit = JSON.parse(fs.readFileSync(main.watch.file, "utf8")) as Injected & { $schema?: string; command?: unknown }
+  const user = result.config.file && fs.existsSync(result.config.file) ? parseJsonc(fs.readFileSync(result.config.file,"utf8")) as Injected : undefined
+  return { result, config: JSON.parse(result.config.content) as Injected, explicit, user, main }
 }
 
 const allows = (rules: Rule[] | undefined, action: string, resource = "*") =>
@@ -258,9 +261,9 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     expect(result.ok).toBe(true)
     assertInjectedFacts(result.config.content, userData)
     // `config.file` 是 main 合成的显式文件(Code Puppy 自己的 userData 下),当前环境的 codepuppy.jsonc 在里面;治理过的模型目录快照经 `models.file`。
-    expect(result.config.file).toBe(path.join(userData, "codepuppy-engine-config", "codepuppy-explicit.json"))
+    expect(result.config.file).toBe(explicitConfigPath(userData))
     expect(main.watch.userConfig).toBe(path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc"))
-    expect(result.models.file).toBe(path.join(userData, "codepuppy-engine-config", "models.json"))
+    expect(result.models.file).toBe(engineModelsPath(userData))
     // #857:早到的 models.dev 底表从**同一份**投影机械派生:每个 provider 的模型集合与注入的 providers 相同,带就绪标记,不带 key。
     const raw = fs.readFileSync(result.models.file!, "utf8")
     const base = JSON.parse(raw) as Record<string, { models: Record<string, unknown> }>
@@ -329,15 +332,17 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     expect(providerAllowList()).toBeUndefined()
   })
 
-  test("显式文件里用户的 codepuppy.jsonc 原样在下:用户自己的 /init 不被出厂的覆盖;用户文件坏了 ⇒ 只放 Code Puppy 这一层", () => {
+  test("user and factory stay separate; invalid edits retain last-good and the user command keeps its own layer", () => {
     const truth = path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc")
     fs.writeFileSync(truth, `{ "command": { "init": { "template": "my own init" } }, "mcp": { "tool": { "type": "local", "command": ["t"] } } }`)
-    const { explicit } = inject(EXT_DIR)
-    expect(explicit?.command).toEqual({ init: { template: "my own init" } })
-    expect(Object.keys(explicit?.commands ?? {})).toEqual(["review"])
-    expect(explicit?.mcp).toEqual({ tool: { type: "local", command: ["t"] } } as never)
+    const { user, explicit } = inject(EXT_DIR)
+    expect(user?.command).toEqual({ init: { template: "my own init" } })
+    expect(Object.keys(explicit?.commands ?? {})).toEqual(["init", "review"])
+    expect(user?.mcp).toEqual({ tool: { type: "local", command: ["t"] } } as never)
     fs.writeFileSync(truth, "{ broken")
-    expect(Object.keys(inject(EXT_DIR).explicit?.commands ?? {})).toEqual(["init", "review"])
+    const next = inject(EXT_DIR)
+    expect(next.user).toEqual(user)
+    expect(next.explicit).toEqual(explicit)
   })
 
   test("I9:每一份注入的 permissions(顶层与各 agent)都能用 Permission.Ruleset 解码;动作名用 2.x 的,不出现 bash / task / apply_patch", () => {
@@ -443,7 +448,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     expect(config.providers).toBeUndefined()
     expect((config.policies ?? []).filter((policy) => policy.action === "provider.use")).toEqual([])
     expect(result.models.file).toBeUndefined()
-    expect(fs.existsSync(path.join(userData, "codepuppy-engine-config", "models.json"))).toBe(false)
+    expect(fs.existsSync(engineModelsPath(userData))).toBe(false)
   })
 
   test("E5 逃生阀臂:上一代留下了 models.json,这一代置 CODEPUPPY_MODELS_DISABLE ⇒ main 在 fork 前删掉它,注入不给 models.file", () => {
@@ -526,7 +531,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     plantSecret(customProviderSecretName("on-disk"), "sk-on-disk-only")
     const injectWithTable = (table: Parameters<typeof publishCodePuppyCredentials>[0]) => {
       publishDoc()
-      writeEngineConfigForFork(codepuppyBootstrap())
+      writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
       publishCodePuppyCredentials(table)
       return JSON.parse(injectCodePuppyConfig(userData, EXT_DIR, "stable", codepuppyBootstrap().paths.userConfig ?? null).config.content) as Injected
     }
@@ -549,6 +554,9 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
 
     const warned: string[] = []
     const originalWarn = console.warn
+    // The sidecar no longer writes: inject an unexpected read-boundary error to exercise its existing recovery floor.
+    const exists = fs.existsSync
+    const fault = spyOn(fs, "existsSync").mockImplementation(file => { if (file === explicitConfigPath(brokenUserData)) throw new Error("injected stat EIO"); return exists(file) })
     console.warn = (...args: unknown[]) => {
       warned.push(args.map((a) => String(a)).join(" "))
     }
@@ -558,6 +566,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
       result = injectCodePuppyConfig(brokenUserData, EXT_DIR, "stable", codepuppyBootstrap().paths.userConfig ?? null)
     } finally {
       console.warn = originalWarn
+      fault.mockRestore()
     }
 
     expect(warned.some((w) => w.includes("failed to inject alpha config"))).toBe(true)
@@ -576,24 +585,25 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     givenLoggedInWithByok()
     publishDoc()
     const truth = codepuppyBootstrap().paths.userConfig!
-    const engineConfig = path.join(userData, "codepuppy-engine-config")
+    const engineConfig = path.join(userData, "state", "engine")
     // 没有 main 那一步:注入照常 ok,一个文件也不建;显式槽仍指向 main 写的那个位置,底表缺席
     handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1)
     const bare = injectCodePuppyConfig(userData, EXT_DIR, "stable", truth)
     expect(bare.ok).toBe(true)
     expect(fs.existsSync(engineConfig)).toBe(false)
     expect(fs.existsSync(truth)).toBe(false)
-    expect(bare.config.file).toBe(explicitConfigPath(userData))
+    expect(bare.config.file).toBeUndefined()
     expect(bare.models.file).toBeUndefined()
     // main 写过之后:注入给出同一对路径,且不改写它们的任何一个字节
-    writeEngineConfigForFork(codepuppyBootstrap())
-    const before = [explicitConfigPath(userData), engineModelsPath(userData), truth].map((file) => [fs.readFileSync(file, "utf8"), fs.statSync(file).mtimeMs])
+    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument)
+    const protectedFiles = [explicitConfigPath(userData), engineModelsPath(userData), truth, path.join(codepuppyBootstrap().paths.engineConfigDirectory,"opencode.jsonc"), path.join(engineConfig,"codepuppy-identity.md"), path.join(engineConfig,"codepuppy-behavior.md")]
+    const before = protectedFiles.map((file) => [fs.readFileSync(file, "utf8"), fs.statSync(file).mtimeMs])
     handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1)
     const after = injectCodePuppyConfig(userData, EXT_DIR, "stable", truth)
     expect(after.ok).toBe(true)
     expect(after.config.file).toBe(explicitConfigPath(userData))
     expect(after.models.file).toBe(engineModelsPath(userData))
-    expect([explicitConfigPath(userData), engineModelsPath(userData), truth].map((file) => [fs.readFileSync(file, "utf8"), fs.statSync(file).mtimeMs])).toEqual(before)
+    expect(protectedFiles.map((file) => [fs.readFileSync(file, "utf8"), fs.statSync(file).mtimeMs])).toEqual(before)
     expect("explicit" in after).toBe(false)
   })
 

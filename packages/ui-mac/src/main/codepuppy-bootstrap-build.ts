@@ -6,7 +6,7 @@
 // 导出值当没设 —— 那个字段回到缺省 —— 并记一行 `bootstrap: <变量名> ignored (<原因>)`,不写值。什么算合格由文档定,不按旧代码的读法。
 import os from "node:os"
 import path from "node:path"
-import { exportedFlag, isCredentialFreeUrl, parseCodePuppyBootstrap, type CodePuppyBootstrap, type DocumentBootstrap } from "@opencode/util/codepuppy-bootstrap"
+import { CODEPUPPY_BOOTSTRAP_VERSION, exportedFlag, isCredentialFreeUrl, parseCodePuppyBootstrap, type CodePuppyBootstrap, type DocumentBootstrap, type EngineStoragePaths } from "@opencode/util/codepuppy-bootstrap"
 import type { LauncherEnvironment } from "@opencode/util/codepuppy-connector-launch"
 import { materializeCloudMcpConfig } from "./cloud-sidecar-config"
 import { CLOUD_MCP_SERVER_NAME } from "./cloud-web-search"
@@ -24,6 +24,8 @@ export type CodePuppyBootstrapInput = {
   initialDirectory: string
   databasePath: string
   engineConfigDirectory: string
+  engineStorage: EngineStoragePaths
+  standaloneConfigDirectory: string
   extPluginPath?: string
   officeMcpManifest: string
   registryChannel?: CodePuppyBootstrap["registryChannel"]
@@ -46,7 +48,7 @@ export type CodePuppyBootstrapInput = {
 }
 
 /** 喂给文档路径字段的用户导出变量:引擎全局配置目录、会话库的数据根、初始目录。 */
-const EXPORTED_PATH_VARIABLES = ["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CODEPUPPY_USER_WORKSPACE_DIR"] as const
+const EXPORTED_PATH_VARIABLES = ["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "CODEPUPPY_USER_WORKSPACE_DIR"] as const
 
 /**
  * 文档的路径字段只收绝对路径。用户导出的这些变量若是相对路径(含 `.`)就当没设、回到缺省并记一行 —— GUI 应用里相对路径没有确定的基准,
@@ -79,7 +81,7 @@ export function buildCodePuppyBootstrap(input: CodePuppyBootstrapInput): CodePup
   const alternateModel = routeRef && modelProxyBaseURL && modelProxyBaseURL !== directModelProxyBaseURL
   const alternateCloud = routeRef && cloudMcpUrl && cloudMcpUrl !== directUrl
   return parseCodePuppyBootstrap({
-    v: 1,
+    v: CODEPUPPY_BOOTSTRAP_VERSION,
     paths: {
       userData: input.userDataPath,
       globalRoot: input.globalRoot,
@@ -87,6 +89,8 @@ export function buildCodePuppyBootstrap(input: CodePuppyBootstrapInput): CodePup
       initialDirectory: input.initialDirectory,
       database: input.databasePath,
       engineConfigDirectory: input.engineConfigDirectory,
+      engineStorage: input.engineStorage,
+      standaloneConfigDirectory: input.standaloneConfigDirectory,
       // #1578 AC5:ext 构建写在插件旁边的随包清单(模块 sha256 + 自有工具名)
       ...(input.extPluginPath ? { extPlugin: input.extPluginPath, extBundledManifest: path.join(input.extPluginPath, "bundled-tools.json") } : {}),
       officeMcpManifest: input.officeMcpManifest,

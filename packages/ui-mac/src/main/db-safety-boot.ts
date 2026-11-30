@@ -45,13 +45,10 @@ function backupDirOf(userDataPath: string) {
   return join(userDataPath, USER_DATA_LAYOUT.dbBackups)
 }
 
-function resolveTarget() {
-  return DbSafety.resolveDbPath({ packaged: app.isPackaged, env: process.env, home: homedir() })
-}
-
 // ── 启动预检(index.ts 初次 spawn sidecar 前调用;respawn 不重跑)────────────
 export async function runDbPreflightBoot(opts: {
   userDataPath: string
+  databasePath: string
   recovery: RecoveryService
   presentRecovery: (incident: RecoveryIncidentWire) => Promise<RecoveryAction>
 }): Promise<{ proceed: boolean }> {
@@ -65,7 +62,7 @@ export async function runDbPreflightBoot(opts: {
     )
     return { proceed: true }
   }
-  const target = resolveTarget()
+  const target = { path: opts.databasePath === ":memory:" ? null : opts.databasePath, reason: "in-memory database" }
   if (!target.path) {
     log?.log(`db-safety: skip — ${target.reason}`)
     return { proceed: true }
@@ -192,6 +189,7 @@ export type DbMenuActions = {
 
 export function createDbMenuActions(opts: {
   userDataPath: string
+  databasePath: string
   getWindow: () => BrowserWindow | null
 }): DbMenuActions {
   const backupDir = backupDirOf(opts.userDataPath)
@@ -213,7 +211,7 @@ export function createDbMenuActions(opts: {
     enabled,
     backupNow: () => {
       void (async () => {
-        const target = resolveTarget()
+        const target = { path: opts.databasePath === ":memory:" ? null : opts.databasePath, reason: "in-memory database" }
         if (!target.path || !existsSync(target.path)) return noDbDialog(target.reason)
         const res = await DbSafety.createVerifiedBackup({
           dbPath: target.path,
@@ -243,7 +241,7 @@ export function createDbMenuActions(opts: {
     },
     exportDb: () => {
       void (async () => {
-        const target = resolveTarget()
+        const target = { path: opts.databasePath === ":memory:" ? null : opts.databasePath, reason: "in-memory database" }
         if (!target.path || !existsSync(target.path)) return noDbDialog(target.reason)
         const win = opts.getWindow()
         const saveOptions = {

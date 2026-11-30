@@ -1,3 +1,4 @@
+import { resolveEngineStoragePaths } from "./engine-paths"
 import { testEgressDial } from "../../test-component/egress-upstream-fixture"
 // Scenario only: real engine, real ext lifecycle, production proxy and native fence. No Electron/window.
 // Model fixture uses HTTPS through the same CONNECT port, so the production network profile is unmodified.
@@ -213,7 +214,7 @@ beforeAll(async () => {
   publishTestBootstrap({ globalRoot: prepared.globalRoot, userData: prepared.userData })
   renewService()
   buildFenceAddon({ out: join(outside, "codepuppy-fence", "codepuppy_fence.node"), buildId: `egress-${process.pid}` })
-  const plan = planProcessFence({ userDataPath: prepared.userData, sidecarEnv: prepared.env, addon: { packaged: true, resourcesPath: outside, moduleDir: outside, exists: existsSync }, egressProxyPort: proxy.port, carriedWorkspaces: [], engineConfigDirectory: prepared.config, homebrewFence: [], credentialStores: credentialStores({ userDataPath: prepared.userData }) }, {
+  const plan = planProcessFence({standaloneConfigDirectory: prepared.config, engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: prepared.env, home: (() => prepared.sandbox.home)(), userDataPath: prepared.userData }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: prepared.env, home: (() => prepared.sandbox.home)(), userDataPath: prepared.userData }).database, config: prepared.config },  userDataPath: prepared.userData, sidecarEnv: prepared.env, addon: { packaged: true, resourcesPath: outside, moduleDir: outside, exists: existsSync }, egressProxyPort: proxy.port, carriedWorkspaces: [], engineConfigDirectory: prepared.config, homebrewFence: [], credentialStores: credentialStores({ userDataPath: prepared.userData }) }, {
     homeDir: () => prepared.sandbox.home, codepuppyGlobalRoot: () => prepared.globalRoot, appStateRoot: () => base.casBaseRoot, realpath: realpathSync.native, defaultWorkspace: () => prepared.project, readWorkspaces: () => [], isDirectory: (file) => statSync(file).isDirectory(), mkdirp: (file) => { mkdirSync(file, { recursive: true }) }, compile: trialCompileProfile, log: console.log,
   })
   child.send({ type: "fixture.start", fence: { addonPath: plan.addonPath, profile: plan.profile } })

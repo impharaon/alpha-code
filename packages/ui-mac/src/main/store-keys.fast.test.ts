@@ -65,8 +65,8 @@ describe("generic renderer store names (#1857)", () => {
 
   test("every main-owned user data file is refused by name", () => {
     for (const name of Object.values(USER_DATA_LAYOUT)) {
-      expect(() => assertGenericStoreName(name)).toThrow(GENERIC_STORE_RESERVED_ERROR)
-      expect(() => assertGenericStoreName(name.toUpperCase() + ".")).toThrow(GENERIC_STORE_RESERVED_ERROR)
+      expect(() => assertGenericStoreName(name)).toThrow(name.includes("/") ? GENERIC_STORE_NAME_ERROR : GENERIC_STORE_RESERVED_ERROR)
+      expect(() => assertGenericStoreName(name.toUpperCase() + ".")).toThrow(name.includes("/") ? GENERIC_STORE_NAME_ERROR : GENERIC_STORE_RESERVED_ERROR)
     }
   })
 

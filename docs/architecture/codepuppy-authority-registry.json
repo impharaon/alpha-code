@@ -3036,6 +3036,40 @@
           "name": "disconnect revokes OAuth tokens and removes the local credential"
         }
       ]
+    },
+    {
+      "id": "engine-data-config-sovereignty",
+      "decision": "S14 / ADR-053：合法 Code Puppy bootstrap 宿主独立桌面/引擎根；main 唯一写 G4、last-good、identity/behavior；发现阶段拒绝 standalone/G 别名与子目录重入，integrated/wellknown 刷新不启动。普通宿主保留原行为。",
+      "adr": [
+        "ADR-053"
+      ],
+      "lane": "S14 A+B+C",
+      "takeovers": [
+        "packages/core/src/config/discovery.ts",
+        "packages/core/src/config.ts"
+      ],
+      "mechanism": {
+        "file": "packages/ui-mac/src/main/engine-paths.ts",
+        "ladder": "L0 roots/bootstrap + approved minimal L3 discovery/config. Owner: ui-mac runtime/config. Upgrade probe: remove hosted discovery/refresh guards; hosted tests must turn red, no-host arm stays upstream. Revert boundary: DESIGN §9, retain both forks and snapshots, never overwrite shared source."
+      },
+      "tests": [
+        {
+          "file": "packages/ui-mac/src/main/engine-data-migration.test.ts",
+          "name": "Electron SQLite backup preserves WAL tails, source boundaries and marker-last recovery"
+        },
+        {
+          "file": "packages/core/test/config/config.test.ts",
+          "name": "hosted config ignores integrated documents and remote refresh loops; ordinary hosts retain both"
+        },
+        {
+          "file": "packages/ui-mac/src/main/engine-global-config.test.ts",
+          "name": "G4 import normalizes before allowlisting and materializes only in-source entities with rebased references"
+        },
+        {
+          "file": "packages/core/test/config/discovery.test.ts",
+          "name": "hosted discovery excludes legacy aliases and descendants; a normal host still discovers them"
+        }
+      ]
     }
   ]
 }

@@ -71,7 +71,7 @@ review_after: 2027-05-09
 
 ## 标准插件的配置与数据
 
-`packages/ui-mac/src/main/sovereignty-migration.ts` 持有主权迁移收据与暂存发布 IO，`user-data-migration.ts` 持有桌面白名单、同步分段及凭据引用改写。二者只由 main 写盘，消费既有 layout、凭据清单与配置锁；不进入 sidecar。路径和启用顺序依照 [S14 设计](../design/data-sovereignty-migration-i45.md)，不另立配置或迁移框架。
+`packages/ui-mac/src/main/sovereignty-migration.ts` 持有主权迁移收据、稳定复制与暂存发布；`user-data-migration.ts` 持有桌面白名单、同步 1a/1b 及凭据引用改写；`engine-data-migration.ts` 持有 Electron SQLite 快照、暂存校验/命名、DB 与持久目录发布。`engine-paths.ts` 派生并发布唯一 `EngineStoragePaths`，main 保留原始 XDG，sidecar 消费投影。`engine-global-config.ts` 持有 G4 有限导入与恢复，`engine-explicit-config.ts` 的 main 写者持有 G 出厂层、用户 last-good、identity/behavior；sidecar 只消费路径。共享模块的写点按 `process-fence-write-sites.tsv` 的 `main-only` 清单核对调用者。Core 的 `config/codepuppy-document-check.ts` 复用 Normalize/Info 校验，`codepuppy-document-shape.ts` 只提供该同步校验契约；`config/codepuppy-isolation.ts` 持有合法宿主判断。路径、最小 L3 与恢复顺序依照 [S14 设计](../design/data-sovereignty-migration-i45.md)，不另立配置或迁移框架。
 
 `packages/ui-mac/src/main/plugin-package-config.ts` 是包选项的唯一写入方：设置沿现有文件事务提交，敏感值复用版本化 MCP secret resource，公开授权状态只含普通值和秘密是否已设置。`src/shared/installed-plugin-settings.ts` 持有私有设置形状、DATA 路径派生及模型可见普通选项读取；设置与 immutable generation/CAS 分开。
 

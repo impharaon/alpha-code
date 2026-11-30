@@ -1,3 +1,6 @@
+import { resolveEngineStoragePaths } from "./engine-paths"
+import { CHANNEL } from "./constants"
+import type { EngineStoragePaths } from "@opencode/util/codepuppy-bootstrap"
 import { MainLogger } from "electron-log"
 import log from "electron-log/main.js"
 import { app, crashReporter, netLog, shell } from "electron"
@@ -36,7 +39,6 @@ export function initLogging() {
   log.initialize({ preload: false, spyRendererConsole: false })
   initConsoleTransport()
   cleanup()
-  rotateServerLogs()
   return (logger = log)
 }
 
@@ -160,16 +162,15 @@ function manifest() {
 }
 
 export function serverLogRoots() {
-  const xdgData = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
-  return [...new Set([join(xdgData, "opencode", "log"), join(app.getPath("userData"), "opencode", "log")])]
+  return [join(resolveEngineStoragePaths({ packaged: app.isPackaged, channel: CHANNEL, env: process.env, home: homedir(), userDataPath: app.getPath("userData") }).data, "log")]
 }
 
 // The opencode server appends to a single fixed-name `opencode.log` that grows unbounded (observed 145MB);
 // the dated per-run `*.log` files self-rotate and are small. Before the embedded server opens the file,
 // archive an oversized `opencode.log` and keep only the most recent N archives. Every sidecar spawn calls
 // this before fork; initLogging keeps cold-start hygiene if startup exits before spawn. Failures are non-fatal.
-export function rotateServerLogs() {
-  for (const dir of serverLogRoots()) {
+export function rotateServerLogs(paths: EngineStoragePaths) {
+  for (const dir of [join(paths.data, "log")]) {
     if (!existsSync(dir)) continue
     try {
       const active = join(dir, "opencode.log")

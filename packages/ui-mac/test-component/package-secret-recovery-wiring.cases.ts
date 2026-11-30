@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // REQ-128 #712 生产接线闸。
 //
 // 判据不是「释放函数能用」——那是单元测试。判据是**崩溃恢复的生产接线真的会释放它**:
@@ -21,6 +22,7 @@ type IpcHandler = (event: { sender: { id: number } }, ...args: unknown[]) => unk
 const handlers = new Map<string, IpcHandler>()
 const tmp = mkdtempSync(join(tmpdir(), "req128-712-recovery-"))
 const userData = join(tmp, "user-data")
+configureMainEngineStorage(userData,join(userData,"state/engine/engine-global"))
 
 const sha = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex")
 const canonicalBytes = (value: unknown) => new TextEncoder().encode(`${JSON.stringify(value, null, 2)}\n`)

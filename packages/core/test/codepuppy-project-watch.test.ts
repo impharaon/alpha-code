@@ -134,8 +134,8 @@ describe("project-wide file change events", () => {
           __resetCodePuppyBootstrapForTests()
           publishCodePuppyBootstrap(
             parseCodePuppyBootstrap({
-              v: 1,
-              paths: { userData: root, globalRoot: root, initialDirectory: root, database: ":memory:", engineConfigDirectory: root, officeMcpManifest: path.join(root, "tools.json") },
+              v: 2,
+              paths: { userData: root, globalRoot: root, initialDirectory: root, database: ":memory:", engineConfigDirectory: root, engineStorage: { dataHome: root, cacheHome: root, stateHome: root, data: root, cache: root, state: root, database: ":memory:", config: root }, standaloneConfigDirectory: root, officeMcpManifest: path.join(root, "tools.json") },
               engine: { modelsFetch: false, filewatcher: false },
               platform: { credentialRef: `{file:${path.join(root, "key")}}` },
               webSearch: { killSwitch: false },

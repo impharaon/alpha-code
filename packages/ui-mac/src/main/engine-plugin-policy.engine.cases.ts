@@ -1,3 +1,5 @@
+import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
+import { readCredentialTable, credentialStores } from "./codepuppy-secret-files"
 // #1713 / ADR-040 后果 4:项目来源的引擎插件跟随生产信任记录;用户全局来源照 OpenCode 原样加载。
 // 样本沿用 #1708 真引擎探针的目录、包缓存、同名别名与通配路径写法。每个插件求值第一行写标记,断言实际执行。
 // 允许臂先跑;两臂的包使用不同版本与缓存地址,避免模块缓存把第二次装载伪装成「没有执行」。
@@ -10,7 +12,7 @@ import { allowProject } from "../../test-component/codepuppy-engine"
 import { buildEngineServerOptions } from "./engine-server-options"
 import { withEngineAuthorization } from "./engine-authorization"
 import { injectCodePuppyConfig, type CodePuppyConfigInjectionResult } from "./codepuppy-config-injection"
-import { writeEngineConfigForFork, writeExplicitConfig } from "./engine-explicit-config"
+import { writeEngineConfigForFork, writeUserEngineConfig } from "./engine-explicit-config"
 import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
 import { assertExtPluginActive } from "./sidecar-ext-ready"
 import type { EngineFetch } from "./in-process-engine"
@@ -156,7 +158,7 @@ for (const arm of ["allowed", "unallowed"] as const) {
     test("项目插件:目录、配置条目、自带已同意、自写 allow、上级目录与同名 / 包名 / 通配路径按生产信任生效", async () => {
       projects = await fixture(arm)
       // 与生产同序(SPEC-engine-config-fence BR-03):main 在 fork 前写显式文件,sidecar 再注入
-      explicit = writeEngineConfigForFork(codepuppyBootstrap()).watch
+      explicit = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialStores({ userDataPath: (codepuppyBootstrap()).paths.userData })), normalizeEngineConfigDocument).watch
       handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1),引擎装载前现拉(P)
       injection = injectCodePuppyConfig(userData, ext, "stable", codepuppyBootstrap().paths.userConfig ?? null)
       expect(injection.ok).toBe(true)
@@ -188,7 +190,7 @@ for (const arm of ["allowed", "unallowed"] as const) {
       const user = JSON.parse(fs.readFileSync(explicit.userConfig!, "utf8")) as { policies?: unknown[] }
       const userFile = path.join(root, `${arm}-user-without-deny.json`)
       write(userFile, JSON.stringify({ ...user, policies: [] }))
-      writeExplicitConfig(file, userFile, explicit.layer, explicit.root)
+      writeUserEngineConfig(file, userFile, normalizeEngineConfigDocument, root)
       const opposite = await engineWith(`${arm}-without-user-deny`, { ...injection.config, file }, injection.models.file)
       await opposite.open(projects.p1)
       expect(opposite.ran()).toContain("global-user-denied")

@@ -15,6 +15,7 @@ import { Location } from "./location.js"
 import { AbsolutePath } from "./schema.js"
 import { ConfigVariable } from "./config/variable.js"
 import { ConfigNormalize } from "./config/normalize.js"
+import { codepuppyIsolation } from "./config/codepuppy-isolation.js"
 import { ConfigDiscovery } from "./config/discovery.js"
 import { ConfigWatch } from "./config/watch.js"
 import { ConfigIntegration } from "./config/integration.js"
@@ -314,7 +315,7 @@ export const layer = (options?: Options) =>
           Effect.map((entries) => entries.flat()),
         )
         const lockdown = ManagedPolicy.statements(managedPolicies)
-        const integrated = yield* Effect.forEach(integrations.values(), (document) =>
+        const integrated = codepuppyIsolation() ? [] : yield* Effect.forEach(integrations.values(), (document) =>
           supplies(lockdown, document.integrationID, document.connection).pipe(
             Effect.map((allowed) =>
               allowed
@@ -391,43 +392,46 @@ export const layer = (options?: Options) =>
         ),
         Effect.forkScoped({ startImmediately: true }),
       )
-      yield* bus.subscribe(Credential.Event.Switched).pipe(
-        Stream.filterEffect((event) =>
-          wellknown.entries().pipe(
-            Effect.map((entries) => entries.some((entry) => entry.integrationID === event.data.integrationID)),
-            Effect.orElseSucceed(() => false),
+      // codepuppy(ADR-053): imported credential/KV history must not activate remote config subscriptions or refreshes.
+      if (!codepuppyIsolation()) {
+        yield* bus.subscribe(Credential.Event.Switched).pipe(
+          Stream.filterEffect((event) =>
+            wellknown.entries().pipe(
+              Effect.map((entries) => entries.some((entry) => entry.integrationID === event.data.integrationID)),
+              Effect.orElseSucceed(() => false),
+            ),
           ),
-        ),
-        Stream.runForEach(() =>
-          reload().pipe(Effect.catchCause((cause) => Effect.logError("failed to reload wellknown config", { cause }))),
-        ),
-        Effect.forkScoped({ startImmediately: true }),
-      )
-      yield* bus.subscribe(WellKnown.Event.Updated).pipe(
-        Stream.runForEach(() =>
-          reload().pipe(Effect.catchCause((cause) => Effect.logError("failed to reload wellknown sources", { cause }))),
-        ),
-        Effect.forkScoped({ startImmediately: true }),
-      )
-      yield* Effect.sleep("10 minutes").pipe(
-        Effect.andThen(
-          Effect.suspend(() => {
-            if (!wellknown.snapshot().length) return Effect.void
-            return Effect.gen(function* () {
-              const changed = yield* wellknown
-                .refresh()
-                .pipe(
-                  Effect.catch((error) =>
-                    Effect.logWarning("failed to refresh wellknown manifests", { error }).pipe(Effect.as(false)),
-                  ),
-                )
-              if (!changed) yield* reload()
-            }).pipe(Effect.catchCause((cause) => Effect.logWarning("failed to refresh wellknown config", { cause })))
-          }),
-        ),
-        Effect.forever,
-        Effect.forkScoped({ startImmediately: true }),
-      )
+          Stream.runForEach(() =>
+            reload().pipe(Effect.catchCause((cause) => Effect.logError("failed to reload wellknown config", { cause }))),
+          ),
+          Effect.forkScoped({ startImmediately: true }),
+        )
+        yield* bus.subscribe(WellKnown.Event.Updated).pipe(
+          Stream.runForEach(() =>
+            reload().pipe(Effect.catchCause((cause) => Effect.logError("failed to reload wellknown sources", { cause }))),
+          ),
+          Effect.forkScoped({ startImmediately: true }),
+        )
+        yield* Effect.sleep("10 minutes").pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              if (!wellknown.snapshot().length) return Effect.void
+              return Effect.gen(function* () {
+                const changed = yield* wellknown
+                  .refresh()
+                  .pipe(
+                    Effect.catch((error) =>
+                      Effect.logWarning("failed to refresh wellknown manifests", { error }).pipe(Effect.as(false)),
+                    ),
+                  )
+                if (!changed) yield* reload()
+              }).pipe(Effect.catchCause((cause) => Effect.logWarning("failed to refresh wellknown config", { cause })))
+            }),
+          ),
+          Effect.forever,
+          Effect.forkScoped({ startImmediately: true }),
+        )
+      }
       yield* reloadLock.withPermit(reconcile(initial))
 
       const update = Effect.fn("Config.update")(

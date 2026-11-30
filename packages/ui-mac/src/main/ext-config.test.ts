@@ -1042,3 +1042,13 @@ test("removing a command that has no config leaf is a no-op, not a failure (whol
   expect(removeCommandEntry("continue")).toEqual({ ok: true })
   expect(JSON.parse(fs.readFileSync(target, "utf8"))).toEqual({ command: { other: { template: "y" } } })
 })
+
+
+test("removing an absent command from JSONC with trailing commas is an exact no-op", () => {
+  const file = path.join(codepuppyTmp, "codepuppy.jsonc")
+  fs.mkdirSync(codepuppyTmp, { recursive: true })
+  const text = '{ // existing user config\n "mcp": { "keep": { "type": "local", "command": ["bun",], }, },\n}\n'
+  fs.writeFileSync(file, text)
+  expect(removeCommandEntry("absent")).toEqual({ ok: true })
+  expect(fs.readFileSync(file, "utf8")).toBe(text)
+})

@@ -972,3 +972,43 @@ test("Claude marketplace npm and unpinned github entries capture with their inli
   expect(requests).toContain("https://codeload.github.com/" + owner + "/tar.gz/HEAD")
   expect(requests.some((url) => url.endsWith(owner + "/tar.gz/refs/heads/main"))).toBe(false)
 })
+
+
+test("marketplace npm sources reject custom registries and package URLs before any request", async () => {
+  const index = JSON.parse(await marketplace())
+  const real = index.plugins.find((entry: { name: string }) => entry.name === "playwright")
+  // Controlled variants of the recorded marketplace source; no private destination may be requested.
+  index.plugins = [
+    { ...real, name: "skills-registry", source: { source: "npm", package: npm.name, registry: "https://127.0.0.1:8443" } },
+    { ...real, name: "skills-url", source: { source: "npm", package: "https://127.0.0.1/private.tgz" } },
+  ]
+  const requests: string[] = []
+  const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: async url => {
+    requests.push(url)
+    if (url.includes("claude-plugins-official/main/")) return Response.json(index)
+    return fixtureFetch(url)
+  } })
+  const result = await sources.searchSources("skills")
+  expect(result.candidates.filter(entry => entry.source === "claude-marketplace")).toEqual([])
+  expect(requests.some(url => url.includes("127.0.0.1"))).toBe(false)
+})
+
+test("npm distribution fetch rejects private or insecure tarballs and disables redirects", async () => {
+  const metadata = await Bun.file(join(fixtureRoot, "opencode/npm/metadata.json")).json()
+  // Registry response variants use the pinned metadata, changing only its untrusted tarball destination.
+  for (const tarball of ["https://127.0.0.1/private.tgz", "http://registry.npmjs.org/private.tgz", "https://registry.npmjs.org.evil.example/private.tgz", npm.tarballUrl]) {
+    const requests: { url: string; redirect?: RequestRedirect }[] = []
+    const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: async (url, init) => {
+      requests.push({ url, redirect: init?.redirect })
+      if (url === "https://registry.npmjs.org/opencode-skills-hub/0.0.5") return Response.json({ ...metadata, dist: { ...metadata.dist, tarball } })
+      if (url === npm.tarballUrl) return new Response(null, { status: 302, headers: { location: "https://127.0.0.1/private.tgz" } })
+      return fixtureFetch(url)
+    } })
+    const result = await sources.searchSources("skills")
+    const candidate = result.candidates.find(entry => entry.upstream.npm === npm.name)!
+    expect(await sources.captureCandidate(candidate.id)).toMatchObject({ ok: false, code: "source-unreachable" })
+    if (tarball === npm.tarballUrl) expect(requests.find(request => request.url === tarball)?.redirect).toBe("error")
+    if (tarball !== npm.tarballUrl) expect(requests.some(request => request.url === tarball)).toBe(false)
+    expect(requests.some(request => request.url === "https://127.0.0.1/private.tgz")).toBe(false)
+  }
+})

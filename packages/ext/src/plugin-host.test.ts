@@ -13,7 +13,7 @@ import { afterEach, beforeAll, expect } from "bun:test"
 import { createHash } from "node:crypto"
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { delimiter as pathDelimiter, join } from "node:path"
+import { delimiter, join } from "node:path"
 import { LoadAPIKeyError } from "@ai-sdk/provider"
 import { __resetCodePuppyCredentialsForTests, publishCodePuppyCredentials } from "../../util/src/codepuppy-credentials"
 import { Cause, Effect, Exit, Fiber, Layer } from "effect"
@@ -4028,7 +4028,7 @@ it.effect("shell uses only its Location's document projection and removes inheri
   expect(event.env.CODEPUPPY_DOCUMENT_HOST).toBe("/current/host.json")
 }))
 
-it.effect("an enabled plugin's bin/ leads PATH for its Location's shell; a disabled plugin's does not (I-05)", () => Effect.gen(function* () {
+it.effect("an enabled plugin's bin/ appends to PATH for its Location's shell; a disabled plugin's does not (I-05)", () => Effect.gen(function* () {
   env({})
   const sample = yield* invocationSample("claude:feature-dev", { "bin/feature-tool": "#!/bin/sh\necho tool\n" })
   const membership = JSON.parse(readFileSync(join(sample.root, "skills-enabled.json"), "utf8"))
@@ -4040,7 +4040,7 @@ it.effect("an enabled plugin's bin/ leads PATH for its Location's shell; a disab
   const shellEvent = () => ({ command: "feature-tool", cwd: location.directory, timeout: 1000, shell: "/bin/sh", env: { PATH: "/usr/bin:/bin" } as Record<string, string | undefined> })
   const enabled = shellEvent()
   yield* hooks.trigger("shell", "create.before", enabled)
-  expect(enabled.env.PATH).toBe(join(sample.live, "tree", "bin") + pathDelimiter + "/usr/bin:/bin")
+  expect(enabled.env.PATH).toBe("/usr/bin:/bin" + delimiter + join(sample.live, "tree", "bin"))
   enable(membership.keys)
   const disabled = shellEvent()
   yield* hooks.trigger("shell", "create.before", disabled)

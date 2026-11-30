@@ -689,9 +689,16 @@ test("marketplace github, npm and shorthand sources resolve to fetchable sources
   expect(await variant({ source: "git-subdir", url: "your-org/monorepo", path: "tools/formatter" })).toEqual({ kind: "git", url: "https://github.com/your-org/monorepo", path: "tools/formatter" })
   expect(await variant({ source: "url", url: "git@github.com:your-org/formatter.git" })).toEqual({ kind: "git", url: "https://github.com/your-org/formatter" })
   expect(await variant({ source: "url", url: "https://gitlab.example.com/group/formatter.git", ref: "main" })).toEqual({ kind: "git", url: "https://gitlab.example.com/group/formatter.git", ref: "main" })
-  expect(await variant({ source: "npm", package: "@scope/formatter", version: "2.0.0", registry: "https://npm.example.com/" })).toEqual({ kind: "npm", package: "@scope/formatter", version: "2.0.0", registry: "https://npm.example.com" })
+  expect(await variant({ source: "npm", package: "@scope/formatter", version: "2.0.0", registry: "https://registry.npmjs.org/" })).toEqual({ kind: "npm", package: "@scope/formatter", version: "2.0.0", registry: "https://registry.npmjs.org" })
   expect(await variant({ source: "npm", package: "formatter@1.2.3" })).toEqual({ kind: "npm", package: "formatter@1.2.3" })
   expect(await variant({ source: "npm", package: "formatter", registry: "http://npm.example.com" })).toMatchObject({ kind: "unsupported" })
+  for (const source of [
+    { source: "npm", package: "formatter", registry: "https://127.0.0.1:8443" },
+    { source: "npm", package: "formatter", registry: "https://npm.example.com" },
+    { source: "npm", package: "formatter", registry: "https://registry.npmjs.org.evil.example" },
+    { source: "npm", package: "https://127.0.0.1/private.tgz" },
+    { source: "npm", package: "https://registry.npmjs.org/formatter/-/formatter.tgz" },
+  ]) expect(await variant(source)).toMatchObject({ kind: "unsupported" })
   expect(await variant({ source: "npm", package: "file:../formatter" })).toMatchObject({ kind: "unsupported" })
   expect(await variant({ source: "github", repo: "formatter" })).toMatchObject({ kind: "unsupported" })
 })
@@ -725,7 +732,7 @@ test("a marketplace entry is the manifest without plugin.json and appends compon
   const original = await captureStandardFixture("claude:feature-dev")
   const manifest = JSON.parse(new TextDecoder().decode(await original.readFile(".claude-plugin/plugin.json")))
   const hook = (command: string) => [{ hooks: [{ type: "command", command }] }]
-  const devTree = await captureStandardFixture("claude:feature-dev", { ".claude-plugin/plugin.json": JSON.stringify({ ...manifest, hooks: { PreToolUse: hook("manifest-pre"), Stop: hook("manifest-stop") } }), "extra/review.md": "---\ndescription: Extra\n---\nReview\n" })
+  const devTree = await captureStandardFixture("claude:feature-dev", { ".claude-plugin/plugin.json": JSON.stringify({ ...manifest, hooks: { PreToolUse: hook("manifest-pre"), Stop: hook("manifest-stop") } }), "extra/review.md": "---\ndescription: Extra\n---\nReview\n", "hooks/hooks.json": JSON.stringify({ hooks: { PreToolUse: hook("default-pre") } }) })
   const fields = { commands: ["./extra/review.md"], hooks: { PreToolUse: hook("entry-pre") }, lspServers: { ignored: { command: "x", extensionToLanguage: { ".x": "x" } } } }
   const strict = (await convert({ ...devTree, marketplaceEntry: { strict: true, fields } })).package
   expect(strict.entries.filter(entry => entry.kind === "command").map(entry => entry.sourcePath)).toEqual(expect.arrayContaining(["commands/feature-dev.md", "extra/review.md"]))
@@ -776,4 +783,36 @@ test("OpenCode 2 nested mcp.servers and plural agents/commands convert like the 
   expect(converted.entries).toContainEqual(expect.objectContaining({ kind: "command", sourcePath: ".opencode/commands/ship.md", sourceName: "ship", invocation: expect.objectContaining({ argumentSyntax: "opencode" }) }))
   const sse = (await (await converter()).convertPluginTree(await captureFixture("superpowers", { "opencode.json": JSON.stringify({ mcp: { servers: { docs: { type: "remote", transport: "sse", url: "https://example.com/sse" } } } }) }, "opencode"))).package
   expect(sse.entries).toContainEqual(expect.objectContaining({ kind: "mcp", sourceName: "docs", transport: "sse" }))
+})
+
+
+test("linked Codex plugins discover .agents/skills with the same definitions as copy mode", async () => {
+  const original = await captureStandardFixture("codex:temporal")
+  const copy = await captureStandardFixture("codex:temporal", {
+    "skills/temporal-developer/SKILL.md": null,
+    ".agents/skills/temporal-developer/SKILL.md": new TextDecoder().decode(await original.readFile("skills/temporal-developer/SKILL.md")),
+  })
+  const linked = (await (await converter()).convertPluginTree({
+    source: copy.source, materialization: "link", bindingId: `sha256:${"a".repeat(64)}`,
+    topLevel: copy.nodes.filter(node => !node.path.includes("/")).map(node => node.kind === "symlink" ? { ...node, mode: 0o777 } : { kind: node.kind, path: node.path, mode: node.mode }),
+    readDirectory: async directory => copy.nodes.filter(node => node.path.startsWith(directory + "/") && !node.path.slice(directory.length + 1).includes("/")),
+    readFile: copy.readFile,
+  })).package
+  expect(linked.entries.find(entry => entry.kind === "skill" && entry.sourceName === "temporal-developer")).toMatchObject({ directory: ".agents/skills/temporal-developer" })
+  expect(linked.entries).toEqual((await (await converter()).convertPluginTree(copy)).package.entries)
+})
+
+test("OpenCode direct servers named servers and timeout retain object timeouts", async () => {
+  const { parse } = await import("jsonc-parser/lib/esm/main.js")
+  const config = parse(await Bun.file(join(fixtureRoot, "opencode/local-config.jsonc")).text()) as { mcp: Record<string, Json> }
+  // Rename actual local/remote definitions from the pinned OpenCode config to the reserved property names.
+  const local = Object.values(config.mcp).find(value => typeof value === "object" && value !== null && "type" in value && value.type === "local")
+  const remote = Object.values(config.mcp).find(value => typeof value === "object" && value !== null && "type" in value && value.type === "remote")
+  expect(local).toBeDefined()
+  expect(remote).toBeDefined()
+  const converted = (await (await converter()).convertPluginTree(await captureFixture("superpowers", {
+    "opencode.json": JSON.stringify({ mcp: { servers: { ...local as object, timeout: { startup: 1200, execution: 3400 } }, timeout: remote } }),
+  }, "opencode"))).package
+  expect(converted.entries.find(entry => entry.kind === "mcp" && entry.sourceName === "servers")).toMatchObject({ transport: "stdio", timeouts: { startupMs: 1200, executionMs: 3400 } })
+  expect(converted.entries.find(entry => entry.kind === "mcp" && entry.sourceName === "timeout")).toMatchObject({ transport: "http" })
 })

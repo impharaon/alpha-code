@@ -626,6 +626,39 @@ test("BC3 production account save re-applies the same standalone MCP package and
 })
 
 
+// secrets design v3.6 §4.3.2 (c): the account save returns only after the engine acknowledged the table holding the new
+// token. The package is off here: a disable never waits in convergence, so only the save entry's own wait holds it.
+test("the account save returns only after the engine acknowledged the table with the new token",async()=>{
+ const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {attachCredentialPublication}=await import("../src/main/sidecar-credentials")
+ const {buildCredentialTable}=await import("../src/main/codepuppy-credential-table")
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch as typeof fetch)
+ const sent:Array<{revision:number;credentials:Record<string,{value:string}>}>=[]
+ const port=attachCredentialPublication({table:()=>buildCredentialTable(join(root,"user-data"),()=>{}),post:message=>void sent.push(message as never)})
+ try{
+  const found=await handlers.get("ext-sources-search")!({sender:{id:1}},"io.github.github/github-mcp-server") as import("../src/main/plugin-sources").SourceSearchResultV1
+  const candidate=found.candidates.find(candidate=>candidate.source==="mcp-registry")!
+  const result=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"registered_token_save",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"}) as import("../src/shared/plugin-install").InstallOutcomeV1
+  if(!result.ok)throw Error(result.detail)
+  await settlePackageRuntime()
+  expect(await handlers.get("ext-set-package-state")!({sender:{id:1}},{packageId:result.packageId,state:"disabled"})).toMatchObject({ok:true})
+  await settlePackageRuntime()
+  const pending=await handlers.get("ext-package-authorization")!({sender:{id:1}},result.packageId) as import("../src/shared/package-admission").PackageAuthorizationResultV1
+  if(!pending.ok)throw Error(pending.reason)
+  const item=pending.items.find(item=>item.kind==="secret")!
+  const token="REGISTERED_PACKAGE_TOKEN_CANARY"
+  sent.length=0
+  let returned=false
+  const saving=Promise.resolve(handlers.get("ext-save-package-secrets")!({sender:{id:1}},{packageId:result.packageId,secrets:{[item.prerequisiteId]:token}})).then(value=>{returned=true;return value})
+  for(let turn=0;turn<300&&!sent.length;turn++)await new Promise(resolve=>setTimeout(resolve,10))
+  expect(sent.some(message=>Object.values(message.credentials).some(entry=>entry.value===token))).toBe(true)
+  await new Promise(resolve=>setTimeout(resolve,200))
+  expect(returned).toBe(false)
+  expect(port.receive({type:"credentials.published",revision:sent.at(-1)!.revision})).toBe(true)
+  expect(await saving).toMatchObject({ok:true})
+ }finally{port.detach();fetchSpy.mockRestore()}
+})
+
 test("R14 B3 current Registry package account state crosses the real tool bridge and matches renderer state", async () => {
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
  const {createHubBridge}=await import("../../ext/src/hub-bridge")

@@ -17,6 +17,7 @@ import { createManagedMcpConvergence } from "../src/main/package-mcp-activation"
 import { tryAcquireBundleLock } from "../src/main/ext-bundle-lock"
 import { WORKSPACE_MARKER } from "../src/shared/office-advisories"
 import type { EngineConnection } from "../src/main/engine-authorization"
+import { credentialsPublished } from "../src/main/sidecar-credentials"
 
 const sandbox = engineSandbox()
 const model = scriptedModel()
@@ -112,7 +113,7 @@ async function machine(
     globalRoot: () => root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
   })
   const convergence = (through: EngineConnection = connection) =>
-    createManagedMcpConvergence({ root: () => root, awaitServer: async () => through, directory: () => project, userDataPath: () => host.userData })
+    createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => through, directory: () => project, userDataPath: () => host.userData })
   const converge = convergence()
   /** 生产开关:持久写(账本 + 允许集 + codepuppy.jsonc 投影),再交 main 的唯一运行时入口(与 ext-ipc 同一顺序)。 */
   const toggle = async (server: string, state: "enabled" | "disabled") => {

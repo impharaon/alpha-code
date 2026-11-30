@@ -2,7 +2,8 @@ import { readdir, readFile, readlink, realpath, stat } from "node:fs/promises"
 import type { BigIntStats, Dirent } from "node:fs"
 import path from "node:path"
 import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
-import { credentialValues, documentValues, secretScalar } from "./secret-values"
+import { codepuppyCredentialValues } from "../../util/src/codepuppy-credentials"
+import { credentialValues, documentValues, registeredCredentialUnits, secretScalar } from "./secret-values"
 
 export function sourceVersion(value: Pick<BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">) {
   return [value.dev, value.ino, value.size, value.mtimeNs, value.ctimeNs].join(":")
@@ -85,7 +86,15 @@ export function createSecretFiles(roots: ProtectedFiles.ProtectedRoots, credenti
     } else remember(values)
     files.set(key, version)
   }
+  let registered: readonly string[] | undefined
   const scan = async () => {
+    // Spec v7 BR-03: the values the app registered, from the engine process's credential table (design v3.6 §4.3.2). A table
+    // this bundle cannot parse rejects the refresh, so that output is hidden (BR-07).
+    const table = codepuppyCredentialValues()
+    if (table !== registered) {
+      remember(table.flatMap(registeredCredentialUnits))
+      registered = table
+    }
     const sources = ProtectedFiles.sources(roots)
     // Design §10 SPEC5-04: HOME is itself a source root, and the stores live under it; they never count as inside a source.
     const inside = (file: string) => !reachesStore(file) && withinSources(sources, file)

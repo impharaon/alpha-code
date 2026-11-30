@@ -11,6 +11,8 @@ import { ProtectedFiles } from "../../schema/src/codepuppy-protected-files"
 import { UNATTENDED_DENIAL_KEY, unattendedDenialCopy } from "../../schema/src/codepuppy-unattended"
 import { createSecretMask, replaceSecretBytes } from "./secret-mask"
 import { separatelyBundledEngine } from "./engine-runtime.harness"
+import type { ToolFacts } from "./policy/identity"
+import { __resetCodePuppyCredentialsForTests } from "../../util/src/codepuppy-credentials"
 
 const owned: string[] = []
 afterEach(async () => {
@@ -120,6 +122,10 @@ test("overlapping values and dynamic key collisions never rescan replacements", 
       ]),
     ).toString(),
   ).toBe(`${ProtectedFiles.REDACTED}-${ProtectedFiles.REDACTED}`)
+  // A value's remembered hit inside a consumed span is searched again from the cursor (its next hit stays usable).
+  expect(Buffer.from(replaceSecretBytes(Buffer.from("abcbc-c"), ["ab", "bc", "c"].map((value) => Buffer.from(value)))).toString()).toBe(
+    `${ProtectedFiles.REDACTED}${ProtectedFiles.REDACTED}${ProtectedFiles.REDACTED}-${ProtectedFiles.REDACTED}`,
+  )
   const {
     mask,
     values: [first, second],
@@ -195,6 +201,22 @@ test("masking failure hides payload without stopping execution", async () => {
   expect(result.output).toBeUndefined()
   const update = await mask.preview({ diff: value })
   expect(update).toEqual({ output: ProtectedFiles.MASKING_FAILED_TEXT })
+})
+
+// Spec AC-08 / design §5: a hidden shell result still carries its verified execution state (here a table read failure, BR-07).
+test("a hidden shell result keeps the verified exit code", async () => {
+  const { mask, values: [value] } = await setup()
+  const shell = { identity: { source: "builtin", origin: "", name: "shell" }, technicalId: "shell", authority: { kind: "not-asserted" }, location: { kind: "local" } } as unknown as ToolFacts
+  await mask.begin({ call, kind: "tool" })
+  ;(globalThis as Record<symbol, unknown>)[Symbol.for("codepuppy.credentials")] = { relative: { value: "x", use: { kind: "inline" } } }
+  try {
+    const result = await mask.result({ facts: shell, call, tool: "shell", result: { content: value, metadata: { output: value, exit: 7, truncated: false, description: value } } })
+    expect(result.content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
+    expect(result.metadata).toMatchObject({ output: ProtectedFiles.MASKING_FAILED_TEXT, exit: 7 })
+    expect(JSON.stringify(result)).not.toContain(value)
+  } finally {
+    __resetCodePuppyCredentialsForTests()
+  }
 })
 
 test("locations and root failures stay independent", async () => {

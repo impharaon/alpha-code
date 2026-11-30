@@ -100,6 +100,7 @@ import { locatedFiles } from "./plugin-command-fence"
 import { createSourceInstaller, installCatalogFromSource } from "./install-from-source"
 import { createPackageDeclarationResolver } from "./package-declarations"
 import { createManagedMcpConvergence, managedMcpNamesOf } from "./package-mcp-activation"
+import { credentialsPublished } from "./sidecar-credentials"
 import { generationMcpServerNames } from "./mcp-server-records"
 import { findMcpServerRecord } from "./mcp-server-lifecycle"
 import { isInstallOutcomeV1, type InstallRequestV1 } from "../shared/plugin-install"
@@ -146,7 +147,7 @@ export function registerExtIpcHandlers(
     }
   }
   // I-11(design v9 §4.4「运行时收敛」):受管全局 MCP 的一切运行时操作只经这一个实例(按名串行,执行时读最终投影)。
-  const runManagedMcp = createManagedMcpConvergence({ root: codepuppyGlobalRoot, awaitServer, directory: codepuppyUserWorkspaceDir, userDataPath: () => userDataPath, log: (line) => getLogger()?.warn(line) })
+  const runManagedMcp = createManagedMcpConvergence({ root: codepuppyGlobalRoot, awaitServer, directory: codepuppyUserWorkspaceDir, userDataPath: () => userDataPath, log: (line) => getLogger()?.warn(line), credentialsPublished })
   const mcpDependencyErrors = new Map<string, string>()
   const mcpDependencyKey = (directory: string, name: string) => JSON.stringify([directory, name])
   const convergeManagedMcp = async (names: readonly string[]) => {
@@ -1518,15 +1519,20 @@ export function registerExtIpcHandlers(
     return result
   }))
   ipcMain.handle(GATED_WRITE_CHANNELS.savePackageSecrets, barrier(async (intent: unknown) => {
-    const result = await gatedWrite.savePackageSecrets(intent)
-    const packageId = packageIdOf(intent)
-    if (!packageId) return result
-    const names = managedMcpNamesOf(codepuppyGlobalRoot(), packageId)
-    await convergeManagedMcp(names)
-    // v9-9:换掉本代启动时已在内联层里的远程定义(凭据引用带版本)⇒ 换代;本代中途新装的只收敛。
-    if (result && typeof result === "object" && "ok" in result && result.ok && names.some((name) => generationMcpServerNames().has(name)))
-      reloads.request({ scope: "global", items: packageReloadItems(packageId), reason: `saved package credentials ${packageId}`, connectorChange: true })
-    return result
+    try {
+      const result = await gatedWrite.savePackageSecrets(intent)
+      const packageId = packageIdOf(intent)
+      if (!packageId) return result
+      const names = managedMcpNamesOf(codepuppyGlobalRoot(), packageId)
+      await convergeManagedMcp(names)
+      // v9-9:换掉本代启动时已在内联层里的远程定义(凭据引用带版本)⇒ 换代;本代中途新装的只收敛。
+      if (result && typeof result === "object" && "ok" in result && result.ok && names.some((name) => generationMcpServerNames().has(name)))
+        reloads.request({ scope: "global", items: packageReloadItems(packageId), reason: `saved package credentials ${packageId}`, connectorChange: true })
+      return result
+    } finally {
+      // secrets 设计 v3.6 §4.3.2 (c):保存返回时新令牌已登记(这一代 sidecar 回执了含它的整表),不论连接器启用、停用
+      await credentialsPublished()
+    }
   }))
   ipcMain.handle(GATED_WRITE_CHANNELS.rollback, barrier(gatedWrite.rollback))
   ipcMain.handle(GATED_WRITE_CHANNELS.setInstallState, barrier(async (intent: unknown) => {

@@ -29,8 +29,8 @@ import { join } from "node:path"
 import { buildFenceAddon } from "../../scripts/build-fence-addon"
 import { loadFenceAddon } from "./process-fence-apply"
 import { trialCompileProfile } from "./process-fence-compile"
-import { planProcessFence, planProtectedLocations, type ProcessFencePlan } from "./process-fence-plan"
-import { processFenceRulesCover, processFenceWriteRules, resolvePackageManagerLocations, WORKSPACE_WRITE_EXTENSION_CLASS, type ConfigFenceRule } from "./process-fence-profile"
+import { planProcessFence, planProtectedLocations, type PlanProcessFenceInput, type ProcessFencePlan } from "./process-fence-plan"
+import { processFenceRulesCover, processFenceWriteRules, resolvePackageManagerLocations, WORKSPACE_WRITE_EXTENSION_CLASS } from "./process-fence-profile"
 import { credentialStores } from "./codepuppy-secret-files"
 import { documentRuntimeLocations } from "./document-runtime"
 
@@ -241,7 +241,7 @@ function tree(name: string) {
 }
 
 /** The production planner for such a machine (same deps as beforeAll). */
-function planFor(t: ReturnType<typeof tree>, options: { userData?: string; envFile?: string; configHome?: string; homebrewFence?: ConfigFenceRule[] } = {}) {
+function planFor(t: ReturnType<typeof tree>, options: { userData?: string; envFile?: string; configHome?: string; homebrewFence?: PlanProcessFenceInput["homebrewFence"] } = {}) {
   const userDataPath = options.userData ?? t.userData
   const config = options.configHome ?? join(t.home, ".config")
   return planProcessFence(

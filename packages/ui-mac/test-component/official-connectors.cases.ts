@@ -82,6 +82,7 @@ import type {
   McpLocalPayloadV1,
   McpRemotePayloadV1,
 } from "../src/shared/host-extension-package-contract/decoder"
+import { credentialsPublished } from "../src/main/sidecar-credentials"
 import type { PackageCapabilityV1, PackageProfileIdV1 } from "../src/shared/host-extension-package-contract/registry"
 let iso = "",
   root = "",
@@ -409,7 +410,7 @@ test("desktop SQLite package without a DSN keeps an engine-visible definition ac
   expect(await savePackageSecretsV1({ packageId: "package:dbhub-readonly", secrets: { "mcp:dbhub-readonly#DSN": `sqlite://${database}` } }, deps)).toMatchObject({ ok: true })
   // I-11(v9-R2):the save no longer materializes; the IPC requests convergence, whose credential step runs without an engine too.
   const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
-  await createManagedMcpConvergence({ root: () => root, awaitServer: async () => { throw Error("no engine in this case") }, directory: () => home, userDataPath: () => join(home, "userData") })(["dbhub-readonly"])
+  await createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => { throw Error("no engine in this case") }, directory: () => home, userDataPath: () => join(home, "userData") })(["dbhub-readonly"])
   expect(await readPackageAuthorizationV1("package:dbhub-readonly", deps)).toMatchObject({ ok: true, items: [{ kind: "secret", saved: true }] })
   expect(leaf().enabled).not.toBe(false)
   engineKeeps(leaf())
@@ -934,13 +935,31 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
       // I-11(design v9 §5「MCP 组件开关」):an official toggle is the durable write plus convergence — no reload
       // request and no restart, whether or not answers are running. The credential step follows the ledger intent.
       busy = true
-      for (const [state, expected] of [["enabled", value], ["disabled", ""]] as const) {
-        const toggled = await handlers.get("ext-set-install-state")!({}, { type: "mcp", name, scope: "global", state })
-        expect(toggled).toMatchObject({ ok: true })
-        expect(toggled).not.toHaveProperty("reason")
-        await scheduler.settled()
-        expect(events).toEqual([])
-        expect(readFileSync(officialConnectorConfig(root, name, versions[0]!).file, "utf8")).toBe(expected)
+      // secrets design v3.6 §4.3.2: materialising the runtime plaintext pushes the whole table to the generation (acknowledged
+      // here at once); writing the disabled empty file pushes nothing.
+      const { attachCredentialPublication } = await import("../src/main/sidecar-credentials")
+      const { buildCredentialTable } = await import("../src/main/codepuppy-credential-table")
+      const pushed: Array<{ revision: number; credentials: Record<string, { value: string }> }> = []
+      const publication = attachCredentialPublication({
+        table: () => buildCredentialTable(join(home, "userData"), () => {}),
+        post: (message) => {
+          pushed.push(message as never)
+          queueMicrotask(() => publication.receive({ type: "credentials.published", revision: (message as { revision: number }).revision }))
+        },
+      })
+      try {
+        for (const [state, expected] of [["enabled", value], ["disabled", ""]] as const) {
+          pushed.length = 0
+          const toggled = await handlers.get("ext-set-install-state")!({}, { type: "mcp", name, scope: "global", state })
+          expect(toggled).toMatchObject({ ok: true })
+          expect(toggled).not.toHaveProperty("reason")
+          await scheduler.settled()
+          expect(events).toEqual([])
+          expect(readFileSync(officialConnectorConfig(root, name, versions[0]!).file, "utf8")).toBe(expected)
+          expect([state, pushed.length, pushed.some((message) => Object.values(message.credentials).some((entry) => entry.value === value))]).toEqual(state === "enabled" ? [state, 1, true] : [state, 0, false])
+        }
+      } finally {
+        publication.detach()
       }
       busy = false
       // Make cleanup fail after configuration removal. The receipt must survive for retry.
@@ -1079,7 +1098,7 @@ export default {id:"test.official-runtime",setup:async(ctx)=>{
     expect(before.names).toEqual([])
     expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
     mkdirSync(deps.userDataPath, { recursive: true }) // main's userData always exists; the credential stores (none here) live in it
-    const converge = createManagedMcpConvergence({ root: () => root, awaitServer: async () => connection, directory: () => slot.projectDirectory, userDataPath: () => deps.userDataPath })
+    const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => connection, directory: () => slot.projectDirectory, userDataPath: () => deps.userDataPath })
     const apply = () => converge(["github-official"])
     await apply()
     expect((await tools()).names).toEqual([])
@@ -1149,7 +1168,7 @@ test("I-11 proof 7: a project-only dbhub whose SQLite file moved stays off in it
   const database = join(home, "project-a.db")
   new Database(database).close()
   expect(await savePackageSecretsV1({ packageId: "package:dbhub-readonly", secrets: { "mcp:dbhub-readonly#DSN": `sqlite://${database}` } }, deps)).toMatchObject({ ok: true })
-  const converge = createManagedMcpConvergence({ root: () => root, awaitServer: async () => { throw Error("no engine in this case") }, directory: () => home, userDataPath: () => join(home, "userData") })
+  const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => { throw Error("no engine in this case") }, directory: () => home, userDataPath: () => join(home, "userData") })
   await converge(["dbhub-readonly"])
   const allowedInProject = () => managedMcpAllowedHere("dbhub-readonly", readPackageAllowSet(root), identity.scope.projectPath)
   expect(allowedInProject()).toBe(true)
@@ -1184,7 +1203,7 @@ test("I-11 ruling 1: a convergence parked across a startup recovery cannot leave
   }
   const engine = Promise.withResolvers<{ url: string; username: string; password: string }>()
   mkdirSync(deps.userDataPath, { recursive: true }) // main's userData always exists; the credential stores (none here) live in it
-  const converge = createManagedMcpConvergence({ root: () => root, awaitServer: () => engine.promise, directory: () => home, userDataPath: () => deps.userDataPath })
+  const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: () => engine.promise, directory: () => home, userDataPath: () => deps.userDataPath })
   // Run 1 reads the intent "disabled" when it starts and parks on the engine (it clears only after disconnecting).
   expect(await setPackageStateV1({ packageId: "package:github-official", state: "disabled" }, deps)).toMatchObject({ ok: true })
   const disabling = converge(["github-official"])
@@ -1256,7 +1275,7 @@ test("I-11 official GitHub engine: off at startup, on at runtime without a resta
   const running = await host.start()
   try {
     const connection = { url: running.url, username: "opencode", password: `cp-${name}` }
-    const converge = createManagedMcpConvergence({ root: () => globalRoot, awaitServer: async () => connection, directory: () => host.projectDirectory, userDataPath: () => host.userData })
+    const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => globalRoot, awaitServer: async () => connection, directory: () => host.projectDirectory, userDataPath: () => host.userData })
     const at = (directory: string) => async (method: string, route: string, body?: unknown) => {
       const response = await running.fetch(new Request(`http://codepuppy-sidecar.invalid${route}`, {
         method, headers: { "x-opencode-directory": encodeURIComponent(directory), "content-type": "application/json" },

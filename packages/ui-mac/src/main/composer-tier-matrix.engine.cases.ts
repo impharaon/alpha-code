@@ -39,6 +39,11 @@ import { createShellRunState, shellRunProps, transitionShellRun, viewShellRun } 
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { allowProject, codepuppyEngine, fakeMainReceived, policyStore, probe, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
 import { watchExplicitSources } from "./engine-explicit-config"
+import { handOverCredentials, mainCredentialTable } from "../../test-component/credential-table"
+import { writeMcpSecretVersioned } from "./codepuppy-mcp-secrets"
+import { attachCredentialPublication, credentialsPublished, publishAcknowledged, type CredentialsMessage } from "./sidecar-credentials"
+import { customProviderSecretName, secretFilePath, writeSecretFileAtomic } from "./codepuppy-secret-files"
+import { BYOK_ADAPTERS } from "./byok-adapters"
 
 const sandbox = engineSandbox()
 // Exhaustive input on the published domain axis; never inherit a host credential location.
@@ -67,6 +72,7 @@ const model = scriptedModel()
 const modelRequests = model.requests
 let running: Running | undefined
 let projectDirectory = ""
+let userData = ""
 let store: Awaited<ReturnType<typeof policyStore>> | undefined
 const send = (method: string, route: string, body?: unknown) => running!.send(method, route, body)
 
@@ -99,6 +105,7 @@ beforeAll(async () => {
     },
   })
   projectDirectory = host.projectDirectory
+  userData = host.userData
   // `#1713`:R6c / R6d 的命令写了 agent / subtask —— 这是一个用户已允许的项目(未允许时这两个字段暂缓)
   allowProject(projectDirectory)
   running = await host.start()
@@ -908,6 +915,124 @@ describe("protected files", () => {
       } finally { if (blocked) fs.rmdirSync(blocked) }
     })
   })
+
+  test("protected files registered credential in an ordinary file", async () => {
+    // Spec v7 BR-03: a value the app registered (main's store layout, published by buildCredentialTable) is masked in an ordinary
+    // file, read and printed; ordinary text stays. It is registered after this Location started, stays masked once it leaves
+    // the table, and a very short registered value is masked as well.
+    const name = BYOK_ADAPTERS[0]!.keyEnv
+    const key = `sk-byok-${randomUUID()}`
+    const short = "#k9"
+    const store = path.dirname(secretFilePath(userData, name))
+    await protectedRow(BUILD, { "notes.txt": `model key: ${key}\nplain line stays\n` }, async (row) => {
+      try {
+        writeSecretFileAtomic(store, name, key)
+        handOverCredentials()
+        expect(await row.call("read", { path: "notes.txt" })).toEqual([])
+        const read = await row.snapshot()
+        hidden(read, [key])
+        for (const text of [read.model, read.records, read.cards]) {
+          expect(text.includes("model key: [REDACTED]")).toBe(true)
+          expect(text.includes("plain line stays")).toBe(true)
+        }
+        expect(await row.call("shell", { command: "cat notes.txt" })).toEqual([])
+        const shell = await row.snapshot()
+        const disk = fs.readFileSync(row.captures[0]!.file, "utf8")
+        hidden({ ...shell, disk, card: row.card() }, [key])
+        for (const text of [shell.model, shell.records, disk, row.card()?.output ?? ""]) {
+          expect(text.includes("model key: [REDACTED]")).toBe(true)
+          expect(text.includes("plain line stays")).toBe(true)
+        }
+        fs.rmSync(path.join(store, name))
+        writeSecretFileAtomic(store, customProviderSecretName("tiny"), short)
+        handOverCredentials()
+        fs.appendFileSync(path.join(row.directory, "notes.txt"), `pin: ${short}\n`)
+        expect(await row.call("read", { path: "notes.txt" })).toEqual([])
+        const later = await row.snapshot()
+        hidden(later, [key, short])
+        for (const line of ["model key: [REDACTED]", "pin: [REDACTED]", "plain line stays"]) expect([line, later.model.includes(line)]).toEqual([line, true])
+      } finally {
+        for (const file of [name, customProviderSecretName("tiny")]) fs.rmSync(path.join(store, file), { force: true })
+        handOverCredentials()
+      }
+    })
+  })
+
+  test("protected files a credential table that cannot be read hides that output", async () => {
+    // Spec BR-07: while this command runs the engine process holds a credential table its bundles reject.
+    const TABLE = Symbol.for("codepuppy.credentials")
+    const slot = globalThis as unknown as Record<symbol, unknown>
+    await protectedRow(BUILD, {
+      "notes.txt": "plain line stays\n",
+      "run.mjs": "import fs from 'node:fs'; console.log(fs.readFileSync('notes.txt','utf8')); fs.writeFileSync('completed','yes'); process.exit(7);",
+    }, async (row) => {
+      let armed = true
+      let good: unknown
+      const restore = () => {
+        if (good === undefined) return
+        slot[TABLE] = good
+        good = undefined
+      }
+      await row.context.shell.hook("create.before", (event: { command: string }) => {
+        if (!armed || !event.command.includes("run.mjs")) return
+        armed = false
+        good = slot[TABLE]
+        slot[TABLE] = { relative: { value: "x", use: { kind: "inline" } } }
+      })
+      // The turn's next model request reads the platform credential from the same table.
+      await row.context.shell.hook("capture", (event: ShellCapture) => { if (event.phase === "end") restore() })
+      try {
+        expect(await row.call("shell", { command: "node run.mjs" })).toEqual([])
+        expect(armed).toBe(false)
+        expect(fs.readFileSync(path.join(row.directory, "completed"), "utf8") === "yes").toBe(true)
+        const result = await row.snapshot()
+        expect(row.parts.some((part) => part.tool === "shell" && part.state.status === "completed" && part.state.metadata.exit === 7)).toBe(true)
+        for (const text of [result.model, result.records, row.card()?.output ?? ""]) {
+          expect(text.includes(ProtectedFiles.MASKING_FAILED_TEXT)).toBe(true)
+          expect(text.includes("plain line stays")).toBe(false)
+        }
+      } finally { restore() }
+    })
+  })
+
+  test("protected files a connector token saved while a shell runs is masked once its table is acknowledged", async () => {
+    // Design v3.6 §4.3.2: saving writes through main's store writer, which pushes the whole table to this generation. On a
+    // busy sidecar thread that push waits (fence P-18); here the port delivers it 1.5 s later. Once the save's wait returned,
+    // the background shell's next print and a read both show the mask.
+    const token = `tok-${randomUUID()}`
+    const server = "notes-connector"
+    await protectedRow(BUILD, {
+      "notes.txt": `log: ${token}\nplain line stays\n`,
+      "print.mjs": "import fs from 'node:fs'; const wait=async f=>{while(!fs.existsSync(f)) await new Promise(r=>setTimeout(r,20))}; console.log('waiting'); await wait('go'); console.log(fs.readFileSync('notes.txt','utf8')); await wait('done');",
+    }, async (row) => {
+      const held: Array<Extract<CredentialsMessage, { revision: number }>> = []
+      const port = attachCredentialPublication({ table: mainCredentialTable, post: (message) => void held.push(message as Extract<CredentialsMessage, { revision: number }>) })
+      try {
+        expect(await row.call("shell", { command: "node print.mjs", background: true })).toEqual([])
+        await eventually(() => row.captures.length > 0 && fs.readFileSync(row.captures[0]!.file, "utf8").includes("waiting"), "background shell running")
+        const capture = row.captures[0]!
+        expect(writeMcpSecretVersioned(userData, server, "v-0000aaaa", "TOKEN", token)).toMatchObject({ ok: true })
+        expect(held).toHaveLength(1)
+        setTimeout(() => { for (const message of held.splice(0)) publishAcknowledged(message, (reply) => port.receive(reply)) }, 1500)
+        await credentialsPublished()
+        fs.writeFileSync(path.join(row.directory, "go"), "")
+        await eventually(() => fs.readFileSync(capture.file, "utf8").includes("plain line stays"), "background print after the save")
+        const live = fs.readFileSync(capture.file, "utf8")
+        expect(await row.call("read", { path: "notes.txt" })).toEqual([])
+        const read = await row.snapshot()
+        hidden({ live, ...read }, [token])
+        expect(live.includes("log: [REDACTED]")).toBe(true)
+        for (const line of ["log: [REDACTED]", "plain line stays"]) expect([line, read.model.includes(line)]).toEqual([line, true])
+        fs.writeFileSync(path.join(row.directory, "done"), "")
+        await eventually(() => row.captures.some((event) => event.id === capture.id && event.phase === "end"), "background shell end")
+        hidden({ disk: fs.readFileSync(capture.file, "utf8") }, [token])
+      } finally {
+        port.detach()
+        fs.rmSync(path.join(userData, "codepuppy-mcp-secrets", server), { recursive: true, force: true })
+        handOverCredentials()
+      }
+    })
+  }, 60_000)
 
   test("protected files Code Mode results errors and cancelled progress", async () => {
     const value = "1234"

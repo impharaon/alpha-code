@@ -1,30 +1,30 @@
 {
- "_source": "Sampled by `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` (alpha-code#1668 L6) at 1efd4cd34a: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. Message lineage: via the adapter, a prompt with agent build (2.x records agent-switched first; permission asks answered once), then summarize (compaction), then a composer shell command echo lineage. `final` = order=asc once the compaction settled and the shell exited.",
- "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-Vp0SLy/proj",
- "sessionID": "ses_ddd3bf913ffelzllDi4699la3U",
+ "_source": "Sampled by `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` (alpha-code#1668 L6) at 8fcf26d064: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. Message lineage: via the adapter, a prompt with agent build (2.x records agent-switched first; permission asks answered once), then summarize (compaction), then a composer shell command echo lineage. `final` = order=asc once the compaction settled and the shell exited.",
+ "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-0TWAvj/proj",
+ "sessionID": "ses_dd516cceaffem0HSGVg63Oug6u",
  "final": [
   {
-   "id": "msg_222c406ee001N73SR9uslNdwdJ",
+   "id": "msg_22ae933170011EBHCy3cPhLOzr",
    "time": {
-    "created": 1795879601902
+    "created": 1796016255767
    },
    "type": "agent-switched",
    "agent": "build"
   },
   {
-   "id": "msg_222c406f000125bY1lF2xHxbCg",
+   "id": "msg_22ae9331800158YFwS66dK5Y9x",
    "time": {
-    "created": 1795879601907
+    "created": 1796016255770
    },
    "text": "say hello plainly",
    "type": "user"
   },
   {
-   "id": "msg_222c406f8001XRrWV4Kc8iA7YR",
+   "id": "msg_22ae9331e001qM2ihX3sEI9vjr",
    "time": {
-    "created": 1795879601913,
-    "streamed": 1795879602041,
-    "completed": 1795879602053
+    "created": 1796016255776,
+    "streamed": 1796016255905,
+    "completed": 1796016255935
    },
    "type": "assistant",
    "agent": "build",
@@ -57,18 +57,18 @@
    }
   },
   {
-   "id": "msg_222c40786001Wjwi2N0VjLdetC",
+   "id": "msg_22ae933c2001dC93ssabUMOvYO",
    "time": {
-    "created": 1795879602054
+    "created": 1796016255938
    },
    "type": "idle",
    "outcome": "succeeded"
   },
   {
    "type": "compaction",
-   "id": "msg_222c407bf001VSia9eGp0PsCot",
+   "id": "msg_22ae933e4001wGapGQQqps8ym9",
    "time": {
-    "created": 1795879602115
+    "created": 1796016255974
    },
    "status": "failed",
    "reason": "manual",
@@ -88,24 +88,24 @@
    }
   },
   {
-   "id": "msg_222c409d1001xNAg18l93CChN4",
+   "id": "msg_22ae935fa001Y4G3U7jLKVJbvK",
    "time": {
-    "created": 1795879602641
+    "created": 1796016256506
    },
    "type": "idle",
    "outcome": "succeeded"
   },
   {
-   "id": "msg_222c409de0026HDlc1MwuAknni",
+   "id": "msg_22ae93604002S0TI8pguH86Jg2",
    "metadata": {
     "background": true
    },
    "time": {
-    "created": 1795879602654,
-    "completed": 1795879602661
+    "created": 1796016256516,
+    "completed": 1796016256520
    },
    "type": "shell",
-   "shellID": "sh_222c409dc001WKAXMpKSws0TZP",
+   "shellID": "sh_22ae936030019zJ1F0gY2DZVnM",
    "command": "echo lineage",
    "status": "exited",
    "exit": 0,
@@ -136,7 +136,7 @@
    "packages/theme": "0afba31d85d03fa7e34f8a98a38ccf355d6ec6c5",
    "packages/tui": "ceda52b2e7ba2f5d9c2a74814879eca606586a56",
    "packages/ui": "f2726368d2f8590af83a2101579f38be14d3497f",
-   "packages/util": "abbba1bbaac0125b7cf6719b33e1a358b93d85dd"
+   "packages/util": "048c3d2572db81c2d98dc44df37fbfd2721b51e0"
   }
  }
 }

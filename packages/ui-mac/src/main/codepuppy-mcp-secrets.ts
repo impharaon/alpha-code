@@ -14,6 +14,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { isExtensionName } from "../shared/extension-name"
+import { credentialStoreWritten } from "./sidecar-credentials"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
 
 const MCP_SECRET_DIR = USER_DATA_LAYOUT.mcpSecrets
@@ -270,6 +271,7 @@ export function writeMcpSecretVersioned(
     fs.writeFileSync(tmp, value, { mode: 0o600 })
     fs.chmodSync(tmp, 0o600)
     fs.renameSync(tmp, path.join(vDir, varName)) // 同目录 rename:原子,且替换目录项本身不追 symlink
+    credentialStoreWritten() // secrets 设计 v3.6 §4.3.2:当前这一代 sidecar 收到含它的整表、回执之后,它才算登记完成
     return { ok: true, ref: mcpSecretVersionedRef(userDataPath, server, verId, varName) }
   } catch (error) {
     try {

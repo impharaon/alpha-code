@@ -35,7 +35,7 @@ import { engineProjectTrust } from "./engine-project-trust"
 // DESIGN-stored-credentials-fence §4.2:本进程里凭据的值只来自主进程 —— start 消息带全表(T1)、续期推全表(T2)、引擎每次装载配置之前拉全表(P)。
 // 合同与请求方在 sidecar-credentials.ts(可 import、有单测);表本身挂在 util 的 globalThis 槽上,ext 与引擎各自读。
 import { installCodePuppyCredentialSource, parseCodePuppyCredentials, publishCodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
-import { createCredentialRequester, parseCredentialsMessage, type CredentialsMessage, type CredentialsRequest, type CredentialsUnavailable } from "./sidecar-credentials"
+import { createCredentialRequester, parseCredentialsMessage, publishAcknowledged, type CredentialsMessage, type CredentialsPublished, type CredentialsRequest, type CredentialsUnavailable } from "./sidecar-credentials"
 // REQ-159 `#1321`:进程围栏。本进程在 import 引擎之前把自己关进 seatbelt,之后派生的一切继承。
 // profile 由 main 渲染 + 试编译(process-fence-plan.ts),这里原样 apply;装不上 = 本进程不起
 // (fail-closed,原因经 error IPC 报给 main)。判据在 process-fence-apply.test.ts(真 .node / 真 seatbelt /
@@ -134,6 +134,7 @@ type SidecarMessage =
   | CredentialsRequest
   | PackageManagerEnvironmentRequest
   | CredentialsUnavailable
+  | CredentialsPublished
   | ConnectorLaunchSidecarMessage
   | PinnedFileRequest
   | PinnedFileCancel
@@ -164,7 +165,9 @@ parentPort.on("message", (event) => {
     return
   }
   if (command.type === "credentials") {
-    if ("id" in command) credentials.receive(command)
+    // secrets 设计 v3.6 §4.3.2:写盘后有回执的推送 —— 发布之后在这同一处理函数里回执
+    if ("revision" in command) publishAcknowledged(command, (reply) => parentPort.postMessage(reply))
+    else if ("id" in command) credentials.receive(command)
     else publishCodePuppyCredentials(command.credentials) // T2 续期推送
     return
   }

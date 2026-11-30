@@ -691,7 +691,7 @@ test("R14 B3 current Registry package account state crosses the real tool bridge
 })
 
 test("I-07 a Git source that cannot be read reports the status it failed with, not a generic failure", async () => {
- const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(async()=>new Response("missing",{status:404}))
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(async()=>new Response("missing",{status:404})))
  try{
   expect(await handlers.get("ext-prepare-plugin-source")!({sender:{id:1}},{kind:"git",url:"https://github.com/acme/missing"})).toEqual({ok:false,detail:"Source returned HTTP 404"})
  }finally{fetchSpy.mockRestore()}
@@ -830,10 +830,10 @@ test("source preparation redacts picked paths, clone temp paths, URL credentials
   expect(JSON.stringify(result)).not.toContain(root)
   for(const privateValue of ["audit-user","audit-password","audit-query","audit-token","codepuppy-import-git-",tmpdir()])expect(JSON.stringify(result)).not.toContain(privateValue)
  } finally {capture.mockRestore();pickedDirectory=undefined}
- const clone=spyOn(processModule,"execFile").mockImplementation((command,args,options,callback)=>{
+ const clone=spyOn(processModule,"execFile").mockImplementation(Object.assign((command:string,args?:unknown,_options?:unknown,callback?:unknown)=>{
   if(command!=="git"||!Array.isArray(args)||typeof callback!=="function")throw Error("unexpected clone boundary")
   callback(Error("Cloning into '"+String(args.at(-1))+"'...\nfailed https://audit-user:audit-password@gitlab.com/acme/plugin?token=audit-query bearer audit-token"),"","");return {} as never
- })
+ },{__promisify__:processModule.execFile.__promisify__}))
  try {
   const result=await handlers.get("ext-prepare-plugin-source")!({sender:{id:1}},{kind:"git",url:"https://gitlab.com/acme/plugin"})
   expect(result).toMatchObject({ok:false})
@@ -846,7 +846,7 @@ test("source preparation redacts picked paths, clone temp paths, URL credentials
 test("preflight never converts or executes searched and prepared command candidates", async () => {
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
  const {fixtureRoot}=await import("../test-fixtures/plugin-helper/fixture")
- const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch)
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  const commands=await import("../src/main/plugin-command-source")
  const locate=spyOn(commands,"locateCommandSource").mockImplementation(async()=>{throw Error("must never run")})
  const processModule=await import("node:child_process")
@@ -871,7 +871,7 @@ test("native catalog graphs infer their catalog source and compare entry or cata
  expect(await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"native_catalog_update",source:{kind:"catalog",catalogId:chatEntry.id},effect:{kind:"all-projects"},via:"hub"})).toMatchObject({ok:true,packageId:chatEntry.id})
  const {readPackageLedgerStateV1}=await import("../src/main/ext-receipt-v2")
  const state=readPackageLedgerStateV1(codepuppyGlobalRoot())
- if(!state.ok)throw Error(state.error)
+ if(!state.ok)throw Error(state.reason)
  const {computeInstalledGraphDigest}=await import("../src/main/ext-package-ledger-v3")
  const file=join(codepuppyGlobalRoot(),"installs.json")
  const bytes=await Bun.file(file).text()

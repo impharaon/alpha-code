@@ -831,7 +831,6 @@ describe("REQ-125 C5 Major-2:截断等值稳定 + streaming 冻结", () => {
 
 // ═══════════════════ REQ-125 C6 — 卡片全集(工具/错误/重试/组/媒体/产物) ═══════════════════
 
-type ToolStateStore = { status: string; input: Record<string, unknown>; metadata: Record<string, unknown>; time: { start: number; end?: number }; output?: string; title?: string }
 type SolidStore = { createStore: <T extends object>(v: T) => [T, import("solid-js/store").SetStoreFunction<T>] }
 const solidStore = (await import("solid-js/store/dist/store.js")) as unknown as SolidStore
 
@@ -4948,6 +4947,8 @@ describe("#1649 对话小字", () => {
 test("BC4 production timeline intent reaches the existing SDK OAuth adapter and opens the system browser with one click",async()=>{
  const {createEngineFetch}=await import("../src/engine-adapter/index")
  const {createOpencodeClient}=await import("../src/engine-adapter/contract/v1")
+ // Keep the OAuth attempt shape from the final real-engine sample; vary only this case's identity and URL.
+ const samples=await import("../src/engine-adapter/fixtures/passthrough.json")
  const opened:string[]=[]
  const requests:Request[]=[]
  let authenticated=false
@@ -4957,7 +4958,7 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
   const path=new URL(request.url).pathname
   if(path==="/api/integration")return Response.json({data:[{id:"mcp_docs",name:"docs",metadata:{source:"mcp"}}]})
   if(path==="/api/integration/mcp_docs")return Response.json({data:{methods:[{type:"oauth",id:"oauth"}]}})
-  if(path==="/api/integration/mcp_docs/connect/oauth")return Response.json({data:{attemptID:"attempt",url:"https://auth.example/authorize",mode:"auto",paste:true}})
+  if(path==="/api/integration/mcp_docs/connect/oauth")return Response.json({data:{...samples.default.exchanges["POST /api/integration/:integrationID/connect/oauth"].body.data,attemptID:"attempt",url:"https://auth.example/authorize"}})
   if(path==="/api/integration/mcp_docs/connect/oauth/attempt"){authenticated=true;return Response.json({data:{status:"complete"}})}
   if(path==="/api/mcp")return Response.json({data:[{name:"docs",status:{status:authenticated?"connected":"needs_auth"}}]})
   return new Response("Unexpected engine route",{status:500})

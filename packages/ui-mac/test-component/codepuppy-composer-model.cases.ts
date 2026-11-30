@@ -160,6 +160,7 @@ const summary: AccountSummary = {
 }
 
 const projects = {
+  engineRequest: () => undefined,
   store: { projects: [], ready: true, error: false },
   reload: async () => {},
   createSession: async () => undefined,

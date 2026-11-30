@@ -758,8 +758,8 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 
 | 送审前裁决 | 依据与适用版本 |
 | --- | --- |
-| R1 **不迁移旧数据、不设双读**;新版本首启一次性清理旧位置。**需 owner 在两个选项中拍板**(删除本机用户数据属 CLAUDE.md 原则 9 的破坏性数据改动):**1A(推荐)**:在同一次清理里把已加密的 `codepuppy-auth.json`(仅 `{ v:1, enc }`)、已加密的 `codepuppy-byok-keys.json`、`codepuppy.env` 与 `codepuppy-db-backups/` 一次性 `rename` 到新位置(约 15 行,格式不变、无双读、无兼容层),21 套扩展旧存储照样清空 —— owner 升级后不用重新登录、不用重填 BYOK,只需重装扩展;**1B**:全部清空 —— 升级后需重新登录、重填 BYOK 密钥、重装扩展,DB 备份丢失。两者都不读旧扩展数据。未拍板前实现按 1A / 1B 都要求的部分推进,§5 步骤 1 留待裁决 | CLAUDE.md 原则 6(owner 2026-11-13「不要考虑向后兼容」)、原则 9;先例 ADR-019 #428 修订「零读取、零迁移、零 dual-read」;第 1 轮审计核实 1A 技术可行(P-03、P-19:密文格式与钥匙串条目不变) |
-| R2 `<appData>/codepuppy-state` 退役,四层统一在每渠道一份的 `<userData>`;全部现役居民有去向(P-15、§4.1);需一条新 ADR 取代 ADR-019 的全局根条款与 ADR-028 §4/§5 的落盘部分(lane L 起草,受保护规则资产,owner 批) | P-01、P-02、P-15 |
+| R1 **不迁移旧扩展数据、不设双读**;新版本首启一次性清理旧位置。**owner 2026-11-30 裁决选定 1A**（原话「全部按照你的推荐。」）：在同一次清理里把已加密的 `codepuppy-auth.json`(仅 `{ v:1, enc }`)、已加密的 `codepuppy-byok-keys.json`、`codepuppy.env` 与 `codepuppy-db-backups/` 一次性 `rename` 到新位置(约 15 行,格式不变、无双读、无兼容层),21 套扩展旧存储照样清空 —— 升级后不用重新登录、不用重填 BYOK,只需重装扩展。 | CLAUDE.md 原则 6(owner 2026-11-13「不要考虑向后兼容」)、原则 9;先例 ADR-019 #428 修订「零读取、零迁移、零 dual-read」;第 1 轮审计核实 1A 技术可行(P-03、P-19);owner 2026-11-30 拍板「全部按照你的推荐。」 |
+| R2 `<appData>/codepuppy-state` 退役,四层统一在每渠道一份的 `<userData>`;全部现役居民有去向(P-15、§4.1);owner 2026-11-30 已授权（原话「全部按照你的推荐。」）由 lane L 起草新 ADR 取代 ADR-019 的全局根条款与 ADR-028 §4/§5 的落盘部分 | P-01、P-02、P-15;owner 2026-11-30 拍板「全部按照你的推荐。」 |
 | R3 凭据存放点物理迁入 `credentials/`。DESIGN-stored-credentials-fence「凭据文件留在原处」是那份工作为免迁移所做的范围选择,不是不变量;它的 C1 规则、最后文件规则位置、凭据表与交接点全部原样沿用,只换路径并新增 `package-by-key` 来源 | 该设计 §5「不做迁移:存放点的位置、格式、权限都不变」;P-13 |
 | R4 DESIGN-upgrade-extension-manifest「磁盘上的文件不改形状」对安装器写入的条目不再成立:已装条目改由账本投影,不在用户文档里;用户文档由引擎直接读这一条不变。其 `CodePuppyExtensionSet` 未实现(P-12),本设计不依赖它;它实现时,§4.5 的两种投影即其「用户 / 项目作用域登记」的来源 | P-06、P-12 |
 | R5 项目作用域安装记录从 `<project>/.codepuppy/installs.json` 移入主账本(随项目移动 ⇒ `scope-moved` fail-closed,与 ADR-028 §5 同语义) | ADR-028 §5 |

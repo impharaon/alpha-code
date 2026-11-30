@@ -313,7 +313,7 @@ status.
 | `⚠️ 缺 id` | [design/consume-alpha-contracts-v1.plan.md](design/consume-alpha-contracts-v1.plan.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [design/create-upload-manifest-v1.plan.md](design/create-upload-manifest-v1.plan.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [design/current/artifact-workbench/components.md](design/current/artifact-workbench/components.md) | ⚠️ 缺 summary | active |
-| `⚠️ 缺 id` | [design/current/composer/components.md](design/current/composer/components.md) | ⚠️ 缺 summary | active |
+| `UI-composer-components` | [design/current/composer/components.md](design/current/composer/components.md) | 会话输入框组件的设计增量、批准版本与实现入口。 | active |
 | `⚠️ 缺 id` | [design/current/conversation-timeline/components.md](design/current/conversation-timeline/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/customization-center/components.md](design/current/customization-center/components.md) | ⚠️ 缺 summary | active |
 | `⚠️ 缺 id` | [design/current/model-picker/components.md](design/current/model-picker/components.md) | ⚠️ 缺 summary | active |

@@ -1,3 +1,4 @@
+import type { EnginePurpose } from "../shared/host-code"
 import type { EntryV2 } from "@codepuppy/kernel"
 import type { Staging } from "./packages-store"
 import { packagesStore, packagesStoreForRead } from "./packages-store/service"
@@ -15,7 +16,7 @@ import { environmentFromMutableRoot } from "./codepuppy-environment"
 import { credentialStoreWritten } from "./sidecar-credentials"
 import { DBHUB_READONLY_TOML, isOfficialConnector, officialConnectorBackend, officialConnectorFailure, officialNodeCommand, officialRuntimeParent, type OfficialConnectorName } from "./official-connector-recipes"
 
-const runs = new Map<string, string>()
+const runs = new Map<string, { root: string; purpose: EnginePurpose; directory: string }>()
 // Check every managed ancestor, never follow a planted link or adopt somebody else's directory.
 function directory(path: string) {
   if (!existsSync(path)) mkdirSync(path, { mode: 0o700 })
@@ -60,8 +61,9 @@ export function officialConnectorPaths(root: string, name: string, version: stri
   }
 }
 
-export function officialRuntimeRoot(root: string) {
-  const existing = runs.get(root)
+export function officialRuntimeRoot(root: string, purpose: EnginePurpose = "interactive") {
+  const key = JSON.stringify([root, purpose])
+  const existing = runs.get(key)?.directory
   if (existing) {
     directory(existing)
     return existing
@@ -71,7 +73,7 @@ export function officialRuntimeRoot(root: string) {
   managedDirectory(dirname(parent), parent)
   const run = join(parent, `${process.pid}-${randomUUID()}`)
   directory(run)
-  runs.set(root, run)
+  runs.set(key, { root, purpose, directory: run })
   return run
 }
 
@@ -83,15 +85,15 @@ export function sweepOfficialConnectorRuntime(root: string) {
   for (const entry of readdirSync(parent)) {
     if (!/^\d+-[a-f0-9-]{36}$/.test(entry)) throw officialConnectorFailure()
     directory(join(parent, entry))
-    if (join(parent, entry) !== runs.get(root)) rmSync(join(parent, entry), { recursive: true })
+    if (![...runs.values()].some(run => run.root === root && run.directory === join(parent, entry))) rmSync(join(parent, entry), { recursive: true })
   }
 }
 
-export function clearOfficialConnectorRuntime(generation = [...runs.values()]) {
+export function clearOfficialConnectorRuntime(generation = [...runs.values()].map(run => run.directory)) {
   for (const [root, run] of runs) {
-    if (!generation.includes(run)) continue
-    directory(run)
-    rmSync(run, { recursive: true })
+    if (!generation.includes(run.directory)) continue
+    directory(run.directory)
+    rmSync(run.directory, { recursive: true })
     runs.delete(root)
   }
 }
@@ -117,10 +119,10 @@ export function assertOfficialConnectorSecret(name: OfficialConnectorName, value
     throw officialConnectorFailure()
 }
 
-export function officialConnectorConfig(root: string, name: OfficialConnectorName, version: string, server: string) {
+export function officialConnectorConfig(root: string, name: OfficialConnectorName, version: string, server: string, purpose: EnginePurpose = "interactive") {
   const paths = officialConnectorPaths(root, name, version)
   const variable = name === "github-official" ? "GITHUB_PERSONAL_ACCESS_TOKEN" : "DSN"
-  const file = join(officialRuntimeRoot(root), server, version, variable)
+  const file = join(officialRuntimeRoot(root, purpose), server, version, variable)
   const ref = `{file:${file}}`
   if (name === "github-official")
     return {
@@ -179,6 +181,7 @@ export function restoreOfficialConnector(
   version: string,
   state: "enabled" | "disabled",
   server: string,
+  purpose: EnginePurpose = "interactive",
 ) {
   try {
     const paths = officialConnectorPaths(root, name, version)
@@ -187,8 +190,8 @@ export function restoreOfficialConnector(
       ? officialConnectorBackend().decryptString(readProtected(join(paths.secret, "secret.enc")))
       : ""
     if (state === "enabled") assertOfficialConnectorSecret(name, value)
-    const next = officialConnectorConfig(root, name, version, server)
-    managedDirectory(officialRuntimeRoot(root), dirname(next.file))
+    const next = officialConnectorConfig(root, name, version, server, purpose)
+    managedDirectory(officialRuntimeRoot(root, purpose), dirname(next.file))
     const written = !existsSync(next.file) || readProtected(next.file).toString() !== value
     if (written) {
       if (existsSync(next.file)) rmSync(next.file)
@@ -207,7 +210,7 @@ export function restoreOfficialConnector(
       )
         throw officialConnectorFailure()
     }
-    availability.set(bindingKey(root, name, version), state === "enabled")
+    availability.set(bindingKey(root, name, version, purpose), state === "enabled")
     return { ...next.config, enabled: state === "enabled" }
   } catch {
     throw officialConnectorFailure()
@@ -215,7 +218,7 @@ export function restoreOfficialConnector(
 }
 
 const availability = new Map<string, boolean>()
-const bindingKey = (root: string, name: OfficialConnectorName, version: string) => JSON.stringify([root, name, version])
+const bindingKey = (root: string, name: OfficialConnectorName, version: string, purpose: EnginePurpose = "interactive") => JSON.stringify([root, name, version, purpose])
 let republished: Promise<boolean> = Promise.resolve(true)
 
 export function readOfficialConnectorSecret(root: string, name: OfficialConnectorName, version: string) {
@@ -245,7 +248,7 @@ function publishAvailability() {
 }
 export function officialAvailabilityPublished() { return republished }
 
-export function settleOfficialConnectorCredential(server: string, intent: "enabled" | "disabled", scopeKey: string) {
+export function settleOfficialConnectorCredential(server: string, intent: "enabled" | "disabled", scopeKey: string, purpose: EnginePurpose = "interactive") {
   const root = codepuppyGlobalRoot()
   const installed = installedPackages().find(pkg => pkg.scopeKey === scopeKey && pkg.entries.some(item => item.hostName === server && officialConnectorName(item.entry)))
   const item = installed?.entries.find(item => item.hostName === server)
@@ -253,13 +256,13 @@ export function settleOfficialConnectorCredential(server: string, intent: "enabl
   const refs = packagesStore().read(db => Object.fromEntries(db.prepare("SELECT secret_id,credential_path FROM package_secrets WHERE pkg = ?").all(installed.pkg).map(row => [String(row.secret_id), `{file:${row.credential_path}}`])))
   const generation = officialConnectorGeneration(root, item.entry, refs)
   if (!generation) return false
-  const prior = availability.get(bindingKey(root, generation.name, generation.version))
+  const prior = availability.get(bindingKey(root, generation.name, generation.version, purpose))
   try {
-    restoreOfficialConnector(root, generation.name, generation.version, intent, server)
+    restoreOfficialConnector(root, generation.name, generation.version, intent, server, purpose)
     if (prior !== (intent === "enabled")) publishAvailability()
     return true
   } catch {
-    availability.set(bindingKey(root, generation.name, generation.version), false)
+    availability.set(bindingKey(root, generation.name, generation.version, purpose), false)
     if (prior !== false) publishAvailability()
     console.warn(`official-connector-needs-reentry: ${generation.name}`)
     return false
@@ -267,7 +270,7 @@ export function settleOfficialConnectorCredential(server: string, intent: "enabl
 }
 
 /** Restore committed ciphertext before the next sidecar's credential publication and explicit image. */
-export function restoreCommittedOfficialConnectors() {
+export function restoreCommittedOfficialConnectors(purpose: EnginePurpose = "interactive") {
   if (!packagesStoreForRead(desktopUserDataPath())) return []
   const root = codepuppyGlobalRoot()
   try { sweepOfficialConnectorRuntime(root) } catch { console.warn("official connector orphan runtime cleanup failed") }
@@ -276,12 +279,12 @@ export function restoreCommittedOfficialConnectors() {
     const refs = packagesStore().read(db => Object.fromEntries(db.prepare("SELECT secret_id,credential_path FROM package_secrets WHERE pkg = ?").all(pkg.pkg).map(row => [String(row.secret_id), `{file:${row.credential_path}}`])))
     const generation = officialConnectorGeneration(root, item.entry, refs)
     if (!generation) continue
-    try { restoreOfficialConnector(root, generation.name, generation.version, pkg.enabled && item.enabled ? "enabled" : "disabled", item.hostName) }
+    try { restoreOfficialConnector(root, generation.name, generation.version, pkg.enabled && item.enabled ? "enabled" : "disabled", item.hostName, purpose) }
     catch {
-      try { restoreOfficialConnector(root, generation.name, generation.version, "disabled", item.hostName) } catch { availability.set(bindingKey(root, generation.name, generation.version), false) }
+      try { restoreOfficialConnector(root, generation.name, generation.version, "disabled", item.hostName, purpose) } catch { availability.set(bindingKey(root, generation.name, generation.version, purpose), false) }
       console.warn(`official-connector-needs-reentry: ${generation.name}`)
     }
   }
   publishAvailability()
-  return [...runs.values()]
+  return [...runs.values()].filter(run => run.purpose === purpose).map(run => run.directory)
 }

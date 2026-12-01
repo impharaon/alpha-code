@@ -223,3 +223,25 @@ describe("写盘后有回执的整表推送", () => {
     }
   })
 })
+
+// Integration: independent publications use the production ACK ledger, not a shared last-writer port.
+test("credential writes multicast to both purposes and an exiting automation cannot settle interactive acknowledgements", async () => {
+  const interactive: CredentialsMessage[] = [], automation: CredentialsMessage[] = []
+  const first = attachCredentialPublication({ table: () => TABLE, post: message => { interactive.push(message) } })
+  const second = attachCredentialPublication({ table: () => TABLE, post: message => { automation.push(message) } })
+  try {
+    credentialStoreWritten()
+    expect(interactive).toHaveLength(1)
+    expect(automation).toHaveLength(1)
+    let done = false
+    const waiting = credentialsPublished().then(() => { done = true })
+    second.detach()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(done).toBe(false)
+    first.receive({ type: "credentials.published", revision: (interactive[0] as { revision: number }).revision })
+    await waiting
+    credentialStoreWritten()
+    expect(interactive).toHaveLength(2)
+    expect(automation).toHaveLength(1)
+  } finally { first.detach(); second.detach() }
+})

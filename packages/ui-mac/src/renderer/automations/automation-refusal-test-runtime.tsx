@@ -1,3 +1,5 @@
+import { ServerConnection, ServerProvider } from "../../../../codepuppy-app/src/context/server"
+import { PlatformProvider } from "@opencode-ai/app"
 // [#969] 「云档拒绝在用户那一行长什么样」闸门的 harness。
 //
 // 挂的是**生产 AutomationPanel** 本体(零替身)+ 真 `@solidjs/router`。替身只剩最外围的
@@ -118,6 +120,7 @@ export function installPreloadStub(): void {
       },
     },
     automations: {
+      connection: async () => ({ serverKey: "http://127.0.0.1:65534", url: "http://127.0.0.1:65534" }),
       list: async () => ({ tasks: listedTasks(), state: { pausedAll: false }, loginItem: false }),
       onEvent: unsubscribe,
       cloudSync: async () => {
@@ -179,15 +182,19 @@ export function openPanel(): void {
 export function AutomationRefusalHarness(): JSX.Element {
   const Shell = (p: { children?: JSX.Element }) => (
     <>
-      <AutomationPanel serverKey={() => "sidecar"} />
+      <AutomationPanel />
       {/* [#994] 真 toast 视口:删除/开关失败的提示落在这里,判据读它的 DOM */}
       <ToastViewport />
       {p.children}
     </>
   )
   return (
-    <MemoryRouter root={Shell}>
-      <Route path="*" component={() => <main data-codepuppy-test-content />} />
-    </MemoryRouter>
+    <PlatformProvider value={{ platform: "web", openExternal() {}, restart: async () => {}, notify: async () => {} }}>
+      <ServerProvider defaultServer={ServerConnection.key({ type: "http", http: { url: "http://127.0.0.1:65535" } })} servers={[{ type: "http", http: { url: "http://127.0.0.1:65535" } }]}>
+        <MemoryRouter root={Shell}>
+          <Route path="*" component={() => <main data-codepuppy-test-content />} />
+        </MemoryRouter>
+      </ServerProvider>
+    </PlatformProvider>
   )
 }

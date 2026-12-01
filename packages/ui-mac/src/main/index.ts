@@ -1,3 +1,5 @@
+import { createAutomationEngine } from "./automation-engine"
+import { setAutomationEngineConnection } from "./windows"
 import { sessionGrantRegistry } from "./ext-session-grants"
 import type { SessionGrantsEndedEventWire } from "../shared/ext-session-grant-wire"
 import { cleanupLegacyLayout } from "./layout-cleanup"
@@ -191,6 +193,7 @@ function endSessionGrants(reason: SessionGrantsEndedEventWire["reason"]) {
 
 // B5 crash self-heal(wiring;决策逻辑在 sidecar-self-heal.ts)。gen 区分「本代 child 崩了」与
 // 「上一代 child 的迟到 exit」;蓄意 kill 的信号 = killSidecar 先把 `server` 置 null 再 stop。
+let automationEngine: ReturnType<typeof createAutomationEngine> | undefined
 let quittingApp = false
 let sidecarGen = 0
 // #395/#428:startup reconcile 发现「本应禁用的扩展无法保证从引擎配置移除」或退休桥无法确认
@@ -491,6 +494,7 @@ const main = Effect.gen(function* () {
     },
   )
   const stopSidecars = async () => {
+    await automationEngine?.stop()
     await stopPackageManagerExecutions()
     await killSidecar()
     wslServers.stopAll()
@@ -998,13 +1002,14 @@ const main = Effect.gen(function* () {
   // 一次注入,IPC/planner/预热同一份。
   const registryChannel = catalogRegistryChannel()
   // #390:解构出恢复-gate 包装的 global 技能安装器,传给首启 ecosystem gate(不绕恢复准入)。
-  const { ledgerReady: extLedgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, connectorCatalogs, connectorWorkspace } = registerExtIpcHandlers(
+  const { ledgerReady: extLedgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, automationSidecar, connectorCatalogs, connectorWorkspace } = registerExtIpcHandlers(
     app.getPath("userData"),
     registryChannel,
     () => Effect.runPromise(Deferred.await(serverReady)),
     homedir(),
     { stop: () => killSidecar(), refresh: () => requestSidecarRespawn?.("connector-change") ?? Promise.resolve(false) },
     (directory) => server?.projectConfigView(directory) ?? Promise.resolve(undefined),
+    () => automationEngine?.connection() ?? Promise.reject(Error("runtime-unavailable")),
   )
   // REQ-234 `#1529`:「待重载」原因变了(重载请求 / ext 报告 / sidecar 连上或断开)⇒ 定制中心重读三档视图。
   codepuppySidecar.onViewChanged(() => {
@@ -1044,8 +1049,20 @@ const main = Effect.gen(function* () {
   // 自动化(REQ-021 A1/ADR-022):IPC + 主进程调度器。执行链等 serverReady(与 renderer 同一
   // Deferred;respawn 后 url/password 不变故一次 await 长期有效)。应用未运行不执行(诚实边界)。
   registerAutomationIpcHandlers()
-  startAutomationScheduler({ awaitServer: () => Effect.runPromise(Deferred.await(serverReady)) })
-  initAutomationLlm({ awaitServer: () => Effect.runPromise(Deferred.await(serverReady)) })
+  automationEngine = createAutomationEngine({
+    options: () => ({ userDataPath: app.getPath("userData"), codepuppySidecar: automationSidecar, connectorCatalogs, connectorWorkspace,
+      onStdout: message => writeLog("automation", "stdout", { message }), onStderr: message => writeLog("automation", "stderr", { message }, "warn") }),
+    preflight: async () => {
+      if (!recoveryService) return false
+      const result = await runDbPreflightBoot({ userDataPath: app.getPath("userData"), databasePath: resolveEngineStoragePaths({ ...storageInput, purpose: "automation" }).database, recovery: recoveryService, presentRecovery: async () => { throw Error("runtime-unavailable") } })
+      return result.proceed
+    },
+    publish: setAutomationEngineConnection,
+  })
+  const awaitAutomation = (directory?: string) => automationEngine!.connection(directory)
+  startAutomationScheduler({ awaitServer: awaitAutomation })
+  initAutomationLlm({ awaitServer: awaitAutomation })
+  ipcMain.handle("automation-engine-connection", async () => { const connection = await awaitAutomation(); return { serverKey: connection.url, url: connection.url } })
   // REQ-131(#1130):Settings「工具」节 —— 引擎 tool policy 面经 main 出口(同一 serverReady)。
   registerToolPolicyIpcHandlers({ awaitServer: () => Effect.runPromise(Deferred.await(serverReady)) })
   // REQ-160(#1324):每轮对话结束后把这一轮上报到 alpha-web 的存档面。主进程自己订一条

@@ -82,6 +82,7 @@ const wslArch: ServerConnection.Any = {
 
 /** #933:emitSessionIdle 的驱动端参数(从哪台 server 的事件流发)。判据侧的 server key 锚点
  *  仍是测试文件里的独立字面量,不从这里读。 */
+export const AUTOMATION_URL = "http://127.0.0.1:65534"
 export const SIDECAR_URL = connection.http.url
 export const WSL_UBUNTU_URL = wslUbuntu.http.url
 export const WSL_ARCH_URL = wslArch.http.url
@@ -390,6 +391,7 @@ export function installPreloadStub() {
       logout: async () => {},
     },
     automations: {
+      connection: async () => ({ serverKey: AUTOMATION_URL, url: AUTOMATION_URL }),
       // #925:完整形状(list 消费 r.state.pausedAll / r.loginItem);一条带 run 历史的任务,
       // 「回跳会话」用例点的就是它。
       list: async () => ({ tasks: [automationTaskFixture], state: { pausedAll: false }, loginItem: false }),
@@ -581,7 +583,7 @@ function Shell(props: {
               负对照那个壳同样不挂它(它复现的正是「alpha 壳级注册还不存在」的世界)。 */}
           {props.sidebar === false ? null : <CodePuppySessionSearch projects={projects} serverKey={projectsServerKey} />}
           {/* #925:自动化面板与生产同构地挂在壳上(renderer/index.tsx),「回跳会话」用例点它。 */}
-          {props.sidebar === false ? null : <AutomationPanel serverKey={projectsServerKey} />}
+          {props.sidebar === false ? null : <AutomationPanel />}
           {props.legacySettingsEntry ? <LegacySettingsEntry /> : null}
         </AppInterface>
       </AppBaseProviders>

@@ -1,3 +1,4 @@
+import { useServer } from "../codepuppy-ui/providers"
 import { recordWorkspaceOpen } from "../codepuppy-ui/workspace-writable"
 // 自动化(定时任务)面板 —— REQ-021 A1 的全部用户面:任务列表 / 一句话新建(确定性解析 →
 // 预览卡逐字段可改)/ 详情(编辑 + 运行历史 + 回跳会话)。全页覆盖内容区(镜像 extension-hub
@@ -95,15 +96,9 @@ function statusDot(r: AutomationRunRecord | undefined): { cls: string; label: st
   return { cls: "err", label: r.status === "timeout" ? t("codepuppy.auto.lastTimeout") : t("codepuppy.auto.lastFailed") }
 }
 
-export function AutomationPanel(props: {
-  /** #925:自动化 run 的会话建在**主进程内嵌 sidecar** 上(automation-scheduler.ts 的
-   *  `awaitServer` 等的就是 serverReady 那台)——renderer 侧它的身份就是 `projectsServerKey`
-   *  (renderer/index.tsx 由 store 的 baseUrl 反查)。「回跳会话」的 href 必须钉在它上面:
-   *  过去走 legacy `/{目录}/session/{id}`,壳按「点击时的 active server」反推,WSL/remote 下
-   *  跳去的机器上根本没有这条 run 的会话。 */
-  serverKey: () => string | undefined
-}) {
+export function AutomationPanel() {
   const navigate = useNavigate()
+  const servers = useServer()
   const [tasks, setTasks] = createSignal<ListedTask[]>([])
   const [pausedAll, setPausedAll] = createSignal(false)
   const [loginItem, setLoginItem] = createSignal(false)
@@ -341,11 +336,13 @@ export function AutomationPanel(props: {
     if (!sessionID) return
     // #925:key 在点击那一刻取。缺席 ⇒ 引擎侧身份不成立(sidecar 未就绪/重启中)——run 列表走
     // IPC 照样能显示,所以这里**到得了**;如实提示,不挑一个 server 瞎跳(fail-closed)。
-    const key = props.serverKey()
+    const connection = await window.api.automations.connection().catch(() => undefined)
+    const key = connection?.serverKey
     if (!key) {
       pushToast({ kind: "error", title: t("codepuppy.home.engineUnavailable") })
       return
     }
+    servers.add({ type: "http", http: { url: connection!.url }, displayName: "后台自动化" })
     await recordWorkspaceOpen(key, task.target.projectDir)
     setAutomationOpen(false)
     navigate(hrefFor.session(key, sessionID))

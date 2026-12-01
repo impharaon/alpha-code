@@ -1,3 +1,6 @@
+import { parseUnattendedAck } from "./codepuppy-sidecar-messages"
+import type { EnginePurpose } from "../shared/host-code"
+import { unattendedRuns } from "./codepuppy-unattended"
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { endpointRouteSelection } from "./codepuppy-endpoints"
 import { configureUserDataPath } from "./user-data-path"
@@ -132,7 +135,21 @@ type SidecarMessage =
   | { type: "stopped" }
   | { type: "error"; error: { message: string; stack?: string } }
 
-let writeScopeRevision = 0
+const engineStates = new Map<EnginePurpose, {
+  writeScopeRevision: number
+  pushCredentialTable?: () => void
+  plannedConfigFenceRoots?: readonly string[]
+  forkedSecrets?: ReadonlySet<string>
+  explicitConfigWatch?: () => void
+  officialRuntime: string[]
+}>()
+function engineState(purpose: EnginePurpose) {
+  const existing = engineStates.get(purpose)
+  if (existing) return existing
+  const state = { writeScopeRevision: 0, officialRuntime: [] as string[] }
+  engineStates.set(purpose, state)
+  return engineStates.get(purpose)!
+}
 
 export type SidecarListener = {
   permissionRequest(sessionID: string, requestID: string): Promise<ReturnType<typeof toV1PermissionRequest> | undefined>
@@ -162,7 +179,8 @@ export type SidecarListener = {
 const SIDECAR_SERVICE_NAME = "opencode server"
 const SIDECAR_START_STALL_TIMEOUT = 60_000
 
-type SpawnLocalServerOptions = {
+export type SpawnLocalServerOptions = {
+  purpose?: EnginePurpose
   userDataPath: string
   onStdout?: (message: string) => void
   onStderr?: (message: string) => void
@@ -206,11 +224,11 @@ type SpawnLocalServerOptions = {
 const credentialTable = buildCredentialTable
 
 // T2:当前这一代 sidecar 的推送口(start 发出之后才有;子进程退出即撤)。
-let pushCredentialTable: (() => void) | undefined
+// Credential publication is per-purpose; the public push multicasts to every live instance.
 
 /** DESIGN-stored-credentials-fence §4.3 T2:续期写盘之后把整表推给当前子进程。没有子进程 ⇒ 跳过;发送抛 ⇒ 抛(调用方按 needs-structural)。 */
 export function pushCredentialsToSidecar(): void {
-  pushCredentialTable?.()
+  for (const state of engineStates.values()) state.pushCredentialTable?.()
 }
 
 // ── REQ-137:策略代理单例(main 进程内,围栏外)──────────────────────────────────────────
@@ -373,8 +391,9 @@ type ProductionFenceInput = {
 // SPEC-engine-config-fence BR-05 / DESIGN §4.3:资格判定(checkWorkspaceDirectory)要的受保护配置目录。用最近一次计划渲染进 profile 的那一份;
 // 本运行还没计划过(boot 时装载工作区真源)就用同一个位置清单按主进程环境现算(资格判定按 device + inode 比,软链目标由它自己解析)。
 // 非 darwin 没有围栏,为空;冻结环境还没初始化(只有单测会这样)也为空 —— 末尾的拒写块不依赖这份清单,它只决定签不签、显示哪一句。
-let plannedConfigFenceRoots: readonly string[] | undefined
-export function currentConfigFenceRoots(): readonly string[] {
+
+export function currentConfigFenceRoots(purpose: EnginePurpose = "interactive"): readonly string[] {
+  const plannedConfigFenceRoots = engineState(purpose).plannedConfigFenceRoots
   if (process.platform !== "darwin") return []
   if (plannedConfigFenceRoots) return plannedConfigFenceRoots
   const info = tryGetCodePuppyEnvironment()
@@ -647,13 +666,13 @@ export function preferAppEnv(userDataPath: string, probe: ShellProbeFenceContext
 
 // REQ-236 §2.1-1(`#1562`):最近一次 fork 时写进 {file:} 通道的凭据名。续期热应用据它判「凭据在场性
 // 变没变」(codepuppy-secret-files.applyPlatformCredentialsHot);还没 fork 过 = undefined。
-let forkedSecrets: ReadonlySet<string> | undefined
+
 
 // SPEC-engine-config-fence BR-03:当前这一代的显式文件监听(main 里跑)。fork 抛出时当场停;下一次 spawn 也先停掉上一份(兜底)。
-let explicitConfigWatch: (() => void) | undefined
 
-export function forkedSecretNames(): ReadonlySet<string> | undefined {
-  return forkedSecrets
+
+export function forkedSecretNames(purpose: EnginePurpose = "interactive"): ReadonlySet<string> | undefined {
+  return engineState(purpose).forkedSecrets
 }
 
 export async function spawnLocalServer(
@@ -664,9 +683,12 @@ export async function spawnLocalServer(
 ) {
   // REQ-053 `#982`: refuse fork unless this generation credited a dangling sweep
   // (boot / respawn). Fail closed before secrets sync or utilityProcess.fork.
-  consumeDanglingSweepCredit()
+  const purpose = options.purpose ?? "interactive"
+  const state = engineState(purpose)
+  const serviceName = purpose === "interactive" ? SIDECAR_SERVICE_NAME : SIDECAR_SERVICE_NAME + " (automation)"
+  if (purpose === "interactive") consumeDanglingSweepCredit()
   configureUserDataPath(options.userDataPath)
-  clearOfficialConnectorRuntime()
+  clearOfficialConnectorRuntime(state.officialRuntime)
 
   // A6: mirror the secret env vars into the {file:} channel on EVERY fork (login/logout/key changes
   // respawn the sidecar through here, so the files always track the current auth/BYOK state), then
@@ -685,7 +707,7 @@ export async function spawnLocalServer(
         : {}
     logIgnoredConfigRecordsOnce()
     const sync = syncSecretFiles(options.userDataPath, process.env, customSecrets)
-    forkedSecrets = new Set(sync.written)
+    state.forkedSecrets = new Set(sync.written)
     getLogger()?.log(`codepuppy-secrets sync: wrote [${sync.written.join(", ")}] removed [${sync.removed.join(", ")}]`)
     // REQ-076 T2(ADR-026 §5,C28 反 placebo):0600/0700 在 NTFS 近乎 no-op —— 密钥文件的
     // owner-only 保证在 Windows 缺位(icacls ACL 待 T3 拍板)。loud,不静默装样子。
@@ -779,7 +801,7 @@ export async function spawnLocalServer(
   for (const name of ["OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"])
     if (sidecarEnv[name] !== undefined && exported.env[name] === undefined) delete sidecarEnv[name]
   if (sidecarEnv.HOME !== undefined && sidecarEnv.HOME !== exported.home) sidecarEnv.HOME = exported.home
-  const engineStorage = resolveEngineStoragePaths({ packaged: electronNs.app.isPackaged, env: exported.env, home: exported.home, channel: CHANNEL, userDataPath: options.userDataPath })
+  const engineStorage = resolveEngineStoragePaths({ purpose, packaged: electronNs.app.isPackaged, env: exported.env, home: exported.home, channel: CHANNEL, userDataPath: options.userDataPath })
   const databasePath = engineStorage.database
   Object.assign(sidecarEnv, { XDG_DATA_HOME: engineStorage.dataHome, XDG_CACHE_HOME: engineStorage.cacheHome, XDG_STATE_HOME: engineStorage.stateHome, OPENCODE_CONFIG_DIR: engineStorage.config })
   const refusal = await legacyCredentialImportRefusal({ dataDir: engineStorage.data, databasePath })
@@ -804,7 +826,7 @@ export async function spawnLocalServer(
     throw new Error("process fence plan carries no workspace list — this generation's W1 could not join the run's writable history, sidecar fork refused")
   if (!fence && process.platform === "darwin")
     throw new Error("process fence plan returned nothing on darwin — sidecar fork refused (an unfenced engine must not start)")
-  if (fence?.configFenceRoots) plannedConfigFenceRoots = fence.configFenceRoots
+  if (fence?.configFenceRoots) state.plannedConfigFenceRoots = fence.configFenceRoots
   // #1859:插件数据根在 fork 之前定下,按与启动文档同一个主目录(exported.home)推导 —— Windows 默认没有 HOME,
   // 拿 sidecarEnv.HOME 推导会在 fork 之后抛 ERR_INVALID_ARG_TYPE,留下一个永远等不到 start 的子进程。
   const pluginDataHome = engineStorage.dataHome
@@ -829,7 +851,7 @@ export async function spawnLocalServer(
     log: (line) => getLogger()?.warn(line),
   })
   const bootstrap = buildCodePuppyBootstrap({
-    purpose: "interactive",
+    purpose,
     endpointRoute,
     userDataPath: options.userDataPath,
     globalRoot: codepuppyGlobalRoot(),
@@ -876,7 +898,8 @@ export async function spawnLocalServer(
   }
   const sidecar = join(dirname(fileURLToPath(import.meta.url)), "sidecar.js")
   rotateServerLogs(engineStorage)
-  const runtimeGeneration = tryGetCodePuppyEnvironment() ? restoreCommittedOfficialConnectors() : []
+  const runtimeGeneration = tryGetCodePuppyEnvironment() ? restoreCommittedOfficialConnectors(purpose) : []
+  state.officialRuntime = runtimeGeneration
   // I-11(design v9 §4.4):官方配方的可运行性进了允许集;fork 之前等这次恢复带来的重发落盘,新一代的 Location 才读到它。
   if (tryGetCodePuppyEnvironment()) await officialAvailabilityPublished()
   // SPEC-engine-config-fence BR-03(DESIGN-engine-config-fence §4.4、§5):显式文件、模型底表与种子 codepuppy.jsonc 由 main 按这一份启动文档
@@ -904,9 +927,9 @@ export async function spawnLocalServer(
   if (engineConfig.files.userError)
     getLogger()?.warn(`[alpha-code#1667] ${bootstrap.paths.userConfig} is not valid (${engineConfig.files.userError}); the engine sees only Code Puppy's explicit layer`)
   engineConfig.files.diagnostics?.forEach(line => getLogger()?.warn(line))
-  explicitConfigWatch?.()
+  state.explicitConfigWatch?.()
   const stopExplicitConfigWatch = watchExplicitSources({ ...engineConfig.watch, log: (line) => getLogger()?.warn(line) })
-  explicitConfigWatch = stopExplicitConfigWatch
+  state.explicitConfigWatch = stopExplicitConfigWatch
   const spawned = (() => {
     try {
       const cwd = ensureEngineScratchCwd(options.userDataPath)
@@ -914,27 +937,27 @@ export async function spawnLocalServer(
       const child = (options.fork ?? electronNs.utilityProcess.fork)(sidecar, [], {
         cwd,
         env: sidecarEnv,
-        serviceName: SIDECAR_SERVICE_NAME,
+        serviceName,
         stdio: "pipe",
       })
       return { child, files }
     } catch (error) {
       clearOfficialConnectorRuntime(runtimeGeneration)
       stopExplicitConfigWatch()
-      if (explicitConfigWatch === stopExplicitConfigWatch) explicitConfigWatch = undefined
+      if (state.explicitConfigWatch === stopExplicitConfigWatch) state.explicitConfigWatch = undefined
       throw error
     }
   })()
   const child = spawned.child
   let exited = false
-  ++writeScopeRevision
+  ++state.writeScopeRevision
   // #613:ready IPC 带回的注入失败。在此立即 error(main 侧无条件可观测,不依赖后续健康结果),
   // 并随返回值交给终态生产者(armBoot/armRespawnGenerationTerminal)发布 "injection-failed"。
   let injectionFailure: { message: string; stack?: string } | undefined
   const exit = defer<number>()
 
   const onProcessGone = (_event: unknown, details: Details) => {
-    if (details.type !== "Utility" || details.name !== SIDECAR_SERVICE_NAME) return
+    if (details.type !== "Utility" || details.name !== serviceName) return
     options.onStderr?.(`utility process gone reason=${details.reason} exitCode=${details.exitCode}`)
   }
 
@@ -1000,7 +1023,7 @@ export async function spawnLocalServer(
           fence.profile = next.profile
           writeRules = rules
           grantedDirectories.set(directory, kind)
-          ++writeScopeRevision
+          ++state.writeScopeRevision
           getLogger()?.log(`process fence: revision acknowledged directory=${JSON.stringify(directory)} roundTripMs=${(performance.now() - started).toFixed(3)}`)
           return { outcome: "granted" }
         }
@@ -1018,7 +1041,7 @@ export async function spawnLocalServer(
   }
   const readWriteScope: SidecarListener["readWriteScope"] = async (request) => {
     if (exited || (fence && !writeRules)) return { error: "unavailable" }
-    return { revision: writeScopeRevision, targets: request.targets.map((target): Extract<WriteScopeReply["result"], { targets: unknown }>["targets"][number] => {
+    return { revision: state.writeScopeRevision, targets: request.targets.map((target): Extract<WriteScopeReply["result"], { targets: unknown }>["targets"][number] => {
       // Filesystem semantics, never lexical: `P/link/../b` is written in the link target's parent (design v6 §4.2, R1-F1).
       const directory = plannedWritableTarget(target.directory, realpathSync.native)
       const answer = (outcome: WriteScopeOutcome, realDirectory = directory.target, kind: WriteApprovalKind = "directory") => ({ absolute: target.absolute, outcome, realDirectory, kind })
@@ -1070,7 +1093,7 @@ export async function spawnLocalServer(
       return bound.kind === "cwd" ? { ok: true } : reconnect(identity.server, directory)
     },
   })
-  const uninstallLaunches = installConnectorLaunchState(launches)
+  const uninstallLaunches = installConnectorLaunchState(launches, purpose)
   // The ID-only bridge reaches the one pinned authority through the launcher authority (Python mirror, managed entries).
   const pinnedFiles = createPinnedFileMainBridge(
     launcher
@@ -1138,6 +1161,8 @@ export async function spawnLocalServer(
     if (projectConfigViews.receive(message)) return
     if (writeProbes.receive(message)) return
     if (fenceRevisions.receive(message)) return
+    const unattendedAck = parseUnattendedAck(message)
+    if (unattendedAck) { if (purpose === "automation") unattendedRuns.acknowledge(unattendedAck); return }
     if (answerCredentialsMessage(message, credentialReplies)) return
     if (credentialPublication?.receive(message)) return
     const cacheRequest = parsePackageManagerEnvironmentRequest(message)
@@ -1177,11 +1202,11 @@ export async function spawnLocalServer(
     detachProxies()
     for (const pending of pendingProxies.values()) pending.reject(Error("Sidecar exited before plugin MCP proxy publication"))
     pendingProxies.clear()
-    if (pushCredentialTable === pushThisGeneration) pushCredentialTable = undefined
+    if (state.pushCredentialTable === pushThisGeneration) state.pushCredentialTable = undefined
     credentialPublication?.detach()
     clearOfficialConnectorRuntimeOnExit(runtimeGeneration)
     stopExplicitConfigWatch()
-    if (explicitConfigWatch === stopExplicitConfigWatch) explicitConfigWatch = undefined
+    if (state.explicitConfigWatch === stopExplicitConfigWatch) state.explicitConfigWatch = undefined
     exited = true
     fence?.cancelGoQuery?.()
     void packageManagers?.close().catch((error) => getLogger()?.error("package-manager generation cleanup failed", error))
@@ -1272,7 +1297,7 @@ export async function spawnLocalServer(
       ...(fence ? { fence: { profile: fence.profile, addonPath: fence.addonPath, originalProxyEnvironment: originalProxies } } : {}),
     })
     if (!exited) {
-      pushCredentialTable = pushThisGeneration
+      state.pushCredentialTable = pushThisGeneration
       credentialPublication = attachCredentialPublication({ table: () => credentialTable(options.userDataPath, credentialLog), post: (message) => child.postMessage(message) })
     }
   }).catch((error) => {
@@ -1284,7 +1309,8 @@ export async function spawnLocalServer(
     const client = engineClient({ url: `http://${hostname}:${port}`, username: null, password })
     detachDocuments = documents?.attach((message) => child.postMessage(message))
     pluginNotifications = watchPluginSessionNotifications(client)
-    detachCodePuppy = options.codepuppySidecar?.attach(postCodePuppy, options.generation, {
+    const detachUnattended = purpose === "automation" ? unattendedRuns.attach(postCodePuppy) : undefined
+    const detachHost = options.codepuppySidecar?.attach(postCodePuppy, purpose === "interactive" ? options.generation : undefined, {
       session: async (ref) => {
         const info = await client.session.get({ sessionID: ref.sessionID })
         return info.location.directory === ref.directory ? { parentID: info.parentID } : undefined
@@ -1294,6 +1320,7 @@ export async function spawnLocalServer(
         return info.data.status === "running" && info.data.metadata.sessionID === ref.sessionID
       },
     })
+    detachCodePuppy = reason => { detachUnattended?.(reason); detachHost?.(reason) }
   }
 
   const wait = (async () => {

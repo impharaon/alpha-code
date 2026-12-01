@@ -134,6 +134,7 @@ export function registerExtIpcHandlers(
   homeDir: string = homedir(),
   officialRuntime: { stop(): Promise<void>; refresh(): Promise<boolean> } | undefined,
   projectConfigView: (directory: string) => Promise<ProjectConfigView | undefined>,
+  awaitAutomation: () => Promise<EngineConnection> = () => Promise.reject(Error("runtime-unavailable")),
 ) {
 assertCodePuppyEnvironmentIdentity()
   const ledgerReady = Promise.resolve()
@@ -254,6 +255,8 @@ const reloads = createReloadCoordinator({
     onChange: notifyHubViewChanged,
   })
 
+const automationReloads = createReloadCoordinator({ log: line => getLogger()?.log(line), onChange: () => {} })
+
 const startupDefinitions = () => JSON.stringify(installedPackages().flatMap(pkg => pkg.entries.filter(item => pkg.enabled && item.enabled && ["cloud", "agent", "command"].includes(item.entry.kind)).map(item => [pkg.scopeKey, pkg.digest, item.entry.id])))
 const skillDefinitions = () => JSON.stringify(installedPackages().flatMap(pkg => pkg.entries.filter(item => pkg.enabled && item.enabled && item.entry.kind === "skill").map(item => [pkg.scopeKey, pkg.digest, item.entry.id])))
 // Custom connector definitions change the next generation's frozen egress/process fence.
@@ -280,7 +283,9 @@ setPackagesReload(scope => {
   const state = readPackageLedgerStateV1(codepuppyGlobalRoot())
   const graphs = state.ok ? state.packageGraphs.filter(graph => scope === "global" ? !graph.effect : graph.effect?.kind === "project" && graph.effect.projectPath === scope.project) : []
   const items = graphs.flatMap(graph => [graph.packageId, graph.root.componentId, ...graph.children.map(node => node.componentId)]).map(id => ({ id, scope: scope === "global" ? "global" as const : "project" as const }))
-  reloads.request({ scope: scope === "global" ? "global" : { directory: scope.project }, items, reason: "package ledger committed", connectorChange, force })
+  const request = { scope: scope === "global" ? "global" as const : { directory: scope.project }, items, reason: "package ledger committed", connectorChange, force }
+  reloads.request(request)
+  automationReloads.request({ ...request, connectorChange: false })
 })
 
 const hubRequests = createHubRequestStages({ log: (line) => getLogger()?.warn(line), onChange: notifyHubViewChanged })
@@ -1004,7 +1009,7 @@ const inventoryQuery = createInventoryQuery({
     globalRoot: codepuppyGlobalRoot,
   })
 
-const hubView = createHubViewService({
+const hubViewDeps: Parameters<typeof createHubViewService>[0] = {
     resolveCatalog: resolveEffectiveCatalog,
     advisoryBlocked: () => new Set(listAdvisoryBlockedFacts(userDataPath).ids),
     seedDir: null,
@@ -1015,7 +1020,8 @@ const hubView = createHubViewService({
     mcpDependencyError: (directory, name) => mcpDependencyErrors.get(mcpDependencyKey(directory, name)),
     awaitServer,
     pendingFor: (directory, itemID) => reloads.pendingFor(directory, itemID),
-  })
+  }
+const hubView = createHubViewService(hubViewDeps)
 
 ipcMain.handle(HUB_READ_CHANNELS.hubView, (_event: IpcMainInvokeEvent, directory?: unknown) =>
     hubView.view(typeof directory === "string" ? directory : undefined),
@@ -1033,7 +1039,7 @@ ipcMain.handle(HUB_READ_CHANNELS.hubRequest, (_event: IpcMainInvokeEvent, reques
 
 let videoDisconnected: (() => Promise<void>) | undefined
 
-const codepuppySidecarHost: CodePuppySidecarHost = createCodePuppySidecarHost({
+const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
     videoDisconnected: async () => { await videoDisconnected?.() },
     video: async request=>{
       const referencePath=request.action === "start" || request.action === "prepare" ? await verifyVideoCall(request,engineClient(await awaitServer()),videoCacheRoot()) : undefined
@@ -1067,7 +1073,20 @@ const codepuppySidecarHost: CodePuppySidecarHost = createCodePuppySidecarHost({
       return nativeSources.sync(directory, sources)
     },
     log: (line) => getLogger()?.warn(line),
-  })
+  }
+const codepuppySidecarHost = createCodePuppySidecarHost(sidecarHostDeps)
+const automationSidecar = createCodePuppySidecarHost({ ...sidecarHostDeps,
+  view: createHubViewService({ ...hubViewDeps, awaitServer: awaitAutomation, pendingFor: (directory, id) => automationReloads.pendingFor(directory, id), projectMcpState: (name, directory) => probeProjectMcpActivation(name, directory, awaitAutomation) }),
+  requests: createHubRequestStages({ log: line => getLogger()?.warn(line), onChange: () => {} }),
+  reloads: automationReloads,
+  video: async request => {
+    const referencePath = request.action === "start" || request.action === "prepare" ? await verifyVideoCall(request, engineClient(await awaitAutomation()), videoCacheRoot("automation")) : undefined
+    const { handleVideoCloudRequest } = await import("./cloud-ipc")
+    return handleVideoCloudRequest(request, referencePath, "automation")
+  },
+  videoDisconnected: async () => { const { disconnectVideoCloud } = await import("./cloud-ipc"); await disconnectVideoCloud("automation") },
+  languageStatusChanged: () => {},
+})
 
 const codepuppySidecar = {
     ...codepuppySidecarHost,
@@ -1108,5 +1127,5 @@ const ecosystemPackageInstaller: EcosystemPackageInstaller = async (source) => {
   }
 
 const ecosystemGlobalSkillInstaller = (dir: string) => ecosystemPackageInstaller({ dir })
-  return { ledgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, connectorCatalogs }
+  return { ledgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, automationSidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, connectorCatalogs }
 }

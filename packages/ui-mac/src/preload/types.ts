@@ -1335,6 +1335,7 @@ export type ElectronAPI = {
   // 自动化定时任务(REQ-021 A1/ADR-022):CRUD + 全局暂停 + 登录时启动;调度/执行全在 main,
   // renderer 只读列表(含 nextFireAt/running 计算态)并订阅 automation-event 推送。
   automations: {
+    connection: () => Promise<{ serverKey: string; url: string }>
     list: () => Promise<{
       tasks: (AutomationTask & { nextFireAt: number | null; running: boolean })[]
       state: AutomationGlobalState

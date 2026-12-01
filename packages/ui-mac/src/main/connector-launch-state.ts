@@ -1,3 +1,4 @@
+import type { EnginePurpose } from "../shared/host-code"
 import {
   isLaunchIdentity,
   isLaunchSnapshot,
@@ -89,8 +90,7 @@ export function createConnectorLaunchState(
   }
 }
 
-let installed: ReturnType<typeof createConnectorLaunchState> | undefined
-let release: (() => void) | undefined
+const installed = new Map<EnginePurpose, { value: ReturnType<typeof createConnectorLaunchState>; release(): void }>()
 const subscribers = new Set<(snapshot: LaunchSnapshot) => void>()
 const unavailable = async (): Promise<Extract<LaunchActionResult, { ok: false }>> => ({
   ok: false,
@@ -100,32 +100,29 @@ const unavailable = async (): Promise<Extract<LaunchActionResult, { ok: false }>
  * Process-local composition port; never serialized or exposed as a renderer setter. A new sidecar generation replaces the
  * previous projection even if the old one's exit has not been observed yet: only the current generation is ever shown.
  */
-export function installConnectorLaunchState(value: ReturnType<typeof createConnectorLaunchState>) {
-  release?.()
+export function installConnectorLaunchState(value: ReturnType<typeof createConnectorLaunchState>, purpose: EnginePurpose = "interactive") {
+  installed.get(purpose)?.release()
   const unsubscribe = value.api.subscribe((snapshot) => {
-    for (const listener of subscribers) listener(snapshot)
+    if (purpose === "interactive") for (const listener of subscribers) listener(snapshot)
   })
   const uninstall = () => {
     unsubscribe()
     value.dispose()
-    if (installed !== value) return
-    installed = undefined
-    release = undefined
+    if (installed.get(purpose)?.value === value) installed.delete(purpose)
   }
-  installed = value
-  release = uninstall
+  installed.set(purpose, { value, release: uninstall })
   return uninstall
 }
 export const connectorLaunchApi: ConnectorLaunchApi = {
-  list: (directory) => installed?.api.list(directory) ?? Promise.resolve([]),
+  list: (directory) => installed.get("interactive")?.value.api.list(directory) ?? Promise.resolve([]),
   subscribe(listener) {
     subscribers.add(listener)
     return () => {
       subscribers.delete(listener)
     }
   },
-  retry: (identity) => installed?.api.retry(identity) ?? unavailable(),
-  diagnostic: (identity) => installed?.api.diagnostic(identity) ?? unavailable(),
-  openNetworkApproval: (identity) => installed?.api.openNetworkApproval(identity) ?? unavailable(),
-  chooseWorkspace: (identity) => installed?.api.chooseWorkspace(identity) ?? unavailable(),
+  retry: (identity) => installed.get("interactive")?.value.api.retry(identity) ?? unavailable(),
+  diagnostic: (identity) => installed.get("interactive")?.value.api.diagnostic(identity) ?? unavailable(),
+  openNetworkApproval: (identity) => installed.get("interactive")?.value.api.openNetworkApproval(identity) ?? unavailable(),
+  chooseWorkspace: (identity) => installed.get("interactive")?.value.api.chooseWorkspace(identity) ?? unavailable(),
 }

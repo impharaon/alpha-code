@@ -130,3 +130,5 @@ macOS 的 `execution-host.ts` 在引擎导入前安装 `execution-spawn-floor.ts
 `packages/util/src/codepuppy-npm-reify.ts` 复用 npm 配置和 Arborist，在 main 指定的 staging 根准备依赖，始终禁止包脚本。`ui-mac/src/main/host-code-prepare.ts` 生成相对入口 shim、校验 TS 合同并实化树内链接；账本沿原 `package_files` 与运行树引用并集封存、校验和回收。`host-code-consent.ts` 持有窗口绑定的预览与幂等确认，`host-code-actions.ts` 将来源、原生引用和既有包动作交回唯一安装事务。
 
 `schema/src/codepuppy-runtime-plugins.ts` 持有无服务依赖的准入数据与检查点 DTO；`plugin/src/codepuppy-runtime-plugins.ts` 持有跨 bundle 共享的准入端口、作用域投影和 Core 政策回调。Core 三处接管只连接现有模块生命周期，`codepuppy-project-gate.ts` 在 deny 文档后追加内存目标；sidecar 在扩展预载前绑定端口和解析守卫，ext 项目扇出在同一检查点链上拒绝链接逃逸。
+
+- 独立自动化引擎：[`automation-engine.ts`](../../packages/ui-mac/src/main/automation-engine.ts) 按需启动固定用途进程；[`server.ts`](../../packages/ui-mac/src/main/server.ts) 隔离用途状态、数据库与显式配置，凭据和 MCP 代理向在场进程多播。自动化历史通过专用连接读取。

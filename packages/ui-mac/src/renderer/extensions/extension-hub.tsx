@@ -1,3 +1,5 @@
+import { HostCodeConsentDialog, RuntimePluginRow, hostCodeErrorText, requestHostCodeConsent, useRuntimePlugins } from "./runtime-plugins"
+import type { SourceInstallResult } from "./plugin-source-results"
 import { useConnectorLaunchSnapshots } from "./connector-launch-client"
 import { connectorLaunchPresentation } from "./connector-launch-presentation"
 import { runConnectorLaunchAction } from "./connector-launch-actions"
@@ -170,6 +172,8 @@ export function ExtensionHub(props: {
   const [defaultDirectory] = createResource(() => props.open(), loadDefaultWorkspaceDir)
   const connectorLaunch = useConnectorLaunchSnapshots(() => props.open() ? projectDir() ?? defaultDirectory() : undefined, props.server)
   const ext = useExtensions(props.server, props.open, projectDir, props.directories)
+  const runtimePlugins = useRuntimePlugins(projectDir, props.open)
+  const refreshRuntimePlugins = async () => { await Promise.all([runtimePlugins.refresh(), refetchPackages(), refetchNative()]) }
   const section = hubSection
   // REQ-103(#195):governance 只读视图(逐扩展五维所有权 + availability/activation/health 三态)。
   // 唯一只读通道,零写面;keyed on open + 账本内容指纹 + 项目上下文(#307:传 projectDir 即出项目行)。
@@ -215,7 +219,7 @@ export function ExtensionHub(props: {
     const state = nativeRows()
     return state?.ok ? state.rows : []
   }
-  const nativeOnPage = () => nativeAll().filter((row) => NATIVE_PAGE[section()].includes(row.kind))
+  const nativeOnPage = () => nativeAll().filter((row) => NATIVE_PAGE[section()].includes(row.kind) && !(row.kind === "plugin" && runtimePlugins.rows().some(item => item.sourceLabel === row.target && (row.scope === "global" ? item.scopeKey === "" : item.projectPath === projectDir()))))
   const nativeGlobal = () => nativeOnPage().filter((row) => !row.removed && row.scope === "global")
   const nativeProject = () => (projectDir() ? nativeOnPage().filter((row) => !row.removed && row.scope === "project") : [])
   const nativeRemoved = () => nativeOnPage().filter((row) => row.removed)
@@ -232,6 +236,12 @@ export function ExtensionHub(props: {
     setNativeErr((current) => ({ ...current, [id]: "" }))
     try {
       const result = await extIpc.setNativeSourceState({ ...(row.scope === "project" ? { projectDir: projectDir() } : {}), file: row.file, kind: row.kind, entry: row.entry, ...(row.target !== undefined ? { target: row.target } : {}), action })
+      if (!result.ok && result.reason === "consent-required" && row.kind === "plugin" && (action === "enable" || action === "rejoin")) {
+        const consent = await requestHostCodeConsent({ action: "enable", ref: { kind: "native", directory: projectDir() ?? defaultDirectory() ?? "", file: row.file, entry: row.entry }, scope: row.scope === "project" && projectDir() ? { kind: "project", directory: projectDir()! } : { kind: "global" } })
+        if (consent.kind === "failed") setNativeErr(current => ({ ...current, [id]: hostCodeErrorText(consent.code) }))
+        if (consent.kind === "confirmed") await refreshRuntimePlugins()
+        return
+      }
       if (!result.ok) {
         setNativeErr((current) => ({ ...current, [id]: extensionError(result.reason, "codepuppy.ext.error.toggle") }))
         return
@@ -576,13 +586,21 @@ export function ExtensionHub(props: {
    *  这条必须留在行上,不能只发一条 toast:用户要的是「那我该怎么办」,而答案是「移除整个包」。 */
   const [rowRefusal, setRowRefusal] = createSignal<Record<string, string>>({})
 
-  const installSourceChoice = async (candidate: { id: string; source?: string }) => {
+  const installSourceChoice = async (candidate: { id: string; source?: string }): Promise<SourceInstallResult> => {
     // 安装前先看一眼包里要启动的程序本机有没有;缺了只提醒、不拦 —— 装好以后补上程序即可。
     if (candidate.source !== "catalog") {
       const missing = await Promise.resolve().then(() => extIpc.preflightPackageSource(candidate.id)).catch(() => [] as string[])
       if (missing.length > 0) flash(t("codepuppy.ext.preflightMissing", { programs: missing.join("、") }), "info")
     }
     const result = await ext.installFromSource({ requestId: "hub_" + crypto.randomUUID(), source: candidate.source === "catalog" ? { kind: "catalog", catalogId: candidate.id } : { kind: "candidate", candidateId: candidate.id }, effect: { kind: "all-projects" }, via: "hub" })
+    if (!result.ok && result.code === "consent-required") {
+      const consent = await requestHostCodeConsent({ action: "install", ref: candidate.source === "catalog" ? { kind: "catalog", catalogId: candidate.id } : { kind: "candidate", candidateId: candidate.id }, scope: { kind: "global" } })
+      if (consent.kind === "cancelled") return
+      if (consent.kind === "failed") return { ...result, message: hostCodeErrorText(consent.code) }
+      setHighlightPackage(consent.packageId)
+      await refreshRuntimePlugins()
+      return { ok: true, packageId: consent.packageId, displayName: consent.name }
+    }
     if (result.ok) {
       setHighlightPackage(result.packageId)
       await refetchPackages()
@@ -605,8 +623,9 @@ export function ExtensionHub(props: {
         return
       }
       const installed = await installSourceChoice({ id: result.prepared.candidateId })
+      if (!installed) return
       if (!installed.ok) {
-        setImportErr(t(pluginInstallFailureKey(installed.code)))
+        setImportErr(installed.message ?? t(pluginInstallFailureKey(installed.code)))
         return
       }
       setImportDialog(null)
@@ -661,8 +680,8 @@ export function ExtensionHub(props: {
     setPackErr((prev) => ({ ...prev, [packageId]: "" }))
     try {
       const failure = check.upgrade.kind === "catalog"
-        ? await ext.installPackage(check.upgrade.catalogId).then((result) => result.ok ? undefined : extensionError(result.reason, "codepuppy.ext.error.installPackage"))
-        : await installSourceChoice({ id: check.upgrade.candidateId }).then((result) => result.ok ? undefined : t(pluginInstallFailureKey(result.code)))
+        ? await installCatalogPackage(check.upgrade.catalogId).then((result) => !result || result.ok ? undefined : "message" in result && typeof result.message === "string" ? result.message : extensionError(result.reason, "codepuppy.ext.error.installPackage"))
+        : await installSourceChoice({ id: check.upgrade.candidateId }).then((result) => !result || result.ok ? undefined : result.message ?? t(pluginInstallFailureKey(result.code)))
       if (failure) {
         setPackErr((prev) => ({ ...prev, [packageId]: failure }))
         return
@@ -725,6 +744,15 @@ export function ExtensionHub(props: {
   const openPackageDetail = (view: CatalogPackageViewV1) =>
     setDetail({ kind: "package", view: currentPackageView(view), source: catalogSource() })
   const openAgentDetail = (a: HubAgent) => setDetail({ kind: "agent", agent: a })
+  const installCatalogPackage = async (packageId: string) => {
+    const result = await ext.installPackage(packageId)
+    if (result.ok || result.reason !== "consent-required") return result
+    const consent = await requestHostCodeConsent({ action: "install", ref: { kind: "catalog", catalogId: packageId }, scope: { kind: "global" } })
+    if (consent.kind === "cancelled") return
+    if (consent.kind === "failed") return { ok: false as const, reason: consent.code, message: hostCodeErrorText(consent.code) }
+    await refreshRuntimePlugins()
+    return { ok: true as const }
+  }
   const runPackageAction = async (input: CatalogPackageViewV1) => {
     const view = currentPackageView(input)
     if (!view.action.enabled || busy() === view.catalogId) return view
@@ -738,8 +766,9 @@ export function ExtensionHub(props: {
         return latest ?? view
       }
       if (view.action.kind !== "install" && view.action.kind !== "resolve-prerequisite") return view
-      const result = await ext.installPackage(view.catalogId)
-      if (!result.ok) setErrFor(view.catalogId, extensionError(result.reason, "codepuppy.ext.error.installPackage"))
+      const result = await installCatalogPackage(view.catalogId)
+      if (!result) return view
+      if (!result.ok) setErrFor(view.catalogId, "message" in result && typeof result.message === "string" ? result.message : extensionError(result.reason, "codepuppy.ext.error.installPackage"))
       if (result.ok) {
         await refetchPackages()
         if (detail()?.kind === "package") { setDetail(null); setManagedPackageId(view.catalogId) }
@@ -1311,8 +1340,9 @@ export function ExtensionHub(props: {
     setErrFor(entry.id, null)
     setStageFor(entry.id, "installing")
     try {
-      const result = await ext.installPackage(entry.id)
-      if (!result.ok) { setErrFor(entry.id, extensionError(result.reason, "codepuppy.ext.error.installPackage")); return }
+      const result = await installCatalogPackage(entry.id)
+      if (!result) return
+      if (!result.ok) { setErrFor(entry.id, "message" in result && typeof result.message === "string" ? result.message : extensionError(result.reason, "codepuppy.ext.error.installPackage")); return }
       await refetchPackages()
       flash(t("codepuppy.ext.packageAddedName", { name: entry.displayName }), "success")
     } catch {
@@ -1737,7 +1767,7 @@ export function ExtensionHub(props: {
       if (!result.ok)
         setPackErr((current) => ({
           ...current,
-          [pack.packageId]: extensionError(result.reason, "codepuppy.ext.error.installPackage"),
+          [pack.packageId]: "message" in result && typeof result.message === "string" ? result.message : extensionError(result.reason, "codepuppy.ext.error.installPackage"),
         }))
       await refetchPackages()
     } finally {
@@ -1877,6 +1907,11 @@ export function ExtensionHub(props: {
       return check?.status === "available" ? check : undefined
     }
     return (
+      <Show when={runtimePlugins.rows().find(item => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))} fallback={<DeclarativePackageRow />}>
+        {item => <RuntimePluginRow item={item()} changed={refreshRuntimePlugins} manage={() => setManagedPackageId(pack().packageId)} />}
+      </Show>
+    )
+    function DeclarativePackageRow() { return (
       <div
         class="codepuppy-ext-kit"
         data-installed-package={pack().packageId}
@@ -1955,6 +1990,7 @@ export function ExtensionHub(props: {
         />
       </div>
     )
+    }
   }
   // D6 片 6b(活稿 #hub-native-skills / -connectors / -removed):本机文件条目一行 —— 与包同一种行、同一个「…」菜单;
   // 名称后是目录小字(无圆点状态小字,悬停看完整路径);已移除的行只有「+」重新加入。
@@ -2649,7 +2685,7 @@ export function ExtensionHub(props: {
                     sessionBusyFor={(id) => sessionBusy() === id}
                     onSessionToggle={runSessionToggle}
                   />}</Show>}>
-                    {(pack) => <InstalledPackageDetail pack={pack()} label={packLabel(pack())} crumb={sectionLabel()} view={catalog().packages?.find((view) => view.catalogId === pack().packageId)} description={managedDescription(pack())} ext={ext} directory={projectDir()} menu={<MoreMenu id={`manage:${pack().packageId}`} label={t("codepuppy.ext.packageManageName", { name: packLabel(pack()) })} items={packageMenu(pack())} />} error={packErr()[pack().packageId]} onBack={() => setManagedPackageId(null)} />}
+                    {(pack) => <><Show when={runtimePlugins.rows().find(item => item.packageId === pack().packageId && item.scopeKey === (pack().effect?.projectPathHash ?? ""))}>{item => <RuntimePluginRow item={item()} changed={refreshRuntimePlugins} />}</Show><InstalledPackageDetail pack={pack()} label={packLabel(pack())} crumb={sectionLabel()} view={catalog().packages?.find((view) => view.catalogId === pack().packageId)} description={managedDescription(pack())} ext={ext} directory={projectDir()} menu={<MoreMenu id={`manage:${pack().packageId}`} label={t("codepuppy.ext.packageManageName", { name: packLabel(pack()) })} items={packageMenu(pack())} />} error={packErr()[pack().packageId]} onBack={() => setManagedPackageId(null)} /></>}
                   </Show>
                   </Show>
                 }
@@ -2680,6 +2716,8 @@ export function ExtensionHub(props: {
                     </div>
                   </Show>
                   <PackageFeedback />
+                  <Show when={runtimePlugins.error()}><p role="alert" class="codepuppy-ext-import-err">无法读取运行代码插件的状态，请重新打开定制中心。</p></Show>
+                  <For each={runtimePlugins.rows().filter(item => !orderedPackages().some(pack => pack.packageId === item.packageId && (pack.effect?.projectPathHash ?? "") === item.scopeKey) && (!query().trim() || item.name.toLowerCase().includes(query().trim().toLowerCase())))}>{item => <RuntimePluginRow item={item} changed={refreshRuntimePlugins} />}</For>
                   <Skeleton />
                   <Show when={(cloudReady() && cloudConnectorMatches() ? 1 : 0) + orderedPackages().length + installedPage().global.length + nativeGlobal().length > 0}>
                   <InstalledGroup
@@ -2703,6 +2741,7 @@ export function ExtensionHub(props: {
                       !searching() &&
                       !packagesUnreadable() &&
                       !cloudReady() &&
+                      runtimePlugins.rows().length === 0 &&
                       orderedPackages().length === 0 &&
                       installedPage().global.length === 0 &&
                       installedPage().project.length === 0 &&
@@ -3083,6 +3122,7 @@ export function ExtensionHub(props: {
             )}
           </Show>
         </Dialog>
+        <HostCodeConsentDialog />
       </Portal>
     </Show>
   )

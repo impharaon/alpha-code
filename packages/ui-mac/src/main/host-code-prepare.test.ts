@@ -68,3 +68,63 @@ test.each(["enum", "outside-link"])("prepare refuses %s before any evaluation", 
     ),
   ).rejects.toMatchObject({ code: variant === "enum" ? "abi-incompatible" : "path-escape" })
 })
+
+test.each([
+  ["namespace", "unsupported.ts", "namespace Unsupported { export const value = 1 }"],
+  ["parameter property", "unsupported.ts", "class Unsupported { constructor(public value: number) {} }"],
+  ["JSX", "unsupported.tsx", "export default <div />"],
+  ["dependency TS", "node_modules/dependency/index.ts", "export const value: number = 1"],
+  ["tsconfig paths", "tsconfig.json", '{"compilerOptions":{"paths":{"source/*":["./src/*"]}}}'],
+])("prepare rejects the %s runtime contract before evaluation", async (_name, file, source) => {
+  const archive = join(import.meta.dir, "../../test-fixtures/plugin-helper/opencode/npm/package.tgz")
+  const dependency =
+    _name === "dependency TS"
+      ? JSON.parse(Bun.spawnSync(["tar", "-xOf", archive, "package/package.json"]).stdout.toString())
+      : undefined
+  if (dependency) {
+    dependency.name = "runtime-contract-fixture"
+    delete dependency.devDependencies
+    dependency.dependencies = { "opencode-skills-hub": "file:" + archive }
+  }
+  const capture = await captureFixture(
+    "superpowers",
+    dependency ? { "package.json": JSON.stringify(dependency) } : { [file!]: source! },
+    "opencode",
+  )
+  const converted = await convertPluginTree(capture)
+  await expect(
+    prepareHostCode(
+      {
+        manifest: converted.package,
+        readFile: async (path) => converted.replacements.get(path) ?? capture.readFile(path),
+      },
+      stage(),
+    ),
+  ).rejects.toMatchObject({ code: "abi-incompatible" })
+})
+
+test("prepare materializes an in-tree symlink and preserves its bytes without evaluating it", async () => {
+  const { lstatSync } = await import("node:fs")
+  const capture = await captureFixture("superpowers", {}, "opencode")
+  const converted = await convertPluginTree(capture)
+  if (converted.package.materialization !== "copy") throw Error("copy expected")
+  const dir = stage()
+  const prepared = await prepareHostCode(
+    {
+      manifest: {
+        ...converted.package,
+        tree: [
+          ...converted.package.tree,
+          { kind: "symlink", path: "linked.js", target: ".opencode/plugins/superpowers.js" },
+        ],
+      },
+      readFile: async (path) => converted.replacements.get(path) ?? capture.readFile(path),
+    },
+    dir,
+  )
+  expect(lstatSync(join(dir, "linked.js")).isSymbolicLink()).toBe(false)
+  expect(await prepared.runtime!.readFile("linked.js")).toEqual(
+    await capture.readFile(".opencode/plugins/superpowers.js"),
+  )
+  expect(prepared.runtime!.tree.some((node) => node.kind === "symlink")).toBe(false)
+})

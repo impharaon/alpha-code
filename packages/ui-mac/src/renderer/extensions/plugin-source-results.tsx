@@ -5,13 +5,15 @@ import { t } from "../i18n"
 import { iconForRow, PackageLogo } from "./ext-presentation"
 import { pluginSourceLabelKey, pluginInstallFailureDetail, pluginInstallFailureKey, pluginSourceFailureKey } from "./ext-package-presentation"
 
+export type SourceInstallResult = { ok: true; packageId: string; displayName: string } | (Extract<InstallOutcomeV1, { ok: false }> & { message?: string }) | undefined
+
 /** Search owns pending selection only; main owns order, identity, installation and status. */
 export function PluginSourceResults(props: {
   query: string
   localPackageIds?: string[]
   localMatchCount?: number
   search(query: string, progress?: (result: SourceSearchResultV1) => void): Promise<SourceSearchResultV1>
-  install(candidate: CandidateV1): Promise<InstallOutcomeV1>
+  install(candidate: CandidateV1): Promise<SourceInstallResult>
   /** The Hub renders its existing installed row/menu, without another management implementation. */
   installedMenu(packageId: string): JSX.Element
 }) {
@@ -74,7 +76,7 @@ export function PluginSourceResults(props: {
 /** The same item row/action serves source queries and a captured marketplace's individual choices. */
 export function PluginSourceChoices<C extends Pick<CandidateV1, "id" | "displayName" | "description" | "installed"> & { source: CandidateV1["source"] | "local-folder" }>(props: {
   candidates: C[]
-  install(candidate: C): Promise<InstallOutcomeV1>
+  install(candidate: C): Promise<SourceInstallResult>
   installedMenu(packageId: string): JSX.Element
 }) {
   const [busy, setBusy] = createSignal<string[]>([])
@@ -86,8 +88,9 @@ export function PluginSourceChoices<C extends Pick<CandidateV1, "id" | "displayN
     setErrors((errors) => ({ ...errors, [candidate.id]: "" }))
     try {
       const outcome = await props.install(candidate)
+      if (!outcome) return
       if (!outcome.ok) {
-        setErrors((errors) => ({ ...errors, [candidate.id]: [t(pluginInstallFailureKey(outcome.code)), pluginInstallFailureDetail(outcome)].filter(Boolean).join(" ") }))
+        setErrors((errors) => ({ ...errors, [candidate.id]: outcome.message ?? [t(pluginInstallFailureKey(outcome.code)), pluginInstallFailureDetail(outcome)].filter(Boolean).join(" ") }))
         return
       }
       setInstalled((current) => ({ ...current, [candidate.id]: outcome.packageId }))

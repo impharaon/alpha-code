@@ -11,11 +11,31 @@
 <div class="topbar">
   <div class="brand"><span class="m">α</span> 定制中心 · 活稿</div>
   <div class="spacer"></div>
-  <nav><a href="#hub-native">本机文件条目</a><a href="#hub-tabs">三页结构</a><a href="#lineage">与上一稿的关系</a><a href="#facts">契约与数据基线</a><a href="#vocab">词汇表</a><a href="#featured">推荐页</a><a href="#browse">浏览标识</a><a href="#detail">详情页</a><a href="#cloud-preflight">发送前预检</a><a href="#states">降级与失败态</a><a href="#policy">启用策略</a><a href="#localpkg">本地扩展包导入</a><a href="#import-preview">预览屏</a><a href="#installed-packs">已装扩展包</a><a href="#enable-flow">启用与生效</a><a href="#packrel">与整包事实的关系</a><a href="#review">评审点</a></nav>
+  <nav><a href="#runtime-install-risk">运行代码插件</a><a href="#hub-native">本机文件条目</a><a href="#hub-tabs">三页结构</a><a href="#lineage">与上一稿的关系</a><a href="#facts">契约与数据基线</a><a href="#vocab">词汇表</a><a href="#featured">推荐页</a><a href="#browse">浏览标识</a><a href="#detail">详情页</a><a href="#cloud-preflight">发送前预检</a><a href="#states">降级与失败态</a><a href="#policy">启用策略</a><a href="#localpkg">本地扩展包导入</a><a href="#import-preview">预览屏</a><a href="#installed-packs">已装扩展包</a><a href="#enable-flow">启用与生效</a><a href="#packrel">与整包事实的关系</a><a href="#review">评审点</a></nav>
   <div class="seg" id="themeSeg"><button data-t="light" class="on">浅色</button><button data-t="dark">深色</button></div>
 </div>
 
 <div class="wrap">
+
+  <!-- S17 approved increment; status: 已落地. Product copy is governed by the approved spec. -->
+  <section class="sec" id="runtime-install-risk" data-status="已落地">
+    <h2>运行代码插件 · 一次风险确认</h2>
+    <p>已落地。名称、来源、固定版本或本地位置与风险说明放在同一页；取消不提交，确认只用 main 签发的预览与请求标识。同来源更新不重复问，换来源重新确认。声明式插件沿原流程安装。</p>
+    <p>此插件会在你的电脑上运行代码，不受沙盒保护，拥有与你相同的本机权限，可以读取和修改文件、访问网络。只安装你信任的插件。后台自动化不会加载此类插件。</p>
+    <p>按钮：「取消」／「允许并安装」（首次启用时为「允许并启用」）。初始焦点在取消。</p>
+    <p><a href="../../2026-11-30-js-runtime-plugin-ux/frame.html#runtime-install-risk">批准组件帧</a> · <a href="../../../../packages/ui-mac/src/renderer/extensions/runtime-plugins.tsx">实现</a> · <a href="../../../verification/opencode-js-runtime-plugins/risk-1280.png">实际组件截图</a></p>
+  </section>
+  <section class="sec" id="runtime-list-states" data-status="已落地">
+    <h2>列表与详情 · 运行状态和恢复</h2>
+    <p>已落地。「运行代码 · 无沙盒」区分运行时插件；状态来自 main 的实际检查点，只有已完成 setup 的当代条目显示正常。停用与卸载直接执行；异常停用行直接提供卸载、重新启用。缺少授权、项目未信任、管理规则拒绝和 ABI 不兼容均写可理解的原因。</p>
+    <p><a href="../../2026-11-30-js-runtime-plugin-ux/frame.html#runtime-list-states">批准组件帧</a> · <a href="../../../../packages/ui-mac/src/renderer/extensions/extension-hub.tsx">定制中心接线</a> · <a href="../../../verification/opencode-js-runtime-plugins/list-900.png">实际组件截图</a></p>
+  </section>
+  <section class="sec" id="quarantine-banner" data-status="已落地">
+    <h2>对话恢复 · 安静的停用通知</h2>
+    <p>已落地。确定单个责任包时具名说明启动异常；不能定责时列出本次异常启动涉及的插件，不逐个归咎。「查看」打开定制中心并定位该条目的恢复动作；关闭通知不清隔离，不重放对话。</p>
+    <p><a href="../../2026-11-30-js-runtime-plugin-ux/frame.html#quarantine-banner">批准组件帧</a> · <a href="../../../../packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/codepuppy-session-workspace.tsx">工作区接线</a></p>
+  </section>
+
 
   <!-- ========== 2026-11-18 新视觉方向(owner U-05 批准;增量稿 2026-11-18-ui-refresh/ 已冻结) ========== -->
   <section class="sec ux2-sec" id="direction-2026-11">

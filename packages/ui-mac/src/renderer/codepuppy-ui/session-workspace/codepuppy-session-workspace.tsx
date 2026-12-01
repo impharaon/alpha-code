@@ -19,6 +19,7 @@ import { reviewChangeCount } from "../session-rail/review/review-core"
 import { turnDiffsOf } from "../session-rail/review/review-turn-diffs"
 import { SessionRailReviewPanel } from "../session-rail/review/review-panel"
 import { useCodePuppyTerminalEngineChannel } from "../session-rail/terminal/terminal-engine-adapter"
+import { RuntimeQuarantineBanner } from "../../extensions/runtime-plugins"
 import { CodePuppySessionTimeline } from "../session-timeline/session-timeline"
 import type { TimelineTurnWait } from "../session-timeline/timeline-model"
 import { publishActiveSessionIdentity } from "../active-session-directory"
@@ -185,7 +186,8 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
       <SessionLiveProvider value={live}>
         <SessionWorkspaceShell
           live={live}
-          timeline={(rail) => (
+          timeline={(rail) => <>
+            <RuntimeQuarantineBanner directory={current()?.identity.directory} />
             <CodePuppySessionTimeline
               rail={rail}
               slashOriginsFor={sessionSlashOriginsFor}
@@ -196,7 +198,7 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
               onNewSession={() => command.trigger("session.new")}
               chooseModel={composerModelPicker.current}
             />
-          )}
+          </>}
           composer={() => (
             <SessionComposerDock
               live={live}

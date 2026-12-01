@@ -79,13 +79,36 @@ export async function createHostCodeFixture(serverSource?: string) {
   supervisor.start("interactive", 1, () => {
     killed.push(1)
   })
-  const add = async (name = "first", consent = true): Promise<HostCodeBeginRequest> => {
-    const manifest = { ...captured, id: `opencode:${name}`, name }
+  const add = async (name = "first", consent = true, code?: string): Promise<HostCodeBeginRequest> => {
+    const bytes = code === undefined ? undefined : new TextEncoder().encode(code)
+    const changedTree = captured.tree.map((node) =>
+      bytes && node.path === entry.sourcePath
+        ? {
+            kind: "file" as const,
+            path: node.path,
+            mode: 0o644,
+            bytes: bytes.length,
+            digest: `sha256:${sha256Hex(bytes)}` as const,
+          }
+        : node,
+    )
+    const manifest = {
+      ...captured,
+      id: `opencode:${name}`,
+      name,
+      tree: changedTree,
+      treeDigest: pluginTreeDigest(changedTree),
+    }
+    const currentReadFile = async (file: string) => (bytes && file === entry.sourcePath ? bytes : readFile(file))
+    const currentPrepared =
+      code === undefined
+        ? prepared
+        : await prepareHostCode({ manifest, readFile: currentReadFile }, join(root, "prepare-" + name))
     await installPackage(store, root, {
       manifest,
-      readFile,
+      readFile: currentReadFile,
       scope: "global",
-      hostCode: prepared,
+      hostCode: currentPrepared,
       ...(consent ? { grants: ["host-code"] } : {}),
     })
     return {

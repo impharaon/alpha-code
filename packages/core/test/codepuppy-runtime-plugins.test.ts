@@ -1,7 +1,7 @@
 import { expect } from "bun:test"
 import { Effect, Layer } from "effect"
 import path from "node:path"
-import { existsSync } from "node:fs"
+import { existsSync, symlinkSync } from "node:fs"
 import {
   bindRuntimePluginHost,
   createRuntimePluginHost,
@@ -14,6 +14,7 @@ import { Npm } from "@opencode/util/npm"
 import { Global } from "@opencode/util/global"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { PluginTestLayer } from "./plugin/fixture"
+import { setOrganizationPolicy } from "./fixture/policy"
 import { host } from "./plugin/host"
 import { tempGlobalLayer } from "./fixture/global"
 import { tmpdirScoped } from "./fixture/tmpdir"
@@ -111,5 +112,78 @@ it.live("runtime admission precedes evaluation and settles setup and reserved id
       { phase: "load-failed", reason: "reserved-id" },
       { phase: "load-failed", reason: "load-failed" },
     ])
+  }),
+)
+
+it.live("every original source and resolved load path can deny runtime code before its checkpoint", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    const modules = yield* PluginModule.make()
+    for (const [index, [resource, denied]] of [
+      ["@scope/name@^1", "@scope/name"],
+      ["alias@npm:@scope/name@1.0.0", "@scope/name"],
+      ["git+https://github.com/owner/runtime.git#" + "a".repeat(40), "runtime"],
+      ["original-name", "original-name"],
+      ["native", "raw-path"],
+      ["native", "real-path"],
+    ].entries()) {
+      const real = path.join(directory.path, String(index))
+      const target = real + "-alias"
+      const sentinel = path.join(real, "evaluated")
+      yield* Effect.promise(() =>
+        Bun.write(
+          path.join(real, "server.mjs"),
+          `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(sentinel)}, 'yes'); export default { id:'ordinary', setup:async()=>{} }`,
+        ),
+      )
+      symlinkSync(real, target)
+      let begun = 0
+      active = createRuntimePluginHost({
+        purpose: "interactive",
+        snapshot: {
+          projectTrust: [],
+          packages: [
+            {
+              packageId: "local:policy",
+              scope: "global",
+              grants: ["host-code"],
+              entries: [
+                {
+                  entry: { kind: "opencode-plugin", id: "entry" },
+                  enabled: true,
+                  tripped: false,
+                  hostCode: {
+                    materialization: "copy",
+                    sourceKey: resource!,
+                    policyResources: [resource!],
+                    runtimeDigest: `sha256:${"0".repeat(64)}`,
+                    runtimeRoot: real,
+                    loadTarget: target,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        begin: async () => {
+          begun++
+          return { ok: true, attemptId: "policy-attempt" }
+        },
+        settle: async () => {},
+      })
+      yield* setOrganizationPolicy([
+        {
+          action: "plugin.use",
+          resource: denied === "raw-path" ? target : denied === "real-path" ? real : denied!,
+          effect: "deny",
+        },
+      ])
+      expect(yield* modules.load({ type: "add", target, options: {} }, { directory: directory.path })).toEqual({
+        blocked: true,
+      })
+      expect(begun).toBe(0)
+      expect(existsSync(sentinel)).toBe(false)
+    }
+    yield* setOrganizationPolicy(undefined)
   }),
 )

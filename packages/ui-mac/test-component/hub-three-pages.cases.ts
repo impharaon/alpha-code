@@ -134,6 +134,7 @@ Object.defineProperty(window, "api", {
     toolPolicy: { inventory: async () => ({ ok: false as const, reason: "fixture" }) },
     auth: { start: async () => {}, setMode: async () => {} },
     ext: {
+      hostCode: { view: async () => ({ ok: true as const, value: [] }) },
       listInstalls: async () => ({ global: receipts, project: projectReceipts, warnings: [] }),
       sessionGrants: async () => ({ grants: [] }),
       factorySkillIds: async () => factorySkillIds,
@@ -1476,3 +1477,37 @@ test("native project rows show consent words and the manage page writes the full
 })
 
 afterAll(async () => { await nativeLedger?.close() })
+
+
+test("runtime folder install reaches one risk modal and an installed code row only after allowance", async () => {
+  reset()
+  const { createPluginSources } = await import("../src/main/plugin-sources")
+  const { captureFixture } = await import("../test-fixtures/plugin-helper/fixture")
+  const { HOST_CODE_DISCLOSURE } = await import("../src/shared/host-code")
+  const sources = createPluginSources({ catalog: async () => [] })
+  const prepared = await sources.prepareCapture(await captureFixture("superpowers", {}, "opencode"))
+  const previous = { preparePluginSource: window.api.ext.preparePluginSource, installFromSource: window.api.ext.installFromSource, hostCode: window.api.ext.hostCode }
+  const confirmations: unknown[] = []
+  const rows: import("../src/shared/host-code").HostCodeRuntimeView[] = []
+  Object.assign(window.api.ext, {
+    preparePluginSource: async () => ({ ok: true, prepared }),
+    installFromSource: async () => ({ ok: false, code: "consent-required", detail: "host-code" }),
+    hostCode: {
+      view: async () => ({ ok: true, value: [...rows] }),
+      preview: async () => ({ ok: true, value: { previewId: "hub-runtime-preview", name: "superpowers", sourceLabel: "https://github.com/obra/superpowers", revisionLabel: "recorded-commit", consentRequired: true, disclosure: "host-code-unsandboxed-v1" } }),
+      confirm: async (input: unknown) => { confirmations.push(input); rows.push({ packageId: "opencode:superpowers", scopeKey: "", name: "superpowers", sourceLabel: "https://github.com/obra/superpowers", revisionLabel: "recorded-commit", state: "normal" }); return { ok: true, value: { packageId: "opencode:superpowers", enabled: true } } },
+    },
+  })
+  try {
+    mount()
+    await openMenu(q("[data-more='add']")); click(q("[data-menu-item='folder']"))
+    await waitFor(() => expect(q("[data-runtime-install-risk]")).not.toBeNull())
+    expect(q("[role=dialog]")?.textContent).toContain(HOST_CODE_DISCLOSURE)
+    expect(confirmations).toEqual([])
+    click(qa("[role=dialog] button").find(node => node.textContent === "允许并安装") ?? null)
+    await waitFor(() => expect(q('[data-runtime-plugin="opencode:superpowers"]')).not.toBeNull())
+    expect(confirmations).toHaveLength(1)
+    expect(q('[data-runtime-plugin]')?.textContent).toContain("运行代码 · 无沙盒")
+    expect(q('[role=dialog]')).toBeNull()
+  } finally { reset(); Object.assign(window.api.ext, previous) }
+})

@@ -1,0 +1,107 @@
+.runtime-plugin-identity,
+.runtime-plugin-revision {
+  margin: 0 0 var(--a-space-2);
+  font-size: var(--a-text-sm);
+  color: var(--a-text-secondary);
+  overflow-wrap: anywhere;
+}
+.runtime-plugin-risk-copy {
+  margin: var(--a-space-3) 0 0;
+  color: var(--a-text-secondary);
+  line-height: var(--a-leading-normal);
+}
+.runtime-plugin-row {
+  padding: var(--a-space-3) 0;
+  border-bottom: 1px solid var(--a-border);
+  outline: none;
+}
+.runtime-plugin-row:focus-visible {
+  box-shadow: var(--a-ring-focus);
+  border-radius: var(--a-radius-md);
+}
+.runtime-plugin-main {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--a-space-3);
+}
+.runtime-plugin-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  background: var(--a-bg-muted);
+  border-radius: var(--a-radius-md);
+  color: var(--a-text-secondary);
+}
+.runtime-plugin-text {
+  flex: 1;
+  min-width: 0;
+}
+.runtime-plugin-name {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--a-text);
+  font: inherit;
+  font-weight: var(--a-weight-medium);
+  text-align: left;
+  cursor: pointer;
+}
+.runtime-plugin-tag {
+  display: inline-flex;
+  padding: 0 var(--a-space-1);
+  margin: var(--a-space-1) var(--a-space-2) 0 0;
+  border-radius: var(--a-radius-sm);
+  background: var(--a-bg-muted);
+  color: var(--a-text-secondary);
+  font-size: var(--a-text-xs);
+}
+.runtime-plugin-status {
+  font-size: var(--a-text-xs);
+  color: var(--a-text-secondary);
+}
+.runtime-plugin-status[data-state="quarantined"],
+.runtime-plugin-error {
+  color: var(--a-error);
+}
+.runtime-plugin-reason,
+.runtime-plugin-details {
+  margin: var(--a-space-1) 0 0;
+  color: var(--a-text-secondary);
+  font-size: var(--a-text-sm);
+  overflow-wrap: anywhere;
+}
+.runtime-plugin-details {
+  margin-left: 46px;
+}
+.runtime-plugin-actions {
+  display: flex;
+  gap: var(--a-space-2);
+  margin: var(--a-space-2) 0 0 46px;
+  flex-wrap: wrap;
+}
+.runtime-plugin-more,
+.runtime-plugin-link {
+  border: 0;
+  background: none;
+  color: var(--a-text-secondary);
+  cursor: pointer;
+  font: inherit;
+}
+.runtime-plugin-link {
+  color: var(--a-accent);
+  padding: 0;
+}
+.runtime-quarantine-banner {
+  margin: var(--a-space-3);
+  flex: none;
+}
+.runtime-quarantine-banner .runtime-plugin-more {
+  flex: none;
+}
+.runtime-plugin-error {
+  margin: var(--a-space-2) 0 0 46px;
+  font-size: var(--a-text-sm);
+}

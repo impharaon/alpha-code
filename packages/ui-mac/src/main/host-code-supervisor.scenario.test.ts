@@ -301,3 +301,37 @@ test("real import event-loop stall is quarantined by the sixty-second startup wa
   await engine.ended
   expect(f.rows()[0]!.trip_reason).toBe("startup-stall")
 }, 75_000)
+
+test("real duplicate non-reserved ID settles the later package without leaving it importing", async () => {
+  const f = await fixture()
+  await f.add("duplicate", true, source + "\n// distinct second package bytes\n")
+  const engine = await launchEngine(f, "interactive", 1)
+  await engine.ready()
+  await waitFor(() => f.rows().some((row) => row.trip_reason === "load-failed"))
+  expect(f.rows().filter((row) => row.tripped_at !== null)).toHaveLength(1)
+  expect(
+    f.store.read(
+      (db) =>
+        db
+          .prepare(
+            "SELECT a.phase FROM host_code_attempts a JOIN packages p ON p.pkg=a.pkg WHERE p.package_id='opencode:duplicate'",
+          )
+          .get()?.phase,
+    ),
+  ).toBe("failed")
+  expect(f.phases()).toHaveLength(2)
+  await engine.stop()
+  expect(f.phases().every((row) => row.phase !== "importing")).toBe(true)
+}, 45_000)
+
+test("a real clean engine exit enters existing recovery instead of another automatic restart", async () => {
+  const f = await fixture()
+  const failed = await launchEngine(f, "interactive", 1, "import-exit")
+  await failed.ended
+  const clean = await launchEngine(f, "interactive", 2)
+  await clean.ready()
+  clean.child.send({ type: "runtime.exit" })
+  await clean.ended
+  expect(f.supervisor.requiresRecovery()).toBe(true)
+  expect(f.decisions).toEqual(["clean-restart", "recovery"])
+}, 45_000)

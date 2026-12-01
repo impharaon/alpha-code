@@ -528,5 +528,6 @@ status.
 | `⚠️ 缺 id` | [verification/2026-10-15-req233-cloud-routing-eval/results-2026-10-15T10-41-11Z-real-full.md](verification/2026-10-15-req233-cloud-routing-eval/results-2026-10-15T10-41-11Z-real-full.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [verification/2026-10-15-req233-cloud-routing-eval/results-2026-10-15T11-43-27Z-real-round2.md](verification/2026-10-15-req233-cloud-routing-eval/results-2026-10-15T11-43-27Z-real-round2.md) | ⚠️ 缺 summary | ? |
 | `⚠️ 缺 id` | [verification/2026-11-09-1664-l2/upstream-workflows.md](verification/2026-11-09-1664-l2/upstream-workflows.md) | ⚠️ 缺 summary | active |
+| `VERIFY-opencode-js-runtime-plugins` | [verification/opencode-js-runtime-plugins.md](verification/opencode-js-runtime-plugins.md) | S17 的实际引擎、持久隔离、授权与界面验证；明确区分已执行证据和发行包／硬件验证缺口。 | active |
 
 <!-- docs-index:end -->

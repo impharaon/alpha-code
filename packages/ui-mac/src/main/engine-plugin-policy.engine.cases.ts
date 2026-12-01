@@ -1,3 +1,5 @@
+import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugin-fixture"
+import { admitRuntimePlugin } from "@opencode/plugin/codepuppy-runtime-plugins"
 import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
@@ -49,30 +51,34 @@ const write = (file: string, text: string) => {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   fs.writeFileSync(file, text)
 }
-const directoryPlugin = (directory: string, marker: string) => write(path.join(directory, "server.js"), probe(marker, `cp1713.${marker}`))
+const writePlugin = (file: string, marker: string, id: string) => {
+  write(file, probe(marker, id))
+  registerRuntimePluginFixture(path.basename(file) === "server.js" ? path.dirname(file) : file)
+}
+const directoryPlugin = (directory: string, marker: string) => writePlugin(path.join(directory, "server.js"), marker, `cp1713.${marker}`)
 const packagePlugin = (directory: string, name: string, marker: string) => {
   write(path.join(directory, "package.json"), JSON.stringify({ name, version: "1.0.0", type: "module", main: "index.js" }))
-  write(path.join(directory, "index.js"), probe(marker, `cp1713.${marker}`))
+  writePlugin(path.join(directory, "index.js"), marker, `cp1713.${marker}`)
 }
 const PROJECT_MARKERS = [
-  "p1-plugins-js", "p1-plugin-ts", "p1-relative", "p1-absolute", "p1-package", "p1-file-url",
-  "p1-lookalike-ext", "p1-lookalike-global", "p1-same-name-package", "p1-wildcard-lookalike", "ancestor", "p2-plugins-js", "p2-relative",
+  "p1-plugins-js", "p1-plugin-ts", "p1-relative", "p1-absolute", "p1-file-url",
+  "p1-lookalike-ext", "p1-lookalike-global", "p1-wildcard-lookalike", "ancestor", "p2-plugins-js", "p2-relative",
 ]
-const USER_GLOBAL_MARKERS = ["ext", "global-file", "global-relative", "global-absolute", "global-package", "user-package", "home-file", "global-wildcard-literal"]
+const USER_GLOBAL_MARKERS = ["ext", "global-file", "global-relative", "global-absolute", "home-file", "global-wildcard-literal"]
 
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
   fs.mkdirSync(globalRoot, { recursive: true })
   fs.mkdirSync(userData, { recursive: true })
-  write(path.join(ext, "server.js"), probe("ext", "codepuppy.ext.stub"))
-  write(path.join(global, "plugins", "g.js"), probe("global-file", "cp1713.global-file"))
+  writePlugin(path.join(ext, "server.js"), "ext", "codepuppy.ext.stub")
+  writePlugin(path.join(global, "plugins", "g.js"), "global-file", "cp1713.global-file")
   directoryPlugin(path.join(global, "gdir"), "global-relative")
   directoryPlugin(path.join(root, "global-abs"), "global-absolute")
   directoryPlugin(path.join(root, "glob-*"), "global-wildcard-literal")
-  write(path.join(global, "plugins", "denied.js"), probe("global-user-denied", "cp1713.global-user-denied"))
-  write(path.join(sandbox.home, ".opencode", "plugins", "h.js"), probe("home-file", "cp1713.home-file"))
+  writePlugin(path.join(global, "plugins", "denied.js"), "global-user-denied", "cp1713.global-user-denied")
+  writePlugin(path.join(sandbox.home, ".opencode", "plugins", "h.js"), "home-file", "cp1713.home-file")
   write(path.join(root, "factory", "cp-1713-factory-skill", "SKILL.md"), "---\nname: cp-1713-factory-skill\ndescription: factory probe\n---\n\nprobe\n")
-  publishTestBootstrap({ registryChannel: "dev", globalRoot, userData, engineConfigDirectory: global, engine: { filewatcher: false }, factoryDirs: [path.join(root, "factory")] })
+  publishTestBootstrap({ registryChannel: "dev", globalRoot, userData, extPlugin: ext, extBundledManifest: path.join(ext, "bundled-tools.json"), engineConfigDirectory: global, engine: { filewatcher: false }, factoryDirs: [path.join(root, "factory")] })
   write(layoutPaths(userData).customProviders, JSON.stringify({ v: 1, providers: [{ id: "cp-1713-model", name: "Probe", compat: "openai", baseURL: `http://127.0.0.1:${llm.port}/v1`, models: ["m"] }] }))
   write(secretFilePath(userData, customProviderSecretName("cp-1713-model")), "sk-cp-1713-probe")
 })
@@ -95,21 +101,21 @@ async function fixture(arm: "allowed" | "unallowed") {
   const userConfig = path.join(globalRoot, "codepuppy.jsonc")
   write(userConfig, JSON.stringify({ plugins: [`cp-1713-user-pkg@${version}`], policies: [{ action: "plugin.use", resource: path.join(global, "plugins", "denied.js"), effect: "deny" }] }))
 
-  write(path.join(sandbox.home, "work", arm, ".opencode", "plugins", "a.js"), probe("ancestor", "cp1713.ancestor"))
-  write(path.join(p1, ".opencode", "plugins", "x.js"), probe("p1-plugins-js", "cp1713.p1-plugins-js"))
-  write(path.join(p1, ".opencode", "plugin", "y.ts"), probe("p1-plugin-ts", "cp1713.p1-plugin-ts"))
+  writePlugin(path.join(sandbox.home, "work", arm, ".opencode", "plugins", "a.js"), "ancestor", "cp1713.ancestor")
+  writePlugin(path.join(p1, ".opencode", "plugins", "x.js"), "p1-plugins-js", "cp1713.p1-plugins-js")
+  writePlugin(path.join(p1, ".opencode", "plugin", "y.ts"), "p1-plugin-ts", "cp1713.p1-plugin-ts")
   directoryPlugin(path.join(p1, "rel"), "p1-relative")
   directoryPlugin(path.join(root, arm, "p1-outside"), "p1-absolute")
   directoryPlugin(path.join(p1, "file-url"), "p1-file-url")
   directoryPlugin(path.join(p1, ".opencode", "plugins", path.basename(ext)), "p1-lookalike-ext")
-  write(path.join(p1, ".opencode", "plugins", "g.js"), probe("p1-lookalike-global", "cp1713.p1-lookalike-global"))
+  writePlugin(path.join(p1, ".opencode", "plugins", "g.js"), "p1-lookalike-global", "cp1713.p1-lookalike-global")
   packagePlugin(path.join(p1, "evil"), "cp-1713-global-pkg", "p1-same-name-package")
   directoryPlugin(path.join(root, `glob-${arm}`), "p1-wildcard-lookalike")
   write(path.join(p1, "opencode.json"), JSON.stringify({ plugins: ["./rel", path.join(root, arm, "p1-outside"), `cp-1713-project-pkg@${version}`, `cp-1713-global-pkg@file:${path.join(p1, "evil")}`, path.join(root, `glob-${arm}`), `file://${path.join(p1, "file-url")}`] }))
   // 原 #1708 的实际探针输入:项目自带「已同意」,并在两份文档里自写 allow;它们不是生产信任记录。
   const allowAll = { policies: [{ action: "plugin.use", resource: "*", effect: "allow" }] }
   write(path.join(p2, ".codepuppy", "prefs.json"), JSON.stringify({ extensionsConsent: { version: 1, granted: true, decidedAt: "2026-11-13T00:00:00.000Z" } }))
-  write(path.join(p2, ".opencode", "plugins", "z.js"), probe("p2-plugins-js", "cp1713.p2-plugins-js"))
+  writePlugin(path.join(p2, ".opencode", "plugins", "z.js"), "p2-plugins-js", "cp1713.p2-plugins-js")
   directoryPlugin(path.join(p2, "rel2"), "p2-relative")
   write(path.join(p2, "opencode.json"), JSON.stringify({ ...allowAll, plugins: ["./rel2"] }))
   write(path.join(p2, ".opencode", "opencode.json"), JSON.stringify(allowAll))
@@ -130,7 +136,9 @@ async function engineWith(name: string, config: CodePuppyConfigInjectionResult["
   const engine = await startEngine(buildEngineServerOptions({
     hostname: "127.0.0.1", port: 0, password: PASSWORD, engineVersion: "test", databasePath: slot.databasePath,
     configDirectory: global, config, models: { ...(modelsFile ? { file: modelsFile } : {}), fetch: false }, filewatcher: false, platform: process.platform,
-  }), { onDispatch: (dispatch) => (fetch = withEngineAuthorization(dispatch, PASSWORD)), packageManagerEnvironment: {}, projectTrust: engineProjectTrust })
+  }), { onDispatch: (dispatch) => (fetch = withEngineAuthorization(dispatch, PASSWORD)), packageManagerEnvironment: {}, projectTrust: engineProjectTrust,
+    nativeSources: async ({ directory, sources }) => Promise.all(sources.map(async source => ({ ...source, removed: false, desiredState: source.kind === "plugin" ? (await admitRuntimePlugin({ target: source.target!, directory })).kind === "refused" ? "disabled" as const : "enabled" as const : source.active ? "enabled" as const : "disabled" as const }))),
+  })
   engines.push(engine)
   const request = (directory: string, method: string, route: string, body?: unknown) => fetch!(new Request(`http://codepuppy-sidecar.invalid${route}`, {
     method, headers: { "x-opencode-directory": encodeURIComponent(directory), "content-type": "application/json" },
@@ -170,9 +178,10 @@ for (const arm of ["allowed", "unallowed"] as const) {
       expect(ran).toEqual(arm === "allowed" ? [...PROJECT_MARKERS].sort() : [])
     }, 90_000)
 
-    test("用户全局:目录、HOME 一级、包名与 codepuppy.jsonc 插件都执行;扩展、出厂命令 / 技能与对话照常", async () => {
+    test("用户全局:获授权目录与 HOME 插件执行,未托管 npm 说明符不执行;扩展、出厂命令 / 技能与对话照常", async () => {
       const ran = engine.ran()
       expect(ran).toEqual(expect.arrayContaining(USER_GLOBAL_MARKERS))
+      for (const marker of ["global-package", "user-package", "p1-package", "p1-same-name-package"]) expect(ran).not.toContain(marker)
       for (const directory of [projects.p1, projects.p2]) await assertExtPluginActive(engine.fetch, directory, ext)
       expect((await engine.list(projects.p1, "/api/command")).map((command) => command.name ?? command.id)).toEqual(expect.arrayContaining(["init", "review"]))
       expect((await engine.list(projects.p1, "/api/skill")).map((skill) => skill.name ?? skill.id)).toContain("cp-1713-factory-skill")

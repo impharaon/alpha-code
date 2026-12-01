@@ -1,3 +1,4 @@
+import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugin-fixture"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { expect, test } from "bun:test"
@@ -45,7 +46,6 @@ test("created skill installs hot through the shared entry, completes its task an
   mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root
   const factory = factorySkillSources({ packaged: false, resourcesPath: "", moduleDir: import.meta.dir })["plugin-helper"]!
-  publishTestBootstrap({ registryChannel: "dev", userData: join(sandbox.root, "created-userdata"), globalRoot: root, factoryDirs: [factory] })
   const input = join(slot.projectDirectory, "input.json")
   writeFileSync(input, JSON.stringify({ rows: [{ name: "柚子", count: 2 }, { name: "柚子", count: 5 }, { name: "苹果", count: 3 }] }))
   const before = snapshot(slot.projectDirectory)
@@ -70,6 +70,8 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
   const layer = { policies: [], commands: {}, skills: [factory] }
   writeFactoryConfig(explicit, layer, root)
   const stop = watchExplicitSources({ file: explicit, userFile: fixture.paths.engineConfig, normalize: normalizeEngineConfigDocument, root, layer, skills: () => [factory, ...skillGenerationLiveDirs(root)], log: (line) => { throw Error(line) } })
+  registerRuntimePluginFixture(observer)
+  publishTestBootstrap({ registryChannel: "dev", userData: join(sandbox.root, "created-userdata"), globalRoot: root, factoryDirs: [factory], extPlugin: ext, extBundledManifest: join(ext, "bundled-tools.json") })
   const previous = process.cwd()
   process.chdir(slot.projectDirectory)
   const { startEngine } = await import("../../engine/engine-embed")

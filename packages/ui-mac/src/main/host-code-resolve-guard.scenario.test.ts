@@ -24,6 +24,7 @@ const shim = join(runtime,'.entries','entry'); mkdirSync(shim,{recursive:true});
 writeFileSync(join(shim,'server.mjs'),'export { default } from "../../local.ts"');
 writeFileSync(join(root,'outside.mjs'),'import { writeFileSync } from "node:fs"; writeFileSync('+JSON.stringify(join(root,'escaped'))+', "executed")');
 writeFileSync(join(runtime,'escape.mjs'),'import "../outside.mjs"');
+const absent = installRuntimePluginResolveGuard({packages:[{entries:[{enabled:true,tripped:false,hostCode:{materialization:'copy',runtimeRoot:join(root,'missing-runtime')}}]}]}); absent.deregister();
 const guard = installRuntimePluginResolveGuard({packages:[{entries:[{enabled:true,tripped:false,hostCode:{materialization:'copy',runtimeRoot:runtime}}]}]});
 const server = Host.resolve({directory:shim}).server;
 if(!server || !server.endsWith('/server.mjs') || (await import(server)).default !== 42) throw Error('synthetic package.json parent blocked shim resolution');

@@ -67,3 +67,22 @@ test("a corrupt table in a version-one ledger degrades before any writable open"
   expect(service.packagesStoreDegradedReason()).toMatchObject({ code: "integrity" })
   expect(readFileSync(paths.packagesDb)).toEqual(before)
 })
+
+// Integration: absent truth is empty; existing unopened truth still requires startup recovery.
+test("installed reads are empty before a first ledger exists without creating a database", () => {
+  const root = mkdtempSync(join(tmpdir(), "ledger-not-installed-")); roots.push(root)
+  configureMainEngineStorage(root, layoutPaths(root).engineGlobal)
+  expect(installedPackages()).toEqual([])
+  expect(() => packagesStore()).toThrow("扩展记录无法读取")
+  expect(() => readFileSync(layoutPaths(root).packagesDb)).toThrow()
+})
+
+test("an existing unopened ledger is never silently treated as an empty installation", () => {
+  const root = mkdtempSync(join(tmpdir(), "ledger-unrecovered-")); roots.push(root)
+  const paths = layoutPaths(root); mkdirSync(paths.state, { recursive: true })
+  const db = new DatabaseSync(paths.packagesDb); db.exec("PRAGMA user_version=99"); db.close()
+  configureMainEngineStorage(root, paths.engineGlobal)
+  const before = readFileSync(paths.packagesDb)
+  expect(() => installedPackages()).toThrow("扩展记录无法读取")
+  expect(readFileSync(paths.packagesDb)).toEqual(before)
+})

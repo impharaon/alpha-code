@@ -1688,3 +1688,17 @@ test("one fork authorizes the complete relay and same-environment direct snapsho
     globalThis.fetch = originalFetch
   }
 })
+
+// Integration: extension recovery faults cannot revoke this generation's platform routing authority.
+test("an unreadable package ledger preserves platform egress for the current generation", async () => {
+  const queries = await import("./packages-store/queries")
+  const lookup = vi.spyOn(queries, "installedMcpDestinations").mockImplementation(() => { throw new Error("unrecovered ledger") })
+  try {
+    const server = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: fakeFork })
+    await server.health.wait
+    const { getConfiguredEgressDestinations } = await import("./network-egress-derived")
+    expect(getConfiguredEgressDestinations().some(item => item.providerId.startsWith("platform:"))).toBe(true)
+    expect(getConfiguredEgressDestinations().some(item => item.providerId.startsWith("mcp:"))).toBe(false)
+    await server.listener.stop()
+  } finally { lookup.mockRestore() }
+})

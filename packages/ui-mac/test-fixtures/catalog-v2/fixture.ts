@@ -29,16 +29,7 @@ export async function rendererCatalogFixture() {
   const { readBundledPackages } = await import("../../src/main/bundled-packages")
   const catalog = catalogFixture()
   const manifests = [...catalog.usable.map(item => item.manifest), ...(await readBundledPackages()).map(item => item.manifest)]
-  const entries = manifests.map(manifest => {
-    const entry = manifest.entries[0]!
-    const text = (value: import("@codepuppy/kernel").Text) => value.map(part => typeof part === "string" ? part : "secret" in part ? `{env:${part.secret}}` : "{workspace}").join("")
-    const installSpec = entry.kind === "mcp" ? entry.transport === "stdio"
-      ? { kind: "mcp", mcpType: "local", command: entry.command.map(text), env: Object.fromEntries(Object.entries(entry.environment).map(([key,value]) => [key,text(value)])), runtimeDep: manifest.presentation?.runtimeDep?.split(/[,\s]+/).filter(Boolean) }
-      : { kind: "mcp", mcpType: "remote", url: text(entry.url), headers: Object.fromEntries(Object.entries(entry.headers).map(([key,value]) => [key,text(value)])) }
-      : entry.kind === "cloud" ? { kind: "cloud", ...entry.behavior }
-      : { kind: entry.kind, source: manifest.source.kind === "bundled" ? "builtin" : "remote", ...(manifest.source.kind === "bundled" ? { builtinAssetKey: entry.kind === "skill" ? entry.directory : entry.sourcePath } : {}) }
-    return { id: manifest.id, name: manifest.name, type: manifest.entries.length === 1 ? entry.kind : "bundle", displayName: manifest.presentation?.displayName ?? manifest.name, description: manifest.description ?? "", version: manifest.version, source: manifest.ownership.distributed === "codepuppy" ? "codepuppy" : "community", category: manifest.presentation?.category ?? "", installSpec,
-      ...(manifest.entries.length > 1 ? { bundleItems: manifest.entries.map(item => ({ catalogEntryId: item.id, optional: false, installOrder: 1 })) } : {}) }
-  })
+  const { catalogEntryViews } = await import("../../src/renderer/extensions/catalog-entry-views")
+  const entries = catalogEntryViews(manifests)
   return { version: catalog.version, entries } as unknown as import("../../src/renderer/extensions/catalog-types").Catalog
 }

@@ -9,7 +9,6 @@ import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // 启动)都要经恢复 gate,那里必须把它收掉 —— 同时**绝不**碰 live config 仍在引用的那个版本。
 //
 // 反向确认过:把 ext-ipc.ts 的 `releasePrepared:` 一行删掉,孤儿版本目录原样留在盘上,本文件转红。
-import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -24,46 +23,20 @@ const tmp = mkdtempSync(join(tmpdir(), "req128-712-recovery-"))
 const userData = join(tmp, "user-data")
 configureMainEngineStorage(userData,join(userData,"state/engine/engine-global"))
 
-const sha = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex")
 const canonicalBytes = (value: unknown) => new TextEncoder().encode(`${JSON.stringify(value, null, 2)}\n`)
 
 const liveSecret = "REQ128_712_LIVE_SECRET_c31f8a"
 const orphanSecret = "REQ128_712_ORPHAN_SECRET_7e02d4"
 
-const mcpPayload = {
-  schema: "codepuppy.host-extension-package.payload.mcp-remote.v1",
-  behavior: {
-    url: "https://mcp.example.invalid/service",
-    headersTemplate: { Authorization: "Bearer {A_KEY}" },
-    requiredSecrets: ["A_KEY"],
-    auth: "none",
-  },
-}
-const mcpPayloadBytes = canonicalBytes(mcpPayload)
-const mcpEnvelope = {
-  schema: "codepuppy.host-extension-package.v1",
-  prelude: { packageId: "package:recovery-mcp", version: "1.0.0" },
-  // #749 合同 v2:信封新增必填 `root`。本夹具是单组件,root 即该组件自身。
-  root: "mcp:recovery-mcp",
-  presentation: { displayName: "recovery-mcp", description: "REQ-128 #712 recovery wiring fixture" },
-  components: [
-    {
-      id: "mcp:recovery-mcp",
-      required: true,
-      dependencies: [],
-      profileId: "mcp-remote",
-      profileVersion: 1,
-      capabilities: ["codepuppy.secret-prerequisite.v1"],
-      payloadRef: {
-        sha256: sha(mcpPayloadBytes),
-        bytes: mcpPayloadBytes.byteLength,
-        mediaType: "application/vnd.codepuppy.host-extension-package.mcp-remote.v1+json",
-        url: "https://assets.test/req128-712/mcp-payload.json",
-      },
-    },
-  ],
-  capabilities: ["codepuppy.secret-prerequisite.v1"],
-}
+const { catalogFixture } = await import("../test-fixtures/catalog-v2/fixture")
+const { archiveFixture } = await import("./package-mixed-bundle.fixture")
+const manifest = structuredClone(catalogFixture().usable.find(item => item.manifest.id === "package:github")!.manifest)
+manifest.id = "package:recovery-mcp"; manifest.name = "recovery-mcp"
+const entry = manifest.entries[0]!
+if (entry.kind !== "mcp" || entry.transport === "stdio") throw Error("remote fixture")
+entry.id = "mcp:recovery-mcp"; entry.sourceName = "recovery-mcp"; entry.url = ["https://mcp.example.invalid/service"]; entry.headers = { Authorization: ["Bearer ", { secret: "A_KEY" }] }
+manifest.secrets = [{ id: "A_KEY", componentId: entry.id, label: "A_KEY", targets: [] }]
+const fixture = await archiveFixture(manifest, new Map([[entry.sourcePath, canonicalBytes(entry)]]))
 const snapshotDigest = "6".repeat(64)
 
 mock.module("electron", () => ({
@@ -116,7 +89,7 @@ mock.module("../src/main/remote-catalog", () => ({
   },
   refreshRemoteCatalog: async () => ({
     source: "remote",
-    catalog: { version: "2026-08-01", entries: [{}], packages: [mcpEnvelope] },
+    catalog: fixture.catalog,
     version: "2026-08-01",
     fetchedAt: "2026-08-01T00:00:00.000Z",
     via: "channel-dev",
@@ -134,7 +107,7 @@ const originalFetch = globalThis.fetch
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
   expect(init?.redirect).toBe("error")
   const url = String(input)
-  if (url.endsWith("mcp-payload.json")) return new Response(mcpPayloadBytes, { status: 200 })
+  if (url === fixture.catalog.usable[0]!.payloadUrl) return new Response(Buffer.from(fixture.archive))
   throw new Error(`unexpected fetch: ${url}`)
 }) as typeof fetch
 
@@ -182,7 +155,7 @@ async function install(attemptId: string, secrets: Record<string, string>) {
 const serverDir = () => join(userData, "credentials", "mcp", "recovery-mcp")
 
 test("the production recovery wiring releases a prepared secret directory and spares the live ledger reference", async () => {
-  expect(await install("recovery-mcp-1", { "mcp:recovery-mcp#A_KEY": liveSecret })).toMatchObject({ ok: true })
+  expect(await install("recovery-mcp-1", { "A_KEY": liveSecret })).toMatchObject({ ok: true })
   const liveFile = ledger.store.read(db => String(db.prepare("SELECT credential_path FROM package_secrets").get()!.credential_path))
   const before = JSON.parse(readFileSync(ledger.paths.runtimeSnapshot, "utf8"))
   const txId = "prepared-secret-recovery"
@@ -199,6 +172,6 @@ test("the production recovery wiring releases a prepared secret directory and sp
   const after = JSON.parse(readFileSync(ledger.paths.runtimeSnapshot, "utf8"))
   expect(after.revision).toBeGreaterThan(before.revision)
   expect({ ...after, revision: before.revision }).toEqual(before)
-  expect(await install("recovery-mcp-2", { "mcp:recovery-mcp#A_KEY": liveSecret })).toMatchObject({ ok: true })
+  expect(await install("recovery-mcp-2", { "A_KEY": liveSecret })).toMatchObject({ ok: true })
   for (const canary of [liveSecret, orphanSecret]) expect(logLines.join("\n")).not.toContain(canary)
 })

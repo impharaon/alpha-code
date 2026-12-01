@@ -191,8 +191,8 @@ describe("REQ-136 wiring: only catalog MCP may submit Current project", () => {
     // REQ-234 `#1529`:项目提交只请求重载**该项目目录**,绝不借道 name-only 的 global 重载 / 状态。
     const planner = read("../../main/ext-install-planner.ts")
     const transaction = read("../../main/packages-store/packages.ts")
-    expect(planner).toContain('const scope = intent.scope.scope === "global" ? "global" as const : { project: intent.scope.projectDir }')
-    expect(planner).toContain('installPackage(packagesStore(), deps.userDataPath, { manifest: prepared.manifest, scope,')
+    expect(planner).toContain('intent.scope.scope === "global" ? "global" : { project: intent.scope.projectDir }')
+    expect(planner).toContain('installDesktopPackageV1(intent.catalogId, deps, intent.scope.scope === "global" ? "global" : { project: intent.scope.projectDir })')
     expect(transaction).toContain('{ kind: "engine-reload", scope: scope.projectPath ? { project: scope.projectPath } : "global" }')
   })
 })

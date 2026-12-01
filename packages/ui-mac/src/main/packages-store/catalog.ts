@@ -1,3 +1,4 @@
+import { readPluginPackageArchive } from "../../shared/ooxml"
 import { readBundledPackages } from "../bundled-packages"
 import { canonicalJsonBytes, pluginRelativePath, pluginTreeDigest, sha256Hex, type PluginPackageV2 } from "@codepuppy/kernel"
 import { RETIRED_OFFICE_MCP_REASON } from "../ext-mcp-policy"
@@ -37,28 +38,14 @@ export async function prepareCatalogPackage(input: { catalog: DecodedCatalog; pa
     const ref = { url: item.payloadUrl, bytes: item.payloadBytes, sha256: item.payloadSha256.slice(7) }
     const bytes = await (input.fetchAsset ?? fetchPackageAsset)(ref)
     if (bytes.length !== ref.bytes || sha256Hex(bytes) !== ref.sha256) throw Error("ZIP payload failed integrity verification")
-    const { ZipReader, Uint8ArrayReader, Uint8ArrayWriter } = await import("@zip.js/zip.js")
-    const reader = new ZipReader(new Uint8ArrayReader(bytes), { useWebWorkers: false })
-    const seen = new Set<string>()
-    try {
-      for (const entry of await reader.getEntries()) {
-        const path = entry.directory ? entry.filename.replace(/\/$/, "") : entry.filename
-        const mode = entry.externalFileAttributes >>> 16
-        if (!pluginRelativePath(path) || path.includes("\\") || /^[A-Za-z]:/.test(path) || (mode & 0o170000) === 0o120000 || seen.has(path)) throw Error("Unsafe ZIP entry")
-        seen.add(path)
-        const node = manifest.tree.find(node => node.path === path)
-        if (!node || (node.kind === "directory") !== entry.directory || node.kind === "symlink") throw Error("ZIP entry does not match the manifest tree")
-        if (node.kind === "directory") { directories.add(path); continue }
-        if (entry.uncompressedSize !== node.bytes || !entry.getData) throw Error("ZIP entry size differs from the manifest tree")
-        const content = await entry.getData(new Uint8ArrayWriter(), { checkSignature: true, useWebWorkers: false })
-        if (content.length !== node.bytes || "sha256:" + sha256Hex(content) !== node.digest) throw Error("ZIP entry digest differs from the manifest tree")
-        files.set(path, content)
-      }
-    } finally { await reader.close() }
+    const extracted = await readPluginPackageArchive(bytes, manifest.tree)
+    for (const [path, content] of extracted.files) files.set(path, content)
+    for (const path of extracted.directories) directories.add(path)
   }
   // Producer ZIPs omit directories; those are derived from the file paths, never extra files.
   const extractedTree = manifest.tree.filter(node => node.kind === "directory" ? directories.has(node.path) || [...files.keys()].some(path => path.startsWith(node.path + "/")) : files.has(node.path))
   if (extractedTree.length !== manifest.tree.length || pluginTreeDigest(extractedTree) !== manifest.treeDigest) throw Error("ZIP file set differs from the manifest tree")
+  for (const node of manifest.tree) if (node.kind === "file" && (files.get(node.path)?.length !== node.bytes || "sha256:" + sha256Hex(files.get(node.path)!) !== node.digest)) throw Error("ZIP entry digest differs from the manifest tree")
   for (const entry of manifest.entries) if (entry.kind === "command") {
     try { new TextDecoder("utf-8", { fatal: true }).decode(files.get(entry.sourcePath)) }
     catch { throw Error("package admission: command template is not valid UTF-8") }

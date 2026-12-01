@@ -2,13 +2,17 @@
 // (上次验签通过的缓存)→ builtin(随包内置,永不空白 B20)。模块级 signal,use-extensions 与
 // extension-hub 共同消费;refreshCatalog() 在 hub 打开时调用(main 侧另有启动预热)。
 import { createSignal } from "solid-js"
-import snapshot from "./codepuppy-catalog.snapshot.json"
+import snapshot from "../../../resources/catalog-v2/snapshot.json"
+import { decodePluginCatalogV2 } from "@codepuppy/kernel"
+import { catalogEntryViews } from "./catalog-entry-views"
 import type { Catalog, CatalogEntry } from "./catalog-types"
 import { extIpc } from "./ext-ipc"
 
-// The main process verifies the bundled signed V2 snapshot and evaluates package views.
-// Renderer startup carries only the version until that safe IPC projection arrives.
-const BUNDLED: Catalog = { version: snapshot.version, entries: [], packages: [] }
+// This immutable app asset is verified by snapshot sync; renderer decoding is browse-only.
+// Main independently verifies signatures/advisories before any installation or activation.
+const decoded = decodePluginCatalogV2(new TextEncoder().encode(snapshot.channels.stable.payload.body))
+if (!decoded.ok) throw Error("Invalid bundled V2 catalog")
+const BUNDLED: Catalog = { version: decoded.version, entries: catalogEntryViews(decoded.usable.map(item => item.manifest)), packages: [] }
 
 const [catalogSig, setCatalogSig] = createSignal<Catalog>(BUNDLED)
 const [sourceSig, setSourceSig] = createSignal<"builtin" | "cache" | "remote">("builtin")

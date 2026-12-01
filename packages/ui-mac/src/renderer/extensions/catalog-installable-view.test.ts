@@ -201,7 +201,7 @@ describe("alpha-web#255 old-cache installable view", () => {
         fetchedAt: "2026-11-30T02:00:00Z", via: "channel-stable", channel: "stable",
       }) } }))
       const { catalog, catalogSource, refreshCatalog } = await import("./catalog-source")
-      expect(catalog().entries).toEqual([])
+      expect(catalog().entries.some(entry => entry.id === "mcp:filesystem")).toBe(true)
       expect(catalog().packages).toEqual([])
       for (const channel of ["remote", "cache"]) {
         await refreshCatalog()

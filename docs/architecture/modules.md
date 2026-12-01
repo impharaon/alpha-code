@@ -90,7 +90,7 @@ review_after: 2027-05-09
 
 `@opencode/plugin/codepuppy-package-runtime` 持有同进程、按 Location 分区且按代释放的 S-01 反向 renderer 与 S-04…S-07 固定 runtime 槽。`core/src/config/plugin/command.ts` 随 Location 注册/释放，原生和包指令共用源码先编译、后绑定值的 shell/process 原语；参数名顺序由 Invocation 传入，语法轴由 converter 合同生成，ext 不导入 core 执行器。
 
-整包 command/agent 与 skill/MCP 的安装状态统一由 `packages-store/` 持有，IPC 的组件图和声明从同一次 SQLite 读取派生。`catalog.ts` 直接消费内核解码的 V2 manifest，验证 ZIP 字节数、摘要及完整文件树，保留命令描述、委派、模型与授权；`projections.ts` 发布引擎和项目配置，`snapshot.ts` 发布只读运行快照。共享 converter 的 `pluginInstructionDefinition` 负责 metadata/body 分离。ext 只读取快照并按 revision 接收新版本，旧收据、JSON 安装账本、CAS/GC worker 和配置锁不再参与安装链；已发布改名迁移的历史读取封存在 `naming-migration-extensions.ts`，迁移步骤与撤销保持原样。
+整包 command/agent 与 skill/MCP 的安装状态统一由 `packages-store/` 持有，IPC 的组件图和声明从同一次 SQLite 读取派生。`catalog.ts` 直接消费内核解码的 V2 manifest，验证 ZIP 字节数、摘要及完整文件树；解压只经 `shared/ooxml.ts` 的签名树有界读取，OOXML 原有防护不变，保留命令描述、委派、模型与授权；`projections.ts` 发布引擎和项目配置，`snapshot.ts` 发布只读运行快照。共享 converter 的 `pluginInstructionDefinition` 负责 metadata/body 分离。ext 只读取快照并按 revision 接收新版本，旧收据、JSON 安装账本、CAS/GC worker 和配置锁不再参与安装链；已发布改名迁移的历史读取封存在 `naming-migration-extensions.ts`，迁移步骤与撤销保持原样。
 
 `packages/ext/src/plugin-package-invocation.ts` 将已安装包的 command/agent/skill 接到原 command、skill 与 subagent 执行器，沿唯一 PackageAllowSetV3 检查分项和项目范围。调用期工具规则由既有 policy 绑定，下一用户输入/idle 清除；paths 用实际文件工具完成事件，preload 与 memory 在子会话上下文绑定，模型建议/effort 从原模型目录解析。指令模板只经 S-01 的 core renderer，源 shell 规则匹配复用纯 ShellScan，未新增执行循环或模板解释器。包 settings.json 指定的助手在 setup transform 里成为 engine 默认（S-11）；每个会话第一条消息时，当时的默认被钉进会话 metadata，engine-adapter 不带 agent 时回到它，后来的默认只带新会话。
 
@@ -127,4 +127,4 @@ macOS 的 `execution-host.ts` 在引擎导入前安装 `execution-spawn-floor.ts
 
 跨仓环境与限额由 `alpha-platform` 发布，`packages/codepuppy-contracts-consumer/src/config.ts` 消费两份锁定 JSON 并校验；桌面 main 的 `platform-config.ts` 在启动时加载，`endpoint-routing.ts` 持有同环境选路。每代 `server.ts` 将同一选择快照用于出网登记和 bootstrap，目录上限只与 `byok-adapters.ts` 的内置地址配对。非平台出网行和中国镜像环境仅由 `packages/ui-mac/src/shared/data/` 的两份只读 JSON 持有，main 与 renderer 共读；`plugin.ts` 在 post-activation tail 应用 bootstrap 模型超时。
 
-定制中心直接显示包的 ownership 与 presentation，支持级别使用本地化文案；需要更高内核修订号的包以更新提示为主、目录 ID 为次，其他包仍可安装。来源搜索按单条 manifest 的 MCP、技能或助手种类投影，多条目包显示为扩展包。目录包默认关闭，由常规启用通道按规范 manifest 摘要核对身份；公共目录不承载会话授权策略。
+定制中心直接显示包的 ownership 与 presentation，支持级别使用本地化文案；需要更高内核修订号的包以更新提示为主、目录 ID 为次，其他包仍可安装。renderer 在 IPC 不可用时从随包 V2 字节经内核解码派生只读浏览行，不借浏览投影授权安装。来源搜索按单条 manifest 的 MCP、技能或助手种类投影，多条目包显示为扩展包。目录包默认关闭，由常规启用通道按规范 manifest 摘要核对身份；公共目录不承载会话授权策略。

@@ -13,7 +13,7 @@ import { ecosystemInheritEnabled, detectExternal, hasExternalImportDecision, imp
 import { installCustomMcp, installCustomAgent } from "./packages-store/custom"
 import { installedPackages } from "./packages-store/queries"
 import { readLedgerV2, readPackageLedgerStateV1 } from "./packages-store/queries"
-import { setPackagesReload, packagesStoreDegradedReason, packagesStore } from "./packages-store/service"
+import { setPackagesReload, packagesStoreDegradedReason, packagesStore, packagesStoreForRead } from "./packages-store/service"
 import { verifyVideoCall } from "./codepuppy-video-call"
 import { videoCacheRoot } from "./codepuppy-video-environment"
 import { checkConnectorRuntimeDependencies, hostProgramEnvironment } from "./connector-runtime-dependencies"
@@ -258,7 +258,7 @@ const reloads = createReloadCoordinator({
 
 const automationReloads = createReloadCoordinator({ log: line => getLogger()?.log(line), onChange: () => {} })
 
-const hostCodeDefinitions = () => packagesStore().read(db => JSON.stringify(db.prepare("SELECT p.pkg,p.manifest_digest,p.desired_state,c.entry_id,c.enabled,c.tripped_at,c.runtime_digest FROM packages p JOIN components c ON c.pkg = p.pkg WHERE c.kind = 'opencode-plugin' ORDER BY p.pkg,c.entry_id").all()))
+const hostCodeDefinitions = () => packagesStoreForRead(userDataPath)?.read(db => JSON.stringify(db.prepare("SELECT p.pkg,p.manifest_digest,p.desired_state,c.entry_id,c.enabled,c.tripped_at,c.runtime_digest FROM packages p JOIN components c ON c.pkg = p.pkg WHERE c.kind = 'opencode-plugin' ORDER BY p.pkg,c.entry_id").all()))
 let previousHostCodeDefinitions = hostCodeDefinitions()
 
 const startupDefinitions = () => JSON.stringify(installedPackages().flatMap(pkg => pkg.entries.filter(item => pkg.enabled && item.enabled && ["cloud", "agent", "command"].includes(item.entry.kind)).map(item => [pkg.scopeKey, pkg.digest, item.entry.id])))

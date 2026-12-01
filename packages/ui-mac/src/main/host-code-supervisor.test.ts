@@ -250,12 +250,21 @@ test.each(["exact", "process"] as const)(
 // Integration: watchdog eligibility uses the real attempt ledger, not engine existence.
 test.each(["interactive", "automation"] as const)("host-code watchdog never kills a plugin-free %s engine", async purpose => {
   const f = await fixture()
-  f.supervisor.start(purpose, 2, () => f.killed.push(2))
+  if (purpose === "automation") {
+    // Purposes can have the same generation number; an interactive attempt must not authorize an automation kill.
+    await f.begin(await f.add())
+    f.supervisor.ready("interactive", 1)
+  }
+  const generation = purpose === "automation" ? 1 : 2
+  f.supervisor.start(purpose, generation, () => f.killed.push(generation))
+  expect(f.supervisor.hasHostCodeAttempts(purpose, generation)).toBe(false)
   f.clock.value += 60_000
+  f.supervisor.heartbeat("interactive", 1)
   await f.supervisor.tick()
   expect(f.killed).toEqual([])
-  f.supervisor.ready(purpose, 2)
+  f.supervisor.ready(purpose, generation)
   f.clock.value += 60_000
+  f.supervisor.heartbeat("interactive", 1)
   await f.supervisor.tick()
   expect(f.killed).toEqual([])
   expect(f.decisions).toEqual([])

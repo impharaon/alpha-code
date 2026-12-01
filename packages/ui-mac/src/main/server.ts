@@ -1270,6 +1270,8 @@ export async function spawnLocalServer(
     const refreshTimeout = () => {
       clearTimeout(timeout)
       timeout = setTimeout(() => {
+        // Host-code startup deadlines belong to the suspend-aware supervisor; other engines keep normal startup recovery.
+        if (circuit?.hasHostCodeAttempts(purpose, generation)) return
         fail(new Error(`Sidecar did not become ready within ${SIDECAR_START_STALL_TIMEOUT}ms: ${sidecar}`, { cause: "startup-stall" }))
       }, SIDECAR_START_STALL_TIMEOUT)
     }

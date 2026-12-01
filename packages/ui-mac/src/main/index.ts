@@ -1513,10 +1513,10 @@ const main = Effect.gen(function* () {
   // refreshes fork-time {file:} materialization and reloads the renderer once healthy. Only the named
   // triggers in SidecarRespawnTrigger reach here (REQ-236 §2.6); token renewal hot-applies instead.
   const doRespawnSidecar = async (trigger: SidecarRespawnTrigger) => {
-    if (quittingApp) return false
     const readiness = createSidecarRespawnReadiness(serverReady)
     serverReady = readiness.ready
     return readiness.settle(async () => {
+      if (quittingApp) return false
       // #600:发出 recovering 之后必须恰好发布一个终态。终态生产者(armRespawnGenerationTerminal)
       // 一经武装就独占发布权;它武装之前出错的路径由下面的 catch 兜住那唯一一个 failed。
       let announcedGeneration: number | null = null

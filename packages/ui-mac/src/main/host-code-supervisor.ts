@@ -120,7 +120,10 @@ export function createHostCodeSupervisor(deps: {
     void engine.failed.then((decision) => notify(failure, decision)).catch((error) => deps.log(String(error)))
     return engine.failed
   }
+  const hasHostCodeAttempts = (purpose: EnginePurpose, generation: number) =>
+    purpose === "interactive" && deps.store.read(db => attempts(db, generation).length > 0)
   return {
+    hasHostCodeAttempts,
     onEngineFailed,
     generation: () =>
       deps.store.read((db) =>
@@ -530,7 +533,7 @@ export function createHostCodeSupervisor(deps: {
             : engine.ready && stamp >= resumeUntil && stamp - engine.lastBeat >= HOST_CODE_TIMING.heartbeatLost
               ? "heartbeat-lost"
               : undefined
-        if (cause && engine.purpose === "interactive" && deps.store.read(db => attempts(db, engine.generation).length > 0)) {
+        if (cause && hasHostCodeAttempts(engine.purpose, engine.generation)) {
           const failure: Failure = {
             purpose: engine.purpose,
             generation: engine.generation,

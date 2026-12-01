@@ -36,7 +36,7 @@ describe("immutable Alpha contract pin", () => {
     // 3f2f0dd..491707f only adds $defs to the wire schema, nothing the desktop already decodes moves.
     // alpha-code#1851: re-pinned to platform main 7b5e4fd — AccountStatusV1 now carries tool.video_understand,
     // the eleven video/provider refusal codes and usage_status "void"; owner migrated to impharaon.
-    expect(lock.commit).toBe("1bb0924a61c916d53703267828617e30134ab48e")
+    expect(lock.commit).toBe("ddb9ed26374a1b7c88d80f49d4c7e452ed977e52")
     expect(CODEPUPPY_CONTRACT_VERSION).toBe(1)
   })
 

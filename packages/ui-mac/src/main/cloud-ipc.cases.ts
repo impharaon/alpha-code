@@ -15,6 +15,49 @@ type SentRecord = { window: string; channel: string; payload: unknown }
 const order: string[] = []
 const sent: SentRecord[] = []
 const opened: string[] = []
+const walletLoads: string[] = []
+
+const walletWindows: WalletBrowserWindow[] = []
+class WalletBrowserWindow {
+  options: { webPreferences?: Record<string, unknown> }
+  popup?: (details: { url: string }) => { action: string }
+  navigate?: (event: { preventDefault: () => void }, url: string) => void
+  redirect?: WalletBrowserWindow["navigate"]
+  closed?: () => void
+  constructor(options: WalletBrowserWindow["options"]) {
+    this.options = options
+    walletWindows.push(this)
+  }
+  static getAllWindows() {
+    return windows
+  }
+  static fromWebContents() {
+    return undefined
+  }
+  webContents = {
+    setWindowOpenHandler: (handler: NonNullable<WalletBrowserWindow["popup"]>) => { this.popup = handler },
+    on: (event: string, handler: NonNullable<WalletBrowserWindow["navigate"]>) => {
+      if (event === "will-navigate") this.navigate = handler
+      if (event === "will-redirect") this.redirect = handler
+    },
+  }
+  loadURL(url: string) {
+    walletLoads.push(url)
+  }
+  isDestroyed() {
+    return false
+  }
+  isMinimized() {
+    return false
+  }
+  restore() {}
+  show() {}
+  focus() {}
+  on(event: string, handler: () => void) {
+    if (event === "closed") this.closed = handler
+    return this
+  }
+}
 
 function fakeWindow(name: string, destroyed = false) {
   return {
@@ -50,10 +93,7 @@ let downloadOutcome: unknown = { ok: false, error: "unused" }
 const reserveCalls: { desiredName: string; disambiguator: string; claimedByOther?: (candidateName: string) => boolean }[] = []
 
 mock.module("electron", () => ({
-  BrowserWindow: {
-    getAllWindows: () => windows,
-    fromWebContents: () => undefined,
-  },
+  BrowserWindow: WalletBrowserWindow,
   // #420:cloud-ipc 现在静态 import cloud-job-notify(它 import electron.Notification);本 harness 里
   // isTerminalCloudEvent 恒 false、saveCloudRun 被桩掉 ⇒ 永远走不到 new Notification,这里只需让 import 解析。
   // 通知本身的接线判据在 cloud-job-notify.cases.ts。
@@ -150,13 +190,20 @@ registerCloudIpcHandlers()
 const saveRun = handlers.get("cloud-save-run")!
 const artifactDownload = handlers.get("cloud-artifact-download")!
 
-test("REQ-232 AC5 billing actions use the resolved web endpoint and frozen portal paths", async () => {
+test("REQ-232 AC5 billing actions open the resolved portal pages in the in-app wallet window", async () => {
   const previous = process.env.CODEPUPPY_WEB_URL
   process.env.CODEPUPPY_WEB_URL = "https://portal.invalid"
   try {
     await handlers.get("cloud-open-billing-page")!({}, "recharge")
     await handlers.get("cloud-open-billing-page")!({}, "overflow")
-    expect(opened).toEqual(["https://portal.invalid/wallet?tab=recharge", "https://portal.invalid/account"])
+    await handlers.get("cloud-open-billing-page")!({}, "subscription")
+    await handlers.get("cloud-open-billing-page")!({}, "https://evil.example")
+    expect(walletLoads).toEqual([
+      "https://portal.invalid/wallet?tab=recharge",
+      "https://portal.invalid/account",
+      "https://portal.invalid/wallet?tab=subscription",
+    ])
+    expect(opened).toEqual([])
   } finally {
     if (previous === undefined) delete process.env.CODEPUPPY_WEB_URL
     if (previous !== undefined) process.env.CODEPUPPY_WEB_URL = previous
@@ -164,8 +211,11 @@ test("REQ-232 AC5 billing actions use the resolved web endpoint and frozen porta
 })
 
 beforeEach(() => {
+  walletWindows.splice(0).forEach((win) => win.closed?.())
+  opened.length = 0
   order.length = 0
   sent.length = 0
+  walletLoads.length = 0
   reserveCalls.length = 0
   ledgerOwners.clear()
   saveResult = { ok: true, dir: "/proj/.alpha/runs/job_abc", files: ["artifacts/a.md"], warnings: [], failures: [] }
@@ -332,5 +382,81 @@ describe("#1551 r1 cloud-run-saved only for a complete delivery", () => {
     await settle("/proj-r1-saved", "saved")
     expect(savedTo().map((s) => s.window).sort()).toEqual(["A", "B"])
     expect(savedTo()[0]!.payload).toEqual({ directory: "/proj-r1-saved", runId: "job_abc" })
+  })
+})
+
+// Integration layer: drive the real wallet window's Electron event handlers through the existing IPC harness.
+describe("wallet window security", () => {
+  const withWeb = async (web: string, check: () => void) => {
+    const previous = process.env.CODEPUPPY_WEB_URL
+    process.env.CODEPUPPY_WEB_URL = web
+    try {
+      await handlers.get("cloud-open-billing-page")!({}, "recharge")
+      check()
+    } finally {
+      if (previous === undefined) delete process.env.CODEPUPPY_WEB_URL
+      if (previous !== undefined) process.env.CODEPUPPY_WEB_URL = previous
+    }
+  }
+  test("wallet has a dedicated persistent session and no privileged web features", async () => {
+    await withWeb("https://codepuppy.cn", () => {
+      expect(walletWindows[0]!.options.webPreferences).toEqual({
+        partition: "persist:codepuppy-wallet",
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webviewTag: false,
+      })
+    })
+  })
+  test("wallet confines navigation and popups to the configured HTTPS origin", async () => {
+    await withWeb("https://codepuppy.cn", () => {
+      const win = walletWindows[0]!
+      for (const url of ["https://codepuppy.cn/wallet?tab=recharge", "https://codepuppy.cn/login?next=%2Fwallet"]) {
+        let blocked = false
+        win.navigate!({ preventDefault: () => { blocked = true } }, url)
+        expect(blocked, url).toBe(false)
+        expect(win.popup!({ url })).toEqual({ action: "deny" })
+        expect(walletLoads.at(-1)).toBe(url)
+      }
+      expect(opened).toEqual([])
+      for (const url of ["https://evil.example/pay", "http://codepuppy.cn/pay", "http://127.0.0.1:12345/pay", "javascript:alert(1)", "file:///tmp/wallet.html", "data:text/html,evil", "not a URL"]) {
+        const loaded = walletLoads.length
+        let blocked = false
+        win.navigate!({ preventDefault: () => { blocked = true } }, url)
+        expect(blocked, url).toBe(true)
+        expect(win.popup!({ url })).toEqual({ action: "deny" })
+        expect(walletLoads.length, url).toBe(loaded)
+      }
+      expect(opened).toEqual(["https://evil.example/pay", "https://evil.example/pay", "http://codepuppy.cn/pay", "http://codepuppy.cn/pay", "http://127.0.0.1:12345/pay", "http://127.0.0.1:12345/pay"])
+    })
+  })
+  test("wallet applies the same origin boundary to server redirects", async () => {
+    await withWeb("https://codepuppy.cn", () => {
+      const win = walletWindows[0]!
+      expect(win.redirect).toBeFunction()
+      let blocked = false
+      win.redirect!({ preventDefault: () => { blocked = true } }, "https://codepuppy.cn/login")
+      expect(blocked).toBe(false)
+      win.redirect!({ preventDefault: () => { blocked = true } }, "https://evil.example/pay")
+      expect(blocked).toBe(true)
+      expect(opened).toEqual(["https://evil.example/pay"])
+    })
+  })
+  test("wallet allows HTTP only at the configured loopback development origin", async () => {
+    for (const host of ["localhost", "127.0.0.1"]) {
+      walletWindows.splice(0).forEach((win) => win.closed?.())
+      await withWeb(`http://${host}:12345`, () => {
+        const win = walletWindows[0]!
+        const url = `http://${host}:12345/login`
+        let blocked = false
+        win.navigate!({ preventDefault: () => { blocked = true } }, url)
+        expect(blocked).toBe(false)
+        expect(win.popup!({ url })).toEqual({ action: "deny" })
+        expect(walletLoads.at(-1)).toBe(url)
+        win.navigate!({ preventDefault: () => { blocked = true } }, `http://${host}:12346/login`)
+        expect(blocked).toBe(true)
+      })
+    }
   })
 })

@@ -13,6 +13,7 @@
 //   · 回合级错误(非中断)→ turnError 行;session_status=retry → 工作过程实时标题写重试(`#1474`,不再另挂重试行);
 //   · 未知 part 类型 fail-closed:不渲染、不猜测(subtask 同上游 v1/v2 一致不渲染);
 //   · I7 有界:boundedText 把超大文本截断后才交给渲染管线(sanitizer/Shiki 不吃整串)。
+import { platformFailureOf, type AllowanceFacts } from "../../allowance-presentation"
 import { intlLocaleTag } from "../../i18n/intl-tag"
 import type {
   AssistantMessage,
@@ -292,6 +293,8 @@ export type TimelineRow =
       cause?: TurnErrorCause
       /** `#1588`:服务回的状态码(只进「开发者详情」)。 */
       statusCode?: number
+      /** 额度用尽的结构化载荷；卡片据此显示耗尽窗口与本地恢复时间。 */
+      allowance?: AllowanceFacts
     }
   | {
       kind: "divider"
@@ -330,8 +333,15 @@ export type TimelineRow =
  */
 export type TimelineTurnWait = { kind: "approval" | "question"; source?: PermissionV2Source }
 
-/** `#1588` 回合错误卡的原因;`#1650` 另认线路停收的注册拒绝码。 */
-export type TurnErrorCause = "billing" | "modelUnavailable" | "auth" | "rateLimit" | "contextOverflow" | "outputLength"
+/** `#1588` 回合错误卡的原因。额度用尽与线路停收按 failure_code 分开,不看是哪条模型协议。 */
+export type TurnErrorCause =
+  | "billing"
+  | "allowance"
+  | "routeStopped"
+  | "auth"
+  | "rateLimit"
+  | "contextOverflow"
+  | "outputLength"
 
 /**
  * `#1588`:只看错误名与状态码,不读消息文本。402 余额/会员;401 / 403 / ProviderAuthError 登录凭据;429 频率;
@@ -1097,6 +1107,7 @@ export function turnErrorOf(
   netUnattributed?: true
   cause?: TurnErrorCause
   statusCode?: number
+  allowance?: AllowanceFacts
 } | undefined {
   // 回合的结局看最后一条助手消息:前面失败过、又被引擎续写或重试接过去的(core session/runner/step.ts Outcome.Continue),
   // 这一轮并没有「没完成」。中断由中断行说,不出错误卡。
@@ -1115,15 +1126,18 @@ export function turnErrorOf(
   const netLayer = isNetFailureLayer(layer) && layer !== "http" ? layer : undefined
   const netUnattributed = layer === undefined && data?.metadata?.codepuppyNetCode === "unattributed"
   const statusCode = typeof data?.statusCode === "number" ? data.statusCode : undefined
+  // 业务码从 error.code、error.allowance 或 message 尾标读取。OpenAI 有 code 槽；Anthropic 没有，
+  // 而且引擎有时把整段 JSON 放在 message、有时放在 responseBody。两条都认，结论不看模型协议。
+  // 状态码缺失仍认已登记的码（有的线路不把 HTTP 402 带到 statusCode）；其它 HTTP 状态不让正文里的码改写原因。
+  const failure = platformFailureOf(raw, body)
+  const registered =
+    failure.code === "route_usage_stopped" ? "routeStopped" : failure.code === "account_allowance_exhausted" ? "allowance" : undefined
   // `#1588`:围栏拒绝(`#1382`)与分层联网失败(`#1572`)先认,保持它们的呈现 —— 围栏拒绝本身就是 403。
   const cause =
     egressDenied || netLayer || netUnattributed
       ? undefined
-      : statusCode === 402 &&
-          (cloudErrorBodyOf(body)?.error?.code === "route_usage_stopped" ||
-            // Platform lib/failure-codes.ts: Anthropic has no code slot, so the registered code travels in this mark.
-            `${raw}\n${body}`.includes("[failure_code=route_usage_stopped]"))
-        ? "modelUnavailable"
+      : registered && (statusCode === 402 || statusCode === undefined)
+        ? registered
         : turnErrorCauseOf(failed.error.name, statusCode)
   return {
     name: failed.error.name,
@@ -1133,6 +1147,7 @@ export function turnErrorOf(
     ...(netUnattributed ? { netUnattributed: true as const } : {}),
     ...(cause ? { cause } : {}),
     ...(statusCode !== undefined ? { statusCode } : {}),
+    ...(cause === "allowance" && failure.allowance ? { allowance: failure.allowance } : {}),
   }
 }
 
@@ -1507,7 +1522,7 @@ export function projectTimelineRows(input: TimelineProjectionInput): TimelineRow
       rows.push({
         kind: "turnError",
         key: `turn-error:${userMessage.id}`,
-        rev: `${turnError.name}§${turnError.message}§${turnError.egressDenied?.authority ?? ""}§${turnError.netLayer ?? (turnError.netUnattributed ? "unattributed" : "")}§${turnError.cause ?? ""}§${turnError.statusCode ?? ""}`,
+        rev: `${turnError.name}§${turnError.message}§${turnError.egressDenied?.authority ?? ""}§${turnError.netLayer ?? (turnError.netUnattributed ? "unattributed" : "")}§${turnError.cause ?? ""}§${turnError.statusCode ?? ""}§${turnError.allowance ? `${turnError.allowance.windows.join("+")}|${turnError.allowance.resetAt ?? ""}|${turnError.allowance.resetsInMin ?? ""}` : ""}`,
         userMessageID: userMessage.id,
         name: turnError.name,
         message: turnError.message,
@@ -1516,6 +1531,7 @@ export function projectTimelineRows(input: TimelineProjectionInput): TimelineRow
         ...(turnError.netUnattributed ? { netUnattributed: true as const } : {}),
         ...(turnError.cause ? { cause: turnError.cause } : {}),
         ...(turnError.statusCode !== undefined ? { statusCode: turnError.statusCode } : {}),
+        ...(turnError.allowance ? { allowance: turnError.allowance } : {}),
       })
   })
 

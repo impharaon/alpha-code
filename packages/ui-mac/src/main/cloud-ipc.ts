@@ -13,7 +13,7 @@ import type { UploadPreview } from "../preload/types"
 
 import { finalizeArtifactWithQuota, registerDownloadedArtifact, registeredArtifactNameOwner } from "./artifact-service"
 import { validateArtifactDescriptor } from "../shared/cloud-artifact-descriptor"
-import { BrowserWindow, dialog, ipcMain, shell, type IpcMainInvokeEvent, type OpenDialogOptions } from "electron"
+import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent, type OpenDialogOptions } from "electron"
 import { execFile } from "node:child_process"
 import { underGenerationFence } from "./shell-env"
 import * as fs from "node:fs"
@@ -40,6 +40,8 @@ import { getAccessTokenIdentity, getAuthIdentityEpoch, getAuthIdentityTag } from
 import { requestUploadConsent } from "./codepuppy-web-upload-consent"
 import { assertSafeUploadResult, createMainUploadService } from "./codepuppy-upload"
 import { resolveEndpoints } from "./codepuppy-endpoints"
+import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
+import { openWalletWindow } from "./wallet-window"
 
 // REQ-020 T4(ADR-021 §1 diff-only):hub 的 code-review dispatch 入口只送 diff,不送全库。
 // 工作树有变更 → `git diff HEAD`(含 staged);干净 → 回退最近一次 commit 的 diff(e2e 常在干净树上跑)。
@@ -301,9 +303,17 @@ export function registerCloudIpcHandlers() {
     },
   )
 
-  ipcMain.handle("cloud-open-billing-page", (_event, page: "recharge" | "overflow") =>
-    shell.openExternal(new URL(page === "recharge" ? "/wallet?tab=recharge" : "/account", resolveEndpoints().web).href),
-  )
+  // 充值 / 会员页 / 余额扣费开关都进同一个应用内钱包窗口（门户页面，不是系统浏览器）。
+  // 溢出开关在门户账户页，不在钱包充值 tab 上。
+  ipcMain.handle("cloud-open-billing-page", (_event, page: unknown) => {
+    if (page !== "recharge" && page !== "overflow" && page !== "subscription") return
+    const web = resolveEndpoints().web
+    const url =
+      page === "overflow"
+        ? new URL("/account", web).href
+        : new URL(`${CODEPUPPY_PATHS.wallet}?tab=${page === "subscription" ? "subscription" : "recharge"}`, web).href
+    openWalletWindow(url)
+  })
   // The existing input.diff/code-review route is grandfathered and does not mint an upload manifest.
   ipcMain.handle("cloud-dispatch", (_event: IpcMainInvokeEvent, envelope: CloudJobEnvelope) => dispatchCloudJob(envelope))
   ipcMain.handle("cloud-upload", async (event: IpcMainInvokeEvent, intent: CloudUploadIntent) => {

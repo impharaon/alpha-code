@@ -4667,24 +4667,110 @@ describe("#1588 AC3 回合错误卡:五类按错误名与状态码认,标题与�
   const stoppedMessages = '{"type":"error","error":{"type":"insufficient_quota","message":"预授权拒绝: 会员额度已用尽:本期额度窗口的额度已消费完。 [failure_code=route_usage_stopped]"}}'
   const walletChat = '{"error":{"message":"预授权拒绝: 会员额度已用尽:本期额度窗口的额度已消费完。 [failure_code=account_wallet_insufficient]","code":"account_wallet_insufficient"}}'
 
-  test("#1650 AC1: route_usage_stopped 402 shows model unavailable and only switches model", async () => {
+  test("#1650 route_usage_stopped is a billing pause on both the OpenAI and Anthropic wires", async () => {
     const host = mount()
     runtime.setTimelineIntentsEnabled(true)
+    const stoppedTitle = "这个模型的计费已暂停，待人工审核后再使用。这不是会员额度用完。"
     for (const data of [
-      // Remove the marker to prove error.code alone works; other arms exercise each marker carrier.
+      // OpenAI: code 槽，尾标被拿掉也能认。
       { message: "Payment Required", responseBody: stoppedChat.replace(" [failure_code=route_usage_stopped]", "") },
+      // Anthropic: 没有 error.code，type 仍是 insufficient_quota，码只在尾标。
       { message: "Payment Required", responseBody: stoppedMessages },
+      // 整段 JSON 或尾标只在 message 里（有的线路不带 responseBody，也不带 statusCode）。
       { message: JSON.parse(stoppedMessages).error.message },
+      { message: stoppedMessages },
     ]) {
       runtime.getIntentLog().turnErrorExits.length = 0
       runtime.setTimelineRows(causeRows({ name: "APIError", data: { ...data, statusCode: 402, isRetryable: false } }))
       await flush()
-      expect(card(host).querySelector("b")!.textContent).toBe("这个模型暂时不可用，请换一个模型再试")
-      expect(visibleText(host)).not.toContain("余额或会员不足")
-      expect(card(host).textContent).not.toContain("充值")
-      expect(buttons(host).map((button) => button.textContent)).toEqual(["换模型"])
-      buttons(host)[0].click()
-      expect(runtime.getIntentLog().turnErrorExits).toEqual(["chooseModel"])
+      expect(card(host).getAttribute("data-cause")).toBe("routeStopped")
+      expect(card(host).querySelector("b")!.textContent).toBe(stoppedTitle)
+      expect(visibleText(host)).not.toContain("会员额度已用完")
+      expect(visibleText(host)).not.toContain("将于")
+      expect(visibleText(host)).not.toContain("换模型")
+      expect(visibleText(host)).not.toContain("充值")
+      expect(card(host).querySelector("[data-codepuppy-turn-error-actions]")).toBeNull()
+      const details = card(host).querySelector<HTMLDetailsElement>("details[data-codepuppy-dev-details]")!
+      expect(details.querySelector("summary")!.textContent).toBe("开发者详情")
+      expect(visibleText(host)).not.toContain("APIError")
+      if (String(data.message).includes("route_usage_stopped")) expect(details.textContent).toContain("route_usage_stopped")
+    }
+  })
+
+  const allowance = {
+    windows: ["7d"],
+    reset_at: "2026-12-03T13:30:00.000Z",
+    resets_in_min: 90,
+    balance_fen: 0,
+    top_up_url: "https://codepuppy.cn/account",
+  }
+  const allowanceReason = "预授权拒绝: 本周会员额度已用完 [failure_code=account_allowance_exhausted]"
+  const openaiAllowance = JSON.stringify({
+    error: { message: allowanceReason, code: "account_allowance_exhausted", allowance },
+  })
+  const anthropicAllowance = JSON.stringify({
+    type: "error",
+    error: { type: "insufficient_quota", message: allowanceReason, allowance },
+  })
+  const localStamp = (iso: string) => {
+    const when = new Date(iso)
+    const pad = (value: number) => String(value).padStart(2, "0")
+    return `${pad(when.getMonth() + 1)}月${pad(when.getDate())}日 ${pad(when.getHours())}:${pad(when.getMinutes())}`
+  }
+
+  test("account_allowance_exhausted shows the same reset and actions on the OpenAI and Anthropic wires", async () => {
+    const host = mount()
+    runtime.setTimelineIntentsEnabled(true)
+    const title = `本周会员额度已用完，将于 ${localStamp(allowance.reset_at)} 恢复`
+    const carriers = [
+      { message: "Payment Required", responseBody: openaiAllowance },
+      { message: "Payment Required", responseBody: anthropicAllowance },
+      { message: openaiAllowance },
+      { message: anthropicAllowance },
+      // Anthropic 把码写丢、结构还在；OpenAI 只留 code 槽。两张卡仍然相同。
+      {
+        message: "Payment Required",
+        responseBody: anthropicAllowance.replace(" [failure_code=account_allowance_exhausted]", ""),
+      },
+      {
+        message: "Payment Required",
+        responseBody: openaiAllowance.replace(" [failure_code=account_allowance_exhausted]", ""),
+      },
+      // 状态码没带到卡片上，尾标仍在 message 里，载荷也在。
+      { message: openaiAllowance, statusCode: undefined },
+    ]
+    for (const data of carriers) {
+      runtime.getIntentLog().turnErrorExits.length = 0
+      const statusCode = "statusCode" in data ? data.statusCode : 402
+      runtime.setTimelineRows(causeRows({ name: "APIError", data: { ...data, isRetryable: false, ...(statusCode === undefined ? {} : { statusCode }) } }))
+      await flush()
+      expect(card(host).getAttribute("data-cause")).toBe("allowance")
+      expect(card(host).querySelector("b")!.textContent).toBe(title)
+      expect(visibleText(host)).not.toContain("换模型")
+      expect(visibleText(host)).not.toContain("充值")
+      expect(visibleText(host)).not.toContain("这个模型暂时不可用")
+      expect(buttons(host).map((button) => button.textContent)).toEqual(["开启余额扣费"])
+      buttons(host)[0]!.click()
+      expect(runtime.getIntentLog().turnErrorExits).toEqual(["overflow"])
+      const details = card(host).querySelector<HTMLDetailsElement>("details[data-codepuppy-dev-details]")!
+      expect(details.open).toBe(false)
+      expect(details.querySelector("summary")!.textContent).toBe("开发者详情")
+    }
+  })
+
+  test("a 5-hour window and its overflow action stay on the allowance card for both wires", async () => {
+    const host = mount()
+    runtime.setTimelineIntentsEnabled(true)
+    const five = { ...allowance, windows: ["5h"] }
+    const title = `5 小时会员额度已用完，将于 ${localStamp(five.reset_at)} 恢复`
+    for (const responseBody of [
+      JSON.stringify({ error: { message: "Payment Required", code: "account_allowance_exhausted", allowance: five } }),
+      JSON.stringify({ type: "error", error: { type: "insufficient_quota", message: "预授权拒绝 [failure_code=account_allowance_exhausted]", allowance: five } }),
+    ]) {
+      runtime.setTimelineRows(causeRows({ name: "APIError", data: { message: "Payment Required", responseBody, statusCode: 402, isRetryable: false } }))
+      await flush()
+      expect(card(host).querySelector("b")!.textContent).toBe(title)
+      expect(buttons(host).map((button) => button.textContent)).toEqual(["开启余额扣费"])
     }
   })
 

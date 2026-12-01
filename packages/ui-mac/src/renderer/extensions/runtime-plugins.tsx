@@ -8,6 +8,7 @@ import {
 } from "../../shared/host-code"
 import { Button } from "../codepuppy-ui/Button"
 import { Dialog } from "../codepuppy-ui/Dialog"
+import { extIpc } from "./ext-ipc"
 import { setExtHubOpen, setHubSection } from "./ext-hub-state"
 import "../codepuppy-ui/banner.css"
 import "./runtime-plugins.css"
@@ -33,7 +34,7 @@ export async function requestHostCodeConsent(request: HostCodePreviewRequest): P
   const preview =
     captured?.key === key
       ? { ok: true as const, value: captured.preview }
-      : await window.api.ext.hostCode
+      : await extIpc.hostCode
           .preview(request)
           .catch(() => ({ ok: false as const, code: "runtime-unavailable" as const }))
   if (!preview.ok) return { kind: "failed", code: preview.code }
@@ -42,7 +43,7 @@ export async function requestHostCodeConsent(request: HostCodePreviewRequest): P
   const requestId = captured.requestId
   if (!preview.value.consentRequired) {
     captured = undefined
-    const result = await window.api.ext.hostCode
+    const result = await extIpc.hostCode
       .confirm({ previewId: preview.value.previewId, requestId })
       .catch(() => ({ ok: false as const, code: "runtime-unavailable" as const }))
     return result.ok
@@ -68,7 +69,7 @@ export function HostCodeConsentDialog() {
     setConsentBusy(true)
     captured = undefined
     try {
-      const result = await window.api.ext.hostCode.confirm({
+      const result = await extIpc.hostCode.confirm({
         previewId: current.preview.previewId,
         requestId: current.requestId,
       })
@@ -141,10 +142,10 @@ export function hostCodeErrorText(code: HostCodeError | "disabled" | undefined):
 export function useRuntimePlugins(directory: () => string | undefined, enabled: () => boolean = () => true) {
   const [view, { refetch }] = createResource(
     () => (enabled() ? (directory() ?? "") : false),
-    () => Promise.resolve().then(() => window.api.ext.hostCode.view(directory())),
+    () => Promise.resolve().then(() => extIpc.hostCode.view(directory())),
   )
   onCleanup(
-    window.api.ext.onHubViewChanged(() => {
+    extIpc.onHubViewChanged(() => {
       if (enabled()) void refetch()
     }),
   )
@@ -186,7 +187,7 @@ export function RuntimePluginRow(props: { item: HostCodeRuntimeView; changed(): 
     setError("")
     setMenu(false)
     try {
-      const result = await window.api.ext.hostCode.recover({
+      const result = await extIpc.hostCode.recover({
         packageId: props.item.packageId,
         scopeKey: props.item.scopeKey,
         action,
@@ -202,7 +203,7 @@ export function RuntimePluginRow(props: { item: HostCodeRuntimeView; changed(): 
           setError(hostCodeErrorText(allowed.code))
           return
         }
-        const retried = await window.api.ext.hostCode.recover({
+        const retried = await extIpc.hostCode.recover({
           packageId: props.item.packageId,
           scopeKey: props.item.scopeKey,
           action: "retry",

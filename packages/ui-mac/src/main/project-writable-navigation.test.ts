@@ -81,7 +81,7 @@ test("only R1–R5 and the preload bridge call recordWorkspaceOpen", () => {
   expect(actual.filter((site) => site.kind === "bridge")).toHaveLength(1)
 })
 
-test("each record point awaits recording before any other await/navigation/selection", () => {
+test("each record point awaits recording after connection identity and before navigation or selection", () => {
   for (const role of roles) {
     const source = readFileSync(join(repo, role.file), "utf8")
     const ast = ts.createSourceFile(role.file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
@@ -89,12 +89,16 @@ test("each record point awaits recording before any other await/navigation/selec
     const actions: ts.CallExpression[] = []
     const visit = (node: ts.Node) => {
       if (ts.isAwaitExpression(node) && owner(node) === role.fn) awaits.push(node)
-      if (ts.isCallExpression(node) && owner(node) === role.fn && /^(navigate|createSession|props\.onSelect|hrefFor\.)/.test(compact(node.expression))) actions.push(node)
+      if (ts.isCallExpression(node) && owner(node) === role.fn && /^(navigate|createSession|props\.onSelect|servers\.add|hrefFor\.)/.test(compact(node.expression))) actions.push(node)
       ts.forEachChild(node, visit)
     }
     visit(ast)
-    expect(awaits[0] && compact(awaits[0]), role.id).toMatch(/^await recordWorkspaceOpen\(/)
-    for (const action of actions) expect(action.getStart(ast), `${role.id}: ${compact(action)}`).toBeGreaterThan(awaits[0]!.end)
+    // R5 needs the automation engine's authoritative identity before it can record that workspace.
+    // This one read-only lookup is the sole allowed prefix; all other roles still record at their first await.
+    const index = role.id === "R5" ? 1 : 0
+    if (role.id === "R5") expect(compact(awaits[0]!), role.id).toBe("await window.api.automations.connection().catch(() => undefined)")
+    expect(awaits[index] && compact(awaits[index]!), role.id).toMatch(/^await recordWorkspaceOpen\(/)
+    for (const action of actions) expect(action.getStart(ast), `${role.id}: ${compact(action)}`).toBeGreaterThan(awaits[index]!.end)
   }
 })
 

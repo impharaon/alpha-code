@@ -342,8 +342,8 @@ export function AutomationPanel() {
       pushToast({ kind: "error", title: t("codepuppy.home.engineUnavailable") })
       return
     }
-    servers.add({ type: "http", http: { url: connection!.url }, displayName: "后台自动化" })
     await recordWorkspaceOpen(key, task.target.projectDir)
+    servers.add({ type: "http", http: { url: connection!.url }, displayName: "后台自动化" })
     setAutomationOpen(false)
     navigate(hrefFor.session(key, sessionID))
   }

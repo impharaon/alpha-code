@@ -47,7 +47,10 @@ export function warningPresentingExt<Api extends object>(
     get(_target, property) {
       const ext = readExt() as Record<PropertyKey, unknown>
       const member = ext[property]
-      // 非函数成员原样透出(今天没有,但不该由本层决定它不能存在)。
+      // Namespace methods (hostCode) share the boundary and reread the bridge after replacement.
+      if (member && typeof member === "object")
+        return warningPresentingExt(() => (readExt() as Record<PropertyKey, object>)[property]!, present)
+      // Primitive namespace members pass through unchanged.
       if (typeof member !== "function") return member
       return (...args: unknown[]) => {
         // `Reflect.apply` 而不是 `member.apply(...)`:后者要先**读** member 的 `apply` 属性,

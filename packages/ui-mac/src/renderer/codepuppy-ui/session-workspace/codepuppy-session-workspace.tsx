@@ -186,7 +186,7 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
       <SessionLiveProvider value={live}>
         <SessionWorkspaceShell
           live={live}
-          timeline={(rail) => <>
+          timeline={(rail) => (<>
             <RuntimeQuarantineBanner directory={current()?.identity.directory} />
             <CodePuppySessionTimeline
               rail={rail}
@@ -198,7 +198,7 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
               onNewSession={() => command.trigger("session.new")}
               chooseModel={composerModelPicker.current}
             />
-          </>}
+          </>)}
           composer={() => (
             <SessionComposerDock
               live={live}

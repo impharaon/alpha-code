@@ -12,11 +12,11 @@ test("V2 native code remains inert without the prepared host-code grant and runt
   const directory = mkdtempSync(join(tmpdir(), "catalog-native-v2-"))
   const ledger = packageStoreFixture(directory)
   try {
-    expect(await installDesktopPackageV1(PLUGIN_KIT_PACKAGE_ID, { root: () => ledger.paths.engine, userDataPath: directory, fetchAsset: fixture.fetchAsset, advisoryGate: () => ({ allowed: true }), loadVerifiedCatalog: async () => ({ source: "remote", catalog: fixture.catalog, snapshotDigest: "a".repeat(64) }) })).toMatchObject({ ok: true, installedDisabled: true })
+    expect(await installDesktopPackageV1(PLUGIN_KIT_PACKAGE_ID, { root: () => ledger.paths.engine, userDataPath: directory, fetchAsset: fixture.fetchAsset, advisoryGate: () => ({ allowed: true }), loadVerifiedCatalog: async () => ({ source: "remote", catalog: fixture.catalog, snapshotDigest: "a".repeat(64) }) })).toMatchObject({ ok: false, reason: "consent-required" })
     const native = () => ledger.store.read(db => db.prepare("SELECT enabled,runtime_digest FROM components WHERE kind = 'opencode-plugin'").get())
-    expect(native()).toEqual({ enabled: 0, runtime_digest: null })
-    await setPackageState(ledger.store, directory, PLUGIN_KIT_PACKAGE_ID, "global", true)
-    expect(native()).toEqual({ enabled: 0, runtime_digest: null })
+    expect(native()).toBeUndefined()
+    await expect(setPackageState(ledger.store, directory, PLUGIN_KIT_PACKAGE_ID, "global", true)).rejects.toThrow("Package is not installed")
+    expect(native()).toBeUndefined()
     expect(ledger.store.read(db => db.prepare("SELECT * FROM grants WHERE capability = 'host-code'").all())).toEqual([])
   } finally { await ledger.close(); rmSync(directory, { recursive: true, force: true }) }
 })

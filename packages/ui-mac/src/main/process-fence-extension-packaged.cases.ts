@@ -44,10 +44,10 @@ test("G0 production addon, signed Electron main, production sidecar, positive an
     expect(code, `${name} failed: ${failure.slice(-6000)}`).toBe(0)
     return output
   }
-  await command("build", [process.execPath, "run", "build"], { ...buildEnv, OPENCODE_CHANNEL: "dev" })
+  await command("build", [process.execPath, "run", "build"], { ...buildEnv, OPENCODE_CHANNEL: "dev", ALPHA_ENV: "dev" })
   const packaged = join(run, "packaged")
   if (!process.env.CODEPUPPY_PACKAGED_APP) {
-    const built = await Bun.build({ entrypoints: [join(fixtures, "packaged-main.ts")], target: "node", format: "esm", external: ["electron"] })
+    const built = await Bun.build({ entrypoints: [join(fixtures, "packaged-main.ts")], target: "node", format: "esm", external: ["electron"], define: { "import.meta.env": JSON.stringify({ OPENCODE_CHANNEL: "dev", ALPHA_ENV: "dev", DEV: false, PROD: true }) } })
     expect(built.success, built.logs.map(String).join("\n")).toBe(true)
     const index = join(ui, "out/main/index.js")
     const original = readFileSync(index)
@@ -56,7 +56,7 @@ test("G0 production addon, signed Electron main, production sidecar, positive an
     try {
       writeFileSync(index, new Uint8Array(await built.outputs[0]!.arrayBuffer()))
       await command("package", [process.execPath, "run", "package:mac", "--dir", "--publish", "never", "-c.mac.notarize=false", `-c.directories.output=${packaged}`], {
-        ...buildEnv, HOME: process.env.CODEPUPPY_TEST_REAL_HOME, OPENCODE_CHANNEL: "dev", CODEPUPPY_SIGN: "1", CODEPUPPY_SIGN_IDENTITY: identity!, CSC_KEYCHAIN: keychain,
+        ...buildEnv, HOME: process.env.CODEPUPPY_TEST_REAL_HOME, OPENCODE_CHANNEL: "dev", ALPHA_ENV: "dev", CODEPUPPY_SIGN: "1", CODEPUPPY_SIGN_IDENTITY: identity!, CSC_KEYCHAIN: keychain,
       })
     } finally {
       writeFileSync(index, original)

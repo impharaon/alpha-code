@@ -133,7 +133,7 @@ export async function prepareHostCode(
         continue
       }
       const bytes = readFileSync(file)
-      if (/\.(?:tsx?|mts|cts|jsx)$/.test(path)) {
+      if (/\.(?:tsx?|mts|cts|jsx)$/.test(path) && !/\.d\.(?:ts|mts|cts)$/i.test(path)) {
         if (path.split("/").includes("node_modules") || /\.(?:tsx|jsx)$/.test(path))
           throw new HostCodeFailure("abi-incompatible")
         const source = ts.createSourceFile(path, bytes.toString(), ts.ScriptTarget.Latest, true)
@@ -156,7 +156,7 @@ export async function prepareHostCode(
         }
         scan(source)
       }
-      if (/\btsconfig[^/]*\.json$/.test(path)) {
+      if (!path.split("/").includes("node_modules") && /\btsconfig[^/]*\.json$/.test(path)) {
         const parsed = ts.parseConfigFileTextToJson(path, bytes.toString())
         if (parsed.error || parsed.config?.compilerOptions?.paths) throw new HostCodeFailure("abi-incompatible")
       }

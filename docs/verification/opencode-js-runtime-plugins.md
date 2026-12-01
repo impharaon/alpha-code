@@ -11,7 +11,7 @@ review_after: 2027-03-01
 
 # 运行时插件验证
 
-对象：[规格 v1](../specs/opencode-js-runtime-plugins/spec.md)、[设计 v4](../specs/opencode-js-runtime-plugins/design.md)、已签署的 [ADR-040 修订 v3](../decisions/ADR-040-host-code-amendment.md)。本记录只登记实际执行结果，不代替独立审计，也不声称所有 §8 子判据均已完成。
+对象：[规格 v1](../specs/opencode-js-runtime-plugins/spec.md)、[设计 v5](../specs/opencode-js-runtime-plugins/design.md)、已签署的 [ADR-040 修订 v3](../decisions/ADR-040-host-code-amendment.md)。本记录只登记实际执行结果，不代替独立审计，也不声称所有 §8 子判据均已完成。
 
 环境：macOS arm64，Bun 1.4.4，随包 Electron 42.3.3 / Node 24.15.0。测试使用临时 HOME、配置和数据库；没有访问生产凭据、发送模型请求、推送或发布。
 
@@ -44,7 +44,7 @@ review_after: 2027-03-01
 1. 实际 Electron main PID 51907 / utilityProcess PID 51910 的一次性探针输出 Node 24.15.0、`npmMain:true`、`sri:true`、`ERR_CODEPUPPY_PLUGIN_IMPORT_ESCAPE`、`erasableTs:true` 与 `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`。机制使用 Code Puppy 自有 `codepuppy-npm-reify.ts`，上游 `npm.ts` 未修改。
 2. `host-code-resolve-guard.scenario.test.ts` 在实际 Electron Node 下通过；覆盖 shim 同步解析、包内可擦除 TS、越根求值前拒绝、缺失运行树不阻断守卫注册。真实引擎场景使用生产 engine bundle、加载器、检查点请求者和 main 守护进程，只以 Node IPC 代替 Electron parentPort。
 3. 心跳计时、暂停与 30 秒恢复宽限已用真实账本和受控时钟验证；main 已接 powerMonitor。**没有让使用中的电脑物理合盖睡眠**，不将模拟事件等同硬件验证。
-4. 实际 npm 发布包 **oh-my-opencode@5.1.90**，SRI `sha512-92Xrzpq3kR2gObJPpb/sKEQfxQ60z5YcCy2CnUDcoGDPxWbzqiCYWqXrq0PR3v6ZemfPxRAAqr0c5+HMsJ3shg==`，声明 server 为 `./dist/index.js`。调用真实 prepare 返回 `abi-incompatible`；发行树包含 `bin/platform.d.ts`、`dist/create-runtime-tmux-config.d.ts` 等。冻结 §4.2 的 `node_modules/**/*.ts` 拒绝条件也命中声明文件，故没有执行此包的 setup / hook。最小待裁决合同是是否将声明文件排除出“运行时 TS”扫描；放宽后该发行版的真实 V2 可用性仍需重新验证，不预设其成功。
+4. v4 初次探针：实际 npm 发布包 **oh-my-opencode@5.1.90**，SRI `sha512-92Xrzpq3kR2gObJPpb/sKEQfxQ60z5YcCy2CnUDcoGDPxWbzqiCYWqXrq0PR3v6ZemfPxRAAqr0c5+HMsJ3shg==`，声明 server 为 `./dist/index.js`。调用真实 prepare 返回 `abi-incompatible`；发行树包含 `bin/platform.d.ts`、`dist/create-runtime-tmux-config.d.ts` 等。冻结 §4.2 的 `node_modules/**/*.ts` 拒绝条件也命中声明文件，故没有执行此包的 setup / hook。这是 v4 规则下的历史结果；声明文件排除已获编排器澄清，当前 v5 复验结果见下，不再将声明文件作为当前阻断依据。
 
 ## 界面实检
 
@@ -67,3 +67,20 @@ Core 仅接管 `plugin/supervisor.ts`、`plugin/module.ts`、`plugin.ts` 三处�
 
 
 收尾快速确认：5 包 typecheck 再次通过；Core 27、util 27、host-code / UX 27、old-name / parity / upstream-anchors 34，共 115 项通过。四个临时变异源文件无未提交差异；npm.ts 和 engine-plugin-seal.ts 对 origin/alpha 无差异，Core 接管仍仅三处。新增文档行没有引入旧名词元；现有历史链接保留。
+
+
+## 声明文件澄清后的固定版本复验（设计 v5，2026-12-01）
+
+按编排器批准的 §4.2 澄清，prepare 仅跳过声明文件的可执行 ABI 检查，仍对其字节生成 tree 节点与摘要；依赖目录内 tsconfig 的 paths 不参与检查。可执行依赖 TS、包自身非可擦除语法与 paths、ignoreScripts 和链接逃逸规则均保留。
+
+回归采用原有 obra/superpowers capture 和真实 `opencode-skills-hub@0.0.5` tarball，只受控增添声明／可执行／配置成员。测试在未修代码上为 11 pass / 1 fail，失败为声明文件允许用例；修正后 `cd packages/ui-mac && bun test src/main/host-code-prepare.test.ts` 为 **12 pass / 0 fail**。正向用例同时覆盖包内 `dist/foo.d.ts` / `.d.mts` / `.d.cts`、依赖内对应声明（含 declare namespace / enum）、依赖 tsconfig paths，并核对六个声明文件的字节、哈希与 tree 节点。负向用例覆盖真实安装的依赖 `index.ts` / `index.mts`、包内 `src/bad.ts` enum 和包内 tsconfig paths，均保持 `abi-incompatible`。
+
+再次通过生产 reify / prepare 调用固定的 `oh-my-opencode@5.1.90`（沿用上述 SRI，ignoreScripts:true），实际输出：
+
+```json
+{"version":"5.1.90","prepared":false,"code":"abi-incompatible","error":"Error: abi-incompatible"}
+```
+
+只读检查最终 staging 依赖树，排除 `.d.ts` / `.d.mts` / `.d.cts` 后仍有 **1325 个可执行 TS/JSX 文件**；例如 `node_modules/zod/src/v4-mini/index.ts`、`node_modules/entities/src/escape.ts`、`node_modules/s-js/src/S.ts`。该闭包中 zod 为 4.6.7、entities 为 7.0.1、s-js 为 0.4.9。这些文件仍命中本次明确保留的可执行依赖 TS 拒绝规则。
+
+**真实引擎 setup 仍未执行**：prepare 未产出可安装、可准入的运行树，不能绕过该闸门将包送入引擎。没有删掉依赖源码、放宽扫描到“仅可达文件”、另行构建或伪造 setup 成功；也不据此断言该包是否具备 V2 effect/setup。D4 的真实 setup + hook/tool 成功判据仍未闭合，当前具体阻断已从声明文件误拒改为可执行依赖 TS 合同。

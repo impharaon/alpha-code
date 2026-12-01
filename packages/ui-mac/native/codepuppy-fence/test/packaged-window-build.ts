@@ -54,7 +54,7 @@ export async function runPackagedWindowProof(input: { appDir: string; run: strin
     target: "node",
     format: "esm",
     external: ["electron", ...Object.keys(dependencies).filter((name) => !["@codepuppy/contracts-consumer", "@codepuppy/kernel"].includes(name))],
-    define: { "import.meta.env": JSON.stringify({ OPENCODE_CHANNEL: "dev", ALPHA_ENV: "dev", DEV: false, PROD: true }) },
+    define: { "import.meta.env": JSON.stringify({ OPENCODE_CHANNEL: "dev", ALPHA_ENV: "prod", DEV: false, PROD: true }) },
     plugins: [{ name: "production-modules", setup(build) {
       // Keep the production engine and its adjacent native assets in their packaged chunk.
       build.onResolve({ filter: /^virtual:opencode-server$/ }, () => ({ path: `./chunks/${engineChunks[0]!}`, external: true }))

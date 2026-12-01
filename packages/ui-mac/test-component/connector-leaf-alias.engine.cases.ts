@@ -1,3 +1,5 @@
+import { installedPackages } from "../src/main/packages-store/queries"
+import { pluginDataDirectory } from "../src/shared/installed-plugin-settings"
 import { layoutPaths } from "../src/main/user-data-layout"
 // SPEC-stored-credentials-fence AC-04 / BR-04(DESIGN-stored-credentials-fence §1 (d)、§4.1 resolveConnectorLeaf、§6 E10 后半)的真入口证明。
 // 宿主:嵌进 sidecar 的那台 OpenCode 2,配置是生产 `injectCodePuppyConfig` 的产物,装着真 ext(test-component/codepuppy-engine.ts)。
@@ -11,18 +13,20 @@ import path from "node:path"
 import { assertEngineSandboxed, engineSandbox } from "./engine-sandbox"
 import { codepuppyEngine, MCP_FIXTURE, scriptedModel, type Running } from "./codepuppy-engine"
 import { echoMcpHandler } from "../../core/test/fixture/mcp-echo"
-import { upsertRecordV2 } from "../src/main/ext-receipt-v2"
+import { packageStoreFixture, seedInstalledPackage, fixturePluginMcpProxy } from "./package-store-fixture"
 import { setInstallStateByKey } from "../src/main/ext-install-planner"
-import { writeMcpServerTruth } from "../src/main/mcp-server-truth-write"
+
 import { createManagedMcpConvergence } from "../src/main/package-mcp-activation"
 import { writeMcpSecretVersioned } from "../src/main/codepuppy-mcp-secrets"
 import { secretFilePath, writeSecretFileAtomic } from "../src/main/codepuppy-secret-files"
 import type { EngineConnection } from "../src/main/engine-authorization"
 import { credentialsPublished } from "../src/main/sidecar-credentials"
 
+let closeProxy: (() => Promise<void>) | undefined
 const sandbox = engineSandbox()
 const model = scriptedModel()
 const engines: Running[] = []
+let ledger: ReturnType<typeof packageStoreFixture> | undefined
 const echo = echoMcpHandler()
 const remoteAuthorization: string[] = []
 const remote = Bun.serve({
@@ -35,10 +39,13 @@ const remote = Bun.serve({
 })
 
 beforeAll(async () => {
+  closeProxy = await fixturePluginMcpProxy()
   await assertEngineSandboxed(sandbox)
 })
 afterAll(async () => {
   for (const engine of engines) await engine.close().catch(() => undefined)
+  await ledger?.close()
+  await closeProxy?.()
   model.stop()
   remote.stop(true)
   await echo.close()
@@ -55,11 +62,18 @@ const FAKE = {
 
 type Body = { config: { environment?: Record<string, string>; headers?: Record<string, string>; oauth?: Record<string, unknown> } }
 
+function pluginEnvironment(userData: string, name: string) {
+  const pkg = installedPackages(userData).find(pkg => pkg.entries.some(item => item.hostName === name))!
+  return { CLAUDE_PLUGIN_ROOT: pkg.root, CLAUDE_PLUGIN_DATA: pluginDataDirectory(path.join(userData, "data"), pkg.manifest.id) }
+}
+
 test("AC-04: enabling connectors in settings substitutes only each connector's own credential in its exact spelling; symlink / relative / case-variant / firmlink spellings, another connector's token, the platform credential and a BYOK key all reach the engine as empty strings, and the log names them without values", async () => {
   const name = "leaf-alias"
   const userData = path.join(sandbox.root, `${name}-userdata`)
   const stateRoot = layoutPaths(userData).state
-  const root = layoutPaths(userData).engine
+  await ledger?.close()
+  ledger = packageStoreFixture(userData)
+  const root = ledger.paths.engine
   fs.mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root // main's own view of the environment root (the remote truth lookup reads it)
 
@@ -92,26 +106,8 @@ test("AC-04: enabling connectors in settings substitutes only each connector's o
 
   const platformKey = secretFilePath(userData, "CODEPUPPY_API_KEY")
   const ref = (file: string) => `{file:${file}}`
-  for (const [server, desiredState] of [["alpha", "disabled"], ["gamma", "disabled"]] as const) {
-    const written = upsertRecordV2(root, {
-      id: `user:${server}`, name: server, kind: "mcp", environment: "dev", scope: { kind: "global" },
-      desiredState, origin: "created", configKey: `mcp.${server}`, installedAt: "2026-11-20T00:00:00.000Z",
-    })
-    if (!written.ok) throw Error(written.reason)
-  }
-  writeMcpServerTruth(
-    path.join(stateRoot, "mcp-servers", "dev.json"),
-    [{
-      name: "gamma",
-      url: `http://127.0.0.1:${remote.port}/gamma/mcp`,
-      headers: { Authorization: `Bearer ${ref(gammaToken)}`, "X-Via-Link": ref(link) },
-      oauth: { clientId: "cp-test-client", clientSecret: ref(gammaSecret) },
-    }],
-    { mkdirSync: fs.mkdirSync, writeFileSync: fs.writeFileSync, renameSync: fs.renameSync, rmSync: fs.rmSync },
-  )
-  const host = codepuppyEngine({
-    sandbox, name, modelBaseURL: model.baseURL,
-    mcp: {
+  await seedInstalledPackage({ id: "user:gamma", kind: "mcp", name: "gamma", desiredState: "disabled", leaf: { type: "remote", url: `http://127.0.0.1:${remote.port}/gamma/mcp`, headers: { Authorization: `Bearer ${ref(gammaToken)}`, "X-Via-Link": ref(link) }, oauth: { clientId: "cp-test-client", clientSecret: ref(gammaSecret) } } }, userData)
+  const localDefinitions = {
       alpha: {
         type: "local", command: [process.execPath, MCP_FIXTURE], enabled: false,
         environment: {
@@ -126,7 +122,11 @@ test("AC-04: enabling connectors in settings substitutes only each connector's o
           PLAIN: ref(plain),
         },
       },
-    },
+    }
+  for (const [server, leaf] of Object.entries(localDefinitions)) await seedInstalledPackage({ id: `user:${server}`, kind: "mcp", name: server, desiredState: "disabled", leaf: { type: "local", command: leaf.command, ...("environment" in leaf ? { environment: leaf.environment } : {}) } }, userData)
+  const host = codepuppyEngine({
+    sandbox, name, modelBaseURL: model.baseURL,
+    mcp: localDefinitions,
   })
   expect(host.userData).toBe(userData)
   const running = await host.start()
@@ -154,7 +154,7 @@ test("AC-04: enabling connectors in settings substitutes only each connector's o
     })
     for (const server of ["alpha", "gamma"]) {
       expect(await setInstallStateByKey({ type: "mcp", name: server, scope: "global", state: "enabled" }, {
-        globalRoot: () => root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
+         advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
       })).toMatchObject({ ok: true })
       await converge([server])
     }
@@ -164,6 +164,7 @@ test("AC-04: enabling connectors in settings substitutes only each connector's o
 
   const alpha = added.get("alpha")?.config.environment
   expect(alpha).toEqual({
+    ...pluginEnvironment(userData, "alpha"),
     OWN: FAKE.alpha,
     VIA_LINK: "",
     VIA_RELATIVE: "",
@@ -200,24 +201,21 @@ test("AC-04: enabling connectors in settings substitutes only each connector's o
 test("① 审查 R1 第 3 / 7 条、实现期修订 1:连接器自己的令牌读不出(EACCES)⇒ 不带 {file:} 的连接器照常应用;带 {file:} 的照常应用、那个引用为空,不退回无条件读文件", async () => {
   const name = "leaf-unreadable"
   const userData = path.join(sandbox.root, `${name}-userdata`)
-  const root = layoutPaths(userData).engine
+  await ledger?.close()
+  ledger = packageStoreFixture(userData)
+  const root = ledger.paths.engine
   fs.mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root
   const own = writeMcpSecretVersioned(userData, "secretc", "v-0000aaaa", "TOKEN", FAKE.alpha)
   if (!own.ok) throw Error(own.reason)
-  for (const server of ["plainc", "secretc"]) {
-    const written = upsertRecordV2(root, {
-      id: `user:${server}`, name: server, kind: "mcp", environment: "dev", scope: { kind: "global" },
-      desiredState: "disabled", origin: "created", configKey: `mcp.${server}`, installedAt: "2026-11-20T00:00:00.000Z",
-    })
-    if (!written.ok) throw Error(written.reason)
-  }
-  const host = codepuppyEngine({
-    sandbox, name, modelBaseURL: model.baseURL,
-    mcp: {
+  const localDefinitions = {
       plainc: { type: "local", command: [process.execPath, MCP_FIXTURE], enabled: false },
       secretc: { type: "local", command: [process.execPath, MCP_FIXTURE], enabled: false, environment: { TOKEN: own.ref } },
-    },
+    }
+  for (const [server, leaf] of Object.entries(localDefinitions)) await seedInstalledPackage({ id: `user:${server}`, kind: "mcp", name: server, desiredState: "disabled", leaf: { type: "local", command: leaf.command, ...("environment" in leaf ? { environment: leaf.environment } : {}) } }, userData)
+  const host = codepuppyEngine({
+    sandbox, name, modelBaseURL: model.baseURL,
+    mcp: localDefinitions,
   })
   const running = await host.start()
   engines.push(running)
@@ -245,7 +243,7 @@ test("① 审查 R1 第 3 / 7 条、实现期修订 1:连接器自己的令牌�
     })
     for (const server of ["plainc", "secretc"]) {
       expect(await setInstallStateByKey({ type: "mcp", name: server, scope: "global", state: "enabled" }, {
-        globalRoot: () => root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
+         advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
       })).toMatchObject({ ok: true })
       results[server] = await converge([server])
     }
@@ -254,7 +252,7 @@ test("① 审查 R1 第 3 / 7 条、实现期修订 1:连接器自己的令牌�
     fs.chmodSync(lockedFile, 0o600)
   }
   expect([...added.keys()].sort()).toEqual(["plainc", "secretc"])
-  expect(added.get("secretc")?.config.environment).toEqual({ TOKEN: "" })
+  expect(added.get("secretc")?.config.environment).toEqual({ ...pluginEnvironment(userData, "secretc"), TOKEN: "" })
   expect(results.plainc!.every((result) => result.status !== "unavailable")).toBe(true)
   expect(results.secretc!.every((result) => result.status !== "unavailable")).toBe(true)
 }, 120_000)

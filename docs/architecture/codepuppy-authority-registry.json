@@ -2321,8 +2321,8 @@
           "name": "remote MCP projection preserves explicit transport without inventing a default"
         },
         {
-          "file": "packages/ui-mac/src/main/mcp-server-truth.test.ts",
-          "name": "remote MCP truth persists explicit transport without adding it to default records"
+          "file": "packages/ui-mac/src/main/mcp-server-derivation.test.ts",
+          "name": "A2 remote truth preserves timeout and OAuth policy in the actual engine projection"
         },
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",
@@ -2435,7 +2435,7 @@
           "name": "package Bash prefix grants cover every parsed command and preserve quoted executable paths"
         },
         {
-          "file": "packages/ui-mac/src/main/ext-receipt-v2.test.ts",
+          "file": "packages/ui-mac/src/main/packages-store/store.test.ts",
           "name": "a bundle-only package projects enabled disabled and project-enabled root membership"
         },
         {

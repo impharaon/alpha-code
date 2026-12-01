@@ -1,10 +1,11 @@
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { expect, test } from "bun:test"
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../test-component/engine-sandbox"
 import { publishPluginDataHome } from "./plugin-package-data"
-import { pluginHostName } from "./plugin-package-install"
+import { pluginHostName } from "./packages-store/names"
 import { publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
 import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
@@ -15,9 +16,8 @@ import { writeFactoryConfig, watchExplicitSources } from "./engine-explicit-conf
 import { buildEngineServerOptions } from "./engine-server-options"
 import type { JsonValue } from "@opencode/client"
 import { engineClient } from "./engine-client"
-import { readPackageLedgerStateV1 } from "./ext-receipt-v2"
+import { readPackageLedgerStateV1 } from "./packages-store/queries"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
-import { removeInstallGrants } from "./ext-install-planner"
 
 const sandbox = engineSandbox()
 // server.ts publishes the generation's engine data home before main installs anything (#1776 793de9eb96, plugin-package-data.ts);
@@ -40,11 +40,12 @@ function snapshot(directory: string): unknown {
 test("created skill installs hot through the shared entry, completes its task and is removed as one package", async () => {
   await assertEngineSandboxed(sandbox)
   const slot = engineSlot(sandbox, "created-task")
-  const root = join(sandbox.root, "created", "state", "env", "dev")
+  const fixture = packageStoreFixture(join(sandbox.root, "created-userdata"))
+  const root = fixture.paths.engine
   mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root
   const factory = factorySkillSources({ packaged: false, resourcesPath: "", moduleDir: import.meta.dir })["plugin-helper"]!
-  publishTestBootstrap({ globalRoot: root, factoryDirs: [factory] })
+  publishTestBootstrap({ registryChannel: "dev", userData: join(sandbox.root, "created-userdata"), globalRoot: root, factoryDirs: [factory] })
   const input = join(slot.projectDirectory, "input.json")
   writeFileSync(input, JSON.stringify({ rows: [{ name: "柚子", count: 2 }, { name: "柚子", count: 5 }, { name: "苹果", count: 3 }] }))
   const before = snapshot(slot.projectDirectory)
@@ -65,10 +66,10 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
  run:async(input)=>{const loaded=await invoke("skill",{id:input.id},input.sessionID);return await invoke("shell",{command:["node",join(loaded.output.directory,"summarize.mjs"),input.file].map(shellEscape).join(" ")},input.sessionID)}
  })
 }}`)
-  const explicit = join(sandbox.root, "created-explicit.json")
+  const explicit = join(fixture.paths.engine, "engine-global", "opencode.jsonc")
   const layer = { policies: [], commands: {}, skills: [factory] }
   writeFactoryConfig(explicit, layer, root)
-  const stop = watchExplicitSources({ file: explicit, userFile: explicit + ".user", normalize: normalizeEngineConfigDocument, root, layer, skills: () => [factory, ...skillGenerationLiveDirs(root)], log: (line) => { throw Error(line) } })
+  const stop = watchExplicitSources({ file: explicit, userFile: fixture.paths.engineConfig, normalize: normalizeEngineConfigDocument, root, layer, skills: () => [factory, ...skillGenerationLiveDirs(root)], log: (line) => { throw Error(line) } })
   const previous = process.cwd()
   process.chdir(slot.projectDirectory)
   const { startEngine } = await import("../../engine/engine-embed")
@@ -89,7 +90,7 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
     const search = await sources.searchSources("frontend-design")
     expect(search.sources.every((source) => source.status === "ok")).toBe(true)
     const reloaded: string[] = []
-    const install = createSourceInstaller({ globalRoot: () => root, casBaseRoot: () => join(sandbox.root, "created", "state"), environment: () => "dev", userDataPath: sandbox.root, sources, advisoryGate: () => ({ allowed: true }), resolvePackage: async () => { throw Error("created content is not a signed catalog package") }, catalogInstall: async () => { throw Error("the controlled catalog is empty") }, activateMcp: async () => [], reloadSkills: (id) => { reloaded.push(id) }, removeDeparting: () => {} })
+    const install = createSourceInstaller({ userDataPath: join(sandbox.root, "created-userdata"), sources, catalogInstall: async () => { throw Error("the controlled catalog is empty") }, activateMcp: async () => [], reloadSkills: id => { reloaded.push(id) } })
     expect(await install({ requestId: "create_real_task", via: "chat", effect: { kind: "all-projects" }, source: { kind: "created", draft: {
       searchId: search.searchId, name: "own-report", description: "Group my input rows by fruit and count",
       files: [
@@ -107,11 +108,10 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
     const state = readPackageLedgerStateV1(root)
     expect(state.ok && state.packageGraphs).toHaveLength(1)
     expect(state.ok && state.records[0]).toMatchObject({ origin: "created", desiredState: "enabled", scope: { kind: "global" } })
-    const unexpected = (): never => { throw Error("unexpected non-skill removal") }
-    expect(uninstallPackageV1("mine:own-report", { globalRoot: () => root, installers: { removeFsInstall: unexpected, removeMcpConfig: unexpected, removeCommandConfig: unexpected, removeMcpSecretsStrict: unexpected, releaseCodePuppyConnectionBindings: unexpected, removePluginPath: unexpected, removeInstallGrants } })).toMatchObject({ ok: true, removed: [{ kind: "skill", name: REPORT }] })
+    expect(await uninstallPackageV1("mine:own-report", {})).toMatchObject({ ok: true, removed: [{ kind: "skill", name: REPORT }] })
     await until(() => listSkills(), (items) => !items.some((skill) => skill.name === REPORT))
     expect(existsSync(join(root, "ext-store", "skill--" + REPORT))).toBe(false)
     expect(readPackageLedgerStateV1(root)).toMatchObject({ ok: true, packageGraphs: [], records: [] })
     expect(snapshot(slot.projectDirectory)).toEqual(before)
-  } finally { stop(); await engine.close(); process.chdir(previous) }
+  } finally { stop(); await engine.close(); await fixture.close(); process.chdir(previous) }
 }, 90000)

@@ -74,10 +74,10 @@ test("registerPolicy 是 setup 里第一个被 await 的,seal 是最后一个;ex
   publishTestBootstrap({ globalRoot })
   const project = join(root, "project")
   mkdirSync(join(project, ".codepuppy", "plugins"), { recursive: true })
-  // `#1709`:项目已被用户信任 = main 的记录里有它(规范目录 + inode),经生产写端登记
+  // Main publishes the trusted project in the runtime snapshot before extension setup.
   const { projectTrustIdentity } = await import("../../ui-mac/src/main/project-trust-truth")
-  const { recordProjectTrustDecision } = await import("../../ui-mac/src/main/project-trust-truth-write")
-  expect(recordProjectTrustDecision(projectTrustIdentity(project)!, true, "2026-11-13T00:00:00.000Z", () => {})).toEqual({ ok: true })
+  const { publishRuntimeTrust } = await import("../test/runtime-fixture")
+  publishRuntimeTrust(globalRoot, projectTrustIdentity(project)!.directory, true)
   writeFileSync(
     join(project, ".codepuppy", "plugins", "probe.js"),
     `export default { id: "project.probe", async setup(context) { globalThis.__codepuppySetupOrderProject = true; await context.tool.hook("execute.before", () => {}) } }\n`,

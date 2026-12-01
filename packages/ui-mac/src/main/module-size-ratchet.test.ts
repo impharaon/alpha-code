@@ -321,7 +321,7 @@ describe("#1289 生产登记簿本身", () => {
     }
     const targets = rows.map((row) => row[2])
     expect(targets).toContain("packages/ui-mac/src/main/ext-install-planner.ts")
-    expect(targets).toContain("packages/ui-mac/src/main/ext-transaction.ts")
+    expect(targets).toContain("packages/ui-mac/src/main/packages-store/index.ts")
     expect(targets).toContain("packages/ui-mac/src/main")
   })
 })

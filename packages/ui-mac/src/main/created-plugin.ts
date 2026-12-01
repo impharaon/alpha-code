@@ -1,8 +1,8 @@
-import { convertPluginTree } from "../shared/host-extension-package-contract/plugin-conversion.mjs"
-import type { Capture } from "../shared/host-extension-package-contract/plugin-conversion"
+import { convertPluginTree } from "@codepuppy/kernel"
+import type { Capture } from "@codepuppy/kernel"
 import type { CreatedPluginDraftV1 } from "../shared/plugin-install"
 import { sha256Hex } from "./ext-manifest-v2"
-import { pluginRuntimeIdentity } from "./plugin-sources"
+import { pluginRuntimeIdentity, pluginSourceIdentity } from "./plugin-sources"
 
 /** Assemble our draft in memory; capture/path/provider validation belongs to the shared converter. */
 export async function convertCreatedPlugin(draft: CreatedPluginDraftV1) {
@@ -20,7 +20,7 @@ export async function convertCreatedPlugin(draft: CreatedPluginDraftV1) {
         return value
       },
     }
-    const converted = await convertPluginTree(capture)
+    const converted = await convertPluginTree(capture, pluginSourceIdentity(capture.source))
     return { ok: true as const, capture, ...converted, runtimeIdentity: pluginRuntimeIdentity(converted.package) }
   } catch {
     return { ok: false as const, code: "invalid-draft" as const, detail: "Created plugin draft is invalid" }

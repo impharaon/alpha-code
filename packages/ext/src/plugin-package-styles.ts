@@ -1,8 +1,8 @@
 import type { Plugin } from "@opencode/plugin"
-import { unwatchFile, watchFile } from "node:fs"
+import { watchRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import { dirname, join } from "node:path"
-import { pluginInstructionDefinition } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-conversion.mjs"
-import { renderPluginText } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-package"
+import { pluginInstructionDefinition } from "@codepuppy/kernel"
+import { renderPluginText } from "@codepuppy/kernel"
 import { pluginDataDirectory, publicPluginOption } from "../../ui-mac/src/shared/installed-plugin-settings"
 import { PACKAGE_OUTPUT_STYLE_ID, renderWrapper } from "./context-injection"
 import { readPackageAllowSet } from "./gen-skill-paths"
@@ -122,7 +122,6 @@ export async function registerPackageStyles(
   // Closing or removing a package withdraws every session's choice of its styles at once, and the remembered choice
   // once it is enabled nowhere, so turning it back on does not revive an old choice; an update keeps both.
   // Same membership file and cadence as invocation revocation.
-  const membership = join(input.root, "skills-enabled.json")
   const withdraw = async () => {
     const remembered = await context.storage.get(REMEMBERED)
     if (remembered !== undefined && !chosen(enabledAnywhere(), remembered)) await context.storage.remove(REMEMBERED)
@@ -138,8 +137,7 @@ export async function registerPackageStyles(
     }
   }
   const changed = () => void withdraw().catch((cause) => input.log("runtime-failed: output style withdrawal: " + String(cause)))
-  watchFile(membership, { interval: 100, persistent: false }, changed)
-  return { dispose: () => unwatchFile(membership, changed) }
+  return { dispose: watchRuntimeSnapshot(input.root, changed, input.log) }
 }
 
 /** The active style a session's stored choice names, if any. */

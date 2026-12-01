@@ -66,3 +66,6 @@ export type TxStageNonAuthorizeWire =
   | "switch"
   | "post-switch-probe"
   | "receipt-commit"
+
+/** Validate capability identifiers at main admission boundaries. */
+export function isSafeCapability(value: unknown): value is string { return typeof value === "string" && /^[a-z][a-z0-9:._-]{0,63}$/i.test(value) }

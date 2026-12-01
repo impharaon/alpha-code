@@ -31,38 +31,11 @@ const MAIN_ONLY_SITES = [
   "packages/ext/src/policy/store.ts\trenameSync\tfile",
   "packages/ext/src/policy/store.ts\trenameSync\ttmp",
   "packages/ext/src/policy/store.ts\twriteFileSync\ttmp",
-  "packages/ui-mac/src/main/codepuppy-installs.ts\tmkdirSync\troot",
-  "packages/ui-mac/src/main/codepuppy-installs.ts\trenameSync\tfile",
   "packages/ui-mac/src/main/codepuppy-secret-files.ts\tchmodSync\tdir",
   "packages/ui-mac/src/main/codepuppy-secret-files.ts\tmkdirSync\tdir",
   "packages/ui-mac/src/main/codepuppy-secret-files.ts\topenSync\tfile",
   "packages/ui-mac/src/main/codepuppy-secret-files.ts\trmSync\tfile",
   "packages/ui-mac/src/main/codepuppy-secret-files.ts\trmSync\tpath.join(dir, leftover)",
-  "packages/ui-mac/src/main/engine-explicit-config.ts\tchmodSync\tengineConfigDirectory",
-  "packages/ui-mac/src/main/engine-explicit-config.ts\tmkdirSync\tdir",
-  "packages/ui-mac/src/main/engine-explicit-config.ts\tmkdirSync\tengineConfigDirectory",
-  "packages/ui-mac/src/main/engine-explicit-config.ts\tmkdirSync\tpath.dirname(input.userConfig)",
-  "packages/ui-mac/src/main/engine-explicit-config.ts\trmSync\tengineModelsPath(input.userDataPath)",
-  "packages/ui-mac/src/main/engine-explicit-config.ts\trmSync\tlegacyExplicit",
-  "packages/ui-mac/src/main/engine-explicit-config.ts\trmSync\tmodelsPath",
-  "packages/ui-mac/src/main/engine-global-config.ts\tmkdirSync\tdirname(target)",
-  "packages/ui-mac/src/main/engine-global-config.ts\tmkdirSync\tjoin(staging, name)",
-  "packages/ui-mac/src/main/engine-global-config.ts\tmkdirSync\tstaging",
-  "packages/ui-mac/src/main/engine-global-config.ts\trenameSync\tprevious",
-  "packages/ui-mac/src/main/engine-global-config.ts\trenameSync\tstaging",
-  "packages/ui-mac/src/main/engine-global-config.ts\trenameSync\ttarget",
-  "packages/ui-mac/src/main/engine-global-config.ts\trmSync\tprevious",
-  "packages/ui-mac/src/main/engine-global-config.ts\trmSync\tstaging",
-  "packages/ui-mac/src/main/ext-receipt-v2.ts\tmkdirSync\troot",
-  "packages/ui-mac/src/main/ext-receipt-v2.ts\trenameSync\tfile",
-  "packages/ui-mac/src/main/ext-receipt-v2.ts\tunlinkSync\tfile",
-  "packages/ui-mac/src/main/ext-receipt-v2.ts\twriteFileSync\tevidence",
-  "packages/ui-mac/src/main/sovereignty-migration.ts\tlinkSync\ttemporary",
-  "packages/ui-mac/src/main/sovereignty-migration.ts\tmkdirSync\tdirname(file)",
-  "packages/ui-mac/src/main/sovereignty-migration.ts\tmkdirSync\tjoin(staging, name)",
-  "packages/ui-mac/src/main/sovereignty-migration.ts\tmkdirSync\ttarget",
-  "packages/ui-mac/src/main/sovereignty-migration.ts\topenSync\tactual",
-  "packages/ui-mac/src/main/sovereignty-migration.ts\tunlinkSync\ttemporary"
 ]
 
 /** 一个源文件从某个模块拿到的值绑定(静态 import 与 `await import()` 的解构;整块拿 = "*";type-only 不算)。 */
@@ -118,8 +91,10 @@ describe("I2:main-only 写者在 sidecar 闭包里没有调用方", () => {
       for (const name of names) if (writers.has(name)) offenders.push(`${rel}: ${name}`)
     }
     expect(offenders).toEqual([])
-    // 手段是活的:注入模块确实从那里拿路径函数(拿到的只有读的)
-    expect(importers).toContain("packages/ui-mac/src/main/codepuppy-config-injection.ts")
+    // Projection writers are outside the child import graph; injection imports only pure inputs.
+    expect(importers).toEqual([])
+    expect(closure).not.toContain("packages/ui-mac/src/main/engine-explicit-config.ts")
+    expect(valueImports("packages/ui-mac/src/main/codepuppy-config-injection.ts", /(^|\/)engine-config-inputs(\.ts)?$/).names.sort()).toEqual(["disabledPackageComponents", "engineModelsPath", "explicitConfigPath"])
   })
 
   // 片 ③(DESIGN §4.5、§4.7;措辞经编排器接受):§4.5 冻结的缺省写者(CLI 与单测用)就在 resolver.ts 里直接调这两个写者,而 resolver.ts 在闭包里 ——
@@ -142,7 +117,7 @@ describe("I2:main-only 写者在 sidecar 闭包里没有调用方", () => {
     expect(importers).toContain("packages/ext/src/policy/identity.ts")
   })
 
-  test("闭包里对安装账本的读只有三处,都带 sideEffectFree: true(不写证据文件);闭包里没有文件拿到账本模块别的值", () => {
+  test("闭包里旧账本读取点逐步退役,只读点仍显式声明,都带 sideEffectFree: true(不写证据文件);闭包里没有文件拿到账本模块别的值", () => {
     const reads = new Set(["readPackageLedgerStateV1", "readLedgerV2"])
     const calls: string[] = []
     const offenders: string[] = []
@@ -163,8 +138,14 @@ describe("I2:main-only 写者在 sidecar 闭包里没有调用方", () => {
     }
     expect(offenders).toEqual([])
     // #1776 AC-13/14(cab63d0820):注入模块按账本把插件包的 MCP 定义中和成模板,直到 main 收敛时才绑定;同样只读、sideEffectFree。
-    expect(calls.sort()).toEqual(["packages/ui-mac/src/main/codepuppy-config-injection.ts: readPackageLedgerStateV1", "packages/ui-mac/src/main/engine-explicit-config.ts: readPackageLedgerStateV1", "packages/ui-mac/src/main/ext-disabled-injection.ts: readLedgerV2"])
+    expect(calls).toEqual([])
+    expect(valueImports("packages/ui-mac/src/main/codepuppy-config-injection.ts", /(^|\/)extension-runtime-snapshot-read(\.ts)?$/).names).toEqual(["readRuntimeSnapshot"])
   })
+  test("sidecar closure never imports the package database owner or its main service", () => {
+    const owners = closure.flatMap(rel => valueImports(rel, /(?:^|\/)packages-store(?:\/(?:index|service))?(?:\.ts)?$/).names.map(name => `${rel}: ${name}`))
+    expect(owners).toEqual([])
+  })
+
 })
 
 describe("AC3 登记簿 == 扫描(生产源码)", () => {

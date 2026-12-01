@@ -17,6 +17,7 @@ import { readAppliedByokCatalog } from "./codepuppy-live-allowlist"
 import { byokOutputCaps } from "./byok-adapters"
 import { platformLimits } from "./platform-config"
 import { endpointRouteRef, endpointRouteSelection } from "./codepuppy-endpoints"
+import { layoutPaths } from "./user-data-layout"
 
 export type CodePuppyBootstrapInput = {
   userDataPath: string
@@ -90,6 +91,7 @@ export function buildCodePuppyBootstrap(input: CodePuppyBootstrapInput): CodePup
     paths: {
       userData: input.userDataPath,
       globalRoot: input.globalRoot,
+      runtimeSnapshot: layoutPaths(input.userDataPath).runtimeSnapshot,
       ...(escapeHatch ? {} : { userConfig: input.userConfig }),
       initialDirectory: input.initialDirectory,
       database: input.databasePath,

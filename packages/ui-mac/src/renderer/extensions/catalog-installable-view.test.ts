@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { createMemo } from "solid-js"
-import { toV1Receipt, type InstallRecordV2 } from "../../main/ext-receipt-v2"
+import type { InstallRecordV2 } from "../../shared/installed-package-view"
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
 import { CURATION_ASSET_NAMESPACE, CURATION_SCHEMA_ID, decodeEntryCuration, INTAKE_PROVENANCE_SCHEMA_ID } from "../../shared/catalog-curation"
 import type { Catalog, CatalogEntry } from "./catalog-types"
@@ -309,12 +309,8 @@ describe("alpha-web#255 old-cache installable view", () => {
       new Bun.Transpiler({ loader: "ts" }).transformSync(lookup + "\n" + projection) + "return installedAll()",
     )
     // Mutation of the real D5 installed record: same ledger shape, archived GitHub identity.
-    const receipt = toV1Receipt({
-      ...installedRecord,
-      id: github.id,
-      name: github.name,
-      kind: "mcp",
-    } as InstallRecordV2)
+    const receipt = { id: "mcp:github", type: "mcp" as const, name: "github", scope: "global" as const, origin: "catalog" as const, installedAt: installedRecord.installedAt, version: installedRecord.version, files: installedRecord.files }
+
     const rows = installed(
       () => old,
       { store: { receipts: [receipt], projectReceipts: [], mcp: {} } },

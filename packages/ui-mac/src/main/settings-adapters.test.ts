@@ -1,7 +1,7 @@
 import { createLayerStore } from "./layer-store"
 import { layoutPaths } from "./user-data-layout"
 import { SETTINGS_STORE, UPDATER_STORE, NEW_LAYOUT_SEEDED_KEY, CLOUD_PENDING_RUNS_KEY } from "./store-keys"
-import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import {
   closeSync,
   existsSync,
@@ -18,8 +18,8 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
-import type { CasGcRoundInput, CasGcRoundSummary } from "./ext-cas-gc"
-import type { CasGcSchedulerConfig } from "./ext-cas-gc-scheduler"
+import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
+
 import { createExtensionStorageAdapter, createSettingsAdapter } from "./settings-adapters"
 import { writeFileDurableAtomicSync, type DurableAtomicFileSystem } from "./settings-durable-writer"
 import { CODEPUPPY_SETTINGS_DEFAULTS, type CodePuppySettings } from "../shared/settings-adapters"
@@ -659,145 +659,45 @@ test("layer stores preserve Settings siblings and route one-time flags and rende
   } finally { rmSync(userData, { recursive: true, force: true }) }
 })
 
-const gcConfig: CasGcSchedulerConfig = {
-  casBaseRoot: "/alpha",
-  envRoots: ["/alpha/env/dev", "/alpha/env/prod", "/alpha/env/beta"],
-  seedLockPaths: ["/app/seed.lock.json"],
-  graceMs: 21_600_000,
-  dryRun: false,
-  initialDelayMs: 300_000,
-  intervalMs: 86_400_000,
-}
-
-const summary = (overrides: Partial<CasGcRoundSummary> = {}): CasGcRoundSummary => ({
-  ok: true,
-  dryRun: true,
-  marked: 7,
-  blobsTotal: 11,
-  sweepableCount: 4,
-  sweptCount: 0,
-  keptByGrace: 2,
-  warningCount: 1,
-  ...overrides,
-})
-
 describe("extension storage typed adapter", () => {
-  test("inspect uses dry-run and returns the exact aggregate whitelist", async () => {
-    const inputs: CasGcRoundInput[] = []
-    const adapter = createExtensionStorageAdapter(gcConfig, (input) => {
-      inputs.push(input)
-      return Promise.resolve({
-        ...summary(),
-        digest: "a".repeat(64),
-        swept: ["/alpha/cas/v1/sha256/aa/secret"],
-        warnings: ["secret warning detail"],
-      } as CasGcRoundSummary & { digest: string; swept: string[]; warnings: string[] })
-    })
+  let userData: string
+  let ledger: ReturnType<typeof packageStoreFixture>
+  beforeEach(() => { userData = mkdtempSync(join(tmpdir(), "ledger-storage-")); ledger = packageStoreFixture(userData) })
+  afterEach(async () => { await ledger.close(); rmSync(userData, { recursive: true, force: true }) })
+
+  test("inspection reports only aggregate live and unreferenced tree counts", async () => {
+    await seedInstalledPackage({ id: "created:storage-live", kind: "agent", name: "storage-live" }, userData)
+    mkdirSync(join(ledger.paths.runtime, "a".repeat(64)), { recursive: true })
+    const adapter = createExtensionStorageAdapter(userData)
     expect(adapter.snapshot()).toEqual({ state: "not-run", result: null })
     const result = await adapter.inspect()
-    expect(inputs).toEqual([
-      {
-        casBaseRoot: gcConfig.casBaseRoot,
-        envRoots: gcConfig.envRoots,
-        seedLockPaths: gcConfig.seedLockPaths,
-        graceMs: gcConfig.graceMs,
-        dryRun: true,
-      },
-    ])
-    expect(Object.keys(result).sort()).toEqual(
-      ["code", "blobsTotal", "sweepableCount", "sweptCount", "keptByGrace", "warningCount"].sort(),
-    )
-    expect(result).toEqual({
-      code: "ok",
-      blobsTotal: 11,
-      sweepableCount: 4,
-      sweptCount: 0,
-      keptByGrace: 2,
-      warningCount: 1,
-    })
-    expect(JSON.stringify(result)).not.toContain("digest")
-    expect(JSON.stringify(result)).not.toContain("/alpha/")
-    expect(JSON.stringify(result)).not.toContain("warnings")
-    expect(JSON.stringify(result)).not.toContain("marked")
-    expect(JSON.stringify(result)).not.toContain("dryRun")
+    expect(result).toEqual({ code: "ok", blobsTotal: 2, sweepableCount: 1, sweptCount: 0, keptByGrace: 0, warningCount: 0 })
     expect(adapter.snapshot()).toEqual({ state: "ready", result })
+    expect(JSON.stringify(result)).not.toContain(userData)
+    expect(existsSync(join(ledger.paths.runtime, "a".repeat(64)))).toBe(true)
+    const collected = await adapter.collect()
+    expect(collected).toMatchObject({ code: "ok", sweptCount: 1 })
+    expect(existsSync(join(ledger.paths.runtime, "a".repeat(64)))).toBe(false)
   })
 
-  test("collect uses the same worker with dryRun=false and reports only aggregate deletion count", async () => {
-    const inputs: CasGcRoundInput[] = []
-    const adapter = createExtensionStorageAdapter(gcConfig, (input) => {
-      inputs.push(input)
-      return Promise.resolve(summary({ dryRun: false, sweptCount: 4 }))
-    })
-    const result = await adapter.collect()
-    expect(inputs[0]?.dryRun).toBe(false)
-    expect(result).toEqual({
-      code: "ok",
-      blobsTotal: 11,
-      sweepableCount: 4,
-      sweptCount: 4,
-      keptByGrace: 2,
-      warningCount: 1,
-    })
+  test("collection joins the ledger queue and overlapping requests report busy", async () => {
+    const held = Promise.withResolvers<void>()
+    const queued = ledger.store.mutate("set-state", () => held.promise, () => ({ value: undefined, afterCommit: [] }))
+    const adapter = createExtensionStorageAdapter(userData)
+    const collecting = adapter.collect()
+    expect(adapter.snapshot().state).toBe("collecting")
+    expect(await adapter.inspect()).toMatchObject({ code: "busy" })
+    held.resolve()
+    await queued
+    expect(await collecting).toMatchObject({ code: "ok" })
   })
 
-  test("GC reasons map to stable codes without leaking reason, path or secret", async () => {
-    const failed = createExtensionStorageAdapter(gcConfig, () =>
-      Promise.resolve(summary({ ok: false, reason: "seed lock invalid /Users/alice/token-secret" })),
-    )
-    const failedResult = await failed.inspect()
-    expect(failedResult.code).toBe("fail-closed")
-    expect(JSON.stringify(failedResult)).not.toContain("/Users/")
-    expect(JSON.stringify(failedResult)).not.toContain("token-secret")
-
-    const busy = createExtensionStorageAdapter(gcConfig, () =>
-      Promise.resolve(summary({ ok: false, reason: "CAS lock busy: held by /home/alice" })),
-    )
-    expect((await busy.collect()).code).toBe("busy")
-
-    const transactionBusy = createExtensionStorageAdapter(gcConfig, () =>
-      Promise.resolve(summary({ ok: false, reason: "transaction in flight at /x — GC skipped (mutual exclusion)" })),
-    )
-    expect((await transactionBusy.collect()).code).toBe("busy")
-
-    const misleadingPath = createExtensionStorageAdapter(gcConfig, () =>
-      Promise.resolve(summary({ ok: false, reason: "seed identity invalid at /Users/lock busy/root" })),
-    )
-    expect((await misleadingPath.inspect()).code).toBe("fail-closed")
-  })
-
-  test("worker failure returns a stable zeroed result", async () => {
-    const adapter = createExtensionStorageAdapter(gcConfig, () =>
-      Promise.reject(new Error("worker crashed at /Users/alice token=secret")),
-    )
-    const result = await adapter.inspect()
-    expect(result).toEqual({
-      code: "worker-failed",
-      blobsTotal: 0,
-      sweepableCount: 0,
-      sweptCount: 0,
-      keptByGrace: 0,
-      warningCount: 0,
-    })
-    expect(JSON.stringify(result)).not.toContain("/Users/")
-    expect(JSON.stringify(result)).not.toContain("secret")
-  })
-
-  test("snapshot exposes running state and a concurrent trigger gets busy without spawning another round", async () => {
-    let finish: ((value: CasGcRoundSummary) => void) | undefined
-    let rounds = 0
-    const adapter = createExtensionStorageAdapter(gcConfig, () => {
-      rounds++
-      return new Promise((resolve) => {
-        finish = resolve
-      })
-    })
-    const inspecting = adapter.inspect()
-    expect(adapter.snapshot()).toEqual({ state: "checking", result: null })
-    expect((await adapter.collect()).code).toBe("busy")
-    expect(rounds).toBe(1)
-    finish?.(summary())
-    expect((await inspecting).code).toBe("ok")
-    expect(adapter.snapshot().state).toBe("ready")
+  test("inspection errors produce a fail-closed aggregate without exposing paths", async () => {
+    const failure = spyOn(ledger.store, "read").mockImplementation(() => { throw Error(userData) })
+    try {
+      const result = await createExtensionStorageAdapter(userData).inspect()
+      expect(result).toMatchObject({ code: "fail-closed" })
+      expect(JSON.stringify(result)).not.toContain(userData)
+    } finally { failure.mockRestore() }
   })
 })

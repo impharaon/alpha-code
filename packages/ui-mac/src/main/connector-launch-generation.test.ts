@@ -8,7 +8,7 @@ import { parseCodePuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 import type { PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
 import pins from "../../resources/pinned-files.json"
 import { writeLauncherFixture } from "../../test-component/connector-launcher-fixture"
-import { addReceipt } from "./codepuppy-installs"
+import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 import { forkLauncherAuthority, openConnectorLaunchMain } from "./connector-launch-generation"
 import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
 import { createConnectorLaunchState } from "./connector-launch-state"
@@ -16,13 +16,17 @@ import { hostLauncherPlatform } from "./connector-launchers"
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 
 const roots: string[] = []
+let ledger: ReturnType<typeof packageStoreFixture>
+let currentUserData = ""
 const saved = process.env.CODEPUPPY_GLOBAL_DIR
 beforeEach(() => {
   const global = realpathSync(mkdtempSync(join(tmpdir(), "launch-generation-global-")))
   roots.push(global)
-  process.env.CODEPUPPY_GLOBAL_DIR = global
+  ledger = packageStoreFixture(global)
+  currentUserData = global
 })
-afterEach(() => {
+afterEach(async () => {
+  await ledger.close()
   if (saved === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
   else process.env.CODEPUPPY_GLOBAL_DIR = saved
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
@@ -65,7 +69,8 @@ test.skipIf(!platform)("main answers the sidecar host with this authority's asse
   const f = await fixture()
   const authority = forkLauncherAuthority(f.input)!
   const card = { id: "mcp:git", type: "mcp", name: "git", displayName: "Git", description: "", source: "official", category: "dev", version: "1.0.0", installSpec: { kind: "mcp", mcpType: "local", command: ["uvx", "mcp-server-git"], runtimeDep: ["uv", "git", "docker-for-this-test"] } } as CatalogEntry
-  expect(addReceipt(process.env.CODEPUPPY_GLOBAL_DIR!, { id: "mcp:git", name: "git", type: "mcp", scope: "global", version: "1.0.0", installedAt: "2026-11-27T00:00:00.000Z", origin: "catalog" }).ok).toBe(true)
+  await seedInstalledPackage({ id: "mcp:git", kind: "mcp", name: "git", version: "1.0.0", origin: "catalog", leaf: { type: "local", command: ["uvx", "mcp-server-git"] } }, currentUserData)
+
   const launches = createConnectorLaunchState("2", { retry: async () => ({ ok: true }), diagnostic: async () => ({ ok: false, error: "unavailable" }), openNetworkApproval: async () => ({ ok: false, error: "unavailable" }), chooseWorkspace: async () => ({ ok: false, error: "unavailable" }) })
   let toSidecar: (message: unknown) => void = () => {}
   const main = openConnectorLaunchMain({ sidecarGeneration: "2", authority, launches, catalogs: () => [{ entries: [card], version: "catalog-1" }], proxyPort: 4433, post: (message) => queueMicrotask(() => toSidecar(structuredClone(message))) })
@@ -102,18 +107,16 @@ test.skipIf(!platform)("main answers the sidecar host with this authority's asse
 // 「需要填写密钥」; a concrete download failure stays what it was; saving the file clears the need.
 test("main's secret facts refine only an unclassified failure", async () => {
   const { connectorSecretNeed } = await import("./connector-secret-needs")
-  const { mcpPluginTargetPath } = await import("./ext-config")
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "launch-generation-secret-"))); roots.push(root)
-  const secret = join(root, "GITHUB_PERSONAL_ACCESS_TOKEN")
-  mkdirSync(join(mcpPluginTargetPath(), ".."), { recursive: true })
-  writeFileSync(mcpPluginTargetPath(), JSON.stringify({ mcp: { github: { type: "local", command: ["npx", "-y", "@modelcontextprotocol/server-github"], environment: { GITHUB_PERSONAL_ACCESS_TOKEN: `{file:${secret}}`, MODE: "read" } } } }))
-  expect(connectorSecretNeed("github")).toEqual({ fields: ["GITHUB_PERSONAL_ACCESS_TOKEN"] })
+  const { installCustomMcp } = await import("./packages-store/custom")
+  expect(await installCustomMcp(currentUserData,"github",{type:"local",command:["npx","-y","@modelcontextprotocol/server-github"],environment:{GITHUB_PERSONAL_ACCESS_TOKEN:"fixture-token",MODE:"read"}},["GITHUB_PERSONAL_ACCESS_TOKEN"])).toMatchObject({ok:true})
+  const secret=ledger.store.read(db=>String(db.prepare("SELECT credential_path FROM package_secrets").get()!.credential_path))
+  rmSync(secret)
+  expect(connectorSecretNeed("github")).toMatchObject({fields:["GITHUB_PERSONAL_ACCESS_TOKEN"]})
   const f = await fixture()
   const launches = createConnectorLaunchState("2", { retry: async () => ({ ok: true }), diagnostic: async () => ({ ok: false, error: "unavailable" }), openNetworkApproval: async () => ({ ok: false, error: "unavailable" }), chooseWorkspace: async () => ({ ok: false, error: "unavailable" }) })
   const main = openConnectorLaunchMain({ sidecarGeneration: "2", authority: forkLauncherAuthority(f.input)!, launches, catalogs: () => [], proxyPort: undefined, post: () => {} })
   const failed = (server: string, failure: object) => ({ type: "codepuppy.connector-launch.changed", snapshot: { identity: { directory: f.root, server, attempt: `a-${server}` }, sidecarGeneration: "2", sequence: 1, state: { phase: "failed", failure, diagnostic: `a-${server}` } } })
   main.receive(failed("github", { kind: "unknown", detail: "401 Bad credentials" }))
-  writeFileSync(mcpPluginTargetPath(), JSON.stringify({ mcp: { github: { type: "local", command: ["npx"], environment: { GITHUB_PERSONAL_ACCESS_TOKEN: `{file:${secret}}` } }, fetch: { type: "local", command: ["uvx"], environment: { KEY: `{file:${secret}}` } } } }))
   main.receive(failed("fetch", { kind: "download", detail: "ECONNREFUSED" }))
   const rows = await launches.api.list(f.root)
   expect(rows.find((row) => row.identity.server === "github")?.state).toMatchObject({ failure: { kind: "secret", fields: ["GITHUB_PERSONAL_ACCESS_TOKEN"] } })

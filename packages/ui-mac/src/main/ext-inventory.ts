@@ -1,3 +1,5 @@
+import { installedPackages } from "./packages-store/queries"
+import { packagesStore, packagesStoreDegradedReason } from "./packages-store/service"
 // ext-inventory — REQ-103 slice 1(#195):Hub BuiltinPolicy 的主进程只读聚合面。
 //
 // 单一只读查询:输入 = 既有真源(已验 catalog 条目 + packaged seed 视图 + v2/v1 安装账本 +
@@ -20,24 +22,11 @@
 import type { InstallReceipt } from "../preload/types"
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { officeAdvisoryFor } from "../shared/office-advisories"
-import {
-  ownershipFromCatalogEntry,
-  ownershipFromInstall,
-  ownershipFromSeedAsset,
-  type CatalogTrustChannel,
-  type OwnershipDims,
-} from "../shared/ext-ownership"
-import {
-  deriveActivation,
-  deriveAvailability,
-  deriveHealth,
-  type ActivationState,
-  type AvailabilityView,
-  type HealthView,
-} from "../shared/ext-states"
-import { readLedgerV2, type InstallRecordV2 } from "./ext-receipt-v2"
-import { grantKeyFor, readCapabilityGrant } from "./ext-capability-grants"
-import { readPackagedSeed } from "./ext-seed"
+import { ownershipFromCatalogEntry, ownershipFromInstall, ownershipFromSeedAsset, type CatalogTrustChannel, type OwnershipDims } from "../shared/ext-ownership"
+import { deriveActivation, deriveAvailability, deriveHealth, type ActivationState, type AvailabilityView, type HealthView } from "../shared/ext-states"
+import type { InstallRecordV2 } from "../shared/installed-package-view"
+import { readLedgerV2 } from "./packages-store/queries"
+
 import { codepuppyRoot } from "./codepuppy-workdir"
 
 // ── 输入(现有真源的已解码形状)─────────────────────────────────────────────────────────────────
@@ -56,14 +45,14 @@ export type InventoryLedgerInput = {
   records: InstallRecordV2[]
   v1Only: InstallReceipt[]
   warnings: string[]
-  /** REQ-103(#392)能力授权账(`ext-store/<key>/grants.json`,#348 committed 落账)的只读快照,
+  /** REQ-103(#392)当前清单摘要绑定的 SQLite 能力授权只读视图,
    *  按事务 item key(`<kind>--<name>`)索引。缺省 = 采集方没读(行不出 granted 字段,消费方如实
    *  呈现无记录)。 */
   grants?: Record<string, InventoryGrantView>
 }
 
 /** #392:授权记录只读视图(CapabilityGrant 的展示子集 —— 不透传 manifestDigest,详情页用不到)。 */
-export type InventoryGrantView = { capabilities: string[]; grantedAt: string; txId: string }
+export type InventoryGrantView = { capabilities: string[]; grantedAt: string }
 
 export type InventorySources = {
   catalog: InventoryCatalogInput | null
@@ -95,6 +84,7 @@ export type InventoryRow = {
 }
 
 export type ExtInventory = {
+  error?: { code: import("./packages-store").PackagesStoreError["code"]; message: string }
   catalogVersion: string | null
   catalogChannel: CatalogTrustChannel | null
   rows: InventoryRow[]
@@ -130,7 +120,7 @@ export function aggregateInventory(sources: InventorySources): ExtInventory {
       const entry = catalogById.get(record.id)
       const advisory = officeAdvisoryFor({ id: record.id, name: record.name })
       // #392:授权账 join —— key = 事务 item key(`<kind>--<name>`,写账与卸载清账同一构造)。
-      const granted = ledger.grants?.[grantKeyFor(record.kind, record.name)]
+      const granted = ledger.grants?.[record.kind + "--" + record.name]
       rows.push({
         id: record.id,
         name: record.name,
@@ -243,33 +233,28 @@ export function collectInventory(opts: CollectInventoryOpts): ExtInventory {
   return collectInventoryWithWarnings(opts, [])
 }
 
-/** #392:逐账本 record 读授权账(纯读;readCapabilityGrant 对坏 key/坏 JSON 返回 null = 如实无记录)。
- *  只读账本里在册的 key —— 不枚举 ext-store,孤儿 grant 文件不进读面(它属于卸载失败的修复路径)。 */
-function collectGrantViews(root: string, records: InstallRecordV2[]): Record<string, InventoryGrantView> {
+/** Read grants only for current installed identities and their current manifest. */
+function collectGrantViews(_root: string, records: InstallRecordV2[]): Record<string, InventoryGrantView> {
   const grants: Record<string, InventoryGrantView> = {}
   for (const record of records) {
-    const key = grantKeyFor(record.kind, record.name)
-    const grant = readCapabilityGrant(root, key)
-    if (grant) grants[key] = { capabilities: grant.capabilities, grantedAt: grant.grantedAt, txId: grant.txId }
+    const pkg = installedPackages().find(pkg => (record.scope.kind === "global" ? pkg.scope === "global" : pkg.scope !== "global" && pkg.scope.project === record.scope.projectPath) && (pkg.manifest.id === record.id || pkg.entries.some(item => item.hostName === record.name && item.entry.kind === record.kind)))
+    if (!pkg) continue
+    const rows = packagesStore().read(db => db.prepare("SELECT capability,granted_at FROM grants WHERE pkg = ? AND manifest_digest = ?").all(pkg.pkg, pkg.digest).filter(row => pkg.grants.includes(String(row.capability))))
+    if (rows.length) grants[record.kind + "--" + record.name] = { capabilities: rows.map(row => String(row.capability)), grantedAt: String(rows[0]!.granted_at) }
   }
   return grants
 }
 
 function collectInventoryWithWarnings(opts: CollectInventoryOpts, priorWarnings: string[]): ExtInventory {
+  const degraded = packagesStoreDegradedReason()
+  if (degraded) return { catalogVersion: null, catalogChannel: null, rows: [], warnings: ["扩展记录无法读取"], error: { code: degraded.code, message: "扩展记录无法读取" } }
   const warnings: string[] = [...priorWarnings]
 
-  let seedAssets: InventorySeedAsset[] = []
-  if (opts.seedDir) {
-    const seed = readPackagedSeed(opts.seedDir, opts.platformToken ? { platformToken: opts.platformToken } : {})
-    if (seed.ok) {
-      seedAssets = seed.seed.assets.map((a) => ({ id: a.id, type: a.type, source: a.source, platformCompatible: a.platformCompatible }))
-    } else {
-      warnings.push(`packaged seed unavailable: ${seed.error}`)
-    }
-  }
+  const seedAssets: InventorySeedAsset[] = []
 
   const ledgers: InventoryLedgerInput[] = []
   const globalLedger = readLedgerV2(opts.globalRoot)
+  globalLedger.records = globalLedger.records.filter(record => record.scope.kind === "global")
   ledgers.push({
     scope: "global",
     records: globalLedger.records,
@@ -284,6 +269,7 @@ function collectInventoryWithWarnings(opts: CollectInventoryOpts, priorWarnings:
       warnings.push(`project ledger skipped: invalid project root ${opts.projectDir} (fail closed)`)
     } else {
       const projectLedger = readLedgerV2(projectRoot)
+      projectLedger.records = projectLedger.records.filter(record => record.scope.kind === "project" && record.scope.projectPath === opts.projectDir)
       ledgers.push({
         scope: "project",
         records: projectLedger.records,

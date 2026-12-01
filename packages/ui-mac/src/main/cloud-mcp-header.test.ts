@@ -1,3 +1,5 @@
+import { packageEngineDocument } from "./packages-store/projections"
+import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 // `#1195`(REQ-144 T2):云 MCP 凭证通道的**形状闸**。
 //
 // 凭证 = 登录铸的 `mcp_access` token(alpha-web T1 顶层 `mcp_access_token`),经 A6
@@ -191,18 +193,22 @@ describe("`#1195` 生产注入面", () => {
 
   // `#1667`:注入不再从继承的 OPENCODE_CONFIG_CONTENT 起步(引擎也不读它),第三方定义只可能来自配置文件或 main 才写得了的真源;
   // 这里用真源里的一条第三方远程 server(自带 headers)钉住同一件事:分叉只在 cloud 一格,第三方条目不带我们的凭证引用。
-  test("③ AC3:第三方 MCP 定义逐字节照真源注入 —— 分叉只在 cloud 一格", () => {
-    const truthFile = path.join(tmp, "codepuppy-state", "mcp-servers", "dev.json")
-    process.env.CODEPUPPY_GLOBAL_DIR = path.join(tmp, "codepuppy-state", "env", "dev")
-    fs.mkdirSync(path.dirname(truthFile), { recursive: true })
-    fs.writeFileSync(truthFile, JSON.stringify({ v: 1, servers: [{ name: "partner", url: "https://partner.example/mcp", headers: { "X-Partner": "p" } }] }))
+  test("③ AC3:第三方 MCP 定义逐字节照真源注入 —— 分叉只在 cloud 一格", async () => {
+    const ledger = packageStoreFixture(userData)
+    try {
+      await seedInstalledPackage({ id: "mcp:partner", kind: "mcp", name: "partner", leaf: { type: "remote", url: "https://partner.example/mcp", headers: { "X-Partner": "p" } } }, userData)
 
-    expect(inject().ok).toBe(true)
+      expect(inject().ok).toBe(true)
 
-    const mcp = injectedMcp()
-    expect(mcp.partner).toEqual({ type: "remote", url: "https://partner.example/mcp", headers: { "X-Partner": "p" } })
-    expect(JSON.stringify(mcp.codepuppy)).toContain("CODEPUPPY_MCP_TOKEN")
-    expect(JSON.stringify(mcp.partner)).not.toContain("CODEPUPPY_MCP_TOKEN")
+      const mcp = injectedMcp()
+      // The base content withholds installed MCPs; the main-owned explicit layer carries their definition.
+      expect(mcp.partner).toEqual({ type: "remote", url: "http://127.0.0.1:1/codepuppy-mcp-disabled", disabled: true, oauth: false })
+      const projected = packageEngineDocument(userData, "global") as { mcp: { servers: Record<string, unknown> } }
+      expect(projected.mcp.servers.partner).toEqual({ type: "remote", transport: "http", url: "https://partner.example/mcp", headers: { "X-Partner": "p" } })
+      expect(JSON.stringify(projected.mcp.servers.partner)).not.toContain("CODEPUPPY_MCP_TOKEN")
+      expect(JSON.stringify(mcp.codepuppy)).toContain("CODEPUPPY_MCP_TOKEN")
+      expect(JSON.stringify(mcp.partner)).not.toContain("CODEPUPPY_MCP_TOKEN")
+    } finally { await ledger.close() }
   })
 
   // ── kill-switch 的最终一跳:真 installCloudMcp(生产件本体)────────────────────────────

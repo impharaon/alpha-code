@@ -77,10 +77,11 @@ test("index.ts calls runBootDanglingSweep outside every TEST_ONBOARDING skip", (
   const skipBodies = bracedIfBodies(source, "if (!TEST_ONBOARDING)")
   expect(skipBodies.length).toBeGreaterThan(0)
 
+  expect(source).not.toContain("reconcileEngineConfigTruth")
+  expect(source).not.toContain("reconcileDesiredStateAtBoot")
+
   const mustStaySkipped = [
     "reconcileFactorySkills",
-    "reconcileEngineConfigTruth",
-    "reconcileDesiredStateAtBoot",
     "runGlobalEcosystemGate",
   ]
   for (const symbol of mustStaySkipped) {
@@ -91,6 +92,7 @@ test("index.ts calls runBootDanglingSweep outside every TEST_ONBOARDING skip", (
   }
 
   for (const block of skipBodies) {
+    expect(block.body.includes("initializePackagesStore")).toBe(false)
     expect(block.body.includes("runBootDanglingSweep")).toBe(false)
     expect(block.body.includes('phase: "boot"')).toBe(false)
   }
@@ -111,9 +113,22 @@ test("OPENCODE_TEST_ONBOARDING exits before modal on boot enforcement gap (REQ-0
   const source = readFileSync(join(import.meta.dir, "index.ts"), "utf8")
   const gap = source.indexOf("if (bootEnforcementGap)")
   expect(gap).toBeGreaterThan(-1)
-  const onboardingExit = source.indexOf("if (TEST_ONBOARDING)", gap)
-  const showBox = source.indexOf("dialog.showErrorBox", gap)
-  expect(onboardingExit).toBeGreaterThan(gap)
-  expect(onboardingExit).toBeLessThan(showBox)
-  expect(source.slice(onboardingExit, onboardingExit + 200)).toContain("app.exit(1)")
+  const body = source.slice(source.indexOf("{", gap) + 1, matchingClose(source, source.indexOf("{", gap)))
+  expect(body).toContain("if (!TEST_ONBOARDING) dialog.showErrorBox")
+  expect(body.indexOf("app.exit(1)")).toBeGreaterThan(body.indexOf("dialog.showErrorBox"))
+  expect(body).toContain("return")
+
+})
+
+// Wiring layer: the production boot catch must not terminate unrelated app features.
+test("package ledger initialization failure logs degraded mode and continues startup", () => {
+  const source = readFileSync(join(import.meta.dir, "index.ts"), "utf8")
+  const initialize = source.indexOf('initializePackagesStore(app.getPath("userData")')
+  expect(initialize).toBeGreaterThan(0)
+  const catchStart = source.indexOf("catch (cause)", initialize)
+  const brace = source.indexOf("{", catchStart)
+  const body = source.slice(brace + 1, matchingClose(source, brace))
+  expect(body).toContain("logger.error")
+  expect(body).not.toMatch(/app\.exit\s*\(|\breturn\b|\bthrow\b/)
+  expect(source.indexOf("initEndpoints(", brace)).toBeGreaterThan(brace)
 })

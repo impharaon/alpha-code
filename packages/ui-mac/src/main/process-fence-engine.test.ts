@@ -1,3 +1,5 @@
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
+import { layoutPaths } from "./user-data-layout"
 import { resolveEngineStoragePaths } from "./engine-paths"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
 import { readCredentialTable } from "./codepuppy-secret-files"
@@ -55,6 +57,7 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
   let ptyPath = ""
   let driverBundle = ""
   let workerFile = ""
+  let ledger: ReturnType<typeof packageStoreFixture> | undefined
   let electron = ""
   const planLog: string[] = []
   let egressProxy: EgressProxyHandle | undefined
@@ -81,13 +84,13 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
     userData = join(iso, "userData")
     globalRoot = join(iso, "codepuppy-state", "env", "dev")
     for (const d of [home, ws, esc, userData, globalRoot, join(userData, "engine-scratch-cwd")]) mkdirSync(d, { recursive: true })
-    // 生产启动对账在 fork 之前按账本发布允许集;ext 的 MCP 收口读它(读不到即停用一切非云、非项目 MCP,I-11)。
-    const { reconcileSkillsDerivation } = await import("./ext-receipt-v2")
-    expect(reconcileSkillsDerivation(globalRoot)).toEqual({ ok: true })
+    ledger = packageStoreFixture(userData)
+    globalRoot = ledger.paths.engine
+    expect(existsSync(ledger.paths.runtimeSnapshot)).toBe(true)
     // SPEC-engine-config-fence BR-03:显式文件、模型底表与种子由 main 在 fork 前写(驱动扮演 sidecar,只读);启动文档与驱动发布的那一份同形
     const rawEnvironment = { HOME: home, XDG_DATA_HOME: join(home, ".local", "share"), XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config"), XDG_STATE_HOME: userData }
     const storage = resolveEngineStoragePaths({ packaged: false, channel: "dev", env: rawEnvironment, home, userDataPath: userData })
-    const bootstrap = testBootstrap({ globalRoot, userData, extPlugin: extDir, extBundledManifest: join(extDir, "bundled-tools.json"), database: storage.database, engineConfigDirectory: storage.config, engineStorage: storage })
+    const bootstrap = testBootstrap({ globalRoot, userData, userConfig: layoutPaths(userData).config, runtimeSnapshot: layoutPaths(userData).runtimeSnapshot, extPlugin: extDir, extBundledManifest: join(extDir, "bundled-tools.json"), database: storage.database, engineConfigDirectory: storage.config, engineStorage: storage })
     writeEngineConfigForFork(bootstrap, readCredentialTable(credentialLayout({ userDataPath: userData }).tables), normalizeEngineConfigDocument)
     spawnSync("git", ["init", "-q"], { cwd: ws })
     // ③ 生产 .node(现编,烤 buildId)与生产计划器(真试编译)。
@@ -157,6 +160,7 @@ const require = __cjs_mod__.createRequire(import.meta.url);
   }, 180_000)
 
   afterAll(async () => {
+    await ledger?.close()
     await egressProxy?.close()
     for (const e of engines) {
       try {

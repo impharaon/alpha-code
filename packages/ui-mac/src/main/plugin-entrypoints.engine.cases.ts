@@ -1,3 +1,4 @@
+import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 // Real main/sidecar/ext/engine; pinned third-party bytes are only parsed, never executed.
@@ -8,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { dirname, join } from "node:path"
 import { engineSandbox, assertEngineSandboxed } from "../../test-component/engine-sandbox"
 import { publishPluginDataHome } from "./plugin-package-data"
-import { pluginHostName } from "./plugin-package-install"
+import { installedPackages } from "./packages-store/queries"
 import { entrypointsFetch, provenance, verifyEntrySamples } from "../../test-fixtures/plugin-helper/entrypoints/fixture"
 import type { PackageNotRunningV1 } from "../shared/plugin-install"
 import type { Running } from "../../test-component/codepuppy-engine"
@@ -33,6 +34,7 @@ for (const method of ["log", "warn", "error"] as const) console[method] = (...ar
 const TOKEN = "invalid-bc5-local-transport-canary"
 let selectedDirectory = ""
 let root = ""
+let ledgerFixture: ReturnType<typeof import("../../test-component/package-store-fixture").packageStoreFixture>
 let running: Running | undefined
 let model: Awaited<ReturnType<(typeof import("../../test-component/codepuppy-engine"))["scriptedModel"]>>
 let host: ReturnType<(typeof import("../../test-component/codepuppy-engine"))["codepuppyEngine"]>
@@ -63,7 +65,7 @@ const loaded = async () => {
 const ready = () => until(loaded, "loaded desktop Location")
 const skills = async () => (await send("GET", "/api/skill")).json.data as Array<{ id: string; name: string; content: string }>
 async function ledger() {
-  const { readPackageLedgerStateV1 } = await import("./ext-receipt-v2")
+  const { readPackageLedgerStateV1 } = await import("./packages-store/queries")
   const state = readPackageLedgerStateV1(root)
   if (!state.ok) throw Error("Unreadable package ledger")
   return state
@@ -165,6 +167,7 @@ beforeAll(async () => {
   const { publishInProcessEngine } = await import("./in-process-engine")
   publishInProcessEngine(request => running!.fetch(request))
   const { registerExtIpcHandlers } = await import("./ext-ipc")
+  ledgerFixture = (await import("../../test-component/package-store-fixture")).packageStoreFixture(host.userData)
   main = registerExtIpcHandlers(host.userData, "dev", async () => ({ url: running!.url, username: "opencode", password: "cp-plugin-entrypoints" }), sandbox.home, undefined, async () => undefined)
   main.codepuppySidecar.attach(message => { wire.push(message); for (const listener of listeners) listener({ data: message }) })
   await main.ledgerReady
@@ -228,6 +231,7 @@ beforeEach(ready)
 afterAll(async () => {
   stopWatching?.()
   await running?.close()
+  await ledgerFixture?.close()
   model?.stop()
   await echo?.close()
   globalThis.fetch = nativeFetch
@@ -271,7 +275,7 @@ async function verifyOpenCodeLifecycle(packageId: string, unsupported: PackageNo
   try {
     await until(async () => await loaded() && (await inventory()).length === 0, "OpenCode skills off")
   } catch (error) {
-    throw Error(String(error) + JSON.stringify({ root, records: (await ledger()).records.map(record => ({ name: record.name, desiredState: record.desiredState })), allow: JSON.parse(readFileSync(join(root, "skills-enabled.json"), "utf8")), explicitSkills: JSON.parse(readFileSync(host.injection.config.file!, "utf8")).skills, actual: (await inventory()).map(skill => skill.name) }))
+    throw Error(String(error) + JSON.stringify({ root, records: (await ledger()).records.map(record => ({ name: record.name, desiredState: record.desiredState })), allow: JSON.parse(readFileSync(ledgerFixture.paths.runtimeSnapshot, "utf8")), explicitSkills: JSON.parse(readFileSync(host.injection.config.file!, "utf8")).skills, actual: (await inventory()).map(skill => skill.name) }))
   }
   expect(await inventory()).toEqual([])
   await expect((await skillTool()).execute({ id: selected.id }, skillContext)).rejects.toThrow()
@@ -339,7 +343,7 @@ test("BC5 standalone official Registry GitHub uses main-owned credentials, runti
   expect(tokenFiles.length).toBe(1)
   const { probe } = await import("../../test-component/codepuppy-engine")
   // c6197943ad: the Registry server's MCP is installed under the product's package-scoped host name, which is its tools' namespace.
-  const namespace = pluginHostName({ kind: "mcp", sourceName: "github-mcp-server", sourcePath: "" }, packageId, new Set(), () => true)
+  const namespace = installedPackages().find(pkg => pkg.manifest.id === packageId)!.entries.find(item => item.entry.kind === "mcp" && item.entry.sourceName === "github-mcp-server")!.hostName
   const tools = async () => (await probe().ctx.tool.list()).filter((tool: { options?: { namespace?: string } }) => tool.options?.namespace === namespace)
   try {
     await until(async () => (await tools()).length === 1, "Registry GitHub protocol fixture tool")
@@ -357,7 +361,7 @@ test("BC5 standalone official Registry GitHub uses main-owned credentials, runti
   expect(await tools()).toEqual([])
   for (const file of tokenFiles) expect(existsSync(file)).toBe(false)
   expect((await ledger()).packageGraphs).toEqual([])
-  for (const surface of [wire, logs, await invoke("ext-installed-packages"), await ledger(), readFileSync(join(root, "codepuppy.jsonc"), "utf8")]) expect(JSON.stringify(surface)).not.toContain(TOKEN)
+  for (const surface of [wire, logs, await invoke("ext-installed-packages"), await ledger(), readFileSync(codepuppyBootstrap().paths.userConfig!, "utf8")]) expect(JSON.stringify(surface)).not.toContain(TOKEN)
   unchangedProject()
 }, 90_000)
 
@@ -380,7 +384,7 @@ test("BC5 Figma plugin and explicitly official MCP requests install only their v
   expect(await own()).toMatchObject([{ packageId, source: { kind: "mcp-registry", serverName: "com.figma.mcp/mcp", version: "1.0.3" } }])
   const { readMcpLeafStrict } = await import("./ext-config")
   const graph = (await own())[0]!
-  expect(readMcpLeafStrict(graph.root.name)).toMatchObject({ ok: true, value: { url: "https://mcp.figma.com/mcp" } })
+  expect(readMcpLeafStrict([graph.root, ...graph.children].find(node => node.kind === "mcp")!.name)).toMatchObject({ ok: true, value: { url: "https://mcp.figma.com/mcp" } })
   const account = await invoke<PackageAuthorizationResultV1>("ext-package-authorization", packageId)
   expect(account.ok && account.items.some(item => item.kind === "mcp-oauth" && !item.authenticated)).toBe(true)
   expect(await invoke("ext-uninstall-package", packageId)).toMatchObject({ ok: true })

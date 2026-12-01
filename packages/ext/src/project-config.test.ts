@@ -8,7 +8,8 @@ import { recordingContext } from "./plugin-host.harness"
 import { Agent } from "../../schema/src/agent.ts"
 import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
 import { projectTrustIdentity } from "../../ui-mac/src/main/project-trust-truth"
-import { recordProjectTrustDecision } from "../../ui-mac/src/main/project-trust-truth-write"
+import { publishRuntimeTrust } from "../test/runtime-fixture"
+import { codepuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
 import { publishTestBootstrap, unpublishTestBootstrap } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
 
 const j = (o: unknown) => JSON.stringify(o)
@@ -372,7 +373,7 @@ describe("#1709 项目扩展的信任只认 main 的记录", () => {
   }
   const consent = (dir: string) => readProjectExtensionsConsent(identityOf(dir))
   const decide = (dir: string, granted: boolean) =>
-    expect(recordProjectTrustDecision(projectTrustIdentity(identityOf(dir).directory)!, granted, "2026-11-13T00:00:00.000Z", () => {})).toEqual({ ok: true })
+    publishRuntimeTrust(codepuppyBootstrap().paths.globalRoot, identityOf(dir).directory, granted)
 
   test("冒充:项目自带旧写法的「已同意」(两种形状)、项目里放一份同名的合法记录 ⇒ 都不算;真记录里登记过的项目照常算", () => {
     const a = makeProject("a")
@@ -415,7 +416,7 @@ describe("#1709 项目扩展的信任只认 main 的记录", () => {
     expect(consent(a)).toBe(false)
   })
 
-  test("身份:同意之后改名、复制一份、删掉后在原路径重建 ⇒ 都按未同意;经符号链接打开同一个目录 ⇒ 仍是同一个项目", () => {
+  test("身份按 S11 规范路径绑定:改名与复制未同意,符号链接和同路径重建沿用该路径的决定", () => {
     const a = makeProject("a")
     decide(a, true)
     expect(consent(a)).toBe(true)
@@ -433,6 +434,6 @@ describe("#1709 项目扩展的信任只认 main 的记录", () => {
     expect(consent(a)).toBe(true) // 改回原名:同一目录,恢复
     rmSync(a, { recursive: true })
     makeProject("a")
-    expect(consent(a)).toBe(false) // 原路径重建 / 重新克隆:inode 变了
+    expect(consent(a)).toBe(true) // S11 的持久作用域键 = sha256(realpath),inode 只防确认期间替换
   })
 })

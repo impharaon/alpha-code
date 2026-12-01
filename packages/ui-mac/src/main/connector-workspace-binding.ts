@@ -1,53 +1,50 @@
-import fs from "node:fs"
-import path from "node:path"
-import { parse } from "jsonc-parser"
+import { existsSync, readFileSync } from "node:fs"
+import { applyEdits, modify, parse, type ParseError } from "jsonc-parser"
 import type { LaunchIdentity } from "@opencode/util/codepuppy-connector-launch"
 import { projectDirectoryIdentity, withProjectDirectoryIdentity } from "../shared/project-directory-identity"
-import { tryAcquireBundleLock } from "./ext-bundle-lock"
-import { readMcpLeafStrict, rebindProjectMcpCwdInLock } from "./ext-config"
-import { persistMcpWithPolicy } from "./ext-mcp-policy"
+import { mcpPluginTargetPath, readMcpLeafStrict, writeConfigTextAtomic } from "./ext-config"
+import { safeResolveInCodePuppy } from "./codepuppy-workdir"
 import type { ReloadRequestInput } from "./reload-coordinator"
 
 export type ConnectorWorkspaceBinding = { kind: "cwd" } | { kind: "location" } | { kind: "failed"; detail: string }
+const explicit = (leaf: Record<string, unknown> | undefined): leaf is Record<string, unknown> & { cwd: string } =>
+  !!leaf && leaf.type !== "remote" && typeof leaf.cwd === "string" && !leaf.cwd.includes("{workspace}")
 
-const explicit = (leaf: unknown): leaf is Record<string, unknown> & { cwd: string } =>
-  !!leaf && typeof leaf === "object" && !Array.isArray(leaf) && (leaf as Record<string, unknown>).type !== "remote" &&
-  typeof (leaf as Record<string, unknown>).cwd === "string" && !((leaf as { cwd: string }).cwd.includes("{workspace}"))
-
-/**
- * R8 "换文件夹": the effective definition of this connector at this Location is the global one when it exists (ext merges
- * project MCP only where the global config has no such name), else the project's own `.codepuppy/codepuppy.jsonc`. An
- * explicit cwd is rewritten in that source through its existing writer, every other field kept, and the existing reload
- * restarts the connector. `{workspace}` or no cwd follows the chosen Location.
- */
+/** An explicit folder edit belongs to the user layer; package manifests and the ledger remain immutable. */
 export function bindConnectorWorkspace(input: { identity: Pick<LaunchIdentity, "directory" | "server">; folder: string }, reload: (request: ReloadRequestInput) => unknown): ConnectorWorkspaceBinding {
-  const { server, directory } = input.identity
-  const reason = `connector ${server} working directory changed`
+  const server = input.identity.server
   const global = readMcpLeafStrict(server)
   if (!global.ok) return { kind: "failed", detail: global.reason }
   if (global.value) {
     if (!explicit(global.value)) return { kind: "location" }
-    const written = persistMcpWithPolicy(server, { ...global.value, cwd: input.folder })
+    const written = writeWorkspace(mcpPluginTargetPath(), server, { ...global.value, cwd: input.folder })
     if (!written.ok) return { kind: "failed", detail: written.reason }
-    reload({ scope: "global", items: [{ id: `mcp:${server}`, scope: "global" }], reason })
+    reload({ scope: "global", items: [{ id: `mcp:${server}`, scope: "global" }], reason: `connector ${server} working directory changed` })
     return { kind: "cwd" }
   }
-  const project = projectDirectoryIdentity(directory)
+  const project = projectDirectoryIdentity(input.identity.directory)
   if (project.status !== "project") return { kind: "location" }
-  const read = withProjectDirectoryIdentity(project, (root) => {
-    const file = path.join(root, "codepuppy.jsonc")
-    return fs.existsSync(file) ? (parse(fs.readFileSync(file, "utf8")) as { mcp?: Record<string, unknown> } | undefined)?.mcp?.[server] : undefined
+  const result = withProjectDirectoryIdentity(project, () => {
+    const file = safeResolveInCodePuppy(project.directory, "codepuppy.jsonc")
+    if (!file) return { kind: "failed" as const, detail: "Project configuration identity cannot be confirmed" }
+    const leaf = readMcpLeafStrict(server, file)
+    if (!leaf.ok) return { kind: "failed" as const, detail: leaf.reason }
+    if (!explicit(leaf.value)) return { kind: "location" as const }
+    const written = writeWorkspace(file, server, { ...leaf.value, cwd: input.folder })
+    return written.ok ? { kind: "cwd" as const } : { kind: "failed" as const, detail: written.reason }
   })
-  if (!read.ok) return { kind: "failed", detail: read.reason }
-  if (!explicit(read.value)) return { kind: "location" }
-  const lock = tryAcquireBundleLock(project.root, { txId: "connector-workspace-binding" })
-  if (!lock.ok) return { kind: "failed", detail: lock.reason }
-  try {
-    const written = rebindProjectMcpCwdInLock(project.root, server, input.folder)
-    if (!written.ok) return { kind: "failed", detail: written.reason }
-  } finally {
-    lock.lock.release()
-  }
-  reload({ scope: { directory }, items: [{ id: `mcp:${server}`, scope: "project" }], reason })
-  return { kind: "cwd" }
+  if (!result.ok) return { kind: "failed", detail: result.reason }
+  if (result.value.kind === "cwd") reload({ scope: { directory: project.directory }, items: [{ id: `mcp:${server}`, scope: "project" }], reason: `connector ${server} working directory changed` })
+  return result.value
+}
+
+function writeWorkspace(file: string, server: string, leaf: Record<string, unknown>) {
+  const before = existsSync(file) ? readFileSync(file, "utf8") : "{}"
+  const errors: ParseError[] = []
+  parse(before, errors, { allowTrailingComma: true })
+  if (errors.length) return { ok: false as const, reason: "Configuration is not valid JSONC" }
+  // This explicit edit takes ownership of the project leaf from the generated projection.
+  const owned = before.match(/^\/\/ codepuppy-packages:([^\r\n]*)\r?\n/m)
+  const text = owned ? before.replace(owned[0], `// codepuppy-packages:${JSON.stringify((JSON.parse(owned[1]!) as string[]).filter(name => name !== server))}\n`) : before
+  return writeConfigTextAtomic(file, before, applyEdits(text, modify(text, ["mcp", "servers", server], leaf, { formattingOptions: { tabSize: 2, insertSpaces: true } })))
 }

@@ -1,11 +1,9 @@
+import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { readFileSync } from "node:fs"
 import { isLaunchSnapshot, type ConnectorLaunchMainMessage, type LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
 import { connectorSecretNeed } from "./connector-secret-needs"
 import { beginConnectorEgressAttempt, endConnectorEgressAttempt } from "./connector-egress-attribution"
 import type { PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
-import type { CatalogEntry } from "../renderer/extensions/catalog-types"
-import { codepuppyGlobalRoot } from "./codepuppy-installs"
-import { codepuppyRoot } from "./codepuppy-workdir"
 import { createConnectorLaunchMainBridge } from "./connector-launch-host"
 import type { createConnectorLaunchState } from "./connector-launch-state"
 import { createLauncherAssetAuthority, hostLauncherPlatform, launcherBundleDirectory, readLauncherBundle } from "./connector-launchers"
@@ -43,7 +41,7 @@ export function openConnectorLaunchMain(input: {
   sidecarGeneration: string
   authority: NonNullable<ReturnType<typeof forkLauncherAuthority>>
   launches: Pick<ReturnType<typeof createConnectorLaunchState>, "changed">
-  /** Local catalogs only (signed cache, bundled snapshot): a start never waits on the network. */
+  /** Local signed cache and bundled catalog; a start never waits for the network. */
   catalogs: () => readonly { entries: readonly CatalogEntry[]; version: string }[]
   /** The policy proxy port of this generation; undefined where no proxy runs (no attribution, the inherited environment). */
   proxyPort: number | undefined
@@ -60,11 +58,7 @@ export function openConnectorLaunchMain(input: {
     resolveAssets: () => input.authority.resolveAssets(),
     runtimeDependencies: connectorRuntimeDependencyReader({
       installed: async (identity) =>
-        installedConnectorDeclaration({
-          identity,
-          roots: [codepuppyRoot(identity.directory), codepuppyGlobalRoot()].filter((root): root is string => root !== null),
-          catalogs: input.catalogs,
-        }),
+        installedConnectorDeclaration({ identity, catalogs: input.catalogs }),
       environment: hostProgramEnvironment,
     }),
     beginEgress: async (identity) => {

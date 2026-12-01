@@ -1,3 +1,7 @@
+import { installedPackages } from "../src/main/packages-store/queries"
+import { afterAll } from "bun:test"
+import { packageStoreFixture, seedInstalledPackage } from "./package-store-fixture"
+import { closePackagesStore, initializePackagesStore, packagesStore } from "../src/main/packages-store/service"
 import { layoutPaths } from "../src/main/user-data-layout"
 import { resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "../src/main/engine-paths"
 import { normalizeEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
@@ -24,11 +28,17 @@ import { plannedWritableTarget } from "../src/main/process-fence-plan"
 import type { EngineFetch } from "../src/main/in-process-engine"
 import { engineProjectTrust } from "../src/main/engine-project-trust"
 import { projectTrustIdentity } from "../src/main/project-trust-truth"
-import { recordProjectTrustDecision } from "../src/main/project-trust-truth-write"
-import { reconcileSkillsDerivation, skillsEnabledPath } from "../src/main/ext-receipt-v2"
+import { publishRuntimeTrust } from "../../ext/test/runtime-fixture"
 import { createNativeSources } from "../src/main/native-sources"
 import { sidecarNativeSources } from "../src/main/sidecar-native-sources"
 import { installEngineBuildRewrites } from "./engine-build-rewrites"
+
+const mcpLedgerRoots = new Set<string>()
+afterAll(async () => {
+  if (!mcpLedgerRoots.size) return
+  await closePackagesStore()
+  for (const root of mcpLedgerRoots) await packageStoreFixture(root).close()
+})
 
 installEngineBuildRewrites()
 
@@ -223,16 +233,12 @@ function writeBundledManifest(file: string) {
   fs.writeFileSync(file, JSON.stringify(manifest))
 }
 
-/**
- * `#1713`:用户在确认框里对这个项目文件夹点了「允许加载」—— 经 main 的生产写端记进 `<casBaseRoot>/project-trust/<env>.json`
- * (位置由宿主发布的 bootstrap.paths.globalRoot 推出,与 sidecar 读的是同一份)。在 codepuppyEngine() 之后、引擎装载这个目录之前调用。
- */
+/** Fixture consent enters the same runtime snapshot that the production main publishes. */
 export function allowProject(directory: string): void {
   fs.mkdirSync(directory, { recursive: true })
   const identity = projectTrustIdentity(fs.realpathSync(directory))
   if (!identity) throw new Error(`allowProject: ${directory} has no directory identity`)
-  const written = recordProjectTrustDecision(identity, true, new Date().toISOString(), () => {})
-  if (!written.ok) throw new Error(`allowProject: the trust record was not written — ${written.reason}`)
+  publishRuntimeTrust(codepuppyBootstrap().paths.globalRoot, identity.directory, true)
 }
 
 export type Running = {
@@ -258,6 +264,8 @@ export function codepuppyEngine(options: HostOptions) {
   publishTestBootstrap({
     registryChannel: "dev",
     globalRoot,
+    userConfig: layoutPaths(userData).config,
+    runtimeSnapshot: layoutPaths(userData).runtimeSnapshot,
     userData,
     engineConfigDirectory: engineGlobalConfigDirectory(userData),
     // Use the sandbox's raw homes even when a Scheme B preload has projected the child environment already.
@@ -279,26 +287,7 @@ export function codepuppyEngine(options: HostOptions) {
   const key = secretFilePath(userData, "CODEPUPPY_API_KEY")
   fs.mkdirSync(path.dirname(key), { recursive: true })
   fs.writeFileSync(key, `sk-cp-${name}`, { mode: 0o600 })
-  if (options.mcpCallLog || options.mcp)
-    fs.writeFileSync(
-      path.join(globalRoot, "codepuppy.jsonc"),
-      JSON.stringify({
-        mcp: {
-          ...(options.mcpCallLog
-            ? { probe: { type: "local", command: [process.execPath, MCP_FIXTURE], environment: { CODEPUPPY_MCP_CALL_LOG: options.mcpCallLog } } }
-            : {}),
-          ...options.mcp,
-        },
-      }),
-    )
   fakeMainPort()
-  // 生产启动对账在 fork 之前按账本发布允许集(ext-install-planner 的 boot reconcile → reconcileSkillsDerivation);
-  // ext 的 MCP 收口读它,读不到即停用一切非云、非项目 MCP(I-11,design v9 §4.4)。用例已经发布过的(账本写或手写的投影)原样留着。
-  if (!fs.existsSync(skillsEnabledPath(globalRoot))) {
-    const derived = reconcileSkillsDerivation(globalRoot)
-    if (!derived.ok) throw new Error(`allow-set publication failed: ${derived.reason}`)
-  }
-
   // 真 ext:2.x 只装目录形式的本地插件,入口 server.js 的 default 导出(packages/core/src/plugin/module.ts)
   const ext = path.join(sandbox.root, `${name}-ext`)
   fs.mkdirSync(ext, { recursive: true })
@@ -345,7 +334,21 @@ export function codepuppyEngine(options: HostOptions) {
   const slot = { ...engineSlot(sandbox, name), configDirectory: codepuppyBootstrap().paths.engineConfigDirectory, ...(options.databasePath ? { databasePath: options.databasePath } : {}) }
   for (const [file, body] of Object.entries(options.projectFiles ?? {})) fs.writeFileSync(path.join(slot.projectDirectory, file), body)
 
+  let installedMcp = false
   const start = async (): Promise<Running> => {
+    if (!installedMcp && (options.mcpCallLog || options.mcp)) {
+      try { packagesStore(userData) }
+      catch { await closePackagesStore(); packageStoreFixture(userData); mcpLedgerRoots.add(userData) }
+      const definitions = { ...(options.mcpCallLog ? { probe: { type: "local" as const, command: [process.execPath, MCP_FIXTURE], environment: { CODEPUPPY_MCP_CALL_LOG: options.mcpCallLog } } } : {}), ...options.mcp }
+      for (const [name, leaf] of Object.entries(definitions)) {
+        if (installedPackages(userData).some(pkg => pkg.entries.some(item => item.entry.kind === "mcp" && item.hostName === name))) continue
+        await seedInstalledPackage({ id: "mcp:" + name, kind: "mcp", name, leaf }, userData)
+      }
+      writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: userData }).tables), normalizeEngineConfigDocument)
+      installedMcp = true
+    }
+    if (fs.existsSync(layoutPaths(userData).packagesDb)) initializePackagesStore(userData, path.join(userData, "data"), console.warn)
+
     await startCredentials() // T1:每一代 start 都随 start 消息带当刻的整表(围栏外 main 在场时经它)
     const { startEngine } = await import("../engine/engine-embed")
     let fetch: EngineFetch | undefined

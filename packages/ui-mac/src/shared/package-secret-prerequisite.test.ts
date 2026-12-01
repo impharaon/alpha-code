@@ -385,7 +385,7 @@ describe("package secret prerequisite", () => {
       resolve(import.meta.dir, "../main/ext-mcp-activation.ts"),
       resolve(import.meta.dir, "../main/ext-ipc.ts"),
       resolve(import.meta.dir, "../main/ext-manifest-v2.ts"),
-      resolve(import.meta.dir, "../main/ext-receipt-v2.ts"),
+      resolve(import.meta.dir, "../main/packages-store/packages.ts"),
       resolve(import.meta.dir, "../main/logging.ts"),
     ]
     const sources = (await Promise.all(paths.map((path) => Bun.file(path).text()))).join("\n")

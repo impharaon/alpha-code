@@ -1,7 +1,9 @@
-import { installedPluginSkill, PLUGIN_STORE_KEY } from "./plugin-package-skills"
-import { isAbsolute, join, relative, sep } from "node:path"
+import { installedPluginSkill } from "./plugin-package-skills"
+import { join, resolve } from "node:path"
+import { tryCodePuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
+import { layoutPaths } from "../../ui-mac/src/main/user-data-layout"
 
-/** main 派生、ext 只读的允许集(`skills-enabled.json`)。唯一定义与解码在这里,main 与 ext 共用。 */
+/** Runtime membership derived from the main-owned package snapshot. */
 export type PackageAllowSetV3 = {
   v: 3
   keys: string[]
@@ -51,7 +53,7 @@ export function enabledPluginBinDirectories(packages: readonly { key: string; pl
   })
 }
 
-/** Only for skills inside ext-store; factory, native and project skills bypass this predicate. */
+/** Factory, native and project skills retain their own discovery and trust rules. */
 export function managedSkillAllowedHere(
   skill: { key: string; name: string },
   allowSet: PackageAllowSetV3 | undefined,
@@ -68,14 +70,12 @@ export function managedMcpAllowedHere(name: string, allowSet: PackageAllowSetV3 
 }
 
 export function managedSkillIdentity(path: string, globalRoot: string) {
-  const parts = relative(join(globalRoot, "ext-store"), path).split(sep)
-  if (PLUGIN_STORE_KEY.test(parts[0]!) && parts[1] === "generations") {
-    const skill = installedPluginSkill(path, globalRoot)
-    // Unlisted or stale-generation files in a package are managed, but never permitted.
-    return skill ? { key: skill.key, name: skill.name } : { key: parts[0]!, name: "" }
-  }
-  if (isAbsolute(parts[0]!) || !/^skill--[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(parts[0]!) || parts[1] !== "generations" || parts.length < 4) return
-  return { key: parts[0]!, name: parts[0]!.slice("skill--".length) }
+  const skill = installedPluginSkill(path, globalRoot)
+  if (skill) return { key: skill.key, name: skill.name }
+  const root = layoutPaths(tryCodePuppyBootstrap()?.paths.userData ?? resolve(globalRoot, "../..")).packages
+  if (path.startsWith(root + "/")) return { key: "", name: "" }
+  const projection = layoutPaths(tryCodePuppyBootstrap()?.paths.userData ?? resolve(globalRoot, "../..")).engineSkills
+  if (path.startsWith(projection + "/")) return { key: "", name: "" }
 }
 
 function object(input: unknown): input is Record<string, unknown> {

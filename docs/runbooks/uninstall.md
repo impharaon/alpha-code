@@ -15,7 +15,7 @@ summary: "卸载 Code Puppy 与数据残留清单(C16)"
 
 1. **先在 app 内清除数据**:菜单 **数据 ▸ 清除数据… ▸ 全部数据(为卸载做准备)**。
    会依次:提示先导出会话数据库 → 列出将删内容与体积、红色终确认（包含本应用独立引擎目录）→
-   停止内嵌引擎 → 等待已注入的关闭钩子（如有）→ 删除 → 退出应用。`createDataClearAction` 已暴露 `closePackagesStore` 注入钩子，当前尚无 `state/packages.db` 存储实例；S11-D 引入 `state/packages.db` 时负责接线。逐项结果留痕 main.log(`[c16-data-clear]`,日志目录最后删)。
+   停止内嵌引擎 → 等待 `closePackagesStore()` 排空提交后动作并 checkpoint → 删除 → 退出应用。`index.ts` 在引擎启动前打开并恢复 `state/packages.db`，并向 `createDataClearAction` 注入同一实例的关闭函数。删除只读包树、运行树和连接器资源前会恢复节点写权限，软链目标保持不动。逐项结果留痕 main.log(`[c16-data-clear]`,日志目录最后删)。
 2. **再把 Code Puppy.app 拖进废纸篓**。
 
 本页用 `U` 表示本渠道桌面根：macOS prod 为 `~/Library/Application Support/com.tide.codepuppy`，beta/dev 分别追加 `.beta` / `.dev`；Windows/Linux 取 Electron 的 appData，再拼同一 ID。`D` 为 `($XDG_DATA_HOME || ~/.local/share)/codepuppy/<环境>/opencode`。G4 位于 `U/state/engine/engine-global`。旧 `ai.opencode.desktop*` 桌面根与独立 OpenCode 的 data/config 根是升级来源，清空不删除它们；来源保留和降级语义见 [S14 §9](../design/data-sovereignty-migration-i45.md#9-回退与零数据丢失的含义)。

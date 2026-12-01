@@ -140,8 +140,6 @@ export function configFenceLocations(input: {
     { kind: "literal", path: paths.config },
     { kind: "subpath", path: paths.state },
     { kind: "subpath", path: paths.cache },
-    // S11-D moves these records into packages.db; the current main-owned store stays protected until then.
-    { kind: "subpath", path: join(input.userDataPath, USER_DATA_LAYOUT.connections) },
     { kind: "subpath", path: paths.pinnedFiles },
     { kind: "subpath", path: paths.connectorLaunchers },
     ...(input.envFile ? [{ kind: "literal" as const, path: resolve(input.envFile) }] : []), // CF-4 $CODEPUPPY_ENV_FILE

@@ -5,11 +5,13 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, wr
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { checkConnectorRuntimeDependencies, connectorRuntimeDependencyReader, installedConnectorDeclaration } from "./connector-runtime-dependencies"
-import { addReceipt } from "./codepuppy-installs"
+import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 
 const roots: string[] = []
-afterEach(() => {
+let ledger: ReturnType<typeof packageStoreFixture> | undefined
+afterEach(async () => {
+  await ledger?.close(); ledger = undefined
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 const temporary = () => {
@@ -88,21 +90,22 @@ test("the pre-spawn read prefers the installed card version from local catalogs 
   mkdirSync(project, { recursive: true })
   const card = (version: string, runtimeDep: string[]): CatalogEntry => ({ id: "mcp:git", type: "mcp", name: "git", displayName: "Git", description: "", source: "official", category: "dev", version, installSpec: { kind: "mcp", mcpType: "local", command: ["uvx", "mcp-server-git", "--repository", "{workspace}"], runtimeDep } } as CatalogEntry)
   const receipt = (version: string) => ({ id: "mcp:git", name: "git", type: "mcp" as const, scope: "global" as const, version, installedAt: "2026-11-27T00:00:00.000Z", origin: "catalog" as const })
-  expect(addReceipt(global, receipt("1.0.0")).ok).toBe(true)
+  ledger = packageStoreFixture(root)
+  await seedInstalledPackage({ id: "mcp:git", kind: "mcp", name: "git", version: "1.0.0", origin: "catalog", leaf: { type: "local", command: ["uvx", "mcp-server-git"] } }, root)
   // Local only (signed cache, then the bundled snapshot): the start path never refreshes the remote directory.
   const catalogs = () => [{ entries: [card("2.0.0", ["uv", "git", "docker"]), { ...card("1.0.0", ["uv"]), id: "mcp:other" }], version: "2026-11-27" }, { entries: [card("1.0.0", ["uv", "git"])], version: "2026-11-01" }]
   const identity = { directory: project, server: "git", attempt: "a1" }
-  expect(installedConnectorDeclaration({ identity, roots: [project, global], catalogs })?.runtimeDep).toEqual(["uv", "git"])
+  expect(installedConnectorDeclaration({ identity, catalogs })?.runtimeDep).toEqual(["uv", "git"])
   // The installed version is in no local catalog any more: the connector's own card still declares its programs.
-  expect(installedConnectorDeclaration({ identity, roots: [project, global], catalogs: () => catalogs().slice(0, 1) })?.runtimeDep).toEqual(["uv", "git", "docker"])
-  expect(installedConnectorDeclaration({ identity: { ...identity, server: "absent" }, roots: [project, global], catalogs })).toBeUndefined()
-  expect(addReceipt(project, receipt("2.0.0")).ok).toBe(true)
-  const declared = installedConnectorDeclaration({ identity, roots: [project, global], catalogs })
+  expect(installedConnectorDeclaration({ identity, catalogs: () => catalogs().slice(0, 1) })?.runtimeDep).toEqual(["uv", "git", "docker"])
+  expect(installedConnectorDeclaration({ identity: { ...identity, server: "absent" }, catalogs })).toBeUndefined()
+  await seedInstalledPackage({ id: "mcp:git", kind: "mcp", name: "git", version: "2.0.0", origin: "catalog", scope: { project }, leaf: { type: "local", command: ["uvx", "mcp-server-git"] } }, root)
+  const declared = installedConnectorDeclaration({ identity, catalogs })
   expect(declared?.runtimeDep).toEqual(["uv", "git", "docker"])
   const marker = join(root, "executed")
   program(join(root, "usr-bin"), "git", marker, true)
   const facts = await connectorRuntimeDependencyReader(
-    { installed: async (value) => installedConnectorDeclaration({ identity: value, roots: [project, global], catalogs }), environment: () => ({ PATH: join(root, "usr-bin") }) },
+    { installed: async (value) => installedConnectorDeclaration({ identity: value, catalogs }), environment: () => ({ PATH: join(root, "usr-bin") }) },
     system(),
   )(identity)
   expect(facts.missing).toEqual(["git", "docker"])

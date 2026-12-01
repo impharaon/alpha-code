@@ -30,6 +30,7 @@
     "build:video": "bun ./scripts/build-video-mcp.ts"
   },
   "dependencies": {
+    "@codepuppy/kernel": "workspace:*",
     "@codepuppy/contracts-consumer": "workspace:*",
     "@file-viewer/pptx": "3.0.0",
     "@file-viewer/renderer-spreadsheet": "3.0.0",

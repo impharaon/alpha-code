@@ -1,3 +1,4 @@
+import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import { layoutPaths } from "./user-data-layout"
 // #607:注入组合体的执行级可测面。injectCodePuppyConfig 与 materializeV2EngineConfig 从
 // sidecar.ts 逐字搬来(含那层函数级 catch)。#613:catch 仍在(裸崩溃是票面明令禁止的另一种谎),
@@ -15,7 +16,7 @@ import { layoutPaths } from "./user-data-layout"
 
 import { codepuppyVideoDefinition } from "./codepuppy-video"
 import { VIDEO_MCP_NAME } from "../shared/media-attachment"
-import { pluginPackageStoreKey } from "./ext-package-ledger-v3"
+
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT } from "../shared/permission-tier"
 import { AUTOMATION_DEFAULTS } from "../shared/automation-types"
@@ -30,24 +31,19 @@ import { buildCodePuppyModelConfig, engineModelConfig } from "./codepuppy-models
 import { codepuppyCredential } from "@opencode/util/codepuppy-credentials"
 import { secretFilePath } from "./codepuppy-secret-files"
 import { cloudMcpAvailability } from "./cloud-sidecar-config"
-import {
-  applyWebSearchDenies,
-  CLOUD_WEB_SEARCH_TOOL_ID,
-  LOCAL_WEB_SEARCH_TOOL_ID,
-  WITHHELD_CLOUD_MCP,
-} from "./cloud-web-search"
+import { applyWebSearchDenies, WITHHELD_CLOUD_MCP } from "./cloud-web-search"
 import { codepuppyGlobalRoot, codepuppyJsoncPath } from "./engine-config-truth"
-import { injectDisabledOverrides } from "./ext-disabled-injection"
+
 import { injectMcpDefaultDeny, NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
-import { readPackageLedgerStateV1 } from "./ext-receipt-v2"
-import { readMcpServerRecords } from "./mcp-server-records"
-import { remoteMcpLeaf } from "./mcp-server-truth"
-import { projectServerConfig } from "../../../ext/src/engine-transforms"
+
+
+
+
 import { materializeCloudMcpConfig } from "./cloud-sidecar-config"
 import type { ChannelName } from "./catalog-channels"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+
 import { publishProviderAllowList } from "../../../ext/src/provider-allow"
-import { disabledPackageComponents, engineModelsPath, explicitConfigPath } from "./engine-explicit-config"
+import { disabledPackageComponents, engineModelsPath, explicitConfigPath } from "./engine-config-inputs"
 import { HUB_READ_ACTIONS } from "../../../ext/src/hub-tools"
 
 // Inject alpha-code's customizations into opencode via OPENCODE_CONFIG_CONTENT. This env var is
@@ -597,50 +593,13 @@ export function injectCodePuppyConfig(
     // `OPENCODE_EXPERIMENTAL` umbrella(见 cloud-web-search.ts)。必须排在 agent 注入之后。
     applyWebSearchDenies(config, { killSwitch, platformPays })
 
-    // `#1381`(`#1383` 基线 §四 子票 4):用户自配的**远程 MCP 服务器**从 main 才写得了的真源注入(mcp-server-records.ts:
-    // `<appData>/codepuppy-state/mcp-servers/<env>.json`,位置由启动文档 paths.globalRoot 逆映射,与自定义节点同一份解析)。整条注入
-    // (type / url / headers)并显式 `enabled:true`:引擎原生仍会合并 codepuppy.jsonc(OPENCODE_CONFIG),同名的配置文件条目若在,
-    // later-wins 让真源的连接字段赢;账本 disabled 由紧接着的 injectDisabledOverrides 压回 `enabled:false`(它排在后面正是为此)。
-    // 放进 injectedMcpNames ⇒ 对 injectMcpDefaultDeny 而言它们是治理来源;codepuppy.jsonc 里不在真源的远程条目由它压成
-    // enabled:false(基线 I1)。真源缺失 = 没有记录;坏了 = 一条不注入 + 一行原因。与平台云 MCP 同名的记录添加时已被拒
-    // (ext-config.ts persistMcp),这里再挡一次,不让真源里的条目覆盖上面刚放好的云定义。判据:mcp-server-derivation.test.ts。
-    for (const server of readMcpServerRecords((line) => console.error(line))) {
-      if (injectedMcpNames.has(server.name)) {
-        console.error(`[alpha-code#1381] remote MCP truth record "${server.name}" collides with a name this injection already governs — skipped`)
-        continue
-      }
-      config.mcp = {
-        ...config.mcp,
-        servers: {
-          ...config.mcp?.servers,
-          [server.name]: projectServerConfig(remoteMcpLeaf(server)),
-        },
-      }
-      injectedMcpNames.add(server.name)
+    // Main's explicit image contains installed definitions; only runtime intent comes from the snapshot.
+    for (const pkg of readRuntimeSnapshot(codepuppyGlobalRoot())?.packages ?? []) for (const item of pkg.entries) {
+      if (!item.hostName || item.entry.kind !== "mcp") continue
+      injectedMcpNames.add(item.hostName)
+      config.mcp = { ...config.mcp, servers: { ...config.mcp?.servers, [item.hostName]: { ...NEUTRALIZED_MCP_SERVER } } }
     }
-
-    // #395(Codex r11 pivot → 主权注入):把账本 disabled 的 mcp/agent 权威覆盖注入 OPENCODE_CONFIG_CONTENT
-    // —— 它在引擎加载序 step 6(所有 in-scope 源之后:XDG / ~/.opencode / agent-md·plugin-script 自动
-    // 发现目录 / 项目)。mergeDeep later-wins 使 alpha 的 `enabled:false`/`disable:true` **压过一切 in-scope
-    // 源**,disabled 扩展永不被引擎加载 —— 无需逐源探测(探测器无底洞由此消除)。引擎 schema 显式允许
-    // lone `{enabled:false}` mcp 叶(v1/config/config.ts:114)与 disable-only agent 叶(全 optional)。
-    // plugin 是 union 无覆盖面,靠 codepuppy.jsonc 移除(无用户 = 无他源);cloud/skill 无此面。
-    // 仅 global scope(项目 scope 由项目 config 面另管)。best-effort:账本不可读 → 跳过(codepuppy.jsonc
-    // 投影仍在;主权注入是加固层)。#397:session-grant 记录在注入面强制按 disabled 处理
-    // (持久 enable 非法;判定读已验 catalog,userDataPath/channel 由此传入)。channel 来自
-    // StartCommand(main 冻结快照)—— 本进程调 catalogRegistryChannel() 必抛(见 StartCommand 注释),
-    // 加固层的任何缺料只允许降级跳过,不允许波及上方 provider/identity/permission 注入。
-    if (registryChannel) injectDisabledOverrides(config, { userDataPath, channel: registryChannel })
-    else
-      console.error(
-        "[req104-397] registry channel missing from start command — skipping disabled-override injection (boot reconcile holds the fail-closed gate)",
-      )
-
-    // Plugin definitions on disk are templates. Only main's post-ready convergence may bind and connect them.
-    const packages = readPackageLedgerStateV1(codepuppyGlobalRoot(), { sideEffectFree: true })
-    if (packages.ok) for (const graph of packages.packageGraphs.filter(graph => pluginPackageStoreKey(graph)))
-      for (const node of [graph.root, ...graph.children].filter(node => node.kind === "mcp"))
-        config.mcp = { ...config.mcp, servers: { ...config.mcp?.servers, [node.name]: { ...NEUTRALIZED_MCP_SERVER } } }
+    for (const item of disabledPackageComponents(codepuppyGlobalRoot())) if (item.kind === "agent") config.agents = { ...config.agents, [item.name]: { disabled: true } }
 
     // #535 / REQ-109 T6(基线 §② G1、§③):账本禁用覆盖落定后,枚举真实用户全局
     // XDG config 的三个文件。非治理 MCP 以末序 enabled:false 压住;治理 MCP 不复制、不改写。

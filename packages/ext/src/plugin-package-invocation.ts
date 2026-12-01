@@ -1,3 +1,4 @@
+import { watchRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import { MAX_STEPS_PROMPT } from "../../core/src/session/runner/max-steps"
 import { Glob } from "../../util/src/glob"
 import type { Schema } from "effect"
@@ -10,8 +11,8 @@ import type { PackageHookRuntime } from "./plugin-package-hooks"
 import { SessionMessage } from "@opencode/schema/session-message"
 import type { PolicyRegistration } from "./policy/index"
 import { renderPackageInstruction } from "@opencode/plugin/codepuppy-package-runtime"
-import { pluginInstructionDefinition } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-conversion.mjs"
-import { pluginText, renderPluginText } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-package"
+import { pluginInstructionDefinition } from "@codepuppy/kernel"
+import { pluginText, renderPluginText } from "@codepuppy/kernel"
 import { pluginDataDirectory, publicPluginOption } from "../../ui-mac/src/shared/installed-plugin-settings"
 import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
 import { SESSION_DEFAULT_AGENT_KEY } from "../../ui-mac/src/shared/permission-tier"
@@ -20,7 +21,7 @@ import { managedPackageEntryAllowedHere, managedSkillAllowedHere, managedMcpAllo
 import { readPackageAllowSet } from "./gen-skill-paths"
 import { resolvePackageModel, packageEffortVariant } from "./model-facts"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, realpathSync, watchFile, unwatchFile } from "node:fs"
+import { existsSync, mkdirSync, realpathSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { PACKAGE_MEMORY_ID, PACKAGE_PARTIAL_ID, renderTemplate, renderWrapper } from "./context-injection"
 import { engineToolInput } from "./engine-tool-input"
@@ -621,7 +622,6 @@ export async function registerPackageInvocations(
       bind(event.sessionID, item, text, "path")
     }
   })
-  const membershipFile = join(input.root, "skills-enabled.json")
   const revoke = async () => {
     for (const [sessionID, entries] of scopes)
       for (const [key, scope] of entries) {
@@ -634,13 +634,13 @@ export async function registerPackageInvocations(
   const changed = () => {
     void revoke().catch((cause) => input.log("runtime-failed: package invocation cancellation: " + String(cause)))
   }
-  watchFile(membershipFile, { interval: 100, persistent: false }, changed)
+  const stopSnapshot = watchRuntimeSnapshot(input.root, changed, input.log)
   return {
     transformAgents,
     dispose: async () => {
       disposed = true
       releasePrompt()
-      unwatchFile(membershipFile, changed)
+      stopSnapshot()
       await revoke()
       for (const sessionID of scopes.keys()) clear(sessionID)
     },

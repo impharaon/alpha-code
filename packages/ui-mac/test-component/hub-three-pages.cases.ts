@@ -1348,6 +1348,9 @@ test("I-07 a catalog package that is behind updates through the catalog install,
 })
 
 // ── D6 片 6b(活稿 #hub-native):本机文件条目行 ───────────────────────────────────────────────────────────────────────
+const { packageStoreFixture } = await import("./package-store-fixture")
+const { readNativeSources } = await import("../src/main/packages-store/native-sources")
+let nativeLedger: ReturnType<typeof packageStoreFixture> | undefined
 const { createNativeSources } = await import("../src/main/native-sources")
 const { ToastViewport } = await import("../src/renderer/codepuppy-ui/Toast")
 const nativeHome = "/home/native-user"
@@ -1356,6 +1359,8 @@ async function nativeFixture(input: { consent?: "granted" | "awaiting-consent" |
   const os = await import("node:os")
   const path = await import("node:path")
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hub-native-"))
+  await nativeLedger?.close()
+  nativeLedger = packageStoreFixture(root)
   const reloads: string[] = []
   nativeMain = createNativeSources({
     root: () => root,
@@ -1367,7 +1372,7 @@ async function nativeFixture(input: { consent?: "granted" | "awaiting-consent" |
     requestReload: (reason) => void reloads.push(reason),
     log: () => {},
   })
-  return { root, reloads, ledger: () => JSON.parse(fs.readFileSync(path.join(root, "installs.json"), "utf8")).nativeSources as Array<Record<string, unknown>> }
+  return { root, reloads, ledger: () => readNativeSources() }
 }
 function mountToasts() {
   const root = document.createElement("div")
@@ -1469,3 +1474,5 @@ test("native project rows show consent words and the manage page writes the full
     await waitFor(() => expect(q("[data-native-detail]")?.textContent).toContain("我的所有项目"))
   }
 })
+
+afterAll(async () => { await nativeLedger?.close() })

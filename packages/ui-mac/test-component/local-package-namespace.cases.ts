@@ -124,14 +124,16 @@ const { LOCAL_PACKAGE_ID_PREFIX } = await import("../src/shared/local-package-na
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({ userDataPath: tmp + "/userData",
+initCodePuppyEnvironment({ userDataPath: userData,
   isPackaged: false,
   channel: "dev",
   appDataDir: tmp,
   baseRoot: join(tmp, "codepuppy-state"),
   homeDir: join(tmp, "home"),
 })
-registerExtIpcHandlers(
+const { packageStoreFixture } = await import("./package-store-fixture")
+const fixture = packageStoreFixture(userData)
+const main = registerExtIpcHandlers(
   userData,
   "dev",
   async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "route-password" }),
@@ -139,7 +141,13 @@ registerExtIpcHandlers(
   undefined, async () => undefined,
 )
 
-afterAll(() => {
+await main.ledgerReady
+
+afterAll(async () => {
+  const { closePackagesStore } = await import("../src/main/packages-store/service")
+  const { restoreWritable } = await import("../src/main/packages-store")
+  await fixture.close()
+  restoreWritable(tmp)
   globalThis.fetch = originalFetch
   rmSync(tmp, { recursive: true, force: true })
 })
@@ -207,11 +215,13 @@ test("只读列表通道:装成之后的 `origin` 来自 child record,不是从 
   const entry = listed.packages[0]!
   expect(entry.packageId).toBe(CATALOG_ENVELOPE_ID)
   expect(entry.version).toBe("1.0.0")
-  expect(entry.rootComponentName).toBe("namespace-fixture")
+  expect(entry.rootComponentName).toBe("c114ea0478481916101aa272eb0875b3")
   expect(entry.origin).toBe("catalog")
-  expect(entry.desiredState).toBe("disabled")
+  // Package intent and the manually disabled MCP component are distinct ledger states.
+  expect(entry.desiredState).toBe("enabled")
   expect(entry.components).toEqual([
-    { componentId: "mcp:namespace-fixture", kind: "mcp", name: "namespace-fixture", required: true, desiredState: "disabled" },
+    { componentId: CATALOG_ENVELOPE_ID, kind: "bundle", name: "c114ea0478481916101aa272eb0875b3", required: true, desiredState: "enabled" },
+    { componentId: "component:d5b447b6e434c9a218471c5629ed4ee8", kind: "mcp", name: "namespace-fixture", required: true, desiredState: "disabled" },
   ])
   // 安全投影:无绝对路径、无 owner token(claims 的 owner 里带着别的包的 id)、无 envelopeDigest。
   const wire = JSON.stringify(listed)
@@ -219,9 +229,8 @@ test("只读列表通道:装成之后的 `origin` 来自 child record,不是从 
   expect(wire).not.toContain(tmp)
   expect(wire).not.toContain("bundle:")
   expect(wire).not.toContain("owners")
-  // `#784`:catalog 包的图没有 `displayName`(那个字段本期只由本地插件包填)⇒ 这里恒 `null`,
-  // 呈现层据此回退到 root 组件名。**这一栏只管显示**:上面那条 `origin` 断言才是来源的答案。
-  expect(entry.displayName).toBeNull()
+  expect(entry.displayName).toBe("Namespace Fixture")
+  expect(entry.source).toEqual({ kind: "catalog" })
   expect(Object.keys(entry).sort()).toEqual([
     "components",
     "desiredState",
@@ -230,6 +239,7 @@ test("只读列表通道:装成之后的 `origin` 来自 child record,不是从 
     "origin",
     "packageId",
     "rootComponentName",
+    "source",
     "version",
   ])
 })
@@ -240,20 +250,15 @@ test("纪律 2:`origin` 必须来自 child record —— 把它改成从 package
   // 这里把**账本里那条 record 的 `origin` 改掉**,packageId 一个字不动:
   //   · 从 record 读的实现 ⇒ 跟着变成 `imported-claude`;
   //   · 从前缀推的实现   ⇒ 仍然说 `catalog` ⇒ 红。
-  const { getCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
-  const ledgerFile = join(getCodePuppyEnvironment().mutableRoot, "installs.json")
-  const before = readFileSync(ledgerFile, "utf8")
-  const ledger = JSON.parse(before) as { records: Array<Record<string, unknown>> }
-  const root = ledger.records.find((record) => record["kind"] === "mcp" && record["name"] === "namespace-fixture")
-  if (!root) throw new Error(`账本里没有 root 组件的 record —— 本次测量作废:${before}`)
-  expect(root["origin"]).toBe("catalog")
-  // 账本自己有一条一致性规则:**非 catalog 来源的 record 不得携带供给链摘要**,且 id 恒
-  // `user:<name>`(`ext-receipt-v2.ts`:「catalog identity is not forgeable」)。所以改 origin
-  // 必须连带把这些一起改成合法形态 —— 否则整本账读不出来,测的就不是本条要测的东西了。
-  root["origin"] = "imported-claude"
-  root["id"] = "user:namespace-fixture"
-  for (const key of ["manifestDigest", "payloadDigest", "grantDigest", "previousDigest", "channelSequence"]) delete root[key]
-  writeFileSync(ledgerFile, JSON.stringify(ledger), "utf8")
+  const { packagesStore } = await import("../src/main/packages-store/service")
+  const store = packagesStore()
+  const before = store.read(db => String(db.prepare("SELECT manifest_json FROM packages WHERE package_id = ?").get(CATALOG_ENVELOPE_ID)!.manifest_json))
+  const manifest = JSON.parse(before)
+  expect(manifest.ownership.curated).toBe(true)
+  await store.mutate("set-state", async () => {}, db => {
+    db.prepare("UPDATE packages SET manifest_json = ? WHERE package_id = ?").run(JSON.stringify({ ...manifest, provider: "claude-code", source: { kind: "folder", locator: tmp }, ownership: { ...manifest.ownership, curated: false } }), CATALOG_ENVELOPE_ID)
+    return { value: undefined, afterCommit: [] }
+  })
   try {
     const listed = (await call(LOCAL_PACKAGE_READ_CHANNELS.listInstalledPackages)) as {
       ok: boolean
@@ -264,6 +269,6 @@ test("纪律 2:`origin` 必须来自 child record —— 把它改成从 package
     expect(listed.packages[0]!.packageId).toBe(CATALOG_ENVELOPE_ID) // 前缀没变
     expect(listed.packages[0]!.origin).toBe("imported-claude") // 来源变了
   } finally {
-    writeFileSync(ledgerFile, before, "utf8")
+    await store.mutate("set-state", async () => {}, db => { db.prepare("UPDATE packages SET manifest_json = ? WHERE package_id = ?").run(before, CATALOG_ENVELOPE_ID); return { value: undefined, afterCommit: [] } })
   }
 })

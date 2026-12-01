@@ -1,10 +1,15 @@
+import type { CatalogEntry } from "../renderer/extensions/catalog-types"
+import { installedPackages } from "./packages-store/queries"
+
+
 import { execFile } from "node:child_process"
 import { readFileSync, realpathSync, statSync } from "node:fs"
 import path from "node:path"
 import { connectorPackageRunner } from "@opencode/util/codepuppy-command-head"
 import type { LaunchIdentity, PackageRunner, RuntimeDependencyFacts } from "../../../util/src/codepuppy-connector-launch"
-import type { CatalogEntry } from "../renderer/extensions/catalog-types"
-import { findReceipt } from "./codepuppy-installs"
+
+
+
 import { toolProbe } from "./platform"
 
 /** What the two runner roles supply from the bundled launchers; the user's own copies never matter (BR-05). */
@@ -70,15 +75,16 @@ export function connectorRuntimeDependencyReader(
  */
 export function installedConnectorDeclaration(input: {
   identity: LaunchIdentity
-  /** Project ledger root first (when the directory has one), then the global ledger root. */
-  roots: readonly string[]
   catalogs: () => readonly { entries: readonly CatalogEntry[]; version: string }[]
 }) {
-  const receipt = input.roots.map((root) => findReceipt(root, "mcp", input.identity.server)).find((value) => value !== null)
-  if (!receipt?.version) return undefined
-  const cards = input.catalogs().flatMap((catalog) => catalog.entries.filter((value) => value.id === receipt.id).map((entry) => ({ entry, version: entry.version || catalog.version })))
-  const entry = (cards.find((card) => card.version === receipt.version) ?? cards[0])?.entry
-  if (entry?.installSpec?.kind !== "mcp" || !entry.installSpec.command) return undefined
+  const candidates = installedPackages().filter(pkg => (pkg.scope === "global" || pkg.scope.project === input.identity.directory) && pkg.entries.some(item => item.entry.kind === "mcp" && item.hostName === input.identity.server))
+  const pkg = candidates.find(pkg => pkg.scope !== "global") ?? candidates[0]
+  const component = pkg?.entries.find(item => item.entry.kind === "mcp" && item.hostName === input.identity.server)
+  if (!pkg || !component || !pkg.manifest.version) return
+  // S11-D keeps the existing local V1 declaration resolver; only installed identity comes from SQLite.
+  const cards = input.catalogs().flatMap(catalog => catalog.entries.filter(entry => entry.id === component.entry.id).map(entry => ({ entry, version: entry.version || catalog.version })))
+  const entry = (cards.find(card => card.version === pkg.manifest.version) ?? cards[0])?.entry
+  if (entry?.installSpec?.kind !== "mcp" || !entry.installSpec.command) return
   return { runtimeDep: entry.installSpec.runtimeDep ?? [], command: entry.installSpec.command }
 }
 

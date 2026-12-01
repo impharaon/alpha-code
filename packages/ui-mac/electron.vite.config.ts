@@ -60,12 +60,10 @@ export default defineConfig({
     },
     build: {
       rollupOptions: {
-        // #367:ext-cas-gc-worker = CAS GC worker_threads 入口(调度器按 import.meta.url 同目录解析)。
         input: {
           index: "src/main/index.ts",
           sidecar: "src/main/sidecar.ts",
           "execution-file-worker": "src/main/execution-file-worker.ts",
-          "ext-cas-gc-worker": "src/main/ext-cas-gc-worker.ts",
         },
         // Keep this identical to electron-vite's Node 20.11+ shim. Its regex insertion can
         // corrupt bundled TypeScript, while a Rollup banner places the shim safely.

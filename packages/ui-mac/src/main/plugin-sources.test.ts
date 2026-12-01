@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { afterAll, beforeAll, expect, mock, test } from "bun:test"
 import { mkdtemp, rm, cp, readFile, stat } from "node:fs/promises"
 import { appendFileSync, cpSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -14,25 +14,28 @@ import catalog from "../renderer/extensions/codepuppy-catalog.json"
 import codex from "../../test-fixtures/plugin-helper/codex/provenance.json"
 import { captureStandardFixture, fixtureCommit, fixtureRoot } from "../../test-fixtures/plugin-helper/fixture"
 
+// Catalog comparison exercises the real official recipe prerequisite with an available unit backend.
+mock.module("./codepuppy-keychain-backend", () => ({ keychainBackend: () => ({ isEncryptionAvailable: () => true }) }))
+const { packageStoreFixture } = await import("../../test-component/package-store-fixture")
+let comparisonRoot: string
+let comparisonLedger: ReturnType<typeof packageStoreFixture>
+beforeAll(async () => { comparisonRoot = await mkdtemp(join(tmpdir(), "source-comparison-")); comparisonLedger = packageStoreFixture(comparisonRoot) })
+afterAll(async () => { await comparisonLedger.close(); await rm(comparisonRoot, { recursive: true, force: true }) })
+
 const sourcesModule = () => import("./plugin-sources")
 const marketplace = () => Bun.file(join(fixtureRoot, ".claude-plugin/marketplace.json")).text()
 const archive = () => Bun.file(join(fixtureRoot, "claude-selection.tar.gz")).arrayBuffer()
 const catalogCandidates = () => catalog.entries.map((entry) => ({ id: entry.id, source: "catalog" as const, name: entry.name, displayName: entry.displayName, description: entry.description, kind: "plugin" as const, upstream: {} }))
 const formalCandidates = () => formalCatalog.packages.filter((entry) => ["package:github", "package:github-official"].includes(entry.prelude.packageId)).map((entry) => ({ id: entry.prelude.packageId, source: "catalog" as const, name: entry.presentation.displayName, displayName: entry.presentation.displayName, description: entry.presentation.description, kind: "plugin" as const, upstream: { version: entry.prelude.version } }))
 async function formalPackage(id: string) {
-  const envelope = formalCatalog.packages.find((entry) => entry.prelude.packageId === id)!
-  const header = decodePackageEnvelopeHeaderV1(new TextEncoder().encode(JSON.stringify(envelope)))
-  if (!header.ok) throw new Error("Pinned formal envelope was not accepted")
-  const components = await Promise.all(header.components.filter((component) => component.status === "supported").map(async (item) => {
-    const ref = item.component.payloadRef
-    const file = catalogProvenance.files.find((file) => file.url === ref.url)!
-    const bytes = await Bun.file(join(fixtureRoot, "catalog", file.path)).bytes()
-    if (bytes.length !== ref.bytes || createHash("sha256").update(bytes).digest("hex") !== ref.sha256) throw new Error("Pinned payload integrity failed")
-    const decoded = decodePackageProfilePayloadV1(item.component.profileId, bytes, item.component.capabilities)
-    if (!decoded.ok) throw new Error("Pinned formal payload was not accepted")
-    return { payload: decoded.payload }
-  }))
-  return { envelope: header.envelope, components }
+  const { prepareCatalogPackage } = await import("./packages-store/catalog")
+  return (await prepareCatalogPackage({ catalog: formalCatalog, packageId: id, fetchAsset: async ref => {
+    const file = catalogProvenance.files.find(file => file.url === ref.url)!
+    return Bun.file(join(fixtureRoot, "catalog", file.path)).bytes()
+  }, installability: { fetchPayload: async ref => {
+    const file = catalogProvenance.files.find(file => file.url === ref.url)!
+    return Bun.file(join(fixtureRoot, "catalog", file.path)).bytes()
+  } } })).manifest
 }
 
 async function fixtureFetch(url: string | URL | Request): Promise<Response> {
@@ -270,9 +273,10 @@ test("native-only npm exposes no runnable entry for the nothing-runnable result"
   if (!captured.ok) throw new Error(captured.code)
   const metadata = await Bun.file(join(fixtureRoot, "opencode/npm/metadata.json")).json()
   expect(captured.capture.source).toMatchObject({ kind: "npm", ecosystem: "opencode", version: npm.version, integrity: metadata.dist.integrity })
-  const converted = await (await import("../shared/host-extension-package-contract/plugin-conversion.mjs")).convertPluginTree(captured.capture)
-  expect(converted.package.entries).toEqual([])
-  expect(converted.package.diagnostics.filter((diagnostic) => diagnostic.code === "native-js-plugin")).toMatchObject([{ path: "dist/index.js", sourceName: npm.name }])
+  const converted = await (await import("@codepuppy/kernel")).convertPluginTree(captured.capture)
+  expect(converted.package.entries.filter(entry => entry.kind !== "opencode-plugin")).toEqual([])
+  expect(converted.package.risk.hostCode).toBe(true)
+  expect(converted.package.entries.filter(entry => entry.kind === "opencode-plugin")).toMatchObject([{ sourcePath: "dist/index.js", sourceName: npm.name, target: { kind: "npm", package: npm.name, version: npm.version } }])
   expect(converted.package.version).toBe(npm.version)
 })
 
@@ -290,7 +294,7 @@ test("folder and pinned Git captures preserve equal OpenCode entries and origina
     const folder = await sources.captureFolder(root)
     const git = await sources.captureGit(tree.repository, tree.commit)
     expect(git.source.commit).toBe(tree.commit)
-    const convert = (await import("../shared/host-extension-package-contract/plugin-conversion.mjs")).convertPluginTree
+    const convert = (await import("@codepuppy/kernel")).convertPluginTree
     expect((await convert(folder)).package.entries).toEqual((await convert(git)).package.entries)
     expect((await convert(folder)).package.diagnostics).toEqual((await convert(git)).package.diagnostics)
     expect(folder.nodes.filter((node) => node.kind === "file")).toHaveLength(tree.files.length)
@@ -414,7 +418,7 @@ test("recorded source misses preserve catalog Claude Codex OpenCode order", asyn
 
 test("runtime identity includes every MCP and skill while stdio package versions are ignored", async () => {
   const { captureFixture } = await import("../../test-fixtures/plugin-helper/fixture")
-  const { convertPluginTree } = await import("../shared/host-extension-package-contract/plugin-conversion.mjs")
+  const { convertPluginTree } = await import("@codepuppy/kernel")
   const source = (await convertPluginTree(await captureFixture("external_plugins/playwright"))).package
   const identity = (await sourcesModule()).pluginRuntimeIdentity
   const mcp = source.entries.find((entry) => entry.kind === "mcp" && entry.transport === "stdio")!
@@ -430,12 +434,14 @@ test("a real npm tree keeps OpenCode discovery when presented as a local folder"
   const candidate = result.candidates.find((entry) => entry.upstream.npm === npm.name)!
   const captured = await sources.captureCandidate(candidate.id)
   if (!captured.ok) throw new Error(captured.code)
-  const convert = (await import("../shared/host-extension-package-contract/plugin-conversion.mjs")).convertPluginTree
+  const convert = (await import("@codepuppy/kernel")).convertPluginTree
   const original = await convert(captured.capture)
   const folder = await convert({ ...captured.capture, source: { kind: "folder", locator: "recorded-npm-tree" } })
   expect(folder.package.provider).toBe("opencode")
   expect(folder.package.diagnostics).toEqual(original.package.diagnostics)
-  expect(folder.package.entries).toEqual(original.package.entries)
+  expect(folder.package.entries.map(({ target, ...entry }) => entry)).toEqual(original.package.entries.map(({ target, ...entry }) => entry))
+  expect(folder.package.entries).toMatchObject([{ target: { kind: "file", entry: "dist/index.js" } }])
+  expect(original.package.entries).toMatchObject([{ target: { kind: "npm", package: npm.name, version: npm.version } }])
 })
 
 test("D3 creation eligibility requires a recorded success for every source, not just every returned row", async () => {
@@ -467,14 +473,14 @@ test("BC5 pinned OpenCode npm and Git trees contain real skills and never requir
  const converted=await sources.convertCandidate(candidate.id)
  expect(converted.ok).toBe(true)
  if(!converted.ok)throw Error(converted.detail)
- expect(converted.package).toMatchObject({provider:"opencode",name:"@unfrgivn/opencode-config",version:"3.0.6"})
+ expect(converted.package).toMatchObject({provider:"opencode",name:"unfrgivn-opencode-config",version:"3.0.6"})
  expect(converted.package.entries.filter(entry=>entry.kind==="skill")).toHaveLength(37)
- expect(converted.package.diagnostics).toMatchObject([{code:"native-js-plugin",path:"dist/index.js"}])
+ expect(converted.package.entries.filter(entry=>entry.kind==="opencode-plugin")).toMatchObject([{sourcePath:"dist/index.js",target:{kind:"npm",package:provenance.opencode.name,version:provenance.opencode.version}}])
  const git=await sources.captureGit(provenance.opencode.repository,provenance.opencode.commit)
  const prepared=await sources.prepareCapture(git)
  if(prepared.kind!=="package")throw Error("real repository unexpectedly became a marketplace")
  const fromGit=await sources.convertCandidate(prepared.candidateId)
- expect(fromGit.ok&&fromGit.package).toMatchObject({provider:"opencode",name:provenance.opencode.name,version:provenance.opencode.version})
+ expect(fromGit.ok&&fromGit.package).toMatchObject({provider:"opencode",name:"unfrgivn-opencode-config",version:provenance.opencode.version})
  expect(git.source.commit).toBe(provenance.opencode.commit)
 })
 
@@ -855,7 +861,7 @@ test("a mixed marketplace also exposes its unlisted root alongside selectable ne
 test("a connector version suggestion uses the real npm metadata and remains optional", async () => {
   const { suggestPluginVersion } = await import("./plugin-sources")
   const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
-  const { convertPluginTree } = await import("../shared/host-extension-package-contract/plugin-conversion.mjs")
+  const { convertPluginTree } = await import("@codepuppy/kernel")
   const converted = await convertPluginTree(await captureStandardFixture("codex:build-ios-apps"))
   const original = converted.package.entries.find(entry => entry.kind === "mcp")!
   if (original.kind !== "mcp" || original.transport !== "stdio") throw Error("XcodeBuildMCP is stdio")
@@ -871,7 +877,7 @@ test("a connector version suggestion uses the real npm metadata and remains opti
 test("a uvx connector's version suggestion comes from the real PyPI metadata, matched on the normalized project name", async () => {
   const { suggestPluginVersion } = await import("./plugin-sources")
   const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
-  const { convertPluginTree } = await import("../shared/host-extension-package-contract/plugin-conversion.mjs")
+  const { convertPluginTree } = await import("@codepuppy/kernel")
   const converted = await convertPluginTree(await captureStandardFixture("codex:build-ios-apps"))
   const original = converted.package.entries.find(entry => entry.kind === "mcp")!
   if (original.kind !== "mcp" || original.transport !== "stdio") throw Error("XcodeBuildMCP is stdio")

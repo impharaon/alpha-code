@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto"
 import { isAbsolute } from "node:path"
-import type { PluginOption, PluginPackage } from "./host-extension-package-contract/plugin-package"
-import { readFileSync } from "node:fs"
+import type { PluginOption, PluginPackageV2 } from "@codepuppy/kernel"
+import { readRuntimeSnapshot } from "./extension-runtime-snapshot-read"
+import type { ExtensionRuntimeSnapshotV1 } from "./extension-runtime-snapshot"
+import { packageKey } from "./package-key"
 import { join } from "node:path"
 
 export type PluginOptionValues = Record<string, string | number | boolean | { secret: string }>
@@ -13,14 +15,16 @@ export function validInstalledPluginSettings(value: unknown): value is Installed
   return Object.values(value.values).every(value => typeof value === "string" || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value) || object(value) && Object.keys(value).length === 1 && typeof value.secret === "string") && Object.values(value.secretRefs).every(value => typeof value === "string" && /^\{file:[^}]+\}$/.test(value)) && Object.values(value.versions).every(value => typeof value === "string") && Object.values(value.mcpVersions).every(value => typeof value === "string")
 }
 
-/** The main-owned settings image is separate from immutable content/CAS and never contains secret values. */
+/** One settings view from the main-owned runtime snapshot, shared by main and ext. */
 export function readInstalledPluginSettings(root: string, storeKey: string): InstalledPluginSettingsV1 | undefined {
-  if (!/^bundle--[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(storeKey)) return
-  try {
-    const value: unknown = JSON.parse(readFileSync(join(root, "ext-store", storeKey, INSTALLED_PLUGIN_SETTINGS_FILE), "utf8"))
-    return validInstalledPluginSettings(value) ? value : undefined
-  } catch { return }
+  const pkg = readRuntimeSnapshot(root)?.packages.find(pkg => "bundle--" + packageKey(pkg.scope === "global" ? "global" : "project", pkg.scope === "global" ? "" : pkg.scope.scopeKey, pkg.packageId) === storeKey)
+  return pkg && runtimePackageSettings(pkg)
 }
+
+export function runtimePackageSettings(pkg: ExtensionRuntimeSnapshotV1["packages"][number]): InstalledPluginSettingsV1 {
+  return { packageId: pkg.packageId, dataHome: pkg.pluginData, values: pkg.options, secretRefs: pkg.secretRefs, versions: {}, mcpVersions: pkg.mcpVersions ?? {} }
+}
+
 function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value) }
 
 export function pluginDataDirectory(home: string, packageId: string): string {
@@ -31,7 +35,7 @@ export function pluginOptionValue(option: PluginOption, value: PluginOptionValue
   return value === undefined ? option.default : value
 }
 /** Model-facing text has access to ordinary values only. */
-export function publicPluginOption(description: PluginPackage, settings: InstalledPluginSettingsV1 | undefined, key: string) {
+export function publicPluginOption(description: Pick<PluginPackageV2, "options">, settings: InstalledPluginSettingsV1 | undefined, key: string) {
   const option = description.options?.[key]
   if (!option || option.sensitive) return
   const value = pluginOptionValue(option, storedPluginOption(settings, key))

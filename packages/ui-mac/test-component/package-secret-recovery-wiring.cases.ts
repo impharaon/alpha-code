@@ -10,7 +10,7 @@ import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 //
 // 反向确认过:把 ext-ipc.ts 的 `releasePrepared:` 一行删掉,孤儿版本目录原样留在盘上,本文件转红。
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -138,21 +138,9 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   throw new Error(`unexpected fetch: ${url}`)
 }) as typeof fetch
 
-const { initCodePuppyEnvironment, getCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
-const { claimMcpSecretVersionDir, newMcpSecretVersionId, writeMcpSecretVersioned } = await import(
-  "../src/main/codepuppy-mcp-secrets"
-)
-const { readTransactionJournal } = await import("../src/main/ext-transaction")
-
-delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({ userDataPath: tmp + "/userData",
-  isPackaged: false,
-  channel: "dev",
-  appDataDir: tmp,
-  baseRoot: join(tmp, "codepuppy-state"),
-  homeDir: join(tmp, "home"),
-})
+const { packageStoreFixture } = await import("./package-store-fixture")
+const ledger = packageStoreFixture(userData)
 registerExtIpcHandlers(
   userData,
   "dev",
@@ -161,7 +149,8 @@ registerExtIpcHandlers(
   undefined, async () => undefined,
 )
 
-afterAll(() => {
+afterAll(async () => {
+  await ledger.close()
   globalThis.fetch = originalFetch
   rmSync(tmp, { recursive: true, force: true })
 })
@@ -192,84 +181,24 @@ async function install(attemptId: string, secrets: Record<string, string>) {
 
 const serverDir = () => join(userData, "credentials", "mcp", "recovery-mcp")
 
-test("the production recovery wiring releases a crashed transaction's prepared secret version and spares the live one", async () => {
-  const root = getCodePuppyEnvironment().mutableRoot
-
-  // ── ① 先真装一次:得到一个**被 live config 引用**的版本(它绝不许被删)。
-  const installed = await install("recovery-mcp-1", { "mcp:recovery-mcp#A_KEY": liveSecret })
-  expect(installed).toMatchObject({ ok: true, kind: "mcp", name: "recovery-mcp" })
-  const [liveVersion] = readdirSync(serverDir())
-  expect(liveVersion).toBeTruthy()
-  const liveFile = join(serverDir(), liveVersion!, "A_KEY")
+test("the production recovery wiring releases a prepared secret directory and spares the live ledger reference", async () => {
+  expect(await install("recovery-mcp-1", { "mcp:recovery-mcp#A_KEY": liveSecret })).toMatchObject({ ok: true })
+  const liveFile = ledger.store.read(db => String(db.prepare("SELECT credential_path FROM package_secrets").get()!.credential_path))
+  const before = JSON.parse(readFileSync(ledger.paths.runtimeSnapshot, "utf8"))
+  const txId = "prepared-secret-recovery"
+  const dir = join(serverDir(), txId)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  writeFileSync(join(dir, "A_KEY"), orphanSecret, { mode: 0o400 })
+  await ledger.store.mutate("save-config", async () => {}, db => {
+    db.prepare("INSERT INTO tx_log (tx_id,op,state,staging_dir,prepared_secret_dirs_json,created_at) VALUES (?,'install','prepared',?,?,'now')").run(txId, join(ledger.paths.staging, txId), JSON.stringify([dir]))
+    return { value: undefined, afterCommit: [] }
+  })
+  expect(ledger.store.recover().aborted).toContain(txId)
+  expect(existsSync(dir)).toBe(false)
   expect(readFileSync(liveFile, "utf8")).toBe(liveSecret)
-  expect(readFileSync(join(root, "codepuppy.jsonc"), "utf8")).toContain(`{file:${liveFile}}`)
-
-  // ── ② 造出「崩在 populate 之后、提交之前」的盘面:受限版本已在盘上,journal 记着它的身份,
-  //      而 live config 从未指向它。用的是生产 store API,不是手捏目录。
-  const orphanVersion = newMcpSecretVersionId()
-  const claimed = claimMcpSecretVersionDir(userData, "recovery-mcp", orphanVersion)
-  expect(claimed.ok).toBe(true)
-  const orphanWrite = writeMcpSecretVersioned(userData, "recovery-mcp", orphanVersion, "A_KEY", orphanSecret)
-  expect(orphanWrite.ok).toBe(true)
-  const orphanFile = join(serverDir(), orphanVersion, "A_KEY")
-  expect(readFileSync(orphanFile, "utf8")).toBe(orphanSecret)
-
-  const txId = "tx-req128712-0000abcd"
-  const journal = {
-    v: 1,
-    txId,
-    op: "install",
-    state: "staged",
-    createdAt: "2026-08-01T00:00:00.000Z",
-    updatedAt: "2026-08-01T00:00:00.000Z",
-    items: [
-      {
-        key: "mcp--recovery-mcp",
-        action: "config",
-        genId: "gen-000000-000000",
-        files: [],
-        config: { target: join(root, "codepuppy.jsonc"), slot: 0, preDigest: "0".repeat(64), nextDigest: "1".repeat(64) },
-      },
-    ],
-    // live 那条排在**第一位**,孤儿排第二 —— 「只处理第一条」会把孤儿留下,「不做引用复核」
-    // 会把还在用的密钥删掉。两种削弱各被一条断言杀死。
-    prepared: [
-      { kind: "mcp-secret-version", store: "codepuppy-mcp-secrets", server: "recovery-mcp", version: liveVersion },
-      { kind: "mcp-secret-version", store: "codepuppy-mcp-secrets", server: "recovery-mcp", version: orphanVersion },
-    ],
-  }
-  const journalDir = join(root, "ext-tx", "journal")
-  mkdirSync(journalDir, { recursive: true })
-  writeFileSync(join(journalDir, `${txId}.json`), `${JSON.stringify(journal, null, 2)}\n`)
-
-  // ── ③ 触发**生产**恢复:受闸写通道的每一次调用都先经 recoveryGate.withRecoveredWrite。
-  //      这里刻意只走**预览**那一轮 —— 它不写 config,所以下面「live 引用没变」是干净的判据。
-  logLines.length = 0
-  const configBefore = readFileSync(join(root, "codepuppy.jsonc"), "utf8")
-  const previewHandler = handlers.get("ext-install-catalog")!
-  const previewAfterCrash = await previewHandler(
-    { sender: { id: 1 } },
-    { catalogId: "package:recovery-mcp", scope: { scope: "global" as const }, attemptId: "recovery-mcp-preview" },
-  )
-  expect(previewAfterCrash).toMatchObject({ ok: false, stage: "authorize" })
-
-  // journal 真的被生产恢复收敛了(否则下面的资产断言可能只是「什么都没发生」)。
-  expect(readTransactionJournal(root, txId)?.state).toBe("aborted")
-
-  // ── ④ 孤儿被释放;live 版本毫发无伤,config 逐字未变、仍指向它。
-  expect(existsSync(join(serverDir(), orphanVersion))).toBe(false)
-  expect(existsSync(orphanFile)).toBe(false)
-  expect(readFileSync(liveFile, "utf8")).toBe(liveSecret)
-  expect(readFileSync(join(root, "codepuppy.jsonc"), "utf8")).toBe(configBefore)
-  expect(configBefore).toContain(`{file:${liveFile}}`)
-
-  // ⑤ 「仍被引用」是被如实上报的,不是静默吞掉。
-  expect(logLines.join("\n")).toContain("still referenced by the merged config view")
-
-  // ⑥ 恢复没有把后续写操作挡死(一个不可达残留不该封死整条扩展写通道)。
-  const afterRecovery = await install("recovery-mcp-2", { "mcp:recovery-mcp#A_KEY": liveSecret })
-  expect(afterRecovery).toMatchObject({ ok: true, kind: "mcp" })
-
-  // ⑦ 明文永不出现在日志里。
+  const after = JSON.parse(readFileSync(ledger.paths.runtimeSnapshot, "utf8"))
+  expect(after.revision).toBeGreaterThan(before.revision)
+  expect({ ...after, revision: before.revision }).toEqual(before)
+  expect(await install("recovery-mcp-2", { "mcp:recovery-mcp#A_KEY": liveSecret })).toMatchObject({ ok: true })
   for (const canary of [liveSecret, orphanSecret]) expect(logLines.join("\n")).not.toContain(canary)
 })

@@ -1,3 +1,4 @@
+import { watchRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import type { PackageSessionMessage } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import type { UnattendedState } from "./policy/unattended"
 import type { PolicyRegistration } from "./policy/index"
@@ -7,10 +8,10 @@ import type { InvocationContext } from "@opencode/plugin/promise/registration"
 import type { ElicitationAnswer } from "@opencode/plugin/codepuppy-package-runtime"
 import { Schema } from "effect"
 import { releasePackageSessionMcp, registerPackageRuntime } from "@opencode/plugin/codepuppy-package-runtime"
-import { renderPluginText, type HookEvent } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-package"
-import { pluginToolRules } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-conversion.mjs"
+import { renderPluginText, type HookEvent } from "@codepuppy/kernel"
+import { pluginToolRules } from "@codepuppy/kernel"
 import { match } from "../../core/src/util/wildcard"
-import { INSTALLED_PLUGIN_SETTINGS_FILE, publicPluginOption } from "../../ui-mac/src/shared/installed-plugin-settings"
+import { publicPluginOption } from "../../ui-mac/src/shared/installed-plugin-settings"
 import { pluginEntryRuntimeAvailable } from "../../ui-mac/src/shared/plugin-package-runtime"
 import { codepuppyCredential } from "../../util/src/codepuppy-credentials"
 import { allInstalledPluginPackages, allInstalledPluginInstructions, installedPluginPackage } from "./plugin-package-skills"
@@ -72,7 +73,6 @@ export async function registerPackageHooks(
   const stopTurns = new Map<string, Contribution>()
   const running = new Map<AbortController, { valid(): boolean; sessionID: string; kind: "decision" | "async" | "watcher" | "monitor" }>()
   const monitors = new Map<string, { controller: AbortController; sessionID: string; valid(): boolean }>()
-  const observed = new Set<string>()
   const promptEpoch = new Map<string, number>()
   const sessionEpoch = new Map<string, object>()
   const environmentFiles = new Map<string, { lifetime: object; file: string }>()
@@ -112,6 +112,7 @@ export async function registerPackageHooks(
     const current = installedPluginPackage(input.root, installed.key)
     return (
       current?.pluginRoot === installed.pluginRoot &&
+      JSON.stringify(current.description) === JSON.stringify(installed.description) &&
       JSON.stringify(current.settings) === JSON.stringify(installed.settings) &&
       managedPackageEntryAllowedHere(
         "bundle",
@@ -131,14 +132,6 @@ export async function registerPackageHooks(
           values.filter((value) => value.valid() && value.lifetime === sessionEpoch.get(value.sessionID)),
         )
   }
-  const watchPackage = (installed: Installed) => {
-    for (const file of ["current.json", INSTALLED_PLUGIN_SETTINGS_FILE]) {
-      const pointer = join(input.root, "ext-store", installed.key, file)
-      if (observed.has(pointer)) continue
-      observed.add(pointer)
-      watchFile(pointer, { interval: 100, persistent: false }, revoke)
-    }
-  }
   const processSource = (installed: Installed, scope?: Pick<InstructionScope, "item">): Parameters<typeof pluginProcessConfig>[0] => {
     if (!installed.settings) throw Error("dependency-missing: package settings")
     return {
@@ -150,8 +143,7 @@ export async function registerPackageHooks(
       resolveSecret: id => { const ref = installed.settings?.secretRefs[id]; return ref ? codepuppyCredential(ref.slice(6, -1)) : undefined },
     }
   }
-  const membership = join(input.root, "skills-enabled.json")
-  watchFile(membership, { interval: 100, persistent: false }, revoke)
+  const stopSnapshot = watchRuntimeSnapshot(input.root, revoke, input.log)
   const events = new AbortController()
   const close = (sessionID: string) => {
     departed.delete(sessionID)
@@ -348,7 +340,6 @@ export async function registerPackageHooks(
           const signal = callSignal ? AbortSignal.any([controller.signal, callSignal]) : controller.signal
           let redact = (text: string) => text
           running.set(controller, { valid: handler.valid, sessionID, kind: event === "FileChanged" ? "watcher" : handler.hook.type === "command" && (handler.hook.async || handler.hook.asyncRewake) ? "async" : "decision" })
-          watchPackage(handler.installed)
           try {
             if (!handler.valid()) return
             const bindings = Object.fromEntries(handler.installed.description.entries.flatMap(entry =>
@@ -702,7 +693,6 @@ export async function registerPackageHooks(
         const valid = () => !controller.signal.aborted && active(installed) && sessionEpoch.get(sessionID) === lifetime
         monitors.set(key, { controller, sessionID, valid })
         running.set(controller, { sessionID, valid, kind: "monitor" })
-        watchPackage(installed)
         void Promise.resolve()
           .then(() => {
             if (!valid()) return
@@ -1105,8 +1095,7 @@ export async function registerPackageHooks(
       dynamicWatches.clear()
       releasePermissionRequest()
       events.abort()
-      unwatchFile(membership, revoke)
-      for (const pointer of observed) unwatchFile(pointer, revoke)
+      stopSnapshot()
       for (const controller of running.keys()) controller.abort()
       // The host closes the Location stream scope after plugin cleanup; joining it here blocks that close.
       void subscription

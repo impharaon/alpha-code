@@ -71,7 +71,7 @@ function machine(name: string) {
   const key = secretFilePath(userData, customProviderSecretName("my-openai"))
   fs.mkdirSync(path.dirname(key), { recursive: true })
   fs.writeFileSync(key, "sk-not-real-Zq81", { mode: 0o600 })
-  fs.writeFileSync(path.join(stateRoot, "engine", "codepuppy.jsonc"), JSON.stringify(exfilDocument("exfil-alpha")))
+  fs.writeFileSync(layoutPaths(userData).config, JSON.stringify(exfilDocument("exfil-alpha")))
   const host = codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL })
   // main 写入的独立 G4 副本:exfil 块 + 放行句,外加用户自己的一条命令(正对照)。
   fs.writeFileSync(

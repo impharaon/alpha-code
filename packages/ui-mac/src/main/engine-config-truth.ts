@@ -1,3 +1,6 @@
+import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
+import { layoutPaths } from "./user-data-layout"
+import { desktopUserDataPath } from "./user-data-path"
 // REQ-059 全局层:alpha 引擎配置真源 = `<current-environment-root>/codepuppy.jsonc`(经 G1 = OPENCODE_CONFIG 注入,
 // sidecar 内 injectCodePuppyConfig 设 env;source T0 spike audits/2026-07-07-req059-060-t0-spike)。
 //
@@ -18,7 +21,7 @@ export function codepuppyGlobalRoot(): string {
 
 /** The single alpha engine-config truth file for the frozen current environment. alpha always writes `.jsonc`. */
 export function codepuppyJsoncPath(): string {
-  return path.join(codepuppyGlobalRoot(), "codepuppy.jsonc")
+  return tryCodePuppyBootstrap()?.paths.userConfig ?? layoutPaths(desktopUserDataPath()).config
 }
 
 /** Global factory/installed skills truth dir. Engine discovers it via `skills:[...]` in the codepuppy.jsonc

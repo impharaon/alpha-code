@@ -172,7 +172,7 @@ export function createCodePuppyConnectionCoordinator(deps: CodePuppyConnectionCo
       attempts.delete(attempt.attemptId)
       return refuse(next.reasonCode, "alpha connection: another connection for this handler is already in use")
     }
-    const written = upsertCodePuppyConnectionRecordV1(scope, next.record)
+    const written = await upsertCodePuppyConnectionRecordV1(scope, next.record)
     if (!written.ok) {
       attempts.delete(attempt.attemptId)
       return refuse("connection-handler-error", `alpha connection: ${written.reason}`)
@@ -211,7 +211,7 @@ export function createCodePuppyConnectionCoordinator(deps: CodePuppyConnectionCo
       .disconnect(connectionId)
       .catch(() => ({ ok: false as const, reasonCode: "connection-handler-error" as const }))
     if (!result.ok) return refuse(result.reasonCode, "alpha connection: handler could not revoke the connection")
-    const removed = removeCodePuppyConnectionRecordV1(scope, connectionId)
+    const removed = await removeCodePuppyConnectionRecordV1(scope, connectionId)
     if (!removed.ok) return refuse("connection-handler-error", `alpha connection: ${removed.reason}`)
     return { ok: true, disconnected: true }
   }

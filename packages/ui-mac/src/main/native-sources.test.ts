@@ -3,15 +3,17 @@ import { afterEach, expect, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { initializePackagesStore, closePackagesStore, packagesStore } from "./packages-store/service"
 import { createNativeSources } from "./native-sources"
 import { nativeDirectoryLabel, nativeSourceScope } from "../shared/native-source-view"
 
 const roots: string[] = []
-afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }) })
+afterEach(async () => { await closePackagesStore(); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }) })
 
 function world(input: { consent?: "granted" | "awaiting-consent" | "consent-denied"; pending?: boolean } = {}) {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "native-sources-")))
   roots.push(base)
+  initializePackagesStore(base, path.join(base, "engine-data"), () => {})
   const home = path.join(base, "home")
   const project = path.join(home, "work", "web")
   fs.mkdirSync(project, { recursive: true })
@@ -47,7 +49,7 @@ test("native rows join ledger, seen sources and project consent", async () => {
   // 没打开项目:只有全局条目;另一个项目的条目不串进来
   expect((await w.native.rows()).map((row) => row.entry)).toEqual(["notes"])
   // 移除后的项目条目只回到它自己的项目
-  expect(await w.native.setState({ file: otherProject, kind: "agent", entry: "a", action: "remove" })).toEqual({ ok: true })
+  expect(await w.native.setState({ projectDir: path.join(w.home, "work", "other"), file: otherProject, kind: "agent", entry: "a", action: "remove" })).toEqual({ ok: true })
   expect((await w.native.rows(w.project)).map((row) => row.entry)).toEqual(["notes", "notify.js"])
   expect((await w.native.rows(path.join(w.home, "work", "other"))).find((row) => row.entry === "a")).toMatchObject({ removed: true, scope: "project" })
   expect(w.reloads).toEqual(["native source remove agent:a"])
@@ -87,4 +89,19 @@ test("native directory labels and scope follow where the file was discovered", (
   expect(nativeSourceScope("/Users/u/work/opencode.jsonc", { home, project })).toBe("project")
   expect(nativeSourceScope("/Users/u/opencode.json", { home, project })).toBe("global")
   expect(nativeSourceScope("/Users/u/work/web/skills/x/SKILL.md", { home })).toBe("global")
+})
+
+// Integration: the approved initial v1 table owns native state across process generations.
+test("native bindings are scoped SQLite rows and survive restart without installs.json", async () => {
+  const w = world()
+  const file = path.join(w.project, ".opencode/agents/reviewer.md")
+  const source = { file, kind: "agent" as const, entry: "reviewer", active: true }
+  await w.native.sync(w.project, [source])
+  await w.native.setState({ ...source, projectDir: w.project, action: "remove" })
+  expect(packagesStore().read(db => db.prepare("SELECT scope_key,target,removed FROM native_source_bindings").get())).toMatchObject({ target: "", removed: 1 })
+  expect(fs.existsSync(path.join(w.base, "ledger", "installs.json"))).toBe(false)
+  await closePackagesStore()
+  initializePackagesStore(w.base, path.join(w.base, "engine-data"), () => {})
+  expect((await w.native.sync(w.project, [source])).ok).toBe(true)
+  expect((await w.native.rows(w.project))[0]).toMatchObject({ removed: true })
 })

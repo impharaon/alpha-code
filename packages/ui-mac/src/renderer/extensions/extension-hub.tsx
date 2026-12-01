@@ -231,7 +231,7 @@ export function ExtensionHub(props: {
     setNativeBusy((current) => ({ ...current, [id]: true }))
     setNativeErr((current) => ({ ...current, [id]: "" }))
     try {
-      const result = await extIpc.setNativeSourceState({ file: row.file, kind: row.kind, entry: row.entry, ...(row.target !== undefined ? { target: row.target } : {}), action })
+      const result = await extIpc.setNativeSourceState({ ...(row.scope === "project" ? { projectDir: projectDir() } : {}), file: row.file, kind: row.kind, entry: row.entry, ...(row.target !== undefined ? { target: row.target } : {}), action })
       if (!result.ok) {
         setNativeErr((current) => ({ ...current, [id]: extensionError(result.reason, "codepuppy.ext.error.toggle") }))
         return

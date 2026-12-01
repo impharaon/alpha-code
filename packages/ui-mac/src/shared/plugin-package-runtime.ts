@@ -1,6 +1,6 @@
-import type { Entry } from "./host-extension-package-contract/plugin-package"
+import type { EntryV2 } from "@codepuppy/kernel"
 
-export function pluginEntryRuntimeAvailable(entry: Entry): boolean {
+export function pluginEntryRuntimeAvailable(entry: EntryV2): boolean {
   if (["skill", "command", "agent", "mcp", "monitor", "lsp", "output-style"].includes(entry.kind)) return true
   return (
     entry.kind === "hook" &&

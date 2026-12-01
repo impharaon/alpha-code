@@ -1,210 +1,71 @@
-// `#1709` —— 项目扩展信任记录(读端 project-trust-truth.ts / 写端 project-trust-truth-write.ts)的判据:位置只由 main 派生的根算出、
-// 严格读(形状不对整份拒;记录或它的目录是符号链接不跟)、按「规范目录 + inode」查找、写端原子且保留别的项目、写端不进 ext 的
-// import 闭包;以及项目里指向记录的符号链接不能让 main 往记录里写。真文件系统(临时目录),期望值手写字面量。
-
-import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { publishTestBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { writeLayerFile } from "./layer-file"
+import { afterEach, beforeEach, expect, test } from "bun:test"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { __resetCodePuppyEnvironmentForTests } from "./codepuppy-environment"
-import { writeProjectPrefs } from "./codepuppy-workdir"
-import {
-  locateProjectTrustTruth,
-  parseProjectTrustTruth,
-  projectTrustEntry,
-  projectTrustIdentity,
-  projectTrustTruthPath,
-  readProjectTrustEntry,
-  readProjectTrustTruth,
-} from "./project-trust-truth"
+import { sha256Hex } from "@codepuppy/kernel"
+import { publishTestBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
+import { projectTrustIdentity, readProjectTrustEntry } from "./project-trust-truth"
 import { recordProjectTrustDecision } from "./project-trust-truth-write"
+import { initializePackagesStore, closePackagesStore, packagesStore } from "./packages-store/service"
+import { layoutPaths } from "./user-data-layout"
 import { relativeImportClosure } from "./process-fence-write-sites"
+import { writeRuntimeSnapshot } from "./packages-store/snapshot"
 
-let root = ""
-let stateRoot = ""
-let record = ""
-
+let root: string
 beforeEach(() => {
-  __resetCodePuppyEnvironmentForTests()
   root = realpathSync(mkdtempSync(join(tmpdir(), "project-trust-")))
-  stateRoot = join(root, "codepuppy-state")
-  mkdirSync(join(stateRoot, "env", "dev"), { recursive: true })
-  publishTestBootstrap({ globalRoot: join(stateRoot, "env", "dev") })
-  record = join(stateRoot, "project-trust", "dev.json")
+  publishTestBootstrap({ globalRoot: layoutPaths(root).engine, userData: root, runtimeSnapshot: layoutPaths(root).runtimeSnapshot })
+  initializePackagesStore(root, join(root, "engine-data"), () => {})
 })
-afterEach(() => {
-  unpublishTestBootstrap()
-  rmSync(root, { recursive: true, force: true })
-})
+afterEach(async () => { await closePackagesStore(); unpublishTestBootstrap(); rmSync(root, { recursive: true, force: true }) })
+const project = (name: string) => { const dir = join(root, name); mkdirSync(join(dir, ".codepuppy"), { recursive: true }); return projectTrustIdentity(dir)! }
 
-const project = (name: string) => {
-  const dir = join(root, name)
-  mkdirSync(join(dir, ".codepuppy"), { recursive: true })
-  return projectTrustIdentity(dir)!
-}
-const quiet = () => {}
-
-describe("位置:只由 main 派生的根算出", () => {
-  test("`<casBaseRoot>/project-trust/<env>.json`;sidecar 的处境(无快照)由启动文档 paths.globalRoot 逆映射,逐字等于手写路径", () => {
-    expect(projectTrustTruthPath("/Users/u/Library/Application Support/codepuppy-state", "prod")).toBe(
-      "/Users/u/Library/Application Support/codepuppy-state/project-trust/prod.json",
-    )
-    expect(locateProjectTrustTruth()).toEqual({ ok: true, path: record })
-  })
-
-  test("文档 paths.globalRoot 不是 `<base>/env/<env>` ⇒ 位置未知:不读、不写,读出来就是一个项目都不信任", () => {
-    const me = project("p")
-    expect(recordProjectTrustDecision(me, true, "2026-11-13T00:00:00.000Z", quiet)).toEqual({ ok: true })
-    const odd = join(root, "odd-root")
-    mkdirSync(odd)
-    publishTestBootstrap({ globalRoot: odd })
-    expect(locateProjectTrustTruth().ok).toBe(false)
-    const lines: string[] = []
-    expect(readProjectTrustEntry(me, (line) => lines.push(line))).toBeUndefined()
-    expect(lines).toHaveLength(1)
-    expect(recordProjectTrustDecision(me, true, "2026-11-13T00:00:00.000Z", quiet).ok).toBe(false)
-  })
+// Integration: native consent's actual SQL writer and the sidecar's snapshot reader.
+test("project decisions commit to the ledger and preserve other projects in the snapshot", async () => {
+  const a = project("a"), b = project("b")
+  expect(readProjectTrustEntry(a, () => {})).toBeUndefined()
+  expect(await recordProjectTrustDecision(a, true, "2026-11-13T01:00:00.000Z", () => {})).toEqual({ ok: true })
+  expect(await recordProjectTrustDecision(b, false, "2026-11-13T02:00:00.000Z", () => {})).toEqual({ ok: true })
+  expect(readProjectTrustEntry(a)?.granted).toBe(true)
+  expect(readProjectTrustEntry(b)?.granted).toBe(false)
+  expect(packagesStore().read(db => db.prepare("SELECT scope_key,project_path,decision FROM project_trust WHERE project_path = ?").get(a.directory))).toEqual({ scope_key: sha256Hex(new TextEncoder().encode(a.directory)), project_path: a.directory, decision: "trusted" })
+  expect(await recordProjectTrustDecision(a, false, "2026-11-13T03:00:00.000Z", () => {})).toEqual({ ok: true })
+  expect(readProjectTrustEntry(a)?.granted).toBe(false)
+  expect(readProjectTrustEntry(b)?.granted).toBe(false)
 })
 
-describe("严格读", () => {
-  const good = { v: 1, projects: { "/a/p": { ino: "12", version: 1, granted: true, decidedAt: "2026-11-13T00:00:00.000Z" } } }
-
-  test("合法形状读得回;每一种不对的形状都整份拒", () => {
-    expect(parseProjectTrustTruth(JSON.stringify(good))).toEqual({ ok: true, projects: good.projects })
-    const entry = good.projects["/a/p"]
-    const bad: unknown[] = [
-      "not json",
-      [],
-      { v: 2, projects: {} },
-      { v: 1, projects: {}, extra: 1 },
-      { v: 1, projects: [] },
-      { v: 1, projects: { "relative/p": entry } },
-      { v: 1, projects: { "/a/../p": entry } },
-      { v: 1, projects: { "/a/p": { ...entry, ino: 12 } } },
-      { v: 1, projects: { "/a/p": { ...entry, ino: "0x1" } } },
-      { v: 1, projects: { "/a/p": { ...entry, version: 0 } } },
-      { v: 1, projects: { "/a/p": { ...entry, granted: "yes" } } },
-      { v: 1, projects: { "/a/p": { ...entry, decidedAt: "" } } },
-      { v: 1, projects: { "/a/p": { ...entry, extra: true } } },
-      { v: 1, projects: { "/a/p": { ino: "12", version: 1, granted: true } } },
-    ]
-    for (const value of bad) expect(parseProjectTrustTruth(typeof value === "string" ? value : JSON.stringify(value)).ok).toBe(false)
+test("project files cannot grant consent and old prompt versions are omitted by the main projection", async () => {
+  const a = project("a")
+  writeFileSync(join(a.directory, ".codepuppy", "prefs.json"), JSON.stringify({ extensionsConsent: { version: 1, granted: true } }))
+  expect(readProjectTrustEntry(a, () => {})).toBeUndefined()
+  await recordProjectTrustDecision(a, true, "2026-11-13T01:00:00.000Z", () => {})
+  await packagesStore().mutate("save-config", async () => {}, db => {
+    db.prepare("UPDATE project_trust SET prompt_version = 0").run()
+    return { value: undefined, afterCommit: [{ kind: "runtime-snapshot" }] }
   })
-
-  test("目录或文件不存在 ⇒ 没有决定(absent,不是错误);坏文件 ⇒ 拒并出声", () => {
-    expect(readProjectTrustTruth(record)).toEqual({ ok: true, absent: true, projects: {} })
-    mkdirSync(join(stateRoot, "project-trust"))
-    expect(readProjectTrustTruth(record)).toEqual({ ok: true, absent: true, projects: {} })
-    writeFileSync(record, "{")
-    expect(readProjectTrustTruth(record).ok).toBe(false)
-    const lines: string[] = []
-    expect(readProjectTrustEntry(project("p"), (line) => lines.push(line))).toBeUndefined()
-    expect(lines).toHaveLength(1)
-  })
-
-  test("记录文件是符号链接、或记录目录是符号链接 ⇒ 不跟过去,一个项目都不信任(指向的那份里明明写着同意)", () => {
-    const me = project("p")
-    const forged = join(root, "forged")
-    mkdirSync(forged)
-    writeFileSync(join(forged, "dev.json"), JSON.stringify({ v: 1, projects: { [me.directory]: { ino: me.ino, version: 1, granted: true, decidedAt: "x" } } }))
-    // 先证明那份伪造记录本身是合法的:换成普通文件就会被接受
-    expect(projectTrustEntry((readProjectTrustTruth(join(forged, "dev.json")) as { projects: never }).projects, me)?.granted).toBe(true)
-    mkdirSync(join(stateRoot, "project-trust"))
-    symlinkSync(join(forged, "dev.json"), record)
-    expect(readProjectTrustTruth(record).ok).toBe(false)
-    expect(readProjectTrustEntry(me, quiet)).toBeUndefined()
-    rmSync(join(stateRoot, "project-trust"), { recursive: true })
-    symlinkSync(forged, join(stateRoot, "project-trust"), "dir")
-    expect(readProjectTrustTruth(record).ok).toBe(false)
-    expect(readProjectTrustEntry(me, quiet)).toBeUndefined()
-    // 写端也不往链接后面写
-    expect(recordProjectTrustDecision(me, false, "y", quiet).ok).toBe(false)
-    expect(JSON.parse(readFileSync(join(forged, "dev.json"), "utf8")).projects[me.directory].granted).toBe(true)
-  })
+  expect(readProjectTrustEntry(a, () => {})).toBeUndefined()
+  expect(JSON.parse(readFileSync(layoutPaths(root).runtimeSnapshot, "utf8")).projectTrust).toEqual([])
 })
 
-describe("查找:规范目录逐字相等且 inode 相等", () => {
-  test("同路径同 inode ⇒ 命中;同路径换了 inode(删掉后重建)⇒ 不命中;别的路径 ⇒ 不命中", () => {
-    const me = project("p")
-    const projects = { [me.directory]: { ino: me.ino, version: 1, granted: true, decidedAt: "x" } }
-    expect(projectTrustEntry(projects, me)?.granted).toBe(true)
-    rmSync(me.directory, { recursive: true })
-    mkdirSync(me.directory)
-    const recreated = projectTrustIdentity(me.directory)!
-    expect(recreated.ino).not.toBe(me.ino)
-    expect(projectTrustEntry(projects, recreated)).toBeUndefined()
-    expect(projectTrustEntry(projects, { directory: `${me.directory}2`, ino: me.ino })).toBeUndefined()
-    expect(projectTrustEntry({}, { directory: "__proto__", ino: "1" })).toBeUndefined()
-  })
+test("a project moved while consent is pending cannot receive that decision", async () => {
+  const a = project("a")
+  renameSync(a.directory, join(root, "moved"))
+  mkdirSync(a.directory)
+  expect((await recordProjectTrustDecision(a, true, "2026-11-13T01:00:00.000Z", () => {})).ok).toBe(false)
+  expect(readProjectTrustEntry(a, () => {})).toBeUndefined()
 })
 
-describe("写端", () => {
-  test("落盘字节固定;第二个项目追加、同一项目覆盖、别的项目保留;目录里没有临时文件", () => {
-    const a = project("a")
-    const b = project("b")
-    expect(recordProjectTrustDecision(a, true, "2026-11-13T01:00:00.000Z", quiet)).toEqual({ ok: true })
-    expect(readFileSync(record, "utf8")).toBe(
-      `{"v":1,"projects":{${JSON.stringify(a.directory)}:{"ino":"${a.ino}","version":1,"granted":true,"decidedAt":"2026-11-13T01:00:00.000Z"}}}\n`,
-    )
-    expect(recordProjectTrustDecision(b, false, "2026-11-13T02:00:00.000Z", quiet)).toEqual({ ok: true })
-    expect(recordProjectTrustDecision(a, false, "2026-11-13T03:00:00.000Z", quiet)).toEqual({ ok: true })
-    const read = readProjectTrustTruth(record)
-    expect(read).toEqual({
-      ok: true,
-      absent: false,
-      projects: {
-        [a.directory]: { ino: a.ino, version: 1, granted: false, decidedAt: "2026-11-13T03:00:00.000Z" },
-        [b.directory]: { ino: b.ino, version: 1, granted: false, decidedAt: "2026-11-13T02:00:00.000Z" },
-      },
-    })
-    expect(readdirSync(join(stateRoot, "project-trust"))).toEqual(["dev.json"])
-  })
-
-  test("写端不进 ext 的 import 闭包,读端在(ext 只读不写)", () => {
-    const repoRoot = resolve(import.meta.dir, "../../../..")
-    const closure = relativeImportClosure(join(repoRoot, "packages/ext/src/plugin.ts")).map((file) => file.slice(repoRoot.length + 1))
-    expect(closure).toContain("packages/ui-mac/src/main/project-trust-truth.ts")
-    expect(closure).not.toContain("packages/ui-mac/src/main/project-trust-truth-write.ts")
-  })
-
-  test("审计 Minor 1:现有记录读不出来(I/O 错误,这里是 EACCES)⇒ 拒写、走「未能保存」,别的项目的决定原样留着", () => {
-    const a = project("a")
-    const b = project("b")
-    expect(recordProjectTrustDecision(a, true, "2026-11-13T01:00:00.000Z", quiet)).toEqual({ ok: true })
-    const before = readFileSync(record)
-    chmodSync(record, 0o000)
-    try {
-      const written = recordProjectTrustDecision(b, true, "2026-11-13T02:00:00.000Z", quiet)
-      expect(written.ok).toBe(false)
-    } finally {
-      chmodSync(record, 0o600)
-    }
-    expect(readFileSync(record).equals(before)).toBe(true)
-    expect(readProjectTrustEntry(a, quiet)?.granted).toBe(true)
-  })
-
-  test("现有记录坏了 ⇒ 出一行原因、只留这一次的决定", () => {
-    const a = project("a")
-    mkdirSync(join(stateRoot, "project-trust"))
-    writeFileSync(record, "{ broken")
-    const lines: string[] = []
-    expect(recordProjectTrustDecision(a, true, "t", (line) => lines.push(line))).toEqual({ ok: true })
-    expect(lines).toHaveLength(1)
-    expect(readProjectTrustEntry(a, quiet)?.granted).toBe(true)
-  })
-})
-
-describe("项目里指向记录的符号链接不能让 main 写进记录", () => {
-  test("项目 `.codepuppy/prefs.json` 链到记录文件 ⇒ main 往项目 prefs 写(externalImport 那条路)被拒,记录字节不变", () => {
-    const me = project("p")
-    expect(recordProjectTrustDecision(me, false, "2026-11-13T00:00:00.000Z", quiet)).toEqual({ ok: true })
-    const before = readFileSync(record)
-    symlinkSync(record, join(me.directory, ".codepuppy", "prefs.json"))
-    const written = writeProjectPrefs(me.directory, { extensionsConsent: { version: 1, granted: true, decidedAt: "x" } })
-    expect(written.ok).toBe(false)
-    expect(readFileSync(record).equals(before)).toBe(true)
-    expect(existsSync(join(me.directory, ".codepuppy", "prefs.json"))).toBe(true)
-    expect(statSync(record).isFile()).toBe(true)
-  })
+test("an unavailable snapshot denies consent and neither the SQLite owner nor its writer enters ext", async () => {
+  const a = project("a")
+  await recordProjectTrustDecision(a, true, "2026-11-13T01:00:00.000Z", () => {})
+  writeLayerFile(layoutPaths(root).runtimeSnapshot, "{broken")
+  expect(readProjectTrustEntry(a, () => {})).toBeUndefined()
+  packagesStore().read(db => writeRuntimeSnapshot(db, root, join(root, "engine-data")))
+  expect(readProjectTrustEntry(a)?.granted).toBe(true)
+  const repo = resolve(import.meta.dir, "../../../..")
+  const closure = relativeImportClosure(join(repo, "packages/ext/src/plugin.ts")).map(file => file.slice(repo.length + 1))
+  expect(closure).toContain("packages/ui-mac/src/main/project-trust-truth.ts")
+  expect(closure).not.toContain("packages/ui-mac/src/main/project-trust-truth-write.ts")
+  expect(closure).not.toContain("packages/ui-mac/src/main/packages-store/index.ts")
 })

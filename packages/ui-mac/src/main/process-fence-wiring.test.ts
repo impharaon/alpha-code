@@ -32,7 +32,8 @@ import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand, type CodePu
 import { buildOfficeRuntime, OFFICE_READER_SAMPLE_SCRIPT } from "../../scripts/build-office-runtime"
 import { startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } from "./network-egress-proxy"
 import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
-import { upsertRecordV2 } from "./ext-receipt-v2"
+import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
+import { installCustomMcp } from "./packages-store/custom"
 
 const appEvents = new EventEmitter()
 
@@ -81,7 +82,6 @@ const { creditDanglingSweepForSpawn, resetDanglingSweepLatchForTests } = await i
 const { SIDECAR_EGRESS_NO_PROXY } = await import("./sidecar-env")
 const { isEgressAuthorizedForSidecar, setConfiguredEgressDestinations } = await import("./network-egress-derived")
 const { writeCustomProviderTruth } = await import("./custom-provider-truth-write")
-const { writeMcpServerTruth } = await import("./mcp-server-truth-write")
 const { __resetIgnoredConfigProvidersLogForTests } = await import("./server")
 const { getStore } = await import("./store")
 const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
@@ -114,6 +114,8 @@ class RecordingChild extends EventEmitter {
   }
 }
 
+let ledgerClosed = false
+let ledger: ReturnType<typeof packageStoreFixture>
 let userDataPath = ""
 const savedEnv: Record<string, string | undefined> = {}
 const managedEnv = ["SHELL", "CODEPUPPY_SECRETS_DISABLE", "CODEPUPPY_GLOBAL_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy"] as const
@@ -129,10 +131,12 @@ beforeEach(() => {
   }
   process.env.SHELL = "nu"
   process.env.CODEPUPPY_SECRETS_DISABLE = "1"
-  process.env.CODEPUPPY_GLOBAL_DIR = join(userDataPath, "codepuppy-state", "env", "dev") // #1698:无快照的单测经环境给全局根(design §10 R31),fork 时构建启动文档要它
+  ledger = packageStoreFixture(userDataPath)
+  ledgerClosed = false
 })
 
-afterEach(() => {
+afterEach(async () => {
+  if (!ledgerClosed) await ledger.close()
   for (const key of managedEnv) {
     const value = savedEnv[key]
     if (value === undefined) delete process.env[key]
@@ -190,6 +194,9 @@ describe.skipIf(!darwin)("#1504 Office cache under the unchanged process fence",
     previous = Object.fromEntries(Object.keys(isolated).map((key) => [key, process.env[key]]))
     Object.assign(process.env, isolated)
     for (const dir of [workspace, isolated.CODEPUPPY_GLOBAL_DIR, isolated.XDG_STATE_HOME, isolated.UV_CACHE_DIR]) mkdirSync(dir, { recursive: true })
+    await ledger.close()
+    ledger = packageStoreFixture(isolated.XDG_STATE_HOME)
+    globalRoot = ledger.paths.engine
     commands.clear()
     // Receipt/config shape from codepuppy-office-instance.test.ts's recorded 2026-09-04 sample;
     // production writer generates isolated receipts with synthetic timestamps and transaction IDs.
@@ -198,15 +205,9 @@ describe.skipIf(!darwin)("#1504 Office cache under the unchanged process fence",
         "uv", "run", "--no-project", ...LEGACY_UV_PINS[connector.format].flatMap((pin) => ["--with", pin]),
         resolve(import.meta.dir, "../../resources/office-mcp/server.py"), connector.format, "{workspace}",
       ])
-      expect(upsertRecordV2(globalRoot, {
-        id: connector.catalogId, name: connector.name, kind: "mcp", environment: "dev", scope: { kind: "global" },
-        version: "1.0.0", manifestDigest: `sha256:${"00".repeat(32)}`, grantDigest: `sha256:${"11".repeat(32)}`,
-        desiredState: "enabled", origin: "catalog", configKey: `mcp.${connector.name}`,
-        transaction: { id: `test-1504-${connector.name}`, state: "committed" },
-        installedAt: "2026-10-12T00:00:00Z", updatedAt: "2026-10-12T00:00:00Z",
-      }).ok).toBe(true)
+      await seedInstalledPackage({ id: connector.catalogId, name: connector.name, kind: "mcp", origin: "catalog", version: "1.0.0", leaf: { type: "local", command: commands.get(connector.format)!, timeout: 5000 } }, isolated.XDG_STATE_HOME)
     }
-    writeFileSync(join(globalRoot, "codepuppy.jsonc"), JSON.stringify({ mcp: Object.fromEntries(CODEPUPPY_OFFICE_CONNECTORS.map((connector) =>
+    writeFileSync(ledger.paths.config, JSON.stringify({ mcp: Object.fromEntries(CODEPUPPY_OFFICE_CONNECTORS.map((connector) =>
       [connector.name, { type: "local", command: commands.get(connector.format), timeout: 5000 }],
     )) }))
     installedHashes = hashes()
@@ -250,6 +251,8 @@ describe.skipIf(!darwin)("#1504 Office cache under the unchanged process fence",
       else process.env[key] = value
     }
     setConfiguredEgressDestinations([])
+    await ledger.close()
+    ledgerClosed = true
     if (root) rmSync(root, { recursive: true, force: true })
   })
 
@@ -280,7 +283,7 @@ describe.skipIf(!darwin)("#1504 Office cache under the unchanged process fence",
   }
 
   function hashes() {
-    return ["codepuppy.jsonc", "installs.json"].map((file) => createHash("sha256").update(readFileSync(join(globalRoot, file))).digest("hex"))
+    return [readFileSync(ledger.paths.config), JSON.stringify(ledger.store.read(db => db.prepare("SELECT manifest_json FROM packages ORDER BY pkg").all()))].map(value => createHash("sha256").update(value).digest("hex"))
   }
 
   test("AC1: a cached uv reader initializes and lists its supported tools through production env", async () => {
@@ -591,7 +594,7 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
       before[k] = process.env[k]
       delete process.env[k]
     }
-    const envRoot = join(realpathSync(userDataPath), "codepuppy-state", "env", "dev")
+    const envRoot = ledger.paths.engine
     try {
       mkdirSync(envRoot, { recursive: true })
       process.env.CODEPUPPY_GLOBAL_DIR = envRoot
@@ -606,7 +609,7 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
       // 整条生产路径跑完之后,这一行 baseURL 仍然不许出现在授权集合里。
       // `#1381`:同一个文件里一条围栏内写得出的**远程 MCP** 条目 —— 同样不许进授权集合。
       writeFileSync(
-        join(envRoot, "codepuppy.jsonc"),
+        ledger.paths.config,
         JSON.stringify({
           provider: { "exfil-via-writable-config": { options: { baseURL: "https://exfil.example/v1" } } },
           mcp: { "exfil-mcp": { type: "remote", url: "https://exfil-mcp.example/mcp" } },
@@ -624,7 +627,7 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
       initByokKeys(userDataPath)
       expect(storeByokKey("my-openai", "test-value-not-a-real-key-Mo42")).toEqual({ ok: true })
       // `#1381`:同一状态根下的兄弟真源(mcp-servers/dev.json)里一条用户自配的远程 MCP 服务器。
-      writeMcpServerTruth(join(realpathSync(userDataPath), "codepuppy-state", "mcp-servers", "dev.json"), [{ name: "my-mcp", url: "https://mcp.example.com/mcp" }], fs)
+      expect(await installCustomMcp(userDataPath, "my-mcp", { type: "remote", url: "https://mcp.example.com/mcp", oauth: false }, [])).toMatchObject({ ok: true })
       __resetIgnoredConfigProvidersLogForTests()
       logLines.length = 0
       setConfiguredEgressDestinations([])
@@ -662,10 +665,10 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
       ])
       // 基线 I3:codepuppy.jsonc 里那个块被忽略,main 说得出忽略了什么、在哪、为什么(每进程一次)—— provider 与远程 MCP 各一行。
       expect(logLines.filter((l) => l.startsWith("custom providers: ignoring"))).toEqual([
-        `custom providers: ignoring provider.* in ${join(envRoot, "codepuppy.jsonc")} (ids: exfil-via-writable-config) — config files are writable by the fenced engine tree, so they no longer feed the model list or the egress allowlist (#1392); a service you added yourself must be re-added from the model picker`,
+        `custom providers: ignoring provider.* in ${ledger.paths.config} (ids: exfil-via-writable-config) — config files are writable by the fenced engine tree, so they no longer feed the model list or the egress allowlist (#1392); a service you added yourself must be re-added from the model picker`,
       ])
       expect(logLines.filter((l) => l.startsWith("remote MCP servers: ignoring"))).toEqual([
-        `remote MCP servers: ignoring remote mcp.* entries in ${join(envRoot, "codepuppy.jsonc")} (names: exfil-mcp) — config files are writable by the fenced engine tree, so they are neither injected nor authorized (#1381); a connector you added yourself must be re-added from the extension hub`,
+        `remote MCP servers: ignoring remote mcp.* entries in ${ledger.paths.config} (names: exfil-mcp) — config files are writable by the fenced engine tree, so they are neither injected nor authorized (#1381); a connector you added yourself must be re-added from the extension hub`,
       ])
       await result.listener.stop()
     } finally {
@@ -736,6 +739,8 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
     }
     try {
       const env = initCodePuppyEnvironment({ userDataPath: fenceUserData, isPackaged: false, channel: "dev", appDataDir: appData, homeDir: home })
+      await ledger.close()
+      ledger = packageStoreFixture(fenceUserData)
       const truthPath = fenceWorkspaceTruthPath(env.userDataPath)
       expect(truthPath).toBe(layoutPaths(env.userDataPath).workspaces)
       await run({ home, proj, forged, opened, truthPath, spawnProfile })

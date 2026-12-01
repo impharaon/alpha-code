@@ -141,7 +141,8 @@ test("V2 rejects unknown keys, identity, names, duplicate entries, paths and tre
   expect(codes({ ...value, id: "bad/id" })).toContain("bad-id")
   expect(codes({ ...value, name: "../invalid" })).toContain("bad-name")
   expect(codes({ ...value, entries: [value.entries[0], value.entries[0]] })).toContain("duplicate-entry")
-  expect(codes({ ...value, entries: Array.from({ length: 33 }, (_, index) => ({ ...value.entries[0], id: String(index) })) })).toContain("too-many-entries")
+  expect(decodePluginPackageV2({ ...value, entries: Array.from({ length: 256 }, (_, index) => ({ ...value.entries[0], id: String(index) })) }).ok).toBe(true)
+  expect(codes({ ...value, entries: Array.from({ length: 257 }, (_, index) => ({ ...value.entries[0], id: String(index) })) })).toContain("too-many-entries")
   expect(codes({ ...value, entries: [{ ...value.entries[0], sourcePath: "../outside" }] })).toContain("path-escape")
   expect(codes({ ...value, treeDigest: "sha256:" + "0".repeat(64) })).toContain("schema")
   expect(codes({ ...value, entries: [{ ...value.entries[0], sourcePath: "missing.md" }] })).toContain("missing-file")
@@ -236,4 +237,17 @@ test("requires kernelRevision accepts positive safe integers and rejects invalid
     expect(decodePluginPackageV2({ ...manifest(), requires: { kernelRevision } }).ok).toBe(true)
   for (const kernelRevision of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "1"])
     expect(codes({ ...manifest(), requires: { kernelRevision } })).toContain("schema")
+})
+
+// Fast layer: callback samples from ui-mac's existing MCP OAuth configuration contract.
+test("MCP OAuth callback URLs retain HTTP callbacks and reject invalid or credential-bearing URLs", () => {
+  const oauth = { id: "login:sample", componentId: "sample", kind: "mcp-oauth", required: true, serviceId: "sample", serverUrl: "https://mcp.example.com/mcp" }
+  const entry = { kind: "mcp", transport: "http", url: [oauth.serverUrl], headers: {}, oauth }
+  for (const redirectUri of ["https://client.example.com/callback", "http://127.0.0.1:4321/callback"]) {
+    const decoded = decodePluginPackageV2(samplePackage({ ...entry, oauth: { ...oauth, oauth: { redirectUri } } }))
+    expect(decoded).toMatchObject({ ok: true, value: { entries: [{ oauth: { oauth: { redirectUri } } }] } })
+  }
+  for (const redirectUri of ["file:///tmp/callback", "javascript:alert(1)", "/callback", "https://user:password@client.example.com/callback", "https://client.example.com/\ncallback", "https://client.example.com/\u007fcallback", 12, null])
+    expect(codes(samplePackage({ ...entry, oauth: { ...oauth, oauth: { redirectUri } } }))).toContain("schema")
+  expect(codes(samplePackage({ ...entry, oauth: { ...oauth, oauth: { redirectURI: "https://client.example.com/callback" } } }))).toContain("unknown-field")
 })

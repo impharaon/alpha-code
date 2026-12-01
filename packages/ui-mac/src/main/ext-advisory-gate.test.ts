@@ -15,7 +15,7 @@ import { ARCHIVED_OFFICE_ADVISORIES, RETIRED_COMMUNITY_OFFICE_CONNECTORS } from 
 import { setInstallStateByKey } from "./ext-install-planner"
 import { validateAdvisoriesDoc, type AdvisoriesDoc } from "./catalog-channels"
 import { refreshChannelCatalog } from "./catalog-channels"
-import { upsertRecordV2 } from "./ext-receipt-v2"
+import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 
 const NOW = Date.parse("2026-07-13T12:00:00.000Z")
 const VEC_DIR = path.join(import.meta.dir, "testvectors", "catalog-channels")
@@ -30,10 +30,12 @@ const vectorAdvisories = (() => {
 const fresh = (doc: AdvisoriesDoc) => ({ doc, stale: false })
 
 let dir: string
+let ledger: ReturnType<typeof packageStoreFixture> | undefined
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "advisory-gate-"))
 })
-afterEach(() => {
+afterEach(async () => {
+  await ledger?.close(); ledger = undefined
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -213,19 +215,9 @@ describe("#315 生产链 wiring:refresh 落盘 → makeAdvisoryGate 真信任链
     expect(r.source).toBe("remote")
 
     // ② 账本里放一条 disabled 的 catalog 来源 v2 record(全局 scope)
-    const globalRoot = path.join(dir, "codepuppy-root")
-    fs.mkdirSync(globalRoot, { recursive: true })
-    const up = upsertRecordV2(globalRoot, {
-      id: "skill:demo",
-      name: "demo",
-      kind: "skill",
-      environment: "prod",
-      scope: { kind: "global" },
-      desiredState: "disabled",
-      origin: "catalog",
-      installedAt: "2026-07-13T00:00:00.000Z",
-    })
-    expect(up.ok).toBe(true)
+    ledger = packageStoreFixture(dir)
+    const globalRoot = ledger.paths.engine
+    await seedInstalledPackage({ id: "skill:demo", kind: "skill", name: "demo", origin: "catalog", desiredState: "disabled" }, dir)
 
     // ③ 真 gate(makeAdvisoryGate 读真实 state,真信任链)+ 真 planner:enable 被拒
     const gate = makeAdvisoryGate(dir, { now: () => NOW, builtinKeyB64: k.publicKeyB64 })

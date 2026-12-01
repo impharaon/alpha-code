@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto"
 import type { AutomationGlobalState, AutomationStoreErrorCode, AutomationTask } from "../shared/automation-types"
 import { AUTOMATION_DEFAULTS } from "../shared/automation-types"
 import { isValidCron } from "../shared/automation-schedule"
-import { codepuppyGlobalRoot } from "./codepuppy-installs"
+import { codepuppyGlobalRoot } from "./engine-config-truth"
 import { getLogger } from "./logging"
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/

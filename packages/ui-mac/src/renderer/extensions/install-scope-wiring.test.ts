@@ -176,7 +176,7 @@ describe("REQ-136 wiring: only catalog MCP may submit Current project", () => {
 
   test("main projects consent first and probes only the resolved current project", () => {
     const source = read("../../main/ext-ipc.ts")
-    const state = source.slice(source.indexOf("const projectMcpState ="), source.indexOf("const { persistMcpBody }"))
+    const state = source.slice(source.indexOf("const projectMcpState ="), source.indexOf("const hubViewChangedListeners ="))
     expect(state).toContain('return "awaiting-consent"')
     expect(state).toContain('return "consent-denied"')
     expect(state).toContain('return "disabled"')
@@ -189,8 +189,10 @@ describe("REQ-136 wiring: only catalog MCP may submit Current project", () => {
     expect(state).not.toContain("withExtensionsConsent")
     expect(source).toContain("disabledMcpNames.has(receipt.name)")
     // REQ-234 `#1529`:项目提交只请求重载**该项目目录**,绝不借道 name-only 的 global 重载 / 状态。
-    const reloadAfterInstall = source.slice(source.indexOf("const requestReloadAfterInstall ="), source.indexOf("// REQ-099 #305:未策展自定义 MCP"))
-    expect(reloadAfterInstall).toContain('decoded.intent.scope.scope === "project" ? decoded.intent.scope.projectDir : undefined')
-    expect(reloadAfterInstall).toContain('scope: project ? { directory: project } : "global"')
+    const planner = read("../../main/ext-install-planner.ts")
+    const transaction = read("../../main/packages-store/packages.ts")
+    expect(planner).toContain('const scope = intent.scope.scope === "global" ? "global" as const : { project: intent.scope.projectDir }')
+    expect(planner).toContain('installPackage(packagesStore(), deps.userDataPath, { manifest: prepared.manifest, scope,')
+    expect(transaction).toContain('{ kind: "engine-reload", scope: scope.projectPath ? { project: scope.projectPath } : "global" }')
   })
 })

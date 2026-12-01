@@ -24,9 +24,9 @@ import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { parse as parseJsonc, type ParseError } from "jsonc-parser"
-import type { Capture } from "../shared/host-extension-package-contract/plugin-package"
+import type { Capture } from "@codepuppy/kernel"
 import { exportedFlag } from "@opencode/util/codepuppy-bootstrap"
-import { codepuppyGlobalRoot } from "./codepuppy-installs"
+import { codepuppyGlobalRoot } from "./engine-config-truth"
 import { importSkillFolder } from "./ext-fs-installer"
 import type { InstallTarget } from "../preload/types"
 
@@ -115,41 +115,11 @@ export async function importExternalSkills(
     const r =
       target.scope === "global"
         ? await installGlobal!(s.dir, origin)
-        : importSkillFolder(s.dir, target, origin)
+        : await importSkillFolder(s.dir, target, origin)
     if (r.ok) importedSkills.push(("name" in r && r.name) ? r.name : s.name)
     else skipped.push({ name: s.name, reason: r.reason })
   }
-  if (target.scope === "project" && importedSkills.length > 0) {
-    try {
-      registerProjectSkillsPath(target.projectDir)
-    } catch (error) {
-      skipped.push({ name: "(skills 注册)", reason: error instanceof Error ? error.message : String(error) })
-    }
-  }
   return { importedSkills, skipped }
-}
-
-/** 项目 `codepuppy.jsonc`:确保 skills.paths 含 "./.codepuppy/skills"(相对路径,项目可移动;幂等原子写)。 */
-export function registerProjectSkillsPath(projectDir: string): void {
-  const file = path.join(projectDir, PROJECT_HIDDEN_DIR, "codepuppy.jsonc")
-  let cfg: Record<string, unknown> = {}
-  try {
-    const parsed: unknown = parseJsonc(fs.readFileSync(file, "utf8"))
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) cfg = parsed as Record<string, unknown>
-  } catch {
-    /* 不存在/坏 → 新建 */
-  }
-  const skills =
-    cfg.skills && typeof cfg.skills === "object" && !Array.isArray(cfg.skills)
-      ? (cfg.skills as Record<string, unknown>)
-      : ((cfg.skills = {}) as Record<string, unknown>)
-  const paths = Array.isArray(skills.paths) ? (skills.paths as unknown[]) : ((skills.paths = []) as unknown[])
-  if (paths.includes(`./${PROJECT_HIDDEN_DIR}/skills`)) return
-  paths.push(`./${PROJECT_HIDDEN_DIR}/skills`)
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  const tmp = file + ".tmp"
-  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + "\n")
-  fs.renameSync(tmp, file)
 }
 
 /** 项目 CLAUDE.md → AGENTS.md(引擎原生约定)。已有 AGENTS.md → 不动 + 如实报告(C28)。 */

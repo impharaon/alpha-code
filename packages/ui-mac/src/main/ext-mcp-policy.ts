@@ -6,23 +6,14 @@
 
 import * as fs from "node:fs"
 import * as path from "node:path"
-import type { InstallMeta } from "../preload/types"
-import type { ConfigResult } from "./ext-config"
-import { persistMcp } from "./ext-config"
+
+
+
 import { aggregateFilesDigest, sha256Hex } from "./ext-manifest-v2"
-import {
-  CODEPUPPY_OFFICE_CONNECTORS,
-  CODEPUPPY_OFFICE_PYTHON_SLOT,
-  CODEPUPPY_OFFICE_SERVER_SLOT,
-  WORKSPACE_MARKER,
-  codepuppyOfficeInstallCommand,
-  checkCodePuppyOfficeMcpSafety,
-  isCodePuppyOfficeMcp,
-  isRetiredOfficeMcp,
-  officeRuntimePython,
-  type OfficeRuntimeReadiness,
-} from "../shared/office-advisories"
-import { resourcesRoot } from "./ext-fs-installer"
+import { CODEPUPPY_OFFICE_CONNECTORS, CODEPUPPY_OFFICE_PYTHON_SLOT, CODEPUPPY_OFFICE_SERVER_SLOT, WORKSPACE_MARKER, codepuppyOfficeInstallCommand, checkCodePuppyOfficeMcpSafety, isCodePuppyOfficeMcp, isRetiredOfficeMcp, officeRuntimePython, type OfficeRuntimeReadiness } from "../shared/office-advisories"
+import { resourcesRoot } from "./runtime-resources"
+
+export const RETIRED_OFFICE_MCP_REASON = "community excel-mcp-server is retired; use mcp:codepuppy-excel (REQ-135)"
 
 /** REQ-105 (#319): the Code Puppy Office connectors execute app-bundled bytes, so the only fact that
  *  identifies WHAT RUNS is the content address of that file — the catalog card version (`1.0.0`)
@@ -107,19 +98,9 @@ export function officeRuntimeReadiness(codepuppyResourcesRoot: string = resource
 export function applyMcpWritePolicy(name: string, server: Record<string, unknown>, platform: string = process.platform): McpWritePolicyResult {
   if (server && typeof server === "object") {
     if (isRetiredOfficeMcp(name, server)) {
-      return { ok: false, reason: "community excel-mcp-server is retired; use mcp:codepuppy-excel (REQ-135)" }
+      return { ok: false, reason: RETIRED_OFFICE_MCP_REASON }
     }
     return applyCodePuppyOfficeWorkspacePolicy(name, server, platform)
   }
   return { ok: false, reason: "invalid server config" }
-}
-
-/** MCP 写盘唯一策略入口(未策展直写通道):先过 Office 策略(拒绝即 fail-closed 不落盘),
- *  再 persistMcp。单装 catalog 事务走 applyMcpWritePolicy + config action。 */
-export function persistMcpWithPolicy(name: string, server: Record<string, unknown>, meta?: InstallMeta): ConfigResult {
-  if (server && typeof server === "object") {
-    const policy = applyMcpWritePolicy(name, server)
-    if (!policy.ok) return policy
-  }
-  return persistMcp(name, server, meta)
 }

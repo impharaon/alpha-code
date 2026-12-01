@@ -1,21 +1,21 @@
+import { watchRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import { Effect, ManagedRuntime, Redacted, Stream } from "effect"
 import { ChildProcess } from "effect/process"
-import { realpathSync, statSync, unwatchFile, watchFile } from "node:fs"
+import { realpathSync, statSync } from "node:fs"
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { AppProcess } from "../../util/src/process"
 import { ExtensionExecutionOrigin, extensionProcessLayer, readExecutionFile } from "./execution"
 import { codepuppyCredential } from "../../util/src/codepuppy-credentials"
 import { pluginProcessConfig } from "../../ui-mac/src/shared/plugin-mcp-config"
-import { renderPluginText, type Entry, type Json, type JsonTemplate, type PluginPackage, type Text } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-package"
-import { INSTALLED_PLUGIN_SETTINGS_FILE } from "../../ui-mac/src/shared/installed-plugin-settings"
+import { renderPluginText, type Entry, type Json, type JsonTemplate, type Text } from "@codepuppy/kernel"
 import type { LanguageServerStateV1, PackageLanguageStatusMessage } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import { allInstalledPluginPackages } from "./plugin-package-skills"
 import { readPackageAllowSet } from "./gen-skill-paths"
 import { managedPackageEntryAllowedHere } from "./package-scope"
 
 /** The installed content a status belongs to: a copy's tree digest, a link's binding (main keys the graph by the same value). */
-const installedIdentity = (description: PluginPackage) => description.materialization === "copy" ? description.treeDigest : description.link.bindingId
+const installedIdentity = (installed: Installed) => installed.manifestDigest
 
 type LanguageEntry = Extract<Entry, { kind: "lsp" }>
 type Installed = ReturnType<typeof allInstalledPluginPackages>[number]
@@ -121,7 +121,6 @@ export function createPackageLanguageServices(input: { root: string; directory: 
   const runtime = ManagedRuntime.make(extensionProcessLayer())
   const servers = new Map<string, Server>()
   const documentUpdates = new Map<string, Promise<number>>()
-  const observed = new Set<string>()
   let disposed = false
   const workspaceRoot = () => input.projectRoot() ?? input.directory
   /** One URI per real file, whether a tool names it through an alias, relatively or as a preview real path. */
@@ -151,7 +150,7 @@ export function createPackageLanguageServices(input: { root: string; directory: 
   const declaredCommand = (server: Server) => renderPluginText(server.entry.server.command, { pluginRoot: "${CLAUDE_PLUGIN_ROOT}", projectDir: "${CLAUDE_PROJECT_DIR}" })
   const setStatus = (server: Server, state: LanguageServerStateV1, detail?: string) => {
     if (server.status.state === state && server.status.detail === detail) return
-    server.status = { packageId: server.packageId, entryId: server.entry.id, sourceName: server.entry.sourceName, treeDigest: installedIdentity(server.installed.description), state, ...(detail === undefined ? {} : { detail }) }
+    server.status = { packageId: server.packageId, entryId: server.entry.id, sourceName: server.entry.sourceName, treeDigest: installedIdentity(server.installed), state, ...(detail === undefined ? {} : { detail }) }
     if (servers.get(server.key) === server && !disposed) input.report(server.status)
   }
   const checkProgram = (server: Server) => {
@@ -170,10 +169,6 @@ export function createPackageLanguageServices(input: { root: string; directory: 
   const active = () => {
     const allow = readPackageAllowSet(input.root)
     return allInstalledPluginPackages(input.root).filter(installed => {
-      for (const file of ["current.json", INSTALLED_PLUGIN_SETTINGS_FILE]) {
-        const pointer = join(input.root, "ext-store", installed.key, file)
-        if (!observed.has(pointer)) { observed.add(pointer); watchFile(pointer, { interval: 100, persistent: false }, reconcile) }
-      }
       return installed.settings && managedPackageEntryAllowedHere("bundle", installed.key.slice("bundle--".length), allow, input.projectRoot())
     })
   }
@@ -192,13 +187,12 @@ export function createPackageLanguageServices(input: { root: string; directory: 
       if (servers.has(key)) continue
       const packageId = item.installed.settings!.packageId
       const server: Server = { key, generation: item.generation, installed: item.installed, entry: item.entry, packageId, restarts: 0,
-        status: { packageId, entryId: item.entry.id, sourceName: item.entry.sourceName, treeDigest: installedIdentity(item.installed.description), state: "enabled" } }
+        status: { packageId, entryId: item.entry.id, sourceName: item.entry.sourceName, treeDigest: installedIdentity(item.installed), state: "enabled" } }
       servers.set(key, server)
       if (checkProgram(server)) input.report(server.status)
     }
   }
-  const membership = join(input.root, "skills-enabled.json")
-  watchFile(membership, { interval: 100, persistent: false }, reconcile)
+  const stopSnapshot = watchRuntimeSnapshot(input.root, reconcile, input.log)
 
   async function stopServer(server: Server) {
     const running = server.running ?? await server.starting
@@ -465,8 +459,7 @@ export function createPackageLanguageServices(input: { root: string; directory: 
     async dispose() {
       if (disposed) return
       disposed = true
-      unwatchFile(membership, reconcile)
-      for (const pointer of observed) unwatchFile(pointer, reconcile)
+      stopSnapshot()
       const stopping = [...servers.values()]
       servers.clear()
       await Promise.all(stopping.map(stopServer))

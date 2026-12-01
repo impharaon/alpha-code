@@ -1,6 +1,8 @@
+import { closePackagesStore } from "./packages-store/service"
+import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 import { layoutPaths } from "./user-data-layout"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout, secretFilePath } from "./codepuppy-secret-files"
 // SPEC-stored-credentials-fence AC-02(功能部分)/ AC-05(DESIGN-stored-credentials-fence §4.2–§4.4、§5,E4 / E6 / E11 / E12)的真引擎证明。
 // 宿主:嵌进 sidecar 的那台 OpenCode 2(test-component/codepuppy-engine.ts:生产注入 + 真 ext)。引擎配置每次装载之前经**生产**的凭据通道
 // 向 main 拉整表:sidecar 那一侧是 createCredentialRequester(10 秒上限、按 id 记账、超时发 credentials.unavailable),main 那一侧是
@@ -25,11 +27,14 @@ const sandbox = engineSandbox()
 const model = scriptedModel()
 const DUMP_FIXTURE = path.resolve(import.meta.dir, "../../test-component/mcp-env-dump.fixture.ts")
 const engines: Running[] = []
+const ledgerRoots = new Set<string>()
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
 })
 afterAll(async () => {
   for (const engine of engines) await engine.close().catch(() => undefined)
+  await closePackagesStore()
+  for (const root of ledgerRoots) await packageStoreFixture(root).close()
   model.stop()
 })
 
@@ -84,7 +89,10 @@ function channel() {
 
 async function machine(name: string) {
   const userData = path.join(sandbox.root, `${name}-userdata`)
-  const root = layoutPaths(path.join(sandbox.root, `${name}-userdata`)).engine
+  await closePackagesStore()
+  packageStoreFixture(userData)
+  ledgerRoots.add(userData)
+  const root = layoutPaths(userData).engine
   const dump = path.join(sandbox.root, `${name}-env.jsonl`)
   const token = (version: string, value: string) => {
     const written = writeMcpSecretVersioned(userData, "alpha", version, "TOKEN", value)
@@ -92,16 +100,16 @@ async function machine(name: string) {
     return written.ref
   }
   const leaf = (ref: string) => ({
-    type: "local",
+    type: "local" as const,
     command: [process.execPath, DUMP_FIXTURE],
     environment: { TOKEN: ref, CODEPUPPY_ENV_DUMP: dump, CODEPUPPY_ENV_DUMP_VARS: "TOKEN" },
   })
   const firstRef = token("v-0000aaaa", "FAKE-CRED-alpha-1")
   const host = codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL, mcp: { alpha: leaf(firstRef) } })
   expect(host.userData).toBe(userData)
-  /** main 改 codepuppy.jsonc 之后它的监听重写显式文件(生产 writeEngineConfigForFork 的同一合成)。 */
-  const commit = (ref: string) => {
-    fs.writeFileSync(path.join(root, "codepuppy.jsonc"), JSON.stringify({ mcp: { alpha: leaf(ref) } }))
+  /** Main commits the managed connector revision, then projects the explicit image before the next Location loads. */
+  const commit = async (ref: string) => {
+    await seedInstalledPackage({ id: "mcp:alpha", kind: "mcp", name: "alpha", leaf: leaf(ref) }, userData)
     writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument)
   }
   let running = await host.start()
@@ -150,12 +158,12 @@ test("AC-02 / E4 / E6:连接器的令牌经装载前拉取从内存表来;运行
   expect(wire.requests.length).toBeGreaterThan(0) // the value came through a pull, not a disk read in the engine
 
   // 运行中(不重启):装一个新版本的令牌并提交配置 ⇒ 下一次装载就是新值
-  m.commit(m.token("v-0000bbbb", "FAKE-CRED-alpha-2"))
+  await m.commit(m.token("v-0000bbbb", "FAKE-CRED-alpha-2"))
   expect(await m.load()).toEqual({ status: "connected", token: "FAKE-CRED-alpha-2" })
 
   // 表里与盘上不同:main 交来的表把同一路径说成另一个值 ⇒ 连接器拿到表里的(引擎进程不读盘)
   const ref = m.token("v-0000cccc", "FAKE-CRED-alpha-on-disk")
-  m.commit(ref)
+  await m.commit(ref)
   const file = ref.slice("{file:".length, -1)
   installCodePuppyCredentialSource(async () => ({ ...mainCredentialTable(), [file]: { value: "FAKE-CRED-alpha-from-table", use: { kind: "connector", server: "alpha" } } }))
   expect(await m.load()).toEqual({ status: "connected", token: "FAKE-CRED-alpha-from-table" })
@@ -177,7 +185,7 @@ test("AC-05 / E11:一次装载的拉取回复被扣住,其间提交新版本,另
   for (let i = 0; i < 250 && wire.pending() === 0; i++) await Bun.sleep(20)
   expect(wire.pending()).toBe(1)
   const third = m.token("v-0000dddd", "FAKE-CRED-alpha-3-on-disk")
-  m.commit(third)
+  await m.commit(third)
   // main's table says another value for it: the second Location gets it only through its own, unheld pull (a pull that waited for the held
   // one and then timed out would leave the engine to read the disk value — slice ② interim)
   wire.overlay({ [third.slice("{file:".length, -1)]: "FAKE-CRED-alpha-3-from-table" })
@@ -226,9 +234,9 @@ test(`AC-05 / E12:main ${CREDENTIALS_PULL_TIMEOUT_MS / 1000} 秒不回复 ⇒ �
 test("实现期修订 1:存放点里一项读不出(mode 000)⇒ 引擎照常起,别的凭据照常(连接器拿到令牌);那一项按不在表里处理,不请求重启", async () => {
   const name = "stored-unreadable"
   const userData = path.join(sandbox.root, `${name}-userdata`)
-  const locked = writeMcpSecretVersioned(userData, "zz", "v-0000aaaa", "TOKEN", "FAKE-CRED-locked")
-  if (!locked.ok) throw Error(locked.reason)
-  const lockedFile = locked.ref.slice("{file:".length, -1)
+  const lockedFile = secretFilePath(userData, "CODEPUPPY_MCP_TOKEN")
+  fs.mkdirSync(path.dirname(lockedFile), { recursive: true })
+  fs.writeFileSync(lockedFile, "FAKE-CRED-locked", { mode: 0o600 })
   fs.chmodSync(lockedFile, 0o000)
   try {
     const m = await machine(name)

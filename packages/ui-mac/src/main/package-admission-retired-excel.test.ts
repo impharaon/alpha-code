@@ -1,3 +1,4 @@
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -8,6 +9,7 @@ import { createPackageAdmissionCoordinator } from "./package-admission"
 
 const snapshotDigest = "7".repeat(64)
 let tmp = ""
+let ledger: ReturnType<typeof packageStoreFixture>
 let root = ""
 let userDataPath = ""
 const previousRoot = process.env.CODEPUPPY_GLOBAL_DIR
@@ -17,10 +19,13 @@ beforeEach(() => {
   root = join(tmp, "root")
   userDataPath = join(tmp, "user-data")
   mkdirSync(root, { recursive: true })
-  process.env.CODEPUPPY_GLOBAL_DIR = root
+  ledger = packageStoreFixture(userDataPath)
+  root = ledger.paths.engine
+  mkdirSync(ledger.paths.staging, { recursive: true })
 })
 
-afterEach(() => {
+afterEach(async () => {
+  await ledger.close()
   if (previousRoot === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
   else process.env.CODEPUPPY_GLOBAL_DIR = previousRoot
   rmSync(tmp, { recursive: true, force: true })
@@ -83,6 +88,7 @@ async function admitMcp(input: McpPackageInput) {
     }),
     root: () => root,
     userDataPath,
+    advisoryGate: () => ({ allowed: true }),
     casBaseRoot: () => userDataPath,
     environment: () => "dev",
     installability: { fetchPayload: async () => fixture.bytes },
@@ -96,7 +102,7 @@ async function admitMcp(input: McpPackageInput) {
     scope: { scope: "global" },
     attemptId: `attempt-${input.packageId.replaceAll(":", "-")}-${input.componentId.replaceAll(":", "-")}`,
   })
-  return { result, transactionCalls }
+  return { result, transactionCalls: ledger.store.read(db => Number(db.prepare("SELECT count(*) AS total FROM tx_log").get()!.total)) }
 }
 
 describe("package admission retired community Excel guard (REQ-135)", () => {
@@ -145,7 +151,7 @@ describe("package admission retired community Excel guard (REQ-135)", () => {
     })
     expect(admitted.result).not.toMatchObject({ stage: "authorize" })
     expect(admitted.transactionCalls).toBe(0)
-    expect(readdirSync(root)).toEqual([])
+    expect(readdirSync(ledger.paths.staging)).toEqual([])
   })
 
   test.each([

@@ -82,7 +82,7 @@ function decode(input: unknown): PackageDecodeResult {
   } else errors.push(error("schema", "/materialization", "Expected copy or link"))
   if (!Array.isArray(input.entries)) errors.push(error("schema", "/entries", "Expected entries"))
   if (Array.isArray(input.entries)) {
-    if (input.entries.length > 32) errors.push(error("too-many-entries", "/entries", "At most 32 entries"))
+    if (input.entries.length > 256) errors.push(error("too-many-entries", "/entries", "At most 256 entries"))
     const seen = new Set<string>()
     input.entries.forEach((entry, index) => {
       const path = "/entries/" + index

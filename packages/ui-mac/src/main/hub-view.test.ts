@@ -2,9 +2,9 @@ import { buildWriteScopeRequest, parseWriteScopeReply } from "./codepuppy-sideca
 import { buildPackageManagerControlRequest, parsePackageManagerControlReply } from "./codepuppy-sidecar-messages"
 // REQ-234 `#1529`(基线 §2.5 / §2.3 / §2.2;不变量 I4、I6、I9 的 main 半边)。
 //
-// 夹具:真盘账本(upsertRecordV2)+ 引擎在 HTTP 层的替身(只替换 fetch,SDK 客户端与 tool-policy 客户端都是生产的)。
+// 夹具:真实 SQLite 账本+ 引擎在 HTTP 层的替身(只替换 fetch,SDK 客户端与 tool-policy 客户端都是生产的)。
 // 定制中心那一侧的调用**只带目录**(renderer 从不发送会话字段);agent 那一侧带 sessionID / agent。
-import { afterAll, describe, expect, test } from "bun:test"
+import { afterEach, afterAll, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -12,8 +12,10 @@ import { Wildcard } from "../../../core/src/util/wildcard"
 import { CLOUD_DISPATCH_REMOTE_TOOL } from "../../../ext/src/cloud-contract-hook"
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, type CodePuppySidecarOutbound, type HubViewRow } from "./codepuppy-sidecar-messages"
-import { applyPackageMutation, projectScopeIdentity, upsertRecordV2, type UpsertInput } from "./ext-receipt-v2"
-import { bundleOwner, computeInstalledGraphDigest } from "./ext-package-ledger-v3"
+import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
+import { installedPackages, projectScopeIdentity } from "./packages-store/queries"
+import { installPackage, packageAfterCommit, packageScope } from "./packages-store/packages"
+
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
 import { decodePackageProfilePayloadV1 } from "../shared/host-extension-package-contract/decoder"
 import {
@@ -50,16 +52,13 @@ const CATALOG: CatalogEntry[] = [
   entry({ id: "skill:unverified", type: "skill", name: "unverified", _verify: "claim not checked" }),
 ]
 
-const record = (root: string, over: Partial<UpsertInput> & Pick<UpsertInput, "id" | "name" | "kind">) => {
-  const result = upsertRecordV2(root, {
-    environment: "prod",
-    scope: { kind: "global" },
-    desiredState: "enabled",
-    origin: "catalog",
-    installedAt: "2026-10-14T00:00:00.000Z",
-    ...over,
-  })
-  if (!result.ok) throw new Error(result.reason)
+let ledger: ReturnType<typeof packageStoreFixture> | undefined
+let userData = ""
+afterEach(async () => { await ledger?.close(); ledger = undefined })
+const record = async (_root: string, input: Parameters<typeof seedInstalledPackage>[0]) => seedInstalledPackage(input, userData)
+function skillFile(name: string) {
+  const pkg = installedPackages().find(pkg => pkg.entries.some(item => item.hostName === name && item.entry.kind === "skill"))!
+  return join(pkg.root, pkg.entries.find(item => item.hostName === name)!.entry.sourcePath)
 }
 
 type Engine = {
@@ -122,35 +121,34 @@ function engineFetch(engine: Engine, seen: string[]): typeof fetch {
   }) as typeof fetch
 }
 
-function world(
+async function world(
   name: string,
   extra: { packages?: CatalogPackageViewV1[]; projectMcpState?: HubViewDeps["projectMcpState"] } = {},
 ) {
-  const globalRoot = join(tmp, name, "global")
+  userData = join(tmp, name, "user-data")
+  ledger = packageStoreFixture(userData)
+  const globalRoot = ledger.paths.engine
   const projectDir = join(tmp, name, "project")
   const workspace = join(tmp, name, "workspace")
   mkdirSync(globalRoot, { recursive: true })
   mkdirSync(join(projectDir, PROJECT_HIDDEN_DIR), { recursive: true })
   mkdirSync(workspace, { recursive: true })
-  const skillDir = join(globalRoot, "skills", "writer")
-  mkdirSync(skillDir, { recursive: true })
-  writeFileSync(join(skillDir, "SKILL.md"), "---\nname: writer\n---\n")
   const elsewhere = join(tmp, name, "elsewhere", "twin")
   mkdirSync(elsewhere, { recursive: true })
   writeFileSync(join(elsewhere, "SKILL.md"), "---\nname: twin\n---\n")
   mkdirSync(join(globalRoot, "skills", "twin"), { recursive: true })
 
-  record(globalRoot, { id: "skill:writer", name: "writer", kind: "skill" })
-  record(globalRoot, { id: "skill:twin", name: "twin", kind: "skill" })
-  record(globalRoot, { id: "mcp:files", name: "files", kind: "mcp" })
-  record(globalRoot, { id: "mcp:off", name: "off", kind: "mcp", desiredState: "disabled" })
-  record(globalRoot, { id: "agent:planner", name: "planner", kind: "agent" })
-  record(globalRoot, { id: "cloud:docs", name: "cloud-docs", kind: "cloud" })
+  await record(globalRoot, { id: "skill:writer", name: "writer", kind: "skill" })
+  await record(globalRoot, { id: "skill:twin", name: "twin", kind: "skill" })
+  await record(globalRoot, { id: "mcp:files", name: "files", kind: "mcp" })
+  await record(globalRoot, { id: "mcp:off", name: "off", kind: "mcp", desiredState: "disabled" })
+  await record(globalRoot, { id: "agent:planner", name: "planner", kind: "agent" })
+  await record(globalRoot, { id: "cloud:docs", name: "cloud-docs", kind: "cloud" })
 
   const engine: Engine = {
     mcp: { files: { status: "connected" }, codepuppy: { status: "connected" } },
     skills: [
-      { name: "writer", path: join(skillDir, "SKILL.md") },
+      { name: "writer", path: skillFile("writer") },
       { name: "twin", path: join(elsewhere, "SKILL.md") },
     ],
     agents: [{ id: "planner", name: "planner", mode: "subagent", permissions: [] }],
@@ -186,7 +184,7 @@ const row = (rows: HubViewRow[], id: string) => {
 
 describe("hub-view 三档状态(§2.5)", () => {
   test("各种类按本目录即时核验:可用 / 待重载(带原因)/ 已安装(停用)/ 未安装", async () => {
-    const w = world("kinds")
+    const w = await world("kinds")
     const view = await w.service.view(w.projectDir)
     expect(view.directory).toBe(w.projectDir)
     expect(row(view.rows, "skill:writer")).toMatchObject({ scope: "global", installed: true, enabled: true, state: "available" })
@@ -214,7 +212,7 @@ describe("hub-view 三档状态(§2.5)", () => {
   })
 
   test("未装上:无在途重载 ⇒ not-loaded;在途 ⇒ reload-waiting;报告失败 ⇒ reload-failed;报告成功后回到核验细节", async () => {
-    const w = world("reasons")
+    const w = await world("reasons")
     w.engine.skills = []
     w.engine.mcp.files = { status: "failed" }
     let view = await w.service.view(w.projectDir)
@@ -234,14 +232,14 @@ describe("hub-view 三档状态(§2.5)", () => {
     view = await w.service.view(w.projectDir)
     expect(row(view.rows, "skill:writer").stateReason).toEqual({ code: "not-loaded", detail: "skill not loaded" })
     // 核验通过就是可用,与在途重载无关
-    w.engine.skills = [{ name: "writer", path: join(w.globalRoot, "skills", "writer", "SKILL.md") }]
+    w.engine.skills = [{ name: "writer", path: skillFile("writer") }]
     w.coordinator.request({ scope: "global", items: [], reason: "again" })
     view = await w.service.view(w.projectDir)
     expect(row(view.rows, "skill:writer").state).toBe("available")
   })
 
   test("#1658 AC3: 云连接、工具清单、权限策略分别给出原因码;状态最高 installed,不取在途重载的原因", async () => {
-    const w = world("cloud")
+    const w = await world("cloud")
     w.coordinator.request({ scope: "global", items: [], reason: "x" })
     w.engine.cloudDispatch = "ask"
     expect(row((await w.service.view(w.projectDir)).rows, "cloud:docs")).toMatchObject({
@@ -269,8 +267,7 @@ describe("hub-view 三档状态(§2.5)", () => {
   // `#1531`(#1529 审计 Minor ①②):重载修不好的不给重载 —— MCP 要授权(原状态词透传)、没有核验判据的种类(存量 plugin)
   // 落 installed + 原因,即使有在途重载也不说「等重载」(那会让定制中心出一个只会打断会话的「现在重载」)。
   test("要授权的 MCP / 没有核验判据的种类 ⇒ installed + not-loaded 原因,不取在途重载的原因", async () => {
-    const w = world("not-reloadable")
-    record(w.globalRoot, { id: "plugin:legacy", name: "legacy", kind: "plugin" })
+    const w = await world("not-reloadable")
     w.coordinator.request({ scope: "global", items: [], reason: "x" })
     // `#1667`:2.x 的 `Mcp.Status` 只有五种,要授权只剩 needs_auth(v1 的 needs_client_registration 不存在了)。
     for (const status of ["needs_auth"]) {
@@ -285,17 +282,14 @@ describe("hub-view 三档状态(§2.5)", () => {
     // 对照:普通失败仍是待重载、取在途重载的原因
     w.engine.mcp.files = { status: "failed" }
     expect(row((await w.service.view(w.projectDir)).rows, "mcp:files")).toMatchObject({ state: "reload-pending", stateReason: { code: "reload-waiting" } })
-    expect(row((await w.service.view(w.projectDir)).rows, "plugin:legacy")).toMatchObject({
-      state: "installed",
-      stateReason: { code: "not-loaded", detail: 'no verification for kind "plugin"' },
-    })
+
   })
 
   // `#1563`:引擎在后台启动 MCP 时报 pending。它是准备中,不是失败 —— 落 installed、不出重载入口、不取在途重载
   // 的原因(重载修不好「还没连上」)。对照:failed 仍是待重载。`#1667`:2.x 的 pending 不带上一次失败(`Mcp.Status`
   // 的 pending 只有 status),引擎给什么细节就显示什么 —— 多余的字段不再拼进原因。
   test("#1563:pending 的 MCP / 云条目 ⇒ installed(准备中),不出重载入口", async () => {
-    const w = world("pending")
+    const w = await world("pending")
     w.coordinator.request({ scope: "global", items: [], reason: "x" })
     w.engine.mcp.files = { status: "pending" }
     expect(row((await w.service.view(w.projectDir)).rows, "mcp:files")).toMatchObject({
@@ -323,18 +317,18 @@ describe("hub-view 三档状态(§2.5)", () => {
   // 不能落成「待重载 + 现在重载」(重载修不好「还没连上」);对照:shadowed 仍是待重载。
   test("#1563:项目范围的 MCP 判据为 pending ⇒ installed(准备中),不出重载入口", async () => {
     let state = "pending"
-    const w = world("project-pending", { projectMcpState: async () => state })
+    const w = await world("project-pending", { projectMcpState: async () => state })
     const identity = projectScopeIdentity(w.projectDir)
     if (!identity.ok) throw new Error(identity.reason)
-    record(join(w.projectDir, PROJECT_HIDDEN_DIR), { id: "user:proj", name: "proj", kind: "mcp", origin: "created", scope: identity.scope })
+    await record(join(w.projectDir, PROJECT_HIDDEN_DIR), { id: "mcp:proj", name: "proj", kind: "mcp", origin: "created", scope: { project: w.projectDir } })
     w.coordinator.request({ scope: "project", items: [], reason: "x" })
-    expect(row((await w.service.view(w.projectDir)).rows, "user:proj")).toMatchObject({
+    expect(row((await w.service.view(w.projectDir)).rows, "mcp:proj")).toMatchObject({
       scope: "project",
       state: "installed",
       stateReason: { code: "not-loaded", detail: "project MCP pending" },
     })
     state = "shadowed"
-    expect(row((await w.service.view(w.projectDir)).rows, "user:proj")).toMatchObject({ state: "reload-pending" })
+    expect(row((await w.service.view(w.projectDir)).rows, "mcp:proj")).toMatchObject({ state: "reload-pending" })
   })
 
   test("#1533:真实 cloud@1 载荷的预留说明进包行与云组件行;旧云条目缺席 priceNote", async () => {
@@ -352,8 +346,8 @@ describe("hub-view 三档状态(§2.5)", () => {
       presentation: { displayName: "云端网页生成", description: "描述页面内容与样式，云端生成可下载的 HTML 网页。", version: "1.0.0" },
       cloud: decoded.payload.behavior,
     }
-    const w = world("prices", { packages: [pkg] })
-    record(w.globalRoot, { id: "cloud:html", kind: "cloud", name: "html" })
+    const w = await world("prices", { packages: [pkg] })
+    await record(w.globalRoot, { id: "cloud:html", kind: "cloud", name: "html" })
     for (const view of [await w.service.view(w.projectDir), await w.service.viewForAgent({ directory: w.projectDir })]) {
       for (const id of ["package:cloud-html", "cloud:html"])
         expect(row(view.rows, id).priceNote).toBe("预留 US$1.00,按实际用量结算;失败时已产生的费用仍会结算。")
@@ -373,7 +367,7 @@ describe("hub-view 三档状态(§2.5)", () => {
       presentation: { displayName: "Kit", description: "a kit", version: "1.0.0" },
     }
     const blocked: CatalogPackageViewV1 = { ...pkg, catalogId: "package:blocked", verdict: "blocked", action: { kind: "none", enabled: false, reasonCode: "package-invalid" } }
-    const w = world("packages", { packages: [pkg, blocked] })
+    const w = await world("packages", { packages: [pkg, blocked] })
     const before = await w.service.viewForAgent({ directory: w.projectDir })
     expect(row(before.rows, "package:kit")).toMatchObject({
       scope: null,
@@ -386,27 +380,8 @@ describe("hub-view 三档状态(§2.5)", () => {
     })
     expect(before.rows.some((r) => r.id === "package:blocked")).toBe(false)
 
-    // 生产写器装包:图 + 子记录(组件 skill:kit-skill)
-    const digest = `sha256:${"c".repeat(64)}`
-    const node = { componentId: "skill:kit-skill", kind: "skill" as const, name: "kit-skill", required: true, manifestDigest: digest }
-    const graph = { packageId: "package:kit", envelopeDigest: `sha256:${"d".repeat(64)}`, root: node, children: [] }
-    const applied = applyPackageMutation(w.globalRoot, {
-      transactionId: "tx-kit-1",
-      operation: "install",
-      graphBeforeDigest: null,
-      graphAfter: { ...graph, installedGraphDigest: computeInstalledGraphDigest(graph) },
-      childRecordMutations: [
-        {
-          op: "upsert",
-          input: { id: "skill:kit-skill", name: "kit-skill", kind: "skill", environment: "prod", scope: { kind: "global" }, version: "1.0.0", manifestDigest: digest, desiredState: "enabled", origin: "catalog", installedAt: "2026-10-15T00:00:00.000Z" },
-        },
-      ],
-      claimMutations: [{ op: "acquire", kind: "skill", name: "kit-skill", owner: bundleOwner("package:kit", digest) }],
-    })
-    if (!applied.ok) throw new Error(applied.reason)
-    const kitDir = join(w.globalRoot, "skills", "kit-skill")
-    mkdirSync(kitDir, { recursive: true })
-    writeFileSync(join(kitDir, "SKILL.md"), "---\nname: kit-skill\n---\n")
+    await record(w.globalRoot, { id: "package:kit", name: "kit-skill", kind: "skill", origin: "catalog" })
+    const kitDir = skillFile("kit-skill").slice(0, -"/SKILL.md".length)
     expect(row((await w.service.viewForAgent({ directory: w.projectDir })).rows, "package:kit")).toMatchObject({
       scope: "global",
       kind: "package",
@@ -420,50 +395,35 @@ describe("hub-view 三档状态(§2.5)", () => {
     expect(row(after.rows, "package:kit")).toMatchObject({ scope: "global", installed: true, state: "available" })
     // 定制中心那一侧读的是同一档(I4)
     expect(row((await w.service.viewForAgent({ directory: w.projectDir })).rows, "package:kit").state).toBe("available")
-    const { projectScopeIdentity } = await import("./ext-receipt-v2")
-    const identity = projectScopeIdentity(w.globalRoot)
-    if (!identity.ok) throw Error(identity.reason)
-    const previous = { ...graph, installedGraphDigest: computeInstalledGraphDigest(graph) }
-    const scoped = { ...graph, effect: identity.scope }
-    expect(applyPackageMutation(w.globalRoot, {
-      transactionId: "tx-kit-scope", operation: "update", graphBeforeDigest: previous.installedGraphDigest,
-      graphAfter: { ...scoped, installedGraphDigest: computeInstalledGraphDigest(scoped) },
-      childRecordMutations: [], claimMutations: [],
-    }).ok).toBe(true)
+    const scope = packageScope({ project: w.globalRoot })
+    await ledger!.store.mutate("set-state", async () => {}, db => {
+      const pkg = db.prepare("SELECT pkg FROM packages WHERE package_id = ?").get("package:kit")!
+      db.prepare("UPDATE packages SET scope = ?, scope_key = ?, project_path = ? WHERE pkg = ?").run(scope.scope, scope.scopeKey, scope.projectPath, pkg.pkg!)
+      db.prepare("UPDATE components SET scope = ?, scope_key = ? WHERE pkg = ?").run(scope.scope, scope.scopeKey, pkg.pkg!)
+      return { value: undefined, afterCommit: packageAfterCommit(scope) }
+    })
     const outside = await w.service.view(w.projectDir)
     expect(row(outside.rows, "package:kit").state).toBe("installed")
-    expect(row(outside.rows, "skill:kit-skill").state).toBe("installed")
+    expect(outside.rows.some(row => row.id === "skill:kit-skill")).toBe(false)
+    expect(installedPackages().find(pkg => pkg.manifest.id === "package:kit")!.entries[0]!.enabled).toBe(true)
   })
 
   test("a linked package whose printed directory is gone names the missing source; nothing is removed", async () => {
-    const w = world("linked-missing")
-    // Production-shaped linked install: the bundle root, its live generation (metadata + managed view) and the graph's pluginLink.
+    const w = await world("linked-missing")
     const printed = join(tmp, "linked-missing", "xcode-output")
-    const key = "bundle--plugin-xcode"
-    const generation = join(w.globalRoot, "ext-store", key, "generations", "gen-000001-abcdef01")
-    mkdirSync(join(generation, "tree"), { recursive: true })
-    writeFileSync(join(w.globalRoot, "ext-store", key, "current.json"), JSON.stringify({ v: 1, generation: "gen-000001-abcdef01", txId: "tx-linked-1", switchedAt: "2026-11-27T00:00:00.000Z" }))
-    const bindingId = `sha256:${"e".repeat(64)}`
-    const description = { schema: "codepuppy.plugin-package.v1", provider: "claude-code", name: "xcode", source: { kind: "marketplace", locator: printed, ecosystem: "claude", entryName: "xcode" },
-      materialization: "link", link: { bindingId, topLevel: [{ kind: "directory", path: "skills", mode: 0o755 }] }, entries: [], secrets: [], diagnostics: [] }
-    writeFileSync(join(generation, "plugin-package.json"), JSON.stringify({ description, hostNames: {}, view: [{ kind: "symlink", path: "skills", target: join(printed, "skills") }] }))
-    const digest = `sha256:${"f".repeat(64)}`
-    const root = { componentId: "bundle:xcode", kind: "bundle" as const, name: "plugin-xcode", required: true, manifestDigest: digest }
-    const graph = { packageId: "claude:xcode", envelopeDigest: digest, displayName: "xcode", root, children: [], pluginLink: { bindingId, storeKey: key } }
-    const applied = applyPackageMutation(w.globalRoot, {
-      transactionId: "tx-linked-1", operation: "install", graphBeforeDigest: null,
-      graphAfter: { ...graph, installedGraphDigest: computeInstalledGraphDigest(graph) },
-      childRecordMutations: [{ op: "upsert", input: { id: "user:plugin-xcode", name: "plugin-xcode", kind: "bundle", environment: "prod", scope: { kind: "global" }, version: "link.eeee", desiredState: "enabled", origin: "imported-claude", installedAt: "2026-11-27T00:00:00.000Z" } }],
-      claimMutations: [{ op: "acquire", kind: "bundle", name: "plugin-xcode", owner: bundleOwner("claude:xcode", digest) }],
-    })
-    if (!applied.ok) throw new Error(applied.reason)
+    mkdirSync(join(printed, "skills"), { recursive: true })
+    await record(w.globalRoot, { id: "claude:xcode", name: "xcode", kind: "skill" })
+    const existing = installedPackages().find(pkg => pkg.manifest.id === "claude:xcode")!.manifest
+    const { tree, treeDigest, ...base } = existing.materialization === "copy" ? existing : (() => { throw Error("copy fixture required") })()
+    await installPackage(ledger!.store, userData, { manifest: { ...base, provider: "claude-code", source: { kind: "marketplace", locator: printed, ecosystem: "claude", entryName: "xcode" }, ownership: { ...base.ownership, authored: "fixture" }, materialization: "link", link: { bindingId: `sha256:${"e".repeat(64)}`, topLevel: [{ kind: "directory", path: "skills", mode: 0o755 }] } }, scope: "global", linkRoot: printed, installMetadata: { linkView: [{ kind: "symlink", path: "skills", target: join(printed, "skills") }] }, readFile: async () => { throw Error("link never reads bytes") } })
+    rmSync(join(printed, "skills"), { recursive: true })
     expect(row((await w.service.view(w.projectDir)).rows, "claude:xcode")).toMatchObject({
       installed: true, state: "installed", stateReason: { code: "not-loaded", detail: "Linked plugin source is missing: " + join(printed, "skills") },
     })
   })
 
   test("引擎读不出 ⇒ 不标可用(核不了 = 待重载 + 原因),停用条目照旧只看账本", async () => {
-    const w = world("engine-down")
+    const w = await world("engine-down")
     const service = createHubViewService({
       resolveCatalog: async () => ({ entries: CATALOG, channel: "cache", version: "1.0.0" }),
       advisoryBlocked: () => new Set(),
@@ -489,8 +449,8 @@ describe("hub-view 三档状态(§2.5)", () => {
 
 describe("I4:定制中心与 agent 读同一档,会话只进 agentNote", () => {
   test("同一夹具两侧逐行同档同原因;agent 侧多出的只有技能行的 agentNote", async () => {
-    const w = world("i4")
-    w.engine.skills = [{ name: "writer", path: join(w.globalRoot, "skills", "writer", "SKILL.md") }]
+    const w = await world("i4")
+    w.engine.skills = [{ name: "writer", path: skillFile("writer") }]
     w.engine.agents = [
       { id: "planner", name: "planner", mode: "subagent", permissions: [] },
       { id: "build", name: "build", mode: "primary", permissions: [{ action: "*", resource: "*", effect: "allow" }] },
@@ -509,7 +469,7 @@ describe("I4:定制中心与 agent 读同一档,会话只进 agentNote", () => {
   })
 
   test("缺会话输入 / 会话读不出 / agent 不在:技能行 agentNote = 本会话权限未核验,状态词不变", async () => {
-    const w = world("i4-missing")
+    const w = await world("i4-missing")
     const hub = await w.service.view(w.projectDir)
     for (const request of [
       { directory: w.projectDir },
@@ -523,7 +483,7 @@ describe("I4:定制中心与 agent 读同一档,会话只进 agentNote", () => {
   })
 
   test("query 只过滤行,不改任何一行的档", async () => {
-    const w = world("query")
+    const w = await world("query")
     const all = await w.service.view(w.projectDir)
     const filtered = await w.service.viewForAgent({ directory: w.projectDir, query: "FILES" })
     expect(filtered.rows.map((r) => r.id)).toEqual(["mcp:files"])
@@ -579,7 +539,7 @@ describe("A3 main alone owns install stages", () => {
 
 describe("I6:main 侧 alpha.* 分发只做只读查询与重载记录", () => {
   test("视图请求 → 应答;阶段查询 → 应答(没有记录 = null);重载报告进 coordinator;形状不对丢弃并记一行;不是本族 = false", async () => {
-    const w = world("host")
+    const w = await world("host")
     const logs: string[] = []
     const stages = createHubRequestStages({ log: () => {} })
     const host = createCodePuppySidecarHost({ installName: () => undefined, packageAuthorization: async () => ({ ok: false, reason: "not installed" }), view: w.service, requests: stages, searchSources: async () => ({ searchId: "search", query: "", sources: [], candidates: [] }), install: async () => ({ ok: false, code: "unknown-id", detail: "unknown" }), reloads: w.coordinator, log: (line) => logs.push(line) })
@@ -611,8 +571,8 @@ describe("I6:main 侧 alpha.* 分发只做只读查询与重载记录", () => {
     expect(w.coordinator.pendingFor("/any")).toEqual({ code: "reload-waiting", detail: "1 session(s) busy" })
   })
 
-  test("language server states reach main's latest-value store and preview opens reach only the attached sidecar", () => {
-    const w = world("host-language")
+  test("language server states reach main's latest-value store and preview opens reach only the attached sidecar", async () => {
+    const w = await world("host-language")
     const logs: string[] = []
     let changes = 0
     const host = createCodePuppySidecarHost({ installName: () => undefined, packageAuthorization: async () => ({ ok: false, reason: "not installed" }), view: w.service, requests: createHubRequestStages({ log: () => {} }), searchSources: async () => ({ searchId: "search", query: "", sources: [], candidates: [] }), install: async () => ({ ok: false, code: "unknown-id", detail: "unknown" }), reloads: w.coordinator, languageStatusChanged: () => { changes++ }, log: (line) => logs.push(line) })
@@ -633,8 +593,8 @@ describe("I6:main 侧 alpha.* 分发只做只读查询与重载记录", () => {
     expect(sent.filter((message) => message.type === "codepuppy.package.lsp.open")).toEqual([{ type: "codepuppy.package.lsp.open", projectRoot: w.projectDir, fileUri: "file:///project/typed.py" }])
   })
 
-  test("language server states follow the package's installed tree and drop with it", () => {
-    const w = world("host-language-tree")
+  test("language server states follow the package's installed tree and drop with it", async () => {
+    const w = await world("host-language-tree")
     let changes = 0
     const host = createCodePuppySidecarHost({ installName: () => undefined, packageAuthorization: async () => ({ ok: false, reason: "not installed" }), view: w.service, requests: createHubRequestStages({ log: () => {} }), searchSources: async () => ({ searchId: "search", query: "", sources: [], candidates: [] }), install: async () => ({ ok: false, code: "unknown-id", detail: "unknown" }), reloads: w.coordinator, languageStatusChanged: () => { changes++ }, log: () => {} } as never) as CodePuppySidecarHost & { languageServers(packageId: string, treeDigest: string | undefined): unknown[] }
     const first = "sha256:" + "1".repeat(64)
@@ -650,8 +610,8 @@ describe("I6:main 侧 alpha.* 分发只做只读查询与重载记录", () => {
     expect(changes).toBe(2)
   })
 
-  test("应答发不出去(sidecar 已退出):记一行,不抛", () => {
-    const w = world("host-dead")
+  test("应答发不出去(sidecar 已退出):记一行,不抛", async () => {
+    const w = await world("host-dead")
     const logs: string[] = []
     const stages = createHubRequestStages({ log: () => {} })
     const host = createCodePuppySidecarHost({ installName: () => undefined, packageAuthorization: async () => ({ ok: false, reason: "not installed" }), view: w.service, requests: stages, searchSources: async () => ({ searchId: "search", query: "", sources: [], candidates: [] }), install: async () => ({ ok: false, code: "unknown-id", detail: "unknown" }), reloads: w.coordinator, log: (line) => logs.push(line) })
@@ -666,7 +626,7 @@ describe("I6:main 侧 alpha.* 分发只做只读查询与重载记录", () => {
 
 test("A3 main accepts before a slow install finishes and owns the submitted/committed result", async () => {
   const { createHubRequestStages, createCodePuppySidecarHost } = await import("./hub-view")
-  const w = world("source-install-acceptance")
+  const w = await world("source-install-acceptance")
   const changes: string[] = []
   const requests = createHubRequestStages({ log: () => {}, onChange: () => { changes.push("changed") } })
   let finish!: (outcome: import("../shared/plugin-install").InstallOutcomeV1) => void
@@ -810,7 +770,7 @@ test("plugin notification dedup ends with its Session receipt and engine generat
 
 
 test("external write scope dispatch reads main's projection without any install or registration", async () => {
-  const w = world("write-scope")
+  const w = await world("write-scope")
   const queries: unknown[] = [], posted: unknown[] = []
   const host = createCodePuppySidecarHost({ installName: () => undefined, packageAuthorization: async () => ({ ok: false, reason: "not installed" }), view: w.service, requests: createHubRequestStages({ log: () => {} }), searchSources: async () => ({ searchId: "search", query: "", sources: [], candidates: [] }), install: async () => { throw Error("query must not install") }, reloads: w.coordinator, log: () => {} })
   const request = buildWriteScopeRequest(1, { access: "write", targets: [{ absolute: "/outside/a", directory: "/outside" }] })
@@ -821,7 +781,7 @@ test("external write scope dispatch reads main's projection without any install 
 })
 
 test("package-manager control dispatch uses only the handler of the sending generation", async () => {
-  const w = world("prepared-shell")
+  const w = await world("prepared-shell")
   const host = createCodePuppySidecarHost({ installName: () => undefined, packageAuthorization: async () => ({ ok: false, reason: "not installed" }), view: w.service, requests: createHubRequestStages({ log: () => {} }), searchSources: async () => ({ searchId: "search", query: "", sources: [], candidates: [] }), install: async () => { throw Error("must not install") }, reloads: w.coordinator, log: () => {} })
   const seen: unknown[] = [], replies: unknown[] = []
   const request = buildPackageManagerControlRequest(8, { op: "bind", executionID: "execution", pid: 42 })
@@ -835,7 +795,7 @@ test("package-manager control dispatch uses only the handler of the sending gene
 
 test("video requests use the existing host channel with a correlated durable receipt",async()=>{
  let disconnected=0
- const w=world("video-host"),seen:unknown[]=[],gate=Promise.withResolvers<import("../shared/video-understanding").VideoBridgeReply>()
+ const w=await world("video-host"),seen:unknown[]=[],gate=Promise.withResolvers<import("../shared/video-understanding").VideoBridgeReply>()
  const host=createCodePuppySidecarHost({videoDisconnected:async()=>{disconnected++},video:async request=>{if(request.id===7)throw new Error("component_download_failed");seen.push(request);return gate.promise},installName:()=>undefined,packageAuthorization:async()=>({ok:false,reason:"not installed"}),view:w.service,requests:createHubRequestStages({log:()=>{}}),searchSources:async()=>({searchId:"search",query:"",sources:[],candidates:[]}),install:async()=>({ok:false,code:"unknown-id",detail:"unknown"}),reloads:w.coordinator,log:()=>{}})
  const postedEvent=Promise.withResolvers<void>()
  const posted:CodePuppySidecarOutbound[]=[],call={directory:w.projectDir,sessionID:"session",agent:"build",callID:"call",messageID:"message"}
@@ -852,18 +812,18 @@ test("video requests use the existing host channel with a correlated durable rec
 
 test("native source sync writes the ledger and returns states; write failure answers write-failed", async () => {
   const { createHubRequestStages, createCodePuppySidecarHost } = await import("./hub-view")
-  const { syncNativeSourcesV2 } = await import("./ext-receipt-v2")
-  const w = world("native-sync")
+  const { syncNativeSources, readNativeSources } = await import("./packages-store/native-sources")
+  const w = await world("native-sync")
   const root = mkdtempSync(join(tmpdir(), "native-sync-"))
   const logs: string[] = []
   const deps = { installName: () => undefined, packageAuthorization: async () => ({ ok: false as const, reason: "not installed" }), view: w.service, requests: createHubRequestStages({ log: () => {} }), searchSources: async () => ({ searchId: "search", query: "", sources: [], candidates: [] }), install: async () => ({ ok: false as const, code: "unknown-id" as const, detail: "unknown" }), reloads: w.coordinator, log: (line: string) => logs.push(line) }
   const source = { file: join(root, "agents/a.md"), kind: "agent" as const, entry: "a", active: true }
   const posted: unknown[] = []
-  const host = createCodePuppySidecarHost({ ...deps, nativeSources: async (_directory, sources) => syncNativeSourcesV2(root, sources) })
+  const host = createCodePuppySidecarHost({ ...deps, nativeSources: async (_directory, sources) => syncNativeSources(sources.map(source => ({ scopeKey: "", source }))) })
   expect(host.receive({ type: "codepuppy.package.source", operation: "sync", id: 7, directory: root, sources: [source] }, (m) => void posted.push(m))).toBe(true)
   await new Promise((resolve) => setTimeout(resolve, 20))
   expect(posted).toEqual([{ id: 7, ok: true, states: [{ file: source.file, kind: "agent", entry: "a", desiredState: "enabled", removed: false }] }])
-  expect(JSON.parse(readFileSync(join(root, "installs.json"), "utf8")).nativeSources).toHaveLength(1)
+  expect(readNativeSources("")).toHaveLength(1)
   const failing = createCodePuppySidecarHost({ ...deps, nativeSources: async () => ({ ok: false, reason: "disk full" }) })
   failing.receive({ type: "codepuppy.package.source", operation: "sync", id: 8, directory: root, sources: [source] }, (m) => void posted.push(m))
   await new Promise((resolve) => setTimeout(resolve, 20))

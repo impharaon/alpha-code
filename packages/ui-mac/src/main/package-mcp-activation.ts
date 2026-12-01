@@ -1,15 +1,19 @@
+import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { officialConnectorName } from "./official-connector-names"
+import { officialConnectorGeneration, officialConnectorConfig } from "./official-connector-resources"
 import { pluginMcpLoopback } from "@opencode/util/codepuppy-plugin-mcp"
 import { bindPluginMcpProxy, revokePluginMcpProxy } from "./plugin-mcp-proxy"
 import { canonicalJson, sha256Hex } from "./ext-manifest-v2"
-import { basename, dirname } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { bindPluginMcp, PluginMcpBindingError } from "../shared/plugin-mcp-config"
 import { readInstalledPluginSettings } from "../shared/installed-plugin-settings"
-import { installedPluginDescription } from "./plugin-package-config"
+import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { packageMcpDefinition, consumerSecretReference } from "../shared/plugin-mcp-config"
 import { collectMcpFileRefPaths } from "./codepuppy-mcp-secrets"
 import { pluginEnvironment } from "./plugin-package-data"
 import { Schema } from "effect"
 import { ToolIdentity } from "@opencode/schema/tool-identity"
-import { realpathSync, statSync } from "node:fs"
+import { readFileSync, existsSync, realpathSync, statSync } from "node:fs"
 import { resolveConnectorLeaf, type CodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
 import { readPackageAllowSet } from "../../../ext/src/gen-skill-paths"
 import { managedMcpAllowedHere } from "../../../ext/src/package-scope"
@@ -18,11 +22,12 @@ import { projectServerConfig } from "../../../ext/src/engine-transforms"
 import type { EngineConnection } from "./engine-authorization"
 import { engineClient } from "./engine-client"
 import { launchedByPackageRunner, RUNNER_FIRST_FETCH_STARTUP_MS } from "./engine-explicit-config"
-import { readMcpLeafStrict, validateServer } from "./ext-config"
-import { projectScopeIdentity, readPackageLedgerStateV1 } from "./ext-receipt-v2"
-import { pluginPackageStoreKey, type PackageGraphV1 } from "./ext-package-ledger-v3"
+import { mcpPluginTargetPath, readMcpLeafStrict, validateServer } from "./ext-config"
+import { projectScopeIdentity } from "./packages-store/queries"
+import { readPackageLedgerStateV1 } from "./packages-store/queries"
+import { pluginPackageStoreKey, type PackageGraphV1 } from "../shared/installed-package-view"
 import { credentialLayout, credentialFileIdentities, readCredentialTable, readRegularFileNoFollow } from "./codepuppy-secret-files"
-import { isOfficialConnector } from "./official-connector-names"
+
 import { officialRuntimeParent } from "./official-connector-recipes"
 import { officialAvailabilityPublished, settleOfficialConnectorCredential } from "./official-connector-resources"
 import { credentialReferenceGuard, planCredentialStores } from "./process-fence-plan"
@@ -49,8 +54,8 @@ export type ManagedMcpConvergenceDeps = {
 export function managedMcpNamesOf(root: string, id: string): string[] {
   const state = readPackageLedgerStateV1(root, { sideEffectFree: true })
   if (!state.ok) return []
-  const graph = state.packageGraphs.find((entry) => entry.packageId === id)
-  const nodes = graph ? [graph.root, ...graph.children] : state.records.filter((record) => record.id === id)
+  const graphs = state.packageGraphs.filter((entry) => entry.packageId === id)
+  const nodes = graphs.length ? graphs.flatMap(graph => [graph.root, ...graph.children]) : state.records.filter((record) => record.id === id)
   return nodes.filter((node) => node.kind === "mcp").map((node) => node.name)
 }
 
@@ -103,8 +108,9 @@ export function createManagedMcpConvergence(deps: ManagedMcpConvergenceDeps) {
 type RoundInputs = {
   allowSet: ReturnType<typeof readPackageAllowSet>
   leaf: () => ReturnType<typeof readMcpLeafStrict>
-  installed: () => ReturnType<typeof installedPluginDescription> | undefined
+  installed: () => ReturnType<typeof snapshotMcpPackage> | undefined
   settings: () => ReturnType<typeof readInstalledPluginSettings> | undefined
+  userConfig: () => Record<string, unknown> | undefined
   credentials: () => ConnectorCredentials
 }
 function taken<T>(read: () => T): () => T {
@@ -115,14 +121,34 @@ function taken<T>(read: () => T): () => T {
     return () => { throw error }
   }
 }
+function snapshotMcpPackage(root: string, name: string, scopeKey: string) {
+  const pkg = readRuntimeSnapshot(root)?.packages.find(pkg => (pkg.scope === "global" ? "" : pkg.scope.scopeKey) === scopeKey && pkg.entries.some(item => item.entry.kind === "mcp" && item.hostName === name))
+  return pkg ? { pkg, description: { entries: pkg.entries.map(item => item.entry), options: pkg.optionDefs }, hostNames: Object.fromEntries(pkg.entries.flatMap(item => item.hostName ? [[item.entry.id, item.hostName]] : [])), pluginRoot: pkg.packageRoot } : undefined
+}
 function roundInputs(name: string, enabled: boolean, graph: PackageGraphV1 | undefined, deps: ManagedMcpConvergenceDeps): RoundInputs {
   const root = deps.root()
+  const installed = snapshotMcpPackage(root, name, graph?.effect?.projectPathHash ?? "")
+  const entry = installed?.pkg.entries.find(item => item.entry.kind === "mcp" && item.hostName === name)?.entry
   const storeKey = graph && pluginPackageStoreKey(graph)
+  const official = entry && installed && officialConnectorGeneration(root, entry, installed.pkg.secretRefs)
   return {
     allowSet: readPackageAllowSet(root),
-    leaf: taken(() => readMcpLeafStrict(name)),
-    installed: taken(() => (storeKey ? installedPluginDescription(root, graph!) : undefined)),
-    settings: taken(() => (storeKey ? readInstalledPluginSettings(root, storeKey) : undefined)),
+    leaf: taken(() => ({ ok: true as const, value: official ? officialConnectorConfig(root, official.name, official.version, name).config : installed && entry?.kind === "mcp" ? packageMcpDefinition(deps.userDataPath(), installed.pkg, entry, name, deps.directory()) : undefined })),
+    userConfig: taken(() => {
+      const file = graph?.effect ? join(graph.effect.projectPath, PROJECT_HIDDEN_DIR, "codepuppy.jsonc") : mcpPluginTargetPath()
+      if (graph?.effect && existsSync(file)) {
+        const owned = readFileSync(file, "utf8").match(/^\/\/ codepuppy-packages:([^\r\n]*)\r?\n/m)
+        if (owned && (JSON.parse(owned[1]!) as string[]).includes(name)) return undefined
+      }
+      const user = readMcpLeafStrict(name, file)
+      if (!user.ok) throw Error(user.reason)
+      return user.value
+    }),
+    installed: () => installed,
+    settings: taken(() => {
+      const settings = storeKey ? readInstalledPluginSettings(root, storeKey) : undefined
+      return settings && installed ? { ...settings, secretRefs: Object.fromEntries(Object.keys(settings.secretRefs).flatMap(id => { const reference = consumerSecretReference(deps.userDataPath(), installed.pkg, name, id); return reference ? [[id, reference]] : [] })) } : settings
+    }),
     credentials: enabled ? taken(() => connectorCredentials(deps)) : () => { throw new Error("A disabled connector reads no credential") },
   }
 }
@@ -133,35 +159,41 @@ async function converge(name: string, deps: ManagedMcpConvergenceDeps, supersede
   const directory = deps.directory()
   const state = readPackageLedgerStateV1(deps.root(), { sideEffectFree: true })
   if (!state.ok) return [{ directory, name, status: "unavailable", detail: "Package state could not be read" }]
-  const record = state.records.find((entry) => entry.kind === "mcp" && entry.name === name && entry.scope.kind === "global")
-  const graph = state.packageGraphs.find((entry) => [entry.root, ...entry.children].some((node) => node.kind === "mcp" && node.name === name))
-  if (!record || record.desiredState === "disabled") revokePluginMcpProxy(name)
-  const official = record && isOfficialConnector(name) ? name : undefined
-  // Official recipe: materialize before applying an enabled intent, and clear after disconnecting a disabled one.
-  const materialized = official && record?.desiredState === "enabled" ? settleOfficialConnectorCredential(official, "enabled") : true
-  if (official && record?.desiredState === "enabled") await officialAvailabilityPublished()
-  // secrets design v3.6 §4.3.2 (b): the engine gets an enabled definition's credentials only once the table holding them is
-  // registered, so this round applies only the inputs taken with the acknowledgement it waits for. A disable or removal never
-  // waits; a rerun requested meanwhile supersedes the wait and this round applies nothing.
-  const enabled = record?.desiredState === "enabled"
-  const inputs = roundInputs(name, enabled, graph, deps)
-  if (enabled) {
+  const records = state.records.filter(entry => entry.kind === "mcp" && entry.name === name)
+  const candidates = records.map(record => {
+    const graph = state.packageGraphs.find(graph => (record.scope.kind === "global" ? !graph.effect : graph.effect?.projectPathHash === record.scope.projectPathHash) && [graph.root, ...graph.children].some(node => node.kind === "mcp" && node.name === name))
+    return { record, graph }
+  })
+  let materialized = true
+  for (const { record, graph } of candidates) {
+    const item = snapshotMcpPackage(deps.root(), name, graph?.effect?.projectPathHash ?? "")
+    const entry = item?.pkg.entries.find(item => item.hostName === name)?.entry
+    if (!entry || !officialConnectorName(entry) || record.desiredState !== "enabled") continue
+    if (!settleOfficialConnectorCredential(name, "enabled", graph?.effect?.projectPathHash ?? "")) materialized = false
+  }
+  await officialAvailabilityPublished()
+  const inputs = candidates.map(candidate => ({ ...candidate, inputs: roundInputs(name, candidate.record.desiredState === "enabled", candidate.graph, deps) }))
+  const missing = roundInputs(name, false, undefined, deps)
+  if (records.some(record => record.desiredState === "enabled")) {
     await Promise.race([deps.credentialsPublished(), superseded])
     if (abandoned) return undefined
   }
   let results: PackageMcpActivationV1[]
   try {
     const client = engineClient(await deps.awaitServer())
-    const directories = [...new Set([directory, ...(await client.debug.location.list()).map((location) => location.directory)])]
-    results = await Promise.all(directories.map((target) => applyAt(client, target, name, record, graph, inputs)))
-  } catch {
-    results = [{ directory, name, status: "unavailable", detail: "Engine is unavailable; installed content is retained" }]
+    const directories = [...new Set([directory, ...(await client.debug.location.list()).map(location => location.directory)])]
+    results = await Promise.all(directories.map(target => {
+      const selected = inputs.find(item => item.graph?.effect && packageAppliesAt(item.graph, target) && item.record.desiredState === "enabled") ?? inputs.find(item => item.graph?.effect && packageAppliesAt(item.graph, target)) ?? inputs.find(item => !item.graph?.effect && item.record.desiredState === "enabled") ?? inputs.find(item => !item.graph?.effect)
+      return applyAt(client, target, name, selected?.record, selected?.graph, selected?.inputs ?? missing)
+    }))
+  } catch { results = [{ directory, name, status: "unavailable", detail: "Engine is unavailable; installed content is retained" }] }
+  for (const { record, graph } of candidates) {
+    const item = snapshotMcpPackage(deps.root(), name, graph?.effect?.projectPathHash ?? "")
+    const entry = item?.pkg.entries.find(item => item.hostName === name)?.entry
+    if (entry && officialConnectorName(entry) && record.desiredState === "disabled") settleOfficialConnectorCredential(name, "disabled", graph?.effect?.projectPathHash ?? "")
   }
-  if (official && record?.desiredState === "disabled") {
-    settleOfficialConnectorCredential(official, "disabled")
-    await officialAvailabilityPublished()
-  }
-  return materialized ? results : results.map((result) => ({ ...result, detail: "official-connector-needs-reentry" }))
+  await officialAvailabilityPublished()
+  return materialized ? results : results.map(result => ({ ...result, detail: "official-connector-needs-reentry" }))
 }
 
 async function applyAt(
@@ -190,12 +222,13 @@ async function applyAt(
       const settings = inputs.settings()
       const entry = installed && installed.description.entries.find(entry => entry.kind === "mcp" && installed.hostNames[entry.id] === name)
       const refs = collectMcpFileRefPaths(leaf.value)
-      const bound = installed && settings && entry?.kind === "mcp" ? bindPluginMcp({ description: installed.description, entry, settings, pluginRoot: installed.pluginRoot, projectDir: target,
+      const bound = installed && settings && entry?.kind === "mcp" && !officialConnectorName(entry) ? bindPluginMcp({ description: installed.description, entry, settings, pluginRoot: installed.pluginRoot, projectDir: target,
         resolveEnvironment: pluginEnvironment,
-        resolveOptionSecret: reference => (resolveConnectorLeaf({ server: graph!.root.name, leaf: { environment: { value: reference } }, ...credentials() }) as { environment: { value: string } }).environment.value,
-        resolveSecret: id => refs.find(file => basename(file) === id) ? "{file:" + refs.find(file => basename(file) === id)! + "}" : undefined,
+        resolveOptionSecret: reference => (resolveConnectorLeaf({ server: name, leaf: { environment: { value: reference } }, ...credentials() }) as { environment: { value: string } }).environment.value,
+        resolveSecret: id => refs.find(file => basename(file) === encodeURIComponent(id).replaceAll(".", "%2E")) ? "{file:" + refs.find(file => basename(file) === encodeURIComponent(id).replaceAll(".", "%2E"))! + "}" : undefined,
       }) : leaf.value
-      const resolved = JSON.stringify(bound).includes("{file:") ? resolveConnectorLeaf({ server: name, leaf: bound, ...credentials() }) : bound
+      const overridden = { ...bound, ...inputs.userConfig() }
+      const resolved = JSON.stringify(overridden).includes("{file:") ? resolveConnectorLeaf({ server: name, leaf: overridden, ...credentials() }) : overridden
       if (installed && bound.type === "remote") {
         const config = projectServerConfig(resolved)
         if (config?.type === "remote") {
@@ -208,7 +241,7 @@ async function applyAt(
         }
       }
       if (installed && settings && entry?.kind === "mcp" && bound.type === "remote" && typeof bound.url === "string") await bindPluginMcpProxy(name, {
-        packageId: graph!.packageId, entryId: entry.id, generation: basename(dirname(installed.pluginRoot)),
+        packageId: graph!.packageId, entryId: entry.id, generation: basename(installed.pluginRoot),
         definitionDigest: ("sha256:" + sha256Hex(canonicalJson([entry, settings.values, settings.versions]))) as `sha256:${string}`,
         serverUrl: resolved && typeof resolved === "object" && "url" in resolved && typeof resolved.url === "string" ? resolved.url : bound.url,
       }, entry.transport === "sse" ? "sse" : "http")

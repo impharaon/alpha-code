@@ -1,3 +1,4 @@
+import { syncExplicitConfig } from "./engine-explicit-config"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
@@ -118,6 +119,7 @@ const managedEnv = [
   "CODEPUPPY_CLOUD_TOKEN",
   "CODEPUPPY_MCP_TOKEN",
   "CODEPUPPY_API_KEY",
+  "DEEPSEEK_API_KEY",
   "CODEPUPPY_ENV_FILE",
   "CODEPUPPY_SECRETS_DISABLE",
   "CODEPUPPY_WEBSEARCH_DISABLE",
@@ -1043,7 +1045,7 @@ describe("spawnLocalServer", () => {
 
   test("BR-03 / E7:fork 前 main 写好显式文件与种子并跑监听 —— 子进程活着时手改 codepuppy.jsonc、main 装一个技能 ⇒ main 重写显式文件;子进程退出后不再跟", async () => {
     const explicit = join(userDataPath, "state/engine", "user-last-good.jsonc")
-    const userConfig = join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc")
+    const userConfig = layoutPaths(userDataPath).config
     const result = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: fakeFork })
     await result.health.wait
     expect(JSON.parse(readFileSync(userConfig, "utf8"))).toEqual({ $schema: "https://opencode.ai/config.json" })
@@ -1061,14 +1063,13 @@ describe("spawnLocalServer", () => {
     await new Promise((resolve) => setTimeout(resolve, 250)) // 递归目录监听起来要一点时间
     edit("while-alive")
     expect(await waitFor(() => commands().includes("while-alive"))).toBe(true)
-    // main 装一个技能(ext-transaction 的姿势:生成目录 + current.json 指向它 + 允许集里有这个键)⇒ 显式文件的 skills 跟着重写
-    const root = process.env.CODEPUPPY_GLOBAL_DIR!
-    const generation = join(root, "ext-store", "skill--installed", "generations", "gen-000001-abcdef")
+    // A package commit publishes its snapshot then synchronizes the explicit files before reload.
+    const generation = join(layoutPaths(userDataPath).engineSkills, "installed", "entry")
     mkdirSync(generation, { recursive: true })
-    writeFileSync(join(root, "ext-store", "skill--installed", "current.json"), JSON.stringify({ generation: "gen-000001-abcdef" }))
-    writeFileSync(join(root, "skills-enabled.json"), JSON.stringify({ v: 3, keys: ["skill--installed"], scoped: [], mcp: [] }))
+    writeLayerFile(layoutPaths(userDataPath).runtimeSnapshot, JSON.stringify({ v: 1, revision: 1, packages: [], projectTrust: [], enabledSkillDirs: [{ scope: "global", dir: generation }] }))
+    syncExplicitConfig()
     const skills = () => (JSON.parse(readFileSync(join(userDataPath,"state/engine/engine-global/opencode.jsonc"), "utf8")) as { skills?: string[] }).skills ?? []
-    expect(await waitFor(() => skills().some((entry) => entry.endsWith(join("skill--installed", "generations", "gen-000001-abcdef"))))).toBe(true)
+    expect(await waitFor(() => skills().some((entry) => entry === generation))).toBe(true)
     await result.listener.stop()
     edit("after-exit")
     await new Promise((resolve) => setTimeout(resolve, 400))
@@ -1687,4 +1688,38 @@ test("one fork authorizes the complete relay and same-environment direct snapsho
     initEndpoints(userDataPath, () => {})
     globalThis.fetch = originalFetch
   }
+})
+
+// Integration: extension recovery faults cannot revoke this generation's platform routing authority.
+test("an unreadable package ledger preserves platform egress for the current generation", async () => {
+  const queries = await import("./packages-store/queries")
+  const lookup = vi.spyOn(queries, "installedMcpDestinations").mockImplementation(() => { throw new Error("unrecovered ledger") })
+  try {
+    const server = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: fakeFork })
+    await server.health.wait
+    const { getConfiguredEgressDestinations } = await import("./network-egress-derived")
+    expect(getConfiguredEgressDestinations().some(item => item.providerId.startsWith("platform:"))).toBe(true)
+    expect(getConfiguredEgressDestinations().some(item => item.providerId.startsWith("mcp:"))).toBe(false)
+    await server.listener.stop()
+  } finally { lookup.mockRestore() }
+})
+
+// Integration: the package reader has no authority over configured provider destinations.
+test("a package lookup failure retains BYOK and custom-provider egress", async () => {
+  writeCustomProviderTruth(layoutPaths(userDataPath).customProviders,
+    [{ id: "my-endpoint", name: "Mine", compat: "openai", baseURL: "https://custom.example/v1", models: ["m"] }], writeLayerFile)
+  process.env.DEEPSEEK_API_KEY = "fake-byok-key"
+  initByokKeys(userDataPath)
+  expect(storeByokKey("my-endpoint", "fake-custom-key")).toEqual({ ok: true })
+  expect(storeByokKey("deepseek", "fake-byok-key")).toEqual({ ok: true })
+  const queries = await import("./packages-store/queries")
+  const lookup = vi.spyOn(queries, "installedMcpDestinations").mockImplementation(() => { throw new Error("unrecovered ledger") })
+  try {
+    const server = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: fakeFork })
+    await server.health.wait
+    const { getConfiguredEgressDestinations } = await import("./network-egress-derived")
+    expect(getConfiguredEgressDestinations()).toContainEqual(expect.objectContaining({ host: "custom.example", providerId: "my-endpoint" }))
+    expect(getConfiguredEgressDestinations()).toContainEqual(expect.objectContaining({ providerId: "deepseek-byok" }))
+    await server.listener.stop()
+  } finally { lookup.mockRestore() }
 })

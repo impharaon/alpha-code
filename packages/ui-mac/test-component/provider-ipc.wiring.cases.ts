@@ -20,7 +20,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { tryAcquireBundleLock } from "../src/main/ext-bundle-lock"
+import { spyOn } from "bun:test"
 
 const handlers = new Map<string, (...args: unknown[]) => unknown>()
 mock.module("electron", () => ({
@@ -73,7 +73,7 @@ let userData = ""
 let notified = 0
 let refreshes = 0
 
-const primary = () => path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc")
+const primary = () => layoutPaths(userData).config
 const legacyCopy = () => path.join(tmp, "opencode.json") // the user's own opencode CLI config (XDG read path)
 const writeProviders = (file: string, provider: Record<string, unknown>) => {
   fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -178,22 +178,17 @@ describe("providers-set-key — re-entering a key retires ONLY the legacy plaint
     expect(getByokKey("my-endpoint")).toBe(SECRET)
   })
 
-  test("④ config lock busy while retiring the leaf: refused as busy, key NOT stored, file untouched, no respawn; after release the same call succeeds and only the leaf is gone", () => {
+  test("④ a config write failure keeps the key unstored and user bytes unchanged; retry succeeds", () => {
     writeProviders(primary(), { deepseek: { options: { baseURL: "https://api.deepseek.com/v1", apiKey: LEGACY } } })
     const before = fs.readFileSync(primary(), "utf8")
-    const held = tryAcquireBundleLock(process.env.CODEPUPPY_GLOBAL_DIR!, { txId: "tx-in-flight" })
-    expect(held.ok).toBe(true)
-    if (!held.ok) return
+    const rename = fs.renameSync
+    const failure = spyOn(fs, "renameSync").mockImplementation((from, to) => { if (String(to) === primary()) throw Error("injected config write failure"); return rename(from, to) })
     try {
-      const result = setKey("deepseek", SECRET)
-      expect(result.ok).toBe(false)
-      expect(result.reason).toContain("config busy")
+      expect(setKey("deepseek", SECRET).ok).toBe(false)
       expect(getByokKey("deepseek")).toBeUndefined()
       expect(fs.readFileSync(primary(), "utf8")).toBe(before)
       expect(notified).toBe(0)
-    } finally {
-      held.lock.release()
-    }
+    } finally { failure.mockRestore() }
     expect(setKey("deepseek", SECRET)).toEqual({ ok: true })
     expect(providersIn(primary()).deepseek).toEqual({ options: { baseURL: "https://api.deepseek.com/v1" } })
   })

@@ -32,7 +32,7 @@ import { byokEngineId, byokModelMeta, TITLE_VARIANT_ALIAS } from "../shared/code
 import { projectPlatformModels, readAppliedByokCatalog, readAppliedPlatformSnapshot } from "./codepuppy-live-allowlist"
 import { byokAdapter } from "./byok-adapters"
 import { customProviderSecretName, hasSecretFile, secretFilePath, secretFileRef } from "./codepuppy-secret-files"
-import { readCustomProviderRecords } from "./custom-provider-records"
+import { customProviderTruthPath, readCustomProviderTruth } from "./custom-provider-truth"
 import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../shared/codepuppy-config"
 // `#1667`:上游自己的「AI SDK openai-compatible 选项 → 2.x settings / body」划分(纯函数,无诊断)。消费它,不手抄那张键表。
 import { ConfigProviderOptionsV1 } from "@opencode/core/v1/config/provider-options"
@@ -262,7 +262,8 @@ export function buildCodePuppyModelConfig(userDataPath: string, platform: ModelC
   // Ids alpha injects itself above (platform / `<id>-byok`) are reserved at add time (ext-config.ts
   // isReservedProviderId), so no record can collide with them; a truth file that fails the strict read yields
   // no records at all (and one log line) — "unanswerable" derives nothing, it does not fall open.
-  for (const record of readCustomProviderRecords()) {
+  const custom = readCustomProviderTruth(customProviderTruthPath(userDataPath), { readFileSync: fs.readFileSync, log: console.warn })
+  for (const record of custom.ok ? custom.providers : []) {
     if (Object.prototype.hasOwnProperty.call(provider, record.id)) continue
     const secret = customProviderSecretName(record.id)
     if (!hasUsableKey(userDataPath, secret, platform.credential)) continue

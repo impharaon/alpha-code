@@ -1,3 +1,5 @@
+import { seedInstalledPackage } from "./package-store-fixture"
+import { initializePackagesStore, closePackagesStore } from "../src/main/packages-store/service"
 import { layoutPaths } from "../src/main/user-data-layout"
 import { writeLayerFile } from "../src/main/layer-file"
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
@@ -99,9 +101,8 @@ mock.module("../src/main/codepuppy-byok-keys", () => ({ clearByokKeys: () => {} 
 
 const { createDataClearAction } = await import("../src/main/data-clear-boot")
 const { planClear } = await import("../src/main/data-clear")
-const { codepuppyGlobalRoot } = await import("../src/main/codepuppy-installs")
+const { codepuppyGlobalRoot } = await import("../src/main/engine-config-truth")
 const { opencodeHomeDir } = await import("../src/main/codepuppy-bridge")
-const { tryAcquireBundleLock } = await import("../src/main/ext-bundle-lock")
 
 const realFs: FsDeps = {
   readText: p => readFileSync(p, "utf8"),
@@ -263,7 +264,7 @@ beforeEach(() => {
   foreignPlugin = join(caseDir, "user-project", "plugin.js") // 守卫根**之外**,同样缺席 ⇒ 必须保留
   secretFile = join(layoutPaths(roots.userData).mcpSecrets, MCP_NAME, DANGLING_ENV_KEY)
   liveRefTarget = join(roots.engineData, "live", LIVE_ENV_KEY)
-  codepuppyConfig = join(roots.codepuppyGlobal, "codepuppy.jsonc")
+  codepuppyConfig = layoutPaths(userDataPath).config
   legacyConfig = join(engineStoragePaths().config, "opencode.json")
   xdgConfig = join(xdgConfigDir, "opencode.jsonc")
 
@@ -409,27 +410,6 @@ test("credential clear does not over-strip: npm entry, live ref, user-foreign pa
   expect(snapshot.xdg).toEqual(xdgIdentity)
 })
 
-test("a busy config lock deletes the files but leaves both configs byte-identical and says so out loud", async () => {
-  routeByTitle({ 清除数据: { response: 0 }, 清除凭证: { response: 0 }, 已清除凭证: { response: 0 } })
-  assertBlastRadiusIsScratch("credentials")
-
-  const held = tryAcquireBundleLock(codepuppyGlobalRoot(), { txId: "held-by-req053-test" })
-  expect(held.ok).toBe(true)
-  if (!held.ok) return
-  try {
-    action().clearData()
-    await waitFor("logout()", () => logoutSnapshot !== null)
-    const snapshot = logoutSnapshot!
-
-    expect(snapshot.secretExists).toBe(false)
-    expect(snapshot.alpha).toBe(seededCodePuppyText)
-    expect(snapshot.legacy).toBe(seededLegacyText)
-    expect(logged.some((entry) => entry.line.startsWith("[req053-dangling-sweep] level=credentials skipped:"))).toBe(true)
-  } finally {
-    held.lock.release()
-  }
-})
-
 test("full data clear removes owned configs and preserves standalone before app.exit(0)", async () => {
   packaged = true
   routeByTitle({
@@ -442,14 +422,19 @@ test("full data clear removes owned configs and preserves standalone before app.
   writeLayerFile(layoutPaths(userDataPath).app, JSON.stringify({ v: 1, cloudPendingRuns: [] }))
   let closeStarted = false
   let releaseClose: () => void = () => {}
-  const closing = new Promise<void>(resolve => { releaseClose = resolve })
-  action(async () => { closeStarted = true; await closing }).clearData()
+  const preparing = new Promise<void>(resolve => { releaseClose = resolve })
+  const store = initializePackagesStore(userDataPath, engineStoragePaths().dataHome, line => logged.push({ level: "warn", line }))
+  await seedInstalledPackage({ id: "created:clear-readonly", kind: "agent", name: "clear-readonly" }, userDataPath)
+  const writing = store.mutate("save-config", async () => { await preparing }, () => ({ value: undefined, afterCommit: [{ kind: "runtime-snapshot" }] }))
+  action(async () => { closeStarted = true; await closePackagesStore() }).clearData()
   await waitFor("PackagesStore.close hook", () => closeStarted)
   expect(existsSync(layoutPaths(userDataPath).app)).toBe(true)
   expect(exitCalls).toEqual([])
   releaseClose()
+  await writing
   await waitFor("app.exit(0)", () => exitCalls.length > 0)
   expect(existsSync(layoutPaths(userDataPath).app)).toBe(false)
+  expect(() => store.read(db => db.prepare("SELECT 1").get())).toThrow("closed")
   const snapshot = exitSnapshot!
   console.log(
     `[req053-drill] at-exit still-present=${JSON.stringify(incidentRefsStillIn(snapshot.legacy))} exitCalls=${JSON.stringify(exitCalls)}`,

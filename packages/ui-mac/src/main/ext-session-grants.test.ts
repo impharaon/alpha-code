@@ -9,7 +9,13 @@ import * as path from "node:path"
 import { curationBlobUrl } from "../shared/catalog-curation"
 import type { AdvisoryGate } from "./ext-advisory-gate"
 import type { VerifiedCatalogEntry } from "./ext-install-planner"
-import { upsertRecordV2 } from "./ext-receipt-v2"
+import { installPackage } from "./packages-store/packages"
+import { PackagesStoreError } from "./packages-store"
+import { join } from "node:path"
+import { initializePackagesStore, closePackagesStore } from "./packages-store/service"
+import { layoutPaths } from "./user-data-layout"
+import { configureMainEngineStorage, publishTestBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
+import { canonicalJsonBytes, KERNEL_REVISION, pluginTreeDigest, sha256Hex, type EntryV2, type PluginPackageV2 } from "@codepuppy/kernel"
 import {
   createSessionGrantRegistry,
   grantSessionGrant,
@@ -71,30 +77,44 @@ const verifiedOf = (entry: unknown): VerifiedCatalogEntry =>
 const ALLOW: AdvisoryGate = () => ({ allowed: true })
 
 let root: string
+let fixture: { store: ReturnType<typeof initializePackagesStore>; paths: ReturnType<typeof layoutPaths> }
 let registry: SessionGrantRegistry
 
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "sg-"))
+  const paths = layoutPaths(root)
+  configureMainEngineStorage(root, join(paths.engine, "engine-global"))
+  publishTestBootstrap({ userData: root, globalRoot: paths.engine, runtimeSnapshot: paths.runtimeSnapshot, registryChannel: "dev" })
+  fixture = { paths, store: initializePackagesStore(root, join(root, "engine-data"), () => {}) }
   registry = createSessionGrantRegistry()
   registry.beginSession(1)
 })
-afterEach(() => fs.rmSync(root, { recursive: true, force: true }))
+afterEach(async () => {
+  await fixture.store.mutate("uninstall", async () => {}, db => { db.prepare("DELETE FROM packages").run(); return { value: undefined, afterCommit: [{ kind: "gc" }] } }).catch((cause: unknown) => {
+    if (!(cause instanceof PackagesStoreError) || cause.code !== "closed") throw cause
+  })
+  await closePackagesStore()
+  unpublishTestBootstrap()
+  fs.rmSync(root, { recursive: true, force: true })
+})
 
 /** 账本里种一条 global catalog 记录(session-grant 条目按 #397 恒 desiredState=disabled 落账)。 */
-function seedRecord(over: Partial<Parameters<typeof upsertRecordV2>[1]> = {}) {
-  const w = upsertRecordV2(root, {
-    id: ID,
-    name: NAME,
-    kind: "mcp" as const,
-    environment: "prod" as const,
-    scope: { kind: "global" as const },
-    version: VERSION,
-    desiredState: "disabled" as const,
-    origin: "catalog" as const,
-    installedAt: "2026-07-18T00:00:00.000Z",
-    ...over,
+async function seedRecord(over: Partial<{ id: string; packageId: string; name: string; kind: "mcp" | "agent"; version: string; curated: boolean }> = {}) {
+  const input = { id: ID, name: NAME, kind: "mcp" as "mcp" | "agent", version: VERSION as string | undefined, curated: true, ...over }
+  // Own canonical schema fixture; catalog policy still comes from the verified V1 resolver below.
+  const entry: EntryV2 = input.kind === "mcp" ? { id: input.id, kind: "mcp", sourceName: input.name, sourcePath: "definition.json", transport: "http", url: ["https://fixture.example/mcp"], headers: {}, oauth: false }
+    : { id: input.id, kind: "agent", sourceName: input.name, sourcePath: "definition.json", instruction: ["Canonical session-grant fixture."], invocation: { fork: false, userInvocable: true, implicitInvocation: true, allowedTools: [], deniedTools: [], arguments: [], argumentSyntax: "literal", paths: [], preloadSkills: [] } }
+  const bytes = canonicalJsonBytes(entry)
+  const tree = [{ kind: "file" as const, path: entry.sourcePath, mode: 0o644, bytes: bytes.length, digest: `sha256:${sha256Hex(bytes)}` as const }]
+  const manifest: PluginPackageV2 = { schema: "codepuppy.plugin-package.v2", id: input.packageId ?? input.id, provider: "bundled", name: input.name, ...(input.version === undefined ? {} : { version: input.version }), source: { kind: "listing", locator: input.id }, entries: [entry], secrets: [], diagnostics: [], ownership: { authored: "test fixture", curated: input.curated, distributed: "codepuppy", supportTier: input.curated ? "curated" : "community" }, requires: { kernelRevision: KERNEL_REVISION }, risk: { hostCode: false }, materialization: "copy", tree, treeDigest: pluginTreeDigest(tree) }
+  const installed = await installPackage(fixture.store, root, { manifest, scope: "global", readFile: async () => bytes })
+  // Seed the accepted catalog host name and its disabled intent in the real ledger, before exercising read-only grant admission.
+  await fixture.store.mutate("set-state", async () => {}, db => {
+    db.prepare("UPDATE components SET name = ?, enabled = 0 WHERE pkg = ?").run(input.name, installed.pkg)
+    db.prepare("UPDATE packages SET desired_state = 'disabled' WHERE pkg = ?").run(installed.pkg)
+    return { value: undefined, afterCommit: [{ kind: "runtime-snapshot" }] }
   })
-  expect(w.ok).toBe(true)
+  return { manifest, bytes }
 }
 
 function depsOf(over: Partial<SessionGrantDeps> = {}): SessionGrantDeps {
@@ -115,8 +135,28 @@ const grantInput = (over: Partial<{ catalogId: string; directory: string; confir
 })
 
 describe("授予(fail-closed 校验链)", () => {
+  test("an unavailable package ledger returns a named refusal without consulting catalog policy", async () => {
+    await closePackagesStore()
+    const result = await grantSessionGrant(grantInput(), depsOf({ resolveEntry: async () => { throw Error("catalog must not be consulted") } }))
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.reason).toContain("installed package ledger is unavailable")
+    expect(registry.list()).toEqual([])
+  })
+
+  test("catalog component identity is read from the package ledger when its package id differs", async () => {
+    await seedRecord({ packageId: "package:labs1" })
+    expect((await grantSessionGrant(grantInput(), depsOf())).ok).toBe(true)
+  })
+
+  test("an uncurated listing never supplies a verified catalog installed record", async () => {
+    await seedRecord({ curated: false })
+    const result = await grantSessionGrant(grantInput(), depsOf())
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.reason).toContain("no installed global catalog record")
+  })
+
   test("已装 labs mcp + 已验 catalog 同身份 → ok;grant 携 directory 且入登记处;账本 desiredState 不动", async () => {
-    seedRecord()
+    await seedRecord()
     const r = await grantSessionGrant(grantInput(), depsOf())
     expect(r.ok).toBe(true)
     if (!r.ok) return
@@ -125,7 +165,7 @@ describe("授予(fail-closed 校验链)", () => {
   })
 
   test("输入解码 fail-closed:未知键 / 相对路径 directory / 空 catalogId 一律拒", async () => {
-    seedRecord()
+    await seedRecord()
     for (const bad of [
       { ...grantInput(), rogue: 1 },
       grantInput({ directory: "relative/dir" }),
@@ -140,7 +180,7 @@ describe("授予(fail-closed 校验链)", () => {
   })
 
   test("无活跃会话(sidecar 未起/已结束)→ 拒", async () => {
-    seedRecord()
+    await seedRecord()
     registry.endSession()
     const r = await grantSessionGrant(grantInput(), depsOf())
     expect(r.ok).toBe(false)
@@ -154,22 +194,25 @@ describe("授予(fail-closed 校验链)", () => {
   })
 
   test("同 id 多条 global catalog 记录 = 歧义 → 拒(fail closed)", async () => {
-    seedRecord()
-    seedRecord({ name: "labs1-alias", kind: "mcp" as const })
+    await seedRecord()
+    const stored = fixture.store.read(db => db.prepare("SELECT manifest_json, content_digest FROM packages LIMIT 1").get())!
+    const manifest = JSON.parse(String(stored.manifest_json)) as PluginPackageV2
+    const entry = manifest.entries[0]!
+    await installPackage(fixture.store, root, { manifest: { ...manifest, entries: [entry, { ...entry, id: "mcp:labs1-alias", sourceName: "labs1-alias" }] }, scope: "global", readFile: async file => fs.readFileSync(join(fixture.paths.packages, String(stored.content_digest).slice(7), file)) })
     const r = await grantSessionGrant(grantInput(), depsOf())
     expect(r.ok).toBe(false)
     if (!r.ok) expect(r.reason).toContain("ambiguous")
   })
 
   test("kind ≠ mcp(引擎无瞬态激活面)→ session-grant-kind-unsupported", async () => {
-    seedRecord({ id: "agent:labsy", name: "labsy", kind: "agent" as const })
+    await seedRecord({ id: "agent:labsy", name: "labsy", kind: "agent" as const })
     const r = await grantSessionGrant(grantInput({ catalogId: "agent:labsy" }), depsOf())
     expect(r.ok).toBe(false)
     if (!r.ok) expect(r.code).toBe("session-grant-kind-unsupported")
   })
 
   test("advisory 否决 → 拒,且优先于 curation 拒绝(非 session-grant 条目也先报 advisory)", async () => {
-    seedRecord()
+    await seedRecord()
     const blocked: AdvisoryGate = () => ({ allowed: false, advisoryId: "ADV-1", reason: "withdrawn upstream" })
     const nonSessionGrant = verifiedOf(entryOf({ curation: curation(ID, VERSION, { tier: "precache", activationPolicy: "default-disabled" }) }))
     const r = await grantSessionGrant(grantInput(), depsOf({ advisoryGate: blocked, resolveEntry: async () => nonSessionGrant }))
@@ -181,7 +224,7 @@ describe("授予(fail-closed 校验链)", () => {
   })
 
   test("获取顺序:resolveEntry 先行刷新 —— 刷新带回的新 active advisory 必须拒(r1 Major:旧 LKG 冻结视图不得绕过 R14 新激活阻断)", async () => {
-    seedRecord()
+    await seedRecord()
     // 模拟 plannerDeps 语义:resolveEntry 刷新并持久化 advisories;advisory gate 冻结「调用时」
     // 的视图。刷新前 = 未阻断(旧 LKG 尚新鲜),刷新后 = 新 active advisory 阻断。
     let refreshed = false
@@ -204,7 +247,7 @@ describe("授予(fail-closed 校验链)", () => {
   })
 
   test("resolver rejection(r2 Major):已有 grant 的 re-assert 遇 resolveEntry 抛错 → 结构化拒 + 旧 grant 撤下;reason 为固定安全文案,不泄内部错误(r3)", async () => {
-    seedRecord()
+    await seedRecord()
     expect((await grantSessionGrant(grantInput(), depsOf())).ok).toBe(true)
     expect(registry.list()).toHaveLength(1)
     const r = await grantSessionGrant(
@@ -228,7 +271,7 @@ describe("授予(fail-closed 校验链)", () => {
   })
 
   test("advisoryGate 抛错(r3 同族):已有 grant 的 re-assert 遇 gate 抛错 → 结构化拒 + 旧 grant 撤下;reason 无内部细节", async () => {
-    seedRecord()
+    await seedRecord()
     expect((await grantSessionGrant(grantInput(), depsOf())).ok).toBe(true)
     expect(registry.list()).toHaveLength(1)
     const r = await grantSessionGrant(
@@ -250,7 +293,7 @@ describe("授予(fail-closed 校验链)", () => {
   })
 
   test("resolver rejection + advisory 已阻断 → advisory 拒绝优先(reason 是 advisory,非 resolver 失败)", async () => {
-    seedRecord()
+    await seedRecord()
     const blocked: AdvisoryGate = () => ({ allowed: false, advisoryId: "ADV-2", reason: "blocked upstream" })
     const r = await grantSessionGrant(
       grantInput(),
@@ -270,14 +313,14 @@ describe("授予(fail-closed 校验链)", () => {
   })
 
   test("已验 entry 解析不到(下架/离线/security)→ 拒,不降格放行", async () => {
-    seedRecord()
+    await seedRecord()
     const r = await grantSessionGrant(grantInput(), depsOf({ resolveEntry: async () => null }))
     expect(r.ok).toBe(false)
     if (!r.ok) expect(r.reason).toContain("not resolvable from the verified catalog")
   })
 
   test("身份四元组失配(装 1.0.0,catalog 2.0.0)→ 拒", async () => {
-    seedRecord()
+    await seedRecord()
     const drifted = verifiedOf(entryOf({ version: "2.0.0", curation: curation(ID, "2.0.0") }))
     const r = await grantSessionGrant(grantInput(), depsOf({ resolveEntry: async () => drifted }))
     expect(r.ok).toBe(false)
@@ -285,14 +328,14 @@ describe("授予(fail-closed 校验链)", () => {
   })
 
   test("record 无 version(v1 遗留无法自证身份)→ 拒", async () => {
-    seedRecord({ version: undefined })
+    await seedRecord({ version: undefined })
     const r = await grantSessionGrant(grantInput(), depsOf())
     expect(r.ok).toBe(false)
     if (!r.ok) expect(r.reason).toContain("no version")
   })
 
   test("未策展 / curation 无效 / activationPolicy 非 session-grant → 各自拒", async () => {
-    seedRecord()
+    await seedRecord()
     const cases: Array<[unknown, string]> = [
       [verifiedOf({ id: ID, type: "mcp", name: NAME, version: VERSION }), "not curated"],
       [verifiedOf(entryOf({ curation: { ...curation(ID, VERSION), rogue: 1 } })), "FAILED validation"],
@@ -306,7 +349,7 @@ describe("授予(fail-closed 校验链)", () => {
   })
 
   test("复审过期:无确认 → expired-review-confirmation-required;confirmExpiredReview:true → ok", async () => {
-    seedRecord()
+    await seedRecord()
     // reviewBefore 必须晚于 reviewedAt(decode 不变量),但早于 now(2026-07-18)= 已过期
     const expired = verifiedOf(entryOf({ curation: curation(ID, VERSION, { reviewedAt: "2025-01-01T00:00:00Z", reviewBefore: "2026-01-01T00:00:00Z" }) }))
     const deps = depsOf({ resolveEntry: async () => expired })
@@ -320,7 +363,7 @@ describe("授予(fail-closed 校验链)", () => {
 
 describe("generation 失效栅栏(裁决 Q3 竞态不变量)", () => {
   test("授权期间会话结束:迟到的 resolveEntry 完成后 commit 被栅栏拒,Map 保持空(零复活窗口)", async () => {
-    seedRecord()
+    await seedRecord()
     let releaseResolve!: (v: VerifiedCatalogEntry | null) => void
     const gate = new Promise<VerifiedCatalogEntry | null>((res) => (releaseResolve = res))
     const pending = grantSessionGrant(grantInput(), depsOf({ resolveEntry: () => gate }))
@@ -350,7 +393,7 @@ describe("generation 失效栅栏(裁决 Q3 竞态不变量)", () => {
 
 describe("directory 维度(裁决必改②:enforcement 空间)", () => {
   test("同条目两个 directory = 两条 grant;revoke 只撤对应 directory,另一实例空间不受影响", async () => {
-    seedRecord()
+    await seedRecord()
     const deps = depsOf()
     expect((await grantSessionGrant(grantInput({ directory: DIR_A }), deps)).ok).toBe(true)
     expect((await grantSessionGrant(grantInput({ directory: DIR_B }), deps)).ok).toBe(true)
@@ -375,7 +418,7 @@ describe("directory 维度(裁决必改②:enforcement 空间)", () => {
 
 describe("re-assert(global.disposed 后重校验)的 main 半场", () => {
   test("同 key 重授予幂等 ok;身份漂移后重授予 → 拒且既有 grant 就地撤下(开关必须回落)", async () => {
-    seedRecord()
+    await seedRecord()
     const deps = depsOf()
     expect((await grantSessionGrant(grantInput(), deps)).ok).toBe(true)
     expect((await grantSessionGrant(grantInput(), deps)).ok).toBe(true) // re-assert 常态:幂等
@@ -389,14 +432,15 @@ describe("re-assert(global.disposed 后重校验)的 main 半场", () => {
 })
 
 describe("持久面零写(不变量)", () => {
-  test("grant 成功、各类拒绝、revoke 后:installs.json 与 codepuppy.jsonc 字节完全不变", async () => {
-    seedRecord()
-    const configPath = path.join(root, "codepuppy.jsonc")
+  test("grant 成功、各类拒绝、revoke 后:SQLite WAL 与用户配置字节完全不变", async () => {
+    await seedRecord()
+    const configPath = fixture.paths.config
     fs.writeFileSync(configPath, `{\n  // alpha config\n  "mcp": { "${NAME}": { "type": "local", "command": ["x"], "enabled": false } }\n}\n`)
-    const ledgerPath = path.join(root, "installs.json")
+    const ledgerPath = fixture.paths.packagesDb
     const ledgerBefore = fs.readFileSync(ledgerPath)
+    const walBefore = fs.readFileSync(ledgerPath + "-wal")
     const configBefore = fs.readFileSync(configPath)
-    const listingBefore = fs.readdirSync(root).sort() // seed 阶段的派生文件(skills-enabled.json)属安装面,非 grant 面
+    const listingBefore = fs.readdirSync(root).sort() // 安装产生的快照不属会话授权的写入面
 
     expect((await grantSessionGrant(grantInput(), depsOf())).ok).toBe(true)
     expect((await grantSessionGrant(grantInput({ catalogId: "mcp:absent" }), depsOf())).ok).toBe(false)
@@ -405,6 +449,7 @@ describe("持久面零写(不变量)", () => {
     registry.endSession()
 
     expect(fs.readFileSync(ledgerPath).equals(ledgerBefore)).toBe(true)
+    expect(fs.readFileSync(ledgerPath + "-wal").equals(walBefore)).toBe(true)
     expect(fs.readFileSync(configPath).equals(configBefore)).toBe(true)
     // 且根目录没有任何新落盘文件(无会话戳/无 grant 持久面)
     expect(fs.readdirSync(root).sort()).toEqual(listingBefore)

@@ -19,26 +19,15 @@ import { readCredentialTable, credentialLayout } from "../src/main/codepuppy-sec
 
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { isAbsolute, join, resolve as resolvePath } from "node:path"
-import { applyEdits, modify, parse, type ParseError } from "jsonc-parser"
+import { join } from "node:path"
+import { parse } from "jsonc-parser"
 import { afterAll, expect, mock, test } from "bun:test"
 import type { PackageAdmissionPreviewV1 } from "../src/shared/package-admission"
-import type { PackageGraphV1 } from "../src/main/ext-package-ledger-v3"
-import type { TxHooks, TxPlan } from "../src/main/ext-transaction"
-import {
-  LEAF_MCP_LOCAL_ID,
-  LEAF_MCP_REMOTE_ID,
-  LEAF_PLUGIN_ID,
-  LEAF_SKILL_ID,
-  PLUGIN_ASSET_URL,
-  PLUGIN_KIT_PACKAGE_ID,
-  PLUGIN_NAME,
-  pluginKitFixture,
-  ROOT_AGENT_ID,
-  type PluginKitFixture,
-} from "./package-plugin.fixture"
+
+
+import { LEAF_MCP_LOCAL_ID, LEAF_MCP_REMOTE_ID, LEAF_PLUGIN_ID, LEAF_SKILL_ID, PLUGIN_ASSET_URL, PLUGIN_KIT_PACKAGE_ID, pluginKitFixture, ROOT_AGENT_ID, type PluginKitFixture } from "./package-plugin.fixture"
 
 type IpcHandler = (event: { sender: { id: number } }, ...args: unknown[]) => unknown
 
@@ -48,7 +37,7 @@ const userData = join(tmp, "user-data")
 const snapshotDigest = "7".repeat(64)
 
 let fixture: PluginKitFixture = pluginKitFixture()
-let lastPlan: TxPlan | undefined
+
 const fetchedUrls: string[] = []
 
 mock.module("electron", () => ({
@@ -133,33 +122,13 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   return new Response(asset.slice(), { status: 200 })
 }) as typeof fetch
 
-// electron 等基础 mock **之后**才装载 ext-transaction(依赖链会牵出 electron)。这里只截计划,
-// 不改行为:走的仍是真 `runExtensionTransaction`。
-const realTransactionModule = await import("../src/main/ext-transaction")
-const realRunExtensionTransaction = realTransactionModule.runExtensionTransaction
-mock.module("../src/main/ext-transaction", () => ({
-  ...realTransactionModule,
-  runExtensionTransaction: (root: string, plan: TxPlan, hooks: TxHooks) => {
-    lastPlan = plan
-    return realRunExtensionTransaction(root, plan, hooks)
-  },
-}))
-
-const { initCodePuppyEnvironment, getCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
-const { setDesiredStateV2, upsertRecordsV2 } = await import("../src/main/ext-receipt-v2")
+const { packageStoreFixture } = await import("./package-store-fixture")
+const ledger = packageStoreFixture(userData)
 const { decodePackageEnvelopeHeaderV1 } = await import(
   "../src/shared/host-extension-package-contract/decoder"
 )
 
-delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({ userDataPath: tmp + "/userData",
-  isPackaged: false,
-  channel: "dev",
-  appDataDir: tmp,
-  baseRoot: join(tmp, "codepuppy-state"),
-  homeDir: join(tmp, "home"),
-})
 registerExtIpcHandlers(
   userData,
   "dev",
@@ -168,24 +137,21 @@ registerExtIpcHandlers(
   undefined, async () => undefined,
 )
 
-afterAll(() => {
+afterAll(async () => {
+  await ledger.close()
   globalThis.fetch = originalFetch
   rmSync(tmp, { recursive: true, force: true })
 })
 
-const root = () => getCodePuppyEnvironment().mutableRoot
-
-function resetDisk() {
-  for (const dir of [root(), userData]) {
-    rmSync(dir, { recursive: true, force: true })
-    mkdirSync(dir, { recursive: true })
-  }
+const root = () => ledger.paths.engine
+const configPath = () => join(root(), "codepuppy.jsonc")
+const ledgerPath = () => join(root(), "installs.json")
+async function resetDisk() {
+  await ledger.store.mutate("uninstall", async () => {}, db => { db.prepare("DELETE FROM packages").run(); return { value: undefined, afterCommit: [{ kind: "runtime-snapshot" }, { kind: "gc" }] } })
   fixture = pluginKitFixture()
-  lastPlan = undefined
   fetchedUrls.length = 0
   logLines.length = 0
 }
-
 async function install(attemptId: string) {
   const handler = handlers.get("ext-install-catalog")
   if (!handler) throw new Error("ext-install-catalog handler was not registered")
@@ -211,123 +177,6 @@ async function install(attemptId: string) {
   return { staged, result }
 }
 
-type Ledger = {
-  records?: Array<{ kind: string; name: string; configKey?: string; desiredState?: string }>
-  packageGraphs?: PackageGraphV1[]
-  claims?: Array<{ kind: string; name: string; owners: string[] }>
-}
-
-const configPath = () => join(root(), "codepuppy.jsonc")
-const ledgerPath = () => join(root(), "installs.json")
-const grantPath = (key: string) => join(root(), "ext-store", key, "grants.json")
-
-// ── 观测手段本身不许有盲区 ────────────────────────────────────────────────────────────────────
-//
-// 这三个读法此前都是 `try { … } catch { 返回空 }`,于是「正确清空」与「**整个文件被删掉/写坏**」
-// 折叠成同一个观察结果:一个卸载时顺手把 `codepuppy.jsonc` 删了、把 `installs.json` 重置了的实现,
-// 四条清零断言仍然全绿。**读不出来是失败,不是「空」** —— 下面一律严格读,读不出就抛。
-
-/** 严格读 `codepuppy.jsonc`:文件必须在、必须是合法 jsonc、根必须是对象。 */
-function readConfigStrict(): Record<string, unknown> {
-  const text = readFileSync(configPath(), "utf8") // 缺席 ⇒ 抛(ENOENT)
-  const errors: ParseError[] = []
-  const parsed: unknown = parse(text, errors)
-  if (errors.length > 0) throw new Error(`codepuppy.jsonc is not valid jsonc (${errors.length} syntax error(s))`)
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
-    throw new Error("codepuppy.jsonc root is not an object")
-  return parsed as Record<string, unknown>
-}
-
-/** 严格读 `plugin[]`:文件与键都必须在,且必须是数组。清空 = `[]`,**不是**「键没了」。 */
-function pluginArrayStrict(): unknown[] {
-  const value = readConfigStrict().plugin
-  if (!Array.isArray(value))
-    throw new Error(`codepuppy.jsonc "plugin" is ${JSON.stringify(value) ?? "undefined"}, expected an array`)
-  return value
-}
-
-/** 严格读账本:文件必须在、必须是 JSON、根必须是对象、`records` 必须是数组。 */
-function readLedgerStrict(): Ledger {
-  const parsed: unknown = JSON.parse(readFileSync(ledgerPath(), "utf8")) // 缺席/损坏 ⇒ 抛
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
-    throw new Error("installs.json root is not an object")
-  if (!Array.isArray((parsed as Ledger).records)) throw new Error("installs.json has no records array")
-  return parsed as Ledger
-}
-
-/** 一个扩展的已授权 capability 集:`<root>/ext-store/<key>/grants.json`(事务拥有的路径)。
- *  存在时严格解析(损坏 ⇒ 抛);**不存在**由调用方用 `existsSync(grantPath(key))` 单独断言 ——
- *  「读不出来」不许和「已经清掉了」用同一个返回值表示。 */
-function grantOf(key: string): { capabilities?: string[] } {
-  return JSON.parse(readFileSync(grantPath(key), "utf8")) as { capabilities?: string[] }
-}
-
-// ── 无关 sentinel:杀掉「整文件清空/删除也算通过」的假绿 ──────────────────────────────────────
-//
-// 严格读只能抓到「文件没了 / 坏了」。抓不到「文件还在、但被重写成一个空壳」。所以再加一层:
-// 卸载**之前**在 config 与账本里各放一件**与本包无关**的东西,卸载**之后**断言它们逐字还在。
-// 一个把整份配置或整本账本推倒重写的实现,会连这两件一起抹掉。
-
-const CONFIG_SENTINEL_KEY = "codepuppyTestUnrelatedSetting"
-const CONFIG_SENTINEL_VALUE = "req128-809-untouched"
-const LEDGER_SENTINEL_NAME = "req128-809-unrelated-agent"
-
-/** 用 jsonc 的 `modify`/`applyEdits` 写,不手搓 JSON —— 免得 sentinel 自己把文件格式改坏。 */
-function seedUnrelatedSentinels(): void {
-  const text = readFileSync(configPath(), "utf8")
-  const edits = modify(text, [CONFIG_SENTINEL_KEY], CONFIG_SENTINEL_VALUE, {})
-  writeFileSync(configPath(), applyEdits(text, edits))
-  const written = upsertRecordsV2(root(), [
-    {
-      // 形状由**生产写器**校验(非 catalog 来源必须是 `user:<name>`、不得带供应链 digest)——
-      // 夹具不绕过它,否则 sentinel 自己就是一条账本合同管不着的假记录。
-      id: `user:${LEDGER_SENTINEL_NAME}`,
-      name: LEDGER_SENTINEL_NAME,
-      kind: "agent",
-      environment: "dev",
-      scope: { kind: "global" },
-      version: "1.0.0",
-      desiredState: "enabled",
-      origin: "imported",
-      installedAt: "2026-08-03T00:00:00.000Z",
-    },
-  ])
-  if (!written.ok) throw new Error(`sentinel ledger record could not be written: ${written.reason}`)
-}
-
-/** 卸载之后:两件无关的东西必须逐字还在。 */
-function expectUnrelatedSentinelsIntact(): void {
-  expect(readConfigStrict()[CONFIG_SENTINEL_KEY]).toBe(CONFIG_SENTINEL_VALUE)
-  expect(
-    (readLedgerStrict().records ?? []).filter((entry) => entry.kind === "agent" && entry.name === LEDGER_SENTINEL_NAME),
-  ).toHaveLength(1)
-}
-
-const managedDir = () => join(root(), "plugins", fixture.pluginDirName)
-const managedJs = () => join(managedDir(), "plugin.js")
-
-/** `main/ext-config.ts` 的目录圈禁谓词,逐条重跑在**真实写下的那个值**上。 */
-function confinedUnderPluginsRoot(value: unknown): boolean {
-  if (typeof value !== "string") return false
-  const pluginsRoot = join(root(), "plugins")
-  return isAbsolute(value) && value.endsWith(".js") && resolvePath(value).startsWith(pluginsRoot + "/")
-}
-
-// ── ADR-040:带 plugin 组件的包整包被拒,拒在取第三方 JS 之前 ─────────────────────────────────
-//
-// 原来这里有八条用例,断言的是「managed plugin 怎么装进去」:落盘两个文件、`plugin[]` 写 wrapper
-// 绝对路径、卸载四清零、目录删不掉时如实失败。那条路径已经封死(`#825`),所以它们随路径一起走。
-//
-// **`#830` 把拒绝点又往前挪了一格。** `#825` 时合同层还认识 `opencode-plugin`,所以这个包能
-// 一路解码到 admission,由那里的 kind 咽喉发出一条带组件 id 与「ADR-040」字样的具名消息。
-// 合同层回滚之后,宿主根本没有这个 profile、也没有 `engine:config`/`engine:plugin` 这两个 token
-// (连文法里容纳冒号的那条支路都收回了)⇒ 这些字节**在解码期就停下**,IPC 面拿到的是
-// `package-invalid` 这个 reason code,而不再是那条消息。
-//
-// 所以「具名」这半边改由**合同自己**回答:同一份信封字节喂给生产 decoder,断言它逐条说得出
-// 拒在哪个组件的哪个字段。IPC 面继续钉「在哪一步停下」的位置承诺。
-// 两档输入分别踩掉合同层的两半(capability 词表 / profile 注册表),任一半被悄悄加回来都红。
-
 const pluginRefusalCases = [
   {
     label: "Phase 4 原样(声明 engine:config / engine:plugin)",
@@ -347,7 +196,7 @@ const pluginRefusalCases = [
 
 for (const item of pluginRefusalCases) {
   test(`带 opencode-plugin 组件的包(${item.label}):生产 IPC 路径整包拒绝,第三方 JS 一个字节都没取过,盘面零变更`, async () => {
-    resetDisk()
+    await resetDisk()
     if (item.fixtureOptions) fixture = pluginKitFixture(item.fixtureOptions)
 
     // ① 合同层:同一份信封字节,生产 decoder 说得出拒在哪。这半边是「具名」——
@@ -382,7 +231,7 @@ for (const item of pluginRefusalCases) {
     //    断言,却过不了这一条。
     expect(fetchedUrls).not.toContain(PLUGIN_ASSET_URL)
     // 连计划都没构造:`runExtensionTransaction` 从未被调用。
-    expect(lastPlan).toBeUndefined()
+    expect(ledger.store.read(db => db.prepare("SELECT count(*) AS total FROM packages").get()?.total)).toBe(0)
 
     // ④ 盘面零变更(四个面)。`plugins/` 与 `ext-store/` 一起断,因为「拒了但已经落了目录/授权账」
     //    是这类拒绝最常见的半态。
@@ -394,38 +243,24 @@ for (const item of pluginRefusalCases) {
 }
 
 test("对照:同一个包去掉 plugin 组件后照常装成 —— 四个 profile 各自路由到自己的 builder,且 plugin[] 全程没长出来", async () => {
-  resetDisk()
+  await resetDisk()
   fixture = pluginKitFixture({ withoutPlugin: true })
   const { result } = await install("plugin-kit-without-plugin")
   expect(result).toMatchObject({ ok: true, kind: "agent", name: "plugin-kit-root" })
-  expect((result as { installed: string[] }).installed.sort()).toEqual(
+  expect(ledger.store.read(db => db.prepare("SELECT entry_id FROM components ORDER BY entry_id").all().map(row => String(row.entry_id)))).toEqual(
     [ROOT_AGENT_ID, LEAF_SKILL_ID, LEAF_MCP_LOCAL_ID, LEAF_MCP_REMOTE_ID].sort(),
   )
 
-  // 这一段是从被删掉的「五个 profile 各自路由」那条原样搬来的四个 profile 半场 —— 它证明
-  // 上一条用例的拒绝**不是**把整条 package 通道弄坏了。
-  const items = lastPlan!.items
-  const keyed = new Map(items.map((item) => [item.key, item]))
-  const skillItem = items.find((item) => item.key.startsWith("skill--"))!
-  expect(skillItem.action).toBeUndefined()
-  expect(skillItem.files?.map((file) => file.path)).toEqual(["SKILL.md"])
-  const agentFile = items.find((item) => item.key === "agent--plugin-kit-root")!
-  expect(agentFile.action).toBe("file")
-  expect(agentFile.file?.relTarget).toBe("agents/plugin-kit-root.md")
-  expect(keyed.get("agent--plugin-kit-root--config")?.config?.edits[0]?.keyPath).toEqual(["agent", "plugin-kit-root"])
-  for (const name of ["plugin-kit-local", "plugin-kit-remote"]) {
-    const item = keyed.get(`mcp--${name}`)!
-    expect(item.action, name).toBe("config")
-    expect(item.config?.edits[0]?.keyPath, name).toEqual(["mcp", name])
-  }
-  expect(new Set([skillItem.key, agentFile.key, keyed.get("mcp--plugin-kit-local")!.key, keyed.get("mcp--plugin-kit-remote")!.key]).size).toBe(4)
-  // 一条 plugin item 都没有,写盘后的 `codepuppy.jsonc` 里也没有 `plugin` 键。
-  expect(items.filter((item) => item.key.startsWith("plugin--"))).toHaveLength(0)
-  expect(readConfigStrict().plugin).toBeUndefined()
+  const { installedPackages } = await import("../src/main/packages-store/queries")
+  const installed = installedPackages().find(item => item.manifest.id === PLUGIN_KIT_PACKAGE_ID)!
+  expect(installed.manifest.entries.map(entry => entry.kind).sort()).toEqual(["agent", "mcp", "mcp", "skill"])
+  expect(installed.manifest.risk.hostCode).toBe(false)
+  expect(JSON.parse(readFileSync(ledger.paths.runtimeSnapshot, "utf8")).packages[0].hostCode).toBe(false)
+  expect(existsSync(join(root(), "plugins"))).toBe(false)
 })
 
 test("@codepuppy/ext 不受影响:引擎侧接缝走 start() 的 config.content,与磁盘 plugin[] 无关", async () => {
-  resetDisk()
+  await resetDisk()
   // 生产注入面(`injectCodePuppyConfig`)在 sidecar 里跑,这里只需证明它**不经过**被封死的那条路:
   // 它把 alpha 自己的 ext 路径合进交给引擎的配置对象,磁盘上的 codepuppy.jsonc 一个字节都不写。
   // `#1662`(OpenCode 2,`#1667` L5):注入产物不再写进 OPENCODE_CONFIG_CONTENT,而是作为结果里的 `config.content`
@@ -448,6 +283,6 @@ test("@codepuppy/ext 不受影响:引擎侧接缝走 start() 的 config.content,
   expect(engineConfig.plugins?.filter((entry) => !entry.startsWith("-"))).toEqual([extPath])
   // ② 而磁盘上的 `codepuppy.jsonc` 里没有它 —— main 只 seed 了一个 `{$schema}`,注入不写它。
   //    咽喉若误伤这条接缝,①会红;咽喉若其实拦不住磁盘写,②会红。
-  expect(readConfigStrict().plugin).toBeUndefined()
-  expect(readConfigStrict().plugins).toBeUndefined()
+  expect(readFileSync(configPath(), "utf8")).not.toContain(extPath)
+  expect(readFileSync(ledger.paths.engineConfig, "utf8")).not.toContain(extPath)
 })

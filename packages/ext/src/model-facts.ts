@@ -7,7 +7,7 @@
 // 查不到 ⇒ 字段缺席(调用方据此不改请求,fail-closed 的那一支)。
 
 import type { Plugin } from "@opencode/plugin"
-import type { Invocation, ModelHint } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-package"
+import type { Invocation, ModelHint } from "@codepuppy/kernel"
 
 export async function resolvePackageModel(context: Pick<Plugin.Context, "model">, hint: ModelHint | undefined, log: (line: string) => void): Promise<string | undefined> {
   if (!hint) return

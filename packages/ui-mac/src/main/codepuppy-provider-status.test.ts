@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 // Unit tests for the picker's key-status logic (codepuppy-provider-status.ts). The source-priority
 // (keychain > env > codepuppy.jsonc reference) and the last-4 masking are what the model picker shows as
@@ -80,9 +81,9 @@ afterEach(() => {
 function writeLegacyInlineKey(providerId: string, apiKey: string) {
   fs.writeFileSync(path.join(tmp, "opencode.json"), JSON.stringify({ provider: { [providerId]: { options: { apiKey } } } }))
 }
-/** The real source: codepuppy.jsonc in the current environment root. */
+/** Native user-owned providers in config.jsonc; the standalone fallback stays separate. */
 function writeCodePuppyProviders(provider: Record<string, { options?: Record<string, unknown> }>) {
-  fs.writeFileSync(path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc"), JSON.stringify({ provider }))
+  fs.writeFileSync(layoutPaths(tmp).config, JSON.stringify({ providers: Object.fromEntries(Object.entries(provider).map(([id, value]) => [id, { settings: value.options }])) }))
 }
 const keychain = (id: string, key: string) => expect(setByokKey(id, key)).toEqual({ ok: true })
 

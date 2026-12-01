@@ -36,7 +36,7 @@ import { bundledPluginTools, type BundledPluginTools } from "./bundled-plugin"
 import { canonicalJsonDigest } from "./store"
 import { mcpBindingDigest, type McpEntry } from "./resolver"
 import type { ToolTransportFact } from "./risk"
-import type { ToolRule } from "../../../ui-mac/src/shared/host-extension-package-contract/plugin-package"
+import type { ToolRule } from "@codepuppy/kernel"
 
 const aliases: Readonly<Record<string, string>> = { Bash: "shell", Read: "read", Write: "write", Edit: "edit", MultiEdit: "edit", Glob: "glob", Grep: "grep", LS: "list", NotebookRead: "read", NotebookEdit: "edit", WebFetch: "webfetch", WebSearch: "websearch", TodoWrite: "todo", AskUserQuestion: "question", Agent: "subagent", Task: "subagent", Skill: "skill", KillShell: "shell_cancel", BashOutput: "shell_read" }
 /** Codex spellings of the same built-ins, for tool rules only: hook payloads keep the Claude names above. */

@@ -8,25 +8,16 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import {
-  __resetCodePuppyEnvironmentForTests,
-  assertCodePuppyEnvironmentIdentity,
-  catalogRegistryChannel,
-  defaultCodePuppyBaseRoot,
-  environmentMutableRoot,
-  getCodePuppyEnvironment,
-  initCodePuppyEnvironment,
-  parseAppUpdateYml,
-  registryChannelFor,
-  resolveCodePuppyGlobalRoot,
-  resolveAppEnvironment,
-  updaterFeedChannelFor,
-  verifyUpdaterFeed,
-} from "./codepuppy-environment"
+import { __resetCodePuppyEnvironmentForTests, assertCodePuppyEnvironmentIdentity, catalogRegistryChannel, defaultCodePuppyBaseRoot, environmentMutableRoot, getCodePuppyEnvironment, initCodePuppyEnvironment, parseAppUpdateYml, registryChannelFor, resolveCodePuppyGlobalRoot, resolveAppEnvironment, updaterFeedChannelFor, verifyUpdaterFeed } from "./codepuppy-environment"
 import { createSidecarEnv } from "./sidecar-env"
-import { readLedger, addReceipt, findReceipt, codepuppyGlobalRoot } from "./codepuppy-installs"
-import { persistMcp } from "./ext-config"
-import { writeMcpSecret } from "./codepuppy-mcp-secrets"
+import { codepuppyGlobalRoot } from "./engine-config-truth"
+import { openPackagesStore } from "./packages-store/index"
+import { installPackage } from "./packages-store/packages"
+import { writeRuntimeSnapshot } from "./packages-store/snapshot"
+import { convertMcpServerDefinition } from "@codepuppy/kernel"
+import registryFixture from "../../test-fixtures/plugin-helper/registry/github-registry-version.json"
+import { DatabaseSync } from "node:sqlite"
+
 
 let base = ""
 let appData = ""
@@ -153,84 +144,30 @@ describe("initCodePuppyEnvironment — channel selection and independent desktop
   })
 })
 
-describe("AC#1 跨环境隔离:同 ID 不同版本互不可见(config/receipt/secret)", () => {
-  test("prod 与 beta 各自的账本、codepuppy.jsonc、secret 文件互不可见", () => {
-    // ── 环境 A(prod)安装 conn@1.0.0 ──
-    const infoA = initCodePuppyEnvironment({ userDataPath: path.join(base, "userData prod α"), isPackaged: true, channel: "prod", appDataDir: appData, homeDir: home })
-    const userDataA = path.join(base, "userData prod α")
-    const r1 = persistMcp(
-      "shared-conn",
-      { type: "local", command: ["npx", "-y", "shared-conn@1.0.0"] },
-      { catalogId: "cat:shared-conn", version: "1.0.0" },
-    )
-    expect(r1.ok).toBe(true)
-    // #354:eager v1 已下线 —— 各环境 receipt 显式落账(隔离断言的意图不变:账本按环境根分治)。
-    addReceipt(infoA.mutableRoot, { id: "cat:shared-conn", name: "shared-conn", type: "mcp", scope: "global", version: "1.0.0", installedAt: new Date().toISOString(), origin: "catalog", configKey: "mcp.shared-conn" })
-    const s1 = writeMcpSecret(userDataA, "shared-conn", "TOKEN", "secret-of-prod")
-    expect(s1.ok).toBe(true)
-
-    // ── 环境 B(beta)安装 conn@2.0.0(进程重启语义:重置单例 + 清 env)──
-    __resetCodePuppyEnvironmentForTests()
-    delete process.env.CODEPUPPY_GLOBAL_DIR
-    const infoB = initCodePuppyEnvironment({ userDataPath: path.join(base, "userData beta β"), isPackaged: true, channel: "beta", appDataDir: appData, homeDir: home })
-    const userDataB = path.join(base, "userData beta β")
-    const r2 = persistMcp(
-      "shared-conn",
-      { type: "local", command: ["npx", "-y", "shared-conn@2.0.0"] },
-      { catalogId: "cat:shared-conn", version: "2.0.0" },
-    )
-    expect(r2.ok).toBe(true)
-    addReceipt(infoB.mutableRoot, { id: "cat:shared-conn", name: "shared-conn", type: "mcp", scope: "global", version: "2.0.0", installedAt: new Date().toISOString(), origin: "catalog", configKey: "mcp.shared-conn" })
-    const s2 = writeMcpSecret(userDataB, "shared-conn", "TOKEN", "secret-of-beta")
-    expect(s2.ok).toBe(true)
-
-    // 根彼此独立且互不包含
-    expect(infoA.mutableRoot).not.toBe(infoB.mutableRoot)
-    expect(infoB.mutableRoot.startsWith(infoA.mutableRoot + path.sep)).toBe(false)
-    expect(infoA.mutableRoot.startsWith(infoB.mutableRoot + path.sep)).toBe(false)
-
-    // receipts:各环境只看到自己的版本
-    const ledgerA = readLedger(infoA.mutableRoot)
-    const ledgerB = readLedger(infoB.mutableRoot)
-    expect(ledgerA.receipts).toHaveLength(1)
-    expect(ledgerA.receipts[0].version).toBe("1.0.0")
-    expect(ledgerB.receipts).toHaveLength(1)
-    expect(ledgerB.receipts[0].version).toBe("2.0.0")
-
-    // config:各环境 codepuppy.jsonc 只含自己的版本
-    const jsoncA = fs.readFileSync(path.join(infoA.mutableRoot, "codepuppy.jsonc"), "utf8")
-    const jsoncB = fs.readFileSync(path.join(infoB.mutableRoot, "codepuppy.jsonc"), "utf8")
-    expect(jsoncA).toContain("shared-conn@1.0.0")
-    expect(jsoncA).not.toContain("shared-conn@2.0.0")
-    expect(jsoncB).toContain("shared-conn@2.0.0")
-    expect(jsoncB).not.toContain("shared-conn@1.0.0")
-
-    // secrets:各环境 userData 下各一份,内容互异
-    expect(fs.readFileSync(path.join(userDataA, "credentials/mcp", "shared-conn", "TOKEN"), "utf8")).toBe("secret-of-prod")
-    expect(fs.readFileSync(path.join(userDataB, "credentials/mcp", "shared-conn", "TOKEN"), "utf8")).toBe("secret-of-beta")
-
-    // 交叉查询不可见
-    expect(findReceipt(infoA.mutableRoot, "mcp", "shared-conn")?.version).toBe("1.0.0")
-    expect(findReceipt(infoB.mutableRoot, "mcp", "shared-conn")?.version).toBe("2.0.0")
+describe("AC#1 channel ledgers and credentials are independent", () => {
+  const open = (userData: string) => openPackagesStore({ userDataPath: userData, pluginDataHome: path.join(userData,"data"), credentialPush: async () => {}, runtimeSnapshot: db => writeRuntimeSnapshot(db,userData,path.join(userData,"data")), engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })
+  test("the same package can have different versions and private credentials in two channel databases", async () => {
+    const userDataA=path.join(base,"userData-prod"), userDataB=path.join(base,"userData-beta")
+    const stores=[open(userDataA),open(userDataB)]
+    try {
+      for(const store of stores)store.recover()
+      const converted=convertMcpServerDefinition(registryFixture.server,{kind:"mcp-registry",locator:"https://registry.modelcontextprotocol.io"},{id:"created:shared-connector",ownership:{authored:"recorded upstream",curated:false,distributed:"third-party",supportTier:"community"}})
+      const inputs=[[userDataA,"1.0.0","secret-of-prod"],[userDataB,"2.0.0","secret-of-beta"]] as const
+      for(const [index,[userData,version,value]] of inputs.entries()) await installPackage(stores[index]!,userData,{manifest:{...converted.package,version},scope:"global",readFile:async file=>converted.replacements.get(file)!,secrets:new Map(converted.package.secrets.map(need=>[need.id,value]))})
+      expect(stores.map(store=>store.read(db=>JSON.parse(String(db.prepare("SELECT manifest_json FROM packages").get()!.manifest_json)).version))).toEqual(["1.0.0","2.0.0"])
+      const files=stores.map(store=>store.read(db=>String(db.prepare("SELECT credential_path FROM package_secrets").get()!.credential_path)))
+      expect(files[0]!.startsWith(userDataA+path.sep)).toBe(true)
+      expect(files[1]!.startsWith(userDataB+path.sep)).toBe(true)
+      expect(files.map(file=>fs.readFileSync(file,"utf8"))).toEqual(["secret-of-prod","secret-of-beta"])
+    } finally { for(const store of stores) { await store.mutate("uninstall",async()=>{},db=>{db.prepare("DELETE FROM packages").run();return {value:undefined,afterCommit:[{kind:"gc"}]}});await store.close() } }
   })
-
-  test("坏账本环境不污染另一环境(分域文件各自独立)", () => {
-    const rootA = path.join(defaultCodePuppyBaseRoot(appData), "env", "prod")
-    const rootB = path.join(defaultCodePuppyBaseRoot(appData), "env", "beta")
-    fs.mkdirSync(rootA, { recursive: true })
-    fs.mkdirSync(rootB, { recursive: true })
-    fs.writeFileSync(path.join(rootA, "installs.json"), "corrupt{{{")
-    const ok = addReceipt(rootB, {
-      id: "cat:x",
-      name: "x",
-      type: "skill",
-      scope: "global",
-      origin: "catalog",
-      installedAt: new Date().toISOString(),
-    })
-    expect(ok.ok).toBe(true)
-    expect(readLedger(rootA).warning).toBeDefined()
-    expect(readLedger(rootB).receipts).toHaveLength(1)
+  test("an unknown database version in one channel does not affect another channel", async () => {
+    const userDataA=path.join(base,"corrupt-channel"), userDataB=path.join(base,"valid-channel")
+    fs.mkdirSync(layoutPaths(userDataA).state,{recursive:true})
+    const raw=new DatabaseSync(layoutPaths(userDataA).packagesDb);raw.exec("PRAGMA user_version=42");raw.close()
+    expect(()=>open(userDataA)).toThrow("version 42")
+    const store=open(userDataB)
+    try { store.recover();expect(store.read(db=>db.prepare("PRAGMA user_version").get()!.user_version)).toBe(1) } finally { await store.close() }
   })
 })
 

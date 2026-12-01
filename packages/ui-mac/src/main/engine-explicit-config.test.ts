@@ -1,16 +1,29 @@
+import { configureUserDataPath } from "./user-data-path"
 import { afterEach, expect, spyOn, test } from "bun:test"
+import { parse } from "jsonc-parser"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
-import { writeFactoryConfig, writeUserEngineConfig, writeEngineConfigFiles, watchExplicitSources, explicitConfigPath, engineModelsPath, type ExplicitLayer } from "./engine-explicit-config"
+import { writeFactoryConfig, writeUserEngineConfig, writeEngineConfigFiles, watchExplicitSources, syncExplicitConfig, explicitConfigPath, engineModelsPath, type ExplicitLayer } from "./engine-explicit-config"
+import { convertMcpServerDefinition, convertPluginTree, pluginTreeDigest, type PluginPackageV2 } from "@codepuppy/kernel"
+import { captureStandardFixture } from "../../test-fixtures/plugin-helper/fixture"
+import registry from "../../test-fixtures/plugin-helper/registry/github-registry-version.json"
+import { openPackagesStore } from "./packages-store"
+import { installPackage, uninstallPackage } from "./packages-store/packages"
+import { writeRuntimeSnapshot } from "./packages-store/snapshot"
+import { writeProjectPackageProjection } from "./packages-store/projections"
+import { layoutPaths } from "./user-data-layout"
+import { writeCustomProviderTruth } from "./custom-provider-truth-write"
+import { writeLayerFile } from "./layer-file"
+import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
 const LAYER: ExplicitLayer = {
   policies: [
     { action: "provider.use", resource: "*", effect: "deny" },
     { action: "provider.use", resource: "codepuppy", effect: "allow" },
   ],
   commands: { init: { template: "factory init", description: "guided" }, review: { template: "factory review", subagent: true } },
-  skills: ["/factory/a", "/root/ext-store/skill--a/generations/gen-000001-aaaaaa"],
+  skills: ["/factory/a", "/state/engine/skills/package/entry"],
 }
 
 const dirs: string[] = []
@@ -29,6 +42,7 @@ function setup() {
   const root = path.join(base, "state", "env", "dev")
   const userDataPath = path.join(base, "userdata")
   const configDirectory = path.join(userDataPath, "state", "engine", "engine-global")
+  configureUserDataPath(userDataPath)
   fs.mkdirSync(root, { recursive: true })
   return { root, userDataPath, userConfig: path.join(root, "codepuppy.jsonc"), configDirectory, normalize: normalizeEngineConfigDocument }
 }
@@ -70,16 +84,16 @@ test("malformed and non-object input preserve last-good across restart; empty fi
 
 test("relative file refs keep their original origin and runner handshake rules remain intact", () => {
   const input = setup()
-  fs.writeFileSync(input.userConfig, JSON.stringify({ instructions: ["{file:./note.md}"], mcp: { git: {type:"local",command:["uvx","mcp-server-git"]}, browser:{type:"local",command:["/usr/local/bin/npx","-y","@playwright/mcp"]}, bun:{type:"local",command:["bunx","tool"]}, own:{type:"local",command:["bunx","tool"],timeout:9000} } }))
+  fs.writeFileSync(input.userConfig, JSON.stringify({ instructions: ["{file:./note.md}"], mcp: { servers: { git: {transport:"stdio",command:"uvx",args:["mcp-server-git"]}, browser:{transport:"stdio",command:"/usr/local/bin/npx",args:["-y","@playwright/mcp"]}, bun:{transport:"stdio",command:"bunx",args:["tool"]}, own:{transport:"stdio",command:"bunx",args:["tool"],timeout:{startup:9000}} } } }))
   const file = explicitConfigPath(input.userDataPath)
   expect(writeUserEngineConfig(file, input.userConfig, normalizeEngineConfigDocument, input.root)).toEqual({})
   const actual = JSON.parse(fs.readFileSync(file,"utf8"))
   expect(actual.instructions).toEqual([`{file:${path.join(input.root,"note.md")}}`])
-  expect(actual.mcp.git.command).toEqual(["uvx","mcp-server-git"])
-  expect(actual.mcp.browser.command).toEqual(["/usr/local/bin/npx","-y","@playwright/mcp"])
-  expect(actual.mcp.browser.timeout).toBeUndefined()
+  expect(actual.mcp.servers.git.command).toBe("uvx")
+  expect(actual.mcp.servers.browser.command).toBe("/usr/local/bin/npx")
+  expect(actual.mcp.servers.browser.timeout).toBeUndefined()
   expect(actual.mcp.servers.bun.timeout).toEqual({startup:300000})
-  expect(actual.mcp.own.timeout).toBe(9000)
+  expect(actual.mcp.servers.own.timeout).toEqual({startup:9000})
 })
 
 test("missing user input is seeded; disabling models removes stale data; no userConfig writes no seed", () => {
@@ -116,7 +130,7 @@ test("main watcher updates user last-good and factory skills separately; malform
     expect(await until(()=>logs.some(line=>line.includes("keeping the previous engine config")))).toBe(true)
     expect(fs.readFileSync(files.explicitConfig,"utf8")).toBe(good)
     skills=["/gen/two"]
-    atomic(path.join(input.root,"skills-enabled.json"),"{}")
+    syncExplicitConfig()
     expect(await until(()=>JSON.parse(fs.readFileSync(factory,"utf8")).skills[0]==="/gen/two")).toBe(true)
     stop()
     atomic(input.userConfig,'{"commands":{"three":{"template":"3"}}}')
@@ -148,11 +162,121 @@ test("FSWatcher error logs its path and stops without an unhandled error", () =>
   let watcher: fs.FSWatcher | undefined
   const spy=spyOn(fs,"watch").mockImplementation(((...args:Parameters<typeof fs.watch>) => (watcher=real(...args))) as typeof fs.watch)
   const logs:string[]=[]
-  const stop=watchExplicitSources({file:path.join(input.configDirectory,"opencode.jsonc"),userFile:files.explicitConfig,normalize:normalizeEngineConfigDocument,root:input.root,layer:LAYER,skills:()=>LAYER.skills,log:line=>logs.push(line)})
+  const stop=watchExplicitSources({file:path.join(input.configDirectory,"opencode.jsonc"),userFile:files.explicitConfig,normalize:normalizeEngineConfigDocument,root:input.root,userConfig:input.userConfig,layer:LAYER,skills:()=>LAYER.skills,log:line=>logs.push(line)})
   spy.mockRestore()
   try {
     expect(watcher).toBeDefined()
     expect(()=>watcher!.emit("error",new Error("EMFILE: too many open files, watch"))).not.toThrow()
-    expect(logs).toEqual([`[alpha-code#1667] stopped watching ${input.root} for engine config inputs: EMFILE: too many open files, watch`])
+    expect(logs).toEqual([`Stopped watching ${path.join(input.userDataPath,"state")} for engine config inputs: EMFILE: too many open files, watch`])
   } finally {stop()}
+})
+
+// Integration: raw user JSONC and the real engine schema; deprecated keys never abort startup.
+test("singular configuration keys report source lines while valid plural keys still load", () => {
+  const input = setup()
+  const text = `{
+ "agent": {"old":{"prompt":"old"}},
+ "command": {"old":{"template":"old"}},
+ "agents": {"own":{"prompt":"mine"}},
+ "mcp": {"old":{"type":"local","command":["tool"]},"servers":{"own":{"transport":"stdio","command":"tool"}}}
+}`
+  fs.writeFileSync(input.userConfig, text)
+  const result = writeEngineConfigFiles({ ...input, layer: LAYER, models: undefined })
+  expect(result.userError).toBeUndefined()
+  expect(result.diagnostics).toHaveLength(3)
+  expect(result.diagnostics![0]).toContain(input.userConfig + " 第 2 行")
+  expect(result.diagnostics![1]).toContain("第 3 行")
+  const actual = JSON.parse(fs.readFileSync(result.explicitConfig, "utf8"))
+  expect(actual.agent).toBeUndefined()
+  expect(actual.command).toBeUndefined()
+  expect(actual.agents.own.prompt).toBe("mine")
+  expect(Object.keys(actual.mcp.servers)).toEqual(["own"])
+  expect(fs.readFileSync(input.userConfig, "utf8")).toBe(text)
+})
+
+// Integration: pinned feature-dev archive + GitHub registry sample, the same sources as store.test.ts.
+test("ledger projects global agent and MCP together and removes the final project MCP without touching user truth", async () => {
+  const input = setup()
+  const userText = '// personal configuration\n{"agents":{"personal":{"prompt":"mine"}}}\n'
+  fs.writeFileSync(input.userConfig, userText)
+  const project = path.join(input.userDataPath, "project")
+  const projectFile = path.join(project, ".codepuppy", "codepuppy.jsonc")
+  fs.mkdirSync(path.dirname(projectFile), { recursive: true })
+  const projectText = '// keep this comment\n{"agents":{"personal":{"prompt":"project"}},"mcp":{"servers":{"personal":{"transport":"stdio","command":"tool"}}}}\n'
+  fs.writeFileSync(projectFile, projectText)
+  const capture = await captureStandardFixture("claude:feature-dev")
+  const identity = { id: "claude-code:projection-sample", ownership: { authored: "recorded upstream", curated: false, distributed: "third-party" as const, supportTier: "community" as const } }
+  const agent = await convertPluginTree(capture, identity)
+  const mcp = convertMcpServerDefinition(registry.server, { kind: "mcp-registry", locator: "https://registry.modelcontextprotocol.io" }, identity)
+  if (agent.package.materialization !== "copy" || mcp.package.materialization !== "copy") throw Error("Expected copied samples")
+  const bytes = new Map<string, Uint8Array>()
+  for (const node of agent.package.tree) if (node.kind === "file") bytes.set(node.path, agent.replacements.get(node.path) ?? await capture.readFile(node.path))
+  for (const [file, data] of mcp.replacements) bytes.set(file, data)
+  const tree = [...agent.package.tree, ...mcp.package.tree]
+  const manifest: PluginPackageV2 = { ...agent.package, entries: [...agent.package.entries, ...mcp.package.entries], tree, treeDigest: pluginTreeDigest(tree), secrets: mcp.package.secrets }
+  const logs: string[] = []
+  const file = explicitConfigPath(input.userDataPath)
+  const store = openPackagesStore({ userDataPath: input.userDataPath, pluginDataHome: path.join(input.userDataPath, "engine-data"), credentialPush: async () => {}, runtimeSnapshot: db => writeRuntimeSnapshot(db, input.userDataPath, path.join(input.userDataPath, "engine-data")),
+    engineProjection: () => { writeUserEngineConfig(file, input.userConfig, input.normalize, layoutPaths(input.userDataPath).engine) },
+    projectProjection: (_db, key, savedPath) => { expect(savedPath).toBe(project); writeProjectPackageProjection(input.userDataPath, key, savedPath!) }, engineReload: () => {}, log: line => logs.push(line) })
+  store.recover()
+  try {
+    const install = { manifest, scope: "global" as const, readFile: async (file: string) => bytes.get(file)!, secrets: new Map(manifest.secrets.map(need => [need.id, "fixture-token"])) }
+    await installPackage(store, input.userDataPath, install)
+    let document = parse(fs.readFileSync(file, "utf8"))
+    expect(Object.keys(document.agents).length).toBeGreaterThan(1)
+    const server = Object.keys(document.mcp.servers)[0]!
+    expect(JSON.stringify(document.mcp.servers[server])).toContain(layoutPaths(input.userDataPath).mcpSecrets + "/" + server + "/")
+    expect(JSON.stringify(document)).not.toContain("fixture-token")
+    expect(fs.readFileSync(input.userConfig, "utf8")).toBe(userText)
+    await uninstallPackage(store, manifest.id, "global")
+    document = parse(fs.readFileSync(file, "utf8"))
+    expect(document.agents).toEqual({ personal: { prompt: "mine" } })
+    expect(document.mcp).toBeUndefined()
+    await installPackage(store, input.userDataPath, { ...install, scope: { project } })
+    const projected = fs.readFileSync(projectFile, "utf8")
+    expect(projected).toContain("// keep this comment")
+    const parsed = parse(projected)
+    expect(parsed.agents).toEqual({ personal: { prompt: "project" } })
+    expect(Object.keys(parsed.mcp.servers)).toHaveLength(2)
+    expect(parsed.commands).toBeUndefined()
+    await uninstallPackage(store, manifest.id, { project })
+    expect(parse(fs.readFileSync(projectFile, "utf8")).mcp.servers).toEqual({ personal: { transport: "stdio", command: "tool" } })
+    expect(logs.some(line => line.includes("config busy"))).toBe(false)
+  } finally { await store.close() }
+})
+
+test("state custom providers merge into the explicit image with private key references", () => {
+  const input = setup()
+  // Existing CustomProviderRecord sample from custom-provider-derivation.test.ts.
+  writeCustomProviderTruth(layoutPaths(input.userDataPath).customProviders, [{ id: "my-openai", name: "My OpenAI", compat: "openai", baseURL: "https://api.openai.com/v1", models: ["gpt-4.1"] }], writeLayerFile)
+  writeLayerFile(secretFilePath(input.userDataPath, customProviderSecretName("my-openai")), "fixture-key")
+  const text = '{"providers":{"mine":{"name":"Personal"}}}'
+  fs.writeFileSync(input.userConfig, text)
+  const result = writeEngineConfigFiles({ ...input, layer: LAYER, models: undefined })
+  expect(result.userError).toBeUndefined()
+  const document = JSON.parse(fs.readFileSync(result.explicitConfig, "utf8"))
+  expect(document.providers["my-openai"].settings.baseURL).toBe("https://api.openai.com/v1")
+  expect(document.providers["my-openai"].settings.apiKey).toBe(`{file:${secretFilePath(input.userDataPath, customProviderSecretName("my-openai"))}}`)
+  expect(document.providers.mine.name).toBe("Personal")
+  expect(JSON.stringify(document)).not.toContain("fixture-key")
+  expect(fs.readFileSync(input.userConfig, "utf8")).toBe(text)
+})
+
+// Module layer: project projection uses the existing hidden-root and artifact-path admission.
+test("package project projection refuses redirected hidden roots and configuration leaves", () => {
+  for (const redirect of ["root", "leaf"]) {
+    const input = setup()
+    const project = path.join(input.userDataPath, "project")
+    const foreign = path.join(input.userDataPath, "foreign")
+    fs.mkdirSync(project, { recursive: true })
+    fs.mkdirSync(foreign, { recursive: true })
+    const file = path.join(project, ".codepuppy", "codepuppy.jsonc")
+    const victim = path.join(foreign, "codepuppy.jsonc")
+    fs.writeFileSync(victim, '{"private":"untouched"}')
+    if (redirect === "root") fs.symlinkSync(foreign, path.dirname(file), "dir")
+    if (redirect === "leaf") { fs.mkdirSync(path.dirname(file)); fs.symlinkSync(victim, file) }
+    expect(() => writeProjectPackageProjection(input.userDataPath, "project", project)).toThrow()
+    expect(fs.readFileSync(victim, "utf8")).toBe('{"private":"untouched"}')
+  }
 })

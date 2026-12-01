@@ -1,0 +1,38 @@
+import { nativeFileBlocked, nativeFileKey, type NativeFileRef, type NativeFileSource, type NativeFileState } from "@opencode/schema/codepuppy-project-config"
+import { packagesStore } from "./service"
+import type { Reader, Writer } from "./index"
+
+export type NativeSourceSyncWrite = { ok: true; states: NativeFileState[] } | { ok: false; reason: string }
+
+export function readNativeSources(scopeKey?: string) {
+  return packagesStore().read(db => bindings(db, scopeKey))
+}
+
+export async function syncNativeSources(sources: readonly { scopeKey: string; source: NativeFileSource }[]): Promise<NativeSourceSyncWrite> {
+  try {
+    return await packagesStore().mutate("save-config", async () => {}, db => {
+      const at = new Date().toISOString()
+      for (const { scopeKey, source } of sources) db.prepare("INSERT INTO native_source_bindings (scope_key,file,kind,entry,target,desired_state,removed,updated_at) VALUES (?,?,?,?,?,?,0,?) ON CONFLICT DO NOTHING").run(scopeKey, source.file, source.kind, source.entry, source.target ?? "", source.active ? "enabled" : "disabled", at)
+      const keys = new Set(sources.map(item => nativeFileKey(item.source)))
+      const scopes = new Set(["", ...sources.map(item => item.scopeKey)])
+      return { value: { ok: true as const, states: [...scopes].flatMap(scope => bindings(db, scope)).filter(item => keys.has(nativeFileKey(item)) || nativeFileBlocked(item)) }, afterCommit: [] }
+    })
+  } catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : String(cause) } }
+}
+
+export async function setNativeSourceState(scopeKey: string, ref: NativeFileRef, action: "enable" | "disable" | "remove" | "rejoin"): Promise<NativeSourceSyncWrite> {
+  try {
+    return await packagesStore().mutate("set-state", async () => {}, db => {
+      const current = bindings(db, scopeKey).find(item => nativeFileKey(item) === nativeFileKey(ref))
+      if (!current) throw Error("no native source binding for this entry")
+      const state = { ...current, desiredState: action === "enable" || action === "rejoin" ? "enabled" as const : action === "disable" ? "disabled" as const : current.desiredState, removed: action === "remove" || action !== "rejoin" && current.removed }
+      db.prepare("UPDATE native_source_bindings SET desired_state=?, removed=?, updated_at=? WHERE scope_key=? AND file=? AND kind=? AND entry=? AND target=?").run(state.desiredState, Number(state.removed), new Date().toISOString(), scopeKey, ref.file, ref.kind, ref.entry, ref.target ?? "")
+      return { value: { ok: true as const, states: [state] }, afterCommit: [] }
+    })
+  } catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : String(cause) } }
+}
+
+function bindings(db: Reader | Writer, scopeKey?: string): NativeFileState[] {
+  const rows = scopeKey === undefined ? db.prepare("SELECT * FROM native_source_bindings ORDER BY rowid").all() : db.prepare("SELECT * FROM native_source_bindings WHERE scope_key = ? ORDER BY rowid").all(scopeKey)
+  return rows.map(row => ({ file: String(row.file), kind: row.kind as NativeFileState["kind"], entry: String(row.entry), ...(row.target ? { target: String(row.target) } : {}), desiredState: row.desired_state === "enabled" ? "enabled" : "disabled", removed: row.removed === 1 }))
+}

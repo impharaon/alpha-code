@@ -614,6 +614,7 @@ function mcpEntry(definition: { name: string; path: string; pointer: string; val
       ...(typeof oauth?.scope === "string" || Array.isArray(oauth?.scopes ?? value.scopes) ? { scopes: strings(oauth?.scope ?? oauth?.scopes ?? value.scopes) } : {}),
       ...(typeof (oauth?.resource ?? value.oauth_resource) === "string" ? { resource: String(oauth?.resource ?? value.oauth_resource) } : {}),
       ...(typeof oauth?.authorizationServerUrl === "string" ? { authorizationServerUrl: oauth.authorizationServerUrl } : {}),
+      ...(typeof (oauth?.redirectUri ?? oauth?.redirect_uri) === "string" ? { redirectUri: String(oauth?.redirectUri ?? oauth?.redirect_uri) } : {}),
     } } : {}),
   }
   return { ...base, transport: value.type === "sse" || (value.type === "remote" && value.transport === "sse") ? "sse" : "http", url: text(value.url, definition.pointer + "/url"), headers, ...(value.oauth === false ? { oauth: false } : !Object.keys(headers).some((key) => /authorization|token|secret|api[_-]?key|cookie/i.test(key)) || oauth ? { oauth: login } : {}) }

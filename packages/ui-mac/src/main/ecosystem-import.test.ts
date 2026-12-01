@@ -1,3 +1,6 @@
+import { packageScope } from "./packages-store/packages"
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
+import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import { configureUserDataPath } from "./user-data-path"
 import { layoutPaths } from "./user-data-layout"
 // REQ-063 — 外部生态继承 default-deny + consent 导入(检测/转换/记账纯逻辑,temp 目录)。
@@ -16,7 +19,6 @@ import {
   importExternalSkills,
   importGlobalClaudeMd,
   importProjectClaudeMd,
-  registerProjectSkillsPath,
   listCodePuppyInstructionFiles,
   readGlobalGateMarker,
   withExternalImportDecision,
@@ -28,6 +30,7 @@ import { publishMainBootstrap, unpublishTestBootstrap } from "../../test-compone
 import { handOverCredentials } from "../../test-component/credential-table"
 
 let tmp: string
+let ledger: ReturnType<typeof packageStoreFixture>
 const savedEnv: Record<string, string | undefined> = {}
 const ENV_KEYS = ["CODEPUPPY_ECOSYSTEM_INHERIT", "OPENCODE_DISABLE_EXTERNAL_SKILLS", "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "CODEPUPPY_GLOBAL_DIR"]
 
@@ -38,9 +41,10 @@ beforeEach(() => {
     savedEnv[k] = process.env[k]
     delete process.env[k]
   }
-  process.env.CODEPUPPY_GLOBAL_DIR = path.join(tmp, PROJECT_HIDDEN_DIR)
+  ledger = packageStoreFixture(tmp)
 })
-afterEach(() => {
+afterEach(async () => {
+  await ledger.close()
   unpublishTestBootstrap()
   for (const k of ENV_KEYS) {
     if (savedEnv[k] === undefined) delete process.env[k]
@@ -126,15 +130,19 @@ describe("转换导入 — 快照 + 溯源 + 不碰源", () => {
     expect(fs.existsSync(path.join(tmp, PROJECT_HIDDEN_DIR, "skills", "graphify"))).toBe(false)
     expect(fs.existsSync(path.join(home, ".claude", "skills", "graphify", "SKILL.md"))).toBe(true)
   })
-  test("project scope 同名已存在 → 该项诚实失败,不覆盖既有内容(flat sanctioned 路径)", async () => {
+  test("project package re-import is idempotent and preserves same-name user files", async () => {
     const proj = path.join(tmp, "proj-dup")
     mkSkill(proj, ".claude", "graphify")
     fs.mkdirSync(path.join(proj, PROJECT_HIDDEN_DIR, "skills", "graphify"), { recursive: true })
     fs.writeFileSync(path.join(proj, PROJECT_HIDDEN_DIR, "skills", "graphify", "SKILL.md"), "user's own\n")
-    const r = await importExternalSkills(detectExternal(proj, "project").skills, { scope: "project", projectDir: proj })
-    expect(r.importedSkills).toEqual([])
-    expect(r.skipped[0].name).toBe("graphify")
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const r = await importExternalSkills(detectExternal(proj, "project").skills, { scope: "project", projectDir: proj })
+      expect(r.importedSkills).toEqual(["graphify"])
+      expect(r.skipped).toEqual([])
+    }
     expect(fs.readFileSync(path.join(proj, PROJECT_HIDDEN_DIR, "skills", "graphify", "SKILL.md"), "utf8")).toBe("user's own\n")
+    expect(readRuntimeSnapshot(ledger.paths.engine)?.packages).toHaveLength(1)
+
   })
   test("项目 CLAUDE.md → AGENTS.md(带快照溯源头);已存在 AGENTS.md → 不动 + 如实报告", () => {
     const proj = path.join(tmp, "proj")
@@ -174,28 +182,30 @@ describe("记账 — 项目 prefs 版本化 + 全局 marker 一次性", () => {
   })
 })
 
-describe("registerProjectSkillsPath — 项目 skills 注册(2026-07-08 真机缺口回归锁)", () => {
-  test("项目导入 ≥1 技能 → 自动写项目 codepuppy.jsonc 的 skills.paths(引擎发现链)", async () => {
+describe("project skill discovery uses the runtime snapshot", () => {
+  test("imported project skills enter the scoped image without writing a skills config", async () => {
     const proj = path.join(tmp, "proj-reg")
     mkSkill(proj, ".claude", "demo")
     const r = await importExternalSkills(detectExternal(proj, "project").skills, { scope: "project", projectDir: proj })
     expect(r.importedSkills).toEqual(["demo"])
-    const cfg = JSON.parse(fs.readFileSync(path.join(proj, PROJECT_HIDDEN_DIR, "codepuppy.jsonc"), "utf8"))
-    expect(cfg.skills.paths).toEqual(["./.codepuppy/skills"])
+    const snapshot = readRuntimeSnapshot(ledger.paths.engine)!
+    expect(snapshot.enabledSkillDirs).toHaveLength(1)
+    expect(snapshot.enabledSkillDirs[0]!.scope).toEqual({ scopeKey: packageScope({ project: proj }).scopeKey })
+    expect(fs.existsSync(path.join(snapshot.enabledSkillDirs[0]!.dir, "SKILL.md"))).toBe(true)
+    expect(fs.existsSync(path.join(proj, PROJECT_HIDDEN_DIR, "codepuppy.jsonc"))).toBe(false)
   })
-  test("幂等 + 既有配置(含注释 JSONC)保留", () => {
+  test("re-import preserves user config and keeps projection ownership metadata stable", async () => {
     const proj = path.join(tmp, "proj-reg2")
-    fs.mkdirSync(path.join(proj, PROJECT_HIDDEN_DIR), { recursive: true })
-    fs.writeFileSync(path.join(proj, PROJECT_HIDDEN_DIR, "codepuppy.jsonc"), '{\n  // user comment\n  "mcp": { "x": { "type": "remote", "url": "https://e" } },\n  "skills": { "paths": ["./.codepuppy/skills"] }\n}\n')
-    registerProjectSkillsPath(proj) // 已含 → no-op(文件不被重写破坏注释)
-    expect(fs.readFileSync(path.join(proj, PROJECT_HIDDEN_DIR, "codepuppy.jsonc"), "utf8")).toContain("user comment")
-    const proj3 = path.join(tmp, "proj-reg3")
-    fs.mkdirSync(path.join(proj3, PROJECT_HIDDEN_DIR), { recursive: true })
-    fs.writeFileSync(path.join(proj3, PROJECT_HIDDEN_DIR, "codepuppy.jsonc"), '{ "mcp": { "x": { "type": "remote", "url": "https://e" } } }')
-    registerProjectSkillsPath(proj3)
-    const cfg3 = JSON.parse(fs.readFileSync(path.join(proj3, PROJECT_HIDDEN_DIR, "codepuppy.jsonc"), "utf8"))
-    expect(cfg3.mcp.x.url).toBe("https://e") // 既有条目保留
-    expect(cfg3.skills.paths).toEqual(["./.codepuppy/skills"])
+    mkSkill(proj, ".claude", "demo")
+    const file = path.join(proj, PROJECT_HIDDEN_DIR, "codepuppy.jsonc")
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const original = '{\n  // user comment\n  "mcp": { "servers": { "x": { "transport": "http", "url": "https://e" } } }\n}\n'
+    fs.writeFileSync(file, original)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect((await importExternalSkills(detectExternal(proj, "project").skills, { scope: "project", projectDir: proj })).importedSkills).toEqual(["demo"])
+      expect(fs.readFileSync(file, "utf8")).toBe("// codepuppy-packages:[]\n" + original)
+    }
+    expect(readRuntimeSnapshot(ledger.paths.engine)?.enabledSkillDirs).toHaveLength(1)
   })
 })
 
@@ -238,7 +248,7 @@ describe("I-05/I-06 —— 已装 Claude 插件与 MCP 配置的全局迁移导�
     // Two variants of the actual OpenCode local server shape; separate file captures must not overwrite each other.
     for (const extension of ["json", "jsonc"]) write(path.join(home(), ".config/opencode/opencode." + extension), { mcp: { [extension]: { type: "local", command: ["bun", extension] } } })
     const found = detectExternalMcp(home())
-    const { convertPluginTree } = await import("../shared/host-extension-package-contract/plugin-conversion")
+    const { convertPluginTree } = await import("@codepuppy/kernel")
     const converted = await Promise.all(found.map(config => convertPluginTree(externalMcpCapture(config))))
     expect(found).toHaveLength(2)
     expect(new Set(converted.map(result => result.package.name)).size).toBe(2)
@@ -262,7 +272,7 @@ describe("I-05/I-06 —— 已装 Claude 插件与 MCP 配置的全局迁移导�
     write(path.join(home(), ".config", "opencode", "opencode.jsonc"), '{ // OpenCode 2\n "mcp": { "timeout": { "startup": 30000 }, "servers": { "docs": { "type": "remote", "url": "https://docs.example.com/mcp" } } } }')
     const found = detectExternalMcp(home())
     expect(found.map((config) => [config.ecosystem, config.servers])).toEqual([["claude", ["playwright", "search"]], ["opencode", ["docs"]]])
-    const { convertPluginTree } = await import("../shared/host-extension-package-contract/plugin-conversion")
+    const { convertPluginTree } = await import("@codepuppy/kernel")
     const claude = externalMcpCapture(found[0]!)
     const bytes = new TextDecoder().decode(await claude.readFile(".mcp.json"))
     expect(bytes).not.toContain("private prompt")

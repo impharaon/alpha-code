@@ -42,7 +42,7 @@
 import * as fs from "node:fs"
 import { join, sep } from "node:path"
 import { opencodeHomeDir } from "./codepuppy-bridge"
-import { codepuppyGlobalRoot } from "./codepuppy-installs"
+import { codepuppyGlobalRoot } from "./engine-config-truth"
 
 export const FACTORY_SKILL_IDS = [
   "skill-creator",

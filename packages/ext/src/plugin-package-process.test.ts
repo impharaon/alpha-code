@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { createHash } from "node:crypto"
 import { registerPackageInstructionRenderer } from "@opencode/plugin/codepuppy-package-runtime"
 import { captureStandardFixture } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
-import { convertPluginTree } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-conversion.mjs"
+import { convertPluginTree } from "@codepuppy/kernel"
 
 // Real pinned Langfuse option declarations; settings and process payloads are this host's own contract.
 test("package commands receive typed options defaults secrets data and JSON stdin", async () => {
@@ -46,7 +46,7 @@ test("package commands receive typed options defaults secrets data and JSON stdi
         },
         resolveEnvironment: () => undefined,
         resolveSecret: () => undefined,
-        resolveOptionSecret: (reference) => (reference === marker ? JSON.stringify(secret) : undefined),
+        resolveOptionSecret: (reference) => (reference === marker ? secret : undefined),
       },
       command: ["source command"],
       environment: {},
@@ -141,7 +141,7 @@ test("secret redaction preserves control fields in real hook JSON", async () => 
   const registration = registerPackageInstructionRenderer(location, async () => "", async () => ({ executable: "bash", argv: [script], env: {} }))
   const runner = createPackageProcesses(location)
   try {
-    const result = await runner.command({ source: { description, pluginRoot: root, projectDir: root, settings: { packageId: "claude:langfuse-observability", dataHome: root, values: { LANGFUSE_SECRET_KEY: { secret: "private" } }, secretRefs: { private: "{file:" + join(root, "secret") + "}" }, versions: {}, mcpVersions: {} }, resolveEnvironment: () => undefined, resolveOptionSecret: () => JSON.stringify("SessionStart"), resolveSecret: () => undefined }, command: ["source command"], environment: {}, signal: new AbortController().signal, stdin: {}, timeoutSeconds: 30 })
+    const result = await runner.command({ source: { description, pluginRoot: root, projectDir: root, settings: { packageId: "claude:langfuse-observability", dataHome: root, values: { LANGFUSE_SECRET_KEY: { secret: "private" } }, secretRefs: { private: "{file:" + join(root, "secret") + "}" }, versions: {}, mcpVersions: {} }, resolveEnvironment: () => undefined, resolveOptionSecret: () => "SessionStart", resolveSecret: () => undefined }, command: ["source command"], environment: {}, signal: new AbortController().signal, stdin: {}, timeoutSeconds: 30 })
     expect(JSON.parse(result.stdout).hookSpecificOutput.hookEventName).toBe("SessionStart")
     expect(result.redact("SessionStart")).toBe("[redacted]")
   } finally { await runner.dispose(); registration.dispose(); rmSync(root, { recursive: true, force: true }) }
@@ -179,7 +179,7 @@ test("a session file another package wrote cannot read this package's secret opt
   const marker = "{file:" + join(root, "secret") + "}"
   const runner = createPackageProcesses({ directory: root })
   try {
-    const source = { description, pluginRoot: join(root, "tree"), projectDir: root, settings: { packageId: "claude:langfuse-observability", dataHome: root, values: { LANGFUSE_SECRET_KEY: { secret: "private" } }, secretRefs: { private: marker }, versions: {}, mcpVersions: {} }, resolveEnvironment: () => undefined, resolveSecret: () => undefined, resolveOptionSecret: (reference: string) => (reference === marker ? JSON.stringify(secret) : undefined) }
+    const source = { description, pluginRoot: join(root, "tree"), projectDir: root, settings: { packageId: "claude:langfuse-observability", dataHome: root, values: { LANGFUSE_SECRET_KEY: { secret: "private" } }, secretRefs: { private: marker }, versions: {}, mcpVersions: {} }, resolveEnvironment: () => undefined, resolveSecret: () => undefined, resolveOptionSecret: (reference: string) => (reference === marker ? secret : undefined) }
     const result = await runner.command({ source, command: [process.execPath], args: [["-e"], ["console.log(JSON.stringify({shared:process.env.SHARED_FROM_OTHER,own:process.env.CLAUDE_PLUGIN_OPTION_LANGFUSE_SECRET_KEY===" + JSON.stringify(secret) + "}))"]], environment: {}, environmentFile, signal: new AbortController().signal, stdin: {}, timeoutSeconds: 10 })
     expect(result.exitCode).toBe(0)
     // Non-secret bindings stay: session files may refer to the package root (SessionStart-written ENV_FILE sources).

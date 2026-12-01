@@ -19,6 +19,7 @@
     "typecheck": "tsgo --noEmit && bun check --no-script -p tsconfig.cases.json"
   },
   "dependencies": {
+    "@codepuppy/kernel": "workspace:*",
     "@ai-sdk/provider": "3.0.16",
     "@codepuppy/contracts-consumer": "workspace:*",
     "@opencode/plugin": "workspace:*",

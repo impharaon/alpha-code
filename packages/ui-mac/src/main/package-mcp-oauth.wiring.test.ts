@@ -2,21 +2,15 @@ import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import {
-  type CodePuppyPackageEnvelopeV1,
-  type PackageProfilePayloadV1,
-} from "../shared/host-extension-package-contract/decoder"
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { type CodePuppyPackageEnvelopeV1, type PackageProfilePayloadV1 } from "../shared/host-extension-package-contract/decoder"
 import type { PackageAdmissionBindingV1 } from "../shared/package-admission"
-import {
-  PACKAGE_MCP_OAUTH_REASON_CODES_V1,
-  PACKAGE_MCP_OAUTH_RETRYABLE_REASONS_V1,
-} from "../shared/package-mcp-oauth"
+import { PACKAGE_MCP_OAUTH_REASON_CODES_V1, PACKAGE_MCP_OAUTH_RETRYABLE_REASONS_V1 } from "../shared/package-mcp-oauth"
 import type { PackageMcpOauthEngineV1 } from "./package-mcp-oauth"
 import { createPackageAdmissionCoordinator } from "./package-admission"
 import { evaluatePackageForHost } from "./package-installability"
-import { runExtensionTransaction } from "./ext-transaction"
-import { uninstallPackageV1, type PackageArtifactInstallersV1 } from "./ext-package-uninstall"
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
+import { uninstallPackageV1 } from "./ext-package-uninstall"
 
 const snapshotDigest = "7".repeat(64)
 const COMPONENT_ID = "mcp:oauth-remote"
@@ -30,17 +24,22 @@ const TOKEN_CANARY = "REQ128_MCP_OAUTH_TOKEN_4f1c9a"
 let tmp = ""
 let root = ""
 let userData = ""
+let ledger: ReturnType<typeof packageStoreFixture>
+let mutationSpy: { mockRestore(): void } | undefined
 const previousRoot = process.env.CODEPUPPY_GLOBAL_DIR
 
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "package-mcp-oauth-"))
-  root = join(tmp, "root")
+  ledger = packageStoreFixture(join(tmp,"user-data"))
+  root = ledger.paths.engine
   userData = join(tmp, "user-data")
   mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root
 })
 
-afterEach(() => {
+afterEach(async () => {
+  mutationSpy?.mockRestore()
+  await ledger.close()
   if (previousRoot === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
   else process.env.CODEPUPPY_GLOBAL_DIR = previousRoot
   rmSync(tmp, { recursive: true, force: true })
@@ -129,6 +128,14 @@ function admissionCoordinator(options: {
   onTransaction: () => void
   failTransaction?: boolean
 }) {
+  mutationSpy?.mockRestore()
+  const original = ledger.store.mutate.bind(ledger.store)
+  mutationSpy = spyOn(ledger.store, "mutate").mockImplementation((op, prepare, commit) => original(op, prepare, (db, staged) => {
+    options.onTransaction()
+    const result = commit(db, staged)
+    if (options.failTransaction) throw Error("injected local install failure")
+    return result
+  }))
   return createPackageAdmissionCoordinator({
     loadVerifiedCatalog: async () => ({
       source: "remote",
@@ -137,15 +144,9 @@ function admissionCoordinator(options: {
     }),
     root: () => root,
     userDataPath: userData,
-    casBaseRoot: () => userData,
-    environment: () => "dev",
+    advisoryGate: () => ({ allowed: true }),
     installability: { fetchPayload: async () => options.bytes },
     ...(options.engine ? { mcpOauthEngine: options.engine } : {}),
-    transaction: async (...args) => {
-      options.onTransaction()
-      if (options.failTransaction) return { ok: false as const, stage: "populate" as const, reason: "injected local install failure" }
-      return runExtensionTransaction(...args)
-    },
   })
 }
 
@@ -173,39 +174,6 @@ async function install(options: {
     authorization: confirmation(preview),
   })
   return { outcome, transactionCalls }
-}
-
-function uninstallInstallers(calls: string[]): PackageArtifactInstallersV1 {
-  return {
-    removeFsInstall: (type, name) => {
-      calls.push(`removeFsInstall:${type}:${name}`)
-      return { ok: true, files: [] }
-    },
-    removeMcpConfig: (name) => {
-      calls.push(`removeMcpConfig:${name}`)
-      return { ok: true }
-    },
-    removeCommandConfig: (name) => {
-      calls.push(`removeCommandConfig:${name}`)
-      return { ok: true }
-    },
-    removeMcpSecretsStrict: (name) => {
-      calls.push(`removeMcpSecretsStrict:${name}`)
-      return { ok: true }
-    },
-    releaseCodePuppyConnectionBindings: (componentId) => {
-      calls.push(`releaseCodePuppyConnectionBindings:${componentId}`)
-      return { ok: true }
-    },
-    removeInstallGrants: (_root, keys) => {
-      calls.push(`removeInstallGrants:${keys.join(",")}`)
-      return { ok: true, removed: [] }
-    },
-    removePluginPath: (name, absJsPath) => {
-      calls.push(`removePluginPath:${name}:${absJsPath}`)
-      return { ok: true }
-    },
-  }
 }
 
 describe("vocabulary", () => {
@@ -272,11 +240,11 @@ describe("admission asks the engine, and required OAuth gates the installer", ()
     expect(transactionCalls).toBe(1)
     expect(fake.calls).toEqual([`add:${SERVICE_ID}:${SIGNED_URL}`])
     // The durable config binds the signed URL — the same binding the engine's token store enforces.
-    const config = JSON.parse(readFileSync(join(root, "codepuppy.jsonc"), "utf8"))
-    expect(config.mcp[SERVICE_ID].url).toBe(SIGNED_URL)
+    const config = JSON.parse(readFileSync(ledger.paths.runtimeSnapshot, "utf8"))
+    expect(config.packages[0].entries[0].entry.url).toEqual([SIGNED_URL])
     // No token byte reaches the ledger or the config.
-    for (const file of ["codepuppy.jsonc", "installs.json"])
-      expect(readFileSync(join(root, file), "utf8")).not.toContain(TOKEN_CANARY)
+    for (const file of [ledger.paths.runtimeSnapshot])
+      expect(readFileSync(file, "utf8")).not.toContain(TOKEN_CANARY)
   })
 
   /**
@@ -306,8 +274,8 @@ describe("admission asks the engine, and required OAuth gates the installer", ()
     const { outcome, transactionCalls } = await install({ envelope, bytes, engine: fake.engine, attemptId: "attempt-optional" })
     expect(outcome).toMatchObject({ ok: true, kind: "mcp", mcpOauthUnavailable: true, activateMcp: [] })
     expect(transactionCalls).toBe(1)
-    const config = JSON.parse(readFileSync(join(root, "codepuppy.jsonc"), "utf8"))
-    expect(config.mcp[SERVICE_ID].enabled).toBe(false)
+    const config = JSON.parse(readFileSync(ledger.paths.runtimeSnapshot, "utf8"))
+    expect(config.packages[0].entries[0].enabled).toBe(false)
   })
 })
 
@@ -348,10 +316,7 @@ describe("credentials outlive local installs", () => {
     const callsAfterInstall = [...fake.calls]
 
     const uninstallCalls: string[] = []
-    const outcome = uninstallPackageV1(CATALOG_ID, {
-      globalRoot: () => root,
-      installers: uninstallInstallers(uninstallCalls),
-    })
+    const outcome = await uninstallPackageV1(CATALOG_ID, {})
     expect(outcome.ok).toBe(true)
     expect(fake.calls).toEqual(callsAfterInstall)
     expect(fake.tokens.get(SERVICE_ID)).toEqual({ serverUrl: SIGNED_URL, secret: TOKEN_CANARY })

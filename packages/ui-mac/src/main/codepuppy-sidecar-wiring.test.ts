@@ -344,10 +344,12 @@ test("native source sync crosses the production sidecar hook and main host into 
   const { sidecarNativeSources } = await import("./sidecar-native-sources")
   const { createHubBridge } = await import("../../../ext/src/hub-bridge")
   const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
-  const { codepuppyGlobalRoot } = await import("./codepuppy-installs")
+  const { initializePackagesStore, closePackagesStore } = await import("./packages-store/service")
+  const { readNativeSources } = await import("./packages-store/native-sources")
   delete process.env.CODEPUPPY_GLOBAL_DIR
   __resetCodePuppyEnvironmentForTests()
   initCodePuppyEnvironment({ userDataPath: userDataPath + "/userData", isPackaged: false, channel: "dev", appDataDir: userDataPath, baseRoot: join(userDataPath, "codepuppy-state"), homeDir: join(userDataPath, "home") })
+  initializePackagesStore(userDataPath, join(userDataPath, "engine-data"), () => {})
   const main = registerExtIpcHandlers(userDataPath, "dev", async () => { throw new Error("no engine in this unit") }, join(userDataPath, "home"), undefined, async () => undefined)
   await main.ledgerReady
   const listeners: Array<(event: { data: unknown }) => void> = []
@@ -365,14 +367,15 @@ test("native source sync crosses the production sidecar hook and main host into 
     const file = join(userDataPath, "home", ".config", "opencode", "skills", "notes", "SKILL.md")
     const hook = sidecarNativeSources(Promise.resolve())
     expect(await hook({ directory: join(userDataPath, "project"), sources: [{ file, kind: "skill", entry: "notes", active: false }] })).toEqual([{ file, kind: "skill", entry: "notes", desiredState: "disabled", removed: false }])
-    const ledger = JSON.parse(readFileSync(join(codepuppyGlobalRoot(), "installs.json"), "utf8")) as { nativeSources: unknown[] }
-    expect(ledger.nativeSources).toEqual([{ file, kind: "skill", entry: "notes", desiredState: "disabled", removed: false }])
-    expect(bridge.nativeStates()).toEqual(ledger.nativeSources)
+    const states = readNativeSources()
+    expect(states).toEqual([{ file, kind: "skill", entry: "notes", desiredState: "disabled", removed: false }])
+    expect(bridge.nativeStates()).toEqual(states)
     // ext 还没装上(进程级对象不在) ⇒ 钩子答 undefined,闸门沿用上一代
     holder[slot] = undefined
     expect(await hook({ directory: join(userDataPath, "project"), sources: [] })).toBeUndefined()
   } finally {
     holder[slot] = previous
+    await closePackagesStore()
     __resetCodePuppyEnvironmentForTests()
   }
 })

@@ -4,24 +4,27 @@
 // 记一行);远程 MCP 是 core 的 `echoMcpHandler` 挂在本机一个真监听上。开关只走生产的持久写(setInstallStateByKey)与
 // main 的唯一运行时入口 convergeManagedMcp;引擎状态一律经引擎自己的路由读回。
 // 本文件由 src/main/managed-mcp-toggle.engine.scenario.test.ts 起独立子进程跑。
-import { afterAll, beforeAll, expect, test } from "bun:test"
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import { assertEngineSandboxed, engineSandbox } from "./engine-sandbox"
 import { codepuppyEngine, MCP_FIXTURE, probeSetups, scriptedModel, type Running } from "./codepuppy-engine"
 import { echoMcpHandler } from "../../core/test/fixture/mcp-echo"
-import { findRecordV2, skillsEnabledPath, upsertRecordV2 } from "../src/main/ext-receipt-v2"
+import { findRecordV2 } from "../src/main/packages-store/queries"
+import { packageStoreFixture, seedInstalledPackage, fixturePluginMcpProxy } from "./package-store-fixture"
 import { setInstallStateByKey } from "../src/main/ext-install-planner"
-import { writeMcpServerTruth } from "../src/main/mcp-server-truth-write"
+
 import { createManagedMcpConvergence } from "../src/main/package-mcp-activation"
-import { tryAcquireBundleLock } from "../src/main/ext-bundle-lock"
+
 import { WORKSPACE_MARKER } from "../src/shared/office-advisories"
 import type { EngineConnection } from "../src/main/engine-authorization"
 import { credentialsPublished } from "../src/main/sidecar-credentials"
 
+let closeProxy: (() => Promise<void>) | undefined
 const sandbox = engineSandbox()
 const model = scriptedModel()
 const engines: Running[] = []
+let ledger: ReturnType<typeof packageStoreFixture> | undefined
 const echo = echoMcpHandler()
 let remoteRequests = 0
 const remote = Bun.serve({
@@ -34,10 +37,13 @@ const remote = Bun.serve({
 })
 
 beforeAll(async () => {
+  closeProxy = await fixturePluginMcpProxy()
   await assertEngineSandboxed(sandbox)
 })
 afterAll(async () => {
   for (const engine of engines) await engine.close().catch(() => undefined)
+  await ledger?.close()
+  await closeProxy?.()
   model.stop()
   remote.stop(true)
   await echo.close()
@@ -50,23 +56,15 @@ async function machine(
   name: string,
   options: { local?: Record<string, "enabled" | "disabled">; remote?: Record<string, "enabled" | "disabled">; unmanagedProbe?: boolean },
 ) {
-  const stateRoot = path.join(sandbox.root, `${name}-state`, "codepuppy-state")
-  const root = path.join(stateRoot, "env", "dev")
-  fs.mkdirSync(root, { recursive: true })
+  await ledger?.close()
+  const userData = path.join(sandbox.root, `${name}-userdata`)
+  ledger = packageStoreFixture(userData)
+  const root = ledger.paths.engine
   const calls = path.join(sandbox.root, `${name}-calls.log`)
   const local = Object.keys(options.local ?? {})
   const remotes = Object.keys(options.remote ?? {})
-  for (const [server, desiredState] of [...Object.entries(options.local ?? {}), ...Object.entries(options.remote ?? {})]) {
-    const written = upsertRecordV2(root, {
-      id: `user:${server}`, name: server, kind: "mcp", environment: "dev", scope: { kind: "global" },
-      desiredState, origin: "created", configKey: `mcp.${server}`, installedAt: "2026-11-18T00:00:00.000Z",
-    })
-    if (!written.ok) throw Error(written.reason)
-  }
-  if (remotes.length)
-    writeMcpServerTruth(path.join(stateRoot, "mcp-servers", "dev.json"), remotes.map((server) => ({ name: server, url: `http://127.0.0.1:${remote.port}/${server}/mcp` })), {
-      mkdirSync: fs.mkdirSync, writeFileSync: fs.writeFileSync, renameSync: fs.renameSync, rmSync: fs.rmSync,
-    })
+  for (const [server, desiredState] of Object.entries(options.local ?? {})) await seedInstalledPackage({ id: `user:${server}`, kind: "mcp", name: server, desiredState, leaf: { type: "local", command: [process.execPath, MCP_FIXTURE, ...(server.startsWith("codepuppy-") ? [WORKSPACE_MARKER] : [])], environment: { CODEPUPPY_MCP_CALL_LOG: calls } } }, userData)
+  for (const [server, desiredState] of Object.entries(options.remote ?? {})) await seedInstalledPackage({ id: `user:${server}`, kind: "mcp", name: server, desiredState, leaf: { type: "remote", url: `http://127.0.0.1:${remote.port}/${server}/mcp`, oauth: false } }, userData)
   const host = codepuppyEngine({
     sandbox, name, modelBaseURL: model.baseURL,
     ...(options.unmanagedProbe ? { mcpCallLog: path.join(sandbox.root, `${name}-probe-calls.log`) } : {}),
@@ -110,11 +108,13 @@ async function machine(
   const otherProject = path.join(sandbox.root, `${name}-other-project`)
   fs.mkdirSync(otherProject, { recursive: true })
   const write = (server: string, state: "enabled" | "disabled") => setInstallStateByKey({ type: "mcp", name: server, scope: "global", state }, {
-    globalRoot: () => root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
+     advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
   })
   const convergence = (through: EngineConnection = connection) =>
     createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => through, directory: () => project, userDataPath: () => host.userData })
   const converge = convergence()
+  await status()
+  await converge([...local, ...remotes])
   /** 生产开关:持久写(账本 + 允许集 + codepuppy.jsonc 投影),再交 main 的唯一运行时入口(与 ext-ipc 同一顺序)。 */
   const toggle = async (server: string, state: "enabled" | "disabled") => {
     expect(await write(server, state)).toMatchObject({ ok: true })
@@ -132,8 +132,12 @@ test("proof 1: a connector disabled at startup and enabled at runtime stays enab
   expect((await m.until(() => m.status(), (s) => s.late === "connected")).late).toBe("connected")
   expect(await m.callEcho(session.id, "late")).toBe(1)
   expect([200, 204]).toContain((await m.at(m.project)("POST", "/api/location/reload", {})).status)
+  await m.until(() => m.status(), state => state.late !== undefined)
+  await m.converge(Object.keys(await m.status()))
   expect((await m.until(() => m.status(), (s) => s.late === "connected", 8000)).late).toBe("connected")
   await m.sessionIn(m.otherProject)
+  await m.until(() => m.status(m.otherProject), state => state.late !== undefined)
+  await m.converge(Object.keys(await m.status(m.otherProject)))
   expect((await m.until(() => m.status(m.otherProject), (s) => s.late === "connected", 8000)).late).toBe("connected")
 }, 90_000)
 
@@ -143,10 +147,14 @@ test("proof 2: a remote connector record disabled at runtime stays disabled afte
   await m.toggle("remote-echo", "disabled")
   expect((await m.until(() => m.status(), (s) => s["remote-echo"] === "disabled"))["remote-echo"]).toBe("disabled")
   expect([200, 204]).toContain((await m.at(m.project)("POST", "/api/location/reload", {})).status)
+  await m.status()
+  await m.converge(Object.keys(await m.status()))
   await Bun.sleep(1500)
   const requests = remoteRequests
   expect((await m.until(() => m.status(), (s) => s["remote-echo"] === "connected", 5000))["remote-echo"]).toBe("disabled")
   await m.sessionIn(m.otherProject)
+  await m.status(m.otherProject)
+  await m.converge(Object.keys(await m.status()))
   expect((await m.until(() => m.status(m.otherProject), (s) => s["remote-echo"] === "connected", 5000))["remote-echo"]).toBe("disabled")
   expect(remoteRequests).toBe(requests)
 }, 90_000)
@@ -215,13 +223,9 @@ test("proof 3: toggling a connector off rejects only its own pending approval; a
   const b = await ask("beta")
   const setups = probeSetups()
   // A refused durable write still requests convergence; the projection did not change, so nothing is rejected.
-  const held = tryAcquireBundleLock(m.root, { txId: "proof-3-busy-ledger" })
-  if (!held.ok) throw Error(held.reason)
-  try {
-    expect((await m.write("beta", "disabled")).ok).toBe(false)
-  } finally {
-    held.lock.release()
-  }
+  const original = ledger!.store.mutate.bind(ledger!.store)
+  const failure = spyOn(ledger!.store, "mutate").mockImplementation((op, prepare, commit) => original(op, prepare, (db, staged) => { commit(db, staged); throw Error("injected commit failure") }))
+  try { expect((await m.write("beta", "disabled")).ok).toBe(false) } finally { failure.mockRestore() }
   await m.converge(["beta"])
   expect((await pendingOf(b.session.id)).map((request) => request.id)).toEqual([b.request.id])
   await m.toggle("beta", "disabled")
@@ -256,8 +260,11 @@ test("proof 4 (Office identity): codepuppy-pdf off at startup, on at runtime and
 test("proof 5 (engine): with an unreadable allow-set a new Location starts every managed and unmanaged MCP disabled", async () => {
   const m = await machine("unreadable", { local: { late: "enabled" }, unmanagedProbe: true })
   expect(await m.until(() => m.status(), (s) => s.late === "connected" && s.probe === "connected")).toMatchObject({ late: "connected", probe: "connected" })
-  fs.writeFileSync(skillsEnabledPath(m.root), "{ not json")
+  fs.chmodSync(ledger!.paths.runtimeSnapshot, 0o600)
+  fs.writeFileSync(ledger!.paths.runtimeSnapshot, "{ not json")
   await m.sessionIn(m.otherProject)
+  await m.status(m.otherProject)
+  await m.converge(Object.keys(await m.status()))
   const later = await m.until(() => m.status(m.otherProject), (s) => s.late !== undefined && s.probe !== undefined && s.late !== "pending" && s.probe !== "pending")
   expect(later).toMatchObject({ late: "disabled", probe: "disabled" })
 }, 90_000)

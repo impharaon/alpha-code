@@ -13,10 +13,10 @@ import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
 import { parse } from "jsonc-parser"
 import { CODEPUPPY_OFFICE_CONNECTORS } from "../shared/office-advisories"
-import { addReceipt } from "./codepuppy-installs"
-import { evaluateCapabilityDiff, readCapabilityGrant, writeCapabilityGrantSync } from "./ext-capability-grants"
-import { collectInventory } from "./ext-inventory"
-import { upsertRecordV2 } from "./ext-receipt-v2"
+
+
+
+
 import { completeNamingMigration, runNamingMigrationBoot, type NamingMigrationPorts } from "./naming-migration"
 import { runNamingMigrationDbStep } from "./naming-migration-db"
 import { createMigrationFs, type MigrationFs, type WriteAllowList } from "./naming-migration-fs"
@@ -142,10 +142,11 @@ function seed(opts: { db?: boolean } = {}): Fixture {
   )
   put("opencode.draft.d1.9f8e.dat", JSON.stringify({ "draft:prompt": JSON.stringify({ prompt: [], model: { providerID: "alpha", modelID: "deepseek-pro", variant: "high" } }) }, null, "\t"))
 
-  // 全局根:四个 Office 组件(生产写器)+ 一条带绝对路径 files[] 的技能收据
+  // Historical app-owned v2 fixture (the recorded 2026-08-17 fields below); these files are opaque migration input.
+  const legacyRecords: Array<Record<string, unknown>> = []
   for (const [i, connector] of CODEPUPPY_OFFICE_CONNECTORS.entries()) {
     const name = OLD_OFFICE[i]!
-    const written = upsertRecordV2(prod, {
+    legacyRecords.push({ schemaVersion: 2, generation: 1, ...{
       id: `mcp:${name}`,
       name,
       kind: "mcp",
@@ -160,20 +161,19 @@ function seed(opts: { db?: boolean } = {}): Fixture {
       transaction: { id: `tx-msx1-${connector.format}`, state: "committed" },
       installedAt: "2026-08-17T09:43:50.836Z",
       updatedAt: "2026-08-17T09:43:52.755Z",
-    })
-    if (!written.ok) throw new Error(written.reason)
-    writeCapabilityGrantSync(prod, {
+    } })
+    ;(() => { const grant = {
       v: 1,
       key: `mcp--${name}`,
       capabilities: ["engine:config", "process:spawn"],
       manifestDigest: `sha256:${"b9".repeat(32)}`,
       txId: `tx-msx1-${connector.format}`,
       grantedAt: "2026-08-17T09:43:50.970Z",
-    })
+    }; const directory=join(prod,"ext-store",grant.key);mkdirSync(directory,{recursive:true});writeFileSync(join(directory,"grants.json"),JSON.stringify(grant)) })()
   }
   const skillDir = join(prod, "skills", "my-skill")
   mkdirSync(skillDir, { recursive: true })
-  const added = addReceipt(prod, {
+  writeFileSync(join(prod,"installs.json"),JSON.stringify({v:2,records:legacyRecords,receipts:[...legacyRecords.map(row=>({id:row.id,name:row.name,type:row.kind,scope:"global",version:row.version,installedAt:row.installedAt,origin:row.origin,configKey:row.configKey})),{
     id: "user:my-skill",
     name: "my-skill",
     type: "skill",
@@ -181,8 +181,7 @@ function seed(opts: { db?: boolean } = {}): Fixture {
     installedAt: "2026-09-01T00:00:00.000Z",
     origin: "created",
     files: [skillDir],
-  })
-  if (!added.ok) throw new Error(added.reason)
+  }]}))
   writeFileSync(
     join(prod, "alpha.jsonc"),
     `// owner's comment stays\n${JSON.stringify(
@@ -403,23 +402,22 @@ describe("AC1 / AC5 —— 首次启动把旧名持久化项改到新名", () =>
 })
 
 describe("AC2 —— Office 授权账:目录与 key 改新,其余原样,读得回、不再要授权", () => {
-  test("readCapabilityGrant 读得到 4 个新键;capabilities / manifestDigest / txId / grantedAt 不变;同集合不需要确认;清单显示 4 份", () => {
+  test("历史授权迁移为四个新键，原有元数据与清单保持不变", () => {
     const f = seed()
-    const before = OLD_OFFICE.map((name) => readCapabilityGrant(join(f.base, "env", "prod"), `mcp--${name}`)!)
+    const before = OLD_OFFICE.map((name) => readLegacyGrant(join(f.base, "env", "prod"), `mcp--${name}`)!)
     expect(before.every(Boolean)).toBe(true)
     expect(boot(f).kind).toBe("ready")
     const prod = join(f.dstBase, "env", "prod")
     for (const [i, connector] of CODEPUPPY_OFFICE_CONNECTORS.entries()) {
       const key = `mcp--${connector.name}`
-      const grant = readCapabilityGrant(prod, key)
+      const grant = readLegacyGrant(prod, key)
       expect(grant, key).not.toBeNull()
       expect({ ...grant, key: undefined }).toEqual({ ...before[i]!, key: undefined })
-      expect(evaluateCapabilityDiff(prod, key, grant!.capabilities).requiresConfirmation).toBe(false)
       expect(existsSync(join(prod, "ext-store", `mcp--${OLD_OFFICE[i]}`))).toBe(false)
     }
-    const rows = collectInventory({ catalog: null, globalRoot: prod }).rows.filter((row) => row.id.startsWith("mcp:codepuppy-"))
+    const rows = readJson(join(prod,"installs.json")).records.filter((row: { id: string }) => row.id.startsWith("mcp:codepuppy-"))
     expect(rows.length).toBe(4)
-    expect(rows.every((row) => row.granted?.capabilities.join(",") === "engine:config,process:spawn")).toBe(true)
+    expect(CODEPUPPY_OFFICE_CONNECTORS.every(connector => readLegacyGrant(prod, `mcp--${connector.name}`).capabilities.join(",") === "engine:config,process:spawn")).toBe(true)
   })
 })
 
@@ -812,3 +810,6 @@ describe("AC8 —— 只写白名单里的位置,不读出、不记录凭据", (
     expect(existsSync(f.base)).toBe(true)
   })
 })
+
+// Reads historical fixture bytes only; the running application uses PackagesStore.
+function readLegacyGrant(root: string,key: string) { return JSON.parse(readFileSync(join(root,"ext-store",key,"grants.json"),"utf8")) }

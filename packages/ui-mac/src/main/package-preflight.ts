@@ -1,4 +1,4 @@
-import type { Entry, Text } from "../shared/host-extension-package-contract/plugin-package"
+import type { EntryV2, Text } from "@codepuppy/kernel"
 import { connectorPackageRunner } from "@opencode/util/codepuppy-command-head"
 import { checkConnectorRuntimeDependencies } from "./connector-runtime-dependencies"
 
@@ -12,7 +12,7 @@ function literal(text: Text | undefined): string | undefined {
  * install so the user hears about it then rather than from a connector that never starts. Programs the app's own runners
  * supply (npx, uvx) are never listed; nothing is executed to find out.
  */
-export async function missingPackagePrograms(entries: readonly Entry[], environment: Record<string, string>): Promise<string[]> {
+export async function missingPackagePrograms(entries: readonly EntryV2[], environment: Record<string, string>): Promise<string[]> {
   const missing = new Set<string>()
   for (const entry of entries) {
     const command = entry.kind === "mcp" && entry.transport === "stdio" ? entry.command.map(literal) : entry.kind === "lsp" ? [literal(entry.server.command)] : []

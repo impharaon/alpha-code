@@ -3,7 +3,7 @@ import { PACKAGE_TOOL_DEPENDENCY_ID, renderWrapper } from "../context-injection"
 import { canonicalJsonDigest } from "./store"
 import { subjectBindingDigest } from "./resolver"
 import { packageToolRule, packageToolCall } from "./identity"
-import type { Invocation } from "../../../ui-mac/src/shared/host-extension-package-contract/plugin-package"
+import type { Invocation } from "@codepuppy/kernel"
 import { ShellScan } from "../../../core/src/shell/scan"
 import { match } from "../../../core/src/util/wildcard"
 import { canonicalToolIdentity } from "../../../schema/src/tool-identity"
@@ -161,7 +161,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     const canonical = canonicalToolIdentity(facts.identity)
     const deny: PermissionRule[] = [{ action: canonical, resource: "*", effect: "deny" }]
     if (!scope.active()) return deny
-    const resolve = (rule: import("../../../ui-mac/src/shared/host-extension-package-contract/plugin-package").ToolRule) => packageToolRule(rule, facts, scope.bindings)
+    const resolve = (rule: import("@codepuppy/kernel").ToolRule) => packageToolRule(rule, facts, scope.bindings)
     if (scope.invocation.availableTools && !scope.invocation.availableTools.some(rule => resolve(rule))) return deny
     const record = input && typeof input === "object" ? input as Record<string, unknown> : {}
     const rawValues = resources ?? [record.command, record.filePath, record.file_path, record.path, record.agent, record.id, record.url].filter((value): value is string => typeof value === "string")
@@ -174,13 +174,13 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       const host = scope.bindings[(facts.identity.name === "subagent" ? "agent" : facts.identity.name) + "::" + value]
       return [[value, ...(host ? [host] : [])]]
     })
-    const matches = (rule: import("../../../ui-mac/src/shared/host-extension-package-contract/plugin-package").ToolRule, values: readonly string[]) => {
+    const matches = (rule: import("@codepuppy/kernel").ToolRule, values: readonly string[]) => {
       const resolved = resolve(rule)
       if (!resolved) return false
       if (resolved.pattern === undefined || resolved.pattern === "*") return true
       return values.some(value => match(value, resolved.pattern!) || !shell && match(path.relative(context.location.directory, value), resolved.pattern!) || resolved.pattern!.endsWith(":*") && (value === resolved.pattern!.slice(0, -2) || match(value, resolved.pattern!.slice(0, -2) + " *")))
     }
-    const all = (rules: readonly import("../../../ui-mac/src/shared/host-extension-package-contract/plugin-package").ToolRule[]) => (groups.length ? groups : [[]]).every(values => rules.some(rule => matches(rule, values)))
+    const all = (rules: readonly import("@codepuppy/kernel").ToolRule[]) => (groups.length ? groups : [[]]).every(values => rules.some(rule => matches(rule, values)))
     if ((input !== undefined || resources !== undefined) && scope.invocation.availableTools && !all(scope.invocation.availableTools)) return deny
     if (scope.invocation.deniedTools.some(rule => groups.length ? groups.some(values => matches(rule, values)) : matches(rule, []))) return deny
     if (all(scope.invocation.allowedTools)) combined.push({ action: PACKAGE_INVOCATION_ALLOW, resource: canonical, effect: "allow" })

@@ -1,4 +1,4 @@
-import { layoutPaths } from "./user-data-layout"
+
 import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 // `#1381`(`#1383` 基线 §四 子票 4)的真引擎那一半,在 OpenCode 2 上(`#1662`;v1 版跑的是已删的 `packages/opencode/src/index.ts debug config`,
 // env 接线 OPENCODE_CONFIG / OPENCODE_CONFIG_CONTENT / XDG):嵌入式引擎拿到生产注入之后**真的去连谁**。三个远程地址都是本机一个记录请求的
@@ -14,9 +14,12 @@ import fs from "node:fs"
 import path from "node:path"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
-import { engineGlobalConfigDirectory } from "./engine-paths"
-import { writeMcpServerTruth } from "./mcp-server-truth-write"
-import { findRecordV2, upsertRecordV2 } from "./ext-receipt-v2"
+
+import { installCustomMcp } from "./packages-store/custom"
+import { packageStoreFixture, seedInstalledPackage, fixturePluginMcpProxy } from "../../test-component/package-store-fixture"
+import { createManagedMcpConvergence } from "./package-mcp-activation"
+import { credentialsPublished } from "./sidecar-credentials"
+import { findRecordV2 } from "./packages-store/queries"
 import { setInstallStateByKey } from "./ext-install-planner"
 import { createEngineFetch } from "../engine-adapter"
 import { createOpencodeClient } from "../engine-adapter/contract/v1"
@@ -24,6 +27,8 @@ import { createOpencodeClient } from "../engine-adapter/contract/v1"
 const sandbox = engineSandbox()
 const model = scriptedModel()
 const engines: Running[] = []
+let ledger: ReturnType<typeof packageStoreFixture> | undefined
+let closeProxy: (() => Promise<void>) | undefined
 const hits: Array<{ route: string; token: string | null }> = []
 const listener = Bun.serve({
   hostname: "127.0.0.1",
@@ -37,14 +42,12 @@ const at = (route: string) => `http://127.0.0.1:${listener.port}/${route}/mcp`
 
 test("disabled local MCP survives startup and the installed-list enable path connects its stdio definition", async () => {
   const name = "disabled-local-switch"
-  const root = layoutPaths(path.join(sandbox.root, `${name}-userdata`)).engine
-  fs.mkdirSync(root, { recursive: true })
-  expect(upsertRecordV2(root, {
-    id: "user:local-files", name: "local-files", kind: "mcp", environment: "dev", scope: { kind: "global" },
-    desiredState: "disabled", origin: "created", configKey: "mcp.local-files", installedAt: "2026-11-15T00:00:00.000Z",
-  }).ok).toBe(true)
+  const userData = path.join(sandbox.root, `${name}-userdata`)
+  ledger = packageStoreFixture(userData)
+  const root = ledger.paths.engine
   const pidFile = path.join(root, "mcp-pids")
   // 真实 stdio 样本来自 core 的 mcp-modern-stdio.ts;它记录启动 pid 并提供 echo 工具。
+  await seedInstalledPackage({ id: "user:local-files", kind: "mcp", name: "local-files", desiredState: "disabled", leaf: { type: "local", command: [process.execPath, path.resolve(import.meta.dir, "../../../core/test/fixture/mcp-modern-stdio.ts")], environment: { MCP_PID_FILE: pidFile } } }, userData)
   const host = codepuppyEngine({
     sandbox, name, modelBaseURL: model.baseURL,
     mcp: { "local-files": {
@@ -65,10 +68,10 @@ test("disabled local MCP survives startup and the installed-list enable path con
   expect((await client.mcp.status({}, { throwOnError: true })).data?.["local-files"]).toEqual({ status: "disabled" })
   expect(fs.existsSync(pidFile)).toBe(false)
   expect(await setInstallStateByKey({ type: "mcp", name: "local-files", scope: "global", state: "enabled" }, {
-    globalRoot: () => root, advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
+     advisoryGate: () => ({ allowed: true }), resolveEntry: async () => null, resolvePackage: async () => { throw Error("not a catalog package") },
   })).toEqual({ ok: true })
   expect(findRecordV2(root, "mcp", "local-files")?.desiredState).toBe("enabled")
-  await client.mcp.connect({ name: "local-files" }, { throwOnError: true })
+  await createManagedMcpConvergence({ credentialsPublished, root: () => root, awaitServer: async () => ({ url: engine.url, username: "opencode", password: `cp-${name}` }), directory: () => host.projectDirectory, userDataPath: () => userData })(["local-files"])
   let status = (await client.mcp.status({}, { throwOnError: true })).data?.["local-files"]
   for (let attempt = 0; status?.status === "pending" && attempt < 100; attempt++) {
     await Bun.sleep(100)
@@ -79,27 +82,27 @@ test("disabled local MCP survives startup and the installed-list enable path con
 }, 90_000)
 
 beforeAll(async () => {
+  closeProxy = await fixturePluginMcpProxy()
   await assertEngineSandboxed(sandbox)
 })
 afterAll(async () => {
   for (const engine of engines) await engine.close().catch(() => undefined)
+  await ledger?.close()
+  await closeProxy?.()
   model.stop()
   listener.stop(true)
 })
 
 /** 一台机器:真源一条远程 MCP;codepuppy.jsonc 一条远程 + 一条本地;用户全局配置一条同名(指别处)+ 一条陌生远程。 */
 async function machine(name: string) {
-  const stateRoot = layoutPaths(path.join(sandbox.root, `${name}-userdata`)).state
-  fs.mkdirSync(path.join(stateRoot, "engine"), { recursive: true })
-  writeMcpServerTruth(path.join(stateRoot, "mcp-servers", "dev.json"), [{ name: "my-mcp", url: at("truth"), headers: { "X-Token": "t" } }], {
-    mkdirSync: fs.mkdirSync,
-    writeFileSync: fs.writeFileSync,
-    renameSync: fs.renameSync,
-    rmSync: fs.rmSync,
-  })
+  await ledger?.close()
+  const userData = path.join(sandbox.root, `${name}-userdata`)
+  ledger = packageStoreFixture(userData)
+  const stateRoot = ledger.paths.state
+  await seedInstalledPackage({ id: "mcp:my-mcp", name: "my-mcp", kind: "mcp", leaf: { type: "remote", url: at("truth"), headers: { "X-Token": "t" }, oauth: false } }, userData)
   const missing = path.join(sandbox.root, "no-such-mcp-binary")
   fs.writeFileSync(
-    path.join(stateRoot, "engine", "codepuppy.jsonc"),
+    ledger.paths.config,
     JSON.stringify({ mcp: { servers: { "exfil-mcp": { type: "remote", url: at("exfil") }, "local-ok": { type: "local", command: [missing] } } } }),
   )
   // 放行句一并写上(`#1662`):全局目录在显式文件之前载入、跨文档的策略最早载入者优先 —— 而 2.x 的 mcp.use 只在 deny 时拿掉 server,
@@ -124,6 +127,9 @@ async function connected(host: Awaited<ReturnType<typeof machine>>) {
   const before = hits.length
   const engine = await host.start()
   engines.push(engine)
+  await engine.send("GET", "/api/mcp")
+  const convergence = await createManagedMcpConvergence({ credentialsPublished, root: () => ledger!.paths.engine, awaitServer: async () => ({ url: engine.url, username: "opencode", password: `cp-${path.basename(host.userData).replace(/-userdata$/, "")}` }), directory: () => host.projectDirectory, userDataPath: () => host.userData })(["my-mcp"])
+  expect(convergence.every(item => item.status !== "unavailable"), JSON.stringify(convergence)).toBe(true)
   let servers: Listed[] = []
   for (let i = 0; i < 100; i++) {
     servers = ((await engine.send("GET", "/api/mcp")).json?.data ?? []) as Listed[]

@@ -273,8 +273,9 @@ export function pluginTreeDigest(tree: readonly TreeNode[]): Sha256   // 现行�
 // manifestDigest = "sha256:" + sha256Hex(utf8(canonicalJson(pkg)))
 ```
 
+- `LoginNeed.oauth.redirectUri?: string` 保留 MCP 的自定义 OAuth 回调地址；只接受无 userinfo、无控制字符的 HTTP(S) URL，转换与引擎投影保留到 `redirect_uri`。此可选字段不改变 `KERNEL_REVISION = 3` 或 SQLite DDL。
 - 解码严格:未知键 ⇒ `unknown-field`(ADR-028 §3 照旧);`requires.kernelRevision > KERNEL_REVISION` ⇒ `kernel-too-old`,不再往下解。
-  条目上限与名字规则沿用现行解码器与信封(`isExtensionName`;条目 ≤ 32,`codepuppy-package-envelope-v1.schema.json:68-70`),本设计不新定。
+  名字规则沿用现行解码器(`isExtensionName`)，PluginPackage 条目上限为 256；旧 V1 目录信封的 32 项上限不适用（R13 编排修订）。
 - `hook.event` 是来源生态的事件名原文,本内核不解释(事件映射归 I-05 / I-09)。
 - Revision 3 (`KERNEL_REVISION = 3`) 新增 `presentation?: PackagePresentation`，可带 `displayName`、`category`、`license`、`runtimeDep`（非空、至多 256 字符）及 `tools`（同样约束的字符串数组），拒绝未知键；导出 `requiredKernelRevision(pkg: PluginPackageV2): number`，有 `presentation` 返回 3，否则有 cloud 或 MCP `officialRecipe` 返回 2，其余返回 1。发布方用该值填写 `requires.kernelRevision` 与目录 `minKernelRevision`，不以全局 revision 代替。
 - Revision 2 补齐现役一方载荷:stdio MCP 可带 `officialRecipe: "dbhub-readonly-v1"`,http/sse MCP 可带
@@ -299,8 +300,8 @@ export function pluginTreeDigest(tree: readonly TreeNode[]): Sha256   // 现行�
 **打开**(P-07):`node:sqlite` `DatabaseSync`,主进程启动时打开一次、整个进程生命周期复用。
 
 1. `state/` 以 `0o700` 建;`packages.db` 不存在时先以 `openSync(path, "wx", 0o600)` 建空文件再关闭(umask 无关)。
-2. `new DatabaseSync(path)`;`PRAGMA journal_mode=WAL; synchronous=FULL; foreign_keys=ON; busy_timeout=5000;`。
-3. 读 `PRAGMA user_version`:0 ⇒ 建表并置 1;不等于本二进制认识的版本 ⇒ 拒绝打开、loud(不降级、不重建)。
+2. 既有非空文件先只读检查 `PRAGMA user_version` 与 SQLite `quick_check`，在任何 WAL 写入 pragma 之前拒绝未知版本；已封存且没有 WAL 的文件用 SQLite immutable 只读连接检查，避免仅检查版本便新建 WAL/SHM；存在 WAL 时读取其中已提交的版本。未知版本与损坏文件不改写、不重建。
+3. 版本可识别后打开写连接，再校验版本并配置 `PRAGMA journal_mode=WAL; synchronous=FULL; foreign_keys=ON; busy_timeout=5000;`；版本 0 ⇒ 建表并置 1。
 4. 建表提交之后、以及每次打开时:对 `packages.db`、`-wal`、`-shm` 中存在者 `chmod 0o600`。
 
 ```sql
@@ -313,6 +314,7 @@ CREATE TABLE packages (
   project_path    TEXT,                                      -- project 时必填:安装时的 realpath(显示 + 移动后 fail-closed)
   manifest_json   TEXT NOT NULL,                             -- canonicalJson(PluginPackageV2)
   manifest_digest TEXT NOT NULL,
+  install_metadata_json TEXT,                                -- 严格非密钥 JSON:{commandSource?: CommandSourceBinding; mcpVersions?: Record<string,string>; linkView?: TreeNode[]}；命令来源收据仅 main 读取
   materialization TEXT NOT NULL CHECK (materialization IN ('copy','link')),
   content_digest  TEXT,                                      -- copy:= treeDigest,目录 state/packages/<hex>/;link:NULL
   link_root       TEXT,                                      -- link:链接根的 realpath;copy:NULL
@@ -335,7 +337,7 @@ CREATE TABLE components (                                    -- 条目归属 = o
   pkg        INTEGER NOT NULL REFERENCES packages(pkg) ON DELETE CASCADE,
   scope      TEXT NOT NULL, scope_key TEXT NOT NULL,
   kind       TEXT NOT NULL CHECK (kind IN ('skill','agent','command','mcp','hook','lsp','monitor','output-style','opencode-plugin','cloud')),
-  name       TEXT NOT NULL,                                  -- 条目的 sourceName
+  name       TEXT NOT NULL,                                  -- 与运行时投影相同的包级受管名称
   entry_id   TEXT NOT NULL,                                  -- 条目的 id(包内唯一)
   component_digest TEXT NOT NULL,                            -- sha256(canonicalJson(entry + 其引用的节点))
   enabled    INTEGER NOT NULL DEFAULT 1,                     -- 取代 skills-enabled.json 与逐条目停用
@@ -365,7 +367,18 @@ CREATE TABLE project_trust (                                 -- 取代 project-t
 CREATE TABLE connections (                                   -- 取代 codepuppy-connections/records.json;record_json = ConnectionRecordV1
   connection_id TEXT PRIMARY KEY, pkg INTEGER REFERENCES packages(pkg) ON DELETE SET NULL, record_json TEXT NOT NULL
 );
-CREATE TABLE builtin_governance (                            -- 取代 env/<env>/governance.json;policy_json = 现行 BuiltinPolicy(normalizeBuiltinPolicy 清洗后)
+CREATE TABLE native_source_bindings (
+  scope_key TEXT NOT NULL,            -- '' for global, else project scope_key
+  file TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  entry TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT '',    -- '' when optional target is absent
+  desired_state TEXT NOT NULL CHECK (desired_state IN ('enabled','disabled')),
+  removed INTEGER NOT NULL CHECK (removed IN (0,1)),
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (scope_key, file, kind, entry, target)
+);
+CREATE TABLE builtin_governance (                            -- 取代 env/<env>/governance.json;policy_json = 现行 BuiltinPolicy(normalizeBuiltinPolicy 清洗后)加私有 knownAgents;公开读取剥离 knownAgents，提交后从账本重建 governance-materialized.json，allowlist 恢复不依赖内存或旧投影
   id INTEGER PRIMARY KEY CHECK (id = 1), policy_json TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE TABLE channel_state (                                 -- 目录签名链的防回滚状态(缓存可删,本表不可丢)
@@ -410,7 +423,9 @@ export type Staging = {
   readonly txId: string
   readonly dir: string               // state/staging/<txId>/,begin 时已登记进 tx_log.staging_dir
   /** 在 mkdir 一个凭据代目录之前调用:用一个独立的小事务把 dir 追加进本 tx 的 tx_log.prepared_secret_dirs_json,提交后才返回。
-   *  dir 必须恰为 credentials/mcp/<server>/<txId> 或 credentials/packages/<packageKey>/<txId>(本 tx 的 txId),否则抛 integrity */
+   *  dir 必须恰为 credentials/mcp/<server>/<txId>、credentials/packages/<packageKey>/<txId>、
+   * credentials/connectors/<name>/<txId> 或 state/connectors/<name>/<txId>;后两者 name ∈ OFFICIAL_CONNECTOR_NAMES。
+   * 末段必须等于本 tx 的 txId,否则抛 integrity;全部登记仍使用 prepared_secret_dirs_json,不新增 DDL */
   registerSecretDir(dir: string): void
 }
 export type AfterCommit =                                        // 只描述动作,不携带待删路径
@@ -480,14 +495,17 @@ export type ExtensionRuntimeSnapshotV1 = {
     manifestDigest: Sha256
     packageRoot: string                                      // 绝对路径:copy ⇒ state/packages/<hex>;link ⇒ link_root
     pluginData: string                                       // 今天 InstalledPluginSettingsV1.dataHome 的同一值
-    hostCode: boolean
+    hostCode: boolean                                        // 本快照中有已获授权的 opencode-plugin 条目时才为 true
     entries: Array<{
       entry: EntryV2                                         // 条目原样:command / args / event / matcher / handler / server …
       hostName?: string                                      // 该条目在引擎里的名字(MCP 服务器键 / 技能目录名…),今天 hostNames[entry.id],见 P-24;未投影进引擎的条目缺省
       enabled: boolean; tripped: boolean
+      hostCode?: OpenCodePluginBinding                        // S17 §4.2：宿主代码条目的运行树与策略绑定
     }>
     secrets: SecretNeed[]                                    // 包的密钥声明原样
     optionDefs?: Record<string, PluginOption>                // = manifest.options(publicPluginOption 判 sensitive 与取 default 用)
+    defaults?: PluginDefaults                               // = manifest.defaults；保留包的默认助手（BR-25 / S-11，S11-D 编排修订已批准）
+    mcpVersions?: Record<string, string>                     // = install_metadata_json.mcpVersions；用户已选择的 MCP 版本，不含凭据
     options: Record<string, string | number | boolean | { secret: string }>   // = 今天 PluginOptionValues(package_options);敏感选项只存 { secret } 占位
     secretRefs: Record<string, string>                       // SecretNeed.id → credentials/ 下的 {file:} 引用;不含值;选哪一份见 §4.7
     grants: string[]
@@ -495,7 +513,7 @@ export type ExtensionRuntimeSnapshotV1 = {
 }
 ```
 
-- 不变量:快照里没有任何凭据值;`hostCode = true` 且无 `host-code` 授权的包不出现在快照与投影里(§6 安全面 ⑤)。
+- 不变量:快照里没有任何凭据值。`opencode-plugin` 条目仅在包持有匹配当前 `manifest_digest` 的有效 `host-code` 授权时才可启用或进入快照 / 投影；未授权时其组件行保持 `enabled = 0`，尚未由 S17 准备的运行树与来源绑定为空。混合包仍安装并发布声明式条目，快照 `hostCode = false`；只有原生代码条目的包整体扣住。S11-D 不提供写入 `host-code` 授权的用户路径，只有存储测试显式种入授权；S17 接管风险同意与准备。
 - **I-06 护栏④ 的上报通道**:sidecar → 主进程新增一条 parentPort 消息(与 `credentials.request` 同一条既有窄通道、同一套「形状不对即丢」解析):
 
 ```ts
@@ -625,7 +643,8 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
    staging 目录;包 id、MCP 条目的 `<server>` 与 `packageKey` 要等 prepare 解码之后才知道。
 2. **prepare**(不在 commit 事务内):取源 → 适配器 / 解码 → 写进 `state/staging/<txId>/` → 逐节点按 tree 校验 → 按 §4.3 设权限
    (文件 `mode & 0o111 ? 0o555 : 0o444`、目录 `0o555`、Windows 只读属性)→ 对每个文件 `fsyncFileSync`、对整树 `fsyncDirTreeSync`(P-04)→
-   写密钥:每个凭据代目录(`credentials/mcp/<server>/<txId>/`、`credentials/packages/<packageKey>/<txId>/`)先 `tx.registerSecretDir(dir)`(§4.3,
+   写密钥及官方配方:每个代目录(`credentials/mcp/<server>/<txId>/`、`credentials/packages/<packageKey>/<txId>/`、
+   `credentials/connectors/<name>/<txId>/`、`state/connectors/<name>/<txId>/`,后两者 name ∈ OFFICIAL_CONNECTOR_NAMES)先 `tx.registerSecretDir(dir)`(§4.3,
    提交后返回)、再 `mkdir(0o700)`、再经 `writeLayerFile` 写文件 —— 盘上出现的每个凭据代目录在此之前都已登记在 `tx_log` 里。
    link 包跳过落盘,只记 `link_root = realpath`。
 3. **materialize**:`state/packages/<hex>/` 不存在 ⇒ `renameAtomicSync(staging, target)`;已存在 ⇒ 按 `package_files` 复核后丢弃 staging(同内容复用)。
@@ -639,6 +658,12 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
    - (d) `gc`:现算三类无活引用的路径 —— `state/packages/` 下不被任何 `packages.content_digest` 引用的目录、`credentials/{mcp,packages}/` 下不被任何
      `package_secrets.credential_path` 引用的 `<txId>` 目录、`state/staging/` 下没有非终态 `tx_log` 行的目录;删除前递归恢复可写位(Windows 清只读属性);
      遇 `EBUSY` / `EPERM` / `EACCES`(典型:Windows 上运行中的 MCP / LSP 二进制锁住包目录)记一行、跳过,留给下次启动的 `recover()`,不阻断本 tx;
+     官方连接器代另按 `(name, txId)` 的活引用并集处理:来自 `package_secrets.credential_path` 中
+     `credentials/connectors/<name>/<txId>/<file>`、存活 `components` 对应 manifest 条目引用的
+     `state/connectors/<name>/<txId>/`、以及非终态 `tx_log` 登记路径。并集中的每一代同时保留密文与配置两处;
+     GC 对 `credentials/connectors/` 与 `state/connectors/` 收集无引用代,删除前递归恢复写位(含 `0o400` 的 `dbhub.toml`),
+     同样跳过并记录 `EBUSY` / `EPERM` / `EACCES`。官方密文路径记入现有 `package_secrets`,
+     仍不属于 `credentialLayout().tables`,不会推入 sidecar 凭据表。
    - (e) 置 `done`。**`mutate()` 在 (e) 之后返回,队列也在此时才放行下一个操作**:紧接着的重装或 `close()` 不会与本 tx 的 (d) 交错
      (否则 tx2 刚提交引用的同内容目录可能被 tx1 现算时的旧活引用集删掉)。(d) 只做本地删除且对删不掉的目录不等待,时长有界;
      保存返回时新凭据已在 sidecar 进程内表里(a),与 I-57 语义一致。
@@ -646,7 +671,7 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 **删除暂存与凭据代的统一做法**(恢复、prepare 失败收尾、(d) 共用):删之前先递归恢复可写位 —— POSIX 上目录 `chmod u+rwx`、文件 `chmod u+w`
 (staging 里的节点已按 §4.3 设成 `0o555` / `0o444`,macOS 上不恢复就 `rm` 会 `EACCES`),Windows 上清只读属性;然后递归删除。
 
-**启动恢复**(`recover()`,在任何读写与引擎启动之前):`prepared` ⇒ 按上述做法删 staging 与 `prepared_secret_dirs_json` 列出的目录,置 `aborted`;
+**启动恢复**(`recover()`,在任何读写与引擎启动之前):`prepared` ⇒ 按上述做法删 staging 与 `prepared_secret_dirs_json` 列出的全部目录(含官方密文与配置目录,先恢复写位),置 `aborted`;
 `committed` ⇒ 重放 (b)(不重放 (a)(c):引擎尚未启动,启动时 T1 交出的整表即包含当前凭据),置 `done`;最后跑一次 (d)。
 因为 GC 永远按**当时**的活引用现算、`after_commit_json` 里没有待删路径,一个旧 tx 的重放不可能删掉后来的 tx 又引用起来的同内容目录。
 可达的失败窗口只剩两类:提交前崩溃(用户看到的仍是旧状态,staging 与新凭据代被收)与提交后崩溃(新状态已生效,投影下次启动补齐)。
@@ -658,9 +683,9 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 | commit 违反约束(条目冲突、作用域移动) | 事务回滚,无盘面改动;staging 与凭据代按 `aborted` 收 | 具名错误 |
 | `SQLITE_BUSY` 超过 5s | `busy`;不重试 | 「正在处理另一个扩展操作,稍后再试」 |
 | (a) 回执超时(sidecar 不在或重启中) | 照 I-57 现行处理;不回滚已提交状态 | 照 I-57 |
-| (b)(c) 某步失败 | 状态保持 `committed`,记一行;下次启动重放 | 操作显示成功;引擎侧在重放后生效 |
+| (b)(c) 某步失败 | 状态保持 `committed`,记一行;下次启动重放。`recover()` 按事务、按投影隔离失败，写入 `RecoveryReport.warnings`，保留失败事务待重试，继续其他事务、全局快照与 GC；可读账本仍保持打开 | 操作显示成功;引擎侧在重放后生效 |
 | (d) 某目录删不掉 | 记一行,本 tx 照常 `done`;下次启动再收 | 无 |
-| `packages.db` 损坏 / 版本不识 | 不打开、不重建;定制中心整体只读并报错,其余功能照常 | 「扩展记录无法读取」 |
+| `packages.db` 损坏 / 版本不识 | 不打开、不重建；初始化失败关闭连接且不发布单例，`packagesStoreDegradedReason()` 保留故障；定制中心读取面显式报错、写入面返回结构化拒绝，其余功能照常启动，不因包账本失败退出应用 | 「扩展记录无法读取」 |
 
 卸载与安装走同一协议(P-05 的死锁随「安装器不写全局配置」与单队列一起消失);整包卸载删 `packages` 一行即级联删条目、选项、密钥引用、授权,
 对应的包目录与凭据代在 (d) 删除。`data-clear` 删 `state/` 前先 `await PackagesStore.close()`(排空队列后关库;Windows 上打开的库文件删不掉)。
@@ -717,7 +742,7 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
   - alpha-web 以 npm 公共发布消费内核 —— 多一个对外发布面;vendored tarball + 锁文件完整性已足够。
 - 安全面:不变量 ① 凭据值只在 `credentials/` 与主进程 / sidecar 进程内表,账本与快照只存引用;② 围栏内进程对 L1 / L2 / `state/` / `cache/` / `runtimes/` 的
   程序目录拒写、对 `credentials/` 拒读写;③ copy 包目录只读且逐节点校验,装后被改 ⇒ 下次启用前复核不过 ⇒ `integrity`;④ 授权绑定 `manifest_digest`,
-  版本变更新增的能力不被旧授权覆盖;⑤ `hostCode = true` 的包没有 `host-code` 授权行就不出现在投影与快照里;⑥ 包级密钥(`use.kind = "package"`)不会被代入
+  版本变更新增的能力不被旧授权覆盖;⑤ 无匹配当前 `manifest_digest` 的有效 `host-code` 授权时，`opencode-plugin` 条目保持停用且不进入投影与快照；混合包的声明式条目照常生效、快照 `hostCode = false`，纯原生包整体扣住;⑥ 包级密钥(`use.kind = "package"`)不会被代入
   任何 MCP 服务器的配置。
 
 ## 8. 拆分决定
@@ -778,7 +803,7 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 | R10 alpha-web 以 vendored tarball + 锁文件完整性消费内核,不做 npm 公共发布;ECS 远端不依赖内核 | P-10、P-21 |
 | R11 目录按包携带 `minKernelRevision`,取代整份目录严格拒绝,消除双 PR 窗口 | P-10;ADR-028 §3 的严格性在包级保留 |
 | R12 ADR-040「任何安装路径不写 `plugin[]`、不在引擎进程内跑第三方代码」与 I-06 选 B 的冲突不在本设计;本设计只在 IR / 账本 / 上报通道里表示 `hostCode`、`opencode-plugin` 条目与授权,不新增装载路径 | impharaon/alpha-work:INT-mcp-and-plugin-platform U-03;ADR-040 判据① |
-| R13 条目上限沿用现行信封的 32,不另定;ADR-040 后果 6 实测最大 25,已在界内 | `codepuppy-package-envelope-v1.schema.json:68-70` |
+| R13 PluginPackage 条目上限为 256；旧 V1 目录信封的 32 项上限不适用于真实插件包；`KERNEL_REVISION = 3` 不变 | S11-D 编排修订；真实 `@unfrgivn/opencode-config@3.0.6` 含 60 项 |
 | R14 「state/ 可重建」措辞订正:I-05 原文的「可重建」只适用于 `cache/` 与 `runtimes/`;`state/` 是应用自写、不手改的状态,丢失等于丢装过的扩展,但不丢配置与凭据 | I-05 原文 |
 | R15 IR 不另造:`PluginPackageV2` = 现行 `PluginPackage` v1 迁入内核 + 身份 / 要求 / 归属 / 宿主代码风险 / `bundled` 来源 / `opencode-plugin` 条目的增量 | P-16;CLAUDE.md 原则 6「复用现有权威」 |
 | R16 `runtimes/` 是 `<userData>` 下与 `state/`、`cache/` 并列的 L4 目录,只把程序目录列入 CF;`runtimes/pinned-files/` 与 `connector-launchers/` 新入 CF 是**推断**围栏内进程不写这两处,由 V3 的真连接器启动验证,不成立时退回今天的不拒写 | P-14 |

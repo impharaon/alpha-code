@@ -86,3 +86,17 @@ test("an existing unopened ledger is never silently treated as an empty installa
   expect(() => installedPackages()).toThrow("扩展记录无法读取")
   expect(readFileSync(paths.packagesDb)).toEqual(before)
 })
+
+// Integration: connector recovery must not publish availability through a missing/degraded writer.
+test.each(["missing", "degraded"])("official connector recovery is empty with a %s ledger", async kind => {
+  const root = mkdtempSync(join(tmpdir(), "connector-recovery-")); roots.push(root)
+  const paths = layoutPaths(root)
+  configureMainEngineStorage(root, paths.engineGlobal)
+  if (kind === "degraded") {
+    mkdirSync(paths.state, { recursive: true })
+    const db = new DatabaseSync(paths.packagesDb); db.exec("PRAGMA user_version=99"); db.close()
+    expect(() => initializePackagesStore(root, join(root, "data"), () => {})).toThrow()
+  }
+  const { restoreCommittedOfficialConnectors } = await import("../official-connector-resources")
+  expect(restoreCommittedOfficialConnectors()).toEqual([])
+})

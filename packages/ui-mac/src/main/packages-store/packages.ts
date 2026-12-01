@@ -1,3 +1,4 @@
+import { setNativePluginPackageState } from "./native-sources"
 import {
   decodeConnectionRecordV1,
   withPackageBindingV1,
@@ -322,6 +323,7 @@ export function uninstallPackage(store: PackagesStore, packageId: string, scopeI
         if (!decoded.ok) throw new PackagesStoreError("integrity", "Installed package definition cannot be read")
         const ids = decoded.value.entries.map((entry) => packageComponentId(decoded.value.id, scope.scopeKey, entry.id))
         releaseConnectionBindings(db, ids, new Date().toISOString())
+        if (row.materialization === "link" && row.source_key) setNativePluginPackageState(db, scope.scopeKey, String(row.source_key), "removed")
         db.prepare("DELETE FROM packages WHERE pkg = ?").run(row.pkg!)
       }
       return { value: { removed: !!row }, afterCommit: packageAfterCommit(scope) }
@@ -354,6 +356,10 @@ export function setPackageState(
     (db, manifest) => {
       verifyScope(scope)
       if (enabled) requireHostCodeState(db, packageId, scope.scopeKey)
+      if (manifest.materialization === "link" && manifest.risk.hostCode) {
+        const row = installedRow(db, packageId, scope)
+        if (row?.source_key) setNativePluginPackageState(db, scope.scopeKey, String(row.source_key), enabled ? "enabled" : "disabled")
+      }
       db.prepare(
         "UPDATE packages SET desired_state = ?, updated_at = ? WHERE package_id = ? AND scope = ? AND scope_key = ?",
       ).run(enabled ? "enabled" : "disabled", new Date().toISOString(), packageId, scope.scope, scope.scopeKey)

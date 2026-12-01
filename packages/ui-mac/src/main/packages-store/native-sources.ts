@@ -37,6 +37,7 @@ export async function setNativeSourceState(scopeKey: string, ref: NativeFileRef,
         const source = (() => { try { return realpathSync(ref.target!) } catch { return ref.target } })()
         const enabled = Number(action === "enable" || action === "rejoin")
         db.prepare("UPDATE components SET enabled = ? WHERE kind = 'opencode-plugin' AND pkg IN (SELECT pkg FROM packages WHERE scope_key = ? AND source_key = ?)").run(enabled, scopeKey, source!)
+        db.prepare("UPDATE packages SET desired_state = ?, updated_at = ? WHERE scope_key = ? AND source_key = ? AND materialization = 'link'").run(enabled ? "enabled" : "disabled", new Date().toISOString(), scopeKey, source!)
       }
       const state = { ...current, desiredState: action === "enable" || action === "rejoin" ? "enabled" as const : action === "disable" ? "disabled" as const : current.desiredState, removed: action === "remove" || action !== "rejoin" && current.removed }
       db.prepare("UPDATE native_source_bindings SET desired_state=?, removed=?, updated_at=? WHERE scope_key=? AND file=? AND kind=? AND entry=? AND target=?").run(state.desiredState, Number(state.removed), new Date().toISOString(), scopeKey, ref.file, ref.kind, ref.entry, ref.target ?? "")
@@ -48,4 +49,15 @@ export async function setNativeSourceState(scopeKey: string, ref: NativeFileRef,
 function bindings(db: Reader | Writer, scopeKey?: string): NativeFileState[] {
   const rows = scopeKey === undefined ? db.prepare("SELECT * FROM native_source_bindings ORDER BY rowid").all() : db.prepare("SELECT * FROM native_source_bindings WHERE scope_key = ? ORDER BY rowid").all(scopeKey)
   return rows.map(row => ({ file: String(row.file), kind: row.kind as NativeFileState["kind"], entry: String(row.entry), ...(row.target ? { target: String(row.target) } : {}), desiredState: row.desired_state === "enabled" ? "enabled" : "disabled", removed: row.removed === 1 }))
+}
+
+
+/** A linked plugin has one desired state in both the package and its native discovery binding. */
+export function setNativePluginPackageState(db: Writer, scopeKey: string, sourceKey: string, state: "enabled" | "disabled" | "removed") {
+  for (const row of db.prepare("SELECT target FROM native_source_bindings WHERE kind='plugin' AND scope_key=?").all(scopeKey)) {
+    const target = String(row.target)
+    const canonical = (() => { try { return realpathSync(target) } catch { return target } })()
+    if (canonical !== sourceKey) continue
+    db.prepare("UPDATE native_source_bindings SET desired_state=?, removed=CASE WHEN ?='disabled' THEN removed ELSE ? END, updated_at=? WHERE kind='plugin' AND scope_key=? AND target=?").run(state === "enabled" ? "enabled" : "disabled", state, Number(state === "removed"), new Date().toISOString(), scopeKey, target)
+  }
 }

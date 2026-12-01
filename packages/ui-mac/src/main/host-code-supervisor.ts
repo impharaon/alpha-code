@@ -1,3 +1,4 @@
+import { setNativePluginPackageState } from "./packages-store/native-sources"
 import { EXTENSIONS_CONSENT_VERSION } from "./codepuppy-ext-trust"
 import type { HostCodeRuntimeView, RuntimePluginRefusal, HostCodeResult } from "../shared/host-code"
 import type { PluginPackageV2 } from "@codepuppy/kernel"
@@ -295,10 +296,7 @@ export function createHostCodeSupervisor(deps: {
       engine.failed = Promise.resolve(decision)
       cleanNext = !engine.clean
       recoveryRequired = engine.clean
-      notify(
-        { purpose, generation, stage: engine.ready ? "post-ready" : "pre-ready", cause: "engine-exit" },
-        decision,
-      )
+      notify({ purpose, generation, stage: engine.ready ? "post-ready" : "pre-ready", cause: "engine-exit" }, decision)
     },
     plannedStop(purpose: EnginePurpose, generation: number): Promise<void> {
       const engine = engines.get(key(purpose, generation))
@@ -472,9 +470,7 @@ export function createHostCodeSupervisor(deps: {
               row.pkg!,
             )
             if (row.materialization === "link")
-              db.prepare(
-                "UPDATE native_source_bindings SET desired_state='enabled', removed=0, updated_at=? WHERE kind='plugin' AND scope_key=? AND target=?",
-              ).run(new Date(now()).toISOString(), row.scope_key!, row.source_key!)
+              setNativePluginPackageState(db, String(row.scope_key), String(row.source_key), "enabled")
             cleanNext = false
             recoveryRequired = false
             return {

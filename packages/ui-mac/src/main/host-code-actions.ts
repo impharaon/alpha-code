@@ -144,7 +144,8 @@ export function createHostCodeActions(deps: {
       schema: "codepuppy.plugin-package.v2",
       id: "local:native-" + sha256Hex(new TextEncoder().encode(target)).slice(0, 32),
       provider: "opencode",
-      name: ref.entry,
+      name: "native-" + sha256Hex(new TextEncoder().encode(target)).slice(0, 32),
+      presentation: { displayName: basename(target) },
       source: { kind: "folder", locator: target },
       entries: [
         {
@@ -214,7 +215,7 @@ export function createHostCodeActions(deps: {
           (pkg) => pkg.manifest.id === manifest.id && pkg.scopeKey === identity.scopeKey,
         )
         return {
-          name: manifest.name,
+          name: manifest.presentation?.displayName ?? manifest.name,
           sourceLabel: manifest.source.locator,
           revisionLabel:
             ("commit" in manifest.source ? manifest.source.commit : undefined) ??

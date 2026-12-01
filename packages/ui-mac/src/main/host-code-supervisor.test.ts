@@ -196,18 +196,42 @@ test("runtime view reports current checkpoints and policy refusal rather than de
 })
 
 // Integration: a clean restart may still contain other consented runtime packages.
-test.each(["exact", "process"] as const)("a %s failure in the clean generation quarantines its attempts and stops automatic recovery", async mode => {
-  const f = await fixture()
-  const first = await f.begin(await f.add())
-  await f.supervisor.settle("interactive", 1, { type: "host-code.settle", requestId: "first-failure", attemptId: first, phase: "load-failed", reason: "load-failed" })
-  f.supervisor.start("interactive", 2, () => {})
-  const request = await f.add("remaining")
-  const begun = await f.supervisor.begin("interactive", 2, request)
-  if (!begun.ok) throw Error(begun.code)
-  if (mode === "exact") await f.supervisor.settle("interactive", 2, { type: "host-code.settle", requestId: "clean-failure", attemptId: begun.attemptId, phase: "load-failed", reason: "reserved-id" })
-  if (mode === "process") await f.supervisor.onEngineFailed({ purpose: "interactive", generation: 2, stage: "pre-ready", cause: "engine-exit" })
-  expect(f.supervisor.requiresRecovery()).toBe(true)
-  expect(f.rows().find(row => row.package_id === request.packageId)?.trip_reason).toBe(mode === "exact" ? "reserved-id" : "engine-exit")
-  if (mode === "exact") expect(f.decisions).toEqual(["clean-restart", "recovery"])
-  expect(f.phases().every(row => row.phase === "failed")).toBe(true)
-})
+test.each(["exact", "process"] as const)(
+  "a %s failure in the clean generation quarantines its attempts and stops automatic recovery",
+  async (mode) => {
+    const f = await fixture()
+    const first = await f.begin(await f.add())
+    await f.supervisor.settle("interactive", 1, {
+      type: "host-code.settle",
+      requestId: "first-failure",
+      attemptId: first,
+      phase: "load-failed",
+      reason: "load-failed",
+    })
+    f.supervisor.start("interactive", 2, () => {})
+    const request = await f.add("remaining")
+    const begun = await f.supervisor.begin("interactive", 2, request)
+    if (!begun.ok) throw Error(begun.code)
+    if (mode === "exact")
+      await f.supervisor.settle("interactive", 2, {
+        type: "host-code.settle",
+        requestId: "clean-failure",
+        attemptId: begun.attemptId,
+        phase: "load-failed",
+        reason: "reserved-id",
+      })
+    if (mode === "process")
+      await f.supervisor.onEngineFailed({
+        purpose: "interactive",
+        generation: 2,
+        stage: "pre-ready",
+        cause: "engine-exit",
+      })
+    expect(f.supervisor.requiresRecovery()).toBe(true)
+    expect(f.rows().find((row) => row.package_id === request.packageId)?.trip_reason).toBe(
+      mode === "exact" ? "reserved-id" : "engine-exit",
+    )
+    if (mode === "exact") expect(f.decisions).toEqual(["clean-restart", "recovery"])
+    expect(f.phases().every((row) => row.phase === "failed")).toBe(true)
+  },
+)

@@ -1269,8 +1269,8 @@ export async function spawnLocalServer(
 
     const refreshTimeout = () => {
       clearTimeout(timeout)
-      if (!circuit) timeout = setTimeout(() => {
-        fail(new Error(`Sidecar did not become ready within ${SIDECAR_START_STALL_TIMEOUT}ms: ${sidecar}`))
+      timeout = setTimeout(() => {
+        fail(new Error(`Sidecar did not become ready within ${SIDECAR_START_STALL_TIMEOUT}ms: ${sidecar}`, { cause: "startup-stall" }))
       }, SIDECAR_START_STALL_TIMEOUT)
     }
 
@@ -1336,7 +1336,7 @@ export async function spawnLocalServer(
       credentialPublication = attachCredentialPublication({ table: () => credentialTable(options.userDataPath, credentialLog), post: (message) => child.postMessage(message) })
     }
   }).catch(async (error) => {
-    await circuit?.onEngineFailed({ purpose, generation, stage: "pre-ready", cause: "engine-exit" })
+    await circuit?.onEngineFailed({ purpose, generation, stage: "pre-ready", cause: error instanceof Error && error.cause === "startup-stall" ? "startup-stall" : "engine-exit" })
     terminate()
     throw error
   })
@@ -1391,7 +1391,7 @@ export async function spawnLocalServer(
         void pinnedFiles.dispose()
         connectorMain?.dispose()
         if (!circuit) { terminate(); return }
-        void circuit.plannedStop(purpose, generation).then(terminate).catch(error => getLogger()?.error("Planned engine stop could not be recorded", error))
+        void circuit.plannedStop(purpose, generation).finally(terminate).catch(error => getLogger()?.error("Planned engine stop could not be recorded", error))
       },
       projectConfigView: (directory: string) => projectConfigViews.request(directory),
       probeWrite: (directory: string) => writeProbes.request(directory),
@@ -1403,7 +1403,13 @@ export async function spawnLocalServer(
         connectorMain?.dispose()
         if (stopping) return stopping
         if (exited) return Promise.resolve()
-        stopping = (async () => { if (circuit) await circuit.plannedStop(purpose, generation); await requestSidecarStop({ postMessage: command => child.postMessage(command), kill: terminate }, exit.promise, purpose) })()
+        stopping = (async () => {
+          try {
+            if (circuit) await circuit.plannedStop(purpose, generation)
+          } finally {
+            await requestSidecarStop({ postMessage: command => child.postMessage(command), kill: terminate }, exit.promise, purpose)
+          }
+        })()
         return stopping
       },
   }

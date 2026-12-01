@@ -374,10 +374,10 @@ export function runtimePluginHost(): RuntimePluginHost | undefined
 只有 `purpose = "interactive"` 且该代有 `phase ∈ ('importing','active','healthy')` 的尝试时才进入熔断；否则走既有自愈。`healthy` 只证明启动稳定、用于第 6 项的重开恢复判定，不豁免当前代在 60 秒后发生的退出或卡死。
 
 1. **定责**：失败能唯一归属（`host-code.settle` 带的 `reason`：`load-failed`、`reserved-id`，含第 9 步的重复 id）⇒ 隔离该包，`trip_reason` 直接取 `reason`。进程退出（含 `exit(0)`）、就绪前停滞、心跳丢失不能定责 ⇒ 隔离本代**所有** `phase ∈ ('importing','active','healthy')` 的第三方包。提示「启动失败后已暂时停用」，不指控每个都是坏包。
-2. **先提交再重启**：同一事务把尝试标 failed、写 `tripped_at`/`trip_reason`、`crash_count + 1`，然后**至多一次**启动不含这些包的干净交互引擎；既有 respawn 入口消费这个结果，不与熔断器各开恢复循环。持久化失败 ⇒ 只用「全部第三方禁用」的快照启动。干净引擎仍失败 ⇒ 停止自动重启，进入既有 Recovery。
+2. **先提交再重启**：同一事务把尝试标 failed、写 `tripped_at`/`trip_reason`、`crash_count + 1`，然后**至多一次**启动不含这些包的干净交互引擎；既有 respawn 入口消费这个结果，不与熔断器各开恢复循环。持久化失败 ⇒ 只用「全部第三方禁用」的快照启动。干净引擎本身退出／停滞／心跳丢失 ⇒ 停止自动重启，进入既有 Recovery；其仍健康时的单包可定责 load-failed 只隔离该包，不把整个引擎转 Recovery。
 3. **心跳**：sidecar 主线程每 5 000 ms 发 `engine.heartbeat`；就绪后 main 30 000 ms 未收到 ⇒ 结束该代，`trip_reason = 'heartbeat-lost'`。就绪前沿用 60 秒启动停滞（P-07），`trip_reason = 'startup-stall'`。连续 60 000 ms 心跳正常 ⇒ 尝试升为 `healthy`。
 4. **睡眠不误判**：main 监听 `powerMonitor` 的 `suspend` 暂停心跳与启动停滞计时；`resume` 后给 30 000 ms 宽限再重新计时（就绪前的 60 秒从 resume 起重算）。
-5. **计划停止先标记**：所有 main 发起的停止 —— `killSidecar`、`catalog-liveness` 看门狗、凭据变化重启、宿主代码状态变化换代、退出应用 —— 在发送 kill **之前**把该代全部未闭合尝试（`importing` / `active` / `healthy`）标 `planned-stop`；该代随后的退出不计失败。重复退出消息按 `generation + attemptId` 去重；迟到的检查点不能清除隔离。
+5. **计划停止先标记**：所有 main 发起的停止 —— `killSidecar`、`catalog-liveness` 看门狗、凭据变化重启、宿主代码状态变化换代、退出应用 —— 在发送 kill **之前**把该代全部未闭合尝试（`importing` / `active` / `healthy`）标 `planned-stop`；记账成功后该代随后的退出不计失败；记账失败仍须 finally 终止子进程，并保守按非计划退出处理。重复退出消息按 `generation + attemptId` 去重；迟到的检查点不能清除隔离。
 6. **应用重开**：启动交互引擎前先把上一次运行遗留的 `importing`/`active` 尝试归为 `incomplete-start` 并隔离；明确排除 `healthy`，整应用被强制终止后重开不误隔离已稳定的插件，堵住 main 与引擎一起崩溃后的重开循环。
 7. **恢复**：隔离与授权、enabled 分开；时间流逝、重开、更新、改档位都不清除。恢复只经 `ext-host-code-recover`：`retry` 清该包 `tripped_at` 并允许一次尝试，失败立即重新隔离；`disable` / `uninstall` 沿列表原动作。政策 deny、未信任、缺授权仍须先满足，retry 不越权。
 

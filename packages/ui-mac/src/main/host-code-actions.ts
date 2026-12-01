@@ -1,3 +1,4 @@
+import { EXTENSIONS_CONSENT_VERSION } from "./codepuppy-ext-trust"
 import { canonicalJson, KERNEL_REVISION, pluginTreeDigest, sha256Hex, type PluginPackageV2 } from "@codepuppy/kernel"
 import { Host } from "@opencode/plugin/host"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs"
@@ -34,8 +35,8 @@ export function createHostCodeActions(deps: {
       identity.scopeKey &&
       !packagesStore().read((db) =>
         db
-          .prepare("SELECT 1 FROM project_trust WHERE scope_key = ? AND project_path = ? AND decision = 'trusted'")
-          .get(identity.scopeKey, identity.projectPath!),
+          .prepare("SELECT 1 FROM project_trust WHERE scope_key = ? AND project_path = ? AND decision = 'trusted' AND prompt_version = ?")
+          .get(identity.scopeKey, identity.projectPath!, EXTENSIONS_CONSENT_VERSION),
       )
     )
       throw new HostCodeFailure("project-untrusted")

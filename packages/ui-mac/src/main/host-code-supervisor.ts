@@ -292,10 +292,10 @@ export function createHostCodeSupervisor(deps: {
       }
       await trip([{ pkg: Number(attempt.pkg), attempt_id: request.attemptId }], request.reason)
       // An exact import/setup failure has already been attributed; preserve that reason through the exit.
-      const decision = engine.clean ? "recovery" : "clean-restart"
+      if (engine.clean) return
+      const decision = "clean-restart"
       engine.failed = Promise.resolve(decision)
-      cleanNext = !engine.clean
-      recoveryRequired = engine.clean
+      cleanNext = true
       notify({ purpose, generation, stage: engine.ready ? "post-ready" : "pre-ready", cause: "engine-exit" }, decision)
     },
     plannedStop(purpose: EnginePurpose, generation: number): Promise<void> {
@@ -313,7 +313,10 @@ export function createHostCodeSupervisor(deps: {
             ).run(generation)
           return { value: undefined, afterCommit: [] }
         },
-      )
+      ).catch(error => {
+        engine.planned = false
+        throw error
+      })
       return engine.stopping
     },
     closed(purpose: EnginePurpose, generation: number) {
@@ -527,7 +530,7 @@ export function createHostCodeSupervisor(deps: {
             : engine.ready && stamp >= resumeUntil && stamp - engine.lastBeat >= HOST_CODE_TIMING.heartbeatLost
               ? "heartbeat-lost"
               : undefined
-        if (cause) {
+        if (cause && engine.purpose === "interactive" && deps.store.read(db => attempts(db, engine.generation).length > 0)) {
           const failure: Failure = {
             purpose: engine.purpose,
             generation: engine.generation,

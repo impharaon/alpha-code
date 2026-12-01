@@ -134,7 +134,7 @@ import { initModerationKeywords, notifyModerationAuthChanged } from "./moderatio
 import { registerModerationIpcHandlers } from "./moderation-ipc"
 import { errorOutcome, initStartupTimeline, markStartupTimeline } from "./startup-timeline"
 import { awaitBootRenewalGrace, createAuthRenewalScheduler } from "./auth-renewal"
-import { armRespawnGenerationTerminal, createSidecarRespawnQueue, planUnhealthyForkRetry, type SidecarRespawnTrigger, createDeferredRespawn } from "./sidecar-lifecycle"
+import { createSidecarRespawnReadiness, armRespawnGenerationTerminal, createSidecarRespawnQueue, planUnhealthyForkRetry, type SidecarRespawnTrigger, createDeferredRespawn } from "./sidecar-lifecycle"
 import { armBootGenerationTerminal, createSidecarGenerationState, type SidecarGenerationState } from "./sidecar-generation"
 
 // Electron 应用名 = macOS 钥匙串 safeStorage 条目名的来源(`<应用名> Safe Storage` / `<应用名> Key`)。
@@ -1514,138 +1514,141 @@ const main = Effect.gen(function* () {
   // triggers in SidecarRespawnTrigger reach here (REQ-236 §2.6); token renewal hot-applies instead.
   const doRespawnSidecar = async (trigger: SidecarRespawnTrigger) => {
     if (quittingApp) return false
-    // #600:发出 recovering 之后必须恰好发布一个终态。终态生产者(armRespawnGenerationTerminal)
-    // 一经武装就独占发布权;它武装之前出错的路径由下面的 catch 兜住那唯一一个 failed。
-    let announcedGeneration: number | null = null
-    let terminal: Promise<boolean> | null = null
-    // REQ-236 `#1562`:credential-change 的 fork 没健康完成 ⇒ 经崩溃自愈同一阶梯排一次有界重试(planUnhealthyForkRetry)。
-    const retryUnhealthyFork = () => {
-      if (hostCodeSupervisor()?.requiresRecovery()) return
-      const plan = planUnhealthyForkRetry({ trigger, timerArmed: selfHealTimer !== null, selfHeal, now: Date.now() })
-      if (!plan) return
-      selfHeal = plan.state
-      if (plan.action === "give-up") {
-        writeLog("utility", "credential-change respawn keeps failing — self-heal gave up", { attempts: selfHeal.attempts }, "error")
-        return
+    const readiness = createSidecarRespawnReadiness(serverReady)
+    serverReady = readiness.ready
+    return readiness.settle(async () => {
+      // #600:发出 recovering 之后必须恰好发布一个终态。终态生产者(armRespawnGenerationTerminal)
+      // 一经武装就独占发布权;它武装之前出错的路径由下面的 catch 兜住那唯一一个 failed。
+      let announcedGeneration: number | null = null
+      let terminal: Promise<boolean> | null = null
+      // REQ-236 `#1562`:credential-change 的 fork 没健康完成 ⇒ 经崩溃自愈同一阶梯排一次有界重试(planUnhealthyForkRetry)。
+      const retryUnhealthyFork = () => {
+        if (hostCodeSupervisor()?.requiresRecovery()) return
+        const plan = planUnhealthyForkRetry({ trigger, timerArmed: selfHealTimer !== null, selfHeal, now: Date.now() })
+        if (!plan) return
+        selfHeal = plan.state
+        if (plan.action === "give-up") {
+          writeLog("utility", "credential-change respawn keeps failing — self-heal gave up", { attempts: selfHeal.attempts }, "error")
+          return
+        }
+        writeLog("utility", "credential-change respawn unhealthy — retry scheduled", { delayMs: plan.delayMs, attempt: selfHeal.attempts }, "warn")
+        selfHealTimer = setTimeout(() => {
+          selfHealTimer = null
+          void requestSidecarRespawn?.(trigger)
+        }, plan.delayMs)
       }
-      writeLog("utility", "credential-change respawn unhealthy — retry scheduled", { delayMs: plan.delayMs, attempt: selfHeal.attempts }, "warn")
-      selfHealTimer = setTimeout(() => {
-        selfHealTimer = null
-        void requestSidecarRespawn?.(trigger)
-      }, plan.delayMs)
-    }
-    try {
-      serverReady = Deferred.makeUnsafe<EngineConnection, unknown>()
-      logger.log("respawning sidecar", { reason: trigger })
-      const lockedSweep = ({
-        acquired: true as const,
-        outcome: sweepEngineConfigDanglingUnlocked({
-          phase: "respawn",
-          userDataPath: app.getPath("userData"),
-          engineDataPath: engineStorage.data,
-        }),
-      })
-      recordDanglingSweep("respawn", lockedSweep.outcome)
-      if (lockedSweep.outcome.enforcementGap.length > 0) {
-        logger.error("[req053-dangling-sweep] respawn enforcement gap — refusing this spawn", {
-          gap: lockedSweep.outcome.enforcementGap,
+      try {
+        logger.log("respawning sidecar", { reason: trigger })
+        const lockedSweep = ({
+          acquired: true as const,
+          outcome: sweepEngineConfigDanglingUnlocked({
+            phase: "respawn",
+            userDataPath: app.getPath("userData"),
+            engineDataPath: engineStorage.data,
+          }),
         })
+        recordDanglingSweep("respawn", lockedSweep.outcome)
+        if (lockedSweep.outcome.enforcementGap.length > 0) {
+          logger.error("[req053-dangling-sweep] respawn enforcement gap — refusing this spawn", {
+            gap: lockedSweep.outcome.enforcementGap,
+          })
+          return false
+        }
+        // `#982`: gap-free respawn sweep credits the next spawnLocalServer fork.
+        creditDanglingSweepForSpawn()
+        const spawnGen = ++sidecarGen
+        // REQ-236 §2.1-2(`#1562`):这次 fork 捕获的 token 代。只在**这次** fork 健康完成后交给
+        // markTokenGenerationApplied;失败、20 秒超时都不交,迟到完成的旧 fork 捕获的是旧代 ⇒ 不确认新代。
+        const forkTokenGeneration = getTokenGeneration()
+        // R1 Major3:先记账再发布 —— 反过来的话,recovering 发布自身抛出时 catch 认不出
+        // 「这一代已经宣告过」,补不上那个 failed。
+        announcedGeneration = spawnGen
+        publishSidecarGeneration({ status: "recovering", generation: spawnGen, reason: "structural" })
+        await killSidecar()
+        ensureLoopbackNoProxy()
+        useEnvProxy()
+        selfHeal = noteSpawn(selfHeal, Date.now())
+        const started = performance.now()
+        markStartupTimeline("main.sidecar.respawn.fork.start", { generation: spawnGen, reason: trigger })
+        applyAuthEnv() // Refresh app-filled preferred addresses before egress and bootstrap derivation.
+        const spawning = spawnLocalServer(hostname, port, password, {
+          userDataPath: app.getPath("userData"),
+          onStdout: (message) => writeLog("server", "stdout", { message }),
+          onStderr: (message) => writeLog("server", "stderr", { message }, "warn"),
+          onExit: (code) => { void handleSidecarExit(spawnGen, code).catch(error => logger.error("Engine failure reconciliation failed", error)) },
+          timelineContext: "respawn",
+          generation: spawnGen,
+          codepuppySidecar,
+          connectorWorkspace,
+          fenceRun: fenceWorkspaces, // INT-safety R3: this run's writable history carries into the next generation
+          // DESIGN-stored-credentials-fence §4.2:引擎拉取凭据表超时 / 主进程读不出表 ⇒ 既有的 credential-change 重启
+          requestRespawn: (trigger) => credentialRespawn.request(trigger),
+        })
+        void spawning.then(
+          () =>
+            markStartupTimeline("main.sidecar.respawn.fork.end", {
+              durationMs: performance.now() - started,
+              generation: spawnGen,
+              reason: trigger,
+              outcome: "ok",
+            }),
+          (error) =>
+            markStartupTimeline("main.sidecar.respawn.fork.end", {
+              durationMs: performance.now() - started,
+              generation: spawnGen,
+              reason: trigger,
+              outcome: errorOutcome(error),
+            }),
+        )
+        // #600:recovering 已发出 ⇒ 终态生产者立刻武装(与 boot 的 armBootGenerationTerminal 同构),
+        // spawn 在返回 health 之前失败 / 健康失败 / 20s 超时 三条路各发布恰好一个 failed,
+        // 健康通过发布恰好一个 ready。旧接线只在 healthy 时发 ready,另两条路让 generation
+        // 永久停在 recovering,而 renderer 探不出一个不存在的 sidecar。
+        terminal = armRespawnGenerationTerminal({
+          generation: spawnGen,
+          spawning,
+          timeoutMs: 20000,
+          publish: publishSidecarGeneration,
+          logError: (message) => logger.error(message),
+        })
+        // R1 Major3:spawn reject 时下面的 await 直接跳到 catch,没人再 await terminal ——
+        // 挂一个吞异常的守卫,任何情况下都不会留下 unhandled rejection(main 进程有退出风险)。
+        void terminal.catch(() => {})
+        const { listener, injectionFailure } = await spawning
+        server = listener
+        armEngineRunawayMeter(spawnGen)
+         // #408:respawn = 新会话,grant 恒从空集开始
+        // B5 验收②:未健康不 reload —— reload 进死后端只会白屏(REQ-014 同族),留旧 renderer 状态。
+        const healthy = await terminal
+        if (healthy) {
+          markTokenGenerationApplied(forkTokenGeneration)
+          Effect.runSync(Deferred.succeed(readiness.ready, { url, username: "opencode", password }))
+        }
+        else retryUnhealthyFork()
+        // #564:respawn 侧与 boot 同判据 —— 只有健康且注入完好才武装 catalog-liveness 看门狗。
+        if (healthy && !injectionFailure && spawnGen === sidecarGen) armCatalogLivenessWatchdog(spawnGen)
+        if (healthy && mainWindow && !mainWindow.isDestroyed()) {
+          markStartupTimeline("main.renderer.reload", {
+            candidate: "C",
+            count: ++rendererReloadCount,
+            trigger: "sidecar-respawn",
+          })
+          mainWindow.webContents.reload()
+          logger.log("sidecar respawned + renderer reloaded")
+        }
+        return healthy
+      } catch (error) {
+        Effect.runSync(Deferred.failSync(readiness.ready, () => error))
+        logger.error("sidecar respawn failed", error)
+        // 终态生产者已武装 ⇒ 由它发布(spawn reject 也走那条路);尚未武装但已发出 recovering ⇒
+        // 这里补上那唯一一个 failed,绝不让 generation 停在 recovering。
+        if (announcedGeneration !== null && !terminal)
+          publishSidecarGeneration({ status: "failed", generation: announcedGeneration, reason: "structural" })
+        // fork 在子进程起来之前就失败(spawn reject)也走这里:server 仍为 null,handleSidecarExit 不会接手。
+        if (announcedGeneration !== null) retryUnhealthyFork()
         return false
       }
-      // `#982`: gap-free respawn sweep credits the next spawnLocalServer fork.
-      creditDanglingSweepForSpawn()
-      const spawnGen = ++sidecarGen
-      // REQ-236 §2.1-2(`#1562`):这次 fork 捕获的 token 代。只在**这次** fork 健康完成后交给
-      // markTokenGenerationApplied;失败、20 秒超时都不交,迟到完成的旧 fork 捕获的是旧代 ⇒ 不确认新代。
-      const forkTokenGeneration = getTokenGeneration()
-      // R1 Major3:先记账再发布 —— 反过来的话,recovering 发布自身抛出时 catch 认不出
-      // 「这一代已经宣告过」,补不上那个 failed。
-      announcedGeneration = spawnGen
-      publishSidecarGeneration({ status: "recovering", generation: spawnGen, reason: "structural" })
-      await killSidecar()
-      ensureLoopbackNoProxy()
-      useEnvProxy()
-      selfHeal = noteSpawn(selfHeal, Date.now())
-      const started = performance.now()
-      markStartupTimeline("main.sidecar.respawn.fork.start", { generation: spawnGen, reason: trigger })
-      applyAuthEnv() // Refresh app-filled preferred addresses before egress and bootstrap derivation.
-      const spawning = spawnLocalServer(hostname, port, password, {
-        userDataPath: app.getPath("userData"),
-        onStdout: (message) => writeLog("server", "stdout", { message }),
-        onStderr: (message) => writeLog("server", "stderr", { message }, "warn"),
-        onExit: (code) => { void handleSidecarExit(spawnGen, code).catch(error => logger.error("Engine failure reconciliation failed", error)) },
-        timelineContext: "respawn",
-        generation: spawnGen,
-        codepuppySidecar,
-        connectorWorkspace,
-        fenceRun: fenceWorkspaces, // INT-safety R3: this run's writable history carries into the next generation
-        // DESIGN-stored-credentials-fence §4.2:引擎拉取凭据表超时 / 主进程读不出表 ⇒ 既有的 credential-change 重启
-        requestRespawn: (trigger) => credentialRespawn.request(trigger),
-      })
-      void spawning.then(
-        () =>
-          markStartupTimeline("main.sidecar.respawn.fork.end", {
-            durationMs: performance.now() - started,
-            generation: spawnGen,
-            reason: trigger,
-            outcome: "ok",
-          }),
-        (error) =>
-          markStartupTimeline("main.sidecar.respawn.fork.end", {
-            durationMs: performance.now() - started,
-            generation: spawnGen,
-            reason: trigger,
-            outcome: errorOutcome(error),
-          }),
-      )
-      // #600:recovering 已发出 ⇒ 终态生产者立刻武装(与 boot 的 armBootGenerationTerminal 同构),
-      // spawn 在返回 health 之前失败 / 健康失败 / 20s 超时 三条路各发布恰好一个 failed,
-      // 健康通过发布恰好一个 ready。旧接线只在 healthy 时发 ready,另两条路让 generation
-      // 永久停在 recovering,而 renderer 探不出一个不存在的 sidecar。
-      terminal = armRespawnGenerationTerminal({
-        generation: spawnGen,
-        spawning,
-        timeoutMs: 20000,
-        publish: publishSidecarGeneration,
-        logError: (message) => logger.error(message),
-      })
-      // R1 Major3:spawn reject 时下面的 await 直接跳到 catch,没人再 await terminal ——
-      // 挂一个吞异常的守卫,任何情况下都不会留下 unhandled rejection(main 进程有退出风险)。
-      void terminal.catch(() => {})
-      const { listener, injectionFailure } = await spawning
-      server = listener
-      armEngineRunawayMeter(spawnGen)
-       // #408:respawn = 新会话,grant 恒从空集开始
-      // B5 验收②:未健康不 reload —— reload 进死后端只会白屏(REQ-014 同族),留旧 renderer 状态。
-      const healthy = await terminal
-      if (healthy) {
-        markTokenGenerationApplied(forkTokenGeneration)
-        Effect.runSync(Deferred.succeed(serverReady, { url, username: "opencode", password }))
-      }
-      else retryUnhealthyFork()
-      // #564:respawn 侧与 boot 同判据 —— 只有健康且注入完好才武装 catalog-liveness 看门狗。
-      if (healthy && !injectionFailure && spawnGen === sidecarGen) armCatalogLivenessWatchdog(spawnGen)
-      if (healthy && mainWindow && !mainWindow.isDestroyed()) {
-        markStartupTimeline("main.renderer.reload", {
-          candidate: "C",
-          count: ++rendererReloadCount,
-          trigger: "sidecar-respawn",
-        })
-        mainWindow.webContents.reload()
-        logger.log("sidecar respawned + renderer reloaded")
-      }
-      return healthy
-    } catch (error) {
-      Deferred.failSync(serverReady, () => error)
-      logger.error("sidecar respawn failed", error)
-      // 终态生产者已武装 ⇒ 由它发布(spawn reject 也走那条路);尚未武装但已发出 recovering ⇒
-      // 这里补上那唯一一个 failed,绝不让 generation 停在 recovering。
-      if (announcedGeneration !== null && !terminal)
-        publishSidecarGeneration({ status: "failed", generation: announcedGeneration, reason: "structural" })
-      // fork 在子进程起来之前就失败(spawn reject)也走这里:server 仍为 null,handleSidecarExit 不会接手。
-      if (announcedGeneration !== null) retryUnhealthyFork()
-      return false
-    }
+    })
   }
   // 单飞 + 一轮排队合并(排队期间的请求由同一次 follow-up fork 覆盖)。
   const respawnSidecar = createSidecarRespawnQueue(doRespawnSidecar)

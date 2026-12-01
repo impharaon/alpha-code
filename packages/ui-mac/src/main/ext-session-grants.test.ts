@@ -148,11 +148,11 @@ describe("授予(fail-closed 校验链)", () => {
     expect((await grantSessionGrant(grantInput(), depsOf())).ok).toBe(true)
   })
 
-  test("an uncurated listing never supplies a verified catalog installed record", async () => {
+  test("an uncurated V2 listing refuses session grants and points to regular enable", async () => {
     await seedRecord({ curated: false })
-    const result = await grantSessionGrant(grantInput(), depsOf())
+    const result = await grantSessionGrant(grantInput(), depsOf({ resolveEntry: async () => null }))
     expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.reason).toContain("no installed global catalog record")
+    if (!result.ok) { expect(result.reason).toContain("uncurated"); expect(result.reason).toContain("regular enable channel") }
   })
 
   test("已装 labs mcp + 已验 catalog 同身份 → ok;grant 携 directory 且入登记处;账本 desiredState 不动", async () => {
@@ -316,7 +316,7 @@ describe("授予(fail-closed 校验链)", () => {
     await seedRecord()
     const r = await grantSessionGrant(grantInput(), depsOf({ resolveEntry: async () => null }))
     expect(r.ok).toBe(false)
-    if (!r.ok) expect(r.reason).toContain("not resolvable from the verified catalog")
+    if (!r.ok) expect(r.reason).toContain("regular enable channel")
   })
 
   test("身份四元组失配(装 1.0.0,catalog 2.0.0)→ 拒", async () => {

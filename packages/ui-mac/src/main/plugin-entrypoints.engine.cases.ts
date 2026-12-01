@@ -1,3 +1,4 @@
+import { catalogFixture } from "../../test-fixtures/catalog-v2/fixture"
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
@@ -144,7 +145,7 @@ beforeAll(async () => {
   const advisory = await import("./ext-advisory-gate")
   mock.module("./ext-advisory-gate", () => ({ ...advisory, makeAdvisoryGate: () => () => ({ allowed: true }) }))
   const remote = await import("./remote-catalog")
-  mock.module("./remote-catalog", () => ({ ...remote, readCachedCatalog: () => null, refreshRemoteCatalog: async () => remote.evaluateRemoteCatalogPackages({ source: "remote", catalog: { version: "bc5", entries: [], packages: [] }, version: "bc5", fetchedAt: provenance.fetchedAt, via: "channel-dev", channel: "dev", snapshotDigest: "b".repeat(64) }) }))
+  mock.module("./remote-catalog", () => ({ ...remote, readCachedCatalog: () => null, refreshRemoteCatalog: async () => remote.evaluateRemoteCatalogPackages({ source: "remote", catalog: catalogFixture(), version: "bc5", fetchedAt: provenance.fetchedAt, via: "channel-dev", channel: "dev", snapshotDigest: "b".repeat(64) }) }))
   const processPort = process as unknown as { parentPort: unknown }
   processPort.parentPort = {
     on: (_event: string, listener: (event: { data: unknown }) => void) => listeners.add(listener),

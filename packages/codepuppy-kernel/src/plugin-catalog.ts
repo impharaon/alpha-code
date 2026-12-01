@@ -17,7 +17,10 @@ export type CatalogDecodeResult =
 
 /** Channel signature, exact payload bytes and target.catalogVersion are checked by the channel consumer. */
 export function decodePluginCatalogV2(input: unknown, kernelRevision = KERNEL_REVISION): CatalogDecodeResult {
-  try { return decode(input, kernelRevision) } catch { return { ok: false, errors: [{ code: "schema", path: "", detail: "Invalid catalog value" }] } }
+  try {
+    const value = input instanceof Uint8Array ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(input)) : input
+    return decode(value, kernelRevision)
+  } catch { return { ok: false, errors: [{ code: "schema", path: "", detail: "Invalid catalog value" }] } }
 }
 
 function decode(input: unknown, kernelRevision: number): CatalogDecodeResult {

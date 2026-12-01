@@ -1,5 +1,5 @@
 import { isSourceCommandFailure } from "../../shared/plugin-install"
-import { UNAVAILABLE_PLUGIN_HOOKS } from "../../shared/host-extension-package-contract/plugin-hook-events"
+import { UNAVAILABLE_PLUGIN_HOOKS } from "@codepuppy/kernel/plugin-hook-events"
 import type { PluginSourceIdV1 } from "../../main/plugin-sources"
 import type {
   CatalogPackageActionKindV1,
@@ -8,7 +8,7 @@ import type {
   CatalogPackageVerdictV1,
   CatalogPackageViewV1,
 } from "../../shared/catalog-package-view"
-import type { PackageComponentSkipReasonV1 } from "../../shared/host-extension-package-contract/decoder"
+import type { PackageComponentSkipReasonV1 } from "../../shared/catalog-package-view"
 import type { InstalledPackageV1 } from "../../preload/types"
 import type { LanguageServerStateV1 } from "../../main/codepuppy-sidecar-messages"
 import type { NotRunningReasonV1 } from "../../shared/package-admission"
@@ -216,3 +216,16 @@ export function pluginSourceFailureKey(reason: Extract<import("../../main/plugin
 export function packageComponentEntries<T extends { kind: string }>(items: readonly T[]): T[] {
   return items.filter(item => item.kind !== "bundle")
 }
+
+/** Secret IDs are local to their canonical V2 package. */
+export function packageSecretKind(packageId: string, secretId: string): "sqlite" | "github" | "token" {
+  if (packageId === "package:dbhub-readonly" && secretId === "DSN") return "sqlite"
+  if (packageId === "package:github-official" && secretId === "GITHUB_PERSONAL_ACCESS_TOKEN") return "github"
+  return "token"
+}
+
+export const packageSupportTierKey = (tier: NonNullable<CatalogPackageViewV1["ownership"]>["supportTier"]) => ({
+  "first-party": "codepuppy.ext.supportFirstParty",
+  curated: "codepuppy.ext.supportCurated",
+  community: "codepuppy.ext.supportCommunity",
+} as const)[tier]

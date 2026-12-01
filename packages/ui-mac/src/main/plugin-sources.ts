@@ -18,7 +18,7 @@ export type SourceStatusV1 =
   | { source: PluginSourceIdV1; status: "ok"; matched: number; skipped: number }
   | { source: PluginSourceIdV1; status: "failed"; reason: "network" | "http" | "format"; detail: string }
 export type CandidateV1 = {
-  id: string; source: PluginSourceIdV1; name: string; displayName: string; description: string; kind: "plugin" | "mcp"
+  id: string; source: PluginSourceIdV1; name: string; displayName: string; description: string; kind: "plugin" | "mcp" | "skill" | "agent"
   sameAs?: string
   installed?: { packageId: string; enabled: boolean }
   publisher?: { kind: "github"; account: string } | { kind: "domain"; domain: string }
@@ -876,7 +876,7 @@ function pax(bytes: Uint8Array): Record<string, string> {
 
 
 /** A hint from the same metadata authority as source discovery; unavailable metadata never pins a command. */
-export async function suggestPluginVersion(entry: Extract<import("../shared/host-extension-package-contract/plugin-package").Entry, { kind: "mcp" }>, request: (url: string, init?: RequestInit) => Promise<Response> = fetch) {
+export async function suggestPluginVersion(entry: Extract<import("@codepuppy/kernel").EntryV2, { kind: "mcp" }>, request: (url: string, init?: RequestInit) => Promise<Response> = fetch) {
   if (entry.transport !== "stdio" || !entry.floatingVersion) return
   const launcher = entry.command[0]?.[0]
   if (launcher !== "npx" && launcher !== "uvx") return

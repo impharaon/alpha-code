@@ -69,11 +69,11 @@ test.skipIf(!platform)("main answers the sidecar host with this authority's asse
   const f = await fixture()
   const authority = forkLauncherAuthority(f.input)!
   const card = { id: "mcp:git", type: "mcp", name: "git", displayName: "Git", description: "", source: "official", category: "dev", version: "1.0.0", installSpec: { kind: "mcp", mcpType: "local", command: ["uvx", "mcp-server-git"], runtimeDep: ["uv", "git", "docker-for-this-test"] } } as CatalogEntry
-  await seedInstalledPackage({ id: "mcp:git", kind: "mcp", name: "git", version: "1.0.0", origin: "catalog", leaf: { type: "local", command: ["uvx", "mcp-server-git"] } }, currentUserData)
+  await seedInstalledPackage({ id: "mcp:git", kind: "mcp", name: "git", version: "1.0.0", presentation: { runtimeDep: "uv, git, docker-for-this-test" }, origin: "catalog", leaf: { type: "local", command: ["uvx", "mcp-server-git"] } }, currentUserData)
 
   const launches = createConnectorLaunchState("2", { retry: async () => ({ ok: true }), diagnostic: async () => ({ ok: false, error: "unavailable" }), openNetworkApproval: async () => ({ ok: false, error: "unavailable" }), chooseWorkspace: async () => ({ ok: false, error: "unavailable" }) })
   let toSidecar: (message: unknown) => void = () => {}
-  const main = openConnectorLaunchMain({ sidecarGeneration: "2", authority, launches, catalogs: () => [{ entries: [card], version: "catalog-1" }], proxyPort: 4433, post: (message) => queueMicrotask(() => toSidecar(structuredClone(message))) })
+  const main = openConnectorLaunchMain({ sidecarGeneration: "2", authority, launches, proxyPort: 4433, post: (message) => queueMicrotask(() => toSidecar(structuredClone(message))) })
   const sidecar = createConnectorLaunchSidecarHost({ sidecarGeneration: "2", launchers: structuredClone(authority.environment), post: (message) => queueMicrotask(() => main.receive(structuredClone(message))) })
   toSidecar = (message) => void sidecar.receive(message)
   try {
@@ -114,7 +114,7 @@ test("main's secret facts refine only an unclassified failure", async () => {
   expect(connectorSecretNeed("github")).toMatchObject({fields:["GITHUB_PERSONAL_ACCESS_TOKEN"]})
   const f = await fixture()
   const launches = createConnectorLaunchState("2", { retry: async () => ({ ok: true }), diagnostic: async () => ({ ok: false, error: "unavailable" }), openNetworkApproval: async () => ({ ok: false, error: "unavailable" }), chooseWorkspace: async () => ({ ok: false, error: "unavailable" }) })
-  const main = openConnectorLaunchMain({ sidecarGeneration: "2", authority: forkLauncherAuthority(f.input)!, launches, catalogs: () => [], proxyPort: undefined, post: () => {} })
+  const main = openConnectorLaunchMain({ sidecarGeneration: "2", authority: forkLauncherAuthority(f.input)!, launches, proxyPort: undefined, post: () => {} })
   const failed = (server: string, failure: object) => ({ type: "codepuppy.connector-launch.changed", snapshot: { identity: { directory: f.root, server, attempt: `a-${server}` }, sidecarGeneration: "2", sequence: 1, state: { phase: "failed", failure, diagnostic: `a-${server}` } } })
   main.receive(failed("github", { kind: "unknown", detail: "401 Bad credentials" }))
   main.receive(failed("fetch", { kind: "download", detail: "ECONNREFUSED" }))

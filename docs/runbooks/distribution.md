@@ -80,12 +80,13 @@ beta/prod 签名包在 `beforePack` 开始时会先 fetch 并核对:有未提交
 #    b. CDP 截图关键屏(首页/会话/模型卡/composer/时间线)对上一版基线肉眼比对(visual-verify-required)
 #    上游 sync 后未做过 a+b 的树,禁止打 tag。
 
-# ①′ 刷新内置 catalog 快照(REQ-046):cd packages/ui-mac && node scripts/sync-catalog-snapshot.mjs
-#    (拉已发布 catalog + 验签 + 字节快照;codepuppy-catalog.json 禁手编 —— 单测守卫,手编即红。
-#     上架/撤架条目一律在 alpha-web catalog-src 操作,联网用户即时生效,发版只是刷新离线底座。)
-# ①′′ 刷新随包 extension seed(REQ-102):node scripts/sync-extension-seed.mjs
-#    (同样走 trust→stable→payload 全链验签,并与上一步 catalog 字节互钉;resources/extension-seed 禁手编。
-#     离线演练可用 --from-dir <alpha-web checkout>,但仍必须验签。脚本连跑两次后 git diff 必须不再变化。)
+# ①′ 刷新签名 V2 离线目录:cd packages/ui-mac && bun scripts/sync-catalog-snapshot.mjs
+#    离线校验: bun scripts/sync-catalog-snapshot.mjs --from-dir <目录发布方 checkout 或导出根>
+#    输入必须包含 public/catalog/v2 的 trust、snapshot、stable、advisories、签名及指针载荷。
+#    未构建的 checkout 先按目录发布方的 catalog-publish build 流程导出签名代，再传导出根；脚本不重签。
+#    resources/catalog-v2/snapshot.json 保存原签名字节；元信息在 codepuppy-catalog.snapshot.json，均禁止手编。
+#    first-party 包由 resources/bundled-packages 的规范声明经内核 bundled 适配器读取 appResources。
+#    extension seed 与独立 extension-package vendor lock 已退役。清除 cache/ 不清除 state/packages.db 的防回滚基线。
 # ① 版本号:改 packages/ui-mac/package.json 的 "version"(语义真源;About/崩溃屏/updater 都读它)
 #    例:0.1.19 → 0.1.20。用真实 semver,别回 0.0.0。
 # ①a 同一个字面量还被抄在**另外三处**,必须同批抬(`#1255`:0.1.10 那次只抬了真源,于是两条
@@ -300,6 +301,7 @@ Word / Excel / PowerPoint / PDF 四个文档工具的命令是 `<Resources>/offi
   的 dropped / excluded。用户可见代价(如实披露,基线 §五 子票 4):围栏内 set-ID 二进制(`ps` / `top` …)
   不可 exec;登录 shell 写 `$HOME` 下 rc 产物(`.zcompdump` 等)会静默不落盘;非 zsh 用户的 history 文件不在可写集。
   用户打开的**新**文件夹要到下次启动才可写(启动时取并集,U2 裁决)。
+- 定制中心故障呈现：扩展视图返回警告或安装记录读取失败时，页面顶部显示列表可能不完整的提示；其余页签仍可浏览，读取恢复后提示消失。
 - 验证清单(每次签名发版):stapler validate + spctl ✓ → 启动 → 终端(WASM+PTY)→ diff → 流式会话 → 定制中心 → 登录/账户 → 更新器检查 → **进程围栏**(引擎起来 = 围栏装上了;在项目外写一个文件必须 `operation not permitted`,项目内落盘)。
 - Code Puppy 契约 RC-L3:`packaged app rejects a token whose purpose does not match the route as a visible auth failure`。本项须在真实 packaged executable 上执行并把证据落 `docs/verification/`;#224 只提供 fixture、运行时断言与持久 `role=alert` 边界,不代跑打包。
 - **CAS GC worker(REQ-102 #367,L3 项;裁决 Q6 —— bench 总耗时不能证明 main 占用,须按下列五步)**:

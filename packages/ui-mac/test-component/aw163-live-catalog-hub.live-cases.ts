@@ -91,7 +91,7 @@ const extensions = {
     sessionGrants: [],
     sessionLink: {},
     // `#1529`:三档状态行(生产 store 恒有这一键;替身缺它,详情页读不到就当没有)。
-    hubRows: [],
+    hubRows: [], hubWarnings: [],
     ready: true,
     error: false,
   },

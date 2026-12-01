@@ -214,7 +214,7 @@ function packageRowsFor(views: CatalogPackageViewV1[], rows: HubViewRow[], graph
 
 /** REQ-235 的目录预留金额只作说明,沿用云表单文案;不是最终报价。 */
 function priceNoteFor(view: CatalogPackageViewV1 | undefined) {
-  return view?.cloud
+  return view?.cloud && "holdUsd" in view.cloud
     ? `预留 US$${view.cloud.holdUsd.toFixed(2)},按实际用量结算;失败时已产生的费用仍会结算。`
     : undefined
 }

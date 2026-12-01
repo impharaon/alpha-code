@@ -1,0 +1,48 @@
+{
+  "fields": [
+    {
+      "control": "textarea",
+      "help": "What to generate.",
+      "label": "Request",
+      "maxChars": 4000,
+      "minChars": 1,
+      "name": "prompt",
+      "required": true
+    },
+    {
+      "control": "text",
+      "label": "Title",
+      "maxChars": 120,
+      "name": "title",
+      "required": false
+    },
+    {
+      "control": "select",
+      "default": "plain",
+      "label": "Style",
+      "name": "style",
+      "options": [
+        {
+          "label": "Plain",
+          "value": "plain"
+        },
+        {
+          "label": "Rich",
+          "value": "rich"
+        }
+      ],
+      "required": true
+    }
+  ],
+  "fixed": [
+    {
+      "name": "format",
+      "value": "html"
+    }
+  ],
+  "holdUsd": 1,
+  "pipelineKind": "example-generate",
+  "upstreamData": [
+    "Sends the request, title and style you enter."
+  ]
+}

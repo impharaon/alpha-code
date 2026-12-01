@@ -1,4 +1,3 @@
-import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { readFileSync } from "node:fs"
 import { isLaunchSnapshot, type ConnectorLaunchMainMessage, type LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
 import { connectorSecretNeed } from "./connector-secret-needs"
@@ -41,8 +40,6 @@ export function openConnectorLaunchMain(input: {
   sidecarGeneration: string
   authority: NonNullable<ReturnType<typeof forkLauncherAuthority>>
   launches: Pick<ReturnType<typeof createConnectorLaunchState>, "changed">
-  /** Local signed cache and bundled catalog; a start never waits for the network. */
-  catalogs: () => readonly { entries: readonly CatalogEntry[]; version: string }[]
   /** The policy proxy port of this generation; undefined where no proxy runs (no attribution, the inherited environment). */
   proxyPort: number | undefined
   /** Main's package/secret facts for a server (connectorSecretNeed); they refine only an unclassified failure. */
@@ -58,7 +55,7 @@ export function openConnectorLaunchMain(input: {
     resolveAssets: () => input.authority.resolveAssets(),
     runtimeDependencies: connectorRuntimeDependencyReader({
       installed: async (identity) =>
-        installedConnectorDeclaration({ identity, catalogs: input.catalogs }),
+        installedConnectorDeclaration({ identity }),
       environment: hostProgramEnvironment,
     }),
     beginEgress: async (identity) => {

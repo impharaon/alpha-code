@@ -1,19 +1,15 @@
-import { canonicalJson, sha256Hex } from "@codepuppy/kernel"
+import { canonicalJson, canonicalJsonBytes, sha256Hex, type EntryV2 } from "@codepuppy/kernel"
 import { existsSync } from "node:fs"
 import { isAbsolute } from "node:path"
+import type { DecodedCatalog } from "./catalog-channels"
 import type { PackageAdmissionAuthorizationV1, PackageAdmissionBindingV1, PackageAdmissionPreviewV1, PackageAuthorizationResultV1, PackageActionResultV1 } from "../shared/package-admission"
-import { isSafeCapability, MANIFEST_CAPABILITIES, type CapabilityDiffWire, type TxStageNonAuthorizeWire } from "../shared/ext-capability-authorization"
-import type { PackageComponentSkipReasonV1, PackageSupportedComponentV1 } from "../shared/host-extension-package-contract/decoder"
-import type { PackageAcceptedComponentV1, PackageInstallabilityDeps } from "./package-installability"
-import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
-import { evaluatePackageSecretSubmissionV1 } from "../shared/package-secret-prerequisite"
-import { evaluatePackageConnectionPrerequisiteV1, packageConnectionReferenceV1, type PackageConnectionReferenceV1 } from "../shared/package-codepuppy-connection"
-import { lookupCodePuppyConnectionHandlerV1, CODEPUPPY_CONNECTION_HANDLERS_V1 } from "./codepuppy-connection-handlers"
-import { probePackageMcpOauthPrerequisiteV1, type PackageMcpOauthEngineV1 } from "./package-mcp-oauth"
-import { readCodePuppyConnectionRecordsV1, type CodePuppyConnectionStoreScope } from "./codepuppy-connection-store"
+import { capabilitiesForCatalogEntry, isSafeCapability, MANIFEST_CAPABILITIES, type CapabilityDiffWire, type TxStageNonAuthorizeWire } from "../shared/ext-capability-authorization"
+import type { PackageInstallabilityDeps } from "./package-installability"
+import type { CatalogPackageViewV1, PackageComponentSkipReasonV1 } from "../shared/catalog-package-view"
+import type { PackageMcpOauthEngineV1 } from "./package-mcp-oauth"
 import type { AdvisoryGate } from "./ext-advisory-gate"
 import { packageView, installedPackages } from "./packages-store/queries"
-import { acceptedCatalogPackage, prepareCatalogPackage, commitCatalogPackage, type PackageAssetRefV1 } from "./packages-store/catalog"
+import { prepareCatalogPackage, commitCatalogPackage, type PackageAssetRef } from "./packages-store/catalog"
 import { savePackageConfiguration } from "./packages-store/configuration"
 import { packagesStore } from "./packages-store/service"
 import { pluginOptionAuthorization, pluginVersionAuthorization } from "./plugin-package-config"
@@ -32,17 +28,16 @@ type IntentScope = { scope: "global" } | { scope: "project"; projectDir: string 
 type PackageGrants = { secrets?: Record<string, string>; env?: Record<string, string>; workspace?: string; cnMirror?: boolean }
 type PackageIntent = { catalogId: string; scope: IntentScope; attemptId: string; grants?: PackageGrants; authorization?: PackageAdmissionAuthorizationV1 }
 export type PackageAdmissionDeps = {
-  loadVerifiedCatalog(): Promise<{ source: "none"; error?: string } | { source: "remote" | "cache" | "bundled"; catalog: unknown; snapshotDigest?: string }>
+  loadVerifiedCatalog(): Promise<{ source: "none"; error?: string } | { source: "remote" | "cache" | "bundled"; catalog: DecodedCatalog; snapshotDigest?: string }>
   root(): string
   userDataPath: string
   advisoryGate: AdvisoryGate
   installability?: PackageInstallabilityDeps
-  fetchAsset?: (ref: PackageAssetRefV1) => Promise<Uint8Array>
+  fetchAsset?: (ref: PackageAssetRef) => Promise<Uint8Array>
   mcpOauthEngine?: PackageMcpOauthEngineV1
   versionSuggestion?: typeof suggestPluginVersion
   now?: () => Date
 }
-type PreparedPackage = { components: { accepted: PackageAcceptedComponentV1 }[] }
 export type PackageAdmissionOutcome =
   | {
       ok: true
@@ -87,41 +82,39 @@ export type PackageAdmissionOutcome =
     }
 
 
-export function packageAuthorizationCapabilitiesV1(component: PackageSupportedComponentV1): string[] { return component.profileId === "cloud" ? ["cloud:dispatch"] : component.capabilities }
-type PreparedCatalog = Awaited<ReturnType<typeof prepareCatalogPackage>>
-const digest = (value: unknown) => sha256Hex(new TextEncoder().encode(canonicalJson(value)))
-const componentKind = (component: PackageAcceptedComponentV1): PackageChildKindV1 => component.component.profileId === "plugin-package" ? "bundle" : component.component.profileId.startsWith("mcp-") ? "mcp" : component.component.profileId as PackageChildKindV1
-const componentName = (component: PackageAcceptedComponentV1) => component.component.id.slice(component.component.id.indexOf(":") + 1)
-const componentKey = (component: PackageAcceptedComponentV1) => componentKind(component) + "--" + componentName(component)
-async function prepare(catalogId: string, deps: PackageAdmissionDeps) {
+
+type PreparedCatalog = Awaited<ReturnType<typeof prepareCatalogPackage>> & { snapshotDigest: string }
+const digest = (value: unknown) => sha256Hex(canonicalJsonBytes(value))
+const componentKind = (entry: EntryV2): PackageChildKindV1 => entry.kind === "skill" || entry.kind === "agent" || entry.kind === "command" || entry.kind === "mcp" || entry.kind === "cloud" ? entry.kind : "bundle"
+const componentKey = (entry: EntryV2) => componentKind(entry) + "--" + entry.sourceName
+export function packageAuthorizationCapabilitiesV1(entry: EntryV2): string[] {
+  return capabilitiesForCatalogEntry({ type: entry.kind, ...(entry.kind === "mcp" ? { installSpec: { kind: "mcp", mcpType: entry.transport === "stdio" ? "local" : "remote" } } : {}) })
+}
+async function prepare(catalogId: string, deps: PackageAdmissionDeps): Promise<PreparedCatalog> {
   const loaded = await deps.loadVerifiedCatalog()
   if (loaded.source === "none") throw Error("Verified catalog is unavailable")
   if (!loaded.snapshotDigest || !DIGEST.test(loaded.snapshotDigest)) throw Error("Verified catalog snapshot digest is unavailable")
   const prepared = await prepareCatalogPackage({ ...deps, catalog: loaded.catalog, packageId: catalogId })
-  const gate = deps.advisoryGate({ catalogId, name: prepared.manifest.name, provenance: loaded.source })
+  const gate = deps.advisoryGate({ catalogId, name: prepared.manifest.name, provenance: prepared.manifest.source.kind === "bundled" ? "bundled" : loaded.source })
   if (!gate.allowed) throw Error("advisory " + gate.advisoryId + ": " + gate.reason)
   return { ...prepared, snapshotDigest: loaded.snapshotDigest }
 }
 function authorization(prepared: PreparedCatalog, scope: PackageScope) {
   const installed = installedPackages().find(pkg => pkg.manifest.id === prepared.manifest.id && pkg.scopeKey === packageScope(scope).scopeKey)
   const previous = installed ? packagesStore().read(db => db.prepare("SELECT capability FROM grants WHERE pkg = ? AND manifest_digest = ?").all(installed.pkg, installed.digest).map(row => String(row.capability))) : null
-  return prepared.facts.components.map(component => {
-    const requested = packageAuthorizationCapabilitiesV1(component.component)
+  return prepared.manifest.entries.map(entry => {
+    const requested = packageAuthorizationCapabilitiesV1(entry)
     const added = requested.filter(value => !previous?.includes(value))
-    return { key: componentKey(component), previous, requested, added, removed: previous?.filter(value => !requested.includes(value)) ?? [], requiresConfirmation: previous === null || added.length > 0 }
+    return { key: componentKey(entry), previous, requested, added, removed: previous?.filter(value => !requested.includes(value)) ?? [], requiresConfirmation: previous === null || added.length > 0 }
   })
 }
-function binding(prepared: PreparedCatalog & { snapshotDigest: string }): PackageAdmissionBindingV1 {
-  return { snapshotDigest: prepared.snapshotDigest, envelopeDigest: digest(prepared.facts.envelope), graphDigest: digest(prepared.facts.graph), itemDigests: Object.fromEntries(prepared.facts.components.map(component => [component.component.id, digest({ component, manifest: prepared.manifest })])), capabilityDigest: digest(Object.fromEntries(prepared.facts.components.map(component => [componentKey(component), packageAuthorizationCapabilitiesV1(component.component)]))) }
+function binding(prepared: PreparedCatalog): PackageAdmissionBindingV1 {
+  return { snapshotDigest: prepared.snapshotDigest, envelopeDigest: digest(prepared.manifest), graphDigest: digest(prepared.manifest.entries), itemDigests: Object.fromEntries(prepared.manifest.entries.map(entry => [entry.id, digest(entry)])), capabilityDigest: digest(prepared.manifest.entries.map(entry => [componentKey(entry), packageAuthorizationCapabilitiesV1(entry)])) }
 }
-function preview(prepared: PreparedCatalog & { snapshotDigest: string }, attemptId: string, scope: PackageScope): PackageAdmissionPreviewV1 {
+function preview(prepared: PreparedCatalog, attemptId: string, scope: PackageScope): PackageAdmissionPreviewV1 {
   const items = authorization(prepared, scope)
   const old = installedPackages().find(pkg => pkg.manifest.id === prepared.manifest.id && pkg.scopeKey === packageScope(scope).scopeKey)
-  return { attemptId, binding: binding(prepared), items, plan: { packageId: prepared.manifest.id, version: prepared.manifest.version ?? "", scope: { scope: "global" }, items: prepared.view.components.map(row => {
-    if (!row.included && row.skipReasonCode) return { included: false as const, componentId: row.componentId, role: "leaf" as const, required: false as const, skipReasonCode: row.skipReasonCode }
-    const component = prepared.facts.components.find(component => component.component.id === row.componentId)!
-    return { included: true as const, componentId: row.componentId, role: row.role, required: row.required, key: componentKey(component), kind: componentKind(component), name: componentName(component), manifestDigest: "sha256:" + digest(prepared.manifest), payloadDigest: "sha256:" + component.component.payloadRef.sha256, capabilities: packageAuthorizationCapabilitiesV1(component.component), prerequisites: [...component.prerequisite.items, ...component.connection.items, ...component.oauth.items].map(need => ({ prerequisiteId: need.prerequisiteId, label: need.label, required: need.required })), operations: ["write-generation", "write-install-record", "write-capability-grant"] }
-  }) }, update: { operation: old ? "update" : "install", packageId: prepared.manifest.id, versionBefore: old?.manifest.version ?? null, versionAfter: prepared.manifest.version ?? null, graphBeforeDigest: old?.digest ?? null, graphAfterDigest: "sha256:" + digest(prepared.manifest), ownerChanged: old?.digest !== "sha256:" + digest(prepared.manifest), components: prepared.facts.components.map((component, index) => ({ componentId: component.component.id, kind: componentKind(component), name: componentName(component), key: componentKey(component), change: old ? "replaced" : "added", requiredBefore: old ? true : null, requiredAfter: component.component.required, prerequisiteIds: component.prerequisite.items.map(item => item.prerequisiteId), capabilities: { previous: items[index]!.previous, requested: items[index]!.requested, added: items[index]!.added, removed: items[index]!.removed } })), claims: [], capabilityExpansion: items.some(item => item.added.length > 0) } }
+  return { attemptId, binding: binding(prepared), items, plan: { packageId: prepared.manifest.id, version: prepared.manifest.version ?? "", scope: { scope: "global" }, items: prepared.manifest.entries.map((entry, index) => ({ included: true, componentId: entry.id, role: index === 0 ? "root" : "leaf", required: true, key: componentKey(entry), kind: componentKind(entry), name: entry.sourceName, manifestDigest: "sha256:" + digest(prepared.manifest), payloadDigest: "sha256:" + digest(entry), capabilities: packageAuthorizationCapabilitiesV1(entry), prerequisites: prepared.manifest.secrets.filter(need => need.componentId === entry.id).map(need => ({ prerequisiteId: need.id, label: need.label, required: true })), operations: ["write-generation", "write-install-record", "write-capability-grant"] })) }, update: { operation: old ? "update" : "install", packageId: prepared.manifest.id, versionBefore: old?.manifest.version ?? null, versionAfter: prepared.manifest.version ?? null, graphBeforeDigest: old?.digest ?? null, graphAfterDigest: "sha256:" + digest(prepared.manifest), ownerChanged: old?.digest !== "sha256:" + digest(prepared.manifest), components: prepared.manifest.entries.map((entry, index) => ({ componentId: entry.id, kind: componentKind(entry), name: entry.sourceName, key: componentKey(entry), change: old ? "replaced" : "added", requiredBefore: old ? true : null, requiredAfter: true, prerequisiteIds: prepared.manifest.secrets.filter(need => need.componentId === entry.id).map(need => need.id), capabilities: { previous: items[index]!.previous, requested: items[index]!.requested, added: items[index]!.added, removed: items[index]!.removed } })), claims: [], capabilityExpansion: items.some(item => item.added.length > 0) } }
 }
 export function createPackageAdmissionCoordinator(deps: PackageAdmissionDeps) {
   const attempts = new Map<string, { binding: PackageAdmissionBindingV1; scope: IntentScope; catalogId: string; authorization: CapabilityDiffWire[] }>()
@@ -132,10 +125,9 @@ export function createPackageAdmissionCoordinator(deps: PackageAdmissionDeps) {
     const intent = decoded.intent
     const scope = intent.scope.scope === "global" ? "global" : { project: intent.scope.projectDir }
     try {
+      const prepared = await prepare(intent.catalogId, deps)
       if (!intent.authorization) {
         if (issued.has(intent.attemptId)) return { ok: false, reason: "package admission: attemptId was already issued or replayed" }
-        if (intent.grants?.secrets && Object.keys(intent.grants.secrets).length) return { ok: false, reason: "package admission: secret values are accepted only after the authorization preview" }
-        const prepared = await prepare(intent.catalogId, deps)
         const shown = preview(prepared, intent.attemptId, scope)
         issued.add(intent.attemptId)
         attempts.set(intent.attemptId, { binding: shown.binding, scope: intent.scope, catalogId: intent.catalogId, authorization: shown.items })
@@ -143,135 +135,24 @@ export function createPackageAdmissionCoordinator(deps: PackageAdmissionDeps) {
       }
       const attempt = attempts.get(intent.attemptId)
       attempts.delete(intent.attemptId)
-      if (!attempt) return { ok: false, reason: "package admission: stale or replayed attempt" }
-      if (attempt.catalogId !== intent.catalogId || canonicalJson(attempt.scope) !== canonicalJson(intent.scope) || canonicalJson(attempt.binding) !== canonicalJson(intent.authorization.binding)) return { ok: false, reason: "package admission: authorization binding was tampered or is stale" }
+      if (!attempt || attempt.catalogId !== intent.catalogId || canonicalJson(attempt.scope) !== canonicalJson(intent.scope) || canonicalJson(attempt.binding) !== canonicalJson(intent.authorization.binding) || canonicalJson(binding(prepared)) !== canonicalJson(attempt.binding)) return { ok: false, reason: "package admission: stale or tampered authorization binding" }
       if (canonicalJson(Object.keys(intent.authorization.confirmed).sort()) !== canonicalJson(attempt.authorization.map(item => item.key).sort()) || attempt.authorization.some(item => canonicalJson([...(intent.authorization!.confirmed[item.key] ?? [])].sort()) !== canonicalJson([...item.requested].sort()))) return { ok: false, reason: "package admission: confirmed capability set does not exactly match the preview" }
-      const prepared = await prepare(intent.catalogId, deps)
-      if (canonicalJson(binding(prepared)) !== canonicalJson(attempt.binding)) return { ok: false, reason: "package admission: signed package facts changed; preview is stale" }
-      const expected = prepared.facts.components.flatMap(component => component.prerequisite.items.map(item => item.prerequisiteId)).sort()
-      if (intent.grants?.secrets && canonicalJson(Object.keys(intent.grants.secrets).sort()) !== canonicalJson(expected)) return { ok: false, reason: "package admission: secret-undeclared" }
-      for (const component of prepared.facts.components) {
-        const profile = component.prerequisite
-        const submitted = profile.items.length ? intent.grants?.secrets ? { decision: "submit", secrets: profile.items.map(item => ({ prerequisiteId: item.prerequisiteId, value: intent.grants!.secrets![item.prerequisiteId] })) } : { decision: "cancel" } : { decision: "submit", secrets: [] }
-        const evaluated = evaluatePackageSecretSubmissionV1(profile, submitted)
-        if (evaluated.state !== "ready") return { ok: false, reason: "package admission: " + evaluated.reasonCode }
-      }
-      if (intent.grants && [intent.grants.env, intent.grants.workspace, intent.grants.cnMirror].some(value => value !== undefined)) return { ok: false, reason: "package admission: only signed secret prerequisites accept grants in Phase 1" }
-      const prerequisite = { components: prepared.facts.components.map(accepted => ({ accepted })) }
-      const connection = resolveConnectionBinding(prerequisite, deps)
-      if (!connection.ok) return { ok: false, reason: "package admission: " + connection.reasonCode }
-      const oauth = await resolveMcpOauthBinding(prerequisite, deps)
-      if (!oauth.ok) return { ok: false, reason: "package admission: " + oauth.reasonCode }
-      return await commit(prepared, deps, scope, intent.grants?.secrets, connection, oauth, "manual")
+      if (Object.keys(intent.grants?.secrets ?? {}).some(id => !prepared.manifest.secrets.some(need => need.id === id))) return { ok: false, reason: "package admission: secret-undeclared" }
+      if (intent.grants && [intent.grants.env, intent.grants.workspace, intent.grants.cnMirror].some(value => value !== undefined)) return { ok: false, reason: "package admission: only signed secret prerequisites are accepted" }
+      return await commit(prepared, deps, scope, intent.grants?.secrets)
     } catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : "Package could not be installed" } }
   }
 }
 export async function installDesktopPackageV1(packageId: unknown, deps: PackageAdmissionDeps, scope: PackageScope = "global"): Promise<PackageAdmissionOutcome> {
   if (typeof packageId !== "string") return { ok: false, reason: "Invalid package identity" }
-  try {
-    const prepared = await prepare(packageId, deps)
-    const connection = resolveConnectionBinding({ components: prepared.facts.components.map(accepted => ({ accepted })) }, deps, false)
-    if (!connection.ok) return { ok: false, reason: connection.reasonCode }
-    return await commit(prepared, deps, scope, undefined, connection, { ok: true, unavailable: false }, "automatic")
-  } catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : "Package could not be installed" } }
+  try { return await commit(await prepare(packageId, deps), deps, scope) }
+  catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : "Package could not be installed" } }
 }
-async function commit(prepared: PreparedCatalog, deps: PackageAdmissionDeps, scope: PackageScope, secretValues: Record<string, string> | undefined, connection: ResolvedPackageConnectionV1, oauth: ResolvedPackageMcpOauthV1, activation: "automatic" | "manual"): Promise<PackageAdmissionOutcome> {
-  const values = secretValues && new Map(Object.entries(secretValues).map(([id, value]) => [prepared.manifest.secrets.some(need => need.id === id) ? id : id.slice(id.indexOf("#") + 1), value]))
-  const result = await commitCatalogPackage(deps.userDataPath, prepared, scope, activation, values, [...new Set(prepared.facts.components.flatMap(component => packageAuthorizationCapabilitiesV1(component.component)))], connection.references, connection.unavailable || oauth.unavailable ? "disabled" : undefined)
-  const installed = installedPackages().find(pkg => pkg.manifest.id === prepared.manifest.id && pkg.scopeKey === packageScope(scope).scopeKey)!
-  const root = prepared.facts.components.find(component => component.role === "root")!
-  return { ok: true, kind: componentKind(root), name: componentName(root), manifestDigest: result.manifestDigest, installed: prepared.facts.components.map(component => component.component.id), skipped: prepared.view.components.flatMap(component => !component.included && component.skipReasonCode ? [{ id: component.componentId, reason: component.skipReasonCode }] : []), activateMcp: installed.entries.flatMap(item => item.entry.kind === "mcp" && installed.enabled && item.enabled ? [item.hostName] : []), ...(componentKind(root) === "mcp" && !installed.entries.find(item => item.entry.id === root.component.id)?.enabled ? { installedDisabled: true as const } : {}), ...(connection.unavailable ? { installedDisabled: true, connectionUnavailable: true } : {}), ...(oauth.unavailable ? { installedDisabled: true, mcpOauthUnavailable: true } : {}) }
+async function commit(prepared: PreparedCatalog, deps: PackageAdmissionDeps, scope: PackageScope, secretValues?: Record<string, string>): Promise<PackageAdmissionOutcome> {
+  const result = await commitCatalogPackage(deps.userDataPath, prepared, scope, "manual", secretValues ? new Map(Object.entries(secretValues)) : undefined, [...new Set(prepared.manifest.entries.flatMap(packageAuthorizationCapabilitiesV1))])
+  const root = prepared.manifest.entries[0]
+  return { ok: true, kind: root ? componentKind(root) : "bundle", name: root?.sourceName ?? prepared.manifest.name, manifestDigest: result.manifestDigest, installed: prepared.manifest.entries.map(entry => entry.id), skipped: [], activateMcp: [], installedDisabled: true }
 }
-export type ResolvedPackageMcpOauthV1 = {
-  ok: true
-  /** An optional OAuth prerequisite that is not ready: install, but land disabled and say so. */
-  unavailable: boolean
-}
-
-/**
- * Answer the MCP OAuth question for one prepared package from signed facts plus the engine's own
- * token authority. Required and optional diverge on exactly one point, same as connections: a
- * required prerequisite that is not ready refuses the install, an optional one lets it land in the
- * "installed, not authorized" state — visible, honest, and authorizable without reinstalling.
- */
-async function resolveMcpOauthBinding(
-  prepared: PreparedPackage,
-  deps: PackageAdmissionDeps,
-): Promise<ResolvedPackageMcpOauthV1 | { ok: false; reasonCode: string }> {
-  const items = prepared.components.flatMap((component) => component.accepted.oauth.items)
-  if (items.length === 0) return { ok: true, unavailable: false }
-  let unavailable = false
-  for (const item of items) {
-    // No engine seam wired is answered per-item, not globally: an optional prerequisite degrades
-    // to unavailable exactly as an unreachable engine would, a required one refuses. "Cannot ask"
-    // must never be softer than "asked and told no".
-    const evaluated = deps.mcpOauthEngine
-      ? await probePackageMcpOauthPrerequisiteV1(deps.mcpOauthEngine, item)
-      : ({ state: "blocked", reasonCode: "mcp-oauth-engine-unavailable" } as const)
-    if (evaluated.state !== "ready") {
-      if (item.required) return { ok: false, reasonCode: evaluated.reasonCode }
-      unavailable = true
-    }
-  }
-  return { ok: true, unavailable }
-}
-
-export type ResolvedPackageConnectionV1 = {
-  ok: true
-  references: PackageConnectionReferenceV1[]
-  /** An optional connection that is not ready: install, but land disabled and say so. */
-  unavailable: boolean
-}
-
-/**
- * Answer the connection question for one prepared package from signed facts plus the main-owned
- * store. Required and optional diverge on exactly one point: a required prerequisite that is not
- * ready refuses the install, an optional one lets it land in the "installed, not connected" state
- * the baseline asks for — visible, honest, and reconnectable without reinstalling.
- */
-function resolveConnectionBinding(
-  prepared: PreparedPackage,
-  deps: PackageAdmissionDeps,
-  requireReady = true,
-): ResolvedPackageConnectionV1 | { ok: false; reasonCode: string } {
-  // 逐组件:Bundle 里任何一个将被安装的组件都可能声明连接前置。required 未就绪 = 整包拒
-  // (全有或全无),optional 未就绪 = 整包落 disabled 并如实说明。
-  const items = prepared.components.flatMap((component) => component.accepted.connection.items)
-  if (items.length === 0) return { ok: true, references: [], unavailable: false }
-  const scope = connectionScope(deps)
-  const stored = readCodePuppyConnectionRecordsV1(scope)
-  if (!stored.ok) return { ok: false, reasonCode: `connection store unreadable (${stored.reason})` }
-  const now = deps.now?.() ?? new Date()
-  const table = deps.installability?.connectionHandlers ?? CODEPUPPY_CONNECTION_HANDLERS_V1
-
-  const references: PackageConnectionReferenceV1[] = []
-  let unavailable = false
-  for (const item of items) {
-    const known = lookupCodePuppyConnectionHandlerV1(item.handlerId, table).ok
-    const evaluated = evaluatePackageConnectionPrerequisiteV1(item, stored.records, known, now)
-    if (evaluated.state !== "ready") {
-      if (requireReady && item.required) return { ok: false, reasonCode: evaluated.reasonCode }
-      unavailable = true
-      continue
-    }
-    const record = stored.records.find((candidate) => candidate.connectionId === evaluated.connectionId)
-    const reference = record ? packageConnectionReferenceV1(item, record) : undefined
-    if (!reference) return { ok: false, reasonCode: "connection-result-invalid" }
-    references.push(reference)
-  }
-  return { ok: true, references, unavailable }
-}
-
-/**
- * The store scope is derived, never injected: `extensionRoot` has to be the *real* transaction root
- * for the independence guard to mean anything, and a caller-supplied one could be made to agree
- * with a bad layout.
- */
-function connectionScope(deps: PackageAdmissionDeps): CodePuppyConnectionStoreScope {
-  return { userDataPath: deps.userDataPath, extensionRoot: deps.root() }
-}
-
-
 export async function readPackageAuthorizationV1(packageId: unknown, deps: PackageAdmissionDeps): Promise<PackageAuthorizationResultV1> {
   if (typeof packageId !== "string") return { ok: false, reason: "Invalid package identity" }
   const graph = packageView().packageGraphs.find(graph => graph.packageId === packageId)
@@ -279,26 +160,7 @@ export async function readPackageAuthorizationV1(packageId: unknown, deps: Packa
   if (!graph || !installed) return { ok: false, reason: "Package is not installed" }
   const rows = packagesStore().read(db => db.prepare("SELECT secret_id,credential_path FROM package_secrets WHERE pkg = ?").all(installed.pkg))
   const catalogItems: import("../shared/package-admission").PackageAuthorizationItemV1[] = []
-  if (installed.manifest.ownership.curated) {
-    try {
-      const loaded = await deps.loadVerifiedCatalog()
-      if (loaded.source === "none") return { ok: false, reason: "Verified package authorization declarations are unavailable" }
-      const { facts } = await acceptedCatalogPackage({ catalog: loaded.catalog, packageId, version: installed.manifest.version, installability: deps.installability })
-      const stored = readCodePuppyConnectionRecordsV1(connectionScope(deps))
-      if (!stored.ok) return stored
-      for (const component of facts.components) {
-        for (const item of component.connection.items) {
-          const evaluated = evaluatePackageConnectionPrerequisiteV1(item, stored.records, lookupCodePuppyConnectionHandlerV1(item.handlerId, deps.installability?.connectionHandlers ?? CODEPUPPY_CONNECTION_HANDLERS_V1).ok, deps.now?.() ?? new Date())
-          catalogItems.push({ kind: "connection", componentId: item.componentId, prerequisiteId: item.prerequisiteId, serviceName: componentName(component), label: item.label, ready: evaluated.state === "ready" })
-        }
-        for (const item of component.oauth.items) {
-          const status = deps.mcpOauthEngine ? await deps.mcpOauthEngine.read(item.serviceId) : undefined
-          catalogItems.push({ kind: "mcp-oauth", componentId: item.componentId, prerequisiteId: item.prerequisiteId, serviceName: item.serviceId, label: item.label, authenticated: status?.ok === true && status.authenticated, status: status?.ok ? status.status : "unavailable" })
-        }
-      }
-    } catch { return { ok: false, reason: "Verified package authorization declarations are unavailable" } }
-  }
-  if (!installed.manifest.ownership.curated) for (const item of installed.entries) {
+  for (const item of installed.entries) {
     if (item.entry.kind !== "mcp" || item.entry.transport === "stdio" || !item.entry.oauth) continue
     const need = item.entry.oauth
     const status = deps.mcpOauthEngine ? await deps.mcpOauthEngine.read(item.hostName) : undefined

@@ -1,3 +1,4 @@
+import { catalogFixture, producerArchive } from "../test-fixtures/catalog-v2/fixture"
 import { packageComponentId } from "../src/main/packages-store/names"
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 import { writeLayerFile } from "../src/main/layer-file"
@@ -135,9 +136,8 @@ async function spawn(child: Child, observe: () => void, onExit?: (code: number) 
 }
 async function seed(name: "github-official" | "dbhub-readonly", value: string) {
   // Unmodified signed package and its pinned public payload from the shipped corpus.
-  const catalog = await Bun.file(join(import.meta.dir, "../src/renderer/extensions/codepuppy-catalog.json")).json()
-  const payload = await Bun.file(join(import.meta.dir, "../test-fixtures/plugin-helper/catalog/package-" + name + ".json")).bytes()
-  const prepared = await prepareCatalogPackage({ catalog, packageId: "package:" + name, installability: { fetchPayload: async () => payload } })
+  const catalog = catalogFixture()
+  const prepared = await prepareCatalogPackage({ catalog, packageId: "package:" + name, fetchAsset: producerArchive })
   await installPackage(packagesStore(), join(home, "userData"), { manifest: prepared.manifest, componentNames: prepared.componentNames, scope: "global", desiredState: "enabled", readFile: async path => prepared.files.get(path)!, secrets: new Map([[prepared.manifest.secrets[0]!.id, value]]) })
   const { restoreCommittedOfficialConnectors, officialAvailabilityPublished } = await import("../src/main/official-connector-resources")
   restoreCommittedOfficialConnectors()

@@ -1,8 +1,11 @@
+import { catalogFixture, producerArchive } from "../../test-fixtures/catalog-v2/fixture"
+import { resolveVerifiedPackageV1 } from "./package-installability"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import catalog from "../renderer/extensions/codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../../test-fixtures/catalog-v2/fixture"
+const catalog = await rendererCatalogFixture()
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { capabilitiesForCatalogEntry } from "../shared/ext-capability-authorization"
 import { decodeEntryCuration } from "../shared/catalog-curation"
@@ -18,8 +21,12 @@ let blocked = false
 const playwright = catalog.entries.find(entry => entry.id === "mcp:playwright")! as CatalogEntry
 beforeEach(() => { directory=mkdtempSync(join(tmpdir(),"canonical-planner-"));ledger=packageStoreFixture(join(directory,"user-data"));entries=[structuredClone(playwright)];blocked=false })
 afterEach(async () => { await ledger.close();rmSync(directory,{recursive:true,force:true}) })
-const deps = (): PlannerDeps => ({ root: () => ledger.paths.engine, globalRoot: () => ledger.paths.engine, userDataPath: join(directory,"user-data"), loadVerifiedCatalog: async () => ({ source: "bundled", catalog: { entries, packages: [] }, snapshotDigest: "a".repeat(64) }), resolveEntry: async id => { const entry=entries.find(entry=>entry.id===id);return entry ? {entry,channel:"bundled",catalogVersion:"1"} : null }, resolvePackage: async () => ({status:"missing",anyVersionPresent:false}), advisoryGate: () => blocked ? { allowed:false,advisoryId:"fixture-block",reason:"blocked fixture" } : {allowed:true} })
-const install = (entry = entries[0]!, scope: {scope:"global"}|{scope:"project";projectDir:string} = {scope:"global"}) => installCatalog({catalogId:entry.id,scope,authorization:{confirmed:{[entry.type+"--"+entry.name]:capabilitiesForCatalogEntry(entry)}}},deps())
+const verified = () => ({ ...catalogFixture(), usable: entries.map(entry => {
+ const item = catalogFixture().usable.find(item => item.manifest.id === entry.id)!
+ return { ...item, manifest: { ...item.manifest, description: entry.description } }
+}) })
+const deps = (): PlannerDeps => ({ root: () => ledger.paths.engine, globalRoot: () => ledger.paths.engine, userDataPath: join(directory,"user-data"), loadVerifiedCatalog: async () => ({ source: "remote", catalog: verified(), snapshotDigest: "a".repeat(64) }), fetchAsset: producerArchive, resolveEntry: async () => null, resolvePackage: async (id,version) => resolveVerifiedPackageV1(verified(),id,version), advisoryGate: () => blocked ? { allowed:false,advisoryId:"fixture-block",reason:"blocked fixture" } : {allowed:true} })
+const install = (entry = entries[0]!, scope: {scope:"global"}|{scope:"project";projectDir:string} = {scope:"global"}) => installCatalog({catalogId:entry.id,scope},deps())
 const toggle = (state:"enabled"|"disabled", projectDir?:string) => setInstallStateByKey({type:"mcp",name:playwright.name,scope:projectDir?"project":"global",...(projectDir?{projectDir}:{}),state},deps())
 
 describe("intent decoding — forged renderer facts have no channel (AC#2)", () => {
@@ -82,7 +89,7 @@ test("a verified MCP install is one canonical transaction with default-disabled 
 })
 
 test("capability confirmation is derived from verified bytes and changes no installed state until confirmed", async () => {
- expect(await installCatalog({catalogId:playwright.id,scope:{scope:"global"}},deps())).toMatchObject({ok:false,stage:"authorize"})
+ expect(await installCatalog({catalogId:playwright.id,scope:{scope:"global"},attemptId:"capability-preview"},deps())).toMatchObject({ok:false,stage:"authorize"})
  expect(installedPackages()).toEqual([])
  expect(await install()).toMatchObject({ok:true})
  expect(ledger.store.read(db=>db.prepare("SELECT capability FROM grants ORDER BY capability").all())).toEqual([{capability:"engine:config"},{capability:"process:spawn"}])
@@ -127,11 +134,11 @@ test("the advisory gate prevents activation before publishing a new revision", a
  expect(readFileSync(ledger.paths.runtimeSnapshot)).toEqual(before)
 })
 
-test("V1 session-grant curation still refuses persistent enable", async () => {
+test("V2 catalog packages use regular persistent enable without V1 session-grant curation", async () => {
  const entry=structuredClone(catalog.entries.find(entry=>entry.id==="mcp:chrome-devtools")!) as CatalogEntry
  entries=[entry]
  expect(await install(entry)).toMatchObject({ok:true,installedDisabled:true})
- expect(await setInstallStateByKey({type:"mcp",name:entry.name,scope:"global",state:"enabled"},deps())).toMatchObject({ok:false,code:"session-grant-persistent-enable"})
+ expect(await setInstallStateByKey({type:"mcp",name:entry.name,scope:"global",state:"enabled"},deps())).toMatchObject({ok:true})
 })
 
 test("moved project identity is refused without falling back to the global package", async () => {

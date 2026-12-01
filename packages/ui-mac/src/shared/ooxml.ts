@@ -1,3 +1,4 @@
+import { pluginRelativePath, type TreeNode } from "@codepuppy/kernel"
 // REQ-093(#281):one strict OOXML/ZIP interpretation shared by renderer hints and the main gate.
 // Raw EOCD, central-directory, and local-header structure is validated before zip.js is loaded.
 // zip.js is used only as a bounded inflater after its view is proven identical to this canonical view.
@@ -907,4 +908,38 @@ export async function documentContainerKind(bytes: Uint8Array) {
   } finally {
     await reader.close()
   }
+}
+
+/** Signed package archives share the sole inflater boundary; their tree supplies exact output bounds.
+ * OOXML's preflight, ratio, time and dual memory caps above remain unchanged. */
+export async function readPluginPackageArchive(bytes: Uint8Array, tree: readonly TreeNode[]) {
+  const files = new Map<string, Uint8Array>()
+  const directories = new Set<string>()
+  const { ZipReader, Uint8ArrayReader, configure } = await import("@zip.js/zip.js")
+  configure({ chunkSize: OOXML_LIMITS.maxInflateInputChunkBytes })
+  const reader = new ZipReader(new Uint8ArrayReader(bytes), { useWebWorkers: false })
+  const seen = new Set<string>()
+  try {
+    for (const entry of await reader.getEntries()) {
+      const path = entry.directory ? entry.filename.replace(/\/$/, "") : entry.filename
+      const mode = entry.externalFileAttributes >>> 16
+      if (!pluginRelativePath(path) || path.includes("\\") || /^[A-Za-z]:/.test(path) || (mode & 0o170000) === 0o120000 || seen.has(path)) throw Error("Unsafe ZIP entry")
+      seen.add(path)
+      const node = tree.find(node => node.path === path)
+      if (!node || (node.kind === "directory") !== entry.directory || node.kind === "symlink") throw Error("ZIP entry does not match the manifest tree")
+      if (node.kind === "directory") { directories.add(path); continue }
+      if (entry.uncompressedSize !== node.bytes || !entry.getData) throw Error("ZIP entry size differs from the manifest tree")
+      const chunks: Uint8Array[] = []
+      let count = 0
+      await entry.getData(new WritableStream<Uint8Array>({ write(chunk) {
+        count += chunk.byteLength
+        if (count > node.bytes) throw Error("ZIP entry exceeds the signed file size")
+        chunks.push(chunk.slice())
+      } }), { checkSignature: true, useWebWorkers: false, useCompressionStream: false })
+      if (count !== node.bytes) throw Error("ZIP entry size differs from the manifest tree")
+      const content = concatenate(chunks, count)
+      files.set(path, content)
+    }
+  } finally { await reader.close() }
+  return { files, directories }
 }

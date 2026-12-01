@@ -3,7 +3,7 @@ id: CONTRACT-alpha-code-host-extension-package-v1
 summary: "HostExtensionPackageV1 artifact index"
 title: HostExtensionPackageV1 artifact index
 kind: contract
-status: active
+status: superseded
 owners:
   - alpha-code
 last_reviewed: 2026-10-15
@@ -12,11 +12,14 @@ review_after: 2027-01-26
 
 # HostExtensionPackageV1 artifact index
 
+此文保留版本 `44009144d9` 的历史契约记录。当前插件包文法与目录解码由 `packages/codepuppy-kernel/` 持有，桌面只消费内核 V2 结果；当前边界见[模块地图](../architecture/modules.md)。旧合同代码、独立发布产物及其 vendor lock 已随目录 V2 切换退役。
+
+
 HostExtensionPackageV1 is the host-owned, fail-closed Phase 1 package envelope,
 profile, capability, and strict-decoder contract.
 
 The authoritative self-contained copy is
-[`packages/ui-mac/src/shared/host-extension-package-contract/CONTRACT.md`](../../packages/ui-mac/src/shared/host-extension-package-contract/CONTRACT.md).
+[`packages/ui-mac/src/shared/host-extension-package-contract/CONTRACT.md`](https://github.com/impharaon/alpha-code/blob/44009144d95608d109d2dcf12b63457c034bd4be/packages/ui-mac/src/shared/host-extension-package-contract/CONTRACT.md).
 Its current aggregate artifact SHA-256 is
 `deaa72dee3958694e3f7ea20985c841160676dab974a1aa1a2c21028d822eb26`.
 

@@ -28,6 +28,8 @@ miss() {
 need_file() { [ -s "$1" ] || miss "$1"; }
 need_dir() { { [ -d "$1" ] && [ -n "$(ls -A "$1" 2>/dev/null)" ]; } || miss "$1"; }
 
+need_file "$res/catalog-v2/snapshot.json"          # signed offline catalog V2
+need_dir "$res/bundled-packages"                  # kernel bundled adapter declarations
 need_dir "$res/skills"                    # builtin skills (installable via 定制中心)
 need_file "$res/skills/skill-creator/SKILL.md"       # REQ-036 出厂技能(skills.paths 原位引用)
 # 出厂技能基线(REQ-082 时点 = 7 件,与 factory-skills.ts FACTORY_SKILL_IDS 一致;skill-creator 在上面)
@@ -49,7 +51,7 @@ done
 # 离线 seed(内置 catalog 快照)或出厂 office-docs 技能的推荐面。社区 Excel 不再有审计锁定安装路径:
 # Desktop 的随包退役事实必须在场,出厂技能必须明说不可安装。签名快照在 alpha-web#155
 # 落地前可以如实保留 mcp:excel 字节;快照只能由 sync-catalog-snapshot.mjs 刷新,本守卫不改写它。
-seed_catalog="$root/packages/ui-mac/src/renderer/extensions/codepuppy-catalog.json"
+seed_catalog="$root/packages/ui-mac/resources/catalog-v2/snapshot.json"
 office_skill="$res/factory-skills/office-docs/SKILL.md"
 advisories_ts="$root/packages/ui-mac/src/shared/office-advisories.ts"
 need_file "$seed_catalog"
@@ -62,14 +64,14 @@ if [ -e "$res/plugins/opencode-notify" ]; then
   echo "::error::ADR-040: retired opencode-notify bytes reappeared in packaged resources"
   fail=1
 fi
-for banned in '"plugin:opencode-notify"' 'opencode-notify'; do
+for banned in '\"plugin:opencode-notify\"' 'opencode-notify'; do
   if grep -qF -- "$banned" "$seed_catalog"; then
     echo "::error::ADR-040: retired engine plugin reappeared in the offline catalog: $banned"
     fail=1
   fi
 done
 
-for banned in office-word-mcp-server office-powerpoint-mcp-server '"mcp:word"' '"mcp:powerpoint"'; do
+for banned in office-word-mcp-server office-powerpoint-mcp-server '\"mcp:word\"' '\"mcp:powerpoint\"'; do
   if grep -qF -- "$banned" "$seed_catalog"; then
     echo "::error::REQ-105: archived office connector reappeared in the offline seed catalog: $banned"
     fail=1

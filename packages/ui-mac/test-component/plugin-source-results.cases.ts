@@ -5,7 +5,8 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
 import { createPluginSources } from "../src/main/plugin-sources"
 import { fixtureFetch } from "../test-fixtures/plugin-helper/source-fetch"
-import catalog from "../src/renderer/extensions/codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../test-fixtures/catalog-v2/fixture"
+const catalog = await rendererCatalogFixture()
 import type { SourceSearchResultV1 } from "../src/main/plugin-sources"
 
 // Third-party bytes are the pinned A fixtures. These are main's own display DTOs.

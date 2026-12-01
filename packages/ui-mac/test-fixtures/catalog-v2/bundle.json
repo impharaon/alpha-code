@@ -1,0 +1,220 @@
+{
+  "generatedAt": "2026-12-01T00:00:00.000Z",
+  "kernelRevision": 3,
+  "packages": [
+    {
+      "id": "package:generic-bundle",
+      "manifest": {
+        "defaults": {},
+        "description": "Generic flat Bundle corpus input: one agent root and three leaves.",
+        "diagnostics": [],
+        "entries": [
+          {
+            "dependencies": [],
+            "directory": "skills/generic-bundle-skill",
+            "display": {
+              "shortDescription": "Generic bundle skill"
+            },
+            "id": "skill:skills/generic-bundle-skill/SKILL.md",
+            "instruction": [
+              "---\nname: generic-bundle-skill\ndescription: Generic bundle skill\n---\n\nDeterministic corpus skill body.\n"
+            ],
+            "invocation": {
+              "allowedTools": [],
+              "argumentSyntax": "claude",
+              "arguments": [],
+              "deniedTools": [],
+              "fork": false,
+              "implicitInvocation": true,
+              "paths": [],
+              "preloadSkills": [],
+              "userInvocable": true
+            },
+            "kind": "skill",
+            "mcpDependencies": [],
+            "sourceName": "generic-bundle-skill",
+            "sourcePath": "skills/generic-bundle-skill/SKILL.md"
+          },
+          {
+            "id": "agent:agents/generic-bundle-agent.md",
+            "instruction": [
+              "---\nname: generic-bundle-agent\ndescription: Generic bundle agent\nmode: primary\n---\n\nDeterministic corpus prompt body.\n"
+            ],
+            "invocation": {
+              "allowedTools": [],
+              "argumentSyntax": "literal",
+              "arguments": [],
+              "deniedTools": [],
+              "fork": false,
+              "implicitInvocation": true,
+              "paths": [],
+              "preloadSkills": [],
+              "userInvocable": true
+            },
+            "kind": "agent",
+            "sourceName": "generic-bundle-agent",
+            "sourcePath": "agents/generic-bundle-agent.md"
+          },
+          {
+            "id": "command:commands/generic-bundle-command.md",
+            "instruction": [
+              "Deterministic corpus command template body.\n\nReview $ARGUMENTS and report the result.\n"
+            ],
+            "invocation": {
+              "allowedTools": [],
+              "argumentSyntax": "claude",
+              "arguments": [],
+              "deniedTools": [],
+              "fork": false,
+              "implicitInvocation": true,
+              "paths": [],
+              "preloadSkills": [],
+              "userInvocable": true
+            },
+            "kind": "command",
+            "sourceName": "generic-bundle-command",
+            "sourcePath": "commands/generic-bundle-command.md"
+          },
+          {
+            "headers": {
+              "X-Bundle-Token": [
+                {
+                  "secret": "C_TOKEN"
+                }
+              ]
+            },
+            "id": "mcp:generic-bundle-remote",
+            "kind": "mcp",
+            "oauth": false,
+            "sourceName": "generic-bundle-remote",
+            "sourcePath": "sources/package.generic-bundle.json",
+            "transport": "http",
+            "url": [
+              "https://bundle.example.com/mcp"
+            ]
+          }
+        ],
+        "id": "package:generic-bundle",
+        "materialization": "copy",
+        "name": "generic-bundle",
+        "options": {},
+        "ownership": {
+          "authored": "official",
+          "curated": true,
+          "distributed": "codepuppy",
+          "supportTier": "curated"
+        },
+        "presentation": {
+          "displayName": "Generic Bundle"
+        },
+        "provider": "claude-code",
+        "requires": {
+          "kernelRevision": 3
+        },
+        "risk": {
+          "hostCode": false
+        },
+        "schema": "codepuppy.plugin-package.v2",
+        "secrets": [
+          {
+            "componentId": "mcp:generic-bundle-remote",
+            "id": "C_TOKEN",
+            "label": "C_TOKEN",
+            "targets": []
+          }
+        ],
+        "source": {
+          "kind": "listing",
+          "locator": "https://codepuppy.cn/catalog/v2/#package:generic-bundle"
+        },
+        "tree": [
+          {
+            "kind": "directory",
+            "mode": 493,
+            "path": "agents"
+          },
+          {
+            "bytes": 118,
+            "digest": "sha256:f2a5576d98928e8df98f4608ac8521cabd95b17875a474317193836584683c65",
+            "kind": "file",
+            "mode": 420,
+            "path": "agents/generic-bundle-agent.md"
+          },
+          {
+            "kind": "directory",
+            "mode": 493,
+            "path": "commands"
+          },
+          {
+            "bytes": 86,
+            "digest": "sha256:6af33a90b83e8d1b6eda01c4a6a195be850027aba95ecf2b245a45d2ef65f9d9",
+            "kind": "file",
+            "mode": 420,
+            "path": "commands/generic-bundle-command.md"
+          },
+          {
+            "kind": "directory",
+            "mode": 493,
+            "path": "skills"
+          },
+          {
+            "kind": "directory",
+            "mode": 493,
+            "path": "skills/generic-bundle-skill"
+          },
+          {
+            "bytes": 103,
+            "digest": "sha256:4e62da1a8bc554708127ec4aa749e77850462478efd378338c56da6f348ba38e",
+            "kind": "file",
+            "mode": 420,
+            "path": "skills/generic-bundle-skill/SKILL.md"
+          },
+          {
+            "kind": "directory",
+            "mode": 493,
+            "path": "skills/generic-bundle-skill/reference"
+          },
+          {
+            "bytes": 75,
+            "digest": "sha256:e2e7b21ef14afd5b368ba2d3fc5613bfe27209e953946e168641e8747551af26",
+            "kind": "file",
+            "mode": 420,
+            "path": "skills/generic-bundle-skill/reference/guide.md"
+          },
+          {
+            "kind": "directory",
+            "mode": 493,
+            "path": "skills/generic-bundle-skill/scripts"
+          },
+          {
+            "bytes": 73,
+            "digest": "sha256:3a5e7483ec2e6f6b39b905e72cf60b855aeb47426346ff22388784aa6809e875",
+            "kind": "file",
+            "mode": 420,
+            "path": "skills/generic-bundle-skill/scripts/run.sh"
+          },
+          {
+            "kind": "directory",
+            "mode": 493,
+            "path": "sources"
+          },
+          {
+            "bytes": 1075,
+            "digest": "sha256:373fe2bf0f59e6c89e365d5090c91132b17b4a33fe8ac15c17d7175d4547fecf",
+            "kind": "file",
+            "mode": 420,
+            "path": "sources/package.generic-bundle.json"
+          }
+        ],
+        "treeDigest": "sha256:80a99c3647087a9a0313558acb4a8e357ebdd2139975fbe2879d1e43f2e22452",
+        "version": "1.0.0"
+      },
+      "minKernelRevision": 3,
+      "payloadBytes": 2454,
+      "payloadSha256": "sha256:1c5d80b6f73bb1168387aa6ba25025dc74db56d2b9963d038e7db1560d491089",
+      "payloadUrl": "https://codepuppy.cn/catalog/v2/packages/package.generic-bundle/1c5d80b6f73bb1168387aa6ba25025dc74db56d2b9963d038e7db1560d491089.zip"
+    }
+  ],
+  "schema": "codepuppy.plugin-catalog.v2",
+  "version": "fixture-v2"
+}

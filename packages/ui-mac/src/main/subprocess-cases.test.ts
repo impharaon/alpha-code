@@ -35,7 +35,7 @@ const HOSTS: Host[] = [
   { title: "`local:` 命名空间双向闸(G8)与已装包只读投影的来源维", cases: "test-component/local-package-namespace.cases.ts", pass: 4, timeout: 180_000 },
   { title: "single-install and recovery both really go through the builders and the health probe router", cases: "test-component/package-builders-wiring.cases.ts", pass: 5, timeout: 120_000 },
   { title: "mixed Bundle activation, named faults, and the crash matrix all run through the production IPC path", cases: "test-component/package-mixed-bundle.wiring.cases.ts", pass: 7, timeout: 300_000 },
-  { title: "带 plugin 组件的包在生产 IPC 路径上被整包拒绝,对照组照常装成,alpha 自有 ext 不受影响", cases: "test-component/package-plugin.wiring.cases.ts", pass: 4, timeout: 300_000 },
+  { title: "V2 native code stays inert without a host-code grant and runtime binding", cases: "test-component/package-plugin.wiring.cases.ts", pass: 1, timeout: 300_000 },
   { title: "production crash recovery really releases the prepared secret version and spares the live one", cases: "test-component/package-secret-recovery-wiring.cases.ts", pass: 1, timeout: 120_000 },
   { title: "provider IPC wiring(providers-set-key 重填 ⇒ 只退场旧明文叶;锁忙拒绝零写入;remove 先库后配置)", cases: "test-component/provider-ipc.wiring.cases.ts", pass: 6, timeout: 120_000 },
   { title: "createDataClearAction really sweeps the dangling refs before logout() and before app.exit(0)", cases: "test-component/req053-clear-wiring.cases.ts", pass: 4, timeout: 120_000 },

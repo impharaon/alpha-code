@@ -39,3 +39,22 @@ test("a caller-selected kernel revision gates packages independently", () => {
   expect(decodePluginCatalogV2(value, 0).ok).toBe(false)
   expect(decodePluginCatalogV2({ ...value, packages: [{ ...value.packages[0], minKernelRevision: 2 }] }, 1)).toMatchObject({ ok: true, usable: [], needsNewerApp: [manifest().id] })
 })
+
+test("catalog decodes exact UTF-8 bytes without losing localized presentation or future siblings", () => {
+  const value = catalog()
+  value.packages[0]!.manifest.presentation = { displayName: "本地化扩展" }
+  const input = { ...value, packages: [...value.packages,
+    { id: "opencode:future", minKernelRevision: KERNEL_REVISION + 1, manifest: { future: true } },
+  ] }
+  const decoded = decodePluginCatalogV2(canonicalJsonBytes(input))
+  expect(decoded).toEqual(decodePluginCatalogV2(input))
+  expect(decoded).toMatchObject({ ok: true, usable: [{ manifest: { presentation: { displayName: "本地化扩展" } } }], needsNewerApp: ["opencode:future"] })
+})
+
+test("catalog byte decoding rejects malformed JSON and malformed UTF-8 inside valid JSON", () => {
+  const bytes = canonicalJsonBytes({ ...catalog(), version: "目录" })
+  bytes[bytes.indexOf(0xe7)] = 0xff
+  for (const input of [bytes, canonicalJsonBytes(catalog()).slice(0, -1), new Uint8Array()]) {
+    expect(decodePluginCatalogV2(input)).toMatchObject({ ok: false, errors: [{ code: "schema" }] })
+  }
+})

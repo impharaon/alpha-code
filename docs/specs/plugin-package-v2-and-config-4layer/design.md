@@ -619,6 +619,8 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 - **签名与发布链不变**:trust / snapshot / channel 指针 / advisories 四类文档、ed25519 签精确字节、R1–R14 两端执行,全部照 alpha-web
   `contracts/catalog-channels/CONTRACT.md` 现行条款;channel 指针所指的载荷换成 `PluginCatalogV2` 字节。桌面端 R5 / R6 / R7 的 last-known 值
   全部读写 `packages.db` `channel_state`(§4.3),删掉 `cache/` 不影响防回滚。
+- **R14 目标命名空间**:S11-C 已批准的两端对齐使用 `^(package|mcp|skill|plugin|bundle|agent|cloud):[a-z0-9][a-z0-9-]*$` 校验 advisory 的 `catalogId`。
+  授权仍按完整字符串精确匹配;大写、路径及 `command:*` 均拒绝,不剥前缀、不模糊匹配。
 - **命名空间与切换**:v2 发布在 `/catalog/v2/`,与 v1 处于同一个 `/srv/codepuppy-catalog` 代(generation)树里、序号互不干扰。v1 **冻结不删**:
   已发布的 v1 文件在之后每一代里逐字节保留(发布端的不可变集合检查 `E_IMMUTABLE_REMOVED` 原样执行,P-21),v1 指针不再续签;过了 `expires`,
   旧桌面按既有过期规则拒用并回落随包快照(ADR-023)。

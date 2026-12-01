@@ -11,7 +11,8 @@ import type { render } from "solid-js/web"
 import type { CloudDispatchBox } from "./cloud-dispatch-box"
 import type { CloudJobEnvelope, CloudJobEvent } from "../../preload/types"
 import type { CloudPipelineSpec } from "./catalog-types"
-import bundledCatalog from "./codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../../../test-fixtures/catalog-v2/fixture"
+const bundledCatalog = await rendererCatalogFixture()
 import { dict as zh } from "../i18n/zh"
 
 const directory = mkdtempSync(join(tmpdir(), "codepuppy-cloud-failure-render-"))

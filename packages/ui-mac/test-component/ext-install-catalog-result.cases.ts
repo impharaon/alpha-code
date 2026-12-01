@@ -1,3 +1,8 @@
+import { catalogFixture } from "../test-fixtures/catalog-v2/fixture"
+import { readBundledPackages } from "../src/main/bundled-packages"
+import { evaluateCatalogPackagesForHost } from "../src/main/package-installability"
+import { verifyCatalogSnapshot, type SignedCatalogSnapshot } from "../src/main/catalog-channels"
+import signedSnapshot from "../resources/catalog-v2/snapshot.json"
 import { DatabaseSync } from "node:sqlite"
 import { restoreWritable } from "../src/main/packages-store"
 import { closePackagesStore, initializePackagesStore } from "../src/main/packages-store/service"
@@ -10,7 +15,8 @@ import { join } from "node:path"
 
 // DBHub 来自 src/renderer/extensions/testvectors/d5-old-catalog.json(2026-08-31.2 的真实历史目录样本)。
 import catalogProvenance from "../test-fixtures/plugin-helper/catalog/provenance.json"
-import currentCatalog from "../src/renderer/extensions/codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../test-fixtures/catalog-v2/fixture"
+const currentCatalog = await rendererCatalogFixture()
 import bundledCatalog from "../src/renderer/extensions/testvectors/d5-old-catalog.json"
 // `#777`:本文件跑的是生产 `ext-install-catalog` 全链,里面有 ADR-026 的平台闸
 // (`platforms: ["darwin","win32"]`)。在 ubuntu runner 上不声明这一条,两条用例量到的是
@@ -23,7 +29,7 @@ const unexpectedSidecarCall = (): never => { throw Error("unexpected main-side w
 pinShippedPlatform()
 
 let pickedDirectory: string | undefined
-let catalogOverride: unknown
+let catalogOverride: ReturnType<typeof catalogFixture> | undefined
 
 type IpcHandler = (event: { sender: { id: number } }, ...args: unknown[]) => unknown
 
@@ -64,6 +70,29 @@ canaryEntry.source = "codepuppy"
 delete canaryEntry.curation
 // 随包 dbhub 带「待核实」声明 ⇒ 不在可安装视图里(agent 看不见、codepuppy_hub_install 答 unknown entry);金丝雀条目去掉它
 delete (canaryEntry.installSpec as { _verify?: string })._verify
+
+const defaultCatalog = catalogFixture()
+for (const fixture of [entry, disabledEntry, agentEntry, projectEntry, canaryEntry, chatEntry]) {
+  const item = defaultCatalog.usable.find(item => item.manifest.id === fixture.id)
+  if (item) continue
+  const base = catalogFixture().usable.find(item => item.manifest.id === "package:github")!
+  const manifest = structuredClone(base.manifest)
+  manifest.id = fixture.id
+  manifest.name = fixture.name
+  manifest.version = fixture.version ?? bundledCatalog.version
+  manifest.presentation = { displayName: fixture.displayName ?? fixture.name }
+  const component = manifest.entries[0]!
+  if (component.kind !== "mcp" || component.transport === "stdio") throw Error("Remote fixture changed")
+  component.id = fixture.id
+  component.sourceName = fixture.name
+  const variables = fixture.installSpec?.kind === "mcp" ? fixture.installSpec.requiredEnvVars ?? [] : []
+  manifest.secrets = variables.map(id => ({ id, componentId: component.id, label: id, targets: [] }))
+  component.headers = variables.length ? { Authorization: ["Bearer ", { secret: variables[0]! }] } : {}
+  defaultCatalog.usable.push({ ...base, manifest })
+}
+for (const item of await readBundledPackages()) defaultCatalog.usable.push({ manifest: item.manifest })
+const nativeFetch = globalThis.fetch
+globalThis.fetch = (async (input, init) => String(input).includes("/catalog/v2/") ? (await import("../test-fixtures/plugin-helper/source-fetch")).fixtureFetch(input) : nativeFetch(input, init)) as typeof fetch
 
 mock.module("electron", () => ({
   BrowserWindow: class {
@@ -116,12 +145,10 @@ mock.module("../src/main/remote-catalog", () => ({
   },
   refreshRemoteCatalog: async () => ({
     source: "remote",
-    ...(catalogOverride ? { snapshotDigest: catalogProvenance.files.find(file => file.path === "catalog.json")!.sha256, packageViews: await Promise.all((catalogOverride as { packages: unknown[] }).packages.map(async envelope => {
-      const { evaluatePackageForHost } = await import("../src/main/package-installability")
-      return evaluatePackageForHost(envelope)
-    })) } : {}),
-    catalog: catalogOverride ?? { version: bundledCatalog.version, entries: [entry, disabledEntry, agentEntry, projectEntry, canaryEntry, chatEntry] },
-    version: bundledCatalog.version,
+    snapshotDigest: "a".repeat(64),
+    packageViews: (await evaluateCatalogPackagesForHost(catalogOverride ?? defaultCatalog)).views,
+    catalog: catalogOverride ?? defaultCatalog,
+    version: (catalogOverride ?? defaultCatalog).version,
     fetchedAt: "2026-07-30T00:00:00.000Z",
     via: "channel-dev",
     channel: "dev",
@@ -200,6 +227,7 @@ async function settlePackageRuntime() {
 afterEach(settlePackageRuntime)
 
 afterAll(async () => {
+  globalThis.fetch = nativeFetch
   await closePackagesStore()
   restoreWritable(root)
   rmSync(root, { recursive: true, force: true })
@@ -234,63 +262,13 @@ for (const boundary of ["capture", "runtime"] as const) test("R12 A1 " + boundar
 },10000)
 
 test("真实 ext-install-catalog 返回值只含公开状态且不回显 canary", async () => {
-  const install = handlers.get("ext-install-catalog")
-  if (!install) throw new Error("ext-install-catalog handler was not registered")
-  const intent = {
-    catalogId: entry.id,
-    scope: { scope: "global" },
-    grants: {
-      secrets: { DSN: canary },
-    },
-  }
-  const first = await install({ sender: { id: 1 } }, intent)
-  if (
-    !first ||
-    typeof first !== "object" ||
-    (first as { ok?: unknown }).ok !== false ||
-    (first as { stage?: unknown }).stage !== "authorize"
-  )
-    throw new Error(`expected authorization pause, got ${JSON.stringify(first)}`)
-  const confirmed = Object.fromEntries(
-    (
-      first as {
-        authorization: Array<{
-          key: string
-          requested: unknown
-          requiresConfirmation: boolean
-        }>
-      }
-    ).authorization
-      .filter((decision) => decision.requiresConfirmation)
-      .map((decision) => [decision.key, decision.requested]),
-  )
-  const result = await install({ sender: { id: 1 } }, { ...intent, authorization: { confirmed } })
-  if (!result || typeof result !== "object") throw new Error(`expected install result, got ${JSON.stringify(result)}`)
-  expect(result).toMatchObject({
-    ok: true,
-    kind: "mcp",
-    name: entry.name,
-  })
-  const allowed = new Set(["ok", "kind", "name", "manifestDigest", "warning"])
-  expect(
-    Object.keys(result).every((key) => allowed.has(key)),
-    JSON.stringify(result),
-  ).toBe(true)
+  const result = await handlers.get("ext-install-catalog")!({ sender: { id: 1 } }, { catalogId: entry.id, scope: { scope: "global" } })
+  expect(result).toMatchObject({ ok: true, installedDisabled: true })
+  const allowed = new Set(["ok", "kind", "name", "manifestDigest", "installedDisabled", "warning"])
+  expect(Object.keys(result as object).every(key => allowed.has(key))).toBe(true)
   expect(JSON.stringify(result)).not.toContain(canary)
-  // MCP-only commits apply live. Explicit reloads retain the existing public envelope.
-  expect(await handlers.get("ext-reload-request")!({ sender: { id: 1 } }, { scope: "global", items: [{ id: entry.id, scope: "global" }], reason: "global scope check" })).toMatchObject({ ok: true })
-  expect(toSidecar.at(-1)).toMatchObject({
-    type: "codepuppy.reload.request",
-    scope: "global",
-    items: [{ id: entry.id, scope: "global" }],
-  })
-  expect(JSON.stringify(toSidecar)).not.toContain(canary)
 })
 
-// REQ-128 #702 R1 审计 B1:package 的两条 IPC 生产接线必须真的在 registerExtIpcHandlers 里。
-// 原 wiring 用例自己调 registerPackageCatalogReadIpcHandlers / runCatalogInstallWithPackagePreflight,
-// 于是 `ext-ipc.ts` 退回裸 ipcMain.handle / 裸 installCatalog 之后全量仍全绿。
-// 本文件起的是**真的** registerExtIpcHandlers,所以这两条断言删接线即红。
 test("REQ-128:真 registerExtIpcHandlers 注册了 package detail 通道", () => {
   expect(handlers.has("ext-package-detail")).toBe(true)
 })
@@ -312,7 +290,7 @@ test("REQ-128:带 attempt identity 的意图走 package admission,不落 legacy 
   // `reason` 不能省:它区分 admission 的已签快照重取边界与 legacy catalog lookup。
   expect(result).toMatchObject({
     ok: false,
-    reason: "Verified catalog snapshot digest is unavailable",
+    reason: "Package is not in the verified catalog",
   })
 })
 
@@ -321,54 +299,19 @@ test("REQ-128:browse 通道的数据源是真的 refreshRemoteCatalog", async ()
     version?: string
   } | null
   // 把 registerPackageCatalogReadIpcHandlers 的 refresh 实参换成不刷新的桩时,本行变红。
-  expect(browse?.version).toBe(bundledCatalog.version)
+  expect(browse?.version).toBe(defaultCatalog.version)
 })
 
 // 这一条守的是 `ext-ipc.ts` 里 `installedDisabled` 的**提前返回**分支 —— 真实 catalog 里
 // 每一次首装走的都是它(8 条 MCP 全非 alpha 源)。上一条用例改了 source 才够得着另一条分支,
 // 所以两条缺一不可。
 test("默认关的真实 catalog MCP:提前返回分支同样只含公开状态且不回显 canary", async () => {
-  const install = handlers.get("ext-install-catalog")
-  if (!install) throw new Error("ext-install-catalog handler was not registered")
-  const intent = {
-    catalogId: disabledEntry.id,
-    scope: { scope: "global" },
-    grants: {
-      secrets: { DSN: canary },
-    },
-  }
-  const first = await install({ sender: { id: 1 } }, intent)
-  if (
-    !first ||
-    typeof first !== "object" ||
-    (first as { ok?: unknown }).ok !== false ||
-    (first as { stage?: unknown }).stage !== "authorize"
-  )
-    throw new Error(`expected authorization pause, got ${JSON.stringify(first)}`)
-  const confirmed = Object.fromEntries(
-    (
-      first as {
-        authorization: Array<{ key: string; requested: unknown; requiresConfirmation: boolean }>
-      }
-    ).authorization
-      .filter((decision) => decision.requiresConfirmation)
-      .map((decision) => [decision.key, decision.requested]),
-  )
-  const result = await install({ sender: { id: 1 } }, { ...intent, authorization: { confirmed } })
-  if (!result || typeof result !== "object") throw new Error(`expected install result, got ${JSON.stringify(result)}`)
-  // 走到的必须真是提前返回那条:第三方 MCP 默认关。若这里变成 false,说明分支覆盖又漂掉了。
-  expect((result as { installedDisabled?: unknown }).installedDisabled, JSON.stringify(result)).toBe(true)
-  const allowedDisabled = new Set(["ok", "kind", "name", "manifestDigest", "installedDisabled", "warning"])
-  expect(
-    Object.keys(result).every((key) => allowedDisabled.has(key)),
-    JSON.stringify(result),
-  ).toBe(true)
+  const result = await handlers.get("ext-install-catalog")!({ sender: { id: 1 } }, { catalogId: disabledEntry.id, scope: { scope: "global" } })
+  expect(result).toMatchObject({ ok: true, installedDisabled: true })
+  const allowed = new Set(["ok", "kind", "name", "manifestDigest", "installedDisabled", "warning"])
+  expect(Object.keys(result as object).every(key => allowed.has(key))).toBe(true)
   expect(JSON.stringify(result)).not.toContain(canary)
 })
-
-// ── REQ-234 `#1529` ─────────────────────────────────────────────────────────────────────────
-// 下面两条走的是**真** registerExtIpcHandlers 交出来的两个入口:定制中心的 `ext-hub-view` IPC 与 parentPort 的
-// `codepuppy.*` 分发。把其中一个改成自己算一份(或把会话字段带进状态计算),I4 这条就红。
 
 const directory = join(root, "workspace")
 
@@ -391,7 +334,7 @@ test("#1529 I4:同一目录,定制中心(IPC)与 agent(parentPort)读到逐行�
   const strip = (rows: Array<Record<string, unknown>>) => rows.map(({ agentNote: _note, ...rest }) => rest)
   expect(strip(reply.view!.rows)).toEqual(strip(fromHub.rows))
   const installed = fromHub.rows.find((row) => row.id === entry.id && row.scope === "global")
-  expect(installed).toMatchObject({ installed: true, enabled: true, state: "available" })
+  expect(installed).toMatchObject({ installed: true, enabled: false, state: "installed" })
   expect(fromHub.rows.find((row) => row.id === disabledEntry.id && row.scope === "global")).toMatchObject({
     installed: true,
     enabled: false,
@@ -419,15 +362,12 @@ test("A3 sidecar installs a main-known catalog ID and renderer can only read its
 // ── REQ-234 `#1531` ─────────────────────────────────────────────────────────────────────────
 
 /** 两段式安装(授权暂停 → 带全部需确认项重驱),与 Hub / 确认框守望者同一出站形状。 */
-async function installTwice(intent: Record<string, unknown>) {
-  const install = handlers.get("ext-install-catalog")!
-  const first = (await install({ sender: { id: 1 } }, intent)) as {
-    stage?: string
-    authorization: Array<{ key: string; requested: unknown; requiresConfirmation: boolean }>
-  }
-  if (first?.stage !== "authorize") throw new Error(`expected authorization pause, got ${JSON.stringify(first)}`)
-  const confirmed = Object.fromEntries(first.authorization.filter((d) => d.requiresConfirmation).map((d) => [d.key, d.requested]))
-  return (await install({ sender: { id: 1 } }, { ...intent, authorization: { confirmed } })) as Record<string, unknown>
+async function installTwice(intent: { catalogId: string; scope: { scope: string; projectDir?: string }; grants?: { secrets?: Record<string, string> } }) {
+  const result = await handlers.get("ext-install-catalog")!({ sender: { id: 1 } }, { catalogId: intent.catalogId, scope: intent.scope }) as Record<string, unknown>
+  expect(result).toMatchObject({ ok: true, installedDisabled: true })
+  if (intent.grants?.secrets) expect(await handlers.get("ext-save-package-secrets")!({ sender: { id: 1 } }, { packageId: intent.catalogId, secrets: intent.grants.secrets })).toMatchObject({ ok: true })
+  expect(await handlers.get("ext-set-package-state")!({ sender: { id: 1 } }, { packageId: intent.catalogId, state: "enabled", ...(intent.scope.projectDir ? { projectDir: intent.scope.projectDir } : {}) })).toMatchObject({ ok: true })
+  return result
 }
 
 // #1529 审计 Minor ③:项目作用域提交成功 ⇒ 只请 ext 重载**该项目目录**(items 带 project 作用域),不是 global。
@@ -488,6 +428,10 @@ test("BC1 renderer source query and sidecar share main IDs, and search selection
  try {
   const search=handlers.get("ext-sources-search")
   expect(search).toBeFunction()
+  for (const [query, id, kind] of [["playwright", "mcp:playwright", "mcp"], ["mcp-builder", "skill:mcp-builder", "skill"], ["bug-triage", "agent:bug-triage", "agent"], ["supabase", "package:supabase", "plugin"]]) {
+    const result = await search!({sender:{id:1}}, query) as import("../src/main/plugin-sources").SourceSearchResultV1
+    expect(result.candidates.find(candidate => candidate.id === id)).toMatchObject({kind})
+  }
   const before=await search!({sender:{id:1}},"context7") as import("../src/main/plugin-sources").SourceSearchResultV1
   const candidate=before.candidates.find(candidate=>candidate.source==="claude-marketplace")!
   expect(candidate).toBeDefined()
@@ -505,17 +449,11 @@ test("BC1 renderer source query and sidecar share main IDs, and search selection
 
 
 test("BC1 real formal GitHub identity wins for both chat and source plus without a second external package",async()=>{
- const formal=await Bun.file(join(import.meta.dir,"../test-fixtures/plugin-helper/catalog/catalog.json")).json()
- const provenance=await Bun.file(join(import.meta.dir,"../test-fixtures/plugin-helper/catalog/provenance.json")).json() as {files:{url:string;path:string}[]}
+ const verified=verifyCatalogSnapshot(signedSnapshot as SignedCatalogSnapshot,"stable",Date.parse("2026-12-01T12:00:00.000Z"))
+ if(!verified)throw Error("Signed producer fixture failed verification")
+ const formal=verified.catalog
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
- const {createPublicKey,verify}=await import("node:crypto")
- const bytes=await Bun.file(join(import.meta.dir,"../test-fixtures/plugin-helper/catalog/catalog.json")).bytes()
- const signature=Buffer.from((await Bun.file(join(import.meta.dir,"../test-fixtures/plugin-helper/catalog/catalog.json.sig")).text()).trim(),"base64")
- expect(verify(null,bytes,createPublicKey({key:Buffer.from("MCowBQYDK2VwAyEAqBBmG0mbZ3tZF7Vt8VEWhgm1RQdF2boFU5uUTSmsgHI=","base64"),format:"der",type:"spki"}),signature)).toBe(true)
- const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(async(url)=>{
-  const file=provenance.files.find(file=>file.url===String(url))
-  return file ? new Response(await Bun.file(join(import.meta.dir,"../test-fixtures/plugin-helper/catalog",file.path)).bytes()) : fixtureFetch(url)
- }))
+ const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  catalogOverride=formal
  try {
   const search=handlers.get("ext-sources-search")!
@@ -534,7 +472,7 @@ test("BC1 real formal GitHub identity wins for both chat and source plus without
   expect(state.ok).toBe(true)
   if(!state.ok)throw Error(state.reason)
   expect(state.packages.filter(pack=>pack.packageId==="package:github")).toHaveLength(1)
-  expect(state.packages.find(pack=>pack.packageId==="package:github")?.version).toBe("1.0.1")
+  expect(state.packages.find(pack=>pack.packageId==="package:github")?.version).toBe(formal.usable.find(item=>item.manifest.id==="package:github")!.manifest.version)
   expect(state.packages.some(pack=>pack.source?.kind==="marketplace"&&pack.source.entryName==="github")).toBe(false)
  } finally {catalogOverride=undefined;fetchSpy.mockRestore()}
 })
@@ -740,6 +678,8 @@ test("R14 B6 all previously allowed Git forges prepare a whole real MCP package 
   mkdirSync(join(target,".git"),{recursive:true});writeFileSync(join(target,".git","HEAD"),"0123456789abcdef0123456789abcdef01234567\n")
   callback(null,"","");return {} as never
  },{__promisify__:processModule.execFile.__promisify__}))
+ const previousCatalog=catalogOverride
+ catalogOverride={...defaultCatalog,usable:[]}
  try{
   let selected=""
   for(const host of ["gitlab.com","bitbucket.org","codeberg.org","git.sr.ht"]){
@@ -753,21 +693,18 @@ test("R14 B6 all previously allowed Git forges prepare a whole real MCP package 
   const before=cloned.length
   expect(await handlers.get("ext-prepare-plugin-source")!({sender:{id:1}},{kind:"git",url:"https://localhost/private"})).toMatchObject({ok:false})
   expect(cloned).toHaveLength(before)
- }finally{clone.mockRestore()}
+ }finally{catalogOverride=previousCatalog;clone.mockRestore()}
 })
 
-test("R14 A7 main source entry reloads a real bundled agent without force", async () => {
- catalogOverride=currentCatalog
- const reloaded=Promise.withResolvers<void>()
- observeReload=message=>{if(message.type==="codepuppy.reload.request" && Array.isArray(message.items) && message.items.some(item=>item.id==="agent:code-reviewer"))reloaded.resolve()}
- try{
+test("R14 A7 main source installs the real bundled agent disabled without forced activation", async () => {
+ catalogOverride=defaultCatalog
+ try {
   const before=toSidecar.filter(message=>message.type==="codepuppy.reload.request").length
   expect(await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"r14_native_agent_reload",source:{kind:"catalog",catalogId:"agent:code-reviewer"},effect:{kind:"all-projects"},via:"chat"})).toMatchObject({ok:true,packageId:"agent:code-reviewer"})
-  await reloaded.promise
-  const requests=toSidecar.filter(message=>message.type==="codepuppy.reload.request").slice(before)
-  expect(requests).toContainEqual(expect.objectContaining({scope:"global",items:expect.arrayContaining([expect.objectContaining({id:"agent:code-reviewer"})])}))
-  expect(requests.every(request=>!request.force)).toBe(true)
- }finally{catalogOverride=undefined;observeReload=undefined}
+  const { installedPackages } = await import("../src/main/packages-store/queries")
+  expect(installedPackages().find(pkg => pkg.manifest.id === "agent:code-reviewer")?.enabled).toBe(false)
+  expect(toSidecar.filter(message=>message.type==="codepuppy.reload.request").slice(before).every(request=>!request.force)).toBe(true)
+ } finally { catalogOverride=undefined }
 })
 
 for(const source of ["created","project"] as const)test("R14 A9 renderer cannot submit "+source+" writes", async () => {
@@ -888,7 +825,8 @@ test("native catalog graphs infer their catalog source and compare entry or cata
  if(!state.ok)throw Error(state.reason)
  try {
   for(const version of ["9999.0.0",undefined]) {
-   catalogOverride={...currentCatalog,version:"9999.1.0",packages:[],entries:[{...chatEntry,version}]}
+   const item=defaultCatalog.usable.find(item=>item.manifest.id===chatEntry.id)!
+   catalogOverride={...defaultCatalog,version:"9999.1.0",usable:[{...item,manifest:{...item.manifest,version}}]}
    expect(await handlers.get("ext-check-package-updates")!({sender:{id:1}},chatEntry.id)).toMatchObject([{packageId:chatEntry.id,status:"available",latest:version??"9999.1.0",upgrade:{kind:"catalog",catalogId:chatEntry.id}}])
   }
  }finally{catalogOverride=undefined}

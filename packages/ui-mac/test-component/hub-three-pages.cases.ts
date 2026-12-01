@@ -1,3 +1,4 @@
+import { catalogFixture } from "../test-fixtures/catalog-v2/fixture"
 // `#1594`(REQ-236 T18/T19):定制中心收成连接器 / 技能 / 助手三页 —— 每条 AC 一个具名判据。
 //
 // 独立进程运行:真实 Solid DOM 构建 + **真实** `useExtensions` + **真实** `ExtensionHub`(批准稿
@@ -17,7 +18,8 @@ import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
 import { hrefFor } from "../src/shared/route-manifest"
-import bundledCatalog from "../src/renderer/extensions/codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../test-fixtures/catalog-v2/fixture"
+const bundledCatalog = await rendererCatalogFixture()
 import { DEFAULT_BUILTIN_POLICY } from "../src/main/codepuppy-builtin-policy"
 import { evaluatePackageForHost, packageActionForReason } from "../src/main/package-installability"
 import type { CatalogPackageViewV1 } from "../src/shared/catalog-package-view"
@@ -59,6 +61,8 @@ let pathname = "/"
 let removalPending: Promise<void> | undefined
 let inventoryRows: unknown[] = []
 let hubRows: unknown[] = []
+let hubWarnings: string[] = []
+let inventoryError: { code: "integrity"; message: string } | undefined
 let installedPackages: InstalledPackageV1[] = []
 let packageAuthorizationItems: unknown[] = []
 let factorySkillIds: string[] = []
@@ -119,7 +123,7 @@ mock.module("../src/renderer/auth-recovery", () => ({
   },
 }))
 mock.module("@solidjs/router", () => ({ useLocation: () => ({ get pathname() { return pathname } }) }))
-mock.module("../src/renderer/codepuppy-ui/Banner", () => ({ Banner: () => null }))
+mock.module("../src/renderer/codepuppy-ui/providers", () => ({ useContractHealth: () => () => null }))
 
 Object.defineProperty(window, "api", {
   configurable: true,
@@ -138,7 +142,7 @@ Object.defineProperty(window, "api", {
       sessionGrants: async () => ({ grants: [] }),
       factorySkillIds: async () => factorySkillIds,
       onSessionGrantsEnded: () => () => {},
-      inventoryView: async () => ({ catalogVersion: null, catalogChannel: null, rows: inventoryRows, warnings: [] }),
+      inventoryView: async () => ({ catalogVersion: null, catalogChannel: null, rows: inventoryRows, warnings: [], ...(inventoryError ? { error: inventoryError } : {}) }),
       installedPackages: async () => ({ ok: true as const, packages: installedPackages }),
       nativeSources: async (projectDir?: string) => (nativeMain ? { ok: true as const, rows: await nativeMain.rows(projectDir) } : { ok: true as const, rows: [] }),
       setNativeSourceState: async (intent: unknown) => (nativeMain ? nativeMain.setState(intent) : { ok: false as const, reason: "no native main" }),
@@ -176,7 +180,7 @@ Object.defineProperty(window, "api", {
         calls.importSkillFolder++
         return { ok: false as const, canceled: true, detail: "canceled" }
       },
-      hubView: async () => ({ directory: "/", rows: hubRows, warnings: [] }),
+      hubView: async () => ({ directory: "/", rows: hubRows, warnings: hubWarnings }),
       reloadRequest: async () => ({ ok: true as const, generation: 1 }),
       onSourcesSearchProgress: () => () => {},
       onHubViewChanged: (listener: () => void) => { hubListeners.add(listener); return () => { hubListeners.delete(listener) } },
@@ -221,16 +225,16 @@ test("catalog package owns one installed row across pages with its switch in the
   const { hubPackageFixture } = await import("./hub-package.fixture")
   const sample = hubPackageFixture()
   installedPackages = sample.packages.map((entry) => ({
-    packageId: entry.prelude.packageId,
+    packageId: entry.id,
     installedGraphDigest: "sha256:" + "a".repeat(64),
-    displayName: entry.presentation.displayName,
-    rootComponentName: entry.root.split(":")[1]!,
-    version: entry.prelude.version,
+    displayName: entry.presentation!.displayName!,
+    rootComponentName: entry.entries[0]!.sourceName,
+    version: entry.version ?? null,
     origin: "catalog",
     desiredState: "enabled",
-    components: entry.components.map((component) => ({
-      componentId: component.id, kind: component.profileId === "mcp-remote" ? "mcp" : component.profileId,
-      name: component.id.split(":")[1]!, required: component.required, desiredState: "enabled" as const,
+    components: entry.entries.map((component) => ({
+      componentId: component.id, kind: component.kind as InstalledPackageV1["components"][number]["kind"],
+      name: component.sourceName, required: true, desiredState: "enabled" as const,
     })),
   }))
   receipts = installedPackages.flatMap((pack) => pack.components.map((component) => receipt(component.componentId, component.name, component.kind)))
@@ -257,7 +261,7 @@ test("package plus installs directly before separate credentials without an inst
   calls.installPackage.length = 0
   const { hubPackageFixture } = await import("./hub-package.fixture")
   const sample = hubPackageFixture()
-  const view = await evaluatePackageForHost(sample.packages[0], { fetchPayload: sample.fetchBytes })
+  const view = await evaluatePackageForHost(sample.packages[0])
   remoteCatalog = { source: "remote", catalog: { version: "hub-real", entries: bundledCatalog.entries, packages: [view] } }
   mount()
   await waitFor(() => expect(q('[data-package-card="package:github"]')).toBeInstanceOf(HTMLElement))
@@ -276,13 +280,13 @@ test("installed package management keeps token entry available after closing its
   const { hubPackageFixture } = await import("./hub-package.fixture")
   const entry = hubPackageFixture().packages[0]!
   installedPackages = [{
-    packageId: entry.prelude.packageId, installedGraphDigest: "sha256:" + "b".repeat(64),
-    displayName: entry.presentation.displayName, rootComponentName: "github", version: entry.prelude.version,
+    packageId: entry.id, installedGraphDigest: "sha256:" + "b".repeat(64),
+    displayName: entry.presentation!.displayName!, rootComponentName: "github", version: entry.version ?? null,
     origin: "catalog", desiredState: "disabled",
-    components: [{ componentId: entry.root, kind: "mcp", name: "github", required: true, desiredState: "disabled" }],
+    components: [{ componentId: entry.entries[0]!.id, kind: "mcp", name: "github", required: true, desiredState: "disabled" }],
   }]
-  packageAuthorizationItems = [{ kind: "secret", componentId: entry.root, prerequisiteId: `${entry.root}#GITHUB_PERSONAL_ACCESS_TOKEN`, serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
-  receipts = [receipt(entry.root, "github", "mcp")]
+  packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
+  receipts = [receipt(entry.entries[0]!.id, "github", "mcp")]
   mount()
   await waitFor(() => expect(q('[data-installed-package="package:github"]')).toBeInstanceOf(HTMLElement))
   click(q('[data-installed-package="package:github"] [data-more]'))
@@ -344,6 +348,8 @@ function reset() {
   receipts = []
   inventoryRows = []
   hubRows = []
+  hubWarnings = []
+  inventoryError = undefined
   installedPackages = []
   factorySkillIds = []
   packageAuthorizationItems = []
@@ -558,11 +564,9 @@ test("AC5 每页顶部「已安装」一组,已装行的「…」含停用 / 移
 
 test("AC6 需要令牌的扩展包仍可直接添加,安装与令牌填写分开", async () => {
   reset()
-  const sample = (bundledCatalog as { packages: Array<{ prelude: { packageId: string; version: string }; presentation: { displayName: string; description: string } }> }).packages.find(
-    (pack) => pack.prelude.packageId === "package:github-official",
-  )!
+  const sample = catalogFixture().usable.find(item => item.manifest.id === "package:github-official")!.manifest
   const github: CatalogPackageViewV1 = {
-    catalogId: sample.prelude.packageId,
+    catalogId: sample.id,
     verdict: "compatible",
     action: packageActionForReason("package-prerequisite-required"),
     components: [{ componentId: "mcp:github-official", role: "root", required: true, included: true, skipReasonCode: null }],
@@ -570,7 +574,7 @@ test("AC6 需要令牌的扩展包仍可直接添加,安装与令牌填写分开
       status: "required-action",
       items: [{ prerequisiteId: "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN", label: "GITHUB_PERSONAL_ACCESS_TOKEN", required: true }],
     },
-    presentation: { ...sample.presentation, version: sample.prelude.version },
+    presentation: { ...sample.presentation, displayName: sample.presentation?.displayName ?? sample.name, description: sample.description ?? "", version: sample.version! },
   }
   remoteCatalog = {
     source: "remote",
@@ -579,7 +583,7 @@ test("AC6 需要令牌的扩展包仍可直接添加,安装与令牌填写分开
   mount("connectors")
   await waitFor(() => expect(q("[data-package-card='package:github-official']")).toBeInstanceOf(HTMLElement))
   const row = q("[data-package-card='package:github-official']")!
-  expect(q(".codepuppy-ext-kit-desc", row)?.textContent).toBe(sample.presentation.description)
+  expect(q(".codepuppy-ext-kit-desc", row)?.textContent).toBe(sample.description ?? "")
   expect(qa("button", row).map((button) => [button.hasAttribute("data-iact"), button.getAttribute("aria-label")?.startsWith("安装")])).toEqual([[true, true]])
   expect(row.textContent).not.toContain("GITHUB_PERSONAL_ACCESS_TOKEN")
   expect(document.body.textContent).not.toContain("需要先处理")
@@ -665,11 +669,8 @@ async function installedCloud() {
   receipts = [cloudReceipt]
   installedPackages = [structuredClone(cloudPackage)]
   inventoryRows = [inventoryRow("cloud:image", "image", "cloud", "enabled")]
-  // Real bundled envelope + existing producer payload; rebind its digest to exercise the host's own view projection.
-  const envelope = structuredClone(bundledCatalog.packages.find((pack) => pack.prelude.packageId === cloudPackage.packageId)!)
-  const payload = new Uint8Array(await Bun.file(new URL("../src/main/fixtures/hub-cloud-payload.json", import.meta.url)).arrayBuffer())
-  envelope.components[0].payloadRef = { ...envelope.components[0].payloadRef, sha256: new Bun.CryptoHasher("sha256").update(payload).digest("hex"), bytes: payload.length }
-  const view = await evaluatePackageForHost(envelope, { fetchPayload: async () => payload })
+  const manifest = catalogFixture().usable.find(item => item.manifest.id === cloudPackage.packageId)!.manifest
+  const view = await evaluatePackageForHost(manifest)
   expect(view.verdict).toBe("compatible")
   remoteCatalog = { source: "remote", catalog: { version: bundledCatalog.version, entries: bundledCatalog.entries, packages: [view] } }
 }
@@ -768,9 +769,9 @@ async function realInstalledPackage(index: number, state: "enabled" | "disabled"
   const { hubPackageFixture } = await import("./hub-package.fixture")
   const sample = hubPackageFixture()
   const entry = sample.packages[index]!
-  const view = await evaluatePackageForHost(entry, { fetchPayload: sample.fetchBytes })
+  const view = await evaluatePackageForHost(entry)
   remoteCatalog = { source: "remote", catalog: { version: "hub-real", entries: bundledCatalog.entries, packages: [view] } }
-  installedPackages = [{ packageId: entry.prelude.packageId, installedGraphDigest: "sha256:" + "c".repeat(64), displayName: entry.presentation.displayName, rootComponentName: entry.root.split(":")[1]!, version: entry.prelude.version, origin: "catalog", desiredState: state, components: entry.components.map((component) => ({ componentId: component.id, kind: component.profileId === "mcp-remote" ? "mcp" : component.profileId, name: component.id.split(":")[1]!, required: component.required, desiredState: state })) }]
+  installedPackages = [{ packageId: entry.id, installedGraphDigest: "sha256:" + "c".repeat(64), displayName: entry.presentation!.displayName!, rootComponentName: entry.entries[0]!.sourceName, version: entry.version ?? null, origin: "catalog", desiredState: state, components: entry.entries.map((component) => ({ componentId: component.id, kind: component.kind as InstalledPackageV1["components"][number]["kind"], name: component.sourceName, required: true, desiredState: state })) }]
   receipts = installedPackages[0]!.components.map((component) => receipt(component.componentId, component.name, component.kind))
   return entry
 }
@@ -785,7 +786,7 @@ async function managePackage(packageId: string) {
 test("package idle switch converges from applying to off on the existing event and can turn on again", async () => {
   reset()
   const entry = await realInstalledPackage(0)
-  packageAuthorizationItems = [{ kind: "secret", componentId: entry.root, prerequisiteId: `${entry.root}#GITHUB_PERSONAL_ACCESS_TOKEN`, serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
+  packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
   mcpStates.github = { status: "connected" }
   mount()
   await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("待填令牌"))
@@ -793,11 +794,11 @@ test("package idle switch converges from applying to off on the existing event a
   click(q('[data-installed-package] [data-more]'))
   click(q('[role="switch"]'))
   await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("正在生效"))
-  expect(calls.packageState).toEqual([{ packageId: entry.prelude.packageId, state: "disabled" }])
+  expect(calls.packageState).toEqual([{ packageId: entry.id, state: "disabled" }])
   expect(document.body.textContent).not.toContain("这轮回答结束后生效")
   expect(q('[data-hub-reload-now]')).toBeNull()
   mcpStates.github = { status: "disabled" }
-  hubRows = [hubRow(entry.root, "github", "mcp", "installed")]
+  hubRows = [hubRow(entry.entries[0]!.id, "github", "mcp", "installed")]
   for (const listener of hubListeners) listener()
   await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain("已关闭"))
   leaveApplying = false
@@ -813,9 +814,9 @@ test("package idle switch converges from applying to off on the existing event a
 test("enabled package missing its token shows the prerequisite even while its connector row stays reload-pending", async () => {
   reset()
   const entry = await realInstalledPackage(0)
-  packageAuthorizationItems = [{ kind: "secret", componentId: entry.root, prerequisiteId: `${entry.root}#GITHUB_PERSONAL_ACCESS_TOKEN`, serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
+  packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
   mcpStates.github = { status: "failed", error: "MCP failed" }
-  hubRows = [hubRow(entry.root, "github", "mcp", "reload-pending", "not-loaded"), hubRow(entry.prelude.packageId, "github", "package", "reload-pending", "not-loaded")]
+  hubRows = [hubRow(entry.entries[0]!.id, "github", "mcp", "reload-pending", "not-loaded"), hubRow(entry.id, "github", "package", "reload-pending", "not-loaded")]
   mount()
   await waitFor(() => expect(q('[data-installed-package] [data-prerequisite]')?.textContent).toBe("待填令牌"))
   expect(q('[data-installed-package]')?.textContent).not.toContain("正在生效")
@@ -827,9 +828,9 @@ test("enabled package missing its token shows the prerequisite even while its co
 test("enabled package whose local connector failed to start shows a localized failure instead of applying forever", async () => {
   reset()
   const entry = await realInstalledPackage(0)
-  packageAuthorizationItems = [{ kind: "secret", componentId: entry.root, prerequisiteId: `${entry.root}#GITHUB_PERSONAL_ACCESS_TOKEN`, serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: true }]
+  packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: true }]
   mcpStates.github = v1McpStatus({ status: "failed", error: "[codepuppy:handshake_timeout] Request timed out (handshake_timeout)" }) as typeof mcpStates.github
-  hubRows = [hubRow(entry.root, "github", "mcp", "reload-pending", "not-loaded"), hubRow(entry.prelude.packageId, "github", "package", "reload-pending", "not-loaded")]
+  hubRows = [hubRow(entry.entries[0]!.id, "github", "mcp", "reload-pending", "not-loaded"), hubRow(entry.id, "github", "package", "reload-pending", "not-loaded")]
   mount()
   await waitFor(() => expect(q('[data-installed-package] .codepuppy-ext-kit-desc[data-err]')?.textContent).toBe("启动超时"))
   expect(q('[data-installed-package] [data-row-status]')?.textContent).toBe("未能启用")
@@ -852,9 +853,9 @@ test("catalog connector row with a start failure shows the localized short reaso
 test("package whose last reload failed shows a localized short reason and keeps main's raw reason in developer details", async () => {
   reset()
   const entry = await realInstalledPackage(0)
-  packageAuthorizationItems = [{ kind: "secret", componentId: entry.root, prerequisiteId: `${entry.root}#GITHUB_PERSONAL_ACCESS_TOKEN`, serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: true }]
+  packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: true }]
   const raw = "official-connector-needs-reentry: runtime refresh failed"
-  hubRows = [{ ...hubRow(entry.root, "github", "mcp", "reload-pending"), stateReason: { code: "reload-failed", detail: raw } }]
+  hubRows = [{ ...hubRow(entry.entries[0]!.id, "github", "mcp", "reload-pending"), stateReason: { code: "reload-failed", detail: raw } }]
   mount()
   await waitFor(() => expect(q('[data-installed-package] .codepuppy-ext-kit-desc[data-err]')?.textContent).toBe("上次未能生效"))
   expect(q('[data-installed-package] [data-row-status]')?.textContent).toBe("未能启用")
@@ -883,17 +884,17 @@ test("package switch reflects failed and completed main results without a second
 test("package token dialog explains purpose and real retrieval, clears cancelled input and saves to its package only", async () => {
   reset()
   const entry = await realInstalledPackage(0, "disabled")
-  const prerequisiteId = `${entry.root}#GITHUB_PERSONAL_ACCESS_TOKEN`
-  packageAuthorizationItems = [{ kind: "secret", componentId: entry.root, prerequisiteId, serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
+  const prerequisiteId = "GITHUB_PERSONAL_ACCESS_TOKEN"
+  packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId, serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: false }]
   mount()
-  await managePackage(entry.prelude.packageId)
+  await managePackage(entry.id)
   expect(q('[data-package-detail]')?.textContent).toContain("定制中心")
-  expect(q('[data-package-detail]')?.textContent).toContain(entry.prelude.version)
+  expect(q('[data-package-detail]')?.textContent).toContain(entry.version)
   click(q('[data-package-secret]'))
   await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
-  expect(q('[role="dialog"]')?.textContent).toContain("连接 github")
+  expect(q('[role="dialog"]')?.textContent).toContain("连接 " + entry.presentation!.displayName!)
   expect(q('input[type="password"]')?.getAttribute("placeholder")).toBe("粘贴令牌")
-  expect(q('[role="dialog"]')?.textContent).toContain("助手用它访问你的 github，保存在这台电脑的专用密钥存储中。")
+  expect(q('[role="dialog"]')?.textContent).toContain("助手用它访问你的 GitHub（官方，完整），保存在这台电脑的专用密钥存储中。")
   expect(q('[role="dialog"]')?.textContent).toContain("专用密钥存储")
   click(q('[role="dialog"] .codepuppy-ext-link'))
   expect(calls.links).toEqual(["https://github.com/settings/personal-access-tokens/new"])
@@ -908,7 +909,7 @@ test("package token dialog explains purpose and real retrieval, clears cancelled
   fresh.value = "invalid-hub-token-canary-r2"
   fresh.dispatchEvent(new Event("input", { bubbles: true }))
   click(q('[role="dialog"] .a-dialog-footer button'))
-  await waitFor(() => expect(calls.packageSecrets).toEqual([{ packageId: entry.prelude.packageId, secrets: { [prerequisiteId]: "invalid-hub-token-canary-r2" } }]))
+  await waitFor(() => expect(calls.packageSecrets).toEqual([{ packageId: entry.id, secrets: { [prerequisiteId]: "invalid-hub-token-canary-r2" } }]))
   await waitFor(() => expect(q('input[type="password"]')).toBeNull())
   expect(document.body.textContent).not.toContain("invalid-hub-token-canary-r2")
   expect(document.body.textContent).not.toContain("GITHUB_PERSONAL_ACCESS_TOKEN")
@@ -923,7 +924,7 @@ test("package login cancellation and failure keep the same installed package; di
   mcpStates.supabase = { status: "disabled" }
   authOutcome = "failed"
   mount()
-  await managePackage(entry.prelude.packageId)
+  await managePackage(entry.id)
   let finishAuth: () => void = () => {}
   authPending = new Promise<void>((resolve) => { finishAuth = resolve })
   click(q('[data-package-login]'))
@@ -934,7 +935,7 @@ test("package login cancellation and failure keep the same installed package; di
   finishAuth()
   authPending = undefined
   await flush()
-  expect(installedPackages[0]?.packageId).toBe(entry.prelude.packageId)
+  expect(installedPackages[0]?.packageId).toBe(entry.id)
   click(q('[data-package-login]'))
   await waitFor(() => expect(q('[role="dialog"] [role="alert"]')).toBeInstanceOf(HTMLElement))
   click(q('[role="dialog"] .a-dialog-close'))
@@ -952,7 +953,7 @@ test("package management uses the existing permission editor and removes once wi
   reset()
   const entry = await realInstalledPackage(1)
   mount()
-  await managePackage(entry.prelude.packageId)
+  await managePackage(entry.id)
   expect(q('[data-package-detail]')?.textContent).toContain("2 个技能 · 1 个连接器")
   const permissionButton = qa('.codepuppy-ext-kv-sec button').find((button) => button.textContent === "更改")!
   click(permissionButton)
@@ -975,11 +976,11 @@ test("package management uses the existing permission editor and removes once wi
   await flush()
   expect(calls.packageRemove).toHaveLength(1)
   finishRemoval()
-  await waitFor(() => expect(calls.packageRemove).toEqual([entry.prelude.packageId]))
+  await waitFor(() => expect(calls.packageRemove).toEqual([entry.id]))
   await waitFor(() => expect(q('[data-installed-package]')).toBeNull())
   expect(q('[data-installed-row="mcp:supabase"]')).toBeNull()
   expect(q('[data-installed-row="skill:supabase"]')).toBeNull()
-  expect(document.body.textContent).not.toContain(entry.prelude.packageId)
+  expect(document.body.textContent).not.toContain(entry.id)
 })
 
 test("graph marketplace source and notRunning facts reach the installed row and the same management page", async () => {
@@ -998,7 +999,7 @@ test("graph marketplace source and notRunning facts reach the installed row and 
     await waitFor(() => expect(q('[data-installed-package]')?.textContent).toContain(source))
     expect(q('[data-installed-package] [data-row-status]')?.textContent).toBe("未能启用")
     expect(q('[data-installed-package]')?.textContent).toContain("Code Puppy 不在引擎里运行第三方插件代码")
-    await managePackage(entry.prelude.packageId)
+    await managePackage(entry.id)
     expect(q('[data-package-detail]')?.textContent).toContain(source)
     expect(q('[data-package-detail]')?.textContent).not.toContain("本地文件夹")
     expect(q('[data-package-detail]')?.textContent).toContain("anthropics/claude-plugins-official")
@@ -1069,16 +1070,16 @@ test("package management navigation survives a closed hub and a later reopen", a
     onClose: () => setExtHubOpen(false),
   }), root))
   expect(q('[data-package-detail]')).toBeNull()
-  openPackageManagement(entry.prelude.packageId)
-  await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(entry.prelude.packageId))
+  openPackageManagement(entry.id)
+  await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(entry.id))
   // 顶级页面没有关闭按钮(冻结稿):Esc 先退出管理页、再离开定制中心(侧栏入口同样关闭)。
   document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
   await waitFor(() => expect(q('[data-package-detail]')).toBeNull())
   document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
   await waitFor(() => expect(extHubOpen()).toBe(false))
   expect(q('[data-package-detail]')).toBeNull()
-  openPackageManagement(entry.prelude.packageId)
-  await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(entry.prelude.packageId))
+  openPackageManagement(entry.id)
+  await waitFor(() => expect(q('[data-package-detail]')?.getAttribute("data-package-detail")).toBe(entry.id))
   expect(calls.installPackage).toEqual([])
   expect(calls.packageState).toEqual([])
 })
@@ -1087,14 +1088,14 @@ test("package management navigation survives a closed hub and a later reopen", a
 test("official credential dialogs reuse DSN and PAT help and report credential save failures", async () => {
   for (const [name, variable, help] of [["dbhub-readonly", "DSN", "codepuppy.ext.officialSqliteDsn"], ["github-official", "GITHUB_PERSONAL_ACCESS_TOKEN", "codepuppy.ext.officialGithubPat"]] as const) {
     reset()
-    const entry = bundledCatalog.packages.find((entry) => entry.prelude.packageId === `package:${name}`)!
+    const entry = catalogFixture().usable.find(item => item.manifest.id === `package:${name}`)!.manifest
     // Actual bundled catalog entry; only the renderer IPC read model is constructed here.
-    installedPackages = [{ packageId: entry.prelude.packageId, installedGraphDigest: "sha256:" + "a".repeat(64), displayName: entry.presentation.displayName, rootComponentName: name, version: entry.prelude.version, origin: "catalog", desiredState: "enabled", components: entry.components.map((component) => ({ componentId: component.id, kind: "mcp", name, required: component.required, desiredState: "enabled" })) }]
-    receipts = [receipt(entry.root, name, "mcp")]
-    packageAuthorizationItems = [{ kind: "secret", componentId: entry.root, prerequisiteId: `${entry.root}#${variable}`, serviceName: name, label: variable, saved: false }]
+    installedPackages = [{ packageId: entry.id, installedGraphDigest: "sha256:" + "a".repeat(64), displayName: entry.presentation!.displayName!, rootComponentName: name, version: entry.version ?? null, origin: "catalog", desiredState: "enabled", components: entry.entries.map((component) => ({ componentId: component.id, kind: "mcp", name, required: true, desiredState: "enabled" })) }]
+    receipts = [receipt(entry.entries[0]!.id, name, "mcp")]
+    packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: variable, serviceName: name, label: variable, saved: false }]
     secretFailure = "package credentials could not be saved"
     mount()
-    await managePackage(entry.prelude.packageId)
+    await managePackage(entry.id)
     click(q('[data-package-secret]'))
     await waitFor(() => expect(q('input[type="password"]')).toBeInstanceOf(HTMLInputElement))
     expect(q('[role="dialog"]')?.textContent).toContain(zh[help])
@@ -1106,7 +1107,7 @@ test("official credential dialogs reuse DSN and PAT help and report credential s
     click(q('[role="dialog"] .a-dialog-footer button'))
     await waitFor(() => expect(q('[role="dialog"] [role="alert"]')?.textContent).toBe("凭据未能保存，请检查填写内容后重试。"))
     expect(q('[role="dialog"]')?.textContent).not.toContain(zh["codepuppy.ext.mcpAuthFailed"])
-    expect(installedPackages[0]?.packageId).toBe(entry.prelude.packageId)
+    expect(installedPackages[0]?.packageId).toBe(entry.id)
   }
 })
 
@@ -1476,3 +1477,26 @@ test("native project rows show consent words and the manage page writes the full
 })
 
 afterAll(async () => { await nativeLedger?.close() })
+
+// Integration: actual Hub/useExtensions/Banner; only main IPC and engine responses are substituted.
+for (const source of ["hub", "inventory"] as const) test(`degraded ${source} records remain visible above the Hub pages`, async () => {
+  reset()
+  if (source === "hub") hubWarnings = ["扩展记录无法读取"]
+  if (source === "inventory") inventoryError = { code: "integrity", message: "扩展记录无法读取" }
+  mount()
+  await waitFor(() => expect(q(".a-banner.warning")?.textContent).toContain("当前列表可能不完整"))
+  expect(qa(".codepuppy-ext-tab")).toHaveLength(3)
+  if (source === "hub") {
+    hubWarnings = []
+    for (const listener of hubListeners) listener()
+    await waitFor(() => expect(q(".a-banner.warning")).toBeNull())
+  }
+})
+
+test("healthy extension records do not show a degraded-store warning", async () => {
+  reset()
+  mount()
+  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(3))
+  await flush()
+  expect(q(".a-banner.warning")).toBeNull()
+})

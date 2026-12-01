@@ -83,8 +83,7 @@ import { curatedOf, curationMapOf, curationOf, isArchived, isSessionGrant, split
 import { findSessionGrant, sessionGrantKeyOf, sessionRefusalRoute, sessionToggleView } from "./ext-session-toggle"
 import { curationActivationFacts, type Curation, type CurationStatus } from "../../shared/catalog-curation"
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
-import { packageComponentEntries, pluginInstallFailureKey, installedPackagePresentation, packageRetainedReasonKey, pluginSourceLabelKey } from "./ext-package-presentation"
-import { packageListingTextV1 } from "../../shared/host-extension-package-contract/decoder"
+import { packageSupportTierKey, packageComponentEntries, pluginInstallFailureKey, installedPackagePresentation, packageRetainedReasonKey, pluginSourceLabelKey } from "./ext-package-presentation"
 import { extIpc } from "./ext-ipc"
 import { PROJECT_HIDDEN_DIR } from "../../shared/project-hidden-dir"
 import "./extension-hub.css"
@@ -888,7 +887,7 @@ export function ExtensionHub(props: {
   const matchesPackage = (view: CatalogPackageViewV1) => {
     const q = query().trim().toLowerCase()
     if (!q) return true
-    return `${view.presentation.displayName} ${view.catalogId} ${view.presentation.description} ${packageListingTextV1(view.listing, "developerName") ?? ""}`
+    return `${view.presentation.displayName} ${view.catalogId} ${view.presentation.description} ${view.ownership?.authored ?? ""}`
       .toLowerCase()
       .includes(q)
   }
@@ -1574,17 +1573,22 @@ export function ExtensionHub(props: {
       >
         {/* `#1287`:发布者签名的 logo;缺就是首字母(底色一律是中性的 --a-monogram-bg,冻结稿 `#hub-connectors`)。 */}
         <span class="codepuppy-ext-kit-ic">
-          <Show when={lineIconFor(view().catalogId)} fallback={<PackageLogo listing={view().listing} fallback={view().presentation.displayName} />}>
+          <Show when={lineIconFor(view().catalogId)} fallback={<PackageLogo fallback={view().presentation.displayName} />}>
             {(name) => <HubIc name={name()} size={18} />}
           </Show>
         </span>
         <div class="codepuppy-ext-kit-body">
           <div class="codepuppy-ext-kit-ttl">
             <b>{view().presentation.displayName}</b>
+            <Show when={view().verdict === "update-required"}><small>{t("codepuppy.ext.packageVerdictUpdateRequired")}</small></Show>
           </div>
           <div class="codepuppy-ext-kit-desc" data-package-need={needsSetup() ? "" : undefined}>
             {view().presentation.description}
           </div>
+          <Show when={view().ownership}>{(ownership) => <small>{ownership().authored} · {t(packageSupportTierKey(ownership().supportTier))}</small>}</Show>
+          <Show when={view().presentation.category || view().presentation.license || view().presentation.runtimeDep || view().presentation.tools?.length}>
+            <small>{[view().presentation.category, view().presentation.license, view().presentation.runtimeDep, view().presentation.tools?.join(", ")].filter(Boolean).join(" · ")}</small>
+          </Show>
           <Show when={cardErr()[view().catalogId]}>
             <p class="codepuppy-ext-card-err" role="alert">{cardErr()[view().catalogId]}</p>
           </Show>
@@ -1592,14 +1596,14 @@ export function ExtensionHub(props: {
         <button
           class="codepuppy-ext-add"
           data-iact=""
-          aria-label={t("codepuppy.ext.packageInstallName", { name: view().presentation.displayName })}
+          aria-label={view().verdict === "update-required" ? t("codepuppy.ext.packageVerdictUpdateRequired") : t("codepuppy.ext.packageInstallName", { name: view().presentation.displayName })}
           disabled={installed() || !view().action.enabled || busy() === view().catalogId}
           onClick={(event) => {
             event.stopPropagation()
             void runPackageAction(view())
           }}
         >
-          <HubIc name="plus" />
+          <Show when={view().action.kind === "update-codepuppy"} fallback={<HubIc name="plus" />}>{t("codepuppy.ext.packageActionUpdateCodePuppy")}</Show>
         </button>
       </div>
     )
@@ -1887,7 +1891,7 @@ export function ExtensionHub(props: {
         <span class="codepuppy-ext-kit-ic">
           <Show when={lineIconFor(pack().packageId)} fallback={
             <Show when={view()} fallback={ic().glyph}>
-              {(entry) => <PackageLogo listing={entry().listing} fallback={packLabel(pack())} />}
+              {(entry) => <PackageLogo fallback={packLabel(pack())} />}
             </Show>
           }>
             {(name) => <HubIc name={name()} size={18} />}
@@ -2599,6 +2603,9 @@ export function ExtensionHub(props: {
                 </label>
                 <MoreMenu id="add" trigger={t("codepuppy.ext.add")} items={addItems()} />
               </header>
+              <Show when={ext.store.hubWarnings.length || governance()?.warnings.length || governance()?.error}>
+                <Banner kind="warning" title={t("codepuppy.ext.warning.incomplete")} />
+              </Show>
               {/* B11:mcp.status 整表读取失败此前静默空白(per-row error ≠ 整表失败) */}
               <Show when={ext.store.error}>
                 <Banner

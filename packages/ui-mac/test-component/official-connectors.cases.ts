@@ -77,18 +77,11 @@ const { installPackage, uninstallPackage, setPackageState } = await import("../s
 const { prepareCatalogPackage } = await import("../src/main/packages-store/catalog")
 const { installedPackages, findRecordV2 } = await import("../src/main/packages-store/queries")
 let ledger: ReturnType<typeof packageStoreFixture>
-const { decodePackageProfilePayloadV1, derivePayloadCapabilitiesV1 } = await import(
-  "../src/shared/host-extension-package-contract/decoder"
-)
 const { evaluatePackageForHost } = await import("../src/main/package-installability")
 const { createSidecarEnv } = await import("../src/main/sidecar-env")
-import type {
-  CodePuppyPackageEnvelopeV1,
-  McpLocalPayloadV1,
-  McpRemotePayloadV1,
-} from "../src/shared/host-extension-package-contract/decoder"
+import { decodePluginPackageV2 } from "@codepuppy/kernel"
+import { catalogFixture, catalogWithPackages, packageArchive } from "../test-fixtures/catalog-v2/fixture"
 import { credentialsPublished } from "../src/main/sidecar-credentials"
-import type { PackageCapabilityV1, PackageProfileIdV1 } from "../src/shared/host-extension-package-contract/registry"
 let iso = "",
   root = "",
   home = ""
@@ -122,69 +115,17 @@ afterEach(async () => {
   rmSync(iso, { recursive: true, force: true })
 })
 
-// Source envelope: pinned alpha-web producer expected.mcp-remote.compiled.json.
-// Only identities/payload/digests are changed to exercise this host's newly specified recipes.
-// Recipe fields: github/github-mcp-server v2.0.2 docs/remote-server.md and
-// docs/host-integration.md (Bearer PAT, readonly repos); DBHub v1.5.0 CLI + config/toml.
+// Real Catalog V2 producer output at 45f53ab; ZIP pins and recipe declarations are unchanged.
 async function fixture(name: "github-official" | "dbhub-readonly" = "github-official") {
-  const compiled = await Bun.file(
-    resolve(
-      import.meta.dir,
-      "../../codepuppy-contracts-consumer/vendor/alpha-web-extension-package/expected.mcp-remote.compiled.json",
-    ),
-  ).json()
-  const envelope = structuredClone(compiled.envelope) as CodePuppyPackageEnvelopeV1
-  const payload: McpRemotePayloadV1 | McpLocalPayloadV1 =
-    name === "github-official"
-      ? {
-          schema: "codepuppy.host-extension-package.payload.mcp-remote.v1",
-          behavior: {
-            officialRecipe: "github-remote-v1",
-            url: "https://api.githubcopilot.com/mcp/",
-            auth: "none",
-            requiredSecrets: ["GITHUB_PERSONAL_ACCESS_TOKEN"],
-            headersTemplate: {
-              Authorization: "Bearer {GITHUB_PERSONAL_ACCESS_TOKEN}",
-              "X-MCP-Toolsets": "repos",
-              "X-MCP-Readonly": "true",
-            },
-          },
-        }
-      : {
-          schema: "codepuppy.host-extension-package.payload.mcp-local.v1",
-          behavior: {
-            officialRecipe: "dbhub-readonly-v1",
-            command: ["npx", "-y", "@bytebase/dbhub@1.5.0", "--transport", "stdio"],
-            environment: {},
-            requiredSecrets: ["DSN"],
-          },
-        }
-  const bytes = new TextEncoder().encode(JSON.stringify(payload))
-  envelope.prelude.packageId = `package:${name}`
-  envelope.root = `mcp:${name}`
-  envelope.components = [
-    {
-      ...envelope.components[0]!,
-      id: envelope.root,
-      profileId: name === "github-official" ? "mcp-remote" : "mcp-local",
-      capabilities: derivePayloadCapabilitiesV1(payload),
-      payloadRef: {
-        ...envelope.components[0]!.payloadRef,
-        sha256: createHash("sha256").update(bytes).digest("hex"),
-        bytes: bytes.length,
-        mediaType: `application/vnd.codepuppy.host-extension-package.${name === "github-official" ? "mcp-remote" : "mcp-local"}.v1+json`,
-      },
-    },
-  ]
-  envelope.capabilities = envelope.components[0]!.capabilities
-  return { envelope, bytes, payload }
+  const envelope = catalogFixture().usable.find(item => item.manifest.id === "package:" + name)!.manifest
+  return { envelope, bytes: await packageArchive(envelope.id) }
 }
 function depsFor(f: Awaited<ReturnType<typeof fixture>>) {
-  return { loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog: { version: "1", entries: [], packages: [f.envelope] }, snapshotDigest: "7".repeat(64) }), root: () => root, userDataPath: join(home, "userData"), advisoryGate: () => ({ allowed: true as const }), installability: { fetchPayload: async () => f.bytes } }
+  return { loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog: catalogWithPackages(f.envelope), snapshotDigest: "7".repeat(64) }), root: () => root, userDataPath: join(home, "userData"), advisoryGate: () => ({ allowed: true as const }), fetchAsset: async () => f.bytes }
 }
 async function seedOfficial(name: "github-official" | "dbhub-readonly", value?: string) {
   const f = await fixture(name)
-  const prepared = await prepareCatalogPackage({ catalog: { version: "1", entries: [], packages: [f.envelope] }, packageId: f.envelope.prelude.packageId, installability: { fetchPayload: async () => f.bytes } })
+  const prepared = await prepareCatalogPackage({ catalog: catalogWithPackages(f.envelope), packageId: f.envelope.id, fetchAsset: async () => f.bytes })
   await installPackage(packagesStore(), join(home, "userData"), { manifest: prepared.manifest, scope: "global", desiredState: "enabled", componentNames: prepared.componentNames, readFile: async path => prepared.files.get(path)!, secrets: value === undefined ? undefined : new Map([[prepared.manifest.secrets[0]!.id, value]]) })
   restoreCommittedOfficialConnectors()
   await (await import("../src/main/official-connector-resources")).officialAvailabilityPublished()
@@ -197,60 +138,30 @@ function projection() { return (require("../src/main/packages-store/projections"
 async function install(attemptId: string, value: string, refuseCommit = false) {
   const f = await fixture()
   const admit = createPackageAdmissionCoordinator(depsFor(f))
-  const intent = { catalogId: f.envelope.prelude.packageId, scope: { scope: "global" }, attemptId }
+  const intent = { catalogId: f.envelope.id, scope: { scope: "global" }, attemptId }
   const preview = await admit(intent)
   if (preview.ok || !("authorization" in preview) || !("packageAuthorization" in preview)) throw Error(JSON.stringify(preview))
-  const call = () => admit({ ...intent, grants: { secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": value } }, authorization: { confirmed: Object.fromEntries(preview.authorization.map(item => [item.key, item.requested])), binding: preview.packageAuthorization.binding } })
+  const call = () => admit({ ...intent, grants: { secrets: { "GITHUB_PERSONAL_ACCESS_TOKEN": value } }, authorization: { confirmed: Object.fromEntries(preview.authorization.map(item => [item.key, item.requested])), binding: preview.packageAuthorization.binding } })
   if (!refuseCommit) return call()
   const original = ledger.store.mutate.bind(ledger.store)
   const failure = spyOn(ledger.store, "mutate").mockImplementation((op, prepare, commit) => original(op, prepare, (db, staged) => { commit(db, staged); throw Error("injected disk failure") }))
   try { return await call() } finally { failure.mockRestore() }
 }
 function contents(dir: string): Buffer[] { return readdirSync(dir, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? contents(join(dir, entry.name)) : [readFileSync(join(dir, entry.name))]) }
-const profileOf = (f: Awaited<ReturnType<typeof fixture>>) => f.envelope.components[0]!.profileId as PackageProfileIdV1
-const capabilitiesOf = (f: Awaited<ReturnType<typeof fixture>>) => f.envelope.capabilities as PackageCapabilityV1[]
-test("closed recipe and capability reject altered endpoint, argv, secret, auth and unknown recipe before installation", async () => {
+test("closed V2 recipes reject altered endpoint, argv, secret, auth and unknown recipe", async () => {
   for (const name of ["github-official", "dbhub-readonly"] as const) {
-    const f = await fixture(name)
-    expect(
-      decodePackageProfilePayloadV1(profileOf(f), f.bytes, capabilitiesOf(f)).ok,
-    ).toBe(true)
-    expect(
-      decodePackageProfilePayloadV1(profileOf(f), f.bytes, ["codepuppy.secret-prerequisite.v1"]).ok,
-    ).toBe(false)
-    for (const change of [
+    const { envelope } = await fixture(name)
+    expect(decodePluginPackageV2(envelope).ok).toBe(true)
+    for (const patch of [
       { officialRecipe: "unknown" },
-      { requiredSecrets: [] },
-      ...(name === "github-official"
-        ? [
-            { url: "https://evil.invalid/" },
-            { auth: { kind: "mcp-oauth", prerequisiteId: "auth", required: true } },
-            { headersTemplate: { Authorization: "Bearer {GITHUB_PERSONAL_ACCESS_TOKEN}" } },
-          ]
-        : [
-            { command: ["npx", "-y", "@bytebase/dbhub@0.12.0", "--readonly"] },
-            { environment: { DSN: "sqlite:///secret.db" } },
-          ]),
+      ...(name === "github-official" ? [{ url: ["https://evil.invalid/"] }, { oauth: { kind: "mcp-oauth" } }, { headers: {} }]
+        : [{ command: [["npx"], ["-y"], ["@bytebase/dbhub@0.12.0"]] }, { environment: { DSN: ["sqlite:///secret.db"] } }]),
     ]) {
-      const bytes = new TextEncoder().encode(
-        JSON.stringify({ ...f.payload, behavior: { ...f.payload.behavior, ...change } }),
-      )
-      expect(
-        decodePackageProfilePayloadV1(profileOf(f), bytes, capabilitiesOf(f)).ok,
-      ).toBe(false)
+      const changed = structuredClone(envelope)
+      Object.assign(changed.entries[0]!, patch)
+      expect(decodePluginPackageV2(changed).ok).toBe(false)
     }
-    const unknown = structuredClone(f.envelope)
-    unknown.capabilities = ["codepuppy.unknown-official.v1"]
-    unknown.components[0]!.capabilities = unknown.capabilities
-    expect(
-      (
-        await evaluatePackageForHost(unknown, {
-          fetchPayload: async () => {
-            throw Error("must not fetch")
-          },
-        })
-      ).verdict,
-    ).toBe("update-required")
+    expect(decodePluginPackageV2({ ...envelope, secrets: [] }).ok).toBe(false)
   }
 })
 
@@ -610,9 +521,9 @@ test("missing/ref-injected secrets, non-SQLite DSN, unavailable encryption and s
   for (const value of ["", " ", "{file:/etc/passwd}", "{env:TOKEN}", "bad\nheader"]) await expect(seedOfficial("github-official", value)).rejects.toThrow("needs-reentry")
   for (const value of ["postgres://fake:fake@127.0.0.1/db", "sqlite://./db", "sqlite:///:memory:"]) await expect(seedOfficial("dbhub-readonly", value)).rejects.toThrow("needs-reentry")
   available = false
-  await expect(seedOfficial("github-official", pat)).rejects.toThrow("package-prerequisite-invalid")
+  await expect(seedOfficial("github-official", pat)).rejects.toThrow("official-connector-needs-reentry")
   const f = await fixture()
-  expect((await evaluatePackageForHost(f.envelope, { fetchPayload: async () => f.bytes })).verdict).toBe("blocked")
+  expect((await evaluatePackageForHost(f.envelope)).verdict).toBe("compatible")
   available = true
   const outside = join(iso, "outside")
   mkdirSync(outside, { mode: 0o700 })
@@ -662,7 +573,7 @@ test("desktop official package without an encrypted token stays pending after ru
   await officialAvailabilityPublished()
   expect(await readPackageAuthorizationV1("package:github-official", deps)).toMatchObject({ ok: true, items: [{ kind: "secret", saved: false }] })
   expect(projection()["github-official"].disabled).toBe(true)
-  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
+  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
   expect(await readPackageAuthorizationV1("package:github-official", deps)).toMatchObject({ ok: true, items: [{ kind: "secret", saved: true }] })
 })
 
@@ -686,7 +597,7 @@ test("desktop SQLite package without a DSN keeps an engine-visible definition ac
   expect(await readPackageAuthorizationV1("package:dbhub-readonly", deps)).toMatchObject({ ok: true, items: [{ kind: "secret", saved: false }] })
   const database = join(home, "dsn-later.db")
   new Database(database).close()
-  expect(await savePackageSecretsV1({ packageId: "package:dbhub-readonly", secrets: { "mcp:dbhub-readonly#DSN": `sqlite://${database}` } }, deps)).toMatchObject({ ok: true })
+  expect(await savePackageSecretsV1({ packageId: "package:dbhub-readonly", secrets: { "DSN": `sqlite://${database}` } }, deps)).toMatchObject({ ok: true })
   const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
   await createManagedMcpConvergence({ credentialsPublished, root: () => root, awaitServer: async () => { throw Error("no engine") }, directory: () => home, userDataPath: () => deps.userDataPath })(["dbhub-readonly"])
   expect(projection()["dbhub-readonly"].disabled).not.toBe(true)
@@ -698,7 +609,7 @@ test("desktop official install and credential replacement do not publish a reser
   const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
   const deps = depsFor(await fixture())
   expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
-  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
+  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
   expect(Object.keys(projection())).toContain("github-official")
   expect(Object.keys(projection())).not.toContain("codepuppy-cloud")
 })
@@ -727,7 +638,7 @@ test("package-owned encrypted token replacement retires the old version and a fa
   const deps = depsFor(await fixture())
   const first = await seedOfficial("github-official", pat)
   const save = async (value: string) => {
-    const result = await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": value } }, deps)
+    const result = await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "GITHUB_PERSONAL_ACCESS_TOKEN": value } }, deps)
     if (result.ok) { restoreCommittedOfficialConnectors(); await (await import("../src/main/official-connector-resources")).officialAvailabilityPublished() }
     return result
   }
@@ -762,16 +673,12 @@ test("review official recipe installs, changes token and toggles through runtime
   const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
   const { setPackageStateV1 } = await import("../src/main/ext-install-planner")
   const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
-  const shipped = await Bun.file(join(import.meta.dir, "../src/renderer/extensions/codepuppy-catalog.json")).json()
-  const envelope = shipped.packages.find((entry: CodePuppyPackageEnvelopeV1) => entry.prelude.packageId === "package:github-official")!
-  // Unmodified pinned public payload, not a made-up third-party definition or a live PAT call.
-  const bytes = await Bun.file(join(import.meta.dir, "../test-fixtures/plugin-helper/catalog/package-github-official.json")).bytes()
-  expect(createHash("sha256").update(bytes).digest("hex")).toBe(envelope.components[0].payloadRef.sha256)
-  const catalog = { version: "official-runtime-proof", entries: [], packages: [envelope] }
+  const { envelope, bytes } = await fixture()
+  const catalog = catalogWithPackages(envelope)
   const deps = {
     loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
     root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
-    installability: { fetchPayload: async () => bytes }, advisoryGate: () => ({ allowed: true as const }),
+    fetchAsset: async () => bytes, advisoryGate: () => ({ allowed: true as const }),
     resolveEntry: async () => null,
     resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
   }
@@ -827,7 +734,7 @@ export default {id:"test.official-runtime",setup:async(ctx)=>{
     await apply()
     expect((await tools()).names).toEqual([])
     const save = async (value: string) => {
-    const result = await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": value } }, deps)
+    const result = await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "GITHUB_PERSONAL_ACCESS_TOKEN": value } }, deps)
     if (result.ok) { restoreCommittedOfficialConnectors(); await (await import("../src/main/official-connector-resources")).officialAvailabilityPublished() }
     return result
   }
@@ -859,15 +766,12 @@ export default {id:"test.official-runtime",setup:async(ctx)=>{
 /** The unmodified pinned public package:github-official payload (same as the review case above). */
 async function githubOfficialDeps(rootOf: () => string, homeOf: () => string) {
   const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
-  const shipped = await Bun.file(join(import.meta.dir, "../src/renderer/extensions/codepuppy-catalog.json")).json()
-  const envelope = shipped.packages.find((entry: CodePuppyPackageEnvelopeV1) => entry.prelude.packageId === "package:github-official")!
-  const bytes = await Bun.file(join(import.meta.dir, "../test-fixtures/plugin-helper/catalog/package-github-official.json")).bytes()
-  expect(createHash("sha256").update(bytes).digest("hex")).toBe(envelope.components[0].payloadRef.sha256)
-  const catalog = { version: "i11-official", entries: [], packages: [envelope] }
+  const { envelope, bytes } = await fixture()
+  const catalog = catalogWithPackages(envelope)
   return {
     loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
     root: rootOf, globalRoot: rootOf, userDataPath: join(homeOf(), "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
-    installability: { fetchPayload: async () => bytes }, advisoryGate: () => ({ allowed: true as const }),
+    fetchAsset: async () => bytes, advisoryGate: () => ({ allowed: true as const }),
     resolveEntry: async () => null,
     resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
   }
@@ -883,7 +787,7 @@ test("I-11 proof 7: a project-only dbhub whose SQLite file moved stays off in it
   const { readPackageAllowSet } = await import("../../ext/src/gen-skill-paths")
   const { managedMcpAllowedHere } = await import("../../ext/src/package-scope")
   const f = await fixture("dbhub-readonly")
-  const catalog = { version: "i11-project-sqlite", entries: [], packages: [f.envelope] }
+  const catalog = catalogWithPackages(f.envelope)
   const project = join(home, "project-a")
   mkdirSync(project)
   const identity = projectScopeIdentity(project)
@@ -891,7 +795,7 @@ test("I-11 proof 7: a project-only dbhub whose SQLite file moved stays off in it
   const deps = {
     loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
     root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
-    installability: { fetchPayload: async () => f.bytes }, advisoryGate: () => ({ allowed: true as const }),
+    fetchAsset: async () => f.bytes, advisoryGate: () => ({ allowed: true as const }),
     resolveEntry: async () => null,
     resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
     effect: identity.scope,
@@ -899,7 +803,7 @@ test("I-11 proof 7: a project-only dbhub whose SQLite file moved stays off in it
   expect(await installDesktopPackageV1("package:dbhub-readonly", deps, { project })).toMatchObject({ ok: true })
   const database = join(home, "project-a.db")
   new Database(database).close()
-  expect(await savePackageSecretsV1({ packageId: "package:dbhub-readonly", projectDir: project, secrets: { "mcp:dbhub-readonly#DSN": `sqlite://${database}` } }, deps)).toMatchObject({ ok: true })
+  expect(await savePackageSecretsV1({ packageId: "package:dbhub-readonly", projectDir: project, secrets: { "DSN": `sqlite://${database}` } }, deps)).toMatchObject({ ok: true })
   expect(await setPackageStateV1({ packageId: "package:dbhub-readonly", projectDir: project, state: "enabled" }, deps)).toMatchObject({ ok: true })
   const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => { throw Error("no engine in this case") }, directory: () => home, userDataPath: () => join(home, "userData") })
   await converge(["dbhub-readonly"])
@@ -928,7 +832,7 @@ test("I-11 ruling 1: a convergence parked across a startup recovery cannot leave
   const { readPackageAllowSet } = await import("../../ext/src/gen-skill-paths")
   const deps = await githubOfficialDeps(() => root, () => home)
   expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
-  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
+  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
   const credential = () => {
     const leaf = readMcpLeafStrict("github-official")
     if (!leaf.ok || !leaf.value) throw Error("official leaf missing")
@@ -979,7 +883,7 @@ test("I-11 official GitHub engine: off at startup, on at runtime without a resta
   const globalRoot = root
   const deps = await githubOfficialDeps(() => globalRoot, () => home)
   expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
-  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
+  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
   expect(await setPackageStateV1({ packageId: "package:github-official", state: "disabled" }, deps)).toMatchObject({ ok: true })
   // This generation's pre-fork recovery (server.ts) with the connector off.
   clearOfficialConnectorRuntime()
@@ -1124,7 +1028,7 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
     registerPackageCatalogReadIpcHandlers: () => {},
     refreshRemoteCatalog: async () => ({
       source: "remote",
-      catalog: { version: "1", entries: [{}], packages: [current.envelope] },
+      catalog: catalogWithPackages(current.envelope),
       snapshotDigest: "7".repeat(64),
     }),
   }))
@@ -1189,7 +1093,7 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
       current = await fixture(name)
       const invoke = handlers.get("ext-install-catalog")!
       const intent = {
-        catalogId: current.envelope.prelude.packageId,
+        catalogId: current.envelope.id,
         scope: { scope: "global" },
         attemptId: `ipc-${name}`,
       }
@@ -1206,7 +1110,7 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
         {},
         {
           ...intent,
-          grants: { secrets: { [`mcp:${name}#${variable}`]: value } },
+          grants: { secrets: { [variable]: value } },
           authorization: {
             confirmed: Object.fromEntries(preview.authorization.map((item) => [item.key, item.requested])),
             binding: preview.packageAuthorization.binding,

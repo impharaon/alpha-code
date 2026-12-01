@@ -1,3 +1,6 @@
+import { decodePluginCatalogV2, type CatalogDecodeResult } from "@codepuppy/kernel"
+import type { PackagesStore } from "./packages-store/index"
+import { channelRollbackError, channelVerification, recordChannelVerification, type ChannelVerification } from "./packages-store/channel-state"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 // catalog-channels — signed channel metadata 消费端验证机器(REQ-101 A 侧,issue #193;#314 snapshot)。
@@ -29,8 +32,8 @@ import { createHash, createPublicKey, verify as edVerify } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
 
-export const CHANNEL_BASE_URL = "https://codepuppy.cn/catalog/v1"
-/** 桌面端内置信任根(与 remote-catalog 现行 v1 验签公钥同源;spki der base64)。 */
+export const CHANNEL_BASE_URL = "https://codepuppy.cn/catalog/v2"
+/** 桌面端内置信任根(与目录发布方的验签公钥同源;spki der base64)。 */
 export const BUILTIN_CATALOG_PUBKEY_B64 = "MCowBQYDK2VwAyEAqBBmG0mbZ3tZF7Vt8VEWhgm1RQdF2boFU5uUTSmsgHI="
 
 const FETCH_TIMEOUT_MS = 8000
@@ -113,18 +116,21 @@ export type ChannelClientDeps = {
   now?: () => number
   baseUrl?: string
   builtinKeyB64?: string
+  store?: PackagesStore
 }
 
-export type CatalogConsumptionGate = (catalog: unknown) => { ok: true } | { ok: false; error: string }
+export type DecodedCatalog = Extract<CatalogDecodeResult, { ok: true }>
+
+export type CatalogConsumptionGate = (catalog: DecodedCatalog) => { ok: true } | { ok: false; error: string }
 
 export type ChannelCatalogResult =
   | {
       source: "remote" | "cache"
       channel: ChannelName
-      catalog: unknown
+      catalog: DecodedCatalog
       version: string
       sha256: string
-      /** 已验 coherent-set snapshot 文档的精确字节 SHA-256；pre-R13 grandfather LKG 可缺。 */
+      /** 已验 coherent-set snapshot 文档的精确字节 SHA-256。 */
       snapshotDigest?: string
       fetchedAt: string
       error?: string
@@ -398,7 +404,7 @@ export function verifySnapshotBytes(
 }
 
 const ADVISORY_ID_RE = /^adv-[0-9a-z][0-9a-z-]{0,63}$/
-const ENTRY_ID_RE = /^(mcp|skill|plugin|bundle|agent|cloud):[a-z0-9][a-z0-9-]*$/
+const ADVISORY_CATALOG_ID_RE = /^(package|mcp|skill|plugin|bundle|agent|cloud):[a-z0-9][a-z0-9-]*$/
 
 export function validateAdvisoriesDoc(v: unknown): { ok: true; doc: AdvisoriesDoc } | { ok: false; error: string } {
   const bad = (error: string): { ok: false; error: string } => ({ ok: false, error: `R2 advisories schema: ${error}` })
@@ -416,7 +422,7 @@ export function validateAdvisoriesDoc(v: unknown): { ok: true; doc: AdvisoriesDo
     const e = onlyKeys(r, ["advisoryId", "catalogId", "name", "sha256", "digestDomain", "reason", "publishedAt", "status", "withdrawnAt", "supersededBy"])
     if (e) return bad(`records[] ${e}`)
     if (typeof r.advisoryId !== "string" || !ADVISORY_ID_RE.test(r.advisoryId)) return bad("records[].advisoryId")
-    if (typeof r.catalogId !== "string" || !ENTRY_ID_RE.test(r.catalogId)) return bad("records[].catalogId")
+    if (typeof r.catalogId !== "string" || !ADVISORY_CATALOG_ID_RE.test(r.catalogId)) return bad("records[].catalogId")
     if (r.name !== undefined && (typeof r.name !== "string" || r.name.length < 1 || r.name.length > 200)) return bad("records[].name")
     if (r.sha256 !== undefined && (typeof r.sha256 !== "string" || !HEX64.test(r.sha256))) return bad("records[].sha256")
     if (r.digestDomain !== undefined && r.digestDomain !== "file-sha256" && r.digestDomain !== "aggregate-files") return bad("records[].digestDomain")
@@ -493,11 +499,6 @@ export function verifyAdvisoriesBytes(
   return { ok: true, doc: v.doc }
 }
 
-const saneCatalog = (parsed: unknown): parsed is { version: string; entries: unknown[] } => {
-  const c = parsed as { version?: unknown; entries?: unknown }
-  return !!c && typeof c.version === "string" && Array.isArray(c.entries) && c.entries.length > 0
-}
-
 /** payload:R8(sha256+bytes 钉死)→ 形状 → R9(版本绑定)→ R1(可用钥验签)→ R11(撤销)。 */
 export function verifyPayloadBytes(
   body: Buffer,
@@ -506,26 +507,21 @@ export function verifyPayloadBytes(
   trust: TrustDoc,
   nowMs: number,
   policy: DocPolicy,
-): { ok: true; catalog: { version: string; entries: unknown[] } } | { ok: false; error: string } {
+): { ok: true; catalog: DecodedCatalog } | { ok: false; error: string } {
   const digest = sha256Hex(body)
   if (digest !== target.sha256)
     return { ok: false, error: `R8 payload sha256 MISMATCH (expected ${target.sha256.slice(0, 12)}…, got ${digest.slice(0, 12)}…)` }
   if (body.length !== target.bytes) return { ok: false, error: `R8 payload bytes MISMATCH (expected ${target.bytes}, got ${body.length})` }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(body.toString("utf8"))
-  } catch {
-    return { ok: false, error: "payload is not valid JSON" }
-  }
-  if (!saneCatalog(parsed)) return { ok: false, error: "payload catalog shape invalid" }
-  if (parsed.version !== target.catalogVersion)
-    return { ok: false, error: `R9 payload version ${parsed.version} != target.catalogVersion ${target.catalogVersion}` }
+  const decoded = decodePluginCatalogV2(body)
+  if (!decoded.ok) return { ok: false, error: "payload catalog invalid: " + decoded.errors.map(error => error.path + ": " + error.detail).join("; ") }
+  if (decoded.version !== target.catalogVersion)
+    return { ok: false, error: `R9 payload version ${decoded.version} != target.catalogVersion ${target.catalogVersion}` }
   const keys = usableTrustKeys(trust, nowMs, { requireWindow: policy.requireWindow })
   if (!keys.some((k) => verifyEd25519(body, sig, k.publicKey)))
     return { ok: false, error: "R1 payload signature INVALID (no usable trust key verifies)" }
   const revoked = revokedTargetEntry(trust, digest)
   if (revoked) return { ok: false, error: `R11 payload digest REVOKED (${revoked.reason})` }
-  return { ok: true, catalog: parsed }
+  return { ok: true, catalog: decoded }
 }
 
 // ── 缓存(真盘 userData;读取时全量重验签,同 remote-catalog 纪律)──────────────────────────────
@@ -534,15 +530,11 @@ type PersistedDoc = { body: string; sig: string }
 /**
  * #314:snapshot 随本 channel 的 doc/payload 同一次原子写(coherent set;绝不先于成员验证
  * 单独落盘 —— 防基线投毒)。per-channel 存放:两个 channel 各自刷新节奏不同,全局单槽会让
- * 先刷新者的新 snapshot 错杀后者的合法旧 LKG。缺席 = pre-#314 存量 state。
+ * 先刷新者的新 snapshot 错杀后者的合法旧 LKG。缺席时拒绝缓存。
  */
 type ChannelStateEntry = { doc: PersistedDoc; payload: PersistedDoc; snapshot?: PersistedDoc; fetchedAt: string }
-type StateFile = {
-  /**
-   * #314 review M1:R13 高水位。首次成功写入 coherent set 时置 2 且**永不回退** ——
-   * stateVersion>=2 后,任何 channel entry 缺 snapshot 位 = 篡改/撕裂(拒),不再享受
-   * pre-#314 grandfather;删除 snapshot 字段伪装 legacy state 的降级路径被封死。
-   */
+export type SignedCatalogSnapshot = {
+  /** Signed cache wrapper version; durable rollback authority lives in channel_state. */
   stateVersion?: number
   /** 最新已验 trust(可能是链上钥签的,§6 轮换中)。 */
   trust?: PersistedDoc & { fetchedAt?: string }
@@ -558,10 +550,10 @@ type StateFile = {
 
 export const channelStatePath = (userDataPath: string): string => layoutPaths(userDataPath).catalogChannels
 
-function readStateFile(userDataPath: string): StateFile {
+function readStateFile(userDataPath: string): SignedCatalogSnapshot {
   try {
     const raw = JSON.parse(fs.readFileSync(channelStatePath(userDataPath), "utf8")) as unknown
-    if (isObj(raw)) return raw as StateFile
+    if (isObj(raw)) return raw as SignedCatalogSnapshot
   } catch {
     /* no state */
   }
@@ -579,8 +571,12 @@ export type CachedTrust = { doc: TrustDoc; body: string; sig: string }
  * 单级链重验(§8)。重验放宽钥窗口(离线持久性;revoked 仍硬拒),不要求未过期
  * (能否锚定**新**状态由调用方按 expires 决定,R4)。任何一级验不过 → 丢弃,loud。
  */
-export function readCachedTrust(userDataPath: string, builtinKeyB64: string, nowMs: number): CachedTrust | null {
-  const st = readStateFile(userDataPath)
+export function readCachedTrust(userDataPath: string, builtinKeyB64: string, nowMs: number, store?: PackagesStore): CachedTrust | null {
+  const result = cachedTrustFromSnapshot(readStateFile(userDataPath), builtinKeyB64, nowMs)
+  return result && (!store || !store.read(db => channelRollbackError(db, channelVerification("trust", result.doc, result.body, nowMs)))) ? result : null
+}
+
+function cachedTrustFromSnapshot(st: SignedCatalogSnapshot, builtinKeyB64: string, nowMs: number): CachedTrust | null {
   const builtin = { keyId: keyIdOfSpkiDerB64(builtinKeyB64), publicKey: builtinKeyB64 }
   const relaxed: DocPolicy = { requireUnexpired: false, requireWindow: false }
   const verifyPersisted = (d: PersistedDoc, candidates: Array<{ keyId: string; publicKey: string }>) =>
@@ -611,14 +607,15 @@ export function readCachedTrust(userDataPath: string, builtinKeyB64: string, now
 /**
  * #314:本 channel 缓存 snapshot 重验(签名/schema 相对 trust;R4/窗口放宽同 LKG 纪律)
  * → R5 基线 + R13-on-cache。三态(review M1):absent(无 snapshot 位)≠ invalid(在场但
- * 验签/schema 失败 = 篡改)—— invalid 必须拒 LKG,absent 仅在 stateVersion<2 时 grandfather。
+ * 验签/schema 失败 = 篡改)。缺失或无效 snapshot 均拒绝缓存。
  */
 export type CachedSnapshot =
   | { status: "valid"; doc: SnapshotDoc; body: string }
   | { status: "absent" }
   | { status: "invalid" }
-export function readCachedSnapshot(userDataPath: string, channel: ChannelName, trust: TrustDoc, nowMs: number): CachedSnapshot {
-  const st = readStateFile(userDataPath)
+export function readCachedSnapshot(userDataPath: string, channel: ChannelName, trust: TrustDoc, nowMs: number): CachedSnapshot { return cachedSnapshotFromSnapshot(readStateFile(userDataPath), channel, trust, nowMs) }
+
+function cachedSnapshotFromSnapshot(st: SignedCatalogSnapshot, channel: ChannelName, trust: TrustDoc, nowMs: number): CachedSnapshot {
   const persisted = st.channels?.[channel]?.snapshot
   if (persisted === undefined) return { status: "absent" }
   if (!persistedDocOk(persisted)) return { status: "invalid" }
@@ -641,6 +638,7 @@ export function readAdvisoriesLKG(
   userDataPath: string,
   trust: TrustDoc,
   nowMs: number,
+  store?: PackagesStore,
 ): { doc: AdvisoriesDoc; stale: boolean } | null {
   const st = readStateFile(userDataPath)
   if (!persistedDocOk(st.advisories)) return null
@@ -652,6 +650,7 @@ export function readAdvisoriesLKG(
     console.error(`[catalog-channels] cached advisories FAILED re-verification — discarding (${v.error})`)
     return null
   }
+  if (store?.read(db => channelRollbackError(db, channelVerification("advisories", v.doc, st.advisories!.body, nowMs)))) return null
   return { doc: v.doc, stale: Date.parse(v.doc.expires) <= nowMs }
 }
 
@@ -663,7 +662,7 @@ export function channelStateVersion(userDataPath: string): number {
 
 export type ChannelLastKnownGood = {
   doc: ChannelDoc
-  catalog: { version: string; entries: unknown[] }
+  catalog: DecodedCatalog
   snapshotDigest?: string
   docBody: string
   docSig: string
@@ -684,8 +683,22 @@ export function readChannelLastKnownGood(
   channel: ChannelName,
   trust: TrustDoc,
   nowMs: number,
+  store?: PackagesStore,
 ): ChannelLastKnownGood | null {
-  const st = readStateFile(userDataPath)
+  const snapshot = readStateFile(userDataPath)
+  const result = channelFromSnapshot(snapshot, channel, trust, nowMs)
+  if (!result || !store) return result
+  const snap = cachedSnapshotFromSnapshot(snapshot, channel, trust, nowMs)
+  if (snap.status !== "valid" || store.read(db => [channelVerification("channel:" + channel, result.doc, result.docBody, nowMs), channelVerification("snapshot", snap.doc, snap.body, nowMs)].some(candidate => channelRollbackError(db, candidate)))) return null
+  return result
+}
+
+function channelFromSnapshot(
+  st: SignedCatalogSnapshot,
+  channel: ChannelName,
+  trust: TrustDoc,
+  nowMs: number,
+): ChannelLastKnownGood | null {
   const entry = st.channels?.[channel]
   if (!entry || !persistedDocOk(entry.doc) || !persistedDocOk(entry.payload)) return null
   const relaxed: DocPolicy = { requireUnexpired: false, requireWindow: false }
@@ -700,14 +713,14 @@ export function readChannelLastKnownGood(
     return null
   }
   // #314 R13-on-cache(review M1 三态):valid → doc 必须命中 entry;invalid(在场但坏)→ 拒;
-  // absent → 仅 stateVersion<2(真 pre-#314 存量)grandfather,高水位已达 2 则 absent = 篡改/撕裂,拒。
-  const cachedSnap = readCachedSnapshot(userDataPath, channel, trust, nowMs)
+  // Missing snapshot is never a valid V2 cache.
+  const cachedSnap = cachedSnapshotFromSnapshot(st, channel, trust, nowMs)
   if (cachedSnap.status === "invalid") {
     console.error(`[catalog-channels] cached ${channel} snapshot INVALID — discarding LKG (local tampering or torn state)`)
     return null
   }
-  if (cachedSnap.status === "absent" && channelStateVersion(userDataPath) >= 2) {
-    console.error(`[catalog-channels] cached ${channel} entry lacks snapshot but stateVersion>=2 — discarding LKG (R13 high-water)`)
+  if (cachedSnap.status === "absent") {
+    console.error(`[catalog-channels] cached ${channel} entry lacks a signed snapshot — discarding LKG (R13 high-water)`)
     return null
   }
   if (cachedSnap.status === "valid") {
@@ -730,7 +743,22 @@ export function readChannelLastKnownGood(
   }
 }
 
-function writeState(userDataPath: string, mutate: (st: StateFile) => void): boolean {
+/** Bundled snapshots follow the same signature/decoder path as disk cache. */
+export function verifyCatalogSnapshot(snapshot: SignedCatalogSnapshot, channel: ChannelName, nowMs: number, builtinKeyB64 = BUILTIN_CATALOG_PUBKEY_B64) {
+  const trust = cachedTrustFromSnapshot(snapshot, builtinKeyB64, nowMs)
+  if (!trust) return null
+  const set = channelFromSnapshot(snapshot, channel, trust.doc, nowMs)
+  if (!set) return null
+  const snap = cachedSnapshotFromSnapshot(snapshot, channel, trust.doc, nowMs)
+  if (snap.status !== "valid" || snap.doc.entries.trust.sha256 !== sha256Hex(trust.body) || snap.doc.entries.trust.sequence !== trust.doc.sequence) return null
+  const advisories = snapshot.advisories
+  if (!persistedDocOk(advisories)) return null
+  const adv = verifyAdvisoriesBytes(Buffer.from(advisories.body), advisories.sig, trust.doc, nowMs, { requireUnexpired: false, requireWindow: false })
+  if (!adv.ok || snap.doc.entries.advisories?.sha256 !== sha256Hex(advisories.body) || snap.doc.entries.advisories?.sequence !== adv.doc.sequence) return null
+  return { ...set, trust, snapshot: snap, advisories: adv.doc }
+}
+
+function writeState(userDataPath: string, mutate: (st: SignedCatalogSnapshot) => void): boolean {
   try {
     const st = readStateFile(userDataPath)
     mutate(st)
@@ -806,6 +834,10 @@ export async function refreshChannelCatalog(
   deps: ChannelClientDeps = {},
   consumeCatalog: CatalogConsumptionGate = () => ({ ok: true }),
 ): Promise<ChannelCatalogResult> {
+  const store = deps.store ?? (await import("./packages-store/service")).packagesStore(userDataPath)
+  const verification = (document: string, doc: { sequence: number; expires: string }, body: Buffer, target?: ChannelTarget) =>
+    channelVerification(document, { ...doc, ...(target ? { target } : {}) }, body, (deps.now ?? Date.now)())
+  const rollback = (candidate: ChannelVerification) => store.read(db => channelRollbackError(db, candidate))
   const fetchImpl = deps.fetchImpl ?? fetch
   const nowMs = (deps.now ?? Date.now)()
   const baseUrl = (deps.baseUrl ?? CHANNEL_BASE_URL).replace(/\/+$/, "")
@@ -815,7 +847,8 @@ export async function refreshChannelCatalog(
   const notices: string[] = []
 
   // 1) trust:缓存重验(内置钥)→ 拉新(内置钥 or 缓存链上可用钥)→ R2/R4/R5。
-  const cachedTrust = readCachedTrust(userDataPath, builtinKeyB64, nowMs)
+  const cachedTrustCandidate = readCachedTrust(userDataPath, builtinKeyB64, nowMs, store)
+  const cachedTrust = cachedTrustCandidate && !rollback(verification("trust", cachedTrustCandidate.doc, Buffer.from(cachedTrustCandidate.body))) ? cachedTrustCandidate : null
   let trust: TrustDoc | null = cachedTrust?.doc ?? null
   let trustBodyUsed: Buffer = Buffer.from(cachedTrust?.body ?? "", "utf8")
   try {
@@ -828,7 +861,10 @@ export async function refreshChannelCatalog(
     } else if (cachedTrust && v.doc.sequence <= cachedTrust.doc.sequence && pair.body.toString("utf8") !== cachedTrust.body) {
       notices.push(`R5 trust sequence regression: ${v.doc.sequence} <= ${cachedTrust.doc.sequence}`)
       loud(`R5 trust sequence regression (${v.doc.sequence} <= ${cachedTrust.doc.sequence}) — keeping cached trust`)
+    } else if (rollback(verification("trust", v.doc, pair.body))) {
+      notices.push(rollback(verification("trust", v.doc, pair.body))!)
     } else {
+      await recordChannelVerification(store, [verification("trust", v.doc, pair.body)])
       trust = v.doc
       trustBodyUsed = pair.body
       // 立即持久化(不等 channel 结果):撤销/轮换必须离线生效(R10/R11),即便本轮 channel 被拒。
@@ -851,7 +887,8 @@ export async function refreshChannelCatalog(
   const trustBody = trustBodyUsed
 
   // last-known-good(对照基线 + 回退目标;读取即全量重验,revoked 钥/撤销 digest 的缓存已被剔除)。
-  const lkgCandidate = readChannelLastKnownGood(userDataPath, channel, trust, nowMs)
+  const cachedChannel = readChannelLastKnownGood(userDataPath, channel, trust, nowMs, store)
+  const lkgCandidate = cachedChannel && !rollback(verification("channel:" + channel, cachedChannel.doc, Buffer.from(cachedChannel.docBody), cachedChannel.doc.target)) ? cachedChannel : null
   const lkgConsumption = lkgCandidate ? consumeCatalog(lkgCandidate.catalog) : { ok: true as const }
   if (!lkgConsumption.ok)
     loud(`cached ${channel} catalog failed package consumption gate — discarding LKG (${lkgConsumption.error})`)
@@ -890,6 +927,9 @@ export async function refreshChannelCatalog(
   const snapV = verifySnapshotBytes(snapBody, snapSig, trust, nowMs, { requireUnexpired: true, requireWindow: true })
   if (!snapV.ok) return fallback(snapV.error, "security")
   const snap = snapV.doc
+  const snapRecord = verification("snapshot", snap, snapBody)
+  const snapRollback = rollback(snapRecord)
+  if (snapRollback) return fallback(snapRollback, "security")
   // R5(snapshot 自身序列,对本 channel 的缓存基线;等序比**精确字节**,review M4):
   const cachedSnap = readCachedSnapshot(userDataPath, channel, trust, nowMs)
   if (cachedSnap.status === "valid") {
@@ -917,6 +957,9 @@ export async function refreshChannelCatalog(
     }
     const advV = verifyAdvisoriesBytes(advBody, advSig, trust, nowMs, { requireUnexpired: true, requireWindow: true })
     if (!advV.ok) return fallback(advV.error, "security")
+    const advRecord = verification("advisories", advV.doc, advBody)
+    const advRollback = rollback(advRecord)
+    if (advRollback) return fallback(advRollback, "security")
     const advPin = snap.entries.advisories
     if (!advPin || advPin.sha256 !== sha256Hex(advBody) || advPin.sequence !== advV.doc.sequence)
       return fallback(`R13 advisories doc does not match snapshot entry`, "security")
@@ -935,6 +978,8 @@ export async function refreshChannelCatalog(
       if (retention) return fallback(retention, "security")
     }
     // 持久化必须成功(review M6):deny-list 写不进去却继续采信新内容 = 旧公示视图配新内容。
+    try { await recordChannelVerification(store, [advRecord]) }
+    catch (error) { return fallback(String(error), "security") }
     const persisted = writeState(userDataPath, (st) => {
       st.advisories = { body: advBody.toString("utf8"), sig: advSig.trim(), fetchedAt: new Date(nowMs).toISOString() }
       const seq = advV.doc.sequence
@@ -961,6 +1006,9 @@ export async function refreshChannelCatalog(
   const docV = verifyChannelBytes(docBody, docSig, channel, trust, nowMs, { requireUnexpired: true, requireWindow: true })
   if (!docV.ok) return fallback(docV.error, "security")
   const doc = docV.doc
+  const channelRecord = verification("channel:" + channel, doc, docBody, doc.target)
+  const channelRollback = rollback(channelRecord)
+  if (channelRollback) return fallback(channelRollback, "security")
   // R13:channel 文档必须命中 snapshot entry(精确字节 + sequence)。
   if (pin.sha256 !== sha256Hex(docBody) || pin.sequence !== doc.sequence)
     return fallback(`R13 channel doc does not match snapshot entry (seq ${doc.sequence} vs pinned ${pin.sequence})`, "security")
@@ -1004,9 +1052,12 @@ export async function refreshChannelCatalog(
   if (!consumption.ok)
     return fallback(`package consumption rejected candidate catalog: ${consumption.error}`, "security")
 
+  try { await recordChannelVerification(store, [snapRecord, channelRecord]) }
+  catch (error) { return fallback(String(error), "security") }
+
   // 5) 全过 → coherent set 一次原子落缓存(doc/payload/snapshot 同写;trust 已先行持久化)。
   const fetchedAt = new Date(nowMs).toISOString()
-  writeState(userDataPath, (st) => {
+  const persisted = writeState(userDataPath, (st) => {
     st.stateVersion = Math.max(st.stateVersion ?? 1, 2) // R13 高水位:只升不降(review M1)
     st.channels = st.channels ?? {}
     st.channels[channel] = {
@@ -1016,6 +1067,7 @@ export async function refreshChannelCatalog(
       fetchedAt,
     }
   })
+  if (!persisted) return fallback("coherent cache persistence FAILED after durable verification", "security")
   return {
     source: "remote",
     channel,
@@ -1029,8 +1081,8 @@ export async function refreshChannelCatalog(
 }
 
 /**
- * 给 v1 兼容路径用的撤销视图(R11 对已缓存内容离线生效):从缓存 trust(内置钥重验)读
- * revokedTargets。#314:无可验 trust → **null(撤销状态未知)**,调用方必须拒用 v1 ——
+ * 撤销视图(R11 对已缓存内容离线生效):从缓存 trust(内置钥重验)读
+ * revokedTargets。无可验 trust → **null(撤销状态未知)** ——
  * 不可采信从不可验 trust 派生的空撤销集(审计 AC2 缺口)。
  */
 export function readRevokedTargets(userDataPath: string, deps: ChannelClientDeps = {}): Map<string, string> | null {

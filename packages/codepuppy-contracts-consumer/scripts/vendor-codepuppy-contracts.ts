@@ -215,132 +215,12 @@ const UPSTREAMS = [
       "contracts/web-account/testvectors/account-summary.wrong-schema-id.json",
     ],
   },
-  {
-    // REQ-128 / alpha-web#97:the producer artifact deliberately cannot embed the Git commit
-    // containing itself. This consumer therefore pins the containing commit beside the artifact
-    // path and aggregate SHA, and reads every source byte from that exact Git object. Unlike the
-    // older optional staged fixtures above, an unavailable checkout or missing commit is a hard
-    // failure:provenance cannot be proved by a self-consistent replacement lock.
-    // #1776: 29b2937 (producer #323) closes the window and pins squash f6df1b0b5f (host aggregate 254dee98…).
-    // Wave 1 (#1867): 9c4e824 (producer #335) closes the window and pins squash c943742b17 (host aggregate d5f4c9b7…).
-    repo: "jinjunnn/alpha-web",
-    commit: "9c4e824be650b7f04fc7a8c35b63ff48605fe0f5",
-    lock: "alpha-web-extension-package.lock.json",
-    vendor: "vendor/alpha-web-extension-package",
-    sourceEnv: "CODEPUPPY_WEB_EXTENSION_PACKAGE_SOURCE",
-    sourceDefault: "../alpha-web",
-    sourceFallback: "../../../alpha-web",
-    sourcePrefix: "contracts/extension-package/artifact",
-    artifactPath: "contracts/extension-package/artifact",
-    artifactSha256: "eb9a97e6f16b552f0988874382bb039a808b75dab334498242b63a18422c0e77",
-    commitBound: true,
-    // #759 / alpha-web#109:producer 追平宿主合同 v2。语料从 22 个文件长到 36 个 —— 新增的是
-    // flat Bundle 正/负向、OAuth 与 Code Puppy Connection 的正向语料(旧的 `input.remote-oauth.invalid.json`
-    // 随之消失,它在 v2 下是**合法**输入),外加 Bundle 组件引用的两份 markdown 资产。
-    // 这两份 `.md` 是本清单里第一批非 JSON 字节,vendor 循环的 JSON 语法自检因此按扩展名分流。
-    //
-    // #811 / alpha-web#129(REQ-128 Phase 4):producer 追平宿主合同的 `opencode-plugin` profile
-    // (本仓 #807 同一个 PR 里落的),语料 36 → 39:新增 `input.plugin.valid.json`、
-    // `expected.plugin.compiled.json`、以及 plugin 组件引用的脚本资产 `asset.generic-plugin.js`
-    // (本清单第一份 `.js` 字节 —— 同样走非 JSON 分支)。**一个文件都没被撤掉**,所以 vendor
-    // 「只写不删」这次不会留下无主残留;目录清单断言(artifact.test.ts:69)仍是那条判据。
-    // 同一跳还把 aw#112 的 frontmatter 修复带了进来:两份 markdown 资产从「# 标题 + 正文」
-    // 改成带 `name`/`description`(agent 还有 `mode`)的 YAML frontmatter —— 旧字节宿主自己
-    // **装不上**,宿主侧那批引用它们的测试语料因此同步前移。
-    //
-    // `#830` / alpha-web#138(ADR-040):owner 否决 `opencode-plugin`,发布端跟着撤回,语料
-    // 39 → 36。**这一跳是本清单第一次有文件被撤掉** —— `input.plugin.valid.json`、
-    // `expected.plugin.compiled.json`、`asset.generic-plugin.js` 三份随 profile 一起走。
-    // vendor 循环「只写不删」,所以这三份 vendored 字节必须**手动删**,否则会留成无主残留;
-    // 抓它的是 `extension-package-artifact.test.ts` 的目录清单断言(vendor 目录的实际条目
-    // 必须恰等于 lock 的 files 集),那条判据在这一跳第一次真正做功。
-    //
-    // `#853` / alpha-web#98:发布端按 #840 的不可变 A checkpoint 增补 `command@1` 与
-    // `claude-code.v1` 纯库规则产物,语料 36 → 40。新增 command markdown 资产、发布端规则
-    // 以及 reserved-name / variant 两份负例;没有撤文件,所以本跳同样只做机械 re-vendor。
-    //
-    // `#1287` / PR #1312(alpha-web#194):宿主信封新增可选 `listing` 段,发布端按 #1312 的
-    // checkpoint 96eee4c1 升 pin(带过渡对,与 alpha-web#98 同形)并重生 artifact,语料 40 → 40:
-    // 没有新增或撤掉文件;13 份带 hostContract 自述的文件换了 commit / aggregate,发布端 republish
-    // 的宿主副本 host-extension-package-artifact.v1.json 追平本仓 live(253aa607…)。本跳同样只做
-    // 机械 re-vendor。顺带吞下 alpha-web 在 3ebca3c 之后从未被 re-vendor 的两次产物变更
-    // (alpha-web#148 关窗 re-pin、#166 品牌域名切换)。
-    //
-    // `#1527` / alpha-web#270:宿主 registry 新增 `cloud@1`,发布端按本分支 checkpoint 1167048b
-    // 升 pin(带过渡对,与 alpha-web#256 同形)并重生 artifact,语料 40 → 40:没有新增或撤掉文件;
-    // 宿主副本 host-extension-package-artifact.v1.json / registry 追平本仓 live(485f1de9…)。
-    // 编译器尚不发 cloud(仍在 excluded 里),本跳只做机械 re-vendor;顺带吞下 alpha-web#265 之后
-    // 从未被 re-vendor 的 declaration schema 变更(两条 `officialRecipe` const)。alpha-web 那一侧 squash
-    // 合并后,这里的 commit(连同 lock 与 artifact.test.ts 里的同一个 sha)要换成 squash 提交 ——
-    // 字节与 artifactSha256 不变(producer 不嵌入自己的 commit)。
-    //
-    // alpha-web#283(REQ-236):发布端自有的契约 ID 改为 `codepuppy.*`,源为 alpha-web 分支
-    // feat/283-codepuppy-identity 的 6154104(merge commit 合入,SHA 保持可达),语料 40 → 42:新增
-    // alpha-web#270 编译器半场的 `input.cloud.valid.json` / `expected.cloud.compiled.json`(cloud 不再在
-    // excluded 里),没有撤文件。**这一份仍按旧宿主合同(alpha.host-extension-package.*,宿主 aggregate
-    // 485f1de9…)编译** —— 本仓同一分支把宿主合同改名之后,发布端要再钉一次本仓的宿主 artifact 并重生
-    // 语料,然后这里再 re-vendor 一次;在那之前,读这份语料的消费侧用例按设计是红的。
-    // 发布端已重钉:同一分支的 40520ef 把 host pin 钉到本仓 59d64b185(宿主 aggregate 6aabd15c…)并按
-    // `codepuppy.host-extension-package.*` 重生语料,producer aggregate 862d5c7b…,语料 42 → 42
-    // (18 份改写,不增不撤)。
-    // alpha-web#283 AC6:同一分支的 a7f79c6 把 host pin 钉到本仓 e77cb02f3(宿主 aggregate 0af4d2fb…),
-    // 语料里其余第一方旧名改为 codepuppy(两份 schema 文件改名为 codepuppy-package-*、载荷命名空间
-    // codepuppy-package/、声明种类 codepuppy-native、发现码 codepuppy.profile.*),producer aggregate
-    // bd082405…,语料 42 → 42(两份改名,其余按需改写)。
-    files: [
-      "asset.generic-bundle-agent.md",
-      "asset.generic-bundle-command.md",
-      "asset.generic-bundle-skill.md",
-      "claude-code.rules.v1.json",
-      "codex.rules.v1.json",
-      "codepuppy-package-compatibility-report-v1.schema.json",
-      "codepuppy-package-declaration-v1.schema.json",
-      "expected.bundle.compiled.json",
-      "expected.cloud.compiled.json",
-      "expected.mcp-remote.compiled.json",
-      "expected.remote-connection.compiled.json",
-      "expected.remote-oauth.compiled.json",
-      "extension-package-error-v1.schema.json",
-      "extension-package-producer-artifact.v1.json",
-      "generic-profiles.v1.json",
-      "generic-rules.v1.json",
-      "host-contract-pin.v1.json",
-      "host-extension-package-artifact.v1.json",
-      "host-extension-package.registry.v1.json",
-      "input.author-capabilities.invalid.json",
-      "input.author-dependencies.invalid.json",
-      "input.author-secret-value.invalid.json",
-      "input.bundle-duplicate-component.invalid.json",
-      "input.bundle-overflow.invalid.json",
-      "input.bundle-root-leaf-collision.invalid.json",
-      "input.bundle.valid.json",
-      "input.cloud-profile.invalid.json",
-      "input.cloud.valid.json",
-      "input.command-reserved-name.invalid.json",
-      "input.command-variant.invalid.json",
-      "input.mcp-remote.valid.json",
-      "input.oauth-authorization-header.invalid.json",
-      "input.oauth-prerequisite-collision.invalid.json",
-      "input.remote-auth-unknown.invalid.json",
-      "input.remote-connection.valid.json",
-      "input.remote-http.invalid.json",
-      "input.remote-oauth.valid.json",
-      "input.remote-userinfo.invalid.json",
-      "normalized-package-build-record-v1.schema.json",
-      "report.blocked.json",
-      "report.compatible.json",
-      "report.review-required.json",
-      "vectors.v1.json",
-    ],
-  },
+
 ] as const
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const repositoryRoot = resolve(packageRoot, "../..")
 const check = process.argv.includes("--check")
-
-/** The producer's own record of the artifact — the one file that cannot contain its own hash. */
-const PRODUCER_MANIFEST = "extension-package-producer-artifact.v1.json"
 
 const sha256 = (data: Uint8Array) => createHash("sha256").update(data).digest("hex")
 const sourceRootOf = (upstream: (typeof UPSTREAMS)[number]) => {
@@ -359,16 +239,6 @@ const sourceBytes = async (upstream: (typeof UPSTREAMS)[number], sourceRoot: str
     )
   return new Uint8Array(result.stdout)
 }
-const canonical = (value: unknown): unknown => {
-  if (Array.isArray(value)) return value.map(canonical)
-  if (!value || typeof value !== "object") return value
-  return Object.fromEntries(
-    Object.keys(value)
-      .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
-      .map((key) => [key, canonical((value as Record<string, unknown>)[key])]),
-  )
-}
-
 if (check) {
   for (const upstream of UPSTREAMS) {
     const vendorRoot = resolve(packageRoot, upstream.vendor)
@@ -396,17 +266,10 @@ if (check) {
     const lock = (await Bun.file(resolve(packageRoot, upstream.lock)).json()) as {
       repo?: unknown
       commit?: unknown
-      artifactPath?: unknown
-      artifactSha256?: unknown
       files?: Array<{ path?: unknown; sha256?: unknown }>
     }
     if (lock.repo !== upstream.repo || lock.commit !== upstream.commit)
       throw new Error(`contract lock does not resolve to the approved immutable commit: ${upstream.lock}`)
-    if (
-      "artifactPath" in upstream &&
-      (lock.artifactPath !== upstream.artifactPath || lock.artifactSha256 !== upstream.artifactSha256)
-    )
-      throw new Error(`producer artifact path/SHA pin drifted: ${upstream.lock}`)
     if (!Array.isArray(lock.files) || lock.files.length !== upstream.files.length)
       throw new Error(`contract lock file set differs from the approved vendor set: ${upstream.lock}`)
     for (const path of upstream.files) {
@@ -423,64 +286,6 @@ if (check) {
     }
     // 降级输出要报「锚住了几条」,而报的必须是**真跑过的条数**,不是从别处推算出来的数字 ——
     // 推算出来的数字在断言被跳过时依然好看,那正是假绿的形状。
-    let manifestAnchored = 0
-    if ("artifactPath" in upstream) {
-      // #769:manifest 从 **vendored** 字节读,不再从 git 读。有 staged checkout 时两者可证等价 ——
-      // 上面的逐文件循环已断言 vendored == lock == staged bytes,而这份 manifest 自己就在 files 里。
-      // 没有 checkout 时这是唯一还跑得动的读法,于是下面这组断言在 CI 上**真的会被执行**,
-      // 而不是像原先那样连同整步一起红掉(红掉 = 一条也没跑)。
-      const manifest = JSON.parse(
-        new TextDecoder().decode(
-          new Uint8Array(await Bun.file(resolve(vendorRoot, PRODUCER_MANIFEST)).arrayBuffer()),
-        ),
-      ) as {
-        artifactPath?: unknown
-        artifactSha256?: unknown
-        files?: Array<{ path?: unknown; sha256?: unknown }>
-        producerRepository?: unknown
-        producerCommit?: unknown
-      }
-      const aggregate = sha256(
-        new TextEncoder().encode(
-          `${JSON.stringify(
-            canonical({
-              artifactPath: manifest.artifactPath,
-              files: manifest.files,
-              producerRepository: manifest.producerRepository,
-            }),
-            null,
-            2,
-          )}\n`,
-        ),
-      )
-      if (
-        manifest.artifactPath !== upstream.artifactPath ||
-        manifest.artifactSha256 !== upstream.artifactSha256 ||
-        manifest.producerRepository !== upstream.repo ||
-        JSON.stringify(manifest.producerCommit) !==
-          JSON.stringify({ binding: "git-commit-containing-this-artifact", embedded: false }) ||
-        aggregate !== upstream.artifactSha256
-      )
-        throw new Error(`producer artifact manifest aggregate/provenance binding mismatch: ${upstream.lock}`)
-      // #769:把 manifest 声称的每个文件哈希与 lock 条目对上。**没有这一条,降级模式就是自洽的**
-      // ——「lock ↔ vendored 字节」两边都由 `vendor` 一次跑就同时重写:拿一个陈旧/错误的目录跑一次
-      // vendor,两边一起被改写,闸门照样绿(正是下方注释点名的那个攻击)。而 `artifactSha256` 是
-      // **人在 diff 里评审过的源码常量**,`vendor` 从不回写它;aggregate 又覆盖整个 files 数组。
-      // 于是这一条把 35 个文件哈希锚死在一个机器改不动的值上 —— 降级模式因此仍是一道真闸,
-      // 只是证不到「这些字节来自那个 git commit」。断言顺序:aggregate 先跑,所以被清空/改形的
-      // files 数组在这里之前就已经红了。
-      if (!Array.isArray(manifest.files))
-        throw new Error(`producer artifact manifest has no file list: ${upstream.lock}`)
-      const lockHash = new Map(lock.files.map((entry) => [entry.path, entry.sha256]))
-      for (const entry of manifest.files) {
-        if (typeof entry.path !== "string" || lockHash.get(entry.path) !== entry.sha256)
-          throw new Error(
-            `producer manifest disagrees with the lock about ${String(entry.path)}: ` +
-              `manifest ${String(entry.sha256)} vs lock ${String(lockHash.get(String(entry.path)))} (${upstream.lock})`,
-          )
-        manifestAnchored++
-      }
-    }
     // 只说自己真的验过的事。有 staged checkout 时三方比对(lock ↔ vendored 字节 ↔ 上游字节)成立,
     // 说 "from …@<sha>" 才是真的;**没有**时,本次只证明了本仓自洽(lock ↔ vendored 字节),
     // 「这些字节来自那个 commit」根本没被检查过 —— 那是 lock 的**声称**,不是本次的结论。
@@ -497,13 +302,9 @@ if (check) {
     // #769:降级这件事必须**响亮**。一行淹在绿色步骤日志里的 console.log 就是「大家习惯性忽略它」
     // 的下一个形态,所以在 GitHub Actions 上同时发一条 workflow 注解 —— 它会出现在 run summary 和
     // PR 页面上。本地不打注解(那只是噪音),judgment 完全一样,只是呈现方式跟着环境走。
-    const anchored = manifestAnchored
-      ? `; ${manifestAnchored} producer-manifest hashes ↔ source-pinned aggregate` +
-        ` ${"artifactSha256" in upstream ? upstream.artifactSha256 : ""} OK`
-      : ""
     const degraded =
       `checked ${upstream.files.length} contract artifacts against ${upstream.lock}` +
-      ` — lock ↔ vendored bytes OK${anchored}; PROVENANCE NOT VERIFIED this run` +
+      ` — lock ↔ vendored bytes OK; PROVENANCE NOT VERIFIED this run` +
       ` (no staged checkout of ${upstream.repo}@${upstream.commit}; these bytes are not proven to come from it)`
     console.log(degraded)
     if (process.env.GITHUB_ACTIONS === "true")
@@ -548,9 +349,6 @@ for (const upstream of UPSTREAMS) {
       {
         repo: upstream.repo,
         commit: upstream.commit,
-        ...("artifactPath" in upstream
-          ? { artifactPath: upstream.artifactPath, artifactSha256: upstream.artifactSha256 }
-          : {}),
         files,
       },
       null,

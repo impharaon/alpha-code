@@ -7,7 +7,7 @@ import {
   type CatalogPackageVerdictV1,
   type CatalogPackageViewV1,
 } from "../../shared/catalog-package-view"
-import { PACKAGE_COMPONENT_SKIP_REASONS_V1 } from "../../shared/host-extension-package-contract/decoder"
+import { PACKAGE_COMPONENT_SKIP_REASONS_V1 } from "../../shared/catalog-package-view"
 import { dict as en } from "../i18n/en"
 import { dict as zh } from "../i18n/zh"
 import {
@@ -327,5 +327,21 @@ test("unavailable hook events each display their concrete host reason", () => {
   for (const row of view.notRunning) {
     expect(en[row.reasonKey as keyof typeof en]).toBeTruthy()
     expect(zh[row.reasonKey as keyof typeof zh]).toBeTruthy()
+  }
+})
+
+test("V2 secret help uses the package identity and bare secret ID", async () => {
+  const { packageSecretKind } = await import("./ext-package-presentation")
+  expect(packageSecretKind("package:dbhub-readonly", "DSN")).toBe("sqlite")
+  expect(packageSecretKind("package:github-official", "GITHUB_PERSONAL_ACCESS_TOKEN")).toBe("github")
+  expect(packageSecretKind("package:other", "DSN")).toBe("token")
+  expect(packageSecretKind("package:other", "GITHUB_PERSONAL_ACCESS_TOKEN")).toBe("token")
+})
+
+test("V2 package support tiers have localized copy in both languages", async () => {
+  const { packageSupportTierKey } = await import("./ext-package-presentation")
+  for (const tier of ["first-party", "curated", "community"] as const) {
+    expect(zh[packageSupportTierKey(tier)]).not.toContain(tier)
+    expect(en[packageSupportTierKey(tier)]).toBeString()
   }
 })

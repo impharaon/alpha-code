@@ -1,3 +1,4 @@
+import { CODEPUPPY_BOOTSTRAP_VERSION } from "@opencode/util/codepuppy-bootstrap"
 // #1662 L4, ruling item 5: Code Puppy's MCP runtime rules on OpenCode 2, measured on the production `Mcp.Service`
 // with real stdio servers (fixture/codepuppy-mcp-startup-stdio.ts) and real HTTP endpoints. The re-taken files are
 // packages/core/src/mcp/{client,connection,index}.ts; the rules live in codepuppy-startup.ts and
@@ -386,7 +387,8 @@ function publishOfficeManifest(officeMcpManifest: string) {
   __resetCodePuppyBootstrapForTests()
   publishCodePuppyBootstrap(
     parseCodePuppyBootstrap({
-      v: 2,
+      v: CODEPUPPY_BOOTSTRAP_VERSION,
+      purpose: "interactive",
       paths: { userData: ROOT, globalRoot: ROOT, initialDirectory: ROOT, database: ":memory:", engineConfigDirectory: ROOT, engineStorage: { dataHome: ROOT, cacheHome: ROOT, stateHome: ROOT, data: ROOT, cache: ROOT, state: ROOT, database: ":memory:", config: ROOT }, standaloneConfigDirectory: ROOT, officeMcpManifest },
       // G2 / G3 fields are required in every document; this one carries no cloud MCP, no policy account, no egress proxy,
       // the desktop's default engine toggles, no factory skills, the default ask deadline and every switch off.

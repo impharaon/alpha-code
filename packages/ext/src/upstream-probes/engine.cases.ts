@@ -1,3 +1,4 @@
+import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugin-fixture"
 // INT-upstream-upgrade-readiness I-03 — the real OpenCode 2 engine the upstream-behaviour probes run against.
 //
 // Not a stand-in: the engine is booted through Code Puppy's production embedding (packages/ui-mac/engine/engine-embed.ts
@@ -33,7 +34,7 @@ export type Frame = { type: string; data?: any }
 export type HookCall = { hook: string; sessionID?: string; messages?: Array<{ role: string; content: unknown }> }
 
 /** The recorder plugin's id: it is a package plugin, so it activates between upstream's pre and post plugins. */
-export const RECORDER_PLUGIN_ID = "codepuppy.upstream-probe.recorder"
+export const RECORDER_PLUGIN_ID = "upstream-probe.recorder"
 const RECORDER_KEY = Symbol.for(RECORDER_PLUGIN_ID)
 const REQUEST_HOOKS = ["context", "compaction", "generate", "title"]
 type Json = Record<string, unknown>
@@ -110,6 +111,7 @@ export async function startProbeEngine(options: { global?: Json; explicit?: Json
       `}`,
     ].join("\n"),
   )
+  for (const target of [recorder, ...((options.content?.plugins as string[] | undefined) ?? [])]) registerRuntimePluginFixture(target)
   const content = { ...options.content, plugins: [recorder, ...((options.content?.plugins as string[] | undefined) ?? [])] }
 
   let file: string | undefined

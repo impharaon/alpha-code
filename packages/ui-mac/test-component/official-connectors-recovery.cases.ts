@@ -204,8 +204,10 @@ test("the explicit engine config at fork is composed after the official connecto
   new Database(database).close()
   await seed("dbhub-readonly", `sqlite://${database}`)
   const refOf = (text: string) => /\{file:([^}]*dbhub-readonly[^}]*\/DSN)\}/.exec(text)?.[1]
+  const first = await spawn(new Child(), () => {})
   const previous = refOf(JSON.stringify(projection()))
   expect(previous).toBeDefined()
+  await first.listener.stop()
   let atFork: { ref?: string; exists?: boolean; jsonc?: string } = {}
   const result = await spawn(new Child(), () => {
     const ref = refOf(readFileSync(join(home, "userData", "state/engine", "user-last-good.jsonc"), "utf8"))
@@ -245,8 +247,10 @@ test("runtime cleanup failure cannot interrupt sidecar exit, pending probes or o
   const diagnostics = spyOn(console, "warn").mockImplementation((line) => warnings.push(String(line)))
   try {
     expect(() => child.emit("exit", 0)).not.toThrow()
-    expect(exits).toEqual([0])
     expect((await pending).outcome).toBe("unknown")
+    // Failure reconciliation precedes onExit; pending probes still close immediately.
+    await Promise.resolve()
+    expect(exits).toEqual([0])
     expect(warnings).toContain("official connector runtime cleanup failed on exit")
     await result.listener.stop()
   } finally {

@@ -19,6 +19,7 @@ import {
 } from "../src/main/engine-paths"
 import { publishProviderAllowList } from "../../ext/src/provider-allow"
 import {
+  CODEPUPPY_BOOTSTRAP_VERSION,
   __resetCodePuppyBootstrapForTests,
   parseCodePuppyBootstrap,
   publishCodePuppyBootstrap,
@@ -96,7 +97,7 @@ export function testBootstrap(input: TestBootstrapInput): CodePuppyBootstrap {
   } = input
   const userData = paths.userData ?? path.join(input.globalRoot, "test-userdata")
   return parseCodePuppyBootstrap({
-    v: 3,
+    v: CODEPUPPY_BOOTSTRAP_VERSION,
     purpose: purpose ?? "interactive",
     paths: {
       userData,

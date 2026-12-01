@@ -26,7 +26,7 @@ beforeAll(async () => {
     path.join(plugin, "server.js"),
     [
       `export default {`,
-      `  id: "codepuppy.upstream-probe.sampling",`,
+      `  id: "upstream-probe.sampling",`,
       `  setup: async (context) => {`,
       `    await context.session.hook("context", (event) => {`,
       `      if (event.agent !== "hooked") return`,

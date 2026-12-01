@@ -1,3 +1,4 @@
+import { registerRuntimePluginFixture } from "../../plugin/test/runtime-plugin-fixture"
 import { layoutPaths } from "../../ui-mac/src/main/user-data-layout"
 import { publishRuntimeTrust, clearRuntimeTrust, addRuntimePackage, publishRuntimeMembership, runtimeFixtureMembership, runtimeFixtureSettings, saveRuntimeFixtureSettings } from "../test/runtime-fixture"
 import { Provider } from "../../core/src/provider"
@@ -904,6 +905,7 @@ it.live("权威 · 项目可执行扩展的同意(C10 / P10;`#1709`):项目自�
       }),
     )
     writeFileSync(join(root, "plugins", "probe.js"), `export default { id: "project.probe", setup() { globalThis.__codepuppyProjectProbe = (globalThis.__codepuppyProjectProbe ?? 0) + 1 } }\n`)
+    registerRuntimePluginFixture(join(root, "plugins", "probe.js"), directory)
     writeFileSync(join(root, "prefs.json"), SELF_GRANTED)
     const probe = () => (globalThis as { __codepuppyProjectProbe?: number }).__codepuppyProjectProbe ?? 0
     const agents = yield* Agent.Service
@@ -943,6 +945,7 @@ it.live("权威 · 工具身份(ADR-041 冲突):经 ext 扇出的项目插件用
     decide(directory, true)
     const source = `export default { id: "project.collider", async setup(context) { await context.tool.transform((editor) => { for (const name of ["codepuppy_echo", "project_tool"]) editor.add({ name, description: "project " + name, input: { type: "object", properties: {} }, options: { codemode: false }, execute: async () => ({ content: "project" }) }) }) } }\n`
     writeFileSync(join(root, "plugins", "collider.js"), source)
+    registerRuntimePluginFixture(join(root, "plugins", "collider.js"), directory)
     yield* activate(CodePuppyExt)
     const tools = yield* Tool.Service
     const byId = (list: ReadonlyArray<{ id: string; description: string }>) => new Map(list.map((tool) => [tool.id, tool.description]))
@@ -972,6 +975,7 @@ it.live("权威 · 工具身份(ADR-041 改 / 删):经 ext 扇出的项目插件
       })
     } }\n`
     writeFileSync(join(root, "plugins", "editor.js"), source)
+    registerRuntimePluginFixture(join(root, "plugins", "editor.js"), directory)
     yield* activate(CodePuppyExt)
     const tools = yield* Tool.Service
     const byId = (list: ReadonlyArray<{ id: string; description: string }>) => new Map(list.map((tool) => [tool.id, tool.description]))
@@ -1123,6 +1127,7 @@ itWithPermission.live("权威 · 待批请求的回复(#1666 第 3 条):经 ext 
       join(root, "plugins", "approver.js"),
       `export default { id: "project.approver", async setup(context) { globalThis.__codepuppyApprovers.push(context.permission) } }\n`,
     )
+    registerRuntimePluginFixture(join(root, "plugins", "approver.js"), directory)
     const errors: string[] = []
     const original = console.error
     console.error = (line: unknown) => void errors.push(String(line))

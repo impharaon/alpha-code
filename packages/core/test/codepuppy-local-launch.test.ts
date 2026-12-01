@@ -1,3 +1,4 @@
+import { CODEPUPPY_BOOTSTRAP_VERSION } from "@opencode/util/codepuppy-bootstrap"
 // Fast/component layer: which local entries the MCP index hands the trusted launch context, and that a package runner's
 // preparation reaches the frozen prepareConnectorLaunch (its dependency gate answers before any process or host call).
 import { describe, expect, test } from "bun:test"
@@ -12,7 +13,8 @@ const launchers: LauncherEnvironment = {
 }
 const bootstrap = (extra: Record<string, unknown>) =>
   parseCodePuppyBootstrap({
-    v: 2,
+    v: CODEPUPPY_BOOTSTRAP_VERSION,
+    purpose: "interactive",
     paths: { userData: "/u/data", globalRoot: "/u/state", initialDirectory: "/u/code", database: ":memory:", engineConfigDirectory: "/u/config", engineStorage: { dataHome: "/u/data", cacheHome: "/u/data", stateHome: "/u/data", data: "/u/data", cache: "/u/data", state: "/u/data", database: ":memory:", config: "/u/config" }, standaloneConfigDirectory: "/u/config", officeMcpManifest: "/app/office-mcp/tools.json" },
     platform: { credentialRef: "{file:/u/data/codepuppy-secrets/CODEPUPPY_API_KEY}" }, webSearch: { killSwitch: false }, policy: {}, network: {}, engine: { modelsFetch: false, filewatcher: true }, skills: { factoryDirs: [] }, permission: {},
     switches: { modelsDisabled: false, identityDisabled: false, behaviorDisabled: false, promptRebrandDisabled: false, automationDisabled: false, readonlyDisabled: false, ecosystemInherit: false, extVerbose: false },

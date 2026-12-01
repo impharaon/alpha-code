@@ -1,3 +1,4 @@
+import { registerRuntimePluginFixture } from "../../plugin/test/runtime-plugin-fixture"
 // REQ-060 项目插件扇出(plugin-fanout.ts),`#1665` 起项目插件是 OpenCode 2 的 promise 插件(`{ id, setup }`):
 // ext 用同一个插件 Context 调它们的 setup,收集它们的 Cleanup。排序(夹在 registerPolicy 与 seal 之间)在 plugin-setup-order.test.ts。
 import { afterAll, describe, expect, test } from "bun:test"
@@ -6,7 +7,7 @@ import { loadProjectPlugins } from "./plugin-fanout"
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { bindRuntimePluginHost, bindRuntimePluginPolicy, createRuntimePluginHost } from "@opencode/plugin/codepuppy-runtime-plugins"
+import { bindRuntimePluginPolicy } from "@opencode/plugin/codepuppy-runtime-plugins"
 const projectRoot = realpathSync(mkdtempSync(join(tmpdir(), "fanout-runtime-")))
 const pluginsRoot = join(projectRoot, ".codepuppy/plugins")
 mkdirSync(pluginsRoot, { recursive: true })
@@ -14,7 +15,7 @@ const filenames = ["a.js", "b.js", "good.js", "bad.js", "throws.js", "v1.js", "x
 for (const name of filenames) writeFileSync(join(pluginsRoot, name), "// own plugin boundary fixture")
 writeFileSync(join(projectRoot, "outside.js"), "throw Error('must not import')")
 symlinkSync(join(projectRoot, "outside.js"), join(pluginsRoot, "escape.js"))
-bindRuntimePluginHost(createRuntimePluginHost({ purpose: "interactive", snapshot: { packages: filenames.map(name => ({ packageId: "local:" + name, scope: "global" as const, grants: ["host-code"], entries: [{ entry: { id: name, kind: "opencode-plugin" }, enabled: true, tripped: false, hostCode: { materialization: "link" as const, sourceKey: join(pluginsRoot, name), policyResources: [join(pluginsRoot, name)] } }] })), projectTrust: [] }, begin: async () => ({ ok: true, attemptId: "attempt" }), settle: async () => {} }))
+for (const name of filenames) registerRuntimePluginFixture(join(pluginsRoot, name))
 bindRuntimePluginPolicy(projectRoot, () => true)
 afterAll(() => rmSync(projectRoot, { recursive: true, force: true }))
 

@@ -1,3 +1,4 @@
+import { registerRuntimePluginFixture } from "../../plugin/test/runtime-plugin-fixture"
 // `#1665` I3 的用例本体 —— 由 plugin-setup-order.test.ts 在**子进程**里跑:ext 的 `setup` 里 `registerPolicy(context)` 是第一个
 // 被 await 的,它返回的 `seal()` 是最后一个 —— ext 自己的钩子与项目插件扇出都夹在两者之间。这里把 L4 的策略模块
 // (`./policy/index.ts`)换成记账的版本,并用一个记账的插件 Context 记下 ext 与项目插件对 Context 的每一次注册。
@@ -84,6 +85,7 @@ test("registerPolicy 是 setup 里第一个被 await 的,seal 是最后一个;ex
   )
   const { default: ext } = await import("./plugin")
   const context = recordingContext(project, () => ((globalThis as { __codepuppySetupOrderProject?: boolean }).__codepuppySetupOrderProject ? "project" : "ext"))
+  registerRuntimePluginFixture(join(project, ".codepuppy", "plugins", "probe.js"), project)
   const cleanup = await ext.setup(context as never)
   expect(order[0]).toBe("registerPolicy")
   expect(order.at(-1)).toBe("seal")

@@ -59,6 +59,8 @@ let pathname = "/"
 let removalPending: Promise<void> | undefined
 let inventoryRows: unknown[] = []
 let hubRows: unknown[] = []
+let hubWarnings: string[] = []
+let inventoryError: { code: "integrity"; message: string } | undefined
 let installedPackages: InstalledPackageV1[] = []
 let packageAuthorizationItems: unknown[] = []
 let factorySkillIds: string[] = []
@@ -119,7 +121,7 @@ mock.module("../src/renderer/auth-recovery", () => ({
   },
 }))
 mock.module("@solidjs/router", () => ({ useLocation: () => ({ get pathname() { return pathname } }) }))
-mock.module("../src/renderer/codepuppy-ui/Banner", () => ({ Banner: () => null }))
+mock.module("../src/renderer/codepuppy-ui/providers", () => ({ useContractHealth: () => () => null }))
 
 Object.defineProperty(window, "api", {
   configurable: true,
@@ -138,7 +140,7 @@ Object.defineProperty(window, "api", {
       sessionGrants: async () => ({ grants: [] }),
       factorySkillIds: async () => factorySkillIds,
       onSessionGrantsEnded: () => () => {},
-      inventoryView: async () => ({ catalogVersion: null, catalogChannel: null, rows: inventoryRows, warnings: [] }),
+      inventoryView: async () => ({ catalogVersion: null, catalogChannel: null, rows: inventoryRows, warnings: [], ...(inventoryError ? { error: inventoryError } : {}) }),
       installedPackages: async () => ({ ok: true as const, packages: installedPackages }),
       nativeSources: async (projectDir?: string) => (nativeMain ? { ok: true as const, rows: await nativeMain.rows(projectDir) } : { ok: true as const, rows: [] }),
       setNativeSourceState: async (intent: unknown) => (nativeMain ? nativeMain.setState(intent) : { ok: false as const, reason: "no native main" }),
@@ -176,7 +178,7 @@ Object.defineProperty(window, "api", {
         calls.importSkillFolder++
         return { ok: false as const, canceled: true, detail: "canceled" }
       },
-      hubView: async () => ({ directory: "/", rows: hubRows, warnings: [] }),
+      hubView: async () => ({ directory: "/", rows: hubRows, warnings: hubWarnings }),
       reloadRequest: async () => ({ ok: true as const, generation: 1 }),
       onSourcesSearchProgress: () => () => {},
       onHubViewChanged: (listener: () => void) => { hubListeners.add(listener); return () => { hubListeners.delete(listener) } },
@@ -344,6 +346,8 @@ function reset() {
   receipts = []
   inventoryRows = []
   hubRows = []
+  hubWarnings = []
+  inventoryError = undefined
   installedPackages = []
   factorySkillIds = []
   packageAuthorizationItems = []
@@ -1476,3 +1480,26 @@ test("native project rows show consent words and the manage page writes the full
 })
 
 afterAll(async () => { await nativeLedger?.close() })
+
+// Integration: actual Hub/useExtensions/Banner; only main IPC and engine responses are substituted.
+for (const source of ["hub", "inventory"] as const) test(`degraded ${source} records remain visible above the Hub pages`, async () => {
+  reset()
+  if (source === "hub") hubWarnings = ["扩展记录无法读取"]
+  if (source === "inventory") inventoryError = { code: "integrity", message: "扩展记录无法读取" }
+  mount()
+  await waitFor(() => expect(q(".a-banner.warning")?.textContent).toContain("当前列表可能不完整"))
+  expect(qa(".codepuppy-ext-tab")).toHaveLength(3)
+  if (source === "hub") {
+    hubWarnings = []
+    for (const listener of hubListeners) listener()
+    await waitFor(() => expect(q(".a-banner.warning")).toBeNull())
+  }
+})
+
+test("healthy extension records do not show a degraded-store warning", async () => {
+  reset()
+  mount()
+  await waitFor(() => expect(qa(".codepuppy-ext-tab")).toHaveLength(3))
+  await flush()
+  expect(q(".a-banner.warning")).toBeNull()
+})

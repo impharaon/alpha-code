@@ -1766,3 +1766,31 @@ test("automation engine coalesces on-demand starts and rejects a failed prefligh
     expect(published.filter(Boolean)).toHaveLength(1)
   } finally { await automation.stop() }
 })
+
+// Integration: the actual spawn listener must stop the child even when checkpoint persistence fails.
+test.each(["kill", "stop"] as const)("%s still terminates the child when planned-stop persistence throws", async action => {
+  const supervisorModule = await import("./host-code-supervisor")
+  const { createHostCodeFixture } = await import("../../test-component/host-code-fixture")
+  const f = await createHostCodeFixture()
+  const supervisor = vi.spyOn(supervisorModule, "hostCodeSupervisor").mockReturnValue(f.supervisor)
+  const planned = vi.spyOn(f.supervisor, "plannedStop").mockRejectedValue(Error("disk unavailable"))
+  const child = new FakeChild()
+  const killed = vi.spyOn(child, "kill")
+  const posted = vi.spyOn(child, "postMessage")
+  try {
+    const result = await spawnLocalServer("127.0.0.1", 4098, "password", { userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: (() => child) as never })
+    await result.health.wait
+    if (action === "stop") await expect(result.listener.stop()).rejects.toThrow("disk unavailable")
+    else {
+      result.listener.kill()
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+    expect(planned).toHaveBeenCalledTimes(1)
+    if (action === "kill") expect(killed).toHaveBeenCalledTimes(1)
+    else expect(posted.mock.calls.some(([message]) => message.type === "stop")).toBe(true)
+  } finally {
+    planned.mockRestore()
+    supervisor.mockRestore()
+    await f.close()
+  }
+})

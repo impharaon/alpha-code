@@ -116,3 +116,30 @@ test("native link management keeps the source binding and package state together
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+// Integration: preview must use the same versioned project-trust row as admission.
+test("preview refuses stale project trust before resolving or preparing a source", async () => {
+  const { packageScope } = await import("./packages-store/packages")
+  const { EXTENSIONS_CONSENT_VERSION } = await import("./codepuppy-ext-trust")
+  const root = mkdtempSync(join(tmpdir(), "host-code-preview-trust-"))
+  const fixture = packageStoreFixture(root)
+  const scope = packageScope({ project: root })
+  const actions = createHostCodeActions({ userDataPath: root, sources: createPluginSources({ catalog: async () => [] }), catalog: async () => { throw Error("not requested") } })
+  try {
+    await fixture.store.mutate("host-code-attempt", async () => {}, db => {
+      db.prepare("INSERT INTO project_trust VALUES (?,?,'trusted',?,?)").run(scope.scopeKey, scope.projectPath!, new Date().toISOString(), EXTENSIONS_CONSENT_VERSION - 1)
+      return { value: undefined, afterCommit: [] }
+    })
+    const request = { action: "enable" as const, ref: { kind: "installed" as const, packageId: "missing", scopeKey: scope.scopeKey }, scope: { kind: "project" as const, directory: root } }
+    expect(await actions.preview(3, request)).toEqual({ ok: false, code: "project-untrusted" })
+    await fixture.store.mutate("host-code-attempt", async () => {}, db => {
+      db.prepare("UPDATE project_trust SET prompt_version=?").run(EXTENSIONS_CONSENT_VERSION)
+      return { value: undefined, afterCommit: [] }
+    })
+    expect(await actions.preview(3, request)).toEqual({ ok: false, code: "source-changed" })
+  } finally {
+    actions.dispose(3)
+    await fixture.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

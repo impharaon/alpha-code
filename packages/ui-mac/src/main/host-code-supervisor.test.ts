@@ -168,6 +168,8 @@ test("startup stall commits before one clean generation and a failed clean gener
   f.supervisor.start("interactive", 2, () => {
     f.killed.push(2)
   })
+  const next = await f.supervisor.begin("interactive", 2, await f.add("next"))
+  expect(next.ok).toBe(true)
   f.clock.value += 60_000
   await f.supervisor.tick()
   await f.supervisor.tick()
@@ -197,7 +199,7 @@ test("runtime view reports current checkpoints and policy refusal rather than de
 
 // Integration: a clean restart may still contain other consented runtime packages.
 test.each(["exact", "process"] as const)(
-  "a %s failure in the clean generation quarantines its attempts and stops automatic recovery",
+  "a %s failure in the clean generation distinguishes package quarantine from engine recovery",
   async (mode) => {
     const f = await fixture()
     const first = await f.begin(await f.add())
@@ -227,11 +229,45 @@ test.each(["exact", "process"] as const)(
         stage: "pre-ready",
         cause: "engine-exit",
       })
-    expect(f.supervisor.requiresRecovery()).toBe(true)
+    expect(f.supervisor.requiresRecovery()).toBe(mode === "process")
     expect(f.rows().find((row) => row.package_id === request.packageId)?.trip_reason).toBe(
       mode === "exact" ? "reserved-id" : "engine-exit",
     )
-    if (mode === "exact") expect(f.decisions).toEqual(["clean-restart", "recovery"])
-    expect(f.phases().every((row) => row.phase === "failed")).toBe(true)
+    if (mode === "exact") {
+      expect(f.decisions).toEqual(["clean-restart"])
+      f.supervisor.ready("interactive", 2)
+      const other = await f.supervisor.begin("interactive", 2, await f.add("survivor"))
+      expect(other.ok).toBe(true)
+      f.supervisor.heartbeat("interactive", 2)
+      await f.supervisor.tick()
+      expect(f.killed).toEqual([])
+      expect(f.rows().find(row => row.package_id === "opencode:survivor")?.tripped_at).toBeNull()
+    }
+    expect(f.phases().filter(row => row.phase === "failed")).toHaveLength(2)
   },
 )
+
+// Integration: watchdog eligibility uses the real attempt ledger, not engine existence.
+test.each(["interactive", "automation"] as const)("host-code watchdog never kills a plugin-free %s engine", async purpose => {
+  const f = await fixture()
+  f.supervisor.start(purpose, 2, () => f.killed.push(2))
+  f.clock.value += 60_000
+  await f.supervisor.tick()
+  expect(f.killed).toEqual([])
+  f.supervisor.ready(purpose, 2)
+  f.clock.value += 60_000
+  await f.supervisor.tick()
+  expect(f.killed).toEqual([])
+  expect(f.decisions).toEqual([])
+})
+
+test("a failed planned-stop write leaves an actual exit eligible for quarantine", async () => {
+  const { spyOn } = await import("bun:test")
+  const f = await fixture()
+  await f.begin(await f.add())
+  const mutation = spyOn(f.store, "mutate").mockRejectedValue(Error("disk unavailable"))
+  await expect(f.supervisor.plannedStop("interactive", 1)).rejects.toThrow("disk unavailable")
+  mutation.mockRestore()
+  expect(await f.supervisor.onEngineFailed({ purpose: "interactive", generation: 1, stage: "post-ready", cause: "engine-exit" })).toBe("clean-restart")
+  expect(f.rows()[0]!.trip_reason).toBe("engine-exit")
+})

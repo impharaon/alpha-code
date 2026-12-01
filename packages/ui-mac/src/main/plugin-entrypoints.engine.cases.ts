@@ -61,7 +61,7 @@ async function until(check: () => Promise<boolean>, label: string) {
 const send = (method: string, route: string, body?: unknown) => running!.send(method, route, body)
 const loaded = async () => {
   const plugins = (await send("GET", "/api/plugin")).json.data as Array<{ id: string; state: { status: string } }>
-  return ["codepuppy.ext", "opencode.config.skill", "codepuppy.test.engine-probe"].every(id => plugins.some(plugin => plugin.id === id && plugin.state.status === "active"))
+  return ["codepuppy.ext", "opencode.config.skill", "test.engine-probe"].every(id => plugins.some(plugin => plugin.id === id && plugin.state.status === "active"))
 }
 const ready = () => until(loaded, "loaded desktop Location")
 const skills = async () => (await send("GET", "/api/skill")).json.data as Array<{ id: string; name: string; content: string }>
@@ -293,21 +293,27 @@ async function verifyOpenCodeLifecycle(packageId: string, unsupported: PackageNo
   unchangedProject()
 }
 
-test("BC5 chat installs pinned OpenCode skills, native JS is not loaded, off/on/remove reaches the engine", async () => {
+test("BC5 chat refuses pinned native code before consent and creates no installed graph", async () => {
   const found = await chatSearch(provenance.opencode.name)
   const candidate = found.candidates.find(candidate => candidate.source === "opencode-npm")!
-  const packageId = await chatInstall(candidate.id)
-  expect((await ledger()).packageGraphs[0]!.source).toMatchObject({ kind: "npm", ecosystem: "opencode", name: provenance.opencode.name, version: "3.0.6" })
-  await verifyOpenCodeLifecycle(packageId, { kind: "plugin", sourceName: provenance.opencode.name, reason: "native-js-plugin" })
+  const tool = (await chatTools()).find(tool => tool.name === "codepuppy_hub_install")!
+  const result = await tool.execute({ id: candidate.id }, ctx() as never)
+  expect(result).toMatchObject({ metadata: { stage: "failed" }, content: "not installed: consent-required" })
+  expect((await ledger()).packageGraphs).toEqual([])
+  expect(nativeLoads).toBe(0)
+  unchangedProject()
 }, 90_000)
 
-test("BC5 the main folder picker installs the same real OpenCode package as one managed graph", async () => {
+test("BC5 the folder picker refuses native code before consent and creates no installed graph", async () => {
   expect(selectedDirectory).not.toBe("")
   const prepared = await invoke<PreparePluginSourceResultV1>("ext-prepare-plugin-source", { kind: "folder" })
   if (!prepared.ok || prepared.prepared.kind !== "package") throw Error(JSON.stringify(prepared))
-  const packageId = await sourceInstall(prepared.prepared.candidateId)
-  expect((await ledger()).packageGraphs[0]!.source).toMatchObject({ kind: "local-folder", path: expect.any(String) })
-  await verifyOpenCodeLifecycle(packageId, { kind: "plugin", sourceName: provenance.opencode.name, reason: "native-js-plugin" })
+  expect(await invoke<InstallOutcomeV1>("ext-install-from-source", {
+    requestId: "bc5_" + crypto.randomUUID(), source: { kind: "candidate", candidateId: prepared.prepared.candidateId }, effect: { kind: "all-projects" }, via: "hub",
+  })).toMatchObject({ ok: false, code: "consent-required" })
+  expect((await ledger()).packageGraphs).toEqual([])
+  expect(nativeLoads).toBe(0)
+  unchangedProject()
 }, 90_000)
 
 test("BC5 the Git address pins the same OpenCode version and installs whole-package skills", async () => {

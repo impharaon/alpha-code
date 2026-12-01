@@ -5,7 +5,7 @@ kind: architecture
 status: active
 summary: 标明桌面宿主、引擎、共享契约和上游工作区包的边界。
 owners: [owner]
-last_reviewed: 2026-11-30
+last_reviewed: 2026-12-01
 review_after: 2027-05-09
 ---
 
@@ -128,3 +128,14 @@ macOS 的 `execution-host.ts` 在引擎导入前安装 `execution-spawn-floor.ts
 跨仓环境与限额由 `alpha-platform` 发布，`packages/codepuppy-contracts-consumer/src/config.ts` 消费两份锁定 JSON 并校验；桌面 main 的 `platform-config.ts` 在启动时加载，`endpoint-routing.ts` 持有同环境选路。每代 `server.ts` 将同一选择快照用于出网登记和 bootstrap，目录上限只与 `byok-adapters.ts` 的内置地址配对。非平台出网行和中国镜像环境仅由 `packages/ui-mac/src/shared/data/` 的两份只读 JSON 持有，main 与 renderer 共读；`plugin.ts` 在 post-activation tail 应用 bootstrap 模型超时。
 
 定制中心直接显示包的 ownership 与 presentation，支持级别使用本地化文案；需要更高内核修订号的包以更新提示为主、目录 ID 为次，其他包仍可安装。renderer 在 IPC 不可用时从随包 V2 字节经内核解码派生只读浏览行，不借浏览投影授权安装。来源搜索按单条 manifest 的 MCP、技能或助手种类投影，多条目包显示为扩展包。目录包默认关闭，由常规启用通道按规范 manifest 摘要核对身份；公共目录不承载会话授权策略。
+
+`packages/util/src/codepuppy-npm-reify.ts` 复用 npm 配置和 Arborist，在 main 指定的 staging 根准备依赖，始终禁止包脚本。`ui-mac/src/main/host-code-prepare.ts` 生成相对入口 shim、校验 TS 合同并实化树内链接；账本沿原 `package_files` 与运行树引用并集封存、校验和回收。`host-code-consent.ts` 持有窗口绑定的预览与幂等确认，`host-code-actions.ts` 将来源、原生引用和既有包动作交回唯一安装事务。
+
+`schema/src/codepuppy-runtime-plugins.ts` 持有无服务依赖的准入数据与检查点 DTO；`plugin/src/codepuppy-runtime-plugins.ts` 持有跨 bundle 共享的准入端口、作用域投影和 Core 政策回调。Core 三处接管只连接现有模块生命周期，`codepuppy-project-gate.ts` 在 deny 文档后追加内存目标；sidecar 在扩展预载前绑定端口和解析守卫，ext 项目扇出在同一检查点链上拒绝链接逃逸。
+
+- 独立自动化引擎：[`automation-engine.ts`](../../packages/ui-mac/src/main/automation-engine.ts) 按需启动固定用途进程；[`server.ts`](../../packages/ui-mac/src/main/server.ts) 隔离用途状态、数据库与显式配置，凭据和 MCP 代理向在场进程多播。自动化历史通过专用连接读取。
+
+
+`host-code-supervisor.ts` 是 main 中宿主代码检查点、心跳与持久隔离的唯一所有者。现场故障和计划停止覆盖 importing / active / healthy；应用重开只处理 importing / active。隔离提交后至多恢复一个交互代，干净代再次失败进入现有恢复入口；显式 retry 重新核验来源授权与项目信任。电源暂停与恢复宽限由 main 的 powerMonitor 驱动，sidecar 只发消息，不开包账本。原生链接的包状态与发现绑定在同一事务内同步。
+
+`renderer/extensions/runtime-plugins.tsx` 复用现有 Dialog、Button 和通知样式，消费 main 的风险预览、运行状态与恢复动作；`extension-hub.tsx` 连接来源安装与原生启用，会话工作区挂载隔离通知。自动化历史仍使用专用自动化连接，不回落到交互实例。[批准组件与落地入口](../design/current/customization-center/components.md)；[运行验证与边界](../verification/opencode-js-runtime-plugins.md)。

@@ -1,3 +1,4 @@
+import type { EnginePurpose } from "../shared/host-code"
 import { layoutPaths } from "./user-data-layout"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
 // `#1667`(#1662 L5,基线 §2.7、清点表 D1 / E3,裁决书 F7 ARCH-NOTE ③):引擎读哪个会话库、哪个全局配置目录,由 Code Puppy
@@ -17,6 +18,7 @@ import { resolveAppEnvironment, type BuildChannel } from "./codepuppy-environmen
 const IN_MEMORY = ":memory:"
 
 export function engineDatabasePath(input: {
+  purpose?: EnginePurpose
   packaged: boolean
   env: Record<string, string | undefined>
   home: string
@@ -25,8 +27,11 @@ export function engineDatabasePath(input: {
 }): string {
   const env = input.packaged
     ? input.env
-    : { ...input.env, OPENCODE_DB: input.env.OPENCODE_DB || `opencode-${input.channel.replace(/[^a-zA-Z0-9._-]/g, "-")}.db` }
-  return resolveDbPath({ packaged: true, env, home: input.home }).path ?? IN_MEMORY
+    : { ...input.env, OPENCODE_DB: input.env.OPENCODE_DB || `opencode-${input.channel.replace(/[^a-zA-Z0-9._-]/g, "-")}${input.purpose === "automation" ? "-automation" : ""}.db` }
+  const file = resolveDbPath({ packaged: true, env, home: input.home }).path ?? IN_MEMORY
+  if (input.purpose !== "automation" || file === IN_MEMORY || !input.packaged && !input.env.OPENCODE_DB) return file
+  const extension = file.lastIndexOf(".") > file.lastIndexOf("/") ? file.lastIndexOf(".") : file.length
+  return file.slice(0, extension) + ".automation" + file.slice(extension)
 }
 
 /** Preserved standalone source, used only by the one-time import and protection rules. */
@@ -34,7 +39,7 @@ export function standaloneOpenCodeConfigDirectory(env: Record<string, string | u
   return env.OPENCODE_CONFIG_DIR || join(env.XDG_CONFIG_HOME || join(home, ".config"), "opencode")
 }
 
-export function resolveEngineStoragePaths(input: { packaged: boolean; channel: BuildChannel; env: Record<string, string | undefined>; home: string; userDataPath: string }): EngineStoragePaths {
+export function resolveEngineStoragePaths(input: { purpose?: EnginePurpose; packaged: boolean; channel: BuildChannel; env: Record<string, string | undefined>; home: string; userDataPath: string }): EngineStoragePaths {
   const environment = resolveAppEnvironment({ isPackaged: input.packaged, channel: input.channel })
   const dataHome = join(input.env.XDG_DATA_HOME || join(input.home, ".local", "share"), "codepuppy", environment)
   const cacheHome = join(input.env.XDG_CACHE_HOME || join(input.home, ".cache"), "codepuppy", environment)

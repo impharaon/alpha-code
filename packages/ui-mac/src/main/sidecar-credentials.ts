@@ -149,7 +149,7 @@ export function publishAcknowledged(message: Extract<CredentialsMessage, { revis
 }
 
 type Publication = { table: () => CodePuppyCredentials; post: (message: CredentialsMessage) => void }
-let current: Publication | undefined
+const publications = new Set<Publication>()
 let revisions = 0
 const inFlight = new Map<number, { generation: Publication; done: PromiseWithResolvers<void> }>()
 const settle = (generation: Publication, upTo = Number.POSITIVE_INFINITY) => {
@@ -166,9 +166,9 @@ const settle = (generation: Publication, upTo = Number.POSITIVE_INFINITY) => {
  */
 export function attachCredentialPublication(publication: Publication): { receive(message: unknown): boolean; detach(): void } {
   const generation = { ...publication }
-  current = generation
+  publications.add(generation)
   const detach = () => {
-    if (current === generation) current = undefined
+    publications.delete(generation)
     settle(generation)
   }
   return {
@@ -186,15 +186,11 @@ export function attachCredentialPublication(publication: Publication): { receive
  * 发送抛 ⇒ 按该代已退出处理。从不抛,不让写入失败。
  */
 export function credentialStoreWritten(): void {
-  const generation = current
-  if (!generation) return
-  const revision = ++revisions
-  inFlight.set(revision, { generation, done: Promise.withResolvers<void>() })
-  try {
-    generation.post({ type: "credentials", revision, credentials: generation.table() })
-  } catch {
-    if (current === generation) current = undefined
-    settle(generation)
+  for (const generation of publications) {
+    const revision = ++revisions
+    inFlight.set(revision, { generation, done: Promise.withResolvers<void>() })
+    try { generation.post({ type: "credentials", revision, credentials: generation.table() }) }
+    catch { publications.delete(generation); settle(generation) }
   }
 }
 

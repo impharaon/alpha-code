@@ -91,7 +91,7 @@ beforeAll(async () => {
   fs.mkdirSync(retryNow, { recursive: true })
   fs.writeFileSync(
     path.join(retryNow, "server.js"),
-    `export default { id: "codepuppy.test.retry-now", setup: async (ctx) => {
+    `export default { id: "test.retry-now", setup: async (ctx) => {
   await ctx.session.hook("retry", (event) => { if (event.decision.retry) event.decision = { retry: true, delay: 0 } })
 } }\n`,
   )

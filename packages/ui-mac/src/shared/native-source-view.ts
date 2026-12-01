@@ -17,7 +17,7 @@ export type NativeSourceRowV1 = NativeFileState & {
   applying: boolean
 }
 export type NativeSourceActionV1 = NativeFileRef & { projectDir?: string; action: "enable" | "disable" | "remove" | "rejoin" }
-export type NativeSourceActionResultV1 = { ok: true } | { ok: false; reason: string }
+export type NativeSourceActionResultV1 = { ok: true } | { ok: false; reason: string; code?: string }
 /** 读不出账本时只过一个稳定原因码(路径只进 main 日志),不折叠成「没有条目」。 */
 export type NativeSourceRowsResultV1 = { ok: true; rows: NativeSourceRowV1[] } | { ok: false; reason: "unreadable" }
 

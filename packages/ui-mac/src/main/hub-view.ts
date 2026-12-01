@@ -632,13 +632,12 @@ export function createCodePuppySidecarHost(deps: {
       const connection={}
       videoConnection=connection
       const detachNetwork = process.platform === "darwin" && generation !== undefined && inspect ? networkEgressActivity.attach(generation, post, inspect) : undefined
-      const detachUnattended = unattendedRuns.attach(post)
+      // Unattended execution attaches only to the automation instance in server.ts.
       const detachReloads = deps.reloads.attach(post)
       posts.add(post)
       return (reason) => {
         posts.delete(post)
         detachNetwork?.()
-        detachUnattended(reason)
         detachReloads(reason)
         if(videoConnection === connection){videoConnection=undefined;void deps.videoDisconnected?.().catch(error=>deps.log(`video disconnect: ${String(error)}`))}
       }

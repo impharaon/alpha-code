@@ -1,3 +1,5 @@
+import { Deferred, Effect } from "effect"
+import type { EngineConnection } from "./engine-authorization"
 import type { SidecarGenerationState } from "../preload/types"
 import { planSelfHeal, type SelfHealPlan, type SelfHealState } from "./sidecar-self-heal"
 
@@ -140,6 +142,23 @@ export function createDeferredRespawn() {
       const replay = pending
       pending = undefined
       if (replay) void queue(replay)
+    },
+  }
+}
+
+/** A respawn owns one readiness generation; every abandoned waiter gets a terminal failure. */
+export function createSidecarRespawnReadiness(previous: Deferred.Deferred<EngineConnection, unknown>) {
+  Effect.runSync(Deferred.failSync(previous, () => new Error("Engine connection replaced by respawn")))
+  const ready = Deferred.makeUnsafe<EngineConnection, unknown>()
+  return {
+    ready,
+    async settle(respawn: () => Promise<boolean>) {
+      try {
+        return await respawn()
+      } finally {
+        // A successful respawn already completed it. Failure, early return and no-retry all reject here.
+        Effect.runSync(Deferred.failSync(ready, () => new Error("Engine respawn did not become healthy")))
+      }
     },
   }
 }

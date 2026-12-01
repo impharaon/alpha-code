@@ -19,7 +19,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 const valid = () => ({
-  v: 2,
+  v: 3,
+  purpose: "interactive",
   paths: {
     userData: "/u/data",
     globalRoot: "/u/state/env/dev",
@@ -99,7 +100,8 @@ describe("parseCodePuppyBootstrap", () => {
     expect(Object.isFrozen(parsed.paths)).toBe(true)
     const { userConfig, extPlugin, extBundledManifest, ...paths } = valid().paths
     const minimal = {
-      v: 2,
+      v: 3,
+  purpose: "interactive",
       paths: { ...paths, database: ":memory:", engineStorage: { ...paths.engineStorage, database: ":memory:" } },
       engine: { modelsFetch: false, filewatcher: false },
       platform: { credentialRef: "{file:/k}" },

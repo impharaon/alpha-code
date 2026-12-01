@@ -1,3 +1,5 @@
+import { __resetCodePuppyEnvironmentForTests } from "./codepuppy-environment"
+import { explicitConfigPath } from "./engine-config-inputs"
 import { syncExplicitConfig } from "./engine-explicit-config"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
@@ -130,6 +132,8 @@ const managedEnv = [
 const savedEnv: Partial<Record<(typeof managedEnv)[number], string>> = {}
 
 beforeEach(() => {
+  __resetCodePuppyBootstrapForTests()
+  __resetCodePuppyEnvironmentForTests()
   forkCalls.length = 0
   startCalls.length = 0
   resetDanglingSweepLatchForTests()
@@ -149,6 +153,8 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  __resetCodePuppyBootstrapForTests()
+  __resetCodePuppyEnvironmentForTests()
   for (const key of managedEnv) {
     const value = savedEnv[key]
     if (value === undefined) delete process.env[key]
@@ -1168,7 +1174,7 @@ describe("#1698 fork 的环境与 start 消息", () => {
       expect(Object.keys(env).filter((name) => name.toUpperCase().startsWith("CODEPUPPY_"))).toEqual(["CODEPUPPY_ENV_ALLOWLIST_EXTRA"])
       const start = starts.at(-1)!
       for (const field of ["userDataPath", "initialDirectory", "databasePath", "configDirectory", "extPluginPath", "registryChannel"]) expect(start).not.toHaveProperty(field)
-      expect(start.bootstrap).toMatchObject({ v: 2, paths: { userData: userDataPath, globalRoot: expect.stringContaining("codepuppy-state") } })
+      expect(start.bootstrap).toMatchObject({ v: 3, purpose: "interactive", paths: { userData: userDataPath, globalRoot: expect.stringContaining("codepuppy-state") } })
       // REQ-059 逃生阀在 main 判一次:置位 ⇒ 文档里没有 codepuppy.jsonc
       expect((start.bootstrap as { paths: Record<string, unknown> }).paths).not.toHaveProperty("userConfig")
       // G2 在 main 判一次:kill-switch 任意非空串即开;导出的默认模型原样;不合格的地址("1")省略,不抛
@@ -1722,4 +1728,69 @@ test("a package lookup failure retains BYOK and custom-provider egress", async (
     expect(getConfiguredEgressDestinations()).toContainEqual(expect.objectContaining({ providerId: "deepseek-byok" }))
     await server.listener.stop()
   } finally { lookup.mockRestore() }
+})
+
+// Integration: real main composition with only the OS child boundary replaced by the existing FakeChild.
+test("automation spawn has its own bootstrap database and service and does not consume interactive sweep credit", async () => {
+  const automation = await spawnLocalServer("127.0.0.1", 4097, "automation-password", { purpose: "automation", generation: 1, userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: fakeFork })
+  const interactive = await spawnLocalServer("127.0.0.1", 4096, "interactive-password", { purpose: "interactive", generation: 1, userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: fakeFork })
+  try {
+    await Promise.all([automation.health.wait, interactive.health.wait])
+    const automated = startCalls.find(call => call.bootstrap.purpose === "automation")!.bootstrap
+    const manual = startCalls.find(call => call.bootstrap.purpose === "interactive")!.bootstrap
+    expect(automated.paths.engineStorage.database).not.toBe(manual.paths.engineStorage.database)
+    expect(automated.paths.engineStorage.database).toMatch(/(?:-automation|\.automation)\.db$/)
+    expect(existsSync(explicitConfigPath(userDataPath, "automation"))).toBe(true)
+    expect(existsSync(explicitConfigPath(userDataPath, "interactive"))).toBe(true)
+    expect(explicitConfigPath(userDataPath, "automation")).not.toBe(explicitConfigPath(userDataPath, "interactive"))
+    expect(forkCalls.map(call => call.options.serviceName)).toEqual(["opencode server (automation)", "opencode server"])
+    await automation.listener.stop()
+    pushCredentialsToSidecar()
+  } finally { await Promise.all([automation.listener.stop(), interactive.listener.stop()]) }
+})
+
+// Integration: the automation owner uses the same spawn composition and fails without selecting interactive.
+test("automation engine coalesces on-demand starts and rejects a failed preflight without an interactive fork", async () => {
+  const { createAutomationEngine } = await import("./automation-engine")
+  const published: Array<string | undefined> = []
+  const options = () => ({ userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: fakeFork })
+  const unavailable = createAutomationEngine({ options, preflight: async () => false, publish: connection => { published.push(connection?.url) } })
+  await expect(unavailable.connection()).rejects.toThrow("runtime-unavailable")
+  expect(forkCalls).toHaveLength(0)
+  const automation = createAutomationEngine({ options, preflight: async () => true, publish: connection => { published.push(connection?.url) } })
+  try {
+    const connections = await Promise.all([automation.connection(), automation.connection()])
+    expect(connections[0]).toBe(connections[1])
+    expect(startCalls).toHaveLength(1)
+    expect(startCalls[0]!.bootstrap.purpose).toBe("automation")
+    expect(published.filter(Boolean)).toHaveLength(1)
+  } finally { await automation.stop() }
+})
+
+// Integration: the actual spawn listener must stop the child even when checkpoint persistence fails.
+test.each(["kill", "stop"] as const)("%s still terminates the child when planned-stop persistence throws", async action => {
+  const supervisorModule = await import("./host-code-supervisor")
+  const { createHostCodeFixture } = await import("../../test-component/host-code-fixture")
+  const f = await createHostCodeFixture()
+  const supervisor = vi.spyOn(supervisorModule, "hostCodeSupervisor").mockReturnValue(f.supervisor)
+  const planned = vi.spyOn(f.supervisor, "plannedStop").mockRejectedValue(Error("disk unavailable"))
+  const child = new FakeChild()
+  const killed = vi.spyOn(child, "kill")
+  const posted = vi.spyOn(child, "postMessage")
+  try {
+    const result = await spawnLocalServer("127.0.0.1", 4098, "password", { userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: (() => child) as never })
+    await result.health.wait
+    if (action === "stop") await expect(result.listener.stop()).rejects.toThrow("disk unavailable")
+    else {
+      result.listener.kill()
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+    expect(planned).toHaveBeenCalledTimes(1)
+    if (action === "kill") expect(killed).toHaveBeenCalledTimes(1)
+    else expect(posted.mock.calls.some(([message]) => message.type === "stop")).toBe(true)
+  } finally {
+    planned.mockRestore()
+    supervisor.mockRestore()
+    await f.close()
+  }
 })

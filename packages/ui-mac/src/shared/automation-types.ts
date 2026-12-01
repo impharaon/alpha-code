@@ -17,6 +17,7 @@ export interface AutomationRunRecord {
   status: AutomationRunStatus
   durationMs?: number
   sessionID?: string
+  enginePurpose?: "automation"
   /** 目标项目内的 run 目录(绝对路径),ok/failed/timeout 时存在。 */
   runDir?: string
   /** 最终回复首行(运行历史用),或失败原因(日志串,只进运行记录)。 */

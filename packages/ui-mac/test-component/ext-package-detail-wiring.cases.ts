@@ -266,6 +266,7 @@ async function mountHarness(options?: {
         start: async () => {},
       },
       ext: {
+      hostCode: { view: async () => ({ ok: true as const, value: [] }) },
         sourcesSearch: async (query: string, requestId: string) => {
           const result = await sources.searchSources(query, partial => {
             for (const listener of sourceProgress) listener(requestId, partial)

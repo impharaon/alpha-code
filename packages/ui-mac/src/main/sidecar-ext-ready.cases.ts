@@ -1,3 +1,4 @@
+import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugin-fixture"
 // `#1667`(#1662 L5,接口文档 I4 / 裁决书 R22):@codepuppy/ext 在初始目录上没装上,sidecar 就不报 ready。
 // 判据直接问真引擎(沙箱里起的 OpenCode 2,`GET /api/plugin`),插件用临时目录里的桩:2.x 只装目录形式的本地插件,
 // 入口 `server.js`,`default` 导出 promise 形状的 `{ id, setup }`(`packages/core/src/plugin/module.ts`)。
@@ -34,7 +35,8 @@ afterAll(async () => {
 function stubPlugin(name: string, setupBody: string) {
   const dir = join(sandbox.root, "ext-stubs", name)
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, "server.js"), `export default { id: "codepuppy.ext.stub.${name}", setup: async () => { ${setupBody} } }\n`)
+  writeFileSync(join(dir, "server.js"), `export default { id: "ext-ready.stub.${name}", setup: async () => { ${setupBody} } }\n`)
+  registerRuntimePluginFixture(dir)
   return dir
 }
 

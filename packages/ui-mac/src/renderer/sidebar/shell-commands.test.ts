@@ -697,7 +697,7 @@ describe("#925 多 server 下的会话导航:落在真正持有该会话的 serv
     expect(sessionLandings(runtime.navigationIntents()).filter((route) => route.routeId === "legacy-session")).toEqual([])
   })
 
-  test("自动化「回跳会话」(active=wsl:ubuntu,store 连 wsl:arch)→ 落点钉在 wsl:arch", async () => {
+  test("自动化「回跳会话」读取独立自动化连接,忽略 active 与 projects server", async () => {
     await mountShell(() => runtime.CodePuppyShellAutomationRemote())
     runtime.openAutomationPanel()
     await waitFor(() => document.querySelector(".codepuppy-auto-row") !== null, "自动化任务列表渲染")
@@ -715,8 +715,9 @@ describe("#925 多 server 下的会话导航:落在真正持有该会话的 serv
     )
     expect(landed).toBeDefined()
     expect(landed!.routeId).toBe("session")
-    // run 的会话由主进程建在 projects store 连着的那台上;三个 #925 用例的 key 各不相同。
-    expect(landed!.serverKey).toBe("wsl:arch")
+    // History belongs to the dedicated automation process, independent of either interactive source.
+    expect(landed!.serverKey).toBe("http://127.0.0.1:65534")
+    expect(landed!.serverKey).not.toBe("wsl:arch")
     expect(landed!.serverKey).not.toBe("wsl:ubuntu")
     expect(landed!.serverKey).not.toBe("sidecar")
     expect(sessionLandings(runtime.navigationIntents()).filter((route) => route.routeId === "legacy-session")).toEqual([])

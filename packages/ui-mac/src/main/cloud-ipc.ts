@@ -1,3 +1,4 @@
+import type { EnginePurpose } from "../shared/host-code"
 import { createMainVideoService } from "./codepuppy-video-cloud"
 import { dispatchVideoUpload } from "./codepuppy-video-transport"
 import { videoCacheRoot } from "./codepuppy-video-environment"
@@ -187,8 +188,8 @@ const videoSenders = new Map<string, number>()
 const videoRouteListeners = new Set<() => void>()
 const videoRouteKey = (call: Pick<VideoCall, "sessionID" | "directory">) =>
   JSON.stringify([call.sessionID, call.directory])
-export const videoCloudService = createMainVideoService({
-  root: videoCacheRoot,
+const createVideoCloudService = (purpose: EnginePurpose) => createMainVideoService({
+  root: () => videoCacheRoot(purpose),
   identity: () => getAccessTokenIdentity("cloud.dispatch"),
   models: getVideoModels,
   upload: uploadService,
@@ -234,17 +235,21 @@ export const videoCloudService = createMainVideoService({
     return JSON.parse(await fs.promises.readFile(path.join(saved.dir, file), "utf8"))
   },
 })
-export async function handleVideoCloudRequest(request: VideoBridgeRequest, referencePath?:string): Promise<VideoBridgeReply> {
+export const videoCloudService = createVideoCloudService("interactive")
+const automationVideoCloudService = createVideoCloudService("automation")
+export const disconnectVideoCloud = (purpose: EnginePurpose) => (purpose === "automation" ? automationVideoCloudService : videoCloudService).disconnect()
+export async function handleVideoCloudRequest(request: VideoBridgeRequest, referencePath?:string, purpose: EnginePurpose = "interactive"): Promise<VideoBridgeReply> {
+  const service = purpose === "automation" ? automationVideoCloudService : videoCloudService
   try {
     if(request.action === "start" && !referencePath)throw new Error("video_request_invalid")
     const result =
       request.action === "start"
-        ? await videoCloudService.start(request.call, request.request, referencePath!)
+        ? await service.start(request.call, request.request, referencePath!)
         : request.action === "prepare"
-          ? await videoCloudService.prepare(request.requestId, request.call, request.request)
+          ? await service.prepare(request.requestId, request.call, request.request)
           : request.action === "cancel"
-            ? await videoCloudService.cancel(request.requestId, request.call)
-            : await videoCloudService.query(request.requestId, request.call)
+            ? await service.cancel(request.requestId, request.call)
+            : await service.query(request.requestId, request.call)
     return { type: "codepuppy.video.understand.reply", id: request.id, ok: true, ...result }
   } catch (error) {
     return {

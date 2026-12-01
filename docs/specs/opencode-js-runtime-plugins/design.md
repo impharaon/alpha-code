@@ -4,7 +4,7 @@ title: OpenCode JS/TS 运行时插件托管技术设计
 summary: Option B 的宿主代码准入、独立自动化引擎、完整性绑定与进程外崩溃熔断；附实现分工和可证伪判据。
 kind: tech-design
 status: approved
-version: 3
+version: 6
 spec: spec.md
 spec_version: 1
 review:
@@ -12,7 +12,7 @@ review:
   reviewed_sha: "6e6dbc7d37"
   verdict: pending
 owners: [owner]
-last_reviewed: 2026-11-30
+last_reviewed: 2026-12-01
 ---
 
 # OpenCode JS/TS 运行时插件托管技术设计
@@ -176,9 +176,9 @@ type EngineHeartbeat      = { type: "engine.heartbeat"; generation: number; seq:
   ```
 
   shim 只有两行 `export * from "<rel>"` 与 `export { default } from "<rel>"`。`<rel>` 是 prepare 时解析出的 server 入口相对 shim 的路径 —— npm 目标用 `Host.resolve({ directory: <staging runtimeRoot>, name: package }).server`（`plugin/src/host.ts:25`，与引擎同一个函数；带 `name` 时 `exports` 与 `main` 都生效，P-21），file 目标用 `<staging runtimeRoot>/<entry>`。用相对说明符，运行树摘要与绝对位置无关；用 `.mjs`，不受 reify 根 `package.json` 的 `type` 影响。解析不出 server 入口 ⇒ `abi-incompatible`。引擎侧对 `loadTarget` 调 `Host.resolve({ directory })`（无 `package.json` ⇒ 试 `<dir>/server` 并补出 `.mjs`，P-21），入口 realpath 在 `loadTarget` 之内，通过 `source.ts:174–176`；shim 目录里没有 `tui` / `gui-experimental` / `rpc` 文件，所以托管条目只有 server 入口。
-- 依赖闭包由 main 用 `util/src/npm.ts` 的 reify 安装进运行树的 staging 目录，**必带 `ignoreScripts: true`**（P-19）；任何 install/postinstall/prepare 脚本都不执行，依赖它的包在 prepare 报 `abi-incompatible` 并保留错误。本稿不设构建步；将来若要在 main 跑构建，必须经 main 侧围栏（`ui-mac/src/main/plugin-command-fence.ts` 同形），Windows 无围栏时失败并披露，不引用 sidecar 的 `ExecutionLifecycleHost.spawnSubprocess`。
-- **TS 合同（Electron Node 24）**：运行树只接受 ① 预编译 ESM JS；② 包自身（不在 `node_modules` 下）的 Node 24 可擦除 TS。`node_modules` 内的 `.ts`、`enum`/`namespace`/参数属性/JSX、`tsconfig` paths 一律在 prepare 静态扫描时报 `abi-incompatible`（P-16：这些在真实 Electron Node 24 上不会被剥离）。不自造转译器、不引入打包器依赖。
-- **运行树不得含符号链接**：prepare 把树内的相对链接实化为文件，指向树外的链接 ⇒ `path-escape`（S11 错误码）；`package_files` 中运行树节点不出现 `kind = 'symlink'`。
+- 依赖闭包由 main 用 Code Puppy 自有 `util/src/codepuppy-npm-reify.ts`（复用 `NpmConfig.load` 与 `@npmcli/arborist`）的 reify 安装进运行树的 staging 目录，**必带 `ignoreScripts: true`**（P-19）；任何 install/postinstall/prepare 脚本都不执行，依赖它的包在 prepare 报 `abi-incompatible` 并保留错误。本稿不设构建步；将来若要在 main 跑构建，必须经 main 侧围栏（`ui-mac/src/main/plugin-command-fence.ts` 同形），Windows 无围栏时失败并披露，不引用 sidecar 的 `ExecutionLifecycleHost.spawnSubprocess`。
+- **TS 合同（Electron Node 24）**：包自身（`node_modules` 外）的可执行 `.ts`/`.tsx`/`.mts`/`.cts`/`.jsx` 保持静态 AST 检查，非可擦除 `enum`/`namespace`/参数属性/JSX 与包自身 `tsconfig*.json` 的 paths 报 `abi-incompatible`；声明文件 `.d.ts`/`.d.mts`/`.d.cts` 不参与 ABI 拒绝。依赖内不因存在未被装载的 TS/JSX 源码或 tsconfig paths 拒绝 prepare；但每个插件经 `Host.resolve` 或 file target 解析出的真实入口若在 `node_modules` 内，且匹配 `/\.(?:tsx?|mts|cts|jsx)$/i`、不是声明文件，仍报 `abi-incompatible`。所有文件（含声明、休眠源码与配置）仍逐字节哈希、封存并纳入运行树摘要。依赖在运行时真正导入 `node_modules` 内 TS 时，由 Electron Node 24 的 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` 拒绝，沿 PluginModule.load / 护栏④的失败路径隔离；不自造转译器或构建绕过。ignoreScripts、SRI 与符号链接逃逸检查不变。
+- **运行树不得含符号链接**：prepare 拒绝捕获树中的 `node_modules` 符号链接及非目录根节点；在 reify 前先完成 realpath 包含校验与树内链接实化，reify 后再重复校验与实化。指向树外的链接 ⇒ `path-escape`（S11 错误码）；`package_files` 中运行树节点不出现 `kind = 'symlink'`。
 - 每次 `host-code.begin` 前 main 按 `package_files` 重验 copy 条目的运行树；不符 ⇒ `integrity-mismatch`，不重新下载掩盖差异。link 条目没有运行树，不做这一步（见下「原生来源」）。
 
 **运行树存储与回收（S11 §4.3、§5 的加法，与上面的 DDL 一起逐字并入 S11）**：运行树是 S11 包树之外的另一棵只读内容寻址树，不放进 `packageRoot`（`content_digest` 只覆盖适配器源树，放进去会让 `pkg.tree` 校验失败，P-22）。
@@ -371,14 +371,14 @@ export function runtimePluginHost(): RuntimePluginHost | undefined
 - `spawnLocalServer` 的就绪前失败/超时分支（首次 boot 与每次 respawn 都经过，含 `server === null` 的代 —— 这正是 `handleSidecarExit` 在 `index.ts:323` 提前返回、今天到不了自愈的那段）；
 - `handleSidecarExit` 的就绪后分支。
 
-只有 `purpose = "interactive"` 且该代有 `phase ∈ ('importing','active')` 的尝试时才进入熔断；否则走既有自愈。
+只有 `purpose = "interactive"` 且该代有 `phase ∈ ('importing','active','healthy')` 的尝试时才进入熔断；否则走既有自愈。`healthy` 只证明启动稳定、用于第 6 项的重开恢复判定，不豁免当前代在 60 秒后发生的退出或卡死。
 
-1. **定责**：失败能唯一归属（`host-code.settle` 带的 `reason`：`load-failed`、`reserved-id`，含第 9 步的重复 id）⇒ 隔离该包，`trip_reason` 直接取 `reason`。进程退出（含 `exit(0)`）、就绪前停滞、心跳丢失不能定责 ⇒ 隔离本代**所有**已 `begin` 的第三方包。提示「启动失败后已暂时停用」，不指控每个都是坏包。
-2. **先提交再重启**：同一事务把尝试标 failed、写 `tripped_at`/`trip_reason`、`crash_count + 1`，然后**至多一次**启动不含这些包的干净交互引擎；既有 respawn 入口消费这个结果，不与熔断器各开恢复循环。持久化失败 ⇒ 只用「全部第三方禁用」的快照启动。干净引擎仍失败 ⇒ 停止自动重启，进入既有 Recovery。
+1. **定责**：失败能唯一归属（`host-code.settle` 带的 `reason`：`load-failed`、`reserved-id`，含第 9 步的重复 id）⇒ 隔离该包，`trip_reason` 直接取 `reason`。进程退出（含 `exit(0)`）、就绪前停滞、心跳丢失不能定责 ⇒ 隔离本代**所有** `phase ∈ ('importing','active','healthy')` 的第三方包。提示「启动失败后已暂时停用」，不指控每个都是坏包。
+2. **先提交再重启**：同一事务把尝试标 failed、写 `tripped_at`/`trip_reason`、`crash_count + 1`，然后**至多一次**启动不含这些包的干净交互引擎；既有 respawn 入口消费这个结果，不与熔断器各开恢复循环。持久化失败 ⇒ 只用「全部第三方禁用」的快照启动。干净引擎本身退出／停滞／心跳丢失 ⇒ 停止自动重启，进入既有 Recovery；其仍健康时的单包可定责 load-failed 只隔离该包，不把整个引擎转 Recovery。
 3. **心跳**：sidecar 主线程每 5 000 ms 发 `engine.heartbeat`；就绪后 main 30 000 ms 未收到 ⇒ 结束该代，`trip_reason = 'heartbeat-lost'`。就绪前沿用 60 秒启动停滞（P-07），`trip_reason = 'startup-stall'`。连续 60 000 ms 心跳正常 ⇒ 尝试升为 `healthy`。
 4. **睡眠不误判**：main 监听 `powerMonitor` 的 `suspend` 暂停心跳与启动停滞计时；`resume` 后给 30 000 ms 宽限再重新计时（就绪前的 60 秒从 resume 起重算）。
-5. **计划停止先标记**：所有 main 发起的停止 —— `killSidecar`、`catalog-liveness` 看门狗、凭据变化重启、宿主代码状态变化换代、退出应用 —— 在发送 kill **之前**把该代未闭合尝试标 `planned-stop`；该代随后的退出不计失败。重复退出消息按 `generation + attemptId` 去重；迟到的检查点不能清除隔离。
-6. **应用重开**：启动交互引擎前先把上一次运行遗留的 `importing`/`active` 尝试归为 `incomplete-start` 并隔离，堵住 main 与引擎一起崩溃后的重开循环。
+5. **计划停止先标记**：所有 main 发起的停止 —— `killSidecar`、`catalog-liveness` 看门狗、凭据变化重启、宿主代码状态变化换代、退出应用 —— 在发送 kill **之前**把该代全部未闭合尝试（`importing` / `active` / `healthy`）标 `planned-stop`；记账成功后该代随后的退出不计失败；记账失败仍须 finally 终止子进程，并保守按非计划退出处理。重复退出消息按 `generation + attemptId` 去重；迟到的检查点不能清除隔离。
+6. **应用重开**：启动交互引擎前先把上一次运行遗留的 `importing`/`active` 尝试归为 `incomplete-start` 并隔离；明确排除 `healthy`，整应用被强制终止后重开不误隔离已稳定的插件，堵住 main 与引擎一起崩溃后的重开循环。
 7. **恢复**：隔离与授权、enabled 分开；时间流逝、重开、更新、改档位都不清除。恢复只经 `ext-host-code-recover`：`retry` 清该包 `tripped_at` 并允许一次尝试，失败立即重新隔离；`disable` / `uninstall` 沿列表原动作。政策 deny、未信任、缺授权仍须先满足，retry 不越权。
 
 main 活着时能捕获引擎终止/卡死；恶意宿主代码对 OS 的主动破坏不在自动熔断的承诺内。熔断从不重放 prompt 或模型工作。
@@ -477,3 +477,9 @@ main 活着时能捕获引擎终止/卡死；恶意宿主代码对 OS 的主动�
 **仍属推断、未实测的断言**：① `module.registerHooks` 的 resolve 守卫在打包后的 Electron Node 24 utilityProcess 中对托管与原生根都生效；② Node 24 在 Electron 内对包内可擦除 TS 的剥离行为与 `source.node.ts` 现有路径一致；③ `util/src/npm.ts` 的 reify 与 `plugin/src/host.ts` 的 `Host.resolve`（依赖 `module.registerHooks` 做同步解析）可在 Electron main 进程直接调用（当前只在引擎侧使用）；④ 心跳/宽限数值在真实 macOS 合盖场景下不误判；⑤ oh-my 实际发行包具备 V2 入口。实现片须分别给出实测证据，任一不成立返回 `BLOCKED: design — §4.2/§4.4/§5.2`。
 
 **交接（送审稿 v3）**：依据 §1 的 intent SHA、代码 SHA、S11 SHA；已定勿重开 §4.2–4.5 与 §5；v3 只改上表六项及其直接后果，复审范围可限于这些段落。下一步为编排器安排复审、owner 签署 ADR 草案 v3、S11 并入 §4.2 增量（含运行树存储与活引用并集）、spec/UX 补齐用户可见部分。签署前现行 ADR-040 继续有效，`status: draft` 的设计不能放行 loader 修改。
+
+**v4 编排器裁决（2026-12-01）**：现场非计划故障与计划停止覆盖 `importing/active/healthy`；重开 `incomplete-start` 严格只覆盖 `importing/active`。依据本次编排器原文：「healthy ... proves boot stability for relaunch recovery ... NOT immunity from post-60s crashes or hangs.」保持 60 秒晋级及 AC-04 的一次非计划失败即隔离。
+
+**v5 编排器澄清（2026-12-01）**：仅可执行 TypeScript/JSX 参与 ABI 扫描，排除声明文件；tsconfig paths 只检查包自身配置。声明文件仍计入完整性摘要，脚本禁令、可执行 TS 拒绝与链接逃逸检查保持不变。
+
+**v6 编排器澄清（2026-12-01）**：依赖的休眠 TS/JSX 源码不作全树 ABI 拒绝；只对已解析的插件入口保留依赖内可执行 TS/JSX 拒绝。包自身检查与全树完整性保持不变，真实依赖 TS 导入交 Node 24 与既有加载失败熔断处理。

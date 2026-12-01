@@ -96,3 +96,19 @@ test("a new generation's install replaces the previous projection, and the old u
   }
   expect(await connectorLaunchApi.list(identity.directory)).toEqual([])
 })
+
+// Integration: the UI projection belongs to interactive; automation has its own state and teardown.
+test("automation installation and teardown preserve the interactive launch projection", async () => {
+  const interactive = createConnectorLaunchState("7", actions)
+  const automation = createConnectorLaunchState("7", actions)
+  const removeInteractive = installConnectorLaunchState(interactive, "interactive")
+  const removeAutomation = installConnectorLaunchState(automation, "automation")
+  try {
+    interactive.changed(snapshot)
+    automation.changed({ ...snapshot, identity: { ...identity, attempt: "automation" } })
+    expect(await connectorLaunchApi.list(identity.directory)).toEqual([snapshot])
+    removeAutomation()
+    expect(await connectorLaunchApi.list(identity.directory)).toEqual([snapshot])
+    expect(await interactive.api.retry(identity)).toEqual({ ok: true })
+  } finally { removeInteractive(); removeAutomation() }
+})

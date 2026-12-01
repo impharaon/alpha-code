@@ -119,3 +119,14 @@ test("independent roots separate three channels and preserve explicit database c
   }
   expect(standaloneOpenCodeConfigDirectory(input.env,input.home)).toBe("/standalone")
 })
+
+// Integration: purpose changes only the session database; both go through db-safety's resolver.
+test("automation database has an independent purpose identity for every supported database choice", () => {
+  const base = { home: "/home/user", channel: "dev", purpose: "automation" as const }
+  expect(engineDatabasePath({ ...base, packaged: false, env: {} })).toBe("/home/user/.local/share/opencode/opencode-dev-automation.db")
+  for (const packaged of [true, false]) {
+    expect(engineDatabasePath({ ...base, packaged, env: { OPENCODE_DB: "/data/x.db" } })).toBe("/data/x.automation.db")
+    expect(engineDatabasePath({ ...base, packaged, env: { OPENCODE_DB: ":memory:" } })).toBe(":memory:")
+  }
+  expect(engineDatabasePath({ ...base, packaged: true, env: {} })).toBe("/home/user/.local/share/opencode/opencode.automation.db")
+})

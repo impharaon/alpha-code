@@ -3114,6 +3114,33 @@
           "name": "file workers enforce kernel reads and writes, preserve metadata and errno, and drain the previous revision"
         }
       ]
+    },
+    {
+      "id": "runtime-plugin-admission",
+      "decision": "S17 spec v1 and signed ADR-040 amendment v3: source-bound opt-in, purpose isolation, pre-evaluation checkpoints, server-only activation and reserved identity protection.",
+      "adr": [
+        "ADR-040-host-code-amendment"
+      ],
+      "lane": "S17",
+      "takeovers": [
+        "packages/core/src/plugin/supervisor.ts",
+        "packages/core/src/plugin/module.ts",
+        "packages/core/src/plugin.ts"
+      ],
+      "mechanism": {
+        "file": "packages/plugin/src/codepuppy-runtime-plugins.ts",
+        "ladder": "L3: supervisor passes Location and settles duplicates; module admits before evaluation; registry never restores failed host-code generations."
+      },
+      "tests": [
+        {
+          "file": "packages/core/test/codepuppy-runtime-plugins.test.ts",
+          "name": "runtime admission precedes evaluation and settles setup and reserved identities"
+        },
+        {
+          "file": "packages/plugin/test/codepuppy-runtime-plugins.fast.test.ts",
+          "name": "automation refuses before checkpoint and native npm specs never reach installation"
+        }
+      ]
     }
   ]
 }

@@ -11,8 +11,8 @@ import type { AutomationServerInfo } from "./automation-scheduler"
 import { getLogger } from "./logging"
 import { moderationBlocks, MODERATION_BLOCKED_REASON } from "./moderation-keywords"
 
-let awaitServer: (() => Promise<AutomationServerInfo>) | null = null
-export function initAutomationLlm(deps: { awaitServer: () => Promise<AutomationServerInfo> }): void {
+let awaitServer: ((directory: string) => Promise<AutomationServerInfo>) | null = null
+export function initAutomationLlm(deps: { awaitServer: (directory: string) => Promise<AutomationServerInfo> }): void {
   awaitServer = deps.awaitServer
 }
 
@@ -45,7 +45,8 @@ export async function llmParseAutomation(text: string, projectDir: string): Prom
   // 查一遍。失败形态用这里既有的那个 —— `{ ok:false, code, reason }`,**不新增界面**。
   if (moderationBlocks(text)) return { ok: false, code: "automation-parse-blocked", reason: MODERATION_BLOCKED_REASON }
   if (!awaitServer) return unavailable("引擎未就绪")
-  const server = await awaitServer()
+  const server = await awaitServer(projectDir).catch(() => undefined)
+  if (!server) return unavailable("runtime-unavailable")
   // `#1667`(清点表 S6 / S9):OpenCode 2 的客户端;口令由 engineClient 补成 Basic 头(I8:只在 main 里)。
   const client = engineClient(server)
   let sessionID: string | undefined

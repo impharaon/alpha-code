@@ -54,6 +54,7 @@ export async function prepareCatalogPackage(input: { catalog: DecodedCatalog; pa
 }
 
 export function commitCatalogPackage(userDataPath: string, prepared: Awaited<ReturnType<typeof prepareCatalogPackage>>, scope: PackageScope, activation: "automatic" | "manual", secrets?: ReadonlyMap<string, string>, grants?: readonly string[]) {
+  if (prepared.manifest.risk.hostCode) throw Error("consent-required")
   const store = packagesStore(userDataPath)
   const prior = store.read(db => db.prepare("SELECT entry_id, enabled FROM components JOIN packages USING(pkg) WHERE package_id = ? AND packages.scope_key = ?").all(prepared.manifest.id, scope === "global" ? "" : packageScope(scope).scopeKey))
   const componentStates = new Map(prepared.manifest.entries.map(entry => [entry.id, prior.find(row => row.entry_id === entry.id)?.enabled === 1]))

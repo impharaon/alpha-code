@@ -39,7 +39,7 @@ export function OverlayCloseHarness(props: { history: MemoryHistory; projects: C
     <>
       <CodePuppySidebar projects={props.projects} serverKey={serverKey} />
       <ExtensionHub server={server} open={extHubOpen} onClose={() => setExtHubOpen(false)} />
-      <AutomationPanel serverKey={serverKey} />
+      <AutomationPanel />
       <div data-codepuppy-settings-host>
         <CodePuppySettings open={settingsOpen()} onClose={() => setSettingsOpen(false)} api={settingsApi} />
       </div>

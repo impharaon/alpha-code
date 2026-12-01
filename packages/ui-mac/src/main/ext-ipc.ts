@@ -1,3 +1,5 @@
+import { hostCodeSupervisor } from "./host-code-supervisor"
+import { createHostCodeActions } from "./host-code-actions"
 import { packageNodeRecord } from "./packages-store/queries"
 import { evaluateCatalogPackagesForHost, resolveVerifiedPackageV1 } from "./package-installability"
 import { acceptedCatalogPackage, prepareCatalogPackage } from "./packages-store/catalog"
@@ -11,7 +13,7 @@ import { ecosystemInheritEnabled, detectExternal, hasExternalImportDecision, imp
 import { installCustomMcp, installCustomAgent } from "./packages-store/custom"
 import { installedPackages } from "./packages-store/queries"
 import { readLedgerV2, readPackageLedgerStateV1 } from "./packages-store/queries"
-import { setPackagesReload, packagesStoreDegradedReason } from "./packages-store/service"
+import { setPackagesReload, packagesStoreDegradedReason, packagesStore, packagesStoreForRead } from "./packages-store/service"
 import { verifyVideoCall } from "./codepuppy-video-call"
 import { videoCacheRoot } from "./codepuppy-video-environment"
 import { checkConnectorRuntimeDependencies, hostProgramEnvironment } from "./connector-runtime-dependencies"
@@ -134,6 +136,7 @@ export function registerExtIpcHandlers(
   homeDir: string = homedir(),
   officialRuntime: { stop(): Promise<void>; refresh(): Promise<boolean> } | undefined,
   projectConfigView: (directory: string) => Promise<ProjectConfigView | undefined>,
+  awaitAutomation: () => Promise<EngineConnection> = () => Promise.reject(Error("runtime-unavailable")),
 ) {
 assertCodePuppyEnvironmentIdentity()
   const ledgerReady = Promise.resolve()
@@ -255,6 +258,11 @@ const reloads = createReloadCoordinator({
     onChange: notifyHubViewChanged,
   })
 
+const automationReloads = createReloadCoordinator({ log: line => getLogger()?.log(line), onChange: () => {} })
+
+const hostCodeDefinitions = () => packagesStoreForRead(userDataPath)?.read(db => JSON.stringify(db.prepare("SELECT p.pkg,p.manifest_digest,p.desired_state,c.entry_id,c.enabled,c.tripped_at,c.runtime_digest FROM packages p JOIN components c ON c.pkg = p.pkg WHERE c.kind = 'opencode-plugin' ORDER BY p.pkg,c.entry_id").all()))
+let previousHostCodeDefinitions = hostCodeDefinitions()
+
 const startupDefinitions = () => JSON.stringify(installedPackages().flatMap(pkg => pkg.entries.filter(item => pkg.enabled && item.enabled && ["cloud", "agent", "command"].includes(item.entry.kind)).map(item => [pkg.scopeKey, pkg.digest, item.entry.id])))
 const skillDefinitions = () => JSON.stringify(installedPackages().flatMap(pkg => pkg.entries.filter(item => pkg.enabled && item.enabled && item.entry.kind === "skill").map(item => [pkg.scopeKey, pkg.digest, item.entry.id])))
 // Custom connector definitions change the next generation's frozen egress/process fence.
@@ -266,6 +274,9 @@ let previousSkillDefinitions = skillDefinitions()
 let previousCustomMcpDefinitions = customMcpDefinitions()
 let previousPackageDefinitions = packageDefinitions()
 setPackagesReload(scope => {
+  const nextHostCode = hostCodeDefinitions()
+  const hostCodeChanged = nextHostCode !== previousHostCodeDefinitions
+  previousHostCodeDefinitions = nextHostCode
   const nextStartup = startupDefinitions()
   const nextSkills = skillDefinitions()
   const nextCustomMcp = customMcpDefinitions()
@@ -277,11 +288,14 @@ setPackagesReload(scope => {
   previousSkillDefinitions = nextSkills
   previousCustomMcpDefinitions = nextCustomMcp
   previousPackageDefinitions = nextPackages
+  if (hostCodeChanged) { void officialRuntime?.refresh(); notifyHubViewChanged(); return }
   if (!connectorChange && !skillsChanged) return
   const state = readPackageLedgerStateV1(codepuppyGlobalRoot())
   const graphs = state.ok ? state.packageGraphs.filter(graph => scope === "global" ? !graph.effect : graph.effect?.kind === "project" && graph.effect.projectPath === scope.project) : []
   const items = graphs.flatMap(graph => [graph.packageId, graph.root.componentId, ...graph.children.map(node => node.componentId)]).map(id => ({ id, scope: scope === "global" ? "global" as const : "project" as const }))
-  reloads.request({ scope: scope === "global" ? "global" : { directory: scope.project }, items, reason: "package ledger committed", connectorChange, force })
+  const request = { scope: scope === "global" ? "global" as const : { directory: scope.project }, items, reason: "package ledger committed", connectorChange, force }
+  reloads.request(request)
+  automationReloads.request({ ...request, connectorChange: false })
 })
 
 const hubRequests = createHubRequestStages({ log: (line) => getLogger()?.warn(line), onChange: notifyHubViewChanged })
@@ -304,7 +318,7 @@ const nativeSources = createNativeSources({
     },
     pending: (directory) => reloads.pendingFor(directory ?? codepuppyUserWorkspaceDir()) !== undefined,
     defaultDirectory: () => codepuppyUserWorkspaceDir(),
-    requestReload: (reason) => void reloads.request({ scope: "global", items: [], reason, force: true }),
+    requestReload: (reason, kind) => { if (kind === "plugin") { void officialRuntime?.refresh(); return }; void reloads.request({ scope: "global", items: [], reason, force: true }) },
     log: (line) => getLogger()?.warn(line),
   })
 
@@ -906,6 +920,34 @@ ipcMain.handle(GATED_WRITE_CHANNELS.uninstallV2, barrier(async (intent: unknown)
 
 ipcMain.handle(GATED_WRITE_CHANNELS.uninstallPackage, barrier(gatedWrite.uninstallPackage))
 
+const hostCodeActions = createHostCodeActions({ userDataPath, sources: pluginSources, catalog: async () => { const result = await packageAdmissionDeps.loadVerifiedCatalog(); if (result.source === "none") throw Error("runtime-unavailable"); return result.catalog } })
+const hostCodeWindows = new Set<number>()
+ipcMain.handle("ext-host-code-preview", async (event: IpcMainInvokeEvent, request: import("../shared/host-code").HostCodePreviewRequest) => {
+  await ledgerReady
+  if (!hostCodeWindows.has(event.sender.id)) {
+    hostCodeWindows.add(event.sender.id)
+    const sender = event.sender.id
+    event.sender.once("destroyed", () => { hostCodeWindows.delete(sender); hostCodeActions.dispose(sender) })
+  }
+  return hostCodeActions.preview(event.sender.id, request)
+})
+ipcMain.handle(GATED_WRITE_CHANNELS.hostCodeConfirm, async (event: IpcMainInvokeEvent, request: { previewId: string; requestId: string }) => {
+  await ledgerReady
+  return hostCodeActions.confirm(event.sender.id, request)
+})
+
+ipcMain.handle("ext-host-code-view", async (_event: IpcMainInvokeEvent, directory?: unknown) => {
+  await ledgerReady
+  try {
+    const supervisor = hostCodeSupervisor()
+    return supervisor ? { ok: true, value: supervisor.view(typeof directory === "string" ? directory : undefined) } : { ok: false, code: "runtime-unavailable" }
+  } catch { return { ok: false, code: "runtime-unavailable" } }
+})
+ipcMain.handle(GATED_WRITE_CHANNELS.hostCodeRecover, async (_event: IpcMainInvokeEvent, request: import("../shared/host-code").HostCodeRecoveryRequest) => {
+  await ledgerReady
+  return hostCodeSupervisor()?.recover(request) ?? { ok: false, code: "runtime-unavailable" }
+})
+
 const folderSelections = new Map<string, Promise<PreparePluginSourceResultV1>>()
 
 const installFromSource = async (request: InstallRequestV1) => {
@@ -1002,7 +1044,7 @@ const inventoryQuery = createInventoryQuery({
     globalRoot: codepuppyGlobalRoot,
   })
 
-const hubView = createHubViewService({
+const hubViewDeps: Parameters<typeof createHubViewService>[0] = {
     resolveCatalog: resolveEffectiveCatalog,
     advisoryBlocked: () => new Set(listAdvisoryBlockedFacts(userDataPath).ids),
     seedDir: null,
@@ -1013,7 +1055,8 @@ const hubView = createHubViewService({
     mcpDependencyError: (directory, name) => mcpDependencyErrors.get(mcpDependencyKey(directory, name)),
     awaitServer,
     pendingFor: (directory, itemID) => reloads.pendingFor(directory, itemID),
-  })
+  }
+const hubView = createHubViewService(hubViewDeps)
 
 ipcMain.handle(HUB_READ_CHANNELS.hubView, (_event: IpcMainInvokeEvent, directory?: unknown) =>
     hubView.view(typeof directory === "string" ? directory : undefined),
@@ -1031,7 +1074,7 @@ ipcMain.handle(HUB_READ_CHANNELS.hubRequest, (_event: IpcMainInvokeEvent, reques
 
 let videoDisconnected: (() => Promise<void>) | undefined
 
-const codepuppySidecarHost: CodePuppySidecarHost = createCodePuppySidecarHost({
+const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
     videoDisconnected: async () => { await videoDisconnected?.() },
     video: async request=>{
       const referencePath=request.action === "start" || request.action === "prepare" ? await verifyVideoCall(request,engineClient(await awaitServer()),videoCacheRoot()) : undefined
@@ -1065,7 +1108,20 @@ const codepuppySidecarHost: CodePuppySidecarHost = createCodePuppySidecarHost({
       return nativeSources.sync(directory, sources)
     },
     log: (line) => getLogger()?.warn(line),
-  })
+  }
+const codepuppySidecarHost = createCodePuppySidecarHost(sidecarHostDeps)
+const automationSidecar = createCodePuppySidecarHost({ ...sidecarHostDeps,
+  view: createHubViewService({ ...hubViewDeps, awaitServer: awaitAutomation, pendingFor: (directory, id) => automationReloads.pendingFor(directory, id), projectMcpState: (name, directory) => probeProjectMcpActivation(name, directory, awaitAutomation) }),
+  requests: createHubRequestStages({ log: line => getLogger()?.warn(line), onChange: () => {} }),
+  reloads: automationReloads,
+  video: async request => {
+    const referencePath = request.action === "start" || request.action === "prepare" ? await verifyVideoCall(request, engineClient(await awaitAutomation()), videoCacheRoot("automation")) : undefined
+    const { handleVideoCloudRequest } = await import("./cloud-ipc")
+    return handleVideoCloudRequest(request, referencePath, "automation")
+  },
+  videoDisconnected: async () => { const { disconnectVideoCloud } = await import("./cloud-ipc"); await disconnectVideoCloud("automation") },
+  languageStatusChanged: () => {},
+})
 
 const codepuppySidecar = {
     ...codepuppySidecarHost,
@@ -1102,5 +1158,5 @@ const ecosystemPackageInstaller: EcosystemPackageInstaller = async (source) => {
   }
 
 const ecosystemGlobalSkillInstaller = (dir: string) => ecosystemPackageInstaller({ dir })
-  return { ledgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace }
+  return { ledgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, automationSidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace }
 }

@@ -147,3 +147,18 @@ describe("warningPresentingExt:咽喉对新成员默认覆盖", () => {
     expect(h.facade.someConstant).toBe(3)
   })
 })
+
+// Unit: host-code lives in a nested IPC namespace; it must use the same warning boundary.
+test("nested host-code responses surface warnings and reread the current bridge", async () => {
+  const seen: string[] = []
+  const first = { ok: true, warning: "reload-pending" }
+  let current = { hostCode: { preview: async () => first } }
+  const ipc = warningPresentingExt(() => current, warning => seen.push(warning))
+  const hostCode = ipc.hostCode
+  expect(await hostCode.preview()).toBe(first)
+  expect(seen).toEqual(["reload-pending"])
+  const second = { ok: false, warning: "runtime-unavailable" }
+  current = { hostCode: { preview: async () => second } }
+  expect(await hostCode.preview()).toBe(second)
+  expect(seen).toEqual(["reload-pending", "runtime-unavailable"])
+})

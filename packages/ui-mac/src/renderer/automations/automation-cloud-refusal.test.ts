@@ -35,7 +35,11 @@ await build({
   configFile: false,
   logLevel: "silent",
   plugins: [appPlugin.at(-1)!],
-  resolve: { dedupe: ["solid-js", "solid-js/web", "@solidjs/router"] },
+  worker: { format: "es" },
+  resolve: { dedupe: ["solid-js", "solid-js/web", "@solidjs/router"], alias: [
+    { find: /^@opencode-ai\/app$/, replacement: join(import.meta.dir, "../../../../codepuppy-app/src/index.ts") },
+    { find: /^@\//, replacement: join(import.meta.dir, "../../../../codepuppy-app/src/") + "/" },
+  ] },
   build: {
     emptyOutDir: true,
     outDir: runtimeDirectory,
@@ -922,7 +926,7 @@ test("R5 automation-history open records the task directory before closing the p
   const button = query<HTMLButtonElement>(".codepuppy-auto-hist-row .codepuppy-ext-link")
   click(button)
   await flush()
-  expect(recorded).toEqual([{ server: "sidecar", directory: task.target.projectDir }])
+  expect(recorded).toEqual([{ server: "http://127.0.0.1:65534", directory: task.target.projectDir }])
   expect(document.body.contains(button)).toBe(true)
   release()
   await flush()

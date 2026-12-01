@@ -1,3 +1,4 @@
+import { CODEPUPPY_BOOTSTRAP_VERSION } from "@opencode/util/codepuppy-bootstrap"
 // Project-wide file change events (#1662 L4 Unit F; UI parity with the current release). The re-taken
 // packages/core/src/filesystem/location-watcher.ts adds a recursive watch on the Location's folder when main's switch
 // is on (codepuppy-project-watch.ts); each change is published as `filesystem.changed`, which the desktop's adapter
@@ -134,7 +135,8 @@ describe("project-wide file change events", () => {
           __resetCodePuppyBootstrapForTests()
           publishCodePuppyBootstrap(
             parseCodePuppyBootstrap({
-              v: 2,
+              v: CODEPUPPY_BOOTSTRAP_VERSION,
+              purpose: "interactive",
               paths: { userData: root, globalRoot: root, initialDirectory: root, database: ":memory:", engineConfigDirectory: root, engineStorage: { dataHome: root, cacheHome: root, stateHome: root, data: root, cache: root, state: root, database: ":memory:", config: root }, standaloneConfigDirectory: root, officeMcpManifest: path.join(root, "tools.json") },
               engine: { modelsFetch: false, filewatcher: false },
               platform: { credentialRef: `{file:${path.join(root, "key")}}` },

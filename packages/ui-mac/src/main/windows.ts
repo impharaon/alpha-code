@@ -86,6 +86,8 @@ const minZoomLevel = 0.2
  * `#1667`(#1662 接口文档 I8):引擎的源地址与口令,只在 main 里。index.ts 在 sidecar 起来时设一次(重启时地址与口令不变,
  * 见 index.ts 的 doRespawnSidecar),renderer 会话的 onBeforeSendHeaders 据它给发往引擎源的请求补 Authorization。
  */
+let automationConnection: EngineConnection | undefined
+export function setAutomationEngineConnection(connection: EngineConnection | undefined) { automationConnection = connection }
 let engineConnection: EngineConnection | undefined
 /** I8:每个就绪的 WSL 引擎的连接(带口令),按 WSL 服务 id;renderer 只拿到它的 `url`(wsl/servers.ts)。 */
 const wslEngineConnections = new Map<string, EngineConnection>()
@@ -253,7 +255,7 @@ export function createMainWindow() {
 
   win.webContents.session.webRequest.onBeforeSendHeaders((details, callback) => {
     // I8(`#1667`):renderer 不持有引擎口令;发往引擎源的请求由 main 在这里补 Authorization,别的源不补。
-    const requestHeaders = withEngineRequestAuthorization(details.url, details.requestHeaders, engineConnectionFor(details.url, [engineConnection, ...wslEngineConnections.values()])) as typeof details.requestHeaders
+    const requestHeaders = withEngineRequestAuthorization(details.url, details.requestHeaders, engineConnectionFor(details.url, [engineConnection, automationConnection, ...wslEngineConnections.values()])) as typeof details.requestHeaders
     if (corsRelaxAllowed(details.url, process.platform, codepuppyOriginRegistry))
       upsertKeyValue(requestHeaders, "Access-Control-Allow-Origin", ["*"])
     callback({ requestHeaders })

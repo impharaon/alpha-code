@@ -1,3 +1,4 @@
+import type { EnginePurpose } from "../../shared/host-code"
 import { officialConnectorConfig, officialConnectorGeneration } from "../official-connector-resources"
 import { pluginInstructionDefinition, renderPluginText } from "@codepuppy/kernel"
 import { join } from "node:path"
@@ -13,7 +14,7 @@ import { writeLayerFile } from "../layer-file"
 import { safeResolveInCodePuppy } from "../codepuppy-workdir"
 
 /** Definitions contain only private file references. Credential values never enter a projection. */
-export function packageEngineDocument(userDataPath: string, scope: "global" | { scopeKey: string; projectPath: string }): Record<string, unknown> {
+export function packageEngineDocument(userDataPath: string, scope: "global" | { scopeKey: string; projectPath: string }, purpose: EnginePurpose = "interactive"): Record<string, unknown> {
   const snapshot = readRuntimeSnapshot(layoutPaths(userDataPath).engine)
   const agents: Record<string, unknown> = {}, commands: Record<string, unknown> = {}, servers: Record<string, unknown> = {}
   for (const pkg of snapshot?.packages ?? []) {
@@ -32,7 +33,7 @@ export function packageEngineDocument(userDataPath: string, scope: "global" | { 
       if (item.entry.kind === "mcp") {
         try {
         const official = officialConnectorGeneration(layoutPaths(userDataPath).engine, item.entry, pkg.secretRefs)
-        const server = projectServerConfig(official ? officialConnectorConfig(layoutPaths(userDataPath).engine, official.name, official.version, item.hostName).config : packageMcpDefinition(userDataPath, pkg, item.entry, item.hostName, scope === "global" ? userDataPath : scope.projectPath))
+        const server = projectServerConfig(official ? officialConnectorConfig(layoutPaths(userDataPath).engine, official.name, official.version, item.hostName, purpose).config : packageMcpDefinition(userDataPath, pkg, item.entry, item.hostName, scope === "global" ? userDataPath : scope.projectPath))
         if (server) servers[item.hostName] = { ...server, ...(!item.enabled || item.tripped ? { disabled: true } : {}) }
         } catch (cause) {
           if (!(cause instanceof PluginMcpBindingError)) throw cause

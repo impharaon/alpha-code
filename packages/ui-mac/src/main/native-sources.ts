@@ -20,7 +20,7 @@ export function createNativeSources(deps: {
   pending: (directory: string | undefined) => boolean
   /** 没打开项目时读引擎说明用的 Location(Code Puppy 的用户工作区)。 */
   defaultDirectory: () => string
-  requestReload: (reason: string) => void
+  requestReload: (reason: string, kind: NativeFileRef["kind"]) => void
   log: (line: string) => void
 }) {
   /** 本进程里见过的来源:绑定键 → 见过它的 Location 目录。重启后由下一次装载的 sync 补齐。 */
@@ -99,9 +99,9 @@ export function createNativeSources(deps: {
       const project = action.projectDir ? canonical(action.projectDir) : undefined
       const scopeKey = nativeSourceScope(canonical(action.ref.file), { home: deps.home, project }) === "global" ? "" : sha256Hex(new TextEncoder().encode(project!))
       const written = await setNativeSourceState(scopeKey, action.ref, action.action)
-      if (!written.ok) return { ok: false, reason: written.reason }
+      if (!written.ok) return { ok: false, reason: written.reason, code: written.reason }
       changed.add(nativeFileKey(action.ref))
-      deps.requestReload(`native source ${action.action} ${action.ref.kind}:${action.ref.entry}`)
+      deps.requestReload(`native source ${action.action} ${action.ref.kind}:${action.ref.entry}`, action.ref.kind)
       return { ok: true }
     },
   }

@@ -1,3 +1,5 @@
+import { unattendedRuns } from "./codepuppy-unattended"
+import { parseUnattendedAck } from "./codepuppy-sidecar-messages"
 // #1699 AC-01/02/07 红回归:从生产自动化入口进入沙箱真引擎,审批事件一旦出现就由测试拒掉,
 // 以便立即报告缺失行为而不等 300 秒。模型/MCP 报文由既有真实宿主和 SDK 产生。
 import { canonicalJsonDigest } from "../../../ext/src/policy/store"
@@ -58,7 +60,11 @@ const post = (data: unknown) => {
 // 唯一替代的是 Electron 的进程传输,两侧仍用生产 host/bridge 与生产消息解析器。
 ;(process as unknown as { parentPort: unknown }).parentPort = {
   on: (_event: string, listener: (event: { data: unknown }) => void) => listeners.push(listener),
-  postMessage: (data: unknown) => mainHost.receive(data, post, unexpectedSidecarCall, unexpectedSidecarCall),
+  postMessage: (data: unknown) => {
+    const ack = parseUnattendedAck(data)
+    if (ack) { unattendedRuns.acknowledge(ack); return }
+    mainHost.receive(data, post, unexpectedSidecarCall, unexpectedSidecarCall)
+  },
 }
 const model = scriptedModel()
 const modelProxy = Bun.serve({
@@ -135,7 +141,9 @@ await server.connect(new StdioServerTransport())
   Object.assign(host.content, { model: "codepuppy/m" })
   directory = host.projectDirectory
   running = await host.start()
-  detach = mainHost.attach(post)
+  const detachMain = mainHost.attach(post)
+  const detachRuns = unattendedRuns.attach(post)
+  detach = reason => { detachRuns(reason); detachMain(reason) }
   client = engineClient({ url: running.url, username: "opencode", password: "cp-unattended" })
   store = await policyStore()
   const awaitServer = async () => ({ url: running.url, username: "opencode", password: "cp-unattended" })

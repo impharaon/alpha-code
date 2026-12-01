@@ -1,3 +1,6 @@
+import { runtimePluginHost, runtimePluginPolicyAllowed } from "@opencode/plugin/codepuppy-runtime-plugins"
+import { lstatSync, realpathSync } from "node:fs"
+import { dirname, relative, isAbsolute, sep } from "node:path"
 // REQ-060 plugin host fan-out:项目级 plugin(`<dir>/.codepuppy/plugins/*.js`)由 ext 代为装载 —— 项目零 `.opencode`、
 // 零引擎 `plugins` 配置项。
 //
@@ -167,7 +170,8 @@ export async function loadProjectPlugins(
   trusted: boolean,
   deps: FanoutDeps,
 ): Promise<ProjectPluginCleanup[]> {
-  if (!trusted) return []
+  const host = runtimePluginHost()
+  if (!trusted || !host || host.purpose === "automation") return []
   const dir = deps.join(codepuppyRoot, "plugins")
   if (!deps.verifyIdentity()) return []
   if (!deps.existsSync(dir)) return []
@@ -188,20 +192,33 @@ export async function loadProjectPlugins(
   const cleanups: ProjectPluginCleanup[] = []
   for (const f of files) {
     const abs = deps.join(dir, f)
+    let attempt: string | undefined
     try {
-      if (!deps.verifyIdentity()) return cleanups
-      const mod = await deps.importModule(deps.pathToFileURL(abs))
+      if (!deps.verifyIdentity() || lstatSync(abs).isSymbolicLink()) continue
+      const target = realpathSync(abs)
+      const rel = relative(realpathSync(dir), target)
+      if (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) continue
+      const admission = await host.admit({ target, directory: realpathSync(dirname(codepuppyRoot)) })
+      if (admission.kind !== "admitted" || !await runtimePluginPolicyAllowed({ target, directory: realpathSync(dirname(codepuppyRoot)) }, admission)) continue
+      const begun = await host.begin(admission, realpathSync(dirname(codepuppyRoot)))
+      if (!begun.ok) continue
+      attempt = begun.attemptId
+      const mod = await deps.importModule(deps.pathToFileURL(target))
       const plugin = mod.default
       if (!isProjectPlugin(plugin)) {
         deps.error?.(
           `[@codepuppy/ext] project plugin ${f} skipped: its default export must be an OpenCode 2 plugin { id, setup } (a v1 function plugin has no hooks to run here)`,
         )
+        await host.settle(attempt, { phase: "load-failed", reason: "load-failed" })
         continue
       }
+      if (/^(opencode|codepuppy)(\.|$)/.test(plugin.id)) { await host.settle(attempt, { phase: "load-failed", reason: "reserved-id" }); continue }
       const cleanup = await plugin.setup(contextFor() as never)
+      await host.settle(attempt, { phase: "setup-complete" })
       if (typeof cleanup === "function") cleanups.push(cleanup as ProjectPluginCleanup)
       deps.log?.(`[@codepuppy/ext] project plugin loaded (fan-out): ${plugin.id} ← ${abs}`)
     } catch (error) {
+      if (attempt) await host.settle(attempt, { phase: "load-failed", reason: "load-failed" }).catch(() => undefined)
       deps.error?.(`[@codepuppy/ext] project plugin ${f} failed to load: ${error instanceof Error ? error.message : String(error)}`)
     }
   }

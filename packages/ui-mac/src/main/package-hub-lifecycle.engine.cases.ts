@@ -88,7 +88,7 @@ async function action(channel: string, ...args: unknown[]) {
     await until(() => pending.every(request => reloadReports.some(report => report.generation === request.generation && report.outcome === "reloaded")), channel)
   if (pending.length) await until(async () => {
     const plugins = (await send("GET", "/api/plugin")).json.data as Array<{ id: string; state: { status: string } }>
-    return ["codepuppy.ext", "codepuppy.test.engine-probe"].every(id => plugins.some(plugin => plugin.id === id && plugin.state.status === "active"))
+    return ["codepuppy.ext", "test.engine-probe"].every(id => plugins.some(plugin => plugin.id === id && plugin.state.status === "active"))
   }, "reloaded plugins ready")
   if (!pending.length) expect(refreshes).toBe(before)
   if (refreshFailure) throw new Error(refreshFailure)

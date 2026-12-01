@@ -14,13 +14,17 @@ import { layoutPaths } from "./user-data-layout"
 import { isHubRequestId } from "./codepuppy-sidecar-messages"
 import type { PackageAdmissionDeps } from "./package-admission"
 import { installDesktopPackageV1 } from "./package-admission"
+import { prepareHostCode, hostCodeSourceKey } from "./host-code-prepare"
 import { diagnosticNotRunning } from "../shared/plugin-install"
 
 type PluginPackage = PluginPackageV2
 
 type Dependencies = {
   userDataPath: string
-  sources: Pick<ReturnType<typeof createPluginSources>, "convertCandidate" | "catalogComparisons" | "searchedSources" | "release">
+  sources: Pick<
+    ReturnType<typeof createPluginSources>,
+    "convertCandidate" | "catalogComparisons" | "searchedSources" | "release"
+  >
   catalogInstall(catalogId: string, request: InstallRequestV1): Promise<InstallOutcomeV1>
   activateMcp(packageId: string): Promise<unknown>
   reloadSkills(packageId: string): void
@@ -29,37 +33,78 @@ type Dependencies = {
 /** Source capture and conversion stay private; a single ledger transaction publishes the entire package. */
 export function createSourceInstaller(deps: Dependencies) {
   const publish = (outcome: InstallOutcomeV1) => {
-    if (outcome.ok) setImmediate(() => {
-      void deps.activateMcp(outcome.packageId).catch(() => console.warn("[plugin-install] Installed connectors await runtime convergence"))
-      if (!outcome.installed.length || outcome.installed.some(item => item.kind !== "mcp")) deps.reloadSkills(outcome.packageId)
-    })
+    if (outcome.ok)
+      setImmediate(() => {
+        void deps
+          .activateMcp(outcome.packageId)
+          .catch(() => console.warn("[plugin-install] Installed connectors await runtime convergence"))
+        if (!outcome.installed.length || outcome.installed.some((item) => item.kind !== "mcp"))
+          deps.reloadSkills(outcome.packageId)
+      })
     return outcome
   }
   const requests = new Map<string, { input: string; result: Promise<InstallOutcomeV1> }>()
   const install = async (request: InstallRequestV1): Promise<InstallOutcomeV1> => {
-    if (!request || !isHubRequestId(request.requestId) || (request.via !== "chat" && request.via !== "hub")) return { ok: false, code: "unknown-id", detail: "Invalid installation request" }
+    if (!request || !isHubRequestId(request.requestId) || (request.via !== "chat" && request.via !== "hub"))
+      return { ok: false, code: "unknown-id", detail: "Invalid installation request" }
     const input = canonicalJson(request)
     const previous = requests.get(request.requestId)
-    if (previous) return previous.input === input ? previous.result : { ok: false, code: "unknown-id", detail: "Installation request ID belongs to a different request" }
+    if (previous)
+      return previous.input === input
+        ? previous.result
+        : { ok: false, code: "unknown-id", detail: "Installation request ID belongs to a different request" }
     const result = (async (): Promise<InstallOutcomeV1> => {
-      if (request.source.kind === "catalog") return publish(await deps.catalogInstall(request.source.catalogId, request))
-      if (request.source.kind !== "candidate" && request.source.kind !== "created") return { ok: false, code: "unknown-id", detail: "Source is not an issued candidate" }
-      if (request.source.kind === "created" && !allPluginSourcesSucceeded(deps.sources.searchedSources(request.source.draft.searchId))) return { ok: false, code: "not-searched", detail: "Every applicable source must have a successful recorded query" }
-      const scope = request.effect.kind === "project" ? { project: request.effect.directory } : "global" as const
+      if (request.source.kind === "catalog")
+        return publish(await deps.catalogInstall(request.source.catalogId, request))
+      if (request.source.kind !== "candidate" && request.source.kind !== "created")
+        return { ok: false, code: "unknown-id", detail: "Source is not an issued candidate" }
+      if (
+        request.source.kind === "created" &&
+        !allPluginSourcesSucceeded(deps.sources.searchedSources(request.source.draft.searchId))
+      )
+        return {
+          ok: false,
+          code: "not-searched",
+          detail: "Every applicable source must have a successful recorded query",
+        }
+      const scope = request.effect.kind === "project" ? { project: request.effect.directory } : ("global" as const)
       const capturedScope = packageScope(scope)
-      const converted = request.source.kind === "created" ? await convertCreatedPlugin(request.source.draft) : await deps.sources.convertCandidate(request.source.candidateId)
+      const converted =
+        request.source.kind === "created"
+          ? await convertCreatedPlugin(request.source.draft)
+          : await deps.sources.convertCandidate(request.source.candidateId)
       if (!converted.ok) return converted
-      if (packageScope(scope).scopeKey !== capturedScope.scopeKey) return { ok: false, code: "transaction-failed", detail: "Project directory identity changed during source capture" }
-      const catalog = converted.runtimeIdentity ? (await deps.sources.catalogComparisons(converted.package.name, request.requestId)).find(item => item.runtimeIdentity === converted.runtimeIdentity)?.catalogId : undefined
-      if (catalog) { const outcome = await deps.catalogInstall(catalog, request); return publish(outcome.ok ? { ...outcome, resolvedToCatalog: catalog } : outcome) }
+      if (packageScope(scope).scopeKey !== capturedScope.scopeKey)
+        return {
+          ok: false,
+          code: "transaction-failed",
+          detail: "Project directory identity changed during source capture",
+        }
+      const catalog = converted.runtimeIdentity
+        ? (await deps.sources.catalogComparisons(converted.package.name, request.requestId)).find(
+            (item) => item.runtimeIdentity === converted.runtimeIdentity,
+          )?.catalogId
+        : undefined
+      if (catalog) {
+        const outcome = await deps.catalogInstall(catalog, request)
+        return publish(outcome.ok ? { ...outcome, resolvedToCatalog: catalog } : outcome)
+      }
       const outcome = await installCapturedPlugin(deps.userDataPath, converted, scope)
       return publish(outcome)
     })().catch((cause: unknown): InstallOutcomeV1 => {
-      console.warn("[plugin-install] Package installation could not be committed", cause instanceof Error ? cause.message : "Unknown failure")
+      console.warn(
+        "[plugin-install] Package installation could not be committed",
+        cause instanceof Error ? cause.message : "Unknown failure",
+      )
       return { ok: false, code: "transaction-failed", detail: "Package installation could not be committed" }
     })
     requests.set(request.requestId, { input, result })
-    if (request.source.kind === "candidate") { const candidateId = request.source.candidateId; void result.then(() => deps.sources.release(candidateId)) }
+    if (request.source.kind === "candidate") {
+      const candidateId = request.source.candidateId
+      void result.then((outcome) => {
+        if (outcome.ok || outcome.code !== "consent-required") deps.sources.release(candidateId)
+      })
+    }
     return result
   }
   return install
@@ -71,33 +116,210 @@ export async function installCatalogFromSource(catalogId: string, request: Insta
   const result = await installDesktopPackageV1(catalogId, deps.admission, scope)
   if (!result.ok) return { ok: false, code: "transaction-failed", detail: result.reason }
   const scopeKey = packageScope(scope).scopeKey
-  const pkg = readRuntimeSnapshot(layoutPaths(deps.admission.userDataPath).engine)?.packages.find(pkg => pkg.packageId === catalogId && (scope === "global" ? pkg.scope === "global" : pkg.scope !== "global" && pkg.scope.scopeKey === scopeKey))
+  const pkg = readRuntimeSnapshot(layoutPaths(deps.admission.userDataPath).engine)?.packages.find(
+    (pkg) =>
+      pkg.packageId === catalogId &&
+      (scope === "global" ? pkg.scope === "global" : pkg.scope !== "global" && pkg.scope.scopeKey === scopeKey),
+  )
   if (!pkg) return { ok: false, code: "transaction-failed", detail: "Installed package projection is unavailable" }
-  return { ok: true, packageId: catalogId, displayName: installedPackages().find(item => item.manifest.id === catalogId && item.scopeKey === scopeKey)?.manifest.presentation?.displayName ?? pkg.name, source: { kind: "catalog" }, installed: pkg.entries.flatMap(item => item.hostName && (item.entry.kind === "skill" || item.entry.kind === "mcp" || item.entry.kind === "agent" || item.entry.kind === "command") ? [{ kind: item.entry.kind, hostName: item.hostName, sourceName: item.entry.sourceName }] : []), notRunning: [] }
+  return {
+    ok: true,
+    packageId: catalogId,
+    displayName:
+      installedPackages().find((item) => item.manifest.id === catalogId && item.scopeKey === scopeKey)?.manifest
+        .presentation?.displayName ?? pkg.name,
+    source: { kind: "catalog" },
+    installed: pkg.entries.flatMap((item) =>
+      item.hostName &&
+      (item.entry.kind === "skill" ||
+        item.entry.kind === "mcp" ||
+        item.entry.kind === "agent" ||
+        item.entry.kind === "command")
+        ? [{ kind: item.entry.kind, hostName: item.hostName, sourceName: item.entry.sourceName }]
+        : [],
+    ),
+    notRunning: [],
+  }
 }
 
-export async function installCapturedPlugin(userDataPath: string, converted: import("@codepuppy/kernel").ConvertedPlugin & { capture: Capture; runtimeIdentity?: string; commandSource?: Omit<import("../shared/installed-plugin-package").CommandSourceBinding, "identity">; publisher?: import("./plugin-sources").CandidateV1["publisher"] }, scope: import("./packages-store/packages").PackageScope): Promise<InstallOutcomeV1> {
+export async function installCapturedPlugin(
+  userDataPath: string,
+  converted: import("@codepuppy/kernel").ConvertedPlugin & {
+    capture: Capture
+    runtimeIdentity?: string
+    commandSource?: Omit<import("../shared/installed-plugin-package").CommandSourceBinding, "identity">
+    publisher?: import("./plugin-sources").CandidateV1["publisher"]
+  },
+  scope: import("./packages-store/packages").PackageScope,
+  consent?: {
+    sourceKey: string
+    generation: number
+    hostCode: NonNullable<import("./packages-store/packages").PackageInstall["hostCode"]>
+  },
+): Promise<InstallOutcomeV1> {
   const source = sourceOf(converted.capture, converted.publisher)
-  const before = installedPackages()
-const slug = converted.package.name.toLowerCase().replace(/[^a-z0-9._-]/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 119) || "plugin"
-const namespace = source.kind === "created" ? "mine" : source.kind === "marketplace" ? source.ecosystem : source.kind === "npm" ? "opencode" : source.kind === "mcp-registry" ? "mcpreg" : "local"
-const proposed = namespace + ":" + slug
-const identity = sourceIdentity(source)
-const same = before.find(item => item.manifest.source.kind !== "created" && converted.runtimeIdentity !== undefined && pluginRuntimeIdentity(item.manifest) === converted.runtimeIdentity) ?? before.find(item => sourceIdentity(sourceOf({ source: item.manifest.source })) === identity && (source.kind !== "created" && source.kind !== "local-folder" || item.manifest.id === proposed))
-const packageId = same?.manifest.id ?? (before.some(item => item.manifest.id === proposed) ? proposed + "-" + sha256Hex(new TextEncoder().encode(identity)).slice(0, 8) : proposed)
-const manifest = { ...converted.package, id: packageId }
-const sameScope = before.find(pkg => pkg.manifest.id === packageId && pkg.scopeKey === packageScope(scope).scopeKey)
-if (!manifest.entries.some(entry => entry.kind !== "opencode-plugin")) return { ok: false, code: "nothing-runnable", detail: "No runnable components in this source", notRunning: [...diagnosticNotRunning(manifest.diagnostics), ...manifest.entries.filter(entry => entry.kind === "opencode-plugin").map(entry => ({ kind: "plugin" as const, sourceName: entry.sourceName, reason: "native-js-plugin" as const }))] }
-const secretValues = new Map([...converted.privateCredentials].map(([id, value]) => [id, new TextDecoder().decode(value)]))
-await installPackage(packagesStore(), userDataPath, { manifest, scope, readFile: async file => converted.replacements.get(file) ?? converted.capture.readFile(file),
-  ...(converted.capture.materialization === "link" ? { linkRoot: "commandSource" in converted && converted.commandSource ? converted.commandSource.resolvedRoot : converted.capture.source.locator } : {}), secrets: secretValues,
-  installMetadata: { ...(sameScope?.metadata.mcpVersions ? { mcpVersions: sameScope.metadata.mcpVersions } : {}),
-    ...("commandSource" in converted && converted.commandSource ? { commandSource: { ...converted.commandSource, identity: manifest.materialization === "copy" ? manifest.treeDigest : manifest.link.bindingId } } : {}),
-    ...(converted.capture.materialization === "link" ? { linkView: converted.capture.topLevel.map(node => ({ kind: "symlink" as const, path: node.path, target: join("commandSource" in converted && converted.commandSource ? converted.commandSource.resolvedRoot : converted.capture.source.locator, node.path) })) } : {}),
-  } })
-const snapshot = readRuntimeSnapshot(layoutPaths(userDataPath).engine)
-const scopeKey = packageScope(scope).scopeKey
-const pkg = snapshot?.packages.find(item => item.packageId === packageId && (scope === "global" ? item.scope === "global" : item.scope !== "global" && item.scope.scopeKey === scopeKey))
-const installed = (pkg?.entries ?? []).flatMap(item => item.hostName && (item.entry.kind === "skill" || item.entry.kind === "mcp" || item.entry.kind === "command" || item.entry.kind === "agent") ? [{ kind: item.entry.kind, hostName: item.hostName, sourceName: item.entry.sourceName }] : [])
-return { ok: true, packageId, displayName: manifest.name, source, installed, notRunning: [...diagnosticNotRunning(manifest.diagnostics), ...manifest.entries.flatMap(entry => entry.kind === "opencode-plugin" ? [{ kind: "plugin" as const, sourceName: entry.sourceName, reason: "native-js-plugin" as const }] : [])], ...(sameScope && canonicalJson(sameScope.manifest) === canonicalJson(manifest) ? { alreadyInstalled: true } : {}) }
+  const { manifest, sameScope } = capturedPluginIdentity(userDataPath, converted, scope)
+  const packageId = manifest.id
+  const hostCode = manifest.risk.hostCode
+  const sourceKey = hostCode ? hostCodeSourceKey(manifest) : undefined
+  const authorized =
+    hostCode &&
+    !!sameScope?.grants.includes("host-code") &&
+    packagesStore().read(
+      (db) => db.prepare("SELECT source_key FROM packages WHERE pkg = ?").get(sameScope!.pkg)?.source_key,
+    ) === sourceKey
+  if (hostCode && !authorized && consent?.sourceKey !== sourceKey)
+    return { ok: false, code: "consent-required", detail: "请前往定制中心允许此插件运行代码" }
+  if (!manifest.entries.length)
+    return {
+      ok: false,
+      code: "nothing-runnable",
+      detail: "No runnable components in this source",
+      notRunning: [
+        ...diagnosticNotRunning(manifest.diagnostics),
+        ...manifest.entries
+          .filter((entry) => entry.kind === "opencode-plugin")
+          .map((entry) => ({
+            kind: "plugin" as const,
+            sourceName: entry.sourceName,
+            reason: "native-js-plugin" as const,
+          })),
+      ],
+    }
+  const secretValues = new Map(
+    [...converted.privateCredentials].map(([id, value]) => [id, new TextDecoder().decode(value)]),
+  )
+  await installPackage(packagesStore(), userDataPath, {
+    manifest,
+    scope,
+    readFile: async (file) => converted.replacements.get(file) ?? converted.capture.readFile(file),
+    ...(hostCode
+      ? {
+          ...(consent
+            ? { hostCode: consent.hostCode }
+            : {
+                prepareHostCode: (tx) =>
+                  prepareHostCode(
+                    {
+                      manifest,
+                      readFile: async (file) => converted.replacements.get(file) ?? converted.capture.readFile(file),
+                    },
+                    join(tx.dir, "runtime-source"),
+                  ),
+              }),
+          ...(consent ? { grants: ["host-code"], expectedGeneration: consent.generation } : {}),
+        }
+      : {}),
+    ...(converted.capture.materialization === "link"
+      ? {
+          linkRoot:
+            "commandSource" in converted && converted.commandSource
+              ? converted.commandSource.resolvedRoot
+              : converted.capture.source.locator,
+        }
+      : {}),
+    secrets: secretValues,
+    installMetadata: {
+      ...(sameScope?.metadata.mcpVersions ? { mcpVersions: sameScope.metadata.mcpVersions } : {}),
+      ...("commandSource" in converted && converted.commandSource
+        ? {
+            commandSource: {
+              ...converted.commandSource,
+              identity: manifest.materialization === "copy" ? manifest.treeDigest : manifest.link.bindingId,
+            },
+          }
+        : {}),
+      ...(converted.capture.materialization === "link"
+        ? {
+            linkView: converted.capture.topLevel.map((node) => ({
+              kind: "symlink" as const,
+              path: node.path,
+              target: join(
+                "commandSource" in converted && converted.commandSource
+                  ? converted.commandSource.resolvedRoot
+                  : converted.capture.source.locator,
+                node.path,
+              ),
+            })),
+          }
+        : {}),
+    },
+  })
+  const snapshot = readRuntimeSnapshot(layoutPaths(userDataPath).engine)
+  const scopeKey = packageScope(scope).scopeKey
+  const pkg = snapshot?.packages.find(
+    (item) =>
+      item.packageId === packageId &&
+      (scope === "global" ? item.scope === "global" : item.scope !== "global" && item.scope.scopeKey === scopeKey),
+  )
+  const installed = (pkg?.entries ?? []).flatMap((item) =>
+    item.hostName &&
+    (item.entry.kind === "skill" ||
+      item.entry.kind === "mcp" ||
+      item.entry.kind === "command" ||
+      item.entry.kind === "agent")
+      ? [{ kind: item.entry.kind, hostName: item.hostName, sourceName: item.entry.sourceName }]
+      : [],
+  )
+  return {
+    ok: true,
+    packageId,
+    displayName: manifest.name,
+    source,
+    installed,
+    notRunning: diagnosticNotRunning(manifest.diagnostics),
+    ...(sameScope && canonicalJson(sameScope.manifest) === canonicalJson(manifest) ? { alreadyInstalled: true } : {}),
+  }
+}
+
+export function capturedPluginIdentity(
+  userDataPath: string,
+  converted: {
+    package: PluginPackageV2
+    capture: Capture
+    runtimeIdentity?: string
+    publisher?: import("./plugin-sources").CandidateV1["publisher"]
+  },
+  scope: import("./packages-store/packages").PackageScope,
+) {
+  const source = sourceOf(converted.capture, converted.publisher)
+  const before = installedPackages(userDataPath)
+  const slug =
+    converted.package.name
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]/g, "-")
+      .replace(/^[^a-z0-9]+/, "")
+      .slice(0, 119) || "plugin"
+  const namespace =
+    source.kind === "created"
+      ? "mine"
+      : source.kind === "marketplace"
+        ? source.ecosystem
+        : source.kind === "npm"
+          ? "opencode"
+          : source.kind === "mcp-registry"
+            ? "mcpreg"
+            : "local"
+  const proposed = namespace + ":" + slug
+  const identity = sourceIdentity(source)
+  const same =
+    before.find(
+      (item) =>
+        item.manifest.source.kind !== "created" &&
+        converted.runtimeIdentity !== undefined &&
+        pluginRuntimeIdentity(item.manifest) === converted.runtimeIdentity,
+    ) ??
+    before.find(
+      (item) =>
+        sourceIdentity(sourceOf({ source: item.manifest.source })) === identity &&
+        ((source.kind !== "created" && source.kind !== "local-folder") || item.manifest.id === proposed),
+    )
+  const packageId =
+    same?.manifest.id ??
+    (before.some((item) => item.manifest.id === proposed)
+      ? proposed + "-" + sha256Hex(new TextEncoder().encode(identity)).slice(0, 8)
+      : proposed)
+  const manifest = { ...converted.package, id: packageId }
+  const sameScope = before.find((pkg) => pkg.manifest.id === packageId && pkg.scopeKey === packageScope(scope).scopeKey)
+  return { manifest, sameScope }
 }

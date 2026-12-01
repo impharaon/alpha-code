@@ -32,7 +32,7 @@ export interface AutomationServerInfo {
   password: string | null
 }
 
-let awaitServer: (() => Promise<AutomationServerInfo>) | null = null
+let awaitServer: ((directory: string) => Promise<AutomationServerInfo>) | null = null
 const timers = new Map<string, ReturnType<typeof setTimeout>>()
 const plannedAt = new Map<string, number>()
 let runningTaskId: string | null = null
@@ -52,7 +52,7 @@ function broadcast(event: AutomationEvent): void {
   }
 }
 
-export function startAutomationScheduler(deps: { awaitServer: () => Promise<AutomationServerInfo> }): void {
+export function startAutomationScheduler(deps: { awaitServer: (directory: string) => Promise<AutomationServerInfo> }): void {
   awaitServer = deps.awaitServer
   rearmAutomations()
   powerMonitor.on("resume", () => rearmAutomations())
@@ -247,7 +247,8 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
     return { at: new Date().toISOString(), status: "failed", summary: "scheduler not started", reasonCode: "automation-run-not-ready" }
   const at = new Date().toISOString()
   const started = Date.now()
-  const server = await awaitServer()
+  const server = await awaitServer(task.target.projectDir).catch(() => undefined)
+  if (!server) return { at, status: "failed", summary: "runtime-unavailable", reasonCode: "automation-run-not-ready" }
   // `#1667`(清点表 S6 / S9):OpenCode 2 的客户端;口令由 engineClient 补成 Basic 头(I8:只在 main 里)。
   const client = engineClient(server)
   const directory = task.target.projectDir
@@ -318,6 +319,7 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
       status,
       durationMs: Date.now() - started,
       sessionID,
+      enginePurpose: "automation",
       runDir: saved.ok ? saved.dir : undefined,
       summary: denial ?? firstLine.slice(0, 120),
     }
@@ -342,6 +344,7 @@ async function executeTask(task: AutomationTask): Promise<AutomationRunRecord> {
       status,
       durationMs: Date.now() - started,
       sessionID,
+      enginePurpose: "automation",
       runDir: saved.ok ? saved.dir : undefined,
       summary,
     }

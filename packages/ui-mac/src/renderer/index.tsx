@@ -580,9 +580,8 @@ render(() => {
                   ])} />
               </CodePuppyBoundary>
               <CodePuppyBoundary name="AutomationPanel">
-                {/* #925(第四个消费者):「回跳会话」。自动化 run 的会话由主进程建在内嵌
-                    sidecar 上,renderer 侧那台机器的身份就是这个 key。 */}
-                <AutomationPanel serverKey={projectsServerKey} />
+                {/* 自动化历史使用 main 发布的独立自动化连接。 */}
+                <AutomationPanel />
               </CodePuppyBoundary>
               {/* REQ-126 AC3(#654):产物工作台不再全页挂载 —— 产物只经会话右栏 artifacts 面板到达。 */}
               {/* REQ-125 C7/C8:会话页 composer = CodePuppyComposer 经 seam 会话页直挂(session surface

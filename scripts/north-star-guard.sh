@@ -122,6 +122,10 @@ done
 # 等),随之出清单(能力清点表 §9)。M0 把这 15 个文件也取成了上游原样;L4 逐条重判「退回 L0 / 重新接管」,
 # 定出最终清单并在 ADR-047「精确接管面」写理由。
 UPSTREAM_EXCLUDES=(
+  # S17, signed ADR-040 amendment v3: pre-evaluation admission, duplicate settlement, and no host-code fallback.
+  ':(exclude)packages/core/src/plugin/supervisor.ts'
+  ':(exclude)packages/core/src/plugin/module.ts'
+  ':(exclude)packages/core/src/plugin.ts'
   # S14 / ADR-053: hosted discovery/config isolation and pre-generation Console exclusion.
   ':(exclude)packages/core/src/config/discovery.ts'
   ':(exclude)packages/core/src/plugin/internal.ts'

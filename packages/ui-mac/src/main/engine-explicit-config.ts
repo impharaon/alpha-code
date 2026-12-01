@@ -1,3 +1,4 @@
+import type { EnginePurpose } from "../shared/host-code"
 import { explicitConfigPath, engineModelsPath, disabledPackageComponents } from "./engine-config-inputs"
 export { explicitConfigPath, engineModelsPath, disabledPackageComponents } from "./engine-config-inputs"
 import { platformLimits } from "./platform-config"
@@ -82,7 +83,7 @@ function readUser(userConfig: string | undefined): string | undefined {
 }
 
 /** Keep the last document the engine can actually load, including across a cold restart. */
-export function writeUserEngineConfig(file: string, userConfig: string | undefined, normalize: NormalizeEngineConfigDocument, root: string): { userError?: string; diagnostics?: string[] } {
+export function writeUserEngineConfig(file: string, userConfig: string | undefined, normalize: NormalizeEngineConfigDocument, root: string, purpose: EnginePurpose = "interactive"): { userError?: string; diagnostics?: string[] } {
   const text = readUser(userConfig) ?? "{}"
   const errors: ParseError[] = []
   const user: unknown = parseJsonc(text, errors, { allowTrailingComma: true })
@@ -103,7 +104,7 @@ export function writeUserEngineConfig(file: string, userConfig: string | undefin
   const checked = normalize(rebased).check
   if (checked.status === "rejected") return { userError: checked.reason, ...(diagnostics.length ? { diagnostics } : {}) }
   const userDataPath = path.resolve(path.dirname(file), "../..")
-  const installed = packageEngineDocument(userDataPath, "global")
+  const installed = packageEngineDocument(userDataPath, "global", purpose)
   const bootstrap = tryCodePuppyBootstrap()
   const models = buildCodePuppyModelConfig(userDataPath, bootstrap?.paths.userData === userDataPath ? { disabled: bootstrap.switches.modelsDisabled, baseURL: bootstrap.platform.modelProxyBaseURL, defaultModel: bootstrap.platform.defaultModelOverride } : {})
   const custom = models ? engineModelConfig(models).providers : {}
@@ -125,6 +126,7 @@ const runningWatches = new Set<() => void>()
 /** Main watches user/provider directories across atomic replacements. Package commits call syncExplicitConfig after publishing the snapshot. */
 export function watchExplicitSources(input: {
   file: string
+  purpose?: EnginePurpose
   userFile: string
   normalize: NormalizeEngineConfigDocument
   root: string
@@ -137,7 +139,7 @@ export function watchExplicitSources(input: {
   let lastWritten = readUser(input.file)
   const refresh = () => {
     let userError: string | undefined
-    try { const result = writeUserEngineConfig(input.userFile, input.userConfig, input.normalize, input.root); userError = result.userError; result.diagnostics?.forEach(input.log) } catch (error) { input.log(`[codepuppy] could not rewrite ${input.userFile}: ${error instanceof Error ? error.message : String(error)}`); return }
+    try { const result = writeUserEngineConfig(input.userFile, input.userConfig, input.normalize, input.root, input.purpose); userError = result.userError; result.diagnostics?.forEach(input.log) } catch (error) { input.log(`[codepuppy] could not rewrite ${input.userFile}: ${error instanceof Error ? error.message : String(error)}`); return }
     if (userError) input.log(`[alpha-code#1667] ${input.userConfig} is not valid (${userError}); keeping the previous engine config`)
     const layer = { ...input.layer, skills: input.skills() }
     const next = JSON.stringify(layer)
@@ -320,6 +322,7 @@ const SEED_DOCUMENT = JSON.stringify({ $schema: "https://opencode.ai/config.json
  * 「文件在」判这一代有没有底表。任何 IO 错误原样抛(Node 的消息带路径与 errno,不带内容)。
  */
 export function writeEngineConfigFiles(input: {
+  purpose?: EnginePurpose
   userDataPath: string
   root: string
   configDirectory: string
@@ -337,8 +340,8 @@ export function writeEngineConfigFiles(input: {
     fs.mkdirSync(path.dirname(input.userConfig), { recursive: true, mode: 0o700 })
     if (!fs.existsSync(input.userConfig)) writeLayerFile(input.userConfig, SEED_DOCUMENT)
   }
-  const explicitConfig = explicitConfigPath(input.userDataPath)
-  const { userError, diagnostics } = writeUserEngineConfig(explicitConfig, input.userConfig, input.normalize, input.root)
+  const explicitConfig = explicitConfigPath(input.userDataPath, input.purpose)
+  const { userError, diagnostics } = writeUserEngineConfig(explicitConfig, input.userConfig, input.normalize, input.root, input.purpose)
   writeFactoryConfig(path.join(input.configDirectory, "opencode.jsonc"), input.layer, input.root)
   const models = input.models ? materializeGovernedModelsBase(input.userDataPath, input.models) : undefined
   if (!input.models) fs.rmSync(engineModelsPath(input.userDataPath), { force: true })
@@ -382,9 +385,9 @@ export function writeEngineConfigForFork(bootstrap: CodePuppyBootstrap, credenti
   for (const [name, body] of instructions) writeLayerFile(name!, body!)
   const legacyExplicit = path.join(bootstrap.paths.userData, USER_DATA_LAYOUT.engineConfig, "codepuppy-explicit.json")
   if (fs.existsSync(legacyExplicit)) fs.rmSync(legacyExplicit)
-  const files = writeEngineConfigFiles({ userDataPath: bootstrap.paths.userData, root, normalize, configDirectory: bootstrap.paths.engineConfigDirectory, ...(userConfig ? { userConfig } : {}), layer, models })
+  const files = writeEngineConfigFiles({ purpose: bootstrap.purpose, userDataPath: bootstrap.paths.userData, root, normalize, configDirectory: bootstrap.paths.engineConfigDirectory, ...(userConfig ? { userConfig } : {}), layer, models })
   return {
     files,
-    watch: { file: path.join(bootstrap.paths.engineConfigDirectory, "opencode.jsonc"), userFile: files.explicitConfig, normalize, root, ...(userConfig ? { userConfig } : {}), layer, skills: () => explicitSkillDirs(factoryDirs, layoutPaths(bootstrap.paths.userData).engine) },
+    watch: { purpose: bootstrap.purpose, file: path.join(bootstrap.paths.engineConfigDirectory, "opencode.jsonc"), userFile: files.explicitConfig, normalize, root, ...(userConfig ? { userConfig } : {}), layer, skills: () => explicitSkillDirs(factoryDirs, layoutPaths(bootstrap.paths.userData).engine) },
   }
 }

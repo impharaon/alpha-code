@@ -1,8 +1,7 @@
 import type { EntryV2, PackageId, PluginDefaults, PluginOption, Provider, SecretNeed, Sha256 } from "@codepuppy/kernel"
 
-export type OpenCodePluginBinding =
-  | { materialization: "copy"; sourceKey: string; policyResources: readonly string[]; runtimeDigest: Sha256; runtimeRoot: string; loadTarget: string }
-  | { materialization: "link"; sourceKey: string; policyResources: readonly string[] }
+import type { OpenCodePluginBinding } from "@opencode/schema/codepuppy-runtime-plugins"
+export type { OpenCodePluginBinding } from "@opencode/schema/codepuppy-runtime-plugins"
 
 /** Main publishes references only; this contract can be imported without opening the ledger. */
 export type ExtensionRuntimeSnapshotV1 = {
@@ -19,7 +18,13 @@ export type ExtensionRuntimeSnapshotV1 = {
     packageRoot: string
     pluginData: string
     hostCode: boolean
-    entries: Array<{ entry: EntryV2; hostName?: string; enabled: boolean; tripped: boolean; hostCode?: OpenCodePluginBinding }>
+    entries: Array<{
+      entry: EntryV2
+      hostName?: string
+      enabled: boolean
+      tripped: boolean
+      hostCode?: OpenCodePluginBinding
+    }>
     secrets: SecretNeed[]
     optionDefs?: Record<string, PluginOption>
     defaults?: PluginDefaults

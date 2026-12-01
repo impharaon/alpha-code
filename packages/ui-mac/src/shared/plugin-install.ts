@@ -30,7 +30,7 @@ export type PackageGraphAnnotationsV1 = {
 export type InstallOutcomeV1 =
   | { ok: true; packageId: string; displayName: string; source: PackageSourceV1; installed: { kind: "skill" | "mcp" | "command" | "agent"; hostName: string; sourceName: string }[]; notRunning: PackageNotRunningV1[]; alreadyInstalled?: true; resolvedToCatalog?: string }
   | { ok: false; code: "nothing-runnable"; detail: string; notRunning: PackageNotRunningV1[] }
-  | { ok: false; code: "unknown-id" | "source-unreachable" | "source-changed" | "invalid-draft" | "not-searched" | "transaction-failed"; detail: string }
+  | { ok: false; code: "unknown-id" | "source-unreachable" | "source-changed" | "invalid-draft" | "not-searched" | "transaction-failed" | "consent-required"; detail: string }
 
 /**
  * One installed package's update state. `available` carries how to install the newer content through the ordinary install
@@ -126,7 +126,7 @@ export function isInstallOutcomeV1(input: unknown): input is InstallOutcomeV1 {
   if (!input.ok) {
     if (!exact(input, ["ok", "code", "detail", "notRunning"]) || typeof input.detail !== "string") return false
     if (input.code === "nothing-runnable") return Array.isArray(input.notRunning) && validPackageGraphAnnotations({ notRunning: input.notRunning })
-    return input.notRunning === undefined && ["unknown-id", "source-unreachable", "source-changed", "invalid-draft", "not-searched", "transaction-failed"].includes(String(input.code))
+    return input.notRunning === undefined && ["unknown-id", "source-unreachable", "source-changed", "invalid-draft", "not-searched", "transaction-failed", "consent-required"].includes(String(input.code))
   }
   return exact(input, ["ok", "packageId", "displayName", "source", "installed", "notRunning", "alreadyInstalled", "resolvedToCatalog"]) && nonempty(input.packageId) && typeof input.displayName === "string" && validSource(input.source) && Array.isArray(input.notRunning) && validPackageGraphAnnotations({ notRunning: input.notRunning }) && Array.isArray(input.installed) && input.installed.every((item: unknown) => exact(item, ["kind", "hostName", "sourceName"]) && ["skill", "mcp", "command", "agent"].includes(String(item.kind)) && nonempty(item.hostName) && typeof item.sourceName === "string") && (input.alreadyInstalled === undefined || input.alreadyInstalled === true) && (input.resolvedToCatalog === undefined || typeof input.resolvedToCatalog === "string")
 }

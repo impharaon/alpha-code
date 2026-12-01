@@ -207,7 +207,7 @@ export async function setPackageStateV1(input: unknown, deps?: Pick<PlannerDeps,
     if (!verified.ok) return verified
   }
   try { await setPackageState(packagesStore(), desktopUserDataPath(), pkg.manifest.id, scope, input.state === "enabled"); return { ok: true } }
-  catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : "Package state could not be saved" } }
+  catch (cause) { const reason = cause instanceof Error ? cause.message : "Package state could not be saved"; return { ok: false, reason, code: reason } }
 } catch (cause) { return { ok: false as const, reason: cause instanceof Error ? cause.message : "Package action could not be completed" } }
 }
 export async function setInstallStateByKey(input: unknown, deps?: Pick<PlannerDeps, "advisoryGate" | "resolveEntry" | "resolvePackage">) {

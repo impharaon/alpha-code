@@ -204,7 +204,7 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     __resetCodePuppyBootstrapForTests()
     try {
       expect(() => embed.assertCodePuppyBootstrap()).toThrow(expect.objectContaining({ reason: "unpublished" }))
-      ;(globalThis as Record<symbol, unknown>)[Symbol.for("codepuppy.bootstrap")] = Object.freeze({ v: 2, paths: {} })
+      ;(globalThis as Record<symbol, unknown>)[Symbol.for("codepuppy.bootstrap")] = Object.freeze({ v: 3, paths: {} })
       expect(() => assertEngineReadsBootstrap(embed)).toThrow(expect.objectContaining({ reason: "invalid" }))
       publishTestBootstrap({ globalRoot: join(sandbox.root, "bootstrap-root") })
       expect(() => assertEngineReadsBootstrap(embed)).not.toThrow()

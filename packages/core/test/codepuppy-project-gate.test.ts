@@ -620,6 +620,7 @@ describe("D6 原生文件来源", () => {
       off(doc, "agent", "inlineoff"),
       off(doc, "command", "coff", { desiredState: "enabled", removed: true }),
       off(path.join(dir, "plugins/off.js"), "plugin", "off.js", { target: path.join(dir, "plugins/off.js") }),
+      off(path.join(dir, "plugins/on.js"), "plugin", "on.js", { target: path.join(dir, "plugins/on.js"), desiredState: "enabled" }),
       off(path.join(dir, "agents/fileoff.md"), "agent", "fileoff"),
       off(path.join(dir, "commands/cmdoff.md"), "command", "cmdoff"),
       off(path.join(dir, "skills/off/SKILL.md"), "skill", "off"),
@@ -636,7 +637,7 @@ describe("D6 原生文件来源", () => {
     expect(ManagedPolicy.decision(policies, "plugin.use", path.join(dir, "plugins/on.js"))).toBe("allow")
     // 文档级来源整份交给 main,带原生声明状态;源文件字节不变
     expect(main.calls[0]).toContainEqual({ file: doc, kind: "mcp", entry: "off", active: true })
-    expect(main.calls[0]).toContainEqual({ file: path.join(dir, "plugins/on.js"), kind: "plugin", entry: "on.js", target: path.join(dir, "plugins/on.js"), active: true })
+    expect(main.calls[0]).toContainEqual({ file: path.join(dir, "plugins/on.js"), kind: "plugin", entry: "on.js", target: path.join(dir, "plugins/on.js"), active: false })
     expect(JSON.parse(await fs.readFile(doc, "utf8"))).toEqual(projectFiles["home/work/project/opencode.json"])
     // 目录读取点:关闭的文件按入口拿掉,兄弟文件照常;读完把本点发现的文件来源交给 main
     const agents = await Effect.runPromise(readAgents(f, entries))
@@ -680,9 +681,11 @@ describe("D6 原生文件来源", () => {
     const main = nativeMain([])
     CodePuppyProjectGate.install({ trusted: () => false, nativeSources: (input) => main.sync(input) })
     const entries = await Effect.runPromise(entriesOf(f))
-    expect(main.calls[0]).toContainEqual({ file: target, kind: "plugin", entry: "notify.js", target, active: true })
+    expect(main.calls[0]).toContainEqual({ file: target, kind: "plugin", entry: "notify.js", target, active: false })
     expect(ManagedPolicy.decision(ManagedPolicy.statements(entries), "plugin.use", target)).toBe("deny")
     CodePuppyProjectGate.install({ trusted: () => true, nativeSources: (input) => main.sync(input) })
+    expect(ManagedPolicy.decision(ManagedPolicy.statements(await Effect.runPromise(entriesOf(f))), "plugin.use", target)).toBe("deny")
+    main.states.push({ file: target, kind: "plugin", entry: "notify.js", target, desiredState: "enabled", removed: false })
     expect(ManagedPolicy.decision(ManagedPolicy.statements(await Effect.runPromise(entriesOf(f))), "plugin.use", target)).toBe("allow")
   }))
 })

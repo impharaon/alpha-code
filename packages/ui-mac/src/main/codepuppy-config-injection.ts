@@ -244,7 +244,7 @@ export function injectCodePuppyConfig(
     // REQ-059 G1:引擎经显式槽加载当前环境的 codepuppy.jsonc(mcp/plugin/治理键)。全新机器上的种子 {$schema} 由 main 在 fork 前写
     // (SPEC-engine-config-fence BR-03,engine-explicit-config.ts writeEngineConfigFiles)。逃生阀置位(userConfig 为 null)不注入
     // (回 REQ-018 home walk 行为,ext-config 写入目标也随之回退,两侧一致 —— 两侧读的是 main 的同一次判定,`#1698`)。
-    if (userConfig !== null && fs.existsSync(explicitConfigPath(userDataPath))) file = explicitConfigPath(userDataPath)
+    if (userConfig !== null && fs.existsSync(explicitConfigPath(userDataPath, bootstrap.purpose))) file = explicitConfigPath(userDataPath, bootstrap.purpose)
 
     const config: EngineConfig = { $schema: "https://opencode.ai/config.json", ...governanceFloor(extPluginPath, bootstrap.switches.ecosystemInherit) }
     // `#1698` G2:平台地址、默认模型覆盖、云 MCP 定义与 kill-switch 都来自启动文档(见函数开头)。

@@ -1,3 +1,4 @@
+import { registerRuntimePluginFixture } from "../../plugin/test/runtime-plugin-fixture"
 import { installedPackages } from "../src/main/packages-store/queries"
 import { afterAll } from "bun:test"
 import { packageStoreFixture, seedInstalledPackage } from "./package-store-fixture"
@@ -281,7 +282,7 @@ export function codepuppyEngine(options: HostOptions) {
     factoryDirs: options.factoryDirs,
     switches: options.switches,
     // 文档要求扩展目录与清单成对出现(codepuppy-bootstrap 的校验);扩展目录就是下面装真 ext 的那一个
-    ...(options.bundledManifest ? { extPlugin: path.join(sandbox.root, `${name}-ext`), extBundledManifest: path.join(sandbox.root, `${name}-ext-bundled-tools.json`) } : {}),
+    ...(options.ext !== false ? { extPlugin: path.join(sandbox.root, `${name}-ext`), extBundledManifest: path.join(sandbox.root, `${name}-ext-bundled-tools.json`) } : {}),
   })
   if (options.bundledManifest) writeBundledManifest(path.join(sandbox.root, `${name}-ext-bundled-tools.json`))
   const key = secretFilePath(userData, "CODEPUPPY_API_KEY")
@@ -296,7 +297,7 @@ export function codepuppyEngine(options: HostOptions) {
   fs.mkdirSync(probeDir, { recursive: true })
   fs.writeFileSync(
     path.join(probeDir, "server.js"),
-    `export default { id: "codepuppy.test.engine-probe", setup: async (ctx) => {
+    `export default { id: "test.engine-probe", setup: async (ctx) => {
   const state = { ctx, runs: ${JSON.stringify(Object.fromEntries(PROBE_TOOLS.map((tool) => [tool, 0])))} }
   globalThis.${PROBE_KEY} = state
   globalThis.${PROBE_SETUPS_KEY} = (globalThis.${PROBE_SETUPS_KEY} ?? 0) + 1
@@ -308,6 +309,7 @@ export function codepuppyEngine(options: HostOptions) {
 } }\n`,
   )
 
+  registerRuntimePluginFixture(probeDir)
   const withExt = options.ext !== false
   // SPEC-stored-credentials-fence:main 的 T1 + P(credential-table.ts)—— 注入(C-f 只问表)之前发布,之后每次配置装载各自现读。
   handOverCredentials(userData)
@@ -349,6 +351,7 @@ export function codepuppyEngine(options: HostOptions) {
     }
     if (fs.existsSync(layoutPaths(userData).packagesDb)) initializePackagesStore(userData, path.join(userData, "data"), console.warn)
 
+    for (const target of content.plugins) if (path.isAbsolute(target) && target !== ext) registerRuntimePluginFixture(target)
     await startCredentials() // T1:每一代 start 都随 start 消息带当刻的整表(围栏外 main 在场时经它)
     const { startEngine } = await import("../engine/engine-embed")
     let fetch: EngineFetch | undefined
@@ -389,7 +392,7 @@ export function codepuppyEngine(options: HostOptions) {
     // Location 在第一次带目录的请求时才起,插件随之装载:轮询到 ext 与探针都装上
     const status = async (id: string) =>
       (((await send("GET", "/api/plugin")).json?.data ?? []) as Array<{ id: string; state: { status: string } }>).find((plugin) => plugin.id === id)?.state.status
-    const ready = async () => (!withExt || (await status("codepuppy.ext")) === "active") && (await status("codepuppy.test.engine-probe")) === "active"
+    const ready = async () => (!withExt || (await status("codepuppy.ext")) === "active") && (await status("test.engine-probe")) === "active"
     for (let i = 0; i < 200 && !(await ready()); i++) await Bun.sleep(50)
     if (withExt && (await status("codepuppy.ext")) !== "active") throw new Error("the real ext is not active in the embedded engine")
     return {

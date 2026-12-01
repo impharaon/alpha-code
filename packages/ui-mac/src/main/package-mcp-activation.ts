@@ -1,3 +1,4 @@
+import type { EnginePurpose } from "../shared/host-code"
 import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 import { officialConnectorName } from "./official-connector-names"
 import { officialConnectorGeneration, officialConnectorConfig } from "./official-connector-resources"
@@ -35,6 +36,7 @@ import { credentialReferenceGuard, planCredentialStores } from "./process-fence-
 export type PackageMcpActivationV1 = { directory: string; name: string; status: string; detail?: string }
 
 export type ManagedMcpConvergenceDeps = {
+  purpose?: EnginePurpose
   root(): string
   awaitServer(): Promise<EngineConnection>
   /** Main's own Location; converged even before anything loaded it, next to every loaded Location. */
@@ -133,7 +135,7 @@ function roundInputs(name: string, enabled: boolean, graph: PackageGraphV1 | und
   const official = entry && installed && officialConnectorGeneration(root, entry, installed.pkg.secretRefs)
   return {
     allowSet: readPackageAllowSet(root),
-    leaf: taken(() => ({ ok: true as const, value: official ? officialConnectorConfig(root, official.name, official.version, name).config : installed && entry?.kind === "mcp" ? packageMcpDefinition(deps.userDataPath(), installed.pkg, entry, name, deps.directory()) : undefined })),
+    leaf: taken(() => ({ ok: true as const, value: official ? officialConnectorConfig(root, official.name, official.version, name, deps.purpose).config : installed && entry?.kind === "mcp" ? packageMcpDefinition(deps.userDataPath(), installed.pkg, entry, name, deps.directory()) : undefined })),
     userConfig: taken(() => {
       const file = graph?.effect ? join(graph.effect.projectPath, PROJECT_HIDDEN_DIR, "codepuppy.jsonc") : mcpPluginTargetPath()
       if (graph?.effect && existsSync(file)) {
@@ -169,7 +171,7 @@ async function converge(name: string, deps: ManagedMcpConvergenceDeps, supersede
     const item = snapshotMcpPackage(deps.root(), name, graph?.effect?.projectPathHash ?? "")
     const entry = item?.pkg.entries.find(item => item.hostName === name)?.entry
     if (!entry || !officialConnectorName(entry) || record.desiredState !== "enabled") continue
-    if (!settleOfficialConnectorCredential(name, "enabled", graph?.effect?.projectPathHash ?? "")) materialized = false
+    if (!settleOfficialConnectorCredential(name, "enabled", graph?.effect?.projectPathHash ?? "", deps.purpose)) materialized = false
   }
   await officialAvailabilityPublished()
   const inputs = candidates.map(candidate => ({ ...candidate, inputs: roundInputs(name, candidate.record.desiredState === "enabled", candidate.graph, deps) }))
@@ -190,7 +192,7 @@ async function converge(name: string, deps: ManagedMcpConvergenceDeps, supersede
   for (const { record, graph } of candidates) {
     const item = snapshotMcpPackage(deps.root(), name, graph?.effect?.projectPathHash ?? "")
     const entry = item?.pkg.entries.find(item => item.hostName === name)?.entry
-    if (entry && officialConnectorName(entry) && record.desiredState === "disabled") settleOfficialConnectorCredential(name, "disabled", graph?.effect?.projectPathHash ?? "")
+    if (entry && officialConnectorName(entry) && record.desiredState === "disabled") settleOfficialConnectorCredential(name, "disabled", graph?.effect?.projectPathHash ?? "", deps.purpose)
   }
   await officialAvailabilityPublished()
   return materialized ? results : results.map(result => ({ ...result, detail: "official-connector-needs-reentry" }))

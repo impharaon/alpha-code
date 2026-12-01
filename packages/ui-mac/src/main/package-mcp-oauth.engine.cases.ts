@@ -1,3 +1,4 @@
+import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugin-fixture"
 // `#1667`(#1662 L5,设计 1662「MCP OAuth on OpenCode 2」决定 3):admission 的 MCP OAuth 就绪探针在 OpenCode 2 上的语义,
 // 对着沙箱里的真引擎 + 本机一个 OAuth 授权服务器兼远端 MCP 的替身判。被测的是生产接缝 `createPackageMcpOauthEngineV1`
 // (`PUT /api/experimental/mcp/:server`,再读 `GET /api/mcp` 直到不是 pending),经生产 engineClient 带 Basic 口令。
@@ -130,6 +131,7 @@ export default { id: "test.oauth-observer", setup: async (ctx) => {
   })
 } }
 `)
+  registerRuntimePluginFixture(observer)
   // 生产接缝不带 location(与 v1 的 `POST /mcp` 同义)⇒ 引擎用进程 cwd 当默认 Location;切到沙箱里的空项目目录。
   process.chdir(slot.projectDirectory)
   const engine = await startEngine(

@@ -248,3 +248,35 @@ describe("createDeferredRespawn", () => {
     expect(sent).toEqual([])
   })
 })
+
+// Unit: Effect waiters from both generations must settle even when the respawn cannot retry.
+test.each(["unhealthy", "recovery-required", "retry-exhausted", "spawn-throw", "enforcement-gap"])("respawn readiness rejects abandoned and current waiters on %s", async outcome => {
+  const { Deferred, Effect } = await import("effect")
+  const lifecycle = await import("./sidecar-lifecycle")
+  const previous = Deferred.makeUnsafe<import("./engine-authorization").EngineConnection, unknown>()
+  const oldWaiter = Effect.runPromise(Deferred.await(previous)).then(() => "resolved", () => "rejected")
+  const next = lifecycle.createSidecarRespawnReadiness(previous)
+  const currentWaiter = Effect.runPromise(Deferred.await(next.ready)).then(() => "resolved", () => "rejected")
+  const result = next.settle(async () => {
+    if (outcome === "spawn-throw") throw Error("spawn failed")
+    if (outcome === "retry-exhausted") {
+      expect(planUnhealthyForkRetry({ trigger: "credential-change", timerArmed: false, selfHeal: { attempts: SELF_HEAL_MAX_ATTEMPTS, lastSpawnAt: 1_000 }, now: 1_001 })?.action).toBe("give-up")
+    }
+    return false
+  }).catch(() => false)
+  expect(await result).toBe(false)
+  // A bounded race makes an unsettled Deferred a regression failure instead of hanging the suite.
+  expect(await Promise.race([Promise.all([oldWaiter, currentWaiter]), new Promise(resolve => setTimeout(() => resolve("hung"), 100))])).toEqual(["rejected", "rejected"])
+})
+
+test("healthy respawn readiness preserves the new connection for all current waiters", async () => {
+  const { Deferred, Effect } = await import("effect")
+  const lifecycle = await import("./sidecar-lifecycle")
+  const next = lifecycle.createSidecarRespawnReadiness(Deferred.makeUnsafe())
+  const connection = { url: "http://127.0.0.1:4098", username: "opencode", password: "fixture" }
+  expect(await next.settle(async () => {
+    Effect.runSync(Deferred.succeed(next.ready, connection))
+    return true
+  })).toBe(true)
+  expect(await Effect.runPromise(Deferred.await(next.ready))).toEqual(connection)
+})

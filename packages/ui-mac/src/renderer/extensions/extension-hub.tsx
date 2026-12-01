@@ -83,7 +83,7 @@ import { curatedOf, curationMapOf, curationOf, isArchived, isSessionGrant, split
 import { findSessionGrant, sessionGrantKeyOf, sessionRefusalRoute, sessionToggleView } from "./ext-session-toggle"
 import { curationActivationFacts, type Curation, type CurationStatus } from "../../shared/catalog-curation"
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
-import { packageComponentEntries, pluginInstallFailureKey, installedPackagePresentation, packageRetainedReasonKey, pluginSourceLabelKey } from "./ext-package-presentation"
+import { packageSupportTierKey, packageComponentEntries, pluginInstallFailureKey, installedPackagePresentation, packageRetainedReasonKey, pluginSourceLabelKey } from "./ext-package-presentation"
 import { extIpc } from "./ext-ipc"
 import { PROJECT_HIDDEN_DIR } from "../../shared/project-hidden-dir"
 import "./extension-hub.css"
@@ -1585,7 +1585,7 @@ export function ExtensionHub(props: {
           <div class="codepuppy-ext-kit-desc" data-package-need={needsSetup() ? "" : undefined}>
             {view().presentation.description}
           </div>
-          <Show when={view().ownership}>{(ownership) => <small>{ownership().authored} · {ownership().supportTier}</small>}</Show>
+          <Show when={view().ownership}>{(ownership) => <small>{ownership().authored} · {t(packageSupportTierKey(ownership().supportTier))}</small>}</Show>
           <Show when={view().presentation.category || view().presentation.license || view().presentation.runtimeDep || view().presentation.tools?.length}>
             <small>{[view().presentation.category, view().presentation.license, view().presentation.runtimeDep, view().presentation.tools?.join(", ")].filter(Boolean).join(" · ")}</small>
           </Show>

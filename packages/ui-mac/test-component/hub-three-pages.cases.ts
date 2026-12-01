@@ -18,7 +18,8 @@ import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
 import { hrefFor } from "../src/shared/route-manifest"
-import bundledCatalog from "../src/renderer/extensions/codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../test-fixtures/catalog-v2/fixture"
+const bundledCatalog = await rendererCatalogFixture()
 import { DEFAULT_BUILTIN_POLICY } from "../src/main/codepuppy-builtin-policy"
 import { evaluatePackageForHost, packageActionForReason } from "../src/main/package-installability"
 import type { CatalogPackageViewV1 } from "../src/shared/catalog-package-view"
@@ -563,11 +564,9 @@ test("AC5 每页顶部「已安装」一组,已装行的「…」含停用 / 移
 
 test("AC6 需要令牌的扩展包仍可直接添加,安装与令牌填写分开", async () => {
   reset()
-  const sample = (bundledCatalog as { packages: Array<{ prelude: { packageId: string; version: string }; presentation: { displayName: string; description: string } }> }).packages.find(
-    (pack) => pack.prelude.packageId === "package:github-official",
-  )!
+  const sample = catalogFixture().usable.find(item => item.manifest.id === "package:github-official")!.manifest
   const github: CatalogPackageViewV1 = {
-    catalogId: sample.prelude.packageId,
+    catalogId: sample.id,
     verdict: "compatible",
     action: packageActionForReason("package-prerequisite-required"),
     components: [{ componentId: "mcp:github-official", role: "root", required: true, included: true, skipReasonCode: null }],
@@ -575,7 +574,7 @@ test("AC6 需要令牌的扩展包仍可直接添加,安装与令牌填写分开
       status: "required-action",
       items: [{ prerequisiteId: "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN", label: "GITHUB_PERSONAL_ACCESS_TOKEN", required: true }],
     },
-    presentation: { ...sample.presentation, version: sample.prelude.version },
+    presentation: { ...sample.presentation, displayName: sample.presentation?.displayName ?? sample.name, description: sample.description ?? "", version: sample.version! },
   }
   remoteCatalog = {
     source: "remote",
@@ -584,7 +583,7 @@ test("AC6 需要令牌的扩展包仍可直接添加,安装与令牌填写分开
   mount("connectors")
   await waitFor(() => expect(q("[data-package-card='package:github-official']")).toBeInstanceOf(HTMLElement))
   const row = q("[data-package-card='package:github-official']")!
-  expect(q(".codepuppy-ext-kit-desc", row)?.textContent).toBe(sample.presentation.description)
+  expect(q(".codepuppy-ext-kit-desc", row)?.textContent).toBe(sample.description ?? "")
   expect(qa("button", row).map((button) => [button.hasAttribute("data-iact"), button.getAttribute("aria-label")?.startsWith("安装")])).toEqual([[true, true]])
   expect(row.textContent).not.toContain("GITHUB_PERSONAL_ACCESS_TOKEN")
   expect(document.body.textContent).not.toContain("需要先处理")

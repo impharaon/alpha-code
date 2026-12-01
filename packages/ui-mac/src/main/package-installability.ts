@@ -40,7 +40,7 @@ export async function evaluateCatalogPackagesForHost(catalog: DecodedCatalog, de
   return { ok: true as const, views: [...usable, ...catalog.needsNewerApp.map(catalogId => ({
     catalogId, verdict: "update-required" as const, action: packageActionForReason("package-host-update-required"),
     components: [], prerequisites: { status: "ready" as const, items: [] },
-    presentation: { displayName: catalogId, description: "", version: "" },
+    presentation: { displayName: "需要更新 Code Puppy", description: catalogId, version: "" },
   }))] }
 }
 

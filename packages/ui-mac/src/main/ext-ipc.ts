@@ -708,7 +708,11 @@ const pluginSources = createPluginSources({
         id: view.catalogId, source: "catalog" as const,
         name: loaded.catalog.usable.find(item => item.manifest.id === view.catalogId)!.manifest.name,
         displayName: view.presentation.displayName, description: view.presentation.description,
-        kind: "plugin" as const, upstream: { version: view.presentation.version },
+        kind: (() => {
+          const entries = loaded.catalog.usable.find(item => item.manifest.id === view.catalogId)!.manifest.entries
+          const kind = entries.length === 1 ? entries[0]!.kind : "plugin"
+          return kind === "mcp" || kind === "skill" || kind === "agent" ? kind : "plugin"
+        })(), upstream: { version: view.presentation.version },
       }))
     },
     catalogPackage: async (id, version) => {

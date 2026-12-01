@@ -18,7 +18,7 @@ export type SourceStatusV1 =
   | { source: PluginSourceIdV1; status: "ok"; matched: number; skipped: number }
   | { source: PluginSourceIdV1; status: "failed"; reason: "network" | "http" | "format"; detail: string }
 export type CandidateV1 = {
-  id: string; source: PluginSourceIdV1; name: string; displayName: string; description: string; kind: "plugin" | "mcp"
+  id: string; source: PluginSourceIdV1; name: string; displayName: string; description: string; kind: "plugin" | "mcp" | "skill" | "agent"
   sameAs?: string
   installed?: { packageId: string; enabled: boolean }
   publisher?: { kind: "github"; account: string } | { kind: "domain"; domain: string }

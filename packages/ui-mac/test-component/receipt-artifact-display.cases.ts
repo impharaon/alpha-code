@@ -54,7 +54,7 @@ setLocale("en")
 const DIGEST = `sha256:${"ab12".repeat(16)}`
 const SHORT = "sha256:ab12ab12ab12…"
 
-/** 真实随包 Excel 卡片的形状(id/name/version/命令都照 `codepuppy-catalog.json` 里那条)。 */
+/** 真实随包 Excel 卡片的形状(id/name/version/命令都照 `resources/catalog-v2/snapshot.json` 里那条)。 */
 const excelEntry = {
   id: "mcp:codepuppy-excel",
   type: "mcp",
@@ -72,7 +72,7 @@ const excelEntry = {
   },
 } as never
 
-/** #1564:alpha-web 签名目录里 Word 卡片的原样(`codepuppy-catalog.json`):仍写着 uv 命令与 runtimeDep ["uv"]。 */
+/** #1564:alpha-web 签名目录里 Word 卡片的原样(`resources/catalog-v2/snapshot.json`):仍写着 uv 命令与 runtimeDep ["uv"]。 */
 const wordEntry = {
   id: "mcp:codepuppy-word",
   type: "mcp",

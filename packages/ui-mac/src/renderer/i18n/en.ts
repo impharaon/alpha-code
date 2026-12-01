@@ -1,4 +1,6 @@
 export const dict = {
+  "codepuppy.ext.supportFirstParty": "Built in",
+  "codepuppy.ext.supportCurated": "Curated",
   "codepuppy.connectorLaunch.detailsUnavailable": "Details are temporarily unavailable",
   "codepuppy.connectorLaunch.preparing": "Preparing (the first run downloads the runtime)",
   "codepuppy.connectorLaunch.bytes": "bytes",

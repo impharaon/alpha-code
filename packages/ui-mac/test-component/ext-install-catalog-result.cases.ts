@@ -15,7 +15,8 @@ import { join } from "node:path"
 
 // DBHub 来自 src/renderer/extensions/testvectors/d5-old-catalog.json(2026-08-31.2 的真实历史目录样本)。
 import catalogProvenance from "../test-fixtures/plugin-helper/catalog/provenance.json"
-import currentCatalog from "../src/renderer/extensions/codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../test-fixtures/catalog-v2/fixture"
+const currentCatalog = await rendererCatalogFixture()
 import bundledCatalog from "../src/renderer/extensions/testvectors/d5-old-catalog.json"
 // `#777`:本文件跑的是生产 `ext-install-catalog` 全链,里面有 ADR-026 的平台闸
 // (`platforms: ["darwin","win32"]`)。在 ubuntu runner 上不声明这一条,两条用例量到的是
@@ -427,6 +428,10 @@ test("BC1 renderer source query and sidecar share main IDs, and search selection
  try {
   const search=handlers.get("ext-sources-search")
   expect(search).toBeFunction()
+  for (const [query, id, kind] of [["playwright", "mcp:playwright", "mcp"], ["mcp-builder", "skill:mcp-builder", "skill"], ["bug-triage", "agent:bug-triage", "agent"], ["supabase", "package:supabase", "plugin"]]) {
+    const result = await search!({sender:{id:1}}, query) as import("../src/main/plugin-sources").SourceSearchResultV1
+    expect(result.candidates.find(candidate => candidate.id === id)).toMatchObject({kind})
+  }
   const before=await search!({sender:{id:1}},"context7") as import("../src/main/plugin-sources").SourceSearchResultV1
   const candidate=before.candidates.find(candidate=>candidate.source==="claude-marketplace")!
   expect(candidate).toBeDefined()

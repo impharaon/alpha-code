@@ -29,7 +29,15 @@ export function channelRollbackError(db: Reader, candidate: ChannelVerification)
   }
 }
 
+const pendingVerifications = new WeakMap<PackagesStore, number>()
+
 export async function recordChannelVerification(store: PackagesStore, candidates: ChannelVerification[]) {
+  // Verification time is observational; unchanged signed marks keep their first durable receipt.
+  if (!pendingVerifications.has(store) && store.read(db => candidates.every(candidate => {
+    const prior = db.prepare("SELECT * FROM channel_state WHERE document = ?").get(candidate.document)
+    return prior && candidate.sequence === prior.sequence && candidate.sha256 === prior.sha256 && candidate.expires === prior.expires && candidate.catalog_version === prior.catalog_version && candidate.target_sha256 === prior.target_sha256
+  }))) return
+  pendingVerifications.set(store, (pendingVerifications.get(store) ?? 0) + 1)
   return store.mutate("save-config", async () => {}, db => {
     for (const candidate of candidates) {
       const error = channelRollbackError(db, candidate)
@@ -41,5 +49,9 @@ export async function recordChannelVerification(store: PackagesStore, candidates
       expires=excluded.expires, verified_at=excluded.verified_at, catalog_version=excluded.catalog_version, target_sha256=excluded.target_sha256`)
       .run(candidate.document, candidate.sequence, candidate.sha256, candidate.expires, candidate.verified_at, candidate.catalog_version, candidate.target_sha256)
     return { value: undefined, afterCommit: [] }
+  }).finally(() => {
+    const remaining = pendingVerifications.get(store)! - 1
+    if (remaining) pendingVerifications.set(store, remaining)
+    else pendingVerifications.delete(store)
   })
 }

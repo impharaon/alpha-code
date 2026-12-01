@@ -223,3 +223,9 @@ export function packageSecretKind(packageId: string, secretId: string): "sqlite"
   if (packageId === "package:github-official" && secretId === "GITHUB_PERSONAL_ACCESS_TOKEN") return "github"
   return "token"
 }
+
+export const packageSupportTierKey = (tier: NonNullable<CatalogPackageViewV1["ownership"]>["supportTier"]) => ({
+  "first-party": "codepuppy.ext.supportFirstParty",
+  curated: "codepuppy.ext.supportCurated",
+  community: "codepuppy.ext.supportCommunity",
+} as const)[tier]

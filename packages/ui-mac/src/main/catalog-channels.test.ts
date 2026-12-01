@@ -1052,3 +1052,13 @@ test("coherent cache publication failure is reported instead of returning a remo
     expect(result.error).toContain("cache persistence FAILED")
   } finally { fs.chmodSync(path.dirname(channelStatePath(dir)), 0o700) }
 })
+
+test("an identical mark cannot skip a queued newer durable verification", async () => {
+  const { channelVerification, recordChannelVerification } = await import("./packages-store/channel-state")
+  const first = channelVerification("trust", { sequence: 1, expires: new Date(NOW + 1000).toISOString() }, "first", NOW)
+  await recordChannelVerification(store, [first])
+  const newer = recordChannelVerification(store, [{ ...first, sequence: 2, sha256: sha256Hex("newer") }])
+  const stale = recordChannelVerification(store, [first])
+  await newer
+  await expect(stale).rejects.toThrow("R5")
+})

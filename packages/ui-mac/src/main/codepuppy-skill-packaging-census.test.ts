@@ -28,7 +28,8 @@ import { existsSync, readdirSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { describe, expect, test } from "bun:test"
 
-import rawCatalog from "../renderer/extensions/codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../../test-fixtures/catalog-v2/fixture"
+const rawCatalog = await rendererCatalogFixture()
 import { installableCatalogEntries } from "../renderer/extensions/catalog-installable-view"
 import type { Catalog } from "../renderer/extensions/catalog-types"
 import { factorySkillSources } from "./factory-skills"

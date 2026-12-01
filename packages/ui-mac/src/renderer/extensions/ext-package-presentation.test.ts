@@ -337,3 +337,11 @@ test("V2 secret help uses the package identity and bare secret ID", async () => 
   expect(packageSecretKind("package:other", "DSN")).toBe("token")
   expect(packageSecretKind("package:other", "GITHUB_PERSONAL_ACCESS_TOKEN")).toBe("token")
 })
+
+test("V2 package support tiers have localized copy in both languages", async () => {
+  const { packageSupportTierKey } = await import("./ext-package-presentation")
+  for (const tier of ["first-party", "curated", "community"] as const) {
+    expect(zh[packageSupportTierKey(tier)]).not.toContain(tier)
+    expect(en[packageSupportTierKey(tier)]).toBeString()
+  }
+})

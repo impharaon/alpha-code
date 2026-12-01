@@ -1057,7 +1057,7 @@ export async function refreshChannelCatalog(
 
   // 5) 全过 → coherent set 一次原子落缓存(doc/payload/snapshot 同写;trust 已先行持久化)。
   const fetchedAt = new Date(nowMs).toISOString()
-  writeState(userDataPath, (st) => {
+  const persisted = writeState(userDataPath, (st) => {
     st.stateVersion = Math.max(st.stateVersion ?? 1, 2) // R13 高水位:只升不降(review M1)
     st.channels = st.channels ?? {}
     st.channels[channel] = {
@@ -1067,6 +1067,7 @@ export async function refreshChannelCatalog(
       fetchedAt,
     }
   })
+  if (!persisted) return fallback("coherent cache persistence FAILED after durable verification", "security")
   return {
     source: "remote",
     channel,

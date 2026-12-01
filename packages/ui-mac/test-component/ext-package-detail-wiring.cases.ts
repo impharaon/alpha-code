@@ -15,7 +15,8 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import bundledCatalog from "../src/renderer/extensions/codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../test-fixtures/catalog-v2/fixture"
+const bundledCatalog = await rendererCatalogFixture()
 import d5OldCatalog from "../src/renderer/extensions/testvectors/d5-old-catalog.json"
 import type { CatalogPackageViewV1 } from "../src/shared/catalog-package-view"
 import type { PluginPackageV2 } from "@codepuppy/kernel"
@@ -1110,8 +1111,11 @@ describe("package detail production renderer path", () => {
     expect(card.textContent).toContain("本地化")
     const view = (harness.browseResults.at(-1) as { catalog: { packages: CatalogPackageViewV1[] } }).catalog.packages.find(item => item.catalogId === "package:renderer-ready")!
     expect(card.textContent).toContain(view.ownership!.authored)
+    expect(card.textContent).toContain(zh[({ "first-party": "codepuppy.ext.supportFirstParty", curated: "codepuppy.ext.supportCurated", community: "codepuppy.ext.supportCommunity" } as const)[view.ownership!.supportTier]])
+    expect(card.textContent).not.toContain(view.ownership!.supportTier)
     click(card)
     await waitFor(() => expect(document.querySelector("[data-package-detail]")?.textContent).toContain(view.ownership!.authored))
+    expect(document.querySelector("[data-package-detail]")?.textContent).not.toContain(view.ownership!.supportTier)
     expect(harness.installIntents).toEqual([])
   })
 })

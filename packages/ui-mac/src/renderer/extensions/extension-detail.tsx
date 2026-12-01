@@ -1,4 +1,4 @@
-import { packageSecretKind } from "./ext-package-presentation"
+import { packageSecretKind, packageSupportTierKey } from "./ext-package-presentation"
 // Extension detail page (REQ-019 T2) — the hub's second-level page, rendered in place of the list
 // when a card is clicked. Back button + Escape pop back to the list (the hub owns the Esc chain:
 // detail → list → close). Generic skeleton contract:
@@ -606,7 +606,7 @@ export function ExtensionDetail(props: {
         <Show when={view().presentation.license}><FactRow label="License">{view().presentation.license}</FactRow></Show>
         <Show when={view().presentation.runtimeDep}><FactRow label={t("codepuppy.ext.detailRuntime")}>{view().presentation.runtimeDep}</FactRow></Show>
         <Show when={view().presentation.tools?.length}><FactRow label={t("codepuppy.ext.detailTools")}>{view().presentation.tools?.join(", ")}</FactRow></Show>
-        <Show when={view().ownership}>{(ownership) => <FactRow label={t("codepuppy.ext.packageSourceHub")}>{ownership().authored} · {ownership().distributed} · {ownership().supportTier} · {ownership().curated ? t("codepuppy.ext.curatedCodePuppy") : t("codepuppy.ext.sourceCommunity")}</FactRow>}</Show>
+        <Show when={view().ownership}>{(ownership) => <FactRow label={t("codepuppy.ext.packageSourceHub")}>{ownership().authored} · {ownership().distributed} · {t(packageSupportTierKey(ownership().supportTier))} · {ownership().curated ? t("codepuppy.ext.curatedCodePuppy") : t("codepuppy.ext.sourceCommunity")}</FactRow>}</Show>
 
         <Section title={t("codepuppy.ext.packageInstallability")}>
           <FactRow label={t("codepuppy.ext.packageInstallability")}>

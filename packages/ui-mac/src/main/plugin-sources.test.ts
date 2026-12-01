@@ -11,7 +11,8 @@ import { catalogFixture } from "../../test-fixtures/catalog-v2/fixture"
 import { acceptedCatalogPackage } from "./packages-store/catalog"
 import { gunzipSync, gzipSync } from "node:zlib"
 import { join } from "node:path"
-import catalog from "../renderer/extensions/codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../../test-fixtures/catalog-v2/fixture"
+const catalog = await rendererCatalogFixture()
 import codex from "../../test-fixtures/plugin-helper/codex/provenance.json"
 import { captureStandardFixture, fixtureCommit, fixtureRoot } from "../../test-fixtures/plugin-helper/fixture"
 

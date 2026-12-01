@@ -1,4 +1,6 @@
 export const dict = {
+  "codepuppy.ext.supportFirstParty": "官方内置",
+  "codepuppy.ext.supportCurated": "官方精选",
   "codepuppy.connectorLaunch.detailsUnavailable": "暂时无法读取详情",
   "codepuppy.connectorLaunch.preparing": "正在准备（首次需要下载运行环境）",
   "codepuppy.connectorLaunch.bytes": "字节",

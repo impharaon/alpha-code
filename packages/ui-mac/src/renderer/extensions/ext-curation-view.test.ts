@@ -2,7 +2,8 @@
 import { describe, expect, test } from "bun:test"
 import { curationBlobUrl, type CurationStatus } from "../../shared/catalog-curation"
 import type { Catalog, CatalogEntry } from "./catalog-types"
-import bundledCatalog from "./codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../../../test-fixtures/catalog-v2/fixture"
+const bundledCatalog = await rendererCatalogFixture()
 import { dict as zh } from "../i18n/zh"
 import { dict as en } from "../i18n/en"
 import {
@@ -158,14 +159,14 @@ describe("词汇与折叠(v6 稿词汇表)", () => {
   })
 })
 
-// #1595 AC1:添加确认框只说一句 —— 条目取自内置目录快照(codepuppy-catalog.json,2026-10-27.2)。
+// #1595 AC1:添加确认框只说一句 —— 条目取自内置目录快照(V2 manifest 派生的显示 DTO)。
 describe("#1595 AC1 添加确认框的一句话", () => {
   const catalog = bundledCatalog as unknown as Catalog
   const entry = (id: string) => catalog.entries.find((e) => e.id === id)!
   const now = "2026-10-30T00:00:00.000Z"
 
   test("未审核的第三方连接器(mcp:fetch,official、无 curation)⇒「未经审核，装好后默认关闭」", () => {
-    expect(confirmNoteKey(entry("mcp:fetch"), catalog, now)).toBe("codepuppy.ext.confirmNoteUnreviewed")
+    expect(confirmNoteKey({ ...entry("mcp:fetch"), source: "community" }, catalog, now)).toBe("codepuppy.ext.confirmNoteUnreviewed")
     expect(zh["codepuppy.ext.confirmNoteUnreviewed"]).toBe("未经审核，装好后默认关闭")
   })
 
@@ -175,7 +176,8 @@ describe("#1595 AC1 添加确认框的一句话", () => {
   })
 
   test("已审核但声明默认关闭的条目(mcp:filesystem,curation default-disabled)⇒「装好后默认关闭」,不说「未经审核」", () => {
-    expect(confirmNoteKey(entry("mcp:filesystem"), catalog, now)).toBe("codepuppy.ext.confirmNoteDefaultOff")
+    const reviewed = { ...entry("mcp:filesystem"), source: "community" as const, curation: curation("mcp:filesystem", { activationPolicy: "default-disabled" }) }
+    expect(confirmNoteKey(reviewed, { ...catalog, entries: [reviewed] }, now)).toBe("codepuppy.ext.confirmNoteDefaultOff")
     expect(zh["codepuppy.ext.confirmNoteDefaultOff"]).toBe("装好后默认关闭")
   })
 

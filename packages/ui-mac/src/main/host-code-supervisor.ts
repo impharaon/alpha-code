@@ -103,15 +103,15 @@ export function createHostCodeSupervisor(deps: {
     if (!engine || engine.planned || failure.purpose === "automation") return Promise.resolve("existing")
     if (engine.failed) return engine.failed
     engine.failed = (async () => {
+      try {
+        const selected = deps.store.read((db) => attempts(db, failure.generation))
+        if (!(await trip(selected, failure.cause)) && !engine.clean) return "existing" as const
+      } catch {
+        denyThirdParty = true
+      }
       if (engine.clean) {
         recoveryRequired = true
         return "recovery" as const
-      }
-      try {
-        const selected = deps.store.read((db) => attempts(db, failure.generation))
-        if (!(await trip(selected, failure.cause))) return "existing" as const
-      } catch {
-        denyThirdParty = true
       }
       cleanNext = true
       return "clean-restart" as const
@@ -291,11 +291,13 @@ export function createHostCodeSupervisor(deps: {
       }
       await trip([{ pkg: Number(attempt.pkg), attempt_id: request.attemptId }], request.reason)
       // An exact import/setup failure has already been attributed; preserve that reason through the exit.
-      engine.failed = Promise.resolve("clean-restart")
-      cleanNext = true
+      const decision = engine.clean ? "recovery" : "clean-restart"
+      engine.failed = Promise.resolve(decision)
+      cleanNext = !engine.clean
+      recoveryRequired = engine.clean
       notify(
         { purpose, generation, stage: engine.ready ? "post-ready" : "pre-ready", cause: "engine-exit" },
-        "clean-restart",
+        decision,
       )
     },
     plannedStop(purpose: EnginePurpose, generation: number): Promise<void> {

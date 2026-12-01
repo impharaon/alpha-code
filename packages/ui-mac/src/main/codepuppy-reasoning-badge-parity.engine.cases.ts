@@ -151,6 +151,12 @@ async function machine(name: string, mutate?: (models: (providerID: string, id: 
     return model
   }, providers)
 
+  const explicitFile = host.injection.config.file!
+  const explicit = JSON.parse(fs.readFileSync(explicitFile, "utf8")) as { providers: InjectedProviders }
+  // Use the exact already-mutated provider image in both contributing native layers.
+  explicit.providers = providers
+  fs.writeFileSync(explicitFile, JSON.stringify(explicit))
+
   const engine = await host.start()
   running.push(engine)
   const listed = ((await engine.send("GET", "/api/model")).json?.data ?? []) as ModelV2Info[]

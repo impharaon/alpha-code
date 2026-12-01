@@ -1,3 +1,7 @@
+import { installedPackages } from "../src/main/packages-store/queries"
+import { afterAll } from "bun:test"
+import { packageStoreFixture, seedInstalledPackage } from "./package-store-fixture"
+import { closePackagesStore, initializePackagesStore, packagesStore } from "../src/main/packages-store/service"
 import { layoutPaths } from "../src/main/user-data-layout"
 import { resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "../src/main/engine-paths"
 import { normalizeEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
@@ -28,6 +32,13 @@ import { publishRuntimeTrust } from "../../ext/test/runtime-fixture"
 import { createNativeSources } from "../src/main/native-sources"
 import { sidecarNativeSources } from "../src/main/sidecar-native-sources"
 import { installEngineBuildRewrites } from "./engine-build-rewrites"
+
+const mcpLedgerRoots = new Set<string>()
+afterAll(async () => {
+  if (!mcpLedgerRoots.size) return
+  await closePackagesStore()
+  for (const root of mcpLedgerRoots) await packageStoreFixture(root).close()
+})
 
 installEngineBuildRewrites()
 
@@ -276,18 +287,6 @@ export function codepuppyEngine(options: HostOptions) {
   const key = secretFilePath(userData, "CODEPUPPY_API_KEY")
   fs.mkdirSync(path.dirname(key), { recursive: true })
   fs.writeFileSync(key, `sk-cp-${name}`, { mode: 0o600 })
-  if (options.mcpCallLog || options.mcp)
-    fs.writeFileSync(
-      layoutPaths(userData).config,
-      JSON.stringify({
-        mcp: { servers: {
-          ...(options.mcpCallLog
-            ? { probe: { type: "local", command: [process.execPath, MCP_FIXTURE], environment: { CODEPUPPY_MCP_CALL_LOG: options.mcpCallLog } } }
-            : {}),
-          ...options.mcp,
-        } },
-      }),
-    )
   fakeMainPort()
   // 真 ext:2.x 只装目录形式的本地插件,入口 server.js 的 default 导出(packages/core/src/plugin/module.ts)
   const ext = path.join(sandbox.root, `${name}-ext`)
@@ -335,7 +334,21 @@ export function codepuppyEngine(options: HostOptions) {
   const slot = { ...engineSlot(sandbox, name), configDirectory: codepuppyBootstrap().paths.engineConfigDirectory, ...(options.databasePath ? { databasePath: options.databasePath } : {}) }
   for (const [file, body] of Object.entries(options.projectFiles ?? {})) fs.writeFileSync(path.join(slot.projectDirectory, file), body)
 
+  let installedMcp = false
   const start = async (): Promise<Running> => {
+    if (!installedMcp && (options.mcpCallLog || options.mcp)) {
+      try { packagesStore(userData) }
+      catch { await closePackagesStore(); packageStoreFixture(userData); mcpLedgerRoots.add(userData) }
+      const definitions = { ...(options.mcpCallLog ? { probe: { type: "local" as const, command: [process.execPath, MCP_FIXTURE], environment: { CODEPUPPY_MCP_CALL_LOG: options.mcpCallLog } } } : {}), ...options.mcp }
+      for (const [name, leaf] of Object.entries(definitions)) {
+        if (installedPackages(userData).some(pkg => pkg.entries.some(item => item.entry.kind === "mcp" && item.hostName === name))) continue
+        await seedInstalledPackage({ id: "mcp:" + name, kind: "mcp", name, leaf }, userData)
+      }
+      writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: userData }).tables), normalizeEngineConfigDocument)
+      installedMcp = true
+    }
+    if (fs.existsSync(layoutPaths(userData).packagesDb)) initializePackagesStore(userData, path.join(userData, "data"), console.warn)
+
     await startCredentials() // T1:每一代 start 都随 start 消息带当刻的整表(围栏外 main 在场时经它)
     const { startEngine } = await import("../engine/engine-embed")
     let fetch: EngineFetch | undefined

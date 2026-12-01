@@ -301,7 +301,9 @@ export function __resetIgnoredConfigProvidersLogForTests(): void {
 function refreshConfiguredEgressDestinations(userDataPath: string) {
   const selection = endpointRouteSelection()
   try {
-    const mcpServers = tryGetCodePuppyEnvironment() || process.env.CODEPUPPY_GLOBAL_DIR ? installedMcpDestinations() : []
+    let mcpServers: ReturnType<typeof installedMcpDestinations> = []
+    try { mcpServers = installedMcpDestinations(userDataPath) }
+    catch (error) { getLogger()?.error("network egress: installed MCP destinations unavailable; remote MCP calls will be refused until ledger recovery", error) }
     const platform = (entries: Record<string, string>, prefix: string) => Object.entries(entries).flatMap(([key, url]) => {
       const destination = egressDestinationFromBaseUrl(url, `${prefix}:${key}`)
       return destination ? [destination] : []

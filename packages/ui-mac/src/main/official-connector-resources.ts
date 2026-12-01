@@ -1,6 +1,6 @@
 import type { EntryV2 } from "@codepuppy/kernel"
 import type { Staging } from "./packages-store"
-import { packagesStore } from "./packages-store/service"
+import { packagesStore, packagesStoreForRead } from "./packages-store/service"
 import { installedPackages } from "./packages-store/queries"
 import { officialConnectorName } from "./official-connector-names"
 import { writeLayerFile } from "./layer-file"
@@ -268,6 +268,7 @@ export function settleOfficialConnectorCredential(server: string, intent: "enabl
 
 /** Restore committed ciphertext before the next sidecar's credential publication and explicit image. */
 export function restoreCommittedOfficialConnectors() {
+  if (!packagesStoreForRead(desktopUserDataPath())) return []
   const root = codepuppyGlobalRoot()
   try { sweepOfficialConnectorRuntime(root) } catch { console.warn("official connector orphan runtime cleanup failed") }
   for (const pkg of installedPackages()) for (const item of pkg.entries) {

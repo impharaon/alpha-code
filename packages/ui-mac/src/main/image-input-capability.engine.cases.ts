@@ -118,6 +118,9 @@ describe("REQ-228 #1420:真引擎的 capabilities.input.image —— 直连按�
       for (const def of Object.values(providers)) for (const item of Object.values(def.models ?? {})) delete item.capabilities?.input
     }
     strip(host.content.providers as never)
+    const explicit = JSON.parse(fs.readFileSync(host.injection.config.file!, "utf8"))
+    strip(explicit.providers)
+    fs.writeFileSync(host.injection.config.file!, JSON.stringify(explicit))
     const file = host.injection.models.file
     if (file) {
       const base = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, { models?: Record<string, { capabilities?: Record<string, unknown>; modalities?: unknown }> }>

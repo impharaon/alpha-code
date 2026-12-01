@@ -1,3 +1,5 @@
+import { packageComponentId } from "./packages-store/names"
+import { installedPackages } from "./packages-store/queries"
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 // `#840` 的具名主闸:**command 组件装上之后,判据是引擎真的读它的那条路。**
 //
@@ -176,7 +178,8 @@ describe("#840 engine visibility —— 判据是引擎真的读它的那条路"
       const record = findRecordV2(root, "command", COMMAND_NAME)
       expect(record?.desiredState).toBe("enabled")
       expect(record?.configKey).toBe(`command.${COMMAND_NAME}`)
-      expect(record?.id).toBe(COMPONENT_ID)
+      expect(record?.id).toBe(packageComponentId(PACKAGE_ID, "", COMPONENT_ID))
+      expect(installedPackages()[0]!.manifest.entries[0]!.id).toBe(COMPONENT_ID)
 
       // ── 主断言:真实引擎读到了这条命令(名字/描述在列表里;模板逐字、子任务、`$ARGUMENTS` 由真跑判,见 engine.cases)──
       engineReads("present")

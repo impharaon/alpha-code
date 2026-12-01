@@ -1,4 +1,5 @@
-import { realpathSync } from "node:fs"
+import { layoutPaths } from "../user-data-layout"
+import { existsSync, realpathSync } from "node:fs"
 import { openPackagesStore, PackagesStoreError, type PackagesStore } from "./index"
 import { projectBuiltinPolicy } from "../codepuppy-builtin-policy"
 import { writeRuntimeSnapshot } from "./snapshot"
@@ -41,6 +42,13 @@ export function initializePackagesStore(userDataPath: string, pluginDataHome: st
 }
 
 export function packagesStoreDegradedReason() { return degraded }
+
+/** Empty before first install or during explicit degradation; existing truth requires recovery. */
+export function packagesStoreForRead(userDataPath: string): PackagesStore | undefined {
+  if (degraded) return
+  if ((!current || currentUserData !== userDataPath) && !existsSync(layoutPaths(userDataPath).packagesDb)) return
+  return packagesStore(userDataPath)
+}
 
 export function packagesStore(userDataPath?: string): PackagesStore {
   if (degraded) throw new PackagesStoreError(degraded.code, "扩展记录无法读取")

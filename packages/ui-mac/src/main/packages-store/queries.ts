@@ -5,14 +5,15 @@ import { decodePluginPackageV2 } from "@codepuppy/kernel"
 import { dirname, join } from "node:path"
 import { layoutPaths } from "../user-data-layout"
 import { desktopUserDataPath } from "../user-data-path"
-import { packagesStore, packagesStoreDegradedReason } from "./service"
+import { packagesStore, packagesStoreForRead, packagesStoreDegradedReason } from "./service"
 import { PackagesStoreError } from "./index"
 
 
 /** Main-only installed facts. All presentation and operations derive from the same committed rows. */
-export function installedPackages() {
-  if (packagesStoreDegradedReason()) return []
-  return packagesStore().read(db => db.prepare("SELECT * FROM packages ORDER BY pkg").all().map(row => {
+export function installedPackages(userDataPath = desktopUserDataPath()) {
+  const store = packagesStoreForRead(userDataPath)
+  if (!store) return []
+  return store.read(db => db.prepare("SELECT * FROM packages ORDER BY pkg").all().map(row => {
     const decoded = decodePluginPackageV2(JSON.parse(String(row.manifest_json)))
     if (!decoded.ok) throw new PackagesStoreError("integrity", "Installed package definition cannot be read")
     const manifest = decoded.value
@@ -20,7 +21,7 @@ export function installedPackages() {
     const grants = db.prepare("SELECT capability FROM grants WHERE pkg = ? AND manifest_digest = ? AND (capability <> 'host-code' OR source_key = ?)").all(row.pkg!, row.manifest_digest!, row.source_key!).map(item => String(item.capability))
     return { pkg: Number(row.pkg), metadata: readInstallMetadata(row.install_metadata_json), manifest, digest: String(row.manifest_digest), generation: Number(row.generation),
       scope: row.scope === "global" ? "global" as const : { project: String(row.project_path) }, scopeKey: String(row.scope_key), grants,
-      root: manifest.materialization === "copy" ? join(layoutPaths(desktopUserDataPath()).packages, String(row.content_digest).slice(7)) : String(row.link_root),
+      root: manifest.materialization === "copy" ? join(layoutPaths(userDataPath).packages, String(row.content_digest).slice(7)) : String(row.link_root),
       enabled: row.desired_state === "enabled", installedAt: String(row.installed_at), updatedAt: String(row.updated_at),
       entries: manifest.entries.map(entry => ({ entry, hostName: String(components.find(component => component.entry_id === entry.id)?.name),
         enabled: components.find(component => component.entry_id === entry.id)?.enabled === 1 })),
@@ -96,8 +97,8 @@ export function packageVersionFromRecordsV1(graph: PackageGraphV1, records: read
   return packageNodeRecord(graph, graph.root, records)?.version ?? null
 }
 
-export function installedMcpDestinations() {
-  return installedPackages().flatMap(pkg => pkg.entries.flatMap(item => {
+export function installedMcpDestinations(userDataPath = desktopUserDataPath()) {
+  return installedPackages(userDataPath).flatMap(pkg => pkg.entries.flatMap(item => {
     if (item.entry.kind !== "mcp" || item.entry.transport === "stdio") return []
     const config = pluginMcpConfig(item.entry)
     return config.type === "remote" ? [{ name: item.hostName, url: config.url }] : []

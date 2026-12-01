@@ -1,3 +1,4 @@
+import { runtimeSnapshotPath } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { canonicalJson, renderInstalledSkill, sha256Hex, type PluginPackageV2 } from "@codepuppy/kernel"
@@ -87,7 +88,7 @@ export function publishRuntimeMembership(root: string, membership: PackageAllowS
     })),
   }
   mkdirSync(root, { recursive: true })
-  writeFileAtomicSync(join(root, "runtime-snapshot.json"), JSON.stringify(snapshot))
+  writeFileAtomicSync(runtimeSnapshotPath(root), JSON.stringify(snapshot))
 }
 
 export function publishRuntimeTrust(root: string, projectPath: string, granted: boolean) {

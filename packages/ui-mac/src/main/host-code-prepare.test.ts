@@ -130,14 +130,10 @@ test.each([
   ["namespace", "unsupported.ts", "namespace Unsupported { export const value = 1 }"],
   ["parameter property", "unsupported.ts", "class Unsupported { constructor(public value: number) {} }"],
   ["JSX", "unsupported.tsx", "export default <div />"],
-  ["dependency TS", "index.ts", "export const value: number = 1"],
-  ["dependency MTS", "index.mts", "export const value: number = 1"],
   ["owned enum", "src/bad.ts", "enum Unsupported { value }"],
   ["tsconfig paths", "tsconfig.json", '{"compilerOptions":{"paths":{"source/*":["./src/*"]}}}'],
 ])("prepare rejects the %s runtime contract before evaluation", async (_name, file, source) => {
-  const capture = _name!.startsWith("dependency")
-    ? await captureWithDependency({ [file!]: source! })
-    : await captureFixture("superpowers", { [file!]: source! }, "opencode")
+  const capture = await captureFixture("superpowers", { [file!]: source! }, "opencode")
   const converted = await convertPluginTree(capture)
   await expect(
     prepareHostCode(
@@ -175,3 +171,56 @@ test("prepare materializes an in-tree symlink and preserves its bytes without ev
   )
   expect(prepared.runtime!.tree.some((node) => node.kind === "symlink")).toBe(false)
 })
+
+test("compiled dependency with dormant TypeScript and JSX source passes prepare and hashes every source member", async () => {
+  const files = {
+    "src/index.ts": "export enum Dormant { Value }",
+    "src/index.mts": "export const value: number = 1",
+    "src/view.tsx": "export default <div />",
+  }
+  const capture = await captureWithDependency(files)
+  const converted = await convertPluginTree(capture)
+  const prepared = await prepareHostCode(
+    {
+      manifest: converted.package,
+      readFile: async (path) => converted.replacements.get(path) ?? capture.readFile(path),
+    },
+    stage(),
+  )
+  expect(prepared.runtime!.tree.some((node) => node.path === "node_modules/opencode-skills-hub/dist/index.js")).toBe(
+    true,
+  )
+  for (const [file, source] of Object.entries(files)) {
+    const path = "node_modules/opencode-skills-hub/" + file
+    const bytes = new TextEncoder().encode(source)
+    expect(prepared.runtime!.tree.find((node) => node.path === path)).toMatchObject({
+      kind: "file",
+      bytes: bytes.length,
+      digest: `sha256:${sha256Hex(bytes)}`,
+    })
+    expect(await prepared.runtime!.readFile(path)).toEqual(bytes)
+  }
+})
+
+test.each(["ts", "mts", "cts", "tsx", "jsx"])(
+  "resolved plugin entry in node_modules remains incompatible when executable .%s",
+  async (extension) => {
+    const file = "index." + extension
+    const capture = await captureWithDependency({ [file]: "export const value: number = 1" })
+    const converted = await convertPluginTree(capture)
+    const manifest = {
+      ...converted.package,
+      entries: converted.package.entries.map((entry) =>
+        entry.kind === "opencode-plugin"
+          ? { ...entry, target: { kind: "file" as const, entry: "node_modules/opencode-skills-hub/" + file } }
+          : entry,
+      ),
+    }
+    await expect(
+      prepareHostCode(
+        { manifest, readFile: async (path) => converted.replacements.get(path) ?? capture.readFile(path) },
+        stage(),
+      ),
+    ).rejects.toMatchObject({ code: "abi-incompatible" })
+  },
+)

@@ -83,7 +83,7 @@ describe("模型目录(V3 + BYOK v1)的独立 immutable pin", () => {
       commit: string
       files: Array<{ path: string }>
     }
-    expect(v1.commit).toBe("1bb0924a61c916d53703267828617e30134ab48e")
+    expect(v1.commit).toBe("ddb9ed26374a1b7c88d80f49d4c7e452ed977e52")
     expect(v1.files.some((file) => file.path.includes("model-catalog"))).toBe(false)
   })
 

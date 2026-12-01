@@ -21,7 +21,6 @@ import brandMark from "../brand/brand-mark.png"
 import { ShellIcon } from "../codepuppy-ui/shell-icons"
 import { ShellRail, ShellTopbar } from "./shell-chrome"
 import { buildMarker, formatBuildIdentity, type BuildIdentity } from "../../shared/build-identity"
-import { planShowsFiveHourRow } from "../allowance-presentation"
 import { subscribeAuthState } from "../auth-recovery"
 import { accountSummary, clearAccountSummary, markAccountSummaryStale, readAccountSummary, refreshAccountSummary } from "../account-summary"
 import { markStartupTimeline } from "../startup-timeline"
@@ -347,7 +346,7 @@ export function CodePuppySidebar(props: {
   const pendingState = () => (summaryState() === "error" ? ("unavailable" as const) : ("pending" as const))
   const credits = (quota: { usedCredits: number; limitCredits: number }) =>
     `${quota.usedCredits.toLocaleString()} / ${quota.limitCredits.toLocaleString()}`
-  // PRO 不再有独立的 5 小时帽：服务端仍回 window5h，但数字与 7 日窗相同。这时不显示「5 小时额度」。
+  // 只呈现服务端实际返回的额度窗口；PRO 省略 window5h。
   const quotaRows = () => {
     const plan = activePlan()
     const loaded = summary()
@@ -364,7 +363,7 @@ export function CodePuppySidebar(props: {
       ]
     }
     return [
-      ...(planShowsFiveHourRow(plan) ? [{ label: t("codepuppy.sidebar.fiveHour"), value: credits(plan.window5h) }] : []),
+      ...(plan.window5h ? [{ label: t("codepuppy.sidebar.fiveHour"), value: credits(plan.window5h) }] : []),
       { label: t("codepuppy.sidebar.sevenDay"), value: credits(plan.window7d) },
     ]
   }
@@ -1227,8 +1226,7 @@ export function CodePuppySidebar(props: {
             {/* #1686:余额卡改用组件库「卡片 + 名称 — 值列表」;弹层外边距在 slot 上(组件不带外边距)。
                 B11:读取失败时订阅行不装「未订阅」(状态未知),与其余行一致显示 pending/错误占位。
                 REQ-146(#1194):window5h/window7d 只有订阅计划才有;未订阅时这两行显示 summary.usage 的真实用量,
-                标签随之换成「今日/7 日用量」。已订阅仍显示订阅额度窗口。PRO 的 window5h 与 window7d
-                整份相同（没有独立的 5 小时帽）时不显示「5 小时额度」。 */}
+                标签随之换成「今日/7 日用量」。已订阅只显示服务端返回的额度窗口，PRO 省略 5 小时额度。 */}
             <Card>
               <KeyValueList
                 rows={[

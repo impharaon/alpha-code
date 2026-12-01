@@ -18,7 +18,7 @@ const HOSTS: Host[] = [
   { title: "BYOK catalog adoption: envelope, version, unknown provider, option keys, bundled bootstrap (#1556)", cases: "src/main/byok-catalog-adopt.cases.ts", pass: 7, timeout: 60_000 },
   { title: "cloud dispatch gate cases run green in an isolated child process", cases: "src/main/cloud-dispatch-gate.cases.ts", pass: 6, timeout: 120_000 },
   { title: "cloud SSE reselects its destination on reconnect without losing the cursor", cases: "src/main/cloud-events-route.cases.ts", pass: 1, args: ["--max-concurrency", "2"], timeout: 15_000 },
-  { title: "cloud-ipc broadcast cases run green in an isolated child process", cases: "src/main/cloud-ipc.cases.ts", pass: 13, timeout: 120_000 },
+  { title: "cloud-ipc broadcast cases run green in an isolated child process", cases: "src/main/cloud-ipc.cases.ts", pass: 17, timeout: 120_000 },
   { title: "#420 云任务终态 → 系统通知的接线(SSE sink 与 cloud-save-run 状态查询两路,取消不通知,同终态只一次)", cases: "src/main/cloud-job-notify.cases.ts", pass: 8, timeout: 120_000 },
   { title: "purpose-keyed platform access token bundle auth flow", cases: "src/main/codepuppy-auth.cases.ts", pass: 65, timeout: 120_000 },
   { title: "cloud job action-selection cases run green in an isolated child process", cases: "src/main/codepuppy-cloud-jobs.cases.ts", pass: 21, timeout: 120_000 },

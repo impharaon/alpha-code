@@ -245,7 +245,7 @@ export type AccountPlan =
       id: string
       name: string
       status: "active"
-      window5h: AccountWindow
+      window5h?: AccountWindow
       window7d: AccountWindow
       renewsAt: string
       daysLeft: number

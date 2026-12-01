@@ -74,7 +74,6 @@ function sdkStub(): unknown {
 }
 
 // —— 四象限夹具 ————————————————————————————————————————————————
-const win5h = { usedCredits: 1234, limitCredits: 9000, resetsInMin: 87 }
 const win7d = { usedCredits: 45678, limitCredits: 120000, resetsInMin: 3210 }
 const series14 = Array.from({ length: 14 }, (_, i) => ({
   date: `2026-08-${String(17 + i).padStart(2, "0")}`,
@@ -84,7 +83,6 @@ const activePlan = {
   id: "pro-monthly",
   name: "Pro 月卡",
   status: "active" as const,
-  window5h: win5h,
   window7d: win7d,
   renewsAt: "2026-09-15",
   daysLeft: 15,
@@ -103,7 +101,7 @@ type Expected = {
 
 const CASES: Array<{ name: string; summary: AccountSummary | { error: string }; expected: Expected }> = [
   {
-    name: "已订阅+有余额:chip=计划名,两行=订阅额度窗口",
+    name: "已订阅 PRO+有余额:chip=计划名,只显示 7 日订阅额度",
     summary: { balanceFen: 99865, walletUsedFen: 135, plan: activePlan, usage, usageSeries: series14 },
     expected: {
       chip: "PRO 月卡",
@@ -111,7 +109,6 @@ const CASES: Array<{ name: string; summary: AccountSummary | { error: string }; 
       rows: {
         会员订阅: "Pro 月卡",
         可用余额: "¥998.65",
-        "5 小时额度": "1,234 / 9,000",
         "7 日额度": "45,678 / 120,000",
       },
       ctas: ["充值", "管理订阅"],
@@ -126,7 +123,6 @@ const CASES: Array<{ name: string; summary: AccountSummary | { error: string }; 
       rows: {
         会员订阅: "Pro 月卡",
         可用余额: "¥0.00",
-        "5 小时额度": "1,234 / 9,000",
         "7 日额度": "45,678 / 120,000",
       },
       ctas: ["充值", "管理订阅"],
@@ -355,6 +351,23 @@ test("PRO omitted window5h hides the 5-hour row, and 充值 opens the in-app wal
   }
 })
 
+test("a returned 5-hour window renders even when its values equal the 7-day window", async () => {
+  // Account-summary fixture above, varying only the plan and returned windows.
+  currentSummary = {
+    balanceFen: 0,
+    walletUsedFen: 0,
+    plan: { ...activePlan, id: "lite", name: "Lite", window5h: win7d },
+    usage,
+    usageSeries: series14,
+  }
+  await mount()
+  click(document.querySelector(".codepuppy-sidebar-account")!)
+  await flush()
+  const rows = readRows(document.querySelector(".codepuppy-acct-pop")!)
+  expect(rows["5 小时额度"]).toBe("45,678 / 120,000")
+  expect(rows["7 日额度"]).toBe("45,678 / 120,000")
+})
+
 for (const { name, summary, expected } of CASES) {
   test(name, async () => {
     currentSummary = summary
@@ -371,8 +384,8 @@ for (const { name, summary, expected } of CASES) {
     expect(chip?.hasAttribute("data-pro")).toBe(expected.chipPro)
 
     const rows = readRows(pop!)
-    // AC3 防回归:行数恰为 5(会员订阅/可用余额/两条额度或用量/近 14 天),不新增提示行。
-    expect(Object.keys(rows).length).toBe(5)
+    // PRO 省略 5 小时额度，恰为 4 行；无订阅仍为 5 行，不新增提示行。
+    expect(Object.keys(rows).length).toBe(expected.chipPro ? 4 : 5)
     for (const [label, value] of Object.entries(expected.rows)) {
       expect(rows[label], `行「${label}」;实际行集合 ${JSON.stringify(rows)}`).toBe(value)
     }
@@ -557,7 +570,7 @@ describe("alpha-code#1739 the account summary is refetched without a login event
     const chip = pop().querySelector(".codepuppy-acct-plan")
     expect(chip?.textContent?.trim()).toBe("PRO 月卡")
     expect(chip?.hasAttribute("data-pro")).toBe(true)
-    expect(readRows(pop())["5 小时额度"]).toBe("1,234 / 9,000")
+    expect(readRows(pop())["5 小时额度"]).toBeUndefined()
     expect(authReads).toBe(authBefore) // 没有任何登录状态的读取或事件
   })
 

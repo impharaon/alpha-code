@@ -9,15 +9,7 @@
 import type { ToolPart } from "../../../../engine-adapter/contract/v1"
 import { createMemo, createSignal, For, onMount, type JSX, Show } from "solid-js"
 import { t } from "../../../i18n"
-import { accountSummary, refreshAccountSummary } from "../../../account-summary"
-import {
-  allowanceMessageKey,
-  allowanceResetDate,
-  exhaustedWindowsFromPlan,
-  formatAllowanceReset,
-  showOverflowAction,
-  type AllowanceFacts,
-} from "../../../allowance-presentation"
+import { allowanceMessageKey, allowanceResetDate, formatAllowanceReset } from "../../../allowance-presentation"
 import { netFailureCopy } from "../../net-failure-copy"
 import { routeArtifact } from "../../artifact-workbench/renderers/registry"
 import { CopyButton } from "../../CopyButton"
@@ -911,56 +903,23 @@ function TurnErrorDevDetails(props: { row: Extract<TimelineRow, { kind: "turnErr
   )
 }
 
-function resolvedAllowance(given: AllowanceFacts | undefined): AllowanceFacts | undefined {
-  const dated = given?.resetAt !== undefined || given?.resetsInMin !== undefined
-  if (given && dated && given.windows.length > 0) return given
-  const fromPlan = exhaustedWindowsFromPlan(accountSummary()?.plan)
-  if (!fromPlan) return given
-  return {
-    windows: given && given.windows.length > 0 ? given.windows : fromPlan.windows,
-    ...(given?.resetAt ? { resetAt: given.resetAt } : {}),
-    ...(given?.resetsInMin !== undefined || fromPlan.resetsInMin !== undefined
-      ? { resetsInMin: given?.resetsInMin ?? fromPlan.resetsInMin }
-      : {}),
-    ...(given?.walletOverflowEnabled !== undefined ? { walletOverflowEnabled: given.walletOverflowEnabled } : {}),
-    ...(given?.walletOverflowAvailable !== undefined ? { walletOverflowAvailable: given.walletOverflowAvailable } : {}),
-  }
-}
-
 function AllowanceExhaustedBody(props: { row: Extract<TimelineRow, { kind: "turnError" }> }) {
   const intents = useTimelineIntents()
-  // 旧服务端的 402 没有 allowance.reset_at。过渡：再读 GET /v1/account/summary 的 resetsInMin。
-  onMount(() => {
-    const given = props.row.allowance
-    if (given?.resetAt || given?.resetsInMin !== undefined) return
-    if (typeof window.api?.account?.summary !== "function") return
-    refreshAccountSummary()
-  })
-  const facts = createMemo(() => resolvedAllowance(props.row.allowance))
   const headline = createMemo(() => {
-    const item = facts()
+    const item = props.row.allowance
     const when = item ? allowanceResetDate(item) : undefined
     const key = allowanceMessageKey(item?.windows ?? [], when !== undefined)
     if (!when) return t(key)
     return t(key, { when: formatAllowanceReset(when) })
   })
-  const recharge = () => intents.recharge
-  const overflow = () => (showOverflowAction(props.row.allowance) ? intents.enableOverflow : undefined)
   return (
     <>
       <b>{headline()}</b>
-      <Show when={recharge() || overflow()}>
+      <Show when={intents.enableOverflow}>
         <span class="a-turn-err-acts" data-codepuppy-turn-error-actions>
-          <Show when={recharge()}>
-            <button type="button" class="a-turn-err-act" onClick={() => intents.recharge?.()}>
-              {t("codepuppy.timeline.turnErrorRecharge")}
-            </button>
-          </Show>
-          <Show when={overflow()}>
-            <button type="button" class="a-turn-err-act" onClick={() => intents.enableOverflow?.()}>
-              {t("codepuppy.timeline.turnErrorEnableOverflow")}
-            </button>
-          </Show>
+          <button type="button" class="a-turn-err-act" onClick={() => intents.enableOverflow?.()}>
+            {t("codepuppy.timeline.turnErrorEnableOverflow")}
+          </button>
         </span>
       </Show>
       <TurnErrorDevDetails row={props.row} />

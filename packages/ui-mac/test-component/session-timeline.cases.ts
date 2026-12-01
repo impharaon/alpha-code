@@ -4690,7 +4690,7 @@ describe("#1588 AC3 回合错误卡:五类按错误名与状态码认,标题与�
       expect(visibleText(host)).not.toContain("换模型")
       expect(visibleText(host)).not.toContain("充值")
       expect(card(host).querySelector("[data-codepuppy-turn-error-actions]")).toBeNull()
-      const details = card(host).querySelector("details[data-codepuppy-dev-details]")!
+      const details = card(host).querySelector<HTMLDetailsElement>("details[data-codepuppy-dev-details]")!
       expect(details.querySelector("summary")!.textContent).toBe("开发者详情")
       expect(visibleText(host)).not.toContain("APIError")
       if (String(data.message).includes("route_usage_stopped")) expect(details.textContent).toContain("route_usage_stopped")
@@ -4752,7 +4752,7 @@ describe("#1588 AC3 回合错误卡:五类按错误名与状态码认,标题与�
       expect(buttons(host).map((button) => button.textContent)).toEqual(["开启余额扣费"])
       buttons(host)[0]!.click()
       expect(runtime.getIntentLog().turnErrorExits).toEqual(["overflow"])
-      const details = card(host).querySelector("details[data-codepuppy-dev-details]")!
+      const details = card(host).querySelector<HTMLDetailsElement>("details[data-codepuppy-dev-details]")!
       expect(details.open).toBe(false)
       expect(details.querySelector("summary")!.textContent).toBe("开发者详情")
     }

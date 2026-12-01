@@ -2,21 +2,16 @@ import { describe, expect, test } from "bun:test"
 import {
   allowanceMessageKey,
   allowanceResetDate,
-  exhaustedWindowsFromPlan,
   formatAllowanceReset,
-  planShowsFiveHourRow,
   platformFailureOf,
-  showOverflowAction,
 } from "./allowance-presentation"
 
 const allowance = {
   windows: ["7d"],
   reset_at: "2026-12-03T13:30:00.000Z",
   resets_in_min: 90,
-  wallet_overflow_enabled: false,
-  wallet_overflow_available: true,
   balance_fen: 0,
-  top_up_url: "https://codepuppy.cn/wallet",
+  top_up_url: "https://codepuppy.cn/account",
 }
 
 const reason = "预授权拒绝: 本周会员额度已用完 [failure_code=account_allowance_exhausted]"
@@ -37,10 +32,8 @@ describe("platform 402 failure_code is the same on the OpenAI and Anthropic wire
         windows: ["7d"],
         resetAt: "2026-12-03T13:30:00.000Z",
         resetsInMin: 90,
-        walletOverflowEnabled: false,
-        walletOverflowAvailable: true,
         balanceFen: 0,
-        topUpUrl: "https://codepuppy.cn/wallet",
+        topUpUrl: "https://codepuppy.cn/account",
       },
     }
     const carriers = [
@@ -52,7 +45,7 @@ describe("platform 402 failure_code is the same on the OpenAI and Anthropic wire
       platformFailureOf("Payment Required", openai().replace(" [failure_code=account_allowance_exhausted]", "")),
     ]
     for (const failure of carriers) expect(failure).toEqual(expected)
-    // 尾标单独在 message 里、没有 allowance 对象：仍然是额度用尽，时间改问 summary。
+    // 尾标单独在 message 里、没有 allowance 对象：仍然是额度用尽，不另取账户摘要。
     expect(platformFailureOf(reason, "")).toEqual({ code: "account_allowance_exhausted" })
   })
 
@@ -102,7 +95,7 @@ describe("platform 402 failure_code is the same on the OpenAI and Anthropic wire
   })
 })
 
-describe("allowance copy and the PRO 5-hour mirror", () => {
+describe("allowance copy and reset time", () => {
   test("reset_at is formatted in local time", () => {
     const when = new Date("2026-12-03T13:30:00.000Z")
     const pad = (value: number) => String(value).padStart(2, "0")
@@ -112,50 +105,10 @@ describe("allowance copy and the PRO 5-hour mirror", () => {
     expect(allowanceResetDate({ resetAt: "2026-12-03T13:30:00.000Z" })?.toISOString()).toBe(when.toISOString())
   })
 
-  test("resetsInMin counts forward from now when reset_at is absent", () => {
-    const now = new Date("2026-12-03T10:00:00.000Z")
-    expect(allowanceResetDate({ resetsInMin: 180 }, now)?.toISOString()).toBe("2026-12-03T13:00:00.000Z")
-  })
-
   test("message keys name the exhausted window", () => {
     expect(allowanceMessageKey(["7d"], true)).toBe("codepuppy.timeline.turnErrorAllowance7d")
     expect(allowanceMessageKey(["5h"], true)).toBe("codepuppy.timeline.turnErrorAllowance5h")
     expect(allowanceMessageKey(["5h", "7d"], true)).toBe("codepuppy.timeline.turnErrorAllowanceBoth")
     expect(allowanceMessageKey([], false)).toBe("codepuppy.timeline.turnErrorAllowancePlain")
-  })
-
-  test("overflow action follows the payload and stays available for an older server", () => {
-    expect(showOverflowAction(undefined)).toBe(true)
-    expect(showOverflowAction({ windows: ["7d"], walletOverflowAvailable: true, walletOverflowEnabled: false })).toBe(true)
-    expect(showOverflowAction({ windows: ["7d"], walletOverflowAvailable: false })).toBe(false)
-    expect(showOverflowAction({ windows: ["7d"], walletOverflowEnabled: true })).toBe(false)
-  })
-
-  test("a 5-hour window that copies the 7-day window is not its own row", () => {
-    const week = { usedCredits: 16000, limitCredits: 16000, resetsInMin: 2400 }
-    const five = { usedCredits: 400, limitCredits: 2000, resetsInMin: 40 }
-    expect(planShowsFiveHourRow({ window5h: week, window7d: week })).toBe(false)
-    expect(planShowsFiveHourRow({ window5h: five, window7d: week })).toBe(true)
-  })
-
-  test("summary fallback reports the full window and ignores a mirrored 5-hour copy", () => {
-    const week = { usedCredits: 16000, limitCredits: 16000, resetsInMin: 2400 }
-    expect(exhaustedWindowsFromPlan({ status: "active", window5h: week, window7d: week })).toEqual({
-      windows: ["7d"],
-      resetsInMin: 2400,
-    })
-    const five = { usedCredits: 2000, limitCredits: 2000, resetsInMin: 30 }
-    const seven = { usedCredits: 100, limitCredits: 3200, resetsInMin: 4000 }
-    expect(exhaustedWindowsFromPlan({ status: "active", window5h: five, window7d: seven })).toEqual({
-      windows: ["5h"],
-      resetsInMin: 30,
-    })
-    expect(
-      exhaustedWindowsFromPlan({
-        status: "active",
-        window5h: five,
-        window7d: { usedCredits: 3200, limitCredits: 3200, resetsInMin: 4000 },
-      })?.resetsInMin,
-    ).toBe(4000)
   })
 })

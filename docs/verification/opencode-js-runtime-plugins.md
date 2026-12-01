@@ -172,3 +172,39 @@ main／preload／renderer 全部构建通过。实际 main 产物中 TypeScript 
 - `52cc8965b7ef34682b1f36340672f598f5f0749d` test(desktop): cover unsettled respawn readiness waiters
 - `22375cad0cc8f46c8f8c333f16205b20e228472a` fix(runtime): settle respawns and constrain host-code recovery
 - `29becaa5b439e2cd1f9d8e5d2da33143049cd42a` fix(runtime): preserve suspend-aware startup timeout ownership
+
+## Ship Run 1：测试宿主、IPC 咽喉与实采夹具修正（2026-12-01）
+
+本轮只修 brief 列出的八组失败及同一嵌入式装载链上的旧夹具，不改生产 RuntimePluginHost、第一方 realpath 判定、保留 ID、缺授权拒绝、原生 npm/Git 托管要求或熔断阈值。brief 写作 bootstrap v2；当前冻结代码的共享常量已经为 3，因此测试引用 CODEPUPPY_BOOTSTRAP_VERSION 并补齐 interactive purpose，不把生产协议降回 v2。旧版本拒绝测试与运行快照自己的 v1 保持原样。
+
+**激活失败的实际原因**：通用 codepuppy-engine 只有在 bundledManifest 用例填写 extPlugin，普通用例中的真实 ext 因而不能通过第一方路径识别；探针既没有绑定测试 main 的授权端口，又使用 codepuppy.test / codepuppy.upstream-probe 保留 ID。修正为始终声明实际 ext 路径与清单路径（清单只有明确需要工具来源证明的用例才生成），普通探针用非保留 ID，测试 main 通过共享 test fixture 明确授予确切 realpath。第三方探针照常走生产 admit → begin → settle；未知路径继续拒绝。直接启动的 observer、retry 探针与 fanout 夹具使用同一个授权入口；没有按任意临时目录放行或给保留 ID 开例外。
+
+| 组 | 实际修正／命令（各包目录） | 结果 |
+| --- | --- | --- |
+| Bootstrap／Core | 更新四个旧 Core bootstrap 夹具与 connector-launch-generation，引用共享常量；`core: bun test test/codepuppy-project-watch.test.ts test/codepuppy-mcp-runtime.test.ts test/codepuppy-runtime-plugins.test.ts test/codepuppy-plugin-console-sovereignty.test.ts test/codepuppy-local-launch.test.ts test/codepuppy-discovery-sovereignty.test.ts test/codepuppy-config-sovereignty.test.ts` | 77 pass / 0 fail，含 Console 排除与准入／保留 ID 负向臂 |
+| 嵌入式／upstream probes | `ext: bun test`，包含上游探针、项目插件隔离与 setup-order；当前实际范围为 75 文件，非 brief 中的 68。`ui-mac: bun test src/engine-adapter/engine-cases.test.ts` | ext 1013 pass / 0 fail；适配器 11 个宿主通过，子用例共 43 项 |
+| 就绪与官方连接器 | `ui-mac: bun test src/main/connector-launch-generation.test.ts src/main/sidecar-ext-ready.test.ts src/main/official-connectors-recovery.test.ts`。官方连接器夹具按两次真实 fork 验证代号轮换；退出回调断言等待失败协调结束 | 5 pass / 0 fail |
+| IPC 咽喉 | runtime-plugins 全部经 extIpc；warning 包装递归覆盖 hostCode 命名空间、每次调用重读桥。`ext-ipc-warning.test.ts + ext-ipc-chokepoint.test.ts + runtime-plugins.test.ts` | 嵌套 warning 红例 1 fail 后修正；文件集 28 pass / 0 fail |
+| 只读文件清点 | execution-file-sites.tsv 的 metadata 所有者登记四项 lstat / realpath 包含检查；不扩大文件内容 I/O 权限。`execution-file-sites.test.ts` 随下方守卫文件集运行 | 通过，未知／重复／陈旧登记的负向臂保留 |
+| 实际重采样 | 仓根 `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts`；临时 HOME、真实 CLI 引擎与本机模型桩；输出 fixtures written，17 份 JSON 由采样器生成，未手改身份 stamp | 退出 0；fixture-identity 5 pass，15 个直接夹具消费文件合计 178 pass / 0 fail |
+| R5／时间线 | 自动化连接身份必须先由所属引擎 IPC 取得，再 await recordWorkspaceOpen；服务器选择及导航均在记录之后。结构检查只允许 R5 的这一个只读身份查询前缀，其余记录点仍先记录；时间线 fragment 恢复括号形态，保留 banner 与唯一 timeline 宿主 | project-writable-navigation、execution-file-sites、ext-ipc-chokepoint、session-timeline 文件集 24 pass；自动化真实渲染 39 pass；Hub 49 个组件子用例通过 |
+| 宿主代码安装拒绝 | package-plugin.wiring 验证 consent-required、无 components／grants、缺安装行不能启用。两项旧 chat/folder 原生代码用例也改为同样的求值前拒绝；声明式 Git／Registry 安装正例继续执行 | package-plugin 宿主 1 pass；entrypoints 五个子用例通过 |
+
+R5 一次性反向核验：把 servers.add 移回 recordWorkspaceOpen 之前，`bun test src/main/project-writable-navigation.test.ts -t 'each record point'` 为 0 pass / 1 fail；随后 scoped git restore 恢复已提交的生产顺序。未放宽现有运行时权限，也未改门控阈值。时间线的真实组件宿主耗时约 6 秒，直接使用 Bun 默认 5 秒时曾超时；以 `bun test --timeout 30000` 执行上述固定文件集全部通过，未修改测试超时或生产计时器。
+
+额外直接宿主同步：created-plugin、install-from-source、package-mcp-oauth 给既有 observer 确切授权并声明真实 ext；engine-plugin-policy 的 nativeSources 状态来自测试 main 的已授权路径，未知路径禁用，未经托管的 npm 说明符明确不执行；项目不信任与用户 deny 负向臂保留。六项策略子用例及三个直接宿主通过。无人值守用例此前只接 hub host，S17 已把名单回执移到 automation 所有的 unattendedRuns；测试传输现接生产 unattendedRuns 的 attach / acknowledge / detach，16 个无人值守子用例通过，不更改调度器或生产隔离策略。
+
+检查：五包 bun run typecheck 均通过（core 2,103 文件／2 projects，plugin 341，ext 1,431 含 cases，util 121，ui-mac 2,134 含 cases）；old-name-scan + upstream-anchors + local-gate-parity 34 pass；north-star 通过；git diff --check 通过。`affected-tests --list` 仍为 `all tests: .gate-tests changed (gate or declared global input)`，来自既有分支声明；本轮没有修改全局 test setup 或新增第四处 Core 接管。没有 push、PR、merge 或 ship。
+
+**尚未解决的额外观察**：扩大到 `src/main/engine-cases.test.ts` 后，bootstrap-launch-parity.engine.cases.ts 的记录断言实际通过（1 pass），但 afterAll 在 engine.close 等待 120 秒超时。将 mock SSE 提前停止的一次确认仍复现，已还原该尝试，没有提交超时延长、跳过或吞掉清理。该文件不在本轮指定的失败清单中，根因尚未归属；按 scope discipline 交编排器决定后续去向，不能声称整个 ship 已全绿。该扩大运行初始 19 个宿主通过、7 个失败，另外六个失败宿主已分别修正并定向通过；未重复运行整个 main 宿主表。
+
+本轮预期外规模主要是必要的实采产物：17 份 JSON，7,413 行新增／7,558 行删除（含动态 ID、时间戳、身份与真实事件内容变化）。新增共享授权夹具放在 plugin/test；超出初始点名文件的直接宿主变动均为同一准入／回执所有者变化所需。保留此前 D4 hook/tool 模型调用的独立验证缺口，本轮不冒称补齐。
+
+实现提交：
+- `cf3782a526b8456270741920067508370c46621d` test(extensions): cover warnings from nested host-code IPC
+- `d7b46216813e5e99973778404ebade2d1b804c83` test(runtime): align embedded harnesses with bootstrap and admission
+- `b3f6c305a75d6752611c747f6964771e5d5f4b60` fix(extensions): use IPC chokepoint and preserve navigation ordering
+- `eee9f039ef33811e4d1a816d93c3e653e5d5257b` test(runtime): authorize direct engine fixtures through current owners
+- `273ba13825bad8a5e6b21f1c29e02459baabe349` test(adapter): resample fixtures against S17 engine identity
+
+文档合同检查另如实记录：复用 Alpha 单仓 profile 并用 checkout-parent 映射到本 worktree，`check-docs-contract --changed-since 4d9e42e884796bae21ca57999488582680527eaa` 为 58 errors / 267 warnings。首项为 README 的配置 Project 链接缺失，本验证记录中的历史 INT-safety / INT-upstream-upgrade-readiness 引用亦因本次触碰而列为错误；本轮新段未引入这些引用。没有改写历史记录或无关文档来消红，交文档治理去向；文档合同检查不计为通过。初次未传 checkout-parent 的 repo.missing 是调用配置问题，已校正后取得上述实际扫描结果。

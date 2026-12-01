@@ -22,6 +22,7 @@ class WalletBrowserWindow {
   options: { webPreferences?: Record<string, unknown> }
   popup?: (details: { url: string }) => { action: string }
   navigate?: (event: { preventDefault: () => void }, url: string) => void
+  redirect?: WalletBrowserWindow["navigate"]
   closed?: () => void
   constructor(options: WalletBrowserWindow["options"]) {
     this.options = options
@@ -35,7 +36,10 @@ class WalletBrowserWindow {
   }
   webContents = {
     setWindowOpenHandler: (handler: NonNullable<WalletBrowserWindow["popup"]>) => { this.popup = handler },
-    on: (_event: string, handler: NonNullable<WalletBrowserWindow["navigate"]>) => { this.navigate = handler },
+    on: (event: string, handler: NonNullable<WalletBrowserWindow["navigate"]>) => {
+      if (event === "will-navigate") this.navigate = handler
+      if (event === "will-redirect") this.redirect = handler
+    },
   }
   loadURL(url: string) {
     walletLoads.push(url)
@@ -425,6 +429,18 @@ describe("wallet window security", () => {
         expect(walletLoads.length, url).toBe(loaded)
       }
       expect(opened).toEqual(["https://evil.example/pay", "https://evil.example/pay", "http://codepuppy.cn/pay", "http://codepuppy.cn/pay", "http://127.0.0.1:12345/pay", "http://127.0.0.1:12345/pay"])
+    })
+  })
+  test("wallet applies the same origin boundary to server redirects", async () => {
+    await withWeb("https://codepuppy.cn", () => {
+      const win = walletWindows[0]!
+      expect(win.redirect).toBeFunction()
+      let blocked = false
+      win.redirect!({ preventDefault: () => { blocked = true } }, "https://codepuppy.cn/login")
+      expect(blocked).toBe(false)
+      win.redirect!({ preventDefault: () => { blocked = true } }, "https://evil.example/pay")
+      expect(blocked).toBe(true)
+      expect(opened).toEqual(["https://evil.example/pay"])
     })
   })
   test("wallet allows HTTP only at the configured loopback development origin", async () => {

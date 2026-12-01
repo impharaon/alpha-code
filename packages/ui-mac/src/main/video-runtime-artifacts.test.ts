@@ -5,6 +5,7 @@ import path from "node:path"
 import { checkVideoRuntime, videoBinaryTarget, writeVideoRuntimeInventory } from "../../scripts/video-runtime-artifacts"
 import { writeVideoRuntimeFixture } from "./fixtures/video/runtime"
 import licences from "../../resources/video-runtime/licenses.json"
+import { VIDEO_RUNTIME_BUILD_DIR } from "../../scripts/target-arch"
 
 // Integration layer: filesystem inventory wiring. Real header clips from the
 // locked builds are documented beside the fixtures; no synthetic PE/Mach-O.
@@ -15,6 +16,27 @@ const fixtures = path.join(import.meta.dir, "fixtures/video/native-headers")
 async function bundle(target: "darwin-arm64" | "win32-x64") {
   return writeVideoRuntimeFixture(path.join(root, target), target)
 }
+
+test("production extraResources explicitly copies video node_modules through electron-builder", async () => {
+  const { getConfig } = await import("../../electron-builder.config")
+  const entries = getConfig("prod").extraResources
+  if (!Array.isArray(entries)) throw Error("missing resources")
+  const prefix = VIDEO_RUNTIME_BUILD_DIR + "/${os}-${arch}/"
+  expect(entries).toContainEqual({ from: prefix + "node_modules/", to: "video-mcp/node_modules/" })
+  const source = path.join(root, "copy-source")
+  const destination = path.join(root, "copy-resources")
+  const native = "node_modules/@fugood/node-whisper-darwin-arm64/index.node"
+  await mkdir(path.dirname(path.join(source, native)), { recursive: true })
+  // Same captured native header as the inventory fixtures; no native code is executed.
+  await copyFile(path.join(fixtures, "darwin-arm64.bin"), path.join(source, native))
+  const builder = Bun.resolveSync("electron-builder", path.join(import.meta.dir, "../.."))
+  const copier = await import(Bun.resolveSync("app-builder-lib/out/fileMatcher.js", path.dirname(builder)))
+  const matchers = entries.flatMap((entry) => typeof entry !== "string" && entry.from.startsWith(prefix)
+    ? [new copier.FileMatcher(path.join(source, entry.from.slice(prefix.length)), path.join(destination, entry.to), (value: string) => value, entry.filter)]
+    : [])
+  await copier.copyFiles(matchers)
+  expect(await readFile(path.join(destination, "video-mcp", native))).toEqual(await readFile(path.join(source, native)))
+})
 
 test("native inventory rejects a real wrong-platform header even when the content digest is current", async () => {
   expect(videoBinaryTarget(await readFile(path.join(fixtures, "darwin-arm64.bin")))).toBe("darwin-arm64")

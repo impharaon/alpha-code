@@ -151,6 +151,10 @@ const getBase = (appId: string): Configuration => ({
       to: "video-mcp/",
     },
     {
+      from: VIDEO_RUNTIME_BUILD_DIR + "/${os}-${arch}/node_modules/",
+      to: "video-mcp/node_modules/",
+    },
+    {
       from: "resources/pinned-files.json",
       to: "pinned-files.json",
     },

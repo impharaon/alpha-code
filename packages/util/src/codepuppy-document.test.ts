@@ -1,7 +1,16 @@
 import { describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
 import { isDocumentRuntimeState, isDocumentRuntimeVerifyTask, isDocumentRuntimeVerifyReceipt, sameDocumentVerifyRef } from "./codepuppy-document.js"
 const task = { taskId: "task-1", sidecarGeneration: 1, registrationId: "registration-1", location: { directory: "/workspace" }, pinId: "libreoffice/darwin-arm64/26.8.3", pinSha256: "a".repeat(64), kind: "libreoffice", runtimeRoot: "/state/candidate", jobRoot: "/state/jobs/one" }
 describe("document runtime", () => {
+  test("Node can load the source contract through workspace exports", () => {
+    const result = spawnSync("node", ["--input-type=module", "--eval", 'import { isDocumentRuntimeState } from "@opencode/util/codepuppy-document"; if (!isDocumentRuntimeState({ phase: "ready", version: "26.8.3", executable: "/runtime/bin/python3" })) process.exit(1)'], {
+      cwd: new URL("..", import.meta.url),
+      encoding: "utf8",
+    })
+    expect(result.stderr).not.toContain("ERR_")
+    expect(result.status).toBe(0)
+  })
   test("validates pure task and completion data without accepting malformed identity/results", () => {
     expect(isDocumentRuntimeVerifyTask(task)).toBe(true)
     const receipt = { ...task, status: "completed", version: "26.8.3", pdfPath: "/state/jobs/one/control.pdf", pdfSha256: "b".repeat(64), pageCount: 2 }

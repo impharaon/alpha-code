@@ -1,7 +1,8 @@
 import { Schema } from "effect"
 import type { Location } from "../../schema/src/location.js"
-import type { ConnectorLaunchFailure } from "./codepuppy-connector-launch.js"
-import { isConnectorLaunchFailure } from "./codepuppy-connector-launch.js"
+// Package exports let Node ESM load source during electron-vite config resolution without remapping .js to .ts.
+import type { ConnectorLaunchFailure } from "@opencode/util/codepuppy-connector-launch"
+import { isConnectorLaunchFailure } from "@opencode/util/codepuppy-connector-launch"
 import type { PinnedFileId } from "./codepuppy-pinned-files.js"
 
 export type DocumentRuntimeState =

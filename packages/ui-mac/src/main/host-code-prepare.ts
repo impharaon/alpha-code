@@ -62,7 +62,7 @@ export async function prepareHostCode(
     }
     writeFileSync(destination, readFileSync(actual))
   }
-  const materialize = (directory: string, ancestry: readonly string[] = []) => {
+  const materialize = (directory: string, ancestry: readonly string[] = [root]) => {
     for (const item of readdirSync(directory, { withFileTypes: true })) {
       const file = join(directory, item.name)
       const actual = realpathSync(file)

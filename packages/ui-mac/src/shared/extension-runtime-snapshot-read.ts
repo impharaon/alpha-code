@@ -32,15 +32,18 @@ export function watchRuntimeSnapshot(root: string, changed: () => void, log: (li
   const file = runtimeSnapshotPath(root)
   let revision = readRuntimeSnapshot(root)?.revision ?? -1
   try {
-    const watcher = watch(dirname(file), { persistent: false }, (_event, name) => {
-      if (name !== null && String(name) !== file.slice(dirname(file).length + 1)) return
+    const refresh = () => {
       const next = readRuntimeSnapshot(root)
       if (!next || next.revision <= revision) return
       revision = next.revision
       changed()
-    })
+    }
+    // Atomic replacements may be coalesced under the temporary filename. Revision is the filter.
+    const watcher = watch(dirname(file), { persistent: false }, refresh)
+    // Catch a commit between the initial read and the native subscription becoming active.
+    const catchup = setImmediate(refresh)
     watcher.on("error", (cause) => log(`Package snapshot watcher stopped: ${cause.message}`))
-    return () => watcher.close()
+    return () => { clearImmediate(catchup); watcher.close() }
   } catch (cause) {
     log(`Cannot watch package snapshot: ${cause instanceof Error ? cause.message : String(cause)}`)
     return () => {}

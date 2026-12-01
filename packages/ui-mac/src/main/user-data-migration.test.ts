@@ -156,8 +156,9 @@ test("source symlink outside the eligible root fails honestly and never writes s
   expect(existsSync(migrationMarker(input.userData, "user-data"))).toBe(false)
 })
 
-// Integration: use the installed settings image from preparePluginSettings and its actual strict reader.
-test("package settings references and dataHome remain accepted by the strict installed-settings decoder", () => {
+// Historical artifacts are no longer migration inputs; their references stay untouched.
+// Runtime readers consume the new snapshot, never this retired directory.
+test("retired package settings are not rewritten or admitted by the snapshot reader", () => {
   for (const withDataHome of [true, false]) {
     const input = fixture()
     put(join(input.legacyUserData, "codepuppy-auth.json"), "opaque encrypted sentinel")
@@ -166,9 +167,10 @@ test("package settings references and dataHome remain accepted by the strict ins
     expect(validInstalledPluginSettings(settings)).toBe(withDataHome)
     put(file, JSON.stringify(settings))
     finishUserDataMigration({ ...input, migration: prepareUserDataMigration(input) })
-    const result = readInstalledPluginSettings(input.globalRoot, "bundle--settings")
-    expect(result).toEqual({ ...settings, dataHome: input.dataHome, secretRefs: { private: `{file:${join(input.userData, "codepuppy-secrets", "TOKEN")}}` } })
-    expect(validInstalledPluginSettings(JSON.parse(readFileSync(file, "utf8")))).toBe(true)
+    const result = JSON.parse(readFileSync(file, "utf8"))
+    expect(result).toEqual(settings)
+    expect(readInstalledPluginSettings(input.globalRoot, "bundle--settings")).toBeUndefined()
+    expect(validInstalledPluginSettings(result)).toBe(withDataHome)
   }
 })
 

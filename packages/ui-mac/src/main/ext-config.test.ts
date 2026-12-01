@@ -171,14 +171,14 @@ describe("validateProviderInput — #1392: address admission is the egress class
 describe("readConfiguredProviderKeys — AC7: classification only, the value never comes back", () => {
   test("marker / legacy plaintext / {file:} / {env:} → keychain-marker / legacy-plaintext / user-ref / user-ref; absent / blank / non-string → not in the map", () => {
     writeCodePuppyConfig({
-      provider: {
-        marked: { options: { apiKey: PROVIDER_KEYCHAIN_MARKER } },
-        legacy: { options: { apiKey: "legacy-plain-value-Ab12" } },
-        fileRef: { options: { apiKey: "{file:/tmp/x}" } },
-        envRef: { options: { apiKey: "{env:MY_VAR}" } },
-        bare: { options: { baseURL: "https://x.invalid/v1" } },
-        blank: { options: { apiKey: "   " } },
-        nonString: { options: { apiKey: 42 } },
+      providers: {
+        marked: { settings: { apiKey: PROVIDER_KEYCHAIN_MARKER } },
+        legacy: { settings: { apiKey: "legacy-plain-value-Ab12" } },
+        fileRef: { settings: { apiKey: "{file:/tmp/x}" } },
+        envRef: { settings: { apiKey: "{env:MY_VAR}" } },
+        bare: { settings: { baseURL: "https://x.invalid/v1" } },
+        blank: { settings: { apiKey: "   " } },
+        nonString: { settings: { apiKey: 42 } },
         noOptions: {},
       },
     })
@@ -194,7 +194,7 @@ describe("readConfiguredProviderKeys — AC7: classification only, the value nev
   })
 
   test("only the owned user config supplies provider key classification; a standalone config stays separate", () => {
-    writeCodePuppyConfig({ provider: { a: { options: { apiKey: PROVIDER_KEYCHAIN_MARKER } } } })
+    writeCodePuppyConfig({ providers: { a: { settings: { apiKey: PROVIDER_KEYCHAIN_MARKER } } } })
     fs.writeFileSync(
       path.join(tmp, "opencode.json"),
       JSON.stringify({

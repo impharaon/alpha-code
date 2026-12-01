@@ -42,7 +42,7 @@ import { lookupCodePuppyConnectionHandlerV1, CODEPUPPY_CONNECTION_HANDLERS_V1 } 
 import { canonicalJson, sha256Hex } from "./ext-manifest-v2"
 
 const ATTEMPT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
-const PAYLOAD_TIMEOUT_MS = 8000
+export const PACKAGE_FETCH_TIMEOUT_MS = 8000
 
 const ACTION_BY_REASON = {
   "package-compatible": { kind: "install", enabled: true },
@@ -650,7 +650,7 @@ export async function fetchPackagePayload(
   if (!aggregate && ref.bytes > HOST_EXTENSION_PACKAGE_LIMITS_V1.maxPayloadBytes)
     throw new Error("package payload exceeds host limit")
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), PAYLOAD_TIMEOUT_MS)
+  const timer = setTimeout(() => controller.abort(), PACKAGE_FETCH_TIMEOUT_MS)
   try {
     const response = await fetchImpl(ref.url, {
       signal: controller.signal,

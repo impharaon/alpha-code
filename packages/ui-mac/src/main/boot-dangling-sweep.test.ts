@@ -1,3 +1,4 @@
+import { layoutPaths } from "./user-data-layout"
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
@@ -31,7 +32,7 @@ beforeEach(() => {
   process.env.CODEPUPPY_GLOBAL_DIR = codepuppyGlobal
   process.env.CODEPUPPY_OPENCODE_HOME = join(temporary, "opencode-home")
   process.env.OPENCODE_CONFIG_DIR = join(temporary, "xdg")
-  configureMainEngineStorage(join(temporary, "xdg"), join(temporary, "xdg"))
+  configureMainEngineStorage(userData, join(temporary, "xdg"))
 })
 
 afterEach(() => {
@@ -44,8 +45,8 @@ afterEach(() => {
 
 test("OPENCODE_TEST_ONBOARDING=1 still strips confirmed-absent guarded {file:} refs at boot", () => {
   process.env.OPENCODE_TEST_ONBOARDING = "1"
-  const gone = join(userData, "codepuppy-mcp-secrets", "demo", "GONE")
-  const target = join(codepuppyGlobal, "codepuppy.jsonc")
+  const gone = join(layoutPaths(userData).mcpSecrets, "demo", "GONE")
+  const target = layoutPaths(userData).config
   mkdirSync(dirname(gone), { recursive: true })
   writeFileSync(
     target,
@@ -77,7 +78,7 @@ test("OPENCODE_TEST_ONBOARDING=1 still strips confirmed-absent guarded {file:} r
 
 test("boot enforcement gap from an unparseable dangling-shaped config still surfaces", () => {
   process.env.OPENCODE_TEST_ONBOARDING = "1"
-  const target = join(codepuppyGlobal, "codepuppy.jsonc")
+  const target = layoutPaths(userData).config
   writeFileSync(target, `{ "plugin": ["/abs/gone.js"], `)
 
   const errors: string[] = []

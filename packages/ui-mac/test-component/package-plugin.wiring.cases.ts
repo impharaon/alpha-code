@@ -247,7 +247,7 @@ test("对照:同一个包去掉 plugin 组件后照常装成 —— 四个 profi
   fixture = pluginKitFixture({ withoutPlugin: true })
   const { result } = await install("plugin-kit-without-plugin")
   expect(result).toMatchObject({ ok: true, kind: "agent", name: "plugin-kit-root" })
-  expect((result as { installed: string[] }).installed.sort()).toEqual(
+  expect(ledger.store.read(db => db.prepare("SELECT entry_id FROM components ORDER BY entry_id").all().map(row => String(row.entry_id)))).toEqual(
     [ROOT_AGENT_ID, LEAF_SKILL_ID, LEAF_MCP_LOCAL_ID, LEAF_MCP_REMOTE_ID].sort(),
   )
 

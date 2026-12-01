@@ -1,3 +1,4 @@
+import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 // REQ-234 `#1529`(基线 §2.6):main 是重载的请求方与记录方 —— generation 记录、sidecar ready 时重发、报告决定「待重载」原因。
 import { describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -109,6 +110,7 @@ describe("reload-coordinator", () => {
   // plugin-entrypoints.engine:已装技能 15 s 都不出现)。所以重载请求发出那一刻,显式文件必须已经是盘上输入的合成结果。
   test("发出重载请求时,显式文件已按盘上的输入重写(不等监听的去抖)", () => {
     const dir = mkdtempSync(join(tmpdir(), "reload-explicit-"))
+    configureMainEngineStorage(dir, join(dir, "engine-config"))
     const root = join(dir, "env", "dev")
     mkdirSync(root, { recursive: true })
     const userConfig = join(root, "codepuppy.jsonc")

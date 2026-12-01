@@ -1,3 +1,4 @@
+import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 import { officialConnectorName } from "./official-connector-names"
 import { officialConnectorGeneration, officialConnectorConfig } from "./official-connector-resources"
 import { pluginMcpLoopback } from "@opencode/util/codepuppy-plugin-mcp"
@@ -134,7 +135,7 @@ function roundInputs(name: string, enabled: boolean, graph: PackageGraphV1 | und
     allowSet: readPackageAllowSet(root),
     leaf: taken(() => ({ ok: true as const, value: official ? officialConnectorConfig(root, official.name, official.version, name).config : installed && entry?.kind === "mcp" ? packageMcpDefinition(deps.userDataPath(), installed.pkg, entry, name, deps.directory()) : undefined })),
     userConfig: taken(() => {
-      const file = graph?.effect ? join(graph.effect.projectPath, ".codepuppy", "codepuppy.jsonc") : mcpPluginTargetPath()
+      const file = graph?.effect ? join(graph.effect.projectPath, PROJECT_HIDDEN_DIR, "codepuppy.jsonc") : mcpPluginTargetPath()
       if (graph?.effect && existsSync(file)) {
         const owned = readFileSync(file, "utf8").match(/^\/\/ codepuppy-packages:([^\r\n]*)\r?\n/m)
         if (owned && (JSON.parse(owned[1]!) as string[]).includes(name)) return undefined

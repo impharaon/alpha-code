@@ -53,7 +53,7 @@ const policyDoc = join(policyDir, `${"a".repeat(64)}.json`)
 /** OPENCODE_CONFIG_DIR exported elsewhere: the engine's global config directory is not the XDG one, both are protected. */
 const cfgDir = join(home, "cfg-dir", "opencode")
 /** CF-6 is itself a symlink into the workspace: its real target must be protected too. */
-const linkedTarget = join(ws, "linked-connections")
+const linkedTarget = join(ws, "linked-launchers")
 const ops = join(run, "config-fence-ops")
 let addon = ""
 let plan: ProcessFencePlan
@@ -65,6 +65,10 @@ function build() {
     mkdirSync(join(path, ".."), { recursive: true })
     writeFileSync(path, text)
   }
+  mkdirSync(userData, { recursive: true })
+  mkdirSync(linkedTarget, { recursive: true })
+  mkdirSync(join(paths.connectorLaunchers, ".."), { recursive: true })
+  symlinkSync(linkedTarget, paths.connectorLaunchers)
   put(join(env, "codepuppy.jsonc"), '{ "mcp": {} }\n')
   put(join(state, "cas", "blob"), "cas\n")
   put(paths.auth, JSON.stringify({ v: 1, enc: "fixture-ciphertext" }))
@@ -84,7 +88,6 @@ function build() {
   put(join(userData, "state", "ui", "opencode.global.dat"), "{}\n")
   put(join(userData, "other.txt"), "other\n")
   put(join(linkedTarget, "record.json"), "{}\n")
-  symlinkSync(linkedTarget, join(userData, "codepuppy-connections"))
   put(join(xdgConfig, "opencode.json"), "{}\n")
   put(join(cfgDir, "opencode.json"), "{}\n")
   put(join(home, "opencode.json"), "{}\n")
@@ -145,7 +148,7 @@ function matrix() {
     ["cf4", "file", join(userData, "credentials", "codepuppy.env")],
     ["cf5", "file", join(userData, "cache", "endpoints-discovered.json")],
     ["cf5-discovered", "create", join(userData, "cache", "models", "discovered-next.json")],
-    ["cf6-via-link", "file", join(userData, "codepuppy-connections", "record.json")],
+    ["cf6-via-link", "file", join(paths.connectorLaunchers, "record.json")],
     ["cf6-target-record", "file", join(linkedTarget, "record.json")],
     ["cf6-target-dir", "dir", linkedTarget],
     ["cf7-settings", "file", join(userData, "settings.json")],

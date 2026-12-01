@@ -240,8 +240,10 @@ export function readConfiguredProviderKeys(): Map<string, ProviderKeyKind> {
   for (const target of providerReadPaths()) {
     try {
       if (!fs.existsSync(target)) continue
-      const parsed = parse(fs.readFileSync(target, "utf8")) as { provider?: Record<string, unknown> } | undefined
-      const prov = parsed?.provider
+      const parsed = parse(fs.readFileSync(target, "utf8")) as { providers?: Record<string, { settings?: { apiKey?: unknown } }>; provider?: Record<string, { options?: { apiKey?: unknown } }> } | undefined
+      const prov = target === codepuppyJsoncPath()
+        ? Object.fromEntries(Object.entries(parsed?.providers ?? {}).map(([id, value]) => [id, { options: value.settings }]))
+        : parsed?.provider
       if (prov && typeof prov === "object") {
         for (const [id, def] of Object.entries(prov)) {
           if (out.has(id)) continue

@@ -1,3 +1,4 @@
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
@@ -48,13 +49,15 @@ const { registerExtIpcHandlers } = await import("./ext-ipc")
 const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
 
 describe("plugin folder picker — CODEPUPPY_OPEN_DIR (#1850)", () => {
+  let ledger: ReturnType<typeof packageStoreFixture> | undefined
   const saved = { open: process.env.CODEPUPPY_OPEN_DIR, global: process.env.CODEPUPPY_GLOBAL_DIR }
   beforeEach(() => {
     userDataPath = mkdtempSync(join(tmpdir(), "ext-ipc-"))
     delete process.env.CODEPUPPY_GLOBAL_DIR
     __resetCodePuppyEnvironmentForTests()
   })
-  afterEach(() => {
+  afterEach(async () => {
+    await ledger?.close()
     for (const [name, value] of [["CODEPUPPY_OPEN_DIR", saved.open], ["CODEPUPPY_GLOBAL_DIR", saved.global]] as const) {
       if (value === undefined) delete process.env[name]
       else process.env[name] = value
@@ -66,7 +69,8 @@ describe("plugin folder picker — CODEPUPPY_OPEN_DIR (#1850)", () => {
   })
 
   const pickFolder = async (packaged: boolean) => {
-    initCodePuppyEnvironment({ userDataPath: userDataPath + "/userData", isPackaged: packaged, channel: "dev", appDataDir: userDataPath, baseRoot: join(userDataPath, "codepuppy-state"), homeDir: join(userDataPath, "home") })
+    initCodePuppyEnvironment({ userDataPath, isPackaged: packaged, channel: "dev", appDataDir: userDataPath })
+    ledger = packageStoreFixture(userDataPath)
     registerExtIpcHandlers(userDataPath, "dev", async () => { throw new Error("no engine in this unit") }, join(userDataPath, "home"), undefined, async () => undefined)
     const folder = join(userDataPath, "planted")
     mkdirSync(folder)

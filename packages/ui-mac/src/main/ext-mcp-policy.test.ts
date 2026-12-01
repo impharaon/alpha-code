@@ -1,3 +1,5 @@
+import { installCustomMcp } from "./packages-store/custom"
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
 // REQ-133 + REQ-135:MCP 写盘策略闸口 —— Alpha Office 固定命令与社区 Excel 退役。
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
@@ -7,8 +9,9 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { WORKSPACE_MARKER, codepuppyOfficeInstallCommand } from "../shared/office-advisories"
 import { aggregateFilesDigest } from "./ext-manifest-v2"
-import { BUNDLED_OFFICE_SERVER_PATH, applyMcpWritePolicy, bundledOfficeServerDigest, officeRuntimeReadiness, persistMcpWithPolicy } from "./ext-mcp-policy"
+import { BUNDLED_OFFICE_SERVER_PATH, applyMcpWritePolicy, bundledOfficeServerDigest, officeRuntimeReadiness } from "./ext-mcp-policy"
 
+let ledger: ReturnType<typeof packageStoreFixture>
 let tmp: string
 let prevWorkspace: string | undefined
 let prevGlobal: string | undefined
@@ -18,10 +21,11 @@ beforeEach(() => {
   prevWorkspace = process.env.CODEPUPPY_USER_WORKSPACE_DIR
   prevGlobal = process.env.CODEPUPPY_GLOBAL_DIR
   process.env.CODEPUPPY_USER_WORKSPACE_DIR = path.join(tmp, "Alpha")
-  process.env.CODEPUPPY_GLOBAL_DIR = path.join(tmp, "dot-codepuppy")
+  ledger = packageStoreFixture(tmp)
 })
 
-afterEach(() => {
+afterEach(async () => {
+  await ledger.close()
   if (prevWorkspace === undefined) delete process.env.CODEPUPPY_USER_WORKSPACE_DIR
   else process.env.CODEPUPPY_USER_WORKSPACE_DIR = prevWorkspace
   if (prevGlobal === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
@@ -37,8 +41,8 @@ describe("persistMcpWithPolicy — REQ-135 community Excel retirement", () => {
     ["renamed-sheets", ["uv", "run", "-wexcel-mcp-server==0.1.8", "server.py"]],
     ["renamed-sheets", ["uv", "run", "-qwexcel-mcp-server==0.1.8", "server.py"]],
     ["renamed-sheets", ["uv", "run", "--with", " excel-mcp-server==0.1.8 ", "server.py"]],
-  ])("retired community Excel is denied by direct or renamed package identity (%s)", (name, command) => {
-    expect(persistMcpWithPolicy(name, { type: "local", command }).ok).toBe(false)
+  ])("retired community Excel is denied by direct or renamed package identity (%s)", async (name, command) => {
+    expect((await installCustomMcp(tmp, name, { type: "local", command }, [])).ok).toBe(false)
     expect(fs.existsSync(path.join(tmp, "dot-codepuppy", "codepuppy.jsonc"))).toBe(false)
     expect(fs.existsSync(path.join(tmp, "Alpha", "excel-workspace"))).toBe(false)
   })
@@ -64,7 +68,7 @@ describe("persistMcpWithPolicy — REQ-133 Alpha Office workspace sandbox", () =
       type: "local",
       command: codepuppyOfficeInstallCommand("word"),
     } as Record<string, unknown>
-    const result = persistMcpWithPolicy("codepuppy-word", server)
+    const result = applyMcpWritePolicy("codepuppy-word", server)
     expect(result.ok).toBe(true)
     const command = server.command as string[]
     expect(command.at(-1)).toBe(WORKSPACE_MARKER)
@@ -72,7 +76,7 @@ describe("persistMcpWithPolicy — REQ-133 Alpha Office workspace sandbox", () =
   })
 
   test("remote configs fail closed; a concrete or missing workspace argument is replaced by the marker (card tokens are not consumed, #1564)", () => {
-    expect(persistMcpWithPolicy("codepuppy-word", { type: "remote", url: "http://127.0.0.1/mcp" }).ok).toBe(false)
+    expect(applyMcpWritePolicy("codepuppy-word", { type: "remote", url: "http://127.0.0.1/mcp" }).ok).toBe(false)
     const workspace = path.join(tmp, "project")
     fs.mkdirSync(workspace)
     const concrete = {

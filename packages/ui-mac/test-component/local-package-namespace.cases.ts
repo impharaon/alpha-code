@@ -215,11 +215,13 @@ test("只读列表通道:装成之后的 `origin` 来自 child record,不是从 
   const entry = listed.packages[0]!
   expect(entry.packageId).toBe(CATALOG_ENVELOPE_ID)
   expect(entry.version).toBe("1.0.0")
-  expect(entry.rootComponentName).toBe("namespace-fixture")
+  expect(entry.rootComponentName).toBe("c114ea0478481916101aa272eb0875b3")
   expect(entry.origin).toBe("catalog")
-  expect(entry.desiredState).toBe("disabled")
+  // Package intent and the manually disabled MCP component are distinct ledger states.
+  expect(entry.desiredState).toBe("enabled")
   expect(entry.components).toEqual([
-    { componentId: "mcp:namespace-fixture", kind: "mcp", name: "namespace-fixture", required: true, desiredState: "disabled" },
+    { componentId: CATALOG_ENVELOPE_ID, kind: "bundle", name: "c114ea0478481916101aa272eb0875b3", required: true, desiredState: "enabled" },
+    { componentId: "component:d5b447b6e434c9a218471c5629ed4ee8", kind: "mcp", name: "namespace-fixture", required: true, desiredState: "disabled" },
   ])
   // 安全投影:无绝对路径、无 owner token(claims 的 owner 里带着别的包的 id)、无 envelopeDigest。
   const wire = JSON.stringify(listed)
@@ -227,9 +229,8 @@ test("只读列表通道:装成之后的 `origin` 来自 child record,不是从 
   expect(wire).not.toContain(tmp)
   expect(wire).not.toContain("bundle:")
   expect(wire).not.toContain("owners")
-  // `#784`:catalog 包的图没有 `displayName`(那个字段本期只由本地插件包填)⇒ 这里恒 `null`,
-  // 呈现层据此回退到 root 组件名。**这一栏只管显示**:上面那条 `origin` 断言才是来源的答案。
-  expect(entry.displayName).toBeNull()
+  expect(entry.displayName).toBe("Namespace Fixture")
+  expect(entry.source).toEqual({ kind: "catalog" })
   expect(Object.keys(entry).sort()).toEqual([
     "components",
     "desiredState",
@@ -238,6 +239,7 @@ test("只读列表通道:装成之后的 `origin` 来自 child record,不是从 
     "origin",
     "packageId",
     "rootComponentName",
+    "source",
     "version",
   ])
 })

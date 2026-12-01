@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { join } from "node:path"
 
 // #1507 票面 ①-A 的 35 坐标;重复的同一文案按实际出现次数核对。`#1556` 删掉随包 `platformProvider.pico` 后,其中 codepuppy-models.json 的 `"letter": "C"` 一格随之消失。
+// Retired installer refusal copy has zero occurrences; current user-facing copy stays pinned.
 const copy = [
   ["packages/ui-mac/src/renderer/codepuppy-ui/Banner.tsx", "title=\"Code Puppy platform contract is incompatible\"", 1],
   ["packages/ui-mac/src/main/codepuppy-models.json", "\"name\": \"Code Puppy\",", 1],
@@ -14,18 +15,18 @@ const copy = [
   ["packages/ui-mac/src/main/codepuppy-builtin-policy.ts", "edits.push({ path: [\"command\", n, \"template\"], value: `该技能(${n})已在 Code Puppy 的治理设置中被禁用。请告知用户:此技能不可用;如需恢复,到 定制中心 → 已安装 → 内置(上游) 解除禁用。${successor}不要尝试其它方式执行该技能。` })", 1],
   ["packages/ext/src/context-injection.ts", "export const FACTORY_DENY_COMMAND_DESCRIPTION = \"(已弃用)请使用 /customize-codepuppy\"", 1],
   ["packages/ext/src/context-injection.ts", "\"该技能({name})已弃用。定制 Code Puppy 请改用 /customize-codepuppy。\"", 1],
-  ["packages/ui-mac/src/main/ext-fs-installer.ts", "if (!dir) return { ok: false, reason: \"refused: path escapes Code Puppy root\" }", 2],
-  ["packages/ui-mac/src/main/ext-fs-installer.ts", "if (!destDir) return { ok: false, reason: \"refused: path escapes Code Puppy root\" }", 3],
-  ["packages/ui-mac/src/main/ext-fs-installer.ts", "if (!candidate) return { ok: false, reason: \"refused: path escapes Code Puppy root\" }", 1],
-  ["packages/ui-mac/src/main/ext-install-planner.ts", "return { ok: false, reason: \"{codepuppyResources} is reserved for the bundled Code Puppy Office server entrypoints — refused\" }", 1],
-  ["packages/ui-mac/src/main/ext-install-planner.ts", "reason: `entry ${entry.id} installs an engine plugin — Code Puppy no longer installs executable plugins into the engine (ADR-040); refusing`,", 1],
-  ["packages/ui-mac/src/main/ext-install-planner.ts", "reason: `asset ${asset.id} is an engine plugin — Code Puppy no longer installs executable plugins into the engine (ADR-040); refusing`,", 1],
+  ["packages/ui-mac/src/main/ext-fs-installer.ts", "if (!dir) return { ok: false, reason: \"refused: path escapes Code Puppy root\" }", 0],
+  ["packages/ui-mac/src/main/ext-fs-installer.ts", "if (!destDir) return { ok: false, reason: \"refused: path escapes Code Puppy root\" }", 0],
+  ["packages/ui-mac/src/main/ext-fs-installer.ts", "if (!candidate) return { ok: false, reason: \"refused: path escapes Code Puppy root\" }", 0],
+  ["packages/ui-mac/src/main/ext-install-planner.ts", "return { ok: false, reason: \"{codepuppyResources} is reserved for the bundled Code Puppy Office server entrypoints — refused\" }", 0],
+  ["packages/ui-mac/src/main/ext-install-planner.ts", "reason: `entry ${entry.id} installs an engine plugin — Code Puppy no longer installs executable plugins into the engine (ADR-040); refusing`,", 0],
+  ["packages/ui-mac/src/main/ext-install-planner.ts", "reason: `asset ${asset.id} is an engine plugin — Code Puppy no longer installs executable plugins into the engine (ADR-040); refusing`,", 0],
   ["packages/ui-mac/src/main/ext-mcp-policy.ts", "if (!connector) return { ok: false, reason: \"unknown Code Puppy Office connector mode (REQ-133 fail-closed)\" }", 1],
   // #1564 AC1:写策略不再比对目录卡片的命令,这一句拒绝随之消失(0 次 = 它不会再出现在用户面前)。
   ["packages/ui-mac/src/main/ext-mcp-policy.ts", "return { ok: false, reason: `${connector.name} command differs from the pinned Code Puppy stdio command (REQ-133)` }", 0],
   ["packages/ui-mac/src/main/ext-mcp-policy.ts", "return { ok: false, reason: `${connector.name} bundled server escaped Code Puppy resources (REQ-133)` }", 1],
-  ["packages/ui-mac/src/main/package-admission.ts", "reason: `package admission: component \"${component.id}\" installs an engine plugin — Code Puppy no longer installs executable plugins into the engine (ADR-040); refusing the whole package`,", 1],
-  ["packages/ui-mac/src/main/package-admission.ts", "reason: `component \"${component.accepted.component.id}\" installs an engine plugin — Code Puppy no longer installs executable plugins into the engine (ADR-040); refusing`,", 1],
+  ["packages/ui-mac/src/main/package-admission.ts", "reason: `package admission: component \"${component.id}\" installs an engine plugin — Code Puppy no longer installs executable plugins into the engine (ADR-040); refusing the whole package`,", 0],
+  ["packages/ui-mac/src/main/package-admission.ts", "reason: `component \"${component.accepted.component.id}\" installs an engine plugin — Code Puppy no longer installs executable plugins into the engine (ADR-040); refusing`,", 0],
   ["packages/ui-mac/src/shared/office-advisories.ts", "return { ok: false, reason: `${connector.name} requires the workspace marker or absolute managed workspace plus an absolute Code Puppy resource root (REQ-134)` }", 1],
   // `#1665`:OpenCode 2 的 ext 工具住在 codepuppy-tools.ts,结果形状是 { content, metadata }(refused() 包装,metadata.ok=false);显示文案逐字未变。
   ["packages/ext/src/codepuppy-tools.ts", "if (trusted === null) return refused(\"refused: project Code Puppy root identity drifted\")", 1],

@@ -85,14 +85,15 @@ describe("原子写:字节固定、无残留、失败不留半截", () => {
 })
 
 describe("判据 4 · 写模块不在 sidecar 的 import 闭包里(生产的闭包工具实测)", () => {
-  // `#1392` 把读端接进注入面之后,闭包里多了 custom-provider-records.ts 与 custom-provider-truth.ts(读侧,预期之内);
+  // 读侧保留 custom-provider-truth 与 runtime-snapshot-read; records 旧适配器已经离开 sidecar 闭包。
   // 同时 **ext-config.ts 离开了闭包** —— codepuppy-models.ts 不再为了 readUserProviderIds / readConfiguredProviderKeys 引它,
   // 于是配置写器(19 处落在 W2+W6+W1 的写盘点)从此不在 sidecar 进程的可达代码里。这一条顺手成为棘轮:写模块与配置写器都不许回来。
-  test("sidecarSourceFiles 含读侧模块(codepuppy-models / codepuppy-environment / custom-provider-records / custom-provider-truth,集合是活的),不含写模块,也不再含 ext-config.ts", () => {
+  test("sidecarSourceFiles 含现行只读投影模块且不包含旧 records 适配器,不含写模块,也不再含 ext-config.ts", () => {
     const files = sidecarSourceFiles(repoRoot)
     expect(files).toContain("packages/ui-mac/src/main/codepuppy-models.ts")
     expect(files).toContain("packages/ui-mac/src/main/codepuppy-environment.ts")
-    expect(files).toContain("packages/ui-mac/src/main/custom-provider-records.ts")
+    expect(files).not.toContain("packages/ui-mac/src/main/custom-provider-records.ts")
+    expect(files).toContain("packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts")
     expect(files).toContain("packages/ui-mac/src/main/custom-provider-truth.ts")
     expect(files).not.toContain("packages/ui-mac/src/main/custom-provider-truth-write.ts")
     expect(files).not.toContain("packages/ui-mac/src/main/provider-lifecycle.ts")

@@ -81,7 +81,7 @@ afterEach(() => {
 function writeLegacyInlineKey(providerId: string, apiKey: string) {
   fs.writeFileSync(path.join(tmp, "opencode.json"), JSON.stringify({ provider: { [providerId]: { options: { apiKey } } } }))
 }
-/** The real source: codepuppy.jsonc in the current environment root. */
+/** Native user-owned providers in config.jsonc; the standalone fallback stays separate. */
 function writeCodePuppyProviders(provider: Record<string, { options?: Record<string, unknown> }>) {
   fs.writeFileSync(layoutPaths(tmp).config, JSON.stringify({ providers: Object.fromEntries(Object.entries(provider).map(([id, value]) => [id, { settings: value.options }])) }))
 }

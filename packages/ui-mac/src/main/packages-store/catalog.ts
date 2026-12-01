@@ -1,7 +1,9 @@
+import { RETIRED_OFFICE_MCP_REASON } from "../ext-mcp-policy"
+import { isRetiredOfficeMcp, retiredCommunityOfficeFor } from "../../shared/office-advisories"
 import { isLocalPackageId, LOCAL_PACKAGE_ID_PREFIX } from "../../shared/local-package-namespace"
 import { initialDesiredState } from "../../shared/ext-install-policy"
 import { canonicalJsonBytes, convertPluginTree, KERNEL_REVISION, pluginText, pluginTreeDigest, sha256Hex, type EntryV2, type Invocation, type PluginPackageV2, type SecretNeed, type Text, type TreeNode } from "@codepuppy/kernel"
-import { evaluatePackageForHost, validateCatalogPackageShape, type PackageAcceptedFactsV1, type PackageInstallabilityDeps } from "../package-installability"
+import { PACKAGE_FETCH_TIMEOUT_MS, evaluatePackageForHost, validateCatalogPackageShape, type PackageAcceptedFactsV1, type PackageInstallabilityDeps } from "../package-installability"
 import type { MarkdownAssetRefV1 } from "../../shared/host-extension-package-contract/decoder"
 import type { PackageConnectionReferenceV1 } from "../../shared/package-codepuppy-connection"
 export type PackageAssetRefV1 = Pick<MarkdownAssetRefV1, "sha256" | "bytes" | "url">
@@ -12,6 +14,7 @@ import { packagesStore } from "./service"
 export async function prepareCatalogPackage(input: { catalog: unknown; packageId: string; installability?: PackageInstallabilityDeps; fetchAsset?: (ref: PackageAssetRefV1) => Promise<Uint8Array> }) {
   if (isLocalPackageId(input.packageId)) throw Error(`catalog package ID prefix ${LOCAL_PACKAGE_ID_PREFIX} is reserved for locally imported packages`)
   const { facts, view } = await acceptedCatalogPackage(input)
+  if (retiredCommunityOfficeFor({ id: facts.envelope.prelude.packageId })) throw Error(RETIRED_OFFICE_MCP_REASON)
   const files = new Map<string, Uint8Array>()
   const entries: EntryV2[] = []
   const secrets: SecretNeed[] = []
@@ -19,15 +22,18 @@ export async function prepareCatalogPackage(input: { catalog: unknown; packageId
   const root = facts.envelope.prelude
   const ownership = { authored: root.packageId, curated: true, distributed: "codepuppy" as const, supportTier: "curated" as const }
   const fetchVerified = async (ref: PackageAssetRefV1) => {
-    const bytes = await (input.fetchAsset ?? fetchPackageAsset)(ref)
-    if (bytes.length !== ref.bytes || sha256Hex(bytes) !== ref.sha256) throw Error("Package asset failed verification")
-    return bytes
+    try {
+      const bytes = await (input.fetchAsset ?? fetchPackageAsset)(ref)
+      if (bytes.length !== ref.bytes || sha256Hex(bytes) !== ref.sha256) throw Error("Package asset failed verification")
+      return bytes
+    } catch { throw Error("package admission: package asset unavailable or failed integrity") }
   }
   for (const component of [...facts.components].sort((a, b) => Number(b.role === "root") - Number(a.role === "root"))) {
     const payload = component.payload
     const official = (payload.schema === "codepuppy.host-extension-package.payload.mcp-local.v1" || payload.schema === "codepuppy.host-extension-package.payload.mcp-remote.v1") && payload.behavior.officialRecipe !== undefined
     const id = component.component.id
     const name = id.slice(id.indexOf(":") + 1)
+    if ((payload.schema === "codepuppy.host-extension-package.payload.mcp-local.v1" || payload.schema === "codepuppy.host-extension-package.payload.mcp-remote.v1") && (retiredCommunityOfficeFor({ id }) || isRetiredOfficeMcp(name, payload.behavior))) throw Error(RETIRED_OFFICE_MCP_REASON)
     const sourcePath = "components/" + name + "/definition.json"
     const secretText = (value: string): Text => {
       const parts: Text[number][] = []
@@ -99,17 +105,25 @@ function modelHint(value: string) { const slash = value.indexOf("/"); return sla
 export async function fetchPackageAsset(ref: PackageAssetRefV1) {
   const url = new URL(ref.url)
   if (url.protocol !== "https:" || url.username || url.password) throw Error("Package asset URL must use HTTPS without credentials")
-  const response = await fetch(url, { redirect: "error" })
-  if (!response.ok) throw Error("Package asset could not be downloaded")
-  if (!response.body) return new Uint8Array()
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try { for (;;) { const chunk = await reader.read(); if (chunk.done) break; total += chunk.value.length; if (total > ref.bytes) { await reader.cancel(); throw Error("Package asset exceeds its declared size") }; chunks.push(chunk.value) } } finally { reader.releaseLock() }
-  const bytes = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length }
-  return bytes
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), PACKAGE_FETCH_TIMEOUT_MS)
+  try {
+    const response = await fetch(url, { redirect: "error", signal: controller.signal })
+    if (!response.ok) throw Error("Package asset could not be downloaded")
+    if (response.url) {
+      const final = new URL(response.url)
+      if (final.protocol !== "https:" || final.username || final.password) throw Error("Package asset redirected outside HTTPS")
+    }
+    if (!response.body) return new Uint8Array()
+    const reader = response.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try { for (;;) { const chunk = await reader.read(); if (chunk.done) break; total += chunk.value.length; if (total > ref.bytes) { await reader.cancel(); throw Error("Package asset exceeds its declared size") }; chunks.push(chunk.value) } } finally { reader.releaseLock() }
+    const bytes = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length }
+    return bytes
+  } finally { clearTimeout(timer) }
 }
 
 export async function acceptedCatalogPackage(input: { catalog: unknown; packageId: string; version?: string; installability?: PackageInstallabilityDeps }) {

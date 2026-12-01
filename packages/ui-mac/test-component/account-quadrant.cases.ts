@@ -317,6 +317,45 @@ function readRows(pop: Element): Record<string, string> {
   return rows
 }
 
+test("PRO window5h mirroring window7d hides the 5-hour row, and 充值 opens the in-app wallet page", async () => {
+  const mirrored = { usedCredits: 16000, limitCredits: 16000, resetsInMin: 2400 }
+  currentSummary = {
+    balanceFen: 1200,
+    walletUsedFen: 0,
+    plan: {
+      id: "pro-monthly",
+      name: "Pro 月卡",
+      status: "active",
+      window5h: mirrored,
+      window7d: mirrored,
+      renewsAt: "2026-12-15",
+      daysLeft: 15,
+    },
+    usage,
+    usageSeries: series14,
+  }
+  const pages: string[] = []
+  EXPLICIT["cloud.openBillingPage"] = async (page: unknown) => {
+    pages.push(String(page))
+  }
+  try {
+    await mount()
+    click(document.querySelector(".codepuppy-sidebar-account")!)
+    await flush()
+    const pop = document.querySelector(".codepuppy-acct-pop")!
+    const rows = readRows(pop)
+    expect(rows["5 小时额度"]).toBeUndefined()
+    expect(rows["7 日额度"]).toBe("16,000 / 16,000")
+    expect(rows["会员订阅"]).toBe("Pro 月卡")
+    const recharge = [...pop.querySelectorAll(".codepuppy-acct-btn")].find((button) => button.textContent?.trim() === "充值")
+    click(recharge!)
+    await flush()
+    expect(pages).toEqual(["recharge"])
+  } finally {
+    delete EXPLICIT["cloud.openBillingPage"]
+  }
+})
+
 for (const { name, summary, expected } of CASES) {
   test(name, async () => {
     currentSummary = summary

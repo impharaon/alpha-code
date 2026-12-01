@@ -119,6 +119,7 @@ const managedEnv = [
   "CODEPUPPY_CLOUD_TOKEN",
   "CODEPUPPY_MCP_TOKEN",
   "CODEPUPPY_API_KEY",
+  "DEEPSEEK_API_KEY",
   "CODEPUPPY_ENV_FILE",
   "CODEPUPPY_SECRETS_DISABLE",
   "CODEPUPPY_WEBSEARCH_DISABLE",
@@ -1707,6 +1708,7 @@ test("an unreadable package ledger preserves platform egress for the current gen
 test("a package lookup failure retains BYOK and custom-provider egress", async () => {
   writeCustomProviderTruth(layoutPaths(userDataPath).customProviders,
     [{ id: "my-endpoint", name: "Mine", compat: "openai", baseURL: "https://custom.example/v1", models: ["m"] }], writeLayerFile)
+  process.env.DEEPSEEK_API_KEY = "fake-byok-key"
   initByokKeys(userDataPath)
   expect(storeByokKey("my-endpoint", "fake-custom-key")).toEqual({ ok: true })
   expect(storeByokKey("deepseek", "fake-byok-key")).toEqual({ ok: true })

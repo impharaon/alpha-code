@@ -49,3 +49,21 @@ test("initialization never publishes an unrecovered store and closes it after re
     expect(() => candidate!.read(() => 1)).toThrow("closed")
   } finally { opening.mockRestore() }
 })
+
+// Real SQLite schema with one damaged b-tree page; no synthetic database format.
+test("a corrupt table in a version-one ledger degrades before any writable open", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ledger-corrupt-page-")); roots.push(root)
+  const paths = layoutPaths(root); mkdirSync(paths.state, { recursive: true })
+  const { PACKAGES_SCHEMA } = await import("./schema")
+  const db = new DatabaseSync(paths.packagesDb); db.exec(PACKAGES_SCHEMA)
+  const page = Number(db.prepare("SELECT rootpage FROM sqlite_schema WHERE name='packages'").get()!.rootpage)
+  const size = Number(db.prepare("PRAGMA page_size").get()!.page_size)
+  db.close()
+  const before = readFileSync(paths.packagesDb)
+  before[(page - 1) * size] = 0xff
+  writeFileSync(paths.packagesDb, before)
+  expect(() => initializePackagesStore(root, join(root, "data"), () => {})).toThrow()
+  const service = await import("./service")
+  expect(service.packagesStoreDegradedReason()).toMatchObject({ code: "integrity" })
+  expect(readFileSync(paths.packagesDb)).toEqual(before)
+})

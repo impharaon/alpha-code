@@ -24,7 +24,7 @@ test("same package identity requires consent again when its authorized source ch
   const actions = createHostCodeActions({
     userDataPath: root,
     sources: createPluginSources({ catalog: async () => [] }),
-    catalog: async () => [],
+    catalog: async () => { throw Error("This source fixture does not request the catalog") },
   })
   try {
     for (const changed of [false, true]) {
@@ -71,7 +71,7 @@ test("native link management keeps the source binding and package state together
   const actions = createHostCodeActions({
     userDataPath: root,
     sources: createPluginSources({ catalog: async () => [] }),
-    catalog: async () => [],
+    catalog: async () => { throw Error("This source fixture does not request the catalog") },
   })
   const supervisor = createHostCodeSupervisor({
     store: fixture.store,

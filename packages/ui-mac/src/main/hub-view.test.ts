@@ -17,7 +17,7 @@ import { installedPackages, projectScopeIdentity } from "./packages-store/querie
 import { installPackage, packageAfterCommit, packageScope } from "./packages-store/packages"
 
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
-import { decodePackageProfilePayloadV1 } from "../shared/host-extension-package-contract/decoder"
+import type { CloudBehaviorV1 } from "@codepuppy/kernel"
 import {
   CLOUD_DISPATCH_TOOL,
   createCodePuppySidecarHost,
@@ -334,9 +334,7 @@ describe("hub-view 三档状态(§2.5)", () => {
   test("#1533:真实 cloud@1 载荷的预留说明进包行与云组件行;旧云条目缺席 priceNote", async () => {
     // 来源:2ddd2fb0cfb79d6af64fcb91569c27202c579772 的
     // docs/verification/2026-10-15-req235-cloud-package-evidence/results/html-preview.json → payloads["cloud:html"]。
-    const decoded = decodePackageProfilePayloadV1("cloud", new Uint8Array(await Bun.file(join(import.meta.dir, "fixtures/hub-cloud-payload.json")).arrayBuffer()), [])
-    expect(decoded.ok).toBe(true)
-    if (!decoded.ok || decoded.payload.schema !== "codepuppy.host-extension-package.payload.cloud.v1") throw new Error("cloud fixture invalid")
+    const captured = await Bun.file(join(import.meta.dir, "fixtures/hub-cloud-payload.json")).json() as { behavior: CloudBehaviorV1 }
     const pkg: CatalogPackageViewV1 = {
       catalogId: "package:cloud-html",
       verdict: "compatible",
@@ -344,7 +342,7 @@ describe("hub-view 三档状态(§2.5)", () => {
       components: [{ componentId: "cloud:html", role: "root", required: true, included: true, skipReasonCode: null }],
       prerequisites: { status: "ready", items: [] },
       presentation: { displayName: "云端网页生成", description: "描述页面内容与样式，云端生成可下载的 HTML 网页。", version: "1.0.0" },
-      cloud: decoded.payload.behavior,
+      cloud: captured.behavior,
     }
     const w = await world("prices", { packages: [pkg] })
     await record(w.globalRoot, { id: "cloud:html", kind: "cloud", name: "html" })

@@ -12,7 +12,7 @@ import { publishDocumentPythonEnvironment } from "../../util/src/codepuppy-docum
 import { publishTestBootstrap, testCloudMcp, unpublishTestBootstrap, type TestBootstrapInput } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
 import { allInstalledPluginSkills } from "./plugin-package-skills"
 import { skillGenerationLiveDirs } from "./gen-skill-paths"
-import { convertPluginTree } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-conversion.mjs"
+import { convertPluginTree } from "@codepuppy/kernel"
 import { fixtureRoot, captureWholeFixture, captureStandardFixture } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
 import { afterEach, beforeAll, expect } from "bun:test"
 import { createHash } from "node:crypto"

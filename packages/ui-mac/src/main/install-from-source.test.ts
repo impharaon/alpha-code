@@ -1,3 +1,4 @@
+import { catalogFixture, catalogWithPackages, producerArchive } from "../../test-fixtures/catalog-v2/fixture"
 import { pluginHostName } from "./packages-store/names"
 import { seedInstalledPackage } from "../../test-component/package-store-fixture"
 import { validPackageInstallMetadata } from "../shared/package-install-metadata"
@@ -587,21 +588,21 @@ for(const kind of ["agent","command"] as const)test("R14 A7 catalog "+kind+" sch
  const {installCatalogFromSource}=await import("./install-from-source")
  const {resolveVerifiedPackageV1}=await import("./package-installability")
  const {sha256Hex}=await import("./ext-manifest-v2")
- const fixture=mixedBundleFixture()
- const component=fixture.envelope.components.find(component=>component.profileId===kind)!
- const envelope={...fixture.envelope,root:component.id,components:[{...component,required:true,dependencies:[]}],capabilities:component.capabilities}
- const catalog={version:"r14",entries:[],packages:[envelope]}
- const fetchBytes=async(ref:{sha256:string})=>{const bytes=fixture.payloadByDigest.get(ref.sha256)??fixture.assetByDigest.get(ref.sha256);if(!bytes)throw Error("fixture digest missing");return bytes}
+ const fixture=await mixedBundleFixture()
+ const component=fixture.manifest.entries.find(component=>component.kind===kind)!
+ const envelope={...fixture.manifest,entries:[component],secrets:[]}
+ const catalog={...fixture.catalog,usable:[{...fixture.catalog.usable[0]!,manifest:envelope}]}
+ const fetchBytes=fixture.fetchAsset
  const planner={globalRoot:()=>h.root,resolveEntry:async()=>null,advisoryGate:()=>({allowed:true}),resolvePackage:async(id:string,version:string)=>resolveVerifiedPackageV1(catalog,id,version)}
- const admission={advisoryGate:()=>({allowed:true as const}),root:()=>h.root,userDataPath:h.temporary,casBaseRoot:()=>h.temporary,environment:()=>"dev" as const,loadVerifiedCatalog:async()=>({source:"remote" as const,catalog,snapshotDigest:sha256Hex(JSON.stringify(catalog))}),installability:{fetchPayload:fetchBytes},fetchAsset:fetchBytes}
+ const admission={advisoryGate:()=>({allowed:true as const}),root:()=>h.root,userDataPath:h.temporary,casBaseRoot:()=>h.temporary,environment:()=>"dev" as const,loadVerifiedCatalog:async()=>({source:"remote" as const,catalog,snapshotDigest:sha256Hex(JSON.stringify(catalog))}),fetchAsset:fetchBytes}
  const reloads:string[]=[]
  const {createSourceInstaller}=await import("./install-from-source")
  const installer=createSourceInstaller({globalRoot:()=>h.root,casBaseRoot:()=>h.temporary,environment:()=>"dev",userDataPath:h.temporary,sources:h.sources,advisoryGate:planner.advisoryGate,resolvePackage:planner.resolvePackage as never,activateMcp:async()=>[],reloadSkills:id=>{reloads.push(id)},removeDeparting:()=>{},catalogInstall:(id,request)=>installCatalogFromSource(id,request,{planner:planner as never,admission,activateMcp:async()=>[],reloadSkills:()=>{},removeDeparting:()=>{}})})
- const result=await installer({requestId:"r14_reload_"+kind,source:{kind:"catalog",catalogId:envelope.prelude.packageId},effect:{kind:"all-projects"},via:"chat"})
+ const result=await installer({requestId:"r14_reload_"+kind,source:{kind:"catalog",catalogId:envelope.id},effect:{kind:"all-projects"},via:"chat"})
  expect(result).toMatchObject({ok:true})
  expect(reloads).toEqual([])
  await new Promise<void>(resolve=>setImmediate(resolve))
- expect(reloads).toEqual([envelope.prelude.packageId])
+ expect(reloads).toEqual([envelope.id])
 }))
 
 
@@ -999,20 +1000,17 @@ test("a custom MCP never inherits a source package's validation privilege", () =
 test("catalog cloud content requests its startup refresh after installation has returned", () => installerHarness(async h => {
   const { createSourceInstaller, installCatalogFromSource } = await import("./install-from-source")
   const { resolveVerifiedPackageV1 } = await import("./package-installability")
-  const { canonicalArtifactJsonBytesV1 } = await import("../shared/host-extension-package-contract/generate-artifact")
-  // Shipped cloud-v1 decoder corpus, the same input used by the real lifecycle engine case.
-  const corpus = await Bun.file(join(import.meta.dir, "../shared/host-extension-package-contract/testvectors/decoder-corpus.v1.json")).json() as { cases: Array<{ name: string; envelope: import("../shared/host-extension-package-contract/decoder").CodePuppyPackageEnvelopeV1; components: Array<{ payload: unknown }> }> }
-  const cloud = corpus.cases.find(entry => entry.name === "cloud-v1")!
-  const catalog = { version: "cloud-runtime", entries: [], packages: [cloud.envelope] }
-  const fetchBytes = async () => canonicalArtifactJsonBytesV1(cloud.components[0]!.payload)
+  const cloud = catalogFixture().usable.find(item => item.manifest.id === "package:cloud-image")!.manifest
+  const catalog = catalogWithPackages(cloud)
+  const fetchBytes = producerArchive
   const planner = { globalRoot: () => h.root, resolveEntry: async () => null, advisoryGate: () => ({ allowed: true }), resolvePackage: async (id: string, version: string) => resolveVerifiedPackageV1(catalog, id, version) }
-  const admission = { advisoryGate: () => ({ allowed: true as const }), root: () => h.root, userDataPath: h.temporary, casBaseRoot: () => h.temporary, environment: () => "dev" as const, loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: sha256Hex(JSON.stringify(catalog)) }), installability: { fetchPayload: fetchBytes }, fetchAsset: fetchBytes }
+  const admission = { advisoryGate: () => ({ allowed: true as const }), root: () => h.root, userDataPath: h.temporary, casBaseRoot: () => h.temporary, environment: () => "dev" as const, loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: sha256Hex(JSON.stringify(catalog)) }), fetchAsset: fetchBytes }
   const reloads: string[] = []
   const installer = createSourceInstaller({ globalRoot: () => h.root, casBaseRoot: () => h.temporary, environment: () => "dev", userDataPath: h.temporary, sources: h.sources, advisoryGate: planner.advisoryGate, resolvePackage: planner.resolvePackage as never, activateMcp: async () => [], reloadSkills: id => { reloads.push(id) }, removeDeparting: () => {}, catalogInstall: (id, request) => installCatalogFromSource(id, request, { planner: planner as never, admission, activateMcp: async () => [], reloadSkills: () => {}, removeDeparting: () => {} }) })
-  expect(await installer({ requestId: "cloud_deferred_refresh", source: { kind: "catalog", catalogId: cloud.envelope.prelude.packageId }, effect: { kind: "all-projects" }, via: "hub" })).toMatchObject({ ok: true })
+  expect(await installer({ requestId: "cloud_deferred_refresh", source: { kind: "catalog", catalogId: cloud.id }, effect: { kind: "all-projects" }, via: "hub" })).toMatchObject({ ok: true })
   expect(reloads).toEqual([])
   await new Promise<void>(resolve => setImmediate(resolve))
-  expect(reloads).toEqual([cloud.envelope.prelude.packageId])
+  expect(reloads).toEqual([cloud.id])
 }))
 
 /** DESIGN-local-plugin-install §4.16: the locator runs under the real fence renderers; rules come from the same planners. */

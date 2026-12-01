@@ -11,7 +11,7 @@ const UI_MAC = join(import.meta.dir, "../..")
 type Host = { title: string; cases: string; pass: number; args?: string[]; cwd?: string; timeout: number }
 
 const HOSTS: Host[] = [
-  { title: "账户浮层按「订阅×余额」四象限如实呈现(chip 三态 + 用量两行 + 无余额格静默)", cases: "test-component/account-quadrant.cases.ts", pass: 16, timeout: 120_000 },
+  { title: "账户浮层按「订阅×余额」四象限如实呈现(chip 三态 + 用量两行 + 无余额格静默)", cases: "test-component/account-quadrant.cases.ts", pass: 18, timeout: 120_000 },
   { title: "账户浮层显示当前版本号与构建身份(版本来自 window.api.appVersion、登录/登出两分支;#237 复制一行 + 三种包的标记 + 提交未知)", cases: "test-component/account-version.cases.ts", pass: 7, timeout: 120_000 },
   { title: "#1553 附件卡:读取路径标签随引擎能力与登录状态变化、发送前拒绝、读取结果与重新读取(真组件用例)", cases: "test-component/attachment-cards.cases.ts", pass: 16, timeout: 60_000 },
   { title: "#1557 模型目录刷新失败不在全局层(真组件用例)", cases: "test-component/catalog-failure-banner.cases.ts", pass: 3, timeout: 60_000 },
@@ -20,7 +20,7 @@ const HOSTS: Host[] = [
   { title: "项目信任组件:不完整下次再查、已有决定不再查、允许后重载(ext-trust-watcher.cases.ts,3 条)", cases: "test-component/ext-trust-watcher.cases.ts", pass: 3, timeout: 60_000 },
   { title: "desktop-ui-refresh BR-05 首页右栏(文件/终端)按项目挂载的真组件用例", cases: "test-component/home-right-panel.cases.ts", pass: 3, timeout: 60_000 },
   { title: "A4 production install card: main progress, engine truth, remount, provenance and management", cases: "test-component/hub-install-card.cases.ts", pass: 16, args: ["--max-concurrency", "2"], timeout: 60_000 },
-  { title: "定制中心三页结构:页签、页头、列表行、「添加 ▾」、已安装与系统分段、缺什么直接说、默认关闭与待生效、本机文件条目(真 useExtensions + 真 ExtensionHub)", cases: "test-component/hub-three-pages.cases.ts", pass: 46, args: ["--max-concurrency", "2"], timeout: 120_000 },
+  { title: "定制中心三页结构:页签、页头、列表行、「添加 ▾」、已安装与系统分段、缺什么直接说、默认关闭与待生效、本机文件条目(真 useExtensions + 真 ExtensionHub)", cases: "test-component/hub-three-pages.cases.ts", pass: 49, args: ["--max-concurrency", "2"], timeout: 120_000 },
   { title: "needs_auth 从引擎状态一路走到用户能点的按钮(真 useExtensions + 真 ExtensionHub)", cases: "test-component/mcp-needs-auth-wiring.cases.ts", pass: 23, timeout: 120_000 },
   { title: "REQ-126 CODE-D 新对话页工作区选择器与切目录内容保护的真组件用例", cases: "test-component/new-session-workspace.cases.ts", pass: 66, timeout: 60_000 },
   { title: "BC4 shared package token dialog uses main declarations and one credential writer", cases: "test-component/package-account-dialog.cases.ts", pass: 14, args: ["--max-concurrency", "2"], timeout: 60_000 },

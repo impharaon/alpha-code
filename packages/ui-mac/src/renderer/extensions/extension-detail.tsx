@@ -1,3 +1,4 @@
+import { packageSecretKind, packageSupportTierKey } from "./ext-package-presentation"
 // Extension detail page (REQ-019 T2) — the hub's second-level page, rendered in place of the list
 // when a card is clicked. Back button + Escape pop back to the list (the hub owns the Esc chain:
 // detail → list → close). Generic skeleton contract:
@@ -29,7 +30,6 @@ import type { SessionToggleView } from "./ext-session-toggle"
 import type { CurationStatus } from "../../shared/catalog-curation"
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
 import { packageComponentEntries, installedPackagePresentation, packageComponentPresentation, packagePresentation, packageRetainedReasonKey } from "./ext-package-presentation"
-import { packageListingListV1, packageListingTextV1 } from "../../shared/host-extension-package-contract/decoder"
 import { PackageAccountDialog } from "./package-account-dialog"
 import { extIpc } from "./ext-ipc"
 import type { NativeSourceRowV1 } from "../../shared/native-source-view"
@@ -229,7 +229,7 @@ export function InstalledPackageDetail(props: {
     const item = items().find((entry) => (entry.kind === "option" ? entry.required && !entry.configured : entry.kind === "secret" ? !entry.saved : entry.kind === "mcp-oauth" ? !entry.authenticated : false))
     if (!item) return undefined
     return item.kind === "option" ? t("codepuppy.ext.packagePendingConfig") : item.kind === "secret"
-      ? t(item.prerequisiteId === "mcp:dbhub-readonly#DSN" ? "codepuppy.ext.packagePendingSqliteAddress" : "codepuppy.ext.packagePendingToken")
+      ? t(packageSecretKind(props.pack.packageId, item.prerequisiteId) === "sqlite" ? "codepuppy.ext.packagePendingSqliteAddress" : "codepuppy.ext.packagePendingToken")
       : t("codepuppy.ext.packagePendingLogin")
   }
   return (
@@ -242,7 +242,7 @@ export function InstalledPackageDetail(props: {
       </nav>
       <header class="codepuppy-ext-dhead">
         <span class="codepuppy-ext-dhead-ic">
-          <PackageLogo listing={props.view?.listing} fallback={props.label} />
+          <PackageLogo fallback={props.label} />
         </span>
         <div class="codepuppy-ext-dhead-body">
           <div class="codepuppy-ext-dhead-t">
@@ -263,13 +263,13 @@ export function InstalledPackageDetail(props: {
             {(item) => (
               <div class="codepuppy-ext-kv-row">
                 <span class="k">
-                  {item.kind === "mcp-version" ? t("codepuppy.ext.packageVersion", { name: item.label }) : item.kind === "option" ? item.label : t(item.kind === "secret" ? (item.prerequisiteId === "mcp:dbhub-readonly#DSN" ? "codepuppy.ext.packageSqliteAddress" : "codepuppy.ext.packageToken") : "codepuppy.ext.packageAccount", {
+                  {item.kind === "mcp-version" ? t("codepuppy.ext.packageVersion", { name: item.label }) : item.kind === "option" ? item.label : t(item.kind === "secret" ? (packageSecretKind(props.pack.packageId, item.prerequisiteId) === "sqlite" ? "codepuppy.ext.packageSqliteAddress" : "codepuppy.ext.packageToken") : "codepuppy.ext.packageAccount", {
                     name: props.label,
                   })}
                 </span>
                 <span class="v">
                   {item.kind === "mcp-version" ? item.value || item.token : item.kind === "option" ? item.configured ? String(item.value ?? "••••") : "—" : item.kind === "secret"
-                    ? t(item.saved ? "codepuppy.ext.packageTokenSaved" : item.prerequisiteId === "mcp:dbhub-readonly#DSN" ? "codepuppy.ext.packagePendingSqliteAddress" : "codepuppy.ext.packagePendingToken")
+                    ? t(item.saved ? "codepuppy.ext.packageTokenSaved" : packageSecretKind(props.pack.packageId, item.prerequisiteId) === "sqlite" ? "codepuppy.ext.packagePendingSqliteAddress" : "codepuppy.ext.packagePendingToken")
                     : item.kind === "mcp-oauth"
                       ? t(item.authenticated ? "codepuppy.ext.packageAccountReady" : "codepuppy.ext.packagePendingLogin")
                       : t(item.ready ? "codepuppy.ext.packageAccountReady" : "codepuppy.ext.packagePendingLogin")}
@@ -291,7 +291,7 @@ export function InstalledPackageDetail(props: {
                       }}
                     >
                       {item.kind === "option" || item.kind === "mcp-version" ? t("codepuppy.ext.packageConfigure") : item.kind === "secret"
-                        ? t(item.saved ? "codepuppy.ext.packageChangeToken" : item.prerequisiteId === "mcp:dbhub-readonly#DSN" ? "codepuppy.ext.packageFillSqliteAddress" : "codepuppy.ext.packageFillToken")
+                        ? t(item.saved ? "codepuppy.ext.packageChangeToken" : packageSecretKind(props.pack.packageId, item.prerequisiteId) === "sqlite" ? "codepuppy.ext.packageFillSqliteAddress" : "codepuppy.ext.packageFillToken")
                         : t(
                             item.kind === "mcp-oauth" && item.authenticated
                               ? "codepuppy.ext.packageRelogin"
@@ -544,23 +544,6 @@ export function ExtensionDetail(props: {
         setRemoving(false)
       }
     }
-    // `#1287`:两个取值器把「schema 派生的联合类型」在一个地方收敛掉,渲染处不出现任何 `as`。
-    const listingText = (field: Parameters<typeof packageListingTextV1>[1]) =>
-      packageListingTextV1(view().listing, field)
-    const listingList = (field: Parameters<typeof packageListingListV1>[1]) =>
-      packageListingListV1(view().listing, field)
-    /** 政策链接:字段名 → 文案 key 的对应住在这一处,渲染处只跟着数组走。 */
-    const listingLinks = () =>
-      (
-        [
-          ["websiteUrl", "codepuppy.ext.packageWebsite"],
-          ["privacyPolicyUrl", "codepuppy.ext.packagePrivacyPolicy"],
-          ["termsOfServiceUrl", "codepuppy.ext.packageTerms"],
-        ] as const
-      ).flatMap(([field, labelKey]) => {
-        const href = listingText(field)
-        return href ? [{ field, labelKey, href }] : []
-      })
     const runAction = async () => {
       const latest = await props.onPackageAction(view())
       if (latest) setPackageDetail(latest)
@@ -584,7 +567,7 @@ export function ExtensionDetail(props: {
           {/* `#1287`:发布者签名的 logo 与品牌色。两者都缺时回落到原来的首字母 + 主题色 ——
               **回落是常态**,已发布的条目一个 listing 都没有。 */}
           <span class="codepuppy-ext-dhead-ic">
-            <PackageLogo listing={view().listing} fallback={view().presentation.displayName} />
+            <PackageLogo fallback={view().presentation.displayName} />
           </span>
           <div class="codepuppy-ext-dhead-body">
             <div class="codepuppy-ext-dhead-t">
@@ -597,14 +580,14 @@ export function ExtensionDetail(props: {
               <span>
                 {t("codepuppy.ext.detailVersion")} {view().presentation.version}
               </span>
-              <Show when={listingText("developerName")}>
+              <Show when={view().ownership?.authored}>
                 {(developer) => (
                   <span data-package-developer="">
                     {t("codepuppy.ext.packageDeveloper")} {developer()}
                   </span>
                 )}
               </Show>
-              <Show when={listingText("category")}>
+              <Show when={view().presentation.category}>
                 {(category) => (
                   <span data-package-category="">
                     {t("codepuppy.ext.packageCategory")} {category()}
@@ -617,65 +600,13 @@ export function ExtensionDetail(props: {
 
         <Section title={t("codepuppy.ext.detailAbout")}>
           <p class="codepuppy-ext-dabout">{view().presentation.description}</p>
-          <Show when={listingText("longDescription")}>
-            {(long) => (
-              <p class="codepuppy-ext-dabout" data-package-long-description="">
-                {long()}
-              </p>
-            )}
-          </Show>
+
         </Section>
 
-        {/* `#1287`:截图 / 用法示例 / 政策链接。每一段都只在发布者真的填了的时候出现 ——
-            空段位比没有更糟(用户读到一个「暂无」也要花一次注意力)。 */}
-        <Show when={listingList("screenshots").length > 0}>
-          <Section title={t("codepuppy.ext.packageScreenshots")}>
-            <div class="codepuppy-ext-package-shots">
-              <For each={listingList("screenshots")}>
-                {(shot) => (
-                  <img
-                    class="codepuppy-ext-package-shot"
-                    data-package-screenshot=""
-                    src={shot}
-                    alt=""
-                    loading="lazy"
-                  />
-                )}
-              </For>
-            </div>
-          </Section>
-        </Show>
-
-        <Show when={listingList("defaultPrompt").length > 0}>
-          <Section title={t("codepuppy.ext.packagePrompts")}>
-            <div class="codepuppy-ext-dtools">
-              <For each={listingList("defaultPrompt")}>
-                {(prompt) => (
-                  <div class="codepuppy-ext-dtool" data-package-prompt="">
-                    <code>{prompt}</code>
-                  </div>
-                )}
-              </For>
-            </div>
-          </Section>
-        </Show>
-
-        <Show when={listingLinks().length > 0}>
-          <Section title={t("codepuppy.ext.packageLinks")}>
-            <For each={listingLinks()}>
-              {(link) => (
-                <FactRow label={t(link.labelKey)}>
-                  {/* `external-link` 是本应用唯一的外链出口:renderer/index.tsx 的全局
-                      click 拦截把它交给 main 的 shell.openExternal(scheme 白名单),
-                      而不是让这个窗口自己导航走。 */}
-                  <a class="external-link" data-package-link={link.field} href={link.href}>
-                    {link.href}
-                  </a>
-                </FactRow>
-              )}
-            </For>
-          </Section>
-        </Show>
+        <Show when={view().presentation.license}><FactRow label="License">{view().presentation.license}</FactRow></Show>
+        <Show when={view().presentation.runtimeDep}><FactRow label={t("codepuppy.ext.detailRuntime")}>{view().presentation.runtimeDep}</FactRow></Show>
+        <Show when={view().presentation.tools?.length}><FactRow label={t("codepuppy.ext.detailTools")}>{view().presentation.tools?.join(", ")}</FactRow></Show>
+        <Show when={view().ownership}>{(ownership) => <FactRow label={t("codepuppy.ext.packageSourceHub")}>{ownership().authored} · {ownership().distributed} · {t(packageSupportTierKey(ownership().supportTier))} · {ownership().curated ? t("codepuppy.ext.curatedCodePuppy") : t("codepuppy.ext.sourceCommunity")}</FactRow>}</Show>
 
         <Section title={t("codepuppy.ext.packageInstallability")}>
           <FactRow label={t("codepuppy.ext.packageInstallability")}>
@@ -690,11 +621,9 @@ export function ExtensionDetail(props: {
         <Show when={view().cloud}>
           {(cloud) => (
             <Section title={t("codepuppy.ext.cloudPipelines")}>
-              <CloudFormBox
-                cloud={cloud()}
-                ready={props.cloudReady?.() ?? false}
-                recovering={props.cloudRecovering?.() ?? false}
-              />
+              <Show when={"fields" in cloud() ? cloud() as import("@codepuppy/kernel").CloudBehaviorV1 : undefined} fallback={
+                <CloudDispatchBox entryId={view().catalogId} spec={{ kind: "cloud", ...cloud() as import("@codepuppy/kernel").CloudPipelineBehavior }} ready={props.cloudReady?.() ?? false} recovering={props.cloudRecovering?.() ?? false} />
+              }>{form => <CloudFormBox cloud={form()} ready={props.cloudReady?.() ?? false} recovering={props.cloudRecovering?.() ?? false} />}</Show>
             </Section>
           )}
         </Show>

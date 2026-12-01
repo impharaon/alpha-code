@@ -17,7 +17,7 @@ import { layoutPaths } from "./user-data-layout"
 export function createHostCodeActions(deps: {
   userDataPath: string
   sources: ReturnType<typeof createPluginSources>
-  catalog(): Promise<unknown>
+  catalog(): Promise<import("./catalog-channels").DecodedCatalog>
 }) {
   return createHostCodeConsent(async (request) => {
     if (

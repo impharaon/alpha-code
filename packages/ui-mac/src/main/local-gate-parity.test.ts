@@ -223,8 +223,7 @@ const NOT_REQUIRED_JOBS: Record<string, string> = {
   "typecheck (alpha packages)": "本地门 `[4/14]` 承担;必需的是本地门签的 `check`,不再是这个 job 名。",
   "unit tests (alpha packages)": "本地门 `[5/14]` 承担;必需的是本地门签的 `check`,不再是这个 job 名。",
   "docs gate": "本地门 `[8/14]` 承担;必需的是本地门签的 `check`,不再是这个 job 名。",
-  "seed assets present":
-    "B7 打包资源在位闸。合并前它的缺失不改变仓库正确性(打包期才吃到),历史上一直不在 required 里;要提必需是独立裁决,不在 `#717` 范围内。`#895` 刻意不给它加 !cancelled():它不是必需 context,detect 失败时它显示 skipped 不会让任何东西被误判成通过。",
+  "seed assets present": "B7 随包资源在位闸：验证 appResources 的技能、助手与签名 V2 快照；不是 required context。",
 }
 
 function parseLedger(script: string): Array<{ job: string; name: string; status: string }> {

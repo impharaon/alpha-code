@@ -16,7 +16,7 @@ accepted contracts. Follow the [Code Puppy Documentation Contract](https://githu
 | REQ-236 cloud image generation, host-owned result delivery and session ownership, and document attachments (T12–T17 parsing half) | [`design/req236-results-and-attachments.md`](design/req236-results-and-attachments.md) |
 | REQ-236 T01–T04/§2.4 baseline: real boundaries of the three run-permission tiers (incl. the sub-task bypass), "always allow" by grant kind, approvals bound to post-hook args and current binding, cloud tool provenance under the real injected shape, controlled config fields and project-config override paths | [`design/req236-permissions-and-provenance.md`](design/req236-permissions-and-provenance.md) |
 | REQ-236 T20 方案基线:App 三个进程各怎么联网(没有在线判断;引擎出网只经本机出网代理,代理直连拨号)、网页读取/搜索本地与云端两条腿在 0.1.22 的真实状态(`#1414` 代码齐、AC1/AC2 证据未齐)、owner 日志实测「CONNECT 200 之后零回应」与它被归成普通超时;选定让出网代理按层交出状态码、在引擎与 main 的结算边界(信息丢失前)取层并一路带到上屏文案,15 s 静默隧道兜底,以及对生命周期 #2 / delivery lane 的接口依赖(含 Codex 方案审 R1 处置表) | [`design/req236-network-diagnosis.md`](design/req236-network-diagnosis.md) |
-| Host extension package contract/host decision boundary               | [`architecture/host-extension-package-contract-boundary.md`](architecture/host-extension-package-contract-boundary.md) |
+| Plugin package grammar and host boundaries | [`architecture/modules.md`](architecture/modules.md) |
 | Code Puppy Connection record lifetime and handler allowlist               | [`architecture/codepuppy-connection-lifetime.md`](architecture/codepuppy-connection-lifetime.md) |
 | Package MCP OAuth ownership boundary (engine protocol / main attempt) | [`architecture/package-mcp-oauth-boundary.md`](architecture/package-mcp-oauth-boundary.md) |
 | Which quality gate really runs in which environment (and where the environment is declared) | [`architecture/quality-gate-environments.md`](architecture/quality-gate-environments.md) |
@@ -149,7 +149,7 @@ status.
 | `ARCH-alpha-code-engine-command-and-event-surface` | [architecture/engine-command-and-event-surface.md](architecture/engine-command-and-event-surface.md) | 引擎的 command 与事件面（勘破） | active |
 | `ARCH-alpha-code-extension-seams` | [architecture/extension-seams.md](architecture/extension-seams.md) | opencode 扩展接缝操作手册 | active |
 | `ARCH-alpha-code-frontend-surfaces` | [architecture/frontend-surfaces.md](architecture/frontend-surfaces.md) | Frontend surface composition | active |
-| `ARCH-alpha-code-host-extension-package-contract-boundary` | [architecture/host-extension-package-contract-boundary.md](architecture/host-extension-package-contract-boundary.md) | Host extension package contract boundary | active |
+| `ARCH-alpha-code-host-extension-package-contract-boundary` | [architecture/host-extension-package-contract-boundary.md](architecture/host-extension-package-contract-boundary.md) | Host extension package contract boundary | superseded |
 | `ARCH-modules` | [architecture/modules.md](architecture/modules.md) | 标明桌面宿主、引擎、共享契约和上游工作区包的边界。 | active |
 | `ARCH-alpha-code-overview` | [architecture/overview.md](architecture/overview.md) | Code Puppy architecture overview | active |
 | `ARCH-alpha-code-package-mcp-oauth-boundary` | [architecture/package-mcp-oauth-boundary.md](architecture/package-mcp-oauth-boundary.md) | Package MCP OAuth ownership boundary | active |
@@ -237,7 +237,7 @@ status.
 | `CONTRACT-alpha-code-extension-cas-seed` | [contracts/extension-cas-seed.md](contracts/extension-cas-seed.md) | Extension CAS, packaged seed and GC (REQ-102 A-side) | active |
 | `CONTRACT-alpha-code-extension-install-ledger` | [contracts/extension-install-ledger.md](contracts/extension-install-ledger.md) | Extension install ledger ownership and fail-closed commit | active |
 | `CONTRACT-alpha-code-extension-package-lifecycle` | [contracts/extension-package-lifecycle.md](contracts/extension-package-lifecycle.md) | Extension package lifecycle — update, uninstall, and shared-child claims | active |
-| `CONTRACT-alpha-code-host-extension-package-v1` | [contracts/host-extension-package-v1.md](contracts/host-extension-package-v1.md) | HostExtensionPackageV1 artifact index | active |
+| `CONTRACT-alpha-code-host-extension-package-v1` | [contracts/host-extension-package-v1.md](contracts/host-extension-package-v1.md) | HostExtensionPackageV1 artifact index | superseded |
 | `CONTRACT-alpha-code-permission-risk-classification` | [contracts/permission-risk-classification.md](contracts/permission-risk-classification.md) | 授权提示的风险分类(v1 `metadata.codepuppyRisk`) | active |
 | `CONTRACT-alpha-code-platform-endpoint-discovery` | [contracts/platform-endpoint-discovery.md](contracts/platform-endpoint-discovery.md) | Code Puppy platform endpoint and model discovery | active |
 | `CONTRACT-alpha-code-platform-integration` | [contracts/platform-integration.md](contracts/platform-integration.md) | Code Puppy platform integration | active |

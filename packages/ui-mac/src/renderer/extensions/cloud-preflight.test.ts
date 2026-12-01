@@ -17,8 +17,8 @@ import type { render } from "solid-js/web"
 import type { CloudDispatchBox } from "./cloud-dispatch-box"
 import type { CloudFormBox } from "./cloud-form-box"
 import type { CloudJobEnvelope } from "../../preload/types"
-import type { CloudPayloadV1 } from "../../shared/host-extension-package-contract/decoder"
-import { HOST_EXTENSION_PACKAGE_CORPUS } from "../../shared/host-extension-package-contract/generate-artifact"
+import type { CloudBehaviorV1 } from "@codepuppy/kernel"
+import formBehavior from "../../../test-fixtures/catalog-v2/cloud-form.json"
 import { dict as zh } from "../i18n/zh"
 
 const directory = mkdtempSync(join(tmpdir(), "codepuppy-cloud-preflight-"))
@@ -83,11 +83,8 @@ const refused = (code: string, edit?: (value: AccountStatusV1) => void) =>
     edit?.(value)
   })
 
-const corpus = (await Bun.file(
-  resolve(import.meta.dir, "../../shared/host-extension-package-contract", HOST_EXTENSION_PACKAGE_CORPUS),
-).json()) as { cases: Array<{ name: string; components: Array<{ payload: unknown }> }> }
-const described = () =>
-  structuredClone((corpus.cases.find((item) => item.name === "cloud-v1")!.components[0]!.payload as CloudPayloadV1).behavior)
+// Actual cloud form corpus retained when the package envelope was retired; schema owner is kernel.
+const described = () => structuredClone(formBehavior) as CloudBehaviorV1
 
 // ── 挂载 ──────────────────────────────────────────────────────────────────────
 type Box = "form" | "legacy" | "code-review"
@@ -221,7 +218,6 @@ const submitFor = (box: Box) => primary().click()
 const HOLD = (yuan: string) => zh["codepuppy.ext.preflightHold"].replace("{{yuan}}", yuan)
 const FULL_CARD = [
   ["可用余额", "¥1000.00"],
-  ["5 小时额度", "2,000 / 2,000"],
   ["7 日额度", "16,000 / 16,000"],
   ["额度用完后用余额付", "关"],
 ]
@@ -271,9 +267,9 @@ describe.each(BOXES)("alpha-code#1686 preflight in the %s send box", (box) => {
   })
 
   test("allowance used up: warning with the existing sentence and 打开余额支付 → overflow page", async () => {
-    const view = mount(box, { reply: async () => refused("account_allowance_exhausted", (v) => (v.account.plan.window5h!.remaining_credits = 0)) })
+    const view = mount(box, { reply: async () => refused("account_allowance_exhausted", (v) => (v.account.plan.window7d!.remaining_credits = 0)) })
     await flush()
-    expect(card()![1]).toEqual(["5 小时额度", "0 / 2,000"])
+    expect(card()![1]).toEqual(["7 日额度", "0 / 16,000"])
     const b = banner()!
     expect([b.kind, b.title, b.details]).toEqual(["warning", "现在发不了", [zh["codepuppy.ext.cloudErrAllowance"]]])
     expect(b.action!.textContent).toBe("打开余额支付")

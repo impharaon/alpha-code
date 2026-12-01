@@ -1,8 +1,3 @@
-import type {
-  PackageProfilePayloadV1,
-  PackageSupportedComponentV1,
-} from "./host-extension-package-contract/decoder"
-
 /**
  * MCP OAuth prerequisite v1 — the frozen shapes for the remote-MCP authorization kind whose
  * protocol authority is the *engine's* OAuth stack (`packages/opencode/src/mcp/**`), not a handler
@@ -118,34 +113,7 @@ export type PackageMcpOauthEvaluationV1 = {
  * Only the host-owned, strictly decoded payload is consulted — mirror of
  * `decodePackageConnectionPrerequisiteProfileV1` for the other authorization kind.
  */
-export function decodePackageMcpOauthPrerequisiteProfileV1(
-  component: PackageSupportedComponentV1,
-  payload: PackageProfilePayloadV1,
-): PackageMcpOauthPrerequisiteProfileV1 {
-  if (
-    payload.schema !== "codepuppy.host-extension-package.payload.mcp-remote.v1" ||
-    payload.behavior.auth === "none" ||
-    payload.behavior.auth.kind !== "mcp-oauth"
-  )
-    return { profile: PACKAGE_MCP_OAUTH_PREREQUISITE_PROFILE_V1, componentId: component.id, items: [] }
-  const auth = payload.behavior.auth
-  return {
-    profile: PACKAGE_MCP_OAUTH_PREREQUISITE_PROFILE_V1,
-    componentId: component.id,
-    items: [
-      {
-        prerequisiteId: `${component.id}#${auth.prerequisiteId}`,
-        componentId: component.id,
-        serviceId: component.id.slice(component.id.indexOf(":") + 1),
-        serverUrl: payload.behavior.url,
-        label: auth.label ?? auth.prerequisiteId,
-        // A component that is itself optional cannot impose a required prerequisite; a required
-        // component with `auth.required === false` may still install and stay unavailable.
-        required: component.required && auth.required,
-      },
-    ],
-  }
-}
+
 
 /**
  * Map one engine status answer to the readiness verdict admission consumes. `connected` is the

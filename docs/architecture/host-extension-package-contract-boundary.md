@@ -3,7 +3,7 @@ id: ARCH-alpha-code-host-extension-package-contract-boundary
 summary: "Host extension package contract boundary"
 title: Host extension package contract boundary
 kind: architecture
-status: active
+status: superseded
 owners:
   - alpha-code maintainers
 last_reviewed: 2026-08-01
@@ -11,6 +11,9 @@ review_after: 2027-01-27
 ---
 
 # Host extension package contract boundary
+
+此文保留版本 `44009144d9` 的历史契约记录。当前插件包文法与目录解码由 `packages/codepuppy-kernel/` 持有，桌面只消费内核 V2 结果；当前边界见[模块地图](../architecture/modules.md)。旧合同代码、独立发布产物及其 vendor lock 已随目录 V2 切换退役。
+
 
 ## Authority and scope
 

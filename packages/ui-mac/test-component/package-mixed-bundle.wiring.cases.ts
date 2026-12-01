@@ -18,7 +18,7 @@ const secretCanary = "REQ128_697_BUNDLE_SECRET_5b1e07"
 const snapshotDigest = "5".repeat(64)
 
 // 当前这一轮用的夹具(每个用例换一份;refreshRemoteCatalog 的 mock 每次读它)。
-let fixture: MixedBundleFixture = mixedBundleFixture()
+let fixture: MixedBundleFixture = await mixedBundleFixture()
 /** 让某个 URL 的取用失败 —— download fault 的到达方式。 */
 let failAssetUrlContaining: string | null = null
 let payloadFetches = 0
@@ -76,7 +76,7 @@ mock.module("../src/main/remote-catalog", () => ({
   refreshRemoteCatalog: async () =>
     realEvaluateRemoteCatalogPackages({
       source: "remote",
-      catalog: { version: "2026-08-01", entries: [{}], packages: [fixture.envelope] },
+      catalog: fixture.catalog,
       version: "2026-08-01",
       fetchedAt: "2026-08-01T00:00:00.000Z",
       via: "channel-dev",
@@ -99,36 +99,9 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   fetchedUrls.push(url)
   if (failAssetUrlContaining && url.includes(failAssetUrlContaining))
     return new Response("nope", { status: 503 })
-  // payload 的 url 都带 `/codepuppy-package/payload.json`;markdown 资产不带。
-  if (url.endsWith("/codepuppy-package/payload.json")) {
-    payloadFetches++
-    const component = fixture.envelope.components.find((entry) => entry.payloadRef.url === url)
-    if (!component) throw new Error(`unexpected payload fetch: ${url}`)
-    return new Response(fixture.payloadByDigest.get(component.payloadRef.sha256)!.slice(), { status: 200 })
-  }
   assetFetches++
-  // `#828`:技能载荷现在是**一份清单**,取用按 URL 的尾段路由到那一条的字节。
-  // 旧写法「不是 AGENT.md 就返回那一份 skill 字节」会让三个 URL 都拿到同一串 —— 那样
-  // 「逐文件比对字节」断言的就是夹具自己,而不是宿主把哪一份写到了哪里。
-  if (url.includes("AGENT.md")) {
-    const agent = fixture.assetByDigest.get(sha(fixture.agentAsset))
-    if (!agent) throw new Error(`unexpected asset fetch: ${url}`)
-    return new Response(agent.slice(), { status: 200 })
-  }
-  if (url.includes("COMMAND.md")) {
-    const command = fixture.assetByDigest.get(sha(fixture.commandAsset))
-    if (!command) throw new Error(`unexpected asset fetch: ${url}`)
-    return new Response(command.slice(), { status: 200 })
-  }
-  const prefix = "https://alphacodeone.com/catalog/assets/skill.generic-bundle-skill/1.0.0/"
-  if (url.startsWith(prefix)) {
-    const relative = url.slice(prefix.length)
-    // 按 **URL 那一侧**路由(逃逸用例里 `urlPath` 与 `path` 刻意不同)。
-    const file = fixture.skillFiles.find((candidate) => (candidate.urlPath ?? candidate.path) === relative)
-    if (!file) throw new Error(`unexpected asset fetch: ${url}`)
-    return new Response(file.data.slice(), { status: 200 })
-  }
-  throw new Error(`unexpected asset fetch: ${url}`)
+  if (url === fixture.catalog.usable[0]!.payloadUrl) return new Response(fixture.archive.slice())
+  throw Error("Unexpected archive fetch: " + url)
 }) as typeof fetch
 
 const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
@@ -155,7 +128,7 @@ afterAll(async () => {
 const root = () => ledgerFixture.paths.engine
 async function resetDisk() {
   await ledgerFixture.store.mutate("uninstall", async () => {}, db => { db.prepare("DELETE FROM packages").run(); return { value: undefined, afterCommit: [{ kind: "runtime-snapshot" }, { kind: "gc" }] } })
-  fixture = mixedBundleFixture()
+  fixture = await mixedBundleFixture()
   failAssetUrlContaining = null
   payloadFetches = 0
   assetFetches = 0
@@ -211,7 +184,7 @@ test("the production catalog channel installs a mixed bundle in one ledger trans
   const before = ledgerFixture.store.read(db => db.prepare("SELECT count(*) AS total FROM tx_log").get()!.total)
   const { result } = await installBundle("mixed-complete", grants())
   expect(result).toMatchObject({ ok: true })
-  expect(installedPackages().find(item => item.manifest.id === fixture.envelope.prelude.packageId)!.manifest.entries.map(entry => entry.id)).toEqual([ROOT_AGENT_ID, LEAF_SKILL_ID, LEAF_MCP_ID, LEAF_COMMAND_ID])
+  expect(installedPackages().find(item => item.manifest.id === fixture.manifest.id)!.manifest.entries.map(entry => entry.id).sort()).toEqual([ROOT_AGENT_ID, LEAF_SKILL_ID, LEAF_MCP_ID, LEAF_COMMAND_ID].sort())
   const view = packageView()
   expect(view.records.filter(record => record.kind !== "bundle").map(record => record.kind).sort()).toEqual(["agent", "command", "mcp", "skill"])
   expect(view.packageGraphs).toHaveLength(1)
@@ -224,7 +197,7 @@ test("the production catalog channel installs a mixed bundle in one ledger trans
 
 test("a single-file skill still installs through the same production path", async () => {
   await resetDisk()
-  fixture = mixedBundleFixture({ singleFileSkill: true })
+  fixture = await mixedBundleFixture({ singleFileSkill: true })
   expect((await installBundle("mixed-single", grants())).result).toMatchObject({ ok: true })
   const { directory } = skillFiles()
   expect(readdirSync(directory)).toEqual(["SKILL.md"])
@@ -233,7 +206,7 @@ test("a single-file skill still installs through the same production path", asyn
 
 test("a payload naming a path outside the skill root is refused with zero installed rows", async () => {
   await resetDisk()
-  fixture = mixedBundleFixture({ escapingSkillPath: true })
+  fixture = await mixedBundleFixture({ escapingSkillPath: true })
   const { result } = await installBundle("mixed-escape", grants())
   expect(result).toMatchObject({ ok: false })
   expect(String((result as { reason: string }).reason)).toContain("path")
@@ -254,7 +227,7 @@ test("removing the package deletes every skill file and its agent and MCP in one
 
 test("download and SQL commit failures leave all installed facts and snapshot old", async () => {
   await resetDisk()
-  failAssetUrlContaining = "AGENT.md"
+  failAssetUrlContaining = ".zip"
   expect((await installBundle("mixed-download-fault", grants())).result).toMatchObject({ ok: false })
   expect(installedPackages()).toEqual([])
   failAssetUrlContaining = null
@@ -291,9 +264,9 @@ test("signed package child toggles use the verified source integrity and refuse 
   const toggle = (state: "enabled" | "disabled") => handlers.get("ext-set-install-state")!({ sender: { id: 1 } }, { type: "mcp", name: "generic-bundle-remote", scope: "global", state })
   expect(await toggle("enabled")).toMatchObject({ ok: true })
   expect(await toggle("disabled")).toMatchObject({ ok: true })
-  const drifted = structuredClone(fixture.envelope)
-  drifted.components[0]!.payloadRef.sha256 = "0".repeat(64)
-  fixture = { ...fixture, envelope: drifted }
+  const drifted = structuredClone(fixture.manifest)
+  drifted.name += "-replacement"
+  fixture = { ...fixture, manifest: drifted, catalog: { ...fixture.catalog, usable: [{ ...fixture.catalog.usable[0]!, manifest: drifted }] } }
   expect(await toggle("enabled")).toMatchObject({ ok: false, code: "curation-unverifiable" })
   expect(installedPackages()[0]!.entries.find(item => item.entry.id === LEAF_MCP_ID)!.enabled).toBe(false)
 })

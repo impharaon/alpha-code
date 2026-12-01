@@ -1,8 +1,8 @@
 import { CN_MIRROR_ENV } from "../../shared/cn-mirrors"
 // Data layer for the Extension Hub (定制中心). Mirrors use-projects.ts: one read client + one
 // global SSE subscription, patching a Solid store in place. The "installed" truth comes from the
-// SDK (mcp.status) — alpha keeps NO separate persisted install store (ADR-014 §4). The browsable
-// catalog comes from the bundled resources/codepuppy-catalog.json.
+// main-owned package ledger with SDK runtime observations. Browsable packages arrive as evaluated
+// views of the verified V2 remote, cached or bundled snapshot.
 //
 // Catalog MCP install persists through main; main then asks the ext scheduler to reload the engine
 // (REQ-234 `#1529`: once every session on the instance is idle) so `{file:}` references resolve
@@ -77,6 +77,7 @@ export interface ExtensionsStore {
   /** REQ-234 `#1529`:main 对当前目录即时算出的「已安装 / 待重载 / 可用」(与 agent 工具同一权威)。
    *  行身份 (id, scope);读不出时保留上一份(不清空成「全都没装」)。 */
   hubRows: HubViewRow[]
+  hubWarnings: string[]
   ready: boolean
   error: boolean
 }
@@ -514,7 +515,7 @@ export function useExtensions(
   projectDir?: Accessor<string | undefined>,
   directories?: Accessor<readonly string[]>,
 ): ExtensionsApi {
-  const [store, setStore] = createStore<ExtensionsStore>({ mcp: {}, receipts: [], projectReceipts: [], agents: [], sessionGrants: [], sessionLink: {}, hubRows: [], ready: false, error: false })
+  const [store, setStore] = createStore<ExtensionsStore>({ mcp: {}, receipts: [], projectReceipts: [], agents: [], sessionGrants: [], sessionLink: {}, hubRows: [], hubWarnings: [], ready: false, error: false })
 
   let client: Client | undefined
   let generation = 0
@@ -564,6 +565,7 @@ export function useExtensions(
       const view = await extIpc.hubView(requestedProjectDir)
       if ((requestedProjectDir ?? undefined) !== (projectDir?.() ?? undefined)) return
       setStore("hubRows", Array.isArray(view?.rows) ? view.rows : [])
+      setStore("hubWarnings", view?.warnings ?? [])
     } catch {
       /* transient — keep previous rows */
     }

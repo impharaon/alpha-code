@@ -1,8 +1,6 @@
-import type {
-  CloudBehaviorV1,
-  PackageComponentSkipReasonV1,
-  PackageListingV1,
-} from "./host-extension-package-contract/decoder"
+import type { CloudBehaviorV1, CloudPipelineBehavior, PackagePresentation, PluginPackageV2 } from "@codepuppy/kernel"
+export const PACKAGE_COMPONENT_SKIP_REASONS_V1 = ["component-capability-unsupported", "component-media-type-mismatch", "component-profile-unsupported"] as const
+export type PackageComponentSkipReasonV1 = (typeof PACKAGE_COMPONENT_SKIP_REASONS_V1)[number]
 
 export const CATALOG_PACKAGE_REASON_CODES = [
   "package-compatible",
@@ -53,21 +51,11 @@ export type CatalogPackageViewV1 = {
       required: boolean
     }>
   }
-  presentation: {
+  ownership?: PluginPackageV2["ownership"]
+  presentation: PackagePresentation & {
     displayName: string
     description: string
     version: string
   }
-  /**
-   * `#1287`:签名信封里的上架呈现段,**逐字转发**。字段集的唯一权威是
-   * `codepuppy-package-envelope-v1.schema.json`,所以这里不重列一遍 —— 加字段只改那个 JSON。
-   * 缺席是常态(已发布的条目一个都没有),消费端必须当可选处理。
-   */
-  listing?: PackageListingV1
-  /**
-   * REQ-235(冻结面 F4):root 档案为 `cloud@1` 且判定 compatible 时,main 解码过的表单描述
-   * (`pipelineKind / fields / fixed / holdUsd / upstreamData`)。renderer 只按它画表单、组 input,
-   * 走既有 `cloud-dispatch` IPC;其它包恒缺席。
-   */
-  cloud?: CloudBehaviorV1
+  cloud?: CloudBehaviorV1 | CloudPipelineBehavior
 }

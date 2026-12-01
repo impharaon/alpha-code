@@ -39,10 +39,29 @@ Endpoint precedence is defined in
 The desktop consumes Code Puppy platform v1 through
 `packages/codepuppy-contracts-consumer`. Its
 `alpha-platform-contract.lock.json` pins repository
-`jinjunnn/alpha-platform` at immutable commit
-`3f2f0dda43066b42eac584d27e75844d42635369` and records the SHA-256 of every
+`impharaon/alpha-platform` at immutable commit
+`ddb9ed26374a1b7c88d80f49d4c7e452ed977e52` and records the SHA-256 of every
 vendored schema, limit document, producer fixture, consumer fixture, and
 negative fixture. This pin is independent of `bun.lock`.
+
+### Allowance refusals and wallet navigation
+
+PRO omits `window5h` from active account plans. The desktop decoder preserves
+that omission, and the sidebar and cloud preflight show only returned windows.
+No mirrored-window inference or account-summary refetch supplies missing 402 facts.
+OpenAI `error.code`, Anthropic `[failure_code=…]`, and `error.allowance` identify
+allowance exhaustion independently of protocol. Reset timestamps use local time.
+`route_usage_stopped` remains a separate billing-pause card.
+
+The allowance-exhausted card offers only **开启余额扣费**, opening the configured
+web origin's `/account`. Wallet-insufficient cards and the account sidebar keep
+recharge, opening `/wallet?tab=recharge`; subscription opens
+`/wallet?tab=subscription`. These pages use an in-app window without preload,
+with `partition: "persist:codepuppy-wallet"`, context isolation, sandboxing,
+Node integration disabled, and webviews disabled. In-window navigation, redirects, and
+popups stay at the S13-resolved web origin over HTTPS, with HTTP allowed only
+when that configured origin is `localhost` or `127.0.0.1`. Other HTTP(S) links
+open in the system browser; other schemes are blocked.
 
 ### Ledger V1 hard cut
 

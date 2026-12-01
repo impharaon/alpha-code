@@ -2,11 +2,11 @@ import { expect, test } from "bun:test"
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { Entry } from "../shared/host-extension-package-contract/plugin-package"
+import type { EntryV2 } from "@codepuppy/kernel"
 import { missingPackagePrograms } from "./package-preflight"
 
-const mcp = (...command: string[]) => ({ kind: "mcp", transport: "stdio", command: command.map(part => [part]) }) as unknown as Entry
-const lsp = (command: string) => ({ kind: "lsp", server: { command: [command] } }) as unknown as Entry
+const mcp = (...command: string[]) => ({ kind: "mcp", transport: "stdio", command: command.map(part => [part]) }) as unknown as EntryV2
+const lsp = (command: string) => ({ kind: "lsp", server: { command: [command] } }) as unknown as EntryV2
 
 test("a package's docker, bunx and language-server programs are reported when this computer lacks them, and only those", async () => {
   const directory = mkdtempSync(join(tmpdir(), "preflight-path-"))
@@ -25,7 +25,7 @@ test("a package's docker, bunx and language-server programs are reported when th
 test("programs the app's own runners supply, remote connectors and unresolved command parts are never reported", async () => {
   const empty = mkdtempSync(join(tmpdir(), "preflight-empty-"))
   try {
-    const entries = [mcp("npx", "-y", "example-mcp"), mcp("uvx", "example-mcp"), { kind: "mcp", transport: "http" }, { kind: "mcp", transport: "stdio", command: [[{ option: "launcher" }]] }, { kind: "skill" }] as unknown as Entry[]
+    const entries = [mcp("npx", "-y", "example-mcp"), mcp("uvx", "example-mcp"), { kind: "mcp", transport: "http" }, { kind: "mcp", transport: "stdio", command: [[{ option: "launcher" }]] }, { kind: "skill" }] as unknown as EntryV2[]
     expect(await missingPackagePrograms(entries, { PATH: empty })).toEqual([])
   } finally { rmSync(empty, { recursive: true, force: true }) }
 })
@@ -33,7 +33,7 @@ test("programs the app's own runners supply, remote connectors and unresolved co
 test("bundled npx and uvx runners remain available with dynamic plugin, setting and secret arguments", async () => {
   const entries = ["npx", "uvx"].flatMap(program => [
     { binding: "pluginRoot" }, { option: "launcher" }, { secret: "api-key" },
-  ].map(binding => ({ kind: "mcp", transport: "stdio", command: [[program], ["example-mcp"], [binding]] }))) as unknown as Entry[]
+  ].map(binding => ({ kind: "mcp", transport: "stdio", command: [[program], ["example-mcp"], [binding]] }))) as unknown as EntryV2[]
   expect(await missingPackagePrograms(entries, { PATH: "" })).toEqual([])
 })
 

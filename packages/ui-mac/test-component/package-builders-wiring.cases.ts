@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, expect, mock, test } from "bun:test"
-import bundledCatalog from "../src/renderer/extensions/codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../test-fixtures/catalog-v2/fixture"
+const bundledCatalog = await rendererCatalogFixture()
 import type { PackageAdmissionPreviewV1 } from "../src/shared/package-admission"
 
 type IpcHandler = (event: { sender: { id: number } }, ...args: unknown[]) => unknown
@@ -18,82 +19,25 @@ const sha = (data: Uint8Array | string) => createHash("sha256").update(data).dig
 const canonicalBytes = (value: unknown) => new TextEncoder().encode(`${JSON.stringify(value, null, 2)}\n`)
 
 const AGENT_MD = "---\nname: wired-agent\ndescription: REQ-128 705 wiring fixture\nmode: subagent\n---\nprompt body\n"
-const agentAssetBytes = new TextEncoder().encode(AGENT_MD)
 const secretCanary = "REQ128_705_WIRING_SECRET_4a71c9"
-
-const agentPayload = {
-  schema: "codepuppy.host-extension-package.payload.agent.v1",
-  behavior: {
-    targetDir: "codepuppy-agents",
-    asset: {
-      sha256: sha(agentAssetBytes),
-      bytes: agentAssetBytes.byteLength,
-      mediaType: "text/markdown",
-      url: "https://assets.test/req128-705/agent.md",
-    },
-  },
-}
-const mcpPayload = {
-  schema: "codepuppy.host-extension-package.payload.mcp-remote.v1",
-  behavior: {
-    url: "https://mcp.example.invalid/service",
-    headersTemplate: { Authorization: "Bearer {A_KEY}" },
-    requiredSecrets: ["A_KEY"],
-    auth: "none",
-  },
-}
-const secretCanaryReinstall = "REQ128_705_WIRING_SECRET_ROTATED_be03d2"
-const agentPayloadBytes = canonicalBytes(agentPayload)
-const mcpPayloadBytes = canonicalBytes(mcpPayload)
-
-const envelope = (
-  packageId: string,
-  componentId: string,
-  profileId: string,
-  payloadBytes: Uint8Array,
-  capabilities: string[],
-  payloadUrl: string,
-) => ({
-  schema: "codepuppy.host-extension-package.v1",
-  prelude: { packageId, version: "1.0.0" },
-  // #749 合同 v2:信封新增必填 `root`。本夹具是单组件,root 即该组件自身。
-  root: componentId,
-  presentation: { displayName: componentId, description: "REQ-128 #705 wiring fixture" },
-  components: [
-    {
-      id: componentId,
-      required: true,
-      dependencies: [],
-      profileId,
-      profileVersion: 1,
-      capabilities,
-      payloadRef: {
-        sha256: sha(payloadBytes),
-        bytes: payloadBytes.byteLength,
-        mediaType: `application/vnd.codepuppy.host-extension-package.${profileId}.v1+json`,
-        url: payloadUrl,
-      },
-    },
-  ],
-  capabilities,
-})
-
-const agentEnvelope = envelope(
-  "package:wired-agent",
-  "agent:wired-agent",
-  "agent",
-  agentPayloadBytes,
-  [],
-  "https://assets.test/req128-705/agent-payload.json",
-)
-const mcpEnvelope = envelope(
-  "package:wired-mcp",
-  "mcp:wired-mcp",
-  "mcp-remote",
-  mcpPayloadBytes,
-  ["codepuppy.secret-prerequisite.v1"],
-  "https://assets.test/req128-705/mcp-payload.json",
-)
+const secretCanaryReinstall = "REQ128_705_REENTRY_CANARY"
+const { catalogFixture, producerArchive } = await import("../test-fixtures/catalog-v2/fixture")
+const { archiveFixture } = await import("./package-mixed-bundle.fixture")
+const agent = structuredClone(catalogFixture().usable.find(item => item.manifest.id === "agent:bug-triage")!.manifest)
+agent.id = "package:wired-agent"; agent.name = "wired-agent"
+agent.entries[0]!.id = "agent:wired-agent"; agent.entries[0]!.sourceName = "wired-agent"
+if (agent.entries[0]!.kind !== "agent") throw Error("agent fixture")
+agent.entries[0]!.instruction = [AGENT_MD]
+const agentFixture = await archiveFixture(agent, new Map([[agent.entries[0]!.sourcePath, new TextEncoder().encode(AGENT_MD)]]))
+const mcp = structuredClone(catalogFixture().usable.find(item => item.manifest.id === "package:github")!.manifest)
+mcp.id = "package:wired-mcp"; mcp.name = "wired-mcp"
+const entry = mcp.entries[0]!
+if (entry.kind !== "mcp" || entry.transport === "stdio") throw Error("remote fixture")
+entry.id = "mcp:wired-mcp"; entry.sourceName = "wired-mcp"; entry.url = ["https://mcp.example.invalid/service"]; entry.headers = { Authorization: ["Bearer ", { secret: "A_KEY" }] }
+mcp.secrets = [{ id: "A_KEY", componentId: entry.id, label: "A_KEY", targets: [] }]
+const mcpFixture = await archiveFixture(mcp, new Map([[entry.sourcePath, canonicalBytes(entry)]]))
+mcpFixture.catalog.usable[0]!.payloadUrl += "?mcp"
+const fixtureCatalog = { ...catalogFixture(), usable: [...catalogFixture().usable, ...agentFixture.catalog.usable, ...mcpFixture.catalog.usable] }
 const snapshotDigest = "4".repeat(64)
 
 // ── 计数器:包住真实现,不改写行为 ────────────────────────────────────────────────────────────
@@ -144,7 +88,7 @@ mock.module("../src/main/remote-catalog", () => ({
   },
   refreshRemoteCatalog: async () => ({
     source: "remote",
-    catalog: { version: "2026-07-31", entries: [bundledCatalog.entries.find((entry) => entry.id === "mcp:playwright")!], packages: [agentEnvelope, mcpEnvelope] },
+    catalog: fixtureCatalog,
     version: "2026-07-31",
     fetchedAt: "2026-07-31T00:00:00.000Z",
     via: "channel-dev",
@@ -162,9 +106,10 @@ const originalFetch = globalThis.fetch
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
   expect(init?.redirect).toBe("error")
   const url = String(input)
-  if (url.endsWith("agent-payload.json")) return new Response(agentPayloadBytes, { status: 200 })
-  if (url.endsWith("mcp-payload.json")) return new Response(mcpPayloadBytes, { status: 200 })
-  if (url.endsWith("agent.md")) return new Response(agentAssetBytes, { status: 200 })
+  if (url === agentFixture.catalog.usable[0]!.payloadUrl) return new Response(Buffer.from(agentFixture.archive))
+  if (url === mcpFixture.catalog.usable[0]!.payloadUrl) return new Response(Buffer.from(mcpFixture.archive))
+  const item = fixtureCatalog.usable.find(item => item.payloadUrl === url)
+  if (item?.payloadBytes && item.payloadSha256) return new Response(await producerArchive({ url, bytes: item.payloadBytes, sha256: item.payloadSha256.slice(7) }))
   throw new Error(`unexpected fetch: ${url}`)
 }) as typeof fetch
 
@@ -233,7 +178,7 @@ test("the real catalog IPC installs an agent into the canonical tree and snapsho
 })
 
 test("the real catalog IPC installs a secret-bearing MCP without persisting credential values in a projection", async () => {
-  expect(await install("package:wired-mcp", "wiring-mcp-1", { "mcp:wired-mcp#A_KEY": secretCanary })).toMatchObject({ ok: true, kind: "mcp", name: "wired-mcp" })
+  expect(await install("package:wired-mcp", "wiring-mcp-1", { "A_KEY": secretCanary })).toMatchObject({ ok: true, kind: "mcp", name: "wired-mcp" })
   const paths = ledger.store.read(db => db.prepare("SELECT credential_path FROM package_secrets").all())
   expect(paths).toHaveLength(1)
   expect(readFileSync(String(paths[0]!.credential_path), "utf8")).toBe(secretCanary)
@@ -243,7 +188,7 @@ test("the real catalog IPC installs a secret-bearing MCP without persisting cred
 test("reinstall commits one new generation and collects only the superseded credential directory", async () => {
   const before = ledger.store.read(db => db.prepare("SELECT generation FROM packages WHERE package_id = 'package:wired-mcp'").get()!.generation)
   const previous = ledger.store.read(db => String(db.prepare("SELECT credential_path FROM package_secrets").get()!.credential_path))
-  expect(await install("package:wired-mcp", "wiring-mcp-reinstall-1", { "mcp:wired-mcp#A_KEY": secretCanaryReinstall })).toMatchObject({ ok: true })
+  expect(await install("package:wired-mcp", "wiring-mcp-reinstall-1", { "A_KEY": secretCanaryReinstall })).toMatchObject({ ok: true })
   const current = ledger.store.read(db => String(db.prepare("SELECT credential_path FROM package_secrets").get()!.credential_path))
   expect(current).not.toBe(previous)
   expect(existsSync(previous)).toBe(false)
@@ -254,7 +199,7 @@ test("reinstall commits one new generation and collects only the superseded cred
 test("A2 real source-install IPC routes catalog Playwright and a signed package through the single entry", async () => {
   const handler = handlers.get("ext-install-from-source")!
   expect(await handler({ sender: { id: 1 } }, { requestId: "catalog_playwright_a2", source: { kind: "catalog", catalogId: "mcp:playwright" }, effect: { kind: "all-projects" }, via: "hub" })).toMatchObject({ ok: true, packageId: "mcp:playwright", source: { kind: "catalog" }, installed: [{ kind: "mcp", hostName: "playwright" }] })
-  expect(findRecordV2(root, "mcp", "playwright")?.desiredState).toBe("enabled")
+  expect(findRecordV2(root, "mcp", "playwright")?.desiredState).toBe("disabled")
   expect(readMcpLeafStrict("playwright")).toMatchObject({ ok: true, value: { command: ["npx", "-y", "@playwright/mcp@0.0.77"] } })
   expect(await handler({ sender: { id: 1 } }, { requestId: "catalog_package_a2", source: { kind: "catalog", catalogId: "package:wired-agent" }, effect: { kind: "all-projects" }, via: "chat" })).toMatchObject({ ok: true, packageId: "package:wired-agent" })
 })

@@ -1,3 +1,4 @@
+import { catalogFixture } from "../../test-fixtures/catalog-v2/fixture"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { parse } from "jsonc-parser"
 import { existsSync } from "node:fs"
@@ -291,7 +292,7 @@ test("catalog item is usable only in project A and leaves both projects' config 
     ...h.planner,
     resolveEntry: async (id) => id === entry.id ? { entry, channel: "bundled", catalogVersion: entry.version! } : null,
     resolvePackage: unexpected,
-    root: () => h.root, userDataPath: h.userData, loadVerifiedCatalog: async () => ({ source: "bundled", catalog: { entries: [entry], packages: [] } }),
+    root: () => h.root, userDataPath: h.userData, loadVerifiedCatalog: async () => ({ source: "bundled", catalog: catalogFixture() }),
 
   }
   const apply = h.apply

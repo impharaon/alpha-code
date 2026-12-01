@@ -1,3 +1,4 @@
+import { catalogFixture, producerArchive } from "../catalog-v2/fixture"
 import { join } from "node:path"
 import opencode from "./opencode/provenance.json"
 import npm from "./opencode/npm/provenance.json"
@@ -6,6 +7,11 @@ const marketplace = () => Bun.file(join(fixtureRoot, ".claude-plugin/marketplace
 const archive = () => Bun.file(join(fixtureRoot, "claude-selection.tar.gz")).arrayBuffer()
 export async function fixtureFetch(url: string | URL | Request): Promise<Response> {
   const address = String(url)
+  if (address.includes("/catalog/v2/")) {
+    const item = catalogFixture().usable.find(item => item.payloadUrl === address)
+    if (!item?.payloadSha256 || item.payloadBytes === undefined) return new Response("not recorded", { status: 404 })
+    return new Response(await producerArchive({ url: address, sha256: item.payloadSha256.slice(7), bytes: item.payloadBytes }))
+  }
   // DESIGN-domestic-cloud-connectivity §4.7:市场清单先请求香港转发入口。本夹具只录了原地址的字节,转发地址一律回 404,
   // 于是用它的用例走「转发不可用 ⇒ 改取原地址」;转发成功的一臂在 plugin-sources.test.ts 的 §4.7 用例里单独判。
   if (address.startsWith("https://alpha-github-hk.tidelabs.click/")) return new Response("not recorded", { status: 404 })

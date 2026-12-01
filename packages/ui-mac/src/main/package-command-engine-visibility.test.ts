@@ -1,3 +1,5 @@
+import { archiveFixture, mixedBundleFixture } from "../../test-component/package-mixed-bundle.fixture"
+import { setPackageState } from "./packages-store/packages"
 import { packageComponentId } from "./packages-store/names"
 import { installedPackages } from "./packages-store/queries"
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
@@ -22,7 +24,6 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import type { CodePuppyPackageEnvelopeV1 } from "../shared/host-extension-package-contract/decoder"
 import type { PackageAdmissionPreviewV1 } from "../shared/package-admission"
 import { createPackageAdmissionCoordinator } from "./package-admission"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
@@ -45,54 +46,18 @@ const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("he
 const canonicalBytes = (value: unknown) => new TextEncoder().encode(`${JSON.stringify(value, null, 2)}\n`)
 const utf8 = (text: string) => new TextEncoder().encode(text)
 
-function commandFixture(
-  name = COMMAND_NAME,
-  componentId = COMPONENT_ID,
-  packageId = PACKAGE_ID,
-  template = utf8(TEMPLATE_MD),
-) {
-  const payload = {
-    schema: "codepuppy.host-extension-package.payload.command.v1",
-    behavior: {
-      template: {
-        sha256: sha(template),
-        bytes: template.byteLength,
-        mediaType: "text/markdown",
-        url: `https://example.invalid/assets/${name}/template.md`,
-      },
-      description: "req840 engine gate command",
-      subtask: true,
-    },
-  }
-  const payloadBytes = canonicalBytes(payload)
-  const envelope: CodePuppyPackageEnvelopeV1 = {
-    schema: "codepuppy.host-extension-package.v1",
-    prelude: { packageId, version: "1.0.0" },
-    presentation: { displayName: "command probe", description: "req840 engine visibility fixture" },
-    root: componentId,
-    components: [
-      {
-        id: componentId,
-        required: true,
-        dependencies: [],
-        profileId: "command",
-        profileVersion: 1,
-        capabilities: [],
-        payloadRef: {
-          sha256: sha(payloadBytes),
-          bytes: payloadBytes.byteLength,
-          mediaType: "application/vnd.codepuppy.host-extension-package.command.v1+json",
-          url: `https://example.invalid/packages/${name}/payload.json`,
-        },
-      },
-    ],
-    capabilities: [],
-  }
-  return {
-    envelope,
-    payloadByDigest: new Map([[sha(payloadBytes), payloadBytes]]),
-    assetByDigest: new Map([[sha(template), template]]),
-  }
+async function commandFixture(name = COMMAND_NAME, componentId = COMPONENT_ID, packageId = PACKAGE_ID, template = utf8("---\ndescription: req840 engine gate command\n---\n" + TEMPLATE_MD)) {
+  const bundle = await mixedBundleFixture()
+  const entry = bundle.manifest.entries.find(entry => entry.kind === "command")!
+  if (entry.kind !== "command") throw Error("Command fixture changed")
+  entry.id = componentId
+  entry.sourceName = name
+  entry.instruction = ["---\ndescription: req840 engine gate command\n---\n" + TEMPLATE_MD]
+  entry.invocation.fork = true
+  const manifest = { ...bundle.manifest, id: packageId, entries: [entry], secrets: [] }
+  const files = new Map(bundle.files)
+  files.set(entry.sourcePath, template)
+  return archiveFixture(manifest, files)
 }
 
 let tmp = ""
@@ -115,18 +80,17 @@ afterEach(async () => {
   rmSync(tmp, { recursive: true, force: true })
 })
 
-function coordinatorFor(fixture: ReturnType<typeof commandFixture>) {
+function coordinatorFor(fixture: Awaited<ReturnType<typeof commandFixture>>) {
   return createPackageAdmissionCoordinator({
     loadVerifiedCatalog: async () => ({
       source: "remote",
-      catalog: { version: "1", entries: [{}], packages: [fixture.envelope] },
+      catalog: fixture.catalog,
       snapshotDigest,
     }),
     advisoryGate: () => ({ allowed: true }),
     root: () => root,
     userDataPath: userData,
-    installability: { fetchPayload: async (ref) => fixture.payloadByDigest.get(ref.sha256)! },
-    fetchAsset: async (ref) => fixture.assetByDigest.get(ref.sha256)!,
+    fetchAsset: fixture.fetchAsset,
   })
 }
 
@@ -137,9 +101,9 @@ const previewOf = (outcome: AdmitOutcome): PackageAdmissionPreviewV1 => {
   return outcome.packageAuthorization
 }
 
-async function installCommandPackage(fixture: ReturnType<typeof commandFixture>, attemptId: string): Promise<AdmitOutcome> {
+async function installCommandPackage(fixture: Awaited<ReturnType<typeof commandFixture>>, attemptId: string): Promise<AdmitOutcome> {
   const admit = coordinatorFor(fixture)
-  const intent = { catalogId: fixture.envelope.prelude.packageId, scope: { scope: "global" as const }, attemptId }
+  const intent = { catalogId: fixture.manifest.id, scope: { scope: "global" as const }, attemptId }
   const preview = previewOf(await admit(intent))
   return admit({
     ...intent,
@@ -170,11 +134,13 @@ describe("#840 engine visibility —— 判据是引擎真的读它的那条路"
   test(
     "签名 command 包:装上 ⇒ 真引擎 GET /api/command 可见且真跑出签名模板;整包卸载 ⇒ 引擎不可见且 config 叶恢复",
     async () => {
-      const fixture = commandFixture()
+      const fixture = await commandFixture()
       const outcome = await installCommandPackage(fixture, "attempt-engine-gate")
       expect(outcome.ok, JSON.stringify(outcome).slice(0, 400)).toBe(true)
 
-      // 账本面(次级断言;主判据在下面的引擎读):enabled 直落账,configKey 同源。
+      // Catalog installation is disabled; the ordinary package state transition exposes it to the engine.
+      expect(findRecordV2(root, "command", COMMAND_NAME)?.desiredState).toBe("disabled")
+      await setPackageState(ledger.store, userData, PACKAGE_ID, "global", true)
       const record = findRecordV2(root, "command", COMMAND_NAME)
       expect(record?.desiredState).toBe("enabled")
       expect(record?.configKey).toBe(`command.${COMMAND_NAME}`)
@@ -200,24 +166,23 @@ describe("#840 engine visibility —— 判据是引擎真的读它的那条路"
   test("R1-1:三个保留名 command 组件 ⇒ 整包在资产下载之前具名拒绝", async () => {
     let assetFetches = 0
     for (const name of ["init", "review", "customize-opencode"]) {
-      const fixture = commandFixture(name, `command:${name}`, `package:command-reserved-${name}`)
+      const fixture = await commandFixture(name, `command:${name}`, `package:command-reserved-${name}`)
       const admit = createPackageAdmissionCoordinator({
         loadVerifiedCatalog: async () => ({
           source: "remote",
-          catalog: { version: "1", entries: [{}], packages: [fixture.envelope] },
+          catalog: fixture.catalog,
           snapshotDigest,
         }),
         advisoryGate: () => ({ allowed: true }),
     root: () => root,
         userDataPath: userData,
-                installability: { fetchPayload: async (ref) => fixture.payloadByDigest.get(ref.sha256)! },
-        fetchAsset: async (ref) => {
+                    fetchAsset: async (ref) => {
           assetFetches++
-          return fixture.assetByDigest.get(ref.sha256)!
+          return fixture.archive
         },
           })
       const outcome = await admit({
-        catalogId: fixture.envelope.prelude.packageId,
+        catalogId: fixture.manifest.id,
         scope: { scope: "global" as const },
         attemptId: `attempt-reserved-${name}`,
       })
@@ -231,14 +196,14 @@ describe("#840 engine visibility —— 判据是引擎真的读它的那条路"
   })
 
   test("签名 template 不是合法 UTF-8 ⇒ 资产摘要通过后仍 fail-closed", async () => {
-    const fixture = commandFixture(
+    const fixture = await commandFixture(
       "invalid-utf8",
       "command:invalid-utf8",
       "package:command-invalid-utf8",
       Uint8Array.from([0x66, 0x80, 0x6f]),
     )
     const outcome = await coordinatorFor(fixture)({
-      catalogId: fixture.envelope.prelude.packageId,
+      catalogId: fixture.manifest.id,
       scope: { scope: "global" as const },
       attemptId: "attempt-invalid-utf8",
     })

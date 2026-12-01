@@ -28,7 +28,8 @@ import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "b
 import presetSolid from "babel-preset-solid"
 import type { CodePuppyProject, CodePuppyProjectsApi } from "../src/renderer/sidebar/use-projects"
 import { dict as zh } from "../src/renderer/i18n/zh"
-import bundledCatalog from "../src/renderer/extensions/codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../test-fixtures/catalog-v2/fixture"
+const bundledCatalog = await rendererCatalogFixture()
 
 GlobalRegistrator.register()
 const solid = await import("solid-js/dist/solid.js")
@@ -112,7 +113,7 @@ const EXPLICIT: Record<string, (...args: unknown[]) => unknown> = {
     setInstallStateCalls.push(args[0])
     return { ok: true }
   },
-  "ext.inventoryView": async () => ({ rows: [] }),
+  "ext.inventoryView": async () => ({ rows: [], warnings: [] }),
   "ext.sessionGrants": async () => ({ grants: [] }),
   "ext.factorySkillIds": async () => [],
   "ext.remoteCatalog": async () => ({ source: "none", catalog: undefined }),

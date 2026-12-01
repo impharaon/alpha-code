@@ -15,7 +15,8 @@ import type { CloudDispatchBox } from "./cloud-dispatch-box"
 import type { createInstallConfirm } from "./install-confirm"
 import type { ExtensionDetail, InstalledPackageDetail } from "./extension-detail"
 import type { CatalogEntry, CloudPipelineSpec } from "./catalog-types"
-import bundledCatalog from "./codepuppy-catalog.json"
+import { rendererCatalogFixture } from "../../../test-fixtures/catalog-v2/fixture"
+const bundledCatalog = await rendererCatalogFixture()
 import { dict as zh } from "../i18n/zh"
 import { PROJECT_HIDDEN_DIR } from "../../shared/project-hidden-dir"
 

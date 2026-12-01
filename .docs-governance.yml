@@ -24,3 +24,11 @@ retained_paths:
     class: rule_asset
     authority: repository runtime loader and owner
     reason: Runtime-native rules and plans are protected execution assets outside developer-doc cleanup.
+  - path: docs/architecture/host-extension-package-contract-boundary.md
+    class: knowledge_asset
+    authority: docs/architecture/modules.md
+    reason: Protected historical V1 host-boundary inventory; the kernel V2 module map owns current runtime behavior.
+  - path: docs/contracts/host-extension-package-v1.md
+    class: historical
+    authority: docs/architecture/modules.md
+    reason: Retained historical contract index for fixed revision 44009144d9; V1 code and publication artifacts are retired.

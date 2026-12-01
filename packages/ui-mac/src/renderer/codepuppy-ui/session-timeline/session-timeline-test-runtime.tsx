@@ -78,6 +78,9 @@ const harnessIntents = {
   get recharge() {
     return intentsEnabled() ? () => void intentLog.turnErrorExits.push("recharge") : undefined
   },
+  get enableOverflow() {
+    return intentsEnabled() ? () => void intentLog.turnErrorExits.push("overflow") : undefined
+  },
   get signIn() {
     return intentsEnabled() ? () => void intentLog.turnErrorExits.push("signIn") : undefined
   },

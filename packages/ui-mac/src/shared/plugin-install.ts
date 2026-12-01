@@ -1,4 +1,4 @@
-import type { EnvironmentForward, McpTimeouts } from "./host-extension-package-contract/plugin-package"
+import type { EnvironmentForward, McpTimeouts } from "@codepuppy/kernel"
 export type EffectScopeV1 = { kind: "all-projects" } | { kind: "project"; directory: string }
 export type CreatedPluginDraftV1 = { searchId: string; name: string; description: string; files: { path: string; text: string }[] }
 export type InstallSourceRefV1 = { kind: "catalog"; catalogId: string } | { kind: "candidate"; candidateId: string } | { kind: "folder" } | { kind: "created"; draft: CreatedPluginDraftV1 }
@@ -95,7 +95,7 @@ function nonempty(value: unknown): value is string { return typeof value === "st
 function stringMap(value: unknown): value is Record<string, string> { return record(value) && Object.values(value).every((item) => typeof item === "string") }
 
 export function diagnosticNotRunning(
-  diagnostics: readonly import("./host-extension-package-contract/plugin-conversion").Diagnostic[],
+  diagnostics: readonly import("@codepuppy/kernel").Diagnostic[],
 ): PackageNotRunningV1[] {
   return diagnostics.map((diagnostic) => ({
     kind:

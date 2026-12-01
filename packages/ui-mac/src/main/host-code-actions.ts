@@ -225,7 +225,9 @@ export function createHostCodeActions(deps: {
           revision: canonicalJson([manifest, hostCode.runtime ? pluginTreeDigest(hostCode.runtime.tree) : null]),
           project,
           generation,
-          consentRequired: !existing?.grants.includes("host-code"),
+          consentRequired:
+            !existing?.grants.includes("host-code") ||
+            packagesStore().read((db) => db.prepare("SELECT source_key FROM packages WHERE pkg = ?").get(existing.pkg)?.source_key) !== hostCode.sourceKey,
           commit: () => commit(hostCode),
           release: () => {
             rmSync(dir, { recursive: true, force: true })

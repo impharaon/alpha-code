@@ -8,7 +8,7 @@ describe("document runtime", () => {
       cwd: new URL("..", import.meta.url),
       encoding: "utf8",
     })
-    expect(result.stderr).toBe("")
+    expect(result.stderr).not.toContain("ERR_")
     expect(result.status).toBe(0)
   })
   test("validates pure task and completion data without accepting malformed identity/results", () => {

@@ -134,7 +134,7 @@ export async function grantSessionGrant(rawInput: unknown, deps: SessionGrantDep
         json_extract(p.manifest_json, '$.version') AS version
         FROM packages p JOIN components c ON c.pkg = p.pkg
         WHERE p.scope = 'global' AND (p.package_id = ? OR c.entry_id = ?)
-        AND (json_extract(p.manifest_json, '$.ownership.curated') = 1 OR json_extract(p.manifest_json, '$.source.kind') = 'bundled')`).all(catalogId, catalogId)).map(row => ({ id: String(row.id), kind: String(row.kind), name: String(row.name), version: typeof row.version === "string" ? row.version : undefined }))
+        AND (json_extract(p.manifest_json, '$.source.kind') = 'listing' OR json_extract(p.manifest_json, '$.ownership.curated') = 1 OR json_extract(p.manifest_json, '$.source.kind') = 'bundled')`).all(catalogId, catalogId)).map(row => ({ id: String(row.id), kind: String(row.kind), name: String(row.name), version: typeof row.version === "string" ? row.version : undefined }))
     } catch { return undefined }
   })()
   if (!matches) return refuse("installed package ledger is unavailable — session grant refused")
@@ -201,7 +201,7 @@ export async function grantSessionGrant(rawInput: unknown, deps: SessionGrantDep
     return refuse(`mcp ${record.name}: install record has no version — cannot prove identity against the verified catalog (fail closed)`)
   if (!verified)
     return refuse(
-      `mcp ${record.name}: cannot verify curation — the entry is not resolvable from the verified catalog (delisted/offline/security state); session grant refused (fail closed)`,
+      `mcp ${record.name}: uncurated: cannot verify a session-grant policy for this V2 catalog package (use the regular enable channel)`,
     )
   const entry = verified.entry as { id?: unknown; type?: unknown; name?: unknown; version?: unknown }
   const entryVersion = typeof entry.version === "string" && entry.version ? entry.version : verified.catalogVersion

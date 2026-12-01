@@ -15,8 +15,8 @@ import type { createComponent } from "solid-js"
 import type { render } from "solid-js/web"
 import type { CloudFormBox } from "./cloud-form-box"
 import type { CloudJobEnvelope, CloudJobEvent } from "../../preload/types"
-import type { CloudBehaviorV1, CloudPayloadV1 } from "../../shared/host-extension-package-contract/decoder"
-import { HOST_EXTENSION_PACKAGE_CORPUS } from "../../shared/host-extension-package-contract/generate-artifact"
+import type { CloudBehaviorV1 } from "@codepuppy/kernel"
+import formBehavior from "../../../test-fixtures/catalog-v2/cloud-form.json"
 import { dict as zh } from "../i18n/zh"
 
 const directory = mkdtempSync(join(tmpdir(), "codepuppy-cloud-form-render-"))
@@ -69,11 +69,8 @@ afterAll(async () => {
   rmSync(directory, { recursive: true, force: true })
 })
 
-const corpus = (await Bun.file(
-  resolve(import.meta.dir, "../../shared/host-extension-package-contract", HOST_EXTENSION_PACKAGE_CORPUS),
-).json()) as { cases: Array<{ name: string; components: Array<{ payload: unknown }> }> }
-const described = () =>
-  structuredClone((corpus.cases.find((item) => item.name === "cloud-v1")!.components[0]!.payload as CloudPayloadV1).behavior)
+// Actual cloud form corpus retained when the package envelope was retired; schema owner is kernel.
+const described = () => structuredClone(formBehavior) as CloudBehaviorV1
 
 // Server shapes come from the pinned producer corpus, not a handwritten HTTP payload.
 const producer = join(import.meta.dir, "../../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer")

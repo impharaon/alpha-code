@@ -17,8 +17,8 @@ import type { render } from "solid-js/web"
 import type { CloudDispatchBox } from "./cloud-dispatch-box"
 import type { CloudFormBox } from "./cloud-form-box"
 import type { CloudJobEnvelope } from "../../preload/types"
-import type { CloudPayloadV1 } from "../../shared/host-extension-package-contract/decoder"
-import { HOST_EXTENSION_PACKAGE_CORPUS } from "../../shared/host-extension-package-contract/generate-artifact"
+import type { CloudBehaviorV1 } from "@codepuppy/kernel"
+import formBehavior from "../../../test-fixtures/catalog-v2/cloud-form.json"
 import { dict as zh } from "../i18n/zh"
 
 const directory = mkdtempSync(join(tmpdir(), "codepuppy-cloud-preflight-"))
@@ -83,11 +83,8 @@ const refused = (code: string, edit?: (value: AccountStatusV1) => void) =>
     edit?.(value)
   })
 
-const corpus = (await Bun.file(
-  resolve(import.meta.dir, "../../shared/host-extension-package-contract", HOST_EXTENSION_PACKAGE_CORPUS),
-).json()) as { cases: Array<{ name: string; components: Array<{ payload: unknown }> }> }
-const described = () =>
-  structuredClone((corpus.cases.find((item) => item.name === "cloud-v1")!.components[0]!.payload as CloudPayloadV1).behavior)
+// Actual cloud form corpus retained when the package envelope was retired; schema owner is kernel.
+const described = () => structuredClone(formBehavior) as CloudBehaviorV1
 
 // ── 挂载 ──────────────────────────────────────────────────────────────────────
 type Box = "form" | "legacy" | "code-review"

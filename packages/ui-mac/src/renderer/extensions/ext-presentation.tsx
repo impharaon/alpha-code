@@ -6,8 +6,6 @@
 import { createEffect, createRoot, createSignal, For, onCleanup, Show } from "solid-js"
 import type { CatalogEntry, CatalogSource } from "./catalog-types"
 import type { InstallReceiptType } from "../../preload/types"
-import type { PackageListingV1 } from "../../shared/host-extension-package-contract/decoder"
-import { packageListingTextV1 } from "../../shared/host-extension-package-contract/decoder"
 import { t } from "../i18n"
 import { isNetFailureLayer, PLUGIN_MCP_SERVICE_UNAVAILABLE } from "@opencode/schema/codepuppy-net-failure"
 import { netFailureCopy } from "../codepuppy-ui/net-failure-copy"
@@ -371,36 +369,8 @@ export function MoreMenu(p: {
  * 深色判据),而不是在 JS 里再实现一遍「现在算不算深色」—— 那会是同一条规则的第二个真源,
  * 且不会跟着用户中途换主题而更新。
  */
-export function PackageLogo(p: { listing: PackageListingV1 | undefined; fallback: string }) {
-  const logo = () => packageListingTextV1(p.listing, "logo")
-  const logoDark = () => packageListingTextV1(p.listing, "logoDark")
-  return (
-    <Show when={logo()} fallback={(p.fallback[0] ?? "?").toUpperCase()}>
-      {(light) => (
-        <>
-          <img
-            class="codepuppy-ext-logo"
-            data-package-logo="light"
-            data-has-dark={logoDark() ? "" : undefined}
-            src={light()}
-            alt=""
-            loading="lazy"
-          />
-          <Show when={logoDark()}>
-            {(dark) => (
-              <img
-                class="codepuppy-ext-logo"
-                data-package-logo="dark"
-                src={dark()}
-                alt=""
-                loading="lazy"
-              />
-            )}
-          </Show>
-        </>
-      )}
-    </Show>
-  )
+export function PackageLogo(p: { fallback: string }) {
+  return <>{(p.fallback[0] ?? "?").toUpperCase()}</>
 }
 
 // #1508: presentation only. IPC reasons and result discriminants stay unchanged.

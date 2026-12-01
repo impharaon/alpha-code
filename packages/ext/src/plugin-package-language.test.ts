@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { captureStandardFixture } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
-import { convertPluginTree } from "../../ui-mac/src/shared/host-extension-package-contract/plugin-conversion.mjs"
+import { convertPluginTree } from "@codepuppy/kernel"
 import { createPackageLanguageServices, type LanguageServerStatus } from "./plugin-package-language"
 
 const server = join(import.meta.dir, "plugin-package-language.server.ts")

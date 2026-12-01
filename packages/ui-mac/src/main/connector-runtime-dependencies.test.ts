@@ -82,30 +82,25 @@ test("Windows accepts only a real git.exe and keeps the other executable suffixe
   expect((await windows.checkConnectorRuntimeDependencies({ runtimeDep: ["git"], environment: { Path: root } })).executables.git).toBe(join(root, "git.exe"))
 })
 
-test("the pre-spawn read prefers the installed card version from local catalogs and never borrows another connector's card", async () => {
+test("the pre-spawn read uses the installed V2 declaration and prefers its project scope", async () => {
   const root = temporary()
   const global = join(root, "global")
   const project = join(root, "project")
   mkdirSync(global, { recursive: true })
   mkdirSync(project, { recursive: true })
-  const card = (version: string, runtimeDep: string[]): CatalogEntry => ({ id: "mcp:git", type: "mcp", name: "git", displayName: "Git", description: "", source: "official", category: "dev", version, installSpec: { kind: "mcp", mcpType: "local", command: ["uvx", "mcp-server-git", "--repository", "{workspace}"], runtimeDep } } as CatalogEntry)
-  const receipt = (version: string) => ({ id: "mcp:git", name: "git", type: "mcp" as const, scope: "global" as const, version, installedAt: "2026-11-27T00:00:00.000Z", origin: "catalog" as const })
   ledger = packageStoreFixture(root)
-  await seedInstalledPackage({ id: "mcp:git", kind: "mcp", name: "git", version: "1.0.0", origin: "catalog", leaf: { type: "local", command: ["uvx", "mcp-server-git"] } }, root)
+  await seedInstalledPackage({ id: "mcp:git", kind: "mcp", name: "git", version: "1.0.0", presentation: { runtimeDep: "uv, git" }, origin: "catalog", leaf: { type: "local", command: ["uvx", "mcp-server-git"] } }, root)
   // Local only (signed cache, then the bundled snapshot): the start path never refreshes the remote directory.
-  const catalogs = () => [{ entries: [card("2.0.0", ["uv", "git", "docker"]), { ...card("1.0.0", ["uv"]), id: "mcp:other" }], version: "2026-11-27" }, { entries: [card("1.0.0", ["uv", "git"])], version: "2026-11-01" }]
   const identity = { directory: project, server: "git", attempt: "a1" }
-  expect(installedConnectorDeclaration({ identity, catalogs })?.runtimeDep).toEqual(["uv", "git"])
-  // The installed version is in no local catalog any more: the connector's own card still declares its programs.
-  expect(installedConnectorDeclaration({ identity, catalogs: () => catalogs().slice(0, 1) })?.runtimeDep).toEqual(["uv", "git", "docker"])
-  expect(installedConnectorDeclaration({ identity: { ...identity, server: "absent" }, catalogs })).toBeUndefined()
-  await seedInstalledPackage({ id: "mcp:git", kind: "mcp", name: "git", version: "2.0.0", origin: "catalog", scope: { project }, leaf: { type: "local", command: ["uvx", "mcp-server-git"] } }, root)
-  const declared = installedConnectorDeclaration({ identity, catalogs })
+  expect(installedConnectorDeclaration({ identity })?.runtimeDep).toEqual(["uv", "git"])
+  expect(installedConnectorDeclaration({ identity: { ...identity, server: "absent" } })).toBeUndefined()
+  await seedInstalledPackage({ id: "mcp:git", kind: "mcp", name: "git", version: "2.0.0", presentation: { runtimeDep: "uv, git, docker" }, origin: "catalog", scope: { project }, leaf: { type: "local", command: ["uvx", "mcp-server-git"] } }, root)
+  const declared = installedConnectorDeclaration({ identity })
   expect(declared?.runtimeDep).toEqual(["uv", "git", "docker"])
   const marker = join(root, "executed")
   program(join(root, "usr-bin"), "git", marker, true)
   const facts = await connectorRuntimeDependencyReader(
-    { installed: async (value) => installedConnectorDeclaration({ identity: value, catalogs }), environment: () => ({ PATH: join(root, "usr-bin") }) },
+    { installed: async (value) => installedConnectorDeclaration({ identity: value }), environment: () => ({ PATH: join(root, "usr-bin") }) },
     system(),
   )(identity)
   expect(facts.missing).toEqual(["git", "docker"])

@@ -1,8 +1,3 @@
-import type {
-  PackageProfilePayloadV1,
-  PackageSupportedComponentV1,
-} from "./host-extension-package-contract/decoder"
-
 /**
  * Registered Code Puppy Connection v1 — the frozen shapes for the *other* remote-MCP authorization kind,
  * the one whose protocol authority is a handler compiled into this App rather than the engine's
@@ -16,7 +11,7 @@ import type {
  *    static table. Nothing in this file — or in any main module — may branch on a prefix, a
  *    segment, or a namespace inside that id. Re-deriving meaning from someone else's token is the
  *    `#737` defect class, and the discipline is written down in
- *    `docs/architecture/host-extension-package-contract-boundary.md`.
+ *    the kernel package boundary.
  *
  * 2. **Handler output is untrusted input.** A handler runs App code, but it speaks to a third
  *    party, so what comes back is decoded with an exact key allowlist before a single byte of it
@@ -206,33 +201,7 @@ const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/
  * Only the host-owned, already strictly decoded payload is consulted — the web Declaration is
  * absent from this API for the same reason it is absent from the secret projection.
  */
-export function decodePackageConnectionPrerequisiteProfileV1(
-  component: PackageSupportedComponentV1,
-  payload: PackageProfilePayloadV1,
-): PackageConnectionPrerequisiteProfileV1 {
-  if (
-    payload.schema !== "codepuppy.host-extension-package.payload.mcp-remote.v1" ||
-    payload.behavior.auth === "none" ||
-    payload.behavior.auth.kind !== "codepuppy-connection"
-  )
-    return { profile: CODEPUPPY_CONNECTION_PREREQUISITE_PROFILE_V1, componentId: component.id, items: [] }
-  const auth = payload.behavior.auth
-  return {
-    profile: CODEPUPPY_CONNECTION_PREREQUISITE_PROFILE_V1,
-    componentId: component.id,
-    items: [
-      {
-        prerequisiteId: `${component.id}#${auth.prerequisiteId}`,
-        componentId: component.id,
-        handlerId: auth.connectionHandlerId,
-        label: auth.label ?? auth.prerequisiteId,
-        // A component that is itself optional cannot impose a required prerequisite; a required
-        // component with `auth.required === false` may still install and stay unavailable.
-        required: component.required && auth.required,
-      },
-    ],
-  }
-}
+
 
 /**
  * Strictly decode what a handler returned. Unknown keys are refused rather than dropped: dropping

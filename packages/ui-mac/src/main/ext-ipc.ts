@@ -1,6 +1,6 @@
 import { packageNodeRecord } from "./packages-store/queries"
-import { resolveVerifiedPackageV1 } from "./package-installability"
-import { prepareCatalogPackage } from "./packages-store/catalog"
+import { evaluateCatalogPackagesForHost, resolveVerifiedPackageV1 } from "./package-installability"
+import { acceptedCatalogPackage, prepareCatalogPackage } from "./packages-store/catalog"
 import type { PlannerDeps } from "./ext-install-planner"
 import { createPackageMcpOauthEngineV1 } from "./package-mcp-oauth"
 import { grantSessionGrant, revokeSessionGrant, sessionGrantRegistry } from "./ext-session-grants"
@@ -68,8 +68,9 @@ import { factoryDeniedSkills } from "../../../ext/src/factory-deny"
 import { type EcosystemPackageInstaller } from "./ecosystem-import"
 // REQ-099(ADR-028):main-only 安装计划 + v2 账本。随包 catalog 快照 = 验签远端/缓存不可用时的
 // 兜底真源(ADR-023 两级真源;与 renderer 的 B20 兜底同一字节)。
-import bundledCatalogJson from "../renderer/extensions/codepuppy-catalog.json"
-import type { BundledCatalogSnapshotV1, Catalog } from "../renderer/extensions/catalog-types"
+import { verifyCatalogSnapshot, type DecodedCatalog, type SignedCatalogSnapshot } from "./catalog-channels"
+import bundledSnapshot from "../../resources/catalog-v2/snapshot.json"
+import type { Catalog } from "../renderer/extensions/catalog-types"
 import { assertCodePuppyEnvironmentIdentity, getCodePuppyEnvironment } from "./codepuppy-environment"
 import { createInventoryQuery } from "./ext-inventory"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
@@ -146,21 +147,22 @@ assertCodePuppyEnvironmentIdentity()
     // bundled 兜底同一信任根(随 app 签名分发),且 enable 侧还要 envelopeDigest / payloadDigest
     // 与准入期 V3 图逐项相等(ext-install-planner.verifyPackageCandidate)—— bundled 永远启不动
     // 一份不是逐字节同一 envelope 的安装。行为钉在 ext-set-state-tx.test.ts 的 `#1136` describe。
-    let effective: Promise<{ entries: Catalog["entries"]; raw: unknown; channel: "remote" | "cache" | "bundled"; version: string }> | null = null
+    let effective: Promise<{ entries: Catalog["entries"]; raw: DecodedCatalog; channel: "remote" | "cache" | "bundled"; version: string }> | null = null
     const effectiveCatalog = () =>
       (effective ??= (async () => {
         const rc = await refreshRemoteCatalog(userDataPath, registryChannel)
         if (rc.source !== "none") {
-          const cat = rc.catalog as Catalog
-          return { entries: cat.entries ?? [], raw: rc.catalog as unknown, channel: rc.source, version: String(cat.version ?? rc.version) }
+          const cat = rc.catalog
+          return { entries: [], raw: rc.catalog, channel: rc.source, version: String(cat.version ?? rc.version) }
         }
         // #314/#315:security 类失败落到 bundled 只用于**浏览**;激活解析拒绝(review B2)。
         if (rc.reasonClass === "security") {
           securityBlocked = true
           console.error(`[ext-ipc] catalog SECURITY failure (${rc.error}) — bundled catalog is browse-only; activation resolution REFUSED`)
         }
-        const bundled = bundledCatalogJson as unknown as BundledCatalogSnapshotV1
-        return { entries: bundled.entries, raw: bundledCatalogJson as unknown, channel: "bundled" as const, version: bundled.version }
+        const bundled = verifyCatalogSnapshot(bundledSnapshot as SignedCatalogSnapshot, "stable", Date.now())
+        if (!bundled) throw Error("Bundled V2 catalog verification failed")
+        return { entries: [], raw: bundled.catalog, channel: "bundled" as const, version: bundled.catalog.version }
       })())
     // #315(review B1):advisory 视图**懒冻结** —— 首次取用发生在 resolveEntry 的 await
     // 刷新(可能持久化更新公示)之后,保证本操作用的是刷新后的视图;冻结后 bundle fan-out
@@ -678,12 +680,13 @@ const resolveEffectiveCatalog = async (): Promise<{
   }> => {
     const rc = await refreshRemoteCatalog(userDataPath, registryChannel)
     if (rc.source !== "none") {
-      const cat = rc.catalog as Catalog
+      const cat = rc.catalog
       // REQ-234 `#1531`(审计 R1 Major 2):同一次刷新里 main 评估过的签名包视图,三档视图据此把包列给 agent。
-      return { entries: cat.entries ?? [], channel: rc.source, version: String(cat.version ?? rc.version), ...(rc.packageViews ? { packages: rc.packageViews } : {}) }
+      return { entries: [], channel: rc.source, version: String(cat.version ?? rc.version), ...(rc.packageViews ? { packages: rc.packageViews } : {}) }
     }
-    const bundled = bundledCatalogJson as unknown as BundledCatalogSnapshotV1
-    return { entries: bundled.entries, channel: "bundled" as const, version: bundled.version }
+    const bundled = verifyCatalogSnapshot(bundledSnapshot as SignedCatalogSnapshot, "stable", Date.now())
+        if (!bundled) throw Error("Bundled V2 catalog verification failed")
+    return { entries: [], channel: "bundled" as const, version: bundled.catalog.version }
   }
 
 const pluginSources = createPluginSources({
@@ -698,13 +701,20 @@ const pluginSources = createPluginSources({
       ]
     },
     catalog: async () => {
-      const catalog = await resolveEffectiveCatalog()
-      return [...catalog.entries.map((entry) => ({ id: entry.id, source: "catalog" as const, name: entry.name, displayName: entry.displayName, description: entry.description, kind: entry.type === "mcp" ? "mcp" as const : "plugin" as const, upstream: { version: entry.version } })), ...(catalog.packages ?? []).map((entry) => ({ id: entry.catalogId, source: "catalog" as const, name: entry.presentation.displayName, displayName: entry.presentation.displayName, description: entry.presentation.description, kind: "plugin" as const, upstream: { version: entry.presentation.version } }))]
+      const loaded = await packageAdmissionDeps.loadVerifiedCatalog()
+      if (loaded.source === "none") return []
+      const evaluated = await evaluateCatalogPackagesForHost(loaded.catalog)
+      return evaluated.views.filter(view => view.verdict === "compatible").map(view => ({
+        id: view.catalogId, source: "catalog" as const,
+        name: loaded.catalog.usable.find(item => item.manifest.id === view.catalogId)!.manifest.name,
+        displayName: view.presentation.displayName, description: view.presentation.description,
+        kind: "plugin" as const, upstream: { version: view.presentation.version },
+      }))
     },
     catalogPackage: async (id, version) => {
       const loaded = await packageAdmissionDeps.loadVerifiedCatalog()
       if (loaded.source === "none") return
-      const item = (await prepareCatalogPackage({ catalog: loaded.catalog, packageId: id })).manifest
+      const item = (await acceptedCatalogPackage({ catalog: loaded.catalog, packageId: id })).manifest
       return !version || item.version === version ? item : undefined
     },
   })
@@ -719,9 +729,10 @@ const packageUpdates = createPackageUpdateChecker({
     },
     sources: pluginSources,
     catalogVersion: async id => {
-      const catalog = await resolveEffectiveCatalog()
-      const entry = catalog.entries.find(entry => entry.id === id)
-      return entry ? entry.version || catalog.version : catalog.packages?.find(item => item.catalogId === id)?.presentation.version
+      const loaded = await packageAdmissionDeps.loadVerifiedCatalog()
+      if (loaded.source === "none") return
+      const item = loaded.catalog.usable.find(item => item.manifest.id === id)
+      return item ? item.manifest.version ?? loaded.catalog.version : undefined
     },
   })
 
@@ -1072,11 +1083,7 @@ ipcMain.handle("ext-inventory-view", async (_event: IpcMainInvokeEvent, projectD
 
 const connectorWorkspace = (identity: { directory: string; server: string }, folder: string) => bindConnectorWorkspace({ identity, folder }, reloads.request)
 
-const connectorCatalogs = () => {
-  const cached = readCachedCatalog(userDataPath)
-  const bundled = bundledCatalogJson as unknown as BundledCatalogSnapshotV1
-  return [...(cached ? [{ entries: (cached.catalog as Catalog).entries ?? [], version: cached.version }] : []), { entries: bundled.entries, version: bundled.version }]
-}
+
 
 const ecosystemPackageInstaller: EcosystemPackageInstaller = async (source) => {
     try {
@@ -1091,5 +1098,5 @@ const ecosystemPackageInstaller: EcosystemPackageInstaller = async (source) => {
   }
 
 const ecosystemGlobalSkillInstaller = (dir: string) => ecosystemPackageInstaller({ dir })
-  return { ledgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, connectorCatalogs }
+  return { ledgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace }
 }

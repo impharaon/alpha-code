@@ -28,6 +28,8 @@ miss() {
 need_file() { [ -s "$1" ] || miss "$1"; }
 need_dir() { { [ -d "$1" ] && [ -n "$(ls -A "$1" 2>/dev/null)" ]; } || miss "$1"; }
 
+need_file "$res/catalog-v2/snapshot.json"          # signed offline catalog V2
+need_dir "$res/bundled-packages"                  # kernel bundled adapter declarations
 need_dir "$res/skills"                    # builtin skills (installable via 定制中心)
 need_file "$res/skills/skill-creator/SKILL.md"       # REQ-036 出厂技能(skills.paths 原位引用)
 # 出厂技能基线(REQ-082 时点 = 7 件,与 factory-skills.ts FACTORY_SKILL_IDS 一致;skill-creator 在上面)

@@ -1,3 +1,4 @@
+import producer from "../../test-fixtures/catalog-v2/producer.json"
 import { layoutPaths } from "./user-data-layout"
 // REQ-101 #315 —— advisory 激活闸:匹配语义(向量钉住)+ 新鲜度 + 生产链 wiring
 // (真实 refreshChannelCatalog 落盘 → makeAdvisoryGate 真信任链 → planner 真函数)。
@@ -155,7 +156,7 @@ describe("#315 生产链 wiring:refresh 落盘 → makeAdvisoryGate 真信任链
     return { keyId: crypto.createHash("sha256").update(der).digest("hex"), publicKeyB64: der.toString("base64"), privateKey }
   }
   const signB64 = (body: string, key: TestKey) => crypto.sign(null, Buffer.from(body, "utf8"), key.privateKey).toString("base64")
-  const BASE = "https://wiring.test/catalog/v1"
+  const BASE = "https://wiring.test/catalog/v2"
   const sha256Hex = (b: string | Buffer) => crypto.createHash("sha256").update(b).digest("hex")
 
   test("远端公示的 active advisory 经真实验证链落盘后,disabled→enabled 被真 planner 拒", async () => {
@@ -180,7 +181,7 @@ describe("#315 生产链 wiring:refresh 落盘 → makeAdvisoryGate 真信任链
         { advisoryId: "adv-wire-1", catalogId: "skill:demo", reason: "wiring test advisory", publishedAt: "2026-07-13T00:00:00.000Z", status: "active" },
       ],
     })
-    const payload = doc({ version: "2.0.0", entries: [{ id: "skill:demo" }] })
+    const payload = doc({ ...producer, version: "2.0.0" })
     const stable = doc({
       schema: "codepuppy.catalog.channel-metadata.v1",
       channel: "stable",
@@ -222,13 +223,14 @@ describe("#315 生产链 wiring:refresh 落盘 → makeAdvisoryGate 真信任链
       return hit === undefined ? new Response("nf", { status: 404 }) : new Response(hit)
     }) as typeof fetch
 
+    ledger = packageStoreFixture(dir)
     // ① 真实验证链拉取并落盘(trust/snapshot/advisories/channel 全过)
     const r = await refreshChannelCatalog(dir, "stable", { fetchImpl, now: () => NOW, baseUrl: BASE, builtinKeyB64: k.publicKeyB64 })
     expect(r.source).toBe("remote")
 
     // ② 账本里放一条 disabled 的 catalog 来源 v2 record(全局 scope)
-    ledger = packageStoreFixture(dir)
-    const globalRoot = ledger.paths.engine
+    const globalRoot = ledger!.paths.engine
+    // const globalRoot = ledger.paths.engine
     await seedInstalledPackage({ id: "skill:demo", kind: "skill", name: "demo", origin: "catalog", desiredState: "disabled" }, dir)
 
     // ③ 真 gate(makeAdvisoryGate 读真实 state,真信任链)+ 真 planner:enable 被拒
@@ -258,12 +260,12 @@ describe("#315 review B1:懒冻结顺序(刷新后首次取用;冻结后不再�
       return { keyId: crypto.createHash("sha256").update(der).digest("hex"), publicKeyB64: der.toString("base64"), privateKey }
     })()
     const signB64 = (body: string) => crypto.sign(null, Buffer.from(body, "utf8"), k.privateKey).toString("base64")
-    const BASE = "https://lazy.test/catalog/v1"
+    const BASE = "https://lazy.test/catalog/v2"
     const sha = (b: string | Buffer) => crypto.createHash("sha256").update(b).digest("hex")
     const doc = (o: Record<string, unknown>) => JSON.stringify(o, null, 2)
     const trust = doc({ schema: "codepuppy.catalog.trust.v1", sequence: 1, publishedAt: "2026-07-13T00:00:00.000Z", expires: "2026-12-31T00:00:00.000Z", keyId: k.keyId, keys: [{ keyId: k.keyId, publicKey: k.publicKeyB64, status: "active", notBefore: "2026-01-01T00:00:00.000Z" }], revokedTargets: [] })
     const advisories = doc({ schema: "codepuppy.catalog.advisories.v1", sequence: 1, publishedAt: "2026-07-13T00:00:00.000Z", expires: "2026-12-31T00:00:00.000Z", keyId: k.keyId, records: [{ advisoryId: "adv-lazy-1", catalogId: "skill:lazy", reason: "x", publishedAt: "2026-07-13T00:00:00.000Z", status: "active" }] })
-    const payload = doc({ version: "1.0.0", entries: [{ id: "skill:lazy" }] })
+    const payload = doc({ ...producer, version: "1.0.0" })
     const stable = doc({ schema: "codepuppy.catalog.channel-metadata.v1", channel: "stable", sequence: 1, publishedAt: "2026-07-13T00:00:00.000Z", expires: "2026-08-12T00:00:00.000Z", keyId: k.keyId, target: { catalogVersion: "1.0.0", sha256: sha(payload), bytes: Buffer.byteLength(payload), url: `${BASE}/releases/1.0.0/catalog.json`, sigUrl: `${BASE}/releases/1.0.0/catalog.json.sig` } })
     const entryOf = (b: string) => ({ sequence: (JSON.parse(b) as { sequence: number }).sequence, sha256: sha(b) })
     const snapshot = doc({ schema: "codepuppy.catalog.snapshot.v1", sequence: 1, publishedAt: "2026-07-13T00:00:00.000Z", expires: "2026-08-12T00:00:00.000Z", keyId: k.keyId, entries: { trust: entryOf(trust), stable: entryOf(stable), advisories: entryOf(advisories) } })
@@ -276,6 +278,7 @@ describe("#315 review B1:懒冻结顺序(刷新后首次取用;冻结后不再�
     }
     const fetchImpl = (async (u: string | URL | Request) => (routes[String(u)] === undefined ? new Response("nf", { status: 404 }) : new Response(routes[String(u)]))) as typeof fetch
 
+    ledger = packageStoreFixture(dir)
     // 复刻 ext-ipc 懒冻结:memo 首次取用在 refresh 之后
     let memo: ReturnType<typeof makeAdvisoryGate> | null = null
     const lazy: ReturnType<typeof makeAdvisoryGate> = (i) => (memo ??= makeAdvisoryGate(dir, { now: () => NOW, builtinKeyB64: k.publicKeyB64 }))(i)

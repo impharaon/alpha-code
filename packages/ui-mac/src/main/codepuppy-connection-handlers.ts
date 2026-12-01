@@ -16,7 +16,7 @@ import type {
  * prefix test, no namespace split, no "ids starting with `alpha-` are ours". The decoder already
  * froze the grammar; re-deriving meaning downstream is the `#737` defect class, where a wrapper
  * quietly re-implements someone else's rules and drifts from them
- * (`docs/architecture/host-extension-package-contract-boundary.md`).
+ * (the kernel package boundary).
  *
  * **The table is empty in this build, and that is the shipped behaviour, not a stub.** Concrete
  * provider connectors are out of scope for `#704`; until one is reviewed and added here, every

@@ -1,3 +1,4 @@
+import { packagesStoreForRead } from "./packages-store/service"
 // ext-advisory-gate — REQ-101 #315:advisory 激活闸(「允许缓存但禁止再启用」的消费端执行点)。
 //
 // 语义(合同 §4 R14 + 2026-07-15 裁决):
@@ -125,8 +126,9 @@ export function evaluateAdvisoryGate(
 export function makeAdvisoryGate(userDataPath: string, deps: ChannelClientDeps = {}): AdvisoryGate {
   const nowMs = (deps.now ?? Date.now)()
   const builtin = deps.builtinKeyB64 ?? BUILTIN_CATALOG_PUBKEY_B64
-  const trust = readCachedTrust(userDataPath, builtin, nowMs)
-  const verified = trust ? readAdvisoriesLKG(userDataPath, trust.doc, nowMs) : null
+  const store = deps.store ?? packagesStoreForRead(userDataPath)
+  const trust = store ? readCachedTrust(userDataPath, builtin, nowMs, store) : null
+  const verified = trust ? readAdvisoriesLKG(userDataPath, trust.doc, nowMs, store) : null
   return (input) => {
     const r = evaluateAdvisoryGate(verified, input)
     if (!r.allowed) {
@@ -150,8 +152,9 @@ export function listAdvisoryBlockedFacts(
 ): { ids: string[]; fresh: boolean } {
   const nowMs = (deps.now ?? Date.now)()
   const builtin = deps.builtinKeyB64 ?? BUILTIN_CATALOG_PUBKEY_B64
-  const trust = readCachedTrust(userDataPath, builtin, nowMs)
-  const verified = trust ? readAdvisoriesLKG(userDataPath, trust.doc, nowMs) : null
+  const store = deps.store ?? packagesStoreForRead(userDataPath)
+  const trust = store ? readCachedTrust(userDataPath, builtin, nowMs, store) : null
+  const verified = trust ? readAdvisoriesLKG(userDataPath, trust.doc, nowMs, store) : null
   const ids = new Set<string>()
   for (const office of ARCHIVED_OFFICE_ADVISORIES) ids.add(office.catalogId)
   for (const office of RETIRED_COMMUNITY_OFFICE_CONNECTORS) ids.add(office.catalogId)

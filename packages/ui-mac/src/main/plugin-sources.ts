@@ -876,7 +876,7 @@ function pax(bytes: Uint8Array): Record<string, string> {
 
 
 /** A hint from the same metadata authority as source discovery; unavailable metadata never pins a command. */
-export async function suggestPluginVersion(entry: Extract<import("../shared/host-extension-package-contract/plugin-package").Entry, { kind: "mcp" }>, request: (url: string, init?: RequestInit) => Promise<Response> = fetch) {
+export async function suggestPluginVersion(entry: Extract<import("@codepuppy/kernel").EntryV2, { kind: "mcp" }>, request: (url: string, init?: RequestInit) => Promise<Response> = fetch) {
   if (entry.transport !== "stdio" || !entry.floatingVersion) return
   const launcher = entry.command[0]?.[0]
   if (launcher !== "npx" && launcher !== "uvx") return

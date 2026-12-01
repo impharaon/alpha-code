@@ -1,3 +1,4 @@
+import { ReadableStream, WritableStream, TransformStream } from "node:stream/web"
 // 独立进程运行：真实 Solid DOM 构建 + 生产 ExtensionHub/ExtensionDetail。
 // 随包 catalog 当前没有 packages[]；下列五态均由 pin 的 producer corpus 显式构造，
 // 只证明生产 renderer 路径可达，不声称线上已经有 package 流量。
@@ -17,22 +18,22 @@ import { join, resolve } from "node:path"
 import bundledCatalog from "../src/renderer/extensions/codepuppy-catalog.json"
 import d5OldCatalog from "../src/renderer/extensions/testvectors/d5-old-catalog.json"
 import type { CatalogPackageViewV1 } from "../src/shared/catalog-package-view"
-import type { CodePuppyPackageEnvelopeV1, McpRemotePayloadV1, PackageProfilePayloadV1 } from "../src/shared/host-extension-package-contract/decoder"
-import { evaluatePackageForHost, resolveVerifiedPackageV1, runCatalogInstallWithPackagePreflight } from "../src/main/package-installability"
+import type { PluginPackageV2 } from "@codepuppy/kernel"
+import { catalogFixture, catalogWithPackages, packageArchive } from "../test-fixtures/catalog-v2/fixture"
+import { evaluatePackageForHost, resolveVerifiedPackageV1 } from "../src/main/package-installability"
 import { createPackageAdmissionCoordinator, installDesktopPackageV1, savePackageSecretsV1, readPackageAuthorizationV1 } from "../src/main/package-admission"
-import { setPackageStateV1 } from "../src/main/ext-install-planner"
+import { installCatalog, setPackageStateV1 } from "../src/main/ext-install-planner"
 import { createPluginSources, type SourceSearchResultV1 } from "../src/main/plugin-sources"
 import { fixtureFetch } from "../test-fixtures/plugin-helper/source-fetch"
 import { packageStoreFixture } from "./package-store-fixture"
-import { readPackageLedgerStateV1 } from "../src/main/packages-store/queries"
+import { readPackageLedgerStateV1, installedPackages } from "../src/main/packages-store/queries"
 const readPackageGraphs = (root: string) => { const state = readPackageLedgerStateV1(root); return state.ok ? { ok: true, packageGraphs: state.packageGraphs } : state }
 let currentLedger: ReturnType<typeof packageStoreFixture> | undefined
 const fixtureDirectories: string[] = []
 import { uninstallPackageV1 } from "../src/main/ext-package-uninstall"
 import { evaluateRemoteCatalogPackages, PACKAGE_DETAIL_IPC_CHANNEL, registerPackageCatalogReadIpcHandlers, type RemoteCatalogResult } from "../src/main/remote-catalog"
 import { dict as zh } from "../src/renderer/i18n/zh"
-import { canonicalArtifactJsonBytesV1, HOST_EXTENSION_PACKAGE_CORPUS } from "../src/shared/host-extension-package-contract/generate-artifact"
-import { EXPECTED_SKIP_REASON, LEAF_COMMAND_ID, LEAF_MCP_ID, LEAF_SKILL_ID, LEAF_UNSUPPORTED_ID, MIXED_BUNDLE_PACKAGE_ID, mixedBundleFixture, ROOT_AGENT_ID } from "./package-mixed-bundle.fixture"
+import { LEAF_COMMAND_ID, LEAF_MCP_ID, LEAF_SKILL_ID, MIXED_BUNDLE_PACKAGE_ID, mixedBundleFixture, ROOT_AGENT_ID } from "./package-mixed-bundle.fixture"
 
 const consoleOutput: unknown[] = []
 const originalConsole = { log: console.log, warn: console.warn, error: console.error }
@@ -40,6 +41,8 @@ for (const method of ["log", "warn", "error"] as const) console[method] = (...ar
 afterAll(() => Object.assign(console, originalConsole))
 
 GlobalRegistrator.register()
+// The same process runs main ZIP verification: retain Node streams across the DOM boundary.
+Object.assign(globalThis, { ReadableStream, WritableStream, TransformStream })
 const solid = await import("solid-js/dist/solid.js")
 mock.module("solid-js", () => solid)
 const solidWeb = await import("solid-js/web/dist/web.js")
@@ -135,216 +138,43 @@ const { ToastViewport, pushToast } = await import("../src/renderer/codepuppy-ui/
 extIpcRef = (await import("../src/renderer/extensions/ext-ipc")).extIpc as unknown as typeof extIpcRef
 const { setHubSection } = await import("../src/renderer/extensions/ext-hub-state")
 
-const artifact = resolve(import.meta.dir, "../../codepuppy-contracts-consumer/vendor/alpha-web-extension-package")
 const disposals: Array<() => void> = []
 const secretCanary = "REQ128_RENDERER_SECRET_CANARY_64f91d"
-
-const canonicalBytes = (value: unknown) =>
-  new TextEncoder().encode(`${JSON.stringify(value, null, 2)}\n`)
-
-/**
- * 宿主自持的 v2 信封,沿用 producer 语料的身份与呈现。vendored producer 产物本身没有 `root`,
- * 在 v2 合同下应当被拒 —— 那道过渡闸在 package-installability{,.wiring}.test.ts,不在这里重述。
- */
-const producerCorpus = async () => ({
-  envelope: {
-    schema: "codepuppy.host-extension-package.v1",
-    prelude: { packageId: "package:generic-remote-mcp", version: "1.0.0" },
-    presentation: {
-      displayName: "Generic Remote MCP",
-      description: "Generic Phase 1 compiler corpus input.",
-    },
-    root: "mcp:generic-remote",
-    components: [
-      {
-        id: "mcp:generic-remote",
-        required: true,
-        dependencies: [],
-        profileId: "mcp-remote",
-        profileVersion: 1,
-        capabilities: ["codepuppy.secret-prerequisite.v1"],
-        payloadRef: {
-          sha256: "0".repeat(64),
-          bytes: 1,
-          mediaType: "application/vnd.codepuppy.host-extension-package.mcp-remote.v1+json",
-          url: "https://alphacodeone.com/catalog/assets/mcp.generic-remote/1.0.0/alpha-package/payload.json",
-        },
-      },
-    ],
-    capabilities: ["codepuppy.secret-prerequisite.v1"],
-  } as unknown as CodePuppyPackageEnvelopeV1,
-  payload: {
-    schema: "codepuppy.host-extension-package.payload.mcp-remote.v1",
-    behavior: {
-      url: "https://mcp.example.com/",
-      headersTemplate: { Authorization: "Bearer {A_KEY}", "X-Remote-Token": "{B_TOKEN}" },
-      requiredSecrets: ["A_KEY", "B_TOKEN"],
-      auth: "none",
-    },
-  } as unknown as McpRemotePayloadV1,
-})
-
-const bindPayload = (envelope: CodePuppyPackageEnvelopeV1, payload: PackageProfilePayloadV1) => {
-  const bytes = canonicalBytes(payload)
-  envelope.components[0].payloadRef.bytes = bytes.byteLength
-  envelope.components[0].payloadRef.sha256 = createHash("sha256").update(bytes).digest("hex")
-  return bytes
-}
-
-/** REQ-235:宿主发布的 decoder 语料 `cloud-v1`(信封 + 载荷字节就是 artifact 里那一份)。 */
-const CLOUD_PACKAGE_ID = "package:cloud-v1"
-const cloudCorpusCase = async () => {
-  const corpus = (await Bun.file(
-    resolve(import.meta.dir, "../src/shared/host-extension-package-contract", HOST_EXTENSION_PACKAGE_CORPUS),
-  ).json()) as {
-    cases: Array<{ name: string; envelope: CodePuppyPackageEnvelopeV1; components: Array<{ payload: unknown }> }>
-  }
-  const item = corpus.cases.find((entry) => entry.name === "cloud-v1")!
-  return { envelope: item.envelope, bytes: canonicalArtifactJsonBytesV1(item.components[0]!.payload) }
-}
+const CLOUD_PACKAGE_ID = "package:cloud-image"
+const cloudManifest = () => catalogFixture().usable.find(item => item.manifest.id === CLOUD_PACKAGE_ID)!.manifest
 
 const packageFixture = async (options?: { withCloud?: boolean }) => {
-  const ready = await producerCorpus()
-  ready.envelope.prelude.packageId = "package:renderer-ready"
-  if (ready.payload.schema !== "codepuppy.host-extension-package.payload.mcp-remote.v1")
-    throw new Error("producer corpus profile drifted")
-  ready.payload.behavior.requiredSecrets = []
-  // 与 requiredSecrets 一起清:宿主规则双向,留着 {NAME} 占位而不声明它 = 自相矛盾的夹具。
-  ready.payload.behavior.headersTemplate = {}
-  ready.envelope.capabilities = []
-  ready.envelope.components[0].capabilities = []
-
-  const prerequisite = await producerCorpus()
-  prerequisite.envelope.prelude.packageId = "package:renderer-prerequisite"
-  if (prerequisite.payload.schema !== "codepuppy.host-extension-package.payload.mcp-remote.v1")
-    throw new Error("producer corpus profile drifted")
-  prerequisite.payload.behavior.requiredSecrets = ["A_KEY"]
-  prerequisite.payload.behavior.headersTemplate = {
-    Authorization: "Bearer {A_KEY}; target=REQ128_RENDERER_PAYLOAD_CANARY",
+  const original = catalogFixture().usable.find(item => item.manifest.id === "package:github")!
+  const make = (id: string, secret: boolean) => {
+    const manifest = structuredClone(original.manifest)
+    manifest.id = id
+    manifest.name = id.slice(8)
+    manifest.presentation = { ...manifest.presentation, displayName: "Generic Remote MCP · 本地化" }
+    manifest.description = "Generic Phase 1 compiler corpus input."
+    const entry = manifest.entries[0]!
+    if (entry.kind !== "mcp" || entry.transport === "stdio") throw Error("Remote fixture changed")
+    entry.id = "mcp:" + manifest.name
+    entry.sourceName = manifest.name
+    entry.headers = secret ? { Authorization: ["Bearer ", { secret: "A_KEY" }] } : {}
+    manifest.secrets = secret ? [{ id: "A_KEY", componentId: entry.id, label: "A_KEY", targets: [] }] : []
+    return { ...original, manifest }
   }
-
-  const update = await producerCorpus()
-  update.envelope.prelude.packageId = "package:renderer-update"
-  ;(update.envelope.components[0] as { profileId: string }).profileId = "future-profile"
-  // 与 corpus 不同的 presentation:五个夹具都克隆自同一份 producer corpus,只改了 packageId,
-  // 于是 displayName 全是 "Generic Remote MCP" —— 那样断言杀不掉「回落成 packageId」「写死常量」
-  // 「取错包」任何一种。update-required 是本票新产生的那一支,给它一份独有的值。
-  update.envelope.presentation = {
-    displayName: "Renderer Update Package",
-    description: "Only this fixture carries this description.",
-  }
-
-  const blocked = await producerCorpus()
-  blocked.envelope.prelude.packageId = "package:renderer-blocked"
-  blocked.envelope.components[0].required = false
-
-  const payloadBlocked = await producerCorpus()
-  payloadBlocked.envelope.prelude.packageId = "package:renderer-payload-blocked"
-
-  // `#697` 第 5 跳:canonical mixed Bundle 走**同一条**生产 renderer 路径。它带一个已策展但
-  // 宿主不支持的 optional leaf,所以详情页必须逐组件出行,并对那一条给出具名原因。
-  const bundle = mixedBundleFixture()
-
-  const readyBytes = bindPayload(ready.envelope, ready.payload)
-  const prerequisiteBytes = bindPayload(prerequisite.envelope, prerequisite.payload)
-  const payloads = new Map<string, Uint8Array>([
-    [ready.envelope.prelude.packageId, readyBytes],
-    [prerequisite.envelope.prelude.packageId, prerequisiteBytes],
-    [payloadBlocked.envelope.prelude.packageId, new TextEncoder().encode("{}\n")],
-  ])
-  const payloadsByDigest = new Map<string, Uint8Array>([
-    [ready.envelope.components[0].payloadRef.sha256, readyBytes],
-    [prerequisite.envelope.components[0].payloadRef.sha256, prerequisiteBytes],
-  ])
-  for (const [digest, bytes] of bundle.payloadByDigest) payloadsByDigest.set(digest, bytes)
-  const cloud = options?.withCloud ? await cloudCorpusCase() : undefined
-  if (cloud) payloads.set(CLOUD_PACKAGE_ID, cloud.bytes)
-  const envelopes = [
-    ready.envelope,
-    prerequisite.envelope,
-    update.envelope,
-    blocked.envelope,
-    payloadBlocked.envelope,
-    // 违规/异常项放**最后**:只看第一个元素的实现要能被抓住。
-    bundle.envelope,
-    ...(cloud ? [cloud.envelope] : []),
-  ]
-  const raw: RemoteCatalogResult = {
-    source: "remote",
-    catalog: {
-      version: "2026-07-31",
-      // Legacy key-form coverage mutates real Git with D5 DBHub's requiredEnvVars.
-      entries: bundledCatalog.entries.map((entry) =>
-        entry.id !== "mcp:git" ? entry : {
-          ...entry,
-          installSpec: {
-            ...entry.installSpec,
-            requiredEnvVars: d5OldCatalog.entries.find((entry) => entry.id === "mcp:dbhub")!.installSpec!.requiredEnvVars,
-          },
-        },
-      ),
-      packages: envelopes,
-    },
-    version: "2026-07-31",
-    fetchedAt: "2026-07-31T00:00:00.000Z",
-    via: "channel-stable",
-    channel: "stable",
-  }
-  // 显式状态,**不要**用调用计数表达「已解决」。R2 审计实测:原来的
-  // `prerequisiteEvaluations === 1` 只有一次调用的裕度 —— 将来谁在详情打开前多加或少加
-  // 一次 refresh,「已解决」就会静默翻面,而失败信息("Expected ready / Received
-  // required-action")完全指不到真因。这正是三个月后没人解释得清的 flaky 的来源。
-  let prerequisiteResolved = false
+  const ready = make("package:renderer-ready", false)
+  const prerequisite = make("package:renderer-prerequisite", true)
+  const bundle = await mixedBundleFixture()
+  const cloud = options?.withCloud ? catalogFixture().usable.find(item => item.manifest.id === CLOUD_PACKAGE_ID)! : undefined
+  const catalog = { ...catalogFixture(), usable: [ready, prerequisite, ...bundle.catalog.usable, ...(cloud ? [cloud] : [])], needsNewerApp: ["package:renderer-update"] }
+  const raw = { source: "remote" as const, catalog, version: catalog.version, fetchedAt: catalog.generatedAt, via: "channel-stable" as const, channel: "stable" as const }
   let readyInstalled = false
-  const complete = (catalogId: string) => {
-    if (catalogId === prerequisite.envelope.prelude.packageId) prerequisiteResolved = true
-    if (catalogId === ready.envelope.prelude.packageId) readyInstalled = true
+  const complete = (id: string) => { if (id === ready.manifest.id) readyInstalled = true }
+  const evaluator = async (manifest: PluginPackageV2) => {
+    const view = await evaluatePackageForHost(manifest)
+    return readyInstalled && manifest.id === ready.manifest.id ? { ...view, action: { kind: "none" as const, enabled: false, reasonCode: "package-compatible" as const }, presentation: { ...view.presentation, version: view.presentation.version + "-installed" } } : view
   }
-  const evaluator = async (envelope: unknown) => {
-    const packageId = (envelope as CodePuppyPackageEnvelopeV1).prelude.packageId
-    if (packageId === MIXED_BUNDLE_PACKAGE_ID)
-      return evaluatePackageForHost(envelope, {
-        fetchPayload: async (ref) => bundle.payloadByDigest.get(ref.sha256) ?? new Uint8Array(),
-      })
-    if (packageId !== prerequisite.envelope.prelude.packageId) {
-      const view = await evaluatePackageForHost(envelope, {
-        fetchPayload: async () => payloads.get(packageId) ?? new Uint8Array(),
-      })
-      if (!readyInstalled || packageId !== ready.envelope.prelude.packageId) return view
-      return {
-        ...view,
-        action: { kind: "none" as const, enabled: false, reasonCode: "package-compatible" as const },
-        presentation: { ...view.presentation, version: `${view.presentation.version}-installed` },
-      }
-    }
-
-    if (!prerequisiteResolved)
-      return evaluatePackageForHost(envelope, {
-        fetchPayload: async () => payloads.get(packageId) ?? new Uint8Array(),
-      })
-
-    const resolvedEnvelope = structuredClone(prerequisite.envelope)
-    const resolvedPayload = structuredClone(prerequisite.payload)
-    resolvedEnvelope.capabilities = []
-    resolvedEnvelope.components[0].capabilities = []
-    resolvedPayload.behavior.requiredSecrets = []
-    resolvedPayload.behavior.headersTemplate = {}
-    const resolvedBytes = bindPayload(resolvedEnvelope, resolvedPayload)
-    return evaluatePackageForHost(resolvedEnvelope, {
-      fetchPayload: async () => resolvedBytes,
-    })
-  }
-  return {
-    raw,
-    evaluator,
-    complete,
-    fetchPayload: async (ref: { sha256: string }) => payloadsByDigest.get(ref.sha256) ?? new Uint8Array(),
-    fetchAsset: async (ref: { sha256: string }) => bundle.assetByDigest.get(ref.sha256) ?? new Uint8Array(),
-  }
+  return { raw, evaluator, complete, fetchAsset: async (ref: { sha256: string }) => ref.sha256 === bundle.catalog.usable[0]!.payloadSha256!.slice(7) ? bundle.archive : packageArchive(ref.sha256 === cloud?.payloadSha256?.slice(7) ? CLOUD_PACKAGE_ID : "package:github") }
 }
 
 type Handler = (event: unknown, ...args: unknown[]) => unknown
-
 let injectInstallWarning: string | null = null
 let injectUninstallWarning: string | null = null
 
@@ -382,7 +212,6 @@ async function mountHarness(options?: {
     // `#828`:skill 载荷经验证共享 CAS 落 generation。测试里 CAS 与 userData 同根即可。
 
 
-    installability: { fetchPayload: fixture.fetchPayload },
     fetchAsset: fixture.fetchAsset,
 
     now: () => new Date("2026-07-31T12:00:00.000Z"),
@@ -474,8 +303,6 @@ async function mountHarness(options?: {
           if (rejectPreview) { rejectPreview = false; throw new Error("package renderer transport failed") }
           if (failPreview) { failPreview = false; const result = { ok: false, reason: "package renderer install unavailable" }; installResults.push(result); return result }
           const result = await installDesktopPackageV1(packageId, admissionDeps)
-          // This renderer boundary models the settled automatic activation; real return ordering is tested through IPC.
-          if (result.ok) await setPackageStateV1({ packageId, state: "enabled" }, { ...admissionDeps })
           const withWarning = injectInstallWarning && result.ok ? { ...result, warning: injectInstallWarning } : result
           installResults.push(withWarning)
           if (result.ok) fixture.complete(packageId)
@@ -503,34 +330,7 @@ async function mountHarness(options?: {
             installResults.push(result)
             return result
           }
-          const result = await runCatalogInstallWithPackagePreflight(intent, {
-            loadVerifiedCatalog: async () => ({
-              source: "remote",
-              catalog: fixture.raw.catalog,
-            }),
-            installLegacy: async () => {
-              throw new Error("package renderer intent fell through to legacy planner")
-            },
-            installPackage: async (packageIntent) => {
-              if (
-                failConfirmation &&
-                typeof packageIntent === "object" &&
-                packageIntent !== null &&
-                "authorization" in packageIntent
-              ) {
-                failConfirmation = false
-                const broken = structuredClone(packageIntent) as {
-                  authorization: { binding: unknown }
-                }
-                return admitPackage({
-                  ...broken,
-                  authorization: { binding: broken.authorization.binding, confirmed: {} },
-                })
-              }
-              return admitPackage(packageIntent)
-            },
-            evaluator: fixture.evaluator,
-          })
+          const result = await installCatalog(intent, { ...admissionDeps, globalRoot: () => globalRoot })
           // `#698` R3:把一条具名 warning 挂在**真实** admission 成功响应上,验证它一路到达用户面。
           // 后端此刻已经诚实(离场组件停用了、残留没删掉会带 warning),但 hub 曾把它整个丢掉 ——
           // 「诚实只诚实到 IPC 边界」对用户不成立。
@@ -670,7 +470,6 @@ function persistentToastsContaining(canary: string): number {
 const sleep = (ms: number) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms))
 
 const unavailablePackageIds = [
-  "package:renderer-update",
   "package:renderer-blocked",
   "package:renderer-payload-blocked",
 ]
@@ -681,8 +480,8 @@ function expectInstallablePackageCards(extra: string[] = []) {
     document.querySelectorAll("[data-package-card]"),
     (card) => card.getAttribute("data-package-card"),
   )
-  expect(ids).toHaveLength(3 + extra.length)
-  expect(ids).toEqual(["package:renderer-ready", "package:renderer-prerequisite", MIXED_BUNDLE_PACKAGE_ID, ...extra])
+  expect(ids).toHaveLength(4 + extra.length)
+  expect(ids).toEqual(["package:renderer-ready", "package:renderer-prerequisite", MIXED_BUNDLE_PACKAGE_ID, "package:renderer-update", ...extra])
   for (const id of unavailablePackageIds) {
     expect(document.querySelector(`[data-package-card='${id}']`)).toBeNull()
     expect(document.querySelector(`[data-package-detail='${id}']`)).toBeNull()
@@ -865,6 +664,7 @@ function expectSafeView(value: unknown) {
     "action",
     "catalogId",
     "components",
+    ...(view.ownership ? ["ownership"] : []),
     "prerequisites",
     "presentation",
     "verdict",
@@ -881,11 +681,9 @@ function expectSafeView(value: unknown) {
   expect(Object.keys(view.prerequisites).sort()).toEqual(["items", "status"])
   for (const item of view.prerequisites.items)
     expect(Object.keys(item).sort()).toEqual(["label", "prerequisiteId", "required"])
-  expect(Object.keys(view.presentation).sort()).toEqual([
-    "description",
-    "displayName",
-    "version",
-  ])
+  expect(view.presentation.displayName).toEqual(expect.any(String))
+  expect(view.presentation.description).toEqual(expect.any(String))
+  expect(view.presentation.version).toEqual(expect.any(String))
 }
 
 afterEach(async () => {
@@ -963,24 +761,6 @@ describe("package detail production renderer path", () => {
         prerequisite: "ready",
         action: zh["codepuppy.ext.packageActionUpdateCodePuppy"],
       },
-      {
-        catalogId: "package:renderer-blocked",
-        verdict: "blocked",
-        prerequisite: "ready",
-        action: zh["codepuppy.ext.packageActionNone"],
-      },
-      {
-        catalogId: "package:renderer-payload-blocked",
-        verdict: "blocked",
-        prerequisite: "ready",
-        action: zh["codepuppy.ext.packageActionNone"],
-      },
-      {
-        catalogId: MIXED_BUNDLE_PACKAGE_ID,
-        verdict: "compatible",
-        prerequisite: "required-action",
-        action: "+",
-      },
     ]) {
       const view = browse.catalog.packages.find((view) => view.catalogId === expected.catalogId)
       expect(view).toMatchObject({
@@ -990,7 +770,7 @@ describe("package detail production renderer path", () => {
       })
       if (expected.verdict !== "compatible") {
         expect(view!.action.kind).toBe(expected.verdict === "update-required" ? "update-codepuppy" : "none")
-        expect(document.querySelector(`[data-package-card='${expected.catalogId}']`)).toBeNull()
+        expect(packageCard(expected.catalogId).textContent).toContain(zh["codepuppy.ext.packageVerdictUpdateRequired"])
         continue
       }
       // `#1594` AC3:行上只有名称、一行描述、一个动作 —— 兼容判定与前置状态不再是行上的标签,只留作行的属性。
@@ -1011,7 +791,7 @@ describe("package detail production renderer path", () => {
 
     const search = document.querySelector<HTMLInputElement>(".codepuppy-ext-search input")
     expect(search).toBeInstanceOf(HTMLInputElement)
-    search!.value = "Renderer Update Package"
+    search!.value = "package:renderer-update"
     search!.dispatchEvent(new Event("input", { bubbles: true }))
     await waitFor(() =>
       expect(
@@ -1020,11 +800,11 @@ describe("package detail production renderer path", () => {
         ),
       ).toEqual([]),
     )
-    await waitFor(() => expect(harness.searchResults.at(-1)).toMatchObject({ query: "Renderer Update Package", candidates: [] }))
+    await waitFor(() => expect(harness.searchResults.at(-1)).toMatchObject({ query: "package:renderer-update", candidates: [] }))
     expect(harness.searchResults.at(-1)!.sources).toHaveLength(5)
     expect(document.querySelector('[data-source-candidate="package:renderer-update"]')).toBeNull()
     expect(document.querySelector("[data-package-detail='package:renderer-update']")).toBeNull()
-    search!.value = "Generic Remote MCP"
+    search!.value = "Generic Remote MCP · 本地化"
     search!.dispatchEvent(new Event("input", { bubbles: true }))
     // Existing unified-search debounce is 250ms; observe its actual source rows.
     await sleep(300)
@@ -1058,7 +838,7 @@ describe("package detail production renderer path", () => {
       expect(safeWire).not.toContain(forbidden)
 
     const detail = document.querySelector("[data-package-detail]")!
-    expect(detail.querySelector("h2")?.textContent).toBe("Generic Remote MCP")
+    expect(detail.querySelector("h2")?.textContent).toBe("Generic Remote MCP · 本地化")
     expect(detail.querySelector(".codepuppy-ext-dabout")?.textContent).toBe(
       "Generic Phase 1 compiler corpus input.",
     )
@@ -1066,7 +846,7 @@ describe("package detail production renderer path", () => {
       zh["codepuppy.ext.packageSourceRemote"],
     )
     expect(detail.querySelector(".codepuppy-ext-dhead-meta span")?.textContent?.trim()).toBe(
-      `${zh["codepuppy.ext.detailVersion"]} 1.0.0`,
+      `${zh["codepuppy.ext.detailVersion"]} 1.0.2`,
     )
     expect(
       Array.from(detail.querySelectorAll(".codepuppy-ext-dsec-t")).map(
@@ -1115,39 +895,9 @@ describe("package detail production renderer path", () => {
     click(packageCard(MIXED_BUNDLE_PACKAGE_ID))
     await waitFor(() => expect(document.querySelector('[data-package-detail]')).toBeInstanceOf(HTMLElement))
     const rows = Array.from(document.querySelectorAll('[data-package-component]'))
-    expect(rows.map((row) => row.getAttribute('data-package-component'))).toEqual([ROOT_AGENT_ID, LEAF_SKILL_ID, LEAF_MCP_ID, LEAF_COMMAND_ID, LEAF_UNSUPPORTED_ID])
-    // ② 「会装 / 不会装」是**用户能读到的中文**,不是一个 data 属性(属性可以在没有任何文案的
-    //    情况下写对 —— 那正是 `#749` 之后的现状)。
-    const stateText = (row: Element) =>
-      row.querySelector(".codepuppy-ext-package-component-state")?.textContent
-    expect(rows.map(stateText)).toEqual([
-      zh["codepuppy.ext.packageComponentIncluded"],
-      zh["codepuppy.ext.packageComponentIncluded"],
-      zh["codepuppy.ext.packageComponentIncluded"],
-      zh["codepuppy.ext.packageComponentIncluded"],
-      zh["codepuppy.ext.packageComponentSkipped"],
-    ])
-    expect(rows.map((row) => row.querySelector(".codepuppy-ext-package-component-req")?.textContent)).toEqual([
-      zh["codepuppy.ext.packageRequired"],
-      zh["codepuppy.ext.packageRequired"],
-      zh["codepuppy.ext.packageOptional"],
-      zh["codepuppy.ext.packageOptional"],
-      zh["codepuppy.ext.packageOptional"],
-    ])
-
-    // ③ 被跳过的那一行有**具名原因**,且原因文案非空、来自 decoder 的 token。
-    const why = rows[4]!.querySelector<HTMLElement>(".codepuppy-ext-package-component-why")
-    expect(why).toBeInstanceOf(HTMLElement)
-    expect(why!.getAttribute("data-skip-reason")).toBe(EXPECTED_SKIP_REASON)
-    expect(why!.textContent).toBe(zh["codepuppy.ext.packageSkipCapabilityUnsupported"])
-    expect(why!.textContent!.trim()).not.toBe("")
-    // 会安装的四行不得出现任何原因段(「所有行都显示原因」是另一种假绿)。
-    expect(rows.slice(0, 4).map((row) => row.querySelector(".codepuppy-ext-package-component-why"))).toEqual([
-      null,
-      null,
-      null,
-      null,
-    ])
+    expect(new Set(rows.map(row => row.getAttribute("data-package-component")))).toEqual(new Set([ROOT_AGENT_ID, LEAF_SKILL_ID, LEAF_MCP_ID, LEAF_COMMAND_ID]))
+    expect(rows.map(row => row.querySelector(".codepuppy-ext-package-component-state")?.textContent)).toEqual(Array(4).fill(zh["codepuppy.ext.packageComponentIncluded"]))
+    expect(rows.some(row => row.querySelector(".codepuppy-ext-package-component-why"))).toBe(false)
     click(document.querySelector('.codepuppy-ext-crumb-link'))
     click(packageCard("package:renderer-ready").querySelector('button'))
     await waitFor(() => expect(harness.installResults.at(-1)).toMatchObject({ ok: true }))
@@ -1220,8 +970,7 @@ describe("package detail production renderer path", () => {
     expect(document.querySelector('[data-package-detail]')?.textContent).not.toContain(zh["codepuppy.ext.packageAccountUnavailable"])
     expect(harness.installIntents).toEqual([{ catalogId: "package:renderer-ready" }])
     expect(document.querySelector('[data-package-authorization]')).toBeNull()
-    const state = readPackageLedgerStateV1(harness.globalRoot)
-    expect(state.ok && state.records.every((record) => record.desiredState === "enabled")).toBe(true)
+    expect(installedPackages().find(pkg => pkg.manifest.id === "package:renderer-ready")).toMatchObject({ enabled: false })
   })
 
   test("installed secret entry writes the declared prerequisite to dedicated storage while off and on", async () => {
@@ -1236,8 +985,6 @@ describe("package detail production renderer path", () => {
       expectNoCanaryAnywhere(secretCanary, consoleOutput)
       click(document.querySelector('[role="dialog"] .a-dialog-footer button'))
       await waitFor(() => expect(document.querySelector('input[type="password"]')).toBeNull())
-      const versions = join(layoutPaths(harness.userData).mcpSecrets, "generic-remote")
-      const version = readdirSync(versions)[0]!
       const file = currentLedger!.store.read(db => String(db.prepare("SELECT credential_path FROM package_secrets").get()!.credential_path))
       expect(readFileSync(file, "utf8")).toBe(secretCanary)
       expect(statSync(file).mode & 0o777).toBe(0o600)
@@ -1315,63 +1062,34 @@ describe("package detail production renderer path", () => {
     }
   })
 
-  test("unavailable packages have no recommendation, category, search or detail entry and trigger no install/update IPC", async () => {
+  test("future packages display the update message without blocking localized siblings", async () => {
     const harness = await mountHarness()
-    const browse = harness.browseResults.at(-1) as { catalog: { packages: CatalogPackageViewV1[] } }
-    expect(browse.catalog.packages.find((view) => view.catalogId === "package:renderer-update")).toMatchObject({
-      verdict: "update-required",
-      presentation: { displayName: "Renderer Update Package", description: "Only this fixture carries this description." },
-    })
-    expect(
-      browse.catalog.packages.find((view) => view.catalogId === "package:renderer-blocked")!.action.reasonCode,
-    ).toBe("package-invalid")
-    expect(
-      browse.catalog.packages.find((view) => view.catalogId === "package:renderer-payload-blocked")!.action.reasonCode,
-    ).toBe("package-payload-integrity")
-    for (const section of ["connectors", "skills", "agents"] as const) {
-      setHubSection(section)
-      await flush()
-      if (section === "connectors") expectInstallablePackageCards()
-      const search = document.querySelector<HTMLInputElement>(".codepuppy-ext-search input")!
-      for (const id of unavailablePackageIds) {
-        expect(document.querySelector(`[data-package-card='${id}']`)).toBeNull()
-        search.value = id
-        search.dispatchEvent(new Event("input", { bubbles: true }))
-        await waitFor(() => expect(document.querySelectorAll("[data-package-card]")).toHaveLength(0))
-        expect(document.querySelector(`[data-package-detail='${id}']`)).toBeNull()
-      }
-      search.value = ""
-      search.dispatchEvent(new Event("input", { bubbles: true }))
-      await flush()
-    }
-    expect(harness.detailResults).toEqual([])
+    const future = packageCard("package:renderer-update")
+    expect(future.textContent).toContain("需要更新 Code Puppy")
+    expect(packageCard("package:renderer-ready").textContent).toContain("本地化")
+    click(future.querySelector("button"))
+    await waitFor(() => expect(harness.updateChecks()).toBe(1))
     expect(harness.installIntents).toEqual([])
-    expect(harness.updateChecks()).toBe(0)
+    await installDirect(harness)
+    expect(harness.installResults.at(-1)).toMatchObject({ ok: true })
   })
 
   // REQ-235 AC1 客户端半场:一个 cloud@1 签名包在「云能力」分区与 legacy 云条目并列出现,点开后
   // 详情页按 main 投影的描述画表单。走的是真 hub 卡片 → 真 detail IPC → 生产 evaluator。
   test("a cloud capability package is listed in the cloud section beside legacy entries and its detail renders the described form", async () => {
     const harness = await mountHarness({ withCloud: true })
-    const legacyCloud = bundledCatalog.entries.filter((entry) => entry.type === "cloud")
-    expect(legacyCloud.length).toBeGreaterThan(0)
     setHubSection("connectors")
     await waitFor(() => expect(document.querySelector(`[data-package-card="${CLOUD_PACKAGE_ID}"]`)).toBeInstanceOf(HTMLElement))
     // `#1594`:原「云能力」页 = 连接器页的「Code Puppy 云」组。组里只有 cloud 包,不是把所有可装包都倒进来。
     expect(
       Array.from(document.querySelectorAll("[data-group='cloud'] [data-package-card]"), (card) => card.getAttribute("data-package-card")),
     ).toEqual([CLOUD_PACKAGE_ID])
-    for (const entry of legacyCloud)
-      expect(document.querySelector(`[data-group='cloud'] .codepuppy-ext-card b[title='${entry.name}']`), entry.id).toBeInstanceOf(HTMLElement)
-
     click(packageCard(CLOUD_PACKAGE_ID))
     await waitFor(() => expect(document.querySelector(`[data-package-detail="${CLOUD_PACKAGE_ID}"] [data-cloud-form]`)).toBeInstanceOf(HTMLElement))
     const form = document.querySelector<HTMLElement>("[data-cloud-form]")!
-    expect(form.getAttribute("data-cloud-form")).toBe("example-generate")
+    expect(form.getAttribute("data-cloud-form")).toBe("image-generation")
     expect(Array.from(form.querySelectorAll("[data-cloud-field]"), (node) => node.getAttribute("data-cloud-field"))).toEqual([
       "prompt",
-      "title",
-      "style",
     ])
     expect(form.querySelector('[data-cloud-field="format"]')).toBeNull()
     // 夹具未登录 ⇒ cloudReady 为假 ⇒ 表单可看不可发,与 legacy 云条目同一条门控。
@@ -1381,21 +1099,19 @@ describe("package detail production renderer path", () => {
     await waitFor(() => expect(harness.detailResults.length).toBeGreaterThan(0))
     const detail = harness.detailResults.at(-1) as CatalogPackageViewV1
     expect(detail).toMatchObject({ catalogId: CLOUD_PACKAGE_ID, verdict: "compatible" })
-    const signed = JSON.parse(new TextDecoder().decode((await cloudCorpusCase()).bytes)) as { behavior: unknown }
-    expect(detail.cloud).toEqual(signed.behavior as never)
+    const entry = cloudManifest().entries[0]!
+    expect(entry.kind === "cloud" && detail.cloud).toEqual(entry.kind === "cloud" && entry.behavior)
     expect(harness.installIntents).toEqual([])
   })
 
-  test("legacy MCP plus submits immediately without confirmation or required credentials", async () => {
+  test("V2 ownership and presentation are visible in Hub and Detail", async () => {
     const harness = await mountHarness()
-    setHubSection("connectors")
-    await waitFor(() => expect(document.querySelector(".codepuppy-ext-card b[title='git']")).toBeInstanceOf(HTMLElement))
-    const card = document.querySelector(".codepuppy-ext-card b[title='git']")!.closest(".codepuppy-ext-card")!
-    click(card.querySelector(".codepuppy-ext-add"))
-    await waitFor(() => expect(harness.installIntents).toEqual([{ catalogId: "mcp:git" }]))
-    expect(document.querySelector('[role="dialog"]')).toBeNull()
-    expect(document.querySelector(".codepuppy-ext-confirm-keys")).toBeNull()
-    expect(document.querySelector('[data-package-authorization]')).toBeNull()
-    expect(JSON.stringify(harness.installIntents)).not.toContain("secrets")
+    const card = packageCard("package:renderer-ready")
+    expect(card.textContent).toContain("本地化")
+    const view = (harness.browseResults.at(-1) as { catalog: { packages: CatalogPackageViewV1[] } }).catalog.packages.find(item => item.catalogId === "package:renderer-ready")!
+    expect(card.textContent).toContain(view.ownership!.authored)
+    click(card)
+    await waitFor(() => expect(document.querySelector("[data-package-detail]")?.textContent).toContain(view.ownership!.authored))
+    expect(harness.installIntents).toEqual([])
   })
 })

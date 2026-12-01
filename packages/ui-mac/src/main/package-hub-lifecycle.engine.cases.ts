@@ -1,3 +1,4 @@
+import { catalogFixture, producerArchive } from "../../test-fixtures/catalog-v2/fixture"
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { pluginSourceIdentity } from "./plugin-sources"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
@@ -10,8 +11,6 @@ import { afterAll, beforeAll, expect, mock, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { mixedBundleFixture } from "../../test-component/package-mixed-bundle.fixture"
-import type { CodePuppyPackageEnvelopeV1 } from "../shared/host-extension-package-contract/decoder"
-import { canonicalArtifactJsonBytesV1, HOST_EXTENSION_PACKAGE_CORPUS } from "../shared/host-extension-package-contract/generate-artifact"
 import { engineSandbox, assertEngineSandboxed } from "../../test-component/engine-sandbox"
 import { hubPackageFixture } from "../../test-component/hub-package.fixture"
 import type { Running } from "../../test-component/codepuppy-engine"
@@ -84,11 +83,6 @@ async function action(channel: string, ...args: unknown[]) {
   const before = refreshes
   const requested = reloadRequests.length
   expect(await invoke(channel, ...args)).toMatchObject({ ok: true })
-  if (channel === "ext-install-package" && args[0] === "package:supabase") {
-    // A preceding connector refresh can have detached the wire; main queues and replays on attach.
-    await until(() => reloadRequests.slice(requested).some(request => request.scope === "global" && request.force !== true), "installed package reload delivered")
-    expect(reloadRequests.slice(requested).some(request => request.scope === "global" && request.force !== true)).toBe(true)
-  }
   const pending = reloadRequests.slice(requested)
   if (pending.length)
     await until(() => pending.every(request => reloadReports.some(report => report.generation === request.generation && report.outcome === "reloaded")), channel)
@@ -105,23 +99,16 @@ beforeAll(async () => {
   await sample.verify()
   const { echoMcpHandler } = await import("../../../core/test/fixture/mcp-echo")
   echo = echoMcpHandler()
-  // Existing host decoder corpus + producer-derived mixed bundle (with real markdown assets).
-  const corpus = await Bun.file(resolve(import.meta.dir, "../shared/host-extension-package-contract", HOST_EXTENSION_PACKAGE_CORPUS)).json() as { cases: Array<{ name: string; envelope: CodePuppyPackageEnvelopeV1; components: Array<{ payload: unknown }> }> }
-  const cloud = corpus.cases.find((entry) => entry.name === "cloud-v1")!
-  const bundle = mixedBundleFixture()
-  const payloads = new Map([...bundle.payloadByDigest, [cloud.envelope.components[0]!.payloadRef.sha256, canonicalArtifactJsonBytesV1(cloud.components[0]!.payload)] as const])
-  sample.packages.push(cloud.envelope, bundle.envelope)
+  const cloud = catalogFixture().usable.find(item => item.manifest.id === "package:cloud-image")!
+  const bundle = await mixedBundleFixture()
+  sample.catalog.usable.push(cloud, ...bundle.catalog.usable)
+  sample.packages.push(cloud.manifest, bundle.manifest)
   const bytes = new Map<string, Uint8Array>()
   const urls: string[] = []
-  for (const component of sample.packages.flatMap((entry) => entry.components)) {
-    const payload = payloads.get(component.payloadRef.sha256) ?? await sample.fetchBytes(component.payloadRef)
-    bytes.set(component.payloadRef.url, payload)
-    const decoded = JSON.parse(new TextDecoder().decode(payload)) as {
-      behavior: { url?: string; asset?: { url: string; bytes: number; sha256: string }; template?: { url: string; bytes: number; sha256: string }; files?: Array<{ url: string; bytes: number; sha256: string }> }
-    }
-    if (decoded.behavior.url) urls.push(decoded.behavior.url)
-    for (const ref of [decoded.behavior.asset, decoded.behavior.template, ...decoded.behavior.files ?? []])
-      if (ref) bytes.set(ref.url, bundle.assetByDigest.get(ref.sha256) ?? await sample.fetchBytes(ref))
+  for (const item of sample.catalog.usable) {
+    if (item.payloadUrl && item.payloadSha256 && item.payloadBytes !== undefined)
+      bytes.set(item.payloadUrl, item.manifest.id === bundle.manifest.id ? bundle.archive : await producerArchive({ url: item.payloadUrl, sha256: item.payloadSha256.slice(7), bytes: item.payloadBytes }))
+    for (const entry of item.manifest.entries) if (entry.kind === "mcp" && entry.transport !== "stdio") urls.push(entry.url.map(part => typeof part === "string" ? part : "").join(""))
   }
   globalThis.fetch = (async (input, init) => {
     const request = new Request(input, init)
@@ -330,6 +317,7 @@ test("real Supabase package exposes both enabled generation skills", async () =>
   const beforeReloads = locationReloads
   const beforeRefreshes = refreshes
   await action("ext-install-package", "package:supabase")
+  await action("ext-set-package-state", { packageId: "package:supabase", state: "enabled" })
   await until(
     async () =>
       (await send("GET", "/api/plugin")).json.data.some(
@@ -386,6 +374,7 @@ test("real desktop package lifecycle asks twice, applies a busy switch, and remo
   const prerequisiteId = authorization.items[0]!.prerequisiteId
   const beforeTokenReloads = locationReloads
   await action("ext-save-package-secrets", { packageId: "package:github", secrets: { [prerequisiteId]: TOKEN } })
+  await action("ext-set-package-state", { packageId: "package:github", state: "enabled" })
   await until(async () => (await mcpStatus("github")) === "connected", "GitHub fixture connection")
   expect(runtimeInitializes).toBeGreaterThan(0)
   expect(locationReloads).toBe(beforeTokenReloads)
@@ -511,15 +500,16 @@ test("cloud-only package switch withdraws and restores real engine tools", async
   const { probe } = await import("../../test-component/codepuppy-engine")
   syncSecretFiles(host.userData, { CODEPUPPY_MCP_TOKEN: "invalid-local-cloud-r4", CODEPUPPY_API_KEY: "invalid-local-model-r4" })
   const tools = async () => (await probe().ctx.tool.list()).filter((tool: { options?: { namespace?: string } }) => tool.options?.namespace === "hub-cloud")
-  await action("ext-install-package", "package:cloud-v1")
+  await action("ext-install-package", "package:cloud-image")
+  await action("ext-set-package-state", { packageId: "package:cloud-image", state: "enabled" })
   await until(async () => await mcpStatus("hub-cloud") === "connected", "enabled cloud package connected")
   await until(async () => (await tools()).length > 0, "cloud tool inventory")
   expect((await tools()).length).toBeGreaterThan(0)
-  await action("ext-set-package-state", { packageId: "package:cloud-v1", state: "disabled" })
+  await action("ext-set-package-state", { packageId: "package:cloud-image", state: "disabled" })
   await until(async () => !(await mcpStatus("hub-cloud")) && (await tools()).length === 0, "disabled cloud runtime read-back")
   expect(await mcpStatus("hub-cloud")).toBeUndefined()
   expect(await tools()).toEqual([])
-  await action("ext-set-package-state", { packageId: "package:cloud-v1", state: "enabled" })
+  await action("ext-set-package-state", { packageId: "package:cloud-image", state: "enabled" })
   await until(async () => await mcpStatus("hub-cloud") === "connected", "cloud package re-enabled")
   await until(async () => (await tools()).length > 0, "cloud tool inventory")
   expect((await tools()).length).toBeGreaterThan(0)
@@ -528,6 +518,7 @@ test("cloud-only package switch withdraws and restores real engine tools", async
 test("package command switch withdraws and restores the real engine declaration", async () => {
   const commands = async () => (await send("GET", "/api/command")).json.data.map((command: { name?: string; id: string }) => command.name ?? command.id) as string[]
   await action("ext-install-package", "package:generic-bundle")
+  await action("ext-set-package-state", { packageId: "package:generic-bundle", state: "enabled" })
   await until(async () => (await commands()).includes("generic-bundle-command"), "enabled package command")
   expect(await commands()).toContain("generic-bundle-command")
   await action("ext-set-package-state", { packageId: "package:generic-bundle", state: "disabled" })

@@ -34,42 +34,33 @@ import {
   type ChannelClientDeps,
   type TrustDoc,
 } from "./catalog-channels"
-import { validateCatalogPackageShape } from "./package-installability"
+import producer from "../../test-fixtures/catalog-v2/producer.json"
+import { decodePluginCatalogV2, KERNEL_REVISION } from "@codepuppy/kernel"
+import { openPackagesStore, type PackagesStore } from "./packages-store/index"
 import { CATALOG_BASE_URL } from "../shared/catalog-curation"
 
-test("R14 verifies canonical package advisory targets and rejects other namespaces", () => {
-  const key = genKey()
-  const trust = JSON.parse(trustDoc(key).body) as TrustDoc
-  const record = JSON.parse(vecStr("advisories.json")).records[0]
-  for (const catalogId of ["package:github", "package:supabase", "package:GitHub", "command:demo", "../escape"]) {
-    const signed = advisoriesDoc(key, [{ ...record, catalogId }])
-    const result = verifyAdvisoriesBytes(Buffer.from(signed.body), signed.sig, trust, NOW, { requireUnexpired: true, requireWindow: true })
-    expect(result.ok).toBe(catalogId === "package:github" || catalogId === "package:supabase")
-  }
-})
-
 const NOW = Date.parse("2026-07-13T12:00:00.000Z")
-const BASE = "https://channels.test/catalog/v1"
+const BASE = "https://channels.test/catalog/v2"
 
 test("AC2: catalog base is codepuppy.cn; reverting it must fail this test", () => {
-  expect(CHANNEL_BASE_URL).toBe("https://codepuppy.cn/catalog/v1")
+  expect(CHANNEL_BASE_URL).toBe("https://codepuppy.cn/catalog/v2")
   expect(CATALOG_BASE_URL).toBe("https://codepuppy.cn/catalog")
   const src = fs.readFileSync(path.join(import.meta.dir, "catalog-channels.ts"), "utf8")
-  expect(src).toContain('export const CHANNEL_BASE_URL = "https://codepuppy.cn/catalog/v1"')
+  expect(src).toContain('export const CHANNEL_BASE_URL = "https://codepuppy.cn/catalog/v2"')
   expect(src).not.toMatch(/CHANNEL_BASE_URL = "https:\/\/alphacodeone\.com/)
-  const seed = fs.readFileSync(path.join(import.meta.dir, "../../scripts/sync-extension-seed.mjs"), "utf8")
   const snap = fs.readFileSync(path.join(import.meta.dir, "../../scripts/sync-catalog-snapshot.mjs"), "utf8")
-  expect(seed).not.toMatch(/https:\/\/alphacodeone\.com/)
-  expect(snap).not.toMatch(/https:\/\/alphacodeone\.com/)
-  expect(seed).toContain("CHANNEL_BASE_URL")
   expect(snap).toContain("CHANNEL_BASE_URL")
 })
 
 let dir: string
+let store: PackagesStore
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "catalog-channels-"))
+  store = openPackagesStore({ userDataPath: dir, pluginDataHome: path.join(dir, "engine"), credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })
+  store.recover()
 })
-afterEach(() => {
+afterEach(async () => {
+  await store.close()
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -121,7 +112,7 @@ function trustDoc(signer: TestKey, over: Record<string, unknown> = {}) {
 }
 
 const payloadOf = (version: string, marker = "m") =>
-  JSON.stringify({ version, entries: [{ id: `skill:${marker}` }] }, null, 2)
+  JSON.stringify({ ...producer, version, packages: [{ ...producer.packages[0], manifest: { ...producer.packages[0]!.manifest, presentation: { displayName: marker } } }] }, null, 2)
 
 function channelDoc(
   signer: TestKey,
@@ -231,6 +222,7 @@ const depsOf = (fetchImpl: typeof fetch, builtin: TestKey): ChannelClientDeps =>
   now: () => NOW,
   baseUrl: BASE,
   builtinKeyB64: builtin.publicKeyB64,
+  store,
 })
 
 /** 建立一份健康的 last-known-good(seq 5,version 2.0.0)并断言成功。 */
@@ -256,7 +248,7 @@ const vectors = JSON.parse(vecStr("vectors.json")) as {
 const VEC_KEY_B64 = vecStr("signing-key.pub.b64").trim()
 
 /** vectors 宇宙:channels 面挂在 VEC_BASE;payload 面按 stable.json.target.url 的**绝对地址**路由。 */
-const VEC_BASE = "https://vectors.test/catalog/v1"
+const VEC_BASE = "https://vectors.test/catalog/v2"
 function vectorRoutes(stableFile: string, snapshotFile = "snapshot.json"): Record<string, string> {
   return {
     [`${VEC_BASE}/channels/trust.json`]: vecStr("trust.json"),
@@ -276,6 +268,7 @@ const vecDeps = (fetchImpl: typeof fetch): ChannelClientDeps => ({
   now: () => NOW,
   baseUrl: VEC_BASE,
   builtinKeyB64: VEC_KEY_B64,
+  store,
 })
 
 describe("testvectors 合同(B 侧 @6a11567,含 snapshot)", () => {
@@ -307,15 +300,11 @@ describe("testvectors 合同(B 侧 @6a11567,含 snapshot)", () => {
     expect((r as { ok: false; error: string }).error).toContain("R10")
   })
 
-  test("stable.json:全链路采信(source=remote,version 9.9.9,digest 钉合)", async () => {
+  test("legacy signed V1 payload is refused after its metadata chain verifies", async () => {
     const { fetchImpl } = serve(vectorRoutes("stable.json"))
     const r = await refreshChannelCatalog(dir, "stable", vecDeps(fetchImpl))
-    expect(r.source).toBe("remote")
-    if (r.source !== "remote") throw new Error("unreachable")
-    expect(r.version).toBe("9.9.9")
-    expect(r.sha256).toBe(vectors.payload.sha256)
-    expect((r.catalog as { entries: Array<{ id: string }> }).entries[0]?.id).toBe("skill:vector-demo")
-    expect(fs.existsSync(channelStatePath(dir))).toBe(true)
+    expect(r.source).toBe("none")
+    expect(r.error).toContain("payload catalog invalid")
   })
 
   test("负向 stable.tampered.json:签名不过 MUST reject(R1,fail closed,不落缓存)", async () => {
@@ -356,16 +345,7 @@ describe("testvectors 合同(B 侧 @6a11567,含 snapshot)", () => {
     expect(asDev.reasonClass).toBe("security")
   })
 
-  test("last-known-good(向量):先采信 stable.json,再遇 tampered → 回退缓存且 loud", async () => {
-    const { fetchImpl } = serve(vectorRoutes("stable.json"))
-    expect((await refreshChannelCatalog(dir, "stable", vecDeps(fetchImpl))).source).toBe("remote")
-    const { fetchImpl: bad } = serve(vectorRoutes("stable.tampered.json"))
-    const r = await refreshChannelCatalog(dir, "stable", vecDeps(bad))
-    expect(r.source).toBe("cache")
-    if (r.source !== "cache") throw new Error("unreachable")
-    expect(r.version).toBe("9.9.9")
-    expect(r.error ?? "").toContain("R1") // loud,不静默
-  })
+
 })
 
 // ══ Part 2:合成宇宙拒绝矩阵(fail closed)═════════════════════════════════════════════════════
@@ -383,59 +363,15 @@ describe("拒绝矩阵(合成 ed25519 宇宙)", () => {
     expect(second.calls.some((u) => u.includes("/releases/"))).toBe(false) // payload 未重拉
   })
 
-  test("package prelude 消费门在落 LKG 前拒新快照,也不采信历史坏 LKG", async () => {
-    const consume = (catalog: unknown) => {
-      const result = validateCatalogPackageShape(catalog)
-      return result.ok ? { ok: true as const } : result
-    }
+  test("malformed V2 sibling rejects the entire candidate before advancing channel_state", async () => {
     const k1 = genKey()
-    await seedLkg(k1)
-    const malformed = JSON.stringify(
-      {
-        version: "3.0.0",
-        entries: [{ id: "skill:new" }],
-        packages: [{ prelude: { packageId: "Mcp:invalid-namespace", version: "1.0.0" } }],
-      },
-      null,
-      2,
-    )
-    const trust = trustDoc(k1)
+    const { trust } = await seedLkg(k1)
+    const malformed = JSON.stringify({ ...producer, version: "3.0.0", packages: [{ id: "Mcp:invalid", minKernelRevision: 3, manifest: {} }] })
     const doc = channelDoc(k1, malformed, { sequence: 6 })
-    const rejected = await refreshChannelCatalog(
-      dir,
-      "stable",
-      depsOf(serve(worldRoutes(trust, doc, malformed, k1)).fetchImpl, k1),
-      consume,
-    )
+    const rejected = await refreshChannelCatalog(dir, "stable", depsOf(serve(worldRoutes(trust, doc, malformed, k1)).fetchImpl, k1))
     expect(rejected.source).toBe("cache")
-    if (rejected.source !== "cache") throw new Error("unreachable")
-    expect(rejected.version).toBe("2.0.0")
-    expect(rejected.error ?? "").toContain("package consumption rejected")
-
-    const historicalDir = fs.mkdtempSync(path.join(os.tmpdir(), "catalog-package-lkg-"))
-    try {
-      const historicalDoc = channelDoc(k1, malformed)
-      expect(
-        (
-          await refreshChannelCatalog(
-            historicalDir,
-            "stable",
-            depsOf(serve(worldRoutes(trust, historicalDoc, malformed, k1)).fetchImpl, k1),
-          )
-        ).source,
-      ).toBe("remote")
-      const unavailable = await refreshChannelCatalog(
-        historicalDir,
-        "stable",
-        depsOf(serve({}).fetchImpl, k1),
-        consume,
-      )
-      expect(unavailable.source).toBe("none")
-      if (unavailable.source !== "none") throw new Error("unreachable")
-      expect(unavailable.error).toContain("R13 snapshot fetch failed")
-    } finally {
-      fs.rmSync(historicalDir, { recursive: true, force: true })
-    }
+    expect(rejected.error).toContain("payload catalog invalid")
+    expect(store.read(db => db.prepare("SELECT sequence FROM channel_state WHERE document = 'channel:stable'").get()?.sequence)).toBe(5)
   })
 
   test("R1:channel 文档字节被篡改 → 拒,无缓存则 source=none", async () => {
@@ -536,16 +472,19 @@ describe("拒绝矩阵(合成 ed25519 宇宙)", () => {
     expect(r.error).toContain("R7")
   })
 
-  test("R8:payload 字节与 target.sha256 不符 → 拒装", async () => {
+  test("R8/R13:one payload byte tamper rejects the entire coherent set", async () => {
     const k1 = genKey()
     const trust = trustDoc(k1)
     const payload = payloadOf("2.0.0")
-    const doc = channelDoc(k1, payload, {}, { sha256: sha256Hex("some other payload") })
-    const { fetchImpl } = serve(worldRoutes(trust, doc, payload, k1))
+    const doc = channelDoc(k1, payload)
+    const tampered = payload.replace("codepuppy.plugin-catalog.v2", "Codepuppy.plugin-catalog.v2")
+    expect(Buffer.byteLength(tampered)).toBe(Buffer.byteLength(payload))
+    const { fetchImpl } = serve(worldRoutes(trust, doc, tampered, k1))
     const r = await refreshChannelCatalog(dir, "stable", depsOf(fetchImpl, k1))
     expect(r.source).toBe("none")
     if (r.source !== "none") throw new Error("unreachable")
     expect(r.error).toContain("R8")
+    expect(store.read(db => db.prepare("SELECT document FROM channel_state WHERE document IN ('snapshot', 'channel:stable')").all())).toEqual([])
   })
 
   test("R9:payload.version ≠ target.catalogVersion(版本绑定)→ 拒装", async () => {
@@ -570,10 +509,10 @@ describe("拒绝矩阵(合成 ed25519 宇宙)", () => {
       { keys: [keyEntry(k1), keyEntry(k2, { notBefore: "2026-07-14T00:00:00.000Z" })], signer: k2, want: "window" },
       { keys: [keyEntry(k1), keyEntry(k2, { notAfter: "2026-07-13T00:00:00.000Z" })], signer: k2, want: "window" },
     ]
-    for (const c of cases) {
+    for (const [index, c] of cases.entries()) {
       const sub = fs.mkdtempSync(path.join(os.tmpdir(), "cc-r10-"))
       try {
-        const trust = trustDoc(k1, { keys: c.keys })
+        const trust = trustDoc(k1, { keys: c.keys, sequence: index + 1 })
         const doc = channelDoc(c.signer, payload)
         const { fetchImpl } = serve(worldRoutes(trust, doc, payload, c.signer))
         const r = await refreshChannelCatalog(sub, "stable", depsOf(fetchImpl, k1))
@@ -742,7 +681,7 @@ describe("拒绝矩阵(合成 ed25519 宇宙)", () => {
     const st = JSON.parse(fs.readFileSync(channelStatePath(dir), "utf8"))
     st.trust.body = st.trust.body.replace("codepuppy.catalog.trust.v1", "codepuppy.catalog.trust.v1 ")
     st.trustAnchor = st.trust
-    st.channels.stable.payload.body = st.channels.stable.payload.body.replace("skill:m", "skill:x")
+    st.channels.stable.payload.body = st.channels.stable.payload.body.replace("agent:bug-triage", "agent:tampered")
     fs.writeFileSync(channelStatePath(dir), JSON.stringify(st))
     expect(readCachedTrust(dir, k1.publicKeyB64, NOW)).toBeNull()
     const trustDocParsed = (validateTrustDoc(JSON.parse(trust.body)) as { ok: true; doc: TrustDoc }).doc
@@ -776,7 +715,7 @@ describe("基础件", () => {
     t1.target.mirror = "https://evil.example/x.json"
     expect(validateChannelDoc(t1).ok).toBe(false)
     const t2 = structuredClone(good)
-    t2.target.url = "http://codepuppy.cn/catalog/v1/x.json"
+    t2.target.url = "http://codepuppy.cn/catalog/v2/x.json"
     expect(validateChannelDoc(t2).ok).toBe(false)
     const t3 = structuredClone(good)
     t3.channel = "nightly"
@@ -901,7 +840,7 @@ describe("#314 review 回归:三态 grandfather / 等序空白字节 replacement
     st = JSON.parse(fs.readFileSync(channelStatePath(dir), "utf8"))
     st.stateVersion = 1
     fs.writeFileSync(channelStatePath(dir), JSON.stringify(st))
-    expect(readChannelLastKnownGood(dir, "stable", trustDocParsed, NOW)).not.toBeNull()
+    expect(readChannelLastKnownGood(dir, "stable", trustDocParsed, NOW)).toBeNull()
   })
 
   test("R5(snapshot):等序、JSON 语义相同但仅空白/序列化不同的签名 snapshot → replacement 拒", async () => {
@@ -947,14 +886,14 @@ describe("#315 advisories 消费链", () => {
   })
 
   test("成功刷新后 advisories 持久化(安全前移),readAdvisoriesLKG 可读到 active 记录", async () => {
-    const { fetchImpl } = serve(vectorRoutes("stable.json"))
-    const r = await refreshChannelCatalog(dir, "stable", vecDeps(fetchImpl))
-    expect(r.source).toBe("remote")
-    const trustDocParsed = JSON.parse(vecStr("trust.json")) as TrustDoc
-    const lkg = readAdvisoriesLKG(dir, trustDocParsed, NOW)
-    expect(lkg).not.toBeNull()
-    expect(lkg!.doc.records.some((x) => x.advisoryId === "adv-vector-active" && x.status === "active")).toBe(true)
-    expect(lkg!.stale).toBe(false)
+    const key = genKey()
+    const trust = trustDoc(key)
+    const payload = payloadOf("2.0.0")
+    const doc = channelDoc(key, payload)
+    const record = { advisoryId: "adv-test-record", catalogId: "agent:bug-triage", reason: "withdrawn", publishedAt: "2026-07-13T00:00:00.000Z", status: "active" }
+    const adv = advisoriesDoc(key, [record])
+    expect((await refreshChannelCatalog(dir, "stable", depsOf(serve(worldRoutes(trust, doc, payload, key, { advisories: adv })).fetchImpl, key))).source).toBe("remote")
+    expect(readAdvisoriesLKG(dir, JSON.parse(trust.body), NOW)?.doc.records).toEqual([record])
   })
 })
 
@@ -1043,4 +982,46 @@ describe("#315 review 回归:advisories 演进纪律 / 高水位 / 持久化失�
     expect(r.error ?? "").toContain("persistence FAILED")
     expect(r.reasonClass).toBe("security")
   })
+})
+
+// Integration: signed producer bytes + the real durable ledger; cache removal is the fault.
+test.each([
+  ["R5", "2.1.0", 4, "old-sequence"],
+  ["R6", "1.9.0", 6, "old-version"],
+  ["R7", "2.0.0", 6, "altered-bytes"],
+])("%s survives deleting cache/", async (reason, version, sequence, marker) => {
+  const key = genKey()
+  const { trust } = await seedLkg(key)
+  fs.rmSync(path.dirname(channelStatePath(dir)), { recursive: true, force: true })
+  const payload = payloadOf(version, marker)
+  const doc = channelDoc(key, payload, { sequence })
+  const result = await refreshChannelCatalog(dir, "stable", depsOf(serve(worldRoutes(trust, doc, payload, key)).fetchImpl, key))
+  expect(result.source).toBe("none")
+  expect(result.error).toContain(reason)
+  expect(store.read(db => db.prepare("SELECT sequence,catalog_version,target_sha256,verified_at,expires FROM channel_state WHERE document = 'channel:stable'").get())).toMatchObject({ sequence: 5, catalog_version: "2.0.0" })
+})
+
+test("real V2 producer output verifies and future packages leave supported siblings usable", async () => {
+  const key = genKey()
+  const payload = JSON.stringify({ ...producer, packages: [...producer.packages, { id: "opencode:future", minKernelRevision: KERNEL_REVISION + 1, manifest: { future: true } }] })
+  const trust = trustDoc(key)
+  const doc = channelDoc(key, payload)
+  const result = await refreshChannelCatalog(dir, "stable", depsOf(serve(worldRoutes(trust, doc, payload, key)).fetchImpl, key))
+  expect(result.source).toBe("remote")
+  if (result.source === "none") throw Error(result.error)
+  expect(result.catalog.usable).toHaveLength(producer.packages.length)
+  expect(result.catalog.needsNewerApp).toEqual(["opencode:future"])
+  expect(result.catalog.usable[0]!.manifest.presentation?.displayName).toBe(producer.packages[0]!.manifest.presentation?.displayName)
+  expect(decodePluginCatalogV2(Buffer.from("{broken")).ok).toBe(false)
+})
+
+test("R14 verifies canonical package advisory targets and rejects other namespaces", () => {
+  const key = genKey()
+  const trust = JSON.parse(trustDoc(key).body) as TrustDoc
+  const record = JSON.parse(vecStr("advisories.json")).records[0]
+  for (const catalogId of ["package:github", "package:supabase", "package:GitHub", "command:demo", "../escape"]) {
+    const signed = advisoriesDoc(key, [{ ...record, catalogId }])
+    const result = verifyAdvisoriesBytes(Buffer.from(signed.body), signed.sig, trust, NOW, { requireUnexpired: true, requireWindow: true })
+    expect(result.ok).toBe(catalogId === "package:github" || catalogId === "package:supabase")
+  }
 })

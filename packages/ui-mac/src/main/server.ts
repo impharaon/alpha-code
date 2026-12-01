@@ -1,4 +1,3 @@
-import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { endpointRouteSelection } from "./codepuppy-endpoints"
 import { configureUserDataPath } from "./user-data-path"
 import { desktopUserDataPath } from "./user-data-path"
@@ -191,8 +190,6 @@ type SpawnLocalServerOptions = {
    * `receive` 与 writeProbes 并列挂在 `child.on("message")` 上;ready 之后 `attach`,子进程退出时调它返回的断开函数。
    */
   codepuppySidecar?: CodePuppySidecarHost
-  connectorCatalogs?: () => readonly { entries: readonly CatalogEntry[]; version: string }[]
-  /** #1760: the effective catalog the pre-spawn dependency read resolves installed declarations against (ext-ipc's resolver). */
   /** R8: rewrite an explicit connector cwd through its existing writer; `location` means the chosen folder is the reconnect Location. */
   connectorWorkspace?: (identity: { directory: string; server: string }, folder: string) => import("./connector-workspace-binding").ConnectorWorkspaceBinding
   /**
@@ -1087,7 +1084,6 @@ export async function spawnLocalServer(
         sidecarGeneration: String(options.generation ?? 0),
         authority: launcher,
         launches,
-        catalogs: options.connectorCatalogs ?? (() => []),
         proxyPort: egressProxyPort,
         post: (message) => child.postMessage(message),
       })
@@ -1103,7 +1099,7 @@ export async function spawnLocalServer(
         platform: launcherPlatform,
         documents: bootstrap.documents,
         manifest: readPinnedFiles(),
-        diagnosticsRoot: launcher?.environment.runtimeRoot ?? join(options.userDataPath, "connector-runtime"),
+        diagnosticsRoot: launcher?.environment.runtimeRoot ?? layoutPaths(options.userDataPath).connectorRuntime,
         node: () => (launcher ? launcher.resolveAssets().then((assets) => assets.node) : Promise.reject(new Error("this build has no bundled connector launchers"))),
         ensureFile: (id, signal, progress) => spawned.files.ensureFile(id, signal, progress),
         writable: (directory) => generationWrites(directory),

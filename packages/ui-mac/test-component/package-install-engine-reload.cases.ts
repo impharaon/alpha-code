@@ -1,3 +1,5 @@
+import { catalogFixture, producerArchive } from "../test-fixtures/catalog-v2/fixture"
+import { ReadableStream, WritableStream, TransformStream } from "node:stream/web"
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // Hub DOM → real useExtensions.installPackage → one main install entry.
 // Both package and legacy-bundle plus actions are immediate; the renderer does not confirm or dispose.
@@ -150,63 +152,17 @@ const BUNDLE_OK = "bundle:req810-reload"
 const BUNDLE_PENDING = "bundle:req810-reload-pending"
 const BUNDLE_OK_NAME = "req810-reload-suite"
 const BUNDLE_PENDING_NAME = "req810-reload-pending-suite"
-const testBundle = (id: string, name: string, member: string) => ({
-  id,
-  type: "bundle",
-  name,
-  displayName: name,
-  description: "REQ-128 #810 fixture bundle.",
-  source: "codepuppy",
-  category: "dev",
-  license: "MIT",
-  redistributable: true,
-  version: "1.0.0",
-  bundleItems: [{ catalogEntryId: member, optional: false, installOrder: 1 }],
-})
-
-const fixture = mixedBundleFixture()
+const testBundle = (id: string, name: string, member: string) => {
+  const item = catalogFixture().usable.find(item => item.manifest.id === member)!
+  return { ...item, manifest: { ...item.manifest, id, name, presentation: { ...item.manifest.presentation, displayName: name } } }
+}
+const fixture = await mixedBundleFixture()
 const hubSample = hubPackageFixture()
-const catalogEntries = [
-  ...(bundledCatalog as unknown as { entries: unknown[] }).entries,
-  testBundle(BUNDLE_OK, BUNDLE_OK_NAME, "mcp:markitdown"),
-  testBundle(BUNDLE_PENDING, BUNDLE_PENDING_NAME, "mcp:fetch"),
-]
-const catalogDocument = {
-  version: "2026-08-03",
-  entries: catalogEntries,
-  packages: [fixture.envelope, ...hubSample.packages],
-}
-
-// URL → 字节。payload 由信封的 `payloadRef` 给出;资产由 payload 自己给出 —— agent 是
-// `behavior.asset`、skill 是 `behavior.files`、command 是 `behavior.template`,都要**逐条**登记进这张表。
+const catalogDocument = { ...catalogFixture(), usable: [...catalogFixture().usable, ...fixture.catalog.usable,
+  testBundle(BUNDLE_OK, BUNDLE_OK_NAME, "mcp:markitdown"), testBundle(BUNDLE_PENDING, BUNDLE_PENDING_NAME, "mcp:fetch")], needsNewerApp: [] }
 const bytesByUrl = new Map<string, Uint8Array>()
-for (const component of hubSample.packages.flatMap((entry) => entry.components)) {
-  const bytes = await hubSample.fetchBytes(component.payloadRef)
-  bytesByUrl.set(component.payloadRef.url, bytes)
-  for (const ref of JSON.parse(new TextDecoder().decode(bytes)).behavior.files ?? [])
-    bytesByUrl.set(ref.url, await hubSample.fetchBytes(ref))
-}
-for (const component of fixture.envelope.components) {
-  const payload = fixture.payloadByDigest.get(component.payloadRef.sha256)
-  if (!payload) throw new Error(`fixture: payload bytes missing for ${component.id}`)
-  bytesByUrl.set(component.payloadRef.url, payload)
-  const decoded = JSON.parse(new TextDecoder().decode(payload)) as {
-    behavior?: {
-      asset?: { url: string; sha256: string }
-      files?: Array<{ url: string; sha256: string }>
-      template?: { url: string; sha256: string }
-    }
-  }
-  for (const ref of [
-    ...(decoded.behavior?.asset ? [decoded.behavior.asset] : []),
-    ...(decoded.behavior?.files ?? []),
-    ...(decoded.behavior?.template ? [decoded.behavior.template] : []),
-  ]) {
-    const assetBytes = fixture.assetByDigest.get(ref.sha256)
-    if (!assetBytes) throw new Error(`fixture: asset bytes missing for ${component.id} (${ref.url})`)
-    bytesByUrl.set(ref.url, assetBytes)
-  }
-}
+for (const item of catalogDocument.usable) if (item.payloadUrl && item.payloadSha256 && item.payloadBytes !== undefined && item.payloadBytes < 1000000)
+  bytesByUrl.set(item.payloadUrl, item.manifest.id === fixture.manifest.id ? fixture.archive : await producerArchive({ url: item.payloadUrl, sha256: item.payloadSha256.slice(7), bytes: item.payloadBytes }))
 
 // 只替换网络那一段:目录读通道的注册与安全视图投影仍走真实现。
 const realRemoteCatalog = await import("../src/main/remote-catalog")
@@ -231,6 +187,7 @@ mock.module("../src/main/remote-catalog", () => ({
 
 // ── ④ renderer:DOM + Solid dom 构建 ────────────────────────────────────────────────────
 GlobalRegistrator.register()
+Object.assign(globalThis, { ReadableStream, WritableStream, TransformStream })
 // ⚠️ **必须排在 `GlobalRegistrator.register()` 之后**:它自己会把 `globalThis.fetch` 换成
 // happy-dom 的实现,于是装在它前面的替身被静默顶掉,payload 取用变成真出网 ——
 // 报错是 `Cross-Origin Request Blocked` 与 404,与被测的东西毫无关系。
@@ -475,12 +432,10 @@ const qa = (selector: string): HTMLElement[] => Array.from(document.querySelecto
 const toasts = (): string[] => qa(".a-toast").map((node) => node.textContent ?? "")
 const clearToasts = (): void => qa(".a-toast").forEach((node) => node.remove())
 
-/** 当前打开的对话框里那颗「确认安装」主按钮(package 授权屏与套件确认框共用同一句文案)。 */
-/** 条目卡:卡上没有 id 属性,按 `<b title={e.name}>` 定位(name 是 catalog 身份的一半)。 */
+/** Canonical V2 package cards carry the catalog ID directly. */
 function entryCard(name: string): HTMLElement {
-  const label = qa(".codepuppy-ext-card b").find((node) => node.getAttribute("title") === name)
-  expect(label, `entry card for ${name} is not on screen`).toBeInstanceOf(HTMLElement)
-  const card = label!.closest<HTMLElement>(".codepuppy-ext-card")
+  const id = name === BUNDLE_OK_NAME ? BUNDLE_OK : BUNDLE_PENDING
+  const card = q(`[data-package-card="${id}"]`)
   expect(card).toBeInstanceOf(HTMLElement)
   return card!
 }
@@ -507,7 +462,7 @@ async function installBundleThroughUi(name: string): Promise<void> {
 // 判据
 // ═══════════════════════════════════════════════════════════════════════════════════════
 
-test("① MCP 包直接保存并自动开启,经数据层一次出站且不请求重载", async () => {
+test("① MCP 包直接保存为停用,经数据层一次出站且不请求重载", async () => {
   setHubSection("connectors")
   await waitFor(() => expect(q(`[data-package-card="package:github"]`)).toBeInstanceOf(HTMLElement))
   const reloadsBefore = reloadRequests.length
@@ -591,6 +546,7 @@ test("④ `#1529` AC3:ext 报告重载失败 ⇒ 已安装列表如实「待重�
   await waitFor(() => expect(ledgerPackageIds()).toContain("package:supabase"))
   await waitFor(() => expect(reloadRequests.length).toBe(reloadsBefore + 1))
   expect(reloadRequests.at(-1)).not.toHaveProperty("force", true)
+  expect(await call("ext-set-package-state", { packageId: "package:supabase", state: "enabled" })).toMatchObject({ ok: true })
   // 引擎(ext 调度器)对**所有在途**的重载报失败 —— 它们都覆盖当前目录。
   for (const request of reloadRequests)
     codepuppySidecar.receive(
@@ -632,7 +588,7 @@ test("⑤ 出站计数相等:到达 IPC 的每一次安装都经过了收口方�
   expect(desktopIpcCalls).toEqual(desktopCalls)
   // 夹具自检:被装的那个 package 里真的有一个 MCP 组件(套件成员之外还有 fs 类组件),
   // 也就是说「装完要重扫」这件事对本夹具是真需求,不是摆设。
-  expect(fixture.envelope.components.map((component) => component.id)).toContain(LEAF_MCP_ID)
+  expect(fixture.manifest.entries.map((component) => component.id)).toContain(LEAF_MCP_ID)
   expect((await hubApi.uninstallPackage("package:github")).ok).toBe(true)
   // MCP-only uninstall converges live; it leaves no structural reload for the following cases.
   const before = connectorRefreshes
@@ -665,7 +621,7 @@ const forwardReloadRequests = (message: unknown) => {
   const request = parseReloadRequest(message)
   if (request) scheduler.request(request)
 }
-const pdfRow = () => q('[data-installed-row="mcp:codepuppy-pdf"]')!
+const pdfRow = () => q('[data-installed-package="mcp:codepuppy-pdf"]')!
 // Same staged attachment metadata as attachment-reader-hooks.test.ts / attachment-cards.cases.ts.
 const meta = { v: 1 as const, name: "a.pdf", mime: "application/pdf", size: 2048, path: "attachments/00000000-0000-4000-8000-000000000000/a.pdf", reader: "pdf" as const }
 
@@ -677,7 +633,10 @@ test("I-11 Office PDF switch from the Hub: durable write and allow-set flip both
   await flush()
   connectorRefreshes = 0
   liveMcpCalls = 0
-  await seedInstalledPackage({ id: "mcp:codepuppy-pdf", name: "codepuppy-pdf", kind: "mcp", origin: "catalog", catalogEntry: bundledCatalog.entries.find(entry => entry.id === "mcp:codepuppy-pdf")! as never, version: bundledCatalog.entries.find(entry => entry.id === "mcp:codepuppy-pdf")!.version, leaf: { type: "local", command: codepuppyOfficeInstallCommand("pdf") } }, userData)
+  const { prepareCatalogPackage } = await import("../src/main/packages-store/catalog")
+  const { installPackage } = await import("../src/main/packages-store/packages")
+  const prepared = await prepareCatalogPackage({ catalog: catalogDocument, packageId: "mcp:codepuppy-pdf", fetchAsset: producerArchive })
+  await installPackage(ledgerFixture.store, userData, { manifest: prepared.manifest, scope: "global", desiredState: "enabled", componentNames: prepared.componentNames, readFile: async path => prepared.files.get(path)! })
   startup = {}
   scheduler.register(join(tmp, "project"), {})
   codepuppySidecar.attach(forwardReloadRequests)
@@ -691,12 +650,12 @@ test("I-11 Office PDF switch from the Hub: durable write and allow-set flip both
   const allowed = () => readPackageAllowSet(globalRoot)?.mcp.find((entry) => entry.name === "codepuppy-pdf")?.enabled
   expect(allowed()).toBe(true)
   click(pdfRow().querySelector('[data-more]'))
-  click(pdfRow().querySelector('[data-menu-item="disable"]'))
+  click(q('[data-menu-item="package-state"]'))
   await waitFor(() => expect(findRecordV2(globalRoot, "mcp", "codepuppy-pdf")?.desiredState).toBe("disabled"))
   expect(allowed()).toBe(false)
   await scheduler.settled()
-  await waitFor(() => expect(pdfRow().querySelector('[data-enable-row]')).toBeInstanceOf(HTMLElement))
-  click(pdfRow().querySelector('[data-enable-row]'))
+  click(pdfRow().querySelector('[data-more]'))
+  click(q('[data-menu-item="package-state"]'))
   await waitFor(() => expect(findRecordV2(globalRoot, "mcp", "codepuppy-pdf")?.desiredState).toBe("enabled"))
   expect(allowed()).toBe(true)
   busy = false
@@ -773,6 +732,8 @@ test("I-11 disabling dbhub-readonly while approvals wait: the Hub sends no appro
 test("busy package switch forces the existing scheduler without a second reload action", async () => {
   const installed = await call("ext-install-package", "package:supabase")
   expect(installed).toMatchObject({ ok: true })
+  expect(await call("ext-set-package-state", { packageId: "package:supabase", state: "enabled" })).toMatchObject({ ok: true })
+  await scheduler.settled()
   const before = connectorRefreshes
   const reloadsBefore = locationReloads
   busy = true

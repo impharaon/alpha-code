@@ -23,43 +23,43 @@ review_after: 2027-05-09
 | `packages/codemode/` | 工具编排的代码执行模块 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/codemode/package.json) |
 | `packages/codepuppy-kernel/` | 纯 TS 插件包 V2 文法、生态适配器、目录解码、规范 JSON 与同步 SHA-256；跨进程和官网目录发布链共用 | 无运行时依赖 | Node、Electron、`@opencode/*` | [IR 与修订号](../../packages/codepuppy-kernel/src/plugin-package.ts)、[严格解码](../../packages/codepuppy-kernel/src/decoder.ts)、[目录](../../packages/codepuppy-kernel/src/plugin-catalog.ts)、[适配器](../../packages/codepuppy-kernel/src/plugin-conversion.ts)、[自包含 tarball](../../scripts/build-kernel-tarball.ts) |
 | `packages/codepuppy-contracts-consumer/` | Code Puppy 消费跨仓固定契约的接线和测试 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/codepuppy-contracts-consumer/package.json) |
-| `packages/console/` | 上游控制台 | 无已核实的同仓清单依赖 | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/5de6a1399db0a236190d2febdb3457b9660c9754/packages/console) |
-| `packages/containers/` | 上游容器资料 | 无已核实的同仓清单依赖 | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/44fc9d2a651e72f8c9649d9a33555687d19c1a30/packages/containers) |
+| `packages/console/` | 上游控制台 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 5de6a1399db0a236190d2febdb3457b9660c9754:packages/console` |
+| `packages/containers/` | 上游容器资料 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 44fc9d2a651e72f8c9649d9a33555687d19c1a30:packages/containers` |
 | `packages/core/` | 新引擎核心会话逻辑 | `effect-drizzle-sqlite`, `effect-sqlite-node`, `llm`, `plugin`, `schema` | Server | [入口](../../packages/core/package.json) |
 | `packages/desktop/` | 上游桌面宿主 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/desktop/package.json) |
-| `packages/docs/` | 上游文档站 | 无已核实的同仓清单依赖 | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/7d8f1bdab3b80e35358718924ad381d9674c523e/packages/docs) |
-| `packages/effect-drizzle-sqlite/` | Effect 的 Drizzle SQLite 接线 | 无已核实的同仓清单依赖 | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/57b636df00d8ff81973f9406df655afea3cc91ab/packages/effect-drizzle-sqlite/package.json) |
-| `packages/effect-sqlite-node/` | Effect 的 Node SQLite 接线 | 无已核实的同仓清单依赖 | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/bd2f37bc904108fb0b4836c0473be02bfa48bb9c/packages/effect-sqlite-node/package.json) |
-| `packages/enterprise/` | 上游企业应用 | `core`, `session-ui`, `ui` | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/6488d3da31b7767b880a01accad13b5cc5fb8f35/packages/enterprise/package.json) |
+| `packages/docs/` | 上游文档站 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 7d8f1bdab3b80e35358718924ad381d9674c523e:packages/docs` |
+| `packages/effect-drizzle-sqlite/` | Effect 的 Drizzle SQLite 接线 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 57b636df00d8ff81973f9406df655afea3cc91ab:packages/effect-drizzle-sqlite/package.json` |
+| `packages/effect-sqlite-node/` | Effect 的 Node SQLite 接线 | 无已核实的同仓清单依赖 | 见架构约束 | `git show bd2f37bc904108fb0b4836c0473be02bfa48bb9c:packages/effect-sqlite-node/package.json` |
+| `packages/enterprise/` | 上游企业应用 | `core`, `session-ui`, `ui` | 见架构约束 | `git show 6488d3da31b7767b880a01accad13b5cc5fb8f35:packages/enterprise/package.json` |
 | `packages/ext/` | Code Puppy 宿主扩展及自有工具 | `codepuppy-kernel`, `codepuppy-contracts-consumer`, `plugin` | Electron main 私有模块 | [入口](../../packages/ext/package.json)；[秘密来源采集](../../packages/ext/src/secret-files.ts)、[静态凭据值解析](../../packages/ext/src/secret-values.ts)、[工具结果遮盖与 shell 事务](../../packages/ext/src/secret-mask.ts)、[增量安全文本流](../../packages/ext/src/secret-stream.ts)、[认证密文暂存](../../packages/ext/src/secret-spool.ts)、[原页安全读视图](../../packages/ext/src/secret-read.ts)、[当前 env RHS 恢复](../../packages/ext/src/secret-mutations.ts)、[env diff 投影](../../packages/ext/src/secret-diff.ts)、[目录读例外](../../packages/ext/src/external-directory-rule.ts)、[共享名单风险标注](../../packages/ext/src/policy/risk.ts) |
 | `packages/function/` | 上游后台函数 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/function/package.json) |
 | `packages/http-recorder/` | HTTP 录制和回放 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/http-recorder/package.json) |
 | `packages/httpapi-codegen/` | HTTP API 代码生成 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/httpapi-codegen/package.json) |
 | `packages/identity/` | 上游身份模块 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/identity/) |
-| `packages/llm/` | 新引擎模型协议和调用 | `schema` | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/b6ccb66610a7d5acb71d1322cbb54387bcf0ff70/packages/llm/package.json) |
-| `packages/opencode/` | OpenCode 1 引擎入口与运行逻辑 | `codemode`, `llm`, `plugin`, `protocol`, `schema`, `script`, `server`, `tui` | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/fc7e4cf93e660ad5ddabb0c48ecc99e934ebfe95/packages/opencode/package.json) |
+| `packages/llm/` | 新引擎模型协议和调用 | `schema` | 见架构约束 | `git show b6ccb66610a7d5acb71d1322cbb54387bcf0ff70:packages/llm/package.json` |
+| `packages/opencode/` | OpenCode 1 引擎入口与运行逻辑 | `codemode`, `llm`, `plugin`, `protocol`, `schema`, `script`, `server`, `tui` | 见架构约束 | `git show fc7e4cf93e660ad5ddabb0c48ecc99e934ebfe95:packages/opencode/package.json` |
 | `packages/plugin/` | 上游插件接口和类型 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/plugin/package.json) |
 | `packages/protocol/` | 新引擎协议 | `schema` | Server | [入口](../../packages/protocol/package.json) |
 | `packages/schema/` | 共享 schema、权限和工具分类；`codepuppy-video-progress.ts` 为视频处理进度/帧引用的纯类型与 metadata 校验 authority | 无已核实的同仓清单依赖 | Core、Protocol 或 Server | [入口](../../packages/schema/package.json)；[保护名单与发布判定](../../packages/schema/src/codepuppy-protected-files.ts) |
 | `packages/script/` | 上游工作区脚本包 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/script/package.json) |
-| `packages/sdk-next/` | 新引擎 SDK 组合 | `client`, `core`, `server` | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/97ccafce3bc294cc6b8f43e628acfc4e9c62f273/packages/sdk-next/package.json) |
+| `packages/sdk-next/` | 新引擎 SDK 组合 | `client`, `core`, `server` | 见架构约束 | `git show 97ccafce3bc294cc6b8f43e628acfc4e9c62f273:packages/sdk-next/package.json` |
 | `packages/sdk/` | 上游兼容 SDK | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/sdk/) |
 | `packages/server/` | 新引擎服务入口 | `core`, `protocol` | 见架构约束 | [入口](../../packages/server/package.json) |
 | `packages/session-ui/` | 上游会话组件 | `client`, `core`, `ui` | 见架构约束 | [入口](../../packages/session-ui/package.json) |
-| `packages/slack/` | 上游 Slack 集成 | 无已核实的同仓清单依赖 | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/97ccafce3bc294cc6b8f43e628acfc4e9c62f273/packages/slack/package.json) |
+| `packages/slack/` | 上游 Slack 集成 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 97ccafce3bc294cc6b8f43e628acfc4e9c62f273:packages/slack/package.json` |
 | `packages/stats/` | 上游统计工具 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/stats/) |
-| `packages/storybook/` | 上游 UI 展示 | 无已核实的同仓清单依赖 | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/767de0de2eecf33b2b76ac18a03e22a52395d9d1/packages/storybook/package.json) |
+| `packages/storybook/` | 上游 UI 展示 | 无已核实的同仓清单依赖 | 见架构约束 | `git show 767de0de2eecf33b2b76ac18a03e22a52395d9d1:packages/storybook/package.json` |
 | `packages/tui/` | 上游终端界面 | `core`, `plugin`, `ui` | 见架构约束 | [入口](../../packages/tui/package.json) |
 | `packages/ui-mac/` | Code Puppy Electron 宿主、桌面 IPC 和产品界面；`resources/video-mcp/` 为独立 Node 本机媒体服务，组件与身份消费启动器 authority；`scripts/build-video-runtime.ts` / `build-video-components.ts` 拥有随包两平台 native/helper 与 codec/source 产物，`pinned-files.json` 是运行期固定文件数据；`src/main/codepuppy-video-cloud.ts` 拥有平台视频在途恢复、范围拆分及结果缓存，二进制上传复用 `codepuppy-upload.ts` 的同意状态；`src/shared/project-artifact-path.ts` 拥有产物路径/命名，`project-directory-identity.ts` 拥有 ext 与媒体服务复用的只读项目身份 | `codepuppy-contracts-consumer`；本机服务仅消费共享路径与准备后的组件，不能依赖 main | 渲染进程不得直接依赖 main 私有模块 | [入口](../../packages/ui-mac/package.json) |
 | `packages/ui/` | 上游共用 UI 组件 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/ui/package.json) |
 | `packages/web/` | 上游 Web 应用 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/web/package.json) |
 | `bin` | 本地辅助入口 | 见入口 | 见架构约束 | [入口](../../bin/) |
 | `frontend` | 仓内前端资产 | 见入口 | 见架构约束 | [入口](../../frontend/) |
-| `github` | 上游 GitHub 集成 | 见入口 | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/450e7b92412c780a7b5a75226bb8d49aaca24e22/github) |
+| `github` | 上游 GitHub 集成 | 见入口 | 见架构约束 | `git show 450e7b92412c780a7b5a75226bb8d49aaca24e22:github` |
 | `infra` | 上游基础设施定义 | 见入口 | 见架构约束 | [入口](../../infra/) |
 | `install` | 上游安装入口 | 见入口 | 见架构约束 | [入口](../../install) |
 | `nix` | Nix 构建定义 | 见入口 | 见架构约束 | [入口](../../nix/) |
-| `perf` | 性能测量 | 见入口 | 见架构约束 | [历史入口](https://github.com/impharaon/alpha-code/tree/77264eb66ea85bc34cd0dae1f916b59cd0a5bb44/perf) |
+| `perf` | 性能测量 | 见入口 | 见架构约束 | `git show 77264eb66ea85bc34cd0dae1f916b59cd0a5bb44:perf` |
 | `script` | 上游工作区脚本 | 见入口 | 见架构约束 | [入口](../../script/) |
 | `scripts` | Code Puppy 检查、构建和发布辅助 | 见入口 | 见架构约束 | [入口](../../scripts/) |
 | `sdks` | SDK 源与分发辅助 | 见入口 | 见架构约束 | [入口](../../sdks/) |
@@ -90,7 +90,7 @@ review_after: 2027-05-09
 
 `@opencode/plugin/codepuppy-package-runtime` 持有同进程、按 Location 分区且按代释放的 S-01 反向 renderer 与 S-04…S-07 固定 runtime 槽。`core/src/config/plugin/command.ts` 随 Location 注册/释放，原生和包指令共用源码先编译、后绑定值的 shell/process 原语；参数名顺序由 Invocation 传入，语法轴由 converter 合同生成，ext 不导入 core 执行器。
 
-整包 command/agent 与 skill/MCP 的安装状态统一由 `packages-store/` 持有，IPC 的组件图和声明从同一次 SQLite 读取派生。`catalog.ts` 将已验 V1 载荷转换为 kernel 条目，保留命令描述、委派、模型与授权；`projections.ts` 发布引擎和项目配置，`snapshot.ts` 发布只读运行快照。共享 converter 的 `pluginInstructionDefinition` 负责 metadata/body 分离。ext 只读取快照并按 revision 接收新版本，旧收据、JSON 安装账本、CAS/GC worker 和配置锁不再参与安装链；已发布改名迁移的历史读取封存在 `naming-migration-extensions.ts`，迁移步骤与撤销保持原样。
+整包 command/agent 与 skill/MCP 的安装状态统一由 `packages-store/` 持有，IPC 的组件图和声明从同一次 SQLite 读取派生。`catalog.ts` 直接消费内核解码的 V2 manifest，验证 ZIP 字节数、摘要及完整文件树，保留命令描述、委派、模型与授权；`projections.ts` 发布引擎和项目配置，`snapshot.ts` 发布只读运行快照。共享 converter 的 `pluginInstructionDefinition` 负责 metadata/body 分离。ext 只读取快照并按 revision 接收新版本，旧收据、JSON 安装账本、CAS/GC worker 和配置锁不再参与安装链；已发布改名迁移的历史读取封存在 `naming-migration-extensions.ts`，迁移步骤与撤销保持原样。
 
 `packages/ext/src/plugin-package-invocation.ts` 将已安装包的 command/agent/skill 接到原 command、skill 与 subagent 执行器，沿唯一 PackageAllowSetV3 检查分项和项目范围。调用期工具规则由既有 policy 绑定，下一用户输入/idle 清除；paths 用实际文件工具完成事件，preload 与 memory 在子会话上下文绑定，模型建议/effort 从原模型目录解析。指令模板只经 S-01 的 core renderer，源 shell 规则匹配复用纯 ShellScan，未新增执行循环或模板解释器。包 settings.json 指定的助手在 setup transform 里成为 engine 默认（S-11）；每个会话第一条消息时，当时的默认被钉进会话 metadata，engine-adapter 不带 agent 时回到它，后来的默认只带新会话。
 
@@ -121,8 +121,10 @@ macOS 的 `execution-host.ts` 在引擎导入前安装 `execution-spawn-floor.ts
 
 桌面四层路径由 `packages/ui-mac/src/main/user-data-layout.ts` 的纯函数 `layoutPaths` 唯一派生；文件写入边界 `layer-file.ts` 复用原子文件原语并收紧到目录 `0700`、文件 `0600`。`codepuppy-secret-files.ts` 的 `credentialLayout` 分开 C1 拒读写清单和凭据表来源，旧来源根与迁移快照只参与保护，不进入凭据表。包级凭据按精确路径供扩展读取，不能代入 MCP 配置。
 
-[`packages-store/`](../../packages/ui-mac/src/main/packages-store/) 持有主进程 SQLite 包账本的 schema、串行事务、恢复、只读内容树及运行期快照构造。首次 schema 同时包含宿主代码运行树、授权来源和装载尝试字段，`user_version = 1`；包树与运行树共用活引用并集和节点表。提交后队列按凭据回执、投影、重载、GC、done 排序，关闭等待队列完成后 checkpoint。恢复按投影隔离错误并报告待重试事务；开库或恢复严重失败时关闭未发布的连接，定制中心显式只读报错，聊天、引擎与设置继续启动。安装查询在首次账本尚不存在或明确降级时返回空集，现存但未恢复的账本继续拒读；官方连接器恢复在无可用账本时不发布可运行性。出网派生单独隔离包 MCP 读取失败，本代平台、直连与自定义提供商的地址仍由各自配置生成，失败的 MCP 不沿用旧代授权。快照契约在 `src/shared/extension-runtime-snapshot.ts`，消费者不依赖数据库写端；受管条目命名唯一实现在 `packages-store/names.ts`。官方连接器资源目录先登记到事务日志，GC 根据密钥路径、组件路径与未完成事务共同保留活代际；配置与密文目录共用恢复清理。`codepuppy-connection-store.ts` 通过同一队列读写 `connections`，连接记录不随包卸载删除；包移除在同一 SQL 提交内释放其组件绑定。会话级授权保留 V1 验签目录的策略解析；已安装组件身份从 `packages` / `components` 读取，授权只留在内存代际登记处。`native-sources.ts` 将全局和项目来源状态写入 `native_source_bindings`，引擎只经消息桥接获得状态。`codepuppy-builtin-policy.ts` 将策略与内部助手识别集合存入 `builtin_governance`，`state/engine/governance-materialized.json` 可由恢复重建，公开读端不暴露内部字段。项目信任由 `project-trust-truth-write.ts` 通过同一队列写入 `project_trust`，快照仅发布当前告知版本的决定；main 与 ext 共用只读快照读端，inode 仅用于确认框期间的目录替换校验。Ext 从启动文档指定的 `state/engine/runtime-snapshot.json` 读取包、默认助手与条目配置，目录监听只接收递增修订，并在订阅后补读一次以覆盖原子替换的注册窗口；不再读取旧包目录与技能允许集。`engine-config-inputs.ts` 只提供 sidecar 的派生路径与快照开关读取，避免将主进程投影写者和数据库所有者带入其导入图。`engine-explicit-config.ts` 合并用户层、包投影与自定义供应商，项目投影只管理 MCP 键，账本投影不改写用户全局配置。目录资产与载荷共用下载截止时间，资产流按签名字节数封顶并复查终态 HTTPS 地址；账本目录转换继续执行 Office 社区连接器退役策略。提供商密钥状态按用户层的 `providers.*.settings` 分类，只返回状态，不返回凭据值。
+[`packages-store/`](../../packages/ui-mac/src/main/packages-store/) 持有主进程 SQLite 包账本的 schema、串行事务、恢复、只读内容树及运行期快照构造。首次 schema 同时包含宿主代码运行树、授权来源和装载尝试字段，`user_version = 1`；包树与运行树共用活引用并集和节点表。提交后队列按凭据回执、投影、重载、GC、done 排序，关闭等待队列完成后 checkpoint。恢复按投影隔离错误并报告待重试事务；开库或恢复严重失败时关闭未发布的连接，定制中心显式只读报错，聊天、引擎与设置继续启动。安装查询在首次账本尚不存在或明确降级时返回空集，现存但未恢复的账本继续拒读；官方连接器恢复在无可用账本时不发布可运行性。出网派生单独隔离包 MCP 读取失败，本代平台、直连与自定义提供商的地址仍由各自配置生成，失败的 MCP 不沿用旧代授权。快照契约在 `src/shared/extension-runtime-snapshot.ts`，消费者不依赖数据库写端；受管条目命名唯一实现在 `packages-store/names.ts`。官方连接器资源目录先登记到事务日志，GC 根据密钥路径、组件路径与未完成事务共同保留活代际；配置与密文目录共用恢复清理。`codepuppy-connection-store.ts` 通过同一队列读写 `connections`，连接记录不随包卸载删除；包移除在同一 SQL 提交内释放其组件绑定。会话级授权对缺少公开策略的 V2 目录包返回 uncurated 并引导常规启用；已安装组件身份从 `packages` / `components` 读取，授权只留在内存代际登记处。`native-sources.ts` 将全局和项目来源状态写入 `native_source_bindings`，引擎只经消息桥接获得状态。`codepuppy-builtin-policy.ts` 将策略与内部助手识别集合存入 `builtin_governance`，`state/engine/governance-materialized.json` 可由恢复重建，公开读端不暴露内部字段。项目信任由 `project-trust-truth-write.ts` 通过同一队列写入 `project_trust`，快照仅发布当前告知版本的决定；main 与 ext 共用只读快照读端，inode 仅用于确认框期间的目录替换校验。Ext 从启动文档指定的 `state/engine/runtime-snapshot.json` 读取包、默认助手与条目配置，目录监听只接收递增修订，并在订阅后补读一次以覆盖原子替换的注册窗口；不再读取旧包目录与技能允许集。`engine-config-inputs.ts` 只提供 sidecar 的派生路径与快照开关读取，避免将主进程投影写者和数据库所有者带入其导入图。`engine-explicit-config.ts` 合并用户层、包投影与自定义供应商，项目投影只管理 MCP 键，账本投影不改写用户全局配置。目录签名链只读取 `/catalog/v2/`，载荷字节只经内核 `decodePluginCatalogV2` 解码；`channel_state` 持久保存序号、文档摘要、目录版本和目标摘要，清除缓存不会清除防回滚基线。包 ZIP 下载限时八秒，禁止重定向并复查 HTTPS 及凭据，按签名字节数与摘要验证，再按 manifest 的完整 tree 校验；继续执行 Office 社区连接器退役策略。离线目录复用同一签名链；应用资源中的规范包声明只经内核 bundled 适配器读取。提供商密钥状态按用户层的 `providers.*.settings` 分类，只返回状态，不返回凭据值。
 
 `layer-state.ts` 持有 `UserSettingsV1` / `AppStateV1` 的读取，`layer-store.ts` 将既有 store 名路由到对应字段或 `state/ui/`，同步更新保留兄弟字段。主进程在启动前发布 userData，sidecar 只消费启动文档中的路径。surface 故障诊断只进 `state/app.json.surfaceFailures`。`layout-cleanup.ts` 在独立根复制完成后、任何恢复前执行一次 R1=1A 清理；只操作新桌面根和旧共享 base 的本渠道条目，保留迁移收据与其他渠道数据。认证仅写 safeStorage 密文，不可用时保留在本次运行内存；`index.ts` 在引擎启动前打开并恢复包账本，向 `createDataClearAction` 注入 `closePackagesStore`；全部数据清除在删除状态前等待队列排空与 WAL checkpoint，并在移除只读安装树前恢复所属节点的写权限。
 
 跨仓环境与限额由 `alpha-platform` 发布，`packages/codepuppy-contracts-consumer/src/config.ts` 消费两份锁定 JSON 并校验；桌面 main 的 `platform-config.ts` 在启动时加载，`endpoint-routing.ts` 持有同环境选路。每代 `server.ts` 将同一选择快照用于出网登记和 bootstrap，目录上限只与 `byok-adapters.ts` 的内置地址配对。非平台出网行和中国镜像环境仅由 `packages/ui-mac/src/shared/data/` 的两份只读 JSON 持有，main 与 renderer 共读；`plugin.ts` 在 post-activation tail 应用 bootstrap 模型超时。
+
+定制中心直接显示包的 ownership 与 presentation；需要更高内核修订号的包显示更新提示，其他包仍可安装。目录包默认关闭，由常规启用通道按规范 manifest 摘要核对身份；公共目录不承载会话授权策略。

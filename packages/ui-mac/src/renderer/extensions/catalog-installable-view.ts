@@ -28,7 +28,7 @@ export function installableCatalogPackages(
   const unavailableIds = unavailableCatalogIds(entries, advisoryBlocked)
   return packages.filter(
     (view) =>
-      view.verdict === "compatible" &&
+      (view.verdict === "compatible" || view.verdict === "update-required") &&
       view.action.enabled &&
       !isUnavailableComponentId(view.catalogId, unavailableIds) &&
       view.components.every((component) => !isUnavailableComponentId(component.componentId, unavailableIds)),

@@ -1,8 +1,8 @@
 import { CN_MIRROR_ENV } from "../../shared/cn-mirrors"
 // Data layer for the Extension Hub (定制中心). Mirrors use-projects.ts: one read client + one
 // global SSE subscription, patching a Solid store in place. The "installed" truth comes from the
-// SDK (mcp.status) — alpha keeps NO separate persisted install store (ADR-014 §4). The browsable
-// catalog comes from the bundled resources/codepuppy-catalog.json.
+// main-owned package ledger with SDK runtime observations. Browsable packages arrive as evaluated
+// views of the verified V2 remote, cached or bundled snapshot.
 //
 // Catalog MCP install persists through main; main then asks the ext scheduler to reload the engine
 // (REQ-234 `#1529`: once every session on the instance is idle) so `{file:}` references resolve

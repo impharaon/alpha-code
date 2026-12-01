@@ -1,9 +1,8 @@
 {
-  "v": 1,
-  "version": "2026-11-18.1",
-  "entries": 26,
-  "sha256": "17c4c1bbcbc68f445827c38458393dc657dddc1ba8cba5047eeda6a0c52931bf",
-  "source": "https://codepuppy.cn/catalog/v1/catalog.json",
-  "fetchedAt": "2026-11-25T01:58:15.000Z",
-  "_note": "由 scripts/sync-catalog-snapshot.mjs 生成;codepuppy-catalog.json 禁手编(REQ-046),上架/撤架唯一动作在 alpha-web catalog-src。"
+  "version": "2026-11-30.1",
+  "packages": 28,
+  "sha256": "75439969c215129cdb6b835de54b273396366a3bd068cebe4fa110e2f54241aa",
+  "snapshotDigest": "03de64681e115f37ac07d0da0226f0e2fac692b3b9e64ba62ad3374463614bd9",
+  "source": "https://codepuppy.cn/catalog/v2",
+  "fetchedAt": "2026-12-01T04:52:04.403Z"
 }

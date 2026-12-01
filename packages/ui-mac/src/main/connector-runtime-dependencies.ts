@@ -1,4 +1,3 @@
-import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { installedPackages } from "./packages-store/queries"
 
 
@@ -48,10 +47,9 @@ export async function checkConnectorRuntimeDependencies(
   return { runtimeDep, executables, missing }
 }
 
-/** The host's `runtimeDependencies(identity)`: the installed declaration, its original runner role, then the same predicate. */
+/** The host's runtime predicate reads the installed V2 declaration. */
 export function connectorRuntimeDependencyReader(
   source: {
-    /** The installed version's declaration for this server in this directory; undefined = not a catalog install. */
     installed: (identity: LaunchIdentity) => Promise<{ runtimeDep: readonly string[]; command: readonly unknown[] } | undefined>
     environment: () => Record<string, string>
   },
@@ -67,25 +65,17 @@ export function connectorRuntimeDependencyReader(
   }
 }
 
-/**
- * The installed receipt pins the catalog card version (the planner records `entry.version || catalog version`). Only local
- * catalogs are read (the signed cache, then the bundled snapshot): the start path never refreshes the remote directory. The
- * installed version's card wins; when no local catalog lists that version any more, the same connector's card still declares
- * its programs, so the precheck is never skipped for an installed connector.
- */
+/** Catalog refreshes cannot replace the installed package's runtime declaration. */
 export function installedConnectorDeclaration(input: {
   identity: LaunchIdentity
-  catalogs: () => readonly { entries: readonly CatalogEntry[]; version: string }[]
 }) {
   const candidates = installedPackages().filter(pkg => (pkg.scope === "global" || pkg.scope.project === input.identity.directory) && pkg.entries.some(item => item.entry.kind === "mcp" && item.hostName === input.identity.server))
   const pkg = candidates.find(pkg => pkg.scope !== "global") ?? candidates[0]
   const component = pkg?.entries.find(item => item.entry.kind === "mcp" && item.hostName === input.identity.server)
-  if (!pkg || !component || !pkg.manifest.version) return
-  // S11-D keeps the existing local V1 declaration resolver; only installed identity comes from SQLite.
-  const cards = input.catalogs().flatMap(catalog => catalog.entries.filter(entry => entry.id === component.entry.id).map(entry => ({ entry, version: entry.version || catalog.version })))
-  const entry = (cards.find(card => card.version === pkg.manifest.version) ?? cards[0])?.entry
-  if (entry?.installSpec?.kind !== "mcp" || !entry.installSpec.command) return
-  return { runtimeDep: entry.installSpec.runtimeDep ?? [], command: entry.installSpec.command }
+  if (!pkg || !component) return
+  if (component.entry.kind !== "mcp" || component.entry.transport !== "stdio") return
+  return { runtimeDep: pkg.manifest.presentation?.runtimeDep?.split(/[,\s]+/).filter(Boolean) ?? [], command: component.entry.command.map(text => text.every(part => typeof part === "string") ? text.join("") : undefined) }
+
 }
 
 /** The host PATH the install precheck already uses (REQ-076 T2: posix adds the package-manager directories GUI launches lack). */

@@ -9,9 +9,6 @@ import { setPackageState, setComponentState, uninstallPackage, packageScope } fr
 import { packagesStore } from "./packages-store/service"
 import { desktopUserDataPath } from "./user-data-path"
 import { installDesktopPackageV1, createPackageAdmissionCoordinator, type PackageAdmissionDeps } from "./package-admission"
-import { prepareCatalogEntries } from "./packages-store/catalog-entries"
-import { fetchPackageAsset } from "./packages-store/catalog"
-import { installPackage } from "./packages-store/packages"
 import { capabilitiesForCatalogEntry } from "../shared/ext-capability-authorization"
 import { decodeEntryCuration, isReviewExpired } from "../shared/catalog-curation"
 import type { InstallReceiptType } from "../preload/types"
@@ -171,31 +168,9 @@ export async function installCatalog(input: unknown, deps: PlannerDeps): Promise
   if (!decoded.ok) return decoded
   const intent = decoded.intent
   if (intent.attemptId) return admissionFor(deps)(intent)
-  const verified = await deps.resolveEntry(intent.catalogId)
-  if (!verified) return { ok: false, reason: `entry not in verified catalog: ${intent.catalogId}` }
-  if (intent.scope.scope === "project" && verified.entry.type !== "mcp") return { ok: false, reason: "Project catalog installation supports MCP only" }
-  const scope = intent.scope.scope === "global" ? "global" as const : { project: intent.scope.projectDir }
-  try {
-    packageScope(scope)
-    const resolved = await resolveCatalogEntries(verified, deps)
-    for (const item of resolved) {
-      const gate = deps.advisoryGate({ catalogId: item.entry.id, name: item.entry.name, provenance: item.channel })
-      if (!gate.allowed) return { ok: false, reason: `advisory ${gate.advisoryId}: ${gate.reason}` }
-    }
-    const previous = installedPackages().find(pkg => pkg.manifest.id === intent.catalogId && pkg.scopeKey === packageScope(scope).scopeKey)
-    const granted = previous ? packagesStore().read(db => db.prepare("SELECT capability FROM grants WHERE pkg = ? AND manifest_digest = ?").all(previous.pkg, previous.digest).map(row => String(row.capability))) : null
-    const authorization = resolved.filter(item => item.entry.type !== "bundle").map(item => {
-      const requested = capabilitiesForCatalogEntry(item.entry)
-      const added = requested.filter(capability => !granted?.includes(capability))
-      return { key: item.entry.type + "--" + item.entry.name, previous: granted, requested: [...requested], added, removed: granted?.filter(capability => !requested.includes(capability as typeof requested[number])) ?? [], requiresConfirmation: granted === null || added.length > 0 }
-    })
-    const confirmed = record(intent.authorization) && record(intent.authorization.confirmed) ? intent.authorization.confirmed : undefined
-    if (authorization.some(item => item.requiresConfirmation && (!Array.isArray(confirmed?.[item.key]) || item.requested.some(capability => !(confirmed![item.key] as unknown[]).includes(capability))))) return { ok: false, stage: "authorize", reason: "Installation capabilities require confirmation", authorization }
-    const prepared = await prepareCatalogEntries(verified, resolved, intent.grants ?? {}, deps.fetchAsset ?? fetchPackageAsset)
-    const result = await installPackage(packagesStore(), deps.userDataPath, { manifest: prepared.manifest, scope, componentNames: prepared.names, componentStates: prepared.states, secrets: prepared.values, grants: prepared.capabilities, readFile: async path => prepared.files.get(path)! })
-    return { ok: true, kind: verified.entry.type, name: verified.entry.name, manifestDigest: result.manifestDigest, installed: prepared.manifest.entries.map(entry => entry.id), skipped: [], activateMcp: prepared.manifest.entries.flatMap(entry => entry.kind === "mcp" && prepared.states.get(entry.id) ? [prepared.names.get(entry.id)!] : []), ...(prepared.states.size && [...prepared.states.values()].every(enabled => !enabled) ? { installedDisabled: true as const } : {}) }
-  } catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : "Catalog package could not be installed" } }
+  return installDesktopPackageV1(intent.catalogId, deps, intent.scope.scope === "global" ? "global" : { project: intent.scope.projectDir })
 }
+
 const admissions = new Map<string, ReturnType<typeof createPackageAdmissionCoordinator>>()
 function admissionFor(deps: PackageAdmissionDeps) {
   const existing = admissions.get(deps.userDataPath)
@@ -224,10 +199,10 @@ export async function setPackageStateV1(input: unknown, deps?: Pick<PlannerDeps,
   const pkg = installedPackages().find(pkg => pkg.manifest.id === input.packageId && pkg.scopeKey === packageScope(scope).scopeKey)
   if (!pkg) return { ok: false, reason: "Package is not installed in this scope" }
   if (input.state === "enabled" && deps) {
-    const result = deps.advisoryGate({ catalogId: pkg.manifest.id, name: pkg.manifest.name, provenance: pkg.manifest.ownership.curated ? "cache" : "bundled" })
+    const result = deps.advisoryGate({ catalogId: pkg.manifest.id, name: pkg.manifest.name, provenance: pkg.manifest.source.kind === "listing" ? "cache" : "bundled" })
     if (!result.allowed) return { ok: false, reason: `advisory ${result.advisoryId}: ${result.reason}` }
   }
-  if (input.state === "enabled" && pkg.manifest.ownership.curated) {
+  if (input.state === "enabled" && pkg.manifest.source.kind === "listing") {
     const verified = deps ? await verifyCatalogActivation(pkg, deps, false) : { ok: false as const, reason: "Verified catalog is unavailable" }
     if (!verified.ok) return verified
   }
@@ -243,11 +218,11 @@ export async function setInstallStateByKey(input: unknown, deps?: Pick<PlannerDe
   const pkg = installedPackages().find(pkg => pkg.scopeKey === packageScope(scope).scopeKey && pkg.entries.some(item => item.entry.kind === decoded.intent.type && item.hostName === decoded.intent.name))
   if (!pkg) return { ok: false as const, reason: "Package is not installed in this scope" }
   if (decoded.intent.state === "enabled" && deps) {
-    const gate = deps.advisoryGate({ catalogId: pkg.manifest.id, name: pkg.manifest.name, provenance: pkg.manifest.source.kind === "bundled" || !pkg.manifest.ownership.curated ? "bundled" : "cache" })
+    const gate = deps.advisoryGate({ catalogId: pkg.manifest.id, name: pkg.manifest.name, provenance: pkg.manifest.source.kind === "listing" ? "cache" : "bundled" })
     if (!gate.allowed) return { ok: false as const, reason: `advisory ${gate.advisoryId}: ${gate.reason}` }
   }
   const entry = pkg.entries.find(item => item.entry.kind === decoded.intent.type && item.hostName === decoded.intent.name)!
-  if (decoded.intent.state === "enabled" && pkg.manifest.ownership.curated) {
+  if (decoded.intent.state === "enabled" && pkg.manifest.source.kind === "listing") {
     const verified = deps ? await verifyCatalogActivation(pkg, deps, decoded.intent.confirmExpiredReview === true) : { ok: false as const, reason: "Verified catalog is unavailable" }
     if (!verified.ok) return verified
   }
@@ -255,33 +230,12 @@ export async function setInstallStateByKey(input: unknown, deps?: Pick<PlannerDe
   catch (cause) { return { ok: false as const, reason: cause instanceof Error ? cause.message : "Component state could not be saved" } }
 } catch (cause) { return { ok: false as const, reason: cause instanceof Error ? cause.message : "Package action could not be completed" } }
 }
-async function resolveCatalogEntries(verified: VerifiedCatalogEntry, deps: Pick<PlannerDeps, "resolveEntry">) {
-  const resolved = [verified]
-  if (verified.entry.type !== "bundle") return resolved
-  for (const child of [...verified.entry.bundleItems ?? []].sort((a, b) => a.installOrder - b.installOrder)) {
-    const item = await deps.resolveEntry(child.catalogEntryId)
-    if (!item) { if (child.optional) continue; throw Error("Required catalog entry is unavailable: " + child.catalogEntryId) }
-    if (item.entry.type === "bundle") throw Error("Nested catalog bundles are unsupported")
-    resolved.push(item)
-  }
-  return resolved
-}
-async function verifyCatalogActivation(pkg: ReturnType<typeof installedPackages>[number], deps: Pick<PlannerDeps, "resolveEntry" | "resolvePackage">, confirmExpiredReview: boolean): Promise<ConfigOutcome> {
+async function verifyCatalogActivation(pkg: ReturnType<typeof installedPackages>[number], deps: Pick<PlannerDeps, "resolvePackage">, _confirmExpiredReview: boolean): Promise<ConfigOutcome> {
   try {
-    const root = await deps.resolveEntry(pkg.manifest.id)
-    if (!root) {
-      const resolved = await deps.resolvePackage(pkg.manifest.id, pkg.manifest.version ?? "")
-      if (resolved.status !== "found") return { ok: false, code: "curation-unverifiable", reason: "Installed package is unavailable in the verified catalog" }
-      if (resolved.identity.packageId !== pkg.manifest.id || resolved.identity.version !== pkg.manifest.version || pkg.manifest.source.kind !== "listing" || resolved.identity.envelopeDigest !== pkg.manifest.source.integrity) return { ok: false, code: "curation-unverifiable", reason: "Verified catalog content does not match the installed package" }
-      return { ok: true }
-    }
-    const entries = await resolveCatalogEntries(root, deps)
-    for (const item of entries) {
-      const policy = decodeEntryCuration(item.entry)
-      if (policy.kind === "curated" && policy.curation.activationPolicy === "session-grant") return { ok: false, code: "session-grant-persistent-enable", reason: "This connector is enabled for a session only" }
-      if (policy.kind === "curated" && isReviewExpired(policy.curation, new Date().toISOString()) && !confirmExpiredReview) return { ok: false, code: "expired-review-confirmation-required", reason: "Security review expired; enabling requires explicit confirmation" }
-    }
-    if (pkg.manifest.source.kind !== "listing" || pkg.manifest.source.integrity !== `sha256:${sha256Hex(canonicalJsonBytes(entries.map(item => item.entry)))}`) return { ok: false, code: "curation-unverifiable", reason: "Verified catalog content does not match the installed package" }
+    const resolved = await deps.resolvePackage(pkg.manifest.id, pkg.manifest.version ?? "")
+    if (resolved.status !== "found") return { ok: false, code: "curation-unverifiable", reason: "Installed package is unavailable in the verified catalog" }
+    if (resolved.identity.packageId !== pkg.manifest.id || resolved.identity.version !== pkg.manifest.version || resolved.identity.envelopeDigest !== pkg.digest)
+      return { ok: false, code: "curation-unverifiable", reason: "Verified catalog content does not match the installed package" }
     return { ok: true }
   } catch { return { ok: false, code: "curation-unverifiable", reason: "Verified catalog is unavailable" } }
 }

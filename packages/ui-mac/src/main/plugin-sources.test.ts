@@ -7,7 +7,8 @@ import npm from "../../test-fixtures/plugin-helper/opencode/npm/provenance.json"
 import formalCatalog from "../../test-fixtures/plugin-helper/catalog/catalog.json"
 import catalogProvenance from "../../test-fixtures/plugin-helper/catalog/provenance.json"
 import { createHash, createPublicKey, verify } from "node:crypto"
-import { decodePackageEnvelopeHeaderV1, decodePackageProfilePayloadV1 } from "../shared/host-extension-package-contract/decoder"
+import { catalogFixture } from "../../test-fixtures/catalog-v2/fixture"
+import { acceptedCatalogPackage } from "./packages-store/catalog"
 import { gunzipSync, gzipSync } from "node:zlib"
 import { join } from "node:path"
 import catalog from "../renderer/extensions/codepuppy-catalog.json"
@@ -26,16 +27,9 @@ const sourcesModule = () => import("./plugin-sources")
 const marketplace = () => Bun.file(join(fixtureRoot, ".claude-plugin/marketplace.json")).text()
 const archive = () => Bun.file(join(fixtureRoot, "claude-selection.tar.gz")).arrayBuffer()
 const catalogCandidates = () => catalog.entries.map((entry) => ({ id: entry.id, source: "catalog" as const, name: entry.name, displayName: entry.displayName, description: entry.description, kind: "plugin" as const, upstream: {} }))
-const formalCandidates = () => formalCatalog.packages.filter((entry) => ["package:github", "package:github-official"].includes(entry.prelude.packageId)).map((entry) => ({ id: entry.prelude.packageId, source: "catalog" as const, name: entry.presentation.displayName, displayName: entry.presentation.displayName, description: entry.presentation.description, kind: "plugin" as const, upstream: { version: entry.prelude.version } }))
+const formalCandidates = () => catalogFixture().usable.filter(item => ["package:github", "package:github-official"].includes(item.manifest.id)).map(({ manifest }) => ({ id: manifest.id, source: "catalog" as const, name: manifest.name, displayName: manifest.presentation?.displayName ?? manifest.name, description: manifest.description ?? "", kind: "plugin" as const, upstream: { version: manifest.version } }))
 async function formalPackage(id: string) {
-  const { prepareCatalogPackage } = await import("./packages-store/catalog")
-  return (await prepareCatalogPackage({ catalog: formalCatalog, packageId: id, fetchAsset: async ref => {
-    const file = catalogProvenance.files.find(file => file.url === ref.url)!
-    return Bun.file(join(fixtureRoot, "catalog", file.path)).bytes()
-  }, installability: { fetchPayload: async ref => {
-    const file = catalogProvenance.files.find(file => file.url === ref.url)!
-    return Bun.file(join(fixtureRoot, "catalog", file.path)).bytes()
-  } } })).manifest
+  return (await acceptedCatalogPackage({ catalog: catalogFixture(), packageId: id })).manifest
 }
 
 async function fixtureFetch(url: string | URL | Request): Promise<Response> {
@@ -342,7 +336,7 @@ test("signed GitHub package and external definition supply the catalog identity 
   const signature = Buffer.from((await Bun.file(join(fixtureRoot, "catalog/catalog.json.sig")).text()).trim(), "base64")
   const key = createPublicKey({ key: Buffer.from("MCowBQYDK2VwAyEAqBBmG0mbZ3tZF7Vt8VEWhgm1RQdF2boFU5uUTSmsgHI=", "base64"), format: "der", type: "spki" })
   expect(verify(null, bytes, key, signature)).toBe(true)
-  expect(formalCandidates().find((entry) => entry.id === "package:github")).toMatchObject({ name: "github", upstream: { version: "1.0.1" } })
+  expect(formalCandidates().find((entry) => entry.id === "package:github")).toMatchObject({ name: "github", upstream: { version: "1.0.2" } })
   const sources = (await sourcesModule()).createPluginSources({ catalog: async () => formalCandidates(), catalogPackage: formalPackage, fetch: fixtureFetch })
   const result = await sources.searchSources("github")
   const candidate = result.candidates.find((entry) => entry.source === "claude-marketplace")!
@@ -351,7 +345,7 @@ test("signed GitHub package and external definition supply the catalog identity 
   expect(converted.ok).toBe(true)
   if (!converted.ok) throw new Error(converted.code)
   const comparison = (await sources.catalogComparisons("github")).find((row) => row.catalogId === "package:github")!
-  expect(comparison).toMatchObject({ packageId: "package:github", version: "1.0.1", runtimeIdentity: converted.runtimeIdentity })
+  expect(comparison).toMatchObject({ packageId: "package:github", version: "1.0.2", runtimeIdentity: converted.runtimeIdentity })
 })
 
 test("equal converted GitHub definitions fold to catalog while readonly headers stay distinct", async () => {
@@ -695,7 +689,7 @@ for(const premise of ["without-search","after-failed-search"] as const)test("R14
  let available=premise==="without-search"
  const sources=(await sourcesModule()).createPluginSources({catalog:async()=>{if(!available)throw Error("controlled catalog outage");return formalCandidates()},catalogPackage:formalPackage,fetch:fixtureFetch})
  if(!available){expect((await sources.searchSources("no-such-name")).sources.find(source=>source.source==="catalog")).toMatchObject({status:"failed"});available=true}
- expect(await sources.catalogComparisons("github")).toContainEqual(expect.objectContaining({catalogId:"package:github",version:"1.0.1",runtimeIdentity:expect.any(String)}))
+ expect(await sources.catalogComparisons("github")).toContainEqual(expect.objectContaining({catalogId:"package:github",version:"1.0.2",runtimeIdentity:expect.any(String)}))
 })
 
 test("R14 A10 install preparation reuses one catalog lookup inside its request while a new request reads current facts",async()=>{

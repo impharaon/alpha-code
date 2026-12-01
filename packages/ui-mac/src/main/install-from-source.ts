@@ -68,14 +68,8 @@ export function createSourceInstaller(deps: Dependencies) {
 /** Catalog installation uses the same canonical package transaction as captured sources. */
 export async function installCatalogFromSource(catalogId: string, request: InstallRequestV1, deps: { admission: PackageAdmissionDeps; catalogInstall?: (input: unknown) => Promise<import("./ext-install-planner").CatalogInstallOutcome> }): Promise<InstallOutcomeV1> {
   const scope = request.effect.kind === "project" ? { project: request.effect.directory } : "global" as const
-  const loaded = await deps.admission.loadVerifiedCatalog()
-  const native = loaded.source !== "none" && !!(loaded.catalog as { entries?: { id: string }[] }).entries?.some(entry => entry.id === catalogId)
-  const intent = { catalogId, scope: request.effect.kind === "project" ? { scope: "project", projectDir: request.effect.directory } : { scope: "global" } }
-  const first = native && deps.catalogInstall ? await deps.catalogInstall(intent) : await installDesktopPackageV1(catalogId, deps.admission, scope)
-  const result = !first.ok && first.stage === "authorize" && deps.catalogInstall && !first.authorization.some(item => item.requested.includes("host-code"))
-    ? await deps.catalogInstall({ ...intent, authorization: { confirmed: Object.fromEntries(first.authorization.map(item => [item.key, item.requested])) } }) : first
+  const result = await installDesktopPackageV1(catalogId, deps.admission, scope)
   if (!result.ok) return { ok: false, code: "transaction-failed", detail: result.reason }
-  if (native) await setPackageState(packagesStore(), deps.admission.userDataPath, catalogId, scope, true)
   const scopeKey = packageScope(scope).scopeKey
   const pkg = readRuntimeSnapshot(layoutPaths(deps.admission.userDataPath).engine)?.packages.find(pkg => pkg.packageId === catalogId && (scope === "global" ? pkg.scope === "global" : pkg.scope !== "global" && pkg.scope.scopeKey === scopeKey))
   if (!pkg) return { ok: false, code: "transaction-failed", detail: "Installed package projection is unavailable" }

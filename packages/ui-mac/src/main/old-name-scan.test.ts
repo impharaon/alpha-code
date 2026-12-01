@@ -19,7 +19,7 @@
 //   · 测试代码文件:`*.test.ts(x)` / `*.cases.ts(x)` / `*.spec.ts(x)` / `*.live-cases.ts` —— 它们
 //     常常**必须**写旧名(断言旧 ID 被拒、迁移源样本)。测试夹具(fixtures、testvectors 以外的 JSON)
 //     仍在扫描面里,命中按 user-content 等类别登记。
-//   · 别的仓产物的逐字节副本:`vendor/`(带锁校验)、`resources/extension-seed/`(seed 锁)、
+//   · 别的仓产物的逐字节副本:`vendor/`(带锁校验)、
 //     随包签名目录快照 `codepuppy-catalog.json` 及其 meta、各处 `testvectors/`(契约测试向量,由生产方生成,
 //     例如 `src/main/testvectors/` 是 alpha-web 只读镜像,见该目录 SOURCE.md)。改它们的字节 = 破坏锁或签名;旧名由各自的生产方改。
 //   · 改名工具自己的输入:映射表、本登记表、改名脚本(按定义写满旧名)。
@@ -119,8 +119,10 @@ const OWNED_PACKAGES = (() => {
 
 const IS_TEST_CODE = /\.(test|cases|spec|live-cases)\.(ts|tsx)$/
 const BYTE_COPIES = [
+  /^packages\/ui-mac\/resources\/catalog-v2\/.*\.json$/,
+  /^packages\/ui-mac\/resources\/bundled-packages\/[^/]+\/codepuppy-package\.json$/,
+  /^packages\/ui-mac\/test-fixtures\/catalog-v2\/.*\.json$/,
   /^packages\/[^/]+\/vendor\//,
-  /^packages\/ui-mac\/resources\/extension-seed\//,
   /^packages\/ui-mac\/src\/renderer\/extensions\/codepuppy-catalog(\.snapshot)?\.json$/,
   /\/testvectors\//,
 ]

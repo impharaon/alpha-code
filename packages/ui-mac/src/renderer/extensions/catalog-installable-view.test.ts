@@ -167,67 +167,6 @@ const entryCounterexamples = [
   { name: "security advisory", entry: git, blocked: [git.id] },
 ]
 
-const retained = old.entries.find((entry) => entry.id === "skill:mcp-builder")!
-const counterexamples = [
-  ...entryCounterexamples.map((sample) => ({
-    name: sample.name,
-    entries: [sample.entry, { ...dev, bundleItems: [{ ...dev.bundleItems![1]!, catalogEntryId: sample.entry.id }] }],
-    views: [
-      {
-        ...safePackage,
-        catalogId: "package:unavailable",
-        components: [{ ...safePackage.components[0]!, componentId: sample.entry.id }],
-      },
-    ],
-    blocked: sample.blocked,
-  })),
-  ...["dangling", "bundle", "empty"].map((kind) => ({
-    name: `${kind} bundle members`,
-    entries: [
-      {
-        ...dev,
-        bundleItems:
-          kind === "empty"
-            ? []
-            : [
-                {
-                  ...dev.bundleItems![1]!,
-                  catalogEntryId: kind === "bundle" ? dev.id : "mcp:missing",
-                },
-              ],
-      },
-    ],
-    views: [
-      {
-        ...safePackage,
-        catalogId: "package:unavailable",
-        components: [{ ...safePackage.components[0]!, componentId: dev.id }],
-      },
-    ],
-    blocked: [],
-  })),
-  ...[
-    { ...safePackage, verdict: "blocked", action: { kind: "none", enabled: false, reasonCode: "package-invalid" } },
-    {
-      ...safePackage,
-      verdict: "update-required",
-      action: { kind: "update-codepuppy", enabled: true, reasonCode: "package-host-update-required" },
-    },
-    { ...safePackage, action: { ...safePackage.action, enabled: false } },
-  ].map((view) => ({
-    name: `package ${view.verdict}/${view.action.kind}/${view.action.enabled}`,
-    entries: [],
-    views: [{ ...view, catalogId: "package:unavailable" }],
-    blocked: [],
-  })),
-  {
-    name: "package security advisory",
-    entries: [],
-    views: [{ ...safePackage, catalogId: "package:unavailable" }],
-    blocked: ["package:unavailable"],
-  },
-]
-
 describe("alpha-web#255 old-cache installable view", () => {
   test("alpha-web#283 AC1: the captured curation record under the previous-brand schema ID is refused", () => {
     const capturedGit = captured.entries.find((entry) => entry.id === "mcp:git")!
@@ -251,48 +190,26 @@ describe("alpha-web#255 old-cache installable view", () => {
     expect(JSON.stringify(old)).toBe(before)
   })
 
-  test.each(counterexamples)("AC4 remote/cache/builtin share the Hub view: $name", (sample) => {
-    const input = {
-      version: old.version,
-      entries: [retained, ...sample.entries],
-      packages: oldCatalog.packages,
-    }
-    const views = [safePackage, ...sample.views]
-    // Isolate catalog-source's module signals and IPC mock from the other renderer tests.
-    // Execute the production Hub declarations so forgetting to pass advisory IDs also goes red.
-    const result = Bun.spawnSync(
-      [
-        process.execPath,
-        "-e",
-        `
+  test("V2 remote and cached projections expose evaluated package views only", () => {
+    const result = Bun.spawnSync([process.execPath, "-e", `
       import { expect, mock } from "bun:test"
-      import { createMemo } from "solid-js"
-      import { installableCatalogEntries, installableCatalogPackages } from "./catalog-installable-view"
       import { projectRemoteCatalogForRenderer } from "../../main/remote-catalog"
-      const input = ${JSON.stringify(input)}
-      const views = ${JSON.stringify(views)}
-      mock.module("./codepuppy-catalog.json", () => ({ default: input }))
+      const views = ${JSON.stringify([safePackage])}
       const queue = ["remote", "cache"]
       mock.module("./ext-ipc", () => ({ extIpc: { remoteCatalog: async () => projectRemoteCatalogForRenderer({
-        source: queue.shift(), catalog: input, packageViews: views, version: input.version,
-        fetchedAt: "2026-10-13T02:00:00Z", via: "v1", channel: "stable",
+        source: queue.shift(), catalog: { version: "2026-11-30.1" }, packageViews: views, version: "2026-11-30.1",
+        fetchedAt: "2026-11-30T02:00:00Z", via: "channel-stable", channel: "stable",
       }) } }))
       const { catalog, catalogSource, refreshCatalog } = await import("./catalog-source")
-      const source = await Bun.file("./extension-hub.tsx").text()
-      const wiring = source.slice(source.indexOf("  const installableEntries ="), source.indexOf("  const byType ="))
-      const view = new Function("catalog", "advisoryBlocked", "createMemo", "installableCatalogEntries", "installableCatalogPackages",
-        new Bun.Transpiler({ loader: "ts" }).transformSync(wiring) + "return [installableEntries(), installablePackages()]")
-      for (const channel of ["builtin", "remote", "cache"]) {
-        if (channel !== "builtin") await refreshCatalog()
+      expect(catalog().entries).toEqual([])
+      expect(catalog().packages).toEqual([])
+      for (const channel of ["remote", "cache"]) {
+        await refreshCatalog()
         expect(catalogSource()).toBe(channel)
-        expect(catalog().entries).toEqual(input.entries)
-        expect(view(catalog, () => new Set(${JSON.stringify(sample.blocked)}), createMemo,
-          installableCatalogEntries, installableCatalogPackages)).toEqual([[input.entries[0]], channel === "builtin" ? [] : [views[0]]])
+        expect(catalog().entries).toEqual([])
+        expect(catalog().packages).toEqual(views)
       }
-    `,
-      ],
-      { cwd: import.meta.dir },
-    )
+    `], { cwd: import.meta.dir })
     expect(result.exitCode, result.stderr.toString()).toBe(0)
   })
 
@@ -325,4 +242,10 @@ describe("alpha-web#255 old-cache installable view", () => {
     expect(rows[0].receipt).toBe(receipt)
     expect(receipt.name).toBe("github") // management/uninstall still receives the original key
   })
+})
+
+
+test("future V2 packages remain visible beside installable siblings", () => {
+  const future: CatalogPackageViewV1 = { ...safePackage, catalogId: "package:future", verdict: "update-required", action: { kind: "update-codepuppy", enabled: true, reasonCode: "package-host-update-required" } }
+  expect(installableCatalogPackages([safePackage, future], [], new Set())).toEqual([safePackage, future])
 })

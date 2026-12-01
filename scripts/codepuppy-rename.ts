@@ -51,27 +51,10 @@ const NEVER = [
  *   · 宿主扩展包合同的发布物(generate-artifact.ts 的 HOST_EXTENSION_PACKAGE_ARTIFACT_FILES 与其清单)——
  *     逐文件 sha256 钉在清单里,alpha-web 的生产方语料照它编译;它定义的名字改不改由两仓一起定。
  */
-const HOST_CONTRACT = "packages/ui-mac/src/shared/host-extension-package-contract/"
 const KEEP_BYTES = new Set([
   "packages/ui-mac/src/renderer/extensions/alpha-catalog.json",
   "packages/ui-mac/src/renderer/extensions/alpha-catalog.snapshot.json",
   "packages/ui-mac/resources/office-mcp/server.py",
-  ...[
-    "CONTRACT.md",
-    "alpha-package-envelope-v1.schema.json",
-    "decoder.ts",
-    "generate-artifact.ts",
-    "host-extension-package.registry.v1.json",
-    "host-extension-package-artifact.v1.json",
-    "profiles/agent.v1.schema.json",
-    "profiles/cloud.v1.schema.json",
-    "profiles/command.v1.schema.json",
-    "profiles/mcp-local.v1.schema.json",
-    "profiles/mcp-remote.v1.schema.json",
-    "profiles/skill.v1.schema.json",
-    "registry.ts",
-    "synthetic-decoder.ts",
-  ].map((file) => HOST_CONTRACT + file),
 ])
 const OWNED_PACKAGES = ["ext", "ui-mac", "alpha-contracts-consumer"]
 const ROOT_FILES = new Set([".gitattributes", ".gitignore", ".githooks/pre-push", "bun.lock", "package.json"])

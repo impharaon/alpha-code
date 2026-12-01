@@ -51,7 +51,7 @@ export type AdvisoryGateResult =
 export type AdvisoryGate = (input: AdvisoryGateInput) => AdvisoryGateResult
 
 /** advisory 的 catalogId 规范形(与 B 侧 ENTRY_ID_RE / advisories schema 同源)。 */
-const CANONICAL_ENTRY_ID_RE = /^(mcp|skill|plugin|bundle|agent|cloud):[a-z0-9][a-z0-9-]*$/
+const ADVISORY_CATALOG_ID_RE = /^(package|mcp|skill|plugin|bundle|agent|cloud):[a-z0-9][a-z0-9-]*$/
 
 function recordBlocks(r: AdvisoryRecord, input: AdvisoryGateInput): boolean {
   if (r.status !== "active") return false
@@ -93,7 +93,7 @@ export function evaluateAdvisoryGate(
   // review M3:catalog 发布面(remote/cache/seed)的 id 必须是规范形 —— 非规范 id(大写/
   // 未归一)无法被 advisory 表达,精确匹配会静默失配 → 保守拦(fail closed)。
   // bundled 来源覆盖 created/imported(user: 前缀等非 catalog id),不适用此规则。
-  if (input.provenance !== "bundled" && !CANONICAL_ENTRY_ID_RE.test(input.catalogId)) {
+  if (input.provenance !== "bundled" && !ADVISORY_CATALOG_ID_RE.test(input.catalogId)) {
     return {
       allowed: false,
       advisoryId: "advisory-uncanonical-id",

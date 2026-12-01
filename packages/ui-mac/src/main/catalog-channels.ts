@@ -398,7 +398,7 @@ export function verifySnapshotBytes(
 }
 
 const ADVISORY_ID_RE = /^adv-[0-9a-z][0-9a-z-]{0,63}$/
-const ENTRY_ID_RE = /^(mcp|skill|plugin|bundle|agent|cloud):[a-z0-9][a-z0-9-]*$/
+const ADVISORY_CATALOG_ID_RE = /^(package|mcp|skill|plugin|bundle|agent|cloud):[a-z0-9][a-z0-9-]*$/
 
 export function validateAdvisoriesDoc(v: unknown): { ok: true; doc: AdvisoriesDoc } | { ok: false; error: string } {
   const bad = (error: string): { ok: false; error: string } => ({ ok: false, error: `R2 advisories schema: ${error}` })
@@ -416,7 +416,7 @@ export function validateAdvisoriesDoc(v: unknown): { ok: true; doc: AdvisoriesDo
     const e = onlyKeys(r, ["advisoryId", "catalogId", "name", "sha256", "digestDomain", "reason", "publishedAt", "status", "withdrawnAt", "supersededBy"])
     if (e) return bad(`records[] ${e}`)
     if (typeof r.advisoryId !== "string" || !ADVISORY_ID_RE.test(r.advisoryId)) return bad("records[].advisoryId")
-    if (typeof r.catalogId !== "string" || !ENTRY_ID_RE.test(r.catalogId)) return bad("records[].catalogId")
+    if (typeof r.catalogId !== "string" || !ADVISORY_CATALOG_ID_RE.test(r.catalogId)) return bad("records[].catalogId")
     if (r.name !== undefined && (typeof r.name !== "string" || r.name.length < 1 || r.name.length > 200)) return bad("records[].name")
     if (r.sha256 !== undefined && (typeof r.sha256 !== "string" || !HEX64.test(r.sha256))) return bad("records[].sha256")
     if (r.digestDomain !== undefined && r.digestDomain !== "file-sha256" && r.digestDomain !== "aggregate-files") return bad("records[].digestDomain")

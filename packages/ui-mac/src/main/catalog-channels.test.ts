@@ -30,11 +30,23 @@ import {
   validateTrustDoc,
   verifyChannelBytes,
   verifyEd25519,
+  verifyAdvisoriesBytes,
   type ChannelClientDeps,
   type TrustDoc,
 } from "./catalog-channels"
 import { validateCatalogPackageShape } from "./package-installability"
 import { CATALOG_BASE_URL } from "../shared/catalog-curation"
+
+test("R14 verifies canonical package advisory targets and rejects other namespaces", () => {
+  const key = genKey()
+  const trust = JSON.parse(trustDoc(key).body) as TrustDoc
+  const record = JSON.parse(vecStr("advisories.json")).records[0]
+  for (const catalogId of ["package:github", "package:supabase", "package:GitHub", "command:demo", "../escape"]) {
+    const signed = advisoriesDoc(key, [{ ...record, catalogId }])
+    const result = verifyAdvisoriesBytes(Buffer.from(signed.body), signed.sig, trust, NOW, { requireUnexpired: true, requireWindow: true })
+    expect(result.ok).toBe(catalogId === "package:github" || catalogId === "package:supabase")
+  }
+})
 
 const NOW = Date.parse("2026-07-13T12:00:00.000Z")
 const BASE = "https://channels.test/catalog/v1"

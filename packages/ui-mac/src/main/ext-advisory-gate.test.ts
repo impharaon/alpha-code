@@ -29,6 +29,18 @@ const vectorAdvisories = (() => {
 
 const fresh = (doc: AdvisoriesDoc) => ({ doc, stale: false })
 
+test("R14 package targets keep exact authorization and fail closed on non-canonical IDs", () => {
+  const empty = fresh({ ...vectorAdvisories, records: [] })
+  for (const catalogId of ["package:github", "package:supabase"])
+    expect(evaluateAdvisoryGate(empty, { catalogId, provenance: "remote" })).toEqual({ allowed: true })
+  const active = fresh({ ...vectorAdvisories, records: [{ ...vectorAdvisories.records[0]!, catalogId: "package:github" }] })
+  expect(evaluateAdvisoryGate(active, { catalogId: "package:github", provenance: "cache" })).toMatchObject({ allowed: false, advisoryId: vectorAdvisories.records[0]!.advisoryId })
+  for (const catalogId of ["package:supabase", "package:github2", "mcp:github"])
+    expect(evaluateAdvisoryGate(active, { catalogId, provenance: "cache" })).toEqual({ allowed: true })
+  for (const catalogId of ["package:GitHub", "command:demo", "../escape"])
+    expect(evaluateAdvisoryGate(empty, { catalogId, provenance: "remote" })).toMatchObject({ allowed: false, advisoryId: "advisory-uncanonical-id" })
+})
+
 let dir: string
 let ledger: ReturnType<typeof packageStoreFixture> | undefined
 beforeEach(() => {

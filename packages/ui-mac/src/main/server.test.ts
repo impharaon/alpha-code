@@ -1044,7 +1044,7 @@ describe("spawnLocalServer", () => {
 
   test("BR-03 / E7:fork 前 main 写好显式文件与种子并跑监听 —— 子进程活着时手改 codepuppy.jsonc、main 装一个技能 ⇒ main 重写显式文件;子进程退出后不再跟", async () => {
     const explicit = join(userDataPath, "state/engine", "user-last-good.jsonc")
-    const userConfig = join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc")
+    const userConfig = layoutPaths(userDataPath).config
     const result = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: fakeFork })
     await result.health.wait
     expect(JSON.parse(readFileSync(userConfig, "utf8"))).toEqual({ $schema: "https://opencode.ai/config.json" })
@@ -1699,6 +1699,25 @@ test("an unreadable package ledger preserves platform egress for the current gen
     const { getConfiguredEgressDestinations } = await import("./network-egress-derived")
     expect(getConfiguredEgressDestinations().some(item => item.providerId.startsWith("platform:"))).toBe(true)
     expect(getConfiguredEgressDestinations().some(item => item.providerId.startsWith("mcp:"))).toBe(false)
+    await server.listener.stop()
+  } finally { lookup.mockRestore() }
+})
+
+// Integration: the package reader has no authority over configured provider destinations.
+test("a package lookup failure retains BYOK and custom-provider egress", async () => {
+  writeCustomProviderTruth(layoutPaths(userDataPath).customProviders,
+    [{ id: "my-endpoint", name: "Mine", compat: "openai", baseURL: "https://custom.example/v1", models: ["m"] }], writeLayerFile)
+  initByokKeys(userDataPath)
+  expect(storeByokKey("my-endpoint", "fake-custom-key")).toEqual({ ok: true })
+  expect(storeByokKey("deepseek", "fake-byok-key")).toEqual({ ok: true })
+  const queries = await import("./packages-store/queries")
+  const lookup = vi.spyOn(queries, "installedMcpDestinations").mockImplementation(() => { throw new Error("unrecovered ledger") })
+  try {
+    const server = await spawnLocalServer("127.0.0.1", 4096, "password", { userDataPath, healthCheck: async () => true, planFence: fakePlanFence, fork: fakeFork })
+    await server.health.wait
+    const { getConfiguredEgressDestinations } = await import("./network-egress-derived")
+    expect(getConfiguredEgressDestinations()).toContainEqual(expect.objectContaining({ host: "custom.example", providerId: "my-endpoint" }))
+    expect(getConfiguredEgressDestinations()).toContainEqual(expect.objectContaining({ providerId: "deepseek-byok" }))
     await server.listener.stop()
   } finally { lookup.mockRestore() }
 })

@@ -2411,6 +2411,7 @@ export const dict = {
   "codepuppy.ext.error.packageStateChanged": "无法核实当前安装情况，暂时不能安装。请重新打开「已安装」检查，再重新预览扩展包。",
   "codepuppy.ext.error.packagePrepare": "安装文件未能准备好，本次安装未完成。请检查磁盘空间和写入权限后重试。",
   "codepuppy.ext.error.packageInvalidPreview": "无法使用这份安装预览。请重新选择文件夹并检查包的格式。",
+  "codepuppy.ext.warning.incomplete": "扩展信息暂时无法完整读取，当前列表可能不完整。",
   "codepuppy.ext.warning.invalidRecords": "有 {{count}} 条安装记录无法读取，已跳过。当前列表可能不完整，请重新打开「已安装」检查。",
   "codepuppy.ext.warning.recordsUnreadable": "无法读取安装记录，当前列表可能不完整。请先重启应用并重新打开「已安装」；若仍无法读取，暂不要安装或移除扩展。",
   "codepuppy.ext.warning.recordsQuarantined": "损坏的安装记录已单独保存，当前列表可能不完整。请重新打开「已安装」检查扩展状态。",

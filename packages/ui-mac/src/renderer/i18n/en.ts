@@ -2442,6 +2442,7 @@ export const dict = {
   "codepuppy.ext.error.packageStateChanged": "The current installation state could not be verified, so installation is unavailable. Reopen “Installed” to check it, then preview the package again.",
   "codepuppy.ext.error.packagePrepare": "The installation files could not be prepared, so installation did not complete. Check disk space and write permissions, then retry.",
   "codepuppy.ext.error.packageInvalidPreview": "This installation preview cannot be used. Select the folder again and check the package format.",
+  "codepuppy.ext.warning.incomplete": "Extension information could not be fully read. The list may be incomplete.",
   "codepuppy.ext.warning.invalidRecords": "{{count}} installation records could not be read and were skipped. The list may be incomplete; reopen “Installed” to check it.",
   "codepuppy.ext.warning.recordsUnreadable": "Installation records could not be read, so the list may be incomplete. Restart the app and reopen “Installed.” If the records still cannot be read, avoid installing or removing extensions for now.",
   "codepuppy.ext.warning.recordsQuarantined": "Damaged installation records have been saved separately, so the list may be incomplete. Reopen “Installed” to check extension status.",

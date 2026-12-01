@@ -2599,6 +2599,9 @@ export function ExtensionHub(props: {
                 </label>
                 <MoreMenu id="add" trigger={t("codepuppy.ext.add")} items={addItems()} />
               </header>
+              <Show when={ext.store.hubWarnings.length || governance()?.warnings.length || governance()?.error}>
+                <Banner kind="warning" title={t("codepuppy.ext.warning.incomplete")} />
+              </Show>
               {/* B11:mcp.status 整表读取失败此前静默空白(per-row error ≠ 整表失败) */}
               <Show when={ext.store.error}>
                 <Banner

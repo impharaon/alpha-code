@@ -1025,3 +1025,30 @@ test("R14 verifies canonical package advisory targets and rejects other namespac
     expect(result.ok).toBe(catalogId === "package:github" || catalogId === "package:supabase")
   }
 })
+
+test("identical durable channel marks do not create another transaction or staging directory", async () => {
+  const { channelVerification, recordChannelVerification } = await import("./packages-store/channel-state")
+  const mark = channelVerification("trust", { sequence: 1, expires: new Date(NOW + 1000).toISOString() }, "signed", NOW)
+  await recordChannelVerification(store, [mark])
+  const before = store.read(db => db.prepare("SELECT * FROM tx_log").all())
+  await recordChannelVerification(store, [mark])
+  expect(store.read(db => db.prepare("SELECT * FROM tx_log").all())).toEqual(before)
+})
+
+test("coherent cache publication failure is reported instead of returning a remote success", async () => {
+  const key = genKey()
+  const trust = trustDoc(key)
+  const payload = payloadOf("2.0.0")
+  const doc = channelDoc(key, payload)
+  const served = serve(worldRoutes(trust, doc, payload, key))
+  const fetchImpl = (async (input, init) => {
+    const result = await served.fetchImpl(input, init)
+    if (String(input).includes("/releases/")) fs.chmodSync(path.dirname(channelStatePath(dir)), 0o500)
+    return result
+  }) as typeof fetch
+  try {
+    const result = await refreshChannelCatalog(dir, "stable", depsOf(fetchImpl, key))
+    expect(result.source).toBe("none")
+    expect(result.error).toContain("cache persistence FAILED")
+  } finally { fs.chmodSync(path.dirname(channelStatePath(dir)), 0o700) }
+})

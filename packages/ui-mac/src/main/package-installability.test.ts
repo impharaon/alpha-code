@@ -18,6 +18,7 @@ test("future kernel packages become update-required views while supported siblin
   if (!catalog.ok) throw Error("fixture must decode")
   const result = await evaluateCatalogPackagesForHost(catalog)
   expect(result.views.find(view => view.catalogId === "opencode:future")).toMatchObject({ verdict: "update-required", action: { kind: "update-codepuppy", enabled: true, reasonCode: "package-host-update-required" } })
+  expect(result.views.find(view => view.catalogId === "opencode:future")!.presentation.displayName).toBe("需要更新 Code Puppy")
   expect(result.views.find(view => view.catalogId === producer.packages[0]!.id)).toMatchObject({ verdict: "compatible", action: { kind: "install", enabled: true } })
 })
 

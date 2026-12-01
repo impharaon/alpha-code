@@ -117,3 +117,16 @@ test("OPENCODE_TEST_ONBOARDING exits before modal on boot enforcement gap (REQ-0
   expect(onboardingExit).toBeLessThan(showBox)
   expect(source.slice(onboardingExit, onboardingExit + 200)).toContain("app.exit(1)")
 })
+
+// Wiring layer: the production boot catch must not terminate unrelated app features.
+test("package ledger initialization failure logs degraded mode and continues startup", () => {
+  const source = readFileSync(join(import.meta.dir, "index.ts"), "utf8")
+  const initialize = source.indexOf('initializePackagesStore(app.getPath("userData")')
+  expect(initialize).toBeGreaterThan(0)
+  const catchStart = source.indexOf("catch (cause)", initialize)
+  const brace = source.indexOf("{", catchStart)
+  const body = source.slice(brace + 1, matchingClose(source, brace))
+  expect(body).toContain("logger.error")
+  expect(body).not.toMatch(/app\.exit\s*\(|\breturn\b|\bthrow\b/)
+  expect(source.indexOf("initEndpoints(", brace)).toBeGreaterThan(brace)
+})

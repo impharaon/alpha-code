@@ -1,3 +1,6 @@
+import { DatabaseSync } from "node:sqlite"
+import { restoreWritable } from "../src/main/packages-store"
+import { closePackagesStore, initializePackagesStore } from "../src/main/packages-store/service"
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 import { afterAll, afterEach, expect, mock, spyOn, test } from "bun:test"
 import { fetchStub } from "./fetch-stub"
@@ -197,7 +200,8 @@ async function settlePackageRuntime() {
 afterEach(settlePackageRuntime)
 
 afterAll(async () => {
-  await ledgerFixture.close()
+  await closePackagesStore()
+  restoreWritable(root)
   rmSync(root, { recursive: true, force: true })
 })
 
@@ -888,4 +892,20 @@ test("native catalog graphs infer their catalog source and compare entry or cata
    expect(await handlers.get("ext-check-package-updates")!({sender:{id:1}},chatEntry.id)).toMatchObject([{packageId:chatEntry.id,status:"available",latest:version??"9999.1.0",upgrade:{kind:"catalog",catalogId:chatEntry.id}}])
   }
  }finally{catalogOverride=undefined}
+})
+
+// Integration layer: real IPC registration and handlers with an unavailable SQLite owner.
+test.each(["version", "corrupt"])("degraded %s ledger keeps IPC registration alive and rejects writes with a structured error", async kind => {
+  await closePackagesStore()
+  const file = ledgerFixture.paths.packagesDb
+  if (kind === "version") { const db = new DatabaseSync(file); db.exec("PRAGMA journal_mode=DELETE; PRAGMA user_version=99"); db.close() }
+  else { const { writeFileSync } = await import("node:fs"); writeFileSync(file, "This file is deliberately not a SQLite database.") }
+  const before = readFileSync(file)
+  expect(() => initializePackagesStore(join(root, "user-data"), join(root, "runtime-data"), () => {})).toThrow()
+  expect(() => registerExtIpcHandlers(join(root, "user-data"), "dev", async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "route-password" }), join(root, "home"), undefined, async () => undefined)).not.toThrow()
+  const inventory = await handlers.get("ext-inventory-view")!({ sender: { id: 1 } })
+  expect(inventory).toMatchObject({ rows: [], warnings: ["扩展记录无法读取"], error: { code: kind === "version" ? "db-version" : "integrity", message: "扩展记录无法读取" } })
+  expect(await handlers.get("ext-set-package-state")!({ sender: { id: 1 } }, { packageId: "package:github", state: "enabled" })).toMatchObject({ ok: false, code: kind === "version" ? "db-version" : "integrity", reason: "扩展记录无法读取" })
+  expect(await handlers.get("ext-install-package")!({ sender: { id: 1 } }, "package:github")).toMatchObject({ ok: false, code: "transaction-failed" })
+  expect(readFileSync(file)).toEqual(before)
 })

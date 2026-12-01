@@ -479,3 +479,62 @@ test("a bundle-only package projects enabled disabled and project-enabled root m
   const scope = packageScope({ project: directory })
   expect(readPackageAllowSet(f.paths.engine)?.scoped).toEqual([{ kind: "bundle", name: packageKey("project", scope.scopeKey, manifest.id), projectPath: scope.projectPath }])
 })
+
+// Module layer: recovery failures are isolated at each durable projection boundary.
+test("recovery reports a failed project replay, continues other work and keeps the ledger readable", async () => {
+  const f = fixture({ projectProjection: () => { throw Error("Malformed project configuration") } })
+  await f.store.mutate("save-config", async () => {}, db => {
+    const journal = db.prepare("INSERT INTO tx_log (tx_id,op,state,staging_dir,after_commit_json,created_at) VALUES (?,'install','committed',?,?,'now')")
+    journal.run("bad-project", join(f.paths.staging, "bad-project"), JSON.stringify([{ kind: "project-projection", scopeKey: "missing" }, { kind: "engine-projection" }]))
+    journal.run("healthy-global", join(f.paths.staging, "healthy-global"), JSON.stringify([{ kind: "engine-projection" }]))
+    return { value: undefined, afterCommit: [] }
+  })
+  const orphan = join(f.paths.staging, "orphan")
+  mkdirSync(orphan, { recursive: true })
+  const report = f.store.recover()
+  expect(report.warnings).toContainEqual({ txId: "bad-project", action: "project-projection", detail: "Malformed project configuration" })
+  expect(report.completed).toContain("healthy-global")
+  expect(f.events.filter(event => event === "engine")).toHaveLength(2)
+  expect(f.events.some(event => event.includes("bad-project") && event.includes("Malformed project configuration"))).toBe(true)
+  expect(f.store.read(db => db.prepare("SELECT state FROM tx_log WHERE tx_id = 'bad-project'").get()?.state)).toBe("committed")
+  expect(existsSync(orphan)).toBe(false)
+  await expect(f.store.mutate("save-config", async () => {}, () => ({ value: "still open", afterCommit: [] }))).resolves.toBe("still open")
+})
+
+test("recovery reports a snapshot replay failure and still collects orphan staging", () => {
+  let fail = false
+  const f = fixture({ runtimeSnapshot: () => { if (fail) throw Error("Snapshot cannot be written") } })
+  fail = true
+  const orphan = join(f.paths.staging, "orphan")
+  mkdirSync(orphan, { recursive: true })
+  expect(f.store.recover().warnings).toContainEqual({ action: "runtime-snapshot", detail: "Snapshot cannot be written" })
+  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(1)
+  expect(existsSync(orphan)).toBe(false)
+})
+
+test("unknown database versions are inspected without changing bytes, journal mode or sidecar files", async () => {
+  const f = fixture()
+  await f.store.close()
+  const raw = new DatabaseSync(f.paths.packagesDb)
+  raw.exec("PRAGMA journal_mode=DELETE; PRAGMA user_version=99")
+  raw.close()
+  const before = readFileSync(f.paths.packagesDb)
+  expect(() => openPackagesStore({ userDataPath: f.root, pluginDataHome: join(f.root, "engine-data"), credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })).toThrow("version 99")
+  expect(readFileSync(f.paths.packagesDb)).toEqual(before)
+  for (const suffix of ["-wal", "-shm"]) expect(existsSync(f.paths.packagesDb + suffix)).toBe(false)
+  const probe = new DatabaseSync(f.paths.packagesDb, { readOnly: true })
+  expect(probe.prepare("PRAGMA journal_mode").get()?.journal_mode).toBe("delete")
+  probe.close()
+})
+
+test("mutate rejects asynchronously before recovery as well as during and after close", async () => {
+  const f = fixture()
+  await f.store.close()
+  const store = openPackagesStore({ userDataPath: f.root, pluginDataHome: join(f.root, "engine-data"), credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })
+  stores.push(store)
+  const prepare = async () => {}
+  const commit = () => ({ value: 0, afterCommit: [] })
+  await expect(store.mutate("install", prepare, commit).catch(cause => cause.code)).resolves.toBe("integrity")
+  await store.close()
+  await expect(store.mutate("install", prepare, commit).catch(cause => cause.code)).resolves.toBe("closed")
+})

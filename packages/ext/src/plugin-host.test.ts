@@ -3975,8 +3975,12 @@ packageIt.live("first command and attached skill shells wait for SessionStart an
   const commands = yield* Command.Service
   const command = sample.hostNames["command:commands/feature-dev.md"]!
   yield* ext.finish(commands.list().pipe(Effect.map(items=>items.some(item=>item.name===command))))
-  const skills = yield* (yield* Skill.Service).list()
-  const skill = skills.find(item=>item.name===sample.hostNames["skill:skills/temporal-developer/SKILL.md"])!
+  // Commands can be ready before the deferred post-activation skill transform is registered.
+  const skillRegistry = yield* Skill.Service
+  const skillName = sample.hostNames["skill:skills/temporal-developer/SKILL.md"]!
+  yield* ext.finish(skillRegistry.list().pipe(Effect.map(items => items.some(item => item.name === skillName))))
+  const skills = yield* skillRegistry.list()
+  const skill = skills.find(item => item.name === skillName)!
   const sessions = yield* Sessions.Service
   const location = yield* Location.Service
   writeFileSync(join(location.directory,"session-signal.txt"),"initial")

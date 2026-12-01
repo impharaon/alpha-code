@@ -30,3 +30,39 @@ test("same package identity requires consent again when its authorized source ch
     }
   } finally { await fixture.close(); rmSync(root, { recursive: true, force: true }) }
 })
+
+test("native link management keeps the source binding and package state together across disable retry and uninstall", async () => {
+  const { mkdirSync, writeFileSync, symlinkSync } = await import("node:fs")
+  const { syncNativeSources, setNativeSourceState } = await import("./packages-store/native-sources")
+  const { setPackageState } = await import("./packages-store/packages")
+  const { createHostCodeSupervisor } = await import("./host-code-supervisor")
+  const root = mkdtempSync(join(tmpdir(), "native-host-code-management-"))
+  const fixture = packageStoreFixture(root)
+  const target = join(root, "source/superpowers.js"), alias = join(root, "plugin-link.js")
+  mkdirSync(join(root, "source"))
+  const capture = await captureFixture("superpowers", {}, "opencode")
+  writeFileSync(target, await capture.readFile(".opencode/plugins/superpowers.js"))
+  symlinkSync(target, alias)
+  const file = join(root, "opencode.json")
+  await syncNativeSources([{ scopeKey: "", source: { file, kind: "plugin", entry: alias, target: alias, active: true } }])
+  const actions = createHostCodeActions({ userDataPath: root, sources: createPluginSources({ catalog: async () => [] }), catalog: async () => [] })
+  const supervisor = createHostCodeSupervisor({ store: fixture.store, userDataPath: root, changed() {}, failed() {}, log() {} })
+  try {
+    const preview = await actions.preview(2, { action: "enable", ref: { kind: "native", directory: root, file, entry: alias }, scope: { kind: "global" } })
+    if (!preview.ok) throw Error(preview.code)
+    const confirmed = await actions.confirm(2, { previewId: preview.value.previewId, requestId: crypto.randomUUID() })
+    if (!confirmed.ok) throw Error(confirmed.code)
+    const packageId = confirmed.value.packageId
+    const state = () => fixture.store.read(db => db.prepare("SELECT desired_state,removed FROM native_source_bindings WHERE target=?").get(alias))
+    await setPackageState(fixture.store, root, packageId, "global", false)
+    expect(state()).toMatchObject({ desired_state: "disabled", removed: 0 })
+    expect(await supervisor.recover({ packageId, scopeKey: "", action: "retry" })).toMatchObject({ ok: true })
+    expect(state()).toMatchObject({ desired_state: "enabled", removed: 0 })
+    expect(await setNativeSourceState("", { file, kind: "plugin", entry: alias, target: alias }, "disable")).toMatchObject({ ok: true })
+    expect(fixture.store.read(db => db.prepare("SELECT desired_state FROM packages WHERE package_id=?").get(packageId)?.desired_state)).toBe("disabled")
+    await supervisor.recover({ packageId, scopeKey: "", action: "retry" })
+    expect(state()).toMatchObject({ desired_state: "enabled", removed: 0 })
+    await supervisor.recover({ packageId, scopeKey: "", action: "uninstall" })
+    expect(state()).toMatchObject({ desired_state: "disabled", removed: 1 })
+  } finally { actions.dispose(2); await fixture.close(); rmSync(root, { recursive: true, force: true }) }
+})

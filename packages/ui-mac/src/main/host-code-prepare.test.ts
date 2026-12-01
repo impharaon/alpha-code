@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
-import { join } from "node:path"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { convertPluginTree, pluginTreeDigest, sha256Hex } from "@codepuppy/kernel"
 import { captureFixture } from "../../test-fixtures/plugin-helper/fixture"
@@ -69,28 +69,75 @@ test.each(["enum", "outside-link"])("prepare refuses %s before any evaluation", 
   ).rejects.toMatchObject({ code: variant === "enum" ? "abi-incompatible" : "path-escape" })
 })
 
+// Recorded opencode-skills-hub@0.0.5 tarball; only the named declaration/executable/config members are controlled variants.
+async function captureWithDependency(files: Record<string, string>, owned: Record<string, string> = {}) {
+  const root = stage()
+  const source = join(root, "dependency")
+  mkdirSync(source)
+  const archive = join(import.meta.dir, "../../test-fixtures/plugin-helper/opencode/npm/package.tgz")
+  expect(Bun.spawnSync(["tar", "-xzf", archive, "--strip-components=1", "-C", source]).exitCode).toBe(0)
+  for (const [file, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(source, file)), { recursive: true })
+    writeFileSync(join(source, file), text)
+  }
+  const packed = join(root, "dependency.tgz")
+  expect(Bun.spawnSync(["tar", "-czf", packed, "-C", root, "dependency"]).exitCode).toBe(0)
+  const manifest = JSON.parse(readFileSync(join(source, "package.json"), "utf8"))
+  manifest.name = "runtime-contract-fixture"
+  delete manifest.devDependencies
+  manifest.dependencies = { "opencode-skills-hub": "file:" + packed }
+  return captureFixture("superpowers", { "package.json": JSON.stringify(manifest), ...owned }, "opencode")
+}
+
+test("declarations stay hashed while package and dependency declaration syntax and dependency paths pass prepare", async () => {
+  const declaration = "declare namespace Plugin { enum State { Ready } }\nexport {}\n"
+  const capture = await captureWithDependency(
+    {
+      "index.d.ts": declaration,
+      "index.d.mts": declaration,
+      "index.d.cts": declaration,
+      "tsconfig.build.json": '{"compilerOptions":{"paths":{"dep/*":["./src/*"]}}}',
+    },
+    { "dist/foo.d.ts": declaration, "dist/foo.d.mts": declaration, "dist/foo.d.cts": declaration },
+  )
+  const converted = await convertPluginTree(capture)
+  const prepared = await prepareHostCode(
+    {
+      manifest: converted.package,
+      readFile: async (path) => converted.replacements.get(path) ?? capture.readFile(path),
+    },
+    stage(),
+  )
+  for (const path of [
+    "dist/foo.d.ts",
+    "dist/foo.d.mts",
+    "dist/foo.d.cts",
+    "node_modules/opencode-skills-hub/index.d.ts",
+    "node_modules/opencode-skills-hub/index.d.mts",
+    "node_modules/opencode-skills-hub/index.d.cts",
+  ]) {
+    const bytes = new TextEncoder().encode(declaration)
+    expect(prepared.runtime!.tree.find((node) => node.path === path)).toMatchObject({
+      kind: "file",
+      bytes: bytes.length,
+      digest: `sha256:${sha256Hex(bytes)}`,
+    })
+    expect(await prepared.runtime!.readFile(path)).toEqual(bytes)
+  }
+})
+
 test.each([
   ["namespace", "unsupported.ts", "namespace Unsupported { export const value = 1 }"],
   ["parameter property", "unsupported.ts", "class Unsupported { constructor(public value: number) {} }"],
   ["JSX", "unsupported.tsx", "export default <div />"],
-  ["dependency TS", "node_modules/dependency/index.ts", "export const value: number = 1"],
+  ["dependency TS", "index.ts", "export const value: number = 1"],
+  ["dependency MTS", "index.mts", "export const value: number = 1"],
+  ["owned enum", "src/bad.ts", "enum Unsupported { value }"],
   ["tsconfig paths", "tsconfig.json", '{"compilerOptions":{"paths":{"source/*":["./src/*"]}}}'],
 ])("prepare rejects the %s runtime contract before evaluation", async (_name, file, source) => {
-  const archive = join(import.meta.dir, "../../test-fixtures/plugin-helper/opencode/npm/package.tgz")
-  const dependency =
-    _name === "dependency TS"
-      ? JSON.parse(Bun.spawnSync(["tar", "-xOf", archive, "package/package.json"]).stdout.toString())
-      : undefined
-  if (dependency) {
-    dependency.name = "runtime-contract-fixture"
-    delete dependency.devDependencies
-    dependency.dependencies = { "opencode-skills-hub": "file:" + archive }
-  }
-  const capture = await captureFixture(
-    "superpowers",
-    dependency ? { "package.json": JSON.stringify(dependency) } : { [file!]: source! },
-    "opencode",
-  )
+  const capture = _name!.startsWith("dependency")
+    ? await captureWithDependency({ [file!]: source! })
+    : await captureFixture("superpowers", { [file!]: source! }, "opencode")
   const converted = await convertPluginTree(capture)
   await expect(
     prepareHostCode(

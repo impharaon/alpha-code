@@ -17,7 +17,16 @@ const sent: SentRecord[] = []
 const opened: string[] = []
 const walletLoads: string[] = []
 
+const walletWindows: WalletBrowserWindow[] = []
 class WalletBrowserWindow {
+  options: { webPreferences?: Record<string, unknown> }
+  popup?: (details: { url: string }) => { action: string }
+  navigate?: (event: { preventDefault: () => void }, url: string) => void
+  closed?: () => void
+  constructor(options: WalletBrowserWindow["options"]) {
+    this.options = options
+    walletWindows.push(this)
+  }
   static getAllWindows() {
     return windows
   }
@@ -25,8 +34,8 @@ class WalletBrowserWindow {
     return undefined
   }
   webContents = {
-    setWindowOpenHandler() {},
-    on() {},
+    setWindowOpenHandler: (handler: NonNullable<WalletBrowserWindow["popup"]>) => { this.popup = handler },
+    on: (_event: string, handler: NonNullable<WalletBrowserWindow["navigate"]>) => { this.navigate = handler },
   }
   loadURL(url: string) {
     walletLoads.push(url)
@@ -40,7 +49,8 @@ class WalletBrowserWindow {
   restore() {}
   show() {}
   focus() {}
-  on() {
+  on(event: string, handler: () => void) {
+    if (event === "closed") this.closed = handler
     return this
   }
 }
@@ -197,6 +207,8 @@ test("REQ-232 AC5 billing actions open the resolved portal pages in the in-app w
 })
 
 beforeEach(() => {
+  walletWindows.splice(0).forEach((win) => win.closed?.())
+  opened.length = 0
   order.length = 0
   sent.length = 0
   walletLoads.length = 0
@@ -366,5 +378,69 @@ describe("#1551 r1 cloud-run-saved only for a complete delivery", () => {
     await settle("/proj-r1-saved", "saved")
     expect(savedTo().map((s) => s.window).sort()).toEqual(["A", "B"])
     expect(savedTo()[0]!.payload).toEqual({ directory: "/proj-r1-saved", runId: "job_abc" })
+  })
+})
+
+// Integration layer: drive the real wallet window's Electron event handlers through the existing IPC harness.
+describe("wallet window security", () => {
+  const withWeb = async (web: string, check: () => void) => {
+    const previous = process.env.CODEPUPPY_WEB_URL
+    process.env.CODEPUPPY_WEB_URL = web
+    try {
+      await handlers.get("cloud-open-billing-page")!({}, "recharge")
+      check()
+    } finally {
+      if (previous === undefined) delete process.env.CODEPUPPY_WEB_URL
+      if (previous !== undefined) process.env.CODEPUPPY_WEB_URL = previous
+    }
+  }
+  test("wallet has a dedicated persistent session and no privileged web features", async () => {
+    await withWeb("https://codepuppy.cn", () => {
+      expect(walletWindows[0]!.options.webPreferences).toEqual({
+        partition: "persist:codepuppy-wallet",
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webviewTag: false,
+      })
+    })
+  })
+  test("wallet confines navigation and popups to the configured HTTPS origin", async () => {
+    await withWeb("https://codepuppy.cn", () => {
+      const win = walletWindows[0]!
+      for (const url of ["https://codepuppy.cn/wallet?tab=recharge", "https://codepuppy.cn/login?next=%2Fwallet"]) {
+        let blocked = false
+        win.navigate!({ preventDefault: () => { blocked = true } }, url)
+        expect(blocked, url).toBe(false)
+        expect(win.popup!({ url })).toEqual({ action: "deny" })
+        expect(walletLoads.at(-1)).toBe(url)
+      }
+      expect(opened).toEqual([])
+      for (const url of ["https://evil.example/pay", "http://codepuppy.cn/pay", "http://127.0.0.1:12345/pay", "javascript:alert(1)", "file:///tmp/wallet.html", "data:text/html,evil", "not a URL"]) {
+        const loaded = walletLoads.length
+        let blocked = false
+        win.navigate!({ preventDefault: () => { blocked = true } }, url)
+        expect(blocked, url).toBe(true)
+        expect(win.popup!({ url })).toEqual({ action: "deny" })
+        expect(walletLoads.length, url).toBe(loaded)
+      }
+      expect(opened).toEqual(["https://evil.example/pay", "https://evil.example/pay", "http://codepuppy.cn/pay", "http://codepuppy.cn/pay", "http://127.0.0.1:12345/pay", "http://127.0.0.1:12345/pay"])
+    })
+  })
+  test("wallet allows HTTP only at the configured loopback development origin", async () => {
+    for (const host of ["localhost", "127.0.0.1"]) {
+      walletWindows.splice(0).forEach((win) => win.closed?.())
+      await withWeb(`http://${host}:12345`, () => {
+        const win = walletWindows[0]!
+        const url = `http://${host}:12345/login`
+        let blocked = false
+        win.navigate!({ preventDefault: () => { blocked = true } }, url)
+        expect(blocked).toBe(false)
+        expect(win.popup!({ url })).toEqual({ action: "deny" })
+        expect(walletLoads.at(-1)).toBe(url)
+        win.navigate!({ preventDefault: () => { blocked = true } }, `http://${host}:12346/login`)
+        expect(blocked).toBe(true)
+      })
+    }
   })
 })

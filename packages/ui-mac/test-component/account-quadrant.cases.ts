@@ -317,8 +317,8 @@ function readRows(pop: Element): Record<string, string> {
   return rows
 }
 
-test("PRO window5h mirroring window7d hides the 5-hour row, and 充值 opens the in-app wallet page", async () => {
-  const mirrored = { usedCredits: 16000, limitCredits: 16000, resetsInMin: 2400 }
+test("PRO omitted window5h hides the 5-hour row, and 充值 opens the in-app wallet page", async () => {
+  const week = { usedCredits: 16000, limitCredits: 16000, resetsInMin: 2400 }
   currentSummary = {
     balanceFen: 1200,
     walletUsedFen: 0,
@@ -326,8 +326,7 @@ test("PRO window5h mirroring window7d hides the 5-hour row, and 充值 opens the
       id: "pro-monthly",
       name: "Pro 月卡",
       status: "active",
-      window5h: mirrored,
-      window7d: mirrored,
+      window7d: week,
       renewsAt: "2026-12-15",
       daysLeft: 15,
     },

@@ -5,7 +5,7 @@
 import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
-import { afterAll, afterEach, beforeEach, describe, expect, mock, setSystemTime, test } from "bun:test"
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { fetchStub } from "./fetch-stub"
 import presetSolid from "babel-preset-solid"
 import { resolveObjectURL } from "node:buffer"
@@ -4701,10 +4701,8 @@ describe("#1588 AC3 回合错误卡:五类按错误名与状态码认,标题与�
     windows: ["7d"],
     reset_at: "2026-12-03T13:30:00.000Z",
     resets_in_min: 90,
-    wallet_overflow_enabled: false,
-    wallet_overflow_available: true,
     balance_fen: 0,
-    top_up_url: "https://codepuppy.cn/wallet",
+    top_up_url: "https://codepuppy.cn/account",
   }
   const allowanceReason = "预授权拒绝: 本周会员额度已用完 [failure_code=account_allowance_exhausted]"
   const openaiAllowance = JSON.stringify({
@@ -4749,21 +4747,21 @@ describe("#1588 AC3 回合错误卡:五类按错误名与状态码认,标题与�
       expect(card(host).getAttribute("data-cause")).toBe("allowance")
       expect(card(host).querySelector("b")!.textContent).toBe(title)
       expect(visibleText(host)).not.toContain("换模型")
+      expect(visibleText(host)).not.toContain("充值")
       expect(visibleText(host)).not.toContain("这个模型暂时不可用")
-      expect(buttons(host).map((button) => button.textContent)).toEqual(["充值", "开启余额扣费"])
+      expect(buttons(host).map((button) => button.textContent)).toEqual(["开启余额扣费"])
       buttons(host)[0]!.click()
-      buttons(host)[1]!.click()
-      expect(runtime.getIntentLog().turnErrorExits).toEqual(["recharge", "overflow"])
+      expect(runtime.getIntentLog().turnErrorExits).toEqual(["overflow"])
       const details = card(host).querySelector("details[data-codepuppy-dev-details]")!
       expect(details.open).toBe(false)
       expect(details.querySelector("summary")!.textContent).toBe("开发者详情")
     }
   })
 
-  test("a 5-hour window and a hidden overflow switch stay on the allowance card for both wires", async () => {
+  test("a 5-hour window and its overflow action stay on the allowance card for both wires", async () => {
     const host = mount()
     runtime.setTimelineIntentsEnabled(true)
-    const five = { ...allowance, windows: ["5h"], wallet_overflow_available: false }
+    const five = { ...allowance, windows: ["5h"] }
     const title = `5 小时会员额度已用完，将于 ${localStamp(five.reset_at)} 恢复`
     for (const responseBody of [
       JSON.stringify({ error: { message: "Payment Required", code: "account_allowance_exhausted", allowance: five } }),
@@ -4772,50 +4770,7 @@ describe("#1588 AC3 回合错误卡:五类按错误名与状态码认,标题与�
       runtime.setTimelineRows(causeRows({ name: "APIError", data: { message: "Payment Required", responseBody, statusCode: 402, isRetryable: false } }))
       await flush()
       expect(card(host).querySelector("b")!.textContent).toBe(title)
-      expect(buttons(host).map((button) => button.textContent)).toEqual(["充值"])
-    }
-  })
-
-  test("an older 402 without allowance still says the allowance is exhausted and reads resetsInMin", async () => {
-    setSystemTime(new Date("2026-12-03T10:00:00.000Z"))
-    const week = { usedCredits: 16000, limitCredits: 16000, resetsInMin: 180 }
-    const summary = {
-      balanceFen: 0,
-      walletUsedFen: 0,
-      plan: {
-        id: "pro-monthly",
-        name: "Pro 月卡",
-        status: "active" as const,
-        window5h: week,
-        window7d: week,
-        renewsAt: "2026-12-15",
-        daysLeft: 12,
-      },
-      usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 },
-      usageSeries: [],
-    }
-    const { resetAccountSummaryForTests } = await import("../src/renderer/account-summary")
-    const previous = window.api
-    window.api = { account: { summary: async () => summary } } as typeof window.api
-    const host = mount()
-    runtime.setTimelineIntentsEnabled(true)
-    try {
-      const bodies = [
-        JSON.stringify({ error: { message: allowanceReason, code: "account_allowance_exhausted" } }),
-        JSON.stringify({ type: "error", error: { type: "insufficient_quota", message: allowanceReason } }),
-      ]
-      const title = `本周会员额度已用完，将于 ${localStamp("2026-12-03T13:00:00.000Z")} 恢复`
-      for (const responseBody of bodies) {
-        runtime.setTimelineRows(causeRows({ name: "APIError", data: { message: "Payment Required", responseBody, statusCode: 402, isRetryable: false } }))
-        await flush()
-        await flush()
-        expect(card(host).querySelector("b")!.textContent).toBe(title)
-        expect(buttons(host).map((button) => button.textContent)).toEqual(["充值", "开启余额扣费"])
-      }
-    } finally {
-      window.api = previous
-      resetAccountSummaryForTests()
-      setSystemTime()
+      expect(buttons(host).map((button) => button.textContent)).toEqual(["开启余额扣费"])
     }
   })
 

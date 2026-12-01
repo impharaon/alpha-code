@@ -90,6 +90,17 @@ describe("alpha-web account-summary consumer fixture", () => {
     })
   })
 
+  test("an active PRO plan with omitted window5h decodes without synthesizing a window", async () => {
+    // Current alpha-web producer sample, with the PRO omission from alpha-platform@ddb9ed2.
+    const published = await accountSummaryFixture()
+    const value = structuredClone(published.value)
+    delete value.plan.window5h
+    const summary = decodeAccountSummary(JSON.stringify(value))
+    expect(summary.plan.status).toBe("active")
+    expect(summary.plan).not.toHaveProperty("window5h")
+    expect(summary.plan).toMatchObject({ window7d: value.plan.window7d })
+  })
+
   // The consumer fixture alpha-web publishes only covers an ACTIVE plan, so the inactive branch of
   // the decoder is not pinned by a vendored byte. alpha-platform#106 (emptyPlan(),
   // packages/gateway/src/account.ts) emits the wire below for every user without a plan, and the

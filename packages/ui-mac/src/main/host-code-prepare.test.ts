@@ -224,3 +224,18 @@ test.each(["ts", "mts", "cts", "tsx", "jsx"])(
     ).rejects.toMatchObject({ code: "abi-incompatible" })
   },
 )
+
+// Integration/security: controlled symlink variant of the pinned superpowers capture; Arborist is intercepted to prevent the old code touching outside staging.
+test("chained captured node_modules link is refused before Arborist can touch staging", async () => {
+  const { spyOn } = await import("bun:test")
+  const npm = await import("@opencode/util/codepuppy-npm-reify")
+  const reify = spyOn(npm, "reifyRuntimeDependencies").mockImplementation(async () => { throw Error("Arborist must not be called") })
+  try {
+    const capture = await captureFixture("superpowers", {}, "opencode")
+    const converted = await convertPluginTree(capture)
+    if (converted.package.materialization !== "copy") throw Error("copy expected")
+    const links = [{ kind: "symlink" as const, path: "b", target: "." }, ...Array.from({ length: 7 }, (_, i) => ({ kind: "symlink" as const, path: "e" + (i + 1), target: (i === 0 ? "b" : "e" + i) + "/.." })), { kind: "symlink" as const, path: "node_modules", target: "e7/tmp/outside" }]
+    await expect(prepareHostCode({ manifest: { ...converted.package, tree: [...converted.package.tree, ...links] }, readFile: async file => converted.replacements.get(file) ?? capture.readFile(file) }, stage())).rejects.toMatchObject({ code: "path-escape" })
+    expect(reify).toHaveBeenCalledTimes(0)
+  } finally { reify.mockRestore() }
+})

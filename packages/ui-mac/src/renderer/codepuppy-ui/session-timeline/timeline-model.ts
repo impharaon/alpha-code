@@ -293,7 +293,7 @@ export type TimelineRow =
       cause?: TurnErrorCause
       /** `#1588`:服务回的状态码(只进「开发者详情」)。 */
       statusCode?: number
-      /** 额度用尽的结构化载荷。旧服务端没有这块时缺席,卡片再问账户 summary。 */
+      /** 额度用尽的结构化载荷；卡片据此显示耗尽窗口与本地恢复时间。 */
       allowance?: AllowanceFacts
     }
   | {

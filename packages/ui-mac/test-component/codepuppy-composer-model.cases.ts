@@ -5172,7 +5172,7 @@ describe("alpha-code#1739 composer and picker follow the account summary without
         reads++
         return unsubscribed()
       },
-      extras: { openLink: (url: string) => void opened.push(url) },
+      extras: { cloud: { openBillingPage: async (page: string) => void opened.push(page) } },
     })
     resetComposerModelProjection()
     const mounted = mount(() =>
@@ -5190,7 +5190,7 @@ describe("alpha-code#1739 composer and picker follow the account summary without
 
     at(2)
     click(platformRow())
-    await waitFor(() => expect(opened.length).toBe(1))
+    await waitFor(() => expect(opened).toEqual(["recharge"]))
     at(10)
     await refocus()
     expect(reads).toBe(base + 1)

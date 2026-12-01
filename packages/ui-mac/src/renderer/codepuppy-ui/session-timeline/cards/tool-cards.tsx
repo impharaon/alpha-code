@@ -7,7 +7,7 @@
 // 输出体有界(I7,tool-card-model 的双帽);CSS 只用 --a-* 令牌(I5)。
 // 未知工具 fail-closed:有界纯文本通用卡。
 import type { ToolPart } from "../../../../engine-adapter/contract/v1"
-import { createMemo, createSignal, For, onMount, type JSX, Show } from "solid-js"
+import { createMemo, createSignal, For, type JSX, Show } from "solid-js"
 import { t } from "../../../i18n"
 import { allowanceMessageKey, allowanceResetDate, formatAllowanceReset } from "../../../allowance-presentation"
 import { netFailureCopy } from "../../net-failure-copy"

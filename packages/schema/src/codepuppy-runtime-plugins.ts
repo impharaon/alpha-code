@@ -81,3 +81,19 @@ export type RuntimePluginPackage = {
     hostCode?: OpenCodePluginBinding
   }[]
 }
+
+export const HOST_CODE_TIMING = { heartbeat: 5_000, heartbeatLost: 30_000, healthy: 60_000, startupStall: 60_000, resumeGrace: 30_000 } as const
+
+export type RuntimePluginRefusal = { packageId: string; scopeKey: string; entryId: string; directory: string; code: HostCodeError }
+export type HostCodeRuntimeView = {
+  packageId: string
+  scopeKey: string
+  projectPath?: string
+  name: string
+  sourceLabel: string
+  revisionLabel: string
+  state: "normal" | "disabled" | "quarantined" | "pending"
+  reason?: HostCodeError | "disabled"
+  tripReason?: "load-failed" | "reserved-id" | "engine-exit" | "startup-stall" | "heartbeat-lost" | "incomplete-start"
+  quarantinedAt?: string
+}

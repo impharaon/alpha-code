@@ -1,0 +1,196 @@
+import { afterEach, expect, test } from "bun:test"
+import { chmodSync, readFileSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { createHostCodeFixture } from "../../test-component/host-code-fixture"
+
+const cleanup: Array<() => Promise<void>> = []
+afterEach(async () => {
+  for (const close of cleanup.splice(0).reverse()) await close()
+})
+// Integration: real captured package, prepared files and SQLite; clock/OS kill are controlled.
+async function fixture() {
+  const value = await createHostCodeFixture()
+  cleanup.push(value.close)
+  return value
+}
+
+test("begin persists importing only after current grant and runtime tree verification", async () => {
+  const f = await fixture()
+  expect(await f.supervisor.begin("interactive", 1, await f.add("without-consent", false))).toEqual({
+    ok: false,
+    code: "consent-required",
+  })
+  const request = await f.add()
+  await f.begin(request)
+  expect(f.phases().map((row) => row.phase)).toEqual(["importing"])
+  if (request.digest.kind !== "pinned") throw Error("pinned expected")
+  const digest = request.digest.runtimeDigest
+  const runtime = f.store.read((db) =>
+    String(
+      db.prepare("SELECT path FROM package_files WHERE content_digest=? AND kind='file' LIMIT 1").get(digest)!.path,
+    ),
+  )
+  const file = join(f.root, "state/runtime", digest.slice(7), runtime)
+  chmodSync(file, 0o644)
+  writeFileSync(file, Buffer.concat([readFileSync(file), Buffer.from("\nchanged")]))
+  expect(await f.supervisor.begin("interactive", 1, request)).toEqual({ ok: false, code: "integrity-mismatch" })
+  expect(f.phases()).toHaveLength(1)
+})
+
+test("exact failure quarantines its package and retry permits one new attempt with no expiry", async () => {
+  const f = await fixture()
+  const first = await f.begin(await f.add())
+  await f.begin(await f.add("second"))
+  await f.supervisor.settle("interactive", 1, {
+    type: "host-code.settle",
+    requestId: "failed",
+    attemptId: first,
+    phase: "load-failed",
+    reason: "reserved-id",
+  })
+  expect(f.rows().map((row) => row.trip_reason)).toEqual(["reserved-id", null])
+  expect(f.decisions).toEqual(["clean-restart"])
+  await f.settle(first)
+  expect(f.rows()[0]!.trip_reason).toBe("reserved-id")
+  f.clock.value += 86400_000
+  expect(f.rows()[0]!.tripped_at).not.toBeNull()
+  expect(await f.supervisor.recover({ packageId: "opencode:first", scopeKey: "", action: "retry" })).toEqual({
+    ok: true,
+    value: { packageId: "opencode:first" },
+  })
+  f.supervisor.start("interactive", 2, () => {})
+  const again = await f.supervisor.begin("interactive", 2, await f.add())
+  if (!again.ok) throw Error("retry refused")
+  await f.supervisor.settle("interactive", 2, {
+    type: "host-code.settle",
+    requestId: "failed-again",
+    attemptId: again.attemptId,
+    phase: "load-failed",
+    reason: "load-failed",
+  })
+  expect(f.rows()[0]!.crash_count).toBe(2)
+  expect(f.rows()[0]!.trip_reason).toBe("load-failed")
+  expect(await f.supervisor.recover({ packageId: "opencode:first", scopeKey: "", action: "disable" })).toEqual({
+    ok: true,
+    value: { packageId: "opencode:first" },
+  })
+  expect(
+    f.store.read(
+      (db) => db.prepare("SELECT desired_state FROM packages WHERE package_id='opencode:first'").get()!.desired_state,
+    ),
+  ).toBe("disabled")
+  expect(await f.supervisor.recover({ packageId: "opencode:first", scopeKey: "", action: "uninstall" })).toEqual({
+    ok: true,
+    value: { packageId: "opencode:first" },
+  })
+  expect(f.rows()).toHaveLength(1)
+})
+
+test("live failure after healthy promotion quarantines all live packages once", async () => {
+  const f = await fixture()
+  f.supervisor.ready("interactive", 1)
+  for (const name of ["first", "second"]) await f.settle(await f.begin(await f.add(name)))
+  for (let beat = 0; beat < 12; beat++) {
+    f.clock.value += 5_000
+    f.supervisor.heartbeat("interactive", 1)
+    await f.supervisor.tick()
+  }
+  expect(f.phases().map((row) => row.phase)).toEqual(["healthy", "healthy"])
+  const failure = {
+    purpose: "interactive" as const,
+    generation: 1,
+    stage: "post-ready" as const,
+    cause: "engine-exit" as const,
+  }
+  expect(await f.supervisor.onEngineFailed(failure)).toBe("clean-restart")
+  expect(await f.supervisor.onEngineFailed(failure)).toBe("clean-restart")
+  expect(f.rows().map((row) => [row.trip_reason, row.crash_count])).toEqual([
+    ["engine-exit", 1],
+    ["engine-exit", 1],
+  ])
+  expect(f.decisions).toEqual(["clean-restart"])
+})
+
+test("relaunch quarantines importing and active but excludes healthy and avoids generation reuse", async () => {
+  const f = await fixture()
+  for (const name of ["importing", "active", "healthy"]) await f.phase(await f.begin(await f.add(name)), name)
+  const relaunched = f.create()
+  await relaunched.incompleteStart()
+  expect(f.rows().map((row) => row.trip_reason)).toEqual(["incomplete-start", "incomplete-start", null])
+  expect(f.phases().map((row) => row.phase)).toEqual(["failed", "failed", "healthy"])
+  expect(relaunched.generation()).toBe(1)
+})
+
+test("planned stop closes all three live phases before exit without quarantine", async () => {
+  const f = await fixture()
+  for (const phase of ["importing", "active", "healthy"]) await f.phase(await f.begin(await f.add(phase)), phase)
+  await f.supervisor.plannedStop("interactive", 1)
+  expect(f.phases().map((row) => row.phase)).toEqual(["planned-stop", "planned-stop", "planned-stop"])
+  expect(
+    await f.supervisor.onEngineFailed({
+      purpose: "interactive",
+      generation: 1,
+      stage: "post-ready",
+      cause: "engine-exit",
+    }),
+  ).toBe("existing")
+  expect(f.rows().every((row) => row.tripped_at === null)).toBe(true)
+})
+
+test("suspend pauses watchdogs and resume gives grace before actual heartbeat loss", async () => {
+  const f = await fixture()
+  await f.begin(await f.add())
+  f.supervisor.ready("interactive", 1)
+  f.supervisor.suspend()
+  f.clock.value += 600_000
+  await f.supervisor.tick()
+  expect(f.killed).toEqual([])
+  f.supervisor.resume()
+  f.clock.value += 29_000
+  await f.supervisor.tick()
+  expect(f.killed).toEqual([])
+  f.clock.value += 30_000
+  await f.supervisor.tick()
+  expect(f.killed).toEqual([])
+  f.clock.value += 1_000
+  await f.supervisor.tick()
+  expect(f.killed).toEqual([1])
+  expect(f.rows()[0]!.trip_reason).toBe("heartbeat-lost")
+})
+
+test("startup stall commits before one clean generation and a failed clean generation requires recovery", async () => {
+  const f = await fixture()
+  await f.begin(await f.add())
+  f.clock.value += 60_000
+  await f.supervisor.tick()
+  expect(f.rows()[0]!.trip_reason).toBe("startup-stall")
+  expect(f.killed).toEqual([1])
+  f.supervisor.start("interactive", 2, () => {
+    f.killed.push(2)
+  })
+  f.clock.value += 60_000
+  await f.supervisor.tick()
+  await f.supervisor.tick()
+  expect(f.killed).toEqual([1, 2])
+  expect(f.decisions).toEqual(["clean-restart", "recovery"])
+  expect(f.supervisor.requiresRecovery()).toBe(true)
+})
+
+test("runtime view reports current checkpoints and policy refusal rather than desired enablement", async () => {
+  const f = await fixture()
+  const request = await f.add()
+  expect(f.supervisor.view()[0]?.state).toBe("pending")
+  const attempt = await f.begin(request)
+  await f.settle(attempt)
+  expect(f.supervisor.view()[0]?.state).toBe("pending")
+  f.supervisor.ready("interactive", 1)
+  expect(f.supervisor.view()[0]?.state).toBe("normal")
+  f.supervisor.heartbeat("interactive", 1, [
+    { packageId: request.packageId, scopeKey: "", entryId: request.entryId, directory: f.root, code: "policy-denied" },
+  ])
+  expect(f.supervisor.view()[0]).toMatchObject({ state: "pending", reason: "policy-denied" })
+  f.supervisor.heartbeat("interactive", 1, [])
+  expect(f.supervisor.view()[0]?.state).toBe("normal")
+  await f.supervisor.recover({ packageId: request.packageId, scopeKey: "", action: "disable" })
+  expect(f.supervisor.view()[0]?.state).toBe("disabled")
+})

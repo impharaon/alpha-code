@@ -1,3 +1,6 @@
+import { hostCodeSupervisor } from "./host-code-supervisor"
+import { HOST_CODE_TIMING, type HostCodeBeginRequest, type HostCodeSettle } from "../shared/host-code"
+import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import { parseUnattendedAck } from "./codepuppy-sidecar-messages"
 import type { EnginePurpose } from "../shared/host-code"
 import { unattendedRuns } from "./codepuppy-unattended"
@@ -177,7 +180,7 @@ export type SidecarListener = {
 }
 
 const SIDECAR_SERVICE_NAME = "opencode server"
-const SIDECAR_START_STALL_TIMEOUT = 60_000
+const SIDECAR_START_STALL_TIMEOUT = HOST_CODE_TIMING.startupStall
 
 export type SpawnLocalServerOptions = {
   purpose?: EnginePurpose
@@ -684,6 +687,8 @@ export async function spawnLocalServer(
   // REQ-053 `#982`: refuse fork unless this generation credited a dangling sweep
   // (boot / respawn). Fail closed before secrets sync or utilityProcess.fork.
   const purpose = options.purpose ?? "interactive"
+  const circuit = hostCodeSupervisor()
+  const generation = options.generation ?? 0
   const state = engineState(purpose)
   const serviceName = purpose === "interactive" ? SIDECAR_SERVICE_NAME : SIDECAR_SERVICE_NAME + " (automation)"
   if (purpose === "interactive") consumeDanglingSweepCredit()
@@ -950,6 +955,14 @@ export async function spawnLocalServer(
   })()
   const child = spawned.child
   let exited = false
+  let readyReceived = false
+  const terminate = () => {
+    if (exited) return
+    if (!child.pid) { child.kill(); return }
+    try { process.kill(child.pid, "SIGKILL") }
+    catch (error) { if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error }
+  }
+  circuit?.start(purpose, generation, terminate)
   ++state.writeScopeRevision
   // #613:ready IPC 带回的注入失败。在此立即 error(main 侧无条件可观测,不依赖后续健康结果),
   // 并随返回值交给终态生产者(armBoot/armRespawnGenerationTerminal)发布 "injection-failed"。
@@ -1154,6 +1167,23 @@ export async function spawnLocalServer(
   // SPEC-engine-config-fence BR-03(DESIGN-engine-config-fence §4.5):ext 的工具策略改写由 main 写进这一代 sidecar 环境算出的数据目录(ext 读的同一处),写完再回复
   const toolPolicyBaseDir = defaultPolicyBaseDir(engineStorage.data)
   child.on("message", (message: unknown) => {
+    if (message && typeof message === "object" && "type" in message) {
+      if (message.type === "engine.heartbeat") { circuit?.heartbeat(purpose, generation, (message as { refusals?: unknown }).refusals); return }
+      if (message.type === "host-code.begin") {
+        const request = message as HostCodeBeginRequest
+        void (circuit?.begin(purpose, generation, request) ?? Promise.resolve({ ok: false as const, code: "runtime-unavailable" as const })).then(result => {
+          if (!exited) child.postMessage({ type: "host-code.begin.reply", requestId: request.requestId, result })
+        }).catch(error => getLogger()?.warn("Host-code begin reply failed", error))
+        return
+      }
+      if (message.type === "host-code.settle") {
+        const request = message as HostCodeSettle
+        void (circuit?.settle(purpose, generation, request) ?? Promise.reject(Error("runtime-unavailable"))).then(() => {
+          if (!exited) child.postMessage({ type: "host-code.settle.reply", requestId: request.requestId, ok: true })
+        }).catch(error => { if (!exited) child.postMessage({ type: "host-code.settle.reply", requestId: request.requestId, ok: false }); getLogger()?.warn("Host-code settlement failed", error) })
+        return
+      }
+    }
     if (pinnedFiles.receive(message)) return
     if (connectorMain?.receive(message)) return
     if (documents?.receive(message, (reply) => child.postMessage(reply))) return
@@ -1219,8 +1249,11 @@ export async function spawnLocalServer(
     grantedDirectories.clear()
     detachCodePuppy?.(`sidecar exited with code ${code}`)
     detachDocuments?.()
-    options.onExit?.(code)
     exit.resolve(code)
+    void (circuit?.onEngineFailed({ purpose, generation, stage: readyReceived ? "post-ready" : "pre-ready", cause: "engine-exit" }) ?? Promise.resolve("existing")).then(() => {
+      circuit?.closed(purpose, generation)
+      options.onExit?.(code)
+    }).catch(error => getLogger()?.error("Host-code exit reconciliation failed", error))
   })
   child.on("error", (error) => options.onStderr?.(`utility process error: ${serializeError(error).message}`))
 
@@ -1229,7 +1262,7 @@ export async function spawnLocalServer(
 
   await new Promise<void>((resolve, reject) => {
     let done = false
-    let timeout: NodeJS.Timeout
+    let timeout: NodeJS.Timeout | undefined
 
     const fail = (error: Error) => {
       if (done) return
@@ -1240,7 +1273,7 @@ export async function spawnLocalServer(
 
     const refreshTimeout = () => {
       clearTimeout(timeout)
-      timeout = setTimeout(() => {
+      if (!circuit) timeout = setTimeout(() => {
         fail(new Error(`Sidecar did not become ready within ${SIDECAR_START_STALL_TIMEOUT}ms: ${sidecar}`))
       }, SIDECAR_START_STALL_TIMEOUT)
     }
@@ -1248,6 +1281,8 @@ export async function spawnLocalServer(
     const onMessage = (message: SidecarMessage) => {
       if (message.type === "ready") {
         if (done) return
+        readyReceived = true
+        circuit?.ready(purpose, generation)
         injectionFailure = message.injectionFailure
         if (injectionFailure)
           getLogger()?.error(
@@ -1293,6 +1328,10 @@ export async function spawnLocalServer(
       packageManagerEnvironment: fence?.cacheEnv ?? {},
       credentials,
       pluginMcpProxies: pluginMcpProxySnapshot(),
+      runtimeSnapshot: (() => {
+        const snapshot = readRuntimeSnapshot(bootstrap.paths.globalRoot)
+        return !snapshot || !circuit?.refusesThirdParty() ? snapshot : { ...snapshot, packages: snapshot.packages.map(pkg => ({ ...pkg, entries: pkg.entries.map(item => item.hostCode ? { ...item, enabled: false } : item) })) }
+      })(),
       // REQ-159:profile 全文 + 模块路径。sidecar 在 import 引擎之前 apply;缺席(darwin)即拒绝启动。
       ...(fence ? { fence: { profile: fence.profile, addonPath: fence.addonPath, originalProxyEnvironment: originalProxies } } : {}),
     })
@@ -1300,8 +1339,9 @@ export async function spawnLocalServer(
       state.pushCredentialTable = pushThisGeneration
       credentialPublication = attachCredentialPublication({ table: () => credentialTable(options.userDataPath, credentialLog), post: (message) => child.postMessage(message) })
     }
-  }).catch((error) => {
-    if (!exited) child.kill()
+  }).catch(async (error) => {
+    await circuit?.onEngineFailed({ purpose, generation, stage: "pre-ready", cause: "engine-exit" })
+    terminate()
     throw error
   })
   // REQ-234 `#1529`:ready 之后接上重载请求的发送口(重发 main 记录里仍在途的 generation)。
@@ -1354,7 +1394,8 @@ export async function spawnLocalServer(
       kill: () => {
         void pinnedFiles.dispose()
         connectorMain?.dispose()
-        if (!exited) child.kill()
+        if (!circuit) { terminate(); return }
+        void circuit.plannedStop(purpose, generation).then(terminate).catch(error => getLogger()?.error("Planned engine stop could not be recorded", error))
       },
       projectConfigView: (directory: string) => projectConfigViews.request(directory),
       probeWrite: (directory: string) => writeProbes.request(directory),
@@ -1366,7 +1407,7 @@ export async function spawnLocalServer(
         connectorMain?.dispose()
         if (stopping) return stopping
         if (exited) return Promise.resolve()
-        stopping = requestSidecarStop(child, exit.promise)
+        stopping = (async () => { if (circuit) await circuit.plannedStop(purpose, generation); await requestSidecarStop({ postMessage: command => child.postMessage(command), kill: terminate }, exit.promise, purpose) })()
         return stopping
       },
   }

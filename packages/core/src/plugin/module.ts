@@ -5,6 +5,7 @@ import {
   bindRuntimePluginPolicy,
   runtimePluginHost,
   runtimePluginPolicyResources,
+  runtimePluginRefused,
   markRuntimePluginGeneration,
 } from "@opencode/plugin/codepuppy-runtime-plugins"
 import type { Plugin } from "@opencode/plugin/effect/plugin"
@@ -64,8 +65,10 @@ export const make = Effect.fn("PluginModule.make")(function* () {
         bindRuntimePluginPolicy(ref.directory, (resources) =>
           resources.every((resource) => ManagedPolicy.decision(policies, "plugin.use", resource) !== "deny"),
         )
-        if (resources.some((resource) => ManagedPolicy.decision(policies, "plugin.use", resource) === "deny"))
+        if (resources.some((resource) => ManagedPolicy.decision(policies, "plugin.use", resource) === "deny")) {
+          if (admission.kind === "admitted") runtimePluginRefused(admission, ref.directory, "policy-denied")
           return { blocked: true as const }
+        }
         if (admission.kind === "first-party") return yield* load(operation, sources, watch, options)
         const host = runtimePluginHost()!
         const begun = yield* Effect.promise(() => host.begin(admission, ref.directory)).pipe(

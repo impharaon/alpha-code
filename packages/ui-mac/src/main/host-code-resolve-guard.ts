@@ -13,16 +13,16 @@ export function installRuntimePluginResolveGuard(snapshot: ExtensionRuntimeSnaps
         pkg.entries.flatMap((item) => {
           const binding = item.hostCode
           if (!binding || !item.enabled || item.tripped) return []
-          if (binding.materialization === "copy") return [realpathSync(binding.runtimeRoot)]
-          const target = realpathSync(binding.sourceKey)
+          if (binding.materialization === "copy") return [modulePath(binding.runtimeRoot)]
+          const target = modulePath(binding.sourceKey)
           const config = binding.policyResources.find(
             (resource) => isAbsolute(resource) && resource !== binding.sourceKey,
           )
-          const configRoot = config ? realpathSync(nativeSourceRoot(config)) : undefined
+          const configRoot = config ? modulePath(nativeSourceRoot(config)) : undefined
           return [
             configRoot && contains(configRoot, target)
               ? configRoot
-              : statSync(target).isDirectory()
+              : statSync(target, { throwIfNoEntry: false })?.isDirectory()
                 ? target
                 : dirname(target),
           ]

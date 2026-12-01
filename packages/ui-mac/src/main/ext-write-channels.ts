@@ -1,5 +1,6 @@
 // Registration names for main's package writes. PackagesStore owns serialization and recovery.
 export const GATED_WRITE_CHANNELS = {
+  hostCodeRecover: "ext-host-code-recover",
   hostCodeConfirm: "ext-host-code-confirm",
   installCatalog: "ext-install-catalog",
   installPackage: "ext-install-package",

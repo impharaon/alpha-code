@@ -1,3 +1,4 @@
+import type { HostCodePreviewRequest, HostCodePreview, HostCodeResult, HostCodeRecoveryRequest, HostCodeRuntimeView } from "../shared/host-code"
 import type { ConnectorLaunchApi } from "../../../util/src/codepuppy-connector-launch"
 import type { DirectoryAccessDescriptionInput, DirectoryAccessDescription, DirectoryWriteApproval, DirectoryWriteApprovalResult } from "../shared/directory-write-approval"
 import type { NetworkEgressApi } from "../shared/network-egress-wire"
@@ -1197,6 +1198,12 @@ export type ElectronAPI = {
     sourcesSearch: (query: string, requestId?: string) => Promise<SourceSearchResultV1>
     onSourcesSearchProgress: (callback: (requestId: string, result: SourceSearchResultV1) => void) => () => void
     preparePluginSource: (input: PreparePluginSourceInputV1) => Promise<PreparePluginSourceResultV1>
+    hostCode: {
+      preview(request: HostCodePreviewRequest): Promise<HostCodeResult<HostCodePreview>>
+      confirm(request: { previewId: string; requestId: string }): Promise<HostCodeResult<{ packageId: string; enabled: boolean }>>
+      recover(request: HostCodeRecoveryRequest): Promise<HostCodeResult<{ packageId: string }>>
+      view(directory?: string): Promise<HostCodeResult<HostCodeRuntimeView[]>>
+    }
     installFromSource: (request: InstallRequestV1) => Promise<InstallOutcomeV1>
     /** Compares installed packages with where each came from; an `available` row names the install that upgrades it. */
     checkPackageUpdates: (packageId?: string) => Promise<PackageUpdateCheckV1[]>

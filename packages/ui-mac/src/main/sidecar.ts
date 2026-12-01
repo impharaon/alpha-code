@@ -1,4 +1,5 @@
-import { bindRuntimePluginHost, createRuntimePluginHost } from "@opencode/plugin/codepuppy-runtime-plugins"
+import { HOST_CODE_TIMING } from "../shared/host-code"
+import { bindRuntimePluginHost, createRuntimePluginHost, runtimePluginRefusals } from "@opencode/plugin/codepuppy-runtime-plugins"
 import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import { createHostCodeRequester } from "./host-code-requester"
 import { installRuntimePluginResolveGuard } from "./host-code-resolve-guard"
@@ -150,6 +151,7 @@ type StartCommand = {
    * 坏了走与「darwin 缺围栏」同一条响亮失败路。
    */
   credentials: unknown
+  runtimeSnapshot?: import("../shared/extension-runtime-snapshot").ExtensionRuntimeSnapshotV1
   pluginMcpProxies?: unknown
 }
 
@@ -167,6 +169,7 @@ type SidecarCommand =
 // #613:注入失败随 ready 上报(server.ts 持有同构镜像)——引擎照常起,但 main 必须知情。
 // ready 变体的形状与构造住在 sidecar-ready-message.ts(那里有真运行时闸门)。
 type SidecarMessage =
+  | { type: "engine.heartbeat"; refusals: import("../shared/host-code").RuntimePluginRefusal[] }
   | import("../shared/host-code").HostCodeBeginRequest
   | import("../shared/host-code").HostCodeSettle
   | { type: "plugin-mcp-proxies-ready"; revision: number }
@@ -279,7 +282,11 @@ async function start(command: StartCommand) {
     installCodePuppyCredentialSource(() => credentials.pull())
     // `#1698`(§4.2 第 2 步):解析并发布启动文档 —— 之后本进程里的注入、ext 与引擎只从它读 main 的决定。
     const bootstrap = acceptCodePuppyBootstrap(command.bootstrap)
-    const snapshot = readRuntimeSnapshot(bootstrap.paths.globalRoot) ?? {
+    const heartbeat = setInterval(() => {
+      try { parentPort.postMessage({ type: "engine.heartbeat", refusals: runtimePluginRefusals() }) } catch { clearInterval(heartbeat) }
+    }, HOST_CODE_TIMING.heartbeat)
+    heartbeat.unref()
+    const snapshot = command.runtimeSnapshot ?? readRuntimeSnapshot(bootstrap.paths.globalRoot) ?? {
       v: 1 as const,
       revision: 0,
       packages: [],

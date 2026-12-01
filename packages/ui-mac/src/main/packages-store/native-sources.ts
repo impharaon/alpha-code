@@ -33,9 +33,14 @@ export async function setNativeSourceState(scopeKey: string, ref: NativeFileRef,
         if (!row?.granted) throw Error("consent-required")
         if (row.tripped_at) throw Error("quarantined")
       }
+      if (ref.kind === "plugin" && ref.target) {
+        const source = (() => { try { return realpathSync(ref.target!) } catch { return ref.target } })()
+        const enabled = Number(action === "enable" || action === "rejoin")
+        db.prepare("UPDATE components SET enabled = ? WHERE kind = 'opencode-plugin' AND pkg IN (SELECT pkg FROM packages WHERE scope_key = ? AND source_key = ?)").run(enabled, scopeKey, source!)
+      }
       const state = { ...current, desiredState: action === "enable" || action === "rejoin" ? "enabled" as const : action === "disable" ? "disabled" as const : current.desiredState, removed: action === "remove" || action !== "rejoin" && current.removed }
       db.prepare("UPDATE native_source_bindings SET desired_state=?, removed=?, updated_at=? WHERE scope_key=? AND file=? AND kind=? AND entry=? AND target=?").run(state.desiredState, Number(state.removed), new Date().toISOString(), scopeKey, ref.file, ref.kind, ref.entry, ref.target ?? "")
-      return { value: { ok: true as const, states: [state] }, afterCommit: [] }
+      return { value: { ok: true as const, states: [state] }, afterCommit: ref.kind === "plugin" ? [{ kind: "runtime-snapshot" }] : [] }
     })
   } catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : String(cause) } }
 }

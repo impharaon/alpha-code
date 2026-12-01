@@ -5,7 +5,7 @@ import { isAbsolute } from "node:path"
 import { tryCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { runtimePluginPolicyNames } from "@opencode/util/codepuppy-npm-reify"
 import type { RuntimePluginPackage, OpenCodePluginBinding } from "@opencode/schema/codepuppy-runtime-plugins"
-import type { HostCodeError, HostCodeOutcome } from "@opencode/schema/codepuppy-runtime-plugins"
+import type { HostCodeError, HostCodeOutcome, RuntimePluginRefusal } from "@opencode/schema/codepuppy-runtime-plugins"
 
 export type EnginePurpose = "interactive" | "automation"
 export type RuntimePluginRef = { target: string; directory: string }
@@ -31,17 +31,26 @@ const scope = globalThis as typeof globalThis & {
     host?: RuntimePluginHost
     packages: readonly SnapshotPackage[]
     policies: Map<string, (resources: readonly string[]) => boolean>
+    refusals: Map<string, RuntimePluginRefusal>
   }
 }
-const state: NonNullable<(typeof scope)[typeof slot]> = (scope[slot] ??= { packages: [], policies: new Map() })
+const state: NonNullable<(typeof scope)[typeof slot]> = (scope[slot] ??= { packages: [], policies: new Map(), refusals: new Map() })
 const policies = state.policies
+
+export function runtimePluginRefused(admitted: Extract<HostPluginAdmission, { kind: "admitted" }>, directory: string, code: HostCodeError) {
+  state.refusals.set(JSON.stringify([admitted.packageId, admitted.scopeKey, admitted.entryId, directory]), { packageId: admitted.packageId, scopeKey: admitted.scopeKey, entryId: admitted.entryId, directory, code })
+}
+export const runtimePluginRefusals = () => [...state.refusals.values()]
 
 /** Core owns policy interpretation; the project fan-out consumes this same Location's evaluated statements. */
 export function bindRuntimePluginPolicy(directory: string, allow: (resources: readonly string[]) => boolean) {
   policies.set(directory, allow)
 }
 export async function runtimePluginPolicyAllowed(ref: RuntimePluginRef, admission: HostPluginAdmission) {
-  return policies.get(ref.directory)?.(await runtimePluginPolicyResources(ref, admission)) ?? false
+  const policy = policies.get(ref.directory)
+  const allowed = policy?.(await runtimePluginPolicyResources(ref, admission)) ?? false
+  if (!allowed && admission.kind === "admitted") runtimePluginRefused(admission, ref.directory, policy ? "policy-denied" : "runtime-unavailable")
+  return allowed
 }
 
 export function bindRuntimePluginHost(host: RuntimePluginHost): void {
@@ -179,7 +188,12 @@ export function createRuntimePluginHost(input: {
       }
       return { kind: "refused", code: "consent-required" }
     },
-    begin: input.begin,
+    begin: async (admitted, directory) => {
+      const result = await input.begin(admitted, directory)
+      if (!result.ok) runtimePluginRefused(admitted, directory, result.code)
+      if (result.ok) state.refusals.delete(JSON.stringify([admitted.packageId, admitted.scopeKey, admitted.entryId, directory]))
+      return result
+    },
     settle: input.settle,
   }
 }

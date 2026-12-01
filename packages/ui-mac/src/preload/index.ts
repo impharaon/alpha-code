@@ -336,6 +336,12 @@ const api: ElectronAPI = {
       return () => ipcRenderer.removeListener("ext-sources-search-progress", handler)
     },
     preparePluginSource: (input) => ipcRenderer.invoke("ext-prepare-plugin-source", input),
+    hostCode: {
+      preview: request => ipcRenderer.invoke("ext-host-code-preview", request),
+      confirm: request => ipcRenderer.invoke("ext-host-code-confirm", request),
+      recover: request => ipcRenderer.invoke("ext-host-code-recover", request),
+      view: directory => ipcRenderer.invoke("ext-host-code-view", directory),
+    },
     installFromSource: (request) => ipcRenderer.invoke("ext-install-from-source", request),
     checkPackageUpdates: (packageId) => ipcRenderer.invoke("ext-check-package-updates", packageId),
     preflightPackageSource: (candidateId) => ipcRenderer.invoke("ext-preflight-package-source", candidateId),

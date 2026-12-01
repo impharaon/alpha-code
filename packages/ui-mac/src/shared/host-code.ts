@@ -1,6 +1,8 @@
-export { HOST_CODE_DISCLOSURE } from "@opencode/schema/codepuppy-runtime-plugins"
+export { HOST_CODE_DISCLOSURE, HOST_CODE_TIMING } from "@opencode/schema/codepuppy-runtime-plugins"
 export type {
   EnginePurpose,
+  RuntimePluginRefusal,
+  HostCodeRuntimeView,
   HostCodeError,
   HostCodeResult,
   HostCodeRef,

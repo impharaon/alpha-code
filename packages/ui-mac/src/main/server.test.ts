@@ -1,3 +1,4 @@
+import { __resetCodePuppyEnvironmentForTests } from "./codepuppy-environment"
 import { explicitConfigPath } from "./engine-config-inputs"
 import { syncExplicitConfig } from "./engine-explicit-config"
 import { layoutPaths } from "./user-data-layout"
@@ -131,6 +132,8 @@ const managedEnv = [
 const savedEnv: Partial<Record<(typeof managedEnv)[number], string>> = {}
 
 beforeEach(() => {
+  __resetCodePuppyBootstrapForTests()
+  __resetCodePuppyEnvironmentForTests()
   forkCalls.length = 0
   startCalls.length = 0
   resetDanglingSweepLatchForTests()
@@ -150,6 +153,8 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  __resetCodePuppyBootstrapForTests()
+  __resetCodePuppyEnvironmentForTests()
   for (const key of managedEnv) {
     const value = savedEnv[key]
     if (value === undefined) delete process.env[key]

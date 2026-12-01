@@ -1,3 +1,4 @@
+import type { EnginePurpose } from "../shared/host-code"
 import { endViewedPluginSessions } from "./plugin-session-lifecycle"
 // #858 —— main 与 sidecar 之间「怎么停」的唯一形状。
 //
@@ -43,6 +44,7 @@ export async function stopSidecarEngine(engine: StoppableEngine | undefined) {
 export async function requestSidecarStop(
   child: { postMessage(command: SidecarStopCommand): void; kill(): unknown },
   exit: Promise<unknown>,
+  purpose: EnginePurpose = "interactive",
 ) {
   let exited = false
   let expired = false
@@ -52,7 +54,7 @@ export async function requestSidecarStop(
     timer = setTimeout(() => { expired = true; if (!exited) child.kill(); resolve() }, SIDECAR_DRAIN_TIMEOUT_MS + 1000)
   })
   try {
-    const ending = endViewedPluginSessions("other")
+    const ending = purpose === "interactive" ? endViewedPluginSessions("other") : undefined
     if (ending) await Promise.race([ending, closed, deadline])
     if (exited || expired) return
     child.postMessage(SIDECAR_STOP_COMMAND)

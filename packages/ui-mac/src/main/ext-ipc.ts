@@ -1,3 +1,4 @@
+import { hostCodeSupervisor } from "./host-code-supervisor"
 import { createHostCodeActions } from "./host-code-actions"
 import { packageNodeRecord } from "./packages-store/queries"
 import { resolveVerifiedPackageV1 } from "./package-installability"
@@ -12,7 +13,7 @@ import { ecosystemInheritEnabled, detectExternal, hasExternalImportDecision, imp
 import { installCustomMcp, installCustomAgent } from "./packages-store/custom"
 import { installedPackages } from "./packages-store/queries"
 import { readLedgerV2, readPackageLedgerStateV1 } from "./packages-store/queries"
-import { setPackagesReload, packagesStoreDegradedReason } from "./packages-store/service"
+import { setPackagesReload, packagesStoreDegradedReason, packagesStore } from "./packages-store/service"
 import { verifyVideoCall } from "./codepuppy-video-call"
 import { videoCacheRoot } from "./codepuppy-video-environment"
 import { checkConnectorRuntimeDependencies, hostProgramEnvironment } from "./connector-runtime-dependencies"
@@ -257,6 +258,9 @@ const reloads = createReloadCoordinator({
 
 const automationReloads = createReloadCoordinator({ log: line => getLogger()?.log(line), onChange: () => {} })
 
+const hostCodeDefinitions = () => packagesStore().read(db => JSON.stringify(db.prepare("SELECT p.pkg,p.manifest_digest,p.desired_state,c.entry_id,c.enabled,c.tripped_at,c.runtime_digest FROM packages p JOIN components c ON c.pkg = p.pkg WHERE c.kind = 'opencode-plugin' ORDER BY p.pkg,c.entry_id").all()))
+let previousHostCodeDefinitions = hostCodeDefinitions()
+
 const startupDefinitions = () => JSON.stringify(installedPackages().flatMap(pkg => pkg.entries.filter(item => pkg.enabled && item.enabled && ["cloud", "agent", "command"].includes(item.entry.kind)).map(item => [pkg.scopeKey, pkg.digest, item.entry.id])))
 const skillDefinitions = () => JSON.stringify(installedPackages().flatMap(pkg => pkg.entries.filter(item => pkg.enabled && item.enabled && item.entry.kind === "skill").map(item => [pkg.scopeKey, pkg.digest, item.entry.id])))
 // Custom connector definitions change the next generation's frozen egress/process fence.
@@ -268,6 +272,9 @@ let previousSkillDefinitions = skillDefinitions()
 let previousCustomMcpDefinitions = customMcpDefinitions()
 let previousPackageDefinitions = packageDefinitions()
 setPackagesReload(scope => {
+  const nextHostCode = hostCodeDefinitions()
+  const hostCodeChanged = nextHostCode !== previousHostCodeDefinitions
+  previousHostCodeDefinitions = nextHostCode
   const nextStartup = startupDefinitions()
   const nextSkills = skillDefinitions()
   const nextCustomMcp = customMcpDefinitions()
@@ -279,6 +286,7 @@ setPackagesReload(scope => {
   previousSkillDefinitions = nextSkills
   previousCustomMcpDefinitions = nextCustomMcp
   previousPackageDefinitions = nextPackages
+  if (hostCodeChanged) { void officialRuntime?.refresh(); notifyHubViewChanged(); return }
   if (!connectorChange && !skillsChanged) return
   const state = readPackageLedgerStateV1(codepuppyGlobalRoot())
   const graphs = state.ok ? state.packageGraphs.filter(graph => scope === "global" ? !graph.effect : graph.effect?.kind === "project" && graph.effect.projectPath === scope.project) : []
@@ -308,7 +316,7 @@ const nativeSources = createNativeSources({
     },
     pending: (directory) => reloads.pendingFor(directory ?? codepuppyUserWorkspaceDir()) !== undefined,
     defaultDirectory: () => codepuppyUserWorkspaceDir(),
-    requestReload: (reason) => void reloads.request({ scope: "global", items: [], reason, force: true }),
+    requestReload: (reason, kind) => { if (kind === "plugin") { void officialRuntime?.refresh(); return }; void reloads.request({ scope: "global", items: [], reason, force: true }) },
     log: (line) => getLogger()?.warn(line),
   })
 
@@ -911,6 +919,18 @@ ipcMain.handle("ext-host-code-preview", async (event: IpcMainInvokeEvent, reques
 ipcMain.handle(GATED_WRITE_CHANNELS.hostCodeConfirm, async (event: IpcMainInvokeEvent, request: { previewId: string; requestId: string }) => {
   await ledgerReady
   return hostCodeActions.confirm(event.sender.id, request)
+})
+
+ipcMain.handle("ext-host-code-view", async (_event: IpcMainInvokeEvent, directory?: unknown) => {
+  await ledgerReady
+  try {
+    const supervisor = hostCodeSupervisor()
+    return supervisor ? { ok: true, value: supervisor.view(typeof directory === "string" ? directory : undefined) } : { ok: false, code: "runtime-unavailable" }
+  } catch { return { ok: false, code: "runtime-unavailable" } }
+})
+ipcMain.handle(GATED_WRITE_CHANNELS.hostCodeRecover, async (_event: IpcMainInvokeEvent, request: import("../shared/host-code").HostCodeRecoveryRequest) => {
+  await ledgerReady
+  return hostCodeSupervisor()?.recover(request) ?? { ok: false, code: "runtime-unavailable" }
 })
 
 const folderSelections = new Map<string, Promise<PreparePluginSourceResultV1>>()

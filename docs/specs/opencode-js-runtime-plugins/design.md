@@ -4,7 +4,7 @@ title: OpenCode JS/TS 运行时插件托管技术设计
 summary: Option B 的宿主代码准入、独立自动化引擎、完整性绑定与进程外崩溃熔断；附实现分工和可证伪判据。
 kind: tech-design
 status: approved
-version: 3
+version: 4
 spec: spec.md
 spec_version: 1
 review:
@@ -12,7 +12,7 @@ review:
   reviewed_sha: "6e6dbc7d37"
   verdict: pending
 owners: [owner]
-last_reviewed: 2026-11-30
+last_reviewed: 2026-12-01
 ---
 
 # OpenCode JS/TS 运行时插件托管技术设计
@@ -371,14 +371,14 @@ export function runtimePluginHost(): RuntimePluginHost | undefined
 - `spawnLocalServer` 的就绪前失败/超时分支（首次 boot 与每次 respawn 都经过，含 `server === null` 的代 —— 这正是 `handleSidecarExit` 在 `index.ts:323` 提前返回、今天到不了自愈的那段）；
 - `handleSidecarExit` 的就绪后分支。
 
-只有 `purpose = "interactive"` 且该代有 `phase ∈ ('importing','active')` 的尝试时才进入熔断；否则走既有自愈。
+只有 `purpose = "interactive"` 且该代有 `phase ∈ ('importing','active','healthy')` 的尝试时才进入熔断；否则走既有自愈。`healthy` 只证明启动稳定、用于第 6 项的重开恢复判定，不豁免当前代在 60 秒后发生的退出或卡死。
 
-1. **定责**：失败能唯一归属（`host-code.settle` 带的 `reason`：`load-failed`、`reserved-id`，含第 9 步的重复 id）⇒ 隔离该包，`trip_reason` 直接取 `reason`。进程退出（含 `exit(0)`）、就绪前停滞、心跳丢失不能定责 ⇒ 隔离本代**所有**已 `begin` 的第三方包。提示「启动失败后已暂时停用」，不指控每个都是坏包。
+1. **定责**：失败能唯一归属（`host-code.settle` 带的 `reason`：`load-failed`、`reserved-id`，含第 9 步的重复 id）⇒ 隔离该包，`trip_reason` 直接取 `reason`。进程退出（含 `exit(0)`）、就绪前停滞、心跳丢失不能定责 ⇒ 隔离本代**所有** `phase ∈ ('importing','active','healthy')` 的第三方包。提示「启动失败后已暂时停用」，不指控每个都是坏包。
 2. **先提交再重启**：同一事务把尝试标 failed、写 `tripped_at`/`trip_reason`、`crash_count + 1`，然后**至多一次**启动不含这些包的干净交互引擎；既有 respawn 入口消费这个结果，不与熔断器各开恢复循环。持久化失败 ⇒ 只用「全部第三方禁用」的快照启动。干净引擎仍失败 ⇒ 停止自动重启，进入既有 Recovery。
 3. **心跳**：sidecar 主线程每 5 000 ms 发 `engine.heartbeat`；就绪后 main 30 000 ms 未收到 ⇒ 结束该代，`trip_reason = 'heartbeat-lost'`。就绪前沿用 60 秒启动停滞（P-07），`trip_reason = 'startup-stall'`。连续 60 000 ms 心跳正常 ⇒ 尝试升为 `healthy`。
 4. **睡眠不误判**：main 监听 `powerMonitor` 的 `suspend` 暂停心跳与启动停滞计时；`resume` 后给 30 000 ms 宽限再重新计时（就绪前的 60 秒从 resume 起重算）。
-5. **计划停止先标记**：所有 main 发起的停止 —— `killSidecar`、`catalog-liveness` 看门狗、凭据变化重启、宿主代码状态变化换代、退出应用 —— 在发送 kill **之前**把该代未闭合尝试标 `planned-stop`；该代随后的退出不计失败。重复退出消息按 `generation + attemptId` 去重；迟到的检查点不能清除隔离。
-6. **应用重开**：启动交互引擎前先把上一次运行遗留的 `importing`/`active` 尝试归为 `incomplete-start` 并隔离，堵住 main 与引擎一起崩溃后的重开循环。
+5. **计划停止先标记**：所有 main 发起的停止 —— `killSidecar`、`catalog-liveness` 看门狗、凭据变化重启、宿主代码状态变化换代、退出应用 —— 在发送 kill **之前**把该代全部未闭合尝试（`importing` / `active` / `healthy`）标 `planned-stop`；该代随后的退出不计失败。重复退出消息按 `generation + attemptId` 去重；迟到的检查点不能清除隔离。
+6. **应用重开**：启动交互引擎前先把上一次运行遗留的 `importing`/`active` 尝试归为 `incomplete-start` 并隔离；明确排除 `healthy`，整应用被强制终止后重开不误隔离已稳定的插件，堵住 main 与引擎一起崩溃后的重开循环。
 7. **恢复**：隔离与授权、enabled 分开；时间流逝、重开、更新、改档位都不清除。恢复只经 `ext-host-code-recover`：`retry` 清该包 `tripped_at` 并允许一次尝试，失败立即重新隔离；`disable` / `uninstall` 沿列表原动作。政策 deny、未信任、缺授权仍须先满足，retry 不越权。
 
 main 活着时能捕获引擎终止/卡死；恶意宿主代码对 OS 的主动破坏不在自动熔断的承诺内。熔断从不重放 prompt 或模型工作。
@@ -477,3 +477,5 @@ main 活着时能捕获引擎终止/卡死；恶意宿主代码对 OS 的主动�
 **仍属推断、未实测的断言**：① `module.registerHooks` 的 resolve 守卫在打包后的 Electron Node 24 utilityProcess 中对托管与原生根都生效；② Node 24 在 Electron 内对包内可擦除 TS 的剥离行为与 `source.node.ts` 现有路径一致；③ `util/src/npm.ts` 的 reify 与 `plugin/src/host.ts` 的 `Host.resolve`（依赖 `module.registerHooks` 做同步解析）可在 Electron main 进程直接调用（当前只在引擎侧使用）；④ 心跳/宽限数值在真实 macOS 合盖场景下不误判；⑤ oh-my 实际发行包具备 V2 入口。实现片须分别给出实测证据，任一不成立返回 `BLOCKED: design — §4.2/§4.4/§5.2`。
 
 **交接（送审稿 v3）**：依据 §1 的 intent SHA、代码 SHA、S11 SHA；已定勿重开 §4.2–4.5 与 §5；v3 只改上表六项及其直接后果，复审范围可限于这些段落。下一步为编排器安排复审、owner 签署 ADR 草案 v3、S11 并入 §4.2 增量（含运行树存储与活引用并集）、spec/UX 补齐用户可见部分。签署前现行 ADR-040 继续有效，`status: draft` 的设计不能放行 loader 修改。
+
+**v4 编排器裁决（2026-12-01）**：现场非计划故障与计划停止覆盖 `importing/active/healthy`；重开 `incomplete-start` 严格只覆盖 `importing/active`。依据本次编排器原文：「healthy ... proves boot stability for relaunch recovery ... NOT immunity from post-60s crashes or hangs.」保持 60 秒晋级及 AC-04 的一次非计划失败即隔离。

@@ -258,3 +258,18 @@ test("a deaf child with a viewed Session is killed within the existing stop budg
     vi.useRealTimers()
   }
 })
+
+
+test("stopping automation never ends the interactive viewed Session", async () => {
+  const { requestSidecarStop } = await import("./sidecar-stop")
+  const { createPluginSessionRequester, notePluginSessionViewed } = await import("./plugin-session-lifecycle")
+  const messages: unknown[] = []
+  const requester = createPluginSessionRequester(message => { messages.push(message) })
+  notePluginSessionViewed(1776, "ses_interactive_remains")
+  let exited!: () => void
+  const exit = new Promise<void>(resolve => { exited = resolve })
+  try {
+    await requestSidecarStop({ postMessage: () => exited(), kill: () => exited() }, exit, "automation")
+    expect(messages).toEqual([])
+  } finally { requester.close(); notePluginSessionViewed(1776, undefined) }
+})

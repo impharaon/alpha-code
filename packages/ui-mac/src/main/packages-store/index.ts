@@ -1,5 +1,6 @@
 import { readInstallMetadata } from "../../shared/package-install-metadata"
 import { randomUUID } from "node:crypto"
+import { pathToFileURL } from "node:url"
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { DatabaseSync, type StatementSync } from "node:sqlite"
@@ -20,7 +21,7 @@ export type Staging = { readonly txId: string; readonly dir: string; registerSec
 export type Reader = { prepare(sql: string): Pick<StatementSync, "get" | "all"> }
 export type Writer = Pick<DatabaseSync, "prepare">
 export type CommitResult<T> = { value: T; afterCommit: AfterCommit[] }
-export type RecoveryReport = { aborted: string[]; completed: string[]; deferred: string[] }
+export type RecoveryReport = { aborted: string[]; completed: string[]; deferred: string[]; warnings: Array<{ txId?: string; action: AfterCommit["kind"] | "abort" | "replay"; detail: string }> }
 export class PackagesStoreError extends Error {
   constructor(readonly code: "busy" | "component-conflict" | "scope-moved" | "integrity" | "db-version" | "io" | "closed", readonly detail: string) {
     super(detail)
@@ -42,16 +43,27 @@ export function openPackagesStore(input: {
   log(line: string): void
 }) {
   const paths = layoutPaths(input.userDataPath)
+  // Inspect existing content before any writable connection, chmod or WAL pragma.
+  if (existsSync(paths.packagesDb) && lstatSync(paths.packagesDb).size > 0) {
+    try {
+      // A sealed WAL-mode database must not create a WAL/SHM just to inspect its header.
+      // A live WAL must be read normally so committed version changes are included.
+      const probe = new DatabaseSync(existsSync(paths.packagesDb + "-wal") ? paths.packagesDb : pathToFileURL(paths.packagesDb).href + "?immutable=1", { readOnly: true })
+      try {
+        requireDatabaseVersion(probe)
+        if (probe.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw new PackagesStoreError("integrity", "Extension database integrity check failed")
+      } finally { probe.close() }
+    } catch (cause) { throw storeError(cause) }
+  }
   mkdirSync(paths.state, { recursive: true, mode: 0o700 })
   chmodSync(paths.state, 0o700)
   if (!existsSync(paths.packagesDb)) closeSync(openSync(paths.packagesDb, "wx", 0o600))
   chmodSync(paths.packagesDb, 0o600)
   const db = new DatabaseSync(paths.packagesDb)
   try {
+    const version = requireDatabaseVersion(db)
     db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
     secureDatabaseFiles()
-    const version = db.prepare("PRAGMA user_version").get()?.user_version
-    if (version !== 0 && version !== 1) throw new PackagesStoreError("db-version", `Unsupported extension database version ${version}`)
     if (version === 0) transaction(() => db.exec(PACKAGES_SCHEMA))
     secureDatabaseFiles()
   } catch (cause) {
@@ -194,22 +206,36 @@ export function openPackagesStore(input: {
   function recover(): RecoveryReport {
     if (closed || !accepting) throw new PackagesStoreError("closed", "Extension database is closed")
     if (pending) throw new PackagesStoreError("busy", "Cannot recover during an extension operation")
-    const report: RecoveryReport = { aborted: [], completed: [], deferred: [] }
+    const report: RecoveryReport = { aborted: [], completed: [], deferred: [], warnings: [] }
+    const warning = (txId: string | undefined, action: RecoveryReport["warnings"][number]["action"], cause: unknown) => {
+      const detail = cause instanceof Error ? cause.message : String(cause)
+      report.warnings.push({ ...(txId === undefined ? {} : { txId }), action, detail })
+      input.log(`Extension recovery${txId ? " " + txId : ""} ${action} failed; will retry: ${detail}`)
+    }
     for (const row of db.prepare("SELECT * FROM tx_log WHERE state IN ('prepared','committed') ORDER BY rowid").all()) {
       const txId = String(row.tx_id)
-      if (row.state === "prepared") {
-        if (row.staging_dir !== join(paths.staging, txId)) throw new PackagesStoreError("integrity", "Invalid transaction staging directory")
-        abort(txId, String(row.staging_dir), report)
-        report.aborted.push(txId)
-        continue
-      }
-      // Engine has not started: startup credential publication replaces (a); no reload request (c).
-      projections(JSON.parse(String(row.after_commit_json)) as AfterCommit[])
-      finish(txId)
-      report.completed.push(txId)
+      try {
+        if (row.state === "prepared") {
+          if (row.staging_dir !== join(paths.staging, txId)) throw new PackagesStoreError("integrity", "Invalid transaction staging directory")
+          abort(txId, String(row.staging_dir), report)
+          report.aborted.push(txId)
+          continue
+        }
+        // Startup publication replaces (a); a failed projection must not hide other committed work.
+        const actions = JSON.parse(String(row.after_commit_json)) as AfterCommit[]
+        const before = report.warnings.length
+        const order: AfterCommit["kind"][] = ["runtime-snapshot", "engine-projection", "project-projection"]
+        for (const action of actions.filter(action => order.includes(action.kind)).toSorted((left, right) => order.indexOf(left.kind) - order.indexOf(right.kind))) {
+          try { projections([action, ...actions.filter(candidate => candidate.kind === "engine-reload")]) }
+          catch (cause) { warning(txId, action.kind, cause) }
+        }
+        if (report.warnings.length !== before) continue // Keep the committed journal for a later retry.
+        finish(txId)
+        report.completed.push(txId)
+      } catch (cause) { warning(txId, row.state === "prepared" ? "abort" : "replay", cause) }
     }
-    input.runtimeSnapshot(reader)
-    gc(report)
+    try { input.runtimeSnapshot(reader) } catch (cause) { warning(undefined, "runtime-snapshot", cause) }
+    try { gc(report) } catch (cause) { warning(undefined, "gc", cause) }
     secureDatabaseFiles()
     recovered = true
     return report
@@ -222,7 +248,7 @@ export function openPackagesStore(input: {
 
   function mutate<P, T>(op: TxOp, prepare: (tx: Staging) => Promise<P>, commit: (db: Writer, prepared: P) => CommitResult<T>): Promise<T> {
     if (!accepting) return Promise.reject(new PackagesStoreError("closed", "Extension database is closing"))
-    requireOpen()
+    try { requireOpen() } catch (cause) { return Promise.reject(cause) }
     pending++
     const result = queue.then(async () => {
       const txId = randomUUID()
@@ -273,9 +299,8 @@ export function openPackagesStore(input: {
   function close(): Promise<void> {
     accepting = false
     closing ??= queue.then(() => {
-      db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
-      db.close()
-      closed = true
+      try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)") }
+      finally { db.close(); closed = true }
     })
     return closing
   }
@@ -314,8 +339,15 @@ function errno(cause: unknown) {
   return cause && typeof cause === "object" && "code" in cause ? String(cause.code) : undefined
 }
 
+function requireDatabaseVersion(db: DatabaseSync) {
+  const version = db.prepare("PRAGMA user_version").get()?.user_version
+  if (version !== 0 && version !== 1) throw new PackagesStoreError("db-version", `Unsupported extension database version ${version}`)
+  return version
+}
+
 function storeError(cause: unknown) {
   if (cause instanceof PackagesStoreError) return cause
+  if (cause && typeof cause === "object" && "errcode" in cause && (cause.errcode === 11 || cause.errcode === 26)) return new PackagesStoreError("integrity", cause instanceof Error ? cause.message : String(cause))
   const busy = errno(cause) === "SQLITE_BUSY" || (cause && typeof cause === "object" && "errcode" in cause && cause.errcode === 5)
   return new PackagesStoreError(busy ? "busy" : "io", cause instanceof Error ? cause.message : String(cause))
 }

@@ -1,5 +1,5 @@
 import { installedPackages } from "./packages-store/queries"
-import { packagesStore } from "./packages-store/service"
+import { packagesStore, packagesStoreDegradedReason } from "./packages-store/service"
 // ext-inventory — REQ-103 slice 1(#195):Hub BuiltinPolicy 的主进程只读聚合面。
 //
 // 单一只读查询:输入 = 既有真源(已验 catalog 条目 + packaged seed 视图 + v2/v1 安装账本 +
@@ -84,6 +84,7 @@ export type InventoryRow = {
 }
 
 export type ExtInventory = {
+  error?: { code: import("./packages-store").PackagesStoreError["code"]; message: string }
   catalogVersion: string | null
   catalogChannel: CatalogTrustChannel | null
   rows: InventoryRow[]
@@ -245,6 +246,8 @@ function collectGrantViews(_root: string, records: InstallRecordV2[]): Record<st
 }
 
 function collectInventoryWithWarnings(opts: CollectInventoryOpts, priorWarnings: string[]): ExtInventory {
+  const degraded = packagesStoreDegradedReason()
+  if (degraded) return { catalogVersion: null, catalogChannel: null, rows: [], warnings: ["扩展记录无法读取"], error: { code: degraded.code, message: "扩展记录无法读取" } }
   const warnings: string[] = [...priorWarnings]
 
   const seedAssets: InventorySeedAsset[] = []

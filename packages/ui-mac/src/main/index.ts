@@ -641,8 +641,6 @@ const main = Effect.gen(function* () {
   try { initializePackagesStore(app.getPath("userData"), engineStorage.dataHome, line => logger.warn(line)) }
   catch (cause) {
     logger.error(`扩展记录无法读取: ${cause instanceof Error ? cause.message : String(cause)}`)
-    app.exit(1)
-    return
   }
   logger.log("alpha environment resolved", {
     environment: codepuppyEnv.environment,

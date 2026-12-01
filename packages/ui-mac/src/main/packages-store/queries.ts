@@ -5,12 +5,13 @@ import { decodePluginPackageV2 } from "@codepuppy/kernel"
 import { dirname, join } from "node:path"
 import { layoutPaths } from "../user-data-layout"
 import { desktopUserDataPath } from "../user-data-path"
-import { packagesStore } from "./service"
+import { packagesStore, packagesStoreDegradedReason } from "./service"
 import { PackagesStoreError } from "./index"
 
 
 /** Main-only installed facts. All presentation and operations derive from the same committed rows. */
 export function installedPackages() {
+  if (packagesStoreDegradedReason()) return []
   return packagesStore().read(db => db.prepare("SELECT * FROM packages ORDER BY pkg").all().map(row => {
     const decoded = decodePluginPackageV2(JSON.parse(String(row.manifest_json)))
     if (!decoded.ok) throw new PackagesStoreError("integrity", "Installed package definition cannot be read")
@@ -61,12 +62,12 @@ export function packageView() {
 }
 
 export function readPackageLedgerStateV1(_root: string, _options?: { sideEffectFree?: boolean }) {
-  try { return packageView() }
+  try { const degraded = packagesStoreDegradedReason(); if (degraded) throw degraded; return packageView() }
   catch (cause) { return { ok: false as const, reason: cause instanceof Error ? cause.message : String(cause) } }
 }
 export function readLedgerV2(root: string, _options?: { sideEffectFree?: boolean }) {
   const global = root === layoutPaths(desktopUserDataPath()).engine
-  return { records: packageView().records.filter(record => global ? record.scope.kind === "global" : record.scope.kind === "project" && record.scope.projectPath === dirname(root)), v1Only: [], warnings: [], hasExcludedRecords: false }
+  return { records: packageView().records.filter(record => global ? record.scope.kind === "global" : record.scope.kind === "project" && record.scope.projectPath === dirname(root)), v1Only: [], warnings: packagesStoreDegradedReason() ? ["扩展记录无法读取"] : [], hasExcludedRecords: false }
 }
 export function findRecordV2(root: string, kind: string, name: string) { return readLedgerV2(root).records.find(record => record.kind === kind && record.name === name) ?? null }
 
@@ -85,7 +86,7 @@ export function projectScopeIdentity(projectDir: string) {
 export function listInstalls(projectDir?: string) {
   const records = packageView().records
   const receipt = (record: InstallRecordV2) => ({ id: record.id, type: record.kind, name: record.name, version: record.version, origin: record.origin, scope: record.scope.kind, installedAt: record.installedAt, files: record.files, configKey: record.configKey })
-  return { global: records.filter(record => record.scope.kind === "global").map(receipt), project: projectDir === undefined ? [] : records.filter(record => record.scope.kind === "project" && record.scope.projectPath === projectDir).map(receipt), warnings: [] as string[] }
+  return { global: records.filter(record => record.scope.kind === "global").map(receipt), project: projectDir === undefined ? [] : records.filter(record => record.scope.kind === "project" && record.scope.projectPath === projectDir).map(receipt), warnings: packagesStoreDegradedReason() ? ["扩展记录无法读取"] : [] as string[] }
 }
 
 export function packageNodeRecord(graph: PackageGraphV1, node: Pick<PackageGraphV1["root"], "kind" | "name">, records: readonly InstallRecordV2[]) {

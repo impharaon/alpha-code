@@ -300,8 +300,8 @@ export function pluginTreeDigest(tree: readonly TreeNode[]): Sha256   // 现行�
 **打开**(P-07):`node:sqlite` `DatabaseSync`,主进程启动时打开一次、整个进程生命周期复用。
 
 1. `state/` 以 `0o700` 建;`packages.db` 不存在时先以 `openSync(path, "wx", 0o600)` 建空文件再关闭(umask 无关)。
-2. `new DatabaseSync(path)`;`PRAGMA journal_mode=WAL; synchronous=FULL; foreign_keys=ON; busy_timeout=5000;`。
-3. 读 `PRAGMA user_version`:0 ⇒ 建表并置 1;不等于本二进制认识的版本 ⇒ 拒绝打开、loud(不降级、不重建)。
+2. 既有非空文件先只读检查 `PRAGMA user_version` 与 SQLite `quick_check`，在任何 WAL 写入 pragma 之前拒绝未知版本；已封存且没有 WAL 的文件用 SQLite immutable 只读连接检查，避免仅检查版本便新建 WAL/SHM；存在 WAL 时读取其中已提交的版本。未知版本与损坏文件不改写、不重建。
+3. 版本可识别后打开写连接，再校验版本并配置 `PRAGMA journal_mode=WAL; synchronous=FULL; foreign_keys=ON; busy_timeout=5000;`；版本 0 ⇒ 建表并置 1。
 4. 建表提交之后、以及每次打开时:对 `packages.db`、`-wal`、`-shm` 中存在者 `chmod 0o600`。
 
 ```sql
@@ -683,9 +683,9 @@ export function decodePluginCatalogV2(input: unknown, kernelRevision?: number): 
 | commit 违反约束(条目冲突、作用域移动) | 事务回滚,无盘面改动;staging 与凭据代按 `aborted` 收 | 具名错误 |
 | `SQLITE_BUSY` 超过 5s | `busy`;不重试 | 「正在处理另一个扩展操作,稍后再试」 |
 | (a) 回执超时(sidecar 不在或重启中) | 照 I-57 现行处理;不回滚已提交状态 | 照 I-57 |
-| (b)(c) 某步失败 | 状态保持 `committed`,记一行;下次启动重放 | 操作显示成功;引擎侧在重放后生效 |
+| (b)(c) 某步失败 | 状态保持 `committed`,记一行;下次启动重放。`recover()` 按事务、按投影隔离失败，写入 `RecoveryReport.warnings`，保留失败事务待重试，继续其他事务、全局快照与 GC；可读账本仍保持打开 | 操作显示成功;引擎侧在重放后生效 |
 | (d) 某目录删不掉 | 记一行,本 tx 照常 `done`;下次启动再收 | 无 |
-| `packages.db` 损坏 / 版本不识 | 不打开、不重建;定制中心整体只读并报错,其余功能照常 | 「扩展记录无法读取」 |
+| `packages.db` 损坏 / 版本不识 | 不打开、不重建；初始化失败关闭连接且不发布单例，`packagesStoreDegradedReason()` 保留故障；定制中心读取面显式报错、写入面返回结构化拒绝，其余功能照常启动，不因包账本失败退出应用 | 「扩展记录无法读取」 |
 
 卸载与安装走同一协议(P-05 的死锁随「安装器不写全局配置」与单队列一起消失);整包卸载删 `packages` 一行即级联删条目、选项、密钥引用、授权,
 对应的包目录与凭据代在 (d) 删除。`data-clear` 删 `state/` 前先 `await PackagesStore.close()`(排空队列后关库;Windows 上打开的库文件删不掉)。

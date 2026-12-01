@@ -11,7 +11,7 @@ import { ecosystemInheritEnabled, detectExternal, hasExternalImportDecision, imp
 import { installCustomMcp, installCustomAgent } from "./packages-store/custom"
 import { installedPackages } from "./packages-store/queries"
 import { readLedgerV2, readPackageLedgerStateV1 } from "./packages-store/queries"
-import { setPackagesReload } from "./packages-store/service"
+import { setPackagesReload, packagesStoreDegradedReason } from "./packages-store/service"
 import { verifyVideoCall } from "./codepuppy-video-call"
 import { videoCacheRoot } from "./codepuppy-video-environment"
 import { checkConnectorRuntimeDependencies, hostProgramEnvironment } from "./connector-runtime-dependencies"
@@ -869,8 +869,10 @@ ipcMain.handle("ext-advisory-active", () => listAdvisoryBlockedFacts(userDataPat
 ipcMain.handle("ext-curation-blob", (_event: IpcMainInvokeEvent, catalogId: unknown, kind: unknown) => fetchCurationBlob({ resolveEntry: plannerDeps().resolveEntry }, catalogId, kind))
 
 const barrier = <A extends unknown[], R>(fn: (...a: A) => Promise<R>) =>
-    async (_event: IpcMainInvokeEvent, ...a: A): Promise<R> => {
+    async (_event: IpcMainInvokeEvent, ...a: A) => {
       await ledgerReady // #309:账本写方等 recovery+迁移收敛
+      const degraded = packagesStoreDegradedReason()
+      if (degraded) return { ok: false as const, code: degraded.code, reason: "扩展记录无法读取" }
       return fn(...a)
     }
 
@@ -893,6 +895,7 @@ const folderSelections = new Map<string, Promise<PreparePluginSourceResultV1>>()
 
 const installFromSource = async (request: InstallRequestV1) => {
     await ledgerReady
+    if (packagesStoreDegradedReason()) return { ok: false as const, code: "transaction-failed" as const, detail: "扩展记录无法读取" }
     if (request?.source?.kind === "folder") {
       if (!isHubRequestId(request.requestId) || !Object.keys(request.source).every(key => key === "kind"))
         return { ok: false as const, code: "unknown-id" as const, detail: "Invalid folder request" }
@@ -934,7 +937,7 @@ ipcMain.handle(GATED_WRITE_CHANNELS.installFromSource, (_event: IpcMainInvokeEve
 ipcMain.handle(GATED_WRITE_CHANNELS.installPackage, async (_event: IpcMainInvokeEvent, packageId: unknown) => {
     if (typeof packageId !== "string") return { ok: false, reason: "invalid package identity" }
     const result = await installFromSource({ requestId: "hub_" + randomUUID(), source: { kind: "catalog", catalogId: packageId }, effect: { kind: "all-projects" }, via: "hub" })
-    return isInstallOutcomeV1(result) && !result.ok ? { ok: false, reason: result.detail } : result
+    return isInstallOutcomeV1(result) && !result.ok ? { ok: false, code: result.code, reason: result.detail } : result
   })
 
 const packageIdOf = (intent: unknown) =>

@@ -100,6 +100,8 @@ export interface TimelineIntents {
    * recharge = 钱包充值页(生图卡「充值」同一入口);signIn = 既有登录;openSettings = 设置;newSession = 侧栏「新对话」命令。
    */
   recharge?: () => void
+  /** 额度用尽后的余额扣费开关所在的账户页（与充值同一个应用内窗口）。 */
+  enableOverflow?: () => void
   signIn?: () => void
   openSettings?: () => void
   newSession?: () => void

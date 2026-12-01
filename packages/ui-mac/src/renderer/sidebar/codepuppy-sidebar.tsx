@@ -20,9 +20,7 @@ import { SHELL_KEYBINDS } from "./shell-keybinds"
 import brandMark from "../brand/brand-mark.png"
 import { ShellIcon } from "../codepuppy-ui/shell-icons"
 import { ShellRail, ShellTopbar } from "./shell-chrome"
-import { CODEPUPPY_PATHS } from "../../shared/codepuppy-config"
 import { buildMarker, formatBuildIdentity, type BuildIdentity } from "../../shared/build-identity"
-import { useCodePuppyEndpoints } from "../use-codepuppy-endpoints"
 import { subscribeAuthState } from "../auth-recovery"
 import { accountSummary, clearAccountSummary, markAccountSummaryStale, readAccountSummary, refreshAccountSummary } from "../account-summary"
 import { markStartupTimeline } from "../startup-timeline"
@@ -292,14 +290,11 @@ export function CodePuppySidebar(props: {
     { k: "dark", l: "codepuppy.sidebar.themeDark" },
     { k: "system", l: "codepuppy.sidebar.themeSystem" },
   ] as const
-  // 钱包购买页(/wallet)按页签深链:充值 → 钱包充值页签;升级会员/管理订阅 → 会员月卡页签。
-  const endpoints = useCodePuppyEndpoints()
-  const rechargeUrl = () => `${endpoints().web}${CODEPUPPY_PATHS.wallet}?tab=recharge`
-  const subscribeUrl = () => `${endpoints().web}${CODEPUPPY_PATHS.wallet}?tab=subscription`
+  // 充值、升级会员、管理订阅都进应用内钱包窗口（与回合错误卡的「充值」同一条）。
   // #1739:付款可能不到 30 秒就回来 —— 从这里打开订阅 / 充值页之后,下一次回到窗口一定重取。
-  const openWalletPage = (url: string) => {
+  const openWalletPage = (page: "recharge" | "subscription") => {
     markAccountSummaryStale()
-    window.api.openLink(url)
+    void window.api.cloud.openBillingPage(page)
   }
 
   // Account summary (balance / membership / token usage) from alpha-platform B. The one shared copy lives in
@@ -349,6 +344,29 @@ export function CodePuppySidebar(props: {
   // Debt (#1853) shows the sign before the currency mark: -¥0.50, not ¥-0.50.
   const fmtYuan = (fen: number) => `${fen < 0 ? "-" : ""}¥${(Math.abs(fen) / 100).toFixed(2)}`
   const pendingState = () => (summaryState() === "error" ? ("unavailable" as const) : ("pending" as const))
+  const credits = (quota: { usedCredits: number; limitCredits: number }) =>
+    `${quota.usedCredits.toLocaleString()} / ${quota.limitCredits.toLocaleString()}`
+  // 只呈现服务端实际返回的额度窗口；PRO 省略 window5h。
+  const quotaRows = () => {
+    const plan = activePlan()
+    const loaded = summary()
+    if (!loaded) {
+      return [
+        { label: plan ? t("codepuppy.sidebar.fiveHour") : t("codepuppy.sidebar.todayUsage"), state: pendingState() },
+        { label: plan ? t("codepuppy.sidebar.sevenDay") : t("codepuppy.sidebar.weekUsage"), state: pendingState() },
+      ]
+    }
+    if (!plan) {
+      return [
+        { label: t("codepuppy.sidebar.todayUsage"), value: fmtTokens(loaded.usage.todayTokens) },
+        { label: t("codepuppy.sidebar.weekUsage"), value: fmtTokens(loaded.usage.weekTokens) },
+      ]
+    }
+    return [
+      ...(plan.window5h ? [{ label: t("codepuppy.sidebar.fiveHour"), value: credits(plan.window5h) }] : []),
+      { label: t("codepuppy.sidebar.sevenDay"), value: credits(plan.window7d) },
+    ]
+  }
   // Membership display prefers the fetched summary (authoritative); falls back to the JWT's coarse
   // plan claim before the summary lands, so the header chip / footer never contradict the card.
   const acctIsPro = () => !!activePlan() || isPro()
@@ -1208,7 +1226,7 @@ export function CodePuppySidebar(props: {
             {/* #1686:余额卡改用组件库「卡片 + 名称 — 值列表」;弹层外边距在 slot 上(组件不带外边距)。
                 B11:读取失败时订阅行不装「未订阅」(状态未知),与其余行一致显示 pending/错误占位。
                 REQ-146(#1194):window5h/window7d 只有订阅计划才有;未订阅时这两行显示 summary.usage 的真实用量,
-                标签随之换成「今日/7 日用量」。已订阅仍显示订阅额度窗口。 */}
+                标签随之换成「今日/7 日用量」。已订阅只显示服务端返回的额度窗口，PRO 省略 5 小时额度。 */}
             <Card>
               <KeyValueList
                 rows={[
@@ -1218,26 +1236,7 @@ export function CodePuppySidebar(props: {
                   summary()
                     ? { label: t("codepuppy.sidebar.balance"), value: fmtYuan(summary()!.balanceFen) }
                     : { label: t("codepuppy.sidebar.balance"), state: pendingState() },
-                  {
-                    label: activePlan() ? t("codepuppy.sidebar.fiveHour") : t("codepuppy.sidebar.todayUsage"),
-                    ...(!summary()
-                      ? { state: pendingState() }
-                      : {
-                          value: activePlan()
-                            ? `${activePlan()!.window5h.usedCredits.toLocaleString()} / ${activePlan()!.window5h.limitCredits.toLocaleString()}`
-                            : fmtTokens(summary()!.usage.todayTokens),
-                        }),
-                  },
-                  {
-                    label: activePlan() ? t("codepuppy.sidebar.sevenDay") : t("codepuppy.sidebar.weekUsage"),
-                    ...(!summary()
-                      ? { state: pendingState() }
-                      : {
-                          value: activePlan()
-                            ? `${activePlan()!.window7d.usedCredits.toLocaleString()} / ${activePlan()!.window7d.limitCredits.toLocaleString()}`
-                            : fmtTokens(summary()!.usage.weekTokens),
-                        }),
-                  },
+                  ...quotaRows(),
                   summary() && summary()!.usageSeries.length > 0
                     ? { label: t("codepuppy.sidebar.fourteenDay"), value: <Sparkline data={summary()!.usageSeries.map((p) => p.tokens)} /> }
                     : summary()
@@ -1249,15 +1248,15 @@ export function CodePuppySidebar(props: {
           </div>
           <div class="codepuppy-acct-cta">
             <Show when={!acctIsPro()}>
-              <button class="codepuppy-acct-btn primary" onClick={() => openWalletPage(subscribeUrl())}>
+              <button class="codepuppy-acct-btn primary" onClick={() => openWalletPage("subscription")}>
                 {t("codepuppy.sidebar.upgrade")}
               </button>
             </Show>
-            <button class="codepuppy-acct-btn" onClick={() => openWalletPage(rechargeUrl())}>
+            <button class="codepuppy-acct-btn" onClick={() => openWalletPage("recharge")}>
               {t("codepuppy.sidebar.recharge")}
             </button>
             <Show when={acctIsPro()}>
-              <button class="codepuppy-acct-btn" onClick={() => openWalletPage(subscribeUrl())}>
+              <button class="codepuppy-acct-btn" onClick={() => openWalletPage("subscription")}>
                 {t("codepuppy.sidebar.manageSubscription")}
               </button>
             </Show>

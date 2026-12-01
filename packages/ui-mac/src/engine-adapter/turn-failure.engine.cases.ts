@@ -222,10 +222,10 @@ describe("#1669 失败的回合:嵌入式引擎 → 生产适配器 → 冻结�
     await expectShown(sessionID, { name: "APIError", cause: "billing", statusCode: 402 })
   }, 60_000)
 
-  test("线路停收(平台 402 route_usage_stopped):这个模型暂时不可用(modelUnavailable)—— 应答体原样到卡片", async () => {
+  test("线路停收(平台 402 route_usage_stopped):计费暂停(routeStopped)—— 应答体原样到卡片", async () => {
     mode = "stopped"
     const sessionID = await failedTurn("route stopped", { model: PLATFORM })
-    await expectShown(sessionID, { name: "APIError", cause: "modelUnavailable", statusCode: 402 })
+    await expectShown(sessionID, { name: "APIError", cause: "routeStopped", statusCode: 402 })
   }, 60_000)
 
   test("请求太频繁(429,引擎重试用尽):请求太频繁,稍后再试(rateLimit)", async () => {

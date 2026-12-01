@@ -108,7 +108,7 @@ function decodePlan(value: unknown, version: Version): AccountPlan {
     id: value.id,
     name: value.name,
     status: "active",
-    window5h: decodeWindow(value.window5h, version),
+    ...(value.window5h !== undefined ? { window5h: decodeWindow(value.window5h, version) } : {}),
     window7d: decodeWindow(value.window7d, version),
     renewsAt: value.renewsAt,
     daysLeft: value.daysLeft,

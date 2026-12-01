@@ -2,7 +2,7 @@
   "kind": "schema",
   "contract": "AccountStatusV1",
   "expect": "valid",
-  "source": "cloud GET /v1/cloud/account-status?task=research (platform_access account.read) against accountApp + local SQLite; pro subscription + 100000 fen recharge at 2026-10-14T00:00:00Z; reproduced by cloud-account-status-http-582.test.ts",
+  "source": "cloud GET /v1/cloud/account-status?task=research (platform_access account.read) against accountApp + local SQLite; pro subscription + 100000 fen recharge at 2026-10-14T00:00:00Z; reproduced by cloud-account-status.integration.test.ts",
   "value": {
     "schema_version": 1,
     "account": {
@@ -10,11 +10,6 @@
       "plan": {
         "status": "active",
         "tier": "pro",
-        "window5h": {
-          "remaining_credits": 2000,
-          "limit_credits": 2000,
-          "resets_in_min": 300
-        },
         "window7d": {
           "remaining_credits": 16000,
           "limit_credits": 16000,

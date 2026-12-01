@@ -77,8 +77,9 @@ const UPSTREAMS = [
     // `usage_status="void"`(桌面此前解码线上视频预检即抛 ContractIncompatibleError)。已钉文件里只有 wire schema、
     // account-status 与 byok-catalog 的 producer fixture 变;byok-catalog 那份不在本 pin。视频理解独立契约仍按
     // ADR-039 走自己的 pin,本 pin 不混动它。仓库属主一并由旧属主 jinjunnn 改为 impharaon。
+    // #1847 / platform#643: PRO omits window5h; allowance refusals carry reset facts.
     repo: "impharaon/alpha-platform",
-    commit: "1bb0924a61c916d53703267828617e30134ab48e",
+    commit: "ddb9ed26374a1b7c88d80f49d4c7e452ed977e52",
     lock: "alpha-platform-contract.lock.json",
     vendor: "vendor/alpha-platform",
     sourceEnv: "CODEPUPPY_PLATFORM_CONTRACT_SOURCE",

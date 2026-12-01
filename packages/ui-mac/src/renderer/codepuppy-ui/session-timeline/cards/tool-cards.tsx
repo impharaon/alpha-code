@@ -9,6 +9,7 @@
 import type { ToolPart } from "../../../../engine-adapter/contract/v1"
 import { createMemo, createSignal, For, type JSX, Show } from "solid-js"
 import { t } from "../../../i18n"
+import { allowanceMessageKey, allowanceResetDate, formatAllowanceReset } from "../../../allowance-presentation"
 import { netFailureCopy } from "../../net-failure-copy"
 import { routeArtifact } from "../../artifact-workbench/renderers/registry"
 import { CopyButton } from "../../CopyButton"
@@ -827,7 +828,8 @@ function turnNetCopy(row: Extract<TimelineRow, { kind: "turnError" }>): string |
 // 只进「开发者详情」。按钮的 intent 缺席即不出(fail-closed);「换模型」= 输入框模型选择器,composer 没登记时不出。
 const TURN_ERROR_TITLE: Record<TurnErrorCause, Parameters<typeof t>[0]> = {
   billing: "codepuppy.timeline.turnErrorBilling",
-  modelUnavailable: "codepuppy.timeline.turnErrorModelUnavailable",
+  allowance: "codepuppy.timeline.turnErrorAllowancePlain",
+  routeStopped: "codepuppy.timeline.turnErrorRouteStopped",
   auth: "codepuppy.timeline.turnErrorAuth",
   rateLimit: "codepuppy.timeline.turnErrorRateLimit",
   contextOverflow: "codepuppy.timeline.turnErrorContextOverflow",
@@ -855,7 +857,7 @@ function TurnErrorActions(props: { cause: TurnErrorCause }) {
     }
   }
   const buttons = createMemo(() => {
-    if (props.cause === "modelUnavailable") return [action("codepuppy.timeline.turnErrorChooseModel", intents.chooseModel)]
+    if (props.cause === "allowance" || props.cause === "routeStopped") return []
     if (props.cause === "billing")
       return [
         action("codepuppy.timeline.turnErrorRecharge", intents.recharge),
@@ -901,7 +903,32 @@ function TurnErrorDevDetails(props: { row: Extract<TimelineRow, { kind: "turnErr
   )
 }
 
+function AllowanceExhaustedBody(props: { row: Extract<TimelineRow, { kind: "turnError" }> }) {
+  const intents = useTimelineIntents()
+  const headline = createMemo(() => {
+    const item = props.row.allowance
+    const when = item ? allowanceResetDate(item) : undefined
+    const key = allowanceMessageKey(item?.windows ?? [], when !== undefined)
+    if (!when) return t(key)
+    return t(key, { when: formatAllowanceReset(when) })
+  })
+  return (
+    <>
+      <b>{headline()}</b>
+      <Show when={intents.enableOverflow}>
+        <span class="a-turn-err-acts" data-codepuppy-turn-error-actions>
+          <button type="button" class="a-turn-err-act" onClick={() => intents.enableOverflow?.()}>
+            {t("codepuppy.timeline.turnErrorEnableOverflow")}
+          </button>
+        </span>
+      </Show>
+      <TurnErrorDevDetails row={props.row} />
+    </>
+  )
+}
+
 function TurnErrorCauseBody(props: { row: Extract<TimelineRow, { kind: "turnError" }>; cause: TurnErrorCause }) {
+  if (props.cause === "allowance") return <AllowanceExhaustedBody row={props.row} />
   return (
     <>
       <b>{t(TURN_ERROR_TITLE[props.cause])}</b>

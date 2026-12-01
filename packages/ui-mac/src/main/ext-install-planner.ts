@@ -192,6 +192,7 @@ export async function installCatalog(input: unknown, deps: PlannerDeps): Promise
     const confirmed = record(intent.authorization) && record(intent.authorization.confirmed) ? intent.authorization.confirmed : undefined
     if (authorization.some(item => item.requiresConfirmation && (!Array.isArray(confirmed?.[item.key]) || item.requested.some(capability => !(confirmed![item.key] as unknown[]).includes(capability))))) return { ok: false, stage: "authorize", reason: "Installation capabilities require confirmation", authorization }
     const prepared = await prepareCatalogEntries(verified, resolved, intent.grants ?? {}, deps.fetchAsset ?? fetchPackageAsset)
+    if (prepared.manifest.risk.hostCode) return { ok: false, reason: "consent-required", code: "consent-required" }
     const result = await installPackage(packagesStore(), deps.userDataPath, { manifest: prepared.manifest, scope, componentNames: prepared.names, componentStates: prepared.states, secrets: prepared.values, grants: prepared.capabilities, readFile: async path => prepared.files.get(path)! })
     return { ok: true, kind: verified.entry.type, name: verified.entry.name, manifestDigest: result.manifestDigest, installed: prepared.manifest.entries.map(entry => entry.id), skipped: [], activateMcp: prepared.manifest.entries.flatMap(entry => entry.kind === "mcp" && prepared.states.get(entry.id) ? [prepared.names.get(entry.id)!] : []), ...(prepared.states.size && [...prepared.states.values()].every(enabled => !enabled) ? { installedDisabled: true as const } : {}) }
   } catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : "Catalog package could not be installed" } }
@@ -232,7 +233,7 @@ export async function setPackageStateV1(input: unknown, deps?: Pick<PlannerDeps,
     if (!verified.ok) return verified
   }
   try { await setPackageState(packagesStore(), desktopUserDataPath(), pkg.manifest.id, scope, input.state === "enabled"); return { ok: true } }
-  catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : "Package state could not be saved" } }
+  catch (cause) { const reason = cause instanceof Error ? cause.message : "Package state could not be saved"; return { ok: false, reason, code: reason } }
 } catch (cause) { return { ok: false as const, reason: cause instanceof Error ? cause.message : "Package action could not be completed" } }
 }
 export async function setInstallStateByKey(input: unknown, deps?: Pick<PlannerDeps, "advisoryGate" | "resolveEntry" | "resolvePackage">) {

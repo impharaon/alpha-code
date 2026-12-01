@@ -1,4 +1,5 @@
 import { nativeFileBlocked, nativeFileKey, type NativeFileRef, type NativeFileSource, type NativeFileState } from "@opencode/schema/codepuppy-project-config"
+import { realpathSync } from "node:fs"
 import { packagesStore } from "./service"
 import type { Reader, Writer } from "./index"
 
@@ -12,7 +13,7 @@ export async function syncNativeSources(sources: readonly { scopeKey: string; so
   try {
     return await packagesStore().mutate("save-config", async () => {}, db => {
       const at = new Date().toISOString()
-      for (const { scopeKey, source } of sources) db.prepare("INSERT INTO native_source_bindings (scope_key,file,kind,entry,target,desired_state,removed,updated_at) VALUES (?,?,?,?,?,?,0,?) ON CONFLICT DO NOTHING").run(scopeKey, source.file, source.kind, source.entry, source.target ?? "", source.active ? "enabled" : "disabled", at)
+      for (const { scopeKey, source } of sources) db.prepare("INSERT INTO native_source_bindings (scope_key,file,kind,entry,target,desired_state,removed,updated_at) VALUES (?,?,?,?,?,?,0,?) ON CONFLICT DO NOTHING").run(scopeKey, source.file, source.kind, source.entry, source.target ?? "", source.kind !== "plugin" && source.active ? "enabled" : "disabled", at)
       const keys = new Set(sources.map(item => nativeFileKey(item.source)))
       const scopes = new Set(["", ...sources.map(item => item.scopeKey)])
       return { value: { ok: true as const, states: [...scopes].flatMap(scope => bindings(db, scope)).filter(item => keys.has(nativeFileKey(item)) || nativeFileBlocked(item)) }, afterCommit: [] }
@@ -25,6 +26,13 @@ export async function setNativeSourceState(scopeKey: string, ref: NativeFileRef,
     return await packagesStore().mutate("set-state", async () => {}, db => {
       const current = bindings(db, scopeKey).find(item => nativeFileKey(item) === nativeFileKey(ref))
       if (!current) throw Error("no native source binding for this entry")
+      if (ref.kind === "plugin" && (action === "enable" || action === "rejoin")) {
+        if (!ref.target || !ref.target.startsWith("/")) throw Error("managed-install-required")
+        const source = realpathSync(ref.target)
+        const row = db.prepare("SELECT p.pkg, c.tripped_at, g.pkg AS granted FROM packages p JOIN components c ON c.pkg = p.pkg LEFT JOIN grants g ON g.pkg = p.pkg AND g.capability = 'host-code' AND g.source_key = p.source_key AND g.manifest_digest = p.manifest_digest WHERE p.source_key = ? AND p.scope_key = ? AND c.kind = 'opencode-plugin'").get(source, scopeKey)
+        if (!row?.granted) throw Error("consent-required")
+        if (row.tripped_at) throw Error("quarantined")
+      }
       const state = { ...current, desiredState: action === "enable" || action === "rejoin" ? "enabled" as const : action === "disable" ? "disabled" as const : current.desiredState, removed: action === "remove" || action !== "rejoin" && current.removed }
       db.prepare("UPDATE native_source_bindings SET desired_state=?, removed=?, updated_at=? WHERE scope_key=? AND file=? AND kind=? AND entry=? AND target=?").run(state.desiredState, Number(state.removed), new Date().toISOString(), scopeKey, ref.file, ref.kind, ref.entry, ref.target ?? "")
       return { value: { ok: true as const, states: [state] }, afterCommit: [] }

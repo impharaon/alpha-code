@@ -82,6 +82,7 @@ export type PackageAdmissionOutcome =
   | {
       ok: false
       reason: string
+      code?: string
       stage?: TxStageNonAuthorizeWire
       package?: CatalogPackageViewV1
     }

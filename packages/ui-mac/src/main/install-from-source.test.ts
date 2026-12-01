@@ -283,20 +283,20 @@ test("A2 source skills preserve an existing managed skill and their immutable so
 
 }))
 
-test("A2 zero runnable package maps diagnostics without writing ledger", () => installerHarness(async (h) => {
+test("runtime-only installation requires consent without writing the ledger", () => installerHarness(async (h) => {
   // npm/provenance.json:4 pins this package; the recorded search contains other packages too.
   const selected = (await h.sources.searchSources("skills")).candidates.find((row) => row.source === "opencode-npm" && row.name === "opencode-skills-hub")
   expect(selected).toBeDefined()
   const id = selected!.id
   const outcome = await h.install(h.request(id))
-  expect(outcome).toMatchObject({ ok: false, code: "nothing-runnable", notRunning: [{ kind: "plugin", reason: "native-js-plugin" }] })
+  expect(outcome).toMatchObject({ ok: false, code: "consent-required" })
   expect(existsSync(join(h.root, "installs.json"))).toBe(false)
   expect(h.activation).toEqual([])
 }))
 
 // I-15(alpha-code#1726 审查):取得的来源字节不陪应用跑到退出 —— 一次安装结束(成功或失败)就放掉;
 // 同一候选再装时重新取源。去掉释放 ⇒ 第二次安装命中旧缓存、下载计数不涨,当场红。
-test("I-15 a finished install releases the fetched source bytes, success or failure; installing the same candidate again fetches again", () => installerHarness(async (h) => {
+test("I-15 finished installs release sources while unconfirmed runtime candidates retain their capture", () => installerHarness(async (h) => {
   const archives = () => h.fetched.filter((url) => url.startsWith("https://codeload.github.com/")).length
   const id = await h.candidate("context7")
   expect(await h.install(h.request(id))).toMatchObject({ ok: true, packageId: "claude:context7" })
@@ -305,10 +305,10 @@ test("I-15 a finished install releases the fetched source bytes, success or fail
   expect(archives()).toBe(2)
   const npm = (await h.sources.searchSources("skills")).candidates.find((row) => row.source === "opencode-npm" && row.name === "opencode-skills-hub")!.id
   const tarballs = () => h.fetched.filter((url) => url.endsWith(".tgz")).length
-  expect(await h.install(h.request(npm, "request_a2_03"))).toMatchObject({ ok: false, code: "nothing-runnable" })
+  expect(await h.install(h.request(npm, "request_a2_03"))).toMatchObject({ ok: false, code: "consent-required" })
   expect(tarballs()).toBe(1)
-  expect(await h.install(h.request(npm, "request_a2_04"))).toMatchObject({ ok: false, code: "nothing-runnable" })
-  expect(tarballs()).toBe(2)
+  expect(await h.install(h.request(npm, "request_a2_04"))).toMatchObject({ ok: false, code: "consent-required" })
+  expect(tarballs()).toBe(1)
 }))
 
 test("A2 unknown candidate and conflicting request ID do not create a second package", () => installerHarness(async (h) => {
@@ -1211,8 +1211,7 @@ test("declarative OpenCode content installs; native code requires S17's prepared
   expect(native.package.risk.hostCode).toBe(true)
   h.sources.convertCandidate = async () => ({ ok: true, ...native, capture: original, runtimeIdentity: undefined })
   const mixed = await h.install(h.request("native-opencode", "native_binding_required"))
-  expect(mixed).toMatchObject({ ok: true })
-  expect(mixed.ok && mixed.installed.some(item => item.kind === "skill")).toBe(true)
+  expect(mixed).toMatchObject({ ok: false, code: "consent-required" })
   expect(readRuntimeSnapshot(h.root)!.packages.every(pkg => pkg.entries.every(item => item.entry.kind !== "opencode-plugin"))).toBe(true)
   expect(readRuntimeSnapshot(h.root)!.packages.every(pkg => !pkg.hostCode)).toBe(true)
 }))

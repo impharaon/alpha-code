@@ -99,7 +99,7 @@ export function createNativeSources(deps: {
       const project = action.projectDir ? canonical(action.projectDir) : undefined
       const scopeKey = nativeSourceScope(canonical(action.ref.file), { home: deps.home, project }) === "global" ? "" : sha256Hex(new TextEncoder().encode(project!))
       const written = await setNativeSourceState(scopeKey, action.ref, action.action)
-      if (!written.ok) return { ok: false, reason: written.reason }
+      if (!written.ok) return { ok: false, reason: written.reason, code: written.reason }
       changed.add(nativeFileKey(action.ref))
       deps.requestReload(`native source ${action.action} ${action.ref.kind}:${action.ref.entry}`)
       return { ok: true }

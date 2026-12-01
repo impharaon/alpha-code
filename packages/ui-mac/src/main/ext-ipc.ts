@@ -1,3 +1,4 @@
+import { createHostCodeActions } from "./host-code-actions"
 import { packageNodeRecord } from "./packages-store/queries"
 import { resolveVerifiedPackageV1 } from "./package-installability"
 import { prepareCatalogPackage } from "./packages-store/catalog"
@@ -890,6 +891,22 @@ ipcMain.handle(GATED_WRITE_CHANNELS.uninstallV2, barrier(async (intent: unknown)
   }))
 
 ipcMain.handle(GATED_WRITE_CHANNELS.uninstallPackage, barrier(gatedWrite.uninstallPackage))
+
+const hostCodeActions = createHostCodeActions({ userDataPath, sources: pluginSources, catalog: async () => { const result = await packageAdmissionDeps.loadVerifiedCatalog(); if (result.source === "none") throw Error("runtime-unavailable"); return result.catalog } })
+const hostCodeWindows = new Set<number>()
+ipcMain.handle("ext-host-code-preview", async (event: IpcMainInvokeEvent, request: import("../shared/host-code").HostCodePreviewRequest) => {
+  await ledgerReady
+  if (!hostCodeWindows.has(event.sender.id)) {
+    hostCodeWindows.add(event.sender.id)
+    const sender = event.sender.id
+    event.sender.once("destroyed", () => { hostCodeWindows.delete(sender); hostCodeActions.dispose(sender) })
+  }
+  return hostCodeActions.preview(event.sender.id, request)
+})
+ipcMain.handle(GATED_WRITE_CHANNELS.hostCodeConfirm, async (event: IpcMainInvokeEvent, request: { previewId: string; requestId: string }) => {
+  await ledgerReady
+  return hostCodeActions.confirm(event.sender.id, request)
+})
 
 const folderSelections = new Map<string, Promise<PreparePluginSourceResultV1>>()
 

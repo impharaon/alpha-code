@@ -320,8 +320,8 @@ test("host-code snapshots require digest and source-bound consent and updates pr
   const { setPackageState } = await import("./packages")
   await setPackageState(f.store, f.root, manifest.id, "global", false)
   expect(snapshot().packages[0]!.entries.every(item => !item.enabled)).toBe(true)
-  await setPackageState(f.store, f.root, manifest.id, "global", true)
-  expect(snapshot().packages[0]!.entries.every(item => item.enabled)).toBe(true)
+  await expect(setPackageState(f.store, f.root, manifest.id, "global", true)).rejects.toThrow("consent-required")
+  expect(snapshot().packages[0]!.entries.every(item => !item.enabled)).toBe(true)
   expect(f.store.read(db => db.prepare("SELECT enabled FROM components WHERE kind = 'opencode-plugin'").all()).every(row => row.enabled === 0)).toBe(true)
   await expect(f.store.mutate("set-state", async () => {}, db => {
     db.prepare("UPDATE components SET enabled = 1 WHERE kind = 'opencode-plugin'").run()

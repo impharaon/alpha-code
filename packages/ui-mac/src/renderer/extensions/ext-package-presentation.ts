@@ -200,6 +200,7 @@ export function pluginInstallFailureKey(code: Extract<import("../../shared/plugi
     "invalid-draft": "codepuppy.ext.sourceInvalidDraft",
     "not-searched": "codepuppy.ext.sourceNotSearched",
     "transaction-failed": "codepuppy.ext.sourceInstallFailed",
+    "consent-required": "codepuppy.ext.sourceInstallFailed",
   } as const)[code]
 }
 

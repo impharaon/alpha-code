@@ -1,27 +1,14 @@
 import { existsSync } from "node:fs"
-import path from "node:path"
-import { collectMcpFileRefPaths, resolveMcpRefPath } from "./codepuppy-mcp-secrets"
-import { codepuppyGlobalRoot } from "./codepuppy-installs"
-import { mcpPluginTargetPath, readMcpLeafStrict } from "./ext-config"
-import { managedMcpNamesOf } from "./package-mcp-activation"
-import { readPackageLedgerStateV1 } from "./ext-receipt-v2"
+import { installedPackages } from "./packages-store/queries"
+import { packagesStore } from "./packages-store/service"
 
-/**
- * §4.5 "needs a key": the installed definition references a secret file that is not saved. Only the definition's own environment
- * references count (each names the key the user fills in); the owning package, when there is one, is where "去填写" opens.
- */
+/** Missing credentials come from the declaration and live ledger references, including remote headers and official recipes. */
 export function connectorSecretNeed(server: string): { fields: string[]; packageId?: string } | undefined {
-  const leaf = readMcpLeafStrict(server)
-  if (!leaf.ok || !leaf.value) return undefined
-  const environment = leaf.value.environment
-  if (!environment || typeof environment !== "object") return undefined
-  const configDir = path.dirname(mcpPluginTargetPath())
-  const fields = Object.entries(environment as Record<string, unknown>).flatMap(([name, value]) =>
-    collectMcpFileRefPaths(value).some((file) => !existsSync(resolveMcpRefPath(file, configDir))) ? [name] : [],
-  )
-  if (!fields.length) return undefined
-  const root = codepuppyGlobalRoot()
-  const ledger = readPackageLedgerStateV1(root, { sideEffectFree: true })
-  const packageId = ledger.ok ? ledger.packageGraphs.find((graph) => managedMcpNamesOf(root, graph.packageId).includes(server))?.packageId : undefined
-  return { fields, ...(packageId ? { packageId } : {}) }
+  for (const pkg of installedPackages().filter(pkg => pkg.scope === "global")) {
+    const component = pkg.entries.find(item => item.entry.kind === "mcp" && item.hostName === server)
+    if (!component) continue
+    const paths = packagesStore().read(db => db.prepare("SELECT secret_id, credential_path FROM package_secrets WHERE pkg = ?").all(pkg.pkg))
+    const fields = pkg.manifest.secrets.filter(need => need.componentId === component.entry.id && !paths.some(path => path.secret_id === need.id && existsSync(String(path.credential_path)))).map(need => need.label)
+    if (fields.length) return { fields, packageId: pkg.manifest.id }
+  }
 }

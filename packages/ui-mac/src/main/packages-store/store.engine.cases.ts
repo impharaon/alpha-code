@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { closeSync, existsSync, openSync, readFileSync, readdirSync } from "node:fs"
+import { closeSync, existsSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { spawnSync } from "node:child_process"
 import { engineSandbox, assertEngineSandboxed } from "../../../test-component/engine-sandbox"
@@ -31,6 +31,10 @@ test("the real engine serves snapshot entries with zero package-ledger descripto
   const host = codepuppyEngine({ sandbox, name: "package-snapshot-only", userDataPath: userData, modelBaseURL: model.baseURL })
   const engine = await host.start()
   try {
+    const rendezvous = process.env.CODEPUPPY_LEDGER_PROOF_CONNECTION!
+    writeFileSync(rendezvous, JSON.stringify({ url: engine.url, username: "opencode", password: "cp-package-snapshot-only", directory: host.projectDirectory }), { mode: 0o600 })
+    for (let attempt = 0; attempt < 400 && !existsSync(rendezvous + ".ack"); attempt++) await Bun.sleep(25)
+    expect(existsSync(rendezvous + ".ack")).toBe(true)
     const snapshot = JSON.parse(readFileSync(paths.runtimeSnapshot, "utf8")) as { packages: { entries: { entry: { kind: string }; hostName: string }[] }[] }
     const entries = snapshot.packages[0]!.entries
     const skills = (await engine.send("GET", "/api/skill")).json.data as { id: string }[]

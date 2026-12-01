@@ -1,3 +1,4 @@
+import { configureUserDataPath } from "./user-data-path"
 import { afterEach, expect, spyOn, test } from "bun:test"
 import { parse } from "jsonc-parser"
 import * as fs from "node:fs"
@@ -41,6 +42,7 @@ function setup() {
   const root = path.join(base, "state", "env", "dev")
   const userDataPath = path.join(base, "userdata")
   const configDirectory = path.join(userDataPath, "state", "engine", "engine-global")
+  configureUserDataPath(userDataPath)
   fs.mkdirSync(root, { recursive: true })
   return { root, userDataPath, userConfig: path.join(root, "codepuppy.jsonc"), configDirectory, normalize: normalizeEngineConfigDocument }
 }
@@ -214,7 +216,7 @@ test("ledger projects global agent and MCP together and removes the final projec
   const manifest: PluginPackageV2 = { ...agent.package, entries: [...agent.package.entries, ...mcp.package.entries], tree, treeDigest: pluginTreeDigest(tree), secrets: mcp.package.secrets }
   const logs: string[] = []
   const file = explicitConfigPath(input.userDataPath)
-  const store = openPackagesStore({ userDataPath: input.userDataPath, credentialPush: async () => {}, runtimeSnapshot: db => writeRuntimeSnapshot(db, input.userDataPath, path.join(input.userDataPath, "engine-data")),
+  const store = openPackagesStore({ userDataPath: input.userDataPath, pluginDataHome: path.join(input.userDataPath, "engine-data"), credentialPush: async () => {}, runtimeSnapshot: db => writeRuntimeSnapshot(db, input.userDataPath, path.join(input.userDataPath, "engine-data")),
     engineProjection: () => { writeUserEngineConfig(file, input.userConfig, input.normalize, layoutPaths(input.userDataPath).engine) },
     projectProjection: (_db, key, savedPath) => { expect(savedPath).toBe(project); writeProjectPackageProjection(input.userDataPath, key, savedPath!) }, engineReload: () => {}, log: line => logs.push(line) })
   store.recover()

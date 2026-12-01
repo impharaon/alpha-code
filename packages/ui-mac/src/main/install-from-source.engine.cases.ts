@@ -1,3 +1,4 @@
+import { pluginSourceIdentity } from "./plugin-sources"
 import { ClientApi } from "../../../protocol/src/client"
 import { test, expect } from 'bun:test'
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
@@ -15,15 +16,15 @@ const sandbox = engineSandbox()
 // these cases drive main's installer without server.ts, so they publish the sandbox engine's data home the same way.
 publishPluginDataHome(sandbox.data)
 import { createSourceInstaller } from "./install-from-source"
-import { pluginHostName } from "./plugin-package-install"
+import { pluginHostName } from "./packages-store/names"
 // c6197943ad: a source tree's MCP is installed under the product's package-scoped host name, not its source name.
 const PLAYWRIGHT = pluginHostName({ kind: "mcp", sourceName: "playwright", sourcePath: "" }, "claude:playwright", new Set(), () => true)
 import { createPluginSources } from "./plugin-sources"
 import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
-import { makeRecoveryGate } from "./ext-recovery-gate"
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { createManagedMcpConvergence, managedMcpNamesOf } from "./package-mcp-activation"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
-import { readPackageLedgerStateV1 } from "./ext-receipt-v2"
+import { readPackageLedgerStateV1 } from "./packages-store/queries"
 import { readMcpLeafStrict } from "./ext-config"
 import { setPackageStateV1 } from "./ext-install-planner"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -38,12 +39,13 @@ test('A2 real package installation updates two loaded Locations without reload, 
  const slot = engineSlot(sandbox, 'slice-a-runtime')
  const sockets = mkdtempSync("/tmp/a2-pw-")
  process.env.PWTEST_SOCKETS_DIR = sockets
- const globalRoot = join(sandbox.root, 'state', 'env', 'dev')
+ const fixture = packageStoreFixture(sandbox.root)
+ const globalRoot = fixture.paths.engine
  mkdirSync(globalRoot, {recursive:true})
  process.env.CODEPUPPY_GLOBAL_DIR = globalRoot
  const other = join(sandbox.root, 'other-loaded-project')
  mkdirSync(other)
- publishTestBootstrap({ globalRoot })
+ publishTestBootstrap({ userData: sandbox.root, registryChannel: "dev", globalRoot })
  const effect = Bun.resolveSync('effect', join(repo, 'packages/ui-mac'))
  const ext = join(sandbox.root, 'ext')
  const observer = join(sandbox.root, 'observer')
@@ -85,13 +87,13 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
 
  expect(before.tools).toHaveLength(0)
  const sources=createPluginSources({catalog:async()=>[],fetch:fixtureFetch})
- const rootDeps={globalRoot:()=>globalRoot,advisoryGate:()=>({allowed:true as const}),resolvePackage:async()=>{throw Error('noncatalog')}}
+ const rootDeps={globalRoot:()=>globalRoot,advisoryGate:()=>({allowed:true as const}),resolveEntry:async()=>null,resolvePackage:async()=>{throw Error('noncatalog')}}
  const converge=createManagedMcpConvergence({ credentialsPublished, root:()=>globalRoot,awaitServer:async()=>({url:engine.url,username:'opencode',password:'slice-a-probe'}),directory:()=>slot.projectDirectory,userDataPath:()=>sandbox.root})
  // AC-14 runs activation one event turn after the install returns, inside a callback that only logs failures: the reload
  // request is recorded here and asserted below, so an MCP-only install that reloads fails this case instead of a log line.
  const skillReloads:string[]=[]
  const activated=Promise.withResolvers<void>()
- const deps={...rootDeps,casBaseRoot:()=>join(sandbox.root,'state'),environment:()=>"dev" as const,userDataPath:sandbox.root,sources,gate:makeRecoveryGate(()=>({})),catalogInstall:async()=>{throw Error('controlled catalog is empty')},activateMcp:async(id:string)=>{try{return await converge(managedMcpNamesOf(globalRoot,id))}finally{activated.resolve()}},reloadSkills:(id:string)=>{skillReloads.push(id)},removeDeparting:()=>{}}
+ const deps={...rootDeps,casBaseRoot:()=>join(sandbox.root,'state'),environment:()=>"dev" as const,userDataPath:sandbox.root,sources,catalogInstall:async()=>{throw Error('controlled catalog is empty')},activateMcp:async(id:string)=>{try{return await converge(managedMcpNamesOf(globalRoot,id))}finally{activated.resolve()}},reloadSkills:(id:string)=>{skillReloads.push(id)},removeDeparting:()=>{}}
  const install=createSourceInstaller(deps)
  const candidate=(await sources.searchSources('playwright')).candidates.find(row=>row.source==='claude-marketplace')!
  expect(await install({requestId:'engine_install_a2',source:{kind:'candidate',candidateId:candidate.id},effect:{kind:'all-projects'},via:'chat'})).toMatchObject({ok:true,packageId:'claude:playwright'})
@@ -124,6 +126,7 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
  await engine.close()
  engine=await start()
  client=engineClient({url:engine.url,username:'opencode',password:'slice-a-probe'})
+ await converge([PLAYWRIGHT])
  for(const end=Date.now()+15000;;await Bun.sleep(50)){
  const plugins=(await client.plugin.list()).data
  if(plugins.some(p=>p.id==='test.slice-a-observer'&&p.state.status==='active'))break
@@ -147,21 +150,22 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
  expect(readPackageLedgerStateV1(globalRoot)).toMatchObject({ok:true,packageGraphs:[{packageId:'claude:playwright'}]})
  // Removal = the package leaves the ledger, then the one runtime entry converges the name away (ext-ipc's order).
  const kept={ok:true as const}
- expect(await uninstallPackageV1('claude:playwright',{globalRoot:()=>globalRoot,installers:{removeFsInstall:()=>({ok:true as const,files:[]}),removeMcpConfig:()=>kept,removeCommandConfig:()=>kept,removeMcpSecretsStrict:()=>kept,releaseCodePuppyConnectionBindings:()=>kept,removeInstallGrants:()=>({ok:true as const,removed:[]}),removePluginPath:()=>kept}})).toMatchObject({ok:true})
+ expect(await uninstallPackageV1('claude:playwright',{})).toMatchObject({ok:true})
  await converge([PLAYWRIGHT])
  expect((await client.mcp.list()).data.some(server=>server.name===PLAYWRIGHT)).toBe(false)
- }finally{await engine.close();process.chdir(previous);rmSync(sockets,{recursive:true,force:true})}
+ }finally{await engine.close();await fixture.close();process.chdir(previous);rmSync(sockets,{recursive:true,force:true})}
 },180000)
 
 // A controlled command-path change to the real pinned Playwright definition exercises engine failure.
 test('A2 real engine startup failure keeps the enabled package and exposes failed status', async () => {
  const {captureFixture}=await import('../../test-fixtures/plugin-helper/fixture')
- const {convertPluginTree}=await import('../shared/host-extension-package-contract/plugin-conversion.mjs')
+ const {convertPluginTree}=await import("@codepuppy/kernel")
  const slot=engineSlot(sandbox,'a2-failed-startup')
- const root=join(sandbox.root,'failed-state','env','dev')
+ const fixture=packageStoreFixture(sandbox.root)
+ const root=fixture.paths.engine
  mkdirSync(root,{recursive:true})
  process.env.CODEPUPPY_GLOBAL_DIR=root
- publishTestBootstrap({globalRoot:root})
+ publishTestBootstrap({userData:sandbox.root,registryChannel:"dev",globalRoot:root})
  const previous=process.cwd()
  process.chdir(slot.projectDirectory)
  const {startEngine}=await import('../../engine/engine-embed')
@@ -170,12 +174,12 @@ test('A2 real engine startup failure keeps the enabled package and exposes faile
  const original=await captureFixture('external_plugins/playwright')
  const definition=JSON.parse(new TextDecoder().decode(await original.readFile('.mcp.json')))
  const capture=await captureFixture('external_plugins/playwright',{'.mcp.json':JSON.stringify({...definition,playwright:{...definition.playwright,command:'node',args:[join(sandbox.root,'missing-a2-cli.js')]}})})
- const converted=await convertPluginTree(capture)
+ const converted=await convertPluginTree(capture, pluginSourceIdentity(capture.source))
  const {pluginRuntimeIdentity}=await import('./plugin-sources')
  const connect=async()=>({url:engine.url,username:'opencode',password:'a2-failure'})
  const skillReloads:string[]=[]
  const activated=Promise.withResolvers<void>()
- const installer=createSourceInstaller({globalRoot:()=>root,casBaseRoot:()=>join(sandbox.root,'failed-state'),environment:()=> 'dev',userDataPath:sandbox.root,advisoryGate:()=>({allowed:true}),resolvePackage:async()=>{throw Error('not catalog')},sources:{convertCandidate:async()=>({ok:true,...converted,capture,runtimeIdentity:pluginRuntimeIdentity(converted.package)}),catalogComparisons:async()=>[],searchedSources:()=>undefined,release:()=>{}},catalogInstall:async()=>{throw Error('not catalog')},activateMcp:async(id)=>{try{return await createManagedMcpConvergence({ credentialsPublished, root:()=>root,awaitServer:connect,directory:()=>slot.projectDirectory,userDataPath:()=>sandbox.root})(managedMcpNamesOf(root,id))}finally{activated.resolve()}},reloadSkills:(id)=>{skillReloads.push(id)},removeDeparting:()=>{}})
+ const installer=createSourceInstaller({userDataPath:sandbox.root,sources:{convertCandidate:async()=>({ok:true,...converted,capture,runtimeIdentity:pluginRuntimeIdentity(converted.package)}),catalogComparisons:async()=>[],searchedSources:()=>undefined,release:()=>{}},catalogInstall:async()=>{throw Error('not catalog')},activateMcp:async(id)=>{try{return await createManagedMcpConvergence({ credentialsPublished, root:()=>root,awaitServer:connect,directory:()=>slot.projectDirectory,userDataPath:()=>sandbox.root})(managedMcpNamesOf(root,id))}finally{activated.resolve()}},reloadSkills:(id)=>{skillReloads.push(id)}})
  expect(await installer({requestId:'failed_start_a2',source:{kind:'candidate',candidateId:'cand_controlled_failure'},effect:{kind:'all-projects'},via:'chat'})).toMatchObject({ok:true,packageId:'claude:playwright'})
  const client=engineClient(await connect())
  let observed
@@ -190,5 +194,5 @@ test('A2 real engine startup failure keeps the enabled package and exposes faile
  expect(skillReloads).toEqual([])
  // Whole-tree installation owns a bundle root and its MCP, even when the runtime fails to start.
  expect(readPackageLedgerStateV1(root)).toMatchObject({ok:true,packageGraphs:[{packageId:'claude:playwright',root:{kind:'bundle'},children:[{kind:'mcp',name:PLAYWRIGHT}]}],records:[{kind:'bundle',desiredState:'enabled'},{kind:'mcp',name:PLAYWRIGHT,desiredState:'enabled'}]})
- } finally {await engine.close();process.chdir(previous)}
+ } finally {await engine.close();await fixture.close();process.chdir(previous)}
 },30000)

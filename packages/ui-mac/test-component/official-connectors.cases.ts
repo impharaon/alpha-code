@@ -2,7 +2,7 @@ import { layoutPaths } from "../src/main/user-data-layout"
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 import { writeLayerFile } from "../src/main/layer-file"
 import { testEgressDial } from "./egress-upstream-fixture"
-import { afterEach, beforeEach, expect, mock, test } from "bun:test"
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { fetchStub } from "./fetch-stub"
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto"
 import {
@@ -62,19 +62,21 @@ const { officialNodeCommand, DBHUB_READONLY_TOML } = await import("../src/main/o
 // Production projects a local connector only after an engine generation was planned; its Node check runs under that profile.
 const { installGenerationFence } = await import("./generation-fence")
 const {
-  releaseOfficialConnectorResources,
   restoreCommittedOfficialConnectors,
   clearOfficialConnectorRuntime,
   officialConnectorConfig,
   officialConnectorPaths,
   officialRuntimeRoot,
   prepareOfficialConnector,
-  removeOfficialConnector,
   restoreOfficialConnector,
 } = await import("../src/main/official-connector-resources")
 const { createPackageAdmissionCoordinator } = await import("../src/main/package-admission")
-const { runExtensionTransaction, recoverExtensionTransactions } = await import("../src/main/ext-transaction")
-const { findRecordV2, setDesiredStateV2 } = await import("../src/main/ext-receipt-v2")
+const { packageStoreFixture } = await import("./package-store-fixture")
+const { packagesStore } = await import("../src/main/packages-store/service")
+const { installPackage, uninstallPackage, setPackageState } = await import("../src/main/packages-store/packages")
+const { prepareCatalogPackage } = await import("../src/main/packages-store/catalog")
+const { installedPackages, findRecordV2 } = await import("../src/main/packages-store/queries")
+let ledger: ReturnType<typeof packageStoreFixture>
 const { decodePackageProfilePayloadV1, derivePayloadCapabilitiesV1 } = await import(
   "../src/shared/host-extension-package-contract/decoder"
 )
@@ -111,8 +113,10 @@ beforeEach(() => {
   configureMainEngineStorage(join(home, "userData"), join(home, "userData", "state", "engine", "engine-global"))
   mkdirSync(join(home, "userData", "state"), { recursive: true, mode: 0o700 })
   installGenerationFence(iso)
+  ledger = packageStoreFixture(join(home, "userData"))
 })
-afterEach(() => {
+afterEach(async () => {
+  await ledger.close()
   clearOfficialConnectorRuntime()
   __resetCodePuppyEnvironmentForTests()
   rmSync(iso, { recursive: true, force: true })
@@ -175,57 +179,36 @@ async function fixture(name: "github-official" | "dbhub-readonly" = "github-offi
   envelope.capabilities = envelope.components[0]!.capabilities
   return { envelope, bytes, payload }
 }
-async function install(version: string, value: string, refuseCommit = false) {
+function depsFor(f: Awaited<ReturnType<typeof fixture>>) {
+  return { loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog: { version: "1", entries: [], packages: [f.envelope] }, snapshotDigest: "7".repeat(64) }), root: () => root, userDataPath: join(home, "userData"), advisoryGate: () => ({ allowed: true as const }), installability: { fetchPayload: async () => f.bytes } }
+}
+async function seedOfficial(name: "github-official" | "dbhub-readonly", value?: string) {
+  const f = await fixture(name)
+  const prepared = await prepareCatalogPackage({ catalog: { version: "1", entries: [], packages: [f.envelope] }, packageId: f.envelope.prelude.packageId, installability: { fetchPayload: async () => f.bytes } })
+  await installPackage(packagesStore(), join(home, "userData"), { manifest: prepared.manifest, scope: "global", desiredState: "enabled", componentNames: prepared.componentNames, readFile: async path => prepared.files.get(path)!, secrets: value === undefined ? undefined : new Map([[prepared.manifest.secrets[0]!.id, value]]) })
+  restoreCommittedOfficialConnectors()
+  await (await import("../src/main/official-connector-resources")).officialAvailabilityPublished()
+  return generation(name)
+}
+function generation(name: "github-official" | "dbhub-readonly") {
+  return packagesStore().read(db => String(db.prepare("SELECT tx_id FROM package_secrets JOIN packages USING(pkg) WHERE package_id = ? LIMIT 1").get("package:" + name)!.tx_id))
+}
+function projection() { return (require("../src/main/packages-store/projections").packageEngineDocument(join(home, "userData"), "global").mcp?.servers ?? {}) as Record<string, Record<string, unknown>> }
+async function install(attemptId: string, value: string, refuseCommit = false) {
   const f = await fixture()
-  const admit = createPackageAdmissionCoordinator({
-    loadVerifiedCatalog: async () => ({
-      source: "remote",
-      catalog: { version: "1", entries: [{}], packages: [f.envelope] },
-      snapshotDigest: "7".repeat(64),
-    }),
-    root: () => root,
-    userDataPath: join(home, "userData"),
-    casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot,
-    environment: () => "dev",
-    installability: { fetchPayload: async () => f.bytes },
-    secretVersionId: () => version,
-    transaction: (root, plan, hooks) =>
-      runExtensionTransaction(
-        root,
-        plan,
-        refuseCommit
-          ? {
-              ...hooks,
-              commitReceipt: () => {
-                throw Error("injected disk failure")
-              },
-            }
-          : hooks,
-      ),
-  })
-  const intent = { catalogId: f.envelope.prelude.packageId, scope: { scope: "global" }, attemptId: version }
+  const admit = createPackageAdmissionCoordinator(depsFor(f))
+  const intent = { catalogId: f.envelope.prelude.packageId, scope: { scope: "global" }, attemptId }
   const preview = await admit(intent)
-  if (preview.ok || !("authorization" in preview) || !("packageAuthorization" in preview))
-    throw Error(JSON.stringify(preview))
-  return admit({
-    ...intent,
-    grants: { secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": value } },
-    authorization: {
-      confirmed: Object.fromEntries(preview.authorization.map((item) => [item.key, item.requested])),
-      binding: preview.packageAuthorization.binding,
-    },
-  })
+  if (preview.ok || !("authorization" in preview) || !("packageAuthorization" in preview)) throw Error(JSON.stringify(preview))
+  const call = () => admit({ ...intent, grants: { secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": value } }, authorization: { confirmed: Object.fromEntries(preview.authorization.map(item => [item.key, item.requested])), binding: preview.packageAuthorization.binding } })
+  if (!refuseCommit) return call()
+  const original = ledger.store.mutate.bind(ledger.store)
+  const failure = spyOn(ledger.store, "mutate").mockImplementation((op, prepare, commit) => original(op, prepare, (db, staged) => { commit(db, staged); throw Error("injected disk failure") }))
+  try { return await call() } finally { failure.mockRestore() }
 }
-function contents(dir: string): Buffer[] {
-  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
-    entry.isDirectory() ? contents(join(dir, entry.name)) : [readFileSync(join(dir, entry.name))],
-  )
-}
-
-// The signed envelope keeps profileId and capabilities as strings; this fixture's component and capabilities are registered ones.
+function contents(dir: string): Buffer[] { return readdirSync(dir, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? contents(join(dir, entry.name)) : [readFileSync(join(dir, entry.name))]) }
 const profileOf = (f: Awaited<ReturnType<typeof fixture>>) => f.envelope.components[0]!.profileId as PackageProfileIdV1
 const capabilitiesOf = (f: Awaited<ReturnType<typeof fixture>>) => f.envelope.capabilities as PackageCapabilityV1[]
-
 test("closed recipe and capability reject altered endpoint, argv, secret, auth and unknown recipe before installation", async () => {
   for (const name of ["github-official", "dbhub-readonly"] as const) {
     const f = await fixture(name)
@@ -271,217 +254,6 @@ test("closed recipe and capability reject altered endpoint, argv, secret, auth a
   }
 })
 
-test("encrypted HOME, 0600 ephemeral refs, no sidecar env values, restart and full cleanup preserve SQLite", () => {
-  const dbfile = join(home, "user database.db")
-  const db = new Database(dbfile)
-  db.run("CREATE TABLE existing(id INTEGER)")
-  db.close()
-  const dsn = `sqlite://${dbfile}`
-  for (const [name, value] of [
-    ["github-official", pat],
-    ["dbhub-readonly", dsn],
-  ] as const) {
-    prepareOfficialConnector(root, name, "v-one", value)
-    const paths = officialConnectorPaths(root, name, "v-one")
-    const config = officialConnectorConfig(root, name, "v-one")
-    if (name === "dbhub-readonly") expect(statSync(join(paths.config, "dbhub.toml")).mode & 0o777).toBe(0o400)
-    expect(readFileSync(join(paths.secret, "secret.enc")).includes(value)).toBe(false)
-    expect(readFileSync(config.file, "utf8")).toBe(value)
-    expect(statSync(config.file).mode & 0o777).toBe(0o600)
-    expect(config.file.startsWith(home)).toBe(false)
-    expect(contents(home).some((bytes) => bytes.includes(value))).toBe(false)
-    expect(JSON.stringify(createSidecarEnv({ GITHUB_PERSONAL_ACCESS_TOKEN: pat, DSN: dsn }))).not.toContain(value)
-    const oldRun = officialRuntimeRoot(root)
-    clearOfficialConnectorRuntime()
-    expect(existsSync(config.file)).toBe(false)
-    expect(restoreOfficialConnector(root, name, "v-one").type).toBe(name === "github-official" ? "remote" : "local")
-    clearOfficialConnectorRuntime([oldRun]) // late exit from the previous sidecar cannot erase the new generation
-    expect(readFileSync(officialConnectorConfig(root, name, "v-one").file, "utf8")).toBe(value)
-    removeOfficialConnector(root, name)
-    expect(existsSync(paths.secret)).toBe(false)
-    expect(existsSync(paths.config)).toBe(false)
-  }
-  expect(existsSync(dbfile)).toBe(true)
-})
-
-test("missing/ref-injected secrets, non-SQLite DSN, unavailable encryption and symlinked resources fail closed", async () => {
-  for (const value of ["", " ", "{file:/etc/passwd}", "{env:TOKEN}", "bad\nheader"])
-    expect(() => prepareOfficialConnector(root, "github-official", "v-bad", value)).toThrow("needs-reentry")
-  for (const value of ["postgres://fake:fake@127.0.0.1/db", "sqlite://./db", "sqlite:///:memory:"])
-    expect(() => prepareOfficialConnector(root, "dbhub-readonly", "v-bad", value)).toThrow("needs-reentry")
-  available = false
-  expect(() => prepareOfficialConnector(root, "github-official", "v-bad", pat)).toThrow("needs-reentry")
-  const f = await fixture()
-  expect((await evaluatePackageForHost(f.envelope, { fetchPayload: async () => f.bytes })).verdict).toBe("blocked")
-  available = true
-  const outside = join(iso, "outside")
-  mkdirSync(outside, { mode: 0o700 })
-  mkdirSync(join(home, "userData", "credentials"), { mode: 0o700 })
-  symlinkSync(outside, join(home, "userData", "credentials", "connectors"))
-  expect(() => prepareOfficialConnector(root, "github-official", "v-bad", pat)).toThrow("needs-reentry")
-  expect(readdirSync(outside)).toEqual([])
-})
-
-test("deleted registered workspace does not block either recipe at installation", async () => {
-  const { fenceWorkspaceTruthPath, writeWorkspaceTruth } = await import("../src/main/process-fence-workspaces")
-  const workspace = join(home, "deleted-workspace")
-  mkdirSync(workspace)
-  writeWorkspaceTruth(fenceWorkspaceTruthPath(join(home, "userData")), [workspace], { ...{
-    mkdirSync, writeFileSync, renameSync: require("node:fs").renameSync, rmSync,
-  }, writeLayerFile })
-  rmSync(workspace, { recursive: true })
-  for (const name of ["github-official", "dbhub-readonly"] as const) {
-    const f = await fixture(name)
-    expect((await evaluatePackageForHost(f.envelope, { fetchPayload: async () => f.bytes })).verdict).toBe("compatible")
-  }
-})
-
-test("real admission commits remote truth plus encrypted resource; failed replacement restores both and successful reentry retires old version", async () => {
-  expect(await install("v-one", pat)).toMatchObject({ ok: true })
-  const truth = join(getCodePuppyEnvironment().casBaseRoot, "mcp-servers", "dev.json")
-  const before = readFileSync(truth, "utf8")
-  expect(before).toContain("api.githubcopilot.com")
-  expect(before).toContain("{file:")
-  expect(before).not.toContain(pat)
-  expect(contents(home).some((bytes) => bytes.includes(pat))).toBe(false)
-  expect(await install("v-fail", pat + "REPLACEMENT", true)).toMatchObject({ ok: false })
-  expect(readFileSync(truth, "utf8")).toBe(before)
-  expect(existsSync(officialConnectorPaths(root, "github-official", "v-fail").secret)).toBe(false)
-  expect(existsSync(officialConnectorPaths(root, "github-official", "v-one").secret)).toBe(true)
-  expect(await install("v-two", pat + "NEW")).toMatchObject({ ok: true })
-  expect(existsSync(officialConnectorPaths(root, "github-official", "v-one").secret)).toBe(false)
-  expect(readFileSync(truth, "utf8")).toContain("v-two")
-  expect(setDesiredStateV2(root, "mcp", "github-official", "enabled").ok).toBe(true)
-  const old = officialConnectorConfig(root, "github-official", "v-two").file
-  clearOfficialConnectorRuntime()
-  restoreCommittedOfficialConnectors()
-  expect(existsSync(old)).toBe(false)
-  expect(readFileSync(truth, "utf8")).not.toContain(old)
-})
-
-test("desktop official package without an encrypted token stays pending after runtime restoration", async () => {
-  const { installDesktopPackageV1, readPackageAuthorizationV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
-  const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
-  const f = await fixture()
-  const catalog = { version: "r4-official", entries: [], packages: [f.envelope] }
-  let version = 0
-  const deps = {
-    loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
-    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
-    installability: { fetchPayload: async () => f.bytes }, advisoryGate: () => ({ allowed: true as const }),
-    resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
-    secretVersionId: () => `v-desktop-r4-${version++}`,
-  }
-  expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
-  clearOfficialConnectorRuntime()
-  restoreCommittedOfficialConnectors()
-  expect(await readPackageAuthorizationV1("package:github-official", deps)).toMatchObject({ ok: true, items: [{ kind: "secret", saved: false }] })
-  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
-  expect(await readPackageAuthorizationV1("package:github-official", deps)).toMatchObject({ ok: true, items: [{ kind: "secret", saved: true }] })
-})
-
-// `#1724`(签名 0.2.1 实测):SQLite 包装好但还没填 DSN 时,投影只剩 `{ enabled: false }`,
-// 2.x 引擎按「enabled-only legacy MCP entry」整条丢弃 —— 引擎里没有这个连接器,状态永远收不拢。
-// 判据用引擎自己的归一化(`@opencode/core/config/normalize`),两次重启后仍要是完整定义;填了 DSN 后要能开起来。
-test("desktop SQLite package without a DSN keeps an engine-visible definition across restarts and loads once the DSN is saved", async () => {
-  const { installDesktopPackageV1, readPackageAuthorizationV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
-  const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
-  const { ConfigNormalize } = await import("@opencode/core/config/normalize")
-  const f = await fixture("dbhub-readonly")
-  const catalog = { version: "r4-official-sqlite", entries: [], packages: [f.envelope] }
-  let version = 0
-  const deps = {
-    loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
-    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
-    installability: { fetchPayload: async () => f.bytes }, advisoryGate: () => ({ allowed: true as const }),
-    resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
-    secretVersionId: () => `v-desktop-sqlite-${version++}`,
-  }
-  const leaf = () => JSON.parse(readFileSync(join(root, "codepuppy.jsonc"), "utf8")).mcp["dbhub-readonly"] as Record<string, unknown>
-  const engineKeeps = (value: Record<string, unknown>) => {
-    const normalized = ConfigNormalize.normalize({ mcp: { "dbhub-readonly": value } })
-    expect(normalized.diagnostics.map((item) => item.message)).not.toContain("omitted enabled-only legacy MCP entry")
-    expect(normalized.type === "normalized" && JSON.stringify(normalized.encoded).includes("dbhub-readonly")).toBe(true)
-  }
-  expect(await installDesktopPackageV1("package:dbhub-readonly", deps)).toMatchObject({ ok: true })
-  const { setPackageStateV1 } = await import("../src/main/ext-install-planner")
-  expect(await setPackageStateV1({ packageId: "package:dbhub-readonly", state: "enabled" }, deps)).toMatchObject({ ok: true })
-  for (const _restart of [1, 2]) {
-    clearOfficialConnectorRuntime()
-    restoreCommittedOfficialConnectors()
-    expect(leaf().enabled).toBe(false)
-    engineKeeps(leaf())
-  }
-  expect(await readPackageAuthorizationV1("package:dbhub-readonly", deps)).toMatchObject({ ok: true, items: [{ kind: "secret", saved: false }] })
-  const database = join(home, "sqlite-dsn-later.db")
-  new Database(database).close()
-  expect(await savePackageSecretsV1({ packageId: "package:dbhub-readonly", secrets: { "mcp:dbhub-readonly#DSN": `sqlite://${database}` } }, deps)).toMatchObject({ ok: true })
-  // I-11(v9-R2):the save no longer materializes; the IPC requests convergence, whose credential step runs without an engine too.
-  const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
-  await createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => { throw Error("no engine in this case") }, directory: () => home, userDataPath: () => join(home, "userData") })(["dbhub-readonly"])
-  expect(await readPackageAuthorizationV1("package:dbhub-readonly", deps)).toMatchObject({ ok: true, items: [{ kind: "secret", saved: true }] })
-  expect(leaf().enabled).not.toBe(false)
-  engineKeeps(leaf())
-  const { collectMcpFileRefPaths } = await import("../src/main/codepuppy-mcp-secrets")
-  const refs = collectMcpFileRefPaths(leaf())
-  expect(refs).toHaveLength(1)
-  expect(readFileSync(refs[0]!, "utf8")).toBe(`sqlite://${database}`)
-})
-
-test("desktop official install and credential replacement do not publish a reserved remote name", async () => {
-  const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
-  const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
-  const f = await fixture()
-  const catalog = { version: "r4-official", entries: [], packages: [f.envelope] }
-  const deps = {
-    loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
-    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
-    installability: { fetchPayload: async () => f.bytes }, advisoryGate: () => ({ allowed: true as const }),
-    resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
-  }
-  const installed = await installDesktopPackageV1("package:github-official", deps)
-  expect(installed).toMatchObject({ ok: true })
-  expect("warning" in installed ? installed.warning : undefined).toBeUndefined()
-  const saved = await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)
-  expect(saved).toMatchObject({ ok: true })
-  expect("warning" in saved ? saved.warning : undefined).toBeUndefined()
-})
-
-test("prepared journal crash recovery removes only uncommitted official versions", async () => {
-  prepareOfficialConnector(root, "github-official", "v-crash", pat)
-  await expect(
-    runExtensionTransaction(
-      root,
-      {
-        items: [
-          {
-            key: "mcp--github-official",
-            action: "config",
-            config: {
-              target: join(root, "codepuppy.jsonc"),
-              edits: [{ keyPath: ["mcp", "github-official"], value: { enabled: false } }],
-            },
-          },
-        ],
-        prepared: [
-          { kind: "mcp-secret-version", store: "official-connectors", server: "github-official", version: "v-crash" },
-        ],
-      },
-      { populate: () => {}, probe: () => ({ healthy: true }), populatePrepared: () => {}, crashAt: "after-populate" },
-    ),
-  ).rejects.toThrow("simulated crash")
-  expect(existsSync(officialConnectorPaths(root, "github-official", "v-crash").secret)).toBe(true)
-  const recovered = await recoverExtensionTransactions(root, {
-    pidAlive: () => false,
-    probe: () => ({ healthy: true }),
-    commitReceipt: () => {},
-    releasePrepared: (resources) => releaseOfficialConnectorResources(join(home, "userData"), resources),
-  })
-  expect(recovered.ok).toBe(true)
-  expect(recovered.reports.at(-1)?.action).toBe("aborted")
-  expect(existsSync(officialConnectorPaths(root, "github-official", "v-crash").secret)).toBe(false)
-})
-
 test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql exists, and uninstall preserves the database", async () => {
   // The production render (protected set empty: this case judges the TOML location only) grants all system temp writes, so a temp-only test cannot prove TOML protection.
   // `#1662`: under the shared test-isolation preload (I-08) both HOME and `userInfo().homedir` point into the
@@ -491,6 +263,7 @@ test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql ex
   mkdirSync(scratch, { recursive: true })
   const ownedHome = mkdtempSync(join(scratch, "connector-256-fixture-"))
   try {
+    await ledger.close()
     __resetCodePuppyEnvironmentForTests()
     delete process.env.CODEPUPPY_GLOBAL_DIR
     home = ownedHome
@@ -504,18 +277,19 @@ test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql ex
     root = getCodePuppyEnvironment().mutableRoot
   configureMainEngineStorage(join(home, "userData"), join(home, "userData", "state", "engine", "engine-global"))
   mkdirSync(join(home, "userData", "state"), { recursive: true, mode: 0o700 })
+    ledger = packageStoreFixture(join(home, "userData"))
     mkdirSync(join(home, "project"))
     const database = join(home, "project", "sqlite sample.db")
     const db = new Database(database)
     db.run("CREATE TABLE original(id INTEGER)")
     db.close()
     const dsn = `sqlite://${database}`
-    prepareOfficialConnector(root, "dbhub-readonly", "v-sqlite", dsn)
-    const recipe = officialConnectorConfig(root, "dbhub-readonly", "v-sqlite")
+    const version = await seedOfficial("dbhub-readonly", dsn)
+    const recipe = officialConnectorConfig(root, "dbhub-readonly", version, "dbhub-readonly")
     if (recipe.config.type !== "local") throw Error("wrong recipe")
     expect(recipe.config.command.join(" ")).not.toContain(dsn)
     expect(
-      readFileSync(join(officialConnectorPaths(root, "dbhub-readonly", "v-sqlite").config, "dbhub.toml"), "utf8"),
+      readFileSync(join(officialConnectorPaths(root, "dbhub-readonly", version).config, "dbhub.toml"), "utf8"),
     ).toBe(DBHUB_READONLY_TOML)
     // Consume the engine's actual {file:} implementation; no test-owned interpolation algorithm.
     const config = JSON.parse(
@@ -574,7 +348,7 @@ test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql ex
           homebrewFence: [],
         }),
       )
-      const paths = officialConnectorPaths(root, "dbhub-readonly", "v-sqlite")
+      const paths = officialConnectorPaths(root, "dbhub-readonly", version)
       const protectedFiles = [
         join(paths.config, "dbhub.toml"),
         join(paths.config, "work", ".env"),
@@ -634,15 +408,18 @@ test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql ex
       await client.close()
       await transport.close()
     }
-    removeOfficialConnector(root, "dbhub-readonly")
+    await uninstallPackage(packagesStore(), "package:dbhub-readonly", "global")
     expect(existsSync(database)).toBe(true)
   } finally {
     clearOfficialConnectorRuntime()
+    await ledger.close()
     rmSync(ownedHome, { recursive: true, force: true })
+    // afterEach closes the already drained store without opening it again.
+    ledger.close = async () => {}
   }
 }, 120_000)
 
-test("actual Node >=22.5, HOME/workspace exclusion, protected cwd and template tampering are enforced", () => {
+test("actual Node >=22.5, HOME/workspace exclusion, protected cwd and template tampering are enforced", async () => {
   const previous = process.env.PATH
   const bin = join(iso, "node with spaces")
   mkdirSync(bin)
@@ -671,14 +448,14 @@ test("actual Node >=22.5, HOME/workspace exclusion, protected cwd and template t
   rmSync(truth)
   const file = join(home, 'quote " and \\ database.db')
   new Database(file).close()
-  prepareOfficialConnector(root, "dbhub-readonly", "v-boundary", `sqlite://${file}`)
-  const paths = officialConnectorPaths(root, "dbhub-readonly", "v-boundary")
+  const version = await seedOfficial("dbhub-readonly", `sqlite://${file}`)
+  const paths = officialConnectorPaths(root, "dbhub-readonly", version)
   writeFileSync(join(paths.config, "work", ".env"), "DSN=must-not-load")
-  expect(() => restoreOfficialConnector(root, "dbhub-readonly", "v-boundary")).toThrow("needs-reentry")
+  expect(() => restoreOfficialConnector(root, "dbhub-readonly", version, "enabled", "dbhub-readonly")).toThrow("needs-reentry")
   rmSync(join(paths.config, "work", ".env"))
   chmodSync(join(paths.config, "dbhub.toml"), 0o600)
   writeFileSync(join(paths.config, "dbhub.toml"), DBHUB_READONLY_TOML.replace("readonly = true", "readonly = false"))
-  expect(() => restoreOfficialConnector(root, "dbhub-readonly", "v-boundary")).toThrow("needs-reentry")
+  expect(() => restoreOfficialConnector(root, "dbhub-readonly", version, "enabled", "dbhub-readonly")).toThrow("needs-reentry")
   const orphan = join(dirname(officialRuntimeRoot(root)), "2147483647-00000000-0000-0000-0000-000000000000")
   clearOfficialConnectorRuntime()
   mkdirSync(orphan, { mode: 0o700 })
@@ -694,10 +471,9 @@ test("actual Node >=22.5, HOME/workspace exclusion, protected cwd and template t
 // GitHub's exact endpoint/header recipe source: github/github-mcp-server v2.0.2
 // docs/remote-server.md and docs/host-integration.md. Real PAT authorization is release evidence.
 test("GitHub recipe decrypts through actual engine file substitution into HTTP headers and CONNECT permits only the official authority", async () => {
-  await install("v-http", pat)
-  expect(setDesiredStateV2(root, "mcp", "github-official", "enabled").ok).toBe(true)
+  const version = await seedOfficial("github-official", pat)
   restoreCommittedOfficialConnectors()
-  const recipe = officialConnectorConfig(root, "github-official", "v-http")
+  const recipe = officialConnectorConfig(root, "github-official", version, "github-official")
   const config = JSON.parse(
     await substituteWithEngine({
       type: "virtual",
@@ -800,6 +576,511 @@ test("GitHub recipe decrypts through actual engine file substitution into HTTP h
   }
   expect(contents(home).some((bytes) => bytes.includes(pat))).toBe(false)
 })
+
+
+// Integration: authenticated recipe resources and actual canonical ledger commits.
+test("encrypted HOME, 0600 ephemeral refs, no sidecar env values, restart and full cleanup preserve SQLite", async () => {
+  const database = join(home, "user database.db")
+  new Database(database).close()
+  for (const [name, value] of [["github-official", pat], ["dbhub-readonly", `sqlite://${database}`]] as const) {
+    const version = await seedOfficial(name, value)
+    const paths = officialConnectorPaths(root, name, version)
+    const config = officialConnectorConfig(root, name, version, name)
+    if (name === "dbhub-readonly") expect(statSync(join(paths.config, "dbhub.toml")).mode & 0o777).toBe(0o400)
+    expect(readFileSync(join(paths.secret, "secret.enc")).includes(value)).toBe(false)
+    expect(readFileSync(config.file, "utf8")).toBe(value)
+    expect(statSync(config.file).mode & 0o777).toBe(0o600)
+    expect(config.file.startsWith(home)).toBe(false)
+    expect(contents(home).some(bytes => bytes.includes(value))).toBe(false)
+    expect(JSON.stringify(createSidecarEnv({ GITHUB_PERSONAL_ACCESS_TOKEN: pat, DSN: value }))).not.toContain(value)
+    const previous = officialRuntimeRoot(root)
+    clearOfficialConnectorRuntime()
+    expect(existsSync(config.file)).toBe(false)
+    expect(restoreOfficialConnector(root, name, version, "enabled", name).type).toBe(name === "github-official" ? "remote" : "local")
+    clearOfficialConnectorRuntime([previous])
+    expect(readFileSync(officialConnectorConfig(root, name, version, name).file, "utf8")).toBe(value)
+    await uninstallPackage(packagesStore(), "package:" + name, "global")
+    expect(existsSync(paths.secret)).toBe(false)
+    expect(existsSync(paths.config)).toBe(false)
+  }
+  expect(existsSync(database)).toBe(true)
+})
+
+test("missing/ref-injected secrets, non-SQLite DSN, unavailable encryption and symlinked resources fail closed", async () => {
+  for (const value of ["", " ", "{file:/etc/passwd}", "{env:TOKEN}", "bad\nheader"]) await expect(seedOfficial("github-official", value)).rejects.toThrow("needs-reentry")
+  for (const value of ["postgres://fake:fake@127.0.0.1/db", "sqlite://./db", "sqlite:///:memory:"]) await expect(seedOfficial("dbhub-readonly", value)).rejects.toThrow("needs-reentry")
+  available = false
+  await expect(seedOfficial("github-official", pat)).rejects.toThrow("package-prerequisite-invalid")
+  const f = await fixture()
+  expect((await evaluatePackageForHost(f.envelope, { fetchPayload: async () => f.bytes })).verdict).toBe("blocked")
+  available = true
+  const outside = join(iso, "outside")
+  mkdirSync(outside, { mode: 0o700 })
+  const connectors = layoutPaths(join(home, "userData")).connectorSecrets
+  rmSync(connectors, { recursive: true, force: true })
+  mkdirSync(dirname(connectors), { recursive: true, mode: 0o700 })
+  symlinkSync(outside, connectors)
+  await expect(seedOfficial("github-official", pat)).rejects.toThrow("needs-reentry")
+  expect(readdirSync(outside)).toEqual([])
+  rmSync(connectors)
+})
+
+test("deleted registered workspace does not block either recipe at installation", async () => {
+  const { writeWorkspaceTruth, fenceWorkspaceTruthPath } = await import("../src/main/process-fence-workspaces")
+  const workspace = join(home, "deleted-workspace")
+  mkdirSync(workspace)
+  writeWorkspaceTruth(fenceWorkspaceTruthPath(join(home, "userData")), [workspace], { writeLayerFile })
+  rmSync(workspace, { recursive: true })
+  const database = join(home, "existing.db")
+  new Database(database).close()
+  await seedOfficial("github-official", pat)
+  await seedOfficial("dbhub-readonly", `sqlite://${database}`)
+  expect(installedPackages()).toHaveLength(2)
+})
+
+test("real admission commits remote truth plus encrypted resource; failed replacement restores both and successful reentry retires old version", async () => {
+  expect(await install("first", pat)).toMatchObject({ ok: true })
+  const first = generation("github-official")
+  const before = packagesStore().read(db => db.prepare("SELECT credential_path FROM package_secrets").all())
+  expect(await install("failed", pat + "REPLACEMENT", true)).toMatchObject({ ok: false })
+  expect(packagesStore().read(db => db.prepare("SELECT credential_path FROM package_secrets").all())).toEqual(before)
+  expect(existsSync(officialConnectorPaths(root, "github-official", first).secret)).toBe(true)
+  expect(await install("second", pat + "NEW")).toMatchObject({ ok: true })
+  expect(generation("github-official")).not.toBe(first)
+  expect(existsSync(officialConnectorPaths(root, "github-official", first).secret)).toBe(false)
+  expect(contents(home).some(bytes => bytes.includes(pat))).toBe(false)
+  expect(JSON.stringify(projection())).toContain("api.githubcopilot.com")
+})
+
+test("desktop official package without an encrypted token stays pending after runtime restoration", async () => {
+  const { installDesktopPackageV1, readPackageAuthorizationV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
+  const deps = depsFor(await fixture())
+  expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
+  clearOfficialConnectorRuntime()
+  restoreCommittedOfficialConnectors()
+  const { officialAvailabilityPublished } = await import("../src/main/official-connector-resources")
+  await officialAvailabilityPublished()
+  expect(await readPackageAuthorizationV1("package:github-official", deps)).toMatchObject({ ok: true, items: [{ kind: "secret", saved: false }] })
+  expect(projection()["github-official"].disabled).toBe(true)
+  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
+  expect(await readPackageAuthorizationV1("package:github-official", deps)).toMatchObject({ ok: true, items: [{ kind: "secret", saved: true }] })
+})
+
+test("desktop SQLite package without a DSN keeps an engine-visible definition across restarts and loads once the DSN is saved", async () => {
+  const { installDesktopPackageV1, readPackageAuthorizationV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
+  const { ConfigNormalize } = await import("@opencode/core/config/normalize")
+  const { officialAvailabilityPublished } = await import("../src/main/official-connector-resources")
+  const deps = depsFor(await fixture("dbhub-readonly"))
+  expect(await installDesktopPackageV1("package:dbhub-readonly", deps)).toMatchObject({ ok: true })
+  await setPackageState(packagesStore(), deps.userDataPath, "package:dbhub-readonly", "global", true)
+  for (const _restart of [1, 2]) {
+    clearOfficialConnectorRuntime()
+    restoreCommittedOfficialConnectors()
+    await officialAvailabilityPublished()
+    const leaf = projection()["dbhub-readonly"]
+    expect(leaf.disabled).toBe(true)
+    const normalized = ConfigNormalize.normalize({ mcp: { servers: { "dbhub-readonly": leaf } } })
+    expect(normalized.diagnostics.map(item => item.message)).not.toContain("omitted enabled-only legacy MCP entry")
+    expect(normalized.type === "normalized" && JSON.stringify(normalized.encoded).includes("dbhub-readonly")).toBe(true)
+  }
+  expect(await readPackageAuthorizationV1("package:dbhub-readonly", deps)).toMatchObject({ ok: true, items: [{ kind: "secret", saved: false }] })
+  const database = join(home, "dsn-later.db")
+  new Database(database).close()
+  expect(await savePackageSecretsV1({ packageId: "package:dbhub-readonly", secrets: { "mcp:dbhub-readonly#DSN": `sqlite://${database}` } }, deps)).toMatchObject({ ok: true })
+  const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
+  await createManagedMcpConvergence({ credentialsPublished, root: () => root, awaitServer: async () => { throw Error("no engine") }, directory: () => home, userDataPath: () => deps.userDataPath })(["dbhub-readonly"])
+  expect(projection()["dbhub-readonly"].disabled).not.toBe(true)
+  const leaf = officialConnectorConfig(root, "dbhub-readonly", generation("dbhub-readonly"), "dbhub-readonly")
+  expect(readFileSync(leaf.file, "utf8")).toBe(`sqlite://${database}`)
+})
+
+test("desktop official install and credential replacement do not publish a reserved remote name", async () => {
+  const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
+  const deps = depsFor(await fixture())
+  expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
+  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
+  expect(Object.keys(projection())).toContain("github-official")
+  expect(Object.keys(projection())).not.toContain("codepuppy-cloud")
+})
+
+test("prepared journal crash recovery removes only uncommitted official versions", async () => {
+  const database = join(home, "registered.db")
+  new Database(database).close()
+  const live = await seedOfficial("dbhub-readonly", `sqlite://${database}`)
+  let abandoned = ""
+  await expect(packagesStore().mutate("update", async tx => {
+    abandoned = tx.txId
+    prepareOfficialConnector(tx, root, "dbhub-readonly", `sqlite://${database}`, "dbhub-readonly")
+    expect(statSync(join(officialConnectorPaths(root, "dbhub-readonly", abandoned).config, "dbhub.toml")).mode & 0o777).toBe(0o400)
+    throw Error("prepare abort")
+  }, () => ({ value: undefined, afterCommit: [] }))).rejects.toThrow("prepare abort")
+  const paths = officialConnectorPaths(root, "dbhub-readonly", abandoned)
+  expect(existsSync(paths.config)).toBe(false)
+  expect(existsSync(paths.secret)).toBe(false)
+  packagesStore().recover()
+  expect(existsSync(officialConnectorPaths(root, "dbhub-readonly", live).secret)).toBe(true)
+  expect(existsSync(officialConnectorPaths(root, "dbhub-readonly", live).config)).toBe(true)
+})
+
+test("package-owned encrypted token replacement retires the old version and a failed ledger commit preserves the current value", async () => {
+  const { savePackageSecretsV1 } = await import("../src/main/package-admission")
+  const deps = depsFor(await fixture())
+  const first = await seedOfficial("github-official", pat)
+  const save = async (value: string) => {
+    const result = await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": value } }, deps)
+    if (result.ok) { restoreCommittedOfficialConnectors(); await (await import("../src/main/official-connector-resources")).officialAvailabilityPublished() }
+    return result
+  }
+  expect(await save(pat + "NEXT")).toMatchObject({ ok: true })
+  const current = generation("github-official")
+  expect(current).not.toBe(first)
+  expect(existsSync(officialConnectorPaths(root, "github-official", first).secret)).toBe(false)
+  const original = ledger.store.mutate.bind(ledger.store)
+  const failure = spyOn(ledger.store, "mutate").mockImplementation((op, prepare, commit) => original(op, prepare, (db, staged) => { commit(db, staged); throw Error("injected credential ledger failure") }))
+  try { expect(await save(pat + "FAILED")).toMatchObject({ ok: false }) } finally { failure.mockRestore() }
+  expect(generation("github-official")).toBe(current)
+  expect(readFileSync(officialConnectorConfig(root, "github-official", current, "github-official").file, "utf8")).toBe(pat + "NEXT")
+})
+
+test("review official recipe installs, changes token and toggles through runtime add without engine reload", async () => {
+  // Existing recipe cases deliberately exercise the real OS HOME boundary. Keep the engine's
+  // process-global HOME/XDG setup in its own child, so those older controls retain their premise.
+  if (process.env.CODEPUPPY_OFFICIAL_RUNTIME_CHILD !== "1") {
+    const result = Bun.spawnSync({ cmd: [process.execPath, "test", "--max-concurrency", "2", "--test-name-pattern", "review official recipe", import.meta.path], cwd: resolve(import.meta.dir, ".."), env: { ...process.env, CODEPUPPY_OFFICIAL_RUNTIME_CHILD: "1" } })
+    const output = result.stdout.toString() + result.stderr.toString()
+    if (result.exitCode !== 0) throw Error(output)
+    expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("1")
+    return
+  }
+  const sandbox = engineSandbox()
+  await assertEngineSandboxed(sandbox)
+  const { buildEngineServerOptions } = await import("../src/main/engine-server-options")
+  const { engineClient } = await import("../src/main/engine-client")
+  const { startEngine } = await import("../engine/engine-embed")
+  const { echoMcpHandler } = await import("../../core/test/fixture/mcp-echo")
+  const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
+  const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
+  const { setPackageStateV1 } = await import("../src/main/ext-install-planner")
+  const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
+  const shipped = await Bun.file(join(import.meta.dir, "../src/renderer/extensions/codepuppy-catalog.json")).json()
+  const envelope = shipped.packages.find((entry: CodePuppyPackageEnvelopeV1) => entry.prelude.packageId === "package:github-official")!
+  // Unmodified pinned public payload, not a made-up third-party definition or a live PAT call.
+  const bytes = await Bun.file(join(import.meta.dir, "../test-fixtures/plugin-helper/catalog/package-github-official.json")).bytes()
+  expect(createHash("sha256").update(bytes).digest("hex")).toBe(envelope.components[0].payloadRef.sha256)
+  const catalog = { version: "official-runtime-proof", entries: [], packages: [envelope] }
+  const deps = {
+    loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
+    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
+    installability: { fetchPayload: async () => bytes }, advisoryGate: () => ({ allowed: true as const }),
+    resolveEntry: async () => null,
+    resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
+  }
+  const slot = engineSlot(sandbox, "official-runtime")
+  const observer = join(iso, "observer")
+  mkdirSync(observer)
+  writeFileSync(join(observer, "server.js"), `
+import {Schema} from ${JSON.stringify(import.meta.resolve("effect"))}
+let setups=0
+export default {id:"test.official-runtime",setup:async(ctx)=>{
+ const setup=++setups
+ await ctx.rpc.register({id:"official-runtime",methods:{tools:{input:Schema.Undefined,output:Schema.Unknown},call:{input:Schema.String,output:Schema.Unknown}},events:{}},{
+ tools:async()=>({setup,names:(await ctx.tool.list()).filter(t=>t.options?.namespace==="github-official").map(t=>t.name)}),
+ call:async(sessionID)=>(await ctx.tool.list()).find(t=>t.options?.namespace==="github-official").execute({message:"runtime official proof"},{sessionID,agent:"build",messageID:"msg_official",id:"call_official",signal:new AbortController().signal,progress:async()=>{}})
+ })
+}}`)
+  const echo = echoMcpHandler()
+  const originalFetch = globalThis.fetch
+  let expected = pat
+  let authenticated = 0
+  globalThis.fetch = (async (input, init) => {
+    const request = new Request(input, init)
+    if (new URL(request.url).hostname !== "api.githubcopilot.com") return originalFetch(input, init)
+    if (request.headers.get("authorization") !== `Bearer ${expected}`) return new Response(null, { status: 401 })
+    authenticated++
+    return echo.fetch(request)
+  }) as typeof fetch
+  const previous = process.cwd()
+  process.chdir(slot.projectDirectory)
+  let reloads = 0
+  const engine = await startEngine(buildEngineServerOptions({ hostname: "127.0.0.1", port: 0, password: "official-runtime-proof", engineVersion: "test", databasePath: slot.databasePath, configDirectory: slot.configDirectory, config: { content: JSON.stringify({ plugins: [observer] }) }, models: { fetch: false }, filewatcher: false, platform: process.platform }), { packageManagerEnvironment: {}, projectTrust: () => true, onDispatch: dispatch => async (request: Request) => { if (new URL(request.url).pathname.endsWith("/location/reload")) reloads++; return dispatch(request) } })
+  try {
+    const connection = { url: engine.url, username: "opencode", password: "official-runtime-proof" }
+    const client = engineClient(connection)
+    const session = await client.session.create({ permissions: [{ action: "*", resource: "*", effect: "allow" }] })
+    for (const end = Date.now() + 10000; ; await Bun.sleep(20)) {
+      if ((await client.plugin.list()).data.some(plugin => plugin.id === "test.official-runtime" && plugin.state.status === "active")) break
+      if (Date.now() > end) throw Error("official runtime observer not active")
+    }
+    const tools = async () => (await client.rpc.call({ rpcID: "official-runtime", method: "tools" })).output as { setup: number; names: string[] }
+    const waitForTools = async (present: boolean) => {
+      for (const end = Date.now() + 10000; ; await Bun.sleep(25)) {
+        if (((await tools()).names.length > 0) === present) return
+        if (Date.now() > end) throw Error("Official tool inventory did not settle: " + JSON.stringify((await client.mcp.list()).data.map(server => ({ name: server.name, status: server.status.status }))))
+      }
+    }
+    const before = await tools()
+    expect(before.names).toEqual([])
+    expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
+    mkdirSync(deps.userDataPath, { recursive: true }) // main's userData always exists; the credential stores (none here) live in it
+    const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => connection, directory: () => slot.projectDirectory, userDataPath: () => deps.userDataPath })
+    const apply = () => converge(["github-official"])
+    await apply()
+    expect((await tools()).names).toEqual([])
+    const save = async (value: string) => {
+    const result = await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": value } }, deps)
+    if (result.ok) { restoreCommittedOfficialConnectors(); await (await import("../src/main/official-connector-resources")).officialAvailabilityPublished() }
+    return result
+  }
+    expect(await save(pat)).toMatchObject({ ok: true })
+    expect(await setPackageStateV1({ packageId: "package:github-official", state: "enabled" }, deps)).toMatchObject({ ok: true })
+    await apply()
+    await waitForTools(true)
+    expect((await tools()).names.length).toBeGreaterThan(0)
+    expect((await client.rpc.call({ rpcID: "official-runtime", method: "call", input: session.id })).output.isError).not.toBe(true)
+    expected = pat + "REPLACEMENT"
+    const priorRequests = authenticated
+    expect(await save(expected)).toMatchObject({ ok: true })
+    await apply()
+    expect(authenticated).toBeGreaterThan(priorRequests)
+    await waitForTools(true)
+    expect((await tools()).names.length).toBeGreaterThan(0)
+    for (const state of ["disabled", "enabled"] as const) {
+      expect(await setPackageStateV1({ packageId: "package:github-official", state }, deps)).toMatchObject({ ok: true })
+      await apply()
+      await waitForTools(state === "enabled")
+      expect((await tools()).names.length > 0).toBe(state === "enabled")
+    }
+    expect((await tools()).setup).toBe(before.setup)
+    expect(reloads).toBe(0)
+  } finally { await engine.close(); process.chdir(previous); globalThis.fetch = originalFetch; await echo.close() }
+}, 60000)
+
+// ── I-11 方案 A(alpha-code#1724;design v9 §4.4 / §5):官方配方的开关只经 convergeManagedMcp ────────────────────
+/** The unmodified pinned public package:github-official payload (same as the review case above). */
+async function githubOfficialDeps(rootOf: () => string, homeOf: () => string) {
+  const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
+  const shipped = await Bun.file(join(import.meta.dir, "../src/renderer/extensions/codepuppy-catalog.json")).json()
+  const envelope = shipped.packages.find((entry: CodePuppyPackageEnvelopeV1) => entry.prelude.packageId === "package:github-official")!
+  const bytes = await Bun.file(join(import.meta.dir, "../test-fixtures/plugin-helper/catalog/package-github-official.json")).bytes()
+  expect(createHash("sha256").update(bytes).digest("hex")).toBe(envelope.components[0].payloadRef.sha256)
+  const catalog = { version: "i11-official", entries: [], packages: [envelope] }
+  return {
+    loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
+    root: rootOf, globalRoot: rootOf, userDataPath: join(homeOf(), "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
+    installability: { fetchPayload: async () => bytes }, advisoryGate: () => ({ allowed: true as const }),
+    resolveEntry: async () => null,
+    resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
+  }
+}
+
+test("I-11 proof 7: a project-only dbhub whose SQLite file moved stays off in its matching project after startup; back in place, convergence turns it on", async () => {
+  const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
+  const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
+  const { setPackageStateV1 } = await import("../src/main/ext-install-planner")
+  const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
+  const { officialAvailabilityPublished } = await import("../src/main/official-connector-resources")
+  const { projectScopeIdentity } = await import("../src/main/packages-store/queries")
+  const { readPackageAllowSet } = await import("../../ext/src/gen-skill-paths")
+  const { managedMcpAllowedHere } = await import("../../ext/src/package-scope")
+  const f = await fixture("dbhub-readonly")
+  const catalog = { version: "i11-project-sqlite", entries: [], packages: [f.envelope] }
+  const project = join(home, "project-a")
+  mkdirSync(project)
+  const identity = projectScopeIdentity(project)
+  if (!identity.ok) throw Error(identity.reason)
+  const deps = {
+    loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
+    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
+    installability: { fetchPayload: async () => f.bytes }, advisoryGate: () => ({ allowed: true as const }),
+    resolveEntry: async () => null,
+    resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
+    effect: identity.scope,
+  }
+  expect(await installDesktopPackageV1("package:dbhub-readonly", deps, { project })).toMatchObject({ ok: true })
+  const database = join(home, "project-a.db")
+  new Database(database).close()
+  expect(await savePackageSecretsV1({ packageId: "package:dbhub-readonly", projectDir: project, secrets: { "mcp:dbhub-readonly#DSN": `sqlite://${database}` } }, deps)).toMatchObject({ ok: true })
+  expect(await setPackageStateV1({ packageId: "package:dbhub-readonly", projectDir: project, state: "enabled" }, deps)).toMatchObject({ ok: true })
+  const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => { throw Error("no engine in this case") }, directory: () => home, userDataPath: () => join(home, "userData") })
+  await converge(["dbhub-readonly"])
+  const allowedInProject = () => managedMcpAllowedHere("dbhub-readonly", readPackageAllowSet(root), identity.scope.projectPath)
+  expect(allowedInProject()).toBe(true)
+  renameSync(database, database + ".moved")
+  // The next generation's pre-fork recovery (server.ts): restore, then wait for the allow-set republish before forking.
+  clearOfficialConnectorRuntime()
+  restoreCommittedOfficialConnectors()
+  await officialAvailabilityPublished()
+  expect(findRecordV2(join(project, ".codepuppy"), "mcp", "dbhub-readonly")?.desiredState).toBe("enabled")
+  expect(readPackageAllowSet(root)?.scoped.some((entry) => entry.name === "dbhub-readonly")).toBe(false)
+  expect(allowedInProject()).toBe(false)
+  renameSync(database + ".moved", database)
+  await converge(["dbhub-readonly"])
+  expect(allowedInProject()).toBe(true)
+})
+
+test("I-11 ruling 1: a convergence parked across a startup recovery cannot leave a stale credential clear behind", async () => {
+  const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
+  const { setPackageStateV1 } = await import("../src/main/ext-install-planner")
+  const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
+  const { officialAvailabilityPublished } = await import("../src/main/official-connector-resources")
+  const { readMcpLeafStrict } = await import("../src/main/ext-config")
+  const { collectMcpFileRefPaths } = await import("../src/main/codepuppy-mcp-secrets")
+  const { readPackageAllowSet } = await import("../../ext/src/gen-skill-paths")
+  const deps = await githubOfficialDeps(() => root, () => home)
+  expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
+  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
+  const credential = () => {
+    const leaf = readMcpLeafStrict("github-official")
+    if (!leaf.ok || !leaf.value) throw Error("official leaf missing")
+    return readFileSync(collectMcpFileRefPaths(leaf.value)[0]!, "utf8")
+  }
+  const engine = Promise.withResolvers<{ url: string; username: string; password: string }>()
+  mkdirSync(deps.userDataPath, { recursive: true }) // main's userData always exists; the credential stores (none here) live in it
+  const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: () => engine.promise, directory: () => home, userDataPath: () => deps.userDataPath })
+  // Run 1 reads the intent "disabled" when it starts and parks on the engine (it clears only after disconnecting).
+  expect(await setPackageStateV1({ packageId: "package:github-official", state: "disabled" }, deps)).toMatchObject({ ok: true })
+  const disabling = converge(["github-official"])
+  await Bun.sleep(50)
+  // The user turns it back on; that request is coalesced into one rerun behind run 1.
+  expect(await setPackageStateV1({ packageId: "package:github-official", state: "enabled" }, deps)).toMatchObject({ ok: true })
+  const enabling = converge(["github-official"])
+  // A sidecar respawn's pre-fork recovery runs now, outside the queue: synchronous, by the ledger intent.
+  clearOfficialConnectorRuntime()
+  restoreCommittedOfficialConnectors()
+  await officialAvailabilityPublished()
+  expect(credential()).toBe(pat)
+  engine.reject(Error("engine restarting"))
+  await Promise.all([disabling, enabling])
+  expect(credential()).toBe(pat)
+  expect(readPackageAllowSet(root)?.mcp).toEqual(expect.arrayContaining([{ name: "github-official", enabled: true }]))
+})
+
+test("I-11 official GitHub engine: off at startup, on at runtime without a restart; a failed disable write keeps the credential; later Locations follow", async () => {
+  if (process.env.CODEPUPPY_OFFICIAL_RUNTIME_CHILD !== "1") {
+    const result = Bun.spawnSync({ cmd: [process.execPath, "test", "--test-name-pattern", "I-11 official GitHub engine", import.meta.path], cwd: resolve(import.meta.dir, ".."), env: { ...process.env, CODEPUPPY_OFFICIAL_RUNTIME_CHILD: "1" } })
+    const output = result.stdout.toString() + result.stderr.toString()
+    if (result.exitCode !== 0) throw Error(output)
+    expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("1")
+    return
+  }
+  const fs = await import("node:fs")
+  const { spyOn } = await import("bun:test")
+  const { codepuppyEngine, probeSetups, scriptedModel } = await import("./codepuppy-engine")
+  const { echoMcpHandler } = await import("../../core/test/fixture/mcp-echo")
+  const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
+  const { setPackageStateV1 } = await import("../src/main/ext-install-planner")
+  const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
+  const { officialAvailabilityPublished } = await import("../src/main/official-connector-resources")
+  const { readMcpLeafStrict } = await import("../src/main/ext-config")
+  const { collectMcpFileRefPaths } = await import("../src/main/codepuppy-mcp-secrets")
+  const sandbox = engineSandbox()
+  await assertEngineSandboxed(sandbox)
+  const name = "official-i11"
+  const globalRoot = root
+  const deps = await githubOfficialDeps(() => globalRoot, () => home)
+  expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
+  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
+  expect(await setPackageStateV1({ packageId: "package:github-official", state: "disabled" }, deps)).toMatchObject({ ok: true })
+  // This generation's pre-fork recovery (server.ts) with the connector off.
+  clearOfficialConnectorRuntime()
+  restoreCommittedOfficialConnectors()
+  await officialAvailabilityPublished()
+  const echo = echoMcpHandler()
+  const originalFetch = globalThis.fetch
+  let unauthorized = 0
+  let toolCalls = 0
+  globalThis.fetch = (async (input, init) => {
+    const request = new Request(input, init)
+    if (new URL(request.url).hostname !== "api.githubcopilot.com") return originalFetch(input, init)
+    if (request.headers.get("authorization") !== `Bearer ${pat}`) {
+      unauthorized++
+      return new Response(null, { status: 401 })
+    }
+    if (request.method === "POST" && (await request.clone().text()).includes('"tools/call"')) toolCalls++
+    return echo.fetch(request)
+  }) as typeof fetch
+  const model = scriptedModel()
+  const host = codepuppyEngine({ sandbox, name, userDataPath: join(home, "userData"), modelBaseURL: model.baseURL })
+  expect(host.injection.config.content).toContain("codepuppy-mcp-disabled")
+  const running = await host.start()
+  try {
+    const connection = { url: running.url, username: "opencode", password: `cp-${name}` }
+    const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => globalRoot, awaitServer: async () => connection, directory: () => host.projectDirectory, userDataPath: () => host.userData })
+    const at = (directory: string) => async (method: string, route: string, body?: unknown) => {
+      const response = await running.fetch(new Request(`http://codepuppy-sidecar.invalid${route}`, {
+        method, headers: { "x-opencode-directory": encodeURIComponent(directory), "content-type": "application/json" },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }))
+      const raw = await response.text()
+      return raw ? JSON.parse(raw) : undefined
+    }
+    const status = async (directory: string) => ((await at(directory)("GET", "/api/mcp"))?.data ?? []).find((server: { name: string }) => server.name === "github-official")?.status.status as string | undefined
+    const settle = async (directory: string, want: string) => {
+      let seen = await status(directory)
+      for (const end = Date.now() + 15000; seen !== want && Date.now() < end; await Bun.sleep(100)) seen = await status(directory)
+      return seen
+    }
+    const open = async (directory: string) => {
+      fs.mkdirSync(directory, { recursive: true })
+      const session = (await at(directory)("POST", "/api/session", { location: { directory }, model: { id: "m", providerID: "codepuppy" } })).data as { id: string }
+      // Production's Location-ready handler invokes this same main convergence operation.
+      await status(directory) // Session admission is lazy; this request actually loads its Location.
+      await converge(["github-official"])
+      return session
+    }
+    const call = async (sessionID: string) => {
+      const send = at(host.projectDirectory)
+      await send("POST", `/api/session/${sessionID}/prompt`, { text: `CP-CALL ${JSON.stringify({ name: "execute", args: { code: 'return await tools["github-official"].echo({})' } })}` })
+      await send("POST", `/api/experimental/session/${sessionID}/wait`)
+      return toolCalls
+    }
+    const toggle = async (state: "enabled" | "disabled") => {
+      const result = await setPackageStateV1({ packageId: "package:github-official", state }, deps)
+      await converge(["github-official"])
+      return result
+    }
+    const credential = () => {
+      const leaf = readMcpLeafStrict("github-official")
+      if (!leaf.ok || !leaf.value) throw Error("official leaf missing")
+      return readFileSync(collectMcpFileRefPaths(leaf.value)[0]!, "utf8")
+    }
+    const session = await open(host.projectDirectory)
+    expect(await settle(host.projectDirectory, "disabled")).toBe("disabled")
+    const setups = probeSetups()
+    // Proof 4 (official): off at startup → on at runtime → callable from the existing session; a later Location follows.
+    expect(await toggle("enabled")).toMatchObject({ ok: true })
+    expect(await settle(host.projectDirectory, "connected")).toBe("connected")
+    expect(await call(session.id)).toBe(1)
+    const later = join(sandbox.root, `${name}-later`)
+    await open(later)
+    expect(await settle(later, "connected")).toBe("connected")
+    // Proof 8: the disable's config write fails after the ledger write; the ledger rolls back to on. The credential
+    // must survive (clearing never follows the request's direction) and a Location loaded afterwards still connects.
+    const original = ledger.store.mutate.bind(ledger.store)
+    let failed = 0
+    const failing = spyOn(ledger.store, "mutate").mockImplementation((op, prepare, commit) => original(op, prepare, (db, staged) => { commit(db, staged); failed++; throw Error("injected state commit failure") }))
+    try { expect((await toggle("disabled")).ok).toBe(false) } finally { failing.mockRestore() }
+    expect(failed).toBe(1)
+    expect(findRecordV2(globalRoot, "mcp", "github-official")?.desiredState).toBe("enabled")
+    expect(credential()).toBe(pat)
+    const third = join(sandbox.root, `${name}-third`)
+    await open(third)
+    expect(await settle(third, "connected")).toBe("connected")
+    // Proof 4 (official), other direction: off → the existing session no longer reaches it.
+    expect(await toggle("disabled")).toMatchObject({ ok: true })
+    expect(await settle(host.projectDirectory, "disabled")).toBe("disabled")
+    expect(await call(session.id)).toBe(1)
+    expect(credential()).toBe("")
+    expect(unauthorized).toBe(0)
+    // Only the two Locations this test opened ran plugin setup; no existing Location was rebuilt.
+    expect(probeSetups()).toBe(setups + 2)
+  } finally {
+    await running.close()
+    model.stop()
+    globalThis.fetch = originalFetch
+    await echo.close()
+  }
+}, 120_000)
 
 test("real IPC previews/cancels without secrets, installs both recipes, stops before cleanup and retries failed uninstall", async () => {
   type Handler = (event: unknown, ...args: unknown[]) => Promise<unknown>
@@ -933,13 +1214,13 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
         },
       )
       expect(result).toMatchObject({ ok: true, name, installedDisabled: true })
-      expect(events).toEqual(["stop", "refresh"])
+      expect(events).toEqual([])
       events.length = 0
       const parent = join(home, "userData", "credentials", "connectors", name)
       const versions = readdirSync(parent)
       expect(versions).toHaveLength(1)
       const paths = officialConnectorPaths(root, name, versions[0]!)
-      const runtime = officialConnectorConfig(root, name, versions[0]!).file
+      const runtime = officialConnectorConfig(root, name, versions[0]!, name).file
       expect(readFileSync(runtime, "utf8")).toBe("") // disabled configs remain parseable without decrypting a secret
       expect(contents(home).some((bytes) => bytes.includes(value))).toBe(false)
       // I-11(design v9 §5「MCP 组件开关」):an official toggle is the durable write plus convergence — no reload
@@ -965,405 +1246,38 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
           expect(toggled).not.toHaveProperty("reason")
           await scheduler.settled()
           expect(events).toEqual([])
-          expect(readFileSync(officialConnectorConfig(root, name, versions[0]!).file, "utf8")).toBe(expected)
-          expect([state, pushed.length, pushed.some((message) => Object.values(message.credentials).some((entry) => entry.value === value))]).toEqual(state === "enabled" ? [state, 1, true] : [state, 0, false])
+          expect(readFileSync(officialConnectorConfig(root, name, versions[0]!, name).file, "utf8")).toBe(expected)
+          // The ledger queue acknowledges its credential publication before projecting either state.
+          expect(pushed.length).toBeGreaterThan(0)
+          if (state === "enabled") expect(pushed.some(message => Object.values(message.credentials).some(entry => entry.value === value))).toBe(true)
         }
       } finally {
         publication.detach()
       }
       busy = false
-      // Make cleanup fail after configuration removal. The receipt must survive for retry.
-      chmodSync(paths.secret, 0o755)
-      expect(await handlers.get("ext-uninstall-package")!({}, `package:${name}`)).toMatchObject({ ok: false })
-      expect(findRecordV2(root, "mcp", name)).not.toBeNull()
-      chmodSync(paths.secret, 0o700)
-      expect(await handlers.get("ext-uninstall-package")!({}, `package:${name}`)).toMatchObject({ ok: true })
-      expect(events).toEqual(["stop", "refresh", "stop", "refresh"])
+      // GC failure is retried by recover; uninstall's committed ledger state never rolls back after publication.
+      const fs = await import("node:fs")
+      const remove = fs.rmSync
+      let failed = false
+      const failure = spyOn(fs, "rmSync").mockImplementation((path, options) => {
+        if (String(path) === paths.secret && !failed) { failed = true; throw Object.assign(Error("locked resource"), { code: "EPERM" }) }
+        return remove(path, options)
+      })
+      try { expect(await handlers.get("ext-uninstall-package")!({}, `package:${name}`)).toMatchObject({ ok: true }) } finally { failure.mockRestore() }
+      expect(failed).toBe(true)
+      expect(findRecordV2(root, "mcp", name)).toBeNull()
+      expect(existsSync(paths.secret)).toBe(true)
+      packagesStore().recover()
+      expect(events).toEqual([])
       events.length = 0
       expect(existsSync(paths.secret)).toBe(false)
-      expect(existsSync(parent)).toBe(false)
+      expect(readdirSync(parent)).toEqual([])
       expect(existsSync(paths.config)).toBe(false)
       expect(existsSync(dbfile)).toBe(true)
       expect(JSON.stringify(logs)).not.toContain(value)
-      if (name === "github-official")
-        expect(readFileSync(join(getCodePuppyEnvironment().casBaseRoot, "mcp-servers", "dev.json"), "utf8")).not.toContain("github-official")
+      expect(Object.keys(projection())).not.toContain(name)
     }
   } finally {
     globalThis.fetch = original
   }
 }, 30_000)
-
-test("package-owned encrypted token replacement retires the old version and a failed ledger commit preserves the current value", async () => {
-  const { installDesktopPackageV1, savePackageSecretsV1, readPackageAuthorizationV1 } = await import("../src/main/package-admission")
-  const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
-  const { readPackageLedgerStateV1 } = await import("../src/main/ext-receipt-v2")
-  const f = await fixture()
-  const catalog = { version: "official-real", entries: [{}], packages: [f.envelope] }
-  let version = 0
-  const deps = {
-    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
-    loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "d".repeat(64) }),
-    installability: { fetchPayload: async () => f.bytes }, advisoryGate: () => ({ allowed: true as const }),
-    resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
-    secretVersionId: () => `v-owned-${version++}`,
-  }
-  expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
-  const before = readPackageLedgerStateV1(root)
-  const intent = (value: string) => ({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": value } })
-  expect(await savePackageSecretsV1(intent(pat), deps)).toEqual({ ok: true })
-  expect(existsSync(join(officialConnectorPaths(root, "github-official", "v-owned-1").secret, "secret.enc"))).toBe(true)
-  expect(await savePackageSecretsV1(intent(pat + "NEXT"), deps)).toEqual({ ok: true })
-  expect(existsSync(officialConnectorPaths(root, "github-official", "v-owned-1").secret)).toBe(false)
-  expect(existsSync(join(officialConnectorPaths(root, "github-official", "v-owned-2").secret, "secret.enc"))).toBe(true)
-  expect(await savePackageSecretsV1(intent(pat + "FAILED"), { ...deps, transaction: (root, plan, hooks) => runExtensionTransaction(root, plan, { ...hooks, commitReceipt: () => { throw new Error("injected credential ledger failure") } }) })).toMatchObject({ ok: false })
-  expect(readFileSync(officialConnectorConfig(root, "github-official", "v-owned-2").file, "utf8")).toBe(pat + "NEXT")
-  expect(existsSync(join(officialConnectorPaths(root, "github-official", "v-owned-2").secret, "secret.enc"))).toBe(true)
-  const after = readPackageLedgerStateV1(root)
-  expect(after.ok && after.packageGraphs).toEqual(before.ok && before.packageGraphs)
-  expect(after.ok && after.claims).toEqual(before.ok && before.claims)
-  // A malformed user-edited runtime reference is pending, rather than an exception from the path authority.
-  const { removeMcpServerRecord } = await import("../src/main/mcp-server-lifecycle")
-  expect(removeMcpServerRecord("github-official").ok).toBe(true)
-  writeFileSync(join(root, "codepuppy.jsonc"), JSON.stringify({ mcp: { "github-official": { type: "remote", url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: `Bearer {file:${join(home, "invalid version", "GITHUB_PERSONAL_ACCESS_TOKEN")}}` } } } }))
-  expect(await readPackageAuthorizationV1("package:github-official", deps)).toMatchObject({ ok: true, items: [{ kind: "secret", saved: false }] })
-})
-
-
-test("review official recipe installs, changes token and toggles through runtime add without engine reload", async () => {
-  // Existing recipe cases deliberately exercise the real OS HOME boundary. Keep the engine's
-  // process-global HOME/XDG setup in its own child, so those older controls retain their premise.
-  if (process.env.CODEPUPPY_OFFICIAL_RUNTIME_CHILD !== "1") {
-    const result = Bun.spawnSync({ cmd: [process.execPath, "test", "--max-concurrency", "2", "--test-name-pattern", "review official recipe", import.meta.path], cwd: resolve(import.meta.dir, ".."), env: { ...process.env, CODEPUPPY_OFFICIAL_RUNTIME_CHILD: "1" } })
-    const output = result.stdout.toString() + result.stderr.toString()
-    if (result.exitCode !== 0) throw Error(output)
-    expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("1")
-    return
-  }
-  const sandbox = engineSandbox()
-  await assertEngineSandboxed(sandbox)
-  const { buildEngineServerOptions } = await import("../src/main/engine-server-options")
-  const { engineClient } = await import("../src/main/engine-client")
-  const { startEngine } = await import("../engine/engine-embed")
-  const { echoMcpHandler } = await import("../../core/test/fixture/mcp-echo")
-  const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
-  const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
-  const { setPackageStateV1 } = await import("../src/main/ext-install-planner")
-  const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
-  const shipped = await Bun.file(join(import.meta.dir, "../src/renderer/extensions/codepuppy-catalog.json")).json()
-  const envelope = shipped.packages.find((entry: CodePuppyPackageEnvelopeV1) => entry.prelude.packageId === "package:github-official")!
-  // Unmodified pinned public payload, not a made-up third-party definition or a live PAT call.
-  const bytes = await Bun.file(join(import.meta.dir, "../test-fixtures/plugin-helper/catalog/package-github-official.json")).bytes()
-  expect(createHash("sha256").update(bytes).digest("hex")).toBe(envelope.components[0].payloadRef.sha256)
-  const catalog = { version: "official-runtime-proof", entries: [], packages: [envelope] }
-  const deps = {
-    loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
-    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
-    installability: { fetchPayload: async () => bytes }, advisoryGate: () => ({ allowed: true as const }),
-    resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
-  }
-  const slot = engineSlot(sandbox, "official-runtime")
-  const observer = join(iso, "observer")
-  mkdirSync(observer)
-  writeFileSync(join(observer, "server.js"), `
-import {Schema} from ${JSON.stringify(import.meta.resolve("effect"))}
-let setups=0
-export default {id:"test.official-runtime",setup:async(ctx)=>{
- const setup=++setups
- await ctx.rpc.register({id:"official-runtime",methods:{tools:{input:Schema.Undefined,output:Schema.Unknown},call:{input:Schema.String,output:Schema.Unknown}},events:{}},{
- tools:async()=>({setup,names:(await ctx.tool.list()).filter(t=>t.options?.namespace==="github-official").map(t=>t.name)}),
- call:async(sessionID)=>(await ctx.tool.list()).find(t=>t.options?.namespace==="github-official").execute({message:"runtime official proof"},{sessionID,agent:"build",messageID:"msg_official",id:"call_official",signal:new AbortController().signal,progress:async()=>{}})
- })
-}}`)
-  const echo = echoMcpHandler()
-  const originalFetch = globalThis.fetch
-  let expected = pat
-  let authenticated = 0
-  globalThis.fetch = (async (input, init) => {
-    const request = new Request(input, init)
-    if (new URL(request.url).hostname !== "api.githubcopilot.com") return originalFetch(input, init)
-    if (request.headers.get("authorization") !== `Bearer ${expected}`) return new Response(null, { status: 401 })
-    authenticated++
-    return echo.fetch(request)
-  }) as typeof fetch
-  const previous = process.cwd()
-  process.chdir(slot.projectDirectory)
-  let reloads = 0
-  const engine = await startEngine(buildEngineServerOptions({ hostname: "127.0.0.1", port: 0, password: "official-runtime-proof", engineVersion: "test", databasePath: slot.databasePath, configDirectory: slot.configDirectory, config: { content: JSON.stringify({ plugins: [observer] }) }, models: { fetch: false }, filewatcher: false, platform: process.platform }), { packageManagerEnvironment: {}, projectTrust: () => true, onDispatch: dispatch => async (request: Request) => { if (new URL(request.url).pathname.endsWith("/location/reload")) reloads++; return dispatch(request) } })
-  try {
-    const connection = { url: engine.url, username: "opencode", password: "official-runtime-proof" }
-    const client = engineClient(connection)
-    const session = await client.session.create({ permissions: [{ action: "*", resource: "*", effect: "allow" }] })
-    for (const end = Date.now() + 10000; ; await Bun.sleep(20)) {
-      if ((await client.plugin.list()).data.some(plugin => plugin.id === "test.official-runtime" && plugin.state.status === "active")) break
-      if (Date.now() > end) throw Error("official runtime observer not active")
-    }
-    const tools = async () => (await client.rpc.call({ rpcID: "official-runtime", method: "tools" })).output as { setup: number; names: string[] }
-    const waitForTools = async (present: boolean) => {
-      for (const end = Date.now() + 10000; ; await Bun.sleep(25)) {
-        if (((await tools()).names.length > 0) === present) return
-        if (Date.now() > end) throw Error("Official tool inventory did not settle: " + JSON.stringify((await client.mcp.list()).data.map(server => ({ name: server.name, status: server.status.status }))))
-      }
-    }
-    const before = await tools()
-    expect(before.names).toEqual([])
-    expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
-    mkdirSync(deps.userDataPath, { recursive: true }) // main's userData always exists; the credential stores (none here) live in it
-    const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => connection, directory: () => slot.projectDirectory, userDataPath: () => deps.userDataPath })
-    const apply = () => converge(["github-official"])
-    await apply()
-    expect((await tools()).names).toEqual([])
-    const save = (value: string) => savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": value } }, deps)
-    expect(await save(pat)).toMatchObject({ ok: true })
-    expect(await setPackageStateV1({ packageId: "package:github-official", state: "enabled" }, deps)).toMatchObject({ ok: true })
-    await apply()
-    await waitForTools(true)
-    expect((await tools()).names.length).toBeGreaterThan(0)
-    expect((await client.rpc.call({ rpcID: "official-runtime", method: "call", input: session.id })).output.isError).not.toBe(true)
-    expected = pat + "REPLACEMENT"
-    const priorRequests = authenticated
-    expect(await save(expected)).toMatchObject({ ok: true })
-    await apply()
-    expect(authenticated).toBeGreaterThan(priorRequests)
-    await waitForTools(true)
-    expect((await tools()).names.length).toBeGreaterThan(0)
-    for (const state of ["disabled", "enabled"] as const) {
-      expect(await setPackageStateV1({ packageId: "package:github-official", state }, deps)).toMatchObject({ ok: true })
-      await apply()
-      await waitForTools(state === "enabled")
-      expect((await tools()).names.length > 0).toBe(state === "enabled")
-    }
-    expect((await tools()).setup).toBe(before.setup)
-    expect(reloads).toBe(0)
-  } finally { await engine.close(); process.chdir(previous); globalThis.fetch = originalFetch; await echo.close() }
-}, 60000)
-
-// ── I-11 方案 A(alpha-code#1724;design v9 §4.4 / §5):官方配方的开关只经 convergeManagedMcp ────────────────────
-/** The unmodified pinned public package:github-official payload (same as the review case above). */
-async function githubOfficialDeps(rootOf: () => string, homeOf: () => string) {
-  const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
-  const shipped = await Bun.file(join(import.meta.dir, "../src/renderer/extensions/codepuppy-catalog.json")).json()
-  const envelope = shipped.packages.find((entry: CodePuppyPackageEnvelopeV1) => entry.prelude.packageId === "package:github-official")!
-  const bytes = await Bun.file(join(import.meta.dir, "../test-fixtures/plugin-helper/catalog/package-github-official.json")).bytes()
-  expect(createHash("sha256").update(bytes).digest("hex")).toBe(envelope.components[0].payloadRef.sha256)
-  const catalog = { version: "i11-official", entries: [], packages: [envelope] }
-  return {
-    loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
-    root: rootOf, globalRoot: rootOf, userDataPath: join(homeOf(), "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
-    installability: { fetchPayload: async () => bytes }, advisoryGate: () => ({ allowed: true as const }),
-    resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
-  }
-}
-
-test("I-11 proof 7: a project-only dbhub whose SQLite file moved stays off in its matching project after startup; back in place, convergence turns it on", async () => {
-  const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
-  const { resolveVerifiedPackageV1 } = await import("../src/main/package-installability")
-  const { setPackageStateV1 } = await import("../src/main/ext-install-planner")
-  const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
-  const { officialAvailabilityPublished } = await import("../src/main/official-connector-resources")
-  const { projectScopeIdentity } = await import("../src/main/ext-receipt-v2")
-  const { readPackageAllowSet } = await import("../../ext/src/gen-skill-paths")
-  const { managedMcpAllowedHere } = await import("../../ext/src/package-scope")
-  const f = await fixture("dbhub-readonly")
-  const catalog = { version: "i11-project-sqlite", entries: [], packages: [f.envelope] }
-  const project = join(home, "project-a")
-  mkdirSync(project)
-  const identity = projectScopeIdentity(project)
-  if (!identity.ok) throw Error(identity.reason)
-  const deps = {
-    loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog, snapshotDigest: "7".repeat(64) }),
-    root: () => root, globalRoot: () => root, userDataPath: join(home, "userData"), casBaseRoot: () => getCodePuppyEnvironment().casBaseRoot, environment: () => "dev" as const,
-    installability: { fetchPayload: async () => f.bytes }, advisoryGate: () => ({ allowed: true as const }),
-    resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(catalog, id, version), channel: "cache" as const }),
-    effect: identity.scope,
-  }
-  expect(await installDesktopPackageV1("package:dbhub-readonly", deps)).toMatchObject({ ok: true })
-  const database = join(home, "project-a.db")
-  new Database(database).close()
-  expect(await savePackageSecretsV1({ packageId: "package:dbhub-readonly", secrets: { "mcp:dbhub-readonly#DSN": `sqlite://${database}` } }, deps)).toMatchObject({ ok: true })
-  expect(await setPackageStateV1({ packageId: "package:dbhub-readonly", state: "enabled" }, deps)).toMatchObject({ ok: true })
-  const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: async () => { throw Error("no engine in this case") }, directory: () => home, userDataPath: () => join(home, "userData") })
-  await converge(["dbhub-readonly"])
-  const allowedInProject = () => managedMcpAllowedHere("dbhub-readonly", readPackageAllowSet(root), identity.scope.projectPath)
-  expect(allowedInProject()).toBe(true)
-  renameSync(database, database + ".moved")
-  // The next generation's pre-fork recovery (server.ts): restore, then wait for the allow-set republish before forking.
-  clearOfficialConnectorRuntime()
-  restoreCommittedOfficialConnectors()
-  await officialAvailabilityPublished()
-  expect(findRecordV2(root, "mcp", "dbhub-readonly")?.desiredState).toBe("enabled")
-  expect(readPackageAllowSet(root)?.scoped.some((entry) => entry.name === "dbhub-readonly")).toBe(false)
-  expect(allowedInProject()).toBe(false)
-  renameSync(database + ".moved", database)
-  await converge(["dbhub-readonly"])
-  expect(allowedInProject()).toBe(true)
-})
-
-test("I-11 ruling 1: a convergence parked across a startup recovery cannot leave a stale credential clear behind", async () => {
-  const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
-  const { setPackageStateV1 } = await import("../src/main/ext-install-planner")
-  const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
-  const { officialAvailabilityPublished } = await import("../src/main/official-connector-resources")
-  const { readMcpLeafStrict } = await import("../src/main/ext-config")
-  const { collectMcpFileRefPaths } = await import("../src/main/codepuppy-mcp-secrets")
-  const { readPackageAllowSet } = await import("../../ext/src/gen-skill-paths")
-  const deps = await githubOfficialDeps(() => root, () => home)
-  expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
-  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
-  const credential = () => {
-    const leaf = readMcpLeafStrict("github-official")
-    if (!leaf.ok || !leaf.value) throw Error("official leaf missing")
-    return readFileSync(collectMcpFileRefPaths(leaf.value)[0]!, "utf8")
-  }
-  const engine = Promise.withResolvers<{ url: string; username: string; password: string }>()
-  mkdirSync(deps.userDataPath, { recursive: true }) // main's userData always exists; the credential stores (none here) live in it
-  const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => root, awaitServer: () => engine.promise, directory: () => home, userDataPath: () => deps.userDataPath })
-  // Run 1 reads the intent "disabled" when it starts and parks on the engine (it clears only after disconnecting).
-  expect(await setPackageStateV1({ packageId: "package:github-official", state: "disabled" }, deps)).toMatchObject({ ok: true })
-  const disabling = converge(["github-official"])
-  await Bun.sleep(50)
-  // The user turns it back on; that request is coalesced into one rerun behind run 1.
-  expect(await setPackageStateV1({ packageId: "package:github-official", state: "enabled" }, deps)).toMatchObject({ ok: true })
-  const enabling = converge(["github-official"])
-  // A sidecar respawn's pre-fork recovery runs now, outside the queue: synchronous, by the ledger intent.
-  clearOfficialConnectorRuntime()
-  restoreCommittedOfficialConnectors()
-  await officialAvailabilityPublished()
-  expect(credential()).toBe(pat)
-  engine.reject(Error("engine restarting"))
-  await Promise.all([disabling, enabling])
-  expect(credential()).toBe(pat)
-  expect(readPackageAllowSet(root)?.mcp).toEqual(expect.arrayContaining([{ name: "github-official", enabled: true }]))
-})
-
-test("I-11 official GitHub engine: off at startup, on at runtime without a restart; a failed disable write keeps the credential; later Locations follow", async () => {
-  if (process.env.CODEPUPPY_OFFICIAL_RUNTIME_CHILD !== "1") {
-    const result = Bun.spawnSync({ cmd: [process.execPath, "test", "--test-name-pattern", "I-11 official GitHub engine", import.meta.path], cwd: resolve(import.meta.dir, ".."), env: { ...process.env, CODEPUPPY_OFFICIAL_RUNTIME_CHILD: "1" } })
-    const output = result.stdout.toString() + result.stderr.toString()
-    if (result.exitCode !== 0) throw Error(output)
-    expect(output.match(/(\d+) pass\b/)?.[1], output).toBe("1")
-    return
-  }
-  const fs = await import("node:fs")
-  const { spyOn } = await import("bun:test")
-  const { codepuppyEngine, probeSetups, scriptedModel } = await import("./codepuppy-engine")
-  const { echoMcpHandler } = await import("../../core/test/fixture/mcp-echo")
-  const { installDesktopPackageV1, savePackageSecretsV1 } = await import("../src/main/package-admission")
-  const { setPackageStateV1 } = await import("../src/main/ext-install-planner")
-  const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
-  const { officialAvailabilityPublished } = await import("../src/main/official-connector-resources")
-  const { readMcpLeafStrict } = await import("../src/main/ext-config")
-  const { collectMcpFileRefPaths } = await import("../src/main/codepuppy-mcp-secrets")
-  const sandbox = engineSandbox()
-  await assertEngineSandboxed(sandbox)
-  const name = "official-i11"
-  __resetCodePuppyEnvironmentForTests()
-  delete process.env.CODEPUPPY_GLOBAL_DIR
-  initCodePuppyEnvironment({ userDataPath: join(sandbox.root, `${name}-userdata`), isPackaged: false, channel: "dev", appDataDir: join(sandbox.root, `${name}-app`), baseRoot: join(sandbox.root, `${name}-state`, "codepuppy-state"), homeDir: sandbox.home })
-  const globalRoot = getCodePuppyEnvironment().mutableRoot
-  const deps = await githubOfficialDeps(() => globalRoot, () => join(sandbox.root, `${name}-app`))
-  expect(await installDesktopPackageV1("package:github-official", deps)).toMatchObject({ ok: true })
-  expect(await savePackageSecretsV1({ packageId: "package:github-official", secrets: { "mcp:github-official#GITHUB_PERSONAL_ACCESS_TOKEN": pat } }, deps)).toMatchObject({ ok: true })
-  expect(await setPackageStateV1({ packageId: "package:github-official", state: "disabled" }, deps)).toMatchObject({ ok: true })
-  // This generation's pre-fork recovery (server.ts) with the connector off.
-  clearOfficialConnectorRuntime()
-  restoreCommittedOfficialConnectors()
-  await officialAvailabilityPublished()
-  const echo = echoMcpHandler()
-  const originalFetch = globalThis.fetch
-  let unauthorized = 0
-  let toolCalls = 0
-  globalThis.fetch = (async (input, init) => {
-    const request = new Request(input, init)
-    if (new URL(request.url).hostname !== "api.githubcopilot.com") return originalFetch(input, init)
-    if (request.headers.get("authorization") !== `Bearer ${pat}`) {
-      unauthorized++
-      return new Response(null, { status: 401 })
-    }
-    if (request.method === "POST" && (await request.clone().text()).includes('"tools/call"')) toolCalls++
-    return echo.fetch(request)
-  }) as typeof fetch
-  const model = scriptedModel()
-  const host = codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL })
-  expect(host.injection.config.content).toContain("api.githubcopilot.com")
-  const running = await host.start()
-  try {
-    const connection = { url: running.url, username: "opencode", password: `cp-${name}` }
-    const converge = createManagedMcpConvergence({ credentialsPublished,  root: () => globalRoot, awaitServer: async () => connection, directory: () => host.projectDirectory, userDataPath: () => host.userData })
-    const at = (directory: string) => async (method: string, route: string, body?: unknown) => {
-      const response = await running.fetch(new Request(`http://codepuppy-sidecar.invalid${route}`, {
-        method, headers: { "x-opencode-directory": encodeURIComponent(directory), "content-type": "application/json" },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      }))
-      const raw = await response.text()
-      return raw ? JSON.parse(raw) : undefined
-    }
-    const status = async (directory: string) => ((await at(directory)("GET", "/api/mcp"))?.data ?? []).find((server: { name: string }) => server.name === "github-official")?.status.status as string | undefined
-    const settle = async (directory: string, want: string) => {
-      let seen = await status(directory)
-      for (const end = Date.now() + 15000; seen !== want && Date.now() < end; await Bun.sleep(100)) seen = await status(directory)
-      return seen
-    }
-    const open = async (directory: string) => {
-      fs.mkdirSync(directory, { recursive: true })
-      return (await at(directory)("POST", "/api/session", { location: { directory }, model: { id: "m", providerID: "codepuppy" } })).data as { id: string }
-    }
-    const call = async (sessionID: string) => {
-      const send = at(host.projectDirectory)
-      await send("POST", `/api/session/${sessionID}/prompt`, { text: `CP-CALL ${JSON.stringify({ name: "execute", args: { code: 'return await tools["github-official"].echo({})' } })}` })
-      await send("POST", `/api/experimental/session/${sessionID}/wait`)
-      return toolCalls
-    }
-    const toggle = async (state: "enabled" | "disabled") => {
-      const result = await setPackageStateV1({ packageId: "package:github-official", state }, deps)
-      await converge(["github-official"])
-      return result
-    }
-    const credential = () => {
-      const leaf = readMcpLeafStrict("github-official")
-      if (!leaf.ok || !leaf.value) throw Error("official leaf missing")
-      return readFileSync(collectMcpFileRefPaths(leaf.value)[0]!, "utf8")
-    }
-    const session = await open(host.projectDirectory)
-    expect(await settle(host.projectDirectory, "disabled")).toBe("disabled")
-    const setups = probeSetups()
-    // Proof 4 (official): off at startup → on at runtime → callable from the existing session; a later Location follows.
-    expect(await toggle("enabled")).toMatchObject({ ok: true })
-    expect(await settle(host.projectDirectory, "connected")).toBe("connected")
-    expect(await call(session.id)).toBe(1)
-    const later = join(sandbox.root, `${name}-later`)
-    await open(later)
-    expect(await settle(later, "connected")).toBe("connected")
-    // Proof 8: the disable's config write fails after the ledger write; the ledger rolls back to on. The credential
-    // must survive (clearing never follows the request's direction) and a Location loaded afterwards still connects.
-    const rename = fs.renameSync
-    let failed = 0
-    const failing = spyOn(fs, "renameSync").mockImplementation((from, to) => {
-      if (String(to) === join(globalRoot, "codepuppy.jsonc") && failed++ === 0) throw new Error("injected config write failure")
-      return rename(from, to)
-    })
-    try {
-      expect((await toggle("disabled")).ok).toBe(false)
-    } finally {
-      failing.mockRestore()
-    }
-    expect(failed).toBe(1)
-    expect(findRecordV2(globalRoot, "mcp", "github-official")?.desiredState).toBe("enabled")
-    expect(credential()).toBe(pat)
-    const third = join(sandbox.root, `${name}-third`)
-    await open(third)
-    expect(await settle(third, "connected")).toBe("connected")
-    // Proof 4 (official), other direction: off → the existing session no longer reaches it.
-    expect(await toggle("disabled")).toMatchObject({ ok: true })
-    expect(await settle(host.projectDirectory, "disabled")).toBe("disabled")
-    expect(await call(session.id)).toBe(1)
-    expect(credential()).toBe("")
-    expect(unauthorized).toBe(0)
-    // Only the two Locations this test opened ran plugin setup; no existing Location was rebuilt.
-    expect(probeSetups()).toBe(setups + 2)
-  } finally {
-    await running.close()
-    model.stop()
-    globalThis.fetch = originalFetch
-    await echo.close()
-  }
-}, 120_000)

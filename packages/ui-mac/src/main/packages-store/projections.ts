@@ -1,11 +1,12 @@
+import { officialConnectorConfig, officialConnectorGeneration } from "../official-connector-resources"
 import { pluginInstructionDefinition, renderPluginText } from "@codepuppy/kernel"
-import { basename, dirname, join } from "node:path"
+import { join } from "node:path"
 import { existsSync, readFileSync } from "node:fs"
 import { applyEdits, modify, parse, type ParseError } from "jsonc-parser"
 import { readRuntimeSnapshot } from "../../shared/extension-runtime-snapshot-read"
 import type { ExtensionRuntimeSnapshotV1 } from "../../shared/extension-runtime-snapshot"
 import { pluginDataDirectory } from "../../shared/installed-plugin-settings"
-import { pluginMcpConfig } from "../../shared/plugin-mcp-config"
+import { PluginMcpBindingError, packageMcpDefinition, consumerSecretReference } from "../../shared/plugin-mcp-config"
 import { projectServerConfig } from "../../../../ext/src/engine-transforms"
 import { layoutPaths } from "../user-data-layout"
 import { writeLayerFile } from "../layer-file"
@@ -18,9 +19,9 @@ export function packageEngineDocument(userDataPath: string, scope: "global" | { 
   for (const pkg of snapshot?.packages ?? []) {
     if (scope === "global" ? pkg.scope !== "global" : pkg.scope === "global" || pkg.scope.scopeKey !== scope.scopeKey) continue
     for (const item of pkg.entries) {
-      if (!item.enabled || item.tripped || !item.hostName) continue
+      if (!item.hostName || item.entry.kind !== "mcp" && (!item.enabled || item.tripped)) continue
       const bindings = { pluginRoot: pkg.packageRoot, projectDir: scope === "global" ? userDataPath : scope.projectPath,
-        pluginData: pluginDataDirectory(pkg.pluginData, pkg.packageId), resolveEnvironment: (name: string) => process.env[name],
+        pluginData: pluginDataDirectory(pkg.pluginData, pkg.packageId), resolveEnvironment: (_name: string) => undefined,
         resolveSecret: (id: string) => item.entry.kind === "mcp" ? consumerSecretReference(userDataPath, pkg, item.hostName!, id) : undefined,
         resolveOption: (key: string) => {
           const value = pkg.options[key] ?? pkg.optionDefs?.[key]?.default
@@ -29,14 +30,27 @@ export function packageEngineDocument(userDataPath: string, scope: "global" | { 
         },
       }
       if (item.entry.kind === "mcp") {
-        const server = projectServerConfig(pluginMcpConfig(item.entry, bindings))
-        if (server) servers[item.hostName] = server
+        try {
+        const official = officialConnectorGeneration(layoutPaths(userDataPath).engine, item.entry, pkg.secretRefs)
+        const server = projectServerConfig(official ? officialConnectorConfig(layoutPaths(userDataPath).engine, official.name, official.version, item.hostName).config : packageMcpDefinition(userDataPath, pkg, item.entry, item.hostName, scope === "global" ? userDataPath : scope.projectPath))
+        if (server) servers[item.hostName] = { ...server, ...(!item.enabled || item.tripped ? { disabled: true } : {}) }
+        } catch (cause) {
+          if (!(cause instanceof PluginMcpBindingError)) throw cause
+          console.warn(`[packages-store] Connector ${item.hostName} awaits ${cause.code}`)
+        }
       }
       if (item.entry.kind === "agent" || item.entry.kind === "command") {
         const definition = pluginInstructionDefinition(item.entry.instruction)
         const text = renderPluginText(definition.body, bindings)
         if (item.entry.kind === "agent") agents[item.hostName] = { prompt: text, description: definition.description ?? item.entry.sourceName, mode: "subagent" }
-        if (item.entry.kind === "command") commands[item.hostName] = { template: text, description: definition.description ?? item.entry.sourceName }
+        if (item.entry.kind === "command") {
+          const invocation = item.entry.invocation
+          commands[item.hostName] = { template: text, description: definition.description ?? item.entry.sourceName,
+            ...(invocation.fork ? { subagent: true } : {}),
+            ...(invocation.agent ? { agent: pkg.entries.find(item => item.entry.kind === "agent" && item.entry.sourceName === invocation.agent)?.hostName ?? invocation.agent } : {}),
+            ...(invocation.model ? { model: "alias" in invocation.model ? invocation.model.alias : invocation.model.providerID + "/" + invocation.model.modelID } : {}),
+          }
+        }
       }
     }
   }
@@ -44,18 +58,13 @@ export function packageEngineDocument(userDataPath: string, scope: "global" | { 
   return { ...(skills.length ? { skills } : {}), ...(Object.keys(agents).length ? { agents } : {}), ...(Object.keys(commands).length ? { commands } : {}), ...(Object.keys(servers).length ? { mcp: { servers } } : {}) }
 }
 
-function consumerSecretReference(userDataPath: string, pkg: ExtensionRuntimeSnapshotV1["packages"][number], server: string, id: string) {
-  const reference = pkg.secretRefs[id]
-  if (!reference) return undefined
-  const file = reference.slice(6, -1)
-  return `{file:${join(layoutPaths(userDataPath).mcpSecrets, server, basename(dirname(file)), basename(file))}}`
-}
-
 const OWNED = /^\/\/ codepuppy-packages:([^\r\n]*)\r?\n/m
 /** The comment records only the last projection's owned keys so removal can leave user entries intact. */
 export function writeProjectPackageProjection(userDataPath: string, scopeKey: string, projectPath: string) {
   const file = safeResolveInCodePuppy(projectPath, "codepuppy.jsonc")
   if (!file) throw Error("Project extension configuration identity cannot be confirmed")
+  const projected = packageEngineDocument(userDataPath, { scopeKey, projectPath })
+  if (!existsSync(file) && (!record(projected.mcp) || !record(projected.mcp.servers) || !Object.keys(projected.mcp.servers).length)) return
   const original = existsSync(file) ? readFileSync(file, "utf8") : "{}\n"
   const errors: ParseError[] = []
   const user: unknown = parse(original, errors, { allowTrailingComma: true })
@@ -63,7 +72,6 @@ export function writeProjectPackageProjection(userDataPath: string, scopeKey: st
   const match = original.match(OWNED)
   const previous: unknown = match ? JSON.parse(match[1]!) : []
   const owned = Array.isArray(previous) ? previous.filter((key): key is string => typeof key === "string") : []
-  const projected = packageEngineDocument(userDataPath, { scopeKey, projectPath })
   // ADR-030: managed project projections are MCP-only. User agents/commands remain user-owned.
   const servers = record(projected.mcp) && record(projected.mcp.servers) ? projected.mcp.servers : {}
   let text = original.replace(OWNED, "")

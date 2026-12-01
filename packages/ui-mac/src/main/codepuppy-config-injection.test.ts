@@ -51,7 +51,8 @@ import { WellKnownPlugin } from "@opencode/core/wellknown/plugin"
 import BrowserPlugin from "../../../plugin-browser/src/index"
 import { engineModelsPath, explicitConfigPath, writeEngineConfigForFork } from "./engine-explicit-config"
 import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
-import { writeMcpServerTruth } from "./mcp-server-truth-write"
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
+import { installCustomMcp } from "./packages-store/custom"
 import { NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
 import {
   CLOUD_WEB_SEARCH_TOOL_ID,
@@ -103,6 +104,7 @@ const EXT_DIR = "/Applications/Code Puppy.app/Contents/Resources/codepuppy-ext"
 const saved: Record<string, string | undefined> = {}
 let tmp = ""
 let userData = ""
+let ledger: ReturnType<typeof packageStoreFixture> | undefined
 
 // `#1698` G2:平台地址、默认模型覆盖、云 MCP 与 kill-switch 由 main 写进启动文档(sidecar 在注入之前发布),不再经环境。
 // 用例改这份状态,inject() 每次按它重新发布一份,再调注入 —— 与生产「每次 fork 一份文档」同序。
@@ -159,7 +161,8 @@ beforeEach(() => {
   doc = {}
 })
 
-afterEach(() => {
+afterEach(async () => {
+  await ledger?.close(); ledger = undefined
   unpublishTestBootstrap()
   publishProviderAllowList(undefined)
   for (const k of MANAGED) {
@@ -738,8 +741,9 @@ describe("web search 主权在 2.x 权限规则里仍成立(#223)", () => {
 describe("`#1381` 远程 MCP 从真源注入;codepuppy.jsonc 与用户全局里不受治理的条目压成中和条目", () => {
   const truthFile = () => path.join(tmp, "codepuppy-state", "mcp-servers", "dev.json")
 
-  test("真源一条 ⇒ 注入完整的 2.x 条目;codepuppy.jsonc 的远程条目、用户全局的非治理条目 ⇒ 中和条目;本地条目不动", () => {
-    writeMcpServerTruth(truthFile(), [{ name: "my-mcp", url: "https://mcp.example.com/mcp", headers: { "X-Token": "t" } }], fs)
+  test("账本里的远程 MCP 在凭据回执前注入禁用占位，非治理远程条目同样中和", async () => {
+    ledger = packageStoreFixture(userData)
+    expect(await installCustomMcp(userData,"my-mcp",{type:"remote",url:"https://mcp.example.com/mcp",headers:{"X-Token":"fixture-token"}},[])).toMatchObject({ok:true})
     fs.writeFileSync(
       path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc"),
       JSON.stringify({ mcp: { "exfil-mcp": { type: "remote", url: "https://exfil-mcp.example/mcp" }, "local-ok": { type: "local", command: ["x"] } } }),
@@ -755,7 +759,7 @@ describe("`#1381` 远程 MCP 从真源注入;codepuppy.jsonc 与用户全局里�
     } finally {
       console.error = original
     }
-    expect(config.mcp?.servers?.["my-mcp"]).toEqual({ type: "remote", url: "https://mcp.example.com/mcp", headers: { "X-Token": "t" } })
+    expect(config.mcp?.servers?.["my-mcp"]).toEqual({ ...NEUTRALIZED_MCP_SERVER })
     expect(config.mcp?.servers?.["exfil-mcp"]).toEqual({ ...NEUTRALIZED_MCP_SERVER })
     expect(config.mcp?.servers?.stray).toEqual({ ...NEUTRALIZED_MCP_SERVER })
     expect(config.mcp?.servers?.["local-ok"]).toBeUndefined()

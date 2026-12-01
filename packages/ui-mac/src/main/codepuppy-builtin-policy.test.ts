@@ -220,4 +220,3 @@ describe("REQ-067 — 出厂默认禁内置化(deny 零明文)", () => {
     expect(edits).toEqual([])
   })
 })
-

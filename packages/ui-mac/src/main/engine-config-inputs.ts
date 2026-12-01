@@ -11,5 +11,5 @@ export function engineModelsPath(userDataPath: string): string {
 }
 
 export function disabledPackageComponents(root: string) {
-  return (readRuntimeSnapshot(root)?.packages ?? []).flatMap(pkg => pkg.entries.filter(item => !item.enabled || item.tripped).map(item => ({ kind: item.entry.kind, name: item.hostName ?? item.entry.sourceName })))
+  return (readRuntimeSnapshot(root)?.packages ?? []).filter(pkg => pkg.scope === "global").flatMap(pkg => pkg.entries.filter(item => !item.enabled || item.tripped).map(item => ({ kind: item.entry.kind, name: item.hostName ?? item.entry.sourceName })))
 }

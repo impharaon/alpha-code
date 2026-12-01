@@ -11,7 +11,7 @@ import os from "node:os"
 import path from "node:path"
 import { buildCodePuppyBootstrap } from "../src/main/codepuppy-bootstrap-build"
 import { materializeCloudMcpConfig } from "../src/main/cloud-sidecar-config"
-import { codepuppyGlobalRoot } from "../src/main/codepuppy-installs"
+import { codepuppyGlobalRoot } from "../src/main/engine-config-truth"
 import { engineGlobalConfigDirectory, resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "../src/main/engine-paths"
 import { publishProviderAllowList } from "../../ext/src/provider-allow"
 import {
@@ -124,6 +124,7 @@ export function testCloudMcp(url: string, tokenFile: string, name = "codepuppy")
 export function publishMainBootstrap(input: {
   userData: string
   globalRoot?: string
+  userConfig?: string
   engineConfigDirectory?: string
   extPluginPath?: string
   /** boot 时出厂技能对账的结果(缺省:没有) */
@@ -138,7 +139,7 @@ export function publishMainBootstrap(input: {
     endpointRoute: { environment: "prod", routeMode: "direct", preferred: ENVIRONMENTS.environments.prod!.direct },
     userDataPath: input.userData,
     globalRoot,
-    userConfig: path.join(globalRoot, "codepuppy.jsonc"),
+    userConfig: input.userConfig ?? path.join(globalRoot, "codepuppy.jsonc"),
     initialDirectory: globalRoot,
     databasePath: path.join(globalRoot, "test-engine.db"),
     engineConfigDirectory: input.engineConfigDirectory ?? engineGlobalConfigDirectory(input.userData),

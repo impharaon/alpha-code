@@ -22,7 +22,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import bundledCatalog from "../src/renderer/extensions/codepuppy-catalog.json"
-import { LEAF_MCP_ID, MIXED_BUNDLE_PACKAGE_ID, mixedBundleFixture } from "./package-mixed-bundle.fixture"
+import { LEAF_MCP_ID, mixedBundleFixture } from "./package-mixed-bundle.fixture"
 import { pinShippedPlatform } from "./pin-shipped-platform"
 import { hubPackageFixture } from "./hub-package.fixture"
 // codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
@@ -313,25 +313,20 @@ mock.module("../src/renderer/extensions/use-extensions", () => ({
 // ── ⑥ 真 main:环境 + IPC 表 ─────────────────────────────────────────────────────────────
 const { initCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
-const { findRecordV2, readPackageLedgerStateV1, upsertRecordV2 } = await import("../src/main/ext-receipt-v2")
-const { injectDisabledOverrides } = await import("../src/main/ext-disabled-injection")
-const { restoreMcpLeaf } = await import("../src/main/ext-config")
+const { findRecordV2, readPackageLedgerStateV1, installedMcpDestinations } = await import("../src/main/packages-store/queries")
+const { packageStoreFixture, seedInstalledPackage } = await import("./package-store-fixture")
+const { packageEngineDocument } = await import("../src/main/packages-store/projections")
+const ledgerFixture = packageStoreFixture(userData)
+
+
 const { codepuppyOfficeInstallCommand } = await import("../src/shared/office-advisories")
 const { deriveMcpEgressDestinations, setConfiguredEgressDestinations, isEgressAuthorizedForSidecar } = await import("../src/main/network-egress-derived")
-const { generationMcpServerNames, readMcpServerRecordsForGeneration } = await import("../src/main/mcp-server-records")
+
 const { readPackageAllowSet } = await import("../../ext/src/gen-skill-paths")
 const { createReloadScheduler } = await import("../../ext/src/reload-scheduler")
 const { parseReloadRequest } = await import("../src/main/codepuppy-sidecar-messages")
-const { codepuppyGlobalRoot } = await import("../src/main/codepuppy-installs")
+const { codepuppyGlobalRoot } = await import("../src/main/engine-config-truth")
 
-delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({ userDataPath: tmp + "/userData",
-  isPackaged: false,
-  channel: "dev",
-  appDataDir: tmp,
-  baseRoot: join(tmp, "codepuppy-state"),
-  homeDir: join(tmp, "home"),
-})
 const { codepuppySidecar } = registerExtIpcHandlers(
   userData,
   "dev",
@@ -342,9 +337,8 @@ const { codepuppySidecar } = registerExtIpcHandlers(
     refresh: async () => {
       connectorRefreshes++
       // Process boundary: boot producers reread this fixture's real ledger and records.
-      startup = {}
-      injectDisabledOverrides(startup, { userDataPath: userData, channel: "dev" })
-      setConfiguredEgressDestinations(deriveMcpEgressDestinations(readMcpServerRecordsForGeneration()))
+      startup = packageEngineDocument(userData, "global")
+      setConfiguredEgressDestinations(deriveMcpEgressDestinations(installedMcpDestinations()))
       return true
     },
   },
@@ -447,7 +441,8 @@ const disposeHub = render(
   root,
 )
 
-afterAll(() => {
+afterAll(async () => {
+  await ledgerFixture.close()
   disposeHub()
   disposeToasts()
   globalThis.fetch = originalFetch
@@ -546,13 +541,13 @@ test("② MCP 包管理页保存密钥,不重装且不请求重载", async () =>
 
 // I-11 v9-9:② 的 package:github 是本代中途装的(本代启动时没读到它的远程记录)⇒ 只收敛、不重载。换一代之后,它的远程定义
 // 进了本代内联层;再换凭据(引用带版本)⇒ 换代。开关从不换代。
-test("I-11 v9-9 replacing the credential of a remote connector this generation started with requests a new generation", async () => {
+test("I-11 replacing a remote connector credential applies it without a new generation", async () => {
   // A fresh generation's pre-fork read (server.ts) now includes package:github's remote record.
-  readMcpServerRecordsForGeneration()
+  installedMcpDestinations()
   const names = (await call("ext-installed-packages") as { packages: Array<{ packageId: string; components: Array<{ kind: string; name: string }> }> })
     .packages.find((pack) => pack.packageId === "package:github")!.components.filter((component) => component.kind === "mcp").map((component) => component.name)
   expect(names.length).toBeGreaterThan(0)
-  expect(names.every((name) => generationMcpServerNames().has(name))).toBe(true)
+  expect(names.every(name => installedMcpDestinations().some(server => server.name === name))).toBe(true)
   await waitFor(() => expect(q(`[data-installed-package="package:github"] [data-more]`)).toBeInstanceOf(HTMLElement))
   click(q(`[data-installed-package="package:github"] [data-more]`))
   click(q('[data-menu-item="manage"]'))
@@ -566,10 +561,8 @@ test("I-11 v9-9 replacing the credential of a remote connector this generation s
   const refreshesBefore = connectorRefreshes
   click(q('[role="dialog"] .a-dialog-footer button'))
   await waitFor(() => expect(q('input[type="password"]')).toBeNull())
-  await waitFor(() => expect(reloadRequests.length).toBe(reloadsBefore + 1))
-  const request = reloadRequests.at(-1)!
-  codepuppySidecar.receive({ type: "codepuppy.reload.report", generation: request.generation!, scope: "global", outcome: "reloaded", directories: [] }, () => {}, unexpectedSidecarCall, unexpectedSidecarCall)
-  await waitFor(() => expect(connectorRefreshes).toBe(refreshesBefore + 1))
+  expect(reloadRequests.length).toBe(reloadsBefore)
+  expect(connectorRefreshes).toBe(refreshesBefore)
   click(q('.codepuppy-ext-crumb-link'))
 })
 
@@ -641,13 +634,12 @@ test("⑤ 出站计数相等:到达 IPC 的每一次安装都经过了收口方�
   // 也就是说「装完要重扫」这件事对本夹具是真需求,不是摆设。
   expect(fixture.envelope.components.map((component) => component.id)).toContain(LEAF_MCP_ID)
   expect((await hubApi.uninstallPackage("package:github")).ok).toBe(true)
-  // `#1724`:github 的远程连接器在启动配置里,整包移除要换一代引擎(connectorChange)。在这里让它走完,
-  // 不把一个在途的换代留给后面的用例。
+  // MCP-only uninstall converges live; it leaves no structural reload for the following cases.
   const before = connectorRefreshes
   busy = false
   codepuppySidecar.attach(forwardReloadRequests)
-  await waitFor(() => expect(connectorRefreshes).toBe(before + 1))
   await scheduler.settled()
+  expect(connectorRefreshes).toBe(before)
   busy = true
   codepuppySidecar.attach((message) => void reloadRequests.push(message as { type?: string; generation?: number; scope?: unknown }))
   await flush()
@@ -685,12 +677,7 @@ test("I-11 Office PDF switch from the Hub: durable write and allow-set flip both
   await flush()
   connectorRefreshes = 0
   liveMcpCalls = 0
-  expect(restoreMcpLeaf("codepuppy-pdf", { type: "local", command: codepuppyOfficeInstallCommand("pdf"), enabled: true }).ok).toBe(true)
-  expect(upsertRecordV2(globalRoot, {
-    id: "mcp:codepuppy-pdf", name: "codepuppy-pdf", kind: "mcp", origin: "catalog", environment: "dev",
-    version: bundledCatalog.entries.find((entry) => entry.id === "mcp:codepuppy-pdf")!.version,
-    scope: { kind: "global" }, installedAt: "2026-11-05T10:40:00.000Z", desiredState: "enabled", configKey: "mcp.codepuppy-pdf",
-  }).ok).toBe(true)
+  await seedInstalledPackage({ id: "mcp:codepuppy-pdf", name: "codepuppy-pdf", kind: "mcp", origin: "catalog", catalogEntry: bundledCatalog.entries.find(entry => entry.id === "mcp:codepuppy-pdf")! as never, version: bundledCatalog.entries.find(entry => entry.id === "mcp:codepuppy-pdf")!.version, leaf: { type: "local", command: codepuppyOfficeInstallCommand("pdf") } }, userData)
   startup = {}
   scheduler.register(join(tmp, "project"), {})
   codepuppySidecar.attach(forwardReloadRequests)
@@ -757,11 +744,7 @@ test("I-11 disabling dbhub-readonly while approvals wait: the Hub sends no appro
   const name = "dbhub-readonly"
   busy = true
   const before = connectorRefreshes
-  expect(restoreMcpLeaf(name, { type: "local", command: ["fixture-db-server"], enabled: true }).ok).toBe(true)
-  expect(upsertRecordV2(globalRoot, {
-    id: `mcp:${name}`, name, kind: "mcp", origin: "catalog", environment: "dev", version: "1.0.0",
-    scope: { kind: "global" }, installedAt: "2026-11-05T10:40:00.000Z", desiredState: "enabled", configKey: `mcp.${name}`,
-  }).ok).toBe(true)
+  await seedInstalledPackage({ id: `mcp:${name}`, kind: "mcp", name, origin: "catalog", leaf: { type: "local", command: ["fixture-db-server"] } }, userData)
   permissions = {
     [projectA]: [approvalRequest("per_db_1", name, "ses_db_1")],
     [projectB]: [approvalRequest("per_db_2", name, "ses_db_2"), approvalRequest("per_other", "another-connector", "ses_other")],
@@ -814,7 +797,7 @@ test("busy package switch forces the existing scheduler without a second reload 
   try {
     expect(await call("ext-install-package", "package:supabase")).toMatchObject({ ok: true })
     // Activation and its reload are published one event turn after the install returns (plan r3 AC-14, design §4.2).
-    await waitFor(() => expect(requests.at(-1)?.items?.map((item) => item.id)).toEqual(expect.arrayContaining(["package:supabase", "skill:supabase", "mcp:supabase", "skill:supabase-postgres-best-practices"])))
+    await waitFor(() => expect(requests.at(-1)?.items?.map((item) => item.id)).toEqual(expect.arrayContaining((() => { const state = readPackageLedgerStateV1(globalRoot); if (!state.ok) throw Error(state.reason); const graph = state.packageGraphs.find(graph => graph.packageId === "package:supabase")!; return [graph.packageId, graph.root.componentId, ...graph.children.map(node => node.componentId)] })())))
   } finally { detach("test end") }
 })
 
@@ -823,17 +806,7 @@ test("I-11 proof 6 (control): a package with a cloud component still requests a 
   busy = false
   scheduler.register(join(tmp, "project"), {})
   codepuppySidecar.attach(forwardReloadRequests)
-  // The catalog cannot install a cloud package in this harness; the production ledger writer records the same graph.
-  const { applyPackageMutation } = await import("../src/main/ext-receipt-v2")
-  const { bundleOwner, computeInstalledGraphDigest } = await import("../src/main/ext-package-ledger-v3")
-  const node = { componentId: "cloud:image", kind: "cloud" as const, name: "image", required: true, manifestDigest: "sha256:" + "c".repeat(64) }
-  const graph = { packageId: "package:cloud-image", envelopeDigest: node.manifestDigest, installedGraphDigest: "", root: node, children: [] }
-  graph.installedGraphDigest = computeInstalledGraphDigest(graph)
-  expect(applyPackageMutation(globalRoot, {
-    operation: "install", transactionId: "i11-cloud-control", graphBeforeDigest: null, graphAfter: graph,
-    claimMutations: [{ op: "acquire", kind: "cloud", name: "image", owner: bundleOwner(graph.packageId, node.manifestDigest) }],
-    childRecordMutations: [{ op: "upsert", input: { id: node.componentId, kind: "cloud", name: "image", environment: "dev", scope: { kind: "global" }, desiredState: "enabled", origin: "catalog", version: "1.0.0", installedAt: "2026-11-18T00:00:00.000Z", manifestDigest: node.manifestDigest } }],
-  })).toMatchObject({ ok: true })
+  await seedInstalledPackage({ id: "package:cloud-image", kind: "cloud", name: "image" }, userData)
   const before = connectorRefreshes
   expect(await call("ext-set-package-state", { packageId: "package:cloud-image", state: "disabled" })).toMatchObject({ ok: true })
   await scheduler.settled()

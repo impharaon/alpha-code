@@ -41,37 +41,17 @@ import type { EngineConnection } from "./engine-authorization"
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { installableCatalogEntries, installableCatalogPackages } from "../renderer/extensions/catalog-installable-view"
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
-import { readPackageLedgerStateV1 } from "./ext-receipt-v2"
+import { readPackageLedgerStateV1 } from "./packages-store/queries"
 import type { NativeFileState } from "../../../schema/src/codepuppy-project-config"
 import { packageAppliesAt } from "./package-mcp-activation"
-import { LEGACY_PROTECTED_OWNER, standaloneOwner, type PackageGraphV1 } from "./ext-package-ledger-v3"
-import {
-  buildPackageAuthorizationReply,
-  buildPackageLanguageOpen,
-  type PackageLanguageStatusMessage,
-  AGENT_NOTE_DENIED,
-  AGENT_NOTE_UNVERIFIED,
-  buildHubRequestReply,
-  buildSourcesSearchReply,
-  buildHubInstallReply,
-  type HubInstallRequest,
-  buildHubViewReply,
-  buildNativeFileSyncReply,
-  type NativeFileSync,
-  isCodePuppySidecarMessage,
-  isHubRequestId,
-  parseCodePuppySidecarInbound,
-  type CodePuppySidecarOutbound,
-  type HubRequestRecord,
-  type HubStateReason,
-  type HubView,
-  type HubViewRow,
-} from "./codepuppy-sidecar-messages"
+import type { PackageGraphV1 } from "../shared/installed-package-view"
+import { installedPackages } from "./packages-store/queries"
+import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow } from "./codepuppy-sidecar-messages"
 import { CLOUD_MCP_SERVER_NAME } from "./cloud-web-search"
 import { collectInventory, type InventoryCatalogInput, type InventoryRow } from "./ext-inventory"
 import { type McpVerification, verifyInstalledMcp } from "./ext-mcp-activation"
-import { skillGenerationKey } from "./ext-skill-generations"
-import { resolveLiveGenerationDir } from "./ext-transaction"
+
+
 import type { ReloadCoordinator } from "./reload-coordinator"
 import { createToolPolicyClient } from "./tool-policy-client"
 
@@ -192,21 +172,21 @@ export function skillActionFor(name: string, agentRules: readonly Rule[], sessio
 }
 
 function packageRowsFor(views: CatalogPackageViewV1[], rows: HubViewRow[], graphs: PackageGraphV1[], directory: string, root: string): HubViewRow[] {
-  const definitions = views.map((view) => ({
+  const definitions = views.filter(view => !rows.some(row => row.id === view.catalogId)).map((view) => ({
     id: view.catalogId, name: view.catalogId, kind: "package", displayName: view.presentation.displayName, description: view.presentation.description,
     authorization: view.prerequisites.items.length ? "secret:" + view.prerequisites.items.map((item) => item.prerequisiteId).sort().join(",") : "none",
     ...(view.cloud ? { priceNote: priceNoteFor(view) } : {}),
   }))
-  for (const graph of graphs.filter((graph) => !views.some((view) => view.catalogId === graph.packageId))) definitions.push({
+  for (const graph of graphs.filter((graph) => !views.some((view) => view.catalogId === graph.packageId) && !rows.some(row => row.id === graph.packageId))) definitions.push({
     id: graph.packageId, name: graph.packageId, kind: "package", displayName: graph.displayName ?? graph.root.name, description: "",
     authorization: graph.declarations?.some((entry) => entry.secretNeeds.length) ? "secret:" + graph.declarations.flatMap((entry) => entry.secretNeeds.map((need) => need.needId)).join(",") : "none",
   })
   return definitions.map((base): HubViewRow => {
     const graph = graphs.find((item) => item.packageId === base.id)
     if (!graph) return { ...base, scope: null, installed: false, enabled: false, state: "not-installed" }
-    const components = [graph.root, ...graph.children].map((node) => ({
+    const components = [graph.root, ...graph.children].filter(node => node.kind !== "bundle").map((node) => ({
       node,
-      row: rows.find((row) => row.scope === "global" && row.kind === node.kind && row.name === node.name),
+      row: rows.find((row) => row.scope === (graph.effect?.kind === "project" ? "project" : "global") && row.kind === node.kind && row.name === node.name),
     }))
     const enabled = components.every((component) => component.row?.enabled === true)
     if (!packageAppliesAt(graph, directory))
@@ -294,6 +274,17 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
     project: { projectDir: string; root: string } | undefined,
     reads: ReturnType<typeof engineReads>,
   ): Promise<Verdict> {
+    if (row.kind === "bundle") {
+      const installed = installedPackages().find(pkg => pkg.manifest.id === row.id && (row.scope === "global" ? pkg.scope === "global" : pkg.scope !== "global" && pkg.scope.project === directory))
+      if (!installed) return { ok: false, detail: "Package is not installed" }
+      const entries = installed.entries.filter(item => ["skill", "agent", "command", "mcp", "cloud"].includes(item.entry.kind))
+      if (!entries.length) return { ok: false, detail: "No runtime status is available for this package", reloadable: false }
+      for (const item of entries) {
+        const verdict = await verify({ ...row, id: item.entry.id, kind: item.entry.kind, name: item.hostName }, directory, project, reads)
+        if (!verdict.ok) return verdict
+      }
+      return { ok: true }
+    }
     if (row.kind === "mcp") {
       if (row.scope === "project") {
         if (!project) return { ok: false, detail: "project MCP outside its project" }
@@ -328,10 +319,13 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
     if (row.kind === "skill") {
       const root = row.scope === "project" ? project?.root : deps.globalRoot()
       if (!root) return { ok: false, detail: "project skill outside its project" }
-      const installDir = resolveLiveGenerationDir(root, skillGenerationKey(row.name)) ?? join(root, "skills", row.name)
+      const installed = installedPackages().find(pkg => (row.scope === "global" ? pkg.scope === "global" : pkg.scope !== "global" && pkg.scope.project === directory) && pkg.entries.some(item => item.entry.kind === "skill" && item.hostName === row.name))
+      const entry = installed?.entries.find(item => item.entry.kind === "skill" && item.hostName === row.name)?.entry
+      if (!installed || entry?.kind !== "skill") return { ok: false, detail: "Installed skill is unavailable" }
+      const installDir = join(installed.root, entry.directory)
       const skills = await reads.skills()
       if (!skills.ok) return { ok: false, detail: skills.detail }
-      const loaded = skills.items.find((skill) => skill.name === row.name)
+      const loaded = skills.items.find((skill) => skill.name === row.name || skill.id === "skill--" + row.name)
       if (!loaded) return { ok: false, detail: "skill not loaded" }
       if (typeof loaded.path !== "string" || !isInside(loaded.path, installDir))
         return { ok: false, detail: "a different skill with this name is loaded" }
@@ -382,7 +376,7 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
 
     const rows = await Promise.all(
       inventory.rows
-        .filter((row) => row.scope !== null || installable.has(row.id))
+        .filter((row) => row.kind !== "bundle" && (row.scope !== null || installable.has(row.id)))
         .map(async (row): Promise<HubViewRow> => {
           const entry = byId.get(row.id)
           const priceNote = row.kind === "cloud"
@@ -405,8 +399,7 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
           if (row.activation === "disabled")
             return { ...base, installed: true, enabled: false, state: "installed", stateReason: { code: "disabled" } }
           const owners = graphs.filter((graph) => [graph.root, ...graph.children].some((node) => node.kind === row.kind && node.name === row.name))
-          const independent = state.ok && state.claims.some((claim) => claim.kind === row.kind && claim.name === row.name && claim.owners.some((owner) => owner === LEGACY_PROTECTED_OWNER || owner === standaloneOwner(row.kind, row.name)))
-          if (!independent && owners.length && owners.every((graph) => !packageAppliesAt(graph, directory)))
+          if (owners.length && owners.every((graph) => !packageAppliesAt(graph, directory)))
             return { ...base, installed: true, enabled: true, state: "installed", stateReason: { code: "not-loaded", detail: "This package applies to another project" } }
           const verdict = await verify(row, directory, project, reads)
           if (verdict.ok) return { ...base, installed: true, enabled: true, state: "available" }

@@ -1,7 +1,7 @@
 import type { PackageSourceV1, PackageUpdateCheckV1 } from "../shared/plugin-install"
 import { catalogVersionLess } from "./catalog-channels"
-import type { PackageGraphV1 } from "./ext-package-ledger-v3"
-import { pluginContentDigest, sourceOf } from "./install-from-source"
+import type { PackageGraphV1 } from "../shared/installed-package-view"
+import { pluginContentDigest, sourceOf } from "./package-source"
 import { MARKETPLACE_REPOSITORIES, type createPluginSources } from "./plugin-sources"
 
 type Sources = Pick<ReturnType<typeof createPluginSources>, "latestRelease" | "captureGit" | "captureFolder" | "prepareCapture" | "convertCandidate" | "isCommandCandidate">

@@ -15,11 +15,11 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import type { CodePuppyPackageEnvelopeV1, CloudPayloadV1 } from "../shared/host-extension-package-contract/decoder"
 import { canonicalArtifactJsonBytesV1, HOST_EXTENSION_PACKAGE_CORPUS } from "../shared/host-extension-package-contract/generate-artifact"
 import type { PackageAdmissionPreviewV1 } from "../shared/package-admission"
-import { readCapabilityGrant } from "./ext-capability-grants"
-import { removeInstallGrants } from "./ext-install-planner"
-import { uninstallPackageV1, type PackageArtifactInstallersV1 } from "./ext-package-uninstall"
-import { findRecordV2, readPackageGraphs } from "./ext-receipt-v2"
-import { runExtensionTransaction } from "./ext-transaction"
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
+
+import { uninstallPackageV1 } from "./ext-package-uninstall"
+import { findRecordV2, readPackageLedgerStateV1 } from "./packages-store/queries"
+
 import { createPackageAdmissionCoordinator } from "./package-admission"
 import { evaluatePackageForHost } from "./package-installability"
 
@@ -48,23 +48,28 @@ const snapshotDigest = "5".repeat(64)
 let tmp = ""
 let root = ""
 let userData = ""
+let ledger: ReturnType<typeof packageStoreFixture>
+const grants = () => ledger.store.read(db => db.prepare("SELECT capability FROM grants ORDER BY capability").all().map(row => String(row.capability)))
 const previousRoot = process.env.CODEPUPPY_GLOBAL_DIR
 
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "req235-cloud-package-"))
-  root = join(tmp, "root")
+  ledger = packageStoreFixture(join(tmp,"user-data"))
+  root = ledger.paths.engine
   userData = join(tmp, "user-data")
   mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root
 })
 
-afterEach(() => {
+afterEach(async () => {
+  await ledger.close()
   if (previousRoot === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
   else process.env.CODEPUPPY_GLOBAL_DIR = previousRoot
   rmSync(tmp, { recursive: true, force: true })
 })
 
 function coordinator(transactionCalls: { count: number }) {
+  Object.defineProperty(transactionCalls, "count", { get: () => Number(ledger.store.read(db => db.prepare("SELECT count(*) AS total FROM tx_log WHERE op IN ('install','update')").get()!.total)) })
   return createPackageAdmissionCoordinator({
     loadVerifiedCatalog: async () => ({
       source: "remote",
@@ -73,15 +78,10 @@ function coordinator(transactionCalls: { count: number }) {
     }),
     root: () => root,
     userDataPath: userData,
-    casBaseRoot: () => userData,
-    environment: () => "dev",
+    advisoryGate: () => ({ allowed: true }),
     installability: { fetchPayload: bytesOf(cloudCase) },
     fetchAsset: async () => {
       throw new Error("a cloud package has no asset to fetch")
-    },
-    transaction: (...args) => {
-      transactionCalls.count++
-      return runExtensionTransaction(...args)
     },
   })
 }
@@ -90,21 +90,6 @@ const previewOf = (outcome: unknown): PackageAdmissionPreviewV1 => {
   const staged = outcome as { ok: boolean; packageAuthorization?: PackageAdmissionPreviewV1 }
   if (staged.ok || !staged.packageAuthorization) throw new Error(`expected a preview, got ${JSON.stringify(outcome).slice(0, 300)}`)
   return staged.packageAuthorization
-}
-
-const refusingInstallers = (): PackageArtifactInstallersV1 => {
-  const refuse = (what: string) => () => {
-    throw new Error(`a cloud child must not reach ${what}`)
-  }
-  return {
-    removeFsInstall: refuse("removeFsInstall"),
-    removeMcpConfig: refuse("removeMcpConfig"),
-    removeCommandConfig: refuse("removeCommandConfig"),
-    removeMcpSecretsStrict: refuse("removeMcpSecretsStrict"),
-    releaseCodePuppyConnectionBindings: refuse("releaseCodePuppyConnectionBindings"),
-    removeInstallGrants,
-    removePluginPath: refuse("removePluginPath"),
-  }
 }
 
 describe("REQ-235 cloud@1 package: safe view projection (F4)", () => {
@@ -165,7 +150,7 @@ describe("REQ-235 cloud@1 package: authorization, receipts-only install, uninsta
       name: componentName,
       capabilities: ["cloud:dispatch"],
       prerequisites: [],
-      operations: ["write-install-record", "write-capability-grant"],
+      operations: ["write-generation", "write-install-record", "write-capability-grant"],
     })
 
     // 确认集必须恰等于预览集:按载荷派生的空集确认 ⇒ 拒,零事务。
@@ -187,11 +172,12 @@ describe("REQ-235 cloud@1 package: authorization, receipts-only install, uninsta
 
     const record = findRecordV2(root, "cloud", componentName)
     expect(record).toMatchObject({ id: cloudCase.envelope.root, kind: "cloud", desiredState: "enabled", origin: "catalog" })
-    expect(record?.files ?? []).toEqual([])
+    expect(record?.files).toHaveLength(1)
+    expect(existsSync(record!.files![0]!)).toBe(true)
     expect(record?.configKey).toBeUndefined()
-    expect(readCapabilityGrant(root, grantKey)?.capabilities).toEqual(["cloud:dispatch"])
+    expect(grants()).toEqual(["cloud:dispatch"])
     expect(existsSync(join(root, "codepuppy.jsonc"))).toBe(false)
-    const graphs = readPackageGraphs(root)
+    const graphs = readPackageLedgerStateV1(root)
     expect(graphs.ok && graphs.packageGraphs[0]?.displayName).toBe(cloudCase.envelope.presentation.displayName)
     expect(graphs.ok && graphs.packageGraphs.map((graph) => [graph.packageId, graph.root.kind, graph.root.name])).toEqual([
       [packageId, "cloud", componentName],
@@ -209,13 +195,13 @@ describe("REQ-235 cloud@1 package: authorization, receipts-only install, uninsta
       authorization: { confirmed: { [grantKey]: ["cloud:dispatch"] }, binding: first.binding },
     })
     expect(installed.ok).toBe(true)
-    expect(readCapabilityGrant(root, grantKey)).not.toBeNull()
+    expect(grants()).toEqual(["cloud:dispatch"])
 
-    const removed = (await uninstallPackageV1(packageId, { globalRoot: () => root, installers: refusingInstallers() }))
+    const removed = (await uninstallPackageV1(packageId, {}))
     expect(removed, JSON.stringify(removed)).toMatchObject({ ok: true, removed: [{ kind: "cloud", name: componentName }] })
     expect(findRecordV2(root, "cloud", componentName)).toBeNull()
-    expect(readCapabilityGrant(root, grantKey)).toBeNull()
-    const graphs = readPackageGraphs(root)
+    expect(grants()).toEqual([])
+    const graphs = readPackageLedgerStateV1(root)
     expect(graphs.ok && graphs.packageGraphs).toEqual([])
 
     const again = previewOf(await admit({ ...intent, attemptId: "attempt-cloud-b" }))

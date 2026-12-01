@@ -12,7 +12,7 @@ let reload: ((scope: "global" | { project: string }) => void) | undefined
 
 export function initializePackagesStore(userDataPath: string, pluginDataHome: string, log: (line: string) => void) {
   if (current) return current
-  const store = openPackagesStore({ userDataPath,
+  const store = openPackagesStore({ userDataPath, pluginDataHome,
     credentialPush: async () => { credentialStoreWritten(); await credentialsPublished() },
     runtimeSnapshot: db => { projectBuiltinPolicy(db, userDataPath); writeRuntimeSnapshot(db, userDataPath, pluginDataHome) },
     engineProjection: () => { syncExplicitConfig() },

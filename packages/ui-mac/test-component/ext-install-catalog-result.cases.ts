@@ -27,6 +27,7 @@ type IpcHandler = (event: { sender: { id: number } }, ...args: unknown[]) => unk
 const handlers = new Map<string, IpcHandler>()
 const root = mkdtempSync(join(tmpdir(), "ext-install-result-"))
 configureMainEngineStorage(root,join(root,"state/engine/engine-global"))
+mkdirSync(join(root, "home"), { recursive: true })
 const canary = "REQ128_IPC_CANARY_02c9f86a"
 const chatEntry = currentCatalog.entries.find((entry) => entry.id === "mcp:playwright")!
 // 两条条目覆盖 `ext-ipc.ts` 的**两条**返回分支。R2 审计实测:只测 source="codepuppy" 那条
@@ -157,10 +158,10 @@ mock.module("../src/main/package-mcp-activation", () => ({
 const { initCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
 const { publishPluginDataHome, publishPluginEnvironment } = await import("../src/main/plugin-package-data")
-const { codepuppyGlobalRoot } = await import("../src/main/codepuppy-installs")
+const { codepuppyGlobalRoot } = await import("../src/main/engine-config-truth")
 
 delete process.env.CODEPUPPY_GLOBAL_DIR
-initCodePuppyEnvironment({ userDataPath: root + "/userData",
+initCodePuppyEnvironment({ userDataPath: join(root, "user-data"),
   isPackaged: false,
   channel: "dev",
   appDataDir: root,
@@ -170,6 +171,8 @@ initCodePuppyEnvironment({ userDataPath: root + "/userData",
 // The server boot publishes its actual roots/environment before IPC source writes. This harness owns only temporary roots.
 publishPluginDataHome(join(root, "runtime-data"))
 publishPluginEnvironment({ HOME: join(root, "home") })
+const { packageStoreFixture } = await import("./package-store-fixture")
+const ledgerFixture = packageStoreFixture(join(root, "user-data"))
 const { codepuppySidecar, pluginSources } = registerExtIpcHandlers(
   join(root, "user-data"),
   "dev",
@@ -193,7 +196,8 @@ async function settlePackageRuntime() {
 }
 afterEach(settlePackageRuntime)
 
-afterAll(() => {
+afterAll(async () => {
+  await ledgerFixture.close()
   rmSync(root, { recursive: true, force: true })
 })
 
@@ -269,7 +273,8 @@ test("真实 ext-install-catalog 返回值只含公开状态且不回显 canary"
     JSON.stringify(result),
   ).toBe(true)
   expect(JSON.stringify(result)).not.toContain(canary)
-  // `#1529`:提交成功之后是**请 ext 重载**(global,带这一项),而不是在这里 dispose。
+  // MCP-only commits apply live. Explicit reloads retain the existing public envelope.
+  expect(await handlers.get("ext-reload-request")!({ sender: { id: 1 } }, { scope: "global", items: [{ id: entry.id, scope: "global" }], reason: "global scope check" })).toMatchObject({ ok: true })
   expect(toSidecar.at(-1)).toMatchObject({
     type: "codepuppy.reload.request",
     scope: "global",
@@ -303,7 +308,7 @@ test("REQ-128:带 attempt identity 的意图走 package admission,不落 legacy 
   // `reason` 不能省:它区分 admission 的已签快照重取边界与 legacy catalog lookup。
   expect(result).toMatchObject({
     ok: false,
-    reason: "package admission: verified Catalog snapshot digest unavailable",
+    reason: "Verified catalog snapshot digest is unavailable",
   })
 })
 
@@ -427,6 +432,8 @@ test("#1531:项目作用域安装 ⇒ 发往 ext 的是 { scope:{ directory }, i
   mkdirSync(join(projectDir, PROJECT_HIDDEN_DIR), { recursive: true })
   const result = await installTwice({ catalogId: projectEntry.id, scope: { scope: "project", projectDir } })
   expect(result.ok, JSON.stringify(result)).toBe(true)
+  // MCP installation is live; an explicit project reload still preserves the scoped envelope.
+  expect(await handlers.get("ext-reload-request")!({ sender: { id: 1 } }, { scope: { directory: projectDir }, items: [{ id: projectEntry.id, scope: "project" }], reason: "project scope check" })).toMatchObject({ ok: true })
   expect(toSidecar.at(-1)).toMatchObject({
     type: "codepuppy.reload.request",
     scope: { directory: projectDir },
@@ -636,7 +643,7 @@ test("the account save returns only after the engine acknowledged the table with
  const {buildCredentialTable}=await import("../src/main/codepuppy-credential-table")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fixtureFetch as typeof fetch)
  const sent:Array<{revision:number;credentials:Record<string,{value:string}>}>=[]
- const port=attachCredentialPublication({table:()=>buildCredentialTable(join(root,"user-data"),()=>{}),post:message=>void sent.push(message as never)})
+ let port: ReturnType<typeof attachCredentialPublication> | undefined
  try{
   const found=await handlers.get("ext-sources-search")!({sender:{id:1}},"io.github.github/github-mcp-server") as import("../src/main/plugin-sources").SourceSearchResultV1
   const candidate=found.candidates.find(candidate=>candidate.source==="mcp-registry")!
@@ -648,6 +655,7 @@ test("the account save returns only after the engine acknowledged the table with
   const pending=await handlers.get("ext-package-authorization")!({sender:{id:1}},result.packageId) as import("../src/shared/package-admission").PackageAuthorizationResultV1
   if(!pending.ok)throw Error(pending.reason)
   const item=pending.items.find(item=>item.kind==="secret")!
+  port=attachCredentialPublication({table:()=>buildCredentialTable(join(root,"user-data"),()=>{}),post:message=>void sent.push(message as never)})
   const token="REGISTERED_PACKAGE_TOKEN_CANARY"
   sent.length=0
   let returned=false
@@ -656,9 +664,9 @@ test("the account save returns only after the engine acknowledged the table with
   expect(sent.some(message=>Object.values(message.credentials).some(entry=>entry.value===token))).toBe(true)
   await new Promise(resolve=>setTimeout(resolve,200))
   expect(returned).toBe(false)
-  expect(port.receive({type:"credentials.published",revision:sent.at(-1)!.revision})).toBe(true)
+  expect(port!.receive({type:"credentials.published",revision:sent.at(-1)!.revision})).toBe(true)
   expect(await saving).toMatchObject({ok:true})
- }finally{port.detach();fetchSpy.mockRestore()}
+ }finally{port?.detach();fetchSpy.mockRestore()}
 })
 
 test("R14 B3 current Registry package account state crosses the real tool bridge and matches renderer state", async () => {
@@ -805,7 +813,7 @@ for(const kind of ["catalog","candidate"] as const)test("R14 B8 submitted "+kind
 test("an explicit package off immediately after content completion cancels its queued default activation", async () => {
  const {captureFixture}=await import("../test-fixtures/plugin-helper/fixture")
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
- const {readPackageLedgerStateV1}=await import("../src/main/ext-receipt-v2")
+ const {readPackageLedgerStateV1}=await import("../src/main/packages-store/queries")
  const fetchSpy=spyOn(globalThis,"fetch").mockImplementation(fetchStub(fixtureFetch))
  try {
   const prepared=await pluginSources.prepareCapture(await captureFixture("external_plugins/context7"))
@@ -871,23 +879,13 @@ test("preflight never converts or executes searched and prepared command candida
 
 test("native catalog graphs infer their catalog source and compare entry or catalog versions", async () => {
  expect(await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"native_catalog_update",source:{kind:"catalog",catalogId:chatEntry.id},effect:{kind:"all-projects"},via:"hub"})).toMatchObject({ok:true,packageId:chatEntry.id})
- const {readPackageLedgerStateV1}=await import("../src/main/ext-receipt-v2")
+ const {readPackageLedgerStateV1}=await import("../src/main/packages-store/queries")
  const state=readPackageLedgerStateV1(codepuppyGlobalRoot())
  if(!state.ok)throw Error(state.reason)
- const {computeInstalledGraphDigest}=await import("../src/main/ext-package-ledger-v3")
- const file=join(codepuppyGlobalRoot(),"installs.json")
- const bytes=await Bun.file(file).text()
- // Controlled variant of the real installed ledger: older native catalog graphs have no source annotation.
- const ledger=JSON.parse(bytes) as {packageGraphs:import("../src/main/ext-package-ledger-v3").PackageGraphV1[]}
- const graph=ledger.packageGraphs.find(graph=>graph.packageId===chatEntry.id)!
- delete graph.source
- graph.installedGraphDigest=computeInstalledGraphDigest(graph)
- await Bun.write(file,JSON.stringify(ledger))
- expect(readPackageLedgerStateV1(codepuppyGlobalRoot()).ok).toBe(true)
  try {
   for(const version of ["9999.0.0",undefined]) {
    catalogOverride={...currentCatalog,version:"9999.1.0",packages:[],entries:[{...chatEntry,version}]}
    expect(await handlers.get("ext-check-package-updates")!({sender:{id:1}},chatEntry.id)).toMatchObject([{packageId:chatEntry.id,status:"available",latest:version??"9999.1.0",upgrade:{kind:"catalog",catalogId:chatEntry.id}}])
   }
- }finally{catalogOverride=undefined;await Bun.write(file,bytes)}
+ }finally{catalogOverride=undefined}
 })

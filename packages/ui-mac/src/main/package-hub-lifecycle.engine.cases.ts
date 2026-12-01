@@ -1,3 +1,5 @@
+import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
+import { pluginSourceIdentity } from "./plugin-sources"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 import { ClientApi } from "../../../protocol/src/client"
@@ -55,6 +57,7 @@ let toolCalls = 0
 let runtimeInitializes = 0
 let cloudEndpoint: ReturnType<typeof Bun.serve> | undefined
 let root = ""
+let ledger: ReturnType<typeof import("../../test-component/package-store-fixture").packageStoreFixture>
 let initialPolicy = ""
 let echo: ReturnType<(typeof import("../../../core/test/fixture/mcp-echo"))["echoMcpHandler"]>
 const invoke = async (channel: string, ...args: unknown[]) => {
@@ -258,6 +261,7 @@ beforeAll(async () => {
       throw error
     }
   }
+  ledger = (await import("../../test-component/package-store-fixture")).packageStoreFixture(host.userData)
   main = registerExtIpcHandlers(
     host.userData,
     "dev",
@@ -285,6 +289,7 @@ beforeAll(async () => {
 afterAll(async () => {
   stopWatching?.()
   await running?.close()
+  await ledger?.close()
   model?.stop()
   await echo?.close()
   cloudEndpoint?.stop(true)
@@ -339,7 +344,7 @@ test("real Supabase package exposes both enabled generation skills", async () =>
   }, "installed Supabase skill read-back")
   expect(locationReloads).toBeGreaterThan(beforeReloads)
   expect(refreshes).toBe(beforeRefreshes)
-  const { readPackageLedgerStateV1 } = await import("./ext-receipt-v2")
+  const { readPackageLedgerStateV1 } = await import("./packages-store/queries")
   const installed = readPackageLedgerStateV1(root)
   expect(
     installed.ok &&
@@ -361,7 +366,7 @@ test("real Supabase package exposes both enabled generation skills", async () =>
 })
 
 test("real desktop package lifecycle asks twice, applies a busy switch, and removes runtime entries", async () => {
-  const { readPackageLedgerStateV1 } = await import("./ext-receipt-v2")
+  const { readPackageLedgerStateV1 } = await import("./packages-store/queries")
   const { policyStore, probe } = await import("../../test-component/codepuppy-engine")
   const githubTools = async () =>
     (await probe().ctx.tool.list()).filter(
@@ -444,14 +449,14 @@ test("real desktop package lifecycle asks twice, applies a busy switch, and remo
     ledger.ok &&
       ledger.records.filter((record) => record.kind === "skill").every((record) => record.desiredState === "enabled"),
   ).toBe(true)
-  expect(readFileSync(join(root, "codepuppy.jsonc"), "utf8").includes(TOKEN)).toBe(false)
+  expect(readFileSync(codepuppyBootstrap().paths.userConfig!, "utf8").includes(TOKEN)).toBe(false)
   expect(JSON.stringify(await invoke("ext-installed-packages")).includes(TOKEN)).toBe(false)
   expect(JSON.stringify(consoleLines).includes(TOKEN)).toBe(false)
   expect(refreshes).toBeGreaterThanOrEqual(refreshBeforeRemove)
 }, 180_000)
 
 test("all package skills leave and return to the callable inventory and disappear on removal", async () => {
-  const { readPackageLedgerStateV1 } = await import("./ext-receipt-v2")
+  const { readPackageLedgerStateV1 } = await import("./packages-store/queries")
   const before = readPackageLedgerStateV1(root)
   if (!before.ok || !before.packageGraphs.some((graph) => graph.packageId === "package:supabase"))
     await action("ext-install-package", "package:supabase")
@@ -535,58 +540,42 @@ test("package command switch withdraws and restores the real engine declaration"
 // Codex R1 #2(I-11,design v9 §5 第 3 步 / G-29):开启的持久写已发布「开」、窗口里建了一个 Location、随后配置写失败
 // 回滚 —— 经生产 IPC,失败结果同样请求收敛,那个 Location 最终为关。进程内引擎无法在 main 的同步写窗口里建 Location,
 // 所以窗口留下的状态由窗口自己会做的同一组生产账本写造出来(发布「开」→ 建 Location → 发布回滚,中间不收敛)。
-test("I-11 R1 #2: a Location built while a failed enable had published 'on' ends off once the production IPC failure converges", async () => {
-  const fs = await import("node:fs")
+test("a failed enable never publishes an intermediate state to existing or later Locations", async () => {
+  const { packagesStore } = await import("./packages-store/service")
+  const { installCustomMcp } = await import("./packages-store/custom")
+  const { installedPackages, findRecordV2 } = await import("./packages-store/queries")
+  const { setPackageState } = await import("./packages-store/packages")
   const { spyOn } = await import("bun:test")
-  const { findRecordV2, setDesiredStateV2, upsertRecordV2 } = await import("./ext-receipt-v2")
-  const { restoreMcpLeaf } = await import("./ext-config")
+  const { mkdirSync } = await import("node:fs")
   const { MCP_FIXTURE } = await import("../../test-component/codepuppy-engine")
   const name = "window-probe"
-  expect(restoreMcpLeaf(name, { type: "local", command: [process.execPath, MCP_FIXTURE], enabled: false }).ok).toBe(true)
-  expect(upsertRecordV2(root, {
-    id: `user:${name}`, name, kind: "mcp", environment: "dev", scope: { kind: "global" },
-    desiredState: "disabled", origin: "created", configKey: `mcp.${name}`, installedAt: "2026-11-18T00:00:00.000Z",
-  }).ok).toBe(true)
-  const later = join(sandbox.root, "window-location")
-  fs.mkdirSync(later, { recursive: true })
-  const at = (method: string, route: string, body?: unknown) => running!.fetch(new Request(`http://codepuppy-sidecar.invalid${route}`, {
-    method, headers: { "x-opencode-directory": encodeURIComponent(later), "content-type": "application/json" },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  }))
-  const statusInLater = async () => ((await (await at("GET", "/api/mcp")).json()).data as Array<{ name: string; status: { status: string } }>)
-    .find((entry) => entry.name === name)?.status.status
-  expect(setDesiredStateV2(root, "mcp", name, "enabled").ok).toBe(true)
-  await at("POST", "/api/session", { location: { directory: later }, model: { id: "m", providerID: "codepuppy" } })
-  await until(async () => (await statusInLater()) === "connected", "Location built inside the window connects")
-  expect(setDesiredStateV2(root, "mcp", name, "disabled").ok).toBe(true)
-  await Bun.sleep(500)
-  expect(await statusInLater()).toBe("connected")
-  // Production IPC: enable → ledger and allow-set publish "on" → the config write fails → ledger rolled back to off.
-  const rename = fs.renameSync
+  expect(await installCustomMcp(host.userData, name, { type: "local", command: [process.execPath, MCP_FIXTURE] }, [])).toMatchObject({ ok: true })
+  const pkg = installedPackages().find(pkg => pkg.entries.some(item => item.hostName === name))!
+  await setPackageState(packagesStore(), host.userData, pkg.manifest.id, "global", false)
+  const snapshot = readFileSync(ledger.paths.runtimeSnapshot, "utf8")
+  const original = ledger.store.mutate.bind(ledger.store)
   let failed = 0
-  const failing = spyOn(fs, "renameSync").mockImplementation((from, to) => {
-    if (String(to) === join(root, "codepuppy.jsonc") && failed++ === 0) throw new Error("injected config write failure")
-    return rename(from, to)
-  })
-  let result: unknown
-  try {
-    result = await invoke("ext-set-install-state", { type: "mcp", name, scope: "global", state: "enabled" })
-  } finally {
-    failing.mockRestore()
-  }
+  const failure = spyOn(ledger.store, "mutate").mockImplementation((op, prepare, commit) => original(op, prepare, (db, staged) => { commit(db, staged); failed++; throw Error("injected atomic state failure") }))
+  try { expect(await invoke("ext-set-install-state", { type: "mcp", name, scope: "global", state: "enabled" })).toMatchObject({ ok: false }) } finally { failure.mockRestore() }
   expect(failed).toBe(1)
-  expect(result).toMatchObject({ ok: false })
   expect(findRecordV2(root, "mcp", name)?.desiredState).toBe("disabled")
-  await until(async () => (await statusInLater()) === "disabled", "the window's Location converged off after the failed write")
+  expect(readFileSync(ledger.paths.runtimeSnapshot, "utf8")).toBe(snapshot)
+  const later = join(sandbox.root, "window-location")
+  mkdirSync(later, { recursive: true })
+  await running!.fetch(new Request("http://codepuppy-sidecar.invalid/api/mcp", { headers: { "x-opencode-directory": encodeURIComponent(later) } }))
+  main.codepuppySidecar.receive({ type: "codepuppy.package.location.ready", directory: later }, () => {}, unexpectedSidecarCall, unexpectedSidecarCall)
+  await until(async () => {
+    const response = await running!.fetch(new Request("http://codepuppy-sidecar.invalid/api/mcp", { headers: { "x-opencode-directory": encodeURIComponent(later) } }))
+    return ((await response.json()).data as { name: string; status: { status: string } }[]).find(item => item.name === name)?.status.status === "disabled"
+  }, "later Location observes only the committed disabled state")
 }, 120_000)
-
 
 // Real pinned Grafana declarations/options; only its Docker executable is replaced with our local echo process.
 test("cold engine generations bind plugin MCP ROOT options secrets and DATA only after ready", async () => {
   const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
-  const { convertPluginTree } = await import("../shared/host-extension-package-contract/plugin-conversion.mjs")
+  const { convertPluginTree } = await import("@codepuppy/kernel")
   const { pluginRuntimeIdentity } = await import("./plugin-sources")
-  const { readPackageLedgerStateV1 } = await import("./ext-receipt-v2")
+  const { readPackageLedgerStateV1 } = await import("./packages-store/queries")
   const { installedPluginDescription } = await import("./plugin-package-config")
   const { readMcpLeafStrict } = await import("./ext-config")
   const { MCP_FIXTURE } = await import("../../test-component/codepuppy-engine")
@@ -600,7 +589,7 @@ test("cold engine generations bind plugin MCP ROOT options secrets and DATA only
     ".mcp.json": JSON.stringify({ ...definition, mcpServers: { grafana: { ...definition.mcpServers.grafana, command: process.execPath, args: ["${CLAUDE_PLUGIN_ROOT}/echo.mjs"] } } }),
     "echo.mjs": `import {writeFileSync} from 'node:fs';writeFileSync(${JSON.stringify(output)},JSON.stringify({root:process.env.CLAUDE_PLUGIN_ROOT,data:process.env.CLAUDE_PLUGIN_DATA,url:process.env.GRAFANA_URL,token:process.env.GRAFANA_SERVICE_ACCOUNT_TOKEN}));await import(${JSON.stringify(pathToFileURL(MCP_FIXTURE).href)});`,
   })
-  const converted = await convertPluginTree(capture)
+  const converted = await convertPluginTree(capture, pluginSourceIdentity(capture.source))
   main.pluginSources.convertCandidate = async () => ({ ok: true, ...converted, capture, runtimeIdentity: pluginRuntimeIdentity(converted.package) })
   // gated write channels return unknown; this one is the source installer's outcome.
   const installed = (await main.installFromSource({ requestId: "cold_grafana", source: { kind: "candidate", candidateId: "captured_grafana" }, effect: { kind: "all-projects" }, via: "chat" })) as InstallOutcomeV1
@@ -617,10 +606,11 @@ test("cold engine generations bind plugin MCP ROOT options secrets and DATA only
   expect(await invoke("ext-save-package-secrets", { packageId: graph.packageId, options: { grafana_url: "https://grafana.example.invalid", grafana_service_account_token: TOKEN } })).toMatchObject({ ok: true })
   await until(async () => await mcpStatus(name) === "connected", "initial bound plugin MCP")
   const definitionBefore = readMcpLeafStrict(name)
-  expect(definitionBefore).toMatchObject({ ok: true, value: { command: [process.execPath, "${CLAUDE_PLUGIN_ROOT}/echo.mjs"] } })
+  expect(definitionBefore).toMatchObject({ ok: true, value: { command: [process.execPath, join(installedPluginDescription(root, graph)!.pluginRoot, "echo.mjs")] } })
   // A new main has no install/reload request in flight. Attaching the freshly ready engine is the only activation trigger.
   const { registerExtIpcHandlers } = await import("./ext-ipc")
   detachSidecar?.("cold main")
+  ledger = (await import("../../test-component/package-store-fixture")).packageStoreFixture(host.userData)
   main = registerExtIpcHandlers(host.userData, "dev", async () => ({ url: running!.url, username: "opencode", password: "cp-hub-lifecycle" }), sandbox.home, { stop: async () => { await running?.close() }, refresh: () => refreshEngine() }, async () => undefined)
   await main.ledgerReady
   beforeReady = async () => {
@@ -641,9 +631,9 @@ async function installLocationPluginFixture(requestId: string, environment: Reco
   const { publishPluginDataHome } = await import("./plugin-package-data")
   publishPluginDataHome(sandbox.data)
   const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
-  const { convertPluginTree } = await import("../shared/host-extension-package-contract/plugin-conversion.mjs")
+  const { convertPluginTree } = await import("@codepuppy/kernel")
   const { pluginRuntimeIdentity } = await import("./plugin-sources")
-  const { readPackageLedgerStateV1 } = await import("./ext-receipt-v2")
+  const { readPackageLedgerStateV1 } = await import("./packages-store/queries")
   const { MCP_FIXTURE } = await import("../../test-component/codepuppy-engine")
   const original = await captureStandardFixture("claude:grafana-mcp")
   const definition = JSON.parse(new TextDecoder().decode(await original.readFile(".mcp.json")))
@@ -652,7 +642,7 @@ async function installLocationPluginFixture(requestId: string, environment: Reco
     ".mcp.json": JSON.stringify({ ...definition, mcpServers: { grafana: { ...definition.mcpServers.grafana, env: { ...definition.mcpServers.grafana.env, ...environment }, command: process.execPath, args: ["${CLAUDE_PLUGIN_ROOT}/echo.mjs"] } } }),
     "echo.mjs": `await import(${JSON.stringify(pathToFileURL(MCP_FIXTURE).href)});`,
   })
-  const converted = await convertPluginTree(capture)
+  const converted = await convertPluginTree(capture, pluginSourceIdentity(capture.source))
   main.pluginSources.convertCandidate = async () => ({ ok: true, ...converted, capture, runtimeIdentity: pluginRuntimeIdentity(converted.package) })
   // gated write channels return unknown; this one is the source installer's outcome.
   const installed = (await main.installFromSource({ requestId, source: { kind: "candidate", candidateId: requestId }, effect: { kind: "all-projects" }, via: "chat" })) as InstallOutcomeV1
@@ -688,10 +678,10 @@ test("plugin MCP remains connected after a skills-only package reload", async ()
   let skills: string | undefined
   try {
     const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
-    const { convertPluginTree } = await import("../shared/host-extension-package-contract/plugin-conversion.mjs")
+    const { convertPluginTree } = await import("@codepuppy/kernel")
     const { pluginRuntimeIdentity } = await import("./plugin-sources")
     const capture = await captureStandardFixture("codex:temporal")
-    const converted = await convertPluginTree(capture)
+    const converted = await convertPluginTree(capture, pluginSourceIdentity(capture.source))
     expect(converted.package.entries.some(entry => entry.kind === "mcp")).toBe(false)
     main.pluginSources.convertCandidate = async () => ({ ok: true, ...converted, capture, runtimeIdentity: pluginRuntimeIdentity(converted.package) })
     const before = reloadRequests.length

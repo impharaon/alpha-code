@@ -27,7 +27,7 @@ import { credentialLayout, customProviderSecretName, secretFilePath } from "./co
 import { writeMcpSecretVersioned } from "./codepuppy-mcp-secrets"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
 import { engineModelsPath, explicitConfigPath, writeEngineConfigForFork } from "./engine-explicit-config"
-import { upsertRecordV2 } from "./ext-receipt-v2"
+import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 import { injectCodePuppyConfig } from "./codepuppy-config-injection"
 
 type Arm = "production" | "tools" | "control" | "widen" | "notable"
@@ -112,8 +112,9 @@ async function machine() {
   const home = sandbox.home
   const roots = resolveEngineRoots(process.env, home)
   const userData = path.join(sandbox.root, `${NAME}-userdata`)
-  const stateRoot = path.join(sandbox.root, `${NAME}-state`, "codepuppy-state")
-  const globalRoot = path.join(stateRoot, "env", "dev")
+  const ledger = packageStoreFixture(userData)
+  const stateRoot = ledger.paths.state
+  const globalRoot = ledger.paths.engine
   fs.mkdirSync(globalRoot, { recursive: true })
   // O2:官方连接器运行期目录与生产同形 —— 一个「系统临时目录」下的 codepuppy-connectors-<uid>-<hash>(真实路径)。这个临时目录建在本机真实
   // 系统临时目录(W12 之内、可写)里、不在 userData 的上级链上(生产里 T 与 ~/Library 也不在一条链上),所以把它整个改名搬走只有 C1 的上级目录块拦
@@ -131,17 +132,14 @@ async function machine() {
   const alphaRef = connectorRef("alpha", FAKE.connector)
   const betaRef = connectorRef("beta", FAKE.beta)
   const leaf = (ref: string, extra: Record<string, string> = {}, enabled = true) => ({
-    type: "local", command: [process.execPath, DUMP_FIXTURE], ...(enabled ? {} : { enabled: false }),
+    type: "local" as const, command: [process.execPath, DUMP_FIXTURE], ...(enabled ? {} : { enabled: false }),
     environment: { TOKEN: ref, ...extra, CODEPUPPY_ENV_DUMP: dump, CODEPUPPY_ENV_DUMP_VARS: ["TOKEN", ...Object.keys(extra)].join(",") },
   })
   const platformKey = secretFilePath(userData, "CODEPUPPY_API_KEY")
   // the runtime BYOK flow: a custom provider whose key is not stored yet (its key arrives at run time through main); its own address
   // (the platform header hook treats a provider whose baseURL equals the platform's as the platform)
   writeCustomProviderTruth(path.join(stateRoot, "custom-providers", "dev.json"), [{ id: "scfbyok", name: "scfbyok", compat: "openai", baseURL: `${baseURL.replace(/\/v1$/, "")}/byok/v1`, models: ["m"] }], writeLayerFile)
-  for (const [server, desiredState] of [["alpha", "enabled"], ["beta", "disabled"]] as const) {
-    const written = upsertRecordV2(globalRoot, { id: `user:${server}`, name: server, kind: "mcp", environment: "dev", scope: { kind: "global" }, desiredState, origin: "created", configKey: `mcp.${server}`, installedAt: "2026-11-20T00:00:00.000Z" })
-    if (!written.ok) throw Error(written.reason)
-  }
+  for (const [server, desiredState, ref] of [["alpha", "enabled", alphaRef], ["beta", "disabled", betaRef]] as const) await seedInstalledPackage({ id: `user:${server}`, kind: "mcp", name: server, desiredState, leaf: leaf(ref) }, userData)
   const host = codepuppyEngine({
     sandbox, name: NAME, modelBaseURL: baseURL,
     mcp: {

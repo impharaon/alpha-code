@@ -25,20 +25,12 @@ packages/ext/src/secret-mask.ts	open	staging	W4
 packages/ext/src/secret-mask.ts	unlink	staging	W4
 packages/ext/src/secret-spool.ts	open	file	W4
 packages/ext/src/secret-spool.ts	unlink	file	W4
-packages/ui-mac/src/main/catalog-channels.ts	mkdirSync	userDataPath	W3
-packages/ui-mac/src/main/codepuppy-installs.ts	mkdirSync	root	main-only
-packages/ui-mac/src/main/codepuppy-installs.ts	renameSync	file	main-only
 packages/ui-mac/src/main/codepuppy-live-allowlist.ts	mkdirSync	userDataPath	W3
 packages/ui-mac/src/main/codepuppy-secret-files.ts	chmodSync	dir	main-only
 packages/ui-mac/src/main/codepuppy-secret-files.ts	mkdirSync	dir	main-only
 packages/ui-mac/src/main/codepuppy-secret-files.ts	openSync	file	main-only
 packages/ui-mac/src/main/codepuppy-secret-files.ts	rmSync	file	main-only
 packages/ui-mac/src/main/codepuppy-secret-files.ts	rmSync	path.join(dir, leftover)	main-only
-packages/ui-mac/src/main/codepuppy-workdir.ts	mkdirSync	artifactsDir	W1
-packages/ui-mac/src/main/codepuppy-workdir.ts	mkdirSync	dir	W1
-packages/ui-mac/src/main/codepuppy-workdir.ts	mkdirSync	root	W1
-packages/ui-mac/src/main/codepuppy-workdir.ts	renameSync	tmp	W1
-packages/ui-mac/src/main/codepuppy-workdir.ts	writeFileSync	tmp	W1
 packages/ui-mac/src/main/ext-atomic-fs.ts	mkdirSync	dir	arg
 packages/ui-mac/src/main/ext-atomic-fs.ts	mkdirSync	path.dirname(to)	arg
 packages/ui-mac/src/main/ext-atomic-fs.ts	openSync	dir	arg
@@ -46,15 +38,10 @@ packages/ui-mac/src/main/ext-atomic-fs.ts	openSync	file	arg
 packages/ui-mac/src/main/ext-atomic-fs.ts	renameSync	from	arg
 packages/ui-mac/src/main/ext-atomic-fs.ts	renameSync	tmp	arg
 packages/ui-mac/src/main/ext-atomic-fs.ts	writeFileSync	tmp	arg
-packages/ui-mac/src/main/ext-receipt-v2.ts	mkdirSync	root	main-only
-packages/ui-mac/src/main/ext-receipt-v2.ts	renameSync	file	main-only
-packages/ui-mac/src/main/ext-receipt-v2.ts	unlinkSync	file	main-only
-packages/ui-mac/src/main/ext-receipt-v2.ts	writeFileSync	evidence	main-only
 packages/ui-mac/src/main/layer-file.ts	chmodSync	dir	arg
 packages/ui-mac/src/main/layer-file.ts	chmodSync	file	arg
 packages/ui-mac/src/main/layer-file.ts	mkdirSync	dirname(file)	arg
 packages/ui-mac/src/main/process-fence-apply.ts	rmSync	p	W3
 packages/ui-mac/src/main/process-fence-apply.ts	writeFileSync	p	W3
-packages/ui-mac/src/main/remote-catalog.ts	mkdirSync	userDataPath	W3
 packages/ui-mac/src/main/workspace-write-probe.ts	rmSync	p	W1
 packages/ui-mac/src/main/workspace-write-probe.ts	writeFileSync	p	W1

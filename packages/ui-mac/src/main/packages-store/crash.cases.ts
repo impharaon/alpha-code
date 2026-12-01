@@ -13,7 +13,7 @@ const crash = (at: string) => { if (phase === at) process.kill(process.pid, "SIG
 const bytes = new TextEncoder().encode("package transaction fixture\n")
 const tree: TreeNode[] = [{ kind: "file", path: "program", mode: 0o755, bytes: bytes.length, digest: `sha256:${sha256Hex(bytes)}` }]
 let installations = 0
-const store = openPackagesStore({ userDataPath: root,
+const store = openPackagesStore({ userDataPath: root, pluginDataHome: join(root, "engine-data"),
   credentialPush: async () => { crash("commit"); if (installations === 2) crash("reinstall") },
   runtimeSnapshot: (db) => {
     if (!db.prepare("SELECT * FROM packages").get()) return

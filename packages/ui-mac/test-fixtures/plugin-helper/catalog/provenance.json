@@ -25,6 +25,12 @@
       "url": "https://codepuppy.cn/catalog/assets/mcp.github-official/1.0.0/codepuppy-package/0a91f683ab6ccafba2b9480a14c5557b5990937c176a27203f434d02a0883222.json",
       "bytes": 433,
       "sha256": "0a91f683ab6ccafba2b9480a14c5557b5990937c176a27203f434d02a0883222"
+    },
+    {
+      "path": "package-dbhub-readonly.json",
+      "url": "https://codepuppy.cn/catalog/assets/mcp.dbhub-readonly/1.0.0/codepuppy-package/10ad6f34ca4d8d9684134847dac47ebb9bba8f9e52cf415a8fd5382e699fd32d.json",
+      "bytes": 317,
+      "sha256": "10ad6f34ca4d8d9684134847dac47ebb9bba8f9e52cf415a8fd5382e699fd32d"
     }
   ]
 }

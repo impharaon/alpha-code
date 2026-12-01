@@ -75,7 +75,12 @@ describe("AC4① 第三方不可注册顶级路由(真源:上游冻结路由树 
 describe("AC4② 扩展不可读/不可触其它命名空间设置(ext-config 单叶纪律)", () => {
   test("persistMcp/removeMcp 只触 mcp[<name>] 单叶:其它叶与外部顶键逐字节保留;敌意名先验拒绝;configHealth 零内容泄漏", async () => {
     const os = await import("node:os")
-    const { persistMcp, removeMcp, configHealth } = await import("./ext-config")
+    const { configHealth } = await import("./ext-config")
+    const { packageStoreFixture } = await import("../../test-component/package-store-fixture")
+    const { installCustomMcp } = await import("./packages-store/custom")
+    const { installedPackages } = await import("./packages-store/queries")
+    const { uninstallPackage } = await import("./packages-store/packages")
+    const { packageEngineDocument } = await import("./packages-store/projections")
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ext-gov-boundaries-"))
     const prev = {
       cfg: process.env.OPENCODE_CONFIG_DIR,
@@ -85,38 +90,27 @@ describe("AC4② 扩展不可读/不可触其它命名空间设置(ext-config �
     process.env.OPENCODE_CONFIG_DIR = path.join(tmp, "xdg")
     configureMainEngineStorage(path.join(tmp, "xdg"), path.join(tmp, "xdg"))
     process.env.CODEPUPPY_OPENCODE_HOME = path.join(tmp, "home")
-    process.env.CODEPUPPY_GLOBAL_DIR = path.join(tmp, "alpha")
+    const ledger = packageStoreFixture(tmp)
     try {
-      // 预置「其它命名空间」:另一个 mcp 叶 + 一个携密顶键(合法 V1 键之外的内容不需要 —— 这里
-      // 用 mcp.other 的 environment 值当「邻居的秘密」)。
-      expect(
-        persistMcp("other", {
-          type: "local",
-          command: ["npx", "other-mcp"],
-          environment: { OTHER_SECRET: "s3cr3t-neighbor" },
-        }).ok,
-      ).toBe(true)
-      const cfgPath = path.join(tmp, "alpha", "codepuppy.jsonc")
-      const otherLeafBefore = (JSON.parse(fs.readFileSync(cfgPath, "utf8")) as { mcp: Record<string, unknown> }).mcp
-        .other
-
-      // 安装/卸载另一个名字,邻居叶逐字节(结构)不变。
-      expect(persistMcp("mine", { type: "local", command: ["npx", "my-mcp"] }).ok).toBe(true)
-      expect(removeMcp("mine").ok).toBe(true)
-      const after = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as { mcp: Record<string, unknown> }
-      expect(after.mcp.other).toEqual(otherLeafBefore)
-      expect(after.mcp.mine).toBeUndefined()
-
-      // 敌意名(遍历/原型链)在任何磁盘 I/O 之前拒绝 —— 名字不是路径通道。
-      for (const evil of ["__proto__", "../escape", "a/b", "mcp[other]", ""]) {
-        expect(persistMcp(evil, { type: "local", command: ["npx", "x"] }).ok).toBe(false)
-      }
-
+      const user = '{"commands":{"owner":{"template":"keep"}}}\n'
+      fs.writeFileSync(ledger.paths.config, user)
+      expect((await installCustomMcp(tmp, "other", { type: "local", command: ["npx", "other-mcp"], environment: { OTHER_SECRET: "s3cr3t-neighbor" } }, ["OTHER_SECRET"])).ok).toBe(true)
+      const before = packageEngineDocument(tmp, "global") as { mcp: { servers: Record<string, unknown> } }
+      const otherLeafBefore = before.mcp.servers.other
+      expect((await installCustomMcp(tmp, "mine", { type: "local", command: ["npx", "my-mcp"] }, [])).ok).toBe(true)
+      const mine = installedPackages().find(pkg => pkg.manifest.name === "mine")!
+      await uninstallPackage(ledger.store, mine.manifest.id, "global")
+      const after = packageEngineDocument(tmp, "global") as { mcp: { servers: Record<string, unknown> } }
+      expect(after.mcp.servers.other).toEqual(otherLeafBefore)
+      expect(after.mcp.servers.mine).toBeUndefined()
+      expect(fs.readFileSync(ledger.paths.config, "utf8")).toBe(user)
+      for (const evil of ["__proto__", "../escape", "a/b", "mcp[other]", ""]) expect((await installCustomMcp(tmp, evil, { type: "local", command: ["npx", "x"] }, [])).ok).toBe(false)
       // renderer/扩展可达的唯一「读设置」面 configHealth:只回健康摘要,绝不携带配置内容/邻居值。
       const health = configHealth(checkEngineConfigDocument)
       expect(JSON.stringify(health)).not.toContain("s3cr3t-neighbor")
       expect(Object.keys(health).every((k) => ["broken", "reason", "path"].includes(k))).toBe(true)
     } finally {
+      await ledger.close()
       if (prev.cfg === undefined) delete process.env.OPENCODE_CONFIG_DIR
       else process.env.OPENCODE_CONFIG_DIR = prev.cfg
       if (prev.home === undefined) delete process.env.CODEPUPPY_OPENCODE_HOME

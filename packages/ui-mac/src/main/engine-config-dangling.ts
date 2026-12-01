@@ -14,7 +14,7 @@ import {
   resolveMcpRefPath,
   type PathIdentity,
 } from "./codepuppy-mcp-secrets"
-import { codepuppyGlobalRoot } from "./codepuppy-installs"
+import { codepuppyGlobalRoot } from "./engine-config-truth"
 import { CODEPUPPY_CONFIG_TOP_KEYS } from "./engine-config-truth"
 import {
   mcpPluginTargetPath,

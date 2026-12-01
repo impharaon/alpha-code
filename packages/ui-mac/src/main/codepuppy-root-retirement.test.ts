@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { __resetCodePuppyEnvironmentForTests, initCodePuppyEnvironment } from "./codepuppy-environment"
-import { reconcileEngineConfigTruth } from "./engine-config-truth-boot"
+
 import { resolveProjectCodePuppyRoot } from "./codepuppy-workdir"
 import { projectDirectoryIdentity } from "../../../ext/src/project-config"
 
@@ -52,9 +52,8 @@ describe("retired global-root operational ratchet", () => {
       expect(resolveProjectCodePuppyRoot(alias, home).status).toBe("retired-home")
       expect(projectDirectoryIdentity(alias, home).status).toBe("retired-home")
 
-      const reconciled = reconcileEngineConfigTruth(undefined, { retiredHomeDir: home })
-      expect(reconciled.skipped).toBe(true)
-      expect(readdirSync(opencode)).toEqual([])
+      expect(readdirSync(opencode)).toEqual(["skills"])
+      expect(readlinkSync(join(opencode, "skills"))).toBe(join(retired, "skills"))
       expect(readFileSync(join(retired, "sentinel"), "utf8")).toBe("untouched")
       expect(readFileSync(join(retired, "skills", "sentinel.txt"), "utf8")).toBe("skill untouched")
       expect(readdirSync(retired).sort()).toEqual(["sentinel", "skills"])

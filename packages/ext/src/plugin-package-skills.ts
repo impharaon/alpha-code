@@ -1,4 +1,4 @@
-import { pluginDataDirectory, publicPluginOption } from "../../ui-mac/src/shared/installed-plugin-settings"
+import { pluginDataDirectory, publicPluginOption, runtimePackageSettings } from "../../ui-mac/src/shared/installed-plugin-settings"
 import { packageKey } from "../../ui-mac/src/shared/package-key"
 import { readRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import { join } from "node:path"
@@ -6,12 +6,12 @@ import { join } from "node:path"
 export const PLUGIN_STORE_KEY = /^bundle--[a-f0-9]{32}$/
 
 export function allInstalledPluginPackages(root: string) {
-  return (readRuntimeSnapshot(root)?.packages ?? []).filter(pkg => pkg.entries.some(item => item.enabled && !item.tripped)).map(pkg => ({
+  return (readRuntimeSnapshot(root)?.packages ?? []).filter(pkg => pkg.entries.length === 0 || pkg.entries.some(item => item.enabled && !item.tripped)).map(pkg => ({
     key: "bundle--" + packageKey(pkg.scope === "global" ? "global" : "project", pkg.scope === "global" ? "" : pkg.scope.scopeKey, pkg.packageId),
     pluginRoot: pkg.packageRoot, manifestDigest: pkg.manifestDigest, scope: pkg.scope,
     description: { id: pkg.packageId, provider: pkg.provider, name: pkg.name, entries: pkg.entries.filter(item => item.enabled && !item.tripped).map(item => item.entry), secrets: pkg.secrets, options: pkg.optionDefs, defaults: pkg.defaults },
     hostNames: Object.fromEntries(pkg.entries.flatMap(item => item.hostName ? [[item.entry.id, item.hostName]] : [])),
-    settings: { packageId: pkg.packageId, dataHome: pkg.pluginData, values: pkg.options, secretRefs: pkg.secretRefs, versions: {}, mcpVersions: pkg.mcpVersions ?? {} },
+    settings: runtimePackageSettings(pkg),
   }))
 }
 export function installedPluginPackage(root: string, key: string) {

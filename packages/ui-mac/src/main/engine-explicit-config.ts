@@ -1,6 +1,7 @@
 import { explicitConfigPath, engineModelsPath, disabledPackageComponents } from "./engine-config-inputs"
 export { explicitConfigPath, engineModelsPath, disabledPackageComponents } from "./engine-config-inputs"
 import { platformLimits } from "./platform-config"
+import { desktopUserDataPath } from "./user-data-path"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 // Main owns the G4 factory document, explicit user last-good, identity/behavior and models base.
@@ -154,7 +155,7 @@ export function watchExplicitSources(input: {
     timer = setTimeout(refresh, 100)
   }
   const watchers: fs.FSWatcher[] = []
-  const sources = [input.userConfig, layoutPaths(path.resolve(path.dirname(input.userFile), "../..")).customProviders].filter((file): file is string => !!file)
+  const sources = [input.userConfig, layoutPaths(desktopUserDataPath()).customProviders].filter((file): file is string => !!file)
   for (const parent of new Set(sources.map(file => path.dirname(file)))) {
     try {
       const watcher = fs.watch(parent, (_event, name) => {

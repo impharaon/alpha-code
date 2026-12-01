@@ -1,3 +1,5 @@
+import { layoutPaths } from "./user-data-layout"
+import { initCodePuppyEnvironment } from "./codepuppy-environment"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 // `#840` 的引擎读,在 OpenCode 2 上(`#1662`:v1 的 `packages/opencode/src/index.ts serve` + `GET /command` 随换代删除)。
@@ -16,7 +18,7 @@ import { buildEngineServerOptions } from "./engine-server-options"
 import { withEngineAuthorization } from "./engine-authorization"
 import { injectCodePuppyConfig } from "./codepuppy-config-injection"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
-import { publishMainBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import type { EngineFetch } from "./in-process-engine"
 import { engineProjectTrust } from "./engine-project-trust"
 
@@ -39,10 +41,11 @@ afterAll(async () => {
 })
 
 test(`#840 engine read on OpenCode 2: the package command is ${EXPECT}`, async () => {
-  process.env.CODEPUPPY_GLOBAL_DIR = GLOBAL_DIR
-  const userData = path.join(sandbox.root, "user-data")
+  delete process.env.CODEPUPPY_GLOBAL_DIR
+  const userData = process.env.CP840_USER_DATA!
   fs.mkdirSync(userData, { recursive: true })
-  publishMainBootstrap({ userData }) // sidecar 在注入之前发布启动文档(`#1698`)
+  initCodePuppyEnvironment({ userDataPath: userData, isPackaged: false, channel: "dev", appDataDir: userData })
+  publishTestBootstrap({ userData, userConfig: layoutPaths(userData).config, globalRoot: GLOBAL_DIR!, runtimeSnapshot: path.join(GLOBAL_DIR!, "runtime-snapshot.json") }) // sidecar 在注入之前发布启动文档(`#1698`)
   writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument) // main 在 fork 前写显式文件(SPEC-engine-config-fence BR-03)
   const injection = injectCodePuppyConfig(userData, undefined, "stable", codepuppyBootstrap().paths.userConfig ?? null)
   const { startEngine } = await import("../../engine/engine-embed")

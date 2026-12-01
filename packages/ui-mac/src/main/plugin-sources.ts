@@ -2,15 +2,14 @@ import { createHash, randomUUID } from "node:crypto"
 import { posix, join } from "node:path"
 import { readdir, lstat, readFile, readlink } from "node:fs/promises"
 import { gunzip } from "node:zlib"
-import { readMarketplace, convertPluginTree, convertMcpServerDefinition, PLUGIN_NPM_REGISTRY } from "../shared/host-extension-package-contract/plugin-conversion.mjs"
-import type { Capture, CommandPluginSource, Json, LinkedNode, MarketplaceEntry, Source, TreeNode, PluginPackage, Text } from "../shared/host-extension-package-contract/plugin-conversion"
-import { canonicalPluginJson, pluginRelativePath } from "../shared/host-extension-package-contract/plugin-package"
+import { readMarketplace, convertPluginTree, convertMcpServerDefinition, PLUGIN_NPM_REGISTRY } from "@codepuppy/kernel"
+import type { Capture, CommandPluginSource, Json, LinkedNode, MarketplaceEntry, Source, TreeNode, PluginPackageV2, Text } from "@codepuppy/kernel"
+import { canonicalJson, pluginRelativePath } from "@codepuppy/kernel"
 import type { CommandSourceBinding } from "../shared/installed-plugin-package"
 import { sourceCommandFailure } from "../shared/plugin-install"
 
 import type { PackageGraphAnnotationsV1 } from "../shared/plugin-install"
-import type { PackageAcceptedFactsV1 } from "./package-installability"
-import { SKILL_MD_PATH } from "../shared/host-extension-package-contract/decoder"
+
 import { PLUGIN_SOURCE_REQUEST_TIMEOUT_MS, PLUGIN_SOURCE_DEADLINE_MS } from "../shared/plugin-source-timing"
 import { CODEPUPPY_GITHUB_RELAY_HOST } from "../shared/codepuppy-config"
 
@@ -62,8 +61,14 @@ export type PreparePluginSourceInputV1 = { kind: "folder" } | { kind: "git"; url
 export type PreparePluginSourceResultV1 = { ok: true; prepared: PreparedPluginSourceV1 } | { ok: false; detail: string; canceled?: true }
 
 type SourceFailure = { ok: false; code: "unknown-id" | "source-unreachable" | "source-changed"; detail: string }
+type PluginPackage = PluginPackageV2
+
+export function pluginSourceIdentity(source: Source, publisher?: CandidateV1["publisher"]) {
+  return { id: "local:" + createHash("sha256").update(JSON.stringify(source)).digest("hex").slice(0, 32), ownership: { authored: publisher?.kind === "github" ? "github:" + publisher.account : publisher?.kind === "domain" ? "domain:" + publisher.domain : source.repository ?? source.locator, curated: false, distributed: "third-party" as const, supportTier: "community" as const } }
+}
+
 type ConvertedCandidate = Awaited<ReturnType<typeof convertPluginTree>> & { ok: true; capture: Capture; runtimeIdentity: string | undefined; publisher?: CandidateV1["publisher"]; commandSource?: Omit<CommandSourceBinding, "identity"> }
-type CatalogContents = Pick<PackageAcceptedFactsV1, "envelope"> & { components: readonly Pick<PackageAcceptedFactsV1["components"][number], "payload">[] }
+type CatalogContents = PluginPackageV2
 type CatalogComparison = { catalogId: string; packageId: string; version: string; runtimeIdentity: string }
 
 /** One instance per main-process run; only this owner mints candidate IDs and retains fetched bytes. */
@@ -348,12 +353,13 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
     const pending = (async (): Promise<ConvertedCandidate | SourceFailure> => {
       const captured = await captureCandidate(candidateId)
       if (!captured.ok) return captured
-      const converted = captured.capture.source.kind === "mcp-registry"
-        ? { ...convertMcpServerDefinition(JSON.parse(new TextDecoder().decode(await captured.capture.readFile("server.json"))), captured.capture.source), replacements: new Map<string, Uint8Array>() }
-        : await convertPluginTree(captured.capture)
       const selected = [...candidates.values()].find((entry) => entry.candidate.id === candidateId)
-      if (selected?.kind === "captured") selected.candidate.displayName = converted.package.name
       const publisher = selected && selected.kind !== "captured" ? selected.candidate.publisher : undefined
+      const identity = pluginSourceIdentity(captured.capture.source, publisher)
+      const converted = captured.capture.source.kind === "mcp-registry"
+        ? convertMcpServerDefinition(JSON.parse(new TextDecoder().decode(await captured.capture.readFile("server.json"))), captured.capture.source, identity)
+        : await convertPluginTree(captured.capture, identity)
+      if (selected?.kind === "captured") selected.candidate.displayName = converted.package.name
       const commandSource = commandBindings.get(captured.capture)
       return { ok: true, capture: captured.capture, ...converted, runtimeIdentity: pluginRuntimeIdentity(converted.package), ...(publisher ? { publisher } : {}), ...(commandSource ? { commandSource } : {}) }
     })().catch((): SourceFailure => ({ ok: false, code: "source-unreachable", detail: "Selected source could not be converted" }))
@@ -374,29 +380,9 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         if (known) return known
         const pending = (async () => {
           const facts = await deps.catalogPackage?.(row.id, row.upstream.version)
-          if (!facts || (row.upstream.version && facts.envelope.prelude.version !== row.upstream.version)) return
-          const mcps: (McpIdentity | undefined)[] = []
-          const skills: string[] = []
-          for (const component of facts.components) {
-            const payload = component.payload
-            if (payload.schema === "codepuppy.host-extension-package.payload.mcp-remote.v1") mcps.push(["http", payload.behavior.url, Object.keys(payload.behavior.headersTemplate)])
-            if (payload.schema === "codepuppy.host-extension-package.payload.mcp-local.v1") {
-              const command = stdioIdentity(payload.behavior.command.map((token) => [token]))
-              mcps.push(command ? ["stdio", command, []] : undefined)
-            }
-            if (payload.schema !== "codepuppy.host-extension-package.payload.skill.v1") continue
-            const file = payload.behavior.files.find((file) => file.path === SKILL_MD_PATH)
-            if (!file) throw new SourceError("format", "Catalog skill entry is missing")
-            const bytes = await get(file.url)
-            const digest = createHash("sha256").update(bytes).digest("hex")
-            if (digest !== file.sha256 || bytes.length !== file.bytes) throw new SourceError("format", "Catalog skill integrity does not match")
-            const converted = await convertPluginTree({ source: { kind: "listing", locator: file.url }, materialization: "copy", nodes: [{ kind: "file", path: SKILL_MD_PATH, mode: 0o644, bytes: bytes.length, digest: `sha256:${digest}` }], readFile: async () => bytes })
-            const skill = converted.package.entries.find((entry) => entry.kind === "skill")
-            if (!skill) throw new SourceError("format", "Catalog skill definition is invalid")
-            skills.push(skill.sourceName)
-          }
-          const runtimeIdentity = identity(row.name, mcps, skills)
-          return runtimeIdentity ? { catalogId: row.id, packageId: facts.envelope.prelude.packageId, version: facts.envelope.prelude.version, runtimeIdentity } : undefined
+          if (!facts || row.upstream.version && facts.version !== row.upstream.version) return
+          const runtimeIdentity = pluginRuntimeIdentity(facts)
+          return runtimeIdentity ? { catalogId: row.id, packageId: facts.id, version: facts.version ?? "", runtimeIdentity } : undefined
         })().catch(() => { catalogIdentities.delete(key); return undefined })
         if (row.upstream.version) catalogIdentities.set(key, pending)
         return pending
@@ -510,7 +496,8 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       if (/^[a-f0-9]{40}$/.test(revision) && archive.commit !== revision) throw new SourceChanged()
       const members = new Map([...archive.members].filter(([name]) => !path || name.startsWith(path + "/")).map(([name, member]) => [path ? name.slice(path.length + 1) : name, member]))
       // The requested branch/tag is provenance beside the resolved commit; a bare commit or HEAD names no ref.
-      const origin: Source & { ref?: string } = { kind: "git", locator: canonical, repository: canonical, commit: archive.commit, pluginPath: path, ...(revision === "HEAD" || /^[a-f0-9]{40}$/.test(revision) ? {} : { ref: revision }) }
+      const ref = revision === "HEAD" || /^[a-f0-9]{40}$/.test(revision) ? undefined : revision
+      const origin: Source = { kind: "git", locator: ref ? canonical + "#" + encodeURIComponent(ref) : canonical, repository: canonical, commit: archive.commit, pluginPath: path }
       return treeCapture(origin, members)
     },
     async searchSources(query: string, onProgress?: (result: SourceSearchResultV1) => void): Promise<SourceSearchResultV1> {
@@ -751,7 +738,7 @@ export async function captureLinkedDirectory(root: string, source: Source, files
     }))
   }
   const topLevel = await readDirectory("")
-  const bindingId = `sha256:${createHash("sha256").update(canonicalPluginJson([root, topLevel.map(node => [node.path, node.kind, node.kind === "symlink" ? node.target : null])])).digest("hex")}` as const
+  const bindingId = `sha256:${createHash("sha256").update(canonicalJson([root, topLevel.map(node => [node.path, node.kind, node.kind === "symlink" ? node.target : null])])).digest("hex")}` as const
   return { source, materialization: "link", bindingId, topLevel, readDirectory, readFile: async path => files.readFile(inside(path)) ?? Promise.reject(Error("Linked file is unreadable or resolves to a credential store")) }
 }
 

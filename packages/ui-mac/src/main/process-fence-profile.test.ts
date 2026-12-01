@@ -84,7 +84,7 @@ const locationInput = {
   goInstallBin: null, xdgCacheHome: null, bunInstall: null,
 }
 
-test.skipIf(process.platform !== "darwin")("the engine profile refuses writes to retained connection records", () => {
+test.skipIf(process.platform !== "darwin")("the engine profile refuses writes to the connection ledger", () => {
   const parent = resolve(import.meta.dir, "../../node_modules/.cache")
   mkdirSync(parent, { recursive: true })
   const root = realpathSync.native(mkdtempSync(join(parent, "connection-fence-")))
@@ -92,8 +92,8 @@ test.skipIf(process.platform !== "darwin")("the engine profile refuses writes to
     const userData = join(root, "userData")
     const home = join(root, "home")
     const engineRoots = resolveEngineRoots({}, home)
-    const file = join(userData, "codepuppy-connections", "records.json")
-    mkdirSync(join(userData, "codepuppy-connections"), { recursive: true })
+    const file = join(userData, "state", "packages.db")
+    mkdirSync(join(userData, "state"), { recursive: true })
     mkdirSync(home)
     writeFileSync(file, "original")
     const profile = renderProcessFenceProfile({
@@ -300,7 +300,6 @@ const CF_LINES = [
   `(literal "${USER_DATA}/config.jsonc")`,
   `(subpath "${USER_DATA}/state")`,
   `(subpath "${USER_DATA}/cache")`,
-  `(subpath "${USER_DATA}/codepuppy-connections")`,
   `(subpath "${USER_DATA}/runtimes/pinned-files")`,
   `(subpath "${USER_DATA}/runtimes/connector-launchers")`,
   `(subpath "${HOME}/.config/opencode")`,

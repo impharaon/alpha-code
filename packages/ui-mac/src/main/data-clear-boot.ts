@@ -1,3 +1,4 @@
+import { restoreWritable } from "./packages-store/index"
 import { engineStoragePaths } from "./engine-paths"
 import { writeMigrationJson } from "./sovereignty-migration"
 // data-clear-boot —— C16 数据清除的 electron 接线层(逻辑核在 data-clear.ts,本层只做 IO 组装 +
@@ -10,13 +11,13 @@ import { writeMigrationJson } from "./sovereignty-migration"
 //   先备份提示(B14 验收④)→ 红色终确认(列将删项 + 体积 + 共享面 checkbox)→ 停引擎 → 清除 →
 //   退出(数据已清,无可重启的状态)。
 
-import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmdirSync, rmSync } from "node:fs"
-import { homedir } from "node:os"
+import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync } from "node:fs"
+
 import { join } from "node:path"
 import { app, dialog } from "electron"
 
 import { getLogger } from "./logging"
-import { codepuppyGlobalRoot } from "./codepuppy-installs"
+import { codepuppyGlobalRoot } from "./engine-config-truth"
 import { opencodeHomeDir } from "./codepuppy-bridge"
 import { clearByokKeys } from "./codepuppy-byok-keys"
 import { secretEnvVars } from "./codepuppy-secret-files"
@@ -24,7 +25,6 @@ import { logout } from "./codepuppy-auth"
 import * as DataClear from "./data-clear"
 import { safeStorageBackend } from "./platform"
 import { assertCodePuppyEnvironmentIdentity } from "./codepuppy-environment"
-import { withConfigWriteLock } from "./ext-config"
 import { sweepEngineConfigDanglingUnlocked, type DanglingSweepOutcome } from "./engine-config-dangling"
 import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 
@@ -63,7 +63,7 @@ const fsDeps: DataClear.FsDeps = {
   },
   readText: p => readFileSync(p, "utf8"),
   writeJson: writeMigrationJson,
-  remove: (p) => rmSync(p, { recursive: true, force: true }),
+  remove: (p) => { restoreWritable(p); rmSync(p, { recursive: true, force: true }) },
 }
 
 function resolveRoots(userDataPath: string): DataClear.ClearRoots {
@@ -110,7 +110,7 @@ function executeClearWithDanglingSweep(
   roots: DataClear.ClearRoots,
 ) {
   const results = DataClear.executeClear(fsDeps, plan, roots)
-  const locked = withConfigWriteLock(() => {
+  const locked = (() => {
     const sweep = (() => {
       try {
         return sweepEngineConfigDanglingUnlocked({
@@ -128,29 +128,12 @@ function executeClearWithDanglingSweep(
       }
     })()
     return { acquired: true as const, sweep }
-  })
+  })()
   if ("acquired" in locked) {
     logDanglingSweep(level, locked.sweep)
-    // A data clear removed codepuppyGlobal before this post-clear lock was acquired. The lock correctly
-    // recreated only codepuppyGlobal/ext-tx; remove those directories iff they are still empty, so the
-    // reset does not leave its own lock scaffold and can never race-delete a new holder's file.
-    if (level === "data") {
-      try {
-        const txDir = join(roots.codepuppyGlobal, "ext-tx")
-        if (existsSync(txDir)) rmdirSync(txDir)
-        if (existsSync(roots.codepuppyGlobal)) rmdirSync(roots.codepuppyGlobal)
-      } catch (error) {
-        const line = `[req053-dangling-sweep] level=data lock scaffold cleanup skipped: ${error instanceof Error ? error.message : String(error)}`
-        getLogger()?.warn(line)
-        console.warn(line)
-      }
-    }
     return results
   }
 
-  const line = `[req053-dangling-sweep] level=${level} skipped: ${locked.reason}`
-  getLogger()?.warn(line)
-  console.warn(line)
   return results
 }
 

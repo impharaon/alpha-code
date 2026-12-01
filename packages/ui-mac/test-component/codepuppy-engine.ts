@@ -253,6 +253,8 @@ export function codepuppyEngine(options: HostOptions) {
   publishTestBootstrap({
     registryChannel: "dev",
     globalRoot,
+    userConfig: layoutPaths(userData).config,
+    runtimeSnapshot: layoutPaths(userData).runtimeSnapshot,
     userData,
     engineConfigDirectory: engineGlobalConfigDirectory(userData),
     // Use the sandbox's raw homes even when a Scheme B preload has projected the child environment already.
@@ -276,14 +278,14 @@ export function codepuppyEngine(options: HostOptions) {
   fs.writeFileSync(key, `sk-cp-${name}`, { mode: 0o600 })
   if (options.mcpCallLog || options.mcp)
     fs.writeFileSync(
-      path.join(globalRoot, "codepuppy.jsonc"),
+      layoutPaths(userData).config,
       JSON.stringify({
-        mcp: {
+        mcp: { servers: {
           ...(options.mcpCallLog
             ? { probe: { type: "local", command: [process.execPath, MCP_FIXTURE], environment: { CODEPUPPY_MCP_CALL_LOG: options.mcpCallLog } } }
             : {}),
           ...options.mcp,
-        },
+        } },
       }),
     )
   fakeMainPort()

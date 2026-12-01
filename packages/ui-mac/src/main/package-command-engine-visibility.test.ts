@@ -12,7 +12,7 @@ import { configureMainEngineStorage } from "../../test-component/codepuppy-boots
 // 绕过配方(#840 AC):把 `buildCommandTxItems` 里那条 config TxPlanItem 摘掉(保留 receipt/账本)
 // ⇒ 安装"成功"、账本有记录,而本文件的引擎断言**当场红**。实测记录贴在 PR。
 //
-// 链路 = 真 `createPackageAdmissionCoordinator` → 真 `runExtensionTransaction` → 真 V3 账本
+// 链路 = 真 `createPackageAdmissionCoordinator` → 真 PackagesStore SQLite 事务
 // → 真引擎读;stub 只在进程边界(payload/asset 的 fetch,与 admission 测试同款)。
 
 import { createHash } from "node:crypto"
@@ -23,12 +23,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import type { CodePuppyPackageEnvelopeV1 } from "../shared/host-extension-package-contract/decoder"
 import type { PackageAdmissionPreviewV1 } from "../shared/package-admission"
 import { createPackageAdmissionCoordinator } from "./package-admission"
-import { removeCommandEntry } from "./ext-config"
-import { removeInstallGrants } from "./ext-install-planner"
-import { capabilityGrantPath } from "./ext-capability-grants"
-import { uninstallPackageV1, type PackageArtifactInstallersV1 } from "./ext-package-uninstall"
-import { findRecordV2 } from "./ext-receipt-v2"
-import { runExtensionTransaction } from "./ext-transaction"
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
+import { uninstallPackageV1 } from "./ext-package-uninstall"
+import { findRecordV2 } from "./packages-store/queries"
 
 const ENGINE_CASES = resolve(import.meta.dir, "package-command-engine-visibility.engine.cases.ts")
 const snapshotDigest = "8".repeat(64)
@@ -97,20 +94,20 @@ function commandFixture(
 }
 
 let tmp = ""
+let ledger: ReturnType<typeof packageStoreFixture>
 let root = ""
 let userData = ""
 const previousRoot = process.env.CODEPUPPY_GLOBAL_DIR
 
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "req840-engine-gate-"))
-  root = join(tmp, "state/env/dev")
   userData = join(tmp, "user-data")
-  mkdirSync(root, { recursive: true })
-  process.env.CODEPUPPY_GLOBAL_DIR = root
-  configureMainEngineStorage(userData,join(userData,"state/engine/engine-global"))
+  ledger = packageStoreFixture(userData)
+  root = ledger.paths.engine
 })
 
-afterEach(() => {
+afterEach(async () => {
+  await ledger.close()
   if (previousRoot === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
   else process.env.CODEPUPPY_GLOBAL_DIR = previousRoot
   rmSync(tmp, { recursive: true, force: true })
@@ -123,13 +120,11 @@ function coordinatorFor(fixture: ReturnType<typeof commandFixture>) {
       catalog: { version: "1", entries: [{}], packages: [fixture.envelope] },
       snapshotDigest,
     }),
+    advisoryGate: () => ({ allowed: true }),
     root: () => root,
     userDataPath: userData,
-    casBaseRoot: () => userData,
-    environment: () => "dev",
     installability: { fetchPayload: async (ref) => fixture.payloadByDigest.get(ref.sha256)! },
     fetchAsset: async (ref) => fixture.assetByDigest.get(ref.sha256)!,
-    transaction: runExtensionTransaction,
   })
 }
 
@@ -161,7 +156,7 @@ function engineReads(expectation: "present" | "absent") {
   const result = Bun.spawnSync({
     cmd: [process.execPath, "test", "--timeout", "120000", ENGINE_CASES],
     cwd: resolve(import.meta.dir, "../.."),
-    env: { ...process.env, PATH: PATH_AT_LOAD, CP840_GLOBAL_DIR: root, CP840_EXPECT: expectation },
+    env: { ...process.env, PATH: PATH_AT_LOAD, CP840_GLOBAL_DIR: root, CP840_USER_DATA: userData, CP840_EXPECT: expectation },
   })
   const output = `${result.stdout.toString()}${result.stderr.toString()}`
   if (result.exitCode !== 0) throw new Error(output)
@@ -186,26 +181,12 @@ describe("#840 engine visibility —— 判据是引擎真的读它的那条路"
       // ── 主断言:真实引擎读到了这条命令(名字/描述在列表里;模板逐字、子任务、`$ARGUMENTS` 由真跑判,见 engine.cases)──
       engineReads("present")
 
-      // ── 整包卸载:同一批生产原语(removeCommandEntry / removeInstallGrants 与 ext-ipc
-      //    的 packageArtifactInstallers 逐字同一函数);command-only 包不许碰其它臂 —— 抛错即红。
-      const never = (what: string) => () => {
-        throw new Error(`unexpected ${what} for a command-only package`)
-      }
-      const installers: PackageArtifactInstallersV1 = {
-        removeFsInstall: never("removeFsInstall"),
-        removeMcpConfig: never("removeMcpConfig"),
-        removeCommandConfig: (name) => removeCommandEntry(name),
-        removeMcpSecretsStrict: never("removeMcpSecretsStrict"),
-        releaseCodePuppyConnectionBindings: never("releaseCodePuppyConnectionBindings"),
-        removeInstallGrants,
-        removePluginPath: never("removePluginPath"),
-      }
-      const uninstalled = (await uninstallPackageV1(PACKAGE_ID, { globalRoot: () => root, installers }))
+      const uninstalled = await uninstallPackageV1(PACKAGE_ID, {})
       expect(uninstalled.ok, JSON.stringify(uninstalled).slice(0, 400)).toBe(true)
 
       // config 叶回到卸载前(缺席)、grants 消失、账本记录消失。
       expect(findRecordV2(root, "command", COMMAND_NAME)).toBeNull()
-      expect(await Bun.file(capabilityGrantPath(root, `command--${COMMAND_NAME}`)).exists()).toBe(false)
+      expect(ledger.store.read(db => db.prepare("SELECT * FROM grants").all())).toEqual([])
 
       // ── 主断言(卸载半场):重新起真引擎,这条命令必须不在了。
       engineReads("absent")
@@ -223,17 +204,15 @@ describe("#840 engine visibility —— 判据是引擎真的读它的那条路"
           catalog: { version: "1", entries: [{}], packages: [fixture.envelope] },
           snapshotDigest,
         }),
-        root: () => root,
+        advisoryGate: () => ({ allowed: true }),
+    root: () => root,
         userDataPath: userData,
-        casBaseRoot: () => userData,
-        environment: () => "dev",
-        installability: { fetchPayload: async (ref) => fixture.payloadByDigest.get(ref.sha256)! },
+                installability: { fetchPayload: async (ref) => fixture.payloadByDigest.get(ref.sha256)! },
         fetchAsset: async (ref) => {
           assetFetches++
           return fixture.assetByDigest.get(ref.sha256)!
         },
-        transaction: runExtensionTransaction,
-      })
+          })
       const outcome = await admit({
         catalogId: fixture.envelope.prelude.packageId,
         scope: { scope: "global" as const },

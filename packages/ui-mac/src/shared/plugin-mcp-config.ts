@@ -1,3 +1,6 @@
+import { basename, dirname, join } from "node:path"
+import { layoutPaths } from "../main/user-data-layout"
+import type { ExtensionRuntimeSnapshotV1 } from "./extension-runtime-snapshot"
 import { Schema, Option } from "effect"
 import { pluginDataDirectory, storedPluginOption } from "./installed-plugin-settings"
 import { renderPluginText, pluginOptionEnvironmentName, type Entry, type Text, type PackageTextBindings } from "@codepuppy/kernel"
@@ -20,6 +23,7 @@ function renderMcpConfig(entry: Extract<Entry, { kind: "mcp" }>, render: (text: 
       ...(entry.oauth.oauth.clientId ? { clientId: entry.oauth.oauth.clientId } : {}),
       ...(entry.oauth.oauth.clientSecret ? { clientSecret: render(entry.oauth.oauth.clientSecret) } : {}),
       ...(entry.oauth.oauth.scopes ? { scope: entry.oauth.oauth.scopes.join(" ") } : {}),
+      ...(entry.oauth.oauth.redirectUri ? { redirectUri: entry.oauth.oauth.redirectUri } : {}),
     } } : {}),
   }
   const forwarded = bindings ? Object.fromEntries((entry.forwardEnvironment ?? []).flatMap(variable => {
@@ -55,7 +59,7 @@ export function pluginProcessConfig(input: PluginProcessSource) {
     const stored = storedPluginOption(input.settings, key) === undefined ? definition.default : storedPluginOption(input.settings, key)
     const reference = typeof stored === "object" ? input.settings.secretRefs[stored.secret] : undefined
     const encoded = reference && input.resolveOptionSecret(reference)
-    const decoded = encoded === undefined ? undefined : Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))(encoded)
+    const decoded = encoded === undefined ? undefined : definition.type === "string" ? Option.some(encoded) : Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))(encoded)
     if (decoded && Option.isNone(decoded)) throw new PluginMcpBindingError("missing-config", key)
     const value: unknown = typeof stored === "object" ? decoded && Option.isSome(decoded) ? decoded.value : undefined : stored
     if (value === undefined) {
@@ -82,7 +86,7 @@ export function pluginProcessConfig(input: PluginProcessSource) {
       const name = pluginOptionEnvironmentName(key)
       names.set(name, [...(names.get(name) ?? []), key])
     }
-    const environment: Record<string, string> = { CLAUDE_PLUGIN_ROOT: input.pluginRoot, CLAUDE_PLUGIN_DATA: pluginDataDirectory(input.settings.dataHome, input.settings.packageId) }
+    const environment: Record<string, string> = "provider" in input.description && input.description.provider === "bundled" ? {} : { CLAUDE_PLUGIN_ROOT: input.pluginRoot, CLAUDE_PLUGIN_DATA: pluginDataDirectory(input.settings.dataHome, input.settings.packageId) }
     if (input.skillDir) environment.CLAUDE_SKILL_DIR = input.skillDir
     for (const [name, keys] of names) {
       if (keys.length !== 1) continue
@@ -118,12 +122,33 @@ export function bindPluginMcp(input: PluginProcessSource & { entry: Extract<Entr
   const process = pluginProcessConfig(input)
   const config = renderMcpConfig(input.entry, process.render, process.bindings)
   if (config.type !== "local") return config
-  const version = input.settings.mcpVersions[input.entry.id]
-  if (input.entry.transport === "stdio" && input.entry.floatingVersion && version !== undefined && version.length > 0) {
-    const { commandIndex, token } = input.entry.floatingVersion
-    const npm = input.entry.command[0]?.[0] === "npx"
-    const name = npm ? token.replace(/(?<!^)@[^@/]*$/, "") : token.split("==")[0]!
-    config.command[commandIndex] = name + (npm ? "@" : "==") + version
-  }
+  selectMcpVersion(config, input.entry, input.settings.mcpVersions[input.entry.id])
   return { ...config, environment: { ...process.environment(), ...config.environment } }
+}
+
+export function packageMcpDefinition(userDataPath: string, pkg: ExtensionRuntimeSnapshotV1["packages"][number], entry: Extract<import("@codepuppy/kernel").EntryV2, { kind: "mcp" }>, server: string, projectDir: string) {
+  const config = pluginMcpConfig(entry, { pluginRoot: pkg.packageRoot, projectDir, pluginData: pluginDataDirectory(pkg.pluginData, pkg.packageId),
+    resolveEnvironment: () => undefined, resolveSecret: id => consumerSecretReference(userDataPath, pkg, server, id),
+    resolveOption: key => {
+      const value = pkg.options[key] ?? pkg.optionDefs?.[key]?.default
+      return typeof value === "object" ? consumerSecretReference(userDataPath, pkg, server, value.secret) : value
+    },
+  })
+  selectMcpVersion(config, entry, pkg.mcpVersions?.[entry.id])
+  return config
+}
+
+function selectMcpVersion(config: McpConfigLeafV1, entry: Extract<Entry, { kind: "mcp" }>, version: string | undefined) {
+  if (config.type !== "local" || entry.transport !== "stdio" || !entry.floatingVersion || !version) return
+  const npm = entry.command[0]?.[0] === "npx"
+  const token = entry.floatingVersion.token
+  const name = npm ? token.replace(/(?<!^)@[^@/]*$/, "") : token.split("==")[0]!
+  config.command[entry.floatingVersion.commandIndex] = name + (npm ? "@" : "==") + version
+}
+
+export function consumerSecretReference(userDataPath: string, pkg: ExtensionRuntimeSnapshotV1["packages"][number], server: string, id: string) {
+  const reference = pkg.secretRefs[id]
+  if (!reference) return undefined
+  const file = reference.slice(6, -1)
+  return `{file:${join(layoutPaths(userDataPath).mcpSecrets, server, basename(dirname(file)), basename(file))}}`
 }

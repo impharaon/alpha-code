@@ -33,6 +33,7 @@ export type PackagesStore = ReturnType<typeof openPackagesStore>
 /** Main is the only owner of this connection. Sidecar consumers receive a snapshot, never this module. */
 export function openPackagesStore(input: {
   userDataPath: string
+  pluginDataHome: string
   credentialPush(): Promise<void>
   runtimeSnapshot(db: Reader): void
   engineProjection(db: Reader): void
@@ -157,6 +158,9 @@ export function openPackagesStore(input: {
       if (!existsSync(parent)) continue
       for (const generation of readdirSync(parent)) if (!official.has(join(name, generation))) remove(join(parent, generation), report)
     }
+    const data = join(input.pluginDataHome, "opencode", "plugin-data")
+    const packages = new Set(db.prepare("SELECT DISTINCT package_id FROM packages").all().map(row => sha256Hex(new TextEncoder().encode(String(row.package_id)))))
+    if (existsSync(data)) for (const entry of readdirSync(data)) if (/^[a-f0-9]{64}$/.test(entry) && !packages.has(entry)) remove(join(data, entry), report)
     const staging = new Set(active.map((row) => row.staging_dir))
     if (existsSync(paths.staging)) for (const tx of readdirSync(paths.staging)) {
       const dir = join(paths.staging, tx)
@@ -298,7 +302,7 @@ function assertLedgerInvariants(db: Writer) {
 }
 
 /** Do not follow symlinks: cleanup must never chmod a linked user file. */
-function restoreWritable(file: string): void {
+export function restoreWritable(file: string): void {
   if (!existsSync(file)) return
   const stat = lstatSync(file)
   if (stat.isSymbolicLink()) return

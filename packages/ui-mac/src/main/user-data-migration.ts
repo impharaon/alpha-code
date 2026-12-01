@@ -1,11 +1,9 @@
-import { randomUUID } from "node:crypto"
+
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs"
 import { join, relative, resolve, sep } from "node:path"
 import { applyEdits, modify, parseTree, type Node, type ParseError } from "jsonc-parser"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
 import { LEGACY_USER_DATA } from "./naming-migration-map"
-import { tryAcquireBundleLock } from "./ext-bundle-lock"
-import { mcpServerTruthPath } from "./mcp-server-truth"
 import { writeFileAtomicSync } from "./ext-atomic-fs"
 import { canonicalMigrationTarget, migrationDirectory, publishMigrationFiles, readMigrationRecord, stageMigrationTree, writeMigrationJson, writeMigrationRecord, type MigrationFile, type SovereigntyMigrationRecord } from "./sovereignty-migration"
 import type { AppEnvironment } from "./codepuppy-environment"
@@ -134,21 +132,13 @@ export function finishUserDataMigration(input: UserDataMigrationInput & { migrat
   if (input.migration.record) return input.migration.record
   const files: string[] = []
   if (input.migration.journal) {
-    const acquired = tryAcquireBundleLock(input.globalRoot, { txId: `sovereignty-${randomUUID()}` })
-    if (!acquired.ok) throw new Error(`credential reference migration: config busy (${acquired.reason})`)
-    try {
-      const rewrite = credentialRefRemap(input.legacyUserData, input.userData)
-      const store = join(input.globalRoot, "ext-store")
-      const documents = [join(input.globalRoot, "codepuppy.jsonc"), mcpServerTruthPath(input.stateBase, input.environment), ...(existsSync(store) ? readdirSync(store).map(name => join(store, name, "package-settings.json")) : [])]
-      for (const file of documents.filter(file => existsSync(file))) {
-        const text = readFileSync(file, "utf8")
-        const next = rewriteDocument(text, rewrite, file.endsWith(`${sep}package-settings.json`), input.dataHome)
-        if (text === next) continue
-        writeFileAtomicSync(file, next, { mode: 0o600 })
-        files.push(relative(input.globalRoot, file))
-      }
-    } finally {
-      acquired.lock.release()
+    // Package records are intentionally reset by the v2 layout; only user configuration remains a migration input.
+    const rewrite = credentialRefRemap(input.legacyUserData, input.userData)
+    const file = join(input.globalRoot, "codepuppy.jsonc")
+    if (existsSync(file)) {
+      const text = readFileSync(file, "utf8")
+      const next = rewriteDocument(text, rewrite, false, input.dataHome)
+      if (text !== next) { writeFileAtomicSync(file, next, { mode: 0o600 }); files.push(relative(input.globalRoot, file)) }
     }
   }
   const record: SovereigntyMigrationRecord = {

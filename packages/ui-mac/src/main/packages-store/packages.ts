@@ -1,8 +1,12 @@
+import { decodeConnectionRecordV1, withPackageBindingV1, type PackageConnectionReferenceV1 } from "../../shared/package-codepuppy-connection"
+import { isExtensionName } from "../../shared/extension-name"
+import { officialConnectorName } from "../official-connector-names"
+import { prepareOfficialConnector, readOfficialConnectorSecret } from "../official-connector-resources"
 import { readInstallMetadata, validPackageInstallMetadata, type PackageInstallMetadata } from "../../shared/package-install-metadata"
 import { releaseConnectionBindings } from "../codepuppy-connection-store"
 import { canonicalJson, decodePluginPackageV2, sha256Hex, type PluginPackageV2, type Sha256, type TreeNode } from "@codepuppy/kernel"
 import { mkdirSync, readFileSync, realpathSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import type { ExtensionRuntimeSnapshotV1 } from "../../shared/extension-runtime-snapshot"
 import { writeLayerFile } from "../layer-file"
 import { layoutPaths } from "../user-data-layout"
@@ -14,7 +18,11 @@ export type PackageScope = "global" | { project: string }
 export type PackageOptions = ExtensionRuntimeSnapshotV1["packages"][number]["options"]
 export type PackageInstall = {
   manifest: PluginPackageV2
+  desiredState?: "enabled" | "disabled"
+  connectionBindings?: readonly PackageConnectionReferenceV1[]
   installMetadata?: PackageInstallMetadata
+  componentNames?: ReadonlyMap<string, string>
+  componentStates?: ReadonlyMap<string, boolean>
   scope: PackageScope
   readFile(path: string): Promise<Uint8Array>
   linkRoot?: string
@@ -52,9 +60,18 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
     if ((input.hostCode || input.grants?.includes("host-code")) && (!input.hostCode?.sourceKey || manifest.materialization === "copy" && !runtime)) throw new PackagesStoreError("integrity", "Host-code installation requires its prepared source and runtime binding")
     const current = store.read((db) => installedRow(db, manifest.id, scope))
     const options = input.options ?? Object.fromEntries(Object.entries(current ? store.read((db) => packageOptions(db, Number(current.pkg))) : {}).filter(([key]) => !!manifest.options?.[key]))
-    validateOptions(manifest, options)
-    const secrets = preparePackageSecrets(store, userDataPath, tx, manifest, scope, options, input.secrets, current ? Number(current.pkg) : undefined)
-    return { tree, runtime, linkRoot, options, secrets, metadata: input.installMetadata ?? readInstallMetadata(current?.install_metadata_json) }
+    validatePackageOptions(manifest, options)
+    const names = store.read(db => {
+      const occupied = new Set<string>()
+      const previous = current ? db.prepare("SELECT entry_id, kind, name FROM components WHERE pkg = ?").all(current.pkg!) : []
+      return new Map(manifest.entries.map(entry => {
+        const old = previous.find(component => component.entry_id === entry.id && component.kind === entry.kind)
+        return [entry.id, input.componentNames?.get(entry.id) ?? (old ? String(old.name) : pluginHostName(entry, manifest.id, occupied, name => !db.prepare("SELECT 1 FROM components WHERE scope = ? AND scope_key = ? AND kind = ? AND name = ? AND pkg <> ?").get(scope.scope, scope.scopeKey, entry.kind, name, current?.pkg ?? -1)))]
+      }))
+    })
+    const secrets = preparePackageSecrets(store, userDataPath, tx, manifest, scope, options, input.secrets, current ? Number(current.pkg) : undefined, names)
+    return { tree, runtime, linkRoot, options, secrets, names, metadata: input.installMetadata ?? readInstallMetadata(current?.install_metadata_json) }
+
   }, (db, prepared) => {
     verifyScope(scope)
     const previous = installedRow(db, manifest.id, scope)
@@ -68,23 +85,31 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
       prepared.tree?.digest ?? null, prepared.linkRoot, at, at, manifest.risk.hostCode ? input.hostCode?.sourceKey ?? null : null, canonicalJson(prepared.metadata),
     )!
     const pkg = Number(row.pkg)
+    if (input.desiredState) db.prepare("UPDATE packages SET desired_state = ? WHERE pkg = ?").run(input.desiredState, pkg)
+    for (const binding of input.connectionBindings ?? []) {
+      const stored = db.prepare("SELECT record_json FROM connections WHERE connection_id = ?").get(binding.connectionId)
+      const decoded = stored && decodeConnectionRecordV1(JSON.parse(String(stored.record_json)))
+      if (!decoded || !decoded.ok) throw new PackagesStoreError("integrity", "Package connection is no longer available")
+      db.prepare("UPDATE connections SET record_json = ? WHERE connection_id = ?").run(canonicalJson(withPackageBindingV1(decoded.record, binding.componentId, "bind", at)), binding.connectionId)
+    }
     // Host-code consent survives same-source updates; every other grant remains digest-bound.
     db.prepare("DELETE FROM grants WHERE pkg = ? AND ((capability <> 'host-code' AND manifest_digest <> ?) OR (capability = 'host-code' AND (source_key <> ? OR ? = 0)))").run(pkg, manifestDigest, input.hostCode?.sourceKey ?? "", manifest.risk.hostCode ? 1 : 0)
     if (previous && manifest.risk.hostCode) db.prepare("UPDATE grants SET manifest_digest = ? WHERE pkg = ? AND capability = 'host-code' AND source_key = ?").run(manifestDigest, pkg, input.hostCode?.sourceKey ?? "")
     for (const capability of input.grants ?? []) db.prepare("INSERT OR REPLACE INTO grants VALUES (?,?,?,?,?)").run(pkg, capability, at, manifestDigest, capability === "host-code" ? input.hostCode?.sourceKey ?? null : null)
     const nativeAdmitted = db.prepare("SELECT 1 FROM grants WHERE pkg = ? AND capability = 'host-code' AND manifest_digest = ? AND source_key = ?").get(pkg, manifestDigest, input.hostCode?.sourceKey ?? null) !== undefined
-    const states = new Map(db.prepare("SELECT entry_id, kind, enabled, crash_count, tripped_at, trip_reason FROM components WHERE pkg = ?").all(pkg).map((row) => [row.entry_id, row]))
+    const states = new Map(db.prepare("SELECT entry_id, kind, name, enabled, crash_count, tripped_at, trip_reason FROM components WHERE pkg = ?").all(pkg).map((row) => [row.entry_id, row]))
     db.prepare("DELETE FROM components WHERE pkg = ?").run(pkg)
     const occupied = new Set<string>()
     for (const entry of manifest.entries) {
-      const name = pluginHostName(entry, manifest.id, occupied, () => true)
+      const name = prepared.names.get(entry.id)!
+      if (!isExtensionName(name)) throw new PackagesStoreError("integrity", "Invalid installed component name")
       const previousState = states.get(entry.id)
       const state = previousState?.kind === entry.kind ? previousState : undefined
       const resources = input.hostCode?.policyResources.get(entry.id)
       if (entry.kind === "opencode-plugin" && nativeAdmitted && !resources) throw new PackagesStoreError("integrity", `Missing policy resources for ${entry.id}`)
       const nodes = manifest.materialization === "copy" ? manifest.tree.filter((node) => node.path === entry.sourcePath || entry.kind === "skill" && node.path.startsWith(entry.directory + "/")) : manifest.link.topLevel
       const digest = `sha256:${sha256Hex(new TextEncoder().encode(canonicalJson({ entry, nodes })))}`
-      db.prepare("INSERT INTO components (pkg,scope,scope_key,kind,name,entry_id,component_digest,enabled,runtime_digest,policy_resources_json,crash_count,tripped_at,trip_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run(pkg, scope.scope, scope.scopeKey, entry.kind, name, entry.id, digest, entry.kind === "opencode-plugin" && !nativeAdmitted ? 0 : state?.enabled ?? 1, entry.kind === "opencode-plugin" ? prepared.runtime?.digest ?? null : null, entry.kind === "opencode-plugin" ? canonicalJson(resources ?? []) : null, state?.crash_count ?? 0, state?.tripped_at ?? null, state?.trip_reason ?? null)
+      db.prepare("INSERT INTO components (pkg,scope,scope_key,kind,name,entry_id,component_digest,enabled,runtime_digest,policy_resources_json,crash_count,tripped_at,trip_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run(pkg, scope.scope, scope.scopeKey, entry.kind, name, entry.id, digest, entry.kind === "opencode-plugin" && !nativeAdmitted ? 0 : input.componentStates?.has(entry.id) ? Number(input.componentStates.get(entry.id)) : state?.enabled ?? 1, entry.kind === "opencode-plugin" ? prepared.runtime?.digest ?? null : null, entry.kind === "opencode-plugin" ? canonicalJson(resources ?? []) : null, state?.crash_count ?? 0, state?.tripped_at ?? null, state?.trip_reason ?? null)
     }
     if (prepared.tree) recordPackageFiles(db, prepared.tree.digest, prepared.tree.tree)
     if (prepared.runtime) recordPackageFiles(db, prepared.runtime.digest, prepared.runtime.tree)
@@ -120,10 +145,29 @@ export function setPackageState(store: PackagesStore, userDataPath: string, pack
     const decoded = decodePluginPackageV2(JSON.parse(String(row.manifest_json)))
     if (!decoded.ok) throw new PackagesStoreError("integrity", "Invalid installed package manifest")
     if (enabled && decoded.value.materialization === "copy") verifyPackageTree(join(layoutPaths(userDataPath).packages, String(row.content_digest).slice(7)), decoded.value.tree)
-  }, (db) => {
+    return decoded.value
+  }, (db, manifest) => {
     verifyScope(scope)
     db.prepare("UPDATE packages SET desired_state = ?, updated_at = ? WHERE package_id = ? AND scope = ? AND scope_key = ?").run(enabled ? "enabled" : "disabled", new Date().toISOString(), packageId, scope.scope, scope.scopeKey)
     db.prepare("UPDATE components SET enabled = CASE WHEN kind <> 'opencode-plugin' THEN ? ELSE ? AND EXISTS (SELECT 1 FROM grants g JOIN packages p ON p.pkg = g.pkg WHERE g.pkg = components.pkg AND g.capability = 'host-code' AND g.manifest_digest = p.manifest_digest AND g.source_key = p.source_key) END WHERE pkg IN (SELECT pkg FROM packages WHERE package_id = ? AND scope = ? AND scope_key = ?)").run(Number(enabled), Number(enabled), packageId, scope.scope, scope.scopeKey)
+    return { value: undefined, afterCommit: packageAfterCommit(scope) }
+  })
+}
+
+export function setComponentState(store: PackagesStore, userDataPath: string, packageId: string, scopeInput: PackageScope, entryId: string, enabled: boolean) {
+  const scope = packageScope(scopeInput)
+  return store.mutate("set-state", async () => {
+    const row = store.read(db => installedRow(db, packageId, scope))
+    if (!row) throw new PackagesStoreError("integrity", "Package is not installed")
+    const decoded = decodePluginPackageV2(JSON.parse(String(row.manifest_json)))
+    if (!decoded.ok || !decoded.value.entries.some(entry => entry.id === entryId)) throw new PackagesStoreError("integrity", "Installed component is unavailable")
+    if (enabled && decoded.value.materialization === "copy") verifyPackageTree(join(layoutPaths(userDataPath).packages, String(row.content_digest).slice(7)), decoded.value.tree)
+  }, db => {
+    verifyScope(scope)
+    const row = installedRow(db, packageId, scope)
+    if (!row) throw new PackagesStoreError("integrity", "Package is not installed")
+    db.prepare("UPDATE components SET enabled = ? AND (kind <> 'opencode-plugin' OR EXISTS (SELECT 1 FROM grants g JOIN packages p ON p.pkg = g.pkg WHERE g.pkg = components.pkg AND g.capability = 'host-code' AND g.manifest_digest = p.manifest_digest AND g.source_key = p.source_key)) WHERE pkg = ? AND entry_id = ?").run(Number(enabled), row.pkg!, entryId)
+    if (enabled && db.prepare("SELECT 1 FROM components WHERE pkg = ? AND enabled = 1 LIMIT 1").get(row.pkg!)) db.prepare("UPDATE packages SET desired_state = 'enabled' WHERE pkg = ?").run(row.pkg!)
     return { value: undefined, afterCommit: packageAfterCommit(scope) }
   })
 }
@@ -140,7 +184,7 @@ function packageOptions(db: Reader, pkg: number): PackageOptions {
   return Object.fromEntries(db.prepare("SELECT key,value_json FROM package_options WHERE pkg = ?").all(pkg).map((row) => [String(row.key), JSON.parse(String(row.value_json))]))
 }
 
-function validateOptions(manifest: PluginPackageV2, options: PackageOptions) {
+export function validatePackageOptions(manifest: PluginPackageV2, options: PackageOptions) {
   for (const [key, value] of Object.entries(options)) {
     const definition = manifest.options?.[key]
     if (!definition) throw new PackagesStoreError("integrity", `Unknown package option ${key}`)
@@ -150,27 +194,32 @@ function validateOptions(manifest: PluginPackageV2, options: PackageOptions) {
   }
 }
 
-function preparePackageSecrets(store: PackagesStore, userDataPath: string, tx: Staging, manifest: PluginPackageV2, scope: ReturnType<typeof packageScope>, options: PackageOptions, values: ReadonlyMap<string, string> | undefined, pkg: number | undefined) {
+export function preparePackageSecrets(store: PackagesStore, userDataPath: string, tx: Staging, manifest: PluginPackageV2, scope: ReturnType<typeof packageScope>, options: PackageOptions, values: ReadonlyMap<string, string> | undefined, pkg: number | undefined, componentNames?: ReadonlyMap<string, string>) {
   const paths = layoutPaths(userDataPath)
   const key = packageKey(scope.scope, scope.scopeKey, manifest.id)
   const occupied = new Set<string>()
-  const names = new Map(manifest.entries.map((entry) => [entry.id, pluginHostName(entry, manifest.id, occupied, () => true)]))
+  const names = new Map(manifest.entries.map((entry) => [entry.id, componentNames?.get(entry.id) ?? pluginHostName(entry, manifest.id, occupied, () => true)]))
   const optionValues = { ...Object.fromEntries(Object.entries(manifest.options ?? {}).flatMap(([key, option]) => option.default === undefined ? [] : [[key, option.default]])), ...options }
-  const previous = pkg === undefined ? [] : store.read((db) => db.prepare("SELECT secret_id, credential_path FROM package_secrets WHERE pkg = ?").all(pkg))
+  const previous = pkg === undefined ? [] : store.read((db) => db.prepare("SELECT secret_id, credential_path, tx_id FROM package_secrets WHERE pkg = ?").all(pkg))
   return manifest.secrets.flatMap((need) => {
     const old = previous.find((row) => row.secret_id === need.id)
-    const value = values?.get(need.id) ?? (old ? readFileSync(String(old.credential_path), "utf8") : undefined)
-    if (value === undefined) return []
     const consumers = manifest.entries.filter((entry) => entry.id === need.componentId || referencesSecret(entry, need.id, optionValues))
-    const directories = [...consumers.flatMap((entry) => entry.kind === "mcp" ? [join(paths.mcpSecrets, names.get(entry.id)!, tx.txId)] : []),
+    const official = consumers.flatMap(entry => { const name = officialConnectorName(entry); return name ? [{ entry, name }] : [] })
+    const directories = [...consumers.flatMap((entry) => entry.kind === "mcp" && !officialConnectorName(entry) ? [join(paths.mcpSecrets, names.get(entry.id)!, tx.txId)] : []),
       ...(need.componentId === "$package" || consumers.some((entry) => entry.kind !== "mcp") || referencesSecret(options, need.id) || Object.values(manifest.options ?? {}).some((option) => referencesSecret(option.default, need.id)) ? [join(paths.packageSecrets, key, tx.txId)] : [])]
-    return [...new Set(directories)].map((dir) => {
+    const parents = [...new Set([...directories.map(dir => dirname(dir)), ...official.map(item => join(paths.connectorSecrets, item.name))])]
+    const retained = previous.filter(row => row.secret_id === need.id)
+    if (!values?.has(need.id) && retained.length === parents.length && parents.every(parent => retained.some(row => dirname(dirname(String(row.credential_path))) === parent))) return retained.map(row => ({ id: need.id, path: String(row.credential_path), txId: String(row.tx_id) }))
+    const value = values?.get(need.id) ?? (old ? official.length ? readOfficialConnectorSecret(paths.engine, official[0]!.name, String(old.credential_path).split("/").at(-2)!) : readFileSync(String(old.credential_path), "utf8") : undefined)
+    if (value === undefined) return []
+    const recipes = official.map(({ entry, name }) => ({ id: need.id, path: prepareOfficialConnector(tx, paths.engine, name, value, names.get(entry.id)!), txId: tx.txId }))
+    return [...recipes, ...[...new Set(directories)].map((dir) => {
       tx.registerSecretDir(dir)
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       const file = join(dir, encodeURIComponent(need.id).replaceAll(".", "%2E"))
       writeLayerFile(file, value)
       return { id: need.id, path: file, txId: tx.txId }
-    })
+    })]
   })
 }
 

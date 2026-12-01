@@ -1,3 +1,4 @@
+import { packageComponentId } from "../src/main/packages-store/names"
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 import { writeLayerFile } from "../src/main/layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
@@ -50,12 +51,21 @@ const {
   clearOfficialConnectorRuntime,
   clearOfficialConnectorRuntimeOnExit,
 } = await import("../src/main/official-connector-resources")
-const { findRecordV2, skillsEnabledPath, upsertRecordV2 } = await import("../src/main/ext-receipt-v2")
+const { findRecordV2 } = await import("../src/main/packages-store/queries")
+const { packageStoreFixture } = await import("./package-store-fixture")
+const { packagesStore } = await import("../src/main/packages-store/service")
+const { prepareCatalogPackage } = await import("../src/main/packages-store/catalog")
+const { installPackage } = await import("../src/main/packages-store/packages")
+const { packageEngineDocument } = await import("../src/main/packages-store/projections")
+const { readPackageAllowSet } = await import("../../ext/src/gen-skill-paths")
+const { engineGlobalConfigDirectory } = await import("../src/main/engine-paths")
+let ledger: ReturnType<typeof packageStoreFixture>
+function projection() { return (packageEngineDocument(join(home, "userData"), "global").mcp as { servers: Record<string, Record<string, unknown>> }).servers }
+function generation(name: string) { return packagesStore().read(db => String(db.prepare("SELECT tx_id FROM package_secrets JOIN packages USING(pkg) WHERE package_id = ?").get("package:" + name)!.tx_id)) }
 const { writeWorkspaceTruth, fenceWorkspaceTruthPath } = await import("../src/main/process-fence-workspaces")
 const { spawnLocalServer } = await import("../src/main/server")
 const { creditDanglingSweepForSpawn } = await import("../src/main/dangling-sweep-latch")
 const { collectMcpFileRefPaths } = await import("../src/main/codepuppy-mcp-secrets")
-const { findMcpServerRecord } = await import("../src/main/mcp-server-lifecycle")
 const { installGenerationFence } = await import("./generation-fence")
 const saved: Record<string, string | undefined> = {}
 const envKeys = ["SHELL", "CODEPUPPY_SECRETS_DISABLE", "CODEPUPPY_GLOBAL_DIR", "XDG_DATA_HOME", "XDG_STATE_HOME"]
@@ -83,8 +93,10 @@ beforeEach(() => {
   process.env.XDG_STATE_HOME = join(home, "xdg-state")
   warnings.length = 0
   installGenerationFence(scratch)
+  ledger = packageStoreFixture(join(home, "userData"))
 })
-afterEach(() => {
+afterEach(async () => {
+  await ledger.close()
   clearOfficialConnectorRuntime()
   __resetCodePuppyEnvironmentForTests()
   for (const name of envKeys) {
@@ -121,29 +133,15 @@ async function spawn(child: Child, observe: () => void, onExit?: (code: number) 
   await result.health.wait
   return result
 }
-function seed(name: "github-official" | "dbhub-readonly", value: string) {
-  prepareOfficialConnector(root, name, "v-recovery", value)
-  expect(
-    upsertRecordV2(root, {
-      id: `mcp:${name}`,
-      name,
-      kind: "mcp",
-      environment: "dev",
-      scope: { kind: "global" },
-      desiredState: "enabled",
-      origin: "catalog",
-      installedAt: "2026-10-13T00:00:00.000Z",
-    }).ok,
-  ).toBe(true)
-  const file = join(root, "codepuppy.jsonc")
-  const previous = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}
-  writeFileSync(
-    file,
-    JSON.stringify({
-      ...previous,
-      mcp: { ...previous.mcp, [name]: officialConnectorConfig(root, name, "v-recovery").config },
-    }),
-  )
+async function seed(name: "github-official" | "dbhub-readonly", value: string) {
+  // Unmodified signed package and its pinned public payload from the shipped corpus.
+  const catalog = await Bun.file(join(import.meta.dir, "../src/renderer/extensions/codepuppy-catalog.json")).json()
+  const payload = await Bun.file(join(import.meta.dir, "../test-fixtures/plugin-helper/catalog/package-" + name + ".json")).bytes()
+  const prepared = await prepareCatalogPackage({ catalog, packageId: "package:" + name, installability: { fetchPayload: async () => payload } })
+  await installPackage(packagesStore(), join(home, "userData"), { manifest: prepared.manifest, componentNames: prepared.componentNames, scope: "global", desiredState: "enabled", readFile: async path => prepared.files.get(path)!, secrets: new Map([[prepared.manifest.secrets[0]!.id, value]]) })
+  const { restoreCommittedOfficialConnectors, officialAvailabilityPublished } = await import("../src/main/official-connector-resources")
+  restoreCommittedOfficialConnectors()
+  await officialAvailabilityPublished()
 }
 test.each(["deleted workspace", "moved SQLite", "decryption failure"])(
   "real spawn isolates %s and still forks with needs-reentry",
@@ -152,8 +150,8 @@ test.each(["deleted workspace", "moved SQLite", "decryption failure"])(
     mkdirSync(workspace)
     const database = join(workspace, "fixture.db")
     new Database(database).close()
-    seed("github-official", "github_pat_FAKE_RECOVERY")
-    seed("dbhub-readonly", `sqlite://${database}`)
+    await seed("github-official", "github_pat_FAKE_RECOVERY")
+    await seed("dbhub-readonly", `sqlite://${database}`)
     const failed = failure === "decryption failure" ? "github-official" : "dbhub-readonly"
     const healthy = failed === "github-official" ? "dbhub-readonly" : "github-official"
     if (failure === "deleted workspace") {
@@ -167,15 +165,15 @@ test.each(["deleted workspace", "moved SQLite", "decryption failure"])(
     }
     if (failure === "moved SQLite") renameSync(database, database + ".moved")
     if (failure === "decryption failure")
-      writeFileSync(join(officialConnectorPaths(root, failed, "v-recovery").secret, "secret.enc"), "invalid ciphertext")
+      writeFileSync(join(officialConnectorPaths(root, failed, generation(failed)).secret, "secret.enc"), "invalid ciphertext")
     const diagnostics = spyOn(console, "warn").mockImplementation((line) => warnings.push(String(line)))
     let forks = 0
     try {
       const result = await spawn(new Child(), () => {
         forks++
-        const config = JSON.parse(readFileSync(join(root, "codepuppy.jsonc"), "utf8")).mcp
-        expect(config[failed].enabled).toBe(false)
-        expect(config[healthy].enabled).toBe(true)
+        const config = projection()
+        expect(config[failed].disabled).toBe(true)
+        expect(config[healthy].disabled).not.toBe(true)
         const refs = collectMcpFileRefPaths(config[failed])
         expect(refs).toHaveLength(1)
         expect(readFileSync(refs[0]!, "utf8")).toBe("")
@@ -183,10 +181,9 @@ test.each(["deleted workspace", "moved SQLite", "decryption failure"])(
         // I-11(v9-8):the failed connector keeps this version's complete definition and remote record (later Locations
         // never get a neutralized entry); the allow-set the forked Locations read keeps it off, the healthy one on,
         // and the ledger intent is untouched, so the next successful restore turns it back on by itself.
-        if (failed === "github-official")
-          expect(findMcpServerRecord(failed)).toMatchObject({ ok: true, record: { name: failed, url: config[failed].url, headers: config[failed].headers } })
+        expect(findRecordV2(root, "mcp", failed)?.id).toBe(packageComponentId("package:" + failed, "", "mcp:" + failed))
         expect(config[failed].type).toBe(failed === "github-official" ? "remote" : "local")
-        const allowSet = JSON.parse(readFileSync(skillsEnabledPath(root), "utf8"))
+        const allowSet = readPackageAllowSet(root)!
         expect(allowSet.mcp).toEqual(expect.arrayContaining([{ name: failed, enabled: false }, { name: healthy, enabled: true }]))
         expect(findRecordV2(root, "mcp", failed)?.desiredState).toBe("enabled")
       })
@@ -205,14 +202,14 @@ test.each(["deleted workspace", "moved SQLite", "decryption failure"])(
 test("the explicit engine config at fork is composed after the official connector restore: its DSN reference is this generation's file and it exists", async () => {
   const database = join(home, "fixture.db")
   new Database(database).close()
-  seed("dbhub-readonly", `sqlite://${database}`)
+  await seed("dbhub-readonly", `sqlite://${database}`)
   const refOf = (text: string) => /\{file:([^}]*dbhub-readonly[^}]*\/DSN)\}/.exec(text)?.[1]
-  const previous = refOf(readFileSync(join(root, "codepuppy.jsonc"), "utf8"))
+  const previous = refOf(JSON.stringify(projection()))
   expect(previous).toBeDefined()
   let atFork: { ref?: string; exists?: boolean; jsonc?: string } = {}
   const result = await spawn(new Child(), () => {
     const ref = refOf(readFileSync(join(home, "userData", "state/engine", "user-last-good.jsonc"), "utf8"))
-    atFork = { ref, exists: ref !== undefined && existsSync(ref), jsonc: refOf(readFileSync(join(root, "codepuppy.jsonc"), "utf8")) }
+    atFork = { ref, exists: ref !== undefined && existsSync(ref), jsonc: refOf(JSON.stringify(projection())) }
   })
   expect(atFork.jsonc).not.toBe(previous)
   expect(atFork.ref).toBe(atFork.jsonc)
@@ -234,7 +231,7 @@ test("startup sweeps stale runtime roots even with no installed connector", asyn
   await result.listener.stop()
 })
 test("runtime cleanup failure cannot interrupt sidecar exit, pending probes or onExit", async () => {
-  seed("github-official", "github_pat_FAKE_EXIT")
+  await seed("github-official", "github_pat_FAKE_EXIT")
   const child = new Child(),
     exits: number[] = []
   const result = await spawn(

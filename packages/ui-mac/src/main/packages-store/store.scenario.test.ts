@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { spawnSync } from "node:child_process"
 import { convertPluginTree, type PluginPackageV2 } from "@codepuppy/kernel"
 import { captureFixture } from "../../../test-fixtures/plugin-helper/fixture"
-import { initializePackagesStore, closePackagesStore } from "./service"
+import { packageStoreFixture } from "../../../test-component/package-store-fixture"
+import { createManagedMcpConvergence } from "../package-mcp-activation"
 import { installPackage, uninstallPackage } from "./packages"
 import { layoutPaths } from "../user-data-layout"
 import { relativeImportClosure } from "../process-fence-write-sites"
@@ -24,7 +25,8 @@ test.skipIf(process.platform !== "darwin")("real engine consumes only the runtim
     { id: "mcp:proof", kind: "mcp", sourcePath: skill.sourcePath, sourceName: "snapshot-mcp", transport: "stdio", command: [[process.execPath], [resolve(import.meta.dir, "../../../../core/test/fixture/codepuppy-mcp-startup-stdio.ts")]], environment: {} },
     { id: "hook:proof", kind: "hook", sourcePath: skill.sourcePath, sourceName: "snapshot-hook", hook: { event: "SessionStart", timeoutSeconds: 5, onFailure: "block", order: 0, scope: { kind: "package" }, type: "command", command: ["printf snapshot-hook > " + marker], async: false, asyncRewake: false } },
   ] }
-  const store = initializePackagesStore(userData, join(root, "engine-data"), () => {})
+  const fixture = packageStoreFixture(userData)
+  const store = fixture.store
   try {
     await installPackage(store, userData, { manifest, scope: "global", readFile: async file => converted.replacements.get(file) ?? capture.readFile(file) })
     const paths = layoutPaths(userData)
@@ -37,16 +39,26 @@ test.skipIf(process.platform !== "darwin")("real engine consumes only the runtim
       expect(closure.some(file => file.includes("/packages-store/"))).toBe(false)
       expect(closure.flatMap(file => readFileSync(file, "utf8").match(/from ["']node:sqlite["']/g) ?? [])).toEqual([])
     }
-    const child = Bun.spawn([process.execPath, "test", join(import.meta.dir, "store.engine.cases.ts")], { cwd: resolve(import.meta.dir, "../../.."), env: { ...process.env, CODEPUPPY_LEDGER_PROOF_USER_DATA: userData, CODEPUPPY_LEDGER_PROOF_MARKER: marker }, stdout: "pipe", stderr: "pipe" })
+    const rendezvous = join(root, "connection.json")
+    const child = Bun.spawn([process.execPath, "test", join(import.meta.dir, "store.engine.cases.ts")], { cwd: resolve(import.meta.dir, "../../.."), env: { ...process.env, CODEPUPPY_LEDGER_PROOF_USER_DATA: userData, CODEPUPPY_LEDGER_PROOF_MARKER: marker, CODEPUPPY_LEDGER_PROOF_CONNECTION: rendezvous }, stdout: "pipe", stderr: "pipe" })
     const timer = setTimeout(() => child.kill(), 90_000)
-    const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+    const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+    for (let attempt = 0; attempt < 400 && !existsSync(rendezvous); attempt++) await Bun.sleep(25)
+    expect(existsSync(rendezvous)).toBe(true)
+    const connection = JSON.parse(readFileSync(rendezvous, "utf8"))
+    const names = JSON.parse(readFileSync(paths.runtimeSnapshot, "utf8")).packages.flatMap((pkg: { entries: { hostName: string; entry: { kind: string } }[] }) => pkg.entries.filter(item => item.entry.kind === "mcp").map(item => item.hostName))
+    const convergence = await createManagedMcpConvergence({ root: () => paths.engine, userDataPath: () => userData, directory: () => connection.directory, awaitServer: async () => connection, credentialsPublished: async () => {} })(names)
+    expect(convergence.map(item => item.status)).toContain("connected")
+    writeFileSync(rendezvous + ".ack", "ready")
+    const [stdout, stderr, code] = await output
+
     clearTimeout(timer)
     expect(code, stdout + stderr).toBe(0)
     expect(stdout + stderr).toMatch(/\b1 pass\b/)
     expect(stdout + stderr).toMatch(/\b0 fail\b/)
   } finally {
     await uninstallPackage(store, manifest.id, "global")
-    await closePackagesStore()
+    await fixture.close()
     rmSync(root, { recursive: true, force: true })
   }
 }, 120_000)

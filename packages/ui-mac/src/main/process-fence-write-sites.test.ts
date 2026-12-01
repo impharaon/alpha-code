@@ -31,17 +31,11 @@ const MAIN_ONLY_SITES = [
   "packages/ext/src/policy/store.ts\trenameSync\tfile",
   "packages/ext/src/policy/store.ts\trenameSync\ttmp",
   "packages/ext/src/policy/store.ts\twriteFileSync\ttmp",
-  "packages/ui-mac/src/main/codepuppy-installs.ts\tmkdirSync\troot",
-  "packages/ui-mac/src/main/codepuppy-installs.ts\trenameSync\tfile",
   "packages/ui-mac/src/main/codepuppy-secret-files.ts\tchmodSync\tdir",
   "packages/ui-mac/src/main/codepuppy-secret-files.ts\tmkdirSync\tdir",
   "packages/ui-mac/src/main/codepuppy-secret-files.ts\topenSync\tfile",
   "packages/ui-mac/src/main/codepuppy-secret-files.ts\trmSync\tfile",
   "packages/ui-mac/src/main/codepuppy-secret-files.ts\trmSync\tpath.join(dir, leftover)",
-  "packages/ui-mac/src/main/ext-receipt-v2.ts\tmkdirSync\troot",
-  "packages/ui-mac/src/main/ext-receipt-v2.ts\trenameSync\tfile",
-  "packages/ui-mac/src/main/ext-receipt-v2.ts\tunlinkSync\tfile",
-  "packages/ui-mac/src/main/ext-receipt-v2.ts\twriteFileSync\tevidence",
 ]
 
 /** 一个源文件从某个模块拿到的值绑定(静态 import 与 `await import()` 的解构;整块拿 = "*";type-only 不算)。 */
@@ -144,7 +138,8 @@ describe("I2:main-only 写者在 sidecar 闭包里没有调用方", () => {
     }
     expect(offenders).toEqual([])
     // #1776 AC-13/14(cab63d0820):注入模块按账本把插件包的 MCP 定义中和成模板,直到 main 收敛时才绑定;同样只读、sideEffectFree。
-    expect(calls.sort()).toEqual(["packages/ui-mac/src/main/codepuppy-config-injection.ts: readPackageLedgerStateV1", "packages/ui-mac/src/main/ext-disabled-injection.ts: readLedgerV2"])
+    expect(calls).toEqual([])
+    expect(valueImports("packages/ui-mac/src/main/codepuppy-config-injection.ts", /(^|\/)extension-runtime-snapshot-read(\.ts)?$/).names).toEqual(["readRuntimeSnapshot"])
   })
   test("sidecar closure never imports the package database owner or its main service", () => {
     const owners = closure.flatMap(rel => valueImports(rel, /(?:^|\/)packages-store(?:\/(?:index|service))?(?:\.ts)?$/).names.map(name => `${rel}: ${name}`))

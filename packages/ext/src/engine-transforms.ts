@@ -33,7 +33,7 @@ const isObj = (value: unknown): value is Record<string, unknown> => !!value && t
 /** v1 形状的 MCP 条目 → 2.x `Mcp.ServerConfig`。只搬两边同名同义的字段;`enabled: false` ⇒ `disabled: true`。认不出 type ⇒ undefined。 */
 export function toServerConfig(entry: unknown): Mcp.ServerConfig | undefined {
   if (!isObj(entry)) return undefined
-  const disabled = entry.enabled === false ? { disabled: true } : {}
+  const disabled = entry.enabled === false || entry.disabled === true ? { disabled: true } : {}
   const codemode = typeof entry.codemode === "boolean" ? { codemode: entry.codemode } : {}
   const stringRecord = (value: unknown) =>
     isObj(value) && Object.values(value).every((item) => typeof item === "string") ? (value as Record<string, string>) : undefined

@@ -18,13 +18,13 @@ import { tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { parse } from "jsonc-parser"
 import { executeClear, planClear, type ClearRoots, type FsDeps } from "./data-clear"
-import { tryAcquireBundleLock } from "./ext-bundle-lock"
+
 import {
   planDanglingSweep,
   sweepEngineConfigDanglingUnlocked,
   type DanglingPathInspection,
 } from "./engine-config-dangling"
-import { withConfigWriteLock } from "./ext-config"
+
 
 const ENV_KEYS = [
   "CODEPUPPY_GLOBAL_DIR",
@@ -168,7 +168,7 @@ describe("config target safety and writes", () => {
       join(roots.engineData, "gone.js"),
       join(temporary, ".alpha", "gone.js"),
     ]
-    const target = join(roots.codepuppyGlobal, "codepuppy.jsonc")
+    const target = layoutPaths(roots.userData).config
     writeFileSync(target, JSON.stringify({ plugin: guarded }))
 
     const outcome = sweepEngineConfigDanglingUnlocked({
@@ -186,7 +186,7 @@ describe("config target safety and writes", () => {
   test("trailing-comma configs match engine parsing for healthy and dangling refs", () => {
     const live = join(layoutPaths(roots.userData).mcpSecrets, "demo", "LIVE")
     const dangling = join(layoutPaths(roots.userData).mcpSecrets, "demo", "GONE")
-    const target = join(roots.codepuppyGlobal, "codepuppy.jsonc")
+    const target = layoutPaths(roots.userData).config
     mkdirSync(dirname(live), { recursive: true })
     writeFileSync(live, "secret")
     const config = (secret: string) => `{
@@ -251,7 +251,7 @@ describe("config target safety and writes", () => {
 
   test("data-level sweep leaves standalone and surviving truth byte-exact", () => {
     const plugin = join(roots.userData, "gone.js")
-    const alpha = join(roots.codepuppyGlobal, "codepuppy.jsonc")
+    const alpha = layoutPaths(roots.userData).config
     const legacy = join(roots.opencodeHome, "opencode.jsonc")
     const original = JSON.stringify({ plugin: [plugin] })
     writeFileSync(alpha, original)
@@ -271,7 +271,7 @@ describe("config target safety and writes", () => {
   })
 
   test("parse-error target gets zero writes", () => {
-    const target = join(roots.codepuppyGlobal, "codepuppy.jsonc")
+    const target = layoutPaths(roots.userData).config
     const original = `{ "mcp": { "demo": { "environment": { "TOKEN": "{file:${join(roots.userData, "gone")}}" } }`
     writeFileSync(target, original)
 
@@ -290,7 +290,7 @@ describe("config target safety and writes", () => {
 
   test("boot keeps an uncertain ref and raises the existing fail-closed gap", () => {
     const plugin = join(roots.userData, "uncertain.js")
-    const target = join(roots.codepuppyGlobal, "codepuppy.jsonc")
+    const target = layoutPaths(roots.userData).config
     const original = JSON.stringify({ plugin: [plugin] })
     writeFileSync(target, original)
 
@@ -325,10 +325,10 @@ describe("config target safety and writes", () => {
     expect(outcome.enforcementGap).toEqual([])
   })
 
-  test("CODEPUPPY_JSONC_TRUTH_DISABLE sweeps only the routed independent G config", () => {
+  test("retired truth override keeps both routed user inputs under the current cleanup authority", () => {
     process.env.CODEPUPPY_JSONC_TRUTH_DISABLE = "1"
     const plugin = join(roots.userData, "gone.js")
-    const alpha = join(roots.codepuppyGlobal, "codepuppy.jsonc")
+    const alpha = layoutPaths(roots.userData).config
     const legacy = join(engineStoragePaths().config, "opencode.json")
     const original = JSON.stringify({ plugin: [plugin] })
     writeFileSync(alpha, original)
@@ -342,16 +342,16 @@ describe("config target safety and writes", () => {
       inspectPath: inspector({ absent: [plugin] }),
     })
 
-    expect(readFileSync(alpha, "utf8")).toBe(original)
+    expect((parse(readFileSync(alpha, "utf8")) as { plugin: string[] }).plugin).toEqual([])
     expect((parse(readFileSync(legacy, "utf8")) as { plugin: string[] }).plugin).toEqual([])
-    expect(outcome.changedFiles).toEqual([legacy])
+    expect(outcome.changedFiles).toEqual([alpha, legacy])
   })
 
-  test("CODEPUPPY_LEGACY_INSTALL_ROOT leaves standalone configs untouched", () => {
+  test("retired install-root override leaves standalone configs untouched while cleaning the owned user config", () => {
     process.env.CODEPUPPY_LEGACY_INSTALL_ROOT = "1"
     const plugin = join(roots.userData, "gone.js")
     const targets = [
-      join(roots.codepuppyGlobal, "codepuppy.jsonc"),
+      layoutPaths(roots.userData).config,
       join(roots.opencodeHome, "opencode.jsonc"),
       join(process.env.OPENCODE_CONFIG_DIR!, "opencode.jsonc"),
     ]
@@ -366,34 +366,13 @@ describe("config target safety and writes", () => {
       inspectPath: inspector({ absent: [plugin] }),
     })
 
-    targets.forEach((target) => expect(readFileSync(target, "utf8")).toBe(original))
-    expect(outcome.changedFiles).toEqual([])
+    expect((parse(readFileSync(targets[0]!, "utf8")) as { plugin: string[] }).plugin).toEqual([])
+    targets.slice(1).forEach((target) => expect(readFileSync(target, "utf8")).toBe(original))
+    expect(outcome.changedFiles).toEqual([targets[0]!])
     expect(outcome.enforcementGap).toEqual([])
   })
 
-  test("a busy config lock prevents the sweep callback from writing", () => {
-    const plugin = join(roots.userData, "gone.js")
-    const target = join(roots.codepuppyGlobal, "codepuppy.jsonc")
-    const original = JSON.stringify({ plugin: [plugin] })
-    writeFileSync(target, original)
-    const held = tryAcquireBundleLock(roots.codepuppyGlobal, { txId: "held-by-test" })
-    expect(held.ok).toBe(true)
-    if (!held.ok) return
 
-    try {
-      const result = withConfigWriteLock(() => sweepEngineConfigDanglingUnlocked({
-        phase: "credentials-clear",
-        userDataPath: roots.userData,
-        engineDataPath: roots.engineData,
-        homeDir: temporary,
-        inspectPath: inspector({ absent: [plugin] }),
-      }))
-      expect(result).toMatchObject({ ok: false })
-      expect(readFileSync(target, "utf8")).toBe(original)
-    } finally {
-      held.lock.release()
-    }
-  })
 })
 
 // 注意边界:下面这条用例**手工拼装** executeClear + withConfigWriteLock + sweep 的等价链 ——
@@ -407,7 +386,7 @@ test("credential-level clear leaves codepuppy.jsonc with no guarded dangling ref
   mkdirSync(dirname(secret), { recursive: true })
   writeFileSync(plugin, "export default {}")
   writeFileSync(secret, "secret")
-  const target = join(roots.codepuppyGlobal, "codepuppy.jsonc")
+  const target = layoutPaths(roots.userData).config
   writeFileSync(
     target,
     `{
@@ -445,7 +424,7 @@ test("credential-level clear leaves codepuppy.jsonc with no guarded dangling ref
   }
   const clearPlan = planClear(realFs, "credentials", roots)
   executeClear(realFs, clearPlan, roots, { includeShared: true })
-  const result = withConfigWriteLock(() => {
+  const result = (() => {
     return {
       acquired: true as const,
       sweep: sweepEngineConfigDanglingUnlocked({
@@ -455,7 +434,7 @@ test("credential-level clear leaves codepuppy.jsonc with no guarded dangling ref
         homeDir: temporary,
       }),
     }
-  })
+  })()
   expect("acquired" in result).toBe(true)
   if (!("acquired" in result)) return
 

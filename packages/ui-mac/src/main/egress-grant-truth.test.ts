@@ -20,7 +20,7 @@ import { isAbsolute, join, relative, resolve } from "node:path"
 import { environmentMutableRoot } from "./codepuppy-environment"
 import { egressGrantTruthPath, readEgressGrantTruth, type EgressGrantRecord } from "./egress-grant-truth"
 import { writeEgressGrantTruth } from "./egress-grant-truth-write"
-import { mcpServerTruthPath } from "./mcp-server-truth"
+
 import { relativeImportClosure, sidecarSourceFiles } from "./process-fence-write-sites"
 import { renderProcessFenceProfile, type ProcessFenceProfileInput } from "./process-fence-profile"
 

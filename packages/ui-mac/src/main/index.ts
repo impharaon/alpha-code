@@ -1,3 +1,5 @@
+import { sessionGrantRegistry } from "./ext-session-grants"
+import type { SessionGrantsEndedEventWire } from "../shared/ext-session-grant-wire"
 import { cleanupLegacyLayout } from "./layout-cleanup"
 import { initializePackagesStore, closePackagesStore } from "./packages-store/service"
 import { layoutPaths } from "./user-data-layout"
@@ -13,7 +15,7 @@ import { configureEgressGrantApproval } from "./network-egress-grants"
 import { registerNetworkEgressIpcHandlers } from "./network-egress-ipc"
 import { clearOfficialConnectorRuntimeOnExit } from "./official-connector-resources"
 import { randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs"
 import * as http from "node:http"
 import { createServer } from "node:net"
 import { homedir, tmpdir } from "node:os"
@@ -56,48 +58,21 @@ import { requestCatalogRefresh } from "./catalog-refresher"
 import { registerProviderIpcHandlers } from "./provider-ipc"
 import { setProviderLifecycleDeps } from "./provider-lifecycle"
 import { forwardInitializationFailure } from "./initialization"
-import {
-  exportDebugLogs,
-  initCrashReporter,
-  initLogging,
-  serverLogRoots,
-  startNetLog,
-  write as writeLog,
-} from "./logging"
+import { exportDebugLogs, initCrashReporter, initLogging, serverLogRoots, startNetLog, write as writeLog } from "./logging"
 import { getStore } from "./store"
 import { CLOUD_PENDING_RUNS_KEY } from "./store-keys"
 import { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, runTabsPreclean } from "./tabs-preclean"
-import { bootFenceWorkspaceTruth, fenceWorkspaceTruthPath } from "./process-fence-workspaces"
+import { bootFenceWorkspaceTruth } from "./process-fence-workspaces"
 import { checkSessionExistsViaFetch } from "./tabs-preclean-io"
 import { parseMarkdown } from "./markdown"
 import { createDbMenuActions, runDbPreflightBoot } from "./db-safety-boot"
 import { createDataClearAction } from "./data-clear-boot"
 import { createMenu } from "./menu"
-import {
-  currentConfigFenceRoots,
-  forkedSecretNames,
-  pushCredentialsToSidecar,
-  getDefaultServerUrl,
-  preferAppEnv,
-  startupShellProbeFence,
-  setDefaultServerUrl,
-  spawnLocalServer,
-  type SidecarListener,
-} from "./server"
+import { currentConfigFenceRoots, forkedSecretNames, pushCredentialsToSidecar, getDefaultServerUrl, preferAppEnv, startupShellProbeFence, setDefaultServerUrl, spawnLocalServer, type SidecarListener } from "./server"
 import { applyPlatformCredentialsHot } from "./codepuppy-secret-files"
 import { setupAutoUpdater, showUpdaterDialog } from "./updater"
 import { revealWindow, windowClose } from "./window-close"
-import {
-  createMainWindow,
-  productWindows,
-  isRecoveryWebContents,
-  registerRendererProtocol,
-  setRelaunchHandler,
-  setBackgroundColor,
-  setDockIcon,
-  setEngineConnection,
-  setWslEngineConnection,
-} from "./windows"
+import { createMainWindow, productWindows, isRecoveryWebContents, registerRendererProtocol, setRelaunchHandler, setBackgroundColor, setDockIcon, setEngineConnection, setWslEngineConnection } from "./windows"
 import { createWslServersController } from "./wsl/servers"
 import { registerWslIpcHandlers } from "./wsl/ipc"
 import { spawnWslSidecar } from "./wsl/sidecar"
@@ -110,36 +85,19 @@ import { MIGRATION_DIR, PROJECTS_LOG, runNamingMigrationBoot } from "./naming-mi
 import { runNamingMigrationDbStep } from "./naming-migration-db"
 import { createMigrationFs } from "./naming-migration-fs"
 import { configureProjectHiddenDirMigration } from "./project-hidden-dir-migration"
-import { reconcileCodePuppyOfficeInstalls } from "./codepuppy-office-instance"
-import { productionCasGcConfig, startCasGcScheduler } from "./ext-cas-gc-scheduler"
+
+
 import { registerSettingsIpcHandlers } from "./settings-ipc"
 import { ensureCodePuppyLayoutDefault } from "./codepuppy-defaults"
-import { initialSelfHealState, noteSpawn, planSelfHeal, SELF_HEAL_MAX_DELAY_MS } from "./sidecar-self-heal"
+import { initialSelfHealState, noteSpawn, planSelfHeal } from "./sidecar-self-heal"
 import { ensureEngineScratchCwd } from "./engine-scratch-cwd"
-import {
-  ENGINE_RUNAWAY_WINDOW_MS,
-  armEngineRunawayGuard,
-  decideEngineRunawayGuard,
-  disarmEngineRunawayGuard,
-  initialEngineRunawayGuardState,
-  resetEngineRunawayGuard,
-} from "./engine-runaway-guard"
+import { ENGINE_RUNAWAY_WINDOW_MS, armEngineRunawayGuard, decideEngineRunawayGuard, disarmEngineRunawayGuard, initialEngineRunawayGuardState, resetEngineRunawayGuard } from "./engine-runaway-guard"
 // #564:catalog-liveness 看门狗(决策逻辑在 catalog-liveness.ts;此处只接线)。
-import {
-  CATALOG_LIVENESS_PROBE_INTERVAL_MS,
-  armCatalogLiveness,
-  decideCatalogLiveness,
-  disarmCatalogLiveness,
-  initialCatalogLivenessState,
-  resetCatalogLiveness,
-  resolveCatalogProbeDirectory,
-  probeCatalogMarker,
-  startCatalogLivenessProbes,
-} from "./catalog-liveness"
+import { CATALOG_LIVENESS_PROBE_INTERVAL_MS, armCatalogLiveness, decideCatalogLiveness, disarmCatalogLiveness, initialCatalogLivenessState, resetCatalogLiveness, resolveCatalogProbeDirectory, probeCatalogMarker, startCatalogLivenessProbes } from "./catalog-liveness"
 import { codepuppyUserWorkspaceDir } from "./codepuppy-user-workspace"
 // #408:session-grant 生命周期接线(会话边界 = sidecar 运行期;栅栏语义见 ext-session-grants.ts)。
-import { sessionGrantRegistry } from "./ext-session-grants"
-import type { SessionGrantsEndedEventWire } from "../shared/ext-session-grant-wire"
+
+
 import { initEndpoints, resolveEndpoints } from "./codepuppy-endpoints"
 import { registerEndpointsIpcHandlers } from "./endpoints-ipc"
 import { registerAppVersionIpcHandler } from "./app-version-ipc"
@@ -151,62 +109,28 @@ import { createRecoveryService, type RecoveryService } from "./recovery-service"
 import { registerRecoveryIpcHandlers } from "./recovery-ipc"
 import { RECOVERY_ACTIONS } from "../shared/recovery"
 import { initByokKeys, injectByokKeysIntoEnv, probeByokVaultDecryption, setByokKeyDeps } from "./codepuppy-byok-keys"
-import {
-  KEYCHAIN_RENAME_STEP,
-  assertKeychainTargetFree,
-  keychainRenameUndo,
-  nativeKeychainPort,
-  planKeychainRename,
-  rollBackNamingMigration,
-  runKeychainRenameStep,
-  settleNamingMigration,
-} from "./keychain-name-migration"
+import { KEYCHAIN_RENAME_STEP, assertKeychainTargetFree, keychainRenameUndo, nativeKeychainPort, planKeychainRename, rollBackNamingMigration, runKeychainRenameStep, settleNamingMigration } from "./keychain-name-migration"
 import { loadFenceAddon, resolveFenceAddonPath } from "./process-fence-apply"
 import { safeStorageBackend } from "./platform"
-import { reconcileEngineConfigTruth } from "./engine-config-truth-boot"
 import { sweepEngineConfigDanglingUnlocked, type DanglingSweepOutcome } from "./engine-config-dangling"
 import { runBootDanglingSweep } from "./boot-dangling-sweep"
 import { creditDanglingSweepForSpawn } from "./dangling-sweep-latch"
-import { withConfigWriteLock } from "./ext-config"
-import { retireCommunityExcelAfterRecovery } from "./community-excel-retirement"
-import { reconcileMcpWorkspaceMarkers } from "./mcp-workspace-marker"
+
+
 import { sweepLegacyCloudMcpAuthEntry } from "./cloud-mcp-auth-sweep"
-import { reconcileDesiredStateAtBoot } from "./ext-install-planner"
-import { resolveBootExtensionSafety } from "./ext-boot-safety"
-import { codepuppyGlobalRoot } from "./codepuppy-installs"
+
+
+
 import { factorySkillSources, reconcileFactorySkills, setFactorySkillDirsForFork } from "./factory-skills"
 import { runGlobalEcosystemGate } from "./ecosystem-gate"
-import {
-  enableProxy,
-  applyAuthEnv,
-  ensureFreshToken,
-  getAuthRenewalTiming,
-  getAuthState,
-  getTokenGeneration,
-  initAuthEnv,
-  isStoredTokenExpired,
-  logout as authLogout,
-  getArchiveAccessToken,
-  getAuthIdentityTag,
-  markTokenGenerationApplied,
-  probeStoredAuthDecryption,
-  setAuthDeps,
-  setAuthMode,
-  startAuth,
-} from "./codepuppy-auth"
+import { enableProxy, applyAuthEnv, ensureFreshToken, getAuthRenewalTiming, getAuthState, getTokenGeneration, initAuthEnv, isStoredTokenExpired, logout as authLogout, getArchiveAccessToken, getAuthIdentityTag, markTokenGenerationApplied, probeStoredAuthDecryption, setAuthDeps, setAuthMode, startAuth } from "./codepuppy-auth"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
 import { createChatArchiveUploader } from "./chat-archive-uploader"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
 import { registerModerationIpcHandlers } from "./moderation-ipc"
 import { errorOutcome, initStartupTimeline, markStartupTimeline } from "./startup-timeline"
 import { awaitBootRenewalGrace, createAuthRenewalScheduler } from "./auth-renewal"
-import {
-  armRespawnGenerationTerminal,
-  createSidecarRespawnQueue,
-  planUnhealthyForkRetry,
-  type SidecarRespawnTrigger,
-  createDeferredRespawn,
-} from "./sidecar-lifecycle"
+import { armRespawnGenerationTerminal, createSidecarRespawnQueue, planUnhealthyForkRetry, type SidecarRespawnTrigger, createDeferredRespawn } from "./sidecar-lifecycle"
 import { armBootGenerationTerminal, createSidecarGenerationState, type SidecarGenerationState } from "./sidecar-generation"
 
 // Electron 应用名 = macOS 钥匙串 safeStorage 条目名的来源(`<应用名> Safe Storage` / `<应用名> Key`)。
@@ -247,6 +171,7 @@ async function killSidecar() {
   server = null
   // #408:蓄意停止 = 会话结束 —— 在任何 await 之前推栅栏(endSession 先撤 active 标记再清 Map),
   // 此后一切在途 grant 授权的迟到 commit 都被拒,复活窗口闭合(Codex 裁决 Q3 竞态不变量)。
+
   endSessionGrants("sidecar-stop")
   await current.stop()
 }
@@ -254,6 +179,8 @@ async function killSidecar() {
 // #408:会话结束的统一收口(蓄意 kill = "sidecar-stop";崩溃 = "sidecar-exit")。幂等:无活跃
 // 会话(endedGen=null,如 respawn 里 killSidecar 已收口后的迟到 exit)不重复发事件。事件 =
 // renderer 把全部会话开关归位的权威信号(respawn 后的 renderer reload 会重查到空集,双保险)。
+
+
 function endSessionGrants(reason: SessionGrantsEndedEventWire["reason"]) {
   const ended = sessionGrantRegistry.endSession()
   if (ended.endedGen === null) return
@@ -269,7 +196,7 @@ let sidecarGen = 0
 // #395/#428:startup reconcile 发现「本应禁用的扩展无法保证从引擎配置移除」或退休桥无法确认
 // 已断链时置位 —— 首个 sidecar fork 前 fail-closed 阻断,绝不让引擎依赖未收敛的旧桥/配置启动。
 let bootEnforcementGap: string[] | null = null
-let bootCurationUnknown = false
+
 let selfHeal = initialSelfHealState()
 let selfHealTimer: NodeJS.Timeout | null = null
 let engineRunawayGuard = initialEngineRunawayGuardState()
@@ -325,8 +252,9 @@ function handleSidecarExit(gen: number, code: number) {
   if (!server) return
   stopEngineRunawayMeter()
   stopCatalogLivenessWatchdog()
-  // #408:崩溃 = 会话结束(栅栏先行;respawn 后新会话从空集开始,grant 无从复活)。
   endSessionGrants("sidecar-exit")
+  // #408:崩溃 = 会话结束(栅栏先行;respawn 后新会话从空集开始,grant 无从复活)。
+
   const plan = planSelfHeal(selfHeal, Date.now())
   selfHeal = plan.state
   if (plan.action === "give-up") {
@@ -403,7 +331,8 @@ function armEngineRunawayMeter(gen: number) {
         { strikes: engineRunawayGuard.strikes },
         "error",
       )
-      current.kill()
+      endSessionGrants("sidecar-stop")
+    current.kill()
       return
     }
 
@@ -414,7 +343,7 @@ function armEngineRunawayMeter(gen: number) {
       "error",
     )
     server = null
-    endSessionGrants("sidecar-stop")
+
     current.kill()
     if (!recoveryService || !mainWindow || mainWindow.isDestroyed()) return
     const plan = { action: "give-up" as const, state: selfHeal }
@@ -970,48 +899,7 @@ const main = Effect.gen(function* () {
     } catch (error) {
       logger.warn("[req065] factory-skills reconcile failed (non-fatal; skills.paths group left untouched)", error)
     }
-    try {
-      const outcome = reconcileEngineConfigTruth(logger, { factorySkillDirs: stripFactory })
-      if (!outcome.skipped && outcome.bailedOut)
-        logger.warn("[req059] engine config reconcile bailed out (kept legacy in place)", { reason: outcome.bailedOut })
-    } catch (error) {
-      bootEnforcementGap = [`engine config reconcile failed: ${error instanceof Error ? error.message : String(error)}`]
-      logger.error("[req059] engine config reconcile failed — blocking sidecar (fail closed)", error)
-    }
-    // #395:startup reconcile —— 账本 desiredState 权威重投影回 codepuppy.jsonc(REQ-059 truth reconcile
-    // 之后、首个 sidecar fork 读 config 之前;双向)。消除「账本 disabled / config enabled」崩溃残留
-    // 与旁路写入的复活面(引擎 import 插件早于任何 config-hook,持久化 config 是唯一权威生效面)。
-    // 失败/跳过一律 loud 且不阻断启动(config 保持原样;fail-closed 细则在函数内)。escape hatch 与
-    // REQ-059 同口径:legacy 模式下 codepuppy.jsonc 非引擎读取目标,不投影。
-    if (process.env.CODEPUPPY_JSONC_TRUTH_DISABLE !== "1" && process.env.CODEPUPPY_LEGACY_INSTALL_ROOT !== "1") {
-      try {
-        // #397:userDataPath/channel 供 session-grant 强制面(已验 catalog 同步读)使用。
-        const ds = reconcileDesiredStateAtBoot(codepuppyGlobalRoot(), {
-          userDataPath: app.getPath("userData"),
-          channel: catalogRegistryChannel(),
-        })
-        if (ds.skipped) logger.warn("[req104-395] desired-state reconcile skipped", { reason: ds.skipped })
-        if (ds.applied.length > 0)
-          logger.log("[req104-395] desired-state residue reprojected into codepuppy.jsonc", { applied: ds.applied })
-        for (const w of ds.warnings) logger.warn(`[req104-395] desired-state reconcile: ${w}`)
-        // r6 B2/B3:有未能保证的禁用项 → 置 fail-closed 位(spawn 前阻断引擎)。
-        if (ds.enforcementGap && ds.enforcementGap.length > 0) {
-          bootCurationUnknown = ds.curationUnknown === true
-          bootEnforcementGap = [...(bootEnforcementGap ?? []), ...ds.enforcementGap]
-          logger.error(
-            "[req104-395] desired-state enforcement gap — disabled extensions cannot be guaranteed; blocking sidecar",
-            { gap: ds.enforcementGap },
-          )
-        }
-      } catch (error) {
-        // reconcile 自身抛错(不该发生 — 内部已捕获)= 无法确认禁用态 → fail-closed。
-        bootEnforcementGap = [
-          ...(bootEnforcementGap ?? []),
-          `desired-state reconcile threw: ${error instanceof Error ? error.message : String(error)}`,
-        ]
-        logger.error("[req104-395] desired-state reconcile crashed — blocking sidecar (fail closed)", error)
-      }
-    }
+
   }
   // REQ-053 AC2: boot dangling sweep is not skipped under OPENCODE_TEST_ONBOARDING.
   // Isolation still omits REQ-059/065/104 reconcile and the global ecosystem gate.
@@ -1037,11 +925,6 @@ const main = Effect.gen(function* () {
   } catch (error) {
     logger.warn("[req144-t3] legacy cloud mcp-auth sweep failed (non-fatal)", error)
   }
-  // REQ-155 `#1244`:随包 Office 连接器跟随运行中的实例 —— 当前根里指着旧 bundle 的 server 路径重锚到
-  // 本 bundle;当前根里没有、兄弟渠道根里有的 committed 记录经安装同一道写策略收养进来。排在 marker
-  // reconcile 之前:marker reconcile 认模板需要当前 server 路径。锚在 codepuppy-office-instance.test.ts。
-  reconcileCodePuppyOfficeInstalls()
-  reconcileMcpWorkspaceMarkers()
   ensureCodePuppyLayoutDefault()
   // Packaged builds only: on macOS this sets the user-level Launch Services handler pref to the
   // bundle the process runs from — in dev that is node_modules' bare Electron.app, which then hijacks
@@ -1131,19 +1014,17 @@ const main = Effect.gen(function* () {
   })
   // REQ-135 retirement is a ledger mutation, so it waits for crash recovery and then takes the
   // same global extension lock before touching config/receipts. The result is awaited pre-sidecar.
-  const communityExcelRetirement = TEST_ONBOARDING
-    ? Promise.resolve({ ok: true as const, configRemoved: false, receiptRemoved: false })
-    : retireCommunityExcelAfterRecovery(extLedgerReady)
+
   // REQ-032:启动预热远端 catalog(ETag 缓存;失败静默回退,进 hub 时再刷)
   const bootCatalogRefresh = refreshRemoteCatalog(app.getPath("userData"), registryChannel)
   void bootCatalogRefresh.catch(() => {})
   // REQ-102 #318:CAS GC 生产触发(5min 首跑 + 24h 链式周期;锁忙/mark 根损坏 = 本轮跳过等下轮)。
   // 配置经唯一权威取值点 productionCasGcConfig(冻结共享 CAS 根 + 三环境根 + 无条件 seed lock +
   // 显式非零 grace,已单测钉死)。
-  const casGcConfig = productionCasGcConfig()
-  const casGc = startCasGcScheduler(casGcConfig)
-  app.once("will-quit", () => casGc.stop())
-  registerSettingsIpcHandlers(casGcConfig)
+
+
+
+  registerSettingsIpcHandlers()
   registerAccountIpcHandlers()
   registerCloudIpcHandlers()
   // 上次退出时还没取回的云任务结果按同一退避接着取(cloud-run-tracker I9);令牌还没换好时由 onChanged 再接一次。
@@ -1442,19 +1323,8 @@ const main = Effect.gen(function* () {
       })
     }
 
-    const communityExcel = yield* Effect.promise(() => communityExcelRetirement)
-    if (!communityExcel.ok) {
-      const gap = `REQ-135 community Excel retirement failed: ${communityExcel.reason}`
-      bootEnforcementGap = [...(bootEnforcementGap ?? []), gap]
-      logger.error("[req135-1012] community Excel retirement failed — blocking sidecar (fail closed)", {
-        reason: communityExcel.reason,
-      })
-    } else if (communityExcel.configRemoved || communityExcel.receiptRemoved) {
-      logger.log("[req135-1012] community Excel install retired", {
-        configRemoved: communityExcel.configRemoved,
-        receiptRemoved: communityExcel.receiptRemoved,
-      })
-    }
+
+
 
     // S17 T3(C17+B14)DB 安全带预检:水位比对 → DB 超前阻断 / 将前进先备份 / 损坏走恢复
     // The DB safety belt runs only on the initial spawn (not respawn: startup already verified,
@@ -1478,35 +1348,11 @@ const main = Effect.gen(function* () {
     // #395/#428:startup reconcile 判定配置禁用面或退休桥断链无法保证 → fail-closed 拒绝
     // spawn 引擎。gap 细节已 error 记日志；只 gate 首次 spawn(respawn 不重跑 reconcile)。
     if (bootEnforcementGap) {
-      // Packaged VERIFY (OPENCODE_TEST_ONBOARDING) must observe exit 1 without dismissing a modal.
-      if (TEST_ONBOARDING) {
-        logger.error("[req104-395] refusing to spawn sidecar — extension disable state cannot be guaranteed", { gap: bootEnforcementGap })
-        app.exit(1)
-        return
-      }
-      const refusal = yield* Effect.promise(() => resolveBootExtensionSafety(
-        { enforcementGap: bootEnforcementGap!, curationUnknown: bootCurationUnknown },
-        {
-          refresh: () => bootCatalogRefresh,
-          reconcile: async () => {
-            await extLedgerReady
-            const ds = reconcileDesiredStateAtBoot(codepuppyGlobalRoot(), { userDataPath: app.getPath("userData"), channel: registryChannel })
-            if (ds.skipped) logger.warn("[req104-395] desired-state reconcile skipped", { reason: ds.skipped })
-            if (ds.applied.length > 0)
-              logger.log("[req104-395] desired-state residue reprojected into codepuppy.jsonc", { applied: ds.applied })
-            for (const w of ds.warnings) logger.warn(`[req104-395] desired-state reconcile: ${w}`)
-            return ds
-          },
-          warn: (message, detail) => logger.warn(message, detail),
-        },
-      ))
-      if (refusal) {
-        logger.error("[req104-395] refusing to spawn sidecar — extension disable state cannot be guaranteed", { gap: refusal.gap })
-        dialog.showErrorBox(refusal.title, refusal.message)
-        app.exit(1)
-        return
-      }
-    }
+    logger.error("Engine startup prerequisites are incomplete", { gap: bootEnforcementGap })
+    if (!TEST_ONBOARDING) dialog.showErrorBox("Code Puppy 启动准备没有完成", bootEnforcementGap.join("\n"))
+    app.exit(1)
+    return
+  }
 
     yield* Effect.promise(() => extLedgerReady)
     logger.log("spawning sidecar", { url })
@@ -1573,7 +1419,8 @@ const main = Effect.gen(function* () {
     })
     server = listener
     armEngineRunawayMeter(spawnGen)
-    sessionGrantRegistry.beginSession(spawnGen) // #408:新会话空集起步(grant 面绑本代)
+      sessionGrantRegistry.beginSession(spawnGen)
+     // #408:新会话空集起步(grant 面绑本代)
     const connection: EngineConnection = { url, username: "opencode", password }
     // I8:renderer 发往引擎源的请求由 main 补口令(windows.ts 的 onBeforeSendHeaders);重启时地址与口令不变。
     setEngineConnection(connection)
@@ -1632,26 +1479,14 @@ const main = Effect.gen(function* () {
     }
     try {
       logger.log("respawning sidecar", { reason: trigger })
-      const lockedSweep = withConfigWriteLock(() => ({
+      const lockedSweep = ({
         acquired: true as const,
         outcome: sweepEngineConfigDanglingUnlocked({
           phase: "respawn",
           userDataPath: app.getPath("userData"),
           engineDataPath: engineStorage.data,
         }),
-      }))
-      if (!("acquired" in lockedSweep)) {
-        const retryDelayMs = Math.min(1000 * 2 ** selfHeal.attempts, SELF_HEAL_MAX_DELAY_MS)
-        logger.error(
-          `[req053-dangling-sweep] respawn sweep skipped; retrying this spawn in ${retryDelayMs}ms: ${lockedSweep.reason}`,
-        )
-        if (selfHealTimer) clearTimeout(selfHealTimer)
-        selfHealTimer = setTimeout(() => {
-          selfHealTimer = null
-          void requestSidecarRespawn?.(trigger)
-        }, retryDelayMs)
-        return false
-      }
+      })
       recordDanglingSweep("respawn", lockedSweep.outcome)
       if (lockedSweep.outcome.enforcementGap.length > 0) {
         logger.error("[req053-dangling-sweep] respawn enforcement gap — refusing this spawn", {
@@ -1723,7 +1558,7 @@ const main = Effect.gen(function* () {
       const { listener, injectionFailure } = await spawning
       server = listener
       armEngineRunawayMeter(spawnGen)
-      sessionGrantRegistry.beginSession(spawnGen) // #408:respawn = 新会话,grant 恒从空集开始
+       // #408:respawn = 新会话,grant 恒从空集开始
       // B5 验收②:未健康不 reload —— reload 进死后端只会白屏(REQ-014 同族),留旧 renderer 状态。
       const healthy = await terminal
       if (healthy) markTokenGenerationApplied(forkTokenGeneration)

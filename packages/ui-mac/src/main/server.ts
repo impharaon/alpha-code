@@ -1,8 +1,9 @@
+import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { endpointRouteSelection } from "./codepuppy-endpoints"
 import { configureUserDataPath } from "./user-data-path"
 import { desktopUserDataPath } from "./user-data-path"
 import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+
 import type { EngineStoragePaths } from "@opencode/util/codepuppy-bootstrap"
 import { createFenceRevisionRequester } from "./execution-fence-revision"
 import { requestSidecarStop } from "./sidecar-stop"
@@ -47,14 +48,14 @@ import { tryGetCodePuppyEnvironment } from "./codepuppy-environment"
 import { buildCodePuppyBootstrap, usableExportedPaths } from "./codepuppy-bootstrap-build"
 import { exportedFlag } from "@opencode/util/codepuppy-bootstrap"
 import { factorySkillDirsForFork } from "./factory-skills"
-import { resourcesRoot } from "./ext-fs-installer"
+import { resourcesRoot } from "./runtime-resources"
 import { syncSecretFiles } from "./codepuppy-secret-files"
 import { buildCredentialTable, mainCredentialLayout } from "./codepuppy-credential-table"
 import { answerCredentialsMessage, attachCredentialPublication, type CredentialsMessage } from "./sidecar-credentials"
 import { customProviderSecretValues } from "./codepuppy-byok-keys"
 import { ignoredConfigProviderBlocks, ignoredConfigRemoteMcpEntries } from "./ext-config"
 import { readCustomProviderRecords } from "./custom-provider-records"
-import { readMcpServerRecordsForGeneration } from "./mcp-server-records"
+import { installedMcpDestinations } from "./packages-store/queries"
 import { buildCodePuppyModelConfig } from "./codepuppy-models"
 import { watchExplicitSources, writeEngineConfigForFork } from "./engine-explicit-config"
 import { pinAppliedCatalog } from "./codepuppy-live-allowlist"
@@ -97,7 +98,7 @@ import { createWriteProbeRequester, type WorkspaceWriteGrantReply, type Workspac
 import { configFenceLocations, fenceNameKey, processFenceRulesCover, processFenceWriteRules, resolveEngineRoots, type ProcessFenceWriteRule, type ProcessFenceWriteRules, type WorkspaceDirectoryInput } from "./process-fence-profile"
 import { codepuppyGlobalRoot, codepuppyJsoncPath } from "./engine-config-truth"
 import { ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
-import { fenceWorkspaceTruthPath, readWorkspaceTruthOrThrow, writableLocationTruthPath, type FenceRunWritable } from "./process-fence-workspaces"
+import { readWorkspaceTruthOrThrow, type FenceRunWritable } from "./process-fence-workspaces"
 import { homedir } from "node:os"
 import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { defaultPolicyBaseDir } from "../../../ext/src/policy/resolver"
@@ -109,7 +110,7 @@ import { forkLauncherAuthority, openConnectorLaunchMain } from "./connector-laun
 import type { LaunchActionResult } from "../../../util/src/codepuppy-connector-launch"
 import { DOCUMENT_RUNTIME_LAUNCH_SERVER } from "../../../util/src/codepuppy-document"
 import { attributeConnectorEgress, isConnectorAttributionHeader } from "./connector-egress-attribution"
-import type { CatalogEntry } from "../renderer/extensions/catalog-types"
+
 import { openDocumentGeneration } from "./document-generation"
 import { documentBootstrap } from "./document-resources"
 import { documentRuntimeLocations } from "./document-runtime"
@@ -190,8 +191,8 @@ type SpawnLocalServerOptions = {
    * `receive` 与 writeProbes 并列挂在 `child.on("message")` 上;ready 之后 `attach`,子进程退出时调它返回的断开函数。
    */
   codepuppySidecar?: CodePuppySidecarHost
-  /** #1760: the effective catalog the pre-spawn dependency read resolves installed declarations against (ext-ipc's resolver). */
   connectorCatalogs?: () => readonly { entries: readonly CatalogEntry[]; version: string }[]
+  /** #1760: the effective catalog the pre-spawn dependency read resolves installed declarations against (ext-ipc's resolver). */
   /** R8: rewrite an explicit connector cwd through its existing writer; `location` means the chosen folder is the reconnect Location. */
   connectorWorkspace?: (identity: { directory: string; server: string }, folder: string) => import("./connector-workspace-binding").ConnectorWorkspaceBinding
   /**
@@ -300,7 +301,7 @@ export function __resetIgnoredConfigProvidersLogForTests(): void {
 function refreshConfiguredEgressDestinations(userDataPath: string) {
   const selection = endpointRouteSelection()
   try {
-    const mcpServers = tryGetCodePuppyEnvironment() || process.env.CODEPUPPY_GLOBAL_DIR ? readMcpServerRecordsForGeneration((line) => getLogger()?.warn(line)) : []
+    const mcpServers = tryGetCodePuppyEnvironment() || process.env.CODEPUPPY_GLOBAL_DIR ? installedMcpDestinations() : []
     const platform = (entries: Record<string, string>, prefix: string) => Object.entries(entries).flatMap(([key, url]) => {
       const destination = egressDestinationFromBaseUrl(url, `${prefix}:${key}`)
       return destination ? [destination] : []

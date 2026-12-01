@@ -1,53 +1,19 @@
+import type { EntryV2 } from "@codepuppy/kernel"
+import type { Staging } from "./packages-store"
+import { packagesStore } from "./packages-store/service"
+import { installedPackages } from "./packages-store/queries"
+import { officialConnectorName } from "./official-connector-names"
 import { writeLayerFile } from "./layer-file"
 import { layoutPaths } from "./user-data-layout"
 import { desktopUserDataPath } from "./user-data-path"
-import { applyEdits, modify } from "jsonc-parser"
-import {
-  collectMergedMcpRefPathsStrict,
-  mcpPluginTargetPath,
-  readMcpLeafStrict,
-  releasePreparedTxResources,
-  withConfigWriteLock,
-  writeConfigTextAtomic,
-} from "./ext-config"
-import { collectMcpFileRefPaths } from "./codepuppy-mcp-secrets"
 import { codepuppyGlobalRoot } from "./engine-config-truth"
-import { tryAcquireBundleLock } from "./ext-bundle-lock"
-import { findRecordV2, markOfficialRuntimeAvailable, reconcileSkillsDerivation } from "./ext-receipt-v2"
-import { probeTransactionJournals, type TxPreparedResourceV1 } from "./ext-transaction"
-import { removeMcpServerRecord, upsertMcpServerRecord } from "./mcp-server-lifecycle"
-// alpha-web#256: two closed recipes; only ciphertext survives a stopped application.
 import { createHash, randomUUID } from "node:crypto"
-import {
-  constants,
-  chmodSync,
-  closeSync,
-  existsSync,
-  fstatSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  rmSync,
-  rmdirSync,
-} from "node:fs"
+import { constants, chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 
 import { environmentFromMutableRoot } from "./codepuppy-environment"
 import { credentialStoreWritten } from "./sidecar-credentials"
-import {
-  DBHUB_READONLY_TOML,
-  OFFICIAL_CONNECTOR_NAMES,
-  isOfficialConnector,
-  officialConnectorBackend,
-  officialConnectorFailure,
-  officialNodeCommand,
-  officialRuntimeParent,
-  insideDirectory,
-  type OfficialConnectorName,
-} from "./official-connector-recipes"
+import { DBHUB_READONLY_TOML, isOfficialConnector, officialConnectorBackend, officialConnectorFailure, officialNodeCommand, officialRuntimeParent, type OfficialConnectorName } from "./official-connector-recipes"
 
 const runs = new Map<string, string>()
 // Check every managed ancestor, never follow a planted link or adopt somebody else's directory.
@@ -151,10 +117,10 @@ export function assertOfficialConnectorSecret(name: OfficialConnectorName, value
     throw officialConnectorFailure()
 }
 
-export function officialConnectorConfig(root: string, name: OfficialConnectorName, version: string) {
+export function officialConnectorConfig(root: string, name: OfficialConnectorName, version: string, server: string) {
   const paths = officialConnectorPaths(root, name, version)
   const variable = name === "github-official" ? "GITHUB_PERSONAL_ACCESS_TOKEN" : "DSN"
-  const file = join(officialRuntimeRoot(root), name, version, variable)
+  const file = join(officialRuntimeRoot(root), server, version, variable)
   const ref = `{file:${file}}`
   if (name === "github-official")
     return {
@@ -179,11 +145,14 @@ export function officialConnectorConfig(root: string, name: OfficialConnectorNam
   }
 }
 
-export function prepareOfficialConnector(root: string, name: OfficialConnectorName, version: string, value: string) {
+export function prepareOfficialConnector(tx: Staging, root: string, name: OfficialConnectorName, value: string, server: string) {
   try {
     assertOfficialConnectorSecret(name, value)
     const encrypted = officialConnectorBackend().encryptString(value)
+    const version = tx.txId
     const paths = officialConnectorPaths(root, name, version)
+    tx.registerSecretDir(paths.secret)
+    if (name === "dbhub-readonly") tx.registerSecretDir(paths.config)
     managedDirectory(paths.base, paths.secret)
     writeProtected(join(paths.secret, "secret.enc"), encrypted)
     if (name === "dbhub-readonly") {
@@ -197,7 +166,8 @@ export function prepareOfficialConnector(root: string, name: OfficialConnectorNa
         }),
       )
     }
-    restoreOfficialConnector(root, name, version)
+    restoreOfficialConnector(root, name, version, "disabled", server)
+    return join(paths.secret, "secret.enc")
   } catch {
     throw officialConnectorFailure()
   }
@@ -207,7 +177,8 @@ export function restoreOfficialConnector(
   root: string,
   name: OfficialConnectorName,
   version: string,
-  state: "enabled" | "disabled" = "enabled",
+  state: "enabled" | "disabled",
+  server: string,
 ) {
   try {
     const paths = officialConnectorPaths(root, name, version)
@@ -216,7 +187,7 @@ export function restoreOfficialConnector(
       ? officialConnectorBackend().decryptString(readProtected(join(paths.secret, "secret.enc")))
       : ""
     if (state === "enabled") assertOfficialConnectorSecret(name, value)
-    const next = officialConnectorConfig(root, name, version)
+    const next = officialConnectorConfig(root, name, version, server)
     managedDirectory(officialRuntimeRoot(root), dirname(next.file))
     const written = !existsSync(next.file) || readProtected(next.file).toString() !== value
     if (written) {
@@ -236,165 +207,80 @@ export function restoreOfficialConnector(
       )
         throw officialConnectorFailure()
     }
+    availability.set(bindingKey(root, name, version), state === "enabled")
     return { ...next.config, enabled: state === "enabled" }
   } catch {
     throw officialConnectorFailure()
   }
 }
 
-export function removeOfficialConnectorVersion(root: string, name: OfficialConnectorName, version: string) {
+const availability = new Map<string, boolean>()
+const bindingKey = (root: string, name: OfficialConnectorName, version: string) => JSON.stringify([root, name, version])
+let republished: Promise<boolean> = Promise.resolve(true)
+
+export function readOfficialConnectorSecret(root: string, name: OfficialConnectorName, version: string) {
   const paths = officialConnectorPaths(root, name, version)
-  const run = runs.get(root)
-  for (const dir of [paths.secret, paths.config, ...(run ? [join(run, name, version)] : [])]) {
-    if (!existsSync(dir)) continue
-    managedDirectory(insideDirectory(paths.base, dir) ? paths.base : run!, dir)
-    rmSync(dir, { recursive: true })
-  }
+  managedDirectory(paths.base, paths.secret)
+  return officialConnectorBackend().decryptString(readProtected(join(paths.secret, "secret.enc")))
 }
 
-export function removeOfficialConnector(root: string, name: OfficialConnectorName) {
-  const paths = officialConnectorPaths(root, name, "unused")
-  const parents = [dirname(paths.secret), dirname(paths.config)]
-  const versions = new Set(
-    parents.flatMap((parent) => (existsSync(parent) ? (directory(parent), readdirSync(parent)) : [])),
-  )
-  for (const version of versions) removeOfficialConnectorVersion(root, name, version)
-  for (const parent of parents) if (existsSync(parent)) rmdirSync(parent)
-}
-
-export function collectOldOfficialConnectorVersions(root: string, name: OfficialConnectorName, keep: string) {
-  const parent = dirname(officialConnectorPaths(root, name, keep).secret)
-  directory(parent)
-  for (const version of readdirSync(parent)) if (version !== keep) removeOfficialConnectorVersion(root, name, version)
-}
-
-/** Main admission/recovery share the same release decision; never touch a still-live version. */
-export function releaseOfficialConnectorResources(userDataPath: string, resources: readonly TxPreparedResourceV1[]) {
-  // Preserve the legacy batch release's collect-all-errors semantics, including live + orphan
-  // versions in one recovered journal. Official recipes cannot introduce mixed package graphs.
-  releasePreparedTxResources(
-    userDataPath,
-    resources.filter((resource) => resource.store !== "official-connectors"),
-  )
-  for (const resource of resources.filter((resource) => resource.store === "official-connectors")) {
-    if (!isOfficialConnector(resource.server)) throw new Error("invalid official connector resource")
-    const live = collectMergedMcpRefPathsStrict(resource.server)
-    if (!live.ok || live.refs.some((file) => file.includes(`/${resource.server}/${resource.version}/`)))
-      throw new Error("official connector version still referenced or config unreadable")
-    removeOfficialConnectorVersion(codepuppyGlobalRoot(), resource.server, resource.version)
-  }
-}
-
-/** The live leaf names exactly one versioned runtime file of this connector; anything else cannot be restored. */
-function liveOfficialConnectorVersion(root: string, name: OfficialConnectorName): string {
-  const recovery = probeTransactionJournals(root)
-  if (recovery.unreadableDir || recovery.entries.some((entry) => !entry.terminal)) throw officialConnectorFailure()
-  const live = readMcpLeafStrict(name)
-  if (!live.ok || !live.value) throw officialConnectorFailure()
-  const refs = collectMcpFileRefPaths(live.value)
-  const file = refs[0]
-  if (refs.length !== 1 || !file || basename(dirname(dirname(file))) !== name) throw officialConnectorFailure()
+export function officialConnectorGeneration(root: string, entry: EntryV2, secretRefs: Record<string, string>) {
+  const name = officialConnectorName(entry)
+  if (!name) return
+  const prefix = join(layoutPaths(desktopUserDataPath()).connectorSecrets, name) + sep
+  const file = Object.values(secretRefs).map(ref => ref.slice(6, -1)).find(file => file.startsWith(prefix) && basename(file) === "secret.enc")
+  if (!file) return
   const version = basename(dirname(file))
   officialConnectorPaths(root, name, version)
-  return version
+  return { name, version }
+}
+export function officialConnectorAvailable(root: string, entry: EntryV2, secretRefs: Record<string, string>) {
+  const generation = officialConnectorGeneration(root, entry, secretRefs)
+  return !officialConnectorName(entry) || !!generation && availability.get(bindingKey(root, generation.name, generation.version)) === true
 }
 
-// I-11(design v9 §4.4「官方配方的可运行性」):不可运行集合改了之后,在 bundle 锁下按账本与集合重发允许集
-// (reconcileSkillsDerivation 同一路径,不改账本)。锁忙时有界重试;多次改动串成一条,每次都读最新集合。
-const REPUBLISH_ATTEMPTS = 100
-const REPUBLISH_RETRY_MS = 50
-let republished: Promise<boolean> = Promise.resolve(true)
-async function republishPackageAllowSet(): Promise<boolean> {
-  const root = codepuppyGlobalRoot()
-  for (let attempt = 0; attempt < REPUBLISH_ATTEMPTS; attempt++) {
-    const held = tryAcquireBundleLock(root, { txId: `official-runtime-${randomUUID()}` })
-    if (held.ok) {
-      try {
-        const derived = reconcileSkillsDerivation(root)
-        if (!derived.ok) console.warn(`official connector availability: allow-set republish failed: ${derived.reason}`)
-        return derived.ok
-      } finally {
-        held.lock.release()
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, REPUBLISH_RETRY_MS))
-  }
-  console.warn("official connector availability: allow-set republish gave up while the ledger stayed busy; the next ledger write publishes it")
-  return false
+function publishAvailability() {
+  republished = packagesStore().mutate("set-state", async () => {}, () => ({ value: true, afterCommit: [{ kind: "credential-push" }, { kind: "runtime-snapshot" }, { kind: "engine-projection" }] }))
+    .catch(() => { console.warn("official connector availability projection failed"); return false })
 }
-function markAvailability(name: OfficialConnectorName, available: boolean) {
-  if (markOfficialRuntimeAvailable(name, available)) republished = republished.then(republishPackageAllowSet, republishPackageAllowSet)
-}
-/** Resolves once every availability change so far has been republished (or the bounded retry gave up). */
-export function officialAvailabilityPublished(): Promise<boolean> {
-  return republished
-}
+export function officialAvailabilityPublished() { return republished }
 
-/**
- * The per-name final-state step shared by convergeManagedMcp: the direction is the ledger intent read when the
- * convergence run started, never the request's. Enabled = materialize from ciphertext; disabled = write empty.
- * Returns whether the step succeeded; availability follows (only a materialized enabled connector is available).
- */
-export function settleOfficialConnectorCredential(name: OfficialConnectorName, intent: "enabled" | "disabled"): boolean {
+export function settleOfficialConnectorCredential(server: string, intent: "enabled" | "disabled", scopeKey: string) {
   const root = codepuppyGlobalRoot()
-  let settled = false
+  const installed = installedPackages().find(pkg => pkg.scopeKey === scopeKey && pkg.entries.some(item => item.hostName === server && officialConnectorName(item.entry)))
+  const item = installed?.entries.find(item => item.hostName === server)
+  if (!installed || !item) return false
+  const refs = packagesStore().read(db => Object.fromEntries(db.prepare("SELECT secret_id,credential_path FROM package_secrets WHERE pkg = ?").all(installed.pkg).map(row => [String(row.secret_id), `{file:${row.credential_path}}`])))
+  const generation = officialConnectorGeneration(root, item.entry, refs)
+  if (!generation) return false
+  const prior = availability.get(bindingKey(root, generation.name, generation.version))
   try {
-    restoreOfficialConnector(root, name, liveOfficialConnectorVersion(root, name), intent)
-    settled = true
+    restoreOfficialConnector(root, generation.name, generation.version, intent, server)
+    if (prior !== (intent === "enabled")) publishAvailability()
+    return true
   } catch {
-    if (intent === "enabled") console.warn(`official-connector-needs-reentry: ${name}`)
+    availability.set(bindingKey(root, generation.name, generation.version), false)
+    if (prior !== false) publishAvailability()
+    console.warn(`official-connector-needs-reentry: ${generation.name}`)
+    return false
   }
-  markAvailability(name, settled && intent === "enabled")
-  return settled
 }
 
-/** Rebind each committed connector independently; a credential failure must not stop the engine. */
+/** Restore committed ciphertext before the next sidecar's credential publication and explicit image. */
 export function restoreCommittedOfficialConnectors() {
   const root = codepuppyGlobalRoot()
-  try {
-    sweepOfficialConnectorRuntime(root)
-  } catch {
-    console.warn("official connector orphan runtime cleanup failed")
-  }
-  for (const name of OFFICIAL_CONNECTOR_NAMES) {
-    const record = findRecordV2(root, "mcp", name)
-    if (!record) {
-      markAvailability(name, false)
-      continue
-    }
-    let version = ""
-    try {
-      version = liveOfficialConnectorVersion(root, name)
-      projectOfficialConnector(name, restoreOfficialConnector(root, name, version, record.desiredState))
-      markAvailability(name, record.desiredState === "enabled")
-    } catch {
-      // No secret, path or decryption error leaves this boundary. Empty refs remain parseable.
-      console.warn(`official-connector-needs-reentry: ${name}`)
-      markAvailability(name, false)
-      // I-11(v9-8):keep this version's complete definition (leaf + remote record, empty credential). The allow-set
-      // keeps it off; later Locations get the same trusted definition; the ledger intent is untouched.
-      let definition: Record<string, unknown> | undefined
-      try {
-        definition = restoreOfficialConnector(root, name, version, "disabled")
-      } catch {
-        // A missing/invalid recipe cannot safely provide a ref; the engine accepts disable-only leaves.
-      }
-      // A disable-only leaf has no type, so projecting it also removes the remote record.
-      projectOfficialConnector(name, definition ?? { enabled: false })
+  try { sweepOfficialConnectorRuntime(root) } catch { console.warn("official connector orphan runtime cleanup failed") }
+  for (const pkg of installedPackages()) for (const item of pkg.entries) {
+    if (!officialConnectorName(item.entry)) continue
+    const refs = packagesStore().read(db => Object.fromEntries(db.prepare("SELECT secret_id,credential_path FROM package_secrets WHERE pkg = ?").all(pkg.pkg).map(row => [String(row.secret_id), `{file:${row.credential_path}}`])))
+    const generation = officialConnectorGeneration(root, item.entry, refs)
+    if (!generation) continue
+    try { restoreOfficialConnector(root, generation.name, generation.version, pkg.enabled && item.enabled ? "enabled" : "disabled", item.hostName) }
+    catch {
+      try { restoreOfficialConnector(root, generation.name, generation.version, "disabled", item.hostName) } catch { availability.set(bindingKey(root, generation.name, generation.version), false) }
+      console.warn(`official-connector-needs-reentry: ${generation.name}`)
     }
   }
+  publishAvailability()
   return [...runs.values()]
-}
-
-export function projectOfficialConnector(name: OfficialConnectorName, config: Record<string, unknown>) {
-  const written = withConfigWriteLock(() => {
-    const target = mcpPluginTargetPath()
-    const before = readFileSync(target, "utf8")
-    return writeConfigTextAtomic(target, before, applyEdits(before, modify(before, ["mcp", name], config, {})))
-  })
-  if (!written.ok) throw officialConnectorFailure()
-  const remote = config.type === "remote"
-    ? upsertMcpServerRecord({ name, url: config.url as string, headers: config.headers as Record<string, string> })
-    : removeMcpServerRecord(name)
-  if (!remote.ok) throw officialConnectorFailure()
 }

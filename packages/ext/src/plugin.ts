@@ -1,3 +1,5 @@
+import { NEUTRALIZED_MCP_SERVER } from "../../ui-mac/src/main/mcp-default-deny"
+import { readRuntimeSnapshot } from "../../ui-mac/src/shared/extension-runtime-snapshot-read"
 import { registerExecutionPolicy, type ExecutionBinding } from "./policy/execution"
 import { registerPackageHooks } from "./plugin-package-hooks"
 import { registerPackageInvocations } from "./plugin-package-invocation"
@@ -77,7 +79,7 @@ import { nativeFileBlocked, nativeFileKey, type NativeFileSource } from "../../s
 // 监听仍在**模块求值时**挂上(sidecar 在 `start()` 之前预载本模块):main 只在 sidecar ready 那一刻重发排队的重载代际,
 // 监听晚挂一步,那一批就丢了。
 export const PROCESS_STATE_KEY = Symbol.for("codepuppy.ext.process")
-export type ProcessState = { readonly hubBridge: HubBridge; readonly reloads: ReloadScheduler; readonly executionBindings: Map<string, ExecutionBinding> }
+export type ProcessState = { readonly hubBridge: HubBridge; readonly reloads: ReloadScheduler; readonly executionBindings: Map<string, ExecutionBinding>; readonly managedMcpNames: Map<string, Set<string>> }
 
 export function processState(): ProcessState {
   const holder = globalThis as { [PROCESS_STATE_KEY]?: ProcessState }
@@ -94,7 +96,7 @@ export function processState(): ProcessState {
   hubBridge.onReloadRequest((message) =>
     reloads.request({ generation: message.generation, scope: message.scope, reason: message.reason, force: message.force === true }),
   )
-  const state: ProcessState = { hubBridge, reloads, executionBindings: new Map() }
+  const state: ProcessState = { hubBridge, reloads, executionBindings: new Map(), managedMcpNames: new Map() }
   holder[PROCESS_STATE_KEY] = state
   return state
 }
@@ -131,6 +133,9 @@ export const CodePuppyExt: Plugin.Plugin = {
     // `#1698`(DESIGN-upgrade-bootstrap-config §4.2 第 5 步、§4.3):第一步用本 bundle 的解析器读 sidecar 发布的启动文档 —— 没有、
     // 版本或形状不符 ⇒ 抛 ⇒ 本插件 failed ⇒ sidecar 拒报 ready。只读一份冻结的文档,不挂任何钩子,不改 I3 的挂钩次序。
     const bootstrap = codepuppyBootstrap()
+    const seenMcp = processState().managedMcpNames.get(bootstrap.paths.globalRoot) ?? new Set<string>()
+    processState().managedMcpNames.set(bootstrap.paths.globalRoot, seenMcp)
+    for (const pkg of readRuntimeSnapshot(bootstrap.paths.globalRoot)?.packages ?? []) for (const item of pkg.entries) if (item.entry.kind === "mcp" && item.hostName) seenMcp.add(item.hostName)
     // SPEC-engine-config-fence BR-03:工具策略文档由 main 写 —— 有 parentPort 时桥给出 main 的写者(DESIGN-engine-config-fence §4.5)
     const policy = await registerPolicy(context, processState().hubBridge.unattended, processState().hubBridge.installSubject, processState().hubBridge.toolPolicy, processState().hubBridge.network, processState().hubBridge.readWriteScope)
     const directory = context.location.directory
@@ -484,14 +489,23 @@ export const CodePuppyExt: Plugin.Plugin = {
         try {
           const projectMcp = new Set(applyProjectMcp(editor, extConfig().mcp, error))
           // I-11(design v9 §4.4「收口」):受管全局 MCP 开不开只看允许集,排在所有配置文档之后。读不到 ⇒ 非云、非项目 MCP 全停。
+          const snapshot = readRuntimeSnapshot(bootstrap.paths.globalRoot)
+          const owned = new Set(snapshot?.packages.flatMap(pkg => pkg.entries.flatMap(item => item.entry.kind === "mcp" && item.hostName ? [item.hostName] : [])))
+          for (const name of owned) seenMcp.add(name)
           const allowSet = readPackageAllowSet(bootstrap.paths.globalRoot)
           const managed = new Set([...(allowSet?.mcp.map((entry) => entry.name) ?? []), ...(allowSet?.scoped.filter(entry => entry.kind === "mcp").map(entry => entry.name) ?? [])])
-          for (const [name] of editor.list()) {
+          for (const [name, config] of editor.list()) {
+            // A Location rebuild replays the process's launch image. Only retire our old
+            // neutral placeholder; a later user-authored definition keeps its own owner.
+            if (snapshot && seenMcp.has(name) && !owned.has(name) && config.type === NEUTRALIZED_MCP_SERVER.type && config.url === NEUTRALIZED_MCP_SERVER.url && config.disabled === true) {
+              editor.remove(name)
+              continue
+            }
             if (name === bootstrap.cloudMcp?.name || projectMcp.has(name) || (allowSet && !managed.has(name))) continue
             const disabled = !managedMcpAllowedHere(name, allowSet, projectRootFor(directory)?.directory)
             editor.update(name, (config) => {
               // Main publishes real definitions only after the credential acknowledgement.
-              config.disabled = disabled
+              config.disabled = config.type === NEUTRALIZED_MCP_SERVER.type && config.url === NEUTRALIZED_MCP_SERVER.url || disabled
             })
           }
           for (const [name, config] of editor.list()) {

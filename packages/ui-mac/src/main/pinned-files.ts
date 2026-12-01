@@ -6,7 +6,7 @@ import type { EnsurePinnedFileResult, PinnedFileId, PinnedFiles } from "../../..
 import type { DownloadFailureEvidence, PinnedFileDelivery } from "../../../util/src/codepuppy-connector-launch"
 import { CODEPUPPY_GITHUB_RELAY_HOST } from "../shared/codepuppy-config"
 import { sanitizeTransportError, writeChunksChecked } from "./codepuppy-artifact-download"
-import { resourcesRoot } from "./ext-fs-installer"
+import { resourcesRoot } from "./runtime-resources"
 import { layoutPaths } from "./user-data-layout"
 
 /** Same acceptance rules as domestic-cloud-connectivity §4.11.1's relay parser. */

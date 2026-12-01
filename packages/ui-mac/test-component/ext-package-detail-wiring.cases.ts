@@ -2,55 +2,37 @@
 // 随包 catalog 当前没有 packages[]；下列五态均由 pin 的 producer corpus 显式构造，
 // 只证明生产 renderer 路径可达，不声称线上已经有 package 流量。
 
-import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
+
 import { layoutPaths } from "../src/main/user-data-layout"
-import { engineGlobalConfigDirectory } from "../src/main/engine-paths"
-import { afterAll, afterEach, describe, expect, mock, test } from "bun:test"
+
+import { afterAll, afterEach, describe, expect, mock, spyOn, test } from "bun:test"
 import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import bundledCatalog from "../src/renderer/extensions/codepuppy-catalog.json"
 import d5OldCatalog from "../src/renderer/extensions/testvectors/d5-old-catalog.json"
 import type { CatalogPackageViewV1 } from "../src/shared/catalog-package-view"
-import type {
-  CodePuppyPackageEnvelopeV1,
-  McpRemotePayloadV1,
-  PackageProfilePayloadV1,
-} from "../src/shared/host-extension-package-contract/decoder"
-import { evaluatePackageForHost, runCatalogInstallWithPackagePreflight, resolveVerifiedPackageV1 } from "../src/main/package-installability"
+import type { CodePuppyPackageEnvelopeV1, McpRemotePayloadV1, PackageProfilePayloadV1 } from "../src/shared/host-extension-package-contract/decoder"
+import { evaluatePackageForHost, resolveVerifiedPackageV1, runCatalogInstallWithPackagePreflight } from "../src/main/package-installability"
 import { createPackageAdmissionCoordinator, installDesktopPackageV1, savePackageSecretsV1, readPackageAuthorizationV1 } from "../src/main/package-admission"
 import { setPackageStateV1 } from "../src/main/ext-install-planner"
 import { createPluginSources, type SourceSearchResultV1 } from "../src/main/plugin-sources"
 import { fixtureFetch } from "../test-fixtures/plugin-helper/source-fetch"
-import { writeCapabilityGrantSync } from "../src/main/ext-capability-grants"
-import { readPackageGraphs, readPackageLedgerStateV1 } from "../src/main/ext-receipt-v2"
+import { packageStoreFixture } from "./package-store-fixture"
+import { readPackageLedgerStateV1 } from "../src/main/packages-store/queries"
+const readPackageGraphs = (root: string) => { const state = readPackageLedgerStateV1(root); return state.ok ? { ok: true, packageGraphs: state.packageGraphs } : state }
+let currentLedger: ReturnType<typeof packageStoreFixture> | undefined
+const fixtureDirectories: string[] = []
 import { uninstallPackageV1 } from "../src/main/ext-package-uninstall"
-import {
-  evaluateRemoteCatalogPackages,
-  PACKAGE_DETAIL_IPC_CHANNEL,
-  registerPackageCatalogReadIpcHandlers,
-  type RemoteCatalogResult,
-} from "../src/main/remote-catalog"
+import { evaluateRemoteCatalogPackages, PACKAGE_DETAIL_IPC_CHANNEL, registerPackageCatalogReadIpcHandlers, type RemoteCatalogResult } from "../src/main/remote-catalog"
 import { dict as zh } from "../src/renderer/i18n/zh"
-import {
-  canonicalArtifactJsonBytesV1,
-  HOST_EXTENSION_PACKAGE_CORPUS,
-} from "../src/shared/host-extension-package-contract/generate-artifact"
-import {
-  EXPECTED_SKIP_REASON,
-  LEAF_COMMAND_ID,
-  LEAF_MCP_ID,
-  LEAF_SKILL_ID,
-  LEAF_UNSUPPORTED_ID,
-  MIXED_BUNDLE_PACKAGE_ID,
-  mixedBundleFixture,
-  ROOT_AGENT_ID,
-} from "./package-mixed-bundle.fixture"
+import { canonicalArtifactJsonBytesV1, HOST_EXTENSION_PACKAGE_CORPUS } from "../src/shared/host-extension-package-contract/generate-artifact"
+import { EXPECTED_SKIP_REASON, LEAF_COMMAND_ID, LEAF_MCP_ID, LEAF_SKILL_ID, LEAF_UNSUPPORTED_ID, MIXED_BUNDLE_PACKAGE_ID, mixedBundleFixture, ROOT_AGENT_ID } from "./package-mixed-bundle.fixture"
 
 const consoleOutput: unknown[] = []
 const originalConsole = { log: console.log, warn: console.warn, error: console.error }
@@ -382,38 +364,32 @@ async function mountHarness(options?: {
   dataLayerPackageUninstalls.length = 0
   const fixture = await packageFixture({ withCloud: options?.withCloud })
   const tmp = mkdtempSync(join(tmpdir(), "package-renderer-wiring-"))
-  const globalRoot = join(tmp, "codepuppy-state", "env", "dev")
+  await currentLedger?.close()
   const userData = join(tmp, "user-data")
-  mkdirSync(globalRoot, { recursive: true })
-  configureMainEngineStorage(userData, engineGlobalConfigDirectory(userData))
+  currentLedger = packageStoreFixture(userData)
+  fixtureDirectories.push(tmp)
+  const globalRoot = currentLedger.paths.engine
   const previousRoot = process.env.CODEPUPPY_GLOBAL_DIR
-  process.env.CODEPUPPY_GLOBAL_DIR = globalRoot
-  if (options?.preauthorized)
-    writeCapabilityGrantSync(globalRoot, {
-      v: 1,
-      key: "mcp--generic-remote",
-      capabilities: ["codepuppy.secret-prerequisite.v1"],
-      txId: "preauthorized",
-      grantedAt: "2026-07-31T00:00:00.000Z",
-    })
   // The install path's dependencies (admission plus the planner's gate and resolver).
-  const admissionDeps: Parameters<typeof installDesktopPackageV1>[1] = {
+  const admissionDeps = {
     loadVerifiedCatalog: async () => ({
-      source: "remote",
+      source: "remote" as const,
       catalog: fixture.raw.catalog,
       snapshotDigest: "a".repeat(64),
     }),
     root: () => globalRoot,
     userDataPath: userData,
     // `#828`:skill 载荷经验证共享 CAS 落 generation。测试里 CAS 与 userData 同根即可。
-    casBaseRoot: () => userData,
-    environment: () => "dev",
+
+
     installability: { fetchPayload: fixture.fetchPayload },
     fetchAsset: fixture.fetchAsset,
-    secretVersionId: () => "v-0badcafe",
+
     now: () => new Date("2026-07-31T12:00:00.000Z"),
+    resolveEntry: async () => null,
+    resolvePackage: async (id: string, version: string) => resolveVerifiedPackageV1(fixture.raw.catalog, id, version),
     advisoryGate: () => ({ allowed: true as const }),
-    resolvePackage: async (id: string, version: string) => ({ ...resolveVerifiedPackageV1(fixture.raw.catalog, id, version), channel: "cache" as const }),
+
   }
   const admitPackage = createPackageAdmissionCoordinator(admissionDeps)
   const handlers = new Map<string, Handler>()
@@ -492,14 +468,14 @@ async function mountHarness(options?: {
         },
         packageAuthorization: (packageId: string) => readPackageAuthorizationV1(packageId, admissionDeps),
         savePackageSecrets: (intent: unknown) => savePackageSecretsV1(intent, admissionDeps),
-        setPackageState: (intent: unknown) => setPackageStateV1(intent, { ...admissionDeps, globalRoot: admissionDeps.root }),
+        setPackageState: (intent: unknown) => setPackageStateV1(intent, { ...admissionDeps }),
         installPackage: async (packageId: string) => {
           installIntents.push({ catalogId: packageId })
           if (rejectPreview) { rejectPreview = false; throw new Error("package renderer transport failed") }
           if (failPreview) { failPreview = false; const result = { ok: false, reason: "package renderer install unavailable" }; installResults.push(result); return result }
           const result = await installDesktopPackageV1(packageId, admissionDeps)
           // This renderer boundary models the settled automatic activation; real return ordering is tested through IPC.
-          if (result.ok) await setPackageStateV1({ packageId, state: "enabled" }, { ...admissionDeps, globalRoot: admissionDeps.root })
+          if (result.ok) await setPackageStateV1({ packageId, state: "enabled" }, { ...admissionDeps })
           const withWarning = injectInstallWarning && result.ok ? { ...result, warning: injectInstallWarning } : result
           installResults.push(withWarning)
           if (result.ok) fixture.complete(packageId)
@@ -597,16 +573,8 @@ async function mountHarness(options?: {
         },
         uninstallPackage: async (packageId: string) => {
           const result = await uninstallPackageV1(packageId, {
-            globalRoot: () => globalRoot,
-            installers: {
-              removeFsInstall: () => ({ ok: true as const, files: [] }),
-              removeMcpConfig: () => ({ ok: true as const }),
-              removeCommandConfig: () => ({ ok: true as const }),
-              removeMcpSecretsStrict: () => ({ ok: true as const }),
-              releaseCodePuppyConnectionBindings: () => ({ ok: true as const }),
-              removeInstallGrants: () => ({ ok: true as const, removed: [] }),
-              removePluginPath: () => ({ ok: true as const }),
-            },
+
+
           })
           // `#765`:真实成功响应 + 一条具名 warning(生产里就是「连接绑定没释放干净」那种)。
           return injectUninstallWarning && result.ok
@@ -651,7 +619,7 @@ async function mountHarness(options?: {
   disposals.push(() => {
     if (previousRoot === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
     else process.env.CODEPUPPY_GLOBAL_DIR = previousRoot
-    rmSync(tmp, { recursive: true, force: true })
+
   })
   await waitFor(() => {
     expect(browseResults.length).toBeGreaterThan(0)
@@ -920,7 +888,10 @@ function expectSafeView(value: unknown) {
   ])
 }
 
-afterEach(() => {
+afterEach(async () => {
+  await currentLedger?.close()
+  currentLedger = undefined
+  for (const tmp of fixtureDirectories.splice(0)) rmSync(tmp, { recursive: true, force: true })
   // `#771`:咽喉推的 warning toast 现在是**常驻**的 —— 它不会自己走,而 toast store 是模块
   // 单例,`replaceChildren()` 只擦 DOM 不清 store。不在这里排空,下一条用例挂上新视口时会把
   // 上一条留下的 toast 一起渲染出来。走用户真实的关闭路径(点 ×),不去碰 store 内部。
@@ -1267,10 +1238,10 @@ describe("package detail production renderer path", () => {
       await waitFor(() => expect(document.querySelector('input[type="password"]')).toBeNull())
       const versions = join(layoutPaths(harness.userData).mcpSecrets, "generic-remote")
       const version = readdirSync(versions)[0]!
-      const file = join(versions, version, "A_KEY")
+      const file = currentLedger!.store.read(db => String(db.prepare("SELECT credential_path FROM package_secrets").get()!.credential_path))
       expect(readFileSync(file, "utf8")).toBe(secretCanary)
       expect(statSync(file).mode & 0o777).toBe(0o600)
-      expect(readFileSync(join(harness.globalRoot, "codepuppy.jsonc"), "utf8")).not.toContain(secretCanary)
+      expect(readFileSync(currentLedger!.paths.runtimeSnapshot, "utf8")).not.toContain(secretCanary)
       expectNoCanaryAnywhere(secretCanary, consoleOutput)
       const ledger = readPackageLedgerStateV1(harness.globalRoot)
       expect(ledger.ok && ledger.records[0]?.desiredState).toBe(state)
@@ -1318,10 +1289,14 @@ describe("package detail production renderer path", () => {
     click(document.querySelector('[role="dialog"] .a-dialog-footer button'))
     await waitFor(() => expect(document.querySelector('input[type="password"]')).toBeNull())
     await openToken()
+    const original = currentLedger!.store.mutate.bind(currentLedger!.store)
+    const failure = spyOn(currentLedger!.store, "mutate").mockImplementation((op, prepare, commit) => original(op, prepare, (db, staged) => { commit(db, staged); throw Error("injected credential commit failure") }))
     fillManagementToken("invalid-replacement-canary-r2")
     click(document.querySelector('[role="dialog"] .a-dialog-footer button'))
     await waitFor(() => expect(document.querySelector('[role="dialog"] [role="alert"]')).toBeInstanceOf(HTMLElement))
-    expect(readFileSync(join(layoutPaths(harness.userData).mcpSecrets, "generic-remote", "v-0badcafe", "A_KEY"), "utf8")).toBe(secretCanary)
+    failure.mockRestore()
+    const file = currentLedger!.store.read(db => String(db.prepare("SELECT credential_path FROM package_secrets").get()!.credential_path))
+    expect(readFileSync(file, "utf8")).toBe(secretCanary)
     expect(document.body.textContent).not.toContain("invalid-replacement-canary-r2")
     expect(harness.installIntents).toHaveLength(1)
   })

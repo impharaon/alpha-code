@@ -1,12 +1,10 @@
+import { packageStoreFixture } from "./package-store-fixture"
 import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { join } from "node:path"
 import { afterAll, expect, test } from "bun:test"
-import type {
-  CodePuppyPackageEnvelopeV1,
-  PackageProfilePayloadV1,
-} from "../src/shared/host-extension-package-contract/decoder"
+import type { CodePuppyPackageEnvelopeV1, PackageProfilePayloadV1 } from "../src/shared/host-extension-package-contract/decoder"
 import { sha256Hex, type ChannelClientDeps } from "../src/main/catalog-channels"
 import { createPackageAdmissionCoordinator } from "../src/main/package-admission"
 import { refreshRemoteCatalog } from "../src/main/remote-catalog"
@@ -15,7 +13,8 @@ const now = Date.parse("2026-07-31T12:00:00.000Z")
 const baseUrl = "https://signed-package.test/catalog/v1"
 const tmp = mkdtempSync(join(tmpdir(), "package-admission-signed-"))
 const catalogState = join(tmp, "catalog-state")
-const root = join(tmp, "root")
+const fixture = packageStoreFixture(join(tmp, "user-data"))
+const root = fixture.paths.engine
 const userData = join(tmp, "user-data")
 const previousRoot = process.env.CODEPUPPY_GLOBAL_DIR
 const secretCanary = "REQ128_SIGNED_ENVELOPE_SECRET_9fd15c"
@@ -23,7 +22,8 @@ const secretCanary = "REQ128_SIGNED_ENVELOPE_SECRET_9fd15c"
 mkdirSync(root, { recursive: true })
 process.env.CODEPUPPY_GLOBAL_DIR = root
 
-afterAll(() => {
+afterAll(async () => {
+  await fixture.close()
   if (previousRoot === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
   else process.env.CODEPUPPY_GLOBAL_DIR = previousRoot
   rmSync(tmp, { recursive: true, force: true })
@@ -192,10 +192,10 @@ test("verified signed snapshot and Envelope secret prerequisite reach the restri
     root: () => root,
     userDataPath: userData,
     // `#828`:skill 载荷经验证共享 CAS 落 generation。测试里 CAS 与 userData 同根即可。
-    casBaseRoot: () => userData,
-    environment: () => "dev",
+
+
     installability: { fetchPayload: async () => payloadBytes },
-    secretVersionId: () => "v-a1b2c3d4",
+    advisoryGate: () => ({ allowed: true }),
     now: () => new Date(now),
   })
   const intent = {
@@ -210,7 +210,7 @@ test("verified signed snapshot and Envelope secret prerequisite reach the restri
   expect(preview.packageAuthorization.binding.snapshotDigest).toBe(sha256Hex(snapshotBody))
   expect(preview.packageAuthorization.plan.items[0]).toMatchObject({
     componentId: "mcp:generic-remote",
-    operations: ["write-secret-version", "update-config", "write-install-record", "write-capability-grant"],
+    operations: ["write-generation", "write-install-record", "write-capability-grant"],
   })
   expect(JSON.stringify(preview.packageAuthorization.plan)).not.toContain(secretCanary)
   expect(preview.authorization).toEqual([
@@ -241,21 +241,13 @@ test("verified signed snapshot and Envelope secret prerequisite reach the restri
   })
   expect(JSON.stringify(result)).not.toContain(secretCanary)
 
-  const secretFile = join(userData, "credentials", "mcp", "generic-remote", "v-a1b2c3d4", "A_KEY")
-  expect(readdirSync(join(userData, "credentials", "mcp", "generic-remote"))).toEqual(["v-a1b2c3d4"])
+  const refs = fixture.store.read(db => db.prepare("SELECT credential_path FROM package_secrets").all())
+  expect(refs).toHaveLength(1)
+  const secretFile = String(refs[0]!.credential_path)
   expect(readFileSync(secretFile, "utf8")).toBe(secretCanary)
   expect(statSync(secretFile).mode & 0o777).toBe(0o600)
-  const config = readFileSync(join(root, "codepuppy.jsonc"), "utf8")
-  expect(config).toContain(`{file:${secretFile}}`)
-  expect(config).not.toContain(secretCanary)
-  expect(existsSync(join(root, "installs.json"))).toBe(true)
-  const grants = join(root, "ext-store", "mcp--generic-remote", "grants.json")
-  expect(existsSync(grants)).toBe(true)
-  expect(readFileSync(join(root, "installs.json"), "utf8")).not.toContain(secretCanary)
-  expect(readFileSync(grants, "utf8")).not.toContain(secretCanary)
-  const journals = readdirSync(join(root, "ext-tx", "journal"))
-  expect(journals).toHaveLength(1)
-  expect(readFileSync(join(root, "ext-tx", "journal", journals[0]!), "utf8")).not.toContain(
-    secretCanary,
-  )
+  expect(readFileSync(fixture.paths.runtimeSnapshot, "utf8")).toContain(`{file:${secretFile}}`)
+  expect(readFileSync(fixture.paths.runtimeSnapshot, "utf8")).not.toContain(secretCanary)
+  expect(existsSync(join(root, "installs.json"))).toBe(false)
+  expect(fixture.store.read(db => db.prepare("SELECT op,state FROM tx_log").all())).toEqual([{ op: "install", state: "done" }])
 })

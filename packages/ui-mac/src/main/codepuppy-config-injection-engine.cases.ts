@@ -1,3 +1,8 @@
+import { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } from "./codepuppy-environment"
+import { layoutPaths } from "./user-data-layout"
+import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
+import { setPackageState } from "./packages-store/packages"
+import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
@@ -27,14 +32,14 @@ import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
 // 改指临时目录,而上游在模块装载时就按它们算全局根目录 —— 放在独立进程里,既不会被同进程里先装载的上游模块抢先,
 // 也不会把改过的环境留给整包测试里排在后面的文件。
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
 import { buildEngineServerOptions, ENGINE_RELEASE_CHANNEL } from "./engine-server-options"
 import { withEngineAuthorization } from "./engine-authorization"
 import { UPSTREAM_ONLY_PLUGINS, injectCodePuppyConfig } from "./codepuppy-config-injection"
-import { registerProjectSkillsPath } from "./ecosystem-import"
+
 import { watchExplicitSources, writeEngineConfigForFork, writeFactoryConfig } from "./engine-explicit-config"
 import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
 import { PLATFORM_API_KEY_PLACEHOLDER } from "./codepuppy-models"
@@ -110,9 +115,10 @@ beforeEach(() => {
   }
   run++
   userData = path.join(sandbox.root, `injection-userdata-${run}`)
-  process.env.CODEPUPPY_GLOBAL_DIR = path.join(sandbox.root, `injection-state-${run}`, "codepuppy-state", "env", "dev")
-  fs.mkdirSync(process.env.CODEPUPPY_GLOBAL_DIR, { recursive: true })
+  fs.mkdirSync(layoutPaths(userData).engine, { recursive: true })
   fs.mkdirSync(userData, { recursive: true })
+  __resetCodePuppyEnvironmentForTests()
+  initCodePuppyEnvironment({ userDataPath: userData, isPackaged: false, channel: "dev", appDataDir: sandbox.root })
   // 注入没有无文档模式:每条用例先按 main 的构建器发布一份(用例改了 main 的环境再调 publishMainEnv 重新发布)
   publishMainEnv()
 })
@@ -124,6 +130,8 @@ beforeEach(() => {
 const publishMainEnv = (options: { factorySkillDirs?: string[]; env?: Record<string, string> } = {}) =>
   publishMainBootstrap({
     userData,
+    userConfig: layoutPaths(userData).config,
+    globalRoot: layoutPaths(userData).engine,
     engineConfigDirectory: engineGlobalConfigDirectory(userData),
     factorySkillDirs: options.factorySkillDirs,
     env: { ...process.env, ...options.env },
@@ -376,15 +384,18 @@ describe("接缝裁决 A / 裁决 r3 第 1 条:技能目录经显式文件的 sk
     }
     return false
   }
-  /** 按 main 的 ext-transaction 姿势种一代技能、翻 current.json、写已启用名单。 */
-  const generation = (key: string, genId: string, name: string) => {
-    const root = process.env.CODEPUPPY_GLOBAL_DIR!
-    const dir = path.join(root, "ext-store", key, "generations", genId)
-    skillFile(path.join(dir, name), name)
-    fs.writeFileSync(path.join(root, "ext-store", key, "current.json"), JSON.stringify({ generation: genId }))
-    return dir
+  let ledger: ReturnType<typeof packageStoreFixture> | undefined
+  afterEach(async () => { await ledger?.close(); ledger = undefined })
+  const generation = async (key: string, _genId: string, name: string) => {
+    ledger ??= packageStoreFixture(userData)
+    await seedInstalledPackage({ id: "created:" + key, kind: "skill", name }, userData)
+    publishMainEnv()
+    return readRuntimeSnapshot(ledger.paths.engine)!.enabledSkillDirs.find(item => item.dir.includes("/"))!.dir
   }
-  const enable = (...keys: string[]) => fs.writeFileSync(path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "skills-enabled.json"), JSON.stringify({ v: 3, keys, scoped: [], mcp: [] }))
+  const enable = async (...keys: string[]) => {
+    const { installedPackages } = await import("./packages-store/queries")
+    for (const pkg of installedPackages()) await setPackageState(ledger!.store, userData, pkg.manifest.id, "global", keys.includes(pkg.manifest.id.slice(8)))
+  }
 
   test("出厂目录:启动时就在的技能出现;文件监听开着时,启动之后写进同一目录的技能几秒内出现(不重启)", async () => {
     const factory = path.join(sandbox.root, "factory-skills-watch")
@@ -415,23 +426,23 @@ describe("接缝裁决 A / 裁决 r3 第 1 条:技能目录经显式文件的 sk
     watchExplicitSources({ ...injection.explicit, log: (line) => console.warn(line) })
 
   test("已安装技能翻代:显式文件的 skills 跟着重写成新一代的真实目录 ⇒ 新一代的技能不重启就出现、旧一代的消失;新装与停用同样不重启", async () => {
-    generation("skill--cp-l5-a", "gen-000001-aaaaaa", "cp-l5-a-one")
-    enable("skill--cp-l5-a")
+    await generation("skill--cp-l5-a", "gen-000001-aaaaaa", "cp-l5-a-one")
+    await enable("skill--cp-l5-a")
     const injection = inject()
     const stop = watching(injection)
     try {
       const engine = await engineWith("skills-flip", injection.config, undefined, { filewatcher: true })
       expect(await appears(engine.get, "cp-l5-a-one", 15_000)).toBe(true)
 
-      const g2 = generation("skill--cp-l5-a", "gen-000002-bbbbbb", "cp-l5-a-two")
+      const g2 = await generation("skill--cp-l5-a", "gen-000002-bbbbbb", "cp-l5-a-two")
       expect(await appears(engine.get, "cp-l5-a-two", 10_000)).toBe(true)
       expect(await gone(engine.get, "cp-l5-a-one", 5_000)).toBe(true)
       expect((JSON.parse(fs.readFileSync(injection.explicit.file, "utf8")) as { skills: string[] }).skills).toEqual([g2, "./.codepuppy/skills"])
 
-      generation("skill--cp-l5-b", "gen-000001-cccccc", "cp-l5-b-one")
-      enable("skill--cp-l5-a", "skill--cp-l5-b")
+      await generation("skill--cp-l5-b", "gen-000001-cccccc", "cp-l5-b-one")
+      await enable("skill--cp-l5-a", "skill--cp-l5-b")
       expect(await appears(engine.get, "cp-l5-b-one", 10_000)).toBe(true)
-      enable("skill--cp-l5-a")
+      await enable("skill--cp-l5-a")
       expect(await gone(engine.get, "cp-l5-b-one", 10_000)).toBe(true)
     } finally {
       stop()
@@ -439,12 +450,12 @@ describe("接缝裁决 A / 裁决 r3 第 1 条:技能目录经显式文件的 sk
   }, 90_000)
 
   test("反向臂:没有监听重写显式文件 ⇒ 翻代之后新一代的技能不出现、旧的还在(要重启才变)", async () => {
-    generation("skill--cp-l5-c", "gen-000001-dddddd", "cp-l5-c-one")
-    enable("skill--cp-l5-c")
+    await generation("skill--cp-l5-c", "gen-000001-dddddd", "cp-l5-c-one")
+    await enable("skill--cp-l5-c")
     const injection = inject()
     const engine = await engineWith("skills-noflip", injection.config, undefined, { filewatcher: true })
     expect(await appears(engine.get, "cp-l5-c-one", 15_000)).toBe(true)
-    generation("skill--cp-l5-c", "gen-000002-eeeeee", "cp-l5-c-two")
+    await generation("skill--cp-l5-c", "gen-000002-eeeeee", "cp-l5-c-two")
     expect(await appears(engine.get, "cp-l5-c-two", 4_000)).toBe(false)
     expect((await engine.get("/api/skill")).data.some((skill) => skill.name === "cp-l5-c-one")).toBe(true)
   }, 60_000)
@@ -468,7 +479,7 @@ describe("编排器裁决 2026-11-12:项目导入的技能经显式文件那一�
   const importInto = (projectDirectory: string, name: string) => {
     // 与 ecosystem-import 的项目导入同一形态:技能文件夹落 `.codepuppy/skills/<name>`,再由生产的 registerProjectSkillsPath 写注册。
     skillFile(path.join(projectDirectory, ".codepuppy", "skills", name), name)
-    registerProjectSkillsPath(projectDirectory)
+
   }
 
   test("项目 A 导入后不重启就可用;没有该目录的项目 B 没有;B 导入的 A 看不到", async () => {
@@ -605,7 +616,7 @@ describe("接缝裁决 C / 裁决 r1 第 2 条:出厂 /init、/review 由显式�
   }, 60_000)
 
   test("运行中改 codepuppy.jsonc(装一条命令)⇒ sidecar 的监听重写显式文件 ⇒ 引擎不重启就看得见;反向臂:不监听 ⇒ 看不见", async () => {
-    const truth = path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "codepuppy.jsonc")
+    const truth = layoutPaths(userData).config
     const injection = inject()
     const listed = async (engine: Awaited<ReturnType<typeof engineWith>>, name: string, ms: number) => {
       const until = Date.now() + ms
@@ -683,7 +694,7 @@ describe("裁决 r3 第 2 条:key 缺失或为空的 BYOK / 自定义节点不�
   afterAll(() => void endpoint.stop(true))
   const baseURL = () => `http://127.0.0.1:${endpoint.port}/v1`
   const record = () => {
-    const truth = path.join(process.env.CODEPUPPY_GLOBAL_DIR!, "..", "..", "custom-providers", "dev.json")
+    const truth = layoutPaths(userData).customProviders
     fs.mkdirSync(path.dirname(truth), { recursive: true })
     fs.writeFileSync(truth, JSON.stringify({ v: 1, providers: [{ id: "cp-l5-keyless", name: "Keyless", compat: "openai", baseURL: baseURL(), models: ["m"] }] }))
   }

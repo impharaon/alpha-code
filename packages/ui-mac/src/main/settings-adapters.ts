@@ -1,37 +1,18 @@
+import { readdirSync } from "node:fs"
+
+import { packagesStore } from "./packages-store/service"
+import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 import { readUserSettingsFile } from "./layer-state"
 import { createHash } from "node:crypto"
-import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs"
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
-import type { CasGcRoundInput, CasGcRoundSummary } from "./ext-cas-gc"
-import type { CasGcSchedulerConfig, CasGcSpawnRound } from "./ext-cas-gc-scheduler"
+
+
 import { fsyncDirRequiredSync, fsyncFileSync } from "./ext-atomic-fs"
-import {
-  writeFileDurableAtomicSync,
-  type DurableAtomicFileSystem,
-  type DurableAtomicWriteOptions,
-} from "./settings-durable-writer"
-import {
-  CODEPUPPY_SETTINGS_DEFAULTS,
-  type CodePuppySettings,
-  type ExtensionStorageResult,
-  type ExtensionStorageSnapshot,
-  type SettingsAuthority,
-  type SettingsReadResult,
-  type SettingsValidateResult,
-  type SettingsWriteResult,
-} from "../shared/settings-adapters"
-import { RENDERER_SETTINGS_KEY } from "./store-keys"
+import { writeFileDurableAtomicSync, type DurableAtomicFileSystem, type DurableAtomicWriteOptions } from "./settings-durable-writer"
+import { CODEPUPPY_SETTINGS_DEFAULTS, type CodePuppySettings, type ExtensionStorageResult, type ExtensionStorageSnapshot, type SettingsAuthority, type SettingsReadResult, type SettingsValidateResult, type SettingsWriteResult } from "../shared/settings-adapters"
+
 
 const REVISION_PATTERN = /^s1:[0-9a-f]{64}$/
 const MAX_FONT_CHARS = 256
@@ -128,40 +109,27 @@ export function createSettingsAdapter(file: string, options?: SettingsAdapterOpt
   }
 }
 
-export function createExtensionStorageAdapter(config: CasGcSchedulerConfig, spawnRound: CasGcSpawnRound) {
-  const current: { state: ExtensionStorageSnapshot["state"]; result: ExtensionStorageResult | null } = {
-    state: "not-run",
-    result: null,
+export function createExtensionStorageAdapter(userDataPath: string) {
+  const current: { state: ExtensionStorageSnapshot["state"]; result: ExtensionStorageResult | null } = { state: "not-run", result: null }
+  const inspect = () => {
+    const paths = layoutPaths(userDataPath)
+    const live = packagesStore().read(db => new Set(db.prepare("SELECT content_digest AS digest FROM packages WHERE content_digest IS NOT NULL UNION SELECT runtime_digest AS digest FROM components WHERE runtime_digest IS NOT NULL").all().map(row => String(row.digest).slice(7))))
+    const dirs = [paths.packages, paths.runtime].flatMap(root => existsSync(root) ? readdirSync(root) : [])
+    return { blobsTotal: dirs.length, sweepableCount: dirs.filter(name => !live.has(name)).length }
   }
-
-  const run = async (dryRun: boolean): Promise<ExtensionStorageResult> => {
+  const run = async (collect: boolean): Promise<ExtensionStorageResult> => {
     if (current.state === "checking" || current.state === "collecting") return emptyStorageResult("busy")
-    current.state = dryRun ? "checking" : "collecting"
-    current.result = null
-    const input: CasGcRoundInput = {
-      casBaseRoot: config.casBaseRoot,
-      envRoots: [...config.envRoots],
-      seedLockPaths: [...config.seedLockPaths],
-      graceMs: config.graceMs,
-      dryRun,
-    }
+    current.state = collect ? "collecting" : "checking"
     try {
-      current.result = projectStorageResult(await spawnRound(input))
-    } catch {
-      current.result = emptyStorageResult("worker-failed")
-    }
+      const before = inspect()
+      if (collect) await packagesStore().mutate("set-state", async () => {}, () => ({ value: undefined, afterCommit: [{ kind: "gc" }] }))
+      const after = inspect()
+      current.result = { code: "ok", ...before, sweptCount: before.blobsTotal - after.blobsTotal, keptByGrace: 0, warningCount: collect ? after.sweepableCount : 0 }
+    } catch { current.result = emptyStorageResult("fail-closed") }
     current.state = "ready"
     return { ...current.result }
   }
-
-  return {
-    snapshot(): ExtensionStorageSnapshot {
-      if (current.state === "ready" && current.result) return { state: "ready", result: { ...current.result } }
-      return { state: current.state as "not-run" | "checking" | "collecting", result: null }
-    },
-    inspect: () => run(true),
-    collect: () => run(false),
-  }
+  return { snapshot(): ExtensionStorageSnapshot { return current.state === "ready" && current.result ? { state: "ready", result: { ...current.result } } : { state: current.state as "not-run" | "checking" | "collecting", result: null } }, inspect: () => run(false), collect: () => run(true) }
 }
 
 type CurrentSettings =
@@ -419,19 +387,6 @@ function safeKey(key: string) {
   return key !== "__proto__" && key !== "prototype" && key !== "constructor"
 }
 
-function projectStorageResult(summary: CasGcRoundSummary): ExtensionStorageResult {
-  const busy =
-    summary.reason?.startsWith("CAS lock busy:") === true ||
-    summary.reason?.endsWith("— GC skipped (mutual exclusion)") === true
-  return {
-    code: summary.ok ? "ok" : busy ? "busy" : "fail-closed",
-    blobsTotal: summary.blobsTotal,
-    sweepableCount: summary.sweepableCount,
-    sweptCount: summary.sweptCount,
-    keptByGrace: summary.keptByGrace,
-    warningCount: summary.warningCount,
-  }
-}
 
 function emptyStorageResult(code: ExtensionStorageResult["code"]): ExtensionStorageResult {
   return { code, blobsTotal: 0, sweepableCount: 0, sweptCount: 0, keptByGrace: 0, warningCount: 0 }

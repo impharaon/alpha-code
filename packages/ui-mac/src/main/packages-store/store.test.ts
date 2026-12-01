@@ -1,5 +1,6 @@
+import { readPackageAllowSet } from "../../../../ext/src/gen-skill-paths"
 import { allInstalledPluginPackages } from "../../../../ext/src/plugin-package-skills"
-import { packageComponentId } from "./names"
+import { packageComponentId, packageKey } from "./names"
 import { afterEach, expect, test } from "bun:test"
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -7,7 +8,7 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { layoutPaths } from "../user-data-layout"
 import { openPackagesStore, PackagesStoreError, type AfterCommit, type PackagesStore, type Writer } from "./index"
-import { installPackage, uninstallPackage } from "./packages"
+import { installPackage, uninstallPackage, setPackageState, packageScope } from "./packages"
 import { extensionRuntimeSnapshot, writeRuntimeSnapshot } from "./snapshot"
 import { captureFixture, captureStandardFixture, captureWholeFixture } from "../../../test-fixtures/plugin-helper/fixture"
 import githubRegistry from "../../../test-fixtures/plugin-helper/registry/github-registry-version.json"
@@ -32,7 +33,7 @@ function fixture(overrides: Partial<Parameters<typeof openPackagesStore>[0]> = {
   roots.push(root)
   const events: string[] = []
   const store = openPackagesStore({
-    userDataPath: root, credentialPush: async () => { events.push("credentials") },
+    userDataPath: root, pluginDataHome: join(root, "engine-data"), credentialPush: async () => { events.push("credentials") },
     runtimeSnapshot: () => { events.push("snapshot") }, engineProjection: () => { events.push("engine") },
     projectProjection: () => { events.push("project") }, engineReload: () => { events.push("reload") }, log: (line) => events.push(line), ...overrides,
   })
@@ -64,7 +65,7 @@ test("private WAL database opens with the combined initial schema and never recr
   expect(f.store.read((db) => db.prepare("PRAGMA foreign_keys").get()?.foreign_keys)).toBe(1)
   expect(f.store.read((db) => db.prepare("PRAGMA busy_timeout").get()?.timeout)).toBe(5000)
   await f.store.close()
-  const reopened = openPackagesStore({ userDataPath: f.root, credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })
+  const reopened = openPackagesStore({ userDataPath: f.root, pluginDataHome: join(f.root, "engine-data"), credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })
   stores.push(reopened)
   reopened.recover()
   for (const file of [f.paths.packagesDb, f.paths.packagesDb + "-wal", f.paths.packagesDb + "-shm"]) expect(statSync(file).mode & 0o777).toBe(0o600)
@@ -72,7 +73,7 @@ test("private WAL database opens with the combined initial schema and never recr
   const raw = new DatabaseSync(f.paths.packagesDb)
   raw.exec("PRAGMA user_version = 42")
   raw.close()
-  expect(() => openPackagesStore({ userDataPath: f.root, credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })).toThrow("version 42")
+  expect(() => openPackagesStore({ userDataPath: f.root, pluginDataHome: join(f.root, "engine-data"), credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })).toThrow("version 42")
   const unchanged = new DatabaseSync(f.paths.packagesDb)
   expect(unchanged.prepare("PRAGMA user_version").get()?.user_version).toBe(42)
   expect(unchanged.prepare("SELECT name FROM sqlite_master WHERE name = 'host_code_attempts'").get()?.name).toBe("host_code_attempts")
@@ -215,7 +216,7 @@ test("recorded agent and MCP payload install and uninstall atomically with isola
   expect(loaded).toEqual({ headers: { token: "fixture-credential-value" } })
   const rejected = resolveConnectorLeaf({ server: pkg.name, leaf: { headers: { token: pkg.secretRefs[need.id] } }, table, isStoreTarget: () => true, readFile: () => { throw Error("Must not read package credentials") } })
   expect(rejected).toEqual({ headers: { token: "" } })
-  f.store.read((db) => writeRuntimeSnapshot(db, f.root, "/engine-data"))
+  f.store.read((db) => writeRuntimeSnapshot(db, f.root, join(f.root, "engine-data")))
   expect(readFileSync(f.paths.runtimeSnapshot, "utf8")).not.toContain("fixture-credential-value")
   expect(f.store.read((db) => db.prepare("SELECT * FROM package_files WHERE kind = 'symlink'").get()?.mode)).toBe(null)
   expect(pkg.entries.some((entry) => entry.entry.kind === "agent")).toBe(true)
@@ -255,7 +256,7 @@ test("process exits at every durable boundary recover the whole old or new revis
     await f.store.close()
     const child = Bun.spawn([process.execPath, new URL("./crash.cases.ts", import.meta.url).pathname, f.root, phase], { stdout: "ignore", stderr: "pipe" })
     expect(await child.exited, await new Response(child.stderr).text()).not.toBe(0)
-    const reopened = openPackagesStore({ userDataPath: f.root, credentialPush: async () => { throw Error("Recovery must not push credentials") }, runtimeSnapshot: (db) => {
+    const reopened = openPackagesStore({ userDataPath: f.root, pluginDataHome: join(f.root, "engine-data"), credentialPush: async () => { throw Error("Recovery must not push credentials") }, runtimeSnapshot: (db) => {
       mkdirSync(f.paths.engine, { recursive: true })
       writeFileSync(f.paths.runtimeSnapshot, JSON.stringify(db.prepare("SELECT package_id FROM packages").all()))
     }, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => { throw Error("Recovery must not reload engine") }, log: () => {} })
@@ -363,7 +364,7 @@ test("runtime snapshot keeps manifest defaults and publishes read-only discovery
   await installPackage(f.store, f.root, input)
   await expect(installPackage(f.store, f.root, { ...input, installMetadata: { credential: "must-not-persist" } as never })).rejects.toThrow("metadata")
   await expect(f.store.mutate("save-config", async () => {}, db => { db.prepare("UPDATE packages SET install_metadata_json = ?").run('{"mcpVersions":{"bad":{ "secret":"forbidden"}}}'); return { value: undefined, afterCommit: [] } })).rejects.toThrow("metadata")
-  f.store.read(db => writeRuntimeSnapshot(db, f.root, "/engine-data"))
+  f.store.read(db => writeRuntimeSnapshot(db, f.root, join(f.root, "engine-data")))
   const snapshot = JSON.parse(readFileSync(f.paths.runtimeSnapshot, "utf8"))
   expect(snapshot.packages[0].defaults).toEqual(converted.package.defaults)
   expect(snapshot.packages[0].mcpVersions).toEqual(metadata.mcpVersions)
@@ -430,4 +431,51 @@ test("official connector generations register before creation and GC retains bot
   })
   for (const dir of [second.secret, second.config]) expect(existsSync(dir)).toBe(false)
   expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(1)
+})
+
+test("canonical updates replace the component set atomically and collect only the departing content tree", async () => {
+  const f = fixture()
+  // Unit layer: controlled revisions of the pinned upstream feature-dev capture used above.
+  const capture = await captureStandardFixture("claude:feature-dev")
+  const converted = await convertPluginTree(capture, { id: "claude-code:update-sample", ownership: { authored: "recorded upstream", curated: false, distributed: "third-party", supportTier: "community" } })
+  if (converted.package.materialization !== "copy") throw Error("Expected copied capture")
+  const manifest = converted.package
+  const readFile = async (path: string) => converted.replacements.get(path) ?? capture.readFile(path)
+  await installPackage(f.store, f.root, { manifest, scope: "global", readFile })
+  const removed = manifest.entries.find(entry => entry.kind === "agent")!
+  const tree = manifest.tree.filter(node => node.path !== removed.sourcePath)
+  const next = { ...manifest, version: "fixture-next", entries: manifest.entries.filter(entry => entry.id !== removed.id), tree, treeDigest: pluginTreeDigest(tree) }
+  const before = f.store.read(db => extensionRuntimeSnapshot(db, f.root, "/engine-data"))
+  const oldRoot = before.packages[0]!.packageRoot
+  await expect(installPackage(f.store, f.root, { manifest: next, scope: "global", readFile: async () => { throw Error("injected content read failure") } })).rejects.toThrow("injected content read failure")
+  expect(f.store.read(db => extensionRuntimeSnapshot(db, f.root, "/engine-data"))).toEqual(before)
+  expect(existsSync(join(oldRoot, removed.sourcePath))).toBe(true)
+  await installPackage(f.store, f.root, { manifest: next, scope: "global", readFile })
+  const after = f.store.read(db => extensionRuntimeSnapshot(db, f.root, "/engine-data"))
+  expect(after.packages[0]!.entries.map(item => item.entry.id)).toEqual(next.entries.map(entry => entry.id))
+  expect(f.store.read(db => db.prepare("SELECT entry_id FROM components WHERE entry_id = ?").all(removed.id))).toEqual([])
+  expect(existsSync(oldRoot)).toBe(false)
+  expect(existsSync(after.packages[0]!.packageRoot)).toBe(true)
+})
+
+// Module layer: retain the former receipt test's empty-root membership using canonical rows and the ext reader.
+test("a bundle-only package projects enabled disabled and project-enabled root membership", async () => {
+  const f = fixture()
+  const capture = await captureStandardFixture("claude:feature-dev")
+  const converted = await convertPluginTree(capture, { id: "created:bundle-only", ownership: { authored: "test fixture", curated: false, distributed: "third-party", supportTier: "community" } })
+  const manifest = { ...converted.package, id: "created:bundle-only", entries: [], secrets: [], defaults: undefined }
+  const input = { manifest, readFile: async (file: string) => converted.replacements.get(file) ?? capture.readFile(file) }
+  const publish = () => f.store.read(db => writeRuntimeSnapshot(db, f.root, join(f.root, "engine-data")))
+  await installPackage(f.store, f.root, { ...input, scope: "global" })
+  publish()
+  expect(readPackageAllowSet(f.paths.engine)?.keys).toEqual(["bundle--" + packageKey("global", "", manifest.id)])
+  await setPackageState(f.store, f.root, manifest.id, "global", false)
+  publish()
+  expect(readPackageAllowSet(f.paths.engine)?.keys).toEqual([])
+  const directory = join(f.root, "project")
+  mkdirSync(directory)
+  await installPackage(f.store, f.root, { ...input, scope: { project: directory } })
+  publish()
+  const scope = packageScope({ project: directory })
+  expect(readPackageAllowSet(f.paths.engine)?.scoped).toEqual([{ kind: "bundle", name: packageKey("project", scope.scopeKey, manifest.id), projectPath: scope.projectPath }])
 })

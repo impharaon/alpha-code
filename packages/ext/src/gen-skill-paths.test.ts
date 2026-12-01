@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test"
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -59,5 +59,26 @@ test("directory watcher survives atomic replacements and reports only higher rev
     expect(skillGenerationLiveDirs(root)).toEqual(["/two"])
     publish(snapshot(1, []))
     expect(readRuntimeSnapshot(root)?.revision).toBe(2)
+  } finally { stop() }
+})
+
+
+// Module layer: close the read/subscription gap without depending on native event delivery.
+test("snapshot watcher reconciles an atomic replacement made during subscription", async () => {
+  publish(snapshot(1, ["/one"]))
+  const fs = await import("node:fs")
+  const watch = fs.watch
+  const changed = Promise.withResolvers<void>()
+  let changes = 0
+  const subscribing = spyOn(fs, "watch").mockImplementation((...args: Parameters<typeof watch>) => {
+    publish(snapshot(2, ["/two"]))
+    return watch(args[0], args[1], () => {})
+  })
+  const stop = watchRuntimeSnapshot(root, () => { changes++; changed.resolve() }, () => {})
+  subscribing.mockRestore()
+  try {
+    await Promise.race([changed.promise, Bun.sleep(1000).then(() => { throw Error("Subscription lost a committed revision") })])
+    expect(changes).toBe(1)
+    expect(skillGenerationLiveDirs(root)).toEqual(["/two"])
   } finally { stop() }
 })

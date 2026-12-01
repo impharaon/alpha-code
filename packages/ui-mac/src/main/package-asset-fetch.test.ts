@@ -1,3 +1,4 @@
+import { packageStoreFixture } from "../../test-component/package-store-fixture"
 // REQ-128 Phase 4 `#808` —— 宿主取回资产这一跳的两道保护(基线 §5 第 2 类的「catalog → 宿主」行)。
 //
 // 本票只补两件事,判据也只钉这两件:
@@ -182,6 +183,7 @@ type AssetOverride =
 let tmp = ""
 let root = ""
 let userData = ""
+let ledger: ReturnType<typeof packageStoreFixture>
 let fixture: Fixture
 let override: AssetOverride | undefined
 let fetchedUrls: string[] = []
@@ -226,7 +228,8 @@ beforeEach(() => {
   root = join(tmp, "root")
   userData = join(tmp, "user-data")
   mkdirSync(root, { recursive: true })
-  process.env.CODEPUPPY_GLOBAL_DIR = root
+  ledger = packageStoreFixture(userData)
+  root = ledger.paths.engine
   fixture = fixtureOf()
   override = undefined
   fetchedUrls = []
@@ -235,7 +238,8 @@ beforeEach(() => {
   globalThis.fetch = fakeFetch
 })
 
-afterEach(() => {
+afterEach(async () => {
+  await ledger.close()
   globalThis.fetch = realFetch
   if (previousRoot === undefined) delete process.env.CODEPUPPY_GLOBAL_DIR
   else process.env.CODEPUPPY_GLOBAL_DIR = previousRoot
@@ -257,6 +261,7 @@ async function admitOnce(attemptId: string) {
     }),
     root: () => root,
     userDataPath: userData,
+    advisoryGate: () => ({ allowed: true }),
     // `#828`:skill 载荷经验证共享 CAS 落 generation。测试里 CAS 与 userData 同根即可。
     casBaseRoot: () => userData,
     environment: () => "dev",
@@ -266,11 +271,13 @@ async function admitOnce(attemptId: string) {
       return { ok: false, stage: "staging", reason: "asset-fetch gate: transaction intercepted" }
     },
   })
-  return (await admit({
+  const result = await admit({
     catalogId: PACKAGE_ID,
     scope: { scope: "global" as const },
     attemptId,
-  })) as { ok: boolean; stage?: string; reason?: string }
+  })
+  transactionCalls = ledger.store.read(db => Number(db.prepare("SELECT count(*) AS total FROM tx_log").get()!.total))
+  return result as { ok: boolean; stage?: string; reason?: string }
 }
 
 describe("REQ-128 #808 宿主资产取回:timeout 与终态 URL 复查(真 admission,只换 globalThis.fetch)", () => {

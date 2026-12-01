@@ -4,7 +4,7 @@ title: OpenCode JS/TS 运行时插件托管技术设计
 summary: Option B 的宿主代码准入、独立自动化引擎、完整性绑定与进程外崩溃熔断；附实现分工和可证伪判据。
 kind: tech-design
 status: approved
-version: 5
+version: 6
 spec: spec.md
 spec_version: 1
 review:
@@ -177,7 +177,7 @@ type EngineHeartbeat      = { type: "engine.heartbeat"; generation: number; seq:
 
   shim 只有两行 `export * from "<rel>"` 与 `export { default } from "<rel>"`。`<rel>` 是 prepare 时解析出的 server 入口相对 shim 的路径 —— npm 目标用 `Host.resolve({ directory: <staging runtimeRoot>, name: package }).server`（`plugin/src/host.ts:25`，与引擎同一个函数；带 `name` 时 `exports` 与 `main` 都生效，P-21），file 目标用 `<staging runtimeRoot>/<entry>`。用相对说明符，运行树摘要与绝对位置无关；用 `.mjs`，不受 reify 根 `package.json` 的 `type` 影响。解析不出 server 入口 ⇒ `abi-incompatible`。引擎侧对 `loadTarget` 调 `Host.resolve({ directory })`（无 `package.json` ⇒ 试 `<dir>/server` 并补出 `.mjs`，P-21），入口 realpath 在 `loadTarget` 之内，通过 `source.ts:174–176`；shim 目录里没有 `tui` / `gui-experimental` / `rpc` 文件，所以托管条目只有 server 入口。
 - 依赖闭包由 main 用 Code Puppy 自有 `util/src/codepuppy-npm-reify.ts`（复用 `NpmConfig.load` 与 `@npmcli/arborist`）的 reify 安装进运行树的 staging 目录，**必带 `ignoreScripts: true`**（P-19）；任何 install/postinstall/prepare 脚本都不执行，依赖它的包在 prepare 报 `abi-incompatible` 并保留错误。本稿不设构建步；将来若要在 main 跑构建，必须经 main 侧围栏（`ui-mac/src/main/plugin-command-fence.ts` 同形），Windows 无围栏时失败并披露，不引用 sidecar 的 `ExecutionLifecycleHost.spawnSubprocess`。
-- **TS 合同（Electron Node 24）**：运行树只接受 ① 预编译 ESM JS；② 包自身（不在 `node_modules` 下）的 Node 24 可擦除 TS。可执行 `.ts`/`.tsx`/`.mts`/`.cts`/`.jsx` 参与 prepare 静态扫描；声明文件 `.d.ts`/`.d.mts`/`.d.cts`（大小写不敏感）不参与 ABI 拒绝，但仍逐字节哈希并纳入运行树摘要。`node_modules` 内的可执行 TS/JSX、包自身可执行 TS 的 `enum`/`namespace`/参数属性/JSX，以及包自身（`node_modules` 外）`tsconfig*.json` 的 paths 一律报 `abi-incompatible`；依赖内的 tsconfig 不检查 paths（P-16：这些在真实 Electron Node 24 上不会被剥离）。不自造转译器、不引入打包器依赖。
+- **TS 合同（Electron Node 24）**：包自身（`node_modules` 外）的可执行 `.ts`/`.tsx`/`.mts`/`.cts`/`.jsx` 保持静态 AST 检查，非可擦除 `enum`/`namespace`/参数属性/JSX 与包自身 `tsconfig*.json` 的 paths 报 `abi-incompatible`；声明文件 `.d.ts`/`.d.mts`/`.d.cts` 不参与 ABI 拒绝。依赖内不因存在未被装载的 TS/JSX 源码或 tsconfig paths 拒绝 prepare；但每个插件经 `Host.resolve` 或 file target 解析出的真实入口若在 `node_modules` 内，且匹配 `/\.(?:tsx?|mts|cts|jsx)$/i`、不是声明文件，仍报 `abi-incompatible`。所有文件（含声明、休眠源码与配置）仍逐字节哈希、封存并纳入运行树摘要。依赖在运行时真正导入 `node_modules` 内 TS 时，由 Electron Node 24 的 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` 拒绝，沿 PluginModule.load / 护栏④的失败路径隔离；不自造转译器或构建绕过。ignoreScripts、SRI 与符号链接逃逸检查不变。
 - **运行树不得含符号链接**：prepare 把树内的相对链接实化为文件，指向树外的链接 ⇒ `path-escape`（S11 错误码）；`package_files` 中运行树节点不出现 `kind = 'symlink'`。
 - 每次 `host-code.begin` 前 main 按 `package_files` 重验 copy 条目的运行树；不符 ⇒ `integrity-mismatch`，不重新下载掩盖差异。link 条目没有运行树，不做这一步（见下「原生来源」）。
 
@@ -481,3 +481,5 @@ main 活着时能捕获引擎终止/卡死；恶意宿主代码对 OS 的主动�
 **v4 编排器裁决（2026-12-01）**：现场非计划故障与计划停止覆盖 `importing/active/healthy`；重开 `incomplete-start` 严格只覆盖 `importing/active`。依据本次编排器原文：「healthy ... proves boot stability for relaunch recovery ... NOT immunity from post-60s crashes or hangs.」保持 60 秒晋级及 AC-04 的一次非计划失败即隔离。
 
 **v5 编排器澄清（2026-12-01）**：仅可执行 TypeScript/JSX 参与 ABI 扫描，排除声明文件；tsconfig paths 只检查包自身配置。声明文件仍计入完整性摘要，脚本禁令、可执行 TS 拒绝与链接逃逸检查保持不变。
+
+**v6 编排器澄清（2026-12-01）**：依赖的休眠 TS/JSX 源码不作全树 ABI 拒绝；只对已解析的插件入口保留依赖内可执行 TS/JSX 拒绝。包自身检查与全树完整性保持不变，真实依赖 TS 导入交 Node 24 与既有加载失败熔断处理。

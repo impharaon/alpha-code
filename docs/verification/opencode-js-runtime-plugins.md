@@ -11,7 +11,7 @@ review_after: 2027-03-01
 
 # 运行时插件验证
 
-对象：[规格 v1](../specs/opencode-js-runtime-plugins/spec.md)、[设计 v5](../specs/opencode-js-runtime-plugins/design.md)、已签署的 [ADR-040 修订 v3](../decisions/ADR-040-host-code-amendment.md)。本记录只登记实际执行结果，不代替独立审计，也不声称所有 §8 子判据均已完成。
+对象：[规格 v1](../specs/opencode-js-runtime-plugins/spec.md)、[设计 v6](../specs/opencode-js-runtime-plugins/design.md)、已签署的 [ADR-040 修订 v3](../decisions/ADR-040-host-code-amendment.md)。本记录只登记实际执行结果，不代替独立审计，也不声称所有 §8 子判据均已完成。
 
 环境：macOS arm64，Bun 1.4.4，随包 Electron 42.3.3 / Node 24.15.0。测试使用临时 HOME、配置和数据库；没有访问生产凭据、发送模型请求、推送或发布。
 
@@ -37,7 +37,7 @@ review_after: 2027-03-01
 - **D3①–②**：同意幂等与变化复验、原生首次关闭、链接状态同步、跨项目拒绝和 fanout 链接拒绝已有命名测试。未把原生实时编辑、所有入口和所有拒绝条件的笛卡尔积称为已执行。
 - **D3③**：真实双进程已测；启动参数、数据库、安全检查、调度／解析的 automation-only 归属及历史连接另有单元／渲染证据。未对每种自动化触发形式分别重复 OS 级 PID 场景。
 - **D3④**：真实重复非保留 ID 的后一个包持久 `failed`，未留在 importing；保留 ID 直接来自 reason 字段；实际导入／setup／exit(0)／SIGKILL／卡死／健康后故障、迟到检查点、重开、计划停止、600 秒模拟 suspend 和恢复宽限均有证据。原定 60 秒健康崩溃场景已通过一次；修正强杀后只重跑失败的两个 stall 用例，没有重复无改动的长时用例。
-- **D4**：Core 测试确认第三方 GUI 不暴露；声明式派生器保持既有沙盒。**实际发行包 setup + hook/tool 成功判据未满足**，见下方具体缺口。
+- **D4**：Core 测试确认第三方 GUI 不暴露；声明式派生器保持既有沙盒。实际发行包 setup 在 v6 复验中已通过；hook/tool 成功调用尚未实测，见下方具体记录。
 
 ## §10 运行期假设和限制
 
@@ -84,3 +84,28 @@ Core 仅接管 `plugin/supervisor.ts`、`plugin/module.ts`、`plugin.ts` 三处�
 只读检查最终 staging 依赖树，排除 `.d.ts` / `.d.mts` / `.d.cts` 后仍有 **1325 个可执行 TS/JSX 文件**；例如 `node_modules/zod/src/v4-mini/index.ts`、`node_modules/entities/src/escape.ts`、`node_modules/s-js/src/S.ts`。该闭包中 zod 为 4.6.7、entities 为 7.0.1、s-js 为 0.4.9。这些文件仍命中本次明确保留的可执行依赖 TS 拒绝规则。
 
 **真实引擎 setup 仍未执行**：prepare 未产出可安装、可准入的运行树，不能绕过该闸门将包送入引擎。没有删掉依赖源码、放宽扫描到“仅可达文件”、另行构建或伪造 setup 成功；也不据此断言该包是否具备 V2 effect/setup。D4 的真实 setup + hook/tool 成功判据仍未闭合，当前具体阻断已从声明文件误拒改为可执行依赖 TS 合同。
+
+
+## 休眠依赖源码澄清后的固定版本复验（设计 v6，2026-12-01）
+
+本次只收窄依赖文件扫描：依赖内休眠 TS/JSX 源码照常哈希封存；共享入口解析之后，真实入口若落在 node_modules 且为可执行 TS/JSX 仍拒绝。包自身 AST / JSX / tsconfig paths、声明文件摘要、ignoreScripts、SRI、链接检查保持原合同。
+
+回归在未修代码上为 **15 pass / 1 fail**，红例是带编译后 dist/index.js 与休眠 src/index.ts / index.mts / view.tsx 的真实 npm 依赖变体。修正后 `cd packages/ui-mac && bun test src/main/host-code-prepare.test.ts` 为 **16 pass / 0 fail**；正向逐个核对休眠源码的节点、字节和哈希，负向覆盖解析入口落在 node_modules 的 ts / mts / cts / tsx / jsx，以及包自身 enum / namespace / 参数属性 / JSX / tsconfig paths。`bun run typecheck`（含 cases）通过。
+
+固定 `oh-my-opencode@5.1.90`、沿用上述 SRI 与生产 reify/prepare，输出：
+
+```json
+{"version":"5.1.90","prepared":true,"nodes":9465}
+```
+
+准备目录按生产 main 的调用方式采用 canonical realpath，生成的 shim 为两行相对导出 `../../node_modules/oh-my-opencode/dist/index.js`。随后以真实包账本 installPackage 安装／封存这 9465 个节点，授予测试夹具的显式 host-code 同意，经生产 engine bundle、resolve guard、RuntimePluginHost、begin / settle 与 main supervisor 装载，未替换发行包的入口或 setup。Electron Node 24.15.0 的实际结果摘录：
+
+```json
+{"pid":91035,"plugin":{"id":"oh-my-openagent","features":{"server":true},"state":{"status":"active"}},"package":{"package_id":"opencode:oh-my-opencode","crash_count":0,"tripped_at":null,"trip_reason":null},"attempt":{"phase":"active"}}
+```
+
+同一真实引擎已成功创建 Session（200）、模型预热（200）并返回插件 inventory；检查点 active 由 setup-complete 写入。探针结束按 planned-stop 正常关闭。该结果证明当前发行版实际装载和 setup 成功；**没有调用真实模型或单独验收一个该包 hook/tool 的执行结果**，不据此宣称整个 D4 已完成。
+
+另用实际 Electron Node 24.15.0 直接导入依赖内 zod/src/v4-mini/index.ts，确认回退错误为 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`。这是独立的 Node 回退验证；现有加载失败／熔断证据见前文，不将独立检查冒充新的整链路熔断场景。
+
+探针校正：最初临时 harness 存在 /tmp realpath 与打包入口匹配错误，另一次以 /tmp 别名准备导致 shim 相对路径偏移；这些失败均发生于探针自身设置，不作为发行包 ABI 失败证据。最终按生产 canonical staging 约定复验并核对上述实际状态。ARCH: prepare 的非 canonical dir 调用仍可能令 shim 路径偏移（host-code-prepare.ts 的 relative(dirname(shim), file)）；本次未扩展授权范围修复该独立观察，交编排器处置。

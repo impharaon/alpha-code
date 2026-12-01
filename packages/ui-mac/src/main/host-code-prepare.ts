@@ -113,6 +113,12 @@ export async function prepareHostCode(
     if (!resolved) throw new HostCodeFailure("abi-incompatible")
     const file = realpathSync(resolved.startsWith("file:") ? fileURLToPath(resolved) : resolved)
     if (!within(root, file)) throw new HostCodeFailure("path-escape")
+    if (
+      relative(root, file).split(sep).includes("node_modules") &&
+      /\.(?:tsx?|mts|cts|jsx)$/i.test(file) &&
+      !/\.d\.(?:ts|mts|cts)$/i.test(file)
+    )
+      throw new HostCodeFailure("abi-incompatible")
     const shim = join(dir, ".entries", sha256Hex(new TextEncoder().encode(entry.id)).slice(0, 32), "server.mjs")
     mkdirSync(dirname(shim), { recursive: true })
     const specifier = relative(dirname(shim), file).split(sep).join("/")
@@ -133,9 +139,12 @@ export async function prepareHostCode(
         continue
       }
       const bytes = readFileSync(file)
-      if (/\.(?:tsx?|mts|cts|jsx)$/.test(path) && !/\.d\.(?:ts|mts|cts)$/i.test(path)) {
-        if (path.split("/").includes("node_modules") || /\.(?:tsx|jsx)$/.test(path))
-          throw new HostCodeFailure("abi-incompatible")
+      if (
+        !path.split("/").includes("node_modules") &&
+        /\.(?:tsx?|mts|cts|jsx)$/.test(path) &&
+        !/\.d\.(?:ts|mts|cts)$/i.test(path)
+      ) {
+        if (/\.(?:tsx|jsx)$/.test(path)) throw new HostCodeFailure("abi-incompatible")
         const source = ts.createSourceFile(path, bytes.toString(), ts.ScriptTarget.Latest, true)
         const scan = (node: import("typescript").Node) => {
           if (

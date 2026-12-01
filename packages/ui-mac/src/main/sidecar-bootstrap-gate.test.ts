@@ -5,7 +5,8 @@ import { __resetCodePuppyBootstrapForTests, tryCodePuppyBootstrap } from "@openc
 import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "./sidecar-bootstrap-gate"
 
 const document = {
-  v: 2,
+  v: 3,
+  purpose: "interactive",
   paths: {
     userData: "/u/data",
     globalRoot: "/u/state/env/dev",

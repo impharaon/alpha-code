@@ -28,7 +28,7 @@ let directory = ""
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
   // main 的那一步:运维导出的变量只在 main 的构建器里读(路径字段与本用例无关,给沙箱里的占位)
-  const operator = buildCodePuppyBootstrap({standaloneConfigDirectory: sandbox.root, engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { CODEPUPPY_PERMISSION_ASK_TIMEOUT_MS: "500" }, home: sandbox.home, userDataPath: sandbox.root }), database: ":memory:", config: sandbox.root },
+  const operator = buildCodePuppyBootstrap({ purpose: "interactive",standaloneConfigDirectory: sandbox.root, engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { CODEPUPPY_PERMISSION_ASK_TIMEOUT_MS: "500" }, home: sandbox.home, userDataPath: sandbox.root }), database: ":memory:", config: sandbox.root },
     userDataPath: sandbox.root,
     globalRoot: sandbox.root,
     userConfig: `${sandbox.root}/codepuppy.jsonc`,

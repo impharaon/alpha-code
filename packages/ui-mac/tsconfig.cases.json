@@ -4,6 +4,7 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    "customConditions": ["bun"],
     "types": ["vite/client", "node", "electron", "bun"],
     "rootDir": "../.."
   },

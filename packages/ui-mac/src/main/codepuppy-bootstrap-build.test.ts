@@ -7,6 +7,7 @@ import { buildCodePuppyBootstrap, usableExportedPaths, type CodePuppyBootstrapIn
 import { secretFileRef } from "./codepuppy-secret-files"
 
 const input = (overrides: Partial<CodePuppyBootstrapInput> = {}): CodePuppyBootstrapInput => ({
+  purpose: "interactive",
   userDataPath: "/u/data",
   globalRoot: "/u/state/env/prod",
   userConfig: "/u/state/env/prod/codepuppy.jsonc",
@@ -49,7 +50,8 @@ const NO_G3 = { engine: { modelsFetch: false, filewatcher: true }, skills: { fac
 describe("buildCodePuppyBootstrap(G1:路径与通道)", () => {
   test("每个字段取自给定输入;随包清单是 ext 目录旁边的 bundled-tools.json(ext 读的就是这个字段)", () => {
     expect(buildCodePuppyBootstrap(input())).toEqual({
-      v: 2,
+      v: 3,
+  purpose: "interactive",
       byokOutputCaps: expect.arrayContaining([expect.objectContaining({ engineProviderID: "deepseek-byok", apiModelID: "deepseek-flash", baseURL: "https://api.deepseek.com/v1", value: 393216 })]),
       modelTimeouts: { headersMs: 300000, chunkMs: 900000 },
       paths: {

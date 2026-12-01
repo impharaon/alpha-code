@@ -92,7 +92,7 @@ async function boot(name: string, variant = "production") {
     type: "start", hostname: "127.0.0.1", port, password, fence: { profile, addonPath },
     // SPEC-stored-credentials-fence T1:start 必带 main 交来的凭据整表(生产读法)
     credentials: readCredentialTable(credentialLayout({ userDataPath: userData }).tables),
-    bootstrap: buildCodePuppyBootstrap({standaloneConfigDirectory: join(userData, "engine-config"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { CODEPUPPY_JSONC_TRUTH_DISABLE: "1", CODEPUPPY_MODELS_DISABLE: "1", OPENCODE_ENABLE_FILEWATCH: "0" }, home: userData, userDataPath: userData }), database: join(userData, "engine.db"), config: join(userData, "engine-config") },
+    bootstrap: buildCodePuppyBootstrap({ purpose: "interactive",standaloneConfigDirectory: join(userData, "engine-config"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { CODEPUPPY_JSONC_TRUTH_DISABLE: "1", CODEPUPPY_MODELS_DISABLE: "1", OPENCODE_ENABLE_FILEWATCH: "0" }, home: userData, userDataPath: userData }), database: join(userData, "engine.db"), config: join(userData, "engine-config") },
       userDataPath: userData, globalRoot, userConfig: join(globalRoot, "codepuppy.jsonc"), initialDirectory: A,
       databasePath: join(userData, "engine.db"), engineConfigDirectory: join(userData, "engine-config"),
       extPluginPath: join(process.resourcesPath, "codepuppy-ext"), officeMcpManifest: join(root, "office-tools.json"),

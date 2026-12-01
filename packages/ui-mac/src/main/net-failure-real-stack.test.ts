@@ -223,7 +223,7 @@ describeDarwin("`#1572` AC4 真栈:Electron 内嵌 node + 真出网代理 + 真 
           credentialStores: planCredentialStores(credentialLayout({ userDataPath: userData }).fence, { realpath: realpathSync.native }),
         }),
       },
-      bootstrap: buildCodePuppyBootstrap({ standaloneConfigDirectory, engineStorage,
+      bootstrap: buildCodePuppyBootstrap({ purpose: "interactive", standaloneConfigDirectory, engineStorage,
         userDataPath: userData,
         globalRoot: globalDir,
         userConfig: join(globalDir, "codepuppy.jsonc"),

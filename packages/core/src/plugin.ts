@@ -1,3 +1,4 @@
+import { runtimePluginAttempt } from "@opencode/plugin/codepuppy-runtime-plugins"
 export * as Plugin from "./plugin.js"
 export { Event, GuiBundle, ID, Info, Source, State } from "@opencode/schema/plugin"
 
@@ -166,7 +167,7 @@ const layer = Layer.effect(
                     active.set(definition.id, { plugin: definition, error: result.error })
 
                     const fallback = slot?.activation
-                    if (!fallback || fallback.failure) continue
+                    if (runtimePluginAttempt(definition) || !fallback || fallback.failure) continue
                     const restored = yield* load(fallback.plugin)
                     if (restored.activation !== undefined) {
                       active.set(definition.id, {

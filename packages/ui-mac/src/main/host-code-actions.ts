@@ -175,7 +175,7 @@ export function createHostCodeActions(deps: {
         scope,
         linkRoot: root,
         readFile: async () => new Uint8Array(),
-        hostCode,
+        hostCode: { ...hostCode, policyResources: new Map([["runtime", [target, String(binding.target), ref.file]]]) },
         grants: ["host-code"],
         expectedGeneration: previous?.generation ?? 0,
         nativeSource: { file: ref.file, entry: ref.entry, target: String(binding.target) },

@@ -12,7 +12,11 @@ import path from "node:path"
 import { buildCodePuppyBootstrap } from "../src/main/codepuppy-bootstrap-build"
 import { materializeCloudMcpConfig } from "../src/main/cloud-sidecar-config"
 import { codepuppyGlobalRoot } from "../src/main/engine-config-truth"
-import { engineGlobalConfigDirectory, resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "../src/main/engine-paths"
+import {
+  engineGlobalConfigDirectory,
+  resolveEngineStoragePaths,
+  standaloneOpenCodeConfigDirectory,
+} from "../src/main/engine-paths"
 import { publishProviderAllowList } from "../../ext/src/provider-allow"
 import {
   __resetCodePuppyBootstrapForTests,
@@ -26,8 +30,19 @@ type Paths = CodePuppyBootstrap["paths"]
 export type TestBootstrapInput = Partial<Paths> &
   Pick<Paths, "globalRoot"> & {
     registryChannel?: CodePuppyBootstrap["registryChannel"]
-    platform?: { credentialRef?: string; modelProxyBaseURL?: string; defaultModelOverride?: string; directModelProxyBaseURL?: string; routeRef?: `{file:${string}}` }
-    cloudMcp?: CodePuppyBootstrap["cloudMcp"] | { name: string; definition: { type: "remote"; url: string; headers: { Authorization: string }; oauth: false; codemode: false } }
+    platform?: {
+      credentialRef?: string
+      modelProxyBaseURL?: string
+      defaultModelOverride?: string
+      directModelProxyBaseURL?: string
+      routeRef?: `{file:${string}}`
+    }
+    cloudMcp?:
+      | CodePuppyBootstrap["cloudMcp"]
+      | {
+          name: string
+          definition: { type: "remote"; url: string; headers: { Authorization: string }; oauth: false; codemode: false }
+        }
     killSwitch?: boolean
     policyAccount?: string
     egressProxy?: string
@@ -35,6 +50,7 @@ export type TestBootstrapInput = Partial<Paths> &
     factoryDirs?: string[]
     askTimeoutMs?: number
     switches?: Partial<CodePuppyBootstrap["switches"]>
+    purpose?: CodePuppyBootstrap["purpose"]
     sidecarGeneration?: number
     documents?: CodePuppyBootstrap["documents"]
     modelTimeouts?: CodePuppyBootstrap["modelTimeouts"]
@@ -60,10 +76,28 @@ export const NO_SWITCHES: CodePuppyBootstrap["switches"] = {
  * 引擎开关取桌面缺省(不拉 models.dev、文件监听开),没有出厂技能目录,审批期限缺省,八个开关全关。
  */
 export function testBootstrap(input: TestBootstrapInput): CodePuppyBootstrap {
-  const { registryChannel, platform, cloudMcp, killSwitch, policyAccount, egressProxy, engine, factoryDirs, askTimeoutMs, switches, sidecarGeneration, documents, modelTimeouts, byokOutputCaps: caps, ...paths } = input
+  const {
+    purpose,
+    registryChannel,
+    platform,
+    cloudMcp,
+    killSwitch,
+    policyAccount,
+    egressProxy,
+    engine,
+    factoryDirs,
+    askTimeoutMs,
+    switches,
+    sidecarGeneration,
+    documents,
+    modelTimeouts,
+    byokOutputCaps: caps,
+    ...paths
+  } = input
   const userData = paths.userData ?? path.join(input.globalRoot, "test-userdata")
   return parseCodePuppyBootstrap({
-    v: 2,
+    v: 3,
+    purpose: purpose ?? "interactive",
     paths: {
       userData,
       userConfig: path.join(input.globalRoot, "codepuppy.jsonc"),
@@ -72,8 +106,19 @@ export function testBootstrap(input: TestBootstrapInput): CodePuppyBootstrap {
       engineConfigDirectory: path.join(input.globalRoot, "test-engine-config"),
       officeMcpManifest: path.join(input.globalRoot, "test-office-mcp", "tools.json"),
       ...paths,
-      standaloneConfigDirectory: paths.standaloneConfigDirectory ?? standaloneOpenCodeConfigDirectory(process.env, os.homedir()),
-      engineStorage: paths.engineStorage ?? { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: process.env, home: os.homedir(), userDataPath: userData }), database: paths.database ?? ":memory:", config: paths.engineConfigDirectory ?? path.join(input.globalRoot, "test-engine-config") },
+      standaloneConfigDirectory:
+        paths.standaloneConfigDirectory ?? standaloneOpenCodeConfigDirectory(process.env, os.homedir()),
+      engineStorage: paths.engineStorage ?? {
+        ...resolveEngineStoragePaths({
+          packaged: false,
+          channel: "dev",
+          env: process.env,
+          home: os.homedir(),
+          userDataPath: userData,
+        }),
+        database: paths.database ?? ":memory:",
+        config: paths.engineConfigDirectory ?? path.join(input.globalRoot, "test-engine-config"),
+      },
     },
     ...(registryChannel ? { registryChannel } : {}),
     engine: { modelsFetch: false, filewatcher: true, ...engine },
@@ -136,6 +181,7 @@ export function publishMainBootstrap(input: {
   __resetCodePuppyBootstrapForTests()
   const globalRoot = input.globalRoot ?? codepuppyGlobalRoot()
   const document = buildCodePuppyBootstrap({
+    purpose: "interactive",
     endpointRoute: { environment: "prod", routeMode: "direct", preferred: ENVIRONMENTS.environments.prod!.direct },
     userDataPath: input.userData,
     globalRoot,
@@ -143,7 +189,17 @@ export function publishMainBootstrap(input: {
     initialDirectory: globalRoot,
     databasePath: path.join(globalRoot, "test-engine.db"),
     engineConfigDirectory: input.engineConfigDirectory ?? engineGlobalConfigDirectory(input.userData),
-    engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env, home: os.homedir(), userDataPath: input.userData }), database: path.join(globalRoot, "test-engine.db"), config: input.engineConfigDirectory ?? engineGlobalConfigDirectory(input.userData) },
+    engineStorage: {
+      ...resolveEngineStoragePaths({
+        packaged: false,
+        channel: "dev",
+        env,
+        home: os.homedir(),
+        userDataPath: input.userData,
+      }),
+      database: path.join(globalRoot, "test-engine.db"),
+      config: input.engineConfigDirectory ?? engineGlobalConfigDirectory(input.userData),
+    },
     standaloneConfigDirectory: standaloneOpenCodeConfigDirectory(env, os.homedir()),
     extPluginPath: input.extPluginPath,
     officeMcpManifest: path.join(globalRoot, "test-office-mcp", "tools.json"),
@@ -157,8 +213,10 @@ export function publishMainBootstrap(input: {
 }
 
 /** Keep Core's runtime imports after engineSandbox() freezes HOME/XDG, while using the actual checker. */
-export const normalizeEngineConfigDocument: NormalizeEngineConfigDocument = text => {
-  const checker = require(require.resolve("@opencode/core/config/codepuppy-document-check")) as { normalizeEngineConfigDocument: NormalizeEngineConfigDocument }
+export const normalizeEngineConfigDocument: NormalizeEngineConfigDocument = (text) => {
+  const checker = require(require.resolve("@opencode/core/config/codepuppy-document-check")) as {
+    normalizeEngineConfigDocument: NormalizeEngineConfigDocument
+  }
   return checker.normalizeEngineConfigDocument(text)
 }
 export function checkEngineConfigDocument(text: string): EngineDocumentCheck {
@@ -168,8 +226,11 @@ export function checkEngineConfigDocument(text: string): EngineDocumentCheck {
 /** Test main hosts publish the same storage owner before invoking config consumers. */
 export function configureMainEngineStorage(userData: string, config: string) {
   configureUserDataPath(userData)
-  mkdirSync(path.join(userData,"state"),{recursive:true,mode:0o700})
-  const paths = { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: {}, home: userData, userDataPath: userData }), config }
+  mkdirSync(path.join(userData, "state"), { recursive: true, mode: 0o700 })
+  const paths = {
+    ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: {}, home: userData, userDataPath: userData }),
+    config,
+  }
   configureEngineStoragePaths(paths)
   return paths
 }

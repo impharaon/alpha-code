@@ -1,5 +1,12 @@
 export * as PluginModule from "./module.js"
 
+import {
+  admitRuntimePlugin,
+  bindRuntimePluginPolicy,
+  runtimePluginHost,
+  runtimePluginPolicyResources,
+  markRuntimePluginGeneration,
+} from "@opencode/plugin/codepuppy-runtime-plugins"
 import type { Plugin } from "@opencode/plugin/effect/plugin"
 import { Host } from "@opencode/plugin/host"
 import { GuiBundle, type Source } from "@opencode/schema/plugin"
@@ -44,15 +51,64 @@ export const make = Effect.fn("PluginModule.make")(function* () {
   return {
     load: (
       operation: Extract<ConfigPluginSource.Operation, { type: "add" }>,
-      options?: { readonly install?: boolean },
+      options?: { readonly install?: boolean; readonly directory?: string },
     ) =>
       Effect.gen(function* () {
-        const version = operation.target.lastIndexOf("@")
-        const target =
-          path.isAbsolute(operation.target) || version <= 0 ? operation.target : operation.target.slice(0, version)
-        if (ManagedPolicy.decision(ManagedPolicy.statements(yield* config.entries()), "plugin.use", target) === "deny")
+        const ref = { target: operation.target, directory: options?.directory ?? "" }
+        const admission = yield* Effect.promise(() => admitRuntimePlugin(ref)).pipe(
+          Effect.catchCause(() => Effect.succeed({ kind: "refused" as const, code: "runtime-unavailable" as const })),
+        )
+        if (admission.kind === "refused") return { blocked: true as const }
+        const resources = yield* Effect.promise(() => runtimePluginPolicyResources(ref, admission))
+        const policies = ManagedPolicy.statements(yield* config.entries())
+        bindRuntimePluginPolicy(ref.directory, (resources) =>
+          resources.every((resource) => ManagedPolicy.decision(policies, "plugin.use", resource) !== "deny"),
+        )
+        if (resources.some((resource) => ManagedPolicy.decision(policies, "plugin.use", resource) === "deny"))
           return { blocked: true as const }
-        return yield* load(operation, sources, watch, options)
+        if (admission.kind === "first-party") return yield* load(operation, sources, watch, options)
+        const host = runtimePluginHost()!
+        const begun = yield* Effect.promise(() => host.begin(admission, ref.directory)).pipe(
+          Effect.catchCause(() => Effect.succeed({ ok: false as const, code: "runtime-unavailable" as const })),
+        )
+        if (!begun.ok) return { blocked: true as const }
+        const settle = (outcome: Parameters<typeof host.settle>[1]) =>
+          Effect.promise(() => host.settle(begun.attemptId, outcome))
+        return yield* load(operation, sources, watch, { install: false, serverOnly: true }).pipe(
+          Effect.flatMap((generation) =>
+            Effect.gen(function* () {
+              if (generation.pending)
+                return yield* settle({ phase: "load-failed", reason: "load-failed" }).pipe(
+                  Effect.as({ blocked: true as const }),
+                )
+              if (/^(opencode|codepuppy)(\.|$)/.test(generation.id))
+                return yield* settle({ phase: "load-failed", reason: "reserved-id" }).pipe(
+                  Effect.as({ blocked: true as const }),
+                )
+              return markRuntimePluginGeneration(
+                {
+                  ...generation,
+                  effect: (context: Parameters<typeof generation.effect>[0]) =>
+                    generation.effect(context).pipe(
+                      Effect.tap(() => settle({ phase: "setup-complete" })),
+                      Effect.catchCause((cause) =>
+                        settle({ phase: "load-failed", reason: "load-failed" }).pipe(
+                          Effect.andThen(Effect.failCause(cause)),
+                        ),
+                      ),
+                    ),
+                },
+                begun.attemptId,
+              )
+            }),
+          ),
+          Effect.catchCause(() =>
+            settle({ phase: "load-failed", reason: "load-failed" }).pipe(
+              Effect.catchCause(() => Effect.void),
+              Effect.as({ blocked: true as const }),
+            ),
+          ),
+        )
       }),
     changes: () => Stream.fromPubSub(changes),
   }
@@ -102,7 +158,7 @@ const load = Effect.fn("PluginModule.load")(function* (
   operation: Extract<ConfigPluginSource.Operation, { type: "add" }>,
   sources: ReturnType<typeof createPluginSources>,
   watch: (file: string) => Effect.Effect<void>,
-  options?: { readonly install?: boolean },
+  options?: { readonly install?: boolean; readonly serverOnly?: boolean },
 ) {
   const local = path.isAbsolute(operation.target)
   const npm = yield* Npm.Service
@@ -113,10 +169,13 @@ const load = Effect.fn("PluginModule.load")(function* (
       : yield* npm.add(operation.target)
   // Legacy auto-discovery still admits standalone server sources. Configured
   // local plugins always arrive here as directories.
-  const entrypoints: Host.Entrypoints =
+  const resolvedEntrypoints: Host.Entrypoints =
     local && (yield* Effect.promise(() => stat(operation.target))).isFile()
       ? { server: pathToFileURL(operation.target).href }
       : yield* Effect.sync(() => Host.resolve(installed ?? { directory: operation.target }))
+  const entrypoints: Host.Entrypoints = options?.serverOnly
+    ? { server: resolvedEntrypoints.server }
+    : resolvedEntrypoints
   const entrypoint = entrypoints.server
   // A TUI-only package is not the server's to list; the TUI loads it from its own config.
   const found = entrypoint || entrypoints.gui

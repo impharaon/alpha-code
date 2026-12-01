@@ -1,5 +1,7 @@
 export * as PluginSupervisor from "./supervisor.js"
 
+import { runtimePluginAttempt, runtimePluginHost } from "@opencode/plugin/codepuppy-runtime-plugins"
+import { Location } from "../location.js"
 import { Event } from "@opencode/schema/config"
 import { Cause, Effect, Layer, Queue, Stream } from "effect"
 import { ConfigPluginSource } from "../config/plugin/source.js"
@@ -21,6 +23,7 @@ const resolve = Effect.fn("PluginSupervisor.resolve")(function* (
   operations: readonly ConfigPluginSource.Operation[],
   install: boolean,
   running: ReadonlyMap<string, Plugin.Generation>,
+  directory: string,
 ) {
   const matches = (selector: string, target: string) =>
     selector === "*" || (selector.endsWith(".*") ? target.startsWith(selector.slice(0, -1)) : selector === target)
@@ -51,7 +54,7 @@ const resolve = Effect.fn("PluginSupervisor.resolve")(function* (
       continue
     }
 
-    const plugin = yield* modules.load(operation, { install }).pipe(
+    const plugin = yield* modules.load(operation, { install, directory }).pipe(
       Effect.catchCause((cause) => {
         const ref = `err_${crypto.randomUUID().slice(0, 8)}`
         const error = Cause.squash(cause)
@@ -100,6 +103,13 @@ const resolve = Effect.fn("PluginSupervisor.resolve")(function* (
   // Keep the first occurrence in boot order and report later ones like any other plugin setup failure.
   const duplicate = (plugin: Plugin.Generation, index: number) =>
     ordered.findIndex((other) => other.id === plugin.id) !== index
+  for (const generation of ordered.filter(duplicate)) {
+    const attempt = runtimePluginAttempt(generation)
+    if (attempt)
+      yield* Effect.promise(() =>
+        runtimePluginHost()!.settle(attempt, { phase: "load-failed", reason: "load-failed", detail: "duplicate-id" }),
+      ).pipe(Effect.catchCause(() => Effect.void))
+  }
   return {
     plugins: ordered.filter((plugin, index) => !duplicate(plugin, index)),
     packages: new Map([...packages].filter(([, plugin]) => enabled.has(plugin.id))),
@@ -118,6 +128,7 @@ const resolve = Effect.fn("PluginSupervisor.resolve")(function* (
 
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
+    const location = yield* Location.Service
     const registry = yield* Plugin.Service
     const sdk = yield* SdkPlugins.Service
     const instance = yield* InstancePlugins.Service
@@ -147,7 +158,7 @@ export const layer = Layer.effectDiscard(
       const post = internal.post
       const operations = yield* sources.operations()
       // Activate everything available locally before waiting on missing package installs.
-      const immediate = yield* resolve(modules, pre, post, operations, false, running)
+      const immediate = yield* resolve(modules, pre, post, operations, false, running, location.directory)
       const source = (source: Plugin.Source) =>
         source.type === "package"
           ? {
@@ -163,7 +174,7 @@ export const layer = Layer.effectDiscard(
         )
       yield* apply(immediate)
       const resolved = immediate.pending.length
-        ? yield* resolve(modules, pre, post, operations, true, running)
+        ? yield* resolve(modules, pre, post, operations, true, running, location.directory)
         : immediate
       if (resolved !== immediate) yield* apply(resolved)
       running = resolved.packages
@@ -234,6 +245,7 @@ export const layer = Layer.effectDiscard(
 )
 
 const nodeDeps = [
+  Location.node,
   Plugin.node,
   SdkPlugins.node,
   InstancePlugins.node,

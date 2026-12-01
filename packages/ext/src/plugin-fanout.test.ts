@@ -1,7 +1,22 @@
 // REQ-060 项目插件扇出(plugin-fanout.ts),`#1665` 起项目插件是 OpenCode 2 的 promise 插件(`{ id, setup }`):
 // ext 用同一个插件 Context 调它们的 setup,收集它们的 Cleanup。排序(夹在 registerPolicy 与 seal 之间)在 plugin-setup-order.test.ts。
-import { describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, test } from "bun:test"
 import { loadProjectPlugins } from "./plugin-fanout"
+
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, symlinkSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { bindRuntimePluginHost, bindRuntimePluginPolicy, createRuntimePluginHost } from "@opencode/plugin/codepuppy-runtime-plugins"
+const projectRoot = realpathSync(mkdtempSync(join(tmpdir(), "fanout-runtime-")))
+const pluginsRoot = join(projectRoot, ".codepuppy/plugins")
+mkdirSync(pluginsRoot, { recursive: true })
+const filenames = ["a.js", "b.js", "good.js", "bad.js", "throws.js", "v1.js", "x.js"]
+for (const name of filenames) writeFileSync(join(pluginsRoot, name), "// own plugin boundary fixture")
+writeFileSync(join(projectRoot, "outside.js"), "throw Error('must not import')")
+symlinkSync(join(projectRoot, "outside.js"), join(pluginsRoot, "escape.js"))
+bindRuntimePluginHost(createRuntimePluginHost({ purpose: "interactive", snapshot: { packages: filenames.map(name => ({ packageId: "local:" + name, scope: "global" as const, grants: ["host-code"], entries: [{ entry: { id: name, kind: "opencode-plugin" }, enabled: true, tripped: false, hostCode: { materialization: "link" as const, sourceKey: join(pluginsRoot, name), policyResources: [join(pluginsRoot, name)] } }] })), projectTrust: [] }, begin: async () => ({ ok: true, attemptId: "attempt" }), settle: async () => {} }))
+bindRuntimePluginPolicy(projectRoot, () => true)
+afterAll(() => rmSync(projectRoot, { recursive: true, force: true }))
 
 describe("loadProjectPlugins — trust gate + dynamic import", () => {
   const baseDeps = {
@@ -15,7 +30,7 @@ describe("loadProjectPlugins — trust gate + dynamic import", () => {
 
   test("untrusted → returns [] (executable not loaded)", async () => {
     let imported = 0
-    const cleanups = await loadProjectPlugins("/proj/.codepuppy", () => ({}), false, {
+    const cleanups = await loadProjectPlugins(join(projectRoot, ".codepuppy"), () => ({}), false, {
       ...baseDeps,
       importModule: async () => (imported++, plugin("x")),
     })
@@ -26,8 +41,8 @@ describe("loadProjectPlugins — trust gate + dynamic import", () => {
   test("trusted → imports only .js, calls setup(同一个插件 Context), collects the Cleanups it returns", async () => {
     const seen: string[] = []
     const contexts: unknown[] = []
-    const context = { location: { directory: "/proj" } }
-    const cleanups = await loadProjectPlugins("/proj/.codepuppy", () => context, true, {
+    const context = { location: { directory: projectRoot } }
+    const cleanups = await loadProjectPlugins(join(projectRoot, ".codepuppy"), () => context, true, {
       ...baseDeps,
       importModule: async (url) => {
         seen.push(url)
@@ -37,7 +52,7 @@ describe("loadProjectPlugins — trust gate + dynamic import", () => {
         })
       },
     })
-    expect(seen).toEqual(["file:///proj/.codepuppy/plugins/a.js", "file:///proj/.codepuppy/plugins/b.js"]) // notjs.ts skipped
+    expect(seen).toEqual([`file://${pluginsRoot}/a.js`, `file://${pluginsRoot}/b.js`]) // notjs.ts skipped
     expect(contexts).toEqual([context, context])
     expect(cleanups).toHaveLength(1)
   })
@@ -45,7 +60,7 @@ describe("loadProjectPlugins — trust gate + dynamic import", () => {
   test("dynamic import 紧前身份复验失败 → 整次 fan-out 拒绝且 import 零执行", async () => {
     let imported = 0
     let checks = 0
-    const cleanups = await loadProjectPlugins("/proj/.codepuppy", () => ({}), true, {
+    const cleanups = await loadProjectPlugins(join(projectRoot, ".codepuppy"), () => ({}), true, {
       ...baseDeps,
       verifyIdentity: () => ++checks < 3,
       importModule: async () => (imported++, plugin("x")),
@@ -57,7 +72,7 @@ describe("loadProjectPlugins — trust gate + dynamic import", () => {
   test("a broken plugin (import or setup throws) is skipped loud, others still load", async () => {
     const errors: string[] = []
     const loaded: string[] = []
-    await loadProjectPlugins("/proj/.codepuppy", () => ({}), true, {
+    await loadProjectPlugins(join(projectRoot, ".codepuppy"), () => ({}), true, {
       ...baseDeps,
       readdirSync: () => ["good.js", "bad.js", "throws.js"],
       importModule: async (url) => {
@@ -75,14 +90,20 @@ describe("loadProjectPlugins — trust gate + dynamic import", () => {
     expect(errors.some((e) => e.includes("throws.js") && e.includes("setup exploded"))).toBe(true)
   })
 
+  test("symlink fan-out refuses import even in a trusted project", async () => {
+    let imported = 0
+    await loadProjectPlugins(join(projectRoot, ".codepuppy"), () => ({}), true, { ...baseDeps, readdirSync: () => ["escape.js"], importModule: async () => { imported++; return plugin("escape") } })
+    expect(imported).toBe(0)
+  })
+
   test("no plugins dir → []", async () => {
-    const cleanups = await loadProjectPlugins("/proj/.codepuppy", () => ({}), true, { ...baseDeps, existsSync: () => false, importModule: async () => ({}) })
+    const cleanups = await loadProjectPlugins(join(projectRoot, ".codepuppy"), () => ({}), true, { ...baseDeps, existsSync: () => false, importModule: async () => ({}) })
     expect(cleanups).toEqual([])
   })
 
   test("v1 function plugin or a module without a { id, setup } default → skipped loud (2.x has no hook table to run it)", async () => {
     const errors: string[] = []
-    const cleanups = await loadProjectPlugins("/proj/.codepuppy", () => ({}), true, {
+    const cleanups = await loadProjectPlugins(join(projectRoot, ".codepuppy"), () => ({}), true, {
       ...baseDeps,
       readdirSync: () => ["v1.js", "x.js"],
       importModule: async (url) => (url.includes("v1") ? { default: async () => ({ event: async () => {} }) } : { notAPlugin: 1 }),

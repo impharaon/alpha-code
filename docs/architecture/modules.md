@@ -128,3 +128,5 @@ macOS 的 `execution-host.ts` 在引擎导入前安装 `execution-spawn-floor.ts
 跨仓环境与限额由 `alpha-platform` 发布，`packages/codepuppy-contracts-consumer/src/config.ts` 消费两份锁定 JSON 并校验；桌面 main 的 `platform-config.ts` 在启动时加载，`endpoint-routing.ts` 持有同环境选路。每代 `server.ts` 将同一选择快照用于出网登记和 bootstrap，目录上限只与 `byok-adapters.ts` 的内置地址配对。非平台出网行和中国镜像环境仅由 `packages/ui-mac/src/shared/data/` 的两份只读 JSON 持有，main 与 renderer 共读；`plugin.ts` 在 post-activation tail 应用 bootstrap 模型超时。
 
 `packages/util/src/codepuppy-npm-reify.ts` 复用 npm 配置和 Arborist，在 main 指定的 staging 根准备依赖，始终禁止包脚本。`ui-mac/src/main/host-code-prepare.ts` 生成相对入口 shim、校验 TS 合同并实化树内链接；账本沿原 `package_files` 与运行树引用并集封存、校验和回收。`host-code-consent.ts` 持有窗口绑定的预览与幂等确认，`host-code-actions.ts` 将来源、原生引用和既有包动作交回唯一安装事务。
+
+`schema/src/codepuppy-runtime-plugins.ts` 持有无服务依赖的准入数据与检查点 DTO；`plugin/src/codepuppy-runtime-plugins.ts` 持有跨 bundle 共享的准入端口、作用域投影和 Core 政策回调。Core 三处接管只连接现有模块生命周期，`codepuppy-project-gate.ts` 在 deny 文档后追加内存目标；sidecar 在扩展预载前绑定端口和解析守卫，ext 项目扇出在同一检查点链上拒绝链接逃逸。

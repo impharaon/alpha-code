@@ -829,6 +829,7 @@ export async function spawnLocalServer(
     log: (line) => getLogger()?.warn(line),
   })
   const bootstrap = buildCodePuppyBootstrap({
+    purpose: "interactive",
     endpointRoute,
     userDataPath: options.userDataPath,
     globalRoot: codepuppyGlobalRoot(),

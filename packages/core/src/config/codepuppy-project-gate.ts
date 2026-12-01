@@ -16,6 +16,7 @@ export * as CodePuppyProjectGate from "./codepuppy-project-gate.js"
 // 已允许时:原样交出,只去掉项目文档 `plugins` 里的 `-*` 与 `-opencode.<id>`(A8)。
 // 用户全局层(父目录 realpath 恰好是主目录的 `opencode.json(c)` 与 `.opencode/`)、显式层、内联层、托管层不经本模块(A2、A9)。
 
+import { runtimePluginTargets } from "@opencode/plugin/codepuppy-runtime-plugins"
 import { realpathSync } from "node:fs"
 import path from "path"
 import { fileURLToPath } from "url"
@@ -525,7 +526,7 @@ export const begin = Effect.fnUntraced(function* (input: { readonly directory: s
       if (entry.type === "directory") {
         if (owned.includes(entry)) continue
         for (const target of yield* PluginSourceDirectory.discover(fs, entry.path))
-          sources.push({ file: target, kind: "plugin", entry: path.basename(target), target, active: true })
+          sources.push({ file: target, kind: "plugin", entry: path.basename(target), target, active: false })
         continue
       }
       if (!native(entry)) continue
@@ -535,7 +536,7 @@ export const begin = Effect.fnUntraced(function* (input: { readonly directory: s
       for (const name of Object.keys(info.commands ?? {})) sources.push({ file: entry.path, kind: "command", entry: name, active: true })
       for (const spec of info.plugins ?? []) {
         const plugin = pluginTarget(spec, entry.path)
-        if (plugin) sources.push({ file: entry.path, kind: "plugin", entry: plugin.spec, target: plugin.target, active: true })
+        if (plugin) sources.push({ file: entry.path, kind: "plugin", entry: plugin.spec, target: plugin.target, active: false })
       }
     }
     const record = natives.get(input.directory) ?? { states: undefined, owned: [], found: new Map() }
@@ -554,8 +555,8 @@ export const begin = Effect.fnUntraced(function* (input: { readonly directory: s
     const states = yield* nativeSync(input.directory, sources)
     if (states) record.states = new Map(states.map((state) => [nativeFileKey(state), state]))
     else if (record.states) yield* Effect.logWarning("native source sync failed; keeping the previous generation's states", { directory })
-    else yield* Effect.logWarning("native source states unavailable on the first load; native declarations apply", { directory })
-    const blocked = (ref: NativeFileRef) => nativeFileBlocked(record.states?.get(nativeFileKey(ref)))
+    else yield* Effect.logWarning("native source states unavailable on the first load; plugins remain disabled", { directory })
+    const blocked = (ref: NativeFileRef) => { const state = record.states?.get(nativeFileKey(ref)); return ref.kind === "plugin" && !state || nativeFileBlocked(state) }
     const denied = sources.flatMap((source) => (source.kind === "plugin" && source.target !== undefined && blocked(source) ? [pluginResource(source.target)] : []))
     const view = entries.map((entry) => {
       if (!native(entry)) return entry
@@ -630,7 +631,9 @@ export const begin = Effect.fnUntraced(function* (input: { readonly directory: s
         yield* Effect.logWarning("project removal directives for built-in plugins are ignored", { directory, count: removedDirectives })
       if (!trusted && withheld.length)
         yield* Effect.logWarning("project config withheld until the project is allowed", { directory, kinds: countKinds(withheld) })
-      return hook.nativeSources ? yield* nativeView(entries, owned) : entries
+      const view = hook.nativeSources ? yield* nativeView(entries, owned) : entries
+      const plugins = runtimePluginTargets({ directory, trusted })
+      return plugins.length ? [...view, new Document({ type: "document", info: new Info({ plugins }) })] : view
     }),
   }
   return generation

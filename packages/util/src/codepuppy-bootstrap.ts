@@ -12,7 +12,7 @@ import { readFileSync } from "node:fs"
 import type { PinnedFiles } from "./codepuppy-pinned-files.js"
 import type { LauncherEnvironment } from "./codepuppy-connector-launch.js"
 
-export const CODEPUPPY_BOOTSTRAP_VERSION = 2
+export const CODEPUPPY_BOOTSTRAP_VERSION = 3
 
 export type EngineStoragePaths = {
   dataHome: string
@@ -27,7 +27,8 @@ export type EngineStoragePaths = {
 
 /** 一代 sidecar 一份;结构化克隆可传(只有字符串、数字、布尔、数组、普通对象);可选键缺席时省略,不写 undefined。 */
 export type CodePuppyBootstrap = {
-  v: 2
+  v: 3
+  purpose: "interactive" | "automation"
   paths: {
     /** 绝对路径(原 StartCommand.userDataPath) */
     userData: string
@@ -206,7 +207,7 @@ const slot = globalThis as unknown as Record<symbol, unknown>
 export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
   const root = record(value, "")
   if (root.v !== CODEPUPPY_BOOTSTRAP_VERSION) throw new CodePuppyBootstrapError("version", "v")
-  only(root, ["v", "paths", "registryChannel", "engine", "platform", "cloudMcp", "webSearch", "skills", "policy", "permission", "network", "switches", "sidecarGeneration", "documents", "launchers", "byokOutputCaps", "modelTimeouts"], "")
+  only(root, ["v", "purpose", "paths", "registryChannel", "engine", "platform", "cloudMcp", "webSearch", "skills", "policy", "permission", "network", "switches", "sidecarGeneration", "documents", "launchers", "byokOutputCaps", "modelTimeouts"], "")
   const paths = record(root.paths, "paths")
   only(paths, ["userData", "globalRoot", "runtimeSnapshot", "userConfig", "initialDirectory", "database", "engineConfigDirectory", "engineStorage", "standaloneConfigDirectory", "extPlugin", "extBundledManifest", "officeMcpManifest"], "paths")
   const storage = record(paths.engineStorage, "paths.engineStorage")
@@ -266,6 +267,7 @@ export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
   })
   return deepFreeze({
     v: CODEPUPPY_BOOTSTRAP_VERSION,
+    purpose: matching(/^(interactive|automation)$/)(root.purpose, "purpose") as CodePuppyBootstrap["purpose"],
     paths: {
       userData: absolute(paths.userData, "paths.userData"),
       globalRoot: absolute(paths.globalRoot, "paths.globalRoot"),

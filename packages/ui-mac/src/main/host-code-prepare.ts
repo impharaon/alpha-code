@@ -50,36 +50,6 @@ export async function prepareHostCode(
   )
   if (input.manifest.materialization === "link") return { sourceKey, policyResources }
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const npm = entries.flatMap((entry) => (entry.target.kind === "npm" ? [entry.target] : []))
-  if (!npm.length) {
-    for (const node of input.manifest.tree) {
-      const file = join(dir, node.path)
-      mkdirSync(dirname(file), { recursive: true })
-      if (node.kind === "directory") mkdirSync(file, { recursive: true })
-      if (node.kind === "file") {
-        const bytes = await input.readFile(node.path)
-        if (bytes.length !== node.bytes || "sha256:" + sha256Hex(bytes) !== node.digest)
-          throw new HostCodeFailure("integrity-mismatch")
-        writeFileSync(file, bytes)
-      }
-      if (node.kind === "symlink") {
-        symlinkSync(node.target, file)
-      }
-    }
-  }
-  if (!input.manifest.tree.some((node) => node.path === "package.json") || npm.length)
-    writeFileSync(join(dir, "package.json"), '{"private":true,"type":"module"}')
-  await reifyRuntimeDependencies({ dir, add: [...new Set(npm.map((target) => `${target.package}@${target.version}`))] })
-  if (npm.length) {
-    const lock = JSON.parse(readFileSync(join(dir, "package-lock.json"), "utf8")) as {
-      packages: Record<string, { version?: string; integrity?: string }>
-    }
-    for (const target of npm) {
-      const installed = lock.packages["node_modules/" + target.package]
-      if (installed?.version !== target.version || installed.integrity !== target.integrity)
-        throw new HostCodeFailure("integrity-mismatch")
-    }
-  }
   // Materialize every symlink from its real, in-tree target before deriving the digest.
   const root = realpathSync(dir)
   const copy = (source: string, destination: string, ancestry: readonly string[]) => {
@@ -102,6 +72,44 @@ export async function prepareHostCode(
         copy(actual, file, ancestry)
       }
       if (statSync(file).isDirectory()) materialize(file, [...ancestry, actual])
+    }
+  }
+  const npm = entries.flatMap((entry) => (entry.target.kind === "npm" ? [entry.target] : []))
+  if (!npm.length) {
+    for (const node of input.manifest.tree) {
+      if (
+        (node.kind === "symlink" && node.path.split("/").includes("node_modules")) ||
+        (node.path === "node_modules" && node.kind !== "directory")
+      ) throw new HostCodeFailure("path-escape")
+    }
+    // Write links last: captured child files must never be written through a link.
+    for (const node of [...input.manifest.tree.filter(node => node.kind !== "symlink"), ...input.manifest.tree.filter(node => node.kind === "symlink")]) {
+      const file = join(dir, node.path)
+      mkdirSync(dirname(file), { recursive: true })
+      if (node.kind === "directory") mkdirSync(file, { recursive: true })
+      if (node.kind === "file") {
+        const bytes = await input.readFile(node.path)
+        if (bytes.length !== node.bytes || "sha256:" + sha256Hex(bytes) !== node.digest)
+          throw new HostCodeFailure("integrity-mismatch")
+        writeFileSync(file, bytes)
+      }
+      if (node.kind === "symlink") {
+        symlinkSync(node.target, file)
+      }
+    }
+  }
+  if (!input.manifest.tree.some((node) => node.path === "package.json") || npm.length)
+    writeFileSync(join(dir, "package.json"), '{"private":true,"type":"module"}')
+  materialize(dir)
+  await reifyRuntimeDependencies({ dir, add: [...new Set(npm.map((target) => `${target.package}@${target.version}`))] })
+  if (npm.length) {
+    const lock = JSON.parse(readFileSync(join(dir, "package-lock.json"), "utf8")) as {
+      packages: Record<string, { version?: string; integrity?: string }>
+    }
+    for (const target of npm) {
+      const installed = lock.packages["node_modules/" + target.package]
+      if (installed?.version !== target.version || installed.integrity !== target.integrity)
+        throw new HostCodeFailure("integrity-mismatch")
     }
   }
   materialize(dir)

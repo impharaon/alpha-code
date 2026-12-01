@@ -47,7 +47,8 @@ test("G0 production addon, signed Electron main, production sidecar, positive an
   await command("build", [process.execPath, "run", "build"], { ...buildEnv, OPENCODE_CHANNEL: "dev", ALPHA_ENV: "dev" })
   const packaged = join(run, "packaged")
   if (!process.env.CODEPUPPY_PACKAGED_APP) {
-    const built = await Bun.build({ entrypoints: [join(fixtures, "packaged-main.ts")], target: "node", format: "esm", external: ["electron"], define: { "import.meta.env": JSON.stringify({ OPENCODE_CHANNEL: "dev", ALPHA_ENV: "dev", DEV: false, PROD: true }) } })
+    const dependencies = (await Bun.file(join(ui, "package.json")).json()).dependencies as Record<string, string>
+    const built = await Bun.build({ entrypoints: [join(fixtures, "packaged-main.ts")], target: "node", format: "esm", external: ["electron", ...Object.keys(dependencies).filter((name) => !["@codepuppy/contracts-consumer", "@codepuppy/kernel"].includes(name))], define: { "import.meta.env": JSON.stringify({ OPENCODE_CHANNEL: "dev", ALPHA_ENV: "dev", DEV: false, PROD: true }) } })
     expect(built.success, built.logs.map(String).join("\n")).toBe(true)
     const index = join(ui, "out/main/index.js")
     const original = readFileSync(index)

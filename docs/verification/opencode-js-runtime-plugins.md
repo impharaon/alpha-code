@@ -25,7 +25,7 @@ review_after: 2027-03-01
 | AC-02 | `./test-component/plugin-source-results.cases.ts`、`./test-component/ext-package-detail-wiring.cases.ts` | 12 / 15 通过；声明式安装保持直接提交，无风险框 |
 | AC-03 | `host-code-supervisor.test.ts` 的 runtime view；`host-code-actions.test.ts` 的 native link management；实际 Solid 列表测试 | 通过；正常来自当前代 setup 检查点，停用／卸载与原生绑定同事务同步 |
 | AC-04 | `host-code-supervisor.scenario.test.ts` 的 import-exit / import-throw / setup-throw / reserved-id、post-healthy crash、blocked event loop、import event-loop stall；`host-code-supervisor.test.ts` 的 relaunch / planned stop / suspend | 真实退出、导入异常、setup 异常、健康后崩溃、30 秒心跳丢失及 60 秒启动卡死均隔离；干净引擎能创建新 Session。未用真实供应商验证恢复后的模型回答 |
-| AC-05 | `host-code-supervisor.test.ts` 的 exact failure / retry / second failure；真实 clean engine exit 场景；Solid quarantine retry 与 banner tests | 通过；无到期，显式 retry 后才再尝试；再次失败回到隔离；干净代再次失败进入现有恢复入口 |
+| AC-05 | `host-code-supervisor.test.ts` 的 exact failure / retry / second failure；真实 clean engine exit 场景；Solid quarantine retry 与 banner tests | 通过；无到期，显式 retry 后才再尝试；再次失败回到隔离；干净代进程退出／卡死才进入现有恢复入口；健康进程中的可定责单包失败只隔离该包 |
 | AC-06 | `host-code-supervisor.scenario.test.ts -t 'PIDs and databases'`；`server.test.ts` 的 automation spawn / on-demand starts；`automations/automation-cloud-refusal.test.ts` 的 history open | 实际交互 PID 17478、自动化 PID 17479，独立端口与 SQLite；同包顶层／setup 哨兵仅交互执行，关闭自动化后交互 `/api/info` 仍 200；不可用不借交互实例 |
 | AC-07 | `install-from-source.test.ts`、`packages-store/store.test.ts`、`ext-ipc.test.ts`、`ext-write-channels.test.ts`、Core runtime admission test | 已执行入口拒绝、缺授权零求值及幂等检查通过；现有 IPC degraded version/corrupt ledger 两例保持可注册且写入结构化拒绝 |
 | AC-08 | `core: test/codepuppy-runtime-plugins.test.ts`、`test/codepuppy-project-gate.test.ts`；`plugin: test/codepuppy-runtime-plugins.fast.test.ts`；`ext: src/plugin-fanout.test.ts` | 信任、作用域、授权与政策继续相与；原 npm 名、scoped range、别名、Git 资源及 raw / realpath deny 在 begin 前生效；扇出拒绝逃逸链接 |
@@ -109,3 +109,66 @@ Core 仅接管 `plugin/supervisor.ts`、`plugin/module.ts`、`plugin.ts` 三处�
 另用实际 Electron Node 24.15.0 直接导入依赖内 zod/src/v4-mini/index.ts，确认回退错误为 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`。这是独立的 Node 回退验证；现有加载失败／熔断证据见前文，不将独立检查冒充新的整链路熔断场景。
 
 探针校正：最初临时 harness 存在 /tmp realpath 与打包入口匹配错误，另一次以 /tmp 别名准备导致 shim 相对路径偏移；这些失败均发生于探针自身设置，不作为发行包 ABI 失败证据。最终按生产 canonical staging 约定复验并核对上述实际状态。ARCH: prepare 的非 canonical dir 调用仍可能令 shim 路径偏移（host-code-prepare.ts 的 relative(dirname(shim), file)）；本次未扩展授权范围修复该独立观察，交编排器处置。
+
+## Opus R1 修复与生产打包核验（2026-12-01）
+
+范围为 R1 的一个 Blocker、一个 Major、四项 Minor 与打包依赖检查；本节是实现验证，不代替独立审计。首先合并指定 `origin/alpha`（`9f7704507ba3eb2b4bbaf34f9f6db6af6bd93cf5`），冲突处理保留 V2 catalog/advisory/Office/offline snapshot/degraded banner 与宿主代码／自动化链。没有恢复已退役的 catalog 安装通道。
+
+| 发现 | 修正与具名证据 | 实际结果 |
+| --- | --- | --- |
+| 链式链接逃逸 | `host-code-prepare.test.ts`: `chained captured %s link is refused before Arborist can touch staging`；真实 superpowers capture 加 `b -> .`、七层 `eN -> e(N-1)/..`、根 node_modules 外链变体。spy 拦截 Arborist，红例只抛 `Arborist must not be called`，未让旧代码触及外部路径。prepare 先拒绝捕获的 node_modules 链接／非目录根节点，普通文件先写、链接后写，reify 前后各做一次物理包含校验与实化。另一个非 node_modules 链式变体独立证明前置物理校验。 | 红：0 pass / 1 fail；绿：18 pass / 0 fail，两个链式变体均 `path-escape` 且 reify 调用数为零。 |
+| respawn readiness 永久等待 | `sidecar-lifecycle.test.ts`: `respawn readiness rejects abandoned and current waiters on %s` 覆盖 unhealthy / recovery-required / retry-exhausted / spawn-throw / enforcement-gap；另有健康连接正例。替换前拒绝旧 Deferred，finally 拒绝未完成的新 Deferred；catch 的 failSync 也实际交给 Effect.runSync 执行。index 的整个 respawn（含退出与早返）使用该生命周期。 | 生命周期文件 21 pass / 0 fail；旧代／当前代等待者均结束，健康连接保留。 |
+| 计划停止写库失败不应阻止退出 | `server.test.ts`: `kill/stop still terminates the child when planned-stop persistence throws`；`host-code-supervisor.test.ts`: `a failed planned-stop write leaves an actual exit eligible for quarantine`。kill 和 graceful stop 在 finally 执行；记账失败撤销内存 planned 标记，实际退出仍可保守隔离。 | targeted 红例均复现；实际 spawn listener 的两种停止动作及退出隔离回归通过。 |
+| 看门狗范围 | `host-code-supervisor.test.ts`: `host-code watchdog never kills a plugin-free interactive/automation engine`。共享 hasHostCodeAttempts 只承认交互代的 live 尝试；automation 与 interactive 代号相同且后者有尝试时也不误杀。server 的既有启动超时仅为无宿主尝试的引擎兜底，宿主代码代继续由可暂停的监督器负责。 | 初始两例会误杀；修正后 supervisor 文件 13 pass / 0 fail，保留 suspend / resume 与 startup-stall 正例。 |
+| clean 代单包失败 | `host-code-supervisor.test.ts`: `a exact/process failure in the clean generation distinguishes package quarantine from engine recovery`。单包归责只隔离该包，其他插件仍能 begin，健康代不转 Recovery；实际进程失败仍进入 Recovery。 | exact 旧断言已按本次裁决替换；正反两种路径通过。 |
+| 预览信任版本 | `host-code-actions.test.ts`: `preview refuses stale project trust before resolving or preparing a source`。旧 prompt_version 在预览即拒绝；改为当前版本后才进入来源解析。 | 红例错误地返回 source-changed；修正后返回 project-untrusted，当前版本对照返回 source-changed。 |
+
+本轮命令均在所属包目录执行，结果如下（有交集，不累计为一个总数）：
+
+- `bun run typecheck`：core（2,103 文件／2 projects）、plugin（341）、ext（1,430，含 cases）、util（121）、ui-mac（2,133，含 cases）全部通过。
+- `bun test src/main/host-code-prepare.test.ts`：18 pass；最终 `server.test.ts + host-code-supervisor.test.ts + sidecar-lifecycle.test.ts + hub-view.test.ts`：136 pass / 1 条既有条件 skip / 0 fail；强化 automation 同代号对照后 supervisor 单文件 13 pass。
+- `bun test src/main/host-code-supervisor.test.ts src/main/host-code-actions.test.ts src/main/hub-view.test.ts src/main/install-from-source.test.ts src/main/packages-store/store.test.ts src/main/old-name-scan.test.ts src/main/local-gate-parity.test.ts src/renderer/codepuppy-ui/upstream-anchors.test.ts src/renderer/extensions/runtime-plugins.test.ts`：161 pass / 0 fail。
+- `bun test src/renderer/subprocess-cases.test.ts -t '定制中心三页结构'`：宿主通过，其真实组件子用例 49 pass；保留 S11-C 的三个 degraded banner 用例与 S17 风险确认用例。
+- `bun test src/main/subprocess-cases.test.ts -t 'token renewal hot-applies'`：宿主通过，其子用例 8 pass；`sidecar-stop.test.ts + north-star-guard.test.ts`：46 pass。
+- Core runtime admission 2 pass；plugin runtime host 2 pass；util bootstrap/reify 27 pass；ext fanout/authority-registry 19 pass。`bash scripts/north-star-guard.sh` 通过。`git diff origin/alpha -- packages/util/src/npm.ts` 为空；Core 接管文件仍仅 plugin/supervisor.ts、plugin/module.ts、plugin.ts。
+- `affected-tests --list`：`all tests: .gate-tests changed (gate or declared global input)`。该范围来自本分支原有及合并保留的 reads 声明；本轮新增测试只在既有模块测试文件中，不新增全局 setup。按 brief 未运行全仓 gate／ship。
+
+### 正式产物中的 TypeScript 与 Arborist
+
+electron-vite 5 的 externalizeDeps 仅收集本应用 dependencies（再应用 include/exclude）；typescript 是开发依赖，Arborist 由 util 引入，二者在本配置下被 Rollup 打入产物。无需新增依赖、外部化选项或额外上游接管。实际生产 main 的 prepare 位置指向同 out/main 下的 TypeScript 与 Arborist chunk，而非运行时裸包导入；electron-builder 既有 `files: ["out/**/*", "resources/**/*"]` 包含这些 chunk。TypeScript AST／配置解析仍使用编译器 API；本轮没有另造解析器。
+
+完整命令 `OPENCODE_CHANNEL=prod ALPHA_ENV=prod bun run build` 已执行：首次因尚未生成 Office Python 失败；运行现有 `bun ./scripts/build-office-runtime.ts` 准备构建前置产物后，prebuild 完整通过（含真实引擎 2.2.5 构建），随后 Node 驱动的 electron-vite 在加载配置时遇到 origin/alpha 已有 util 源模块 `.js` 路径解析问题：
+
+```text
+ERR_MODULE_NOT_FOUND: packages/util/src/codepuppy-connector-launch.js
+imported from packages/util/src/codepuppy-document.ts
+```
+
+没有为此改写无关 util 或构建配置。使用 Bun 驱动同一生产 CLI：
+
+```sh
+OPENCODE_CHANNEL=prod ALPHA_ENV=prod bun --bun ./node_modules/electron-vite/bin/electron-vite.js build
+```
+
+main／preload／renderer 全部构建通过。实际 main 产物中 TypeScript chunk 约 9,808 kB、Arborist chunk 约 2,049 kB。构建时移除 Sentry 凭据环境，未上传 sourcemap 或发布。构建生成的已跟踪 Office 工具清单差异已还原，未混入提交。
+
+另以同一生产 main 配置、同一 externalizeDeps 策略仅替换一次性探针入口为真实 prepare，在仓库外临时目录构建；目录中仅复制正式 dependencies 内的 effect，不提供 typescript／Arborist／util 的 node_modules，也不设置指向仓库的解析路径。Electron Node 24.15.0 实际运行：
+
+```json
+{"node":"v24.15.0","prepared":true,"nodes":11}
+{"node":"v24.15.0","prepared":true,"nodes":21}
+```
+
+第二项使用固定 npm 归档 opencode-skills-hub@0.0.5 作为真实 file 依赖，由生产 Arborist 完成重建，并加入可擦除 TS 以实际调用打包的 AST API；enum 对照通过同一个打包入口返回 `HostCodeFailure: abi-incompatible`（退出 1，符合预期）。这是生产配置下的隔离 prepare 核验与实际 out/main 引用检查；没有运行安装版 app.asar，也没有声称已完成签名／notarization 或插件 hook/tool 的模型调用。探针与日志仅留在 /tmp，不加入常驻测试。
+
+遗留去向：ARCH: 默认 Node 驱动的配置加载在 util 源模块 `.js` 引用失败（codepuppy-document.ts:4，origin/alpha 已有同句）——交构建维护 intent item；本轮以 Bun CLI 验证实际生产产物，未扩大实现范围。此前 D4 的真实 hook/tool 调用缺口仍保留，交编排器；未以本次 prepare 或打包探针替代该判据。
+
+提交记录（不推送、不建 PR、不执行 ship）：
+
+- `2103f1e5de62e3bf17ce81add5b5f6a41e427f14` Merge remote-tracking branch 'origin/alpha' into feat/wave2-s17-runtime-plugins
+- `3c28f1aff20ab8bc2e504996031063a7f23a03d7` test(runtime): reproduce pre-reify chained symlink escape
+- `6c60784a1ae2122686ab180b7b0583b65a2350d5` fix(runtime): contain and materialize captured tree before reify
+- `9261f2980744755ea6bbbe9c31884d8775c43da6` test(runtime): reproduce recovery watchdog and trust failures
+- `52cc8965b7ef34682b1f36340672f598f5f0749d` test(desktop): cover unsettled respawn readiness waiters
+- `22375cad0cc8f46c8f8c333f16205b20e228472a` fix(runtime): settle respawns and constrain host-code recovery
+- `29becaa5b439e2cd1f9d8e5d2da33143049cd42a` fix(runtime): preserve suspend-aware startup timeout ownership

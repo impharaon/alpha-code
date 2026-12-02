@@ -1,0 +1,14 @@
+/* MCP 2026 increments: reuse card/button primitives; only layout here. */
+.a-mcp-bar { border: 1px solid var(--a-border); border-radius: var(--a-radius-lg); background: var(--a-bg-subtle); padding: 10px 12px; display: grid; gap: 8px; }
+.a-mcp-bar__items { margin: 0; padding-left: 18px; }
+.a-mcp-bar__actions { display: flex; gap: 8px; justify-content: flex-end; }
+.a-mcp-bar__root { white-space: pre-wrap; max-height: 200px; overflow: auto; background: var(--a-bg-inset); border-radius: var(--a-radius-md); padding: 8px; margin: 0; }
+.a-mcp-task__bar { height: 4px; border-radius: var(--a-radius-full); background: var(--a-bg-muted); overflow: hidden; }
+.a-mcp-task__fill { height: 100%; background: var(--a-border-strong); }
+.a-mcp-task__fill[data-indeterminate] { width: 30%; animation: a-mcp-indeterminate 1.2s ease-in-out infinite; }
+@keyframes a-mcp-indeterminate { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+.a-mcp-rail { display: flex; flex-direction: column; height: 100%; }
+.a-mcp-rail__top { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--a-border-faint); background: var(--a-bg-chrome); }
+.a-mcp-rail__title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.a-mcp-rail__notice { display: flex; align-items: center; gap: 8px; padding: 6px 12px; background: var(--a-bg-muted); }
+.a-mcp-rail__host { flex: 1; min-height: 0; }

@@ -100,6 +100,7 @@ export const layer = Layer.effect(
                         name: tool.name,
                         args: (input ?? {}) as Record<string, unknown>,
                         sessionID: context.sessionID,
+                        owner: { messageID: context.messageID, toolCallID: context.id }, // codepuppy(#1885): TaskOwner of a background task
                       },
                       (update) => Effect.runPromiseWith(callContext)(context.progress(update)), // codepuppy(#1775, I-02): video facts or standard progress, outside request data
                       { callID: context.id, report: (update) => Effect.runPromiseWith(callContext)(context.progress({ preparation: update })) }, // codepuppy(#1760): same, for pinned-file preparation

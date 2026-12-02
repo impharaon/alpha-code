@@ -72,7 +72,10 @@ import { parseMarkdown } from "./markdown"
 import { createDbMenuActions, runDbPreflightBoot } from "./db-safety-boot"
 import { createDataClearAction } from "./data-clear-boot"
 import { createMenu } from "./menu"
-import { currentConfigFenceRoots, forkedSecretNames, pushCredentialsToSidecar, getDefaultServerUrl, preferAppEnv, startupShellProbeFence, setDefaultServerUrl, spawnLocalServer, type SidecarListener } from "./server"
+import { currentConfigFenceRoots, forkedSecretNames, pushCredentialsToSidecar, getDefaultServerUrl, mcpRuntime, mcpSkillConsents, onMcpRuntimeChange, preferAppEnv, startupShellProbeFence, setDefaultServerUrl, spawnLocalServer, type SidecarListener } from "./server"
+import { registerMcpIpc } from "./mcp-ipc"
+import { createMcpAppServices, mcpAppBindingKey } from "./mcp-app-services"
+import { createElectronMcpAppCarrier } from "./mcp-app-host-electron"
 import { applyPlatformCredentialsHot } from "./codepuppy-secret-files"
 import { setupAutoUpdater, showUpdaterDialog } from "./updater"
 import { revealWindow, windowClose } from "./window-close"
@@ -990,9 +993,33 @@ const main = Effect.gen(function* () {
   }) : undefined
   if (networkEgress) configureEgressGrantApproval(networkEgress)
   registerNetworkEgressIpcHandlers({ ipc: ipcMain, windows: productWindows, service: networkEgress })
+  // #1886 r2:MCP 2026 的三处界面 —— 技能同意条、任务卡、右栏 App 视图 —— 都经交互用引擎的运行面中继(Option B)。
+  const isAppRenderer = (id: number) => BrowserWindow.getAllWindows().some((window) => window.webContents.id === id)
+  const mcpAppBindings = new Set<string>()
+  registerMcpIpc({ isAppRenderer, consents: mcpSkillConsents, runtime: mcpRuntime, onTaskChange: onMcpRuntimeChange, appBindings: mcpAppBindings })
   registerIpcHandlers({
+    mcpApps: {
+      carrier: createElectronMcpAppCarrier({
+        window: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined),
+        packaged: app.isPackaged,
+        preloadRoot: join(dirname(fileURLToPath(import.meta.url)), "../preload"),
+        log: (record) => logger.log(`mcp app egress ${JSON.stringify(record)}`),
+      }),
+      services: createMcpAppServices(mcpRuntime),
+      verifiedOwner: (owner) => mcpAppBindings.has(mcpAppBindingKey(owner.directory, owner.serverKey)),
+      // §5.3: a closed connection, a disposed Location or a stopped engine closes the views bound to it.
+      onClosed: (close) =>
+        void onMcpRuntimeChange((event) => {
+          if (event.type === "mcp.engine.stopped") {
+            mcpAppBindings.clear()
+            close(() => true)
+          } else if (event.type === "mcp.location.closed") close((owner) => owner.directory === event.directory)
+          else if (event.type === "mcp.server.closed")
+            close((owner) => owner.directory === event.directory && owner.serverKey === event.serverKey)
+        }),
+    },
     directoryWrites,
-    isAppRenderer: (id) => BrowserWindow.getAllWindows().some((window) => window.webContents.id === id),
+    isAppRenderer,
     tabsPrecleanDone: tabsPreclean.done,
     fenceWorkspaces,
     killSidecar: () => killSidecar(),

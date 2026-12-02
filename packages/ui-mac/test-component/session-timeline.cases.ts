@@ -5113,3 +5113,138 @@ test("standard MCP progress from a third-party server shows on its running step 
   expect(host.querySelector("[data-codepuppy-step-progress]")?.textContent).toBe("70%")
   expect(host.textContent).not.toContain("server words")
 })
+
+// #1886: the timeline binding's MCP intents reach the tool card. Red if the card drops its background task, if cancel stops
+// reaching the task's owner, if a replayed result opens a view on its own, or if a live result does not open it once.
+describe("#1886 MCP tool card: background task and interactive view", () => {
+  const display = { identity: { source: "mcp", origin: "reports", name: "build" }, technicalId: "reports_build", authority: { kind: "not-asserted" } }
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+
+  test("a running task shows on its card and cancel reaches its owner; no intent, no card", async () => {
+    const host = mount()
+    const task = {
+      owner: { serverKey: "key-reports", taskId: "t1", sessionID: "ses_1", messageID: "msg_a1", toolCallID: "call_prt_task" },
+      status: "working" as const,
+      transport: "connected" as const,
+      cancelRequested: false,
+      revision: 1,
+      presentation: { title: "Build report", serverName: "Reports" },
+    }
+    runtime.setTimelineMcpTasks([task])
+    const [state] = solidStore.createStore<ToolStateStore>({ status: "running", input: {}, metadata: {}, time: { start: 1 } })
+    runtime.setTimelineRows(assistantFixture([toolPartFixture("prt_task", "reports_build", state, display)], "busy"))
+    await settle()
+    expect(host.querySelector("[data-component='mcp-task-card']")).toBeNull()
+    runtime.setTimelineIntentsEnabled(true)
+    await settle()
+    const card = host.querySelector("[data-component='mcp-task-card']")
+    expect(card).not.toBeNull()
+    card!.querySelector<HTMLButtonElement>("button")!.click()
+    expect(runtime.getIntentLog().mcpCancel).toEqual([task.owner])
+  })
+
+  test("a call seen running opens its view once when it completes; a replayed result only offers the button", async () => {
+    runtime.setTimelineIntentsEnabled(true)
+    runtime.setTimelineMcpViews({ "reports/build": { serverKey: "key-reports", resourceUri: "ui://reports/view" } })
+    const log = runtime.getIntentLog().mcpOpen
+    const host = mount()
+    const [state, setState] = solidStore.createStore<ToolStateStore>({ status: "running", input: { range: "7d" }, metadata: {}, time: { start: 1 } })
+    runtime.setTimelineRows(assistantFixture([toolPartFixture("prt_live_view", "reports_build", state, display)], "busy"))
+    await settle()
+    expect(log).toEqual([])
+    setState({ status: "completed", output: "done", title: "t", time: { start: 1, end: 2 } })
+    await settle()
+    // §4.5: the view gets this card's own arguments and CallToolResult.
+    const liveTool = { input: { range: "7d" }, result: { content: [{ type: "text", text: "done" }] } }
+    expect(log).toEqual([{ serverKey: "key-reports", callID: "call_prt_live_view", tool: liveTool }])
+    setState("title", "t2")
+    await settle()
+    expect(log).toHaveLength(1)
+
+    const done = { status: "completed", input: {}, output: "done", title: "t", metadata: {}, time: { start: 0, end: 1 } }
+    runtime.setTimelineRows(assistantFixture([toolPartFixture("prt_old_view", "reports_build", done, display)]))
+    await settle()
+    await openAll(host)
+    await settle()
+    expect(log).toHaveLength(1)
+    const button = host.querySelector<HTMLButtonElement>("[data-codepuppy-mcp-view-open]")
+    expect(button?.textContent).toBe(zhDict["codepuppy.mcp.view.open"])
+    button!.click()
+    expect(log).toEqual([
+      { serverKey: "key-reports", callID: "call_prt_live_view", tool: liveTool },
+      { serverKey: "key-reports", callID: "call_prt_old_view", tool: { input: {}, result: { content: [{ type: "text", text: "done" }] } } },
+    ])
+  })
+
+  test("a view opened while the call runs gets the result when the card completes, and is not opened twice", async () => {
+    runtime.setTimelineIntentsEnabled(true)
+    runtime.setTimelineMcpViews({ "reports/build": { serverKey: "key-reports", resourceUri: "ui://reports/view" } })
+    const host = mount()
+    const [state, setState] = solidStore.createStore<ToolStateStore>({ status: "running", input: { range: "1d" }, metadata: {}, time: { start: 1 } })
+    runtime.setTimelineRows(assistantFixture([toolPartFixture("prt_early_view", "reports_build", state, display)], "busy"))
+    await settle()
+    host.querySelector<HTMLButtonElement>("[data-codepuppy-mcp-view-open]")!.click()
+    expect(runtime.getIntentLog().mcpOpen).toEqual([{ serverKey: "key-reports", callID: "call_prt_early_view", tool: { input: { range: "1d" } } }])
+    expect(runtime.getIntentLog().mcpUpdate).toEqual([])
+    setState({ status: "error", error: "server unavailable", time: { start: 1, end: 2 } } as never)
+    await settle()
+    expect(runtime.getIntentLog().mcpOpen).toHaveLength(1)
+    expect(runtime.getIntentLog().mcpUpdate.at(-1)).toEqual({
+      callID: "call_prt_early_view",
+      tool: { input: { range: "1d" }, result: { content: [{ type: "text", text: "server unavailable" }], isError: true } },
+    })
+  })
+})
+
+// #1886 r6: Major 4 (the open reply mounts the view), Major 7 (leaving the session closes it), Major 8 (validated icon).
+describe("#1886 r6 MCP view lifecycle and tool icon", () => {
+  const display = { identity: { source: "mcp", origin: "reports", name: "build" }, technicalId: "reports_build", authority: { kind: "not-asserted" } }
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+  const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+  test("an open reply's view shows without a change event; switching sessions closes it in main", async () => {
+    const viewModule = await import("../src/renderer/codepuppy-ui/mcp/mcp-app-view")
+    const solid = await import("solid-js")
+    const api = (window as unknown as { api?: Record<string, unknown> }).api
+    const acts: unknown[] = []
+    ;(window as unknown as { api: Record<string, unknown> }).api = { ...api, mcpView: { subscribe: () => () => {}, act: async (action: unknown) => (acts.push(action), { ok: false, reason: "view-closed" }) } }
+    try {
+      const [session, setSession] = solid.createSignal<string | undefined>("ses_1")
+      let current: (() => unknown) | undefined
+      const dispose = solid.createRoot((done) => {
+        current = viewModule.createMcpAppView(session)
+        return done
+      })
+      await settle()
+      const view = { viewId: "v1", owner: { directory: "/w", serverKey: "k", sessionID: "ses_1", toolCallID: "c" }, resourceUri: "ui://x" as const, title: "T", serverName: "S", status: "open" as const }
+      viewModule.showMcpView(view)
+      expect(current!()).toEqual(view)
+      setSession("ses_2")
+      await settle()
+      expect(current!()).toBeUndefined()
+      expect(acts).toEqual([{ action: "close", viewId: "v1" }])
+      dispose()
+    } finally {
+      ;(window as unknown as { api?: Record<string, unknown> }).api = api
+    }
+  })
+
+  test("a validated tool icon shows on the step row; without one the row keeps its usual icon", async () => {
+    runtime.setTimelineIntentsEnabled(true)
+    runtime.setTimelineMcpIcons({ "reports/build": { src: png, mimeType: "image/png" } })
+    const host = mount()
+    const done = { status: "completed", input: {}, output: "done", title: "t", metadata: {}, time: { start: 0, end: 1 } }
+    const other = { identity: { source: "mcp", origin: "reports", name: "list" }, technicalId: "reports_list", authority: { kind: "not-asserted" } }
+    runtime.setTimelineRows(assistantFixture([toolPartFixture("prt_icon", "reports_build", done, display), toolPartFixture("prt_noicon", "reports_list", done, other)]))
+    await settle()
+    await openAll(host)
+    await settle()
+    const icons = [...host.querySelectorAll<HTMLImageElement>("[data-codepuppy-mcp-icon]")]
+    expect(icons.map((icon) => icon.getAttribute("src"))).toEqual([png])
+  })
+})
+

@@ -34,6 +34,8 @@ import {
   type CredentialsUnavailable,
 } from "./sidecar-credentials"
 import type { SidecarReadyMessage } from "./sidecar-ready-message"
+import type { SkillConsentRequestMessage } from "./skill-consent-message"
+import type { McpRuntimeSidecarMessage } from "./mcp-runtime-message"
 
 export type { FenceRevisionCommand, FenceRevisionAck } from "../shared/execution-wire"
 
@@ -89,6 +91,8 @@ export type SidecarMessage =
   | ConnectorLaunchSidecarMessage
   | PinnedFileRequest
   | PinnedFileCancel
+  | SkillConsentRequestMessage
+  | McpRuntimeSidecarMessage
 
 export interface SidecarControlPort {
   post(message: SidecarControlMessage): void

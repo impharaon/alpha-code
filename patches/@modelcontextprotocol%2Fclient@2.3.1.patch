@@ -1,5 +1,5 @@
 diff --git a/dist/index.cjs b/dist/index.cjs
-index 71cf63076b073284aa14f63cd41efa653e8def0f..90e2a8778c4a0981aa57d3b5c6657d9c7c0e3562 100644
+index 71cf63076b073284aa14f63cd41efa653e8def0f..baafaf5b315ec7d9c2ad5f827adb76a3ff9f46e7 100644
 --- a/dist/index.cjs
 +++ b/dist/index.cjs
 @@ -1038,7 +1038,6 @@ async function discoverMetadataWithFallback(serverUrl, wellKnownType, fetchFn, o
@@ -36,7 +36,15 @@ index 71cf63076b073284aa14f63cd41efa653e8def0f..90e2a8778c4a0981aa57d3b5c6657d9c
  			sessionId: this.transport?.sessionId
  		}, this._inputRequiredDriverConfig, decoded, flow);
  	}
-@@ -4350,7 +4357,7 @@ var Client = class extends require_src.Protocol {
+@@ -4275,6 +4282,7 @@ var Client = class extends require_src.Protocol {
+ 				params
+ 			}, await buildSendOptions());
+ 		}
++		if (result !== null && typeof result === "object" && Symbol.for("codepuppy.mcp.task") in result) return result;
+ 		const validator = compiled !== void 0 && compiled.ok ? compiled.validator : void 0;
+ 		if (validator) {
+ 			if (result.structuredContent === void 0 && !result.isError) throw new require_src.ProtocolError(require_src.ProtocolErrorCode.InvalidRequest, `Tool ${params.name} has an output schema but did not return structured content`);
+@@ -4350,7 +4358,7 @@ var Client = class extends require_src.Protocol {
  	_excludeInvalidXMcpHeaderTools(result) {
  		if (this.getProtocolEra() !== "modern" || !this.transport || detectProbeTransportKind(this.transport) === "stdio") return;
  		const filtered = result.tools.filter((tool) => {
@@ -46,7 +54,7 @@ index 71cf63076b073284aa14f63cd41efa653e8def0f..90e2a8778c4a0981aa57d3b5c6657d9c
  				console.warn(`[mcp-sdk] excluding tool '${tool.name}' from tools/list: invalid x-mcp-header declaration — ${scan.reason}`);
  				return false;
 diff --git a/dist/index.mjs b/dist/index.mjs
-index c1a09a82b8121d6a1b038ccc6d02bae46d55dbcf..0adaa1f8ef80f1bd29581e896add283258a57918 100644
+index c1a09a82b8121d6a1b038ccc6d02bae46d55dbcf..27998d794ec586f86a018459c31e97bdfd4d7b3b 100644
 --- a/dist/index.mjs
 +++ b/dist/index.mjs
 @@ -1035,7 +1035,6 @@ async function discoverMetadataWithFallback(serverUrl, wellKnownType, fetchFn, o
@@ -83,7 +91,15 @@ index c1a09a82b8121d6a1b038ccc6d02bae46d55dbcf..0adaa1f8ef80f1bd29581e896add2832
  			sessionId: this.transport?.sessionId
  		}, this._inputRequiredDriverConfig, decoded, flow);
  	}
-@@ -4347,7 +4354,7 @@ var Client = class extends Protocol {
+@@ -4272,6 +4279,7 @@ var Client = class extends Protocol {
+ 				params
+ 			}, await buildSendOptions());
+ 		}
++		if (result !== null && typeof result === "object" && Symbol.for("codepuppy.mcp.task") in result) return result;
+ 		const validator = compiled !== void 0 && compiled.ok ? compiled.validator : void 0;
+ 		if (validator) {
+ 			if (result.structuredContent === void 0 && !result.isError) throw new ProtocolError(ProtocolErrorCode.InvalidRequest, `Tool ${params.name} has an output schema but did not return structured content`);
+@@ -4347,7 +4355,7 @@ var Client = class extends Protocol {
  	_excludeInvalidXMcpHeaderTools(result) {
  		if (this.getProtocolEra() !== "modern" || !this.transport || detectProbeTransportKind(this.transport) === "stdio") return;
  		const filtered = result.tools.filter((tool) => {
@@ -93,7 +109,7 @@ index c1a09a82b8121d6a1b038ccc6d02bae46d55dbcf..0adaa1f8ef80f1bd29581e896add2832
  				console.warn(`[mcp-sdk] excluding tool '${tool.name}' from tools/list: invalid x-mcp-header declaration — ${scan.reason}`);
  				return false;
 diff --git a/dist/src-DpAS0jfg.cjs b/dist/src-DpAS0jfg.cjs
-index e2ffe6482e0d8eed88082215547ccde7b5ef2d37..1550d1d30cdbd79b35af59ef69a2e9e26d67290e 100644
+index e2ffe6482e0d8eed88082215547ccde7b5ef2d37..36bedee598fb8d11c84d5e4f9c1f40c6c08e5951 100644
 --- a/dist/src-DpAS0jfg.cjs
 +++ b/dist/src-DpAS0jfg.cjs
 @@ -1093,11 +1093,7 @@ function build$1() {
@@ -136,8 +152,45 @@ index e2ffe6482e0d8eed88082215547ccde7b5ef2d37..1550d1d30cdbd79b35af59ef69a2e9e2
  			nextCursor: CursorSchema$1.optional()
  		}),
  		"prompts/get": liftedResult({
+@@ -3989,6 +3985,28 @@ const rev2026Codec = {
+ 				...meta !== void 0 && { _meta: meta }
+ 			};
+ 		}
++		if (rawResultType === "task" && method === "tools/call") {
++			const ttlMs = raw["ttlMs"];
++			const pollIntervalMs = raw["pollIntervalMs"];
++			const statusMessage = raw["statusMessage"];
++			const validTask = typeof raw["taskId"] === "string" && raw["taskId"].length > 0 && ["working", "input_required", "completed", "failed", "cancelled"].includes(raw["status"]) && typeof raw["createdAt"] === "string" && typeof raw["lastUpdatedAt"] === "string" && (ttlMs === null || Number.isSafeInteger(ttlMs) && ttlMs >= 0) && (pollIntervalMs === void 0 || Number.isSafeInteger(pollIntervalMs) && pollIntervalMs >= 0) && (statusMessage === void 0 || typeof statusMessage === "string");
++			if (!validTask) return {
++				kind: "invalid",
++				error: new SdkError(SdkErrorCode.InvalidResult, `Invalid task result for ${method}: not a CreateTaskResult`, { method })
++			};
++			return {
++				kind: "task",
++				result: { [Symbol.for("codepuppy.mcp.task")]: {
++					taskId: raw["taskId"],
++					status: raw["status"],
++					createdAt: raw["createdAt"],
++					lastUpdatedAt: raw["lastUpdatedAt"],
++					ttlMs,
++					...pollIntervalMs !== void 0 && { pollIntervalMs },
++					...statusMessage !== void 0 && { statusMessage }
++				} }
++			};
++		}
+ 		if (rawResultType !== "complete") return {
+ 			kind: "invalid",
+ 			error: new SdkError(SdkErrorCode.UnsupportedResultType, `Unsupported result type '${rawResultType}' for ${method}`, {
+@@ -6217,6 +6235,7 @@ var Protocol = class {
+ 					return reject(error instanceof Error ? error : new Error(String(error)));
+ 				}
+ 				if (decoded.kind === "invalid") return reject(decoded.error);
++				if (decoded.kind === "task") return resolve(decoded.result);
+ 				if (decoded.kind === "input_required") {
+ 					if (options?.allowInputRequired === true) return resolve(manualInputRequiredValue(decoded));
+ 					const flow = {
 diff --git a/dist/src-WCy6ifGf.mjs b/dist/src-WCy6ifGf.mjs
-index 7a40fb418c402ffc6cac3e71192313a79c63be27..e9c090ae5e18531bb2fc5e225f0f072fddc67ab5 100644
+index 7a40fb418c402ffc6cac3e71192313a79c63be27..01edb32480436b93a6a4508eb26d27439630ea44 100644
 --- a/dist/src-WCy6ifGf.mjs
 +++ b/dist/src-WCy6ifGf.mjs
 @@ -1092,11 +1092,7 @@ function build$1() {
@@ -180,3 +233,40 @@ index 7a40fb418c402ffc6cac3e71192313a79c63be27..e9c090ae5e18531bb2fc5e225f0f072f
  			nextCursor: CursorSchema$1.optional()
  		}),
  		"prompts/get": liftedResult({
+@@ -3988,6 +3984,28 @@ const rev2026Codec = {
+ 				...meta !== void 0 && { _meta: meta }
+ 			};
+ 		}
++		if (rawResultType === "task" && method === "tools/call") {
++			const ttlMs = raw["ttlMs"];
++			const pollIntervalMs = raw["pollIntervalMs"];
++			const statusMessage = raw["statusMessage"];
++			const validTask = typeof raw["taskId"] === "string" && raw["taskId"].length > 0 && ["working", "input_required", "completed", "failed", "cancelled"].includes(raw["status"]) && typeof raw["createdAt"] === "string" && typeof raw["lastUpdatedAt"] === "string" && (ttlMs === null || Number.isSafeInteger(ttlMs) && ttlMs >= 0) && (pollIntervalMs === void 0 || Number.isSafeInteger(pollIntervalMs) && pollIntervalMs >= 0) && (statusMessage === void 0 || typeof statusMessage === "string");
++			if (!validTask) return {
++				kind: "invalid",
++				error: new SdkError(SdkErrorCode.InvalidResult, `Invalid task result for ${method}: not a CreateTaskResult`, { method })
++			};
++			return {
++				kind: "task",
++				result: { [Symbol.for("codepuppy.mcp.task")]: {
++					taskId: raw["taskId"],
++					status: raw["status"],
++					createdAt: raw["createdAt"],
++					lastUpdatedAt: raw["lastUpdatedAt"],
++					ttlMs,
++					...pollIntervalMs !== void 0 && { pollIntervalMs },
++					...statusMessage !== void 0 && { statusMessage }
++				} }
++			};
++		}
+ 		if (rawResultType !== "complete") return {
+ 			kind: "invalid",
+ 			error: new SdkError(SdkErrorCode.UnsupportedResultType, `Unsupported result type '${rawResultType}' for ${method}`, {
+@@ -6216,6 +6234,7 @@ var Protocol = class {
+ 					return reject(error instanceof Error ? error : new Error(String(error)));
+ 				}
+ 				if (decoded.kind === "invalid") return reject(decoded.error);
++				if (decoded.kind === "task") return resolve(decoded.result);
+ 				if (decoded.kind === "input_required") {
+ 					if (options?.allowInputRequired === true) return resolve(manualInputRequiredValue(decoded));
+ 					const flow = {

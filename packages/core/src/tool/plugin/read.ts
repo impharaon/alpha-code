@@ -55,7 +55,25 @@ export const Plugin = {
                 const parsed = parseSkillUri(input.path)
                 if (!parsed) return yield* new ToolFailure({ message: `File not found: ${input.path}` })
                 const id = Skill.ID.make(parsed.id)
-                const skill = yield* skills.get(id)
+                // codepuppy(#1885): a remote (MCP) skill's files are read on demand, verified against its manifest; its body is
+                // never loaded here before the permission checks below.
+                const remote = yield* skills.describe(id)
+                const skill = remote?.origin.kind === "mcp" ? undefined : yield* skills.get(id)
+                if (remote?.origin.kind === "mcp" && parsed.target !== "/") {
+                  yield* permission.assert({ action: "skill", resources: [id], save: [id], ...Permission.invocation(context) })
+                  yield* permission.assert({ action: "read", resources: [parsed.uri], save: ["*"], ...Permission.invocation(context) })
+                  const file = yield* skills
+                    .readFile(id, parsed.target.slice(1))
+                    .pipe(Effect.mapError((error) => new ToolFailure({ message: error.message, error })))
+                  if (!file) return yield* new ToolFailure({ message: `File not found: ${input.path}` })
+                  const remoteFs = Environment.makeFiles(Environment.makeMemoryDriver())
+                  yield* remoteFs.write(AbsolutePath.make(parsed.target), file.bytes)
+                  const output = yield* ReadToolFileSystem.read(remoteFs, AbsolutePath.make(parsed.target), input.path, {
+                    offset: input.offset,
+                    limit: input.limit,
+                  })
+                  return { output, path: input.path }
+                }
                 if (!skill || !Skill.isUri(skill.path))
                   return yield* new ToolFailure({ message: `File not found: ${input.path}` })
                 const extra = yield* skills.files(id)

@@ -477,6 +477,38 @@ test("official connector generations register before creation and GC retains bot
   expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
 })
 
+test("a new ledger gets every migration step at once; a version-one ledger upgrades in place and keeps its rows", async () => {
+  const f = fixture()
+  expect(f.store.read(db => db.prepare("SELECT name FROM sqlite_master WHERE name = 'mcp_skill_consents'").get()?.name)).toBe("mcp_skill_consents")
+  await f.store.close()
+  const root = mkdtempSync(join(tmpdir(), "packages-store-v1-")); roots.push(root)
+  const paths = layoutPaths(root); mkdirSync(paths.state, { recursive: true })
+  const raw = new DatabaseSync(paths.packagesDb)
+  raw.exec(PACKAGES_SCHEMA)
+  insert(raw)
+  raw.close()
+  const open = () => openPackagesStore({ userDataPath: root, pluginDataHome: join(root, "engine-data"), credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })
+  const upgraded = open(); stores.push(upgraded); upgraded.recover()
+  expect(upgraded.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
+  expect(upgraded.read(db => db.prepare("SELECT name FROM sqlite_master WHERE name = 'mcp_skill_consents'").get()?.name)).toBe("mcp_skill_consents")
+  expect(upgraded.read(db => db.prepare("SELECT package_id FROM packages").all().map(row => row.package_id))).toEqual(["created:sample"])
+  await upgraded.close()
+  // Reopening at the latest version is a no-op, not a second migration.
+  const again = open(); stores.push(again); again.recover()
+  expect(again.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
+})
+
+test("row-only writes are serialized and transactional without a tx_log row", async () => {
+  const f = fixture()
+  await f.store.write(db => db.prepare("INSERT INTO mcp_skill_consents VALUES ('global', '', 's', 'u', ?, 'now')").run("a".repeat(64)))
+  await expect(f.store.write(db => {
+    db.prepare("DELETE FROM mcp_skill_consents").run()
+    db.prepare("INSERT INTO mcp_skill_consents VALUES ('global', '', 's', 'u', 'bad', 'now')").run()
+  })).rejects.toBeInstanceOf(PackagesStoreError)
+  expect(f.store.read(db => db.prepare("SELECT COUNT(*) AS n FROM mcp_skill_consents").get()?.n)).toBe(1)
+  expect(f.store.read(db => db.prepare("SELECT COUNT(*) AS n FROM tx_log").get()?.n)).toBe(0)
+})
+
 test("canonical updates replace the component set atomically and collect only the departing content tree", async () => {
   const f = fixture()
   // Unit layer: controlled revisions of the pinned upstream feature-dev capture used above.

@@ -20,6 +20,7 @@ import {
   FiberSet,
   Latch,
   Layer,
+  Option,
   Schema,
   Scope,
   Semaphore,
@@ -41,6 +42,17 @@ import { State } from "../state.js"
 import type { McpClient } from "./client.js"
 import { McpConnection } from "./connection.js"
 import { McpPool } from "./pool.js"
+import { McpResources } from "./resources.js"
+import { McpSkills } from "./skills.js" // codepuppy(#1885)
+import { McpTasks } from "./tasks.js" // codepuppy(#1885)
+import { Global } from "@opencode/util/global" // codepuppy(#1885): engine state dir for background task records
+import fsp from "node:fs/promises"
+import path from "node:path"
+import { Skill } from "../skill.js" // codepuppy(#1885)
+import { Permission } from "../permission.js" // codepuppy(#1886): App tools/call reuses the original MCP permission path
+import type { McpSkill } from "@opencode/util/codepuppy-skill-consent" // codepuppy(#1885)
+import { emitMcpRuntimeEvent, publishMcpRuntime, type McpAppModelContext, type McpUiResourceRead } from "@opencode/util/codepuppy-mcp-runtime" // codepuppy(#1886)
+import { isRecord } from "@opencode/util/record" // codepuppy(#1886)
 // codepuppy(#1563, #1564, #1565, ADR-041) ── Code Puppy's startup rules, named causes, bundled declarations, refused name collisions.
 import { readFileSync } from "node:fs"
 import { withFailureCode } from "@opencode/schema/codepuppy-net-failure"
@@ -59,6 +71,10 @@ import { effectiveName, normalizedName } from "../tool/runtime.js"
 export const ServerName = Schema.String.pipe(Schema.brand("MCP.ServerName"))
 export type ServerName = typeof ServerName.Type
 export const PromptsChanged = ephemeral({ type: "mcp.prompts.changed", schema: { server: Schema.String } })
+export const ResourceChanged = ephemeral({
+  type: "mcp.resource.changed",
+  schema: { serverKey: Schema.String, server: Schema.String, uri: Schema.String, revision: Schema.Number },
+})
 
 export const Status = Mcp.Status
 export type Status = Mcp.Status
@@ -75,6 +91,10 @@ export type ToolResultContent = McpClient.CallToolContent
 export type ToolResult = McpClient.CallToolResult
 export type Prompt = McpClient.Prompt & { readonly server: ServerName }
 export type PromptResult = McpClient.GetPromptResult
+export type CompletionRef = McpClient.CompletionRef
+export type CompletionOutput = McpClient.CompleteResult
+export type ResourceWatchHandle = McpResources.ResourceWatchHandle
+export type ResourceWatchSnapshot = McpResources.ResourceWatchSnapshot
 
 export const Resource = Mcp.Resource
 export type Resource = Mcp.Resource
@@ -119,6 +139,7 @@ type ServerEntry = {
   // The connection attempt in flight: when it began and a latch that opens once it settles.
   attempt?: { readonly started: number; readonly settled: Latch.Latch }
   readonly connection: McpConnection.Connection
+  readonly resourceWatches: McpResources.ResourceWatchHub
   // The connection's tool list tagged for this server, rebuilt only when the connection lists again.
   tagged?: { readonly source: ReadonlyArray<McpClient.Tool>; readonly tools: ReadonlyArray<Tool> }
   // Set when a remote server is registered as an OAuth integration; the credential lives in the global store.
@@ -201,6 +222,8 @@ export interface Interface extends State.Transformable<Editor> {
     readonly name: string
     readonly args?: Record<string, unknown>
     readonly sessionID?: Session.ID
+    /** codepuppy(#1885): the tool call a background task is filed under (TaskOwner), fixed when the task is created. */
+    readonly owner?: { readonly messageID: string; readonly toolCallID: string }
   }, progress?: (update: ToolCallProgress) => Promise<void>, preparation?: PinnedFilesCallPreparation) => Effect.Effect<ToolResult, NotFoundError | ToolCallError> // codepuppy(#1775, #1760): callbacks stay outside request data
   readonly instructions: () => Effect.Effect<ServerInstructions[]>
   readonly prompts: () => Effect.Effect<Prompt[]>
@@ -215,9 +238,44 @@ export interface Interface extends State.Transformable<Editor> {
     readonly server: ServerName | string
     readonly uri: string
   }) => Effect.Effect<ResourceContent | undefined, Error>
+  // codepuppy(#1885): optional on Interface so upstream test/fixture/mcp.ts stays untouched; always provided by Mcp.layer().
+  readonly complete?: (
+    input: {
+      readonly server: ServerName | string
+      readonly ref: CompletionRef
+      readonly argument: { readonly name: string; readonly value: string }
+      readonly context?: { readonly arguments?: Record<string, string> }
+    },
+    signal?: AbortSignal,
+  ) => Effect.Effect<CompletionOutput | undefined, Error>
+  readonly watchResource?: (
+    input: {
+      readonly server: ServerName | string
+      readonly uri: string
+    },
+    signal?: AbortSignal,
+  ) => Effect.Effect<ResourceWatchHandle, Error>
+  /** codepuppy(#1885): background MCP tasks of this Location (cards read, answer and cancel them here). */
+  readonly tasks?: McpTasks.McpTaskTracker
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/MCP") {}
+
+export const complete = (
+  input: Parameters<NonNullable<Interface["complete"]>>[0],
+  signal?: AbortSignal,
+): Effect.Effect<CompletionOutput | undefined, Error, Service> =>
+  Effect.flatMap(Service, (mcp) => (mcp.complete ? mcp.complete(input, signal) : Effect.succeed(undefined)))
+
+export const watchResource = (
+  input: Parameters<NonNullable<Interface["watchResource"]>>[0],
+  signal?: AbortSignal,
+): Effect.Effect<ResourceWatchHandle, Error, Service> =>
+  Effect.flatMap(Service, (mcp) =>
+    mcp.watchResource
+      ? mcp.watchResource(input, signal)
+      : Effect.fail(new Error("MCP resource subscriptions are unavailable on this service")),
+  )
 
 export const Options = Schema.Struct({
   clientInfo: Schema.optional(
@@ -241,6 +299,8 @@ export const layer = (options?: Options) =>
       const credentials = yield* Credential.Service
       const fetch = yield* FetchHttpClient.Fetch
       const pool = yield* McpPool.Service
+      // codepuppy(#1886): present wherever `node` builds this layer (Permission.node is a dep); without it App calls are refused.
+      const permission = Option.getOrUndefined(yield* Effect.serviceOption(Permission.Service))
       const root = yield* Effect.scope
       const fork = yield* FiberSet.makeRuntime<never, void, never>()
       // Server scopes close in parallel on shutdown, so one slow server's stop grace does not delay
@@ -263,8 +323,16 @@ export const layer = (options?: Options) =>
         yield* Effect.forEach(connections, ([server, owned]) => owned.connection.stop.pipe(sessionLocks.withLock(sessionKey(sessionID, server))), { discard: true })
       })
       const runSessionRelease = yield* Effect.context<never>()
-      const sessionRuntime = registerPackageMcpRuntime(location, { releaseSession: sessionID => Effect.runPromiseWith(runSessionRelease)(releaseSession(sessionID)) })
+      const runPromise = Effect.runPromiseWith(runSessionRelease)
+      const sessionRuntime = registerPackageMcpRuntime(location, { releaseSession: sessionID => runPromise(releaseSession(sessionID)) })
       yield* Effect.addFinalizer(() => Effect.sync(() => sessionRuntime.dispose()))
+      yield* Effect.addFinalizer(() =>
+        Effect.forEach(
+          Array.from(entries.values()),
+          (entry) => Effect.tryPromise(() => entry.resourceWatches.dispose()).pipe(Effect.ignore),
+          { concurrency: "unbounded", discard: true },
+        ),
+      )
       // Session IDs own these connections, even when another Location removes that Session.
       fork(bus.subscribe([SessionEvent.Archived, SessionEvent.Deleted]).pipe(
         Stream.runForEach(event => releaseSession(event.data.sessionID)),
@@ -342,6 +410,7 @@ export const layer = (options?: Options) =>
       const needsAuth = (name: ServerName, entry: ServerEntry, error: string) =>
         Effect.gen(function* () {
           if (entries.get(name) !== entry || entry.status.status !== "connected") return
+          entry.resourceWatches.detach()
           yield* releaseEntrySessions(entry)
           yield* entry.connection.stop
           entry.status = { status: "needs_auth", error }
@@ -492,6 +561,133 @@ export const layer = (options?: Options) =>
         }),
       }
 
+      // codepuppy(#1885) ── MCP Tasks (DESIGN-mcp-2026-extensions §4.4): a tools/call the server took as a background task
+      // returns its receipt at once. The tracker follows the task on the connection that created it, routes its input
+      // requests through the elicitation entry above with the owner fixed at creation, and records the first terminal
+      // status on the session as a durable synthetic message (no new event definition, ADR-054).
+      // Where each task is followed: the connection that created it, and how that server recovers a login.
+      type TaskRoute = { readonly client: () => McpClient.Connection | undefined; readonly needsAuth: (message: string) => Effect.Effect<void> }
+      const taskRoutes = new Map<string, TaskRoute>()
+      const taskKey = (owner: Pick<McpTasks.TaskOwner, "serverKey" | "taskId">) => JSON.stringify([owner.serverKey, owner.taskId])
+      // A task restored after a restart is followed on its configured server once that server's identity is the same.
+      const verifiedKeys = new WeakMap<ServerEntry, string>()
+      const restoredRoute = (tracking: McpTasks.TaskTracking): TaskRoute | undefined => {
+        const name = ServerName.make(tracking.presentation.serverName)
+        const entry = entries.get(name)
+        if (!entry) return undefined
+        const key = verifiedKeys.get(entry)
+        if (key === undefined) {
+          void runPromise(skillServerKey(entry)).then((value) => verifiedKeys.set(entry, value), () => undefined)
+          return undefined
+        }
+        if (key !== tracking.owner.serverKey) return undefined
+        return { client: () => entry.connection.client, needsAuth: (message) => transition(needsAuth(name, entry, message)) }
+      }
+      const routeOf = (tracking: McpTasks.TaskTracking) => taskRoutes.get(taskKey(tracking.owner)) ?? restoredRoute(tracking)
+      // Sessions whose turn is running: a terminal event waits for the turn to end so its history stays fixed.
+      const runningSessions = new Set<string>()
+      const taskStore: McpTasks.TaskStore | undefined = Option.match(yield* Effect.serviceOption(Global.Service), {
+        onNone: () => undefined,
+        onSome: (global) => {
+          const file = path.join(global.state, "mcp-tasks", `${createHash("sha256").update(location.directory).digest("hex").slice(0, 32)}.json`)
+          return {
+            load: () => fsp.readFile(file, "utf8").then((text) => JSON.parse(text) as McpTasks.TaskRecord[], () => []),
+            save: async (records) => {
+              await fsp.mkdir(path.dirname(file), { recursive: true })
+              const temporary = `${file}.${process.pid}.tmp`
+              await fsp.writeFile(temporary, JSON.stringify(records), { mode: 0o600 })
+              await fsp.rename(temporary, file)
+            },
+          }
+        },
+      })
+      const tasks = McpTasks.makeTracker({
+        wire: (tracking) => {
+          const client = routeOf(tracking)?.client()
+          return client?.supportsTasks ? client.tasks : undefined
+        },
+        elicit: async ({ server, params, owner, signal }) => {
+          const { parseElicitationParams } = await import("./client.js")
+          const parsed = parseElicitationParams(params)
+          if (!parsed.success) throw new McpTasks.InputProtocolError(`The server sent an invalid input request: ${parsed.error.message}`)
+          return runPromise(elicitation.create({ server, params: parsed.data, signal, owner: { sessionID: owner.sessionID as Session.ID } }))
+        },
+        finished: (event, presentation) =>
+          runPromise(
+            bus.publish(SessionEvent.Synthetic, {
+              sessionID: event.owner.sessionID as Session.ID,
+              text: McpTasks.finishedText(event, presentation.serverName),
+              description: "MCP background task finished",
+              metadata: { codepuppyMcpTaskFinished: event },
+            }).pipe(Effect.asVoid),
+          ),
+        busy: (sessionID) => runningSessions.has(sessionID),
+        // codepuppy(#1886): every card-visible change reaches the desktop's tool card through the runtime bridge.
+        changed: (tracking) => emitMcpRuntimeEvent({ type: "mcp.task.changed", directory: location.directory, task: McpTasks.viewOf(tracking) }),
+        needsAuth: (tracking, message) => {
+          const route = routeOf(tracking)
+          if (route) void runPromise(route.needsAuth(message).pipe(Effect.ignore))
+        },
+        ...(taskStore ? { store: taskStore } : {}),
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => tasks.close()))
+      fork(
+        bus
+          .subscribe([
+            SessionEvent.Execution.Started,
+            SessionEvent.Execution.Succeeded,
+            SessionEvent.Execution.Failed,
+            SessionEvent.Execution.Interrupted,
+          ])
+          .pipe(
+            Stream.runForEach((event) => {
+              const sessionID = event.data.sessionID
+              if (event.type === SessionEvent.Execution.Started.type) return Effect.sync(() => runningSessions.add(sessionID))
+              runningSessions.delete(sessionID)
+              return Effect.promise(() => tasks.flush(sessionID))
+            }),
+            Effect.updateContext((context: Context.Context<never>) => context.pipe(Context.omit(Location.Service))),
+          ),
+      )
+      fork(Effect.promise(() => tasks.restore()))
+      const taskReceipt = (
+        input: { readonly server: ServerName; readonly tool: string; readonly sessionID?: Session.ID; readonly owner?: { readonly messageID: string; readonly toolCallID: string } },
+        result: ToolResult,
+        serverKey: Effect.Effect<string>,
+        client: () => McpClient.Connection | undefined,
+        needsAuth: (message: string) => Effect.Effect<void>,
+      ) =>
+        Effect.gen(function* () {
+          const task = result.task
+          if (!task) return result
+          if (!input.sessionID)
+            return yield* new ToolCallError({
+              server: input.server,
+              tool: input.tool,
+              message: `MCP tool "${input.tool}" on server "${input.server}" started background task ${task.taskId}, which can only be followed from a session.`,
+            })
+          const owner: McpTasks.TaskOwner = {
+            serverKey: yield* serverKey,
+            taskId: task.taskId,
+            sessionID: input.sessionID,
+            messageID: input.owner?.messageID ?? "",
+            toolCallID: input.owner?.toolCallID ?? "",
+          }
+          taskRoutes.set(taskKey(owner), { client, needsAuth })
+          yield* Effect.promise(() => tasks.track(owner, task, { title: input.tool, serverName: input.server }))
+          const receipt: ToolResult = {
+            isError: false,
+            content: [
+              {
+                type: "text",
+                text: `MCP tool "${input.tool}" on server "${input.server}" started background task ${task.taskId} (status: ${task.status}). It keeps running after this call; its result is added to this conversation when it ends. Do not call the tool again for the same work.`,
+              },
+            ],
+          }
+          return receipt
+        })
+      // codepuppy ── end
+
       const sessionConnection = (sessionID: Session.ID, server: ServerName, entry: ServerEntry) => {
         const connections = sessionConnections.get(sessionID) ?? new Map<ServerName, { entry: ServerEntry; connection: McpConnection.Connection; failure?: McpConnection.Failure }>()
         sessionConnections.set(sessionID, connections)
@@ -591,12 +787,39 @@ export const layer = (options?: Options) =>
               }
             }),
           })
+        const toWatchHubClient = (client: McpClient.Connection): McpResources.WatchHubClient => ({
+          supportsResourceSubscriptions: client.supportsResourceSubscriptions,
+          subscribeResource: (uri, signal) => runPromise(client.subscribeResource({ uri }, signal)),
+          subscribeResources: (uris, signal) => runPromise(client.subscribeResources({ uris }, signal)),
+          onResourceUpdated: client.onResourceUpdated,
+          onResourceSubscriptionReopened: client.onResourceSubscriptionReopened,
+        })
+        const resourceWatches = McpResources.makeWatchHub({
+          server: name,
+          readResource: (uri) =>
+            runPromise(
+              Effect.suspend(() => {
+                const client = entry.connection.client
+                if (!client) return Effect.succeed(undefined)
+                return entry.connection
+                  .recovering(client, (connection) => connection.readResource({ uri, refresh: true }))
+                  .pipe(Effect.map((result) => (result ? toResourceContent(name, uri, result) : undefined)))
+              }),
+            ),
+          onChanged: ({ uri, revision }) => {
+            callbacks(bus.publish(ResourceChanged, { serverKey: name, server: name, uri, revision }))
+          },
+          onRefreshError: ({ uri, error }) => {
+            callbacks(Effect.logWarning("failed to refresh subscribed MCP resource", { server: name, uri, error }))
+          },
+        })
         const entry: ServerEntry = {
           config,
           declared: listedFirstPartyTools(firstParty), // codepuppy(#1565)
           status: { status: "pending" },
           startup: Latch.makeUnsafe(),
           attempt: { started, settled: Latch.makeUnsafe() },
+          resourceWatches,
           connection: (pooled ? share : McpConnection.make)({
             name,
             // Pooling offers 2026-07-28, the only revision a connection can be shared on.
@@ -632,6 +855,10 @@ export const layer = (options?: Options) =>
                 entry.cause = undefined
                 if (entry.declared && !entry.refuted && !listsDeclaration(entry.declared, entry.connection.tools ?? []))
                   entry.refuted = true
+                const live = entry.connection.client
+                if (live) {
+                  yield* Effect.tryPromise(() => entry.resourceWatches.attach(toWatchHubClient(live))).pipe(Effect.ignore)
+                }
                 yield* Effect.logInfo("mcp connected", { server: name, tools: entry.connection.tools?.length })
                 // Announce every list a consumer may read, since each reads them only on these events. A
                 // connection another Location already holds has loaded its prompts, and no later change
@@ -668,6 +895,7 @@ export const layer = (options?: Options) =>
                   entry.cause = { code: local ? "spawn_failed" : "transport", reconnect: !local || (entry.exits ?? 0) <= LOCAL_RESTART_LIMIT }
                   entry.generation = (entry.generation ?? 0) + 1 // codepuppy(review R1 #6)
                   entry.status = { status: "failed", error: withFailureCode(entry.cause.code, reason) }
+                  entry.resourceWatches.detach()
                   yield* entry.connection.stop
                   yield* bus.publish(McpEvent.StatusChanged, { server: name })
                   if (entry.cause.reconnect) yield* scheduleReconnect(name, entry)
@@ -737,11 +965,15 @@ export const layer = (options?: Options) =>
           ),
         })
 
+      // codepuppy(#1886): assigned once the runtime bridge is published; a closed connection closes its App views (§5.3).
+      let serverClosed: (entry: ServerEntry) => Effect.Effect<void> = () => Effect.void
       const disposeServer = Effect.fnUntraced(function* (entry: ServerEntry) {
         yield* interruptReconnect(entry)
+        yield* Effect.tryPromise(() => entry.resourceWatches.dispose()).pipe(Effect.ignore)
         yield* releaseEntrySessions(entry)
         yield* entry.connection.stop
         if (entry.registration) yield* entry.registration.dispose
+        yield* serverClosed(entry)
       })
 
       const replaceServer = Effect.fnUntraced(function* (name: ServerName, serverConfig: Mcp.ServerConfig) {
@@ -934,6 +1166,7 @@ export const layer = (options?: Options) =>
             const entry = entries.get(name)
             if (!entry || entry.integrationID !== integrationID) return
             if (entry.status.status === "disabled") return
+            entry.resourceWatches.detach()
             yield* releaseEntrySessions(entry)
             yield* entry.connection.stop
             yield* entry.connection.start
@@ -972,7 +1205,75 @@ export const layer = (options?: Options) =>
         notify: () => State.reconcile(root, fork, () => reconcileLock.withPermit(reconcile())),
       })
 
-      return Service.of({
+      // codepuppy(#1885): Skills over MCP. Directories hold metadata only and honour the server's ttlMs.
+      const skillDirectories = new WeakMap<McpClient.Connection, { readonly expires: number; readonly skills: McpSkill[] }>()
+      const listSkills = Effect.fnUntraced(function* (client: McpClient.Connection) {
+        const cached = skillDirectories.get(client)
+        if (cached && cached.expires > Date.now()) return cached.skills
+        const skills: McpSkill[] = []
+        let cursor: string | undefined
+        let ttlMs = Number.MAX_SAFE_INTEGER
+        do {
+          const page = yield* client.listSkills({ cursor })
+          skills.push(...page.skills)
+          ttlMs = Math.min(ttlMs, page.ttlMs)
+          cursor = page.nextCursor
+        } while (cursor !== undefined)
+        skillDirectories.set(client, { expires: Date.now() + ttlMs, skills })
+        return skills
+      })
+      const skillServerKey = Effect.fnUntraced(function* (entry: ServerEntry) {
+        if (entry.config.type !== "remote")
+          return McpSkills.serverKey(["local", entry.config.command, entry.config.cwd ?? null, location.directory])
+        const credential = yield* selectCredential(entry).pipe(Effect.orElseSucceed(() => undefined))
+        return McpSkills.serverKey(["remote", entry.config.url, credential?.id ?? null])
+      })
+      const skillTarget = (server: string) =>
+        connected(ServerName.make(server)).pipe(
+          Effect.mapError((error) => new Error(error.message)),
+          Effect.flatMap((target) =>
+            target.client?.supportsSkills
+              ? Effect.succeed({ ...target, client: target.client })
+              : Effect.fail(new Error(unavailable(ServerName.make(server), target.entry.status))),
+          ),
+        )
+      const remoteSkills = McpSkills.makeRemote({
+        scope: { kind: "project", projectKey: location.project.canonical },
+        catalogs: () =>
+          Effect.forEach(
+            Array.from(entries),
+            ([name, entry]) => {
+              const client = entry.connection.client
+              if (!client?.supportsSkills) return Effect.succeed([])
+              return Effect.all({ skills: listSkills(client), serverKey: skillServerKey(entry) }).pipe(
+                Effect.map(({ skills, serverKey }) => [{ server: name, serverKey, skills }]),
+                Effect.orElseSucceed(() => []),
+              )
+            },
+            { concurrency: "unbounded" },
+          ).pipe(Effect.map((catalogs) => catalogs.flat())),
+        getSkill: (server, uri) =>
+          skillTarget(server).pipe(
+            Effect.flatMap((target) =>
+              target.entry.connection.recovering(target.client, (connection) => connection.getSkill({ uri })),
+            ),
+            Effect.map((result) => result.skill),
+          ),
+        read: (server, uri) =>
+          skillTarget(server).pipe(
+            Effect.flatMap((target) =>
+              target.entry.connection.recovering(target.client, (connection) => connection.readResource({ uri, refresh: true })),
+            ),
+            Effect.map((result) => {
+              const part = result?.contents.find((item) => item.uri === uri) ?? result?.contents[0]
+              return part && McpSkills.contentBytes(part)
+            }),
+          ),
+      })
+      const skillRegistry = yield* Effect.serviceOption(Skill.Service)
+      if (Option.isSome(skillRegistry)) yield* skillRegistry.value.bindRemote(remoteSkills)
+
+      const service = Service.of({
         transform: state.transform,
         reload: state.reload,
         servers: Effect.fn("MCP.servers")(function* () {
@@ -998,6 +1299,7 @@ export const layer = (options?: Options) =>
           yield* transition(
             Effect.gen(function* () {
               const entry = yield* requireServer(name)
+              entry.resourceWatches.detach()
               yield* releaseEntrySessions(entry)
               entry.exits = 0 // codepuppy(I-02): the user's reconnect renews the local restart allowance
               yield* entry.connection.stop
@@ -1011,6 +1313,7 @@ export const layer = (options?: Options) =>
           yield* transition(
             Effect.gen(function* () {
               const entry = yield* requireServer(name)
+              entry.resourceWatches.detach()
               yield* releaseEntrySessions(entry)
               yield* entry.connection.stop
               entry.status = { status: "disabled" }
@@ -1076,8 +1379,12 @@ export const layer = (options?: Options) =>
           // An attached client owns the tools it lists, even when a configured server shares its name, and
           // owns its name outright when no configured server has it.
           const client = attached.get(server)?.at(-1)
+          const receiptInput = { server, tool: input.name, ...(input.sessionID ? { sessionID: input.sessionID } : {}), ...(input.owner ? { owner: input.owner } : {}) } // codepuppy(#1885)
           if (client && (client.tools.some((tool) => tool.name === input.name) || !entries.has(server)))
-            return yield* call(client.client).pipe(failed("client"))
+            return yield* call(client.client).pipe(
+              failed("client"),
+              Effect.flatMap((result) => taskReceipt(receiptInput, result, Effect.succeed(McpSkills.serverKey(["attached", server])), () => client.client, () => Effect.void)), // codepuppy(#1885)
+            )
           // codepuppy(#1565): a call planned against the bundled declaration waits for this server's own attempt, and
           // runs only if the connection lists the declared definition; otherwise it fails and the declaration is dropped.
           const planned = entries.get(server)
@@ -1129,6 +1436,8 @@ export const layer = (options?: Options) =>
               const live = connection.tools?.find((tool) => tool.name === input.name)
               return live && sameTool(basis, live) ? call(currentClient) : Effect.fail(changed)
             })
+          // codepuppy(#1885): a background task follows the connection that created it (a session-owned one when it was).
+          const follow = connection === target.entry.connection ? () => target.entry.connection.client : () => connection.client
           return yield* connection.recovering(activeClient, send).pipe(
             // codepuppy(I-01): the server wants a login again (a step-up challenge, or a token it no longer accepts). The
             // connection cannot sign in on its own, so the server shows needs_auth until the user does.
@@ -1143,6 +1452,7 @@ export const layer = (options?: Options) =>
               (error): error is Error => !(error instanceof ToolCallError),
               (error) => failed("server")(Effect.fail(error)),
             ),
+            Effect.flatMap((result) => taskReceipt(receiptInput, result, skillServerKey(target.entry), follow, (message) => transition(needsAuth(server, target.entry, message)))), // codepuppy(#1885)
           )
           // codepuppy ── end
         }),
@@ -1198,19 +1508,211 @@ export const layer = (options?: Options) =>
             connection.readResource({ uri: input.uri }),
           )
           if (!result) return undefined
-          return ResourceContent.make({
-            server: name,
-            uri: input.uri,
-            contents: result.contents.map((part) =>
-              "text" in part
-                ? { type: "text", uri: part.uri, text: part.text, mimeType: part.mimeType }
-                : { type: "blob", uri: part.uri, blob: part.blob, mimeType: part.mimeType },
-            ),
+          return toResourceContent(name, input.uri, result)
+        }),
+        tasks, // codepuppy(#1885)
+        complete: Effect.fn("MCP.complete")(function* (input, signal) {
+          const name = ServerName.make(input.server)
+          const target = yield* connected(name)
+          if (!target.client) return undefined
+          return yield* target.entry.connection.recovering(target.client, (connection) =>
+            connection.complete({ ref: input.ref, argument: input.argument, context: input.context }, signal),
+          )
+        }),
+        watchResource: Effect.fn("MCP.watchResource")(function* (input, signal) {
+          const name = ServerName.make(input.server)
+          const target = yield* connected(name)
+          if (!target.client) return yield* Effect.fail(new Error(unavailable(name, target.entry.status)))
+          return yield* Effect.tryPromise({
+            try: () => target.entry.resourceWatches.watch(input.uri, signal),
+            catch: (error) => (error instanceof Error ? error : new Error(String(error))),
           })
         }),
       })
+
+      // codepuppy(#1886) ── the desktop host's view of this Location's MCP (task cards, App views, dynamic skill preview),
+      // relayed by the sidecar over its parentPort (orchestrator ruling #1886 r2 Option B: no new upstream route or event).
+      // Every call is bound to a server this Location owns, found by the same serverKey the skill and task code mint.
+      const serverByKey = Effect.fnUntraced(function* (serverKey: string) {
+        for (const [name, entry] of entries) if ((yield* skillServerKey(entry)) === serverKey) return { name, entry }
+        return undefined
+      })
+      const keyed = <A>(serverKey: string, use: (name: ServerName) => Effect.Effect<A, unknown>) =>
+        serverByKey(serverKey).pipe(
+          Effect.flatMap((found) => (found ? use(found.name) : Effect.fail(new Error("This MCP server is no longer connected.")))),
+        )
+      const listedTool = (entry: ServerEntry, name: string) => entry.connection.tools?.find((tool) => tool.name === name)
+      const uiMeta = (meta: unknown) =>
+        isRecord(meta) && isRecord(meta["ui"]) ? (meta["ui"] as { resourceUri?: unknown; visibility?: unknown; csp?: unknown }) : undefined
+      // codepuppy(#1886) ── §4.5 `ui/update-model-context`: each view's latest context, per session. It is untrusted data for
+      // the session's next user turn only: recorded as background context when that turn is enqueued, never as an
+      // instruction and never starting a turn by itself.
+      const viewContexts = new Map<string, Map<string, McpAppModelContext>>()
+      yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
+        Stream.runForEach((event) => {
+          const views = event.data.item.type === "user" ? viewContexts.get(event.data.sessionID) : undefined
+          if (!views) return Effect.void
+          viewContexts.delete(event.data.sessionID)
+          return bus
+            .publish(SessionEvent.Synthetic, {
+              sessionID: event.data.sessionID,
+              text: McpTasks.appContextText([...views.values()]),
+              description: "MCP App view context",
+              metadata: { codepuppyMcpAppContext: { viewIds: [...views.keys()] } },
+            })
+            .pipe(Effect.ignore)
+        }),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      const authorizeApp = (input: Parameters<NonNullable<typeof permission>["assert"]>[0]) =>
+        permission ? permission.assert(input).pipe(Effect.mapError(() => new McpAppDeniedError())) : Effect.fail(new McpAppDeniedError())
+      serverClosed = (entry) =>
+        skillServerKey(entry).pipe(
+          Effect.map((serverKey) => emitMcpRuntimeEvent({ type: "mcp.server.closed", directory: location.directory, serverKey })),
+          Effect.ignore,
+        )
+      // codepuppy ── end
+      const unpublishRuntime = publishMcpRuntime({
+        directory: location.directory,
+        tasks: {
+          list: (sessionID) => tasks.list({ sessionID }).then((items) => items.map(McpTasks.viewOf)),
+          cancel: (owner) => tasks.cancel(owner),
+        },
+        apps: {
+          toolView: (server, tool) =>
+            runPromise(
+              Effect.gen(function* () {
+                const entry = entries.get(ServerName.make(server))
+                const resourceUri = entry && uiMeta(listedTool(entry, tool)?._meta)?.resourceUri
+                if (!entry || typeof resourceUri !== "string" || !resourceUri.startsWith("ui://")) return undefined
+                return { serverKey: yield* skillServerKey(entry), resourceUri: resourceUri as `ui://${string}` }
+              }),
+            ),
+          toolIcons: (server) => {
+            const icons: Record<string, readonly unknown[]> = {}
+            for (const tool of entries.get(ServerName.make(server))?.connection.tools ?? []) if (tool.icons?.length) icons[tool.name] = tool.icons
+            return Promise.resolve(icons)
+          },
+          resource: (serverKey, uri) =>
+            runPromise(
+              keyed(serverKey, (name) =>
+                Effect.gen(function* () {
+                  const target = yield* connected(name)
+                  if (!target.client) return undefined
+                  const client = target.client
+                  const result = yield* target.entry.connection.recovering(client, (connection) => connection.readResource({ uri }))
+                  const part = result?.contents.find((item) => item.uri === uri)
+                  if (!part || part.mimeType !== "text/html;profile=mcp-app") return undefined
+                  const listed = yield* target.entry.connection.catalog(client).pipe(Effect.orElseSucceed(() => undefined))
+                  const resource = listed?.resources.find((item) => item.uri === uri)
+                  const title = resource?.title ?? resource?.name
+                  const csp = uiMeta(part._meta)?.csp
+                  const read: McpUiResourceRead = {
+                    html: new TextDecoder().decode(McpSkills.contentBytes(part).bytes),
+                    serverName: name,
+                    ...(title ? { title } : {}),
+                    ...(isRecord(csp) ? { csp } : {}),
+                  }
+                  return read
+                }),
+              ),
+            ),
+          toolVisibility: (serverKey, name) =>
+            runPromise(
+              serverByKey(serverKey).pipe(
+                Effect.map((found) => {
+                  const tool = found && listedTool(found.entry, name)
+                  if (!tool) return undefined
+                  const visibility = uiMeta(tool._meta)?.visibility
+                  // Absent means both, per the Apps specification.
+                  if (!Array.isArray(visibility)) return ["model", "app"] as const
+                  return visibility.filter((item): item is "model" | "app" => item === "model" || item === "app")
+                }),
+              ),
+            ),
+          // §4.5: an App call is bound to its view's server and goes through the same permission path as the model's call
+          // of that tool, in the view's session; a denial never reaches the server.
+          callTool: (owner, name, args, signal) =>
+            runPromise(
+              keyed(owner.serverKey, (server) =>
+                authorizeApp({
+                  sessionID: owner.sessionID as Session.ID,
+                  action: effectiveName({ name, options: { namespace: normalizedName({ name: server }) } }),
+                  resources: ["*"],
+                  save: ["*"],
+                  metadata: { input: args, codepuppyMcpApp: { toolCallID: owner.toolCallID } },
+                }).pipe(Effect.andThen(service.callTool({ server, name, args }))),
+              ),
+              { signal },
+            ),
+          readResource: (serverKey, uri, signal) =>
+            runPromise(
+              keyed(serverKey, (server) =>
+                service.readResource({ server, uri }).pipe(
+                  Effect.map((content) => ({
+                    contents: (content?.contents ?? []).map((part) =>
+                      part.type === "text"
+                        ? { uri: part.uri, text: part.text, ...(part.mimeType ? { mimeType: part.mimeType } : {}) }
+                        : { uri: part.uri, blob: part.blob, ...(part.mimeType ? { mimeType: part.mimeType } : {}) },
+                    ),
+                  })),
+                ),
+              ),
+              { signal },
+            ),
+        },
+        // §4.5: the latest context of each view replaces the earlier one and is consumed by the session's next user turn.
+        modelContext: (owner, context) => {
+          const views = viewContexts.get(owner.sessionID) ?? new Map<string, McpAppModelContext>()
+          if (context) views.set(owner.viewId, context)
+          else views.delete(owner.viewId)
+          if (views.size) viewContexts.set(owner.sessionID, views)
+          else viewContexts.delete(owner.sessionID)
+          return Promise.resolve()
+        },
+        skills: {
+          readRoot: (ref) =>
+            ref.scope.kind !== "project" || ref.scope.projectKey !== location.project.canonical
+              ? Promise.resolve(undefined)
+              : runPromise(
+                  keyed(ref.serverKey, (name) =>
+                    Effect.gen(function* () {
+                      const target = yield* connected(name)
+                      if (!target.client) return undefined
+                      const result = yield* target.entry.connection.recovering(target.client, (connection) =>
+                        connection.readResource({ uri: ref.uri, refresh: true }),
+                      )
+                      const part = result?.contents.find((item) => item.uri === ref.uri)
+                      return part && McpSkills.contentBytes(part).bytes
+                    }),
+                  ),
+                ),
+        },
+      })
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          unpublishRuntime()
+          viewContexts.clear()
+          // §5.3: a disposed Location closes every App view bound to it.
+          emitMcpRuntimeEvent({ type: "mcp.location.closed", directory: location.directory })
+        }),
+      )
+      // codepuppy ── end
+      return service
     }),
   )
+
+function toResourceContent(server: ServerName, uri: string, result: McpClient.ReadResourceResult) {
+  return ResourceContent.make({
+    server,
+    uri,
+    contents: result.contents.map((part) =>
+      "text" in part
+        ? { type: "text", uri: part.uri, text: part.text, mimeType: part.mimeType }
+        : { type: "blob", uri: part.uri, blob: part.blob, mimeType: part.mimeType },
+    ),
+  })
+}
 
 function mergeCatalogs(catalogs: ReadonlyArray<ResourceCatalog>) {
   return ResourceCatalog.make({
@@ -1243,11 +1745,21 @@ export function configured(options?: Options) {
       Credential.node,
       httpFetch,
       McpPool.node,
+      Skill.node, // codepuppy(#1885): remote skills bind into the skill registry
+      Global.node, // codepuppy(#1885): background task records live under the engine state dir
+      Permission.node, // codepuppy(#1886): App tools/call reuses the MCP permission path
     ],
   })
 }
 
 export const node = configured()
+
+/** codepuppy(#1886): the permission path refused an App's tools/call; nothing was sent to the server. */
+class McpAppDeniedError extends Error {
+  constructor() {
+    super("denied")
+  }
+}
 
 // Schema `optional` strips undefined-valued properties on encode, so fields can assign
 // optional properties directly instead of conditionally spreading them.

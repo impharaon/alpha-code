@@ -258,6 +258,17 @@ UPSTREAM_EXCLUDES=(
   # packages/ui-mac/src/main/engine-config-fence.engine.scenario.test.ts 的 fresh 臂(上游原文件 ⇒ 都红)。
   ':(exclude)packages/core/src/plugin/plan.ts'
   ':(exclude)packages/core/test/plugin/plan.test.ts'
+  # ADR-054 / #1885(owner 2026-12-02 U-07:「1. 终稿批准与发车：确认，批准；」批准 DESIGN-mcp-2026-extensions v1 §2.2 R-S/R-B/§6):
+  # Skills over MCP 的描述符、按需读取与回合稳定技能索引。技能注册表只认带完整正文的条目、索引按差分渲染并会写删除墓碑、
+  # skill:// 虚拟读取只认内存正文,三处都没有插件挂点。改动只在 `codepuppy(#1885)` 标注;规则本体在自有文件 mcp/skills.ts 与
+  # util/codepuppy-skill-consent.ts。两份上游测试随源成对接管(旧断言写的正是被替换的差分文本 / 模拟服务补齐新方法)。
+  # MCP Tasks 只改既有接管的 mcp/{client,index}.ts 与 tool/mcp.ts,终态走既有 durable session.synthetic,不新增接管。
+  ':(exclude)packages/core/src/skill.ts'
+  ':(exclude)packages/core/src/skill/instructions.ts'
+  ':(exclude)packages/core/src/tool/plugin/skill.ts'
+  ':(exclude)packages/core/src/tool/plugin/read.ts'
+  ':(exclude)packages/core/test/skill/instructions.test.ts'
+  ':(exclude)packages/core/test/tool-skill.test.ts'
 )
 
 # ── UPSTREAM_PATHS 里住着的 Code Puppy 自有文件:结构性谓词,不是逐文件清单(`#1085` / ADR-043)──

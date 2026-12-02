@@ -5,49 +5,74 @@ import { Context, Effect, Layer, Schema } from "effect"
 import { Permission } from "../permission.js"
 import { Skill } from "../skill.js"
 import { Instructions } from "../instructions/index.js"
+import { Token } from "../util/token.js"
 
 const Summary = Schema.Struct({
   id: Skill.ID,
-  name: Skill.Name,
+  name: Schema.String,
   description: Schema.String,
 })
 type Summary = typeof Summary.Type
 
-const entries = (skills: ReadonlyArray<Summary>) =>
-  skills.flatMap((skill) => [
-    "  <skill>",
-    `    <id>${skill.id}</id>`,
-    `    <name>${skill.name}</name>`,
-    `    <description>${skill.description}</description>`,
-    "  </skill>",
-  ])
+// codepuppy(#1885): one turn-stable snapshot of the budgeted index (§4.3, R-B). The source is always present, so an
+// omission never reaches InstructionState as a removal; the full directory stays reachable through skill(action="list").
+const Snapshot = Schema.Struct({ indexed: Schema.Array(Summary) })
+type Snapshot = typeof Snapshot.Type
 
-const render = (skills: ReadonlyArray<Summary>) =>
+/** Fixed for one Session and model-configuration epoch; never counts the current history or tool results. */
+export interface Budget {
+  readonly contextWindowTokens: number
+  readonly fixedInstructionTokens: number
+  readonly reservedOutputTokens: number
+}
+
+export const HINT =
+  'Use skill(action="list") to discover all available skills, including those omitted from this index; load a skill by its ID.'
+
+const escape = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+
+const entry = (skill: Summary) =>
+  [
+    "  <skill>",
+    `    <id>${escape(skill.id)}</id>`,
+    `    <name>${escape(skill.name)}</name>`,
+    `    <description>${escape(skill.description)}</description>`,
+    "  </skill>",
+  ].join("\n")
+
+const render = (snapshot: Snapshot) =>
   [
     "Skills provide specialized instructions and workflows for specific tasks.",
     "Use the skill tool to load a skill when a task matches its description.",
     "The user may also invoke a skill directly. When that happens, its instructions appear in the conversation as a <skill_content> block, the same shape the skill tool returns. A skill that is already present this way does not need to be invoked again.",
-    ...(skills.length === 0
-      ? ["No skills are currently available."]
-      : ["<available_skills>", ...entries(skills), "</available_skills>"]),
+    ...(snapshot.indexed.length === 0 ? [] : ["<available_skills>", ...snapshot.indexed.map(entry), "</available_skills>"]),
+    HINT,
   ].join("\n")
 
-const update = Instructions.listUpdate<Summary>({
-  key: (skill) => skill.id,
-  changed: (before, after) => before.name !== after.name || before.description !== after.description,
-  entries,
-  render,
-  text: {
-    replaced: "The available skills have changed. This list supersedes the previous available skills list.",
-    added: "New skills are available in addition to those previously listed:",
-    changed: "The following skills have changed. Each entry replaces the previously listed skill with the same ID:",
-    removed: (ids) => `The following skill IDs are no longer available and must not be used: ${ids}.`,
-  },
-})
+const changed = (_previous: Snapshot, current: Snapshot) =>
+  ["The current skill index replaces the previous index; a skill omitted from it is not unavailable.", render(current)].join(
+    "\n",
+  )
+
+/** Index prefix that fits `max(0, window - fixed - output)`, by UTF-8 ID order; the shell and hint are always kept. */
+export function index(skills: ReadonlyArray<Summary>, budget: Budget | undefined): Snapshot {
+  const sorted = skills.toSorted((a, b) => Buffer.compare(Buffer.from(a.id, "utf8"), Buffer.from(b.id, "utf8")))
+  if (budget === undefined) return { indexed: sorted }
+  const limit = Math.max(0, budget.contextWindowTokens - budget.fixedInstructionTokens - budget.reservedOutputTokens)
+  let used = Token.estimate(render({ indexed: [] }))
+  const indexed: Summary[] = []
+  for (const skill of sorted) {
+    const cost = Token.estimate(entry(skill)) + (indexed.length === 0 ? Token.estimate("<available_skills>\n</available_skills>") : 0)
+    if (used + cost > limit) break
+    used += cost
+    indexed.push(skill)
+  }
+  return { indexed }
+}
 
 export interface Interface {
-  /** Lists skills the given ruleset does not deny; callers pass the merged agent and Session permissions. */
-  readonly load: (permissions: Permission.Ruleset) => Effect.Effect<Instructions.List>
+  /** Indexes skills the given ruleset does not deny within `budget`; callers pass the merged agent and Session permissions. */
+  readonly load: (permissions: Permission.Ruleset, budget?: Budget) => Effect.Effect<Instructions.List>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SkillInstructions") {}
@@ -58,23 +83,19 @@ const layer = Layer.effect(
     const skills = yield* Skill.Service
 
     return Service.of({
-      load: Effect.fn("SkillInstructions.load")(function* (permissions) {
-        const available = Skill.available(yield* skills.list(), permissions)
-          .flatMap((skill) =>
-            skill.description === undefined || skill.autoinvoke === false
-              ? []
-              : [{ id: skill.id, name: skill.name, description: skill.description }],
-          )
-          .toSorted((a, b) => a.id.localeCompare(b.id))
-        return Instructions.make<ReadonlyArray<Summary>>({
+      load: Effect.fn("SkillInstructions.load")(function* (permissions, budget) {
+        const available = (yield* skills.descriptors()).flatMap((skill) =>
+          skill.description === undefined ||
+          skill.autoinvoke === false ||
+          Permission.evaluate("skill", skill.id, permissions).effect === "deny"
+            ? []
+            : [{ id: Skill.ID.make(skill.id), name: skill.name, description: skill.description }],
+        )
+        return Instructions.make<Snapshot>({
           key: Instructions.Key.make("core/skill-guidance"),
-          codec: Schema.toCodecJson(Schema.Array(Summary)),
-          read: Effect.succeed(available.length === 0 ? Instructions.removed : available),
-          render: {
-            initial: render,
-            changed: update,
-            removed: () => "Skill guidance is no longer available. Do not use any previously listed skill.",
-          },
+          codec: Schema.toCodecJson(Snapshot),
+          read: Effect.succeed(index(available, budget)),
+          render: { initial: render, changed },
         })
       }),
     })

@@ -266,6 +266,12 @@ function displaySnapshotOf(part: { display?: unknown }): DisplaySnapshot | undef
 
 /** Hub progress is owned by the verified bundled plugin, never a same-name third-party tool.
  * The persisted manifest readable ID binds this rule without a machine-specific plugin path. */
+/** MCP 2026 §4.5/§4.9: the server config key and remote tool name of an MCP call, read only from its persisted identity. */
+export function mcpToolOf(part: ToolPart): { server: string; tool: string } | undefined {
+  const identity = displaySnapshotOf(part)?.identity
+  return identity?.source === "mcp" && identity.origin && identity.name ? { server: identity.origin, tool: identity.name } : undefined
+}
+
 export function hubToolActionOf(part: ToolPart): "search" | "install" | undefined {
   const snapshot = displaySnapshotOf(part)
   if (snapshot?.identity.source !== "plugin" || snapshot.authority.kind !== "codepuppy-bundled") return

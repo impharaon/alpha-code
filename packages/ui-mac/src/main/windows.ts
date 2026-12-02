@@ -13,6 +13,7 @@ import { devSwitch } from "./env-injection-guard"
 import { corsRelaxAllowed, createCodePuppyOriginRegistry, RENDERER_CSP } from "./renderer-security"
 import { engineConnectionFor, withEngineRequestAuthorization, type EngineConnection } from "./engine-authorization"
 import { HTML_PREVIEW_SCHEME } from "../shared/html-preview"
+import { MCP_APP_SCHEME } from "../shared/mcp-app"
 import { safeErrorName, safeRouteLabel } from "./renderer-diagnostic-redaction"
 import { getStore } from "./store"
 import { PINCH_ZOOM_ENABLED_KEY } from "./store-keys"
@@ -69,6 +70,9 @@ protocol.registerSchemesAsPrivileged([
   // (控制台 `Blocked script execution … because the document's frame is sandboxed`),
   // 恶意 HTML 连发起 fetch 的机会都没有。仍然不给 secure。
   { scheme: HTML_PREVIEW_SCHEME, privileges: { standard: true, supportFetchAPI: true } },
+  // MCP 2026 §4.5:每个 MCP App view 用随机 shell-/app- host 得到两个真实、互不相同的 origin;
+  // handler 只挂在该 view 的非持久分区上(mcp-app-host.ts)。不给 bypassCSP,不开 CORS。
+  { scheme: MCP_APP_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: false } },
 ])
 
 let backgroundColor: string | undefined

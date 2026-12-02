@@ -12,6 +12,8 @@ import { Config } from "@opencode/core/config"
 import { Bus } from "@opencode/core/bus"
 import { SkillTool } from "@opencode/core/tool/plugin/skill"
 import { Tool } from "@opencode/core/tool"
+import { Location } from "@opencode/core/location"
+import { tempLocationLayer } from "./fixture/location"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { Image } from "@opencode/core/image"
 import { it } from "./lib/effect"
@@ -58,6 +60,7 @@ describe("SkillTool", () => {
     }).pipe(
       Effect.provide(
         AppNodeBuilder.build(LayerNode.group([Tool.node, skillToolNode, Skill.node, Config.node, Bus.node]), [
+          Location.node.replace(tempLocationLayer), // codepuppy(#1885): SkillTool now builds under Tool's Location (ADR-051)
           Config.node.replace(Config.testLayer()),
           Permission.node.replace(permissionLayer({ assert: () => Effect.die("Blocked skill reached authorization") })),
           Image.node.replace(imagePassthrough),
@@ -106,10 +109,16 @@ describe("SkillTool", () => {
           })
           const skills = Layer.mock(Skill.Service, {
             get: (id) => Effect.succeed(current.find((skill) => skill.id === id)),
+            load: (id) => Effect.succeed(current.find((skill) => skill.id === id)),
+            describe: (id) => {
+              const found = current.find((skill) => skill.id === id)
+              return Effect.succeed(found && Skill.describeLocal(found))
+            },
             files: () => Effect.undefined,
             list: () => Effect.succeed(current),
           })
           const skillToolLayer = AppNodeBuilder.build(LayerNode.group([Tool.node, skillToolNode]), [
+            Location.node.replace(tempLocationLayer), // codepuppy(#1885)
             Permission.node.replace(permission),
             Skill.node.replace(skills),
             Image.node.replace(imagePassthrough),
@@ -196,6 +205,44 @@ describe("SkillTool", () => {
             })
           }).pipe(Effect.provide(skillToolLayer))
         }),
+      ),
+    ),
+  )
+
+  // codepuppy(#1885, AC-01): a direct /skill invocation resolves through Skill.get, so an approved remote skill must
+  // load there exactly as it does through the skill tool; an unavailable one is simply not found.
+  it.effect("Skill.get loads an approved remote skill on demand and reports an unavailable one as not found", () =>
+    Effect.gen(function* () {
+      const skills = yield* Skill.Service
+      const remoteID = Skill.ID.make("mcp-approved")
+      const loads: string[] = []
+      yield* skills.bindRemote({
+        descriptors: () => Effect.succeed([]),
+        load: (id) =>
+          Effect.suspend(() => {
+            loads.push(id)
+            return id === remoteID
+              ? Effect.succeed(
+                  Skill.Info.make({
+                    id,
+                    name: Skill.Name.make("Remote"),
+                    path: AbsolutePath.make(Skill.uri(id, "SKILL.md")),
+                    content: "Remote instructions",
+                  }),
+                )
+              : Effect.fail(new Skill.LoadError({ message: "Remote skill is not approved" }))
+          }),
+        readFile: () => Effect.undefined,
+      })
+      expect((yield* skills.get(remoteID))?.content).toBe("Remote instructions")
+      expect(yield* skills.get(Skill.ID.make("mcp-revoked"))).toBeUndefined()
+      expect(loads).toEqual([remoteID, "mcp-revoked"])
+    }).pipe(
+      Effect.provide(
+        AppNodeBuilder.build(LayerNode.group([Skill.node, Config.node, Bus.node]), [
+          Location.node.replace(tempLocationLayer),
+          Config.node.replace(Config.testLayer()),
+        ]),
       ),
     ),
   )

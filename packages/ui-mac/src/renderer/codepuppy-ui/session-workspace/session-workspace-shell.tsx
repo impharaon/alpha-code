@@ -22,6 +22,8 @@ import { t } from "../../i18n"
 import { rovingKey, rovingTabIndex } from "../roving-focus"
 import { topbarTitleHost } from "../shell-chrome-state"
 import { acceptedEngineChannel, type CodePuppyTerminalEngineChannel } from "../session-rail/terminal/terminal-rail-core"
+import { McpAppRail } from "../mcp/mcp-app-rail"
+import { createMcpAppView } from "../mcp/mcp-app-view"
 import { TerminalRailPanel } from "../session-rail/terminal/terminal-rail-panel"
 import { terminalRailAnyRunning } from "../session-rail/terminal/terminal-rail-state"
 import {
@@ -649,6 +651,9 @@ export function SessionWorkspaceShell(props: {
 }) {
   const right = createRightRail(mergeProps(props, { kinds: RAIL_PANELS }))
   const rail = right.rail
+  // An open MCP App view for this session takes the right-rail slot; the rail's panels stay mounted underneath.
+  const mcpView = createMcpAppView(() => props.live.current()?.identity.sessionID)
+  const mcpViewId = createMemo(() => mcpView()?.viewId)
   const reviewCount = () => props.railMeta?.reviewCount?.()
   // Production state path (integration audit Major-2): the panel-published projection is
   // the default truth; railMeta.terminalRunning stays the explicit override channel.
@@ -687,7 +692,16 @@ export function SessionWorkspaceShell(props: {
           </div>
         </section>
       </main>
-      <RightRail state={right} reviewCount={reviewCount} terminalRunning={terminalRunning} />
+      <Show when={mcpViewId()} keyed>
+        {(_viewId) => (
+          <aside class="a-swk-rail-host" data-codepuppy-mcp-rail-host aria-label={t("codepuppy.session.railHost")}>
+            <McpAppRail view={untrack(mcpView)!} />
+          </aside>
+        )}
+      </Show>
+      <div style={{ display: mcpViewId() === undefined ? "contents" : "none" }}>
+        <RightRail state={right} reviewCount={reviewCount} terminalRunning={terminalRunning} />
+      </div>
     </div>
   )
 }

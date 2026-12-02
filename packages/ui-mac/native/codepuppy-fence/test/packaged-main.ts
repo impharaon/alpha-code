@@ -17,6 +17,8 @@ import { loadFenceAddon } from "../../../src/main/process-fence-apply"
 import { renderProcessFenceProfile, resolveEngineRoots } from "../../../src/main/process-fence-profile"
 import { planConfigFence, planCredentialStores } from "../../../src/main/process-fence-plan"
 import { sidecarEgressProxyEnv } from "../../../src/main/sidecar-env"
+import { answerCredentialsMessage } from "../../../src/main/sidecar-credentials"
+import { buildNativeFileSyncReply, parseNativeFileSync } from "../../../src/main/codepuppy-sidecar-messages"
 // R-06:wire 形状只认 sidecar 的协议属主 —— 启动/修订字段改了而这里没跟,PR typecheck 即红(签名运行是否 skip 与此无关)。
 import type { FenceRevisionAck, FenceRevisionCommand, SidecarControlPort, StartCommand } from "../../../src/main/sidecar-protocol"
 import { buildWriteProbeCommand, parseWriteProbeReply } from "../../../src/main/workspace-write-probe"
@@ -94,12 +96,23 @@ async function boot(name: string) {
   const revisions = createFenceRevisionRequester((command) => control.post(command))
   const probes = new Map<number, (outcome: string) => void>()
   let seq = 100_000
+  // The two requests the engine's first configuration load sends to main and waits on (10 s / 20 s without a reply — longer
+  // than the sidecar's 15 s ext-ready deadline): answered as production main answers them. Credentials come from the table
+  // the start command carries; native sources as a host without native-source bindings answers (hub-view.ts).
+  const credentialTable = () => readCredentialTable(credentialLayout({ userDataPath: userData }).tables)
+  const credentialReplies = { table: credentialTable, post: (message: unknown) => child.postMessage(message), respawn: () => { failure ||= "the engine asked main for a credential-change restart" }, log: (line: string) => log.push(`${line}\n`) }
+  const unanswered = new Set<string>()
   child.on("message", (message) => {
     if (revisions.receive(message)) return
     const probe = parseWriteProbeReply(message)
     if (probe) { probes.get(probe.id)?.(probe.outcome); probes.delete(probe.id); return }
-    if (message?.type === "ready") { ready = true; record("engine-ready", { name, pid: child.pid }) }
-    if (message?.type === "error") failure = message.error.message
+    if (answerCredentialsMessage(message, credentialReplies)) return
+    const sync = parseNativeFileSync(message)
+    if (sync) { child.postMessage(buildNativeFileSyncReply(sync.id, { code: "unavailable", message: "native source bindings are unavailable in this host" })); return }
+    if (message?.type === "ready") { ready = true; record("engine-ready", { name, pid: child.pid }); return }
+    if (message?.type === "error") { failure = message.error.message; return }
+    // Anything else main never answered: reported, so a new main-bound request on the start path names itself here.
+    unanswered.add(typeof message?.type === "string" ? message.type : JSON.stringify(Object.keys(message ?? {})))
   })
   child.on("exit", (code) => { exited = code; revisions.close(); record("engine-exit", { name, pid, code }) })
   const port = 40000 + Math.floor(Math.random() * 10000)
@@ -122,7 +135,9 @@ async function boot(name: string) {
   }
   control.post(start)
   await waitFor(() => ready || !!failure || exited !== undefined, `${name} engine ready`, 90_000)
-  assert(ready, `${name}: ${failure || `exit ${exited}`}\n${log.join("").slice(-5000)}`)
+  // The engine's file-watcher lines (multi-line records) would fill the tail; they are dropped from the failure text only.
+  const tail = () => log.join("").split("\n").filter((line) => !/watcher|^\s+(path|type|backend|ignores):|^\s*[{}]\s*$/.test(line)).join("\n").slice(-5000)
+  assert(ready, `${name}: ${failure || `exit ${exited}`}; unanswered main-bound messages: ${JSON.stringify([...unanswered])}\n${tail()}`)
   const api = async (method: string, path: string, body?: unknown) => {
     const response = await fetch(`http://127.0.0.1:${port}${path}`, {
       method, headers: { authorization: engineAuthorization(password), "content-type": "application/json", "x-opencode-directory": encodeURIComponent(A) },
@@ -156,7 +171,7 @@ async function boot(name: string) {
     const command: FenceRevisionCommand = { type: "fence-revision", revision: number, profile: render(granted, newPaths), granted: [...granted, ...newPaths] }
     return revisions.request(command)
   }
-  return { child, launcherNode: launcher.environment.node, A, B, C, root, revise, revision: () => revision, shell, probe, stop, files: () => ({ B: readdirSync(B).sort(), C: readdirSync(C).sort() }) }
+  return { child, launcherNode: launcher.environment.node, unanswered: () => [...unanswered], A, B, C, root, revise, revision: () => revision, shell, probe, stop, files: () => ({ B: readdirSync(B).sort(), C: readdirSync(C).sort() }) }
 }
 
 /** An ACK is exhaustively one of the two protocol shapes; anything else is a protocol drift. */
@@ -238,7 +253,7 @@ async function runGate() {
   const duplicate = await engine.revise([...sampled, engine.C], [], applied)
   assert(outcome(stale) === "failed" && outcome(duplicate) === "failed", `stale revisions must fail: ${JSON.stringify({ stale, duplicate })}`)
   assert(await engine.probe(engine.C) === "denied", "a stale revision must not make C writable")
-  arms.granted = { pid: engine.child.pid, existingPid: existing.pid, files: engine.files(), revision: outcome(granted), stale: [outcome(stale), outcome(duplicate)] }
+  arms.granted = { pid: engine.child.pid, unanswered: engine.unanswered(), existingPid: existing.pid, files: engine.files(), revision: outcome(granted), stale: [outcome(stale), outcome(duplicate)] }
   await engine.stop()
 
   // A new generation starts from its own profile: the previous generation's revision does not carry over.

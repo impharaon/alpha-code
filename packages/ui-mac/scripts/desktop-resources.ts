@@ -31,6 +31,14 @@ export class DesktopResourcesError extends Error {
 
 const posix = (value: string) => value.split(path.sep).join("/")
 
+/** Excluded by the runtime filter. A directory is tested as a parent (`dir/x`) so `**\/tests/**` drops the directory itself,
+ *  not only its files — otherwise an empty excluded directory would still be staged. */
+function runtimeExcluded(filter: Parameters<typeof isRuntimeFileExcluded>[0], source: string, from: string) {
+  const relative = posix(path.relative(source, from))
+  if (isRuntimeFileExcluded(filter, relative)) return true
+  return fs.lstatSync(from).isDirectory() && isRuntimeFileExcluded(filter, `${relative}/x`)
+}
+
 export async function materializeDesktopResources(input: {
   manifest: BundledRuntimeManifest
   target: DesktopTarget
@@ -54,6 +62,12 @@ export async function materializeDesktopResources(input: {
         else absent.push({ id: item.id, source: item.source })
         continue
       }
+      // A required file the runtime filter would drop can never be shipped: always a problem, in either readiness.
+      const filtered = item.requiredFiles.filter((file) => isRuntimeFileExcluded(item.runtimeFiles, posix(file)))
+      if (filtered.length) {
+        problems.push(`runtime-filter-required-file: ${item.id} requires ${filtered.join(", ")}, which its runtime filter excludes`)
+        continue
+      }
       const missing = item.requiredFiles.filter((file) => !fs.existsSync(path.join(source, file)))
       if (missing.length) {
         if (input.readiness === "package") problems.push(`${item.id}: required file(s) missing: ${missing.join(", ")}`)
@@ -66,7 +80,7 @@ export async function materializeDesktopResources(input: {
         force: true,
         verbatimSymlinks: true,
         mode: fs.constants.COPYFILE_FICLONE,
-        filter: (from) => from === source || !isRuntimeFileExcluded(item.runtimeFiles, posix(path.relative(source, from))),
+        filter: (from) => from === source || !runtimeExcluded(item.runtimeFiles, source, from),
       })
       staged.push(item.id)
     }

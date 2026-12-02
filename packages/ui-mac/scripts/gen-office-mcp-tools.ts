@@ -13,7 +13,7 @@ import { officeRuntimeDir } from "./build-office-runtime"
 // 改了 server.py 的工具 schema 或命令模板之后重跑:`bun scripts/gen-office-mcp-tools.ts`。
 // office-mcp-tools-snapshot.test.ts 重新渲染并与测试样本比较,样本过期即红。
 import { createHash } from "node:crypto"
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { GENERATED_INPUTS_DIR } from "../src/shared/desktop-resources"
 
@@ -53,8 +53,10 @@ export function renderOfficeMcpTools(
   ),
 ): string {
   const formats = CODEPUPPY_OFFICE_CONNECTORS.map((connector) => connector.format)
+  // tools_for() imports codepuppy_office (openpyxl / pydantic / excel_mcp): only the built office-runtime can load it, so there is
+  // no PATH fallback. Missing interpreter = the office-runtime build node has not run (#1882 R-04).
   const python = officePythonPath(officeRuntimeDir(process.arch === "arm64" ? "arm64" : "x64"), process.platform)
-  if (!python) throw new Error("gen-office-mcp-tools: python3 is not on PATH (needed to load server.py's tools_for)")
+  if (!existsSync(python)) throw new Error(`gen-office-mcp-tools: the office-runtime interpreter is not built (${python}); run the office-runtime build first`)
   const run = Bun.spawnSync([python, "-I", "-B", "-c", EXPORT_TOOLS, server, ...formats], { stderr: "pipe" })
   if (run.exitCode !== 0)
     throw new Error(`gen-office-mcp-tools: ${python} exited ${run.exitCode}: ${run.stderr.toString()}`)

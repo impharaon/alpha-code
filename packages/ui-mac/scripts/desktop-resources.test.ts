@@ -65,3 +65,12 @@ test("package: every declared resource must exist; a failure publishes nothing a
   expect(existsSync(join(dir, "native", "runtime", "build", "tests", "t.py"))).toBe(true)
   expect(existsSync(join(assembly.resourcesRoot, "out"))).toBe(false)
 })
+
+test("a required file the runtime filter excludes is refused in either readiness (it could never ship)", async () => {
+  const dir = packageDir()
+  const conflicting: BundledRuntimeManifest = { builds: [], resources: [resource({ id: "office-mcp", source: "resources/office-mcp", destination: "office-mcp", requiredFiles: ["server.py"], runtimeFiles: { exclude: ["**/*.py"] } })] }
+  for (const readiness of ["development", "package"] as const) {
+    const error = await materializeDesktopResources({ manifest: conflicting, target: mac, packageDir: dir, readiness }).catch((caught) => caught)
+    expect((error as Error).message).toContain("runtime-filter-required-file: office-mcp requires server.py")
+  }
+})

@@ -132,9 +132,9 @@ const getBase = (appId: string): Configuration => ({
   // `#1669`:引擎原生资源整棵解包,afterPack 核对包里的落点(scripts/target-arch.ts 的 checkPackagedEngineAssets)。
   asarUnpack: [...macMappings.asarUnpack],
   extraResources: commonResources,
-  // C27:Electron fuses 纵深防御。RunAsNode/NODE_OPTIONS/inspect 三个注入原语全关(全仓无
-  // ELECTRON_RUN_AS_NODE 用法,sidecar 走 utilityProcess 不受影响;preload 的 install-cli 为无
-  // handler 死通道);asar 完整性校验开启(mac 打包时 electron-builder 自动计算 integrity)。
+  // C27:Electron fuses 纵深防御。RunAsNode/NODE_OPTIONS/inspect 三个注入原语全关(sidecar 走 utilityProcess
+  // 不受影响;引擎围栏派生的 Node 子进程跑核对过的随包 Node,不靠 ELECTRON_RUN_AS_NODE,#1891;preload 的
+  // install-cli 为无 handler 死通道);asar 完整性校验开启(mac 打包时 electron-builder 自动计算 integrity)。
   electronFuses: {
     runAsNode: false,
     enableNodeOptionsEnvironmentVariable: false,

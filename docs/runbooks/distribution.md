@@ -289,7 +289,7 @@ Word / Excel / PowerPoint / PDF 四个文档工具的命令是 `<Resources>/offi
 [../contracts/desktop-release-manifest.md](../contracts/desktop-release-manifest.md) §5–6。
 
 ## 5. 硬化面(C27/C24,2026-07-04,S11 T6/T7)
-- **Electron fuses**(`electron-builder.config.ts` electronFuses):`RunAsNode` / `NODE_OPTIONS` / node-inspect 三注入原语关闭;`EmbeddedAsarIntegrityValidation` + `OnlyLoadAppFromAsar` + `CookieEncryption` 开启。sidecar 走 utilityProcess 不受影响;全仓无 `ELECTRON_RUN_AS_NODE` 用法。
+- **Electron fuses**(`electron-builder.config.ts` electronFuses):`RunAsNode` / `NODE_OPTIONS` / node-inspect 三注入原语关闭;`EmbeddedAsarIntegrityValidation` + `OnlyLoadAppFromAsar` + `CookieEncryption` 开启。sidecar 走 utilityProcess 不受影响。`RunAsNode` 关闭后 Electron helper 在打包态永远不是 Node(#1891):引擎围栏派生的 Node 子进程(fork、写探针、围栏文件工作进程)一律跑随包的 `connector-launchers/node/bin/node`,这份 Node 在本代 fork 前已按 `runtime.json` 逐字节核对 SHA-256,核不过 main 拒绝 fork;它读不了 `app.asar`,所以文件工作进程 `out/main/execution-file-worker.js` 自包含、解包在 `app.asar.unpacked`(afterPack 与 packaging gate 核对)。`ELECTRON_RUN_AS_NODE` 只剩未打包 dev 树里没有这份 Node 时的回退(dev Electron 的 fuse 未关)与测试夹具。
 - **entitlements 收紧**(`resources/entitlements.plist`):移除 `disable-executable-page-protection`、`allow-dyld-environment-variables`、`disable-library-validation`(dylib 注入组合);保留 `allow-jit`/`allow-unsigned-executable-memory`(V8)+ `audio-input`。**若签名包 native 模块(node-pty/ghostty)加载失败 → 仅回补 `disable-library-validation` 一项并在此记账。**
 - **打包态 CSP + 回环-only CORS**(C24,`renderer-security.ts`):没有环境逃生门(#1850)。打包态同样不读其它开发开关(界面地址 `ELECTRON_RENDERER_URL`、截图 `CODEPUPPY_SHOT*`、目录短路 `CODEPUPPY_OPEN_DIR`)、不开 9222 远程调试端口(`env-injection-guard.ts`);要在打包版上用 CDP,启动时直接传 Chromium 的 `--remote-debugging-port`。
 - **引擎进程围栏**(REQ-159 `#1321`,2026-09-09):引擎 sidecar 在 import 引擎前用自己的 N-API 模块

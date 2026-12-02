@@ -2,9 +2,14 @@ import { resolveEngineStoragePaths } from "../../../src/main/engine-paths"
 // G0 main harness. It replaces only a generated main entry before packaging/signing.
 // All sidecars below execute the packaged production sidecar.js, not a test engine substitute.
 import { app, utilityProcess } from "electron"
+import { execFileSync } from "node:child_process"
 import { mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync, existsSync } from "node:fs"
 import { join } from "node:path"
 import { buildCodePuppyBootstrap } from "../../../src/main/codepuppy-bootstrap-build"
+import { forkLauncherAuthority } from "../../../src/main/connector-launch-generation"
+import { defaultDesktopResourceSource, forkDesktopResources } from "../../../src/main/fork-desktop-resources"
+import { readPinnedFiles } from "../../../src/main/pinned-files"
+import { desktopResourcesRequired } from "../../../src/shared/desktop-resources"
 import { credentialLayout, readCredentialTable } from "../../../src/main/codepuppy-secret-files"
 import { engineAuthorization } from "../../../src/main/engine-authorization"
 import { createFenceRevisionRequester } from "../../../src/main/execution-fence-revision"
@@ -67,9 +72,17 @@ async function boot(name: string) {
   ).configFence
   // The production renderer; a revision re-renders the same inputs with the granted directories / new paths added.
   const render = (workspaces: readonly string[], newPaths: readonly string[] = []) => renderProcessFenceProfile({ workspaces: [A, ...workspaces], newPaths: [...newPaths], codepuppyGlobalRoot: globalRoot, userDataPath: userData, stateHome: env.XDG_STATE_HOME, roots, egressProxyPort: 59999, configFence, homebrewFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: userData }).fence, { realpath: (path) => realpathSync.native(path) }) })
+  const log: string[] = []
+  // #1891: spawnLocalServer's launcher authority for a packaged app (required, every bundled byte verified before the document
+  // carries it). The sidecar's fence runs each sandboxed Node child — its file worker included — on this Node: runAsNode is off.
+  const resourceSource = defaultDesktopResourceSource({ packaged: true })
+  const launcher = await forkLauncherAuthority({
+    userData: realpathSync(userData), resources: forkDesktopResources(resourceSource), required: desktopResourcesRequired(resourceSource),
+    pins: readPinnedFiles(), packageManagerEnv: {}, log: (line) => log.push(line),
+  })
+  assert(launcher, `${name}: a packaged fork must carry the verified bundled Node launcher`)
   const child = utilityProcess.fork(join(app.getAppPath(), "out/main/sidecar.js"), [], { cwd: A, env, stdio: "pipe" })
   children.push(child)
-  const log: string[] = []
   child.stdout?.on("data", (chunk) => log.push(String(chunk)))
   child.stderr?.on("data", (chunk) => log.push(String(chunk)))
   let ready = false
@@ -104,6 +117,7 @@ async function boot(name: string) {
       factorySkillDirs: [], env: { CODEPUPPY_JSONC_TRUTH_DISABLE: "1", CODEPUPPY_MODELS_DISABLE: "1", OPENCODE_ENABLE_FILEWATCH: "0" }, log: (line) => log.push(line),
       // Each boot is its own engine generation, numbered by main as spawnLocalServer does (options.generation).
       sidecarGeneration: ++generations,
+      launchers: launcher.environment,
     }),
   }
   control.post(start)
@@ -142,7 +156,7 @@ async function boot(name: string) {
     const command: FenceRevisionCommand = { type: "fence-revision", revision: number, profile: render(granted, newPaths), granted: [...granted, ...newPaths] }
     return revisions.request(command)
   }
-  return { child, A, B, C, root, revise, revision: () => revision, shell, probe, stop, files: () => ({ B: readdirSync(B).sort(), C: readdirSync(C).sort() }) }
+  return { child, launcherNode: launcher.environment.node, A, B, C, root, revise, revision: () => revision, shell, probe, stop, files: () => ({ B: readdirSync(B).sort(), C: readdirSync(C).sort() }) }
 }
 
 /** An ACK is exhaustively one of the two protocol shapes; anything else is a protocol drift. */
@@ -183,6 +197,11 @@ async function runGate() {
   // ADR-051 Plan B: a revision swaps in a new file worker and updates the spawn floor; children started before it keep the
   // profile they were spawned under, so the existing child's B write stays refused while the new child's lands.
   const engine = await boot("granted")
+  // #1891: the engine's file worker is a bundled-Node process (sandbox-exec execs it) on the worker unpacked from app.asar.
+  const fileWorkers = execFileSync("/bin/ps", ["-A", "-ww", "-o", "ppid=,command="], { encoding: "utf8" }).split("\n").map((line) => line.trim())
+    .filter((line) => line.startsWith(`${engine.child.pid} `) && line.includes("execution-file-worker.js")).map((line) => line.slice(line.indexOf(" ") + 1))
+  report.fileWorker = { node: engine.launcherNode, commands: fileWorkers }
+  assert(fileWorkers.length > 0 && fileWorkers.every((command) => command.startsWith(`${engine.launcherNode} `) && command.includes(".asar.unpacked/out/main/execution-file-worker.js")), `file worker must run on the bundled Node: ${JSON.stringify(report.fileWorker)}`)
   assert(await engine.probe(engine.B) === "denied", "B must be denied before the revision")
   assert(await engine.probe(engine.C) === "denied", "C must be denied before the revision")
   const existing = await startExisting(engine)

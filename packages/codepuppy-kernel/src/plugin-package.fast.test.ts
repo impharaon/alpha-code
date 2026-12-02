@@ -20,14 +20,21 @@ function samplePackage(entry: Record<string, unknown>, secret?: string) {
     secrets: secret ? [{ id: secret, componentId: "sample", label: secret, targets: [] }] : [] }
 }
 
+// Frozen KR=4 L3 command; v1 remains the signed catalog sample above.
+const dbhubV2 = { kind: "mcp", transport: "stdio", officialRecipe: "dbhub-readonly-v2",
+  command: [[{ binding: "bundledNode" }], [{ binding: "pluginRoot" }, "/dist/dbhub-stdio.mjs"], ["--transport"], ["stdio"]], environment: {} }
+const dbhubV1 = { kind: "mcp", transport: "stdio", officialRecipe: samples.dbhub.behavior.officialRecipe,
+  command: samples.dbhub.behavior.command.map(token => [token]), environment: samples.dbhub.behavior.environment }
+
 test("official MCP recipes decode and reject tampered definitions and secret requirements", () => {
-  const dbhub = { kind: "mcp", transport: "stdio", officialRecipe: samples.dbhub.behavior.officialRecipe,
-    command: samples.dbhub.behavior.command, environment: samples.dbhub.behavior.environment }
+  const dbhub = dbhubV2
   const github = { kind: "mcp", transport: "http", officialRecipe: samples.github.behavior.officialRecipe,
     url: [samples.github.behavior.url], oauth: false,
     headers: { Authorization: ["Bearer ", { secret: "GITHUB_PERSONAL_ACCESS_TOKEN" }],
       "X-MCP-Toolsets": [samples.github.behavior.headersTemplate["X-MCP-Toolsets"]],
       "X-MCP-Readonly": [samples.github.behavior.headersTemplate["X-MCP-Readonly"]] } }
+  expect(decodePluginPackageV2(samplePackage(dbhubV1, "DSN")).ok).toBe(true)
+  expect(codes(samplePackage({ ...dbhubV1, command: dbhubV2.command }, "DSN"))).toContain("schema")
   expect(decodePluginPackageV2(samplePackage(dbhub, "DSN")).ok).toBe(true)
   for (const transport of ["http", "sse"]) for (const oauth of [false, undefined])
     expect(decodePluginPackageV2(samplePackage({ ...github, transport, oauth }, "GITHUB_PERSONAL_ACCESS_TOKEN")).ok).toBe(true)
@@ -50,10 +57,10 @@ test("official MCP recipes decode and reject tampered definitions and secret req
     ...Object.keys(github.headers).map(key => ({ ...github, headers: { ...github.headers, [key]: ["tampered"] } })),
     { ...github, headers: { ...github.headers, Authorization: ["Bearer ", { secret: "OTHER" }] } },
   ]) expect(codes(samplePackage(entry, "GITHUB_PERSONAL_ACCESS_TOKEN"))).toContain("schema")
-  for (const entry of [dbhub, github]) {
+  for (const entry of [dbhubV1, dbhub, github]) {
     expect(codes(samplePackage(entry))).toContain("schema")
     expect(codes(samplePackage(entry, "OTHER"))).toContain("schema")
-    const value = samplePackage(entry, entry === dbhub ? "DSN" : "GITHUB_PERSONAL_ACCESS_TOKEN")
+    const value = samplePackage(entry, entry === github ? "GITHUB_PERSONAL_ACCESS_TOKEN" : "DSN")
     expect(codes({ ...value, secrets: [...value.secrets, { id: "OTHER", componentId: "sample", label: "Other", targets: [] }] })).toContain("schema")
     expect(codes({ ...value, secrets: value.secrets.map(secret => ({ ...secret, componentId: "unrelated" })) })).toContain("schema")
   }
@@ -71,8 +78,7 @@ test.each([
   { transport: "sse", field: "timeouts", value: { catalogMs: 1000 } },
 ])("official $transport recipe rejects extra $field", ({ transport, field, value }) => {
   const entry = transport === "stdio"
-    ? { kind: "mcp", transport, officialRecipe: samples.dbhub.behavior.officialRecipe,
-      command: samples.dbhub.behavior.command, environment: samples.dbhub.behavior.environment }
+    ? dbhubV2
     : { kind: "mcp", transport, officialRecipe: samples.github.behavior.officialRecipe, url: [samples.github.behavior.url],
       headers: { Authorization: ["Bearer ", { secret: "GITHUB_PERSONAL_ACCESS_TOKEN" }],
         "X-MCP-Toolsets": [samples.github.behavior.headersTemplate["X-MCP-Toolsets"]],
@@ -249,11 +255,11 @@ test.each(["bundledNode", "bundledOfficePython", "appResources", "firstPartyCach
   for (const rejected of [bound, { ...bundled, ownership: { ...bundled.ownership, distributed: "third-party" } },
     { ...bundled, ownership: { ...bundled.ownership, supportTier: "community" } }])
     expect(decodePluginPackageV2(rejected)).toMatchObject({ ok: false, errors: [{ code: "schema", path: "/entries/0/instruction/0/environment/default/0/binding", detail: "Privileged host runtime binding requires a first-party package" }] })
+  expect(renderPluginText([{ binding }], { pluginRoot: "/plugin", projectDir: "/project" })).toBe("${" + binding + "}")
   const interpreter = binding === "bundledNode" || binding === "bundledOfficePython"
   for (const placed of [firstParty, { ...bundled, provider: value.provider }, { ...bundled, source: value.source }])
     expect(decodePluginPackageV2(placed).ok).toBe(interpreter)
-  const official = samplePackage({ kind: "mcp", transport: "stdio", officialRecipe: samples.dbhub.behavior.officialRecipe,
-    command: samples.dbhub.behavior.command, environment: {} }, "DSN")
+  const official = samplePackage(dbhubV2, "DSN")
   const withRecipe = { ...bound, entries: [...bound.entries, ...official.entries], secrets: official.secrets }
   expect(decodePluginPackageV2(withRecipe).ok).toBe(interpreter)
   expect(decodePluginPackageV2({ ...withRecipe, provider: bundled.provider, source: bundled.source }).ok).toBe(true)
@@ -307,18 +313,17 @@ test("requiredKernelRevision computes the feature minimum independently of decla
   expect(KERNEL_REVISION).toBe(4)
   expect(requiredKernelRevision(value)).toBe(1)
   expect(requiredKernelRevision({ ...value, requires: { kernelRevision: 99 } })).toBe(1)
-  const dbhub = { kind: "mcp", transport: "stdio", officialRecipe: samples.dbhub.behavior.officialRecipe,
-    command: samples.dbhub.behavior.command, environment: samples.dbhub.behavior.environment }
+  const dbhub = dbhubV2
   const github = { kind: "mcp", transport: "http", officialRecipe: samples.github.behavior.officialRecipe,
     url: [samples.github.behavior.url], headers: { Authorization: ["Bearer ", { secret: "GITHUB_PERSONAL_ACCESS_TOKEN" }],
       "X-MCP-Toolsets": [samples.github.behavior.headersTemplate["X-MCP-Toolsets"]],
       "X-MCP-Readonly": [samples.github.behavior.headersTemplate["X-MCP-Readonly"]] } }
-  for (const sample of [samplePackage(dbhub, "DSN"), samplePackage(github, "GITHUB_PERSONAL_ACCESS_TOKEN"),
+  for (const sample of [samplePackage(dbhubV1, "DSN"), samplePackage(dbhub, "DSN"), samplePackage(github, "GITHUB_PERSONAL_ACCESS_TOKEN"),
     samplePackage({ kind: "cloud", behavior: samples.image }), ...samples.legacy.map(entry => samplePackage({ ...entry, kind: "cloud" }))]) {
     const decoded = decodePluginPackageV2(sample)
     expect(decoded.ok).toBe(true)
     if (!decoded.ok) throw Error("Expected valid feature fixture")
-    const revision = decoded.value.entries.some(entry => entry.kind === "mcp" && entry.transport === "stdio") ? 4 : 2
+    const revision = decoded.value.entries.some(entry => entry.kind === "mcp" && entry.officialRecipe === "dbhub-readonly-v2") ? 4 : 2
     expect(requiredKernelRevision(decoded.value)).toBe(revision)
     expect(requiredKernelRevision({ ...decoded.value, presentation: {} })).toBe(revision === 4 ? 4 : 3)
   }
@@ -326,6 +331,7 @@ test("requiredKernelRevision computes the feature minimum independently of decla
   expect(ordinary.ok).toBe(true)
   if (!ordinary.ok) throw Error("Expected ordinary MCP fixture")
   expect(requiredKernelRevision(ordinary.value)).toBe(1)
+  expect(requiredKernelRevision({ ...ordinary.value, entries: ordinary.value.entries.map(entry => ({ ...entry, officialRecipe: "dbhub-readonly-v2" as const })) })).toBe(4)
   expect(requiredKernelRevision({ ...value, presentation: {} })).toBe(3)
   expect(requiredKernelRevision({ ...value, presentation: { displayName: "GitHub（官方，只读）" } })).toBe(3)
 })

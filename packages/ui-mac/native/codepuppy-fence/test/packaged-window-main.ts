@@ -89,6 +89,10 @@ const env = initCodePuppyEnvironment({
   baseRoot: join(root, "state"),
   homeDir: home,
 })
+// Environment selection is pure (codepuppy-environment.ts); production main's first engine writes create U/state/engine because U is
+// also the engine's userData. Here the engine writes under engineData, so this root is made the way the layer owner would — the ext
+// refuses to activate on a global root whose identity it cannot confirm (#1875 layout).
+mkdirSync(env.mutableRoot, { recursive: true, mode: 0o700 })
 const truthPath = join(userData, "workspace-truth.json")
 writeWorkspaceTruth(truthPath, [A], { writeLayerFile })
 const eligibility = {

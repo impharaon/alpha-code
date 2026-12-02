@@ -17,7 +17,11 @@ export type KernelDistributionPin = {
 const root = resolve(import.meta.dir, "../packages/codepuppy-kernel")
 
 /** Fixed ustar metadata and gzip header make identical inputs produce identical vendored bytes. */
-export async function buildKernelTarball(outputPath?: string): Promise<string> {
+export async function buildKernelTarball(outputPath?: string, options: { allowDirty?: boolean } = {}): Promise<string> {
+  if (!options.allowDirty) {
+    const status = Bun.spawnSync(["git", "status", "--porcelain"], { cwd: root })
+    if (status.exitCode !== 0 || status.stdout.length > 0) throw new Error("Kernel distribution requires a clean working tree")
+  }
   const commit = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: root })
   const alphaCodeCommit = commit.stdout.toString().trim()
   if (commit.exitCode !== 0 || !/^[a-f0-9]{40}$/.test(alphaCodeCommit)) throw new Error("Kernel distribution requires a 40-hex alpha-code commit")

@@ -303,6 +303,21 @@ export function openPackagesStore(input: {
     return result
   }
 
+  /**
+   * Row-only ledger writes with no files, staging or projections (MCP skill consents, §4.8).
+   * Serialized on the same queue as mutate so they never interleave; deliberately no tx_log row.
+   */
+  function write<T>(fn: (db: Writer) => T): Promise<T> {
+    if (!accepting) return Promise.reject(new PackagesStoreError("closed", "Extension database is closing"))
+    try { requireOpen() } catch (cause) { return Promise.reject(cause) }
+    pending++
+    const result = queue.then(() => {
+      try { return transaction(() => fn(db)) } catch (cause) { throw storeError(cause) } finally { secureDatabaseFiles() }
+    })
+    queue = result.then(() => { pending-- }, () => { pending-- })
+    return result
+  }
+
   function close(): Promise<void> {
     accepting = false
     closing ??= queue.then(() => {
@@ -312,7 +327,7 @@ export function openPackagesStore(input: {
     return closing
   }
 
-  return { mutate, read, recover, close }
+  return { mutate, write, read, recover, close }
 }
 
 function assertLedgerInvariants(db: Writer) {

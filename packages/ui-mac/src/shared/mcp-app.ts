@@ -1,0 +1,25 @@
+// MCP 2026 design §4.5: typed shapes for the isolated MCP App view. One fixed boot-registered scheme.
+export const MCP_APP_SCHEME = "codepuppy-mcp-app"
+export type McpAppOrigin = `codepuppy-mcp-app://${string}`
+export type HttpsOrigin = `https://${string}`
+export type McpAppNetworkPolicy = {
+  shellOrigin: McpAppOrigin
+  appOrigin: McpAppOrigin
+  connectOrigins: readonly HttpsOrigin[]
+  resourceOrigins: readonly HttpsOrigin[]
+}
+export type McpViewOwner = { serverKey: string; sessionID: string; toolCallID: string }
+export type McpViewNotice = { reason: "external-link-blocked" | "request-denied"; message: string }
+export type McpViewState = {
+  viewId: string
+  owner: McpViewOwner
+  resourceUri: `ui://${string}`
+  title: string
+  serverName: string
+  status: "open" | "closed"
+  notice?: McpViewNotice
+}
+export type McpViewBounds = { x: number; y: number; width: number; height: number }
+export type McpViewReply =
+  | { ok: true; viewId: string; view: McpViewState }
+  | { ok: false; reason: "invalid-resource" | "connection-closed" | "view-closed" | "denied" }

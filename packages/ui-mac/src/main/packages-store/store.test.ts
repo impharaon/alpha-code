@@ -455,6 +455,17 @@ test("a new ledger gets every migration step at once; a version-one ledger upgra
   expect(again.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
 })
 
+test("row-only writes are serialized and transactional without a tx_log row", async () => {
+  const f = fixture()
+  await f.store.write(db => db.prepare("INSERT INTO mcp_skill_consents VALUES ('global', '', 's', 'u', ?, 'now')").run("a".repeat(64)))
+  await expect(f.store.write(db => {
+    db.prepare("DELETE FROM mcp_skill_consents").run()
+    db.prepare("INSERT INTO mcp_skill_consents VALUES ('global', '', 's', 'u', 'bad', 'now')").run()
+  })).rejects.toBeInstanceOf(PackagesStoreError)
+  expect(f.store.read(db => db.prepare("SELECT COUNT(*) AS n FROM mcp_skill_consents").get()?.n)).toBe(1)
+  expect(f.store.read(db => db.prepare("SELECT COUNT(*) AS n FROM tx_log").get()?.n)).toBe(0)
+})
+
 test("canonical updates replace the component set atomically and collect only the departing content tree", async () => {
   const f = fixture()
   // Unit layer: controlled revisions of the pinned upstream feature-dev capture used above.

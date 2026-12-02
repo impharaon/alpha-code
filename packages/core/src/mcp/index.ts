@@ -44,6 +44,7 @@ import { McpConnection } from "./connection.js"
 import { McpPool } from "./pool.js"
 import { McpResources } from "./resources.js"
 import { McpSkills } from "./skills.js" // codepuppy(#1885)
+import { McpTasks } from "./tasks.js" // codepuppy(#1885)
 import { Skill } from "../skill.js" // codepuppy(#1885)
 import type { McpSkill } from "@opencode/util/codepuppy-skill-consent" // codepuppy(#1885)
 // codepuppy(#1563, #1564, #1565, ADR-041) ── Code Puppy's startup rules, named causes, bundled declarations, refused name collisions.
@@ -215,6 +216,8 @@ export interface Interface extends State.Transformable<Editor> {
     readonly name: string
     readonly args?: Record<string, unknown>
     readonly sessionID?: Session.ID
+    /** codepuppy(#1885): the tool call a background task is filed under (TaskOwner), fixed when the task is created. */
+    readonly owner?: { readonly messageID: string; readonly toolCallID: string }
   }, progress?: (update: ToolCallProgress) => Promise<void>, preparation?: PinnedFilesCallPreparation) => Effect.Effect<ToolResult, NotFoundError | ToolCallError> // codepuppy(#1775, #1760): callbacks stay outside request data
   readonly instructions: () => Effect.Effect<ServerInstructions[]>
   readonly prompts: () => Effect.Effect<Prompt[]>
@@ -246,6 +249,8 @@ export interface Interface extends State.Transformable<Editor> {
     },
     signal?: AbortSignal,
   ) => Effect.Effect<ResourceWatchHandle, Error>
+  /** codepuppy(#1885): background MCP tasks of this Location (cards read, answer and cancel them here). */
+  readonly tasks?: McpTasks.McpTaskTracker
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/MCP") {}
@@ -547,6 +552,73 @@ export const layer = (options?: Options) =>
           return yield* Effect.try(() => answer(after))
         }),
       }
+
+      // codepuppy(#1885) ── MCP Tasks (DESIGN-mcp-2026-extensions §4.4): a tools/call the server took as a background task
+      // returns its receipt at once. The tracker follows the task on the connection that created it, routes its input
+      // requests through the elicitation entry above with the owner fixed at creation, and records the first terminal
+      // status on the session as a durable synthetic message (no new event definition, ADR-054).
+      const taskClients = new Map<string, () => McpClient.Connection | undefined>()
+      const taskKey = (owner: Pick<McpTasks.TaskOwner, "serverKey" | "taskId">) => JSON.stringify([owner.serverKey, owner.taskId])
+      const taskServers = new Map<string, string>()
+      const tasks = McpTasks.makeTracker({
+        wire: (tracking) => {
+          const client = taskClients.get(taskKey(tracking.owner))?.()
+          return client?.supportsTasks ? client.tasks : undefined
+        },
+        elicit: async ({ server, params, owner, signal }) => {
+          const { parseElicitationParams } = await import("./client.js")
+          const parsed = parseElicitationParams(params)
+          if (!parsed.success) throw new McpTasks.InputProtocolError(`The server sent an invalid input request: ${parsed.error.message}`)
+          return runPromise(elicitation.create({ server, params: parsed.data, signal, owner: { sessionID: owner.sessionID as Session.ID } }))
+        },
+        finished: (event) =>
+          runPromise(
+            bus.publish(SessionEvent.Synthetic, {
+              sessionID: event.owner.sessionID as Session.ID,
+              text: McpTasks.finishedText(event, taskServers.get(taskKey(event.owner)) ?? event.owner.serverKey),
+              description: "MCP background task finished",
+              metadata: { codepuppyMcpTaskFinished: event },
+            }).pipe(Effect.asVoid),
+          ),
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(() => tasks.close()))
+      const taskReceipt = (
+        input: { readonly server: ServerName; readonly tool: string; readonly sessionID?: Session.ID; readonly owner?: { readonly messageID: string; readonly toolCallID: string } },
+        result: ToolResult,
+        serverKey: Effect.Effect<string>,
+        client: () => McpClient.Connection | undefined,
+      ) =>
+        Effect.gen(function* () {
+          const task = result.task
+          if (!task) return result
+          if (!input.sessionID)
+            return yield* new ToolCallError({
+              server: input.server,
+              tool: input.tool,
+              message: `MCP tool "${input.tool}" on server "${input.server}" started background task ${task.taskId}, which can only be followed from a session.`,
+            })
+          const owner: McpTasks.TaskOwner = {
+            serverKey: yield* serverKey,
+            taskId: task.taskId,
+            sessionID: input.sessionID,
+            messageID: input.owner?.messageID ?? "",
+            toolCallID: input.owner?.toolCallID ?? "",
+          }
+          taskClients.set(taskKey(owner), client)
+          taskServers.set(taskKey(owner), input.server)
+          yield* Effect.promise(() => tasks.track(owner, task, { title: input.tool, serverName: input.server }))
+          const receipt: ToolResult = {
+            isError: false,
+            content: [
+              {
+                type: "text",
+                text: `MCP tool "${input.tool}" on server "${input.server}" started background task ${task.taskId} (status: ${task.status}). It keeps running after this call; its result is added to this conversation when it ends. Do not call the tool again for the same work.`,
+              },
+            ],
+          }
+          return receipt
+        })
+      // codepuppy ── end
 
       const sessionConnection = (sessionID: Session.ID, server: ServerName, entry: ServerEntry) => {
         const connections = sessionConnections.get(sessionID) ?? new Map<ServerName, { entry: ServerEntry; connection: McpConnection.Connection; failure?: McpConnection.Failure }>()
@@ -1236,8 +1308,12 @@ export const layer = (options?: Options) =>
           // An attached client owns the tools it lists, even when a configured server shares its name, and
           // owns its name outright when no configured server has it.
           const client = attached.get(server)?.at(-1)
+          const receiptInput = { server, tool: input.name, ...(input.sessionID ? { sessionID: input.sessionID } : {}), ...(input.owner ? { owner: input.owner } : {}) } // codepuppy(#1885)
           if (client && (client.tools.some((tool) => tool.name === input.name) || !entries.has(server)))
-            return yield* call(client.client).pipe(failed("client"))
+            return yield* call(client.client).pipe(
+              failed("client"),
+              Effect.flatMap((result) => taskReceipt(receiptInput, result, Effect.succeed(McpSkills.serverKey(["attached", server])), () => client.client)), // codepuppy(#1885)
+            )
           // codepuppy(#1565): a call planned against the bundled declaration waits for this server's own attempt, and
           // runs only if the connection lists the declared definition; otherwise it fails and the declaration is dropped.
           const planned = entries.get(server)
@@ -1289,6 +1365,8 @@ export const layer = (options?: Options) =>
               const live = connection.tools?.find((tool) => tool.name === input.name)
               return live && sameTool(basis, live) ? call(currentClient) : Effect.fail(changed)
             })
+          // codepuppy(#1885): a background task follows the connection that created it (a session-owned one when it was).
+          const follow = connection === target.entry.connection ? () => target.entry.connection.client : () => connection.client
           return yield* connection.recovering(activeClient, send).pipe(
             // codepuppy(I-01): the server wants a login again (a step-up challenge, or a token it no longer accepts). The
             // connection cannot sign in on its own, so the server shows needs_auth until the user does.
@@ -1303,6 +1381,7 @@ export const layer = (options?: Options) =>
               (error): error is Error => !(error instanceof ToolCallError),
               (error) => failed("server")(Effect.fail(error)),
             ),
+            Effect.flatMap((result) => taskReceipt(receiptInput, result, skillServerKey(target.entry), follow)), // codepuppy(#1885)
           )
           // codepuppy ── end
         }),
@@ -1360,6 +1439,7 @@ export const layer = (options?: Options) =>
           if (!result) return undefined
           return toResourceContent(name, input.uri, result)
         }),
+        tasks, // codepuppy(#1885)
         complete: Effect.fn("MCP.complete")(function* (input, signal) {
           const name = ServerName.make(input.server)
           const target = yield* connected(name)

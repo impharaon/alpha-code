@@ -64,6 +64,7 @@ import type { Session } from "@opencode/schema/session"
 import { isRecord } from "@opencode/util/record"
 import { McpResources } from "./resources.js"
 import { McpSkills } from "./skills.js"
+import { McpTasks } from "./tasks.js"
 import { McpStdio } from "./stdio.js"
 import { classifyStartFailure } from "./codepuppy-startup.js" // codepuppy(#1563)
 import { isCodepuppyFailureCode, parseFailureCode, withFailureCode, EGRESS_DIAL_FAILURE_STATUS, PLUGIN_MCP_SERVICE_UNAVAILABLE } from "@opencode/schema/codepuppy-net-failure" // codepuppy(#1564)
@@ -184,6 +185,8 @@ export interface CallToolResult {
   readonly isError: boolean
   readonly structured?: unknown
   readonly content: ReadonlyArray<CallToolContent>
+  /** codepuppy(#1885): the server took the call as a background task (`resultType:"task"`); content is empty. */
+  readonly task?: McpTasks.TaskHead
 }
 
 // codepuppy(I-01): the SDK's standard string schema strips JSON Schema pattern. Its custom-handler seam preserves
@@ -199,6 +202,8 @@ const elicitationParams = z.union([elicitationFormParams, ElicitRequestURLParams
 })])
 export type ElicitationFormParams = z.infer<typeof elicitationFormParams>
 export type ElicitationParams = z.infer<typeof elicitationParams>
+/** codepuppy(#1885): a task's `input_required` elicitation goes through the same parameter checks as a live request. */
+export const parseElicitationParams = (value: unknown) => elicitationParams.safeParse(value)
 export type ElicitationResult = ElicitResult
 export type ElicitationOwner = { readonly sessionID: Session.ID } | { readonly ambiguous: true }
 
@@ -248,6 +253,9 @@ export interface Connection {
   /** One `skills/list` page; metadata and manifests only, never skill bodies. */
   readonly listSkills: (input: { readonly cursor?: string }) => Effect.Effect<McpSkills.ListSkillsResult, Error>
   readonly getSkill: (input: { readonly uri: string }) => Effect.Effect<McpSkills.GetSkillResult, Error>
+  /** codepuppy(#1885): the server negotiated MCP Tasks on a modern connection. */
+  readonly supportsTasks: boolean
+  readonly tasks: McpTasks.TaskWire
   readonly tools: () => Effect.Effect<Tool[], Error>
   readonly prompts: () => Effect.Effect<Prompt[], Error>
   readonly resources: () => Effect.Effect<Resource[], Error>
@@ -393,7 +401,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
           ...(options.managedFirstParty?.declaration.recipe?.length ? { experimental: { "codepuppy/pinned-files": {} } } : {}),
           ...(elicitation ? { elicitation: { form: {}, url: {} } } : {}),
           // codepuppy(#1885): Skills over MCP is a modern-era extension; legacy `initialize` drops it below.
-          extensions: { [McpSkills.EXTENSION]: {} },
+          extensions: { [McpSkills.EXTENSION]: {}, [McpTasks.EXTENSION]: {} },
         },
         versionNegotiation: negotiation(protocol),
         listChanged: {
@@ -561,6 +569,11 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     const supportsCompletions = Boolean(client.getServerCapabilities()?.completions)
     const supportsResourceSubscriptions = client.getServerCapabilities()?.resources?.subscribe === true
     const supportsSkills = modern && isRecord(client.getServerCapabilities()?.extensions?.[McpSkills.EXTENSION])
+    const supportsTasks = modern && isRecord(client.getServerCapabilities()?.extensions?.[McpTasks.EXTENSION])
+    // The SDK transport derives the routing headers (Mcp-Method, and Mcp-Name from params.taskId with its own
+    // encoding) from the request body for tasks/get, tasks/update and tasks/cancel; callers cannot set them.
+    const taskRequest = <S extends z.ZodType>(method: string, params: Record<string, unknown> & { taskId: string }, schema: S, signal?: AbortSignal) =>
+      client.request({ method, params }, schema, { ...catalog, ...(signal ? { signal } : {}) })
     const updatedListeners = resourceUpdated.get(client) ?? new Set<(uri: string) => void>()
     const reopenedListeners = new Set<(uris: ReadonlyArray<string>) => void>()
     const subscriptionChannel = McpResources.makeSubscriptionChannel({
@@ -634,6 +647,13 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
       supportsCompletions,
       supportsResourceSubscriptions,
       supportsSkills,
+      supportsTasks,
+      tasks: {
+        get: (taskId, signal) => taskRequest("tasks/get", { taskId }, McpTasks.GetTaskResultSchema, signal),
+        update: (taskId, inputResponses) =>
+          taskRequest("tasks/update", { taskId, inputResponses }, McpTasks.TaskAckSchema).then(() => undefined),
+        cancel: (taskId) => taskRequest("tasks/cancel", { taskId }, McpTasks.TaskAckSchema).then(() => undefined),
+      },
       listSkills: (input) =>
         supportsSkills
           ? request("list MCP skills", (signal) =>
@@ -926,6 +946,14 @@ function resourceLinkText(link: { uri: string; name: string; title?: string; des
 // codepuppy ── end
 
 function toCallToolResult(result: SdkCallToolResult): CallToolResult {
+  // codepuppy(#1885): the patched client decodes `resultType:"task"` into this tagged handle (never into content).
+  const handle = (result as { [McpTasks.TASK_RESULT]?: unknown })[McpTasks.TASK_RESULT]
+  if (handle !== undefined) {
+    const task = McpTasks.TaskHeadSchema.safeParse(handle)
+    // A handle the patch let through but the tracker cannot follow is a tool error the model sees, not a crash.
+    if (!task.success) return { isError: true, content: [{ type: "text", text: `The server returned an invalid background task handle: ${task.error.message}` }] }
+    return { isError: false, content: [], task: task.data }
+  }
   return {
     isError: result.isError === true,
     structured: result.structuredContent,

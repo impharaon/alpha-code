@@ -3141,6 +3141,48 @@
           "name": "automation refuses before checkpoint and native npm specs never reach installation"
         }
       ]
+    },
+    {
+      "id": "mcp-2026-skills-and-tasks",
+      "decision": "#1885 SPEC/DESIGN-mcp-2026-extensions v1 (owner U-07 2026-12-02): remote MCP skills are described and loaded on demand behind a SHA-256 consent the main process owns, the skill index is one turn-stable snapshot with no removal tombstones, and a tools/call the server takes as a background task returns a receipt at once while the engine follows it, routes its input requests to the owning session and records the first terminal status once.",
+      "adr": [
+        "ADR-054"
+      ],
+      "lane": "#1885 C2",
+      "takeovers": [
+        "packages/core/src/skill.ts",
+        "packages/core/src/skill/instructions.ts",
+        "packages/core/src/tool/plugin/skill.ts",
+        "packages/core/src/tool/plugin/read.ts",
+        "packages/core/test/skill/instructions.test.ts",
+        "packages/core/test/tool-skill.test.ts"
+      ],
+      "mechanism": {
+        "file": "packages/core/src/mcp/tasks.ts",
+        "ladder": "L3 (ADR-054): skill.ts / skill/instructions.ts / tool/plugin/{skill,read}.ts call the Code Puppy-owned mcp/skills.ts and util/codepuppy-skill-consent.ts; Tasks stay in the existing mcp/{client,index}.ts and tool/mcp.ts takeovers plus the controlled client patch, and the terminal event rides the existing durable session.synthetic."
+      },
+      "tests": [
+        {
+          "file": "packages/core/test/codepuppy-mcp-skills.test.ts",
+          "name": "advertises the extension, pages skills/list without reading bodies, and loads only an approved skill on demand"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-skills.test.ts",
+          "name": "a changed static manifest revokes consent when observed and blocks injection until re-approved"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-skills.test.ts",
+          "name": "a budget omission never becomes a removal tombstone, and the discovery hint appears exactly once"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-tasks.test.ts",
+          "name": "a background task returns its receipt at once, asks its owner mid-task, and records its terminal result once"
+        },
+        {
+          "file": "packages/core/test/codepuppy-mcp-tasks.test.ts",
+          "name": "cancel sends tasks/cancel and keeps the task running until the server reports the real terminal status"
+        }
+      ]
     }
   ]
 }

@@ -1117,7 +1117,9 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
           },
         },
       )
-      expect(result).toMatchObject({ ok: true, name, installedDisabled: true })
+      // The connector's secret came with the install, so it is on at once (no second switch).
+      expect(result).toMatchObject({ ok: true, name })
+      expect(result).not.toHaveProperty("installedDisabled")
       expect(events).toEqual([])
       events.length = 0
       const parent = join(home, "userData", "credentials", "connectors", name)
@@ -1125,8 +1127,7 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
       expect(versions).toHaveLength(1)
       const paths = officialConnectorPaths(root, name, versions[0]!)
       const runtime = officialConnectorConfig(root, name, versions[0]!, name).file
-      expect(readFileSync(runtime, "utf8")).toBe("") // disabled configs remain parseable without decrypting a secret
-      expect(contents(home).some((bytes) => bytes.includes(value))).toBe(false)
+      expect(readFileSync(runtime, "utf8")).toBe(value)
       // I-11(design v9 §5「MCP 组件开关」):an official toggle is the durable write plus convergence — no reload
       // request and no restart, whether or not answers are running. The credential step follows the ledger intent.
       busy = true
@@ -1143,7 +1144,7 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
         },
       })
       try {
-        for (const [state, expected] of [["enabled", value], ["disabled", ""]] as const) {
+        for (const [state, expected] of [["disabled", ""], ["enabled", value]] as const) {
           pushed.length = 0
           const toggled = await handlers.get("ext-set-install-state")!({}, { type: "mcp", name, scope: "global", state })
           expect(toggled).toMatchObject({ ok: true })
@@ -1154,6 +1155,8 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
           // The ledger queue acknowledges its credential publication before projecting either state.
           expect(pushed.length).toBeGreaterThan(0)
           if (state === "enabled") expect(pushed.some(message => Object.values(message.credentials).some(entry => entry.value === value))).toBe(true)
+          // Disabled configs remain parseable without decrypting a secret; no plaintext is left anywhere.
+          else expect(contents(home).some((bytes) => bytes.includes(value))).toBe(false)
         }
       } finally {
         publication.detach()

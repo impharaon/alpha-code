@@ -364,7 +364,9 @@ test("A3 sidecar installs a main-known catalog ID and renderer can only read its
 /** 两段式安装(授权暂停 → 带全部需确认项重驱),与 Hub / 确认框守望者同一出站形状。 */
 async function installTwice(intent: { catalogId: string; scope: { scope: string; projectDir?: string }; grants?: { secrets?: Record<string, string> } }) {
   const result = await handlers.get("ext-install-catalog")!({ sender: { id: 1 } }, { catalogId: intent.catalogId, scope: intent.scope }) as Record<string, unknown>
-  expect(result).toMatchObject({ ok: true, installedDisabled: true })
+  // Off only while a declared secret is still missing; a package needing nothing more is on at once.
+  expect("installedDisabled" in result).toBe(!!intent.grants?.secrets)
+  expect(result).toMatchObject({ ok: true })
   if (intent.grants?.secrets) expect(await handlers.get("ext-save-package-secrets")!({ sender: { id: 1 } }, { packageId: intent.catalogId, secrets: intent.grants.secrets })).toMatchObject({ ok: true })
   expect(await handlers.get("ext-set-package-state")!({ sender: { id: 1 } }, { packageId: intent.catalogId, state: "enabled", ...(intent.scope.projectDir ? { projectDir: intent.scope.projectDir } : {}) })).toMatchObject({ ok: true })
   return result
@@ -696,13 +698,13 @@ test("R14 B6 all previously allowed Git forges prepare a whole real MCP package 
  }finally{catalogOverride=previousCatalog;clone.mockRestore()}
 })
 
-test("R14 A7 main source installs the real bundled agent disabled without forced activation", async () => {
+test("R14 A7 main source installs the real bundled agent on, without forced activation", async () => {
  catalogOverride=defaultCatalog
  try {
   const before=toSidecar.filter(message=>message.type==="codepuppy.reload.request").length
   expect(await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"r14_native_agent_reload",source:{kind:"catalog",catalogId:"agent:code-reviewer"},effect:{kind:"all-projects"},via:"chat"})).toMatchObject({ok:true,packageId:"agent:code-reviewer"})
   const { installedPackages } = await import("../src/main/packages-store/queries")
-  expect(installedPackages().find(pkg => pkg.manifest.id === "agent:code-reviewer")?.enabled).toBe(false)
+  expect(installedPackages().find(pkg => pkg.manifest.id === "agent:code-reviewer")?.enabled).toBe(true)
   expect(toSidecar.filter(message=>message.type==="codepuppy.reload.request").slice(before).every(request=>!request.force)).toBe(true)
  } finally { catalogOverride=undefined }
 })

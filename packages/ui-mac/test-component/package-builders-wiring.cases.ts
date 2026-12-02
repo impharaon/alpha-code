@@ -199,7 +199,7 @@ test("reinstall commits one new generation and collects only the superseded cred
 test("A2 real source-install IPC routes catalog Playwright and a signed package through the single entry", async () => {
   const handler = handlers.get("ext-install-from-source")!
   expect(await handler({ sender: { id: 1 } }, { requestId: "catalog_playwright_a2", source: { kind: "catalog", catalogId: "mcp:playwright" }, effect: { kind: "all-projects" }, via: "hub" })).toMatchObject({ ok: true, packageId: "mcp:playwright", source: { kind: "catalog" }, installed: [{ kind: "mcp", hostName: "playwright" }] })
-  expect(findRecordV2(root, "mcp", "playwright")?.desiredState).toBe("disabled")
+  expect(findRecordV2(root, "mcp", "playwright")?.desiredState).toBe("enabled")
   expect(readMcpLeafStrict("playwright")).toMatchObject({ ok: true, value: { command: ["npx", "-y", "@playwright/mcp@0.0.77"] } })
   expect(await handler({ sender: { id: 1 } }, { requestId: "catalog_package_a2", source: { kind: "catalog", catalogId: "package:wired-agent" }, effect: { kind: "all-projects" }, via: "chat" })).toMatchObject({ ok: true, packageId: "package:wired-agent" })
 })

@@ -2,10 +2,11 @@
   "dbhub": {
     "behavior": {
       "command": [
-        [{ "binding": "bundledNode" }],
-        [{ "binding": "pluginRoot" }, "/dist/dbhub-stdio.mjs"],
-        ["--transport"],
-        ["stdio"]
+        "npx",
+        "-y",
+        "@bytebase/dbhub@1.5.0",
+        "--transport",
+        "stdio"
       ],
       "environment": {},
       "officialRecipe": "dbhub-readonly-v1",

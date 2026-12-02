@@ -10,12 +10,15 @@ import { captureFixture } from "../../ui-mac/test-fixtures/plugin-helper/fixture
 // Integration: execute the real packer and an isolated plain Node ESM consumer; no install step.
 test("tarball is deterministic and imports standalone with no node_modules", async () => {
   const directory = await mkdtemp(join(tmpdir(), "kernel-tarball-"))
+  const dirty = await mkdtemp(join(import.meta.dir, "../.tarball-test-"))
   try {
+    await Bun.write(join(dirty, "input"), "uncommitted build input")
+    await expect(buildKernelTarball(join(directory, "rejected.tgz"))).rejects.toThrow("Kernel distribution requires a clean working tree")
     const packageVersion = (await Bun.file(join(import.meta.dir, "../package.json")).json()).version
     const tarballFile = "codepuppy-kernel-" + packageVersion + ".tgz"
-    const first = await buildKernelTarball(join(directory, "first", tarballFile))
+    const first = await buildKernelTarball(join(directory, "first", tarballFile), { allowDirty: true })
     const firstPin = await Bun.file(join(directory, "first/kernel-pin.json")).text()
-    const second = await buildKernelTarball(join(directory, "second", tarballFile))
+    const second = await buildKernelTarball(join(directory, "second", tarballFile), { allowDirty: true })
     expect(await Bun.file(join(directory, "second/kernel-pin.json")).text()).toBe(firstPin)
     const pin: KernelDistributionPin = JSON.parse(firstPin)
     expect(pin).toEqual({
@@ -70,5 +73,5 @@ test("tarball is deterministic and imports standalone with no node_modules", asy
     expect(executed.stderr.toString()).toBe("")
     expect(executed.exitCode).toBe(0)
     expect(executed.stdout.toString()).toContain("standalone kernel OK on Node")
-  } finally { await rm(directory, { recursive: true, force: true }) }
+  } finally { await rm(dirty, { recursive: true, force: true }); await rm(directory, { recursive: true, force: true }) }
 })

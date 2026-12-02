@@ -1,6 +1,6 @@
 import { MessageChannelMain, session as electronSession, WebContentsView, type BrowserWindow } from "electron"
 import { join } from "node:path"
-import { MCP_APP_SCHEME, type McpAppNetworkPolicy } from "../shared/mcp-app"
+import { MCP_APP_SCHEME, mcpAppOriginOf, type McpAppNetworkPolicy } from "../shared/mcp-app"
 import { mcpAppDocumentCsp, mcpAppShellCsp, type McpAppCarrier } from "./mcp-app-host"
 import { startEgressPolicyProxy, type EgressLogRecord } from "./network-egress-proxy"
 import { hardenPreviewContents, hardenPreviewSession } from "./preview-isolation"
@@ -37,8 +37,8 @@ export function createElectronMcpAppCarrier(input: { window: () => BrowserWindow
         `<iframe src="${policy.appOrigin}/" sandbox="allow-scripts allow-same-origin"></iframe>`
       partition.protocol.handle(MCP_APP_SCHEME, (request) => {
         const url = new URL(request.url)
-        if (url.pathname === "/" && url.origin === policy.shellOrigin) return new Response(shell, { headers: headers(mcpAppShellCsp(policy.appOrigin)) })
-        if (url.pathname === "/" && url.origin === policy.appOrigin) return new Response(html, { headers: headers(mcpAppDocumentCsp(policy)) })
+        if (url.pathname === "/" && mcpAppOriginOf(request.url) === policy.shellOrigin) return new Response(shell, { headers: headers(mcpAppShellCsp(policy.appOrigin)) })
+        if (url.pathname === "/" && mcpAppOriginOf(request.url) === policy.appOrigin) return new Response(html, { headers: headers(mcpAppDocumentCsp(policy)) })
         return new Response(null, { status: 404 })
       })
       const view = new WebContentsView({ webPreferences: {

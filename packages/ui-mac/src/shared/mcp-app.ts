@@ -30,3 +30,14 @@ export type McpViewAction =
   | { action: "close"; viewId: string }
 export type JsonRpcId = string | number
 export type JsonRpcMessage = { jsonrpc: "2.0"; id?: JsonRpcId; method?: string; params?: unknown; result?: unknown; error?: { code: number; message: string; data?: unknown } }
+
+/**
+ * WHATWG `URL.origin` is the literal "null" for non-special schemes, so the registered custom scheme needs its own
+ * canonical form. Main-process code must compare MCP App origins through this, never through `new URL(x).origin`.
+ */
+export function mcpAppOriginOf(value: string): McpAppOrigin | undefined {
+  let url: URL
+  try { url = new URL(value) } catch { return undefined }
+  if (url.protocol !== `${MCP_APP_SCHEME}:` || !url.hostname || url.username || url.password) return undefined
+  return `${url.protocol}//${url.host}` as McpAppOrigin
+}

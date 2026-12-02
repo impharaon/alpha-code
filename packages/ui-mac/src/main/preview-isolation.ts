@@ -1,5 +1,5 @@
 import type { Session, WebContents } from "electron"
-import type { McpAppNetworkPolicy } from "../shared/mcp-app"
+import { mcpAppOriginOf, type McpAppNetworkPolicy } from "../shared/mcp-app"
 
 /** Shared preview/export invariants. Protocol handlers and resource maps remain with each job. */
 export function hardenPreviewSession(
@@ -51,6 +51,8 @@ export function hardenPreviewSession(
 }
 const STRIPPED_REQUEST = new Set(["cookie", "authorization", "proxy-authorization", "referer"])
 function originOf(url: string) {
+  const custom = mcpAppOriginOf(url)
+  if (custom) return custom
   try { return new URL(url).origin } catch { return undefined }
 }
 

@@ -42,7 +42,9 @@ test("cancel shows 正在取消… until the server reports a final state", () =
   const cancelling = mcpTaskCardView({ status: "working", cancelRequested: true, transport: "connected" }, text)
   expect(cancelling).toMatchObject({ label: "正在取消…", busy: true, cancel: { disabled: true } })
   expect(mcpTaskCardView({ status: "cancelled", cancelRequested: true, transport: "connected" }, text)).toEqual({ label: "已取消", busy: false })
-  expect(mcpTaskCardView({ status: "completed", cancelRequested: false, transport: "connected", resultSummary: "共 3 页", artifacts: [{ name: "报告.pdf", uri: "x" }] }, text)).toMatchObject({ label: "已完成", resultSummary: "共 3 页", cancel: undefined })
+  const completed = mcpTaskCardView({ status: "completed", cancelRequested: false, transport: "connected", resultSummary: "共 3 页", artifacts: [{ name: "报告.pdf", uri: "x" }] }, text)
+  expect(completed).toMatchObject({ label: "已完成", resultSummary: "共 3 页" })
+  expect(completed.cancel).toBeUndefined()
   expect(mcpTaskCardView({ status: "failed", cancelRequested: false, transport: "connected", statusMessage: "服务不可用" }, text)).toMatchObject({ label: "未能完成", detail: "服务不可用" })
 })
 

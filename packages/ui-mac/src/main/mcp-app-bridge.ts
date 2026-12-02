@@ -68,8 +68,8 @@ export function createMcpAppBridge(input: {
         const max = input.host.maxSize()
         const clamp = (value: unknown, limit: number) => typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(Math.round(value), limit)) : undefined
         const size = { width: clamp(params.width, max.width), height: clamp(params.height, max.height) }
-        // Coalesce: keep only the newest size until the next microtask applies it.
-        if (!resizeQueued) queueMicrotask(() => { const latest = resizeQueued; resizeQueued = undefined; if (latest && !closed) input.host.resize(latest) })
+        // Coalesce: keep only the newest size until the next tick applies it (messages arrive one per credit, never within one microtask).
+        if (!resizeQueued) setTimeout(() => { const latest = resizeQueued; resizeQueued = undefined; if (latest && !closed) input.host.resize(latest) }, 0)
         resizeQueued = size
         return
       }

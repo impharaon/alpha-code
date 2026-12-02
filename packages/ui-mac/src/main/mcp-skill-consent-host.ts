@@ -143,6 +143,16 @@ export function createMcpSkillConsentHost(
         return { ok: true, action: "invalidate", consent: consentOf(current, undefined), revision: current.revision }
       }
       let current = observed.get(key)
+      // AC-02 / §5.1: a skill approved as a static manifest that is now listed as dynamic has nothing verified to bind.
+      // The old static grant is revoked here, never carried over, and the skill waits for its root to be read again.
+      if (input.entry?.resources === "dynamic" && current?.digest?.binding.kind === "static") {
+        await store().write((db) => invalidateMcpSkillConsent(db, input.ref))
+        current = { ref: input.ref, serverName: input.serverName, entry: input.entry, revision: current.revision + 1, revoked: true, ...(current.approved ? { approved: current.approved } : {}) }
+        observed.set(key, current)
+        changed()
+        await prepare(current).catch(() => false)
+        current = observed.get(key)!
+      }
       if (input.entry && !current?.digest) {
         current = { ref: input.ref, serverName: input.serverName, entry: input.entry, revision: current?.revision ?? 0, revoked: current?.revoked ?? false }
         const isNew = !observed.has(key)

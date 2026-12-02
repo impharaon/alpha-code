@@ -24,6 +24,9 @@ import { useCodePuppySessionLiveContext } from "../session-workspace/codepuppy-s
 import type { SessionRailApi } from "../session-workspace/session-workspace-shell"
 import type { StagedAttachmentMeta } from "../../../shared/attachment-path"
 import type { McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
+import type { McpViewToolData } from "../../../shared/mcp-app"
+import { showMcpView } from "../mcp/mcp-app-view"
+import type { SafeIcon } from "../../../shared/mcp-safe-icons"
 import { bindFocusArtifact, type TimelineEditUserMessageIntent, type TimelineIntents } from "./cards/timeline-intents"
 import { SessionTimelineView, type TimelineDisplayNames } from "./session-timeline-view"
 import {
@@ -216,6 +219,8 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
   )
   // `#mcp-app-rail`:工具声明的视图按 (目录, 服务, 工具) 记一次;没声明的不记,连接晚到时还能再问。
   const viewTargets = new Map<string, Promise<{ serverKey: string; resourceUri: `ui://${string}` } | undefined>>()
+  const openedViews = new Map<string, string>()
+  const toolIcons = new Map<string, Promise<Record<string, SafeIcon>>>()
   const intents: TimelineIntents = {
     get mcpTask() {
       return window.api?.mcp ? (callID: string) => mcpTasks().get(callID) : undefined
@@ -223,6 +228,21 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
     get cancelMcpTask() {
       const bridge = window.api?.mcp
       return bridge ? (task: McpTaskView) => void bridge.cancelTask(task.owner) : undefined
+    },
+    get mcpToolIcon() {
+      const bridge = window.api?.mcp
+      if (!bridge) return undefined
+      return (server: string, tool: string) => {
+        const directory = live.current()?.identity.directory
+        if (!directory) return Promise.resolve(undefined)
+        const key = JSON.stringify([directory, server])
+        let icons = toolIcons.get(key)
+        if (!icons) {
+          icons = bridge.toolIcons({ directory, server }).catch(() => ({}))
+          toolIcons.set(key, icons)
+        }
+        return icons.then((all) => all[tool])
+      }
     },
     get mcpView() {
       const bridge = window.api?.mcp
@@ -242,10 +262,21 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
           })
           return found
         },
-        open: (target: { serverKey: string; resourceUri: `ui://${string}` }, callID: string) => {
+        open: (target: { serverKey: string; resourceUri: `ui://${string}` }, callID: string, tool: McpViewToolData) => {
           const id = sessionID()
-          if (!id) return
-          void views.act({ action: "open", owner: { serverKey: target.serverKey, sessionID: id, toolCallID: callID }, resourceUri: target.resourceUri })
+          const directory = live.current()?.identity.directory
+          if (!id || !directory) return
+          const owner = { directory, serverKey: target.serverKey, sessionID: id, toolCallID: callID }
+          void views.act({ action: "open", owner, resourceUri: target.resourceUri, tool }).then((reply) => {
+            if (!reply.ok) return
+            // The reply carries the open view: the rail mounts from it, not from a change event that may have gone first.
+            openedViews.set(callID, reply.viewId)
+            showMcpView(reply.view)
+          })
+        },
+        update: (callID: string, tool: McpViewToolData) => {
+          const viewId = openedViews.get(callID)
+          if (viewId) void views.act({ action: "tool-update", viewId, tool })
         },
       }
     },

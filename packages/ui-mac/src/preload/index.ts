@@ -46,6 +46,7 @@ const api: ElectronAPI = {
       return () => { ipcRenderer.removeListener("mcp-task-changed", handler) }
     },
     toolView: (input) => ipcRenderer.invoke("mcp-tool-view", input),
+    toolIcons: (input) => ipcRenderer.invoke("mcp-tool-icons", input),
   },
   mcpView: {
     act: (action) => ipcRenderer.invoke("mcp-view-act", action),

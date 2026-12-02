@@ -35,11 +35,13 @@ function location(directory: string, seen: string[]) {
     apps: {
       toolView: async (server, tool) => (seen.push(`view:${directory}:${server}:${tool}`), { serverKey: `key-${directory}`, resourceUri: "ui://reports/view" }),
       resource: async () => undefined,
+      toolIcons: async () => ({}),
       toolVisibility: async () => ["app"],
       callTool: (_key, _name, _args, signal) =>
         new Promise((_, reject) => signal.addEventListener("abort", () => (seen.push(`aborted:${directory}`), reject(new Error("aborted"))))),
       readResource: async () => ({ contents: [] }),
     },
+    modelContext: async (owner, context) => void seen.push(`context:${directory}:${owner.sessionID}:${owner.viewId}:${JSON.stringify(context)}`),
     skills: { readRoot: async () => (directory === "/b" ? new TextEncoder().encode("root") : undefined) },
   }
   return runtime
@@ -79,7 +81,10 @@ test("aborting a call on main stops it in the engine, and engine task changes re
   unpublish.push(publishMcpRuntime(location("/a", seen)))
   const { client, server, events } = wired()
   const controller = new AbortController()
-  const call = client.request({ op: "apps.callTool", directory: "/a", serverKey: "key-/a", name: "refresh", args: {} }, controller.signal)
+  const call = client.request(
+    { op: "apps.callTool", directory: "/a", owner: { serverKey: "key-/a", sessionID: "ses_1", toolCallID: "call_1" }, name: "refresh", args: {} },
+    controller.signal,
+  )
   await Bun.sleep(0)
   controller.abort()
   await expect(call).rejects.toThrow("aborted")
@@ -87,9 +92,15 @@ test("aborting a call on main stops it in the engine, and engine task changes re
   expect(seen).toEqual(["aborted:/a"])
   emitMcpRuntimeEvent({ type: "mcp.task.changed", directory: "/a", task: { ...view("/a"), status: "completed", revision: 2 } })
   expect(events).toEqual([{ type: "mcp.task.changed", directory: "/a", task: { ...view("/a"), status: "completed", revision: 2 } }])
+  // #1886 r6: closes reach main; model context reaches only the named project's Location.
+  emitMcpRuntimeEvent({ type: "mcp.server.closed", directory: "/a", serverKey: "key-/a" })
+  emitMcpRuntimeEvent({ type: "mcp.location.closed", directory: "/a" })
+  expect(events.slice(1)).toEqual([{ type: "mcp.server.closed", directory: "/a", serverKey: "key-/a" }, { type: "mcp.location.closed", directory: "/a" }])
+  await client.request({ op: "apps.modelContext", directory: "/a", sessionID: "ses_1", viewId: "v1", context: { content: "x" } })
+  expect(seen.at(-1)).toBe(`context:/a:ses_1:v1:{"content":"x"}`)
   server.close()
   emitMcpRuntimeEvent({ type: "mcp.task.changed", directory: "/a", task: view("/a") })
-  expect(events).toHaveLength(1)
+  expect(events).toHaveLength(3)
 })
 
 test("a stopped engine answers every waiter with an error, never with a result", async () => {

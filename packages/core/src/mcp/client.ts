@@ -135,7 +135,8 @@ export interface CompletionInput {
 export type ResourceSubscriptionHandle = McpResources.ResourceSubscriptionHandle
 export type ResourceSubscriptionBatch = McpResources.ResourceSubscriptionBatch
 
-/** A listed tool, keeping the server's fields except `icons`, each only when it has the right type. */
+/** A listed tool, keeping the server's fields, each only when it has the right type. `icons` stay raw: only the desktop
+ * host's safe-icon entry (resolveMcpIcons, design §4.6) ever turns them into something displayable. */
 export interface Tool {
   readonly name: string
   readonly title?: string
@@ -150,6 +151,7 @@ export interface Tool {
   readonly annotations?: Record<string, unknown>
   readonly execution?: Record<string, unknown>
   readonly _meta?: Record<string, unknown>
+  readonly icons?: readonly unknown[] // codepuppy(#1886)
 }
 
 export class NeedsAuthError extends Schema.TaggedError<NeedsAuthError>()("MCP.NeedsAuthError", {
@@ -722,6 +724,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
                       annotations: isRecord(tool.annotations) ? tool.annotations : undefined,
                       execution: isRecord(tool.execution) ? tool.execution : undefined,
                       _meta: isRecord(tool._meta) ? tool._meta : undefined,
+                      icons: Array.isArray(tool.icons) ? tool.icons : undefined, // codepuppy(#1886): AC-06 / §4.6
                     },
                   ]
                 })

@@ -29,7 +29,7 @@ function fixture() {
   const published: McpViewState[] = []
   const carrier: McpAppCarrier = { open: async (input) => { opened.push(input) }, setBounds: () => {}, close: async (id) => { closed.push(id) } }
   const host = createMcpAppHost(carrier, (view) => published.push(view))
-  const open = (csp?: object) => host.open({ owner: { serverKey: "s", sessionID: "ses", toolCallID: "t" }, resourceUri: "ui://chart", title: "Chart", serverName: "Srv", html: "<p>", csp })
+  const open = (csp?: object) => host.open({ owner: { directory: "/proj", serverKey: "s", sessionID: "ses", toolCallID: "t" }, resourceUri: "ui://chart", title: "Chart", serverName: "Srv", html: "<p>", csp })
   return { host, opened, closed, published, open }
 }
 
@@ -73,8 +73,9 @@ test("closed views reject late messages and further actions; a reopened view has
 
 import { createMcpAppBridge, type McpAppServices } from "./mcp-app-bridge"
 import { parseMcpViewAction } from "./mcp-app-host"
+import type { McpViewToolData } from "../shared/mcp-app"
 
-function bridgeFixture(visibility: readonly ("model" | "app")[] | undefined = undefined) {
+function bridgeFixture(visibility: readonly ("model" | "app")[] | undefined = undefined, tool?: McpViewToolData) {
   const sent: any[] = []
   const calls: string[] = []
   const contexts: unknown[] = []
@@ -82,12 +83,13 @@ function bridgeFixture(visibility: readonly ("model" | "app")[] | undefined = un
   const services: McpAppServices = {
     resource: async () => undefined,
     toolVisibility: async () => visibility,
-    callTool: async (serverKey, name) => { calls.push(`${serverKey}:${name}`); return { content: [] } },
-    readResource: async (serverKey, uri) => { calls.push(`${serverKey}:${uri}`); return { contents: [] } },
-    setModelContext: (_owner, context) => contexts.push(context),
+    callTool: async (owner, name) => { calls.push(`${owner.directory}:${owner.serverKey}:${name}`); return { content: [] } },
+    readResource: async (owner, uri) => { calls.push(`${owner.directory}:${owner.serverKey}:${uri}`); return { contents: [] } },
+    setModelContext: async (_owner, viewId, context) => void contexts.push({ viewId, context }),
   }
   const bridge = createMcpAppBridge({
-    owner: { serverKey: "srv", sessionID: "ses", toolCallID: "t" }, services, send: (message) => sent.push(message),
+    owner: { directory: "/proj", serverKey: "srv", sessionID: "ses", toolCallID: "t" }, viewId: () => "view-1", services, send: (message) => sent.push(message),
+    ...(tool ? { tool } : {}),
     host: { protocolVersion: "2026-01-26", hostInfo: { name: "Code Puppy", version: "1" }, hostContext: () => ({ theme: "dark" }), maxSize: () => ({ width: 300, height: 200 }), resize: (size) => sizes.push(size) },
   })
   const rpc = (id: number, method: string, params?: unknown) => bridge.receive({ jsonrpc: "2.0", id, method, params })
@@ -106,8 +108,8 @@ test("bridge answers the closed method table and rejects everything else", async
   await f.rpc(8, "tools/call", { arguments: {} })
   expect(f.sent[0]).toMatchObject({ id: 1, result: { protocolVersion: "2026-01-26", hostContext: { theme: "dark" } } })
   expect(f.sent[1]).toEqual({ jsonrpc: "2.0", id: 2, result: {} })
-  expect(f.calls).toEqual(["srv:chart", "srv:ui://chart/data"])
-  expect(f.contexts).toEqual([{ content: "a" }, { content: "b" }])
+  expect(f.calls).toEqual(["/proj:srv:chart", "/proj:srv:ui://chart/data"])
+  expect(f.contexts).toEqual([{ viewId: "view-1", context: { content: "a" } }, { viewId: "view-1", context: { content: "b" } }])
   expect(f.sent[6]).toMatchObject({ id: 7, error: { code: -32601 } })
   expect(f.sent[7]).toMatchObject({ id: 8, error: { code: -32602 } })
 })
@@ -137,10 +139,67 @@ test("tool data waits for initialized, sizes are clamped and coalesced, teardown
 })
 
 test("view actions from the renderer are parsed strictly", () => {
-  expect(parseMcpViewAction({ action: "open", owner: { serverKey: "s", sessionID: "a", toolCallID: "t" }, resourceUri: "ui://x" })).toMatchObject({ action: "open" })
-  expect(parseMcpViewAction({ action: "open", owner: { serverKey: "s", sessionID: "a", toolCallID: "t" }, resourceUri: "https://x" })).toBeUndefined()
+  expect(parseMcpViewAction({ action: "open", owner: { directory: "/proj", serverKey: "s", sessionID: "a", toolCallID: "t" }, resourceUri: "ui://x" })).toMatchObject({ action: "open" })
+  expect(parseMcpViewAction({ action: "open", owner: { directory: "/proj", serverKey: "s", sessionID: "a", toolCallID: "t" }, resourceUri: "https://x" })).toBeUndefined()
   expect(parseMcpViewAction({ action: "bounds", viewId: "v", bounds: { x: 1.4, y: 0, width: 10, height: 10 } })).toEqual({ action: "bounds", viewId: "v", bounds: { x: 1, y: 0, width: 10, height: 10 } })
   expect(parseMcpViewAction({ action: "bounds", viewId: "v", bounds: { x: 0, y: 0, width: -1, height: 1 } })).toBeUndefined()
   expect(parseMcpViewAction({ action: "close", viewId: "v" })).toEqual({ action: "close", viewId: "v" })
   expect(parseMcpViewAction({ action: "eval", viewId: "v" })).toBeUndefined()
+})
+
+// #1886 r6 Major 4: the owner is registered before anything is published, so the first change event is never dropped.
+test("a new view's id is handed out before the carrier opens and before its first publish", async () => {
+  const order: string[] = []
+  const carrier: McpAppCarrier = { open: async (input) => void order.push(`carrier:${input.viewId}`), setBounds: () => {}, close: async () => {} }
+  const host = createMcpAppHost(carrier, (view) => order.push(`publish:${view.viewId}`))
+  const reply = await host.open({
+    owner: { directory: "/proj", serverKey: "s", sessionID: "ses", toolCallID: "t" }, resourceUri: "ui://chart", title: "Chart", serverName: "Srv", html: "<p>",
+    onViewId: (id) => order.push(`owner:${id}`),
+  })
+  if (!reply.ok) throw new Error("open failed")
+  expect(order).toEqual([`owner:${reply.viewId}`, `carrier:${reply.viewId}`, `publish:${reply.viewId}`])
+  expect(reply.view.status).toBe("open")
+})
+
+// #1886 r6 Major 2 / Major 5: the open action carries the card's project and data; tool-update carries a later outcome.
+test("open requires the card's project directory; tool data must be plain records", () => {
+  const owner = { directory: "/proj", serverKey: "s", sessionID: "ses", toolCallID: "t" }
+  expect(parseMcpViewAction({ action: "open", owner: { ...owner, directory: "" }, resourceUri: "ui://x" })).toBeUndefined()
+  expect(parseMcpViewAction({ action: "open", owner, resourceUri: "ui://x", tool: { input: { a: 1 }, result: { content: [] } } })).toEqual({
+    action: "open", owner, resourceUri: "ui://x", tool: { input: { a: 1 }, result: { content: [] } },
+  })
+  expect(parseMcpViewAction({ action: "open", owner, resourceUri: "ui://x", tool: { input: "rm -rf" } })).toBeUndefined()
+  expect(parseMcpViewAction({ action: "tool-update", viewId: "v", tool: { cancelled: { reason: "stopped" } } })).toEqual({ action: "tool-update", viewId: "v", tool: { cancelled: { reason: "stopped" } } })
+  expect(parseMcpViewAction({ action: "tool-update", viewId: "v", tool: { cancelled: { reason: 3 } } })).toBeUndefined()
+})
+
+// #1886 r6 Major 5: §4.5 order — initialize, then this card's input, then its result (or cancellation), each once.
+test("card data waits for initialized, then goes out as tool-input followed by tool-result, once", async () => {
+  const f = bridgeFixture(undefined, { input: { range: "7d" } })
+  await f.rpc(1, "ui/initialize", {})
+  f.bridge.deliver({ result: { content: [{ type: "text", text: "done" }] } })
+  expect(f.sent.map((message) => message.method).filter(Boolean)).toEqual([])
+  await f.bridge.receive({ jsonrpc: "2.0", method: "ui/notifications/initialized" })
+  f.bridge.deliver({ result: { content: [{ type: "text", text: "again" }] } })
+  f.bridge.deliver({ cancelled: {} })
+  expect(f.sent.filter((message) => message.method).map((message) => [message.method, message.params])).toEqual([
+    ["ui/notifications/tool-input", { arguments: { range: "7d" } }],
+    ["ui/notifications/tool-result", { content: [{ type: "text", text: "done" }] }],
+  ])
+  const cancelled = bridgeFixture(undefined, { input: {} })
+  await cancelled.bridge.receive({ jsonrpc: "2.0", method: "ui/notifications/initialized" })
+  cancelled.bridge.deliver({ cancelled: { reason: "stopped" } })
+  expect(cancelled.sent.map((message) => message.method)).toEqual(["ui/notifications/tool-input", "ui/notifications/tool-cancelled"])
+})
+
+// #1886 r6 Major 6: only the two specified fields travel, the latest replaces the earlier one, and an empty update clears it.
+test("model context carries only content and structuredContent for this view; an empty update clears it", async () => {
+  const f = bridgeFixture()
+  await f.rpc(1, "ui/update-model-context", { content: [{ type: "text", text: "x" }], structuredContent: { a: 1 }, role: "system" })
+  await f.rpc(2, "ui/update-model-context", {})
+  expect(f.contexts).toEqual([
+    { viewId: "view-1", context: { content: [{ type: "text", text: "x" }], structuredContent: { a: 1 } } },
+    { viewId: "view-1", context: undefined },
+  ])
+  expect(f.sent).toEqual([{ jsonrpc: "2.0", id: 1, result: {} }, { jsonrpc: "2.0", id: 2, result: {} }])
 })

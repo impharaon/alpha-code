@@ -1,4 +1,4 @@
-import type { McpLocationRuntime, McpRuntimeEvent, McpTaskOwner } from "@opencode/util/codepuppy-mcp-runtime"
+import type { McpAppCallOwner, McpAppModelContext, McpLocationRuntime, McpRuntimeEvent, McpTaskOwner } from "@opencode/util/codepuppy-mcp-runtime"
 import type { RemoteSkillRef } from "@opencode/util/codepuppy-skill-consent"
 
 // Orchestrator ruling #1886 r2 (Option B): main reaches the engine Locations' MCP runtimes through the sidecar's parentPort.
@@ -9,8 +9,10 @@ export type McpRuntimeRequest =
   | { op: "tasks.cancel"; owner: McpTaskOwner }
   | { op: "apps.toolView"; directory: string; server: string; tool: string }
   | { op: "apps.resource"; directory: string; serverKey: string; uri: `ui://${string}` }
+  | { op: "apps.toolIcons"; directory: string; server: string }
   | { op: "apps.toolVisibility"; directory: string; serverKey: string; name: string }
-  | { op: "apps.callTool"; directory: string; serverKey: string; name: string; args: Record<string, unknown> }
+  | { op: "apps.callTool"; directory: string; owner: McpAppCallOwner; name: string; args: Record<string, unknown> }
+  | { op: "apps.modelContext"; directory: string; sessionID: string; viewId: string; context: McpAppModelContext | undefined }
   | { op: "apps.readResource"; directory: string; serverKey: string; uri: string }
   | { op: "skills.readRoot"; ref: RemoteSkillRef }
 export type McpRuntimeMainMessage =
@@ -66,7 +68,14 @@ export function createMcpRuntimeClient(post: (message: McpRuntimeMainMessage) =>
     receive(value: unknown): boolean {
       if (!record(value)) return false
       if (value.type === "codepuppy.mcp-runtime.event") {
-        if (record(value.event) && value.event.type === "mcp.task.changed") onEvent(value.event as McpRuntimeEvent)
+        const event = value.event
+        const known =
+          record(event) &&
+          typeof event.directory === "string" &&
+          (event.type === "mcp.task.changed" ||
+            event.type === "mcp.location.closed" ||
+            (event.type === "mcp.server.closed" && typeof event.serverKey === "string"))
+        if (known) onEvent(event as McpRuntimeEvent)
         return true
       }
       if (value.type !== "codepuppy.mcp-runtime.reply" || typeof value.id !== "number") return false
@@ -122,12 +131,16 @@ export function serveMcpRuntime(input: {
       }
       case "apps.toolView":
         return at(request.directory).apps.toolView(request.server, request.tool)
+      case "apps.toolIcons":
+        return at(request.directory).apps.toolIcons(request.server)
       case "apps.resource":
         return at(request.directory).apps.resource(request.serverKey, request.uri)
       case "apps.toolVisibility":
         return at(request.directory).apps.toolVisibility(request.serverKey, request.name)
       case "apps.callTool":
-        return at(request.directory).apps.callTool(request.serverKey, request.name, request.args, signal)
+        return at(request.directory).apps.callTool(request.owner, request.name, request.args, signal)
+      case "apps.modelContext":
+        return at(request.directory).modelContext({ sessionID: request.sessionID, viewId: request.viewId }, request.context)
       case "apps.readResource":
         return at(request.directory).apps.readResource(request.serverKey, request.uri, signal)
       case "skills.readRoot":

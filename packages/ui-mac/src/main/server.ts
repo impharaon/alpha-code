@@ -243,12 +243,14 @@ let egressProxySingleton: Promise<EgressProxyHandle> | undefined
 
 // #1886 r2(Option B):交互用引擎这一代的 MCP 运行面中继(任务卡、App 视图、动态技能预览);子进程退出即撤。
 let mcpRuntimeClient: ReturnType<typeof createMcpRuntimeClient> | undefined
-const mcpRuntimeListeners = new Set<(event: McpRuntimeEvent) => void>()
+/** Engine events, plus `mcp.engine.stopped` when the interactive engine exits (its Locations and views are gone). */
+export type McpHostEvent = McpRuntimeEvent | { type: "mcp.engine.stopped" }
+const mcpRuntimeListeners = new Set<(event: McpHostEvent) => void>()
 /** The live interactive engine's MCP runtime relay, or undefined while no engine runs. */
 export function mcpRuntime() {
   return mcpRuntimeClient
 }
-export function onMcpRuntimeChange(listener: (event: McpRuntimeEvent) => void): () => void {
+export function onMcpRuntimeChange(listener: (event: McpHostEvent) => void): () => void {
   mcpRuntimeListeners.add(listener)
   return () => mcpRuntimeListeners.delete(listener)
 }
@@ -1255,7 +1257,10 @@ export async function spawnLocalServer(
   })
   child.once("exit", (code) => {
     runtimeClient.close()
-    if (mcpRuntimeClient === runtimeClient) mcpRuntimeClient = undefined
+    if (mcpRuntimeClient === runtimeClient) {
+      mcpRuntimeClient = undefined
+      for (const listener of mcpRuntimeListeners) listener({ type: "mcp.engine.stopped" })
+    }
     void pinnedFiles.dispose()
     connectorMain?.dispose()
     void documents?.dispose()

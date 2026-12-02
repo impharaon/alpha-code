@@ -8,6 +8,8 @@
 // 未知工具 fail-closed:有界纯文本通用卡。
 import type { ToolPart } from "../../../../engine-adapter/contract/v1"
 import { createEffect, createMemo, createResource, createSignal, For, type JSX, Show } from "solid-js"
+import type { McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
+import type { McpViewToolData } from "../../../../shared/mcp-app"
 import { t } from "../../../i18n"
 import { allowanceMessageKey, allowanceResetDate, formatAllowanceReset } from "../../../allowance-presentation"
 import { netFailureCopy } from "../../net-failure-copy"
@@ -595,6 +597,32 @@ function DiffBody(props: { patch: string }) {
 // open on their own, once; finished calls replayed from history wait for the user's click (the card can reopen any time).
 const mcpLiveCalls = new Set<string>()
 const mcpOpenedCalls = new Set<string>()
+const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
+
+/** §4.5: the card's own data for its view — arguments, then its CallToolResult, or the task's cancellation. */
+export function mcpViewToolDataOf(part: ToolPart, task?: McpTaskView): McpViewToolData {
+  const state = part.state as { status: string; input?: unknown; output?: unknown; error?: unknown; metadata?: unknown }
+  const data: McpViewToolData = record(state.input) ? { input: state.input } : {}
+  if (task?.status === "cancelled") return { ...data, cancelled: task.statusMessage ? { reason: task.statusMessage } : {} }
+  if (state.status === "completed") {
+    const structured = record(state.metadata) && record(state.metadata.structuredContent) ? state.metadata.structuredContent : undefined
+    return {
+      ...data,
+      result: { content: [{ type: "text", text: typeof state.output === "string" ? state.output : "" }], ...(structured ? { structuredContent: structured } : {}) },
+    }
+  }
+  if (state.status === "error") return { ...data, result: { content: [{ type: "text", text: typeof state.error === "string" ? state.error : "" }], isError: true } }
+  return data
+}
+
+/** AC-06: a validated tool icon in the step row; without one the row keeps its usual icon. */
+export function McpToolIcon(props: { part: ToolPart }) {
+  const intents = useTimelineIntents()
+  const tool = createMemo(() => (intents.mcpToolIcon ? mcpToolOf(props.part) : undefined))
+  const [icon] = createResource(tool, (value) => intents.mcpToolIcon!(value.server, value.tool).catch(() => undefined))
+  // Only a SafeIcon reaches here: an inline raster main already decoded and checked.
+  return <Show when={icon()?.src.startsWith("data:image/") ? icon() : undefined}>{(safe) => <img class="a-tl-pf-mcp-icon" data-codepuppy-mcp-icon src={safe().src} alt="" width={16} height={16} />}</Show>
+}
 
 export function McpToolExtras(props: { part: ToolPart }) {
   const intents = useTimelineIntents()
@@ -609,7 +637,13 @@ export function McpToolExtras(props: { part: ToolPart }) {
     if (status !== "completed" || !target || !mcpLiveCalls.has(callID) || mcpOpenedCalls.has(callID)) return
     mcpOpenedCalls.add(callID)
     mcpLiveCalls.delete(callID)
-    intents.mcpView?.open(target, callID)
+    intents.mcpView?.open(target, callID, mcpViewToolDataOf(props.part, task()))
+  })
+  // A view opened while the call was still running gets the outcome when the card reaches it.
+  createEffect(() => {
+    const status = props.part.state.status
+    const cancelled = task()?.status === "cancelled"
+    if (status === "completed" || status === "error" || cancelled) intents.mcpView?.update(props.part.callID, mcpViewToolDataOf(props.part, task()))
   })
   return (
     <>
@@ -623,7 +657,11 @@ export function McpToolExtras(props: { part: ToolPart }) {
       </Show>
       <Show when={view()}>
         {(target) => (
-          <button type="button" class="a-swk-btn" data-codepuppy-mcp-view-open onClick={() => intents.mcpView?.open(target(), props.part.callID)}>
+          <button type="button" class="a-swk-btn" data-codepuppy-mcp-view-open onClick={() => {
+              // A view the user opened is not opened a second time when the call completes.
+              mcpOpenedCalls.add(props.part.callID)
+              intents.mcpView?.open(target(), props.part.callID, mcpViewToolDataOf(props.part, task()))
+            }}>
             {t("codepuppy.mcp.view.open")}
           </button>
         )}

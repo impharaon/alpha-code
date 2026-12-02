@@ -695,6 +695,8 @@ export type ElectronAPI = {
     cancelTask(owner: import("@opencode/util/codepuppy-mcp-runtime").McpTaskOwner): Promise<{ ok: boolean }>
     onTaskChanged(listener: (task: import("@opencode/util/codepuppy-mcp-runtime").McpTaskView) => void): () => void
     toolView(input: { directory: string; server: string; tool: string }): Promise<{ serverKey: string; resourceUri: `ui://${string}` } | undefined>
+    /** Validated icons of this server's tools (AC-06); raw MCP icons never reach the renderer. */
+    toolIcons(input: { directory: string; server: string }): Promise<Record<string, import("../shared/mcp-safe-icons").SafeIcon>>
   }
   /** MCP App views (MCP 2026 §4.5): the renderer sends typed actions; main owns every view. */
   mcpView: {

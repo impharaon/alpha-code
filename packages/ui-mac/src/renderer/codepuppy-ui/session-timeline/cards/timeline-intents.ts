@@ -9,6 +9,8 @@ import { createContext, useContext } from "solid-js"
 import type { TimelineMediaSource } from "../timeline-model"
 import type { StagedAttachmentMeta } from "../../../../shared/attachment-path"
 import type { McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
+import type { McpViewToolData } from "../../../../shared/mcp-app"
+import type { SafeIcon } from "../../../../shared/mcp-safe-icons"
 
 export interface TimelineFocusArtifactIntent {
   name: string
@@ -115,9 +117,14 @@ export interface TimelineIntents {
   /** 「取消」:受理不等于已停,卡片继续跟到服务器报告的真实终态。 */
   cancelMcpTask?: (task: McpTaskView) => void
   /** `#mcp-app-rail`:该服务器这个工具声明的 `ui://` 视图;target 无声明时为 undefined,open 在右栏打开(可反复打开)。 */
+  /** AC-06: the tool's validated icon, if its server offers one that passed the host's checks. */
+  mcpToolIcon?: (server: string, tool: string) => Promise<SafeIcon | undefined>
   mcpView?: {
     target(server: string, tool: string): Promise<{ serverKey: string; resourceUri: `ui://${string}` } | undefined>
-    open(target: { serverKey: string; resourceUri: `ui://${string}` }, callID: string): void
+    /** Opens the card's view with the card's own arguments and (once known) result. */
+    open(target: { serverKey: string; resourceUri: `ui://${string}` }, callID: string, tool: McpViewToolData): void
+    /** The card's later outcome, for a view already open from it (§4.5 tool-result / tool-cancelled). */
+    update(callID: string, tool: McpViewToolData): void
   }
 }
 

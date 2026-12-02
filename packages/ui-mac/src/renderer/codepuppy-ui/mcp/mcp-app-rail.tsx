@@ -22,7 +22,12 @@ export function McpAppRail(props: { view: McpViewState; onClosed?: () => void })
     const observer = new ResizeObserver(report)
     if (host) observer.observe(host)
     report()
-    onCleanup(() => { observer.disconnect(); unsubscribe() })
+    onCleanup(() => {
+      observer.disconnect()
+      unsubscribe()
+      // §5.3: an unmounted rail never leaves its native view behind (a closed view answers view-closed, harmlessly).
+      void act({ action: "close", viewId: props.view.viewId })
+    })
   })
   const rail = () => mcpAppRailView(view(), t)
   return (

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { isIP } from "node:net"
-import { MCP_APP_SCHEME, type JsonRpcMessage, type HttpsOrigin, type McpAppNetworkPolicy, type McpAppOrigin, type McpViewAction, type McpViewBounds, type McpViewNotice, type McpViewOwner, type McpViewReply, type McpViewState } from "../shared/mcp-app"
+import { MCP_APP_SCHEME, type JsonRpcMessage, type HttpsOrigin, type McpAppNetworkPolicy, type McpAppOrigin, type McpViewAction, type McpViewBounds, type McpViewNotice, type McpViewOwner, type McpViewReply, type McpViewState, type McpViewToolData } from "../shared/mcp-app"
 import { isNonPublicEgressAddress } from "./network-egress-grants"
 
 // MCP 2026 design §4.5 / §5.3: zero-credential MCP App views. The Electron carrier is injected so
@@ -56,6 +56,8 @@ export type McpAppOpenInput = {
   csp?: { connectDomains?: unknown; resourceDomains?: unknown }
   /** The view's closed JSON-RPC bridge (mcp-app-bridge.ts), bound to this owner. */
   bridge?: McpAppBridgeFactory
+  /** Called with the new view's id before anything is published, so its owner is registered for the first event. */
+  onViewId?: (viewId: string) => void
 }
 export type McpAppBridgeFactory = (send: (message: JsonRpcMessage) => void) => { receive(message: unknown): Promise<void>; teardown(): void }
 export type McpAppCarrier = {
@@ -94,6 +96,7 @@ export function createMcpAppHost(carrier: McpAppCarrier, publish: (view: McpView
       const state: McpViewState = { viewId, owner: input.owner, resourceUri: input.resourceUri, title: input.title, serverName: input.serverName, status: "open" }
       if (connect.rejected + resource.rejected > 0) state.notice = BLOCKED
       views.set(viewId, { state, generation: ++generation })
+      input.onViewId?.(viewId)
       try {
         await carrier.open({ viewId, policy, html: input.html, blocked: () => update(viewId, { notice: BLOCKED }), bridge: input.bridge })
       } catch {
@@ -129,6 +132,7 @@ export function createMcpAppHost(carrier: McpAppCarrier, publish: (view: McpView
     async closeOwnedBy(match: (owner: McpViewOwner) => boolean) {
       for (const [viewId, view] of [...views]) if (match(view.state.owner)) await this.close(viewId)
     },
+    stateOf(viewId: string) { return views.get(viewId)?.state },
     generationOf(viewId: string) { return views.get(viewId)?.generation },
     /** Late bridge messages carry the generation they were bound to; a closed or reopened view rejects them. */
     accepts(viewId: string, messageGeneration: number) { return views.get(viewId)?.generation === messageGeneration },
@@ -137,17 +141,49 @@ export function createMcpAppHost(carrier: McpAppCarrier, publish: (view: McpView
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value)
+const text = (value: unknown): value is string => typeof value === "string" && value.length > 0
+
+/** The card's data as plain records; undefined when absent, null when malformed. */
+function parseToolData(value: unknown): McpViewToolData | undefined | null {
+  if (value === undefined) return undefined
+  if (!isRecord(value)) return null
+  const out: McpViewToolData = {}
+  if (value.input !== undefined) {
+    if (!isRecord(value.input)) return null
+    out.input = value.input
+  }
+  if (value.result !== undefined) {
+    if (!isRecord(value.result)) return null
+    out.result = value.result
+  }
+  if (value.cancelled !== undefined) {
+    if (!isRecord(value.cancelled) || (value.cancelled.reason !== undefined && typeof value.cancelled.reason !== "string")) return null
+    out.cancelled = typeof value.cancelled.reason === "string" ? { reason: value.cancelled.reason } : {}
+  }
+  return out
+}
 
 /** Parses the renderer's untrusted action into the typed McpViewAction, or undefined. */
 export function parseMcpViewAction(value: unknown): McpViewAction | undefined {
   if (!isRecord(value)) return undefined
   if (value.action === "open") {
     const owner = value.owner
-    if (!isRecord(owner) || typeof owner.serverKey !== "string" || typeof owner.sessionID !== "string" || typeof owner.toolCallID !== "string") return undefined
+    if (!isRecord(owner) || !text(owner.directory) || !text(owner.serverKey) || !text(owner.sessionID) || !text(owner.toolCallID)) return undefined
     if (typeof value.resourceUri !== "string" || !value.resourceUri.startsWith("ui://")) return undefined
-    return { action: "open", owner: { serverKey: owner.serverKey, sessionID: owner.sessionID, toolCallID: owner.toolCallID }, resourceUri: value.resourceUri as `ui://${string}` }
+    const tool = parseToolData(value.tool)
+    if (tool === null) return undefined
+    return {
+      action: "open",
+      owner: { directory: owner.directory, serverKey: owner.serverKey, sessionID: owner.sessionID, toolCallID: owner.toolCallID },
+      resourceUri: value.resourceUri as `ui://${string}`,
+      ...(tool ? { tool } : {}),
+    }
   }
   if (typeof value.viewId !== "string") return undefined
+  if (value.action === "tool-update") {
+    const tool = parseToolData(value.tool)
+    return tool ? { action: "tool-update", viewId: value.viewId, tool } : undefined
+  }
   if (value.action === "bounds") {
     const b = value.bounds
     if (!isRecord(b) || !finite(b.x) || !finite(b.y) || !finite(b.width) || !finite(b.height) || b.width < 0 || b.height < 0) return undefined

@@ -192,3 +192,22 @@ test("rows are grouped by server and a not-now answer hides the row until the co
   await sidecar.host.command({ action: "observe", ref, serverName: "Docs", observation: { entry: v2 } })
   expect(main.list().map((item) => [item.serverName, item.revision])).toEqual([["Docs", 2], ["Lint", 1]])
 })
+
+// #1886 r6 Major 3 (AC-02 / §5.1): a skill approved as a static manifest that is now listed as dynamic keeps nothing.
+// Red if the old static grant still reads as approved, or the switch leaves the row in place without asking again.
+test("a static approval does not survive the skill turning dynamic; the root is read and asked for again", async () => {
+  const { db, store } = ledger()
+  const bytes = new TextEncoder().encode("---\nname: review\ndescription: Reviews a change\n---\nnow dynamic\n")
+  const { main, sidecar } = wired(() => store, { readRoot: async () => bytes })
+  await sidecar.host.command({ action: "observe", ref, serverName: "Docs", observation: { entry: v1 } })
+  allow(db, staticDigest(v1), 1)
+  expect(await sidecar.host.command({ action: "read", ref, serverName: "Docs" })).toMatchObject({ consent: { state: "approved" } })
+  const dynamic: McpSkill = { ...entry([]), resources: "dynamic" }
+  const switched = await sidecar.host.command({ action: "read", ref, serverName: "Docs", entry: dynamic })
+  if (!switched.ok) throw new Error("read failed")
+  expect(switched.consent.state).not.toBe("approved")
+  expect(switched.revision).toBeGreaterThan(1)
+  expect(readMcpSkillConsent(db, ref)).toBeUndefined()
+  const expected = sha(JSON.stringify([ref.uri, "dynamic", sha(bytes), bytes.byteLength]))
+  expect(main.list()).toMatchObject([{ serverName: "Docs", contentSha256: expected, revision: switched.revision }])
+})

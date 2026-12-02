@@ -49,8 +49,9 @@ import { Global } from "@opencode/util/global" // codepuppy(#1885): engine state
 import fsp from "node:fs/promises"
 import path from "node:path"
 import { Skill } from "../skill.js" // codepuppy(#1885)
+import { Permission } from "../permission.js" // codepuppy(#1886): App tools/call reuses the original MCP permission path
 import type { McpSkill } from "@opencode/util/codepuppy-skill-consent" // codepuppy(#1885)
-import { emitMcpRuntimeEvent, publishMcpRuntime, type McpUiResourceRead } from "@opencode/util/codepuppy-mcp-runtime" // codepuppy(#1886)
+import { emitMcpRuntimeEvent, publishMcpRuntime, type McpAppModelContext, type McpUiResourceRead } from "@opencode/util/codepuppy-mcp-runtime" // codepuppy(#1886)
 import { isRecord } from "@opencode/util/record" // codepuppy(#1886)
 // codepuppy(#1563, #1564, #1565, ADR-041) ── Code Puppy's startup rules, named causes, bundled declarations, refused name collisions.
 import { readFileSync } from "node:fs"
@@ -298,6 +299,8 @@ export const layer = (options?: Options) =>
       const credentials = yield* Credential.Service
       const fetch = yield* FetchHttpClient.Fetch
       const pool = yield* McpPool.Service
+      // codepuppy(#1886): present wherever `node` builds this layer (Permission.node is a dep); without it App calls are refused.
+      const permission = Option.getOrUndefined(yield* Effect.serviceOption(Permission.Service))
       const root = yield* Effect.scope
       const fork = yield* FiberSet.makeRuntime<never, void, never>()
       // Server scopes close in parallel on shutdown, so one slow server's stop grace does not delay
@@ -962,12 +965,15 @@ export const layer = (options?: Options) =>
           ),
         })
 
+      // codepuppy(#1886): assigned once the runtime bridge is published; a closed connection closes its App views (§5.3).
+      let serverClosed: (entry: ServerEntry) => Effect.Effect<void> = () => Effect.void
       const disposeServer = Effect.fnUntraced(function* (entry: ServerEntry) {
         yield* interruptReconnect(entry)
         yield* Effect.tryPromise(() => entry.resourceWatches.dispose()).pipe(Effect.ignore)
         yield* releaseEntrySessions(entry)
         yield* entry.connection.stop
         if (entry.registration) yield* entry.registration.dispose
+        yield* serverClosed(entry)
       })
 
       const replaceServer = Effect.fnUntraced(function* (name: ServerName, serverConfig: Mcp.ServerConfig) {
@@ -1538,6 +1544,34 @@ export const layer = (options?: Options) =>
       const listedTool = (entry: ServerEntry, name: string) => entry.connection.tools?.find((tool) => tool.name === name)
       const uiMeta = (meta: unknown) =>
         isRecord(meta) && isRecord(meta["ui"]) ? (meta["ui"] as { resourceUri?: unknown; visibility?: unknown; csp?: unknown }) : undefined
+      // codepuppy(#1886) ── §4.5 `ui/update-model-context`: each view's latest context, per session. It is untrusted data for
+      // the session's next user turn only: recorded as background context when that turn is enqueued, never as an
+      // instruction and never starting a turn by itself.
+      const viewContexts = new Map<string, Map<string, McpAppModelContext>>()
+      yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
+        Stream.runForEach((event) => {
+          const views = event.data.item.type === "user" ? viewContexts.get(event.data.sessionID) : undefined
+          if (!views) return Effect.void
+          viewContexts.delete(event.data.sessionID)
+          return bus
+            .publish(SessionEvent.Synthetic, {
+              sessionID: event.data.sessionID,
+              text: McpTasks.appContextText([...views.values()]),
+              description: "MCP App view context",
+              metadata: { codepuppyMcpAppContext: { viewIds: [...views.keys()] } },
+            })
+            .pipe(Effect.ignore)
+        }),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      const authorizeApp = (input: Parameters<NonNullable<typeof permission>["assert"]>[0]) =>
+        permission ? permission.assert(input).pipe(Effect.mapError(() => new McpAppDeniedError())) : Effect.fail(new McpAppDeniedError())
+      serverClosed = (entry) =>
+        skillServerKey(entry).pipe(
+          Effect.map((serverKey) => emitMcpRuntimeEvent({ type: "mcp.server.closed", directory: location.directory, serverKey })),
+          Effect.ignore,
+        )
+      // codepuppy ── end
       const unpublishRuntime = publishMcpRuntime({
         directory: location.directory,
         tasks: {
@@ -1554,6 +1588,11 @@ export const layer = (options?: Options) =>
                 return { serverKey: yield* skillServerKey(entry), resourceUri: resourceUri as `ui://${string}` }
               }),
             ),
+          toolIcons: (server) => {
+            const icons: Record<string, readonly unknown[]> = {}
+            for (const tool of entries.get(ServerName.make(server))?.connection.tools ?? []) if (tool.icons?.length) icons[tool.name] = tool.icons
+            return Promise.resolve(icons)
+          },
           resource: (serverKey, uri) =>
             runPromise(
               keyed(serverKey, (name) =>
@@ -1591,8 +1630,21 @@ export const layer = (options?: Options) =>
                 }),
               ),
             ),
-          callTool: (serverKey, name, args, signal) =>
-            runPromise(keyed(serverKey, (server) => service.callTool({ server, name, args })), { signal }),
+          // §4.5: an App call is bound to its view's server and goes through the same permission path as the model's call
+          // of that tool, in the view's session; a denial never reaches the server.
+          callTool: (owner, name, args, signal) =>
+            runPromise(
+              keyed(owner.serverKey, (server) =>
+                authorizeApp({
+                  sessionID: owner.sessionID as Session.ID,
+                  action: effectiveName({ name, options: { namespace: normalizedName({ name: server }) } }),
+                  resources: ["*"],
+                  save: ["*"],
+                  metadata: { input: args, codepuppyMcpApp: { toolCallID: owner.toolCallID } },
+                }).pipe(Effect.andThen(service.callTool({ server, name, args }))),
+              ),
+              { signal },
+            ),
           readResource: (serverKey, uri, signal) =>
             runPromise(
               keyed(serverKey, (server) =>
@@ -1608,6 +1660,15 @@ export const layer = (options?: Options) =>
               ),
               { signal },
             ),
+        },
+        // §4.5: the latest context of each view replaces the earlier one and is consumed by the session's next user turn.
+        modelContext: (owner, context) => {
+          const views = viewContexts.get(owner.sessionID) ?? new Map<string, McpAppModelContext>()
+          if (context) views.set(owner.viewId, context)
+          else views.delete(owner.viewId)
+          if (views.size) viewContexts.set(owner.sessionID, views)
+          else viewContexts.delete(owner.sessionID)
+          return Promise.resolve()
         },
         skills: {
           readRoot: (ref) =>
@@ -1628,7 +1689,14 @@ export const layer = (options?: Options) =>
                 ),
         },
       })
-      yield* Effect.addFinalizer(() => Effect.sync(unpublishRuntime))
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          unpublishRuntime()
+          viewContexts.clear()
+          // §5.3: a disposed Location closes every App view bound to it.
+          emitMcpRuntimeEvent({ type: "mcp.location.closed", directory: location.directory })
+        }),
+      )
       // codepuppy ── end
       return service
     }),
@@ -1679,11 +1747,19 @@ export function configured(options?: Options) {
       McpPool.node,
       Skill.node, // codepuppy(#1885): remote skills bind into the skill registry
       Global.node, // codepuppy(#1885): background task records live under the engine state dir
+      Permission.node, // codepuppy(#1886): App tools/call reuses the MCP permission path
     ],
   })
 }
 
 export const node = configured()
+
+/** codepuppy(#1886): the permission path refused an App's tools/call; nothing was sent to the server. */
+class McpAppDeniedError extends Error {
+  constructor() {
+    super("denied")
+  }
+}
 
 // Schema `optional` strips undefined-valued properties on encode, so fields can assign
 // optional properties directly instead of conditionally spreading them.

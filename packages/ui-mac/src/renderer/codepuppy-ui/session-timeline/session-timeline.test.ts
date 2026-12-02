@@ -53,7 +53,9 @@ describe("REQ-125 C5/C6 时间线真实 Solid 挂载(happy-dom 子进程)", () =
     // S9: the fourth permission tier also projects its user and assistant footnotes (126 → 127).
     // #1844: protocol-agnostic allowance cards and 5-hour window (127 → 129).
     // #1886: MCP tool card background task + interactive view open/reopen (129 → 131).
-    expect(output).toContain("131 pass")
+    // #1886 r6: a view opened while the call runs receives the card's later result (131 → 132).
+    // #1886 r6: an open reply mounts the view, a session switch closes it, a validated tool icon shows (132 → 134).
+    expect(output).toContain("134 pass")
     expect(output).toContain("0 fail")
   })
 })

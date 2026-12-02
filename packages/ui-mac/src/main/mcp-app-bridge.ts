@@ -1,16 +1,17 @@
-import type { JsonRpcMessage, McpViewOwner } from "../shared/mcp-app"
+import type { JsonRpcMessage, McpViewOwner, McpViewToolData } from "../shared/mcp-app"
 
 // MCP 2026 design §4.5 closed method table. Untrusted app messages arrive here only through the shell
 // preload's MessagePort; nothing else (no generic invoke, files, credentials or server selector) is reachable.
 
-/** Engine-backed ports bound to the view's originating server (R-D). */
+/** Engine-backed ports bound to the view's owner: its project's Location, server and session (R-D). */
 export type McpAppServices = {
   resource(owner: McpViewOwner, uri: `ui://${string}`): Promise<{ html: string; title?: string; serverName: string; csp?: { connectDomains?: unknown; resourceDomains?: unknown } } | undefined>
-  toolVisibility(serverKey: string, name: string): Promise<readonly ("model" | "app")[] | undefined>
-  callTool(serverKey: string, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown>
-  readResource(serverKey: string, uri: string, signal: AbortSignal): Promise<unknown>
-  /** Untrusted view context for the owner's next user turn only; replaces the previous value. */
-  setModelContext(owner: McpViewOwner, context: unknown): void
+  toolVisibility(owner: McpViewOwner, name: string): Promise<readonly ("model" | "app")[] | undefined>
+  /** Checked by the engine against the session's MCP permission path before anything reaches the server. */
+  callTool(owner: McpViewOwner, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown>
+  readResource(owner: McpViewOwner, uri: string, signal: AbortSignal): Promise<unknown>
+  /** Untrusted view context for the owner's next user turn only; replaces the previous value (undefined clears it). */
+  setModelContext(owner: McpViewOwner, viewId: string, context: { content?: unknown; structuredContent?: unknown } | undefined): Promise<void>
 }
 export type McpAppBridgeHost = {
   protocolVersion: string
@@ -25,11 +26,34 @@ const record = (value: unknown): value is Record<string, unknown> => !!value && 
 
 export function createMcpAppBridge(input: {
   owner: McpViewOwner
+  /** The view this bridge serves; known before the carrier creates the bridge. */
+  viewId: () => string
   services: McpAppServices
   host: McpAppBridgeHost
   send: (message: JsonRpcMessage) => void
+  /** The originating card's arguments and, once known, its result or cancellation (§4.5). */
+  tool?: McpViewToolData
 }) {
   let initialized = false
+  // Card data waits for `ui/notifications/initialized`, then goes out once each: input first, then result or cancellation.
+  const pending: McpViewToolData = { ...input.tool }
+  let inputSent = false
+  let outcomeSent = false
+  const flush = () => {
+    if (!initialized || closed) return
+    if (pending.input && !inputSent) {
+      inputSent = true
+      input.send({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: pending.input } })
+    }
+    if (outcomeSent) return
+    if (pending.result) {
+      outcomeSent = true
+      input.send({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: pending.result })
+    } else if (pending.cancelled) {
+      outcomeSent = true
+      input.send({ jsonrpc: "2.0", method: "ui/notifications/tool-cancelled", params: pending.cancelled })
+    }
+  }
   let busy = false
   let closed = false
   const abort = new AbortController()
@@ -47,22 +71,28 @@ export function createMcpAppBridge(input: {
         return reply(id, { protocolVersion: input.host.protocolVersion, hostInfo: input.host.hostInfo, hostCapabilities: { serverTools: {}, serverResources: {} }, hostContext: input.host.hostContext() })
       case "ui/notifications/initialized":
         initialized = true
-        return
+        return flush()
       case "ping":
         return reply(id, {})
       case "tools/call": {
         if (!record(params) || typeof params.name !== "string" || (params.arguments !== undefined && !record(params.arguments))) return fail(id, INVALID, "Invalid params")
-        const visibility = (await input.services.toolVisibility(input.owner.serverKey, params.name)) ?? ["model", "app"]
+        const visibility = (await input.services.toolVisibility(input.owner, params.name)) ?? ["model", "app"]
         if (!visibility.includes("app")) return fail(id, DENIED, "Tool not available to this view", { reason: "denied" })
-        return reply(id, await input.services.callTool(input.owner.serverKey, params.name, (params.arguments ?? {}) as Record<string, unknown>, abort.signal))
+        return reply(id, await input.services.callTool(input.owner, params.name, (params.arguments ?? {}) as Record<string, unknown>, abort.signal))
       }
       case "resources/read":
         if (!record(params) || typeof params.uri !== "string") return fail(id, INVALID, "Invalid params")
-        return reply(id, await input.services.readResource(input.owner.serverKey, params.uri, abort.signal))
-      case "ui/update-model-context":
+        return reply(id, await input.services.readResource(input.owner, params.uri, abort.signal))
+      case "ui/update-model-context": {
         if (!record(params)) return fail(id, INVALID, "Invalid params")
-        input.services.setModelContext(input.owner, params)
+        // Only the two specified fields travel; anything else the view adds is dropped.
+        const context = {
+          ...(params.content === undefined ? {} : { content: params.content }),
+          ...(params.structuredContent === undefined ? {} : { structuredContent: params.structuredContent }),
+        }
+        await input.services.setModelContext(input.owner, input.viewId(), Object.keys(context).length ? context : undefined)
         return reply(id, {})
+      }
       case "ui/notifications/size-changed": {
         if (!record(params)) return
         const max = input.host.maxSize()
@@ -98,6 +128,13 @@ export function createMcpAppBridge(input: {
       if (closed || (!initialized && method !== "ui/notifications/host-context-changed")) return false
       input.send({ jsonrpc: "2.0", method, params })
       return true
+    },
+    /** The card's later outcome; delivered now if the view is initialized, otherwise with the rest after initialization. */
+    deliver(tool: McpViewToolData) {
+      if (tool.input && !pending.input) pending.input = tool.input
+      if (tool.result && !pending.result && !pending.cancelled) pending.result = tool.result
+      if (tool.cancelled && !pending.result && !pending.cancelled) pending.cancelled = tool.cancelled
+      flush()
     },
     /** Sends ui/resource-teardown, then refuses everything after (late responses are dropped). */
     teardown() {

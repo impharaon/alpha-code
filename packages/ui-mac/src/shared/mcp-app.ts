@@ -8,7 +8,10 @@ export type McpAppNetworkPolicy = {
   connectOrigins: readonly HttpsOrigin[]
   resourceOrigins: readonly HttpsOrigin[]
 }
-export type McpViewOwner = { serverKey: string; sessionID: string; toolCallID: string }
+/** The card that opened a view: its project's engine Location (`directory`), server, session and tool call (§4.5 R-D). */
+export type McpViewOwner = { directory: string; serverKey: string; sessionID: string; toolCallID: string }
+/** The originating card's data for the view (§4.5): arguments, then its CallToolResult or cancellation. */
+export type McpViewToolData = { input?: Record<string, unknown>; result?: Record<string, unknown>; cancelled?: { reason?: string } }
 export type McpViewNotice = { reason: "external-link-blocked" | "request-denied"; message: string }
 export type McpViewState = {
   viewId: string
@@ -24,7 +27,9 @@ export type McpViewReply =
   | { ok: true; viewId: string; view: McpViewState }
   | { ok: false; reason: "invalid-resource" | "connection-closed" | "view-closed" | "denied" }
 export type McpViewAction =
-  | { action: "open"; owner: McpViewOwner; resourceUri: `ui://${string}` }
+  | { action: "open"; owner: McpViewOwner; resourceUri: `ui://${string}`; tool?: McpViewToolData }
+  /** The card moved on (result or cancellation) after its view opened. */
+  | { action: "tool-update"; viewId: string; tool: McpViewToolData }
   | { action: "bounds"; viewId: string; bounds: McpViewBounds }
   | { action: "dismiss-notice"; viewId: string }
   | { action: "close"; viewId: string }

@@ -22,6 +22,10 @@ export type McpTaskView = {
   }
   inputError?: string
 }
+/** The view an App request comes from: the card that opened it, in its session (§4.5). */
+export type McpAppCallOwner = { serverKey: string; sessionID: string; toolCallID: string }
+/** `ui/update-model-context`: untrusted data for the session's next user turn; the latest value replaces the earlier one. */
+export type McpAppModelContext = { content?: unknown; structuredContent?: unknown }
 export type McpUiResourceRead = {
   html: string
   title?: string
@@ -41,17 +45,27 @@ export interface McpLocationRuntime {
     /** The `ui://` view declared by a listed tool of this server, with the server's identity; undefined when none. */
     toolView(server: string, tool: string): Promise<{ serverKey: string; resourceUri: `ui://${string}` } | undefined>
     resource(serverKey: string, uri: `ui://${string}`): Promise<McpUiResourceRead | undefined>
+    /** Raw `icons` of each listed tool of this server; only the host's safe-icon entry may make them displayable (§4.6). */
+    toolIcons(server: string): Promise<Record<string, readonly unknown[]>>
     toolVisibility(serverKey: string, name: string): Promise<readonly ("model" | "app")[] | undefined>
-    callTool(serverKey: string, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown>
+    /** Goes through the same permission path as the model's call of this tool, in the owner's session. */
+    callTool(owner: McpAppCallOwner, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown>
     readResource(serverKey: string, uri: string, signal: AbortSignal): Promise<unknown>
   }
+  /** Stores (or with `undefined` clears) one view's context for its session's next user turn. */
+  modelContext(owner: { sessionID: string; viewId: string }, context: McpAppModelContext | undefined): Promise<void>
   readonly skills: {
     /** Reads a dynamic skill's root `SKILL.md` bytes for the consent preview; undefined when this Location cannot. */
     readRoot(ref: RemoteSkillRef): Promise<Uint8Array | undefined>
   }
 }
 
-export type McpRuntimeEvent = { type: "mcp.task.changed"; directory: string; task: McpTaskView }
+export type McpRuntimeEvent =
+  | { type: "mcp.task.changed"; directory: string; task: McpTaskView }
+  /** A server connection of this Location closed; its App views close with it (§5.3). */
+  | { type: "mcp.server.closed"; directory: string; serverKey: string }
+  /** The Location was disposed; every App view bound to it closes. */
+  | { type: "mcp.location.closed"; directory: string }
 
 type Slot = { runtimes: Map<string, McpLocationRuntime>; listeners: Set<(event: McpRuntimeEvent) => void> }
 const slotKey = Symbol.for("codepuppy.mcp.runtime")

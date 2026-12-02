@@ -3,7 +3,7 @@ import { CODEPUPPY_BOOTSTRAP_VERSION } from "@opencode/util/codepuppy-bootstrap"
 // Integration layer: one generation's launcher descriptor from the real bundle inventory and #1759's binding, and main's bridge
 // over a paired port with the sidecar host (real dependency reader, real install ledger). No Electron, engine or network.
 import { afterEach, beforeEach, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseCodePuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
@@ -14,7 +14,7 @@ import { packageStoreFixture, seedInstalledPackage } from "../../test-component/
 import { forkLauncherAuthority, openConnectorLaunchMain } from "./connector-launch-generation"
 import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
 import { createConnectorLaunchState } from "./connector-launch-state"
-import { hostLauncherPlatform } from "./connector-launchers"
+import { hostLauncherPlatform, launcherEntries } from "./connector-launchers"
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 
 const roots: string[] = []
@@ -51,7 +51,7 @@ async function fixture() {
 
 test.skipIf(!platform)("the packaged descriptor consumes #1759's binding as given, crosses the bootstrap parser, and a missing bundle refuses the fork", async () => {
   const f = await fixture()
-  const authority = forkLauncherAuthority(f.input)!
+  const authority = (await forkLauncherAuthority(f.input))!
   const launchers = authority.environment
   expect(launchers.packageManagerEnv).toEqual(f.binding)
   expect(launchers.node.startsWith(join(f.resources, "connector-launchers") + "/")).toBe(true)
@@ -62,10 +62,25 @@ test.skipIf(!platform)("the packaged descriptor consumes #1759's binding as give
   expect(parseCodePuppyBootstrap({ ...base, sidecarGeneration: 2, launchers }).launchers).toEqual(launchers)
   expect((await authority.resolveAssets()).node).toBe(launchers.node)
   rmSync(join(f.resources, "connector-launchers", "runtime.json"))
-  expect(() => forkLauncherAuthority(f.input)).toThrow("bundled connector launchers are unreadable")
+  await expect(forkLauncherAuthority(f.input)).rejects.toThrow("bundled connector launchers are unreadable")
   const lines: string[] = []
-  expect(forkLauncherAuthority({ ...f.input, required: false, log: (line) => lines.push(line) })).toBeUndefined()
+  expect(await forkLauncherAuthority({ ...f.input, required: false, log: (line) => lines.push(line) })).toBeUndefined()
   expect(lines).toHaveLength(1)
+})
+
+// #1891: the fence runs the bundled Node for every sandboxed Node child, so a bundled Node whose bytes differ from runtime.json
+// never reaches a fork: required resources refuse it, a dev tree runs without launchers.
+test.skipIf(!platform)("a tampered bundled Node refuses the packaged fork and leaves a dev tree without launchers", async () => {
+  const f = await fixture()
+  expect(await forkLauncherAuthority(f.input)).toBeDefined()
+  const node = join(f.resources, "connector-launchers", launcherEntries(platform!).node)
+  appendFileSync(node, "tampered")
+  await expect(forkLauncherAuthority(f.input)).rejects.toThrow(
+    `bundled connector launchers failed verification: launcher content mismatch: ${launcherEntries(platform!).node}`,
+  )
+  const lines: string[] = []
+  expect(await forkLauncherAuthority({ ...f.input, required: false, log: (line) => lines.push(line) })).toBeUndefined()
+  expect(lines).toEqual([expect.stringContaining("connector launchers failed verification in this dev tree (launcher content mismatch")])
 })
 
 // #1882 R-04: source-only resources carry no generated descriptor ⇒ never probe native/*/build, never read tools.json;
@@ -73,18 +88,18 @@ test.skipIf(!platform)("the packaged descriptor consumes #1759's binding as give
 test.skipIf(!platform)("source-only resources give no launcher descriptor; a dev tree without tools.json gets empty declarations", async () => {
   const f = await fixture()
   const lines: string[] = []
-  expect(forkLauncherAuthority({ ...f.input, resources: { resourcesRoot: f.resources }, required: false, log: (line) => lines.push(line) })).toBeUndefined()
+  expect(await forkLauncherAuthority({ ...f.input, resources: { resourcesRoot: f.resources }, required: false, log: (line) => lines.push(line) })).toBeUndefined()
   expect(lines.join("\n")).toContain("tracked sources only")
   rmSync(join(f.resources, "office-mcp", "tools.json"))
-  const authority = forkLauncherAuthority({ ...f.input, required: false, log: (line) => lines.push(line) })!
+  const authority = (await forkLauncherAuthority({ ...f.input, required: false, log: (line) => lines.push(line) }))!
   expect(Object.keys(authority.environment.firstPartyCacheRoots)).toEqual([])
   expect(lines.join("\n")).toContain("no Office/Video declarations")
-  expect(() => forkLauncherAuthority(f.input)).toThrow()
+  await expect(forkLauncherAuthority(f.input)).rejects.toThrow()
 })
 
 test.skipIf(!platform)("main answers the sidecar host with this authority's assets and the installed declaration's dependency facts", async () => {
   const f = await fixture()
-  const authority = forkLauncherAuthority(f.input)!
+  const authority = (await forkLauncherAuthority(f.input))!
   const card = { id: "mcp:git", type: "mcp", name: "git", displayName: "Git", description: "", source: "official", category: "dev", version: "1.0.0", installSpec: { kind: "mcp", mcpType: "local", command: ["uvx", "mcp-server-git"], runtimeDep: ["uv", "git", "docker-for-this-test"] } } as CatalogEntry
   await seedInstalledPackage({ id: "mcp:git", kind: "mcp", name: "git", version: "1.0.0", presentation: { runtimeDep: "uv, git, docker-for-this-test" }, origin: "catalog", leaf: { type: "local", command: ["uvx", "mcp-server-git"] } }, currentUserData)
 
@@ -131,7 +146,7 @@ test("main's secret facts refine only an unclassified failure", async () => {
   expect(connectorSecretNeed("github")).toMatchObject({fields:["GITHUB_PERSONAL_ACCESS_TOKEN"]})
   const f = await fixture()
   const launches = createConnectorLaunchState("2", { retry: async () => ({ ok: true }), diagnostic: async () => ({ ok: false, error: "unavailable" }), openNetworkApproval: async () => ({ ok: false, error: "unavailable" }), chooseWorkspace: async () => ({ ok: false, error: "unavailable" }) })
-  const main = openConnectorLaunchMain({ sidecarGeneration: "2", authority: forkLauncherAuthority(f.input)!, launches, proxyPort: undefined, post: () => {} })
+  const main = openConnectorLaunchMain({ sidecarGeneration: "2", authority: (await forkLauncherAuthority(f.input))!, launches, proxyPort: undefined, post: () => {} })
   const failed = (server: string, failure: object) => ({ type: "codepuppy.connector-launch.changed", snapshot: { identity: { directory: f.root, server, attempt: `a-${server}` }, sidecarGeneration: "2", sequence: 1, state: { phase: "failed", failure, diagnostic: `a-${server}` } } })
   main.receive(failed("github", { kind: "unknown", detail: "401 Bad credentials" }))
   main.receive(failed("fetch", { kind: "download", detail: "ECONNREFUSED" }))

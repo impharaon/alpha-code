@@ -910,7 +910,8 @@ export async function spawnLocalServer(
   // #1882 R-04:documents / launchers / Office 声明与本代其余资源读取共用这一次解析。
   const resourceSource = options.resources ?? defaultDesktopResourceSource({ packaged: electronNs.app.isPackaged })
   const resources = forkDesktopResources(resourceSource)
-  const launcher = forkLauncherAuthority({
+  // #1891: verified before the document carries it — the fence runs this Node for every sandboxed Node child.
+  const launcher = await forkLauncherAuthority({
     userData: realpathSync(options.userDataPath),
     resources,
     required: desktopResourcesRequired(resourceSource),

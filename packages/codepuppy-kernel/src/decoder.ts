@@ -68,11 +68,15 @@ function decode(input: unknown): PackageDecodeResult {
   if (input.materialization === "copy") {
     if (input.link !== undefined) errors.push(error("schema", "/link", "Copy packages cannot carry a link"))
     checkStructure(input.tree, "tree", "/tree", errors)
+    const symlinks = new Map<string, string>()
+    if (Array.isArray(input.tree)) input.tree.forEach(node => {
+      if (record(node) && node.kind === "symlink" && typeof node.path === "string" && typeof node.target === "string") symlinks.set(node.path, node.target)
+    })
     if (Array.isArray(input.tree)) input.tree.forEach((node, index) => {
       if (!record(node)) return
       if (!pluginRelativePath(node.path)) errors.push(error("path-escape", "/tree/" + index + "/path", "Tree path must be relative"))
       if (typeof node.path === "string" && node.kind !== "directory") content.set(node.path, String(node.kind))
-      if (node.kind === "symlink" && typeof node.path === "string" && typeof node.target === "string" && symlinkEscapes(node.path, node.target)) errors.push(error("path-escape", "/tree/" + index + "/target", "Symlink escapes the package"))
+      if (node.kind === "symlink" && typeof node.path === "string" && typeof node.target === "string" && symlinkEscapes(node.path, node.target, symlinks)) errors.push(error("path-escape", "/tree/" + index + "/target", "Symlink escapes the package"))
     })
     if (validatePluginStructure(input.tree, "tree").valid && input.treeDigest !== pluginTreeDigest(input.tree as TreeNode[])) errors.push(error("schema", "/treeDigest", "Tree digest does not match"))
   } else if (input.materialization === "link") {
@@ -194,12 +198,32 @@ function optionalString(value: unknown): boolean { return value === undefined ||
 function pointer(key: string): string { return key.replaceAll("~", "~0").replaceAll("/", "~1") }
 function error(code: KernelErrorCode, path: string, detail: string): KernelError { return { code, path, detail } }
 function failure(code: KernelErrorCode, path: string, detail: string): PackageDecodeResult { return { ok: false, errors: [error(code, path, detail)] } }
-function symlinkEscapes(path: string, target: string): boolean {
-  if (!target || target.startsWith("/") || /^[A-Za-z]:/.test(target) || target.includes("\\") || target.includes("\0")) return true
-  let depth = path.split("/").length - 1
-  for (const part of target.split("/")) {
-    if (part === "..") { if (--depth < 0) return true; continue }
-    if (part && part !== ".") depth++
+function symlinkEscapes(path: string, target: string, symlinks: Map<string, string>): boolean {
+  if (invalidSymlinkTarget(target)) return true
+  const parent = resolvePackagePath(path.split("/").slice(0, -1), symlinks, [], new Set())
+  return parent === undefined || resolvePackagePath(target.split("/"), symlinks, parent, new Set([path])) === undefined
+}
+function invalidSymlinkTarget(target: string): boolean {
+  return !target || target.startsWith("/") || /^[A-Za-z]:/.test(target) || target.includes("\\") || target.includes("\0")
+}
+function resolvePackagePath(parts: string[], symlinks: Map<string, string>, resolved: string[], active: Set<string>): string[] | undefined {
+  const pending: (string | { end: string })[] = parts.toReversed()
+  while (pending.length) {
+    const part = pending.pop()!
+    if (typeof part !== "string") { active.delete(part.end); continue }
+    if (!part || part === ".") continue
+    if (part === "..") {
+      if (!resolved.length) return
+      resolved.pop()
+      continue
+    }
+    const path = [...resolved, part].join("/")
+    const target = symlinks.get(path)
+    if (target === undefined) { resolved.push(part); continue }
+    if (active.has(path) || invalidSymlinkTarget(target)) return
+    active.add(path)
+    // End markers keep cycle detection local to an expansion; finite reuse of a link is valid.
+    pending.push({ end: path }, ...target.split("/").reverse())
   }
-  return false
+  return resolved
 }

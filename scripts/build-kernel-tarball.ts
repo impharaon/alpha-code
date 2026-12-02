@@ -24,7 +24,7 @@ export async function buildKernelTarball(outputPath?: string, options: { allowDi
   }
   const commit = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: root })
   const alphaCodeCommit = commit.stdout.toString().trim()
-  if (commit.exitCode !== 0 || !/^[a-f0-9]{40}$/.test(alphaCodeCommit)) throw new Error("Kernel distribution requires a 40-hex alpha-code commit")
+  if (commit.exitCode !== 0 || !/^[a-f0-9]{40}$/.test(alphaCodeCommit)) throw new Error("Kernel distribution requires a 40-hex git commit")
   const manifest = await Bun.file(resolve(root, "package.json")).json()
   const built = await Bun.build({ entrypoints: [resolve(root, "src/index.ts")], target: "browser", format: "esm", minify: true })
   if (!built.success) throw new AggregateError(built.logs, "Kernel must bundle without Node or external modules")

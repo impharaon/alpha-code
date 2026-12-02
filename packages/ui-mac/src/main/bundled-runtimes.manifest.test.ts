@@ -14,11 +14,11 @@ import {
   type BundledResource,
   type BundledRuntimeManifest,
   type DesktopTarget,
-} from "./bundled-runtimes.manifest"
-import { bundledResourceMappings, verifyBundledRuntimes } from "./bundled-runtimes"
-import { retainPackagedVideoInventory } from "./video-runtime-artifacts"
+} from "../../scripts/bundled-runtimes.manifest"
+import { bundledResourceMappings, verifyBundledRuntimes } from "../../scripts/bundled-runtimes"
+import { retainPackagedVideoInventory } from "../../scripts/video-runtime-artifacts"
 
-const packageDir = resolve(import.meta.dir, "..")
+const packageDir = resolve(import.meta.dir, "../..")
 const repoPackages = resolve(packageDir, "..")
 const mac: DesktopTarget = { platform: "darwin", arch: "arm64" }
 const win: DesktopTarget = { platform: "win32", arch: "x64" }

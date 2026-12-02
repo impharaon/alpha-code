@@ -29,7 +29,7 @@ import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { CODEPUPPY_OFFICE_PYTHON_SLOT, CODEPUPPY_OFFICE_SERVER_SLOT, WORKSPACE_MARKER, codepuppyOfficeInstallCommand, type CodePuppyOfficeFormat } from "../src/shared/office-advisories"
-import { downloadBuildAsset } from "./build-download"
+import { BUILD_RETRY_DELAYS_MS, downloadBuildAsset, packageManagerCacheDir } from "./build-download"
 import { OFFICE_RUNTIME_BUILD_DIR, checkOfficeRuntime, machOArchs, resolveTargetArch, type TargetArch } from "./target-arch"
 
 const scriptPath = fileURLToPath(import.meta.url)
@@ -244,8 +244,21 @@ function install(input: {
     const bin = join(root, process.platform === "win32" ? "Scripts" : "bin")
     mkdirSync(bin, { recursive: true })
     const shippedBin = new Set(readdirSync(bin))
-    const pipInstall = [...python, "-m", "pip", "--isolated", "install", "--disable-pip-version-check", "--no-input", "--no-compile", "--require-hashes", "--only-binary=:all:", "-r", input.requirementsPath]
-    retry(3, () => run(pipInstall[0]!, pipInstall.slice(1)))
+    // #1882 R-03:wheel 缓存归入同一构建缓存根(--isolated 下环境变量 / 配置不生效,只能显式 --cache-dir;--require-hashes 照核每个 wheel)。
+    const pipInstall = [...python, "-m", "pip", "--isolated", "install", "--disable-pip-version-check", "--no-input", "--no-compile", "--cache-dir", packageManagerCacheDir("pip"), "--require-hashes", "--only-binary=:all:", "-r", input.requirementsPath]
+    // 只重试网络瞬时失败(退避 3/6/12/24 s);哈希不符、无匹配 wheel、依赖冲突等永久失败当场报出。
+    // The build runs synchronously inside its file lock, so this is the synchronous twin of retryBuildAcquisition: same delays.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        run(pipInstall[0]!, pipInstall.slice(1))
+        break
+      } catch (error) {
+        if (!pipFailureIsTransient(error) || attempt > BUILD_RETRY_DELAYS_MS.length) throw error
+        const ms = BUILD_RETRY_DELAYS_MS[attempt - 1]!
+        console.warn(`[build-download] office-runtime/pip: attempt ${attempt} failed (network); retrying in ${ms / 1000}s`)
+        Bun.sleepSync(ms)
+      }
+    }
     run(python[0]!, [...python.slice(1), "-m", "pip", "--isolated", "check"])
     assertInstalledMatchesLock(python, input.locked, input.lock.requires)
     const stdlib = process.platform === "win32" ? join(root, "Lib") : join(root, "lib", "python3.11")
@@ -432,15 +445,12 @@ function measure(dir: string) {
   return { bytes, files, machO }
 }
 
-function retry<T>(attempts: number, action: () => T): T {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return action()
-    } catch (error) {
-      if (attempt >= attempts) throw error
-      console.warn(`[alpha:office-runtime] attempt ${attempt}/${attempts} failed, retrying: ${error instanceof Error ? error.message : error}`)
-    }
-  }
+/** pip's network-layer failures (connection, DNS, timeout, TLS, truncated read, 5xx). Hash mismatches, missing wheels and resolver
+ *  conflicts are permanent and never retried. */
+export function pipFailureIsTransient(error: unknown) {
+  const text = error instanceof Error ? error.message : String(error)
+  if (/DO NOT MATCH THE HASHES|No matching distribution|ResolutionImpossible|conflicting dependencies|Invalid requirement/i.test(text)) return false
+  return /ConnectionError|NewConnectionError|Max retries exceeded|ReadTimeoutError|ConnectTimeoutError|Temporary failure in name resolution|nodename nor servname|Connection (reset|refused|aborted)|IncompleteRead|ProtocolError|SSLError|HTTP error 5\d\d|\b50[0-9] Server Error/i.test(text)
 }
 
 function run(cmd: string, args: string[], options: { env?: Record<string, string>; cwd?: string; input?: string } = {}): string {

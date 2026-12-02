@@ -4,8 +4,8 @@ import { afterEach, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { BundledResource, BundledRuntimeManifest } from "./bundled-runtimes.manifest"
-import { DesktopResourcesError, materializeDesktopResources } from "./desktop-resources"
+import type { BundledResource, BundledRuntimeManifest } from "../../scripts/bundled-runtimes.manifest"
+import { DesktopResourcesError, materializeDesktopResources } from "../../scripts/desktop-resources"
 
 const roots: string[] = []
 afterEach(() => {
@@ -73,4 +73,34 @@ test("a required file the runtime filter excludes is refused in either readiness
     const error = await materializeDesktopResources({ manifest: conflicting, target: mac, packageDir: dir, readiness }).catch((caught) => caught)
     expect((error as Error).message).toContain("runtime-filter-required-file: office-mcp requires server.py")
   }
+})
+
+test("the staged video inventory and its declaration digests describe the filtered staged bytes, not the source build", async () => {
+  const { createHash } = await import("node:crypto")
+  const dir = packageDir()
+  const runtime = join(dir, "native", "video", "build")
+  mkdirSync(join(runtime, "lib"), { recursive: true })
+  writeFileSync(join(runtime, "lib", "a.node"), "native")
+  writeFileSync(join(runtime, "lib", "index.ts"), "source only")
+  const digest = (text: string) => createHash("sha256").update(text).digest("hex")
+  writeFileSync(join(runtime, "runtime.json"), JSON.stringify({ files: { "lib/a.node": digest("native"), "lib/index.ts": digest("source only") } }))
+  mkdirSync(join(dir, "out", "generated-inputs", "office-mcp"), { recursive: true })
+  writeFileSync(join(dir, "out", "generated-inputs", "office-mcp", "tools.json"), JSON.stringify({ formats: { video: { codeSha256: { "video-mcp/lib/index.ts": "stale" } } } }))
+  mkdirSync(join(dir, "dist-video"), { recursive: true })
+  writeFileSync(join(dir, "dist-video", "server.js"), "s")
+  writeFileSync(join(dir, "dist-video", "speech-worker.js"), "w")
+  const videoManifest: BundledRuntimeManifest = { builds: [], resources: [
+    ...manifest.resources.slice(0, 2),
+    resource({ id: "video-mcp", source: "dist-video", destination: "video-mcp" }),
+    resource({ id: "video-runtime", source: "native/video/build", destination: "video-mcp", runtimeFiles: { exclude: ["**/*.ts"] }, checks: [{ stage: "afterPack", check: "video-runtime" }] }),
+  ] }
+  const assembly = await materializeDesktopResources({ manifest: videoManifest, target: mac, packageDir: dir, readiness: "development" })
+  const staged = join(assembly.resourcesRoot, "video-mcp")
+  expect(existsSync(join(staged, "lib", "index.ts"))).toBe(false)
+  expect(Object.keys(JSON.parse(readFileSync(join(staged, "runtime.json"), "utf8")).files)).toEqual(["lib/a.node"])
+  const declared = JSON.parse(readFileSync(join(assembly.resourcesRoot, "office-mcp", "tools.json"), "utf8")).formats.video.codeSha256
+  expect(declared["video-mcp/lib/index.ts"]).toBeUndefined()
+  expect(declared["video-mcp/runtime.json"]).toBe(digest(readFileSync(join(staged, "runtime.json"), "utf8")))
+  // The source build keeps its full inventory.
+  expect(Object.keys(JSON.parse(readFileSync(join(runtime, "runtime.json"), "utf8")).files)).toHaveLength(2)
 })

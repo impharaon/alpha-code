@@ -7,6 +7,7 @@
 // 复制用 APFS clone(COPYFILE_FICLONE,不支持时退回普通复制):不移动、不改写任何缓存或受控资源。
 import fs from "node:fs"
 import path from "node:path"
+import { VIDEO_DECLARATION_ID } from "../src/shared/video-service.ts"
 import { GENERATED_RESOURCES_DIR, resolveDesktopResources, type DesktopResources } from "../src/shared/desktop-resources.ts"
 import {
   bundledRuntimes,
@@ -85,6 +86,7 @@ export async function materializeDesktopResources(input: {
       staged.push(item.id)
     }
     if (problems.length) throw new DesktopResourcesError(problems)
+    await refreshStagedInventories({ ...input, staging, staged })
     fs.rmSync(root, { recursive: true, force: true })
     fs.renameSync(staging, root)
   } catch (error) {
@@ -93,6 +95,36 @@ export async function materializeDesktopResources(input: {
   }
   const resolved = resolveDesktopResources({ source: { kind: "development-build", packageDir: input.packageDir }, target: input.target })
   return { ...resolved, staged, absent }
+}
+
+/**
+ * #1882 R-04 (DESIGN §4.2): the staged tree must describe itself. Package readiness first checks the source build outputs with the
+ * same beforePack checks the packager runs; then, for either readiness, the video inventory drops the entries its runtime filter
+ * stripped and the video declaration's codeSha256 is recomputed against the staged bytes (the same finalize the packager runs);
+ * package readiness finally runs the afterPack checks on the staged tree. Only then is the staging tree published.
+ */
+async function refreshStagedInventories(input: {
+  manifest: BundledRuntimeManifest
+  target: DesktopTarget
+  packageDir: string
+  readiness: DesktopResourcesReadiness
+  staging: string
+  staged: readonly string[]
+}) {
+  const extraResources = { builds: input.manifest.builds, resources: selectBundledResources(input).filter((item) => item.placement === "extraResources") }
+  const { verifyBundledRuntimes } = await import("./bundled-runtimes.ts")
+  if (input.readiness === "package") await verifyBundledRuntimes({ manifest: extraResources, target: input.target, stage: "beforePack", packageDir: input.packageDir })
+  const video = extraResources.resources.filter((item) => input.staged.includes(item.id) && item.checks.some((entry) => entry.check === "video-runtime"))
+  const { finalizeVideoSignatures, retainPackagedVideoInventory } = await import("./video-runtime-artifacts.ts")
+  for (const item of video) {
+    const inventory = path.join(input.staging, item.destination, "runtime.json")
+    if (fs.existsSync(inventory)) await retainPackagedVideoInventory(path.dirname(inventory), (file) => isRuntimeFileExcluded(item.runtimeFiles, file))
+  }
+  const declaration = path.join(input.staging, "office-mcp", "tools.json")
+  const declaresVideo = () => Boolean((JSON.parse(fs.readFileSync(declaration, "utf8")) as { formats?: Record<string, unknown> }).formats?.[VIDEO_DECLARATION_ID])
+  if (video.length && fs.existsSync(path.join(input.staging, "video-mcp", "runtime.json")) && fs.existsSync(declaration) && declaresVideo())
+    finalizeVideoSignatures(input.staging)
+  if (input.readiness === "package") await verifyBundledRuntimes({ manifest: extraResources, target: input.target, stage: "afterPack", packageDir: input.packageDir, resourcesDir: input.staging })
 }
 
 export function currentDesktopTarget(): DesktopTarget {

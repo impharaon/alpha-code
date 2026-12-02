@@ -26,17 +26,24 @@ export async function videoBuildSource(role: SourceRole) {
   return (await downloadBuildAsset({ component: `video-runtime/${role}`, pin: lock.sources[role] })).path
 }
 
+/** Source trees this process extracted itself from a digest-verified archive; only these are reused. */
+const extractedThisRun = new Set<string>()
+
 export async function expandVideoBuildSource(root: string, role: SourceRole, directory: string) {
   const archive = await videoBuildSource(role)
   const result = path.join(directory, lock.sources[role].root)
+  if (extractedThisRun.has(result)) return result
+  // #1882 R-03: a tree already sitting in a caller-supplied sourceRoot is not proof of the pinned archive. Replace it with a fresh
+  // extraction of the verified archive, so whatever builds here is publishable under the lock's fingerprint.
   if (
     await stat(result)
-      .then((entry) => entry.isDirectory())
+      .then(() => true)
       .catch(() => false)
   )
-    return result
+    await rm(result, { recursive: true, force: true })
   await mkdir(directory, { recursive: true })
   await runVideoBuild([Bun.which("tar") ?? "tar", "-xf", archive, "-C", directory], root)
+  extractedThisRun.add(result)
   return result
 }
 

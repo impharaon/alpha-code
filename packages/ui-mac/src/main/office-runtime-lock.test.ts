@@ -117,3 +117,21 @@ describe("office runtime build exclusion", () => {
     }
   })
 })
+
+// #1882 R-03: the pip step retries only network-layer failures; permanent wheel / hash / resolver failures stop at once.
+test("pip install retries only transient network failures", async () => {
+  const { pipFailureIsTransient } = await import("../../scripts/build-office-runtime")
+  const exited = (tail: string) => new Error(`python -m pip install exited 1:\n${tail}`)
+  for (const transient of [
+    "WARNING: Retrying ... after connection broken by 'NewConnectionError(...)': /simple/openpyxl/",
+    "ERROR: Could not install packages due to an OSError: HTTPSConnectionPool(host='files.pythonhosted.org', port=443): Max retries exceeded with url",
+    "pip._vendor.urllib3.exceptions.ReadTimeoutError: HTTPSConnectionPool(host='pypi.org', port=443): Read timed out.",
+    "Temporary failure in name resolution",
+  ]) expect(pipFailureIsTransient(exited(transient))).toBe(true)
+  for (const permanent of [
+    "ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE.",
+    "ERROR: No matching distribution found for pydantic==9.9.9",
+    "ERROR: ResolutionImpossible: for help visit https://pip.pypa.io/",
+    "SyntaxError: invalid syntax",
+  ]) expect(pipFailureIsTransient(exited(permanent))).toBe(false)
+})

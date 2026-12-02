@@ -16,8 +16,8 @@ import {
   materializeBuildArtifact,
   retryBuildAcquisition,
   type BuildArtifactInput,
-} from "./build-download"
-import { videoRuntimeArtifact } from "./build-video-runtime"
+} from "../../scripts/build-download"
+import { videoRuntimeArtifact } from "../../scripts/build-video-runtime"
 
 const body = Buffer.from("pinned build input bytes")
 const sha256 = createHash("sha256").update(body).digest("hex")
@@ -174,6 +174,13 @@ test("an artifact is built once, then materialized from the cache as a separate 
   await writeFile(cached, "tampered")
   expect((await materializeBuildArtifact(input)).source).toBe("built")
   expect(builds).toBe(2)
+
+  // A corrupt tree.json (not JSON at all) is the same miss: evicted and rebuilt, never a crash.
+  const record = join(buildCacheRoot(), "build", "video-runtime", hit.fingerprint, "tree.json")
+  await chmod(record, 0o644)
+  await writeFile(record, "{not json")
+  expect((await materializeBuildArtifact(input)).source).toBe("built")
+  expect(builds).toBe(3)
 })
 
 test("build or verification failure publishes neither the cache nor the output", async () => {
@@ -189,7 +196,7 @@ test("build or verification failure publishes neither the cache nor the output",
 })
 
 test("the video runtime key ignores workspace versions and unrelated bun.lock entries, and follows the video npm tuples", async () => {
-  const bunLock = await readFile(resolve(import.meta.dir, "../../../bun.lock"), "utf8")
+  const bunLock = await readFile(resolve(import.meta.dir, "../../../../bun.lock"), "utf8")
   const key = async (text: string) => buildArtifactFingerprint(await videoRuntimeArtifact("darwin-arm64", text))
   const base = await key(bunLock)
   const bumped = bunLock.replace(/("version": ")[^"]+(")/g, "$19.9.9$2")

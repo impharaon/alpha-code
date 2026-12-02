@@ -278,7 +278,7 @@ async function recordTree(root: string): Promise<TreeRecord> {
 }
 
 async function cachedTreeIntact(entry: string) {
-  const expected = await readFile(join(entry, "tree.json"), "utf8").then((text) => JSON.parse(text) as TreeRecord, () => undefined)
+  const expected = await readFile(join(entry, "tree.json"), "utf8").then((text) => JSON.parse(text) as TreeRecord).catch(() => undefined)
   if (!expected) return false
   const actual = await recordTree(join(entry, "tree")).catch(() => undefined)
   return actual !== undefined && JSON.stringify(actual) === JSON.stringify(expected)

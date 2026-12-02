@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { BuildTreeError, withBuildTreeInvariant } from "./build-tree-invariant"
+import { BuildTreeError, withBuildTreeInvariant } from "../../scripts/build-tree-invariant"
 
 const roots: string[] = []
 afterEach(() => {

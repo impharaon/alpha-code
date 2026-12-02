@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, readdirSync, statfsSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 import { ENGINE_ASSETS_DIR } from "../../../scripts/target-arch"
 import { EXECUTION_FILE_WORKER } from "../../../scripts/bundled-runtimes.manifest"
 import { scriptedModel } from "../../../test-component/codepuppy-engine"
@@ -60,9 +60,10 @@ export async function runPackagedWindowProof(input: { appDir: string; run: strin
   expect(built.success, built.logs.map(String).join("\n")).toBe(true)
   writeFileSync(join(stage, "out/main/index.js"), new Uint8Array(await built.outputs[0]!.arrayBuffer()))
   // #1891: the bundled Node launcher cannot read app.asar, so the fence's file worker stays unpacked as electron-builder ships it
-  // (`unpack` is matched against absolute paths, hence the leading **/). The ditto copy already holds an unpacked copy, so the
-  // repacked header — not the file on disk — is what proves the worker is still read from app.asar.unpacked.
-  await asar.createPackageWithOptions(stage, join(resources, "app.asar"), { unpack: `**/${EXECUTION_FILE_WORKER}`, unpackDir: ENGINE_ASSETS_DIR })
+  // (`unpack` is a minimatch over absolute paths with matchBase: a basename pattern, because a `**/` glob never crosses the
+  // run's `node_modules/.cache` dot segment). The ditto copy already holds an unpacked copy, so the repacked header — not the
+  // file on disk — is what proves the worker is still read from app.asar.unpacked.
+  await asar.createPackageWithOptions(stage, join(resources, "app.asar"), { unpack: basename(EXECUTION_FILE_WORKER), unpackDir: ENGINE_ASSETS_DIR })
   asar.uncacheAll()
   const worker = EXECUTION_FILE_WORKER.split("/").reduce<AsarEntry | undefined>((entry, name) => (entry && "files" in entry ? entry.files[name] : undefined), asar.getRawHeader(join(resources, "app.asar")).header)
   expect(worker && "unpacked" in worker && worker.unpacked, `${EXECUTION_FILE_WORKER} must stay unpacked in WindowProof.app`).toBe(true)

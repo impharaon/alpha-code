@@ -452,7 +452,7 @@ test("BC1 renderer source query and sidecar share main IDs, and search selection
 
 
 test("BC1 real formal GitHub identity wins for both chat and source plus without a second external package",async()=>{
- const verified=verifyCatalogSnapshot(signedSnapshot as SignedCatalogSnapshot,"stable",Date.parse("2026-12-01T12:00:00.000Z"))
+ const verified=verifyCatalogSnapshot(signedSnapshot as SignedCatalogSnapshot,"stable",Date.parse("2026-12-02T12:00:00.000Z"))
  if(!verified)throw Error("Signed producer fixture failed verification")
  const formal=verified.catalog
  const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")

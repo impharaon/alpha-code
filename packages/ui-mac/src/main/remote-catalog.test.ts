@@ -13,7 +13,7 @@ import { installedPackages } from "./packages-store/queries"
 import { makeAdvisoryGate } from "./ext-advisory-gate"
 import { layoutPaths } from "./user-data-layout"
 
-const NOW = Date.parse("2026-12-01T12:00:00.000Z")
+const NOW = Date.parse("2026-12-02T12:00:00.000Z")
 let directory: string
 let ledger: ReturnType<typeof packageStoreFixture>
 beforeEach(() => { directory = mkdtempSync(join(tmpdir(), "remote-v2-")); ledger = packageStoreFixture(directory) })
@@ -36,12 +36,13 @@ function producerServer() {
 }
 const deps = () => ({ store: ledger.store, now: () => NOW })
 
-test("real signed V2 producer verifies 29 packages and installs GitHub and Supabase with fresh advisories", async () => {
+test("real signed V2 producer verifies 20 packages and installs GitHub and Supabase with fresh advisories", async () => {
   const server = producerServer()
   const result = await refreshRemoteCatalog(directory, "stable", { ...deps(), fetchImpl: server.fetchImpl })
   expect(result.source).toBe("remote")
   if (result.source === "none") throw Error(result.error)
-  expect(result.catalog.usable.filter(item => item.manifest.source.kind !== "bundled" || item.manifest.source.locator === "office-mcp").length).toBe(29)
+  expect(result.catalog.usable.length).toBe(20)
+  expect(result.catalog.usable.filter(item => item.manifest.source.kind !== "bundled" || item.manifest.source.locator === "office-mcp").length).toBe(17)
   const gate = makeAdvisoryGate(directory, deps())
   // GitHub still needs its token; Supabase's login is optional, so it is on as soon as it lands.
   for (const [id, waiting] of [["package:github", true], ["package:supabase", false]] as const) {

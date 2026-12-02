@@ -13,7 +13,7 @@ test("verified V2 snapshot binds admission and keeps declared secrets in protect
   const directory = mkdtempSync(join(tmpdir(), "signed-v2-admission-"))
   const ledger = packageStoreFixture(directory)
   try {
-    const channel = { store: ledger.store, now: () => Date.parse("2026-12-01T12:00:00.000Z") }
+    const channel = { store: ledger.store, now: () => Date.parse("2026-12-02T12:00:00.000Z") }
     const loaded = await refreshRemoteCatalog(directory, "stable", { ...channel, fetchImpl: (async (_input: string | URL | Request) => new Response("offline", { status: 503 })) as typeof fetch })
     if (loaded.source === "none" || !loaded.snapshotDigest) throw Error("Signed snapshot unavailable")
     const snapshotDigest = loaded.snapshotDigest

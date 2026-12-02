@@ -49,13 +49,15 @@ export async function evaluatePackageForHost(manifest: PluginPackageV2, deps: Pa
   if (!decoded.ok) throw Error("Invalid catalog package: " + decoded.errors.map(error => error.detail).join("; "))
   deps.accepted?.(decoded.value)
   const secrets = manifest.secrets.map(need => ({ prerequisiteId: need.id, label: need.label, required: true }))
-  const cloud = manifest.entries.find(entry => entry.kind === "cloud")
+  const cloudEntries = manifest.entries.flatMap(entry => entry.kind === "cloud" ? [{ id: entry.id, behavior: entry.behavior }] : [])
+  const cloud = cloudEntries[0]?.behavior
   return {
     catalogId: manifest.id, verdict: "compatible", action: packageActionForReason(secrets.length ? "package-prerequisite-required" : "package-compatible"),
     components: manifest.entries.map((entry, index) => ({ componentId: entry.id, role: index === 0 ? "root" : "leaf", required: true, included: true, skipReasonCode: null })),
     prerequisites: { status: secrets.length ? "required-action" : "ready", items: secrets },
     presentation: { ...manifest.presentation, displayName: manifest.presentation?.displayName ?? manifest.name, description: manifest.description ?? "", version: manifest.version ?? "" },
     ownership: manifest.ownership,
-    ...(cloud?.kind === "cloud" ? { cloud: cloud.behavior } : {}),
+    ...(cloud ? { cloud } : {}),
+    ...(cloudEntries.length > 1 ? { cloudEntries } : {}),
   }
 }

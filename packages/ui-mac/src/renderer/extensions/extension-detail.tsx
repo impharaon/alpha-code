@@ -619,14 +619,16 @@ export function ExtensionDetail(props: {
 
         {/* REQ-235:root 档案为 cloud@1 ⇒ 按 main 解码过的描述画表单。与 legacy 云条目同一条门控:
             派发不要求已安装,只看 cloudReady(恢复中同样禁用,只是理由不同)。 */}
-        <Show when={view().cloud}>
-          {(cloud) => (
-            <Section title={t("codepuppy.ext.cloudPipelines")}>
-              <Show when={"fields" in cloud() ? cloud() as import("@codepuppy/kernel").CloudBehaviorV1 : undefined} fallback={
-                <CloudDispatchBox entryId={view().catalogId} spec={{ kind: "cloud", ...cloud() as import("@codepuppy/kernel").CloudPipelineBehavior }} ready={props.cloudReady?.() ?? false} recovering={props.cloudRecovering?.() ?? false} />
-              }>{form => <CloudFormBox cloud={form()} ready={props.cloudReady?.() ?? false} recovering={props.cloudRecovering?.() ?? false} />}</Show>
-            </Section>
-          )}
+        <Show when={(view().cloudEntries?.length ?? 0) > 0 || view().cloud}>
+          <Section title={t("codepuppy.ext.cloudPipelines")}>
+            <For each={view().cloudEntries ?? (view().cloud ? [{ id: view().catalogId, behavior: view().cloud! }] : [])}>
+              {(item) => (
+                <Show when={"fields" in item.behavior ? item.behavior as import("@codepuppy/kernel").CloudBehaviorV1 : undefined} fallback={
+                  <CloudDispatchBox entryId={item.id} spec={{ kind: "cloud", ...item.behavior as import("@codepuppy/kernel").CloudPipelineBehavior }} ready={props.cloudReady?.() ?? false} recovering={props.cloudRecovering?.() ?? false} />
+                }>{form => <CloudFormBox cloud={form()} ready={props.cloudReady?.() ?? false} recovering={props.cloudRecovering?.() ?? false} />}</Show>
+              )}
+            </For>
+          </Section>
         </Show>
 
         <Section title={t("codepuppy.ext.packageComponentsTitle")}>

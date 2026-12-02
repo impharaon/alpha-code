@@ -18,7 +18,7 @@ import { makeLocalDriver } from "@opencode/core/environment/local"
 import { refreshPackageManagerEnvironment } from "../shared/package-manager-environment"
 import { projectPackageManagerCommand } from "../../engine/package-manager-spawner"
 import { createExecutionFileClient } from "./execution-file-client"
-import { installExecutionSpawnFloor } from "./execution-spawn-floor"
+import { fileWorkerLaunch, installExecutionSpawnFloor } from "./execution-spawn-floor"
 import { parseUnfenceReply, type UnfenceRequest, type FenceRevisionCommand } from "../shared/execution-wire"
 import { WRITE_PROBE_TIMEOUT_MS, type WorkspaceWriteProbeFact } from "./workspace-write-probe"
 
@@ -26,14 +26,17 @@ export async function installExecutionHost(input: {
   profile: string
   originalProxyEnvironment: Record<string, string | undefined>
   workerFile: string
+  /** The bundled Node launcher (bootstrap launchers.node); required when the worker file is inside app.asar. */
+  nodeExecutable?: string
   post(message: UnfenceRequest): void
 }) {
-  const floor = installExecutionSpawnFloor(input.profile)
+  const launch = fileWorkerLaunch(input.workerFile, input.nodeExecutable)
+  const floor = installExecutionSpawnFloor(input.profile, { nodeExecutable: launch.nodeExecutable })
   const runtime = ManagedRuntime.make(LayerNode.compile(LayerNode.group([FSUtil.node, CrossSpawnSpawner.node])))
   const original = await runtime.runPromise(FSUtil.Service)
   const spawner = await runtime.runPromise(ChildProcessSpawner)
   const local = makeFiles(makeLocalDriver(spawner))
-  const worker = await createExecutionFileClient(input.profile, floor.spawnFileWorker, input.workerFile)
+  const worker = await createExecutionFileClient(input.profile, floor.spawnFileWorker, launch.workerFile)
   const remote = worker.fsUtil(original)
   let generation: number | undefined
   const pending = new Map<string, (granted: boolean) => void>()

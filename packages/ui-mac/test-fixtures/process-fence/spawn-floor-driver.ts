@@ -2,6 +2,8 @@ import cp from "node:child_process"
 import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { promisify } from "node:util"
+import { Effect } from "effect"
+import { createExecutionFileClient } from "../../src/main/execution-file-client"
 import { installExecutionSpawnFloor } from "../../src/main/execution-spawn-floor"
 
 // Own fixture program using the actual Node/Electron spawn APIs. The profile arrives over an anonymous stdin pipe.
@@ -12,7 +14,17 @@ const input = JSON.parse(readFileSync(0, "utf8")) as {
   pty: string
   fork: string
   arm: "fenced" | "bare"
+  /** The Node this driver runs its own children with (default: this process). */
+  node?: string
+  /** The floor's bundled Node launcher (#1891). */
+  nodeExecutable?: string
+  /** Replaces process.execPath before the floor installs: a binary that is not a Node. */
+  fakeExecPath?: string
+  /** A self-contained execution-file-worker the floor's spawnFileWorker runs. */
+  worker?: string
 }
+const node = input.node ?? process.execPath
+if (input.fakeExecPath) Object.defineProperty(process, "execPath", { value: input.fakeExecPath })
 const require = createRequire(import.meta.url)
 const native = require(input.pty)
 const spawnPty = native.spawn
@@ -21,7 +33,10 @@ native.spawn = (file: string, args: string[], options: unknown) => {
   ptyCommand = [file, ...args]
   return spawnPty(file, args, options)
 }
-const floor = input.arm === "fenced" ? installExecutionSpawnFloor(input.profile) : undefined
+const floor =
+  input.arm === "fenced"
+    ? installExecutionSpawnFloor(input.profile, input.nodeExecutable ? { nodeExecutable: input.nodeExecutable } : {})
+    : undefined
 const pty = require(input.pty)
 const write =
   'try{require("node:fs").writeFileSync(process.argv[1],"probe");console.log("landed")}catch(e){console.log(e.code)}'
@@ -43,11 +58,11 @@ for (const root of [input.inside, input.outside]) {
     try {
       const result =
         mode === "spawnSync"
-          ? cp.spawnSync(process.execPath, ["-e", write, path], { encoding: "utf8" }).stdout
+          ? cp.spawnSync(node, ["-e", write, path], { encoding: "utf8" }).stdout
           : mode === "execFileSync"
-            ? cp.execFileSync(process.execPath, ["-e", write, path], { encoding: "utf8" })
+            ? cp.execFileSync(node, ["-e", write, path], { encoding: "utf8" })
             : mode === "execFile"
-              ? (await promisify(cp.execFile)(process.execPath, ["-e", write, path])).stdout
+              ? (await promisify(cp.execFile)(node, ["-e", write, path])).stdout
               : mode === "execSync"
                 ? cp.execSync("printf probe > " + JSON.stringify(path), {
                     encoding: "utf8",
@@ -84,7 +99,7 @@ for (const root of [input.inside, input.outside]) {
                           const child =
                             mode === "shell"
                               ? cp.spawn("printf", ["probe", ">", JSON.stringify(path)], { shell: "/bin/sh" })
-                              : cp.spawn(process.execPath, ["-e", write, path])
+                              : cp.spawn(node, ["-e", write, path])
                           let text = ""
                           child.stdout.on("data", (bytes) => {
                             text += bytes
@@ -118,5 +133,19 @@ if (floor) {
     encoding: "utf8",
   }).stderr
   grant.revoke()
+  if (input.worker) {
+    const client = await createExecutionFileClient(input.profile, floor.spawnFileWorker, input.worker)
+    const write = (path: string) =>
+      Effect.runPromise(
+        client.files.write(path, new TextEncoder().encode("probe")).pipe(
+          Effect.as("landed"),
+          Effect.catch((error) =>
+            Effect.succeed("cause" in error && error.cause instanceof Error && "code" in error.cause ? error.cause.code : String(error)),
+          ),
+        ),
+      )
+    records.worker = { inside: await write(input.inside + "/worker"), outside: await write(input.outside + "/worker") }
+    client.close()
+  }
 }
 console.log(JSON.stringify({ records, runtime: process.versions.node, ptySameModule: pty === require(input.pty) }))

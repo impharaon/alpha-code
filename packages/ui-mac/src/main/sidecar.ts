@@ -180,6 +180,9 @@ parentPort.on("message", (event) => {
 
 async function start(command: StartCommand) {
   try {
+    // `#1698`(§4.2 第 2 步):解析并发布启动文档 —— 之后本进程里的注入、ext 与引擎只从它读 main 的决定。
+    // #1891:纯内存解析(不写文件、不 import 引擎),先于围栏,围栏的 Node 子进程才能用文档里的随包 Node。
+    const bootstrap = acceptCodePuppyBootstrap(command.bootstrap)
     // REQ-159:第一步就是把本进程关进围栏 —— 在写任何文件、import 引擎之前。装不上直接抛,
     // 走下面的 catch:error IPC + exit(1),main 据此宣告这一代失败(响亮,不静默降级成无围栏服务)。
     if (process.platform === "darwin") {
@@ -187,6 +190,8 @@ async function start(command: StartCommand) {
       execution = await installExecutionHost({
         ...command.fence,
         workerFile: fileURLToPath(new URL("./execution-file-worker.js", import.meta.url)),
+        // #1891:runAsNode fuse 关闭后 Electron helper 不是 Node;打包版缺随包 Node 时 installExecutionHost 拒绝启动。
+        nodeExecutable: bootstrap.launchers?.node,
         post: (message) => parentPort.postMessage(message),
       })
     } else
@@ -197,8 +202,6 @@ async function start(command: StartCommand) {
     publishCodePuppyCredentials(command.credentials)
     publishPluginMcpProxies(command.pluginMcpProxies ?? {})
     installCodePuppyCredentialSource(() => credentials.pull())
-    // `#1698`(§4.2 第 2 步):解析并发布启动文档 —— 之后本进程里的注入、ext 与引擎只从它读 main 的决定。
-    const bootstrap = acceptCodePuppyBootstrap(command.bootstrap)
     const heartbeat = setInterval(() => {
       try { parentPort.postMessage({ type: "engine.heartbeat", refusals: runtimePluginRefusals() }) } catch { clearInterval(heartbeat) }
     }, HOST_CODE_TIMING.heartbeat)

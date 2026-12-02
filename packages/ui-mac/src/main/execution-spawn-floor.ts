@@ -8,17 +8,40 @@ import { ProcessFenceError } from "./process-fence-apply"
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 const GRANT = "CODEPUPPY_EXEC_GRANT"
+const RUN_AS_NODE = "ELECTRON_RUN_AS_NODE"
 type SpawnOptions = { env?: NodeJS.ProcessEnv; shell?: boolean | string; argv0?: string }
 type Grant = { command: string; argsHash: string; rootSessionID: string; callID: string }
 type Pty = { spawn: (file: string, args: string[], options: SpawnOptions) => unknown }
 
-/** Installed before importing the engine. Profiles and grants never leave process memory as files. */
-export function installExecutionSpawnFloor(initialProfile: string) {
+/**
+ * #1891: the bundled Node launcher cannot read app.asar, so a packaged worker runs from app.asar.unpacked, and only that
+ * launcher can run it (the runAsNode fuse is off, so the Electron helper is never a Node). Outside an asar the worker file is used as is.
+ */
+export function fileWorkerLaunch(workerFile: string, nodeExecutable: string | undefined) {
+  const unpacked = workerFile.replace(/\.asar([/\\])/, ".asar.unpacked$1")
+  if (unpacked === workerFile) return { workerFile, nodeExecutable }
+  if (!nodeExecutable) throw new ProcessFenceError("bundled Node launcher missing from bootstrap in packaged build")
+  return { workerFile: unpacked, nodeExecutable }
+}
+
+/**
+ * Installed before importing the engine. Profiles and grants never leave process memory as files.
+ * `nodeExecutable` is the bundled Node launcher; without it Node children run as this Electron binary in Node mode (unpacked dev only).
+ */
+export function installExecutionSpawnFloor(initialProfile: string, options: { nodeExecutable?: string } = {}) {
   if (process.platform !== "darwin") throw new ProcessFenceError("seatbelt is darwin-only")
   if (!existsSync(SANDBOX_EXEC)) throw new ProcessFenceError("sandbox-exec missing")
   if (!initialProfile.includes("(deny file-write*)"))
     throw new ProcessFenceError("refusing a profile without (deny file-write*)")
   let profile = initialProfile
+  const launcher = options.nodeExecutable
+  const node = launcher ?? process.execPath
+  const nodeEnv = (): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = { ...process.env }
+    if (launcher) delete env[RUN_AS_NODE]
+    else env[RUN_AS_NODE] = "1"
+    return env
+  }
   const grants = new Map<string, Grant>()
   const original = { ...childProcess }
   const hash = (args: readonly string[]) => createHash("sha256").update(JSON.stringify(args)).digest("hex")
@@ -97,11 +120,12 @@ export function installExecutionSpawnFloor(initialProfile: string) {
     const opts = Array.isArray(args) ? options : (args ?? options)
     const env = { ...(opts?.env ?? process.env) }
     delete env[GRANT]
+    if (launcher) delete env[RUN_AS_NODE]
     return original.fork(modulePath, Array.isArray(args) ? args : [], {
       ...opts,
       env,
       execPath: SANDBOX_EXEC,
-      execArgv: ["-p", profile, "--", opts?.execPath ?? process.execPath, ...(opts?.execArgv ?? process.execArgv)],
+      execArgv: ["-p", profile, "--", opts?.execPath ?? node, ...(opts?.execArgv ?? process.execArgv)],
     })
   }) as typeof childProcess.fork
 
@@ -158,13 +182,13 @@ export function installExecutionSpawnFloor(initialProfile: string) {
   const probe = (directory: string) => {
     const file = join(directory, `codepuppy-fence-probe-${process.pid}-${randomBytes(8).toString("hex")}`)
     const result = childProcess.spawnSync(
-      process.execPath,
+      node,
       [
         "-e",
         'try { const fs = require("node:fs"); fs.writeFileSync(process.argv[1], "probe"); fs.rmSync(process.argv[1]); console.log("writable") } catch(error) { console.log(error.code) }',
         file,
       ],
-      { encoding: "utf8", env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } },
+      { encoding: "utf8", env: nodeEnv() },
     )
     if (result.error || result.status !== 0)
       throw new ProcessFenceError(
@@ -186,9 +210,9 @@ export function installExecutionSpawnFloor(initialProfile: string) {
       profile = next
     },
     spawnFileWorker(file: string, nextProfile: string) {
-      const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: "1" }
+      const env = nodeEnv()
       delete env[GRANT]
-      return original.spawn(SANDBOX_EXEC, ["-p", nextProfile, "--", process.execPath, "--no-warnings", file], {
+      return original.spawn(SANDBOX_EXEC, ["-p", nextProfile, "--", node, "--no-warnings", file], {
         env,
         stdio: ["pipe", "pipe", "pipe"],
       })

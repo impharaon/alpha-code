@@ -4,6 +4,7 @@ import { createRequire } from "node:module"
 import { dirname, join, resolve } from "node:path"
 import { tmpdir, homedir } from "node:os"
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,6 +15,9 @@ import {
   writeFileSync,
 } from "node:fs"
 import { packageManagerScannerCode } from "../../scripts/package-manager-build"
+import { CONNECTOR_LAUNCHER_BUILD_DIR } from "../shared/connector-launchers-manifest"
+import { fileWorkerLaunch } from "./execution-spawn-floor"
+import { ProcessFenceError } from "./process-fence-apply"
 import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
 
 test.skipIf(process.platform !== "darwin")(
@@ -166,3 +170,103 @@ test.skipIf(process.platform !== "darwin")(
   },
   25_000,
 )
+
+// #1891: the packaged sidecar runs in the Electron helper with the runAsNode fuse off, so process.execPath is never a Node.
+// The driver runs on the bundled Node launcher and replaces process.execPath with a binary that exits 6.
+test.skipIf(process.platform !== "darwin")(
+  "with the bundled Node launcher the floor never runs process.execPath: probe, every primitive, fork and the file worker",
+  async () => {
+    const node = resolve(import.meta.dir, "../..", CONNECTOR_LAUNCHER_BUILD_DIR, "mac-arm64", "node/bin/node")
+    expect(existsSync(node), "run bin/setup (scripts/native-prepare.sh prebuilds the connector launchers)").toBe(true)
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "codepuppy-floor-node-")))
+    const outside = realpathSync(mkdtempSync("/private/var/tmp/codepuppy-floor-node-"))
+    const inside = join(scratch, "inside")
+    mkdirSync(inside)
+    const notNode = join(scratch, "not-node")
+    writeFileSync(notNode, "#!/bin/sh\nexit 6\n")
+    chmodSync(notNode, 0o755)
+    const require = createRequire(import.meta.url)
+    const pty = require.resolve("@lydell/node-pty")
+    const built = await Bun.build({
+      entrypoints: [
+        resolve(import.meta.dir, "../../test-fixtures/process-fence/spawn-floor-driver.ts"),
+        resolve(import.meta.dir, "execution-file-worker.ts"),
+      ],
+      outdir: scratch,
+      naming: "[name].js",
+      target: "node",
+      format: "esm",
+    })
+    expect(built.success, String(built.logs)).toBe(true)
+    const profile = renderProcessFenceProfile({
+      workspaces: [inside],
+      codepuppyGlobalRoot: join(scratch, "global"),
+      userDataPath: scratch,
+      stateHome: scratch,
+      roots: resolveEngineRoots({}, homedir()),
+      egressProxyPort: 4443,
+      homebrewFence: [],
+      configFence: [],
+      credentialStores: [],
+    })
+    const env: NodeJS.ProcessEnv = { ...process.env, OPENCODE_NODE_PTY_PATH: pty }
+    delete env.ELECTRON_RUN_AS_NODE
+    const drive = (floorNode: string | undefined) =>
+      spawnSync(node, [join(scratch, "spawn-floor-driver.js")], {
+        cwd: inside,
+        env,
+        input: JSON.stringify({
+          profile,
+          inside,
+          outside,
+          pty,
+          arm: "fenced",
+          fork: resolve(import.meta.dir, "../../test-fixtures/process-fence/spawn-floor-fork.cjs"),
+          node,
+          nodeExecutable: floorNode,
+          fakeExecPath: notNode,
+          worker: join(scratch, "execution-file-worker.js"),
+        }),
+        encoding: "utf8",
+        timeout: 30_000,
+      })
+    try {
+      // Control: the same driver without the launcher reaches the non-Node execPath, and the floor refuses to install.
+      const control = drive(undefined)
+      expect(control.status).not.toBe(0)
+      expect(control.stderr).toContain("sandbox_init failed (rc=6)")
+
+      const run = drive(node)
+      expect(run.status, run.stdout + run.stderr).toBe(0)
+      const output = JSON.parse(run.stdout.trim())
+      expect(output.records[outside + "/fork"]).toEqual({ result: "EPERM", electronNode: false })
+      expect(output.records[outside + "/pty"].wrappers).toBe(1)
+      for (const name of ["spawn", "spawnSync", "shell", "execFile", "execFileSync", "exec", "execSync", "fork", "pty"]) {
+        expect(existsSync(join(inside, name)), name).toBe(true)
+        expect(existsSync(join(outside, name)), name).toBe(false)
+      }
+      expect(output.records.worker).toEqual({ inside: "landed", outside: "EPERM" })
+      expect(readFileSync(join(inside, "worker"), "utf8")).toBe("probe")
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
+    }
+  },
+  40_000,
+)
+
+test("a worker inside app.asar runs from app.asar.unpacked on the bundled Node, and refuses to start without it", () => {
+  const packaged = "/Applications/Code Puppy.app/Contents/Resources/app.asar/out/main/execution-file-worker.js"
+  const node = "/Applications/Code Puppy.app/Contents/Resources/connector-launchers/node/bin/node"
+  expect(fileWorkerLaunch(packaged, node)).toEqual({
+    workerFile: "/Applications/Code Puppy.app/Contents/Resources/app.asar.unpacked/out/main/execution-file-worker.js",
+    nodeExecutable: node,
+  })
+  expect(() => fileWorkerLaunch(packaged, undefined)).toThrow(ProcessFenceError)
+  expect(() => fileWorkerLaunch(packaged, undefined)).toThrow("bundled Node launcher missing from bootstrap in packaged build")
+  // An unpacked tree keeps its worker and may fall back to the Electron binary in Node mode.
+  expect(fileWorkerLaunch("/repo/packages/ui-mac/out/main/execution-file-worker.js", undefined)).toEqual({
+    workerFile: "/repo/packages/ui-mac/out/main/execution-file-worker.js",
+    nodeExecutable: undefined,
+  })
+})

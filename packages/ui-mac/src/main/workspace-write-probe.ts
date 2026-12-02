@@ -59,26 +59,8 @@ export type WorkspaceWriteProbeCommand = { type: "write-probe"; id: number; dire
 /** sidecar → main。 */
 export type WorkspaceWriteProbeReply = { type: "write-probe-result"; id: number } & WorkspaceWriteProbeFact
 
-export type WorkspaceWriteGrantCommand = { type: "grant-write"; id: number; token: string }
-export type WorkspaceWriteGrantReply = {
-  type: "grant-write-result"
-  id: number
-  outcome: "granted" | "failed"
-  /** Only errno/state information; never the token or the incoming message. */
-  detail?: string
-}
-
-export function parseWriteGrantCommand(value: unknown): WorkspaceWriteGrantCommand | undefined {
-  if (!value || typeof value !== "object") return
-  const command = value as Partial<WorkspaceWriteGrantCommand>
-  if (command.type !== "grant-write" || !Number.isSafeInteger(command.id)) return
-  if (typeof command.token !== "string" || command.token.length === 0) return
-  return { type: "grant-write", id: command.id!, token: command.token }
-}
-
-export function buildWriteGrantReply(id: number, result: Omit<WorkspaceWriteGrantReply, "type" | "id">): WorkspaceWriteGrantReply {
-  return { type: "grant-write-result", id, outcome: result.outcome, ...(result.detail ? { detail: result.detail } : {}) }
-}
+/** main's settled answer to one write grant (a fence revision); `detail` carries state only, never a profile. */
+export type WorkspaceWriteGrantResult = { outcome: "granted" | "failed"; detail?: string }
 
 const OUTCOMES: ReadonlySet<string> = new Set<WorkspaceWriteProbeOutcome>(["writable", "denied", "unknown"])
 

@@ -99,7 +99,7 @@ import { deriveEgressDestinations, deriveMcpEgressDestinations, egressDestinatio
 // REQ-159 `#1322`:工作区写探针的 main 半场 —— 请求/应答簿记住在 workspace-write-probe.ts,这里只接线到子进程。
 import { createProjectConfigViewRequester } from "./project-config-view-message"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
-import { createWriteProbeRequester, type WorkspaceWriteGrantReply, type WorkspaceWriteProbeFact } from "./workspace-write-probe"
+import { createWriteProbeRequester, type WorkspaceWriteGrantResult, type WorkspaceWriteProbeFact } from "./workspace-write-probe"
 import { configFenceLocations, fenceNameKey, processFenceRulesCover, processFenceWriteRules, resolveEngineRoots, type ProcessFenceWriteRule, type ProcessFenceWriteRules, type WorkspaceDirectoryInput } from "./process-fence-profile"
 import { codepuppyGlobalRoot, codepuppyJsoncPath } from "./engine-config-truth"
 import { ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
@@ -170,7 +170,7 @@ export type SidecarListener = {
    * Main's eligibility consumer is the sole caller; successful grants live only in this listener. `"new-path"`: a path
    * directly in HOME that does not exist yet (SPEC v8 BR-08), issued as itself without being created.
    */
-  grantWrite: (path: string, kind?: WriteApprovalKind) => Promise<Omit<WorkspaceWriteGrantReply, "type" | "id">>
+  grantWrite: (path: string, kind?: WriteApprovalKind) => Promise<WorkspaceWriteGrantResult>
   /**
    * Whether this generation's sandbox already writes `directory` (or an ancestor) by main's own knowledge: the
    * rules of the last profile main rendered and the sidecar acknowledged. String
@@ -981,7 +981,7 @@ export async function spawnLocalServer(
   let fenceRevision = 0
   let revisionQueue = Promise.resolve()
   const grantedDirectories = new Map<string, WriteApprovalKind>()
-  const granting = new Map<string, Promise<Omit<WorkspaceWriteGrantReply, "type" | "id">>>()
+  const granting = new Map<string, Promise<WorkspaceWriteGrantResult>>()
   publishPluginDataHome(pluginDataHome)
   publishPluginEnvironment(sidecarEnv)
   // The one source of this generation's write roots: the exact profile bytes it applies, parsed by the renderer's

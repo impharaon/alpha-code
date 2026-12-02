@@ -14,6 +14,7 @@ export * as McpClient from "./client.js"
 import { readCodePuppyCredential } from "@opencode/util/codepuppy-credentials" // codepuppy(#1562, I-20)
 import { pathToFileURL } from "node:url"
 import {
+  CLIENT_CAPABILITIES_META_KEY,
   Client,
   ProtocolError,
   SdkError,
@@ -25,26 +26,43 @@ import {
   UnsupportedProtocolVersionError,
   type CallToolRequestOptions,
   type CallToolResult as SdkCallToolResult,
+  type ClientOptions,
+  type CompleteResult,
   type ElicitRequestURLParams,
   type ElicitResult,
   type GetPromptResult,
   type Implementation,
   type OAuthClientProvider,
   type Prompt,
+  type PromptReference,
   type ReadResourceResult,
+  type Request,
+  type RequestMethod,
+  type RequestOptions,
   type Resource,
+  type ResourceTemplateReference,
   type ResourceTemplateType,
+  type ResultTypeMap,
+  type StandardSchemaV1,
   type Transport,
   type VersionNegotiationOptions,
 } from "@modelcontextprotocol/client"
 import { Cause, Clock, Duration, Effect, Exit, PlatformError, Schedule, Schema } from "effect"
-import { ElicitRequestFormParamsSchema, ElicitRequestURLParamsSchema, ElicitResultSchema, PrimitiveSchemaDefinitionSchema } from "@modelcontextprotocol/core"
+import {
+  CompleteRequestParamsSchema,
+  CompleteResultSchema,
+  ElicitRequestFormParamsSchema,
+  ElicitRequestURLParamsSchema,
+  ElicitResultSchema,
+  PrimitiveSchemaDefinitionSchema,
+} from "@modelcontextprotocol/core"
 import z from "zod"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { Environment } from "../environment/index.js"
 import { ConfigMCP } from "@opencode/schema/config/mcp"
 import type { Session } from "@opencode/schema/session"
 import { isRecord } from "@opencode/util/record"
+import { McpResources } from "./resources.js"
 import { McpStdio } from "./stdio.js"
 import { classifyStartFailure } from "./codepuppy-startup.js" // codepuppy(#1563)
 import { isCodepuppyFailureCode, parseFailureCode, withFailureCode, EGRESS_DIAL_FAILURE_STATUS, PLUGIN_MCP_SERVICE_UNAVAILABLE } from "@opencode/schema/codepuppy-net-failure" // codepuppy(#1564)
@@ -104,8 +122,16 @@ const isTransient = (error: unknown) =>
     ? error.status === 408 || error.status === 429 || (error.status >= 500 && error.status !== 501)
     : error instanceof TypeError && "code" in error
 
-export type { GetPromptResult, Prompt, ReadResourceResult, Resource }
+export type { CompleteResult, GetPromptResult, Prompt, PromptReference, ReadResourceResult, Resource, ResourceTemplateReference }
 export type ResourceTemplate = ResourceTemplateType
+export type CompletionRef = PromptReference | ResourceTemplateReference
+export interface CompletionInput {
+  readonly ref: CompletionRef
+  readonly argument: { readonly name: string; readonly value: string }
+  readonly context?: { readonly arguments?: Record<string, string> }
+}
+export type ResourceSubscriptionHandle = McpResources.ResourceSubscriptionHandle
+export type ResourceSubscriptionBatch = McpResources.ResourceSubscriptionBatch
 
 /** A listed tool, keeping the server's fields except `icons`, each only when it has the right type. */
 export interface Tool {
@@ -214,14 +240,29 @@ export interface Connection {
   /** Display title from `serverInfo.title`, when the server provides one. */
   readonly title: string | undefined
   readonly instructions: string | undefined
+  readonly supportsCompletions: boolean
+  readonly supportsResourceSubscriptions: boolean
   readonly tools: () => Effect.Effect<Tool[], Error>
   readonly prompts: () => Effect.Effect<Prompt[], Error>
   readonly resources: () => Effect.Effect<Resource[], Error>
   readonly resourceTemplates: () => Effect.Effect<ResourceTemplateType[], Error>
   /** Resolves to undefined when the server does not advertise resources. */
   readonly readResource: (
-    input: { readonly uri: string } & PerRequest,
+    input: { readonly uri: string; readonly refresh?: boolean } & PerRequest,
   ) => Effect.Effect<ReadResourceResult | undefined, Error>
+  /** Resolves to undefined when the server does not advertise completions. */
+  readonly complete: (
+    input: CompletionInput,
+    signal?: AbortSignal,
+  ) => Effect.Effect<CompleteResult | undefined, Error>
+  readonly subscribeResource: (
+    input: { readonly uri: string },
+    signal?: AbortSignal,
+  ) => Effect.Effect<ResourceSubscriptionHandle, Error>
+  readonly subscribeResources: (
+    input: { readonly uris: ReadonlyArray<string> },
+    signal?: AbortSignal,
+  ) => Effect.Effect<ResourceSubscriptionBatch, Error>
   readonly prompt: (
     input: {
       readonly name: string
@@ -241,6 +282,8 @@ export interface Connection {
   readonly onToolsChanged: (callback: () => void) => void
   readonly onPromptsChanged: (callback: () => void) => void
   readonly onResourcesChanged: (callback: () => void) => void
+  readonly onResourceUpdated: (callback: (uri: string) => void) => () => void
+  readonly onResourceSubscriptionReopened: (callback: (uris: ReadonlyArray<string>) => void) => () => void
 }
 
 /** An MCP server reached over a transport someone else already opened, such as a client socket. */
@@ -282,6 +325,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
   // Attached clients run ordinary SDK servers over the initialize handshake.
   const protocol = config.type === "attached" ? "legacy" : config.protocol
   const changed = { tools: () => {}, prompts: () => {}, resources: () => {} }
+  const resourceUpdated = new WeakMap<Client, Set<(uri: string) => void>>()
   const pinnedClients = new WeakMap<Client, ReturnType<typeof registerPinnedFilesHandler>>()
   const listChanged = (key: keyof typeof changed) => ({
     autoRefresh: false,
@@ -330,20 +374,32 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     const context = yield* Effect.context()
     const runFork = Effect.runForkWith(context)
     const runPromise = Effect.runPromiseWith(context)
-    const client = new Client(options.clientInfo ?? { name: "opencode", version: "unknown" }, {
-      capabilities: {
-        ...(options.managedFirstParty?.declaration.recipe?.length ? { experimental: { "codepuppy/pinned-files": {} } } : {}),
-        ...(elicitation ? { elicitation: { form: {}, url: {} } } : {}),
-        // Legacy era only: roots are deprecated as of 2026-07-28 and modern servers cannot request them.
-        // Some legacy servers refuse to run without one (https://github.com/anomalyco/opencode/issues/2308).
-        ...(options.roots === false ? {} : { roots: {} }),
+    // §4.10 I-03 retirement: modern connections never advertise or handle roots, sampling, or logging.
+    // Single-URI roots/list is retained strictly on legacy non-shared fallback (injected only on `initialize`).
+    const legacyRootsDirectory =
+      options.roots !== false && (protocol === undefined || protocol === "legacy" || protocol === "auto")
+        ? options.directory
+        : undefined
+    const client = new McpEraClient(
+      options.clientInfo ?? { name: "opencode", version: "unknown" },
+      {
+        capabilities: {
+          ...(options.managedFirstParty?.declaration.recipe?.length ? { experimental: { "codepuppy/pinned-files": {} } } : {}),
+          ...(elicitation ? { elicitation: { form: {}, url: {} } } : {}),
+        },
+        versionNegotiation: negotiation(protocol),
+        listChanged: {
+          tools: listChanged("tools"),
+          prompts: listChanged("prompts"),
+          resources: listChanged("resources"),
+        },
       },
-      versionNegotiation: negotiation(protocol),
-      listChanged: {
-        tools: listChanged("tools"),
-        prompts: listChanged("prompts"),
-        resources: listChanged("resources"),
-      },
+      legacyRootsDirectory,
+    )
+    const updatedListeners = new Set<(uri: string) => void>()
+    resourceUpdated.set(client, updatedListeners)
+    client.setNotificationHandler("notifications/resources/updated", (notification) => {
+      for (const listener of updatedListeners) listener(notification.params.uri)
     })
     if (options.managedFirstParty?.declaration.recipe?.length) {
       const pinned = registerPinnedFilesHandler(client, options.managedFirstParty, (input, signal, progress) => connectorLaunchHost().prepareFiles(input, signal, progress))
@@ -356,8 +412,6 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
       lastError = safeDescription(error) // codepuppy(#1645)
       runFork(Effect.logWarning("mcp transport error", { server, error: lastError }))
     }
-    if (options.roots !== false)
-      client.setRequestHandler("roots/list", () => ({ roots: [{ uri: pathToFileURL(options.directory).href }] }))
     if (elicitation) {
       // A 2026-07-28 server asks for input in the result of the request that needs it. Our SDK patch puts
       // that request's options on the context (`mcpReq.origin`, see patches/@modelcontextprotocol%2Fclient),
@@ -492,6 +546,36 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
   }).pipe(Effect.exit)
   if (Exit.isSuccess(exit)) {
     const client = exit.value
+    const context = yield* Effect.context()
+    const runFork = Effect.runForkWith(context)
+    const catalog = { timeout: timeout?.catalog ?? DEFAULT_CATALOG_TIMEOUT }
+    const modern = client.getProtocolEra() === "modern"
+    const supportsCompletions = Boolean(client.getServerCapabilities()?.completions)
+    const supportsResourceSubscriptions = client.getServerCapabilities()?.resources?.subscribe === true
+    const updatedListeners = resourceUpdated.get(client) ?? new Set<(uri: string) => void>()
+    const reopenedListeners = new Set<(uris: ReadonlyArray<string>) => void>()
+    const subscriptionChannel = McpResources.makeSubscriptionChannel({
+      modern,
+      supported: supportsResourceSubscriptions,
+      timeoutMs: catalog.timeout,
+      listen: (uris, listenOptions) =>
+        client.listen(
+          { resourceSubscriptions: [...uris] },
+          { timeout: listenOptions.timeout, signal: listenOptions.signal },
+        ),
+      subscribeLegacy: (uri, subOptions) =>
+        client
+          .subscribeResource({ uri }, { timeout: subOptions.timeout, signal: subOptions.signal })
+          .then(() => undefined),
+      unsubscribeLegacy: (uri, subOptions) =>
+        client.unsubscribeResource({ uri }, { timeout: subOptions.timeout }).then(() => undefined),
+      onReopenRefresh: (uris) => {
+        for (const listener of reopenedListeners) listener(uris)
+      },
+      onError: (error) => {
+        runFork(Effect.logWarning("mcp resource subscription error", { server, error: safeDescription(error) }))
+      },
+    })
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
         // Close only aborts streams; the legacy session lives on until the server expires it unless
@@ -499,6 +583,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
         const transport = session.transport
         // Termination failures are logged below; onerror would report them a second time.
         client.onerror = undefined
+        yield* Effect.tryPromise(() => subscriptionChannel.closeAll()).pipe(Effect.ignore)
         if (transport instanceof StreamableHTTPClientTransport && transport.sessionId !== undefined && !session.reported)
           yield* Effect.tryPromise({ try: () => transport.terminateSession(), catch: toError }).pipe(
             Effect.timeoutOrElse({
@@ -513,7 +598,6 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
         yield* Effect.tryPromise(() => client.close()).pipe(Effect.ignore)
       }),
     )
-    const catalog = { timeout: timeout?.catalog ?? DEFAULT_CATALOG_TIMEOUT }
     const listed = new Map<string, Tool>()
     const execution = timeout?.execution ?? DEFAULT_EXECUTION_TIMEOUT
     const request = <A>(what: string, run: (signal: AbortSignal) => Promise<A>) =>
@@ -529,15 +613,17 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     // The SDK answers a list for an unadvertised capability with a console.debug line plus an empty
     // result, so refreshing a tools-only server prints to stdout on every catalog load. Negotiate
     // first and leave the request unmade; the result is the same empty list without the noise.
-    const advertised = (capability: "tools" | "prompts" | "resources") =>
+    const advertised = (capability: "tools" | "prompts" | "resources" | "completions") =>
       Boolean(client.getServerCapabilities()?.[capability])
 
     // Annotated rather than `satisfies`: the inferred SDK types are cyclic, so declaration emit needs the named type.
     const connection: Connection = {
-      modern: client.getProtocolEra() === "modern",
+      modern,
       protocolVersion: client.getNegotiatedProtocolVersion(),
       title: client.getServerVersion()?.title?.trim() || undefined,
       instructions: client.getInstructions()?.trim() || undefined,
+      supportsCompletions,
+      supportsResourceSubscriptions,
       // Tool lists skip the SDK response cache: it re-stringifies every list, and on the first tools/call
       // re-parses it and compiles an output validator for every listed tool. Each call passes its own
       // checked definition instead, so only that tool's outputSchema is compiled and modern Mcp-Param-*
@@ -617,9 +703,40 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
       readResource: (input) => {
         if (!advertised("resources")) return Effect.succeed(undefined)
         return request("read MCP resource", (signal) =>
-          client.readResource({ uri: input.uri }, { signal: claim(signal, input), timeout: execution }),
+          client.readResource(
+            { uri: input.uri },
+            {
+              signal: claim(signal, input),
+              timeout: execution,
+              ...(input.refresh ? { cacheMode: "refresh" as const } : {}),
+            },
+          ),
         )
       },
+      complete: (input, callerSignal) => {
+        if (!advertised("completions")) return Effect.succeed(undefined)
+        const parsed = CompleteRequestParamsSchema.safeParse({
+          ref: input.ref,
+          argument: input.argument,
+          ...(input.context ? { context: input.context } : {}),
+        })
+        if (!parsed.success) return Effect.fail(new Error(`Invalid MCP completion params: ${parsed.error.message}`))
+        if (callerSignal?.aborted) return Effect.fail(toAbortError(callerSignal))
+        return request("complete MCP argument", (effectSignal) => {
+          const signal = callerSignal ? AbortSignal.any([effectSignal, callerSignal]) : effectSignal
+          return client.complete(parsed.data, { ...catalog, signal }).then((result) => CompleteResultSchema.parse(result))
+        })
+      },
+      subscribeResource: (input, callerSignal) =>
+        request("subscribe to MCP resource", (effectSignal) => {
+          const signal = callerSignal ? AbortSignal.any([effectSignal, callerSignal]) : effectSignal
+          return subscriptionChannel.subscribe(input.uri, signal)
+        }),
+      subscribeResources: (input, callerSignal) =>
+        request("subscribe to MCP resources", (effectSignal) => {
+          const signal = callerSignal ? AbortSignal.any([effectSignal, callerSignal]) : effectSignal
+          return subscriptionChannel.subscribeMany(input.uris, signal)
+        }),
       prompt: (input) =>
         request("get MCP prompt", (signal) =>
           client.getPrompt(
@@ -692,6 +809,18 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
       },
       onResourcesChanged: (callback) => {
         changed.resources = callback
+      },
+      onResourceUpdated: (callback) => {
+        updatedListeners.add(callback)
+        return () => {
+          updatedListeners.delete(callback)
+        }
+      },
+      onResourceSubscriptionReopened: (callback) => {
+        reopenedListeners.add(callback)
+        return () => {
+          reopenedListeners.delete(callback)
+        }
       },
     }
     return connection
@@ -785,5 +914,90 @@ function toCallToolResult(result: SdkCallToolResult): CallToolResult {
       }
       return []
     }),
+  }
+}
+
+function toAbortError(signal: AbortSignal): Error {
+  const reason = signal.reason
+  if (reason instanceof Error) return reason
+  return new Error(typeof reason === "string" && reason.length > 0 ? reason : "Aborted")
+}
+
+// §4.10 I-03 retirement: modern connections never advertise or handle roots, sampling, or logging.
+// Single-URI roots/list is injected only on legacy `initialize` for non-shared connections.
+class McpEraClient extends Client {
+  private readonly legacyRootsDirectory: string | undefined
+  private legacyRootsRegistered = false
+
+  constructor(
+    clientInfo: Implementation,
+    options: ClientOptions | undefined,
+    legacyRootsDirectory: string | undefined,
+  ) {
+    super(clientInfo, options)
+    this.legacyRootsDirectory = legacyRootsDirectory
+  }
+
+  protected override assertRequestHandlerCapability(method: string): void {
+    if (method === "roots/list" && this.legacyRootsDirectory !== undefined) return
+    super.assertRequestHandlerCapability(method)
+  }
+
+  protected override _outboundMetaEnvelope(): Readonly<Record<string, unknown>> | undefined {
+    const envelope = super._outboundMetaEnvelope()
+    if (!envelope) return undefined
+    const capabilities = envelope[CLIENT_CAPABILITIES_META_KEY]
+    if (!isRecord(capabilities)) return envelope
+    if (!("roots" in capabilities) && !("sampling" in capabilities) && !("logging" in capabilities)) return envelope
+    const clean = Object.fromEntries(
+      Object.entries(capabilities).filter(([key]) => key !== "roots" && key !== "sampling" && key !== "logging"),
+    )
+    return { ...envelope, [CLIENT_CAPABILITIES_META_KEY]: clean }
+  }
+
+  override request<M extends RequestMethod>(
+    request: { method: M; params?: Record<string, unknown> },
+    options?: RequestOptions,
+  ): Promise<ResultTypeMap[M]>
+  override request<T extends StandardSchemaV1>(
+    request: Request,
+    resultSchema: T,
+    options?: RequestOptions,
+  ): Promise<StandardSchemaV1.InferOutput<T>>
+  override request(
+    request: { method: string; params?: Record<string, unknown> },
+    resultSchemaOrOptions?: StandardSchemaV1 | RequestOptions,
+    options?: RequestOptions,
+  ): Promise<unknown> {
+    if (request.method === "initialize" && this.legacyRootsDirectory !== undefined && isRecord(request.params)) {
+      if (!this.legacyRootsRegistered) {
+        this.legacyRootsRegistered = true
+        const uri = pathToFileURL(this.legacyRootsDirectory).href
+        this.setRequestHandler("roots/list", () => ({ roots: [{ uri }] }))
+      }
+      const capabilities = isRecord(request.params.capabilities) ? request.params.capabilities : {}
+      const next = {
+        ...request,
+        params: {
+          ...request.params,
+          capabilities: { ...capabilities, roots: {} },
+        },
+      }
+      return this.forwardRequest(next, resultSchemaOrOptions, options)
+    }
+    return this.forwardRequest(request, resultSchemaOrOptions, options)
+  }
+
+  private forwardRequest(
+    request: { method: string; params?: Record<string, unknown> },
+    resultSchemaOrOptions?: StandardSchemaV1 | RequestOptions,
+    options?: RequestOptions,
+  ): Promise<unknown> {
+    if (resultSchemaOrOptions && "~standard" in resultSchemaOrOptions)
+      return super.request(request as Request, resultSchemaOrOptions, options)
+    return super.request(
+      request as { method: RequestMethod; params?: Record<string, unknown> },
+      resultSchemaOrOptions,
+    )
   }
 }

@@ -41,6 +41,7 @@ import { State } from "../state.js"
 import type { McpClient } from "./client.js"
 import { McpConnection } from "./connection.js"
 import { McpPool } from "./pool.js"
+import { McpResources } from "./resources.js"
 // codepuppy(#1563, #1564, #1565, ADR-041) ── Code Puppy's startup rules, named causes, bundled declarations, refused name collisions.
 import { readFileSync } from "node:fs"
 import { withFailureCode } from "@opencode/schema/codepuppy-net-failure"
@@ -59,6 +60,10 @@ import { effectiveName, normalizedName } from "../tool/runtime.js"
 export const ServerName = Schema.String.pipe(Schema.brand("MCP.ServerName"))
 export type ServerName = typeof ServerName.Type
 export const PromptsChanged = ephemeral({ type: "mcp.prompts.changed", schema: { server: Schema.String } })
+export const ResourceChanged = ephemeral({
+  type: "mcp.resource.changed",
+  schema: { serverKey: Schema.String, server: Schema.String, uri: Schema.String, revision: Schema.Number },
+})
 
 export const Status = Mcp.Status
 export type Status = Mcp.Status
@@ -75,6 +80,10 @@ export type ToolResultContent = McpClient.CallToolContent
 export type ToolResult = McpClient.CallToolResult
 export type Prompt = McpClient.Prompt & { readonly server: ServerName }
 export type PromptResult = McpClient.GetPromptResult
+export type CompletionRef = McpClient.CompletionRef
+export type CompletionOutput = McpClient.CompleteResult
+export type ResourceWatchHandle = McpResources.ResourceWatchHandle
+export type ResourceWatchSnapshot = McpResources.ResourceWatchSnapshot
 
 export const Resource = Mcp.Resource
 export type Resource = Mcp.Resource
@@ -119,6 +128,7 @@ type ServerEntry = {
   // The connection attempt in flight: when it began and a latch that opens once it settles.
   attempt?: { readonly started: number; readonly settled: Latch.Latch }
   readonly connection: McpConnection.Connection
+  readonly resourceWatches: McpResources.ResourceWatchHub
   // The connection's tool list tagged for this server, rebuilt only when the connection lists again.
   tagged?: { readonly source: ReadonlyArray<McpClient.Tool>; readonly tools: ReadonlyArray<Tool> }
   // Set when a remote server is registered as an OAuth integration; the credential lives in the global store.
@@ -215,9 +225,42 @@ export interface Interface extends State.Transformable<Editor> {
     readonly server: ServerName | string
     readonly uri: string
   }) => Effect.Effect<ResourceContent | undefined, Error>
+  // codepuppy(#1885): optional on Interface so upstream test/fixture/mcp.ts stays untouched; always provided by Mcp.layer().
+  readonly complete?: (
+    input: {
+      readonly server: ServerName | string
+      readonly ref: CompletionRef
+      readonly argument: { readonly name: string; readonly value: string }
+      readonly context?: { readonly arguments?: Record<string, string> }
+    },
+    signal?: AbortSignal,
+  ) => Effect.Effect<CompletionOutput | undefined, Error>
+  readonly watchResource?: (
+    input: {
+      readonly server: ServerName | string
+      readonly uri: string
+    },
+    signal?: AbortSignal,
+  ) => Effect.Effect<ResourceWatchHandle, Error>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/MCP") {}
+
+export const complete = (
+  input: Parameters<NonNullable<Interface["complete"]>>[0],
+  signal?: AbortSignal,
+): Effect.Effect<CompletionOutput | undefined, Error, Service> =>
+  Effect.flatMap(Service, (mcp) => (mcp.complete ? mcp.complete(input, signal) : Effect.succeed(undefined)))
+
+export const watchResource = (
+  input: Parameters<NonNullable<Interface["watchResource"]>>[0],
+  signal?: AbortSignal,
+): Effect.Effect<ResourceWatchHandle, Error, Service> =>
+  Effect.flatMap(Service, (mcp) =>
+    mcp.watchResource
+      ? mcp.watchResource(input, signal)
+      : Effect.fail(new Error("MCP resource subscriptions are unavailable on this service")),
+  )
 
 export const Options = Schema.Struct({
   clientInfo: Schema.optional(
@@ -263,8 +306,16 @@ export const layer = (options?: Options) =>
         yield* Effect.forEach(connections, ([server, owned]) => owned.connection.stop.pipe(sessionLocks.withLock(sessionKey(sessionID, server))), { discard: true })
       })
       const runSessionRelease = yield* Effect.context<never>()
-      const sessionRuntime = registerPackageMcpRuntime(location, { releaseSession: sessionID => Effect.runPromiseWith(runSessionRelease)(releaseSession(sessionID)) })
+      const runPromise = Effect.runPromiseWith(runSessionRelease)
+      const sessionRuntime = registerPackageMcpRuntime(location, { releaseSession: sessionID => runPromise(releaseSession(sessionID)) })
       yield* Effect.addFinalizer(() => Effect.sync(() => sessionRuntime.dispose()))
+      yield* Effect.addFinalizer(() =>
+        Effect.forEach(
+          Array.from(entries.values()),
+          (entry) => Effect.tryPromise(() => entry.resourceWatches.dispose()).pipe(Effect.ignore),
+          { concurrency: "unbounded", discard: true },
+        ),
+      )
       // Session IDs own these connections, even when another Location removes that Session.
       fork(bus.subscribe([SessionEvent.Archived, SessionEvent.Deleted]).pipe(
         Stream.runForEach(event => releaseSession(event.data.sessionID)),
@@ -342,6 +393,7 @@ export const layer = (options?: Options) =>
       const needsAuth = (name: ServerName, entry: ServerEntry, error: string) =>
         Effect.gen(function* () {
           if (entries.get(name) !== entry || entry.status.status !== "connected") return
+          entry.resourceWatches.detach()
           yield* releaseEntrySessions(entry)
           yield* entry.connection.stop
           entry.status = { status: "needs_auth", error }
@@ -591,12 +643,39 @@ export const layer = (options?: Options) =>
               }
             }),
           })
+        const toWatchHubClient = (client: McpClient.Connection): McpResources.WatchHubClient => ({
+          supportsResourceSubscriptions: client.supportsResourceSubscriptions,
+          subscribeResource: (uri, signal) => runPromise(client.subscribeResource({ uri }, signal)),
+          subscribeResources: (uris, signal) => runPromise(client.subscribeResources({ uris }, signal)),
+          onResourceUpdated: client.onResourceUpdated,
+          onResourceSubscriptionReopened: client.onResourceSubscriptionReopened,
+        })
+        const resourceWatches = McpResources.makeWatchHub({
+          server: name,
+          readResource: (uri) =>
+            runPromise(
+              Effect.suspend(() => {
+                const client = entry.connection.client
+                if (!client) return Effect.succeed(undefined)
+                return entry.connection
+                  .recovering(client, (connection) => connection.readResource({ uri, refresh: true }))
+                  .pipe(Effect.map((result) => (result ? toResourceContent(name, uri, result) : undefined)))
+              }),
+            ),
+          onChanged: ({ uri, revision }) => {
+            callbacks(bus.publish(ResourceChanged, { serverKey: name, server: name, uri, revision }))
+          },
+          onRefreshError: ({ uri, error }) => {
+            callbacks(Effect.logWarning("failed to refresh subscribed MCP resource", { server: name, uri, error }))
+          },
+        })
         const entry: ServerEntry = {
           config,
           declared: listedFirstPartyTools(firstParty), // codepuppy(#1565)
           status: { status: "pending" },
           startup: Latch.makeUnsafe(),
           attempt: { started, settled: Latch.makeUnsafe() },
+          resourceWatches,
           connection: (pooled ? share : McpConnection.make)({
             name,
             // Pooling offers 2026-07-28, the only revision a connection can be shared on.
@@ -632,6 +711,10 @@ export const layer = (options?: Options) =>
                 entry.cause = undefined
                 if (entry.declared && !entry.refuted && !listsDeclaration(entry.declared, entry.connection.tools ?? []))
                   entry.refuted = true
+                const live = entry.connection.client
+                if (live) {
+                  yield* Effect.tryPromise(() => entry.resourceWatches.attach(toWatchHubClient(live))).pipe(Effect.ignore)
+                }
                 yield* Effect.logInfo("mcp connected", { server: name, tools: entry.connection.tools?.length })
                 // Announce every list a consumer may read, since each reads them only on these events. A
                 // connection another Location already holds has loaded its prompts, and no later change
@@ -668,6 +751,7 @@ export const layer = (options?: Options) =>
                   entry.cause = { code: local ? "spawn_failed" : "transport", reconnect: !local || (entry.exits ?? 0) <= LOCAL_RESTART_LIMIT }
                   entry.generation = (entry.generation ?? 0) + 1 // codepuppy(review R1 #6)
                   entry.status = { status: "failed", error: withFailureCode(entry.cause.code, reason) }
+                  entry.resourceWatches.detach()
                   yield* entry.connection.stop
                   yield* bus.publish(McpEvent.StatusChanged, { server: name })
                   if (entry.cause.reconnect) yield* scheduleReconnect(name, entry)
@@ -739,6 +823,7 @@ export const layer = (options?: Options) =>
 
       const disposeServer = Effect.fnUntraced(function* (entry: ServerEntry) {
         yield* interruptReconnect(entry)
+        yield* Effect.tryPromise(() => entry.resourceWatches.dispose()).pipe(Effect.ignore)
         yield* releaseEntrySessions(entry)
         yield* entry.connection.stop
         if (entry.registration) yield* entry.registration.dispose
@@ -934,6 +1019,7 @@ export const layer = (options?: Options) =>
             const entry = entries.get(name)
             if (!entry || entry.integrationID !== integrationID) return
             if (entry.status.status === "disabled") return
+            entry.resourceWatches.detach()
             yield* releaseEntrySessions(entry)
             yield* entry.connection.stop
             yield* entry.connection.start
@@ -998,6 +1084,7 @@ export const layer = (options?: Options) =>
           yield* transition(
             Effect.gen(function* () {
               const entry = yield* requireServer(name)
+              entry.resourceWatches.detach()
               yield* releaseEntrySessions(entry)
               entry.exits = 0 // codepuppy(I-02): the user's reconnect renews the local restart allowance
               yield* entry.connection.stop
@@ -1011,6 +1098,7 @@ export const layer = (options?: Options) =>
           yield* transition(
             Effect.gen(function* () {
               const entry = yield* requireServer(name)
+              entry.resourceWatches.detach()
               yield* releaseEntrySessions(entry)
               yield* entry.connection.stop
               entry.status = { status: "disabled" }
@@ -1198,19 +1286,40 @@ export const layer = (options?: Options) =>
             connection.readResource({ uri: input.uri }),
           )
           if (!result) return undefined
-          return ResourceContent.make({
-            server: name,
-            uri: input.uri,
-            contents: result.contents.map((part) =>
-              "text" in part
-                ? { type: "text", uri: part.uri, text: part.text, mimeType: part.mimeType }
-                : { type: "blob", uri: part.uri, blob: part.blob, mimeType: part.mimeType },
-            ),
+          return toResourceContent(name, input.uri, result)
+        }),
+        complete: Effect.fn("MCP.complete")(function* (input, signal) {
+          const name = ServerName.make(input.server)
+          const target = yield* connected(name)
+          if (!target.client) return undefined
+          return yield* target.entry.connection.recovering(target.client, (connection) =>
+            connection.complete({ ref: input.ref, argument: input.argument, context: input.context }, signal),
+          )
+        }),
+        watchResource: Effect.fn("MCP.watchResource")(function* (input, signal) {
+          const name = ServerName.make(input.server)
+          const target = yield* connected(name)
+          if (!target.client) return yield* Effect.fail(new Error(unavailable(name, target.entry.status)))
+          return yield* Effect.tryPromise({
+            try: () => target.entry.resourceWatches.watch(input.uri, signal),
+            catch: (error) => (error instanceof Error ? error : new Error(String(error))),
           })
         }),
       })
     }),
   )
+
+function toResourceContent(server: ServerName, uri: string, result: McpClient.ReadResourceResult) {
+  return ResourceContent.make({
+    server,
+    uri,
+    contents: result.contents.map((part) =>
+      "text" in part
+        ? { type: "text", uri: part.uri, text: part.text, mimeType: part.mimeType }
+        : { type: "blob", uri: part.uri, blob: part.blob, mimeType: part.mimeType },
+    ),
+  })
+}
 
 function mergeCatalogs(catalogs: ReadonlyArray<ResourceCatalog>) {
   return ResourceCatalog.make({

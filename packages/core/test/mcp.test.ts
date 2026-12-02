@@ -3800,7 +3800,7 @@ describe("MCP pool", () => {
     }),
   )
 
-  live("answers no roots on a shared connection", () =>
+  live("answers no roots on modern connections (shared or unshared)", () =>
     Effect.gen(function* () {
       const server = yield* resourceServer({ modern: true, resources: false, roots: true })
       const pool = yield* makePool
@@ -3809,10 +3809,8 @@ describe("MCP pool", () => {
         pool,
         directories[0],
       )
-      expect((yield* own.mcp.callTool({ server: "resources", name: "roots" })).structured).toEqual({
-        kind: "roots",
-        roots: [{ uri: Bun.pathToFileURL(directories[0]).href }],
-      })
+      const ownError = yield* own.mcp.callTool({ server: "resources", name: "roots" }).pipe(Effect.flip)
+      expect(ownError.message).toContain("roots/list")
       const shared = yield* open(pooled(server.url), pool, directories[0])
       const error = yield* shared.mcp.callTool({ server: "resources", name: "roots" }).pipe(Effect.flip)
       expect(error.message).toContain("roots/list")

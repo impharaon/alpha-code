@@ -65,13 +65,21 @@ async function launcherFiles(root: string) {
   return visit(root)
 }
 
+/** Both launcher archives must be the bytes the lock pins for this platform. */
+export async function assertLauncherArchives(archives: { uv: string; node: string }, platform: LauncherPlatform) {
+  for (const kind of ["uv", "node"] as const) {
+    const pin = lock[kind].targets[platform]
+    if ((await stat(archives[kind])).size !== pin.bytes || await launcherFileDigest(archives[kind]) !== pin.sha256) throw Error(`launcher archive integrity mismatch: ${kind}`)
+  }
+}
+
 export async function populateLauncherTree(destination: string, archives: { uv: string; node: string }, platform: LauncherPlatform) {
+  await assertLauncherArchives(archives, platform)
   const scratch = await mkdtemp(join(dirname(destination), "launcher-unpack-"))
   try {
     await Promise.all(["uv", "node"].map(async (kind) => {
       const name = kind as keyof typeof archives
       const pin = lock[name].targets[platform]
-      if ((await stat(archives[name])).size !== pin.bytes || await launcherFileDigest(archives[name]) !== pin.sha256) throw Error(`launcher archive integrity mismatch: ${kind}`)
       const directory = join(scratch, kind)
       await mkdir(directory)
       await extractLauncherArchive(archives[name], directory, platform === "win32-x64" ? "zip" : name === "uv" ? "tar.gz" : "tar.xz")

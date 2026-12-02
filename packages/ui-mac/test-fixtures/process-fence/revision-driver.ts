@@ -56,12 +56,16 @@ try {
   const paths = input.paths.map(command)
   const allowed = await file(input.B + "/worker-after"),
     escaped = await file(input.C + "/worker-after")
-  await Promise.all([
+  // R-06 (#1883): a revision that is not newer than the applied one fails and changes nothing.
+  const settled = await Promise.allSettled([
     control.revise({ revision: 3, profile: input.revised }),
     control.revise({ revision: 2, profile: input.initial }),
     control.revise({ revision: 3, profile: input.initial }),
   ])
-  const stale = command(input.B + "/stale") === "wrote" && (await file(input.B + "/worker-stale")) === "wrote"
+  const rejectedStale =
+    settled[0]!.status === "fulfilled" &&
+    settled.slice(1).every((outcome) => outcome.status === "rejected" && /is not newer than the applied one/.test(String(outcome.reason?.message)))
+  const stale = rejectedStale && command(input.B + "/stale") === "wrote" && (await file(input.B + "/worker-stale")) === "wrote"
   console.log(
     JSON.stringify({
       engine: true,

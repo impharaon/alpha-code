@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { LauncherPlatform } from "../../util/src/codepuppy-connector-launch"
 import lock from "../resources/connector-launchers/lock.json"
-import { CONNECTOR_LAUNCHER_BUILD_DIR, checkLauncherBundle, launcherFileDigest, populateLauncherTree, writeLauncherInventory, type LauncherBundle } from "../src/main/connector-launchers"
+import { CONNECTOR_LAUNCHER_BUILD_DIR, assertLauncherArchives, checkLauncherBundle, launcherFileDigest, populateLauncherTree, writeLauncherInventory, type LauncherBundle } from "../src/main/connector-launchers"
 import type { DesktopTarget } from "./bundled-runtimes.manifest.ts"
 import { buildInputDigest, downloadBuildAsset, materializeBuildArtifact } from "./build-download"
 
@@ -31,6 +31,8 @@ async function launcherArtifactInputs(platform: LauncherPlatform, form: Launcher
 export async function buildConnectorLaunchers(input: { platform: LauncherPlatform; destination: string; form: LauncherBundle["form"]; archives?: { uv: string; node: string }; licenses?: string }) {
   const component = "connector-launchers"
   const get = async (pin: { url: string; sha256: string; bytes: number }) => (await downloadBuildAsset({ component, pin })).path
+  // Caller-supplied archives are not part of the cache key: check them against the lock before a cache hit can skip the build.
+  if (input.archives) await assertLauncherArchives(input.archives, input.platform)
   await materializeBuildArtifact({
     artifact: await launcherArtifactInputs(input.platform, input.form),
     destination: input.destination,

@@ -1,5 +1,4 @@
 import { archiveFixture, mixedBundleFixture } from "../../test-component/package-mixed-bundle.fixture"
-import { setPackageState } from "./packages-store/packages"
 import { packageComponentId } from "./packages-store/names"
 import { installedPackages } from "./packages-store/queries"
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
@@ -138,9 +137,7 @@ describe("#840 engine visibility —— 判据是引擎真的读它的那条路"
       const outcome = await installCommandPackage(fixture, "attempt-engine-gate")
       expect(outcome.ok, JSON.stringify(outcome).slice(0, 400)).toBe(true)
 
-      // Catalog installation is disabled; the ordinary package state transition exposes it to the engine.
-      expect(findRecordV2(root, "command", COMMAND_NAME)?.desiredState).toBe("disabled")
-      await setPackageState(ledger.store, userData, PACKAGE_ID, "global", true)
+      // SPEC-first-party-plugin-standard BR-03 / AC-03: a ready catalog package is on as soon as it lands.
       const record = findRecordV2(root, "command", COMMAND_NAME)
       expect(record?.desiredState).toBe("enabled")
       expect(record?.configKey).toBe(`command.${COMMAND_NAME}`)

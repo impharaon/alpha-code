@@ -128,7 +128,7 @@ function taken<T>(read: () => T): () => T {
 }
 function snapshotMcpPackage(root: string, name: string, scopeKey: string) {
   const pkg = readRuntimeSnapshot(root)?.packages.find(pkg => (pkg.scope === "global" ? "" : pkg.scope.scopeKey) === scopeKey && pkg.entries.some(item => item.entry.kind === "mcp" && item.hostName === name))
-  return pkg ? { pkg, description: { entries: pkg.entries.map(item => item.entry), options: pkg.optionDefs, provider: pkg.provider }, hostNames: Object.fromEntries(pkg.entries.flatMap(item => item.hostName ? [[item.entry.id, item.hostName]] : [])), pluginRoot: pkg.packageRoot } : undefined
+  return pkg ? { pkg, description: { entries: pkg.entries.map(item => item.entry), options: pkg.optionDefs }, provider: pkg.provider, hostNames: Object.fromEntries(pkg.entries.flatMap(item => item.hostName ? [[item.entry.id, item.hostName]] : [])), pluginRoot: pkg.packageRoot } : undefined
 }
 function roundInputs(name: string, enabled: boolean, graph: PackageGraphV1 | undefined, deps: ManagedMcpConvergenceDeps): RoundInputs {
   const root = deps.root()
@@ -229,7 +229,7 @@ async function applyAt(
       const settings = inputs.settings()
       const entry = installed && installed.description.entries.find(entry => entry.kind === "mcp" && installed.hostNames[entry.id] === name)
       const refs = collectMcpFileRefPaths(leaf.value)
-      const bound = installed && settings && entry?.kind === "mcp" && !officialConnectorName(entry) ? bindPluginMcp({ description: installed.description, entry, settings, pluginRoot: installed.pluginRoot, projectDir: target, bootstrap: inputs.bootstrap,
+      const bound = installed && settings && entry?.kind === "mcp" && !officialConnectorName(entry) ? bindPluginMcp({ description: installed.description, provider: installed.provider, entry, settings, pluginRoot: installed.pluginRoot, projectDir: target, bootstrap: inputs.bootstrap,
         resolveEnvironment: pluginEnvironment,
         resolveOptionSecret: reference => (resolveConnectorLeaf({ server: name, leaf: { environment: { value: reference } }, ...credentials() }) as { environment: { value: string } }).environment.value,
         resolveSecret: id => refs.find(file => basename(file) === encodeURIComponent(id).replaceAll(".", "%2E")) ? "{file:" + refs.find(file => basename(file) === encodeURIComponent(id).replaceAll(".", "%2E"))! + "}" : undefined,

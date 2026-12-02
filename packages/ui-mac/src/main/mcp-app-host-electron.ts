@@ -35,11 +35,15 @@ export function createElectronMcpAppCarrier(input: { window: () => BrowserWindow
       const headers = (csp: string) => ({ "content-type": "text/html; charset=utf-8", "content-security-policy": csp, "referrer-policy": "no-referrer" })
       const shell = `<!doctype html><meta charset="utf-8"><style>html,body,iframe{margin:0;border:0;width:100%;height:100%}</style>` +
         `<iframe src="${policy.appOrigin}/" sandbox="allow-scripts allow-same-origin"></iframe>`
+      // Each origin serves exactly one document, at its root; everything else is 404.
+      const documents = new Map([
+        [`${policy.shellOrigin}/`, () => new Response(shell, { headers: headers(mcpAppShellCsp(policy.appOrigin)) })],
+        [`${policy.appOrigin}/`, () => new Response(html, { headers: headers(mcpAppDocumentCsp(policy)) })],
+      ])
       partition.protocol.handle(MCP_APP_SCHEME, (request) => {
-        const url = new URL(request.url)
-        if (url.pathname === "/" && mcpAppOriginOf(request.url) === policy.shellOrigin) return new Response(shell, { headers: headers(mcpAppShellCsp(policy.appOrigin)) })
-        if (url.pathname === "/" && mcpAppOriginOf(request.url) === policy.appOrigin) return new Response(html, { headers: headers(mcpAppDocumentCsp(policy)) })
-        return new Response(null, { status: 404 })
+        const origin = mcpAppOriginOf(request.url)
+        const document = origin && documents.get(`${origin}${new URL(request.url).pathname}`)
+        return document ? document() : new Response(null, { status: 404 })
       })
       const view = new WebContentsView({ webPreferences: {
         session: partition, preload: join(input.preloadRoot, "mcp-app-shell.js"), sandbox: true, contextIsolation: true,

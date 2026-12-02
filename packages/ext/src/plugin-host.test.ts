@@ -1986,6 +1986,8 @@ packageIt.live("skill and subagent with package arguments decode the model's arg
     ["skill", { id: "docx" }, { id: "docx" }],
     ["skill", { id: "pptx", arguments: '"two words"' }, { id: "pptx", arguments: '"two words"' }],
     ["skill", { id: "docx", extra: 1 }, { id: "docx" }],
+    // #1885 (ADR-054): `id` is optional in the schema (action "list" takes none); "load" without one fails in the executor.
+    ["skill", {}, {}],
     ["subagent", delegation, delegation],
     ["subagent", { ...delegation, extra: 1 }, delegation],
   ] as const) {
@@ -1995,7 +1997,6 @@ packageIt.live("skill and subagent with package arguments decode the model's arg
   }
   // Invalid calls are refused before the executor, naming the field (the native schemas' constraints plus `arguments`).
   for (const [id, args, field] of [
-    ["skill", {}, "id"],
     ["skill", { id: 5 }, "id"],
     ["skill", { id: "docx", arguments: 3 }, "arguments"],
     ["subagent", { agent: "general" }, "description"],

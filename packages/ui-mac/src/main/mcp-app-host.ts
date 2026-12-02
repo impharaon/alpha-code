@@ -22,7 +22,8 @@ function httpsOrigin(value: unknown): HttpsOrigin | undefined {
   if (typeof value !== "string" || value.includes("*")) return undefined
   let url: URL
   try { url = new URL(value) } catch { return undefined }
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || (url.pathname !== "/" && url.pathname !== "")) return undefined
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) return undefined
+  // Only the bare origin (optionally with one trailing slash): any path makes the value differ from it.
   if (value.replace(/\/$/, "") !== url.origin && value !== url.origin + "/") return undefined
   const host = url.hostname.replace(/^\[|\]$/g, "")
   if (!host.includes(".") && !isIP(host)) return undefined

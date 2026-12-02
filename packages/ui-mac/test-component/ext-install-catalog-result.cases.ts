@@ -703,9 +703,12 @@ test("R14 A7 main source installs the real bundled agent on, without forced acti
  catalogOverride=defaultCatalog
  try {
   const before=toSidecar.filter(message=>message.type==="codepuppy.reload.request").length
-  expect(await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"r14_native_agent_reload",source:{kind:"catalog",catalogId:"agent:code-reviewer"},effect:{kind:"all-projects"},via:"chat"})).toMatchObject({ok:true,packageId:"agent:code-reviewer"})
+  expect(await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"r14_native_agent_reload",source:{kind:"catalog",catalogId:"package:dev-kit"},effect:{kind:"all-projects"},via:"chat"})).toMatchObject({ok:true,packageId:"package:dev-kit"})
   const { installedPackages } = await import("../src/main/packages-store/queries")
-  expect(installedPackages().find(pkg => pkg.manifest.id === "agent:code-reviewer")?.enabled).toBe(true)
+  // `#1889`: the bundled code-reviewer agent ships inside the first-party dev kit.
+  const devKit = installedPackages().find(pkg => pkg.manifest.id === "package:dev-kit")
+  expect(devKit?.manifest.entries.some(entry => entry.kind === "agent" && entry.sourceName === "code-reviewer")).toBe(true)
+  expect(devKit?.enabled).toBe(true)
   expect(toSidecar.filter(message=>message.type==="codepuppy.reload.request").slice(before).every(request=>!request.force)).toBe(true)
  } finally { catalogOverride=undefined }
 })

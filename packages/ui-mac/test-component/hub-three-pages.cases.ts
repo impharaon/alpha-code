@@ -514,14 +514,14 @@ test("AC4 「添加 ▾」里是从文件夹导入 / 从 Git 地址导入 / 自�
 
 test("AC5 每页顶部「已安装」一组,已装行的「…」含停用 / 移除 / 设置;应用自带的技能与助手在「系统」分段,隐藏 / 停用 / 自定义仍可用", async () => {
   reset()
-  receipts = [receipt("skill:safe-refactor", "safe-refactor", "skill")]
-  inventoryRows = [inventoryRow("skill:safe-refactor", "safe-refactor", "skill", "enabled")]
+  receipts = [receipt("skill:conventional-commits", "conventional-commits", "skill")]
+  inventoryRows = [inventoryRow("skill:conventional-commits", "conventional-commits", "skill", "enabled")]
   factorySkillIds = ["skill-creator", "agent-creator", "cloud-capabilities"]
   mount("skills")
-  await waitFor(() => expect(q("[data-group='installed'] [data-installed-row='skill:safe-refactor']")).toBeInstanceOf(HTMLElement))
+  await waitFor(() => expect(q("[data-group='installed'] [data-installed-row='skill:conventional-commits']")).toBeInstanceOf(HTMLElement))
   // 「已安装」是这一页的第一组。
   expect(q(".codepuppy-ext-ph-desc + .codepuppy-ext-grp .codepuppy-ext-grp-toggle")?.textContent).toContain(zh["codepuppy.ext.tabInstalled"])
-  const row = q("[data-installed-row='skill:safe-refactor']")!
+  const row = q("[data-installed-row='skill:conventional-commits']")!
   expect(await openMenu(q("[data-more]", row))).toEqual(["disable", "remove", "settings"])
   expect(qa("[data-menu] [data-menu-item]").map((item) => item.textContent)).toEqual([
     zh["codepuppy.ext.turnOff"],
@@ -529,12 +529,12 @@ test("AC5 每页顶部「已安装」一组,已装行的「…」含停用 / 移
     zh["codepuppy.ext.rowSetup"],
   ])
   click(q("[data-menu-item='disable']"))
-  await waitFor(() => expect(calls.setInstallState).toEqual([expect.objectContaining({ name: "safe-refactor", state: "disabled" })]))
+  await waitFor(() => expect(calls.setInstallState).toEqual([expect.objectContaining({ name: "conventional-commits", state: "disabled" })]))
   await openMenu(q("[data-more]", row))
   click(q("[data-menu-item='remove']"))
-  await waitFor(() => expect(calls.uninstall).toEqual([expect.objectContaining({ type: "skill", name: "safe-refactor" })]))
+  await waitFor(() => expect(calls.uninstall).toEqual([expect.objectContaining({ type: "skill", name: "conventional-commits" })]))
   // 已装的不再在「推荐」里重复出现;出厂内置技能不在「推荐」里。
-  expect(html(q("[data-entry='skill:safe-refactor']"))).toBeNull()
+  expect(html(q("[data-entry='skill:conventional-commits']"))).toBeNull()
   expect(html(q("[data-entry='skill:skill-creator']"))).toBeNull()
 
   // 技能页「系统」:出厂内置技能 + 内置命令,命令的「…」是「自定义」。
@@ -625,9 +625,9 @@ test("AC5 每页「已安装」组上的「全部更新」只更新这一页的�
   reset()
   // 两条都落后于目录版本:一条技能(技能页)、一条连接器(连接器页)。技能排在前面 ——
   // 不按页过滤的实现会在连接器页先去更新那个技能。
-  const old = "0.0.1" // 目录条目版本是 1.0.x(随包目录 `mcp:fetch` 1.0.1、`skill:safe-refactor` 1.0.0)
+  const old = "0.0.1" // 目录条目版本是 1.0.x(随包目录 `mcp:fetch` 1.0.1、`skill:conventional-commits` 1.0.0;`#1889` 起 safe-refactor 随 package:dev-kit 发)
   receipts = [
-    { ...receipt("skill:safe-refactor", "safe-refactor", "skill"), version: old },
+    { ...receipt("skill:conventional-commits", "conventional-commits", "skill"), version: old },
     { ...receipt("mcp:fetch", "fetch", "mcp"), version: old },
   ]
   mount("connectors")
@@ -643,7 +643,7 @@ test("AC5 每页「已安装」组上的「全部更新」只更新这一页的�
   click(q("[data-tab='skills']"))
   await waitFor(() => expect(updateAll()).toBeInstanceOf(HTMLElement))
   click(updateAll())
-  await waitFor(() => expect(calls.installCatalog).toEqual([expect.objectContaining({ catalogId: "skill:safe-refactor" })]))
+  await waitFor(() => expect(calls.installCatalog).toEqual([expect.objectContaining({ catalogId: "skill:conventional-commits" })]))
   expect(html(q("[role='dialog']"))).toBeNull()
 })
 

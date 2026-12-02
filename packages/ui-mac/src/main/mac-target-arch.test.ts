@@ -253,7 +253,9 @@ describe("生产 main build contract 的目标架构", () => {
     return spawnSync(process.execPath, ["-e", `
       const c = (await import(${JSON.stringify(path.join(packageDir, "electron.vite.config.ts"))})).default
       const alias = c.main.resolve.alias.find((x) => x.find === "@lydell/node-pty")
-      console.log(JSON.stringify({ narrowed: alias.replacement, external: c.main.build.rollupOptions.external(alias.replacement), automatic: c.main.build.externalizeDeps }))
+      const externals = c.main.build.rollupOptions.external
+      const external = externals.some((entry) => typeof entry === "string" ? entry === alias.replacement : entry.test(alias.replacement))
+      console.log(JSON.stringify({ narrowed: alias.replacement, external, automatic: c.main.build.externalizeDeps }))
     `], { cwd: packageDir, env: { ...process.env, ALPHA_ENV: "prod", [TARGET_ARCH_ENV]: arch }, encoding: "utf8" })
   }
 

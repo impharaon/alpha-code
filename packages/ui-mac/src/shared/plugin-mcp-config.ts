@@ -79,6 +79,11 @@ type PluginProcessSource = {
   description: Pick<import("@codepuppy/kernel").PluginPackageV2, "options"> & Partial<Pick<import("@codepuppy/kernel").PluginPackageV2, "provider">>
   /** The rendered entry's source name selects its first-party cache root. */
   sourceName?: string
+  /**
+   * The package provider that selects app-owned path slots, when the description is a runtime-snapshot projection without one.
+   * Main's activation path passes it here so the Claude plugin environment of user-created connectors (also `bundled`) stays.
+   */
+  provider?: import("@codepuppy/kernel").PluginPackageV2["provider"]
   /** This generation's document for the caller's engine purpose (main); the sidecar's published one when absent. */
   bootstrap?: CodePuppyBootstrap
   settings: import("./installed-plugin-settings").InstalledPluginSettingsV1
@@ -112,7 +117,7 @@ export function pluginProcessConfig(input: PluginProcessSource) {
     values.set(key, value as string | number | boolean)
     return value as string | number | boolean
   }
-  const bindings: PackageTextBindings = { ...appPathBindings(input.description.provider, input.sourceName ?? "", input.bootstrap ?? generationBootstrap()), pluginRoot: input.pluginRoot, projectDir: input.projectDir, skillDir: input.skillDir,
+  const bindings: PackageTextBindings = { ...appPathBindings(input.provider ?? input.description.provider, input.sourceName ?? "", input.bootstrap ?? generationBootstrap()), pluginRoot: input.pluginRoot, projectDir: input.projectDir, skillDir: input.skillDir,
     pluginData: pluginDataDirectory(input.settings.dataHome, input.settings.packageId), resolveOption: option,
     resolveEnvironment: input.resolveEnvironment, resolveSecret: id => {
       const value = input.resolveSecret(id)

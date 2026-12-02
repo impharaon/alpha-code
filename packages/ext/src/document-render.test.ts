@@ -237,7 +237,7 @@ describe("template source of a new Word/PPT file", () => {
   let modules = ""
   const packages = realpathSync(mkdtempSync(join(tmpdir(), "document-packages-")))
   beforeAll(async () => {
-    python = officePythonPath(buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" }).dir, process.platform)
+    python = officePythonPath((await buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" })).dir, process.platform)
     modules = await installDocumentPackages(packages)
   }, 600_000)
   afterAll(() => rmSync(packages, { recursive: true, force: true }))

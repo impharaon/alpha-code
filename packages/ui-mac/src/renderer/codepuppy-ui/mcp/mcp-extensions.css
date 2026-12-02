@@ -7,6 +7,9 @@
 .a-mcp-task__fill { height: 100%; background: var(--a-border-strong); }
 .a-mcp-task__fill[data-indeterminate] { width: 30%; animation: a-mcp-indeterminate 1.2s ease-in-out infinite; }
 @keyframes a-mcp-indeterminate { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+@media (prefers-reduced-motion: reduce) {
+  .a-mcp-task__fill[data-indeterminate] { animation: none; transition: none; }
+}
 .a-mcp-rail { display: flex; flex-direction: column; height: 100%; }
 .a-mcp-rail__top { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--a-border-faint); background: var(--a-bg-chrome); }
 .a-mcp-rail__title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

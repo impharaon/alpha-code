@@ -1,30 +1,30 @@
 {
- "_source": "Sampled by `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` (alpha-code#1668 L6) at 64a4f7007d: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. Message lineage: via the adapter, a prompt with agent build (2.x records agent-switched first; permission asks answered once), then summarize (compaction), then a composer shell command echo lineage. `final` = order=asc once the compaction settled and the shell exited.",
- "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-dMfVDj/proj",
- "sessionID": "ses_dcee7ab91ffegsVi55ieBTP0pO",
+ "_source": "Sampled by `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` (alpha-code#1668 L6) at 878b91093c: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. Message lineage: via the adapter, a prompt with agent build (2.x records agent-switched first; permission asks answered once), then summarize (compaction), then a composer shell command echo lineage. `final` = order=asc once the compaction settled and the shell exited.",
+ "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-h5WObO/proj",
+ "sessionID": "ses_dca8e5ed8ffe2pXeDtcr4futdw",
  "final": [
   {
-   "id": "msg_231185472001vQVl6JnUzamxTT",
+   "id": "msg_23571a12a001TSoe2vZxAmPQen",
    "time": {
-    "created": 1796120007794
+    "created": 1796192969002
    },
    "type": "agent-switched",
    "agent": "build"
   },
   {
-   "id": "msg_231185474001LZWRyK2IDLVwvB",
+   "id": "msg_23571a12c0016BnRKKSAS6s9tX",
    "time": {
-    "created": 1796120007799
+    "created": 1796192969015
    },
    "text": "say hello plainly",
    "type": "user"
   },
   {
-   "id": "msg_231185482001SkisyzUj2jPasc",
+   "id": "msg_23571a13c001mWJeyzVxvH9kj3",
    "time": {
-    "created": 1796120007812,
-    "streamed": 1796120007935,
-    "completed": 1796120007947
+    "created": 1796192969021,
+    "streamed": 1796192969146,
+    "completed": 1796192969157
    },
    "type": "assistant",
    "agent": "build",
@@ -57,18 +57,18 @@
    }
   },
   {
-   "id": "msg_23118550c0017Sh4Rn2LEJYgQV",
+   "id": "msg_23571a1c7001OLvsuAyJAAFcVg",
    "time": {
-    "created": 1796120007948
+    "created": 1796192969159
    },
    "type": "idle",
    "outcome": "succeeded"
   },
   {
    "type": "compaction",
-   "id": "msg_231185540001t9QIntuACNjbXj",
+   "id": "msg_23571a1fa0014xJRCaGs7J1ZwI",
    "time": {
-    "created": 1796120008002
+    "created": 1796192969212
    },
    "status": "failed",
    "reason": "manual",
@@ -88,24 +88,24 @@
    }
   },
   {
-   "id": "msg_231185748001Bj5gPubMv9m0Ho",
+   "id": "msg_23571a40f001OJrWDu6jCWBlr3",
    "time": {
-    "created": 1796120008520
+    "created": 1796192969743
    },
    "type": "idle",
    "outcome": "succeeded"
   },
   {
-   "id": "msg_2311857590021NZk4CIF1tv485",
+   "id": "msg_23571a41d002zBj8LLSkUho7pf",
    "metadata": {
     "background": true
    },
    "time": {
-    "created": 1796120008537,
-    "completed": 1796120008543
+    "created": 1796192969757,
+    "completed": 1796192969764
    },
    "type": "shell",
-   "shellID": "sh_231185757001Jy7zyLDOI9OXc8",
+   "shellID": "sh_23571a41b001SiszrIkulTBQ6i",
    "command": "echo lineage",
    "status": "exited",
    "exit": 0,
@@ -124,7 +124,7 @@
    "packages/cli": "544883d154af3d90d64f2638bef467852fe252aa",
    "packages/client": "e26577f3039069a20df20d8c12f792a3531418e8",
    "packages/codemode": "eb7ca2279c0d93a2e967709e18346f3aa31a8e23",
-   "packages/core": "dac69a6f4d41a356687f0cec9d3870c6f69c1f8c",
+   "packages/core": "ba3cd4aad61622251df6e96f78a697d8b57dfe80",
    "packages/latex": "abcd38e17eb09d996d975964f46be0a2e758fdf4",
    "packages/merman": "3feaef89d940956096deb30e2b9f85f3fabdfe15",
    "packages/plugin": "1b3aafcc03f905d055c5349569c1dd96f96c1fd3",
@@ -136,7 +136,7 @@
    "packages/theme": "0afba31d85d03fa7e34f8a98a38ccf355d6ec6c5",
    "packages/tui": "ceda52b2e7ba2f5d9c2a74814879eca606586a56",
    "packages/ui": "f2726368d2f8590af83a2101579f38be14d3497f",
-   "packages/util": "482c520b38549c00a5bbc9474595390fe94a30dc"
+   "packages/util": "598f7e2169d93aa987cc0257a0e4dc097ce52c6d"
   }
  }
 }

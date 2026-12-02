@@ -41,7 +41,7 @@ test("ledger admission decoder, prerequisites, tamper, stale, replay, secrets, g
   })
   const output = `${result.stdout.toString()}${result.stderr.toString()}`
   if (result.exitCode !== 0) throw new Error(output)
-  // The v2 admission suite consolidates the old coordinator cases into 8 ledger-backed checks.
-  expect(output).toMatch(/\b8 pass\b/)
+  // The v2 admission suite: 10 ledger-backed checks (`#1889` added catalog install-state, upgrade and tombstone cases).
+  expect(output).toMatch(/\b10 pass\b/)
   expect(output).toMatch(/\b0 fail\b/)
 }, 120_000)

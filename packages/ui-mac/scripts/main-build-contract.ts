@@ -8,7 +8,8 @@ import { buildIdentityDefine } from "./build-identity"
 import { packageManagerScannerCode } from "./package-manager-build"
 import { nodePtyPackage, resolveMacTargetArch, resolveTargetArch } from "./target-arch"
 
-export type DesktopTarget = { platform: "darwin"; arch: "arm64" } | { platform: "win32"; arch: "x64" }
+import type { DesktopTarget } from "./bundled-runtimes.manifest.ts"
+export type { DesktopTarget }
 export type BuildChannel = "dev" | "beta" | "prod"
 export type BuildEnvironment = "dev" | "staging" | "prod"
 export type MainBuildIdentity = ReturnType<typeof buildIdentityDefine>

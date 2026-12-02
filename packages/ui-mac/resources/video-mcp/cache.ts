@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto"
-import { createReadStream } from "node:fs"
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { Flock } from "@opencode/util/flock"
@@ -7,11 +6,8 @@ import type { VideoRuntime } from "./runtime"
 
 export const digest = (value: string) => createHash("sha256").update(value).digest("hex")
 
-export async function fileDigest(file: string) {
-  const hash = createHash("sha256")
-  for await (const block of createReadStream(file)) hash.update(block)
-  return hash.digest("hex")
-}
+export { fileDigest } from "./file-digest"
+import { fileDigest } from "./file-digest"
 
 export function cachePath(runtime: Pick<VideoRuntime, "cacheRoot">, ...keys: string[]) {
   if (keys.some((key) => !/^[a-zA-Z0-9._-]+$/.test(key))) throw new Error("Invalid internal cache key")

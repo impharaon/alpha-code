@@ -23,7 +23,8 @@ function fixture() {
   git(dir, "clone", path.join(dir, "origin.git"), "work")
   const cwd = path.join(dir, "work")
   git(cwd, "switch", "-c", "alpha")
-  for (const file of ["electron-builder.config.ts", "scripts/target-arch.ts", "scripts/release-source.ts", "scripts/build-identity.ts", "src/shared/route-manifest.ts", "src/main/release-sbom.ts", "src/main/document-resources.ts", "src/shared/document-resources.ts", "scripts/build-package-manager-helper.ts", "scripts/build-fence-addon.ts", "src/main/package-manager-helper.ts", "src/main/process-fence-apply.ts", "src/main/connector-launcher-paths.ts", "src/main/user-data-layout.ts"]) {
+  // The config's static load closure, including the bundled-runtime manifest and its pure Node leaves (#1882).
+  for (const file of ["electron-builder.config.ts", "scripts/target-arch.ts", "scripts/release-source.ts", "scripts/build-identity.ts", "src/shared/route-manifest.ts", "scripts/bundled-runtimes.manifest.ts", "scripts/bundled-runtimes.ts", "src/shared/connector-launchers-manifest.ts", "src/shared/binary-target.ts", "src/shared/document-build-paths.ts", "src/shared/asar-header.ts", "resources/connector-launchers/lock.json", "../util/src/codepuppy-office-layout.ts", "scripts/build-package-manager-helper.ts", "scripts/build-fence-addon.ts", "src/main/package-manager-helper.ts", "src/main/process-fence-apply.ts"]) {
     fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true })
     fs.copyFileSync(path.join(packageDir, file), path.join(cwd, file))
   }

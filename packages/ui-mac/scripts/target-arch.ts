@@ -16,9 +16,10 @@ import fs from "node:fs"
 import { createRequire } from "node:module"
 import path from "node:path"
 
-import { OFFICE_RUNTIME_BUILD_DIR, officePythonPath } from "../src/main/document-resources"
+import { OFFICE_RUNTIME_BUILD_DIR, officePythonPath } from "../src/shared/document-build-paths.ts"
 
-import { parseAsarHeader } from "../src/main/release-sbom"
+import { parseAsarHeader } from "../src/shared/asar-header.ts"
+import { ENGINE_ASSETS_DIR, RIPGREP_BUILD_DIR, VIDEO_RUNTIME_BUILD_DIR } from "./bundled-runtimes.manifest.ts"
 
 export const TARGET_ARCH_ENV = "CODEPUPPY_TARGET_ARCH"
 
@@ -74,10 +75,10 @@ export { OFFICE_RUNTIME_BUILD_DIR }
  * (`<这里>/<arch>/rg` + 许可文件)。build-ripgrep.ts 写它,electron-builder 的 extraResources 把 `<这里>/<arch>/` 装成
  * `<Resources>/ripgrep/`,afterPack 用 checkBundledRipgrep 核对包里的那一份。
  */
-export const RIPGREP_BUILD_DIR = path.join("native", "ripgrep", "build")
+export { RIPGREP_BUILD_DIR }
 
 /** First-party media native/helper closure, selected by electron-builder os/arch macros. */
-export const VIDEO_RUNTIME_BUILD_DIR = path.join("native", "video-runtime", "build")
+export { VIDEO_RUNTIME_BUILD_DIR }
 
 // ── Mach-O 头解析(不依赖 `file` / `lipo`,linux 上的单测也能跑)────────────────────────────
 
@@ -191,7 +192,7 @@ export function checkOfficeRuntime(dir: string, arch: TargetArch, platform: stri
  * 引擎 chunk 的前导代码按 `import.meta.url` 找它(packages/cli/vite.node.config.ts 的 nodePrelude)。
  * electron-builder.config.ts 的 asarUnpack 解包这整棵树。
  */
-export const ENGINE_ASSETS_DIR = "out/main/chunks/assets"
+export { ENGINE_ASSETS_DIR }
 
 /**
  * 引擎前导代码交给各原生加载点的文件(键 = 资源目录下的相对路径):node-pty 的 pty.node 与它直接执行的 spawn-helper、

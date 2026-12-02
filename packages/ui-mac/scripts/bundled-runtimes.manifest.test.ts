@@ -1,0 +1,178 @@
+// Unit layer for the declaration and its graph; integration layer (temp directories only) for the Node adapter's
+// mappings, pack-stage rejection and the packaged video inventory. No build, download or builder run.
+import { expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join, relative, resolve } from "node:path"
+import {
+  bundledRuntimes,
+  isRuntimeFileExcluded,
+  runtimeFilterPatterns,
+  runtimeOnlyFiles,
+  selectBundledBuilds,
+  type BundledResource,
+  type BundledRuntimeManifest,
+  type DesktopTarget,
+} from "./bundled-runtimes.manifest"
+import { bundledResourceMappings, verifyBundledRuntimes } from "./bundled-runtimes"
+import { retainPackagedVideoInventory } from "./video-runtime-artifacts"
+
+const packageDir = resolve(import.meta.dir, "..")
+const repoPackages = resolve(packageDir, "..")
+const mac: DesktopTarget = { platform: "darwin", arch: "arm64" }
+const win: DesktopTarget = { platform: "win32", arch: "x64" }
+
+const temp = () => mkdtempSync(join(tmpdir(), "bundled-runtimes-"))
+const write = (file: string, body = "x") => {
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, body)
+}
+const resource = (value: Partial<BundledResource> & Pick<BundledResource, "id" | "source" | "destination">): BundledResource => ({
+  tier: "L1", targets: ["darwin-arm64"], build: [], placement: "extraResources", nodeModulesSubpaths: [], requiredFiles: [],
+  runtimeFiles: { exclude: [] }, checks: [], ...value,
+})
+
+test("prebuild order follows the declared edges, each node once, for both targets", () => {
+  for (const target of [mac, win]) {
+    const ids = selectBundledBuilds({ manifest: bundledRuntimes, target }).map((node) => node.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(ids.length).toBe(bundledRuntimes.builds.length)
+    const before = (a: string, b: string) => expect(ids.indexOf(a)).toBeLessThan(ids.indexOf(b))
+    before("fence-addon", "package-manager-helper")
+    before("office-runtime", "document-assets")
+    for (const dep of ["office-runtime", "video-mcp", "video-runtime"]) before(dep, "office-mcp-tools")
+  }
+  // Stable: a dependent declared earlier than its dependency still runs after it.
+  const reordered: BundledRuntimeManifest = {
+    resources: [],
+    builds: [
+      { id: "b", targets: ["darwin-arm64"], dependsOn: ["a"], command: ["true"], cwd: "." },
+      { id: "c", targets: ["darwin-arm64"], dependsOn: [], command: ["true"], cwd: "." },
+      { id: "a", targets: ["darwin-arm64"], dependsOn: [], command: ["true"], cwd: "." },
+    ],
+  }
+  expect(selectBundledBuilds({ manifest: reordered, target: mac }).map((node) => node.id)).toEqual(["c", "a", "b"])
+})
+
+test("the graph rejects a cycle, a missing dependency and a duplicate id", () => {
+  const node = (id: string, dependsOn: string[] = []) => ({ id, targets: ["darwin-arm64" as const], dependsOn, command: ["true"] as [string], cwd: "." })
+  const select = (builds: ReturnType<typeof node>[]) => () => selectBundledBuilds({ manifest: { builds, resources: [] }, target: mac })
+  expect(select([node("a", ["b"]), node("b", ["a"])])).toThrow("cycle")
+  expect(select([node("a", ["missing"])])).toThrow("missing")
+  expect(select([node("a"), node("a")])).toThrow("duplicate")
+  // A dependency only declared for the other target is missing for this one.
+  expect(() =>
+    selectBundledBuilds({
+      manifest: { resources: [], builds: [{ ...node("a", ["w"]) }, { ...node("w"), targets: ["win32-x64"] }] },
+      target: mac,
+    }),
+  ).toThrow("missing")
+})
+
+test("the manifest loads under plain node and its static import closure has no core, util runtime or src/main module", () => {
+  const load = spawnSync("node", ["-e", 'import("./scripts/bundled-runtimes.manifest.ts").then((m) => console.log(m.bundledRuntimes.builds.length))'], { cwd: packageDir, encoding: "utf8" })
+  expect(load.stderr).toBe("")
+  expect(Number(load.stdout.trim())).toBe(bundledRuntimes.builds.length)
+
+  const closure = (entry: string) => {
+    const seen = new Set<string>()
+    const visit = (file: string) => {
+      if (seen.has(file)) return
+      seen.add(file)
+      const source = readFileSync(file, "utf8")
+      // Type-only statements are erased at load; the manifest itself has none (checked below).
+      for (const match of source.matchAll(/^\s*(?:import|export)\s(?!type\s)[^;]*?from\s+"([^"]+)"/gm)) {
+        const specifier = match[1]!
+        if (specifier.startsWith("node:")) continue
+        expect(specifier.startsWith(".")).toBe(true) // no package imports (@opencode/*, bun, electron, builder)
+        if (specifier.endsWith(".json")) continue
+        const base = resolve(dirname(file), specifier)
+        const next = [base, `${base}.ts`].find((candidate) => /\.ts$/.test(candidate) && existsSync(candidate))
+        expect(next).toBeDefined()
+        visit(next!)
+      }
+    }
+    visit(entry)
+    return [...seen].map((file) => relative(repoPackages, file))
+  }
+  expect(readFileSync(join(packageDir, "scripts/bundled-runtimes.manifest.ts"), "utf8")).not.toMatch(/^\s*(?:import|export)\s+type\s[^\n]*from/m)
+  for (const entry of ["scripts/bundled-runtimes.manifest.ts", "scripts/target-arch.ts", "scripts/video-runtime-artifacts.ts"]) {
+    const files = closure(join(packageDir, entry))
+    expect(files.filter((file) => file.startsWith("core/") || file.startsWith("ui-mac/src/main/"))).toEqual([])
+    // util may appear only as an import-free layout leaf, never its runtime chain.
+    for (const file of files.filter((file) => file.startsWith("util/")))
+      expect(readFileSync(join(repoPackages, file), "utf8")).not.toMatch(/^\s*import\s/m)
+  }
+})
+
+test("mappings come from the manifest, with declared and nested node_modules roots and relocated runtime filters", () => {
+  const dir = temp()
+  write(join(dir, "native/video-runtime/build/mac-arm64/node_modules/a/node_modules/b/index.js"))
+  write(join(dir, "native/video-runtime/build/mac-arm64/node_modules/a/test/node_modules/c/index.js"))
+  write(join(dir, "native/connector-launchers/build/mac-arm64/node/lib/node_modules/npm/node_modules/semver/index.js"))
+  const { extraResources, asarUnpack } = bundledResourceMappings({ manifest: bundledRuntimes, target: mac, packageDir: dir })
+  const find = (to: string) => extraResources.find((mapping) => mapping.to === to)
+
+  expect(find("video-mcp/node_modules/")?.from).toBe("native/video-runtime/build/mac-arm64/node_modules/")
+  expect(find("video-mcp/node_modules/a/node_modules/")).toBeDefined()
+  // A nested root inside an excluded test tree is not mapped back in.
+  expect(find("video-mcp/node_modules/a/test/node_modules/")).toBeUndefined()
+  expect(find("connector-launchers/node/lib/node_modules/npm/")).toBeDefined()
+  expect(find("connector-launchers/node/lib/node_modules/npm/node_modules/")).toBeDefined()
+  // Declared subtrees are mapped even when the build output is absent (beforePack checks presence).
+  expect(find("document-assets/node_modules/")?.from).toBe("native/document-assets/build/node_modules/")
+  expect(find("office-runtime/")?.from).toBe("native/office-runtime/build/arm64/")
+  expect(find("office-runtime/")?.filter).toEqual(["**/*", ...runtimeOnlyFiles.exclude.map((pattern) => `!${pattern}`)])
+  expect(find("video-mcp/node_modules/")?.filter).toContain("!**/*.ts")
+  expect(find("skills/")?.filter).toBeUndefined()
+  expect(find("pinned-files.json")?.from).toBe("resources/pinned-files.json")
+  expect(find("codepuppy-fence/")).toBeDefined()
+  expect(asarUnpack).toEqual(["out/main/chunks/assets/**"])
+
+  const windows = bundledResourceMappings({ manifest: bundledRuntimes, target: win, packageDir: dir }).extraResources
+  expect(windows.find((mapping) => mapping.to === "office-runtime/")?.from).toBe("native/office-runtime/build/win32-x64/")
+  expect(windows.find((mapping) => mapping.to === "connector-launchers/node/node_modules/npm/")).toBeDefined()
+  expect(windows.some((mapping) => mapping.to === "codepuppy-fence/" || mapping.to === "ripgrep/")).toBe(false)
+})
+
+test("the runtime filter strips tests, TypeScript, maps and sources but keeps the Office runtime's compiled pyc", () => {
+  for (const file of ["lib/x.ts", "lib/x.d.ts", "dist/x.js.map", "a/tests/t.py", "lib/python3.12/test/__pycache__/t.cpython-312.pyc", "include/python3.12/Python.h", "node_modules/@fugood/whisper.node/lib/index.ts"])
+    expect(isRuntimeFileExcluded(runtimeOnlyFiles, file)).toBe(true)
+  for (const file of ["lib/python3.12/site-packages/docx/__pycache__/api.cpython-312.pyc", "lib/python3.12/site-packages/docx/api.py", "bin/python3", "server.js", "lib/libwhisper.dylib", "node_modules/@fugood/whisper.node/lib/index.js", "contest/x.js"])
+    expect(isRuntimeFileExcluded(runtimeOnlyFiles, file)).toBe(false)
+  expect(runtimeFilterPatterns({ exclude: [] })).toBeUndefined()
+  expect(runtimeFilterPatterns({ exclude: ["**/*.ts", "node_modules/x/**", "lib/**"] }, "node_modules")).toEqual(["**/*", "!**/*.ts", "!x/**"])
+})
+
+test("pack stages reject a missing required file and a required file the runtime filter excludes", async () => {
+  const dir = temp()
+  const resourcesDir = join(dir, "Resources")
+  write(join(dir, "build/entry.js"))
+  const manifest: BundledRuntimeManifest = { builds: [], resources: [resource({ id: "r", source: "build", destination: "r", requiredFiles: ["entry.js"] })] }
+  await verifyBundledRuntimes({ manifest, target: mac, stage: "beforePack", packageDir: dir })
+  await expect(verifyBundledRuntimes({ manifest, target: mac, stage: "afterPack", packageDir: dir, resourcesDir })).rejects.toThrow("required file missing")
+  write(join(resourcesDir, "r/entry.js"))
+  await verifyBundledRuntimes({ manifest, target: mac, stage: "afterPack", packageDir: dir, resourcesDir })
+
+  const filtered: BundledRuntimeManifest = { builds: [], resources: [resource({ id: "r", source: "build", destination: "r", requiredFiles: ["entry.js"], runtimeFiles: { exclude: ["**/*.js"] } })] }
+  await expect(verifyBundledRuntimes({ manifest: filtered, target: mac, stage: "beforePack", packageDir: dir })).rejects.toThrow("runtime-filter-required-file")
+
+  const nested: BundledRuntimeManifest = { builds: [], resources: [resource({ id: "r", source: "build", destination: "r", nodeModulesSubpaths: ["node_modules"] })] }
+  await expect(verifyBundledRuntimes({ manifest: nested, target: mac, stage: "beforePack", packageDir: dir })).rejects.toThrow("node_modules subtree missing")
+
+  write(join(dir, "other/entry.js"))
+  const overlap: BundledRuntimeManifest = {
+    builds: [],
+    resources: [resource({ id: "r", source: "build", destination: "r" }), resource({ id: "s", source: "other", destination: "r" })],
+  }
+  await expect(verifyBundledRuntimes({ manifest: overlap, target: mac, stage: "beforePack", packageDir: dir })).rejects.toThrow("both ship r/entry.js")
+})
+
+test("the packaged video inventory drops only what the runtime filter excluded", async () => {
+  const dir = temp()
+  write(join(dir, "runtime.json"), JSON.stringify({ platform: "darwin-arm64", files: { "lib/a.node": "1", "node_modules/w/lib/index.ts": "2", "node_modules/w/lib/index.js": "3" } }))
+  const dropped = await retainPackagedVideoInventory(dir, (file) => isRuntimeFileExcluded(runtimeOnlyFiles, file))
+  expect(dropped).toEqual(["node_modules/w/lib/index.ts"])
+  expect(Object.keys(JSON.parse(readFileSync(join(dir, "runtime.json"), "utf8")).files)).toEqual(["lib/a.node", "node_modules/w/lib/index.js"])
+})

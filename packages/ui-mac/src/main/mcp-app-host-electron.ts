@@ -19,9 +19,11 @@ export async function bindMcpAppEgress(input: { viewId: string; session: Electro
   return { release: () => proxy.close() }
 }
 
+const TEARDOWN_FLUSH_MS = 100
+
 // Real carrier for createMcpAppHost: one WebContentsView per view on a non-persistent random partition.
 export function createElectronMcpAppCarrier(input: { window: () => BrowserWindow | undefined; packaged: boolean; preloadRoot: string; log: (record: EgressLogRecord) => void }): McpAppCarrier {
-  const views = new Map<string, { view: WebContentsView; partition: Electron.Session; win: BrowserWindow; release(): Promise<void>; teardown?(): void }>()
+  const views = new Map<string, { view: WebContentsView; partition: Electron.Session; win: BrowserWindow; release(): Promise<void>; teardown?(): Promise<void> }>()
   return {
     async open({ viewId, policy, html, blocked, bridge }) {
       const win = input.window()
@@ -47,14 +49,19 @@ export function createElectronMcpAppCarrier(input: { window: () => BrowserWindow
       // No HTTP auth and no client certificate is ever answered from this view.
       view.webContents.on("login", (event) => event.preventDefault())
       view.webContents.on("select-client-certificate", (event) => event.preventDefault())
-      const entry: { view: WebContentsView; partition: Electron.Session; win: BrowserWindow; release(): Promise<void>; teardown?(): void } = { view, partition, win, release: egress.release }
+      const entry: { view: WebContentsView; partition: Electron.Session; win: BrowserWindow; release(): Promise<void>; teardown?(): Promise<void> } = { view, partition, win, release: egress.release }
       views.set(viewId, entry)
       win.contentView.addChildView(view)
       await view.webContents.loadURL(`${policy.shellOrigin}/?app=${encodeURIComponent(policy.appOrigin)}`)
       if (bridge && views.get(viewId) === entry) {
         const { port1, port2 } = new MessageChannelMain()
         const rpc = bridge((message) => port1.postMessage({ message }))
-        entry.teardown = () => { rpc.teardown(); port1.close() }
+        entry.teardown = async () => {
+          rpc.teardown()
+          // Give ui/resource-teardown a bounded moment to reach the shell; a hung frame never blocks close().
+          await new Promise((resolve) => setTimeout(resolve, TEARDOWN_FLUSH_MS))
+          port1.close()
+        }
         port1.on("message", async (event) => {
           await rpc.receive(event.data)
           port1.postMessage({ credit: true })
@@ -71,7 +78,7 @@ export function createElectronMcpAppCarrier(input: { window: () => BrowserWindow
       const entry = views.get(viewId)
       if (!entry) return
       views.delete(viewId)
-      entry.teardown?.()
+      await entry.teardown?.()
       if (!entry.win.isDestroyed()) entry.win.contentView.removeChildView(entry.view)
       entry.view.webContents.close()
       entry.partition.protocol.unhandle(MCP_APP_SCHEME)

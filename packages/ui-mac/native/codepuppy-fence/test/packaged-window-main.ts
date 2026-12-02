@@ -46,7 +46,7 @@ import { getPlannedFireAt, isAutomationRunning, startAutomationScheduler } from 
 import { AUTOMATION_PROFILES } from "@opencode/schema/codepuppy-unattended"
 import { createDeepLinkQueue, trackRendererLifecycle } from "../../../src/main/deep-link-queue"
 import { unattendedRuns } from "../../../src/main/codepuppy-unattended"
-import { parseUnattendedAck } from "../../../src/main/codepuppy-sidecar-messages"
+import { buildNativeFileSyncReply, parseNativeFileSync, parseUnattendedAck } from "../../../src/main/codepuppy-sidecar-messages"
 import type { WriteApprovalKind } from "../../../src/shared/directory-write-approval"
 // R-06:wire 形状只认 sidecar 的协议属主 —— 修订字段改了而这里没跟,PR typecheck 即红。
 import type { FenceRevisionAck, FenceRevisionCommand, SidecarControlMessage, SidecarMessage } from "../../../src/main/sidecar-protocol"
@@ -349,7 +349,14 @@ async function run() {
     userDataPath: engineData,
     codepuppySidecar: {
       attach: (post) => unattendedRuns.attach(post),
-      receive: (message) => {
+      receive: (message, post) => {
+        // The engine's first configuration load waits on main's native-source sync (#1825, 20 s without a reply — past the
+        // sidecar's 15 s ext-ready deadline). This test host has no native-source bindings: production's answer for one (hub-view.ts).
+        const sync = parseNativeFileSync(message)
+        if (sync) {
+          post(buildNativeFileSyncReply(sync.id, { code: "unavailable", message: "native source bindings are unavailable in this host" }))
+          return true
+        }
         const ack = parseUnattendedAck(message)
         if (!ack) return false
         unattendedRuns.acknowledge(ack)

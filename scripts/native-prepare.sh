@@ -106,3 +106,9 @@ if [ "$(uname -m)" = arm64 ] && [ -f packages/ui-mac/scripts/build-connector-lau
     exit 1
   fi
 fi
+# #1882 R-04:与 predev 同一个快速组装(readiness=development),bin/setup / worktree-bootstrap 之后 dev 主进程即可从
+# out/generated-resources/ 读到已构建的 launcher 与可用声明;缺的重资源只是缺席,不在这里编译。
+(cd packages/ui-mac && bun ./scripts/desktop-resources.ts development) || {
+  echo "✗ desktop 资源组装失败" >&2
+  exit 1
+}

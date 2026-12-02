@@ -5,34 +5,55 @@ import { beginConnectorEgressAttempt, endConnectorEgressAttempt } from "./connec
 import type { PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
 import { createConnectorLaunchMainBridge } from "./connector-launch-host"
 import type { createConnectorLaunchState } from "./connector-launch-state"
-import { createLauncherAssetAuthority, hostLauncherPlatform, launcherBundleDirectory, readLauncherBundle } from "./connector-launchers"
+import { createLauncherAssetAuthority, hostLauncherPlatform, readLauncherBundle } from "./connector-launchers"
+import type { DesktopResources } from "../shared/desktop-resources"
 import { connectorRuntimeDependencyReader, hostProgramEnvironment, installedConnectorDeclaration } from "./connector-runtime-dependencies"
 
 /**
  * This generation's launcher authority (design §4.3): the descriptor consumes #1759's location binding for this fork and
  * never computes a package-manager path. A packaged app always ships the bundle; a dev tree without the launcher prebuild
  * gets no descriptor, so its package runners keep their declared commands.
+ * #1882 R-04: reads only this generation's resolved resources. Source-only resources carry no generated descriptor, so it never
+ * probes native/*\/build; a missing Office declaration publishes an empty declaration table instead of reading a missing tools.json.
  */
 export function forkLauncherAuthority(input: {
   userData: string
-  resourcesRoot: string
-  packaged: boolean
+  resources: DesktopResources
+  /** packaged / explicit fixture: a missing or unreadable bundle or declaration is a failure, not the dev "not built" line. */
+  required: boolean
   pins: PinnedFiles
   /** The location binding #1759's planner returned for this fork (its R2 cache projection); the fence code decides it. */
   packageManagerEnv: Readonly<Record<string, string>>
-  officeMcpManifest: string
   log: (line: string) => void
 }) {
   const platform = hostLauncherPlatform()
   if (!platform) return undefined
-  const bundleDirectory = launcherBundleDirectory({ resourcesRoot: input.resourcesRoot, packaged: input.packaged, platform })
-  const bundle = readBundle(bundleDirectory, platform, input.packaged)
+  const bundleDirectory = input.resources.generatedAssets?.connectorLaunchers
+  if (!bundleDirectory) {
+    input.log("connector launchers: this generation reads tracked sources only; package runners keep their declared commands")
+    return undefined
+  }
+  const bundle = readBundle(bundleDirectory, platform, input.required)
   if (!bundle) {
     input.log(`connector launchers are not built in this dev tree (${bundleDirectory}); package runners keep their declared commands`)
     return undefined
   }
-  const manifest = JSON.parse(readFileSync(input.officeMcpManifest, "utf8")) as { formats: Parameters<typeof createLauncherAssetAuthority>[0]["declarations"] }
-  return createLauncherAssetAuthority({ bundleDirectory, userData: input.userData, platform, bundle, pins: input.pins, packageManagerEnv: input.packageManagerEnv, declarations: manifest.formats })
+  return createLauncherAssetAuthority({
+    bundleDirectory, userData: input.userData, platform, bundle, pins: input.pins, packageManagerEnv: input.packageManagerEnv,
+    declarations: readOfficeDeclarations(input.resources.officeMcpManifest, input.required, input.log),
+  })
+}
+
+type OfficeDeclarations = Parameters<typeof createLauncherAssetAuthority>[0]["declarations"]
+function readOfficeDeclarations(manifest: string | undefined, required: boolean, log: (line: string) => void): OfficeDeclarations {
+  try {
+    if (!manifest) throw new Error("no generated Office declaration for this generation")
+    return (JSON.parse(readFileSync(manifest, "utf8")) as { formats: OfficeDeclarations }).formats
+  } catch (error) {
+    if (required) throw error
+    log(`connector launchers: no Office/Video declarations this generation (${error instanceof Error ? error.message : String(error)})`)
+    return {}
+  }
 }
 
 /** Main's end of §4.7 for one generation, bound to the launcher authority, the current projection and the installed declarations. */
@@ -87,11 +108,11 @@ function withSecretNeed(value: unknown, need: (server: string) => { fields: stri
   return secret ? { ...value, state: { ...value.state, failure: { kind: "secret" as const, ...secret } } } : value
 }
 
-function readBundle(directory: string, platform: NonNullable<ReturnType<typeof hostLauncherPlatform>>, packaged: boolean) {
+function readBundle(directory: string, platform: NonNullable<ReturnType<typeof hostLauncherPlatform>>, required: boolean) {
   try {
     return readLauncherBundle(directory, platform)
   } catch (error) {
-    if (packaged) throw new Error(`bundled connector launchers are unreadable: ${error instanceof Error ? error.message : String(error)}`)
+    if (required) throw new Error(`bundled connector launchers are unreadable: ${error instanceof Error ? error.message : String(error)}`)
     return undefined
   }
 }

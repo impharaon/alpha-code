@@ -19,16 +19,23 @@ async function bundle(target: "darwin-arm64" | "win32-x64") {
 
 test("production extraResources explicitly copies video node_modules through electron-builder", async () => {
   const { getConfig } = await import("../../electron-builder.config")
-  const entries = getConfig("prod").extraResources
+  const entries = getConfig("prod").mac?.extraResources
   if (!Array.isArray(entries)) throw Error("missing resources")
-  const prefix = VIDEO_RUNTIME_BUILD_DIR + "/${os}-${arch}/"
-  expect(entries).toContainEqual({ from: prefix + "node_modules/", to: "video-mcp/node_modules/" })
+  const prefix = VIDEO_RUNTIME_BUILD_DIR + "/mac-arm64/"
+  expect(entries).toContainEqual(expect.objectContaining({ from: prefix + "node_modules/", to: "video-mcp/node_modules/" }))
   const source = path.join(root, "copy-source")
   const destination = path.join(root, "copy-resources")
   const native = "node_modules/@fugood/node-whisper-darwin-arm64/index.node"
   await mkdir(path.dirname(path.join(source, native)), { recursive: true })
   // Same captured native header as the inventory fixtures; no native code is executed.
   await copyFile(path.join(fixtures, "darwin-arm64.bin"), path.join(source, native))
+  // #1882: the manifest's runtime filter drops TypeScript sources but keeps JS and compiled Python caches.
+  const typescript = "node_modules/@fugood/whisper.node/lib/index.ts"
+  const kept = ["node_modules/@fugood/whisper.node/lib/index.js", "node_modules/x/__pycache__/m.cpython-312.pyc"]
+  for (const file of [typescript, ...kept]) {
+    await mkdir(path.dirname(path.join(source, file)), { recursive: true })
+    await writeFile(path.join(source, file), file)
+  }
   const builder = Bun.resolveSync("electron-builder", path.join(import.meta.dir, "../.."))
   const copier = await import(Bun.resolveSync("app-builder-lib/out/fileMatcher.js", path.dirname(builder)))
   const matchers = entries.flatMap((entry) => typeof entry !== "string" && entry.from.startsWith(prefix)
@@ -36,6 +43,8 @@ test("production extraResources explicitly copies video node_modules through ele
     : [])
   await copier.copyFiles(matchers)
   expect(await readFile(path.join(destination, "video-mcp", native))).toEqual(await readFile(path.join(source, native)))
+  for (const file of kept) expect(await readFile(path.join(destination, "video-mcp", file), "utf8")).toBe(file)
+  await expect(readFile(path.join(destination, "video-mcp", typescript))).rejects.toThrow()
 })
 
 test("native inventory rejects a real wrong-platform header even when the content digest is current", async () => {

@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statfsSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { buildFenceAddon } from "../../scripts/build-fence-addon"
+import { mainBuildForBun, readMainBuildContext } from "../../scripts/main-build-contract"
 import { loadFenceAddon } from "./process-fence-apply"
 import { runPackagedWindowProof } from "../../native/codepuppy-fence/test/packaged-window-build"
 
@@ -45,8 +46,13 @@ test("G0 production addon, signed Electron main, production sidecar, Plan B revi
   await command("build", [process.execPath, "run", "build"], { ...buildEnv, OPENCODE_CHANNEL: "dev", ALPHA_ENV: "prod" })
   const packaged = join(run, "packaged")
   if (!process.env.CODEPUPPY_PACKAGED_APP) {
-    const dependencies = (await Bun.file(join(ui, "package.json")).json()).dependencies as Record<string, string>
-    const built = await Bun.build({ entrypoints: [join(fixtures, "packaged-main.ts")], target: "node", format: "esm", external: ["electron", ...Object.keys(dependencies).filter((name) => !["@codepuppy/contracts-consumer", "@codepuppy/kernel"].includes(name))], define: { "import.meta.env": JSON.stringify({ OPENCODE_CHANNEL: "dev", ALPHA_ENV: "prod", DEV: false, PROD: true }) } })
+    const build = mainBuildForBun({
+      context: readMainBuildContext(ui),
+      entrypoints: { index: join(fixtures, "packaged-main.ts") },
+      outDirectory: join(ui, "out/main"),
+      engine: { kind: "packaged-engine", mainDirectory: join(ui, "out/main") },
+    })
+    const built = await Bun.build({ ...build, outdir: undefined })
     expect(built.success, built.logs.map(String).join("\n")).toBe(true)
     const index = join(ui, "out/main/index.js")
     const original = readFileSync(index)

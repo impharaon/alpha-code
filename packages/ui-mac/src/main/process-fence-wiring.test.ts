@@ -328,7 +328,7 @@ describe.skipIf(!darwin)("#1504 Office cache under the unchanged process fence",
   // PATH 上没有 uv 也一样;四种格式各写一个文件再读回(原生扩展 lxml / Pillow 在沙箱里真被加载,不只是握手);
   // 没有任何出网(策略代理一条记录都没有),也不往 uv 缓存写东西。
   test("#1564: the four bundled-runtime commands write and read a file inside the production fence with no uv on PATH and no egress", async () => {
-    const runtime = buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" }).dir
+    const runtime = (await buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" })).dir
     const withoutUv = { ...env, PATH: "/usr/bin:/bin" }
     for (const connector of CODEPUPPY_OFFICE_CONNECTORS) {
       const template = codepuppyOfficeInstallCommand(connector.format).map((argument) =>

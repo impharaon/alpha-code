@@ -1,20 +1,21 @@
 #!/usr/bin/env bun
 import { officePythonPath } from "../src/shared/document-resources"
 import { officeRuntimeDir } from "./build-office-runtime"
-// gen-office-mcp-tools — #1565(REQ-236 §2.3):四个随包文档工具的「声明定义」清单 resources/office-mcp/tools.json。
+// gen-office-mcp-tools — #1565(REQ-236 §2.3):四个随包文档工具的「声明定义」清单(产品实例只在忽略输出 out/generated-inputs/office-mcp/tools.json;#1882)。
 //
 // 引擎在文档工具连上之前就要把它们的用法告诉模型(连上要几秒;那几秒里模型会以为没有文档工具)。用法只有一个来源:
 // server.py 的 tools_for()。本脚本以模块方式载入 server.py(它的 `__main__` 守卫不让 stdio 循环跑起来;`-B` 不写
 // 字节码,server.py 所在目录一个字节都不动),逐格式取 tools_for(),连同每个格式的随包命令模板
 // (office-advisories.ts 的 codepuppyOfficeInstallCommand,`{codepuppyResources}` 槽原样保留)与 server.py 的 sha256 写成
-// `{formats}`,入库。引擎只对命令与模板逐 token 相等、且随包 server.py 摘要仍与清单一致的条目使用它
+// `{formats}`,写入忽略输出(不入库;测试样本见 src/main/fixtures/office-mcp/,带 PROVENANCE)。引擎只对命令与模板逐 token 相等、且随包 server.py 摘要仍与清单一致的条目使用它
 // (packages/opencode/src/mcp/codepuppy-first-party-mcp.ts)。
 //
 // 改了 server.py 的工具 schema 或命令模板之后重跑:`bun scripts/gen-office-mcp-tools.ts`。
-// office-mcp-tools-snapshot.test.ts 重新生成并与入库内容逐字节比较,忘了重跑即红。
+// office-mcp-tools-snapshot.test.ts 重新渲染并与测试样本比较,样本过期即红。
 import { createHash } from "node:crypto"
-import { readFileSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { GENERATED_INPUTS_DIR } from "../src/shared/desktop-resources"
 
 import { videoToolDefinitions } from "../resources/video-mcp/contracts"
 import { videoRecipes } from "../resources/video-mcp/asset-recipes"
@@ -24,7 +25,9 @@ import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand } from "../s
 
 const OFFICE_MCP_DIR = join(import.meta.dir, "..", "resources", "office-mcp")
 export const OFFICE_MCP_SERVER = join(OFFICE_MCP_DIR, "server.py")
-export const OFFICE_MCP_MANIFEST = join(OFFICE_MCP_DIR, "tools.json")
+/** #1882 R-04: the product instance exists only in the ignored generated inputs; the tracked copy is a test fixture. */
+export const OFFICE_MCP_MANIFEST = join(import.meta.dir, "..", GENERATED_INPUTS_DIR, "office-mcp", "tools.json")
+export const OFFICE_MCP_TOOLS_FIXTURE = join(import.meta.dir, "..", "src", "main", "fixtures", "office-mcp", "tools.json")
 
 // argv: <server.py> <format>...;server.py 的 FORMATS 与传入的格式集合不同 ⇒ 失败(新增格式必须先进 office-advisories)。
 const EXPORT_TOOLS = `
@@ -50,8 +53,10 @@ export function renderOfficeMcpTools(
   ),
 ): string {
   const formats = CODEPUPPY_OFFICE_CONNECTORS.map((connector) => connector.format)
+  // tools_for() imports codepuppy_office (openpyxl / pydantic / excel_mcp): only the built office-runtime can load it, so there is
+  // no PATH fallback. Missing interpreter = the office-runtime build node has not run (#1882 R-04).
   const python = officePythonPath(officeRuntimeDir(process.arch === "arm64" ? "arm64" : "x64"), process.platform)
-  if (!python) throw new Error("gen-office-mcp-tools: python3 is not on PATH (needed to load server.py's tools_for)")
+  if (!existsSync(python)) throw new Error(`gen-office-mcp-tools: the office-runtime interpreter is not built (${python}); run the office-runtime build first`)
   const run = Bun.spawnSync([python, "-I", "-B", "-c", EXPORT_TOOLS, server, ...formats], { stderr: "pipe" })
   if (run.exitCode !== 0)
     throw new Error(`gen-office-mcp-tools: ${python} exited ${run.exitCode}: ${run.stderr.toString()}`)
@@ -92,6 +97,7 @@ export function renderOfficeMcpTools(
 }
 
 if (import.meta.main) {
+  mkdirSync(dirname(OFFICE_MCP_MANIFEST), { recursive: true })
   writeFileSync(OFFICE_MCP_MANIFEST, renderOfficeMcpTools())
   console.log(`gen-office-mcp-tools: ${OFFICE_MCP_MANIFEST}`)
 }

@@ -44,7 +44,8 @@ const OLD_NAME = /(^|[^a-z0-9])alpha([^a-z0-9]|$)|^cloud$|cloud_cloud_|^hub_/i
 const MODEL_FUNCTION_NAME = /^[a-z0-9_-]{1,64}$/
 
 type OfficeManifest = { formats: Record<string, { tools: Array<{ name: string }> }> }
-const OFFICE_TOOLS = join(import.meta.dir, "../resources/office-mcp/tools.json")
+// #1882: the real tools_for() sample (product instance is generated only); see its PROVENANCE.txt.
+const OFFICE_TOOLS = join(import.meta.dir, "../src/main/fixtures/office-mcp/tools.json")
 
 /** 引擎给 MCP 工具起的模型函数名(packages/core/src/tool/mcp.ts 的 `name(server, tool)` 同式)。 */
 const mcpToolName = (server: string, tool: string) => effectiveName({ name: tool, options: { namespace: normalizedName({ name: server }) } })

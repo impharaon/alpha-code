@@ -1,10 +1,12 @@
+import { launcherPinSet, hostLauncherPlatform, launcherBundleDirectory, launcherEntries, safe, launcherFileDigest, readLauncherBundle, checkLauncherBundle, finalizeLauncherSignatures, connectorNodeSigningOptions } from "../shared/connector-launchers-manifest"
+export { launcherPinSet, hostLauncherPlatform, launcherBundleDirectory, launcherEntries, launcherFileDigest, readLauncherBundle, checkLauncherBundle, finalizeLauncherSignatures, connectorNodeSigningOptions, type LauncherBundle } from "../shared/connector-launchers-manifest"
+import type { LauncherBundle } from "../shared/connector-launchers-manifest"
 import { writeLayerFile } from "./layer-file"
 import { execFile, spawn } from "node:child_process"
-import { createHash, randomUUID } from "node:crypto"
-import { createReadStream, readFileSync, realpathSync, writeFileSync } from "node:fs"
-import { access, cp, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
-import { constants } from "node:fs"
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { randomUUID } from "node:crypto"
+import { readFileSync, realpathSync } from "node:fs"
+import { cp, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
+import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { promisify } from "node:util"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import type { LauncherEnvironment, LauncherPlatform, ConnectorLaunchApi, ConnectorLaunchHost, ManagedFirstPartyBinding, ManagedPinnedFilesResult, PinnedEntryRecipe, PinnedPreparationProgress, DownloadFailureEvidence, PinnedFileDelivery } from "../../../util/src/codepuppy-connector-launch"
@@ -13,45 +15,12 @@ import { declaredFirstPartyTools, pinnedRecipeSha256 } from "../../../core/src/m
 import { ensurePinnedDirectory } from "./pinned-files"
 import type { PinnedFiles, PinnedFileId, EnsurePinnedFileResult } from "../../../util/src/codepuppy-pinned-files"
 import lock from "../../resources/connector-launchers/lock.json"
-import { videoBinaryTarget } from "../../scripts/video-runtime-artifacts"
+import { videoBinaryTarget } from "../shared/binary-target"
 import { layoutPaths } from "./user-data-layout"
 
 const execute = promisify(execFile)
 import { CONNECTOR_LAUNCHER_BUILD_DIR } from "./connector-launcher-paths"
 export { CONNECTOR_LAUNCHER_BUILD_DIR }
-export const launcherPinSet = createHash("sha256").update(JSON.stringify(lock)).digest("hex")
-export type LauncherBundle = { schemaVersion: 1; platform: LauncherPlatform; pinSet: string; form: "expanded" | "archives"; files: Record<string, string>; preparedFiles?: Record<string, string> }
-
-/** The two shipped targets (owner 2026-11-26: Apple-silicon Mac, later Windows x64); any other host has no launcher assets. */
-export function hostLauncherPlatform(platform: NodeJS.Platform = process.platform, arch: string = process.arch): LauncherPlatform | undefined {
-  if (platform === "darwin" && arch === "arm64") return "darwin-arm64"
-  if (platform === "win32" && arch === "x64") return "win32-x64"
-  return undefined
-}
-
-/** The shipped bundle sits in the packaged resources; a dev run reads the same prebuild output the packager copies from. */
-export function launcherBundleDirectory(input: { resourcesRoot: string; packaged: boolean; platform: LauncherPlatform }) {
-  return input.packaged ? join(input.resourcesRoot, "connector-launchers") : join(input.resourcesRoot, "..", CONNECTOR_LAUNCHER_BUILD_DIR, input.platform === "darwin-arm64" ? "mac-arm64" : "win-x64")
-}
-
-export function launcherEntries(platform: LauncherPlatform) {
-  const windows = platform === "win32-x64"
-  const npm = windows ? "node/node_modules/npm" : "node/lib/node_modules/npm"
-  return { uv: `uv/uv${windows ? ".exe" : ""}`, uvx: `uv/uvx${windows ? ".exe" : ""}`, node: windows ? "node/node.exe" : "node/bin/node", npmCli: `${npm}/bin/npm-cli.js`, npxCli: `${npm}/bin/npx-cli.js` }
-}
-
-const safe = (root: string, name: string) => {
-  if (!name || isAbsolute(name) || name.split(/[\\/]/).some((part) => part === "..") || /^[a-z]:/i.test(name)) throw Error("launcher member escapes root")
-  const file = resolve(root, name)
-  if (!file.startsWith(resolve(root) + sep)) throw Error("launcher member escapes root")
-  return file
-}
-
-export async function launcherFileDigest(file: string) {
-  const hash = createHash("sha256")
-  for await (const chunk of createReadStream(file)) hash.update(chunk)
-  return hash.digest("hex")
-}
 
 /** System archive tools retain internal links and executable bits; no package code is run. */
 export async function extractLauncherArchive(archive: string, destination: string, kind: Exclude<PinnedEntryRecipe["archive"], "file">) {
@@ -132,45 +101,6 @@ export async function writeLauncherInventory(directory: string, platform: Launch
   return manifest
 }
 
-/** The descriptor only needs the shipped inventory's identity; resolveAssets still verifies every byte before use. */
-export function readLauncherBundle(directory: string, platform: LauncherPlatform): LauncherBundle {
-  const manifest: LauncherBundle = JSON.parse(readFileSync(join(directory, "runtime.json"), "utf8"))
-  if (manifest.schemaVersion !== 1 || manifest.platform !== platform || manifest.pinSet !== launcherPinSet || !["expanded", "archives"].includes(manifest.form) || !manifest.files || typeof manifest.files !== "object")
-    throw Error("invalid launcher bundle")
-  return manifest
-}
-
-export async function checkLauncherBundle(directory: string, platform: LauncherPlatform, expectedFiles?: Record<string, string>): Promise<LauncherBundle> {
-  const manifest: LauncherBundle = JSON.parse(await readFile(join(directory, "runtime.json"), "utf8"))
-  if (manifest.schemaVersion !== 1 || manifest.platform !== platform || manifest.pinSet !== launcherPinSet || !["expanded", "archives"].includes(manifest.form) || !manifest.files || typeof manifest.files !== "object" || Array.isArray(manifest.files)) throw Error("invalid launcher bundle")
-  if (expectedFiles && (Object.keys(expectedFiles).length !== Object.keys(manifest.files).length || Object.entries(expectedFiles).some(([file, digest]) => manifest.files[file] !== digest))) throw Error("prepared launchers differ from sealed inventory")
-  for (const [file, digest] of Object.entries(manifest.files)) {
-    const target = safe(directory, file)
-    if (!/^[0-9a-f]{64}$/.test(digest) || !(await realpath(target)).startsWith(await realpath(directory) + sep) || await launcherFileDigest(target) !== digest) throw Error(`launcher content mismatch: ${file}`)
-  }
-  const required = manifest.form === "archives" ? ["archives/uv", "archives/node"] : Object.values(launcherEntries(platform))
-  for (const file of [...required, ...lock.licenses.map((license) => `licenses/uv/${license.name}`), "licenses/node/LICENSE"]) if (!Object.hasOwn(manifest.files, file)) throw Error(`launcher bundle missing ${file}`)
-  if (manifest.form === "archives") {
-    if (!manifest.preparedFiles || typeof manifest.preparedFiles !== "object" || Object.values(launcherEntries(platform)).some((file) => !Object.hasOwn(manifest.preparedFiles!, file))) throw Error("launcher archive has no sealed prepared inventory")
-    for (const kind of ["uv", "node"] as const) {
-      const file = join(directory, "archives", kind)
-      if ((await stat(file)).size !== lock[kind].targets[platform].bytes || manifest.files[`archives/${kind}`] !== lock[kind].targets[platform].sha256) throw Error("launcher archive differs from source lock")
-    }
-    return manifest
-  }
-  const entries = launcherEntries(platform)
-  for (const binary of [entries.uv, entries.uvx, entries.node]) {
-    const file = join(directory, binary)
-    const handle = await open(file)
-    const header = Buffer.alloc(4096)
-    try { await handle.read(header, 0, header.length, 0) } finally { await handle.close() }
-    if (videoBinaryTarget(header) !== platform) throw Error(`launcher binary target mismatch: ${binary}`)
-    if (platform === "darwin-arm64") await access(file, constants.X_OK)
-  }
-  const npm = JSON.parse(await readFile(join(directory, dirname(dirname(entries.npmCli)), "package.json"), "utf8"))
-  if (npm.version !== lock.node.npmVersion) throw Error("launcher npm version differs from source lock")
-  return manifest
-}
 
 /** This descriptor consumes #1759's already computed env; it never computes package-manager locations. */
 export function describeLauncherEnvironment(input: { bundleDirectory: string; userData: string; platform: LauncherPlatform; bundle: LauncherBundle; pins: PinnedFiles; packageManagerEnv: LauncherEnvironment["packageManagerEnv"]; declarations: Record<string, { command: readonly string[]; recipe?: readonly PinnedEntryRecipe[] }> }): LauncherEnvironment {
@@ -543,15 +473,3 @@ async function verifyPinnedEntry(root: string, recipe: PinnedEntryRecipe, platfo
 }
 
 /** Recompute only after the packaging signer has signed children, immediately before the parent resource seal. */
-export function finalizeLauncherSignatures(resources: string) {
-  const directory = join(resources, "connector-launchers")
-  const file = join(directory, "runtime.json")
-  const manifest: LauncherBundle = JSON.parse(readFileSync(file, "utf8"))
-  manifest.files = Object.fromEntries(Object.keys(manifest.files).map((name) => [name, createHash("sha256").update(readFileSync(safe(directory, name))).digest("hex")]))
-  writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n")
-}
-
-export function connectorNodeSigningOptions(file: string, app: string, entitlements: string) {
-  if (resolve(file) !== resolve(app, "Contents/Resources/connector-launchers", launcherEntries("darwin-arm64").node)) return
-  return { entitlements, hardenedRuntime: true }
-}

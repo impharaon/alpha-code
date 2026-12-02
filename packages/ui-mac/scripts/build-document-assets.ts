@@ -5,7 +5,8 @@ import { createHash } from "node:crypto"
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { OFFICE_RUNTIME_LOCK_DIR, buildOfficeRuntime, downloadOfficeBuildFile } from "./build-office-runtime"
+import { OFFICE_RUNTIME_LOCK_DIR, buildOfficeRuntime } from "./build-office-runtime"
+import { downloadBuildAsset } from "./build-download"
 import { DOCUMENT_ASSET_BUILD_DIR, officePythonPath, readDocumentAssets, type DocumentAssets } from "../src/main/document-resources"
 
 const packageDir = resolve(import.meta.dir, "..")
@@ -20,7 +21,7 @@ export async function buildDocumentAssets() {
     console.log(`[document-assets] verified existing ${output}`)
     return output
   }
-  const runtime = buildOfficeRuntime()
+  const runtime = await buildOfficeRuntime()
   const python = officePythonPath(runtime.dir, process.platform)
   const staging = `${output}.staging`
   const tools = mkdtempSync(join(tmpdir(), "codepuppy-document-build-"))
@@ -30,7 +31,7 @@ export async function buildDocumentAssets() {
     await installDocumentPackages(staging)
     run("uv", ["pip", "install", "--python", python, "--target", join(tools, "site"), "--require-hashes", "-r", join(source, "build-requirements.lock")])
     const fonts = JSON.parse(readFileSync(join(source, "fonts.lock.json"), "utf8")) as { fontTools: string; commit: string; sources: { path: string; url: string; sha256: string }[]; instances: DocumentAssets["fonts"] }
-    const configuration = { ...fonts, sources: fonts.sources.map((entry) => ({ ...entry, local: downloadOfficeBuildFile(entry) })) }
+    const configuration = { ...fonts, sources: await Promise.all(fonts.sources.map(async (entry) => ({ ...entry, local: (await downloadBuildAsset({ component: `document-assets/${entry.path}`, pin: entry })).path }))) }
     const config = join(tools, "fonts.json")
     writeFileSync(config, JSON.stringify(configuration))
     // Generate the native TOC/heading relationship through the locked Word library, not a hand-written empty field.

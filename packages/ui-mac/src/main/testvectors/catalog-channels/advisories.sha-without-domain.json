@@ -3,7 +3,7 @@
   "sequence": 7,
   "publishedAt": "2026-07-13T00:00:00.000Z",
   "expires": "2036-01-01T00:00:00.000Z",
-  "keyId": "a469ae7c511a98b3fa97fd453c5bb72a3a2017d362b4d067c3d9ce4b495e8a2e",
+  "keyId": "dbb0c64c65385d8483d51a63e7c2019d11c2bf616d255c27c0f80daffb036f36",
   "records": [
     {
       "advisoryId": "adv-vector-active",

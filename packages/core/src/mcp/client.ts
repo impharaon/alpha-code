@@ -573,7 +573,12 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     // The SDK transport derives the routing headers (Mcp-Method, and Mcp-Name from params.taskId with its own
     // encoding) from the request body for tasks/get, tasks/update and tasks/cancel; callers cannot set them.
     const taskRequest = <S extends z.ZodType>(method: string, params: Record<string, unknown> & { taskId: string }, schema: S, signal?: AbortSignal) =>
-      client.request({ method, params }, schema, { ...catalog, ...(signal ? { signal } : {}) })
+      client.request({ method, params }, schema, { ...catalog, ...(signal ? { signal } : {}) }).catch((error: unknown) => {
+        // A refused credential is a login to recover, not a connection to wait out.
+        if (error instanceof UnauthorizedError || (error instanceof SdkHttpError && (error.status === 401 || error.status === 403)))
+          throw new McpTasks.TaskAuthError(`MCP server "${server}" needs authorization: ${error.message}`)
+        throw error
+      })
     const updatedListeners = resourceUpdated.get(client) ?? new Set<(uri: string) => void>()
     const reopenedListeners = new Set<(uris: ReadonlyArray<string>) => void>()
     const subscriptionChannel = McpResources.makeSubscriptionChannel({

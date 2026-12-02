@@ -50,6 +50,7 @@ const encoder = new TextEncoder()
 // ---------- consent host: an in-memory stand-in for the main-process store (§4.8 semantics) ----------
 const store = new Map<string, string>()
 let revision = 0
+const invalidated: string[] = []
 // The server key the engine derived; captured so tests approve exactly what the engine asks about.
 let seenServerKey = ""
 const keyOf = (command: { ref: { serverKey: string; uri: string } }) => `${command.ref.serverKey} ${command.ref.uri}`
@@ -75,12 +76,20 @@ const host = {
         revision,
       })
     }
+    if (command.action === "invalidate") {
+      // The main-process store deletes the grant; only a new decision (a higher revision) restores it.
+      invalidated.push(command.reason)
+      store.delete(keyOf(command))
+      revision += 1
+      return Promise.resolve({ ok: true, action: "invalidate", consent: { state: "unapproved" }, revision })
+    }
     return Promise.resolve({ ok: false, reason: "store-unavailable" })
   },
 }
 if (!publishedSkillConsentHost()) publishSkillConsentHost(host)
-const approve = (serverKey: string, entry: McpSkill, skillMdBytes?: Uint8Array) =>
-  store.set(
+const approve = (serverKey: string, entry: McpSkill, skillMdBytes?: Uint8Array) => {
+  revision += 1 // a user decision
+  return store.set(
     `${serverKey} ${entry.uri}`,
     skillConsentDigest(
       entry.resources === "dynamic"
@@ -88,6 +97,7 @@ const approve = (serverKey: string, entry: McpSkill, skillMdBytes?: Uint8Array) 
         : { entry: { ...entry, resources: entry.resources } },
     ).contentSha256,
   )
+}
 
 describe("skill consent digest (§4.3 frozen formula)", () => {
   test("static manifests hash [uri, resources sorted by UTF-8 URI]; dynamic skills hash the root bytes actually read", () => {
@@ -125,6 +135,8 @@ function skillsServer() {
         ]),
         methods: [] as string[],
         reads: [] as string[],
+        // Bytes the server serves in place of what its own manifest lists (a contradiction, not a manifest change).
+        served: new Map<string, string>(),
         capabilities: [] as Array<Record<string, unknown>>,
       }
       const manifest = (): McpSkill[] => [
@@ -160,7 +172,7 @@ function skillsServer() {
         protocol.setRequestHandler("resources/templates/list", () => Promise.resolve({ resourceTemplates: [] }))
         protocol.setRequestHandler("resources/read", async (request) => {
           state.reads.push(request.params.uri)
-          return { contents: [{ uri: request.params.uri, text: state.files.get(request.params.uri) ?? "", mimeType: "text/markdown" }] }
+          return { contents: [{ uri: request.params.uri, text: state.served.get(request.params.uri) ?? state.files.get(request.params.uri) ?? "", mimeType: "text/markdown" }] }
         })
         return protocol
       }
@@ -381,9 +393,27 @@ describe("Skills over MCP (AC-01 / AC-02)", () => {
         const id = Skill.ID.make(listed!.id)
         // The server answers reads with bytes its own manifest does not vouch for.
         const original = server.state.files.get("skill://deploy/SKILL.md")!
-        server.state.files.set("skill://deploy/SKILL.md", original.replace("checklist", "rollback"))
+        server.state.served.set("skill://deploy/SKILL.md", original.replace("checklist", "rollback"))
+        invalidated.length = 0
         const failed = yield* remote.load(id).pipe(Effect.flip)
         expect(failed).toBeInstanceOf(Skill.LoadError)
+        // §4.8: the contradiction revokes the consent at once, so the skill leaves the index.
+        expect(invalidated).toEqual(["content-mismatch"])
+        expect(yield* remote.descriptors()).toEqual([])
+        // Serving the approved bytes again does not bring it back without the user's approval.
+        server.state.served.clear()
+        expect(yield* remote.descriptors()).toEqual([])
+        expect(Exit.isFailure(yield* remote.load(id).pipe(Effect.exit))).toBe(true)
+        approve(serverKey, {
+          uri: "skill://deploy/SKILL.md",
+          frontmatter: { name: "deploy", description: "Deploy safely" },
+          resources: [
+            { uri: "skill://deploy/SKILL.md", digest: digest(text), size: encoder.encode(text).byteLength },
+            { uri: "skill://deploy/refs/checklist.md", digest: digest("1. build\n2. ship\n"), size: encoder.encode("1. build\n2. ship\n").byteLength },
+          ],
+        })
+        expect((yield* remote.descriptors()).map((item) => item.id)).toEqual([id])
+        expect(String((yield* remote.load(id))?.name)).toBe("deploy")
       }),
     )
   })

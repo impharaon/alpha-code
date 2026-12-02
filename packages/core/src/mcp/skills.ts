@@ -146,7 +146,24 @@ export function makeRemote(input: RemoteInput): Skill.Remote {
       const current = host()
       return current ? current.command(cmd) : Promise.resolve<SkillConsentReply>({ ok: false, reason: "store-unavailable" })
     }).pipe(Effect.orElseSucceed((): SkillConsentReply => ({ ok: false, reason: "store-unavailable" })))
-  const approved = (reply: SkillConsentReply) => reply.ok && reply.consent.state === "approved"
+  // Skills this engine revoked for a mismatch, with the consent revision at revocation: only a later approval
+  // (a new user decision raises the revision) makes them usable again; a failed revocation blocks until restart.
+  const revokedAt = new Map<string, number>()
+  const approved = (reply: SkillConsentReply, id?: string) => {
+    if (!reply.ok || reply.consent.state !== "approved") return false
+    const revoked = id === undefined ? undefined : revokedAt.get(id)
+    if (revoked === undefined) return true
+    if (reply.revision <= revoked) return false
+    revokedAt.delete(id!)
+    return true
+  }
+  // §4.8 / §5.1: bytes or frontmatter that contradict the approved manifest revoke the consent at once, so the skill
+  // leaves the index and reverting to the old bytes still needs the user's approval.
+  const revoke = Effect.fn("McpSkills.revoke")(function* (found: Known, reason: "content-mismatch" | "frontmatter-mismatch", what: string) {
+    const reply = yield* command({ action: "invalidate", ref: found.ref, reason })
+    revokedAt.set(localId(found.ref), reply.ok ? reply.revision : Number.POSITIVE_INFINITY)
+    return yield* integrity(what)
+  })
 
   const descriptors = Effect.fn("McpSkills.descriptors")(function* () {
     const catalogs = yield* input.catalogs()
@@ -162,7 +179,7 @@ export function makeRemote(input: RemoteInput): Skill.Remote {
           entry.resources === "dynamic"
             ? yield* command({ action: "read", ref })
             : yield* command({ action: "observe", ref, observation: { entry: { ...entry, resources: entry.resources } } })
-        if (!approved(reply)) continue
+        if (!approved(reply, id)) continue
         const autoinvoke = entry.frontmatter["autoinvoke"]
         result.push({
           id,
@@ -193,11 +210,11 @@ export function makeRemote(input: RemoteInput): Skill.Remote {
       entry.resources === "dynamic"
         ? yield* command({ action: "observe", ref: found.ref, observation: { entry: { ...entry, resources: "dynamic" }, skillMdBytes: root.bytes } })
         : yield* command({ action: "observe", ref: found.ref, observation: { entry: { ...entry, resources: entry.resources } } })
-    if (!approved(reply))
+    if (!approved(reply, id))
       return yield* new Skill.LoadError({ message: "Remote skill changed or is not approved; it needs the user's consent before use." })
     if (entry.resources !== "dynamic") {
       const file = entry.resources.find((item) => item.uri === entry.uri)
-      if (!file || !verifyFile(file, root.bytes)) return yield* integrity("content does not match its manifest")
+      if (!file || !verifyFile(file, root.bytes)) return yield* revoke({ ...found, entry }, "content-mismatch", "content does not match its manifest")
     }
     return { ...found, entry, root: root.bytes }
   })
@@ -209,9 +226,10 @@ export function makeRemote(input: RemoteInput): Skill.Remote {
       if (!active) return undefined
       const content = yield* Effect.try({
         try: () => parseRoot(active.entry, active.root),
-        catch: () => integrity("SKILL.md is unreadable"),
-      })
-      if (content === undefined) return yield* integrity("SKILL.md does not match its listed description")
+        catch: () => "unreadable" as const,
+      }).pipe(Effect.orElseSucceed(() => "unreadable" as const))
+      if (content === "unreadable") return yield* revoke(active, "frontmatter-mismatch", "SKILL.md is unreadable")
+      if (content === undefined) return yield* revoke(active, "frontmatter-mismatch", "SKILL.md does not match its listed description")
       return Skill.Info.make({
         id,
         name: Skill.Name.make(active.entry.frontmatter.name),
@@ -226,7 +244,7 @@ export function makeRemote(input: RemoteInput): Skill.Remote {
       const rest = file.replace(/^\/+/, "")
       if (rest !== "" && !rest.split("/").every(SkillDiscovery.isSafeSegment)) return undefined
       const consent = yield* command({ action: "read", ref: found.ref })
-      if (!approved(consent))
+      if (!approved(consent, id))
         return yield* new Skill.LoadError({ message: "Remote skill is not approved; it needs the user's consent before use." })
       const uri = directoryOf(found.entry) + rest.split("/").map(encodeURIComponent).join("/")
       const isRoot = rest === "SKILL.md"
@@ -245,9 +263,8 @@ export function makeRemote(input: RemoteInput): Skill.Remote {
       const read = yield* input.read(found.server, uri).pipe(Effect.mapError(() => new Skill.LoadError({ message: "Remote skill file is unavailable." })))
       if (!read) return undefined
       if (!verifyFile(listed, read.bytes)) {
-        // The listed digest no longer holds: refresh the entry so a changed manifest revokes consent.
-        yield* activate(id).pipe(Effect.ignore)
-        return yield* integrity("file does not match its manifest")
+        // The listed digest no longer holds: the approved manifest is contradicted, so its consent is revoked.
+        return yield* revoke(found, "content-mismatch", "file does not match its manifest")
       }
       return { bytes: read.bytes, mimeType: read.mimeType ?? "application/octet-stream", kind: "verified-skill-file" as const }
     }),

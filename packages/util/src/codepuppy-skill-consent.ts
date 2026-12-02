@@ -43,9 +43,11 @@ export type SkillConsentCommand =
   | { action: "preview"; ref: RemoteSkillRef }
   | { action: "decide"; ref: RemoteSkillRef; expectedSha256: string; expectedRevision: number; decision: "allow" | "not-now" }
   | { action: "read"; ref: RemoteSkillRef }
+  /** Bytes or frontmatter contradicted the approved manifest: the grant is deleted until the user approves again. */
+  | { action: "invalidate"; ref: RemoteSkillRef; reason: "content-mismatch" | "frontmatter-mismatch" }
 export type SkillConsentReply =
   | { ok: true; action: "preview"; consent: McpSkillConsentState; revision: number; preview: SkillConsentPreview }
-  | { ok: true; action: "observe" | "read" | "decide"; consent: McpSkillConsentState; revision: number }
+  | { ok: true; action: "observe" | "read" | "decide" | "invalidate"; consent: McpSkillConsentState; revision: number }
   | {
       ok: false
       reason: "content-changed" | "store-unavailable" | "connection-changed" | "resource-unavailable" | "integrity-error"

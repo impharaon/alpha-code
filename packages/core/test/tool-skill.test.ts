@@ -208,4 +208,42 @@ describe("SkillTool", () => {
       ),
     ),
   )
+
+  // codepuppy(#1885, AC-01): a direct /skill invocation resolves through Skill.get, so an approved remote skill must
+  // load there exactly as it does through the skill tool; an unavailable one is simply not found.
+  it.effect("Skill.get loads an approved remote skill on demand and reports an unavailable one as not found", () =>
+    Effect.gen(function* () {
+      const skills = yield* Skill.Service
+      const remoteID = Skill.ID.make("mcp-approved")
+      const loads: string[] = []
+      yield* skills.bindRemote({
+        descriptors: () => Effect.succeed([]),
+        load: (id) =>
+          Effect.suspend(() => {
+            loads.push(id)
+            return id === remoteID
+              ? Effect.succeed(
+                  Skill.Info.make({
+                    id,
+                    name: Skill.Name.make("Remote"),
+                    path: AbsolutePath.make(Skill.uri(id, "SKILL.md")),
+                    content: "Remote instructions",
+                  }),
+                )
+              : Effect.fail(new Skill.LoadError({ message: "Remote skill is not approved" }))
+          }),
+        readFile: () => Effect.undefined,
+      })
+      expect((yield* skills.get(remoteID))?.content).toBe("Remote instructions")
+      expect(yield* skills.get(Skill.ID.make("mcp-revoked"))).toBeUndefined()
+      expect(loads).toEqual([remoteID, "mcp-revoked"])
+    }).pipe(
+      Effect.provide(
+        AppNodeBuilder.build(LayerNode.group([Skill.node, Config.node, Bus.node]), [
+          Location.node.replace(tempLocationLayer),
+          Config.node.replace(Config.testLayer()),
+        ]),
+      ),
+    ),
+  )
 })

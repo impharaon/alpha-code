@@ -1,4 +1,6 @@
 // north-star:codepuppy-owned
+import { McpResources } from "@opencode/core/mcp/resources"
+import type { McpSubscription } from "@modelcontextprotocol/client"
 import { describe, expect, test } from "bun:test"
 import { pathToFileURL } from "node:url"
 import {
@@ -946,5 +948,49 @@ describe("§4.10 I-03 deprecated cleanup and pinned-files preservation (AC-07 / 
         }),
       ),
     )
+  })
+})
+
+describe("resource subscription channel recovery (§4.6)", () => {
+  test("a listen stream that ends on its own is opened again with backoff and re-reads the watched resources", async () => {
+    const opened: string[][] = []
+    const refreshed: string[][] = []
+    const ends: Array<() => void> = []
+    let refuseOnce = true
+    const channel = McpResources.makeSubscriptionChannel({
+      modern: true,
+      supported: true,
+      timeoutMs: 1_000,
+      relistenBaseMs: 5,
+      listen: async (uris) => {
+        opened.push([...uris])
+        if (opened.length === 2 && refuseOnce) {
+          refuseOnce = false
+          throw new Error("stream refused")
+        }
+        const end = Promise.withResolvers<void>()
+        ends.push(end.resolve)
+        return {
+          honoredFilter: { resourceSubscriptions: [...uris] },
+          close: async () => end.resolve(),
+          closed: end.promise,
+        } as unknown as McpSubscription
+      },
+      subscribeLegacy: async () => {},
+      unsubscribeLegacy: async () => {},
+      onReopenRefresh: (uris) => {
+        refreshed.push([...uris])
+      },
+    })
+    const handle = await channel.subscribe("docs://a")
+    expect(handle.active()).toBe(true)
+    ends[0]!()
+    for (let index = 0; index < 400 && refreshed.length === 0; index++) await Bun.sleep(5)
+    expect(opened).toEqual([["docs://a"], ["docs://a"], ["docs://a"]])
+    expect(refreshed).toEqual([["docs://a"]])
+    expect(handle.active()).toBe(true)
+    await channel.closeAll()
+    await Bun.sleep(40)
+    expect(opened).toHaveLength(3)
   })
 })

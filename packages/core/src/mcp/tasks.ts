@@ -53,6 +53,7 @@ export type TaskCardPresentation = {
   resultSummary?: string
   artifacts?: { name: string; uri: string }[]
 }
+export type SubmittedInput = { response: ElicitResult; acked: boolean }
 export type TaskTracking = {
   owner: TaskOwner
   task: DetailedTask
@@ -60,12 +61,18 @@ export type TaskTracking = {
   transport: "connected" | "reconnecting" | "needs-auth"
   cancelRequested: boolean
   revision: number
+  /** Answers the user gave, by inputKey; an unacknowledged one is resent as-is, never asked again. */
+  submitted: Record<string, SubmittedInput>
+  /** The terminal status was recorded on the session. */
+  delivered: boolean
   /** A request the client cannot honour (an undeclared capability); shown on the card, the task keeps running. */
   inputError?: string
 }
 export type McpTaskFinished = { type: "mcp.task.finished"; owner: TaskOwner; task: TerminalTask }
 /** An input request the client can never answer as sent (malformed parameters): shown once, not retried. */
 export class InputProtocolError extends Error {}
+/** A TaskWire refusal of the credentials (HTTP 401, or 403 insufficient_scope): the server needs a login, not a retry. */
+export class TaskAuthError extends Error {}
 
 /** The task methods of one live connection. */
 export interface TaskWire {
@@ -74,13 +81,26 @@ export interface TaskWire {
   readonly cancel: (taskId: string) => Promise<void>
 }
 
+/** What survives a restart: enough to resume polling, resend unacknowledged answers and record the terminal once. */
+export type TaskRecord = Pick<TaskTracking, "owner" | "task" | "presentation" | "cancelRequested" | "submitted" | "delivered" | "inputError">
+/** Engine-owned storage of the tasks not yet recorded on their session. */
+export interface TaskStore {
+  readonly load: () => Promise<TaskRecord[]>
+  readonly save: (records: TaskRecord[]) => Promise<void>
+}
+
 export interface TrackerInput {
   /** The current connection for the owner's server, or undefined while it is away (the handle is kept). */
   readonly wire: (tracking: TaskTracking) => TaskWire | undefined
   /** The existing elicitation entry (plugin hooks, then the native form), with the owner fixed at creation. */
   readonly elicit: (input: { server: string; params: Record<string, unknown>; owner: TaskOwner; signal: AbortSignal }) => Promise<ElicitResult>
-  /** Publishes the durable terminal event; called once per (sessionID, serverKey, taskId). */
-  readonly finished: (event: McpTaskFinished) => Promise<void>
+  /** Records the terminal event on the session; called once per (sessionID, serverKey, taskId) once it resolves. */
+  readonly finished: (event: McpTaskFinished, presentation: TaskCardPresentation) => Promise<void>
+  /** True while the session's turn runs: the terminal waits for flush(sessionID) so the turn's history stays fixed. */
+  readonly busy?: (sessionID: string) => boolean
+  /** The server refused the credentials; hands off to the connection's login recovery. */
+  readonly needsAuth?: (tracking: TaskTracking, message: string) => void
+  readonly store?: TaskStore
   readonly changed?: (tracking: TaskTracking) => void
   readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>
   /** Poll cadence when the server gives no pollIntervalMs; failures back off from here. */
@@ -89,6 +109,10 @@ export interface TrackerInput {
 
 export interface McpTaskTracker {
   track(owner: TaskOwner, seed: TaskHead, presentation: TaskCardPresentation): Promise<void>
+  /** Resumes the stored tasks: unfinished ones poll again, finished ones still owed to their session are recorded. */
+  restore(): Promise<void>
+  /** The session's turn ended: record the terminal events that waited for it. */
+  flush(sessionID: string): Promise<void>
   get(owner: TaskOwner): Promise<TaskTracking>
   list(input: { sessionID?: string; serverKey?: string }): Promise<TaskTracking[]>
   reply(owner: TaskOwner, inputKey: string, response: ElicitResult): Promise<void>
@@ -123,31 +147,80 @@ export function makeTracker(input: TrackerInput): McpTaskTracker {
   const sleep = input.sleep ?? defaultSleep
   const base = input.basePollMs ?? 1_000
   const handles = new Map<string, TaskTracking>()
-  const loops = new Map<string, AbortController>()
+  // Input requests already put to the user, by [serverKey, taskId, inputKey].
   const asked = new Set<string>()
-  const published = new Set<string>()
   // Open input cards per task: a task that ends closes them (nothing is left for the user to answer).
   const inputs = new Map<string, Set<AbortController>>()
+  const sending = new Set<string>()
+  const delivering = new Set<string>()
   const root = new AbortController()
+  let saving: Promise<void> = Promise.resolve()
+
+  const persist = () => {
+    const store = input.store
+    if (!store) return saving
+    // Recorded tasks are done for good; only the rest is needed after a restart.
+    const records: TaskRecord[] = Array.from(handles.values())
+      .filter((tracking) => !tracking.delivered)
+      .map(({ owner, task, presentation, cancelRequested, submitted, delivered, inputError }) => ({
+        owner, task, presentation, cancelRequested, submitted, delivered, ...(inputError === undefined ? {} : { inputError }),
+      }))
+    saving = saving.then(() => store.save(records)).catch(() => undefined)
+    return saving
+  }
 
   const notify = (tracking: TaskTracking, next: Partial<TaskTracking>) => {
     Object.assign(tracking, next, { revision: tracking.revision + 1 })
     input.changed?.(tracking)
+    void persist()
   }
 
-  const finish = async (tracking: TaskTracking, task: TerminalTask) => {
-    const key = JSON.stringify([tracking.owner.sessionID, tracking.owner.serverKey, tracking.owner.taskId])
-    if (published.has(key)) return
-    published.add(key)
-    await input.finished({ type: "mcp.task.finished", owner: tracking.owner, task }).catch((error) => {
-      // Not acknowledged: forget it so the next observation retries the same terminal event.
-      published.delete(key)
-      throw error
-    })
+  const away = (tracking: TaskTracking, error: unknown) => {
+    if (error instanceof TaskAuthError) {
+      if (tracking.transport === "needs-auth") return
+      notify(tracking, { transport: "needs-auth" })
+      input.needsAuth?.(tracking, error.message)
+      return
+    }
+    // A network timeout is not a failed task, and it does not clear a pending login.
+    if (tracking.transport === "connected") notify(tracking, { transport: "reconnecting" })
   }
 
-  // Each input request gets its own lifetime: the card never holds the poll loop or a cancel behind it.
+  const deliver = async (tracking: TaskTracking): Promise<void> => {
+    const key = handleKey(tracking.owner)
+    if (tracking.delivered || !isTerminal(tracking.task.status) || delivering.has(key) || root.signal.aborted) return
+    if (input.busy?.(tracking.owner.sessionID)) return
+    delivering.add(key)
+    const event: McpTaskFinished = { type: "mcp.task.finished", owner: tracking.owner, task: tracking.task as TerminalTask }
+    const ok = await input.finished(event, tracking.presentation).then(() => true, () => false)
+    delivering.delete(key)
+    if (ok) return notify(tracking, { delivered: true })
+    // Not recorded: the terminal is already stored, so try again shortly rather than polling the server again.
+    const timer = setTimeout(() => void deliver(tracking), base)
+    root.signal.addEventListener("abort", () => clearTimeout(timer), { once: true })
+  }
+
+  // Sends one saved answer; a failure keeps it for the next poll, which resends the very same answer.
+  const send = async (tracking: TaskTracking, inputKey: string) => {
+    const saved = tracking.submitted[inputKey]
+    const key = JSON.stringify([tracking.owner.serverKey, tracking.owner.taskId, inputKey])
+    if (!saved || saved.acked || sending.has(key)) return
+    const wire = input.wire(tracking)
+    if (!wire) return
+    sending.add(key)
+    try {
+      await wire.update(tracking.owner.taskId, { [inputKey]: saved.response })
+      saved.acked = true
+      notify(tracking, {})
+    } catch (error) {
+      away(tracking, error)
+    } finally {
+      sending.delete(key)
+    }
+  }
+
   const answer = (tracking: TaskTracking, inputKey: string, request: z.infer<typeof InputRequestSchema>) => {
+    if (tracking.submitted[inputKey]) return void send(tracking, inputKey)
     const key = JSON.stringify([tracking.owner.serverKey, tracking.owner.taskId, inputKey])
     if (asked.has(key)) return
     asked.add(key)
@@ -156,6 +229,7 @@ export function makeTracker(input: TrackerInput): McpTaskTracker {
       notify(tracking, { inputError: `The server asked for "${request.method}", which this client did not declare; the request was not answered.` })
       return
     }
+    // Each input request gets its own lifetime: the card never holds the poll loop or a cancel behind it.
     const controller = new AbortController()
     const stop = () => controller.abort()
     root.signal.addEventListener("abort", stop, { once: true })
@@ -164,10 +238,14 @@ export function makeTracker(input: TrackerInput): McpTaskTracker {
     open.add(controller)
     void input
       .elicit({ server: tracking.presentation.serverName, params: request.params ?? {}, owner: tracking.owner, signal: controller.signal })
-      .then((response) => reply(tracking.owner, inputKey, response))
+      .then((response) => {
+        tracking.submitted[inputKey] = { response, acked: false }
+        notify(tracking, {})
+        return send(tracking, inputKey)
+      })
       .catch((error) => {
         if (error instanceof InputProtocolError) return notify(tracking, { inputError: error.message })
-        // The answer did not reach the server; the same inputKey may be asked and resent later.
+        // No answer was given (the card was dismissed by the system); the same inputKey may be asked again.
         asked.delete(key)
       })
       .finally(() => {
@@ -184,22 +262,26 @@ export function makeTracker(input: TrackerInput): McpTaskTracker {
 
   const poll = async (tracking: TaskTracking, signal: AbortSignal) => {
     let failures = 0
-    while (!signal.aborted) {
+    while (!signal.aborted && !isTerminal(tracking.task.status)) {
       const wait = failures > 0 ? Math.min(base * 2 ** failures, 60_000) : (tracking.task.pollIntervalMs ?? base)
       await sleep(wait, signal)
       if (signal.aborted) return
       const wire = input.wire(tracking)
       if (!wire) {
         failures += 1
-        if (tracking.transport !== "reconnecting") notify(tracking, { transport: "reconnecting" })
+        away(tracking, undefined)
         continue
       }
-      const task = await wire.get(tracking.owner.taskId, signal).catch(() => undefined)
+      const task = await wire.get(tracking.owner.taskId, signal).then(
+        (value) => value,
+        (error: unknown) => {
+          if (!signal.aborted) away(tracking, error)
+          return undefined
+        },
+      )
       if (signal.aborted) return
       if (!task) {
-        // A network timeout is not a failed task: keep the handle and try again.
         failures += 1
-        if (tracking.transport !== "reconnecting") notify(tracking, { transport: "reconnecting" })
         continue
       }
       failures = 0
@@ -210,26 +292,29 @@ export function makeTracker(input: TrackerInput): McpTaskTracker {
       })
       if (task.status === "input_required")
         for (const [inputKey, request] of Object.entries(task.inputRequests)) answer(tracking, inputKey, request)
-      if (!isTerminal(task.status)) continue
-      closeInputs(tracking)
-      // Stop only once the terminal event is recorded; a failed publish re-reads the task and tries again.
-      if (await finish(tracking, task as TerminalTask).then(() => true, () => false)) return
-      failures += 1
     }
+    if (signal.aborted) return
+    closeInputs(tracking)
+    await persist()
+    await deliver(tracking)
   }
 
-  const reply = async (owner: TaskOwner, inputKey: string, response: ElicitResult) => {
-    const tracking = handles.get(handleKey(owner))
-    if (!tracking || tracking.owner.sessionID !== owner.sessionID) throw new Error("Unknown MCP task")
-    const wire = input.wire(tracking)
-    if (!wire) throw new Error(`MCP server "${tracking.presentation.serverName}" is not connected`)
-    await wire.update(owner.taskId, { [inputKey]: response })
+  const start = (tracking: TaskTracking) => {
+    const controller = new AbortController()
+    root.signal.addEventListener("abort", () => controller.abort(), { once: true })
+    void poll(tracking, controller.signal)
+  }
+
+  const adopt = (tracking: TaskTracking) => {
+    handles.set(handleKey(tracking.owner), tracking)
+    for (const inputKey of Object.keys(tracking.submitted))
+      asked.add(JSON.stringify([tracking.owner.serverKey, tracking.owner.taskId, inputKey]))
+    input.changed?.(tracking)
   }
 
   return {
     track: async (owner, seed, presentation) => {
-      const key = handleKey(owner)
-      if (handles.has(key)) return
+      if (handles.has(handleKey(owner))) return
       // The creation handle carries no result or inputRequests: it stands as "working" until the first tasks/get.
       const tracking: TaskTracking = {
         owner,
@@ -238,13 +323,25 @@ export function makeTracker(input: TrackerInput): McpTaskTracker {
         transport: "connected",
         cancelRequested: false,
         revision: 0,
+        submitted: {},
+        delivered: false,
       }
-      handles.set(key, tracking)
-      input.changed?.(tracking)
-      const controller = new AbortController()
-      root.signal.addEventListener("abort", () => controller.abort(), { once: true })
-      loops.set(key, controller)
-      void poll(tracking, controller.signal).finally(() => loops.delete(key))
+      adopt(tracking)
+      await persist()
+      start(tracking)
+    },
+    restore: async () => {
+      const records = input.store ? await input.store.load().catch(() => []) : []
+      for (const record of records) {
+        if (handles.has(handleKey(record.owner)) || record.delivered) continue
+        const tracking: TaskTracking = { ...record, submitted: { ...record.submitted }, transport: "connected", revision: 0 }
+        adopt(tracking)
+        if (isTerminal(tracking.task.status)) void deliver(tracking)
+        else start(tracking)
+      }
+    },
+    flush: async (sessionID) => {
+      await Promise.all(Array.from(handles.values()).filter((tracking) => tracking.owner.sessionID === sessionID).map(deliver))
     },
     get: async (owner) => {
       const tracking = handles.get(handleKey(owner))
@@ -257,14 +354,24 @@ export function makeTracker(input: TrackerInput): McpTaskTracker {
           (filter.sessionID === undefined || tracking.owner.sessionID === filter.sessionID) &&
           (filter.serverKey === undefined || tracking.owner.serverKey === filter.serverKey),
       ),
-    reply,
+    reply: async (owner, inputKey, response) => {
+      const tracking = handles.get(handleKey(owner))
+      if (!tracking || tracking.owner.sessionID !== owner.sessionID) throw new Error("Unknown MCP task")
+      tracking.submitted[inputKey] = { response, acked: false }
+      asked.add(JSON.stringify([owner.serverKey, owner.taskId, inputKey]))
+      notify(tracking, {})
+      await send(tracking, inputKey)
+    },
     cancel: async (owner) => {
       const tracking = handles.get(handleKey(owner))
       if (!tracking) throw new Error("Unknown MCP task")
       if (isTerminal(tracking.task.status)) return
       const wire = input.wire(tracking)
       if (!wire) throw new Error(`MCP server "${tracking.presentation.serverName}" is not connected`)
-      await wire.cancel(owner.taskId)
+      await wire.cancel(owner.taskId).catch((error: unknown) => {
+        away(tracking, error)
+        throw error
+      })
       // Accepted, not ended: keep polling until the server reports the real terminal status.
       notify(tracking, { cancelRequested: true })
     },

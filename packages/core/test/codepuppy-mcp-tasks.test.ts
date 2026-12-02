@@ -393,4 +393,145 @@ describe("McpTaskTracker", () => {
     expect(recorded).toHaveLength(1)
     expect(tracking.transport).toBe("connected")
   })
+
+  const confirm = (gets: () => boolean): McpTasks.TaskWire["get"] => async () =>
+    gets() ? { ...head("t", "completed"), result: { content: [] } } : { ...head("t", "input_required"), inputRequests: { k: form("confirm") } }
+  const accepted: ElicitResult = { action: "accept", content: { ok: true } }
+
+  test("a failed tasks/update keeps the user's answer and resends it without asking again", async () => {
+    let elicits = 0
+    let failures = 1
+    const updates: Array<Record<string, ElicitResult>> = []
+    const finished: McpTasks.McpTaskFinished[] = []
+    const tracker = McpTasks.makeTracker({
+      wire: () => ({
+        get: confirm(() => updates.length > 0),
+        update: async (_taskId, responses) => {
+          if (failures-- > 0) throw new Error("network timeout")
+          updates.push(responses)
+        },
+        cancel: async () => {},
+      }),
+      basePollMs: 1,
+      elicit: async () => {
+        elicits += 1
+        return accepted
+      },
+      finished: async (event) => {
+        finished.push(event)
+      },
+    })
+    await tracker.track(taskOwner, head("t", "working"), { title: "long", serverName: "worker" })
+    await waitFor(() => finished.length === 1, "terminal")
+    tracker.close()
+    expect(elicits).toBe(1)
+    expect(updates).toEqual([{ k: accepted }])
+  })
+
+  test("a refused credential shows needs-auth and hands off to login recovery instead of reconnecting", async () => {
+    let refuse = true
+    const recoveries: string[] = []
+    const tracker = McpTasks.makeTracker({
+      wire: () => ({
+        get: async () => {
+          if (refuse) throw new McpTasks.TaskAuthError("MCP server needs authorization: HTTP 401")
+          return head("t", "working")
+        },
+        update: async () => {},
+        cancel: async () => {},
+      }),
+      basePollMs: 1,
+      elicit: async () => accepted,
+      finished: async () => {},
+      needsAuth: (_tracking, message) => {
+        recoveries.push(message)
+      },
+    })
+    await tracker.track(taskOwner, head("t", "working"), { title: "long", serverName: "worker" })
+    const tracking = await tracker.get(taskOwner)
+    await waitFor(() => tracking.transport === "needs-auth", "needs-auth")
+    await Bun.sleep(30)
+    expect(tracking.transport).toBe("needs-auth")
+    expect(recoveries).toEqual(["MCP server needs authorization: HTTP 401"])
+    refuse = false
+    await waitFor(() => tracking.transport === "connected", "recovered")
+    tracker.close()
+  })
+
+  test("a terminal status waits for the session's running turn to end, then is recorded once", async () => {
+    let busy = true
+    const finished: McpTasks.McpTaskFinished[] = []
+    const tracker = McpTasks.makeTracker({
+      wire: () => ({ get: confirm(() => true), update: async () => {}, cancel: async () => {} }),
+      basePollMs: 1,
+      busy: () => busy,
+      elicit: async () => accepted,
+      finished: async (event) => {
+        finished.push(event)
+      },
+    })
+    await tracker.track(taskOwner, head("t", "working"), { title: "long", serverName: "worker" })
+    const tracking = await tracker.get(taskOwner)
+    await waitFor(() => tracking.task.status === "completed", "terminal observed")
+    await Bun.sleep(20)
+    expect(finished).toHaveLength(0)
+    busy = false
+    await tracker.flush(taskOwner.sessionID)
+    await tracker.flush(taskOwner.sessionID)
+    expect(finished).toHaveLength(1)
+    expect(tracking.delivered).toBe(true)
+    tracker.close()
+  })
+
+  test("an unfinished task survives a restart: polling resumes, the saved answer is resent, the terminal is recorded once", async () => {
+    let saved: McpTasks.TaskRecord[] = []
+    const store: McpTasks.TaskStore = {
+      load: async () => structuredClone(saved),
+      save: async (records) => {
+        saved = structuredClone(records)
+      },
+    }
+    let elicits = 0
+    let reachable = false
+    const updates: Array<Record<string, ElicitResult>> = []
+    const finished: McpTasks.McpTaskFinished[] = []
+    const make = () =>
+      McpTasks.makeTracker({
+        wire: () => ({
+          get: confirm(() => updates.length > 0),
+          update: async (_taskId, responses) => {
+            if (!reachable) throw new Error("connection lost")
+            updates.push(responses)
+          },
+          cancel: async () => {},
+        }),
+        basePollMs: 1,
+        store,
+        elicit: async () => {
+          elicits += 1
+          return accepted
+        },
+        finished: async (event) => {
+          finished.push(event)
+        },
+      })
+    const first = make()
+    await first.track(taskOwner, head("t", "working"), { title: "long", serverName: "worker" })
+    await waitFor(() => saved[0]?.submitted["k"] !== undefined, "answer persisted")
+    // The engine stops before the answer reached the server.
+    first.close()
+    reachable = true
+    const second = make()
+    await second.restore()
+    await waitFor(() => finished.length === 1, "terminal after restart")
+    second.close()
+    expect(elicits).toBe(1)
+    expect(updates).toEqual([{ k: accepted }])
+    await waitFor(() => saved.length === 0, "recorded task leaves the store")
+    const third = make()
+    await third.restore()
+    await Bun.sleep(20)
+    third.close()
+    expect(finished).toHaveLength(1)
+  })
 })

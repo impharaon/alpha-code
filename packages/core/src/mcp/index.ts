@@ -45,6 +45,9 @@ import { McpPool } from "./pool.js"
 import { McpResources } from "./resources.js"
 import { McpSkills } from "./skills.js" // codepuppy(#1885)
 import { McpTasks } from "./tasks.js" // codepuppy(#1885)
+import { Global } from "@opencode/util/global" // codepuppy(#1885): engine state dir for background task records
+import fsp from "node:fs/promises"
+import path from "node:path"
 import { Skill } from "../skill.js" // codepuppy(#1885)
 import type { McpSkill } from "@opencode/util/codepuppy-skill-consent" // codepuppy(#1885)
 // codepuppy(#1563, #1564, #1565, ADR-041) ── Code Puppy's startup rules, named causes, bundled declarations, refused name collisions.
@@ -557,12 +560,45 @@ export const layer = (options?: Options) =>
       // returns its receipt at once. The tracker follows the task on the connection that created it, routes its input
       // requests through the elicitation entry above with the owner fixed at creation, and records the first terminal
       // status on the session as a durable synthetic message (no new event definition, ADR-054).
-      const taskClients = new Map<string, () => McpClient.Connection | undefined>()
+      // Where each task is followed: the connection that created it, and how that server recovers a login.
+      type TaskRoute = { readonly client: () => McpClient.Connection | undefined; readonly needsAuth: (message: string) => Effect.Effect<void> }
+      const taskRoutes = new Map<string, TaskRoute>()
       const taskKey = (owner: Pick<McpTasks.TaskOwner, "serverKey" | "taskId">) => JSON.stringify([owner.serverKey, owner.taskId])
-      const taskServers = new Map<string, string>()
+      // A task restored after a restart is followed on its configured server once that server's identity is the same.
+      const verifiedKeys = new WeakMap<ServerEntry, string>()
+      const restoredRoute = (tracking: McpTasks.TaskTracking): TaskRoute | undefined => {
+        const name = ServerName.make(tracking.presentation.serverName)
+        const entry = entries.get(name)
+        if (!entry) return undefined
+        const key = verifiedKeys.get(entry)
+        if (key === undefined) {
+          void runPromise(skillServerKey(entry)).then((value) => verifiedKeys.set(entry, value), () => undefined)
+          return undefined
+        }
+        if (key !== tracking.owner.serverKey) return undefined
+        return { client: () => entry.connection.client, needsAuth: (message) => transition(needsAuth(name, entry, message)) }
+      }
+      const routeOf = (tracking: McpTasks.TaskTracking) => taskRoutes.get(taskKey(tracking.owner)) ?? restoredRoute(tracking)
+      // Sessions whose turn is running: a terminal event waits for the turn to end so its history stays fixed.
+      const runningSessions = new Set<string>()
+      const taskStore: McpTasks.TaskStore | undefined = Option.match(yield* Effect.serviceOption(Global.Service), {
+        onNone: () => undefined,
+        onSome: (global) => {
+          const file = path.join(global.state, "mcp-tasks", `${createHash("sha256").update(location.directory).digest("hex").slice(0, 32)}.json`)
+          return {
+            load: () => fsp.readFile(file, "utf8").then((text) => JSON.parse(text) as McpTasks.TaskRecord[], () => []),
+            save: async (records) => {
+              await fsp.mkdir(path.dirname(file), { recursive: true })
+              const temporary = `${file}.${process.pid}.tmp`
+              await fsp.writeFile(temporary, JSON.stringify(records), { mode: 0o600 })
+              await fsp.rename(temporary, file)
+            },
+          }
+        },
+      })
       const tasks = McpTasks.makeTracker({
         wire: (tracking) => {
-          const client = taskClients.get(taskKey(tracking.owner))?.()
+          const client = routeOf(tracking)?.client()
           return client?.supportsTasks ? client.tasks : undefined
         },
         elicit: async ({ server, params, owner, signal }) => {
@@ -571,22 +607,48 @@ export const layer = (options?: Options) =>
           if (!parsed.success) throw new McpTasks.InputProtocolError(`The server sent an invalid input request: ${parsed.error.message}`)
           return runPromise(elicitation.create({ server, params: parsed.data, signal, owner: { sessionID: owner.sessionID as Session.ID } }))
         },
-        finished: (event) =>
+        finished: (event, presentation) =>
           runPromise(
             bus.publish(SessionEvent.Synthetic, {
               sessionID: event.owner.sessionID as Session.ID,
-              text: McpTasks.finishedText(event, taskServers.get(taskKey(event.owner)) ?? event.owner.serverKey),
+              text: McpTasks.finishedText(event, presentation.serverName),
               description: "MCP background task finished",
               metadata: { codepuppyMcpTaskFinished: event },
             }).pipe(Effect.asVoid),
           ),
+        busy: (sessionID) => runningSessions.has(sessionID),
+        needsAuth: (tracking, message) => {
+          const route = routeOf(tracking)
+          if (route) void runPromise(route.needsAuth(message).pipe(Effect.ignore))
+        },
+        ...(taskStore ? { store: taskStore } : {}),
       })
       yield* Effect.addFinalizer(() => Effect.sync(() => tasks.close()))
+      fork(
+        bus
+          .subscribe([
+            SessionEvent.Execution.Started,
+            SessionEvent.Execution.Succeeded,
+            SessionEvent.Execution.Failed,
+            SessionEvent.Execution.Interrupted,
+          ])
+          .pipe(
+            Stream.runForEach((event) => {
+              const sessionID = event.data.sessionID
+              if (event.type === SessionEvent.Execution.Started.type) return Effect.sync(() => runningSessions.add(sessionID))
+              runningSessions.delete(sessionID)
+              return Effect.promise(() => tasks.flush(sessionID))
+            }),
+            Effect.updateContext((context: Context.Context<never>) => context.pipe(Context.omit(Location.Service))),
+          ),
+      )
+      fork(Effect.promise(() => tasks.restore()))
       const taskReceipt = (
         input: { readonly server: ServerName; readonly tool: string; readonly sessionID?: Session.ID; readonly owner?: { readonly messageID: string; readonly toolCallID: string } },
         result: ToolResult,
         serverKey: Effect.Effect<string>,
         client: () => McpClient.Connection | undefined,
+        needsAuth: (message: string) => Effect.Effect<void>,
       ) =>
         Effect.gen(function* () {
           const task = result.task
@@ -604,8 +666,7 @@ export const layer = (options?: Options) =>
             messageID: input.owner?.messageID ?? "",
             toolCallID: input.owner?.toolCallID ?? "",
           }
-          taskClients.set(taskKey(owner), client)
-          taskServers.set(taskKey(owner), input.server)
+          taskRoutes.set(taskKey(owner), { client, needsAuth })
           yield* Effect.promise(() => tasks.track(owner, task, { title: input.tool, serverName: input.server }))
           const receipt: ToolResult = {
             isError: false,
@@ -1312,7 +1373,7 @@ export const layer = (options?: Options) =>
           if (client && (client.tools.some((tool) => tool.name === input.name) || !entries.has(server)))
             return yield* call(client.client).pipe(
               failed("client"),
-              Effect.flatMap((result) => taskReceipt(receiptInput, result, Effect.succeed(McpSkills.serverKey(["attached", server])), () => client.client)), // codepuppy(#1885)
+              Effect.flatMap((result) => taskReceipt(receiptInput, result, Effect.succeed(McpSkills.serverKey(["attached", server])), () => client.client, () => Effect.void)), // codepuppy(#1885)
             )
           // codepuppy(#1565): a call planned against the bundled declaration waits for this server's own attempt, and
           // runs only if the connection lists the declared definition; otherwise it fails and the declaration is dropped.
@@ -1381,7 +1442,7 @@ export const layer = (options?: Options) =>
               (error): error is Error => !(error instanceof ToolCallError),
               (error) => failed("server")(Effect.fail(error)),
             ),
-            Effect.flatMap((result) => taskReceipt(receiptInput, result, skillServerKey(target.entry), follow)), // codepuppy(#1885)
+            Effect.flatMap((result) => taskReceipt(receiptInput, result, skillServerKey(target.entry), follow, (message) => transition(needsAuth(server, target.entry, message)))), // codepuppy(#1885)
           )
           // codepuppy ── end
         }),
@@ -1505,6 +1566,7 @@ export function configured(options?: Options) {
       httpFetch,
       McpPool.node,
       Skill.node, // codepuppy(#1885): remote skills bind into the skill registry
+      Global.node, // codepuppy(#1885): background task records live under the engine state dir
     ],
   })
 }

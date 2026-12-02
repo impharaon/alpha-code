@@ -248,7 +248,13 @@ const layer = Layer.effect(
       transform: state.transform,
       reload: state.reload,
       get: Effect.fn("Skill.get")(function* (id) {
-        return state.get().skills.get(id)
+        const local = state.get().skills.get(id)
+        // codepuppy(#1885): an approved remote skill resolves the same way for a direct /skill invocation as for the
+        // skill tool; a revoked or unreachable one is simply not found (the reason is logged, never guessed).
+        if (local || !remote) return local
+        return yield* remote.load(id).pipe(
+          Effect.catch((error) => Effect.logWarning("remote skill unavailable", { id, error: error.message }).pipe(Effect.as(undefined))),
+        )
       }),
       files: Effect.fn("Skill.files")(function* (id) {
         const current = state.get()

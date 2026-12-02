@@ -55,9 +55,10 @@ export const Plugin = {
                 const parsed = parseSkillUri(input.path)
                 if (!parsed) return yield* new ToolFailure({ message: `File not found: ${input.path}` })
                 const id = Skill.ID.make(parsed.id)
-                const skill = yield* skills.get(id)
-                // codepuppy(#1885): a remote (MCP) skill's files are read on demand, verified against its manifest.
-                const remote = skill ? undefined : yield* skills.describe(id)
+                // codepuppy(#1885): a remote (MCP) skill's files are read on demand, verified against its manifest; its body is
+                // never loaded here before the permission checks below.
+                const remote = yield* skills.describe(id)
+                const skill = remote?.origin.kind === "mcp" ? undefined : yield* skills.get(id)
                 if (remote?.origin.kind === "mcp" && parsed.target !== "/") {
                   yield* permission.assert({ action: "skill", resources: [id], save: [id], ...Permission.invocation(context) })
                   yield* permission.assert({ action: "read", resources: [parsed.uri], save: ["*"], ...Permission.invocation(context) })

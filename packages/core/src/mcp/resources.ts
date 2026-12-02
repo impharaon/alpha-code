@@ -46,6 +46,8 @@ export interface SubscriptionChannelInput {
   readonly unsubscribeLegacy: (uri: string, options: { readonly timeout: number }) => Promise<void>
   readonly onReopenRefresh: (uris: ReadonlyArray<string>) => void
   readonly onError?: (error: unknown) => void
+  /** First delay before opening a listen stream again after it ended on its own; doubles up to 30 s. */
+  readonly relistenBaseMs?: number
 }
 
 export interface SubscriptionChannel {
@@ -106,15 +108,50 @@ export function makeSubscriptionChannel(input: SubscriptionChannelInput): Subscr
     await sub.close().catch(() => undefined)
   }
 
+  // codepuppy(#1885, §4.6): a listen stream that ends on its own while resources are still watched is opened again
+  // with bounded backoff, and the watched resources are re-read once it is acknowledged (updates may have been missed).
+  let relistenTimer: ReturnType<typeof setTimeout> | undefined
+  let relistenAttempt = 0
+  const relistenBase = input.relistenBaseMs ?? 1_000
+  const scheduleRelisten = () => {
+    if (closed || relistenTimer !== undefined) return
+    const delay = Math.min(relistenBase * 2 ** relistenAttempt, 30_000)
+    relistenAttempt += 1
+    relistenTimer = setTimeout(() => {
+      relistenTimer = undefined
+      void enqueue(async () => {
+        const target = sortedUris(counts)
+        if (closed || currentSub !== undefined || target.length === 0) return
+        try {
+          const sub = await input.listen(target, { timeout: input.timeoutMs })
+          const honored = new Set(sub.honoredFilter.resourceSubscriptions ?? [])
+          if (honored.size === 0) {
+            await sub.close().catch(() => undefined)
+            return
+          }
+          attachModernStream(sub, target, honored)
+          const toRefresh = target.filter((uri) => honored.has(uri))
+          if (toRefresh.length > 0) input.onReopenRefresh(toRefresh)
+        } catch (error) {
+          input.onError?.(error)
+          scheduleRelisten()
+        }
+      })
+    }, delay)
+  }
+
   const attachModernStream = (sub: McpSubscription, filter: ReadonlyArray<string>, honored: Set<string>) => {
     currentSub = sub
     currentFilter = filter
     activeUris = honored
+    relistenAttempt = 0
     void sub.closed.then(() => {
+      // closeCurrentStream detaches first, so only a stream that ended on its own gets here.
       if (currentSub !== sub) return
       currentSub = undefined
       currentFilter = []
       activeUris = new Set()
+      if (counts.size > 0) scheduleRelisten()
     })
   }
 
@@ -294,6 +331,8 @@ export function makeSubscriptionChannel(input: SubscriptionChannelInput): Subscr
       enqueue(async () => {
         closed = true
         counts.clear()
+        if (relistenTimer !== undefined) clearTimeout(relistenTimer)
+        relistenTimer = undefined
         await closeCurrentStream()
       }),
   }

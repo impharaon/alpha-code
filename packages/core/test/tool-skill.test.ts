@@ -106,6 +106,11 @@ describe("SkillTool", () => {
           })
           const skills = Layer.mock(Skill.Service, {
             get: (id) => Effect.succeed(current.find((skill) => skill.id === id)),
+            load: (id) => Effect.succeed(current.find((skill) => skill.id === id)),
+            describe: (id) => {
+              const found = current.find((skill) => skill.id === id)
+              return Effect.succeed(found && Skill.describeLocal(found))
+            },
             files: () => Effect.undefined,
             list: () => Effect.succeed(current),
           })

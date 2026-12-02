@@ -7,7 +7,6 @@ import { __resetGenerationFenceForTests, applyTrustedShellEnvironment, commandOn
 import { probeShellEnvAsync } from "./shell-env-cache"
 import { planProcessFence } from "./process-fence-plan"
 import { trialCompileProfile } from "./process-fence-compile"
-import { officialNodeCommand } from "./official-connector-recipes"
 
 test.skipIf(process.platform !== "darwin")("fenced shell probes: interactive and login fallback cannot write outside or redirect trusted roots", async () => {
   const base = resolve(import.meta.dir, "../../node_modules/.cache")
@@ -102,19 +101,17 @@ test.skipIf(process.platform !== "darwin")("main helper commands find PATH tools
   for (const dir of [home, project, state, userData, planted]) mkdirSync(dir)
   const escaped = join(root, "escaped"), originalPath = process.env.PATH
   const plant = (name: string, output: string) => { writeFileSync(join(planted, name), `#!/bin/sh\nprintf '${name} ' >> '${escaped}' 2>/dev/null\nprintf '%s\\n' "${output}"\n`); chmodSync(join(planted, name), 0o755) }
-  plant("which", `${planted}/$1`); plant("node", "v22.5.0"); plant("npx", ""); plant("git", "diff --git a/x b/x")
+  plant("which", `${planted}/$1`); plant("git", "diff --git a/x b/x")
   try {
     process.env.PATH = `${planted}:/usr/bin:/bin`
     __resetGenerationFenceForTests()
     expect(commandOnPath("which", process.env.PATH)).toBe(join(planted, "which"))
     // No generation planned yet: nothing to run under, so the helper command is refused rather than run as main.
     expect(underGenerationFence("git", ["diff"])).toBeUndefined()
-    expect(() => officialNodeCommand()).toThrow()
     const plan = planProcessFence({standaloneConfigDirectory: join(home, ".config/opencode"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home }, home: (() => home)(), userDataPath: userData }), database: resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { HOME: home }, home: (() => home)(), userDataPath: userData }).database, config: join(home, ".config/opencode") },  userDataPath: userData, sidecarEnv: { HOME: home },
       addon: { packaged: false, resourcesPath: "/unused", moduleDir: resolve(import.meta.dir, "../../out/main"), exists: existsSync }, egressProxyPort: 4443, carriedWorkspaces: [], engineConfigDirectory: join(home, ".config/opencode"), homebrewFence: [], credentialStores: [],
     }, { homeDir: () => home, codepuppyGlobalRoot: () => join(state, "env/dev"), appStateRoot: () => state, realpath: realpathSync.native, defaultWorkspace: () => project, readWorkspaces: () => [], isDirectory: (p) => statSync(p).isDirectory(), mkdirp: (p) => void mkdirSync(p, { recursive: true }), compile: trialCompileProfile, log: () => {} })
     useGenerationFence({ profile: plan.profile, roots: { ...plan.roots, engineConfigDirectory: join(home, ".config/opencode") }, env: { HOME: home, PATH: process.env.PATH } })
-    expect(officialNodeCommand().slice(0, 2)).toEqual([join(planted, "node"), join(planted, "npx")])
     expect(existsSync(escaped) ? readFileSync(escaped, "utf8") : "").toBe("")
     const git = underGenerationFence("git", ["diff", "HEAD"])!
     expect(git.file).toBe("/usr/bin/sandbox-exec")

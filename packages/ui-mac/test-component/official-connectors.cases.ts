@@ -1,5 +1,6 @@
 import { layoutPaths } from "../src/main/user-data-layout"
-import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
+import { configureMainEngineStorage, testBootstrap, testLaunchers } from "./codepuppy-bootstrap-fixture"
+import { __resetForkBootstrapsForTests, recordForkBootstrap } from "../src/main/fork-bootstrap"
 import { writeLayerFile } from "../src/main/layer-file"
 import { testEgressDial } from "./egress-upstream-fixture"
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
@@ -12,6 +13,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -58,14 +60,16 @@ mock.module("../src/main/codepuppy-keychain-backend", () => ({
 const { initCodePuppyEnvironment, getCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import(
   "../src/main/codepuppy-environment"
 )
-const { officialNodeCommand, DBHUB_READONLY_TOML } = await import("../src/main/official-connector-recipes")
+const { DBHUB_READONLY_TOML } = await import("../src/main/official-connector-recipes")
 // Production projects a local connector only after an engine generation was planned; its Node check runs under that profile.
 const { installGenerationFence } = await import("./generation-fence")
 const {
   restoreCommittedOfficialConnectors,
   clearOfficialConnectorRuntime,
+  officialConnectorCommandSource,
   officialConnectorConfig,
   officialConnectorPaths,
+  officialConnectorRuntimeFile,
   officialRuntimeRoot,
   prepareOfficialConnector,
   restoreOfficialConnector,
@@ -80,7 +84,7 @@ let ledger: ReturnType<typeof packageStoreFixture>
 const { evaluatePackageForHost } = await import("../src/main/package-installability")
 const { createSidecarEnv } = await import("../src/main/sidecar-env")
 import { decodePluginPackageV2 } from "@codepuppy/kernel"
-import { catalogFixture, catalogWithPackages, packageArchive } from "../test-fixtures/catalog-v2/fixture"
+import { catalogFixture, catalogWithPackages, packageArchive, withDbhubRecipeV2 } from "../test-fixtures/catalog-v2/fixture"
 import { credentialsPublished } from "../src/main/sidecar-credentials"
 let iso = "",
   root = "",
@@ -107,17 +111,20 @@ beforeEach(() => {
   mkdirSync(join(home, "userData", "state"), { recursive: true, mode: 0o700 })
   installGenerationFence(iso)
   ledger = packageStoreFixture(join(home, "userData"))
+  // `#1889`: main projects DBHub with the Node of the fork's bootstrap (fork-bootstrap.ts); these cases fork no sidecar.
+  recordForkBootstrap(testBootstrap({ globalRoot: root, userData: join(home, "userData"), launchers: testLaunchers(iso) }))
 })
 afterEach(async () => {
   await ledger.close()
+  __resetForkBootstrapsForTests()
   clearOfficialConnectorRuntime()
   __resetCodePuppyEnvironmentForTests()
   rmSync(iso, { recursive: true, force: true })
 })
 
-// Real Catalog V2 producer output at 45f53ab; ZIP pins and recipe declarations are unchanged.
+// Real Catalog V2 producer output at 45f53ab; ZIP pins are unchanged, DBHub carries the current bundled-Node recipe (#1889).
 async function fixture(name: "github-official" | "dbhub-readonly" = "github-official") {
-  const envelope = catalogFixture().usable.find(item => item.manifest.id === "package:" + name)!.manifest
+  const envelope = withDbhubRecipeV2(catalogFixture().usable.find(item => item.manifest.id === "package:" + name)!.manifest)
   return { envelope, bytes: await packageArchive(envelope.id) }
 }
 function depsFor(f: Awaited<ReturnType<typeof fixture>>) {
@@ -165,6 +172,45 @@ test("closed V2 recipes reject altered endpoint, argv, secret, auth and unknown 
   }
 })
 
+// `#1889`: DBHub runs its own package's verified dbhub-readonly-v2 bundle on the generation's Node — no PATH lookup, npx or PATH variable.
+test("dbhub-readonly-v2 renders the package bundle on the fork's Node; a v1 recipe or a generation without launchers has no command", async () => {
+  const database = join(home, "v2 database.db")
+  new Database(database).close()
+  const version = await seedOfficial("dbhub-readonly", `sqlite://${database}`)
+  const entry = (await fixture("dbhub-readonly")).envelope.entries.find(entry => entry.kind === "mcp")!
+  const { officialConnectorName } = await import("../src/main/official-connector-names")
+  expect(officialConnectorName(entry)).toBe("dbhub-readonly")
+  const paths = officialConnectorPaths(root, "dbhub-readonly", version)
+  const dsn = `{file:${officialConnectorRuntimeFile(root, "dbhub-readonly", version, "dbhub-readonly")}}`
+  expect(officialConnectorConfig(root, officialConnectorCommandSource("dbhub-readonly", entry, "/pkg/root", "/app/l/node/bin/node"), version, "dbhub-readonly").config).toEqual({
+    type: "local",
+    timeout: 60_000,
+    command: ["/app/l/node/bin/node", "/pkg/root/dist/dbhub-stdio.mjs", "--transport", "stdio", "--config", join(paths.config, "dbhub.toml")],
+    cwd: join(paths.config, "work"),
+    environment: { DSN: dsn },
+  })
+  // The engine projection reads the same recipe with the recorded fork's Node and the installed package root.
+  const leaf = projection()["dbhub-readonly"]!
+  const command = leaf.command as string[]
+  expect(command[0]).toBe(testLaunchers(iso).node)
+  expect(command[1]).toMatch(/\/dist\/dbhub-stdio\.mjs$/)
+  expect(JSON.stringify(leaf)).not.toContain("npx")
+  expect(leaf.environment).toEqual({ DSN: dsn })
+  // Fail closed: no Node, or an install from before the bundled recipe, has no command and no host fallback.
+  expect(() => officialConnectorCommandSource("dbhub-readonly", entry, "/pkg/root", undefined)).toThrow("needs-reentry")
+  const v1 = catalogFixture().usable.find(item => item.manifest.id === "package:dbhub-readonly")!.manifest.entries.find(entry => entry.kind === "mcp")!
+  expect(officialConnectorName(v1)).toBe("dbhub-readonly")
+  expect(() => officialConnectorCommandSource("dbhub-readonly", v1, "/pkg/root", "/app/l/node/bin/node")).toThrow("needs-reentry")
+  __resetForkBootstrapsForTests()
+  const warn = spyOn(console, "warn").mockImplementation(() => {})
+  let logged = ""
+  try {
+    expect(projection()["dbhub-readonly"]).toBeUndefined()
+    logged = warn.mock.calls.flat().join("\n")
+  } finally { warn.mockRestore() }
+  expect(logged).toContain("dbhub-readonly awaits official-connector-needs-reentry")
+})
+
 test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql exists, and uninstall preserves the database", async () => {
   // The production render (protected set empty: this case judges the TOML location only) grants all system temp writes, so a temp-only test cannot prove TOML protection.
   // `#1662`: under the shared test-isolation preload (I-08) both HOME and `userInfo().homedir` point into the
@@ -196,8 +242,18 @@ test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql ex
     db.close()
     const dsn = `sqlite://${database}`
     const version = await seedOfficial("dbhub-readonly", dsn)
-    const recipe = officialConnectorConfig(root, "dbhub-readonly", version, "dbhub-readonly")
+    const node = Bun.which("node"), npx = Bun.which("npx")
+    if (!node || !npx) throw Error("this case needs Node and npm on PATH to acquire the pinned DBHub fixture")
+    // `#1889`: the producer's dist/dbhub-stdio.mjs bundles @bytebase/dbhub@1.5.0. This case stands that bundle in with a launcher
+    // of the same pinned npm package run offline, so the recipe (bundled Node, package root, TOML, cwd, DSN file) is the production one.
+    const pluginRoot = join(ownedHome, "dbhub-package")
+    mkdirSync(join(pluginRoot, "dist"), { recursive: true })
+    writeFileSync(join(pluginRoot, "dist", "dbhub-stdio.mjs"), `import { spawn } from "node:child_process"\nconst child = spawn(process.execPath, [${JSON.stringify(realpathSync(npx))}, "--offline", "-y", "@bytebase/dbhub@1.5.0", ...process.argv.slice(2)], { stdio: "inherit" })\nchild.on("exit", code => process.exit(code ?? 1))\n`)
+    const entry = (await fixture("dbhub-readonly")).envelope.entries.find(entry => entry.kind === "mcp")!
+    const recipe = officialConnectorConfig(root, officialConnectorCommandSource("dbhub-readonly", entry, pluginRoot, realpathSync(node)), version, "dbhub-readonly")
     if (recipe.config.type !== "local") throw Error("wrong recipe")
+    expect(recipe.config.command.slice(0, 4)).toEqual([realpathSync(node), join(pluginRoot, "dist", "dbhub-stdio.mjs"), "--transport", "stdio"])
+    expect(recipe.config.environment).toEqual({ DSN: `{file:${officialConnectorRuntimeFile(root, "dbhub-readonly", version, "dbhub-readonly")}}` })
     expect(recipe.config.command.join(" ")).not.toContain(dsn)
     expect(
       readFileSync(join(officialConnectorPaths(root, "dbhub-readonly", version).config, "dbhub.toml"), "utf8"),
@@ -217,7 +273,7 @@ test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql ex
     // Acquire the pinned npm fixture outside the fence, using only this test's empty npm
     // configs. Then run the real recipe offline inside the fence (no DB network permission).
     const npmEnv = {
-      PATH: config.environment.PATH,
+      PATH: `${dirname(node)}:/usr/bin:/bin`,
       HOME: home,
       npm_config_cache: join(tmpdir(), "codepuppy-256-npm-cache"),
       npm_config_userconfig: join(iso, "user.npmrc"),
@@ -228,13 +284,13 @@ test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql ex
     const acquire = (offline: boolean) =>
       Bun.spawn({
         cmd: [
-          config.command[0],
-          config.command[1],
+          node,
+          realpathSync(npx),
           ...(offline ? ["--offline"] : []),
           "--yes",
           "--package=@bytebase/dbhub@1.5.0",
           "--",
-          config.command[0],
+          node,
           "--version",
         ],
         env: npmEnv,
@@ -330,20 +386,7 @@ test("DBHub 1.5.0 real stdio SELECT 1 succeeds, writes fail, only execute_sql ex
   }
 }, 120_000)
 
-test("actual Node >=22.5, HOME/workspace exclusion, protected cwd and template tampering are enforced", async () => {
-  const previous = process.env.PATH
-  const bin = join(iso, "node with spaces")
-  mkdirSync(bin)
-  writeFileSync(join(bin, "node"), '#!/bin/sh\nprintf "v22.4.0\\n"\n', { mode: 0o700 })
-  writeFileSync(join(bin, "npx"), "#!/bin/sh\nexit 0\n", { mode: 0o700 })
-  try {
-    process.env.PATH = bin + ":/usr/bin:/bin"
-    expect(() => officialNodeCommand()).toThrow("needs-reentry")
-    writeFileSync(join(bin, "node"), '#!/bin/sh\nprintf "v22.5.0\\n"\n', { mode: 0o700 })
-    expect(officialNodeCommand()[0]).toBe(join(bin, "node"))
-  } finally {
-    process.env.PATH = previous
-  }
+test("HOME/workspace exclusion, protected cwd and template tampering are enforced", async () => {
   const previousTmp = process.env.TMPDIR
   try {
     process.env.TMPDIR = require("node:os").userInfo().homedir
@@ -384,7 +427,7 @@ test("actual Node >=22.5, HOME/workspace exclusion, protected cwd and template t
 test("GitHub recipe decrypts through actual engine file substitution into HTTP headers and CONNECT permits only the official authority", async () => {
   const version = await seedOfficial("github-official", pat)
   restoreCommittedOfficialConnectors()
-  const recipe = officialConnectorConfig(root, "github-official", version, "github-official")
+  const recipe = officialConnectorConfig(root, { name: "github-official" }, version, "github-official")
   const config = JSON.parse(
     await substituteWithEngine({
       type: "virtual",
@@ -496,20 +539,20 @@ test("encrypted HOME, 0600 ephemeral refs, no sidecar env values, restart and fu
   for (const [name, value] of [["github-official", pat], ["dbhub-readonly", `sqlite://${database}`]] as const) {
     const version = await seedOfficial(name, value)
     const paths = officialConnectorPaths(root, name, version)
-    const config = officialConnectorConfig(root, name, version, name)
+    const runtime = officialConnectorRuntimeFile(root, name, version, name)
     if (name === "dbhub-readonly") expect(statSync(join(paths.config, "dbhub.toml")).mode & 0o777).toBe(0o400)
     expect(readFileSync(join(paths.secret, "secret.enc")).includes(value)).toBe(false)
-    expect(readFileSync(config.file, "utf8")).toBe(value)
-    expect(statSync(config.file).mode & 0o777).toBe(0o600)
-    expect(config.file.startsWith(home)).toBe(false)
+    expect(readFileSync(runtime, "utf8")).toBe(value)
+    expect(statSync(runtime).mode & 0o777).toBe(0o600)
+    expect(runtime.startsWith(home)).toBe(false)
     expect(contents(home).some(bytes => bytes.includes(value))).toBe(false)
     expect(JSON.stringify(createSidecarEnv({ GITHUB_PERSONAL_ACCESS_TOKEN: pat, DSN: value }))).not.toContain(value)
     const previous = officialRuntimeRoot(root)
     clearOfficialConnectorRuntime()
-    expect(existsSync(config.file)).toBe(false)
-    expect(restoreOfficialConnector(root, name, version, "enabled", name).type).toBe(name === "github-official" ? "remote" : "local")
+    expect(existsSync(runtime)).toBe(false)
+    expect(restoreOfficialConnector(root, name, version, "enabled", name).enabled).toBe(true)
     clearOfficialConnectorRuntime([previous])
-    expect(readFileSync(officialConnectorConfig(root, name, version, name).file, "utf8")).toBe(value)
+    expect(readFileSync(officialConnectorRuntimeFile(root, name, version, name), "utf8")).toBe(value)
     await uninstallPackage(packagesStore(), "package:" + name, "global")
     expect(existsSync(paths.secret)).toBe(false)
     expect(existsSync(paths.config)).toBe(false)
@@ -601,8 +644,7 @@ test("desktop SQLite package without a DSN keeps an engine-visible definition ac
   const { createManagedMcpConvergence } = await import("../src/main/package-mcp-activation")
   await createManagedMcpConvergence({ credentialsPublished, root: () => root, awaitServer: async () => { throw Error("no engine") }, directory: () => home, userDataPath: () => deps.userDataPath })(["dbhub-readonly"])
   expect(projection()["dbhub-readonly"].disabled).not.toBe(true)
-  const leaf = officialConnectorConfig(root, "dbhub-readonly", generation("dbhub-readonly"), "dbhub-readonly")
-  expect(readFileSync(leaf.file, "utf8")).toBe(`sqlite://${database}`)
+  expect(readFileSync(officialConnectorRuntimeFile(root, "dbhub-readonly", generation("dbhub-readonly"), "dbhub-readonly"), "utf8")).toBe(`sqlite://${database}`)
 })
 
 test("desktop official install and credential replacement do not publish a reserved remote name", async () => {
@@ -650,7 +692,7 @@ test("package-owned encrypted token replacement retires the old version and a fa
   const failure = spyOn(ledger.store, "mutate").mockImplementation((op, prepare, commit) => original(op, prepare, (db, staged) => { commit(db, staged); throw Error("injected credential ledger failure") }))
   try { expect(await save(pat + "FAILED")).toMatchObject({ ok: false }) } finally { failure.mockRestore() }
   expect(generation("github-official")).toBe(current)
-  expect(readFileSync(officialConnectorConfig(root, "github-official", current, "github-official").file, "utf8")).toBe(pat + "NEXT")
+  expect(readFileSync(officialConnectorRuntimeFile(root, "github-official", current, "github-official"), "utf8")).toBe(pat + "NEXT")
 })
 
 test("review official recipe installs, changes token and toggles through runtime add without engine reload", async () => {
@@ -1126,7 +1168,7 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
       const versions = readdirSync(parent)
       expect(versions).toHaveLength(1)
       const paths = officialConnectorPaths(root, name, versions[0]!)
-      const runtime = officialConnectorConfig(root, name, versions[0]!, name).file
+      const runtime = officialConnectorRuntimeFile(root, name, versions[0]!, name)
       expect(readFileSync(runtime, "utf8")).toBe(value)
       // I-11(design v9 §5「MCP 组件开关」):an official toggle is the durable write plus convergence — no reload
       // request and no restart, whether or not answers are running. The credential step follows the ledger intent.
@@ -1151,7 +1193,7 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
           expect(toggled).not.toHaveProperty("reason")
           await scheduler.settled()
           expect(events).toEqual([])
-          expect(readFileSync(officialConnectorConfig(root, name, versions[0]!, name).file, "utf8")).toBe(expected)
+          expect(readFileSync(officialConnectorRuntimeFile(root, name, versions[0]!, name), "utf8")).toBe(expected)
           // The ledger queue acknowledges its credential publication before projecting either state.
           expect(pushed.length).toBeGreaterThan(0)
           if (state === "enabled") expect(pushed.some(message => Object.values(message.credentials).some(entry => entry.value === value))).toBe(true)

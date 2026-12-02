@@ -23,6 +23,7 @@ import { catalog } from "./catalog-source"
 import type { CatalogEntry } from "./catalog-types"
 import { ExtAuthzView, authzIsEscalation, buildAuthzConfirmation } from "./ext-authz"
 import { catalogDescription, iconFor, sourceLabel, typeLabel } from "./ext-presentation"
+import { packageCopy } from "./package-copy"
 import {
   catalogInstallTargetFor,
   DEFAULT_CATALOG_INSTALL_SCOPE,
@@ -245,7 +246,7 @@ export function createInstallConfirm(deps: InstallConfirmDeps) {
     close: () => (packageAuthz() ? closePackageAuthz() : closeAuthz()),
     title: () =>
       packageAuthz()
-        ? t("codepuppy.ext.confirmTitle", { name: packageAuthz()!.view.presentation.displayName })
+        ? t("codepuppy.ext.confirmTitle", { name: packageCopy(packageAuthz()!.view.presentation).displayName })
         : authz()?.host === "confirm"
           ? authzTitle()
           : confirming()
@@ -337,7 +338,7 @@ export function InstallConfirmBody(props: { confirm: InstallConfirm }) {
       <Show when={c.packageAuthz()}>
         {(state) => (
           <div class="codepuppy-ext-confirm" data-package-authorization={state().view.catalogId}>
-            <p class="codepuppy-ext-confirm-desc">{state().view.presentation.description}</p>
+            <p class="codepuppy-ext-confirm-desc">{packageCopy(state().view.presentation).description}</p>
             <div class="codepuppy-ext-install-box">
               <For each={c.packagePlanIncluded()}>
                 {(item) => (
@@ -371,7 +372,7 @@ export function InstallConfirmBody(props: { confirm: InstallConfirm }) {
               </div>
             </Show>
             <ExtAuthzView
-              name={state().view.presentation.displayName}
+              name={packageCopy(state().view.presentation).displayName}
               isBundle={c.packagePlanIncluded().length > 1}
               mode="install"
               diffs={state().preview.items}

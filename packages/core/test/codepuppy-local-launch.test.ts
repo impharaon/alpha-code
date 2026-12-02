@@ -46,6 +46,16 @@ describe("connectorLocalLaunch", () => {
     expect(value?.firstParty).toBeUndefined()
   })
 
+  // #1889: the app-owned path slots render absolute bundled launchers; connection.ts must never route them through a package runner.
+  test.each([
+    [[launchers.node, "/u/data/state/packages/sha256-x/dist/dbhub-stdio.mjs", "--transport", "stdio", "--config", "/u/data/credentials/connectors/dbhub-readonly/t1/dbhub.toml"]],
+    [["/app/office-runtime/bin/python3", "/app/office-mcp/server.py", "--workspace", "{workspace}"]],
+  ] as const)("bundled-path command %p is native: never package preparation", (head) => {
+    const value = connectorLocalLaunch({ config: local([...head]), directory: "/w", bootstrap: desktop, declared: undefined, host: () => host })
+    expect(value).toMatchObject({ sidecarGeneration: "6", host })
+    expect(value?.packagePreparation).toBeUndefined()
+  })
+
   test("a verified first-party declaration travels with this generation's launchers", () => {
     const declared: DeclaredFirstParty = { tools: [], declarationSha256: "a".repeat(64), recipeSha256: "b".repeat(64) }
     expect(connectorLocalLaunch({ config: local([launchers.node, "/app/video-mcp/server.js"]), directory: "/w", bootstrap: desktop, declared, host: () => host })?.firstParty).toEqual({ launchers, declaration: declared })

@@ -4,6 +4,7 @@
 // (NOT stdio/sse), local carries `command`+`environment`, remote carries `url`+`headers`.
 
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
+import type { PackagePresentation } from "@codepuppy/kernel"
 
 export type CatalogType = "mcp" | "skill" | "plugin" | "bundle" | "agent" | "cloud"
 export type CatalogSource = "official" | "community" | "codepuppy" | "user"
@@ -106,6 +107,8 @@ export interface CatalogEntry {
   name: string
   displayName: string
   description: string
+  /** `#1889`: the package's own zh / en copy (presentation `locales`); the renderer picks it per interface language. */
+  locales?: PackagePresentation["locales"]
   source: CatalogSource
   category: string
   license?: string

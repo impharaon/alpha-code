@@ -6,6 +6,24 @@ export function catalogFixture() {
   if (!decoded.ok) throw Error(decoded.errors.map(error => error.detail).join("; "))
   return decoded
 }
+/**
+ * `#1889`: the signed producer fixture predates the bundled DBHub recipe. The current recipe differs only in its frozen KR=4
+ * command (the package's own bundle on Code Puppy's Node); everything else — tree, ZIP pin, secret — stays the producer's.
+ */
+export function withDbhubRecipeV2(manifest: PluginPackageV2): PluginPackageV2 {
+  return {
+    ...manifest,
+    requires: { ...manifest.requires, kernelRevision: Math.max(manifest.requires.kernelRevision, 4) },
+    entries: manifest.entries.map(entry => entry.kind === "mcp" && entry.transport === "stdio" && entry.officialRecipe === "dbhub-readonly-v1"
+      ? { ...entry, officialRecipe: "dbhub-readonly-v2" as const, command: [[{ binding: "bundledNode" as const }], [{ binding: "pluginRoot" as const }, "/dist/dbhub-stdio.mjs"], ["--transport"], ["stdio"]] }
+      : entry),
+  }
+}
+/** The producer catalog with every official recipe at its current revision. */
+export function catalogWithCurrentRecipes() {
+  const catalog = catalogFixture()
+  return { ...catalog, usable: catalog.usable.map(item => ({ ...item, manifest: withDbhubRecipeV2(item.manifest) })) }
+}
 export const agentZip = () => Bun.file(new URL("./agent.zip", import.meta.url)).bytes()
 export async function producerArchive(ref: { url: string; bytes: number; sha256: string }) {
   const { sha256Hex } = await import("@codepuppy/kernel")

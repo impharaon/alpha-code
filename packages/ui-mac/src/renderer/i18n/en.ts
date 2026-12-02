@@ -698,7 +698,6 @@ export const dict = {
   "codepuppy.ext.allConnectors": "All connectors",
   "codepuppy.ext.connectorsSub": "Let your assistant use external tools and services",
   "codepuppy.ext.skillsSub": "Reusable task workflows",
-  "codepuppy.ext.upstreamSyncDescription": "Merge upstream updates into your Code Puppy fork and check that existing assistant instructions remain compatible with the new version, following ADR-015.",
   "codepuppy.ext.notifyPluginDescription": "Community engine plugin that shows a system notification when a task or session finishes.",
   "codepuppy.ext.pluginNote": "Plugins are downloaded through npm and load automatically after installation, with no restart needed. The first use requires additional downloads; please wait if the network is slow.",
   "codepuppy.ext.metaRestart": "Files download on first use",

@@ -1,5 +1,6 @@
 import { engineStoragePaths } from "./engine-paths"
-import { officialConnectorConfig, officialConnectorGeneration } from "./official-connector-resources"
+import { officialConnectorCommandSource, officialConnectorConfig, officialConnectorGeneration } from "./official-connector-resources"
+import { generationBootstrap } from "./fork-bootstrap"
 import fs from "node:fs"
 import path from "node:path"
 import { applyEdits, format, modify, parse, type ParseError } from "jsonc-parser"
@@ -327,7 +328,7 @@ export function readMcpLeafStrict(name: string, targetPath?: string): { ok: true
     const pkg = readRuntimeSnapshot(layoutPaths(userData).engine)?.packages.find(pkg => pkg.scope === "global" && pkg.entries.some(item => item.hostName === name && item.entry.kind === "mcp"))
     const entry = pkg?.entries.find(item => item.hostName === name)?.entry
     const official = pkg && entry && officialConnectorGeneration(layoutPaths(userData).engine, entry, pkg.secretRefs)
-    return { ok: true, value: official ? officialConnectorConfig(layoutPaths(userData).engine, official.name, official.version, name).config : pkg && entry?.kind === "mcp" ? packageMcpDefinition(userData, pkg, entry, name, userData) : undefined }
+    return { ok: true, value: official ? officialConnectorConfig(layoutPaths(userData).engine, officialConnectorCommandSource(official.name, entry, pkg.packageRoot, generationBootstrap()?.launchers?.node), official.version, name).config : pkg && entry?.kind === "mcp" ? packageMcpDefinition(userData, pkg, entry, name, userData) : undefined }
   } catch { return { ok: false, reason: "Connector configuration could not be read" } }
 }
 export function listConfiguredMcpServerNamesStrict(): { ok: true; names: string[] } | { ok: false; reason: string } {

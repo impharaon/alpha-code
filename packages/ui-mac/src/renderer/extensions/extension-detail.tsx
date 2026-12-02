@@ -19,6 +19,7 @@ import { hubRowFor, hubStateView, type ExtensionsApi, type HubAgent } from "./us
 import { CloudDispatchBox } from "./cloud-dispatch-box"
 import { CloudFormBox } from "./cloud-form-box"
 import { extensionError, catalogDescription, iconFor, iconForRow, PackageLogo, sourceLabel, typeLabel, Svg, LockIc, HubIc, RowStatus } from "./ext-presentation"
+import { packageCopy } from "./package-copy"
 import { ExtGrantedCapRow } from "./ext-authz"
 import { inventoryRowFor, inventoryInstallRow, ownershipRows, trustRows, runtimeSurfaceLabelKey, supportTierLabelKey, type PresentRow } from "./ext-inventory-present"
 import { derivePackFacts, formatPackBytes } from "./ext-pack-facts"
@@ -248,7 +249,7 @@ export function InstalledPackageDetail(props: {
           <div class="codepuppy-ext-dhead-t">
             <h2>{props.label}</h2>
           </div>
-          <p class="codepuppy-ext-dabout">{props.description ?? props.view?.presentation.description}</p>
+          <p class="codepuppy-ext-dabout">{props.description ?? packageCopy(props.view?.presentation)?.description}</p>
         </div>
         <Show when={pending()} fallback={<Show when={props.pack.desiredState === "disabled"}><RowStatus tone="off" text={t("codepuppy.ext.packageOff")} /></Show>}>
           {(text) => <RowStatus tone="warn" text={text()} />}
@@ -560,18 +561,18 @@ export function ExtensionDetail(props: {
             {props.crumb}
           </button>
           <span class="codepuppy-ext-crumb-sep">/</span>
-          <span class="codepuppy-ext-crumb-cur">{view().presentation.displayName}</span>
+          <span class="codepuppy-ext-crumb-cur">{packageCopy(view().presentation).displayName}</span>
         </nav>
 
         <header class="codepuppy-ext-dhead">
           {/* `#1287`:发布者签名的 logo 与品牌色。两者都缺时回落到原来的首字母 + 主题色 ——
               **回落是常态**,已发布的条目一个 listing 都没有。 */}
           <span class="codepuppy-ext-dhead-ic">
-            <PackageLogo fallback={view().presentation.displayName} />
+            <PackageLogo fallback={packageCopy(view().presentation).displayName} />
           </span>
           <div class="codepuppy-ext-dhead-body">
             <div class="codepuppy-ext-dhead-t">
-              <h2>{view().presentation.displayName}</h2>
+              <h2>{packageCopy(view().presentation).displayName}</h2>
               <span class="codepuppy-ext-chip" data-source="codepuppy">{t(sourceKey)}</span>
               <span class="codepuppy-ext-type-pill">{t("codepuppy.ext.packageType")}</span>
             </div>
@@ -599,7 +600,7 @@ export function ExtensionDetail(props: {
         </header>
 
         <Section title={t("codepuppy.ext.detailAbout")}>
-          <p class="codepuppy-ext-dabout">{view().presentation.description}</p>
+          <p class="codepuppy-ext-dabout">{packageCopy(view().presentation).description}</p>
 
         </Section>
 

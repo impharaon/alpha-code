@@ -52,6 +52,7 @@ export type CatalogPackageViewV1 = {
     }>
   }
   ownership?: PluginPackageV2["ownership"]
+  /** The manifest's presentation as declared, `locales` included (#1889); the renderer picks the interface language's copy. */
   presentation: PackagePresentation & {
     displayName: string
     description: string

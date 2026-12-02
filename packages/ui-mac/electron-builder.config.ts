@@ -113,7 +113,7 @@ const getBase = (appId: string): Configuration => ({
   extraMetadata: {
     desktopName: `${appId}.desktop`,
   },
-  files: ["out/**/*", "resources/**/*"],
+  files: ["out/**/*", "!out/main/build-context.json", "resources/**/*"],
   // `#1669`:引擎的原生资源(node-pty 的 pty.node 与 spawn-helper、parcel watcher、FFI 的 .node …)由 electron.vite.config.ts
   // 拷到这里,引擎按自己 chunk 的位置找它们。node-pty 把 spawn-helper 路径里的 app.asar 换成 app.asar.unpacked 后直接执行;
   // .node 经 Electron 的 asar 层装载,解包的文件用真路径,打进 asar 的只能被解到临时目录 —— 签名步骤签不到、库校验认不得。

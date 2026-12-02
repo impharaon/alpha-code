@@ -57,3 +57,6 @@ legal-drafts-private/
 /packages/ui-mac/dist-video/
 
 /packages/ui-mac/native/video-runtime/build/
+
+# electron-vite config loader temporary ESM output
+*.vite.config.*.timestamp-*

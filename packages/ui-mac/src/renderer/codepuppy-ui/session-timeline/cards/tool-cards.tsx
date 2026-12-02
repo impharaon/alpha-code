@@ -7,7 +7,7 @@
 // 输出体有界(I7,tool-card-model 的双帽);CSS 只用 --a-* 令牌(I5)。
 // 未知工具 fail-closed:有界纯文本通用卡。
 import type { ToolPart } from "../../../../engine-adapter/contract/v1"
-import { createMemo, createSignal, For, type JSX, Show } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, For, type JSX, Show } from "solid-js"
 import { t } from "../../../i18n"
 import { allowanceMessageKey, allowanceResetDate, formatAllowanceReset } from "../../../allowance-presentation"
 import { netFailureCopy } from "../../net-failure-copy"
@@ -15,6 +15,7 @@ import { routeArtifact } from "../../artifact-workbench/renderers/registry"
 import { CopyButton } from "../../CopyButton"
 import type { TimelineMediaSource, TimelineRow, TurnErrorCause } from "../timeline-model"
 import {
+  mcpToolOf,
   basenameOf,
   bashDescriptionOf,
   diagnosticsOf,
@@ -39,6 +40,7 @@ import {
 } from "./tool-card-model"
 import { diffViewOf } from "./tool-diff"
 import { useTimelineIntents } from "./timeline-intents"
+import { McpTaskStatus } from "../../mcp/mcp-task-status"
 import "./cards.css"
 
 // ── 图标(design.html 帧内路径的本地内联版) ─────────────────────────────────
@@ -585,6 +587,51 @@ function DiffBody(props: { patch: string }) {
 // 头部信息(动作 / 对象 / 失败)已在步骤行上说过一遍,这里不重复(design §6「每样信息只出现
 // 一次」);成功不挂状态;「开发者详情」只在详情底部。来源安全规则不变:metadata-only 降级
 // 只有确定的隐藏理由与开发者详情,input / output / error 的内容零字符进 DOM。
+/**
+ * MCP 2026 `#mcp-task-card` + `#mcp-app-rail`:a background task this call started, live inside the card, and the
+ * `ui://` view its tool declares (opens, or reopens after closing, in the right rail). Absent intents render nothing.
+ */
+// Spec「体验约定」: a view the tool returns opens straight into the right rail. Only calls this window saw still running
+// open on their own, once; finished calls replayed from history wait for the user's click (the card can reopen any time).
+const mcpLiveCalls = new Set<string>()
+const mcpOpenedCalls = new Set<string>()
+
+export function McpToolExtras(props: { part: ToolPart }) {
+  const intents = useTimelineIntents()
+  const task = createMemo(() => intents.mcpTask?.(props.part.callID))
+  const tool = createMemo(() => (intents.mcpView ? mcpToolOf(props.part) : undefined))
+  const [view] = createResource(tool, (value) => intents.mcpView!.target(value.server, value.tool).catch(() => undefined))
+  createEffect(() => {
+    const callID = props.part.callID
+    const status = props.part.state.status
+    if (status === "pending" || status === "running") mcpLiveCalls.add(callID)
+    const target = view()
+    if (status !== "completed" || !target || !mcpLiveCalls.has(callID) || mcpOpenedCalls.has(callID)) return
+    mcpOpenedCalls.add(callID)
+    mcpLiveCalls.delete(callID)
+    intents.mcpView?.open(target, callID)
+  })
+  return (
+    <>
+      <Show when={task()}>
+        {(value) => (
+          <McpTaskStatus
+            task={{ status: value().status, statusMessage: value().inputError ?? value().statusMessage, cancelRequested: value().cancelRequested, transport: value().transport, ...value().presentation }}
+            onCancel={() => intents.cancelMcpTask?.(value())}
+          />
+        )}
+      </Show>
+      <Show when={view()}>
+        {(target) => (
+          <button type="button" class="a-swk-btn" data-codepuppy-mcp-view-open onClick={() => intents.mcpView?.open(target(), props.part.callID)}>
+            {t("codepuppy.mcp.view.open")}
+          </button>
+        )}
+      </Show>
+    </>
+  )
+}
+
 export function ToolStepDetail(props: { part: ToolPart }) {
   const head = createMemo(() => toolCardHeadOf(props.part))
   const video = createMemo(() => videoProgressLineOf(props.part))

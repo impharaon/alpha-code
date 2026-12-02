@@ -2577,6 +2577,7 @@ export const dict = {
   "codepuppy.mcp.task.progress": "Progress {{percent}}%",
   "codepuppy.mcp.task.cancel": "Cancel",
   "codepuppy.mcp.rail.close": "Close",
+  "codepuppy.mcp.view.open": "Open interactive view",
   "codepuppy.mcp.rail.closeView": "Close this view",
   "codepuppy.mcp.rail.gotIt": "Got it",
   "codepuppy.mcp.rail.linkBlocked": "An outside link was blocked",

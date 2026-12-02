@@ -50,6 +50,8 @@ import fsp from "node:fs/promises"
 import path from "node:path"
 import { Skill } from "../skill.js" // codepuppy(#1885)
 import type { McpSkill } from "@opencode/util/codepuppy-skill-consent" // codepuppy(#1885)
+import { emitMcpRuntimeEvent, publishMcpRuntime, type McpUiResourceRead } from "@opencode/util/codepuppy-mcp-runtime" // codepuppy(#1886)
+import { isRecord } from "@opencode/util/record" // codepuppy(#1886)
 // codepuppy(#1563, #1564, #1565, ADR-041) ── Code Puppy's startup rules, named causes, bundled declarations, refused name collisions.
 import { readFileSync } from "node:fs"
 import { withFailureCode } from "@opencode/schema/codepuppy-net-failure"
@@ -617,6 +619,8 @@ export const layer = (options?: Options) =>
             }).pipe(Effect.asVoid),
           ),
         busy: (sessionID) => runningSessions.has(sessionID),
+        // codepuppy(#1886): every card-visible change reaches the desktop's tool card through the runtime bridge.
+        changed: (tracking) => emitMcpRuntimeEvent({ type: "mcp.task.changed", directory: location.directory, task: McpTasks.viewOf(tracking) }),
         needsAuth: (tracking, message) => {
           const route = routeOf(tracking)
           if (route) void runPromise(route.needsAuth(message).pipe(Effect.ignore))
@@ -1263,7 +1267,7 @@ export const layer = (options?: Options) =>
       const skillRegistry = yield* Effect.serviceOption(Skill.Service)
       if (Option.isSome(skillRegistry)) yield* skillRegistry.value.bindRemote(remoteSkills)
 
-      return Service.of({
+      const service = Service.of({
         transform: state.transform,
         reload: state.reload,
         servers: Effect.fn("MCP.servers")(function* () {
@@ -1519,6 +1523,114 @@ export const layer = (options?: Options) =>
           })
         }),
       })
+
+      // codepuppy(#1886) ── the desktop host's view of this Location's MCP (task cards, App views, dynamic skill preview),
+      // relayed by the sidecar over its parentPort (orchestrator ruling #1886 r2 Option B: no new upstream route or event).
+      // Every call is bound to a server this Location owns, found by the same serverKey the skill and task code mint.
+      const serverByKey = Effect.fnUntraced(function* (serverKey: string) {
+        for (const [name, entry] of entries) if ((yield* skillServerKey(entry)) === serverKey) return { name, entry }
+        return undefined
+      })
+      const keyed = <A>(serverKey: string, use: (name: ServerName) => Effect.Effect<A, unknown>) =>
+        serverByKey(serverKey).pipe(
+          Effect.flatMap((found) => (found ? use(found.name) : Effect.fail(new Error("This MCP server is no longer connected.")))),
+        )
+      const listedTool = (entry: ServerEntry, name: string) => entry.connection.tools?.find((tool) => tool.name === name)
+      const uiMeta = (meta: unknown) =>
+        isRecord(meta) && isRecord(meta["ui"]) ? (meta["ui"] as { resourceUri?: unknown; visibility?: unknown; csp?: unknown }) : undefined
+      const unpublishRuntime = publishMcpRuntime({
+        directory: location.directory,
+        tasks: {
+          list: (sessionID) => tasks.list({ sessionID }).then((items) => items.map(McpTasks.viewOf)),
+          cancel: (owner) => tasks.cancel(owner),
+        },
+        apps: {
+          toolView: (server, tool) =>
+            runPromise(
+              Effect.gen(function* () {
+                const entry = entries.get(ServerName.make(server))
+                const resourceUri = entry && uiMeta(listedTool(entry, tool)?._meta)?.resourceUri
+                if (!entry || typeof resourceUri !== "string" || !resourceUri.startsWith("ui://")) return undefined
+                return { serverKey: yield* skillServerKey(entry), resourceUri: resourceUri as `ui://${string}` }
+              }),
+            ),
+          resource: (serverKey, uri) =>
+            runPromise(
+              keyed(serverKey, (name) =>
+                Effect.gen(function* () {
+                  const target = yield* connected(name)
+                  if (!target.client) return undefined
+                  const client = target.client
+                  const result = yield* target.entry.connection.recovering(client, (connection) => connection.readResource({ uri }))
+                  const part = result?.contents.find((item) => item.uri === uri)
+                  if (!part || part.mimeType !== "text/html;profile=mcp-app") return undefined
+                  const listed = yield* target.entry.connection.catalog(client).pipe(Effect.orElseSucceed(() => undefined))
+                  const resource = listed?.resources.find((item) => item.uri === uri)
+                  const title = resource?.title ?? resource?.name
+                  const csp = uiMeta(part._meta)?.csp
+                  const read: McpUiResourceRead = {
+                    html: new TextDecoder().decode(McpSkills.contentBytes(part).bytes),
+                    serverName: name,
+                    ...(title ? { title } : {}),
+                    ...(isRecord(csp) ? { csp } : {}),
+                  }
+                  return read
+                }),
+              ),
+            ),
+          toolVisibility: (serverKey, name) =>
+            runPromise(
+              serverByKey(serverKey).pipe(
+                Effect.map((found) => {
+                  const tool = found && listedTool(found.entry, name)
+                  if (!tool) return undefined
+                  const visibility = uiMeta(tool._meta)?.visibility
+                  // Absent means both, per the Apps specification.
+                  if (!Array.isArray(visibility)) return ["model", "app"] as const
+                  return visibility.filter((item): item is "model" | "app" => item === "model" || item === "app")
+                }),
+              ),
+            ),
+          callTool: (serverKey, name, args, signal) =>
+            runPromise(keyed(serverKey, (server) => service.callTool({ server, name, args })), { signal }),
+          readResource: (serverKey, uri, signal) =>
+            runPromise(
+              keyed(serverKey, (server) =>
+                service.readResource({ server, uri }).pipe(
+                  Effect.map((content) => ({
+                    contents: (content?.contents ?? []).map((part) =>
+                      part.type === "text"
+                        ? { uri: part.uri, text: part.text, ...(part.mimeType ? { mimeType: part.mimeType } : {}) }
+                        : { uri: part.uri, blob: part.blob, ...(part.mimeType ? { mimeType: part.mimeType } : {}) },
+                    ),
+                  })),
+                ),
+              ),
+              { signal },
+            ),
+        },
+        skills: {
+          readRoot: (ref) =>
+            ref.scope.kind !== "project" || ref.scope.projectKey !== location.project.canonical
+              ? Promise.resolve(undefined)
+              : runPromise(
+                  keyed(ref.serverKey, (name) =>
+                    Effect.gen(function* () {
+                      const target = yield* connected(name)
+                      if (!target.client) return undefined
+                      const result = yield* target.entry.connection.recovering(target.client, (connection) =>
+                        connection.readResource({ uri: ref.uri, refresh: true }),
+                      )
+                      const part = result?.contents.find((item) => item.uri === ref.uri)
+                      return part && McpSkills.contentBytes(part).bytes
+                    }),
+                  ),
+                ),
+        },
+      })
+      yield* Effect.addFinalizer(() => Effect.sync(unpublishRuntime))
+      // codepuppy ── end
+      return service
     }),
   )
 

@@ -2546,6 +2546,7 @@ export const dict = {
   "codepuppy.mcp.task.progress": "进度 {{percent}}%",
   "codepuppy.mcp.task.cancel": "取消",
   "codepuppy.mcp.rail.close": "关闭",
+  "codepuppy.mcp.view.open": "打开交互视图",
   "codepuppy.mcp.rail.closeView": "关闭视图",
   "codepuppy.mcp.rail.gotIt": "知道了",
   "codepuppy.mcp.rail.linkBlocked": "已阻止打开外部链接",

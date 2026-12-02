@@ -30,6 +30,23 @@ const updaterHandler = (_: unknown, state: UpdaterState) => {
 }
 
 const api: ElectronAPI = {
+  mcp: {
+    consents: () => ipcRenderer.invoke("mcp-skill-consents"),
+    consentAct: (action) => ipcRenderer.invoke("mcp-skill-consent-act", action),
+    onConsentsChanged: (listener) => {
+      const handler = () => listener()
+      ipcRenderer.on("mcp-skill-consents-changed", handler)
+      return () => { ipcRenderer.removeListener("mcp-skill-consents-changed", handler) }
+    },
+    tasks: (sessionID) => ipcRenderer.invoke("mcp-tasks", sessionID),
+    cancelTask: (owner) => ipcRenderer.invoke("mcp-task-cancel", owner),
+    onTaskChanged: (listener) => {
+      const handler = (_event: unknown, task: Parameters<typeof listener>[0]) => listener(task)
+      ipcRenderer.on("mcp-task-changed", handler)
+      return () => { ipcRenderer.removeListener("mcp-task-changed", handler) }
+    },
+    toolView: (input) => ipcRenderer.invoke("mcp-tool-view", input),
+  },
   mcpView: {
     act: (action) => ipcRenderer.invoke("mcp-view-act", action),
     subscribe: (listener) => {

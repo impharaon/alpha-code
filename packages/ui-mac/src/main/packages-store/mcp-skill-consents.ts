@@ -1,8 +1,9 @@
 import type { Reader, Writer } from "./index"
 
+import type { RemoteSkillRef } from "@opencode/util/codepuppy-skill-consent"
+
 // MCP 2026 design §4.3/§4.8/§5.1. Main owns these rows; the observation revision lives with the caller.
-export type McpSkillScope = { kind: "global" } | { kind: "project"; projectKey: string }
-export type RemoteSkillRef = { scope: McpSkillScope; serverKey: string; uri: string }
+export type { McpSkillScope, RemoteSkillRef } from "@opencode/util/codepuppy-skill-consent"
 export type McpSkillConsent = { contentSha256: string; grantedAt: string }
 /** What main currently observes for a ref: the digest it computed and the revision it published. */
 export type McpSkillObservation = { contentSha256: string; revision: number }
@@ -31,6 +32,11 @@ export function observeMcpSkillConsent(db: Writer, ref: RemoteSkillRef, contentS
   if (stored.contentSha256 === contentSha256) return "approved"
   db.prepare(`DELETE FROM mcp_skill_consents WHERE ${WHERE}`).run(...key(ref))
   return "changed"
+}
+
+/** Bytes or frontmatter contradicted the approved manifest: the only grant for that ref is deleted. */
+export function invalidateMcpSkillConsent(db: Writer, ref: RemoteSkillRef): boolean {
+  return Number(db.prepare(`DELETE FROM mcp_skill_consents WHERE ${WHERE}`).run(...key(ref)).changes) > 0
 }
 
 /**

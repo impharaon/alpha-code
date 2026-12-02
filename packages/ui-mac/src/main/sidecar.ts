@@ -58,6 +58,9 @@ import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
 // MCP 2026 §4.3:远端技能的同意由 main 持有;引擎只经这一个端口上报观察、读取决定(SkillConsentHost)。
 import { publishSkillConsentHost } from "@opencode/util/codepuppy-skill-consent"
 import { createSkillConsentRequester, type SkillConsentRequestMessage } from "./skill-consent-message"
+// #1886 r2(Option B):main 经同一 parentPort 问引擎各 Location 发布的 MCP 运行面(任务卡、App 视图、动态技能预览)。
+import { mcpRuntimes, onMcpRuntimeEvent } from "@opencode/util/codepuppy-mcp-runtime"
+import { serveMcpRuntime, type McpRuntimeSidecarMessage } from "./mcp-runtime-message"
 // `#1713` 契约 C:引擎配置闸门问「这个项目文件夹用户允许过没有」,读法是 #1709 的同一个。
 import { answerProjectConfigView } from "./sidecar-project-config-view"
 import {
@@ -191,6 +194,7 @@ type SidecarMessage =
   | PinnedFileRequest
   | PinnedFileCancel
   | SkillConsentRequestMessage
+  | McpRuntimeSidecarMessage
 
 type ParentPort = {
   postMessage(message: SidecarMessage): void
@@ -205,12 +209,14 @@ let execution: Awaited<ReturnType<typeof installExecutionHost>> | undefined
 let readProjectConfigView: (typeof import("virtual:opencode-server"))["projectConfigView"] | undefined
 const credentials = createCredentialRequester((message) => parentPort.postMessage(message))
 const skillConsent = createSkillConsentRequester((message) => parentPort.postMessage(message))
+const mcpRuntime = serveMcpRuntime({ runtimes: mcpRuntimes, subscribe: onMcpRuntimeEvent, post: (message) => parentPort.postMessage(message) })
 
 parentPort.on("message", (event) => {
   if (execution?.receive(event.data)) return
   if (packageManagerRequester?.receive(event.data)) return
   if (connectorLaunch?.receive(event.data)) return
   if (skillConsent.receive(event.data)) return
+  if (mcpRuntime.receive(event.data)) return
   const command = parseCommand(event.data)
   if (!command) return
   if (command.type === "plugin-mcp-proxies") {
@@ -234,6 +240,7 @@ parentPort.on("message", (event) => {
     packageManagerRequester?.close()
     connectorLaunch?.close()
     skillConsent.close()
+    mcpRuntime.close()
     void stop()
     return
   }

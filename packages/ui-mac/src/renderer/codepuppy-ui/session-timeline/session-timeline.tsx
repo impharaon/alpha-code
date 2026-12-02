@@ -23,6 +23,7 @@ import { projectImageSends } from "../pending-image-sends"
 import { useCodePuppySessionLiveContext } from "../session-workspace/codepuppy-session-workspace"
 import type { SessionRailApi } from "../session-workspace/session-workspace-shell"
 import type { StagedAttachmentMeta } from "../../../shared/attachment-path"
+import type { McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
 import { bindFocusArtifact, type TimelineEditUserMessageIntent, type TimelineIntents } from "./cards/timeline-intents"
 import { SessionTimelineView, type TimelineDisplayNames } from "./session-timeline-view"
 import {
@@ -186,7 +187,68 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
     agent: (agent) => agent,
     model: (providerID, modelID) => serverSync().data.provider.all.get(providerID)?.models?.[modelID]?.name ?? modelID,
   }
+  // MCP 2026 §4.9 `#mcp-task-card`:这个会话的后台任务,按发起它的工具调用归档;经 main 实时更新,换会话即换一张表。
+  const [mcpTasks, setMcpTasks] = createSignal(new Map<string, McpTaskView>())
+  createEffect(
+    on(sessionID, (id) => {
+      setMcpTasks(new Map())
+      const bridge = window.api?.mcp
+      if (!id || !bridge) return
+      let current = true
+      const put = (task: McpTaskView) =>
+        setMcpTasks((previous) => {
+          const known = previous.get(task.owner.toolCallID)
+          // A late snapshot of the same task never overwrites a newer one.
+          if (known && known.owner.taskId === task.owner.taskId && known.revision > task.revision) return previous
+          return new Map(previous).set(task.owner.toolCallID, task)
+        })
+      const stop = bridge.onTaskChanged((task) => {
+        if (current && task.owner.sessionID === id) put(task)
+      })
+      void bridge.tasks(id).then((tasks) => {
+        if (current) tasks.forEach(put)
+      })
+      onCleanup(() => {
+        current = false
+        stop()
+      })
+    }),
+  )
+  // `#mcp-app-rail`:工具声明的视图按 (目录, 服务, 工具) 记一次;没声明的不记,连接晚到时还能再问。
+  const viewTargets = new Map<string, Promise<{ serverKey: string; resourceUri: `ui://${string}` } | undefined>>()
   const intents: TimelineIntents = {
+    get mcpTask() {
+      return window.api?.mcp ? (callID: string) => mcpTasks().get(callID) : undefined
+    },
+    get cancelMcpTask() {
+      const bridge = window.api?.mcp
+      return bridge ? (task: McpTaskView) => void bridge.cancelTask(task.owner) : undefined
+    },
+    get mcpView() {
+      const bridge = window.api?.mcp
+      const views = window.api?.mcpView
+      if (!bridge || !views) return undefined
+      return {
+        target: (server: string, tool: string) => {
+          const directory = live.current()?.identity.directory
+          if (!directory) return Promise.resolve(undefined)
+          const key = JSON.stringify([directory, server, tool])
+          const known = viewTargets.get(key)
+          if (known) return known
+          const found = bridge.toolView({ directory, server, tool })
+          viewTargets.set(key, found)
+          void found.then((target) => {
+            if (!target) viewTargets.delete(key)
+          })
+          return found
+        },
+        open: (target: { serverKey: string; resourceUri: `ui://${string}` }, callID: string) => {
+          const id = sessionID()
+          if (!id) return
+          void views.act({ action: "open", owner: { serverKey: target.serverKey, sessionID: id, toolCallID: callID }, resourceUri: target.resourceUri })
+        },
+      }
+    },
     authenticateMcp: name => authenticatePackageMcp(serverSDK().client, name),
     // 子任务卡「打开子会话」:route-manifest 构 href 失败即放弃(fail-closed,不裸拼路径)。
     openSession: (childSessionID) => {

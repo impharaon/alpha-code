@@ -38,13 +38,15 @@ export type SkillConsentPreview = {
   changes: { kind: "added" | "changed" | "removed"; text: string }[]
   rootText?: { current: string; previous?: string }
 }
+// `serverName` is the connection's display name, carried for the consent UI only; it never identifies the skill (that is `ref`).
 export type SkillConsentCommand =
-  | { action: "observe"; ref: RemoteSkillRef; observation: SkillConsentObservation }
+  | { action: "observe"; ref: RemoteSkillRef; serverName: string; observation: SkillConsentObservation }
   | { action: "preview"; ref: RemoteSkillRef }
   | { action: "decide"; ref: RemoteSkillRef; expectedSha256: string; expectedRevision: number; decision: "allow" | "not-now" }
-  | { action: "read"; ref: RemoteSkillRef }
+  /** `entry` is the listed metadata of a dynamic skill whose root has not been read yet. */
+  | { action: "read"; ref: RemoteSkillRef; serverName: string; entry?: McpSkill }
   /** Bytes or frontmatter contradicted the approved manifest: the grant is deleted until the user approves again. */
-  | { action: "invalidate"; ref: RemoteSkillRef; reason: "content-mismatch" | "frontmatter-mismatch" }
+  | { action: "invalidate"; ref: RemoteSkillRef; serverName: string; reason: "content-mismatch" | "frontmatter-mismatch" }
 export type SkillConsentReply =
   | { ok: true; action: "preview"; consent: McpSkillConsentState; revision: number; preview: SkillConsentPreview }
   | { ok: true; action: "observe" | "read" | "decide" | "invalidate"; consent: McpSkillConsentState; revision: number }
@@ -80,6 +82,9 @@ export function skillConsentDigest(observation: SkillConsentObservation): {
     .map((file) => [file.uri, file.digest, file.size])
   return { binding: { kind: "static" }, contentSha256: sha256Hex(JSON.stringify([entry.uri, sortedResources])) }
 }
+
+/** The engine-local id of a remote skill: `mcp-` plus SHA-256 of `[scope, serverKey, uri]`, a safe `skill://` segment. */
+export const remoteSkillLocalId = (ref: RemoteSkillRef) => `mcp-${sha256Hex(JSON.stringify([ref.scope, ref.serverKey, ref.uri]))}`
 
 export type SkillConsentHost = {
   command(command: SkillConsentCommand): Promise<SkillConsentReply>

@@ -5111,3 +5111,66 @@ test("standard MCP progress from a third-party server shows on its running step 
   expect(host.querySelector("[data-codepuppy-step-progress]")?.textContent).toBe("70%")
   expect(host.textContent).not.toContain("server words")
 })
+
+// #1886: the timeline binding's MCP intents reach the tool card. Red if the card drops its background task, if cancel stops
+// reaching the task's owner, if a replayed result opens a view on its own, or if a live result does not open it once.
+describe("#1886 MCP tool card: background task and interactive view", () => {
+  const display = { identity: { source: "mcp", origin: "reports", name: "build" }, technicalId: "reports_build", authority: { kind: "not-asserted" } }
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+
+  test("a running task shows on its card and cancel reaches its owner; no intent, no card", async () => {
+    const host = mount()
+    const task = {
+      owner: { serverKey: "key-reports", taskId: "t1", sessionID: "ses_1", messageID: "msg_a1", toolCallID: "call_prt_task" },
+      status: "working" as const,
+      transport: "connected" as const,
+      cancelRequested: false,
+      revision: 1,
+      presentation: { title: "Build report", serverName: "Reports" },
+    }
+    runtime.setTimelineMcpTasks([task])
+    const [state] = solidStore.createStore<ToolStateStore>({ status: "running", input: {}, metadata: {}, time: { start: 1 } })
+    runtime.setTimelineRows(assistantFixture([toolPartFixture("prt_task", "reports_build", state, display)], "busy"))
+    await settle()
+    expect(host.querySelector("[data-component='mcp-task-card']")).toBeNull()
+    runtime.setTimelineIntentsEnabled(true)
+    await settle()
+    const card = host.querySelector("[data-component='mcp-task-card']")
+    expect(card).not.toBeNull()
+    card!.querySelector<HTMLButtonElement>("button")!.click()
+    expect(runtime.getIntentLog().mcpCancel).toEqual([task.owner])
+  })
+
+  test("a call seen running opens its view once when it completes; a replayed result only offers the button", async () => {
+    runtime.setTimelineIntentsEnabled(true)
+    runtime.setTimelineMcpViews({ "reports/build": { serverKey: "key-reports", resourceUri: "ui://reports/view" } })
+    const log = runtime.getIntentLog().mcpOpen
+    const host = mount()
+    const [state, setState] = solidStore.createStore<ToolStateStore>({ status: "running", input: {}, metadata: {}, time: { start: 1 } })
+    runtime.setTimelineRows(assistantFixture([toolPartFixture("prt_live_view", "reports_build", state, display)], "busy"))
+    await settle()
+    expect(log).toEqual([])
+    setState({ status: "completed", output: "done", title: "t", time: { start: 1, end: 2 } })
+    await settle()
+    expect(log).toEqual([{ serverKey: "key-reports", callID: "call_prt_live_view" }])
+    setState("title", "t2")
+    await settle()
+    expect(log).toHaveLength(1)
+
+    const done = { status: "completed", input: {}, output: "done", title: "t", metadata: {}, time: { start: 0, end: 1 } }
+    runtime.setTimelineRows(assistantFixture([toolPartFixture("prt_old_view", "reports_build", done, display)]))
+    await settle()
+    await openAll(host)
+    await settle()
+    expect(log).toHaveLength(1)
+    const button = host.querySelector<HTMLButtonElement>("[data-codepuppy-mcp-view-open]")
+    expect(button?.textContent).toBe(zhDict["codepuppy.mcp.view.open"])
+    button!.click()
+    expect(log).toEqual([
+      { serverKey: "key-reports", callID: "call_prt_live_view" },
+      { serverKey: "key-reports", callID: "call_prt_old_view" },
+    ])
+  })
+})

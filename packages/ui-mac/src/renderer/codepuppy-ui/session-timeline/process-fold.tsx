@@ -31,7 +31,7 @@ import {
 import { t } from "../../i18n"
 import { netFailureBrief } from "../net-failure-copy"
 import type { NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
-import { StatBadge, stepLocationText, stepSourceIcon, ToolStepDetail, toolIcon } from "./cards/tool-cards"
+import { McpToolExtras, StatBadge, stepLocationText, stepSourceIcon, ToolStepDetail, toolIcon } from "./cards/tool-cards"
 import {
   cappedItem,
   toolCardDispatchOf,
@@ -687,6 +687,7 @@ function ToolItem(props: { part: ToolPart; openKey: string; state: ProcessOpenSt
           </div>
         )}
       </Show>
+      <McpToolExtras part={props.part} />
       <Show when={open()}>
         <ToolStepDetail part={props.part} />
       </Show>

@@ -8,6 +8,7 @@
 import { createContext, useContext } from "solid-js"
 import type { TimelineMediaSource } from "../timeline-model"
 import type { StagedAttachmentMeta } from "../../../../shared/attachment-path"
+import type { McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
 
 export interface TimelineFocusArtifactIntent {
   name: string
@@ -107,6 +108,17 @@ export interface TimelineIntents {
   newSession?: () => void
   /** `#1588`:输入框模型选择器的打开动作;composer 没登记时缺席,「换模型」不出。 */
   chooseModel?: () => void
+  /**
+   * MCP 2026 `#mcp-task-card`:这次工具调用交给服务器在后台跑的任务(按 callID);卡片随它实时更新。缺席即不显示任务状态。
+   */
+  mcpTask?: (callID: string) => McpTaskView | undefined
+  /** 「取消」:受理不等于已停,卡片继续跟到服务器报告的真实终态。 */
+  cancelMcpTask?: (task: McpTaskView) => void
+  /** `#mcp-app-rail`:该服务器这个工具声明的 `ui://` 视图;target 无声明时为 undefined,open 在右栏打开(可反复打开)。 */
+  mcpView?: {
+    target(server: string, tool: string): Promise<{ serverKey: string; resourceUri: `ui://${string}` } | undefined>
+    open(target: { serverKey: string; resourceUri: `ui://${string}` }, callID: string): void
+  }
 }
 
 export const TimelineIntentsContext = createContext<TimelineIntents>({})

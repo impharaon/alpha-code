@@ -1,6 +1,7 @@
 import { HostCodeConsentDialog, RuntimePluginRow, hostCodeErrorText, requestHostCodeConsent, useRuntimePlugins } from "./runtime-plugins"
 import type { SourceInstallResult } from "./plugin-source-results"
 import { useConnectorLaunchSnapshots } from "./connector-launch-client"
+import { McpSkillConsents } from "../codepuppy-ui/mcp/mcp-skill-consents"
 import { connectorLaunchPresentation } from "./connector-launch-presentation"
 import { runConnectorLaunchAction } from "./connector-launch-actions"
 import { loadDefaultWorkspaceDir } from "../codepuppy-ui/default-workspace"
@@ -2324,6 +2325,12 @@ export function ExtensionHub(props: {
                 </button>
               </div>
             )}
+          </Show>
+          {/* MCP 2026 §4.9:这个连接器列出、等用户决定的远端技能;条内点击不触发整行。 */}
+          <Show when={row.type === "mcp"}>
+            <div onClick={(event) => event.stopPropagation()}>
+              <McpSkillConsents serverName={row.name} />
+            </div>
           </Show>
         </div>
         <Show when={launchPresentation()?.action}>

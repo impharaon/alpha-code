@@ -52,7 +52,8 @@ describe("REQ-125 C5/C6 时间线真实 Solid 挂载(happy-dom 子进程)", () =
     // I-02: a third-party server's standard MCP progress on its running step (125 → 126).
     // S9: the fourth permission tier also projects its user and assistant footnotes (126 → 127).
     // #1844: protocol-agnostic allowance cards and 5-hour window (127 → 129).
-    expect(output).toContain("129 pass")
+    // #1886: MCP tool card background task + interactive view open/reopen (129 → 131).
+    expect(output).toContain("131 pass")
     expect(output).toContain("0 fail")
   })
 })

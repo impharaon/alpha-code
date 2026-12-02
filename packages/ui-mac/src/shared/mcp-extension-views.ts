@@ -127,3 +127,19 @@ export function mcpAppRailView(view: McpViewState, text: McpText): McpAppRailVie
     ...(view.notice ? { notice: { text: text(NOTICE_TEXT[view.notice.reason]), actions: [{ label: text("codepuppy.mcp.rail.gotIt"), action: "dismiss-notice" }, { label: text("codepuppy.mcp.rail.closeView"), action: "close" }] } } : {}),
   }
 }
+
+/** One remote skill waiting for the user's decision, as main lists it for the connector row (design §4.9 `#mcp-skill-consent`). */
+export type McpSkillConsentItem = {
+  ref: import("@opencode/util/codepuppy-skill-consent").RemoteSkillRef
+  serverName: string
+  name: string
+  description: string
+  /** `changed`: an approval was revoked because the content changed; the update bar applies. */
+  state: "unapproved" | "changed"
+  revision: number
+  /** Absent for a dynamic skill whose root has not been read yet; preview prepares it. */
+  contentSha256?: string
+}
+export type McpSkillConsentAction =
+  | { action: "preview"; ref: McpSkillConsentItem["ref"] }
+  | { action: "decide"; ref: McpSkillConsentItem["ref"]; expectedSha256: string; expectedRevision: number; decision: "allow" | "not-now" }

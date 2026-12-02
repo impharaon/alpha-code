@@ -68,6 +68,7 @@ test("English copy mirrors every state in plain language, without protocol terms
   const rail = mcpAppRailView({ viewId: "v", owner: { serverKey: "s", sessionID: "a", toolCallID: "t" }, resourceUri: "ui://chart", title: "t", serverName: "BI", status: "open", notice: { reason: "external-link-blocked", message: "m" } }, textEn)
   expect(rail.notice?.text).toBe("An outside link was blocked")
   const copy = Object.entries(en).filter(([key]) => key.startsWith("codepuppy.mcp.")).concat(Object.entries(zh).filter(([key]) => key.startsWith("codepuppy.mcp.")))
-  expect(copy.length).toBe(52)
+  // #1886: the tool card's view trigger adds one key per language (52 → 54).
+  expect(copy.length).toBe(54)
   expect(copy.filter(([, value]) => JARGON.test(value))).toEqual([])
 })

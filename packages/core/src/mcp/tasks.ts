@@ -3,6 +3,7 @@
 export * as McpTasks from "./tasks.js"
 
 import type { ElicitResult } from "@modelcontextprotocol/client"
+import type { McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
 import z from "zod"
 
 export const EXTENSION = "io.modelcontextprotocol/tasks"
@@ -69,6 +70,17 @@ export type TaskTracking = {
   inputError?: string
 }
 export type McpTaskFinished = { type: "mcp.task.finished"; owner: TaskOwner; task: TerminalTask }
+/** codepuppy(#1886): what the desktop's tool card shows; stored answers and the full result stay in the engine. */
+export const viewOf = (tracking: TaskTracking): McpTaskView => ({
+  owner: tracking.owner,
+  status: tracking.task.status,
+  ...(tracking.task.statusMessage === undefined ? {} : { statusMessage: tracking.task.statusMessage }),
+  transport: tracking.transport,
+  cancelRequested: tracking.cancelRequested,
+  revision: tracking.revision,
+  presentation: tracking.presentation,
+  ...(tracking.inputError === undefined ? {} : { inputError: tracking.inputError }),
+})
 /** An input request the client can never answer as sent (malformed parameters): shown once, not retried. */
 export class InputProtocolError extends Error {}
 /** A TaskWire refusal of the credentials (HTTP 401, or 403 insufficient_scope): the server needs a login, not a retry. */

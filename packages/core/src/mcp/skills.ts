@@ -7,6 +7,7 @@ import { Effect } from "effect"
 import z from "zod"
 import {
   publishedSkillConsentHost,
+  remoteSkillLocalId,
   type McpSkill,
   type McpSkillScope,
   type RemoteSkillRef,
@@ -64,8 +65,7 @@ export interface RemoteInput {
 }
 
 /** `mcp-` plus SHA-256 of `[scope, serverKey, uri]`: a safe `skill://` segment that never collides across servers. */
-export const localId = (ref: RemoteSkillRef) =>
-  Skill.ID.make(`mcp-${createHash("sha256").update(JSON.stringify([ref.scope, ref.serverKey, ref.uri])).digest("hex")}`)
+export const localId = (ref: RemoteSkillRef) => Skill.ID.make(remoteSkillLocalId(ref))
 
 /** `serverKey` from what identifies the endpoint and the signed-in subject; token refreshes keep it, sign-ins replace it. */
 export const serverKey = (identity: ReadonlyArray<unknown>) =>
@@ -160,7 +160,7 @@ export function makeRemote(input: RemoteInput): Skill.Remote {
   // §4.8 / §5.1: bytes or frontmatter that contradict the approved manifest revoke the consent at once, so the skill
   // leaves the index and reverting to the old bytes still needs the user's approval.
   const revoke = Effect.fn("McpSkills.revoke")(function* (found: Known, reason: "content-mismatch" | "frontmatter-mismatch", what: string) {
-    const reply = yield* command({ action: "invalidate", ref: found.ref, reason })
+    const reply = yield* command({ action: "invalidate", ref: found.ref, serverName: found.server, reason })
     revokedAt.set(localId(found.ref), reply.ok ? reply.revision : Number.POSITIVE_INFINITY)
     return yield* integrity(what)
   })
@@ -177,8 +177,8 @@ export function makeRemote(input: RemoteInput): Skill.Remote {
         // A static manifest change revokes consent as soon as it is listed; dynamic roots are re-read on load.
         const reply =
           entry.resources === "dynamic"
-            ? yield* command({ action: "read", ref })
-            : yield* command({ action: "observe", ref, observation: { entry: { ...entry, resources: entry.resources } } })
+            ? yield* command({ action: "read", ref, serverName: catalog.server, entry })
+            : yield* command({ action: "observe", ref, serverName: catalog.server, observation: { entry: { ...entry, resources: entry.resources } } })
         if (!approved(reply, id)) continue
         const autoinvoke = entry.frontmatter["autoinvoke"]
         result.push({
@@ -208,8 +208,8 @@ export function makeRemote(input: RemoteInput): Skill.Remote {
     if (!root) return yield* new Skill.LoadError({ message: "Remote skill is unavailable." })
     const reply =
       entry.resources === "dynamic"
-        ? yield* command({ action: "observe", ref: found.ref, observation: { entry: { ...entry, resources: "dynamic" }, skillMdBytes: root.bytes } })
-        : yield* command({ action: "observe", ref: found.ref, observation: { entry: { ...entry, resources: entry.resources } } })
+        ? yield* command({ action: "observe", ref: found.ref, serverName: found.server, observation: { entry: { ...entry, resources: "dynamic" }, skillMdBytes: root.bytes } })
+        : yield* command({ action: "observe", ref: found.ref, serverName: found.server, observation: { entry: { ...entry, resources: entry.resources } } })
     if (!approved(reply, id))
       return yield* new Skill.LoadError({ message: "Remote skill changed or is not approved; it needs the user's consent before use." })
     if (entry.resources !== "dynamic") {
@@ -243,7 +243,7 @@ export function makeRemote(input: RemoteInput): Skill.Remote {
       if (!found) return undefined
       const rest = file.replace(/^\/+/, "")
       if (rest !== "" && !rest.split("/").every(SkillDiscovery.isSafeSegment)) return undefined
-      const consent = yield* command({ action: "read", ref: found.ref })
+      const consent = yield* command({ action: "read", ref: found.ref, serverName: found.server })
       if (!approved(consent, id))
         return yield* new Skill.LoadError({ message: "Remote skill is not approved; it needs the user's consent before use." })
       const uri = directoryOf(found.entry) + rest.split("/").map(encodeURIComponent).join("/")

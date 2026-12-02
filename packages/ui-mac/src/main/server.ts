@@ -63,6 +63,8 @@ import { readCustomProviderRecords } from "./custom-provider-records"
 import { installedMcpDestinations } from "./packages-store/queries"
 import { packagesStore } from "./packages-store/service"
 import { createMcpSkillConsentHost } from "./mcp-skill-consent-host"
+import { createMcpRuntimeClient } from "./mcp-runtime-message"
+import type { McpRuntimeEvent } from "@opencode/util/codepuppy-mcp-runtime"
 import { buildCodePuppyModelConfig } from "./codepuppy-models"
 import { watchExplicitSources, writeEngineConfigForFork } from "./engine-explicit-config"
 import { pinAppliedCatalog } from "./codepuppy-live-allowlist"
@@ -239,8 +241,23 @@ export function pushCredentialsToSidecar(): void {
 // deny 走 warn —— 「工具把数据发到未授权目的地时失败且可见」的可见就在这一行。
 let egressProxySingleton: Promise<EgressProxyHandle> | undefined
 
+// #1886 r2(Option B):交互用引擎这一代的 MCP 运行面中继(任务卡、App 视图、动态技能预览);子进程退出即撤。
+let mcpRuntimeClient: ReturnType<typeof createMcpRuntimeClient> | undefined
+const mcpRuntimeListeners = new Set<(event: McpRuntimeEvent) => void>()
+/** The live interactive engine's MCP runtime relay, or undefined while no engine runs. */
+export function mcpRuntime() {
+  return mcpRuntimeClient
+}
+export function onMcpRuntimeChange(listener: (event: McpRuntimeEvent) => void): () => void {
+  mcpRuntimeListeners.add(listener)
+  return () => mcpRuntimeListeners.delete(listener)
+}
+
 // MCP 2026 §4.3 / §4.8:远端技能同意的 main 半边。一个 app 运行一份(观察修订号跨 sidecar 换代递增),同意行只在 packages.db。
-const skillConsents = createMcpSkillConsentHost(() => packagesStore())
+// 动态技能的根文件只能由引擎读:预览与重启后的复核都经上面的中继。
+export const mcpSkillConsents = createMcpSkillConsentHost(() => packagesStore(), {
+  readRoot: (ref) => mcpRuntimeClient?.request<Uint8Array | undefined>({ op: "skills.readRoot", ref }) ?? Promise.resolve(undefined),
+})
 function ensureEgressPolicyProxy(): Promise<EgressProxyHandle> {
   if (!egressProxySingleton) {
     const log = (record: EgressLogRecord) => {
@@ -1167,6 +1184,15 @@ export async function spawnLocalServer(
   let credentialPublication: ReturnType<typeof attachCredentialPublication> | undefined
   // SPEC-engine-config-fence BR-03(DESIGN-engine-config-fence §4.5):ext 的工具策略改写由 main 写进这一代 sidecar 环境算出的数据目录(ext 读的同一处),写完再回复
   const toolPolicyBaseDir = defaultPolicyBaseDir(engineStorage.data)
+  // #1886 r2:任务卡、App 视图只对交互用引擎;自动化那一代照样中继技能同意,但不接管界面。
+  const runtimeClient = createMcpRuntimeClient(
+    (message) => child.postMessage(message),
+    (event) => {
+      if (purpose !== "interactive") return
+      for (const listener of mcpRuntimeListeners) listener(event)
+    },
+  )
+  if (purpose === "interactive") mcpRuntimeClient = runtimeClient
   child.on("message", (message: unknown) => {
     if (message && typeof message === "object" && "type" in message) {
       if (message.type === "engine.heartbeat") { circuit?.heartbeat(purpose, generation, (message as { refusals?: unknown }).refusals); return }
@@ -1186,7 +1212,8 @@ export async function spawnLocalServer(
       }
     }
     if (pinnedFiles.receive(message)) return
-    if (skillConsents.receive(message, (reply) => child.postMessage(reply))) return
+    if (mcpSkillConsents.receive(message, (reply) => child.postMessage(reply))) return
+    if (runtimeClient.receive(message)) return
     if (connectorMain?.receive(message)) return
     if (documents?.receive(message, (reply) => child.postMessage(reply))) return
     if (packageSessions.receive(message)) return
@@ -1227,6 +1254,8 @@ export async function spawnLocalServer(
     pendingProxies.delete(message.revision)
   })
   child.once("exit", (code) => {
+    runtimeClient.close()
+    if (mcpRuntimeClient === runtimeClient) mcpRuntimeClient = undefined
     void pinnedFiles.dispose()
     connectorMain?.dispose()
     void documents?.dispose()

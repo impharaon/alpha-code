@@ -1195,3 +1195,6 @@ packages/ui-mac/scripts/release-prep.ts	alpha-code	1	external-anchor	GitHub 仓�
 packages/ui-mac/scripts/release-verify.ts	impharaon/alpha-code	2	external-anchor	#1855 已批准的发布仓库切换窗口;发布仓库标识是固定外部锚点,不改品牌词元
 packages/ui-mac/scripts/release-version.ts	alpha-code	3	external-anchor	GitHub 仓库名 alpha-code(consumer pin 的 consumer 字段值与说明),owner D3 未裁,不改
 packages/ui-mac/scripts/release-version.ts	alpha-platform	1	external-anchor	GitHub 仓库名 alpha-platform(cutover gate 的消费方说明),owner D3 未裁,不改
+docs/design/current/conversation-timeline/components.md	alpha-work	2	external-anchor	GitHub 仓库名 alpha-work(#1886 设计稿的出处指向协调仓的 frames/spec 路径),外部仓库标识,owner D3 未裁,不改
+docs/design/current/customization-center/components.md	alpha-work	2	external-anchor	GitHub 仓库名 alpha-work(#1886 设计稿的出处指向协调仓的 frames/spec 路径),外部仓库标识,owner D3 未裁,不改
+docs/design/current/session-workspace/components.md	alpha-work	2	external-anchor	GitHub 仓库名 alpha-work(#1886 设计稿的出处指向协调仓的 frames/spec 路径),外部仓库标识,owner D3 未裁,不改

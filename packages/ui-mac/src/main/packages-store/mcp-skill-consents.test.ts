@@ -10,7 +10,7 @@ const ref: RemoteSkillRef = { scope: { kind: "global" }, serverKey: "server-1", 
 function ledger() {
   const db = new DatabaseSync(":memory:")
   db.exec(PACKAGES_SCHEMA)
-  for (const step of PACKAGES_MIGRATIONS) db.exec(step)
+  for (const step of PACKAGES_MIGRATIONS) step(db)
   return db
 }
 function allow(db: DatabaseSync, sha: string, revision = 1, target = ref) {

@@ -25,7 +25,7 @@ const staticDigest = (value: McpSkill & { resources: SkillFile[] }) =>
 function ledger() {
   const db = new DatabaseSync(":memory:")
   db.exec(PACKAGES_SCHEMA)
-  for (const step of PACKAGES_MIGRATIONS) db.exec(step)
+  for (const step of PACKAGES_MIGRATIONS) step(db)
   const store: SkillConsentStore = { read: (fn) => fn(db), write: async (fn) => fn(db) }
   return { db, store }
 }

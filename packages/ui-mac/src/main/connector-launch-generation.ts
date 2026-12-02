@@ -15,8 +15,10 @@ import { connectorRuntimeDependencyReader, hostProgramEnvironment, installedConn
  * gets no descriptor, so its package runners keep their declared commands.
  * #1882 R-04: reads only this generation's resolved resources. Source-only resources carry no generated descriptor, so it never
  * probes native/*\/build; a missing Office declaration publishes an empty declaration table instead of reading a missing tools.json.
+ * #1891: the fence runs this Node launcher for every sandboxed Node child, so the authority is handed out only after resolveAssets
+ * verified every bundled byte (and expanded archives); required resources refuse the fork, a dev tree runs without launchers.
  */
-export function forkLauncherAuthority(input: {
+export async function forkLauncherAuthority(input: {
   userData: string
   resources: DesktopResources
   /** packaged / explicit fixture: a missing or unreadable bundle or declaration is a failure, not the dev "not built" line. */
@@ -38,10 +40,19 @@ export function forkLauncherAuthority(input: {
     input.log(`connector launchers are not built in this dev tree (${bundleDirectory}); package runners keep their declared commands`)
     return undefined
   }
-  return createLauncherAssetAuthority({
+  const authority = createLauncherAssetAuthority({
     bundleDirectory, userData: input.userData, platform, bundle, pins: input.pins, packageManagerEnv: input.packageManagerEnv,
     declarations: readOfficeDeclarations(input.resources.officeMcpManifest, input.required, input.log),
   })
+  try {
+    await authority.resolveAssets()
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    if (input.required) throw new Error(`bundled connector launchers failed verification: ${detail}`)
+    input.log(`connector launchers failed verification in this dev tree (${detail}); package runners keep their declared commands`)
+    return undefined
+  }
+  return authority
 }
 
 type OfficeDeclarations = Parameters<typeof createLauncherAssetAuthority>[0]["declarations"]
@@ -59,7 +70,7 @@ function readOfficeDeclarations(manifest: string | undefined, required: boolean,
 /** Main's end of §4.7 for one generation, bound to the launcher authority, the current projection and the installed declarations. */
 export function openConnectorLaunchMain(input: {
   sidecarGeneration: string
-  authority: NonNullable<ReturnType<typeof forkLauncherAuthority>>
+  authority: NonNullable<Awaited<ReturnType<typeof forkLauncherAuthority>>>
   launches: Pick<ReturnType<typeof createConnectorLaunchState>, "changed">
   /** The policy proxy port of this generation; undefined where no proxy runs (no attribution, the inherited environment). */
   proxyPort: number | undefined

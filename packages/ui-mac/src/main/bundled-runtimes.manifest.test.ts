@@ -131,7 +131,7 @@ test("mappings come from the manifest, with declared and nested node_modules roo
   expect(find("skills/")?.filter).toBeUndefined()
   expect(find("pinned-files.json")?.from).toBe("resources/pinned-files.json")
   expect(find("codepuppy-fence/")).toBeDefined()
-  expect(asarUnpack).toEqual(["out/main/chunks/assets/**"])
+  expect(asarUnpack).toEqual(["out/main/chunks/assets/**", "out/main/execution-file-worker.js"])
 
   const windows = bundledResourceMappings({ manifest: bundledRuntimes, target: win, packageDir: dir }).extraResources
   expect(windows.find((mapping) => mapping.to === "office-runtime/")?.from).toBe("native/office-runtime/build/win32-x64/")
@@ -170,6 +170,28 @@ test("pack stages reject a missing required file and a required file the runtime
     resources: [resource({ id: "r", source: "build", destination: "r" }), resource({ id: "s", source: "other", destination: "r" })],
   }
   await expect(verifyBundledRuntimes({ manifest: overlap, target: mac, stage: "beforePack", packageDir: dir })).rejects.toThrow("both ship r/entry.js")
+})
+
+// #1891: the bundled Node launcher runs the unpacked file worker and resolves nothing inside app.asar.
+test("a node entry is unpacked as a single file and may import Node builtins only", async () => {
+  const dir = temp()
+  const resourcesDir = join(dir, "Resources")
+  const worker = "out/main/worker.js"
+  const manifest: BundledRuntimeManifest = {
+    builds: [],
+    resources: [resource({ id: "w", source: worker, destination: worker, placement: "asarUnpack", checks: [{ stage: "afterPack", check: "node-entry" }] })],
+  }
+  write(join(dir, worker), "import fs from \"node:fs\"\n")
+  expect(bundledResourceMappings({ manifest, target: mac, packageDir: dir }).asarUnpack).toEqual([worker])
+  const unpacked = join(resourcesDir, "app.asar.unpacked", worker)
+  await expect(verifyBundledRuntimes({ manifest, target: mac, stage: "afterPack", packageDir: dir, resourcesDir })).rejects.toThrow("missing at afterPack")
+  // The pre-#1891 worker: a shared chunk and a package that only exist inside app.asar.
+  write(unpacked, 'import { Effect } from "effect"\nimport { F } from "./chunks/protocol-x.js"\nconst t = await import("tldts")\n')
+  await expect(verifyBundledRuntimes({ manifest, target: mac, stage: "afterPack", packageDir: dir, resourcesDir })).rejects.toThrow(
+    "imports outside Node builtins at afterPack: effect, ./chunks/protocol-x.js, tldts",
+  )
+  write(unpacked, 'import __cjs_mod__ from "node:module";\nimport path, { join } from "path";\nimport { spawn } from "child_process"\n')
+  await verifyBundledRuntimes({ manifest, target: mac, stage: "afterPack", packageDir: dir, resourcesDir })
 })
 
 test("the packaged video inventory drops only what the runtime filter excluded", async () => {

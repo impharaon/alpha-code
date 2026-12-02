@@ -8,8 +8,8 @@ export default defineConfig({
     entrypoints: {
       "document-quality-host": "scripts/document-quality/host.ts",
       sidecar: "src/main/sidecar.ts",
-      "execution-file-worker": "src/main/execution-file-worker.ts",
     },
+    nodeEntrypoints: { "execution-file-worker": "src/main/execution-file-worker.ts" },
     outDirectory: "out/document-quality",
     engine: { kind: "built-engine" },
   }),

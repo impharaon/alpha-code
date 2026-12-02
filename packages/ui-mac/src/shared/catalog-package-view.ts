@@ -59,4 +59,5 @@ export type CatalogPackageViewV1 = {
     version: string
   }
   cloud?: CloudBehaviorV1 | CloudPipelineBehavior
+  cloudEntries?: Array<{ id: string; behavior: CloudBehaviorV1 | CloudPipelineBehavior }>
 }

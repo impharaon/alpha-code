@@ -6,7 +6,8 @@
 //   · node-config      — a plain Node (not Bun) process loads the real electron.vite.config.ts through electron-vite's
 //                        public loadConfigFromFile; no build, no download.
 //   · unsigned-package — PR: `bun run build` then `package:mac --dir --publish never` with Developer ID signing and
-//                        notarization isolated away, inside a clean-tree invariant (porcelain empty before and after).
+//                        notarization isolated away, inside a clean-tree invariant (porcelain empty before and after);
+//                        then the packaged app's fenced Node runtime (#1891) under its baked-in runAsNode fuse.
 //   · signed-fence     — nightly: the packaged S9 Plan B fence harness under CODEPUPPY_TEST_SIGNED_FENCE=1.
 //   · notarization     — nightly: the signed, notarized production package, then stapler/codesign verification.
 // A missing Mac / signing identity / notary credential is a named skip, never a pass; once present, a failure is red.
@@ -111,6 +112,13 @@ function unsignedPackage(packageDir: string): PackagingGateResult {
     withCleanTree(packageDir, () => {
       run(packageDir, ["bun", "run", "build"], env)
       run(packageDir, ["bun", "run", "package:mac", "--dir", "--publish", "never"], env)
+      const app = packagedApp(packageDir)
+      if (!app) throw new PackagingGateError("command-failed", "package:mac produced no .app under dist/")
+      // #1891: with runAsNode off, the sidecar's fence must run the bundled Node on the unpacked file worker.
+      run(packageDir, ["bun", "test", "./src/main/execution-spawn-floor.test.ts", "-t", "packaged app"], {
+        ...process.env,
+        CODEPUPPY_TEST_PACKAGED_APP: app,
+      })
     })
     return { step: "unsigned-package", status: "passed", artifact: packagedApp(packageDir) }
   } catch (error) {

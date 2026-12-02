@@ -6,10 +6,12 @@ import { engineGlobalConfigDirectory } from "./engine-paths"
 // harness 与 process-fence-wiring.test.ts 同形:mock electron / logging,假子进程记录线上消息。
 import { afterEach, beforeEach, expect, mock, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { mockElectron } from "../../test-component/electron-mock"
+import { writeLauncherFixture } from "../../test-component/connector-launcher-fixture"
+import { hostLauncherPlatform, launcherEntries } from "./connector-launchers"
 import type { CodePuppySidecarOutbound } from "./codepuppy-sidecar-messages"
 
 const appEvents = new EventEmitter()
@@ -233,6 +235,42 @@ test("#1565 / #1698: fork 的启动文档带 paths.officeMcpManifest,引擎据�
   }
   await result.listener.stop()
   rmSync(packageDir, { recursive: true, force: true })
+})
+
+// #1891: the fence runs the bundled Node for every sandboxed Node child. Production spawnLocalServer verifies the launcher bytes
+// before the document carries them: in required resources a tampered Node refuses the fork, the verified one reaches the sidecar.
+test.skipIf(!hostLauncherPlatform())("#1891: a tampered bundled Node in required resources refuses the fork; the verified one reaches the sidecar", async () => {
+  const resourcesRoot = mkdtempSync(join(tmpdir(), "codepuppy-sidecar-launchers-"))
+  await writeLauncherFixture(resourcesRoot, hostLauncherPlatform()!)
+  mkdirSync(join(resourcesRoot, "office-mcp"), { recursive: true })
+  copyFileSync(join(import.meta.dir, "fixtures", "office-mcp", "tools.json"), join(resourcesRoot, "office-mcp", "tools.json"))
+  const node = join(resourcesRoot, "connector-launchers", launcherEntries(hostLauncherPlatform()!).node)
+  const spawn = (child: RecordingChild, forks: { count: number }) => {
+    creditDanglingSweepForSpawn()
+    return spawnLocalServer("127.0.0.1", 4395, "password", {
+      userDataPath,
+      resources: { kind: "fixture", resourcesRoot },
+      healthCheck: async () => true,
+      fork: (() => (forks.count++, child)) as unknown as typeof import("electron").utilityProcess.fork,
+      egressProxy: async () => ({ port: 4433 }),
+      planFence: () => ({ profile: "(version 1)\n(allow default)\n(deny file-write*)\n", addonPath: "/x/codepuppy_fence.node" }),
+    })
+  }
+  try {
+    const verified = new RecordingChild()
+    const result = await spawn(verified, { count: 0 })
+    await result.health.wait
+    const start = verified.wire.find((message) => (message as { type?: unknown }).type === "start") as { bootstrap: { launchers?: { node: string } } }
+    expect(start.bootstrap.launchers?.node).toBe(realpathSync(node))
+    await result.listener.stop()
+
+    appendFileSync(node, "tampered")
+    const forks = { count: 0 }
+    await expect(spawn(new RecordingChild(), forks)).rejects.toThrow("bundled connector launchers failed verification: launcher content mismatch")
+    expect(forks.count).toBe(0)
+  } finally {
+    rmSync(resourcesRoot, { recursive: true, force: true })
+  }
 })
 
 // #1760 Q2 + launch state: the fork's document carries main's own generation, and this generation's connector-launch projection is

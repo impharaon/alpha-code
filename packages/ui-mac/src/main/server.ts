@@ -54,7 +54,8 @@ import { tryGetCodePuppyEnvironment } from "./codepuppy-environment"
 import { buildCodePuppyBootstrap, usableExportedPaths } from "./codepuppy-bootstrap-build"
 import { exportedFlag } from "@opencode/util/codepuppy-bootstrap"
 import { resourcesRoot } from "./runtime-resources"
-import { desktopResourcesRequired, resolveDesktopResources, type DesktopResourceSource, type DesktopResources } from "../shared/desktop-resources"
+import { desktopResourcesRequired, type DesktopResourceSource, type DesktopResources } from "../shared/desktop-resources"
+import { defaultDesktopResourceSource, forkDesktopResources } from "./fork-desktop-resources"
 import { syncSecretFiles } from "./codepuppy-secret-files"
 import { buildCredentialTable, mainCredentialLayout } from "./codepuppy-credential-table"
 import { answerCredentialsMessage, attachCredentialPublication, type CredentialsMessage } from "./sidecar-credentials"
@@ -563,33 +564,6 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
   return { ...plan, revise: (granted) => makePlan([...protectedInstallations, ...helperProtection, ...runtimeProtection], userLocations.rules, granted), fixedWritable: userLocations.rules, eligibility: locationInput.eligibility, homebrewInstallations: installations, cacheEnv: projected.cacheEnv, refreshGoEnvironment, cancelGoQuery: () => cancellation.abort() }
 }
 
-/** #1882 R-04:`CODEPUPPY_TEST_BUILD_OUTPUTS` 只接受 0|1;未设 = 不是普通测试(真实 dev / packaged 照常)。 */
-export function testBuildOutputsFlag(env: NodeJS.ProcessEnv = process.env): boolean | undefined {
-  const raw = env.CODEPUPPY_TEST_BUILD_OUTPUTS
-  if (raw === undefined) return undefined
-  if (raw !== "0" && raw !== "1") throw new Error(`CODEPUPPY_TEST_BUILD_OUTPUTS must be 0 or 1, got ${JSON.stringify(raw)}`)
-  return raw === "1"
-}
-
-/** #1882 R-04:省略 options.resources 时的默认来源(只由显式状态决定,不探测目录)。 */
-export function defaultDesktopResourceSource(input: { packaged: boolean; env?: NodeJS.ProcessEnv }): DesktopResourceSource {
-  if (input.packaged) return { kind: "packaged", resourcesRoot: resourcesRoot() }
-  const packageDir = dirname(resourcesRoot())
-  return testBuildOutputsFlag(input.env) === false ? { kind: "source-only", packageDir } : { kind: "development-build", packageDir }
-}
-
-/** This generation's resources, under the root's realpath (the write policy compares realpaths); a dev tree that has not
- *  assembled yet keeps the literal path and its assets are simply absent. */
-function forkDesktopResources(source: DesktopResourceSource): DesktopResources {
-  const target = process.platform === "win32" ? { platform: "win32" as const, arch: "x64" as const } : { platform: "darwin" as const, arch: "arm64" as const }
-  const resolved = resolveDesktopResources({ source, target })
-  if (!existsSync(resolved.resourcesRoot)) return resolved
-  const root = realpathSync(resolved.resourcesRoot)
-  if (source.kind === "source-only") return { resourcesRoot: root }
-  // Same packaged layout under the real root.
-  return resolveDesktopResources({ source: { kind: "fixture", resourcesRoot: root }, target })
-}
-
 /**
  * #1761 §4.8: a build without document resources still starts; the document tool then reports the missing projection. Packaging
  * already refuses a package without them (afterPack), so at run time this is a dev tree whose assets were not built: an info line.
@@ -910,7 +884,8 @@ export async function spawnLocalServer(
   // #1882 R-04:documents / launchers / Office 声明与本代其余资源读取共用这一次解析。
   const resourceSource = options.resources ?? defaultDesktopResourceSource({ packaged: electronNs.app.isPackaged })
   const resources = forkDesktopResources(resourceSource)
-  const launcher = forkLauncherAuthority({
+  // #1891: verified before the document carries it — the fence runs this Node for every sandboxed Node child.
+  const launcher = await forkLauncherAuthority({
     userData: realpathSync(options.userDataPath),
     resources,
     required: desktopResourcesRequired(resourceSource),

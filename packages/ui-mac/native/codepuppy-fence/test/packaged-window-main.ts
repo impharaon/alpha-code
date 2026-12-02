@@ -46,7 +46,7 @@ import { getPlannedFireAt, isAutomationRunning, startAutomationScheduler } from 
 import { AUTOMATION_PROFILES } from "@opencode/schema/codepuppy-unattended"
 import { createDeepLinkQueue, trackRendererLifecycle } from "../../../src/main/deep-link-queue"
 import { unattendedRuns } from "../../../src/main/codepuppy-unattended"
-import { parseUnattendedAck } from "../../../src/main/codepuppy-sidecar-messages"
+import { buildNativeFileSyncReply, parseNativeFileSync, parseUnattendedAck } from "../../../src/main/codepuppy-sidecar-messages"
 import type { WriteApprovalKind } from "../../../src/shared/directory-write-approval"
 // R-06:wire 形状只认 sidecar 的协议属主 —— 修订字段改了而这里没跟,PR typecheck 即红。
 import type { FenceRevisionAck, FenceRevisionCommand, SidecarControlMessage, SidecarMessage } from "../../../src/main/sidecar-protocol"
@@ -89,6 +89,10 @@ const env = initCodePuppyEnvironment({
   baseRoot: join(root, "state"),
   homeDir: home,
 })
+// Environment selection is pure (codepuppy-environment.ts); production main's first engine writes create U/state/engine because U is
+// also the engine's userData. Here the engine writes under engineData, so this root is made the way the layer owner would — the ext
+// refuses to activate on a global root whose identity it cannot confirm (#1875 layout).
+mkdirSync(env.mutableRoot, { recursive: true, mode: 0o700 })
 const truthPath = join(userData, "workspace-truth.json")
 writeWorkspaceTruth(truthPath, [A], { writeLayerFile })
 const eligibility = {
@@ -349,7 +353,14 @@ async function run() {
     userDataPath: engineData,
     codepuppySidecar: {
       attach: (post) => unattendedRuns.attach(post),
-      receive: (message) => {
+      receive: (message, post) => {
+        // The engine's first configuration load waits on main's native-source sync (#1825, 20 s without a reply — past the
+        // sidecar's 15 s ext-ready deadline). This test host has no native-source bindings: production's answer for one (hub-view.ts).
+        const sync = parseNativeFileSync(message)
+        if (sync) {
+          post(buildNativeFileSyncReply(sync.id, { code: "unavailable", message: "native source bindings are unavailable in this host" }))
+          return true
+        }
         const ack = parseUnattendedAck(message)
         if (!ack) return false
         unattendedRuns.acknowledge(ack)

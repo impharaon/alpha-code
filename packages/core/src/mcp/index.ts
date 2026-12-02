@@ -20,6 +20,7 @@ import {
   FiberSet,
   Latch,
   Layer,
+  Option,
   Schema,
   Scope,
   Semaphore,
@@ -42,6 +43,9 @@ import type { McpClient } from "./client.js"
 import { McpConnection } from "./connection.js"
 import { McpPool } from "./pool.js"
 import { McpResources } from "./resources.js"
+import { McpSkills } from "./skills.js" // codepuppy(#1885)
+import { Skill } from "../skill.js" // codepuppy(#1885)
+import type { McpSkill } from "@opencode/util/codepuppy-skill-consent" // codepuppy(#1885)
 // codepuppy(#1563, #1564, #1565, ADR-041) ── Code Puppy's startup rules, named causes, bundled declarations, refused name collisions.
 import { readFileSync } from "node:fs"
 import { withFailureCode } from "@opencode/schema/codepuppy-net-failure"
@@ -1058,6 +1062,74 @@ export const layer = (options?: Options) =>
         notify: () => State.reconcile(root, fork, () => reconcileLock.withPermit(reconcile())),
       })
 
+      // codepuppy(#1885): Skills over MCP. Directories hold metadata only and honour the server's ttlMs.
+      const skillDirectories = new WeakMap<McpClient.Connection, { readonly expires: number; readonly skills: McpSkill[] }>()
+      const listSkills = Effect.fnUntraced(function* (client: McpClient.Connection) {
+        const cached = skillDirectories.get(client)
+        if (cached && cached.expires > Date.now()) return cached.skills
+        const skills: McpSkill[] = []
+        let cursor: string | undefined
+        let ttlMs = Number.MAX_SAFE_INTEGER
+        do {
+          const page = yield* client.listSkills({ cursor })
+          skills.push(...page.skills)
+          ttlMs = Math.min(ttlMs, page.ttlMs)
+          cursor = page.nextCursor
+        } while (cursor !== undefined)
+        skillDirectories.set(client, { expires: Date.now() + ttlMs, skills })
+        return skills
+      })
+      const skillServerKey = Effect.fnUntraced(function* (entry: ServerEntry) {
+        if (entry.config.type !== "remote")
+          return McpSkills.serverKey(["local", entry.config.command, entry.config.cwd ?? null, location.directory])
+        const credential = yield* selectCredential(entry).pipe(Effect.orElseSucceed(() => undefined))
+        return McpSkills.serverKey(["remote", entry.config.url, credential?.id ?? null])
+      })
+      const skillTarget = (server: string) =>
+        connected(ServerName.make(server)).pipe(
+          Effect.mapError((error) => new Error(error.message)),
+          Effect.flatMap((target) =>
+            target.client?.supportsSkills
+              ? Effect.succeed({ ...target, client: target.client })
+              : Effect.fail(new Error(unavailable(ServerName.make(server), target.entry.status))),
+          ),
+        )
+      const remoteSkills = McpSkills.makeRemote({
+        scope: { kind: "project", projectKey: location.project.canonical },
+        catalogs: () =>
+          Effect.forEach(
+            Array.from(entries),
+            ([name, entry]) => {
+              const client = entry.connection.client
+              if (!client?.supportsSkills) return Effect.succeed([])
+              return Effect.all({ skills: listSkills(client), serverKey: skillServerKey(entry) }).pipe(
+                Effect.map(({ skills, serverKey }) => [{ server: name, serverKey, skills }]),
+                Effect.orElseSucceed(() => []),
+              )
+            },
+            { concurrency: "unbounded" },
+          ).pipe(Effect.map((catalogs) => catalogs.flat())),
+        getSkill: (server, uri) =>
+          skillTarget(server).pipe(
+            Effect.flatMap((target) =>
+              target.entry.connection.recovering(target.client, (connection) => connection.getSkill({ uri })),
+            ),
+            Effect.map((result) => result.skill),
+          ),
+        read: (server, uri) =>
+          skillTarget(server).pipe(
+            Effect.flatMap((target) =>
+              target.entry.connection.recovering(target.client, (connection) => connection.readResource({ uri, refresh: true })),
+            ),
+            Effect.map((result) => {
+              const part = result?.contents.find((item) => item.uri === uri) ?? result?.contents[0]
+              return part && McpSkills.contentBytes(part)
+            }),
+          ),
+      })
+      const skillRegistry = yield* Effect.serviceOption(Skill.Service)
+      if (Option.isSome(skillRegistry)) yield* skillRegistry.value.bindRemote(remoteSkills)
+
       return Service.of({
         transform: state.transform,
         reload: state.reload,
@@ -1352,6 +1424,7 @@ export function configured(options?: Options) {
       Credential.node,
       httpFetch,
       McpPool.node,
+      Skill.node, // codepuppy(#1885): remote skills bind into the skill registry
     ],
   })
 }

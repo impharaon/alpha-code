@@ -3,8 +3,9 @@ export * as Skill from "./skill.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
 import path from "path"
-import { Context, Effect, Layer, Types } from "effect"
+import { Context, Effect, Layer, Schema, Types } from "effect"
 import { Skill } from "@opencode/schema/skill"
+import type { SkillDescriptor, SkillFileRead } from "@opencode/util/codepuppy-skill-consent"
 import { Bus } from "./bus.js"
 import { Permission } from "./permission.js"
 import { State } from "./state.js"
@@ -106,10 +107,48 @@ export type Editor = {
   remove: (id: string) => void
 }
 
+export type Descriptor = SkillDescriptor
+export type FileRead = SkillFileRead
+
+/** A remote skill could not be loaded; the message is safe to show the model. */
+export class LoadError extends Schema.TaggedError<LoadError>()("Skill.LoadError", {
+  message: Schema.String,
+}) {}
+
+/** Remote skills (Skills over MCP): listed without bodies, loaded and read only on demand (§4.3). */
+export interface Remote {
+  readonly descriptors: () => Effect.Effect<Descriptor[]>
+  readonly load: (id: ID) => Effect.Effect<Info | undefined, LoadError>
+  readonly readFile: (id: ID, path: string) => Effect.Effect<FileRead | undefined, LoadError>
+}
+
+/** Directory pages returned by `query`; paging never drops skills from the full set. */
+export const QUERY_PAGE_SIZE = 50
+
+export const describeLocal = (skill: Info): Descriptor => ({
+  id: skill.id,
+  name: skill.name,
+  ...(skill.description === undefined ? {} : { description: skill.description }),
+  ...(skill.autoinvoke === undefined ? {} : { autoinvoke: skill.autoinvoke }),
+  origin: { kind: "local" },
+})
+
 export interface Interface extends State.Transformable<Editor> {
   readonly get: (id: ID) => Effect.Effect<Info | undefined>
   readonly files: (id: ID) => Effect.Effect<ReadonlyMap<string, string> | undefined>
   readonly list: () => Effect.Effect<Info[]>
+  // codepuppy(#1885): the descriptor and lazy-load surface for Skills over MCP (§4.3).
+  /** Local and remote skills without their bodies, sorted by ID. */
+  readonly descriptors: () => Effect.Effect<Descriptor[]>
+  readonly describe: (id: ID) => Effect.Effect<Descriptor | undefined>
+  /** Like `get`, but also activates a consented remote skill, re-verifying it first. */
+  readonly load: (id: ID) => Effect.Effect<Info | undefined, LoadError>
+  readonly readFile: (id: ID, path: string) => Effect.Effect<FileRead | undefined, LoadError>
+  readonly query: (input: {
+    readonly query?: string | undefined
+    readonly cursor?: string | undefined
+  }) => Effect.Effect<{ skills: Descriptor[]; nextCursor?: string }>
+  readonly bindRemote: (remote: Remote) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Skill") {}
@@ -160,7 +199,52 @@ const layer = Layer.effect(
       ),
     })
 
+    let remote: Remote | undefined
+    const descriptors = Effect.fn("Skill.descriptors")(function* () {
+      const local = Array.from(state.get().skills.values()).map(describeLocal)
+      const remoteDescriptors = remote ? yield* remote.descriptors() : []
+      const seen = new Set(local.map((skill) => skill.id))
+      return [...local, ...remoteDescriptors.filter((skill) => !seen.has(skill.id))].toSorted((a, b) =>
+        Buffer.compare(Buffer.from(a.id, "utf8"), Buffer.from(b.id, "utf8")),
+      )
+    })
+
     return Service.of({
+      descriptors,
+      describe: Effect.fn("Skill.describe")(function* (id) {
+        const local = state.get().skills.get(id)
+        if (local) return describeLocal(local)
+        return (yield* descriptors()).find((skill) => skill.id === id)
+      }),
+      load: Effect.fn("Skill.load")(function* (id) {
+        const local = state.get().skills.get(id)
+        if (local || !remote) return local
+        return yield* remote.load(id)
+      }),
+      readFile: Effect.fn("Skill.readFile")(function* (id, file) {
+        if (state.get().skills.has(id) || !remote) return undefined
+        return yield* remote.readFile(id, file)
+      }),
+      query: Effect.fn("Skill.query")(function* (input) {
+        const needle = input.query?.trim().toLowerCase()
+        const matched = (yield* descriptors()).filter(
+          (skill) =>
+            !needle ||
+            skill.id.toLowerCase().includes(needle) ||
+            skill.name.toLowerCase().includes(needle) ||
+            (skill.description ?? "").toLowerCase().includes(needle),
+        )
+        const start = input.cursor && /^\d+$/.test(input.cursor) ? Number(input.cursor) : 0
+        const end = start + QUERY_PAGE_SIZE
+        return {
+          skills: matched.slice(start, end),
+          ...(end < matched.length ? { nextCursor: String(end) } : {}),
+        }
+      }),
+      bindRemote: (next) =>
+        Effect.sync(() => {
+          remote = next
+        }),
       transform: state.transform,
       reload: state.reload,
       get: Effect.fn("Skill.get")(function* (id) {

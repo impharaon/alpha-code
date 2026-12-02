@@ -2,7 +2,7 @@ export * as SessionContext from "./context.js"
 
 import { Model } from "../model.js"
 import { Permission } from "../permission.js"
-import { Context, Effect, Layer } from "effect"
+import { Context, Effect, Layer, Option } from "effect"
 import { Agent } from "../agent.js"
 import { CodeModeInstructions } from "../codemode/instructions.js"
 import { Database } from "../database/database.js"
@@ -16,6 +16,7 @@ import { McpTool } from "../tool/mcp.js"
 import { ReferenceInstructions } from "../reference/instructions.js"
 import { SkillInstructions } from "../skill/instructions.js"
 import { Tool } from "../tool.js"
+import { Token } from "../util/token.js"
 import { AgentNotFoundError } from "./error.js"
 import { SessionHistory } from "./history.js"
 import { InstructionEntry } from "./instruction-entry.js"
@@ -134,18 +135,37 @@ const layer = Layer.effect(
       if (!agent.info) return yield* new AgentNotFoundError({ sessionID: session.id, agent: session.agent ?? agent.id })
       // Session permissions narrow discovery the same way they narrow the tool snapshot.
       const permissions = Permission.merge(agent.info.permissions, (session.permissions ?? []).filter((rule) => rule.effect === "deny")) // codepuppy(I-13 L2): only the session row's deny entries narrow a request (DESIGN-engine-config-fence D16)
-      const loaded = yield* Effect.all(
+      const fixed = yield* Effect.all(
         {
           tools: registry.snapshot(permissions),
           builtins: builtins.load(),
           discovery: discovery.load(),
-          skills: skillInstructions.load(permissions),
           references: referenceInstructions.load(),
           mcp: mcpInstructions.load(permissions),
           entries: entries.load(sessionID),
+          model: resolveModel(session).pipe(Effect.option),
         },
         { concurrency: "unbounded" },
       )
+      // codepuppy(#1885): the skill index budget comes from this epoch's model window, fixed instructions and output
+      // reserve only (§4.3, R-B); the date, environment and Session entries are left out so a new turn keeps it.
+      const budget = yield* Option.match(fixed.model, {
+        onNone: () => Effect.succeed(undefined),
+        onSome: (model) =>
+          fixedInstructionTokens([
+            CodeModeInstructions.make(fixed.tools.codeModeCatalog),
+            fixed.mcp,
+            fixed.references,
+            fixed.discovery,
+          ]).pipe(
+            Effect.map((tokens) => ({
+              contextWindowTokens: model.limit.context,
+              fixedInstructionTokens: tokens,
+              reservedOutputTokens: model.limit.output,
+            })),
+          ),
+      })
+      const loaded = { ...fixed, skills: yield* skillInstructions.load(permissions, budget) }
       return {
         session,
         agent: { ...agent, info: agent.info },
@@ -186,6 +206,20 @@ const layer = Layer.effect(
     return Service.of({ select, load, resolveModel, selectTitle, request })
   }),
 )
+
+const fixedInstructionTokens = (lists: ReadonlyArray<Instructions.List>) => {
+  const list = Instructions.combine(lists)
+  return Instructions.read(list).pipe(
+    Effect.map((observed) => {
+      const values = Object.fromEntries(
+        observed.flatMap((item) =>
+          item.value === Instructions.unavailable || item.value === Instructions.removed ? [] : [[item.key, item.value]],
+        ),
+      )
+      return Token.estimate(Instructions.join(Instructions.renderInitial(list, values)))
+    }),
+  )
+}
 
 /** Variant IDs that minimize reasoning output, in preference order. */
 const MINIMAL_REASONING_VARIANTS = ["none", "minimal", "low"].map((id) => Model.VariantID.make(id))

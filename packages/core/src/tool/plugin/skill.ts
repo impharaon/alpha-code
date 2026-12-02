@@ -9,20 +9,41 @@ import { Permission } from "../../permission.js"
 
 export const name = "skill"
 
+// codepuppy(#1885): one skill tool, two typed actions; `list` pages the full directory, including skills the index omits.
 export const Input = Schema.Struct({
-  id: Skill.ID.annotate({ description: "The ID of an available skill or a skill explicitly referenced by the user" }),
+  action: Schema.optional(Schema.Literals(["list", "load"])).annotate({
+    description: 'Defaults to "load". Use "list" to discover skills, including those omitted from the skill index.',
+  }),
+  id: Schema.optional(
+    Skill.ID.annotate({ description: 'For "load": the ID of an available skill or a skill explicitly referenced by the user' }),
+  ),
+  query: Schema.optional(Schema.String.annotate({ description: 'For "list": text to match against skill IDs, names and descriptions' })),
+  cursor: Schema.optional(Schema.String.annotate({ description: 'For "list": the nextCursor of a previous page' })),
 })
 
-export const Output = Schema.Struct({
+const LoadOutput = Schema.Struct({
   name: Skill.Name,
   directory: Schema.String,
   output: Schema.String,
 })
+const ListOutput = Schema.Struct({
+  skills: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String, description: Schema.optional(Schema.String) })),
+  nextCursor: Schema.optional(Schema.String),
+})
+export const Output = Schema.Union([LoadOutput, ListOutput])
 export const description = [
   "Load a specialized skill's instructions and resources into the current conversation when the task at hand matches its description.",
   "",
   "The skill ID must match an available skill or a skill explicitly referenced by the user.",
+  'Use action "list" to discover available skills, including those omitted from the skill index.',
 ].join("\n")
+
+const listText = (page: typeof ListOutput.Type) =>
+  [
+    ...page.skills.map((skill) => `- ${skill.id}: ${skill.name}${skill.description ? ` — ${skill.description}` : ""}`),
+    ...(page.skills.length === 0 ? ["No skills match."] : []),
+    ...(page.nextCursor === undefined ? [] : [`More skills are available; continue with cursor "${page.nextCursor}".`]),
+  ].join("\n")
 
 export const toModelOutput = Skill.toModelOutput
 
@@ -45,25 +66,34 @@ export const Plugin = {
           output: Output,
           execute: (input, context) =>
             Effect.gen(function* () {
-              const skill = yield* skills.get(input.id)
-              if (!skill) return yield* unableToLoad(input.id)
-              return yield* Effect.gen(function* () {
-                yield* permission.assert({
-                  action: name,
-                  resources: [skill.id],
-                  save: [skill.id],
-                  ...Permission.invocation(context),
-                })
+              if (input.action === "list") {
+                const page = yield* skills.query({ query: input.query, cursor: input.cursor })
+                // Loading still asks `skill` permission per ID, exactly as for indexed skills.
+                const listed = {
+                  skills: page.skills.map((skill) => ({
+                    id: skill.id,
+                    name: skill.name,
+                    ...(skill.description === undefined ? {} : { description: skill.description }),
+                  })),
+                  ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }),
+                }
+                return { output: listed, content: listText(listed), metadata: {} }
+              }
+              const id = input.id
+              if (!id) return yield* new ToolFailure({ message: 'The skill ID is required for action "load"' })
+              // Permission comes before a remote skill is fetched; only a known skill asks.
+              if (!(yield* skills.describe(id))) return yield* unableToLoad(id)
+              yield* permission
+                .assert({ action: name, resources: [id], save: [id], ...Permission.invocation(context) })
+                .pipe(Effect.mapError((error) => unableToLoad(id, error)))
+              const skill = yield* skills.load(id).pipe(Effect.mapError((error) => new ToolFailure({ message: error.message, error })))
+              if (!skill) return yield* unableToLoad(id)
+              const output = yield* Effect.gen(function* () {
                 const files = yield* skills.files(skill.id)
                 return { name: skill.name, ...(yield* Skill.prepare(fs, skill, files)) }
-              }).pipe(Effect.mapError((error) => unableToLoad(input.id, error)))
-            }).pipe(
-              Effect.map((output) => ({
-                output,
-                content: output.output,
-                metadata: { name: output.name, directory: output.directory },
-              })),
-            ),
+              }).pipe(Effect.mapError((error) => unableToLoad(id, error)))
+              return { output, content: output.output, metadata: { name: output.name, directory: output.directory } }
+            }),
         }),
       )
       .pipe(Effect.orDie)

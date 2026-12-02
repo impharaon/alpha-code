@@ -41,7 +41,7 @@ const manual = Skill.Info.make({
 
 const layer = (list: () => Skill.Info[]) =>
   AppNodeBuilder.build(SkillInstructions.node, [
-    Skill.node.replace(Layer.mock(Skill.Service, { list: () => Effect.succeed(list()) })),
+    Skill.node.replace(Layer.mock(Skill.Service, { descriptors: () => Effect.succeed(list().map(Skill.describeLocal)) })),
   ])
 
 describe("SkillInstructions", () => {
@@ -67,20 +67,23 @@ describe("SkillInstructions", () => {
           "    <description>Build applications with Effect</description>",
           "  </skill>",
           "</available_skills>",
+          SkillInstructions.HINT,
         ].join("\n"),
       )
       expect(initialized.text).not.toContain("manual")
 
+      // codepuppy(#1885): the index is a snapshot that is always present; an empty one is not a removal.
       skills = []
-      expect(
-        yield* instructions
-          .load(agent.permissions)
-          .pipe(Effect.flatMap((context) => readUpdate(context, initialized))),
-      ).toMatchObject({ text: "Skill guidance is no longer available. Do not use any previously listed skill." })
+      const emptied = yield* instructions
+        .load(agent.permissions)
+        .pipe(Effect.flatMap((context) => readUpdate(context, initialized)))
+      expect(emptied.text).toContain("The current skill index replaces the previous index")
+      expect(emptied.text).not.toContain("no longer available")
+      expect(emptied.text).not.toContain("<available_skills>")
     }).pipe(Effect.provide(layer(() => skills)))
   })
 
-  it.effect("announces added and removed skills as deltas without restating the list", () => {
+  it.effect("re-renders the whole current index when skills are added, changed or dropped, never as removals", () => {
     const agent = Agent.Info.make(Agent.Info.default(build))
     const debugging = Skill.Info.make({
       id: Skill.ID.make("debugging"),
@@ -98,61 +101,34 @@ describe("SkillInstructions", () => {
       const added = yield* instructions
         .load(agent.permissions)
         .pipe(Effect.flatMap((context) => readUpdate(context, initialized)))
-      expect(added.text).toBe(
-        [
-          "New skills are available in addition to those previously listed:",
-          "  <skill>",
-          "    <id>debugging</id>",
-          "    <name>Debugging</name>",
-          "    <description>Diagnose hard bugs</description>",
-          "  </skill>",
-        ].join("\n"),
-      )
+      expect(added.text).toContain("The current skill index replaces the previous index")
+      expect(added.text).toContain("<id>debugging</id>")
+      expect(added.text).toContain("<id>effect</id>")
 
-      skills = [debugging]
-      const removed = yield* instructions
+      skills = [Skill.Info.make({ ...debugging, description: "Diagnose hard bugs v2" })]
+      const dropped = yield* instructions
         .load(agent.permissions)
         .pipe(Effect.flatMap((context) => readUpdate(context, added)))
-      expect(removed.text).toBe("The following skill IDs are no longer available and must not be used: effect.")
+      expect(dropped.text).toContain("<description>Diagnose hard bugs v2</description>")
+      expect(dropped.text).not.toContain("<id>effect</id>")
+      expect(dropped.text).not.toContain("must not be used")
     }).pipe(Effect.provide(layer(() => skills)))
   })
 
-  it.effect("renders only the changed skill when a description changes", () => {
-    const agent = Agent.Info.make(Agent.Info.default(build))
-    let skills = [effect]
-    return Effect.gen(function* () {
-      const instructions = yield* SkillInstructions.Service
-      const initialized = yield* instructions.load(agent.permissions).pipe(Effect.flatMap(readInitial))
-
-      skills = [Skill.Info.make({ ...effect, description: "Build applications with Effect v4" })]
-      const changed = yield* instructions
-        .load(agent.permissions)
-        .pipe(Effect.flatMap((context) => readUpdate(context, initialized)))
-      expect(changed.text).toBe(
-        [
-          "The following skills have changed. Each entry replaces the previously listed skill with the same ID:",
-          "  <skill>",
-          "    <id>effect</id>",
-          "    <name>Effect</name>",
-          "    <description>Build applications with Effect v4</description>",
-          "  </skill>",
-        ].join("\n"),
-      )
-    }).pipe(Effect.provide(layer(() => skills)))
-  })
-
-  it.effect("omits instructions when the selected agent denies all skills", () => {
+  it.effect("lists no skills when the selected agent denies all skills", () => {
     const agent = Agent.Info.make({
       ...Agent.Info.default(build),
       permissions: [{ action: "skill", resource: "*", effect: "deny" }],
     })
     return Effect.gen(function* () {
       const instructions = yield* SkillInstructions.Service
-      expect((yield* instructions.load(agent.permissions).pipe(Effect.flatMap(readInitial))).text).toBe("")
+      const text = (yield* instructions.load(agent.permissions).pipe(Effect.flatMap(readInitial))).text
+      expect(text).not.toContain("<available_skills>")
+      expect(text).toContain(SkillInstructions.HINT)
     }).pipe(Effect.provide(layer(() => [effect])))
   })
 
-  it.effect("omits instructions when a resource-specific denial follows the global denial", () => {
+  it.effect("lists no skills when a resource-specific denial follows the global denial", () => {
     const agent = Agent.Info.make({
       ...Agent.Info.default(build),
       permissions: [
@@ -162,7 +138,9 @@ describe("SkillInstructions", () => {
     })
     return Effect.gen(function* () {
       const instructions = yield* SkillInstructions.Service
-      expect((yield* instructions.load(agent.permissions).pipe(Effect.flatMap(readInitial))).text).toBe("")
+      const text = (yield* instructions.load(agent.permissions).pipe(Effect.flatMap(readInitial))).text
+      expect(text).not.toContain("<available_skills>")
+      expect(text).toContain(SkillInstructions.HINT)
     }).pipe(Effect.provide(layer(() => [effect])))
   })
 
@@ -182,7 +160,7 @@ describe("SkillInstructions", () => {
     }).pipe(Effect.provide(layer(() => [effect])))
   })
 
-  it.effect("omits instructions when a specifically allowed skill is denied again", () => {
+  it.effect("lists no skills when a specifically allowed skill is denied again", () => {
     const agent = Agent.Info.make({
       ...Agent.Info.default(build),
       permissions: [
@@ -193,7 +171,9 @@ describe("SkillInstructions", () => {
     })
     return Effect.gen(function* () {
       const instructions = yield* SkillInstructions.Service
-      expect((yield* instructions.load(agent.permissions).pipe(Effect.flatMap(readInitial))).text).toBe("")
+      const text = (yield* instructions.load(agent.permissions).pipe(Effect.flatMap(readInitial))).text
+      expect(text).not.toContain("<available_skills>")
+      expect(text).toContain(SkillInstructions.HINT)
     }).pipe(Effect.provide(layer(() => [effect])))
   })
 })

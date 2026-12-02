@@ -63,6 +63,7 @@ import { ConfigMCP } from "@opencode/schema/config/mcp"
 import type { Session } from "@opencode/schema/session"
 import { isRecord } from "@opencode/util/record"
 import { McpResources } from "./resources.js"
+import { McpSkills } from "./skills.js"
 import { McpStdio } from "./stdio.js"
 import { classifyStartFailure } from "./codepuppy-startup.js" // codepuppy(#1563)
 import { isCodepuppyFailureCode, parseFailureCode, withFailureCode, EGRESS_DIAL_FAILURE_STATUS, PLUGIN_MCP_SERVICE_UNAVAILABLE } from "@opencode/schema/codepuppy-net-failure" // codepuppy(#1564)
@@ -242,6 +243,11 @@ export interface Connection {
   readonly instructions: string | undefined
   readonly supportsCompletions: boolean
   readonly supportsResourceSubscriptions: boolean
+  /** codepuppy(#1885): the server negotiated Skills over MCP on a modern connection. */
+  readonly supportsSkills: boolean
+  /** One `skills/list` page; metadata and manifests only, never skill bodies. */
+  readonly listSkills: (input: { readonly cursor?: string }) => Effect.Effect<McpSkills.ListSkillsResult, Error>
+  readonly getSkill: (input: { readonly uri: string }) => Effect.Effect<McpSkills.GetSkillResult, Error>
   readonly tools: () => Effect.Effect<Tool[], Error>
   readonly prompts: () => Effect.Effect<Prompt[], Error>
   readonly resources: () => Effect.Effect<Resource[], Error>
@@ -386,6 +392,8 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
         capabilities: {
           ...(options.managedFirstParty?.declaration.recipe?.length ? { experimental: { "codepuppy/pinned-files": {} } } : {}),
           ...(elicitation ? { elicitation: { form: {}, url: {} } } : {}),
+          // codepuppy(#1885): Skills over MCP is a modern-era extension; legacy `initialize` drops it below.
+          extensions: { [McpSkills.EXTENSION]: {} },
         },
         versionNegotiation: negotiation(protocol),
         listChanged: {
@@ -552,6 +560,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
     const modern = client.getProtocolEra() === "modern"
     const supportsCompletions = Boolean(client.getServerCapabilities()?.completions)
     const supportsResourceSubscriptions = client.getServerCapabilities()?.resources?.subscribe === true
+    const supportsSkills = modern && isRecord(client.getServerCapabilities()?.extensions?.[McpSkills.EXTENSION])
     const updatedListeners = resourceUpdated.get(client) ?? new Set<(uri: string) => void>()
     const reopenedListeners = new Set<(uris: ReadonlyArray<string>) => void>()
     const subscriptionChannel = McpResources.makeSubscriptionChannel({
@@ -624,6 +633,26 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
       instructions: client.getInstructions()?.trim() || undefined,
       supportsCompletions,
       supportsResourceSubscriptions,
+      supportsSkills,
+      listSkills: (input) =>
+        supportsSkills
+          ? request("list MCP skills", (signal) =>
+              client.request(
+                { method: "skills/list", params: input.cursor === undefined ? {} : { cursor: input.cursor } },
+                McpSkills.ListSkillsResultSchema,
+                { ...catalog, signal },
+              ),
+            )
+          : Effect.fail(new Error("MCP server does not offer skills")),
+      getSkill: (input) =>
+        supportsSkills
+          ? request("get MCP skill", (signal) =>
+              client.request({ method: "skills/get", params: { uri: input.uri } }, McpSkills.GetSkillResultSchema, {
+                ...catalog,
+                signal,
+              }),
+            )
+          : Effect.fail(new Error("MCP server does not offer skills")),
       // Tool lists skip the SDK response cache: it re-stringifies every list, and on the first tools/call
       // re-parses it and compiles an output validator for every listed tool. Each call passes its own
       // checked definition instead, so only that tool's outputSchema is compiled and modern Mcp-Param-*
@@ -969,6 +998,11 @@ class McpEraClient extends Client {
     resultSchemaOrOptions?: StandardSchemaV1 | RequestOptions,
     options?: RequestOptions,
   ): Promise<unknown> {
+    if (request.method === "initialize" && isRecord(request.params) && isRecord(request.params.capabilities)) {
+      // codepuppy(#1885): extensions are advertised on modern connections only.
+      const { extensions: _extensions, ...capabilities } = request.params.capabilities
+      request = { ...request, params: { ...request.params, capabilities } }
+    }
     if (request.method === "initialize" && this.legacyRootsDirectory !== undefined && isRecord(request.params)) {
       if (!this.legacyRootsRegistered) {
         this.legacyRootsRegistered = true

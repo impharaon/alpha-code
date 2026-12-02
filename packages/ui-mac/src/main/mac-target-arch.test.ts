@@ -20,6 +20,7 @@ import { buildPackageManagerHelper } from "../../scripts/build-package-manager-h
 import { PACKAGE_MANAGER_HELPER } from "./package-manager-helper"
 import { writeVideoRuntimeFixture } from "./fixtures/video/runtime"
 import { writeLauncherFixture } from "../../test-component/connector-launcher-fixture"
+import { EXECUTION_FILE_WORKER } from "../../scripts/bundled-runtimes.manifest"
 
 import {
   ENGINE_ASSETS_DIR,
@@ -450,6 +451,9 @@ async function packagedResources(opts: { arch: TargetArch; unpack: boolean; mode
   await writeLauncherFixture(resources, "darwin-arm64")
   const { createPackageWithOptions } = await import(createRequire(require.resolve("electron-builder")).resolve("@electron/asar"))
   await createPackageWithOptions(path.join(dir, "source"), path.join(resources, "app.asar"), opts.unpack ? { unpackDir: ENGINE_ASSETS_DIR } : {})
+  // #1891: the fence's file worker, unpacked and self-contained (the manifest's node-entry check reads its imports).
+  fs.mkdirSync(path.dirname(path.join(resources, "app.asar.unpacked", EXECUTION_FILE_WORKER)), { recursive: true })
+  fs.writeFileSync(path.join(resources, "app.asar.unpacked", EXECUTION_FILE_WORKER), 'import fs from "node:fs"\n')
   // DESIGN-domestic-cloud-connectivity §4.8:随包 ripgrep 落 <Resources>/ripgrep/rg(extraResources,不进 asar)。
   if (opts.ripgrep !== false) {
     fs.mkdirSync(path.join(resources, "ripgrep"), { recursive: true })
@@ -509,7 +513,7 @@ describe("#1669 checkPackagedEngineAssets(afterPack 的核对)", () => {
   test("生产 electron-builder.config.ts:asarUnpack 解包引擎资源目录;afterPack 对今天的形状拒绝出包、对解包的形状放行,Windows 核对自己的视频资源", async () => {
     const { getConfig } = await import("../../electron-builder.config")
     const config = getConfig("prod")
-    expect(config.asarUnpack).toEqual([`${ENGINE_ASSETS_DIR}/**`])
+    expect(config.asarUnpack).toEqual([`${ENGINE_ASSETS_DIR}/**`, EXECUTION_FILE_WORKER])
     expect(config.mac?.signIgnore).toContain(`/codepuppy-fence/${PACKAGE_MANAGER_HELPER}$`)
     expect(config.mac?.extraResources).toContainEqual({ from: "native/codepuppy-fence/build/", to: "codepuppy-fence/" })
     const afterPack = config.afterPack as (ctx: unknown) => Promise<void>

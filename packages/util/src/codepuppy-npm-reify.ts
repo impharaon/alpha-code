@@ -13,32 +13,48 @@ export class RuntimeDependencyEscape extends Error {
 
 const DEPENDENCY_FIELDS = ["dependencies", "optionalDependencies", "peerDependencies", "devDependencies"] as const
 
-/** Runs before reify: `link:` always, and `file:`/path specs resolving outside the staging root, never reach the installer. */
+/**
+ * Runs before reify: walks the reachable local `file:` graph (directories and archives). `link:`, and any
+ * `file:`/path specifier resolving outside the staging realpath, never reach the installer.
+ */
 async function assertContainedDependencies(root: string) {
-  const file = root + sep + "package.json"
-  if (!existsSync(file)) return
-  const manifest = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>
   const { default: npa } = await import("npm-package-arg")
+  const { default: pacote } = await import("pacote")
   const inside = (target: string) => {
-    const rel = relative(root, existsSync(target) ? realpathSync(target) : target)
+    const rel = relative(root, target)
     return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep))
   }
-  for (const field of DEPENDENCY_FIELDS) {
-    const deps = manifest[field]
-    if (!deps || typeof deps !== "object") continue
-    for (const [name, spec] of Object.entries(deps as Record<string, unknown>)) {
-      if (typeof spec !== "string") continue
-      if (spec.startsWith("link:")) throw new RuntimeDependencyEscape(name + "@" + spec)
-      let parsed: ReturnType<typeof npa>
-      try {
-        parsed = npa.resolve(name, spec, root)
-      } catch {
-        continue
+  const visited = new Set<string>()
+  const check = async (manifest: Record<string, unknown>, base: string): Promise<void> => {
+    for (const field of DEPENDENCY_FIELDS) {
+      const deps = manifest[field]
+      if (!deps || typeof deps !== "object") continue
+      for (const [name, spec] of Object.entries(deps as Record<string, unknown>)) {
+        if (typeof spec !== "string") continue
+        if (spec.startsWith("link:")) throw new RuntimeDependencyEscape(name + "@" + spec)
+        let parsed: ReturnType<typeof npa>
+        try {
+          parsed = npa.resolve(name, spec, base)
+        } catch {
+          continue
+        }
+        if ((parsed.type !== "file" && parsed.type !== "directory") || !parsed.fetchSpec) continue
+        const target = existsSync(parsed.fetchSpec) ? realpathSync(parsed.fetchSpec) : parsed.fetchSpec
+        if (!inside(target)) throw new RuntimeDependencyEscape(name + "@" + spec)
+        if (!existsSync(target) || visited.has(target)) continue
+        visited.add(target)
+        if (parsed.type === "directory") {
+          const child = target + sep + "package.json"
+          if (existsSync(child)) await check(JSON.parse(readFileSync(child, "utf8")), target)
+        } else {
+          const child = (await pacote.manifest("file:" + target, {})) as unknown as Record<string, unknown>
+          await check(child, root)
+        }
       }
-      if ((parsed.type === "file" || parsed.type === "directory") && parsed.fetchSpec && !inside(parsed.fetchSpec))
-        throw new RuntimeDependencyEscape(name + "@" + spec)
     }
   }
+  const file = root + sep + "package.json"
+  if (existsSync(file)) await check(JSON.parse(readFileSync(file, "utf8")), root)
 }
 
 /** Policy checks keep the raw resource as well as npm's canonical package/alias or hosted Git name. */

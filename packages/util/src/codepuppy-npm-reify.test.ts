@@ -105,3 +105,34 @@ test("pre-reify rejects link: and out-of-staging file: dependencies but keeps a 
   await reifyRuntimeDependencies({ dir: ok })
   expect(readFileSync(join(ok, "package-lock.json"), "utf8")).toContain("opencode-skills-hub")
 })
+
+test("pre-reify follows the contained local file: graph and rejects a nested escape", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "runtime-nested-")))
+  roots.push(root)
+  writeFileSync(join(root, "outside.tgz"), "")
+  const stage = join(root, "stage")
+  mkdirSync(join(stage, "sub"), { recursive: true })
+  writeFileSync(join(stage, "package.json"), JSON.stringify({ private: true, dependencies: { sub: "file:./sub" } }))
+  for (const nested of ["file:../../outside.tgz", "link:../../outside"]) {
+    writeFileSync(join(stage, "sub", "package.json"), JSON.stringify({ name: "sub", version: "1.0.0", dependencies: { deep: nested } }))
+    await expect(reifyRuntimeDependencies({ dir: stage })).rejects.toBeInstanceOf(RuntimeDependencyEscape)
+  }
+  // A cycle between contained packages terminates and is accepted by the pre-check (reify itself then installs it).
+  mkdirSync(join(stage, "sub2"))
+  writeFileSync(join(stage, "sub", "package.json"), JSON.stringify({ name: "sub", version: "1.0.0", dependencies: { sub2: "file:../sub2" } }))
+  writeFileSync(join(stage, "sub2", "package.json"), JSON.stringify({ name: "sub2", version: "1.0.0", dependencies: { sub: "file:../sub" } }))
+  await reifyRuntimeDependencies({ dir: stage })
+})
+
+test("pre-reify reads a contained tarball manifest and rejects its escaping dependency", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "runtime-nested-tgz-")))
+  roots.push(root)
+  const stage = join(root, "stage")
+  const pack = join(root, "pack", "package")
+  mkdirSync(stage)
+  mkdirSync(pack, { recursive: true })
+  writeFileSync(join(pack, "package.json"), JSON.stringify({ name: "packed", version: "1.0.0", dependencies: { deep: "file:../outside" } }))
+  expect(Bun.spawnSync(["tar", "-czf", join(stage, "packed.tgz"), "-C", join(root, "pack"), "package"]).exitCode).toBe(0)
+  writeFileSync(join(stage, "package.json"), JSON.stringify({ private: true, dependencies: { packed: "file:./packed.tgz" } }))
+  await expect(reifyRuntimeDependencies({ dir: stage })).rejects.toBeInstanceOf(RuntimeDependencyEscape)
+})

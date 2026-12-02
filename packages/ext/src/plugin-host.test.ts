@@ -3909,6 +3909,34 @@ packageIt.live("FileChanged replaces each handler watch set and withdraws litera
   expect(rows()).toHaveLength(7)
 })))
 
+packageIt.live("FileChanged reports add for a watched path whose parent directories do not exist yet", () => packageJourney(Effect.gen(function* () {
+  const capture = yield* Effect.promise(() => captureStandardFixture("claude:dash0"))
+  const hooks = JSON.parse(new TextDecoder().decode(yield* Effect.promise(() => capture.readFile("claude/hooks.json"))))
+  const first = hooks.hooks.FileChanged[0]
+  first.matcher = "missing-dir/nested/file.txt"
+  for (const hook of first.hooks) {
+    hook.command = process.execPath
+    hook.args = ["-e", "const input=await Bun.stdin.json();require('node:fs').appendFileSync('missing-events.jsonl',JSON.stringify(input)+'\\n')"]
+  }
+  const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify({ hooks: { FileChanged: [first] } }) })
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
+  yield* invocationNativeServices
+  const ext = yield* activateExtUntilFinished
+  const sessions = yield* Sessions.Service
+  const location = yield* Location.Service
+  const target = join(location.directory, "missing-dir", "nested", "file.txt")
+  const log = join(location.directory, "missing-events.jsonl")
+  const rows = () => { try { return readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) } catch { return [] } }
+  const session = yield* sessions.create({ location: { directory: location.directory }, title: "Missing parent watcher", agent: "build", model: { providerID: "test", id: "picked" } } as never)
+  yield* sessions.prompt({ sessionID: session.id, text: "Start watching" })
+  yield* sessions.wait(session.id)
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, "created")
+  yield* ext.finish(Effect.sync(() => rows().length === 1))
+  expect(rows()[0]).toMatchObject({ file_path: target, event: "add" })
+})))
+
 packageIt.live("SessionStart and FileChanged shell environments reach later package processes only in that real Session", () => packageJourney(Effect.gen(function* () {
   const capture = yield* Effect.promise(() => captureStandardFixture("claude:dash0"))
   const hooks = JSON.parse(new TextDecoder().decode(yield* Effect.promise(() => capture.readFile("claude/hooks.json"))))

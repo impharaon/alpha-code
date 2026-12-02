@@ -22,14 +22,46 @@ import { pluginProcessConfig } from "../../ui-mac/src/shared/plugin-mcp-config"
 import { resolvePackageModel } from "./model-facts"
 import { ASK_AGENT, READONLY_AGENT } from "../../ui-mac/src/shared/permission-tier"
 import { PACKAGE_HOOK_CONTEXT_ID, renderWrapper } from "./context-injection"
-import { mkdtempSync, writeFileSync, chmodSync, rmSync, watch, statSync, type FSWatcher, type Stats } from "node:fs"
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, watch, statSync, existsSync, type FSWatcher, type Stats } from "node:fs"
 import { tmpdir } from "node:os"
-import { basename, dirname, join, resolve, isAbsolute } from "node:path"
+import { basename, dirname, join, relative, resolve, isAbsolute, sep } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 
 type Installed = ReturnType<typeof allInstalledPluginPackages>[number]
 type Instruction = ReturnType<typeof import("./plugin-package-skills").allInstalledPluginInstructions>[number]
 type InstructionScope = { item: Instruction; active(): boolean }
+/** Watches `file` (which, like its parent directories, may not exist yet); `notify` runs on every possibly-relevant event. */
+function watchPathEvents(file: string, notify: () => void, onError: (error: unknown) => void): { close(): void } {
+  let closed = false
+  let current: { dir: string; watcher: FSWatcher } | undefined
+  const nearest = () => {
+    let dir = dirname(file)
+    while (!existsSync(dir) || !statSync(dir).isDirectory()) {
+      const up = dirname(dir)
+      if (up === dir) break
+      dir = up
+    }
+    return dir
+  }
+  const bind = () => {
+    const dir = nearest()
+    if (current?.dir === dir) return
+    current?.watcher.close()
+    current = undefined
+    // Next path segment under `dir` that leads to the file; events for other names are irrelevant.
+    const next = relative(dir, file).split(sep)[0]
+    const watcher = watch(dir, { persistent: false }, (_kind, name) => {
+      if (closed || (name !== null && String(name) !== next)) return
+      try { bind() } catch (error) { onError(error) }
+      notify()
+    })
+    watcher.on("error", onError)
+    current = { dir, watcher }
+  }
+  bind()
+  return { close() { closed = true; current?.watcher.close(); current = undefined } }
+}
+
 export type PackageHookRuntime = Awaited<ReturnType<typeof registerPackageHooks>>
 type Contribution = {
   valid(): boolean
@@ -76,7 +108,7 @@ export async function registerPackageHooks(
   const promptEpoch = new Map<string, number>()
   const sessionEpoch = new Map<string, object>()
   const environmentFiles = new Map<string, { lifetime: object; file: string }>()
-  const fileWatches = new Map<string, { lifetime: object; paths: Map<string, FSWatcher>; pending: Promise<void> }>()
+  const fileWatches = new Map<string, { lifetime: object; paths: Map<string, { close(): void }>; pending: Promise<void> }>()
   const dynamicWatches = new Map<string, Map<string, { paths: string[]; valid(): boolean }>>()
   const configResults = new Map<string, Map<string, { valid(): boolean; result: Promise<HookResult | undefined> }>>()
   const batches = new Map<string, { complete: Set<string>; pending: Map<string, Promise<Contribution[]>> }>()
@@ -619,7 +651,7 @@ export async function registerPackageHooks(
     const lifetime = sessionEpoch.get(sessionID)
     const handlers = handlersFor("FileChanged", sessionID)
     if (!lifetime || departed.has(sessionID) || !handlers.length) { closeFileWatches(sessionID); return }
-    const state = fileWatches.get(sessionID) ?? { lifetime, paths: new Map<string, FSWatcher>(), pending: Promise.resolve() }
+    const state = fileWatches.get(sessionID) ?? { lifetime, paths: new Map<string, { close(): void }>(), pending: Promise.resolve() }
     fileWatches.set(sessionID, state)
     const dynamic = dynamicWatches.get(sessionID)
     if (dynamic) for (const [id, entry] of dynamic) if (!entry.valid()) dynamic.delete(id)
@@ -642,12 +674,9 @@ export async function registerPackageHooks(
           await run("FileChanged", sessionID, { file_path: file, event })
         }).catch(error => input.log("runtime-failed: package FileChanged: " + String(error)))
       }
-      // Event-driven: watch the parent directory so a file that does not exist yet still reports "add".
+      // Event-driven: watch the nearest existing ancestor directory and rebind downward as missing directories appear.
       try {
-        const base = basename(file)
-        const watcher = watch(dirname(file), { persistent: false }, (_kind, name) => { if (name === null || String(name) === base) listener() })
-        watcher.on("error", error => input.log("runtime-failed: package file watch: " + String(error)))
-        state.paths.set(file, watcher)
+        state.paths.set(file, watchPathEvents(file, listener, error => input.log("runtime-failed: package file watch: " + String(error))))
       }
       catch (error) { input.log("runtime-failed: package file watch: " + String(error)) }
     }

@@ -171,9 +171,10 @@ export async function registerPackageHooks(
     sessionContexts.delete(sessionID)
     promptContexts.delete(sessionID)
   }
-  const transcriptFor = async (sessionID: string) => {
-    const transcript = join(directory, createHash("sha256").update(sessionID).digest("hex") + ".jsonl")
-    const history = await context.session.context({ sessionID })
+  const transcriptPath = (sessionID: string) => join(directory, createHash("sha256").update(sessionID).digest("hex") + ".jsonl")
+  /** Written only once a handler has passed its filters and is about to receive the path. */
+  const writeTranscript = (sessionID: string, history: Awaited<ReturnType<typeof context.session.context>>) => {
+    const transcript = transcriptPath(sessionID)
     let parent: string | null = null
     const rows = history.flatMap<Record<string, unknown>>((message) => {
       const content =
@@ -234,7 +235,6 @@ export async function registerPackageHooks(
       mode: 0o600,
     })
     chmodSync(transcript, 0o600)
-    return { transcript, history }
   }
   const sourceServer = (installed: Installed, server: string) => installed.description.entries.find(entry =>
     entry.kind === "mcp" && installed.hostNames[entry.id] === server,
@@ -306,14 +306,20 @@ export async function registerPackageHooks(
     const currentSession = await context.session.get({ sessionID })
     let session = currentSession
     while (session.parentID) session = await context.session.get({ sessionID: session.parentID })
-    const { transcript, history } = await transcriptFor(sessionID)
+    const history = await context.session.context({ sessionID })
+    const transcript = transcriptPath(sessionID)
+    let transcripts: Promise<void> | undefined
+    const ensureTranscripts = () => transcripts ??= (async () => {
+      writeTranscript(sessionID, history)
+      if (subagent) writeTranscript(subagent.parentID, await context.session.context({ sessionID: subagent.parentID }))
+    })()
     const child = children.get(sessionID)
     const subagent = ["SubagentStart", "SubagentStop"].includes(event) ? child : undefined
     const agentType = child?.agentType ?? sourceAgentType(call?.agent ?? currentSession.agent)
     const subagentFields = { ...(agentType ? { agent_type: agentType } : {}), ...(child ? { agent_id: sessionID } : {}) }
     const payload = {
       session_id: subagent?.parentID ?? sessionID,
-      transcript_path: subagent ? (await transcriptFor(subagent.parentID)).transcript : transcript,
+      transcript_path: subagent ? transcriptPath(subagent.parentID) : transcript,
       ...(subagent ? { agent_transcript_path: transcript } : {}),
       ...subagentFields,
       cwd: context.location.directory,
@@ -378,6 +384,7 @@ export async function registerPackageHooks(
             if (event === "FileChanged" && !filePaths(sessionID, handler).includes(String(eventFields.file_path))) return
             if (event !== "FileChanged" && !matchesHook(event, handler.hook.matcher, eventFields)) return
             const sourceConfig = processSource(handler.installed, handler.scope)
+            await ensureTranscripts()
             if (handler.hook.type === "prompt") {
               const config = pluginProcessConfig(sourceConfig)
               redact = (text) =>

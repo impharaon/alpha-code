@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { convertPluginTree, pluginTreeDigest, sha256Hex } from "@codepuppy/kernel"
@@ -238,4 +238,25 @@ test.each(["node_modules", "plugins"])("chained captured %s link is refused befo
     await expect(prepareHostCode({ manifest: { ...converted.package, tree: [...converted.package.tree, ...links] }, readFile: async file => converted.replacements.get(file) ?? capture.readFile(file) }, stage())).rejects.toMatchObject({ code: "path-escape" })
     expect(reify).toHaveBeenCalledTimes(0)
   } finally { reify.mockRestore() }
+})
+
+// Security: the staging directory itself may be reached through a symlink; containment must be judged on its realpath.
+test.each(["in-tree", "parent-escape"])("prepare through a symlinked staging directory keeps %s symlink containment", async variant => {
+  const capture = await captureFixture("superpowers", {}, "opencode")
+  const converted = await convertPluginTree(capture)
+  if (converted.package.materialization !== "copy") throw Error("copy expected")
+  const root = stage()
+  const real = join(root, "real")
+  mkdirSync(real)
+  const alias = join(root, "alias")
+  symlinkSync(real, alias)
+  const link = variant === "in-tree"
+    ? { kind: "symlink" as const, path: "linked.js", target: ".opencode/plugins/superpowers.js" }
+    : { kind: "symlink" as const, path: "up", target: ".." }
+  const run = prepareHostCode(
+    { manifest: { ...converted.package, tree: [...converted.package.tree, link] }, readFile: async file => converted.replacements.get(file) ?? capture.readFile(file) },
+    alias,
+  )
+  if (variant === "parent-escape") await expect(run).rejects.toMatchObject({ code: "path-escape" })
+  else expect((await run).runtime!.tree.some(node => node.kind === "symlink")).toBe(false)
 })

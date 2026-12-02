@@ -201,3 +201,11 @@ test("SOCKS 已答 greeting 但不答 CONNECT 时取消会关闭 peer", async ()
   await expect(pending).rejects.toMatchObject({ code: "ETIMEDOUT" })
   expect(await Promise.race([closure, Bun.sleep(100).then(() => false)]), "SOCKS peer must observe close after cancellation").toBe(true)
 })
+
+test("public-only dial refuses a name that resolves to a private address at connect time (DNS rebinding)", async () => {
+  const lookup = spyOn(dns, "lookup").mockResolvedValue([{ address: "127.0.0.1", family: 4 }] as never)
+  try {
+    const error = await dialEgressUpstream({ host: "rebind.example.com", port: 443 }, [{ kind: "direct" }], { kind: "public-only" }, new AbortController().signal).catch((cause) => cause)
+    expect(error.code).toBe("ENONPUBLIC")
+  } finally { lookup.mockRestore() }
+})

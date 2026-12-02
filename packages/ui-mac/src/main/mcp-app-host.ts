@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { isIP } from "node:net"
-import { MCP_APP_SCHEME, type HttpsOrigin, type McpAppNetworkPolicy, type McpAppOrigin, type McpViewBounds, type McpViewNotice, type McpViewOwner, type McpViewReply, type McpViewState } from "../shared/mcp-app"
+import { MCP_APP_SCHEME, type JsonRpcMessage, type HttpsOrigin, type McpAppNetworkPolicy, type McpAppOrigin, type McpViewAction, type McpViewBounds, type McpViewNotice, type McpViewOwner, type McpViewReply, type McpViewState } from "../shared/mcp-app"
 import { isNonPublicEgressAddress } from "./network-egress-grants"
 
 // MCP 2026 design §4.5 / §5.3: zero-credential MCP App views. The Electron carrier is injected so
@@ -54,9 +54,12 @@ export type McpAppOpenInput = {
   /** HTML fetched by main over the original MCP connection; never a URL handed to loadURL. */
   html: string
   csp?: { connectDomains?: unknown; resourceDomains?: unknown }
+  /** The view's closed JSON-RPC bridge (mcp-app-bridge.ts), bound to this owner. */
+  bridge?: McpAppBridgeFactory
 }
+export type McpAppBridgeFactory = (send: (message: JsonRpcMessage) => void) => { receive(message: unknown): Promise<void>; teardown(): void }
 export type McpAppCarrier = {
-  open(input: { viewId: string; policy: McpAppNetworkPolicy; html: string; blocked(url: string): void }): Promise<void>
+  open(input: { viewId: string; policy: McpAppNetworkPolicy; html: string; blocked(url: string): void; bridge?: McpAppBridgeFactory }): Promise<void>
   setBounds(viewId: string, bounds: McpViewBounds): void
   close(viewId: string): Promise<void>
 }
@@ -92,7 +95,7 @@ export function createMcpAppHost(carrier: McpAppCarrier, publish: (view: McpView
       if (connect.rejected + resource.rejected > 0) state.notice = BLOCKED
       views.set(viewId, { state, generation: ++generation })
       try {
-        await carrier.open({ viewId, policy, html: input.html, blocked: () => update(viewId, { notice: BLOCKED }) })
+        await carrier.open({ viewId, policy, html: input.html, blocked: () => update(viewId, { notice: BLOCKED }), bridge: input.bridge })
       } catch {
         views.delete(viewId)
         return { ok: false, reason: "invalid-resource" }
@@ -131,3 +134,26 @@ export function createMcpAppHost(carrier: McpAppCarrier, publish: (view: McpView
     accepts(viewId: string, messageGeneration: number) { return views.get(viewId)?.generation === messageGeneration },
   }
 }
+
+const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
+const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value)
+
+/** Parses the renderer's untrusted action into the typed McpViewAction, or undefined. */
+export function parseMcpViewAction(value: unknown): McpViewAction | undefined {
+  if (!isRecord(value)) return undefined
+  if (value.action === "open") {
+    const owner = value.owner
+    if (!isRecord(owner) || typeof owner.serverKey !== "string" || typeof owner.sessionID !== "string" || typeof owner.toolCallID !== "string") return undefined
+    if (typeof value.resourceUri !== "string" || !value.resourceUri.startsWith("ui://")) return undefined
+    return { action: "open", owner: { serverKey: owner.serverKey, sessionID: owner.sessionID, toolCallID: owner.toolCallID }, resourceUri: value.resourceUri as `ui://${string}` }
+  }
+  if (typeof value.viewId !== "string") return undefined
+  if (value.action === "bounds") {
+    const b = value.bounds
+    if (!isRecord(b) || !finite(b.x) || !finite(b.y) || !finite(b.width) || !finite(b.height) || b.width < 0 || b.height < 0) return undefined
+    return { action: "bounds", viewId: value.viewId, bounds: { x: Math.round(b.x), y: Math.round(b.y), width: Math.round(b.width), height: Math.round(b.height) } }
+  }
+  if (value.action === "dismiss-notice" || value.action === "close") return { action: value.action, viewId: value.viewId }
+  return undefined
+}
+

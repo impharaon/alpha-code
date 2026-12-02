@@ -115,7 +115,7 @@ const require = __cjs_mod__.createRequire(import.meta.url);
   preload: {
     build: {
       rollupOptions: {
-        input: { index: "src/preload/index.ts", recovery: "src/preload/recovery.ts" },
+        input: { index: "src/preload/index.ts", recovery: "src/preload/recovery.ts", "mcp-app-shell": "src/preload/mcp-app-shell.ts" },
         output: {
           format: "cjs",
           entryFileNames: "[name].js",

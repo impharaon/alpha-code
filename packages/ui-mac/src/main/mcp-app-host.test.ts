@@ -68,3 +68,77 @@ test("closed views reject late messages and further actions; a reopened view has
   await f.host.closeOwnedBy(owner => owner.sessionID === "ses")
   expect(f.host.generationOf(second.viewId)).toBeUndefined()
 })
+
+import { createMcpAppBridge, type McpAppServices } from "./mcp-app-bridge"
+import { parseMcpViewAction } from "./mcp-app-host"
+
+function bridgeFixture(visibility: readonly ("model" | "app")[] | undefined = undefined) {
+  const sent: any[] = []
+  const calls: string[] = []
+  const contexts: unknown[] = []
+  const sizes: unknown[] = []
+  const services: McpAppServices = {
+    resource: async () => undefined,
+    toolVisibility: async () => visibility,
+    callTool: async (serverKey, name) => { calls.push(`${serverKey}:${name}`); return { content: [] } },
+    readResource: async (serverKey, uri) => { calls.push(`${serverKey}:${uri}`); return { contents: [] } },
+    setModelContext: (_owner, context) => contexts.push(context),
+  }
+  const bridge = createMcpAppBridge({
+    owner: { serverKey: "srv", sessionID: "ses", toolCallID: "t" }, services, send: (message) => sent.push(message),
+    host: { protocolVersion: "2026-01-26", hostInfo: { name: "Code Puppy", version: "1" }, hostContext: () => ({ theme: "dark" }), maxSize: () => ({ width: 300, height: 200 }), resize: (size) => sizes.push(size) },
+  })
+  const rpc = (id: number, method: string, params?: unknown) => bridge.receive({ jsonrpc: "2.0", id, method, params })
+  return { bridge, sent, calls, contexts, sizes, rpc }
+}
+
+test("bridge answers the closed method table and rejects everything else", async () => {
+  const f = bridgeFixture()
+  await f.rpc(1, "ui/initialize", {})
+  await f.rpc(2, "ping")
+  await f.rpc(3, "tools/call", { name: "chart", arguments: { range: "7d" } })
+  await f.rpc(4, "resources/read", { uri: "ui://chart/data" })
+  await f.rpc(5, "ui/update-model-context", { content: "a" })
+  await f.rpc(6, "ui/update-model-context", { content: "b" })
+  await f.rpc(7, "shell/exec", {})
+  await f.rpc(8, "tools/call", { arguments: {} })
+  expect(f.sent[0]).toMatchObject({ id: 1, result: { protocolVersion: "2026-01-26", hostContext: { theme: "dark" } } })
+  expect(f.sent[1]).toEqual({ jsonrpc: "2.0", id: 2, result: {} })
+  expect(f.calls).toEqual(["srv:chart", "srv:ui://chart/data"])
+  expect(f.contexts).toEqual([{ content: "a" }, { content: "b" }])
+  expect(f.sent[6]).toMatchObject({ id: 7, error: { code: -32601 } })
+  expect(f.sent[7]).toMatchObject({ id: 8, error: { code: -32602 } })
+})
+
+test("model-only tools are denied to the view", async () => {
+  const f = bridgeFixture(["model"])
+  await f.rpc(1, "tools/call", { name: "secret" })
+  expect(f.calls).toEqual([])
+  expect(f.sent[0]).toMatchObject({ id: 1, error: { code: -32000, data: { reason: "denied" } } })
+})
+
+test("tool data waits for initialized, sizes are clamped and coalesced, teardown drops late work", async () => {
+  const f = bridgeFixture()
+  expect(f.bridge.notify("ui/notifications/tool-input", { arguments: {} })).toBe(false)
+  await f.bridge.receive({ jsonrpc: "2.0", method: "ui/notifications/initialized" })
+  expect(f.bridge.notify("ui/notifications/tool-input", { arguments: {} })).toBe(true)
+  await f.bridge.receive({ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { width: 999, height: 50 } })
+  await f.bridge.receive({ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { width: 120, height: 9999 } })
+  await Promise.resolve()
+  expect(f.sizes).toEqual([{ width: 120, height: 200 }])
+  f.bridge.teardown()
+  expect(f.sent.at(-1)).toMatchObject({ method: "ui/resource-teardown" })
+  const count = f.sent.length
+  await f.rpc(9, "ping")
+  expect(f.bridge.notify("ui/notifications/tool-result", {})).toBe(false)
+  expect(f.sent).toHaveLength(count)
+})
+
+test("view actions from the renderer are parsed strictly", () => {
+  expect(parseMcpViewAction({ action: "open", owner: { serverKey: "s", sessionID: "a", toolCallID: "t" }, resourceUri: "ui://x" })).toMatchObject({ action: "open" })
+  expect(parseMcpViewAction({ action: "open", owner: { serverKey: "s", sessionID: "a", toolCallID: "t" }, resourceUri: "https://x" })).toBeUndefined()
+  expect(parseMcpViewAction({ action: "bounds", viewId: "v", bounds: { x: 1.4, y: 0, width: 10, height: 10 } })).toEqual({ action: "bounds", viewId: "v", bounds: { x: 1, y: 0, width: 10, height: 10 } })
+  expect(parseMcpViewAction({ action: "bounds", viewId: "v", bounds: { x: 0, y: 0, width: -1, height: 1 } })).toBeUndefined()
+  expect(parseMcpViewAction({ action: "close", viewId: "v" })).toEqual({ action: "close", viewId: "v" })
+  expect(parseMcpViewAction({ action: "eval", viewId: "v" })).toBeUndefined()
+})

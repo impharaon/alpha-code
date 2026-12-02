@@ -23,3 +23,10 @@ export type McpViewBounds = { x: number; y: number; width: number; height: numbe
 export type McpViewReply =
   | { ok: true; viewId: string; view: McpViewState }
   | { ok: false; reason: "invalid-resource" | "connection-closed" | "view-closed" | "denied" }
+export type McpViewAction =
+  | { action: "open"; owner: McpViewOwner; resourceUri: `ui://${string}` }
+  | { action: "bounds"; viewId: string; bounds: McpViewBounds }
+  | { action: "dismiss-notice"; viewId: string }
+  | { action: "close"; viewId: string }
+export type JsonRpcId = string | number
+export type JsonRpcMessage = { jsonrpc: "2.0"; id?: JsonRpcId; method?: string; params?: unknown; result?: unknown; error?: { code: number; message: string; data?: unknown } }

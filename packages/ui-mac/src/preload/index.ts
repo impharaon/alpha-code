@@ -30,6 +30,14 @@ const updaterHandler = (_: unknown, state: UpdaterState) => {
 }
 
 const api: ElectronAPI = {
+  mcpView: {
+    act: (action) => ipcRenderer.invoke("mcp-view-act", action),
+    subscribe: (listener) => {
+      const handler = (_event: unknown, view: Parameters<typeof listener>[0]) => listener(view)
+      ipcRenderer.on("mcp-view-changed", handler)
+      return () => { ipcRenderer.removeListener("mcp-view-changed", handler) }
+    },
+  },
   connectorLaunch: {
     list: (directory) => ipcRenderer.invoke("connector-launch-list", directory),
     retry: (identity) => ipcRenderer.invoke("connector-launch-retry", identity),

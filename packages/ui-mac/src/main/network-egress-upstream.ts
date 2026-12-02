@@ -8,7 +8,9 @@ import { admitEgressPass, isNonPublicEgressAddress } from "./network-egress-gran
 
 export type UpstreamRoute = { kind: "direct" } | { kind: "http" | "https" | "socks4" | "socks5"; host: string; port: number }
 export type UpstreamTunnel = { socket: Socket; route: UpstreamRoute }
-export type EgressDialPolicy = { kind: "existing-authorization" } | { kind: "allow-all"; onPass(): void }
+// "public-only" (MCP App views, §4.5): the destination is already authorized, but the dial is pinned to
+// addresses that resolved public at connect time, closing the DNS-rebinding window.
+export type EgressDialPolicy = { kind: "existing-authorization" } | { kind: "allow-all"; onPass(): void } | { kind: "public-only" }
 
 const failure = (code: string) => Object.assign(new Error(code), { code })
 const authority = (target: Destination) => `${isIP(target.host) === 6 ? `[${target.host}]` : target.host}:${target.port}`
@@ -56,6 +58,11 @@ export async function dialEgressUpstream(target: Destination, routes: UpstreamRo
     checked = addresses
     signal.throwIfAborted()
     policy.onPass()
+  } else if (policy.kind === "public-only") {
+    const addresses = isIP(target.host) ? [{ address: target.host, family: isIP(target.host) }] : await abortable(dns.lookup(target.host, { all: true }), signal)
+    if (!addresses.length || addresses.some((entry) => isNonPublicEgressAddress(entry.address))) throw failure("ENONPUBLIC")
+    checked = addresses
+    signal.throwIfAborted()
   }
   let last: unknown = failure("EPROXYCONFIG")
   for (const route of routes) {

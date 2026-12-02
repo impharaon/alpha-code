@@ -8,6 +8,7 @@ import { execFile } from "node:child_process"
 import { stat } from "node:fs/promises"
 import { basename } from "node:path"
 import { app, BrowserWindow, Notification, clipboard, dialog, ipcMain, shell } from "electron"
+import { registerMcpViewIpc } from "./mcp-app-ipc"
 import type { IpcMainEvent, IpcMainInvokeEvent } from "electron"
 import type { DesktopMenuAction } from "@opencode-ai/app/desktop-menu"
 
@@ -54,6 +55,8 @@ const pickerFilters = (ext?: string[]) => {
 export const pickedFiles = createPickedFileAuthorizations() // REQ-033:agent 导入 preview 复用同一授权注册表(codex H1)
 
 type Deps = {
+  /** MCP App views (§4.5): present once the engine supplies the server-bound MCP ports. */
+  mcpApps?: Omit<Parameters<typeof registerMcpViewIpc>[0], "isAppRenderer">
   directoryWrites: ReturnType<typeof createDirectoryWriteApproval>
   isAppRenderer(id: number): boolean
   killSidecar: () => Promise<void> | void
@@ -97,6 +100,7 @@ type Deps = {
 }
 
 export function registerIpcHandlers(deps: Deps) {
+  if (deps.mcpApps) registerMcpViewIpc({ ...deps.mcpApps, isAppRenderer: deps.isAppRenderer })
   const updaterSubscriptions = createUpdaterSubscriptions()
   const sessionViewers = new Set<number>()
   app.once("will-quit", updaterSubscriptions.clear)

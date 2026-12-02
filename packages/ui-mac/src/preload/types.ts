@@ -686,6 +686,11 @@ export type {
 export type { CodePuppyEnvironmentInfo }
 
 export type ElectronAPI = {
+  /** MCP App views (MCP 2026 §4.5): the renderer sends typed actions; main owns every view. */
+  mcpView: {
+    act(action: import("../shared/mcp-app").McpViewAction): Promise<import("../shared/mcp-app").McpViewReply>
+    subscribe(listener: (view: import("../shared/mcp-app").McpViewState) => void): () => void
+  }
   connectorLaunch: ConnectorLaunchApi
   networkEgress: NetworkEgressApi
   killSidecar: () => Promise<void>

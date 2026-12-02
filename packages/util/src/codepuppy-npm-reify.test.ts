@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { reifyRuntimeDependencies, runtimePluginPolicyNames } from "./codepuppy-npm-reify.js"
+import { reifyRuntimeDependencies, RuntimeDependencyEscape, runtimePluginPolicyNames } from "./codepuppy-npm-reify.js"
 
 const roots: string[] = []
 afterEach(() => roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true })))
@@ -75,4 +75,32 @@ test("reify ignores dependency postinstall even when npmrc explicitly enables sc
     save: true,
   })
   expect(readFileSync(marker, "utf8")).toBe("ran")
+})
+
+test("pre-reify rejects link: and out-of-staging file: dependencies but keeps a contained tarball", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "runtime-escape-")))
+  roots.push(root)
+  const outside = join(root, "outside")
+  mkdirSync(outside)
+  writeFileSync(join(outside, "package.json"), '{"name":"outside","version":"1.0.0"}')
+  const stage = (name: string, deps: Record<string, string>) => {
+    const dir = join(root, name)
+    mkdirSync(dir)
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ private: true, dependencies: deps }))
+    return dir
+  }
+  for (const spec of ["link:../outside", "file:../outside", "file:" + outside, "file:../outside/package.json"])
+    await expect(reifyRuntimeDependencies({ dir: stage("bad" + spec.length + spec.length % 7, { outside: spec }) })).rejects.toBeInstanceOf(
+      RuntimeDependencyEscape,
+    )
+  // A symlink inside staging that points outside is an escape too.
+  const linked = stage("linked", { outside: "file:./inside" })
+  symlinkSync(outside, join(linked, "inside"))
+  await expect(reifyRuntimeDependencies({ dir: linked })).rejects.toBeInstanceOf(RuntimeDependencyEscape)
+  // Positive control: the same fixture tarball, copied inside staging, still installs.
+  const fixture = join(import.meta.dir, "../../ui-mac/test-fixtures/plugin-helper/opencode/npm/package.tgz")
+  const ok = stage("ok", { "opencode-skills-hub": "file:./package.tgz" })
+  writeFileSync(join(ok, "package.tgz"), readFileSync(fixture))
+  await reifyRuntimeDependencies({ dir: ok })
+  expect(readFileSync(join(ok, "package-lock.json"), "utf8")).toContain("opencode-skills-hub")
 })

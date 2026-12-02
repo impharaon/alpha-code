@@ -1,5 +1,5 @@
 import { canonicalJson, pluginTreeDigest, sha256Hex, type PluginPackageV2, type TreeNode } from "@codepuppy/kernel"
-import { reifyRuntimeDependencies } from "@opencode/util/codepuppy-npm-reify"
+import { reifyRuntimeDependencies, RuntimeDependencyEscape } from "@opencode/util/codepuppy-npm-reify"
 import { Host } from "@opencode/plugin/host"
 import {
   mkdirSync,
@@ -51,7 +51,8 @@ export async function prepareHostCode(
   if (input.manifest.materialization === "link") return { sourceKey, policyResources }
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   // Materialize every symlink from its real, in-tree target before deriving the digest.
-  const root = realpathSync(dir)
+  dir = realpathSync(dir)
+  const root = dir
   const copy = (source: string, destination: string, ancestry: readonly string[]) => {
     const actual = realpathSync(source)
     if (!within(root, actual) || ancestry.includes(actual)) throw new HostCodeFailure("path-escape")
@@ -101,7 +102,11 @@ export async function prepareHostCode(
   if (!input.manifest.tree.some((node) => node.path === "package.json") || npm.length)
     writeFileSync(join(dir, "package.json"), '{"private":true,"type":"module"}')
   materialize(dir)
-  await reifyRuntimeDependencies({ dir, add: [...new Set(npm.map((target) => `${target.package}@${target.version}`))] })
+  await reifyRuntimeDependencies({ dir, add: [...new Set(npm.map((target) => `${target.package}@${target.version}`))] }).catch(
+    (error) => {
+      throw error instanceof RuntimeDependencyEscape ? new HostCodeFailure("path-escape") : error
+    },
+  )
   if (npm.length) {
     const lock = JSON.parse(readFileSync(join(dir, "package-lock.json"), "utf8")) as {
       packages: Record<string, { version?: string; integrity?: string }>

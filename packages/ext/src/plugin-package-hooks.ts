@@ -22,9 +22,9 @@ import { pluginProcessConfig } from "../../ui-mac/src/shared/plugin-mcp-config"
 import { resolvePackageModel } from "./model-facts"
 import { ASK_AGENT, READONLY_AGENT } from "../../ui-mac/src/shared/permission-tier"
 import { PACKAGE_HOOK_CONTEXT_ID, renderWrapper } from "./context-injection"
-import { mkdtempSync, writeFileSync, chmodSync, rmSync, watchFile, unwatchFile, type Stats } from "node:fs"
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, watch, statSync, type FSWatcher, type Stats } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, resolve, isAbsolute } from "node:path"
+import { basename, dirname, join, resolve, isAbsolute } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 
 type Installed = ReturnType<typeof allInstalledPluginPackages>[number]
@@ -76,7 +76,7 @@ export async function registerPackageHooks(
   const promptEpoch = new Map<string, number>()
   const sessionEpoch = new Map<string, object>()
   const environmentFiles = new Map<string, { lifetime: object; file: string }>()
-  const fileWatches = new Map<string, { lifetime: object; paths: Map<string, (current: Stats, previous: Stats) => void>; pending: Promise<void> }>()
+  const fileWatches = new Map<string, { lifetime: object; paths: Map<string, FSWatcher>; pending: Promise<void> }>()
   const dynamicWatches = new Map<string, Map<string, { paths: string[]; valid(): boolean }>>()
   const configResults = new Map<string, Map<string, { valid(): boolean; result: Promise<HookResult | undefined> }>>()
   const batches = new Map<string, { complete: Set<string>; pending: Map<string, Promise<Contribution[]>> }>()
@@ -605,32 +605,43 @@ export async function registerPackageHooks(
     const state = fileWatches.get(sessionID)
     if (!state) return
     fileWatches.delete(sessionID)
-    for (const [file, listener] of state.paths) unwatchFile(file, listener)
+    for (const watcher of state.paths.values()) watcher.close()
     state.paths.clear()
   }
   const reconcileFileWatches = (sessionID: string) => {
     const lifetime = sessionEpoch.get(sessionID)
     const handlers = handlersFor("FileChanged", sessionID)
     if (!lifetime || departed.has(sessionID) || !handlers.length) { closeFileWatches(sessionID); return }
-    const state = fileWatches.get(sessionID) ?? { lifetime, paths: new Map<string, (current: Stats, previous: Stats) => void>(), pending: Promise.resolve() }
+    const state = fileWatches.get(sessionID) ?? { lifetime, paths: new Map<string, FSWatcher>(), pending: Promise.resolve() }
     fileWatches.set(sessionID, state)
     const dynamic = dynamicWatches.get(sessionID)
     if (dynamic) for (const [id, entry] of dynamic) if (!entry.valid()) dynamic.delete(id)
     const wanted = new Set(handlers.flatMap(handler => filePaths(sessionID, handler)))
-    for (const [file, listener] of state.paths) if (!wanted.has(file)) { unwatchFile(file, listener); state.paths.delete(file) }
+    for (const [file, watcher] of state.paths) if (!wanted.has(file)) { watcher.close(); state.paths.delete(file) }
     for (const file of wanted) {
       if (state.paths.has(file)) continue
-      const listener = (current: Stats, previous: Stats) => {
-        const event = !current.isFile() ? previous.isFile() ? "unlink" : undefined
-          : !previous.isFile() ? "add"
-          : current.mtimeMs !== previous.mtimeMs || current.size !== previous.size || current.ino !== previous.ino ? "change" : undefined
+      const snapshot = () => { try { return statSync(file) } catch { return undefined } }
+      let previous: Stats | undefined = snapshot()
+      const listener = () => {
+        const current = snapshot()
+        const before = previous
+        previous = current
+        const event = !current?.isFile() ? before?.isFile() ? "unlink" : undefined
+          : !before?.isFile() ? "add"
+          : current.mtimeMs !== before.mtimeMs || current.size !== before.size || current.ino !== before.ino ? "change" : undefined
         if (!event) return
         state.pending = state.pending.then(async () => {
           if (fileWatches.get(sessionID) !== state || !state.paths.has(file) || sessionEpoch.get(sessionID) !== lifetime) return
           await run("FileChanged", sessionID, { file_path: file, event })
         }).catch(error => input.log("runtime-failed: package FileChanged: " + String(error)))
       }
-      try { watchFile(file, { interval: 100, persistent: false }, listener); state.paths.set(file, listener) }
+      // Event-driven: watch the parent directory so a file that does not exist yet still reports "add".
+      try {
+        const base = basename(file)
+        const watcher = watch(dirname(file), { persistent: false }, (_kind, name) => { if (name === null || String(name) === base) listener() })
+        watcher.on("error", error => input.log("runtime-failed: package file watch: " + String(error)))
+        state.paths.set(file, watcher)
+      }
       catch (error) { input.log("runtime-failed: package file watch: " + String(error)) }
     }
   }

@@ -1,8 +1,45 @@
 // north-star:codepuppy-owned — main prepares managed runtime trees without running package scripts.
 import { Effect } from "effect"
 import { NpmConfig } from "./npm-config.js"
-import { isAbsolute } from "node:path"
-import { realpathSync } from "node:fs"
+import { isAbsolute, relative, sep } from "node:path"
+import { existsSync, readFileSync, realpathSync } from "node:fs"
+
+export class RuntimeDependencyEscape extends Error {
+  readonly code = "path-escape"
+  constructor(readonly spec: string) {
+    super("dependency specifier escapes the staging root: " + spec)
+  }
+}
+
+const DEPENDENCY_FIELDS = ["dependencies", "optionalDependencies", "peerDependencies", "devDependencies"] as const
+
+/** Runs before reify: `link:` always, and `file:`/path specs resolving outside the staging root, never reach the installer. */
+async function assertContainedDependencies(root: string) {
+  const file = root + sep + "package.json"
+  if (!existsSync(file)) return
+  const manifest = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>
+  const { default: npa } = await import("npm-package-arg")
+  const inside = (target: string) => {
+    const rel = relative(root, existsSync(target) ? realpathSync(target) : target)
+    return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep))
+  }
+  for (const field of DEPENDENCY_FIELDS) {
+    const deps = manifest[field]
+    if (!deps || typeof deps !== "object") continue
+    for (const [name, spec] of Object.entries(deps as Record<string, unknown>)) {
+      if (typeof spec !== "string") continue
+      if (spec.startsWith("link:")) throw new RuntimeDependencyEscape(name + "@" + spec)
+      let parsed: ReturnType<typeof npa>
+      try {
+        parsed = npa.resolve(name, spec, root)
+      } catch {
+        continue
+      }
+      if ((parsed.type === "file" || parsed.type === "directory") && parsed.fetchSpec && !inside(parsed.fetchSpec))
+        throw new RuntimeDependencyEscape(name + "@" + spec)
+    }
+  }
+}
 
 /** Policy checks keep the raw resource as well as npm's canonical package/alias or hosted Git name. */
 export async function runtimePluginPolicyNames(target: string): Promise<string[]> {
@@ -26,10 +63,12 @@ export async function reifyRuntimeDependencies(input: {
   registry?: string
 }) {
   const { Arborist } = await import("@npmcli/arborist")
+  const path = realpathSync(input.dir)
+  await assertContainedDependencies(path)
   const options = {
     ...(await Effect.runPromise(NpmConfig.load(input.config ?? input.dir))),
     ...(input.registry ? { registry: input.registry } : {}),
-    path: realpathSync(input.dir),
+    path,
     ignoreScripts: true,
     audit: false,
     windowsHide: true,

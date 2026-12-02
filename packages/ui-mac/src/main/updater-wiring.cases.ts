@@ -155,7 +155,7 @@ beforeEach(() => {
   __resetCodePuppyEnvironmentForTests()
   initCodePuppyEnvironment({ userDataPath: appData + "/userData", isPackaged: true, channel: "prod", appDataDir: appData, env: {} })
   feedFiles = files()
-  manifest = { ...structuredClone(sample), keyId, version, releaseTag: `v${version}` }
+  manifest = { ...structuredClone(sample), keyId, version, releaseTag: `v${version}`, repo: "impharaon/alpha-code" }
   manifest.updater.feeds.forEach((feed) => { feed.version = version })
   signedManifest()
 })

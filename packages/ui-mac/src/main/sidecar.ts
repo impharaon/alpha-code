@@ -55,6 +55,9 @@ import {
   type PinnedFileRequest,
 } from "../../../util/src/codepuppy-connector-launch"
 import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
+// MCP 2026 §4.3:远端技能的同意由 main 持有;引擎只经这一个端口上报观察、读取决定(SkillConsentHost)。
+import { publishSkillConsentHost } from "@opencode/util/codepuppy-skill-consent"
+import { createSkillConsentRequester, type SkillConsentRequestMessage } from "./skill-consent-message"
 // `#1713` 契约 C:引擎配置闸门问「这个项目文件夹用户允许过没有」,读法是 #1709 的同一个。
 import { answerProjectConfigView } from "./sidecar-project-config-view"
 import {
@@ -187,6 +190,7 @@ type SidecarMessage =
   | ConnectorLaunchSidecarMessage
   | PinnedFileRequest
   | PinnedFileCancel
+  | SkillConsentRequestMessage
 
 type ParentPort = {
   postMessage(message: SidecarMessage): void
@@ -200,11 +204,13 @@ let engine: StoppableEngine | undefined
 let execution: Awaited<ReturnType<typeof installExecutionHost>> | undefined
 let readProjectConfigView: (typeof import("virtual:opencode-server"))["projectConfigView"] | undefined
 const credentials = createCredentialRequester((message) => parentPort.postMessage(message))
+const skillConsent = createSkillConsentRequester((message) => parentPort.postMessage(message))
 
 parentPort.on("message", (event) => {
   if (execution?.receive(event.data)) return
   if (packageManagerRequester?.receive(event.data)) return
   if (connectorLaunch?.receive(event.data)) return
+  if (skillConsent.receive(event.data)) return
   const command = parseCommand(event.data)
   if (!command) return
   if (command.type === "plugin-mcp-proxies") {
@@ -227,6 +233,7 @@ parentPort.on("message", (event) => {
     credentials.close("sidecar stopping")
     packageManagerRequester?.close()
     connectorLaunch?.close()
+    skillConsent.close()
     void stop()
     return
   }
@@ -316,6 +323,8 @@ async function start(command: StartCommand) {
       })
       publishConnectorLaunchHost(connectorLaunch.host)
     }
+    // MCP 2026 §4.3:在 import 引擎之前发布;没有它,引擎里的远端技能一律不可用。
+    publishSkillConsentHost(skillConsent.host)
     // #613:注入结果必须捕获并随 ready 上报 —— 注入失败 = 引擎起来了但整份 alpha 配置丢失
     // (模型全灰),不上报则 main/renderer 无从与「引擎未就绪」区分。`#1667`:注入不再经环境变量交给引擎
     // (H1 下引擎核心不读 `OPENCODE_CONFIG_CONTENT` 一类变量),结果里带着要放进 `start()` 选项的配置。

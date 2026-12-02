@@ -61,6 +61,8 @@ import { customProviderSecretValues } from "./codepuppy-byok-keys"
 import { ignoredConfigProviderBlocks, ignoredConfigRemoteMcpEntries } from "./ext-config"
 import { readCustomProviderRecords } from "./custom-provider-records"
 import { installedMcpDestinations } from "./packages-store/queries"
+import { packagesStore } from "./packages-store/service"
+import { createMcpSkillConsentHost } from "./mcp-skill-consent-host"
 import { buildCodePuppyModelConfig } from "./codepuppy-models"
 import { watchExplicitSources, writeEngineConfigForFork } from "./engine-explicit-config"
 import { pinAppliedCatalog } from "./codepuppy-live-allowlist"
@@ -236,6 +238,9 @@ export function pushCredentialsToSidecar(): void {
 // 下一次 fork 再试(不把一次失败钉成永久失败)。它的结构化记录(每条 CONNECT 的 allow / deny 与原因)进 main 日志,
 // deny 走 warn —— 「工具把数据发到未授权目的地时失败且可见」的可见就在这一行。
 let egressProxySingleton: Promise<EgressProxyHandle> | undefined
+
+// MCP 2026 §4.3 / §4.8:远端技能同意的 main 半边。一个 app 运行一份(观察修订号跨 sidecar 换代递增),同意行只在 packages.db。
+const skillConsents = createMcpSkillConsentHost(() => packagesStore())
 function ensureEgressPolicyProxy(): Promise<EgressProxyHandle> {
   if (!egressProxySingleton) {
     const log = (record: EgressLogRecord) => {
@@ -1181,6 +1186,7 @@ export async function spawnLocalServer(
       }
     }
     if (pinnedFiles.receive(message)) return
+    if (skillConsents.receive(message, (reply) => child.postMessage(reply))) return
     if (connectorMain?.receive(message)) return
     if (documents?.receive(message, (reply) => child.postMessage(reply))) return
     if (packageSessions.receive(message)) return

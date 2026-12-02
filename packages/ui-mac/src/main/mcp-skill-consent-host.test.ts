@@ -1,0 +1,111 @@
+import { expect, test } from "bun:test"
+import { createHash } from "node:crypto"
+import { DatabaseSync } from "node:sqlite"
+import type { McpSkill, RemoteSkillRef, SkillConsentCommand, SkillFile } from "@opencode/util/codepuppy-skill-consent"
+import { createMcpSkillConsentHost, type SkillConsentStore } from "./mcp-skill-consent-host"
+import { PACKAGES_MIGRATIONS, PACKAGES_SCHEMA } from "./packages-store/schema"
+import { decideMcpSkillConsent, readMcpSkillConsent } from "./packages-store/mcp-skill-consents"
+import { createSkillConsentRequester, type SkillConsentReplyMessage } from "./skill-consent-message"
+
+const sha = (input: string | Uint8Array) => createHash("sha256").update(input).digest("hex")
+const ref: RemoteSkillRef = { scope: { kind: "project", projectKey: "/work/app" }, serverKey: "server-key-1", uri: "skill://docs/review/SKILL.md" }
+const file = (uri: string, body: string): SkillFile => ({ uri, digest: `sha256:${sha(body)}`, size: Buffer.byteLength(body) })
+const entry = (resources: SkillFile[]): McpSkill & { resources: SkillFile[] } => ({
+  uri: ref.uri,
+  frontmatter: { name: "review", description: "Reviews a change" },
+  resources,
+})
+const rootV1 = file(ref.uri, "root v1")
+const v1 = entry([rootV1, file("skill://docs/review/notes.md", "notes")])
+const v2 = entry([file(ref.uri, "root v2"), file("skill://docs/review/notes.md", "notes")])
+// §4.3 static formula, computed independently of the code under test.
+const staticDigest = (value: McpSkill & { resources: SkillFile[] }) =>
+  sha(JSON.stringify([value.uri, value.resources.toSorted((a, b) => Buffer.compare(Buffer.from(a.uri), Buffer.from(b.uri))).map((f) => [f.uri, f.digest, f.size])]))
+
+function ledger() {
+  const db = new DatabaseSync(":memory:")
+  db.exec(PACKAGES_SCHEMA)
+  for (const step of PACKAGES_MIGRATIONS) db.exec(step)
+  const store: SkillConsentStore = { read: (fn) => fn(db), write: async (fn) => fn(db) }
+  return { db, store }
+}
+
+/** The engine's requester and main's host joined the way parentPort joins them: every message is structured-cloned. */
+function wired(store: () => SkillConsentStore) {
+  const main = createMcpSkillConsentHost(store)
+  const sidecar = createSkillConsentRequester((message) => {
+    main.receive(structuredClone(message), (reply: SkillConsentReplyMessage) => sidecar.receive(structuredClone(reply)))
+  })
+  return { main, sidecar }
+}
+const allow = (db: DatabaseSync, contentSha256: string, revision: number) =>
+  decideMcpSkillConsent(db, { ref, decision: "allow", expectedSha256: contentSha256, expectedRevision: revision, current: { contentSha256, revision } })
+
+test("a static observation crosses the port, main recomputes its digest, and only a stored match reads as approved", async () => {
+  const { db, store } = ledger()
+  const { sidecar } = wired(() => store)
+  const first = await sidecar.host.command({ action: "observe", ref, observation: { entry: v1 } })
+  expect(first).toEqual({ ok: true, action: "observe", consent: { state: "unapproved", binding: { kind: "static" }, contentSha256: staticDigest(v1) }, revision: 1 })
+  expect(await sidecar.host.command({ action: "read", ref })).toMatchObject({ ok: true, consent: { state: "unapproved" }, revision: 1 })
+  allow(db, staticDigest(v1), 1)
+  expect(await sidecar.host.command({ action: "observe", ref, observation: { entry: v1 } })).toMatchObject({ ok: true, consent: { state: "approved" }, revision: 1 })
+  expect(await sidecar.host.command({ action: "read", ref })).toMatchObject({ ok: true, consent: { state: "approved" }, revision: 1 })
+})
+
+test("a changed manifest revokes the approval when observed, bumps the revision, and old bytes never revive it", async () => {
+  const { db, store } = ledger()
+  const { sidecar } = wired(() => store)
+  await sidecar.host.command({ action: "observe", ref, observation: { entry: v1 } })
+  allow(db, staticDigest(v1), 1)
+  const changed = await sidecar.host.command({ action: "observe", ref, observation: { entry: v2 } })
+  expect(changed).toEqual({ ok: true, action: "observe", consent: { state: "changed", binding: { kind: "static" }, contentSha256: staticDigest(v2) }, revision: 2 })
+  expect(readMcpSkillConsent(db, ref)).toBeUndefined()
+  expect(await sidecar.host.command({ action: "read", ref })).toMatchObject({ consent: { state: "changed" }, revision: 2 })
+  expect(await sidecar.host.command({ action: "observe", ref, observation: { entry: v1 } })).toMatchObject({ consent: { state: "changed", contentSha256: staticDigest(v1) }, revision: 3 })
+})
+
+test("dynamic consent binds the root bytes main received; their digest is recomputed, not taken from the caller", async () => {
+  const { db, store } = ledger()
+  const { sidecar } = wired(() => store)
+  const bytes = new TextEncoder().encode("---\nname: review\ndescription: Reviews a change\n---\nbody\r\n")
+  const dynamic: McpSkill & { resources: "dynamic" } = { ...entry([]), resources: "dynamic" }
+  // A caller-claimed digest rides along and must not matter.
+  const observation = { entry: dynamic, skillMdBytes: bytes, contentSha256: "f".repeat(64) } as never
+  const reply = await sidecar.host.command({ action: "observe", ref, observation })
+  const expected = sha(JSON.stringify([ref.uri, "dynamic", sha(bytes), bytes.byteLength]))
+  expect(reply).toEqual({
+    ok: true,
+    action: "observe",
+    consent: { state: "unapproved", binding: { kind: "dynamic", skillMdSha256: sha(bytes), skillMdByteLength: bytes.byteLength }, contentSha256: expected },
+    revision: 1,
+  })
+  allow(db, expected, 1)
+  const edited = new TextEncoder().encode("---\nname: review\ndescription: Reviews a change\n---\nbody\n")
+  expect(await sidecar.host.command({ action: "observe", ref, observation: { entry: dynamic, skillMdBytes: edited } })).toMatchObject({ consent: { state: "changed" }, revision: 2 })
+})
+
+test("the engine port never decides: decide, preview and malformed observations are refused without writing", async () => {
+  const { db, store } = ledger()
+  const { sidecar } = wired(() => store)
+  const refused: SkillConsentCommand[] = [
+    { action: "decide", ref, expectedSha256: staticDigest(v1), expectedRevision: 1, decision: "allow" },
+    { action: "preview", ref },
+    { action: "observe", ref, observation: { entry: { ...v1, uri: "skill://other/SKILL.md" } } },
+    { action: "observe", ref, observation: { entry: { ...v1, resources: [{ ...rootV1, digest: "sha256:XYZ" as `sha256:${string}` }] } } },
+    { action: "observe", ref, observation: { entry: { ...v1, resources: "dynamic" } } as never },
+  ]
+  for (const command of refused) expect(await sidecar.host.command(command)).toEqual({ ok: false, reason: "integrity-error" })
+  expect(db.prepare("SELECT COUNT(*) AS n FROM mcp_skill_consents").get()?.n).toBe(0)
+})
+
+test("an unavailable store or a closed port reads as unavailable, never as approval", async () => {
+  const { sidecar } = wired(() => {
+    throw new Error("extension database is closing")
+  })
+  expect(await sidecar.host.command({ action: "observe", ref, observation: { entry: v1 } })).toEqual({ ok: false, reason: "store-unavailable" })
+  const stalled = createSkillConsentRequester(() => {})
+  const waiting = stalled.host.command({ action: "read", ref })
+  stalled.close()
+  expect(await waiting).toEqual({ ok: false, reason: "store-unavailable" })
+  expect(await stalled.host.command({ action: "read", ref })).toEqual({ ok: false, reason: "store-unavailable" })
+})

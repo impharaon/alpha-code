@@ -85,8 +85,15 @@ async function captureWithDependency(files: Record<string, string>, owned: Recor
   const manifest = JSON.parse(readFileSync(join(source, "package.json"), "utf8"))
   manifest.name = "runtime-contract-fixture"
   delete manifest.devDependencies
-  manifest.dependencies = { "opencode-skills-hub": "file:" + packed }
-  return captureFixture("superpowers", { "package.json": JSON.stringify(manifest), ...owned }, "opencode")
+  // The tarball is a captured member of the tree: out-of-staging file: dependencies are refused before reify.
+  manifest.dependencies = { "opencode-skills-hub": "file:./dependency.tgz" }
+  const capture = await captureFixture("superpowers", { "package.json": JSON.stringify(manifest), ...owned }, "opencode")
+  const bytes = new Uint8Array(readFileSync(packed))
+  return {
+    ...capture,
+    nodes: [...capture.nodes, { kind: "file" as const, path: "dependency.tgz", mode: 0o644, bytes: bytes.length, digest: `sha256:${sha256Hex(bytes)}` as const }],
+    readFile: async (path: string) => (path === "dependency.tgz" ? bytes : capture.readFile(path)),
+  }
 }
 
 test("declarations stay hashed while package and dependency declaration syntax and dependency paths pass prepare", async () => {

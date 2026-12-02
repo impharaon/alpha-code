@@ -83,14 +83,15 @@ test("pre-reify rejects link: and out-of-staging file: dependencies but keeps a 
   const outside = join(root, "outside")
   mkdirSync(outside)
   writeFileSync(join(outside, "package.json"), '{"name":"outside","version":"1.0.0"}')
+  let count = 0
   const stage = (name: string, deps: Record<string, string>) => {
-    const dir = join(root, name)
+    const dir = join(root, name + "-" + count++)
     mkdirSync(dir)
     writeFileSync(join(dir, "package.json"), JSON.stringify({ private: true, dependencies: deps }))
     return dir
   }
   for (const spec of ["link:../outside", "file:../outside", "file:" + outside, "file:../outside/package.json"])
-    await expect(reifyRuntimeDependencies({ dir: stage("bad" + spec.length + spec.length % 7, { outside: spec }) })).rejects.toBeInstanceOf(
+    await expect(reifyRuntimeDependencies({ dir: stage("bad", { outside: spec }) })).rejects.toBeInstanceOf(
       RuntimeDependencyEscape,
     )
   // A symlink inside staging that points outside is an escape too.

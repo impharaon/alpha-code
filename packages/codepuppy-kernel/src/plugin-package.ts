@@ -1,6 +1,7 @@
 export { PLUGIN_HOOK_EVENTS } from "./plugin-hook-events"
 import { sha256Hex } from "./sha256"
 import { canonicalJsonBytes } from "./canonical-json"
+import { privilegedEntryBindings } from "./package-path-bindings"
 
 export type Sha256 = `sha256:${string}`
 export type RelPath = string
@@ -33,11 +34,12 @@ export type Capture = { source: Source; marketplaceEntry?: MarketplaceInline; re
   | { materialization: "copy"; nodes: readonly TreeNode[] }
   | { materialization: "link"; bindingId: Sha256; topLevel: readonly LinkedNode[]; readDirectory(path: RelPath): Promise<readonly LinkedNode[]> }
 )
-export type Text = readonly (string | { binding: "pluginRoot" | "skillDir" | "projectDir" | "pluginData" } | { secret: string } | { option: string } | { environment: { name: string; default?: Text } })[]
+export type PackagePathBinding = "pluginRoot" | "skillDir" | "projectDir" | "pluginData" | "bundledNode" | "bundledOfficePython" | "appResources" | "firstPartyCacheRoot"
+export type Text = readonly (string | { binding: PackagePathBinding } | { secret: string } | { option: string } | { environment: { name: string; default?: Text } })[]
 export type PluginOption = { type: "string" | "number" | "boolean"; title: string; description: string; required: boolean; sensitive: boolean; default?: string | number | boolean | { secret: string } }
 export type EnvironmentForward = { name: string; source: "local" | "remote" }
 export type McpTimeouts = { startupMs?: number; catalogMs?: number; executionMs?: number }
-export type PackageTextBindings = { pluginRoot: string; skillDir?: string; projectDir: string; pluginData: string; resolveOption(key: string): string | number | boolean | undefined; resolveEnvironment(name: string): string | undefined; resolveSecret(id: string): string | undefined }
+export type PackageTextBindings = { pluginRoot: string; skillDir?: string; projectDir: string; pluginData: string; bundledNode?: string; bundledOfficePython?: string; appResources?: string; firstPartyCacheRoot?: string; resolveOption(key: string): string | number | boolean | undefined; resolveEnvironment(name: string): string | undefined; resolveSecret(id: string): string | undefined }
 export type ToolRule = { tool: string; pattern?: string }
 export type ModelHint = { alias: string } | { providerID: string; modelID: string }
 export type ArgumentSyntax = "claude" | "codex" | "opencode" | "literal"
@@ -131,7 +133,7 @@ export type Entry = EntryBase &
     | {
         kind: "mcp"
         transport: "stdio"
-        officialRecipe?: "dbhub-readonly-v1"
+        officialRecipe?: "dbhub-readonly-v1" | "dbhub-readonly-v2"
         command: Text[]
         environment: Record<string, Text>
         forwardEnvironment?: EnvironmentForward[]
@@ -164,7 +166,7 @@ export type Diagnostic = {
   sourceName?: string
   message: string
 }
-export const KERNEL_REVISION = 3
+export const KERNEL_REVISION = 4
 export type PackageId = string
 export type Sri = `sha512-${string}`
 export type SourceV2 = Source | { kind: "bundled"; locator: string }
@@ -201,12 +203,15 @@ export type EntryV2 = Entry
   | (EntryBase & { kind: "opencode-plugin"; target: OpenCodePluginTarget; options?: Json })
   | (EntryBase & { kind: "cloud"; behavior: CloudBehaviorV1 | CloudPipelineBehavior })
 
+export type PresentationLocale = "zh" | "en"
+export type LocalizedPackageCopy = { displayName: string; description: string; toolDescriptions?: Record<string, string> }
 export type PackagePresentation = {
   displayName?: string
   category?: string
   license?: string
   tools?: string[]
   runtimeDep?: string
+  locales?: Partial<Record<PresentationLocale, LocalizedPackageCopy>>
 }
 
 export type PluginPackageV2 = {
@@ -232,6 +237,8 @@ export type PluginPackageV2 = {
 )
 /** Minimum grammar revision used by this package, independent of its declared requirement. */
 export function requiredKernelRevision(pkg: PluginPackageV2): number {
+  if (pkg.presentation?.locales !== undefined || pkg.entries.some(entry =>
+    entry.kind === "mcp" && entry.officialRecipe === "dbhub-readonly-v2" || privilegedEntryBindings(entry).length > 0)) return 4
   if (pkg.presentation !== undefined) return 3
   if (pkg.entries.some(entry => entry.kind === "cloud" || entry.kind === "mcp" && entry.officialRecipe !== undefined)) return 2
   return 1
@@ -336,7 +343,8 @@ export function renderPluginText(text: Text, paths: Pick<PackageTextBindings, "p
     if ("secret" in part) return paths.resolveSecret?.(part.secret) ?? "{secret:" + part.secret + "}"
     if ("option" in part) return String(paths.resolveOption?.(part.option) ?? "${user_config." + part.option + "}")
     if ("environment" in part) return paths.resolveEnvironment?.(part.environment.name) ?? (part.environment.default ? renderPluginText(part.environment.default, paths) : "${" + part.environment.name + "}")
-    return paths[part.binding] ?? "${" + (part.binding === "pluginData" ? "CLAUDE_PLUGIN_DATA" : "CLAUDE_SKILL_DIR") + "}"
+    return paths[part.binding] ?? "${" + (part.binding === "pluginData" ? "CLAUDE_PLUGIN_DATA" :
+      ["pluginRoot", "skillDir", "projectDir"].includes(part.binding) ? "CLAUDE_SKILL_DIR" : part.binding) + "}"
   }).join("")
 }
 
@@ -452,11 +460,18 @@ function languageServer(value: unknown): value is LanguageServer {
 function officialMcpRecipe(value: Record<string, unknown>): boolean {
   if (value.officialRecipe === undefined) return true
   if (value.timeoutMs !== undefined || value.timeouts !== undefined) return false
-  if (value.transport === "stdio") return value.officialRecipe === "dbhub-readonly-v1" &&
-    ["forwardEnvironment", "floatingVersion", "cwd"].every(key => value[key] === undefined) &&
-    Array.isArray(value.command) && value.command.length === 5 &&
-    value.command.every((part, index) => literalText(part, ["npx", "-y", "@bytebase/dbhub@1.5.0", "--transport", "stdio"][index]!)) &&
-    object(value.environment) && Object.keys(value.environment).length === 0
+  if (value.transport === "stdio") {
+    if (!["forwardEnvironment", "floatingVersion", "cwd"].every(key => value[key] === undefined) ||
+      !object(value.environment) || Object.keys(value.environment).length !== 0 || !Array.isArray(value.command)) return false
+    if (value.officialRecipe === "dbhub-readonly-v1") return value.command.length === 5 &&
+      value.command.every((part, index) => literalText(part, ["npx", "-y", "@bytebase/dbhub@1.5.0", "--transport", "stdio"][index]!))
+    return value.officialRecipe === "dbhub-readonly-v2" && value.command.length === 4 &&
+    Array.isArray(value.command[0]) && value.command[0].length === 1 && object(value.command[0][0]) &&
+    value.command[0][0].binding === "bundledNode" &&
+    Array.isArray(value.command[1]) && value.command[1].length === 2 && object(value.command[1][0]) &&
+    value.command[1][0].binding === "pluginRoot" && value.command[1][1] === "/dist/dbhub-stdio.mjs" &&
+    literalText(value.command[2], "--transport") && literalText(value.command[3], "stdio")
+  }
   return value.officialRecipe === "github-remote-v1" && literalText(value.url, "https://api.githubcopilot.com/mcp/") &&
     (value.oauth === undefined || value.oauth === false) && object(value.headers) && Object.keys(value.headers).length === 3 &&
     Array.isArray(value.headers.Authorization) && value.headers.Authorization.length === 2 && value.headers.Authorization[0] === "Bearer " &&
@@ -562,7 +577,7 @@ function text(value: unknown): value is Text {
   return Array.isArray(value) && value.every(part => {
     if (typeof part === "string") return true
     if (!object(part)) return false
-    if ("binding" in part) return keys(part, ["binding"]) && ["pluginRoot", "skillDir", "projectDir", "pluginData"].includes(String(part.binding))
+    if ("binding" in part) return keys(part, ["binding"]) && ["pluginRoot", "skillDir", "projectDir", "pluginData", "bundledNode", "bundledOfficePython", "appResources", "firstPartyCacheRoot"].includes(String(part.binding))
     if ("secret" in part) return keys(part, ["secret"]) && typeof part.secret === "string"
     if ("option" in part) return keys(part, ["option"]) && typeof part.option === "string"
     return keys(part, ["environment"]) && object(part.environment) && keys(part.environment, ["name", "default"]) &&

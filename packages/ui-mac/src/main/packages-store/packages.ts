@@ -26,6 +26,7 @@ import { dirname, join } from "node:path"
 import type { ExtensionRuntimeSnapshotV1 } from "../../shared/extension-runtime-snapshot"
 import { writeLayerFile } from "../layer-file"
 import { layoutPaths } from "../user-data-layout"
+import { semverGt } from "../first-party-seed"
 import {
   PackagesStoreError,
   type AfterCommit,
@@ -57,6 +58,11 @@ export type PackageInstall = {
   /** S17's main-side prepare supplies the runtime tree and policy resources, never the manifest. */
   nativeSource?: { file: string; entry: string; target: string }
   expectedGeneration?: number
+  /**
+   * Runs inside the serialized commit transaction against the live row; its componentStates replace `componentStates`
+   * (computed from state no concurrent write can change). Throwing rolls the commit back.
+   */
+  commitGuard?: (db: Writer, previous: Record<string, unknown> | undefined) => { componentStates: ReadonlyMap<string, boolean> }
   prepareHostCode?: (tx: Staging) => Promise<NonNullable<PackageInstall["hostCode"]>>
   hostCode?: {
     sourceKey: string
@@ -185,6 +191,8 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
       const previous = installedRow(db, manifest.id, scope)
       if (input.expectedGeneration !== undefined && Number(previous?.generation ?? 0) !== input.expectedGeneration)
         throw new PackagesStoreError("integrity", "revision-changed")
+      const guarded = input.commitGuard?.(db, previous)
+      const componentStates = guarded?.componentStates ?? input.componentStates
       const manifestDigest: Sha256 = `sha256:${sha256Hex(new TextEncoder().encode(canonicalJson(manifest)))}`
       const at = new Date().toISOString()
       const row = db
@@ -292,8 +300,8 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
           digest,
           entry.kind === "opencode-plugin" && !nativeAdmitted
             ? 0
-            : input.componentStates?.has(entry.id)
-              ? Number(input.componentStates.get(entry.id))
+            : componentStates?.has(entry.id)
+              ? Number(componentStates.get(entry.id))
               : (state?.enabled ?? 1),
           entry.kind === "opencode-plugin" ? (prepared.runtime?.digest ?? null) : null,
           entry.kind === "opencode-plugin" ? canonicalJson(resources ?? []) : null,
@@ -338,11 +346,16 @@ export function isPackageReadyToEnable(
   )
 }
 
-export type PackageUpgrade = Pick<PackageInstall, "manifest" | "scope" | "readFile" | "secrets" | "grants" | "preinstalled">
+export type PackageUpgrade = Pick<PackageInstall, "manifest" | "scope" | "readFile" | "secrets" | "grants" | "preinstalled"> & {
+  /** Commit only over an installed version this one is strictly newer than; otherwise a clean no-op (`skipped: "not-newer"`). */
+  requireNewerVersion?: boolean
+}
 
 /**
  * Updates an installed package through installPackage, keeping the package switch and every existing
  * component switch. A component new in this version follows an enabled package when nothing is missing.
+ * The installed row, its switches and its stored secrets are read inside the serialized commit transaction,
+ * so a concurrent component toggle or a newer upgrade committed meanwhile is never overwritten.
  */
 export async function upgradePreservingPreferences(store: PackagesStore, userDataPath: string, candidate: PackageUpgrade) {
   const decoded = decodePluginPackageV2(candidate.manifest)
@@ -350,38 +363,40 @@ export async function upgradePreservingPreferences(store: PackagesStore, userDat
     throw new PackagesStoreError("integrity", decoded.errors.map((error) => `${error.path}: ${error.detail}`).join("; "))
   const manifest = decoded.value
   const scope = packageScope(candidate.scope)
-  const prior = store.read((db) => {
-    const row = installedRow(db, manifest.id, scope)
-    if (!row) return undefined
-    return {
-      generation: Number(row.generation),
-      enabled: row.desired_state === "enabled",
-      components: new Map(
-        db.prepare("SELECT entry_id, kind, enabled FROM components WHERE pkg = ?").all(row.pkg!)
-          .map((component) => [String(component.entry_id), { kind: String(component.kind), enabled: component.enabled === 1 }]),
-      ),
-      secretIds: new Set(
-        db.prepare("SELECT secret_id FROM package_secrets WHERE pkg = ?").all(row.pkg!).map((secret) => String(secret.secret_id)),
-      ),
-    }
-  })
-  if (!prior) throw new PackagesStoreError("integrity", "Package is not installed")
-  const added = prior.enabled && isPackageReadyToEnable(manifest, candidate.secrets, prior.secretIds)
-  const componentStates = new Map(
-    manifest.entries.map((entry) => {
-      const old = prior.components.get(entry.id)
-      return [entry.id, old?.kind === entry.kind ? old.enabled : added] as const
-    }),
-  )
+  if (!store.read((db) => installedRow(db, manifest.id, scope))) throw new PackagesStoreError("integrity", "Package is not installed")
+  const { requireNewerVersion, ...install } = candidate
   // No desiredState: the conflict update keeps the user's package switch.
-  return installPackage(store, userDataPath, {
-    ...candidate,
+  const committed = installPackage(store, userDataPath, {
+    ...install,
     manifest,
     componentNames: exactComponentNames(manifest),
-    componentStates,
-    expectedGeneration: prior.generation,
+    commitGuard: (db, row) => {
+      if (!row) throw new PackagesStoreError("integrity", "Package is not installed")
+      const installedVersion = (JSON.parse(String(row.manifest_json)) as PluginPackageV2).version ?? ""
+      if (requireNewerVersion && !semverGt(manifest.version ?? "", installedVersion)) throw new PackagesStoreError("integrity", NOT_NEWER)
+      const components = new Map(
+        db.prepare("SELECT entry_id, kind, enabled FROM components WHERE pkg = ?").all(row.pkg as number)
+          .map((component) => [String(component.entry_id), { kind: String(component.kind), enabled: component.enabled === 1 }]),
+      )
+      const secretIds = new Set(db.prepare("SELECT secret_id FROM package_secrets WHERE pkg = ?").all(row.pkg as number).map((secret) => String(secret.secret_id)))
+      const added = row.desired_state === "enabled" && isPackageReadyToEnable(manifest, candidate.secrets, secretIds)
+      return {
+        componentStates: new Map(manifest.entries.map((entry) => {
+          const old = components.get(entry.id)
+          return [entry.id, old?.kind === entry.kind ? old.enabled : added] as const
+        })),
+      }
+    },
   })
+  try {
+    return { ...(await committed), skipped: undefined }
+  } catch (error) {
+    // A newer version committed while this one was being prepared: nothing was written.
+    if (error instanceof PackagesStoreError && error.detail === NOT_NEWER) return { packageId: manifest.id, manifestDigest: undefined, pkg: undefined, skipped: "not-newer" as const }
+    throw error
+  }
 }
+const NOT_NEWER = "installed version is not older than this candidate"
 
 /** Reconciliation reads this before reinstalling a preinstalled package the user removed. */
 export function hasPreinstalledTombstone(db: Reader | Writer, packageId: string) {

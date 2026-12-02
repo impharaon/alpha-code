@@ -9,7 +9,7 @@ import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { reconcilePreinstalledPackages, reconcileRemoteFirstPartyUpdates, type FirstPartyWarning } from "./first-party-reconcile"
 import { PREINSTALL_SEED_SCHEMA, type PreinstallSeedManifestV1, type PreinstallSeedPackage } from "./first-party-seed"
 import { commitCatalogPackage, prepareCatalogPackage } from "./packages-store/catalog"
-import { hasPreinstalledTombstone, setComponentState, uninstallPackage } from "./packages-store/packages"
+import { hasPreinstalledTombstone, setComponentState, uninstallPackage, upgradePreservingPreferences } from "./packages-store/packages"
 import { installedPackages } from "./packages-store/queries"
 import { packagesStore } from "./packages-store/service"
 
@@ -89,7 +89,8 @@ test("channel 1: a newer seed that now needs host code is not applied silently",
 test("channel 1: one failing package (corrupt file, component conflict) is logged and the others still reconcile", async () => {
   const good = versioned("1.0.0")
   const corrupt = versioned("1.0.0", { id: base().id + "-corrupt" })
-  const conflicting = versioned("1.0.0", { id: base().id + "-twin" }) // same component names as `good`
+  // Same component name as `good` but a different definition (entry id) ⇒ the ledger refuses it as a conflict.
+  const conflicting = versioned("1.0.0", { id: base().id + "-twin", entries: base().entries.map((entry, index) => index === 0 ? { ...entry, id: entry.id + "-twin" } : entry) as PluginPackageV2["entries"] })
   const { report, warnings } = await reconcile(seedOf(corrupt, good, conflicting), async item => {
     if (item.id === corrupt.id) throw Error("seed ZIP failed integrity verification")
     return filesOf(item)
@@ -161,4 +162,46 @@ test("channel 2: a failing upgrade is only a structured warning", async () => {
   expect(result.upgraded).toEqual([])
   expect(warnings).toEqual([{ event: "first-party.remote-update", packageId: remote.id, code: "corrupt-file", detail: "Package asset could not be downloaded" }])
   expect(installedPackages()[0]!.manifest.version).toBe("1.0.0")
+})
+
+// Codex R1 Major 1: the version is re-checked inside the serialized commit. Here channel 2 checked 1.1.0 > 1.0.0,
+// and while it was still preparing 1.1.0 another refresh committed 1.2.0; the stale 1.1.0 must be a no-op.
+test("channel 2: a slower, older candidate that lands after a newer upgrade committed never downgrades it", async () => {
+  const manifest = versioned("1.0.0")
+  await reconcile(seedOf(manifest))
+  const firstParty = { ...base().ownership, distributed: "codepuppy", supportTier: "first-party" } as PluginPackageV2["ownership"]
+  const older = versioned("1.1.0", { ownership: firstParty })
+  const newer = versioned("1.2.0", { ownership: firstParty })
+  const catalog = catalogWithPackages(older)
+  const result = await reconcileRemoteFirstPartyUpdates({
+    store: packagesStore(), userDataPath: userDataPath(), catalog,
+    prepare: async packageId => {
+      const files = (await prepareCatalogPackage({ catalog: catalogWithPackages(newer), packageId, fetchAsset: agentZip })).files
+      await upgradePreservingPreferences(packagesStore(), userDataPath(), { manifest: newer, scope: "global", readFile: async path => files.get(path)!, preinstalled: true, requireNewerVersion: true })
+      return prepareCatalogPackage({ catalog, packageId, fetchAsset: agentZip })
+    },
+  })
+  expect(result).toMatchObject({ upgraded: [], skipped: [{ packageId: manifest.id, reason: "not-newer" }], failed: [] })
+  const after = installedPackages()[0]!
+  expect([after.manifest.version, after.generation]).toEqual(["1.2.0", 2])
+  // Control: without the in-commit check the same stale candidate would have been written over 1.2.0.
+  const files = await filesOf({ id: manifest.id, version: "1.1.0", preinstalled: true, manifest: older })
+  await upgradePreservingPreferences(packagesStore(), userDataPath(), { manifest: older, scope: "global", readFile: async path => files.get(path)!, preinstalled: true })
+  expect(installedPackages()[0]!.manifest.version).toBe("1.1.0")
+})
+
+// Codex R1 Major 2: the inherited component switches are read inside the serialized commit, so a toggle queued
+// ahead of the upgrade's commit (toggles do not bump the package generation) is kept.
+test("an upgrade queued behind a component toggle keeps the freshly disabled component off", async () => {
+  const manifest = versioned("1.0.0")
+  await reconcile(seedOf(manifest))
+  const off = manifest.entries[0]!.id
+  const next = versioned("1.1.0")
+  const files = await filesOf({ id: manifest.id, version: "1.1.0", preinstalled: true, manifest: next })
+  const toggle = setComponentState(packagesStore(), userDataPath(), manifest.id, "global", off, false)
+  const upgrade = upgradePreservingPreferences(packagesStore(), userDataPath(), { manifest: next, scope: "global", readFile: async path => files.get(path)!, preinstalled: true, requireNewerVersion: true })
+  await Promise.all([toggle, upgrade])
+  const after = installedPackages()[0]!
+  expect(after.manifest.version).toBe("1.1.0")
+  expect(after.entries.find(item => item.entry.id === off)!.enabled).toBe(false)
 })

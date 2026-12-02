@@ -58,7 +58,7 @@ function skillPackage(id: string, version: string, names: string[]) {
   const files = new Map(names.map(name => ["skills/" + name + "/SKILL.md", new TextEncoder().encode(`---\nname: ${name}\ndescription: ${name} ${version}\n---\nSkill ${name} at ${version}.\n`)]))
   const entries: EntryV2[] = names.map(name => ({ id: "skill:" + name, kind: "skill", sourceName: name, sourcePath: "skills/" + name + "/SKILL.md", directory: "skills/" + name, instruction: pluginText(`Skill ${name} at ${version}.`, "instruction"), invocation, display: {}, dependencies: [], mcpDependencies: [] }))
   const tree = [...files].map(([path, bytes]) => ({ kind: "file" as const, path, mode: 0o644, bytes: bytes.length, digest: `sha256:${sha256Hex(bytes)}` as const }))
-  const manifest: PluginPackageV2 = { schema: "codepuppy.plugin-package.v2", id, provider: "bundled", name: id, version, source: { kind: "created", locator: id }, entries, secrets: [], diagnostics: [], ownership: { authored: "test fixture", curated: false, distributed: "codepuppy", supportTier: "first-party" }, requires: { kernelRevision: KERNEL_REVISION }, risk: { hostCode: false }, materialization: "copy", tree, treeDigest: pluginTreeDigest(tree) }
+  const manifest: PluginPackageV2 = { schema: "codepuppy.plugin-package.v2", id, provider: "bundled", name: id.slice(id.indexOf(":") + 1), version, source: { kind: "created", locator: id }, entries, secrets: [], diagnostics: [], ownership: { authored: "test fixture", curated: false, distributed: "codepuppy", supportTier: "first-party" }, requires: { kernelRevision: KERNEL_REVISION }, risk: { hostCode: false }, materialization: "copy", tree, treeDigest: pluginTreeDigest(tree) }
   return { manifest, readFile: async (path: string) => files.get(path)! }
 }
 const actions: AfterCommit[] = [{ kind: "gc" }, { kind: "engine-reload", scope: "global" }, { kind: "engine-projection" }, { kind: "runtime-snapshot" }, { kind: "credential-push" }, { kind: "project-projection", scopeKey: "project" }]
@@ -474,7 +474,7 @@ test("official connector generations register before creation and GC retains bot
     return { value: undefined, afterCommit: [{ kind: "gc" }] }
   })
   for (const dir of [second.secret, second.config]) expect(existsSync(dir)).toBe(false)
-  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(1)
+  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
 })
 
 test("canonical updates replace the component set atomically and collect only the departing content tree", async () => {
@@ -552,7 +552,7 @@ test("recovery reports a snapshot replay failure and still collects orphan stagi
   const orphan = join(f.paths.staging, "orphan")
   mkdirSync(orphan, { recursive: true })
   expect(f.store.recover().warnings).toContainEqual({ action: "runtime-snapshot", detail: "Snapshot cannot be written" })
-  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(1)
+  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
   expect(existsSync(orphan)).toBe(false)
 })
 

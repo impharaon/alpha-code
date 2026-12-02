@@ -85,7 +85,7 @@ test("the offline check catches a changed seed, a changed ZIP, a missing ZIP and
   const seedFile = join(resources, PREINSTALL_SEED_PATH)
   const zipFile = join(resources, "catalog-v2", readPreinstallSeed(resources).packages[0]!.zipRelPath!)
   const original = { seed: readFileSync(seedFile), zip: readFileSync(zipFile) }
-  writeFileSync(seedFile, original.seed.toString().replace('"1.0.0"', '"1.0.1"'))
+  writeFileSync(seedFile, Buffer.concat([original.seed, Buffer.from(" ")])) // still a valid seed, different bytes
   expect(verifyPreinstallSeedIntegrity(resources).join("\n")).toContain("sha256 differs from the lock")
   writeFileSync(seedFile, original.seed)
   writeFileSync(zipFile, Buffer.concat([original.zip, Buffer.from("x")]))

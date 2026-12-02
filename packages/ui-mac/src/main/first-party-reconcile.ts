@@ -58,8 +58,10 @@ export async function reconcilePreinstalledPackages(input: {
       if (!semverGt(item.version, installed.version)) { report.skipped.push({ packageId: item.id, reason: "not-newer" }); continue }
       if (manifest.requires.kernelRevision > KERNEL_REVISION || manifest.risk.hostCode) { report.skipped.push({ packageId: item.id, reason: "needs-review" }); continue }
       const files = await input.readSeedFiles(item)
-      await upgradePreservingPreferences(input.store, input.userDataPath, { manifest, scope: "global", readFile: readerOf(files), preinstalled: true })
-      report.upgraded.push(item.id)
+      // The version is re-checked inside the commit: a newer row committed meanwhile is never downgraded.
+      const result = await upgradePreservingPreferences(input.store, input.userDataPath, { manifest, scope: "global", readFile: readerOf(files), preinstalled: true, requireNewerVersion: true })
+      if (result.skipped) report.skipped.push({ packageId: item.id, reason: "not-newer" })
+      else report.upgraded.push(item.id)
     } catch (error) {
       const warning = warningFor("first-party.preinstall", item.id, error)
       report.failed.push(warning)
@@ -95,8 +97,9 @@ export async function reconcileRemoteFirstPartyUpdates(input: {
       if (!silent || !semverGt(remote.version ?? "", row.version ?? "")) { report.skipped.push({ packageId: row.packageId, reason: silent ? "not-newer" : "needs-review" }); continue }
       const prepared = await input.prepare(row.packageId)
       if (prepared.manifest.version !== remote.version) throw Error("Prepared package differs from the catalog version")
-      await upgradePreservingPreferences(input.store, input.userDataPath, { manifest: prepared.manifest, scope: "global", readFile: readerOf(prepared.files), preinstalled: true })
-      report.upgraded.push(row.packageId)
+      const result = await upgradePreservingPreferences(input.store, input.userDataPath, { manifest: prepared.manifest, scope: "global", readFile: readerOf(prepared.files), preinstalled: true, requireNewerVersion: true })
+      if (result.skipped) report.skipped.push({ packageId: row.packageId, reason: "not-newer" })
+      else report.upgraded.push(row.packageId)
     } catch (error) {
       const warning = warningFor("first-party.remote-update", row.packageId, error)
       report.failed.push(warning)

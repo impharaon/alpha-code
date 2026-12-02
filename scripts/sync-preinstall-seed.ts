@@ -10,7 +10,7 @@
 //   bun scripts/sync-preinstall-seed.ts --from-dir <local-release-dir>
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { FIRST_PARTY_LOCK_PATH, FIRST_PARTY_RELEASE_REPOSITORY, PREINSTALL_SEED_PATH, SEED_ZIP_DIR, seedFromRelease, verifyPreinstallSeedIntegrity, type SeedFromRelease } from "../packages/ui-mac/src/main/first-party-seed"
 
 const RESOURCES = resolve(import.meta.dir, "../packages/ui-mac/resources")
@@ -28,10 +28,14 @@ export function writePreinstallSeed(resourcesRoot: string, result: SeedFromRelea
   return verifyPreinstallSeedIntegrity(resourcesRoot)
 }
 
-export function syncFromDirectory(releaseDir: string, resourcesRoot = RESOURCES) {
+/**
+ * `flatAssets`: a GitHub release stores every asset at its top level, so `packages/x.zip` in the manifest is the
+ * asset `x.zip`; a local build directory keeps the manifest's relative layout.
+ */
+export function syncFromDirectory(releaseDir: string, resourcesRoot = RESOURCES, flatAssets = false) {
   const root = resolve(releaseDir)
   const read = (relPath: string) => {
-    const file = resolve(root, relPath)
+    const file = resolve(root, flatAssets ? basename(relPath) : relPath)
     if (!file.startsWith(root + "/")) throw Error(`release path escapes the release directory: ${relPath}`)
     return readFileSync(file)
   }
@@ -57,7 +61,7 @@ if (import.meta.main) {
     if (download.exitCode !== 0) process.exit(download.exitCode ?? 1)
   }
   try {
-    const problems = syncFromDirectory(dir!)
+    const problems = syncFromDirectory(dir!, RESOURCES, tag !== undefined)
     if (problems.length) {
       for (const problem of problems) console.error("✗ " + problem)
       process.exit(1)

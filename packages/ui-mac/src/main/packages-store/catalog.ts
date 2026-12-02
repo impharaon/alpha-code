@@ -65,6 +65,7 @@ export async function commitCatalogPackage(userDataPath: string, prepared: Await
   const preinstalled = target.scope === "global" && seedPackageIds(resourcesRoot()).has(prepared.manifest.id) ? true : undefined
   if (prior) {
     const result = await upgradePreservingPreferences(store, userDataPath, { manifest: prepared.manifest, scope, readFile, secrets, grants, preinstalled })
+  if (result.skipped) throw Error("Package update was not applied")
     return { ...result, enabled: prior.desired_state === "enabled" }
   }
   const ready = isPackageReadyToEnable(prepared.manifest, secrets)

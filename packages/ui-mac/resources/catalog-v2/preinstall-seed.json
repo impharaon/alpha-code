@@ -1,7 +1,7 @@
 {
   "schema": "codepuppy.preinstall-seed.v1",
   "releaseVersion": "2026.12.02.1",
-  "gitCommit": "1ec05a36a0f9a46531ebf888f3de877a42fa47f2",
+  "gitCommit": "228622530891dd96965816d03704e9809b1660e4",
   "kernelRevision": 4,
   "packages": [
     {

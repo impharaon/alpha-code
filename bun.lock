@@ -295,7 +295,7 @@
     },
     "packages/codepuppy-kernel": {
       "name": "@codepuppy/kernel",
-      "version": "0.0.1",
+      "version": "0.0.2",
     },
     "packages/codepuppy-sdk-v1": {
       "name": "@opencode-ai/sdk",

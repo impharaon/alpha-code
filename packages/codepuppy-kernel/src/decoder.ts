@@ -102,7 +102,7 @@ function decode(input: unknown): PackageDecodeResult {
       }
       if (entry.kind === "mcp" && entry.officialRecipe !== undefined && Array.isArray(input.secrets)) {
         const secrets = input.secrets.filter(need => record(need) && (need.componentId === entry.id || need.componentId === "$package"))
-        const expected = entry.officialRecipe === "dbhub-readonly-v1" ? "DSN" : "GITHUB_PERSONAL_ACCESS_TOKEN"
+        const expected = entry.officialRecipe === "dbhub-readonly-v1" || entry.officialRecipe === "dbhub-readonly-v2" ? "DSN" : "GITHUB_PERSONAL_ACCESS_TOKEN"
         if (secrets.length !== 1 || !record(secrets[0]) || secrets[0].id !== expected)
           errors.push(error("schema", path + "/officialRecipe", "Official recipe secret requirements do not match"))
       }

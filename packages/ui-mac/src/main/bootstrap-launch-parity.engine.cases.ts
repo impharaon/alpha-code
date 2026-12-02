@@ -22,6 +22,7 @@ import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../
 import { engineProjectTrust } from "./engine-project-trust"
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test"
 import type { EngineFetch } from "./in-process-engine"
+import type { DocumentHostReplyMessage } from "@opencode/util/codepuppy-document"
 import { createHash } from "node:crypto"
 import { EventEmitter } from "node:events"
 import fs from "node:fs"
@@ -32,6 +33,8 @@ import { mockElectron } from "../../test-component/electron-mock"
 const sandbox = engineSandbox()
 const REPO = path.resolve(import.meta.dir, "../../../..")
 const RECORD_FILE = path.join(import.meta.dir, "bootstrap-launch-parity.record.json")
+/** main 对这四种文档宿主请求只回 ok + null(document-host-bridge.ts) */
+const DOCUMENT_REGISTRATIONS = new Set(["verify-register", "verify-unregister", "ready-register", "ready-unregister"])
 const userDataPath = path.join(sandbox.root, "parity-userdata")
 const extDir = path.join(sandbox.root, "parity-ext")
 
@@ -76,6 +79,7 @@ const { buildEngineServerOptions } = await import("./engine-server-options")
 const { withEngineAuthorization } = await import("./engine-authorization")
 const { credentialLayout, readCredentialTable, secretFilePath } = await import("./codepuppy-secret-files")
 const { installCodePuppyCredentialSource, parseCodePuppyCredentials, publishCodePuppyCredentials } = await import("@opencode/util/codepuppy-credentials")
+const { parseDocumentHostRequest } = await import("@opencode/util/codepuppy-document")
 const { engineNetFailurePath } = await import("@opencode/schema/codepuppy-net-failure")
 const { CLOUD_MCP_TOOLS } = await import("./fixtures/cloud-mcp-tools")
 const fakeFork = ((_file: string, _args: string[], options: Record<string, unknown>) => (forkCalls.push({ options }), new FakeChild())) as never
@@ -228,8 +232,21 @@ async function observe(inputs: ReturnType<typeof sidecarStep>, fence: unknown) {
   // 沙箱里没有已应用的平台目录,平台节点的模型表是空的(`#1556`):只为能发出一次请求补一个模型 —— 记录里的内联文档取补之前的那份
   const runnable = structuredClone(content)
   runnable.providers.codepuppy.models = { m: { name: "m" } }
-  // ext 在装载时取 main 的 parentPort(定制中心桥);sidecar 里它在,这里给一个不应答的
-  ;(process as unknown as { parentPort?: unknown }).parentPort ??= { postMessage: () => {}, on: () => {} }
+  // ext 在装载时取 main 的 parentPort(定制中心桥);sidecar 里它在。这里的 main 只答文档宿主的登记 / 注销(本代有生成资源时
+  // ext 会按 Location 登记文档工具,关停时等 main 确认注销 —— 生产 main 在 sidecar 退出前一直作答,document-host-bridge.ts),
+  // 回执形状同生产(ok + null);其余请求照旧不答。
+  if (!(process as unknown as { parentPort?: unknown }).parentPort) {
+    const listeners: Array<(event: { data: unknown }) => void> = []
+    ;(process as unknown as { parentPort?: unknown }).parentPort = {
+      postMessage: (message: unknown) => {
+        const request = parseDocumentHostRequest(message)
+        if (!request || !DOCUMENT_REGISTRATIONS.has(request.request.operation)) return
+        const reply: DocumentHostReplyMessage = { type: "codepuppy.document.host.reply", id: request.id, sidecarGeneration: request.sidecarGeneration, ok: true, value: null }
+        queueMicrotask(() => listeners.forEach((listener) => listener({ data: reply })))
+      },
+      on: (_event: string, listener: (event: { data: unknown }) => void) => void listeners.push(listener),
+    }
+  }
   fs.mkdirSync(inputs.initialDirectory, { recursive: true })
   const { startEngine } = await import("../../engine/engine-embed")
   let fetch: EngineFetch | undefined

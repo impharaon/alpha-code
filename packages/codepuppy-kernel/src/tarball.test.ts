@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { buildKernelTarball } from "../../../scripts/build-kernel-tarball"
+import type { KernelDistributionPin } from "../../../scripts/build-kernel-tarball"
 import { sha256Hex } from "./sha256"
 import { captureFixture } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
 
@@ -10,8 +11,20 @@ import { captureFixture } from "../../ui-mac/test-fixtures/plugin-helper/fixture
 test("tarball is deterministic and imports standalone with no node_modules", async () => {
   const directory = await mkdtemp(join(tmpdir(), "kernel-tarball-"))
   try {
-    const first = await buildKernelTarball(join(directory, "first.tgz"))
-    const second = await buildKernelTarball(join(directory, "second.tgz"))
+    const packageVersion = (await Bun.file(join(import.meta.dir, "../package.json")).json()).version
+    const tarballFile = "codepuppy-kernel-" + packageVersion + ".tgz"
+    const first = await buildKernelTarball(join(directory, "first", tarballFile))
+    const firstPin = await Bun.file(join(directory, "first/kernel-pin.json")).text()
+    const second = await buildKernelTarball(join(directory, "second", tarballFile))
+    expect(await Bun.file(join(directory, "second/kernel-pin.json")).text()).toBe(firstPin)
+    const pin: KernelDistributionPin = JSON.parse(firstPin)
+    expect(pin).toEqual({
+      schema: "codepuppy.kernel-pin.v1", packageVersion, kernelRevision: 4,
+      alphaCodeCommit: Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: import.meta.dir }).stdout.toString().trim(),
+      tarballFile, tarballSha256: "sha256:" + sha256Hex(await Bun.file(first).bytes()),
+    })
+    expect(pin.alphaCodeCommit).toMatch(/^[a-f0-9]{40}$/)
+    expect(pin.tarballSha256).toMatch(/^sha256:[a-f0-9]{64}$/)
     expect((await Bun.file(first).bytes())[9]).toBe(0xff)
     expect(sha256Hex(await Bun.file(first).bytes())).toBe(sha256Hex(await Bun.file(second).bytes()))
     const consumer = join(directory, "consumer")
@@ -33,7 +46,7 @@ test("tarball is deterministic and imports standalone with no node_modules", asy
       import { createHash } from "node:crypto";
       import { readFileSync } from "node:fs";
       import { KERNEL_REVISION, requiredKernelRevision, decodePluginPackageV2, sha256Hex, canonicalJsonBytes, decodePluginCatalogV2, convertBundledPlugin, convertPluginTree } from "./package/dist/index.js";
-      assert.equal(KERNEL_REVISION, 3);
+      assert.equal(KERNEL_REVISION, 4);
       const bytes = canonicalJsonBytes({ z: "中文", a: [true, null] });
       assert.equal(sha256Hex(bytes), createHash("sha256").update(bytes).digest("hex"));
       const source = new Uint8Array(readFileSync("SKILL.md"));
@@ -43,6 +56,9 @@ test("tarball is deterministic and imports standalone with no node_modules", asy
       const presented = { ...converted.package, presentation: { displayName: "Word 文档读写", tools: ["read_document"] } };
       assert.equal(requiredKernelRevision(presented), 3);
       assert.equal(decodePluginPackageV2(presented).ok, true);
+      const localized = { ...presented, presentation: { locales: { en: { displayName: "Documents", description: "Read documents" } } } };
+      assert.equal(requiredKernelRevision(localized), 4);
+      assert.equal(decodePluginPackageV2(localized).ok, true);
       assert.equal(converted.package.entries[0].sourceName, "frontend-design");
       const result = decodePluginCatalogV2({ schema: "codepuppy.plugin-catalog.v2", version: "1", generatedAt: "2026-11-30T00:00:00Z", kernelRevision: KERNEL_REVISION, packages: [{ id: "skill:sample", minKernelRevision: KERNEL_REVISION, manifest: converted.package }] });
       assert.equal(result.ok, true);

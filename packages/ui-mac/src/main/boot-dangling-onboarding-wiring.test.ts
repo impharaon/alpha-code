@@ -81,7 +81,7 @@ test("index.ts calls runBootDanglingSweep outside every TEST_ONBOARDING skip", (
   expect(source).not.toContain("reconcileDesiredStateAtBoot")
 
   const mustStaySkipped = [
-    "reconcileFactorySkills",
+    "reconcilePreinstalledPackages",
     "runGlobalEcosystemGate",
   ]
   for (const symbol of mustStaySkipped) {
@@ -104,7 +104,7 @@ test("index.ts calls runBootDanglingSweep outside every TEST_ONBOARDING skip", (
   expect(bootCall).toBeGreaterThan(-1)
   expect(firstFork).toBeGreaterThan(bootCall)
 
-  const factorySkip = skipBodies.find((block) => block.body.includes("reconcileFactorySkills"))
+  const factorySkip = skipBodies.find((block) => block.body.includes("reconcilePreinstalledPackages"))
   expect(factorySkip).toBeDefined()
   expect(bootCall).toBeGreaterThan(factorySkip!.close)
 })

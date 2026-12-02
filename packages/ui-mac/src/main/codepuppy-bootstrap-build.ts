@@ -46,7 +46,7 @@ export type CodePuppyBootstrapInput = {
   policyAccount?: string
   /** 出网策略代理的端口(只在 darwin 起) */
   egressProxyPort?: number
-  /** boot 时出厂技能对账(reconcileFactorySkills)交出的目录;没对账 / 对账失败 ⇒ 空 */
+  /** `#1889` 起 main 恒传空:出厂技能旁路已退役,第一方技能经预装包进 packages.db。 */
   factorySkillDirs: readonly string[]
   /** main 自己的环境:运维开关与 applyAuthEnv 写的地址只在这里读 */
   env: Record<string, string | undefined>

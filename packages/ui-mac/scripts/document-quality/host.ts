@@ -19,7 +19,7 @@ import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, readdirSyn
 import { createServer } from "node:net"
 import { homedir } from "node:os"
 import { basename, dirname, extname, join } from "node:path"
-import { fileURLToPath, pathToFileURL } from "node:url"
+import { pathToFileURL } from "node:url"
 import { promisify } from "node:util"
 import { stagedAttachmentPart } from "../../../ext/src/staged-attachment-part"
 import { DOCUMENT_WORK_DIR } from "../../../util/src/codepuppy-document"
@@ -40,7 +40,6 @@ import { reconcileEngineConfigTruth } from "../../src/main/engine-config-truth-b
 import { ensureEngineScratchCwd } from "../../src/main/engine-scratch-cwd"
 import { registerExtIpcHandlers } from "../../src/main/ext-ipc"
 import { resourcesRoot } from "../../src/main/ext-fs-installer"
-import { factorySkillSources, reconcileFactorySkills, setFactorySkillDirsForFork } from "../../src/main/factory-skills"
 import { readCatalogSnapshot } from "../../src/main/codepuppy-live-allowlist"
 import { syncLiveAllowlist } from "../../src/main/codepuppy-platform-models"
 import { initLogging } from "../../src/main/logging"
@@ -202,9 +201,6 @@ async function boot() {
   process.env.CODEPUPPY_CLOUD_TOKEN = key
   process.env.CODEPUPPY_MCP_TOKEN = key
   log(`model proxy ${process.env.CODEPUPPY_BASE_URL} · cloud mcp ${process.env.CODEPUPPY_CLOUD_MCP_URL}`)
-  const factory = reconcileFactorySkills(factorySkillSources({ packaged: false, resourcesPath: process.resourcesPath, moduleDir: dirname(fileURLToPath(import.meta.url)) }))
-  setFactorySkillDirsForFork(factory.paths)
-  log(`factory skills: ${factory.paths.length} dirs; skipped ${JSON.stringify(factory.skipped)}`)
   const truth = reconcileEngineConfigTruth(logger, { factorySkillDirs: [] })
   if (!truth.skipped && truth.bailedOut) throw new Stop(2, `engine config reconcile bailed out: ${truth.bailedOut}`)
   const dangling = runBootDanglingSweep({ userDataPath: userData, engineDataPath: engineDataDir(process.env, homedir()), log: logger })

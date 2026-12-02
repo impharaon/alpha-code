@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { DatabaseSync, type StatementSync } from "node:sqlite"
 import { sha256Hex } from "@codepuppy/kernel"
 import { layoutPaths } from "../user-data-layout"
-import { PACKAGES_SCHEMA } from "./schema"
+import { PACKAGES_DB_VERSION, PACKAGES_MIGRATIONS, PACKAGES_SCHEMA } from "./schema"
 import { OFFICIAL_CONNECTOR_NAMES, isOfficialConnector } from "../official-connector-names"
 
 export type TxOp = "install" | "update" | "uninstall" | "set-state" | "save-config" | "host-code-attempt" | "host-code-quarantine" | "host-code-retry"
@@ -64,7 +64,14 @@ export function openPackagesStore(input: {
     const version = requireDatabaseVersion(db)
     db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
     secureDatabaseFiles()
-    if (version === 0) transaction(() => db.exec(PACKAGES_SCHEMA))
+    // One transaction per open: a failed step keeps the previous version; a new database gets every table at once.
+    if (version < PACKAGES_DB_VERSION) transaction(() => {
+      if (version === 0) db.exec(PACKAGES_SCHEMA)
+      for (let step = Math.max(version, 1); step < PACKAGES_DB_VERSION; step++) {
+        PACKAGES_MIGRATIONS[step - 1]!(db)
+        db.exec(`PRAGMA user_version = ${step + 1}`)
+      }
+    })
     secureDatabaseFiles()
   } catch (cause) {
     db.close()
@@ -341,7 +348,7 @@ function errno(cause: unknown) {
 
 function requireDatabaseVersion(db: DatabaseSync) {
   const version = db.prepare("PRAGMA user_version").get()?.user_version
-  if (version !== 0 && version !== 1) throw new PackagesStoreError("db-version", `Unsupported extension database version ${version}`)
+  if (typeof version !== "number" || !Number.isInteger(version) || version < 0 || version > PACKAGES_DB_VERSION) throw new PackagesStoreError("db-version", `Unsupported extension database version ${version}`)
   return version
 }
 

@@ -1,6 +1,6 @@
 import { resolveEngineStoragePaths } from "../src/main/engine-paths"
 // Production plans an engine generation (server.ts planProductionFence → useGenerationFence) before it projects a local
-// official connector; officialNodeCommand then runs its Node check under that profile and refuses without one (#1814).
+// official connector (#1814); its command is the bundled-Node recipe of that generation's bootstrap (#1889).
 // Cases that seed or restore a local connector without the production planner install the same planned profile here.
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs"
 import { join, resolve } from "node:path"

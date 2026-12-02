@@ -12,7 +12,6 @@ import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
 import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
 import { createPluginSources } from "./plugin-sources"
 import { createSourceInstaller } from "./install-from-source"
-import { factorySkillSources } from "./factory-skills"
 import { writeFactoryConfig, watchExplicitSources } from "./engine-explicit-config"
 import { buildEngineServerOptions } from "./engine-server-options"
 import type { JsonValue } from "@opencode/client"
@@ -45,7 +44,8 @@ test("created skill installs hot through the shared entry, completes its task an
   const root = fixture.paths.engine
   mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root
-  const factory = factorySkillSources({ packaged: false, resourcesPath: "", moduleDir: import.meta.dir })["plugin-helper"]!
+  // `#1889`: plugin-helper now ships in the core-skills first-party package; this engine case keeps a pinned copy as its fixture.
+  const factory = new URL("../../test-fixtures/plugin-helper/skill", import.meta.url).pathname
   const input = join(slot.projectDirectory, "input.json")
   writeFileSync(input, JSON.stringify({ rows: [{ name: "柚子", count: 2 }, { name: "柚子", count: 5 }, { name: "苹果", count: 3 }] }))
   const before = snapshot(slot.projectDirectory)

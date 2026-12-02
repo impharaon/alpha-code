@@ -14,8 +14,6 @@ import { layoutPaths } from "./user-data-layout"
 // 正向闸门锁 model/enabled_providers/provider/三个 alpha agent/{file:} ref,反向闸门锁 catch 的
 // 真实爆炸半径 + 失败必须出声)。
 
-import { codepuppyVideoDefinition } from "./codepuppy-video"
-import { VIDEO_MCP_NAME } from "../shared/media-attachment"
 
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT } from "../shared/permission-tier"
@@ -580,11 +578,7 @@ export function injectCodePuppyConfig(
         )
     }
 
-    const video = codepuppyVideoDefinition(bootstrap)
-    if (video) {
-      config.mcp = { ...config.mcp, servers: { ...config.mcp?.servers, [VIDEO_MCP_NAME]: video } }
-      injectedMcpNames.add(VIDEO_MCP_NAME)
-    }
+    // `#1889`: the video connector is no longer injected here; it ships in the preinstalled package:video.
 
     // Remote MCP config only toggles whole servers, but the engine's global permission layer filters
     // individual registered MCP tool IDs from both ordinary and code-mode tool sets. Deny only the

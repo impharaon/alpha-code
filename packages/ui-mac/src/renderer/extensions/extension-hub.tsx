@@ -76,6 +76,7 @@ import type { AuthState, InstallReceipt, InstallReceiptType, ProvenanceRequest, 
 import { hubSection, installedRowKey, setHubSection, takeHubLocateTarget, takePackageManagementTarget, type HubSection } from "./ext-hub-state"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
+import { packageCopy } from "./package-copy"
 import { inventoryInstallRow, healthPresentation } from "./ext-inventory-present"
 import { ExtensionDetail, InstalledPackageDetail, type DetailTarget } from "./extension-detail"
 import { officeAdvisoryFor, retiredCommunityOfficeFor } from "../../shared/office-advisories"
@@ -204,7 +205,7 @@ export function ExtensionHub(props: {
   )
   /** 存量图缺少显示名时,先取同 id 的目录名称,再回退到根组件名。 */
   const packLabel = (pack: { packageId: string; displayName: string | null; rootComponentName: string }): string =>
-    (pack.displayName ?? "").trim() || catalog().packages?.find((view) => view.catalogId === pack.packageId)?.presentation.displayName.trim() || pack.rootComponentName
+    (pack.displayName ?? "").trim() || packageCopy(catalog().packages?.find((view) => view.catalogId === pack.packageId)?.presentation)?.displayName.trim() || pack.rootComponentName
   // ── D6 片 6b:本机文件条目(活稿 #hub-native)。行由 main 的安全视图给出;启停 / 移除 / 重新加入只经写闸通道,
   //    生效与否看引擎下一代(main 请一次 force 重载,视图变化事件到了就重读)。
   const [nativeRows, { refetch: refetchNative }] = createResource(
@@ -488,7 +489,7 @@ export function ExtensionHub(props: {
   const managedDescription = (pack: InstalledPackageV1) => {
     const entry = installableEntries().find((candidate) => candidate.id === pack.packageId)
     return (
-      catalog().packages?.find((view) => view.catalogId === pack.packageId)?.presentation.description ??
+      packageCopy(catalog().packages?.find((view) => view.catalogId === pack.packageId)?.presentation)?.description ??
       (entry ? catalogDescription(entry) : undefined) ??
       packageComponentEntries(pack.components).map((component) => typeLabel(component.kind as InstallReceipt["type"])).join(" · ")
     )
@@ -771,7 +772,7 @@ export function ExtensionHub(props: {
       if (result.ok) {
         await refetchPackages()
         if (detail()?.kind === "package") { setDetail(null); setManagedPackageId(view.catalogId) }
-        flash(t("codepuppy.ext.packageAddedName", { name: view.presentation.displayName }), "success")
+        flash(t("codepuppy.ext.packageAddedName", { name: packageCopy(view.presentation).displayName }), "success")
       }
       const latest = await extIpc.packageDetail(view.catalogId)
       if (latest) rememberPackageView(latest)
@@ -916,7 +917,8 @@ export function ExtensionHub(props: {
   const matchesPackage = (view: CatalogPackageViewV1) => {
     const q = query().trim().toLowerCase()
     if (!q) return true
-    return `${view.presentation.displayName} ${view.catalogId} ${view.presentation.description} ${view.ownership?.authored ?? ""}`
+    const copy = packageCopy(view.presentation)
+    return `${copy.displayName} ${copy.description} ${view.presentation.displayName} ${view.catalogId} ${view.presentation.description} ${view.ownership?.authored ?? ""}`
       .toLowerCase()
       .includes(q)
   }
@@ -990,7 +992,7 @@ export function ExtensionHub(props: {
         key: `${r.type}:${r.name}`,
         type: r.type,
         name: r.name,
-        displayName: entry?.displayName ?? catalog().packages?.find((view) => view.components.some((component) => component.role === "root" && component.componentId === r.id))?.presentation.displayName ?? r.name,
+        displayName: entry?.displayName ?? packageCopy(catalog().packages?.find((view) => view.components.some((component) => component.role === "root" && component.componentId === r.id))?.presentation)?.displayName ?? r.name,
         source: entry?.source,
         version: r.version,
         receipt: r,
@@ -1603,17 +1605,17 @@ export function ExtensionHub(props: {
       >
         {/* `#1287`:发布者签名的 logo;缺就是首字母(底色一律是中性的 --a-monogram-bg,冻结稿 `#hub-connectors`)。 */}
         <span class="codepuppy-ext-kit-ic">
-          <Show when={lineIconFor(view().catalogId)} fallback={<PackageLogo fallback={view().presentation.displayName} />}>
+          <Show when={lineIconFor(view().catalogId)} fallback={<PackageLogo fallback={packageCopy(view().presentation).displayName} />}>
             {(name) => <HubIc name={name()} size={18} />}
           </Show>
         </span>
         <div class="codepuppy-ext-kit-body">
           <div class="codepuppy-ext-kit-ttl">
-            <b>{view().presentation.displayName}</b>
+            <b>{packageCopy(view().presentation).displayName}</b>
             <Show when={view().verdict === "update-required"}><small>{t("codepuppy.ext.packageVerdictUpdateRequired")}</small></Show>
           </div>
           <div class="codepuppy-ext-kit-desc" data-package-need={needsSetup() ? "" : undefined}>
-            {view().presentation.description}
+            {packageCopy(view().presentation).description}
           </div>
           <Show when={view().ownership}>{(ownership) => <small>{ownership().authored} · {t(packageSupportTierKey(ownership().supportTier))}</small>}</Show>
           <Show when={view().presentation.category || view().presentation.license || view().presentation.runtimeDep || view().presentation.tools?.length}>
@@ -1626,7 +1628,7 @@ export function ExtensionHub(props: {
         <button
           class="codepuppy-ext-add"
           data-iact=""
-          aria-label={view().verdict === "update-required" ? t("codepuppy.ext.packageVerdictUpdateRequired") : t("codepuppy.ext.packageInstallName", { name: view().presentation.displayName })}
+          aria-label={view().verdict === "update-required" ? t("codepuppy.ext.packageVerdictUpdateRequired") : t("codepuppy.ext.packageInstallName", { name: packageCopy(view().presentation).displayName })}
           disabled={installed() || !view().action.enabled || busy() === view().catalogId}
           onClick={(event) => {
             event.stopPropagation()
@@ -1839,7 +1841,7 @@ export function ExtensionHub(props: {
         return state.reasonKey ? `${t(state.textKey)} · ${t(state.reasonKey)}` : t(state.textKey)
       const entry = installableEntries().find((candidate) => candidate.id === pack().packageId)
       return (
-        view()?.presentation.description ??
+        packageCopy(view()?.presentation)?.description ??
         (entry ? catalogDescription(entry) : undefined) ??
         pack()
           .components.map((component) => typeLabel(component.kind as InstallReceipt["type"]))

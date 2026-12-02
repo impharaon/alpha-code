@@ -1,7 +1,6 @@
 import { layoutPaths } from "./user-data-layout"
 import { desktopUserDataPath } from "./user-data-path"
-// Closed official recipes and read-only install prerequisites (also used by Catalog evaluation).
-import { spawnSync } from "node:child_process"
+// Closed official recipes and the runtime boundary their plaintext crosses.
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { userInfo, tmpdir } from "node:os"
@@ -12,8 +11,6 @@ import { keychainBackend } from "./codepuppy-keychain-backend"
 // Source: DBHub v1.5.0 CLI migration template and https://dbhub.ai/config/toml .
 export const DBHUB_READONLY_TOML =
   '[[sources]]\nid = "default"\ndsn = "${DSN}"\n\n[[tools]]\nname = "execute_sql"\nsource = "default"\nreadonly = true\n'
-import type { OfficialConnectorName } from "./official-connector-names"
-import { commandOnPath, underGenerationFence } from "./shell-env"
 export { OFFICIAL_CONNECTOR_NAMES, isOfficialConnector, type OfficialConnectorName } from "./official-connector-names"
 export const officialConnectorFailure = () =>
   new Error("official-connector-needs-reentry: secure storage or runtime prerequisite unavailable")
@@ -67,26 +64,3 @@ export function officialRuntimeParent(root: string) {
   return officialRuntimeParentPath(root)
 }
 
-export function officialNodeCommand() {
-  // PATH directories can be fence-writable: look them up without running anything, and run the version check fenced.
-  const node = commandOnPath("node", process.env.PATH)
-  const npx = commandOnPath("npx", process.env.PATH)
-  const check = node ? underGenerationFence(node, ["--version"]) : undefined
-  if (!node || !npx || !check) throw officialConnectorFailure()
-  const tested = spawnSync(check.file, check.args, { encoding: "utf8", timeout: 5000, env: check.env ?? { PATH: process.env.PATH } })
-  const version = /^v(\d+)\.(\d+)\.(\d+)\s*$/.exec(tested.stdout ?? "")
-  if (
-    tested.status !== 0 ||
-    !version ||
-    Number(version[1]) < 22 ||
-    (Number(version[1]) === 22 && Number(version[2]) < 5)
-  )
-    throw officialConnectorFailure()
-  return [node, realpathSync(npx), "-y", "@bytebase/dbhub@1.5.0", "--transport", "stdio"]
-}
-
-export function officialConnectorPrerequisite(name: OfficialConnectorName, root: string) {
-  officialConnectorBackend()
-  officialRuntimeParent(root)
-  if (name === "dbhub-readonly") officialNodeCommand()
-}

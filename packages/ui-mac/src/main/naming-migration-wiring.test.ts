@@ -12,7 +12,6 @@ import { UNSANDBOXED_AGENT } from "../shared/permission-tier"
 import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 import { CODEPUPPY_AGENT_TEXT } from "./codepuppy-agents"
 import { defaultCodePuppyBaseRoot } from "./codepuppy-environment"
-import { FACTORY_SKILL_IDS } from "./factory-skills"
 import { CLOUD_MCP_TOOLS } from "./fixtures/cloud-mcp-tools"
 import {
   AGENT_NAMES,
@@ -207,7 +206,6 @@ describe("§12 —— 迁移映射的新名逐项等于各自的权威", () => {
     expect(right(AUTHORITY_KINDS)).toEqual(kinds.filter((kind) => kind !== "not-asserted"))
     expect(right(CLOUD_REMOTE_NAMES).slice(0, CLOUD_MCP_TOOLS.length).sort()).toEqual([...CLOUD_MCP_TOOLS].sort())
     for (const name of [...right(PLUGIN_TOOL_NAMES), ...right(BUNDLED_PLUGIN_TOOL_NAMES)]) expect(Object.keys(TOOL_TEXT)).toContain(name)
-    for (const name of right(FACTORY_SKILL_NAMES)) expect(FACTORY_SKILL_IDS as readonly string[]).toContain(name)
     expect(VISION_MARKER_KEY[1]).toBe(VISION_MARKER)
   })
 })

@@ -7,6 +7,7 @@ import { createEffect, createRoot, createSignal, For, onCleanup, Show } from "so
 import type { CatalogEntry, CatalogSource } from "./catalog-types"
 import type { InstallReceiptType } from "../../preload/types"
 import { t } from "../i18n"
+import { packageCopy } from "./package-copy"
 import { isNetFailureLayer, PLUGIN_MCP_SERVICE_UNAVAILABLE } from "@opencode/schema/codepuppy-net-failure"
 import { netFailureCopy } from "../codepuppy-ui/net-failure-copy"
 
@@ -77,9 +78,9 @@ export function sourceLabel(source: CatalogSource): string {
   return t("codepuppy.ext.sourceCodePuppy")
 }
 
+/** The package's own description for the interface language (its presentation `locales`), else its top-level one. */
 export function catalogDescription(entry: CatalogEntry): string {
-  if (entry.id === "skill:codepuppy-upstream-sync") return t("codepuppy.ext.upstreamSyncDescription")
-  return entry.description
+  return packageCopy(entry).description
 }
 
 // Human label for an item's type, reusing the section labels (连接器/技能/Agent/插件/套件/云).

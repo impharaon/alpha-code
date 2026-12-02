@@ -1,12 +1,12 @@
-import { readPluginPackageArchive } from "../../shared/ooxml"
-import { readBundledPackages } from "../bundled-packages"
-import { canonicalJsonBytes, pluginRelativePath, pluginTreeDigest, sha256Hex, type PluginPackageV2 } from "@codepuppy/kernel"
+import { pluginRelativePath, pluginTreeDigest, sha256Hex, type PluginPackageV2 } from "@codepuppy/kernel"
+import { manifestSha256Hex, packageFilesFromArchive, readPreinstallSeed, seedPackageFiles, seedPackageIds } from "../first-party-seed"
+import { resourcesRoot } from "../runtime-resources"
 import { RETIRED_OFFICE_MCP_REASON } from "../ext-mcp-policy"
 import { isRetiredOfficeMcp, retiredCommunityOfficeFor } from "../../shared/office-advisories"
 import { isLocalPackageId, LOCAL_PACKAGE_ID_PREFIX } from "../../shared/local-package-namespace"
 import { PACKAGE_FETCH_TIMEOUT_MS, evaluatePackageForHost, type PackageInstallabilityDeps } from "../package-installability"
 import type { DecodedCatalog } from "../catalog-channels"
-import { installPackage, packageScope, type PackageScope } from "./packages"
+import { exactComponentNames, installPackage, isPackageReadyToEnable, packageScope, upgradePreservingPreferences, type PackageScope } from "./packages"
 import { packagesStore } from "./service"
 
 export type PackageAssetRef = { sha256: string; bytes: number; url: string }
@@ -24,41 +24,53 @@ export async function acceptedCatalogPackage(input: { catalog: DecodedCatalog; p
 }
 
 /** The catalog already contains the canonical manifest. Only its pinned ZIP is materialized here. */
-export async function prepareCatalogPackage(input: { catalog: DecodedCatalog; packageId: string; installability?: PackageInstallabilityDeps; fetchAsset?: (ref: PackageAssetRef) => Promise<Uint8Array> }) {
+export async function prepareCatalogPackage(input: { catalog: DecodedCatalog; packageId: string; installability?: PackageInstallabilityDeps; fetchAsset?: (ref: PackageAssetRef) => Promise<Uint8Array>; resourcesRoot?: string }) {
   const accepted = await acceptedCatalogPackage(input)
   const manifest = accepted.manifest
   if (manifest.materialization !== "copy") throw Error("Catalog packages must carry a copied tree")
   if (manifest.tree.some(node => node.kind === "symlink") || pluginTreeDigest(manifest.tree) !== manifest.treeDigest) throw Error("Invalid catalog package tree")
-  const bundled = manifest.source.kind === "bundled" ? (await readBundledPackages()).find(item => item.manifest.id === manifest.id && sha256Hex(canonicalJsonBytes(item.manifest)) === sha256Hex(canonicalJsonBytes(manifest))) : undefined
-  const files: Map<string, Uint8Array> = bundled?.files ?? new Map<string, Uint8Array>()
-  const directories = new Set<string>()
   const item = accepted.item
+  let files: Map<string, Uint8Array>
   if (item.payloadUrl !== undefined || item.payloadSha256 !== undefined || item.payloadBytes !== undefined) {
     if (!item.payloadUrl || !item.payloadSha256 || item.payloadBytes === undefined) throw Error("Incomplete ZIP payload metadata")
     const ref = { url: item.payloadUrl, bytes: item.payloadBytes, sha256: item.payloadSha256.slice(7) }
     const bytes = await (input.fetchAsset ?? fetchPackageAsset)(ref)
     if (bytes.length !== ref.bytes || sha256Hex(bytes) !== ref.sha256) throw Error("ZIP payload failed integrity verification")
-    const extracted = await readPluginPackageArchive(bytes, manifest.tree)
-    for (const [path, content] of extracted.files) files.set(path, content)
-    for (const path of extracted.directories) directories.add(path)
+    files = await packageFilesFromArchive(manifest, bytes)
+  } else {
+    // `#1889`: a package without a payload URL is one the app ships in its preinstall seed; its files come from the
+    // committed seed ZIP, and only when the catalog manifest is byte-identical to the seed's.
+    const root = input.resourcesRoot ?? resourcesRoot()
+    const seeded = readPreinstallSeed(root).packages.find(seed => seed.id === manifest.id && manifestSha256Hex(seed.manifest) === manifestSha256Hex(manifest))
+    files = seeded ? await seedPackageFiles(root, seeded) : await packageFilesFromArchive(manifest, undefined)
   }
-  // Producer ZIPs omit directories; those are derived from the file paths, never extra files.
-  const extractedTree = manifest.tree.filter(node => node.kind === "directory" ? directories.has(node.path) || [...files.keys()].some(path => path.startsWith(node.path + "/")) : files.has(node.path))
-  if (extractedTree.length !== manifest.tree.length || pluginTreeDigest(extractedTree) !== manifest.treeDigest) throw Error("ZIP file set differs from the manifest tree")
-  for (const node of manifest.tree) if (node.kind === "file" && (files.get(node.path)?.length !== node.bytes || "sha256:" + sha256Hex(files.get(node.path)!) !== node.digest)) throw Error("ZIP entry digest differs from the manifest tree")
   for (const entry of manifest.entries) if (entry.kind === "command") {
     try { new TextDecoder("utf-8", { fatal: true }).decode(files.get(entry.sourcePath)) }
     catch { throw Error("package admission: command template is not valid UTF-8") }
   }
-  return { manifest, files, componentNames: new Map(manifest.entries.map(entry => [entry.id, entry.sourceName])), view: accepted.view }
+  return { manifest, files, componentNames: exactComponentNames(manifest), view: accepted.view }
 }
 
-export function commitCatalogPackage(userDataPath: string, prepared: Awaited<ReturnType<typeof prepareCatalogPackage>>, scope: PackageScope, activation: "automatic" | "manual", secrets?: ReadonlyMap<string, string>, grants?: readonly string[]) {
+/**
+ * A first install is on as soon as nothing is left to supply; an update keeps the user's switches.
+ * `enabled` is the package switch after the commit.
+ */
+export async function commitCatalogPackage(userDataPath: string, prepared: Awaited<ReturnType<typeof prepareCatalogPackage>>, scope: PackageScope, activation: "automatic" | "manual", secrets?: ReadonlyMap<string, string>, grants?: readonly string[]) {
   if (prepared.manifest.risk.hostCode) throw Error("consent-required")
   const store = packagesStore(userDataPath)
-  const prior = store.read(db => db.prepare("SELECT entry_id, enabled FROM components JOIN packages USING(pkg) WHERE package_id = ? AND packages.scope_key = ?").all(prepared.manifest.id, scope === "global" ? "" : packageScope(scope).scopeKey))
-  const componentStates = new Map(prepared.manifest.entries.map(entry => [entry.id, prior.find(row => row.entry_id === entry.id)?.enabled === 1]))
-  return installPackage(store, userDataPath, { manifest: prepared.manifest, componentStates, scope, componentNames: prepared.componentNames, readFile: async path => prepared.files.get(path) ?? Promise.reject(Error("Package asset is missing")), secrets, grants, desiredState: "disabled" })
+  const target = packageScope(scope)
+  const readFile = async (path: string) => prepared.files.get(path) ?? Promise.reject(Error("Package asset is missing"))
+  const prior = store.read(db => db.prepare("SELECT desired_state FROM packages WHERE package_id = ? AND scope = ? AND scope_key = ?").get(prepared.manifest.id, target.scope, target.scopeKey))
+  // `#1889`: a global install of a seed package is preinstalled, so removing it later leaves a tombstone.
+  const preinstalled = target.scope === "global" && seedPackageIds(resourcesRoot()).has(prepared.manifest.id) ? true : undefined
+  if (prior) {
+    const result = await upgradePreservingPreferences(store, userDataPath, { manifest: prepared.manifest, scope, readFile, secrets, grants, preinstalled })
+  if (result.skipped) throw Error("Package update was not applied")
+    return { ...result, enabled: prior.desired_state === "enabled" }
+  }
+  const ready = isPackageReadyToEnable(prepared.manifest, secrets)
+  const result = await installPackage(store, userDataPath, { manifest: prepared.manifest, componentStates: new Map(prepared.manifest.entries.map(entry => [entry.id, ready])), scope, componentNames: exactComponentNames(prepared.manifest), readFile, secrets, grants, preinstalled, desiredState: ready ? "enabled" : "disabled" })
+  return { ...result, enabled: ready }
 }
 export async function fetchPackageAsset(ref: PackageAssetRef, fetchImpl: typeof fetch = fetch) {
   const url = new URL(ref.url)

@@ -14,11 +14,13 @@ test("real V2 install IPC binds preview, revalidates ZIP pins and commits declar
   const secret = "IPC_SECRET_CANARY_64c3b7"
   const confirmed = Object.fromEntries(first.packageAuthorization.items.map(item => [item.key, item.requested]))
   const result = await handler({ sender: { id: 1 } }, { ...intent, grants: { secrets: { GITHUB_PERSONAL_ACCESS_TOKEN: secret } }, authorization: { confirmed, binding: first.packageAuthorization.binding } })
-  expect(result).toMatchObject({ ok: true, installedDisabled: true })
+  // The declared secret arrived with the install, so nothing is left to supply: the package is on at once.
+  expect(result).toMatchObject({ ok: true })
+  expect(result).not.toHaveProperty("installedDisabled")
   expect(JSON.stringify(result)).not.toContain(secret)
   expect(fetchCount()).toBe(2)
   expect(installedPackages()[0]!.manifest).toEqual(envelope)
-  expect(installedPackages()[0]!.enabled).toBe(false)
+  expect(installedPackages()[0]!.enabled).toBe(true)
   const file = ledgerFixture.store.read(db => String(db.prepare("SELECT credential_path FROM package_secrets").get()!.credential_path))
   expect(readFileSync(file, "utf8")).toBe(secret)
   expect(statSync(file).mode & 0o777).toBe(0o600)

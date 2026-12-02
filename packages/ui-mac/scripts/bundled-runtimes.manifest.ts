@@ -144,7 +144,6 @@ export const bundledRuntimes: BundledRuntimeManifest = {
       nodeModulesSubpaths: ["node_modules"], requiredFiles: ["runtime.json"], runtimeFiles: runtimeOnlyFiles,
       checks: [{ stage: "beforePack", check: "video-runtime" }, { stage: "afterPack", check: "video-runtime" }, { stage: "afterSign", check: "video-runtime" }],
     })),
-    resource({ id: "skills", source: "resources/skills", destination: "skills" }),
     resource({ id: "factory-skills", source: "resources/factory-skills", destination: "factory-skills" }),
     resource({ id: "pinned-files", source: "resources/pinned-files.json", destination: "pinned-files.json" }),
     resource({ id: "office-mcp", source: "resources/office-mcp", destination: "office-mcp", requiredFiles: ["server.py"] }),
@@ -154,9 +153,7 @@ export const bundledRuntimes: BundledRuntimeManifest = {
       destination: "office-mcp/tools.json",
     }),
     resource({ id: "document-runtime", source: "resources/document-runtime", destination: "document-runtime" }),
-    resource({ id: "agents", source: "resources/agents", destination: "agents" }),
     resource({ id: "notice", source: "resources/NOTICE.txt", destination: "NOTICE.txt" }),
-    resource({ id: "bundled-packages", source: "resources/bundled-packages", destination: "bundled-packages" }),
     resource({ id: "catalog-v2", source: "resources/catalog-v2", destination: "catalog-v2" }),
     resource({
       id: "codepuppy-ext", build: ["ext"], source: "../ext/dist", destination: "codepuppy-ext",

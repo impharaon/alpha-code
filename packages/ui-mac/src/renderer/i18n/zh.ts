@@ -688,7 +688,6 @@ export const dict = {
   "codepuppy.ext.allConnectors": "全部连接器",
   "codepuppy.ext.connectorsSub": "让助手使用外部工具和服务。",
   "codepuppy.ext.skillsSub": "可重复使用的任务流程。",
-  "codepuppy.ext.upstreamSyncDescription": "将上游更新合入你的 Code Puppy 分支，并按 ADR-015 检查原有助手指令是否仍与新版本兼容。",
   "codepuppy.ext.notifyPluginDescription": "任务或会话完成时弹出系统通知的社区引擎插件。",
   "codepuppy.ext.pluginNote": "插件通过 npm 下载，安装后自动加载，无需重启。首次使用要下载所需文件，网络较慢时请稍候。",
   "codepuppy.ext.metaRestart": "首次使用需下载文件",

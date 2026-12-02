@@ -10,6 +10,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { __resetCodePuppyEnvironmentForTests, assertCodePuppyEnvironmentIdentity, catalogRegistryChannel, defaultCodePuppyBaseRoot, environmentMutableRoot, getCodePuppyEnvironment, initCodePuppyEnvironment, parseAppUpdateYml, registryChannelFor, resolveCodePuppyGlobalRoot, resolveAppEnvironment, updaterFeedChannelFor, verifyUpdaterFeed } from "./codepuppy-environment"
 import { createSidecarEnv } from "./sidecar-env"
+import { PACKAGES_DB_VERSION } from "./packages-store/schema"
 import { codepuppyGlobalRoot } from "./engine-config-truth"
 import { openPackagesStore } from "./packages-store/index"
 import { installPackage } from "./packages-store/packages"
@@ -167,7 +168,7 @@ describe("AC#1 channel ledgers and credentials are independent", () => {
     const raw=new DatabaseSync(layoutPaths(userDataA).packagesDb);raw.exec("PRAGMA user_version=42");raw.close()
     expect(()=>open(userDataA)).toThrow("version 42")
     const store=open(userDataB)
-    try { store.recover();expect(store.read(db=>db.prepare("PRAGMA user_version").get()!.user_version)).toBe(1) } finally { await store.close() }
+    try { store.recover();expect(store.read(db=>db.prepare("PRAGMA user_version").get()!.user_version)).toBe(PACKAGES_DB_VERSION) } finally { await store.close() }
   })
 })
 

@@ -80,10 +80,10 @@ describe("intent decoding — forged renderer facts have no channel (AC#2)", () 
   })
 })
 
-test("a verified MCP install is one canonical transaction with default-disabled intent and no legacy files", async () => {
- expect(await install()).toMatchObject({ok:true,installedDisabled:true})
- expect(installedPackages()[0]!.entries[0]!.enabled).toBe(false)
- expect(readRuntimeSnapshot(ledger.paths.engine)!.packages[0]!.entries[0]!.enabled).toBe(false)
+test("a verified MCP install that needs nothing more is one canonical transaction, on at once, with no legacy files", async () => {
+ expect(await install()).not.toHaveProperty("installedDisabled")
+ expect(installedPackages()[0]!.entries[0]!.enabled).toBe(true)
+ expect(readRuntimeSnapshot(ledger.paths.engine)!.packages[0]!.entries[0]!.enabled).toBe(true)
  expect(ledger.store.read(db=>db.prepare("SELECT op,state FROM tx_log").all())).toEqual([{op:"install",state:"done"}])
  for(const path of ["installs.json","ext-store","skills-enabled.json"])expect(existsSync(join(ledger.paths.engine,path))).toBe(false)
 })
@@ -99,8 +99,8 @@ test("global and project installations of the same catalog entry remain independ
  const project=join(directory,"project");mkdirSync(project)
  expect(await install()).toMatchObject({ok:true})
  expect(await install(entries[0]!,{scope:"project",projectDir:project})).toMatchObject({ok:true})
- expect(await toggle("enabled",project)).toMatchObject({ok:true})
- expect(installedPackages().map(pkg=>[pkg.scopeKey==="",pkg.entries[0]!.enabled])).toEqual([[true,false],[false,true]])
+ expect(await toggle("disabled",project)).toMatchObject({ok:true})
+ expect(installedPackages().map(pkg=>[pkg.scopeKey==="",pkg.entries[0]!.enabled])).toEqual([[true,true],[false,false]])
  expect(await uninstallByKey({type:"mcp",name:playwright.name,scope:"global"})).toMatchObject({ok:true})
  expect(installedPackages()).toHaveLength(1)
  expect(installedPackages()[0]!.scope).toEqual({project})
@@ -121,6 +121,7 @@ test("project projection changes MCP ownership only and preserves the user's age
 
 test("catalog content drift cannot enable the installed package or component", async () => {
  expect(await install()).toMatchObject({ok:true})
+ expect(await toggle("disabled")).toMatchObject({ok:true})
  entries=[{...entries[0]!,description:entries[0]!.description+" changed"}]
  expect(await toggle("enabled")).toMatchObject({ok:false,code:"curation-unverifiable"})
  expect(await setPackageStateV1({packageId:playwright.id,state:"enabled"},deps())).toMatchObject({ok:false,code:"curation-unverifiable"})
@@ -137,7 +138,8 @@ test("the advisory gate prevents activation before publishing a new revision", a
 test("V2 catalog packages use regular persistent enable without V1 session-grant curation", async () => {
  const entry=structuredClone(catalog.entries.find(entry=>entry.id==="mcp:chrome-devtools")!) as CatalogEntry
  entries=[entry]
- expect(await install(entry)).toMatchObject({ok:true,installedDisabled:true})
+ expect(await install(entry)).not.toHaveProperty("installedDisabled")
+ expect(await setInstallStateByKey({type:"mcp",name:entry.name,scope:"global",state:"disabled"},deps())).toMatchObject({ok:true})
  expect(await setInstallStateByKey({type:"mcp",name:entry.name,scope:"global",state:"enabled"},deps())).toMatchObject({ok:true})
 })
 

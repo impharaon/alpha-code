@@ -1,11 +1,26 @@
 #!/usr/bin/env bun
-import { resolve } from "node:path"
+import { basename, dirname, resolve } from "node:path"
 import { gzipSync } from "node:zlib"
+import { KERNEL_REVISION } from "../packages/codepuppy-kernel/src/plugin-package"
+import type { Sha256 } from "../packages/codepuppy-kernel/src/plugin-package"
+import { sha256Hex } from "../packages/codepuppy-kernel/src/sha256"
+
+export type KernelDistributionPin = {
+  schema: "codepuppy.kernel-pin.v1"
+  packageVersion: string
+  kernelRevision: number
+  alphaCodeCommit: string
+  tarballFile: string
+  tarballSha256: Sha256
+}
 
 const root = resolve(import.meta.dir, "../packages/codepuppy-kernel")
 
 /** Fixed ustar metadata and gzip header make identical inputs produce identical vendored bytes. */
 export async function buildKernelTarball(outputPath?: string): Promise<string> {
+  const commit = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: root })
+  const alphaCodeCommit = commit.stdout.toString().trim()
+  if (commit.exitCode !== 0 || !/^[a-f0-9]{40}$/.test(alphaCodeCommit)) throw new Error("Kernel distribution requires a 40-hex alpha-code commit")
   const manifest = await Bun.file(resolve(root, "package.json")).json()
   const built = await Bun.build({ entrypoints: [resolve(root, "src/index.ts")], target: "browser", format: "esm", minify: true })
   if (!built.success) throw new AggregateError(built.logs, "Kernel must bundle without Node or external modules")
@@ -45,6 +60,15 @@ export async function buildKernelTarball(outputPath?: string): Promise<string> {
   const gzip = gzipSync(tar, { level: 9 })
   gzip[9] = 0xff // RFC 1952: unknown OS; do not encode the build machine's platform.
   await Bun.write(target, gzip)
+  const pin: KernelDistributionPin = {
+    schema: "codepuppy.kernel-pin.v1",
+    packageVersion: manifest.version,
+    kernelRevision: KERNEL_REVISION,
+    alphaCodeCommit,
+    tarballFile: basename(target),
+    tarballSha256: `sha256:${sha256Hex(gzip)}`,
+  }
+  await Bun.write(resolve(dirname(target), "kernel-pin.json"), JSON.stringify(pin, null, 2) + "\n")
   return target
 }
 

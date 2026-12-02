@@ -56,6 +56,7 @@ export type TestBootstrapInput = Partial<Paths> &
     documents?: CodePuppyBootstrap["documents"]
     modelTimeouts?: CodePuppyBootstrap["modelTimeouts"]
     byokOutputCaps?: CodePuppyBootstrap["byokOutputCaps"]
+    launchers?: CodePuppyBootstrap["launchers"]
   }
 
 /** 八个开关全关(没有任何运维导出时 main 写的那一份)。 */
@@ -93,6 +94,7 @@ export function testBootstrap(input: TestBootstrapInput): CodePuppyBootstrap {
     documents,
     modelTimeouts,
     byokOutputCaps: caps,
+    launchers,
     ...paths
   } = input
   const userData = paths.userData ?? path.join(input.globalRoot, "test-userdata")
@@ -134,8 +136,19 @@ export function testBootstrap(input: TestBootstrapInput): CodePuppyBootstrap {
     ...(sidecarGeneration === undefined ? {} : { sidecarGeneration }),
     ...(documents ? { documents } : {}),
     ...(modelTimeouts ? { modelTimeouts } : {}),
+    ...(launchers ? { launchers } : {}),
     byokOutputCaps: caps ?? byokOutputCaps(catalog.byokCatalog as ByokCatalogV2),
   })
+}
+
+/** `#1889`:一份形状合法的本代启动器描述(路径只是绝对路径,不要求存在);需要真 Node 的用例自己传 `node`。 */
+export function testLaunchers(root: string, node = "/app/l/node/bin/node"): NonNullable<CodePuppyBootstrap["launchers"]> {
+  return {
+    platform: "darwin-arm64", pinSet: "f".repeat(64), uv: "/app/l/uv/uv", uvx: "/app/l/uv/uvx", node,
+    npmCli: "/app/l/node/lib/node_modules/npm/bin/npm-cli.js", npxCli: "/app/l/node/lib/node_modules/npm/bin/npx-cli.js",
+    runtimeRoot: path.join(root, "connector-runtime"), pythonFileId: "python/darwin-arm64/3.12.16-20261124",
+    packageManagerEnv: {}, environment: {}, firstPartyCacheRoots: {},
+  }
 }
 
 /** 同 testBootstrap,并在本进程发布(先撤掉上一份)。 */

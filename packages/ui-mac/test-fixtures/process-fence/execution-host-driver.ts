@@ -184,12 +184,17 @@ try {
   terminal.onExit((event: { exitCode: number }) => terminalExited.resolve(event))
   await terminalReady.promise
   await control.revise({ revision: 1, profile: input.revision })
-  // Concurrent sidecar requests must not let an older revision restore the old floor or worker.
-  await Promise.all([
+  // Concurrent sidecar requests must not let an older revision restore the old floor or worker. R-06 (#1883): a revision
+  // that is not newer than the applied one fails, so the sidecar never acknowledges it.
+  const settled = await Promise.allSettled([
     control.revise({ revision: 3, profile: input.revision }),
     control.revise({ revision: 2, profile: input.profile }),
     control.revise({ revision: 3, profile: input.profile }),
   ])
+  assert.deepEqual(
+    settled.map((outcome) => (outcome.status === "fulfilled" ? "applied" : String(outcome.reason?.message))),
+    ["applied", "fence revision 2 is not newer than the applied one", "fence revision 3 is not newer than the applied one"],
+  )
   process.kill(terminal.pid, 0)
   terminal.write("continue\n")
   assert.equal((await terminalExited.promise).exitCode, 0)

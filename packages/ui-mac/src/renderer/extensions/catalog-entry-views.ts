@@ -16,6 +16,7 @@ export function catalogEntryViews(manifests: PluginPackageV2[]): CatalogEntry[] 
     return { id: manifest.id, name: manifest.name,
       type: manifest.entries.length > 1 ? "bundle" : entry.kind === "mcp" || entry.kind === "skill" || entry.kind === "agent" || entry.kind === "cloud" ? entry.kind : "plugin",
       displayName: manifest.presentation?.displayName ?? manifest.name, description: manifest.description ?? "", version: manifest.version,
+      ...(manifest.presentation?.locales ? { locales: manifest.presentation.locales } : {}),
       source: manifest.ownership.distributed === "codepuppy" ? "codepuppy" : "community", category: manifest.presentation?.category ?? "", installSpec,
       ...(manifest.entries.length > 1 ? { bundleItems: manifest.entries.map(item => ({ catalogEntryId: item.id, optional: false, installOrder: 1 })) } : {}) }
   })

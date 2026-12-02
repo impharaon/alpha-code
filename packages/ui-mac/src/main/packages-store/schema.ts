@@ -1,4 +1,7 @@
+import type { DatabaseSync } from "node:sqlite"
+
 // S11 §4.3 + S17 §4.2 share the first published schema. Never add a second v1 migration.
+// New databases get the terminal tables here and then run every idempotent step (OR-DB1).
 export const PACKAGES_SCHEMA = `
 CREATE TABLE packages (
   pkg INTEGER PRIMARY KEY,
@@ -17,6 +20,7 @@ CREATE TABLE packages (
   installed_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   source_key TEXT,
   install_metadata_json TEXT,
+  preinstalled INTEGER NOT NULL DEFAULT 0 CHECK (preinstalled IN (0, 1)),
   UNIQUE (package_id, scope, scope_key),
   CHECK ((scope = 'global' AND scope_key = '' AND project_path IS NULL) OR (scope = 'project' AND scope_key <> '' AND project_path IS NOT NULL)),
   CHECK ((materialization = 'copy' AND content_digest IS NOT NULL AND link_root IS NULL) OR (materialization = 'link' AND content_digest IS NULL AND link_root IS NOT NULL))
@@ -107,5 +111,48 @@ CREATE TABLE tx_log (
   after_commit_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL, finished_at TEXT
 );
+CREATE TABLE preinstalled_tombstones (
+  package_id TEXT PRIMARY KEY,
+  uninstalled_at TEXT NOT NULL
+);
+CREATE TABLE mcp_skill_consents (
+  scope TEXT NOT NULL CHECK (scope IN ('global', 'project')),
+  scope_key TEXT NOT NULL,
+  server_key TEXT NOT NULL,
+  skill_id TEXT NOT NULL,
+  content_sha256 TEXT NOT NULL CHECK (length(content_sha256) = 64 AND content_sha256 NOT GLOB '*[^0-9a-f]*'),
+  granted_at TEXT NOT NULL,
+  PRIMARY KEY (scope, scope_key, server_key, skill_id),
+  CHECK ((scope = 'global' AND scope_key = '') OR (scope = 'project' AND scope_key <> ''))
+);
 PRAGMA user_version = 1;
 `
+
+const MCP_SKILL_CONSENTS_TABLE = `CREATE TABLE IF NOT EXISTS mcp_skill_consents (
+  scope TEXT NOT NULL CHECK (scope IN ('global', 'project')),
+  scope_key TEXT NOT NULL,
+  server_key TEXT NOT NULL,
+  skill_id TEXT NOT NULL,
+  content_sha256 TEXT NOT NULL CHECK (length(content_sha256) = 64 AND content_sha256 NOT GLOB '*[^0-9a-f]*'),
+  granted_at TEXT NOT NULL,
+  PRIMARY KEY (scope, scope_key, server_key, skill_id),
+  CHECK ((scope = 'global' AND scope_key = '') OR (scope = 'project' AND scope_key <> ''))
+);`
+
+/**
+ * Ordered additive steps after the version-one schema (OR-DB1). Step i upgrades to version i + 2.
+ * Append only; each step must be idempotent because new databases already carry its tables. Concurrent lanes that both
+ * claim the next version merge into one step (first-party plugin standard §4.4.1, MCP 2026 §4.8: 同批合入则合并为 2).
+ */
+export const PACKAGES_MIGRATIONS: readonly ((db: Pick<DatabaseSync, "exec" | "prepare">) => void)[] = [
+  (db) => {
+    // First-party plugin standard §4.4: which global packages came from the preinstall seed, and which the user removed.
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('packages') WHERE name = 'preinstalled'").get())
+      db.exec("ALTER TABLE packages ADD COLUMN preinstalled INTEGER NOT NULL DEFAULT 0 CHECK (preinstalled IN (0, 1))")
+    db.exec("CREATE TABLE IF NOT EXISTS preinstalled_tombstones (package_id TEXT PRIMARY KEY, uninstalled_at TEXT NOT NULL)")
+    // MCP 2026 §4.8: one active consent per remote skill ref; no packages FK so standalone servers need no fake package.
+    db.exec(MCP_SKILL_CONSENTS_TABLE)
+  },
+]
+
+export const PACKAGES_DB_VERSION = 1 + PACKAGES_MIGRATIONS.length

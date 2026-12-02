@@ -248,33 +248,36 @@ describe("machOArchs", () => {
 
 })
 
-describe("生产 electron.vite.config.ts 按目标架构选 node-pty 包", () => {
-  // 子进程加载**生产**配置(env 在模块求值时读),断言 narrower 插件与 externalize 名单给出的包名。
-  function loadNodePtyChoice(env: Record<string, string | undefined>) {
-    const script = `
+describe("生产 main build contract 的目标架构", () => {
+  function loadConfig(arch: string) {
+    return spawnSync(process.execPath, ["-e", `
       const c = (await import(${JSON.stringify(path.join(packageDir, "electron.vite.config.ts"))})).default
-      const p = c.main.plugins.find((x) => x && x.name === "opencode:node-pty-narrower")
-      console.log(JSON.stringify({ narrowed: p.resolveId("@lydell/node-pty"), include: c.main.build.externalizeDeps.include }))
-    `
-    const childEnv = { ...process.env, ...env }
-    if (env[TARGET_ARCH_ENV] === undefined) delete childEnv[TARGET_ARCH_ENV]
-    const r = spawnSync(process.execPath, ["-e", script], { cwd: packageDir, env: childEnv, encoding: "utf8", timeout: 120_000 })
-    expect(r.status, r.stderr).toBe(0)
-    return JSON.parse(r.stdout.trim().split("\n").at(-1)!) as { narrowed: string; include: string[] }
+      const alias = c.main.resolve.alias.find((x) => x.find === "@lydell/node-pty")
+      const externals = c.main.build.rollupOptions.external
+      const external = externals.some((entry) => typeof entry === "string" ? entry === alias.replacement : entry.test(alias.replacement))
+      console.log(JSON.stringify({ narrowed: alias.replacement, external, automatic: c.main.build.externalizeDeps }))
+    `], { cwd: packageDir, env: { ...process.env, ALPHA_ENV: "prod", [TARGET_ARCH_ENV]: arch }, encoding: "utf8" })
   }
 
-  test(`目标 ${crossArch} ≠ 宿主 ${host} ⇒ 编进产物的是目标架构的包,不是宿主架构的包`, () => {
-    const got = loadNodePtyChoice({ [TARGET_ARCH_ENV]: crossArch })
-    const want = nodePtyPackage(process.platform, crossArch)
-    expect(got.narrowed).toBe(want)
-    expect(got.include).toEqual([want])
-    expect(got.narrowed).not.toBe(`@lydell/node-pty-${process.platform}-${host}`)
-  }, 150_000)
+  test("darwin arm64 uses the shared alias and explicit external set", () => {
+    const result = loadConfig("arm64")
+    expect(result.status, result.stderr).toBe(0)
+    expect(JSON.parse(result.stdout.trim().split("\n").at(-1)!)).toEqual({ narrowed: "@lydell/node-pty-darwin-arm64", external: true, automatic: false })
+  })
 
-  test("未设目标 ⇒ 宿主架构(默认行为不变)", () => {
-    const got = loadNodePtyChoice({ [TARGET_ARCH_ENV]: undefined })
-    expect(got.narrowed).toBe(`@lydell/node-pty-${process.platform}-${host}`)
-  }, 150_000)
+  test("darwin x64 is rejected at configuration loading", () => {
+    const result = loadConfig("x64")
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain("不再出 Intel 包")
+  })
+
+  test("win32 x64 uses the Windows node-pty package", async () => {
+    const { createMainBuildContract, createMainBuildContext } = await import("../../scripts/main-build-contract")
+    const context = createMainBuildContext(packageDir, "production", { ALPHA_ENV: "prod", CODEPUPPY_TARGET_ARCH: process.platform === "win32" ? "x64" : "arm64" })
+    const contract = createMainBuildContract({ context: { ...context, target: { platform: "win32", arch: "x64" } }, entrypoints: { index: "src/main/index.ts" }, outDirectory: "out/main", engine: { kind: "built-engine" } })
+    expect(contract.aliases.find((alias) => alias.find === "@lydell/node-pty")?.replacement).toBe("@lydell/node-pty-win32-x64")
+    expect(contract.external).toContain("@lydell/node-pty-win32-x64")
+  })
 })
 
 describe("生产 electron-builder.config.ts 的 beforePack", () => {
@@ -332,7 +335,7 @@ describe("#1564 生产 electron-builder.config.ts 把随包 Office 运行时装�
     const config = getConfig("prod")
     const entries = [...(config.extraResources ?? []), ...(config.mac?.extraResources ?? [])] as Array<{ from: string; to: string }>
     expect(entries.filter((entry) => entry.to === "office-runtime/")).toEqual(
-      [{ from: `${OFFICE_RUNTIME_BUILD_DIR}/${resolveTargetArch()}/`, to: "office-runtime/" }],
+      [expect.objectContaining({ from: `${OFFICE_RUNTIME_BUILD_DIR}/${resolveTargetArch()}/`, to: "office-runtime/" })],
     )
   })
 })
@@ -453,6 +456,12 @@ async function packagedResources(opts: { arch: TargetArch; unpack: boolean; mode
     fs.writeFileSync(path.join(resources, "ripgrep", "rg"), opts.ripgrep?.bytes ?? thin(opts.arch), { mode: opts.ripgrep?.mode ?? 0o755 })
   }
   if (process.platform === "darwin") buildPackageManagerHelper(path.join(resources, "codepuppy-fence", PACKAGE_MANAGER_HELPER))
+  // #1882: the other files the bundled-runtime manifest requires at afterPack; their own checks are covered elsewhere.
+  fs.writeFileSync(path.join(resources, "codepuppy-fence", "codepuppy_fence.node"), thin(opts.arch))
+  for (const file of ["office-runtime/bin/python3", "video-mcp/server.js", "video-mcp/speech-worker.js", "office-mcp/tools.json", "office-mcp/server.py", "codepuppy-ext/server.js", "codepuppy-ext/bundled-tools.json"]) {
+    fs.mkdirSync(path.dirname(path.join(resources, file)), { recursive: true })
+    fs.writeFileSync(path.join(resources, file), "")
+  }
   await writeVideoRuntimeFixture(path.join(resources, "video-mcp"), "darwin-arm64")
   await writeVideoRuntimeFixture(path.join(dir, "app/resources/video-mcp"), "win32-x64")
   return { resources, appOutDir: path.join(dir, "app") }
@@ -502,7 +511,7 @@ describe("#1669 checkPackagedEngineAssets(afterPack 的核对)", () => {
     const config = getConfig("prod")
     expect(config.asarUnpack).toEqual([`${ENGINE_ASSETS_DIR}/**`])
     expect(config.mac?.signIgnore).toContain(`/codepuppy-fence/${PACKAGE_MANAGER_HELPER}$`)
-    expect(config.extraResources).toContainEqual({ from: "native/codepuppy-fence/build/", to: "codepuppy-fence/", filter: ["codepuppy_fence.node", PACKAGE_MANAGER_HELPER] })
+    expect(config.mac?.extraResources).toContainEqual({ from: "native/codepuppy-fence/build/", to: "codepuppy-fence/" })
     const afterPack = config.afterPack as (ctx: unknown) => Promise<void>
     const context = (appOutDir: string) => ({ electronPlatformName: "darwin", appOutDir, arch: Arch.arm64, packager: { appInfo: { productFilename: "Code Puppy" } } })
     const packed = await packagedResources({ arch: "arm64", unpack: false })
@@ -520,10 +529,10 @@ describe("#1669 checkPackagedEngineAssets(afterPack 的核对)", () => {
 describe("§4.8 随包 ripgrep", () => {
   test("darwin extraResources:目标架构那一份 → <Resources>/ripgrep/;Windows 复制对应目标", async () => {
     const { getConfig } = await import("../../electron-builder.config")
-    const entries = (getConfig("prod").extraResources ?? []) as Array<{ from: string; to: string }>
-    expect(entries.filter((entry) => entry.to === "ripgrep/")).toEqual(
-      process.platform === "darwin" ? [{ from: `${RIPGREP_BUILD_DIR}/${resolveTargetArch()}/`, to: "ripgrep/" }] : [],
-    )
+    const config = getConfig("prod")
+    const entries = [...(config.extraResources ?? []), ...(config.mac?.extraResources ?? [])] as Array<{ from: string; to: string }>
+    expect(entries.filter((entry) => entry.to === "ripgrep/")).toEqual([{ from: `${RIPGREP_BUILD_DIR}/arm64/`, to: "ripgrep/" }])
+    expect(((config.win?.extraResources ?? []) as Array<{ to: string }>).some((entry) => entry.to === "ripgrep/")).toBe(false)
   })
 
   test("checkBundledRipgrep:在、带执行位、含目标片 ⇒ 放行;缺席、没执行位、只含另一架构片、不是 Mach-O ⇒ 各自点名", async () => {

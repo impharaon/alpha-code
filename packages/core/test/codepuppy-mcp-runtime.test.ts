@@ -994,7 +994,12 @@ describe("#1565: the shipped Office manifest and server", () => {
   const resources = path.join(ROOT, `Resources-${crypto.randomUUID()}`)
   fs.mkdirSync(path.join(resources, "office-mcp"), { recursive: true })
   fs.mkdirSync(path.join(resources, "office-runtime", "bin"), { recursive: true })
-  for (const name of ["server.py", "tools.json"]) fs.copyFileSync(path.join(shipped, name), path.join(resources, "office-mcp", name))
+  fs.copyFileSync(path.join(shipped, "server.py"), path.join(resources, "office-mcp", "server.py"))
+  // tools.json is a build output since #1882 (gen-office-mcp-tools.ts); the committed sample is its byte-exact source here.
+  fs.copyFileSync(
+    path.resolve(import.meta.dir, "../../ui-mac/src/main/fixtures/office-mcp/tools.json"),
+    path.join(resources, "office-mcp", "tools.json"),
+  )
   // The bundled interpreter: this machine's python3 runs the real server.py.
   fs.writeFileSync(path.join(resources, "office-runtime", "bin", "python3"), '#!/bin/sh\nexec python3 "$@"\n', { mode: 0o755 })
   const manifest = path.join(resources, "office-mcp", "tools.json")

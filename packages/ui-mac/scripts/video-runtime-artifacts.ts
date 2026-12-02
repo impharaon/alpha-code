@@ -2,29 +2,15 @@ import { createHash } from "node:crypto"
 import { readFileSync, writeFileSync } from "node:fs"
 import { readFile, readdir, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { fileDigest } from "../resources/video-mcp/cache"
+import { fileDigest } from "../resources/video-mcp/file-digest"
 import type { VideoRuntime } from "../resources/video-mcp/runtime"
-import { machOArchs } from "./target-arch"
 import { VIDEO_DECLARATION_ID } from "../src/shared/video-service"
 import licences from "../resources/video-runtime/licenses.json"
 
 type VideoTarget = VideoRuntime["platform"]
 
-export function videoBinaryTarget(data: Uint8Array): VideoTarget | undefined {
-  if (machOArchs(data)?.includes("arm64")) return "darwin-arm64"
-  if (data.length < 64) return undefined
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength)
-  const pe = view.getUint32(60, true)
-  if (
-    data[0] === 0x4d &&
-    data[1] === 0x5a &&
-    pe <= data.length - 6 &&
-    view.getUint32(pe, true) === 0x00004550 &&
-    view.getUint16(pe + 4, true) === 0x8664
-  )
-    return "win32-x64"
-  return undefined
-}
+export { videoBinaryTarget } from "../src/shared/binary-target"
+import { videoBinaryTarget } from "../src/shared/binary-target"
 
 export async function checkVideoRuntime(directory: string, target: VideoTarget) {
   const manifest = JSON.parse(await readFile(path.join(directory, "runtime.json"), "utf8")) as {
@@ -92,6 +78,18 @@ export async function writeVideoRuntimeInventory(
     `${JSON.stringify({ platform: target, components, buildIdentities, files: Object.fromEntries(Object.entries(files).sort(([left], [right]) => left.localeCompare(right))), buildFingerprint }, null, 2)}\n`,
   )
   return checkVideoRuntime(directory, target)
+}
+
+/** #1882 R-02:packed copy only. Drops inventory entries the bundled runtime filter excluded from the package, so the
+ * packaged runtime.json names exactly what shipped; any other missing file still fails checkVideoRuntime. Returns the dropped paths. */
+export async function retainPackagedVideoInventory(directory: string, excluded: (relative: string) => boolean) {
+  const manifestPath = path.join(directory, "runtime.json")
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as { files: Record<string, string> }
+  const dropped = Object.keys(manifest.files).filter(excluded)
+  if (dropped.length === 0) return dropped
+  for (const relative of dropped) delete manifest.files[relative]
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+  return dropped
 }
 
 /** Called after child signatures, immediately before sealing the macOS parent.

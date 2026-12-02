@@ -13,6 +13,15 @@ test("V2 supported packages retain presentation, ownership and official recipes"
   expect(catalog.usable.flatMap(item => item.manifest.entries).some(entry => entry.kind === "mcp" && entry.officialRecipe)).toBe(true)
 })
 
+// #1889: the view carries the package's own zh / en copy for the renderer to pick; main never resolves a language.
+test("V2 views keep the package's presentation locales", async () => {
+  const manifest = catalogFixture().usable[0]!.manifest
+  const locales = { zh: { displayName: "中文名", description: "中文说明" }, en: { displayName: "English name", description: "English description" } }
+  const view = await evaluatePackageForHost({ ...manifest, requires: { ...manifest.requires, kernelRevision: KERNEL_REVISION }, presentation: { ...manifest.presentation, locales } })
+  expect(view.presentation.locales).toEqual(locales)
+  expect(view.presentation.displayName).toBe(manifest.presentation!.displayName!)
+})
+
 test("future kernel packages become update-required views while supported siblings remain installable", async () => {
   const catalog = decodePluginCatalogV2({ ...producer, packages: [...producer.packages, { id: "opencode:future", minKernelRevision: KERNEL_REVISION + 1, manifest: { future: true } }] })
   if (!catalog.ok) throw Error("fixture must decode")

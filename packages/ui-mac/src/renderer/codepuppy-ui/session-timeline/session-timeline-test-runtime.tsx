@@ -9,6 +9,9 @@ import type {
   TimelineFocusArtifactIntent,
   TimelineOpenFileIntent,
 } from "./cards/timeline-intents"
+import type { McpTaskOwner, McpTaskView } from "@opencode/util/codepuppy-mcp-runtime"
+import type { McpViewToolData } from "../../../shared/mcp-app"
+import type { SafeIcon } from "../../../shared/mcp-safe-icons"
 import type { TimelineRow, TimelineTurnWait } from "./timeline-model"
 import { SessionTimelineView, type SessionTimelineHistory } from "./session-timeline-view"
 
@@ -22,6 +25,10 @@ const [settleTimeoutMs, setSettleTimeoutMs] = createSignal<number | undefined>(u
 const [intentsEnabled, setIntentsEnabled] = createSignal(false)
 // `#1399`:活跃回合「在等你」(审批 / 提问)—— 生产里由 dock 发布、workspace 持信号供给时间线。
 const [turnWait, setTurnWait] = createSignal<TimelineTurnWait | undefined>(undefined)
+// `#1886`:MCP 后台任务(按工具调用)与工具声明的交互视图(按 服务/工具)。
+const [mcpTasks, setMcpTasks] = createSignal(new Map<string, McpTaskView>())
+let mcpViews = new Map<string, { serverKey: string; resourceUri: `ui://${string}` }>()
+let mcpIcons = new Map<string, SafeIcon>()
 
 let loadOlderCalls = 0
 let pendingMode = false
@@ -36,6 +43,10 @@ const intentLog: {
   editUserMessage: TimelineEditUserMessageIntent[]
   /** `#1588` AC3:回合错误卡的出路被点了几次(按入口名)。 */
   turnErrorExits: string[]
+  /** `#1886`:取消的后台任务与打开的交互视图。 */
+  mcpCancel: McpTaskOwner[]
+  mcpOpen: { serverKey: string; callID: string; tool: McpViewToolData }[]
+  mcpUpdate: { callID: string; tool: McpViewToolData }[]
 } = {
   focusArtifact: [],
   openSession: [],
@@ -43,11 +54,32 @@ const intentLog: {
   continueTurn: 0,
   editUserMessage: [],
   turnErrorExits: [],
+  mcpCancel: [],
+  mcpOpen: [],
+  mcpUpdate: [],
 }
 
 // 稳定对象 + 反应式 getter:开关翻转时,卡片内 <Show when={intents.x}> 立即重估
 // (与生产合同一致 —— handler 缺席即降级纯展示)。
 const harnessIntents = {
+  get mcpTask() {
+    return intentsEnabled() ? (callID: string) => mcpTasks().get(callID) : undefined
+  },
+  get cancelMcpTask() {
+    return intentsEnabled() ? (task: McpTaskView) => void intentLog.mcpCancel.push(task.owner) : undefined
+  },
+  get mcpToolIcon() {
+    return intentsEnabled() ? async (server: string, tool: string) => mcpIcons.get(`${server}/${tool}`) : undefined
+  },
+  get mcpView() {
+    return intentsEnabled()
+      ? {
+          target: async (server: string, tool: string) => mcpViews.get(`${server}/${tool}`),
+          open: (target: { serverKey: string }, callID: string, tool: McpViewToolData) => void intentLog.mcpOpen.push({ serverKey: target.serverKey, callID, tool }),
+          update: (callID: string, tool: McpViewToolData) => void intentLog.mcpUpdate.push({ callID, tool }),
+        }
+      : undefined
+  },
   get focusArtifact() {
     return intentsEnabled() ? (intent: TimelineFocusArtifactIntent) => intentLog.focusArtifact.push(intent) : undefined
   },
@@ -132,6 +164,21 @@ export function setTimelineIntentsEnabled(next: boolean) {
   setIntentsEnabled(next)
 }
 
+/** `#1886`:按工具调用 ID 供给后台任务。 */
+export function setTimelineMcpTasks(next: McpTaskView[]) {
+  setMcpTasks(new Map(next.map((task) => [task.owner.toolCallID, task] as const)))
+}
+
+/** `#1886` r6:按「服务/工具」给出已校验的图标(AC-06)。 */
+export function setTimelineMcpIcons(next: Record<string, SafeIcon>) {
+  mcpIcons = new Map(Object.entries(next))
+}
+
+/** `#1886`:按「服务/工具」声明交互视图。 */
+export function setTimelineMcpViews(next: Record<string, { serverKey: string; resourceUri: `ui://${string}` }>) {
+  mcpViews = new Map(Object.entries(next))
+}
+
 export function getIntentLog() {
   return intentLog
 }
@@ -186,6 +233,12 @@ export function resetTimelineHarness() {
   pendingMode = false
   rejectMode = false
   intentLog.turnErrorExits.length = 0
+  intentLog.mcpCancel.length = 0
+  intentLog.mcpOpen.length = 0
+  intentLog.mcpUpdate.length = 0
+  setMcpTasks(new Map())
+  mcpViews = new Map()
+  mcpIcons = new Map()
   intentLog.focusArtifact.length = 0
   intentLog.openSession.length = 0
   intentLog.openFile.length = 0

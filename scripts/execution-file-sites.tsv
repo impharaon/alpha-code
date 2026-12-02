@@ -84,12 +84,14 @@ packages/ext/src/document-runtime-verify.ts	realpath	path	metadata	只获取身�
 packages/ext/src/document-runtime-verify.ts	realpath	root	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/execution.ts	readFile	path	execution-host	readExecutionFile 优先宿主 files；直接 readFile 仅用于未发布宿主的 CLI／非 macOS
 packages/ext/src/external-directory-rule.ts	realpathSync	dir	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-hooks.ts	existsSync	dir	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-hooks.ts	statSync	dir	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-hooks.ts	statSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
+packages/ext/src/plugin-package-hooks.ts	watch	dir	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/plugin-package-hooks.ts	chmodSync	transcript	engine-fixed	插件调用自有随机 transcript／CLAUDE_ENV_FILE／membership 目录；transcript 从会话历史生成
 packages/ext/src/plugin-package-hooks.ts	mkdtempSync	join(tmpdir(), "codepuppy-plugin-session-")	engine-fixed	插件调用自有随机 transcript／CLAUDE_ENV_FILE／membership 目录；transcript 从会话历史生成
 packages/ext/src/plugin-package-hooks.ts	rmSync	directory	engine-fixed	插件调用自有随机 transcript／CLAUDE_ENV_FILE／membership 目录；transcript 从会话历史生成
 packages/ext/src/plugin-package-hooks.ts	rmSync	environment.file	engine-fixed	插件调用自有随机 transcript／CLAUDE_ENV_FILE／membership 目录；transcript 从会话历史生成
-packages/ext/src/plugin-package-hooks.ts	unwatchFile	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
-packages/ext/src/plugin-package-hooks.ts	watchFile	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/plugin-package-hooks.ts	writeFileSync	file	engine-fixed	插件调用自有随机 transcript／CLAUDE_ENV_FILE／membership 目录；transcript 从会话历史生成
 packages/ext/src/plugin-package-hooks.ts	writeFileSync	transcript	engine-fixed	插件调用自有随机 transcript／CLAUDE_ENV_FILE／membership 目录；transcript 从会话历史生成
 packages/ext/src/plugin-package-invocation.ts	existsSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
@@ -131,6 +133,10 @@ packages/ext/src/secret-mask.ts	stat	target	metadata	只获取身份、权限、
 packages/ext/src/secret-mask.ts	unlink	staging	engine-fixed	遮盖捕获器自有随机 staging 文件；路径只用于发布已遮盖内容
 packages/ext/src/secret-spool.ts	open	file	engine-fixed	遮盖捕获器自有随机暂存文件，字节只在捕获器中使用
 packages/ext/src/secret-spool.ts	unlink	file	engine-fixed	遮盖捕获器自有随机暂存文件，字节只在捕获器中使用
+packages/core/src/mcp/index.ts	mkdir	path.dirname(file)	engine-fixed	MCP Tasks 跟踪记录：Global.state/mcp-tasks/<Location 目录摘要>.json，路径由引擎状态根与目录哈希派生；不消费模型文件路径
+packages/core/src/mcp/index.ts	readFile	file	engine-fixed	MCP Tasks 跟踪记录：Global.state/mcp-tasks/<Location 目录摘要>.json，路径由引擎状态根与目录哈希派生；不消费模型文件路径
+packages/core/src/mcp/index.ts	rename	temporary	engine-fixed	MCP Tasks 跟踪记录：Global.state/mcp-tasks/<Location 目录摘要>.json，路径由引擎状态根与目录哈希派生；不消费模型文件路径
+packages/core/src/mcp/index.ts	writeFile	temporary	engine-fixed	MCP Tasks 跟踪记录：Global.state/mcp-tasks/<Location 目录摘要>.json，路径由引擎状态根与目录哈希派生；不消费模型文件路径
 packages/core/src/mcp/index.ts	readFileSync:callback	name	engine-fixed	第一方连接器的声明清单读取回调；路径来自 main 启动文档，不消费模型路径
 packages/ext/src/plugin.ts	readFileSync:callback	name	engine-fixed	第一方连接器的声明清单读取回调；路径来自 main 启动文档，不消费模型路径
 packages/ext/src/policy/identity.ts	readFileSync:callback	name	engine-fixed	第一方连接器的声明清单读取回调；路径来自 main 启动文档，不消费模型路径

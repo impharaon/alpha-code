@@ -36,18 +36,21 @@ function producerServer() {
 }
 const deps = () => ({ store: ledger.store, now: () => NOW })
 
-test("real signed V2 producer verifies 28 packages and installs GitHub and Supabase with fresh advisories", async () => {
+test("real signed V2 producer verifies 29 packages and installs GitHub and Supabase with fresh advisories", async () => {
   const server = producerServer()
   const result = await refreshRemoteCatalog(directory, "stable", { ...deps(), fetchImpl: server.fetchImpl })
   expect(result.source).toBe("remote")
   if (result.source === "none") throw Error(result.error)
-  expect(result.catalog.usable.filter(item => item.manifest.source.kind !== "bundled" || item.manifest.source.locator === "office-mcp").length).toBe(28)
+  expect(result.catalog.usable.filter(item => item.manifest.source.kind !== "bundled" || item.manifest.source.locator === "office-mcp").length).toBe(29)
   const gate = makeAdvisoryGate(directory, deps())
-  for (const id of ["package:github", "package:supabase"]) {
+  // GitHub still needs its token; Supabase's login is optional, so it is on as soon as it lands.
+  for (const [id, waiting] of [["package:github", true], ["package:supabase", false]] as const) {
     expect(gate({ catalogId: id, provenance: "remote" })).toEqual({ allowed: true })
-    expect(await installDesktopPackageV1(id, { root: () => ledger.paths.engine, userDataPath: directory, loadVerifiedCatalog: async () => ({ source: "remote", catalog: result.catalog, snapshotDigest: result.snapshotDigest }), advisoryGate: gate, fetchAsset: producerArchive })).toMatchObject({ ok: true, installedDisabled: true })
+    const installed = await installDesktopPackageV1(id, { root: () => ledger.paths.engine, userDataPath: directory, loadVerifiedCatalog: async () => ({ source: "remote", catalog: result.catalog, snapshotDigest: result.snapshotDigest }), advisoryGate: gate, fetchAsset: producerArchive })
+    expect(installed).toMatchObject({ ok: true })
+    expect("installedDisabled" in installed).toBe(waiting)
   }
-  expect(installedPackages().map(pkg => [pkg.manifest.id, pkg.enabled])).toEqual([["package:github", false], ["package:supabase", false]])
+  expect(installedPackages().map(pkg => [pkg.manifest.id, pkg.enabled])).toEqual([["package:github", false], ["package:supabase", true]])
   expect(server.calls.every(url => url.includes("/catalog/v2/"))).toBe(true)
 })
 

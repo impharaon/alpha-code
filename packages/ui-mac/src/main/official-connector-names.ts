@@ -7,5 +7,6 @@ export const isOfficialConnector = (name: string): name is OfficialConnectorName
 
 export function officialConnectorName(entry: EntryV2): OfficialConnectorName | undefined {
   if (entry.kind !== "mcp") return
-  return entry.officialRecipe === "github-remote-v1" ? "github-official" : entry.officialRecipe === "dbhub-readonly-v1" ? "dbhub-readonly" : undefined
+  // Both DBHub recipe revisions name one connector: its stored credential and recovery stay one generation family (#1889).
+  return entry.officialRecipe === "github-remote-v1" ? "github-official" : entry.officialRecipe === "dbhub-readonly-v1" || entry.officialRecipe === "dbhub-readonly-v2" ? "dbhub-readonly" : undefined
 }

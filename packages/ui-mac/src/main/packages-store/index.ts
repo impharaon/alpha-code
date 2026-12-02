@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { DatabaseSync, type StatementSync } from "node:sqlite"
 import { sha256Hex } from "@codepuppy/kernel"
 import { layoutPaths } from "../user-data-layout"
-import { PACKAGES_SCHEMA } from "./schema"
+import { PACKAGES_DB_VERSION, PACKAGES_MIGRATIONS, PACKAGES_SCHEMA } from "./schema"
 import { OFFICIAL_CONNECTOR_NAMES, isOfficialConnector } from "../official-connector-names"
 
 export type TxOp = "install" | "update" | "uninstall" | "set-state" | "save-config" | "host-code-attempt" | "host-code-quarantine" | "host-code-retry"
@@ -64,7 +64,14 @@ export function openPackagesStore(input: {
     const version = requireDatabaseVersion(db)
     db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")
     secureDatabaseFiles()
-    if (version === 0) transaction(() => db.exec(PACKAGES_SCHEMA))
+    // One transaction per open: a failed step keeps the previous version; a new database gets every table at once.
+    if (version < PACKAGES_DB_VERSION) transaction(() => {
+      if (version === 0) db.exec(PACKAGES_SCHEMA)
+      for (let step = Math.max(version, 1); step < PACKAGES_DB_VERSION; step++) {
+        PACKAGES_MIGRATIONS[step - 1]!(db)
+        db.exec(`PRAGMA user_version = ${step + 1}`)
+      }
+    })
     secureDatabaseFiles()
   } catch (cause) {
     db.close()
@@ -296,6 +303,21 @@ export function openPackagesStore(input: {
     return result
   }
 
+  /**
+   * Row-only ledger writes with no files, staging or projections (MCP skill consents, §4.8).
+   * Serialized on the same queue as mutate so they never interleave; deliberately no tx_log row.
+   */
+  function write<T>(fn: (db: Writer) => T): Promise<T> {
+    if (!accepting) return Promise.reject(new PackagesStoreError("closed", "Extension database is closing"))
+    try { requireOpen() } catch (cause) { return Promise.reject(cause) }
+    pending++
+    const result = queue.then(() => {
+      try { return transaction(() => fn(db)) } catch (cause) { throw storeError(cause) } finally { secureDatabaseFiles() }
+    })
+    queue = result.then(() => { pending-- }, () => { pending-- })
+    return result
+  }
+
   function close(): Promise<void> {
     accepting = false
     closing ??= queue.then(() => {
@@ -305,7 +327,7 @@ export function openPackagesStore(input: {
     return closing
   }
 
-  return { mutate, read, recover, close }
+  return { mutate, write, read, recover, close }
 }
 
 function assertLedgerInvariants(db: Writer) {
@@ -341,7 +363,7 @@ function errno(cause: unknown) {
 
 function requireDatabaseVersion(db: DatabaseSync) {
   const version = db.prepare("PRAGMA user_version").get()?.user_version
-  if (version !== 0 && version !== 1) throw new PackagesStoreError("db-version", `Unsupported extension database version ${version}`)
+  if (typeof version !== "number" || !Number.isInteger(version) || version < 0 || version > PACKAGES_DB_VERSION) throw new PackagesStoreError("db-version", `Unsupported extension database version ${version}`)
   return version
 }
 

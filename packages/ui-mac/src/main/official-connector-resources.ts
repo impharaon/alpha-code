@@ -1,5 +1,5 @@
 import type { EnginePurpose } from "../shared/host-code"
-import type { EntryV2 } from "@codepuppy/kernel"
+import { renderPluginText, type EntryV2, type PackageTextBindings } from "@codepuppy/kernel"
 import type { Staging } from "./packages-store"
 import { packagesStore, packagesStoreForRead } from "./packages-store/service"
 import { installedPackages } from "./packages-store/queries"
@@ -14,7 +14,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path"
 
 import { environmentFromMutableRoot } from "./codepuppy-environment"
 import { credentialStoreWritten } from "./sidecar-credentials"
-import { DBHUB_READONLY_TOML, isOfficialConnector, officialConnectorBackend, officialConnectorFailure, officialNodeCommand, officialRuntimeParent, type OfficialConnectorName } from "./official-connector-recipes"
+import { DBHUB_READONLY_TOML, isOfficialConnector, officialConnectorBackend, officialConnectorFailure, officialRuntimeParent, type OfficialConnectorName } from "./official-connector-recipes"
 
 const runs = new Map<string, { root: string; purpose: EnginePurpose; directory: string }>()
 // Check every managed ancestor, never follow a planted link or adopt somebody else's directory.
@@ -119,12 +119,32 @@ export function assertOfficialConnectorSecret(name: OfficialConnectorName, value
     throw officialConnectorFailure()
 }
 
-export function officialConnectorConfig(root: string, name: OfficialConnectorName, version: string, server: string, purpose: EnginePurpose = "interactive") {
-  const paths = officialConnectorPaths(root, name, version)
-  const variable = name === "github-official" ? "GITHUB_PERSONAL_ACCESS_TOKEN" : "DSN"
-  const file = join(officialRuntimeRoot(root, purpose), server, version, variable)
+/**
+ * `#1889`: what an official connector runs. GitHub is a fixed remote; DBHub runs its installed package's verified
+ * `dbhub-readonly-v2` entry on this generation's bundled Node — never a PATH lookup, npx or the host's Node.
+ */
+export type OfficialConnectorCommandSource =
+  | { name: "github-official" }
+  | { name: "dbhub-readonly"; entry: Extract<EntryV2, { kind: "mcp"; transport: "stdio" }>; bindings: Pick<PackageTextBindings, "pluginRoot"> & { bundledNode: string } }
+
+/** An earlier recipe revision, or a generation without bundled launchers, has no command: the official failure channel. */
+export function officialConnectorCommandSource(name: OfficialConnectorName, entry: EntryV2, pluginRoot: string, bundledNode: string | undefined): OfficialConnectorCommandSource {
+  if (name === "github-official") return { name }
+  if (entry.kind !== "mcp" || entry.transport !== "stdio" || entry.officialRecipe !== "dbhub-readonly-v2" || !bundledNode) throw officialConnectorFailure()
+  return { name, entry, bindings: { pluginRoot, bundledNode } }
+}
+
+/** The ephemeral plaintext file a definition references; restoring a credential needs no command. */
+export function officialConnectorRuntimeFile(root: string, name: OfficialConnectorName, version: string, server: string, purpose: EnginePurpose = "interactive") {
+  officialConnectorPaths(root, name, version)
+  return join(officialRuntimeRoot(root, purpose), server, version, name === "github-official" ? "GITHUB_PERSONAL_ACCESS_TOKEN" : "DSN")
+}
+
+export function officialConnectorConfig(root: string, source: OfficialConnectorCommandSource, version: string, server: string, purpose: EnginePurpose = "interactive") {
+  const paths = officialConnectorPaths(root, source.name, version)
+  const file = officialConnectorRuntimeFile(root, source.name, version, server, purpose)
   const ref = `{file:${file}}`
-  if (name === "github-official")
+  if (source.name === "github-official")
     return {
       file,
       config: {
@@ -134,7 +154,9 @@ export function officialConnectorConfig(root: string, name: OfficialConnectorNam
         headers: { Authorization: `Bearer ${ref}`, "X-MCP-Toolsets": "repos", "X-MCP-Readonly": "true" },
       },
     }
-  const command = officialNodeCommand()
+  if (source.entry.officialRecipe !== "dbhub-readonly-v2") throw officialConnectorFailure()
+  const { pluginRoot, bundledNode } = source.bindings
+  const command = source.entry.command.map(text => renderPluginText(text, { pluginRoot, projectDir: pluginRoot, bundledNode }))
   return {
     file,
     config: {
@@ -142,7 +164,7 @@ export function officialConnectorConfig(root: string, name: OfficialConnectorNam
       timeout: 60_000,
       command: [...command, "--config", join(paths.config, "dbhub.toml")],
       cwd: join(paths.config, "work"),
-      environment: { DSN: ref, PATH: `${dirname(command[0]!)}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+      environment: { DSN: ref },
     },
   }
 }
@@ -190,12 +212,12 @@ export function restoreOfficialConnector(
       ? officialConnectorBackend().decryptString(readProtected(join(paths.secret, "secret.enc")))
       : ""
     if (state === "enabled") assertOfficialConnectorSecret(name, value)
-    const next = officialConnectorConfig(root, name, version, server, purpose)
-    managedDirectory(officialRuntimeRoot(root, purpose), dirname(next.file))
-    const written = !existsSync(next.file) || readProtected(next.file).toString() !== value
+    const file = officialConnectorRuntimeFile(root, name, version, server, purpose)
+    managedDirectory(officialRuntimeRoot(root, purpose), dirname(file))
+    const written = !existsSync(file) || readProtected(file).toString() !== value
     if (written) {
-      if (existsSync(next.file)) rmSync(next.file)
-      writeProtected(next.file, value)
+      if (existsSync(file)) rmSync(file)
+      writeProtected(file, value)
       // secrets 设计 v3.6 §4.3.2:写出的非空明文随整表推给当前这一代;停用的空串不推
       if (value) credentialStoreWritten()
     }
@@ -211,7 +233,7 @@ export function restoreOfficialConnector(
         throw officialConnectorFailure()
     }
     availability.set(bindingKey(root, name, version, purpose), state === "enabled")
-    return { ...next.config, enabled: state === "enabled" }
+    return { file, enabled: state === "enabled" }
   } catch {
     throw officialConnectorFailure()
   }
@@ -239,7 +261,9 @@ export function officialConnectorGeneration(root: string, entry: EntryV2, secret
 }
 export function officialConnectorAvailable(root: string, entry: EntryV2, secretRefs: Record<string, string>) {
   const generation = officialConnectorGeneration(root, entry, secretRefs)
-  return !officialConnectorName(entry) || !!generation && availability.get(bindingKey(root, generation.name, generation.version)) === true
+  // A DBHub install from before the bundled recipe has no command to run (#1889): it stays unavailable until reinstalled.
+  const runnable = entry.kind !== "mcp" || entry.officialRecipe !== "dbhub-readonly-v1"
+  return !officialConnectorName(entry) || !!generation && runnable && availability.get(bindingKey(root, generation.name, generation.version)) === true
 }
 
 function publishAvailability() {

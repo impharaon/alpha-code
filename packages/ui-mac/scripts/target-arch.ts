@@ -16,9 +16,10 @@ import fs from "node:fs"
 import { createRequire } from "node:module"
 import path from "node:path"
 
-import { OFFICE_RUNTIME_BUILD_DIR, officePythonPath } from "../src/main/document-resources"
+import { OFFICE_RUNTIME_BUILD_DIR, officePythonPath } from "../src/shared/document-build-paths.ts"
 
-import { parseAsarHeader } from "../src/main/release-sbom"
+import { parseAsarHeader } from "../src/shared/asar-header.ts"
+import { ENGINE_ASSETS_DIR, RIPGREP_BUILD_DIR, VIDEO_RUNTIME_BUILD_DIR } from "./bundled-runtimes.manifest.ts"
 
 export const TARGET_ARCH_ENV = "CODEPUPPY_TARGET_ARCH"
 
@@ -74,34 +75,15 @@ export { OFFICE_RUNTIME_BUILD_DIR }
  * (`<这里>/<arch>/rg` + 许可文件)。build-ripgrep.ts 写它,electron-builder 的 extraResources 把 `<这里>/<arch>/` 装成
  * `<Resources>/ripgrep/`,afterPack 用 checkBundledRipgrep 核对包里的那一份。
  */
-export const RIPGREP_BUILD_DIR = path.join("native", "ripgrep", "build")
+export { RIPGREP_BUILD_DIR }
 
 /** First-party media native/helper closure, selected by electron-builder os/arch macros. */
-export const VIDEO_RUNTIME_BUILD_DIR = path.join("native", "video-runtime", "build")
+export { VIDEO_RUNTIME_BUILD_DIR }
 
 // ── Mach-O 头解析(不依赖 `file` / `lipo`,linux 上的单测也能跑)────────────────────────────
 
-const CPU_TYPE: Record<number, TargetArch> = { 0x01000007: "x64", 0x0100000c: "arm64" }
-
-/** 返回 Mach-O 文件包含的架构片;不是 Mach-O 返回 null。未知 cpu 记为 `cpu:0x…`。 */
-export function machOArchs(bytes: Uint8Array): string[] | null {
-  if (bytes.length < 8) return null
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const name = (cpu: number) => CPU_TYPE[cpu] ?? `cpu:0x${cpu.toString(16)}`
-  const be = view.getUint32(0, false)
-  // 64 位瘦文件(小端 0xfeedfacf)/ 32 位瘦文件(0xfeedface)
-  if (be === 0xcffaedfe || be === 0xcefaedfe) return [name(view.getUint32(4, true))]
-  // fat(大端 0xcafebabe,条目 20 字节)/ fat64(0xcafebabf,条目 32 字节)
-  if (be === 0xcafebabe || be === 0xcafebabf) {
-    const n = view.getUint32(4, false)
-    const stride = be === 0xcafebabe ? 20 : 32
-    if (n === 0 || n > 16 || bytes.length < 8 + n * stride) return null
-    const out: string[] = []
-    for (let i = 0; i < n; i++) out.push(name(view.getUint32(8 + i * stride, false)))
-    return out
-  }
-  return null
-}
+export { machOArchs } from "../src/shared/binary-target"
+import { machOArchs } from "../src/shared/binary-target"
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -210,7 +192,7 @@ export function checkOfficeRuntime(dir: string, arch: TargetArch, platform: stri
  * 引擎 chunk 的前导代码按 `import.meta.url` 找它(packages/cli/vite.node.config.ts 的 nodePrelude)。
  * electron-builder.config.ts 的 asarUnpack 解包这整棵树。
  */
-export const ENGINE_ASSETS_DIR = "out/main/chunks/assets"
+export { ENGINE_ASSETS_DIR }
 
 /**
  * 引擎前导代码交给各原生加载点的文件(键 = 资源目录下的相对路径):node-pty 的 pty.node 与它直接执行的 spawn-helper、

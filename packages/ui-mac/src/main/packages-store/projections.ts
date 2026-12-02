@@ -1,5 +1,5 @@
 import type { EnginePurpose } from "../../shared/host-code"
-import { officialConnectorConfig, officialConnectorGeneration } from "../official-connector-resources"
+import { officialConnectorCommandSource, officialConnectorConfig, officialConnectorGeneration } from "../official-connector-resources"
 import { pluginInstructionDefinition, renderPluginText } from "@codepuppy/kernel"
 import { join } from "node:path"
 import { existsSync, readFileSync } from "node:fs"
@@ -7,21 +7,23 @@ import { applyEdits, modify, parse, type ParseError } from "jsonc-parser"
 import { readRuntimeSnapshot } from "../../shared/extension-runtime-snapshot-read"
 import type { ExtensionRuntimeSnapshotV1 } from "../../shared/extension-runtime-snapshot"
 import { pluginDataDirectory } from "../../shared/installed-plugin-settings"
-import { PluginMcpBindingError, packageMcpDefinition, consumerSecretReference } from "../../shared/plugin-mcp-config"
+import { PluginMcpBindingError, appPathBindings, packageMcpDefinition, packageServerExtras, consumerSecretReference, requirePathBindings } from "../../shared/plugin-mcp-config"
 import { projectServerConfig } from "../../../../ext/src/engine-transforms"
 import { layoutPaths } from "../user-data-layout"
 import { writeLayerFile } from "../layer-file"
 import { safeResolveInCodePuppy } from "../codepuppy-workdir"
+import { generationBootstrap } from "../fork-bootstrap"
 
 /** Definitions contain only private file references. Credential values never enter a projection. */
 export function packageEngineDocument(userDataPath: string, scope: "global" | { scopeKey: string; projectPath: string }, purpose: EnginePurpose = "interactive"): Record<string, unknown> {
   const snapshot = readRuntimeSnapshot(layoutPaths(userDataPath).engine)
   const agents: Record<string, unknown> = {}, commands: Record<string, unknown> = {}, servers: Record<string, unknown> = {}
+  const bootstrap = generationBootstrap(purpose)
   for (const pkg of snapshot?.packages ?? []) {
     if (scope === "global" ? pkg.scope !== "global" : pkg.scope === "global" || pkg.scope.scopeKey !== scope.scopeKey) continue
     for (const item of pkg.entries) {
       if (!item.hostName || item.entry.kind !== "mcp" && (!item.enabled || item.tripped)) continue
-      const bindings = { pluginRoot: pkg.packageRoot, projectDir: scope === "global" ? userDataPath : scope.projectPath,
+      const bindings = { ...appPathBindings(pkg.provider, item.entry.sourceName, bootstrap), pluginRoot: pkg.packageRoot, projectDir: scope === "global" ? userDataPath : scope.projectPath,
         pluginData: pluginDataDirectory(pkg.pluginData, pkg.packageId), resolveEnvironment: (_name: string) => undefined,
         resolveSecret: (id: string) => item.entry.kind === "mcp" ? consumerSecretReference(userDataPath, pkg, item.hostName!, id) : undefined,
         resolveOption: (key: string) => {
@@ -33,8 +35,14 @@ export function packageEngineDocument(userDataPath: string, scope: "global" | { 
       if (item.entry.kind === "mcp") {
         try {
         const official = officialConnectorGeneration(layoutPaths(userDataPath).engine, item.entry, pkg.secretRefs)
-        const server = projectServerConfig(official ? officialConnectorConfig(layoutPaths(userDataPath).engine, official.name, official.version, item.hostName, purpose).config : packageMcpDefinition(userDataPath, pkg, item.entry, item.hostName, scope === "global" ? userDataPath : scope.projectPath))
-        if (server) servers[item.hostName] = { ...server, ...(!item.enabled || item.tripped ? { disabled: true } : {}) }
+        let source
+        // An official recipe without a runnable command stays out of the engine (the official failure channel), never a host fallback.
+        if (official) try { source = officialConnectorCommandSource(official.name, item.entry, pkg.packageRoot, bindings.bundledNode) } catch {
+          console.warn(`[packages-store] Connector ${item.hostName} awaits official-connector-needs-reentry`)
+          continue
+        }
+        const server = projectServerConfig(official && source ? officialConnectorConfig(layoutPaths(userDataPath).engine, source, official.version, item.hostName, purpose).config : packageMcpDefinition(userDataPath, pkg, item.entry, item.hostName, scope === "global" ? userDataPath : scope.projectPath, bootstrap))
+        if (server) servers[item.hostName] = { ...server, ...packageServerExtras(pkg, item.entry), ...(!item.enabled || item.tripped ? { disabled: true } : {}) }
         } catch (cause) {
           if (!(cause instanceof PluginMcpBindingError)) throw cause
           console.warn(`[packages-store] Connector ${item.hostName} awaits ${cause.code}`)
@@ -42,6 +50,11 @@ export function packageEngineDocument(userDataPath: string, scope: "global" | { 
       }
       if (item.entry.kind === "agent" || item.entry.kind === "command") {
         const definition = pluginInstructionDefinition(item.entry.instruction)
+        try { requirePathBindings(definition.body, bindings) } catch (cause) {
+          if (!(cause instanceof PluginMcpBindingError)) throw cause
+          console.warn(`[packages-store] ${item.entry.kind} ${item.hostName} awaits ${cause.code}`)
+          continue
+        }
         const text = renderPluginText(definition.body, bindings)
         if (item.entry.kind === "agent") agents[item.hostName] = { prompt: text, description: definition.description ?? item.entry.sourceName, mode: "subagent" }
         if (item.entry.kind === "command") {

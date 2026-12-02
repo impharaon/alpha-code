@@ -972,7 +972,8 @@ describe("package detail production renderer path", () => {
     expect(document.querySelector('[data-package-detail]')?.textContent).not.toContain(zh["codepuppy.ext.packageAccountUnavailable"])
     expect(harness.installIntents).toEqual([{ catalogId: "package:renderer-ready" }])
     expect(document.querySelector('[data-package-authorization]')).toBeNull()
-    expect(installedPackages().find(pkg => pkg.manifest.id === "package:renderer-ready")).toMatchObject({ enabled: false })
+    // Nothing is left to supply, so the package is on as soon as it is installed.
+    expect(installedPackages().find(pkg => pkg.manifest.id === "package:renderer-ready")).toMatchObject({ enabled: true })
   })
 
   test("installed secret entry writes the declared prerequisite to dedicated storage while off and on", async () => {

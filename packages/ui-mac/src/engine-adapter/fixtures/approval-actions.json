@@ -1,11 +1,11 @@
 {
- "_source": "Sampled by `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` (alpha-code#1668 L6) at 64a4f7007d: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. Approval action parity: POST /api/session/:id/permission, under a sampler-only agent whose rules ask for every request (added to the global config after every other scenario; a session-row ask no longer decides anything since I-13 L2), creates shell and subagent capability requests without policy metadata, plus a shell request with the frozen I7a metadata.policy keys supplied to the public API; each request here is the raw GET /api/session/:id/permission/:requestID response. This samples the engine's public permission API, as permission-reply does, not a model/tool invocation; no ext runs here. The comparison's expected v1 actions come from the Code Puppy command/delegation cards, never from the translator's response.",
+ "_source": "Sampled by `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` (alpha-code#1668 L6) at 710823b443: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. Approval action parity: POST /api/session/:id/permission, under a sampler-only agent whose rules ask for every request (added to the global config after every other scenario; a session-row ask no longer decides anything since I-13 L2), creates shell and subagent capability requests without policy metadata, plus a shell request with the frozen I7a metadata.policy keys supplied to the public API; each request here is the raw GET /api/session/:id/permission/:requestID response. This samples the engine's public permission API, as permission-reply does, not a model/tool invocation; no ext runs here. The comparison's expected v1 actions come from the Code Puppy command/delegation cards, never from the translator's response.",
  "cases": [
   {
    "name": "shell",
    "request": {
-    "id": "per_2311896eb001ehx6lB2i0gBYrw",
-    "sessionID": "ses_dcee8178cffenna5EUlHlWrcY7",
+    "id": "per_23582f576001cDRrirpKisi6iU",
+    "sessionID": "ses_dca7db9cfffeOZg6DWHEw81ZZR",
     "action": "shell",
     "resources": [
      "echo parity"
@@ -18,8 +18,8 @@
   {
    "name": "subagent",
    "request": {
-    "id": "per_2311896ec001uOh4u0ezcaaI1R",
-    "sessionID": "ses_dcee8178cffenna5EUlHlWrcY7",
+    "id": "per_23582f578001360mY4lUp5kzPy",
+    "sessionID": "ses_dca7db9cfffeOZg6DWHEw81ZZR",
     "action": "subagent",
     "resources": [
      "general"
@@ -32,8 +32,8 @@
   {
    "name": "policy",
    "request": {
-    "id": "per_2311896ed001PPbXxCuiyBCc8z",
-    "sessionID": "ses_dcee8178cffenna5EUlHlWrcY7",
+    "id": "per_23582f579001UqSnWmA3Kxs3aE",
+    "sessionID": "ses_dca7db9cfffeOZg6DWHEw81ZZR",
     "action": "shell",
     "resources": [
      "echo policy"
@@ -65,7 +65,7 @@
    "packages/cli": "544883d154af3d90d64f2638bef467852fe252aa",
    "packages/client": "e26577f3039069a20df20d8c12f792a3531418e8",
    "packages/codemode": "eb7ca2279c0d93a2e967709e18346f3aa31a8e23",
-   "packages/core": "dac69a6f4d41a356687f0cec9d3870c6f69c1f8c",
+   "packages/core": "b3bbb153ab9e76909847055ecd095156cc458bbf",
    "packages/latex": "abcd38e17eb09d996d975964f46be0a2e758fdf4",
    "packages/merman": "3feaef89d940956096deb30e2b9f85f3fabdfe15",
    "packages/plugin": "1b3aafcc03f905d055c5349569c1dd96f96c1fd3",
@@ -77,7 +77,7 @@
    "packages/theme": "0afba31d85d03fa7e34f8a98a38ccf355d6ec6c5",
    "packages/tui": "ceda52b2e7ba2f5d9c2a74814879eca606586a56",
    "packages/ui": "f2726368d2f8590af83a2101579f38be14d3497f",
-   "packages/util": "482c520b38549c00a5bbc9474595390fe94a30dc"
+   "packages/util": "598f7e2169d93aa987cc0257a0e4dc097ce52c6d"
   }
  }
 }

@@ -1,5 +1,3 @@
-import { testBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
-import { codepuppyVideoDefinition } from "./codepuppy-video"
 import { afterEach, expect, test } from "bun:test"
 import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { readFileSync } from "node:fs"
@@ -50,20 +48,6 @@ test("one descriptor owns Node/uv/npm and stable per-declaration cache roots bef
   expect(archive.firstPartyCacheRoots).toEqual(value.firstPartyCacheRoots)
   expect(() => describeLauncherEnvironment({ ...f.input, declarations: { "../outside": f.input.declarations.video } })).toThrow("declaration ID")
   expect(() => describeLauncherEnvironment({ ...f.input, bundle: { ...f.bundle, pinSet: "0".repeat(64) } })).toThrow("differs")
-})
-
-test("video host projection uses this bundle's Node and stable cache root even before archive expansion", async () => {
-  const f = await fixture()
-  const base = testBootstrap({ globalRoot: f.root, officeMcpManifest: join(f.resources, "office-mcp/tools.json") })
-  expect(codepuppyVideoDefinition(base)).toBeUndefined()
-  for (const form of ["expanded", "archives"] as const) {
-    const launchers = describeLauncherEnvironment({ ...f.input, bundle: { ...f.bundle, form } })
-    const bootstrap = { ...base, launchers }
-    const definition = codepuppyVideoDefinition(bootstrap)
-    expect(definition?.command).toEqual([launchers.node, join(f.resources, "video-mcp/server.js"), "{workspace}", "--cache-root", join(f.root, "runtimes/connector-runtime/first-party-cache/video")])
-    expect(definition?.environment).toEqual({})
-    if (form === "archives") await expect(access(launchers.node)).rejects.toThrow()
-  }
 })
 
 test("resolver verifies both targets, catches changed bytes and preserves valid internal links", async () => {
@@ -380,13 +364,13 @@ test("Python mirror stages the authority's decoded filename and repairs corrupt 
 // Integration layer: a dev run reads the exact prebuild output the packager copies; only the two shipped targets have one.
 test("the launcher bundle directory follows the packager's copy source in dev and its destination when packaged", async () => {
   const { getConfig } = await import("../../electron-builder.config")
-  const entries = getConfig("prod").extraResources
-  const entry = Array.isArray(entries) ? entries.find((item) => typeof item !== "string" && item.to === "connector-launchers/") : undefined
-  if (!entry || typeof entry === "string") throw Error("launchers are not packaged")
+  const config = getConfig("prod")
   const root = "/repo/packages/ui-mac/resources"
-  for (const [platform, os] of [["darwin-arm64", "mac-arm64"], ["win32-x64", "win-x64"]] as const) {
+  for (const [platform, section] of [["darwin-arm64", config.mac?.extraResources], ["win32-x64", config.win?.extraResources]] as const) {
+    const entry = Array.isArray(section) ? section.find((item) => typeof item !== "string" && item.to === "connector-launchers/") : undefined
+    if (!entry || typeof entry === "string") throw Error("launchers are not packaged")
     // Trailing separators are the packager's directory-copy spelling, not part of the location.
-    expect(launcherBundleDirectory({ resourcesRoot: root, packaged: false, platform })).toBe(join(root, "..", entry.from.replace("${os}-${arch}", os)).replace(/\/$/, ""))
+    expect(launcherBundleDirectory({ resourcesRoot: root, packaged: false, platform })).toBe(join(root, "..", entry.from).replace(/\/$/, ""))
     expect(launcherBundleDirectory({ resourcesRoot: "/App/Contents/Resources", packaged: true, platform })).toBe(join("/App/Contents/Resources", entry.to).replace(/\/$/, ""))
   }
   expect([hostLauncherPlatform("darwin", "arm64"), hostLauncherPlatform("win32", "x64"), hostLauncherPlatform("darwin", "x64"), hostLauncherPlatform("linux", "x64")]).toEqual(["darwin-arm64", "win32-x64", undefined, undefined])

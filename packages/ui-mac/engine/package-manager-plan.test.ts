@@ -218,7 +218,8 @@ test("production config bundling retains the scanner owner's original source dir
   const { loadConfigFromFile } = await import("electron-vite")
   const loaded = await loadConfigFromFile({ command: "build", mode: "production" }, resolve(import.meta.dirname, "../electron.vite.config.ts"))
   const config = loaded!.config as { main?: { plugins?: Array<{ name?: string; resolveId?: (id: string) => string | undefined; load?: (id: string) => string | undefined }> } }
-  const plugin = config.main!.plugins!.find((plugin) => plugin.name === "codepuppy:package-manager-scanner")!
+  // #1882: the production main build serves the scanner through the shared main build contract's virtual modules.
+  const plugin = config.main!.plugins!.flat().find((plugin) => plugin.name === "codepuppy:main-build-contract")!
   const code = plugin.load!(plugin.resolveId!("virtual:codepuppy-shell-scan")!)!
   expect(code).toContain("export function scanPackageManagerSource")
   expect(code).toContain("export function shellName")

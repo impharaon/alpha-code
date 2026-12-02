@@ -1463,7 +1463,9 @@ describe("E: plugin tools cannot borrow an MCP identity", () => {
     const shipped = path.resolve(import.meta.dir, "../../../ui-mac/resources/office-mcp")
     const resources = fs.mkdtempSync(path.join(ROOT, "office-resources-"))
     fs.mkdirSync(path.join(resources, "office-mcp"))
-    for (const name of ["server.py", "tools.json"]) fs.copyFileSync(path.join(shipped, name), path.join(resources, "office-mcp", name))
+    fs.copyFileSync(path.join(shipped, "server.py"), path.join(resources, "office-mcp", "server.py"))
+    // #1882: the product tools.json is an ignored build output; the committed sample stands in for it.
+    fs.copyFileSync(path.resolve(import.meta.dir, "../../../ui-mac/src/main/fixtures/office-mcp/tools.json"), path.join(resources, "office-mcp", "tools.json"))
     const manifest = path.join(resources, "office-mcp", "tools.json")
     const template: string[] = JSON.parse(fs.readFileSync(manifest, "utf8")).formats.word.command
     return { manifest, server: { type: "local", command: template.map((token) => token.split("{codepuppyResources}").join(resources)) } }
@@ -1568,7 +1570,9 @@ describe("E2: only the MCP layer's own tools carry an MCP identity", () => {
     const shipped = path.resolve(import.meta.dir, "../../../ui-mac/resources/office-mcp")
     const resources = fs.mkdtempSync(path.join(ROOT, "office-resources-"))
     fs.mkdirSync(path.join(resources, "office-mcp"))
-    for (const name of ["server.py", "tools.json"]) fs.copyFileSync(path.join(shipped, name), path.join(resources, "office-mcp", name))
+    fs.copyFileSync(path.join(shipped, "server.py"), path.join(resources, "office-mcp", "server.py"))
+    // #1882: the product tools.json is an ignored build output; the committed sample stands in for it.
+    fs.copyFileSync(path.resolve(import.meta.dir, "../../../ui-mac/src/main/fixtures/office-mcp/tools.json"), path.join(resources, "office-mcp", "tools.json"))
     const manifest = path.join(resources, "office-mcp", "tools.json")
     const template: string[] = JSON.parse(fs.readFileSync(manifest, "utf8")).formats.word.command
     return { manifest, server: { type: "local", command: template.map((token) => token.split("{codepuppyResources}").join(resources)) } }

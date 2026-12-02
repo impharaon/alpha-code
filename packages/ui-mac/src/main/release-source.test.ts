@@ -23,7 +23,8 @@ function fixture() {
   git(dir, "clone", path.join(dir, "origin.git"), "work")
   const cwd = path.join(dir, "work")
   git(cwd, "switch", "-c", "alpha")
-  for (const file of ["electron-builder.config.ts", "scripts/target-arch.ts", "scripts/release-source.ts", "scripts/build-identity.ts", "src/shared/route-manifest.ts", "src/main/release-sbom.ts", "src/main/document-resources.ts", "src/shared/document-resources.ts", "scripts/build-package-manager-helper.ts", "scripts/build-fence-addon.ts", "src/main/package-manager-helper.ts", "src/main/process-fence-apply.ts", "src/main/connector-launcher-paths.ts", "src/main/user-data-layout.ts"]) {
+  // The config's static load closure, including the bundled-runtime manifest and its pure Node leaves (#1882).
+  for (const file of ["electron-builder.config.ts", "scripts/target-arch.ts", "scripts/release-source.ts", "scripts/build-identity.ts", "src/shared/route-manifest.ts", "scripts/bundled-runtimes.manifest.ts", "scripts/bundled-runtimes.ts", "src/shared/connector-launchers-manifest.ts", "src/shared/binary-target.ts", "src/shared/document-build-paths.ts", "src/shared/asar-header.ts", "resources/connector-launchers/lock.json", "../util/src/codepuppy-office-layout.ts", "scripts/build-package-manager-helper.ts", "scripts/build-fence-addon.ts", "src/main/package-manager-helper.ts", "src/main/process-fence-apply.ts", "scripts/release-version.ts", "src/main/release-sbom.ts", "src/main/document-resources.ts", "src/shared/document-resources.ts", "src/main/connector-launcher-paths.ts", "src/main/user-data-layout.ts"]) {
     fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true })
     fs.copyFileSync(path.join(packageDir, file), path.join(cwd, file))
   }
@@ -43,33 +44,63 @@ function advance(cwd: string) {
   return git(upstream, "rev-parse", "HEAD")
 }
 
+const codeOf = (run: () => unknown) => {
+  try {
+    run()
+  } catch (error) {
+    return (error as { code?: string }).code
+  }
+  return "returned"
+}
+
 describe("assertReleaseSource", () => {
   test("最新且干净返回完整 SHA;忽略文件不算脏", () => {
     const cwd = fixture()
-    expect(assertReleaseSource(cwd)).toBe(git(cwd, "rev-parse", "HEAD"))
+    expect(assertReleaseSource(cwd, undefined)).toBe(git(cwd, "rev-parse", "HEAD"))
   })
-  test("落后:fetch 看见主线新提交并列出差异", () => {
+  test("R-08:打包途中主线前进(正常并发合并)不取消发布 —— 源仍是主线祖先", () => {
     const cwd = fixture()
-    const sha = advance(cwd)
-    expect(() => assertReleaseSource(cwd)).toThrow(new RegExp(String.raw`HEAD\.\.origin/alpha[\s\S]*${sha.slice(0, 7)} trunk advanced during packaging`))
+    const head = git(cwd, "rev-parse", "HEAD")
+    advance(cwd)
+    expect(assertReleaseSource(cwd, head)).toBe(head)
   })
-  test("领先:列出本地独有提交", () => {
+  test("R-08:本地独有提交不在主线上 ⇒ release-source-not-ancestor,并列出本地提交", () => {
     const cwd = fixture()
     git(cwd, "commit", "--allow-empty", "-m", "local release change")
-    expect(() => assertReleaseSource(cwd)).toThrow(/origin\/alpha\.\.HEAD[\s\S]*local release change/)
+    expect(codeOf(() => assertReleaseSource(cwd, undefined))).toBe("release-source-not-ancestor")
+    expect(() => assertReleaseSource(cwd, undefined)).toThrow(/origin\/alpha\.\.HEAD[\s\S]*local release change/)
+  })
+  test("R-08:HEAD 离开冻结的发布源 ⇒ release-source-changed(即使新 HEAD 也在主线上)", () => {
+    const cwd = fixture()
+    const frozen = git(cwd, "rev-parse", "HEAD")
+    const moved = advance(cwd)
+    git(cwd, "fetch", "origin", "alpha")
+    git(cwd, "merge", "--ff-only", "origin/alpha")
+    expect(git(cwd, "rev-parse", "HEAD")).toBe(moved) // HEAD really left the frozen commit (and is on the main line)
+    expect(codeOf(() => assertReleaseSource(cwd, frozen))).toBe("release-source-changed")
+  })
+  test("R-08:历史被改写、源不再可达 ⇒ release-source-not-ancestor", () => {
+    const cwd = fixture()
+    const frozen = git(cwd, "rev-parse", "HEAD")
+    const upstream = path.join(path.dirname(cwd), "rewrite")
+    git(path.dirname(cwd), "clone", "--branch", "alpha", path.join(path.dirname(cwd), "origin.git"), "rewrite")
+    git(upstream, "commit", "--amend", "--allow-empty", "-m", "rewritten trunk")
+    git(upstream, "push", "--force", "origin", "alpha")
+    expect(codeOf(() => assertReleaseSource(cwd, frozen))).toBe("release-source-not-ancestor")
   })
   for (const tracked of [true, false])
     test(tracked ? "已跟踪文件改动拒绝并点名" : "未跟踪文件拒绝并点名", () => {
       const cwd = fixture()
       const file = tracked ? ".gitignore" : "untracked.txt"
       fs.appendFileSync(path.join(cwd, file), "changed\n")
-      expect(() => assertReleaseSource(cwd)).toThrow(` ${file}`)
-      expect(() => assertReleaseSource(cwd)).toThrow("同步到最新主线 origin/alpha 后重新打包")
+      expect(() => assertReleaseSource(cwd, undefined)).toThrow(` ${file}`)
+      expect(() => assertReleaseSource(cwd, undefined)).toThrow("同步到最新主线 origin/alpha 后重新打包")
+      expect(codeOf(() => assertReleaseSource(cwd, undefined))).toBe("release-source-dirty")
     })
   test("origin 不可达:fetch 失败即拒绝", () => {
     const cwd = fixture()
     git(cwd, "remote", "set-url", "origin", path.join(cwd, "missing-origin"))
-    expect(() => assertReleaseSource(cwd)).toThrow("git fetch origin alpha 失败")
+    expect(() => assertReleaseSource(cwd, undefined)).toThrow("git fetch origin alpha 失败")
   })
 })
 
@@ -93,15 +124,15 @@ describe("#1631 真实 beforePack", () => {
 
 describe("#1631 manifest CLI", () => {
   for (const channel of ["prod", "beta"])
-    test(`${channel}:打包途中主线前进,produce 拒绝且不产出 manifest`, () => {
+    test(`${channel}:源不在主线上,produce 拒绝且不产出 manifest`, () => {
       const cwd = fixture()
-      const sha = advance(cwd)
+      git(cwd, "commit", "--allow-empty", "-m", "unmerged release change")
       const dist = path.join(path.dirname(cwd), "dist")
       const result = spawnSync(process.execPath, [path.join(packageDir, "scripts/release-manifest.ts"), "produce", "--channel", channel, "--dist", dist], {
-        cwd, encoding: "utf8", env: { ...process.env, CODEPUPPY_TARGET_ARCH: "arm64" },
+        cwd, encoding: "utf8", env: { ...process.env, CODEPUPPY_TARGET_ARCH: "arm64", CODEPUPPY_RELEASE_SOURCE_COMMIT: "" },
       })
       expect(result.status).toBe(1)
-      expect(result.stderr).toContain(`${sha.slice(0, 7)} trunk advanced during packaging`)
+      expect(result.stderr).toContain("unmerged release change")
       expect(fs.existsSync(path.join(dist, "codepuppy-release-manifest.json"))).toBe(false)
     })
 })

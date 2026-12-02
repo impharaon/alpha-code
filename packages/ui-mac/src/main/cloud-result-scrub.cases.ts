@@ -41,6 +41,8 @@ mock.module("electron", () => ({
   // REQ-232 AC5:cloud-ipc 静态 import electron.shell(cloud-open-billing-page);本 harness 不调该通道,
   // 只需让 import 解析。打开账单页的判据在 cloud-ipc.cases.ts。
   shell: { openExternal: async () => {} },
+  // wallet-window 静态 import electron.session(登出清钱包分区);本 harness 不走到,只需让 import 解析。
+  session: { fromPartition: () => ({ clearStorageData: async () => {} }) },
 }))
 mock.module("./logging", () => ({
   getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {}, info: () => {}, debug: () => {} }),

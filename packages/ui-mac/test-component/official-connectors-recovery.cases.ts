@@ -1,6 +1,7 @@
-import { catalogFixture, producerArchive } from "../test-fixtures/catalog-v2/fixture"
+import { catalogWithCurrentRecipes, producerArchive } from "../test-fixtures/catalog-v2/fixture"
 import { packageComponentId } from "../src/main/packages-store/names"
-import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
+import { configureMainEngineStorage, publishTestBootstrap, testLaunchers } from "./codepuppy-bootstrap-fixture"
+import { layoutPaths } from "../src/main/user-data-layout"
 import { writeLayerFile } from "../src/main/layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "./codepuppy-bootstrap-fixture"
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
@@ -95,6 +96,9 @@ beforeEach(() => {
   warnings.length = 0
   installGenerationFence(scratch)
   ledger = packageStoreFixture(join(home, "userData"))
+  // `#1889`: main projects DBHub with the bundled Node of this generation's bootstrap; the fixture's document has no launchers.
+  const paths = layoutPaths(join(home, "userData"))
+  publishTestBootstrap({ userData: join(home, "userData"), userConfig: paths.config, globalRoot: paths.engine, runtimeSnapshot: paths.runtimeSnapshot, registryChannel: "dev", launchers: testLaunchers(scratch) })
 })
 afterEach(async () => {
   await ledger.close()
@@ -135,8 +139,8 @@ async function spawn(child: Child, observe: () => void, onExit?: (code: number) 
   return result
 }
 async function seed(name: "github-official" | "dbhub-readonly", value: string) {
-  // Unmodified signed package and its pinned public payload from the shipped corpus.
-  const catalog = catalogFixture()
+  // Signed package and its pinned public payload from the shipped corpus; DBHub at the current bundled-Node recipe (#1889).
+  const catalog = catalogWithCurrentRecipes()
   const prepared = await prepareCatalogPackage({ catalog, packageId: "package:" + name, fetchAsset: producerArchive })
   await installPackage(packagesStore(), join(home, "userData"), { manifest: prepared.manifest, componentNames: prepared.componentNames, scope: "global", desiredState: "enabled", readFile: async path => prepared.files.get(path)!, secrets: new Map([[prepared.manifest.secrets[0]!.id, value]]) })
   const { restoreCommittedOfficialConnectors, officialAvailabilityPublished } = await import("../src/main/official-connector-resources")

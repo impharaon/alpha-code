@@ -170,8 +170,9 @@ describe("#1595 AC1 添加确认框的一句话", () => {
     expect(zh["codepuppy.ext.confirmNoteUnreviewed"]).toBe("未经审核，装好后默认关闭")
   })
 
-  test("装好即启用的条目(skill:safe-refactor,Code Puppy 自产)⇒「保存后立即生效」", () => {
-    expect(confirmNoteKey(entry("skill:safe-refactor"), catalog, now)).toBe("codepuppy.ext.confirmNote")
+  // `#1889`: safe-refactor now ships inside package:dev-kit; conventional-commits is still a standalone Code Puppy skill.
+  test("装好即启用的条目(skill:conventional-commits,Code Puppy 自产)⇒「保存后立即生效」", () => {
+    expect(confirmNoteKey(entry("skill:conventional-commits"), catalog, now)).toBe("codepuppy.ext.confirmNote")
     expect(zh["codepuppy.ext.confirmNote"]).toBe("保存后立即生效")
   })
 

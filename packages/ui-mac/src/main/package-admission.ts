@@ -54,9 +54,9 @@ export type PackageAdmissionOutcome =
       installedDisabled?: true
       /**
        * Installed, but an optional Code Puppy Connection is not established. Distinct from
-       * `installedDisabled`, which is true for every catalog install under the current activation
-       * policy: this one says *why* the thing will not work, so the user is told "connect an
-       * account" rather than "turn it on".
+       * `installedDisabled`, which is true when a catalog install still needs something from the
+       * user (or an update keeps the package off): this one says *why* the thing will not work, so
+       * the user is told "connect an account" rather than "turn it on".
        */
       connectionUnavailable?: true
       /**
@@ -152,7 +152,7 @@ export async function installDesktopPackageV1(packageId: unknown, deps: PackageA
 async function commit(prepared: PreparedCatalog, deps: PackageAdmissionDeps, scope: PackageScope, secretValues?: Record<string, string>): Promise<PackageAdmissionOutcome> {
   const result = await commitCatalogPackage(deps.userDataPath, prepared, scope, "manual", secretValues ? new Map(Object.entries(secretValues)) : undefined, [...new Set(prepared.manifest.entries.flatMap(packageAuthorizationCapabilitiesV1))])
   const root = prepared.manifest.entries[0]
-  return { ok: true, kind: root ? componentKind(root) : "bundle", name: root?.sourceName ?? prepared.manifest.name, manifestDigest: result.manifestDigest, installed: prepared.manifest.entries.map(entry => entry.id), skipped: [], activateMcp: [], installedDisabled: true }
+  return { ok: true, kind: root ? componentKind(root) : "bundle", name: root?.sourceName ?? prepared.manifest.name, manifestDigest: result.manifestDigest, installed: prepared.manifest.entries.map(entry => entry.id), skipped: [], activateMcp: [], ...(result.enabled ? {} : { installedDisabled: true as const }) }
 }
 export async function readPackageAuthorizationV1(packageId: unknown, deps: PackageAdmissionDeps): Promise<PackageAuthorizationResultV1> {
   if (typeof packageId !== "string") return { ok: false, reason: "Invalid package identity" }

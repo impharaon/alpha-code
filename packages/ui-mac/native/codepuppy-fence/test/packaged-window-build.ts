@@ -8,7 +8,7 @@ import { createRequire } from "node:module"
 import { join } from "node:path"
 import { ENGINE_ASSETS_DIR } from "../../../scripts/target-arch"
 import { scriptedModel } from "../../../test-component/codepuppy-engine"
-import { packageManagerScannerCode } from "../../../scripts/package-manager-build"
+import { mainBuildForBun, readMainBuildContext } from "../../../scripts/main-build-contract"
 
 export async function runPackagedWindowProof(input: { appDir: string; run: string; identityHash: string }) {
   const ui = join(import.meta.dir, "../../..")
@@ -46,22 +46,13 @@ export async function runPackagedWindowProof(input: { appDir: string; run: strin
   // Renderer and preload come from this source build, including known-bad mutation arms.
   command("renderer", "/usr/bin/ditto", [join(ui, "out/renderer"), join(stage, "out/renderer")])
   command("preload", "/usr/bin/ditto", [join(ui, "out/preload"), join(stage, "out/preload")])
-  const dependencies = require("./package.json").dependencies as Record<string, string>
-  const engineChunks = readdirSync(join(stage, "out/main/chunks")).filter((name) => /^engine-.*\.js$/.test(name))
-  expect(engineChunks).toHaveLength(1)
-  const built = await Bun.build({
-    entrypoints: [join(import.meta.dir, "packaged-window-entry.ts")],
-    target: "node",
-    format: "esm",
-    external: ["electron", ...Object.keys(dependencies).filter((name) => !["@codepuppy/contracts-consumer", "@codepuppy/kernel"].includes(name))],
-    define: { "import.meta.env": JSON.stringify({ OPENCODE_CHANNEL: "dev", ALPHA_ENV: "prod", DEV: false, PROD: true }) },
-    plugins: [{ name: "production-modules", setup(build) {
-      // Keep the production engine and its adjacent native assets in their packaged chunk.
-      build.onResolve({ filter: /^virtual:opencode-server$/ }, () => ({ path: `./chunks/${engineChunks[0]!}`, external: true }))
-      build.onResolve({ filter: /^virtual:codepuppy-shell-scan$/ }, () => ({ path: "scanner", namespace: "scanner" }))
-      build.onLoad({ filter: /.*/, namespace: "scanner" }, () => ({ contents: packageManagerScannerCode(), loader: "ts" }))
-    } }],
+  const build = mainBuildForBun({
+    context: readMainBuildContext(ui),
+    entrypoints: { index: join(import.meta.dir, "packaged-window-entry.ts") },
+    outDirectory: join(stage, "out/main"),
+    engine: { kind: "packaged-engine", mainDirectory: join(stage, "out/main") },
   })
+  const built = await Bun.build({ ...build, outdir: undefined })
   expect(built.success, built.logs.map(String).join("\n")).toBe(true)
   writeFileSync(join(stage, "out/main/index.js"), new Uint8Array(await built.outputs[0]!.arrayBuffer()))
   await asar.createPackageWithOptions(stage, join(resources, "app.asar"), { unpackDir: ENGINE_ASSETS_DIR })

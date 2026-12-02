@@ -3,11 +3,13 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { sha256Hex } from "@codepuppy/kernel"
-import { catalogFixture, catalogWithPackages, agentZip } from "../../test-fixtures/catalog-v2/fixture"
+import { catalogFixture, catalogWithPackages, agentZip, producerArchive } from "../../test-fixtures/catalog-v2/fixture"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { prepareCatalogPackage, fetchPackageAsset } from "./packages-store/catalog"
 import { installDesktopPackageV1, createPackageAdmissionCoordinator, type PackageAdmissionDeps } from "./package-admission"
 import { installedPackages } from "./packages-store/queries"
+import { hasPreinstalledTombstone, setComponentState, uninstallPackage } from "./packages-store/packages"
+import { packagesStore } from "./packages-store/service"
 
 let directory: string
 let ledger: ReturnType<typeof packageStoreFixture>
@@ -19,14 +21,48 @@ function deps(): PackageAdmissionDeps {
   return { root: () => ledger.paths.engine, userDataPath: join(directory, "user-data"), loadVerifiedCatalog: async () => ({ source: "remote", catalog: catalog(), snapshotDigest: "a".repeat(64) }), advisoryGate: () => ({ allowed: true }), fetchAsset: agentZip }
 }
 
-test("real producer ZIP installs its exact manifest and file tree disabled", async () => {
+// AC-03: a package that needs nothing more is on as soon as it is installed.
+test("real producer ZIP installs its exact manifest and file tree, on at once", async () => {
   const prepared = await prepareCatalogPackage({ catalog: catalog(), packageId: packageId(), fetchAsset: agentZip })
   expect([...prepared.files.keys()]).toEqual(prepared.manifest.tree.filter(node => node.kind === "file").map(node => node.path))
   const result = await installDesktopPackageV1(packageId(), deps())
-  expect(result).toMatchObject({ ok: true, installedDisabled: true, activateMcp: [] })
+  expect(result).toMatchObject({ ok: true, activateMcp: [] })
+  expect(result).not.toHaveProperty("installedDisabled")
   const installed = installedPackages().find(pkg => pkg.manifest.id === packageId())!
-  expect(installed.enabled).toBe(false)
+  expect(installed.enabled).toBe(true)
+  expect(installed.entries.map(item => [item.hostName, item.enabled])).toEqual(prepared.manifest.entries.map(entry => [entry.sourceName, true]))
   expect(installed.manifest).toEqual(catalog().usable[0]!.manifest)
+})
+
+test("a package still waiting for a secret installs off and says so", async () => {
+  const manifest = catalog().usable.find(item => item.manifest.id === "package:github")!.manifest
+  expect(manifest.secrets.length).toBeGreaterThan(0)
+  const install = { ...deps(), loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog: catalogWithPackages(manifest), snapshotDigest: "a".repeat(64) }), fetchAsset: producerArchive }
+  expect(await installDesktopPackageV1(manifest.id, install)).toMatchObject({ ok: true, installedDisabled: true })
+  expect(installedPackages()[0]!.enabled).toBe(false)
+  expect(installedPackages()[0]!.entries.every(item => !item.enabled)).toBe(true)
+})
+
+// AC-04 (manual update path): a newer catalog version keeps the package switch and every component switch.
+test("installing a newer catalog version over an installed package keeps the user's switches", async () => {
+  const manifest = catalog().usable.find(item => item.manifest.id === "package:supabase")!.manifest
+  const versioned = (version: string) => ({ ...deps(), loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog: catalogWithPackages({ ...manifest, version }), snapshotDigest: "a".repeat(64) }), fetchAsset: producerArchive })
+  expect(await installDesktopPackageV1(manifest.id, versioned("1.0.0"))).not.toHaveProperty("installedDisabled")
+  const off = manifest.entries[0]!.id
+  await setComponentState(packagesStore(), deps().userDataPath, manifest.id, "global", off, false)
+  expect(await installDesktopPackageV1(manifest.id, versioned("9.0.0"))).not.toHaveProperty("installedDisabled")
+  const installed = installedPackages()[0]!
+  expect([installed.manifest.version, installed.enabled, installed.generation]).toEqual(["9.0.0", true, 2])
+  expect(installed.entries.map(item => [item.entry.id, item.enabled])).toEqual(manifest.entries.map(entry => [entry.id, entry.id !== off]))
+  expect(installed.entries.map(item => item.hostName)).toEqual(manifest.entries.map(entry => entry.sourceName))
+})
+
+test("installing a removed preinstalled package from the catalog clears its tombstone", async () => {
+  await installDesktopPackageV1(packageId(), deps())
+  await uninstallPackage(packagesStore(), packageId(), "global", true)
+  expect(packagesStore().read(db => hasPreinstalledTombstone(db, packageId()))).toBe(true)
+  expect(await installDesktopPackageV1(packageId(), deps())).toMatchObject({ ok: true })
+  expect(packagesStore().read(db => hasPreinstalledTombstone(db, packageId()))).toBe(false)
 })
 
 test("ZIP payloadBytes and payloadSha256 reject altered or incomplete bytes", async () => {
@@ -77,8 +113,9 @@ test("regular enable binds V2 catalog identity for curated and uncurated package
   const value = catalog()
   value.usable[0]!.manifest.ownership.curated = false
   const install = { ...deps(), loadVerifiedCatalog: async () => ({ source: "remote" as const, catalog: value, snapshotDigest: "a".repeat(64) }) }
-  expect(await installDesktopPackageV1(packageId(), install)).toMatchObject({ ok: true, installedDisabled: true })
+  expect(await installDesktopPackageV1(packageId(), install)).not.toHaveProperty("installedDisabled")
   const activation = { advisoryGate: install.advisoryGate, resolveEntry: async () => null, resolvePackage: async (id: string, version: string) => resolveVerifiedPackageV1(value, id, version) }
+  expect(await setPackageStateV1({ packageId: packageId(), state: "disabled" }, activation)).toEqual({ ok: true })
   expect(await setPackageStateV1({ packageId: packageId(), state: "enabled" }, activation)).toEqual({ ok: true })
   expect(installedPackages()[0]!.enabled).toBe(true)
   expect(await setPackageStateV1({ packageId: packageId(), state: "disabled" }, activation)).toEqual({ ok: true })
@@ -107,17 +144,4 @@ test("ZIP fetching rejects insecure URLs, redirects and oversized streams", asyn
   expect(cancelled).toBe(true)
 })
 
-// Integration: the shipped appResources declarations use the kernel bundled adapter and real files.
-test("first-party appResources packages install through the bundled adapter without downloads", async () => {
-  const { readBundledPackages } = await import("./bundled-packages")
-  const bundled = await readBundledPackages()
-  expect(bundled).toHaveLength(4)
-  for (const item of bundled) {
-    const value = catalogWithPackages(item.manifest)
-    const prepared = await prepareCatalogPackage({ catalog: value, packageId: item.manifest.id, fetchAsset: async () => { throw Error("unexpected bundled download") } })
-    expect(prepared.manifest).toEqual(item.manifest)
-    expect(prepared.files).toEqual(item.files)
-    expect(await installDesktopPackageV1(item.manifest.id, { ...deps(), loadVerifiedCatalog: async () => ({ source: "cache", catalog: value, snapshotDigest: "a".repeat(64) }) })).toMatchObject({ ok: true, installedDisabled: true })
-  }
-  expect(installedPackages().every(pkg => !pkg.enabled)).toBe(true)
-})
+// `#1889`: seed-backed catalog installs are covered in first-party-seed.test.ts (the bundled-packages adapter is retired).

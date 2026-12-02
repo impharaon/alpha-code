@@ -1,7 +1,7 @@
 import type { EnginePurpose } from "../shared/host-code"
 import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 import { officialConnectorName } from "./official-connector-names"
-import { officialConnectorGeneration, officialConnectorConfig } from "./official-connector-resources"
+import { officialConnectorCommandSource, officialConnectorGeneration, officialConnectorConfig } from "./official-connector-resources"
 import { pluginMcpLoopback } from "@opencode/util/codepuppy-plugin-mcp"
 import { bindPluginMcpProxy, revokePluginMcpProxy } from "./plugin-mcp-proxy"
 import { canonicalJson, sha256Hex } from "./ext-manifest-v2"
@@ -9,7 +9,8 @@ import { basename, dirname, join } from "node:path"
 import { bindPluginMcp, PluginMcpBindingError } from "../shared/plugin-mcp-config"
 import { readInstalledPluginSettings } from "../shared/installed-plugin-settings"
 import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
-import { packageMcpDefinition, consumerSecretReference } from "../shared/plugin-mcp-config"
+import { packageMcpDefinition, packageServerExtras, consumerSecretReference } from "../shared/plugin-mcp-config"
+import { generationBootstrap } from "./fork-bootstrap"
 import { collectMcpFileRefPaths } from "./codepuppy-mcp-secrets"
 import { pluginEnvironment } from "./plugin-package-data"
 import { Schema } from "effect"
@@ -114,6 +115,8 @@ type RoundInputs = {
   settings: () => ReturnType<typeof readInstalledPluginSettings> | undefined
   userConfig: () => Record<string, unknown> | undefined
   credentials: () => ConnectorCredentials
+  /** The generation document that renders app-owned path slots for this purpose (fork-bootstrap.ts). */
+  bootstrap: ReturnType<typeof generationBootstrap>
 }
 function taken<T>(read: () => T): () => T {
   try {
@@ -125,7 +128,7 @@ function taken<T>(read: () => T): () => T {
 }
 function snapshotMcpPackage(root: string, name: string, scopeKey: string) {
   const pkg = readRuntimeSnapshot(root)?.packages.find(pkg => (pkg.scope === "global" ? "" : pkg.scope.scopeKey) === scopeKey && pkg.entries.some(item => item.entry.kind === "mcp" && item.hostName === name))
-  return pkg ? { pkg, description: { entries: pkg.entries.map(item => item.entry), options: pkg.optionDefs }, hostNames: Object.fromEntries(pkg.entries.flatMap(item => item.hostName ? [[item.entry.id, item.hostName]] : [])), pluginRoot: pkg.packageRoot } : undefined
+  return pkg ? { pkg, description: { entries: pkg.entries.map(item => item.entry), options: pkg.optionDefs }, provider: pkg.provider, hostNames: Object.fromEntries(pkg.entries.flatMap(item => item.hostName ? [[item.entry.id, item.hostName]] : [])), pluginRoot: pkg.packageRoot } : undefined
 }
 function roundInputs(name: string, enabled: boolean, graph: PackageGraphV1 | undefined, deps: ManagedMcpConvergenceDeps): RoundInputs {
   const root = deps.root()
@@ -133,9 +136,11 @@ function roundInputs(name: string, enabled: boolean, graph: PackageGraphV1 | und
   const entry = installed?.pkg.entries.find(item => item.entry.kind === "mcp" && item.hostName === name)?.entry
   const storeKey = graph && pluginPackageStoreKey(graph)
   const official = entry && installed && officialConnectorGeneration(root, entry, installed.pkg.secretRefs)
+  const bootstrap = generationBootstrap(deps.purpose)
   return {
     allowSet: readPackageAllowSet(root),
-    leaf: taken(() => ({ ok: true as const, value: official ? officialConnectorConfig(root, official.name, official.version, name, deps.purpose).config : installed && entry?.kind === "mcp" ? packageMcpDefinition(deps.userDataPath(), installed.pkg, entry, name, deps.directory()) : undefined })),
+    bootstrap,
+    leaf: taken(() => ({ ok: true as const, value: official && installed && entry ? officialConnectorConfig(root, officialConnectorCommandSource(official.name, entry, installed.pluginRoot, bootstrap?.launchers?.node), official.version, name, deps.purpose).config : installed && entry?.kind === "mcp" ? packageMcpDefinition(deps.userDataPath(), installed.pkg, entry, name, deps.directory(), bootstrap) : undefined })),
     userConfig: taken(() => {
       const file = graph?.effect ? join(graph.effect.projectPath, PROJECT_HIDDEN_DIR, "codepuppy.jsonc") : mcpPluginTargetPath()
       if (graph?.effect && existsSync(file)) {
@@ -224,7 +229,7 @@ async function applyAt(
       const settings = inputs.settings()
       const entry = installed && installed.description.entries.find(entry => entry.kind === "mcp" && installed.hostNames[entry.id] === name)
       const refs = collectMcpFileRefPaths(leaf.value)
-      const bound = installed && settings && entry?.kind === "mcp" && !officialConnectorName(entry) ? bindPluginMcp({ description: installed.description, entry, settings, pluginRoot: installed.pluginRoot, projectDir: target,
+      const bound = installed && settings && entry?.kind === "mcp" && !officialConnectorName(entry) ? bindPluginMcp({ description: installed.description, provider: installed.provider, entry, settings, pluginRoot: installed.pluginRoot, projectDir: target, bootstrap: inputs.bootstrap,
         resolveEnvironment: pluginEnvironment,
         resolveOptionSecret: reference => (resolveConnectorLeaf({ server: name, leaf: { environment: { value: reference } }, ...credentials() }) as { environment: { value: string } }).environment.value,
         resolveSecret: id => refs.find(file => basename(file) === encodeURIComponent(id).replaceAll(".", "%2E")) ? "{file:" + refs.find(file => basename(file) === encodeURIComponent(id).replaceAll(".", "%2E"))! + "}" : undefined,
@@ -250,7 +255,7 @@ async function applyAt(
       const config = projectServerConfig(resolved)
       if (!config) return { directory: target, name, status: "failed", detail: "Installed connector definition is invalid" }
       const startup = launchedByPackageRunner(config) && !config.timeout ? { timeout: { startup: RUNNER_FIRST_FETCH_STARTUP_MS } } : {}
-      await client.experimental.mcp.add({ server: name, config: { ...config, ...startup, disabled: false }, location })
+      await client.experimental.mcp.add({ server: name, config: { ...config, ...(installed && entry ? packageServerExtras(installed.pkg, entry) : {}), ...startup, disabled: false }, location })
       await client.experimental.mcp.connect({ server: name, location })
     } else {
       // Rejecting this connector's own pending approvals is best effort: one the user answered meanwhile is already

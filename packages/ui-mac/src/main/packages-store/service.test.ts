@@ -8,6 +8,7 @@ import { configureMainEngineStorage } from "../../../test-component/codepuppy-bo
 import { installedPackages, readPackageLedgerStateV1 } from "./queries"
 import { collectInventory } from "../ext-inventory"
 import { initializePackagesStore, packagesStore, closePackagesStore } from "./service"
+import { PACKAGES_DB_VERSION } from "./schema"
 
 const roots: string[] = []
 afterEach(async () => { await closePackagesStore(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
@@ -36,7 +37,7 @@ test.each(["version", "corrupt"])("unreadable %s ledger degrades without changin
 test("initialization never publishes an unrecovered store and closes it after recovery fails", async () => {
   const root = mkdtempSync(join(tmpdir(), "ledger-init-failure-")); roots.push(root)
   const paths = layoutPaths(root); mkdirSync(paths.state, { recursive: true })
-  const db = new DatabaseSync(paths.packagesDb); db.exec("PRAGMA user_version=1"); db.close()
+  const db = new DatabaseSync(paths.packagesDb); db.exec(`PRAGMA user_version=${PACKAGES_DB_VERSION}`); db.close()
   const module = await import("./index")
   const open = module.openPackagesStore
   let candidate: ReturnType<typeof open> | undefined

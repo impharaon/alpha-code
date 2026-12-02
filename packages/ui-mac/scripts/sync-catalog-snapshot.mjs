@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { CHANNEL_BASE_URL, channelStatePath, refreshChannelCatalog } from "../src/main/catalog-channels.ts"
 import { openPackagesStore } from "../src/main/packages-store/index.ts"
+import { seedCatalogBaseline } from "./catalog-baseline.ts"
 
 const index = process.argv.indexOf("--from-dir")
 const checkout = index < 0 ? undefined : process.argv[index + 1]
@@ -20,6 +21,8 @@ try {
     if (!file.startsWith(resolve(checkout, "public/catalog") + "/")) throw Error("Unsafe snapshot reference")
     return new Response(readFileSync(file))
   } : fetch
+  // R-08: the verified in-repo snapshot is the rollback baseline; an older remote set is rejected, never written back.
+  await seedCatalogBaseline(root, store, resolve(import.meta.dirname, "../resources/catalog-v2/snapshot.json"))
   const result = await refreshChannelCatalog(root, "stable", { fetchImpl, store })
   if (result.source !== "remote") throw Error(result.error ?? "Verified V2 snapshot unavailable")
   const directory = resolve(import.meta.dirname, "../resources/catalog-v2")

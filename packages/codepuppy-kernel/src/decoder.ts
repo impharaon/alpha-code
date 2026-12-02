@@ -1,5 +1,6 @@
 import { KERNEL_REVISION, pluginRelativePath, pluginTreeDigest, validatePluginStructure } from "./plugin-package"
-import type { PluginPackageV2, TreeNode } from "./plugin-package"
+import type { EntryV2, PluginPackageV2, TreeNode } from "./plugin-package"
+import { privilegedEntryBindings } from "./package-path-bindings"
 
 export type KernelErrorCode =
   | "schema" | "unknown-field" | "bad-id" | "bad-name" | "duplicate-entry" | "path-escape"
@@ -26,13 +27,14 @@ function decode(input: unknown): PackageDecodeResult {
   if (input.presentation !== undefined) {
     if (!record(input.presentation)) errors.push(error("schema", "/presentation", "Expected presentation metadata"))
     if (record(input.presentation)) {
-      checkKeys(input.presentation, ["displayName", "category", "license", "tools", "runtimeDep"], "/presentation", errors)
+      checkKeys(input.presentation, ["displayName", "category", "license", "tools", "runtimeDep", "locales"], "/presentation", errors)
       for (const field of ["displayName", "category", "license", "runtimeDep"]) {
         const value = input.presentation[field]
         if (value !== undefined && !presentationString(value)) errors.push(error("schema", "/presentation/" + field, "Expected a non-empty string of at most 256 characters"))
       }
       if (input.presentation.tools !== undefined && (!Array.isArray(input.presentation.tools) || !input.presentation.tools.every(presentationString)))
         errors.push(error("schema", "/presentation/tools", "Expected non-empty tool names of at most 256 characters"))
+      if (input.presentation.locales !== undefined) checkLocales(input.presentation.locales, errors)
     }
   }
   if (!record(input.source)) errors.push(error("schema", "/source", "Expected a source"))
@@ -66,11 +68,15 @@ function decode(input: unknown): PackageDecodeResult {
   if (input.materialization === "copy") {
     if (input.link !== undefined) errors.push(error("schema", "/link", "Copy packages cannot carry a link"))
     checkStructure(input.tree, "tree", "/tree", errors)
+    const symlinks = new Map<string, string>()
+    if (Array.isArray(input.tree)) input.tree.forEach(node => {
+      if (record(node) && node.kind === "symlink" && typeof node.path === "string" && typeof node.target === "string") symlinks.set(node.path, node.target)
+    })
     if (Array.isArray(input.tree)) input.tree.forEach((node, index) => {
       if (!record(node)) return
       if (!pluginRelativePath(node.path)) errors.push(error("path-escape", "/tree/" + index + "/path", "Tree path must be relative"))
       if (typeof node.path === "string" && node.kind !== "directory") content.set(node.path, String(node.kind))
-      if (node.kind === "symlink" && typeof node.path === "string" && typeof node.target === "string" && symlinkEscapes(node.path, node.target)) errors.push(error("path-escape", "/tree/" + index + "/target", "Symlink escapes the package"))
+      if (node.kind === "symlink" && typeof node.path === "string" && typeof node.target === "string" && symlinkEscapes(node.path, node.target, symlinks)) errors.push(error("path-escape", "/tree/" + index + "/target", "Symlink escapes the package"))
     })
     if (validatePluginStructure(input.tree, "tree").valid && input.treeDigest !== pluginTreeDigest(input.tree as TreeNode[])) errors.push(error("schema", "/treeDigest", "Tree digest does not match"))
   } else if (input.materialization === "link") {
@@ -84,13 +90,23 @@ function decode(input: unknown): PackageDecodeResult {
   if (Array.isArray(input.entries)) {
     if (input.entries.length > 256) errors.push(error("too-many-entries", "/entries", "At most 256 entries"))
     const seen = new Set<string>()
+    const officialRecipe = input.entries.some(item => record(item) && item.kind === "mcp" && item.officialRecipe !== undefined)
     input.entries.forEach((entry, index) => {
       const path = "/entries/" + index
-      checkStructure(entry, "entry", path, errors)
+      const valid = checkStructure(entry, "entry", path, errors)
       if (!record(entry)) return
+      if (valid) {
+        const firstParty = record(input.ownership) && input.ownership.distributed === "codepuppy" &&
+          (input.ownership.supportTier === "first-party" || officialRecipe)
+        for (const part of privilegedEntryBindings(entry as EntryV2)) {
+          if (firstParty && (part.binding === "bundledNode" || part.binding === "bundledOfficePython" ||
+            input.provider === "bundled" && record(input.source) && input.source.kind === "bundled")) continue
+          errors.push(error("schema", path + part.path, "Privileged host runtime binding requires a first-party package"))
+        }
+      }
       if (entry.kind === "mcp" && entry.officialRecipe !== undefined && Array.isArray(input.secrets)) {
         const secrets = input.secrets.filter(need => record(need) && (need.componentId === entry.id || need.componentId === "$package"))
-        const expected = entry.officialRecipe === "dbhub-readonly-v1" ? "DSN" : "GITHUB_PERSONAL_ACCESS_TOKEN"
+        const expected = entry.officialRecipe === "dbhub-readonly-v1" || entry.officialRecipe === "dbhub-readonly-v2" ? "DSN" : "GITHUB_PERSONAL_ACCESS_TOKEN"
         if (secrets.length !== 1 || !record(secrets[0]) || secrets[0].id !== expected)
           errors.push(error("schema", path + "/officialRecipe", "Official recipe secret requirements do not match"))
       }
@@ -147,6 +163,27 @@ function decode(input: unknown): PackageDecodeResult {
 function checkStructure(value: unknown, kind: Parameters<typeof validatePluginStructure>[1], path: string, errors: KernelError[]) {
   const result = validatePluginStructure(value, kind)
   if (!result.valid) errors.push(error(result.unknownField === undefined ? "schema" : "unknown-field", path + (result.unknownField ?? ""), "Invalid " + kind))
+  return result.valid
+}
+function checkLocales(value: unknown, errors: KernelError[]) {
+  const path = "/presentation/locales"
+  if (!record(value)) { errors.push(error("schema", path, "Expected localized presentation metadata")); return }
+  checkKeys(value, ["zh", "en"], path, errors)
+  for (const [locale, copy] of Object.entries(value)) {
+    if (locale !== "zh" && locale !== "en") continue
+    const at = path + "/" + locale
+    if (!record(copy)) { errors.push(error("schema", at, "Expected localized package copy")); continue }
+    checkKeys(copy, ["displayName", "description", "toolDescriptions"], at, errors)
+    for (const [field, max] of [["displayName", 80], ["description", 500]] as const)
+      if (!localizedString(copy[field], max)) errors.push(error("schema", at + "/" + field, "Expected NFC text without control characters, length 1.." + max))
+    if (copy.toolDescriptions === undefined) continue
+    if (!record(copy.toolDescriptions)) { errors.push(error("schema", at + "/toolDescriptions", "Expected tool descriptions")); continue }
+    for (const [key, description] of Object.entries(copy.toolDescriptions))
+      if (!localizedString(description, 256)) errors.push(error("schema", at + "/toolDescriptions/" + pointer(key), "Expected NFC text without control characters, length 1..256"))
+  }
+}
+function localizedString(value: unknown, max: number): boolean {
+  return typeof value === "string" && value.length > 0 && [...value].length <= max && value === value.normalize("NFC") && !/\p{Cc}/u.test(value)
 }
 export function checkKeys(value: Record<string, unknown>, allowed: readonly string[], path: string, errors: KernelError[]) {
   Object.keys(value).filter(key => !allowed.includes(key)).forEach(key => errors.push(error("unknown-field", path + "/" + pointer(key), "Unknown field")))
@@ -161,12 +198,32 @@ function optionalString(value: unknown): boolean { return value === undefined ||
 function pointer(key: string): string { return key.replaceAll("~", "~0").replaceAll("/", "~1") }
 function error(code: KernelErrorCode, path: string, detail: string): KernelError { return { code, path, detail } }
 function failure(code: KernelErrorCode, path: string, detail: string): PackageDecodeResult { return { ok: false, errors: [error(code, path, detail)] } }
-function symlinkEscapes(path: string, target: string): boolean {
-  if (!target || target.startsWith("/") || /^[A-Za-z]:/.test(target) || target.includes("\\") || target.includes("\0")) return true
-  let depth = path.split("/").length - 1
-  for (const part of target.split("/")) {
-    if (part === "..") { if (--depth < 0) return true; continue }
-    if (part && part !== ".") depth++
+function symlinkEscapes(path: string, target: string, symlinks: Map<string, string>): boolean {
+  if (invalidSymlinkTarget(target)) return true
+  const parent = resolvePackagePath(path.split("/").slice(0, -1), symlinks, [], new Set())
+  return parent === undefined || resolvePackagePath(target.split("/"), symlinks, parent, new Set([path])) === undefined
+}
+function invalidSymlinkTarget(target: string): boolean {
+  return !target || target.startsWith("/") || /^[A-Za-z]:/.test(target) || target.includes("\\") || target.includes("\0")
+}
+function resolvePackagePath(parts: string[], symlinks: Map<string, string>, resolved: string[], active: Set<string>): string[] | undefined {
+  const pending: (string | { end: string })[] = parts.toReversed()
+  while (pending.length) {
+    const part = pending.pop()!
+    if (typeof part !== "string") { active.delete(part.end); continue }
+    if (!part || part === ".") continue
+    if (part === "..") {
+      if (!resolved.length) return
+      resolved.pop()
+      continue
+    }
+    const path = [...resolved, part].join("/")
+    const target = symlinks.get(path)
+    if (target === undefined) { resolved.push(part); continue }
+    if (active.has(path) || invalidSymlinkTarget(target)) return
+    active.add(path)
+    // End markers keep cycle detection local to an expansion; finite reuse of a link is valid.
+    pending.push({ end: path }, ...target.split("/").reverse())
   }
-  return false
+  return resolved
 }

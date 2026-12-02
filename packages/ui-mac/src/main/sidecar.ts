@@ -3,13 +3,8 @@ import { bindRuntimePluginHost, createRuntimePluginHost, runtimePluginRefusals }
 import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
 import { createHostCodeRequester } from "./host-code-requester"
 import { installRuntimePluginResolveGuard } from "./host-code-resolve-guard"
+// ADR-051:引擎进程不自封。导入引擎前安装默认 spawn floor 与沙盒文件工作进程;安装失败则不启动。
 import { installExecutionHost } from "./execution-host"
-import {
-  parseFenceRevision,
-  type FenceRevisionCommand,
-  type FenceRevisionAck,
-  type UnfenceRequest,
-} from "../shared/execution-wire"
 import { publishPluginMcpProxies } from "@opencode/util/codepuppy-plugin-mcp"
 import * as fs from "node:fs"
 import { registerHooks } from "node:module"
@@ -27,12 +22,9 @@ import { buildReadyMessage, type SidecarReadyMessage } from "./sidecar-ready-mes
 // #858:停止命令的形状与执行住在 sidecar-stop.ts —— 本文件顶层的
 // registerHooks / getParentPort() 让它无法被测试 import(与 #607 同因),真判据必须在可 import
 // 的模块里跑(见 sidecar-stop.test.ts)。
-import {
-  parseSidecarStopCommand,
-  stopSidecarEngine,
-  type SidecarStopCommand,
-  type StoppableEngine,
-} from "./sidecar-stop"
+import { stopSidecarEngine, type StoppableEngine } from "./sidecar-stop"
+// R-06:控制协议(类型 + 无副作用解析器)的唯一属主;发版级围栏 harness 导入同一份。
+import { parseSidecarCommand, type SidecarMessage, type StartCommand } from "./sidecar-protocol"
 import type { CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { prewarmInitialLocation } from "./sidecar-location-prewarm"
 import { inProcessEngine, publishInProcessEngine, type EngineFetch } from "./in-process-engine"
@@ -45,52 +37,25 @@ import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "./sidecar-
 import {
   createPackageManagerEnvironmentRequester,
   installPackageManagerEnvironment,
-  parsePackageManagerEnvironment,
-  type PackageManagerEnvironmentRequest,
 } from "../shared/package-manager-environment"
-import {
-  publishConnectorLaunchHost,
-  type ConnectorLaunchSidecarMessage,
-  type PinnedFileCancel,
-  type PinnedFileRequest,
-} from "../../../util/src/codepuppy-connector-launch"
+import { publishConnectorLaunchHost } from "../../../util/src/codepuppy-connector-launch"
 import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
+// MCP 2026 §4.3:远端技能的同意由 main 持有;引擎只经这一个端口上报观察、读取决定(SkillConsentHost)。
+import { publishSkillConsentHost } from "@opencode/util/codepuppy-skill-consent"
+import { createSkillConsentRequester } from "./skill-consent-message"
+// #1886 r2(Option B):main 经同一 parentPort 问引擎各 Location 发布的 MCP 运行面(任务卡、App 视图、动态技能预览)。
+import { mcpRuntimes, onMcpRuntimeEvent } from "@opencode/util/codepuppy-mcp-runtime"
+import { serveMcpRuntime } from "./mcp-runtime-message"
 // `#1713` 契约 C:引擎配置闸门问「这个项目文件夹用户允许过没有」,读法是 #1709 的同一个。
 import { answerProjectConfigView } from "./sidecar-project-config-view"
-import {
-  parseProjectConfigViewRequest,
-  type ProjectConfigViewRequest,
-  type ProjectConfigViewReply,
-} from "./project-config-view-message"
 import { engineProjectTrust } from "./engine-project-trust"
 // DESIGN-stored-credentials-fence §4.2:本进程里凭据的值只来自主进程 —— start 消息带全表(T1)、续期推全表(T2)、引擎每次装载配置之前拉全表(P)。
 // 合同与请求方在 sidecar-credentials.ts(可 import、有单测);表本身挂在 util 的 globalThis 槽上,ext 与引擎各自读。
-import {
-  installCodePuppyCredentialSource,
-  parseCodePuppyCredentials,
-  publishCodePuppyCredentials,
-} from "@opencode/util/codepuppy-credentials"
-import {
-  createCredentialRequester,
-  parseCredentialsMessage,
-  publishAcknowledged,
-  type CredentialsMessage,
-  type CredentialsPublished,
-  type CredentialsRequest,
-  type CredentialsUnavailable,
-} from "./sidecar-credentials"
-// ADR-051:引擎进程不自封。导入引擎前安装默认 spawn floor 与沙盒文件工作进程;安装失败则不启动。
-// main 渲染、试编译 profile；每次修订在新文件工作进程就绪后确认。
-import { type ProcessFenceStartInput } from "./process-fence-apply"
+import { installCodePuppyCredentialSource, publishCodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
+import { createCredentialRequester, publishAcknowledged } from "./sidecar-credentials"
 // REQ-159 `#1322`:工作区写探针 —— renderer 问「这个目录现在写得进去吗」,答案只能由**本进程**(被围栏的那一个)
 // 的沙盒文件工作进程真写一次给出;main 与引擎自身不受沙盒约束。
-import {
-  buildWriteProbeReply,
-  parseWriteProbeCommand,
-  runWorkspaceWriteProbe,
-  type WorkspaceWriteProbeCommand,
-  type WorkspaceWriteProbeReply,
-} from "./workspace-write-probe"
+import { buildWriteProbeReply, runWorkspaceWriteProbe } from "./workspace-write-probe"
 
 // ADR-006 bridge ("two runtime worlds"). opencode's ToolRegistry dynamically imports a project's
 // raw-TS tools (.opencode/tool/*.ts), and packages whose TS entry does `import "./x.js"` (e.g.
@@ -127,67 +92,6 @@ type NodeTlsWithSystemCertificates = typeof tls & {
   setDefaultCACertificates: (certificates: string[]) => void
 }
 
-type StartCommand = {
-  type: "start"
-  hostname: string
-  port: number
-  /** 密钥:只在这里,永不进启动文档,也不进本进程环境(I1)。 */
-  password: string
-  /**
-   * REQ-159 `#1321`:进程围栏 —— main 已试编译通过的 profile 全文 + 原生模块绝对路径。
-   * darwin 上**必须**在场:缺席即拒绝启动(没有围栏的引擎不许起)。非 darwin 没有 seatbelt,不带。
-   * 在发布启动文档之前 apply;它不是给 ext / 引擎的决定。
-   */
-  fence?: ProcessFenceStartInput & { originalProxyEnvironment: Record<string, string | undefined> }
-  /**
-   * `#1698`(DESIGN-upgrade-bootstrap-config §4.2):这一代的启动文档,main 用 codepuppy-bootstrap-build.ts 构建。路径(userData /
-   * 初始目录 / 会话库 / 引擎全局配置目录 / ext 目录)与 #397 的 catalog 通道都在里面。`parseCommand` 不看它;`start()` 里解析,
-   * 坏了走与「darwin 缺围栏」同一条响亮失败路。
-   */
-  bootstrap: unknown
-  packageManagerEnvironment: unknown
-  /**
-   * DESIGN-stored-credentials-fence §4.2 T1:Code Puppy 凭据存放点的整表(`{}` 合法)。只在内存里;`start()` 在注入与 import 引擎之前解析并发布,
-   * 坏了走与「darwin 缺围栏」同一条响亮失败路。
-   */
-  credentials: unknown
-  runtimeSnapshot?: import("../shared/extension-runtime-snapshot").ExtensionRuntimeSnapshotV1
-  pluginMcpProxies?: unknown
-}
-
-type StopCommand = SidecarStopCommand
-type PluginMcpProxyUpdate = { type: "plugin-mcp-proxies"; revision: number; bindings: unknown }
-type SidecarCommand =
-  | PluginMcpProxyUpdate
-  | StartCommand
-  | StopCommand
-  | WorkspaceWriteProbeCommand
-  | FenceRevisionCommand
-  | ProjectConfigViewRequest
-  | CredentialsMessage
-
-// #613:注入失败随 ready 上报(server.ts 持有同构镜像)——引擎照常起,但 main 必须知情。
-// ready 变体的形状与构造住在 sidecar-ready-message.ts(那里有真运行时闸门)。
-type SidecarMessage =
-  | { type: "engine.heartbeat"; refusals: import("../shared/host-code").RuntimePluginRefusal[] }
-  | import("../shared/host-code").HostCodeBeginRequest
-  | import("../shared/host-code").HostCodeSettle
-  | { type: "plugin-mcp-proxies-ready"; revision: number }
-  | SidecarReadyMessage
-  | { type: "stopped" }
-  | { type: "error"; error: { message: string; stack?: string } }
-  | WorkspaceWriteProbeReply
-  | FenceRevisionAck
-  | UnfenceRequest
-  | ProjectConfigViewReply
-  | CredentialsRequest
-  | PackageManagerEnvironmentRequest
-  | CredentialsUnavailable
-  | CredentialsPublished
-  | ConnectorLaunchSidecarMessage
-  | PinnedFileRequest
-  | PinnedFileCancel
-
 type ParentPort = {
   postMessage(message: SidecarMessage): void
   on(event: "message", listener: (event: { data: unknown }) => void): void
@@ -200,13 +104,24 @@ let engine: StoppableEngine | undefined
 let execution: Awaited<ReturnType<typeof installExecutionHost>> | undefined
 let readProjectConfigView: (typeof import("virtual:opencode-server"))["projectConfigView"] | undefined
 const credentials = createCredentialRequester((message) => parentPort.postMessage(message))
+const skillConsent = createSkillConsentRequester((message) => parentPort.postMessage(message))
+const mcpRuntime = serveMcpRuntime({ runtimes: mcpRuntimes, subscribe: onMcpRuntimeEvent, post: (message) => parentPort.postMessage(message) })
 
 parentPort.on("message", (event) => {
   if (execution?.receive(event.data)) return
   if (packageManagerRequester?.receive(event.data)) return
   if (connectorLaunch?.receive(event.data)) return
-  const command = parseCommand(event.data)
-  if (!command) return
+  if (skillConsent.receive(event.data)) return
+  if (mcpRuntime.receive(event.data)) return
+  const parsed = parseSidecarCommand(event.data)
+  if (parsed.kind === "ignored") return
+  if (parsed.kind === "invalid-start") {
+    // R-06:坏的 start 立即响亮失败,不让 main 干等 ready 超时。
+    parentPort.postMessage({ type: "error", error: { message: `invalid start command: ${parsed.detail}` } })
+    setImmediate(() => process.exit(1))
+    return
+  }
+  const command = parsed.command
   if (command.type === "plugin-mcp-proxies") {
     try {
       publishPluginMcpProxies(command.bindings)
@@ -227,6 +142,8 @@ parentPort.on("message", (event) => {
     credentials.close("sidecar stopping")
     packageManagerRequester?.close()
     connectorLaunch?.close()
+    skillConsent.close()
+    mcpRuntime.close()
     void stop()
     return
   }
@@ -277,7 +194,7 @@ async function start(command: StartCommand) {
         `process fence: not available on ${process.platform} — no OS file or network sandbox on this platform`,
       )
     // DESIGN-stored-credentials-fence §4.2 T1:在注入与 import 引擎之前发布主进程交来的整表,再装上「装载前拉取」的来源(P)。
-    publishCodePuppyCredentials(parseCodePuppyCredentials(command.credentials))
+    publishCodePuppyCredentials(command.credentials)
     publishPluginMcpProxies(command.pluginMcpProxies ?? {})
     installCodePuppyCredentialSource(() => credentials.pull())
     // `#1698`(§4.2 第 2 步):解析并发布启动文档 —— 之后本进程里的注入、ext 与引擎只从它读 main 的决定。
@@ -301,7 +218,7 @@ async function start(command: StartCommand) {
     bindRuntimePluginHost(
       createRuntimePluginHost({ purpose: bootstrap.purpose, snapshot, begin: hostCode.begin, settle: hostCode.settle }),
     )
-    const packageManagerEnvironment = parsePackageManagerEnvironment(command.packageManagerEnvironment)
+    const packageManagerEnvironment = command.packageManagerEnvironment
     packageManagerRequester = createPackageManagerEnvironmentRequester(
       (message) => parentPort.postMessage(message),
       packageManagerEnvironment,
@@ -316,6 +233,8 @@ async function start(command: StartCommand) {
       })
       publishConnectorLaunchHost(connectorLaunch.host)
     }
+    // MCP 2026 §4.3:在 import 引擎之前发布;没有它,引擎里的远端技能一律不可用。
+    publishSkillConsentHost(skillConsent.host)
     // #613:注入结果必须捕获并随 ready 上报 —— 注入失败 = 引擎起来了但整份 alpha 配置丢失
     // (模型全灰),不上报则 main/renderer 无从与「引擎未就绪」区分。`#1667`:注入不再经环境变量交给引擎
     // (H1 下引擎核心不读 `OPENCODE_CONFIG_CONTENT` 一类变量),结果里带着要放进 `start()` 选项的配置。
@@ -460,64 +379,6 @@ function useEnvProxy() {
     ;(http as NodeHttpWithEnvProxy).setGlobalProxyFromEnv()
   } catch (error) {
     console.warn("failed to load proxy environment", error)
-  }
-}
-
-function parseCommand(value: unknown): SidecarCommand | undefined {
-  if (!value || typeof value !== "object") return
-  if (
-    "type" in value &&
-    value.type === "plugin-mcp-proxies" &&
-    "revision" in value &&
-    Number.isSafeInteger(value.revision) &&
-    "bindings" in value
-  )
-    return value as PluginMcpProxyUpdate
-  const command = value as Partial<
-    StartCommand | StopCommand | WorkspaceWriteProbeCommand | FenceRevisionCommand | ProjectConfigViewRequest
-  >
-  if (command.type === "stop") return parseSidecarStopCommand(value)
-  if (command.type === "write-probe") return parseWriteProbeCommand(value)
-  if (command.type === "fence-revision") return parseFenceRevision(value)
-  if (command.type === "project-config-view") return parseProjectConfigViewRequest(value)
-  if ((value as { type?: unknown }).type === "credentials") {
-    const message = parseCredentialsMessage(value)
-    if (!message) console.warn("Code Puppy credentials: a malformed credentials message from main was dropped")
-    return message
-  }
-  if (command.type !== "start") return
-  if (typeof command.hostname !== "string") return
-  if (typeof command.port !== "number") return
-  if (typeof command.password !== "string") return
-  const fence = parseFence(command.fence)
-  return {
-    type: "start",
-    hostname: command.hostname,
-    port: command.port,
-    password: command.password,
-    ...(fence ? { fence } : {}),
-    packageManagerEnvironment: command.packageManagerEnvironment,
-    bootstrap: command.bootstrap,
-    credentials: command.credentials,
-    pluginMcpProxies: command.pluginMcpProxies,
-  }
-}
-
-/** 形状不对就当没有(darwin 上随后被 installProcessFence 拒掉,而不是带着半个计划去 apply)。 */
-function parseFence(value: unknown): StartCommand["fence"] {
-  if (!value || typeof value !== "object") return
-  const fence = value as Partial<NonNullable<StartCommand["fence"]>>
-  if (typeof fence.profile !== "string" || typeof fence.addonPath !== "string") return
-  if (
-    !fence.originalProxyEnvironment ||
-    typeof fence.originalProxyEnvironment !== "object" ||
-    Object.values(fence.originalProxyEnvironment).some((value) => value !== undefined && typeof value !== "string")
-  )
-    return
-  return {
-    profile: fence.profile,
-    addonPath: fence.addonPath,
-    originalProxyEnvironment: fence.originalProxyEnvironment,
   }
 }
 

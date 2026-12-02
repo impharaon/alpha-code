@@ -159,8 +159,7 @@ async function verifyUpdateManifest(
   if (!verified.ok) throw new Error(`发行清单验证失败，已停止更新：${verified.error}`)
   const manifest = verified.manifest
   if (manifest.channel !== channel) throw new Error("发行清单的更新通道不匹配，已停止更新。")
-  // Remove jinjunnn/alpha-code after the next release cut; live signed v0.2.8 still names it.
-  if (manifest.repo !== "impharaon/alpha-code" && manifest.repo !== "jinjunnn/alpha-code")
+  if (manifest.repo !== "impharaon/alpha-code")
     throw new Error("发行清单的发布仓库不受信任，已停止更新。")
   if (manifest.version !== info.version || manifest.releaseTag !== `v${info.version}`)
     throw new Error("发行清单与更新版本不一致，已停止更新。")

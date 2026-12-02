@@ -7,15 +7,16 @@
 // electron-builder 的 darwin extraResources 把它装成 <Resources>/ripgrep/,随应用一起签名;afterPack 用 target-arch.ts 的
 // checkBundledRipgrep 核对。运行期 server.ts 把 <资源根>/ripgrep 追加到引擎 PATH 末尾,引擎的 `which` 先找到它。
 //
-// 步骤:下载(本机缓存,所有 worktree 共用;命中仍校验)→ sha256 与 binary.ts 不符即拒 → 解出 rg 与许可文件到 staging → 含目标架构片
+// 步骤:下载(统一构建缓存 build-download.ts;命中仍校验)→ sha256 与 binary.ts 不符即拒 → 解出 rg 与许可文件到 staging → 含目标架构片
 // → 换上。任何一步失败都删掉半成品再抛。只在 darwin 构建(与随包 Office 运行时同一范围);别的平台打印一行并 no-op。
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
-import { homedir, tmpdir } from "node:os"
+import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
+import { downloadBuildAsset } from "./build-download"
 import { RIPGREP_BUILD_DIR, machOArchs, resolveTargetArch, type TargetArch } from "./target-arch"
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..")
@@ -23,7 +24,6 @@ const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 export const RIPGREP_PIN_SOURCE = resolve(packageDir, "..", "core", "src", "ripgrep", "binary.ts")
 /** ripgrep 发行包随带的许可文件(MIT / Unlicense 双许可,COPYING 说明二者关系),随 rg 一起进包。 */
 export const RIPGREP_LICENSE_FILES = ["COPYING", "LICENSE-MIT", "UNLICENSE"] as const
-const DOWNLOAD_CACHE = join(homedir(), "Library", "Caches", "codepuppy", "ripgrep")
 
 export type RipgrepPin = { version: string; platform: string; sha256: string; url: string }
 
@@ -63,7 +63,7 @@ export function installRipgrep(input: { archive: string; pin: RipgrepPin; dir: s
   }
 }
 
-export function buildRipgrep(options: { arch?: TargetArch } = {}): { dir: string; reused: boolean } {
+export async function buildRipgrep(options: { arch?: TargetArch } = {}): Promise<{ dir: string; reused: boolean }> {
   if (process.platform !== "darwin") throw new Error("the bundled ripgrep builds on darwin only")
   const arch = options.arch ?? resolveTargetArch()
   const pin = readRipgrepPin(arch)
@@ -73,24 +73,14 @@ export function buildRipgrep(options: { arch?: TargetArch } = {}): { dir: string
   // 复用要求 rg 与三份许可文件都在 —— NOTICE.txt 说许可文本随 rg 一起进包,缺一份就重装。
   const reused = readText(stamp) === pin.sha256 && ["rg", ...RIPGREP_LICENSE_FILES].every((name) => existsSync(join(dir, name)))
   if (!reused) {
-    installRipgrep({ archive: download(pin), pin, dir })
+    const archive = (await downloadBuildAsset({ component: "ripgrep", pin })).path
+    installRipgrep({ archive, pin, dir })
     writeFileSync(stamp, pin.sha256)
   }
   const archs = machOArchs(readFileSync(join(dir, "rg")).subarray(0, 4096))
   if (!archs?.includes(arch)) throw new Error(`${join(dir, "rg")} has [${archs?.join(", ") ?? "no Mach-O"}], not ${arch}`)
   console.log(`[alpha:ripgrep] ${arch}: ripgrep ${pin.version} (${pin.platform}, sha256 ${pin.sha256.slice(0, 12)}…)${reused ? " [reused]" : ""} at ${dir}`)
   return { dir, reused }
-}
-
-function download(pin: RipgrepPin): string {
-  mkdirSync(DOWNLOAD_CACHE, { recursive: true })
-  const file = join(DOWNLOAD_CACHE, `${pin.sha256}.tar.gz`)
-  if (existsSync(file) && sha256(file) === pin.sha256) return file
-  const partial = `${file}.partial`
-  rmSync(partial, { force: true })
-  run("curl", ["-fsSL", "--retry", "4", "--retry-all-errors", "--retry-delay", "3", "--max-time", "600", "-o", partial, pin.url])
-  renameSync(partial, file)
-  return file
 }
 
 function run(cmd: string, args: string[]) {
@@ -109,5 +99,5 @@ function readText(file: string) {
 
 if (import.meta.main) {
   if (process.platform !== "darwin") console.log(`[alpha:ripgrep] skipped on ${process.platform} — the bundled ripgrep ships in mac packages only`)
-  else buildRipgrep()
+  else await buildRipgrep()
 }

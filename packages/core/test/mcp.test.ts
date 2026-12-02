@@ -1297,7 +1297,7 @@ describe.each([
           const tools = yield* connection.tools()
           expect(tools.map((tool) => tool.name)).toEqual(["bad-required", "bad-fields", "full", "echo"])
           // A malformed optional field or top-level `required` is dropped, not the tool. Valid fields are
-          // kept except icons; a modern server's SDK strips `execution` before sending.
+          // kept, icons raw for the desktop's safe-icon entry (#1886 AC-06); a modern server's SDK strips `execution` before sending.
           expect(tools.slice(0, 3)).toEqual([
             { name: "bad-required", inputSchema: { type: "object" } },
             { name: "bad-fields", inputSchema: { type: "object" } },
@@ -1309,6 +1309,7 @@ describe.each([
               annotations: { readOnlyHint: true },
               ...(era === "legacy" ? { execution: { taskSupport: "optional" } } : {}),
               _meta: { "example/key": 1 },
+              icons: [{ src: "https://example.com/icon.png" }],
             },
           ])
           for (const name of ["bad-required", "bad-fields", "full", "echo"]) {
@@ -2857,6 +2858,8 @@ it.effect("forwards the invoking session through direct and Code Mode MCP tools"
       name: "lookup",
       args: {},
       sessionID: directSessionID,
+      // #1885: a direct call names its TaskOwner, so a background task's result returns to this tool call.
+      owner: { messageID: toolIdentity.messageID, toolCallID: "call_mcp_direct" },
     })
 
     const codeModeSessionID = Session.ID.make("ses_mcp_codemode")
@@ -2875,6 +2878,7 @@ it.effect("forwards the invoking session through direct and Code Mode MCP tools"
       name: "search",
       args: {},
       sessionID: codeModeSessionID,
+      owner: { messageID: toolIdentity.messageID, toolCallID: "call_mcp_codemode" },
     })
   }),
 )
@@ -3800,7 +3804,7 @@ describe("MCP pool", () => {
     }),
   )
 
-  live("answers no roots on a shared connection", () =>
+  live("answers no roots on modern connections (shared or unshared)", () =>
     Effect.gen(function* () {
       const server = yield* resourceServer({ modern: true, resources: false, roots: true })
       const pool = yield* makePool
@@ -3809,10 +3813,8 @@ describe("MCP pool", () => {
         pool,
         directories[0],
       )
-      expect((yield* own.mcp.callTool({ server: "resources", name: "roots" })).structured).toEqual({
-        kind: "roots",
-        roots: [{ uri: Bun.pathToFileURL(directories[0]).href }],
-      })
+      const ownError = yield* own.mcp.callTool({ server: "resources", name: "roots" }).pipe(Effect.flip)
+      expect(ownError.message).toContain("roots/list")
       const shared = yield* open(pooled(server.url), pool, directories[0])
       const error = yield* shared.mcp.callTool({ server: "resources", name: "roots" }).pipe(Effect.flip)
       expect(error.message).toContain("roots/list")

@@ -122,8 +122,7 @@ reachability 证据归共享 RC verification issue。
 `verifyReleaseManifestBytes`，以本目录的固定信任根验证精确字节，不接收远程信任根。
 下载前须满足：清单通道与构建环境一致（生产只认 `prod`），版本与候选版本一致且按
 electron-updater 自身的 SemVer 比较严格高于当前应用版本，发布 tag 为 `v<version>`。
-发布仓库只认 `impharaon/alpha-code` 或暂留的 `jinjunnn/alpha-code`；后者用于仍在线的
-已签名 v0.2.8 清单，在下一次发版切出后移除。
+发布仓库只认 `impharaon/alpha-code`。
 
 feed 中的下载文件名、大小和 SHA-512 必须与已验签清单中的当前平台产物逐项一致，
 `manualDownloadOnly` 产物不进入自动更新。转发下载失败后改走直连时重新验签并核对

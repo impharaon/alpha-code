@@ -14,6 +14,8 @@ import type { PackagesStore, Reader, Writer } from "./packages-store/index"
 import { packageScope } from "./packages-store/packages"
 import { verifyPackageTree } from "./packages-store/trees"
 import { layoutPaths } from "./user-data-layout"
+import { seedPackageIds } from "./first-party-seed"
+import { resourcesRoot } from "./runtime-resources"
 
 type Failure = {
   purpose: EnginePurpose
@@ -438,7 +440,7 @@ export function createHostCodeSupervisor(deps: {
         const identity = packageScope(scope)
         if (identity.scopeKey !== row.scope_key) return refuse("project-changed")
         if (request.action === "uninstall") {
-          await uninstallPackage(deps.store, request.packageId, scope)
+          await uninstallPackage(deps.store, request.packageId, scope, seedPackageIds(resourcesRoot()).has(request.packageId))
           deps.changed()
           return { ok: true as const, value: { packageId: request.packageId } }
         }

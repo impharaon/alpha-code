@@ -23,6 +23,7 @@ import { toV1PermissionRequest } from "../engine-adapter/opencode2/v1-shapes"
 import type { WriteScopeOutcome, WriteScopeRequest, WriteScopeReply } from "./codepuppy-sidecar-messages"
 import { parsePackageManagerEnvironmentRequest, type PackageManagerEnvironmentReply } from "../shared/package-manager-environment"
 import { publishVideoEnvironment } from "./codepuppy-video-environment"
+import { recordForkBootstrap } from "./fork-bootstrap"
 import { VIDEO_DECLARATION_ID } from "../shared/video-service"
 import { engineClient } from "./engine-client"
 import { configurePluginMcpProxy, attachPluginMcpProxyPublisher, pluginMcpProxySnapshot } from "./plugin-mcp-proxy"
@@ -52,8 +53,8 @@ import { installationMachineId } from "./artifact-service"
 import { tryGetCodePuppyEnvironment } from "./codepuppy-environment"
 import { buildCodePuppyBootstrap, usableExportedPaths } from "./codepuppy-bootstrap-build"
 import { exportedFlag } from "@opencode/util/codepuppy-bootstrap"
-import { factorySkillDirsForFork } from "./factory-skills"
 import { resourcesRoot } from "./runtime-resources"
+import { desktopResourcesRequired, resolveDesktopResources, type DesktopResourceSource, type DesktopResources } from "../shared/desktop-resources"
 import { syncSecretFiles } from "./codepuppy-secret-files"
 import { buildCredentialTable, mainCredentialLayout } from "./codepuppy-credential-table"
 import { answerCredentialsMessage, attachCredentialPublication, type CredentialsMessage } from "./sidecar-credentials"
@@ -61,6 +62,10 @@ import { customProviderSecretValues } from "./codepuppy-byok-keys"
 import { ignoredConfigProviderBlocks, ignoredConfigRemoteMcpEntries } from "./ext-config"
 import { readCustomProviderRecords } from "./custom-provider-records"
 import { installedMcpDestinations } from "./packages-store/queries"
+import { packagesStore } from "./packages-store/service"
+import { createMcpSkillConsentHost } from "./mcp-skill-consent-host"
+import { createMcpRuntimeClient } from "./mcp-runtime-message"
+import type { McpRuntimeEvent } from "@opencode/util/codepuppy-mcp-runtime"
 import { buildCodePuppyModelConfig } from "./codepuppy-models"
 import { watchExplicitSources, writeEngineConfigForFork } from "./engine-explicit-config"
 import { pinAppliedCatalog } from "./codepuppy-live-allowlist"
@@ -99,7 +104,7 @@ import { deriveEgressDestinations, deriveMcpEgressDestinations, egressDestinatio
 // REQ-159 `#1322`:工作区写探针的 main 半场 —— 请求/应答簿记住在 workspace-write-probe.ts,这里只接线到子进程。
 import { createProjectConfigViewRequester } from "./project-config-view-message"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
-import { createWriteProbeRequester, type WorkspaceWriteGrantReply, type WorkspaceWriteProbeFact } from "./workspace-write-probe"
+import { createWriteProbeRequester, type WorkspaceWriteGrantResult, type WorkspaceWriteProbeFact } from "./workspace-write-probe"
 import { configFenceLocations, fenceNameKey, processFenceRulesCover, processFenceWriteRules, resolveEngineRoots, type ProcessFenceWriteRule, type ProcessFenceWriteRules, type WorkspaceDirectoryInput } from "./process-fence-profile"
 import { codepuppyGlobalRoot, codepuppyJsoncPath } from "./engine-config-truth"
 import { ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
@@ -118,6 +123,7 @@ import { attributeConnectorEgress, isConnectorAttributionHeader } from "./connec
 
 import { openDocumentGeneration } from "./document-generation"
 import { documentBootstrap } from "./document-resources"
+import type { SidecarControlPort, StartCommand } from "./sidecar-protocol"
 import { documentRuntimeLocations } from "./document-runtime"
 import { readPinnedFiles } from "./pinned-files"
 
@@ -169,7 +175,7 @@ export type SidecarListener = {
    * Main's eligibility consumer is the sole caller; successful grants live only in this listener. `"new-path"`: a path
    * directly in HOME that does not exist yet (SPEC v8 BR-08), issued as itself without being created.
    */
-  grantWrite: (path: string, kind?: WriteApprovalKind) => Promise<Omit<WorkspaceWriteGrantReply, "type" | "id">>
+  grantWrite: (path: string, kind?: WriteApprovalKind) => Promise<WorkspaceWriteGrantResult>
   /**
    * Whether this generation's sandbox already writes `directory` (or an ancestor) by main's own knowledge: the
    * rules of the last profile main rendered and the sidecar acknowledged. String
@@ -182,6 +188,11 @@ const SIDECAR_SERVICE_NAME = "opencode server"
 const SIDECAR_START_STALL_TIMEOUT = HOST_CODE_TIMING.startupStall
 
 export type SpawnLocalServerOptions = {
+  /**
+   * #1882 R-04:这一代读资源的唯一来源,入口解析一次。省略时:打包产品 = packaged;普通测试(preload 置
+   * CODEPUPPY_TEST_BUILD_OUTPUTS=0)= source-only;真实 dev 或显式 =1 = development-build(out/generated-resources)。
+   */
+  resources?: DesktopResourceSource
   purpose?: EnginePurpose
   userDataPath: string
   onStdout?: (message: string) => void
@@ -236,6 +247,26 @@ export function pushCredentialsToSidecar(): void {
 // 下一次 fork 再试(不把一次失败钉成永久失败)。它的结构化记录(每条 CONNECT 的 allow / deny 与原因)进 main 日志,
 // deny 走 warn —— 「工具把数据发到未授权目的地时失败且可见」的可见就在这一行。
 let egressProxySingleton: Promise<EgressProxyHandle> | undefined
+
+// #1886 r2(Option B):交互用引擎这一代的 MCP 运行面中继(任务卡、App 视图、动态技能预览);子进程退出即撤。
+let mcpRuntimeClient: ReturnType<typeof createMcpRuntimeClient> | undefined
+/** Engine events, plus `mcp.engine.stopped` when the interactive engine exits (its Locations and views are gone). */
+export type McpHostEvent = McpRuntimeEvent | { type: "mcp.engine.stopped" }
+const mcpRuntimeListeners = new Set<(event: McpHostEvent) => void>()
+/** The live interactive engine's MCP runtime relay, or undefined while no engine runs. */
+export function mcpRuntime() {
+  return mcpRuntimeClient
+}
+export function onMcpRuntimeChange(listener: (event: McpHostEvent) => void): () => void {
+  mcpRuntimeListeners.add(listener)
+  return () => mcpRuntimeListeners.delete(listener)
+}
+
+// MCP 2026 §4.3 / §4.8:远端技能同意的 main 半边。一个 app 运行一份(观察修订号跨 sidecar 换代递增),同意行只在 packages.db。
+// 动态技能的根文件只能由引擎读:预览与重启后的复核都经上面的中继。
+export const mcpSkillConsents = createMcpSkillConsentHost(() => packagesStore(), {
+  readRoot: (ref) => mcpRuntimeClient?.request<Uint8Array | undefined>({ op: "skills.readRoot", ref }) ?? Promise.resolve(undefined),
+})
 function ensureEgressPolicyProxy(): Promise<EgressProxyHandle> {
   if (!egressProxySingleton) {
     const log = (record: EgressLogRecord) => {
@@ -532,13 +563,46 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
   return { ...plan, revise: (granted) => makePlan([...protectedInstallations, ...helperProtection, ...runtimeProtection], userLocations.rules, granted), fixedWritable: userLocations.rules, eligibility: locationInput.eligibility, homebrewInstallations: installations, cacheEnv: projected.cacheEnv, refreshGoEnvironment, cancelGoQuery: () => cancellation.abort() }
 }
 
+/** #1882 R-04:`CODEPUPPY_TEST_BUILD_OUTPUTS` 只接受 0|1;未设 = 不是普通测试(真实 dev / packaged 照常)。 */
+export function testBuildOutputsFlag(env: NodeJS.ProcessEnv = process.env): boolean | undefined {
+  const raw = env.CODEPUPPY_TEST_BUILD_OUTPUTS
+  if (raw === undefined) return undefined
+  if (raw !== "0" && raw !== "1") throw new Error(`CODEPUPPY_TEST_BUILD_OUTPUTS must be 0 or 1, got ${JSON.stringify(raw)}`)
+  return raw === "1"
+}
+
+/** #1882 R-04:省略 options.resources 时的默认来源(只由显式状态决定,不探测目录)。 */
+export function defaultDesktopResourceSource(input: { packaged: boolean; env?: NodeJS.ProcessEnv }): DesktopResourceSource {
+  if (input.packaged) return { kind: "packaged", resourcesRoot: resourcesRoot() }
+  const packageDir = dirname(resourcesRoot())
+  return testBuildOutputsFlag(input.env) === false ? { kind: "source-only", packageDir } : { kind: "development-build", packageDir }
+}
+
+/** This generation's resources, under the root's realpath (the write policy compares realpaths); a dev tree that has not
+ *  assembled yet keeps the literal path and its assets are simply absent. */
+function forkDesktopResources(source: DesktopResourceSource): DesktopResources {
+  const target = process.platform === "win32" ? { platform: "win32" as const, arch: "x64" as const } : { platform: "darwin" as const, arch: "arm64" as const }
+  const resolved = resolveDesktopResources({ source, target })
+  if (!existsSync(resolved.resourcesRoot)) return resolved
+  const root = realpathSync(resolved.resourcesRoot)
+  if (source.kind === "source-only") return { resourcesRoot: root }
+  // Same packaged layout under the real root.
+  return resolveDesktopResources({ source: { kind: "fixture", resourcesRoot: root }, target })
+}
+
 /**
  * #1761 §4.8: a build without document resources still starts; the document tool then reports the missing projection. Packaging
  * already refuses a package without them (afterPack), so at run time this is a dev tree whose assets were not built: an info line.
+ * #1882 R-04: reads only this generation's resolved root; source-only has no generated descriptor, so no document bootstrap.
  */
-function forkDocumentBootstrap(userDataPath: string) {
+function forkDocumentBootstrap(userDataPath: string, resources: DesktopResources) {
+  if (!resources.generatedAssets) {
+    getLogger()?.log("document resources: this generation reads tracked sources only (no generated assets)")
+    return undefined
+  }
   try {
-    return documentBootstrap({ userData: realpathSync(userDataPath), resourcesRoot: realpathSync(resourcesRoot()), packaged: electronNs.app.isPackaged, platform: process.platform, manifest: readPinnedFiles() })
+    // The resolved root mirrors the packaged Resources layout (packaged, fixture and the assembled dev tree alike).
+    return documentBootstrap({ userData: realpathSync(userDataPath), resourcesRoot: resources.resourcesRoot, packaged: true, platform: process.platform, manifest: readPinnedFiles() })
   } catch (error) {
     getLogger()?.log(`document resources unavailable for this generation: ${serializeError(error).message}`)
     return undefined
@@ -843,13 +907,15 @@ export async function spawnLocalServer(
     }
   }
   // #1760 §4.3: R1 locations as #1759 bound them for this fork (its R2 projection); win32 keeps whatever the fence code returns.
+  // #1882 R-04:documents / launchers / Office 声明与本代其余资源读取共用这一次解析。
+  const resourceSource = options.resources ?? defaultDesktopResourceSource({ packaged: electronNs.app.isPackaged })
+  const resources = forkDesktopResources(resourceSource)
   const launcher = forkLauncherAuthority({
     userData: realpathSync(options.userDataPath),
-    resourcesRoot: realpathSync(resourcesRoot()),
-    packaged: electronNs.app.isPackaged,
+    resources,
+    required: desktopResourcesRequired(resourceSource),
     pins: readPinnedFiles(),
     packageManagerEnv: fence?.cacheEnv ?? {},
-    officeMcpManifest: join(realpathSync(resourcesRoot()), "office-mcp", "tools.json"),
     log: (line) => getLogger()?.warn(line),
   })
   const bootstrap = buildCodePuppyBootstrap({
@@ -866,19 +932,23 @@ export async function spawnLocalServer(
     extPluginPath: ext.path,
     // #1565:引擎在四个文档工具连上之前,用这份随包清单给出它们的声明定义(packages/core/src/mcp/codepuppy-first-party-mcp.ts)。
     // 与写策略(ext-mcp-policy)一样按资源根的 realpath 解析,配置里那四条命令才能逐 token 对上。
-    officeMcpManifest: join(realpathSync(resourcesRoot()), "office-mcp", "tools.json"),
+    // source-only 没有生成的声明:路径照给(启动文档要求绝对路径),引擎读不到即不发布声明。
+    officeMcpManifest: resources.officeMcpManifest ?? join(resources.resourcesRoot, "office-mcp", "tools.json"),
     registryChannel,
     policyAccount,
     egressProxyPort,
-    factorySkillDirs: factorySkillDirsForFork(),
+    // `#1889`: no factory-skill bypass any more; first-party skills reach the engine as preinstalled packages.
+    factorySkillDirs: [],
     env: process.env,
     log: (line) => getLogger()?.warn(line),
     sidecarGeneration: options.generation ?? 0,
-    documents: forkDocumentBootstrap(options.userDataPath),
+    documents: forkDocumentBootstrap(options.userDataPath, resources),
     ...(launcher ? { launchers: launcher.environment } : {}),
   })
   // #1775 consumes FIRST-PARTY-CACHE-v2.2 and, for the attachment duration, the same launcher recipe entry; #1760 owns both producers.
   publishVideoEnvironment(bootstrap, launcher && ((id, signal) => launcher.prepareBundledEntry(pinnedFileAuthority(options.userDataPath), VIDEO_DECLARATION_ID, id, signal)))
+  // #1889: main-side package projections render app-owned path slots from this same document (fork-bootstrap.ts).
+  recordForkBootstrap(bootstrap)
 
   const packageManagerEnvironment = { ...sidecarEnv, ...fence?.cacheEnv }
   for (const [key, value] of Object.entries(originalProxies)) {
@@ -974,13 +1044,15 @@ export async function spawnLocalServer(
   electronNs.app.on("child-process-gone", onProcessGone)
   // REQ-159 `#1322`:探针请求簿。sidecar 收到 write-probe 命令即同步回一条 write-probe-result;这里按 id 对号。
   // 子进程退出 ⇒ 在途请求全部答 unknown(不是「拒绝」,也不是「可写」)。
-  const projectConfigViews = createProjectConfigViewRequester((command) => child.postMessage(command))
-  const writeProbes = createWriteProbeRequester((command) => child.postMessage(command))
-  const fenceRevisions = createFenceRevisionRequester((command) => child.postMessage(command))
+  // design §4.6: every main → sidecar control message (SidecarControlMessage) goes through this one typed port.
+  const control: SidecarControlPort = { post: (message) => child.postMessage(message) }
+  const projectConfigViews = createProjectConfigViewRequester((command) => control.post(command))
+  const writeProbes = createWriteProbeRequester((command) => control.post(command))
+  const fenceRevisions = createFenceRevisionRequester((command) => control.post(command))
   let fenceRevision = 0
   let revisionQueue = Promise.resolve()
   const grantedDirectories = new Map<string, WriteApprovalKind>()
-  const granting = new Map<string, Promise<Omit<WorkspaceWriteGrantReply, "type" | "id">>>()
+  const granting = new Map<string, Promise<WorkspaceWriteGrantResult>>()
   publishPluginDataHome(pluginDataHome)
   publishPluginEnvironment(sidecarEnv)
   // The one source of this generation's write roots: the exact profile bytes it applies, parsed by the renderer's
@@ -1131,8 +1203,9 @@ export async function spawnLocalServer(
     ? openDocumentGeneration({
         sidecarGeneration: options.generation ?? 0,
         userData: realpathSync(options.userDataPath),
-        resourcesRoot: realpathSync(resourcesRoot()),
-        packaged: electronNs.app.isPackaged,
+        // bootstrap.documents exists only when this generation resolved generated assets (packaged layout).
+        resourcesRoot: resources.resourcesRoot,
+        packaged: true,
         platform: launcherPlatform,
         documents: bootstrap.documents,
         manifest: readPinnedFiles(),
@@ -1149,7 +1222,7 @@ export async function spawnLocalServer(
   let credentialRespawnRequested = false
   const credentialReplies = {
     table: () => credentialTable(options.userDataPath, credentialLog),
-    post: (message: CredentialsMessage) => child.postMessage(message),
+    post: (message: CredentialsMessage) => control.post(message),
     // 一次卡住会来好几次(一次装载拉两份文档、几个 Location 同时装载):每一代只请求一次重启(② 审查第 1 条)
     respawn: () => {
       if (credentialRespawnRequested) return
@@ -1162,6 +1235,15 @@ export async function spawnLocalServer(
   let credentialPublication: ReturnType<typeof attachCredentialPublication> | undefined
   // SPEC-engine-config-fence BR-03(DESIGN-engine-config-fence §4.5):ext 的工具策略改写由 main 写进这一代 sidecar 环境算出的数据目录(ext 读的同一处),写完再回复
   const toolPolicyBaseDir = defaultPolicyBaseDir(engineStorage.data)
+  // #1886 r2:任务卡、App 视图只对交互用引擎;自动化那一代照样中继技能同意,但不接管界面。
+  const runtimeClient = createMcpRuntimeClient(
+    (message) => child.postMessage(message),
+    (event) => {
+      if (purpose !== "interactive") return
+      for (const listener of mcpRuntimeListeners) listener(event)
+    },
+  )
+  if (purpose === "interactive") mcpRuntimeClient = runtimeClient
   child.on("message", (message: unknown) => {
     if (message && typeof message === "object" && "type" in message) {
       if (message.type === "engine.heartbeat") { circuit?.heartbeat(purpose, generation, (message as { refusals?: unknown }).refusals); return }
@@ -1181,6 +1263,8 @@ export async function spawnLocalServer(
       }
     }
     if (pinnedFiles.receive(message)) return
+    if (mcpSkillConsents.receive(message, (reply) => child.postMessage(reply))) return
+    if (runtimeClient.receive(message)) return
     if (connectorMain?.receive(message)) return
     if (documents?.receive(message, (reply) => child.postMessage(reply))) return
     if (packageSessions.receive(message)) return
@@ -1206,13 +1290,13 @@ export async function spawnLocalServer(
   })
   let detachCodePuppy: ((reason: string) => void) | undefined
   let detachDocuments: (() => void) | undefined
-  const pushThisGeneration = () => child.postMessage({ type: "credentials", credentials: credentialTable(options.userDataPath, credentialLog) } satisfies CredentialsMessage)
+  const pushThisGeneration = () => control.post({ type: "credentials", credentials: credentialTable(options.userDataPath, credentialLog) } satisfies CredentialsMessage)
   let proxyRevision = 0
   const pendingProxies = new Map<number, { resolve(): void; reject(error: Error): void }>()
   const detachProxies = attachPluginMcpProxyPublisher((bindings: PluginMcpProxies) => new Promise<void>((resolve, reject) => {
     const revision = ++proxyRevision
     pendingProxies.set(revision, { resolve, reject })
-    try { child.postMessage({ type: "plugin-mcp-proxies", revision, bindings }) }
+    try { control.post({ type: "plugin-mcp-proxies", revision, bindings }) }
     catch { pendingProxies.delete(revision); reject(Error("Plugin MCP proxy publication failed")) }
   }))
   child.on("message", (message: unknown) => {
@@ -1221,6 +1305,11 @@ export async function spawnLocalServer(
     pendingProxies.delete(message.revision)
   })
   child.once("exit", (code) => {
+    runtimeClient.close()
+    if (mcpRuntimeClient === runtimeClient) {
+      mcpRuntimeClient = undefined
+      for (const listener of mcpRuntimeListeners) listener({ type: "mcp.engine.stopped" })
+    }
     void pinnedFiles.dispose()
     connectorMain?.dispose()
     void documents?.dispose()
@@ -1317,7 +1406,7 @@ export async function spawnLocalServer(
     refreshTimeout()
     // DESIGN-stored-credentials-fence §4.3 T1:fork 之后同步建表、随 start 交过去(官方连接器运行期已在上面恢复)。读不出的条目按不在表里(修订 1)。
     const credentials = credentialTable(options.userDataPath, credentialLog)
-    child.postMessage({
+    control.post({
       type: "start",
       hostname,
       port,
@@ -1332,7 +1421,7 @@ export async function spawnLocalServer(
       })(),
       // REQ-159:profile 全文 + 模块路径。sidecar 在 import 引擎之前 apply;缺席(darwin)即拒绝启动。
       ...(fence ? { fence: { profile: fence.profile, addonPath: fence.addonPath, originalProxyEnvironment: originalProxies } } : {}),
-    })
+    } satisfies StartCommand)
     if (!exited) {
       state.pushCredentialTable = pushThisGeneration
       credentialPublication = attachCredentialPublication({ table: () => credentialTable(options.userDataPath, credentialLog), post: (message) => child.postMessage(message) })
@@ -1409,7 +1498,7 @@ export async function spawnLocalServer(
           try {
             if (circuit) await circuit.plannedStop(purpose, generation)
           } finally {
-            await requestSidecarStop({ postMessage: command => child.postMessage(command), kill: terminate }, exit.promise, purpose)
+            await requestSidecarStop({ postMessage: command => control.post(command), kill: terminate }, exit.promise, purpose)
           }
         })()
         return stopping

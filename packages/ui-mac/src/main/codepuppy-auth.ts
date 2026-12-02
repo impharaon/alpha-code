@@ -149,6 +149,8 @@ let respawnSidecar: (trigger: SidecarRespawnTrigger) => void = () => {}
 // 与「还没 fork 过」同一结论:下一次 fork 的 syncSecretFiles 自然带上 env 里的新值。
 let applyCredentials: () => HotApplyOutcome = () => "applied"
 let onAuthChanged: () => void = () => {}
+/** 身份代推进(登入 / 登出 / 清数据)时丢掉上一个账号的钱包窗口会话。 */
+let onIdentityChanged: () => void = () => {}
 let stored: StoredAuth = { mode: "byok" }
 let pkce: { verifier: string; state: string } | null = null
 let tokenGeneration = 0
@@ -415,12 +417,15 @@ export function setAuthDeps(deps: {
    *  `needs-structural` ⇒ 本次续期走结构性重启并等它确认。 */
   applyCredentials: () => HotApplyOutcome
   onChanged?: () => void
+  /** 登入 / 登出 / 清数据推进身份代时调用:钱包窗口的会话不得跨账号残留。 */
+  onIdentityChanged?: () => void
 }) {
   getWindow = deps.getWindow
   getWindows = deps.getWindows
   respawnSidecar = deps.respawn
   applyCredentials = deps.applyCredentials
   onAuthChanged = deps.onChanged ?? (() => {})
+  onIdentityChanged = deps.onIdentityChanged ?? (() => {})
   publish()
 }
 
@@ -625,6 +630,7 @@ async function completeAuth(parsed: URL) {
   }
   tokenGeneration++
   authIdentityEpoch++
+  onIdentityChanged()
   // 登录自带 structural respawn(下方);清掉上一身份留下的未应用标记,
   // 否则新身份会挂在旧身份的 recovering 上。
   unappliedRenewalGeneration = null
@@ -1055,6 +1061,7 @@ export async function logout(): Promise<void> {
   stored = { mode: "byok" }
   tokenGeneration++
   authIdentityEpoch++
+  onIdentityChanged()
   unappliedRenewalGeneration = null
   // deriveState() also treats DEV_PLATFORM_TOKEN as a static platform login, so while it's set an
   // explicit logout would leave the state pinned to "logged-in" (the user sees nothing happen). Drop

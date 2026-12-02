@@ -66,3 +66,14 @@ if (!(SHIPPED_PLATFORMS as readonly string[]).includes(process.platform)) {
       `Such gates must opt in via pinShippedPlatform() (test-component/pin-shipped-platform.ts).`,
   )
 }
+
+// ── ④ 构建产物:普通测试只读受控源,不读本机 build 输出(#1882 R-04)──────────────────
+// 未设 = 0:spawnLocalServer 省略 resources 时选 source-only(只有 tracked resources/,没有生成的 document /
+// launcher / Office 声明),不会因为本机恰好跑过 prebuild 就换一套行为,也不会因为没跑过就红。
+// 只有显式消费重型产物的用例才置 1(development-build,读 out/generated-resources/)。只接受 0|1:
+// 父 shell 残留一个别的值是配置错误,当场报出,不猜。
+const buildOutputs = (process.env.CODEPUPPY_TEST_BUILD_OUTPUTS ??= "0")
+if (buildOutputs !== "0" && buildOutputs !== "1")
+  throw new Error(`[codepuppy-test-env] CODEPUPPY_TEST_BUILD_OUTPUTS must be 0 or 1, got ${JSON.stringify(buildOutputs)}`)
+if (buildOutputs === "1")
+  console.log("[codepuppy-test-env] CODEPUPPY_TEST_BUILD_OUTPUTS=1: this run reads the assembled out/generated-resources/ tree")

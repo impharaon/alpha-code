@@ -142,6 +142,11 @@ export type EgressProxyDeps = {
    * 不参与放行判定,头不转发、不进日志。
    */
   attribute?: (authorization: string | string[] | undefined, fact: { host: string; port: number; outcome: "refused" | "granted" | "not-asked" }) => void
+  /**
+   * MCP App views (§4.5): a per-view listener that additionally admits only the view's declared origins
+   * (intersected with — never replacing — the host policy) and dials only public addresses.
+   */
+  mcpApp?: { admits: (host: string, port: number) => boolean }
   /** #1760 R5: true for a connector attempt's attribution header (live or ended); such a header is not a plugin MCP capability. */
   attributionHeader?: (authorization: string | string[] | undefined) => boolean
 }
@@ -366,6 +371,7 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
     }
     // #1760 R5: a connector attempt's attribution mark is not a capability; its CONNECT takes the ordinary policy below.
     if (req.headers["proxy-authorization"] !== undefined && !deps.attributionHeader?.(req.headers["proxy-authorization"])) return deny(403, "unregistered", parsed)
+    if (deps.mcpApp && !deps.mcpApp.admits(parsed.host, parsed.port)) return deny(403, "unregistered", parsed, "undeclared")
     if (!authorize(parsed.host, parsed.port) && !admitUserEgressGrant(parsed.host, parsed.port)) {
       attribute("refused")
       return deny(403, "unregistered", parsed)
@@ -436,7 +442,7 @@ export async function startEgressPolicyProxy(deps: EgressProxyDeps): Promise<Egr
               const record: EgressPass = { event: "egress.policy-pass", id, at: new Date().toISOString(), destination: parsed, basis: "allow-all", attribution: { kind: "unknown" }, ...passBasis }
               log(record)
               recordEgressPass(record)
-            } } : { kind: "existing-authorization" }, controller.signal)).socket
+            } } : deps.mcpApp ? { kind: "public-only" } : { kind: "existing-authorization" }, controller.signal)).socket
           }
           if (stopped()) { upstream.destroy(); return }
           track(upstream)

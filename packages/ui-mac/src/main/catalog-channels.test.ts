@@ -259,8 +259,8 @@ function vectorRoutes(stableFile: string, snapshotFile = "snapshot.json"): Recor
     [`${VEC_BASE}/channels/snapshot.json.sig`]: vecStr(`${snapshotFile}.sig`),
     [`${VEC_BASE}/channels/stable.json`]: vecStr(stableFile),
     [`${VEC_BASE}/channels/stable.json.sig`]: vecStr(`${stableFile}.sig`),
-    "https://codepuppy.cn/catalog/v1/releases/9.9.9/catalog.json": vecStr("payload.catalog.json"),
-    "https://codepuppy.cn/catalog/v1/releases/9.9.9/catalog.json.sig": vecStr("payload.catalog.json.sig"),
+    "https://codepuppy.cn/catalog/v2/releases/9.9.9/catalog.json": vecStr("payload.catalog.json"),
+    "https://codepuppy.cn/catalog/v2/releases/9.9.9/catalog.json.sig": vecStr("payload.catalog.json.sig"),
   }
 }
 const vecDeps = (fetchImpl: typeof fetch): ChannelClientDeps => ({
@@ -300,11 +300,13 @@ describe("testvectors 合同(B 侧 @6a11567,含 snapshot)", () => {
     expect((r as { ok: false; error: string }).error).toContain("R10")
   })
 
-  test("legacy signed V1 payload is refused after its metadata chain verifies", async () => {
+  test("the signed PluginCatalogV2 payload is accepted once its metadata chain verifies", async () => {
     const { fetchImpl } = serve(vectorRoutes("stable.json"))
     const r = await refreshChannelCatalog(dir, "stable", vecDeps(fetchImpl))
-    expect(r.source).toBe("none")
-    expect(r.error).toContain("payload catalog invalid")
+    expect(r.source).toBe("remote")
+    if (r.source !== "remote") throw new Error("unreachable")
+    expect(r.version).toBe("9.9.9")
+    expect(r.error).toBeUndefined()
   })
 
   test("负向 stable.tampered.json:签名不过 MUST reject(R1,fail closed,不落缓存)", async () => {

@@ -23,9 +23,9 @@ const server = resolve(import.meta.dir, "../../resources/office-mcp/server.py")
 let python = ""
 let project = ""
 
-beforeAll(() => {
+beforeAll(async () => {
   if (!darwin) return
-  python = join(buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" }).dir, "bin", "python3")
+  python = join((await buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" })).dir, "bin", "python3")
   project = realpathSync(mkdtempSync(join(tmpdir(), "codepuppy-attach-roundtrip-")))
 }, 900_000)
 afterAll(() => {

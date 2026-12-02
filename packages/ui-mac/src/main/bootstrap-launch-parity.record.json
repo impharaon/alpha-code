@@ -646,19 +646,6 @@
             },
             "oauth": false,
             "codemode": false
-          },
-          "codepuppy-video": {
-            "type": "local",
-            "command": [
-              "<repo>/packages/ui-mac/native/connector-launchers/build/mac-arm64/node/bin/node",
-              "<repo>/packages/ui-mac/resources/video-mcp/server.js",
-              "{workspace}",
-              "--cache-root",
-              "<root>/parity-userdata/runtimes/connector-runtime/first-party-cache/video"
-            ],
-            "environment": {},
-            "enabled": true,
-            "codemode": false
           }
         }
       }
@@ -680,7 +667,6 @@
         }
       },
       "skills": [
-        "<root>/parity-factory-skills",
         "./.codepuppy/skills"
       ],
       "policies": [

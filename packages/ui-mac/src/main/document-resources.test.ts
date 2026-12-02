@@ -137,7 +137,7 @@ test("Office runtime copy sources follow the packaging target, including Windows
   const { getConfig } = await import("../../electron-builder.config")
   const config = getConfig("prod")
   const windows = config.win?.extraResources
-  expect(windows).toEqual([{ from: `${OFFICE_RUNTIME_BUILD_DIR}/win32-x64/`, to: "office-runtime/" }])
+  expect(Array.isArray(windows) && windows.filter((entry) => typeof entry !== "string" && entry.to === "office-runtime/")).toEqual([expect.objectContaining({ from: `${OFFICE_RUNTIME_BUILD_DIR}/win32-x64/`, to: "office-runtime/" })])
   const mac = config.mac?.extraResources
   expect(Array.isArray(mac) && mac.some((entry) => typeof entry !== "string" && entry.to === "office-runtime/" && !entry.from.includes("win32"))).toBe(true)
   expect(Array.isArray(config.extraResources) && config.extraResources.some((entry) => typeof entry !== "string" && entry.to === "office-runtime/")).toBe(false)

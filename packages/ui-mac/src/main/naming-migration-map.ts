@@ -56,7 +56,7 @@ export const AGENT_NAMES: ReadonlyArray<readonly [string, string]> = [
 /** 平台模型供应商 id(`codepuppy-models.json` 的 `platformProvider.id`)。 */
 export const PROVIDER_ID: readonly [string, string] = ["alpha", "codepuppy"]
 
-/** 出厂技能 id(`FACTORY_SKILL_IDS` 里改了名的两个)。 */
+/** 出厂技能 id 里改了名的两个(`#1889` 起它们随第一方预装包发布,用户存下的旧 id 仍要迁移)。 */
 export const FACTORY_SKILL_NAMES: ReadonlyArray<readonly [string, string]> = [
   ["customize-code-puppy", "customize-codepuppy"],
   ["alpha-workspace", "codepuppy-workspace"],

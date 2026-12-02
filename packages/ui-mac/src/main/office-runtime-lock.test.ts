@@ -8,8 +8,8 @@ import { describe, expect, test } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
-import { homedir, tmpdir } from "node:os"
-import { OFFICE_RUNTIME_DOWNLOAD_CACHE, OFFICE_RUNTIME_LOCK_DIR, holdingOfficeRuntimeBuild, lockClosureProblems, parseRequirementsLock, readOfficeRuntimeLock } from "../../scripts/build-office-runtime"
+import { tmpdir } from "node:os"
+import { OFFICE_RUNTIME_LOCK_DIR, holdingOfficeRuntimeBuild, lockClosureProblems, parseRequirementsLock, readOfficeRuntimeLock } from "../../scripts/build-office-runtime"
 
 const read = (name: string) => readFileSync(join(OFFICE_RUNTIME_LOCK_DIR, name), "utf8")
 const requirementsIn = read("requirements.in")
@@ -73,9 +73,6 @@ describe("document runtime locks", () => {
       expect(pin.sha256).toMatch(/^[0-9a-f]{64}$/)
     }
     expect(lock.python.arm64.sha256).not.toBe(lock.python["win32-x64"].sha256)
-    // 下载缓存本机所有 worktree 共用,不在任何一个 checkout 里(新 worktree 不必再经代理下载一遍)。
-    expect(OFFICE_RUNTIME_DOWNLOAD_CACHE).toBe(join(homedir(), "Library", "Caches", "codepuppy", "office-runtime"))
-    expect(OFFICE_RUNTIME_DOWNLOAD_CACHE.startsWith(join(OFFICE_RUNTIME_LOCK_DIR, "..", ".."))).toBe(false)
   })
 })
 
@@ -119,4 +116,24 @@ describe("office runtime build exclusion", () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+})
+
+// #1882 R-03: the pip step retries only network-layer failures; permanent wheel / hash / resolver failures stop at once.
+test("pip install retries only transient network failures", async () => {
+  const { pipFailureIsTransient } = await import("../../scripts/build-office-runtime")
+  const exited = (tail: string) => new Error(`python -m pip install exited 1:\n${tail}`)
+  for (const transient of [
+    "WARNING: Retrying ... after connection broken by 'NewConnectionError(...)': /simple/openpyxl/",
+    "ERROR: Could not install packages due to an OSError: HTTPSConnectionPool(host='files.pythonhosted.org', port=443): Max retries exceeded with url",
+    "pip._vendor.urllib3.exceptions.ReadTimeoutError: HTTPSConnectionPool(host='pypi.org', port=443): Read timed out.",
+    "Temporary failure in name resolution",
+    "ERROR: HTTP error 429 while getting https://files.pythonhosted.org/packages/x.whl",
+    // A transient DNS / TCP failure ends with pip's "No matching distribution" summary; the network cause decides.
+    "WARNING: Retrying (Retry(total=4)) after connection broken by 'NewConnectionError(...: Failed to establish a new connection)': /simple/openpyxl/\nERROR: Could not find a version that satisfies the requirement openpyxl==3.1.5\nERROR: No matching distribution found for openpyxl==3.1.5",
+  ]) expect(pipFailureIsTransient(exited(transient))).toBe(true)
+  for (const permanent of [
+    "ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE.",
+    "ERROR: ResolutionImpossible: for help visit https://pip.pypa.io/",
+    "SyntaxError: invalid syntax",
+  ]) expect(pipFailureIsTransient(exited(permanent))).toBe(false)
 })

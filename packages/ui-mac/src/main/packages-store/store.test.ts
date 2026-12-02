@@ -8,11 +8,12 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { layoutPaths } from "../user-data-layout"
 import { openPackagesStore, PackagesStoreError, type AfterCommit, type PackagesStore, type Writer } from "./index"
-import { installPackage, uninstallPackage, setPackageState, packageScope } from "./packages"
+import { installPackage, uninstallPackage, setPackageState, setComponentState, packageScope, exactComponentNames, isPackageReadyToEnable, upgradePreservingPreferences, hasPreinstalledTombstone } from "./packages"
+import { PACKAGES_DB_VERSION, PACKAGES_MIGRATIONS, PACKAGES_SCHEMA } from "./schema"
 import { extensionRuntimeSnapshot, writeRuntimeSnapshot } from "./snapshot"
 import { captureFixture, captureStandardFixture, captureWholeFixture } from "../../../test-fixtures/plugin-helper/fixture"
 import githubRegistry from "../../../test-fixtures/plugin-helper/registry/github-registry-version.json"
-import { convertMcpServerDefinition, convertPluginTree, pluginTreeDigest, type PluginPackageV2 } from "@codepuppy/kernel"
+import { convertMcpServerDefinition, convertPluginTree, KERNEL_REVISION, pluginText, pluginTreeDigest, sha256Hex, type EntryV2, type PluginPackageV2 } from "@codepuppy/kernel"
 import { materializePackageTree, recordPackageFiles } from "./trees"
 import { credentialLayout, readCredentialTable } from "../codepuppy-secret-files"
 import { resolveConnectorLeaf } from "@opencode/util/codepuppy-credentials"
@@ -51,6 +52,15 @@ function component(db: Writer, pkg: number, kind: string, runtime: string | null
   db.prepare(`INSERT INTO components (pkg, scope, scope_key, kind, name, entry_id, component_digest, runtime_digest, policy_resources_json)
     VALUES (?, 'global', '', ?, ?, ?, 'component', ?, ?)`).run(pkg, kind, kind, kind, runtime, kind === "opencode-plugin" ? "[]" : null)
 }
+/** A copied package of plain skills; same id with another version or skill list is an update. */
+function skillPackage(id: string, version: string, names: string[]) {
+  const invocation = { fork: false, userInvocable: true, implicitInvocation: true, allowedTools: [], deniedTools: [], arguments: [], argumentSyntax: "literal" as const, paths: [], preloadSkills: [] }
+  const files = new Map(names.map(name => ["skills/" + name + "/SKILL.md", new TextEncoder().encode(`---\nname: ${name}\ndescription: ${name} ${version}\n---\nSkill ${name} at ${version}.\n`)]))
+  const entries: EntryV2[] = names.map(name => ({ id: "skill:" + name, kind: "skill", sourceName: name, sourcePath: "skills/" + name + "/SKILL.md", directory: "skills/" + name, instruction: pluginText(`Skill ${name} at ${version}.`, "instruction"), invocation, display: {}, dependencies: [], mcpDependencies: [] }))
+  const tree = [...files].map(([path, bytes]) => ({ kind: "file" as const, path, mode: 0o644, bytes: bytes.length, digest: `sha256:${sha256Hex(bytes)}` as const }))
+  const manifest: PluginPackageV2 = { schema: "codepuppy.plugin-package.v2", id, provider: "bundled", name: id.slice(id.indexOf(":") + 1), version, source: { kind: "created", locator: id }, entries, secrets: [], diagnostics: [], ownership: { authored: "test fixture", curated: false, distributed: "codepuppy", supportTier: "first-party" }, requires: { kernelRevision: KERNEL_REVISION }, risk: { hostCode: false }, materialization: "copy", tree, treeDigest: pluginTreeDigest(tree) }
+  return { manifest, readFile: async (path: string) => files.get(path)! }
+}
 const actions: AfterCommit[] = [{ kind: "gc" }, { kind: "engine-reload", scope: "global" }, { kind: "engine-projection" }, { kind: "runtime-snapshot" }, { kind: "credential-push" }, { kind: "project-projection", scopeKey: "project" }]
 
 test("private WAL database opens with the combined initial schema and never recreates an unknown version", async () => {
@@ -60,7 +70,7 @@ test("private WAL database opens with the combined initial schema and never recr
     chmodSync(file, 0o644)
   }
   expect(statSync(f.paths.state).mode & 0o777).toBe(0o700)
-  expect(f.store.read((db) => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(1)
+  expect(f.store.read((db) => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
   expect(f.store.read((db) => db.prepare("PRAGMA synchronous").get()?.synchronous)).toBe(2)
   expect(f.store.read((db) => db.prepare("PRAGMA foreign_keys").get()?.foreign_keys)).toBe(1)
   expect(f.store.read((db) => db.prepare("PRAGMA busy_timeout").get()?.timeout)).toBe(5000)
@@ -78,6 +88,40 @@ test("private WAL database opens with the combined initial schema and never recr
   expect(unchanged.prepare("PRAGMA user_version").get()?.user_version).toBe(42)
   expect(unchanged.prepare("SELECT name FROM sqlite_master WHERE name = 'host_code_attempts'").get()?.name).toBe("host_code_attempts")
   unchanged.close()
+})
+
+// Module layer: OR-DB1 upgrades a version-one ledger in place; every step is idempotent on its own tables.
+test("a version-one ledger gains the preinstall column and tombstones without losing rows, and reopening changes nothing", async () => {
+  const root = mkdtempSync(join(tmpdir(), "packages-store-v1-"))
+  roots.push(root)
+  const paths = layoutPaths(root)
+  mkdirSync(paths.state, { recursive: true, mode: 0o700 })
+  const versionOne = PACKAGES_SCHEMA.replace(/\n  preinstalled INTEGER[^\n]*/, "").replace(/CREATE TABLE preinstalled_tombstones \([^;]*\);\n/, "")
+  expect(versionOne).not.toContain("preinstalled")
+  const raw = new DatabaseSync(paths.packagesDb)
+  raw.exec(versionOne)
+  insert(raw)
+  raw.close()
+  const ledger = () => {
+    const store = openPackagesStore({ userDataPath: root, pluginDataHome: join(root, "engine-data"), credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })
+    stores.push(store)
+    store.recover()
+    return {
+      store,
+      version: store.read(db => db.prepare("PRAGMA user_version").get()?.user_version),
+      rows: store.read(db => db.prepare("SELECT package_id, preinstalled FROM packages").all()),
+      tombstones: store.read(db => db.prepare("SELECT count(*) AS n FROM preinstalled_tombstones").get()?.n),
+    }
+  }
+  const first = ledger()
+  expect(first).toMatchObject({ version: PACKAGES_DB_VERSION, rows: [{ package_id: "created:sample", preinstalled: 0 }], tombstones: 0 })
+  await first.store.close()
+  const second = ledger()
+  expect(second).toMatchObject({ version: PACKAGES_DB_VERSION, rows: [{ package_id: "created:sample", preinstalled: 0 }], tombstones: 0 })
+  await second.store.close()
+  const again = new DatabaseSync(paths.packagesDb)
+  try { for (const step of PACKAGES_MIGRATIONS) { step(again); step(again) } }
+  finally { again.close() }
 })
 
 test("symlink nodes and S17 constraints reject invalid rows in the same atomic commit", async () => {
@@ -430,7 +474,39 @@ test("official connector generations register before creation and GC retains bot
     return { value: undefined, afterCommit: [{ kind: "gc" }] }
   })
   for (const dir of [second.secret, second.config]) expect(existsSync(dir)).toBe(false)
-  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(1)
+  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
+})
+
+test("a new ledger gets every migration step at once; a version-one ledger upgrades in place and keeps its rows", async () => {
+  const f = fixture()
+  expect(f.store.read(db => db.prepare("SELECT name FROM sqlite_master WHERE name = 'mcp_skill_consents'").get()?.name)).toBe("mcp_skill_consents")
+  await f.store.close()
+  const root = mkdtempSync(join(tmpdir(), "packages-store-v1-")); roots.push(root)
+  const paths = layoutPaths(root); mkdirSync(paths.state, { recursive: true })
+  const raw = new DatabaseSync(paths.packagesDb)
+  raw.exec(PACKAGES_SCHEMA)
+  insert(raw)
+  raw.close()
+  const open = () => openPackagesStore({ userDataPath: root, pluginDataHome: join(root, "engine-data"), credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })
+  const upgraded = open(); stores.push(upgraded); upgraded.recover()
+  expect(upgraded.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
+  expect(upgraded.read(db => db.prepare("SELECT name FROM sqlite_master WHERE name = 'mcp_skill_consents'").get()?.name)).toBe("mcp_skill_consents")
+  expect(upgraded.read(db => db.prepare("SELECT package_id FROM packages").all().map(row => row.package_id))).toEqual(["created:sample"])
+  await upgraded.close()
+  // Reopening at the latest version is a no-op, not a second migration.
+  const again = open(); stores.push(again); again.recover()
+  expect(again.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
+})
+
+test("row-only writes are serialized and transactional without a tx_log row", async () => {
+  const f = fixture()
+  await f.store.write(db => db.prepare("INSERT INTO mcp_skill_consents VALUES ('global', '', 's', 'u', ?, 'now')").run("a".repeat(64)))
+  await expect(f.store.write(db => {
+    db.prepare("DELETE FROM mcp_skill_consents").run()
+    db.prepare("INSERT INTO mcp_skill_consents VALUES ('global', '', 's', 'u', 'bad', 'now')").run()
+  })).rejects.toBeInstanceOf(PackagesStoreError)
+  expect(f.store.read(db => db.prepare("SELECT COUNT(*) AS n FROM mcp_skill_consents").get()?.n)).toBe(1)
+  expect(f.store.read(db => db.prepare("SELECT COUNT(*) AS n FROM tx_log").get()?.n)).toBe(0)
 })
 
 test("canonical updates replace the component set atomically and collect only the departing content tree", async () => {
@@ -508,7 +584,7 @@ test("recovery reports a snapshot replay failure and still collects orphan stagi
   const orphan = join(f.paths.staging, "orphan")
   mkdirSync(orphan, { recursive: true })
   expect(f.store.recover().warnings).toContainEqual({ action: "runtime-snapshot", detail: "Snapshot cannot be written" })
-  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(1)
+  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
   expect(existsSync(orphan)).toBe(false)
 })
 
@@ -537,4 +613,84 @@ test("mutate rejects asynchronously before recovery as well as during and after 
   await expect(store.mutate("install", prepare, commit).catch(cause => cause.code)).resolves.toBe("integrity")
   await store.close()
   await expect(store.mutate("install", prepare, commit).catch(cause => cause.code)).resolves.toBe("closed")
+})
+
+// Module layer: §4.4 item 1 — a removed preinstalled package stays removed until something installs it again.
+test("a global removal of a preinstalled package leaves a tombstone that the next global install clears", async () => {
+  const f = fixture()
+  const seeded = skillPackage("package:seeded", "1.0.0", ["seeded"])
+  const plain = skillPackage("package:plain", "1.0.0", ["plain"])
+  const tombstone = (id: string) => f.store.read(db => hasPreinstalledTombstone(db, id))
+  await installPackage(f.store, f.root, { ...seeded, scope: "global", componentNames: exactComponentNames(seeded.manifest), preinstalled: true })
+  await installPackage(f.store, f.root, { ...seeded, scope: "global", componentNames: exactComponentNames(seeded.manifest) })
+  expect(f.store.read(db => db.prepare("SELECT preinstalled FROM packages WHERE package_id = ?").get(seeded.manifest.id)?.preinstalled)).toBe(1)
+  expect(await uninstallPackage(f.store, seeded.manifest.id, "global")).toEqual({ removed: true })
+  expect(tombstone(seeded.manifest.id)).toBe(true)
+
+  await installPackage(f.store, f.root, { ...plain, scope: "global", componentNames: exactComponentNames(plain.manifest) })
+  await uninstallPackage(f.store, plain.manifest.id, "global")
+  expect(tombstone(plain.manifest.id)).toBe(false)
+  await installPackage(f.store, f.root, { ...plain, scope: "global", componentNames: exactComponentNames(plain.manifest) })
+  await uninstallPackage(f.store, plain.manifest.id, "global", true)
+  expect(tombstone(plain.manifest.id)).toBe(true)
+
+  const project = join(f.root, "project")
+  mkdirSync(project)
+  await installPackage(f.store, f.root, { ...seeded, scope: { project }, componentNames: exactComponentNames(seeded.manifest), preinstalled: true })
+  await uninstallPackage(f.store, seeded.manifest.id, { project }, true)
+  expect(f.store.read(db => db.prepare("SELECT package_id FROM preinstalled_tombstones ORDER BY package_id").all().map(row => row.package_id))).toEqual(["package:plain", "package:seeded"])
+
+  await installPackage(f.store, f.root, { ...seeded, scope: "global", componentNames: exactComponentNames(seeded.manifest) })
+  expect(tombstone(seeded.manifest.id)).toBe(false)
+  expect(tombstone(plain.manifest.id)).toBe(true)
+})
+
+// Module layer: §4.4 items 2–3 — an update keeps the user's switches and names components exactly.
+test("an update keeps a user-disabled component off, moves the version and turns on a new component of an enabled package", async () => {
+  const f = fixture()
+  const v1 = skillPackage("package:prefs", "1.0.0", ["alpha", "beta"])
+  await installPackage(f.store, f.root, { ...v1, scope: "global", componentNames: exactComponentNames(v1.manifest), desiredState: "enabled", preinstalled: true })
+  await setComponentState(f.store, f.root, v1.manifest.id, "global", "skill:beta", false)
+  const v2 = skillPackage("package:prefs", "2.0.0", ["alpha", "beta", "gamma"])
+  await upgradePreservingPreferences(f.store, f.root, { ...v2, scope: "global" })
+  const row = f.store.read(db => db.prepare("SELECT manifest_json, desired_state, generation, preinstalled FROM packages").get()!)
+  expect([JSON.parse(String(row.manifest_json)).version, row.desired_state, row.generation, row.preinstalled]).toEqual(["2.0.0", "enabled", 2, 1])
+  expect(f.store.read(db => db.prepare("SELECT entry_id, name, enabled FROM components ORDER BY entry_id").all())).toEqual([
+    { entry_id: "skill:alpha", name: "alpha", enabled: 1 },
+    { entry_id: "skill:beta", name: "beta", enabled: 0 },
+    { entry_id: "skill:gamma", name: "gamma", enabled: 1 },
+  ])
+  const files = f.store.read(db => extensionRuntimeSnapshot(db, f.root, "/engine-data")).packages[0]!
+  expect(readFileSync(join(files.packageRoot, "skills/gamma/SKILL.md"), "utf8")).toContain("2.0.0")
+})
+
+test("an update of a package the user turned off keeps it off, including components new in that version", async () => {
+  const f = fixture()
+  const v1 = skillPackage("package:off", "1.0.0", ["alpha"])
+  await installPackage(f.store, f.root, { ...v1, scope: "global", componentNames: exactComponentNames(v1.manifest), desiredState: "enabled" })
+  await setPackageState(f.store, f.root, v1.manifest.id, "global", false)
+  await upgradePreservingPreferences(f.store, f.root, { ...skillPackage("package:off", "2.0.0", ["alpha", "beta"]), scope: "global" })
+  expect(f.store.read(db => db.prepare("SELECT desired_state FROM packages").get()?.desired_state)).toBe("disabled")
+  expect(f.store.read(db => db.prepare("SELECT entry_id, enabled FROM components ORDER BY entry_id").all())).toEqual([
+    { entry_id: "skill:alpha", enabled: 0 },
+    { entry_id: "skill:beta", enabled: 0 },
+  ])
+  await expect(upgradePreservingPreferences(f.store, f.root, { ...skillPackage("package:absent", "1.0.0", ["alpha"]), scope: "global" })).rejects.toThrow("not installed")
+})
+
+test("a package is ready to turn on only without host code, missing secrets or a required login", () => {
+  const { manifest } = skillPackage("package:ready", "1.0.0", ["alpha"])
+  const need = { id: "TOKEN", componentId: "skill:alpha", label: "Token", targets: [] }
+  const login = { id: "login", componentId: "mcp:remote", kind: "mcp-oauth" as const, required: true, serviceId: "remote", serverUrl: "https://remote.example/mcp" }
+  const remote = (oauth: false | typeof login | undefined): EntryV2 => ({ id: "mcp:remote", kind: "mcp", sourceName: "remote", sourcePath: "remote.json", transport: "http", url: pluginText("https://remote.example/mcp"), headers: {}, ...(oauth === undefined ? {} : { oauth }) })
+  expect(isPackageReadyToEnable(manifest)).toBe(true)
+  expect(isPackageReadyToEnable({ ...manifest, risk: { hostCode: true } })).toBe(false)
+  const secret = { ...manifest, secrets: [need] }
+  expect(isPackageReadyToEnable(secret)).toBe(false)
+  expect(isPackageReadyToEnable(secret, new Map([["TOKEN", ""]]))).toBe(false)
+  expect(isPackageReadyToEnable(secret, new Map([["TOKEN", "value"]]))).toBe(true)
+  expect(isPackageReadyToEnable(secret, undefined, new Set(["TOKEN"]))).toBe(true)
+  expect(isPackageReadyToEnable({ ...manifest, entries: [...manifest.entries, remote(login)] })).toBe(false)
+  for (const oauth of [false, undefined, { ...login, required: false }] as const)
+    expect(isPackageReadyToEnable({ ...manifest, entries: [...manifest.entries, remote(oauth)] })).toBe(true)
 })

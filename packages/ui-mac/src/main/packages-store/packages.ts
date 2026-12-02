@@ -26,6 +26,7 @@ import { dirname, join } from "node:path"
 import type { ExtensionRuntimeSnapshotV1 } from "../../shared/extension-runtime-snapshot"
 import { writeLayerFile } from "../layer-file"
 import { layoutPaths } from "../user-data-layout"
+import { semverGt } from "../first-party-seed"
 import {
   PackagesStoreError,
   type AfterCommit,
@@ -46,6 +47,8 @@ export type PackageInstall = {
   installMetadata?: PackageInstallMetadata
   componentNames?: ReadonlyMap<string, string>
   componentStates?: ReadonlyMap<string, boolean>
+  /** Marks the row as seed-preinstalled; once set, later updates keep it. */
+  preinstalled?: boolean
   scope: PackageScope
   readFile(path: string): Promise<Uint8Array>
   linkRoot?: string
@@ -55,6 +58,11 @@ export type PackageInstall = {
   /** S17's main-side prepare supplies the runtime tree and policy resources, never the manifest. */
   nativeSource?: { file: string; entry: string; target: string }
   expectedGeneration?: number
+  /**
+   * Runs inside the serialized commit transaction against the live row; its componentStates replace `componentStates`
+   * (computed from state no concurrent write can change). Throwing rolls the commit back.
+   */
+  commitGuard?: (db: Writer, previous: Record<string, unknown> | undefined) => { componentStates: ReadonlyMap<string, boolean> }
   prepareHostCode?: (tx: Staging) => Promise<NonNullable<PackageInstall["hostCode"]>>
   hostCode?: {
     sourceKey: string
@@ -183,14 +191,16 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
       const previous = installedRow(db, manifest.id, scope)
       if (input.expectedGeneration !== undefined && Number(previous?.generation ?? 0) !== input.expectedGeneration)
         throw new PackagesStoreError("integrity", "revision-changed")
+      const guarded = input.commitGuard?.(db, previous)
+      const componentStates = guarded?.componentStates ?? input.componentStates
       const manifestDigest: Sha256 = `sha256:${sha256Hex(new TextEncoder().encode(canonicalJson(manifest)))}`
       const at = new Date().toISOString()
       const row = db
         .prepare(
-          `INSERT INTO packages (package_id,scope,scope_key,project_path,manifest_json,manifest_digest,materialization,content_digest,link_root,generation,previous_digest,desired_state,installed_at,updated_at,source_key,install_metadata_json)
-      VALUES (?,?,?,?,?,?,?,?,?,1,NULL,'enabled',?,?,?,?) ON CONFLICT (package_id,scope,scope_key) DO UPDATE SET
+          `INSERT INTO packages (package_id,scope,scope_key,project_path,manifest_json,manifest_digest,materialization,content_digest,link_root,generation,previous_digest,desired_state,installed_at,updated_at,source_key,install_metadata_json,preinstalled)
+      VALUES (?,?,?,?,?,?,?,?,?,1,NULL,'enabled',?,?,?,?,?) ON CONFLICT (package_id,scope,scope_key) DO UPDATE SET
       manifest_json=excluded.manifest_json, manifest_digest=excluded.manifest_digest, materialization=excluded.materialization,
-      content_digest=excluded.content_digest,link_root=excluded.link_root,generation=packages.generation+1,previous_digest=packages.manifest_digest,updated_at=excluded.updated_at,source_key=excluded.source_key,install_metadata_json=excluded.install_metadata_json RETURNING pkg`,
+      content_digest=excluded.content_digest,link_root=excluded.link_root,generation=packages.generation+1,previous_digest=packages.manifest_digest,updated_at=excluded.updated_at,source_key=excluded.source_key,install_metadata_json=excluded.install_metadata_json,preinstalled=max(packages.preinstalled,excluded.preinstalled) RETURNING pkg`,
         )
         .get(
           manifest.id,
@@ -206,8 +216,11 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
           at,
           manifest.risk.hostCode ? (prepared.hostCode?.sourceKey ?? null) : null,
           canonicalJson(prepared.metadata),
+          input.preinstalled ? 1 : 0,
         )!
       const pkg = Number(row.pkg)
+      // A present global row supersedes the user's earlier removal of a preinstalled package.
+      if (scope.scope === "global") db.prepare("DELETE FROM preinstalled_tombstones WHERE package_id = ?").run(manifest.id)
       if (input.nativeSource)
         db.prepare(
           "UPDATE native_source_bindings SET desired_state = 'enabled', removed = 0, updated_at = ? WHERE scope_key = ? AND file = ? AND kind = 'plugin' AND entry = ? AND target = ?",
@@ -287,8 +300,8 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
           digest,
           entry.kind === "opencode-plugin" && !nativeAdmitted
             ? 0
-            : input.componentStates?.has(entry.id)
-              ? Number(input.componentStates.get(entry.id))
+            : componentStates?.has(entry.id)
+              ? Number(componentStates.get(entry.id))
               : (state?.enabled ?? 1),
           entry.kind === "opencode-plugin" ? (prepared.runtime?.digest ?? null) : null,
           entry.kind === "opencode-plugin" ? canonicalJson(resources ?? []) : null,
@@ -310,7 +323,91 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
   )
 }
 
-export function uninstallPackage(store: PackagesStore, packageId: string, scopeInput: PackageScope) {
+/** Every install and update path names components by their exact source names, never hashed host names (§4.4 item 2). */
+export function exactComponentNames(manifest: PluginPackageV2): ReadonlyMap<string, string> {
+  return new Map(manifest.entries.map((entry) => [entry.id, entry.sourceName]))
+}
+
+/**
+ * Nothing is left for the user to supply: no host code, every secret provided or already stored,
+ * and no required MCP login. The ledger keeps no OAuth grant, so a required login is never ready here.
+ */
+export function isPackageReadyToEnable(
+  manifest: PluginPackageV2,
+  providedSecrets?: ReadonlyMap<string, string>,
+  storedSecretIds: ReadonlySet<string> = new Set(),
+) {
+  return (
+    !manifest.risk.hostCode &&
+    manifest.secrets.every((need) => !!providedSecrets?.get(need.id) || storedSecretIds.has(need.id)) &&
+    !manifest.entries.some(
+      (entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth && entry.oauth.required,
+    )
+  )
+}
+
+export type PackageUpgrade = Pick<PackageInstall, "manifest" | "scope" | "readFile" | "secrets" | "grants" | "preinstalled"> & {
+  /** Commit only over an installed version this one is strictly newer than; otherwise a clean no-op (`skipped: "not-newer"`). */
+  requireNewerVersion?: boolean
+}
+
+/**
+ * Updates an installed package through installPackage, keeping the package switch and every existing
+ * component switch. A component new in this version follows an enabled package when nothing is missing.
+ * The installed row, its switches and its stored secrets are read inside the serialized commit transaction,
+ * so a concurrent component toggle or a newer upgrade committed meanwhile is never overwritten.
+ */
+export async function upgradePreservingPreferences(store: PackagesStore, userDataPath: string, candidate: PackageUpgrade) {
+  const decoded = decodePluginPackageV2(candidate.manifest)
+  if (!decoded.ok)
+    throw new PackagesStoreError("integrity", decoded.errors.map((error) => `${error.path}: ${error.detail}`).join("; "))
+  const manifest = decoded.value
+  const scope = packageScope(candidate.scope)
+  if (!store.read((db) => installedRow(db, manifest.id, scope))) throw new PackagesStoreError("integrity", "Package is not installed")
+  const { requireNewerVersion, ...install } = candidate
+  // No desiredState: the conflict update keeps the user's package switch.
+  const committed = installPackage(store, userDataPath, {
+    ...install,
+    manifest,
+    componentNames: exactComponentNames(manifest),
+    commitGuard: (db, row) => {
+      if (!row) throw new PackagesStoreError("integrity", "Package is not installed")
+      const installedVersion = (JSON.parse(String(row.manifest_json)) as PluginPackageV2).version ?? ""
+      if (requireNewerVersion && !semverGt(manifest.version ?? "", installedVersion)) throw new PackagesStoreError("integrity", NOT_NEWER)
+      const components = new Map(
+        db.prepare("SELECT entry_id, kind, enabled FROM components WHERE pkg = ?").all(row.pkg as number)
+          .map((component) => [String(component.entry_id), { kind: String(component.kind), enabled: component.enabled === 1 }]),
+      )
+      const secretIds = new Set(db.prepare("SELECT secret_id FROM package_secrets WHERE pkg = ?").all(row.pkg as number).map((secret) => String(secret.secret_id)))
+      const added = row.desired_state === "enabled" && isPackageReadyToEnable(manifest, candidate.secrets, secretIds)
+      return {
+        componentStates: new Map(manifest.entries.map((entry) => {
+          const old = components.get(entry.id)
+          return [entry.id, old?.kind === entry.kind ? old.enabled : added] as const
+        })),
+      }
+    },
+  })
+  try {
+    return { ...(await committed), skipped: undefined }
+  } catch (error) {
+    // A newer version committed while this one was being prepared: nothing was written.
+    if (error instanceof PackagesStoreError && error.detail === NOT_NEWER) return { packageId: manifest.id, manifestDigest: undefined, pkg: undefined, skipped: "not-newer" as const }
+    throw error
+  }
+}
+const NOT_NEWER = "installed version is not older than this candidate"
+
+/** Reconciliation reads this before reinstalling a preinstalled package the user removed. */
+export function hasPreinstalledTombstone(db: Reader | Writer, packageId: string) {
+  return db.prepare("SELECT 1 FROM preinstalled_tombstones WHERE package_id = ?").get(packageId) !== undefined
+}
+
+/**
+ * `isSeedPreinstalled` is the caller's seed-membership fact; a global removal of a preinstalled
+ * package records its tombstone in the same commit so startup reconciliation never reinstalls it.
+ */
+export function uninstallPackage(store: PackagesStore, packageId: string, scopeInput: PackageScope, isSeedPreinstalled?: boolean) {
   const scope = packageScope(scopeInput)
   return store.mutate(
     "uninstall",
@@ -325,6 +422,8 @@ export function uninstallPackage(store: PackagesStore, packageId: string, scopeI
         releaseConnectionBindings(db, ids, new Date().toISOString())
         if (row.materialization === "link" && row.source_key) setNativePluginPackageState(db, scope.scopeKey, String(row.source_key), "removed")
         db.prepare("DELETE FROM packages WHERE pkg = ?").run(row.pkg!)
+        if (scope.scope === "global" && (row.preinstalled === 1 || isSeedPreinstalled === true))
+          db.prepare("INSERT OR REPLACE INTO preinstalled_tombstones (package_id, uninstalled_at) VALUES (?, ?)").run(packageId, new Date().toISOString())
       }
       return { value: { removed: !!row }, afterCommit: packageAfterCommit(scope) }
     },

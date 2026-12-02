@@ -199,7 +199,9 @@ export async function installExecutionHost(input: {
     },
     revise(next: Pick<FenceRevisionCommand, "revision" | "profile">) {
       const applied = revisions.then(async () => {
-        if (await worker.revise(next)) floor.revise(next.profile)
+        // R-06:未应用的修订(旧于或等于当前)是失败,sidecar 据此回 fence-revision-failed,不发成功 ACK。
+        if (!(await worker.revise(next))) throw new Error(`fence revision ${next.revision} is not newer than the applied one`)
+        floor.revise(next.profile)
       })
       // A failed revision must not prevent the next valid revision from applying.
       revisions = applied.catch(() => {})

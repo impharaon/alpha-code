@@ -49,7 +49,6 @@ scripts/old-name-exceptions.tsv
 !packages/cli/**/*.md
 !packages/client/**/*.md
 !packages/codepuppy-app/**/*.md
-!packages/codepuppy-contracts-consumer/**/*.md
 !packages/codepuppy-ui/**/*.md
 !packages/core/**/*.md
 !packages/ext/**/*.md

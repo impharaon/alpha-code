@@ -1986,6 +1986,8 @@ packageIt.live("skill and subagent with package arguments decode the model's arg
     ["skill", { id: "docx" }, { id: "docx" }],
     ["skill", { id: "pptx", arguments: '"two words"' }, { id: "pptx", arguments: '"two words"' }],
     ["skill", { id: "docx", extra: 1 }, { id: "docx" }],
+    // #1885 (ADR-054): `id` is optional in the schema (action "list" takes none); "load" without one fails in the executor.
+    ["skill", {}, {}],
     ["subagent", delegation, delegation],
     ["subagent", { ...delegation, extra: 1 }, delegation],
   ] as const) {
@@ -1995,7 +1997,6 @@ packageIt.live("skill and subagent with package arguments decode the model's arg
   }
   // Invalid calls are refused before the executor, naming the field (the native schemas' constraints plus `arguments`).
   for (const [id, args, field] of [
-    ["skill", {}, "id"],
     ["skill", { id: 5 }, "id"],
     ["skill", { id: "docx", arguments: 3 }, "arguments"],
     ["subagent", { agent: "general" }, "description"],
@@ -3909,6 +3910,34 @@ packageIt.live("FileChanged replaces each handler watch set and withdraws litera
   expect(rows()).toHaveLength(7)
 })))
 
+packageIt.live("FileChanged reports add for a watched path whose parent directories do not exist yet", () => packageJourney(Effect.gen(function* () {
+  const capture = yield* Effect.promise(() => captureStandardFixture("claude:dash0"))
+  const hooks = JSON.parse(new TextDecoder().decode(yield* Effect.promise(() => capture.readFile("claude/hooks.json"))))
+  const first = hooks.hooks.FileChanged[0]
+  first.matcher = "missing-dir/nested/file.txt"
+  for (const hook of first.hooks) {
+    hook.command = process.execPath
+    hook.args = ["-e", "const input=await Bun.stdin.json();require('node:fs').appendFileSync('missing-events.jsonl',JSON.stringify(input)+'\\n')"]
+  }
+  const sample = yield* invocationSample("claude:dash0", { "claude/hooks.json": JSON.stringify({ hooks: { FileChanged: [first] } }) })
+  const membership = JSON.parse(JSON.stringify(runtimeFixtureMembership(dirname(join(sample.root, "runtime-snapshot.json")))))
+  publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { ...membership, keys: [...membership.keys, sample.key] })
+  yield* invocationNativeServices
+  const ext = yield* activateExtUntilFinished
+  const sessions = yield* Sessions.Service
+  const location = yield* Location.Service
+  const target = join(location.directory, "missing-dir", "nested", "file.txt")
+  const log = join(location.directory, "missing-events.jsonl")
+  const rows = () => { try { return readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) } catch { return [] } }
+  const session = yield* sessions.create({ location: { directory: location.directory }, title: "Missing parent watcher", agent: "build", model: { providerID: "test", id: "picked" } } as never)
+  yield* sessions.prompt({ sessionID: session.id, text: "Start watching" })
+  yield* sessions.wait(session.id)
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, "created")
+  yield* ext.finish(Effect.sync(() => rows().length === 1))
+  expect(rows()[0]).toMatchObject({ file_path: target, event: "add" })
+})))
+
 packageIt.live("SessionStart and FileChanged shell environments reach later package processes only in that real Session", () => packageJourney(Effect.gen(function* () {
   const capture = yield* Effect.promise(() => captureStandardFixture("claude:dash0"))
   const hooks = JSON.parse(new TextDecoder().decode(yield* Effect.promise(() => capture.readFile("claude/hooks.json"))))
@@ -4161,7 +4190,7 @@ it.live("an unavailable document projection cannot invalidate a successfully mer
   writeFileSync(token, "fixture-token")
   handOver(token, "fixture-token")
   const resources = realpathSync(join(import.meta.dir, "../../ui-mac/resources"))
-  env({}, { killSwitch: true, officeMcpManifest: join(resources, "office-mcp/tools.json"), cloudMcp: testCloudMcp("https://cloud.example/mcp", token, "cloud") })
+  env({}, { killSwitch: true, officeMcpManifest: join(resources, "../src/main/fixtures/office-mcp/tools.json"), cloudMcp: testCloudMcp("https://cloud.example/mcp", token, "cloud") })
   const location = yield* Location.Service
   mkdirSync(join(location.directory, ".codepuppy"), { recursive: true })
   const command = codepuppyOfficeInstallCommand("word").map((value) => value.replaceAll("{codepuppyResources}", resources).replaceAll("{workspace}", location.directory))

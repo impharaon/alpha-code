@@ -18,12 +18,15 @@ const opened: string[] = []
 const walletLoads: string[] = []
 
 const walletWindows: WalletBrowserWindow[] = []
+/** 被清空存储的会话分区名(session.fromPartition(name).clearStorageData())。 */
+const clearedPartitions: string[] = []
 class WalletBrowserWindow {
   options: { webPreferences?: Record<string, unknown> }
   popup?: (details: { url: string }) => { action: string }
   navigate?: (event: { preventDefault: () => void }, url: string) => void
   redirect?: WalletBrowserWindow["navigate"]
   closed?: () => void
+  destroyed = false
   constructor(options: WalletBrowserWindow["options"]) {
     this.options = options
     walletWindows.push(this)
@@ -45,7 +48,11 @@ class WalletBrowserWindow {
     walletLoads.push(url)
   }
   isDestroyed() {
-    return false
+    return this.destroyed
+  }
+  destroy() {
+    this.destroyed = true
+    this.closed?.()
   }
   isMinimized() {
     return false
@@ -107,6 +114,13 @@ mock.module("electron", () => ({
     handle: (channel: string, handler: (...args: unknown[]) => unknown) => {
       handlers.set(channel, handler)
     },
+  },
+  session: {
+    fromPartition: (name: string) => ({
+      clearStorageData: async () => {
+        clearedPartitions.push(name)
+      },
+    }),
   },
   dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
   shell: { openExternal: async (url: string) => { opened.push(url) } },
@@ -186,6 +200,7 @@ mock.module("./codepuppy-upload", () => ({
 }))
 
 const { registerCloudIpcHandlers } = await import("./cloud-ipc")
+const { resetWalletSession } = await import("./wallet-window")
 registerCloudIpcHandlers()
 const saveRun = handlers.get("cloud-save-run")!
 const artifactDownload = handlers.get("cloud-artifact-download")!
@@ -216,6 +231,7 @@ beforeEach(() => {
   order.length = 0
   sent.length = 0
   walletLoads.length = 0
+  clearedPartitions.length = 0
   reserveCalls.length = 0
   ledgerOwners.clear()
   saveResult = { ok: true, dir: "/proj/.alpha/runs/job_abc", files: ["artifacts/a.md"], warnings: [], failures: [] }
@@ -408,6 +424,19 @@ describe("wallet window security", () => {
         webviewTag: false,
       })
     })
+  })
+  test("resetWalletSession closes the open wallet window and clears the wallet partition (logout / account switch / clear data)", async () => {
+    await withWeb("https://codepuppy.cn", () => {})
+    const win = walletWindows[0]!
+    expect(win.destroyed).toBe(false)
+    resetWalletSession()
+    expect(win.destroyed).toBe(true)
+    expect(clearedPartitions).toEqual(["persist:codepuppy-wallet"])
+    // 没有打开的窗口时同样清分区,不抛错;下一次充值开出的是新窗口,不复用已销毁的那一个
+    resetWalletSession()
+    expect(clearedPartitions).toEqual(["persist:codepuppy-wallet", "persist:codepuppy-wallet"])
+    await withWeb("https://codepuppy.cn", () => {})
+    expect(walletWindows).toHaveLength(2)
   })
   test("wallet confines navigation and popups to the configured HTTPS origin", async () => {
     await withWeb("https://codepuppy.cn", () => {

@@ -2,6 +2,8 @@ import { installedPackages } from "./packages-store/queries"
 import { packagesStore } from "./packages-store/service"
 import { uninstallPackage, type PackageScope } from "./packages-store/packages"
 import type { PackageUpdateClaimWireV1 } from "../shared/package-admission"
+import { seedPackageIds } from "./first-party-seed"
+import { resourcesRoot } from "./runtime-resources"
 
 export type PackageUninstallOutcomeV1 =
   | {
@@ -25,7 +27,7 @@ export async function uninstallPackageV1(rawPackageId: unknown, deps: PackageUni
     const installed = installedPackages().find(item => item.manifest.id === rawPackageId && (scope === "global" ? item.scope === "global" : item.scope !== "global" && item.scope.project === scope.project))
     if (!installed) return { ok: false, reason: "Package is not installed in this scope", stage: "plan" }
     const removed = installed.entries.map(item => ({ kind: item.entry.kind, name: item.hostName }))
-    await uninstallPackage(packagesStore(), rawPackageId, scope)
+    await uninstallPackage(packagesStore(), rawPackageId, scope, seedPackageIds(resourcesRoot()).has(rawPackageId))
     return { ok: true, packageId: rawPackageId, removed, retained: [], files: [] }
   } catch (cause) { return { ok: false, reason: cause instanceof Error ? cause.message : String(cause), stage: "ledger" } }
 }

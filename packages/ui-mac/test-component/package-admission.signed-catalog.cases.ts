@@ -28,7 +28,8 @@ test("verified V2 snapshot binds admission and keeps declared secrets in protect
     const secret = "SIGNED_V2_SECRET_CANARY_c919"
     const confirmed = Object.fromEntries(preview.authorization.map(item => [item.key, item.requested]))
     const result = await admit({ ...intent, grants: { secrets: { GITHUB_PERSONAL_ACCESS_TOKEN: secret } }, authorization: { confirmed, binding: preview.packageAuthorization.binding } })
-    expect(result).toMatchObject({ ok: true, installedDisabled: true })
+    expect(result).toMatchObject({ ok: true })
+    expect(result).not.toHaveProperty("installedDisabled")
     expect(JSON.stringify(result)).not.toContain(secret)
     const file = ledger.store.read(db => String(db.prepare("SELECT credential_path FROM package_secrets").get()!.credential_path))
     expect(readFileSync(file, "utf8")).toBe(secret)

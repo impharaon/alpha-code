@@ -244,8 +244,6 @@ describe("nativeKeychainPort:OSStatus 只区分 0 / -25300 / -25299 (R21-4)", ()
     const full = loadFenceAddon(import.meta.path, exportsOf({
       keychainItemStatus: () => 0,
       keychainRenameItem: () => 0,
-      issueFileExtensionToProcess: () => ({ token: null, errno: 1, step: "issue" }),
-      consumeExtension: () => ({ handle: -1, errno: 1 }),
     }))
     expect(nativeKeychainPort(() => full).exists(PROD_TARGET)).toBe(true)
   })

@@ -1,18 +1,55 @@
+import { realpathSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
+import type { CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
+import { generationBootstrap } from "../main/fork-bootstrap"
 import { layoutPaths } from "../main/user-data-layout"
+import { officeRuntimePythonPath } from "../main/ext-mcp-policy"
+import { VIDEO_MCP_NAME } from "./media-attachment"
+import { VIDEO_DECLARATION_ID } from "./video-service"
 import type { ExtensionRuntimeSnapshotV1 } from "./extension-runtime-snapshot"
 import { Schema, Option } from "effect"
 import { pluginDataDirectory, storedPluginOption } from "./installed-plugin-settings"
-import { renderPluginText, pluginOptionEnvironmentName, type Entry, type Text, type PackageTextBindings } from "@codepuppy/kernel"
+import { renderPluginText, pluginOptionEnvironmentName, type Entry, type PluginPackageV2, type Text, type PackageTextBindings } from "@codepuppy/kernel"
 import type { McpConfigLeafV1 } from "./plugin-install"
 
 export class PluginMcpBindingError extends Error {
   constructor(readonly code: "missing-config" | "dependency-missing", readonly field: string) { super(code + ": " + field) }
 }
 
+type AppPathBindings = Pick<PackageTextBindings, "bundledNode" | "bundledOfficePython" | "appResources" | "firstPartyCacheRoot">
+
+/**
+ * §4.4 item 4: the four app-owned path slots come only from this generation's bootstrap — its realpath-verified
+ * launchers and the real resources root its Office manifest names (the same anchor core's first-party binding reads).
+ * Resources and cache roots reach only Code Puppy's own bundled packages.
+ */
+export function appPathBindings(provider: PluginPackageV2["provider"] | undefined, sourceName: string, bootstrap: CodePuppyBootstrap | undefined = generationBootstrap()): AppPathBindings {
+  const launchers = bootstrap?.launchers
+  let resources: string | undefined
+  try { resources = bootstrap && realpathSync(dirname(dirname(bootstrap.paths.officeMcpManifest))) } catch { resources = undefined }
+  const bundled = provider === "bundled"
+  return {
+    bundledNode: launchers?.node,
+    bundledOfficePython: resources && officeRuntimePythonPath(resources, process.platform),
+    appResources: bundled ? resources : undefined,
+    firstPartyCacheRoot: bundled ? launchers?.firstPartyCacheRoots[sourceName === VIDEO_MCP_NAME ? VIDEO_DECLARATION_ID : sourceName] : undefined,
+  }
+}
+
+/** A referenced path slot without a value fails closed; it never renders as a placeholder variable. */
+export function requirePathBindings(text: Text, bindings: Partial<PackageTextBindings>) {
+  for (const part of text) {
+    if (typeof part !== "string" && "binding" in part && bindings[part.binding] === undefined) throw new PluginMcpBindingError("dependency-missing", part.binding)
+    if (typeof part !== "string" && "environment" in part && part.environment.default) requirePathBindings(part.environment.default, bindings)
+  }
+}
+
 /** Normalized package entries retain their source argv through the existing v1 projection. */
 export function pluginMcpConfig(entry: Extract<Entry, { kind: "mcp" }>, bindings?: PackageTextBindings): McpConfigLeafV1 {
-  return renderMcpConfig(entry, text => renderPluginText(text, bindings ?? { pluginRoot: "${CLAUDE_PLUGIN_ROOT}", projectDir: "${CLAUDE_PROJECT_DIR}" }), bindings)
+  return renderMcpConfig(entry, text => {
+    if (bindings) requirePathBindings(text, bindings)
+    return renderPluginText(text, bindings ?? { pluginRoot: "${CLAUDE_PLUGIN_ROOT}", projectDir: "${CLAUDE_PROJECT_DIR}" })
+  }, bindings)
 }
 
 function renderMcpConfig(entry: Extract<Entry, { kind: "mcp" }>, render: (text: Text) => string, bindings?: PackageTextBindings): McpConfigLeafV1 {
@@ -39,7 +76,16 @@ function renderMcpConfig(entry: Extract<Entry, { kind: "mcp" }>, render: (text: 
 }
 
 type PluginProcessSource = {
-  description: Pick<import("@codepuppy/kernel").PluginPackageV2, "options">
+  description: Pick<import("@codepuppy/kernel").PluginPackageV2, "options"> & Partial<Pick<import("@codepuppy/kernel").PluginPackageV2, "provider">>
+  /** The rendered entry's source name selects its first-party cache root. */
+  sourceName?: string
+  /**
+   * The package provider that selects app-owned path slots, when the description is a runtime-snapshot projection without one.
+   * Main's activation path passes it here so the Claude plugin environment of user-created connectors (also `bundled`) stays.
+   */
+  provider?: import("@codepuppy/kernel").PluginPackageV2["provider"]
+  /** This generation's document for the caller's engine purpose (main); the sidecar's published one when absent. */
+  bootstrap?: CodePuppyBootstrap
   settings: import("./installed-plugin-settings").InstalledPluginSettingsV1
   pluginRoot: string
   projectDir: string
@@ -71,7 +117,7 @@ export function pluginProcessConfig(input: PluginProcessSource) {
     values.set(key, value as string | number | boolean)
     return value as string | number | boolean
   }
-  const bindings: PackageTextBindings = { pluginRoot: input.pluginRoot, projectDir: input.projectDir, skillDir: input.skillDir,
+  const bindings: PackageTextBindings = { ...appPathBindings(input.provider ?? input.description.provider, input.sourceName ?? "", input.bootstrap ?? generationBootstrap()), pluginRoot: input.pluginRoot, projectDir: input.projectDir, skillDir: input.skillDir,
     pluginData: pluginDataDirectory(input.settings.dataHome, input.settings.packageId), resolveOption: option,
     resolveEnvironment: input.resolveEnvironment, resolveSecret: id => {
       const value = input.resolveSecret(id)
@@ -111,23 +157,25 @@ export function pluginProcessConfig(input: PluginProcessSource) {
       }
       if ("option" in part && bindings.resolveOption(part.option) === undefined) throw new PluginMcpBindingError("missing-config", part.option)
       if ("secret" in part && bindings.resolveSecret(part.secret) === undefined) throw new PluginMcpBindingError("missing-config", part.secret)
-      if ("binding" in part && bindings[part.binding] === undefined) throw new PluginMcpBindingError("dependency-missing", part.binding)
     }
+    requirePathBindings(text, bindings)
     return renderPluginText(text, bindings)
   }
   return { bindings, environment, render, secretValues }
 }
 
 export function bindPluginMcp(input: PluginProcessSource & { entry: Extract<Entry, { kind: "mcp" }> }): McpConfigLeafV1 {
-  const process = pluginProcessConfig(input)
+  const process = pluginProcessConfig({ ...input, sourceName: input.entry.sourceName })
   const config = renderMcpConfig(input.entry, process.render, process.bindings)
   if (config.type !== "local") return config
   selectMcpVersion(config, input.entry, input.settings.mcpVersions[input.entry.id])
   return { ...config, environment: { ...process.environment(), ...config.environment } }
 }
 
-export function packageMcpDefinition(userDataPath: string, pkg: ExtensionRuntimeSnapshotV1["packages"][number], entry: Extract<import("@codepuppy/kernel").EntryV2, { kind: "mcp" }>, server: string, projectDir: string) {
-  const config = pluginMcpConfig(entry, { pluginRoot: pkg.packageRoot, projectDir, pluginData: pluginDataDirectory(pkg.pluginData, pkg.packageId),
+export function packageMcpDefinition(userDataPath: string, pkg: ExtensionRuntimeSnapshotV1["packages"][number], entry: Extract<import("@codepuppy/kernel").EntryV2, { kind: "mcp" }>, server: string, projectDir: string, bootstrap: CodePuppyBootstrap | undefined = generationBootstrap()) {
+  // A global bundled connector follows the session's workspace, as core's verified first-party template does.
+  const workspace = pkg.provider === "bundled" && pkg.scope === "global" ? WORKSPACE_SLOT : projectDir
+  const config = pluginMcpConfig(entry, { ...appPathBindings(pkg.provider, entry.sourceName, bootstrap), pluginRoot: pkg.packageRoot, projectDir: workspace, pluginData: pluginDataDirectory(pkg.pluginData, pkg.packageId),
     resolveEnvironment: () => undefined, resolveSecret: id => consumerSecretReference(userDataPath, pkg, server, id),
     resolveOption: key => {
       const value = pkg.options[key] ?? pkg.optionDefs?.[key]?.default
@@ -136,6 +184,13 @@ export function packageMcpDefinition(userDataPath: string, pkg: ExtensionRuntime
   })
   selectMcpVersion(config, entry, pkg.mcpVersions?.[entry.id])
   return config
+}
+
+const WORKSPACE_SLOT = "{workspace}"
+
+/** The bundled video service keeps frame results on the direct MCP path, as the first-party definition does. */
+export function packageServerExtras(pkg: Pick<ExtensionRuntimeSnapshotV1["packages"][number], "provider">, entry: { sourceName: string }) {
+  return pkg.provider === "bundled" && entry.sourceName === VIDEO_MCP_NAME ? { codemode: false as const } : {}
 }
 
 function selectMcpVersion(config: McpConfigLeafV1, entry: Extract<Entry, { kind: "mcp" }>, version: string | undefined) {

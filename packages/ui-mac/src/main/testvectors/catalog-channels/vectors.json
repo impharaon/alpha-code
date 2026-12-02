@@ -1,11 +1,11 @@
 {
   "_note": "机器可读索引:A 侧合同测试按 expected 断言。签名 = ed25519 over exact file bytes。由 scripts/gen-channel-testvectors.mjs 生成,勿手工编辑。",
-  "signingPublicKeySpkiDerB64": "MCowBQYDK2VwAyEA+7OFs3tlEXPOcnPwwzZEa3yCvYDwIuMy9JBafKICxCA=",
-  "keyId": "a469ae7c511a98b3fa97fd453c5bb72a3a2017d362b4d067c3d9ce4b495e8a2e",
+  "signingPublicKeySpkiDerB64": "MCowBQYDK2VwAyEAMkhLbgMookx2ezQeQCZPjKW3ltC8gS5l10TvroZRnd4=",
+  "keyId": "dbb0c64c65385d8483d51a63e7c2019d11c2bf616d255c27c0f80daffb036f36",
   "payload": {
     "file": "payload.catalog.json",
-    "sha256": "a2588c51381553b3769c4f85e9aead550bae25250d5c8c47159c340603d0064c",
-    "bytes": 251,
+    "sha256": "3231f8313148f04dc1c67835a521bff9e5acc743c59ad0011b981b34cd7a4cf7",
+    "bytes": 3221,
     "sigFile": "payload.catalog.json.sig",
     "expected": "verify=true"
   },

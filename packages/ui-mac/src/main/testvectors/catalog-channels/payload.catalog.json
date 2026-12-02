@@ -1,15 +1,104 @@
 {
-  "version": "9.9.9",
-  "entries": [
+  "generatedAt": "2026-07-13T00:00:00.000Z",
+  "kernelRevision": 4,
+  "packages": [
     {
       "id": "skill:vector-demo",
-      "type": "skill",
-      "name": "vector-demo",
-      "version": "1.0.0",
-      "installSpec": {
-        "kind": "skill",
-        "source": "remote"
-      }
+      "manifest": {
+        "defaults": {},
+        "description": "Vector demo skill",
+        "diagnostics": [],
+        "entries": [
+          {
+            "dependencies": [],
+            "directory": "skills/vector-demo",
+            "display": {
+              "shortDescription": "Vector demo skill"
+            },
+            "id": "skill:skills/vector-demo/SKILL.md",
+            "instruction": [
+              "---\nname: vector-demo\ndescription: Vector demo skill\n---\nHello\n"
+            ],
+            "invocation": {
+              "allowedTools": [],
+              "argumentSyntax": "claude",
+              "arguments": [],
+              "deniedTools": [],
+              "fork": false,
+              "implicitInvocation": true,
+              "paths": [],
+              "preloadSkills": [],
+              "userInvocable": true
+            },
+            "kind": "skill",
+            "mcpDependencies": [],
+            "sourceName": "vector-demo",
+            "sourcePath": "skills/vector-demo/SKILL.md"
+          }
+        ],
+        "id": "skill:vector-demo",
+        "materialization": "copy",
+        "name": "vector-demo",
+        "options": {},
+        "ownership": {
+          "authored": "codepuppy",
+          "curated": false,
+          "distributed": "codepuppy",
+          "supportTier": "first-party"
+        },
+        "provider": "claude-code",
+        "requires": {
+          "kernelRevision": 1
+        },
+        "risk": {
+          "hostCode": false
+        },
+        "schema": "codepuppy.plugin-package.v2",
+        "secrets": [],
+        "source": {
+          "kind": "listing",
+          "locator": "https://codepuppy.cn/catalog/v2/#skill:vector-demo"
+        },
+        "tree": [
+          {
+            "kind": "directory",
+            "mode": 493,
+            "path": "skills"
+          },
+          {
+            "kind": "directory",
+            "mode": 493,
+            "path": "skills/vector-demo"
+          },
+          {
+            "bytes": 63,
+            "digest": "sha256:36034ac4bf9a6f9ab3d2ad2b79ab47603223bb64a000ea9c1e18ebaab563033d",
+            "kind": "file",
+            "mode": 420,
+            "path": "skills/vector-demo/SKILL.md"
+          },
+          {
+            "kind": "directory",
+            "mode": 493,
+            "path": "sources"
+          },
+          {
+            "bytes": 192,
+            "digest": "sha256:04b84bdee8f9822a6fbcdf536a732ad6a9378b6d16e55601515ca7e27a91599c",
+            "kind": "file",
+            "mode": 420,
+            "path": "sources/skill.vector-demo.json"
+          }
+        ],
+        "treeDigest": "sha256:6d2ad6e6710d28baaee9fe5047bfd329f1e93a4787aaaf17e3421dce7e9da09d",
+        "version": "1.0.0"
+      },
+      "minKernelRevision": 1,
+      "payloadBytes": 543,
+      "payloadSha256": "sha256:08a2bfc02dd30710308aa572dcff9f5089aa7c054a001dbb23663d926490849e",
+      "payloadUrl": "https://codepuppy.cn/catalog/v2/packages/skill.vector-demo/08a2bfc02dd30710308aa572dcff9f5089aa7c054a001dbb23663d926490849e.zip"
     }
-  ]
+  ],
+  "schema": "codepuppy.plugin-catalog.v2",
+  "version": "9.9.9"
 }

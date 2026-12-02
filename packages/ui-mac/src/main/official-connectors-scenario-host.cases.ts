@@ -26,7 +26,8 @@ const GROUPS = {
     "desktop SQLite package without a DSN keeps an engine-visible definition across restarts and loads once the DSN is saved",
     "desktop official install and credential replacement do not publish a reserved remote name",
     "prepared journal crash recovery removes only uncommitted official versions",
-    "actual Node >=22.5, HOME/workspace exclusion, protected cwd and template tampering are enforced",
+    "HOME/workspace exclusion, protected cwd and template tampering are enforced",
+    "dbhub-readonly-v2 renders the package bundle on the fork's Node; a v1 recipe or a generation without launchers has no command",
     "package-owned encrypted token replacement retires the old version and a failed ledger commit preserves the current value",
   ],
   "runtime-add": [

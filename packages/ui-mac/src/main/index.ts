@@ -128,6 +128,7 @@ import { sweepLegacyCloudMcpAuthEntry } from "./cloud-mcp-auth-sweep"
 import { factorySkillSources, reconcileFactorySkills, setFactorySkillDirsForFork } from "./factory-skills"
 import { runGlobalEcosystemGate } from "./ecosystem-gate"
 import { enableProxy, applyAuthEnv, ensureFreshToken, getAuthRenewalTiming, getAuthState, getTokenGeneration, initAuthEnv, isStoredTokenExpired, logout as authLogout, getArchiveAccessToken, getAuthIdentityTag, markTokenGenerationApplied, probeStoredAuthDecryption, setAuthDeps, setAuthMode, startAuth } from "./codepuppy-auth"
+import { resetWalletSession } from "./wallet-window"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
 import { createChatArchiveUploader } from "./chat-archive-uploader"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
@@ -867,6 +868,7 @@ const main = Effect.gen(function* () {
     // ⇒ needs-structural,codepuppy-auth 自己请求 credential-change 重启并等它确认。
     // DESIGN-stored-credentials-fence §4.3 T2:写盘与回读摘要都通过之后把整表推给当前 sidecar(引擎进程只从这张表读凭据)。
     applyCredentials: () => applyPlatformCredentialsHot(app.getPath("userData"), process.env, forkedSecretNames(), pushCredentialsToSidecar),
+    onIdentityChanged: resetWalletSession,
     onChanged: () => {
       authScheduler?.rearm("auth-change")
       // `#1387`:违规词表只在启动同步一次 + 每 15 分钟一次,而冷启动那一次常常跑在令牌换好

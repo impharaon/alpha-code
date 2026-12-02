@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { releaseFixture, MANIFEST_ASSET } from "../../test-component/release-fixture"
-import { releaseCutReceipt, verifiedAssetNames } from "../../scripts/release-cut"
+import { releaseCutReceipt, releaseOwnedName, verifiedAssetNames } from "../../scripts/release-cut"
 import { parseReleaseVersion } from "../../scripts/release-version"
 
 const REPO = "impharaon/alpha-code"
@@ -83,5 +83,20 @@ describe("release:cut handed-over commands", () => {
 
   test("a prerelease version on prod ⇒ release-version-channel before any command exists", () => {
     expect(codeOf(() => releaseCutReceipt({ ...base, version: parseReleaseVersion("0.3.1-beta.1"), channel: "prod" }))).toBe("release-version-channel")
+  })
+})
+
+describe("release:cut owned checkout name", () => {
+  const base = { channel: "prod" as const, version: parseReleaseVersion("0.3.0"), repo: REPO }
+  test("same trunk commit ⇒ same checkout (a rerun reuses it and its sealed artifacts)", () => {
+    const at = { ...base, targetCommit: "a".repeat(40) }
+    expect(releaseOwnedName(at)).toBe(releaseOwnedName(at))
+    expect(releaseOwnedName(at)).toBe(`release-prod-0.3.0-${"a".repeat(12)}-impharaon-alpha-code`)
+  })
+  test("origin/alpha advanced (e.g. release:prep merged) ⇒ a fresh checkout, never the stale one", () => {
+    expect(releaseOwnedName({ ...base, targetCommit: "a".repeat(40) })).not.toBe(releaseOwnedName({ ...base, targetCommit: "b".repeat(40) }))
+  })
+  test("a target that is not a full commit id is refused", () => {
+    expect(codeOf(() => releaseOwnedName({ ...base, targetCommit: "origin/alpha" }))).toBe("release-source-git")
   })
 })

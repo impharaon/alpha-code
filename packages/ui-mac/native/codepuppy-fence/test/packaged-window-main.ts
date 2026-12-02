@@ -49,7 +49,11 @@ import { unattendedRuns } from "../../../src/main/codepuppy-unattended"
 import { parseUnattendedAck } from "../../../src/main/codepuppy-sidecar-messages"
 import type { WriteApprovalKind } from "../../../src/shared/directory-write-approval"
 // R-06:wire 形状只认 sidecar 的协议属主 —— 修订字段改了而这里没跟,PR typecheck 即红。
-import type { FenceRevisionAck, FenceRevisionCommand, SidecarControlMessage } from "../../../src/main/sidecar-protocol"
+import type { FenceRevisionAck, FenceRevisionCommand, SidecarControlMessage, SidecarMessage } from "../../../src/main/sidecar-protocol"
+
+/** Every FenceRevisionAck variant: adding one without listing it here fails `satisfies` (tsconfig.cases.json). */
+const FENCE_REVISION_REPLIES = { "fence-revision-ack": true, "fence-revision-failed": true } as const satisfies Record<FenceRevisionAck["type"], true>
+const isFenceRevisionReply = (message: SidecarMessage): message is FenceRevisionAck => Object.hasOwn(FENCE_REVISION_REPLIES, message.type)
 import { dict } from "../../../src/renderer/i18n/zh"
 import { credentialLayout } from "../../../src/main/codepuppy-secret-files"
 const root = process.env.CODEPUPPY_WINDOW_RUN!
@@ -409,8 +413,8 @@ async function run() {
         }
         post(message, ports)
       }
-      engine.on("message", (message: FenceRevisionAck | { type?: unknown }) => {
-        if (message.type === "fence-revision-ack" || message.type === "fence-revision-failed") record("revision-reply", { ...message })
+      engine.on("message", (message: SidecarMessage) => {
+        if (isFenceRevisionReply(message)) record("revision-reply", { ...message })
       })
       engine.on("exit", (code) => record("engine-exit", { code }))
       return engine

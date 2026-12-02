@@ -19,7 +19,7 @@ import { dirname, join, resolve } from "node:path"
 import { FEED_PREFIX, verifyReleaseManifestBytes, type ReleaseChannel } from "../src/main/release-manifest"
 import { packagedApp, run, withCleanTree } from "./packaging-gate"
 import { verifyReleasePreparation } from "./release-prep"
-import { RELEASE_SOURCE_COMMIT_ENV } from "./release-source"
+import { RELEASE_SOURCE_COMMIT_ENV, assertReleaseSource } from "./release-source"
 import { ReleaseError, assertReleaseVersionChannel, parseReleaseVersion, type ReleaseVersion } from "./release-version"
 import { MANIFEST_ASSET, arm64Dmg, assertReleaseRepo, macFeedMismatch, parseReleaseCli, runReleaseCli } from "./release-verify"
 
@@ -61,15 +61,23 @@ export async function cutDesktopRelease(input: { repoRoot: string; version: stri
   }
 
   git(input.repoRoot, "fetch", "origin", "alpha")
-  const ownedName = `release-${channel}-${version}-${repo}`.replace(/[^A-Za-z0-9._-]/g, "-")
-  const bootstrap = spawnSync("bash", ["scripts/worktree-bootstrap.sh", ownedName, "--detach", "--base", "origin/alpha"], { cwd: input.repoRoot, stdio: "inherit" })
+  // The owned checkout is named for the trunk commit it builds: a rerun after origin/alpha advanced (say, once the
+  // release:prep change merged) gets a fresh checkout instead of reusing a stale, unprepared one; a rerun at the same
+  // commit reuses it and, once sealed, returns the verified artifacts.
+  const targetCommit = git(input.repoRoot, "rev-parse", "origin/alpha^{commit}")
+  const ownedName = releaseOwnedName({ channel, version, targetCommit, repo })
+  const bootstrap = spawnSync("bash", ["scripts/worktree-bootstrap.sh", ownedName, "--detach", "--base", targetCommit], { cwd: input.repoRoot, stdio: "inherit" })
   if (bootstrap.status !== 0) throw new ReleaseError("release-source-bootstrap", `worktree-bootstrap.sh ${ownedName} exited ${bootstrap.status ?? bootstrap.signal}`)
   const mainCheckout = dirname(resolve(input.repoRoot, git(input.repoRoot, "rev-parse", "--path-format=absolute", "--git-common-dir")))
   const worktree = join(mainCheckout, ".worktrees", ownedName)
   const ui = join(worktree, "packages/ui-mac")
   const sourceCommit = git(worktree, "rev-parse", "HEAD")
+  if (sourceCommit !== targetCommit)
+    throw new ReleaseError("release-source-changed", `${worktree} is at ${sourceCommit}, not the origin/alpha commit ${targetCommit} it is named for`)
   const dirty = git(worktree, "status", "--porcelain", "--untracked-files=all")
   if (dirty) throw new ReleaseError("release-source-dirty", `bootstrap left ${worktree} modified (install or native prepare changed tracked files):\n${dirty}`)
+  // Every channel, dev included (beforePack and manifest produce skip dev): the source is clean, frozen and on trunk.
+  assertReleaseSource(worktree, sourceCommit)
   await verifyReleasePreparation({ repoRoot: worktree, version })
 
   const artifactDirectory = join(input.repoRoot, "artifacts", "release", ownedName)
@@ -100,6 +108,7 @@ export async function cutDesktopRelease(input: { repoRoot: string; version: stri
   } catch (error) {
     throw new ReleaseError("release-cut-step", error instanceof Error ? error.message : String(error))
   }
+  assertReleaseSource(worktree, sourceCommit) // the build and package steps left the frozen source untouched
   const app = packagedApp(ui)
   if (!app) throw new ReleaseError("release-assets-incomplete", "package:mac produced no .app under dist/")
   step(["xcrun", "stapler", "validate", app])
@@ -121,6 +130,12 @@ export async function cutDesktopRelease(input: { repoRoot: string; version: stri
   const receipt = releaseCutReceipt({ repoRoot: input.repoRoot, version, repo, channel, sourceCommit, artifactDirectory, assets })
   writeFileSync(join(artifactDirectory, RECEIPT), JSON.stringify(receipt, null, 2) + "\n")
   return receipt
+}
+
+/** The owned checkout and artifact directory of one cut: channel, version, the trunk commit it builds, repository. */
+export function releaseOwnedName(input: { channel: ReleaseChannel; version: ReleaseVersion; targetCommit: string; repo: string }): string {
+  if (!/^[0-9a-f]{40}$/.test(input.targetCommit)) throw new ReleaseError("release-source-git", `origin/alpha resolved to ${JSON.stringify(input.targetCommit)}, not a commit`)
+  return `release-${input.channel}-${input.version}-${input.targetCommit.slice(0, 12)}-${input.repo}`.replace(/[^A-Za-z0-9._-]/g, "-")
 }
 
 /**

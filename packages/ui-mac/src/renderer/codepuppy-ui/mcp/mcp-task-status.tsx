@@ -1,10 +1,11 @@
 import { For, Show } from "solid-js"
 import { mcpTaskCardView, type McpTaskCardInput } from "../../../shared/mcp-extension-views"
+import { t } from "../../i18n"
 import "./mcp-extensions.css"
 
 /** `#mcp-task-card`: background task progress inside the original tool card; the composer stays usable. */
 export function McpTaskStatus(props: { task: McpTaskCardInput; onCancel: () => void; onOpenArtifact?: (uri: string) => void }) {
-  const view = () => mcpTaskCardView(props.task)
+  const view = () => mcpTaskCardView(props.task, t)
   return (
     <div class="a-mcp-task" data-component="mcp-task-card" aria-live="polite">
       <div>{view().label}<Show when={view().detail}>{(detail) => <span> · {detail()}</span>}</Show></div>

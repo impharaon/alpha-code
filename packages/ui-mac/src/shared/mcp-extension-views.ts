@@ -1,7 +1,19 @@
 import type { McpViewState } from "./mcp-app"
 
 // MCP 2026 spec 体验约定 / design §4.9: pure view-models for the three UI increments.
-// Copy is plain user language; no protocol or security terms reach the user.
+// Copy is plain user language (dictionary keys under `codepuppy.mcp.*`); no protocol or security terms reach the user.
+
+export type McpTextKey =
+  | "codepuppy.mcp.consent.titleOne" | "codepuppy.mcp.consent.titleMany" | "codepuppy.mcp.consent.titleUpdated"
+  | "codepuppy.mcp.consent.allow" | "codepuppy.mcp.consent.allowUpdate" | "codepuppy.mcp.consent.notNow"
+  | "codepuppy.mcp.consent.showChanges" | "codepuppy.mcp.consent.hideChanges"
+  | "codepuppy.mcp.consent.changeAdded" | "codepuppy.mcp.consent.changeChanged" | "codepuppy.mcp.consent.changeRemoved"
+  | "codepuppy.mcp.task.done" | "codepuppy.mcp.task.failed" | "codepuppy.mcp.task.cancelled" | "codepuppy.mcp.task.cancelling"
+  | "codepuppy.mcp.task.needsInput" | "codepuppy.mcp.task.reconnecting" | "codepuppy.mcp.task.needsSignIn"
+  | "codepuppy.mcp.task.working" | "codepuppy.mcp.task.progress" | "codepuppy.mcp.task.cancel"
+  | "codepuppy.mcp.rail.closeView" | "codepuppy.mcp.rail.gotIt" | "codepuppy.mcp.rail.linkBlocked" | "codepuppy.mcp.rail.requestBlocked"
+/** The renderer passes its `t`; the view-models stay pure and locale-agnostic. */
+export type McpText = (key: McpTextKey, params?: Record<string, string | number>) => string
 
 export type SkillConsentItem = { name: string; description?: string }
 export type SkillChange = { kind: "added" | "changed" | "removed"; text: string }
@@ -18,22 +30,29 @@ export type SkillConsentBarView = {
   rootText?: string
 }
 
-const CHANGE_LABEL: Record<SkillChange["kind"], string> = { added: "新增", changed: "调整", removed: "移除" }
+const CHANGE_LABEL: Record<SkillChange["kind"], McpTextKey> = {
+  added: "codepuppy.mcp.consent.changeAdded",
+  changed: "codepuppy.mcp.consent.changeChanged",
+  removed: "codepuppy.mcp.consent.changeRemoved",
+}
 
-export function skillConsentBarView(input: SkillConsentBarInput): SkillConsentBarView {
-  const secondary = { label: "暂不使用", decision: "not-now" as const }
+export function skillConsentBarView(input: SkillConsentBarInput, text: McpText): SkillConsentBarView {
+  const secondary = { label: text("codepuppy.mcp.consent.notNow"), decision: "not-now" as const }
   if (input.kind === "first") {
-    return { title: `允许使用来自「${input.serverName}」的 ${input.skills.length} 项技能？`, items: input.skills, primary: { label: "允许", decision: "allow" }, secondary }
+    const title = input.skills.length === 1
+      ? text("codepuppy.mcp.consent.titleOne", { server: input.serverName })
+      : text("codepuppy.mcp.consent.titleMany", { server: input.serverName, count: input.skills.length })
+    return { title, items: input.skills, primary: { label: text("codepuppy.mcp.consent.allow"), decision: "allow" }, secondary }
   }
-  // The update bar is collapsed by default; "允许更新" is always one click and never requires viewing changes first.
+  // The update bar is collapsed by default; "Allow update" is always one click and never requires viewing changes first.
   return {
-    title: `「${input.skill.name}」内容已更新，需重新允许`,
+    title: text("codepuppy.mcp.consent.titleUpdated", { skill: input.skill.name }),
     items: [input.skill],
-    primary: { label: "允许更新", decision: "allow" },
+    primary: { label: text("codepuppy.mcp.consent.allowUpdate"), decision: "allow" },
     secondary,
-    toggle: { label: input.expanded ? "收起改动" : "查看改动", expanded: input.expanded },
+    toggle: { label: text(input.expanded ? "codepuppy.mcp.consent.hideChanges" : "codepuppy.mcp.consent.showChanges"), expanded: input.expanded },
     ...(input.expanded ? {
-      changes: input.changes.map((change) => ({ label: CHANGE_LABEL[change.kind], text: change.text })),
+      changes: input.changes.map((change) => ({ label: text(CHANGE_LABEL[change.kind]), text: change.text })),
       ...(input.rootText ? { rootText: input.rootText.current } : {}),
     } : {}),
   }
@@ -67,23 +86,23 @@ export function mcpTaskPercent(progress: McpTaskCardInput["progress"]): number |
   return Math.floor((completed / total) * 100)
 }
 
-export function mcpTaskCardView(input: McpTaskCardInput): McpTaskCardView {
-  if (input.status === "completed") return { label: "已完成", busy: false, resultSummary: input.resultSummary, artifacts: input.artifacts }
-  if (input.status === "failed") return { label: "未能完成", detail: input.statusMessage, busy: false }
-  if (input.status === "cancelled") return { label: "已取消", busy: false }
+export function mcpTaskCardView(input: McpTaskCardInput, text: McpText): McpTaskCardView {
+  if (input.status === "completed") return { label: text("codepuppy.mcp.task.done"), busy: false, resultSummary: input.resultSummary, artifacts: input.artifacts }
+  if (input.status === "failed") return { label: text("codepuppy.mcp.task.failed"), detail: input.statusMessage, busy: false }
+  if (input.status === "cancelled") return { label: text("codepuppy.mcp.task.cancelled"), busy: false }
   const percent = mcpTaskPercent(input.progress)
-  const label = input.cancelRequested ? "正在取消…"
-    : input.status === "input_required" ? "等待你补充信息"
-      : input.transport === "reconnecting" ? "正在重新连接…"
-        : input.transport === "needs-auth" ? "需要重新登录该服务"
-          : percent === undefined ? "正在后台处理…" : `进度 ${percent}%`
+  const label = input.cancelRequested ? text("codepuppy.mcp.task.cancelling")
+    : input.status === "input_required" ? text("codepuppy.mcp.task.needsInput")
+      : input.transport === "reconnecting" ? text("codepuppy.mcp.task.reconnecting")
+        : input.transport === "needs-auth" ? text("codepuppy.mcp.task.needsSignIn")
+          : percent === undefined ? text("codepuppy.mcp.task.working") : text("codepuppy.mcp.task.progress", { percent })
   return {
     label,
     detail: input.statusMessage,
     percent,
     busy: true,
     // Cancel stays visible but disabled until the server reports a final state.
-    cancel: { label: input.cancelRequested ? "正在取消…" : "取消", disabled: input.cancelRequested },
+    cancel: { label: text(input.cancelRequested ? "codepuppy.mcp.task.cancelling" : "codepuppy.mcp.task.cancel"), disabled: input.cancelRequested },
   }
 }
 
@@ -94,17 +113,17 @@ export type McpAppRailView = {
   notice?: { text: string; actions: { label: string; action: "dismiss-notice" | "close" }[] }
 }
 
-const NOTICE_TEXT: Record<NonNullable<McpViewState["notice"]>["reason"], string> = {
-  "external-link-blocked": "已阻止打开外部链接",
-  "request-denied": "已阻止该视图访问未允许的地址",
+const NOTICE_TEXT: Record<NonNullable<McpViewState["notice"]>["reason"], McpTextKey> = {
+  "external-link-blocked": "codepuppy.mcp.rail.linkBlocked",
+  "request-denied": "codepuppy.mcp.rail.requestBlocked",
 }
 
 /** The notice never echoes the blocked address (it can carry private query parameters). */
-export function mcpAppRailView(view: McpViewState): McpAppRailView {
+export function mcpAppRailView(view: McpViewState, text: McpText): McpAppRailView {
   return {
     title: view.title,
     serverName: view.serverName,
     open: view.status === "open",
-    ...(view.notice ? { notice: { text: NOTICE_TEXT[view.notice.reason], actions: [{ label: "知道了", action: "dismiss-notice" }, { label: "关闭视图", action: "close" }] } } : {}),
+    ...(view.notice ? { notice: { text: text(NOTICE_TEXT[view.notice.reason]), actions: [{ label: text("codepuppy.mcp.rail.gotIt"), action: "dismiss-notice" }, { label: text("codepuppy.mcp.rail.closeView"), action: "close" }] } } : {}),
   }
 }

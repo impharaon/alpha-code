@@ -1,5 +1,6 @@
 import { createSignal, For, Show } from "solid-js"
 import { skillConsentBarView, type SkillChange, type SkillConsentItem } from "../../../shared/mcp-extension-views"
+import { t } from "../../i18n"
 import "./mcp-extensions.css"
 
 /** `#mcp-skill-consent` / `#mcp-skill-consent-updated`: one inline bar, no modal and no second confirmation. */
@@ -12,8 +13,8 @@ export function McpSkillConsentBar(props: {
 }) {
   const [expanded, setExpanded] = createSignal(false)
   const view = () => props.update
-    ? skillConsentBarView({ kind: "updated", serverName: props.serverName, skill: props.skills[0] ?? { name: props.serverName }, changes: props.update.changes, rootText: props.update.rootText, expanded: expanded() })
-    : skillConsentBarView({ kind: "first", serverName: props.serverName, skills: props.skills })
+    ? skillConsentBarView({ kind: "updated", serverName: props.serverName, skill: props.skills[0] ?? { name: props.serverName }, changes: props.update.changes, rootText: props.update.rootText, expanded: expanded() }, t)
+    : skillConsentBarView({ kind: "first", serverName: props.serverName, skills: props.skills }, t)
   return (
     <section class="a-mcp-bar" data-component="mcp-skill-consent" aria-live="polite">
       <strong>{view().title}</strong>

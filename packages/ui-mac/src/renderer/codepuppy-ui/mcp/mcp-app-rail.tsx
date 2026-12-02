@@ -1,6 +1,7 @@
 import { createSignal, onCleanup, onMount, Show } from "solid-js"
 import type { McpViewState } from "../../../shared/mcp-app"
 import { mcpAppRailView } from "../../../shared/mcp-extension-views"
+import { t } from "../../i18n"
 import "./mcp-extensions.css"
 
 /**
@@ -23,13 +24,13 @@ export function McpAppRail(props: { view: McpViewState; onClosed?: () => void })
     report()
     onCleanup(() => { observer.disconnect(); unsubscribe() })
   })
-  const rail = () => mcpAppRailView(view())
+  const rail = () => mcpAppRailView(view(), t)
   return (
     <section class="a-mcp-rail" data-component="mcp-app-rail">
       <header class="a-mcp-rail__top">
         <span class="a-mcp-rail__title">{rail().title}</span>
         <span>{rail().serverName}</span>
-        <button type="button" class="a-swk-btn" onClick={() => void act({ action: "close", viewId: props.view.viewId })}>关闭</button>
+        <button type="button" class="a-swk-btn" onClick={() => void act({ action: "close", viewId: props.view.viewId })}>{t("codepuppy.mcp.rail.close")}</button>
       </header>
       <Show when={rail().notice}>
         {(notice) => (

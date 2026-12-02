@@ -12,6 +12,8 @@ import { Config } from "@opencode/core/config"
 import { Bus } from "@opencode/core/bus"
 import { SkillTool } from "@opencode/core/tool/plugin/skill"
 import { Tool } from "@opencode/core/tool"
+import { Location } from "@opencode/core/location"
+import { tempLocationLayer } from "./fixture/location"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { Image } from "@opencode/core/image"
 import { it } from "./lib/effect"
@@ -58,6 +60,7 @@ describe("SkillTool", () => {
     }).pipe(
       Effect.provide(
         AppNodeBuilder.build(LayerNode.group([Tool.node, skillToolNode, Skill.node, Config.node, Bus.node]), [
+          Location.node.replace(tempLocationLayer), // codepuppy(#1885): SkillTool now builds under Tool's Location (ADR-051)
           Config.node.replace(Config.testLayer()),
           Permission.node.replace(permissionLayer({ assert: () => Effect.die("Blocked skill reached authorization") })),
           Image.node.replace(imagePassthrough),
@@ -115,6 +118,7 @@ describe("SkillTool", () => {
             list: () => Effect.succeed(current),
           })
           const skillToolLayer = AppNodeBuilder.build(LayerNode.group([Tool.node, skillToolNode]), [
+            Location.node.replace(tempLocationLayer), // codepuppy(#1885)
             Permission.node.replace(permission),
             Skill.node.replace(skills),
             Image.node.replace(imagePassthrough),

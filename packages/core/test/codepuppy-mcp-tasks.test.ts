@@ -30,6 +30,7 @@ import { McpTasks } from "@opencode/core/mcp/tasks"
 import { Project } from "@opencode/core/project"
 import { AbsolutePath } from "@opencode/core/schema"
 import { State } from "@opencode/core/state"
+import { registerIntegrationPolicy } from "./fixture/policy"
 
 const STAMP = "2026-12-02T00:00:00Z"
 const head = <S extends McpTasks.TaskStatus>(taskId: string, status: S) => ({ taskId, status, createdAt: STAMP, lastUpdatedAt: STAMP, ttlMs: null, pollIntervalMs: 5 })
@@ -62,9 +63,10 @@ function taskServer(script: Script) {
         })
         protocol.setRequestHandler(
           "tasks/update",
-          { params: z.object({ taskId: z.string(), inputResponses: z.record(z.string(), z.any()) }) },
-          async (params) => {
-            state.updates.push(params.inputResponses as Record<string, ElicitResult>)
+          { params: z.object({ taskId: z.string() }) },
+          // The server SDK lifts `inputResponses` (an MRTR retry field) out of params into ctx.mcpReq.
+          async (_params, ctx) => {
+            state.updates.push((ctx.mcpReq.inputResponses ?? {}) as Record<string, ElicitResult>)
             return {}
           },
         )
@@ -105,6 +107,13 @@ function taskServer(script: Script) {
   )
 }
 
+// Builds the layer in the caller's scope. `Effect.provide(layer)` would close it as soon as the services are read,
+// taking the configured servers and their connections down before the test body runs.
+const inScope =
+  <ROut, E2, RIn>(layer: Layer.Layer<ROut, E2, RIn>) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.flatMap(Layer.build(layer), (context) => Effect.provide(effect, context))
+
 const hostEnvironmentLayer = Layer.effect(
   Environment.Service,
   Effect.gen(function* () {
@@ -120,7 +129,13 @@ function mcpLayer(url: string, published: Published[]) {
   return Layer.effectDiscard(
     Effect.gen(function* () {
       const bus = yield* Bus.Service
-      yield* State.batch(ConfigMcpPlugin.register(bus.subscribe()))
+      const mcp = yield* Mcp.Service
+      yield* State.batch(
+        Effect.gen(function* () {
+          yield* ConfigMcpPlugin.register(bus.subscribe())
+          yield* registerIntegrationPolicy({ mcp, events: bus.subscribe() })
+        }),
+      )
     }),
   ).pipe(
     Layer.provideMerge(Mcp.layer()),
@@ -179,7 +194,7 @@ const run = (script: Script, body: (input: { server: Effect.Success<ReturnType<t
       Effect.gen(function* () {
         const server = yield* taskServer(script)
         const published: Published[] = []
-        const { mcp, forms } = yield* Effect.all({ mcp: Mcp.Service, forms: Form.Service }).pipe(Effect.provide(mcpLayer(server.url, published)))
+        const { mcp, forms } = yield* Effect.all({ mcp: Mcp.Service, forms: Form.Service }).pipe(inScope(mcpLayer(server.url, published)))
         yield* mcp.servers().pipe(
           Effect.map((list) => list.find((item) => item.name === "worker")),
           Effect.filterOrFail((item): item is Mcp.ServerInfo => item !== undefined && item.status.status !== "pending"),

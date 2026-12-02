@@ -773,7 +773,7 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
         if (callerSignal?.aborted) return Effect.fail(toAbortError(callerSignal))
         return request("complete MCP argument", (effectSignal) => {
           const signal = callerSignal ? AbortSignal.any([effectSignal, callerSignal]) : effectSignal
-          return client.complete(parsed.data, { ...catalog, signal }).then((result) => CompleteResultSchema.parse(result))
+          return client.complete(parsed.data, { ...catalog, signal }).then((result) => ({ completion: CompleteResultSchema.parse(result).completion })) // only the completion payload, not envelope _meta
         })
       },
       subscribeResource: (input, callerSignal) =>

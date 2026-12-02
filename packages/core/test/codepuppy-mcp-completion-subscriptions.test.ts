@@ -37,6 +37,7 @@ import { Location } from "@opencode/core/location"
 import { Project } from "@opencode/core/project"
 import { AbsolutePath } from "@opencode/core/schema"
 import { State } from "@opencode/core/state"
+import { registerIntegrationPolicy } from "./fixture/policy"
 import { McpClient } from "@opencode/core/mcp/client"
 import { Mcp } from "@opencode/core/mcp/index"
 import { McpPool } from "@opencode/core/mcp/pool"
@@ -330,7 +331,13 @@ function testMcpLayer(
   return Layer.effectDiscard(
     Effect.gen(function* () {
       const bus = yield* Bus.Service
-      yield* State.batch(ConfigMcpPlugin.register(bus.subscribe()))
+      const mcp = yield* Mcp.Service
+      yield* State.batch(
+        Effect.gen(function* () {
+          yield* ConfigMcpPlugin.register(bus.subscribe())
+          yield* registerIntegrationPolicy({ mcp, events: bus.subscribe() })
+        }),
+      )
     }),
   ).pipe(
     Layer.provideMerge(Mcp.layer()),
@@ -415,6 +422,13 @@ const watchOn = (
   signal?: AbortSignal,
 ) => Mcp.watchResource(input, signal).pipe(Effect.provideService(Mcp.Service, mcp))
 
+// Builds the layer in the caller's scope. `Effect.provide(layer)` would close it as soon as the services are read,
+// taking the configured servers and their connections down before the test body runs.
+const inScope =
+  <ROut, E2, RIn>(layer: Layer.Layer<ROut, E2, RIn>) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.flatMap(Layer.build(layer), (context) => Effect.provide(effect, context))
+
 describe("MCP completion/complete (AC-06 / BR-06)", () => {
   test("completes prompt arguments with context and resource template arguments on modern and legacy connections", async () => {
     for (const era of ["modern", "legacy"] as const) {
@@ -424,7 +438,7 @@ describe("MCP completion/complete (AC-06 / BR-06)", () => {
             const server = yield* loopbackServer({ modern: era === "modern", completions: true })
             const events: Array<{ readonly type: string; readonly data: unknown }> = []
             const mcp = yield* Mcp.Service.pipe(
-              Effect.provide(
+              inScope(
                 testMcpLayer(
                   new ConfigMCP.Remote({
                     type: "remote",
@@ -470,7 +484,7 @@ describe("MCP completion/complete (AC-06 / BR-06)", () => {
           const server = yield* loopbackServer({ modern: true, completions: false })
           const events: Array<{ readonly type: string; readonly data: unknown }> = []
           const mcp = yield* Mcp.Service.pipe(
-            Effect.provide(
+            inScope(
               testMcpLayer(
                 new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol: "2026-07-28" }),
                 events,
@@ -528,7 +542,7 @@ describe("MCP single-resource subscriptions (AC-06 / BR-06 / R1 Optional 2)", ()
           const server = yield* loopbackServer({ modern: true, subscribe: true, listChanged: true })
           const events: Array<{ readonly type: string; readonly data: unknown }> = []
           const mcp = yield* Mcp.Service.pipe(
-            Effect.provide(
+            inScope(
               testMcpLayer(
                 new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol: "2026-07-28" }),
                 events,
@@ -605,7 +619,7 @@ describe("MCP single-resource subscriptions (AC-06 / BR-06 / R1 Optional 2)", ()
           const server = yield* loopbackServer({ modern: true, subscribe: true })
           const events: Array<{ readonly type: string; readonly data: unknown }> = []
           const mcp = yield* Mcp.Service.pipe(
-            Effect.provide(
+            inScope(
               testMcpLayer(
                 new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol: "2026-07-28" }),
                 events,
@@ -676,7 +690,7 @@ describe("MCP single-resource subscriptions (AC-06 / BR-06 / R1 Optional 2)", ()
           const refused = yield* loopbackServer({ modern: true, subscribe: true, maxSubscriptions: 0 })
           const eventsA: Array<{ readonly type: string; readonly data: unknown }> = []
           const mcpA = yield* Mcp.Service.pipe(
-            Effect.provide(
+            inScope(
               testMcpLayer(
                 new ConfigMCP.Remote({ type: "remote", url: refused.url, oauth: false, protocol: "2026-07-28" }),
                 eventsA,
@@ -690,7 +704,7 @@ describe("MCP single-resource subscriptions (AC-06 / BR-06 / R1 Optional 2)", ()
           const unacked = yield* loopbackServer({ modern: true, subscribe: true, rejectUris: ["docs://b"] })
           const eventsB: Array<{ readonly type: string; readonly data: unknown }> = []
           const mcpB = yield* Mcp.Service.pipe(
-            Effect.provide(
+            inScope(
               testMcpLayer(
                 new ConfigMCP.Remote({ type: "remote", url: unacked.url, oauth: false, protocol: "2026-07-28" }),
                 eventsB,
@@ -712,7 +726,7 @@ describe("MCP single-resource subscriptions (AC-06 / BR-06 / R1 Optional 2)", ()
           const server = yield* loopbackServer({ modern: false, subscribe: true })
           const events: Array<{ readonly type: string; readonly data: unknown }> = []
           const mcp = yield* Mcp.Service.pipe(
-            Effect.provide(
+            inScope(
               testMcpLayer(
                 new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol: "legacy" }),
                 events,

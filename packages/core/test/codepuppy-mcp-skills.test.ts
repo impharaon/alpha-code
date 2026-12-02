@@ -39,6 +39,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Skill } from "@opencode/core/skill"
 import { SkillInstructions } from "@opencode/core/skill/instructions"
 import { State } from "@opencode/core/state"
+import { registerIntegrationPolicy } from "./fixture/policy"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { readInitial, readUpdate } from "./lib/instructions"
 
@@ -185,6 +186,13 @@ function skillsServer() {
   )
 }
 
+// Builds the layer in the caller's scope. `Effect.provide(layer)` would close it as soon as the services are read,
+// taking the configured servers and their connections down before the test body runs.
+const inScope =
+  <ROut, E2, RIn>(layer: Layer.Layer<ROut, E2, RIn>) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.flatMap(Layer.build(layer), (context) => Effect.provide(effect, context))
+
 const hostEnvironmentLayer = Layer.effect(
   Environment.Service,
   Effect.gen(function* () {
@@ -199,7 +207,13 @@ function mcpLayer(url: string, bound: { remote?: Skill.Remote }) {
   return Layer.effectDiscard(
     Effect.gen(function* () {
       const bus = yield* Bus.Service
-      yield* State.batch(ConfigMcpPlugin.register(bus.subscribe()))
+      const mcp = yield* Mcp.Service
+      yield* State.batch(
+        Effect.gen(function* () {
+          yield* ConfigMcpPlugin.register(bus.subscribe())
+          yield* registerIntegrationPolicy({ mcp, events: bus.subscribe() })
+        }),
+      )
     }),
   ).pipe(
     Layer.provideMerge(Mcp.layer()),
@@ -262,7 +276,7 @@ const run = (body: (input: { server: Effect.Success<ReturnType<typeof skillsServ
         store.clear()
         const server = yield* skillsServer()
         const bound: { remote?: Skill.Remote } = {}
-        const mcp = yield* Mcp.Service.pipe(Effect.provide(mcpLayer(server.url, bound)))
+        const mcp = yield* Mcp.Service.pipe(inScope(mcpLayer(server.url, bound)))
         yield* settled(mcp)
         if (!bound.remote) throw new Error("the MCP layer did not bind remote skills")
         yield* body({ server, remote: bound.remote })

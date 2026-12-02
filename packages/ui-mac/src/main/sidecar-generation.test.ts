@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import { Deferred, Effect } from "effect"
+import { initializationSettled } from "./initialization"
 import {
   armBootGenerationTerminal,
   createSidecarGenerationState,
@@ -57,7 +58,7 @@ test("#577 冷启动:health 在父 effect 结束后才 resolve,仍必须恰好�
         yield* Deferred.succeed(serverReady, { url: "http://127.0.0.1:0" })
       }).pipe(Effect.forkChild)
       // 与 index.ts 相同:父 fiber 等 serverReady,醒来后到结束没有任何 yield*
-      yield* Deferred.await(serverReady).pipe(Effect.catch(() => Effect.sync(() => {})))
+      yield* initializationSettled(serverReady)
     }),
   )
 

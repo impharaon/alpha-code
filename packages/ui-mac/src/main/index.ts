@@ -61,7 +61,7 @@ import { registerModelsIpcHandlers } from "./models-ipc"
 import { requestCatalogRefresh } from "./catalog-refresher"
 import { registerProviderIpcHandlers } from "./provider-ipc"
 import { setProviderLifecycleDeps } from "./provider-lifecycle"
-import { forwardInitializationFailure } from "./initialization"
+import { forwardInitializationFailure, initializationSettled } from "./initialization"
 import { exportDebugLogs, initCrashReporter, initLogging, serverLogRoots, startNetLog, write as writeLog } from "./logging"
 import { getStore } from "./store"
 import { CLOUD_PENDING_RUNS_KEY } from "./store-keys"
@@ -1517,7 +1517,7 @@ const main = Effect.gen(function* () {
   // spawn that fails before health exists. Awaiting serverReady (not zero-wait) keeps the forked spawn alive to
   // completion; we ignore its failure so the window still opens to surface the connection error,
   // matching the prior behavior.
-  yield* Deferred.await(serverReady).pipe(Effect.catch(() => Effect.sync(() => {})))
+  yield* initializationSettled(serverReady)
 
   // Deep-link stream ownership is attached inside createMainWindow — for this window and for every
   // one the `window.new` menu action creates — so no window can exist unwired. See deep-links.ts.

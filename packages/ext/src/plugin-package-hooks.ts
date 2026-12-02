@@ -22,14 +22,46 @@ import { pluginProcessConfig } from "../../ui-mac/src/shared/plugin-mcp-config"
 import { resolvePackageModel } from "./model-facts"
 import { ASK_AGENT, READONLY_AGENT } from "../../ui-mac/src/shared/permission-tier"
 import { PACKAGE_HOOK_CONTEXT_ID, renderWrapper } from "./context-injection"
-import { mkdtempSync, writeFileSync, chmodSync, rmSync, watchFile, unwatchFile, type Stats } from "node:fs"
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, watch, statSync, existsSync, type FSWatcher, type Stats } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, resolve, isAbsolute } from "node:path"
+import { basename, dirname, join, relative, resolve, isAbsolute, sep } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 
 type Installed = ReturnType<typeof allInstalledPluginPackages>[number]
 type Instruction = ReturnType<typeof import("./plugin-package-skills").allInstalledPluginInstructions>[number]
 type InstructionScope = { item: Instruction; active(): boolean }
+/** Watches `file` (which, like its parent directories, may not exist yet); `notify` runs on every possibly-relevant event. */
+function watchPathEvents(file: string, notify: () => void, onError: (error: unknown) => void): { close(): void } {
+  let closed = false
+  let current: { dir: string; watcher: FSWatcher } | undefined
+  const nearest = () => {
+    let dir = dirname(file)
+    while (!existsSync(dir) || !statSync(dir).isDirectory()) {
+      const up = dirname(dir)
+      if (up === dir) break
+      dir = up
+    }
+    return dir
+  }
+  const bind = () => {
+    const dir = nearest()
+    if (current?.dir === dir) return
+    current?.watcher.close()
+    current = undefined
+    // Next path segment under `dir` that leads to the file; events for other names are irrelevant.
+    const next = relative(dir, file).split(sep)[0]
+    const watcher = watch(dir, { persistent: false }, (_kind, name) => {
+      if (closed || (name !== null && String(name) !== next)) return
+      try { bind() } catch (error) { onError(error) }
+      notify()
+    })
+    watcher.on("error", onError)
+    current = { dir, watcher }
+  }
+  bind()
+  return { close() { closed = true; current?.watcher.close(); current = undefined } }
+}
+
 export type PackageHookRuntime = Awaited<ReturnType<typeof registerPackageHooks>>
 type Contribution = {
   valid(): boolean
@@ -76,7 +108,7 @@ export async function registerPackageHooks(
   const promptEpoch = new Map<string, number>()
   const sessionEpoch = new Map<string, object>()
   const environmentFiles = new Map<string, { lifetime: object; file: string }>()
-  const fileWatches = new Map<string, { lifetime: object; paths: Map<string, (current: Stats, previous: Stats) => void>; pending: Promise<void> }>()
+  const fileWatches = new Map<string, { lifetime: object; paths: Map<string, { close(): void }>; pending: Promise<void> }>()
   const dynamicWatches = new Map<string, Map<string, { paths: string[]; valid(): boolean }>>()
   const configResults = new Map<string, Map<string, { valid(): boolean; result: Promise<HookResult | undefined> }>>()
   const batches = new Map<string, { complete: Set<string>; pending: Map<string, Promise<Contribution[]>> }>()
@@ -171,9 +203,10 @@ export async function registerPackageHooks(
     sessionContexts.delete(sessionID)
     promptContexts.delete(sessionID)
   }
-  const transcriptFor = async (sessionID: string) => {
-    const transcript = join(directory, createHash("sha256").update(sessionID).digest("hex") + ".jsonl")
-    const history = await context.session.context({ sessionID })
+  const transcriptPath = (sessionID: string) => join(directory, createHash("sha256").update(sessionID).digest("hex") + ".jsonl")
+  /** Written only once a handler has passed its filters and is about to receive the path. */
+  const writeTranscript = (sessionID: string, history: Awaited<ReturnType<typeof context.session.context>>) => {
+    const transcript = transcriptPath(sessionID)
     let parent: string | null = null
     const rows = history.flatMap<Record<string, unknown>>((message) => {
       const content =
@@ -234,7 +267,6 @@ export async function registerPackageHooks(
       mode: 0o600,
     })
     chmodSync(transcript, 0o600)
-    return { transcript, history }
   }
   const sourceServer = (installed: Installed, server: string) => installed.description.entries.find(entry =>
     entry.kind === "mcp" && installed.hostNames[entry.id] === server,
@@ -306,14 +338,20 @@ export async function registerPackageHooks(
     const currentSession = await context.session.get({ sessionID })
     let session = currentSession
     while (session.parentID) session = await context.session.get({ sessionID: session.parentID })
-    const { transcript, history } = await transcriptFor(sessionID)
+    const history = await context.session.context({ sessionID })
+    const transcript = transcriptPath(sessionID)
+    let transcripts: Promise<void> | undefined
+    const ensureTranscripts = () => transcripts ??= (async () => {
+      writeTranscript(sessionID, history)
+      if (subagent) writeTranscript(subagent.parentID, await context.session.context({ sessionID: subagent.parentID }))
+    })()
     const child = children.get(sessionID)
     const subagent = ["SubagentStart", "SubagentStop"].includes(event) ? child : undefined
     const agentType = child?.agentType ?? sourceAgentType(call?.agent ?? currentSession.agent)
     const subagentFields = { ...(agentType ? { agent_type: agentType } : {}), ...(child ? { agent_id: sessionID } : {}) }
     const payload = {
       session_id: subagent?.parentID ?? sessionID,
-      transcript_path: subagent ? (await transcriptFor(subagent.parentID)).transcript : transcript,
+      transcript_path: subagent ? transcriptPath(subagent.parentID) : transcript,
       ...(subagent ? { agent_transcript_path: transcript } : {}),
       ...subagentFields,
       cwd: context.location.directory,
@@ -378,6 +416,7 @@ export async function registerPackageHooks(
             if (event === "FileChanged" && !filePaths(sessionID, handler).includes(String(eventFields.file_path))) return
             if (event !== "FileChanged" && !matchesHook(event, handler.hook.matcher, eventFields)) return
             const sourceConfig = processSource(handler.installed, handler.scope)
+            await ensureTranscripts()
             if (handler.hook.type === "prompt") {
               const config = pluginProcessConfig(sourceConfig)
               redact = (text) =>
@@ -605,32 +644,40 @@ export async function registerPackageHooks(
     const state = fileWatches.get(sessionID)
     if (!state) return
     fileWatches.delete(sessionID)
-    for (const [file, listener] of state.paths) unwatchFile(file, listener)
+    for (const watcher of state.paths.values()) watcher.close()
     state.paths.clear()
   }
   const reconcileFileWatches = (sessionID: string) => {
     const lifetime = sessionEpoch.get(sessionID)
     const handlers = handlersFor("FileChanged", sessionID)
     if (!lifetime || departed.has(sessionID) || !handlers.length) { closeFileWatches(sessionID); return }
-    const state = fileWatches.get(sessionID) ?? { lifetime, paths: new Map<string, (current: Stats, previous: Stats) => void>(), pending: Promise.resolve() }
+    const state = fileWatches.get(sessionID) ?? { lifetime, paths: new Map<string, { close(): void }>(), pending: Promise.resolve() }
     fileWatches.set(sessionID, state)
     const dynamic = dynamicWatches.get(sessionID)
     if (dynamic) for (const [id, entry] of dynamic) if (!entry.valid()) dynamic.delete(id)
     const wanted = new Set(handlers.flatMap(handler => filePaths(sessionID, handler)))
-    for (const [file, listener] of state.paths) if (!wanted.has(file)) { unwatchFile(file, listener); state.paths.delete(file) }
+    for (const [file, watcher] of state.paths) if (!wanted.has(file)) { watcher.close(); state.paths.delete(file) }
     for (const file of wanted) {
       if (state.paths.has(file)) continue
-      const listener = (current: Stats, previous: Stats) => {
-        const event = !current.isFile() ? previous.isFile() ? "unlink" : undefined
-          : !previous.isFile() ? "add"
-          : current.mtimeMs !== previous.mtimeMs || current.size !== previous.size || current.ino !== previous.ino ? "change" : undefined
+      const snapshot = () => { try { return statSync(file) } catch { return undefined } }
+      let previous: Stats | undefined = snapshot()
+      const listener = () => {
+        const current = snapshot()
+        const before = previous
+        previous = current
+        const event = !current?.isFile() ? before?.isFile() ? "unlink" : undefined
+          : !before?.isFile() ? "add"
+          : current.mtimeMs !== before.mtimeMs || current.size !== before.size || current.ino !== before.ino ? "change" : undefined
         if (!event) return
         state.pending = state.pending.then(async () => {
           if (fileWatches.get(sessionID) !== state || !state.paths.has(file) || sessionEpoch.get(sessionID) !== lifetime) return
           await run("FileChanged", sessionID, { file_path: file, event })
         }).catch(error => input.log("runtime-failed: package FileChanged: " + String(error)))
       }
-      try { watchFile(file, { interval: 100, persistent: false }, listener); state.paths.set(file, listener) }
+      // Event-driven: watch the nearest existing ancestor directory and rebind downward as missing directories appear.
+      try {
+        state.paths.set(file, watchPathEvents(file, listener, error => input.log("runtime-failed: package file watch: " + String(error))))
+      }
       catch (error) { input.log("runtime-failed: package file watch: " + String(error)) }
     }
   }

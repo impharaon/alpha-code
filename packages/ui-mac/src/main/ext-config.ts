@@ -21,9 +21,7 @@ export { PROVIDER_KEYCHAIN_MARKER, type ProviderKeyKind } from "./engine-config-
 
 // Installers write the ledger and projections. These writes are explicit user configuration edits.
 const userConfigPath = codepuppyJsoncPath
-const providerTargetPath = codepuppyJsoncPath
 export const mcpPluginTargetPath = codepuppyJsoncPath
-export const mcpConfigTruthPath = codepuppyJsoncPath
 // Explicit provider-key replacement still retires plaintext from both current user inputs.
 function providerReadPaths() { return [...new Set([codepuppyJsoncPath(), path.join(engineStoragePaths().config, "opencode.json")])] }
 export type ConfigResult = { ok: true } | { ok: false; reason: string; code?: ProviderAddressRejection }

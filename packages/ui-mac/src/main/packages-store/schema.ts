@@ -109,3 +109,23 @@ CREATE TABLE tx_log (
 );
 PRAGMA user_version = 1;
 `
+
+/**
+ * Ordered additive steps after the version-one schema (OR-DB1). Step i upgrades to version i + 2.
+ * Append only; a concurrent branch's step is rebased behind the newest one, never renumbered by hand.
+ */
+export const PACKAGES_MIGRATIONS: readonly string[] = [
+  // MCP 2026 §4.8: one active consent per remote skill ref; no packages FK so standalone servers need no fake package.
+  `CREATE TABLE IF NOT EXISTS mcp_skill_consents (
+  scope TEXT NOT NULL CHECK (scope IN ('global', 'project')),
+  scope_key TEXT NOT NULL,
+  server_key TEXT NOT NULL,
+  skill_id TEXT NOT NULL,
+  content_sha256 TEXT NOT NULL CHECK (length(content_sha256) = 64 AND content_sha256 NOT GLOB '*[^0-9a-f]*'),
+  granted_at TEXT NOT NULL,
+  PRIMARY KEY (scope, scope_key, server_key, skill_id),
+  CHECK ((scope = 'global' AND scope_key = '') OR (scope = 'project' AND scope_key <> ''))
+);`,
+]
+
+export const PACKAGES_DB_VERSION = 1 + PACKAGES_MIGRATIONS.length

@@ -14,6 +14,7 @@ import { captureFixture, captureStandardFixture, captureWholeFixture } from "../
 import githubRegistry from "../../../test-fixtures/plugin-helper/registry/github-registry-version.json"
 import { convertMcpServerDefinition, convertPluginTree, pluginTreeDigest, type PluginPackageV2 } from "@codepuppy/kernel"
 import { materializePackageTree, recordPackageFiles } from "./trees"
+import { PACKAGES_DB_VERSION, PACKAGES_SCHEMA } from "./schema"
 import { credentialLayout, readCredentialTable } from "../codepuppy-secret-files"
 import { resolveConnectorLeaf } from "@opencode/util/codepuppy-credentials"
 
@@ -60,7 +61,7 @@ test("private WAL database opens with the combined initial schema and never recr
     chmodSync(file, 0o644)
   }
   expect(statSync(f.paths.state).mode & 0o777).toBe(0o700)
-  expect(f.store.read((db) => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(1)
+  expect(f.store.read((db) => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
   expect(f.store.read((db) => db.prepare("PRAGMA synchronous").get()?.synchronous)).toBe(2)
   expect(f.store.read((db) => db.prepare("PRAGMA foreign_keys").get()?.foreign_keys)).toBe(1)
   expect(f.store.read((db) => db.prepare("PRAGMA busy_timeout").get()?.timeout)).toBe(5000)
@@ -430,7 +431,28 @@ test("official connector generations register before creation and GC retains bot
     return { value: undefined, afterCommit: [{ kind: "gc" }] }
   })
   for (const dir of [second.secret, second.config]) expect(existsSync(dir)).toBe(false)
-  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(1)
+  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
+})
+
+test("a new ledger gets every migration step at once; a version-one ledger upgrades in place and keeps its rows", async () => {
+  const f = fixture()
+  expect(f.store.read(db => db.prepare("SELECT name FROM sqlite_master WHERE name = 'mcp_skill_consents'").get()?.name)).toBe("mcp_skill_consents")
+  await f.store.close()
+  const root = mkdtempSync(join(tmpdir(), "packages-store-v1-")); roots.push(root)
+  const paths = layoutPaths(root); mkdirSync(paths.state, { recursive: true })
+  const raw = new DatabaseSync(paths.packagesDb)
+  raw.exec(PACKAGES_SCHEMA)
+  insert(raw)
+  raw.close()
+  const open = () => openPackagesStore({ userDataPath: root, pluginDataHome: join(root, "engine-data"), credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })
+  const upgraded = open(); stores.push(upgraded); upgraded.recover()
+  expect(upgraded.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
+  expect(upgraded.read(db => db.prepare("SELECT name FROM sqlite_master WHERE name = 'mcp_skill_consents'").get()?.name)).toBe("mcp_skill_consents")
+  expect(upgraded.read(db => db.prepare("SELECT package_id FROM packages").all().map(row => row.package_id))).toEqual(["created:sample"])
+  await upgraded.close()
+  // Reopening at the latest version is a no-op, not a second migration.
+  const again = open(); stores.push(again); again.recover()
+  expect(again.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
 })
 
 test("canonical updates replace the component set atomically and collect only the departing content tree", async () => {
@@ -508,7 +530,7 @@ test("recovery reports a snapshot replay failure and still collects orphan stagi
   const orphan = join(f.paths.staging, "orphan")
   mkdirSync(orphan, { recursive: true })
   expect(f.store.recover().warnings).toContainEqual({ action: "runtime-snapshot", detail: "Snapshot cannot be written" })
-  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(1)
+  expect(f.store.read(db => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(PACKAGES_DB_VERSION)
   expect(existsSync(orphan)).toBe(false)
 })
 

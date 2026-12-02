@@ -1639,3 +1639,19 @@ test("safeStorage unavailable keeps login tokens in memory only and restart requ
   initAuthEnv(dataPath)
   expect(getAuthState().status).toBe("logged-out")
 })
+
+describe("wallet window session follows the auth identity", () => {
+  test("logout advances the identity epoch and tells the wallet window owner to drop the previous account's session", async () => {
+    let identityChanges = 0
+    setAuthDeps({
+      getWindow: () => null,
+      respawn: () => {},
+      applyCredentials: () => "applied",
+      onIdentityChanged: () => {
+        identityChanges++
+      },
+    })
+    await logout()
+    expect(identityChanges).toBe(1)
+  })
+})

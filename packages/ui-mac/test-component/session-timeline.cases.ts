@@ -4687,9 +4687,11 @@ describe("#1588 AC3 回合错误卡:五类按错误名与状态码认,标题与�
       expect(card(host).querySelector("b")!.textContent).toBe(stoppedTitle)
       expect(visibleText(host)).not.toContain("会员额度已用完")
       expect(visibleText(host)).not.toContain("将于")
-      expect(visibleText(host)).not.toContain("换模型")
       expect(visibleText(host)).not.toContain("充值")
-      expect(card(host).querySelector("[data-codepuppy-turn-error-actions]")).toBeNull()
+      // 线路停收充值没用,出路只有换模型(额度用完那张卡没有这个按钮,见下面 allowance 用例)。
+      expect(buttons(host).map((button) => button.textContent)).toEqual(["换模型"])
+      buttons(host)[0]!.click()
+      expect(runtime.getIntentLog().turnErrorExits).toEqual(["chooseModel"])
       const details = card(host).querySelector<HTMLDetailsElement>("details[data-codepuppy-dev-details]")!
       expect(details.querySelector("summary")!.textContent).toBe("开发者详情")
       expect(visibleText(host)).not.toContain("APIError")

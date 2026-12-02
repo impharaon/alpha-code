@@ -857,7 +857,9 @@ function TurnErrorActions(props: { cause: TurnErrorCause }) {
     }
   }
   const buttons = createMemo(() => {
-    if (props.cause === "allowance" || props.cause === "routeStopped") return []
+    if (props.cause === "allowance") return []
+    // 线路停收不是额度问题,充值没用;能做的只有换一个模型。
+    if (props.cause === "routeStopped") return [action("codepuppy.timeline.turnErrorChooseModel", intents.chooseModel)]
     if (props.cause === "billing")
       return [
         action("codepuppy.timeline.turnErrorRecharge", intents.recharge),

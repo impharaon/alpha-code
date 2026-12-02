@@ -7640,3 +7640,15 @@ index 8f083f929..331d318a5 100644
    const [local] = splitProps(props, ["size", "variant", "class", "containerClass", "classList", "fit", "children"])
  
    return (
+diff --git a/packages/ui/tsconfig.json b/packages/ui/tsconfig.json
+index 25f6a3dcc..64ae727df 100644
+--- a/packages/ui/tsconfig.json
++++ b/packages/ui/tsconfig.json
+@@ -18,5 +18,6 @@
+     "strict": true,
+     "types": ["vite/client", "bun"]
+   },
+-  "exclude": ["**/*.stories.*", "**/*.mdx"]
++  // script/publish.ts 是上游发布脚本,依赖的 `@opencode-ai/script` 在 OpenCode 2 里已改名,Code Puppy 不发布这个包。
++  "exclude": ["**/*.stories.*", "**/*.mdx", "script/publish.ts"]
+ }

@@ -180,7 +180,7 @@ echo "▶ [3/14] no literal NUL bytes in version-controlled files"
 docs_gate_nul || fail=1
 
 # 串行 [4]:逐包 typecheck 限制同时常驻的编译器内存,完成后再让测试 worker 占用机器。
-echo "▶ [4/14] typecheck (alpha packages: contracts-consumer + ext + ui-mac + plugin + core + schema)"
+echo "▶ [4/14] typecheck (alpha packages: contracts-consumer + ext + ui-mac + plugin + core + schema + frontend app/ui/session-ui/sdk-v1)"
 # REQ-027:flag 必须在 `run` 之后 —— `bun --cwd X run Y` 在 bun 1.3.x 打印 usage 后静默退出 0(不执行脚本)。
 # `#1134`:opencode 也在这里。它是上游包,但 alpha 自有的判据文件(ADR-043 谓词:不在 origin/dev
 # 里 ∧ 自报家门)住在它的 test/ 下,而该包的 tsconfig **不排除** *.test.ts / *.cases.ts ⇒ 那些文件
@@ -197,7 +197,11 @@ if bun run --cwd packages/codepuppy-contracts-consumer typecheck \
   && bun run --cwd packages/ui-mac typecheck \
   && bun run --cwd packages/plugin typecheck \
   && bun run --cwd packages/core typecheck \
-  && bun run --cwd packages/schema typecheck; then
+  && bun run --cwd packages/schema typecheck \
+  && bun run --cwd packages/codepuppy-app typecheck \
+  && bun run --cwd packages/codepuppy-ui typecheck \
+  && bun run --cwd packages/codepuppy-session-ui typecheck \
+  && bun run --cwd packages/codepuppy-sdk-v1 typecheck; then
   echo "    ✓ typecheck"
 else
   echo "    ✗ typecheck failed"; fail=1

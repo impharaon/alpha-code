@@ -155,7 +155,7 @@ beforeEach(() => {
   __resetCodePuppyEnvironmentForTests()
   initCodePuppyEnvironment({ userDataPath: appData + "/userData", isPackaged: true, channel: "prod", appDataDir: appData, env: {} })
   feedFiles = files()
-  manifest = { ...structuredClone(sample), keyId, version, releaseTag: `v${version}` }
+  manifest = { ...structuredClone(sample), keyId, version, releaseTag: `v${version}`, repo: "impharaon/alpha-code" }
   manifest.updater.feeds.forEach((feed) => { feed.version = version })
   signedManifest()
 })
@@ -185,9 +185,9 @@ test("#1753 更新「重启并安装」:quitAndInstall 逐个关窗时,macOS 的
   expect(closeDuringQuitAndInstall?.prevented).toBe(false)
 })
 
-test.each(["impharaon/alpha-code", "jinjunnn/alpha-code"])("签名发行清单:允许已批准的仓库 %s,验签后才下载", async (repo) => {
+test("签名发行清单:允许已批准的仓库,验签后才下载", async () => {
   updateAvailable = true
-  manifest.repo = repo
+  manifest.repo = "impharaon/alpha-code"
   signedManifest()
   const controller = setupAutoUpdater(async () => {})
   expect(await controller.check()).toEqual({ status: "ready", version })
@@ -198,11 +198,12 @@ test.each(["impharaon/alpha-code", "jinjunnn/alpha-code"])("签名发行清单:�
   expect(installs).toBe(1)
 })
 
-test.each(["unsigned", "missing-signature", "tampered", "unknown-key", "beta", "dev", "downgrade", "equal", "foreign-repo", "version-mismatch", "invalid-version", "feed-digest", "feed-size", "feed-url", "missing-files", "manual-only", "blockmap"])(
+test.each(["unsigned", "missing-signature", "tampered", "unknown-key", "beta", "dev", "downgrade", "equal", "foreign-repo", "legacy-repo", "version-mismatch", "invalid-version", "feed-digest", "feed-size", "feed-url", "missing-files", "manual-only", "blockmap"])(
   "签名发行清单拒绝 %s,不下载也不安装", async (bad) => {
     updateAvailable = true
     if (bad === "beta" || bad === "dev") manifest.channel = bad
     if (bad === "foreign-repo") manifest.repo = "foreign/alpha-code"
+    if (bad === "legacy-repo") manifest.repo = "jinjunnn/alpha-code"
     if (bad === "version-mismatch") manifest.version = "0.4.0"
     if (bad === "unknown-key") manifest.keyId = "f".repeat(64)
     if (bad === "downgrade") version = manifest.version = "0.2.6"

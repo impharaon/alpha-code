@@ -18,5 +18,6 @@
     "strict": true,
     "types": ["vite/client", "bun"]
   },
-  "exclude": ["**/*.stories.*", "**/*.mdx"]
+  // script/publish.ts 是上游发布脚本,依赖的 `@opencode-ai/script` 在 OpenCode 2 里已改名,Code Puppy 不发布这个包。
+  "exclude": ["**/*.stories.*", "**/*.mdx", "script/publish.ts"]
 }

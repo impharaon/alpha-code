@@ -248,33 +248,34 @@ describe("machOArchs", () => {
 
 })
 
-describe("生产 electron.vite.config.ts 按目标架构选 node-pty 包", () => {
-  // 子进程加载**生产**配置(env 在模块求值时读),断言 narrower 插件与 externalize 名单给出的包名。
-  function loadNodePtyChoice(env: Record<string, string | undefined>) {
-    const script = `
+describe("生产 main build contract 的目标架构", () => {
+  function loadConfig(arch: string) {
+    return spawnSync(process.execPath, ["-e", `
       const c = (await import(${JSON.stringify(path.join(packageDir, "electron.vite.config.ts"))})).default
-      const p = c.main.plugins.find((x) => x && x.name === "opencode:node-pty-narrower")
-      console.log(JSON.stringify({ narrowed: p.resolveId("@lydell/node-pty"), include: c.main.build.externalizeDeps.include }))
-    `
-    const childEnv = { ...process.env, ...env }
-    if (env[TARGET_ARCH_ENV] === undefined) delete childEnv[TARGET_ARCH_ENV]
-    const r = spawnSync(process.execPath, ["-e", script], { cwd: packageDir, env: childEnv, encoding: "utf8", timeout: 120_000 })
-    expect(r.status, r.stderr).toBe(0)
-    return JSON.parse(r.stdout.trim().split("\n").at(-1)!) as { narrowed: string; include: string[] }
+      const alias = c.main.resolve.alias.find((x) => x.find === "@lydell/node-pty")
+      console.log(JSON.stringify({ narrowed: alias.replacement, external: c.main.build.rollupOptions.external(alias.replacement), automatic: c.main.build.externalizeDeps }))
+    `], { cwd: packageDir, env: { ...process.env, ALPHA_ENV: "prod", [TARGET_ARCH_ENV]: arch }, encoding: "utf8" })
   }
 
-  test(`目标 ${crossArch} ≠ 宿主 ${host} ⇒ 编进产物的是目标架构的包,不是宿主架构的包`, () => {
-    const got = loadNodePtyChoice({ [TARGET_ARCH_ENV]: crossArch })
-    const want = nodePtyPackage(process.platform, crossArch)
-    expect(got.narrowed).toBe(want)
-    expect(got.include).toEqual([want])
-    expect(got.narrowed).not.toBe(`@lydell/node-pty-${process.platform}-${host}`)
-  }, 150_000)
+  test("darwin arm64 uses the shared alias and explicit external set", () => {
+    const result = loadConfig("arm64")
+    expect(result.status, result.stderr).toBe(0)
+    expect(JSON.parse(result.stdout.trim().split("\n").at(-1)!)).toEqual({ narrowed: "@lydell/node-pty-darwin-arm64", external: true, automatic: false })
+  })
 
-  test("未设目标 ⇒ 宿主架构(默认行为不变)", () => {
-    const got = loadNodePtyChoice({ [TARGET_ARCH_ENV]: undefined })
-    expect(got.narrowed).toBe(`@lydell/node-pty-${process.platform}-${host}`)
-  }, 150_000)
+  test("darwin x64 is rejected at configuration loading", () => {
+    const result = loadConfig("x64")
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain("不再出 Intel 包")
+  })
+
+  test("win32 x64 uses the Windows node-pty package", async () => {
+    const { createMainBuildContract, createMainBuildContext } = await import("../../scripts/main-build-contract")
+    const context = createMainBuildContext(packageDir, "production", { ALPHA_ENV: "prod", CODEPUPPY_TARGET_ARCH: process.platform === "win32" ? "x64" : "arm64" })
+    const contract = createMainBuildContract({ context: { ...context, target: { platform: "win32", arch: "x64" } }, entrypoints: { index: "src/main/index.ts" }, outDirectory: "out/main", engine: { kind: "built-engine" } })
+    expect(contract.aliases.find((alias) => alias.find === "@lydell/node-pty")?.replacement).toBe("@lydell/node-pty-win32-x64")
+    expect(contract.external).toContain("@lydell/node-pty-win32-x64")
+  })
 })
 
 describe("生产 electron-builder.config.ts 的 beforePack", () => {

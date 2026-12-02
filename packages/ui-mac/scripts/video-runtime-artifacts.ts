@@ -4,27 +4,13 @@ import { readFile, readdir, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { fileDigest } from "../resources/video-mcp/cache"
 import type { VideoRuntime } from "../resources/video-mcp/runtime"
-import { machOArchs } from "./target-arch"
 import { VIDEO_DECLARATION_ID } from "../src/shared/video-service"
 import licences from "../resources/video-runtime/licenses.json"
 
 type VideoTarget = VideoRuntime["platform"]
 
-export function videoBinaryTarget(data: Uint8Array): VideoTarget | undefined {
-  if (machOArchs(data)?.includes("arm64")) return "darwin-arm64"
-  if (data.length < 64) return undefined
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength)
-  const pe = view.getUint32(60, true)
-  if (
-    data[0] === 0x4d &&
-    data[1] === 0x5a &&
-    pe <= data.length - 6 &&
-    view.getUint32(pe, true) === 0x00004550 &&
-    view.getUint16(pe + 4, true) === 0x8664
-  )
-    return "win32-x64"
-  return undefined
-}
+export { videoBinaryTarget } from "../src/shared/binary-target"
+import { videoBinaryTarget } from "../src/shared/binary-target"
 
 export async function checkVideoRuntime(directory: string, target: VideoTarget) {
   const manifest = JSON.parse(await readFile(path.join(directory, "runtime.json"), "utf8")) as {

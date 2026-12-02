@@ -26,110 +26,27 @@
 // 删掉本文件会失去什么:发版漏抬副本这件事重新只由两条硬编码断言兜着(它们只认今天这两个
 // 文件名),bun.lock 那一处回到零覆盖,而 ui-mac 整包地板(3000)吸收得掉本文件的全部条数。
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, relative, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { afterAll, describe, expect, test } from "bun:test"
+// R-08:枚举本体住在发版脚本里,release:prep 同步的就是本闸判的这同一组副本(一份真源,不抄两份)。
+import {
+  CONSUMER_PIN_DIR,
+  SHIPPED_VERSION_FILE,
+  consumerPinFiles,
+  driftingSites,
+  shippedVersion,
+  versionSites,
+} from "../../scripts/release-version"
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..", "..", "..")
-
-/** 出货版本的**唯一真源**。 */
-const SHIPPED_VERSION_FILE = "packages/ui-mac/package.json"
-
-/** alpha 自己写的 consumer-pin 夹具目录(vendored 的那些属于 producer,由哈希锁管,不在此列)。 */
-const CONSUMER_PIN_DIR = "packages/codepuppy-contracts-consumer/fixtures/consumers"
 
 /** 今天已知的两份 pin。枚举退化成零命中时,这两条会当场红 —— 空输出不是结论。 */
 const KNOWN_CONSUMER_PINS = [
   "packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-640/ledger-page.json",
   "packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-1556/model-catalog-v3.json",
 ]
-
-/**
- * bun.lock 里 `packages/ui-mac` 工作区那一格的 version。
- *
- * 刻意**不**去解析整个 lockfile:它不是 JSON(实测 `JSON.parse` 与 `Bun.file().json()` 双双
- * SyntaxError),自己写一个 JSONC 替身正是本仓点名过的「手写别人文法的替身」。这里只在
- * `"packages/ui-mac"` 这个锚上取一格,并要求它**恰好命中一次**:命中 0 次或多次 = bun 改了
- * lockfile 形状 ⇒ 本闸判「量不出来」(抛错、红),而不是安静地判绿。
- */
-const LOCK_UI_MAC_VERSION = /"packages\/ui-mac"\s*:\s*\{\s*"name"\s*:\s*"ui-mac"\s*,\s*"version"\s*:\s*"([^"]*)"/g
-
-export type VersionSite = {
-  /** 仓库相对路径 + 该文件里的哪一格。 */
-  where: string
-  /** 那一格今天写着的版本。 */
-  declared: string
-  /** 漂移时给人的改法(bun.lock 由 bun 自己写,不许手改)。 */
-  howToFix: string
-}
-
-function shippedVersion(root: string): string {
-  const pkg = JSON.parse(readFileSync(join(root, SHIPPED_VERSION_FILE), "utf8"))
-  if (typeof pkg.version !== "string" || pkg.version.length === 0) {
-    throw new Error(`${SHIPPED_VERSION_FILE} 没有可用的 version —— 出货版本真源坏了,本闸无法测量`)
-  }
-  return pkg.version
-}
-
-/** 递归列出 consumer-pin 目录下的全部 *.json(仓库相对路径,排序后返回)。 */
-export function consumerPinFiles(root: string): string[] {
-  const base = join(root, CONSUMER_PIN_DIR)
-  if (!existsSync(base)) throw new Error(`consumer-pin 目录不存在:${CONSUMER_PIN_DIR} —— 本闸无法测量`)
-  const found: string[] = []
-  const walk = (dir: string) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name)
-      if (entry.isDirectory()) walk(full)
-      else if (entry.name.endsWith(".json")) found.push(relative(root, full))
-    }
-  }
-  walk(base)
-  return found.sort()
-}
-
-/**
- * 仓内**每一处**抄了出货版本的地方。默认拒:pin 夹具的形状不认识就抛错(红),
- * 不许靠「少写一个字段」从枚举里滑出去。
- */
-export function versionSites(root: string): VersionSite[] {
-  const sites: VersionSite[] = []
-
-  for (const path of consumerPinFiles(root)) {
-    const pin = JSON.parse(readFileSync(join(root, path), "utf8"))
-    if (pin.consumer !== "alpha-code") {
-      throw new Error(`${path} 的 consumer 不是 "alpha-code"(实为 ${JSON.stringify(pin.consumer)}) —— 本闸只知道怎么给 alpha-code 的 pin 定版本,遇到新消费方请先决定它钉谁的版本`)
-    }
-    if (typeof pin.consumer_version !== "string" || pin.consumer_version.length === 0) {
-      throw new Error(`${path} 缺少 consumer_version —— consumer-pin 夹具必须声明它钉住的出货版本(alpha-platform 的 cutover gate 读这一格)`)
-    }
-    sites.push({
-      where: `${path}  →  consumer_version`,
-      declared: pin.consumer_version,
-      howToFix: `把 ${path} 的 "consumer_version" 改成出货版本`,
-    })
-  }
-
-  const lock = readFileSync(join(root, "bun.lock"), "utf8")
-  LOCK_UI_MAC_VERSION.lastIndex = 0
-  const lockMatches = [...lock.matchAll(LOCK_UI_MAC_VERSION)]
-  if (lockMatches.length !== 1) {
-    throw new Error(`bun.lock 里 "packages/ui-mac" 工作区的 version 锚命中 ${lockMatches.length} 次(应为 1)—— lockfile 形状变了,本闸这次量不出来,请先修本闸再判绿`)
-  }
-  sites.push({
-    where: 'bun.lock  →  workspaces["packages/ui-mac"].version',
-    declared: lockMatches[0]![1]!,
-    howToFix: "在仓根跑一次 `bun install`,让 bun 自己把 lockfile 写回(禁止手改 lockfile)",
-  })
-
-  return sites
-}
-
-/** 与出货版本不一致的那些格子。空数组 = 没有漂移。 */
-export function driftingSites(root: string): VersionSite[] {
-  const shipped = shippedVersion(root)
-  return versionSites(root).filter((site) => site.declared !== shipped)
-}
 
 function driftReport(root: string): string {
   const shipped = shippedVersion(root)

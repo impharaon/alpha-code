@@ -353,7 +353,7 @@ test("bad IPC shapes fail closed; sidecar-originated record/revision commands ha
     expect(invoke("workspace-open-record", input)).toEqual({ recorded: false })
     expect(await invoke("workspace-write-probe", input)).toMatchObject({ outcome: "unknown", grant: "ineligible" })
   }
-  for (const type of ["workspace-open-record", "fence-revision", "grant-write", "issue-write", "open-directory-picker"]) child.emit("message", { type, ...request() })
+  for (const type of ["workspace-open-record", "fence-revision", "fence-revision-ack", "codepuppy.execution.unfence", "open-directory-picker"]) child.emit("message", { type, ...request() })
   expect(child.revisions).toEqual([])
   expect(changed).toEqual([])
   expect(tracker.userOpened.has("sidecar", request().directory)).toBe(false)

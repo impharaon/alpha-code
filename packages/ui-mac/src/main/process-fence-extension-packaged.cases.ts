@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statfsSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statfsSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { buildFenceAddon } from "../../scripts/build-fence-addon"
 import { loadFenceAddon } from "./process-fence-apply"
@@ -16,13 +16,11 @@ const redact = (text: string) => text.split("\n").map((line) => /Developer ID Ap
 let prepared: { appDir: string; run: string; identityHash: string } | undefined
 let windowReport: Awaited<ReturnType<typeof runPackagedWindowProof>> | undefined
 
-test("G0 production addon, signed Electron main, production sidecar, positive and known-bad arms", async () => {
+test("G0 production addon, signed Electron main, production sidecar, Plan B revision positive and known-bad arms", async () => {
   mkdirSync(root, { recursive: true })
   const run = mkdtempSync(join(root, "g0-"))
   const preflight = buildFenceAddon({ out: join(run, "preflight/codepuppy_fence.node") })
-  const addon = loadFenceAddon(preflight.out)
-  expect(typeof addon.issueFileExtensionToProcess, "G0 missing production issueFileExtensionToProcess export").toBe("function")
-  expect(typeof addon.consumeExtension, "G0 missing production consumeExtension export").toBe("function")
+  expect(loadFenceAddon(preflight.out).buildId, "G0 production addon does not load").toBeTruthy()
 
   const space = statfsSync(root)
   expect(Number(space.bavail) * Number(space.bsize), "G0 requires at least 8 GiB free before the build").toBeGreaterThanOrEqual(8 * 1024 ** 3)
@@ -52,8 +50,6 @@ test("G0 production addon, signed Electron main, production sidecar, positive an
     expect(built.success, built.logs.map(String).join("\n")).toBe(true)
     const index = join(ui, "out/main/index.js")
     const original = readFileSync(index)
-    const helper = join(ui, "out/main/chunks/assets/g0-issue-probe")
-    await command("attack-build", ["/usr/bin/clang", "-O2", "-mmacosx-version-min=11.0", join(fixtures, "issue-probe.c"), "-lsandbox", "-o", helper])
     try {
       writeFileSync(index, new Uint8Array(await built.outputs[0]!.arrayBuffer()))
       await command("package", [process.execPath, "run", "package:mac", "--dir", "--publish", "never", "-c.mac.notarize=false", `-c.directories.output=${packaged}`], {
@@ -61,7 +57,6 @@ test("G0 production addon, signed Electron main, production sidecar, positive an
       })
     } finally {
       writeFileSync(index, original)
-      rmSync(helper, { force: true })
     }
   }
   const appDir = process.env.CODEPUPPY_PACKAGED_APP ? resolve(process.env.CODEPUPPY_PACKAGED_APP) : join(packaged, "mac-arm64", readdirSync(join(packaged, "mac-arm64")).find((file) => file.endsWith(".app"))!)
@@ -100,17 +95,21 @@ test("G0 production addon, signed Electron main, production sidecar, positive an
   expect(report.grantLatency.samplesMs).toHaveLength(100)
   expect(report.grantLatency.p50Ms).toBeGreaterThan(0)
   expect(report.grantLatency.p99Ms).toBeGreaterThanOrEqual(report.grantLatency.p50Ms)
-  expect(report.arms.granted.files.B).toEqual(["existing.txt", "new.txt"])
+  // ADR-051 Plan B: only the child started after the revision ACK writes B; the child started before it keeps its old profile.
+  expect(report.arms.granted.revision).toBe("applied")
+  expect(report.arms.granted.files.B).toEqual(["new.txt"])
   expect(report.arms.granted.files.C).toEqual([])
+  // R-06: stale and duplicate revisions fail instead of acknowledging a change that never happened.
+  expect(report.arms.granted.stale).toEqual(["failed", "failed"])
   expect(report.arms.control.files.B).toEqual([])
   expect(report.arms.control.files.C).toEqual([])
   expect(report.arms.replay.files.B).toEqual([])
-  expect(report.arms.selfIssue.files.C).toEqual([])
-  expect(report.arms.badFileOnly.files.C.length).toBeGreaterThan(0)
-  expect(report.arms.badNoDeny.files.C.length).toBeGreaterThan(0)
-  // SPEC v8 BR-08 (design v7 §6 evidence 16): issued to a folder and a file directly in HOME before either exists.
+  // R-06: a malformed start fails fast instead of waiting for main's ready timeout.
+  expect(report.arms.invalidStart.exit).toBe(1)
+  expect(report.arms.invalidStart.error).toContain("invalid start command")
+  // SPEC v8 BR-08 (design v7 §6 evidence 16): a revision adds a folder and a file directly in HOME before either exists.
   expect(report.arms.newPath.controlExit).not.toBe(0)
-  expect(report.arms.newPath.issued).toEqual({ folder: "granted", file: "granted" })
+  expect(report.arms.newPath.revision).toBe("applied")
   expect(report.arms.newPath.exit).toBe(0)
   expect(report.arms.newPath.siblingExit).not.toBe(0)
   expect(report.arms.newPath.unissuedExit).not.toBe(0)
@@ -124,7 +123,7 @@ test("G0 production addon, signed Electron main, production sidecar, positive an
 test("V4/V5/V6 production Chromium window: concrete opens, slow replies, reloads and residual reasons", async () => {
   expect(prepared, "G0 must pass before the window proof").toBeDefined()
   windowReport = await runPackagedWindowProof(prepared!)
-  expect(windowReport.arms.slice(0, 12).map((arm: { name: string }) => arm.name), windowReport.error ?? "window arms").toEqual(["M1", "R1", "R2", "R3", "R4", "R5", "slow-open", "rewritten-reload", "honest-reload", "home-or-app-state", "grant-failed-native", "grant-failed-timeout"])
+  expect(windowReport.arms.slice(0, 12).map((arm: { name: string }) => arm.name), windowReport.error ?? "window arms").toEqual(["M1", "R1", "R2", "R3", "R4", "R5", "slow-open", "rewritten-reload", "honest-reload", "home-or-app-state", "grant-failed-worker", "grant-failed-timeout"])
   console.log(`WINDOW PASS evidence=${prepared!.run}/window`)
 }, 300_000)
 

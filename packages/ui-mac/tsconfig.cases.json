@@ -1,4 +1,4 @@
-// Bun-run scenario files (`*.cases.ts`, native/*/test) that tsconfig.json leaves out of the app
+// Bun-run scenario files (`*.cases.ts`, native/*/test, the packaging-gate entry) that tsconfig.json leaves out of the app
 // program. They run on bun, so this program adds bun's types and is checked by `bun check`, the
 // same checker the engine packages they import (core, plugin, schema) are gated with (#1846).
 {
@@ -10,6 +10,6 @@
   },
   "references": [{ "path": "../codepuppy-app" }],
   "files": ["src/renderer/env.d.ts", "src/main/env.d.ts", "test-component/untyped-modules.d.ts", "../ext/src/wasm-asset.d.ts"],
-  "include": ["src/**/*.cases.ts", "test-component/**/*.cases.ts", "native/*/test/**/*.ts"],
+  "include": ["src/**/*.cases.ts", "test-component/**/*.cases.ts", "native/*/test/**/*.ts", "packaging-gate/**/*.ts"],
   "exclude": []
 }

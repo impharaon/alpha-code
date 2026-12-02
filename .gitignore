@@ -57,3 +57,7 @@ legal-drafts-private/
 /packages/ui-mac/dist-video/
 
 /packages/ui-mac/native/video-runtime/build/
+
+# electron-vite transpiles its config next to the source while loading it (packaging gate R-07 cleans normal leftovers;
+# declared here so a killed load never leaves an untracked file behind)
+*.vite.config.*.timestamp-*

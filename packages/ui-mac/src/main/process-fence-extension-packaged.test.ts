@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { basename, join, resolve } from "node:path"
 
 // G0 owns the isolated cases process: neither a native preflight nor an unsigned run can pass this host.
-test.skipIf(process.platform !== "darwin" || process.env.CODEPUPPY_TEST_SIGNED_FENCE !== "1")("G0: signed packaged main grants the running production utilityProcess and its children", async () => {
+test.skipIf(process.platform !== "darwin" || process.env.CODEPUPPY_TEST_SIGNED_FENCE !== "1")("G0: signed packaged main revises the running production utilityProcess fence (Plan B) for its new children", async () => {
   const base = resolve(import.meta.dir, "../../../../node_modules/.cache/project-writable")
   mkdirSync(join(base, "results"), { recursive: true })
   const run = realpathSync(mkdtempSync(join(base, "signed-fence-")))

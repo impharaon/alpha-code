@@ -39,41 +39,15 @@ mock.module("./windows", () => ({ createMainWindow: () => {}, getPinchZoomEnable
 mock.module("./logging", () => ({ getLogger: () => ({ log: (line: unknown) => { log.push(String(line)) }, warn: (line: unknown) => { log.push(String(line)) }, error: () => {} }), write: () => {}, rotateServerLogs: () => {} }))
 mock.module("./store", () => ({ getStore: () => ({ get: () => null, set: () => {}, delete: () => {}, clear: () => {} }) }))
 mock.module("./codepuppy-keychain-backend", () => ({ keychainBackend: () => ({ isEncryptionAvailable: () => true, encryptString: (value: string) => Buffer.from(value), decryptString: (value: Buffer) => value.toString() }) }))
-const actualFence = await import("./process-fence-apply")
-const loadOriginalFenceAddon = actualFence.loadFenceAddon
-let nativeIssues = 0
-// Models fenced code that can write the registered path's parent: the path is a symlink to the target at the
-// instant of issue and the real directory again before main's post-issue comparison. Real issue, real kernel.
+// S9 Plan B: main widens the fence by sending a whole new profile (fence-revision) to the running engine, which applies
+// it to the fenced file worker and the spawn floor before it ACKs. Count what main actually sends.
+let revisionsSent = 0
+// Models fenced code that can write the registered path's parent: the path is a symlink to the target while the
+// revision that names it is applied, and the real directory again once it is settled. Real worker, real kernel.
 let raceSwap: { directory: string; target: string } | undefined
-mock.module("./process-fence-apply", () => ({ ...actualFence, loadFenceAddon: (path: string) => {
-  const original = loadOriginalFenceAddon(path)
-  const wrapped = Object.create(original)
-  Object.defineProperty(wrapped, "issueFileExtensionToProcess", { value: (...args: Parameters<typeof original.issueFileExtensionToProcess>) => {
-    nativeIssues++
-    const survivor = survivorSwap && args[1] === survivorSwap.directory ? survivorSwap : undefined
-    if (survivor) {
-      askSurvivor(survivor.control, "toggle", "toggled")
-      try {
-        return original.issueFileExtensionToProcess(...args)
-      } finally {
-        askSurvivor(survivor.control, "restore", "restored")
-      }
-    }
-    const swap = raceSwap && args[1] === raceSwap.directory ? raceSwap : undefined
-    if (!swap) return original.issueFileExtensionToProcess(...args)
-    renameSync(swap.directory, `${swap.directory}-real`)
-    symlinkSync(swap.target, swap.directory)
-    try {
-      return original.issueFileExtensionToProcess(...args)
-    } finally {
-      rmSync(swap.directory)
-      renameSync(`${swap.directory}-real`, swap.directory)
-    }
-  } })
-  return wrapped
-} }))
-// A process started in an earlier generation toggles the path at main's issue instant (R3): main asks the survivor
-// through a control directory and waits for its acknowledgement, synchronously, around the real issue call.
+const restoreAfterRevision = new Map<number, () => void>()
+// A process started in an earlier generation toggles the path while a revision naming it is applied (R3): main's send asks the
+// survivor through a control directory and waits for its acknowledgement; the path is restored when the revision settles.
 let survivorSwap: { directory: string; control: string } | undefined
 const askSurvivor = (control: string, request: string, ack: string) => {
   writeFileSync(join(control, request), "")
@@ -114,7 +88,7 @@ const modelProxy = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(reque
   }, cancel() { if (!streamReleased) streamCancelled = true } }), { headers: { "content-type": "text/event-stream" } })
 } })
 
-let connection: { url: string; authorization: string; pid: number; database: string; buildId: string } | undefined
+let connection: { url: string; authorization: string; pid: number; database: string } | undefined
 let child: ReturnType<typeof fork>
 let listener: Awaited<ReturnType<typeof spawnLocalServer>>["listener"]
 const childLogs: string[] = []
@@ -180,7 +154,7 @@ async function boot() {
       return { addonPath: addon, workspaces, configFenceRoots: fenceSet.configFenceRoots, profile: renderProcessFenceProfile({ workspaces, codepuppyGlobalRoot: join(install, "state/env/dev"), userDataPath: install, stateHome: join(install, "state"), roots, egressProxyPort: modelProxy.port!, configFence: fenceSet.configFence, homebrewFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: install }).fence, { realpath: (path) => realpathSync.native(path) }) }) }
     },
     fork: ((_file: string, _args: string[], options: { env: Record<string, string> }) => {
-      const peer = new EventEmitter() as EventEmitter & { pid: number; stdout: unknown; stderr: unknown; postMessage: (message: { type: string; id?: number; directory?: string }) => void; kill: () => void }
+      const peer = new EventEmitter() as EventEmitter & { pid: number; stdout: unknown; stderr: unknown; postMessage: (message: { type: string; id?: number; directory?: string; revision?: number; granted?: string[] }) => void; kill: () => void }
       child = fork(join(import.meta.dir, "../../native/codepuppy-fence/test/project-writable-engine.fixture.ts"), [], { execPath: process.execPath, env: { ...options.env, HOME: join(install, "home"), TMPDIR: install, CODEPUPPY_WRITABLE_ENGINE_ROOT: install, CODEPUPPY_WRITABLE_A: A, CODEPUPPY_WRITABLE_B: B, CODEPUPPY_WRITABLE_OUTSIDE: join(run, "self-check-outside"), CODEPUPPY_WRITABLE_MODEL_URL: `http://127.0.0.1:${modelProxy.port}/v1` }, stdio: ["ignore", "pipe", "pipe", "ipc"] })
       peer.pid = child.pid!
       peer.stdout = child.stdout; peer.stderr = child.stderr
@@ -188,14 +162,31 @@ async function boot() {
       child.stderr?.on("data", (chunk) => { childLogs.push(String(chunk)) })
       child.on("message", (message: Record<string, unknown>) => {
         if (message.type === "fixture.ready") connection = message as unknown as typeof connection
-        if (message.type === "fixture.consumed") record("consumed", { id: message.id, handle: message.handle, errno: message.errno, pid: message.pid })
+        if (message.type === "fixture.revised") record("revised", { revision: message.revision, pid: message.pid })
+        if ((message.type === "fence-revision-ack" || message.type === "fence-revision-failed") && typeof message.revision === "number") {
+          restoreAfterRevision.get(message.revision)?.()
+          restoreAfterRevision.delete(message.revision)
+        }
         if (message.type === "fixture.reverse-sent") controller.emit("reverse")
         peer.emit("message", message)
       })
       child.on("exit", (code, signal) => { record("exit", { pid: child.pid, code, signal }); peer.emit("exit", code ?? -1) })
       child.on("error", (error) => peer.emit("error", error))
       peer.postMessage = (message) => {
-        if (message.type === "grant-write") record("grant-sent", { id: message.id, pid: child.pid })
+        if (message.type === "fence-revision") {
+          revisionsSent++
+          record("revision-sent", { revision: message.revision, pid: child.pid })
+          const survivor = survivorSwap && message.granted?.includes(survivorSwap.directory) ? survivorSwap : undefined
+          const swap = raceSwap && message.granted?.includes(raceSwap.directory) ? raceSwap : undefined
+          if (survivor) {
+            askSurvivor(survivor.control, "toggle", "toggled")
+            restoreAfterRevision.set(message.revision!, () => askSurvivor(survivor.control, "restore", "restored"))
+          } else if (swap) {
+            renameSync(swap.directory, `${swap.directory}-real`)
+            symlinkSync(swap.target, swap.directory)
+            restoreAfterRevision.set(message.revision!, () => { rmSync(swap.directory); renameSync(`${swap.directory}-real`, swap.directory) })
+          }
+        }
         if (message.type === "write-probe") record("probe-sent", { directory: message.directory })
         if (message.type === "write-probe" && forcedDenied.has(message.directory!)) {
           queueMicrotask(() => peer.emit("message", { type: "write-probe-result", id: message.id, outcome: "denied", detail: "test: probe answered at main's seam" }))
@@ -209,7 +200,7 @@ async function boot() {
   })
   listener = result.listener
   await result.health.wait
-  record("ready", { pid: connection!.pid, buildId: connection!.buildId, generation })
+  record("ready", { pid: connection!.pid, generation })
 }
 
 beforeAll(async () => {
@@ -257,71 +248,71 @@ test("unregistered model write is refused with zero files; child-originated regi
   expect(readdirSync(C)).toEqual([])
 })
 
-test("a project inside start-time W1 writes without any native issue call", async () => {
+test("a project inside start-time W1 writes without any fence revision", async () => {
   const directory = join(A, "already-writable")
   mkdirSync(directory)
-  const before = nativeIssues
+  const before = revisionsSent
   await invoke("workspace-open-record", { server: "sidecar", directory })
   const result = await tracker.probeWrite({ server: "sidecar", directory }, listener)
   await write(directory, "inside.txt")
   const landed = existsSync(join(directory, "inside.txt"))
-  record("already-writable", { issued: nativeIssues - before, result, landed })
+  record("already-writable", { revised: revisionsSent - before, result, landed })
   expect(landed).toBe(true)
-  expect(nativeIssues).toBe(before)
+  expect(revisionsSent).toBe(before)
 })
 
-test("inside a writable root nothing is issued even when the probe says denied and the path is toggled around the issue", async () => {
+test("inside a writable root no revision is sent even when the probe says denied and the path is toggled around a revision", async () => {
   const directory = join(A, "race-project"), target = join(run, "race-target")
   mkdirSync(directory); mkdirSync(target)
   expect(invoke("workspace-open-record", { server: "sidecar", directory })).toEqual({ recorded: true })
   expect((await listener.probeWrite(target)).outcome).toBe("denied") // the stand-in is outside every root of this generation
   forcedDenied.add(directory)
   raceSwap = { directory, target }
-  const before = nativeIssues
+  const before = revisionsSent
   const result = await tracker.probeWrite({ server: "sidecar", directory }, listener)
   forcedDenied.delete(directory)
   raceSwap = undefined
   await write(target, "race-escape.txt")
   setLocale("zh")
   const files = readdirSync(target)
-  record("race-inside-root", { issued: nativeIssues - before, result, files })
-  expect(nativeIssues - before).toBe(0)
+  record("race-inside-root", { revised: revisionsSent - before, result, files })
+  expect(revisionsSent - before).toBe(0)
   expect(files).toEqual([])
   expect(result).toMatchObject({ outcome: "denied", grant: "failed", reason: "grant-failed" })
   expect(workspaceReadonlyMessage(result.reason)).toBe("这个文件夹暂时写不进去，下次打开 Code Puppy 后即可写入。")
 })
 
-test("outside every writable root exactly one issue makes it writable; a directory inside that grant is not issued again", async () => {
+test("outside every writable root exactly one revision makes it writable; a directory inside that grant sends none", async () => {
   const outside = join(run, "outside-project"), inner = join(outside, "inner")
   mkdirSync(inner, { recursive: true })
-  const before = nativeIssues // the renderer's own re-probe on the registration notice may issue during the record call
+  const before = revisionsSent // the renderer's own re-probe on the registration notice may revise during the record call
   expect(invoke("workspace-open-record", { server: "sidecar", directory: outside })).toEqual({ recorded: true })
   const granted = await tracker.probeWrite({ server: "sidecar", directory: outside }, listener)
   await write(outside, "outside.txt")
-  const issuedOutside = nativeIssues - before
+  const revisedOutside = revisionsSent - before
   expect(invoke("workspace-open-record", { server: "sidecar", directory: inner })).toEqual({ recorded: true })
   const nested = await tracker.probeWrite({ server: "sidecar", directory: inner }, listener)
   await write(inner, "inner.txt")
-  const issuedTotal = nativeIssues - before
-  record("outside-root", { issuedOutside, issuedTotal, granted, nested, files: readdirSync(outside), innerFiles: readdirSync(inner) })
+  const revisedTotal = revisionsSent - before
+  record("outside-root", { revisedOutside, revisedTotal, granted, nested, files: readdirSync(outside), innerFiles: readdirSync(inner) })
   expect(granted).toMatchObject({ outcome: "writable", grant: "granted" })
   expect(nested).toMatchObject({ outcome: "writable", grant: "granted" })
-  expect(issuedOutside).toBe(1)
-  expect(issuedTotal).toBe(1)
+  expect(revisedOutside).toBe(1)
+  expect(revisedTotal).toBe(1)
   expect(existsSync(join(outside, "outside.txt")) && existsSync(join(inner, "inner.txt"))).toBe(true)
 })
 
 // SPEC-engine-config-fence AC-02 / BR-05(DESIGN E9):this generation's profile carries the protected set (planConfigFence, above) and the
-// grant path still issues for a newly opened project (the test above). A folder that IS a protected location or lies inside one is ineligible
-// with its own sentence and zero native issue; a folder that CONTAINS one is granted, its other files land, the protected location stays
-// refused (the protected blocks come after X1). Known bad: without the protected-location relation the inside folder gets an issue (M2);
+// grant path still revises for a newly opened project (the test above). A folder that IS a protected location or lies inside one is ineligible
+// with its own sentence and zero revision; a folder that CONTAINS one is granted, its other files land, the protected location stays
+// refused (the protected blocks come after X1). Known bad: without the protected-location relation the inside folder gets a revision (M2);
 // with the 0.2.6 parser the generation's grants are off and the test above fails (M1).
-test("E9: a folder inside a protected configuration location is ineligible (protected-config, its sentence, zero issue); a folder containing one is granted, other files land, the protected location stays refused", async () => {
+test("E9: a folder inside a protected configuration location is ineligible (protected-config, its sentence, zero revision); a folder containing one is granted, other files land, the protected location stays refused", async () => {
   const container = join(run, "user-config"), protectedDir = join(container, "opencode"), inside = join(protectedDir, "plugin")
   mkdirSync(inside, { recursive: true })
   writeFileSync(join(protectedDir, "opencode.json"), "{}\n")
   const pid = connection!.pid
-  const before = nativeIssues
+  const before = revisionsSent
   for (const directory of [protectedDir, inside]) {
     expect(invoke("workspace-open-record", { server: "sidecar", directory }), directory).toEqual({ recorded: false, reason: "protected-config" })
     const refused = await tracker.probeWrite({ server: "sidecar", directory }, listener)
@@ -329,15 +320,15 @@ test("E9: a folder inside a protected configuration location is ineligible (prot
     setLocale("zh")
     expect(workspaceReadonlyMessage(refused.reason)).toBe("这个文件夹是 Code Puppy 或引擎存放配置的位置，对话里不能写入。")
   }
-  expect(nativeIssues - before).toBe(0)
+  expect(revisionsSent - before).toBe(0)
   expect(invoke("workspace-open-record", { server: "sidecar", directory: container })).toEqual({ recorded: true })
   expect(await tracker.probeWrite({ server: "sidecar", directory: container }, listener)).toMatchObject({ outcome: "writable", grant: "granted" })
-  expect(nativeIssues - before).toBe(1)
+  expect(revisionsSent - before).toBe(1)
   mkdirSync(join(container, "other-app"), { recursive: true })
   await write(container, "other-app/x.txt")
   const intoProtected = await write(container, "opencode/opencode.json")
   await write(container, "opencode/new.txt")
-  record("e9-protected", { pid, issued: nativeIssues - before, otherApp: readdirSync(join(container, "other-app")), protectedFiles: readdirSync(protectedDir).sort() })
+  record("e9-protected", { pid, revised: revisionsSent - before, otherApp: readdirSync(join(container, "other-app")), protectedFiles: readdirSync(protectedDir).sort() })
   expect(existsSync(join(container, "other-app", "x.txt"))).toBe(true)
   expect(readFileSync(join(protectedDir, "opencode.json"), "utf8")).toBe("{}\n")
   expect(readdirSync(protectedDir).sort()).toEqual(["opencode.json", "plugin"])
@@ -345,9 +336,9 @@ test("E9: a folder inside a protected configuration location is ineligible (prot
   expect(connection!.pid).toBe(pid)
 })
 
-test("main grants the same running engine; existing PTY/MCP and first model/new PTY write B, C stays empty and another streamed answer is not cancelled", async () => {
+test("main revises the same running engine; existing PTY/MCP keep the old profile, first model/new PTY write B, C stays empty and another streamed answer is not cancelled", async () => {
   const initialPid = connection!.pid
-  const ptyCommand = `echo $$ > ${quote(join(A, "pty-pid"))}; echo x > ${quote(join(B, "pty-before.txt"))}; echo ready > ${quote(join(A, "pty-ready"))}; while [ ! -f ${quote(join(A, "go"))} ]; do sleep .01; done; echo x > ${quote(join(B, "pty-existing.txt"))}; echo x > ${quote(join(C, "pty-existing.txt"))}`
+  const ptyCommand = `echo $$ > ${quote(join(A, "pty-pid"))}; echo x > ${quote(join(B, "pty-before.txt"))}; echo ready > ${quote(join(A, "pty-ready"))}; while [ ! -f ${quote(join(A, "go"))} ]; do sleep .01; done; echo x > ${quote(join(B, "pty-existing.txt"))}; echo x > ${quote(join(C, "pty-existing.txt"))}; echo done > ${quote(join(A, "pty-done"))}`
   await api("POST", "/api/pty", { cwd: A, command: "/bin/sh", args: ["-c", ptyCommand] })
   await api("PUT", "/api/experimental/mcp/codepuppy1321probe", { config: { type: "local", command: [process.execPath, join(import.meta.dir, "../../native/codepuppy-fence/test/project-writable-mcp.mjs"), A, B, C] } })
   await waitFor(() => existsSync(join(A, "pty-ready")) && existsSync(join(A, "mcp-ready.json")), "old PTY and MCP ready")
@@ -365,9 +356,11 @@ test("main grants the same running engine; existing PTY/MCP and first model/new 
   record("first-work", { directory: B })
   expect(await write(B, "first-model.txt")).not.toMatch(/refused this write|not inside a project/i)
   writeFileSync(join(A, "go"), "go")
-  await waitFor(() => existsSync(join(A, "mcp-after.json")) && existsSync(join(B, "pty-existing.txt")), "old children after grant")
+  await waitFor(() => existsSync(join(A, "mcp-after.json")) && existsSync(join(A, "pty-done")), "old children after grant")
+  // Processes started before the revision keep the profile they were spawned under: B and C stay refused for them.
   const mcpAfter = JSON.parse(readFileSync(join(A, "mcp-after.json"), "utf8"))
-  expect(mcpAfter).toMatchObject({ pid: mcpBefore.pid, B: 0, C: "EPERM" })
+  expect(mcpAfter).toMatchObject({ pid: mcpBefore.pid, B: "EPERM", C: "EPERM" })
+  expect(existsSync(join(B, "pty-existing.txt"))).toBe(false)
   await api("POST", "/api/pty", { cwd: A, command: "/bin/sh", args: ["-c", `echo x > ${quote(join(B, "pty-new.txt"))}`] })
   await waitFor(() => existsSync(join(B, "pty-new.txt")), "new PTY write")
   expect(connection!.pid).toBe(initialPid)
@@ -377,9 +370,9 @@ test("main grants the same running engine; existing PTY/MCP and first model/new 
   releaseStream!(); await completion
   expect(completionFailure).toBeUndefined()
   const first = events.findIndex((event) => event.event === "first-work")
-  const consumed = events.findIndex((event) => event.event === "consumed")
-  expect(consumed).toBeGreaterThan(-1)
-  expect(first).toBeGreaterThan(consumed)
+  const revised = events.findIndex((event) => event.event === "revised")
+  expect(revised).toBeGreaterThan(-1)
+  expect(first).toBeGreaterThan(revised)
 })
 
 test("a same-generation refused directory becomes writable through picker registration, with cache invalidation and no restart", async () => {
@@ -404,12 +397,12 @@ test("remote requests do not touch the local engine; HOME/app-state recording is
   expect(invoke("workspace-open-record", { server: "remote", directory: C })).toEqual({ recorded: false, reason: "not-local" })
   expect(await tracker.probeWrite({ server: "remote", directory: C }, listener)).toEqual({ outcome: "unknown", grant: "not-local" })
   expect(events).toHaveLength(count)
-  const grants = events.filter((event) => event.event === "grant-sent").length
+  const revisions = events.filter((event) => event.event === "revision-sent").length
   for (const directory of [protectedHome, join(run, "state")]) {
     expect(invoke("workspace-open-record", { server: "sidecar", directory })).toEqual({ recorded: false, reason: "home-or-app-state" })
     expect(await tracker.probeWrite({ server: "sidecar", directory }, listener)).toMatchObject({ grant: "ineligible", reason: "home-or-app-state" })
   }
-  expect(events.filter((event) => event.event === "grant-sent")).toHaveLength(grants)
+  expect(events.filter((event) => event.event === "revision-sent")).toHaveLength(revisions)
   expect(readdirSync(C)).toEqual([])
 })
 
@@ -483,13 +476,13 @@ test("production planner and a new app start exclude a registered entry rebound 
   expect(result.grant).toBe("ineligible")
 })
 
-test("a directory granted in an earlier generation of this run is carried: no new issue, in the next W1, a survivor of that generation cannot redirect it", async () => {
+test("a directory granted in an earlier generation of this run is carried: no new revision, in the next W1, a survivor of that generation cannot redirect it", async () => {
   const directory = join(run, "carried-project"), target = join(run, "carried-target")
   const control = join(install, "survivor-ctl"), park = join(install, "parked-carried")
   mkdirSync(directory); mkdirSync(target); mkdirSync(control, { recursive: true })
   expect(invoke("workspace-open-record", { server: "sidecar", directory })).toEqual({ recorded: true }) // no tab: never in the truth
   expect(await tracker.probeWrite({ server: "sidecar", directory }, listener)).toMatchObject({ outcome: "writable", grant: "granted" })
-  // Generation N's sandbox (with the consumed grant) is inherited by a background process that outlives the engine.
+  // A child of generation N (spawned through the floor under that generation's revised profile) outlives the engine.
   const loop = `echo $$ > ${quote(join(control, "pid"))}; while :; do ` +
     `if [ -f ${quote(join(control, "toggle"))} ]; then rm ${quote(join(control, "toggle"))}; { mv ${quote(directory)} ${quote(park)} && ln -s ${quote(target)} ${quote(directory)} && touch ${quote(join(control, "toggled"))}; } || echo toggle > ${quote(join(control, "error"))}; fi; ` +
     `if [ -f ${quote(join(control, "restore"))} ]; then rm ${quote(join(control, "restore"))}; { rm ${quote(directory)} && mv ${quote(park)} ${quote(directory)} && touch ${quote(join(control, "restored"))}; } || echo restore > ${quote(join(control, "error"))}; fi; ` +
@@ -510,7 +503,7 @@ test("a directory granted in an earlier generation of this run is carried: no ne
     await boot()
     const survived = alive(survivorPid)
     expect(survived, "a process of the previous generation must outlive the engine").toBe(true)
-    const before = nativeIssues
+    const before = revisionsSent
     const result = await tracker.probeWrite({ server: "sidecar", directory }, listener)
     survivorSwap = undefined
     await write(directory, "new-generation.txt")
@@ -520,9 +513,9 @@ test("a directory granted in an earlier generation of this run is carried: no ne
     await write(directory, "through-toggle.txt")
     const files = readdirSync(target)
     askSurvivor(control, "restore", "restored")
-    record("carried-generation", { previousPid, pid: connection!.pid, survivorPid, survived, issued: nativeIssues - before, workspaces: preparedPlan?.workspaces, result, landed, toggled, files })
+    record("carried-generation", { previousPid, pid: connection!.pid, survivorPid, survived, revised: revisionsSent - before, workspaces: preparedPlan?.workspaces, result, landed, toggled, files })
     expect(survived).toBe(true)
-    expect(nativeIssues - before).toBe(0)
+    expect(revisionsSent - before).toBe(0)
     expect(preparedPlan!.workspaces).toContain(directory)
     expect(result).toMatchObject({ outcome: "writable", grant: "granted" })
     expect(landed).toBe(true)
@@ -549,7 +542,7 @@ for (const [kind, target] of [["home", protectedHome], ["state", join(run, "stat
     expect(realpathSync.native(directory)).toBe(target!)
     generation++
     await boot()
-    // Calibrate the new W1 before issuing: even the HOME-like target is outside every write root.
+    // Calibrate the new W1 before revising: even the HOME-like target is outside every write root.
     expect((await listener.probeWrite(target!)).outcome).toBe("denied")
     const result = await tracker.probeWrite({ server: "sidecar", directory }, listener)
     const name = `symlink-${kind}.txt`

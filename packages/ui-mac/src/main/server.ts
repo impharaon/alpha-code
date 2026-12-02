@@ -99,7 +99,7 @@ import { deriveEgressDestinations, deriveMcpEgressDestinations, egressDestinatio
 // REQ-159 `#1322`:工作区写探针的 main 半场 —— 请求/应答簿记住在 workspace-write-probe.ts,这里只接线到子进程。
 import { createProjectConfigViewRequester } from "./project-config-view-message"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
-import { createWriteProbeRequester, type WorkspaceWriteGrantReply, type WorkspaceWriteProbeFact } from "./workspace-write-probe"
+import { createWriteProbeRequester, type WorkspaceWriteGrantResult, type WorkspaceWriteProbeFact } from "./workspace-write-probe"
 import { configFenceLocations, fenceNameKey, processFenceRulesCover, processFenceWriteRules, resolveEngineRoots, type ProcessFenceWriteRule, type ProcessFenceWriteRules, type WorkspaceDirectoryInput } from "./process-fence-profile"
 import { codepuppyGlobalRoot, codepuppyJsoncPath } from "./engine-config-truth"
 import { ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
@@ -118,6 +118,7 @@ import { attributeConnectorEgress, isConnectorAttributionHeader } from "./connec
 
 import { openDocumentGeneration } from "./document-generation"
 import { documentBootstrap } from "./document-resources"
+import type { SidecarControlPort, StartCommand } from "./sidecar-protocol"
 import { documentRuntimeLocations } from "./document-runtime"
 import { readPinnedFiles } from "./pinned-files"
 
@@ -169,7 +170,7 @@ export type SidecarListener = {
    * Main's eligibility consumer is the sole caller; successful grants live only in this listener. `"new-path"`: a path
    * directly in HOME that does not exist yet (SPEC v8 BR-08), issued as itself without being created.
    */
-  grantWrite: (path: string, kind?: WriteApprovalKind) => Promise<Omit<WorkspaceWriteGrantReply, "type" | "id">>
+  grantWrite: (path: string, kind?: WriteApprovalKind) => Promise<WorkspaceWriteGrantResult>
   /**
    * Whether this generation's sandbox already writes `directory` (or an ancestor) by main's own knowledge: the
    * rules of the last profile main rendered and the sidecar acknowledged. String
@@ -974,13 +975,15 @@ export async function spawnLocalServer(
   electronNs.app.on("child-process-gone", onProcessGone)
   // REQ-159 `#1322`:探针请求簿。sidecar 收到 write-probe 命令即同步回一条 write-probe-result;这里按 id 对号。
   // 子进程退出 ⇒ 在途请求全部答 unknown(不是「拒绝」,也不是「可写」)。
-  const projectConfigViews = createProjectConfigViewRequester((command) => child.postMessage(command))
-  const writeProbes = createWriteProbeRequester((command) => child.postMessage(command))
-  const fenceRevisions = createFenceRevisionRequester((command) => child.postMessage(command))
+  // design §4.6: every main → sidecar control message (SidecarControlMessage) goes through this one typed port.
+  const control: SidecarControlPort = { post: (message) => child.postMessage(message) }
+  const projectConfigViews = createProjectConfigViewRequester((command) => control.post(command))
+  const writeProbes = createWriteProbeRequester((command) => control.post(command))
+  const fenceRevisions = createFenceRevisionRequester((command) => control.post(command))
   let fenceRevision = 0
   let revisionQueue = Promise.resolve()
   const grantedDirectories = new Map<string, WriteApprovalKind>()
-  const granting = new Map<string, Promise<Omit<WorkspaceWriteGrantReply, "type" | "id">>>()
+  const granting = new Map<string, Promise<WorkspaceWriteGrantResult>>()
   publishPluginDataHome(pluginDataHome)
   publishPluginEnvironment(sidecarEnv)
   // The one source of this generation's write roots: the exact profile bytes it applies, parsed by the renderer's
@@ -1149,7 +1152,7 @@ export async function spawnLocalServer(
   let credentialRespawnRequested = false
   const credentialReplies = {
     table: () => credentialTable(options.userDataPath, credentialLog),
-    post: (message: CredentialsMessage) => child.postMessage(message),
+    post: (message: CredentialsMessage) => control.post(message),
     // 一次卡住会来好几次(一次装载拉两份文档、几个 Location 同时装载):每一代只请求一次重启(② 审查第 1 条)
     respawn: () => {
       if (credentialRespawnRequested) return
@@ -1206,13 +1209,13 @@ export async function spawnLocalServer(
   })
   let detachCodePuppy: ((reason: string) => void) | undefined
   let detachDocuments: (() => void) | undefined
-  const pushThisGeneration = () => child.postMessage({ type: "credentials", credentials: credentialTable(options.userDataPath, credentialLog) } satisfies CredentialsMessage)
+  const pushThisGeneration = () => control.post({ type: "credentials", credentials: credentialTable(options.userDataPath, credentialLog) } satisfies CredentialsMessage)
   let proxyRevision = 0
   const pendingProxies = new Map<number, { resolve(): void; reject(error: Error): void }>()
   const detachProxies = attachPluginMcpProxyPublisher((bindings: PluginMcpProxies) => new Promise<void>((resolve, reject) => {
     const revision = ++proxyRevision
     pendingProxies.set(revision, { resolve, reject })
-    try { child.postMessage({ type: "plugin-mcp-proxies", revision, bindings }) }
+    try { control.post({ type: "plugin-mcp-proxies", revision, bindings }) }
     catch { pendingProxies.delete(revision); reject(Error("Plugin MCP proxy publication failed")) }
   }))
   child.on("message", (message: unknown) => {
@@ -1317,7 +1320,7 @@ export async function spawnLocalServer(
     refreshTimeout()
     // DESIGN-stored-credentials-fence §4.3 T1:fork 之后同步建表、随 start 交过去(官方连接器运行期已在上面恢复)。读不出的条目按不在表里(修订 1)。
     const credentials = credentialTable(options.userDataPath, credentialLog)
-    child.postMessage({
+    control.post({
       type: "start",
       hostname,
       port,
@@ -1332,7 +1335,7 @@ export async function spawnLocalServer(
       })(),
       // REQ-159:profile 全文 + 模块路径。sidecar 在 import 引擎之前 apply;缺席(darwin)即拒绝启动。
       ...(fence ? { fence: { profile: fence.profile, addonPath: fence.addonPath, originalProxyEnvironment: originalProxies } } : {}),
-    })
+    } satisfies StartCommand)
     if (!exited) {
       state.pushCredentialTable = pushThisGeneration
       credentialPublication = attachCredentialPublication({ table: () => credentialTable(options.userDataPath, credentialLog), post: (message) => child.postMessage(message) })
@@ -1409,7 +1412,7 @@ export async function spawnLocalServer(
           try {
             if (circuit) await circuit.plannedStop(purpose, generation)
           } finally {
-            await requestSidecarStop({ postMessage: command => child.postMessage(command), kill: terminate }, exit.promise, purpose)
+            await requestSidecarStop({ postMessage: command => control.post(command), kill: terminate }, exit.promise, purpose)
           }
         })()
         return stopping

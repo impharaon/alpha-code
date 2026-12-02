@@ -72,8 +72,10 @@ describe("assertReleaseSource", () => {
   test("R-08:HEAD 离开冻结的发布源 ⇒ release-source-changed(即使新 HEAD 也在主线上)", () => {
     const cwd = fixture()
     const frozen = git(cwd, "rev-parse", "HEAD")
-    advance(cwd)
+    const moved = advance(cwd)
+    git(cwd, "fetch", "origin", "alpha")
     git(cwd, "merge", "--ff-only", "origin/alpha")
+    expect(git(cwd, "rev-parse", "HEAD")).toBe(moved) // HEAD really left the frozen commit (and is on the main line)
     expect(codeOf(() => assertReleaseSource(cwd, frozen))).toBe("release-source-changed")
   })
   test("R-08:历史被改写、源不再可达 ⇒ release-source-not-ancestor", () => {

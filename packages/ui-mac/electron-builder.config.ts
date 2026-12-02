@@ -160,7 +160,7 @@ const getBase = (appId: string): Configuration => ({
     identity: shouldSign ? (process.env.CODEPUPPY_SIGN_IDENTITY ?? undefined) : "-",
     sign: async (options) => {
       const { finalizeVideoSignatures } = await import("./scripts/video-runtime-artifacts")
-      const { connectorNodeSigningOptions, finalizeLauncherSignatures } = await import("./src/main/connector-launchers")
+      const { connectorNodeSigningOptions, finalizeLauncherSignatures } = await import("./src/shared/connector-launchers-manifest")
       // Resolve through the declared electron-builder dependency; retain its
       // signer, identity, entitlements, retry policy and child-before-parent order.
       const require = createRequire(import.meta.url)
@@ -228,7 +228,7 @@ const getBase = (appId: string): Configuration => ({
     if (target.platform === "win32") {
       // Windows has no parent resource seal: refresh the inventories here; on macOS the sign callback does it before the outer seal.
       const { finalizeVideoSignatures } = await import("./scripts/video-runtime-artifacts")
-      const { finalizeLauncherSignatures } = await import("./src/main/connector-launchers")
+      const { finalizeLauncherSignatures } = await import("./src/shared/connector-launchers-manifest")
       finalizeLauncherSignatures(resourcesDir)
       finalizeVideoSignatures(resourcesDir)
     }

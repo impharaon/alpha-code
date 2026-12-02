@@ -122,7 +122,8 @@ async function refreshStagedInventories(input: {
   }
   const declaration = path.join(input.staging, "office-mcp", "tools.json")
   const declaresVideo = () => Boolean((JSON.parse(fs.readFileSync(declaration, "utf8")) as { formats?: Record<string, unknown> }).formats?.[VIDEO_DECLARATION_ID])
-  if (video.length && fs.existsSync(path.join(input.staging, "video-mcp", "runtime.json")) && fs.existsSync(declaration) && declaresVideo())
+  // Development may lack dist-video (server.js / speech-worker.js): only finalize when the video-mcp sources were staged too.
+  if (video.length && input.staged.includes("video-mcp") && fs.existsSync(path.join(input.staging, "video-mcp", "runtime.json")) && fs.existsSync(declaration) && declaresVideo())
     finalizeVideoSignatures(input.staging)
   if (input.readiness === "package") await verifyBundledRuntimes({ manifest: extraResources, target: input.target, stage: "afterPack", packageDir: input.packageDir, resourcesDir: input.staging })
 }

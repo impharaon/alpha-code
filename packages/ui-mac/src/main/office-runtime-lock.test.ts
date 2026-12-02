@@ -127,10 +127,12 @@ test("pip install retries only transient network failures", async () => {
     "ERROR: Could not install packages due to an OSError: HTTPSConnectionPool(host='files.pythonhosted.org', port=443): Max retries exceeded with url",
     "pip._vendor.urllib3.exceptions.ReadTimeoutError: HTTPSConnectionPool(host='pypi.org', port=443): Read timed out.",
     "Temporary failure in name resolution",
+    "ERROR: HTTP error 429 while getting https://files.pythonhosted.org/packages/x.whl",
+    // A transient DNS / TCP failure ends with pip's "No matching distribution" summary; the network cause decides.
+    "WARNING: Retrying (Retry(total=4)) after connection broken by 'NewConnectionError(...: Failed to establish a new connection)': /simple/openpyxl/\nERROR: Could not find a version that satisfies the requirement openpyxl==3.1.5\nERROR: No matching distribution found for openpyxl==3.1.5",
   ]) expect(pipFailureIsTransient(exited(transient))).toBe(true)
   for (const permanent of [
     "ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE.",
-    "ERROR: No matching distribution found for pydantic==9.9.9",
     "ERROR: ResolutionImpossible: for help visit https://pip.pypa.io/",
     "SyntaxError: invalid syntax",
   ]) expect(pipFailureIsTransient(exited(permanent))).toBe(false)

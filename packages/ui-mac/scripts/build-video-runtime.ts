@@ -26,24 +26,26 @@ export async function videoBuildSource(role: SourceRole) {
   return (await downloadBuildAsset({ component: `video-runtime/${role}`, pin: lock.sources[role] })).path
 }
 
-/** Source trees this process extracted itself from a digest-verified archive; only these are reused. */
-const extractedThisRun = new Set<string>()
+/** Per compileVideoRuntime call (keyed by its root): source trees that call extracted itself from a digest-verified archive.
+ *  Only these are reused; outside a compile call, or in a later call on the same root, everything is extracted afresh. */
+const extractedByCompile = new Map<string, Set<string>>()
+
+/** Remove whatever sits at `target` before an extraction or build writes there (tar restores archive mtimes, so stale outputs survive). */
+async function clearStale(target: string) {
+  await rm(target, { recursive: true, force: true })
+}
 
 export async function expandVideoBuildSource(root: string, role: SourceRole, directory: string) {
   const archive = await videoBuildSource(role)
   const result = path.join(directory, lock.sources[role].root)
-  if (extractedThisRun.has(result)) return result
+  const extracted = extractedByCompile.get(root)
+  if (extracted?.has(result)) return result
   // #1882 R-03: a tree already sitting in a caller-supplied sourceRoot is not proof of the pinned archive. Replace it with a fresh
   // extraction of the verified archive, so whatever builds here is publishable under the lock's fingerprint.
-  if (
-    await stat(result)
-      .then(() => true)
-      .catch(() => false)
-  )
-    await rm(result, { recursive: true, force: true })
+  await clearStale(result)
   await mkdir(directory, { recursive: true })
   await runVideoBuild([Bun.which("tar") ?? "tar", "-xf", archive, "-C", directory], root)
-  extractedThisRun.add(result)
+  extracted?.add(result)
   return result
 }
 
@@ -107,14 +109,10 @@ async function npmVideoPackage(root: string, tuple: VideoNpmTuple) {
   const archive = (await downloadBuildAsset({ component: `video-runtime/npm/${tuple.name}`, pin: { ...pin, integrity: tuple.integrity } })).path
   const directory = path.join(root, "npm", tuple.name.replaceAll("/", "-"))
   const result = path.join(directory, "package")
-  if (
-    !(await stat(result)
-      .then((entry) => entry.isDirectory())
-      .catch(() => false))
-  ) {
-    await mkdir(directory, { recursive: true })
-    await runVideoBuild([Bun.which("tar") ?? "tar", "-xf", archive, "-C", directory], root)
-  }
+  // Same rule as expandVideoBuildSource: an existing package tree under the root is replaced by the verified archive's contents.
+  await clearStale(result)
+  await mkdir(directory, { recursive: true })
+  await runVideoBuild([Bun.which("tar") ?? "tar", "-xf", archive, "-C", directory], root)
   return result
 }
 
@@ -223,6 +221,16 @@ export async function buildVideoRuntime(
 }
 
 async function compileVideoRuntime(target: VideoTarget, root: string, directory: string, buildFingerprint: string) {
+  // Reuse of extracted sources is scoped to this one call (#1882 R2): a later call on the same root extracts afresh.
+  extractedByCompile.set(root, new Set())
+  try {
+    await compileVideoRuntimeOnce(target, root, directory, buildFingerprint)
+  } finally {
+    extractedByCompile.delete(root)
+  }
+}
+
+async function compileVideoRuntimeOnce(target: VideoTarget, root: string, directory: string, buildFingerprint: string) {
   const tools = await videoBuildTools(root, target)
   const wrapper = await expandVideoBuildSource(root, "whisper-node", path.join(root, "whisper-source"))
   if (!(await stat(path.join(wrapper, "whisper.cpp/CMakeLists.txt")).catch(() => undefined))) {
@@ -234,6 +242,7 @@ async function compileVideoRuntime(target: VideoTarget, root: string, directory:
   const require = createRequire(import.meta.url)
   const headers = path.join(path.dirname(require.resolve("node-api-headers/package.json")), "include")
   const build = path.join(root, target === "darwin-arm64" ? "build-whisper" : "build-whisper-win32-x64")
+  await clearStale(build) // no stale .o / index.node from an earlier configure under a caller-supplied root
   await runVideoBuild(
     [tools.cmake, "-S", wrapper, "-B", build, ...tools.flags, ...WHISPER_CMAKE_FLAGS.common, ...WHISPER_CMAKE_FLAGS[target], `-DCMAKE_JS_INC=${headers};${addon}`],
     root,
@@ -283,6 +292,7 @@ async function compileVideoRuntime(target: VideoTarget, root: string, directory:
     )
   } else {
     const prefix = path.join(root, "ocr-win-prefix")
+    await clearStale(prefix)
     for (const [role, options] of [
       [
         "jpeg",
@@ -317,6 +327,7 @@ async function compileVideoRuntime(target: VideoTarget, root: string, directory:
     ] as const) {
       const source = await expandVideoBuildSource(root, role, path.join(root, "component-sources"))
       const output = path.join(root, `win-build-${lock.sources[role].root}`)
+      await clearStale(output) // --fresh resets the CMake cache only, not the objects
       await runVideoBuild(
         [
           tools.cmake,

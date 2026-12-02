@@ -449,8 +449,8 @@ function measure(dir: string) {
  *  conflicts are permanent and never retried. */
 export function pipFailureIsTransient(error: unknown) {
   const text = error instanceof Error ? error.message : String(error)
-  if (/DO NOT MATCH THE HASHES|No matching distribution|ResolutionImpossible|conflicting dependencies|Invalid requirement/i.test(text)) return false
-  return /ConnectionError|NewConnectionError|Max retries exceeded|ReadTimeoutError|ConnectTimeoutError|Temporary failure in name resolution|nodename nor servname|Connection (reset|refused|aborted)|IncompleteRead|ProtocolError|SSLError|HTTP error 5\d\d|\b50[0-9] Server Error/i.test(text)
+  if (/DO NOT MATCH THE HASHES|ResolutionImpossible|conflicting dependencies|Invalid requirement/i.test(text)) return false
+  return /ConnectionError|NewConnectionError|Max retries exceeded|ReadTimeoutError|ConnectTimeoutError|Temporary failure in name resolution|nodename nor servname|Connection (reset|refused|aborted)|IncompleteRead|ProtocolError|SSLError|HTTP error (?:5\d\d|408|429)|\b(?:50[0-9]|408|429) (?:Server Error|Client Error|Request Timeout|Too Many Requests)/i.test(text)
 }
 
 function run(cmd: string, args: string[], options: { env?: Record<string, string>; cwd?: string; input?: string } = {}): string {

@@ -4,9 +4,10 @@ import { spawnSync } from "node:child_process"
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { createMainBuildContext, createMainBuildContract, mainBuildForBun, mainBuildForVite, readMainBuildContext } from "./main-build-contract"
+import { mergeConfig } from "vite"
+import { createMainBuildContext, createMainBuildContract, mainBuildForBun, mainBuildForVite, readMainBuildContext } from "../../scripts/main-build-contract"
 
-const packageDir = resolve(import.meta.dir, "..")
+const packageDir = resolve(import.meta.dir, "../..")
 // Actual package metadata and scanner sources are the fixtures; no invented dependency format.
 const context = createMainBuildContext(packageDir, "production", { ALPHA_ENV: "prod", OPENCODE_CHANNEL: "beta", CODEPUPPY_TARGET_ARCH: "arm64" })
 const request = { context, entrypoints: { index: "src/main/index.ts" }, outDirectory: join(packageDir, "out/main"), engine: { kind: "built-engine" as const } }
@@ -22,10 +23,16 @@ test("Vite and Bun share main definitions, externals, source aliases and virtual
   expect(vite.build?.externalizeDeps).toBe(false)
   expect(contract.external).not.toContain("@codepuppy/kernel")
   expect(contract.external).not.toContain("@codepuppy/contracts-consumer")
-  const external = vite.build!.rollupOptions!.external as (id: string) => boolean
-  expect(external("electron")).toBe(true)
-  expect(external("electron-log/main")).toBe(true)
+  // #1882 R2 Blocker: test the externals as Rollup sees them after electron-vite's preset merges its own array with ours
+  // (Vite mergeConfig concatenates arrays; Rollup's matcher only compares strings and tests regexps, never calls a function).
+  const merged = mergeConfig({ build: { rollupOptions: { external: ["electron", /^electron\/.+/] } } }, { build: vite.build! }) as { build: { rollupOptions: { external: unknown[] } } }
+  const ids = merged.build.rollupOptions.external
+  expect(ids.every((item) => typeof item === "string" || item instanceof RegExp)).toBe(true)
+  const external = (id: string) => ids.some((item) => (typeof item === "string" ? item === id : (item as RegExp).test(id)))
+  for (const id of ["electron", "electron-log/main", "electron-updater", "@lydell/node-pty-darwin-arm64", "@lydell/node-pty-darwin-arm64/build/Release/pty.node"])
+    expect([id, external(id)]).toEqual([id, true])
   expect(external("@codepuppy/kernel/agent")).toBe(false)
+  expect(external("electron-updater-extra")).toBe(false)
   expect(contract.virtualModules["virtual:opencode-server"]).toEqual({ kind: "file", path: join(packageDir, "dist-engine/engine.mjs"), external: false })
   expect(contract.virtualModules["virtual:codepuppy-shell-scan"].kind).toBe("source")
   expect(bun.banner).toBe(contract.banner)

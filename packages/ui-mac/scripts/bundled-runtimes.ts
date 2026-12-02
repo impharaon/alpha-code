@@ -134,7 +134,7 @@ export async function verifyBundledRuntimes(input: {
     const root = resourceRoot(item, input.stage, input.packageDir, input.resourcesDir)
     for (const { check } of item.checks.filter((entry) => entry.stage === input.stage)) {
       if (check === "launcher") {
-        const { checkLauncherBundle } = await import("../src/main/connector-launchers")
+        const { checkLauncherBundle } = await import("../src/shared/connector-launchers-manifest")
         await checkLauncherBundle(root, launcherTarget)
       } else if (check === "document-assets") {
         const { readDocumentAssets } = await import("../src/shared/document-resources")

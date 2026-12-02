@@ -49,7 +49,8 @@ export function createMainBuildContext(
   const environment = env.ALPHA_ENV
   if (environment !== "prod" && environment !== "staging" && environment !== "dev")
     throw new Error("[environments] ALPHA_ENV must be prod, staging or dev")
-  const channel = env.OPENCODE_CHANNEL === "latest" ? "prod" : env.OPENCODE_CHANNEL ?? "dev"
+  // "latest" is not a channel here: it fails closed below (design §4.1 / §4.8).
+  const channel = env.OPENCODE_CHANNEL || "dev"
   if (channel !== "dev" && channel !== "beta" && channel !== "prod") throw new Error("Invalid OPENCODE_CHANNEL")
   const target: DesktopTarget = process.platform === "darwin"
     ? { platform: "darwin", arch: resolveMacTargetArch(env) }
@@ -126,7 +127,9 @@ export function mainBuildForVite(input: MainBuildRequest): NonNullable<UserConfi
       externalizeDeps: false,
       rollupOptions: {
         input: { ...contract.entrypoints },
-        external: (id) => contract.external.some((name) => id === name || id.startsWith(`${name}/`)),
+        // An array, not a function: electron-vite merges its own external array with ours (Vite mergeConfig concatenates), and Rollup
+        // turns an array into a Set of strings / regexps — a function inside that array is never called (#1882 R2 Blocker).
+        external: contract.external.flatMap((name) => [name, new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/`)]),
         output: { banner: contract.banner },
       },
     },

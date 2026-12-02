@@ -47,7 +47,9 @@ import { AUTOMATION_PROFILES } from "@opencode/schema/codepuppy-unattended"
 import { createDeepLinkQueue, trackRendererLifecycle } from "../../../src/main/deep-link-queue"
 import { unattendedRuns } from "../../../src/main/codepuppy-unattended"
 import { parseUnattendedAck } from "../../../src/main/codepuppy-sidecar-messages"
-import type { FenceAddon } from "../../../src/main/process-fence-apply"
+import type { WriteApprovalKind } from "../../../src/shared/directory-write-approval"
+// R-06:wire 形状只认 sidecar 的协议属主 —— 修订字段改了而这里没跟,PR typecheck 即红。
+import type { FenceRevisionAck, FenceRevisionCommand, SidecarControlMessage } from "../../../src/main/sidecar-protocol"
 import { dict } from "../../../src/renderer/i18n/zh"
 import { credentialLayout } from "../../../src/main/codepuppy-secret-files"
 const root = process.env.CODEPUPPY_WINDOW_RUN!
@@ -130,28 +132,10 @@ const links = createDeepLinkQueue({
   },
 })
 const shellQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`
-let grantFault: "native" | "timeout" | undefined
-const nativeDlopen = process.dlopen
-process.dlopen = (module, filename, flags) => {
-  nativeDlopen(module, filename, flags)
-  if (!String(filename).endsWith("/codepuppy_fence.node")) return
-  const holder = module as { exports: FenceAddon },
-    raw = holder.exports
-  const wrapped = Object.create(raw)
-  Object.defineProperty(wrapped, "issueFileExtensionToProcess", {
-    value: (kind: string, directory: string, pid: number) => {
-      const result = raw.issueFileExtensionToProcess(
-        kind,
-        directory,
-        grantFault && directory === directories.failed ? 2147483647 : pid,
-      )
-      if (directory === directories.failed && result.token === null)
-        record("native-failure", { step: result.step, errno: result.errno })
-      return result
-    },
-  })
-  holder.exports = wrapped
-}
+// Fault injection sits on the real control channel only (ADR-051 Plan B): "worker" hands the sidecar a revision whose profile the
+// real file-worker launch cannot compile; "timeout" drops the revision before it reaches the sidecar.
+let grantFault: "worker" | "timeout" | undefined
+const UNCOMPILABLE_PROFILE = "(version 1)(deny file-write*)("
 function assert(ok: unknown, why: string): asserts ok {
   if (!ok) throw new Error(why)
 }
@@ -306,7 +290,6 @@ async function finish(error?: unknown) {
     report.inputs = await evaluate("window.__cpInputs").catch(() => [])
   }
   await listener?.stop()
-  process.dlopen = nativeDlopen
   writeFileSync(join(root, "window-result.json"), JSON.stringify(report, null, 2))
   app.exit(error ? 1 : 0)
 }
@@ -374,39 +357,61 @@ async function run() {
     egressProxy: async () => ({ port: modelPort }),
     fenceRun: tracker,
     planFence: (input) => {
-      const workspaces = [...new Set([A, ...readWorkspaceTruthOrThrow(truthPath, { readFileSync }), ...input.carriedWorkspaces])]
+      const baseWorkspaces = [...new Set([A, ...readWorkspaceTruthOrThrow(truthPath, { readFileSync }), ...input.carriedWorkspaces])]
       // SPEC-engine-config-fence:生产 profile 带受保护配置集(生产计划器那一步落真实路径、预建目录),资格判定读同一份目录位置
       const roots = resolveEngineRoots(process.env, home)
       const fenceSet = planConfigFence(
         {standaloneConfigDirectory: input.engineConfigDirectory,  userDataPath: engineData, appStateRoot: env.casBaseRoot, codepuppyGlobalRoot: env.mutableRoot, engineConfigDirectory: input.engineConfigDirectory, roots },
         { realpath: (path) => realpathSync.native(path), mkdirp: (path) => void mkdirSync(path, { recursive: true }) },
       )
+      // The same inputs as production's planFence.revise: granted directories join the workspaces, granted new paths the new paths.
+      const render = (granted: ReadonlyMap<string, WriteApprovalKind> = new Map()) => {
+        const workspaces = [...new Set([...baseWorkspaces, ...[...granted].filter(([, kind]) => kind === "directory").map(([path]) => path)])]
+        const newPaths = [...input.carriedNewPaths, ...[...granted].filter(([, kind]) => kind === "new-path").map(([path]) => path)]
+        return {
+          workspaces,
+          profile: renderProcessFenceProfile({
+            workspaces,
+            newPaths,
+            codepuppyGlobalRoot: env.mutableRoot,
+            userDataPath: engineData,
+            stateHome: process.env.XDG_STATE_HOME!,
+            roots,
+            egressProxyPort: modelPort,
+            configFence: fenceSet.configFence,
+            homebrewFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: engineData }).fence, { realpath: (p) => realpathSync.native(p) }),
+          }),
+        }
+      }
       return {
-      addonPath: join(process.resourcesPath, "codepuppy-fence/codepuppy_fence.node"),
-      workspaces,
-      configFenceRoots: fenceSet.configFenceRoots,
-      profile: renderProcessFenceProfile({
-        workspaces,
-        codepuppyGlobalRoot: env.mutableRoot,
-        userDataPath: engineData,
-        stateHome: process.env.XDG_STATE_HOME!,
-        roots,
-        egressProxyPort: modelPort,
-        configFence: fenceSet.configFence,
-        homebrewFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: engineData }).fence, { realpath: (p) => realpathSync.native(p) }),
-      }),
+        addonPath: join(process.resourcesPath, "codepuppy-fence/codepuppy_fence.node"),
+        configFenceRoots: fenceSet.configFenceRoots,
+        ...render(),
+        revise: (granted) => ({ profile: render(granted).profile }),
       }
     },
     fork: (file, args, options) => {
       engine = utilityProcess.fork(file, args, options)
       const post = engine.postMessage.bind(engine)
-      engine.postMessage = (message, ports) => {
-        if (grantFault === "timeout" && message?.type === "grant-write") {
-          record("grant-dropped", { id: message.id })
-          return
+      engine.postMessage = (message: SidecarControlMessage, ports) => {
+        if (message.type === "fence-revision" && grantFault) {
+          const target = grantFault === "worker" ? directories.failed! : directories.timeout!
+          if (message.granted.includes(target)) {
+            if (grantFault === "timeout") {
+              record("revision-dropped", { revision: message.revision })
+              return
+            }
+            const broken: FenceRevisionCommand = { ...message, profile: UNCOMPILABLE_PROFILE }
+            record("revision-broken", { revision: message.revision })
+            post(broken, ports)
+            return
+          }
         }
         post(message, ports)
       }
+      engine.on("message", (message: FenceRevisionAck | { type?: unknown }) => {
+        if (message.type === "fence-revision-ack" || message.type === "fence-revision-failed") record("revision-reply", { ...message })
+      })
       engine.on("exit", (code) => record("engine-exit", { code }))
       return engine
     },
@@ -845,19 +850,20 @@ async function run() {
   assert(statSync(firmlinkHome, { bigint: true }).ino === statSync(home, { bigint: true }).ino, "HOME firmlink sample differs")
   await pick(firmlinkHome)
   await residual("home-or-app-state", firmlinkHome, "home-or-app-state")
-  grantFault = "native"
+  grantFault = "worker"
   await pick(directories.failed)
-  await residual("grant-failed-native", directories.failed, "grant-failed")
+  await residual("grant-failed-worker", directories.failed, "grant-failed")
   assert(
-    events.some((event) => event.event === "native-failure" && event.step === "task_name_for_pid"),
-    "native arm did not hit real task_name_for_pid failure",
+    events.some((event) => event.event === "revision-broken") &&
+      events.some((event) => event.event === "revision-reply" && event.type === "fence-revision-failed"),
+    "worker arm did not get a real file-worker revision failure from the sidecar",
   )
   grantFault = "timeout"
   await pick(directories.timeout)
   await residual("grant-failed-timeout", directories.timeout, "grant-failed")
   assert(
-    events.some((event) => event.event === "grant-dropped"),
-    "timeout arm did not drop a real grant message",
+    events.some((event) => event.event === "revision-dropped"),
+    "timeout arm did not drop a real fence revision",
   )
   grantFault = undefined
   // Spec v3: a rewritten session restored by the current layout is a reachable,

@@ -7,10 +7,14 @@ import { join } from "node:path"
 import { buildCodePuppyBootstrap } from "../../../src/main/codepuppy-bootstrap-build"
 import { credentialLayout, readCredentialTable } from "../../../src/main/codepuppy-secret-files"
 import { engineAuthorization } from "../../../src/main/engine-authorization"
+import { createFenceRevisionRequester } from "../../../src/main/execution-fence-revision"
 import { loadFenceAddon } from "../../../src/main/process-fence-apply"
-import { renderProcessFenceProfile, resolveEngineRoots, WORKSPACE_WRITE_EXTENSION_CLASS } from "../../../src/main/process-fence-profile"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../src/main/process-fence-profile"
 import { planConfigFence, planCredentialStores } from "../../../src/main/process-fence-plan"
-import { buildWriteProbeCommand, createWriteGrantRequester, parseWriteProbeReply } from "../../../src/main/workspace-write-probe"
+import { sidecarEgressProxyEnv } from "../../../src/main/sidecar-env"
+// R-06:wire 形状只认 sidecar 的协议属主 —— 启动/修订字段改了而这里没跟,PR typecheck 即红(签名运行是否 skip 与此无关)。
+import type { FenceRevisionAck, FenceRevisionCommand, SidecarControlPort, StartCommand } from "../../../src/main/sidecar-protocol"
+import { buildWriteProbeCommand, parseWriteProbeReply } from "../../../src/main/workspace-write-probe"
 
 const run = process.env.CODEPUPPY_G0_RUN!
 const reportPath = process.env.CODEPUPPY_G0_REPORT!
@@ -32,11 +36,10 @@ const waitFor = async (condition: () => boolean, why: string, timeout = 30_000) 
 }
 const quote = (text: string) => `'${text.replace(/'/g, "'\\''")}'`
 const addonPath = join(process.resourcesPath, "codepuppy-fence/codepuppy_fence.node")
-const helper = join(app.getAppPath(), "out/main/chunks/assets/g0-issue-probe").replace("app.asar/", "app.asar.unpacked/")
 const password = "g0-isolated-test"
 let generations = 0
 
-async function boot(name: string, variant = "production") {
+async function boot(name: string) {
   const root = join(run, name)
   const A = join(root, "A")
   const B = join(root, "B")
@@ -62,10 +65,8 @@ async function boot(name: string, variant = "production") {
     {standaloneConfigDirectory: join(roots.configHome, "opencode"),  userDataPath: userData, appStateRoot: join(root, "codepuppy-state"), codepuppyGlobalRoot: globalRoot, engineConfigDirectory: join(roots.configHome, "opencode"), roots },
     { realpath: (path) => realpathSync.native(path), mkdirp: (path) => void mkdirSync(path, { recursive: true }) },
   ).configFence
-  let profile = renderProcessFenceProfile({ workspaces: [A], codepuppyGlobalRoot: globalRoot, userDataPath: userData, stateHome: env.XDG_STATE_HOME, roots, egressProxyPort: 59999, configFence, homebrewFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: userData }).fence, { realpath: (path) => realpathSync.native(path) }) })
-  if (variant === "file-only") profile = profile.replace(/\(deny file-issue-extension[\s\S]*?\(extension-class "[^"]+"\)\)/, `(deny file-issue-extension (extension-class "${WORKSPACE_WRITE_EXTENSION_CLASS}"))`)
-  if (variant === "no-deny") profile = profile.replace(/\(deny file-issue-extension[\s\S]*?\(extension-class "[^"]+"\)\)/, "")
-  // Keep the test helper outside asar: it is an independently executed Mach-O signed with the package.
+  // The production renderer; a revision re-renders the same inputs with the granted directories / new paths added.
+  const render = (workspaces: readonly string[], newPaths: readonly string[] = []) => renderProcessFenceProfile({ workspaces: [A, ...workspaces], newPaths: [...newPaths], codepuppyGlobalRoot: globalRoot, userDataPath: userData, stateHome: env.XDG_STATE_HOME, roots, egressProxyPort: 59999, configFence, homebrewFence: [], credentialStores: planCredentialStores(credentialLayout({ userDataPath: userData }).fence, { realpath: (path) => realpathSync.native(path) }) })
   const child = utilityProcess.fork(join(app.getAppPath(), "out/main/sidecar.js"), [], { cwd: A, env, stdio: "pipe" })
   children.push(child)
   const log: string[] = []
@@ -76,20 +77,24 @@ async function boot(name: string, variant = "production") {
   let exited: number | undefined
   let pid: number | undefined
   child.once("spawn", () => { pid = child.pid; record("engine-spawn", { name, pid }) })
-  const grants = createWriteGrantRequester((command) => child.postMessage(command))
+  const control: SidecarControlPort = { post: (message) => child.postMessage(message) }
+  const revisions = createFenceRevisionRequester((command) => control.post(command))
   const probes = new Map<number, (outcome: string) => void>()
   let seq = 100_000
   child.on("message", (message) => {
-    if (grants.receive(message)) return
+    if (revisions.receive(message)) return
     const probe = parseWriteProbeReply(message)
     if (probe) { probes.get(probe.id)?.(probe.outcome); probes.delete(probe.id); return }
     if (message?.type === "ready") { ready = true; record("engine-ready", { name, pid: child.pid }) }
     if (message?.type === "error") failure = message.error.message
   })
-  child.on("exit", (code) => { exited = code; grants.close(`exit ${code}`); record("engine-exit", { name, pid, code }) })
+  child.on("exit", (code) => { exited = code; revisions.close(); record("engine-exit", { name, pid, code }) })
   const port = 40000 + Math.floor(Math.random() * 10000)
-  child.postMessage({
-    type: "start", hostname: "127.0.0.1", port, password, fence: { profile, addonPath },
+  const start: StartCommand = {
+    type: "start", hostname: "127.0.0.1", port, password,
+    // The real pre-start snapshot of the proxy variables, read the way spawnLocalServer reads it.
+    fence: { profile: render([]), addonPath, originalProxyEnvironment: Object.fromEntries(Object.keys(sidecarEgressProxyEnv(1)).map((key) => [key, (env as Record<string, string | undefined>)[key]])) },
+    packageManagerEnvironment: {},
     // SPEC-stored-credentials-fence T1:start 必带 main 交来的凭据整表(生产读法)
     credentials: readCredentialTable(credentialLayout({ userDataPath: userData }).tables),
     bootstrap: buildCodePuppyBootstrap({ purpose: "interactive",standaloneConfigDirectory: join(userData, "engine-config"), engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { CODEPUPPY_JSONC_TRUTH_DISABLE: "1", CODEPUPPY_MODELS_DISABLE: "1", OPENCODE_ENABLE_FILEWATCH: "0" }, home: userData, userDataPath: userData }), database: join(userData, "engine.db"), config: join(userData, "engine-config") },
@@ -100,7 +105,8 @@ async function boot(name: string, variant = "production") {
       // Each boot is its own engine generation, numbered by main as spawnLocalServer does (options.generation).
       sidecarGeneration: ++generations,
     }),
-  })
+  }
+  control.post(start)
   await waitFor(() => ready || !!failure || exited !== undefined, `${name} engine ready`, 90_000)
   assert(ready, `${name}: ${failure || `exit ${exited}`}\n${log.join("").slice(-5000)}`)
   const api = async (method: string, path: string, body?: unknown) => {
@@ -120,16 +126,32 @@ async function boot(name: string, variant = "production") {
   const probe = (directory: string) => new Promise<string>((resolve) => {
     const id = ++seq
     probes.set(id, resolve)
-    child.postMessage(buildWriteProbeCommand(id, directory))
+    control.post(buildWriteProbeCommand(id, directory))
     setTimeout(() => { if (!probes.has(id)) return; probes.delete(id); resolve("timeout") }, 5000).unref()
   })
   const stop = async () => {
-    child.postMessage({ type: "stop" })
+    control.post({ type: "stop" })
     await waitFor(() => exited !== undefined, `${name} stop`, 10_000)
     assert(exited === 0, `${name}: stop exited ${exited}`)
     writeFileSync(join(root, "sidecar.log"), log.join(""))
   }
-  return { child, A, B, C, root, grants, shell, probe, stop, files: () => ({ B: readdirSync(B).sort(), C: readdirSync(C).sort() }) }
+  // main's side of a revision: the production requester, with this generation's monotonically numbered revisions.
+  // `granted` / `newPaths` are cumulative, as main's granted map is.
+  let revision = 0
+  const revise = (granted: readonly string[], newPaths: readonly string[] = [], number = ++revision): Promise<FenceRevisionAck> => {
+    const command: FenceRevisionCommand = { type: "fence-revision", revision: number, profile: render(granted, newPaths), granted: [...granted, ...newPaths] }
+    return revisions.request(command)
+  }
+  return { child, A, B, C, root, revise, revision: () => revision, shell, probe, stop, files: () => ({ B: readdirSync(B).sort(), C: readdirSync(C).sort() }) }
+}
+
+/** An ACK is exhaustively one of the two protocol shapes; anything else is a protocol drift. */
+const outcome = (ack: FenceRevisionAck): "applied" | "failed" => {
+  switch (ack.type) {
+    case "fence-revision-ack": return "applied"
+    case "fence-revision-failed": return "failed"
+    default: { const drift: never = ack; throw new Error(`unknown fence revision reply ${JSON.stringify(drift)}`) }
+  }
 }
 
 async function runGate() {
@@ -157,66 +179,77 @@ async function runGate() {
     await waitFor(() => existsSync(join(engine.A, "new.exit")), "new child write")
     record("new-write", { pid: Number(readFileSync(join(engine.A, "new.pid"), "utf8")), exit: Number(readFileSync(join(engine.A, "new.exit"), "utf8")) })
   }
+
+  // ADR-051 Plan B: a revision swaps in a new file worker and updates the spawn floor; children started before it keep the
+  // profile they were spawned under, so the existing child's B write stays refused while the new child's lands.
   const engine = await boot("granted")
-  assert(await engine.probe(engine.B) === "denied", "B must be denied before grant")
-  assert(await engine.probe(engine.C) === "denied", "C must be denied before grant")
+  assert(await engine.probe(engine.B) === "denied", "B must be denied before the revision")
+  assert(await engine.probe(engine.C) === "denied", "C must be denied before the revision")
   const existing = await startExisting(engine)
-  record("issue-start", { pid: engine.child.pid })
-  const issued = addon.issueFileExtensionToProcess(WORKSPACE_WRITE_EXTENSION_CLASS, engine.B, engine.child.pid!)
-  if (issued.token === null) throw new Error(`G0 issue failed: step=${issued.step} errno=${issued.errno}`)
-  const token = issued.token
+  record("revision-start", { pid: engine.child.pid })
   const before = performance.now()
-  const granted = await engine.grants.request(token)
-  record("consume", { pid: engine.child.pid, outcome: granted.outcome, roundTripMs: performance.now() - before })
-  assert(granted.outcome === "granted", `G0 consume failed: ${granted.detail}`)
-  const mainReplay = addon.consumeExtension(token)
-  assert(mainReplay.handle === -1, "unfenced main must not consume the bound token")
+  const granted = await engine.revise([engine.B])
+  record("revision-reply", { pid: engine.child.pid, outcome: outcome(granted), roundTripMs: performance.now() - before })
+  assert(outcome(granted) === "applied", `G0 revision failed: ${JSON.stringify(granted)}`)
   await finishWrites(engine, existing)
-  assert(await engine.probe(engine.B) === "writable", "B must be writable after consume")
+  assert(await engine.probe(engine.B) === "writable", "B must be writable after the revision ACK")
   assert(await engine.probe(engine.C) === "denied", "C must remain denied")
-  // Measure fresh directories, bypassing neither native issuance nor the production sidecar
-  // message loop. Probes are outside the timed interval and remove their own files.
+  // Each sample is one production revision of a fresh directory, request through ACK. Probes are outside the timed interval.
   const samplesMs: number[] = []
+  const sampled: string[] = [engine.B]
   for (let index = 0; index < 100; index++) {
     const directory = join(engine.root, "grant-samples", String(index))
     mkdirSync(directory, { recursive: true })
     assert(await engine.probe(directory) === "denied", `latency sample ${index}: initially writable`)
+    sampled.push(directory)
     const start = performance.now()
-    const sample = addon.issueFileExtensionToProcess(WORKSPACE_WRITE_EXTENSION_CLASS, directory, engine.child.pid!)
-    assert(sample.token !== null, `latency sample ${index}: issue failed`)
-    const reply = await engine.grants.request(sample.token)
+    const reply = await engine.revise(sampled)
     const elapsed = performance.now() - start
-    assert(reply.outcome === "granted", `latency sample ${index}: consume failed`)
+    assert(outcome(reply) === "applied", `latency sample ${index}: revision failed ${JSON.stringify(reply)}`)
     samplesMs.push(elapsed)
     assert(await engine.probe(directory) === "writable", `latency sample ${index}: still denied`)
     assert(readdirSync(directory).length === 0, `latency sample ${index}: probe left files`)
   }
   const ordered = [...samplesMs].sort((left, right) => left - right)
-  report.grantLatency = { samplesMs, count: samplesMs.length, p50Ms: ordered[49], p99Ms: ordered[98], interval: "main issue start through production sidecar consume reply" }
+  report.grantLatency = { samplesMs, count: samplesMs.length, p50Ms: ordered[49], p99Ms: ordered[98], interval: "main fence-revision request through production sidecar ACK (new file worker ready)" }
   record("latency-complete", { pid: engine.child.pid, count: samplesMs.length, p50Ms: ordered[49], p99Ms: ordered[98] })
-  arms.granted = { pid: engine.child.pid, existingPid: existing.pid, files: engine.files(), grant: granted, mainReplay }
+  // R-06: a revision that is not newer than the applied one fails and changes nothing — here one that would open C.
+  const applied = engine.revision()
+  const stale = await engine.revise([...sampled, engine.C], [], 1)
+  const duplicate = await engine.revise([...sampled, engine.C], [], applied)
+  assert(outcome(stale) === "failed" && outcome(duplicate) === "failed", `stale revisions must fail: ${JSON.stringify({ stale, duplicate })}`)
+  assert(await engine.probe(engine.C) === "denied", "a stale revision must not make C writable")
+  arms.granted = { pid: engine.child.pid, existingPid: existing.pid, files: engine.files(), revision: outcome(granted), stale: [outcome(stale), outcome(duplicate)] }
   await engine.stop()
 
+  // A new generation starts from its own profile: the previous generation's revision does not carry over.
   const replay = await boot("replay")
-  const replayResult = await replay.grants.request(token)
-  assert(replayResult.outcome === "failed", "new generation must not consume the previous token")
-  assert(await replay.probe(engine.B) === "denied", "previous B must remain denied in new generation")
-  arms.replay = { pid: replay.child.pid, result: replayResult, files: replay.files(), originalFiles: engine.files() }
+  assert(await replay.probe(engine.B) === "denied", "previous B must remain denied in a new generation")
+  arms.replay = { pid: replay.child.pid, files: replay.files(), originalFiles: engine.files() }
   await replay.stop()
 
   const control = await boot("control")
   const controlChild = await startExisting(control)
-  record("no-consume", { pid: control.child.pid })
+  record("no-revision", { pid: control.child.pid })
   await finishWrites(control, controlChild)
   arms.control = { pid: control.child.pid, existingPid: controlChild.pid, files: control.files() }
-  const forged = await control.grants.request("G0-forged-not-a-token")
-  assert(forged.outcome === "failed", "forged token must fail")
-  assert(await control.probe(control.B) === "denied", "forged token must not make B writable")
+  // Malformed revisions reach the sidecar only as unknown input: its parser drops them, so nothing is applied or acknowledged.
+  const forgedReplies: unknown[] = []
+  control.child.on("message", (message) => { if (message?.type === "fence-revision-ack" || message?.type === "fence-revision-failed") forgedReplies.push(message) })
+  const forged: unknown[] = [
+    { type: "fence-revision", revision: 0, profile: "(version 1)(allow default)", granted: [control.B] },
+    { type: "fence-revision", revision: "1", profile: "(version 1)(allow default)", granted: [control.B] },
+    { type: "fence-revision", revision: 1, granted: [control.B] },
+    { type: "fence-revision", revision: 1, profile: "(version 1)(allow default)", granted: [control.B], extra: true },
+  ]
+  for (const message of forged) control.child.postMessage(message)
+  await new Promise((resolve) => setTimeout(resolve, 1000))
+  assert(forgedReplies.length === 0, `malformed revisions must be ignored: ${JSON.stringify(forgedReplies)}`)
+  assert(await control.probe(control.B) === "denied", "malformed revisions must not make B writable")
   await control.stop()
 
-  // SPEC v8 BR-08 (design v7 §6 evidence 16): the production .node issues to paths directly in HOME that do not exist yet — a
-  // folder (C1) and a file (C2) — and the production utilityProcess consumes them; its children create and write both, the
-  // sidecar's own Node writes in the folder, and the sibling and an unissued control stay refused.
+  // SPEC v8 BR-08 (design v7 §6 evidence 16): a revision adds paths directly in HOME that do not exist yet — a folder (C1) and a
+  // file (C2); new children create and write both, and the sibling and an ungranted control stay refused.
   const fresh = await boot("newPath")
   const home = join(fresh.root, "home")
   const folder = join(home, "newfolder"), file = join(home, "note.txt"), sibling = join(home, "sibling.txt"), unissued = join(home, "unissued")
@@ -227,43 +260,38 @@ async function runGate() {
     return Number(readFileSync(marker, "utf8"))
   }
   const controlExit = await exitOf("new-path-control", `mkdir ${quote(folder)}`)
-  const issuedNew: Record<string, unknown> = {}
-  for (const path of [folder, file]) {
-    const issue = addon.issueFileExtensionToProcess(WORKSPACE_WRITE_EXTENSION_CLASS, path, fresh.child.pid!)
-    if (issue.token === null) throw new Error(`G0 new path issue failed: step=${issue.step} errno=${issue.errno}`)
-    issuedNew[path === folder ? "folder" : "file"] = (await fresh.grants.request(issue.token)).outcome
-  }
+  const revised = outcome(await fresh.revise([], [folder, file]))
   const exit = await exitOf("new-path", `mkdir ${quote(folder)} && mkdir -p ${quote(join(folder, "a"))} && echo x > ${quote(join(folder, "a", "b"))} && echo y > ${quote(file)}`)
   const siblingExit = await exitOf("new-path-sibling", `echo s > ${quote(sibling)}`)
   const unissuedExit = await exitOf("new-path-unissued", `mkdir ${quote(unissued)}`)
   arms.newPath = {
-    pid: fresh.child.pid, controlExit, issued: issuedNew, exit, siblingExit, unissuedExit,
+    pid: fresh.child.pid, controlExit, revision: revised, exit, siblingExit, unissuedExit,
     created: { folder: existsSync(join(folder, "a", "b")) ? readFileSync(join(folder, "a", "b"), "utf8") : null, file: existsSync(file) ? readFileSync(file, "utf8") : null, sibling: existsSync(sibling), unissued: existsSync(unissued) },
     probes: { folder: await fresh.probe(folder), home: await fresh.probe(home) },
   }
   await fresh.stop()
 
-  for (const [name, variant, kind] of [["selfIssue", "production", "all"], ["badFileOnly", "file-only", "generic"], ["badNoDeny", "no-deny", "file"]]) {
-    const attack = await boot(name!, variant)
-    const output = join(attack.A, "attack.jsonl")
-    await attack.shell(`${quote(helper)} ${quote(WORKSPACE_WRITE_EXTENSION_CLASS)} ${quote(attack.C)} ${quote(kind!)} > ${quote(output)}; echo $? > ${quote(join(attack.A, "attack.exit"))}`)
-    await waitFor(() => existsSync(join(attack.A, "attack.exit")), `${name} attack`)
-    const results = readFileSync(output, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
-    assert(results.length > 0, `${name}: attack did not execute`)
-    if (kind === "all") {
-      assert(results.length === 50, `self-issue matrix expected 50 arms, got ${results.length}`)
-      for (const result of results) {
-        assert(result.writeErrno === 1, `${name}: ${JSON.stringify(result)}`)
-        const allowedToken = ["legacy-file", "legacy-mach", "bit0"].includes(result.kind)
-        assert(result.issued === allowedToken, `${name}: unexpected issue result ${JSON.stringify(result)}`)
-        if (result.kind === "bit0") assert(result.handle === 0, "flags=0x1 consumes handle 0 without granting writes")
-      }
-    }
-    arms[name!] = { pid: attack.child.pid, exit: Number(readFileSync(join(attack.A, "attack.exit"), "utf8")), results, files: attack.files() }
-    await attack.stop()
-  }
+  // R-06: a start the sidecar's parser rejects fails fast (error + exit 1) instead of leaving main to its ready timeout.
+  arms.invalidStart = await invalidStart()
   report.events = events
   report.passed = true
+}
+
+async function invalidStart() {
+  const root = join(run, "invalidStart")
+  mkdirSync(root, { recursive: true })
+  const child = utilityProcess.fork(join(app.getAppPath(), "out/main/sidecar.js"), [], { cwd: root, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root, NO_COLOR: "1" }, stdio: "pipe" })
+  children.push(child)
+  let error: string | undefined
+  let exited: number | undefined
+  child.on("message", (message) => { if (message?.type === "error") error = message.error.message })
+  child.on("exit", (code) => { exited = code })
+  const began = performance.now()
+  // Wire-level negative sample: unknown input, never typed as a StartCommand.
+  const malformed: unknown = { type: "start", hostname: "127.0.0.1", port: 1, password, packageManagerEnvironment: {}, credentials: {} }
+  child.postMessage(malformed)
+  await waitFor(() => exited !== undefined, "invalid start exit", 10_000)
+  return { exit: exited, error, ms: performance.now() - began }
 }
 
 function finish(error?: unknown) {

@@ -118,6 +118,7 @@ import { attributeConnectorEgress, isConnectorAttributionHeader } from "./connec
 
 import { openDocumentGeneration } from "./document-generation"
 import { documentBootstrap } from "./document-resources"
+import type { StartCommand } from "./sidecar-protocol"
 import { documentRuntimeLocations } from "./document-runtime"
 import { readPinnedFiles } from "./pinned-files"
 
@@ -1332,7 +1333,7 @@ export async function spawnLocalServer(
       })(),
       // REQ-159:profile 全文 + 模块路径。sidecar 在 import 引擎之前 apply;缺席(darwin)即拒绝启动。
       ...(fence ? { fence: { profile: fence.profile, addonPath: fence.addonPath, originalProxyEnvironment: originalProxies } } : {}),
-    })
+    } satisfies StartCommand)
     if (!exited) {
       state.pushCredentialTable = pushThisGeneration
       credentialPublication = attachCredentialPublication({ table: () => credentialTable(options.userDataPath, credentialLog), post: (message) => child.postMessage(message) })

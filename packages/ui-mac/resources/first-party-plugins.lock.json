@@ -1,0 +1,37 @@
+{
+  "schema": "codepuppy.first-party-plugins-lock.v1",
+  "releaseVersion": "2026.12.02.1",
+  "gitCommit": "1ec05a36a0f9a46531ebf888f3de877a42fa47f2",
+  "releaseManifestSha256": "3f00f9f260a696eeb22ae730b63cb1cc13e4cdfdb8dbb92de55ceafd807bac25",
+  "preinstallSeedSha256": "ee8be4cbee7b4a9b6af2e82f5644bd3dfccc20383837d6b28676bf617c68de2c",
+  "packages": [
+    {
+      "id": "package:core-skills",
+      "version": "1.0.0",
+      "zipRelPath": "packages/package.core-skills-eaabb810efa85f464d0bb4873014bec142afd8e717d388493836ff55cad76084.zip",
+      "zipSha256": "sha256:eaabb810efa85f464d0bb4873014bec142afd8e717d388493836ff55cad76084",
+      "zipBytes": 259999
+    },
+    {
+      "id": "package:dev-kit",
+      "version": "1.0.0",
+      "zipRelPath": "packages/package.dev-kit-aec54dfd3de52a47e4ea04c45e05169dcd5851c9b92e85111111c7bb1ade9162.zip",
+      "zipSha256": "sha256:aec54dfd3de52a47e4ea04c45e05169dcd5851c9b92e85111111c7bb1ade9162",
+      "zipBytes": 4349
+    },
+    {
+      "id": "package:office",
+      "version": "1.0.0",
+      "zipRelPath": "packages/package.office-a4ef9ee6061d45f5881603b162939285e722c06ffe154135ebc26536f37209d7.zip",
+      "zipSha256": "sha256:a4ef9ee6061d45f5881603b162939285e722c06ffe154135ebc26536f37209d7",
+      "zipBytes": 226207
+    },
+    {
+      "id": "package:video",
+      "version": "1.0.0",
+      "zipRelPath": "packages/package.video-907aabfa86de9f7d0fed49481ed5052d53a61a26b559b533753ebe19da57f6c1.zip",
+      "zipSha256": "sha256:907aabfa86de9f7d0fed49481ed5052d53a61a26b559b533753ebe19da57f6c1",
+      "zipBytes": 686
+    }
+  ]
+}

@@ -12,6 +12,8 @@ import { installDesktopPackageV1, createPackageAdmissionCoordinator, type Packag
 import { capabilitiesForCatalogEntry } from "../shared/ext-capability-authorization"
 import { decodeEntryCuration, isReviewExpired } from "../shared/catalog-curation"
 import type { InstallReceiptType } from "../preload/types"
+import { seedPackageIds } from "./first-party-seed"
+import { resourcesRoot } from "./runtime-resources"
 
 export type VerifiedCatalogEntry = { entry: CatalogEntry; channel: "remote" | "cache" | "bundled"; catalogVersion: string }
 export type InstallScope = { scope: "global" } | { scope: "project"; projectDir: string }
@@ -188,7 +190,7 @@ export async function uninstallByKey(input: unknown, _deps?: unknown): Promise<U
   const pkg = installedPackages().find(pkg => pkg.scopeKey === key && (decoded.intent.type === "bundle" ? packageView().packageGraphs.some(graph => graph.packageId === pkg.manifest.id && graph.root.name === decoded.intent.name) : pkg.entries.some(item => item.entry.kind === decoded.intent.type && item.hostName === decoded.intent.name)))
   if (!pkg) return { ok: false, reason: "Package is not installed in this scope" }
   if (decoded.intent.type !== "bundle" && pkg.manifest.entries.length > 1) return { ok: false, reason: "This component belongs to a package; remove the package to uninstall it" }
-  await uninstallPackage(packagesStore(), pkg.manifest.id, pkg.scope)
+  await uninstallPackage(packagesStore(), pkg.manifest.id, pkg.scope, seedPackageIds(resourcesRoot()).has(pkg.manifest.id))
   return { ok: true, files: [] }
 } catch (cause) { return { ok: false as const, reason: cause instanceof Error ? cause.message : "Package action could not be completed" } }
 }

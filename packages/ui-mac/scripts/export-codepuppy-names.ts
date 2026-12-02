@@ -24,7 +24,7 @@ import catalog from "../src/main/codepuppy-models.json"
 import { CLOUD_MCP_SERVER_NAME } from "../src/main/cloud-web-search"
 import { CLOUD_MCP_TOOLS } from "../src/main/fixtures/cloud-mcp-tools"
 import { PROVIDER_KEYCHAIN_MARKER } from "../src/main/engine-config-truth"
-import { FACTORY_SKILL_IDS } from "../src/main/factory-skills"
+import { FACTORY_SKILL_NAMES } from "../src/main/naming-migration-map"
 import { CODEPUPPY_OFFICE_CONNECTORS } from "../src/shared/office-advisories"
 
 export type CodepuppyNames = {
@@ -77,7 +77,7 @@ export function exportCodepuppyNames(): CodepuppyNames {
  * 并在旧名例外登记表里登记。防漏判据在 src/main/naming-migration-wiring.test.ts。
  */
 export function exportCodepuppyPersistedValues(): string[] {
-  return [PROVIDER_KEYCHAIN_MARKER, ...Object.keys(CODEPUPPY_AGENT_TEXT), ...FACTORY_SKILL_IDS, catalog.platformProvider.id, VISION_MARKER]
+  return [PROVIDER_KEYCHAIN_MARKER, ...Object.keys(CODEPUPPY_AGENT_TEXT), ...FACTORY_SKILL_NAMES.map(pair => pair[1]), catalog.platformProvider.id, VISION_MARKER]
 }
 
 /** 违例清单;空 = 三条全部成立。每条点名层与名字。 */

@@ -12,7 +12,8 @@ sync and the one check CI cannot do for you.
 ## 1. Pull upstream into the mirror, then merge
 - `gh repo sync impharaon/alpha-code --branch dev` — fast-forward the read-only `dev` mirror.
 - `git checkout alpha && git merge dev` — bring it into the product branch.
-- If git reports a conflict inside any `packages/opencode/**` file, STOP: an upstream file was
+- If git reports a conflict inside any upstream `packages/**` file outside `scripts/north-star-guard.sh`'s
+  owned-package and takeover lists (e.g. `packages/core/**`), STOP: an upstream file was
   edited locally at some point, which breaks the fork discipline. Fix it by moving the local change
   to a seam (a new file, a plugin, config), not by editing upstream.
 
@@ -23,9 +24,9 @@ only where they changed:
 
 ## 3. Re-validate prompt/agent overrides — the silent-drift check (ADR-015)
 Code Puppy layers behavior on top of opencode's base prompt via *new* files (`codepuppy-behavior.md`,
-`codepuppy-identity.ts`, `.opencode/agent/*.md`). Drift here produces NO git conflict, so the file-diff
+`codepuppy-identity.ts`, the agent prompts in `packages/ui-mac/src/main/codepuppy-agents.ts`). Drift here produces NO git conflict, so the file-diff
 guard is blind to it. Run:
-- `git diff <old-dev>..<new-dev> -- packages/opencode/src/session/prompt packages/opencode/src/agent`
+- `git diff <old-dev>..<new-dev> -- packages/core/src/session/system-prompt.ts packages/core/src/session/prompt.ts packages/core/src/agent.ts`
 
 If the base prompt or any upstream agent prompt changed, open Code Puppy's override files and reconcile by
 hand: does any override now contradict, duplicate, or fight the new base? Tighten or drop it.

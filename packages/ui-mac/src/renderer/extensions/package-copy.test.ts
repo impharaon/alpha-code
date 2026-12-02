@@ -1,6 +1,6 @@
 // `#1889`: the renderer shows a package's own copy for the interface language (presentation `locales`), else its top-level text.
 import { expect, test } from "bun:test"
-import { readBundledPackages } from "../../main/bundled-packages"
+import { catalogFixture } from "../../../test-fixtures/catalog-v2/fixture"
 import { catalogEntryViews } from "./catalog-entry-views"
 import { catalogDescription } from "./ext-presentation"
 import { packageCopy } from "./package-copy"
@@ -20,13 +20,15 @@ test("zh and en pick the package's own copy; any other language or a missing cop
   expect(packageCopy(undefined, "en")).toBeUndefined()
 })
 
-// The upstream-sync skill's copy now lives in its bundled manifest; no renderer special case remains.
-test("the bundled upstream-sync skill describes itself in the interface language from its own manifest", async () => {
-  const manifest = (await readBundledPackages()).find(item => item.manifest.id === "skill:codepuppy-upstream-sync")!.manifest
+// A package's own copy is carried from its manifest into the catalog entry; no renderer special case exists.
+test("a catalog entry describes itself in the interface language from its own manifest", () => {
+  const base = catalogFixture().usable[0]!.manifest
+  const locales = { zh: { displayName: "中文名", description: "中文说明" }, en: { displayName: "English name", description: "English description" } }
+  const manifest = { ...base, presentation: { ...base.presentation, locales } }
   const [entry] = catalogEntryViews([manifest])
-  expect(entry!.locales).toEqual(manifest.presentation!.locales)
-  expect(packageCopy(entry!, "en").description).toBe(manifest.presentation!.locales!.en!.description)
-  expect(packageCopy(entry!, "zh").description).toBe(manifest.presentation!.locales!.zh!.description)
+  expect(entry!.locales).toEqual(locales)
+  expect(packageCopy(entry!, "en").description).toBe("English description")
+  expect(packageCopy(entry!, "zh").description).toBe("中文说明")
   // catalogDescription reads the same choice for the current interface language.
-  expect([manifest.presentation!.locales!.en!.description, manifest.presentation!.locales!.zh!.description, manifest.description]).toContain(catalogDescription(entry!))
+  expect(["English description", "中文说明", manifest.description]).toContain(catalogDescription(entry!))
 })

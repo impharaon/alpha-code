@@ -1,5 +1,5 @@
 import { catalogFixture } from "../test-fixtures/catalog-v2/fixture"
-import { readBundledPackages } from "../src/main/bundled-packages"
+import { readPreinstallSeed } from "../src/main/first-party-seed"
 import { evaluateCatalogPackagesForHost } from "../src/main/package-installability"
 import { verifyCatalogSnapshot, type SignedCatalogSnapshot } from "../src/main/catalog-channels"
 import signedSnapshot from "../resources/catalog-v2/snapshot.json"
@@ -90,7 +90,8 @@ for (const fixture of [entry, disabledEntry, agentEntry, projectEntry, canaryEnt
   component.headers = variables.length ? { Authorization: ["Bearer ", { secret: variables[0]! }] } : {}
   defaultCatalog.usable.push({ ...base, manifest })
 }
-for (const item of await readBundledPackages()) defaultCatalog.usable.push({ manifest: item.manifest })
+// `#1889`: the shipped preinstall seed replaces the retired bundled-packages declarations.
+for (const item of readPreinstallSeed(new URL("../resources", import.meta.url).pathname).packages) defaultCatalog.usable.push({ manifest: item.manifest })
 const nativeFetch = globalThis.fetch
 globalThis.fetch = (async (input, init) => String(input).includes("/catalog/v2/") ? (await import("../test-fixtures/plugin-helper/source-fetch")).fixtureFetch(input) : nativeFetch(input, init)) as typeof fetch
 

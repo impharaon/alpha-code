@@ -144,17 +144,4 @@ test("ZIP fetching rejects insecure URLs, redirects and oversized streams", asyn
   expect(cancelled).toBe(true)
 })
 
-// Integration: the shipped appResources declarations use the kernel bundled adapter and real files.
-test("first-party appResources packages install through the bundled adapter without downloads", async () => {
-  const { readBundledPackages } = await import("./bundled-packages")
-  const bundled = await readBundledPackages()
-  expect(bundled).toHaveLength(4)
-  for (const item of bundled) {
-    const value = catalogWithPackages(item.manifest)
-    const prepared = await prepareCatalogPackage({ catalog: value, packageId: item.manifest.id, fetchAsset: async () => { throw Error("unexpected bundled download") } })
-    expect(prepared.manifest).toEqual(item.manifest)
-    expect(prepared.files).toEqual(item.files)
-    expect(await installDesktopPackageV1(item.manifest.id, { ...deps(), loadVerifiedCatalog: async () => ({ source: "cache", catalog: value, snapshotDigest: "a".repeat(64) }) })).not.toHaveProperty("installedDisabled")
-  }
-  expect(installedPackages().every(pkg => pkg.enabled)).toBe(true)
-})
+// `#1889`: seed-backed catalog installs are covered in first-party-seed.test.ts (the bundled-packages adapter is retired).

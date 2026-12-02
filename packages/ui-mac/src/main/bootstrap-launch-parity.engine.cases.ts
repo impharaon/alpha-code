@@ -34,7 +34,6 @@ const REPO = path.resolve(import.meta.dir, "../../../..")
 const RECORD_FILE = path.join(import.meta.dir, "bootstrap-launch-parity.record.json")
 const userDataPath = path.join(sandbox.root, "parity-userdata")
 const extDir = path.join(sandbox.root, "parity-ext")
-const factorySkills = path.join(sandbox.root, "parity-factory-skills")
 
 // ── main 的 fork 路径(同 server.test.ts / websearch-account-tool-table.engine.cases.ts 的 mock)────────────────────
 class FakeChild extends EventEmitter {
@@ -74,7 +73,6 @@ const { __resetCodePuppyBootstrapForTests } = await import("@opencode/util/codep
 const { initializeArtifactQuotaEnvironment, ARTIFACT_QUOTA_MACHINE_ID_FILE } = await import("./artifact-service")
 const { injectCodePuppyConfig } = await import("./codepuppy-config-injection")
 const { buildEngineServerOptions } = await import("./engine-server-options")
-const { setFactorySkillDirsForFork } = await import("./factory-skills")
 const { withEngineAuthorization } = await import("./engine-authorization")
 const { credentialLayout, readCredentialTable, secretFilePath } = await import("./codepuppy-secret-files")
 const { installCodePuppyCredentialSource, parseCodePuppyCredentials, publishCodePuppyCredentials } = await import("@opencode/util/codepuppy-credentials")
@@ -136,8 +134,6 @@ const devPlatformToken = (sub: string) =>
 /** main 这一侧:boot 已做的(环境快照、安装标识、登录信封落下的值、出厂技能目录、preferAppEnv),然后真 fork 一次。 */
 async function launch() {
   fs.mkdirSync(userDataPath, { recursive: true })
-  fs.mkdirSync(path.join(factorySkills, "parity-skill"), { recursive: true })
-  fs.writeFileSync(path.join(factorySkills, "parity-skill", "SKILL.md"), "---\nname: parity-skill\ndescription: parity\n---\nparity\n")
   fs.mkdirSync(extDir, { recursive: true })
   fs.writeFileSync(path.join(extDir, "server.js"), `export { default } from ${JSON.stringify(path.join(REPO, "packages/ext/src/plugin.ts"))}\n`)
   // 安装标识固定,账户分区的哈希才可复现(真实安装里它是一次生成的随机值)
@@ -158,8 +154,6 @@ async function launch() {
     CODEPUPPY_CLOUD_TOKEN: "synthetic-cloud-parity",
     CODEPUPPY_MCP_TOKEN: "synthetic-mcp-parity",
   })
-  // boot 时出厂技能对账的结果(index.ts 记下,每次 fork 交给启动文档;`#1698` G3 前是 CODEPUPPY_FACTORY_SKILL_DIRS)
-  setFactorySkillDirsForFork([factorySkills])
   preferAppEnv(userDataPath, { profile: "(version 1)(allow default)(deny file-write*)", ...resolveShellProbeRoots({ env: process.env, home: sandbox.home, userDataPath }) })
   resetDanglingSweepLatchForTests()
   creditDanglingSweepForSpawn()

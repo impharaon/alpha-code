@@ -63,7 +63,6 @@ import { validGitUrl, parseAgentImport } from "./ext-import-validate"
 
 import { randomUUID } from "node:crypto"
 import { pickedFiles } from "./ipc"
-import { factorySkillIds } from "./factory-skills"
 import { readCachedCatalog, refreshRemoteCatalog, registerPackageCatalogReadIpcHandlers } from "./remote-catalog"
 import { applyBuiltinPolicy, normalizeBuiltinPolicy, protectionInfo, readBuiltinPolicy, resetBuiltinPolicy } from "./codepuppy-builtin-policy"
 import { factoryDeniedSkills } from "../../../ext/src/factory-deny"
@@ -333,7 +332,8 @@ ipcMain.handle("ext-check-runtime", (_event: IpcMainInvokeEvent, tool: unknown, 
 
 ipcMain.handle("ext-office-runtime", () => officeRuntimeReadiness())
 
-ipcMain.handle("ext-factory-skill-ids", () => factorySkillIds())
+// `#1889`: no factory-skill bypass is left; first-party skills are preinstalled packages with their own rows.
+ipcMain.handle("ext-factory-skill-ids", () => [])
 
 ipcMain.handle("builtin-read", () => {
     const gov = readBuiltinPolicy()

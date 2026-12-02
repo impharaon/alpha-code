@@ -204,21 +204,14 @@ describe("AC3 提示词与技能文案 — 模型上下文里的品牌串", () =
     // REQ-157 `#1284`:ext 侧拒答模板搬进 context-injection 登记簿(factory-deny.ts 经 renderTemplate 取用),坐标跟着搬。
     expect(read("packages/ext/src/context-injection.ts")).toContain("定制 Code Puppy 请改用 /customize-codepuppy")
   })
-  test("出厂技能六份 + upstream-sync 文案", () => {
-    for (const f of [
-      "packages/ui-mac/resources/factory-skills/agent-creator/SKILL.md",
-      "packages/ui-mac/resources/factory-skills/codepuppy-workspace/SKILL.md",
-      "packages/ui-mac/resources/factory-skills/cloud-capabilities/SKILL.md",
-      "packages/ui-mac/resources/factory-skills/integrate-project/SKILL.md",
-      "packages/ui-mac/resources/factory-skills/customize-codepuppy/SKILL.md",
-      "packages/ui-mac/resources/factory-skills/office-docs/SKILL.md",
-      "packages/ui-mac/resources/skills/codepuppy-upstream-sync/SKILL.md",
-    ]) {
+  // `#1889`: the factory skills moved into codepuppy-plugins packages; office-docs stays as the document runtime's asset
+  // and upstream-sync became an internal maintainer skill under .claude/skills.
+  test("office-docs + 内部 upstream-sync 文案", () => {
+    for (const f of ["packages/ui-mac/resources/factory-skills/office-docs/SKILL.md", ".claude/skills/codepuppy-upstream-sync/SKILL.md"]) {
       expect(read(f).includes("Code Puppy")).toBe(true)
     }
-    expect(read("packages/ui-mac/resources/factory-skills/customize-codepuppy/SKILL.md")).toContain("# Customize Code Puppy")
     // repo 名是身份不是展示:sync 指令指向当前属主的 impharaon/alpha-code(#1854 随仓库更名迁移)
-    expect(read("packages/ui-mac/resources/skills/codepuppy-upstream-sync/SKILL.md")).toContain("gh repo sync impharaon/alpha-code")
+    expect(read(".claude/skills/codepuppy-upstream-sync/SKILL.md")).toContain("gh repo sync impharaon/alpha-code")
   })
   test("prompt-rebrand to 侧(REBRAND_TO + 自指首句)", () => {
     const src = read("packages/ext/src/prompt-rebrand.ts")

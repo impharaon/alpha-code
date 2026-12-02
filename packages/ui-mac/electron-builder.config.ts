@@ -129,14 +129,8 @@ const getBase = (appId: string): Configuration => ({
     // (REQ-076 T1 清理)原有指向 native/ 的条目为上游 desktop 遗留死配置:alpha 无 native/ 目录
     // (mac_window.node/swift-build 未克隆),打包时恒为空 no-op,已删。
     {
-      // Bundled builtin skills (Extension Hub E1b): land at process.resourcesPath/skills so the main
-      // process (ext-fs-installer.installBuiltinSkill) can copy them into the user's scanned dir.
-      from: "resources/skills/",
-      to: "skills/",
-    },
-    {
-      // REQ-036 出厂技能(alpha 自写,如 agent-creator):经 skills.paths 注入引擎、零安装即用。
-      // skill-creator 不在此目录 —— 它原位在 skills/(catalog 资产)被 factory-skills.ts 直接引用。
+      // `#1889`:只剩 office-docs —— 文档运行时的资产(document-resources.ts),不再作为技能注入引擎;
+      // 第一方技能改由 catalog-v2/preinstall-seed.json 预装。
       from: "resources/factory-skills/",
       to: "factory-skills/",
     },
@@ -164,19 +158,13 @@ const getBase = (appId: string): Configuration => ({
     },
     { from: "resources/document-runtime/", to: "document-runtime/" },
     {
-      // REQ-023 T2:官方 agent md 资产(#361 起由 collectBuiltinAgentPayload 收集 → CAS →
-      // 事务安装落 ~/.alpha/agents)。
-      from: "resources/agents/",
-      to: "agents/",
-    },
-    {
       // MIT license/attribution shipped inside the app (B15). Also surfaced natively via
       // app.setAboutPanelOptions in src/main/index.ts.
       from: "resources/NOTICE.txt",
       to: "NOTICE.txt",
     },
-    { from: "resources/bundled-packages/", to: "bundled-packages/" },
     {
+      // `#1889`:签名离线目录 + 预装种子(preinstall-seed.json 与 packages/*.zip)。
       from: "resources/catalog-v2/",
       to: "catalog-v2/",
     },

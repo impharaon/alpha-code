@@ -53,7 +53,6 @@ import { installationMachineId } from "./artifact-service"
 import { tryGetCodePuppyEnvironment } from "./codepuppy-environment"
 import { buildCodePuppyBootstrap, usableExportedPaths } from "./codepuppy-bootstrap-build"
 import { exportedFlag } from "@opencode/util/codepuppy-bootstrap"
-import { factorySkillDirsForFork } from "./factory-skills"
 import { resourcesRoot } from "./runtime-resources"
 import { syncSecretFiles } from "./codepuppy-secret-files"
 import { buildCredentialTable, mainCredentialLayout } from "./codepuppy-credential-table"
@@ -871,7 +870,8 @@ export async function spawnLocalServer(
     registryChannel,
     policyAccount,
     egressProxyPort,
-    factorySkillDirs: factorySkillDirsForFork(),
+    // `#1889`: no factory-skill bypass any more; first-party skills reach the engine as preinstalled packages.
+    factorySkillDirs: [],
     env: process.env,
     log: (line) => getLogger()?.warn(line),
     sidecarGeneration: options.generation ?? 0,

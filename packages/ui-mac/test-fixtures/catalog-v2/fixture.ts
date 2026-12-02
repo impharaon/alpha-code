@@ -44,9 +44,11 @@ export async function packageArchive(packageId: string) {
 
 /** Owned renderer DTOs derived from real V2 manifests, never a second wire catalog. */
 export async function rendererCatalogFixture() {
-  const { readBundledPackages } = await import("../../src/main/bundled-packages")
+  // `#1889`: the app's own first-party packages are the preinstall seed it ships (no bundled-packages bypass any more).
+  const { readPreinstallSeed } = await import("../../src/main/first-party-seed")
   const catalog = catalogFixture()
-  const manifests = [...catalog.usable.map(item => item.manifest), ...(await readBundledPackages()).map(item => item.manifest)]
+  const seed = readPreinstallSeed(new URL("../../resources", import.meta.url).pathname).packages.map(item => item.manifest)
+  const manifests = [...catalog.usable.map(item => item.manifest), ...seed.filter(manifest => !catalog.usable.some(item => item.manifest.id === manifest.id))]
   const { catalogEntryViews } = await import("../../src/renderer/extensions/catalog-entry-views")
   const entries = catalogEntryViews(manifests)
   return { version: catalog.version, entries } as unknown as import("../../src/renderer/extensions/catalog-types").Catalog

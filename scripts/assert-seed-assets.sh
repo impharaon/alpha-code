@@ -29,14 +29,16 @@ need_file() { [ -s "$1" ] || miss "$1"; }
 need_dir() { { [ -d "$1" ] && [ -n "$(ls -A "$1" 2>/dev/null)" ]; } || miss "$1"; }
 
 need_file "$res/catalog-v2/snapshot.json"          # signed offline catalog V2
-need_dir "$res/bundled-packages"                  # kernel bundled adapter declarations
-need_dir "$res/skills"                    # builtin skills (installable via 定制中心)
-need_file "$res/skills/skill-creator/SKILL.md"       # REQ-036 出厂技能(skills.paths 原位引用)
-# 出厂技能基线(REQ-082 时点 = 7 件,与 factory-skills.ts FACTORY_SKILL_IDS 一致;skill-creator 在上面)
-for fs in agent-creator customize-codepuppy integrate-project codepuppy-workspace cloud-capabilities office-docs; do
-  need_file "$res/factory-skills/$fs/SKILL.md"
+# `#1889`:first-party skills/agents ship only as preinstall seed packages (catalog-v2/preinstall-seed.json + ZIPs),
+# pinned byte for byte by first-party-plugins.lock.json. The old factory-skills/skills/agents/bundled-packages
+# bypass directories are retired; office-docs stays only as the document runtime's asset (document-resources.ts).
+need_file "$res/first-party-plugins.lock.json"
+need_file "$res/catalog-v2/preinstall-seed.json"
+if ! bun "$root/packages/ui-mac/scripts/check-preinstall-seed.ts"; then fail=1; fi
+need_file "$res/factory-skills/office-docs/SKILL.md"   # document runtime asset (documentAssetResources.skills)
+for retired in bundled-packages skills agents; do
+  if [ -e "$res/$retired" ]; then echo "::error::#1889: retired resources/$retired reappeared"; fail=1; fi
 done
-need_file "$res/agents/code-reviewer.md"  # REQ-023 vendored agent (zero-network install)
 need_file "$res/NOTICE.txt"               # B15 MIT / third-party attribution — license compliance
 need_file "$res/entitlements.plist"       # mac signing entitlements
 # `#1115`:此处原为 `need_file "$res/icons/icon.icns"`,而那份字节是 copy-icons.ts 的产物。

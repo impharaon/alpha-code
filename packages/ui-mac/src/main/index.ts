@@ -125,7 +125,10 @@ import { sweepLegacyCloudMcpAuthEntry } from "./cloud-mcp-auth-sweep"
 
 
 
-import { factorySkillSources, reconcileFactorySkills, setFactorySkillDirsForFork } from "./factory-skills"
+import { cleanupLegacyFactorySkillLinks } from "./factory-skills"
+import { reconcilePreinstalledPackages } from "./first-party-reconcile"
+import { readPreinstallSeed, seedPackageFiles } from "./first-party-seed"
+import { resourcesRoot } from "./runtime-resources"
 import { runGlobalEcosystemGate } from "./ecosystem-gate"
 import { enableProxy, applyAuthEnv, ensureFreshToken, getAuthRenewalTiming, getAuthState, getTokenGeneration, initAuthEnv, isStoredTokenExpired, logout as authLogout, getArchiveAccessToken, getAuthIdentityTag, markTokenGenerationApplied, probeStoredAuthDecryption, setAuthDeps, setAuthMode, startAuth } from "./codepuppy-auth"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
@@ -908,42 +911,32 @@ const main = Effect.gen(function* () {
   // syncLiveAllowlist 自己送到 codepuppy-catalog-health(#1084)。
   requestCatalogRefresh("boot")
 
-  // REQ-059:存量引擎配置(~/.opencode/opencode.jsonc + XDG provider 域)迁进当前环境 codepuppy.jsonc
-  // (copy-don't-delete,幂等,所有权判定 bail-out loud)。在 migrate() 之后(REQ-018 先把散落迁 ~/.opencode)、
-  // 首个 sidecar fork 之前,使第一次 fork 即读到迁移后配置。~/.opencode 清理(拆桥+删目录)属 T3。
-  // REQ-065(修订,用户拍板 2026-07-08):出厂技能先行 reconcile(拆存量 .alpha 出厂链 + 计算注入组);
-  // 注入组**不落盘** —— `#1698` 起记在 factory-skills 里,每次 fork 写进启动文档的 skills.factoryDirs,由 sidecar 注入写进
-  // 显式文件的 skills。codepuppy.jsonc 只承载用户自己的内容:truth reconcile 传 []
-  // 剥离历史版本写入的出厂条目(布局+名单判定,用户自加路径不动)。anti-B11:结果落日志。
+  // `#1889` §4.4 item 3 (channel 1): first-party packages come from the preinstall seed shipped in the app, into
+  // packages.db, before the first engine spawn — so the first fork already sees them. Leftover factory links from
+  // earlier versions are removed first. Each package fails on its own; nothing here blocks startup.
   if (!TEST_ONBOARDING) {
-    let stripFactory: string[] | undefined
     try {
-      const factory = reconcileFactorySkills(
-        factorySkillSources({
-          packaged: app.isPackaged,
-          resourcesPath: process.resourcesPath,
-          moduleDir: dirname(fileURLToPath(import.meta.url)),
-        }),
-      )
-      setFactorySkillDirsForFork(factory.paths)
-      stripFactory = [] // reconcile 成功 → 剥离 codepuppy.jsonc 里的存量出厂条目(它们改由内存注入)
-      // REQ-067 的出厂默认禁项 `#1698` 起是 ext 持有的常量(design §10 R7),不再走任何通道
-      if (factory.removed.length)
-        logger.log(
-          "[req065] factory-skills: stale .alpha links dismantled (factory content now served from app resources)",
-          {
-            removed: factory.removed,
-          },
-        )
-      if (factory.migrated.length)
-        logger.log("[req065] factory-skills: legacy ~/.opencode/skill direct links removed", {
-          migrated: factory.migrated,
-        })
-      for (const s of factory.skipped) logger.warn(`[req065] factory-skills: SKIPPED ${s.name} — ${s.reason}`)
+      const cleanup = cleanupLegacyFactorySkillLinks()
+      if (cleanup.removed.length) logger.log("[first-party] legacy factory skill links removed", { removed: cleanup.removed })
+      for (const skipped of cleanup.skipped) logger.warn(`[first-party] legacy factory link left: ${skipped.path} — ${skipped.reason}`)
     } catch (error) {
-      logger.warn("[req065] factory-skills reconcile failed (non-fatal; skills.paths group left untouched)", error)
+      logger.warn("[first-party] legacy factory link cleanup failed (non-fatal)", error)
     }
-
+    yield* Effect.promise(async () => {
+      try {
+        const root = resourcesRoot()
+        const report = await reconcilePreinstalledPackages({
+          store: packagesStore(app.getPath("userData")),
+          userDataPath: app.getPath("userData"),
+          seed: readPreinstallSeed(root),
+          readSeedFiles: item => seedPackageFiles(root, item),
+          warn: warning => logger.warn("[first-party] preinstall reconcile failed", warning),
+        })
+        logger.log("[first-party] preinstall reconciled", { installed: report.installed, upgraded: report.upgraded, skipped: report.skipped })
+      } catch (error) {
+        logger.warn("[first-party] preinstall reconcile skipped (non-fatal)", error)
+      }
+    })
   }
   // REQ-053 AC2: boot dangling sweep is not skipped under OPENCODE_TEST_ONBOARDING.
   // Isolation still omits REQ-059/065/104 reconcile and the global ecosystem gate.

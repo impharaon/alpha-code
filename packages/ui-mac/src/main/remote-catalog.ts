@@ -1,4 +1,5 @@
-import { readBundledPackages } from "./bundled-packages"
+import { readPreinstallSeed } from "./first-party-seed"
+import { resourcesRoot } from "./runtime-resources"
 import bundledSnapshot from "../../resources/catalog-v2/snapshot.json"
 import { packagesStoreForRead } from "./packages-store/service"
 import { writeLayerFile } from "./layer-file"
@@ -80,6 +81,25 @@ export async function evaluateRemoteCatalogPackages(
   return { ...result, packageViews: evaluated.views }
 }
 
+function seedCatalogItems() {
+  try { return readPreinstallSeed(resourcesRoot()).packages.map(item => ({ manifest: item.manifest })) }
+  catch (error) { console.warn("[remote-catalog] preinstall seed unreadable", error instanceof Error ? error.message : String(error)); return [] }
+}
+
+async function reconcileFirstPartyFromCatalog(userDataPath: string, catalog: DecodedCatalog) {
+  try {
+    const [{ packagesStore }, { prepareCatalogPackage }, { reconcileRemoteFirstPartyUpdates }] = await Promise.all([
+      import("./packages-store/service"), import("./packages-store/catalog"), import("./first-party-reconcile"),
+    ])
+    await reconcileRemoteFirstPartyUpdates({
+      store: packagesStore(userDataPath), userDataPath, catalog,
+      prepare: packageId => prepareCatalogPackage({ catalog, packageId }),
+    })
+  } catch (error) {
+    console.warn("[first-party] remote update reconcile skipped", error instanceof Error ? error.message : String(error))
+  }
+}
+
 const inflightRefresh = new Map<string, Promise<RemoteCatalogResult>>()
 export async function refreshRemoteCatalog(
   userDataPath: string,
@@ -92,8 +112,11 @@ export async function refreshRemoteCatalog(
   const p = refreshRemoteCatalogUncoalesced(userDataPath, channel, deps)
     .then(async result => {
       if (result.source === "none") return result
-      const bundled = await readBundledPackages()
-      const catalog = { ...result.catalog, usable: [...result.catalog.usable, ...bundled.filter(item => !result.catalog.usable.some(remote => remote.manifest.id === item.manifest.id) && !result.catalog.needsNewerApp.includes(item.manifest.id)).map(item => ({ manifest: item.manifest }))] }
+      // `#1889` channel 2: a refreshed catalog may carry newer first-party versions; upgrading them never blocks this result.
+      void reconcileFirstPartyFromCatalog(userDataPath, result.catalog)
+      // The preinstall seed's packages stay offered offline; the verified catalog's own entry wins.
+      const seeded = seedCatalogItems()
+      const catalog = { ...result.catalog, usable: [...result.catalog.usable, ...seeded.filter(item => !result.catalog.usable.some(remote => remote.manifest.id === item.manifest.id) && !result.catalog.needsNewerApp.includes(item.manifest.id)).map(item => ({ manifest: item.manifest }))] }
       return evaluateRemoteCatalogPackages({ ...result, catalog }, deps)
     })
     .catch((error): RemoteCatalogResult => {

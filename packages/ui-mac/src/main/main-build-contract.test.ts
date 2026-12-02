@@ -1,11 +1,12 @@
 // Integration layer: Node config loading and filesystem-backed build wiring; no engine build.
 import { expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { mergeConfig } from "vite"
 import { createMainBuildContext, createMainBuildContract, mainBuildForBun, mainBuildForVite, readMainBuildContext } from "../../scripts/main-build-contract"
+import { CONNECTOR_LAUNCHER_BUILD_DIR } from "../shared/connector-launchers-manifest"
 
 const packageDir = resolve(import.meta.dir, "../..")
 // Actual package metadata and scanner sources are the fixtures; no invented dependency format.
@@ -37,6 +38,30 @@ test("Vite and Bun share main definitions, externals, source aliases and virtual
   expect(contract.virtualModules["virtual:codepuppy-shell-scan"].kind).toBe("source")
   expect(bun.banner).toBe(contract.banner)
 })
+
+// #1891: the bundled Node launcher runs node entries from app.asar.unpacked, where neither chunks nor node_modules exist.
+test("a node entry builds into one file that the bundled Node launcher runs with nothing beside it", async () => {
+  const node = join(packageDir, CONNECTOR_LAUNCHER_BUILD_DIR, "mac-arm64", "node/bin/node")
+  expect(existsSync(node), "run bin/setup (scripts/native-prepare.sh prebuilds the connector launchers)").toBe(true)
+  const root = mkdtempSync(join(tmpdir(), "main-build-node-entry-"))
+  try {
+    const vite = mainBuildForVite({ ...request, nodeEntrypoints: { "execution-file-worker": "src/main/execution-file-worker.ts" } })
+    const plugin = (vite.plugins as unknown as { writeBundle(options: { dir: string }): Promise<void> }[])[0]!
+    await plugin.writeBundle({ dir: root })
+    expect(readdirSync(root).sort()).toEqual(["build-context.json", "chunks", "execution-file-worker.js"])
+    const isolated = join(root, "isolated")
+    mkdirSync(isolated)
+    cpSync(join(root, "execution-file-worker.js"), join(isolated, "execution-file-worker.js"))
+    const run = spawnSync(node, ["--no-warnings", join(isolated, "execution-file-worker.js")], { input: "", cwd: isolated })
+    expect(run.status, String(run.stderr)).toBe(0)
+    // Its only output is the length-prefixed { ready: true } frame (execution-file-protocol), in that Node's own v8 encoding.
+    const ready = spawnSync(node, ["-e", 'process.stdout.write(require("node:v8").serialize({ ready: true }))']).stdout
+    expect(run.stdout.readUInt32BE(0)).toBe(ready.length)
+    expect(Buffer.compare(run.stdout.subarray(4), ready)).toBe(0)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}, 60_000)
 
 test("packaged entries preserve context and require exactly one production engine chunk", () => {
   const root = mkdtempSync(join(tmpdir(), "main-build-contract-"))

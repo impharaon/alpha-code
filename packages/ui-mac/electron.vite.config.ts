@@ -29,8 +29,8 @@ export default defineConfig({
     entrypoints: {
       index: "src/main/index.ts",
       sidecar: "src/main/sidecar.ts",
-      "execution-file-worker": "src/main/execution-file-worker.ts",
     },
+    nodeEntrypoints: { "execution-file-worker": "src/main/execution-file-worker.ts" },
     outDirectory: "out/main",
     engine: { kind: "built-engine" },
   }),

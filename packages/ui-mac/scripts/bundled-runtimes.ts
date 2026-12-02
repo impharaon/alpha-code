@@ -46,12 +46,12 @@ export function bundledResourceMappings(input: {
   const extraResources: BundledResourceMapping[] = []
   const asarUnpack: string[] = []
   for (const item of selectBundledResources(input)) {
-    if (item.placement === "asarUnpack") {
-      asarUnpack.push(`${posix(item.source)}/**`)
-      continue
-    }
     const sourceRoot = path.resolve(input.packageDir, item.source)
     const directory = fs.existsSync(sourceRoot) ? fs.statSync(sourceRoot).isDirectory() : !path.extname(item.source)
+    if (item.placement === "asarUnpack") {
+      asarUnpack.push(directory ? `${posix(item.source)}/**` : posix(item.source))
+      continue
+    }
     const map = (subpath: string): BundledResourceMapping => {
       const filter = runtimeFilterPatterns(item.runtimeFiles, subpath)
       const from = posix(path.join(item.source, subpath))
@@ -161,6 +161,14 @@ export async function verifyBundledRuntimes(input: {
           if (!fs.existsSync(path.join(root, file))) throw new Error(`fence: ${file} missing at ${input.stage}`)
         if ((fs.statSync(path.join(root, PACKAGE_MANAGER_HELPER)).mode & 0o111) === 0)
           throw new Error(`fence: ${PACKAGE_MANAGER_HELPER} is not executable`)
+      } else if (check === "node-entry") {
+        // #1891: the bundled Node resolves nothing inside app.asar, so the unpacked entry may import Node builtins only.
+        if (!fs.existsSync(root)) throw new Error(`${item.id}: missing at ${input.stage}: ${root}`)
+        const { builtinModules } = await import("node:module")
+        const source = fs.readFileSync(root, "utf8")
+        const imports = [...source.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)["']([^"']+)["']/g)].map((match) => match[1]!)
+        const foreign = imports.filter((name) => !builtinModules.includes(name.replace(/^node:/, "")))
+        if (foreign.length) throw new Error(`${item.id}: imports outside Node builtins at ${input.stage}: ${[...new Set(foreign)].join(", ")}`)
       } else if (check !== "required-files") throw new Error(`unknown bundled runtime check: ${check}`)
     }
   }

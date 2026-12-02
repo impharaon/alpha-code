@@ -19,6 +19,7 @@ export type RuntimeCheck =
   | "engine-assets"
   | "ripgrep"
   | "fence"
+  | "node-entry"
   | "required-files"
 
 export interface BundledBuild {
@@ -58,6 +59,8 @@ export const RIPGREP_BUILD_DIR = join("native", "ripgrep", "build")
 export const VIDEO_RUNTIME_BUILD_DIR = join("native", "video-runtime", "build")
 /** 引擎原生资源(node-pty / parcel watcher / FFI .node …),electron.vite.config.ts 拷来,整棵 asar 解包。 */
 export const ENGINE_ASSETS_DIR = "out/main/chunks/assets"
+/** The sidecar's sandboxed file worker (electron.vite.config.ts nodeEntrypoints); sidecar.ts finds it next to itself. */
+export const EXECUTION_FILE_WORKER = "out/main/execution-file-worker.js"
 
 export function desktopTargetKey(target: DesktopTarget): DesktopTargetKey {
   return `${target.platform}-${target.arch}` as DesktopTargetKey
@@ -171,6 +174,11 @@ export const bundledRuntimes: BundledRuntimeManifest = {
     resource({
       id: "engine-assets", targets: [MAC], build: ["engine"], source: ENGINE_ASSETS_DIR, destination: ENGINE_ASSETS_DIR,
       placement: "asarUnpack", checks: [{ stage: "afterPack", check: "engine-assets" }],
+    }),
+    resource({
+      // #1891: the fence's file worker runs on the bundled Node launcher, which cannot read app.asar: one self-contained file, unpacked.
+      id: "execution-file-worker", targets: [MAC], source: EXECUTION_FILE_WORKER, destination: EXECUTION_FILE_WORKER,
+      placement: "asarUnpack", checks: [{ stage: "afterPack", check: "node-entry" }],
     }),
   ],
 }

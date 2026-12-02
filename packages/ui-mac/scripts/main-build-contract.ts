@@ -4,6 +4,7 @@ import { dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { BuildConfig } from "bun"
 import type { UserConfig } from "electron-vite"
+import { build as viteBuild } from "vite"
 import { buildIdentityDefine } from "./build-identity"
 import { packageManagerScannerCode } from "./package-manager-build"
 import { nodePtyPackage, resolveMacTargetArch, resolveTargetArch } from "./target-arch"
@@ -117,8 +118,37 @@ const require = __cjs_mod__.createRequire(import.meta.url);
   }
 }
 
-export function mainBuildForVite(input: MainBuildRequest): NonNullable<UserConfig["main"]> {
+/**
+ * #1891: entries the bundled Node launcher runs outside Electron. That Node cannot read app.asar, so each one is a single
+ * self-contained file (only Node builtins external) that the package unpacks from the archive.
+ */
+export type NodeEntrypoints = Readonly<Record<string, string>>
+
+export function mainBuildForVite(input: MainBuildRequest & { nodeEntrypoints?: NodeEntrypoints }): NonNullable<UserConfig["main"]> {
   const contract = createMainBuildContract(input)
+  const builtins = [...new Set([...builtinModules, ...builtinModules.map((name) => (name.startsWith("node:") ? name : `node:${name}`))])]
+  const buildNodeEntrypoint = (name: string, entry: string, outDir: string) =>
+    viteBuild({
+      configFile: false,
+      root: input.context.packageDir,
+      mode: input.context.mode,
+      logLevel: "warn",
+      define: { ...contract.define },
+      resolve: { alias: [...contract.aliases] },
+      ssr: { noExternal: true, target: "node" },
+      build: {
+        ssr: true,
+        outDir,
+        emptyOutDir: false,
+        copyPublicDir: false,
+        minify: false,
+        rollupOptions: {
+          input: { [name]: entry },
+          external: builtins,
+          output: { format: "es", entryFileNames: "[name].js", inlineDynamicImports: true, banner: contract.banner },
+        },
+      },
+    })
   return {
     define: { ...contract.define },
     resolve: { alias: [...contract.aliases] },
@@ -147,10 +177,11 @@ export function mainBuildForVite(input: MainBuildRequest): NonNullable<UserConfi
         const entry = Object.entries(contract.virtualModules).find(([name]) => id === `/virtual/${name.slice("virtual:".length)}.ts`)
         if (entry?.[1].kind === "source") return entry[1].contents
       },
-      writeBundle(options) {
+      async writeBundle(options) {
         for (const asset of contract.assets) cpSync(asset.from, join(options.dir!, asset.to), { recursive: true })
         const { packageDir, ...context } = input.context
         writeFileSync(join(options.dir!, "build-context.json"), JSON.stringify(context))
+        for (const [name, entry] of Object.entries(input.nodeEntrypoints ?? {})) await buildNodeEntrypoint(name, entry, options.dir!)
       },
     }],
   }

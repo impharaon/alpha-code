@@ -149,7 +149,7 @@ function notarizedPackage(packageDir: string): PackagingGateResult {
 }
 
 /** The build must neither need nor leave changes: porcelain (untracked included) empty before and after, even on failure. */
-function withCleanTree(packageDir: string, work: () => void) {
+export function withCleanTree(packageDir: string, work: () => void) {
   const before = porcelain(packageDir)
   if (before) throw new PackagingGateError("dirty-tree", `working tree is not clean before packaging:\n${before}`)
   let workError: unknown
@@ -194,7 +194,8 @@ function hasNotaryCredentials() {
   )
 }
 
-function packagedApp(packageDir: string): string | undefined {
+/** The packaged .app under dist/mac*; release:cut and the gate read the same location. */
+export function packagedApp(packageDir: string): string | undefined {
   const dist = join(packageDir, "dist")
   if (!existsSync(dist)) return
   for (const dir of readdirSync(dist).filter((name) => name.startsWith("mac")).sort()) {
@@ -203,7 +204,8 @@ function packagedApp(packageDir: string): string | undefined {
   }
 }
 
-function run(cwd: string, argv: string[], env: NodeJS.ProcessEnv) {
+/** argv subprocess with inherited output; any non-zero exit is a command-failed error. */
+export function run(cwd: string, argv: string[], env: NodeJS.ProcessEnv) {
   const result = spawnSync(argv[0]!, argv.slice(1), { cwd, env, stdio: ["ignore", "inherit", "inherit"] })
   if (result.error) throw new PackagingGateError("command-failed", `${argv.join(" ")}: ${result.error.message}`)
   if (result.status !== 0)

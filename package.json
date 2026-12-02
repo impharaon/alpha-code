@@ -31,6 +31,9 @@
     "postinstall": "bun run --cwd packages/core fix-node-pty",
     "prepare": "husky",
     "random": "echo 'Random script'",
+    "release:prep": "bun packages/ui-mac/scripts/release-prep.ts",
+    "release:cut": "bun packages/ui-mac/scripts/release-cut.ts",
+    "release:verify": "bun packages/ui-mac/scripts/release-verify.ts",
     "sso": "aws sso login --sso-session=opencode --no-browser",
     "test": "echo 'do not run tests from root' && exit 1"
   },

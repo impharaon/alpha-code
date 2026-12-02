@@ -1,17 +1,15 @@
-import { createHash, randomUUID } from "node:crypto"
-import { createWriteStream } from "node:fs"
-import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { spawnSync } from "node:child_process"
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { createRequire } from "node:module"
 import path from "node:path"
-import { Readable } from "node:stream"
-import { pipeline } from "node:stream/promises"
 import { parse } from "jsonc-parser"
 import lock from "../resources/video-runtime/build.lock.json"
-import { fileDigest } from "../resources/video-mcp/cache"
 import type { VideoRuntime } from "../resources/video-mcp/runtime"
 import { VIDEO_RUNTIME_BUILD_DIR } from "./target-arch"
 import { checkVideoRuntime, writeVideoRuntimeInventory } from "./video-runtime-artifacts"
+import { buildArtifactFingerprint, buildInputDigest, downloadBuildAsset, materializeBuildArtifact, type BuildArtifactInput } from "./build-download"
 
 const packageRoot = path.resolve(import.meta.dir, "..")
 type SourceRole = keyof typeof lock.sources
@@ -23,35 +21,13 @@ export async function runVideoBuild(args: string[], cwd: string, env: NodeJS.Pro
   if (code !== 0) throw new Error(`Video build command failed (${code}): ${args[0]}`)
 }
 
-/** Build inputs only. Runtime models/codecs use VIDEO-L1-v2, never this path. */
-export async function videoBuildSource(root: string, role: SourceRole) {
-  const source = lock.sources[role]
-  const file = path.join(root, "sources", source.filename)
-  const valid = async () =>
-    await stat(file)
-      .then(async (entry) => entry.size === source.bytes && (await fileDigest(file)) === source.sha256)
-      .catch((error: NodeJS.ErrnoException) => {
-        if (error.code === "ENOENT") return false
-        throw error
-      })
-  if (await valid()) return file
-  await mkdir(path.dirname(file), { recursive: true })
-  const pending = `${file}.${randomUUID()}.part`
-  try {
-    const response = await fetch(source.url)
-    if (!response.ok || !response.body) throw new Error(`Video source unavailable: ${role} (${response.status})`)
-    await pipeline(Readable.fromWeb(response.body), createWriteStream(pending, { flags: "wx" }))
-    if ((await stat(pending)).size !== source.bytes || (await fileDigest(pending)) !== source.sha256)
-      throw new Error(`Video source integrity failed: ${role}`)
-    await rename(pending, file)
-  } finally {
-    await rm(pending, { force: true })
-  }
-  return file
+/** Build inputs only. Runtime models/codecs use VIDEO-L1-v2, never this path. Returns the verified shared cache object. */
+export async function videoBuildSource(role: SourceRole) {
+  return (await downloadBuildAsset({ component: `video-runtime/${role}`, pin: lock.sources[role] })).path
 }
 
 export async function expandVideoBuildSource(root: string, role: SourceRole, directory: string) {
-  const archive = await videoBuildSource(root, role)
+  const archive = await videoBuildSource(role)
   const result = path.join(directory, lock.sources[role].root)
   if (
     await stat(result)
@@ -86,43 +62,43 @@ export async function videoBuildTools(root: string, target: VideoTarget) {
   const flags =
     target === "win32-x64"
       ? [
-          "-DCMAKE_SYSTEM_NAME=Windows",
-          "-DCMAKE_SYSTEM_PROCESSOR=x86_64",
+          ...TARGET_TOOL_FLAGS[target],
           `-DCMAKE_C_COMPILER=${path.join(cross!, "bin", "x86_64-w64-mingw32-clang")}`,
           `-DCMAKE_CXX_COMPILER=${path.join(cross!, "bin", "x86_64-w64-mingw32-clang++")}`,
         ]
-      : ["-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0"]
+      : [...TARGET_TOOL_FLAGS[target]]
   return { cmake, env, flags }
 }
 
-async function npmVideoPackage(root: string, name: string, version: string) {
-  const bunLock = parse(await readFile(path.resolve(packageRoot, "../../bun.lock"), "utf8")) as {
-    packages: Record<string, unknown[]>
-  }
-  const record = bunLock.packages[name]
-  if (!record || record[0] !== `${name}@${version}` || typeof record.at(-1) !== "string")
-    throw new Error(`Video npm input is not locked: ${name}@${version}`)
-  const integrity = record.at(-1) as string
-  const metadata = (await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}/${version}`).then(
-    (response) => {
-      if (!response.ok) throw new Error(`Video npm metadata unavailable: ${name}`)
-      return response.json()
-    },
-  )) as { dist: { tarball: string; integrity: string } }
-  if (metadata.dist.integrity !== integrity) throw new Error(`Video npm registry/lock mismatch: ${name}`)
-  const directory = path.join(root, "npm", name.replaceAll("/", "-"))
-  const archive = `${directory}.tgz`
-  const verified = async () =>
-    await readFile(archive)
-      .then((data) => `sha512-${createHash("sha512").update(data).digest("base64")}` === integrity)
-      .catch(() => false)
-  await mkdir(path.dirname(directory), { recursive: true })
-  if (!(await verified())) {
-    const response = await fetch(metadata.dist.tarball)
-    if (!response.ok || !response.body) throw new Error(`Video npm archive unavailable: ${name}`)
-    await pipeline(Readable.fromWeb(response.body), createWriteStream(archive))
-    if (!(await verified())) throw new Error(`Video npm integrity failed: ${name}`)
-  }
+type VideoNpmTuple = { name: string; version: string; integrity: string }
+
+/** The exact resolved `name@version` + SRI of one package in the root bun.lock (not the whole graph). */
+export function videoNpmTuple(bunLockText: string, name: string): VideoNpmTuple {
+  const record = (parse(bunLockText) as { packages: Record<string, unknown[]> }).packages[name]
+  const id = record?.[0]
+  const integrity = record?.at(-1)
+  if (typeof id !== "string" || !id.startsWith(`${name}@`) || typeof integrity !== "string" || !integrity.startsWith("sha512-"))
+    throw new Error(`Video npm input is not locked: ${name}`)
+  return { name, version: id.slice(name.length + 1), integrity }
+}
+
+/** npm packages whose bytes the runtime build copies or compiles against, for one target. */
+export function videoNpmNames(target: VideoTarget) {
+  return {
+    headers: "node-api-headers",
+    whisper: "@fugood/whisper.node",
+    whisperNative: `@fugood/node-whisper-${target}`,
+    sherpa: "sherpa-onnx-node",
+    sherpaNative: `sherpa-onnx-${target === "darwin-arm64" ? target : "win-x64"}`,
+  } as const
+}
+
+async function npmVideoPackage(root: string, tuple: VideoNpmTuple) {
+  const pin = (lock.npm as Record<string, { url: string; bytes: number; sha256: string }>)[`${tuple.name}@${tuple.version}`]
+  if (!pin) throw new Error(`Video npm input has no sha256 pin in build.lock.json: ${tuple.name}@${tuple.version}`)
+  // bun.lock's SRI is checked as well; the URL and sha256 were recorded with the lock, never rediscovered online.
+  const archive = (await downloadBuildAsset({ component: `video-runtime/npm/${tuple.name}`, pin: { ...pin, integrity: tuple.integrity } })).path
+  const directory = path.join(root, "npm", tuple.name.replaceAll("/", "-"))
   const result = path.join(directory, "package")
   if (
     !(await stat(result)
@@ -135,21 +111,111 @@ async function npmVideoPackage(root: string, name: string, version: string) {
   return result
 }
 
+const WHISPER_CMAKE_FLAGS = {
+  common: [
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-Dnapi_build_version=6",
+    "-DGGML_OPENMP=OFF",
+    "-DGGML_NATIVE=OFF",
+    "-DBUILD_SHARED_LIBS=OFF",
+    "-DWHISPER_BUILD_TESTS=OFF",
+    "-DWHISPER_BUILD_EXAMPLES=OFF",
+  ],
+  "darwin-arm64": [
+    "-DNODE_ARCH=arm64",
+    "-DGGML_METAL=ON",
+    "-DGGML_METAL_EMBED_LIBRARY=ON",
+    "-DGGML_METAL_MACOSX_VERSION_MIN=12.0",
+    "-DCMAKE_SHARED_LINKER_FLAGS=-undefined dynamic_lookup",
+  ],
+  "win32-x64": [
+    "-DNODE_ARCH=x64",
+    "-DGGML_METAL=OFF",
+    "-DGGML_AVX=OFF",
+    "-DGGML_AVX2=OFF",
+    "-DGGML_FMA=OFF",
+    "-DGGML_F16C=OFF",
+    "-DCMAKE_SHARED_LINKER_FLAGS=-static",
+  ],
+} as const
+const TARGET_TOOL_FLAGS = {
+  "darwin-arm64": ["-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0"],
+  "win32-x64": ["-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=x86_64"],
+} as const
+const SWIFTC_FLAGS = ["-O", "-target", "arm64-apple-macosx12.0"] as const
+
+/** Identity of a tool resolved on PATH or by xcrun: the bytes of its real file. Reading identities runs no build command. */
+async function toolIdentity(file: string | null | undefined) {
+  return file ? `sha256:${await buildInputDigest(await realpath(file))}` : ""
+}
+
+function xcrun(args: string[]) {
+  const result = spawnSync("/usr/bin/xcrun", args, { encoding: "utf8" })
+  return result.status === 0 ? result.stdout.trim() : undefined
+}
+
+/**
+ * #1882 R-03 cache key: only inputs that determine the artifact bytes — the build lock (source/toolchain pins), vision.swift,
+ * this script, the exact bun.lock tuples of the copied/compiled npm packages, flags and tool/SDK identities. Never the whole
+ * bun.lock, workspace versions, runtime imports or checkout paths.
+ */
+export async function videoRuntimeArtifact(target: VideoTarget, bunLockText?: string): Promise<BuildArtifactInput> {
+  const text = bunLockText ?? (await readFile(path.resolve(packageRoot, "../../bun.lock"), "utf8"))
+  const tuples = Object.values(videoNpmNames(target)).map((name) => videoNpmTuple(text, name))
+  const host = process.platform === "win32" ? "win32" : "darwin"
+  const cmake = Bun.which("cmake")
+  const toolchain = [{ name: "cmake", identity: cmake ? await toolIdentity(cmake) : `lock:${lock.sources[`cmake-${host}`].sha256}` }]
+  if (target === "win32-x64") toolchain.push({ name: "llvm-mingw", identity: `lock:${lock.sources[`llvm-${host}`].sha256}` })
+  else {
+    const sdk = xcrun(["--sdk", "macosx", "--show-sdk-path"])
+    toolchain.push(
+      { name: "clang", identity: await toolIdentity(xcrun(["--find", "clang"])) },
+      { name: "swiftc", identity: await toolIdentity(xcrun(["--find", "swiftc"])) },
+      { name: "macos-sdk", identity: sdk ? `${xcrun(["--sdk", "macosx", "--show-sdk-version"]) ?? ""}:${await buildInputDigest(path.join(sdk, "SDKSettings.json"))}` : "" },
+    )
+  }
+  const files = [
+    ["resources/video-runtime/build.lock.json", path.join(packageRoot, "resources/video-runtime/build.lock.json")],
+    ["resources/video-mcp/helpers/vision.swift", path.join(packageRoot, "resources/video-mcp/helpers/vision.swift")],
+    ["scripts/build-video-runtime.ts", import.meta.filename],
+  ] as const
+  return {
+    component: "video-runtime",
+    target: target === "darwin-arm64" ? { platform: "darwin", arch: "arm64" } : { platform: "win32", arch: "x64" },
+    inputs: [
+      ...(await Promise.all(files.map(async ([name, file]) => ({ name, sha256: await buildInputDigest(file) })))),
+      ...tuples.map((tuple) => ({ name: `bun.lock:${tuple.name}`, sha256: createHash("sha256").update(`${tuple.name}@${tuple.version} ${tuple.integrity}`).digest("hex") })),
+    ],
+    toolchain,
+    options: [...TARGET_TOOL_FLAGS[target], ...WHISPER_CMAKE_FLAGS.common, ...WHISPER_CMAKE_FLAGS[target], ...(target === "darwin-arm64" ? SWIFTC_FLAGS : [])],
+  }
+}
+
 export async function buildVideoRuntime(
   target: VideoTarget,
   sourceRoot?: string,
   directory = path.join(packageRoot, VIDEO_RUNTIME_BUILD_DIR, target === "darwin-arm64" ? "mac-arm64" : "win-x64"),
 ) {
-  const root = sourceRoot ?? (await mkdtemp(path.join(tmpdir(), "codepuppy-video-build-")))
-  const buildFingerprint = createHash("sha256")
-    .update(await readFile(import.meta.filename))
-    .update(await readFile(path.join(packageRoot, "resources/video-runtime/build.lock.json")))
-    .update(await readFile(path.join(packageRoot, "resources/video-mcp/helpers/vision.swift")))
-    .update(await readFile(path.resolve(packageRoot, "../../bun.lock")))
-    .update(target)
-    .digest("hex")
-  const cached = await checkVideoRuntime(directory, target).catch(() => undefined)
-  if (cached?.buildFingerprint === buildFingerprint) return directory
+  // The key is decided before any temporary directory, download, CMake configure or Swift compile; a hit runs none of them.
+  const artifact = await videoRuntimeArtifact(target)
+  await materializeBuildArtifact({
+    artifact,
+    destination: directory,
+    verify: async (output) => void (await checkVideoRuntime(output, target)),
+    build: async (output) => {
+      const root = sourceRoot ?? (await mkdtemp(path.join(tmpdir(), "codepuppy-video-build-")))
+      try {
+        await compileVideoRuntime(target, root, output, buildArtifactFingerprint(artifact))
+      } finally {
+        // A caller-provided sourceRoot is the caller's; only the self-created one is removed.
+        if (!sourceRoot) await rm(root, { recursive: true, force: true })
+      }
+    },
+  })
+  return directory
+}
+
+async function compileVideoRuntime(target: VideoTarget, root: string, directory: string, buildFingerprint: string) {
   const tools = await videoBuildTools(root, target)
   const wrapper = await expandVideoBuildSource(root, "whisper-node", path.join(root, "whisper-source"))
   if (!(await stat(path.join(wrapper, "whisper.cpp/CMakeLists.txt")).catch(() => undefined))) {
@@ -161,51 +227,23 @@ export async function buildVideoRuntime(
   const require = createRequire(import.meta.url)
   const headers = path.join(path.dirname(require.resolve("node-api-headers/package.json")), "include")
   const build = path.join(root, target === "darwin-arm64" ? "build-whisper" : "build-whisper-win32-x64")
-  const common = [
-    "-DCMAKE_BUILD_TYPE=Release",
-    `-DNODE_ARCH=${target === "darwin-arm64" ? "arm64" : "x64"}`,
-    "-Dnapi_build_version=6",
-    `-DCMAKE_JS_INC=${headers};${addon}`,
-    "-DGGML_OPENMP=OFF",
-    "-DGGML_NATIVE=OFF",
-    "-DBUILD_SHARED_LIBS=OFF",
-    "-DWHISPER_BUILD_TESTS=OFF",
-    "-DWHISPER_BUILD_EXAMPLES=OFF",
-  ]
-  const platform =
-    target === "darwin-arm64"
-      ? [
-          "-DGGML_METAL=ON",
-          "-DGGML_METAL_EMBED_LIBRARY=ON",
-          "-DGGML_METAL_MACOSX_VERSION_MIN=12.0",
-          "-DCMAKE_SHARED_LINKER_FLAGS=-undefined dynamic_lookup",
-        ]
-      : [
-          "-DGGML_METAL=OFF",
-          "-DGGML_AVX=OFF",
-          "-DGGML_AVX2=OFF",
-          "-DGGML_FMA=OFF",
-          "-DGGML_F16C=OFF",
-          "-DCMAKE_SHARED_LINKER_FLAGS=-static",
-        ]
   await runVideoBuild(
-    [tools.cmake, "-S", wrapper, "-B", build, ...tools.flags, ...common, ...platform],
+    [tools.cmake, "-S", wrapper, "-B", build, ...tools.flags, ...WHISPER_CMAKE_FLAGS.common, ...WHISPER_CMAKE_FLAGS[target], `-DCMAKE_JS_INC=${headers};${addon}`],
     root,
     tools.env,
   )
   await runVideoBuild([tools.cmake, "--build", build, "--parallel", "2"], root, tools.env)
   await mkdir(directory, { recursive: true })
-  const nativeName = `@fugood/node-whisper-${target}`
-  const sherpaName = `sherpa-onnx-${target === "darwin-arm64" ? target : "win-x64"}`
-  const npmInputs = [
-    ["sherpa-onnx-node", "2.0.3"],
-    [sherpaName, "2.0.3"],
-    ["@fugood/whisper.node", lock.whisperVersion],
-    [nativeName, lock.whisperVersion],
-  ]
-  for (const [name, version] of npmInputs) {
-    const source = await npmVideoPackage(root, name!, version!)
-    const destination = path.join(directory, "node_modules", name!)
+  const names = videoNpmNames(target)
+  const nativeName = names.whisperNative
+  const bunLock = await readFile(path.resolve(packageRoot, "../../bun.lock"), "utf8")
+  const npmInputs = [names.sherpa, names.sherpaNative, names.whisper, names.whisperNative].map((name) => videoNpmTuple(bunLock, name))
+  for (const tuple of npmInputs) {
+    if (tuple.name.startsWith("@fugood/") && tuple.version !== lock.whisperVersion)
+      throw new Error(`Video npm input ${tuple.name}@${tuple.version} differs from whisperVersion ${lock.whisperVersion}`)
+    const name = tuple.name
+    const source = await npmVideoPackage(root, tuple)
+    const destination = path.join(directory, "node_modules", name)
     await mkdir(destination, { recursive: true })
     for (const entry of await readdir(source, { withFileTypes: true })) {
       if (
@@ -229,9 +267,7 @@ export async function buildVideoRuntime(
     await runVideoBuild(
       [
         "/usr/bin/swiftc",
-        "-O",
-        "-target",
-        "arm64-apple-macosx12.0",
+        ...SWIFTC_FLAGS,
         path.join(packageRoot, "resources/video-mcp/helpers/vision.swift"),
         "-o",
         path.join(directory, components.ocr),
@@ -306,7 +342,7 @@ export async function buildVideoRuntime(
     ["ejs", "yt-dlp-ejs"],
   ] as const) {
     components[component] = `wheels/${lock.sources[role].filename}`
-    await cp(await videoBuildSource(root, role), path.join(directory, components[component]!))
+    await cp(await videoBuildSource(role), path.join(directory, components[component]!))
   }
   await cp(path.join(packageRoot, "resources/video-runtime/licenses"), path.join(directory, "licenses"), {
     recursive: true,
@@ -316,7 +352,6 @@ export async function buildVideoRuntime(
   await cp(path.join(packageRoot, "resources/video-runtime/licenses.json"), path.join(directory, "licenses.json"))
   await cp(path.join(packageRoot, "resources/video-runtime/build.lock.json"), path.join(directory, "build.lock.json"))
   await writeVideoRuntimeInventory(directory, target, components, buildFingerprint)
-  return directory
 }
 
 if (import.meta.main) {

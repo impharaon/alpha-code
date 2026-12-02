@@ -24,11 +24,12 @@
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
-import { homedir, tmpdir } from "node:os"
+import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { CODEPUPPY_OFFICE_PYTHON_SLOT, CODEPUPPY_OFFICE_SERVER_SLOT, WORKSPACE_MARKER, codepuppyOfficeInstallCommand, type CodePuppyOfficeFormat } from "../src/shared/office-advisories"
+import { downloadBuildAsset } from "./build-download"
 import { OFFICE_RUNTIME_BUILD_DIR, checkOfficeRuntime, machOArchs, resolveTargetArch, type TargetArch } from "./target-arch"
 
 const scriptPath = fileURLToPath(import.meta.url)
@@ -37,8 +38,6 @@ export const OFFICE_RUNTIME_LOCK_DIR = join(packageDir, "resources", "office-run
 import { officePythonPath } from "../src/main/document-resources"
 
 const SERVER = join(packageDir, "resources", "office-mcp", "server.py")
-/** 运行时下载缓存,本机所有 worktree 共用(新 worktree 第一次构建不必再经代理下载);命中仍按 lock 的 sha256 核验。 */
-export const OFFICE_RUNTIME_DOWNLOAD_CACHE = join(homedir(), "Library", "Caches", "codepuppy", "office-runtime")
 const STAMP = ".office-runtime-stamp"
 const TRIMMED = ["test", "tkinter", "idlelib", "ensurepip"]
 
@@ -105,7 +104,7 @@ export function lockClosureProblems(requirementsIn: string, lockText: string, re
 
 export type OfficeRuntimeBuild = { dir: string; arch: TargetArch; reused: boolean; bytes: number; files: number; machO: number; modules: string[] }
 
-export function buildOfficeRuntime(options: { arch?: TargetArch } = {}): OfficeRuntimeBuild {
+export async function buildOfficeRuntime(options: { arch?: TargetArch } = {}): Promise<OfficeRuntimeBuild> {
   if (process.platform !== "darwin" && process.platform !== "win32") throw new Error("Office runtime targets darwin-arm64 and win32-x64")
   const arch = options.arch ?? resolveTargetArch()
   if ((process.platform === "darwin" && arch !== "arm64") || (process.platform === "win32" && arch !== "x64")) throw new Error(`unsupported Office target: ${process.platform}-${arch}`)
@@ -122,9 +121,16 @@ export function buildOfficeRuntime(options: { arch?: TargetArch } = {}): OfficeR
     .update(readFileSync(requirementsPath))
     .update(readFileSync(scriptPath))
     .digest("hex")
+  // The download is awaited before the (synchronous) build lock; the build itself stays synchronous inside it.
+  const pythonArchive = readText(join(dir, STAMP)) === stamp
+    ? undefined
+    : (await downloadBuildAsset({ component: "office-runtime/python", pin: lock.python[target] })).path
   const reused = holdingOfficeRuntimeBuild(dir, () => {
     const reused = readText(join(dir, STAMP)) === stamp
-    if (!reused) install({ arch, dir, lock, requirementsPath, locked, stamp })
+    if (!reused) {
+      if (!pythonArchive) throw new Error(`${dir} changed while waiting for its build lock; run the build again`)
+      install({ arch, dir, lock, requirementsPath, locked, stamp, pythonArchive })
+    }
     syncOfficeExcel(dir)
     return reused
   })
@@ -225,12 +231,13 @@ function install(input: {
   requirementsPath: string
   locked: Map<string, { version: string; hashes: string[] }>
   stamp: string
+  pythonArchive: string
 }) {
   const staging = `${input.dir}.staging`
   rmSync(staging, { recursive: true, force: true })
   mkdirSync(staging, { recursive: true })
   try {
-    run("tar", ["-xzf", downloadOfficeBuildFile(input.lock.python[process.platform === "win32" ? "win32-x64" : "arm64"]), "-C", staging])
+    run("tar", ["-xzf", input.pythonArchive, "-C", staging])
     const root = join(staging, "python")
     const python = [...interpreter(input.arch), officePythonPath(root, process.platform), "-I"]
     // pip 往 bin/ 写的控制台脚本把 staging 解释器路径写进 shebang,包里也用不到 —— 装完只留运行时原包的 bin/。
@@ -399,23 +406,6 @@ function interpreter(arch: TargetArch): string[] {
   throw new Error(`cannot execute the ${arch} Office runtime on a ${process.arch} host`)
 }
 
-export function downloadOfficeBuildFile(pin: { url: string; sha256: string }): string {
-  mkdirSync(OFFICE_RUNTIME_DOWNLOAD_CACHE, { recursive: true })
-  const file = join(OFFICE_RUNTIME_DOWNLOAD_CACHE, `${pin.sha256}.tar.gz`)
-  if (!existsSync(file) || sha256(file) !== pin.sha256) {
-    const partial = `${file}.partial`
-    rmSync(partial, { force: true })
-    run("curl", ["-fsSL", "--retry", "4", "--retry-all-errors", "--retry-delay", "3", "--max-time", "600", "-o", partial, pin.url])
-    const got = sha256(partial)
-    if (got !== pin.sha256) {
-      rmSync(partial, { force: true })
-      throw new Error(`${pin.url}: sha256 ${got} != locked ${pin.sha256}`)
-    }
-    renameSync(partial, file)
-  }
-  return file
-}
-
 function filesContaining(dir: string, needle: Buffer): string[] {
   return readdirSync(dir, { withFileTypes: true, recursive: true })
     .filter((entry) => entry.isFile())
@@ -471,5 +461,5 @@ function readText(file: string) {
 
 if (import.meta.main) {
   if (process.platform !== "darwin" && process.platform !== "win32") console.log(`[alpha:office-runtime] unsupported build host ${process.platform}`)
-  else buildOfficeRuntime()
+  else await buildOfficeRuntime()
 }

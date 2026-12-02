@@ -161,7 +161,7 @@ export async function buildVideoComponents(target: VideoTarget, root: string, ou
   const sourceStage = path.join(root, `codec-source-release-${target}`)
   await mkdir(sourceStage, { recursive: true })
   for (const role of ["ffmpeg", "openh264", "dav1d", "meson", "ninja", "nasm"] as const)
-    await cp(await videoBuildSource(root, role), path.join(sourceStage, lock.sources[role].filename))
+    await cp(await videoBuildSource(role), path.join(sourceStage, lock.sources[role].filename))
   await cp(path.join(rootDirectory, "SOURCE.json"), path.join(sourceStage, "SOURCE.json"))
   await cp(
     path.join(import.meta.dir, "../resources/video-runtime/build.lock.json"),

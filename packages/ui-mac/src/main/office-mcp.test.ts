@@ -24,12 +24,12 @@ let workspace: string
 /** 没有 uv、没有 Homebrew 的执行环境:命令要靠的只有包里的东西。 */
 let bare: Record<string, string>
 
-beforeAll(() => {
+beforeAll(async () => {
   if (!darwin) return
   if (enabledFormats.size === 0) {
     throw new Error("本次测量作废: CODEPUPPY_OFFICE_MCP_TEST_FORMATS is empty")
   }
-  python = join(buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" }).dir, "bin", "python3")
+  python = join((await buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" })).dir, "bin", "python3")
   workspace = mkdtempSync(join(tmpdir(), "codepuppy-office-mcp-"))
   bare = { PATH: "/usr/bin:/bin", HOME: workspace, TMPDIR: workspace }
 }, 900_000)

@@ -3,5 +3,7 @@ import { fileURLToPath } from "node:url"
 
 /** The desktop's bundled assets, independent of installation state. */
 export function resourcesRoot() {
-  return process.versions.electron && !process.defaultApp ? process.resourcesPath : join(dirname(fileURLToPath(import.meta.url)), "../../resources")
+  // Electron augments `process`; packages that import this file without electron types (ext) see the plain Node shape.
+  const electron = process as NodeJS.Process & { defaultApp?: boolean; resourcesPath: string }
+  return process.versions.electron && !electron.defaultApp ? electron.resourcesPath : join(dirname(fileURLToPath(import.meta.url)), "../../resources")
 }

@@ -46,6 +46,8 @@ export type PackageInstall = {
   installMetadata?: PackageInstallMetadata
   componentNames?: ReadonlyMap<string, string>
   componentStates?: ReadonlyMap<string, boolean>
+  /** Marks the row as seed-preinstalled; once set, later updates keep it. */
+  preinstalled?: boolean
   scope: PackageScope
   readFile(path: string): Promise<Uint8Array>
   linkRoot?: string
@@ -187,10 +189,10 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
       const at = new Date().toISOString()
       const row = db
         .prepare(
-          `INSERT INTO packages (package_id,scope,scope_key,project_path,manifest_json,manifest_digest,materialization,content_digest,link_root,generation,previous_digest,desired_state,installed_at,updated_at,source_key,install_metadata_json)
-      VALUES (?,?,?,?,?,?,?,?,?,1,NULL,'enabled',?,?,?,?) ON CONFLICT (package_id,scope,scope_key) DO UPDATE SET
+          `INSERT INTO packages (package_id,scope,scope_key,project_path,manifest_json,manifest_digest,materialization,content_digest,link_root,generation,previous_digest,desired_state,installed_at,updated_at,source_key,install_metadata_json,preinstalled)
+      VALUES (?,?,?,?,?,?,?,?,?,1,NULL,'enabled',?,?,?,?,?) ON CONFLICT (package_id,scope,scope_key) DO UPDATE SET
       manifest_json=excluded.manifest_json, manifest_digest=excluded.manifest_digest, materialization=excluded.materialization,
-      content_digest=excluded.content_digest,link_root=excluded.link_root,generation=packages.generation+1,previous_digest=packages.manifest_digest,updated_at=excluded.updated_at,source_key=excluded.source_key,install_metadata_json=excluded.install_metadata_json RETURNING pkg`,
+      content_digest=excluded.content_digest,link_root=excluded.link_root,generation=packages.generation+1,previous_digest=packages.manifest_digest,updated_at=excluded.updated_at,source_key=excluded.source_key,install_metadata_json=excluded.install_metadata_json,preinstalled=max(packages.preinstalled,excluded.preinstalled) RETURNING pkg`,
         )
         .get(
           manifest.id,
@@ -206,8 +208,11 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
           at,
           manifest.risk.hostCode ? (prepared.hostCode?.sourceKey ?? null) : null,
           canonicalJson(prepared.metadata),
+          input.preinstalled ? 1 : 0,
         )!
       const pkg = Number(row.pkg)
+      // A present global row supersedes the user's earlier removal of a preinstalled package.
+      if (scope.scope === "global") db.prepare("DELETE FROM preinstalled_tombstones WHERE package_id = ?").run(manifest.id)
       if (input.nativeSource)
         db.prepare(
           "UPDATE native_source_bindings SET desired_state = 'enabled', removed = 0, updated_at = ? WHERE scope_key = ? AND file = ? AND kind = 'plugin' AND entry = ? AND target = ?",
@@ -310,7 +315,84 @@ export function installPackage(store: PackagesStore, userDataPath: string, input
   )
 }
 
-export function uninstallPackage(store: PackagesStore, packageId: string, scopeInput: PackageScope) {
+/** Every install and update path names components by their exact source names, never hashed host names (§4.4 item 2). */
+export function exactComponentNames(manifest: PluginPackageV2): ReadonlyMap<string, string> {
+  return new Map(manifest.entries.map((entry) => [entry.id, entry.sourceName]))
+}
+
+/**
+ * Nothing is left for the user to supply: no host code, every secret provided or already stored,
+ * and no required MCP login. The ledger keeps no OAuth grant, so a required login is never ready here.
+ */
+export function isPackageReadyToEnable(
+  manifest: PluginPackageV2,
+  providedSecrets?: ReadonlyMap<string, string>,
+  storedSecretIds: ReadonlySet<string> = new Set(),
+) {
+  return (
+    !manifest.risk.hostCode &&
+    manifest.secrets.every((need) => !!providedSecrets?.get(need.id) || storedSecretIds.has(need.id)) &&
+    !manifest.entries.some(
+      (entry) => entry.kind === "mcp" && entry.transport !== "stdio" && !!entry.oauth && entry.oauth.required,
+    )
+  )
+}
+
+export type PackageUpgrade = Pick<PackageInstall, "manifest" | "scope" | "readFile" | "secrets" | "grants" | "preinstalled">
+
+/**
+ * Updates an installed package through installPackage, keeping the package switch and every existing
+ * component switch. A component new in this version follows an enabled package when nothing is missing.
+ */
+export async function upgradePreservingPreferences(store: PackagesStore, userDataPath: string, candidate: PackageUpgrade) {
+  const decoded = decodePluginPackageV2(candidate.manifest)
+  if (!decoded.ok)
+    throw new PackagesStoreError("integrity", decoded.errors.map((error) => `${error.path}: ${error.detail}`).join("; "))
+  const manifest = decoded.value
+  const scope = packageScope(candidate.scope)
+  const prior = store.read((db) => {
+    const row = installedRow(db, manifest.id, scope)
+    if (!row) return undefined
+    return {
+      generation: Number(row.generation),
+      enabled: row.desired_state === "enabled",
+      components: new Map(
+        db.prepare("SELECT entry_id, kind, enabled FROM components WHERE pkg = ?").all(row.pkg!)
+          .map((component) => [String(component.entry_id), { kind: String(component.kind), enabled: component.enabled === 1 }]),
+      ),
+      secretIds: new Set(
+        db.prepare("SELECT secret_id FROM package_secrets WHERE pkg = ?").all(row.pkg!).map((secret) => String(secret.secret_id)),
+      ),
+    }
+  })
+  if (!prior) throw new PackagesStoreError("integrity", "Package is not installed")
+  const added = prior.enabled && isPackageReadyToEnable(manifest, candidate.secrets, prior.secretIds)
+  const componentStates = new Map(
+    manifest.entries.map((entry) => {
+      const old = prior.components.get(entry.id)
+      return [entry.id, old?.kind === entry.kind ? old.enabled : added] as const
+    }),
+  )
+  // No desiredState: the conflict update keeps the user's package switch.
+  return installPackage(store, userDataPath, {
+    ...candidate,
+    manifest,
+    componentNames: exactComponentNames(manifest),
+    componentStates,
+    expectedGeneration: prior.generation,
+  })
+}
+
+/** Reconciliation reads this before reinstalling a preinstalled package the user removed. */
+export function hasPreinstalledTombstone(db: Reader | Writer, packageId: string) {
+  return db.prepare("SELECT 1 FROM preinstalled_tombstones WHERE package_id = ?").get(packageId) !== undefined
+}
+
+/**
+ * `isSeedPreinstalled` is the caller's seed-membership fact; a global removal of a preinstalled
+ * package records its tombstone in the same commit so startup reconciliation never reinstalls it.
+ */
+export function uninstallPackage(store: PackagesStore, packageId: string, scopeInput: PackageScope, isSeedPreinstalled?: boolean) {
   const scope = packageScope(scopeInput)
   return store.mutate(
     "uninstall",
@@ -325,6 +407,8 @@ export function uninstallPackage(store: PackagesStore, packageId: string, scopeI
         releaseConnectionBindings(db, ids, new Date().toISOString())
         if (row.materialization === "link" && row.source_key) setNativePluginPackageState(db, scope.scopeKey, String(row.source_key), "removed")
         db.prepare("DELETE FROM packages WHERE pkg = ?").run(row.pkg!)
+        if (scope.scope === "global" && (row.preinstalled === 1 || isSeedPreinstalled === true))
+          db.prepare("INSERT OR REPLACE INTO preinstalled_tombstones (package_id, uninstalled_at) VALUES (?, ?)").run(packageId, new Date().toISOString())
       }
       return { value: { removed: !!row }, afterCommit: packageAfterCommit(scope) }
     },

@@ -12,7 +12,7 @@ test("OAuth status vocabulary keeps retryable and terminal states distinct", () 
   expect(PACKAGE_MCP_OAUTH_REASON_CODES_V1.filter(code => !PACKAGE_MCP_OAUTH_RETRYABLE_REASONS_V1.includes(code) && code !== "mcp-oauth-ready")).toEqual(["mcp-oauth-profile-invalid"])
 })
 
-test("V2 OAuth content installs disabled and its account status comes from the engine", async () => {
+test("V2 content with an optional login installs on without authorizing, and its account status comes from the engine", async () => {
   const directory = mkdtempSync(join(tmpdir(), "oauth-v2-"))
   const userData = join(directory, "user-data")
   const ledger = packageStoreFixture(userData)
@@ -25,9 +25,9 @@ test("V2 OAuth content installs disabled and its account status comes from the e
       fetchAsset: producerArchive, advisoryGate: () => ({ allowed: true }),
       mcpOauthEngine: { add: async () => { additions++; return { ok: false, reason: "install must not authorize" } }, read: async name => { reads.push(name); return { ok: true, authenticated: true, status: "connected" } } },
     }
-    expect(await installDesktopPackageV1(manifest.id, deps)).toMatchObject({ ok: true, installedDisabled: true })
+    expect(await installDesktopPackageV1(manifest.id, deps)).not.toHaveProperty("installedDisabled")
     expect(additions).toBe(0)
-    expect(installedPackages()[0]!.enabled).toBe(false)
+    expect(installedPackages()[0]!.enabled).toBe(true)
     expect(await readPackageAuthorizationV1(manifest.id, deps)).toMatchObject({ ok: true, items: [{ kind: "mcp-oauth", authenticated: true, serviceName: "supabase" }] })
     expect(reads).toEqual(["supabase"])
     expect(await readPackageAuthorizationV1(manifest.id, { ...deps, mcpOauthEngine: undefined })).toMatchObject({ ok: true, items: [{ kind: "mcp-oauth", authenticated: false, status: "unavailable" }] })

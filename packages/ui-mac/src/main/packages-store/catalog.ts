@@ -6,7 +6,7 @@ import { isRetiredOfficeMcp, retiredCommunityOfficeFor } from "../../shared/offi
 import { isLocalPackageId, LOCAL_PACKAGE_ID_PREFIX } from "../../shared/local-package-namespace"
 import { PACKAGE_FETCH_TIMEOUT_MS, evaluatePackageForHost, type PackageInstallabilityDeps } from "../package-installability"
 import type { DecodedCatalog } from "../catalog-channels"
-import { installPackage, packageScope, type PackageScope } from "./packages"
+import { exactComponentNames, installPackage, isPackageReadyToEnable, packageScope, upgradePreservingPreferences, type PackageScope } from "./packages"
 import { packagesStore } from "./service"
 
 export type PackageAssetRef = { sha256: string; bytes: number; url: string }
@@ -50,15 +50,26 @@ export async function prepareCatalogPackage(input: { catalog: DecodedCatalog; pa
     try { new TextDecoder("utf-8", { fatal: true }).decode(files.get(entry.sourcePath)) }
     catch { throw Error("package admission: command template is not valid UTF-8") }
   }
-  return { manifest, files, componentNames: new Map(manifest.entries.map(entry => [entry.id, entry.sourceName])), view: accepted.view }
+  return { manifest, files, componentNames: exactComponentNames(manifest), view: accepted.view }
 }
 
-export function commitCatalogPackage(userDataPath: string, prepared: Awaited<ReturnType<typeof prepareCatalogPackage>>, scope: PackageScope, activation: "automatic" | "manual", secrets?: ReadonlyMap<string, string>, grants?: readonly string[]) {
+/**
+ * A first install is on as soon as nothing is left to supply; an update keeps the user's switches.
+ * `enabled` is the package switch after the commit.
+ */
+export async function commitCatalogPackage(userDataPath: string, prepared: Awaited<ReturnType<typeof prepareCatalogPackage>>, scope: PackageScope, activation: "automatic" | "manual", secrets?: ReadonlyMap<string, string>, grants?: readonly string[]) {
   if (prepared.manifest.risk.hostCode) throw Error("consent-required")
   const store = packagesStore(userDataPath)
-  const prior = store.read(db => db.prepare("SELECT entry_id, enabled FROM components JOIN packages USING(pkg) WHERE package_id = ? AND packages.scope_key = ?").all(prepared.manifest.id, scope === "global" ? "" : packageScope(scope).scopeKey))
-  const componentStates = new Map(prepared.manifest.entries.map(entry => [entry.id, prior.find(row => row.entry_id === entry.id)?.enabled === 1]))
-  return installPackage(store, userDataPath, { manifest: prepared.manifest, componentStates, scope, componentNames: prepared.componentNames, readFile: async path => prepared.files.get(path) ?? Promise.reject(Error("Package asset is missing")), secrets, grants, desiredState: "disabled" })
+  const target = packageScope(scope)
+  const readFile = async (path: string) => prepared.files.get(path) ?? Promise.reject(Error("Package asset is missing"))
+  const prior = store.read(db => db.prepare("SELECT desired_state FROM packages WHERE package_id = ? AND scope = ? AND scope_key = ?").get(prepared.manifest.id, target.scope, target.scopeKey))
+  if (prior) {
+    const result = await upgradePreservingPreferences(store, userDataPath, { manifest: prepared.manifest, scope, readFile, secrets, grants })
+    return { ...result, enabled: prior.desired_state === "enabled" }
+  }
+  const ready = isPackageReadyToEnable(prepared.manifest, secrets)
+  const result = await installPackage(store, userDataPath, { manifest: prepared.manifest, componentStates: new Map(prepared.manifest.entries.map(entry => [entry.id, ready])), scope, componentNames: exactComponentNames(prepared.manifest), readFile, secrets, grants, desiredState: ready ? "enabled" : "disabled" })
+  return { ...result, enabled: ready }
 }
 export async function fetchPackageAsset(ref: PackageAssetRef, fetchImpl: typeof fetch = fetch) {
   const url = new URL(ref.url)

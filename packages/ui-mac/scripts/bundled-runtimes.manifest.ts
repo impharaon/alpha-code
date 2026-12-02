@@ -5,9 +5,10 @@
 import { join } from "node:path"
 import { CONNECTOR_LAUNCHER_BUILD_DIR } from "../src/shared/connector-launchers-manifest.ts"
 import { DOCUMENT_ASSET_BUILD_DIR, OFFICE_RUNTIME_BUILD_DIR } from "../src/shared/document-build-paths.ts"
+import type { DesktopTarget } from "../src/shared/desktop-target.ts"
 
-/** 本期出包的两个目标(§4.1);构建契约 main-build-contract.ts 向下 type import 它。 */
-export type DesktopTarget = { platform: "darwin"; arch: "arm64" } | { platform: "win32"; arch: "x64" }
+/** 本期出包的两个目标(§4.1),定义在纯类型叶 src/shared/desktop-target.ts;构建契约与资源解析都向下 type import 它。 */
+export type { DesktopTarget }
 export type DesktopTargetKey = `${DesktopTarget["platform"]}-${DesktopTarget["arch"]}`
 export type PackStage = "beforePack" | "afterPack" | "afterSign"
 export type RuntimeCheck =
@@ -146,7 +147,12 @@ export const bundledRuntimes: BundledRuntimeManifest = {
     resource({ id: "skills", source: "resources/skills", destination: "skills" }),
     resource({ id: "factory-skills", source: "resources/factory-skills", destination: "factory-skills" }),
     resource({ id: "pinned-files", source: "resources/pinned-files.json", destination: "pinned-files.json" }),
-    resource({ id: "office-mcp", build: ["office-mcp-tools"], source: "resources/office-mcp", destination: "office-mcp", requiredFiles: ["tools.json", "server.py"] }),
+    resource({ id: "office-mcp", source: "resources/office-mcp", destination: "office-mcp", requiredFiles: ["server.py"] }),
+    // #1882 R-04:声明是生成物,只存在于忽略输出;进包位置不变(office-mcp/tools.json)。
+    resource({
+      id: "office-mcp-tools", build: ["office-mcp-tools"], source: "out/generated-inputs/office-mcp/tools.json",
+      destination: "office-mcp/tools.json",
+    }),
     resource({ id: "document-runtime", source: "resources/document-runtime", destination: "document-runtime" }),
     resource({ id: "agents", source: "resources/agents", destination: "agents" }),
     resource({ id: "notice", source: "resources/NOTICE.txt", destination: "NOTICE.txt" }),
@@ -156,7 +162,7 @@ export const bundledRuntimes: BundledRuntimeManifest = {
       id: "codepuppy-ext", build: ["ext"], source: "../ext/dist", destination: "codepuppy-ext",
       requiredFiles: ["server.js", "bundled-tools.json"], runtimeFiles: { exclude: ["**/*.map"] },
     }),
-    resource({ id: "db-expected", build: ["db-expected"], source: "resources/db-expected-migrations.json", destination: "db-expected-migrations.json" }),
+    resource({ id: "db-expected", build: ["db-expected"], source: "out/generated-inputs/db-expected-migrations.json", destination: "db-expected-migrations.json" }),
     resource({
       id: "fence", targets: [MAC], build: ["fence-addon", "package-manager-helper"],
       source: "native/codepuppy-fence/build", destination: "codepuppy-fence", checks: [{ stage: "afterPack", check: "fence" }],

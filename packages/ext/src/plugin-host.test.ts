@@ -4161,7 +4161,7 @@ it.live("an unavailable document projection cannot invalidate a successfully mer
   writeFileSync(token, "fixture-token")
   handOver(token, "fixture-token")
   const resources = realpathSync(join(import.meta.dir, "../../ui-mac/resources"))
-  env({}, { killSwitch: true, officeMcpManifest: join(resources, "office-mcp/tools.json"), cloudMcp: testCloudMcp("https://cloud.example/mcp", token, "cloud") })
+  env({}, { killSwitch: true, officeMcpManifest: join(resources, "../src/main/fixtures/office-mcp/tools.json"), cloudMcp: testCloudMcp("https://cloud.example/mcp", token, "cloud") })
   const location = yield* Location.Service
   mkdirSync(join(location.directory, ".codepuppy"), { recursive: true })
   const command = codepuppyOfficeInstallCommand("word").map((value) => value.replaceAll("{codepuppyResources}", resources).replaceAll("{workspace}", location.directory))

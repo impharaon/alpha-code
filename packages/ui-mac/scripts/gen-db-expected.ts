@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// S17 T3(C17):构建期派生 app 支持面清单 → resources/db-expected-migrations.json
+// S17 T3(C17):构建期派生 app 支持面清单 → out/generated-inputs/db-expected-migrations.json(#1882:只存在于忽略输出)
 // (extraResources 进包;运行时 db-safety.loadExpectedIds 读取。)
 // 为什么构建期生成而非运行时 import:ARCHITECTURE 硬约束② 禁止运行时 import core 内部模块。
 //
@@ -10,6 +10,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { GENERATED_INPUTS_DIR } from "../src/shared/desktop-resources.ts"
 
 export const RETIRED_MIGRATION_IDS = [
   "20260720085655_permission-decision-receipt",
@@ -33,10 +34,10 @@ export function expectedMigrations(databaseDir: string) {
 if (import.meta.main) {
   const here = dirname(fileURLToPath(import.meta.url))
   const expected = expectedMigrations(join(here, "../../core/src/database"))
-  const outDir = join(here, "../resources")
+  const outDir = join(here, "..", GENERATED_INPUTS_DIR)
   mkdirSync(outDir, { recursive: true })
   writeFileSync(join(outDir, "db-expected-migrations.json"), `${JSON.stringify(expected, null, 2)}\n`)
   console.log(
-    `gen-db-expected: ${expected.ids.length} ids + ${expected.retired.length} retired → resources/db-expected-migrations.json (latest ${expected.ids[expected.ids.length - 1]})`,
+    `gen-db-expected: ${expected.ids.length} ids + ${expected.retired.length} retired → ${join(outDir, "db-expected-migrations.json")} (latest ${expected.ids[expected.ids.length - 1]})`,
   )
 }

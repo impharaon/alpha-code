@@ -45,7 +45,7 @@ export function officeRuntimePythonPath(codepuppyResources: string, platform: st
  *  interpreter and server resolved against Code Puppy's resources, the `{workspace}` spawn-time marker —
  *  whatever command the catalog card (or a legacy uv-era card) carried. Card tokens are not compared or
  *  consumed. Boot reconciliation owns migrating already-installed entries. */
-function applyCodePuppyOfficeWorkspacePolicy(name: string, server: Record<string, unknown>, platform: string): McpWritePolicyResult {
+function applyCodePuppyOfficeWorkspacePolicy(name: string, server: Record<string, unknown>, platform: string, codepuppyResourcesRoot: string): McpWritePolicyResult {
   if (!isCodePuppyOfficeMcp(name, server)) return { ok: true }
   const command = Array.isArray(server.command) && server.command.every((argument) => typeof argument === "string")
     ? (server.command as string[])
@@ -55,7 +55,7 @@ function applyCodePuppyOfficeWorkspacePolicy(name: string, server: Record<string
   )
   if (!connector) return { ok: false, reason: "unknown Code Puppy Office connector mode (REQ-133 fail-closed)" }
   try {
-    const codepuppyResources = fs.realpathSync(resourcesRoot())
+    const codepuppyResources = fs.realpathSync(codepuppyResourcesRoot)
     const serverPath = fs.realpathSync(path.join(codepuppyResources, "office-mcp", "server.py"))
     if (path.relative(codepuppyResources, serverPath).startsWith(`..${path.sep}`)) {
       return { ok: false, reason: `${connector.name} bundled server escaped Code Puppy resources (REQ-133)` }
@@ -95,12 +95,13 @@ export function officeRuntimeReadiness(codepuppyResourcesRoot: string = resource
 
 /** #378(Codex 裁决 Q2):策略闸口的持久化剥离面 —— 单装事务先应用策略再把最终 durable 交
  *  config action(引擎落盘),不得经 persistMcp 直写。 */
-export function applyMcpWritePolicy(name: string, server: Record<string, unknown>, platform: string = process.platform): McpWritePolicyResult {
+/** `codepuppyResourcesRoot` defaults to this process's resources; #1882 lets a test name the same explicit root it gives the fork. */
+export function applyMcpWritePolicy(name: string, server: Record<string, unknown>, platform: string = process.platform, codepuppyResourcesRoot: string = resourcesRoot()): McpWritePolicyResult {
   if (server && typeof server === "object") {
     if (isRetiredOfficeMcp(name, server)) {
       return { ok: false, reason: RETIRED_OFFICE_MCP_REASON }
     }
-    return applyCodePuppyOfficeWorkspacePolicy(name, server, platform)
+    return applyCodePuppyOfficeWorkspacePolicy(name, server, platform, codepuppyResourcesRoot)
   }
   return { ok: false, reason: "invalid server config" }
 }

@@ -1,4 +1,5 @@
-// #1565 AC1(REQ-236 §2.3):resources/office-mcp/tools.json 是 server.py 的 tools_for() 在构建期导出的、入库的清单。
+// #1565 AC1(REQ-236 §2.3):tools.json 是 server.py 的 tools_for() 在构建期导出的清单;#1882 起产品实例只在忽略输出,
+// 这里比对的是带 PROVENANCE 的测试样本 src/main/fixtures/office-mcp/tools.json。
 // 引擎在文档工具连上之前把它当作这四个工具的声明定义(packages/opencode/src/mcp/codepuppy-first-party-mcp.ts);它与 server.py
 // 一旦不同步,模型拿到的就是错的用法。判据:
 //   · 由生产生成脚本重新生成,与入库内容逐字节相等,且生成前后 server.py 的字节不变;
@@ -8,7 +9,7 @@ import { createHash } from "node:crypto"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { OFFICE_MCP_MANIFEST, OFFICE_MCP_SERVER, renderOfficeMcpTools } from "../../scripts/gen-office-mcp-tools"
+import { OFFICE_MCP_TOOLS_FIXTURE, OFFICE_MCP_SERVER, renderOfficeMcpTools } from "../../scripts/gen-office-mcp-tools"
 import { buildVideoMcp } from "../../scripts/build-video-mcp"
 
 const scratch = mkdtempSync(join(tmpdir(), "codepuppy-1565-snapshot-"))
@@ -26,7 +27,7 @@ const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest(
 
 test("regeneration preserves Office definitions and video source declaration without rebuilding native code", () => {
   const before = sha256(readFileSync(OFFICE_MCP_SERVER))
-  const committed = JSON.parse(readFileSync(OFFICE_MCP_MANIFEST, "utf8"))
+  const committed = JSON.parse(readFileSync(OFFICE_MCP_TOOLS_FIXTURE, "utf8"))
   const generated = JSON.parse(renderOfficeMcpTools(OFFICE_MCP_SERVER, videoRoot, runtimeRoot))
   const sourceHashes = (manifest: typeof generated) =>
     Object.fromEntries(
@@ -58,7 +59,7 @@ test("AC1: changing one schema field in server.py changes the exported tool defi
   const edited = join(scratch, "server.py")
   writeFileSync(edited, source.replace(field, `"rows":{"type":"integer","minimum":2}`))
   type Manifest = { formats: Record<string, { tools: unknown[] }> }
-  const committed = JSON.parse(readFileSync(OFFICE_MCP_MANIFEST, "utf8")) as Manifest
+  const committed = JSON.parse(readFileSync(OFFICE_MCP_TOOLS_FIXTURE, "utf8")) as Manifest
   const regenerated = JSON.parse(renderOfficeMcpTools(edited, videoRoot, runtimeRoot)) as Manifest
   expect(regenerated.formats.excel!.tools).not.toEqual(committed.formats.excel!.tools)
   expect(regenerated.formats.word!.tools).toEqual(committed.formats.word!.tools)

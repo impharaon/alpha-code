@@ -54,6 +54,7 @@ import { buildCodePuppyBootstrap, usableExportedPaths } from "./codepuppy-bootst
 import { exportedFlag } from "@opencode/util/codepuppy-bootstrap"
 import { factorySkillDirsForFork } from "./factory-skills"
 import { resourcesRoot } from "./runtime-resources"
+import { desktopResourcesRequired, resolveDesktopResources, type DesktopResourceSource, type DesktopResources } from "../shared/desktop-resources"
 import { syncSecretFiles } from "./codepuppy-secret-files"
 import { buildCredentialTable, mainCredentialLayout } from "./codepuppy-credential-table"
 import { answerCredentialsMessage, attachCredentialPublication, type CredentialsMessage } from "./sidecar-credentials"
@@ -182,6 +183,11 @@ const SIDECAR_SERVICE_NAME = "opencode server"
 const SIDECAR_START_STALL_TIMEOUT = HOST_CODE_TIMING.startupStall
 
 export type SpawnLocalServerOptions = {
+  /**
+   * #1882 R-04:这一代读资源的唯一来源,入口解析一次。省略时:打包产品 = packaged;普通测试(preload 置
+   * CODEPUPPY_TEST_BUILD_OUTPUTS=0)= source-only;真实 dev 或显式 =1 = development-build(out/generated-resources)。
+   */
+  resources?: DesktopResourceSource
   purpose?: EnginePurpose
   userDataPath: string
   onStdout?: (message: string) => void
@@ -532,13 +538,46 @@ async function planProductionFence(input: ProductionFenceInput): Promise<Planned
   return { ...plan, revise: (granted) => makePlan([...protectedInstallations, ...helperProtection, ...runtimeProtection], userLocations.rules, granted), fixedWritable: userLocations.rules, eligibility: locationInput.eligibility, homebrewInstallations: installations, cacheEnv: projected.cacheEnv, refreshGoEnvironment, cancelGoQuery: () => cancellation.abort() }
 }
 
+/** #1882 R-04:`CODEPUPPY_TEST_BUILD_OUTPUTS` 只接受 0|1;未设 = 不是普通测试(真实 dev / packaged 照常)。 */
+export function testBuildOutputsFlag(env: NodeJS.ProcessEnv = process.env): boolean | undefined {
+  const raw = env.CODEPUPPY_TEST_BUILD_OUTPUTS
+  if (raw === undefined) return undefined
+  if (raw !== "0" && raw !== "1") throw new Error(`CODEPUPPY_TEST_BUILD_OUTPUTS must be 0 or 1, got ${JSON.stringify(raw)}`)
+  return raw === "1"
+}
+
+/** #1882 R-04:省略 options.resources 时的默认来源(只由显式状态决定,不探测目录)。 */
+export function defaultDesktopResourceSource(input: { packaged: boolean; env?: NodeJS.ProcessEnv }): DesktopResourceSource {
+  if (input.packaged) return { kind: "packaged", resourcesRoot: resourcesRoot() }
+  const packageDir = dirname(resourcesRoot())
+  return testBuildOutputsFlag(input.env) === false ? { kind: "source-only", packageDir } : { kind: "development-build", packageDir }
+}
+
+/** This generation's resources, under the root's realpath (the write policy compares realpaths); a dev tree that has not
+ *  assembled yet keeps the literal path and its assets are simply absent. */
+function forkDesktopResources(source: DesktopResourceSource): DesktopResources {
+  const target = process.platform === "win32" ? { platform: "win32" as const, arch: "x64" as const } : { platform: "darwin" as const, arch: "arm64" as const }
+  const resolved = resolveDesktopResources({ source, target })
+  if (!existsSync(resolved.resourcesRoot)) return resolved
+  const root = realpathSync(resolved.resourcesRoot)
+  if (source.kind === "source-only") return { resourcesRoot: root }
+  // Same packaged layout under the real root.
+  return resolveDesktopResources({ source: { kind: "fixture", resourcesRoot: root }, target })
+}
+
 /**
  * #1761 §4.8: a build without document resources still starts; the document tool then reports the missing projection. Packaging
  * already refuses a package without them (afterPack), so at run time this is a dev tree whose assets were not built: an info line.
+ * #1882 R-04: reads only this generation's resolved root; source-only has no generated descriptor, so no document bootstrap.
  */
-function forkDocumentBootstrap(userDataPath: string) {
+function forkDocumentBootstrap(userDataPath: string, resources: DesktopResources) {
+  if (!resources.generatedAssets) {
+    getLogger()?.log("document resources: this generation reads tracked sources only (no generated assets)")
+    return undefined
+  }
   try {
-    return documentBootstrap({ userData: realpathSync(userDataPath), resourcesRoot: realpathSync(resourcesRoot()), packaged: electronNs.app.isPackaged, platform: process.platform, manifest: readPinnedFiles() })
+    // The resolved root mirrors the packaged Resources layout (packaged, fixture and the assembled dev tree alike).
+    return documentBootstrap({ userData: realpathSync(userDataPath), resourcesRoot: resources.resourcesRoot, packaged: true, platform: process.platform, manifest: readPinnedFiles() })
   } catch (error) {
     getLogger()?.log(`document resources unavailable for this generation: ${serializeError(error).message}`)
     return undefined
@@ -843,13 +882,15 @@ export async function spawnLocalServer(
     }
   }
   // #1760 §4.3: R1 locations as #1759 bound them for this fork (its R2 projection); win32 keeps whatever the fence code returns.
+  // #1882 R-04:documents / launchers / Office 声明与本代其余资源读取共用这一次解析。
+  const resourceSource = options.resources ?? defaultDesktopResourceSource({ packaged: electronNs.app.isPackaged })
+  const resources = forkDesktopResources(resourceSource)
   const launcher = forkLauncherAuthority({
     userData: realpathSync(options.userDataPath),
-    resourcesRoot: realpathSync(resourcesRoot()),
-    packaged: electronNs.app.isPackaged,
+    resources,
+    required: desktopResourcesRequired(resourceSource),
     pins: readPinnedFiles(),
     packageManagerEnv: fence?.cacheEnv ?? {},
-    officeMcpManifest: join(realpathSync(resourcesRoot()), "office-mcp", "tools.json"),
     log: (line) => getLogger()?.warn(line),
   })
   const bootstrap = buildCodePuppyBootstrap({
@@ -866,7 +907,8 @@ export async function spawnLocalServer(
     extPluginPath: ext.path,
     // #1565:引擎在四个文档工具连上之前,用这份随包清单给出它们的声明定义(packages/core/src/mcp/codepuppy-first-party-mcp.ts)。
     // 与写策略(ext-mcp-policy)一样按资源根的 realpath 解析,配置里那四条命令才能逐 token 对上。
-    officeMcpManifest: join(realpathSync(resourcesRoot()), "office-mcp", "tools.json"),
+    // source-only 没有生成的声明:路径照给(启动文档要求绝对路径),引擎读不到即不发布声明。
+    officeMcpManifest: resources.officeMcpManifest ?? join(resources.resourcesRoot, "office-mcp", "tools.json"),
     registryChannel,
     policyAccount,
     egressProxyPort,
@@ -874,7 +916,7 @@ export async function spawnLocalServer(
     env: process.env,
     log: (line) => getLogger()?.warn(line),
     sidecarGeneration: options.generation ?? 0,
-    documents: forkDocumentBootstrap(options.userDataPath),
+    documents: forkDocumentBootstrap(options.userDataPath, resources),
     ...(launcher ? { launchers: launcher.environment } : {}),
   })
   // #1775 consumes FIRST-PARTY-CACHE-v2.2 and, for the attachment duration, the same launcher recipe entry; #1760 owns both producers.
@@ -1131,8 +1173,9 @@ export async function spawnLocalServer(
     ? openDocumentGeneration({
         sidecarGeneration: options.generation ?? 0,
         userData: realpathSync(options.userDataPath),
-        resourcesRoot: realpathSync(resourcesRoot()),
-        packaged: electronNs.app.isPackaged,
+        // bootstrap.documents exists only when this generation resolved generated assets (packaged layout).
+        resourcesRoot: resources.resourcesRoot,
+        packaged: true,
         platform: launcherPlatform,
         documents: bootstrap.documents,
         manifest: readPinnedFiles(),

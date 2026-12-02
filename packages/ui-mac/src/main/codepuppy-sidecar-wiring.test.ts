@@ -6,7 +6,7 @@ import { engineGlobalConfigDirectory } from "./engine-paths"
 // harness 与 process-fence-wiring.test.ts 同形:mock electron / logging,假子进程记录线上消息。
 import { afterEach, beforeEach, expect, mock, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { mockElectron } from "../../test-component/electron-mock"
@@ -203,10 +203,18 @@ test("#1565 / #1698: fork 的启动文档带 paths.officeMcpManifest,引擎据�
   const { declaredFirstPartyTools } = await import("../../../core/src/mcp/codepuppy-first-party-mcp")
   const { applyMcpWritePolicy } = await import("./ext-mcp-policy")
   const { CODEPUPPY_OFFICE_CONNECTORS } = await import("../shared/office-advisories")
+  // #1882 R-04:产品 tools.json 只在组装树里;这里用一棵 development-build 树,装进真实样本(fixtures/office-mcp)与真 server.py,
+  // 写策略与 fork 拿同一个显式资源根。
+  const packageDir = mkdtempSync(join(tmpdir(), "codepuppy-sidecar-resources-"))
+  const assembled = join(packageDir, "out", "generated-resources")
+  mkdirSync(join(assembled, "office-mcp"), { recursive: true })
+  copyFileSync(join(import.meta.dir, "fixtures", "office-mcp", "tools.json"), join(assembled, "office-mcp", "tools.json"))
+  copyFileSync(join(import.meta.dir, "..", "..", "resources", "office-mcp", "server.py"), join(assembled, "office-mcp", "server.py"))
   const child = new RecordingChild()
   creditDanglingSweepForSpawn()
   const result = await spawnLocalServer("127.0.0.1", 4393, "password", {
     userDataPath,
+    resources: { kind: "development-build", packageDir },
     healthCheck: async () => true,
     fork: (() => child) as unknown as typeof import("electron").utilityProcess.fork,
     egressProxy: async () => ({ port: 4433 }),
@@ -218,12 +226,13 @@ test("#1565 / #1698: fork 的启动文档带 paths.officeMcpManifest,引擎据�
   expect(manifest).toEndWith("/office-mcp/tools.json")
   for (const connector of CODEPUPPY_OFFICE_CONNECTORS) {
     const server: Record<string, unknown> = { type: "local", command: ["placeholder"] }
-    expect(applyMcpWritePolicy(connector.name, server).ok).toBe(true)
+    expect(applyMcpWritePolicy(connector.name, server, process.platform, assembled).ok).toBe(true)
     const declared = declaredFirstPartyTools(connector.name, server, manifest, readFileSync)
     const extension = connector.extension.slice(1)
     expect(declared?.tools.map((tool) => (tool as { name: string }).name).sort()).toEqual(connector.format === "excel" ? ["excel_edit", "excel_inspect", "excel_objects", "excel_recalculate", "read_xlsx"] : [`read_${extension}`])
   }
   await result.listener.stop()
+  rmSync(packageDir, { recursive: true, force: true })
 })
 
 // #1760 Q2 + launch state: the fork's document carries main's own generation, and this generation's connector-launch projection is

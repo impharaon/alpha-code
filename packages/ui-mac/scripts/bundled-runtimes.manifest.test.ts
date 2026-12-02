@@ -96,7 +96,10 @@ test("the manifest loads under plain node and its static import closure has no c
     visit(entry)
     return [...seen].map((file) => relative(repoPackages, file))
   }
-  expect(readFileSync(join(packageDir, "scripts/bundled-runtimes.manifest.ts"), "utf8")).not.toMatch(/^\s*(?:import|export)\s+type\s[^\n]*from/m)
+  // The manifest's only type edge is the pure shared target leaf.
+  const typeEdges = [...readFileSync(join(packageDir, "scripts/bundled-runtimes.manifest.ts"), "utf8").matchAll(/^\s*(?:import|export)\s+type\s[^\n]*from\s+"([^"]+)"/gm)].map((match) => match[1])
+  expect(typeEdges).toEqual(["../src/shared/desktop-target.ts"])
+  expect(readFileSync(join(packageDir, "src/shared/desktop-target.ts"), "utf8")).not.toMatch(/^\s*import\s/m)
   for (const entry of ["scripts/bundled-runtimes.manifest.ts", "scripts/target-arch.ts", "scripts/video-runtime-artifacts.ts"]) {
     const files = closure(join(packageDir, entry))
     expect(files.filter((file) => file.startsWith("core/") || file.startsWith("ui-mac/src/main/"))).toEqual([])

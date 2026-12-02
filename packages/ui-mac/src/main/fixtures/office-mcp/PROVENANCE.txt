@@ -1,0 +1,9 @@
+tools.json — a real sample of the bundled document/video tool declarations, kept for tests only (#1882 R-04).
+
+Produced by scripts/gen-office-mcp-tools.ts renderOfficeMcpTools(): server.py tools_for() for each Office format,
+the bundled command templates, and the video declaration (source + runtime digests). Last regenerated as the
+product copy at c2328c4638 (2026-11-30), then moved here from resources/office-mcp/tools.json.
+
+Not a product resource: the product instance exists only in the ignored out/generated-inputs/office-mcp/tools.json
+(prebuild) and its staged copy under out/generated-resources/. Daily builds never write back to this file;
+office-mcp-tools-snapshot.test.ts checks it still matches a fresh render of server.py.

@@ -126,7 +126,8 @@ const getBase = (appId: string): Configuration => ({
   extraMetadata: {
     desktopName: `${appId}.desktop`,
   },
-  files: ["out/**/*", "!out/main/build-context.json", "resources/**/*"],
+  // #1882 R-04:组装树与生成输入只经声明的 extraResources 目标入包,不进 ASAR 的笼统收录(防源样本 / 生成树 / extraResources 三份混装)。
+  files: ["out/**/*", "!out/main/build-context.json", "!out/generated-resources/**", "!out/generated-resources.staging/**", "!out/generated-inputs/**", "resources/**/*"],
   // #1882 R-02:随包资源、嵌套 node_modules 与 asar 解包都从 scripts/bundled-runtimes.manifest.ts 派生(按平台放进 mac / win)。
   // `#1669`:引擎原生资源整棵解包,afterPack 核对包里的落点(scripts/target-arch.ts 的 checkPackagedEngineAssets)。
   asarUnpack: [...macMappings.asarUnpack],

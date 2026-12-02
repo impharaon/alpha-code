@@ -1,3 +1,4 @@
+import { resolveDesktopResources } from "../shared/desktop-resources"
 import { CODEPUPPY_BOOTSTRAP_VERSION } from "@opencode/util/codepuppy-bootstrap"
 // Integration layer: one generation's launcher descriptor from the real bundle inventory and #1759's binding, and main's bridge
 // over a paired port with the sidecar host (real dependency reader, real install ledger). No Electron, engine or network.
@@ -43,7 +44,8 @@ async function fixture() {
   writeFileSync(manifest, JSON.stringify({ formats: { video: { command: ["{codepuppyNode}", "{codepuppyResources}/video-mcp/server.js", "{workspace}", "--cache-root", "{codepuppyCacheRoot}"] }, word: { command: ["{codepuppyResources}/office-runtime/bin/python3"] } } }))
   const userData = join(root, "user-data"); mkdirSync(userData)
   const binding = { UV_PYTHON_INSTALL_DIR: join(userData, "package-managers/uv/python"), UV_CACHE_DIR: join(userData, "package-managers/uv/cache"), npm_config_cache: join(userData, "package-managers/npm/cache") }
-  const input = { userData, resourcesRoot: resources, packaged: true, pins: pins as PinnedFiles, packageManagerEnv: binding, officeMcpManifest: manifest, log: () => {} }
+  const desktopResources = resolveDesktopResources({ source: { kind: "fixture", resourcesRoot: resources }, target: { platform: "darwin", arch: "arm64" } })
+  const input = { userData, resources: desktopResources, required: true, pins: pins as PinnedFiles, packageManagerEnv: binding, log: () => {} }
   return { root, resources, userData, binding, input }
 }
 
@@ -56,14 +58,28 @@ test.skipIf(!platform)("the packaged descriptor consumes #1759's binding as give
   expect(launchers.runtimeRoot).toBe(join(f.userData, "runtimes", "connector-runtime"))
   expect(Object.keys(launchers.firstPartyCacheRoots)).toEqual(["video"])
   expect(launchers.pythonFileId).toBe(`python/${platform}/3.12.16-20261124`)
-  const base = { v: CODEPUPPY_BOOTSTRAP_VERSION, purpose: "interactive", paths: { userData: f.userData, globalRoot: f.root, initialDirectory: f.root, database: ":memory:", engineConfigDirectory: f.root, engineStorage: { dataHome: f.root, cacheHome: f.root, stateHome: f.root, data: f.root, cache: f.root, state: f.root, database: ":memory:", config: f.root }, standaloneConfigDirectory: f.root, officeMcpManifest: f.input.officeMcpManifest }, platform: { credentialRef: `{file:${join(f.userData, "key")}}` }, webSearch: { killSwitch: false }, policy: {}, network: {}, engine: { modelsFetch: false, filewatcher: true }, skills: { factoryDirs: [] }, permission: {}, switches: { modelsDisabled: false, identityDisabled: false, behaviorDisabled: false, promptRebrandDisabled: false, automationDisabled: false, readonlyDisabled: false, ecosystemInherit: false, extVerbose: false } }
+  const base = { v: CODEPUPPY_BOOTSTRAP_VERSION, purpose: "interactive", paths: { userData: f.userData, globalRoot: f.root, initialDirectory: f.root, database: ":memory:", engineConfigDirectory: f.root, engineStorage: { dataHome: f.root, cacheHome: f.root, stateHome: f.root, data: f.root, cache: f.root, state: f.root, database: ":memory:", config: f.root }, standaloneConfigDirectory: f.root, officeMcpManifest: f.input.resources.officeMcpManifest! }, platform: { credentialRef: `{file:${join(f.userData, "key")}}` }, webSearch: { killSwitch: false }, policy: {}, network: {}, engine: { modelsFetch: false, filewatcher: true }, skills: { factoryDirs: [] }, permission: {}, switches: { modelsDisabled: false, identityDisabled: false, behaviorDisabled: false, promptRebrandDisabled: false, automationDisabled: false, readonlyDisabled: false, ecosystemInherit: false, extVerbose: false } }
   expect(parseCodePuppyBootstrap({ ...base, sidecarGeneration: 2, launchers }).launchers).toEqual(launchers)
   expect((await authority.resolveAssets()).node).toBe(launchers.node)
   rmSync(join(f.resources, "connector-launchers", "runtime.json"))
   expect(() => forkLauncherAuthority(f.input)).toThrow("bundled connector launchers are unreadable")
   const lines: string[] = []
-  expect(forkLauncherAuthority({ ...f.input, packaged: false, log: (line) => lines.push(line) })).toBeUndefined()
+  expect(forkLauncherAuthority({ ...f.input, required: false, log: (line) => lines.push(line) })).toBeUndefined()
   expect(lines).toHaveLength(1)
+})
+
+// #1882 R-04: source-only resources carry no generated descriptor ⇒ never probe native/*/build, never read tools.json;
+// a dev tree with launchers but no Office declaration publishes an empty declaration table instead of failing.
+test.skipIf(!platform)("source-only resources give no launcher descriptor; a dev tree without tools.json gets empty declarations", async () => {
+  const f = await fixture()
+  const lines: string[] = []
+  expect(forkLauncherAuthority({ ...f.input, resources: { resourcesRoot: f.resources }, required: false, log: (line) => lines.push(line) })).toBeUndefined()
+  expect(lines.join("\n")).toContain("tracked sources only")
+  rmSync(join(f.resources, "office-mcp", "tools.json"))
+  const authority = forkLauncherAuthority({ ...f.input, required: false, log: (line) => lines.push(line) })!
+  expect(Object.keys(authority.environment.firstPartyCacheRoots)).toEqual([])
+  expect(lines.join("\n")).toContain("no Office/Video declarations")
+  expect(() => forkLauncherAuthority(f.input)).toThrow()
 })
 
 test.skipIf(!platform)("main answers the sidecar host with this authority's assets and the installed declaration's dependency facts", async () => {

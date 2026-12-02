@@ -1,0 +1,102 @@
+#!/usr/bin/env bun
+// #1882 R-04(DESIGN desktop-build-and-delivery-tiers §4.4):把 bundled-runtimes.manifest.ts 声明的 extraResources 按包内相对
+// 布局组装进忽略目录 out/generated-resources/。与 electron-builder 用同一份 destination 关系(selectBundledResources),
+// 不另立映射;只读各生产者已完成的输出,不触发任何构建;先写 staging,核验后整树替换,失败不发布半棵树。
+//   package     —— 完整 prebuild 之后:每个资源的源与 requiredFiles 必须齐全,否则失败。
+//   development —— predev / native-prepare:有就组装,缺的重资源明确缺席(沿用运行时「未构建」诊断),不隐式编译 Office/video。
+// 复制用 APFS clone(COPYFILE_FICLONE,不支持时退回普通复制):不移动、不改写任何缓存或受控资源。
+import fs from "node:fs"
+import path from "node:path"
+import { GENERATED_RESOURCES_DIR, resolveDesktopResources, type DesktopResources } from "../src/shared/desktop-resources.ts"
+import {
+  bundledRuntimes,
+  isRuntimeFileExcluded,
+  selectBundledResources,
+  type BundledRuntimeManifest,
+  type DesktopTarget,
+} from "./bundled-runtimes.manifest.ts"
+
+export type DesktopResourcesReadiness = "development" | "package"
+export interface DesktopResourcesAssembly extends DesktopResources {
+  staged: readonly string[]
+  /** development 下缺席的资源(id + 期望源);package 下恒为空(缺席即失败)。 */
+  absent: readonly { id: string; source: string }[]
+}
+
+export class DesktopResourcesError extends Error {
+  constructor(readonly problems: readonly string[]) {
+    super(`desktop-resources-incomplete: package resources are not ready:\n  - ${problems.join("\n  - ")}`)
+  }
+}
+
+const posix = (value: string) => value.split(path.sep).join("/")
+
+export async function materializeDesktopResources(input: {
+  manifest: BundledRuntimeManifest
+  target: DesktopTarget
+  packageDir: string
+  readiness: DesktopResourcesReadiness
+}): Promise<DesktopResourcesAssembly> {
+  const root = path.join(input.packageDir, GENERATED_RESOURCES_DIR)
+  const staging = `${root}.staging`
+  fs.rmSync(staging, { recursive: true, force: true })
+  fs.mkdirSync(staging, { recursive: true })
+  const staged: string[] = []
+  const absent: { id: string; source: string }[] = []
+  const problems: string[] = []
+  try {
+    // engine-assets 等 asarUnpack 资源在 app.asar 里,不属于 Resources 布局。
+    for (const item of selectBundledResources(input).filter((entry) => entry.placement === "extraResources")) {
+      const source = path.resolve(input.packageDir, item.source)
+      const destination = path.join(staging, item.destination)
+      if (!fs.existsSync(source)) {
+        if (input.readiness === "package") problems.push(`${item.id}: source missing: ${source}`)
+        else absent.push({ id: item.id, source: item.source })
+        continue
+      }
+      const missing = item.requiredFiles.filter((file) => !fs.existsSync(path.join(source, file)))
+      if (missing.length) {
+        if (input.readiness === "package") problems.push(`${item.id}: required file(s) missing: ${missing.join(", ")}`)
+        else absent.push({ id: item.id, source: item.source })
+        continue
+      }
+      fs.mkdirSync(path.dirname(destination), { recursive: true })
+      fs.cpSync(source, destination, {
+        recursive: true,
+        force: true,
+        verbatimSymlinks: true,
+        mode: fs.constants.COPYFILE_FICLONE,
+        filter: (from) => from === source || !isRuntimeFileExcluded(item.runtimeFiles, posix(path.relative(source, from))),
+      })
+      staged.push(item.id)
+    }
+    if (problems.length) throw new DesktopResourcesError(problems)
+    fs.rmSync(root, { recursive: true, force: true })
+    fs.renameSync(staging, root)
+  } catch (error) {
+    fs.rmSync(staging, { recursive: true, force: true })
+    throw error
+  }
+  const resolved = resolveDesktopResources({ source: { kind: "development-build", packageDir: input.packageDir }, target: input.target })
+  return { ...resolved, staged, absent }
+}
+
+export function currentDesktopTarget(): DesktopTarget {
+  return process.platform === "win32" ? { platform: "win32", arch: "x64" } : { platform: "darwin", arch: "arm64" }
+}
+
+if (import.meta.main) {
+  const readiness = process.argv[2]
+  if (readiness !== "development" && readiness !== "package")
+    throw new Error(`usage: bun ./scripts/desktop-resources.ts <development|package> (got ${readiness ?? "nothing"})`)
+  const packageDir = path.resolve(import.meta.dir, "..")
+  if (readiness === "development") {
+    // 快速生成 DB 声明(只读 core 迁移表);其余生成物沿用已有输出,不在开发组装里编译。
+    const { spawnSync } = await import("node:child_process")
+    const result = spawnSync("bun", ["./scripts/gen-db-expected.ts"], { cwd: packageDir, stdio: "inherit" })
+    if (result.status !== 0) throw new Error(`desktop-resources: gen-db-expected failed (exit ${result.status ?? result.signal})`)
+  }
+  const assembly = await materializeDesktopResources({ manifest: bundledRuntimes, target: currentDesktopTarget(), packageDir, readiness })
+  console.log(`desktop-resources (${readiness}): ${assembly.staged.length} staged → ${assembly.resourcesRoot}`)
+  for (const item of assembly.absent) console.log(`  · ${item.id} not built yet (${item.source}) — absent from this assembly`)
+}

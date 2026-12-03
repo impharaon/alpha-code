@@ -20,6 +20,7 @@ import { assertEngineSandboxed, engineSandbox } from "../../test-component/engin
 import { codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
 import { getModelCatalog } from "./codepuppy-models"
 import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
+import { v4Snapshot } from "../../test-component/effective-catalog.fixture"
 import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
 
@@ -58,16 +59,8 @@ function machine(name: string) {
     fs.writeFileSync(secretFilePath(userData, secret), `sk-fake-${secret}`, { mode: 0o600 })
   }
   for (const secret of ["CODEPUPPY_API_KEY", ...getModelCatalog(userData).byokProviders.map((provider) => provider.keyEnv)]) plant(secret)
-  // `#1556` AC1:平台段只来自已应用快照 —— 用上游 V3 producer fixture 写 LKG 并钉住
-  const v3 = JSON.parse(
-    fs.readFileSync(path.join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json"), "utf8"),
-  ).value
-  writeCatalogSnapshot(userData, {
-    fetchedAt: "2026-10-30T00:00:00Z",
-    edition: v3.edition,
-    pricingBasisModelId: v3.pricing_basis_model_id,
-    models: v3.data.map((row: any) => ({ id: row.id, provider: row.provider, minPlan: row.min_plan, pricing: row.pricing_multiplier, display: row.display })),
-  })
+  // `#1556` AC1:平台段只来自已应用快照 —— 用上游 V4 producer fixture 写 LKG 并钉住(与生产写 LKG 同一映射)
+  writeCatalogSnapshot(userData, v4Snapshot())
   pinAppliedCatalog(userData, 1)
   // 两条自定义记录:一条用户声明了 vl-a 能看图;一条 id 恰好与 models.dev 的 provider 同名、没声明任何东西
   writeCustomProviderTruth(

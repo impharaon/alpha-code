@@ -2,7 +2,7 @@
 // catalog via window.api.models.catalog()). Keeping these in src/shared avoids cross-bundle value
 // imports between main and preload — only the (erased) types travel.
 //
-// REQ-237 `#1556`:目录数据有两个远程权威 —— 平台模型的名称 / 品牌 / 能力由网关 `GET /v1/models`(V3 `display`)
+// REQ-237 `#1556`:目录数据有两个远程权威 —— 平台模型的名称 / 品牌 / 能力由网关 `GET /v1/models`(`display`,`#1896` 起 V4)
 // 下发;BYOK 预置目录由 `GET /v1/byok-catalog` 下发(main/codepuppy-models.json 只留它的首启引导副本)。端点 / Key 名 /
 // 协议适配器只在 App 内置适配器表 main/byok-adapters.ts。
 //
@@ -98,7 +98,11 @@ export function byokModelMeta(
  *  不加权、不折叠成单一 scalar(折叠对至少一侧必然错)。 */
 export type PricingMultiplier = { input: number; output: number }
 
-/** REQ-237 `#1556`:网关 ModelCatalogV3 每行的 `display`(名称 / 品牌 / 能力 / 档位),网关 registry 是唯一权威。 */
+/** `#1896`(AC-01):一个模型的真实上下文窗口与输出上限(token,正整数),同引擎配置的 `limit` 形状。
+ *  平台模型取 ModelCatalogV4 `limits`,BYOK 模型取 ByokCatalogV2 的 `context_window` / `max_output_tokens`。 */
+export type ModelLimits = { context: number; output: number }
+
+/** REQ-237 `#1556`:网关模型目录(`#1896` 起 ModelCatalogV4)每行的 `display`(名称 / 品牌 / 能力 / 档位),网关 registry 是唯一权威。 */
 export type PlatformModelDisplay = {
   name: string
   brand: string

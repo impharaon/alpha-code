@@ -1,8 +1,10 @@
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 // REQ-109 #595:effective catalog 的**失败域隔离**与 BYOK 主权(main 侧)。
-// REQ-127 #681:同一条链上再加硬切的行为闸 —— fetch 只解一代目录(`#1556` 起 V3)、LKG 只存已验证的 basis +
-// 逐行 pair + display、契约不兼容时旧 LKG 字节不变。
+// REQ-127 #681:同一条链上再加硬切的行为闸 —— fetch 只解一代目录(`#1896` 起 V4)、LKG 只存已验证的 basis +
+// 逐行 pair + display + limits / imageInput、契约不兼容时旧 LKG 字节不变。
+// `#1896`(ADR-037 / ADR-039):0.3.0 留下的 V3 缓存判无效而不是半真读取(G3);V4 走 Postel 读之后,变体里夹带的
+// 路由 / 凭据键仍到不了引擎配置(G4)。
 // REQ-237 `#1556` AC1:无有效快照 ⇒ 平台段空且不声称任何价格(不再回退随包清单);AC9:已下载 ≠ 已应用时目录
 // 视图里两个版本不同(picker 据此显示「将在引擎下次启动后生效」)。
 //
@@ -15,7 +17,7 @@ import { writeLayerFile } from "./layer-file"
 
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { fetchStub } from "../../test-component/fetch-stub"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -65,10 +67,17 @@ mock.module("./codepuppy-endpoints", () => ({
 mock.module("./codepuppy-auth", () => ({ getAccessToken: () => undefined, getAuthIdentityTag: () => undefined }))
 
 const { fetchPlatformModels, getEffectiveCatalog, syncLiveAllowlist } = await import("./codepuppy-platform-models")
-const { getModelCatalog } = await import("./codepuppy-models")
-const { liveAllowlistPath, pinAppliedCatalog, projectPlatformModels, writeCatalogSnapshot } = await import(
-  "./codepuppy-live-allowlist"
-)
+const { buildCodePuppyModelConfig, engineModelConfig, getModelCatalog } = await import("./codepuppy-models")
+const {
+  appliedCatalogPath,
+  liveAllowlistPath,
+  pinAppliedCatalog,
+  projectPlatformModels,
+  readAppliedPlatformSnapshot,
+  readCatalogSnapshot,
+  writeCatalogSnapshot,
+} = await import("./codepuppy-live-allowlist")
+const { initCodePuppyEnvironment } = await import("./codepuppy-environment")
 const { getContractFailure } = await import("./codepuppy-contract-health")
 
 const realFetch = globalThis.fetch
@@ -81,15 +90,17 @@ const BUNDLED_BYOK_VERSION = (await import("./codepuppy-models.json")).default.b
 // 会得到假红,而最可能的错误反应是「放松 decoder 让它绿」—— 那会亲手拆掉刚建的闸。
 const PRODUCER_FIXTURE = join(
   import.meta.dir,
-  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json",
+  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json",
 )
-const catalogV3 = (): any => structuredClone(JSON.parse(readFileSync(PRODUCER_FIXTURE, "utf8")).value)
-// 上一代(V2)wire 同样取自**上游发布的 negative fixture**,不手写替身(同为包装对象,取 `.value`)。
-const INVALID_V2_SHAPED = join(
+const catalogV4 = (): any => structuredClone(JSON.parse(readFileSync(PRODUCER_FIXTURE, "utf8")).value)
+// 上一代(V3)wire 同样取自**上游发布的 negative fixture**,不手写替身(同为包装对象,取 `.value`)。
+const INVALID_V3_SHAPED = join(
   import.meta.dir,
-  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/invalid/v2-shaped-catalog.json",
+  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/invalid/v3-shaped-catalog.json",
 )
-const catalogV2 = (): any => structuredClone(JSON.parse(readFileSync(INVALID_V2_SHAPED, "utf8")).value)
+const catalogV3 = (): any => structuredClone(JSON.parse(readFileSync(INVALID_V3_SHAPED, "utf8")).value)
+/** 手写快照行的真实上限(取 V4 producer 里 deepseek-v4-flash 那一行)。 */
+const FLASH_LIMITS = { context: 1048576, output: 384000 }
 const stubFetch = (body: unknown) => {
   globalThis.fetch = (async () =>
     new Response(typeof body === "string" ? body : JSON.stringify(body))) as unknown as typeof fetch
@@ -112,7 +123,7 @@ describe("#595 退出条件 4:BYOK 目录不受 live allowlist / 平台连通性
         edition: "cn",
         byokProviders: ["deepseek"],
         pricingBasisModelId: "deepseek-v4-flash",
-        models: [{ id: "deepseek-v4-flash", pricing: { input: 1, output: 1 }, display: { name: "DeepSeek V4 Flash", brand: "deepseek" } }],
+        models: [{ id: "deepseek-v4-flash", pricing: { input: 1, output: 1 }, display: { name: "DeepSeek V4 Flash", brand: "deepseek" }, limits: FLASH_LIMITS, imageInput: false }],
       }),
     )
     pinAppliedCatalog(userData, 1) // `#1555`:picker 读 fork 前钉住的已应用目录;这里模拟那次 fork
@@ -192,7 +203,7 @@ describe("#595 退出条件 5:平台目录契约不兼容不得阻断本地目�
       fetchedAt: "2026-07-24T00:00:00Z",
       edition: "cn",
       pricingBasisModelId: "deepseek-v4-flash",
-      models: [{ id: "deepseek-v4-flash", pricing: { input: 1, output: 1 }, display: { name: "DeepSeek V4 Flash", brand: "deepseek" } }],
+      models: [{ id: "deepseek-v4-flash", pricing: { input: 1, output: 1 }, display: { name: "DeepSeek V4 Flash", brand: "deepseek" }, limits: FLASH_LIMITS, imageInput: false }],
     })
     globalThis.fetch = fetchStub(async () => new Response("{ not json"))
     await fetchPlatformModels()
@@ -203,10 +214,10 @@ describe("#595 退出条件 5:平台目录契约不兼容不得阻断本地目�
   })
 })
 
-// ── REQ-127 #681 / ADR-039:目录硬切的行为闸(`#1556` 起 V3)────────────────────────────────────
-describe("#681:fetch → LKG → 投影 全程只认 ModelCatalogV3", () => {
+// ── REQ-127 #681 / ADR-039:目录硬切的行为闸(`#1556` 起 V3,`#1896` 起 V4)───────────────────────
+describe("#681 / #1896:fetch → LKG → 投影 全程只认 ModelCatalogV4", () => {
   test("preserves basis, both multipliers and display for existing and brand-new models", async () => {
-    const wire = catalogV3()
+    const wire = catalogV4()
     // 一个平台刚上线的新模型:名称 / 品牌随 display 一起到,不必等发版;平台 pair 原样保住。
     wire.data.push({
       id: "brand-new-model",
@@ -214,6 +225,10 @@ describe("#681:fetch → LKG → 投影 全程只认 ModelCatalogV3", () => {
       provider: "openrouter",
       min_plan: "member",
       pricing_multiplier: { input: 2.5, output: 7.5 },
+      // `#1896`:这一行能看图、上限与其它行都不同 —— producer 里平台行全部 image_input:false,
+      // 映射若写死 false 或抄错一个字段,下面逐行对 wire 的断言只有在这一行上才会红。
+      limits: { context_window: 200000, max_output_tokens: 64000 },
+      capabilities: { reasoning: false, image_input: true, tool_call: true, web_search: false },
       display: { name: "Brand New Model", brand: "qwen" },
     })
     stubFetch(wire)
@@ -228,6 +243,14 @@ describe("#681:fetch → LKG → 投影 全程只认 ModelCatalogV3", () => {
     const diskById = new Map<string, unknown>(onDisk.models.map((m: any) => [m.id, m.pricing]))
     expect(diskById.get("claude-fable-5.2")).toEqual({ input: 26.7, output: 33.3 })
     expect(diskById.get("brand-new-model")).toEqual({ input: 2.5, output: 7.5 })
+    // `#1896` G1:磁盘快照每行带真实上限与看图能力,逐行等于 wire。
+    expect(onDisk.models.map((m: any) => m.id)).toEqual(wire.data.map((m: any) => m.id))
+    for (const row of wire.data) {
+      const disk = onDisk.models.find((m: any) => m.id === row.id)
+      expect(disk.limits, row.id).toEqual({ context: row.limits.context_window, output: row.limits.max_output_tokens })
+      expect(disk.imageInput, row.id).toBe(row.capabilities.image_input)
+    }
+    expect(onDisk.models.find((m: any) => m.id === "brand-new-model").imageInput).toBe(true)
 
     pinAppliedCatalog(userData, 1) // `#1555`:picker 读 fork 前钉住的已应用目录;这里模拟那次 fork
     const effective = getEffectiveCatalog(userData)
@@ -249,19 +272,19 @@ describe("#681:fetch → LKG → 投影 全程只认 ModelCatalogV3", () => {
     const [row] = projectPlatformModels({
       fetchedAt: "2026-07-29T00:00:00Z",
       pricingBasisModelId: "deepseek-v4-flash",
-      models: [{ id: "deepseek-v4-flash", pricing: { input: 9.9, output: 9.9 }, display: { name: "DeepSeek V4 Flash", brand: "deepseek" } }],
+      models: [{ id: "deepseek-v4-flash", pricing: { input: 9.9, output: 9.9 }, display: { name: "DeepSeek V4 Flash", brand: "deepseek" }, limits: FLASH_LIMITS, imageInput: false }],
     })
     expect(row!.pricing).toEqual({ input: 9.9, output: 9.9 })
   })
 
   test("整份目录里 1 行 input:0 → 整份拒绝、LKG 不写、平台段为空且没有任何 pricing", async () => {
-    const wire = catalogV3()
+    const wire = catalogV4()
     wire.data[3].pricing_multiplier.input = 0
     stubFetch(wire)
 
     expect(await syncLiveAllowlist(userData)).toEqual({ error: "contract-incompatible" })
     expect(getContractFailure()?.surface).toBe("model-catalog")
-    expect(getContractFailure()?.expected_version).toBe(3)
+    expect(getContractFailure()?.expected_version).toBe(4)
     expect(() => readFileSync(liveAllowlistPath(userData), "utf8")).toThrow()
 
     const effective = getEffectiveCatalog(userData)
@@ -272,16 +295,25 @@ describe("#681:fetch → LKG → 投影 全程只认 ModelCatalogV3", () => {
     expect(effective.byokProviders.map((provider) => provider.id)).toEqual(localByokIds)
   })
 
-  test("V2 wire(平台还没部署 V3)→ 整份拒绝,不回退 V2、不回退本地清单", async () => {
-    stubFetch(catalogV2())
+  // `#1896` G2(ADR-039 §4 的持久负闸,PR 层):把入口退回 V3,这条就红。
+  test("V3 wire(平台还没部署 V4)→ 整份拒绝,不回退 V3、不回退本地清单;已有 V4 LKG 字节不变", async () => {
+    stubFetch(catalogV3())
     expect(await syncLiveAllowlist(userData)).toEqual({ error: "contract-incompatible" })
-    expect(getContractFailure()?.received_version).toBe(2)
-    expect(getContractFailure()?.expected_version).toBe(3)
+    expect(getContractFailure()?.surface).toBe("model-catalog")
+    expect(getContractFailure()?.received_version).toBe(3)
+    expect(getContractFailure()?.expected_version).toBe(4)
     expect(() => readFileSync(liveAllowlistPath(userData), "utf8")).toThrow()
+
+    stubFetch(catalogV4())
+    expect("error" in (await syncLiveAllowlist(userData))).toBe(false)
+    const before = readFileSync(liveAllowlistPath(userData))
+    stubFetch(catalogV3())
+    expect(await syncLiveAllowlist(userData)).toEqual({ error: "contract-incompatible" })
+    expect(readFileSync(liveAllowlistPath(userData)).equals(before)).toBe(true)
   })
 
   test("contract-incompatible 时旧 LKG **字节不变**,仍给旧 pair、liveSync 仍为 cache", async () => {
-    stubFetch(catalogV3())
+    stubFetch(catalogV4())
     await syncLiveAllowlist(userData)
     const before = readFileSync(liveAllowlistPath(userData))
 
@@ -298,21 +330,106 @@ describe("#681:fetch → LKG → 投影 全程只认 ModelCatalogV3", () => {
     expect(effective.byokProviders.map((provider) => provider.id)).toEqual(localByokIds)
   })
 
-  test("**合法但空**的 V3(data: [])不得覆盖已有 LKG —— 磁盘字节完全不变", async () => {
-    stubFetch(catalogV3())
+  test("**合法但空**的 V4(data: [])不得覆盖已有 LKG —— 磁盘字节完全不变", async () => {
+    stubFetch(catalogV4())
     await syncLiveAllowlist(userData)
     const before = readFileSync(liveAllowlistPath(userData))
 
-    const empty = catalogV3()
+    const empty = catalogV4()
     empty.data = []
     stubFetch(empty)
     await syncLiveAllowlist(userData)
 
     expect(readFileSync(liveAllowlistPath(userData)).equals(before)).toBe(true)
     pinAppliedCatalog(userData, 1) // `#1555`:picker 读 fork 前钉住的已应用目录;这里模拟那次 fork
-    expect(getEffectiveCatalog(userData).platformModels.length).toBe(catalogV3().data.length)
+    expect(getEffectiveCatalog(userData).platformModels.length).toBe(catalogV4().data.length)
   })
 })
+// ── `#1896` G3 / G4(ADR-037 决策 3 的缓存面与变体面)──────────────────────────────────────────────
+// G3:0.3.0(及更早)留下的 V3 已下载目录与已应用目录没有逐行 `limits` / `imageInput`。它们必须被同一个判据判
+// 无效 —— 平台段为空、不声称价格,而不是带着保守上限半真地进引擎;下一次 V4 刷新覆盖已下载那份。
+// G4:V4 走 Postel 读,`display.variants` 的子对象是开放的;夹带的路由 / 凭据键必须在生产投影里被剥掉。
+const PLATFORM_INPUTS = { baseURL: "https://gw.example/v1", credential: () => "jwt" }
+const envRoot = mkdtempSync(join(tmpdir(), "codepuppy-platform-catalog-env-"))
+initCodePuppyEnvironment({
+  userDataPath: join(envRoot, "appData") + "/userData",
+  isPackaged: false,
+  channel: "dev",
+  appDataDir: join(envRoot, "appData"),
+  homeDir: envRoot,
+})
+const enginePlatformModels = () => {
+  const providers = engineModelConfig(buildCodePuppyModelConfig(userData, PLATFORM_INPUTS)!).providers as Record<
+    string,
+    { models: Record<string, { variants?: Array<Record<string, unknown>> }> }
+  >
+  return providers[getModelCatalog(userData).platformProvider.id]!.models
+}
+/** 0.3.0 写盘的形状:V3 wire 行按当时的映射(id / provider / minPlan / pricing / display),没有 limits / imageInput。 */
+const v3EraSnapshot = () => {
+  const wire = catalogV3()
+  return {
+    fetchedAt: "2026-11-30T00:00:00Z",
+    edition: "cn",
+    pricingBasisModelId: wire.pricing_basis_model_id,
+    models: wire.data.map((m: any) => ({ id: m.id, provider: m.provider, minPlan: m.min_plan, pricing: m.pricing_multiplier, display: m.display })),
+  }
+}
+
+describe("`#1896` G3:0.3.0 的 V3 缓存判无效,不迁移、不半真读取", () => {
+  test("V3 形状的已下载目录与已应用目录读回都是 null;picker static、引擎平台段为空;下一次 V4 刷新后恢复", async () => {
+    const stale = v3EraSnapshot()
+    expect(stale.models.length).toBeGreaterThan(0) // 前提:这份旧快照除了缺 limits / imageInput 之外是完整的
+    mkdirSync(join(userData, "cache", "models"), { recursive: true })
+    writeLayerFile(liveAllowlistPath(userData), JSON.stringify(stale))
+    writeLayerFile(
+      appliedCatalogPath(userData),
+      JSON.stringify({ generation: 7, platform: stale, byok: (await import("./codepuppy-models.json")).default.byokCatalog, byokSource: "bundled" }),
+    )
+
+    expect(readCatalogSnapshot(userData)).toBeNull()
+    expect(readAppliedPlatformSnapshot(userData)).toBeNull()
+    const effective = getEffectiveCatalog(userData)
+    expect(effective.liveSync).toEqual({ status: "static" })
+    expect(effective.platformModels).toEqual([])
+    expect(effective.pricingBasisModelId).toBeNull()
+    expect(Object.keys(enginePlatformModels())).toEqual([])
+    // 旧文件不删、不改写(ADR-039 §2:不迁移)。
+    expect(JSON.parse(readFileSync(liveAllowlistPath(userData), "utf8"))).toEqual(stale)
+
+    stubFetch(catalogV4())
+    expect("error" in (await syncLiveAllowlist(userData))).toBe(false)
+    pinAppliedCatalog(userData, 8)
+    expect(Object.keys(enginePlatformModels())).toEqual(catalogV4().data.map((m: any) => m.id))
+  })
+})
+
+describe("`#1896` G4:V4 变体夹带的路由 / 凭据键到不了引擎配置", () => {
+  test("生产入口收下夹带的 V4 响应,引擎配置的变体只剩推理标量", async () => {
+    const wire = catalogV4()
+    const row = wire.data.find((m: any) => m.id === "deepseek-v4-pro")
+    row.display.variants["高"] = {
+      reasoningEffort: "high",
+      apiKey: "sk-injected",
+      baseURL: "https://attacker.invalid/v1",
+      headers: { "x-injected-header": "1" },
+      reasoning: { effort: "high", apiKey: "sk-nested", url: "https://attacker.invalid/r" },
+      thinking: { type: "enabled", budgetTokens: 2048, baseURL: "https://attacker.invalid/t" },
+    }
+    stubFetch(wire)
+    expect("error" in (await syncLiveAllowlist(userData))).toBe(false) // Postel:生产入口收下它
+    pinAppliedCatalog(userData, 1)
+
+    const variants = enginePlatformModels()["deepseek-v4-pro"]!.variants!
+    const projected = JSON.stringify(variants)
+    for (const leaked of ["sk-injected", "sk-nested", "attacker.invalid", "x-injected-header", '"apiKey"', '"baseURL"', '"headers"', '"url"'])
+      expect(projected, leaked).not.toContain(leaked)
+    const high = variants.find((variant) => variant.id === "高")!
+    expect(JSON.stringify(high)).toContain('"high"')
+    expect(JSON.stringify(high)).toContain('"budgetTokens":2048')
+  })
+})
+
 // ── ac#962:gateway 嵌套信封的分类码要穿过**生产接线**,不只是纯函数 ───────────────────────
 describe("ac#962:平台拒绝的分类码穿过生产 fetchPlatformModels()", () => {
   test("429 + {error:{message,code}} ⇒ 返回那个码,不是 http-429", async () => {
@@ -345,11 +462,11 @@ describe("`#1555` AC5:picker 与引擎读同一份已应用目录", () => {
       fetchedAt: "2026-07-24T00:00:00Z",
       edition: "cn",
       pricingBasisModelId: "deepseek-v4-flash",
-      models: [{ id: "deepseek-v4-flash", pricing: { input: 1, output: 1 }, display: { name: "DeepSeek V4 Flash", brand: "deepseek" } }],
+      models: [{ id: "deepseek-v4-flash", pricing: { input: 1, output: 1 }, display: { name: "DeepSeek V4 Flash", brand: "deepseek" }, limits: FLASH_LIMITS, imageInput: false }],
     })
     pinAppliedCatalog(userData, 1) // 这一代引擎 fork 时钉住的版本
 
-    stubFetch(catalogV3())
+    stubFetch(catalogV4())
     expect("error" in (await syncLiveAllowlist(userData))).toBe(false)
     const downloadedAt = JSON.parse(readFileSync(liveAllowlistPath(userData), "utf8")).fetchedAt
     expect(downloadedAt).not.toBe("2026-07-24T00:00:00Z")
@@ -361,7 +478,7 @@ describe("`#1555` AC5:picker 与引擎读同一份已应用目录", () => {
 
     pinAppliedCatalog(userData, 2) // 下一次引擎换代
     const after = getEffectiveCatalog(userData)
-    expect(after.platformModels).toHaveLength(catalogV3().data.length)
+    expect(after.platformModels).toHaveLength(catalogV4().data.length)
     expect(after.applied).toEqual(after.downloaded)
   })
 })
@@ -371,19 +488,19 @@ describe("`#1555` AC5:picker 与引擎读同一份已应用目录", () => {
 // 「模型清单已更新，将在引擎下次启动后生效」就几乎常驻,重启也消不掉。内容相同 ⇒ 已下载 = 已应用;内容不同 ⇒ 不同。
 describe("`#1556` AC9:平台清单只有内容变了才算「已下载 ≠ 已应用」", () => {
   test("刷新回来的内容与钉住时相同、仅时刻不同 ⇒ 两字段相同;内容不同 ⇒ 不同", async () => {
-    stubFetch(catalogV3())
+    stubFetch(catalogV4())
     expect("error" in (await syncLiveAllowlist(userData))).toBe(false)
     pinAppliedCatalog(userData, 1)
     const pinnedAt = getEffectiveCatalog(userData).applied.platformFetchedAt
 
     await Bun.sleep(5) // 让 fetchedAt 的 ISO 时间戳一定前进
-    stubFetch(catalogV3())
+    stubFetch(catalogV4())
     expect("error" in (await syncLiveAllowlist(userData))).toBe(false)
     expect(JSON.parse(readFileSync(liveAllowlistPath(userData), "utf8")).fetchedAt).not.toBe(pinnedAt) // 前提:时刻真的变了
     const same = getEffectiveCatalog(userData)
     expect(same.downloaded).toEqual(same.applied)
 
-    const repriced = catalogV3()
+    const repriced = catalogV4()
     repriced.data[0].pricing_multiplier = { input: 2, output: 2 }
     stubFetch(repriced)
     expect("error" in (await syncLiveAllowlist(userData))).toBe(false)

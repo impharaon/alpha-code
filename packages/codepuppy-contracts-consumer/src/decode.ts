@@ -6,7 +6,6 @@ import wireSchema from "../vendor/alpha-platform/contracts/v1/alpha-wire-contrac
 import limits from "../vendor/alpha-platform/contracts/v1/limits.json"
 import videoSchema from "../vendor/alpha-platform/contracts/v1/video-understanding.schema.json"
 import byokCatalogV2Schema from "../vendor/alpha-platform/contracts/v2/byok-catalog.schema.json"
-import modelCatalogV3Schema from "../vendor/alpha-platform/contracts/v3/model-catalog.schema.json"
 import modelCatalogV4Schema from "../vendor/alpha-platform/contracts/v4/model-catalog.schema.json"
 import catalogChannelMetadataSchema from "../vendor/alpha-web/contracts/catalog-channels/channel-metadata.v1.schema.json"
 import catalogSnapshotSchema from "../vendor/alpha-web/contracts/catalog-channels/snapshot.v1.schema.json"
@@ -27,7 +26,6 @@ const SCHEMAS = [
   artifactDescriptorSchema,
   wireSchema,
   videoSchema,
-  modelCatalogV3Schema,
   modelCatalogV4Schema,
   byokCatalogV2Schema,
   accountSummarySchema,
@@ -39,8 +37,8 @@ const SCHEMAS = [
   catalogSnapshotSchema,
 ]
 
-// Where each contract lives. #681 hard cut: there is no ModelCatalogV1/V2 entry — "the desktop no longer decodes
-// previous generations" is a property of this table, not a claim in a comment.
+// Where each contract lives. #681 / #1896 hard cuts: there is no ModelCatalogV1/V2/V3 entry — "the desktop no longer
+// decodes previous generations" is a property of this table, not a claim in a comment.
 const REFS: Record<ContractName, string> = {
   VideoUnderstandingInputV1: "video-understanding.schema.json#/$defs/VideoUnderstandingInputV1",
   VideoModelsV1: "video-understanding.schema.json#/$defs/VideoModelsV1",
@@ -49,7 +47,6 @@ const REFS: Record<ContractName, string> = {
   TokenClaimsV1: "alpha-wire-contracts.schema.json#/$defs/TokenClaimsV1",
   UploadManifestV1: "alpha-wire-contracts.schema.json#/$defs/UploadManifestV1",
   LedgerPageV1: "alpha-wire-contracts.schema.json#/$defs/LedgerPageV1",
-  ModelCatalogV3: "model-catalog.schema.json",
   ModelCatalogV4: "model-catalog.v4.schema.json",
   // `#1556`: the BYOK preset catalog closes every object, so a document carrying an endpoint / key name /
   // adapter (`baseURL`, `keyEnv`, `compat`, `npm`) is rejected whole — those stay in ui-mac byok-adapters.ts.
@@ -130,7 +127,7 @@ export type ContractName = keyof ContractValues
 // otherwise a rejected V1 catalog would be reported as "expected v1, received 1", which reads as if the
 // producer were fine. Anything not listed here is still generation 1. Always resolved to a defined value
 // (never spread as `undefined`), so the failure record can't silently lose the field.
-const EXPECTED_VERSION: Partial<Record<ContractName, 1 | 2 | 3 | 4>> = { ModelCatalogV3: 3, ModelCatalogV4: 4, ByokCatalogV2: 2 }
+const EXPECTED_VERSION: Partial<Record<ContractName, 1 | 2 | 3 | 4>> = { ModelCatalogV4: 4, ByokCatalogV2: 2 }
 const expectedVersionOf = (contract: ContractName): 1 | 2 | 3 | 4 => EXPECTED_VERSION[contract] ?? 1
 
 export function decodeContract<Name extends ContractName>(

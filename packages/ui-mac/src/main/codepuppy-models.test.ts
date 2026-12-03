@@ -84,28 +84,53 @@ const plantSecret = (varName: string, value: string) => {
   fs.writeFileSync(secretFilePath(userData, varName), value, { mode: 0o600 })
 }
 
-// REQ-237 `#1556`(AC1):平台段的一切字段只来自已应用快照。快照行取**上游 V3 producer fixture** 的行(display 原样,
-// 不手写替身);快照里要放一个 fixture 里没有的 id 时,display 显式写在用例里。
-type V3Row = { id: string; provider: string; min_plan: string; pricing_multiplier: { input: number; output: number }; display: CatalogSnapshot["models"][number]["display"] }
-const V3_ROWS: V3Row[] = JSON.parse(
+// REQ-237 `#1556`(AC1):平台段的一切字段只来自已应用快照。快照行取**上游 producer fixture** 的行(`#1896` 起 V4;display、
+// limits、capabilities 原样,不手写替身);快照里要放一个 fixture 里没有的 id 时,display 显式写在用例里。
+type V4Row = {
+  id: string
+  provider: string
+  min_plan: string
+  pricing_multiplier: { input: number; output: number }
+  limits: { context_window: number; max_output_tokens: number }
+  capabilities: { image_input: boolean }
+  display: CatalogSnapshot["models"][number]["display"]
+}
+const V4_ROWS: V4Row[] = JSON.parse(
   fs.readFileSync(
-    path.join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json"),
+    path.join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"),
     "utf8",
   ),
 ).value.data
-/** 快照的一行:已知 id 用 V3 fixture 的 display,其余由调用方给 display。 */
-const snapRow = (id: string, pricing = { input: 1, output: 1 }, display?: CatalogSnapshot["models"][number]["display"]) => ({
-  id,
-  pricing,
-  display: display ?? V3_ROWS.find((row) => row.id === id)!.display,
+/** fixture 行到快照行的映射(与 codepuppy-platform-models.ts 写盘的映射同形)。 */
+const snapshotOf = (row: V4Row) => ({
+  id: row.id,
+  provider: row.provider,
+  minPlan: row.min_plan,
+  pricing: row.pricing_multiplier,
+  display: row.display,
+  limits: { context: row.limits.context_window, output: row.limits.max_output_tokens },
+  imageInput: row.capabilities.image_input,
 })
-/** 把整份 V3 producer 目录写成 LKG 并钉住(一次 fork)—— 平台段 = 整份 producer 目录的模型,display 与 V3 fixture 逐字相同。 */
+/** fixture 里没有的 id 用的上限(与任何 fixture 行都不同,投影若错取别处的值会被看出来)。 */
+const UNLISTED_LIMITS = { context: 200_000, output: 64_000 }
+/** 快照的一行:已知 id 用 V4 fixture 的 display / limits / imageInput,其余由调用方给 display。 */
+const snapRow = (id: string, pricing = { input: 1, output: 1 }, display?: CatalogSnapshot["models"][number]["display"]) => {
+  const row = V4_ROWS.find((candidate) => candidate.id === id)
+  return {
+    id,
+    pricing,
+    display: display ?? row!.display,
+    limits: row ? snapshotOf(row).limits : UNLISTED_LIMITS,
+    imageInput: row ? row.capabilities.image_input : false,
+  }
+}
+/** 把整份 V4 producer 目录写成 LKG 并钉住(一次 fork)—— 平台段 = 整份 producer 目录的模型,display 与 V4 fixture 逐字相同。 */
 const seedPlatform = () => {
   writeCatalogSnapshot(userData, {
     fetchedAt: "2026-10-30T00:00:00Z",
     edition: "intl",
     pricingBasisModelId: "deepseek-v4-flash",
-    models: V3_ROWS.map((row) => ({ id: row.id, provider: row.provider, minPlan: row.min_plan, pricing: row.pricing_multiplier, display: row.display })),
+    models: V4_ROWS.map(snapshotOf),
   })
   pinAppliedCatalog(userData, 1)
 }
@@ -174,8 +199,8 @@ describe("getModelCatalog", () => {
 
     seedPlatform()
     const platform = getModelCatalog(userData).platformModels
-    expect(platform.map((m) => m.id)).toEqual(V3_ROWS.map((row) => row.id))
-    for (const row of V3_ROWS) {
+    expect(platform.map((m) => m.id)).toEqual(V4_ROWS.map((row) => row.id))
+    for (const row of V4_ROWS) {
       const m = platform.find((model) => model.id === row.id)!
       expect({ id: m.id, name: m.name, brand: m.brand, reasoning: m.reasoning, web: m.web, variants: m.variants }).toEqual({
         id: row.id,
@@ -188,7 +213,7 @@ describe("getModelCatalog", () => {
     }
     const injected = (buildCodePuppyModelConfig(userData, platformInputs)!.provider.codepuppy as any).models
     expect(injected["qwen4-max"].name).toBe("Qwen4 Max")
-    expect(injected["claude-opus-5.5"].variants).toEqual(V3_ROWS.find((row) => row.id === "claude-opus-5.5")!.display.variants)
+    expect(injected["claude-opus-5.5"].variants).toEqual(V4_ROWS.find((row) => row.id === "claude-opus-5.5")!.display.variants)
   })
 })
 
@@ -819,7 +844,7 @@ describe("REQ-153 #1236:目录 `reasoning` 转发进引擎配置,徽标与引擎
     for (const p of getModelCatalog(userData).byokProviders) plantSecret(p.keyEnv, `sk-${p.id}`)
     platformInputs.baseURL = "https://gw.example/v1"
     plantSecret("CODEPUPPY_API_KEY", "jwt")
-    seedPlatform() // `#1556`:平台段只来自已应用快照(上游 V3 producer fixture)
+    seedPlatform() // `#1556`:平台段只来自已应用快照(上游 V4 producer fixture)
   }
   /** 引擎会读到 `reasoning: true` 的 `<providerID>:<modelID>` 全集(providerID = 注入用的引擎 id)。 */
   const injectedReasoning = (cfg: NonNullable<ReturnType<typeof buildCodePuppyModelConfig>>) => {
@@ -1179,7 +1204,7 @@ describe("REQ-153 #1237:档位形状逐腿取自实打表;未实打的模型钉�
     for (const p of getModelCatalog(userData).byokProviders) plantSecret(p.keyEnv, `sk-${p.id}`)
     platformInputs.baseURL = "https://gw.example/v1"
     plantSecret("CODEPUPPY_API_KEY", "jwt")
-    seedPlatform() // `#1556`:平台段只来自已应用快照(上游 V3 producer fixture)
+    seedPlatform() // `#1556`:平台段只来自已应用快照(上游 V4 producer fixture)
   }
   const clone = (cfg: Injected): Injected => JSON.parse(JSON.stringify(cfg)) as Injected
 
@@ -1303,7 +1328,7 @@ describe("REQ-228 #1420:直连 / 平台 / 自定义三段的图片输入能力",
     for (const p of getModelCatalog(userData).byokProviders) plantSecret(p.keyEnv, `sk-${p.id}`)
     platformInputs.baseURL = "https://gw.example/v1"
     plantSecret("CODEPUPPY_API_KEY", "jwt")
-    seedPlatform() // `#1556`:平台段只来自已应用快照(上游 V3 producer fixture)
+    seedPlatform() // `#1556`:平台段只来自已应用快照(上游 V4 producer fixture)
   }
   type Models = Record<string, { modalities?: { input: string[] } }>
 

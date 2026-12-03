@@ -65,9 +65,9 @@ for (const theme of ["dark", "light"] as const) {
           waitUntil: "networkidle",
         })
         const chip = page.locator(".a-chip-model")
-        // `#1556`:harness 的当前模型 = 已应用平台目录的第一个(上游 V3 producer fixture,见 test-visual/main.tsx)。
+        // `#1556`:harness 的当前模型 = 已应用平台目录的第一个(上游 V4 producer fixture,见 test-visual/main.tsx)。
         const producer = await Bun.file(
-          resolve("../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json"),
+          resolve("../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"),
         ).json()
         const name = producer.value.data[0].display.name
         await chip.locator(".a-chip-label").filter({ hasText: name }).waitFor()

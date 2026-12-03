@@ -183,7 +183,7 @@ last_reviewed: 2026-12-03
   - [ADR-037](../../../.claude/rules/adrs/ADR-037-engine-generation-switch-is-its-own-change.md)、[ADR-039](../../../.claude/rules/adrs/ADR-039-model-catalog-v2-hard-cut.md)。
   - 契约钉点：`impharaon/alpha-platform@562d806df8a5dd24c5faccf3584001c1e5c1a7f1`（alpha-platform#652：`GET /v1/models` 只发 V4、根上带 `edition`、新增 `contracts/v4/fixtures/invalid/v3-shaped-catalog.json`）。与 `989d7ec` 相比，锁内只有 `contracts/v4/model-catalog.schema.json` 与 `contracts/v4/fixtures/producer/model-catalog.json` 变了（`edition`），`contracts/v2/*` 与 `byok-catalog.json` 字节未变，随包 BYOK v7 引导目录不动。
   - 实现起点：`alpha-code@faf3986384`。
-- 核对：待编排器核对
+- 核对：2026-12-03 orchestrator (agy / Gemini 4 Carbon High) 核对通过（AC-01、AC-03、ADR-037、ADR-039 及 D-15 核实一致）
 
 本节只安排本仓的顺序与证明，契约与失败边界以所链设计为准。**不在本切片**：
 

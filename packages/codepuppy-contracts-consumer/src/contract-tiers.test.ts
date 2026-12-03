@@ -42,7 +42,6 @@ const SAMPLES: Record<ContractName, () => Promise<unknown>> = {
   CloudJobRequestV1: () => wrapped(platform("contracts/v1/fixtures/producer/cloud-job-request.json")),
   VideoUnderstandingInputV1: () => wrapped(platform("contracts/v1/fixtures/video-understanding/input.json")),
   ByokCatalogV2: () => wrapped(platform("contracts/v2/fixtures/producer/byok-catalog.json")),
-  ModelCatalogV3: () => wrapped(platform("contracts/v3/fixtures/producer/model-catalog.json")),
   ModelCatalogV4: () => wrapped(platform("contracts/v4/fixtures/producer/model-catalog.json")),
   ChatArchiveTurnRequestV1: () => wrapped(web("contracts/web-chat-archive/fixtures/consumers/alpha-code/turn-upload-request.json")),
   ChatArchiveTurnResponseV1: () => wrapped(web("contracts/web-chat-archive/fixtures/consumers/alpha-code/turn-upload-response.json")),
@@ -221,11 +220,36 @@ describe("C5 per-contract generations", () => {
     }
   })
 
-  test("ModelCatalogV4 decodes only as V4; the V3 entry rejects it", async () => {
+  // #1896 (ADR-039 single path): the desktop decodes one platform catalog generation. The previous one is the
+  // producer's own V3-shaped negative fixture, not a stand-in written here.
+  test("ModelCatalogV4 is the only platform catalog generation; the producer's V3 shape is rejected as v3", async () => {
+    expect(CONTRACT_NAMES.filter((name) => name.startsWith("ModelCatalog"))).toEqual(["ModelCatalogV4"])
     const v4 = await sample("ModelCatalogV4")
     expect(decodeContract("ModelCatalogV4", v4, "model-catalog").schema_version).toBe(4)
-    rejects("ModelCatalogV3", v4)
-    rejects("ModelCatalogV4", await sample("ModelCatalogV3"))
+    const v3Shaped = (await platform("contracts/v4/fixtures/invalid/v3-shaped-catalog.json")) as { expect: string; value: unknown }
+    expect(v3Shaped.expect).toBe("invalid")
+    try {
+      decodeContract("ModelCatalogV4", v3Shaped.value, "model-catalog")
+      throw new Error("decoded a V3-shaped catalog as V4")
+    } catch (error) {
+      expect(error).toBeInstanceOf(ContractIncompatibleError)
+      expect((error as ContractIncompatibleError).failure).toMatchObject({ expected_version: 4, received_version: 3 })
+    }
+  })
+
+  test("ModelCatalogV4 tolerates additions inside limits and capabilities but still requires both", async () => {
+    const value = (await sample("ModelCatalogV4")) as any
+    value.data[0].limits.x_new_limit = 1
+    value.data[0].capabilities.x_new_capability = true
+    expect(() => decodeContract("ModelCatalogV4", value, "model-catalog")).not.toThrow()
+    for (const key of ["limits", "capabilities"]) {
+      const missing = (await sample("ModelCatalogV4")) as any
+      delete missing.data[0][key]
+      rejects("ModelCatalogV4", missing)
+    }
+    const zero = (await sample("ModelCatalogV4")) as any
+    zero.data[0].limits.context_window = 0
+    rejects("ModelCatalogV4", zero)
   })
 })
 
@@ -244,7 +268,7 @@ describe("B1 (decode layer) the BYOK catalog cannot carry routing or credentials
 // keys cannot ride one level down.
 describe("B1 (decode layer) nested variant reasoning objects carry reasoning scalars only", () => {
   const INJECTED = { type: "enabled", budgetTokens: 4096, apiKey: "secret", baseURL: "https://attacker.example" }
-  const withVariant = async (contract: "ByokCatalogV2" | "ModelCatalogV3", variant: Record<string, unknown>) => {
+  const withVariant = async (contract: "ByokCatalogV2" | "ModelCatalogV4", variant: Record<string, unknown>) => {
     const value = (await sample(contract)) as any
     if (contract === "ByokCatalogV2") {
       const model = value.providers[0].models[0]
@@ -257,7 +281,7 @@ describe("B1 (decode layer) nested variant reasoning objects carry reasoning sca
   }
   const accepts = (contract: ContractName, value: unknown) => expect(() => decodeContract(contract, value, "cloud-http")).not.toThrow()
 
-  for (const contract of ["ByokCatalogV2", "ModelCatalogV3"] as const) {
+  for (const contract of ["ByokCatalogV2"] as const) {
     test(`${contract}: variants.injected.thinking with apiKey / baseURL rejects the whole catalog`, async () => {
       rejects(contract, await withVariant(contract, { thinking: INJECTED }))
       rejects(contract, await withVariant(contract, { reasoning: { effort: "high", headers: { authorization: "x" } } }))
@@ -284,8 +308,16 @@ describe("B1 (decode layer) nested variant reasoning objects carry reasoning sca
     })
   }
 
+  // #1896: the platform catalog is a Postel read, so the same keys decode there; ui-mac's engine projection
+  // (catalogVariantOptions) is what drops them — proved on the production path in codepuppy-platform-catalog.cases.ts.
+  test("ModelCatalogV4 (Postel read) decodes injected reasoning keys; the producer check still flags them", async () => {
+    const value = await withVariant("ModelCatalogV4", { thinking: INJECTED })
+    accepts("ModelCatalogV4", value)
+    expect(validateFixture({ contract: "ModelCatalogV4", expect: "invalid", value })).toBe(true)
+  })
+
   test("the producers' own published catalogs carry only reasoning scalars (they decode unchanged)", async () => {
-    for (const contract of ["ByokCatalogV2", "ModelCatalogV3", "ModelCatalogV4"] as const) {
+    for (const contract of ["ByokCatalogV2", "ModelCatalogV4"] as const) {
       expect(validateFixture({ contract, expect: "valid", value: await sample(contract) }), contract).toBe(true)
       accepts(contract, await sample(contract))
     }

@@ -3,7 +3,7 @@
 // it touches zero upstream source and survives every fork-sync (ADR-005/006/007).
 //
 // CATALOG DATA (REQ-237 `#1556`):平台模型(id / 计价 / 名称 / 品牌 / 能力 / 档位)只来自已应用的网关目录
-// (V3 `display`);BYOK 模型与元数据只来自已应用 BYOK 目录(远程 `GET /v1/byok-catalog`,随包
+// (`display`,`#1896` 起 V4);BYOK 模型与元数据只来自已应用 BYOK 目录(远程 `GET /v1/byok-catalog`,随包
 // ./codepuppy-models.json 只留首启引导);BYOK 的端点 / Key 名 / 协议适配器只来自 App 内置适配器表
 // ./byok-adapters.ts。两份已应用目录由 main 在 fork 前钉住(codepuppy-live-allowlist.ts pinAppliedCatalog),
 // picker 与本函数读同一份。本文件不持有任何目录数据。
@@ -145,7 +145,7 @@ export function buildCodePuppyModelConfig(userDataPath: string, platform: ModelC
   const enabled: string[] = []
 
   // `#1555` 起读 fork 前钉住的「已应用目录」(codepuppy-applied-catalog.json),不读后台刷新器随时改写的 LKG ——
-  // picker 读同一份,两边永远是同一个版本。平台段:网关 edition 清单 + V3 `display`,没有有效快照 ⇒ 空
+  // picker 读同一份,两边永远是同一个版本。平台段:网关 edition 清单 + `display`(`#1896` 起 V4,另带 limits / imageInput),没有有效快照 ⇒ 空
   // (`#1556`:随包平台清单已删除)。BYOK 段:已应用 BYOK 目录,从不按账户 / edition 收窄(REQ-109 #595,
   // 契约 docs/contracts/byok-availability.md)。用户自定义节点(下方第 (3) 段,来自真源)不受目录约束。
   const applied = getModelCatalog(userDataPath)
@@ -199,7 +199,7 @@ export function buildCodePuppyModelConfig(userDataPath: string, platform: ModelC
   // (2) ALPHA platform gateway -- a custom OpenAI-compatible provider whose key is fronted by ALPHA
   // (代发). Auto-joins the allowlist (front of list) only once the platform base URL (bootstrap platform.modelProxyBaseURL) points at the gateway
   // AND the key file exists (a URL with no key would only produce doomed 401 calls).
-  // REQ-001:模型清单以已应用的网关目录为准(registry 真实 id + V3 `display`);没有有效快照 ⇒ 节点照注入、
+  // REQ-001:模型清单以已应用的网关目录为准(registry 真实 id + V4 `display`);没有有效快照 ⇒ 节点照注入、
   // 模型表为空(`#1556` AC1:不回退随包清单)。
   if (platform.baseURL && (platform.credential ? platform.credential(secretFilePath(userDataPath, "CODEPUPPY_API_KEY")) !== undefined : hasSecretFile(userDataPath, "CODEPUPPY_API_KEY"))) {
     const pp = applied.platformProvider
@@ -317,10 +317,11 @@ const OPENAI_COMPATIBLE = "@ai-sdk/openai-compatible"
 // (core session/compaction.ts inputWindow); a conservative window lets it compact before any catalogued model overflows.
 const CONSERVATIVE_CONTEXT_WINDOW = 128_000
 
-// #1895 (AC-03, design §4 "数据"): a variant from either catalog (platform ModelCatalogV3 / V4 `display.variants`, BYOK
+// #1895 (AC-03, design §4 "数据"): a variant from either catalog (platform ModelCatalogV4 `display.variants`, BYOK
 // ByokCatalogV2) may only carry reasoning parameters. Everything else — in particular the routing / credential keys
 // `compatibleModel` would lift into the engine request `settings` (`apiKey`, `baseURL`, `headers`, `body`,
-// `extraBody`) — is dropped here, independently of the contract decoder that already rejects such catalogs.
+// `extraBody`) — is dropped here, independently of the contract decoder. The strict ByokCatalogV2 decoder already
+// rejects such catalogs; the platform ModelCatalogV4 is a Postel read (#1896), so for it this projection is the defence.
 // The top level mirrors the producer schemas' closed variant object. R1 audit Major 3: the nested `reasoning` /
 // `thinking` objects are open in the producer schemas (and the V4 Postel read opens everything), so they are rebuilt
 // from the contracts' reasoning-scalar allowlist — one list for the decoder and this projection — and an object left

@@ -9,7 +9,7 @@ import { writeReleaseVersion } from "../../scripts/release-prep"
 import { CONSUMER_PIN_DIR, SHIPPED_VERSION_FILE, assertReleaseVersionChannel, driftingSites, parseReleaseVersion } from "../../scripts/release-version"
 
 const REPO_ROOT = resolve(import.meta.dir, "../../../..")
-const PINS = ["alpha-code-640/ledger-page.json", "alpha-code-1556/model-catalog-v3.json"]
+const PINS = ["alpha-code-640/ledger-page.json", "alpha-code-1896/model-catalog-v4.json"]
 const dirs: string[] = []
 afterEach(() => dirs.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true })))
 

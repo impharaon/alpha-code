@@ -32,7 +32,7 @@ import { dict as enDict } from "../src/renderer/i18n/en"
 // `#1374`:共享 `window.api` 桩。它只 import 类型,运行期零依赖 —— 与上面两份 dict 同理,
 // 静态 import 不会把 solid-js 拖到 `mock.module` 之前。
 import { installPreloadStub } from "./preload-stub"
-import { V3_PRODUCER_CATALOG, effectiveCatalogFixture } from "./effective-catalog.fixture"
+import { V4_PRODUCER_CATALOG, effectiveCatalogFixture } from "./effective-catalog.fixture"
 // ⚠️ `../src/renderer/i18n`(index)**不能**静态 import:它在模块求值期就 import 了 "solid-js",
 // 而 ESM 静态 import 早于下面的 `mock.module("solid-js", …)` —— 于是整个文件拿到 Solid 的
 // **server** 构建,45 条用例一起挂在 `getNextContextId cannot be used under non-hydrating context`。
@@ -118,7 +118,7 @@ const { resetAuthRecoveryForTests } = await import("../src/renderer/auth-recover
 const { resetAccountSummaryForTests } = await import("../src/renderer/account-summary")
 const { setLocale } = await import("../src/renderer/i18n")
 
-// `#1556`:已应用目录(上游 V3 producer 快照 + 随包 BYOK 首启引导)经生产投影装配,见 effective-catalog.fixture.ts。
+// `#1556`:已应用目录(上游 V4 producer 快照 + 随包 BYOK 首启引导)经生产投影装配,见 effective-catalog.fixture.ts。
 const catalog = effectiveCatalogFixture()
 
 const info = (providerID: string, id: string, name = id): ModelV2Info => ({
@@ -3913,9 +3913,9 @@ describe("CodePuppyComposer 生产 combobox 无障碍绑定", () => {
 // 整行可见文本的完整拼接、`aria-label` 的完整值。多一个元素、多一个字符都不等。
 describe("#679 生产 picker 呈现平台双倍数 / 不可用两态", () => {
   const BASIS = "deepseek-v4-flash"
-  /** 平台真实倍数:取自上游 V3 producer fixture 的 `pricing_multiplier`(钉版前移时随上游字节一起变,不另抄一份)。 */
+  /** 平台真实倍数:取自上游 V4 producer fixture 的 `pricing_multiplier`(钉版前移时随上游字节一起变,不另抄一份)。 */
   const REMOTE_PRICING: Record<string, { input: number; output: number }> = Object.fromEntries(
-    V3_PRODUCER_CATALOG.data.map((row) => [row.id, row.pricing_multiplier] as const),
+    V4_PRODUCER_CATALOG.data.map((row) => [row.id, row.pricing_multiplier] as const),
   )
   /** 有效 V2/LKG 的目录视图(= getEffectiveCatalog 在 live 时返回的形状)。 */
   const pricedCatalog = {

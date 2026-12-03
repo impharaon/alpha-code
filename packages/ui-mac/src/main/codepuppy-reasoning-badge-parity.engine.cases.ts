@@ -7,7 +7,7 @@
 //           其余每一档都必须真的带推理控制参数。引擎拒绝一个 chip 列出的档 = 红(用户点了档,发送失败)。
 //   无徽标 ⇒ chip 零档;默认发出的主请求体不带任何推理控制参数。
 //
-// 每一格走的都是生产函数:已应用目录(上游 V3 producer fixture 钉成 LKG)+ 全部直连 key → 生产 injectCodePuppyConfig
+// 每一格走的都是生产函数:已应用目录(上游 V4 producer fixture 钉成 LKG)+ 全部直连 key → 生产 injectCodePuppyConfig
 // (buildCodePuppyModelConfig → engineModelConfig,档位写成 2.x 的 `variants: [{ id, settings, body }]`)→ 嵌进 sidecar 的引擎 + 真 ext;
 // picker 行 = 生产 buildModelPickerRows(已应用目录 + 引擎自己的 GET /api/model);发送 = 生产 buildPromptRequest + v1PromptModelFields
 // 写出的 v1 `prompt_async` 请求体,经生产引擎适配器(engine-adapter createEngineFetch → routes.ts 的 prompt:switchModel 带 variant,
@@ -29,7 +29,7 @@ import path from "node:path"
 import { createOpencodeClient, type ModelV2Info } from "@opencode-ai/sdk/v2/client"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { codepuppyEngine, type Running } from "../../test-component/codepuppy-engine"
-import { v3Snapshot } from "../../test-component/effective-catalog.fixture"
+import { v4Snapshot } from "../../test-component/effective-catalog.fixture"
 import { createEngineFetch } from "../engine-adapter/index"
 import { normalizeProviderList } from "../../../codepuppy-app/src/context/global-sync/utils"
 import { buildModelPickerRows, type ModelPickerRow } from "../renderer/codepuppy-ui/model-picker-core"
@@ -124,7 +124,7 @@ type InjectedProviders = Record<string, { settings?: { baseURL?: string }; model
 async function machine(name: string, mutate?: (models: (providerID: string, id: string) => Injected, all: InjectedProviders) => void): Promise<Machine> {
   const userData = path.join(sandbox.root, `${name}-userdata`)
   fs.mkdirSync(userData, { recursive: true })
-  writeCatalogSnapshot(userData, v3Snapshot())
+  writeCatalogSnapshot(userData, v4Snapshot())
   pinAppliedCatalog(userData, 1)
   for (const secret of ["CODEPUPPY_API_KEY", ...getModelCatalog(userData).byokProviders.map((provider) => provider.keyEnv)]) {
     fs.mkdirSync(path.dirname(secretFilePath(userData, secret)), { recursive: true })

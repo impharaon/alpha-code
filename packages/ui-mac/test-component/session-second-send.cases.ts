@@ -274,7 +274,7 @@ const {
 const { createComposerFocusChannel } = await import("../src/renderer/codepuppy-ui/session-workspace/session-workspace-core")
 
 /* ── composer 的模型链前置(与既有 composer 组件用例同一套 fixture)────────────── */
-// `#1556`:已应用目录(上游 V3 producer 快照 + 随包 BYOK 首启引导)经生产投影装配,见 effective-catalog.fixture.ts。
+// `#1556`:已应用目录(上游 V4 producer 快照 + 随包 BYOK 首启引导)经生产投影装配,见 effective-catalog.fixture.ts。
 const catalog = effectiveCatalogFixture()
 const modelInfo = (providerID: string, id: string, name = id): ModelV2Info => ({
   id,

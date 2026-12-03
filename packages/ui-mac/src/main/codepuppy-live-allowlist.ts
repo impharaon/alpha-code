@@ -2,8 +2,9 @@
 // 「main 写 / sidecar 读」模式),外加平台段的**唯一投影**。
 //
 // 网关 GET /v1/models 是「允许哪些**平台代理**模型、以及它们各自的计价倍数」的权威源
-// (edition-scoped),`#1556` 起也是它们的名称 / 品牌 / 能力 / 档位(V3 `display`)的权威源。
-// 后台刷新器(catalog-refresher.ts)把一份**已通过严格 ModelCatalogV3 校验**的
+// (edition-scoped),`#1556` 起也是它们的名称 / 品牌 / 能力 / 档位(`display`)的权威源,`#1896` 起还是真实
+// 窗口与输出上限(`limits`)和能不能看图(`capabilities.image_input`)的权威源。
+// 后台刷新器(catalog-refresher.ts)把一份**已通过 ModelCatalogV4 校验**的
 // 快照写到 <userData>/codepuppy-live-models.json(已下载);每次 fork 前 main 把它钉成
 // codepuppy-applied-catalog.json(已应用,`#1555`),buildCodePuppyModelConfig(sidecar)与 picker 的
 // effective catalog(main)只读钉住的那份。
@@ -12,12 +13,13 @@
 //
 //  1. **写前与读回共用同一个校验函数**(`isValidCatalogSnapshot`)。此前两处各写一份「什么算有效
 //     缓存」,于是空缓存时一边 0 行、一边静态 9 行 —— 分叉不是 bug 的结果,是两份判据的结果。
-//  2. **快照没有自己的 schema version**。旧 V1 缓存缺 basis 与逐行 pair,被同一个校验函数自然判无效;
-//     另立一个版本轴只会让 endpoint/payload/cache 各有一代(ADR-039 §1 明确否决)。
+//  2. **快照没有自己的 schema version**。旧 V1 缓存缺 basis 与逐行 pair,`#1896` 之前(0.3.0 及更早)的 V3 缓存
+//     缺逐行 `limits` / `imageInput`,都被同一个校验函数自然判无效、不迁移;另立一个版本轴只会让
+//     endpoint/payload/cache 各有一代(ADR-039 §1 明确否决)。
 //  3. **`models` 为空视为无效**。一次合法但空的目录响应(空 edition / 配置失误)不得把磁盘上的
 //     合法 LKG 原子覆盖成空快照 —— `every` 对空数组恒真,这是可达的数据丢失路径。
 //
-// 缓存缺失 / 损坏 / 旧代(含 V2 时代没有 `display` 的旧 LKG)/ 网关不可达 → 平台段为**空**且不声称任何价格
+// 缓存缺失 / 损坏 / 旧代(V2 时代没有 `display`、V3 时代没有 `limits` 的旧 LKG)/ 网关不可达 → 平台段为**空**且不声称任何价格
 // (`#1556` AC1:picker 如实标「平台模型清单尚未获取」;随包平台清单已删除,不再回退)。
 //
 // REQ-109 #595:平台快照里没有任何 BYOK 策略面。`#1556` 起 BYOK 预置目录是另一份文档(下方 BYOK 段):
@@ -29,17 +31,19 @@ import * as path from "node:path"
 import * as fs from "node:fs"
 import { writeLayerFile } from "./layer-file"
 import { ContractIncompatibleError, decodeContract, type ByokCatalogV2 } from "@codepuppy/contracts-consumer"
-import type { PlatformModel, PlatformModelDisplay, PricingMultiplier } from "../shared/codepuppy-model-types"
+import type { ModelLimits, PlatformModel, PlatformModelDisplay, PricingMultiplier } from "../shared/codepuppy-model-types"
 import catalog from "./codepuppy-models.json"
 import { layoutPaths } from "./user-data-layout"
 
-/** 快照里的一行:全部字段都是远端权威(`#1556`:展示与能力字段随 V3 `display` 一起进快照)。 */
+/** 快照里的一行:全部字段都是远端权威(`#1556`:展示与能力字段随 `display` 一起进快照;`#1896`:真实上限与看图能力)。 */
 export type CatalogSnapshotModel = {
   id: string
   provider?: string
   minPlan?: string
   pricing: PricingMultiplier
   display: PlatformModelDisplay
+  limits: ModelLimits
+  imageInput: boolean
 }
 
 export type CatalogSnapshot = {
@@ -84,6 +88,11 @@ const isValidDisplay = (display: unknown): display is PlatformModelDisplay =>
   (display.web === undefined || typeof display.web === "boolean") &&
   (display.variants === undefined || (isRecord(display.variants) && Object.values(display.variants).every(isRecord)))
 
+/** `limits` 的判据:窗口与输出上限都是正的安全整数(ModelCatalogV4 `limits` 的同一约束)。 */
+const isValidLimits = (limits: unknown): limits is ModelLimits =>
+  isRecord(limits) &&
+  [limits.context, limits.output].every((n) => typeof n === "number" && Number.isSafeInteger(n) && n > 0)
+
 /** 完整快照校验。**写前与读回必须都调它** —— 两处各写一份判据正是本票要消灭的形态。 */
 export function isValidCatalogSnapshot(value: unknown): value is CatalogSnapshot {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
@@ -101,7 +110,9 @@ export function isValidCatalogSnapshot(value: unknown): value is CatalogSnapshot
       (model.provider === undefined || typeof model.provider === "string") &&
       (model.minPlan === undefined || typeof model.minPlan === "string") &&
       isTrustedPair(model.pricing) &&
-      isValidDisplay(model.display),
+      isValidDisplay(model.display) &&
+      isValidLimits(model.limits) &&
+      typeof model.imageInput === "boolean",
   )
 }
 

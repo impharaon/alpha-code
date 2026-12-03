@@ -14,7 +14,7 @@ type Host = { title: string; cases: string; pass: number; args?: string[]; cwd?:
 
 const HOSTS: Host[] = [
   { title: "catalog refresher: triggers, single flight, identity arbitration, expired-token boot, interface shape (#1555); BYOK credential-free fetch and per-document health (#1556)", cases: "src/main/catalog-refresher.cases.ts", pass: 16, timeout: 120_000 },
-  { title: "production IPC refreshes through the V2 fetch decoder and returns the persisted projection", cases: "src/main/models-catalog-v2.wiring.cases.ts", pass: 22, timeout: 180_000 },
+  { title: "production IPC refreshes through the V4 fetch decoder and returns the persisted projection (#1896)", cases: "src/main/models-catalog-v2.wiring.cases.ts", pass: 22, timeout: 180_000 },
 ]
 
 test.concurrent.each(HOSTS)(

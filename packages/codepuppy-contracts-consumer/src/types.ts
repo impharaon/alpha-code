@@ -24,7 +24,6 @@ export type {
   CloudJobStatusV1,
   DecideResultV1,
   LedgerPageV1,
-  ModelCatalogV3,
   ModelCatalogV4,
   UploadManifestV1,
   VideoJobResultV1,
@@ -51,7 +50,7 @@ export type LedgerFactKindV1 = LedgerEntryV1["kind"]
 
 /** #1754: the vendor is an open string; the desktop only owns which vendors get a dedicated icon. */
 export type ModelBrandV1 = string
-export type ModelVariants = NonNullable<Gen.ModelCatalogV3["data"][number]["display"]["variants"]>
+export type ModelVariants = NonNullable<Gen.ModelCatalogV4["data"][number]["display"]["variants"]>
 
 /** platform#255: `cancelling` = cancel accepted but not closed — never shown as `cancelled`. */
 export type CloudJobPublicStatusV1 = Gen.CloudJobStatusV1["status"]
@@ -70,7 +69,6 @@ export type ContractValues = {
   TokenClaimsV1: Gen.TokenClaimsV1
   UploadManifestV1: Gen.UploadManifestV1
   LedgerPageV1: Gen.LedgerPageV1
-  ModelCatalogV3: Gen.ModelCatalogV3
   ModelCatalogV4: Gen.ModelCatalogV4
   ByokCatalogV2: Gen.ByokCatalogV2
   CloudJobRequestV1: Gen.CloudJobRequestV1

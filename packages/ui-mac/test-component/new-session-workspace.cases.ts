@@ -185,7 +185,7 @@ const DEFAULT_WORKSPACE = "/Users/tester/Alpha"
 
 /* ── model chain fixture:composer 不 ready 就不肯提交,而本文件的判据里有两条要走真提交。
       形制照搬 codepuppy-composer-model.cases.ts:真出厂目录 + 已登录平台账户。 ────────────── */
-// `#1556`:已应用目录(上游 V3 producer 快照 + 随包 BYOK 首启引导)经生产投影装配,见 effective-catalog.fixture.ts。
+// `#1556`:已应用目录(上游 V4 producer 快照 + 随包 BYOK 首启引导)经生产投影装配,见 effective-catalog.fixture.ts。
 const catalog = effectiveCatalogFixture()
 const modelInfo = (providerID: string, id: string, name = id) => ({
   id,

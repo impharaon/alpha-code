@@ -26,9 +26,10 @@ const UPSTREAMS = [
   {
     // #1895: alpha-platform main after the Phase 1 producer batch — ApiErrorV1, CloudJobSseEventV1, the
     // sync tool results, ModelCatalogV4 and ByokCatalogV2 catalog_version 7 (context_window + positive
-    // max_output_tokens on every model).
+    // max_output_tokens on every model). #1896: alpha-platform#652 — `GET /v1/models` serves ModelCatalogV4
+    // only (root `edition`) and publishes the V3 shape as a V4 negative fixture; V3 is no longer vendored.
     repo: "impharaon/alpha-platform",
-    commit: "989d7ec28d29869453db1ac4aa44056a70200e70",
+    commit: "562d806df8a5dd24c5faccf3584001c1e5c1a7f1",
     lock: "alpha-platform.lock.json",
     vendor: "vendor/alpha-platform",
     sourceEnv: "CODEPUPPY_PLATFORM_CONTRACT_SOURCE",
@@ -75,11 +76,9 @@ const UPSTREAMS = [
       "contracts/v1/fixtures/video-understanding/models-missing-price.json",
       // The negative fixture (a previous-generation catalog, `expect: "invalid"`) keeps "reject the old
       // shape" on the producer's own bytes rather than a hand-written stand-in.
-      "contracts/v3/model-catalog.schema.json",
-      "contracts/v3/fixtures/producer/model-catalog.json",
-      "contracts/v3/fixtures/invalid/v2-shaped-catalog.json",
       "contracts/v4/model-catalog.schema.json",
       "contracts/v4/fixtures/producer/model-catalog.json",
+      "contracts/v4/fixtures/invalid/v3-shaped-catalog.json",
       "contracts/v2/byok-catalog.schema.json",
       "contracts/v2/fixtures/producer/byok-catalog.json",
       // The cloud MCP `tools/list` payload recorded from the production server (cloud-remote-names-pin).

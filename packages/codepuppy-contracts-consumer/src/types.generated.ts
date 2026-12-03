@@ -498,37 +498,10 @@ export type LedgerPageV1 = {
   })[]
 }
 
-export type ModelCatalogV3 = {
-  schema_version: 3
-  object: "list"
-  data: ({
-    id: string
-    object: "model"
-    provider: "deepseek" | "openai" | "openrouter" | "anthropic" | "zhipu" | "alibaba"
-    min_plan: "free" | "member"
-    pricing_multiplier: {
-      input: number
-      output: number
-    }
-    display: {
-      name: string
-      brand: string
-      reasoning?: boolean
-      web?: boolean
-      variants?: Record<string, {
-        reasoningEffort?: string
-        reasoning?: Record<string, unknown>
-        thinking?: Record<string, unknown>
-      }>
-    }
-  })[]
-  edition: string
-  pricing_basis_model_id: string
-}
-
 export type ModelCatalogV4 = {
   schema_version: 4
   object: "list"
+  edition: string
   pricing_basis_model_id: string
   data: ({
     id: string

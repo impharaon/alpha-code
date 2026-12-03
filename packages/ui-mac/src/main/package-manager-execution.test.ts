@@ -51,6 +51,8 @@ const front=http.createServer((req,res)=>{
  });req.on("end",()=>{if(mode==="normal")outgoing.end()})
 })
 front.listen(0,"127.0.0.1");await once(front,"listening")
+for(const key of ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"])delete process.env[key]
+process.env.HTTP_PROXY="http://user.example:1234"
 const generation=openPackageManagerGeneration({env:{HOME:root,PATH:join(prefix,"bin")+":/usr/bin:/bin",HTTP_PROXY:"http://user.example:1234",BASH_ENV:"/ignored/injection",PS4:"injection"},installations,port:front.address().port,addon})
 const authorize=async command=>{const result=await generation.control({op:"authorize",input:{shellID:"shell",sessionID:"session",messageID:"message",callID:"call",command,cwd,shell:"/bin/bash"}});assert.equal(result.ok,true);return result.lease}
 const collect=child=>{const stdout=[],stderr=[];child.stdout.on("data",x=>stdout.push(x));child.stderr.on("data",x=>stderr.push(x));return once(child,"close").then(([exit,signal])=>({exit,signal,stdout:Buffer.concat(stdout).toString(),stderr:Buffer.concat(stderr).toString()}))}

@@ -190,6 +190,7 @@ type ApiFixture = {
   refreshHealth?: () => Promise<CatalogRefreshHealth>
   subscribeRefreshHealth?: (cb: (health: CatalogRefreshHealth) => void) => () => void
   catalogRefresh?: () => Promise<void>
+  subscribeCatalog?: (cb: () => void) => () => void
   /** `#1557`:状态行「重启引擎」/ 时序标记 —— 共享桩刻意不提供的键,需要的用例自己注入。 */
   extras?: Parameters<typeof installPreloadStub>[2]
 }
@@ -215,6 +216,7 @@ function installApi(fixture: ApiFixture = {}) {
       refreshHealth: fixture.refreshHealth,
       subscribeRefreshHealth: fixture.subscribeRefreshHealth,
       catalogRefresh: fixture.catalogRefresh,
+      subscribeCatalog: fixture.subscribeCatalog,
     },
     fixture.extras,
   )
@@ -4065,6 +4067,24 @@ describe("#679 生产 picker 呈现平台双倍数 / 不可用两态", () => {
     })
     return mounted
   }
+
+  test("catalog event refreshes an open selector and unsubscribes on disposal", async () => {
+    const listeners = new Set<() => void>()
+    let reads = 0
+    const mounted = await openPicker({
+      catalog: async () => { reads++; return pricedCatalog },
+      subscribeCatalog: listener => { listeners.add(listener); return () => listeners.delete(listener) },
+    })
+    expect(listeners.size).toBe(1)
+    const before = reads
+    for (const listener of listeners) listener()
+    await waitFor(() => {
+      expect(reads).toBeGreaterThan(before)
+      expectPlatformRows(zh, id => [pair(id, zh)])
+    })
+    mounted.dispose()
+    expect(listeners.size).toBe(0)
+  })
 
   test("有可信 pair:每个平台行的可见文本与 aria-label 都恰好是那一对倍数,一个字符不多", async () => {
     const mounted = await openPicker()

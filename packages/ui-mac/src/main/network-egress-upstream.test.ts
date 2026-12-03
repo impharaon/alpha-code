@@ -111,6 +111,7 @@ test("HTTPS 上游校验证书并保留隧道；system Session 每条连接重�
     import { mock } from "bun:test";
     import https from "node:https";
     const calls = [];
+    for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) delete process.env[key];
     mock.module("electron", () => ({ session: { fromPartition(name) { calls.push(name); return { async setProxy(value) { calls.push(value) }, async resolveProxy(url) { calls.push(url); return "DIRECT" } } } } }));
     const { dialEgressUpstream, resolveEgressRoutes } = await import(${JSON.stringify(new URL("./network-egress-upstream.ts", import.meta.url).pathname)});
     const signal = new AbortController().signal;
@@ -208,4 +209,53 @@ test("public-only dial refuses a name that resolves to a private address at conn
     const error = await dialEgressUpstream({ host: "rebind.example.com", port: 443 }, [{ kind: "direct" }], { kind: "public-only" }, new AbortController().signal).catch((cause) => cause)
     expect(error.code).toBe("ENONPUBLIC")
   } finally { lookup.mockRestore() }
+})
+
+test("main proxy decisions propagate environment changes and resolve system download origins", () => {
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    import { mock } from "bun:test";
+    import assert from "node:assert/strict";
+    const calls = [];
+    const upstream = { async setProxy(value) { calls.push(value) }, async resolveProxy() { return "DIRECT" } };
+    mock.module("electron", () => ({ session: { fromPartition() { return upstream }, defaultSession: { async resolveProxy(url) { calls.push(url); return url.includes("npmjs") ? "PROXY npm.proxy:8080" : "PROXY github.proxy:8081" } } } }));
+    const proxy = await import(${JSON.stringify(new URL("./network-egress-upstream.ts", import.meta.url).pathname)});
+    for (const key of ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"]) delete process.env[key];
+    process.env.HTTPS_PROXY = "http://user.proxy:7890";
+    assert.equal(proxy.upstreamProxyDecision().kind, "env");
+    const signal = new AbortController().signal;
+    await proxy.resolveEgressRoutes({host:"example.com",port:443}, signal);
+    assert.deepEqual(calls[0], {proxyRules:"http=http://user.proxy:7890;https=http://user.proxy:7890",proxyBypassRules:"<local>,127.0.0.1,localhost,[::1]"});
+    assert.deepEqual(await proxy.egressProxyEnvFor(["https://registry.npmjs.org"]), {HTTP_PROXY:"http://user.proxy:7890",HTTPS_PROXY:"http://user.proxy:7890",NO_PROXY:"127.0.0.1,localhost,::1",no_proxy:"127.0.0.1,localhost,::1"});
+    delete process.env.HTTPS_PROXY;
+    await proxy.resolveEgressRoutes({host:"example.com",port:443}, signal);
+    assert.deepEqual(calls[1], {mode:process.platform === "darwin" ? "system" : "direct"});
+    if (process.platform === "darwin") assert.equal((await proxy.egressProxyEnvFor(["https://registry.npmjs.org", "https://github.com"])).HTTPS_PROXY, "http://npm.proxy:8080");
+    assert.equal((await proxy.resolveEgressRoutes({host:"127.0.0.1",port:443}, signal))[0].kind,"direct");
+  `], {stdout:"pipe",stderr:"pipe"})
+  expect(child.exitCode, child.stderr.toString()).toBe(0)
+})
+
+test("system download proxy discovery tolerates SOCKS and scans split PAC results", () => {
+  // Chromium proxy resolution tokens, as in the existing system Session fixture above.
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    import { mock } from "bun:test";
+    import assert from "node:assert/strict";
+    for (const key of ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"]) delete process.env[key];
+    let answers = [];
+    mock.module("electron", () => ({ session: { defaultSession: { async resolveProxy() {
+      const next = answers.shift(); if (next instanceof Error) throw next; return next;
+    } } } }));
+    const { egressProxyEnvFor } = await import(${JSON.stringify(new URL("./network-egress-upstream.ts", import.meta.url).pathname)});
+    const bypass = {NO_PROXY:"127.0.0.1,localhost,::1",no_proxy:"127.0.0.1,localhost,::1"};
+    if (process.platform === "darwin") for (const [routes, proxy] of [
+      [["SOCKS socks.proxy:1080", "SOCKS5 socks.proxy:1080"], undefined],
+      [["SOCKS5 socks.proxy:1080; PROXY fallback.proxy:8080", "DIRECT"], "http://fallback.proxy:8080"],
+      [["DIRECT", "HTTPS github.proxy:8443"], "https://github.proxy:8443"],
+      [[new Error("proxy discovery unavailable"), "DIRECT"], undefined],
+    ]) {
+      answers = [...routes];
+      assert.deepEqual(await egressProxyEnvFor(["https://registry.npmjs.org", "https://github.com"]), proxy ? {...bypass, HTTP_PROXY:proxy, HTTPS_PROXY:proxy} : bypass);
+    }
+  `], { stdout: "pipe", stderr: "pipe" })
+  expect(child.exitCode, child.stderr.toString()).toBe(0)
 })

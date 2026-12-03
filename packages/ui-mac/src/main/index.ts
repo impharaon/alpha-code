@@ -57,8 +57,9 @@ import { startAutomationScheduler } from "./automation-scheduler"
 import { initAutomationLlm } from "./automation-llm"
 import { registerToolPolicyIpcHandlers } from "./tool-policy-ipc"
 import { pullCloudScheduleRuns } from "./codepuppy-cloud-schedules"
-import { registerModelsIpcHandlers } from "./models-ipc"
-import { requestCatalogRefresh } from "./catalog-refresher"
+import { registerFeedbackIpcHandlers } from "./feedback-ipc"
+import { applyDownloadedModelCatalog, registerModelsIpcHandlers } from "./models-ipc"
+import { onDownloadedCatalogChanged, requestCatalogRefresh } from "./catalog-refresher"
 import { registerProviderIpcHandlers } from "./provider-ipc"
 import { setProviderLifecycleDeps } from "./provider-lifecycle"
 import { forwardInitializationFailure, initializationSettled } from "./initialization"
@@ -137,7 +138,11 @@ import { enableProxy, applyAuthEnv, ensureFreshToken, getAuthRenewalTiming, getA
 import { resetWalletSession } from "./wallet-window"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
 import { createChatArchiveUploader } from "./chat-archive-uploader"
-import { archiveFetch, archiveSend, catalogChannelFetch } from "./main-cloud-http"
+import { mainCloudHttp, archiveFetch, archiveSend, catalogChannelFetch } from "./main-cloud-http"
+import { setMainOutboundFetch, electronMainOutboundFetch } from "./main-outbound"
+import { upstreamProxyDecision } from "./network-egress-upstream"
+import { SIDECAR_EGRESS_NO_PROXY } from "./sidecar-env"
+import { refreshSidecarProxyEnvironment } from "./server"
 import { setCatalogChannelDefaultFetch } from "./catalog-channels"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
 import { registerModerationIpcHandlers } from "./moderation-ipc"
@@ -170,14 +175,26 @@ let bootForkTokenGeneration = 0
 /** boot generation 终态的上界(#577:「等健康 → 发终态」的兜底)。 */
 const BOOT_GENERATION_TERMINAL_MS = 30_000
 
+let restoreEnvProxy: (() => void) | undefined
 function useEnvProxy() {
   try {
-    // Electron 内置的 Node 领先于已发布的 @types/node —— setGlobalProxyFromEnv 运行时存在但类型
-    // 里没有,故 cast(D10:不再写死版本号,避免注释随升级过期)。
-    ;(http as any).setGlobalProxyFromEnv()
-  } catch (error) {
-    logger.warn("failed to load proxy environment", error)
-  }
+    restoreEnvProxy?.()
+    restoreEnvProxy = undefined
+    const decision = upstreamProxyDecision()
+    if (decision.kind === "env") {
+      const stack = http as typeof http & { setGlobalProxyFromEnv(env: NodeJS.ProcessEnv): () => void }
+      restoreEnvProxy = stack.setGlobalProxyFromEnv({ ...process.env, HTTP_PROXY: decision.httpProxy || decision.allProxy || decision.httpsProxy, HTTPS_PROXY: decision.httpsProxy || decision.allProxy || decision.httpProxy, http_proxy: decision.httpProxy || decision.allProxy || decision.httpsProxy, https_proxy: decision.httpsProxy || decision.allProxy || decision.httpProxy, NO_PROXY: SIDECAR_EGRESS_NO_PROXY, no_proxy: SIDECAR_EGRESS_NO_PROXY })
+      setMainOutboundFetch(((input, init) => fetch(input, init)) as typeof fetch)
+    } else {
+      setMainOutboundFetch((async (input, init) => {
+        await app.whenReady()
+        const { net, session } = await import("electron")
+        if (decision.kind === "system") await session.defaultSession.resolveProxy(input instanceof Request ? input.url : String(input))
+        return electronMainOutboundFetch(net, session.defaultSession)(input, init)
+      }) as typeof fetch)
+    }
+    if (app.isReady()) void refreshSidecarProxyEnvironment().catch(error => logger.warn("proxy propagation failed", error))
+  } catch (error) { logger.warn("failed to load proxy environment", error) }
 }
 
 async function killSidecar() {
@@ -745,7 +762,7 @@ const main = Effect.gen(function* () {
   })
   // A failing probe preparation is logged and skips only the login-shell merge; each engine fork still plans its own fence (fail-closed).
   const probeFence = yield* Effect.promise(() => startupShellProbeFence())
-  preferAppEnv(app.getPath("userData"), probeFence)
+  preferAppEnv(app.getPath("userData"), probeFence, useEnvProxy)
   // ⚠️ initAuthEnv / initByokKeys 不能在这里调(REQ-002 联调实锤,2026-07-03):它们解密 safeStorage
   // 凭证,而 macOS 上 app ready 之前 safeStorage 不可用 → 解密静默失败 → 每次冷启动都"未登录"、
   // BYOK 钥匙库曾因此走明文兜底。已移至 whenReady 之后、sidecar fork 之前(见下)。
@@ -917,11 +934,6 @@ const main = Effect.gen(function* () {
   // {file:} channel (A6). Off-catalog keys skip env (spawnLocalServer → extra). See codepuppy-byok-keys.ts.
   initByokKeys(app.getPath("userData"))
   injectByokKeysIntoEnv()
-  // REQ-001 / `#1555`:启动刷新远程目录(同步返回,不阻塞窗口/首个 fork——B1 纪律)。首启无缓存 → 本次 fork
-  // 用内置 snapshot;刷新成功只更新「已下载」,picker 与引擎在下一次 fork 钉住后一起变。分类失败由
-  // syncLiveAllowlist 自己送到 codepuppy-catalog-health(#1084)。
-  requestCatalogRefresh("boot")
-
   // `#1889` §4.4 item 3 (channel 1): first-party packages come from the preinstall seed shipped in the app, into
   // packages.db, before the first engine spawn — so the first fork already sees them. Leftover factory links from
   // earlier versions are removed first. Each package fails on its own; nothing here blocks startup.
@@ -1072,7 +1084,7 @@ const main = Effect.gen(function* () {
   // 一次注入,IPC/planner/预热同一份。
   const registryChannel = catalogRegistryChannel()
   // #390:解构出恢复-gate 包装的 global 技能安装器,传给首启 ecosystem gate(不绕恢复准入)。
-  const { ledgerReady: extLedgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, automationSidecar, connectorWorkspace } = registerExtIpcHandlers(
+  const { ledgerReady: extLedgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, automationSidecar, connectorWorkspace, reloadModelCatalog } = registerExtIpcHandlers(
     app.getPath("userData"),
     registryChannel,
     () => Effect.runPromise(Deferred.await(serverReady)),
@@ -1176,6 +1188,17 @@ const main = Effect.gen(function* () {
   // A3(REQ-025):开机拉回错过的云 schedule run(登录态才有 token;失败静默,面板刷新再拉)
   setTimeout(() => void pullCloudScheduleRuns().catch(() => {}), 8000)
   registerModelsIpcHandlers(app.getPath("userData"))
+  // Subscribe before boot refresh; a fast first download must not be lost.
+  const stopCatalogApplication = onDownloadedCatalogChanged(() => {
+    try {
+      applyDownloadedModelCatalog(app.getPath("userData"), sidecarGen, () => {
+        for (const window of productWindows()) if (!window.isDestroyed()) window.webContents.send("models-catalog")
+      }, reloadModelCatalog)
+    } catch (error) { logger.warn("model catalog hot application failed", error) }
+  })
+  app.once("before-quit", stopCatalogApplication)
+  requestCatalogRefresh("boot")
+  registerFeedbackIpcHandlers(mainCloudHttp(), () => resolveEndpoints().web)
   registerProviderIpcHandlers()
   registerEndpointsIpcHandlers()
   registerAppVersionIpcHandler()

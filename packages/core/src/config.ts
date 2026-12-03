@@ -21,7 +21,7 @@ import { ConfigWatch } from "./config/watch.js"
 import { ConfigIntegration } from "./config/integration.js"
 import { ConfigManaged } from "./config/managed.js"
 import { CodePuppyProjectGate } from "./config/codepuppy-project-gate.js" // codepuppy(ADR-049)
-import { refreshCodePuppyCredentials, resolveCodePuppyCredentialRefs } from "@opencode/util/codepuppy-credentials" // codepuppy(I-20)
+import { readCodePuppyInlineConfig, refreshCodePuppyCredentials, resolveCodePuppyCredentialRefs } from "@opencode/util/codepuppy-credentials" // codepuppy(I-20)
 import { ManagedPolicy } from "./managed-policy.js"
 import { Connection } from "@opencode/schema/connection"
 import { WellKnown } from "./wellknown.js"
@@ -267,9 +267,10 @@ export const layer = (options?: Options) =>
               Effect.orDie,
             )
           : []
+        const rawInlineContent = options?.content !== undefined ? readCodePuppyInlineConfig(options.content) : undefined // codepuppy
         const content =
-          options?.content !== undefined
-            ? yield* codepuppyCredentialText(options.content, "inline").pipe( // codepuppy(I-20)
+          rawInlineContent !== undefined
+            ? yield* codepuppyCredentialText(rawInlineContent, "inline").pipe( // codepuppy(I-20)
                 Effect.flatMap((text) => ConfigVariable.substitute({ type: "virtual", source: "OPENCODE_CONFIG_CONTENT", dir: location.directory, text })), // codepuppy(I-20)
                 Effect.flatMap((text) => parseInfo(text, "OPENCODE_CONFIG_CONTENT")),
                 Effect.map((info) => (info ? [new Document({ type: "document", info })] : [])),

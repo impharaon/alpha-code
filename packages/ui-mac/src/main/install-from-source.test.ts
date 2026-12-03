@@ -305,7 +305,7 @@ test("I-15 finished installs release sources while unconfirmed runtime candidate
   expect(await h.install(h.request(id, "request_a2_02"))).toMatchObject({ ok: true, packageId: "claude:context7", alreadyInstalled: true })
   expect(archives()).toBe(2)
   const npm = (await h.sources.searchSources("skills")).candidates.find((row) => row.source === "opencode-npm" && row.name === "opencode-skills-hub")!.id
-  const tarballs = () => h.fetched.filter((url) => url.endsWith(".tgz")).length
+  const tarballs = () => h.fetched.filter((url) => url.startsWith("https://registry.npmjs.org/") && url.endsWith(".tgz")).length
   expect(await h.install(h.request(npm, "request_a2_03"))).toMatchObject({ ok: false, code: "consent-required" })
   expect(tarballs()).toBe(1)
   expect(await h.install(h.request(npm, "request_a2_04"))).toMatchObject({ ok: false, code: "consent-required" })

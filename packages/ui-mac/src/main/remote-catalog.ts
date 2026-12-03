@@ -2,9 +2,7 @@ import { readPreinstallSeed } from "./first-party-seed"
 import { resourcesRoot } from "./runtime-resources"
 import bundledSnapshot from "../../resources/catalog-v2/snapshot.json"
 import { packagesStoreForRead } from "./packages-store/service"
-import { writeLayerFile } from "./layer-file"
-import { channelStatePath, verifyCatalogSnapshot, sha256Hex, type SignedCatalogSnapshot } from "./catalog-channels"
-import { channelVerification, recordChannelVerification } from "./packages-store/channel-state"
+import { advanceCatalogSnapshot, type SignedCatalogSnapshot } from "./catalog-channels"
 import { BUILTIN_CATALOG_PUBKEY_B64, catalogVersionLess, readCachedTrust, readChannelLastKnownGood, refreshChannelCatalog, type ChannelClientDeps, type ChannelName, type DecodedCatalog, type FailureClass } from "./catalog-channels"
 import { evaluateCatalogPackagesForHost, type PackageEvaluator, type PackageInstallabilityDeps } from "./package-installability"
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
@@ -130,24 +128,8 @@ export async function refreshRemoteCatalog(
 
 async function refreshRemoteCatalogUncoalesced(userDataPath: string, channel: ChannelName, deps: RemoteCatalogDeps): Promise<RemoteCatalogResult> {
   try {
-    if (channel === "stable" && !readCachedCatalog(userDataPath, deps)) {
-      const snapshot = bundledSnapshot as SignedCatalogSnapshot
-      const now = (deps.now ?? Date.now)()
-      const bundle = verifyCatalogSnapshot(snapshot, channel, now, deps.builtinKeyB64)
-      if (bundle) {
-        const store = deps.store ?? (await import("./packages-store/service")).packagesStore(userDataPath)
-        const documents = [
-          { document: "trust", doc: bundle.trust.doc, body: bundle.trust.body },
-          { document: "snapshot", doc: bundle.snapshot.doc, body: bundle.snapshot.body },
-          { document: "advisories", doc: bundle.advisories, body: snapshot.advisories!.body },
-          { document: "channel:stable", doc: bundle.doc, body: bundle.docBody },
-        ].map(item => channelVerification(item.document, item.doc, item.body, now))
-        try {
-          await recordChannelVerification(store, documents)
-          writeLayerFile(channelStatePath(userDataPath), JSON.stringify(snapshot))
-        } catch (error) { console.warn("[remote-catalog] Bundled snapshot refused: " + String(error)) }
-      }
-    }
+    try { await advanceCatalogSnapshot(userDataPath, channel, bundledSnapshot as SignedCatalogSnapshot, deps) }
+    catch (error) { console.warn("[remote-catalog] Bundled snapshot refused: " + String(error)) }
     const result = await refreshChannelCatalog(userDataPath, channel, deps)
     if (result.source === "none") return result
     return { ...result, via: `channel-${channel}` }
@@ -157,12 +139,12 @@ async function refreshRemoteCatalogUncoalesced(userDataPath: string, channel: Ch
 }
 
 /** Offline reads use the same channel signatures, snapshot pins and V2 decoder. */
-export function readCachedCatalog(userDataPath: string, deps: ChannelClientDeps = {}) {
+export function readCachedCatalog(userDataPath: string, channel: ChannelName, deps: ChannelClientDeps = {}) {
   const store = deps.store ?? packagesStoreForRead(userDataPath)
   if (!store) return null
   const now = (deps.now ?? Date.now)()
   const trust = readCachedTrust(userDataPath, deps.builtinKeyB64 ?? BUILTIN_CATALOG_PUBKEY_B64, now, store)
   if (!trust) return null
-  const result = readChannelLastKnownGood(userDataPath, "stable", trust.doc, now, store)
+  const result = readChannelLastKnownGood(userDataPath, channel, trust.doc, now, store)
   return result ? { catalog: result.catalog, version: result.catalog.version, fetchedAt: result.fetchedAt, snapshotDigest: result.snapshotDigest } : null
 }

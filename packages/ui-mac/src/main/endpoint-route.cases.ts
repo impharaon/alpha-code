@@ -12,6 +12,8 @@ const stagingRelay = { platform: "https://staging-gateway-relay.test", cloud: "h
 const environmentRegistry = loadEnvironments({ ...ENVIRONMENTS, environments: { ...ENVIRONMENTS.environments, staging: { ...ENVIRONMENTS.environments.prod!, issuer: "https://staging-issuer.test", direct: CODEPUPPY_ENDPOINTS, relay: stagingRelay } } })
 mock.module("./platform-config", () => ({ environmentRegistry, alphaEnvironment: () => "staging", platformLimits: LIMITS }))
 import { initCodePuppyEnvironment } from "./codepuppy-environment"
+import { setMainOutboundFetch } from "./main-outbound"
+import { fetchStub } from "../../test-component/fetch-stub"
 
 // Frozen endpoint functions have no test-only transport option. Intercept the one IO boundary;
 // every nonfixture host is refused, including compiled defaults. No real DNS/network is used.
@@ -212,4 +214,25 @@ test("R6 a late old probe cannot overwrite the route for newly discovered prefer
   expect(logs.slice(before).some((line) => line.includes("-> direct"))).toBe(false)
   expect(endpoints.preferredEndpoints().platform).toBe("https://new-gateway.test")
   expect(calls.some((url) => url === "https://new-cloud.test/health")).toBe(false)
+})
+
+test("relay health probes use the configured main outbound transport", async () => {
+  configure()
+  await flush()
+  const outbound: string[] = []
+  const previous = globalThis.fetch
+  globalThis.fetch = fetchStub(async () => { throw new Error("direct egress unavailable") })
+  setMainOutboundFetch(fetchStub(async (input) => {
+    outbound.push(String(input))
+    return new Response(sample(String(input)), { headers: { "content-type": "application/json" } })
+  }))
+  try {
+    configure(preferred)
+    await flush()
+    expect(outbound.sort()).toEqual([preferred.platform + "/health", preferred.cloud + "/health"].sort())
+    expect(endpoints.currentRoute()).toBe("preferred")
+  } finally {
+    globalThis.fetch = previous
+    setMainOutboundFetch(((input, init) => globalThis.fetch(input, init)) as typeof fetch)
+  }
 })

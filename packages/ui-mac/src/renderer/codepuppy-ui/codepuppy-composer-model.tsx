@@ -298,6 +298,10 @@ export function ModelPickPop(props: {
   )
 
   onMount(() => {
+    const unsubscribeCatalog = window.api.models.subscribeCatalog?.(() => {
+      loadCatalog(loadSeq, epochKey())
+      retryImmediately("catalog-updated")
+    })
     const unsubscribe = subscribeAuthState((state) => {
       if (authSignature(state) === lastAuthSignature) return
       lastAuthSignature = authSignature(state)
@@ -354,6 +358,7 @@ export function ModelPickPop(props: {
       unsubscribe?.()
       unsubscribeRuntime()
       unsubscribeSse()
+      unsubscribeCatalog?.()
     })
   })
 

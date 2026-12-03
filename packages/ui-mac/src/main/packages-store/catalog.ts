@@ -1,3 +1,4 @@
+import { mainOutboundFetch } from "../main-outbound"
 import { pluginRelativePath, pluginTreeDigest, sha256Hex, type PluginPackageV2 } from "@codepuppy/kernel"
 import { manifestSha256Hex, packageFilesFromArchive, readPreinstallSeed, seedPackageFiles, seedPackageIds } from "../first-party-seed"
 import { resourcesRoot } from "../runtime-resources"
@@ -72,7 +73,7 @@ export async function commitCatalogPackage(userDataPath: string, prepared: Await
   const result = await installPackage(store, userDataPath, { manifest: prepared.manifest, componentStates: new Map(prepared.manifest.entries.map(entry => [entry.id, ready])), scope, componentNames: exactComponentNames(prepared.manifest), readFile, secrets, grants, preinstalled, desiredState: ready ? "enabled" : "disabled" })
   return { ...result, enabled: ready }
 }
-export async function fetchPackageAsset(ref: PackageAssetRef, fetchImpl: typeof fetch = fetch) {
+export async function fetchPackageAsset(ref: PackageAssetRef, fetchImpl: typeof fetch = mainOutboundFetch) {
   const url = new URL(ref.url)
   if (url.protocol !== "https:" || url.username || url.password) throw Error("Package asset URL must use HTTPS without credentials")
   const controller = new AbortController()

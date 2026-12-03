@@ -17,6 +17,7 @@ import {
   DELIVERY_QUICK_ATTEMPTS,
   DELIVERY_SLOW_GAP_MS,
   deliveryRetryDelayMs,
+  type AwaitingCloudRun,
   type CloudRunState,
   type CloudRunTrackerDeps,
 } from "./cloud-run-tracker"
@@ -68,6 +69,8 @@ function harness(over: {
   wait?: (attempt: number) => Promise<void>
   /** 跨「重启」共用的待取清单(生产 = 设置文件里的一个键)。 */
   pending?: { runs: unknown }
+  /** #1897:跨「重启」共用的待会话受理清单(生产 = 同一个状态文件的另一个键)。 */
+  awaiting?: { runs: unknown }
   account?: string
 } = {}) {
   const states: CloudRunState[] = []
@@ -80,6 +83,8 @@ function harness(over: {
   const downloads = [...(over.downloads ?? [writeOk()])]
   const ref = { identity: "1:acct-a" }
   const pending = over.pending ?? { runs: undefined }
+  const awaiting = over.awaiting ?? { runs: undefined }
+  const ready: AwaitingCloudRun[] = []
   const deps: CloudRunTrackerDeps = {
     identity: () => ref.identity,
     account: () => over.account ?? "acct-a",
@@ -89,6 +94,13 @@ function harness(over: {
         pending.runs = structuredClone(runs)
       },
     },
+    awaiting: {
+      read: () => awaiting.runs,
+      write: (runs) => {
+        awaiting.runs = structuredClone(runs)
+      },
+    },
+    ready: (run) => void ready.push(structuredClone(run)),
     status:
       over.status ??
       (async (runId) => {
@@ -127,7 +139,7 @@ function harness(over: {
   const last = () => states.at(-1)
   const settled = () => until(() => !tracker.isDelivering(projectDir, RUN), "delivery to settle")
   const emit = (ev: CloudJobEvent) => sinks.at(-1)?.(ev)
-  return { tracker, states, calls, waits, signals, ref, last, settled, emit, sinks }
+  return { tracker, states, calls, waits, signals, ref, last, settled, emit, sinks, ready }
 }
 
 describe("AC1 the host follows an accepted dispatch to disk without the model awaiting", () => {
@@ -339,6 +351,68 @@ describe("pending results survive a restart", () => {
       const h = harness({ pending: { runs } })
       expect(() => h.tracker.resume()).not.toThrow()
       expect(h.calls).toEqual([])
+    }
+  })
+})
+
+// #1897(AC-02 N5):产物落盘之后、会话受理之前退出 ⇒ 重开后回流还在,只重推、不重下;只有会话的答复才去掉。
+describe("a saved run awaiting its session survives a restart", () => {
+  const origin = { sessionID: "ses_a", messageID: "msg_1", partID: "prt_1" }
+  // 载荷 = saveCloudRun 的落盘结果(run 目录 + 相对它的文件),与 sidecar 收到的那份同形。
+  const run = () => ({
+    directory: projectDir,
+    sessionID: "ses_a",
+    runId: RUN,
+    dir: path.join(projectDir, PROJECT_HIDDEN_DIR, "runs", RUN),
+    files: ["status.json", `artifacts/${DESCRIPTOR.name!}`],
+  })
+
+  test("落盘后先记进清单再交出;退出前没受理 ⇒ 重开后再交一次(不重下);会话答复后去掉,再重开不再交", async () => {
+    const pending = { runs: undefined as unknown }
+    const awaiting = { runs: undefined as unknown }
+    const before = harness({ pending, awaiting })
+    before.tracker.track({ directory: projectDir, runId: RUN, origin })
+    await before.settled()
+    expect(before.last()?.delivery.status).toBe("saved")
+    expect(before.ready).toEqual([run()])
+    expect(awaiting.runs).toEqual([run()])
+    expect(pending.runs).toEqual([])
+
+    // 「重开」:新的 tracker,同一份状态文件;sidecar 还没答复。没有任何网络调用,产物不重下。
+    const after = harness({ pending, awaiting })
+    after.tracker.resume()
+    after.tracker.replayAwaitingAdmission()
+    expect(after.ready).toEqual([run()])
+    expect(after.calls).toEqual([])
+    expect(fs.readFileSync(savedFile(), "utf8")).toBe(CONTENT)
+
+    // 另一个项目的答复不动它;会话答复(admitted / missing)才去掉。
+    after.tracker.admissionSettled("/elsewhere", RUN)
+    expect(awaiting.runs).toEqual([run()])
+    after.tracker.admissionSettled(projectDir, RUN)
+    expect(awaiting.runs).toEqual([])
+    const third = harness({ pending, awaiting })
+    third.tracker.replayAwaitingAdmission()
+    expect(third.ready).toEqual([])
+  })
+
+  test("不带会话来源、或交付有失败的 run 不进清单;清单坏了不崩", async () => {
+    const plain = harness()
+    plain.tracker.track({ directory: projectDir, runId: RUN })
+    await plain.settled()
+    expect(plain.ready).toEqual([])
+
+    fs.rmSync(path.join(projectDir, PROJECT_HIDDEN_DIR), { recursive: true, force: true })
+    const failing = harness({ downloads: [async () => ({ ok: false, error: "not-found", detail: "gone" })] })
+    failing.tracker.track({ directory: projectDir, runId: RUN, origin })
+    await failing.settled()
+    expect(failing.last()?.delivery.status).toBe("failed")
+    expect(failing.ready).toEqual([])
+
+    for (const runs of [undefined, "x", [null, 3, { directory: projectDir, runId: RUN }]]) {
+      const h = harness({ awaiting: { runs } })
+      expect(() => h.tracker.replayAwaitingAdmission()).not.toThrow()
+      expect(h.ready).toEqual([])
     }
   })
 })

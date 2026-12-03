@@ -24,6 +24,7 @@ import type { VideoFrameReference } from "../../schema/src/codepuppy-video-progr
 
 import { createHash } from "node:crypto"
 import path from "node:path"
+import type { CloudToolFailureV1 } from "../../schema/src/codepuppy-cloud-tools"
 import type { CloudCallContext } from "../../ui-mac/src/shared/cloud-native-bridge"
 import type { HubBridge } from "./hub-bridge"
 import {
@@ -51,10 +52,13 @@ export const CLOUD_VISION_TIMEOUT_MS = 90_000
 export const VISION_SESSION_MAX_IMAGES = 32
 
 export type CloudVisionUnavailable = "not-logged-in"
-/** 一次识图的结果:平台回答原文,或带 HTTP 状态(平台拒绝时才有)与 ApiErrorV1 code 的失败。 */
+/**
+ * 一次识图的结果:平台回答原文,或带 HTTP 状态(平台拒绝时才有)与 ApiErrorV1 code 的失败。`failure` 是 main 交回的
+ * CloudToolFailureV1 原样(桥本身失败时按 callCloud 同一形合成)—— 模型显式调 `cloud_vision` 时原样抛给它。
+ */
 export type VisionSendResult =
   | { readonly ok: true; readonly output: unknown }
-  | { readonly ok: false; readonly status?: number; readonly code: string; readonly message: string }
+  | { readonly ok: false; readonly status?: number; readonly code: string; readonly message: string; readonly failure: CloudToolFailureV1 }
 export type VisionSend = (body: ReturnType<typeof visionRequestBody>, signal?: AbortSignal) => Promise<VisionSendResult>
 export type CloudVisionAccess =
   | { readonly ok: true; readonly send: VisionSend }
@@ -74,15 +78,23 @@ export function cloudVisionAccess(bridge: Pick<HubBridge, "cloudAccess" | "cloud
     send: async (body, signal) => {
       const reply = await bridge.cloudCall({ tool: "cloud_vision", input: body, call, timeoutMs: timeoutMs + BRIDGE_MARGIN_MS, signal })
       if (reply.ok) return { ok: true, output: reply.output }
-      if ("failure" in reply) return { ok: false, ...(reply.status ? { status: reply.status } : {}), code: reply.failure.code, message: reply.failure.message }
-      return { ok: false, code: reply.reason === "timeout" ? "timeout" : "network", message: reply.detail }
+      if ("failure" in reply)
+        return { ok: false, ...(reply.status ? { status: reply.status } : {}), code: reply.failure.code, message: reply.failure.message, failure: reply.failure }
+      const failure: CloudToolFailureV1 = {
+        ok: false,
+        code: reply.reason === "timeout" ? "cloud-bridge-timeout" : "cloud-bridge-unavailable",
+        message: reply.detail,
+        next: "none",
+      }
+      return { ok: false, code: reply.reason === "timeout" ? "timeout" : "network", message: reply.detail, failure }
     },
   }
 }
 
 export type VisionOutcome =
   | { readonly ok: true; readonly text: string; readonly model: string; readonly fallbackUsed: boolean }
-  | { readonly ok: false; readonly kind: VisionFailureKind; readonly detail: string }
+  /** `failure` = 平台(或桥)给的 CloudToolFailureV1;本机判出的失败(解不开图、发送抛错、回答没有正文)没有。 */
+  | { readonly ok: false; readonly kind: VisionFailureKind; readonly detail: string; readonly failure?: CloudToolFailureV1 }
 
 /** HTTP 状态 + 错误码 → 用户能看懂的一类(错误码表见 alpha-platform `contracts/v1/vision.ts` `VISION_ERROR_CODES`)。 */
 export function classifyVisionFailure(status: number, code: string | undefined): VisionFailureKind {
@@ -127,12 +139,13 @@ export async function describeImage(input: DescribeImageInput): Promise<VisionOu
     return { ok: false, kind: "provider", detail: "success body without text" }
   }
   const detail = `${result.status ?? ""}${result.status ? " " : ""}${result.code}${result.message && result.message !== result.code ? `: ${result.message}` : ""}`
+  const failure = result.failure
   // 本机判出的未登录(main 没发请求)与网络层失败没有 HTTP 状态。
   if (result.status === undefined) {
-    if (result.code === "not-authenticated") return { ok: false, kind: "credential", detail }
-    if (result.code === "network" || result.code === "timeout") return { ok: false, kind: "network", detail }
+    if (result.code === "not-authenticated") return { ok: false, kind: "credential", detail, failure }
+    if (result.code === "network" || result.code === "timeout") return { ok: false, kind: "network", detail, failure }
   }
-  return { ok: false, kind: classifyVisionFailure(result.status ?? 0, result.code), detail }
+  return { ok: false, kind: classifyVisionFailure(result.status ?? 0, result.code), detail, failure }
 }
 
 // ── 进模型上下文的文字(全部经 context-injection.ts 登记)────────────────────────────

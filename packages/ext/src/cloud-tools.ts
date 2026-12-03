@@ -58,9 +58,12 @@ export function cloudFailureGuidance(failure: CloudToolFailureV1): string {
     : `${boundary} Do not retry it unchanged: correct the input if the message points at it, otherwise tell the user what failed.`
 }
 
-/** CloudToolFailureV1 → 工具错误:第一行是 {@link cloudFailureGuidance},第二行是失败体本身(模型按 code / next 行事);metadata 给 UI 同一份。 */
-export function cloudToolError(failure: CloudToolFailureV1): Error {
-  return new Error({ message: `${cloudFailureGuidance(failure)}\n${JSON.stringify(failure)}`, metadata: { [CLOUD_FAILURE_METADATA_KEY]: failure } })
+/**
+ * CloudToolFailureV1 → 工具错误:第一行是 {@link cloudFailureGuidance},第二行是失败体本身(模型按 code / next 行事);
+ * metadata 给 UI 同一份(`metadata` 是调用方另外要带的,例如识图的视频画面引用)。
+ */
+export function cloudToolError(failure: CloudToolFailureV1, metadata: Record<string, unknown> = {}): Error {
+  return new Error({ message: `${cloudFailureGuidance(failure)}\n${JSON.stringify(failure)}`, metadata: { ...metadata, [CLOUD_FAILURE_METADATA_KEY]: failure } })
 }
 
 /** 一次经 main 的云调用;成功给 main 回答的原文,失败抛 {@link cloudToolError}。 */

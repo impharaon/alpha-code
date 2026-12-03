@@ -46,7 +46,7 @@ import { registerIpcHandlers, sendMenuCommand } from "./ipc"
 import { registerExtIpcHandlers } from "./ext-ipc"
 import { refreshRemoteCatalog } from "./remote-catalog"
 import { registerAccountIpcHandlers } from "./account-ipc"
-import { cloudNativeAccess, cloudNativeTools, onCloudAuthChanged, onCloudRunReady, registerCloudIpcHandlers, resumeCloudRunDelivery } from "./cloud-ipc"
+import { cloudNativeAccess, cloudNativeTools, cloudRunAdmissionSettled, onCloudAuthChanged, onCloudRunReady, registerCloudIpcHandlers, resumeCloudRunDelivery } from "./cloud-ipc"
 import { registerArtifactIpcHandlers } from "./artifact-ipc"
 import { initializeArtifactQuotaEnvironment } from "./artifact-service"
 import { registerHtmlPreviewIpcHandlers } from "./html-preview-host"
@@ -65,7 +65,7 @@ import { setProviderLifecycleDeps } from "./provider-lifecycle"
 import { forwardInitializationFailure, initializationSettled } from "./initialization"
 import { exportDebugLogs, initCrashReporter, initLogging, serverLogRoots, startNetLog, write as writeLog } from "./logging"
 import { getStore } from "./store"
-import { CLOUD_PENDING_RUNS_KEY } from "./store-keys"
+import { CLOUD_AWAITING_ADMISSION_KEY, CLOUD_PENDING_RUNS_KEY } from "./store-keys"
 import { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, runTabsPreclean } from "./tabs-preclean"
 import { bootFenceWorkspaceTruth } from "./process-fence-workspaces"
 import { checkSessionExistsViaFetch } from "./tabs-preclean-io"
@@ -1093,7 +1093,7 @@ const main = Effect.gen(function* () {
     (directory) => server?.projectConfigView(directory) ?? Promise.resolve(undefined),
     () => automationEngine?.connection() ?? Promise.reject(Error("runtime-unavailable")),
     // #1897(ADR-055):原生云工具交给 main 执行;就绪态只看凭据与续期态。
-    { call: (request) => cloudNativeTools.call(request), cancel: (id) => cloudNativeTools.cancel(id), access: cloudNativeAccess },
+    { call: (request, connection) => cloudNativeTools.call(request, connection), cancel: (id, connection) => cloudNativeTools.cancel(id, connection), access: cloudNativeAccess, admissionSettled: cloudRunAdmissionSettled },
   )
   // #1897:云能力就绪态变化推给两台引擎;云任务回流推给两台,发起会话所在的那台受理(另一台答 elsewhere)。
   onCloudAccessChanged(() => {
@@ -1124,9 +1124,16 @@ const main = Effect.gen(function* () {
   registerAccountIpcHandlers()
   registerCloudIpcHandlers()
   // 上次退出时还没取回的云任务结果按同一退避接着取(cloud-run-tracker I9);令牌还没换好时由 onChanged 再接一次。
+  // #1897:已落盘、还没被发起会话受理的回流再交给两台引擎一次(上面的 onCloudRunReady 已订阅;sidecar 接上时推出去)。
   resumeCloudRunDelivery({
-    read: () => getStore().get(CLOUD_PENDING_RUNS_KEY),
-    write: (runs) => getStore().set(CLOUD_PENDING_RUNS_KEY, runs),
+    pending: {
+      read: () => getStore().get(CLOUD_PENDING_RUNS_KEY),
+      write: (runs) => getStore().set(CLOUD_PENDING_RUNS_KEY, runs),
+    },
+    awaiting: {
+      read: () => getStore().get(CLOUD_AWAITING_ADMISSION_KEY),
+      write: (runs) => getStore().set(CLOUD_AWAITING_ADMISSION_KEY, runs),
+    },
   })
   // REQ-093(#185):run artifact manifest 只读查询面(artifacts.json + 磁盘 reconcile)。
   registerArtifactIpcHandlers()

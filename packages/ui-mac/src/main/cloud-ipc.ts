@@ -47,7 +47,6 @@ import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
 import { openWalletWindow } from "./wallet-window"
 import { createCloudNativeTools, viaMainCloudHttp } from "./cloud-native-tools"
 import { cloudAccessState } from "./codepuppy-auth"
-import { readArtifactManifest } from "./artifact-manifest"
 import type { CloudRunReady } from "../shared/cloud-native-bridge"
 
 // REQ-020 T4(ADR-021 §1 diff-only):hub 的 code-review dispatch 入口只送 diff,不送全库。
@@ -106,7 +105,10 @@ function broadcast(channel: string, payload: unknown) {
   }
 }
 
-/** #1897:带会话来源的云任务产物核验落盘后,交给已连接的 sidecar 回流到发起会话(ext-ipc 订阅)。 */
+/**
+ * #1897:带会话来源的云任务产物核验落盘后,交给已连接的 sidecar 回流到发起会话(index.ts 订阅)。
+ * 交出之前 tracker 已把它记进待会话受理清单;会话答复(cloudRunAdmissionSettled)才去掉,退出重开后再交一次。
+ */
 const cloudRunReadyListeners = new Set<(run: CloudRunReady["run"]) => void>()
 export function onCloudRunReady(listener: (run: CloudRunReady["run"]) => void): () => void {
   cloudRunReadyListeners.add(listener)
@@ -115,10 +117,6 @@ export function onCloudRunReady(listener: (run: CloudRunReady["run"]) => void): 
 
 function afterRunSaved(directory: string, runId: string, saved: CloudRunManifest) {
   if (!saved.ok) return
-  const manifest = readArtifactManifest(directory, runId)
-  const sessionID = manifest.ok ? manifest.manifest?.origin?.sessionID : undefined
-  if (sessionID && saved.failures.length === 0)
-    for (const listener of cloudRunReadyListeners) listener({ directory, sessionID, runId, dir: saved.dir, files: saved.files })
   // REQ-071/ADR-025:目标项目 = ~/Alpha 时,交付物镜像到可见区 Outputs(best-effort,真源不变)。
   const mirrored = mirrorRunArtifacts(directory, runId, saved)
   if (!mirrored.ok && mirrored.reason !== "not the user workspace" && mirrored.reason !== "no files")
@@ -134,6 +132,7 @@ function afterRunSaved(directory: string, runId: string, saved: CloudRunManifest
 }
 
 let pendingStore: CloudRunTrackerDeps["pending"] | undefined
+let awaitingStore: CloudRunTrackerDeps["awaiting"] | undefined
 
 // REQ-236 #1551:宿主自己跟住云任务直到产物落盘并核验(cloud-run-tracker.ts)。
 // 身份代 = 登入/登出推进的 epoch + 稳定账户标签;不比较含原始 accessToken 的 getAccessTokenIdentity 返回值。
@@ -144,6 +143,14 @@ const tracker = createCloudRunTracker({
   pending: {
     read: () => pendingStore?.read(),
     write: (runs) => pendingStore?.write(runs),
+  },
+  // #1897:已落盘、还没被发起会话受理的回流;同一个状态文件里的另一个键,也由 index.ts 在启动时交进来。
+  awaiting: {
+    read: () => awaitingStore?.read(),
+    write: (runs) => awaitingStore?.write(runs),
+  },
+  ready: (run) => {
+    for (const listener of cloudRunReadyListeners) listener(run)
   },
   // #420:助手经原生 `cloud_dispatch` 派发的任务没有界面订阅,tracker 的状态查询与 SSE 是 main 侧看得见它终态的地方,通知从这里发
   // (与界面派发两路都到时由 notify 的 jobId+终态去重只弹一次)。
@@ -197,10 +204,20 @@ export function onCloudAuthChanged() {
   tracker.resume()
 }
 
-/** main/index.ts 启动时调用一次:交进待取清单的存储,上次退出时还没取回的云任务结果(任何任务种类)按同一退避接着取。 */
-export function resumeCloudRunDelivery(store: CloudRunTrackerDeps["pending"]) {
-  pendingStore = store
+/**
+ * main/index.ts 启动时调用一次(在订阅 onCloudRunReady 之后):交进两份清单的存储。上次退出时还没取回的云任务结果
+ * (任何任务种类)按同一退避接着取;已落盘、还没被会话受理的回流再交给 sidecar 一次。
+ */
+export function resumeCloudRunDelivery(stores: { pending: CloudRunTrackerDeps["pending"]; awaiting: CloudRunTrackerDeps["awaiting"] }) {
+  pendingStore = stores.pending
+  awaitingStore = stores.awaiting
   tracker.resume()
+  tracker.replayAwaitingAdmission()
+}
+
+/** #1897:某个引擎答复了一次回流(admitted / missing),它不必再推了;elsewhere 不调。 */
+export function cloudRunAdmissionSettled(directory: string, runId: string) {
+  tracker.admissionSettled(directory, runId)
 }
 
 function isRunOrigin(value: unknown): value is CloudRunOrigin {
@@ -519,6 +536,8 @@ export function registerCloudIpcHandlers() {
       contract,
     )
     afterRunSaved(directory, runId, saved)
+    // #1897:会话发起的 run 从这条路落盘时,同样记进待会话受理清单再交给 sidecar。
+    tracker.awaitAdmission(directory, runId, saved)
     return saved
   })
 

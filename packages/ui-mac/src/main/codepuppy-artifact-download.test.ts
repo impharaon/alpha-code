@@ -25,6 +25,7 @@ import {
   type ArtifactFinalizer,
 } from "./codepuppy-artifact-download"
 import { ARTIFACT_SCHEMA_VERSION, type ArtifactDescriptor } from "../shared/cloud-artifact-descriptor"
+import { setMainOutboundFetch } from "./main-outbound"
 
 const TOKEN = "TOKEN-MARKER-b0960ee3-SECRET"
 const BASE = "https://cloud.test"
@@ -145,6 +146,23 @@ describe("streaming download (descriptor path)", () => {
     expect(last.bytes).toBe(content.length)
     expect(last.total).toBe(content.length)
     expect(last.percent).toBe(100)
+  })
+
+  // R1 Major 7(#1898):生产调用方(codepuppy-cloud-jobs / 原生生图)不传 fetchImpl —— 那时必须走 main 的出网传输
+  // (全路径代理继承),不是裸全局 fetch。
+  test("no fetchImpl ⇒ the request goes through main's outbound transport", async () => {
+    const content = Buffer.from("via main outbound")
+    const { fetchImpl, calls } = mockFetch(() => okResponse([new Uint8Array(content)], { "content-length": String(content.length) }))
+    setMainOutboundFetch(fetchImpl)
+    try {
+      const { fetchImpl: _unused, ...withoutFetch } = deps(fetchImpl)
+      const res = await downloadArtifactToFile({ artifact: descriptor({ sha256: sha(content), size: content.length }), targetPath: target() }, withoutFetch)
+      expect(res).toMatchObject({ ok: true, path: target(), sha256: sha(content) })
+      expect(calls.map((call) => call.url)).toEqual([`${BASE}/v1/cloud/artifacts/art_job_abcd_0_ab12cd34/content`])
+      expect(calls[0]!.headers.authorization).toBe(`Bearer ${TOKEN}`)
+    } finally {
+      setMainOutboundFetch(((input, init) => fetch(input, init)) as typeof fetch)
+    }
   })
 
   test("empty file (0 bytes) lands as empty final file, unverified without digests", async () => {

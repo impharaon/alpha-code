@@ -18,6 +18,7 @@ export type AppStateV1 = {
   newLayoutSeeded?: boolean
   customAgentsSeeded?: boolean
   cloudPendingRuns: unknown[]
+  cloudAwaitingAdmission?: unknown[]
   surfaceFailures?: Partial<Record<SurfaceId, SurfaceFailure>>
 }
 

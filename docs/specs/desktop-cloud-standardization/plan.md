@@ -454,6 +454,17 @@ last_reviewed: 2026-12-03
 | `packages/ui-mac/src/main/websearch-prompt-tool-parity.test.ts` | 名单取实际实例化的工具表（`createCodePuppyTools` + `createHubTools` + 原生云工具工厂）。判官读生产写出的身份文件、`TOOL_TEXT`、`codepuppy-agents.ts` 生成的 2.x 规则，以及种子 ZIP 中 core-skills 的 `SKILL.md`。拒绝 `RETIRED_MODEL_IDENTIFIERS` 与 `RETIRED_PERMISSION_KEYS`。 |
 | `packages/ui-mac/src/main/cloud-native-tools.engine.cases.ts`（新，由 `engine-cases.test.ts` 宿主） | ADR-037 生产入口闸，模板为 `cloud-mcp-direct-tools.engine.cases.ts`：真引擎、真 ext、脚本化模型、真主进程 RPC 宿主（parentPort 桩法同 `package-hub-lifecycle.engine.cases.ts:174`）、本地 HTTP 桩，见 G1–G3。 |
 
+**R1 修正 — 审查 R1 采纳的六条 Major（第 3 条按编排器裁决不改，偏离 48）**
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/ui-mac/src/main/cloud-native-tools.ts`、`packages/ui-mac/src/main/cloud-native-tools.test.ts` | Major 1：`cloud_image_generate` 在建目录前、建目录后与最终改名时各核一次目标仍在项目内（父目录 realpath 在项目根下、目标不是符号链接），出界即 `output-path-outside-project`，不写。Major 2：在途调用按「连接 + 请求号」记，`call(request, connection)`、`cancel(id, connection)`。 |
+| `packages/ui-mac/src/main/hub-view.ts`、`packages/ui-mac/src/main/hub-view.test.ts`、`packages/ui-mac/src/main/index.ts`、`packages/ui-mac/src/main/cloud-native-tools.engine.cases.ts` | Major 2：宿主以该连接的 `post` 作连接身份传给执行面。Major 4：`codepuppy.cloud.run-admission` 为 `admitted` / `missing` 时调新的 `admissionSettled`，main 从待会话受理清单去掉该 run。 |
+| `packages/ui-mac/src/main/cloud-run-tracker.ts`、`packages/ui-mac/src/main/cloud-run-tracker.test.ts`、`packages/ui-mac/src/main/cloud-ipc.ts`、`packages/ui-mac/src/main/store-keys.ts`、`packages/ui-mac/src/main/layer-store.ts`、`packages/ui-mac/src/main/layer-state.ts` | Major 4：带会话来源、全部落盘的 run 先记进 `state/app.json` 的 `cloudAwaitingAdmission`，再交给 sidecar；会话回执才去掉；启动时 `resumeCloudRunDelivery` 重交一次，只重推，不重下。 |
+| `packages/ext/src/cloud-vision.ts`、`packages/ext/src/cloud-vision-hooks.ts`、`packages/ext/src/cloud-tools.ts`、`packages/ext/src/cloud-vision.test.ts` | Major 5：识图结果带上 main 给的 `CloudToolFailureV1`；模型显式调 `cloud_vision` 失败时抛 `cloudToolError(failure)`。登记过的失败块只给自动转写。`cloudToolError` 可另带 metadata（视频画面引用）。 |
+| `packages/ui-mac/src/main/websearch-prompt-tool-parity.test.ts` | Major 6：A2 增加两条测试。四层（身份文件各账户态、`TOOL_TEXT`、种子技能正文、回流句）里点名的每个 `cloud_*` / `codepuppy_*` 都要在 A1 的真工具表里；另验证「call cloud_nonexistent」会被点名。 |
+| `packages/ui-mac/src/main/codepuppy-artifact-download.ts`、`packages/ui-mac/src/main/codepuppy-artifact-download.test.ts`、`packages/ui-mac/src/main/codepuppy-cloud-events.ts`、`packages/ui-mac/src/main/cloud-events-route.cases.ts`、`packages/ui-mac/src/main/subprocess-cases.test.ts` | Major 7：产物下载不传 `fetchImpl` 时、以及事件流，都走 `mainOutboundFetch`（#1898 的 main 出网传输）。cloud-events-route 用例数 5 → 6。 |
+
 ### 顺序
 
 1. **单元 1。** 先写 I1–I4、P1–P3，在 `f80be5b8fb` 上记下失败：分类为 `plugin`；只读档询问 `cloud_status`。再落钉版、schema、铸造、放行与两份 ADR。相关检查：contracts-consumer 四份测试与 `check:vendor`、`first-party-seed`、schema 新测试、`identity`、`resolver`、`register-policy`、`codepuppy-config-injection` 的既有宿主，以及 schema、ext、ui-mac 的 typecheck。种子发布不在时，单元 1 先落其余部分，种子留 `BLOCKED` 交编排器。
@@ -575,6 +586,14 @@ last_reviewed: 2026-12-03
     - 引用改指与注释订正，行为不变（`mcpEngineToolId` 改用 `policy/identity` 的 `mcpEffectiveName`；连接预算的订阅方 5 → 4，`cloud-run-watcher` 已删）：`packages/ext/src/attachment-reader-hooks.ts`、`packages/ext/src/attachment-reader-hooks.test.ts`、`packages/ext/src/exa-websearch.ts`、`packages/ext/src/plugin-fanout.ts`、`packages/ext/src/plugin-host.harness.ts`、`packages/ui-mac/src/main/cloud-job-notify.ts`、`packages/ui-mac/src/main/mcp-default-deny.ts`、`packages/ui-mac/src/main/naming-migration-map.ts`、`packages/ui-mac/src/main/cloud-dispatch-gate.cases.ts`、`packages/ui-mac/src/engine-adapter/connection-budget.engine.cases.ts`、`packages/ui-mac/src/renderer/automations/schedule-refusal-copy.ts`、`packages/ui-mac/src/renderer/codepuppy-ui/artifact-workbench/workbench-state.ts`、`packages/ui-mac/src/renderer/codepuppy-ui/ext-trust-watcher.tsx`。
     - 权威与门的登记（kill-switch 闸搬家的指针、`cloud-connector-credential-per-request` 退役、PAGE-MAP 去掉 `#cloud-connector`、读入表随文件增删，单元 4 加 `cloud-native-tools.engine.cases.ts`）：`.claude/rules/adrs/ADR-046-web-tools-two-legs-account-routing.md`、`.claude/rules/adrs/ADR-047-opencode2-engine-generation.md`、`docs/design/PAGE-MAP.md`、`.gate-tests`。
 45. 2026-12-03 · 单元 4 · **引擎适配器采样夹具重采。** 本分支改了 schema 与 util（`fixture-identity.test.ts` 读 `packages/**` 去掉 ext / ui-mac / codepuppy-* 的摘要），按门前清理重跑采样器，`packages/ui-mac/src/engine-adapter/fixtures/` 整目录重写；读这些夹具的 15 份适配器测试全绿。
+46. 2026-12-04 · 合并 `origin/alpha` · **合入 #1898。** 合并提交 `03f40af0e9`（第二父 `57ce9be16a`）。本文件冲突处保留 `## #1897` 与 `## #1898` 两节。17 份引擎适配器夹具先取 `origin/alpha` 一侧，R1 修正后再跑采样器重采（偏离 45 同一条门前清理）。合并带进的 `docs/runbooks/model-catalog-updates.md` 归 #1898 节（第 9 条偏离），本节不改它。
+47. 2026-12-04 · R1 Major 1 · **生图落盘时再核一次项目边界。** 失败码 `output-path-outside-project`，`next: "none"`。残余：若在下载期间把目标父目录换成指向外部的符号链接，`.part` 会短暂写到外部；最终改名前的核验拒绝改名，下载器随后删除 `.part`，用例断言外部目录最后为空。彻底消除需要按目录句柄写入，本片不做。
+48. 2026-12-04 · R1 · **第 3 条不改。** 编排器裁决拒绝第 3 条，`video-understanding.ts` 的结构保持单元 2、3 的样子。
+49. 2026-12-04 · R1 Major 2 · **连接身份取 `post`。** server.ts 对同一个 sidecar 的 `receive` 与 `attach` 传同一个 `postCodePuppy`，所以用它作连接身份，执行面以 WeakMap 存放（连接断开后可回收）。连接参数是必填，没有可以退回的共享默认键。
+50. 2026-12-04 · R1 Major 4 · **回执沿用 `codepuppy.cloud.run-admission`，`missing` 也算结案。** 派单写的 `codepuppy.cloud.run.ack` 就是已有的三态回执，不新增消息。`admitted` 与 `missing` 都从磁盘清单去掉：两台引擎共用同一个引擎库，`missing` 表示会话已不在，与偏离 18 的内存语义一致。`elsewhere` 留着，下次启动再交。单元 2 写的「`cloud-run-tracker.ts` 不改」与偏离 17 的「`cloud-run-tracker.test.ts` 不改」自此失效。交出回流（`ready`）从 `cloud-ipc.ts` 的 `afterRunSaved` 移进 tracker，先落盘再推。`cloud-save-run` IPC 那条路改调 `tracker.awaitAdmission`，行为不变。清单不按账户分区：会话在本机引擎库里，与登录身份无关。
+51. 2026-12-04 · R1 Major 5 · **本机判出的识图失败也走 `CloudToolFailureV1`。** 平台或桥给的失败原样抛出，桥失败的码与 `callCloud` 一致（`cloud-bridge-timeout` / `cloud-bridge-unavailable`）。解不开图、回答没有正文、发送抛错这几类没有平台失败体：以失败类为 code、`next: "none"`；未登录用 `NOT_AUTHENTICATED`。
+52. 2026-12-04 · R1 Major 6 · **第 2 层读全部第一方包的 `SKILL.md`，唯一例外按上下文去掉。** 范围同偏离 39，不只 core-skills。逐条核实后只有 `from codepuppy_office import` 一种写法不算工具（Office 技能让脚本导入的 Python 模块；它不是配置键或环境变量）。同名写成「调用它」仍会被点名。第 3 层是 `CLOUD_RUN_RETURN_TEMPLATE`。
+53. 2026-12-04 · R1 Major 7 · **改默认值，不改调用方。** 生产调用方（`codepuppy-cloud-jobs.ts`、原生生图）不传 `fetchImpl`，改默认值就覆盖了两条路；事件流没有注入口，直接用 `mainOutboundFetch`。组合根未安装传输时它就是全局 `fetch`，原有用例不受影响。
 
 可选项（不在本片）：
 

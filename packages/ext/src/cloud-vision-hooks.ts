@@ -38,11 +38,11 @@ import {
   transcribeEntry,
   describeEntry,
   visionCacheKey,
-  visionFailureBlock,
   VisionSession,
   safeDelimiters,
   visionToolRefusedText,
   type VisionImageEntry,
+  type VisionOutcome,
 } from "./cloud-vision"
 import { contextText, renderTemplate, renderWrapper, TOOL_TEXT, VIDEO_OCR_ID, VIDEO_FRAME_NOTE_ID, VIDEO_FRAME_OFFLINE_ID, VISION_SYSTEM_NOTE_ID, VISION_SYSTEM_NOTE_OFFLINE_ID } from "./context-injection"
 import { cloudToolError, NOT_AUTHENTICATED } from "./cloud-tools"
@@ -289,7 +289,9 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
     /**
      * #1897:原生识图工具 `cloud_vision`。`image` 只认本会话里出现过的图(附件编号 / 文件名 / Read 读过的路径 / 视频画面
      * frameId)或 base64 本体 —— 不从路径读盘(读盘的权限判定归 Read,见 cloud-vision.ts 文件头)。同一张图同一个问题
-     * 只出网一次(登记簿与插件存储的转写缓存)。未登录 ⇒ CloudToolFailureV1 `not-authenticated`;平台拒绝 ⇒ 登记过的失败块。
+     * 只出网一次(登记簿与插件存储的转写缓存)。失败一律抛 CloudToolFailureV1(与其它云工具同一形:第一行指引 + 失败体):
+     * 未登录 ⇒ `not-authenticated`;平台拒绝(402 额度、审核、限流…)⇒ 平台给的 code / next / request_id 原样;本机判出的
+     * (解不开图、回答没有正文)⇒ 以失败类为 code。登记过的失败块只给自动转写(context 钩子)用。
      */
     tool(): ToolInfo {
       return {
@@ -317,7 +319,7 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
             const image = await compressForVision(Buffer.from(ref, "base64"), { maxBytes: VISION_IMAGE_MAX_BYTES })
             const outcome = await describeImage({ send: access.send, image, question, signal: context.signal })
             context.signal.throwIfAborted()
-            if (!outcome.ok) throw new Error({ message: visionFailureBlock("image", outcome.kind) })
+            if (!outcome.ok) throw visionToolError(outcome)
             return { content: outcome.text, metadata: { model: outcome.model } }
           }
           const frame = session.frameReference(ref, deps.directory)
@@ -347,7 +349,7 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
                 inspected: outcome.ok,
                 ...(!outcome.ok ? { reason: "The existing vision question failed." } : {}),
               })
-          if (!outcome.ok) throw new Error({ message: visionFailureBlock(frame?.frameId ?? entry.label, outcome.kind), metadata: frameMetadata })
+          if (!outcome.ok) throw visionToolError(outcome, frameMetadata)
           await persistTranscript(session, entry, question)
           return { content: outcome.text, metadata: { model: CLOUD_VISION_MODEL, ...frameMetadata } }
         },
@@ -362,3 +364,10 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
 }
 
 export type CloudVisionHooks = ReturnType<typeof createCloudVisionHooks>
+
+/** 模型显式调 `cloud_vision` 失败:平台 / 桥给的 CloudToolFailureV1 原样;本机判出的没有平台失败体,以失败类为 code。 */
+function visionToolError(outcome: Extract<VisionOutcome, { ok: false }>, metadata?: Record<string, unknown>): Error {
+  if (outcome.failure) return cloudToolError(outcome.failure, metadata)
+  if (outcome.kind === "not-logged-in") return cloudToolError(NOT_AUTHENTICATED, metadata)
+  return cloudToolError({ ok: false, code: outcome.kind, message: outcome.detail, next: "none" }, metadata)
+}

@@ -573,4 +573,41 @@ describe("#1897 原生 cloud_vision(模型追问)", () => {
     expect(String((missing as { message: string }).message)).toContain('no image in this session matches "nope.png"')
     expect(requests).toHaveLength(0)
   })
+
+  // R1 Major 5:模型显式追问时,平台的拒绝要以 CloudToolFailureV1 原样到它手里(code / next / request_id 都在),
+  // 不能被换成登记过的失败块 —— 那一句只给自动转写。
+  test("402 额度不足 ⇒ 抛 CloudToolFailureV1 原样(code / next / request_id),第一行指向 cloud_account_status;不是失败块", async () => {
+    const h = hooks()
+    await seen(h, "ses_n3")
+    const failure = { ok: false as const, code: "account_allowance_exhausted", message: "no allowance left", retryable: false, request_id: "req_9", next: "cloud_account_status" as const }
+    mainOverride = () => ({ ok: false, status: 402, failure })
+    const refused = await h.tool().execute({ image: "1", question: "这是什么?" }, ctx("ses_n3")).then(() => undefined, (error: unknown) => error)
+    const message = (refused as { message: string }).message
+    const [guidance, body] = message.split("\n")
+    expect(guidance).toContain("cloud_account_status")
+    expect(JSON.parse(body!)).toEqual(failure)
+    expect(message).not.toContain("〔")
+    expect((refused as { metadata?: Record<string, unknown> }).metadata).toMatchObject({ codepuppyCloudFailure: failure })
+  })
+
+  test("平台故障(502 provider_unavailable)⇒ 平台的 code 原样、next none;连不上桥 ⇒ cloud-bridge-unavailable", async () => {
+    const h = hooks()
+    await seen(h, "ses_n4")
+    reply = () => ({ status: 502, body: { error: { message: "upstream 503", code: "provider_unavailable", retryable: true } } })
+    const failed = await h.tool().execute({ image: "1", question: "颜色?" }, ctx("ses_n4")).then(() => undefined, (error: unknown) => error)
+    const [, body] = (failed as { message: string }).message.split("\n")
+    expect(JSON.parse(body!)).toMatchObject({ ok: false, code: "provider_unavailable", next: "none" })
+    expect(requests).toHaveLength(1)
+
+    const offline = createCloudVisionHooks({
+      directory: root,
+      seesImages: async () => true,
+      isVideoFrames: async () => false,
+      bridge: { cloudAccess: () => ({ state: "ready" }), cloudCall: async () => ({ ok: false, reason: "unavailable", detail: "sidecar bridge closed" }) } as never,
+    })
+    await seen(offline, "ses_n5")
+    const unreachable = await offline.tool().execute({ image: "1" }, ctx("ses_n5")).then(() => undefined, (error: unknown) => error)
+    const [, unreachableBody] = (unreachable as { message: string }).message.split("\n")
+    expect(JSON.parse(unreachableBody!)).toEqual({ ok: false, code: "cloud-bridge-unavailable", message: "sidecar bridge closed", next: "none" })
+  })
 })

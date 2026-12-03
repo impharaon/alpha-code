@@ -103,8 +103,43 @@ export function resolveProjectOutput(directory: string, relative: string): strin
   return target
 }
 
+/**
+ * 写盘那一刻再核一次(AC-10、D-18):远端生图要等几十秒,这期间项目里的某一级目录可能被换成指向项目外的符号链接。
+ * 目标最深的已存在祖先的实路径必须仍在项目根的实路径之内,目标本身不是符号链接。`mkdir` 之前、下载写 `.part` 之前、
+ * 改名落最终名之前各核一次;不成立就具名拒绝,不写任何东西。
+ */
+const lstatOrNull = (file: string) => {
+  try {
+    return fs.lstatSync(file)
+  } catch {
+    return null
+  }
+}
+export function stillInsideProject(directory: string, target: string): boolean {
+  try {
+    const root = fs.realpathSync(directory)
+    let probe = path.dirname(target)
+    // lstat 而不是 existsSync:悬空的符号链接也算「存在」,交给下面的 realpath 去拒(它解析不出就判出界)。
+    while (!lstatOrNull(probe)) {
+      const parent = path.dirname(probe)
+      if (parent === probe) return false
+      probe = parent
+    }
+    const real = fs.realpathSync(probe)
+    if (real !== root && !real.startsWith(root + path.sep)) return false
+  } catch {
+    return false
+  }
+  return lstatOrNull(target)?.isSymbolicLink() !== true
+}
+
 export function createCloudNativeTools(deps: CloudNativeDeps) {
-  const inflight = new Map<number, AbortController>()
+  /**
+   * 在途调用按「连接 + 请求号」记:交互 / 自动化两台 sidecar 各有自己从 1 起的请求号,
+   * 只按号记会让一台的 cancel(1) 打断另一台的 1 号调用。连接对象由宿主给(hub-view 用该连接的 post),
+   * 连接断开后随 WeakMap 一起回收。
+   */
+  const inflight = new WeakMap<object, Map<number, AbortController>>()
   // 平台拒绝的 HTTP 状态只随桥回复给 ext(识图钩子按它分类),不进模型可见的失败体。
   const statusOf = new WeakMap<CloudToolFailureV1, number>()
 
@@ -153,8 +188,16 @@ export function createCloudNativeTools(deps: CloudNativeDeps) {
     const artifact = generated.artifacts[0]!
     const target = output ?? deps.runArtifactPath(call.directory, artifact.id, "image.png")
     if (!target) return failure("output-path-unavailable", "the project has no writable .codepuppy directory")
+    const escaped = () => failure("output-path-outside-project", "the destination left the session project while the image was being generated; nothing was written", "none")
+    if (!stillInsideProject(call.directory, target)) return escaped()
     fs.mkdirSync(path.dirname(target), { recursive: true })
+    if (!stillInsideProject(call.directory, target)) return escaped()
+    let movedOut = false
     const outcome = await deps.download({ artifact, targetPath: target, signal }, ({ partPath, targetPath }) => {
+      if (!stillInsideProject(call.directory, targetPath)) {
+        movedOut = true
+        return { ok: false, error: "staging-changed", detail: "the destination left the session project" }
+      }
       try {
         fs.renameSync(partPath, targetPath)
         return { ok: true }
@@ -162,6 +205,7 @@ export function createCloudNativeTools(deps: CloudNativeDeps) {
         return { ok: false, error: "disk", detail: error instanceof Error ? error.message : String(error) }
       }
     })
+    if (movedOut) return escaped()
     if (!outcome.ok) return failure(outcome.error, `the generated image could not be saved: ${outcome.error}`)
     return { saved_path: outcome.path, width: generated.width, height: generated.height, sha256: outcome.sha256 }
   }
@@ -238,9 +282,11 @@ export function createCloudNativeTools(deps: CloudNativeDeps) {
   }
 
   return {
-    async call(request: CloudCallRequest): Promise<CloudCallReply> {
+    async call(request: CloudCallRequest, connection: object): Promise<CloudCallReply> {
       const ctrl = new AbortController()
-      inflight.set(request.id, ctrl)
+      let calls = inflight.get(connection)
+      if (!calls) inflight.set(connection, (calls = new Map()))
+      calls.set(request.id, ctrl)
       try {
         const output = await run(request, ctrl.signal)
         if (failed(output)) {
@@ -252,11 +298,11 @@ export function createCloudNativeTools(deps: CloudNativeDeps) {
         deps.log(`cloud-native-tools: ${request.tool} threw: ${error instanceof Error ? error.name : "error"}`)
         return { type: "codepuppy.cloud.call.reply", id: request.id, ok: false, failure: failure("cloud_failed", "the cloud call failed in the app") }
       } finally {
-        inflight.delete(request.id)
+        if (calls.get(request.id) === ctrl) calls.delete(request.id)
       }
     },
-    cancel(id: number) {
-      inflight.get(id)?.abort()
+    cancel(id: number, connection: object) {
+      inflight.get(connection)?.get(id)?.abort()
     },
   }
 }

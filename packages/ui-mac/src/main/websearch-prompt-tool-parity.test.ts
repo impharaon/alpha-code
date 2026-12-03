@@ -56,7 +56,8 @@ import { credentialLayout, readCredentialTable } from "./codepuppy-secret-files"
 //     名单若取 `TOOL_TEXT` 的键,一个写了说明却没注册的工具看不出来。撤掉 plugin.ts 的原生注册即红。
 //     身份文件里「云工具就绪」那一行列出的名单 == 工具表里在场的原生云工具减去本轮被拒的(kill-switch 下的 `cloud_web_search`)。
 //   · **A2 文字与权限键**:生产写出的身份文件、`TOOL_TEXT`、注入的 2.x 规则(顶层与各 agent)、随包种子里每份第一方
-//     `SKILL.md` 都不得出现 `RETIRED_MODEL_IDENTIFIERS`(云 MCP 时代的模型可见名)与 `RETIRED_PERMISSION_KEYS`(作为规则动作或技能里的键)。
+//     `SKILL.md` 都不得出现 `RETIRED_MODEL_IDENTIFIERS`(云 MCP 时代的模型可见名)与 `RETIRED_PERMISSION_KEYS`(作为规则动作或技能里的键);
+//     且这四层(身份文件 / `TOOL_TEXT` / 技能正文 / 回流句)点名的每个 `cloud_*` / `codepuppy_*` 都必须在 A1 那张真工具表里。
 // 云那一行看的是主进程的云能力就绪态(`cloudAccessState()`),与平台 / 自带密钥无关;本文件按 main 的调用把它作为 fork 前的输入传入。
 
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
@@ -453,6 +454,18 @@ const retiredKeysIn = (text: string) =>
 const retiredActionsIn = (rules: readonly Rule[]) =>
   rules.map((rule) => rule.action).filter((action) => (RETIRED_PERMISSION_KEYS as readonly string[]).includes(action) || (RETIRED_MODEL_IDENTIFIERS as readonly string[]).includes(action))
 
+/** 模型可见文字里点名的工具(`cloud_*` / `codepuppy_*`)。 */
+const TOOL_REFERENCE = /(?<![A-Za-z0-9_])(?:cloud|codepuppy)_[a-z0-9_]+/g
+/**
+ * 形同工具名、但逐条核实过不是工具的写法(按上下文去掉,不按名字放行 —— 同一个名字被写成「调用它」仍会被点名):
+ *   · `from codepuppy_office import` —— Office 技能让脚本导入的 Python 模块(office-excel.test.ts 真导入它);
+ *     它不是配置键、不是环境变量,也不是模型可调的工具。
+ */
+const NOT_TOOL_FORMS: readonly RegExp[] = [/from codepuppy_office import/g]
+const toolReferencesIn = (text: string) => [
+  ...new Set([...NOT_TOOL_FORMS.reduce((rest, form) => rest.replace(form, ""), text).matchAll(TOOL_REFERENCE)].map((match) => match[0])),
+]
+
 /** 随包种子里每个第一方包的每份 `SKILL.md`(从提交进库的 ZIP 逐字节核验后解出,与安装同一条读法)。 */
 async function seedSkillTexts(): Promise<Array<[string, string]>> {
   const resources = path.resolve(import.meta.dir, "../../resources")
@@ -516,5 +529,49 @@ describe("A2 · 文字与权限键:模型可见文字、2.x 规则与第一方�
       for (const key of retiredKeysIn(text)) found.push(`${file}: key ${key}`)
     }
     expect(found).toEqual([])
+  })
+
+  // R1 Major 6:只查退役名拦不住「写了一个从没注册过的工具名」。四层感知里每一个被点名的 `cloud_*` / `codepuppy_*`
+  // 都必须是 ext 真实例化的那张工具表里的一个。
+  test("先证明判官不瞎:「call cloud_nonexistent」被点名;Python 导入的那一种写法不算,写成「调用它」仍算", () => {
+    const registered = new Set(["cloud_status"])
+    const unknown = (text: string) => toolReferencesIn(text).filter((name) => !registered.has(name))
+    expect(unknown("call cloud_nonexistent, then cloud_status")).toEqual(["cloud_nonexistent"])
+    expect(unknown("from codepuppy_office import OfficeExcel")).toEqual([])
+    expect(unknown("call codepuppy_office to recalculate")).toEqual(["codepuppy_office"])
+    expect(unknown("CODEPUPPY_CLOUD_MCP_URL and codepuppy-identity.md")).toEqual([])
+  })
+
+  test("四层感知点名的每个工具都已实例化:身份文件(各账户态)、TOOL_TEXT、第一方技能正文、回流句", async () => {
+    publishMainBootstrap({ userData })
+    const directory = path.join(tmp, "project")
+    fs.mkdirSync(directory, { recursive: true })
+    const registered = await registeredTools(directory)
+    const tiers: Record<string, Array<[string, string]>> = { identity: [], tool_text: [], skills: [], return: [] }
+    for (const [label, arrange, access] of [
+      ["登出", givenLoggedOut, "logged-out"],
+      ["登录", givenLoggedIn, "ready"],
+      ["续期", givenLoggedIn, "recovering"],
+      ["kill-switch", () => (givenLoggedIn(), void (process.env.CODEPUPPY_WEBSEARCH_DISABLE = "1")), "ready"],
+    ] as const) {
+      userData = fs.mkdtempSync(path.join(tmp, "ud-"))
+      delete process.env.CODEPUPPY_WEBSEARCH_DISABLE
+      arrange()
+      tiers.identity!.push([`identity/${label}`, observe(inject(access), access).identity])
+    }
+    for (const [tool, text] of Object.entries(TOOL_TEXT)) {
+      tiers.tool_text!.push([`TOOL_TEXT.${tool}.description`, text.description])
+      for (const [arg, desc] of Object.entries(text.args)) tiers.tool_text!.push([`TOOL_TEXT.${tool}.args.${arg}`, desc])
+    }
+    tiers.skills = await seedSkillTexts()
+    tiers.return!.push(["CLOUD_RUN_RETURN_TEMPLATE", CLOUD_RUN_RETURN_TEMPLATE])
+
+    const unknown: string[] = []
+    for (const [tier, texts] of Object.entries(tiers)) {
+      const named = texts.flatMap(([, text]) => toolReferencesIn(text))
+      expect(named.length, `${tier} 一个工具都没点名 —— 判官读错了文字`).toBeGreaterThan(0)
+      for (const [where, text] of texts) for (const name of toolReferencesIn(text)) if (!registered.has(name)) unknown.push(`${where}: ${name}`)
+    }
+    expect(unknown).toEqual([])
   })
 })

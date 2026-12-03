@@ -97,14 +97,16 @@ const tools = createCloudNativeTools({
 
 let project = ""
 let seq = 0
-const call = (tool: CloudCallTool, input: unknown) =>
-  tools.call({
-    type: "codepuppy.cloud.call",
-    id: ++seq,
-    tool,
-    input,
-    call: { directory: project, sessionID: "ses_1", agent: "build", callID: "call_1", messageID: "msg_1" },
-  } satisfies CloudCallRequest)
+/** 一条 sidecar 连接;宿主(hub-view)用该连接的 post 作身份。 */
+const connection = {}
+const request = (tool: CloudCallTool, input: unknown, id: number): CloudCallRequest => ({
+  type: "codepuppy.cloud.call",
+  id,
+  tool,
+  input,
+  call: { directory: project, sessionID: "ses_1", agent: "build", callID: "call_1", messageID: "msg_1" },
+})
+const call = (tool: CloudCallTool, input: unknown) => tools.call(request(tool, input, ++seq), connection)
 const listFiles = (root: string): string[] =>
   fs.existsSync(root)
     ? fs.readdirSync(root, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? listFiles(path.join(root, entry.name)) : [path.join(root, entry.name)]))
@@ -182,11 +184,41 @@ describe("AC-02 N2 — cancelling the tool call aborts the main-process request"
     const id = seq + 1
     const pending = call("cloud_web_search", { query: "slow" })
     await Bun.sleep(5)
-    tools.cancel(id)
+    tools.cancel(id, connection)
     const reply = await Promise.race([pending, Bun.sleep(2_000).then(() => "hung" as const)])
     expect(reply).not.toBe("hung")
     expect((reply as { ok: boolean }).ok).toBe(false)
     expect(aborted).toBe(true)
+  })
+
+  test("two sidecars each with an id 1 call in flight: cancelling one connection's id 1 leaves the other's running", async () => {
+    // 交互 / 自动化两台 sidecar 的请求号各自从 1 起;只按号记的在途表会让一台的取消打断另一台。
+    const aborted: string[] = []
+    const release: Array<() => void> = []
+    routes[`POST ${PLATFORM}/v1/tools/web_search`] = (incoming) => {
+      // 请求体已被上面的 fetchImpl 读进 wire;按到达顺序取它的 query。
+      const query = (wire.at(-1)?.body as { query: string }).query
+      return new Promise<Response>((resolve, reject) => {
+        incoming.signal.addEventListener("abort", () => {
+          aborted.push(query)
+          reject(incoming.signal.reason)
+        })
+        release.push(() => resolve(Response.json({ query, provider: "tavily", results: [] })))
+      })
+    }
+    const interactive = {}
+    const automation = {}
+    const first = tools.call(request("cloud_web_search", { query: "interactive" }, 1), interactive)
+    const second = tools.call(request("cloud_web_search", { query: "automation" }, 1), automation)
+    await Bun.sleep(5)
+    tools.cancel(1, interactive)
+    const cancelled = await Promise.race([first, Bun.sleep(2_000).then(() => "hung" as const)])
+    expect(cancelled).toMatchObject({ id: 1, ok: false })
+    expect(aborted).toEqual(["interactive"])
+    for (const resolve of release) resolve()
+    const kept = await Promise.race([second, Bun.sleep(2_000).then(() => "hung" as const)])
+    expect(kept).toMatchObject({ id: 1, ok: true, output: { query: "automation" } })
+    expect(aborted).toEqual(["interactive"])
   })
 })
 
@@ -209,6 +241,41 @@ describe("AC-10 N3 — the generated image lands verified, atomically, inside th
       expect(await call("cloud_image_generate", { prompt: "a cat", output_path })).toMatchObject({ ok: false, failure: { code: "output-path-outside-project" } })
     expect(wire).toEqual([])
     expect(fs.readdirSync(outside)).toEqual([])
+  })
+
+  // R1 Major 1(AC-10、D-18):远端生图要等几十秒,出界检查只在请求前做一次不够 —— 等待期间项目里的目录可以被换成指向项目外的链接。
+  const swapForOutsideLink = (outside: string) => {
+    fs.rmSync(path.join(project, "assets"), { recursive: true, force: true })
+    fs.symlinkSync(outside, path.join(project, "assets"))
+  }
+  test("R1 Major 1: the folder is swapped for an outside symlink during the generate request ⇒ refused before any byte is fetched or written", async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-native-outside-"))
+    roots.push(outside)
+    fs.mkdirSync(path.join(project, "assets"))
+    routes[`POST ${PLATFORM}/v1/tools/image_generate`] = () => {
+      swapForOutsideLink(outside)
+      return Response.json(imageResult())
+    }
+    expect(await call("cloud_image_generate", { prompt: "a cat", output_path: "assets/cat.png" })).toMatchObject({ ok: false, failure: { code: "output-path-outside-project", next: "none" } })
+    expect(fs.readdirSync(outside)).toEqual([])
+    expect(wire.map((item) => item.url)).toEqual([`${PLATFORM}/v1/tools/image_generate`])
+  })
+
+  test("R1 Major 1: the folder is swapped while the bytes download ⇒ refused at the final rename; no image and no temporary file is left outside", async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-native-outside-"))
+    roots.push(outside)
+    fs.mkdirSync(path.join(project, "assets"))
+    routes[`GET ${CLOUD}/v1/cloud/artifacts/${ARTIFACT_ID}/content`] = () => {
+      swapForOutsideLink(outside)
+      return new Response(PNG, { headers: { "content-type": "image/png" } })
+    }
+    expect(await call("cloud_image_generate", { prompt: "a cat", output_path: "assets/cat.png" })).toMatchObject({ ok: false, failure: { code: "output-path-outside-project" } })
+    expect(fs.readdirSync(outside)).toEqual([])
+  })
+
+  test("R1 Major 1 control: the same folder left alone ⇒ the image lands", async () => {
+    fs.mkdirSync(path.join(project, "assets"))
+    expect(await call("cloud_image_generate", { prompt: "a cat", output_path: "assets/cat.png" })).toMatchObject({ ok: true, output: { sha256: PNG_SHA } })
   })
 
   test("a digest mismatch leaves neither the target nor a temporary file", async () => {

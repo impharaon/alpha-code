@@ -863,7 +863,13 @@ describe("#1897 cloud bridge on the sidecar host", () => {
     target.receive({ type: "codepuppy.cloud.run-admission", directory: run.directory, runId, status }, () => {}, async () => ({ error: "unavailable" }) as never, (() => {}) as never)
 
   test("a run is pushed until admitted or missing; elsewhere keeps it for the next attach", async () => {
-    const target = host(await world("cloud-runs"), { call: async () => { throw new Error("unused") }, cancel: () => {}, access: () => ({ state: "ready", host: "cloud.test" }) })
+    const settled: string[] = []
+    const target = host(await world("cloud-runs"), {
+      call: async () => { throw new Error("unused") },
+      cancel: () => {},
+      access: () => ({ state: "ready", host: "cloud.test" }),
+      admissionSettled: (directory, runId) => void settled.push(`${directory}:${runId}`),
+    })
     let sent: CodePuppySidecarOutbound[] = []
     let detach = target.attach((message) => void sent.push(message))
     expect(sent).toContainEqual({ type: "codepuppy.cloud.access", state: "ready", host: "cloud.test" })
@@ -874,10 +880,21 @@ describe("#1897 cloud bridge on the sidecar host", () => {
     expect(admit(target, "job_7", "admitted")).toBe(true)
     admit(target, "job_8", "missing")
     admit(target, "job_9", "elsewhere")
+    // main 的待会话受理清单只因 admitted / missing 去掉;elsewhere 留着,退出重开后再交。
+    expect(settled).toEqual([`${run.directory}:job_7`, `${run.directory}:job_8`])
     detach("exit")
     sent = []
     detach = target.attach((message) => void sent.push(message))
     expect(runs(sent).map((message) => (message as { run: { runId: string } }).run.runId)).toEqual(["job_9"])
+    detach("exit")
+  })
+
+  test("a run handed over before any sidecar attaches (replayed at start) is pushed on the first attach", async () => {
+    const target = host(await world("cloud-replay"), { call: async () => { throw new Error("unused") }, cancel: () => {}, access: () => ({ state: "ready" }), admissionSettled: () => {} })
+    target.cloudRunReady(run)
+    const sent: CodePuppySidecarOutbound[] = []
+    const detach = target.attach((message) => void sent.push(message))
+    expect(runs(sent)).toEqual([{ type: "codepuppy.cloud.run-ready", run }])
     detach("exit")
   })
 
@@ -891,6 +908,7 @@ describe("#1897 cloud bridge on the sidecar host", () => {
       },
       cancel: () => {},
       access: () => ({ state: "ready" }),
+      admissionSettled: () => {},
     })
     const posted: unknown[] = []
     const request = { type: "codepuppy.cloud.call", id: 4, tool: "cloud_web_search", input: { query: "q" }, call: { directory: run.directory, sessionID: "ses_1", agent: "build", callID: "call_1", messageID: "msg_1" } }
@@ -906,5 +924,28 @@ describe("#1897 cloud bridge on the sidecar host", () => {
       { type: "codepuppy.cloud.call.reply", id: 4, ok: false, failure: { ok: false, code: "not-authenticated", message: "the cloud is not available in this host", next: "codepuppy_access" } },
       { type: "codepuppy.cloud.access", id: 5, state: "logged-out" },
     ])
+  })
+
+  test("call and cancel carry the connection they arrived on: two sidecars' id 1 stay two different calls", async () => {
+    // 交互 / 自动化两台 sidecar 的请求号各自从 1 起;执行面靠宿主给的连接身份区分它们(cloud-native-tools 的在途表)。
+    const seen: Array<{ op: "call" | "cancel"; id: number; connection: object }> = []
+    const target = host(await world("cloud-connections"), {
+      call: (request, connection) => {
+        seen.push({ op: "call", id: request.id, connection })
+        return new Promise(() => {})
+      },
+      cancel: (id, connection) => void seen.push({ op: "cancel", id, connection }),
+      access: () => ({ state: "ready" }),
+      admissionSettled: () => {},
+    })
+    const interactive = (_message: CodePuppySidecarOutbound) => {}
+    const automation = (_message: CodePuppySidecarOutbound) => {}
+    const request = { type: "codepuppy.cloud.call", id: 1, tool: "cloud_web_search", input: { query: "q" }, call: { directory: run.directory, sessionID: "ses_1", agent: "build", callID: "call_1", messageID: "msg_1" } }
+    for (const post of [interactive, automation]) target.receive(request, post, async () => ({ error: "unavailable" }) as never, (() => {}) as never)
+    target.receive({ type: "codepuppy.cloud.call.cancel", id: 1 }, interactive, async () => ({ error: "unavailable" }) as never, (() => {}) as never)
+    expect(seen.map(({ op, id }) => `${op}:${id}`)).toEqual(["call:1", "call:1", "cancel:1"])
+    expect(seen[0]!.connection).toBe(interactive)
+    expect(seen[1]!.connection).toBe(automation)
+    expect(seen[2]!.connection).toBe(interactive)
   })
 })

@@ -121,7 +121,7 @@ beforeAll(async () => {
     const inbound = parseCloudInbound(message)
     if (inbound?.type !== "codepuppy.cloud.call") return post(message)
     mainCalls.push({ tool: inbound.tool })
-    void mainTools.call(inbound).then((reply: CloudCallReply) => {
+    void mainTools.call(inbound, port).then((reply: CloudCallReply) => {
       for (const listener of listeners) listener({ data: reply })
     })
   }

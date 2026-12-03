@@ -6,6 +6,7 @@ mock.module("./codepuppy-auth", () => ({ getAccessToken: () => "sse-route-sentin
 mock.module("./logging", () => ({ getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {} }) }))
 mock.module("./codepuppy-contract-health", () => ({ reportContractFailure: () => {} }))
 const { subscribeCloudJobEvents } = await import("./codepuppy-cloud-events")
+const { setMainOutboundFetch } = await import("./main-outbound")
 
 test("bounded SSE reconnect takes the new endpoint and the original nonnumeric Last-Event-ID", async () => {
   // Payload provenance: the pinned platform producer status fixture; event names/id grammar from
@@ -140,3 +141,25 @@ for (const status of [403, 410])
       server.stop(true)
     }
   })
+
+// R1 Major 7(#1898):事件流与 main 其它出网同一条传输(全路径代理继承);组合根装了它,SSE 就不得绕过去用裸全局 fetch。
+test("the event stream goes through main's outbound transport", async () => {
+  const { server, hits } = cloudHost(sse(`id:evt_1\nevent:job.completed\ndata:${JSON.stringify(await producer("cloud-job-status"))}\n\n`), json({}))
+  const through: string[] = []
+  setMainOutboundFetch(((input, init) => {
+    through.push(new URL(String(input instanceof Request ? input.url : input)).pathname)
+    return fetch(input, init)
+  }) as typeof fetch)
+  let stop = () => {}
+  try {
+    const watched = await watch(2_000, (seen) => seen.some((event) => event.event === "job.completed"))
+    stop = watched.stop
+    expect(watched.events.map((event) => event.event)).toEqual(["job.completed"])
+    expect(hits.events).toBe(1)
+    expect(through).toEqual(["/v1/cloud/jobs/job_fixture1/events"])
+  } finally {
+    stop()
+    setMainOutboundFetch(((input, init) => fetch(input, init)) as typeof fetch)
+    server.stop(true)
+  }
+})

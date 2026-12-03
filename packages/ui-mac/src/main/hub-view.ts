@@ -521,9 +521,12 @@ export function createCodePuppySidecarHost(deps: {
   video?: (request: VideoBridgeRequest) => Promise<VideoBridgeReply>
   /** #1897:原生云工具的执行面(cloud-native-tools.ts)与云能力就绪态;缺席(测试宿主)⇒ 答 not-authenticated / logged-out。 */
   cloud?: {
-    call(request: CloudCallRequest): Promise<CloudCallReply>
-    cancel(id: number): void
+    /** connection = 发起这次调用的那条 sidecar 连接(其 post);取消只作用于同一连接上的同号调用。 */
+    call(request: CloudCallRequest, connection: object): Promise<CloudCallReply>
+    cancel(id: number, connection: object): void
     access(): { state: CloudAccessStateV1; host?: string }
+    /** 一台引擎答复了一次回流(admitted / missing):main 从待会话受理清单里去掉它,退出重开后不再重交。 */
+    admissionSettled(directory: string, runId: string): void
   }
   videoDisconnected?:()=>Promise<void>
   view: HubViewService
@@ -575,11 +578,11 @@ export function createCodePuppySidecarHost(deps: {
           reply(post, { type: "codepuppy.cloud.call.reply", id: inbound.id, ok: false, failure: { ok: false, code: "not-authenticated", message: "the cloud is not available in this host", next: "codepuppy_access" } })
           return true
         }
-        cloud.call(inbound).then((value) => reply(post, value))
+        cloud.call(inbound, post).then((value) => reply(post, value))
         return true
       }
       if (inbound.type === "codepuppy.cloud.call.cancel") {
-        deps.cloud?.cancel(inbound.id)
+        deps.cloud?.cancel(inbound.id, post)
         return true
       }
       if (inbound.type === "codepuppy.cloud.access.get") {
@@ -589,7 +592,10 @@ export function createCodePuppySidecarHost(deps: {
       if (inbound.type === "codepuppy.cloud.run-admission") {
         // 交互 / 自动化两台引擎都收到推送,各有自己的一份待投:本台投进了、或本台有该目录却没有这个会话 ⇒ 删本台这份;
         // 本台没有该目录的 Location ⇒ 留着,下次接上时再推。
-        if (inbound.status !== "elsewhere") cloudRuns.delete(`${inbound.directory}\0${inbound.runId}`)
+        if (inbound.status !== "elsewhere") {
+          cloudRuns.delete(`${inbound.directory}\0${inbound.runId}`)
+          deps.cloud?.admissionSettled(inbound.directory, inbound.runId)
+        }
         return true
       }
       if(inbound.type === "codepuppy.video.understand") {

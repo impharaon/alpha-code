@@ -31,6 +31,7 @@ import { resolve } from "node:path"
 import { governedMcpEvidence, type GovernedCloudMcp } from "../../../plugin/src/alpha-cloud-authority"
 import type { ToolAuthority, ToolIdentity, ToolLocation } from "../../../schema/src/tool-identity"
 import { registeredByMcpLayer } from "../../../schema/src/codepuppy-tool-policy"
+import { CLOUD_SERVICE_ORIGIN, isCloudNativeTool } from "../../../schema/src/codepuppy-cloud-tools"
 import { declaredFirstPartyBinding } from "../../../core/src/mcp/codepuppy-first-party-mcp"
 import { bundledPluginTools, type BundledPluginTools } from "./bundled-plugin"
 import { canonicalJsonDigest } from "./store"
@@ -137,6 +138,8 @@ export interface IdentityInput {
   readonly documentPythonEnvironment?: DocumentPythonEnvironment
   readonly launchers?: LauncherEnvironment
   readonly officeMcpManifest?: string
+  /** #1897: the cloud host main last pushed with the cloud access state; absent ⇒ the native cloud tools carry no location. */
+  readonly cloudHost?: () => string | undefined
 }
 
 export function mcpLocation(entry: McpEntry | undefined): ToolLocation | undefined {
@@ -238,6 +241,20 @@ export function toolFacts(tool: RegisteredTool, input: IdentityInput): ToolFacts
       location: { kind: "local" },
     }
   const own = input.bundled?.tools.has(technicalId) ? input.bundled : undefined
+  // #1897 (D-11, ADR-041 amendment): a native cloud tool is minted only when the bundled manifest (SHA-verified) lists it
+  // AND it is on CLOUD_NATIVE_TOOLS. A third-party plugin with the same name has no `own` and stays not-asserted.
+  if (own && isCloudNativeTool(technicalId)) {
+    const host = input.cloudHost?.()
+    return {
+      technicalId,
+      permission,
+      identity: { source: "plugin", origin: CLOUD_SERVICE_ORIGIN, name: technicalId },
+      authority: { kind: "codepuppy-cloud", bindingId: CLOUD_NATIVE_BINDING_ID, evidenceDigest: APP_CLOUD_NATIVE_BINDING_DIGEST },
+      bindingDigest: APP_CLOUD_NATIVE_BINDING_DIGEST,
+      ...(host ? { location: { kind: "remote", host } } : {}),
+      readable: `codepuppy:${technicalId}`,
+    }
+  }
   return {
     technicalId,
     permission,
@@ -266,6 +283,13 @@ export function codeModeFacts(): ToolFacts {
  * survive version upgrades (§5). Same value v1 used.
  */
 export const APP_BUILTIN_BINDING_DIGEST = canonicalJsonDigest({ kind: "codepuppy-app-builtin" })
+
+/**
+ * #1897: the native cloud tools ship with the application and call one service; like builtins they carry a constant
+ * binding, so a user's choice for the cloud class or a cloud tool survives version upgrades (design §6 rejected option 4).
+ */
+export const APP_CLOUD_NATIVE_BINDING_DIGEST = canonicalJsonDigest({ kind: "codepuppy-app-cloud-native" })
+export const CLOUD_NATIVE_BINDING_ID = "native:codepuppy-cloud"
 
 /** The extension's module file: the bundle at runtime (`dist/plugin.js`), this source file under test. */
 export function extModulePath(moduleUrl: string): string {

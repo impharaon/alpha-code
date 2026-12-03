@@ -30,6 +30,13 @@ export const CONTRACT_ROOTS: ReadonlyArray<{ name: string; file: string; pointer
     "WebFetchResultV1",
     "VisionResultV1",
     "DecideResultV1",
+    // #1897: the native cloud tools send these from main (strict, desktop-produced) and read the sync image result.
+    "WebSearchRequestV1",
+    "WebFetchRequestV1",
+    "VisionRequestV1",
+    "DecideRequestV1",
+    "ImageGenerationInputV1",
+    "ImageGenerationResultV1",
   ].map((name) => ({ name, file: "alpha-platform/contracts/v1/alpha-wire-contracts.schema.json", pointer: name })),
   ...["VideoUnderstandingInputV1", "VideoModelsV1", "VideoUnderstandingResultV1", "VideoJobResultV1"].map((name) => ({
     name,

@@ -1,7 +1,7 @@
 ---
 id: PLAN-desktop-cloud-standardization
 title: 桌面端云能力标准化 实施计划
-summary: alpha-code 的桌面端云能力标准化实施切片。#1895 合入两份契约锁文件、分级解码与生成类型，建立主进程八域网关底座，并退役随包办公技能与 codepuppy_register 工具；#1896 把平台模型目录从 ModelCatalogV3 单路径硬切到 V4，真实窗口与输出上限进引擎，插件不再越过剩余窗口余量；跨仓规格与设计只给链接。
+summary: alpha-code 的桌面端云能力标准化实施切片。#1895 合入两份契约锁文件、分级解码与生成类型，建立主进程八域网关底座，并退役随包办公技能与 codepuppy_register 工具；#1896 把平台模型目录从 ModelCatalogV3 单路径硬切到 V4，真实窗口与输出上限进引擎，插件不再越过剩余窗口余量；#1897 把桌面云能力从云 MCP 切到 10 个原生 cloud_* 插件工具与主进程 HTTP，退役云连接器并加上四层感知对齐门；跨仓规格与设计只给链接。
 kind: plan
 status: active
 spec: impharaon/alpha-work:SPEC-desktop-cloud-standardization
@@ -339,7 +339,7 @@ last_reviewed: 2026-12-03
   - [ADR-037](../../../.claude/rules/adrs/ADR-037-engine-generation-switch-is-its-own-change.md)、[ADR-041](../../../.claude/rules/adrs/ADR-041-tool-identity-ledger.md)、[ADR-046](../../../.claude/rules/adrs/ADR-046-web-tools-two-legs-account-routing.md)、[ADR-048](../../../.claude/rules/adrs/ADR-048-upstream-updates-never-regress-codepuppy-authority.md)。
   - 钉点：`impharaon/alpha-platform@f54a3ee2ed91c8260670e4da7121fc47b3735afd`（同步生图路由、`art_tool_` 产物、`/mcp` 工具表含 `image_generate`）；`impharaon/codepuppy-plugins@a72457f538fe556aa8890ab54a4705b99e1b89e7`（Tier 2 技能、`cloud-tasks` 删 `cloud:image`）。
   - 实现起点：`alpha-code@f80be5b8fb`。
-- 核对：（待单元 1 首个提交前由编排器填写）
+- 核对：计划 `b4a08ac419` · orchestrator (agy) · pass
 
 本节只安排本仓的顺序与证明，契约与失败边界以所链设计为准。**不在本切片**：
 
@@ -393,17 +393,17 @@ last_reviewed: 2026-12-03
 
 | 文件 | 改什么 |
 | --- | --- |
-| `packages/codepuppy-contracts-consumer/alpha-platform.lock.json`、`scripts/vendor-codepuppy-contracts.ts`、`vendor/alpha-platform/**`、`src/types.generated.ts`（重生） | 改钉 `f54a3ee…`。锁内变化只有 9 个文件：`alpha-wire-contracts.schema.json`、`artifact-descriptor.schema.json`、`cloud-pipeline-registry.json`、`cloud-pipelines.schema.json`、4 份 `fixtures/invalid/cloud-input-image-*.json`、`video-understanding.schema.json`、`mcp-legacy-tools-list.json`（新增 `image_generate`）。 |
+| `packages/codepuppy-contracts-consumer/alpha-platform.lock.json`、`packages/codepuppy-contracts-consumer/scripts/vendor-codepuppy-contracts.ts`、`vendor/alpha-platform/**`、`packages/codepuppy-contracts-consumer/src/types.generated.ts`（重生）、`packages/codepuppy-contracts-consumer/scripts/generate-contract-types.ts`、`packages/codepuppy-contracts-consumer/src/decode.ts`、`packages/codepuppy-contracts-consumer/src/types.ts`、`packages/codepuppy-contracts-consumer/src/contracts.test.ts` | 改钉 `f54a3ee…`（偏离 10）。锁内变化只有 9 个文件：`alpha-wire-contracts.schema.json`、`artifact-descriptor.schema.json`、`cloud-pipeline-registry.json`、`cloud-pipelines.schema.json`、4 份 `fixtures/invalid/cloud-input-image-*.json`、`video-understanding.schema.json`、`mcp-legacy-tools-list.json`（新增 `image_generate`）。 |
 | `packages/codepuppy-contracts-consumer/src/contract-tiers.ts` | `ImageGenerationResultV1` 进 Postel 集，与其余同步工具结果同级；输入 `ImageGenerationInputV1` 由本仓生产，留严格集。 |
-| `packages/ui-mac/resources/first-party-plugins.lock.json` 与种子 ZIP | 用 `bun scripts/sync-preinstall-seed.ts --release <tag>` 换到从 `a72457f` 构建的发布。**依赖**：该发布尚不存在（最新 `v2026.12.02.2` 落后一个提交），见风险 1。 |
+| `packages/ui-mac/resources/first-party-plugins.lock.json`、`packages/ui-mac/resources/catalog-v2/preinstall-seed.json` 与种子 ZIP（`packages/ui-mac/resources/catalog-v2/packages/package.core-skills-1be87330f65e369289e8c431463d0bc18da91bb8ce98a6fd4e38e991f35c9784.zip`） | 用 `bun scripts/sync-preinstall-seed.ts --release <tag>` 换到从 `a72457f` 构建的发布。**依赖**：该发布尚不存在（最新 `v2026.12.02.2` 落后一个提交），见风险 1。 |
 | `packages/schema/src/codepuppy-cloud-tools.ts`（新） | `CLOUD_NATIVE_TOOLS`、`CLOUD_READ_ONLY_TOOLS`、`CLOUD_SERVICE_ORIGIN`、`CloudOperation`、`isCloudFacadeTool`、`cloudFacadeOperationName`、`RETIRED_MODEL_IDENTIFIERS`、`RETIRED_PERMISSION_KEYS`、`CloudToolFailureV1`、`CloudImageGenerate{Input,Result}V1`，逐字照设计 §4 第 6、8、9 项。文件名合 ADR-043 谓词。 |
-| `packages/schema/src/codepuppy-tool-policy.ts:138-166` | `classifyTool` 的 plugin 分支：`codepuppy-cloud` 权威 ⇒ `"codepuppy-cloud"`，其余仍为 `"plugin"`（`#1578 AC5`）。 |
+| `packages/schema/src/codepuppy-tool-policy.ts`（`:138-166`） | `classifyTool` 的 plugin 分支：`codepuppy-cloud` 权威 ⇒ `"codepuppy-cloud"`，其余仍为 `"plugin"`（`#1578 AC5`）。 |
 | `packages/ext/src/policy/identity.ts`（`:240` 附近） | 只在 `own`（随包清单 SHA 已核验）存在且 `CLOUD_NATIVE_TOOLS` 含 `technicalId` 时铸造：`origin: CLOUD_SERVICE_ORIGIN`、`codepuppy-cloud` 权威、`bindingId: "native:codepuppy-cloud"`、`APP_CLOUD_NATIVE_BINDING_DIGEST`、`readable: codepuppy:<name>`。`location` 取主进程推送的云主机（单元 2），未到时省略，显示「位置未知」（ADR-041 §4）。第三方插件同名工具拿不到 `own`，仍为 `not-asserted`。 |
-| `packages/ext/src/plugin.ts:580-582`、`packages/ext/src/policy/catalog.ts:72`、`packages/ui-mac/src/main/codepuppy-config-injection.ts:334,385,417,433,460` | 只读放行：`plugin:codepuppy-cloud:<CLOUD_READ_ONLY_TOOLS>`，以及与 `HUB_READ_ACTIONS` 同形的 `plugin:*:codepuppy_access`。付费工具不加。 |
+| `packages/ext/src/hub-tools.ts`、`packages/ext/src/plugin.ts`（`:580-582`）、`packages/ext/src/policy/catalog.ts`（`:72`）、`packages/ui-mac/src/main/codepuppy-config-injection.ts`（`:334,385,417,433,460`） | 只读放行：`plugin:codepuppy-cloud:<CLOUD_READ_ONLY_TOOLS>`，以及与 `HUB_READ_ACTIONS` 同形的 `plugin:*:codepuppy_access`。付费工具不加。 |
 | `.claude/rules/adrs/ADR-041-tool-identity-ledger.md`（`:41`、`:51-54`） | 带日期的修订段：新增「随包清单 SHA 核验 + `CLOUD_NATIVE_TOOLS` 命中」原生铸造路径，MCP 绑定铸造路径不变。不新增 source 或 authority kind，不回填历史。 |
 | `.claude/rules/adrs/ADR-055-cloud-native-tools-generation-switch.md`（新）、`.claude/rules/DECISIONS.md` | ADR-037 决策 2 第 3 条要求的独立决策：桌面云能力从云 MCP 切到原生插件工具加主进程 HTTP；附本节的能力清点与入口枚举；反向变红证据指向 PR。DECISIONS 补一行。 |
 | `docs/specs/desktop-cloud-standardization/plan.md`（frontmatter `summary`）、`docs/README.md` | 补 #1897 的一句摘要并重生索引（见偏离 1）。 |
-| `packages/schema/test/codepuppy-cloud-tools.test.ts`（新）、`packages/ext/src/policy/{identity,resolver}.test.ts`、`packages/ext/src/policy/register-policy.test.ts` | 判据 I1–I4、P1–P3。 |
+| `packages/schema/test/codepuppy-cloud-tools.test.ts`（新）、`packages/ext/src/policy/identity.test.ts`、`packages/ext/src/policy/cloud-native-policy.test.ts`（新） | 判据 I1–I4、P3（P1、P2 见偏离 8）。 |
 
 **单元 2 — 云能力就绪态、主进程原生云 RPC 与 ext 工具注册（AC-02、AC-08、AC-10）**
 
@@ -528,6 +528,11 @@ last_reviewed: 2026-12-03
 5. 2026-12-03 · PLAN · **bootstrap 的 `cloudMcp` 字段保留不写。** 上游 `core/src/mcp/client.ts` 编译依赖该可选字段，不改上游文件（风险 5）。
 6. 2026-12-03 · PLAN · **新立 ADR-055，不就地修 ADR-046。** 代际切换按 ADR-037 要一条独立 ADR；ADR-046 只加指针（风险 4）。DECISIONS 现缺 ADR-054 一行，属观察项，不在本片补。
 7. 2026-12-03 · PLAN · **云主机经推送消息给 ext。** 原生工具的 `location` 主机与就绪态同一条 `codepuppy.cloud.access` 推送，不扩 bootstrap。主机缺席时省略 `location`。
+8. 2026-12-03 · 单元 1 · **P1、P2 移到单元 2 的真引擎宿主。** 原写在 `register-policy.test.ts`；只读放行是否生效要看工具真注册进插件宿主之后的规则求值，原生工具在单元 2 才注册。改为在 `hub-read-approval-verified.engine.cases.ts`（带随包清单的真引擎，三档）加原生云工具的用例。单元 1 落 `cloud-native-policy.test.ts`：类默认、只读名单精确到云服务来源、P3 无人值守判定。
+9. 2026-12-03 · 单元 1 · **只读名单一处定义。** `packages/ext/src/hub-tools.ts` 新增 `TIER_READ_ONLY_RESOURCES` / `isTierReadOnlyTool`（随包助手查找 / 状态 + `codepuppy_access` + 云状态查询），`plugin.ts`、`policy/catalog.ts`、`codepuppy-config-injection.ts` 都读它，不各写一份。两个自动化档的档位伪动作改为 `{ "*": "ask", ...只读豁免 }`，无人值守判定不读它（P3）。
+10. 2026-12-03 · 单元 1 · **契约补 5 条请求与生图结果。** `WebSearchRequestV1`、`WebFetchRequestV1`、`VisionRequestV1`、`DecideRequestV1`、`ImageGenerationInputV1` 进严格集（桌面产出，发送前校验）；`ImageGenerationResultV1` 进 Postel 集；生成根同步。平台未发布生图结果样例，`contract-tiers.test.ts` 用生产方严格 schema 先判通过的最小值，同其余四个同步工具结果。
+11. 2026-12-03 · 单元 1 · **云 MCP 远端名钉扎随钉版。** `/mcp` 新增 `image_generate`（只给外部 Harness）；`cloud-remote-names-pin.test.ts` 改为十一个名字，双向等式排除它（桌面云 MCP 认不出即拒，fail-closed）。该文件在单元 3 随云 MCP 一起处置。
+12. 2026-12-03 · 单元 1 · **种子用本地发布目录同步。** `bun scripts/sync-preinstall-seed.ts --from-dir <release v2026.12.03.1>`，与 `--release v2026.12.03.1` 产出同一份锁与 `preinstall-seed.json`（编排器已核对）。
 
 可选项（不在本片）：
 

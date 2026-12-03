@@ -66,6 +66,13 @@ const REFS: Record<ContractName, string> = {
   WebFetchResultV1: "alpha-wire-contracts.schema.json#/$defs/WebFetchResultV1",
   VisionResultV1: "alpha-wire-contracts.schema.json#/$defs/VisionResultV1",
   DecideResultV1: "alpha-wire-contracts.schema.json#/$defs/DecideResultV1",
+  // #1897: native cloud tool requests (desktop-produced, strict) and the sync image result (Postel).
+  WebSearchRequestV1: "alpha-wire-contracts.schema.json#/$defs/WebSearchRequestV1",
+  WebFetchRequestV1: "alpha-wire-contracts.schema.json#/$defs/WebFetchRequestV1",
+  VisionRequestV1: "alpha-wire-contracts.schema.json#/$defs/VisionRequestV1",
+  DecideRequestV1: "alpha-wire-contracts.schema.json#/$defs/DecideRequestV1",
+  ImageGenerationInputV1: "alpha-wire-contracts.schema.json#/$defs/ImageGenerationInputV1",
+  ImageGenerationResultV1: "alpha-wire-contracts.schema.json#/$defs/ImageGenerationResultV1",
   AccountSummaryV1: accountSummarySchema.$id,
   ChatArchiveTurnRequestV1: chatArchiveTurnRequestSchema.$id,
   ChatArchiveTurnResponseV1: chatArchiveTurnResponseSchema.$id,

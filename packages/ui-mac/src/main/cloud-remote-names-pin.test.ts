@@ -23,7 +23,7 @@ const DESKTOP_REMOTE_NAMES = [
 const notInPlatform = (names: readonly string[]) => names.filter((name) => !CLOUD_MCP_TOOLS.includes(name))
 
 describe("#1568 AC4 云 MCP 远端名跨仓钉扎", () => {
-  test("vendored 平台清单:十个只说动作的名字,不带服务前缀", () => {
+  test("vendored 平台清单:十一个只说动作的名字,不带服务前缀", () => {
     expect([...CLOUD_MCP_TOOLS]).toEqual([
       "dispatch",
       "status",
@@ -34,6 +34,7 @@ describe("#1568 AC4 云 MCP 远端名跨仓钉扎", () => {
       "web_fetch",
       "vision",
       "decide",
+      "image_generate",
       "account_status",
     ])
   })
@@ -45,7 +46,9 @@ describe("#1568 AC4 云 MCP 远端名跨仓钉扎", () => {
   // ext 运行期「确定属于云 server 却一个远端名都对不上 ⇒ 拒绝」(cloud-contract-hook.ts)依赖这两张表合起来是全集:
   // 平台新增一个工具而桌面没跟,这里先红,而不是在用户会话里把那个新工具拒掉。
   test("ext 的契约表 ∪ 无契约表 == 平台公开工具清单(双向)", () => {
-    expect([...CLOUD_CONTRACT_REMOTE_TOOLS, ...CLOUD_UNVALIDATED_REMOTE_TOOLS].sort()).toEqual([...CLOUD_MCP_TOOLS].sort())
+    // #1897:`/mcp` 的 `image_generate` 只给外部 Harness;桌面走原生 `cloud_image_generate`,云 MCP 认不出它就拒(fail-closed)。
+    const desktopMcp = CLOUD_MCP_TOOLS.filter((name) => name !== "image_generate")
+    expect([...CLOUD_CONTRACT_REMOTE_TOOLS, ...CLOUD_UNVALIDATED_REMOTE_TOOLS].sort()).toEqual([...desktopMcp].sort())
   })
 
   test("判据看得见漂移:改名前的 cloud_* 远端名不在平台清单里", () => {

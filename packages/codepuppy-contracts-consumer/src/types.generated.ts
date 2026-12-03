@@ -158,6 +158,15 @@ export type ArtifactDescriptorV1 = {
     turn?: string
     originLocator?: string
     generationSummary?: string
+  }) | ({
+    producer: "tool"
+    tool: "image_generate"
+    kind?: string
+    step?: string
+    createdAt?: string
+    turn?: string
+    originLocator?: string
+    generationSummary?: string
   })
 }
 
@@ -458,6 +467,27 @@ export type CloudJobStatusV1 = {
   error: string | null
 }
 
+export type DecideRequestV1 = {
+  state: string | unknown[] | Record<string, unknown>
+  questions: Record<string, ({
+    type: "noul"
+    instructions: string | unknown[] | Record<string, unknown>
+    criteria?: {
+      true?: string | unknown[] | Record<string, unknown>
+      false?: string | unknown[] | Record<string, unknown>
+    }
+  }) | ({
+    type: "choice"
+    instructions: string | unknown[] | Record<string, unknown>
+    criteria: Record<string, (string | unknown[] | Record<string, unknown>) | null>
+  }) | ({
+    type: "score"
+    instructions: string | unknown[] | Record<string, unknown>
+    criteria: (string | unknown[] | Record<string, unknown>)[]
+  })>
+  model?: "jev"
+}
+
 export type DecideResultV1 = {
   model: "jev"
   answers: Record<string, ({
@@ -479,6 +509,22 @@ export type DecideResultV1 = {
     input_tokens: number
     output_tokens: number
   }
+}
+
+export type ImageGenerationInputV1 = {
+  prompt: string
+}
+
+export type ImageGenerationResultV1 = {
+  provider: "openai"
+  model: "gpt-image-2.5-flare"
+  width: 1024
+  height: 1024
+  image_count: 1
+  reservation_id: string
+  input_tokens: number
+  output_tokens: number
+  artifacts: ArtifactDescriptorV1[]
 }
 
 export type LedgerPageV1 = {
@@ -712,6 +758,14 @@ export type VideoUnderstandingResultV1 = {
   text: string
 }
 
+export type VisionRequestV1 = {
+  image: string
+  mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+  question?: string
+  model?: "qwen" | "gemini"
+  fallback_on_refusal?: boolean
+}
+
 export type VisionResultV1 = {
   text: string
   model: "qwen" | "gemini"
@@ -722,11 +776,20 @@ export type VisionResultV1 = {
   }
 }
 
+export type WebFetchRequestV1 = {
+  url: string
+}
+
 export type WebFetchResultV1 = {
   url: string
   status: number
   content_type: string
   content: string
+}
+
+export type WebSearchRequestV1 = {
+  query: string
+  max_results?: number
 }
 
 export type WebSearchResultV1 = {

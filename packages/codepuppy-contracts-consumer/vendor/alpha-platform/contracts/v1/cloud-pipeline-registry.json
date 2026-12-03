@@ -43,21 +43,6 @@
         }
       }
     },
-    "image-generation": {
-      "tier": 1,
-      "hold_usd": 0.3,
-      "input": {
-        "prompt": {
-          "type": "string",
-          "required": true,
-          "minChars": 1,
-          "maxChars": 4000,
-          "enum": null,
-          "default": null,
-          "desc": "Required description, 1–4000 characters; OpenAI gpt-image-2.5-flare, medium, one 1024×1024 PNG; actual text/image tokens billed, US$0.30 hold; delivery failure may still incur cost"
-        }
-      }
-    },
     "research": {
       "tier": 1,
       "hold_usd": null,

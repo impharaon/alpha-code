@@ -153,8 +153,9 @@ export function classifyTool(subject: {
       if (subject.authority.kind === "codepuppy-cloud") return "codepuppy-cloud"
       return subject.authority.kind === "codepuppy-bundled" ? "codepuppy-bundled" : "third-party-mcp"
     case "plugin":
-      // #1578 AC5:随包扩展插件的自有工具即使带 codepuppy-bundled authority,也保留插件来源与插件的权限默认。
-      return "plugin"
+      // #1897(D-11):原生云工具只在随包清单核验 + CLOUD_NATIVE_TOOLS 命中时铸 codepuppy-cloud,归云类。
+      // #1578 AC5:随包扩展插件的其余自有工具即使带 codepuppy-bundled authority,也保留插件来源与插件的权限默认。
+      return subject.authority.kind === "codepuppy-cloud" ? "codepuppy-cloud" : "plugin"
     default:
       return undefined
   }

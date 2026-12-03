@@ -20,6 +20,8 @@ import {
   packageToolCall,
   packageToolRule,
   toolFacts,
+  APP_CLOUD_NATIVE_BINDING_DIGEST,
+  CLOUD_NATIVE_BINDING_ID,
   type IdentityInput,
 } from "./identity"
 import { displaySnapshot } from "./display"
@@ -28,6 +30,8 @@ import { resolveToolPolicy } from "./resolver"
 import { expandFirstPartyCommand } from "../../../core/src/mcp/codepuppy-first-party-mcp"
 import type { LauncherEnvironment } from "../../../util/src/codepuppy-connector-launch"
 import { canonicalToolIdentity } from "../../../schema/src/tool-identity"
+import { CLOUD_SERVICE_ORIGIN } from "../../../schema/src/codepuppy-cloud-tools"
+import { classifyTool } from "../../../schema/src/codepuppy-tool-policy"
 
 isolate()
 const core = path.resolve(import.meta.dir, "../../../core")
@@ -393,4 +397,44 @@ test("external write scope preserves read and deny while asking for an unapprove
   expect(event.effect).toBe("ask")
   await evaluateDirectoryWrite(event, async () => ({ revision: 3, targets: [{ absolute: targets[0]!.absolute, outcome: "no-fence", realDirectory: targets[0]!.directory, kind: "directory" as const }] }))
   expect(event.effect).toBe("ask")
+})
+
+describe("#1897 I2 native cloud tools (D-11, ADR-041 amendment)", () => {
+  const digest = `sha256:${"c".repeat(64)}`
+  const bundled = {
+    authority: { kind: "codepuppy-bundled" as const, bindingId: "plugin:ext", evidenceDigest: digest },
+    tools: new Set(["cloud_dispatch", "cloud_status", "codepuppy_reload"]),
+    readable: new Map([["codepuppy_reload", "codepuppy:reload"]]),
+  }
+  const plugin = (name: string) => ({ id: name, name }) as never
+
+  test("listed in the verified manifest and on CLOUD_NATIVE_TOOLS ⇒ the native cloud identity and authority", () => {
+    const facts = toolFacts(plugin("cloud_dispatch"), base({ bundled, early: new Set(), cloudHost: () => "cloud.codepuppy.test" }))
+    expect(facts.identity).toEqual({ source: "plugin", origin: CLOUD_SERVICE_ORIGIN, name: "cloud_dispatch" })
+    expect(facts.authority).toEqual({ kind: "codepuppy-cloud", bindingId: CLOUD_NATIVE_BINDING_ID, evidenceDigest: APP_CLOUD_NATIVE_BINDING_DIGEST })
+    expect(facts.bindingDigest).toBe(APP_CLOUD_NATIVE_BINDING_DIGEST)
+    expect(facts.location).toEqual({ kind: "remote", host: "cloud.codepuppy.test" })
+    expect(facts.readable).toBe("codepuppy:cloud_dispatch")
+    expect(classifyTool(facts)).toBe("codepuppy-cloud")
+  })
+
+  test("no pushed host yet ⇒ no location (shown as unknown), identity unchanged", () => {
+    const facts = toolFacts(plugin("cloud_status"), base({ bundled, early: new Set() }))
+    expect(facts.location).toBeUndefined()
+    expect(facts.authority.kind).toBe("codepuppy-cloud")
+  })
+
+  test("a third-party plugin with the same name has no verified manifest entry ⇒ not-asserted, plugin class", () => {
+    const facts = toolFacts(plugin("cloud_dispatch"), base({ bundled: undefined, early: new Set() }))
+    expect(facts.authority).toEqual({ kind: "not-asserted" })
+    expect(facts.identity.origin).toBe("")
+    expect(classifyTool(facts)).toBe("plugin")
+  })
+
+  test("another bundled tool keeps codepuppy-bundled and the plugin class (#1578 AC5)", () => {
+    const facts = toolFacts(plugin("codepuppy_reload"), base({ bundled, early: new Set() }))
+    expect(facts.authority.kind).toBe("codepuppy-bundled")
+    expect(facts.identity.origin).toBe(base().extOrigin)
+    expect(classifyTool(facts)).toBe("plugin")
+  })
 })

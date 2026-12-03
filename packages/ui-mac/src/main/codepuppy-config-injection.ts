@@ -42,7 +42,7 @@ import type { ChannelName } from "./catalog-channels"
 
 import { publishProviderAllowList } from "../../../ext/src/provider-allow"
 import { disabledPackageComponents, engineModelsPath, explicitConfigPath } from "./engine-config-inputs"
-import { HUB_READ_ACTIONS } from "../../../ext/src/hub-tools"
+import { TIER_READ_ONLY_RESOURCES } from "../../../ext/src/hub-tools"
 
 // Inject alpha-code's customizations into opencode via OPENCODE_CONFIG_CONTENT. This env var is
 // MERGED with the user's global/project config — it does NOT replace it (opencode config.ts
@@ -201,6 +201,13 @@ function governanceFloor(extPluginPath: string | undefined, ecosystemInherit: bo
  * 把「动作 → 效果 | { 资源模式: 效果 }」的有序表展开成 2.x 的 `Permission.Ruleset`(有序数组,求值取最后一条命中)。
  * 动作名一律用 2.x 的工具名(`shell` / `subagent`,不是 v1 的 `bash` / `task`;I9)。
  */
+/**
+ * #1897(AC-09,D-11):交互档里不问的只读工具(随包助手的查找 / 状态、`codepuppy_access`、免费的云状态查询),名单唯一权威在
+ * ext `hub-tools.ts`。`readOnlyAllow` 写成身份轴动作,`readOnlyTier` 写在档位伪动作上;付费云工具不在其列。
+ */
+const readOnlyAllow = TIER_READ_ONLY_RESOURCES.map((resource): [string, "allow"] => [resource, "allow"])
+const readOnlyTier = Object.fromEntries(TIER_READ_ONLY_RESOURCES.map((resource) => [resource, "allow" as const]))
+
 function rules(table: Array<[string, PermissionRule["effect"] | Record<string, PermissionRule["effect"]>]>): PermissionRule[] {
   return table.flatMap(([action, value]) =>
     typeof value === "string"
@@ -331,7 +338,8 @@ export function injectCodePuppyConfig(
           mode: "primary",
           system: CODEPUPPY_AGENT_TEXT[AUTOMATION_DEFAULTS.agent].prompt,
           permissions: rules([
-            ["tool-policy-default", "ask"],
+            // #1897:只读工具的档位豁免照写;无人值守判定读的是类默认,不读档位豁免(只读档仍拒,P3)。
+            ["tool-policy-default", { "*": "ask", ...readOnlyTier }],
             ["read", { "*": "allow", "*.env*": "deny" }],
             ["glob", "allow"],
             ["grep", "allow"],
@@ -382,9 +390,10 @@ export function injectCodePuppyConfig(
             ["mcp:*", "ask"],
             ["plugin:*", "ask"],
             // BR-01 / BR-10(SPEC-plugin-helper-and-hub v5):助手的只读查找与状态工具不问;安装仍每档都问(hubInstallAsk)。
-            ...HUB_READ_ACTIONS.map((name): [string, "allow"] => [`plugin:*:${name}`, "allow"]),
-            // 同一条免审批也写在档位伪动作上(只点这两只的名):上一版留下的「始终允许」记录换绑之后不会让它们回到询问(catalog.ts)。
-            ["tool-policy-default", Object.fromEntries(HUB_READ_ACTIONS.map((name) => [`plugin:*:${name}`, "allow" as const]))],
+            // #1897(AC-09):`codepuppy_access` 与免费的云状态查询同一张名单;付费云工具仍每次询问。
+            ...readOnlyAllow,
+            // 同一条免审批也写在档位伪动作上(只点这几只的名):上一版留下的「始终允许」记录换绑之后不会让它们回到询问(catalog.ts)。
+            ["tool-policy-default", readOnlyTier],
           ]),
         },
       }
@@ -414,14 +423,14 @@ export function injectCodePuppyConfig(
         hidden: true,
         mode: "primary",
         permissions: rules([
-          ["tool-policy-default", { "*": "allow", ...Object.fromEntries(HUB_READ_ACTIONS.map((name) => [`plugin:*:${name}`, "allow" as const])) }],
+          ["tool-policy-default", { "*": "allow", ...readOnlyTier }],
           ["external_directory", "allow"],
           ["read", "allow"],
           ["question", "allow"],
           ["plan_enter", "allow"],
           ["websearch", "allow"],
           ["doom_loop", "ask"],
-          ...HUB_READ_ACTIONS.map((name): [string, "allow"] => [`plugin:*:${name}`, "allow"]),
+          ...readOnlyAllow,
         ]),
       },
       [ASK_AGENT]: {
@@ -430,7 +439,7 @@ export function injectCodePuppyConfig(
         mode: "primary",
         permissions: rules([
           // BR-01 / BR-10(SPEC-plugin-helper-and-hub v5):助手的只读查找与状态工具不问;安装仍每档都问(hubInstallAsk)。
-          ["tool-policy-default", { "*": "ask", ...Object.fromEntries(HUB_READ_ACTIONS.map((name) => [`plugin:*:${name}`, "allow" as const])) }],
+          ["tool-policy-default", { "*": "ask", ...readOnlyTier }],
           ["question", "allow"],
           ["plan_enter", "allow"],
           // 与另外三个 alpha agent 同形:显式写 websearch allow(defaults 的 `*` 本来就 allow,求值结果不变),
@@ -457,7 +466,7 @@ export function injectCodePuppyConfig(
           mode: "primary",
           system: CODEPUPPY_AGENT_TEXT[AUTOMATION_DEFAULTS.agentStandard].prompt,
           permissions: rules([
-            ["tool-policy-default", "ask"],
+            ["tool-policy-default", { "*": "ask", ...readOnlyTier }],
             ["read", { "*": "allow", "*.env*": "deny" }],
             ["glob", "allow"],
             ["grep", "allow"],

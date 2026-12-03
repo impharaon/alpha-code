@@ -28,8 +28,10 @@ const UPSTREAMS = [
     // sync tool results, ModelCatalogV4 and ByokCatalogV2 catalog_version 7 (context_window + positive
     // max_output_tokens on every model). #1896: alpha-platform#652 — `GET /v1/models` serves ModelCatalogV4
     // only (root `edition`) and publishes the V3 shape as a V4 negative fixture; V3 is no longer vendored.
+    // #1897: the sync `POST /v1/tools/image_generate` result (`ImageGenerationResultV1`, one `art_tool_`
+    // artifact) and the `/mcp` tool list with `image_generate`; the async image pipeline is retired.
     repo: "impharaon/alpha-platform",
-    commit: "562d806df8a5dd24c5faccf3584001c1e5c1a7f1",
+    commit: "f54a3ee2ed91c8260670e4da7121fc47b3735afd",
     lock: "alpha-platform.lock.json",
     vendor: "vendor/alpha-platform",
     sourceEnv: "CODEPUPPY_PLATFORM_CONTRACT_SOURCE",

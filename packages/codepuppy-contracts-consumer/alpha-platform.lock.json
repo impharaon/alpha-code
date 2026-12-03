@@ -1,14 +1,14 @@
 {
   "repo": "impharaon/alpha-platform",
-  "commit": "562d806df8a5dd24c5faccf3584001c1e5c1a7f1",
+  "commit": "f54a3ee2ed91c8260670e4da7121fc47b3735afd",
   "files": [
     {
       "path": "contracts/v1/alpha-wire-contracts.schema.json",
-      "sha256": "a3e06a81364d7a835d6e9cc5a50976664900372a04282221216bafdf14eb5098"
+      "sha256": "a4db5bfc711a3f3636836c8aba401f502548df03ed80442de713a40691faabff"
     },
     {
       "path": "contracts/v1/artifact-descriptor.schema.json",
-      "sha256": "b1abf8a07d4099e726b05f0cce5bc38c655ed997ea28856435d353e50f19761b"
+      "sha256": "bd25706f37da30813fcc293382c91d9ca8ff1e2afc22d948f627d4c42c7e0a6a"
     },
     {
       "path": "contracts/v1/limits.json",
@@ -16,7 +16,7 @@
     },
     {
       "path": "contracts/v1/cloud-pipeline-registry.json",
-      "sha256": "85acba758bb6ca1cbee80321d1ac242215814204d2e868b9cda51ba2f101bf26"
+      "sha256": "b044dac8b4505345153177c0f4f8fc4a85a1ac642f56ceb0ba711e4c5901d226"
     },
     {
       "path": "contracts/config/environments.v1.json",
@@ -116,7 +116,7 @@
     },
     {
       "path": "contracts/v1/video-understanding.schema.json",
-      "sha256": "f7e20441ea3c07e681bf3003abee3655ba840cbf8f6ce76a5f29cbd88a2d6d66"
+      "sha256": "2478fa2c4bc343e6959bef5558978d63630d906d0742fe764316a12dd78a1f30"
     },
     {
       "path": "contracts/v1/fixtures/video-understanding/input.json",
@@ -176,7 +176,7 @@
     },
     {
       "path": "packages/gateway/test/fixtures/mcp-legacy-tools-list.json",
-      "sha256": "557feaf1be424ff7f33cb79fc76177dcd0acfb44c6a535cf657d13236548c992"
+      "sha256": "9b062cd5ee1067f364c559bfffda49323ff78e701265cda9232bc61409a46614"
     }
   ]
 }

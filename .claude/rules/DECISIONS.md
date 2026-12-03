@@ -50,6 +50,7 @@
 | [ADR-051](adrs/ADR-051-scheme-b-subprocess-sandbox.md) | **方案 B 子进程沙盒（四档会话权限）**：引擎进程不再自套 Seatbelt，改为派生地板默认套 `sandbox-exec -p` + 独立受围栏 FSUtil 工作进程；仅「全部批准（无沙盒）」会话白名单交互工具经主进程确认后不套；新增 1 处 L3（`core/src/environment/environment.ts`）并扩展 3 处既有接管（`tool.ts`/`shell.ts`/`adapter.ts`）；依据 owner 2026-11-30 原话「全部按照你的推荐。」 | accepted | 2026-11-30 |
 | [ADR-052](adrs/ADR-052-plugin-package-v2-and-config-4layer.md) | **单一插件包格式 v2、单一包账本与四层配置布局**（取代 ADR-019、ADR-028）：统一插件安装记录与 V2 契约，`settings.json`/`config.jsonc`/`credentials/`/`state|cache|runtimes` 四层分置，首切 R1=1A 保留加密登录/BYOK/`codepuppy.env`/DB 备份并退役 21 套旧扩展存储；依据 owner 2026-11-30 原话「全部按照你的推荐。」 | accepted | 2026-11-30 |
 | [ADR-053](adrs/ADR-053-data-sovereignty-independent-roots.md) | **数据与会话独立根主权**（取代 ADR-047 共享根后果与 R17）：按渠道独立的桌面/会话 DB/引擎配置根、一致快照一次迁移、两处最小 L3（`core/src/config/discovery.ts` 与 `core/src/plugin/internal.ts` 排除 Console）与 §9 独立保留降级边界；依据 owner 2026-11-30 原话「全部按照你的推荐。」 | accepted | 2026-11-30 |
+| [ADR-055](adrs/ADR-055-cloud-native-tools-generation-switch.md) | **桌面云能力切到原生插件工具与主进程 HTTP**（ADR-037 独立代际切换,`#1897`）：10 个 `cloud_*` 原生工具经 `hubBridge` 交主进程 `MainCloudHttpClient`,异步任务受理即进 `CloudRunTracker` 并回流会话;退役桌面 `mcp.servers["codepuppy"]`、`CODEPUPPY_MCP_TOKEN` 与云连接器行;原生铸造见 ADR-041 修订;依据 owner U-04「本机使用 接口，外部使用 mcp 的这个钉牢」与 U-05 | accepted | 2026-12-03 |
 
 > 🔒 **编号预留**:产品所有权专项(见 [GitHub Issues](https://github.com/impharaon/alpha-code/issues) 与 [Alpha Delivery](https://github.com/users/impharaon/projects/2) §5)预留的 ADR-027/ADR-028 均已于 2026-07-12 按号落笔,预留清空;新 ADR 从 ADR-032 起编号。
 

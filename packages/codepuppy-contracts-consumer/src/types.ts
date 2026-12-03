@@ -23,6 +23,12 @@ export type {
   CloudJobSseEventV1,
   CloudJobStatusV1,
   DecideResultV1,
+  DecideRequestV1,
+  ImageGenerationInputV1,
+  ImageGenerationResultV1,
+  VisionRequestV1,
+  WebFetchRequestV1,
+  WebSearchRequestV1,
   LedgerPageV1,
   ModelCatalogV4,
   UploadManifestV1,
@@ -84,6 +90,12 @@ export type ContractValues = {
   WebFetchResultV1: Gen.WebFetchResultV1
   VisionResultV1: Gen.VisionResultV1
   DecideResultV1: Gen.DecideResultV1
+  WebSearchRequestV1: Gen.WebSearchRequestV1
+  WebFetchRequestV1: Gen.WebFetchRequestV1
+  VisionRequestV1: Gen.VisionRequestV1
+  DecideRequestV1: Gen.DecideRequestV1
+  ImageGenerationInputV1: Gen.ImageGenerationInputV1
+  ImageGenerationResultV1: Gen.ImageGenerationResultV1
   AccountSummaryV1: Gen.AccountSummaryV1
   ChatArchiveTurnRequestV1: Gen.ChatArchiveTurnRequestV1
   ChatArchiveTurnResponseV1: Gen.ChatArchiveTurnResponseV1

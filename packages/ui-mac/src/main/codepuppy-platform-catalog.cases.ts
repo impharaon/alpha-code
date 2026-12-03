@@ -692,8 +692,8 @@ test("live engine Config reload adopts a cold downloaded catalog, updates limits
     const warmReload = await readEngine(warmContent)
     expect(warmReload.models.map(row => row.id)).not.toContain(removed)
     expect(warmReload.models.find(row => row.id === id)?.limit).toMatchObject({ context: 128000, output: 16000 })
-    expect(warmReload.models.find(row => row.id === id)?.capabilities.input.image).toBe(true)
-    expect(warmReload.models.find(row => row.id === next.data[1].id)?.variants.map(variant => variant.id)).toEqual(["high"])
+    expect(warmReload.models.find(row => row.id === id)?.capabilities.input).toContain("image")
+    expect(warmReload.models.find(row => row.id === next.data[1].id)?.variants.map(variant => String(variant.id))).toEqual(["high", "none"])
     expect(warmReload.settings).toMatchObject({ baseURL: "https://gateway.test/v1", apiKey: "codepuppy-platform-credential-from-request-header" })
   } finally { unpublishTestBootstrap() }
 }, 30_000)

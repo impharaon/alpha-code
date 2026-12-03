@@ -13,6 +13,7 @@ const environmentRegistry = loadEnvironments({ ...ENVIRONMENTS, environments: { 
 mock.module("./platform-config", () => ({ environmentRegistry, alphaEnvironment: () => "staging", platformLimits: LIMITS }))
 import { initCodePuppyEnvironment } from "./codepuppy-environment"
 import { setMainOutboundFetch } from "./main-outbound"
+import { fetchStub } from "../../test-component/fetch-stub"
 
 // Frozen endpoint functions have no test-only transport option. Intercept the one IO boundary;
 // every nonfixture host is refused, including compiled defaults. No real DNS/network is used.
@@ -220,11 +221,11 @@ test("relay health probes use the configured main outbound transport", async () 
   await flush()
   const outbound: string[] = []
   const previous = globalThis.fetch
-  globalThis.fetch = (async () => { throw new Error("direct egress unavailable") }) as typeof fetch
-  setMainOutboundFetch((async (input) => {
+  globalThis.fetch = fetchStub(async () => { throw new Error("direct egress unavailable") })
+  setMainOutboundFetch(fetchStub(async (input) => {
     outbound.push(String(input))
     return new Response(sample(String(input)), { headers: { "content-type": "application/json" } })
-  }) as typeof fetch)
+  }))
   try {
     configure(preferred)
     await flush()

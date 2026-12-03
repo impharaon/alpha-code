@@ -139,7 +139,7 @@ import { resetWalletSession } from "./wallet-window"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
 import { createChatArchiveUploader } from "./chat-archive-uploader"
 import { mainCloudHttp, archiveFetch, archiveSend, catalogChannelFetch } from "./main-cloud-http"
-import { setMainOutboundFetch } from "./main-outbound"
+import { setMainOutboundFetch, electronMainOutboundFetch } from "./main-outbound"
 import { upstreamProxyDecision } from "./network-egress-upstream"
 import { SIDECAR_EGRESS_NO_PROXY } from "./sidecar-env"
 import { refreshSidecarProxyEnvironment } from "./server"
@@ -185,10 +185,13 @@ function useEnvProxy() {
       const stack = http as typeof http & { setGlobalProxyFromEnv(env: NodeJS.ProcessEnv): () => void }
       restoreEnvProxy = stack.setGlobalProxyFromEnv({ ...process.env, HTTP_PROXY: decision.httpProxy || decision.allProxy || decision.httpsProxy, HTTPS_PROXY: decision.httpsProxy || decision.allProxy || decision.httpProxy, http_proxy: decision.httpProxy || decision.allProxy || decision.httpsProxy, https_proxy: decision.httpsProxy || decision.allProxy || decision.httpProxy, NO_PROXY: SIDECAR_EGRESS_NO_PROXY, no_proxy: SIDECAR_EGRESS_NO_PROXY })
       setMainOutboundFetch(((input, init) => fetch(input, init)) as typeof fetch)
-    } else setMainOutboundFetch((async (input, init) => {
-      if (decision.kind === "system") await session.defaultSession.resolveProxy(input instanceof Request ? input.url : String(input))
-      return net.fetch(input instanceof URL ? input.toString() : input, { ...init, credentials: "omit" })
-    }) as typeof fetch)
+    } else {
+      const electronFetch = electronMainOutboundFetch(net, session.defaultSession)
+      setMainOutboundFetch((async (input, init) => {
+        if (decision.kind === "system") await session.defaultSession.resolveProxy(input instanceof Request ? input.url : String(input))
+        return electronFetch(input, init)
+      }) as typeof fetch)
+    }
     if (app.isReady()) void refreshSidecarProxyEnvironment().catch(error => logger.warn("proxy propagation failed", error))
   } catch (error) { logger.warn("failed to load proxy environment", error) }
 }

@@ -306,7 +306,11 @@ export function injectCodePuppyConfig(
       // `#1667`:同一份投影,写成 2.x 的 `providers` / `policies`(`provider.use`)/ `model`(codepuppy-models.ts engineModelConfig)。
       // `policies` 写两处:显式文件那份(main 在 fork 前按同一份启动文档算)比项目配置先加载、项目里的 allow 盖不过(第一层);内联这份是第二层。
       const engine = engineModelConfig(models)
-      config.providers = engine.providers
+      // Location reload reads models from the refreshed explicit document. Keep only connection
+      // authority here: this later inline layer must never replay the startup model map.
+      config.providers = Object.fromEntries(Object.entries(engine.providers).map(([id, provider]) => [id,
+        Object.fromEntries(Object.entries(provider as Record<string, unknown>).filter(([key]) => key !== "models")),
+      ]))
       config.policies = engine.policies
       if (engine.model) config.model = engine.model
       // `#1662`:同一份放行集合交给 ext 在供应商表上再执行一次 —— 全局配置目录在显式文件之前载入,它的放行句压得过上面的策略

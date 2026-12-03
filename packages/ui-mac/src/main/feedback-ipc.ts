@@ -1,7 +1,7 @@
 import { ipcMain } from "electron"
 import type { MainCloudHttpClient, CloudRequestResult } from "./main-cloud-http-client"
 
-// alpha-web app/api/feedback/route.ts and lib/user-reports.ts own validation and limits.
+// 官网反馈端点负责校验与限额。
 export type FeedbackSubmission = { category: "ux" | "model" | "other"; body: string; contact?: string | null; sessionRef?: string | null }
 export type FeedbackSubmissionResult = CloudRequestResult<{ ok: true }>
 

@@ -23,6 +23,7 @@ import { applyWebSearchDenies, CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_I
 import { migrateEngineGlobalConfig } from "./engine-global-config"
 import { environmentFromMutableRoot } from "./codepuppy-environment"
 import { tryCodePuppyBootstrap, type CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
+import { generationBootstrap } from "./fork-bootstrap"
 import { applyPromptTakeover } from "../../../ext/src/codepuppy-prompts"
 import { factorySkillPaths } from "../../../ext/src/factory-paths"
 import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
@@ -105,10 +106,10 @@ export function writeUserEngineConfig(file: string, userConfig: string | undefin
   if (checked.status === "rejected") return { userError: checked.reason, ...(diagnostics.length ? { diagnostics } : {}) }
   const userDataPath = path.resolve(path.dirname(file), "../..")
   const installed = packageEngineDocument(userDataPath, "global", purpose)
-  const bootstrap = tryCodePuppyBootstrap()
+  const bootstrap = generationBootstrap(purpose) ?? tryCodePuppyBootstrap()
   const models = buildCodePuppyModelConfig(userDataPath, bootstrap?.paths.userData === userDataPath ? { disabled: bootstrap.switches.modelsDisabled, baseURL: bootstrap.platform.modelProxyBaseURL, defaultModel: bootstrap.platform.defaultModelOverride } : {})
-  const custom = models ? engineModelConfig(models).providers : {}
-  const projected = mergePackageEngineDocument(JSON.parse(rebased) as Record<string, unknown>, { ...installed, ...(Object.keys(custom).some(key => key !== CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID) ? { providers: custom } : {}) })
+  const custom = models ? engineModelConfig(models) : undefined
+  const projected = mergePackageEngineDocument(JSON.parse(rebased) as Record<string, unknown>, { ...installed, ...(Object.keys(custom?.providers ?? {}).some(key => key !== CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID) ? custom : {}) })
   const governancePath = layoutPaths(userDataPath).governanceMaterialized
   const governance = fs.existsSync(governancePath) ? JSON.parse(fs.readFileSync(governancePath, "utf8")).document : undefined
   const governed = isRecord(governance) ? normalize(JSON.stringify(governance)).encoded : undefined

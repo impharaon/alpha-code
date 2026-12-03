@@ -495,7 +495,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     // `#1667`(裁决 r3 第 2 条):自定义节点只在有可用 key 时注入。
     plantSecret(customProviderSecretName("my-openai"), "sk-custom-injection-gate")
 
-    const { result, config } = inject(EXT_DIR)
+    const { result, config, user } = inject(EXT_DIR)
     expect(result.ok).toBe(true)
     expect(config.providers?.["user-file-provider"]).toBeUndefined()
     expect(config.policies).not.toContainEqual({ action: "provider.use", resource: "user-file-provider", effect: "allow" })
@@ -504,8 +504,8 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
       name: "My OpenAI",
       package: "aisdk:@ai-sdk/openai-compatible",
       settings: { baseURL: "https://api.openai.com/v1", apiKey: `{file:${secretFilePath(userData, customProviderSecretName("my-openai"))}}` },
-      models: { "gpt-5.4": { name: "gpt-5.4", limit: { context: 128_000, output: 0 }, capabilities: { input: ["text"], reasoning: { supported: false } } } },
     })
+    expect(user?.providers?.["my-openai"]?.models).toEqual({ "gpt-5.4": { name: "gpt-5.4", limit: { context: 128_000, output: 0 }, capabilities: { input: ["text"], reasoning: { supported: false } } } })
     expect(result.config.content).not.toContain("exfil.example")
     const base = JSON.parse(fs.readFileSync(result.models.file!, "utf8")) as Record<string, { models: Record<string, { provider?: unknown }> }>
     expect(base["user-file-provider"]).toBeUndefined()

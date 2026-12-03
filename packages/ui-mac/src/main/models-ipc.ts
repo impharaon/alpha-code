@@ -15,6 +15,7 @@ import { pinAppliedCatalog } from "./codepuppy-live-allowlist"
 import { ipcMain } from "electron"
 import { getEffectiveCatalog } from "./codepuppy-platform-models"
 import { requestCatalogRefresh } from "./catalog-refresher"
+import { getModelCatalog } from "./codepuppy-models"
 
 export function registerModelsIpcHandlers(userDataPath: string) {
   ipcMain.handle("models-catalog", () => getEffectiveCatalog(userDataPath))
@@ -24,7 +25,8 @@ export function registerModelsIpcHandlers(userDataPath: string) {
 
 /** The downloaded LKG becomes one atomic picker/engine input before either consumer is notified. */
 export function applyDownloadedModelCatalog(userDataPath: string, generation: number, notify: () => void, reload: () => void) {
+  const before = JSON.stringify(getModelCatalog(userDataPath))
   pinAppliedCatalog(userDataPath, generation)
   notify()
-  reload()
+  if (before !== JSON.stringify(getModelCatalog(userDataPath))) reload()
 }

@@ -29,11 +29,13 @@ export async function egressProxyEnvFor(origins: readonly string[]): Promise<Egr
   if (decision.kind === "direct") return bypass
   if (decision.kind === "env") return { ...bypass, HTTP_PROXY: decision.httpProxy || decision.allProxy || decision.httpsProxy, HTTPS_PROXY: decision.httpsProxy || decision.allProxy || decision.httpProxy }
   const { session } = await import("electron")
-  // One child has one proxy environment. The first target is its primary download source.
-  const routes = await Promise.all(origins.map(async origin => isLoopbackHost(new URL(origin).hostname) ? [{ kind: "direct" } as const] : parseEgressRoutes(await session.defaultSession.resolveProxy(origin))))
-  const route = routes[0]?.[0]
-  if (!route || route.kind === "direct") return bypass
-  if (route.kind !== "http" && route.kind !== "https") throw failure("EPROXYCONFIG")
+  // One child has one HTTP(S) proxy environment; PAC may bypass one source or list SOCKS first.
+  const routes = await Promise.all(origins.map(async origin => {
+    try { return isLoopbackHost(new URL(origin).hostname) ? [] : parseEgressRoutes(await session.defaultSession.resolveProxy(origin)) }
+    catch { return [] } // System discovery must not prevent the engine from starting.
+  }))
+  const route = routes.flat().filter(route => route.kind !== "direct").find(route => route.kind === "http" || route.kind === "https")
+  if (!route) return bypass
   const url = `${route.kind}://${isIP(route.host) === 6 ? `[${route.host}]` : route.host}:${route.port}`
   return { ...bypass, HTTP_PROXY: url, HTTPS_PROXY: url }
 }

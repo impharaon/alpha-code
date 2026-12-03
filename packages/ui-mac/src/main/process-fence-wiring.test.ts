@@ -23,7 +23,8 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import { createHash } from "node:crypto"
 import * as fs from "node:fs"
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import * as http from "node:http"
 import * as net from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -31,7 +32,7 @@ import { mockElectron } from "../../test-component/electron-mock"
 import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand, type CodePuppyOfficeFormat } from "../shared/office-advisories"
 import { buildOfficeRuntime, OFFICE_READER_SAMPLE_SCRIPT } from "../../scripts/build-office-runtime"
 import { startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } from "./network-egress-proxy"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { PACKAGE_MANAGERS_DIRNAME, renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
 import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 import { installCustomMcp } from "./packages-store/custom"
 
@@ -79,7 +80,8 @@ mock.module("./codepuppy-keychain-backend", () => ({
 const { spawnLocalServer } = await import("./server")
 const { clearByokKeys, initByokKeys, storeByokKey } = await import("./codepuppy-byok-keys")
 const { creditDanglingSweepForSpawn, resetDanglingSweepLatchForTests } = await import("./dangling-sweep-latch")
-const { SIDECAR_EGRESS_NO_PROXY } = await import("./sidecar-env")
+const { SIDECAR_EGRESS_NO_PROXY, sidecarEgressProxyEnv } = await import("./sidecar-env")
+const { preferAppEnv, prepareShellProbeFence } = await import("./server")
 const { isEgressAuthorizedForSidecar, setConfiguredEgressDestinations } = await import("./network-egress-derived")
 const { writeCustomProviderTruth } = await import("./custom-provider-truth-write")
 const { __resetIgnoredConfigProvidersLogForTests } = await import("./server")
@@ -865,4 +867,170 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
     })
   })
 
+})
+
+// `#1899`: the login-shell probe child runs with the sidecar's egress proxy (a random port per launch) and, through the planner,
+// the fenced package-manager caches. A login shell echoes its environment back with `env -0`, so anything the probe harness
+// injected and the shell left unchanged came back looking like a user export: it was cached in shell-env.json and merged into
+// main. Launch 2 applied the cache synchronously and index.ts froze launch 1's (dead) proxy into Node's global agent before the
+// background refresh settled, so token exchange and the model catalog failed with ECONNREFUSED. This drives the real
+// prepareShellProbeFence (real planner, real policy proxy, real sandbox-exec) and the real preferAppEnv cached/refresh paths.
+describe.skipIf(!darwin)("#1899 login-shell probe vs the sidecar egress proxy and fenced caches", () => {
+  test("launch 1 caches neither its proxy port nor fenced cache defaults; launch 2's global agent still reaches a local server; a user's own proxy export survives", async () => {
+    const launchEnv = { ...process.env }
+    const resetEnv = (snapshot: Record<string, string | undefined>) => {
+      for (const key of Object.keys(process.env)) if (!(key in snapshot)) delete process.env[key]
+      for (const [key, value] of Object.entries(snapshot)) if (value === undefined) delete process.env[key]; else process.env[key] = value
+    }
+    const root = realpathSync(userDataPath)
+    // The environment refuses a userData that contains HOME (retired-root rule), so HOME lives beside it.
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fence-1899-home-")))
+    mkdirSync(join(home, "code-puppy"), { recursive: true })
+    const shell = join(root, "login-shell.sh")
+    // A login shell whose rc exports only the user's own proxy; everything else it prints is its inherited environment.
+    const loginShell = (marker: string) => {
+      writeFileSync(shell, `#!/bin/sh\nexport HTTPS_PROXY=http://127.0.0.1:7890 CP1899_MARKER=${marker}\nexec /usr/bin/env -0\n`)
+      chmodSync(shell, 0o755)
+    }
+    const dead = await new Promise<number>((done) => {
+      const probe = net.createServer().listen(0, "127.0.0.1", () => {
+        const { port } = probe.address() as net.AddressInfo
+        probe.close(() => done(port))
+      })
+    })
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("reached") })
+    // The harness NO_PROXY exempts 127.0.0.1 / localhost / ::1; 0.0.0.0 reaches the same local server through the agent,
+    // the way /auth/token and /v1/models reach their remote hosts.
+    const get = (url: string) => new Promise<string>((done) => {
+      http.get(url, (response) => {
+        let body = ""
+        response.on("data", (chunk) => (body += chunk))
+        response.on("end", () => done(`${response.statusCode} ${body}`))
+      }).on("error", (error: NodeJS.ErrnoException) => done(`ERR ${error.code}`))
+    })
+    let restoreAgent: (() => void) | undefined
+    try {
+      for (const key of ["CODEPUPPY_GLOBAL_DIR", "CODEPUPPY_ENV_BASE_DIR", "CODEPUPPY_OPENCODE_HOME", "OPENCODE_CONFIG_DIR", "BUN_INSTALL", "CP1899_MARKER"]) delete process.env[key]
+      process.env.HOME = home
+      process.env.CODEPUPPY_USER_WORKSPACE_DIR = join(home, "code-puppy")
+      __resetCodePuppyEnvironmentForTests()
+      const environment = initCodePuppyEnvironment({ userDataPath, isPackaged: false, channel: "dev", appDataDir: join(root, "appData"), homeDir: home })
+      writeWorkspaceTruth(layoutPaths(environment.userDataPath).workspaces, [], { ...fs, writeLayerFile })
+      const probe = await prepareShellProbeFence()
+      const live = Number(new URL(probe.env.HTTPS_PROXY!).port)
+      expect(probe.env).toMatchObject(sidecarEgressProxyEnv(live))
+      process.env.SHELL = shell
+      const cachePath = layoutPaths(userDataPath).shellEnv
+      const launch = { ...process.env }
+
+      // Launch 1: its probe child saw launch 1's proxy port, which is dead once that launch exits.
+      loginShell("launch-1")
+      preferAppEnv(userDataPath, { ...probe, env: { ...probe.env, ...sidecarEgressProxyEnv(dead) } })
+      expect(process.env.CP1899_MARKER).toBe("launch-1")
+
+      // Launch 2: launchd's environment again; the cache applies synchronously and, as in index.ts, the global agent is
+      // built from it before the background refresh settles. The agent keeps what it saw then.
+      resetEnv(launch)
+      loginShell("launch-2")
+      preferAppEnv(userDataPath, probe)
+      restoreAgent = (http as unknown as { setGlobalProxyFromEnv: () => () => void }).setGlobalProxyFromEnv()
+      const deadline = Date.now() + 5_000
+      while (process.env.CP1899_MARKER !== "launch-2" && Date.now() < deadline) await Bun.sleep(10)
+      expect(process.env.CP1899_MARKER).toBe("launch-2")
+      expect(await get(`http://0.0.0.0:${server.port}/`)).toBe("200 reached")
+
+      // Neither the merge into main nor the cache the refresh rewrote carries the harness; the user's own proxy is kept.
+      const cache = readFileSync(cachePath, "utf8")
+      for (const port of [dead, live]) expect(cache).not.toContain(`127.0.0.1:${port}`)
+      expect(cache).not.toContain(PACKAGE_MANAGERS_DIRNAME)
+      expect(JSON.parse(cache).env.HTTPS_PROXY).toBe("http://127.0.0.1:7890")
+      for (const key of ["HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]) expect(process.env[key]).toBeUndefined()
+      expect(process.env.HTTPS_PROXY).toBe("http://127.0.0.1:7890")
+      expect(Object.values(process.env).filter((value) => value?.includes(PACKAGE_MANAGERS_DIRNAME))).toEqual([])
+      // The planner's cache projection is the sidecar's; the probe context it was handed stays the probe's own.
+      expect(Object.entries(probe.env).filter(([, value]) => value.includes(PACKAGE_MANAGERS_DIRNAME))).toEqual([])
+    } finally {
+      restoreAgent?.()
+      server.stop(true)
+      resetEnv(launchEnv)
+      __resetCodePuppyEnvironmentForTests()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  // R1: a user's own local proxy can be exactly the eight keys of sidecarEgressProxyEnv(port) — six URL keys on one port and
+  // NO_PROXY equal to what index.ts's ensureLoopbackNoProxy leaves. Only the probe knows which port it injected; the cache side
+  // must not strip by shape. The rc's session-control export is dropped on the cold-start probe too, not only after a relaunch.
+  test("a user's own eight-key local proxy survives the cold-start probe, the cache and the background refresh; a session-control export does not", async () => {
+    const launchEnv = { ...process.env }
+    const resetEnv = (snapshot: Record<string, string | undefined>) => {
+      for (const key of Object.keys(process.env)) if (!(key in snapshot)) delete process.env[key]
+      for (const [key, value] of Object.entries(snapshot)) if (value === undefined) delete process.env[key]; else process.env[key] = value
+    }
+    const root = realpathSync(userDataPath)
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fence-1899-home-")))
+    mkdirSync(join(home, "code-puppy"), { recursive: true })
+    const shell = join(root, "login-shell.sh")
+    const user = {
+      HTTP_PROXY: "http://127.0.0.1:7890",
+      HTTPS_PROXY: "http://127.0.0.1:7890",
+      ALL_PROXY: "http://127.0.0.1:7890",
+      http_proxy: "http://127.0.0.1:7890",
+      https_proxy: "http://127.0.0.1:7890",
+      all_proxy: "http://127.0.0.1:7890",
+      NO_PROXY: "127.0.0.1,localhost,::1",
+      no_proxy: "127.0.0.1,localhost,::1",
+    }
+    expect(user).toEqual(sidecarEgressProxyEnv(7890))
+    const loginShell = (marker: string) => {
+      const exports = Object.entries({ ...user, CODEPUPPY_MIGRATE_ENABLE: "1", CP1899_MARKER: marker }).map(([key, value]) => `${key}='${value}'`)
+      writeFileSync(shell, `#!/bin/sh\nexport ${exports.join(" ")}\nexec /usr/bin/env -0\n`)
+      chmodSync(shell, 0o755)
+    }
+    try {
+      for (const key of ["CODEPUPPY_GLOBAL_DIR", "CODEPUPPY_ENV_BASE_DIR", "CODEPUPPY_OPENCODE_HOME", "OPENCODE_CONFIG_DIR", "BUN_INSTALL", "CP1899_MARKER", "CODEPUPPY_MIGRATE_ENABLE", ...Object.keys(user)]) delete process.env[key]
+      // What index.ts's ensureLoopbackNoProxy leaves in main before the probe fence is prepared (launch environment without NO_PROXY).
+      process.env.NO_PROXY = process.env.no_proxy = SIDECAR_EGRESS_NO_PROXY
+      process.env.HOME = home
+      process.env.CODEPUPPY_USER_WORKSPACE_DIR = join(home, "code-puppy")
+      __resetCodePuppyEnvironmentForTests()
+      const environment = initCodePuppyEnvironment({ userDataPath, isPackaged: false, channel: "dev", appDataDir: join(root, "appData"), homeDir: home })
+      writeWorkspaceTruth(layoutPaths(environment.userDataPath).workspaces, [], { ...fs, writeLayerFile })
+      const probe = await prepareShellProbeFence()
+      expect(Number(new URL(probe.env.HTTPS_PROXY!).port)).not.toBe(7890)
+      process.env.SHELL = shell
+      const cachePath = layoutPaths(userDataPath).shellEnv
+      const launch = { ...process.env }
+      const userProxyIn = (env: Record<string, string | undefined>) => Object.fromEntries(Object.keys(user).map((key) => [key, env[key]]))
+
+      // Launch 1: no cache, so the synchronous cold-start probe applies and writes the cache.
+      loginShell("launch-1")
+      preferAppEnv(userDataPath, probe)
+      expect(process.env.CP1899_MARKER).toBe("launch-1")
+      expect(userProxyIn(process.env)).toEqual(user)
+      expect(process.env.CODEPUPPY_MIGRATE_ENABLE).toBeUndefined()
+      const cold = JSON.parse(readFileSync(cachePath, "utf8")).env as Record<string, string>
+      expect(userProxyIn(cold)).toEqual(user)
+      expect(cold.CODEPUPPY_MIGRATE_ENABLE).toBeUndefined()
+
+      // Launch 2: the cache applies synchronously, then the background refresh rewrites it.
+      resetEnv(launch)
+      loginShell("launch-2")
+      preferAppEnv(userDataPath, probe)
+      expect(userProxyIn(process.env)).toEqual(user)
+      const deadline = Date.now() + 5_000
+      while (process.env.CP1899_MARKER !== "launch-2" && Date.now() < deadline) await Bun.sleep(10)
+      expect(process.env.CP1899_MARKER).toBe("launch-2")
+      expect(userProxyIn(process.env)).toEqual(user)
+      expect(process.env.CODEPUPPY_MIGRATE_ENABLE).toBeUndefined()
+      const refreshed = JSON.parse(readFileSync(cachePath, "utf8")).env as Record<string, string>
+      expect(refreshed.CP1899_MARKER).toBe("launch-2")
+      expect(userProxyIn(refreshed)).toEqual(user)
+      expect(refreshed.CODEPUPPY_MIGRATE_ENABLE).toBeUndefined()
+    } finally {
+      resetEnv(launchEnv)
+      __resetCodePuppyEnvironmentForTests()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
 })

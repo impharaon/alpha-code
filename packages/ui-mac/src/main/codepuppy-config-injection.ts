@@ -253,8 +253,7 @@ export function injectCodePuppyConfig(
     // `CODEPUPPY_MCP_TOKEN`(登录铸 mcp_access)—— 它同时就是云 MCP 定义要引用的那份凭证,
     // 「代付成立」与「凭证可用」从此结构上不可能分叉。main 侧同一判据在
     // DESIGN-stored-credentials-fence §4.4 C-f:本函数只在 sidecar 里跑,在场性只问主进程交来的进程内凭据表(T1),不读盘。
-    const cloudPackageEnabled = !disabledPackageComponents(codepuppyGlobalRoot()).some(component => component.kind === "cloud")
-    const availability = cloudMcpAvailability(bootstrap, codepuppyCredential(secretFilePath(userDataPath, "CODEPUPPY_MCP_TOKEN")) !== undefined, cloudPackageEnabled)
+    const availability = cloudMcpAvailability(bootstrap, codepuppyCredential(secretFilePath(userDataPath, "CODEPUPPY_MCP_TOKEN")) !== undefined)
     const platformPays = availability.platformPays
     // ADR-009 B2 的能力总闸:main 判一次写进启动文档(webSearch.killSwitch),ext 的最终闸读的是同一个值。
     const killSwitch = bootstrap.webSearch.killSwitch
@@ -522,7 +521,7 @@ export function injectCodePuppyConfig(
     //      `#1106` 的 doomed-connect 判据(镜像引擎 mcp-auth.json)随之就地退役:引擎不再持有
     //      云凭证,「boot 连接注定失败」的判据现在就是 platformPays 自己 —— 缺凭证 ⇒
     //      `enabled:false` ⇒ `MCP.create` 直接 DISABLED_RESULT,boot 零等待,形态不变。
-    if (cloudMcp && mcpUrl && cloudPackageEnabled) {
+    if (cloudMcp && mcpUrl) {
       // #223 R4→R5 fail-closed:kill-switch 下 `cloud_web_search` 的**最终**闸住在 @codepuppy/ext
       // 的 tool.execute.before 钩子里(远端 MCP 无 per-tool 注册期过滤,permission deny 可被后置
       // allow 顶掉)。R3 用「extPluginPath 路径是否存在」判 ext 在不在场 —— R4 证明那不成立:

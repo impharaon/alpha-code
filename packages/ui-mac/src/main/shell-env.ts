@@ -12,6 +12,15 @@ export type ShellProbeFenceContext = {
   trustedRoots: Readonly<Record<string, string | undefined>>
 }
 
+/**
+ * `#1899`: what the login shell exported. The probe child starts with `context.env` (the sidecar's egress proxy, app default
+ * roots, a minimal PATH) and `env -0` echoes it back; a key the shell left exactly as the harness set it is the harness, not a
+ * user export, unless main's own launch environment already held that same value.
+ */
+export function loginShellExports(probed: Record<string, string>, context: ShellProbeFenceContext): Record<string, string> {
+  return Object.fromEntries(Object.entries(probed).filter(([key, value]) => context.env[key] !== value || context.trustedRoots[key] === value))
+}
+
 const ROOT_KEYS = ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_DB"] as const
 
 /** Every probe/cache merge restores this same trusted snapshot, including absent optional roots. */
@@ -161,7 +170,7 @@ function probe(shell: string, mode: "-il" | "-l", context: ShellProbeFenceContex
     return { type: "Unavailable" }
   }
 
-  return { type: "Loaded", value: env }
+  return { type: "Loaded", value: loginShellExports(env, context) }
 }
 
 export function isNushell(shell: string) {

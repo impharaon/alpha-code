@@ -41,6 +41,25 @@ import { SkillInstructions } from "@opencode/core/skill/instructions"
 import { State } from "@opencode/core/state"
 import { registerIntegrationPolicy } from "./fixture/policy"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { LanguageModel } from "@opencode/ai/effect"
+import { OpenAIChat } from "@opencode/ai/protocols"
+import { Agent } from "@opencode/core/agent"
+import { Database } from "@opencode/core/database/database"
+import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
+import { Instructions } from "@opencode/core/instructions/index"
+import { InstructionBuiltIns } from "@opencode/core/instructions/builtins"
+import { McpInstructions } from "@opencode/core/mcp/instructions"
+import { McpTool } from "@opencode/core/tool/mcp"
+import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
+import { ReferenceInstructions } from "@opencode/core/reference/instructions"
+import { SessionContext } from "@opencode/core/session/context"
+import { SessionProjector } from "@opencode/core/session/projector"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { SessionSchema } from "@opencode/core/session/schema"
+import { SessionTable } from "@opencode/core/session/sql"
+import { SessionStore } from "@opencode/core/session/store"
+import { Tool } from "@opencode/core/tool"
+import { testEffect } from "./lib/effect"
 import { readInitial, readUpdate } from "./lib/instructions"
 
 const sha = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex")
@@ -508,4 +527,75 @@ describe("SkillInstructions index budget (AC-01)", () => {
     expect(two.indexed.length).toBeLessThan(4)
     expect(two.indexed.map((item) => item.id)).toEqual(all.indexed.slice(0, two.indexed.length).map((item) => item.id))
   })
+})
+
+// `#1894`: the window comes from the model the Session resolves. A projection that declares no window (limit.context 0,
+// every platform and BYOK model in 0.3.0) is an unknown window, not a zero-token one: clamping to it emptied the whole index.
+describe("SessionContext skill index budget (#1894)", () => {
+  const sessionID = SessionSchema.ID.make("ses_zero_window_index")
+  const zeroWindow = Layer.mock(SessionRunnerModel.Service)({
+    resolve: () =>
+      Effect.succeed(
+        SessionRunnerModel.resolved(LanguageModel.make({ id: "no-window", provider: "test", route: OpenAIChat.route }), {
+          capabilities: { tools: true, input: ["text"], output: ["text"] },
+          cost: [],
+          limit: { context: 0, output: 0 },
+        }),
+      ),
+  })
+  const it = testEffect(
+    AppNodeBuilder.build(
+      LayerNode.group([Database.node, Bus.node, Project.node, SessionProjector.node, SessionStore.node, Agent.node, SessionContext.node]),
+      [
+        SessionRunnerModel.node.replace(zeroWindow),
+        Skill.node.replace(Layer.mock(Skill.Service, { descriptors: () => Effect.succeed(["alpha", "bravo"].map((id) => descriptor(id))) })),
+        InstructionBuiltIns.node.replace(Layer.mock(InstructionBuiltIns.Service, { load: () => Effect.succeed(Instructions.empty) })),
+        InstructionDiscovery.node.replace(
+          Layer.mock(InstructionDiscovery.Service, { project: true, global: true, load: () => Effect.succeed(Instructions.empty) }),
+        ),
+        ReferenceInstructions.node.replace(Layer.mock(ReferenceInstructions.Service, { load: () => Effect.succeed(Instructions.empty) })),
+        McpInstructions.node.replace(Layer.mock(McpInstructions.Service, { load: () => Effect.succeed(Instructions.empty) })),
+        McpTool.node.replace(Layer.mock(McpTool.Service, { flush: Effect.void })),
+        PluginSupervisor.node.replace(Layer.empty),
+        Tool.node.replace(
+          Layer.mock(Tool.Service, {
+            snapshot: () => Effect.succeed({ codeModeCatalog: { tools: [] }, definitions: [], execute: () => Effect.die(new Error("unused")) }),
+            transform: () => Effect.die(new Error("unused")),
+          }),
+        ),
+        Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
+      ],
+    ),
+  )
+
+  it.effect("a model that declares no window keeps every skill in the index", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const projects = yield* Project.Service
+      const agents = yield* Agent.Service
+      yield* agents.transform((editor) =>
+        editor.update(Agent.ID.make("build"), (agent) => {
+          agent.mode = "primary"
+        }),
+      )
+      yield* db
+        .insert(SessionTable)
+        .values({
+          id: sessionID,
+          project_id: (yield* projects.resolve(AbsolutePath.make("/project"))).id,
+          slug: "zero-window",
+          directory: "/project",
+          title: "Zero window",
+          version: "test",
+          agent: Agent.ID.make("build"),
+        })
+        .run()
+        .pipe(Effect.orDie)
+      const selection = yield* (yield* SessionContext.Service).select(sessionID)
+      const { text } = yield* readInitial(selection.instructions)
+      expect(text).toContain("<available_skills>")
+      expect(text).toContain("<id>alpha</id>")
+      expect(text).toContain("<id>bravo</id>")
+    }),
+  )
 })

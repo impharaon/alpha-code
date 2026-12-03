@@ -495,24 +495,43 @@ test("removing a package whose remote connector is in the engine launch config l
   if (refreshFailure) throw new Error(refreshFailure)
 }, 60_000)
 
-test("cloud-only package switch withdraws and restores real engine tools", async () => {
+// `#1894` AC-01: a cloud-only package carries Customization Center forms only. Switching it off changes the package's state in
+// the store the Customization Center reads, and nothing in chat: the governed cloud connector stays connected and its tools stay
+// in the engine's tool list (this case used to assert the replaced behaviour, where the switch tore the connector down).
+test("cloud-only package switch changes only the package state; the chat cloud connector and its engine tools stay", async () => {
   const { syncSecretFiles } = await import("./codepuppy-secret-files")
   const { probe } = await import("../../test-component/codepuppy-engine")
+  const { readPackageLedgerStateV1 } = await import("./packages-store/queries")
   syncSecretFiles(host.userData, { CODEPUPPY_MCP_TOKEN: "invalid-local-cloud-r4", CODEPUPPY_API_KEY: "invalid-local-model-r4" })
   const tools = async () => (await probe().ctx.tool.list()).filter((tool: { options?: { namespace?: string } }) => tool.options?.namespace === "hub-cloud")
+  const packageState = () => {
+    const state = readPackageLedgerStateV1(root)
+    return state.ok ? state.records.filter((record) => record.kind === "cloud").map((record) => record.desiredState) : []
+  }
   await action("ext-install-package", "package:cloud-image")
   await action("ext-set-package-state", { packageId: "package:cloud-image", state: "enabled" })
   await until(async () => await mcpStatus("hub-cloud") === "connected", "enabled cloud package connected")
   await until(async () => (await tools()).length > 0, "cloud tool inventory")
-  expect((await tools()).length).toBeGreaterThan(0)
+  const connected = (await tools()).length
+  expect(connected).toBeGreaterThan(0)
+  expect(packageState()).toEqual(["enabled"])
+
+  // The switch may reload the engine; the tool list is re-read after a reload, so wait for it to settle, then hold: a
+  // connector that the switch tears down never settles here, and a late teardown lands inside the hold.
+  const chatCloudStays = async (label: string) => {
+    await until(async () => await mcpStatus("hub-cloud") === "connected" && (await tools()).length === connected, label)
+    await Bun.sleep(500)
+    expect(await mcpStatus("hub-cloud")).toBe("connected")
+    expect((await tools()).length).toBe(connected)
+  }
+
   await action("ext-set-package-state", { packageId: "package:cloud-image", state: "disabled" })
-  await until(async () => !(await mcpStatus("hub-cloud")) && (await tools()).length === 0, "disabled cloud runtime read-back")
-  expect(await mcpStatus("hub-cloud")).toBeUndefined()
-  expect(await tools()).toEqual([])
+  expect(packageState()).toEqual(["disabled"])
+  await chatCloudStays("chat cloud connector and tools after the package is switched off")
+
   await action("ext-set-package-state", { packageId: "package:cloud-image", state: "enabled" })
-  await until(async () => await mcpStatus("hub-cloud") === "connected", "cloud package re-enabled")
-  await until(async () => (await tools()).length > 0, "cloud tool inventory")
-  expect((await tools()).length).toBeGreaterThan(0)
+  expect(packageState()).toEqual(["enabled"])
+  await chatCloudStays("chat cloud connector and tools after the package is switched back on")
 })
 
 test("package command switch withdraws and restores the real engine declaration", async () => {

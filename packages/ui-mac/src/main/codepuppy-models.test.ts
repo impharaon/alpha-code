@@ -321,6 +321,19 @@ describe("buildCodePuppyModelConfig — platform gateway (代发)", () => {
     expect(Object.keys(p.models).length).toBeGreaterThan(0)
   })
 
+  // `#1894`:目录不下发窗口。0.3.0 把每个平台 / 直连模型投影成 limit.context 0 —— 引擎据此停掉自动压缩
+  // (core session/compaction.ts 的 inputWindow 为 0 = 未知),技能索引的预算也被夹成 0。投影必须给出正数窗口。
+  test("#1894 every platform and BYOK model reaches the engine with a positive context window", () => {
+    platformInputs.baseURL = "https://gw.example/v1"
+    plantSecret("CODEPUPPY_API_KEY", "jwt-abc")
+    plantSecret("DEEPSEEK_API_KEY", "sk-deepseek-123")
+    seedPlatform()
+    const providers = engineModelConfig(buildCodePuppyModelConfig(userData, platformInputs)!).providers as Record<string, { models: Record<string, { limit: { context: number } }> }>
+    const windows = ["codepuppy", "deepseek-byok"].flatMap((id) => Object.entries(providers[id]!.models).map(([model, info]) => [`${id}/${model}`, info.limit.context] as const))
+    expect(windows.length).toBeGreaterThan(1)
+    expect(windows.filter(([, context]) => !(context > 0))).toEqual([])
+  })
+
   test("without a platform base URL there is no platform provider", () => {
     plantSecret("CODEPUPPY_API_KEY", "jwt-abc")
     expect(buildCodePuppyModelConfig(userData, platformInputs)!.provider.codepuppy).toBeUndefined()
@@ -1176,7 +1189,11 @@ describe("REQ-153 #1237:档位形状逐腿取自实打表;未实打的模型钉�
       },
     })
     const models = (engine.providers.p as { models: Record<string, { variants?: unknown; limit?: unknown; capabilities?: { reasoning?: { supported: boolean } } }> }).models
-    for (const model of Object.values(models)) expect(model.limit).toEqual({ context: 0, output: 0 })
+    // `#1894`:没有窗口的模型投影出正数保守窗口(压缩与技能索引按它算);输出上限未知仍写 0,引擎请求时走自己的兜底。
+    for (const model of Object.values(models)) {
+      expect((model.limit as { context: number }).context).toBeGreaterThan(0)
+      expect((model.limit as { output: number }).output).toBe(0)
+    }
     expect(models.toggle!.capabilities?.reasoning).toEqual({ supported: true })
     expect(models.plain!.capabilities?.reasoning).toEqual({ supported: false })
     expect(models.toggle!.variants).toEqual([

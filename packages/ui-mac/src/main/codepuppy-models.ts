@@ -313,6 +313,9 @@ type V1Provider = { npm?: string; nativePackage?: string; name?: string; options
 
 const AISDK_PREFIX = "aisdk:"
 const OPENAI_COMPATIBLE = "@ai-sdk/openai-compatible"
+// `#1894`: the catalogs carry no context window. With 0 (unknown) the engine never auto-compacts
+// (core session/compaction.ts inputWindow); a conservative window lets it compact before any catalogued model overflows.
+const CONSERVATIVE_CONTEXT_WINDOW = 128_000
 
 function engineModel(model: V1Model, npm: string | undefined) {
   const split = (options: Record<string, unknown>) => {
@@ -322,8 +325,10 @@ function engineModel(model: V1Model, npm: string | undefined) {
   }
   return {
     name: model.name,
-    // Unknown limits must not inherit Model.Info.default's fictional token budgets.
-    limit: { context: 0, output: 0 },
+    // Unknown limits must not inherit Model.Info.default's fictional token budgets. The output limit stays unknown (0):
+    // the engine already falls back per request (core session/model-request.ts outputLimit), and a guessed value would
+    // feed its thinking-budget variants (core variant.ts) on models whose variants Code Puppy declares itself.
+    limit: { context: CONSERVATIVE_CONTEXT_WINDOW, output: 0 },
     capabilities: {
       ...(model.modalities ? { input: model.modalities.input } : {}),
       // I-46: once opencode.models.dev is disabled, omitting capabilities.reasoning lets

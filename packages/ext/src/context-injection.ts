@@ -70,7 +70,6 @@ import {
   CODEPUPPY_REVIEW_TEMPLATE,
 } from "./codepuppy-prompts"
 import { REBRAND_RULES } from "./prompt-rebrand"
-import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
 import type { PolicyDenyReason } from "./policy/gate"
 
 /** 计量单位:UTF-8 字节。全模块只此一处量长度。 */
@@ -307,21 +306,6 @@ export const TOOL_TEXT = {
     description:
       "Schedule a reload of the opencode engine's extension registry (skills / agents / commands / plugins) without restarting the app. Call this after creating or editing a skill or agent on disk. The reload runs once no reply is in progress in this workspace (an immediate reload would cut replies off), so the new skill/agent is available from the NEXT message in this session.",
     args: { reason: "What was created/changed (for the tool log)" },
-  },
-  codepuppy_register: {
-    readable: "codepuppy:register",
-    description:
-      `Register a project-scoped extension entry into <project>/${PROJECT_HIDDEN_DIR}/codepuppy.jsonc (the ONLY alpha directory in a project — never create .opencode). ` +
-      "Use type=agent|command with an entry object (agent: {description,prompt,mode,...}; command: {template,description}); " +
-      "type=mcp with the connector config (loading executable connectors additionally requires the user's per-project consent dialog); " +
-      `type=skill takes no entry — it registers the ./${PROJECT_HIDDEN_DIR}/skills path; write the skill itself to ${PROJECT_HIDDEN_DIR}/skills/<name>/SKILL.md. ` +
-      `Plugins are NOT registered here: drop a self-contained ESM .js into ${PROJECT_HIDDEN_DIR}/plugins/ (raw TypeScript is rejected). ` +
-      "The change is validated, written atomically, and auto-reloaded once no reply is in progress in this workspace (available from the NEXT message).",
-    args: {
-      type: "Extension kind to register",
-      name: "Entry name (letters/digits/._- , max 64 chars); ignored for type=skill",
-      entry: 'The entry as a JSON object string, e.g. {"description":"...","prompt":"..."}; empty for type=skill',
-    },
   },
   codepuppy_echo: {
     readable: "codepuppy:echo",

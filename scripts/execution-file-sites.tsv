@@ -67,11 +67,6 @@ packages/core/src/util/git-executable.ts	existsSync	link	metadata	只获取身�
 packages/core/src/util/git-executable.ts	realpathSync	link	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/core/src/util/which.ts	existsSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/core/src/util/which.ts	lstatSync	file	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
-packages/ext/src/codepuppy-tools.ts	existsSync	join(root, "codepuppy.jsonc")	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
-packages/ext/src/codepuppy-tools.ts	mkdirSync	root	engine-fixed	projectDirectoryIdentity 绑定的 .codepuppy/codepuppy.jsonc 配置；参数不提供文件路径
-packages/ext/src/codepuppy-tools.ts	readFileSync	join(root, "codepuppy.jsonc")	engine-fixed	projectDirectoryIdentity 绑定的 .codepuppy/codepuppy.jsonc 配置；参数不提供文件路径
-packages/ext/src/codepuppy-tools.ts	renameSync	join(root, "codepuppy.jsonc.tmp")	engine-fixed	projectDirectoryIdentity 绑定的 .codepuppy/codepuppy.jsonc 配置；参数不提供文件路径
-packages/ext/src/codepuppy-tools.ts	writeFileSync	join(root, "codepuppy.jsonc.tmp")	engine-fixed	projectDirectoryIdentity 绑定的 .codepuppy/codepuppy.jsonc 配置；参数不提供文件路径
 packages/ext/src/document-render.ts	mkdir	job	engine-fixed	文档宿主绑定的 jobRoot/render.json；原文输入已走 readExecutionFile
 packages/ext/src/document-render.ts	realpath	calculated.path	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理
 packages/ext/src/document-render.ts	realpath	environment.workRoot	metadata	只获取身份、权限、目录项或变更通知，不读取文件字节；内容读取由文件工作进程处理

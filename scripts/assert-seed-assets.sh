@@ -31,13 +31,13 @@ need_dir() { { [ -d "$1" ] && [ -n "$(ls -A "$1" 2>/dev/null)" ]; } || miss "$1"
 need_file "$res/catalog-v2/snapshot.json"          # signed offline catalog V2
 # `#1889`:first-party skills/agents ship only as preinstall seed packages (catalog-v2/preinstall-seed.json + ZIPs),
 # pinned byte for byte by first-party-plugins.lock.json. The old factory-skills/skills/agents/bundled-packages
-# bypass directories are retired; office-docs stays only as the document runtime's asset (document-resources.ts).
+# bypass directories are retired. `#1895`:office-docs is no longer a bundled resource either — the document
+# environment resolves it from the installed `package:office` (document-office-skills.ts).
 need_file "$res/first-party-plugins.lock.json"
 need_file "$res/catalog-v2/preinstall-seed.json"
 if ! bun "$root/packages/ui-mac/scripts/check-preinstall-seed.ts"; then fail=1; fi
-need_file "$res/factory-skills/office-docs/SKILL.md"   # document runtime asset (documentAssetResources.skills)
-for retired in bundled-packages skills agents; do
-  if [ -e "$res/$retired" ]; then echo "::error::#1889: retired resources/$retired reappeared"; fail=1; fi
+for retired in bundled-packages skills agents factory-skills; do
+  if [ -e "$res/$retired" ]; then echo "::error::#1889/#1895: retired resources/$retired reappeared"; fail=1; fi
 done
 need_file "$res/NOTICE.txt"               # B15 MIT / third-party attribution — license compliance
 need_file "$res/entitlements.plist"       # mac signing entitlements
@@ -50,11 +50,17 @@ done
 
 # ── REQ-105 (#197) / REQ-135 (#1012) Office retirement guard ───────────────────────────────
 # Word/PPT MCP 上游已归档(2026-03-03,不再维护 → 供应链风险):归档连接器不得以任何形态回流
-# 离线 seed(内置 catalog 快照)或出厂 office-docs 技能的推荐面。社区 Excel 不再有审计锁定安装路径:
+# 离线 seed(内置 catalog 快照)或 package:office 里 office-docs 技能的推荐面。社区 Excel 不再有审计锁定安装路径:
 # Desktop 的随包退役事实必须在场,出厂技能必须明说不可安装。签名快照在 alpha-web#155
 # 落地前可以如实保留 mcp:excel 字节;快照只能由 sync-catalog-snapshot.mjs 刷新,本守卫不改写它。
 seed_catalog="$root/packages/ui-mac/resources/catalog-v2/snapshot.json"
-office_skill="$res/factory-skills/office-docs/SKILL.md"
+# `#1895`:office-docs 的 SKILL.md 只在 package:office 种子 ZIP 里;按清单树解包(逐文件核对摘要)后读出来再判。
+office_skill="$(mktemp "${TMPDIR:-/tmp}/office-docs-skill.XXXXXX")"
+trap 'rm -f "$office_skill"' EXIT
+if ! bun "$root/packages/ui-mac/scripts/print-seed-office-skill.ts" > "$office_skill" || [ ! -s "$office_skill" ]; then
+  echo "::error::#1895: the package:office seed has no readable office-docs SKILL.md"
+  fail=1
+fi
 advisories_ts="$root/packages/ui-mac/src/shared/office-advisories.ts"
 need_file "$seed_catalog"
 need_file "$advisories_ts"
@@ -81,7 +87,7 @@ for banned in office-word-mcp-server office-powerpoint-mcp-server '\"mcp:word\"'
 done
 # 出厂技能不得再推荐归档连接器(installed-user 处置在 Hub advisory,不在技能文本)
 if grep -qE 'office-(word|powerpoint)-mcp-server' "$office_skill" 2>/dev/null; then
-  echo "::error::REQ-105: factory skill office-docs recommends an archived connector again"
+  echo "::error::REQ-105: package:office skill office-docs recommends an archived connector again"
   fail=1
 fi
 
@@ -98,7 +104,7 @@ for fact in 'catalogId: "mcp:excel"' 'name: "excel-mcp-server"' 'kind: "retired"
   fi
 done
 if ! grep -qF 'connector is retired and is not an install option' "$office_skill"; then
-  echo "::error::REQ-135: factory skill no longer says community Excel is retired and unavailable"
+  echo "::error::REQ-135: package:office skill office-docs no longer says community Excel is retired and unavailable"
   fail=1
 fi
 

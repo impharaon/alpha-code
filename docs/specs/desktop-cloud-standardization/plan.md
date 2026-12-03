@@ -158,6 +158,11 @@ last_reviewed: 2026-12-03
 14. 2026-12-03 · 单元二 · **cloud-jobs 的成功体包一层再拆。** 任务状态体自带 `status`（可能还有 `error`）字段，不能按字段名判断失败；`authed` 与显式上传把解码结果包成 `{ decoded }`，失败面去掉 HTTP `status` 后与原形状一致。首版按字段名剥 `status`，被 `cloud-events-route.cases.ts` 的 #1894 两条用例拦下。
 15. 2026-12-03 · 单元二 · **两份引擎用例的云 MCP 桩随单元一的钉版补 `structuredContent`。** 单元一把 `mcp-legacy-tools-list.json` 换成 `alpha-platform@989d7ec` 的版本，工具表带 `outputSchema`；引擎因此要求成功回执带 `structuredContent`。`cloud-mcp-direct-tools.engine.cases.ts` 与 `endpoint-route.engine.cases.ts` 的桩照该提交 `packages/gateway/src/cloud-mcp.ts` 的 [I-03] 形状回执（原文本块 + 同一对象）。`endpoint-route.engine.scenario.test.ts` 的 E1 在本片之前的 `9317e6e233` 上同样失败（回合 `interrupted`），不属本片，未处理。
 16. 2026-12-03 · 单元二 · **`platform-error-code-gate` 成员表。** 移除 `codepuppy-account-request.ts`（已删）、`codepuppy-cloud-jobs.ts`、`codepuppy-cloud-schedules.ts`（不再直接 import 咽喉），加入 `main-cloud-http-client.ts`。
+17. 2026-12-03 · 单元三 · **技能目录的解析放在新的 main 模块。** 计划写在 `document-resources.ts`/`document-generation.ts` 里改；`shared/document-resources.ts` 不能依赖主进程包账本，所以新增 `src/main/document-office-skills.ts`（`officeDocsSkillsDirectory`），由 `document-generation.ts` 调用；共享的资源投影去掉 `skills`（引导投影从来不用它）。没装、被停用或缺技能时抛 `OfficeSkillsUnavailableError`（`code: "office-skills-unavailable"`）。
+18. 2026-12-03 · 单元三 · **NOTICE 改指向 `package:office`，不删署名。** 计划写「删除关于 factory-skills 的段落」；但改编自 Anthropic 的 docx、xlsx、pptx、pdf、theme-factory 仍在预装种子 ZIP 里随应用分发，Apache-2.0 署名必须保留。段落改为指向该包，并写明 frontend-design、canvas-design 不在应用包内。
+19. 2026-12-03 · 单元三 · **种子守卫用一个小脚本读 SKILL.md。** `scripts/assert-seed-assets.sh` 调新增的 `packages/ui-mac/scripts/print-seed-office-skill.ts`，它经 `seedPackageFiles`（内部即 `readPluginPackageArchive`，并逐文件核对大小与摘要）读出 `office-docs/SKILL.md` 再做 REQ-105/REQ-135 检查；`factory-skills` 进入退役资源列表。测试共用 `test-component/office-package-fixture.ts`：解包种子，或经生产的预装对账装进真包账本。
+20. 2026-12-03 · 单元三 · **两份写盘/文件访问台账与扫描下限。** 删掉 `codepuppy-tools.ts` 在 `process-fence-write-sites.tsv`（3 行）与 `execution-file-sites.tsv`（5 行）的登记；`process-fence-write-sites.test.ts` 的「扫描器没瞎」下限随之从 40 调到 30（实测 41 → 38）。
+21. 2026-12-03 · 单元三 · **勘破文档只加更正。** `docs/architecture/engine-command-and-event-surface.md` 是勘破记录，只在该节加一条带日期的更正，不改写原文。
 
 可选项（不在本片，按需另立）：
 

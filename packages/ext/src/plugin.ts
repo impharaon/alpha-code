@@ -199,7 +199,7 @@ export const CodePuppyExt: Plugin.Plugin = {
 
       // ── 工具表(P8)──────────────────────────────────────────────────────────────────────────
       await context.tool.transform((editor) => {
-        for (const tool of createCodePuppyTools({ context, reloads, projectRootFor, readConsent: readProjectExtensionsConsent }))
+        for (const tool of createCodePuppyTools({ context, reloads }))
           editor.add(tool)
         for (const tool of createHubTools(hubBridge, context, policy.askInstall)) editor.add(tool)
         for (const tool of editor.list()) {
@@ -436,7 +436,7 @@ export const CodePuppyExt: Plugin.Plugin = {
 
       // ── 配置域(C10 / L3r / M3)────────────────────────────────────────────────────────────
       // 项目 `.codepuppy/codepuppy.jsonc` + 出厂禁项 + 提示词接管,算成一份 v1 形状的小对象(既有纯函数),再按域翻译。
-      // 每次 transform 重跑时现读(项目文件被 codepuppy_register 改过之后,重载即生效)。读不了 ⇒ 记日志、不加(项目数据不让 setup 失败)。
+      // 每次 transform 重跑时现读(项目文件被改过之后,重载即生效)。读不了 ⇒ 记日志、不加(项目数据不让 setup 失败)。
       const extConfig = () => {
         const cfg: Record<string, unknown> = {}
         try {

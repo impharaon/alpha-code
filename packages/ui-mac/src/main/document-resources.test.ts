@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { DOCUMENT_ASSET_BUILD_DIR, OFFICE_RUNTIME_BUILD_DIR, documentBootstrap, documentResources, documentRuntimeResources, officePythonPath, readDocumentAssets } from "./document-resources"
@@ -99,6 +99,15 @@ describe("document resources", () => {
 
 })
 
+// #1895 单元三 D3:办公技能不再是随包资源 —— resources/ 下没有 factory-skills,随包清单不再声明它,
+// 资源投影里也没有 skills(技能目录由 main 从已安装的 package:office 解析,见 document-office-skills.ts)。
+test("factory-skills is retired: not in resources/, not declared for packaging, not in the resource projection", async () => {
+  const { bundledRuntimes } = await import("../../scripts/bundled-runtimes.manifest")
+  expect(existsSync(join(import.meta.dir, "../../resources/factory-skills"))).toBe(false)
+  expect(bundledRuntimes.resources.some((resource) => resource.id === "factory-skills" || resource.destination.startsWith("factory-skills"))).toBe(false)
+  expect(Object.keys(documentResources(fixture(true)))).not.toContain("skills")
+})
+
 // Integration layer: the bootstrap projection ext registers with is the host's own resolution, not a second path convention.
 test("the document bootstrap projection carries the host's resolved paths and only the trusted LibreOffice pins", () => {
   const input = fixture(true)
@@ -128,7 +137,6 @@ function fixture(packaged: boolean) {
   mkdirSync(join(runtime, "bin"), { recursive: true })
   cpSync(join(import.meta.dir, "fixtures/office-python-darwin-arm64.header.bin"), officePythonPath(runtime, "darwin"))
   chmodSync(officePythonPath(runtime, "darwin"), 0o755)
-  mkdirSync(join(resourcesRoot, "factory-skills", "office-docs"), { recursive: true })
   return { resourcesRoot, packaged, platform: "darwin" as const, node: process.execPath }
 }
 

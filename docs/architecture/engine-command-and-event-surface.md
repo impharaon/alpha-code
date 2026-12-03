@@ -122,6 +122,8 @@ try { return matter(content) } catch { return matter(sanitize(content)) }
 
 #### 有：项目级 `alpha_register`（让一条命令对用户可用）
 
+> **2026-12-03 更正（#1895）：** 这个工具（后改名 `codepuppy_register`）连同 `ext/src/register.ts` 已退役，下面这条路径不再存在；以下保留为当时的勘破记录。
+
 ```text
 桌面解析 @codepuppy/ext bundle → 注入 OPENCODE_CONFIG_CONTENT.plugin[]
   → 上游 PluginLoader import() → 插件 tool map 暴露 alpha_register

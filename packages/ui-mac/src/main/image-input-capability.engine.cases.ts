@@ -166,7 +166,7 @@ async function limits(host: ReturnType<typeof machine>) {
   ) as Record<string, { context?: number; output?: number } | "<missing>">
 }
 
-describe("`#1896` L2:真引擎的 limit —— 平台与直连逐模型等于目录值,自定义节点保持保守窗口", () => {
+describe("L2:真引擎的 limit —— 平台与直连逐模型等于目录值,自定义节点保持保守窗口", () => {
   test("生产注入 ⇒ GET /api/model 的 limit 逐模型等于目录值(平台与直连都不出现 0 或 128000)", async () => {
     const result = await limits(machine("limit"))
     expect(Object.keys(result).filter((key) => key.startsWith("codepuppy/")).length).toBe(V4_PRODUCER_CATALOG.data.length)
@@ -218,7 +218,7 @@ async function maxTokensOf(host: ReturnType<typeof machine>, modelID: string, te
   return sent[0]!.maxTokens
 }
 
-describe("`#1896` O4:真引擎请求的 max_tokens —— 目录真实上限、不越过剩余窗口", () => {
+describe("O4:真引擎请求的 max_tokens —— 目录真实上限、不越过剩余窗口", () => {
   test("大窗口平台行短提示 ⇒ 384000;小窗口行长提示 ⇒ 按剩余窗口收窄且不越过窗口", async () => {
     const host = machine("budget", smallWindow)
     expect(await maxTokensOf(host, "deepseek-v4-flash", "ping")).toBe(384_000)

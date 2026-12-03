@@ -380,20 +380,6 @@ export const CodePuppyExt: Plugin.Plugin = {
         }
         // `#1669` R17:点名过助手的用户消息后面追加登记过的派发指令(绝不抛)。
         await mentions.context(event)
-        // `#1896`(AC-01,设计 §5 第 5 项):输出上限按目录的真实上限、且不越过剩余窗口(output-budget.ts),只改这一次请求。
-        // 平台与直连同一条规则:引擎已按剩余窗口收窄的值原样;没收窄而目录上限高于引擎的 256000 时,向上贴近
-        // min(上限, 窗口 − 估算输入)。自定义节点(目录没有输出上限)与起标题 / generate(引擎不给值)不动。
-        try {
-          const facts = await modelFacts(context, event.model)
-          const next = fitOutputBudget({
-            limit: facts.limit,
-            current: event.options.maxTokens,
-            estimatedInputTokens: estimateRequestTokens(event),
-          })
-          if (next !== undefined) event.options.maxTokens = next
-        } catch (cause) {
-          error(`[@codepuppy/ext] output cap skipped: ${describe(cause)}`)
-        }
       }
       await context.session.hook("context", (event) => {
         if (bootstrap.network.egressProxy) processState().hubBridge.network.context(context.location.directory, event)
@@ -409,6 +395,24 @@ export const CodePuppyExt: Plugin.Plugin = {
       const ownPrompts = new Map<string, string>()
       const packageStyles = await registerPackageStyles(context, { root: bootstrap.paths.globalRoot, projectRoot: () => projectRootFor(directory)?.directory, ownPrompts: () => ownPrompts, log: error })
       cleanups.push(() => packageStyles.dispose())
+      // `#1896`(AC-01,设计 §5 第 5 项):输出上限按目录的真实上限、且不越过剩余窗口(output-budget.ts),只改这一次请求。
+      // 平台与直连同一条规则:引擎已按剩余窗口收窄的值原样;没收窄而目录上限高于引擎的 256000 时,向上贴近剩余窗口。
+      // 自定义节点(目录没有输出上限)与起标题 / generate(引擎不给值)不动。登记在请求组装、诊断与输出风格之后:
+      // 它们往 system 追加的文字也算进这次的输入估算。
+      const fitOutput = async (event: Parameters<typeof assembleRequest>[0]) => {
+        try {
+          const facts = await modelFacts(context, event.model)
+          const next = fitOutputBudget({
+            limit: facts.limit,
+            current: event.options.maxTokens,
+            estimatedInputTokens: estimateRequestTokens(event),
+          })
+          if (next !== undefined) event.options.maxTokens = next
+        } catch (cause) {
+          error(`[@codepuppy/ext] output cap skipped: ${describe(cause)}`)
+        }
+      }
+      for (const name of ["context", "compaction", "generate", "title"] as const) await context.session.hook(name, fitOutput)
       await context.session.hook("context", async event => {
         const servers = allInstalledPluginPackages(bootstrap.paths.globalRoot).flatMap(installed => installed.description.entries.flatMap(entry => {
           const hostName = installed.hostNames[entry.id]

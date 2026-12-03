@@ -64,7 +64,7 @@ import { Message } from "../../ai/src/schema/messages.ts"
 import { ToolFailure } from "../../ai/src/schema/errors.ts"
 import { projectTrustIdentity } from "../../ui-mac/src/main/project-trust-truth"
 import { codepuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
-import { estimateRequestTokens } from "./output-budget"
+import { estimateRequestTokens, windowRoom } from "./output-budget"
 import * as Media from "../../ai/src/media.ts"
 import { toLLMMessages } from "../../core/src/session/runner/to-llm-message.ts"
 import { Config } from "../../core/src/config.ts"
@@ -506,15 +506,15 @@ it.live("P5 / `#1896` O1:引擎已按剩余窗口收窄 ⇒ 原样;没收窄且�
     yield* budgetProviders()
     const hooks = yield* PluginHooks.Service
     const cap = (event: ReturnType<typeof budgetEvent>) => hooks.trigger("session", "context", event).pipe(Effect.map((out) => out.options.maxTokens))
-    // 长输入:2,800,000 字 ≈ 700,000 token,剩余窗口约 348,576(ext 自己往同一请求里加的几段登记文字也算输入,所以按钩子
-    // 交出去的那份请求重算一次估算,再夹一个手算的范围)
-    const long = ["x".repeat(2_800_000)]
+    // 长输入:2,400,000 字 ≈ 600,000 token,剩余窗口约 ⌊1,048,576 × 0.99⌋ − 690,000 = 348,090(ext 自己往同一请求里加的
+    // 几段登记文字也算输入,所以按钩子交出去的那份请求重算一次估算,再夹一个手算的范围)
+    const long = ["x".repeat(2_400_000)]
     const fitted = (providerID: string, id: string, limit: Limit) =>
       hooks.trigger("session", "context", budgetEvent(providerID, id, 256_000, long)).pipe(
         Effect.map((out) => {
-          const expected = Math.min(limit.output, limit.context - estimateRequestTokens(out))
-          expect(expected).toBeGreaterThan(348_000)
-          expect(expected).toBeLessThanOrEqual(348_576)
+          const expected = windowRoom(limit, estimateRequestTokens(out))
+          expect(expected).toBeGreaterThan(347_000)
+          expect(expected).toBeLessThanOrEqual(348_090)
           return { got: out.options.maxTokens, expected }
         }),
       )

@@ -240,7 +240,7 @@ last_reviewed: 2026-12-03
 
 | 文件 | 改什么 |
 | --- | --- |
-| `packages/ext/src/output-budget.ts`（新）、`output-budget.test.ts`（新） | 纯函数 `fitOutputBudget({ limit, current, estimatedInputTokens })`，按上方「输出余量的落法」三条；`r` 调 `@opencode/core/session/model-request` 的 `outputLimit`，不复制引擎常数。 |
+| `packages/ext/src/output-budget.ts`（新）、`output-budget.fast.test.ts`（新） | 纯函数 `fitOutputBudget({ limit, current, estimatedInputTokens })`，按上方「输出余量的落法」三条；`r` 调 `@opencode/core/session/model-request` 的 `outputLimit`，不复制引擎常数。 |
 | `packages/ext/src/model-facts.ts` | `ModelFacts` 增 `limit`（取自 `context.model.list()` 的模型）。 |
 | `packages/ext/src/plugin.ts:384-401` | 两条腿换成一次 `fitOutputBudget`；`estimatedInputTokens` 用 `Token.estimate`；删去 `platformOutputCap` 与 `byokOutputCap` 的 import 与调用。 |
 | `packages/ext/src/platform-output-cap.ts`、`platform-output-cap.test.ts` | 删除 `platformOutputCap` 与它的用例，只留平台凭据头在用的 `isPlatformProvider`；文件头注释改写。 |
@@ -301,7 +301,7 @@ last_reviewed: 2026-12-03
 | AC-01 · L1 投影 | `codepuppy-models.test.ts`：`engineModelConfig` 中平台每个模型 `limit` 等于快照行的两个值、`capabilities.input` 由 `imageInput` 决定；BYOK 每个模型等于 v7 引导目录的两个值；自定义节点仍是 `128_000 / 0` | fast | 恒写保守值，或漏接 BYOK，逐模型对比会失败。 |
 | AC-01 · L2 真引擎上限 | `image-input-capability.engine.cases.ts`：同一台生产注入的真引擎，`GET /api/model` 逐个注入模型的 `limit` 等于目录值，平台与 BYOK 都不出现 0 或 128000；手段自证：同一份注入去掉内联 `limit` 后结果变化 | integration（真引擎）：受影响 PR 与夜间 | 底表盖过内联值，或投影没写 `limit`，引擎读到的仍是 0 或保守值。 |
 | AC-01 · O1 钩子层余量 | `plugin-host.test.ts`（改写 P5）：平台与 BYOK 模型在 `context` / `compaction` 上，`v < r` 时原样保留；`v = r` 且 `limit.output > 256000` 时抬到 `min(limit.output, 窗口 − 估算)`；自定义节点与 `title` / `generate` 不动；反向臂：不装 ext 时等于引擎值 | integration（真插件宿主）：受影响 PR 与夜间 | 旧实现会删除平台 `maxTokens`，或把 BYOK 抬过收窄值，断言失败。 |
-| AC-01 · O2 纯函数边界 | `output-budget.test.ts`：三条规则与边界（窗口 ≤ 估算 ⇒ 1、`limit.output = 0` ⇒ 不动、`current` 非数 ⇒ 不动） | fast | 规则缺失或边界写反，对应用例失败。 |
+| AC-01 · O2 纯函数边界 | `output-budget.fast.test.ts`：三条规则与边界（窗口 ≤ 估算 ⇒ 1、`limit.output = 0` ⇒ 不动、`current` 非数 ⇒ 不动） | fast | 规则缺失或边界写反，对应用例失败。 |
 | AC-01 · O3 压缩与起标题请求组装 | `plugin-host.test.ts` 的「权威 · 压缩请求的组装」「权威 · 起标题请求的组装」：「平台节点不发 maxTokens」改为「平台节点的 `maxTokens` 不被删除」；反向臂不变 | integration | 保留删除时断言失败。 |
 | AC-01 · O4 真引擎请求 | `image-input-capability.engine.cases.ts`：真引擎加真 ext，经会话 API 发一句，模型桩收到的 `max_tokens`：大窗口平台行 `deepseek-v4-flash`（`384000 > 256000`）短提示时等于 384000；把一行改成小窗口（窗口 40000、上限 30000）配长提示时小于 30000，且 `max_tokens + ⌈字符数 / 4⌉ ≤ 40000`；手段自证：去掉注入的 `limit` 后小窗口那条变成 32000 | integration（真引擎）：受影响 PR 与夜间 | 旧 ext 会删除平台 `max_tokens`（缺席）；没有真实上限时引擎回落 32000 或 256000。 |
 | 权威保持 · A1 | `authority-registry.test.ts`：`l1r-output-caps` 仍在役，机制文件与测试名都存在 | fast | 漏改登记册时找不到旧测试名或旧机制函数，变红。 |
@@ -316,6 +316,8 @@ last_reviewed: 2026-12-03
 5. 2026-12-03 · PLAN · **ADR 落点。** 不另立新 ADR，在 ADR-039 追加修订段（ADR-037 决策 2 第 3 条允许「显式引用一条已 accepted 的 ADR」；V3→V4 是 ADR-039「后果」里预定的「新 generation」）。
 6. 2026-12-03 · 单元 3 · **ext 镜像引擎的 256000，不 import `outputLimit`。** 「输出余量的落法」原写 `r` 调 `@opencode/core/session/model-request` 的 `outputLimit`。实测把它 import 进预打包的 ext（ADR-006，依赖全部内联），bundle 从 3.5 MB 涨到 10.6 MB，会话运行时连同其 Effect 服务被整份打进插件。改为在 `output-budget.ts` 镜像这一个常数（`ENGINE_OUTPUT_TOKEN_MAX`）；`output-budget.test.ts` 的漂移闸对多个上限逐值比对引擎真实的 `outputLimit`，引擎改了上限即红，引擎仍是唯一权威。`Token.estimate` 照计划 import（663 字节）。
 7. 2026-12-03 · 单元 3 · **同步 ADR-047 的权威摘要行。** 该表注明「以登记册为准」；`l1r-output-caps` 登记换握法后，摘要行同改，避免留下过期副本。
+8. 2026-12-03 · R1 审计 · **输入估算按 UTF-8 字节，并沿用引擎的估算误差与余量。** 审计（agy / gemini-4-carbon，Major）指出：按字符 / 4 会把一个中日韩文字算成 0.25 token，又缺引擎 `outputLimit` 的 `ESTIMATE_ERROR = 0.15` 与 `WINDOW_HEADROOM = 0.01`；百万窗口、943,718 上限的模型遇到约 18 万字中文对话时会拿满上限，输入加输出越过窗口。改为 `windowRoom = min(上限, max(1, ⌊窗口 × 0.99⌋ − ⌈估算 × 1.15⌉))`，估算取 UTF-8 字节 / 4；两个常数与 256000 一样镜像，由 `output-budget.fast.test.ts` 与引擎 `outputLimit` 逐值比对。`packages/ext/src/plugin.ts` 里的抬升改为在请求组装、诊断与输出风格之后登记，它们追加的 system 文字计入估算。
+9. 2026-12-03 · R1 审计 · **测试分层与读取声明。** `output-budget.test.ts` 改名 `output-budget.fast.test.ts`（纯内存，归 fast 层）；`.gate-tests` 里 `model-catalog-v2-consumer.test.ts` 的 `reads` 从 `alpha-code-1556/**` 改为 `alpha-code-1896/**`，V4 consumer pin 变动时选中该测试。非登记册锚定的 `describe` 标题去掉票号。
 
 可选项（不在本片）：
 

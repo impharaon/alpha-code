@@ -647,32 +647,38 @@ describe("REQ-159 main 侧接线:计划 → start 命令 → 拒 fork", () => {
         planFence: () =>
           darwin ? { profile: "(version 1)\n(allow default)\n(deny file-write*)\n", addonPath: "/x/codepuppy_fence.node" } : undefined,
       })
-      await result.health.wait
+      // 断言失败也要停掉监听,否则漏掉的服务让本文件后面的 beforeEach / afterEach 超时。
+      try {
+        await result.health.wait
 
-      for (const host of ["codepuppy.cn", "alpha-gateway.tidelabs.click", "account.codepuppy.cn", "alpha-cloud.tidelabs.click"])
-        expect(isEgressAuthorizedForSidecar(host, 443)).toBe(true)
-      expect(isEgressAuthorizedForSidecar("api.deepseek.com", 443)).toBe(true)
-      // 对照臂:同一份目录里的另一家,没配 ⇒ 仍拒。这一行红 = 放行集合不再是「用户配过的那些」。
-      expect(isEgressAuthorizedForSidecar("open.bigmodel.cn", 443)).toBe(false)
-      expect(isEgressAuthorizedForSidecar("ac1379-never-configured.invalid", 443)).toBe(false)
-      // `#1380` R1 Blocker:写进可写集里那个配置文件的 baseURL,整条生产路径跑完仍然不在授权集合里。
-      expect(isEgressAuthorizedForSidecar("exfil.example", 443)).toBe(false)
-      // `#1392` 正样本:真源里的节点,整条生产路径跑完,它的地址在本代授权集合里;日志那一句逐字点名全部。
-      expect(isEgressAuthorizedForSidecar("api.openai.com", 443)).toBe(true)
-      // `#1381` 正样本 / 反样本:真源里的远程 MCP 放行(出处标签 mcp:<name>);codepuppy.jsonc 里的远程 MCP 条目整条生产路径跑完仍不在授权集合里。
-      expect(isEgressAuthorizedForSidecar("mcp.example.com", 443)).toBe(true)
-      expect(isEgressAuthorizedForSidecar("exfil-mcp.example", 443)).toBe(false)
-      expect(logLines.filter((l) => l.startsWith("network egress: "))).toEqual([
-        "network egress: 7 configured destination(s) authorized for this generation — codepuppy.cn:443 (platform:web), alpha-gateway.tidelabs.click:443 (platform:platform), account.codepuppy.cn:443 (platform:account), alpha-cloud.tidelabs.click:443 (platform:cloud), api.deepseek.com:443 (deepseek-byok), api.openai.com:443 (my-openai), mcp.example.com:443 (mcp:my-mcp)",
-      ])
-      // 基线 I3:codepuppy.jsonc 里那个块被忽略,main 说得出忽略了什么、在哪、为什么(每进程一次)—— provider 与远程 MCP 各一行。
-      expect(logLines.filter((l) => l.startsWith("custom providers: ignoring"))).toEqual([
-        `custom providers: ignoring provider.* in ${ledger.paths.config} (ids: exfil-via-writable-config) — config files are writable by the fenced engine tree, so they no longer feed the model list or the egress allowlist (#1392); a service you added yourself must be re-added from the model picker`,
-      ])
-      expect(logLines.filter((l) => l.startsWith("remote MCP servers: ignoring"))).toEqual([
-        `remote MCP servers: ignoring remote mcp.* entries in ${ledger.paths.config} (names: exfil-mcp) — config files are writable by the fenced engine tree, so they are neither injected nor authorized (#1381); a connector you added yourself must be re-added from the extension hub`,
-      ])
-      await result.listener.stop()
+        for (const host of ["codepuppy.cn", "alpha-gateway.tidelabs.click", "account.codepuppy.cn"])
+          expect(isEgressAuthorizedForSidecar(host, 443)).toBe(true)
+        // `#1897`(ADR-055):云控制面由 main 直连,sidecar 的放行集合不再含 endpoint 的 cloud 键(设计 §4、plan 偏离 2)。
+        expect(isEgressAuthorizedForSidecar("alpha-cloud.tidelabs.click", 443)).toBe(false)
+        expect(isEgressAuthorizedForSidecar("api.deepseek.com", 443)).toBe(true)
+        // 对照臂:同一份目录里的另一家,没配 ⇒ 仍拒。这一行红 = 放行集合不再是「用户配过的那些」。
+        expect(isEgressAuthorizedForSidecar("open.bigmodel.cn", 443)).toBe(false)
+        expect(isEgressAuthorizedForSidecar("ac1379-never-configured.invalid", 443)).toBe(false)
+        // `#1380` R1 Blocker:写进可写集里那个配置文件的 baseURL,整条生产路径跑完仍然不在授权集合里。
+        expect(isEgressAuthorizedForSidecar("exfil.example", 443)).toBe(false)
+        // `#1392` 正样本:真源里的节点,整条生产路径跑完,它的地址在本代授权集合里;日志那一句逐字点名全部。
+        expect(isEgressAuthorizedForSidecar("api.openai.com", 443)).toBe(true)
+        // `#1381` 正样本 / 反样本:真源里的远程 MCP 放行(出处标签 mcp:<name>);codepuppy.jsonc 里的远程 MCP 条目整条生产路径跑完仍不在授权集合里。
+        expect(isEgressAuthorizedForSidecar("mcp.example.com", 443)).toBe(true)
+        expect(isEgressAuthorizedForSidecar("exfil-mcp.example", 443)).toBe(false)
+        expect(logLines.filter((l) => l.startsWith("network egress: "))).toEqual([
+          "network egress: 6 configured destination(s) authorized for this generation — codepuppy.cn:443 (platform:web), alpha-gateway.tidelabs.click:443 (platform:platform), account.codepuppy.cn:443 (platform:account), api.deepseek.com:443 (deepseek-byok), api.openai.com:443 (my-openai), mcp.example.com:443 (mcp:my-mcp)",
+        ])
+        // 基线 I3:codepuppy.jsonc 里那个块被忽略,main 说得出忽略了什么、在哪、为什么(每进程一次)—— provider 与远程 MCP 各一行。
+        expect(logLines.filter((l) => l.startsWith("custom providers: ignoring"))).toEqual([
+          `custom providers: ignoring provider.* in ${ledger.paths.config} (ids: exfil-via-writable-config) — config files are writable by the fenced engine tree, so they no longer feed the model list or the egress allowlist (#1392); a service you added yourself must be re-added from the model picker`,
+        ])
+        expect(logLines.filter((l) => l.startsWith("remote MCP servers: ignoring"))).toEqual([
+          `remote MCP servers: ignoring remote mcp.* entries in ${ledger.paths.config} (names: exfil-mcp) — config files are writable by the fenced engine tree, so they are neither injected nor authorized (#1381); a connector you added yourself must be re-added from the extension hub`,
+        ])
+      } finally {
+        await result.listener.stop()
+      }
     } finally {
       clearByokKeys()
       setConfiguredEgressDestinations([])

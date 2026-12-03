@@ -199,7 +199,10 @@ const smallWindow = (value: ReturnType<typeof v4Snapshot>) => ({
   ...value,
   models: value.models.map((row) => (row.id === "glm-5.3-flashx" ? { ...row, limits: SMALL_WINDOW } : row)),
 })
-const LONG_PROMPT = "上下文填充。".repeat(10_000) // 60,000 字
+// 36,000 字(约 9,000 token):够让引擎按剩余窗口收窄到 30000 以下,又不触发自动压缩 —— 40000 的窗口留 16000 给回复,
+// 请求超过 24000 就先压缩。`#1897` 起工具表多了 10 个原生 cloud_*(24 → 34),60,000 字那一版连同工具说明越过了这条线,
+// 压缩把长提示换成摘要后主请求里就找不到它了。
+const LONG_PROMPT = "上下文填充。".repeat(6_000)
 
 async function maxTokensOf(host: ReturnType<typeof machine>, modelID: string, text: string) {
   const engine = await host.start()

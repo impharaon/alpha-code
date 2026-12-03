@@ -60,6 +60,7 @@ import { CODEPUPPY_AGENT_TEXT, type CodePuppyAgentText } from "../../ui-mac/src/
 import { CODEPUPPY_BEHAVIOR_MD } from "../../ui-mac/src/main/codepuppy-behavior"
 import { buildCodePuppyIdentity, type CodePuppyCapabilities } from "../../ui-mac/src/main/codepuppy-identity"
 import { CLOUD_NATIVE_TOOLS } from "../../schema/src/codepuppy-cloud-tools"
+import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
 import {
   CODEPUPPY_DOCS_DESCRIPTION,
   CODEPUPPY_DOCS_PROMPT,
@@ -335,7 +336,7 @@ export const TOOL_TEXT = {
   },
   cloud_image_generate: {
     readable: "codepuppy:cloud_image_generate",
-    description: "Code Puppy cloud image generation (billed per call). Generates one 1024x1024 PNG and saves it locally in the same turn; returns saved_path and sha256. Default location .codepuppy/runs/<id>/artifacts/image.png; output_path must stay inside the project.",
+    description: `Code Puppy cloud image generation (billed per call). Generates one 1024x1024 PNG and saves it locally in the same turn; returns saved_path and sha256. Default location ${PROJECT_HIDDEN_DIR}/runs/<id>/artifacts/image.png; output_path must stay inside the project.`,
     args: { prompt: "What to draw (up to 4000 characters)", output_path: "Optional project-relative file path for the PNG" },
   },
   cloud_account_status: {
@@ -345,7 +346,7 @@ export const TOOL_TEXT = {
   },
   cloud_dispatch: {
     readable: "codepuppy:cloud_dispatch",
-    description: "Start a billed cloud task (pipeline kinds such as research, code-review, docs, office-report, data-analysis; or a bounded agent with declared tools). Returns job_id at once; when the task finishes the app saves its files under .codepuppy/runs/<job_id>/artifacts/ and posts them to this session. Do not poll; images use cloud_image_generate.",
+    description: `Start a billed cloud task (pipeline kinds such as research, code-review, docs, data-analysis; or a bounded agent with declared tools). Returns job_id at once; when the task finishes the app saves its files under ${PROJECT_HIDDEN_DIR}/runs/<job_id>/artifacts/ and posts them to this session. Do not poll; images use cloud_image_generate.`,
     args: { autonomy: "pipeline or bounded-agent", kind: "Pipeline kind", input: "Pipeline input object", objective: "Bounded-agent objective", capabilities: "Bounded-agent capabilities", budget: "Optional limits", constraints: "allowed_tools / denied_paths / network" },
   },
   cloud_status: {

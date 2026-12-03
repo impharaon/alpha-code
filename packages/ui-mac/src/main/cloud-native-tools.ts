@@ -7,6 +7,7 @@ import { decodeContract, decodeJsonContract, type RoutePurpose } from "@codepupp
 import type { CloudToolFailureV1 } from "../../../schema/src/codepuppy-cloud-tools"
 import type { CloudCallContext, CloudCallReply, CloudCallRequest, CloudCallTool } from "../shared/cloud-native-bridge"
 import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
+import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
 import type { CloudJobEnvelope } from "../preload/types"
 import { guardCloudEnvelope } from "./cloud-envelope-guard"
 import type { CloudFailure, MainCloudHttpClient } from "./main-cloud-http-client"
@@ -187,7 +188,7 @@ export function createCloudNativeTools(deps: CloudNativeDeps) {
     if (failed(generated)) return generated
     const artifact = generated.artifacts[0]!
     const target = output ?? deps.runArtifactPath(call.directory, artifact.id, "image.png")
-    if (!target) return failure("output-path-unavailable", "the project has no writable .codepuppy directory")
+    if (!target) return failure("output-path-unavailable", `the project has no writable ${PROJECT_HIDDEN_DIR} directory`)
     const escaped = () => failure("output-path-outside-project", "the destination left the session project while the image was being generated; nothing was written", "none")
     if (!stillInsideProject(call.directory, target)) return escaped()
     fs.mkdirSync(path.dirname(target), { recursive: true })

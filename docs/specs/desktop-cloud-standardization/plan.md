@@ -465,6 +465,14 @@ last_reviewed: 2026-12-03
 | `packages/ui-mac/src/main/websearch-prompt-tool-parity.test.ts` | Major 6：A2 增加两条测试。四层（身份文件各账户态、`TOOL_TEXT`、种子技能正文、回流句）里点名的每个 `cloud_*` / `codepuppy_*` 都要在 A1 的真工具表里；另验证「call cloud_nonexistent」会被点名。 |
 | `packages/ui-mac/src/main/codepuppy-artifact-download.ts`、`packages/ui-mac/src/main/codepuppy-artifact-download.test.ts`、`packages/ui-mac/src/main/codepuppy-cloud-events.ts`、`packages/ui-mac/src/main/cloud-events-route.cases.ts`、`packages/ui-mac/src/main/subprocess-cases.test.ts` | Major 7：产物下载不传 `fetchImpl` 时、以及事件流，都走 `mainOutboundFetch`（#1898 的 main 出网传输）。cloud-events-route 用例数 5 → 6。 |
 
+**合并门前修正 — 全量门里的三处断言（偏离 54）**
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/ext/src/context-injection.ts`、`packages/ext/src/context-injection-inventory.snapshot.txt`、`packages/ui-mac/src/main/cloud-native-tools.ts` | 项目隐藏目录名改取 `PROJECT_HIDDEN_DIR`（`#1569 AC7`）：`cloud_image_generate`、`cloud_dispatch` 的说明，以及 `output-path-unavailable` 的文案。`cloud_dispatch` 的示例 kind 去掉 `office-report`（已钉的流水线登记里没有它）。库存快照重生，只有 `cloud_dispatch` 一行（340 → 325 字节）。 |
+| `packages/ui-mac/src/main/process-fence-wiring.test.ts` | sidecar 放行集合按偏离 2 收窄后，断言改为三个平台主机放行、`alpha-cloud.tidelabs.click` 拒绝，日志行由 7 个目的地改为 6 个。启动之后的断言放进 `try / finally`，失败时也会停掉监听。 |
+| `packages/ui-mac/src/main/image-input-capability.engine.cases.ts` | O4 的长提示由 60,000 字改为 36,000 字。 |
+
 ### 顺序
 
 1. **单元 1。** 先写 I1–I4、P1–P3，在 `f80be5b8fb` 上记下失败：分类为 `plugin`；只读档询问 `cloud_status`。再落钉版、schema、铸造、放行与两份 ADR。相关检查：contracts-consumer 四份测试与 `check:vendor`、`first-party-seed`、schema 新测试、`identity`、`resolver`、`register-policy`、`codepuppy-config-injection` 的既有宿主，以及 schema、ext、ui-mac 的 typecheck。种子发布不在时，单元 1 先落其余部分，种子留 `BLOCKED` 交编排器。
@@ -594,6 +602,7 @@ last_reviewed: 2026-12-03
 51. 2026-12-04 · R1 Major 5 · **本机判出的识图失败也走 `CloudToolFailureV1`。** 平台或桥给的失败原样抛出，桥失败的码与 `callCloud` 一致（`cloud-bridge-timeout` / `cloud-bridge-unavailable`）。解不开图、回答没有正文、发送抛错这几类没有平台失败体：以失败类为 code、`next: "none"`；未登录用 `NOT_AUTHENTICATED`。
 52. 2026-12-04 · R1 Major 6 · **第 2 层读全部第一方包的 `SKILL.md`，唯一例外按上下文去掉。** 范围同偏离 39，不只 core-skills。逐条核实后只有 `from codepuppy_office import` 一种写法不算工具（Office 技能让脚本导入的 Python 模块；它不是配置键或环境变量）。同名写成「调用它」仍会被点名。第 3 层是 `CLOUD_RUN_RETURN_TEMPLATE`。
 53. 2026-12-04 · R1 Major 7 · **改默认值，不改调用方。** 生产调用方（`codepuppy-cloud-jobs.ts`、原生生图）不传 `fetchImpl`，改默认值就覆盖了两条路；事件流没有注入口，直接用 `mainOutboundFetch`。组合根未安装传输时它就是全局 `fetch`，原有用例不受影响。
+54. 2026-12-04 · 合并门 · **全量门查出三处断言。** ① `attachment-path.test.ts` 的 `#1569 AC7` 查出三处 `.codepuppy` 字面量（单元 2 写入），改取常量。② `process-fence-wiring.test.ts` 仍期望 sidecar 放行云主机；偏离 2 收窄后它应被拒。该用例原先在监听停掉之前就抛了，漏掉的服务让同文件后续钩子超时。③ `image-input-capability.engine.cases.ts` 的 O4：工具表多了 10 个原生 `cloud_*`（24 → 34），60,000 字的长提示连同工具说明越过了自动压缩线（40000 窗口留 16000，超过 24000 先压缩）。压缩后主请求里找不到长提示，改为 36,000 字（约 9,000 token）后仍收窄到 30000 以下，O4 两条都过。
 
 可选项（不在本片）：
 

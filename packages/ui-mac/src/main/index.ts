@@ -46,7 +46,7 @@ import { registerIpcHandlers, sendMenuCommand } from "./ipc"
 import { registerExtIpcHandlers } from "./ext-ipc"
 import { refreshRemoteCatalog } from "./remote-catalog"
 import { registerAccountIpcHandlers } from "./account-ipc"
-import { onCloudAuthChanged, registerCloudIpcHandlers, resumeCloudRunDelivery } from "./cloud-ipc"
+import { cloudNativeAccess, cloudNativeTools, onCloudAuthChanged, onCloudRunReady, registerCloudIpcHandlers, resumeCloudRunDelivery } from "./cloud-ipc"
 import { registerArtifactIpcHandlers } from "./artifact-ipc"
 import { initializeArtifactQuotaEnvironment } from "./artifact-service"
 import { registerHtmlPreviewIpcHandlers } from "./html-preview-host"
@@ -133,7 +133,7 @@ import { reconcilePreinstalledPackages } from "./first-party-reconcile"
 import { readPreinstallSeed, seedPackageFiles } from "./first-party-seed"
 import { resourcesRoot } from "./runtime-resources"
 import { runGlobalEcosystemGate } from "./ecosystem-gate"
-import { enableProxy, applyAuthEnv, ensureFreshToken, getAuthRenewalTiming, getAuthState, getTokenGeneration, initAuthEnv, isStoredTokenExpired, logout as authLogout, getArchiveAccessToken, getAuthIdentityEpoch, getAuthIdentityTag, markTokenGenerationApplied, probeStoredAuthDecryption, setAuthDeps, setAuthMode, startAuth } from "./codepuppy-auth"
+import { enableProxy, applyAuthEnv, onCloudAccessChanged, ensureFreshToken, getAuthRenewalTiming, getAuthState, getTokenGeneration, initAuthEnv, isStoredTokenExpired, logout as authLogout, getArchiveAccessToken, getAuthIdentityEpoch, getAuthIdentityTag, markTokenGenerationApplied, probeStoredAuthDecryption, setAuthDeps, setAuthMode, startAuth } from "./codepuppy-auth"
 import { resetWalletSession } from "./wallet-window"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
 import { createChatArchiveUploader } from "./chat-archive-uploader"
@@ -1080,7 +1080,18 @@ const main = Effect.gen(function* () {
     { stop: () => killSidecar(), refresh: () => requestSidecarRespawn?.("connector-change") ?? Promise.resolve(false) },
     (directory) => server?.projectConfigView(directory) ?? Promise.resolve(undefined),
     () => automationEngine?.connection() ?? Promise.reject(Error("runtime-unavailable")),
+    // #1897(ADR-055):原生云工具交给 main 执行;就绪态只看凭据与续期态。
+    { call: (request) => cloudNativeTools.call(request), cancel: (id) => cloudNativeTools.cancel(id), access: cloudNativeAccess },
   )
+  // #1897:云能力就绪态变化推给两台引擎;云任务回流推给两台,发起会话所在的那台受理(另一台答 elsewhere)。
+  onCloudAccessChanged(() => {
+    codepuppySidecar.cloudAccessChanged()
+    automationSidecar.cloudAccessChanged()
+  })
+  onCloudRunReady((run) => {
+    codepuppySidecar.cloudRunReady(run)
+    automationSidecar.cloudRunReady(run)
+  })
   // REQ-234 `#1529`:「待重载」原因变了(重载请求 / ext 报告 / sidecar 连上或断开)⇒ 定制中心重读三档视图。
   codepuppySidecar.onViewChanged(() => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("ext-hub-view-changed")

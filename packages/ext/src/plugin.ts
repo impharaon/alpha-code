@@ -9,7 +9,7 @@ import { aliasPluginMcpTools } from "./plugin-package-tools"
 import { DOCUMENT_PYTHON_HOST, documentHost, documentPythonEnvironmentFor } from "../../util/src/codepuppy-document"
 import { declaredFirstPartyTools } from "../../core/src/mcp/codepuppy-first-party-mcp"
 import { checkCodePuppyOfficeMcpSafety } from "../../ui-mac/src/shared/office-advisories"
-import { videoUnderstandingTransform } from "./video-understanding"
+import { createCloudVideoTool } from "./video-understanding"
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { delimiter, dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -62,7 +62,8 @@ import { readPackageAllowSet } from "./gen-skill-paths"
 import { enabledPluginBinDirectories, managedMcpAllowedHere, managedSkillAllowedHere, managedSkillIdentity } from "./package-scope"
 import { modelFacts } from "./model-facts"
 import { documentSessionActive, publishedDocumentHost, recordDocumentPageView, registerDocumentTools } from "./document-register"
-import { cloudVisionToolId } from "./cloud-vision"
+import { CLOUD_VISION_TOOL, cloudVisionToolId } from "./cloud-vision"
+import { createCloudTools, subscribeCloudRuns } from "./cloud-tools"
 import { createCloudVisionHooks } from "./cloud-vision-hooks"
 import { createAttachmentReaderHooks } from "./attachment-reader-hooks"
 import { createAgentMentionHooks } from "./agent-mention-hooks"
@@ -136,7 +137,7 @@ export const CodePuppyExt: Plugin.Plugin = {
     processState().managedMcpNames.set(bootstrap.paths.globalRoot, seenMcp)
     for (const pkg of readRuntimeSnapshot(bootstrap.paths.globalRoot)?.packages ?? []) for (const item of pkg.entries) if (item.entry.kind === "mcp" && item.hostName) seenMcp.add(item.hostName)
     // SPEC-engine-config-fence BR-03:工具策略文档由 main 写 —— 有 parentPort 时桥给出 main 的写者(DESIGN-engine-config-fence §4.5)
-    const policy = await registerPolicy(context, processState().hubBridge.unattended, processState().hubBridge.installSubject, processState().hubBridge.toolPolicy, processState().hubBridge.network, processState().hubBridge.readWriteScope)
+    const policy = await registerPolicy(context, processState().hubBridge.unattended, processState().hubBridge.installSubject, processState().hubBridge.toolPolicy, processState().hubBridge.network, processState().hubBridge.readWriteScope, () => processState().hubBridge.cloudAccess()?.host)
     const directory = context.location.directory
     const { hubBridge, reloads } = processState()
     const registration = {}
@@ -196,13 +197,54 @@ export const CodePuppyExt: Plugin.Plugin = {
           () => false,
         )
 
+      // `#1419`(REQ-228):看不了图的模型 —— 图片送云端识图,模型可按编号 / 路径追问。登记簿按本 Location 建
+      // (#223 R7 的纪律);能力真源是引擎目录里的模型(modelFacts);转写正文跨重启缓存在插件存储里。
+      // #1897:识图经主进程(就绪态 + 原生 `cloud_vision`),所以建在工具表之前,原生识图工具与其余云工具同处注册。
+      const vision = createCloudVisionHooks({
+        directory,
+        documentPageView: (sessionID, view) => recordDocumentPageView(context.location, sessionID, view),
+        isVideoFrames: async (tool) => {
+          const facts = await policy.factsFor(tool)
+          return facts?.identity.source === "mcp" && facts.authority.kind === "codepuppy-bundled" && facts.identity.origin === "codepuppy-video" && facts.identity.name === "frames"
+        },
+        // 目录查不到(或查询失败)⇒ undefined ⇒ 按看不了图处理(基线 §2-B 第 6 条)。
+        seesImages: (model) =>
+          modelFacts(context, model).then(
+            (facts) => facts.image,
+            () => undefined,
+          ),
+        storage: { get: (key) => context.storage.get(key), set: (key, value) => context.storage.set(key, value) },
+        bridge: hubBridge,
+        error,
+      })
+
+      // #1897(AC-02 R2):视频理解是恒在的原生工具;随包视频服务的 `understand` 核验通过后交出本机准备、从工具表移除
+      // (核验用的工具事实在下方视频变换登记前取到)。
+      let videoFacts: Awaited<ReturnType<typeof policy.videoToolFacts>> | undefined
+      const cloudVideo = createCloudVideoTool({
+        directory,
+        bridge: hubBridge,
+        verified: (tool) => {
+          const facts = videoFacts?.(tool as never)
+          return (
+            facts?.identity.source === "mcp" &&
+            facts.identity.origin === "codepuppy-video" &&
+            facts.identity.name === "understand" &&
+            facts.authority.kind === "codepuppy-bundled"
+          )
+        },
+      })
       // ── 工具表(P8)──────────────────────────────────────────────────────────────────────────
       await context.tool.transform((editor) => {
-        for (const tool of createCodePuppyTools({ context, reloads }))
+        for (const tool of createCodePuppyTools({ context, reloads, bridge: hubBridge }))
           editor.add(tool)
         for (const tool of createHubTools(hubBridge, context, policy.askInstall)) editor.add(tool)
+        // #1897(ADR-055):原生云工具;识图由识图钩子提供(用本会话的图片登记簿),视频理解见下方的视频变换。
+        for (const tool of createCloudTools(hubBridge, context)) editor.add(tool)
+        editor.add(vision.tool())
+        editor.add(cloudVideo.tool)
         for (const tool of editor.list()) {
-          const stage = tool.id === "shell" ? "generate" : tool.id === "read" || tool.id === cloudVisionToolId(bootstrap) ? "inspect" : undefined
+          const stage = tool.id === "shell" ? "generate" : tool.id === "read" || tool.id === CLOUD_VISION_TOOL || tool.id === cloudVisionToolId(bootstrap) ? "inspect" : undefined
           if (!stage) continue
           editor.update(tool.id, (entry) => {
             const execute = entry.execute
@@ -217,8 +259,10 @@ export const CodePuppyExt: Plugin.Plugin = {
         }
       })
 
-      // `#1419`(REQ-228):看不了图的模型 —— 图片送云端识图,模型可按编号 / 路径追问。登记簿按本 Location 建
-      // (#223 R7 的纪律);能力真源是引擎目录里的模型(modelFacts);转写正文跨重启缓存在插件存储里。
+      // #1897:云能力就绪态向 main 现取一次(不等它:main 在 sidecar 接上时也会推,之后变化再推);云任务回流投进发起会话。
+      if (hubBridge.available) void hubBridge.refreshCloudAccess().catch(() => undefined)
+      const releaseCloudRuns = subscribeCloudRuns(context, hubBridge)
+      cleanups.push(releaseCloudRuns)
       const packageHooks = await registerPackageHooks(context, { root: bootstrap.paths.globalRoot, projectRoot: () => projectRootFor(directory)?.directory, log: error, policy, unattended: hubBridge.unattended })
       const releasePackageSessions = hubBridge.onPackageSession(message => packageHooks.receiveSession(message))
       cleanups.push(async () => { releasePackageSessions(); await packageHooks.dispose() })
@@ -235,40 +279,9 @@ export const CodePuppyExt: Plugin.Plugin = {
         }, cause => error(`[@codepuppy/ext] package language preview failed: ${describe(cause)}`))
       })
       cleanups.push(async () => { releaseLanguageOpens(); previewDiagnostics.clear(); await languages.dispose() })
-      const vision = createCloudVisionHooks({
-        directory,
-        documentPageView: (sessionID, view) => recordDocumentPageView(context.location, sessionID, view),
-        isVideoFrames: async (tool) => {
-          const facts = await policy.factsFor(tool)
-          return facts?.identity.source === "mcp" && facts.authority.kind === "codepuppy-bundled" && facts.identity.origin === "codepuppy-video" && facts.identity.name === "frames"
-        },
-        // 目录查不到(或查询失败)⇒ undefined ⇒ 按看不了图处理(基线 §2-B 第 6 条)。
-        seesImages: (model) =>
-          modelFacts(context, model).then(
-            (facts) => facts.image,
-            () => undefined,
-          ),
-        storage: { get: (key) => context.storage.get(key), set: (key, value) => context.storage.set(key, value) },
-        error,
-      })
-
       await context.tool.transform((editor) => vision.transform(editor))
-      const videoFacts = await policy.videoToolFacts()
-      await context.tool.transform(
-        videoUnderstandingTransform({
-          directory,
-          bridge: processState().hubBridge,
-          verified: (tool) => {
-            const facts = videoFacts(tool as never)
-            return (
-              facts.identity.source === "mcp" &&
-              facts.identity.origin === "codepuppy-video" &&
-              facts.identity.name === "understand" &&
-              facts.authority.kind === "codepuppy-bundled"
-            )
-          },
-        }),
-      )
+      videoFacts = await policy.videoToolFacts()
+      await context.tool.transform(cloudVideo.transform)
 
       // `#1553`(REQ-236 §2.6)/ I11':暂存附件 ⇒ 本次请求里换成读取指令;逐服务状态取本 Location 的 MCP 列表。
       const attachments = createAttachmentReaderHooks({

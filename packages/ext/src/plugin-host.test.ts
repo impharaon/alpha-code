@@ -190,7 +190,7 @@ it.live("权威 · 工具策略(I3):ext 的默认导出装上后,Code Puppy 策�
   }),
 )
 
-it.live("P1 / P8:真宿主装上 ext 的默认导出 —— 八个 codepuppy 工具进工具表(一等工具,不进 Code Mode),codepuppy_echo 经真工具执行返回", () =>
+it.live("P1 / P8:真宿主装上 ext 的默认导出 —— ext 的工具(codepuppy_* 与 #1897 原生 cloud_*)全进工具表(一等工具,不进 Code Mode),codepuppy_echo 经真工具执行返回", () =>
   Effect.gen(function* () {
     env({})
     yield* activate(CodePuppyExt)
@@ -198,9 +198,10 @@ it.live("P1 / P8:真宿主装上 ext 的默认导出 —— 八个 codepuppy 工
     const listed = (yield* tools.list()).map((tool) => tool.id)
     expect(listed.toSorted()).toEqual(Object.keys(TOOL_TEXT).toSorted())
     const snapshot = yield* tools.snapshot()
-    const ours = snapshot.definitions.filter((definition) => definition.name.startsWith("codepuppy_"))
+    const ours = snapshot.definitions.filter((definition) => definition.name in TOOL_TEXT)
     expect(ours.map((definition) => definition.name).toSorted()).toEqual(Object.keys(TOOL_TEXT).toSorted())
     expect(JSON.stringify(snapshot.codeModeCatalog ?? {})).not.toContain("codepuppy_")
+    expect(JSON.stringify(snapshot.codeModeCatalog ?? {})).not.toContain("cloud_")
     for (const definition of ours)
       expect(definition.description).toBe(TOOL_TEXT[definition.name as keyof typeof TOOL_TEXT].description)
     const result = yield* snapshot.execute({ ...ids, call: { type: "tool-call", id: "call_echo", name: "codepuppy_echo", input: { text: "hi", shout: true } } })

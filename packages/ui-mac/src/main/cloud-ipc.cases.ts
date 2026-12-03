@@ -10,6 +10,9 @@
 // 这层 stub 掉了网络与磁盘,证明的是接线不是端到端 —— 端到端归 #660 的 L1 核验清单。
 
 import { beforeEach, describe, expect, mock, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 type SentRecord = { window: string; channel: string; payload: unknown }
 const order: string[] = []
@@ -162,10 +165,12 @@ mock.module("./codepuppy-cloud-events", () => ({
   isTerminalCloudEvent: () => false,
   subscribeCloudJobEvents: () => () => {},
 }))
+/** #1897:run 的 artifacts.json 落在哪(回流读发起会话);默认指向不存在的文件 = 没有 manifest。 */
+let manifestPath = "/tmp/unused"
 mock.module("./codepuppy-workdir", () => ({
   ensureCodePuppyScaffold: () => true,
   isSafeRunId: (id: unknown) => typeof id === "string" && /^job_[a-z0-9]+$/.test(id),
-  safeResolveInCodePuppy: () => "/tmp/unused",
+  safeResolveInCodePuppy: () => manifestPath,
   sanitizeArtifactName: (name?: string) => name ?? "artifact",
   reserveArtifactSavedName: (
     _artifactsDir: string,
@@ -192,6 +197,8 @@ mock.module("./codepuppy-auth", () => ({
   getAccessTokenIdentity: async () => ({ error: "unused" }),
   getAuthIdentityEpoch: () => 1,
   getAuthIdentityTag: () => "acct",
+  // #1897:cloud-ipc 的原生云工具执行面读云能力就绪态(本 harness 不跑原生云工具,只需让 import 解析)。
+  cloudAccessState: () => "logged-out",
 }))
 mock.module("./codepuppy-web-upload-consent", () => ({
   requestUploadConsent: async () => ({ error: "unused" }),
@@ -416,6 +423,35 @@ describe("#1551 r1 cloud-run-saved only for a complete delivery", () => {
     await settle("/proj-r1-saved", "saved")
     expect(savedTo().map((s) => s.window).sort()).toEqual(["A", "B"])
     expect(savedTo()[0]!.payload).toEqual({ directory: "/proj-r1-saved", runId: "job_abc" })
+  })
+})
+
+// #1897(AC-02 N5):产物完整核验落盘、且是某个会话发起的云任务 ⇒ 交给 sidecar 回流到那个会话;
+// 有 failures、或 manifest 里没有发起会话(表单 / 面板派发)⇒ 不回流。
+describe("#1897 N5 run return leaves main only for a complete, session-dispatched run", () => {
+  test("origin.sessionID + zero failures ⇒ exactly one run-ready; failures or no origin ⇒ none", async () => {
+    const { onCloudRunReady } = await import("./cloud-ipc")
+    const runs: unknown[] = []
+    const stop = onCloudRunReady((run) => void runs.push(run))
+    const dir = mkdtempSync(join(tmpdir(), "cloud-run-ready-"))
+    manifestPath = join(dir, "artifacts.json")
+    const manifest = (origin?: object) =>
+      writeFileSync(manifestPath, JSON.stringify({ schemaVersion: 1, runId: "job_abc", updatedAt: "2026-12-03T00:00:00Z", artifacts: [], ...(origin ? { origin } : {}) }))
+    try {
+      manifest({ sessionID: "ses_a", recordedAt: "2026-12-03T00:00:00Z" })
+      await saveRun({ sender: windows[0]!.webContents }, "/proj", "job_abc")
+      expect(runs).toEqual([{ directory: "/proj", sessionID: "ses_a", runId: "job_abc", dir: "/proj/.alpha/runs/job_abc", files: ["artifacts/a.md"] }])
+      saveResult = { ...saveResult, failures: [{ scope: "download", artifactId: "art_1", code: "network" }] }
+      await saveRun({ sender: windows[0]!.webContents }, "/proj", "job_abc")
+      saveResult = { ...saveResult, failures: [] }
+      manifest()
+      await saveRun({ sender: windows[0]!.webContents }, "/proj", "job_abc")
+      expect(runs).toHaveLength(1)
+    } finally {
+      stop()
+      manifestPath = "/tmp/unused"
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

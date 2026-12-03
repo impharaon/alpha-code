@@ -1,5 +1,6 @@
 import { buildPackageManagerControlReply, buildWriteScopeReply, type PackageManagerControlHandler, type WriteScopeRequest, type WriteScopeReply } from "./codepuppy-sidecar-messages"
 import type { VideoBridgeRequest, VideoBridgeReply } from "../shared/video-understanding"
+import type { CloudAccessStateV1, CloudCallReply, CloudCallRequest, CloudRunReady } from "../shared/cloud-native-bridge"
 import { linkedPluginSourceGap } from "./plugin-package-config"
 import { networkEgressActivity, type NetworkInspection } from "./network-egress-activity"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
@@ -507,12 +508,22 @@ export type CodePuppySidecarHost = {
   attach(post: (message: CodePuppySidecarOutbound) => void, generation?: number, inspect?: NetworkInspection): (reason: string) => void
   /** S-02: forward one successful workspace preview open to the attached sidecar; main runs no language server. */
   openLanguageFile(projectRoot: string, fileUri: string): void
+  /** #1897:云能力就绪态变了,推给每个已连接的 sidecar(不重启引擎)。 */
+  cloudAccessChanged(): void
+  /** #1897:带会话来源的云任务产物已核验落盘;推给已连接的 sidecar,直到某个会话受理。 */
+  cloudRunReady(run: CloudRunReady["run"]): void
   /** Design v3.4 R-l: latest state per package language server, only for the package's current installed tree. */
   languageServers(packageId: string, treeDigest: string | undefined): { sourceName: string; state: PackageLanguageStatusMessage["state"]; detail?: string }[]
 }
 
 export function createCodePuppySidecarHost(deps: {
   video?: (request: VideoBridgeRequest) => Promise<VideoBridgeReply>
+  /** #1897:原生云工具的执行面(cloud-native-tools.ts)与云能力就绪态;缺席(测试宿主)⇒ 答 not-authenticated / logged-out。 */
+  cloud?: {
+    call(request: CloudCallRequest): Promise<CloudCallReply>
+    cancel(id: number): void
+    access(): { state: CloudAccessStateV1; host?: string }
+  }
   videoDisconnected?:()=>Promise<void>
   view: HubViewService
   requests: HubRequestStages
@@ -529,6 +540,8 @@ export function createCodePuppySidecarHost(deps: {
 }): CodePuppySidecarHost {
   let videoConnection: object | undefined
   const posts = new Set<(message: CodePuppySidecarOutbound) => void>()
+  /** #1897:已核验落盘、还没被会话受理的云任务回流(按项目 + run);受理回执到了才删。 */
+  const cloudRuns = new Map<string, CloudRunReady["run"]>()
   // Latest value per packageId + entryId; a state computed for another installed tree is not the package's state.
   const languageStates = new Map<string, Map<string, PackageLanguageStatusMessage>>()
   const reply = (post: (message: CodePuppySidecarOutbound) => void, message: CodePuppySidecarOutbound) => {
@@ -553,6 +566,29 @@ export function createCodePuppySidecarHost(deps: {
       }
       if (inbound.type === "codepuppy.write-scope.request") {
         readWriteScope(inbound).then((result) => reply(post, buildWriteScopeReply(inbound.id, result)), () => reply(post, buildWriteScopeReply(inbound.id, { error: "unavailable" })))
+        return true
+      }
+      if (inbound.type === "codepuppy.cloud.call") {
+        const cloud = deps.cloud
+        if (!cloud) {
+          reply(post, { type: "codepuppy.cloud.call.reply", id: inbound.id, ok: false, failure: { ok: false, code: "not-authenticated", message: "the cloud is not available in this host", next: "codepuppy_access" } })
+          return true
+        }
+        cloud.call(inbound).then((value) => reply(post, value))
+        return true
+      }
+      if (inbound.type === "codepuppy.cloud.call.cancel") {
+        deps.cloud?.cancel(inbound.id)
+        return true
+      }
+      if (inbound.type === "codepuppy.cloud.access.get") {
+        reply(post, { type: "codepuppy.cloud.access", id: inbound.id, ...(deps.cloud?.access() ?? { state: "logged-out" as const }) })
+        return true
+      }
+      if (inbound.type === "codepuppy.cloud.run-admission") {
+        // 交互 / 自动化两台引擎都收到推送,各有自己的一份待投:本台投进了、或本台有该目录却没有这个会话 ⇒ 删本台这份;
+        // 本台没有该目录的 Location ⇒ 留着,下次接上时再推。
+        if (inbound.status !== "elsewhere") cloudRuns.delete(`${inbound.directory}\0${inbound.runId}`)
         return true
       }
       if(inbound.type === "codepuppy.video.understand") {
@@ -628,9 +664,22 @@ export function createCodePuppySidecarHost(deps: {
       if (!states.size) languageStates.delete(packageId)
       return [...states.values()].map(({ sourceName, state, detail }) => ({ sourceName, state, ...(detail === undefined ? {} : { detail }) }))
     },
+    cloudAccessChanged() {
+      const access = deps.cloud?.access()
+      if (!access) return
+      for (const post of posts) reply(post, { type: "codepuppy.cloud.access", ...access })
+    },
+    cloudRunReady(run) {
+      cloudRuns.set(`${run.directory}\0${run.runId}`, run)
+      for (const post of posts) reply(post, { type: "codepuppy.cloud.run-ready", run })
+    },
     attach(post, generation, inspect) {
       const connection={}
       videoConnection=connection
+      // #1897:接上就告诉 ext 当前云能力就绪态,并补推还没被会话受理的云任务回流。
+      const access = deps.cloud?.access()
+      if (access) reply(post, { type: "codepuppy.cloud.access", ...access })
+      for (const run of cloudRuns.values()) reply(post, { type: "codepuppy.cloud.run-ready", run })
       const detachNetwork = process.platform === "darwin" && generation !== undefined && inspect ? networkEgressActivity.attach(generation, post, inspect) : undefined
       // Unattended execution attaches only to the automation instance in server.ts.
       const detachReloads = deps.reloads.attach(post)

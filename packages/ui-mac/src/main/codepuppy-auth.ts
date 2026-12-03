@@ -307,7 +307,38 @@ function deriveState(): AuthState {
 // invoke inside preload's subscribe(), so no subscriber is starved. expiresAt is intentionally NOT in
 // the signature — a bare token rotation must not wake the UI.
 let lastPublishedSig: string | undefined
+
+/**
+ * #1897(D-12):云能力就绪只看凭据与续期态,不看对话模型走平台还是自带密钥。主进程原生云工具、ext 的
+ * `codepuppy_access` 与身份事实都读它;变化时推给每个已连接的 sidecar,不重启引擎。
+ */
+export type CloudAccessState = "ready" | "recovering" | "logged-out"
+export function cloudAccessState(): CloudAccessState {
+  const state = deriveState()
+  if (state.status !== "logged-in") return "logged-out"
+  return state.platformStatus === "ready" ? "ready" : "recovering"
+}
+const cloudAccessListeners = new Set<(state: CloudAccessState) => void>()
+let lastCloudAccess: CloudAccessState | undefined
+export function onCloudAccessChanged(listener: (state: CloudAccessState) => void): () => void {
+  cloudAccessListeners.add(listener)
+  return () => cloudAccessListeners.delete(listener)
+}
+function notifyCloudAccess() {
+  const next = cloudAccessState()
+  if (next === lastCloudAccess) return
+  lastCloudAccess = next
+  for (const listener of cloudAccessListeners) {
+    try {
+      listener(next)
+    } catch (error) {
+      getLogger().warn(`codepuppy-auth: cloud access listener threw: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+}
+
 function publish() {
+  notifyCloudAccess()
   // #1686 R1 M1:身份变化要送达每一个产品窗口,否则第二个窗口留着上一个账号的余额与结论。
   const wins = (getWindows ? getWindows() : [getWindow()]).filter((win): win is BrowserWindow => !!win && !win.isDestroyed())
   if (wins.length === 0) return
@@ -361,7 +392,8 @@ export function applyAuthEnv() {
   const devToken = devPlatformToken()
   // alpha-web#283 AC4:旧客户端 id 签出的凭据在强制刷新成功前一律不物化(连同下面的 MCP 凭证)——
   // 引擎拿不到它,就不会带着它去调平台。
-  const loggedInPlatform =
+  // #1897(D-12):这个判定只决定平台模型代理地址(`routesPlatformModels`);云工具在不在场看 cloudAccessState()。
+  const routesPlatformModels =
     deriveState().status === "logged-in" &&
     (Boolean(devToken) || (stored.mode === "platform" && issuedToCurrentClient()))
   const ep = preferredEndpoints()
@@ -369,7 +401,9 @@ export function applyAuthEnv() {
   delete process.env.CODEPUPPY_API_KEY
   delete process.env.CODEPUPPY_CLOUD_TOKEN
   delete process.env.CODEPUPPY_MCP_TOKEN
-  if (!loggedInPlatform || !base) return
+  // 不走平台模型时清掉应用自己写的平台模型地址(用户导出的保留),不留无凭据的平台节点。
+  if (!routesPlatformModels && !exported.model) delete process.env.CODEPUPPY_BASE_URL
+  if (!routesPlatformModels || !base) return
   if (!exported.model) process.env.CODEPUPPY_BASE_URL = `${base}${CODEPUPPY_PATHS.modelProxy}`
   // mcp: a discovered/pinned mcp URL wins; else derive from the CLOUD worker base (ADR-016: the MCP
   // facade lives on `alpha-cloud`, NOT the model gateway which 404s /mcp). ep.cloud always resolves

@@ -74,6 +74,7 @@ import { Agent } from "../../schema/src/agent.ts"
 import { toLLMMessages } from "../../core/src/session/runner/to-llm-message.ts"
 import { STAGED_ATTACHMENT_PART_NAME, stagedAttachmentPart } from "./staged-attachment-part"
 import { activate, it, recordingContext, recordingMcp } from "./plugin-host.harness"
+import { installFakeCloudMain } from "./cloud-main.harness"
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..", "..")
 const PROMISE_DIR = join(REPO_ROOT, "packages", "plugin", "src", "promise")
@@ -476,6 +477,9 @@ describe("③b system 咽喉:输出 == 输入 + 登记过的替换,一个字不�
   })
   it.live("`#1419` 看不了图的模型:恰好多一段,且是登记过的说明;云端不可用 ⇒ 离线那一句,可用 ⇒ 带工具 id 的那一句;两句都不提 gemini;能力未知按看不了图", () =>
     Effect.gen(function* () {
+      // #1897:云端可不可用只看 main 推来的就绪态。
+      const main = installFakeCloudMain("logged-out")
+      yield* Effect.addFinalizer(() => Effect.sync(() => main.restore()))
       yield* activate(visionModels)
       yield* activate(CodePuppyExt)
       const input = [readBase("plugin/system-prompt/anthropic.txt")]
@@ -483,13 +487,11 @@ describe("③b system 咽喉:输出 == 输入 + 登记过的替换,一个字不�
       expect(unexplainedSystem(input, offline)).toEqual([])
       expect(offline).toHaveLength(2)
       expect(offline[1]).toBe(VISION_SYSTEM_NOTE_OFFLINE_TEXT)
-      const token = join(root, "mcp-token")
-      writeFileSync(token, "tok-throat\n")
-      handOver(token, "tok-throat\n")
-      republish({ platform: { modelProxyBaseURL: "https://gateway.invalid/v1" }, cloudMcp: testCloudMcp("https://cloud.invalid/mcp", token) })
+      main.setAccess("ready")
+      yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 0)))
       const online = systemOf(yield* runContext(input, BLIND))
       expect(unexplainedSystem(input, online)).toEqual([])
-      expect(online[1]).toContain("codepuppy_vision")
+      expect(online[1]).toContain("cloud_vision")
       for (const note of [offline[1]!, online[1]!]) expect(/gemini/i.test(note)).toBe(false)
       const unknown = systemOf(yield* runContext(input, { providerID: "alpha", id: "ghost" }))
       expect(unexplainedSystem(input, unknown)).toEqual([])
@@ -546,6 +548,9 @@ describe("③c 工具表咽喉:每个 description 都是登记项,登记项也�
   )
   it.live("REQ-232 AC1 codepuppy_access is available without Cloud MCP and returns a login entry", () =>
     Effect.gen(function* () {
+      // #1897:答案来自 main 推来的就绪态(cloud-access.ts),不看云 MCP 定义与凭据表。
+      const main = installFakeCloudMain("logged-out")
+      yield* Effect.addFinalizer(() => Effect.sync(() => main.restore()))
       yield* activate(CodePuppyExt)
       const tools = yield* Tool.Service
       const snapshot = yield* tools.snapshot()
@@ -558,13 +563,12 @@ describe("③c 工具表咽喉:每个 description 都是登记项,登记项也�
         cloud_tools_enabled: false,
         login_hint: "在 CodePuppy 左侧栏账户区点「登录」,或打开定制中心的云端页点登录;登录完成后下一条消息起云端工具可用。",
       })
-      // The desktop producer's shape (main writes it into the bootstrap document). Presence is asked of the credential table main hands over
-      // (SPEC-stored-credentials-fence), never of the file: the reference's target here is a directory, so any content read would throw.
-      republish({ platform: { modelProxyBaseURL: "https://gateway.invalid/v1" }, cloudMcp: testCloudMcp("https://cloud.invalid/mcp", root) })
-      handOver(root, "tok-access\n")
+      main.setAccess("recovering")
+      expect(text(yield* call())).toMatchObject({ logged_in: true, state: "recovering", cloud_tools_enabled: false })
+      main.setAccess("ready", "cloud.invalid")
       const ready = text(yield* call())
-      expect(ready).toMatchObject({ logged_in: true, state: "ready", cloud_tools_enabled: false })
-      expect(JSON.stringify(ready)).not.toContain(root)
+      expect(ready).toMatchObject({ logged_in: true, state: "ready", cloud_tools_enabled: true })
+      expect(JSON.stringify(ready)).not.toContain("cloud.invalid")
     }),
   )
 })

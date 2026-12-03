@@ -1,26 +1,16 @@
 import type { VideoFrameReference } from "../../schema/src/codepuppy-video-progress"
 // cloud-vision — 看不了图的模型,把图送云端识图(`#1419`,REQ-228 基线 §2-B;云端半场 alpha-platform#484 已上线)。
 //
-// 两条路径,最终落到**同一个**识图接口 `POST <gateway>/v1/tools/vision`(基线 §2-0:能力只在 gateway 那条路由上):
-//   · 自动转写(产品自己的动作):`chat.message` 里对用户贴的图、`tool.execute.after` 里对 Read 读到的图,
-//     **直接打 HTTP**,不经 MCP tool —— 这不是模型发起的工具调用,不该出现在模型的工具轨迹里;
-//   · 模型追问:模型调 `codepuppy_vision` 时 `tool.execute.before` 把 `args.image` 原地换成压缩后的 base64。
+// 两条路径,最终落到**同一个**识图接口 `POST <gateway>/v1/tools/vision`(基线 §2-0:能力只在 gateway 那条路由上),
+// 自 #1897(ADR-055)起两条都经主进程:ext 把 VisionRequestV1 交给 hubBridge 的 `cloud_vision`,凭据(按用途的
+// `platform_access`)、目的地与 ApiErrorV1 都在 main(`ui-mac/src/main/cloud-native-tools.ts`);sidecar 不读平台地址、不读令牌。
+//   · 自动转写(产品自己的动作):context 钩子里对用户贴的图、Read 读到的图直接调,不出现在模型的工具轨迹里;
+//   · 模型追问:原生工具 `cloud_vision`(本模块的 VisionSession 解析 `image` 引用,见 cloud-vision-hooks.ts)。
 //
-// ── 凭据从哪来(2026-09-24 勘破)────────────────────────────────────────────────────
-// 引擎访问云端用的是登录铸的 `mcp_access` token:ui-mac 每次 fork 把云 MCP 定义写进启动文档的 `cloudMcp.definition`
-// 交给本插件(`#1698` G2,`codepuppy-bootstrap-build.ts`),定义里 `headers.Authorization = "Bearer {file:…CODEPUPPY_MCP_TOKEN}"`
-// (`cloud-sidecar-config.ts`,`#1195`);`installCloudMcp()` 已经在解析这个 `{file:}`。gateway 的 vision 路由
-// 对**这一条封印路径**额外接受 `mcp_access`(alpha-platform `worker.ts` visionHandler:`FORWARDED_MCP_AUTH_OPTS`
-// 与 `actionAllowed(auth, "cloud.dispatch")`),而云 MCP 的 `vision` 也只是把同一个 Authorization 原样转发
-// 到同一条路由(`cloud-mcp.ts` mount)。所以这里用的**就是**引擎经 MCP 访问云端的那份凭据,不另铸、不回退。
-// 路由的主机:平台节点地址(启动文档 platform.modelProxyBaseURL,main 由 `codepuppy-auth.ts` 落定,= `<platform>/v1`,platform 即 gateway 主机)的 origin。
-// 凭据在每次调用时从进程内凭据表现读(令牌续期后主进程整表推来;比引擎装配置时解析一次更新;SPEC-stored-credentials-fence,不读文件)。
-//
-// ── 「云端是否可用」(与 alpha-code#1411 同轴)──────────────────────────────────────
-// `#1411` / `#1442` 的判据是 `platformPays = 文档里有云 MCP && CODEPUPPY_MCP_TOKEN 密钥文件在场`,桌面侧
-// 「登录+有额度」与「登录+无额度」**不可区分**(account 契约没有只读额度查询),额度只在调用时以 402 出面。
-// 这里同一根轴:DEF 缺席 / 定义无 Authorization(= 密钥文件缺席时 ui-mac 给的 `enabled:false` 形状)/ `{file:}`
-// 读不到 ⇒ 未登录;HTTP 401/403 ⇒ 凭据失效;402 ⇒ 无额度;5xx / 网络 ⇒ 上游故障 —— 每一种都给用户说得出原因的话。
+// ── 「云端是否可用」────────────────────────────────────────────────────────────────
+// 唯一判据是 main 推来的云能力就绪态(CloudAccessState,与平台 / 自带密钥模式无关)。未登录 / 续期中 ⇒ 不出网;
+// 平台拒绝按 HTTP 状态与 ApiErrorV1 的 code 分类:401/403 ⇒ 凭据失效;402 ⇒ 无额度;5xx / 网络 ⇒ 上游故障 ——
+// 每一种都给用户说得出原因的话。额度只在调用时以 402 出面(account 契约没有只读额度查询)。
 //
 // ── 固定 `model:"qwen"`、`fallback_on_refusal:false`(owner 2026-09-23)──────────────────
 // Code Puppy 只用千问,审核拒绝不换 Gemini:qwen 拒图 ⇒ gateway 回 422 `content_refused`、不扣费,这里显示
@@ -32,12 +22,12 @@ import type { VideoFrameReference } from "../../schema/src/codepuppy-video-progr
 // (路径 / 文件名)。Read 那一步走的就是引擎自己的权限判定;没读过的路径在这里只会得到一句「先用 Read 读它」。
 // 登记簿按会话建,内容哈希去重;进程重启后由 `experimental.chat.messages.transform` 从历史消息里重建。
 
-import { codepuppyBootstrap, routePlatformUrl, type CodePuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
 import { createHash } from "node:crypto"
-import { readCodePuppyCredential } from "../../util/src/codepuppy-credentials"
 import path from "node:path"
-import { mcpEngineToolId, resolveFileRefs } from "./cloud-websearch-kill"
-import { cloudMcpAuthorization } from "./cloud-access"
+import { codepuppyBootstrap, type CodePuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
+import type { CloudCallContext } from "../../ui-mac/src/shared/cloud-native-bridge"
+import { mcpEngineToolId } from "./cloud-websearch-kill"
+import type { HubBridge } from "./hub-bridge"
 import {
   contextText,
   renderTemplate,
@@ -49,10 +39,12 @@ import {
 } from "./context-injection"
 import { compressForVision, sniffImageMime, VISION_IMAGE_MAX_BYTES, type CompressedImage } from "./vision-image"
 
-/** 云 worker 自己 advertise 的远端工具名(alpha-platform `cloud-mcp.ts` mount);引擎 id 是 `<server>_vision`(`codepuppy_vision`)。 */
+/** #1897:原生识图工具(ADR-055)。 */
+export const CLOUD_VISION_TOOL = "cloud_vision"
+/** 云 worker 自己 advertise 的远端工具名(alpha-platform `cloud-mcp.ts` mount);0.2.8 / 0.3.0 的引擎 id 是 `<server>_vision`(`codepuppy_vision`)。 */
 export const CLOUD_VISION_REMOTE_TOOL = "vision"
-/** gateway 上唯一接受图片的路由(alpha-platform `contracts/v1/billing-actions.ts` `CLOUD_MCP_VISION_ROUTE`)。 */
-export const CLOUD_VISION_ROUTE = "/v1/tools/vision"
+/** 历史里识图工具的两个名字:原生 `cloud_vision` 与旧云 MCP 的 `codepuppy_vision`(回放审核拒绝时两者都认)。 */
+export const VISION_TOOL_NAMES: ReadonlySet<string> = new Set([CLOUD_VISION_TOOL, "codepuppy_vision"])
 /** owner 2026-09-23:Code Puppy 只用千问。封闭枚举的 key,不是上游 id。 */
 export const CLOUD_VISION_MODEL = "qwen"
 /** owner 2026-09-23:审核拒绝不换 Gemini(千问拒的图不经 Google 交给国内用户)。 */
@@ -62,46 +54,39 @@ export const CLOUD_VISION_TIMEOUT_MS = 90_000
 /** 每会话登记的图片上限(每张最多留一份原始 base64,≤ 5 MiB);超过丢最旧的。 */
 export const VISION_SESSION_MAX_IMAGES = 32
 
+/** 旧云 MCP 的识图工具 id(`codepuppy_vision`);启动文档没有云 MCP ⇒ undefined。单元 3 随云 MCP 一起退役。 */
 export function cloudVisionToolId(bootstrap: CodePuppyBootstrap = codepuppyBootstrap()): string | undefined {
   const server = bootstrap.cloudMcp?.name
   return server ? mcpEngineToolId(server, CLOUD_VISION_REMOTE_TOOL) : undefined
 }
 
-/** 平台节点地址(启动文档 platform.modelProxyBaseURL,`<platform>/v1`)的 origin + 识图路由;没有 = 未登录平台 / BYOK 态。 */
-export function cloudVisionEndpoint(bootstrap: CodePuppyBootstrap = codepuppyBootstrap()): string | undefined {
-  const preferred = bootstrap.platform.modelProxyBaseURL
-  if (!preferred) return undefined
-  const base = routePlatformUrl(preferred, preferred, bootstrap.platform.directModelProxyBaseURL, bootstrap.platform.routeRef)
-  try {
-    return new URL(CLOUD_VISION_ROUTE, new URL(base).origin).toString()
-  } catch {
-    return undefined
-  }
-}
-
-export type CloudVisionUnavailable = "not-logged-in" | "credential-unreadable"
+export type CloudVisionUnavailable = "not-logged-in"
+/** 一次识图的结果:平台回答原文,或带 HTTP 状态(平台拒绝时才有)与 ApiErrorV1 code 的失败。 */
+export type VisionSendResult =
+  | { readonly ok: true; readonly output: unknown }
+  | { readonly ok: false; readonly status?: number; readonly code: string; readonly message: string }
+export type VisionSend = (body: ReturnType<typeof visionRequestBody>, signal?: AbortSignal) => Promise<VisionSendResult>
 export type CloudVisionAccess =
-  | { readonly ok: true; readonly endpoint: string; readonly authorization: string }
+  | { readonly ok: true; readonly send: VisionSend }
   | { readonly ok: false; readonly reason: CloudVisionUnavailable }
 
+/** main 侧识图的超时(cloud-native-tools.ts SYNC_TIMEOUT_MS)之外再给桥留出的余量。 */
+const BRIDGE_MARGIN_MS = 10_000
+
 /**
- * 云端识图此刻可不可用,以及用哪份凭据。**每次调用现算**(令牌文件会被续期重写)。
- * 判据与 `#1411` 的 platformPays 同轴:云 MCP 定义在场且带 Authorization、`{file:}` 读得到 ⇒ 可用。
+ * 云端识图此刻可不可用,以及经哪条路发。**每次调用现算**:判据是 main 推来的就绪态(`cloudAccess()`);
+ * `call` 是这次识图挂在哪个会话 / 调用上(自动转写没有工具调用,由调用方给一个本次请求的标识)。
  */
-export function cloudVisionAccess(
-  bootstrap: CodePuppyBootstrap = codepuppyBootstrap(),
-  readFile: (p: string) => string = readCodePuppyCredential, // DESIGN-stored-credentials-fence §4.4 C-d:进程内凭据表
-): CloudVisionAccess {
-  const endpoint = cloudVisionEndpoint(bootstrap)
-  const header = cloudMcpAuthorization(bootstrap)
-  // 密钥文件缺席时 ui-mac 给的是不带 headers 的 enabled:false 形状(cloud-sidecar-config.ts 文件头第 3 条)。
-  if (!endpoint || !header) return { ok: false, reason: "not-logged-in" }
-  try {
-    const authorization = resolveFileRefs(header, readFile)
-    if (typeof authorization !== "string" || authorization.trim() === "") return { ok: false, reason: "credential-unreadable" }
-    return { ok: true, endpoint, authorization }
-  } catch {
-    return { ok: false, reason: "credential-unreadable" }
+export function cloudVisionAccess(bridge: Pick<HubBridge, "cloudAccess" | "cloudCall">, call: CloudCallContext, timeoutMs = CLOUD_VISION_TIMEOUT_MS): CloudVisionAccess {
+  if (bridge.cloudAccess()?.state !== "ready") return { ok: false, reason: "not-logged-in" }
+  return {
+    ok: true,
+    send: async (body, signal) => {
+      const reply = await bridge.cloudCall({ tool: "cloud_vision", input: body, call, timeoutMs: timeoutMs + BRIDGE_MARGIN_MS, signal })
+      if (reply.ok) return { ok: true, output: reply.output }
+      if ("failure" in reply) return { ok: false, ...(reply.status ? { status: reply.status } : {}), code: reply.failure.code, message: reply.failure.message }
+      return { ok: false, code: reply.reason === "timeout" ? "timeout" : "network", message: reply.detail }
+    },
   }
 }
 
@@ -120,12 +105,10 @@ export function classifyVisionFailure(status: number, code: string | undefined):
 }
 
 export type DescribeImageInput = {
-  readonly access: { readonly endpoint: string; readonly authorization: string }
+  readonly send: VisionSend
   readonly image: CompressedImage
   readonly question?: string
   readonly signal?: AbortSignal
-  readonly fetch?: typeof fetch
-  readonly timeoutMs?: number
 }
 
 /** 请求体的形状(与 alpha-platform `VisionRequestV1Schema` 同形;`model` / `fallback_on_refusal` 恒由本模块写死)。 */
@@ -141,31 +124,25 @@ export function visionRequestBody(image: CompressedImage, question?: string) {
 
 /** 一次识图调用。绝不抛:每种结局都是一个可分类的 `VisionOutcome`。 */
 export async function describeImage(input: DescribeImageInput): Promise<VisionOutcome> {
-  const doFetch = input.fetch ?? fetch
-  let response: Response
+  let result: VisionSendResult
   try {
-    response = await doFetch(input.access.endpoint, {
-      method: "POST",
-      headers: { authorization: input.access.authorization, "content-type": "application/json" },
-      body: JSON.stringify(visionRequestBody(input.image, input.question)),
-      signal: input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(input.timeoutMs ?? CLOUD_VISION_TIMEOUT_MS)]) : AbortSignal.timeout(input.timeoutMs ?? CLOUD_VISION_TIMEOUT_MS),
-    })
+    result = await input.send(visionRequestBody(input.image, input.question), input.signal)
   } catch (error) {
     return { ok: false, kind: "network", detail: error instanceof Error ? error.message : String(error) }
   }
-  const body: unknown = await response.json().catch(() => undefined)
-  if (response.ok) {
-    const text = (body as { text?: unknown } | undefined)?.text
-    if (typeof text === "string" && text.trim() !== "") {
-      const model = (body as { model?: unknown }).model
-      return { ok: true, text, model: typeof model === "string" ? model : "", fallbackUsed: (body as { fallback_used?: unknown }).fallback_used === true }
-    }
-    return { ok: false, kind: "provider", detail: `${response.status} success body without text` }
+  if (result.ok) {
+    const body = result.output as { text?: unknown; model?: unknown; fallback_used?: unknown } | undefined
+    if (typeof body?.text === "string" && body.text.trim() !== "")
+      return { ok: true, text: body.text, model: typeof body.model === "string" ? body.model : "", fallbackUsed: body.fallback_used === true }
+    return { ok: false, kind: "provider", detail: "success body without text" }
   }
-  const error = (body as { error?: { code?: unknown; message?: unknown } } | undefined)?.error
-  const code = typeof error?.code === "string" ? error.code : undefined
-  const message = typeof error?.message === "string" ? error.message : ""
-  return { ok: false, kind: classifyVisionFailure(response.status, code), detail: `${response.status}${code ? ` ${code}` : ""}${message ? `: ${message}` : ""}` }
+  const detail = `${result.status ?? ""}${result.status ? " " : ""}${result.code}${result.message && result.message !== result.code ? `: ${result.message}` : ""}`
+  // 本机判出的未登录(main 没发请求)与网络层失败没有 HTTP 状态。
+  if (result.status === undefined) {
+    if (result.code === "not-authenticated") return { ok: false, kind: "credential", detail }
+    if (result.code === "network" || result.code === "timeout") return { ok: false, kind: "network", detail }
+  }
+  return { ok: false, kind: classifyVisionFailure(result.status ?? 0, result.code), detail }
 }
 
 // ── 进模型上下文的文字(全部经 context-injection.ts 登记)────────────────────────────
@@ -387,8 +364,6 @@ export class VisionSession {
 export type TranscribeDeps = {
   readonly signal?: AbortSignal
   readonly access: CloudVisionAccess
-  readonly fetch?: typeof fetch
-  readonly timeoutMs?: number
   readonly log?: (message: string) => void
 }
 
@@ -402,15 +377,15 @@ export async function describeEntry(session: VisionSession, entry: VisionImageEn
   const key = visionCacheKey(entry, question)
   const cached = session.transcripts.get(key)
   if (cached !== undefined) return { ok: true, text: cached, model: CLOUD_VISION_MODEL, fallbackUsed: false }
-  if (!deps.access.ok) return { ok: false, kind: deps.access.reason === "credential-unreadable" ? "credential" : "not-logged-in", detail: deps.access.reason }
+  if (!deps.access.ok) return { ok: false, kind: "not-logged-in", detail: deps.access.reason }
   let image: CompressedImage
   try { image = await entry.compressed() }
   catch (error) {
     deps.log?.(`[@codepuppy/ext] cloud vision: compressor unavailable for ${entry.label} — ${error instanceof Error ? error.message : String(error)}`)
     return { ok: false, kind: "unsupported-format", detail: "Local image compression failed" }
   }
-  const access = deps.access
-  const outcome = await session.describeOnce(entry, () => describeImage({ access, image, question, signal: deps.signal, fetch: deps.fetch, timeoutMs: deps.timeoutMs }), question)
+  const send = deps.access.send
+  const outcome = await session.describeOnce(entry, () => describeImage({ send, image, question, signal: deps.signal }), question)
   if (!outcome.ok) deps.log?.(`[@codepuppy/ext] cloud vision: ${entry.label} failed (${outcome.kind}): ${outcome.detail}`)
   return outcome
 }

@@ -53,6 +53,8 @@ mock.module("./codepuppy-auth", () => ({
   // #1551:cloud-ipc 的交付 tracker 读身份代(本 harness 不跑交付,只需让 import 解析)。
   getAuthIdentityEpoch: () => 0,
   getAuthIdentityTag: () => undefined,
+  // #1897:cloud-ipc 的原生云工具执行面读云能力就绪态(本 harness 不跑原生云工具,只需让 import 解析)。
+  cloudAccessState: () => "logged-out",
 }))
 
 // ---- 真 HTTP origin(canned JSON;本闸只判 JSON 决策面,流式/框定语义归 #402 格 2–6)----

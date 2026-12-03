@@ -136,6 +136,8 @@ export function registerExtIpcHandlers(
   officialRuntime: { stop(): Promise<void>; refresh(): Promise<boolean> } | undefined,
   projectConfigView: (directory: string) => Promise<ProjectConfigView | undefined>,
   awaitAutomation: () => Promise<EngineConnection> = () => Promise.reject(Error("runtime-unavailable")),
+  /** #1897(ADR-055):原生云工具在 main 的执行面与就绪态(cloud-ipc,main/index.ts 接线);缺席 ⇒ not-authenticated / logged-out。 */
+  cloud?: Parameters<typeof createCodePuppySidecarHost>[0]["cloud"],
 ) {
 assertCodePuppyEnvironmentIdentity()
   const ledgerReady = Promise.resolve()
@@ -1108,6 +1110,8 @@ const sidecarHostDeps: Parameters<typeof createCodePuppySidecarHost>[0] = {
       return nativeSources.sync(directory, sources)
     },
     log: (line) => getLogger()?.warn(line),
+    // #1897(ADR-055):原生云工具交给 main 执行;就绪态只看凭据与续期态。
+    ...(cloud ? { cloud } : {}),
   }
 const codepuppySidecarHost = createCodePuppySidecarHost(sidecarHostDeps)
 const automationSidecar = createCodePuppySidecarHost({ ...sidecarHostDeps,

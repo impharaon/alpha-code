@@ -205,7 +205,11 @@ describe("§12 —— 迁移映射的新名逐项等于各自的权威", () => {
     expect(CLOUD_SERVER_KEY[1]).toBe(names.serverKeys[0]!)
     const kinds = (ToolAuthority.members as ReadonlyArray<{ fields: { kind: { literal: string } } }>).map((m) => m.fields.kind.literal)
     expect(right(AUTHORITY_KINDS)).toEqual(kinds.filter((kind) => kind !== "not-asserted"))
-    expect(right(CLOUD_REMOTE_NAMES).slice(0, CLOUD_MCP_TOOLS.length).sort()).toEqual([...CLOUD_MCP_TOOLS].sort())
+    // 改名之后平台才加的云工具没有 alpha 时代的 `cloud_` 旧名,映射里不该有它;逐个点名,其余仍逐项相等(#1897 钉 f54a3ee 加了 image_generate)。
+    const BORN_AFTER_RENAME = ["image_generate"]
+    const mapped = right(CLOUD_REMOTE_NAMES).slice(0, CLOUD_MCP_TOOLS.length - BORN_AFTER_RENAME.length)
+    expect(mapped.filter((name) => BORN_AFTER_RENAME.includes(name))).toEqual([])
+    expect([...mapped, ...BORN_AFTER_RENAME].sort()).toEqual([...CLOUD_MCP_TOOLS].sort())
     // 退役工具的新名没有现行权威,只用来改名显示历史会话里的调用;它必须真的不在 TOOL_TEXT 里(复活就得移出退役表)。
     for (const name of [...right(PLUGIN_TOOL_NAMES), ...right(BUNDLED_PLUGIN_TOOL_NAMES)]) {
       if (RETIRED_PLUGIN_TOOL_NAMES.has(name)) expect(Object.keys(TOOL_TEXT)).not.toContain(name)

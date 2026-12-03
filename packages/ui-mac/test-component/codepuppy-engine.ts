@@ -148,6 +148,11 @@ function fakeMainPort() {
                   ? await nativeSyncReply(message)
                 : message.type === "codepuppy.write-scope.request"
                   ? writeScopeReplyWithoutFence(message)
+                // #1897:云能力就绪;原生云调用回一份最小成功(本台不出网,判的是策略与身份,不是云端结果)。
+                : message.type === "codepuppy.cloud.access.get"
+                  ? { type: "codepuppy.cloud.access", id: message.id, state: "ready", host: "cloud.test" }
+                : message.type === "codepuppy.cloud.call"
+                  ? { type: "codepuppy.cloud.call.reply", id: message.id, ok: true, output: { tool: (message as { tool?: string }).tool } }
                   : undefined
         if (reply) for (const listener of listeners) listener({ data: reply })
       }),

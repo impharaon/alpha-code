@@ -1,0 +1,164 @@
+// cloud-tools.test.ts —— #1897(ADR-055)原生云工具的 ext 一侧:生产的 createCloudTools / subscribeCloudRuns 经生产的
+// createHubBridge,main 那一端由 cloud-main.harness 替(按生产消息形状答)。S2 / S3 与回流的三态答复都在这里。
+import { afterEach, describe, expect, test } from "bun:test"
+import { cloudToolRequestSchema } from "@codepuppy/contracts-consumer"
+import { CLOUD_NATIVE_TOOLS } from "../../schema/src/codepuppy-cloud-tools"
+import { installFakeCloudMain, type FakeCloudMain } from "./cloud-main.harness"
+import { BRIDGE_TIMEOUT_MS, CLOUD_RUN_METADATA_KEY, createCloudTools, subscribeCloudRuns } from "./cloud-tools"
+import { processState } from "./plugin"
+
+let main: FakeCloudMain | undefined
+afterEach(() => main?.restore())
+
+const location = { location: { directory: "/work/project" } } as never
+const ctx = () => ({ sessionID: "ses_1", agent: "build", id: "call_1", messageID: "msg_1", signal: new AbortController().signal, progress: async () => {} }) as never
+const tools = () => createCloudTools(processState().hubBridge, location)
+const byName = (name: string) => tools().find((tool) => tool.name === name)!
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+const failureOf = async (run: Promise<unknown>) => {
+  const error = await run.then(() => undefined, (cause: unknown) => cause)
+  expect(error).toBeDefined()
+  return JSON.parse((error as { message: string }).message) as Record<string, unknown>
+}
+const SAMPLE_INPUT: Record<string, unknown> = {
+  cloud_web_search: { query: "q" },
+  cloud_web_fetch: { url: "https://example.invalid/" },
+  cloud_decide: { state: "text", questions: { q1: { type: "noul", instructions: "is it?" } } },
+  cloud_image_generate: { prompt: "a cat" },
+  cloud_account_status: {},
+  cloud_dispatch: { autonomy: "pipeline", kind: "research", input: { question: "q" } },
+  cloud_status: { job_id: "job_1" },
+  cloud_cancel: { job_id: "job_1" },
+}
+
+describe("registration", () => {
+  test("eight bridge tools, all out of Code Mode; vision and video come from their own modules; request schemas are the platform contract's", () => {
+    main = installFakeCloudMain("ready")
+    const list = tools()
+    expect(list.map((tool) => tool.name).sort()).toEqual(
+      CLOUD_NATIVE_TOOLS.filter((name) => name !== "cloud_vision" && name !== "cloud_video_understand").slice().sort(),
+    )
+    for (const tool of list) expect(tool.options).toEqual({ codemode: false })
+    const search = byName("cloud_web_search").input as { properties: Record<string, unknown>; required: string[]; additionalProperties: boolean }
+    const contract = cloudToolRequestSchema("WebSearchRequestV1") as typeof search
+    expect(Object.keys(search.properties)).toEqual(Object.keys(contract.properties))
+    expect([search.required, search.additionalProperties]).toEqual([contract.required, contract.additionalProperties])
+    const generate = byName("cloud_image_generate").input as { properties: Record<string, unknown> }
+    expect(Object.keys(generate.properties).sort()).toEqual(["output_path", "prompt"])
+  })
+})
+
+describe("AC-08 S3 / S2 — the pushed access state decides, without an engine restart", () => {
+  test("logged-out or recovering ⇒ every bridge tool fails not-authenticated with next codepuppy_access, and nothing reaches main", async () => {
+    main = installFakeCloudMain("logged-out")
+    await processState().hubBridge.refreshCloudAccess()
+    for (const tool of tools()) {
+      const failure = await failureOf(Promise.resolve(tool.execute(SAMPLE_INPUT[tool.name], ctx())))
+      expect([tool.name, failure.code, failure.next]).toEqual([tool.name, "not-authenticated", "codepuppy_access"])
+    }
+    main.setAccess("recovering")
+    await settle()
+    expect((await failureOf(Promise.resolve(byName("cloud_status").execute({ job_id: "job_1" }, ctx())))).code).toBe("not-authenticated")
+    expect(main.calls).toHaveLength(0)
+  })
+
+  test("logged-out → ready push ⇒ the same tool instance's next call goes to main and returns its answer", async () => {
+    main = installFakeCloudMain("logged-out")
+    await processState().hubBridge.refreshCloudAccess()
+    const search = byName("cloud_web_search")
+    await failureOf(Promise.resolve(search.execute({ query: "q" }, ctx())))
+    main.answer(() => ({ ok: true, output: { query: "q", provider: "tavily", results: [] } }))
+    main.setAccess("ready")
+    await settle()
+    const result = (await search.execute({ query: "q" }, ctx())) as { content: string }
+    expect(JSON.parse(result.content)).toEqual({ query: "q", provider: "tavily", results: [] })
+    expect(main.calls.map((call) => [call.tool, call.input, call.call])).toEqual([
+      ["cloud_web_search", { query: "q" }, { directory: "/work/project", sessionID: "ses_1", agent: "build", callID: "call_1", messageID: "msg_1" }],
+    ])
+  })
+})
+
+describe("AC-02 N2 — slow tools are not cut off by the bridge's 20 s default", () => {
+  test("image generation waits longer than main's own 180 s budget; every tool waits at least its main budget", () => {
+    expect(BRIDGE_TIMEOUT_MS.cloud_image_generate).toBeGreaterThan(180_000)
+    for (const name of ["cloud_web_search", "cloud_web_fetch", "cloud_decide"] as const) expect(BRIDGE_TIMEOUT_MS[name]).toBeGreaterThan(90_000)
+    for (const name of ["cloud_account_status", "cloud_dispatch", "cloud_status", "cloud_cancel"] as const) expect(BRIDGE_TIMEOUT_MS[name]).toBeGreaterThan(15_000)
+  })
+})
+
+describe("failures stay CloudToolFailureV1", () => {
+  test("main's failure is thrown verbatim (code, request_id, next) and also rides in metadata for the card", async () => {
+    main = installFakeCloudMain("ready")
+    const failure = { ok: false as const, code: "account_allowance_exhausted", message: "no allowance left", request_id: "req_42", next: "cloud_account_status" as const }
+    main.answer(() => ({ ok: false, status: 402, failure }))
+    const error = await Promise.resolve(byName("cloud_dispatch").execute(SAMPLE_INPUT.cloud_dispatch, ctx())).then(() => undefined, (cause: unknown) => cause)
+    expect(JSON.parse((error as { message: string }).message)).toEqual(failure)
+    expect((error as { metadata?: Record<string, unknown> }).metadata).toEqual({ codepuppyCloudFailure: failure })
+  })
+})
+
+describe("AC-02 N5 — run return into the originating session", () => {
+  const run = { directory: "/work/project", sessionID: "ses_1", runId: "job_7", dir: "/work/project/.codepuppy/runs/job_7/artifacts", files: ["report.md"] }
+  const sessionApi = (stored: Array<{ metadata?: Record<string, unknown> }>, missing = false) => {
+    const synthetic: unknown[] = []
+    return {
+      synthetic,
+      context: {
+        location: { directory: "/work/project" },
+        session: {
+          context: async () => {
+            if (missing) throw Object.assign(new Error("gone"), { _tag: "Session.NotFoundError" })
+            return stored
+          },
+          synthetic: async (input: { metadata?: Record<string, unknown> }) => {
+            synthetic.push(input)
+            stored.push({ metadata: input.metadata })
+            return input
+          },
+        },
+      } as never,
+    }
+  }
+  const admissions = (target: FakeCloudMain) =>
+    target.sent.filter((message) => (message as { type?: string }).type === "codepuppy.cloud.run-admission")
+
+  test("admitted once with the run mark; a repeated push is recognised and not posted twice", async () => {
+    main = installFakeCloudMain("ready")
+    const api = sessionApi([])
+    const stop = subscribeCloudRuns(api.context, processState().hubBridge)
+    main.runReady(run)
+    await settle()
+    await settle()
+    main.runReady(run)
+    await settle()
+    await settle()
+    stop()
+    expect(api.synthetic).toHaveLength(1)
+    expect(api.synthetic[0]).toMatchObject({
+      sessionID: "ses_1",
+      delivery: "queue",
+      resume: true,
+      metadata: { [CLOUD_RUN_METADATA_KEY]: { runId: "job_7", dir: run.dir, files: ["report.md"] } },
+    })
+    expect(String((api.synthetic[0] as { text: string }).text)).toContain("/work/project/.codepuppy/runs/job_7/artifacts/report.md")
+    expect(admissions(main).map((message) => (message as { status: string }).status)).toEqual(["admitted", "admitted"])
+  })
+
+  test("session gone ⇒ missing (main stops); another directory ⇒ elsewhere (main keeps it)", async () => {
+    main = installFakeCloudMain("ready")
+    const gone = sessionApi([], true)
+    const stop = subscribeCloudRuns(gone.context, processState().hubBridge)
+    main.runReady(run)
+    await settle()
+    await settle()
+    main.runReady({ ...run, directory: "/other", runId: "job_8" })
+    await settle()
+    await settle()
+    stop()
+    expect(gone.synthetic).toHaveLength(0)
+    expect(admissions(main).map((message) => [(message as { runId: string }).runId, (message as { status: string }).status])).toEqual([
+      ["job_7", "missing"],
+      ["job_8", "elsewhere"],
+    ])
+  })
+})

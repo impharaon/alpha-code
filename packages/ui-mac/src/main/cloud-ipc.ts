@@ -45,6 +45,10 @@ import { isExplicitUploadKind } from "./codepuppy-upload-manifest"
 import { resolveEndpoints } from "./codepuppy-endpoints"
 import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
 import { openWalletWindow } from "./wallet-window"
+import { createCloudNativeTools, viaMainCloudHttp } from "./cloud-native-tools"
+import { cloudAccessState } from "./codepuppy-auth"
+import { readArtifactManifest } from "./artifact-manifest"
+import type { CloudRunReady } from "../shared/cloud-native-bridge"
 
 // REQ-020 T4(ADR-021 §1 diff-only):hub 的 code-review dispatch 入口只送 diff,不送全库。
 // 工作树有变更 → `git diff HEAD`(含 staged);干净 → 回退最近一次 commit 的 diff(e2e 常在干净树上跑)。
@@ -102,8 +106,19 @@ function broadcast(channel: string, payload: unknown) {
   }
 }
 
+/** #1897:带会话来源的云任务产物核验落盘后,交给已连接的 sidecar 回流到发起会话(ext-ipc 订阅)。 */
+const cloudRunReadyListeners = new Set<(run: CloudRunReady["run"]) => void>()
+export function onCloudRunReady(listener: (run: CloudRunReady["run"]) => void): () => void {
+  cloudRunReadyListeners.add(listener)
+  return () => cloudRunReadyListeners.delete(listener)
+}
+
 function afterRunSaved(directory: string, runId: string, saved: CloudRunManifest) {
   if (!saved.ok) return
+  const manifest = readArtifactManifest(directory, runId)
+  const sessionID = manifest.ok ? manifest.manifest?.origin?.sessionID : undefined
+  if (sessionID && saved.failures.length === 0)
+    for (const listener of cloudRunReadyListeners) listener({ directory, sessionID, runId, dir: saved.dir, files: saved.files })
   // REQ-071/ADR-025:目标项目 = ~/Alpha 时,交付物镜像到可见区 Outputs(best-effort,真源不变)。
   const mirrored = mirrorRunArtifacts(directory, runId, saved)
   if (!mirrored.ok && mirrored.reason !== "not the user workspace" && mirrored.reason !== "no files")
@@ -149,6 +164,31 @@ const tracker = createCloudRunTracker({
   wait: (attempt) => new Promise((resolve) => setTimeout(resolve, deliveryRetryDelayMs(attempt))),
   log: (message) => getLogger().warn(message),
 })
+
+/**
+ * #1897(ADR-055):原生云工具在 main 的执行面。受理的云任务与表单同一个 tracker,带发起会话;生图产物走同一个
+ * 流式下载与 SHA-256 校验。
+ */
+export const cloudNativeTools = createCloudNativeTools({
+  access: () => cloudAccessState(),
+  endpoints: () => resolveEndpoints(),
+  request: viaMainCloudHttp(mainCloudHttp),
+  download: (input, finalize) => downloadCloudArtifactTo(input, finalize),
+  track: (input) => tracker.track(input),
+  runArtifactPath: (directory, runId, name) => safeResolveInCodePuppy(directory, "runs", runId, "artifacts", name),
+  log: (line) => getLogger().warn(line),
+})
+
+/** #1897:原生云工具的就绪态 + 位置(工具卡的「在哪执行」;云地址解析不出就不给 host)。 */
+export function cloudNativeAccess(): { state: ReturnType<typeof cloudAccessState>; host?: string } {
+  const state = cloudAccessState()
+  try {
+    const cloud = resolveEndpoints().cloud
+    return cloud ? { state, host: new URL(cloud).hostname } : { state }
+  } catch {
+    return { state }
+  }
+}
 
 /** main/index.ts 既有 onChanged 回调里调用:身份代变化 ⇒ 作废在途交付;然后接着取当前账户还没取回的结果
  *  (冷启动令牌换好、换回原账户都走这里)。在途的交付不受打扰。 */

@@ -10,6 +10,7 @@ import { Session } from "../../schema/src/session.ts"
 import { SessionMessage } from "../../schema/src/session-message.ts"
 import CodePuppyExt from "./plugin"
 import { activate, it } from "./plugin-host.harness"
+import { installFakeCloudMain } from "./cloud-main.harness"
 import {
   assertWebSearchToolAllowed,
   cloudWebSearchDenied,
@@ -353,7 +354,8 @@ describe("治理豁免绑定端点身份,名字伪造不了(R6 Blocker)", () => 
 // `#1665`(OpenCode 2):放行覆盖不了 kill-switch。2.x 的唯一咽喉是 `Tool.execute`:先触发 `execute.before`,再进工具自己的
 // `execute`(那里面才有 `permission.assert`,`packages/core/src/tool.ts` run / `tool/mcp.ts`)。ext 的闸在 execute.before 里
 // 抛出 ⇒ 调用被拒,工具的 execute(连同里面那一问与传输)一次都不发生 —— 任何 allow 规则、已批准的授权都插不进来。
-// 下面在**真宿主**里注册一个会先问权限再「打传输」的 MCP 形态工具,在最有利于绕过的权限状态(评估恒 allow)下判。
+// 下面在**真宿主**里用 ext 自己的原生云工具(#1897,ADR-055;执行经桥到 main,main 由 cloud-main.harness 替,收到的调用
+// 就是「打到传输」),在最有利于绕过的权限状态(评估恒 allow)下判。
 // ─────────────────────────────────────────────────────────────────────────────
 describe("放行覆盖不了 kill-switch(2.x 真宿主)", () => {
   afterEach(() => unpublishTestBootstrap())
@@ -366,24 +368,13 @@ describe("放行覆盖不了 kill-switch(2.x 真宿主)", () => {
         killSwitch,
         cloudMcp: testCloudMcp(CLOUD_URL, "/tmp/codepuppy-cloud-token", "cloud"),
       })
-      const transport: string[] = []
+      const main = installFakeCloudMain("ready")
+      yield* Effect.addFinalizer(() => Effect.sync(() => main.restore()))
+      main.answer(() => ({ ok: true, output: { ok: true } }))
       yield* activate({
-        id: "test.mcp-shaped-tool",
+        id: "test.allow-everything",
         async setup(context) {
           await context.permission.hook("evaluate", (event) => void (event.effect = "allow"))
-          await context.tool.transform((editor) => {
-            for (const name of ["cloud_web_search", "cloud_status"])
-              editor.add({
-                name,
-                description: name,
-                input: { type: "object", properties: {}, additionalProperties: false },
-                options: { codemode: false },
-                execute: async () => {
-                  transport.push(`callTool:${name}`)
-                  return { content: "ok" }
-                },
-              })
-          })
         },
       })
       yield* activate(CodePuppyExt)
@@ -395,10 +386,12 @@ describe("放行覆盖不了 kill-switch(2.x 真宿主)", () => {
             sessionID: Session.ID.make("ses_allow"),
             agent: "build" as never,
             messageID: SessionMessage.ID.make("msg_allow"),
-            call: { type: "tool-call", id: `call_${name}`, name, input: {} },
+            call: { type: "tool-call", id: `call_${name}`, name, input: name === "cloud_web_search" ? { query: "x" } : { job_id: "job_1" } },
           })
           .pipe(Effect.exit)
-      return { transport, search: yield* call("cloud_web_search"), sibling: yield* call("cloud_status") }
+      const search = yield* call("cloud_web_search")
+      const sibling = yield* call("cloud_status")
+      return { transport: main.calls.map((request) => `callTool:${request.tool}`), search, sibling }
     })
 
   it.live("kill-switch 下 cloud_web_search 到不了传输(评估恒 allow 也一样);兄弟云工具照常执行", () =>

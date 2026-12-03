@@ -25,6 +25,7 @@ import {
   createHubViewService,
   skillActionFor,
   wildcardMatch,
+  type CodePuppySidecarHost,
   type HubViewDeps,
 } from "./hub-view"
 import { createReloadCoordinator } from "./reload-coordinator"
@@ -828,4 +829,75 @@ test("native source sync writes the ledger and returns states; write failure ans
   createCodePuppySidecarHost(deps).receive({ type: "codepuppy.package.source", operation: "sync", id: 9, directory: root, sources: [] }, (m) => void posted.push(m))
   expect(posted.at(-1)).toMatchObject({ id: 9, ok: false, code: "unavailable" })
   rmSync(root, { recursive: true, force: true })
+})
+
+// #1897(AC-02 N5 / AC-08 S2 的 main 一侧):云桥消息经同一个 sidecar 宿主收发 —— 接上即推就绪态、云调用交给执行面、
+// 回流推到受理为止:本台投进(admitted)或本台有该目录却没有会话(missing)⇒ 不再推;本台没有该目录(elsewhere)⇒ 留着,
+// 下次接上再推一次。
+describe("#1897 cloud bridge on the sidecar host", () => {
+  const run = { directory: "/work/project", sessionID: "ses_1", runId: "job_7", dir: "/work/project/.codepuppy/runs/job_7/artifacts", files: ["report.md"] }
+  type World = Awaited<ReturnType<typeof world>>
+  const host = (w: World, cloud?: Parameters<typeof createCodePuppySidecarHost>[0]["cloud"]) => {
+    return createCodePuppySidecarHost({
+      installName: () => undefined,
+      packageAuthorization: async () => ({ ok: false, reason: "not installed" }),
+      view: w.service,
+      requests: createHubRequestStages({ log: () => {} }),
+      searchSources: async () => ({ searchId: "search", query: "", sources: [], candidates: [] }),
+      install: async () => ({ ok: false, code: "unknown-id", detail: "unknown" }),
+      reloads: w.coordinator,
+      languageStatusChanged: () => {},
+      log: () => {},
+      ...(cloud ? { cloud } : {}),
+    })
+  }
+  const runs = (sent: CodePuppySidecarOutbound[]) => sent.filter((message) => message.type === "codepuppy.cloud.run-ready")
+  const admit = (target: CodePuppySidecarHost, runId: string, status: "admitted" | "missing" | "elsewhere") =>
+    target.receive({ type: "codepuppy.cloud.run-admission", directory: run.directory, runId, status }, () => {}, async () => ({ error: "unavailable" }) as never, (() => {}) as never)
+
+  test("a run is pushed until admitted or missing; elsewhere keeps it for the next attach", async () => {
+    const target = host(await world("cloud-runs"), { call: async () => { throw new Error("unused") }, cancel: () => {}, access: () => ({ state: "ready", host: "cloud.test" }) })
+    let sent: CodePuppySidecarOutbound[] = []
+    let detach = target.attach((message) => void sent.push(message))
+    expect(sent).toContainEqual({ type: "codepuppy.cloud.access", state: "ready", host: "cloud.test" })
+    target.cloudRunReady(run)
+    target.cloudRunReady({ ...run, runId: "job_8" })
+    target.cloudRunReady({ ...run, runId: "job_9" })
+    expect(runs(sent).map((message) => (message as { run: { runId: string } }).run.runId)).toEqual(["job_7", "job_8", "job_9"])
+    expect(admit(target, "job_7", "admitted")).toBe(true)
+    admit(target, "job_8", "missing")
+    admit(target, "job_9", "elsewhere")
+    detach("exit")
+    sent = []
+    detach = target.attach((message) => void sent.push(message))
+    expect(runs(sent).map((message) => (message as { run: { runId: string } }).run.runId)).toEqual(["job_9"])
+    detach("exit")
+  })
+
+  test("a cloud call goes to the execution face and its reply comes back on the same id; no execution face ⇒ not-authenticated", async () => {
+    const calls: unknown[] = []
+    const w = await world("cloud-calls")
+    const target = host(w, {
+      call: async (request) => {
+        calls.push(request)
+        return { type: "codepuppy.cloud.call.reply", id: request.id, ok: true, output: { query: "q", provider: "tavily", results: [] } }
+      },
+      cancel: () => {},
+      access: () => ({ state: "ready" }),
+    })
+    const posted: unknown[] = []
+    const request = { type: "codepuppy.cloud.call", id: 4, tool: "cloud_web_search", input: { query: "q" }, call: { directory: run.directory, sessionID: "ses_1", agent: "build", callID: "call_1", messageID: "msg_1" } }
+    expect(target.receive(request, (message) => void posted.push(message), async () => ({ error: "unavailable" }) as never, (() => {}) as never)).toBe(true)
+    await Bun.sleep(0)
+    expect(calls).toEqual([request])
+    expect(posted).toEqual([{ type: "codepuppy.cloud.call.reply", id: 4, ok: true, output: { query: "q", provider: "tavily", results: [] } }])
+    const bare = host(w)
+    const refused: unknown[] = []
+    bare.receive(request, (message) => void refused.push(message), async () => ({ error: "unavailable" }) as never, (() => {}) as never)
+    bare.receive({ type: "codepuppy.cloud.access.get", id: 5 }, (message) => void refused.push(message), async () => ({ error: "unavailable" }) as never, (() => {}) as never)
+    expect(refused).toEqual([
+      { type: "codepuppy.cloud.call.reply", id: 4, ok: false, failure: { ok: false, code: "not-authenticated", message: "the cloud is not available in this host", next: "codepuppy_access" } },
+      { type: "codepuppy.cloud.access", id: 5, state: "logged-out" },
+    ])
+  })
 })

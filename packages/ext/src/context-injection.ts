@@ -91,6 +91,7 @@ export type ContextSink =
   | "attachment-block" // `#1553` 附件读取指令:用户消息里紧跟暂存附件记录的 synthetic text part(chat.message,attachment-reader-hooks.ts)
   | "tool-failure" // `#1704` 工具失败时交回模型的话:execute.after 失败分支换进去的消息 / tool.execute.before 抛出的拒绝句
   | "agent-mention" // `#1669` 点名助手的派发指令:用户消息里紧跟正文的一段文字(session.hook.context,agent-mention-hooks.ts)
+  | "cloud-run-return" // #1897 云任务产物回流:发起会话里的一条 synthetic 消息(session.synthetic,cloud-tools.ts subscribeCloudRuns)
 
 export type TextFragment = {
   readonly kind: "text"
@@ -298,7 +299,58 @@ export const TOOL_TEXT = {
   codepuppy_document: { readable: "codepuppy:document", description: "Get the bundled document environment; render every Office/PDF page or an offline HTML/design canvas; record the page inspection. Use render after generation, Read every returned page, correct at most once with the same checkId and revision 1. Compare the source SHA-256 before correcting; do not overwrite concurrent edits. Re-render and Read every corrected page. If vision is unavailable, list uninspected pages with reasons instead of claiming success. A pending inspection delivers the existing file now with layout (and any Excel recalculation) explicitly unchecked; its owning Session receives a queued follow-up when ready. Report the checked version, actual coverage, fixes and remaining issues. For a Word/PPT file that follows a template the user attached or named, pass its absolute path as request.templatePath; the receipt's template is the template the renderer found the file built on.", args: {} },
   codepuppy_access: {
     readable: "codepuppy:access",
-    description: "调用任何云端工具(codepuppy_dispatch、codepuppy_web_search 等)前,或工具表里没有它们时先调它。只读查询本机登录状态与云端工具是否可用,并返回登录入口;不读取登录令牌,不查询额度或余额。",
+    description: "Read-only: whether Code Puppy is signed in and the cloud_* tools are usable, plus the sign-in hint. Call it when a cloud_* tool returns not-authenticated, or before relying on the cloud when unsure. Reads no token, balance or allowance (use cloud_account_status for that).",
+    args: {},
+  },
+  // #1897(ADR-055,ADR-005 第 1 层):原生云工具。计费的标明计费;失败返回 CloudToolFailureV1 的 code / next,不原样重试。
+  cloud_web_search: {
+    readable: "codepuppy:cloud_web_search",
+    description: "Code Puppy cloud web search (billed per call to the signed-in account). Returns titles, URLs and snippets. Prefer the local websearch tool when it is enough. On failure read code and next; do not retry the same call unchanged.",
+    args: { query: "Search query", max_results: "Optional number of results" },
+  },
+  cloud_web_fetch: {
+    readable: "codepuppy:cloud_web_fetch",
+    description: "Code Puppy cloud page fetch (billed per call). Fetches one public URL from the cloud and returns its status, content type and text. Use when the local webfetch cannot reach the page.",
+    args: { url: "Public http(s) URL" },
+  },
+  cloud_vision: {
+    readable: "codepuppy:cloud_vision",
+    description: "Code Puppy cloud image understanding (billed per call). Returns what an image in this session shows and its key text, or answers a question about it. Use for pictures the current model cannot read.",
+    args: { image: "An attachment number (e.g. 1), a file name, a path already read with Read, or a video frameId", question: "Optional question about the image (up to 2000 characters)" },
+  },
+  cloud_decide: {
+    readable: "codepuppy:cloud_decide",
+    description: "Code Puppy cloud batch judgement (billed per call). Give text (string or JSON) and named yes/no questions; returns a 0..1 value per question. Text only, no binary data.",
+    args: { state: "The text to judge", questions: "Map of question id to { type: \"noul\", instructions }", model: "Optional judge model" },
+  },
+  cloud_image_generate: {
+    readable: "codepuppy:cloud_image_generate",
+    description: "Code Puppy cloud image generation (billed per call). Generates one 1024x1024 PNG and saves it locally in the same turn; returns saved_path and sha256. Default location .codepuppy/runs/<id>/artifacts/image.png; output_path must stay inside the project.",
+    args: { prompt: "What to draw (up to 4000 characters)", output_path: "Optional project-relative file path for the PNG" },
+  },
+  cloud_account_status: {
+    readable: "codepuppy:cloud_account_status",
+    description: "Free, read-only: the signed-in account's cloud allowance and wallet, and whether a given cloud task kind can start now. Check it before a billed cloud task, or after a 402 such as account_allowance_exhausted.",
+    args: { task: "Optional cloud task kind to pre-check" },
+  },
+  cloud_dispatch: {
+    readable: "codepuppy:cloud_dispatch",
+    description: "Start a billed cloud task (pipeline kinds such as research, code-review, docs, office-report, data-analysis; or a bounded agent with declared tools). Returns job_id at once; when the task finishes the app saves its files under .codepuppy/runs/<job_id>/artifacts/ and posts them to this session. Do not poll; images use cloud_image_generate.",
+    args: { autonomy: "pipeline or bounded-agent", kind: "Pipeline kind", input: "Pipeline input object", objective: "Bounded-agent objective", capabilities: "Bounded-agent capabilities", budget: "Optional limits", constraints: "allowed_tools / denied_paths / network" },
+  },
+  cloud_status: {
+    readable: "codepuppy:cloud_status",
+    description: "Free, read-only: the current state of a cloud task started with cloud_dispatch. Results arrive in this session by themselves; use this only when the user asks for progress.",
+    args: { job_id: "The job_id from cloud_dispatch" },
+  },
+  cloud_cancel: {
+    readable: "codepuppy:cloud_cancel",
+    description: "Ask the cloud to stop a running task. The answer says whether the stop was accepted; the task is cancelled only when its final state says so.",
+    args: { job_id: "The job_id from cloud_dispatch" },
+  },
+  cloud_video_understand: {
+    readable: "codepuppy:cloud_video_understand",
+    description: "Code Puppy cloud video understanding (billed). Prepares a local video in the app, uploads the needed range and answers the question about it. Long videos take minutes; progress is shown on the tool card.",
     args: {},
   },
   codepuppy_reload: {
@@ -350,6 +402,11 @@ export const TOOL_TEXT = {
 export const CLOUD_CONTRACT_REFUSED_ID = "cloud-contract.refused"
 export const CLOUD_CONTRACT_REFUSED_TEMPLATE =
   "{name} returned a result this app cannot verify against its contract; it was discarded. Do not rely on it — tell the user the cloud tool needs an app update."
+
+/** #1897(ADR-055,AC-02 N5):云任务产物核验落盘后回到发起会话的那一句。label = job id;body = 本机文件路径,一行一个。 */
+export const CLOUD_RUN_RETURN_ID = "cloud-run.return"
+export const CLOUD_RUN_RETURN_TEMPLATE =
+  "The Code Puppy cloud task {label} you started has finished. Its files were verified and saved on this computer:\n{body}\nRead these files to continue the work and tell the user what came back. Do not call cloud_status for this task."
 
 export const CLOUD_ACCESS_LOGIN_HINT = "在 CodePuppy 左侧栏账户区点「登录」,或打开定制中心的云端页点登录;登录完成后下一条消息起云端工具可用。"
 
@@ -611,6 +668,7 @@ export const CONTEXT_INJECTIONS: readonly ContextInjection[] = Object.freeze([
   ...toolFragments(),
   defineText({ id: "cloud-access.login-hint", sink: "tool-output", text: CLOUD_ACCESS_LOGIN_HINT, maxBytes: CAP_DESCRIPTION }),
   defineTemplate({ id: CLOUD_CONTRACT_REFUSED_ID, sink: "tool-output", template: CLOUD_CONTRACT_REFUSED_TEMPLATE, maxBytes: CAP_DESCRIPTION }),
+  defineWrapper({ id: CLOUD_RUN_RETURN_ID, sink: "cloud-run-return", template: CLOUD_RUN_RETURN_TEMPLATE, maxBytes: CAP_DESCRIPTION }),
   // ── prompt-rebrand.ts:system.transform 子串替换 ────────────────────────────────
   ...rebrandFragments(),
   // ── cloud-vision.ts:识图结果块 + 看不了图的模型的系统说明(`#1419`)────────────────

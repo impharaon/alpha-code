@@ -79,6 +79,7 @@ mock.module("./logging", () => ({
 const {
   PlatformAccessTokenBundleError,
   applyAuthEnv,
+  cloudAccessState,
   decodeTokenResponse,
   getAccessToken,
   getArchiveAccessToken,
@@ -440,6 +441,27 @@ describe("stored bundle consumption", () => {
     storeAuth({ platformAccessTokens: bundle, expiresAt: 1 })
     expect(getAuthState()).toMatchObject({ status: "logged-out", expiresAt: 1 })
     expect(isStoredTokenExpired()).toBe(false)
+  })
+})
+
+describe("#1897 AC-08 S1 — cloud access follows the credential, not the model mode", () => {
+  test("a platform account in BYOK mode keeps cloud ready while the app-written platform model address is cleared; recovering and logged-out are their own states", () => {
+    const bundle: Partial<Record<RoutePurpose, string>> = tokenBundle()
+    const future = Date.now() + 60_000
+    storeAuth({ platformAccessTokens: bundle, expiresAt: future })
+    expect(cloudAccessState()).toBe("ready")
+    expect(process.env.CODEPUPPY_BASE_URL).toMatch(/\/v1$/)
+
+    storeAuth({ platformAccessTokens: bundle, expiresAt: future, mode: "byok" })
+    expect(cloudAccessState()).toBe("ready")
+    expect(process.env.CODEPUPPY_BASE_URL).toBeUndefined()
+
+    storeAuth({ platformAccessTokens: bundle, expiresAt: 1, mode: "byok" })
+    expect(cloudAccessState()).toBe("recovering")
+
+    delete bundle["cloud.read"]
+    storeAuth({ platformAccessTokens: bundle, expiresAt: future })
+    expect(cloudAccessState()).toBe("logged-out")
   })
 })
 

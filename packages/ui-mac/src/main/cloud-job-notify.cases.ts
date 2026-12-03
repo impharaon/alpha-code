@@ -91,6 +91,8 @@ mock.module("./codepuppy-auth", () => ({
   getAccessTokenIdentity: async () => ({ error: "unused" }),
   getAuthIdentityEpoch: () => 0,
   getAuthIdentityTag: () => undefined,
+  // #1897:cloud-ipc 的原生云工具执行面读云能力就绪态(本 harness 不跑原生云工具,只需让 import 解析)。
+  cloudAccessState: () => "logged-out",
 }))
 mock.module("./codepuppy-web-upload-consent", () => ({
   requestUploadConsent: async () => ({ error: "unused" }),

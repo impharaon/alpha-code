@@ -1,5 +1,15 @@
 import { parseDirectoryAccessTargets, type DirectoryAccessTarget, type WriteApprovalKind } from "../shared/directory-write-approval"
 import { parseVideoBridgeRequest, type VideoBridgeRequest, type VideoBridgeReply } from "../shared/video-understanding"
+import {
+  parseCloudInbound,
+  type CloudAccessMessage,
+  type CloudAccessQuery,
+  type CloudCallCancel,
+  type CloudCallReply,
+  type CloudCallRequest,
+  type CloudRunAdmission,
+  type CloudRunReady,
+} from "../shared/cloud-native-bridge"
 import type { NetworkOutbound } from "../shared/network-egress-wire"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
 import { isInstallOutcomeV1, type InstallOutcomeV1, type CreatedPluginDraftV1 } from "../shared/plugin-install"
@@ -259,6 +269,10 @@ export type CodePuppySidecarInbound =
   | PackageManagerControlRequest
   | WriteScopeRequest
   | VideoBridgeRequest
+  | CloudCallRequest
+  | CloudCallCancel
+  | CloudAccessQuery
+  | CloudRunAdmission
   | HubViewRequestMessage
   | PackageAuthorizationQuery
   | HubRequestQueryMessage
@@ -270,6 +284,9 @@ export type CodePuppySidecarOutbound =
   | PackageManagerControlReply
   | WriteScopeReply
   | VideoBridgeReply
+  | CloudCallReply
+  | CloudAccessMessage
+  | CloudRunReady
   | PackageLanguageOpenMessage
   | NativeFileSyncReply
   | NetworkOutbound
@@ -321,6 +338,8 @@ function parseReloadItems(value: unknown): ReloadItem[] | undefined {
 export function parseCodePuppySidecarInbound(value: unknown): CodePuppySidecarInbound | undefined {
   const video=parseVideoBridgeRequest(value)
   if(video)return video
+  const cloud = parseCloudInbound(value)
+  if (cloud) return cloud
   if (!isRecord(value)) return
   if (value.type === "codepuppy.package.lsp.status")
     return isText(value.packageId, 512) && isText(value.entryId, 1024) && typeof value.sourceName === "string" && value.sourceName.length <= 512 &&

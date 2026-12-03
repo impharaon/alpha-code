@@ -18,6 +18,8 @@ const PRE_RENAME: CodepuppyNames = {
   authorityKinds: ["not-asserted", "alpha-cloud", "alpha-bundled"],
   providerIds: ["alpha"],
   platformTools: ["cloud_dispatch", "cloud_web_search"],
+  // 改名前没有原生云工具(#1897 才有)。
+  cloudTools: [],
   modelFunctionNames: ["alpha_cloud_access", "cloud_cloud_dispatch", "cloud_cloud_web_search", "alpha-word_read_docx"],
 }
 
@@ -37,6 +39,16 @@ describe("#1568 AC6 第一方命名导出器", () => {
     const violations = codepuppyNameViolations(PRE_RENAME)
     for (const layer of ["serverKeys", "pluginTools", "agents", "sourceClasses", "authorityKinds", "providerIds"])
       expect([layer, violations.some((line) => line.startsWith(`${layer}: old name`))]).toEqual([layer, true])
+  })
+
+  test("#1897 原生云工具:不在 CLOUD_NATIVE_TOOLS 里、或可读标识不是 codepuppy:<id> ⇒ 点名", () => {
+    const names = exportCodepuppyNames()
+    expect(names.cloudTools.map((tool) => tool.id)).toContain("cloud_web_search")
+    const bad = { ...names, cloudTools: [...names.cloudTools, { id: "cloud_shell", readable: "codepuppy:cloud_shell" }, { id: "cloud_status", readable: "cloud_status" }] }
+    expect(codepuppyNameViolations(bad)).toEqual([
+      'cloudTools: "cloud_shell" is not a native cloud tool',
+      'cloudTools: "cloud_status" must read codepuppy:cloud_status',
+    ])
   })
 
   test("插件动作与平台工具撞名 ⇒ 点名(否则两边拼出同一个模型函数名)", () => {

@@ -279,3 +279,9 @@ function uploadManifestInvariants(value: unknown) {
 
 export const VIDEO_MODEL_KEYS = videoSchema.$defs.VideoUnderstandingInputV1.properties.model.enum as ["gemini"]
 export const videoUnderstandingResultSchema = videoSchema.$defs.VideoUnderstandingResultV1
+
+/** #1897(ADR-055):原生云工具的入参 schema 直接取平台线上契约的定义原文(main 再用同一份严格解码),不在 ext 另抄一份。 */
+export type CloudToolRequestContract = "WebSearchRequestV1" | "WebFetchRequestV1" | "DecideRequestV1" | "ImageGenerationInputV1"
+export function cloudToolRequestSchema(name: CloudToolRequestContract): Record<string, unknown> {
+  return structuredClone(wireSchema.$defs[name]) as Record<string, unknown>
+}

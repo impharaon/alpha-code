@@ -28,8 +28,6 @@ const preferred = ENVIRONMENTS.environments.prod!.relay!
 const modelKey = `sk-cp-${name}`
 const cloudKey = "relay-cloud-sentinel"
 const requestBudget = 500
-// Same transport-only image sample as ext/cloud-vision.test.ts; no image decoding is under test.
-const image = { base64: "QUJD", mime: "image/jpeg" as const, bytes: 3, width: 1, height: 1, quality: 85, sourceWidth: 1, sourceHeight: 1 }
 const health = await Bun.file(new URL("./fixtures/relay-route/health-cloud.json", import.meta.url)).text()
 const accepted = (await Bun.file(new URL("../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-accepted.json", import.meta.url)).json()).value
 const originalFetch = globalThis.fetch
@@ -68,7 +66,6 @@ const { syncSecretFiles } = await import("./codepuppy-secret-files")
 const { initByokKeys, storeByokKey } = await import("./codepuppy-byok-keys")
 const { writeCustomProviderTruth } = await import("./custom-provider-truth-write")
 const { CLOUD_MCP_TOOL_LIST } = await import("./fixtures/cloud-mcp-tools")
-const { cloudVisionAccess, describeImage } = await import("../../../ext/src/cloud-vision")
 const { createEngineFetch } = await import("../engine-adapter")
 const { codepuppyBootstrap } = await import("@opencode/util/codepuppy-bootstrap")
 const { Provider } = await import("../../../core/src/provider")
@@ -329,12 +326,8 @@ test("E4 cloud-only health fault switches both entries on the next probe and pre
     await f.turn(id, prompt)
     const switched = (await f.toolParts(id)).filter((part) => part.tool === "codepuppy_dispatch").at(-1)?.display?.authority
     expect(switched).toEqual(original)
-    const access = cloudVisionAccess()
-    expect(access.ok).toBe(true)
-    if (!access.ok) throw new Error("vision fixture credential unavailable")
-    expect((await describeImage({ access, image })).ok).toBe(true)
+    // #1897:识图不再从 sidecar 出网(经主进程 cloud_vision,路由与凭据见 cloud-native-tools.test.ts N1)。
     expect(f.wire.slice(before).some((item) => item.target === "model-direct" && item.credential === "model")).toBe(true)
-    expect(f.wire.slice(before).some((item) => item.path === "/v1/tools/vision" && item.target === "model-direct" && item.credential === "cloud")).toBe(true)
     expect(f.wire.slice(before).some((item) => item.path === "/mcp" && item.target === "cloud-direct" && item.credential === "cloud")).toBe(true)
     const keys = f.wire.filter((item) => item.path === "/mcp" && item.body.includes('"tools/call"')).map((item) => JSON.parse(item.body).params.arguments.idempotency_key)
     expect(keys.length).toBeGreaterThan(1)
@@ -345,11 +338,7 @@ test("E4 cloud-only health fault switches both entries on the next probe and pre
     await f.turn(id, prompt)
     const recovered = (await f.toolParts(id)).filter((part) => part.tool === "codepuppy_dispatch").at(-1)?.display?.authority
     expect(recovered).toEqual(original)
-    const recoveredAccess = cloudVisionAccess()
-    if (!recoveredAccess.ok) throw new Error("recovered vision fixture credential unavailable")
-    expect((await describeImage({ access: recoveredAccess, image })).ok).toBe(true)
     expect(f.wire.slice(recovery).some((item) => item.target === "model-relay" && item.credential === "model")).toBe(true)
-    expect(f.wire.slice(recovery).some((item) => item.path === "/v1/tools/vision" && item.target === "model-relay" && item.credential === "cloud")).toBe(true)
     expect(f.wire.slice(recovery).some((item) => item.path === "/mcp" && item.target === "cloud-relay" && item.credential === "cloud")).toBe(true)
     console.log(`RELAY_EVIDENCE E4 probe_direct_ms=${periodicMs} authority_unchanged=true idempotency_unchanged=true`)
   } finally { await f.close() }

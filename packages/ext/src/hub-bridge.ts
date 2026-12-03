@@ -1,5 +1,14 @@
 import { buildPackageLanguageStatus, parsePackageLanguageOpen, parsePackageSessionMessage, type PackageLanguageOpenMessage, type PackageLanguageStatusMessage, type PackageSessionMessage } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import { parseVideoBridgeReply, type VideoBridgeRequest, type VideoBridgeReply } from "../../ui-mac/src/shared/video-understanding"
+import {
+  parseCloudOutbound,
+  type CloudAccessMessage,
+  type CloudCallContext,
+  type CloudCallReply,
+  type CloudCallTool,
+  type CloudRunAdmissionStatus,
+  type CloudRunReady,
+} from "../../ui-mac/src/shared/cloud-native-bridge"
 import { createNetworkEgress } from "./network-egress"
 import { parseNetworkOutbound } from "../../ui-mac/src/shared/network-egress-wire"
 import type { PackageAuthorizationResultV1 } from "../../ui-mac/src/shared/package-admission"
@@ -67,6 +76,8 @@ export type HubPort = {
   on(event: "message", listener: (event: { data: unknown }) => void): void
 }
 
+/** #1897:向 main 现取云能力就绪态的等待上限。 */
+const CLOUD_ACCESS_REFRESH_MS = 2_000
 export type BridgeFailure = { ok: false; reason: "unavailable" | "timeout" | "error"; detail: string }
 
 /** BR-10:审批卡上「要装什么」—— main 在搜索结果里给出的名称与真实来源(自制插件为 `created`)。 */
@@ -80,6 +91,14 @@ export type HubBridge = {
   finishPackageManagerExecution(input: { executionID: string }): Promise<void>
   cancelPackageManagerExecution(input: Omit<Extract<PackageManagerControl, { op: "cancel" }>, "op">): Promise<void>
   video(input: VideoAction): Promise<VideoBridgeReply | BridgeFailure>
+  /** #1897:原生云工具交给 main 执行;`timeoutMs` 按工具给(生图 / 识图远超默认的 20 秒)。 */
+  cloudCall(input: { tool: CloudCallTool; input: unknown; call: CloudCallContext; timeoutMs: number; signal?: AbortSignal }): Promise<CloudCallReply | BridgeFailure>
+  /** #1897:main 最近一次推送的云能力就绪态;还没收到过 ⇒ undefined。 */
+  cloudAccess(): Omit<CloudAccessMessage, "type" | "id"> | undefined
+  /** #1897:向 main 要一次当前就绪态(启动时;此后靠推送)。 */
+  refreshCloudAccess(): Promise<void>
+  /** #1897:main 推来的、带发起会话的云任务回流;返回受理与否,main 只在受理后停推。 */
+  onCloudRun(handler: (run: CloudRunReady["run"]) => Promise<CloudRunAdmissionStatus>): () => void
   readonly network: ReturnType<typeof createNetworkEgress>
   readonly unattended: ReturnType<typeof createUnattendedState>
   onPackageSession(handler: (message: PackageSessionMessage) => Promise<boolean>): () => void
@@ -137,6 +156,20 @@ export function createHubBridge(
   const readyHandlers = new Set<(check: DeferredDocumentCheck, sidecarGeneration: number) => boolean>()
   const earlyReady: { check: DeferredDocumentCheck; sidecarGeneration: number }[] = []
   const languageOpens = new Set<(message: PackageLanguageOpenMessage) => void>()
+  let cloudAccess: Omit<CloudAccessMessage, "type" | "id"> | undefined
+  const cloudRunHandlers = new Set<(run: CloudRunReady["run"]) => Promise<CloudRunAdmissionStatus>>()
+  const earlyCloudRuns: CloudRunReady["run"][] = []
+  const deliverCloudRun = (run: CloudRunReady["run"]) => {
+    void (async () => {
+      // 每个 Location 各答一次;任一投进 ⇒ admitted,否则任一认得该目录却没有会话 ⇒ missing,都不认得 ⇒ elsewhere。
+      let status: CloudRunAdmissionStatus = "elsewhere"
+      for (const handler of cloudRunHandlers) {
+        const answer = await handler(run).catch((): CloudRunAdmissionStatus => "elsewhere")
+        if (answer === "admitted" || (answer === "missing" && status === "elsewhere")) status = answer
+      }
+      port?.postMessage({ type: "codepuppy.cloud.run-admission", directory: run.directory, runId: run.runId, status })
+    })()
+  }
   let reloadHandler: ((message: ReloadRequestMessage) => void) | undefined
   let seq = 0
   let nativeStates: readonly NativeFileState[] = []
@@ -192,6 +225,19 @@ export function createHubBridge(
       if (!parsed) return log("[@codepuppy/ext] dropped malformed document runtime message")
       if (![...documentHandlers].some((handler) => handler(parsed))) earlyDocument.push(parsed)
       return
+    }
+    if (type.startsWith("codepuppy.cloud.")) {
+      const parsed = parseCloudOutbound(message)
+      if (!parsed) return log("[@codepuppy/ext] dropped a malformed cloud message")
+      if (parsed.type === "codepuppy.cloud.access") {
+        cloudAccess = { state: parsed.state, ...(parsed.host ? { host: parsed.host } : {}) }
+        if (parsed.id === undefined) return
+      }
+      if (parsed.type === "codepuppy.cloud.run-ready") {
+        if (cloudRunHandlers.size === 0) earlyCloudRuns.push(parsed.run)
+        else deliverCloudRun(parsed.run)
+        return
+      }
     }
     if (type === "codepuppy.package.lsp.open") {
       const parsed = parsePackageLanguageOpen(message)
@@ -312,6 +358,36 @@ export function createHubBridge(
     finishPackageManagerExecution: async (input) => { await packageManagerControl({ op: "finish", ...input }) },
     cancelPackageManagerExecution: async (input) => { await packageManagerControl({ op: "cancel", ...input }) },
     video: (input) => ask((id)=>({type:"codepuppy.video.understand",id,...input}),parseVideoBridgeReply),
+    cloudCall: ({ tool, input, call, timeoutMs, signal }) =>
+      ask(
+        (id) => ({ type: "codepuppy.cloud.call", id, call, tool, input }),
+        (message) => {
+          const parsed = parseCloudOutbound(message)
+          return parsed?.type === "codepuppy.cloud.call.reply" ? parsed : undefined
+        },
+        timeoutMs,
+        signal,
+        (id) => port?.postMessage({ type: "codepuppy.cloud.call.cancel", id }),
+      ),
+    cloudAccess: () => cloudAccess,
+    refreshCloudAccess: async () => {
+      // 现取只是补一次推送:答得慢就用最后一次推送的值,不让调用方(codepuppy_access)久等。
+      await ask(
+        (id) => ({ type: "codepuppy.cloud.access.get", id }),
+        (message) => {
+          const parsed = parseCloudOutbound(message)
+          return parsed?.type === "codepuppy.cloud.access" ? parsed : undefined
+        },
+        CLOUD_ACCESS_REFRESH_MS,
+      )
+    },
+    onCloudRun: (handler) => {
+      cloudRunHandlers.add(handler)
+      for (const run of earlyCloudRuns.splice(0)) deliverCloudRun(run)
+      return () => {
+        cloudRunHandlers.delete(handler)
+      }
+    },
     network,
     unattended,
     onPackageSession: handler => {

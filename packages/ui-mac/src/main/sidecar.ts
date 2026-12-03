@@ -52,7 +52,7 @@ import { answerProjectConfigView } from "./sidecar-project-config-view"
 import { engineProjectTrust } from "./engine-project-trust"
 // DESIGN-stored-credentials-fence §4.2:本进程里凭据的值只来自主进程 —— start 消息带全表(T1)、续期推全表(T2)、引擎每次装载配置之前拉全表(P)。
 // 合同与请求方在 sidecar-credentials.ts(可 import、有单测);表本身挂在 util 的 globalThis 槽上,ext 与引擎各自读。
-import { installCodePuppyCredentialSource, publishCodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
+import { installCodePuppyCredentialSource, installCodePuppyInlineConfigSource, publishCodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
 import { createCredentialRequester, publishAcknowledged } from "./sidecar-credentials"
 // REQ-159 `#1322`:工作区写探针 —— renderer 问「这个目录现在写得进去吗」,答案只能由**本进程**(被围栏的那一个)
 // 的沙盒文件工作进程真写一次给出;main 与引擎自身不受沙盒约束。
@@ -247,6 +247,7 @@ async function start(command: StartCommand) {
     // (模型全灰),不上报则 main/renderer 无从与「引擎未就绪」区分。`#1667`:注入不再经环境变量交给引擎
     // (H1 下引擎核心不读 `OPENCODE_CONFIG_CONTENT` 一类变量),结果里带着要放进 `start()` 选项的配置。
     const injection = prepareSidecarEnv(bootstrap)
+    installCodePuppyInlineConfigSource(() => prepareSidecarEnv(bootstrap).config.content)
     // 显式文件、模型底表与种子由 main 在 fork 前写,codepuppy.jsonc / 技能变化时由 main 的监听重写(SPEC-engine-config-fence BR-03);
     // 本进程不写也不监听,引擎对显式文件的监听照旧重载配置(不用重启)。
     ensureLoopbackNoProxy()
@@ -317,6 +318,7 @@ async function start(command: StartCommand) {
     await assertExtPluginActive(fetch, bootstrap.paths.initialDirectory, bootstrap.paths.extPlugin)
     parentPort.postMessage(buildReadyMessage(injection, prewarmResult))
   } catch (error) {
+    installCodePuppyInlineConfigSource(undefined)
     parentPort.postMessage({ type: "error", error: serializeError(error) })
     setImmediate(() => process.exit(1))
   }
@@ -327,6 +329,7 @@ async function stop() {
     await stopSidecarEngine(engine)
     await execution?.close()
   } finally {
+    installCodePuppyInlineConfigSource(undefined)
     engine = undefined
     parentPort.postMessage({ type: "stopped" })
     setImmediate(() => process.exit(0))

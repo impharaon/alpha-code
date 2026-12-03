@@ -15,7 +15,10 @@ import { pinAppliedCatalog } from "./codepuppy-live-allowlist"
 import { ipcMain } from "electron"
 import { getEffectiveCatalog } from "./codepuppy-platform-models"
 import { requestCatalogRefresh } from "./catalog-refresher"
-import { getModelCatalog } from "./codepuppy-models"
+import { buildCodePuppyModelConfig, getModelCatalog } from "./codepuppy-models"
+import { existsSync } from "node:fs"
+import { engineModelsPath, materializeGovernedModelsBase } from "./engine-explicit-config"
+import { generationBootstrap } from "./fork-bootstrap"
 
 export function registerModelsIpcHandlers(userDataPath: string) {
   ipcMain.handle("models-catalog", () => getEffectiveCatalog(userDataPath))
@@ -28,5 +31,15 @@ export function applyDownloadedModelCatalog(userDataPath: string, generation: nu
   const before = JSON.stringify(getModelCatalog(userDataPath))
   pinAppliedCatalog(userDataPath, generation)
   notify()
-  if (before !== JSON.stringify(getModelCatalog(userDataPath))) reload()
+  if (before === JSON.stringify(getModelCatalog(userDataPath))) return
+  if (existsSync(engineModelsPath(userDataPath))) {
+    const bootstrap = generationBootstrap("interactive")
+    const models = buildCodePuppyModelConfig(userDataPath, bootstrap?.paths.userData === userDataPath ? {
+      baseURL: bootstrap.platform.modelProxyBaseURL,
+      disabled: bootstrap.switches.modelsDisabled,
+      defaultModel: bootstrap.platform.defaultModelOverride,
+    } : {})
+    if (models) materializeGovernedModelsBase(userDataPath, models)
+  }
+  reload()
 }

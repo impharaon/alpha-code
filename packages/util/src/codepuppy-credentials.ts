@@ -94,6 +94,7 @@ export function resolveConnectorLeaf(input: {
 
 const TABLE = Symbol.for("codepuppy.credentials")
 const SOURCE = Symbol.for("codepuppy.credentials.source")
+const INLINE_CONFIG_SOURCE = Symbol.for("codepuppy.inline-config.source")
 const slot = globalThis as unknown as Record<symbol, unknown>
 
 /** 整表替换(冻结后挂到 globalThis[Symbol.for("codepuppy.credentials")])。 */
@@ -113,6 +114,20 @@ function publishedTable(): CodePuppyCredentials | undefined {
 /** sidecar 启动时装上:向主进程要整表并等回复(§4.2)。没装(仓内 CLI、core 单测)⇒ refresh 什么都不做。 */
 export function installCodePuppyCredentialSource(pull: () => Promise<CodePuppyCredentials>): void {
   slot[SOURCE] = pull
+}
+
+/** sidecar owns the live inline document; CLI and standalone engine callers retain their exact startup content. */
+export function installCodePuppyInlineConfigSource(source: (() => string) | undefined): void {
+  if (source === undefined) {
+    delete slot[INLINE_CONFIG_SOURCE]
+    return
+  }
+  slot[INLINE_CONFIG_SOURCE] = source
+}
+
+export function readCodePuppyInlineConfig(fallback: string): string {
+  const source = slot[INLINE_CONFIG_SOURCE] as (() => string) | undefined
+  return source ? source() : fallback
 }
 
 /**

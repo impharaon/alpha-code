@@ -331,13 +331,7 @@ export function codepuppyEngine(options: HostOptions) {
     const next = JSON.parse(injected.config.content) as { plugins: string[]; providers: Record<string, { models?: Record<string, unknown> }> }
     next.plugins = [...next.plugins, probeDir]
     // 沙箱里没有已应用的平台目录,平台节点的模型表是空的(`#1556`);补一个模型只为能发出请求
-    if (options.platformModels !== null) {
-      next.providers.codepuppy!.models = options.platformModels ?? { m: { name: "m" } }
-      // The explicit model set owns reloads; mirror this harness-only model in both inputs.
-      const document = JSON.parse(fs.readFileSync(injected.config.file!, "utf8"))
-      document.providers.codepuppy.models = next.providers.codepuppy!.models
-      fs.writeFileSync(injected.config.file!, JSON.stringify(document))
-    }
+    if (options.platformModels !== null) next.providers.codepuppy!.models = options.platformModels ?? { m: { name: "m" } }
     return next
   }
   const injection = injectCodePuppyConfig(userData, withExt ? ext : undefined, "stable", codepuppyBootstrap().paths.userConfig ?? null)

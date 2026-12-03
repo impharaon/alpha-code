@@ -631,7 +631,8 @@ test("live engine Config reload adopts a cold downloaded catalog, updates limits
   const { handOverCredentials } = await import("../../test-component/credential-table")
   const { injectCodePuppyConfig } = await import("./codepuppy-config-injection")
   const { providerAllowList } = await import("../../../ext/src/provider-allow")
-  const { writeUserEngineConfig, explicitConfigPath } = await import("./engine-explicit-config")
+  const { writeUserEngineConfig, explicitConfigPath, engineModelsPath, materializeGovernedModelsBase } = await import("./engine-explicit-config")
+  const { installCodePuppyInlineConfigSource } = await import("@opencode/util/codepuppy-credentials")
   const { normalizeEngineConfigDocument } = await import("@opencode/core/config/codepuppy-document-check")
   const { secretFilePath } = await import("./codepuppy-secret-files")
   const root = join(userData, "project")
@@ -648,6 +649,9 @@ test("live engine Config reload adopts a cold downloaded catalog, updates limits
   const injection = injectCodePuppyConfig(userData, undefined, "stable", null)
   expect(injection.ok).toBe(true)
   expect(providerAllowList()?.has("codepuppy")).toBe(true)
+  materializeGovernedModelsBase(userData, buildCodePuppyModelConfig(userData, { baseURL: "https://gateway.test/v1" })!)
+  // Like sidecar, regenerate the complete inline document on each Location/config reload.
+  installCodePuppyInlineConfigSource(() => injectCodePuppyConfig(userData, undefined, "stable", null).config.content)
   // /api/location/reload rebuilds Location-scoped Config/Provider state with the same startup content.
   // Use those real services here, without starting a model turn or loading external plugins.
   const readEngine = async (content: string) => {
@@ -673,6 +677,8 @@ test("live engine Config reload adopts a cold downloaded catalog, updates limits
     stubFetch(wire)
     expect("error" in await syncLiveAllowlist(userData)).toBe(false)
     applyDownloadedModelCatalog(userData, 7, () => {}, rewrite)
+    const governed = JSON.parse(readFileSync(engineModelsPath(userData), "utf8"))
+    expect(Object.keys(governed.codepuppy.models)).toEqual(getModelCatalog(userData).platformModels.map(model => model.id))
   }
   try {
     expect((await readEngine(injection.config.content)).models).toEqual([])
@@ -699,5 +705,8 @@ test("live engine Config reload adopts a cold downloaded catalog, updates limits
     expect(warmReload.models.find(row => row.id === id)?.capabilities.input).toContain("image")
     expect(warmReload.models.find(row => row.id === next.data[1].id)?.variants.map(variant => String(variant.id))).toEqual(["high", "none"])
     expect(warmReload.settings).toMatchObject({ baseURL: "https://gateway.test/v1", apiKey: "codepuppy-platform-credential-from-request-header" })
-  } finally { unpublishTestBootstrap() }
+  } finally {
+    installCodePuppyInlineConfigSource(undefined)
+    unpublishTestBootstrap()
+  }
 }, 30_000)

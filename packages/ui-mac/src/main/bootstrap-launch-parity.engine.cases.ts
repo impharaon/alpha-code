@@ -4,7 +4,6 @@ import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../
 // 下面「sidecar 这一步」的接法,记录文件一字不改 —— 评审看那份文件在各段之间的 diff 为零,就是「用户看到的行为不变」的证据。
 // 产品改动另记出处:注入里的 `codepuppy-video`(随包 Node 启动的首方视频连接器)由 #1760 产出启动器描述后出现(编排器接受)。
 // 产品改动另记出处:注入的 `plugins` 多出 UPSTREAM_ONLY_PLUGINS 的 32 条移除指令(I-46,owner U-21:29 个上游服务商插件与 models.dev / wellknown / browser 不装)。
-// 产品改动另记出处:#1898 的显式配置持有可热更新的平台供应商与 provider.use 策略,不再只在内联文档声明。
 //
 // 供数方全是生产的:main 的 `preferAppEnv` + `spawnLocalServer`(假 fork 记下交给 sidecar 的 env 与 start 消息;围栏计划与出网代理端口
 // 由测试给定,同 server.test.ts)→「sidecar 这一步」(sidecar.ts 顶层取 parentPort,结构上不能 import;这里照它 `start()` 的顺序做:
@@ -233,8 +232,6 @@ async function observe(inputs: ReturnType<typeof sidecarStep>, fence: unknown) {
   // 沙箱里没有已应用的平台目录,平台节点的模型表是空的(`#1556`):只为能发出一次请求补一个模型 —— 记录里的内联文档取补之前的那份
   const runnable = structuredClone(content)
   runnable.providers.codepuppy.models = { m: { name: "m" } }
-  const runnableFile = path.join(inputs.userData, "parity-runnable.json")
-  fs.writeFileSync(runnableFile, JSON.stringify({ ...explicit, providers: { ...explicit.providers, codepuppy: runnable.providers.codepuppy } }))
   // ext 在装载时取 main 的 parentPort(定制中心桥);sidecar 里它在。这里的 main 只答文档宿主的登记 / 注销(本代有生成资源时
   // ext 会按 Location 登记文档工具,关停时等 main 确认注销 —— 生产 main 在 sidecar 退出前一直作答,document-host-bridge.ts),
   // 回执形状同生产(ok + null);其余请求照旧不答。
@@ -253,7 +250,7 @@ async function observe(inputs: ReturnType<typeof sidecarStep>, fence: unknown) {
   fs.mkdirSync(inputs.initialDirectory, { recursive: true })
   const { startEngine } = await import("../../engine/engine-embed")
   let fetch: EngineFetch | undefined
-  const engine = await startEngine({ ...options, config: { ...options.config, file: runnableFile, content: JSON.stringify(runnable) } }, {
+  const engine = await startEngine({ ...options, config: { ...options.config, content: JSON.stringify(runnable) } }, {
     onDispatch: (dispatch) => (fetch = withEngineAuthorization(dispatch, "cp-parity")),
     packageManagerEnvironment: {}, projectTrust: engineProjectTrust,
   })

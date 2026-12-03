@@ -651,39 +651,7 @@
       }
     },
     "explicit": {
-      "$schema": "https://opencode.ai/config.json",
-      "providers": {
-        "codepuppy": {
-          "name": "Code Puppy",
-          "package": "aisdk:@ai-sdk/openai-compatible",
-          "settings": {
-            "baseURL": "http://<model>/v1",
-            "apiKey": "codepuppy-platform-credential-from-request-header"
-          },
-          "models": {}
-        },
-        "codepuppy-internal-catalog-ready": {
-          "name": "Code Puppy catalog readiness marker",
-          "env": []
-        }
-      },
-      "policies": [
-        {
-          "action": "provider.use",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "provider.use",
-          "resource": "codepuppy",
-          "effect": "allow"
-        },
-        {
-          "action": "provider.use",
-          "resource": "codepuppy-internal-catalog-ready",
-          "effect": "allow"
-        }
-      ]
+      "$schema": "https://opencode.ai/config.json"
     },
     "factory": {
       "$schema": "https://opencode.ai/config.json",

@@ -5,8 +5,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
-import { writeFactoryConfig, writeUserEngineConfig, writeEngineConfigFiles, watchExplicitSources, syncExplicitConfig, explicitConfigPath, engineModelsPath, materializeGovernedModelsBase, type ExplicitLayer } from "./engine-explicit-config"
-import { buildCodePuppyModelConfig } from "./codepuppy-models"
+import { writeFactoryConfig, writeUserEngineConfig, writeEngineConfigFiles, watchExplicitSources, syncExplicitConfig, explicitConfigPath, engineModelsPath, type ExplicitLayer } from "./engine-explicit-config"
 import { convertMcpServerDefinition, convertPluginTree, pluginTreeDigest, type PluginPackageV2 } from "@codepuppy/kernel"
 import { captureStandardFixture } from "../../test-fixtures/plugin-helper/fixture"
 import registry from "../../test-fixtures/plugin-helper/registry/github-registry-version.json"
@@ -36,7 +35,7 @@ afterEach(() => {
   while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true })
 })
 
-test("main rebuilds explicit platform models from its recorded fork and current applied V4 catalog", () => {
+test("main explicit writes do not adopt another recorded fork or overwrite its platform model table", () => {
   const input = setup()
   const bootstrap = testBootstrap({ globalRoot: input.root, userData: input.userDataPath, platform: { modelProxyBaseURL: "https://gateway.example.invalid/v1" } })
   recordForkBootstrap(bootstrap)
@@ -44,19 +43,15 @@ test("main rebuilds explicit platform models from its recorded fork and current 
   pinAppliedCatalog(input.userDataPath, 7)
   const file = explicitConfigPath(input.userDataPath)
   writeUserEngineConfig(file, undefined, input.normalize, input.root)
-  expect(JSON.parse(fs.readFileSync(file, "utf8")).providers.codepuppy.models).toEqual({})
-  materializeGovernedModelsBase(input.userDataPath, buildCodePuppyModelConfig(input.userDataPath, { baseURL: bootstrap.platform.modelProxyBaseURL })!)
-  expect(JSON.parse(fs.readFileSync(engineModelsPath(input.userDataPath), "utf8")).codepuppy.models).toEqual({})
+  expect(JSON.parse(fs.readFileSync(file, "utf8")).providers?.codepuppy).toBeUndefined()
   // The committed producer fixture is the V4 input, projected by the production mapper.
   const wire = JSON.parse(fs.readFileSync(new URL("../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json", import.meta.url), "utf8")).value
   expect(writeCatalogSnapshot(input.userDataPath, { fetchedAt: "2026-12-03T00:00:00Z", pricingBasisModelId: wire.pricing_basis_model_id, models: wire.data.map((row: { id: string; display: { name: string; brand: string }; limits: { context_window: number; max_output_tokens: number }; pricing_multiplier: { input: number; output: number }; capabilities: { image_input: boolean } }) => ({ id: row.id, display: row.display, limits: { context: row.limits.context_window, output: row.limits.max_output_tokens }, pricing: row.pricing_multiplier, imageInput: row.capabilities.image_input })) })).toBe(true)
   pinAppliedCatalog(input.userDataPath, 7)
   writeUserEngineConfig(file, undefined, input.normalize, input.root)
   const refreshed = JSON.parse(fs.readFileSync(file, "utf8"))
-  expect(refreshed.providers.codepuppy.models[wire.data[0].id].limit).toEqual({ context: wire.data[0].limits.context_window, output: wire.data[0].limits.max_output_tokens })
-  expect(refreshed.providers.codepuppy.settings.baseURL).toBe(bootstrap.platform.modelProxyBaseURL)
-  expect(refreshed.policies).toContainEqual({ action: "provider.use", resource: "codepuppy", effect: "allow" })
-  expect(Object.keys(JSON.parse(fs.readFileSync(engineModelsPath(input.userDataPath), "utf8")).codepuppy.models)).toEqual(wire.data.map((row: { id: string }) => row.id))
+  expect(refreshed.providers?.codepuppy).toBeUndefined()
+  expect(fs.existsSync(engineModelsPath(input.userDataPath))).toBe(false)
 })
 const tempDir = () => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cp-explicit-")))

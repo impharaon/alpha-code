@@ -329,3 +329,207 @@ last_reviewed: 2026-12-03
 
 - 把 `models-catalog-v2.wiring.cases.ts` 中 `#1500` 的真实计时用例拆到场景层，让 ADR-039 §4 的 IPC 入口闸进入 PR 层。
 - `platform-output-cap.ts` 只剩 `isPlatformProvider`，可并入 `platform-credential-header.ts` 后删文件（改名会触及 `old-name-exceptions.tsv`）。
+
+## #1897 原生云工具与桌面云 MCP 退役（ADR-037 独立代际切换）
+
+- 依据：
+  - [alpha-code#1897](https://github.com/impharaon/alpha-code/issues/1897)。
+  - [规格 v2 @ a429b7056b48f7c994e50892e93529cecd4d02a4](https://github.com/impharaon/alpha-work/blob/a429b7056b48f7c994e50892e93529cecd4d02a4/docs/specs/desktop-cloud-standardization/spec.md) 的 AC-02、AC-08、AC-09、AC-10。
+  - [设计 @ 同一提交](https://github.com/impharaon/alpha-work/blob/a429b7056b48f7c994e50892e93529cecd4d02a4/docs/specs/desktop-cloud-standardization/design.md) 的 §4「API」第 6–9 项（D-11、D-12、D-16、D-18）、§4「配置」中 `CODEPUPPY_MCP_*` 的退役行、§5 第 6、11、12 项、§6 v2 各行、§8 Wave D 桌面行、§10 留档第 4 行。
+  - [ADR-037](../../../.claude/rules/adrs/ADR-037-engine-generation-switch-is-its-own-change.md)、[ADR-041](../../../.claude/rules/adrs/ADR-041-tool-identity-ledger.md)、[ADR-046](../../../.claude/rules/adrs/ADR-046-web-tools-two-legs-account-routing.md)、[ADR-048](../../../.claude/rules/adrs/ADR-048-upstream-updates-never-regress-codepuppy-authority.md)。
+  - 钉点：`impharaon/alpha-platform@f54a3ee2ed91c8260670e4da7121fc47b3735afd`（同步生图路由、`art_tool_` 产物、`/mcp` 工具表含 `image_generate`）；`impharaon/codepuppy-plugins@a72457f538fe556aa8890ab54a4705b99e1b89e7`（Tier 2 技能、`cloud-tasks` 删 `cloud:image`）。
+  - 实现起点：`alpha-code@f80be5b8fb`。
+- 核对：（待单元 1 首个提交前由编排器填写）
+
+本节只安排本仓的顺序与证明，契约与失败边界以所链设计为准。**不在本切片**：
+
+- 出网代理决策与下发、四市场中继回退、目录按通道整组推进（#1898）。不改 `network-egress-upstream.ts`、`plugin-sources.ts`、`remote-catalog.ts`、`catalog-refresher.ts`、`models-ipc.ts`。
+- 平台侧路由与 `/mcp` 的 `image_generate`（alpha-platform）、Tier 2 技能正文（codepuppy-plugins#27）：本片只钉它们的产物。
+- 同窗发版与生产探针（Wave F）。
+- 不改上游文件。`packages/core/src/mcp/client.ts:533-535` 读 bootstrap 的 `cloudMcp`；util 的该可选字段保留，main 不再写它，那段分支休眠（见风险 5）。
+
+### 只读档核对（设计 §10 留档第 4 行）
+
+结论：**不需要 `SEAM-CHANGE-NEEDED`**。只读档不会自动放行付费云工具。依据：
+
+- 分类：`classifyTool`（`packages/schema/src/codepuppy-tool-policy.ts:138-166`）改后，原生云工具归 `codepuppy-cloud` 类；`classDefaultState` 对非 builtin 一律给 `ask`。
+- 交互档：只读档 `codepuppy-readonly`（`codepuppy-config-injection.ts:364-387`）写 `["plugin:*","ask"]`，`tool-policy-default` 只豁免 `plugin:*:<HUB_READ>`。于是 `catalogRules`（`packages/ext/src/policy/catalog.ts`）在不豁免时为付费工具追加一条 canonical `ask`，每次调用都先审批。
+- 无人值守：`unattendedGateVerdict`（`packages/ext/src/policy/gate.ts:336-348`）读的是解析器的类默认，不读档位豁免。
+
+| 档位 | 付费云工具（`cloud_dispatch`、`cloud_image_generate` 等） | 只读状态（`cloud_account_status`、`cloud_status`、`codepuppy_access`） |
+| --- | --- | --- |
+| 交互只读 `codepuppy-readonly` | 每次询问（`plugin:*` ask，类默认不豁免）；`cloud_image_generate` 写盘前先问 | 今天询问；本片加豁免后直接执行 |
+| 请求审批 `codepuppy-ask`（`:433`） | 询问 | 本片加豁免后直接执行 |
+| 默认 build / 无沙盒（`:417`） | 直接执行，与今天同类的云 MCP 工具一致 | 直接执行 |
+| 自动化只读 `codepuppy-automation`（`:334`） | `deny("readonly")` | 同样被拒：豁免不进无人值守判定。AC-09 只要求交互只读与请求审批放行，这里不放宽 |
+| 自动化标准 `codepuppy-automation-standard`（`:460`） | 直接执行，与今天一致（`packages/ext/src/policy/unattended-policy.test.ts`「标准档默认询问的 MCP 工具直接执行,零 Asked」） | 直接执行 |
+
+`:334`、`:460` 两处按设计照写豁免，在无人值守判定下不改变结果，由 P3 钉住。
+
+### ADR-037 能力清点（决策 3 六轴）
+
+| 轴 | 新代次（原生插件工具 → `hubBridge` → 主进程 HTTP）是否具备 | 证据 |
+| --- | --- | --- |
+| 凭证面 | 具备 | `MainCloudHttpClient` 按 `RoutePurpose` 取 `platform_access`（`main-cloud-http-client.ts:29,83-88`；`contracts-consumer/src/types.ts:42`）。旧代次是 MCP `Authorization: {file:CODEPUPPY_MCP_TOKEN}`（`cloud-sidecar-config.ts`）加 core 的受治理 fetch（`core/src/mcp/client.ts:533-535`）。用途分配：`/v1/tools/*` → `model.invoke`；作业 → `cloud.dispatch` / `cloud.read`；产物 → `artifact.read`；账户预检 → `account.read`。单元 2 首步用 `git show f54a3ee:packages/gateway/src/worker.ts` 逐路由核对，不符即记偏离。 |
+| 工具运行时 | 具备 | ext 的 2.x 插件工具面（`packages/ext/src/plugin.ts:200-203`，`codemode: false` 先例 `codepuppy-tools.ts`）；执行跨进程走 parentPort 请求/回复（`hub-view.ts:498` 起，视频先例 `:558`）。 |
+| 插件钩子挂载点 | 具备 | 插件工具与 MCP 工具同走 `execute.before` 唯一咽喉（`policy/gate.ts:2`）；显示快照 `policy/display.ts:19`；搜索开关今天挂在 `plugin.ts:292`。 |
+| 事件/投影面 | **缺，本片补** | 时间线与卡片只认 `source:"mcp" && origin:"codepuppy"`（`cloud-facade-identity.ts`、`timeline-model.ts:812`、`cloud-run-core.ts:85`、`tool-card-model.ts:150-166,351-366`）。原生工具的 part 不会被认成云卡片。单元 3 用 `cloudFacadeOperationName` 统一。异步回流沿 `session.synthetic` 先例（`document-check.ts:62-67`、`document-host-bridge.ts:49,100`）。 |
+| 持久化面 | 具备，两代同表 | 工具 part 都存在引擎会话里，快照在 `state.metadata.codepuppyDisplay`；产物在 `.codepuppy/runs/<id>/`（`cloud-run-tracker.ts:272`、`cloud-ipc.ts:82-118`）。不新增表、不迁移。 |
+| 审批面 | **缺，本片补** | `classifyTool` 的 plugin 分支恒为 `"plugin"`，原生工具会落进随包扩展类；只读放行点不认它（`catalog.ts:72`、`plugin.ts:581`、`codepuppy-config-injection.ts:334-460`）。单元 1 补。 |
+
+两项缺口都在单元 1、3 补上之后才退役旧路（单元 3）。决策 5 的入口枚举，最终树上全部只走新代次：
+
+- 聊天 Agent 的模型工具调用；
+- 定制中心 `CloudFormBox` 派发；
+- 自动识图（`cloud-vision` 钩子）；
+- 视频理解；
+- Code Mode（原生工具 `codemode: false`，不进 Code Mode 目录）。
+
+### 改动
+
+路径相对仓根。标“新”的文件只服务本切片。不引入新依赖。
+
+**单元 1 — 钉版、共享原语、身份与策略类、只读放行、ADR（AC-08、AC-09 地基）**
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/codepuppy-contracts-consumer/alpha-platform.lock.json`、`scripts/vendor-codepuppy-contracts.ts`、`vendor/alpha-platform/**`、`src/types.generated.ts`（重生） | 改钉 `f54a3ee…`。锁内变化只有 9 个文件：`alpha-wire-contracts.schema.json`、`artifact-descriptor.schema.json`、`cloud-pipeline-registry.json`、`cloud-pipelines.schema.json`、4 份 `fixtures/invalid/cloud-input-image-*.json`、`video-understanding.schema.json`、`mcp-legacy-tools-list.json`（新增 `image_generate`）。 |
+| `packages/codepuppy-contracts-consumer/src/contract-tiers.ts` | `ImageGenerationResultV1` 进 Postel 集，与其余同步工具结果同级；输入 `ImageGenerationInputV1` 由本仓生产，留严格集。 |
+| `packages/ui-mac/resources/first-party-plugins.lock.json` 与种子 ZIP | 用 `bun scripts/sync-preinstall-seed.ts --release <tag>` 换到从 `a72457f` 构建的发布。**依赖**：该发布尚不存在（最新 `v2026.12.02.2` 落后一个提交），见风险 1。 |
+| `packages/schema/src/codepuppy-cloud-tools.ts`（新） | `CLOUD_NATIVE_TOOLS`、`CLOUD_READ_ONLY_TOOLS`、`CLOUD_SERVICE_ORIGIN`、`CloudOperation`、`isCloudFacadeTool`、`cloudFacadeOperationName`、`RETIRED_MODEL_IDENTIFIERS`、`RETIRED_PERMISSION_KEYS`、`CloudToolFailureV1`、`CloudImageGenerate{Input,Result}V1`，逐字照设计 §4 第 6、8、9 项。文件名合 ADR-043 谓词。 |
+| `packages/schema/src/codepuppy-tool-policy.ts:138-166` | `classifyTool` 的 plugin 分支：`codepuppy-cloud` 权威 ⇒ `"codepuppy-cloud"`，其余仍为 `"plugin"`（`#1578 AC5`）。 |
+| `packages/ext/src/policy/identity.ts`（`:240` 附近） | 只在 `own`（随包清单 SHA 已核验）存在且 `CLOUD_NATIVE_TOOLS` 含 `technicalId` 时铸造：`origin: CLOUD_SERVICE_ORIGIN`、`codepuppy-cloud` 权威、`bindingId: "native:codepuppy-cloud"`、`APP_CLOUD_NATIVE_BINDING_DIGEST`、`readable: codepuppy:<name>`。`location` 取主进程推送的云主机（单元 2），未到时省略，显示「位置未知」（ADR-041 §4）。第三方插件同名工具拿不到 `own`，仍为 `not-asserted`。 |
+| `packages/ext/src/plugin.ts:580-582`、`packages/ext/src/policy/catalog.ts:72`、`packages/ui-mac/src/main/codepuppy-config-injection.ts:334,385,417,433,460` | 只读放行：`plugin:codepuppy-cloud:<CLOUD_READ_ONLY_TOOLS>`，以及与 `HUB_READ_ACTIONS` 同形的 `plugin:*:codepuppy_access`。付费工具不加。 |
+| `.claude/rules/adrs/ADR-041-tool-identity-ledger.md`（`:41`、`:51-54`） | 带日期的修订段：新增「随包清单 SHA 核验 + `CLOUD_NATIVE_TOOLS` 命中」原生铸造路径，MCP 绑定铸造路径不变。不新增 source 或 authority kind，不回填历史。 |
+| `.claude/rules/adrs/ADR-055-cloud-native-tools-generation-switch.md`（新）、`.claude/rules/DECISIONS.md` | ADR-037 决策 2 第 3 条要求的独立决策：桌面云能力从云 MCP 切到原生插件工具加主进程 HTTP；附本节的能力清点与入口枚举；反向变红证据指向 PR。DECISIONS 补一行。 |
+| `docs/specs/desktop-cloud-standardization/plan.md`（frontmatter `summary`）、`docs/README.md` | 补 #1897 的一句摘要并重生索引（见偏离 1）。 |
+| `packages/schema/test/codepuppy-cloud-tools.test.ts`（新）、`packages/ext/src/policy/{identity,resolver}.test.ts`、`packages/ext/src/policy/register-policy.test.ts` | 判据 I1–I4、P1–P3。 |
+
+**单元 2 — 云能力就绪态、主进程原生云 RPC 与 ext 工具注册（AC-02、AC-08、AC-10）**
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/ui-mac/src/main/codepuppy-auth.ts`（`deriveState` `:277-299`、`publish` `:310`、`applyAuthEnv` `:359-397`） | 拆成 `routesPlatformModels`（只决定 `CODEPUPPY_BASE_URL`；为假时清除应用写入的那份）和 `CloudAccessState`（`ready \| recovering \| logged-out`，只看凭据与续期态，不看模式）。新增订阅接口；本单元仍照写 `CODEPUPPY_MCP_TOKEN`，单元 3 删。 |
+| `packages/ui-mac/src/main/cloud-native-tools.ts`（新）、`cloud-native-tools.cases.ts`（新，由 `subprocess-cases.test.ts` 宿主） | 主进程执行面，经 `MainCloudHttpClient`：<br>• 6 个同步工具：`web_search`、`web_fetch`、`vision`、`decide`、`image_generate` 走平台源的 `/v1/tools/*`，`account_status` 走 `/v1/cloud/account-status`。<br>• `cloud_image_generate`：流式下载产物并校验 SHA-256，临时文件加 `rename` 写到 `<project>/.codepuppy/runs/<artifact_id>/artifacts/image.png`，或写到解析到项目根内的 `output_path`（拒 `..`，`realpath` 拒符号链接逃逸）。校验失败不落目标路径。<br>• 异步：`cloud_dispatch` 经 `MainUploadService` 上传后派发，受理即 `tracker.track({ directory, runId, origin: { sessionID } })`；`cloud_status`、`cloud_cancel` 直读或直写；`cloud_video_understand` 复用 `createMainVideoService`（`codepuppy-video-cloud.ts:88`）。<br>• 失败一律映射成 `CloudToolFailureV1`：`ApiErrorV1` 原样；本机未登录为 `not-authenticated` + `next: "codepuppy_access"`；网络或契约失败取客户端分类码并保留 `request_id`。 |
+| `packages/ui-mac/src/main/hub-view.ts`（parentPort 分发 `:498` 起）、`packages/ui-mac/src/shared/cloud-native-bridge.ts`（新） | 新增请求/回复 `codepuppy.cloud.call`，严格解析，形状同 `shared/video-understanding.ts`。新增推送 `codepuppy.cloud.access`：`{ state, host? }`，ext 启动时拉一次、变化时推。新增回流 `codepuppy.cloud.run-ready` 与 `…run-admission`，按 `document-host-bridge.ts:49,100` 的推送与回执。 |
+| `packages/ui-mac/src/main/cloud-run-tracker.ts`、`cloud-ipc.ts`、`ext-ipc.ts`（两个 sidecar 宿主的依赖） | 产物核验落盘后，带会话来源的 run 经 `run-ready` 推给持有该会话的 sidecar，收到回执才记已回流；对每个 sidecar 宿主注入 `cloud` 依赖（交互与自动化各一份，同视频先例 `ext-ipc.ts:1077-1123`）。 |
+| `packages/ext/src/cloud-tools.ts`（新）、`cloud-tools.test.ts`（新） | 10 个 `cloud_*` 工具，均 `options: { codemode: false }`，参数 schema 取自 `@codepuppy/contracts-consumer`。执行经 `hubBridge`；同步调用的超时按工具单独给（生图、视频不用 `DEFAULT_TIMEOUT_MS = 20_000`，见风险 3）。另订阅 `run-ready`，经 `context.session.synthetic({ delivery: "queue", resume: true })` 精确 ID 投递本地产物路径，先例 `document-check.ts:54-91`。 |
+| `packages/ext/src/hub-bridge.ts` | `HubBridge` 增 `cloudCall`、`cloudAccess`（拉加订阅）、`subscribeCloudRuns`。 |
+| `packages/ext/src/cloud-access.ts`、`codepuppy-tools.ts` | `cloudAccessState` 改读主进程推送，不再看 MCP 的 Authorization 引用。`codepuppy_access` 返回 `{ logged_in, state, cloud_tools_enabled: state === "ready", login_hint }`。 |
+| `packages/ext/src/plugin.ts:200-205` | 与 `createCodePuppyTools`、`createHubTools` 同处注册原生云工具。 |
+| `packages/ext/src/context-injection.ts`（`TOOL_TEXT` `:297`）、`context-injection-inventory.snapshot.txt` | 10 个 `cloud_*` 的说明。随包清单 `bundled-tools.json` 由 `scripts/build.ts:69-75` 从 `TOOL_TEXT` 键自动带出，因此第 1 层文字与单元 1 的铸造前提同一提交落地。完整措辞在单元 4。 |
+| `packages/ui-mac/scripts/export-codepuppy-names.ts:61-89` | 登记 `CLOUD_NATIVE_TOOLS` 与各自的 `readable`。 |
+| `packages/ext/src/cloud-vision.ts` | 自动识图改经 `hubBridge` 调主进程 `vision`，不再读 `modelProxyBaseURL` 或 MCP 令牌。`messages.transform` 的历史回放同时认 `cloud_vision` 与 `codepuppy_vision`。 |
+| `packages/ui-mac/src/main/codepuppy-auth.cases.ts`、`cloud-run-tracker.test.ts`、`hub-view.test.ts` | 判据 S1–S3、N1–N7、R1–R2。 |
+
+**单元 3 — 退役桌面云 MCP，统一时间线与定制中心（仅删除与收敛，AC-02、AC-08、AC-09）**
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/ui-mac/src/main/cloud-sidecar-config.ts`（删）、`codepuppy-config-injection.ts`、`engine-explicit-config.ts`、`codepuppy-bootstrap-build.ts`、`codepuppy-endpoints.ts`、`codepuppy-secret-files.ts`、`codepuppy-auth.ts`（`mcpAccessToken`、`CODEPUPPY_MCP_TOKEN`、`CODEPUPPY_CLOUD_MCP_URL`） | 引擎配置里不再出现 `mcp.servers["codepuppy"]`，也不再有 `WITHHELD_CLOUD_MCP`；bootstrap 不再写 `cloudMcp`；令牌不再落盘、不再进 env。 |
+| `packages/ext/src/cloud-websearch-kill.ts`（删）→ `web-search-kill-switch.ts`（新）；`plugin.ts:238,256-271,292-293,334,481-485,528`；`attachment-reader-hooks.ts:23`、`cloud-contract-hook.ts` | 搬走与 MCP 无关的那半：`webSearch.killSwitch` 下拒绝 `"cloud_web_search"` 与本地 `"websearch"`，第三方按名字尽力拦截。断言原文照搬，ADR-046 D3、D6 不变。删除 MCP 治理与安装（`installCloudMcp`、`computeMcpOwnership`、`resolveFileRefs`）、`cloud-vision-hooks` 的 execute 覆盖，以及 `video-understanding.ts` 的 250 ms 双轮询。`mcpEngineToolId` 的读者改用 `identity.ts` 的 `mcpEffectiveName`。 |
+| `packages/ext/src/video-understanding.ts` | 原生 `cloud_video_understand` 在 `tool.transform` 中拿到随包 `codepuppy-video` 的 `understand` 执行体，用作本地 prepare，然后经 `editor.remove` 移出模型工具表。主进程推送状态变化，ext 不再轮询（风险 2）。 |
+| `packages/ui-mac/src/main/server.ts:351-375`（`refreshConfiguredEgressDestinations`） | sidecar 放行集合不再含 endpoint 的 `cloud` 与 `mcp` 两个键；`platform`、`web`、`account` 不动（偏离 2）。 |
+| `packages/ui-mac/src/renderer/background-problem-watcher.tsx:36-46`、`src/main/ext-ipc.ts:329`（`ext-cloud-withheld`）、`src/preload/{index.ts:301,types.ts:894}` | 删除云 MCP 监听与对应 IPC。 |
+| `packages/ui-mac/src/renderer/{codepuppy-ui/cloud-run-watcher.tsx,index.tsx}` | 删除 `<CloudRunWatcher />`：受理即由主进程跟踪。`cloud-run-track` IPC 保留，`cloud-image-card.tsx:134` 仍用它对历史 run 重新跟踪。 |
+| `packages/ui-mac/src/main/hub-view.ts:306-318`、`renderer/extensions/{extension-hub.tsx:317,342,2418,2478,extension-detail.tsx:19,48,627,752,1480}` | 删除 `CloudConnectorRow`、`{ kind: "cloud-connector" }` 与 `CLOUD_MCP_SERVER_NAME`。`cloudRecovering()` 只读 `CloudAccessState === "recovering"`。`row.kind === "cloud"` 就绪 = `ready` 且 `cloud_dispatch` 在已实例化工具表中。 |
+| `packages/ui-mac/src/renderer/extensions/{cloud-dispatch-box.tsx（删）,cloud-dispatch-box.test.ts（删，仍有效的判据移入 cloud-form-box.test.ts）,cloud-form-box.tsx,cloud-job-lifecycle.ts}`、`src/main/cloud-ipc.ts:334` | `CloudDispatchBox` 并入 `CloudFormBox`。`cloud-dispatch` IPC 带上 `directory`，主进程受理即 `track`。生命周期不再自己 `saveRun`，改读 `cloud-run-state` 与 `cloud-run-saved`（偏离 4）。 |
+| `packages/ui-mac/src/renderer/codepuppy-ui/{cloud-facade-identity.ts,cloud-run-core.ts:77,85,session-timeline/timeline-model.ts:725,741,811-812,session-timeline/cards/{tool-card-model.ts:150-166,345-366,cloud-image-card.tsx}}` | 改由 `isCloudFacadeTool` / `cloudFacadeOperationName` 判定，`CODEPUPPY_CLOUD_RULES` 以 `CloudOperation` 为键。`plugin` + `codepuppy-cloud` 归入云类别。生图卡片同时渲染同步 `cloud_image_generate` 工具段与历史 `image-generation` 作业段。 |
+| `docs/architecture/codepuppy-authority-registry.json`、ADR-047 摘要行 | `cloud-connector-credential-per-request` 改为 `retired`，附 owner U-05 原话「定制中心是否应该退役 cloud 的 连接器/mcp」、日期与出处（ADR-048 决定 3）。`adr035-websearch` 的机制改指 `web-search-kill-switch.ts`，测试名同步。`adr041-authority-minting` 增加原生铸造测试，保留 MCP 那组。 |
+| `.claude/rules/adrs/ADR-046-…md` | 不变量「`cloud-websearch-kill.test.ts` 必须全绿且断言不改」后补带日期的指针：断言原文搬到 `web-search-kill-switch.test.ts`，依据 ADR-055（风险 4）。 |
+| 约 33 份引用云 MCP 的测试 | 只覆盖已退役路径的删；仍有效的判据改用原生路径。逐份去留记入单元提交说明，按两条检索轴（`CLOUD_MCP_SERVER_NAME`、`codepuppy_` 云短名）核对残留为 0。 |
+| `docs/contracts/platform-integration.md`、`docs/design/PAGE-MAP.md:57` | 删云 MCP 小节，写原生工具与用途；PAGE-MAP 去掉 `#cloud-connector`。 |
+
+**单元 4 — 四层感知与对齐门（AC-09，ADR-005）**
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/ui-mac/src/main/codepuppy-identity.ts`、`engine-explicit-config.ts:382` | 第 0 层：`ready` 时列出当轮实际注册的 `cloud_*`；`recovering` 或 `logged-out` 时写「内置云能力存在，先调用 `codepuppy_access`」。`codepuppy-identity.ts` 保持零 import，名单由调用方传入。 |
+| `packages/ext/src/context-injection.ts`（`:297-354`） | 第 1 层：10 个工具加 `codepuppy_access` 的用途、计费与边界；删除 `codepuppy_dispatch`、`codepuppy_web_search` 等旧名。 |
+| `packages/ext/src/cloud-tools.ts`、`packages/ui-mac/src/main/server.ts` 的出网拒绝文案 | 第 3 层：`CloudToolFailureV1` 的 `next` 与 sidecar 出网拒绝都点名边界，要求不要原样重试，并给出下一步。 |
+| `packages/ui-mac/src/main/websearch-prompt-tool-parity.test.ts` | 名单取实际实例化的工具表（`createCodePuppyTools` + `createHubTools` + 原生云工具工厂）。判官读生产写出的身份文件、`TOOL_TEXT`、`codepuppy-agents.ts` 生成的 2.x 规则，以及种子 ZIP 中 core-skills 的 `SKILL.md`。拒绝 `RETIRED_MODEL_IDENTIFIERS` 与 `RETIRED_PERMISSION_KEYS`。 |
+| `packages/ui-mac/src/main/cloud-native-tools.engine.cases.ts`（新，由 `engine-cases.test.ts` 宿主） | ADR-037 生产入口闸，模板为 `cloud-mcp-direct-tools.engine.cases.ts`：真引擎、真 ext、脚本化模型、真主进程 RPC 宿主（parentPort 桩法同 `package-hub-lifecycle.engine.cases.ts:174`）、本地 HTTP 桩，见 G1–G3。 |
+
+### 顺序
+
+1. **单元 1。** 先写 I1–I4、P1–P3，在 `f80be5b8fb` 上记下失败：分类为 `plugin`；只读档询问 `cloud_status`。再落钉版、schema、铸造、放行与两份 ADR。相关检查：contracts-consumer 四份测试与 `check:vendor`、`first-party-seed`、schema 新测试、`identity`、`resolver`、`register-policy`、`codepuppy-config-injection` 的既有宿主，以及 schema、ext、ui-mac 的 typecheck。种子发布不在时，单元 1 先落其余部分，种子留 `BLOCKED` 交编排器。
+2. **单元 2。** 先写 S1–S3、N1–N7、R1–R2 并记下失败。再落就绪态、主进程 RPC、桥、ext 工具与注册。本单元结束时新旧两条腿并存。这只是 PR 内的中间提交，不合入、不发布（风险 6）。
+3. **单元 3。** 只删除与收敛，不加新能力。先跑 T1–T3、H1–H2、E1 记录失败：今天时间线不认原生 part；连接器行还在；sidecar 仍放行云主机。再删除。之后按两条独立检索轴核对：`mcp.servers["codepuppy"]`、`CODEPUPPY_MCP_TOKEN` 与 `WITHHELD_CLOUD_MCP` 一条，`cloud-websearch-kill` 与 `CloudConnectorRow` 一条，生产源码命中均为 0。
+4. **单元 4。** 先把 A1–A2 写成会失败的样子（向 `TOOL_TEXT` 写入 `codepuppy_await` 应变红），再落文字与对齐门。G1–G3 在本单元末按名跑一次 `engine-cases.test.ts -t "cloud-native"`。
+5. **反向变红（一次性，写进 PR，ADR-037 决策 4 第 4 条与 ADR-005）。** 在 `/tmp` 下另克隆一份并 `git checkout -q --detach f80be5b8fb`，生产代码取起点，用 `git show <final>:<path> > <path>` 覆盖进最终的 G1–G3、A1–A2、T1–T3 测试与新夹具，跑这些用例并记录每条怎么红。第二步在最终树的临时克隆里分别做三件事，各自重跑：
+   - 撤掉 `plugin.ts` 的原生工具注册：G1 与 A1 必须红；
+   - 恢复 `mcp.servers["codepuppy"]` 注入：G2 必须红；
+   - 向技能正文写入 `codepuppy_await`：A2 必须红。
+
+   临时克隆用字面路径删除。
+
+每个单元结束提交一次，只跑相关检查与受影响包的 typecheck，并用 `affected-tests --list` 核对范围。不跑全门、不跑整包，不推送、不开 PR、不合并。
+
+预计规模：XL（一个 PR、四个提交单元；单元 3 文件最多，以删除为主）。预计时间：单元 1 约 60 分钟（不含等种子发布），单元 2 约 120 分钟，单元 3 约 120 分钟，单元 4 约 75 分钟，反向变红约 20 分钟。
+
+### 风险
+
+1. **种子发布不存在。** `a72457f` 还没有 codepuppy-plugins 发布，`sync-preinstall-seed.ts` 只认发布或本地目录。缺它时 A2 读到的仍是旧 core-skills 正文（含 `codepuppy_await`），对齐门必红。处置：编排器先让 codepuppy-plugins 出发布；不手造种子。`cloud-tasks@1.1.0` 经签名目录发布（Wave F），不在本仓种子里。
+2. **视频的本地准备依赖随包 MCP。** 主进程多段编排要的本地 prepare 只在随包 `codepuppy-video` 的 `understand` 里。本片用 `tool.transform` 组合，不覆盖它的执行体。若 2.x 的 `editor.remove` 之后拿不到被移除工具的执行体，视频这一项退回编排器，按 `AC-OVERPROMISED` 判断是否拆出，其余九个工具照常。
+3. **`hubBridge` 默认 20 秒超时。** 生图与视频远超 20 秒，必须按工具单独给超时，并接通调用中断（`signal`），由 N2 断言。
+4. **ADR-046 的不变量点名了被删的测试文件。** 断言原文照搬到新文件、逐字不改；ADR-046 只加指针，不改决策。
+5. **core 的休眠分支。** `core/src/mcp/client.ts:533-535` 仍读 `cloudMcp`。main 不再写，该分支永不进入；上游文件不改，由 E1 证明配置里无该条目。`ARCH:` 留档，改上游另议。
+6. **单元 2 与单元 3 之间两代并存。** 仅限 PR 内的中间提交；最终树由 G2 与两条检索轴证明只剩新代次。
+7. **出网收窄误伤平台主机。** 若某环境里 `platform` 与 `cloud` 是同一主机，按键排除会连平台一起挡掉。E1 按主机断言：平台主机仍放行，云主机只在不同主机时被挡。
+8. **历史卡片名不在 `CloudOperation` 里。** 0.2.8 的 `schedule_*`、`await`、`artifacts` 等不在新联合类型中。`cloudFacadeOperationName` 对历史 MCP 记录原样返回短名，规则表保留这些键只作渲染，T2 用历史夹具钉住。
+9. **复审范围大。** 单元 3 改动面宽、以删除为主，建议双模型对抗审只看单元 1、2、4 的新行为和单元 3 的检索轴结果。
+
+### 证明
+
+以下名称是实施时要落实的检查项，不表示本次 PLAN 已运行或通过。`.cases.ts` 一律只由登记的 `.test.ts` 宿主运行。
+
+| AC / 证据项 | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-08 · I1 分类 | `packages/schema/test/codepuppy-cloud-tools.test.ts`：`codepuppy-cloud` 权威的 plugin ⇒ `codepuppy-cloud` 类；`codepuppy-bundled` 的 plugin ⇒ `plugin` 类 | fast | plugin 分支不改时原生工具落进 `plugin` 类。 |
+| AC-08 · I2 铸造 | `identity.test.ts`：随包清单核验命中加名单命中 ⇒ 原生身份与权威；第三方插件同名 ⇒ `not-asserted`；随包但不在名单 ⇒ `codepuppy-bundled` | fast | 去掉 `own` 前提时第三方能冒领；去掉名单判断时 `codepuppy_reload` 会变成云类。 |
+| AC-09 · I3 识别与操作名 | 同 schema 测试：新 part 与 0.2.8/0.3.0 MCP part 得到相同的 `CloudOperation`；第三方 plugin 不被识别 | fast | 只认 MCP 时新 part 返回 undefined。 |
+| AC-09 · I4 退役名单 | 同宿主：名单与设计逐字相等 | fast | 名单漂移即红。 |
+| AC-09 · P1 只读放行 | `register-policy.test.ts`：交互只读与请求审批两档调用 `cloud_status`、`cloud_account_status`、`codepuppy_access` 均不产生审批请求 | integration（真插件宿主） | 不写放行点时这三项被问。 |
+| AC-09 · P2 付费仍问 | 同宿主：只读档调用 `cloud_dispatch`、`cloud_image_generate` 产生一次身份审批，拒绝后计数为 0 | integration | 把付费工具误加进放行时不再询问。 |
+| AC-09 · P3 无人值守不变 | `unattended-policy.test.ts`：自动化只读档的付费与只读云工具都 `deny("readonly")`；标准档直接执行 | integration | 若豁免进入了无人值守判定，只读档会放行。 |
+| AC-08 · S1 就绪与模式解耦 | `codepuppy-auth.cases.ts`：平台账号切到 BYOK 模式时 `CloudAccessState` 仍为 `ready`，`CODEPUPPY_BASE_URL` 被清除；续期中为 `recovering`；登出为 `logged-out` | integration | 沿用 `mode === "platform"` 时 BYOK 下云工具消失。 |
+| AC-08 · S2 不重启生效 | `cloud-tools.test.ts`：推送从 `logged-out` 到 `ready` 后同一 ext 实例的下一次调用成功，引擎代号不变 | fast | 靠 bootstrap 时要重启才生效。 |
+| AC-08 · S3 未登录 | 同宿主：`logged-out` 时任一 `cloud_*` 返回 `not-authenticated` 且 `next: "codepuppy_access"`；`codepuppy_access` 给出登录入口 | fast | 文字化失败或缺 `next` 即红。 |
+| AC-02 · N1 同步经主进程 | `cloud-native-tools.cases.ts`：6 个同步工具各发出 1 个请求，URL、bearer 用途、`x-request-id` 正确；sidecar 侧无出网 | integration（子进程） | 仍走 MCP 或 sidecar 直连时主进程记录不到请求。 |
+| AC-02 · N2 超时与中断 | 同宿主：生图超过 20 秒仍完成；调用中断后主进程请求被取消 | integration | 沿用默认超时会在 20 秒报错。 |
+| AC-10 · N3 生图落盘 | 同宿主：默认路径与 `output_path` 两例都写入，SHA-256 等于描述符；`..` 与符号链接逃逸被拒；校验失败时目标路径不存在、无临时文件残留 | integration | 不校验、不原子写或不检查路径，各对应一条失败。 |
+| AC-02 · N4 异步受理即跟踪 | 同宿主：`cloud_dispatch` 受理后 `CloudRunTracker` 有该 run 且带会话来源；上传走 `MainUploadService` | integration | 只回 job id、不 `track` 时无跟踪记录。 |
+| AC-02 · N5 回流 | `cloud-run-tracker.test.ts`：产物核验落盘后向发起会话精确投递一次 `run-ready`，收到回执后不再投递；会话不存在时不重试 | integration | 不推或重复推，次数断言失败。 |
+| AC-09 · N6 错误码原样 | 同宿主：402 `account_allowance_exhausted`、`account_wallet_insufficient` 原样进 `code`，`request_id` 保留 | integration | 改写成散文或丢 `request_id`。 |
+| AC-10 · N7 历史生图 | `cloud_dispatch` 收到 `image-generation` kind 被具名拒绝 | integration | 仍可派发异步生图。 |
+| AC-02 · R1 识图 | `cloud-vision.test.ts`：自动识图经桥调主进程，sidecar 不读 `modelProxyBaseURL` 与 MCP 令牌 | integration | 留着 sidecar 直连即红。 |
+| AC-02 · R2 视频 | `video-understanding.test.ts`：原生工具调用随包 prepare，主进程编排多段；模型工具表中不再有 `understand` | integration | 覆盖执行体或轮询残留即红。 |
+| AC-09 · T1 时间线 | `timeline-model.test.ts`、`cloud-run-core.test.ts`：原生 `cloud_dispatch` 与 MCP `dispatch` 两份 part 产生相同的云任务条目 | fast | 不改判定时原生 part 显示成普通工具。 |
+| AC-09 · T2 卡片规则 | `tool-card-model.test.ts`：两代各一份夹具（含 0.2.8 `schedule_*`、`await`）类别与标题一致 | fast | 规则仍按 MCP 短名查，原生名查不到。 |
+| AC-10 · T3 生图卡片 | `test-component/session-timeline.cases.ts`：同步工具段的完成与失败、历史 `image-generation` 作业段都渲染图片卡 | fast（组件层） | 只认作业段时同步工具结果不显示。 |
+| AC-08 · H1 连接器退役 | `test-component/hub-three-pages.cases.ts`、`ext-package-detail-wiring.cases.ts`、`hub-view.test.ts`：连接器页无第一方云行与详情；`hub-view` 不读 `CLOUD_MCP_SERVER_NAME` | fast（组件层） | 行或详情仍在即红。 |
+| AC-08 · H2 表单就绪 | `hub-three-pages.cases.ts`、`src/renderer/auth-recovery.test.ts`、`cloud-form-box.test.ts`：表单卡片就绪只随 `CloudAccessState` 与 `cloud_dispatch` 是否实例化变化，与模式无关；`recovering` 时为未就绪 | fast | 仍绑 `onPlatform()` 时 BYOK 下未就绪。 |
+| AC-02 · E1 配置与出网 | `engine-explicit-config.test.ts`、`server.test.ts`：生成的引擎配置无 `mcp.servers["codepuppy"]`、无 `CODEPUPPY_MCP_TOKEN`、bootstrap 无 `cloudMcp`；sidecar 放行集合不含云主机，平台主机仍在 | integration | 任一残留即红。 |
+| AC-09 · K1 搜索开关 | `web-search-kill-switch.test.ts`：照搬原断言；开关下 `cloud_web_search` 与 `websearch` 被拒，非开关态放行 | fast | 搬迁丢断言时条数对比失败。 |
+| AC-09 · A1 对齐门（工具） | `websearch-prompt-tool-parity.test.ts`：每条说明都对应已实例化工具，每个实例化工具都有说明；撤掉原生注册即红 | fast | 名单取 `TOOL_TEXT` 键时看不出未实例化。 |
+| AC-09 · A2 对齐门（文字与权限键） | 同宿主：身份文件、`TOOL_TEXT`、2.x 规则、种子技能正文中无退役名与退役权限键；写入 `codepuppy_await` 即红 | fast | 不读种子正文时旧技能文字漏过。 |
+| AC-02/08/10 · G1 生产入口：聊天 | `cloud-native-tools.engine.cases.ts`：已登录 BYOK 会话里模型调 `cloud_web_search` 与 `cloud_image_generate`，本地桩收到主进程请求，时间线识别出云卡片，图片文件存在且哈希一致 | integration（真引擎）：单元 4 末按名跑一次，之后受影响 PR 与夜间 | 未注册时模型工具表里没有它们，调用失败。 |
+| AC-02 · G2 生产入口：无 MCP | 同宿主：引擎 `GET` MCP 状态中无 `codepuppy` 服务；恢复注入后本条红 | integration | 两代并存时被发现。 |
+| AC-02 · G3 生产入口：表单 | 同宿主：经 `cloud-dispatch` IPC 从表单派发，受理即跟踪，产物落盘 | integration | 表单仍走旧生命周期 `saveRun` 时跟踪记录缺失。 |
+| 权威保持 · AR1 | `authority-registry.test.ts`：`cloud-connector-credential-per-request` 为 `retired` 且带 owner 原话；`adr035-websearch` 的机制与测试存在；`adr041-authority-minting` 含原生用例 | fast | 删条目不留退役记录，或机制文件路径过期。 |
+| ADR-037 · R0 反向变红 | 顺序第 5 步的一次性记录 | one-time | 不是常驻测试；G2、A1、A2 是持久版本。 |
+
+### 偏离记录
+
+1. 2026-12-03 · PLAN · **frontmatter 摘要与索引行随单元 1。** 本 PLAN 提交只含本文件的新节，`summary` 与 `docs/README.md` 随单元 1 首个提交补上，同 #1895 偏离 3。
+2. 2026-12-03 · PLAN · **出网收窄在 `server.ts`。** 派单写 `network-egress-derived.ts`；实读 sidecar 放行集合由 `server.ts:351-375` `refreshConfiguredEgressDestinations` 从 endpoint 各键推出，收窄落在那里。
+3. 2026-12-03 · PLAN · **视频用组合，不覆盖执行体。** 设计只写注册原生 `cloud_video_understand`；多段编排需要随包 MCP 的本地 prepare，本片在 `tool.transform` 中取用并移出工具表（风险 2）。
+4. 2026-12-03 · PLAN · **`createCloudJobLifecycle` 保留。** 设计 §6 写净删 `startCloudJobLifecycle`；仓内无此名，实名 `createCloudJobLifecycle`（`renderer/extensions/cloud-job-lifecycle.ts:56`），合并后仍是 `CloudFormBox` 的显示生命周期。本片只去掉它的 `saveRun`，落盘交主进程跟踪。
+5. 2026-12-03 · PLAN · **bootstrap 的 `cloudMcp` 字段保留不写。** 上游 `core/src/mcp/client.ts` 编译依赖该可选字段，不改上游文件（风险 5）。
+6. 2026-12-03 · PLAN · **新立 ADR-055，不就地修 ADR-046。** 代际切换按 ADR-037 要一条独立 ADR；ADR-046 只加指针（风险 4）。DECISIONS 现缺 ADR-054 一行，属观察项，不在本片补。
+7. 2026-12-03 · PLAN · **云主机经推送消息给 ext。** 原生工具的 `location` 主机与就绪态同一条 `codepuppy.cloud.access` 推送，不扩 bootstrap。主机缺席时省略 `location`。
+
+可选项（不在本片）：
+
+- 引擎侧逐次核验原生云工具调用（类似 MCP 绑定的逐次证据）。
+- 自动化只读档放行免费的云状态查询（需要改无人值守判定，AC-09 未要求）。

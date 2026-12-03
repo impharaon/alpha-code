@@ -5,8 +5,28 @@ export function setMainOutboundFetch(next: typeof fetch): void { transport = nex
 export const mainOutboundFetch = ((input: string | URL | Request, init?: RequestInit) =>
   (transport ?? fetch)(input, init)) as typeof fetch
 
+type OutboundResponse = {
+  statusCode: number
+  statusMessage: string
+  headers: Record<string, string | string[]>
+  on(event: "data", listener: (chunk: Buffer | Uint8Array) => void): unknown
+  on(event: "end" | "aborted", listener: () => void): unknown
+  on(event: "error", listener: (error: Error) => void): unknown
+}
+
+type OutboundRequest = {
+  on(event: "error", listener: (error: Error) => void): unknown
+  on(event: "redirect", listener: (status: number, method: string, location: string, headers: Record<string, string | string[]>) => void): unknown
+  on(event: "response", listener: (response: OutboundResponse) => void): unknown
+  abort(): void
+  end(data?: Buffer): void
+}
+
 /** Chromium's fetch cancels manual redirects. ClientRequest exposes their status and headers first. */
-export function electronMainOutboundFetch(net: Pick<Electron.Net, "fetch" | "request">, session: Electron.Session): typeof fetch {
+export function electronMainOutboundFetch<Session>(net: {
+  fetch(input: string | Request, init?: RequestInit): Promise<Response>
+  request(options: { url: string; method: string; headers: Record<string, string>; session: Session; redirect: "manual"; credentials: "omit" }): OutboundRequest
+}, session: Session): typeof fetch {
   return (async (input: string | URL | Request, init?: RequestInit) => {
     if ((init?.redirect ?? (input instanceof Request ? input.redirect : undefined)) !== "manual")
       return net.fetch(input instanceof URL ? input.toString() : input, { ...init, credentials: "omit" })

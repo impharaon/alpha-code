@@ -5,7 +5,8 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
-import { writeFactoryConfig, writeUserEngineConfig, writeEngineConfigFiles, watchExplicitSources, syncExplicitConfig, explicitConfigPath, engineModelsPath, type ExplicitLayer } from "./engine-explicit-config"
+import { writeFactoryConfig, writeUserEngineConfig, writeEngineConfigFiles, watchExplicitSources, syncExplicitConfig, explicitConfigPath, engineModelsPath, materializeGovernedModelsBase, type ExplicitLayer } from "./engine-explicit-config"
+import { buildCodePuppyModelConfig } from "./codepuppy-models"
 import { convertMcpServerDefinition, convertPluginTree, pluginTreeDigest, type PluginPackageV2 } from "@codepuppy/kernel"
 import { captureStandardFixture } from "../../test-fixtures/plugin-helper/fixture"
 import registry from "../../test-fixtures/plugin-helper/registry/github-registry-version.json"
@@ -44,6 +45,8 @@ test("main rebuilds explicit platform models from its recorded fork and current 
   const file = explicitConfigPath(input.userDataPath)
   writeUserEngineConfig(file, undefined, input.normalize, input.root)
   expect(JSON.parse(fs.readFileSync(file, "utf8")).providers.codepuppy.models).toEqual({})
+  materializeGovernedModelsBase(input.userDataPath, buildCodePuppyModelConfig(input.userDataPath, { baseURL: bootstrap.platform.modelProxyBaseURL })!)
+  expect(JSON.parse(fs.readFileSync(engineModelsPath(input.userDataPath), "utf8")).codepuppy.models).toEqual({})
   // The committed producer fixture is the V4 input, projected by the production mapper.
   const wire = JSON.parse(fs.readFileSync(new URL("../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json", import.meta.url), "utf8")).value
   expect(writeCatalogSnapshot(input.userDataPath, { fetchedAt: "2026-12-03T00:00:00Z", pricingBasisModelId: wire.pricing_basis_model_id, models: wire.data.map((row: { id: string; display: { name: string; brand: string }; limits: { context_window: number; max_output_tokens: number }; pricing_multiplier: { input: number; output: number }; capabilities: { image_input: boolean } }) => ({ id: row.id, display: row.display, limits: { context: row.limits.context_window, output: row.limits.max_output_tokens }, pricing: row.pricing_multiplier, imageInput: row.capabilities.image_input })) })).toBe(true)
@@ -53,6 +56,7 @@ test("main rebuilds explicit platform models from its recorded fork and current 
   expect(refreshed.providers.codepuppy.models[wire.data[0].id].limit).toEqual({ context: wire.data[0].limits.context_window, output: wire.data[0].limits.max_output_tokens })
   expect(refreshed.providers.codepuppy.settings.baseURL).toBe(bootstrap.platform.modelProxyBaseURL)
   expect(refreshed.policies).toContainEqual({ action: "provider.use", resource: "codepuppy", effect: "allow" })
+  expect(Object.keys(JSON.parse(fs.readFileSync(engineModelsPath(input.userDataPath), "utf8")).codepuppy.models)).toEqual(wire.data.map((row: { id: string }) => row.id))
 })
 const tempDir = () => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cp-explicit-")))

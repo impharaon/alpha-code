@@ -139,7 +139,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
   const get = async (url: string, signal?: AbortSignal) => {
     const parsed = new URL(url)
     const path = parsed.origin === NPM_REGISTRY ? "/npmjs" + parsed.pathname + parsed.search
-      : parsed.origin === "https://registry.modelcontextprotocol.io" && parsed.pathname.startsWith("/v0.1/") ? "/mcp-registry" + parsed.pathname + parsed.search
+      : parsed.origin === "https://registry.modelcontextprotocol.io" && /^\/v0\.1\//.test(parsed.pathname) ? "/mcp-registry" + parsed.pathname + parsed.search
       : parsed.origin === "https://codeload.github.com" && /^\/(anthropics\/claude-plugins-official|openai\/plugins)\/tar.gz\//.test(parsed.pathname) ? "/codeload" + parsed.pathname
       : undefined
     if (!path) return request(url, signal)

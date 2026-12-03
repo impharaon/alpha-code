@@ -118,6 +118,8 @@ export function writeUserEngineConfig(file: string, userConfig: string | undefin
   const timed = withRunnerStartup(combined)
   const next = JSON.stringify(timed) !== JSON.stringify(clean) || diagnostics.length ? JSON.stringify(timed, null, 2) + "\n" : text.replace(/\{file:([^}]+)\}/g, (token, ref: string) => path.isAbsolute(ref) || ref.startsWith("~/") || !userConfig ? token : `{file:${path.resolve(path.dirname(userConfig), ref)}}`)
   if (readUser(file) !== next) writeAtomic(file, next)
+  // A running engine also loads this governed base before its config overlays on Location reload.
+  if (models && fs.existsSync(engineModelsPath(userDataPath))) materializeGovernedModelsBase(userDataPath, models)
   return diagnostics.length ? { diagnostics } : {}
 }
 

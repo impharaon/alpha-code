@@ -272,7 +272,16 @@ export const layer = (options?: Options) =>
             ? yield* codepuppyCredentialText(options.content, "inline").pipe( // codepuppy(I-20)
                 Effect.flatMap((text) => ConfigVariable.substitute({ type: "virtual", source: "OPENCODE_CONFIG_CONTENT", dir: location.directory, text })), // codepuppy(I-20)
                 Effect.flatMap((text) => parseInfo(text, "OPENCODE_CONFIG_CONTENT")),
-                Effect.map((info) => (info ? [new Document({ type: "document", info })] : [])),
+                Effect.map((info) => {
+                  if (!info) return []
+                  // codepuppy: explicit models refresh independently of the frozen startup content.
+                  // Keep inline connection settings authoritative over project documents.
+                  const providers = info.providers && Object.fromEntries(Object.entries(info.providers).map(([id, provider]) => {
+                    const models = explicit[0]?.info.providers?.[id]?.models
+                    return [id, models === undefined ? provider : { ...provider, models }]
+                  }))
+                  return [new Document({ type: "document", info: new Info({ ...info, ...(providers ? { providers } : {}) }) })]
+                }),
                 Effect.orDie,
               )
             : []

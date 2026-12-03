@@ -630,6 +630,7 @@ test("live engine Config reload adopts a cold downloaded catalog, updates limits
   const { publishTestBootstrap, unpublishTestBootstrap } = await import("../../test-component/codepuppy-bootstrap-fixture")
   const { handOverCredentials } = await import("../../test-component/credential-table")
   const { injectCodePuppyConfig } = await import("./codepuppy-config-injection")
+  const { providerAllowList } = await import("../../../ext/src/provider-allow")
   const { writeUserEngineConfig, explicitConfigPath } = await import("./engine-explicit-config")
   const { normalizeEngineConfigDocument } = await import("@opencode/core/config/codepuppy-document-check")
   const { secretFilePath } = await import("./codepuppy-secret-files")
@@ -646,6 +647,7 @@ test("live engine Config reload adopts a cold downloaded catalog, updates limits
   rewrite()
   const injection = injectCodePuppyConfig(userData, undefined, "stable", null)
   expect(injection.ok).toBe(true)
+  expect(providerAllowList()?.has("codepuppy")).toBe(true)
   // /api/location/reload rebuilds Location-scoped Config/Provider state with the same startup content.
   // Use those real services here, without starting a model turn or loading external plugins.
   const readEngine = async (content: string) => {
@@ -688,9 +690,11 @@ test("live engine Config reload adopts a cold downloaded catalog, updates limits
     next.data[0].limits.max_output_tokens = 16000
     next.data[0].capabilities.image_input = true
     next.data[1].display.variants = { high: { reasoningEffort: "high" } }
+    next.data.push({ ...structuredClone(next.data[0]), id: "new-catalog-model" })
     await download(next)
     const warmReload = await readEngine(warmContent)
     expect(warmReload.models.map(row => row.id)).not.toContain(removed)
+    expect(warmReload.models.find(row => row.id === "new-catalog-model")?.limit).toMatchObject({ context: 128000, output: 16000 })
     expect(warmReload.models.find(row => row.id === id)?.limit).toMatchObject({ context: 128000, output: 16000 })
     expect(warmReload.models.find(row => row.id === id)?.capabilities.input).toContain("image")
     expect(warmReload.models.find(row => row.id === next.data[1].id)?.variants.map(variant => String(variant.id))).toEqual(["high", "none"])

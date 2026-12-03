@@ -399,7 +399,10 @@ describe("Config", () => {
           await fs.mkdir(global, { recursive: true })
           await fs.mkdir(project, { recursive: true })
           await fs.writeFile(path.join(global, "opencode.json"), JSON.stringify({ shell: "global" }))
-          await fs.writeFile(explicit, JSON.stringify({ shell: "explicit" }))
+          await fs.writeFile(explicit, JSON.stringify({ shell: "explicit", providers: {
+            shared: { models: { fresh: { limit: { context: 128000, output: 16000 } } } },
+            emptied: { models: {} },
+          } }))
           await fs.writeFile(path.join(project, "opencode.json"), JSON.stringify({ shell: "project" }))
         }).pipe(
           Effect.andThen(
@@ -410,11 +413,20 @@ describe("Config", () => {
                 entries.flatMap((entry) => (entry.type === "document" && entry.info.shell ? [entry.info.shell] : [])),
               ).toEqual(["global", "explicit", "project", "content"])
               expect(Config.latest(entries, "shell")).toBe("content")
+              const providers = Config.latest(entries, "providers")!
+              expect(providers.shared?.models).toEqual({ fresh: expect.objectContaining({ limit: { context: 128000, output: 16000 } }) })
+              expect(providers.shared?.settings).toEqual({ baseURL: "https://gateway.test/v1", apiKey: "fixture-key" })
+              expect(providers.emptied?.models).toEqual({})
+              expect(Object.keys(providers["inline-only"]?.models ?? {})).toEqual(["standalone"])
             }).pipe(
               Effect.provide(
                 testLayer(project, global, project, undefined, undefined, emptyCredentialNode, emptyWellknownNode, {
                   file: explicit,
-                  content: JSON.stringify({ shell: "content" }),
+                  content: JSON.stringify({ shell: "content", providers: {
+                    shared: { settings: { baseURL: "https://gateway.test/v1", apiKey: "fixture-key" }, models: { stale: {} } },
+                    emptied: { models: { stale: {} } },
+                    "inline-only": { models: { standalone: {} } },
+                  } }),
                 }),
               ),
             ),

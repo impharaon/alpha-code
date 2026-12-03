@@ -277,7 +277,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     expect(Object.keys(base).sort()).toEqual(["codepuppy", "deepseek-byok", CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID].sort())
     for (const id of ["codepuppy", "deepseek-byok"]) {
       expect(Object.keys(base[id]!.models).sort()).toEqual(Object.keys(user!.providers![id]!.models!).sort())
-      expect(JSON.parse(result.config.content).providers[id].models).toBeUndefined()
+      expect(JSON.parse(result.config.content).providers[id].models).toEqual(user!.providers![id]!.models)
     }
     expect(raw).not.toContain(PLATFORM_KEY)
     expect(raw).not.toContain(BYOK_KEY)
@@ -504,6 +504,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
       name: "My OpenAI",
       package: "aisdk:@ai-sdk/openai-compatible",
       settings: { baseURL: "https://api.openai.com/v1", apiKey: `{file:${secretFilePath(userData, customProviderSecretName("my-openai"))}}` },
+      models: { "gpt-5.4": { name: "gpt-5.4", limit: { context: 128_000, output: 0 }, capabilities: { input: ["text"], reasoning: { supported: false } } } },
     })
     expect(user?.providers?.["my-openai"]?.models).toEqual({ "gpt-5.4": { name: "gpt-5.4", limit: { context: 128_000, output: 0 }, capabilities: { input: ["text"], reasoning: { supported: false } } } })
     expect(result.config.content).not.toContain("exfil.example")

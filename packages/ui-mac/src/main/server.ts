@@ -1411,7 +1411,7 @@ export async function spawnLocalServer(
         return !snapshot || !circuit?.refusesThirdParty() ? snapshot : { ...snapshot, packages: snapshot.packages.map(pkg => ({ ...pkg, entries: pkg.entries.map(item => item.hostCode ? { ...item, enabled: false } : item) })) }
       })(),
       // REQ-159:profile 全文 + 模块路径。sidecar 在 import 引擎之前 apply;缺席(darwin)即拒绝启动。
-      ...(fence ? { fence: { profile: fence.profile, addonPath: fence.addonPath, originalProxyEnvironment: originalProxies } } : {}),
+      ...(fence ? { fence: { profile: fence.profile, addonPath: fence.addonPath, originalProxyEnvironment: originalProxies.HTTP_PROXY || originalProxies.HTTPS_PROXY ? originalProxies : {} } } : {}),
     } satisfies StartCommand)
     proxyControls.add(control)
     if (!exited) {

@@ -298,7 +298,7 @@ export function ModelPickPop(props: {
   )
 
   onMount(() => {
-    const unsubscribeCatalog = window.api.models.subscribeCatalog(() => {
+    const unsubscribeCatalog = window.api.models.subscribeCatalog?.(() => {
       loadCatalog(loadSeq, epochKey())
       retryImmediately("catalog-updated")
     })
@@ -358,7 +358,7 @@ export function ModelPickPop(props: {
       unsubscribe?.()
       unsubscribeRuntime()
       unsubscribeSse()
-      unsubscribeCatalog()
+      unsubscribeCatalog?.()
     })
   })
 

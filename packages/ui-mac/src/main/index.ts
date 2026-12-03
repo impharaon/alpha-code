@@ -27,7 +27,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { getCACertificates, setDefaultCACertificates } from "node:tls"
 import type { Event } from "electron"
-import { app, BrowserWindow, dialog, ipcMain, net, powerMonitor, session } from "electron"
+import { app, BrowserWindow, dialog, ipcMain, powerMonitor } from "electron"
 
 import { Deferred, Effect } from "effect"
 import contextMenu from "electron-context-menu"
@@ -186,10 +186,11 @@ function useEnvProxy() {
       restoreEnvProxy = stack.setGlobalProxyFromEnv({ ...process.env, HTTP_PROXY: decision.httpProxy || decision.allProxy || decision.httpsProxy, HTTPS_PROXY: decision.httpsProxy || decision.allProxy || decision.httpProxy, http_proxy: decision.httpProxy || decision.allProxy || decision.httpsProxy, https_proxy: decision.httpsProxy || decision.allProxy || decision.httpProxy, NO_PROXY: SIDECAR_EGRESS_NO_PROXY, no_proxy: SIDECAR_EGRESS_NO_PROXY })
       setMainOutboundFetch(((input, init) => fetch(input, init)) as typeof fetch)
     } else {
-      const electronFetch = electronMainOutboundFetch(net, session.defaultSession)
       setMainOutboundFetch((async (input, init) => {
+        await app.whenReady()
+        const { net, session } = await import("electron")
         if (decision.kind === "system") await session.defaultSession.resolveProxy(input instanceof Request ? input.url : String(input))
-        return electronFetch(input, init)
+        return electronMainOutboundFetch(net, session.defaultSession)(input, init)
       }) as typeof fetch)
     }
     if (app.isReady()) void refreshSidecarProxyEnvironment().catch(error => logger.warn("proxy propagation failed", error))

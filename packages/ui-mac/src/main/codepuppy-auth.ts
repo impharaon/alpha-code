@@ -27,6 +27,7 @@ import {
 } from "@codepuppy/contracts-consumer"
 import type { AuthErrorCode, AuthMode, AuthState } from "../preload/types"
 import { getLogger } from "./logging"
+import { mainOutboundFetch } from "./main-outbound"
 import { CODEPUPPY_PATHS, type CodePuppyEndpoints } from "../shared/codepuppy-config"
 import { deepLinkFor, matchAuthDeepLink } from "../shared/route-manifest"
 import { hasUsableLifetime, isTokenExpired, shouldRefreshToken } from "./codepuppy-auth-clock"
@@ -647,7 +648,7 @@ async function completeAuth(parsed: URL) {
 }
 
 async function exchangeCode(code: string, verifier: string): Promise<TokenResponse> {
-  const res = await fetch(`${webBase()}${CODEPUPPY_PATHS.token}`, {
+  const res = await mainOutboundFetch(`${webBase()}${CODEPUPPY_PATHS.token}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -885,7 +886,7 @@ async function doRefresh(): Promise<Exclude<RenewalOutcome, "still-valid">> {
   const startedGeneration = tokenGeneration
   let res: Response
   try {
-    res = await fetch(`${webBase()}${CODEPUPPY_PATHS.token}`, {
+    res = await mainOutboundFetch(`${webBase()}${CODEPUPPY_PATHS.token}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       // #79 Breaking v1: refresh is keyed ONLY by the opaque rotating refresh_token.

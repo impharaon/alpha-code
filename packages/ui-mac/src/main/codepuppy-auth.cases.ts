@@ -8,6 +8,8 @@ import { join } from "node:path"
 import { ContractIncompatibleError, type RoutePurpose } from "@codepuppy/contracts-consumer"
 import { createMainCloudHttpClient } from "./main-cloud-http-client"
 import { deepLinkFor } from "../shared/route-manifest"
+import { setMainOutboundFetch } from "./main-outbound"
+import { upstreamProxyDecision } from "./network-egress-upstream"
 
 const logger = { log: () => {}, warn: () => {}, error: () => {} }
 // R1 Major4:DEV_PLATFORM_TOKEN 只该在非 packaged 构建生效;测试要能翻这个开关。
@@ -851,6 +853,62 @@ describe("refresh bundle rotation", () => {
     expect(renewedGenerations).toEqual([])
   })
 })
+
+// Integration: the public OAuth callback and refresh entry consume the configured main transport.
+// Reuse the token response fixture from the client id cut-over cases below; no external network.
+test.each(process.platform === "darwin" ? ["system", "env"] : ["env"])(
+  "%s proxy decision routes login and refresh through the configured main outbound transport",
+  async (mode) => {
+    const proxyKeys = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] as const
+    const savedProxies = new Map(proxyKeys.map((key) => [key, process.env[key]]))
+    const grants: unknown[] = []
+    let fallbackRequests = 0
+    const response = () => jsonResponse({
+      platform_access_tokens: tokenBundle("new"),
+      mcp_access_token: "mcp-new",
+      archive_access_token: "archive-new",
+      refresh_token: "refresh-new",
+      expires_in: 900,
+      session_id: "session-new",
+    })
+    try {
+      proxyKeys.forEach((key) => delete process.env[key])
+      if (mode === "env") process.env.HTTPS_PROXY = "http://127.0.0.1:7890"
+      expect(upstreamProxyDecision().kind).toBe(mode)
+      globalThis.fetch = fetchStub(async () => {
+        fallbackRequests++
+        return response()
+      })
+      setMainOutboundFetch(fetchStub(async (_input, init) => {
+        if (typeof init?.body !== "string") throw new Error("expected JSON token request")
+        const body: unknown = JSON.parse(init.body)
+        if (!isRecord(body)) throw new Error("expected JSON token object")
+        grants.push(body.grant_type)
+        return response()
+      }))
+      safeStorageAvailable = true
+      initAuthEnv(dataPath)
+      await startAuth()
+      const authorize = new URL(openedUrls.at(-1)!)
+      const callback = new URL(deepLinkFor.authCallback())
+      callback.searchParams.set("code", "code-1")
+      callback.searchParams.set("state", authorize.searchParams.get("state")!)
+      expect(handleAuthDeepLink(callback.toString())).toBe(true)
+      for (let tick = 0; tick < 500 && getAuthState().status !== "logged-in"; tick++)
+        await new Promise((resolve) => setTimeout(resolve, 1))
+      expect(getAuthState().status).toBe("logged-in")
+      expect(await refreshTokens()).toMatchObject({ outcome: "refreshed" })
+      expect(grants).toEqual(["authorization_code", "refresh_token"])
+      expect(fallbackRequests).toBe(0)
+    } finally {
+      savedProxies.forEach((value, key) => {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      })
+      setMainOutboundFetch(fetchStub((input, init) => globalThis.fetch(input, init)))
+    }
+  },
+)
 
 // alpha-web#283(REQ-236)AC3 / AC4:登录客户端改为 `codepuppy`、回调 `codepuppy://auth/callback`;
 // 0.1.24 及更早写下的凭据(没有 clientId 标记)在任何平台调用之前先用新 id 强制刷新一次。

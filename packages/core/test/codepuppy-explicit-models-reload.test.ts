@@ -17,14 +17,14 @@ import { location } from "./fixture/location"
 import { withTempDir } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 
-// Integration: real Config loading, with the native config inputs from the priority-order fixture.
+// Integration: real Config loading, with native inputs from the priority-order fixture.
 const it = testEffect(Layer.empty)
 
-it.live("explicit model sets replace stale inline models while inline connections and standalone models remain intact", () =>
+it.live("without an inline refresh source, explicit empty model sets preserve standalone inline models and connections", () =>
   withTempDir(tmp => Effect.gen(function* () {
     const explicit = path.join(tmp.path, "explicit.json")
     yield* Effect.promise(() => fs.writeFile(explicit, JSON.stringify({ providers: {
-      shared: { models: { fresh: { limit: { context: 128000, output: 16000 } } } },
+      shared: { models: {} },
       emptied: { models: {} },
     } })))
     const content = JSON.stringify({ providers: {
@@ -44,11 +44,9 @@ it.live("explicit model sets replace stale inline models while inline connection
       yield* Effect.gen(function* () {
         const config = yield* Config.Service
         const providers = Config.latest(yield* config.entries(), "providers")!
-        expect(providers.shared?.models).toEqual(file
-          ? { fresh: expect.objectContaining({ limit: { context: 128000, output: 16000 } }) }
-          : { stale: expect.anything() })
+        expect(providers.shared?.models).toEqual({ stale: expect.anything() })
         expect(providers.shared?.settings).toEqual({ baseURL: "https://gateway.test/v1", apiKey: "fixture-key" })
-        expect(Object.keys(providers.emptied?.models ?? {})).toEqual(file ? [] : ["stale"])
+        expect(Object.keys(providers.emptied?.models ?? {})).toEqual(["stale"])
         expect(Object.keys(providers["inline-only"]?.models ?? {})).toEqual(["standalone"])
       }).pipe(Effect.provide(layer), Effect.scoped)
     }

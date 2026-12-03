@@ -1,5 +1,5 @@
 import type { EnginePurpose } from "../shared/host-code"
-import { explicitConfigPath, engineModelsPath, disabledPackageComponents } from "./engine-config-inputs"
+import { explicitConfigPath, engineModelsPath } from "./engine-config-inputs"
 export { explicitConfigPath, engineModelsPath, disabledPackageComponents } from "./engine-config-inputs"
 import { platformLimits } from "./platform-config"
 import { desktopUserDataPath } from "./user-data-path"
@@ -374,7 +374,7 @@ export function writeEngineConfigForFork(bootstrap: CodePuppyBootstrap, credenti
   const environment = environmentFromMutableRoot(root)?.environment
   if (!environment) throw new Error("engine config migration: invalid environment root")
   migrateEngineGlobalConfig({ userData: bootstrap.paths.userData, globalRoot: root, config: bootstrap.paths.engineConfigDirectory, standalone: bootstrap.paths.standaloneConfigDirectory, home: homedir(), environment, factoryCommands: Object.keys(layer.commands) }, normalize)
-  const cloud = cloudMcpAvailability(bootstrap, credentials[path.resolve(secretFilePath(bootstrap.paths.userData, "CODEPUPPY_MCP_TOKEN"))] !== undefined, !disabledPackageComponents(layoutPaths(bootstrap.paths.userData).engine).some(component => component.kind === "cloud"))
+  const cloud = cloudMcpAvailability(bootstrap, credentials[path.resolve(secretFilePath(bootstrap.paths.userData, "CODEPUPPY_MCP_TOKEN"))] !== undefined)
   const denyProbe: Parameters<typeof applyWebSearchDenies>[0] = {}
   applyWebSearchDenies(denyProbe, { killSwitch: bootstrap.webSearch.killSwitch, platformPays: cloud.platformPays }, () => {})
   const denied = (tool: string) => denyProbe.permissions?.some(rule => rule.action === tool && rule.effect === "deny") === true

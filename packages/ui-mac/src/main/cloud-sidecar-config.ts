@@ -24,10 +24,13 @@
 
 import type { CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 
-/** The main-written instructions and the sidecar connector consume the same availability calculation. */
-export function cloudMcpAvailability(bootstrap: CodePuppyBootstrap, credentialPresent: boolean, packageEnabled: boolean) {
+/**
+ * The main-written instructions and the sidecar connector consume the same availability calculation.
+ * `#1894`: the Customization Center cloud-tasks package only carries form components; its enabled state is not an input here.
+ */
+export function cloudMcpAvailability(bootstrap: CodePuppyBootstrap, credentialPresent: boolean) {
   const platformPays = bootstrap.cloudMcp !== undefined && credentialPresent
-  return { platformPays, enabled: packageEnabled && Boolean(bootstrap.cloudMcp?.definition.url) && !bootstrap.webSearch.killSwitch && platformPays }
+  return { platformPays, enabled: Boolean(bootstrap.cloudMcp?.definition.url) && !bootstrap.webSearch.killSwitch && platformPays }
 }
 
 /**

@@ -149,7 +149,8 @@ const layer = Layer.effect(
       )
       // codepuppy(#1885): the skill index budget comes from this epoch's model window, fixed instructions and output
       // reserve only (§4.3, R-B); the date, environment and Session entries are left out so a new turn keeps it.
-      const budget = yield* Option.match(fixed.model, {
+      // codepuppy(#1894): a window of 0 is an unknown window (Model.Info reports unknown limits as 0), not a zero-token one.
+      const budget = yield* Option.match(Option.filter(fixed.model, (model) => model.limit.context > 0), {
         onNone: () => Effect.succeed(undefined),
         onSome: (model) =>
           fixedInstructionTokens([

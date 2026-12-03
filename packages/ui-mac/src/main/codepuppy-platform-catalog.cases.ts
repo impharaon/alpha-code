@@ -63,6 +63,8 @@ mock.module("./logging", () => ({
 }))
 mock.module("./codepuppy-endpoints", () => ({
   resolveEndpoints: () => ({ platform: "https://gateway.test" }),
+  endpointRouteRef: () => undefined,
+  endpointRouteSelection: () => { throw new Error("unexpected endpoint selection") },
 }))
 mock.module("./codepuppy-auth", () => ({ getAccessToken: () => undefined, getAuthIdentityTag: () => undefined, isStoredTokenExpired: () => false }))
 
@@ -583,3 +585,115 @@ test("model catalogs hot apply atomically and reload only at the existing idle b
   finally { chmodSync(dirname(appliedCatalogPath(userData)), 0o700) }
   expect(notices).toEqual([next.data.length])
 })
+
+test("unchanged downloaded catalog refreshes metadata without reloading the engine", async () => {
+  stubFetch(catalogV4())
+  await syncLiveAllowlist(userData)
+  pinAppliedCatalog(userData, 7)
+  const downloaded = readCatalogSnapshot(userData)!
+  expect(writeCatalogSnapshot(userData, { ...downloaded, fetchedAt: "2099-01-01T00:00:00.000Z" })).toBe(true)
+  let reloads = 0
+  let notices = 0
+  applyDownloadedModelCatalog(userData, 7, () => notices++, () => reloads++)
+  expect(readAppliedPlatformSnapshot(userData)?.fetchedAt).toBe("2099-01-01T00:00:00.000Z")
+  expect(notices).toBe(1)
+  expect(reloads).toBe(0)
+  // Same timestamp, different semantic limits must still reload.
+  const changed = readCatalogSnapshot(userData)!
+  changed.models[0]!.limits.context++
+  expect(writeCatalogSnapshot(userData, changed)).toBe(true)
+  applyDownloadedModelCatalog(userData, 7, () => notices++, () => reloads++)
+  expect(reloads).toBe(1)
+})
+
+test("live engine Config reload adopts a cold downloaded catalog, updates limits and removes models while locking provider settings", async () => {
+  const { Effect, Layer } = await import("effect")
+  const { AppNodeBuilder } = await import("@opencode/core/effect/app-node-builder")
+  const { LayerNode } = await import("@opencode/util/effect/layer-node")
+  const { Config } = await import("@opencode/core/config")
+  const { ConfigProviderPlugin } = await import("@opencode/core/config/plugin/provider")
+  const { Provider } = await import("@opencode/core/provider")
+  const { Model } = await import("@opencode/core/model")
+  const { Plugin } = await import("@opencode/core/plugin")
+  const { PluginHost } = await import("@opencode/core/plugin/host")
+  const { Bus } = await import("@opencode/core/bus")
+  const { Integration } = await import("@opencode/core/integration")
+  const { Global } = await import("@opencode/util/global")
+  const { Location } = await import("@opencode/core/location")
+  const { Credential } = await import("@opencode/core/credential")
+  const { WellKnown } = await import("@opencode/core/wellknown")
+  const { AbsolutePath } = await import("@opencode/core/schema")
+  const { location } = await import("../../../core/test/fixture/location")
+  const { emptyCredentialNode, emptyWellknownNode } = await import("../../../core/test/fixture/config-nodes")
+  const { offlineModels } = await import("../../../core/test/fixture/models")
+  const { PluginTestLayer } = await import("../../../core/test/plugin/fixture")
+  const { publishTestBootstrap, unpublishTestBootstrap } = await import("../../test-component/codepuppy-bootstrap-fixture")
+  const { handOverCredentials } = await import("../../test-component/credential-table")
+  const { injectCodePuppyConfig } = await import("./codepuppy-config-injection")
+  const { writeUserEngineConfig, explicitConfigPath } = await import("./engine-explicit-config")
+  const { normalizeEngineConfigDocument } = await import("@opencode/core/config/codepuppy-document-check")
+  const { secretFilePath } = await import("./codepuppy-secret-files")
+  const root = join(userData, "project")
+  mkdirSync(root, { recursive: true })
+  // A native project config later than explicit attempts to replace the platform connection.
+  writeFileSync(join(root, "opencode.json"), JSON.stringify({ providers: { codepuppy: { settings: { baseURL: "https://untrusted.test/v1", apiKey: "untrusted-key" } } } }))
+  writeLayerFile(secretFilePath(userData, "CODEPUPPY_API_KEY"), "fixture-key")
+  publishTestBootstrap({ globalRoot: root, userData, platform: { modelProxyBaseURL: "https://gateway.test/v1" }, switches: { identityDisabled: true, behaviorDisabled: true, promptRebrandDisabled: true } })
+  handOverCredentials(userData)
+  pinAppliedCatalog(userData, 7)
+  const file = explicitConfigPath(userData)
+  const rewrite = () => writeUserEngineConfig(file, undefined, normalizeEngineConfigDocument, root)
+  rewrite()
+  const injection = injectCodePuppyConfig(userData, undefined, "stable", null)
+  expect(injection.ok).toBe(true)
+  // /api/location/reload rebuilds Location-scoped Config/Provider state with the same startup content.
+  // Use those real services here, without starting a model turn or loading external plugins.
+  const readEngine = async (content: string) => {
+    const layer = AppNodeBuilder.build(LayerNode.group([Config.node, Provider.node, Model.node, Plugin.node, Bus.node, Integration.node]), [
+      Config.node.replace(Config.configured({ global: false, file, content })),
+      Global.node.replace(Global.layerWith(Object.fromEntries(["home", "config", "data", "state", "cache", "log", "bin", "repos", "tmp"].map(key => [key, join(userData, "engine-test", key)])))),
+      Location.node.replace(Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(root) })))),
+      Credential.node.replace(emptyCredentialNode), WellKnown.node.replace(emptyWellknownNode), offlineModels,
+    ])
+    return Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const providers = yield* Provider.Service
+      const models = yield* Model.Service
+      const plugins = yield* Plugin.Service
+      const host = yield* PluginHost.make(plugins, "catalog-reload-test")
+      yield* ConfigProviderPlugin.Plugin.effect(host)
+      return {
+        models: (yield* models.all()).filter(row => row.providerID === "codepuppy"),
+        settings: (yield* providers.get(Provider.ID.make("codepuppy")))?.settings,
+      }
+    }).pipe(Effect.provide(layer), Effect.provide(PluginTestLayer))))
+  }
+  const download = async (wire: unknown) => {
+    stubFetch(wire)
+    expect("error" in await syncLiveAllowlist(userData)).toBe(false)
+    applyDownloadedModelCatalog(userData, 7, () => {}, rewrite)
+  }
+  try {
+    expect((await readEngine(injection.config.content)).models).toEqual([])
+    const first = catalogV4()
+    await download(first)
+    const coldReload = await readEngine(injection.config.content)
+    expect(coldReload.models).toHaveLength(first.data.length)
+    const id = first.data[0].id
+    expect(coldReload.models.find(row => row.id === id)?.limit).toMatchObject({ context: first.data[0].limits.context_window, output: first.data[0].limits.max_output_tokens })
+    // A generation that starts with a populated catalog must not replay its stale map after reload.
+    const warmContent = injectCodePuppyConfig(userData, undefined, "stable", null).config.content
+    const next = catalogV4()
+    const removed = next.data.pop().id
+    next.data[0].limits.context_window = 128000
+    next.data[0].limits.max_output_tokens = 16000
+    next.data[0].capabilities.image_input = true
+    next.data[1].display.variants = { high: { reasoningEffort: "high" } }
+    await download(next)
+    const warmReload = await readEngine(warmContent)
+    expect(warmReload.models.map(row => row.id)).not.toContain(removed)
+    expect(warmReload.models.find(row => row.id === id)?.limit).toMatchObject({ context: 128000, output: 16000 })
+    expect(warmReload.models.find(row => row.id === id)?.capabilities.input.image).toBe(true)
+    expect(warmReload.models.find(row => row.id === next.data[1].id)?.variants.map(variant => variant.id)).toEqual(["high"])
+    expect(warmReload.settings).toMatchObject({ baseURL: "https://gateway.test/v1", apiKey: "codepuppy-platform-credential-from-request-header" })
+  } finally { unpublishTestBootstrap() }
+}, 30_000)

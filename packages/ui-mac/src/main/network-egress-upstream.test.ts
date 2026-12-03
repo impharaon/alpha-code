@@ -234,3 +234,28 @@ test("main proxy decisions propagate environment changes and resolve system down
   `], {stdout:"pipe",stderr:"pipe"})
   expect(child.exitCode, child.stderr.toString()).toBe(0)
 })
+
+test("system download proxy discovery tolerates SOCKS and scans split PAC results", () => {
+  // Chromium proxy resolution tokens, as in the existing system Session fixture above.
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    import { mock } from "bun:test";
+    import assert from "node:assert/strict";
+    for (const key of ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"]) delete process.env[key];
+    let answers = [];
+    mock.module("electron", () => ({ session: { defaultSession: { async resolveProxy() {
+      const next = answers.shift(); if (next instanceof Error) throw next; return next;
+    } } } }));
+    const { egressProxyEnvFor } = await import(${JSON.stringify(new URL("./network-egress-upstream.ts", import.meta.url).pathname)});
+    const bypass = {NO_PROXY:"127.0.0.1,localhost,::1",no_proxy:"127.0.0.1,localhost,::1"};
+    if (process.platform === "darwin") for (const [routes, proxy] of [
+      [["SOCKS socks.proxy:1080", "SOCKS5 socks.proxy:1080"], undefined],
+      [["SOCKS5 socks.proxy:1080; PROXY fallback.proxy:8080", "DIRECT"], "http://fallback.proxy:8080"],
+      [["DIRECT", "HTTPS github.proxy:8443"], "https://github.proxy:8443"],
+      [[new Error("proxy discovery unavailable"), "DIRECT"], undefined],
+    ]) {
+      answers = [...routes];
+      assert.deepEqual(await egressProxyEnvFor(["https://registry.npmjs.org", "https://github.com"]), proxy ? {...bypass, HTTP_PROXY:proxy, HTTPS_PROXY:proxy} : bypass);
+    }
+  `], { stdout: "pipe", stderr: "pipe" })
+  expect(child.exitCode, child.stderr.toString()).toBe(0)
+})

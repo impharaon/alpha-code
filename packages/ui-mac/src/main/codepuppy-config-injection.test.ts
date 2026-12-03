@@ -263,7 +263,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
   test("正向闸门:生产 composition 跑通,结果携带 model/policies/providers/四个 alpha agent/{file:} ref", () => {
     givenLoggedInWithByok()
 
-    const { result, main } = inject(EXT_DIR)
+    const { result, main, user } = inject(EXT_DIR)
 
     expect(result.ok).toBe(true)
     assertInjectedFacts(result.config.content, userData)
@@ -275,8 +275,10 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     const raw = fs.readFileSync(result.models.file!, "utf8")
     const base = JSON.parse(raw) as Record<string, { models: Record<string, unknown> }>
     expect(Object.keys(base).sort()).toEqual(["codepuppy", "deepseek-byok", CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID].sort())
-    for (const id of ["codepuppy", "deepseek-byok"])
-      expect(Object.keys(base[id]!.models).sort()).toEqual(Object.keys(JSON.parse(result.config.content).providers[id].models).sort())
+    for (const id of ["codepuppy", "deepseek-byok"]) {
+      expect(Object.keys(base[id]!.models).sort()).toEqual(Object.keys(user!.providers![id]!.models!).sort())
+      expect(JSON.parse(result.config.content).providers[id].models).toBeUndefined()
+    }
     expect(raw).not.toContain(PLATFORM_KEY)
     expect(raw).not.toContain(BYOK_KEY)
     expect(raw).not.toContain("apiKey")

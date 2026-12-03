@@ -17,6 +17,7 @@ import { dirname, join } from "node:path"
 import { buildOfficeRuntime } from "../../ui-mac/scripts/build-office-runtime"
 import { installDocumentPackages } from "../../ui-mac/scripts/build-document-assets"
 import { officePythonPath } from "../../ui-mac/src/shared/document-resources"
+import { unpackOfficePackage } from "../../ui-mac/test-component/office-package-fixture"
 import { createDocumentRenderer } from "./document-render"
 import { createDocumentInspection } from "./document-check"
 import { createDocumentTool } from "./document-tool"
@@ -236,17 +237,23 @@ describe("template source of a new Word/PPT file", () => {
   let python = ""
   let modules = ""
   const packages = realpathSync(mkdtempSync(join(tmpdir(), "document-packages-")))
+  // #1895:办公技能树取自预装 package:office 种子(随包 factory-skills 已退役),与用户安装的是同一批字节。
+  const officePackage = realpathSync(mkdtempSync(join(tmpdir(), "document-office-package-")))
+  let skills = ""
   beforeAll(async () => {
     python = officePythonPath((await buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" })).dir, process.platform)
     modules = await installDocumentPackages(packages)
+    skills = (await unpackOfficePackage(officePackage)).skills
   }, 600_000)
-  afterAll(() => rmSync(packages, { recursive: true, force: true }))
-  const skills = join(import.meta.dir, "../../ui-mac/resources/factory-skills/office-docs")
-  const load = async () => (await import("../../ui-mac/resources/factory-skills/office-docs/scripts/template.cjs")) as {
+  afterAll(() => {
+    rmSync(packages, { recursive: true, force: true })
+    rmSync(officePackage, { recursive: true, force: true })
+  })
+  const load = async () => (await import(join(skills, "scripts/template.cjs"))) as {
     templateBasis: (kind: string, environment: { templates: string; nodeModules: string }) => Promise<any>
     applyTemplate: (deck: string, basis: unknown, environment: { templates: string; nodeModules: string }) => Promise<void>
   }
-  const applyTheme = async () => (await import("../../ui-mac/resources/factory-skills/office-docs/pptx/scripts/apply_theme.cjs")) as {
+  const applyTheme = async () => (await import(join(skills, "pptx/scripts/apply_theme.cjs"))) as {
     applyTheme: (deck: string, theme: unknown, nodeModules: string) => Promise<void>
   }
   function office(userFiles: (input: { caller: DocumentCaller; templatePath?: string }) => Promise<unknown[]> = async () => []) {

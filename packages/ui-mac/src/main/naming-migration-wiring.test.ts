@@ -27,6 +27,7 @@ import {
   LEGACY_USER_DATA,
   OFFICE_SERVER_KEYS,
   PLUGIN_TOOL_NAMES,
+  RETIRED_PLUGIN_TOOL_NAMES,
   PROVIDER_ID,
   SETTINGS_KEYS,
   VISION_MARKER_KEY,
@@ -205,7 +206,12 @@ describe("§12 —— 迁移映射的新名逐项等于各自的权威", () => {
     const kinds = (ToolAuthority.members as ReadonlyArray<{ fields: { kind: { literal: string } } }>).map((m) => m.fields.kind.literal)
     expect(right(AUTHORITY_KINDS)).toEqual(kinds.filter((kind) => kind !== "not-asserted"))
     expect(right(CLOUD_REMOTE_NAMES).slice(0, CLOUD_MCP_TOOLS.length).sort()).toEqual([...CLOUD_MCP_TOOLS].sort())
-    for (const name of [...right(PLUGIN_TOOL_NAMES), ...right(BUNDLED_PLUGIN_TOOL_NAMES)]) expect(Object.keys(TOOL_TEXT)).toContain(name)
+    // 退役工具的新名没有现行权威,只用来改名显示历史会话里的调用;它必须真的不在 TOOL_TEXT 里(复活就得移出退役表)。
+    for (const name of [...right(PLUGIN_TOOL_NAMES), ...right(BUNDLED_PLUGIN_TOOL_NAMES)]) {
+      if (RETIRED_PLUGIN_TOOL_NAMES.has(name)) expect(Object.keys(TOOL_TEXT)).not.toContain(name)
+      else expect(Object.keys(TOOL_TEXT)).toContain(name)
+    }
+    expect([...RETIRED_PLUGIN_TOOL_NAMES].every((name) => right(PLUGIN_TOOL_NAMES).includes(name))).toBe(true)
     expect(VISION_MARKER_KEY[1]).toBe(VISION_MARKER)
   })
 })

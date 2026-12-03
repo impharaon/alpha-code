@@ -66,7 +66,10 @@ export function documentResources(input: Parameters<typeof documentAssetResource
   return { ...resources, node: input.node }
 }
 
-/** The bundled document resources that do not depend on the launcher; the same projection feeds the bootstrap. */
+/**
+ * The bundled document resources that do not depend on the launcher; the same projection feeds the bootstrap. The office
+ * skills are not bundled resources: main resolves them from the installed `package:office` (document-office-skills.ts).
+ */
 export function documentAssetResources(input: { resourcesRoot: string; packaged: boolean; platform: "darwin" | "win32" }) {
   const assets = input.packaged
     ? join(input.resourcesRoot, "document-assets")
@@ -81,7 +84,6 @@ export function documentAssetResources(input: { resourcesRoot: string; packaged:
     assets: realpathSync(assets),
     python,
     nodeModules: realpathSync(join(assets, "node_modules")),
-    skills: realpathSync(join(input.resourcesRoot, "factory-skills", "office-docs")),
     fonts: realpathSync(join(assets, "fonts")),
     templates: realpathSync(join(assets, "templates")),
     manifest,

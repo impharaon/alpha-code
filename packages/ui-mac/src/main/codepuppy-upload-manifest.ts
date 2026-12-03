@@ -5,6 +5,8 @@ import { basename, isAbsolute, relative, resolve, sep } from "node:path"
 import {
   CONTROL_ENVELOPE_MAX_BYTES,
   decodeContract,
+  isCloudPipelineKind,
+  type CloudPipelineKind,
   type CloudJobRequestV1,
   type UploadManifestV1,
 } from "@codepuppy/contracts-consumer"
@@ -27,6 +29,8 @@ export type UploadErrorCode =
   | "upload-consent-invalid"
   // [#940] "upload-dispatch-failed" 已删:派发腿的错误不再坍缩,分类码原样上抛(codepuppy-upload.ts)。
   | "upload-main-gate-required"
+  // #1895:不是本入口能发的管线 kind(不在 vendored 注册表里,或是走 prepareVideo 的视频管线)。
+  | "upload-kind-unsupported"
 
 export class UploadAdmissionError extends Error {
   constructor(readonly code: UploadErrorCode) {
@@ -301,4 +305,9 @@ export async function createVideoUploadSnapshot(
       retentionClass: "standard",
     },
   }
+}
+
+/** 本入口(显式文件上传)能发的管线:vendored 注册表里的每一个 kind,视频除外(它走 prepareVideo)。 */
+export function isExplicitUploadKind(kind: unknown): kind is Exclude<CloudPipelineKind, "video-understanding"> {
+  return isCloudPipelineKind(kind) && kind !== "video-understanding"
 }

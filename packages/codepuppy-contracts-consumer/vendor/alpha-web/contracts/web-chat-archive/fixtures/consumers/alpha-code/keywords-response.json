@@ -1,0 +1,13 @@
+{
+  "kind": "schema",
+  "contract": "codepuppy.web-chat-archive.keywords-response.v1",
+  "expect": "valid",
+  "value": {
+    "keywords": [
+      {
+        "category_code": "prohibited_gambling",
+        "keyword": "合成词"
+      }
+    ]
+  }
+}

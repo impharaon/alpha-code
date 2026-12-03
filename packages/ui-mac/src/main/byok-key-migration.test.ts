@@ -123,7 +123,7 @@ test("`#1556` AC7(本地代理):远程目录新增的模型 → 钉住 → picke
   const added = "deepseek-v5-preview"
   const doc = structuredClone(bundled)
   doc.catalog_version += 1
-  doc.providers.find((provider) => provider.id === "deepseek")!.models.push({ id: added, name: "DeepSeek V5 Preview", image_input: false } as never)
+  doc.providers.find((provider) => provider.id === "deepseek")!.models.push({ id: added, name: "DeepSeek V5 Preview", image_input: false, max_output_tokens: 8192, context_window: 128000 } as never)
   expect(writeByokCatalogLkg(userData, doc as never)).toBe(true)
   syncSecretFiles(userData, process.env, {})
   pinAppliedCatalog(userData, 3)

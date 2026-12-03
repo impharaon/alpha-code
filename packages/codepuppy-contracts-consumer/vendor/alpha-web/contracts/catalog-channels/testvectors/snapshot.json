@@ -1,0 +1,21 @@
+{
+  "schema": "codepuppy.catalog.snapshot.v1",
+  "sequence": 5,
+  "publishedAt": "2026-07-13T00:00:00.000Z",
+  "expires": "2036-01-01T00:00:00.000Z",
+  "keyId": "dbb0c64c65385d8483d51a63e7c2019d11c2bf616d255c27c0f80daffb036f36",
+  "entries": {
+    "trust": {
+      "sequence": 3,
+      "sha256": "cbbfd8a4917ee8a32bd712313c6310ae2118d05eac3e78a9d66232c4b03aaa22"
+    },
+    "stable": {
+      "sequence": 7,
+      "sha256": "9907ba68aa4ad518a1f8bf145d0f2b6bdb320c3aa5e8d2ca8b8e8f20032919b8"
+    },
+    "advisories": {
+      "sequence": 2,
+      "sha256": "e3687f21beb872fcf8dac757546219d51d8fa5d92577bbfff0c23a3f42b2a99e"
+    }
+  }
+}

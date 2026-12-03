@@ -15,6 +15,8 @@ type SentRecord = { window: string; channel: string; payload: unknown }
 const order: string[] = []
 const sent: SentRecord[] = []
 const opened: string[] = []
+// #1895 U1:显式上传的文件选择框被打开了几次(未知 kind 必须在它之前就被拒)。
+let pickerOpens = 0
 const walletLoads: string[] = []
 
 const walletWindows: WalletBrowserWindow[] = []
@@ -122,7 +124,12 @@ mock.module("electron", () => ({
       },
     }),
   },
-  dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+  dialog: {
+    showOpenDialog: async () => {
+      pickerOpens++
+      return { canceled: true, filePaths: [] }
+    },
+  },
   shell: { openExternal: async (url: string) => { opened.push(url) } },
 }))
 mock.module("./logging", () => ({
@@ -204,6 +211,17 @@ const { resetWalletSession } = await import("./wallet-window")
 registerCloudIpcHandlers()
 const saveRun = handlers.get("cloud-save-run")!
 const artifactDownload = handlers.get("cloud-artifact-download")!
+
+test("#1895 U1: cloud-upload refuses a kind outside the pipeline registry before opening a picker; a registry kind reaches the picker", async () => {
+  const upload = handlers.get("cloud-upload")!
+  const event = { sender: { id: 41, once: () => {} } }
+  pickerOpens = 0
+  expect(await upload(event, { kind: "made-up-pipeline" })).toEqual({ status: "failed", error: "upload-kind-unsupported" })
+  expect(await upload(event, { kind: "video-understanding" })).toEqual({ status: "failed", error: "upload-kind-unsupported" })
+  expect(pickerOpens).toBe(0)
+  expect(await upload(event, { kind: "docs" })).toEqual({ status: "cancelled" })
+  expect(pickerOpens).toBe(1)
+})
 
 test("REQ-232 AC5 billing actions open the resolved portal pages in the in-app wallet window", async () => {
   const previous = process.env.CODEPUPPY_WEB_URL

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codepuppy.cn/contracts/catalog-channels/channel-metadata.v1.schema.json",
+  "title": "codepuppy.catalog.channel-metadata.v1",
+  "description": "REQ-101 B: signed channel pointer document. Signature (.sig, ed25519 base64) covers the exact file bytes. Consumers MUST reject: bad signature, schema violation, channel mismatch (doc.channel != requested channel), expired doc, sequence regression vs last-known, unknown/revoked/out-of-window keyId, payload digest/size mismatch, payload version mismatch (payload.version != target.catalogVersion), and target catalogVersion lower than last-known.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "channel", "sequence", "publishedAt", "expires", "keyId", "target"],
+  "properties": {
+    "schema": { "const": "codepuppy.catalog.channel-metadata.v1" },
+    "channel": { "enum": ["stable", "preview", "dev"] },
+    "sequence": { "type": "integer", "minimum": 1 },
+    "publishedAt": { "type": "string", "format": "date-time" },
+    "expires": { "type": "string", "format": "date-time" },
+    "keyId": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["catalogVersion", "sha256", "bytes", "url", "sigUrl"],
+      "properties": {
+        "catalogVersion": { "type": "string", "pattern": "^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "bytes": { "type": "integer", "minimum": 1 },
+        "url": { "type": "string", "pattern": "^https://" },
+        "sigUrl": { "type": "string", "pattern": "^https://" }
+      }
+    }
+  }
+}

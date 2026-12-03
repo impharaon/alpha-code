@@ -14,6 +14,11 @@
           "exclusiveMinimum": 0,
           "maximum": 9007199254740991
         },
+        "mcp_request_max_bytes": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
         "non_streaming_payload_max_bytes": {
           "type": "integer",
           "exclusiveMinimum": 0,
@@ -27,6 +32,7 @@
       },
       "required": [
         "control_envelope_max_bytes",
+        "mcp_request_max_bytes",
         "non_streaming_payload_max_bytes",
         "service_envelope_max_bytes"
       ],

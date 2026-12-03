@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codepuppy.cn/contracts/catalog-channels/trust.v1.schema.json",
+  "title": "codepuppy.catalog.trust.v1",
+  "description": "REQ-101 B: signing-key registry (rotation windows) + revocation list. Signature (.sig, ed25519 base64) covers the exact file bytes; the signing chain roots in the client's built-in public key. keyId = sha256 hex of the SPKI DER public key bytes. A key is acceptable for verification iff status is active|retiring AND now is within [notBefore, notAfter). Docs signed by a revoked key MUST be rejected. Payloads whose sha256 appears in revokedTargets MUST be rejected even if cached.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "sequence", "publishedAt", "expires", "keyId", "keys", "revokedTargets"],
+  "properties": {
+    "schema": { "const": "codepuppy.catalog.trust.v1" },
+    "sequence": { "type": "integer", "minimum": 1 },
+    "publishedAt": { "type": "string", "format": "date-time" },
+    "expires": { "type": "string", "format": "date-time" },
+    "keyId": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "keys": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["keyId", "publicKey", "status", "notBefore"],
+        "properties": {
+          "keyId": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "publicKey": { "type": "string", "pattern": "^[A-Za-z0-9+/]+={0,2}$", "minLength": 40, "maxLength": 120 },
+          "status": { "enum": ["active", "retiring", "revoked"] },
+          "notBefore": { "type": "string", "format": "date-time" },
+          "notAfter": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "revokedTargets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sha256", "reason", "revokedAt"],
+        "properties": {
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "reason": { "type": "string", "minLength": 1, "maxLength": 500 },
+          "revokedAt": { "type": "string", "format": "date-time" }
+        }
+      }
+    }
+  }
+}

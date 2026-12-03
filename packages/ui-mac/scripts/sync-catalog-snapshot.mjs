@@ -3,10 +3,13 @@
 import { mkdtempSync, readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { CHANNEL_BASE_URL, channelStatePath, refreshChannelCatalog } from "../src/main/catalog-channels.ts"
+import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
+import { channelBaseUrl, channelStatePath, refreshChannelCatalog } from "../src/main/catalog-channels.ts"
 import { openPackagesStore } from "../src/main/packages-store/index.ts"
 import { seedCatalogBaseline } from "./catalog-baseline.ts"
 
+// #1895:随包快照恒取 prod 的 web 域(环境注册表),不随运行这台机器的环境覆盖漂移。
+const CHANNEL_BASE_URL = channelBaseUrl(ENVIRONMENTS.environments.prod.direct.web)
 const index = process.argv.indexOf("--from-dir")
 const checkout = index < 0 ? undefined : process.argv[index + 1]
 if (index >= 0 && !checkout) throw Error("--from-dir requires a checkout containing public/catalog/v2")
@@ -23,7 +26,7 @@ try {
   } : fetch
   // R-08: the verified in-repo snapshot is the rollback baseline; an older remote set is rejected, never written back.
   await seedCatalogBaseline(root, store, resolve(import.meta.dirname, "../resources/catalog-v2/snapshot.json"))
-  const result = await refreshChannelCatalog(root, "stable", { fetchImpl, store })
+  const result = await refreshChannelCatalog(root, "stable", { fetchImpl, store, baseUrl: CHANNEL_BASE_URL })
   if (result.source !== "remote") throw Error(result.error ?? "Verified V2 snapshot unavailable")
   const directory = resolve(import.meta.dirname, "../resources/catalog-v2")
   mkdirSync(directory, { recursive: true })

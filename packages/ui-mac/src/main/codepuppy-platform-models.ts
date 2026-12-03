@@ -26,7 +26,9 @@
 import { resolveEndpoints } from "./codepuppy-endpoints"
 import { httpErrorCode } from "./platform-error-code"
 import { ContractIncompatibleError, decodeJsonContract, isContractIncompatibleError } from "@codepuppy/contracts-consumer"
-import { getAccessToken, getAuthIdentityTag } from "./codepuppy-auth"
+import { getAuthIdentityTag } from "./codepuppy-auth"
+import { CloudAuthError } from "./main-cloud-http-client"
+import { mainCloudHttp } from "./main-cloud-http"
 import { classifyNetFailure, type NetFailure } from "@opencode/schema/codepuppy-net-failure"
 import { getLogger } from "./logging"
 import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
@@ -69,11 +71,13 @@ async function fetchModels(attempt: number): Promise<PlatformModelsResult> {
   let exception: string | undefined
   let net: NetFailure | undefined
   try {
-    const token = getAccessToken("model.invoke") // /v1/models 不强制鉴权;持登录态带上 → 网关按租户 edition 收窄
-    const res = await fetch(`${base}${CODEPUPPY_PATHS.models}`, {
-      headers: token ? { authorization: `Bearer ${token}` } : {},
-      signal: AbortSignal.timeout(8000),
-    })
+    // /v1/models 不强制鉴权;持登录态带上 → 网关按租户 edition 收窄(optional:没登录照发、不带凭据)。
+    // #1895:经 MainCloudHttpClient 发出 —— 401 单飞续期一次再用新令牌重发一次。
+    const res = await mainCloudHttp().send(
+      { tokenDomain: "platform_access", purpose: "model.invoke", optional: true },
+      `${base}${CODEPUPPY_PATHS.models}`,
+      { timeoutMs: 8000 },
+    )
     status = res.status
     if (res.status === 401) return { error: "unauthorized" }
     // [#940] 平台拒绝经唯一咽喉:分类码优先,无码保持 http-<status>。
@@ -102,6 +106,8 @@ async function fetchModels(attempt: number): Promise<PlatformModelsResult> {
     }
   } catch (error) {
     exception = error instanceof Error ? error.name : "unknown"
+    // 续期期间身份变了:这一轮作废,不当网络失败。
+    if (error instanceof CloudAuthError) return { error: "unauthorized" }
     // `#1572`:卡在哪一层(main 直连,路径恒为 other);只记层名与错误码。返回值仍是 timeout / network(`#1500` 契约)。
     net = classifyNetFailure(error, { via: "other" })
     if (isContractIncompatibleError(error)) {

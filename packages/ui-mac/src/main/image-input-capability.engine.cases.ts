@@ -60,7 +60,7 @@ function machine(name: string) {
   for (const secret of ["CODEPUPPY_API_KEY", ...getModelCatalog(userData).byokProviders.map((provider) => provider.keyEnv)]) plant(secret)
   // `#1556` AC1:平台段只来自已应用快照 —— 用上游 V3 producer fixture 写 LKG 并钉住
   const v3 = JSON.parse(
-    fs.readFileSync(path.join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts/v3/fixtures/producer/model-catalog.json"), "utf8"),
+    fs.readFileSync(path.join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json"), "utf8"),
   ).value
   writeCatalogSnapshot(userData, {
     fetchedAt: "2026-10-30T00:00:00Z",

@@ -3,8 +3,8 @@
 //
 // 做法:ext 仍然先在一份 **v1 形状**的小对象上算「Code Puppy 要往引擎里加什么」—— 项目 `.codepuppy/codepuppy.jsonc`
 // 合并(信任门在 `mergeProjectConfig` 里)、出厂禁项(`applyFactoryDeny`)、提示词接管(`applyPromptTakeover`)都是既有的纯
-// 函数、各有单测,形状不动;本模块只负责把那份对象**翻译**进 2.x 的编辑器。项目文件里写的就是这个 v1 形状(用户数据,
-// `codepuppy_register` 也这样写),所以翻译是一次性的、按字段的,不解释上游的任何文法。
+// 函数、各有单测,形状不动;本模块只负责把那份对象**翻译**进 2.x 的编辑器。项目文件里写的就是这个 v1 形状(用户数据),
+// 所以翻译是一次性的、按字段的,不解释上游的任何文法。
 //
 // 优先级靠 2.x 的插件激活顺序(`packages/core/src/plugin/internal.ts`:internal.pre → 按配置装载的插件 → internal.post):
 //   · 上游内置的 agent(general / explore …)在 pre 里注册 ⇒ ext 的 agent.transform 在它们之后跑,alpha 出厂的接管盖过上游内置;
@@ -20,7 +20,7 @@
 //   · 项目命令模板只认 `$ARGUMENTS`;上游配置命令的 `$1…$N` 位置参数与 `` !`cmd` `` shell 插值属于上游
 //     `opencode.config.command` 的文法,插件接口不给,ext 不另写一份(含 shell 的模板原文发出,并记一行日志)。项目命令的
 //     `agent` / `model` 也不生效:插件提交消息的接口(`POST /api/session/:id/prompt` 的载荷)没有这两个字段;`subtask` 插件接口给不了,
-//     `codepuppy_register` 已不收它(编排器裁决 2026-11-09,承受者 0)。
+//     项目文件里写了也不生效(编排器裁决 2026-11-09,承受者 0)。
 
 import type { Plugin } from "@opencode/plugin"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"

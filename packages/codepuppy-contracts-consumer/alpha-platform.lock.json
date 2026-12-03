@@ -1,0 +1,190 @@
+{
+  "repo": "impharaon/alpha-platform",
+  "commit": "989d7ec28d29869453db1ac4aa44056a70200e70",
+  "files": [
+    {
+      "path": "contracts/v1/alpha-wire-contracts.schema.json",
+      "sha256": "a3e06a81364d7a835d6e9cc5a50976664900372a04282221216bafdf14eb5098"
+    },
+    {
+      "path": "contracts/v1/artifact-descriptor.schema.json",
+      "sha256": "b1abf8a07d4099e726b05f0cce5bc38c655ed997ea28856435d353e50f19761b"
+    },
+    {
+      "path": "contracts/v1/limits.json",
+      "sha256": "40e0c60f235a79e1d0f2f25376880c3e42a775756459c3cdcdd270476d54f10c"
+    },
+    {
+      "path": "contracts/v1/cloud-pipeline-registry.json",
+      "sha256": "85acba758bb6ca1cbee80321d1ac242215814204d2e868b9cda51ba2f101bf26"
+    },
+    {
+      "path": "contracts/config/environments.v1.json",
+      "sha256": "42e36def065efc32e180ea4054254d7143ecb59f6721e661d737d3094b3666df"
+    },
+    {
+      "path": "contracts/config/environments.v1.schema.json",
+      "sha256": "0f99ca1a47b560466b7e0bca413d93e5fc120d645dd75894cc47efb736833555"
+    },
+    {
+      "path": "contracts/config/limits.v1.json",
+      "sha256": "f4e136231ea670bb6fec7679d89b47895fbfca0e145a27a5f89290f496f200a0"
+    },
+    {
+      "path": "contracts/config/limits.v1.schema.json",
+      "sha256": "bcf3e3a2a0d8c73415292281ce230fe3f3c89a7b48896ead566f1506a347a358"
+    },
+    {
+      "path": "contracts/v1/fixtures/producer/artifact-list.json",
+      "sha256": "2fa1ba2ddd61ff2048aba816f20ad266e96998148e64abc3d435bed74407c58d"
+    },
+    {
+      "path": "contracts/v1/fixtures/producer/cloud-job-accepted.json",
+      "sha256": "6c479ab320f70862e95987b5d549af852103b27c7665ce7413ecb949998c3c89"
+    },
+    {
+      "path": "contracts/v1/fixtures/producer/cloud-job-cancel-result.json",
+      "sha256": "6decae1a85d279790d4922142a8231c0b003058fcd81ea6d3317b799478b12a9"
+    },
+    {
+      "path": "contracts/v1/fixtures/producer/cloud-job-request.json",
+      "sha256": "2b28ff352efa06f284a6a1d9f547e6223909d20d4508322e618aeb870f0592ed"
+    },
+    {
+      "path": "contracts/v1/fixtures/producer/cloud-job-status.json",
+      "sha256": "49e0d611728f6568cf51784cf66563dae0ee96e4010408507dcc917c9c447100"
+    },
+    {
+      "path": "contracts/v1/fixtures/producer/cloud-job-status-cancelling.json",
+      "sha256": "ac93ac14f847969ec98d699dbabb6de0735ba8047fd9235b5da184e6e694972b"
+    },
+    {
+      "path": "contracts/v1/fixtures/producer/ledger-page.json",
+      "sha256": "fd03726647c8864248e244c2d8ea753fee0a0466cdf29a6ef723213850fa8a66"
+    },
+    {
+      "path": "contracts/v1/fixtures/producer/account-status.json",
+      "sha256": "6a05f593f154050fffaf382126aa6994b01ed95e4883a5513f8be1427247f821"
+    },
+    {
+      "path": "contracts/v1/fixtures/consumers/alpha-code-224/cloud-and-artifact.json",
+      "sha256": "72293a4c1883a356a56c9df1c25766cc656ca8ac67406e7346491f0c916fd501"
+    },
+    {
+      "path": "contracts/v1/fixtures/consumers/alpha-web-22/platform-access-claims.json",
+      "sha256": "ef7bf08f663a3a7ed85837c75524198f2b8657186368911af067519f7ea50649"
+    },
+    {
+      "path": "contracts/v1/fixtures/invalid/artifact-inline-content.json",
+      "sha256": "ddf68159b3c6c7bf15336563f9b0b2ef187daaabefe390e6482cacc48fa4b77d"
+    },
+    {
+      "path": "contracts/v1/fixtures/invalid/cloud-idempotency-key-charset.json",
+      "sha256": "6ea57dcad0b03e72f652f0620eab595f4748adbdde7f8869004ca28fc6cc8659"
+    },
+    {
+      "path": "contracts/v1/fixtures/invalid/cloud-idempotency-key-trailing-newline.json",
+      "sha256": "eb22742ee507e1a589bacdc14994ae5110c9af2b0e63c7bad935aac27e9297f2"
+    },
+    {
+      "path": "contracts/v1/fixtures/invalid/cloud-missing-idempotency-key.json",
+      "sha256": "a120b0ae91dfbdbc05abfca5155c4766477b159ba9381e9a4e23bb9302962585"
+    },
+    {
+      "path": "contracts/v1/fixtures/invalid/cloud-missing-version.json",
+      "sha256": "4c1304ff0951d8140cf95fabc997d3da5cbca5e10262872f98b0b2db52cf890f"
+    },
+    {
+      "path": "contracts/v1/fixtures/invalid/cloud-unknown-field.json",
+      "sha256": "4c47bd7f9e856f817ae1e2cdc5681c6d14ad78ca57eab1913691db4067ec05b5"
+    },
+    {
+      "path": "contracts/v1/fixtures/limits/envelope-max-exact.json",
+      "sha256": "528dbb6fabc2c29d3cb8b1a9e3df4c9e2c71da672e2809601539f82e6119063f"
+    },
+    {
+      "path": "contracts/v1/fixtures/limits/envelope-max-plus-one.json",
+      "sha256": "4a2d70ef89a2a395d63e08205a54bde3d050ba9be10ad812f30e1f45bbd3f2ee"
+    },
+    {
+      "path": "contracts/v1/fixtures/limits/payload-max-exact.json",
+      "sha256": "91e91cbf59d0499aab9169cd7ac5be889da272d4dd3d20be89dc836e46ad125f"
+    },
+    {
+      "path": "contracts/v1/fixtures/limits/payload-max-plus-one.json",
+      "sha256": "25bc6281271a38ef0bd528d51ab5016e8dbaba3174e075a2a69879c376f5d195"
+    },
+    {
+      "path": "contracts/v1/video-understanding.schema.json",
+      "sha256": "f7e20441ea3c07e681bf3003abee3655ba840cbf8f6ce76a5f29cbd88a2d6d66"
+    },
+    {
+      "path": "contracts/v1/fixtures/video-understanding/input.json",
+      "sha256": "b71b3641cc5d43048a3f1997cb1f1355f14f1f626b0d5350ad26aba12f37c772"
+    },
+    {
+      "path": "contracts/v1/fixtures/video-understanding/result.json",
+      "sha256": "5e0f73ef75e57df9fc0d9f9015f409f8202a8836e30bc9551b139c2c399fac8c"
+    },
+    {
+      "path": "contracts/v1/fixtures/video-understanding/job-inline.json",
+      "sha256": "21b8dc8ebe5726a7f46614394ee7a586307fcd5a3a1eb76a95e7a2da9563e06e"
+    },
+    {
+      "path": "contracts/v1/fixtures/video-understanding/job-artifact.json",
+      "sha256": "84748bce8a72ae5a2965f8ae213c03f050a53728285cc3a617b1c7e1bbf3b94c"
+    },
+    {
+      "path": "contracts/v1/fixtures/video-understanding/models-test-price.json",
+      "sha256": "a1b271d714388536f2a8edd7c03f3c9f6ddfef05280e2a7785651747b8735e1e"
+    },
+    {
+      "path": "contracts/v1/fixtures/video-understanding/input-unknown-model.json",
+      "sha256": "970f6f22a195d8c50cb85a684048389e03fae2b687a3e27929cb9012114d30b1"
+    },
+    {
+      "path": "contracts/v1/fixtures/video-understanding/input-unknown-field.json",
+      "sha256": "51a824828360adbc86780ff86c8cfc477d6c45890f64a94b2decef1dda4e3a73"
+    },
+    {
+      "path": "contracts/v1/fixtures/video-understanding/result-negative-usage.json",
+      "sha256": "a1d676c4087898a010f3ab7bb285bd344a4c5d81dca81dfbf0c5cc38baf4f8db"
+    },
+    {
+      "path": "contracts/v1/fixtures/video-understanding/models-missing-price.json",
+      "sha256": "8016618e29c70590c70dd6630578f54c337fdf9bd77ab40722c2a128f0c1a177"
+    },
+    {
+      "path": "contracts/v3/model-catalog.schema.json",
+      "sha256": "98ece248a607e0e13c77480480ea078a475dec353137d9f902be53061c99e97d"
+    },
+    {
+      "path": "contracts/v3/fixtures/producer/model-catalog.json",
+      "sha256": "b6d9c6d656eb8367340763cd7f3e0490eb38dffd626521204abd2d88239580ce"
+    },
+    {
+      "path": "contracts/v3/fixtures/invalid/v2-shaped-catalog.json",
+      "sha256": "b8c04e8e3966038bf78308d31643acf979c2604a47dc67130fd3d005dce52e9a"
+    },
+    {
+      "path": "contracts/v4/model-catalog.schema.json",
+      "sha256": "f09106e16ed981c226618afb679ea5a6d60fa1ee3edd457366bef797a53fda9b"
+    },
+    {
+      "path": "contracts/v4/fixtures/producer/model-catalog.json",
+      "sha256": "f3c42646fcaae549f1c18304a2c4f77c05db44559549fec983bcccc9dcaabee6"
+    },
+    {
+      "path": "contracts/v2/byok-catalog.schema.json",
+      "sha256": "4a7b4db1d9a0301e40dca7f518bdc76baf89d604fe5899fae19bd645b6c9976f"
+    },
+    {
+      "path": "contracts/v2/fixtures/producer/byok-catalog.json",
+      "sha256": "0f3486da582d2edea9b0a7483b30e54c2c4db875bf4fbabc46e5d1640a4f789e"
+    },
+    {
+      "path": "packages/gateway/test/fixtures/mcp-legacy-tools-list.json",
+      "sha256": "557feaf1be424ff7f33cb79fc76177dcd0acfb44c6a535cf657d13236548c992"
+    }
+  ]
+}

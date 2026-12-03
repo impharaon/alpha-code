@@ -10,7 +10,7 @@ test("video binary transport preserves control bytes and streams the real file, 
     bytes = await Bun.file(file).bytes(),
     model = (
       await Bun.file(
-        path.join(vendor, "alpha-platform-video-understanding/v1/fixtures/video-understanding/models-test-price.json"),
+        path.join(vendor, "alpha-platform/contracts/v1/fixtures/video-understanding/models-test-price.json"),
       ).json()
     ).value.models[0]
   const accepted = (

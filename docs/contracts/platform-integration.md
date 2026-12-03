@@ -36,13 +36,44 @@ Endpoint precedence is defined in
 
 ## Pinned Code Puppy contract consumer
 
-The desktop consumes Code Puppy platform v1 through
-`packages/codepuppy-contracts-consumer`. Its
-`alpha-platform-contract.lock.json` pins repository
+The desktop consumes Code Puppy platform contracts through
+`packages/codepuppy-contracts-consumer`. The package holds exactly two locks,
+one per producer repository (#1895). `alpha-platform.lock.json` pins repository
 `impharaon/alpha-platform` at immutable commit
-`ddb9ed26374a1b7c88d80f49d4c7e452ed977e52` and records the SHA-256 of every
-vendored schema, limit document, producer fixture, consumer fixture, and
-negative fixture. This pin is independent of `bun.lock`.
+`989d7ec28d29869453db1ac4aa44056a70200e70` and records the SHA-256 of every
+vendored file under `vendor/alpha-platform/` — the wire schemas, limit and
+environment documents, the cloud pipeline registry, the video, model catalog
+(V3, V4) and BYOK catalog (V2) contracts, and their producer, consumer and
+negative fixtures. This pin is independent of `bun.lock`.
+
+`src/types.generated.ts` is produced from the vendored schemas by
+`scripts/generate-contract-types.ts`; `check:vendor` regenerates it and fails
+when the committed file differs, so it cannot be edited by hand.
+
+### Read tiers
+
+Every contract is compiled in exactly one tier (`src/contract-tiers.ts`):
+
+- **Strict** — token claims, upload manifests, cloud job requests, video
+  inputs, the BYOK catalog, model catalog V3, chat archive turn uploads and the
+  signed catalog documents. These are credentials and consent, bytes the desktop
+  sends, signed documents, or catalogs whose contents reach the engine's request
+  configuration. An unknown field at any depth, an unknown enum value, or a
+  wrong version is `contract-incompatible`.
+- **Tolerant read** — account summary, ledger and account status, cloud job
+  status and events, artifacts, API errors, tool results, the video results and
+  model catalog V4. These are display and status reads: a field the producer
+  adds, at any depth, decodes and is ignored, and a new classification value
+  (`code`, `reason`, `kind`, `phase`, `action_id`, `provider`, `model`,
+  `windows`) decodes. A wrong `schema_version` or discriminator, a missing
+  required field, or a value outside a bound is still `contract-incompatible`.
+
+Fixtures are always validated by the original, strict producer schema.
+
+A BYOK catalog entry's `variants` reach the engine only through a fixed
+allowlist of option keys (`reasoningEffort`, `reasoning`, `thinking`,
+`codepuppy-models.ts`); `baseURL`, `apiKey`, headers and any other routing or
+authentication key are dropped before the engine configuration is built.
 
 ### Allowance refusals and wallet navigation
 
@@ -91,14 +122,15 @@ pinned producer release, while its code supplies strict decoders and safe
 and runs both producer and consumer fixtures. Missing, unknown, future, or
 otherwise invalid versions fail closed; no compatibility shim is selected.
 
-The same package holds a second, independent pin for the surfaces `alpha-web`
-owns. `alpha-web-contract.lock.json` pins repository `impharaon/alpha-web` at
-immutable commit `d385197dc4bdb7de158780b949b2cd0b716a3d16` and records the
-SHA-256 of the two consumer fixtures that repository publishes for this desktop —
-endpoint discovery (`codepuppy.web-identity.endpoint-discovery.v1`) and the account
-summary display projection (`codepuppy.web-account.summary.v1`) — plus the account
-summary schema itself and the valid/invalid test vectors published with it. All of
-them are vendored byte-identically under `vendor/alpha-web/`. In that schema
+The second lock covers the surfaces `alpha-web` owns. `alpha-web.lock.json`
+pins repository `impharaon/alpha-web` at immutable commit
+`c57db7a2eb79ab4fd3033c8bebb840a3131e7bc1` and records the SHA-256 of the
+consumer fixtures that repository publishes for this desktop — endpoint
+discovery (`codepuppy.web-identity.endpoint-discovery.v1`), the account summary
+display projection (`codepuppy.web-account.summary.v1`) and the chat archive
+turn upload and keywords responses — plus the account summary, chat archive and
+catalog channel schemas, and the test vectors published with them. All of them
+are vendored byte-identically under `vendor/alpha-web/`. In that schema
 `balanceFen` is a signed integer: a negative balance is debt and is shown as the
 ledger holds it, never clamped to 0 (#1853).
 
@@ -106,29 +138,21 @@ Those fixtures are exercised through the shipped decoders, not through a second
 statement of the shape:
 [`codepuppy-web-contract-fixtures.test.ts`](../../packages/ui-mac/src/main/codepuppy-web-contract-fixtures.test.ts)
 feeds each fixture `value` into `decodeEndpointDiscovery()` and into the decode
-function `fetchAccountSummary()` passes to `createAuthedGet`. An upstream release
+function `fetchAccountSummary()` hands to the main cloud HTTP client
+(`decodeAccountSummary()` in `codepuppy-account-summary.ts`). An upstream release
 whose shape those decoders reject therefore turns the merge gate red as soon as
-the pin is bumped. The account summary is decoded, not cast: a response the
-published contract does not describe raises `contract-incompatible` and the
+the pin is bumped. The account summary is decoded, not cast: a response that
+breaks the published contract raises `contract-incompatible` and the
 contract-health alert instead of reaching the renderer as a malformed summary.
-A payload the published schema allows is never rejected, and a payload it
-forbids never passes. Where that schema is looser than this repository's own
-types, the schema wins and the decoder discards what it cannot represent rather
-than refusing the response: an inactive plan is accepted with any non-empty `id`,
-an optional `name`, and any other plan property the schema permits, of which only
-`id` and `name` survive into `AccountPlan`. Optional is not unconstrained,
-however — the schema still constrains those values, so a discarded property is
-validated before it is dropped. Skipping that check would route a producer's
-contract violation around `contract-incompatible` and around the contract-health
-alert. The one deliberate narrowing is the active branch, whose variant cannot be
-built without `name`, both credit windows, `renewsAt` and `daysLeft`.
 
-Each object is screened once against the property set its schema declares, and
-those key sets are asserted equal to the vendored schema's `properties` by the
-same test file. An upstream release that adds an optional property therefore
-turns the merge gate red when the pin is bumped, instead of silently making the
-decoder over-strict — which is how it twice came to reject conforming
-inactive-plan payloads.
+The account summary is a tolerant read: a field the published schema does not
+yet describe, at the top level or nested, decodes and is dropped by the
+projection instead of blanking the account surface. A wrong `schema` or
+`schema_version`, a missing required field, or a value the schema bounds still
+raises `contract-incompatible`. An inactive plan is accepted with any non-empty
+`id` and an optional `name`; only `id` and `name` survive into `AccountPlan`.
+The one deliberate narrowing is the active branch, whose variant cannot be
+built without `name`, both credit windows, `renewsAt` and `daysLeft`.
 
 ## Authentication flow
 
@@ -198,6 +222,32 @@ inactive-plan payloads.
 
 ## Runtime seams
 
+- **Main cloud HTTP client (#1895):** every main-process request to the
+  platform, account, cloud and web hosts — account reads, Cloud Jobs and
+  schedules, the platform model catalog, the BYOK preset catalog, upload consent
+  issuance, chat archive and moderation keywords — leaves through one client
+  (`main-cloud-http-client.ts`). It picks the credential by token domain and
+  route purpose (`none` sends no `authorization`, which the BYOK catalog uses),
+  stamps one `x-request-id` per logical request (reused across its retries),
+  performs at most one single-flight refresh and one retry on a 401 unless the
+  signed-in identity changed meanwhile (then `not-authenticated`, never a replay
+  under the new identity), and retries 502/503/504 or transport failures only
+  for requests marked idempotent, up to 3 attempts; a credentialed retry stops
+  with `not-authenticated` if the identity changed during its backoff. A caller
+  may pin the token (no refresh, never swapped for the current account's token);
+  the chat archive uploader pins both the token and the identity epoch it read
+  when an idle run started, so a queued turn is never sent with another account's
+  bearer and the cursor holds instead. The plugin catalog channels
+  (`catalog-channels.ts`) fetch through the same client with `none` by default:
+  `index.ts` installs that transport at load (`setCatalogChannelDefaultFetch`);
+  without it a refresh fails by name instead of falling back to a bare fetch.
+  Rejection codes go through `platform-error-code.ts`; logs carry only the
+  network layer and code. Calls to the local engine keep their own Basic
+  authorization and never pass through it.
+  The catalog channel base is derived as `${web}/catalog/v2` from the resolved
+  endpoints. Explicit file uploads accept every non-video kind in the vendored
+  `cloud-pipeline-registry.json`; any other kind is refused as
+  `upload-kind-unsupported` before a file picker opens.
 - **Model proxy:** platform mode sets the model gateway base and injects an
   `alpha` provider. BYOK providers remain direct and do not traverse Code Puppy
   platform.

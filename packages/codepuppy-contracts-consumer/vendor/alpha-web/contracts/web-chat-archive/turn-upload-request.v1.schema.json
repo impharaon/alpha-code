@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codepuppy.cn/contracts/web-chat-archive/turn-upload-request.v1.schema.json",
+  "title": "codepuppy.web-chat-archive.turn-upload-request.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "engine_session_id",
+    "messages"
+  ],
+  "properties": {
+    "engine_session_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "title": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 500
+    },
+    "messages": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "prefixItems": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "engine_message_id",
+            "role",
+            "text",
+            "provider_id",
+            "model_id"
+          ],
+          "properties": {
+            "engine_message_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "role": {
+              "const": "user"
+            },
+            "text": {
+              "type": "string",
+              "maxLength": 262144,
+              "description": "UTF-8 byte length is additionally checked by parseTurn; maxLength is only the schema upper bound."
+            },
+            "provider_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "model_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "finish": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 60
+            },
+            "tokens_output": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "engine_message_id",
+            "role",
+            "text",
+            "provider_id",
+            "model_id"
+          ],
+          "properties": {
+            "engine_message_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "role": {
+              "const": "assistant"
+            },
+            "text": {
+              "type": "string",
+              "maxLength": 262144,
+              "description": "UTF-8 byte length is additionally checked by parseTurn; maxLength is only the schema upper bound."
+            },
+            "provider_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "model_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "finish": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 60
+            },
+            "tokens_output": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          }
+        }
+      ],
+      "items": false
+    },
+    "attachments": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "message_index",
+          "kind",
+          "mime",
+          "byte_size",
+          "content_hash"
+        ],
+        "properties": {
+          "message_index": {
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "kind": {
+            "enum": [
+              "image",
+              "file"
+            ]
+          },
+          "mime": {
+            "enum": [
+              "image/png",
+              "image/jpeg",
+              "image/gif",
+              "image/webp",
+              "application/pdf"
+            ]
+          },
+          "byte_size": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20971520
+          },
+          "content_hash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "filename": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 255
+          }
+        }
+      }
+    }
+  }
+}

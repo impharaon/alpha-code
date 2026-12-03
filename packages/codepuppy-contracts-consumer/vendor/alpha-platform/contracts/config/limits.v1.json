@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "wire": { "control_envelope_max_bytes": 262144, "non_streaming_payload_max_bytes": 524288, "service_envelope_max_bytes": 4194304 },
+  "wire": { "control_envelope_max_bytes": 262144, "mcp_request_max_bytes": 524288, "non_streaming_payload_max_bytes": 524288, "service_envelope_max_bytes": 4194304 },
   "billing": {
     "hold_ttl_ms": 1500000,
     "document_hold_ttl_ms": 900000,

@@ -83,10 +83,18 @@ mock.module("./codepuppy-endpoints", () => ({
   resolveEndpoints: () => ({ platform: endpoint }),
 }))
 // `#1557`:models-ipc 现在也挂手动刷新入口(catalog-refresher),它在模块装载时就绑定 isStoredTokenExpired。
+// #1895:续期是可变桩 —— 401 那条用例观察续期次数与重发用的 bearer。
+let refreshes = 0
 mock.module("./codepuppy-auth", () => ({
   getAccessToken: () => accessToken,
   getAuthIdentityTag: () => identity,
   isStoredTokenExpired: () => false,
+  refreshTokens: async () => {
+    refreshes++
+    accessToken = "tok.renewed"
+    return { outcome: "refreshed", generation: refreshes }
+  },
+  getAuthIdentityEpoch: () => 1,
 }))
 
 const { registerModelsIpcHandlers } = await import("./models-ipc")
@@ -109,7 +117,7 @@ initCodePuppyEnvironment({ userDataPath: join(envRoot, "appData") + "/userData",
 // `#1556`:目录代际是 V3(每行带 display);文件名里的 v2 是历史名。
 const PRODUCER_FIXTURE = join(
   import.meta.dir,
-  "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts/v3/fixtures/producer/model-catalog.json",
+  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json",
 )
 const catalogV3 = (): any => structuredClone(JSON.parse(readFileSync(PRODUCER_FIXTURE, "utf8")).value)
 // 本仓提交给平台 cutover gate 的 consumer pin。它必须能真的**跑通生产链路**,而不只是过 schema:
@@ -125,7 +133,7 @@ const consumerPin = (): any => structuredClone(JSON.parse(readFileSync(CONSUMER_
 // ⚠️ 同样是 `{kind,contract,expect,value}` 包装对象 —— 取 `.value` 再 stringify。
 const INVALID_V2_SHAPED = join(
   import.meta.dir,
-  "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts/v3/fixtures/invalid/v2-shaped-catalog.json",
+  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/invalid/v2-shaped-catalog.json",
 )
 const catalogPrevGen = (): any => structuredClone(JSON.parse(readFileSync(INVALID_V2_SHAPED, "utf8")).value)
 
@@ -234,7 +242,7 @@ describe("#681 生产 wiring:models-catalog IPC 经真实目录 decoder(`#1556` 
     expect(after.pricingBasisModelId).toBe("deepseek-v4-flash")
     expect(after.liveSync.status).toBe("live")
     const rows = new Map(after.platformModels.map((model) => [model.id, model]))
-    expect(rows.size).toBe(17)
+    expect(rows.size).toBe(catalogV3().data.length)
     expect(rows.get("claude-fable-5.2")!.pricing).toEqual({ input: 26.7, output: 33.3 })
     expect(rows.get("deepseek-v4-flash")!.pricing).toEqual({ input: 1, output: 1 })
     // 双倍数没有被折叠成一个 scalar。
@@ -299,12 +307,39 @@ describe("#681 生产 wiring:models-catalog IPC 经真实目录 decoder(`#1556` 
   })
 })
 
+// #1895 (AC-02 底座 H1/H2/E2):目录请求经 MainCloudHttpClient 发出。旧实现遇 401 原样交回 unauthorized(登录用户
+// 拿不到按 edition 收窄的目录),请求上也没有 x-request-id。
+describe("#1895 目录请求经 MainCloudHttpClient", () => {
+  test("登录态 401 ⇒ 续期一次并用新令牌重发一次;每个请求带 x-request-id;未登录不带 authorization", async () => {
+    accessToken = "tok.old"
+    refreshes = 0
+    const seen: Array<{ authorization: string | null; requestId: string | null }> = []
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers)
+      seen.push({ authorization: headers.get("authorization"), requestId: headers.get("x-request-id") })
+      return headers.get("authorization") === "Bearer tok.old"
+        ? new Response("", { status: 401 })
+        : new Response(JSON.stringify(catalogV3()))
+    }) as unknown as typeof fetch
+    expect((await syncLiveAllowlist(userData)) as Record<string, unknown>).not.toHaveProperty("error")
+    expect(refreshes).toBe(1)
+    expect(seen.map((item) => item.authorization)).toEqual(["Bearer tok.old", "Bearer tok.renewed"])
+    expect(seen.every((item) => /^[0-9a-f-]{36}$/.test(item.requestId ?? ""))).toBe(true)
+
+    accessToken = undefined
+    seen.length = 0
+    await syncLiveAllowlist(userData)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]!.authorization).toBeNull()
+  })
+})
+
 describe("#681 反分叉:sidecar 引擎配置与 IPC 投影是同一份投影", () => {
   test("有效 LKG:两侧 id 列表逐项相等", async () => {
     stubFetch(catalogV3())
     await refreshThenFork()
     expect(engineModelIds()).toEqual(invokeCatalog().platformModels.map((m) => m.id))
-    expect(engineModelIds().length).toBe(17)
+    expect(engineModelIds().length).toBe(catalogV3().data.length)
   })
 
   test("退化态「合法但空的响应」:两侧仍逐项相等(`#1556`:两侧同为空,不回退随包清单)", async () => {
@@ -479,7 +514,7 @@ describe("#1500 真实 HTTP 超时的后台补试与状态仲裁", () => {
     await waitFor(() => answered === requests.length)
     expect(requests).toEqual(["GET", "GET"])
     expect(readFileSync(liveAllowlistPath(userData)).equals(bytes)).toBe(true)
-    expect(invokeCatalog().platformModels).toHaveLength(17)
+    expect(invokeCatalog().platformModels).toHaveLength(catalogV3().data.length)
     expect(invokeCatalog().byokProviders).toEqual(byok)
     expect(byok.length).toBeGreaterThan(0)
     expect(byok.every((provider) => provider.models.length > 0)).toBe(true)

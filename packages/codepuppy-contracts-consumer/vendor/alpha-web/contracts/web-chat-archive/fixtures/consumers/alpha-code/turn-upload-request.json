@@ -1,0 +1,37 @@
+{
+  "kind": "schema",
+  "contract": "codepuppy.web-chat-archive.turn-upload-request.v1",
+  "expect": "valid",
+  "value": {
+    "engine_session_id": "eng_ses_1",
+    "title": "第一轮",
+    "messages": [
+      {
+        "engine_message_id": "eng_msg_u1",
+        "role": "user",
+        "text": "帮我看看这段代码",
+        "provider_id": "codepuppy",
+        "model_id": "claude-opus"
+      },
+      {
+        "engine_message_id": "eng_msg_a1",
+        "role": "assistant",
+        "text": "好的",
+        "provider_id": "codepuppy",
+        "model_id": "claude-opus",
+        "finish": "stop",
+        "tokens_output": 12
+      }
+    ],
+    "attachments": [
+      {
+        "message_index": 0,
+        "kind": "image",
+        "mime": "image/png",
+        "byte_size": 10,
+        "content_hash": "d2735d4586d629be8b2bec27fb924d95dbdaebc8bf7fcde09363605a1c7fd3a5",
+        "filename": "shot.png"
+      }
+    ]
+  }
+}

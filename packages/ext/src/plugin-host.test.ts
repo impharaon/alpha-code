@@ -497,19 +497,29 @@ it.live("P5:平台代理节点 ⇒ 不发 maxTokens(网关按 route 上限填);�
 it.live("P5:直连 BYOK 节点按逐模型实读上限抬(同一 provider 的两个模型各拿各的数);无读数 / 端点不符 / 目录里查不到 ⇒ 原样;未登录(文档里没有平台节点地址)谁都不置空", () =>
   Effect.gen(function* () {
     env({})
-    const ZHIPU = "https://open.bigmodel.cn/api/paas/v4"
-    yield* activate(providerPlugin("zhipuai-byok", ZHIPU, "glm-5.3", "glm-5.3-flash"))
-    yield* activate(providerPlugin("my-own", "https://my.proxy.example/v1", "glm-5.3"))
+    // 读数来自随包 BYOK 目录(测试启动文档与 main 同一个推导)。#1895 把目录对齐到平台锁之后每个目录模型都有读数,
+    // 所以「同一 provider 各拿各的数」用读数不同的两个 MiniMax 模型,「没有读数」用同一 provider 里一个目录外的模型。
+    const MINIMAX = "https://api.minimaxi.com/v1"
+    const reading = (id: string) =>
+      codepuppyBootstrap().byokOutputCaps?.find((cap) => cap.engineProviderID === "minimax-byok" && cap.apiModelID === id)?.value
+    const flash = reading("MiniMax-M3.1-Flash")
+    const m3 = reading("MiniMax-M3")
+    // 前提:两个读数都在、都高于上游的 32000、彼此不同;目录外的那个没有读数。前提一破这里先红,不让下面的断言空转。
+    expect([typeof flash, typeof m3, reading("MiniMax-uncatalogued")]).toEqual(["number", "number", undefined])
+    expect(flash !== m3 && flash! > 32000 && m3! > 32000).toBe(true)
+    yield* activate(providerPlugin("minimax-byok", MINIMAX, "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-uncatalogued"))
+    yield* activate(providerPlugin("my-own", "https://my.proxy.example/v1", "MiniMax-M3"))
     yield* activate(providerPlugin("codepuppy", "https://gateway.codepuppy.test/v1", "route-a"))
     yield* activate(CodePuppyExt)
     const hooks = yield* PluginHooks.Service
     const cap = (providerID: string, id: string) =>
       hooks.trigger("session", "context", contextEvent([], { providerID, id })).pipe(Effect.map((event) => event.options.maxTokens))
-    expect(yield* cap("zhipuai-byok", "glm-5.3")).toBe(131072)
-    // 同一 provider 里没有读数的模型(glm-5.3-flash)保持上游 32000,不借 glm-5.3 的数。
-    expect(yield* cap("zhipuai-byok", "glm-5.3-flash")).toBe(32000)
-    expect(yield* cap("my-own", "glm-5.3")).toBe(32000)
-    expect(yield* cap("zhipuai-byok", "not-in-catalog")).toBe(32000)
+    expect(yield* cap("minimax-byok", "MiniMax-M3.1-Flash")).toBe(flash!)
+    expect(yield* cap("minimax-byok", "MiniMax-M3")).toBe(m3!)
+    // 同一 provider 里没有读数的模型保持上游 32000,不借兄弟模型的数。
+    expect(yield* cap("minimax-byok", "MiniMax-uncatalogued")).toBe(32000)
+    expect(yield* cap("my-own", "MiniMax-M3")).toBe(32000)
+    expect(yield* cap("minimax-byok", "not-in-catalog")).toBe(32000)
     expect(yield* cap("codepuppy", "route-a")).toBe(32000)
   }),
 )

@@ -154,8 +154,9 @@ describe("AC3 登记簿 == 扫描(生产源码)", () => {
   const diff = diffLedger(sites, ledger)
 
   test("扫描到的写盘调用点数与登记簿都非空(扫到 0 个 = 扫描器瞎了,不是「没有写盘」)", () => {
-    expect(sites.length).toBeGreaterThan(40)
-    expect(ledger.length).toBeGreaterThan(40)
+    // 下限只防「扫描器瞎了」。#1895 退役 codepuppy_register 带走 3 个写盘点(41 → 38),下限随之从 40 调到 30。
+    expect(sites.length).toBeGreaterThan(30)
+    expect(ledger.length).toBeGreaterThan(30)
   })
 
   test("未登记的写盘调用点 = 0(新增一处写盘必须登记并点名可写集的行)", () => {

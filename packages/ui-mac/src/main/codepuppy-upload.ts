@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { decodeUploadConsentClaims } from "@codepuppy/contracts-consumer"
+import { decodeUploadConsentClaims, type CloudPipelineKind } from "@codepuppy/contracts-consumer"
 import type { CloudDispatchResult, CloudUploadIntent, CloudUploadResult } from "../preload/types"
 import {
   UploadAdmissionError,
@@ -9,6 +9,7 @@ import {
   type UploadClassifier,
   type UploadErrorCode,
   type UploadSelection,
+  isExplicitUploadKind,
 } from "./codepuppy-upload-manifest"
 
 type AccessIdentity = { accessToken: string; tenantId: string }
@@ -20,7 +21,7 @@ type PendingUpload = {
   tenantId: string
   snapshot: UploadSnapshot
   send: SendUpload
-  kind: "code-review" | "video-understanding"
+  kind: CloudPipelineKind
   consumed: boolean
   cancelled: boolean
   wait: Promise<CloudUploadResult>
@@ -55,7 +56,8 @@ export function createMainUploadService(deps: {
         ? fail(deps.log, job.error)
         : { status: "sent", privacy: "clear", job, directory: snapshot.projectDirectory }
     }
-    if (kind === "code-review")
+    // 同一 sender 同一 kind 只留一个待决(最早只对 code-review,#1895 起对每个文件上传管线);视频走自己的队列。
+    if (kind !== "video-understanding")
       for (const [id, value] of pending)
         if (value.senderId === senderId && value.kind === kind) {
           value.finish({ status: "cancelled" })
@@ -82,7 +84,10 @@ export function createMainUploadService(deps: {
       intent: CloudUploadIntent,
       selection: UploadSelection,
     ): Promise<CloudUploadResult> => {
-      if (!intent || intent.kind !== "code-review") return fail(deps.log, "upload-selection-invalid")
+      if (!isExplicitUploadKind(intent?.kind)) return fail(deps.log, "upload-kind-unsupported")
+      if (intent.input !== undefined && (!intent.input || typeof intent.input !== "object" || Array.isArray(intent.input)))
+        return fail(deps.log, "upload-selection-invalid")
+      const kind = intent.kind
       try {
         const identity = await deps.identity()
         if (!identity) return fail(deps.log, "not-authenticated")
@@ -91,13 +96,13 @@ export function createMainUploadService(deps: {
           id: deps.id,
           classify: deps.classify,
         })
-        const body = createExplicitUploadRequest(snapshot, { autonomy: "pipeline", kind: "code-review", input: {} })
+        const body = createExplicitUploadRequest(snapshot, { autonomy: "pipeline", kind, input: intent.input ?? {} })
         return await admit(
           senderId,
           identity,
           snapshot,
           (current, uploadConsent) => deps.dispatch({ accessToken: current.accessToken, body, uploadConsent }),
-          "code-review",
+          kind,
         )
       } catch (error) {
         return fail(deps.log, error instanceof UploadAdmissionError ? error.code : "upload-selection-invalid")
@@ -166,7 +171,7 @@ export function createMainUploadService(deps: {
         }
       })()
       upload.finish(result)
-      if (upload.kind === "code-review") pending.delete(requestId)
+      if (upload.kind !== "video-understanding") pending.delete(requestId)
       return result
     },
     cancel: (senderId: number, requestId: string): CloudUploadResult => {
@@ -175,7 +180,7 @@ export function createMainUploadService(deps: {
         upload.consumed = true
         upload.cancelled = true
         upload.finish({ status: "cancelled" })
-        if (upload.kind === "code-review") pending.delete(requestId)
+        if (upload.kind !== "video-understanding") pending.delete(requestId)
       }
       return { status: "cancelled" }
     },

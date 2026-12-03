@@ -1,14 +1,21 @@
-import videoSchema from "../vendor/alpha-platform-video-understanding/v1/video-understanding.schema.json"
 import Ajv2020 from "ajv/dist/2020.js"
 import addFormats from "ajv-formats"
+// #1895: two producer pins, one vendor subtree each (alpha-platform.lock.json / alpha-web.lock.json).
 import artifactDescriptorSchema from "../vendor/alpha-platform/contracts/v1/artifact-descriptor.schema.json"
 import wireSchema from "../vendor/alpha-platform/contracts/v1/alpha-wire-contracts.schema.json"
 import limits from "../vendor/alpha-platform/contracts/v1/limits.json"
-// #681 / ADR-039: the model catalog rides its own capability-scoped pin (vendor/alpha-platform-model-catalog),
-// not the V1 bundle. Bumping the catalog generation therefore does not re-pin any other V1 wire.
-// `#1556` / platform#559: V3 (every row carries `display`) plus the BYOK preset catalog, same pin.
-import byokCatalogV2Schema from "../vendor/alpha-platform-model-catalog/contracts/v2/byok-catalog.schema.json"
-import modelCatalogV3Schema from "../vendor/alpha-platform-model-catalog/contracts/v3/model-catalog.schema.json"
+import videoSchema from "../vendor/alpha-platform/contracts/v1/video-understanding.schema.json"
+import byokCatalogV2Schema from "../vendor/alpha-platform/contracts/v2/byok-catalog.schema.json"
+import modelCatalogV3Schema from "../vendor/alpha-platform/contracts/v3/model-catalog.schema.json"
+import modelCatalogV4Schema from "../vendor/alpha-platform/contracts/v4/model-catalog.schema.json"
+import catalogChannelMetadataSchema from "../vendor/alpha-web/contracts/catalog-channels/channel-metadata.v1.schema.json"
+import catalogSnapshotSchema from "../vendor/alpha-web/contracts/catalog-channels/snapshot.v1.schema.json"
+import catalogTrustSchema from "../vendor/alpha-web/contracts/catalog-channels/trust.v1.schema.json"
+import accountSummarySchema from "../vendor/alpha-web/contracts/web-account/account-summary.v1.schema.json"
+import chatArchiveKeywordsSchema from "../vendor/alpha-web/contracts/web-chat-archive/keywords-response.v1.schema.json"
+import chatArchiveTurnRequestSchema from "../vendor/alpha-web/contracts/web-chat-archive/turn-upload-request.v1.schema.json"
+import chatArchiveTurnResponseSchema from "../vendor/alpha-web/contracts/web-chat-archive/turn-upload-response.v1.schema.json"
+import { POSTEL_READ_CONTRACTS, STRICT_CLOSED_CONTRACTS, closeVariantReasoning, postelSchema } from "./contract-tiers"
 import { ContractIncompatibleError, type ContractSurface } from "./error"
 import type { ContractValues, RoutePurpose, TokenClaimsV1, UploadConsentClaimsV1 } from "./types"
 
@@ -16,54 +23,105 @@ export const CODEPUPPY_CONTRACT_VERSION = 1 as const
 export const CONTROL_ENVELOPE_MAX_BYTES = limits.CONTROL_ENVELOPE_MAX_BYTES
 export const NON_STREAMING_PAYLOAD_MAX_BYTES = limits.NON_STREAMING_PAYLOAD_MAX_BYTES
 
-// Ajv compiles schemas with `new Function` (runtime eval). Building the validators
-// eagerly at module load would run that eval the moment this module is imported — fatal
-// in the renderer, whose CSP forbids `unsafe-eval` (a bare import via a shared module used
-// to blank the window with an Uncaught EvalError). Build them lazily on first decode so the
-// import itself never evals; the main process (Node, eval allowed) is unaffected.
-function buildValidators() {
-  const ajv = new Ajv2020({ strict: true, allErrors: true })
+const SCHEMAS = [
+  artifactDescriptorSchema,
+  wireSchema,
+  videoSchema,
+  modelCatalogV3Schema,
+  modelCatalogV4Schema,
+  byokCatalogV2Schema,
+  accountSummarySchema,
+  chatArchiveTurnRequestSchema,
+  chatArchiveTurnResponseSchema,
+  chatArchiveKeywordsSchema,
+  catalogTrustSchema,
+  catalogChannelMetadataSchema,
+  catalogSnapshotSchema,
+]
+
+// Where each contract lives. #681 hard cut: there is no ModelCatalogV1/V2 entry — "the desktop no longer decodes
+// previous generations" is a property of this table, not a claim in a comment.
+const REFS: Record<ContractName, string> = {
+  VideoUnderstandingInputV1: "video-understanding.schema.json#/$defs/VideoUnderstandingInputV1",
+  VideoModelsV1: "video-understanding.schema.json#/$defs/VideoModelsV1",
+  VideoUnderstandingResultV1: "video-understanding.schema.json#/$defs/VideoUnderstandingResultV1",
+  VideoJobResultV1: "video-understanding.schema.json#/$defs/VideoJobResultV1",
+  TokenClaimsV1: "alpha-wire-contracts.schema.json#/$defs/TokenClaimsV1",
+  UploadManifestV1: "alpha-wire-contracts.schema.json#/$defs/UploadManifestV1",
+  LedgerPageV1: "alpha-wire-contracts.schema.json#/$defs/LedgerPageV1",
+  ModelCatalogV3: "model-catalog.schema.json",
+  ModelCatalogV4: "model-catalog.v4.schema.json",
+  // `#1556`: the BYOK preset catalog closes every object, so a document carrying an endpoint / key name /
+  // adapter (`baseURL`, `keyEnv`, `compat`, `npm`) is rejected whole — those stay in ui-mac byok-adapters.ts.
+  ByokCatalogV2: "byok-catalog.v2.schema.json",
+  CloudJobRequestV1: "alpha-wire-contracts.schema.json#/$defs/CloudJobRequestV1",
+  CloudJobAcceptedV1: "alpha-wire-contracts.schema.json#/$defs/CloudJobAcceptedV1",
+  CloudJobStatusV1: "alpha-wire-contracts.schema.json#/$defs/CloudJobStatusV1",
+  CloudJobSseEventV1: "alpha-wire-contracts.schema.json#/$defs/CloudJobSseEventV1",
+  // #400 / platform#255: the server-side decidable cancel outcome; nothing is shown as cancelled without it.
+  CloudJobCancelResultV1: "alpha-wire-contracts.schema.json#/$defs/CloudJobCancelResultV1",
+  ArtifactListV1: "alpha-wire-contracts.schema.json#/$defs/ArtifactListV1",
+  ArtifactDescriptorV1: "artifact-descriptor.schema.json",
+  // #1686 / platform#582: the read-only preflight of a cloud task form (GET /v1/cloud/account-status).
+  AccountStatusV1: "alpha-wire-contracts.schema.json#/$defs/AccountStatusV1",
+  ApiErrorV1: "alpha-wire-contracts.schema.json#/$defs/ApiErrorV1",
+  WebSearchResultV1: "alpha-wire-contracts.schema.json#/$defs/WebSearchResultV1",
+  WebFetchResultV1: "alpha-wire-contracts.schema.json#/$defs/WebFetchResultV1",
+  VisionResultV1: "alpha-wire-contracts.schema.json#/$defs/VisionResultV1",
+  DecideResultV1: "alpha-wire-contracts.schema.json#/$defs/DecideResultV1",
+  AccountSummaryV1: accountSummarySchema.$id,
+  ChatArchiveTurnRequestV1: chatArchiveTurnRequestSchema.$id,
+  ChatArchiveTurnResponseV1: chatArchiveTurnResponseSchema.$id,
+  ChatArchiveKeywordsResponseV1: chatArchiveKeywordsSchema.$id,
+  CatalogTrustV1: catalogTrustSchema.$id,
+  CatalogChannelMetadataV1: catalogChannelMetadataSchema.$id,
+  CatalogSnapshotV1: catalogSnapshotSchema.$id,
+}
+
+/** Every contract this package decodes (the keys of the location table). */
+export const CONTRACT_NAMES = Object.keys(REFS) as ContractName[]
+
+type Validator = ((value: unknown) => boolean) & { errors?: unknown }
+const createAjv = (postel: boolean) => {
+  // The Postel copy rewrites enums as `anyOf` siblings of scalar bounds, which strictTypes would flag; every
+  // other strict-mode check still applies to it.
+  const ajv = new Ajv2020({ strict: true, strictTypes: !postel, allErrors: true })
   addFormats(ajv)
-  ajv.addSchema(artifactDescriptorSchema)
-  ajv.addSchema(wireSchema)
-  ajv.addSchema(videoSchema)
-  ajv.addSchema(modelCatalogV3Schema)
-  ajv.addSchema(byokCatalogV2Schema)
-  return {
-    VideoUnderstandingInputV1: ajv.compile({ $ref: "video-understanding.schema.json#/$defs/VideoUnderstandingInputV1" }),
-    VideoModelsV1: ajv.compile({ $ref: "video-understanding.schema.json#/$defs/VideoModelsV1" }),
-    VideoUnderstandingResultV1: ajv.compile({ $ref: "video-understanding.schema.json#/$defs/VideoUnderstandingResultV1" }),
-    VideoJobResultV1: ajv.compile({ $ref: "video-understanding.schema.json#/$defs/VideoJobResultV1" }),
-    TokenClaimsV1: ajv.compile({ $ref: "alpha-wire-contracts.schema.json#/$defs/TokenClaimsV1" }),
-    UploadManifestV1: ajv.compile({ $ref: "alpha-wire-contracts.schema.json#/$defs/UploadManifestV1" }),
-    LedgerPageV1: ajv.compile({ $ref: "alpha-wire-contracts.schema.json#/$defs/LedgerPageV1" }),
-    // #681 hard cut: there is **no** ModelCatalogV1 validator any more. The V1 bundle still carries the
-    // `$defs/ModelCatalogV1` definition (upstream bytes, untouched), but nothing in this package can
-    // compile it — so "the desktop no longer decodes V1 catalogs" is a mechanical property of this
-    // object, not a claim in a comment. Restoring the old line is the inversion ADR-039 §4 asks for.
-    // `#1556`: the same holds one generation later — V2 is gone, only V3 compiles.
-    ModelCatalogV3: ajv.compile({ $ref: "model-catalog.schema.json" }),
-    // `#1556`: the BYOK preset catalog. Its schema closes every object (`additionalProperties: false`), so a
-    // document carrying an endpoint / key name / adapter (`baseURL`, `keyEnv`, `compat`, `npm`) is rejected
-    // whole here — those stay in the App's built-in adapter table (ui-mac main/byok-adapters.ts).
-    ByokCatalogV2: ajv.compile({ $ref: "byok-catalog.v2.schema.json" }),
-    CloudJobRequestV1: ajv.compile({ $ref: "alpha-wire-contracts.schema.json#/$defs/CloudJobRequestV1" }),
-    CloudJobAcceptedV1: ajv.compile({ $ref: "alpha-wire-contracts.schema.json#/$defs/CloudJobAcceptedV1" }),
-    CloudJobStatusV1: ajv.compile({ $ref: "alpha-wire-contracts.schema.json#/$defs/CloudJobStatusV1" }),
-    // #400 / platform#255: the server-side decidable cancel outcome. The desktop refuses to show
-    // anything as cancelled without decoding this — a bare JSON.parse of the cancel response is
-    // exactly the optimistic-overwrite path the ticket forbids.
-    CloudJobCancelResultV1: ajv.compile({ $ref: "alpha-wire-contracts.schema.json#/$defs/CloudJobCancelResultV1" }),
-    ArtifactListV1: ajv.compile({ $ref: "alpha-wire-contracts.schema.json#/$defs/ArtifactListV1" }),
-    // #1686 / platform#582:云任务表单提交前的只读预检(GET /v1/cloud/account-status)。
-    AccountStatusV1: ajv.compile({ $ref: "alpha-wire-contracts.schema.json#/$defs/AccountStatusV1" }),
-    ArtifactDescriptorV1: ajv.compile({ $ref: "artifact-descriptor.schema.json" }),
+  // The strict tier also closes the open reasoning sub-objects of a model variant (closeVariantReasoning, #1895 R1).
+  for (const schema of SCHEMAS) ajv.addSchema(postel ? postelSchema(schema) : closeVariantReasoning(schema))
+  return ajv
+}
+
+// Ajv compiles schemas with `new Function` (runtime eval). Building the validators eagerly at module load would
+// run that eval the moment this module is imported — fatal in the renderer, whose CSP forbids `unsafe-eval`.
+// Build them lazily on first use so the import itself never evals; the main process is unaffected.
+//
+// `producer` validators compile the strict schemas for every contract (the vendored bytes, with only the variant
+// reasoning sub-objects closed): they are the producer conformance check behind `validateFixture`. `decoders` choose the tier: a POSTEL_READ contract decodes through
+// its opened copy, everything else through the strict schema.
+function buildValidators() {
+  const strict = createAjv(false)
+  const postel = createAjv(true)
+  const producer = {} as Record<ContractName, Validator>
+  const decoders = {} as Record<ContractName, Validator>
+  const postelSet = new Set<string>(POSTEL_READ_CONTRACTS)
+  for (const contract of Object.keys(REFS) as ContractName[]) {
+    producer[contract] = strict.compile({ $ref: REFS[contract] })
+    decoders[contract] = postelSet.has(contract) ? postel.compile({ $ref: REFS[contract] }) : producer[contract]
   }
+  return { producer, decoders }
 }
 
 let _validators: ReturnType<typeof buildValidators> | undefined
 function getValidators() {
   return (_validators ??= buildValidators())
+}
+
+/** Which tier a contract decodes under. Every contract is in exactly one tier (contract-tiers.test.ts). */
+export function contractTier(contract: ContractName): "strict-closed" | "postel-read" {
+  if ((POSTEL_READ_CONTRACTS as readonly string[]).includes(contract)) return "postel-read"
+  if ((STRICT_CLOSED_CONTRACTS as readonly string[]).includes(contract)) return "strict-closed"
+  throw new Error(`contract ${contract} has no tier`)
 }
 
 export type ContractName = keyof ContractValues
@@ -72,15 +130,16 @@ export type ContractName = keyof ContractValues
 // otherwise a rejected V1 catalog would be reported as "expected v1, received 1", which reads as if the
 // producer were fine. Anything not listed here is still generation 1. Always resolved to a defined value
 // (never spread as `undefined`), so the failure record can't silently lose the field.
-const EXPECTED_VERSION: Partial<Record<ContractName, 1 | 3>> = { ModelCatalogV3: 3 }
-const expectedVersionOf = (contract: ContractName): 1 | 2 | 3 => EXPECTED_VERSION[contract] ?? 1
+const EXPECTED_VERSION: Partial<Record<ContractName, 1 | 2 | 3 | 4>> = { ModelCatalogV3: 3, ModelCatalogV4: 4, ByokCatalogV2: 2 }
+const expectedVersionOf = (contract: ContractName): 1 | 2 | 3 | 4 => EXPECTED_VERSION[contract] ?? 1
 
 export function decodeContract<Name extends ContractName>(
   contract: Name,
   value: unknown,
   surface: ContractSurface,
 ): ContractValues[Name] {
-  if (!getValidators()[contract](value)) {
+  contractTier(contract)
+  if (!getValidators().decoders[contract](value)) {
     throw new ContractIncompatibleError({
       surface,
       expected_version: expectedVersionOf(contract),
@@ -184,9 +243,9 @@ export function requireTokenPurpose(token: string, purpose: RoutePurpose): Token
 export function validateFixture(fixture: unknown): boolean {
   if (!fixture || typeof fixture !== "object" || Array.isArray(fixture)) return false
   const record = fixture as { contract?: unknown; expect?: unknown; value?: unknown }
-  const validators = getValidators()
-  if (typeof record.contract !== "string" || !(record.contract in validators)) return false
-  const valid = validators[record.contract as ContractName](record.value)
+  const { producer } = getValidators()
+  if (typeof record.contract !== "string" || !(record.contract in producer)) return false
+  const valid = producer[record.contract as ContractName](record.value)
   return record.expect === "valid" ? valid : record.expect === "invalid" ? !valid : false
 }
 

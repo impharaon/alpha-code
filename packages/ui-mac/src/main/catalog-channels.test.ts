@@ -14,8 +14,8 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import {
-  CHANNEL_BASE_URL,
   catalogVersionLess,
+  channelBaseUrl,
   channelStatePath,
   keyIdOfSpkiDerB64,
   lookupSigningKey,
@@ -42,14 +42,32 @@ import { CATALOG_BASE_URL } from "../shared/catalog-curation"
 const NOW = Date.parse("2026-07-13T12:00:00.000Z")
 const BASE = "https://channels.test/catalog/v2"
 
-test("AC2: catalog base is codepuppy.cn; reverting it must fail this test", () => {
-  expect(CHANNEL_BASE_URL).toBe("https://codepuppy.cn/catalog/v2")
+// AC2 / #1895 E1:频道基址随 web 域走(EndpointRouter),源码里不写主机。prod 默认仍是 codepuppy.cn;
+// web 被覆盖后,频道请求真的发往新的 web。随包快照脚本显式取 prod 注册表的 web。
+test("AC2 / #1895 E1: the channel base follows the web domain, with no host literal in the source", async () => {
+  expect(channelBaseUrl()).toBe("https://codepuppy.cn/catalog/v2")
   expect(CATALOG_BASE_URL).toBe("https://codepuppy.cn/catalog")
+  const saved = process.env.CODEPUPPY_WEB_URL
+  process.env.CODEPUPPY_WEB_URL = "https://web.alt.test"
+  try {
+    expect(channelBaseUrl()).toBe("https://web.alt.test/catalog/v2")
+    const asked: string[] = []
+    const fetchImpl = (async (input: string | URL | Request) => {
+      asked.push(String(input))
+      return new Response("missing", { status: 404 })
+    }) as typeof fetch
+    await refreshChannelCatalog(dir, "stable", { fetchImpl, now: () => NOW, store })
+    expect(asked.length).toBeGreaterThan(0)
+    expect(asked.every((url) => url.startsWith("https://web.alt.test/catalog/v2/"))).toBe(true)
+  } finally {
+    if (saved === undefined) delete process.env.CODEPUPPY_WEB_URL
+    else process.env.CODEPUPPY_WEB_URL = saved
+  }
   const src = fs.readFileSync(path.join(import.meta.dir, "catalog-channels.ts"), "utf8")
-  expect(src).toContain('export const CHANNEL_BASE_URL = "https://codepuppy.cn/catalog/v2"')
-  expect(src).not.toMatch(/CHANNEL_BASE_URL = "https:\/\/alphacodeone\.com/)
+  expect(src).not.toContain("codepuppy.cn")
+  expect(src).not.toContain("alphacodeone")
   const snap = fs.readFileSync(path.join(import.meta.dir, "../../scripts/sync-catalog-snapshot.mjs"), "utf8")
-  expect(snap).toContain("CHANNEL_BASE_URL")
+  expect(snap).toContain("channelBaseUrl(ENVIRONMENTS.environments.prod.direct.web)")
 })
 
 let dir: string

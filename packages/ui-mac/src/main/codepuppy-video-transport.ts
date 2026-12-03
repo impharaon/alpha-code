@@ -8,7 +8,7 @@ import type { CloudDispatchResult } from "../preload/types"
 
 export function videoFits(clip: VideoClip, model: VideoModelsV1["models"][number]) {
   return (
-    model.mimes.includes(clip.mime) &&
+    (model.mimes as readonly string[]).includes(clip.mime) &&
     clip.bytes < model.upload_media_bytes_exclusive &&
     clip.bytes < model.inline_media_bytes_exclusive
   )

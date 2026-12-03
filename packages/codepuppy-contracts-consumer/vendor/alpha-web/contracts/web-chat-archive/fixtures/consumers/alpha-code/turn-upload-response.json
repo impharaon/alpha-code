@@ -1,0 +1,10 @@
+{
+  "kind": "schema",
+  "contract": "codepuppy.web-chat-archive.turn-upload-response.v1",
+  "expect": "valid",
+  "value": {
+    "archived": true,
+    "messages_written": 2,
+    "attachments_written": 1
+  }
+}

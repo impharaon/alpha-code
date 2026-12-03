@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codepuppy.cn/contracts/web-chat-archive/keywords-response.v1.schema.json",
+  "title": "codepuppy.web-chat-archive.keywords-response.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "keywords"
+  ],
+  "properties": {
+    "keywords": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "category_code",
+          "keyword"
+        ],
+        "properties": {
+          "category_code": {
+            "type": "string"
+          },
+          "keyword": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

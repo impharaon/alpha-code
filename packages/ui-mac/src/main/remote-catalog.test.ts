@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import signedSnapshot from "../../resources/catalog-v2/snapshot.json"
-import { CHANNEL_BASE_URL, type SignedCatalogSnapshot, type ChannelDoc } from "./catalog-channels"
+import { channelBaseUrl, type SignedCatalogSnapshot, type ChannelDoc } from "./catalog-channels"
 import { refreshRemoteCatalog, readCachedCatalog } from "./remote-catalog"
 import { registryChannelFor } from "./codepuppy-environment"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
@@ -25,8 +25,8 @@ function producerServer() {
   const channel = JSON.parse(stable.doc.body) as ChannelDoc
   const routes = new Map<string, string>()
   for (const [name, doc] of [["trust", snapshot.trust!], ["snapshot", stable.snapshot!], ["stable", stable.doc], ["advisories", snapshot.advisories!]] as const) {
-    routes.set(`${CHANNEL_BASE_URL}/channels/${name}.json`, doc.body)
-    routes.set(`${CHANNEL_BASE_URL}/channels/${name}.json.sig`, doc.sig)
+    routes.set(`${channelBaseUrl()}/channels/${name}.json`, doc.body)
+    routes.set(`${channelBaseUrl()}/channels/${name}.json.sig`, doc.sig)
   }
   routes.set(channel.target.url, stable.payload.body)
   routes.set(channel.target.sigUrl, stable.payload.sig)

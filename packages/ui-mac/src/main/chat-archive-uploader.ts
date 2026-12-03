@@ -36,6 +36,12 @@ import { classifyArchiveResponse, type ChatArchiveCursorStore } from "./chat-arc
 
 export type ChatArchiveServerInfo = { url: string; username: string | null; password: string | null }
 
+/** 一趟 idle 钉住的凭据:取令牌那一刻的令牌与身份代。这一趟的每一轮、每一次重发都只用它。 */
+export type ArchivePin = { token: string; epoch: number }
+
+/** 发往 web 存档面的那一个 POST。`pin` 交给传输层钉住:换了账号就不发,也不换成新账号的令牌。 */
+export type ArchiveSend = (url: string, init: RequestInit, pin: ArchivePin) => Promise<Response>
+
 export type ChatArchiveLog = {
   info: (message: string, meta?: unknown) => void
   warn: (message: string, meta?: unknown) => void
@@ -48,8 +54,14 @@ export type ChatArchiveUploaderDeps = {
   webBase: () => string
   /** `archive_access_token`;缺席 = 未登录或签发端还没铸 ⇒ 本次不上报,游标不动。 */
   token: () => string | undefined
+  /** 登入/登出才推进的身份代(codepuppy-auth.getAuthIdentityEpoch)。一趟里它一变就停,游标不动。 */
+  identityEpoch: () => number
   cursor: ChatArchiveCursorStore
+  /** 本机引擎的读取(Basic 认证)。缺省 = 全局 fetch。 */
   fetch?: typeof fetch
+  /** 发往 web 存档面的那一个 POST。#1895:生产里经 MainCloudHttpClient(`archive_access`,令牌与身份代钉住)。
+   *  缺省 = `fetch`。分开注入是为了让本机引擎的 Basic 调用结构上不经平台客户端、不带平台 bearer。 */
+  webSend?: ArchiveSend
   sleep?: (ms: number) => Promise<void>
   log?: ChatArchiveLog
   /** 一次 idle 里同一轮最多发几次(含首发)。用完还没结论 ⇒ 不推进,等下一次 idle。 */
@@ -222,7 +234,7 @@ export function createChatArchiveUploader(deps: ChatArchiveUploaderDeps): ChatAr
     return fromEngineV2Messages(collected)
   }
 
-  async function postTurn(turn: ArchiveTurn, token: string): Promise<Response> {
+  async function postTurn(turn: ArchiveTurn, pin: ArchivePin): Promise<Response> {
     const error = archiveTurnLimitError(turn)
     if (error) return Response.json({ error }, { status: 413 })
     const form = new FormData()
@@ -239,21 +251,33 @@ export function createChatArchiveUploader(deps: ChatArchiveUploaderDeps): ChatAr
       )
     })
     const request = new Request(`${deps.webBase().replace(/\/$/, "")}${CODEPUPPY_PATHS.chatArchiveTurns}`, {
-      method: "POST", headers: { authorization: `Bearer ${token}` }, body: form, signal: AbortSignal.timeout(timeoutMs),
+      method: "POST", headers: { authorization: `Bearer ${pin.token}` }, body: form, signal: AbortSignal.timeout(timeoutMs),
     })
     const body = await request.blob()
     if (body.size > ARCHIVE_REQUEST_MAX_BYTES) return Response.json({ error: "request_too_large" }, { status: 413 })
-    return doFetch(request.url, { method: request.method, headers: request.headers, body, signal: request.signal })
+    const init: RequestInit = { method: request.method, headers: request.headers, body, signal: request.signal }
+    return deps.webSend ? deps.webSend(request.url, init, pin) : doFetch(request.url, init)
   }
 
   /** 一轮的完整处置。返回 true = 可以推进游标(存下了,或被终态拒了)。 */
-  async function deliver(turn: ArchiveTurn, token: string, sessionId: string): Promise<boolean> {
+  /** 取令牌之后换了账号:这一趟就此停下,游标不动 —— 这一轮留给它自己账号的下一次 idle(R1 审计 Major 1)。 */
+  function identityMoved(pin: ArchivePin, sessionId: string, turn: ArchiveTurn): boolean {
+    if (deps.identityEpoch() === pin.epoch) return false
+    log.warn("chat-archive: account changed during upload (cursor holds)", { sessionId, messageId: turn.assistantMessageId })
+    return true
+  }
+
+  async function deliver(turn: ArchiveTurn, pin: ArchivePin, sessionId: string): Promise<boolean> {
     const providerId = turn.body.messages[1]?.provider_id ?? ""
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      // 每一次发送(含退避之后的重发)之前都比对:一轮绝不以别的账号的 bearer 出门。
+      if (identityMoved(pin, sessionId, turn)) return false
       let response: Response
       try {
-        response = await postTurn(turn, token)
+        response = await postTurn(turn, pin)
       } catch (error) {
+        // 传输层因身份变化拒发(not-authenticated)也落在这里:不当作网络错退避重试。
+        if (identityMoved(pin, sessionId, turn)) return false
         // 网络错/超时:可重试,游标不动。
         log.warn("chat-archive: upload failed (network)", { sessionId, attempt, error })
         if (attempt === maxAttempts) return false
@@ -313,8 +337,11 @@ export function createChatArchiveUploader(deps: ChatArchiveUploaderDeps): ChatAr
   async function runIdle(sessionId: string, directory?: string): Promise<void> {
     // 令牌缺席 = 未登录 / 签发端还没铸 / **已过期**(codepuppy-auth 的 getArchiveAccessToken 把过期
     // 当缺席)。三种都不上报、游标不动,等下一次 idle。
+    // 先取身份代、再取令牌:两次读之间换了账号,钉住的身份代就已经过期,第一次发送前就会停下。
+    const epoch = deps.identityEpoch()
     const token = deps.token()
     if (!token) return
+    const pin: ArchivePin = { token, epoch }
     const archivable = await isArchivableSession(sessionId, directory)
     if (archivable !== true) {
       log.info("chat-archive: session not archivable", {
@@ -337,7 +364,7 @@ export function createChatArchiveUploader(deps: ChatArchiveUploaderDeps): ChatAr
     })
     for (const entry of skipped) log.info("chat-archive: message skipped", { sessionId, ...entry })
     for (const turn of turns) {
-      const advance = await deliver(turn, token, sessionId)
+      const advance = await deliver(turn, pin, sessionId)
       // 一轮没拿到结论就停:后面的轮次即使成功也不能让游标跨过这一轮。
       if (!advance) return
       deps.cursor.advance(sessionId, turn.assistantMessageId)

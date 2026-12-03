@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codepuppy.cn/contracts/web-chat-archive/turn-upload-response.v1.schema.json",
+  "title": "codepuppy.web-chat-archive.turn-upload-response.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "archived",
+    "messages_written",
+    "attachments_written"
+  ],
+  "properties": {
+    "archived": {
+      "const": true
+    },
+    "messages_written": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2
+    },
+    "attachments_written": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 8
+    }
+  }
+}

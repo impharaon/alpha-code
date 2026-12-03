@@ -101,6 +101,9 @@ export const PLUGIN_TOOL_NAMES: ReadonlyArray<readonly [string, string]> = [
   ["alpha_echo", "codepuppy_echo"],
   ["alpha_ping", "codepuppy_ping"],
 ]
+/** 已退役的第一方插件工具:新名不再有现行权威(`TOOL_TEXT` 里没有它),但历史会话里的调用仍按上面的映射改名显示。
+ *  `codepuppy_register` 于 #1895 单元三退役。 */
+export const RETIRED_PLUGIN_TOOL_NAMES: ReadonlySet<string> = new Set(["codepuppy_register"])
 export const BUNDLED_PLUGIN_TOOL_NAMES: ReadonlyArray<readonly [string, string]> = [
   ["hub_search", "codepuppy_hub_search"],
   ["hub_install", "codepuppy_hub_install"],

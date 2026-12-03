@@ -29,7 +29,7 @@ const bundled = (await import("./codepuppy-models.json")).default.byokCatalog as
 
 const PRODUCER = join(
   import.meta.dir,
-  "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts/v2/fixtures/producer/byok-catalog.json",
+  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/fixtures/producer/byok-catalog.json",
 )
 /** 上游 producer 文档,版本抬到随包首启引导之上(否则规则 2 先拦住,测不到后面几条)。 */
 const doc = (mutate?: (value: any) => void): any => {
@@ -79,7 +79,7 @@ describe("`#1556` AC2:采纳规则 1–5", () => {
   test("规则 3:provider 不在 App 适配器表 ⇒ 只跳过那一个 provider,其余照常采纳", () => {
     const result = adopt(
       doc((value) =>
-        value.providers.splice(1, 0, { id: "openai", name: "OpenAI", brand: "openai", preset: true, models: [{ id: "gpt-9", name: "GPT-9", image_input: true }] }),
+        value.providers.splice(1, 0, { id: "openai", name: "OpenAI", brand: "openai", preset: true, models: [{ id: "gpt-9", name: "GPT-9", image_input: true, max_output_tokens: 8192, context_window: 128000 }] }),
       ),
     )
     expect(result.kind).toBe("adopted")
@@ -109,7 +109,7 @@ describe("`#1556` AC2:采纳规则 1–5", () => {
     expect(downloadedByokCatalog(tie).source).toBe("bundled")
 
     const newer = userData()
-    const remote = doc((value) => value.providers[4].models.push({ id: "kimi-k9", name: "Kimi K9", image_input: true }))
+    const remote = doc((value) => value.providers[4].models.push({ id: "kimi-k9", name: "Kimi K9", image_input: true, max_output_tokens: 8192, context_window: 128000 }))
     expect(writeByokCatalogLkg(newer, remote)).toBe(true)
     expect(downloadedByokCatalog(newer)).toEqual({ byok: remote, source: "remote" })
     pinAppliedCatalog(newer, 3)

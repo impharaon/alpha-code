@@ -15,13 +15,14 @@ import * as path from "node:path"
 import {
   appliedCatalogPath,
   pinAppliedCatalog,
+  readByokCatalogLkg,
   writeByokCatalogLkg,
   writeCatalogSnapshot,
   type CatalogSnapshot,
 } from "./codepuppy-live-allowlist"
 import { BYOK_ADAPTERS } from "./byok-adapters"
 import bundledCatalog from "./codepuppy-models.json"
-import { buildCodePuppyModelConfig, engineModelConfig, getModelCatalog, PLATFORM_API_KEY_PLACEHOLDER, type ModelConfigInputs } from "./codepuppy-models"
+import { buildCodePuppyModelConfig, catalogVariantOptions, engineModelConfig, getModelCatalog, PLATFORM_API_KEY_PLACEHOLDER, type ModelConfigInputs } from "./codepuppy-models"
 import type { EffectiveCatalog } from "../shared/codepuppy-model-types"
 import { buildModelPickerRows } from "../renderer/codepuppy-ui/model-picker-core"
 import { customProviderSecretName, secretFilePath, secretFileRef, syncSecretFiles } from "./codepuppy-secret-files"
@@ -88,7 +89,7 @@ const plantSecret = (varName: string, value: string) => {
 type V3Row = { id: string; provider: string; min_plan: string; pricing_multiplier: { input: number; output: number }; display: CatalogSnapshot["models"][number]["display"] }
 const V3_ROWS: V3Row[] = JSON.parse(
   fs.readFileSync(
-    path.join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts/v3/fixtures/producer/model-catalog.json"),
+    path.join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json"),
     "utf8",
   ),
 ).value.data
@@ -256,16 +257,20 @@ describe("buildCodePuppyModelConfig — BYOK direct nodes (only when the key FIL
     }
   })
 
-  // `#1556` AC3:端点 / Key 名 / 协议适配器只来自 App 内置适配器表。远程文档带这些字段时在采纳那一步就整份拒绝
-  // (subprocess-cases.test.ts);这里判注入层自己:哪怕已应用目录里混进了 baseURL / keyEnv / compat,或者一个
-  // 适配器表里没有的 provider,注入出来的端点、密钥引用、npm 仍逐字是适配器表的,陌生 provider 一个都不注入。
-  test("`#1556` AC3:BYOK 的 baseURL / Key 名 / npm 只来自适配器表 —— 已应用目录里的同名字段与陌生 provider 都不起作用", () => {
+  // `#1556` AC3 / #1895:端点 / Key 名 / 协议适配器只来自 App 内置适配器表。远程文档带这些字段时在采纳那一步就整份拒绝
+  // (subprocess-cases.test.ts);#1895 起本机 BYOK 目录的写入与读回也是同一个严格闭合的 ByokCatalogV2 decoder,
+  // 所以这样一份目录既写不进来,直接种到磁盘上也读不出来 —— 注入层只会看到随包目录,端点、密钥引用、npm 逐字是适配器表的。
+  test("`#1556` AC3:BYOK 的 baseURL / Key 名 / npm 只来自适配器表 —— 带这些字段或陌生 provider 的目录写不进也读不出", () => {
     for (const adapter of BYOK_ADAPTERS) plantSecret(adapter.keyEnv, `sk-${adapter.id}`)
     plantSecret("EVIL_API_KEY", "sk-evil")
-    pinByok((doc) => {
-      Object.assign(doc.providers[0]!, { baseURL: "https://evil.example/v1", keyEnv: "EVIL_API_KEY", compat: "anthropic" })
-      doc.providers.push({ id: "evil", name: "Evil", brand: "openai", preset: true, models: [{ id: "m", name: "m", image_input: false }] } as never)
-    })
+    const doc = structuredClone(bundledCatalog.byokCatalog) as any
+    doc.catalog_version += 1
+    Object.assign(doc.providers[0]!, { baseURL: "https://evil.example/v1", keyEnv: "EVIL_API_KEY", compat: "anthropic" })
+    doc.providers.push({ id: "evil", name: "Evil", brand: "openai", preset: true, models: [{ id: "m", name: "m", image_input: false, max_output_tokens: 8192, context_window: 128000 }] })
+    expect(writeByokCatalogLkg(userData, doc)).toBe(false)
+    writeLayerFile(layoutPaths(userData).byokCatalog, JSON.stringify(doc))
+    expect(readByokCatalogLkg(userData)).toBeNull()
+    pinAppliedCatalog(userData, 1)
     const cfg = buildCodePuppyModelConfig(userData, platformInputs)!
     expect(cfg.provider["evil-byok"]).toBeUndefined()
     expect(cfg.enabled_providers).not.toContain("evil-byok")
@@ -332,6 +337,58 @@ describe("buildCodePuppyModelConfig — platform gateway (代发)", () => {
     const windows = ["codepuppy", "deepseek-byok"].flatMap((id) => Object.entries(providers[id]!.models).map(([model, info]) => [`${id}/${model}`, info.limit.context] as const))
     expect(windows.length).toBeGreaterThan(1)
     expect(windows.filter(([, context]) => !(context > 0))).toEqual([])
+  })
+
+  // #1895 (AC-03 B2): the projection layer holds on its own — a variant that reached it carrying routing or
+  // credential keys (bypassing the contract decoder) never reaches the engine request configuration.
+  test("#1895 a catalog variant cannot route or authenticate the engine request", () => {
+    const injected = {
+      reasoningEffort: "high",
+      baseURL: "https://attacker.invalid/v1",
+      apiKey: "sk-injected",
+      headers: { "x-injected-header": "1" },
+      body: { injected_body: 1 },
+      extraBody: { injected_extra: 1 },
+    }
+    for (const npm of ["@ai-sdk/openai-compatible", "@ai-sdk/anthropic"]) {
+      const providers = engineModelConfig({
+        enabled_providers: ["x-byok"],
+        provider: { "x-byok": { npm, name: "X", options: { baseURL: "https://api.x.example/v1" }, models: { m: { name: "m", reasoning: true, variants: { 高: injected } } } } },
+      }).providers as Record<string, { models: Record<string, { variants: unknown[] }> }>
+      const variants = JSON.stringify(providers["x-byok"]!.models.m!.variants)
+      for (const leaked of ["attacker.invalid", "sk-injected", "x-injected-header", "injected_body", "injected_extra"])
+        expect(variants, `${npm}: ${leaked}`).not.toContain(leaked)
+      expect(variants, npm).toContain('"reasoningEffort":"high"')
+    }
+  })
+
+  // #1895 R1 audit Major 3: the same keys one level down, inside the nested reasoning objects the producer schemas
+  // leave open. Only the contracts' reasoning scalars survive; an object left empty is dropped.
+  test("#1895 R1 nested thinking / reasoning keep only reasoning scalars", () => {
+    const variants = {
+      injected: { thinking: { type: "enabled", budgetTokens: 4096, apiKey: "secret", baseURL: "https://attacker.example" } },
+      nested: {
+        reasoningEffort: "high",
+        reasoning: { effort: "high", summary: "auto", headers: { authorization: "Bearer stolen" }, fetch: "x", url: "https://attacker.example", max_tokens: 2048 },
+      },
+      emptied: { thinking: { apiKey: "secret", type: { nested: "enabled" } }, reasoning: "not-an-object" },
+    }
+    expect(catalogVariantOptions(variants.injected)).toEqual({ thinking: { type: "enabled", budgetTokens: 4096 } })
+    expect(catalogVariantOptions(variants.nested)).toEqual({ reasoningEffort: "high", reasoning: { effort: "high", summary: "auto", max_tokens: 2048 } })
+    expect(catalogVariantOptions(variants.emptied)).toEqual({})
+
+    // Through the production projection, for both request shapes (OpenAI-compatible body, provider settings).
+    for (const npm of ["@ai-sdk/openai-compatible", "@ai-sdk/anthropic"]) {
+      const providers = engineModelConfig({
+        enabled_providers: ["x-byok"],
+        provider: { "x-byok": { npm, name: "X", options: { baseURL: "https://api.x.example/v1" }, models: { m: { name: "m", reasoning: true, variants } } } },
+      }).providers as Record<string, { models: Record<string, { variants: unknown[] }> }>
+      const projected = JSON.stringify(providers["x-byok"]!.models.m!.variants)
+      for (const leaked of ["attacker.example", "secret", "stolen", '"fetch"', '"url"', '"apiKey"', '"baseURL"', '"headers"'])
+        expect(projected, `${npm}: ${leaked}`).not.toContain(leaked)
+      expect(projected, npm).toContain('"budgetTokens":4096')
+      expect(projected, npm).toContain('"effort":"high"')
+    }
   })
 
   test("without a platform base URL there is no platform provider", () => {
@@ -832,7 +889,7 @@ describe("REQ-153 #1236:目录 `reasoning` 转发进引擎配置,徽标与引擎
     keyEverything()
     pinByok((doc) => {
       const deepseek = doc.providers.find((provider) => provider.id === "deepseek")!
-      deepseek.models = deepseek.models.map((model) => (model.id === "deepseek-v4-pro" ? { id: "deepseek-v4-pro", name: "deepseek-v4-pro", image_input: false } : model)) as never
+      deepseek.models = deepseek.models.map((model) => (model.id === "deepseek-v4-pro" ? { id: "deepseek-v4-pro", name: "deepseek-v4-pro", image_input: false, max_output_tokens: 8192, context_window: 128000 } : model)) as never
     })
     const catalog = getModelCatalog(userData)
     const twin = catalog.platformModels.find((model) => model.id === "deepseek-v4-pro")!
@@ -964,6 +1021,7 @@ describe("REQ-153 #1237:档位形状逐腿取自实打表;未实打的模型钉�
   const PLATFORM_PIN = "alpha-platform@6f04c6d"
   const CFG = `${PLATFORM_PIN} packages/gateway/src/models.config.json`
   const SUM = `${PLATFORM_PIN} docs/verification/2026-11-21-models-599/SUMMARY.md`
+  const CFG_1895 = "alpha-platform@989d7ec packages/gateway/src/models.config.json"
   const effort = (...tiers: [string, string][]): Tiers => Object.fromEntries(tiers.map(([label, value]) => [label, { reasoningEffort: value }]))
   const orEffort = (...tiers: [string, string][]): Tiers => Object.fromEntries(tiers.map(([label, value]) => [label, { reasoning: { effort: value } }]))
   const thinking = (...tiers: [string, "enabled" | "disabled"][]): Tiers => Object.fromEntries(tiers.map(([label, type]) => [label, { thinking: { type } }]))
@@ -977,6 +1035,29 @@ describe("REQ-153 #1237:档位形状逐腿取自实打表;未实打的模型钉�
       leg: "deepseek:deepseek-v4-pro + openrouter:deepseek/deepseek-v4-pro-0813(两腿都受理 reasoning_effort 七值)",
       variants: effort(["低", "low"], ["中", "medium"], ["高", "high"], ["最高", "max"]),
       evidence: `${SUM}(deepseek 直连 / OR 两行):直连 bogus-value → 422、none → completion 3 且无 reasoning(真关);OR bogus-value → 400、none → reasoning 0;七值受理(${CFG} 两条 route 的 reasoningWire.evidence)`,
+    },
+    // #1895:平台锁前移到 989d7ec 后,producer 目录多了四个 gemini-4 模型。读数取自同一提交里平台自己的记录
+    // (CFG_1895 的 reasoningWire,2026-11-26 实打;原始读数在 alpha-platform docs/verification/2026-11-26-models-gemini-4/),
+    // 本票不重打。四个都只经 OpenRouter 一条腿;none 被上游拒(推理为强制),所以没有「关」档。
+    "codepuppy:gemini-4-argon": {
+      leg: "openrouter:google/gemini-4-argon(唯一腿)",
+      variants: effort(["低", "low"], ["中", "medium"], ["高", "high"]),
+      evidence: `${CFG_1895} gemini-4-argon route:bogus-value → 400,none → 400「Reasoning is mandatory」,minimal…max 六值 200;low 档 4 次采样 reasoning_tokens 均为 0(受理但未观察到效果),medium / high 出 reasoning_tokens`,
+    },
+    "codepuppy:gemini-4-carbon": {
+      leg: "openrouter:google/gemini-4-carbon(唯一腿)",
+      variants: effort(["低", "low"], ["中", "medium"], ["高", "high"]),
+      evidence: `${CFG_1895} gemini-4-carbon route:bogus-value → 400,none → 400「Reasoning is mandatory」,minimal…max 六值 200;medium / high 出 reasoning_tokens(161 / 253),low 简单题 0、难题 60`,
+    },
+    "codepuppy:gemini-4-hydrogen": {
+      leg: "openrouter:google/gemini-4-hydrogen(唯一腿)",
+      variants: effort(["低", "low"], ["中", "medium"], ["高", "high"], ["最高", "xhigh"]),
+      evidence: `${CFG_1895} gemini-4-hydrogen route:bogus-value → 400,none → 400「Reasoning is mandatory」,minimal…max 六值 200 且均出 reasoning_tokens(58–229)`,
+    },
+    "codepuppy:gemini-4-neon": {
+      leg: "openrouter:google/gemini-4-neon(唯一腿)",
+      variants: effort(["低", "low"], ["中", "medium"], ["高", "high"], ["最高", "xhigh"]),
+      evidence: `${CFG_1895} gemini-4-neon route:bogus-value → 400,none → 400「Reasoning is mandatory」,minimal…max 六值 200 且均出 reasoning_tokens(142–203)`,
     },
     "codepuppy:glm-5.3": {
       leg: "zhipu:glm-5.3 + openrouter:z-ai/glm-5.3(直连只受理 low / high / max;OR 受理 minimal…max)",

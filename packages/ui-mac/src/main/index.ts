@@ -133,16 +133,22 @@ import { reconcilePreinstalledPackages } from "./first-party-reconcile"
 import { readPreinstallSeed, seedPackageFiles } from "./first-party-seed"
 import { resourcesRoot } from "./runtime-resources"
 import { runGlobalEcosystemGate } from "./ecosystem-gate"
-import { enableProxy, applyAuthEnv, ensureFreshToken, getAuthRenewalTiming, getAuthState, getTokenGeneration, initAuthEnv, isStoredTokenExpired, logout as authLogout, getArchiveAccessToken, getAuthIdentityTag, markTokenGenerationApplied, probeStoredAuthDecryption, setAuthDeps, setAuthMode, startAuth } from "./codepuppy-auth"
+import { enableProxy, applyAuthEnv, ensureFreshToken, getAuthRenewalTiming, getAuthState, getTokenGeneration, initAuthEnv, isStoredTokenExpired, logout as authLogout, getArchiveAccessToken, getAuthIdentityEpoch, getAuthIdentityTag, markTokenGenerationApplied, probeStoredAuthDecryption, setAuthDeps, setAuthMode, startAuth } from "./codepuppy-auth"
 import { resetWalletSession } from "./wallet-window"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
 import { createChatArchiveUploader } from "./chat-archive-uploader"
+import { archiveFetch, archiveSend, catalogChannelFetch } from "./main-cloud-http"
+import { setCatalogChannelDefaultFetch } from "./catalog-channels"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
 import { registerModerationIpcHandlers } from "./moderation-ipc"
 import { errorOutcome, initStartupTimeline, markStartupTimeline } from "./startup-timeline"
 import { awaitBootRenewalGrace, createAuthRenewalScheduler } from "./auth-renewal"
 import { createSidecarRespawnReadiness, armRespawnGenerationTerminal, createSidecarRespawnQueue, planUnhealthyForkRetry, type SidecarRespawnTrigger, createDeferredRespawn } from "./sidecar-lifecycle"
 import { armBootGenerationTerminal, createSidecarGenerationState, type SidecarGenerationState } from "./sidecar-generation"
+
+// #1895 R1:插件目录的默认传输经 MainCloudHttpClient(`none` 域)。装在模块求值时 —— 早于任何 refreshRemoteCatalog
+// (启动预热、定制中心各 IPC);catalog-channels 不引入 main-cloud-http,没装就具名失败。
+setCatalogChannelDefaultFetch(catalogChannelFetch)
 
 // Electron 应用名 = macOS 钥匙串 safeStorage 条目名的来源(`<应用名> Safe Storage` / `<应用名> Key`)。
 // 存量条目由 keychain-name-migration.ts 从旧名改到这里的名字(#1571);dev 不迁移。
@@ -1137,6 +1143,10 @@ const main = Effect.gen(function* () {
     awaitServer: () => Effect.runPromise(Deferred.await(serverReady)),
     webBase: () => resolveEndpoints().web,
     token: () => getArchiveAccessToken(),
+    identityEpoch: () => getAuthIdentityEpoch(),
+    // #1895:发往 web 的存档 POST 经 MainCloudHttpClient,令牌与身份代钉在这一趟取令牌的那一刻;
+    // 本机引擎的读取仍是裸 fetch(Basic 认证)。
+    webSend: archiveSend,
     cursor: openChatArchiveCursor({
       userDataPath: app.getPath("userData"),
       // 换账号即把 enabled_at 重铸成「当下」:owner 的「不回填」按账号各算一次,否则 A 登出后
@@ -1156,6 +1166,7 @@ const main = Effect.gen(function* () {
   initModerationKeywords({
     webBase: () => resolveEndpoints().web,
     token: () => getArchiveAccessToken(),
+    fetch: archiveFetch,
     log: {
       info: (message, meta) => logger.info(message, meta),
       warn: (message, meta) => logger.warn(message, meta),

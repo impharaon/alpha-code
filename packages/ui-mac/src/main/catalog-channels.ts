@@ -3,6 +3,7 @@ import type { PackagesStore } from "./packages-store/index"
 import { channelRollbackError, channelVerification, recordChannelVerification, type ChannelVerification } from "./packages-store/channel-state"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
+import { resolveEndpoints } from "./codepuppy-endpoints"
 // catalog-channels — signed channel metadata 消费端验证机器(REQ-101 A 侧,issue #193;#314 snapshot)。
 //
 // 合同:alpha-web `contracts/catalog-channels/CONTRACT.md` @ 6a11567(§4 拒绝矩阵 R1–R13,§5 校验顺序)。
@@ -32,7 +33,8 @@ import { createHash, createPublicKey, verify as edVerify } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
 
-export const CHANNEL_BASE_URL = "https://codepuppy.cn/catalog/v2"
+/** #1895:目录频道基址随 web 域走(EndpointRouter),不写死主机 —— 换环境时频道跟着换。 */
+export const channelBaseUrl = (web: string = resolveEndpoints().web) => `${web.replace(/\/+$/, "")}/catalog/v2`
 /** 桌面端内置信任根(与目录发布方的验签公钥同源;spki der base64)。 */
 export const BUILTIN_CATALOG_PUBKEY_B64 = "MCowBQYDK2VwAyEAqBBmG0mbZ3tZF7Vt8VEWhgm1RQdF2boFU5uUTSmsgHI="
 
@@ -111,6 +113,7 @@ export type AdvisoriesDoc = {
 export type FailureClass = "availability" | "security"
 
 export type ChannelClientDeps = {
+  /** 缺省 = setCatalogChannelDefaultFetch 装上的传输(main 里是 MainCloudHttpClient 的 `none` 域);没装 = 具名失败。 */
   fetchImpl?: typeof fetch
   /** epoch ms(测试注入;默认 Date.now)。 */
   now?: () => number
@@ -788,6 +791,22 @@ export class FetchFailure extends Error {
 }
 export const failureClassOf = (e: unknown): FailureClass => (e instanceof FetchFailure ? e.reasonClass : "availability")
 
+// 生产默认传输(#1895 R1 审计 Major 2):main 的合成根(index.ts)在任何刷新之前装上 main-cloud-http 的
+// catalogChannelFetch —— 经 main 进程唯一的云端发送咽喉,`none` 域:每个请求带 `x-request-id`,结构上不带 authorization。
+// 本模块对 main-cloud-http 零引入(静态、动态都没有):它接 codepuppy-auth / electron,而本模块也被发布脚本
+// (release-prep / sync-catalog-snapshot,它们自带 fetchImpl)直接加载。没装就调用 = 具名失败(按 availability
+// 落回已验缓存),不悄悄退回裸 fetch。
+let defaultChannelFetch: typeof fetch | undefined
+export function setCatalogChannelDefaultFetch(fetchImpl: typeof fetch): void {
+  defaultChannelFetch = fetchImpl
+}
+const channelDefaultFetch = ((input: string | URL | Request, init?: RequestInit) => {
+  if (!defaultChannelFetch) {
+    return Promise.reject(new Error("catalog channel transport not installed (setCatalogChannelDefaultFetch); pass fetchImpl outside the main process"))
+  }
+  return defaultChannelFetch(input, init)
+}) as typeof fetch
+
 async function fetchBytes(fetchImpl: typeof fetch, url: string, maxBytes: number): Promise<Buffer> {
   const ctl = new AbortController()
   const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS)
@@ -838,9 +857,9 @@ export async function refreshChannelCatalog(
   const verification = (document: string, doc: { sequence: number; expires: string }, body: Buffer, target?: ChannelTarget) =>
     channelVerification(document, { ...doc, ...(target ? { target } : {}) }, body, (deps.now ?? Date.now)())
   const rollback = (candidate: ChannelVerification) => store.read(db => channelRollbackError(db, candidate))
-  const fetchImpl = deps.fetchImpl ?? fetch
+  const fetchImpl = deps.fetchImpl ?? channelDefaultFetch
   const nowMs = (deps.now ?? Date.now)()
-  const baseUrl = (deps.baseUrl ?? CHANNEL_BASE_URL).replace(/\/+$/, "")
+  const baseUrl = (deps.baseUrl ?? channelBaseUrl()).replace(/\/+$/, "")
   const builtinKeyB64 = deps.builtinKeyB64 ?? BUILTIN_CATALOG_PUBKEY_B64
   const builtin = { keyId: keyIdOfSpkiDerB64(builtinKeyB64), publicKey: builtinKeyB64 }
   const loud = (msg: string) => console.error(`[catalog-channels] ${channel}: ${msg}`)

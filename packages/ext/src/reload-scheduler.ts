@@ -2,7 +2,7 @@
 //
 // 一个引擎进程一份(`#1665` I2:OpenCode 2 给每个 Location 各求值一次 ext 模块,所以它挂在 plugin.ts 的进程级单例上,
 // 不靠模块缓存)。三类来源都进同一个队列:
-//   ① codepuppy_reload / codepuppy_register(进程内,无 generation,不向 main 报告);
+//   ① codepuppy_reload(进程内,无 generation,不向 main 报告);
 //   ② main 经 parentPort 发来的 `codepuppy.reload.request`(定制中心按钮、安装体、信任门 / 外部导入,带 generation);
 //   ③ 用户在定制中心点「现在重载」= ② 带 `force`。
 //

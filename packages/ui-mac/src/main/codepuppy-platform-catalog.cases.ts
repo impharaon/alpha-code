@@ -81,13 +81,13 @@ const BUNDLED_BYOK_VERSION = (await import("./codepuppy-models.json")).default.b
 // 会得到假红,而最可能的错误反应是「放松 decoder 让它绿」—— 那会亲手拆掉刚建的闸。
 const PRODUCER_FIXTURE = join(
   import.meta.dir,
-  "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts/v3/fixtures/producer/model-catalog.json",
+  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json",
 )
 const catalogV3 = (): any => structuredClone(JSON.parse(readFileSync(PRODUCER_FIXTURE, "utf8")).value)
 // 上一代(V2)wire 同样取自**上游发布的 negative fixture**,不手写替身(同为包装对象,取 `.value`)。
 const INVALID_V2_SHAPED = join(
   import.meta.dir,
-  "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts/v3/fixtures/invalid/v2-shaped-catalog.json",
+  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/invalid/v2-shaped-catalog.json",
 )
 const catalogV2 = (): any => structuredClone(JSON.parse(readFileSync(INVALID_V2_SHAPED, "utf8")).value)
 const stubFetch = (body: unknown) => {
@@ -310,7 +310,7 @@ describe("#681:fetch → LKG → 投影 全程只认 ModelCatalogV3", () => {
 
     expect(readFileSync(liveAllowlistPath(userData)).equals(before)).toBe(true)
     pinAppliedCatalog(userData, 1) // `#1555`:picker 读 fork 前钉住的已应用目录;这里模拟那次 fork
-    expect(getEffectiveCatalog(userData).platformModels.length).toBe(17)
+    expect(getEffectiveCatalog(userData).platformModels.length).toBe(catalogV3().data.length)
   })
 })
 // ── ac#962:gateway 嵌套信封的分类码要穿过**生产接线**,不只是纯函数 ───────────────────────
@@ -361,7 +361,7 @@ describe("`#1555` AC5:picker 与引擎读同一份已应用目录", () => {
 
     pinAppliedCatalog(userData, 2) // 下一次引擎换代
     const after = getEffectiveCatalog(userData)
-    expect(after.platformModels).toHaveLength(17)
+    expect(after.platformModels).toHaveLength(catalogV3().data.length)
     expect(after.applied).toEqual(after.downloaded)
   })
 })

@@ -1,0 +1,134 @@
+{
+  "repo": "impharaon/alpha-web",
+  "commit": "c57db7a2eb79ab4fd3033c8bebb840a3131e7bc1",
+  "files": [
+    {
+      "path": "contracts/web-identity/fixtures/consumers/alpha-code/endpoint-discovery.json",
+      "sha256": "ca909496e5bc867e8f1bd8ceaec3c666728579e0104897d8e644ba22eda6a415"
+    },
+    {
+      "path": "contracts/web-account/fixtures/consumers/alpha-code/account-summary.json",
+      "sha256": "a683b316c487791cc781526250abf3dd1e5e2c75c2651f76a2a5744bcc3ba806"
+    },
+    {
+      "path": "contracts/web-account/account-summary.v1.schema.json",
+      "sha256": "77c5deca7bbc870d8dc99e1997c9e0fd8cacf6013e774d6c32aab8e2cf51b598"
+    },
+    {
+      "path": "contracts/web-account/testvectors/vectors.json",
+      "sha256": "90142d5005eea49cbcb374619ec6c92bc7f593abd5c0803f9adc4066b167af36"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.active.valid.json",
+      "sha256": "5bd1c0dd0c9bde6ddd3bffb6b5208f910880498d45555de1c2177c24ac0d4b22"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.none.valid.json",
+      "sha256": "d4569958b439b55dddff41316b235fb10d3f47bd8058b621336e253529327f63"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.in-debt.valid.json",
+      "sha256": "dfa652268583af52749c172356293841de1dd53f26249c4a370418bf1fcffcb0"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.small-credit.valid.json",
+      "sha256": "63fc8d43a23376d6295d671580827902ad22a36a5da54f36e89416629a9aec81"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.future-version.json",
+      "sha256": "cfa5aaaba8831bef0bf9999b4324d273dd83287a98e907e2102233984ac5e8dd"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.unknown-key.json",
+      "sha256": "b52bb678f0226da52143b65eb8ca584e96eef3dc7d3f5a3db4fd4b3d761bdda5"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.nested-unknown-key.json",
+      "sha256": "8ee43ad932facbae7a68bbc6b01a12dba69c6fd8889840951df64291a4613064"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.string-balance.json",
+      "sha256": "ce108323cf931470a9e5161a4665228c71aed86d55d0f10d7a195a322ca0a34e"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.fractional-balance.json",
+      "sha256": "1503847e3485b9387ceeca84b0fb708735427b4cbb1e960ac656f67c25602047"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.null-balance.json",
+      "sha256": "e52dc7f3277dfa89bdd2d48368ae19ad867aa86dce71e6fe60a3aa7fdbc28726"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.fractional-usage.json",
+      "sha256": "5ad37e891c231d66c49abf061c3dba50af305ce381964b180d958dd0d40c2be3"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.status-mismatch.json",
+      "sha256": "c095be823ac239ec8f4d2e10824092b56a3409fb901098709ac32e8fc0e81027"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.dev-bypass-status.json",
+      "sha256": "56fa113fdcd4ce48e47053aa9b7c17973aaaee0429cbc89fffb0c96efc0e21ce"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.null-renews-at.json",
+      "sha256": "2d5ecc8f014119e321a6099bd343af4fe705168f44d11119802a65a7e4aad10a"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.bad-date.json",
+      "sha256": "f9cfb901e7e6480a119ad1663ae3446f6c5d391885e6b27a5918b1c0c52db25e"
+    },
+    {
+      "path": "contracts/web-account/testvectors/account-summary.wrong-schema-id.json",
+      "sha256": "0909dc998c6e9b3aa9b77b3c2a1706f5f2e58a7340f58c364b474b5182eb4e67"
+    },
+    {
+      "path": "contracts/web-chat-archive/turn-upload-request.v1.schema.json",
+      "sha256": "942f418e7b55f4da608c584675ddcc7cff6592e95f51e70dd531eab16af7ad9f"
+    },
+    {
+      "path": "contracts/web-chat-archive/turn-upload-response.v1.schema.json",
+      "sha256": "7d02d71b15e279ceac127f2da89efd8b8737762be29dba8f64b54df7d1cd2864"
+    },
+    {
+      "path": "contracts/web-chat-archive/keywords-response.v1.schema.json",
+      "sha256": "cad092df2434b85e952476c3210b1fe8affd792836cc29aae4fccd798b16bcc8"
+    },
+    {
+      "path": "contracts/catalog-channels/trust.v1.schema.json",
+      "sha256": "7b2b9824a2ba30fa062c153f4561eb30d584a98ee98e79d3c30d384307a82d4b"
+    },
+    {
+      "path": "contracts/catalog-channels/channel-metadata.v1.schema.json",
+      "sha256": "4632c1e67557e39e22a47edf10968a23706f7b63f884245bf0e3949ca35bc138"
+    },
+    {
+      "path": "contracts/catalog-channels/snapshot.v1.schema.json",
+      "sha256": "b63b4721a739013a36cfd184d2bfb73b12af8143031b48740a33f15c6fb8b2a1"
+    },
+    {
+      "path": "contracts/web-chat-archive/fixtures/consumers/alpha-code/turn-upload-request.json",
+      "sha256": "913c799b87af32784d40fb2f32c667675b8a8eccd52197cccd942f13294ec203"
+    },
+    {
+      "path": "contracts/web-chat-archive/fixtures/consumers/alpha-code/turn-upload-response.json",
+      "sha256": "e5d2f6a89280ca34a8f1bdae881d879a949daa69889c88f6a28497aeba2c8257"
+    },
+    {
+      "path": "contracts/web-chat-archive/fixtures/consumers/alpha-code/keywords-response.json",
+      "sha256": "484088f64196a2a2a010ba040cdeca546670a2774e264bab9c498ba5d8025a20"
+    },
+    {
+      "path": "contracts/catalog-channels/testvectors/trust.json",
+      "sha256": "cbbfd8a4917ee8a32bd712313c6310ae2118d05eac3e78a9d66232c4b03aaa22"
+    },
+    {
+      "path": "contracts/catalog-channels/testvectors/stable.json",
+      "sha256": "9907ba68aa4ad518a1f8bf145d0f2b6bdb320c3aa5e8d2ca8b8e8f20032919b8"
+    },
+    {
+      "path": "contracts/catalog-channels/testvectors/snapshot.json",
+      "sha256": "7fccce04b1c563bd4e8fe9594bbdfe19d308ebccef3df401a993774f8ed433a2"
+    }
+  ]
+}

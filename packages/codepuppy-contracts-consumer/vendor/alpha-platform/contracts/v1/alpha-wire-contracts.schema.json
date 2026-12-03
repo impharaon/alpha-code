@@ -4,6 +4,42 @@
   "title": "Alpha Wire Contracts v1",
   "oneOf": [
     {
+      "$ref": "#/$defs/ApiErrorV1"
+    },
+    {
+      "$ref": "#/$defs/CloudJobSseEventV1"
+    },
+    {
+      "$ref": "#/$defs/CloudJobListQueryV1"
+    },
+    {
+      "$ref": "#/$defs/WebSearchRequestV1"
+    },
+    {
+      "$ref": "#/$defs/WebSearchResultV1"
+    },
+    {
+      "$ref": "#/$defs/WebFetchRequestV1"
+    },
+    {
+      "$ref": "#/$defs/WebFetchResultV1"
+    },
+    {
+      "$ref": "#/$defs/VisionRequestV1"
+    },
+    {
+      "$ref": "#/$defs/VisionResultV1"
+    },
+    {
+      "$ref": "#/$defs/DecideRequestV1"
+    },
+    {
+      "$ref": "#/$defs/DecideResultV1"
+    },
+    {
+      "$ref": "#/$defs/AccountStatusQueryV1"
+    },
+    {
       "$ref": "#/$defs/ImageGenerationInputV1"
     },
     {
@@ -80,6 +116,1123 @@
     }
   ],
   "$defs": {
+    "ApiErrorV1": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "retryable": {
+              "type": "boolean"
+            },
+            "request_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "details": {},
+            "allowance": {
+              "type": "object",
+              "properties": {
+                "windows": {
+                  "minItems": 1,
+                  "maxItems": 2,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "5h",
+                      "7d"
+                    ]
+                  }
+                },
+                "reset_at": {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+                },
+                "resets_in_min": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "balance_fen": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "top_up_url": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              },
+              "required": [
+                "windows",
+                "reset_at",
+                "resets_in_min",
+                "balance_fen",
+                "top_up_url"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "code",
+            "message"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    "CloudJobSseEventV1": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "frame": {
+              "type": "string",
+              "const": "snapshot"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "schema_version": {
+                  "type": "number",
+                  "const": 1
+                },
+                "job_id": {
+                  "type": "string",
+                  "pattern": "^job_[a-z0-9_]{4,64}$"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "queued",
+                    "running",
+                    "blocked",
+                    "cancelling",
+                    "completed",
+                    "failed",
+                    "cancelled"
+                  ]
+                },
+                "autonomy": {
+                  "type": "string",
+                  "enum": [
+                    "pipeline",
+                    "bounded-agent"
+                  ]
+                },
+                "kind": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "progress": {
+                  "type": "object",
+                  "properties": {
+                    "phase": {
+                      "type": "string",
+                      "enum": [
+                        "routing",
+                        "sandbox.starting",
+                        "agent.running",
+                        "pipeline.running",
+                        "completed",
+                        "failed"
+                      ]
+                    },
+                    "completed_steps": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "total_steps": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "phase"
+                  ],
+                  "additionalProperties": false
+                },
+                "counters": {
+                  "type": "object",
+                  "properties": {
+                    "model_calls": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "tokens_in": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "tokens_out": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "cost_usd": {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "model_calls",
+                    "tokens_in",
+                    "tokens_out",
+                    "cost_usd"
+                  ],
+                  "additionalProperties": false
+                },
+                "artifact_ids": {
+                  "maxItems": 256,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+                  }
+                },
+                "artifacts": {
+                  "maxItems": 256,
+                  "type": "array",
+                  "items": {
+                    "$ref": "artifact-descriptor.schema.json"
+                  }
+                },
+                "result": {},
+                "reason": {
+                  "type": "string",
+                  "enum": [
+                    "dispatch_dead"
+                  ]
+                },
+                "error": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 32768
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "schema_version",
+                "job_id",
+                "status",
+                "autonomy",
+                "progress",
+                "artifact_ids",
+                "error"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "frame",
+            "data"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "frame": {
+              "type": "string",
+              "const": "event"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "ts": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "type": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "data": {}
+              },
+              "required": [
+                "seq",
+                "ts",
+                "type",
+                "data"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "frame",
+            "data"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "frame": {
+              "type": "string",
+              "const": "terminal"
+            },
+            "event": {
+              "type": "string",
+              "enum": [
+                "job.completed",
+                "job.failed",
+                "job.cancelled"
+              ]
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "schema_version": {
+                  "type": "number",
+                  "const": 1
+                },
+                "job_id": {
+                  "type": "string",
+                  "pattern": "^job_[a-z0-9_]{4,64}$"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "queued",
+                    "running",
+                    "blocked",
+                    "cancelling",
+                    "completed",
+                    "failed",
+                    "cancelled"
+                  ]
+                },
+                "autonomy": {
+                  "type": "string",
+                  "enum": [
+                    "pipeline",
+                    "bounded-agent"
+                  ]
+                },
+                "kind": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "progress": {
+                  "type": "object",
+                  "properties": {
+                    "phase": {
+                      "type": "string",
+                      "enum": [
+                        "routing",
+                        "sandbox.starting",
+                        "agent.running",
+                        "pipeline.running",
+                        "completed",
+                        "failed"
+                      ]
+                    },
+                    "completed_steps": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "total_steps": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "phase"
+                  ],
+                  "additionalProperties": false
+                },
+                "counters": {
+                  "type": "object",
+                  "properties": {
+                    "model_calls": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "tokens_in": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "tokens_out": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "cost_usd": {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "model_calls",
+                    "tokens_in",
+                    "tokens_out",
+                    "cost_usd"
+                  ],
+                  "additionalProperties": false
+                },
+                "artifact_ids": {
+                  "maxItems": 256,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+                  }
+                },
+                "artifacts": {
+                  "maxItems": 256,
+                  "type": "array",
+                  "items": {
+                    "$ref": "artifact-descriptor.schema.json"
+                  }
+                },
+                "result": {},
+                "reason": {
+                  "type": "string",
+                  "enum": [
+                    "dispatch_dead"
+                  ]
+                },
+                "error": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 32768
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "schema_version",
+                "job_id",
+                "status",
+                "autonomy",
+                "progress",
+                "artifact_ids",
+                "error"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "frame",
+            "event",
+            "data"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "frame": {
+              "type": "string",
+              "const": "stream_error"
+            },
+            "data": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "type": "string",
+                  "enum": [
+                    "frame_too_large",
+                    "sse_frame_too_large"
+                  ]
+                },
+                "limit_bytes": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": [
+                "code",
+                "limit_bytes"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "frame",
+            "data"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "CloudJobListQueryV1": {
+      "type": "object",
+      "properties": {
+        "origin": {
+          "default": "all",
+          "type": "string",
+          "enum": [
+            "schedule",
+            "all"
+          ]
+        },
+        "since": {
+          "default": 0,
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "limit": {
+          "default": 50,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "origin",
+        "since",
+        "limit"
+      ],
+      "additionalProperties": false
+    },
+    "WebSearchRequestV1": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "max_results": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    },
+    "WebSearchResultV1": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "tavily",
+            "brave"
+          ]
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              },
+              "snippet": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "url"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "answer": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query",
+        "provider",
+        "results"
+      ],
+      "additionalProperties": false
+    },
+    "WebFetchRequestV1": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "additionalProperties": false
+    },
+    "WebFetchResultV1": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        },
+        "status": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "content_type": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "status",
+        "content_type",
+        "content"
+      ],
+      "additionalProperties": false
+    },
+    "VisionRequestV1": {
+      "type": "object",
+      "properties": {
+        "image": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The picture's bytes encoded as text (RFC 4648 §4 alphabet, padded; no data: URL prefix). Decoded size must not exceed 262144 bytes."
+        },
+        "mime": {
+          "type": "string",
+          "enum": [
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/gif"
+          ],
+          "description": "Declared image type; must match the picture's file signature."
+        },
+        "question": {
+          "description": "Optional question about the image (≤2000 chars). Omitted ⇒ the server's fixed template: what the image conveys, supporting details, then key text verbatim.",
+          "type": "string",
+          "maxLength": 2000
+        },
+        "model": {
+          "description": "Which vision model answers. Closed set; default \"qwen\".",
+          "type": "string",
+          "enum": [
+            "qwen",
+            "gemini"
+          ]
+        },
+        "fallback_on_refusal": {
+          "description": "When the chosen model refuses the image on content grounds, retry once on its fallback model (default true). Upstream faults always retry on the fallback regardless.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "image",
+        "mime"
+      ],
+      "additionalProperties": false
+    },
+    "VisionResultV1": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "enum": [
+            "qwen",
+            "gemini"
+          ]
+        },
+        "fallback_used": {
+          "type": "boolean"
+        },
+        "usage": {
+          "type": "object",
+          "properties": {
+            "prompt_tokens": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "completion_tokens": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "prompt_tokens",
+            "completion_tokens"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "text",
+        "model",
+        "fallback_used"
+      ],
+      "additionalProperties": false
+    },
+    "DecideRequestV1": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {}
+            },
+            {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          ],
+          "description": "The text to judge: a plain string, or a JSON object/array of text (records, chat logs, lists). Text only — no `data:` URIs and no long runs of encoded binary; those are refused before any charge."
+        },
+        "questions": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "noul"
+                  },
+                  "instructions": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {}
+                      },
+                      {
+                        "type": "object",
+                        "propertyNames": {
+                          "type": "string"
+                        },
+                        "additionalProperties": {}
+                      }
+                    ],
+                    "description": "The yes/no question to evaluate against the state."
+                  },
+                  "criteria": {
+                    "description": "Optional clarification of what yes and no mean.",
+                    "type": "object",
+                    "properties": {
+                      "true": {
+                        "description": "What a yes (value near 1) means.",
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array",
+                            "items": {}
+                          },
+                          {
+                            "type": "object",
+                            "propertyNames": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {}
+                          }
+                        ]
+                      },
+                      "false": {
+                        "description": "What a no (value near 0) means.",
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "array",
+                            "items": {}
+                          },
+                          {
+                            "type": "object",
+                            "propertyNames": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {}
+                          }
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "type",
+                  "instructions"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "choice"
+                  },
+                  "instructions": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {}
+                      },
+                      {
+                        "type": "object",
+                        "propertyNames": {
+                          "type": "string"
+                        },
+                        "additionalProperties": {}
+                      }
+                    ],
+                    "description": "What to decide; the answer picks exactly one of the criteria keys."
+                  },
+                  "criteria": {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "anyOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "array",
+                              "items": {}
+                            },
+                            {
+                              "type": "object",
+                              "propertyNames": {
+                                "type": "string"
+                              },
+                              "additionalProperties": {}
+                            }
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "description": "Options: a map of option key to its description (null when no detail is needed); 1..255 options."
+                  }
+                },
+                "required": [
+                  "type",
+                  "instructions",
+                  "criteria"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "score"
+                  },
+                  "instructions": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {}
+                      },
+                      {
+                        "type": "object",
+                        "propertyNames": {
+                          "type": "string"
+                        },
+                        "additionalProperties": {}
+                      }
+                    ],
+                    "description": "What to rate; the answer is a probability-weighted position on the levels."
+                  },
+                  "criteria": {
+                    "minItems": 2,
+                    "maxItems": 10,
+                    "type": "array",
+                    "items": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "array",
+                          "items": {}
+                        },
+                        {
+                          "type": "object",
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "additionalProperties": {}
+                        }
+                      ]
+                    },
+                    "description": "Ordered level descriptions, lowest first; 2..10 levels."
+                  }
+                },
+                "required": [
+                  "type",
+                  "instructions",
+                  "criteria"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "description": "Questions keyed by an id you choose; each answer comes back under the same id. type is \"noul\" (yes/no), \"choice\" (pick one of criteria) or \"score\" (rate on ordered criteria levels)."
+        },
+        "model": {
+          "description": "Which decision model answers. Closed set; default \"jev\".",
+          "type": "string",
+          "enum": [
+            "jev"
+          ]
+        }
+      },
+      "required": [
+        "state",
+        "questions"
+      ],
+      "additionalProperties": false
+    },
+    "DecideResultV1": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string",
+          "enum": [
+            "jev"
+          ]
+        },
+        "answers": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "noul"
+                  },
+                  "noul": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "type",
+                  "noul"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "choice"
+                  },
+                  "choice": {
+                    "type": "string"
+                  },
+                  "probabilities": {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "additionalProperties": {
+                      "type": "number"
+                    }
+                  },
+                  "confidence": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "type",
+                  "choice",
+                  "probabilities",
+                  "confidence"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "score"
+                  },
+                  "score": {
+                    "type": "number"
+                  },
+                  "legend": {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "array",
+                          "items": {}
+                        },
+                        {
+                          "type": "object",
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "additionalProperties": {}
+                        }
+                      ]
+                    }
+                  },
+                  "probabilities": {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "additionalProperties": {
+                      "type": "number"
+                    }
+                  },
+                  "confidence": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "type",
+                  "score",
+                  "legend",
+                  "probabilities",
+                  "confidence"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "usage": {
+          "type": "object",
+          "properties": {
+            "input_tokens": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "output_tokens": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "input_tokens",
+            "output_tokens"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "model",
+        "answers"
+      ],
+      "additionalProperties": false
+    },
+    "AccountStatusQueryV1": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "string"
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "docx",
+            "xlsx",
+            "pptx"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "ImageGenerationInputV1": {
       "type": "object",
       "properties": {
@@ -680,6 +1833,11 @@
             "token_use": {
               "type": "string",
               "const": "mcp_access"
+            },
+            "grant_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
             }
           },
           "required": [

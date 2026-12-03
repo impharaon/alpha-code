@@ -2,7 +2,7 @@
 //
 // 平台那一份是云 MCP 真 `tools/list` 载荷(alpha-platform `packages/gateway/test/fixtures/mcp-legacy-tools-list.json`:
 // 从生产 buildMcpServer + Client.listTools() 录下,平台 `mcp-dual-era.test.ts` T1 逐字节钉住,public-cloud-mcp.md §6
-// 与它逐行一致)。本仓经契约消费包按不可变提交 vendor 进来(`alpha-platform-cloud-mcp.lock.json`,`check:vendor`
+// 与它逐行一致)。本仓经契约消费包按不可变提交 vendor 进来(`alpha-platform.lock.json`,`check:vendor`
 // 校验字节),这里读的就是那份字节(`fixtures/cloud-mcp-tools.ts`)—— 不是手抄名单。
 // 桌面任何一张按远端名匹配的表(契约校验、识图、web search 闸、定制中心的云工具判据)出现平台没有的名字
 // ⇒ 当场红:那种名字在真会话里恒不命中,闸门会静默失效(#650 就是这么来的)。

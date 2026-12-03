@@ -42,7 +42,7 @@ export function MetadataView(props: { ctx: PreviewContext }) {
         ["id", desc.id],
         ["sha256", shortSha(desc.sha256)],
         [t("codepuppy.wb.factTrust"), `${desc.trust} · ${desc.role}`],
-        ["provenance", `${desc.provenance.producer} · ${desc.provenance.jobId}${desc.provenance.kind ? ` · ${desc.provenance.kind}` : ""}`],
+        ["provenance", `${desc.provenance.producer}${"jobId" in desc.provenance ? ` · ${desc.provenance.jobId}` : ""}${desc.provenance.kind ? ` · ${desc.provenance.kind}` : ""}`],
         ["verification", desc.verification.status],
       )
     }

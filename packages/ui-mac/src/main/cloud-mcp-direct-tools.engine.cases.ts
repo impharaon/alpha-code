@@ -64,7 +64,12 @@ const endpoint = Bun.serve({
       return Response.json({
         jsonrpc: "2.0",
         id: message.id,
-        result: text === undefined ? { isError: true, content: [{ type: "text", text: `no sample for ${name}` }] } : { content: [{ type: "text", text }] },
+        // 回执形状照钉住的生产方(alpha-platform@989d7ec packages/gateway/src/cloud-mcp.ts 的 [I-03]):成功 = 原样的 JSON
+        // 文本块 + 同一个对象作 structuredContent(工具表声明了 outputSchema,引擎据此要它);失败(isError)不带。
+        result:
+          text === undefined
+            ? { isError: true, content: [{ type: "text", text: `no sample for ${name}` }] }
+            : { content: [{ type: "text", text }], structuredContent: JSON.parse(text) },
       })
     }
     return Response.json({ jsonrpc: "2.0", id: message.id, result: {} })

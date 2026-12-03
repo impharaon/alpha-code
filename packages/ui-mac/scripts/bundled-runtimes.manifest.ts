@@ -147,7 +147,6 @@ export const bundledRuntimes: BundledRuntimeManifest = {
       nodeModulesSubpaths: ["node_modules"], requiredFiles: ["runtime.json"], runtimeFiles: runtimeOnlyFiles,
       checks: [{ stage: "beforePack", check: "video-runtime" }, { stage: "afterPack", check: "video-runtime" }, { stage: "afterSign", check: "video-runtime" }],
     })),
-    resource({ id: "factory-skills", source: "resources/factory-skills", destination: "factory-skills" }),
     resource({ id: "pinned-files", source: "resources/pinned-files.json", destination: "pinned-files.json" }),
     resource({ id: "office-mcp", source: "resources/office-mcp", destination: "office-mcp", requiredFiles: ["server.py"] }),
     // #1882 R-04:声明是生成物,只存在于忽略输出;进包位置不变(office-mcp/tools.json)。

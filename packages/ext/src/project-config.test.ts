@@ -229,7 +229,7 @@ describe("project/root identity fail-closed", () => {
     }
   })
 
-  test("分类后 `.alpha` 换链 → config 不读、codepuppy_register 不写、plugin 不 import", () => {
+  test("分类后 `.alpha` 换链 → config 不读、项目写入不落盘、plugin 不 import", () => {
     const retired = join(home, ".alpha")
     const admittedRoot = join(project, PROJECT_HIDDEN_DIR)
     const moved = join(project, ".codepuppy-before-race")
@@ -241,14 +241,14 @@ describe("project/root identity fail-closed", () => {
     if (expected.status !== "project") return
     renameSync(admittedRoot, moved)
     symlinkSync(retired, admittedRoot, "dir")
-    const calls = { configRead: 0, registerWrite: 0, pluginImport: 0 }
+    const calls = { configRead: 0, projectWrite: 0, pluginImport: 0 }
 
     const configRead = withProjectDirectoryIdentity(expected, () => {
       calls.configRead++
       return "retired config"
     }, home)
-    const registerWrite = withProjectDirectoryIdentity(expected, () => {
-      calls.registerWrite++
+    const projectWrite = withProjectDirectoryIdentity(expected, () => {
+      calls.projectWrite++
       writeFileSync(join(retired, "codepuppy.jsonc"), "must not write")
     }, home)
     const pluginImport = withProjectDirectoryIdentity(expected, () => {
@@ -257,9 +257,9 @@ describe("project/root identity fail-closed", () => {
     }, home)
 
     expect(configRead.ok).toBe(false)
-    expect(registerWrite.ok).toBe(false)
+    expect(projectWrite.ok).toBe(false)
     expect(pluginImport.ok).toBe(false)
-    expect(calls).toEqual({ configRead: 0, registerWrite: 0, pluginImport: 0 })
+    expect(calls).toEqual({ configRead: 0, projectWrite: 0, pluginImport: 0 })
     expect(readFileSync(join(retired, "sentinel"), "utf8")).toBe("untouched")
   })
 
@@ -283,7 +283,7 @@ describe("project/root identity fail-closed", () => {
     expect(() => requireCodePuppyGlobalRoot(alias, home)).toThrow()
   })
 
-  test("`.alpha → retired root` 时 config、consent、fan-out、codepuppy_register 四路行为均零触达", async () => {
+  test("`.alpha → retired root` 时 config、consent、fan-out 三路行为均零触达", async () => {
     const retired = join(home, ".alpha")
     mkdirSync(join(retired, "plugins"), { recursive: true })
     const config = JSON.stringify({ agent: { retired: { prompt: "must not load" } } })
@@ -331,11 +331,9 @@ describe("project/root identity fail-closed", () => {
       }
       for (const transform of recorded.transforms.tool ?? []) transform(editor as never)
       expect(tools.some((tool) => tool.name === "retired_tool")).toBe(false)
-      const registered = await tools.find((tool) => tool.name === "codepuppy_register")!.execute(
-        { type: "agent", name: "new-agent", entry: JSON.stringify({ prompt: "write" }) },
-        { sessionID: "s1" },
-      )
-      expect(registered.metadata.ok).toBe(false)
+      // #1895 单元三:codepuppy_register 已退役 —— ext 的工具表里没有它,模型够不着写项目配置的这条旁路。
+      expect(tools.some((tool) => tool.name === "codepuppy_reload")).toBe(true)
+      expect(tools.some((tool) => tool.name === "codepuppy_register")).toBe(false)
       expect(readFileSync(join(retired, "codepuppy.jsonc"), "utf8")).toBe(config)
       expect(readFileSync(join(retired, "sentinel"), "utf8")).toBe("untouched")
     } finally {

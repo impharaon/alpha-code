@@ -9,6 +9,7 @@ import type { createConnectorLaunchState } from "./connector-launch-state"
 import { documentChromium } from "./document-chromium"
 import { createDocumentHost } from "./document-host"
 import { createDocumentMainBridge } from "./document-host-bridge"
+import { officeDocsSkillsDirectory } from "./document-office-skills"
 import { documentResources } from "./document-resources"
 import { createDocumentRuntime } from "./document-runtime"
 import type { EngineConnection } from "./engine-authorization"
@@ -71,7 +72,9 @@ export function openDocumentGeneration(input: {
     },
     resources: async () => {
       const resolved = documentResources({ resourcesRoot: input.resourcesRoot, packaged: input.packaged, platform: input.platform === "darwin-arm64" ? "darwin" : "win32", node: await input.node() })
-      return { python: resolved.python, node: resolved.node, nodeModules: resolved.nodeModules, skills: resolved.skills, templates: resolved.templates, fonts: resolved.fonts }
+      // #1895:技能目录取自已安装的 package:office,不是随包资源;没装或停用时具名失败。
+      const skills = officeDocsSkillsDirectory(input.userData)
+      return { python: resolved.python, node: resolved.node, nodeModules: resolved.nodeModules, skills, templates: resolved.templates, fonts: resolved.fonts }
     },
     chromium: input.chromium ?? documentChromium,
     runtime,

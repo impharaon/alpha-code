@@ -9,7 +9,7 @@ import type { CatalogSnapshot } from "../src/main/codepuppy-live-allowlist"
 import { projectPlatformModels } from "../src/main/codepuppy-live-allowlist"
 import { projectByokProviders } from "../src/main/codepuppy-models"
 import bundled from "../src/main/codepuppy-models.json"
-import producer from "../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts/v3/fixtures/producer/model-catalog.json"
+import producer from "../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json"
 import type { EffectiveCatalog } from "../src/shared/codepuppy-model-types"
 
 export const V3_PRODUCER_CATALOG = producer.value

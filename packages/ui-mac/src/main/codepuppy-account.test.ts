@@ -1,15 +1,42 @@
 import { expect, test } from "bun:test"
-import { createAuthedGet } from "./codepuppy-account-request"
+import type { RoutePurpose } from "@codepuppy/contracts-consumer"
 import type { RenewalResult } from "./codepuppy-auth"
+import { createMainCloudHttpClient } from "./main-cloud-http-client"
 // [#965] 判据必须跨层跑到真正的消费者。model-recovery.ts 只 import 一个 type-only 的 preload
 // 类型与零 import 的 model-picker-logic.ts,牵不出 solid-js(否则整文件会挂在
 // getNextContextId cannot be used under non-hydrating context)。
 import { accountResultState } from "../renderer/codepuppy-ui/model-recovery"
 
-// createAuthedGet 只拿 refreshTokens 当依赖:续期与换血的真实接线(refreshTokens 必须等
+// 账户读只拿 refreshTokens 当依赖:续期与换血的真实接线(refreshTokens 必须等
 // latch 应用完该 generation 才返回)属于 codepuppy-auth 的 composition,断言在 codepuppy-auth.cases.ts。
 // 本文件此前在 mock 的 refreshTokens 内手工 `await rotation.accept()`,而生产代码把该 Promise
 // `void` 掉了 —— 测试自己重写了理想接线,生产删掉照样绿(#600 M1 假闸门)。
+// #1895:账户读的 401 / 续期锁 / 错误码语义已收进 MainCloudHttpClient。这里用与生产 codepuppy-account.ts 同一种
+// 调法(platform_access + GET)从这些依赖造出真客户端,下面每条用例原样跑在它上面。
+function accountReader(deps: {
+  accountBase: () => string
+  getAccessToken: (purpose: RoutePurpose) => string | undefined
+  refreshTokens: () => Promise<RenewalResult>
+  authIdentityEpoch: () => number
+  fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>
+  warn: (message: string, error: unknown) => void
+  isContractIncompatibleError: (error: unknown) => boolean
+  reportContractFailure: (error: unknown) => void
+}) {
+  const client = createMainCloudHttpClient({
+    fetch: deps.fetch as typeof fetch,
+    accessToken: deps.getAccessToken,
+    archiveToken: () => undefined,
+    refreshTokens: deps.refreshTokens,
+    authIdentityEpoch: deps.authIdentityEpoch,
+    isContractIncompatibleError: deps.isContractIncompatibleError,
+    reportContractFailure: deps.reportContractFailure,
+    warn: (message) => deps.warn(message, undefined),
+  })
+  return <T>(path: string, purpose: RoutePurpose, decode: (text: string) => T) =>
+    client.request({ tokenDomain: "platform_access", purpose }, `${deps.accountBase()}${path}`, { method: "GET", timeoutMs: 8000 }, decode)
+}
+
 const renewed = (outcome: RenewalResult["outcome"], generation = 2): RenewalResult => ({
   outcome,
   generation,
@@ -18,7 +45,7 @@ const renewed = (outcome: RenewalResult["outcome"], generation = 2): RenewalResu
 test("account 401 refreshes once and retries the read with the renewed token", async () => {
   let requests = 0
   let refreshes = 0
-  const authedGet = createAuthedGet({
+  const authedGet = accountReader({
     accountBase: () => "https://account.invalid",
     getAccessToken: () => "test-only",
     refreshTokens: async () => {
@@ -43,7 +70,7 @@ test("account 401 refreshes once and retries the read with the renewed token", a
 
 test("account 401 does not retry or rotate after a transient renewal failure", async () => {
   let requests = 0
-  const authedGet = createAuthedGet({
+  const authedGet = accountReader({
     accountBase: () => "https://account.invalid",
     getAccessToken: () => "test-only",
     refreshTokens: async () => renewed("transient-failure", 1),
@@ -70,7 +97,7 @@ test("account 401 does not retry or rotate after a transient renewal failure", a
 function lockingHarness(options: { status: () => number; epoch: () => number }) {
   let requests = 0
   let refreshes = 0
-  const authedGet = createAuthedGet({
+  const authedGet = accountReader({
     accountBase: () => "https://account.invalid",
     getAccessToken: () => "test-only",
     refreshTokens: async () => {
@@ -143,7 +170,9 @@ test("an explicit auth identity change (login/logout) releases the lock", async 
 
 // R1 Major1:锁必须绑定「请求发出时」的身份代。读落地时的当前代,会让账号 A 的迟到 401
 // 把刚登录的账号 B 锁住 —— #601 的「auth 变化解锁」被迟到响应反向抵消。
-test("a 401 that lands after a new login locks the old identity, never the new one", async () => {
+// #1895 H3:账号 A 的迟到 401 落地时身份已经换了 —— 不替 A 续期、不重发,以 not-authenticated 结束;
+// B 的读取仍能驱动自己的续期(锁绝不落在新身份上)。
+test("a 401 that lands after a new login never drives a refresh for the old identity, nor locks the new one", async () => {
   let epoch = 1
   let refreshes = 0
   let releaseFirst!: () => void
@@ -151,7 +180,7 @@ test("a 401 that lands after a new login locks the old identity, never the new o
     releaseFirst = resolve
   })
   let requests = 0
-  const authedGet = createAuthedGet({
+  const authedGet = accountReader({
     accountBase: () => "https://account.invalid",
     getAccessToken: () => "test-only",
     refreshTokens: async () => {
@@ -172,14 +201,15 @@ test("a 401 that lands after a new login locks the old identity, never the new o
   const stale = authedGet("/v1/account/summary", "account.read", (text) => text)
   epoch = 2 // 账号 B 登录
   releaseFirst()
-  expect(await stale).toEqual({ error: "unauthorized" })
-  expect(refreshes).toBe(1)
+  expect(await stale).toEqual({ error: "not-authenticated" })
+  expect(refreshes).toBe(0)
+  expect(requests).toBe(1)
 
-  // 新身份必须仍能驱动一次续期(锁记在旧身份代上)。
+  // 新身份必须仍能驱动一次续期。
   expect(await authedGet("/v1/account/summary", "account.read", (text) => text)).toEqual({
     error: "unauthorized",
   })
-  expect(refreshes).toBe(2)
+  expect(refreshes).toBe(1)
 })
 
 // R1 Major2:「非 401 成功」必须包含 decode 成功。否则服务在 malformed 200 与 401 之间抖动时,
@@ -187,7 +217,7 @@ test("a 401 that lands after a new login locks the old identity, never the new o
 test("a malformed 200 does not count as recovery and keeps the lock", async () => {
   let status = 401
   let refreshes = 0
-  const authedGet = createAuthedGet({
+  const authedGet = accountReader({
     accountBase: () => "https://account.invalid",
     getAccessToken: () => "test-only",
     refreshTokens: async () => {
@@ -218,7 +248,7 @@ test("a malformed 200 does not count as recovery and keeps the lock", async () =
 test("an unusable renewal locks account-driven refresh just like a post-renewal 401", async () => {
   let refreshes = 0
   let requests = 0
-  const authedGet = createAuthedGet({
+  const authedGet = accountReader({
     accountBase: () => "https://account.invalid",
     getAccessToken: () => "test-only",
     refreshTokens: async () => {
@@ -262,7 +292,7 @@ test("a non-401 failure keeps the lock (only a real success proves the endpoint 
 // [#940] 非 401 拒绝经 platform-error-code 咽喉:服务给稳定分类码就呈现 code;
 // account 今天的错误体只有 `{error: 散文}` 无 code ⇒ 上面那条 http-503 即对照臂(行为零变化)。
 test("a non-401 rejection carrying a stable classification code surfaces the code, not http-503", async () => {
-  const authedGet = createAuthedGet({
+  const authedGet = accountReader({
     accountBase: () => "https://account.invalid",
     getAccessToken: () => "test-only",
     refreshTokens: async () => renewed("refreshed"),
@@ -279,12 +309,12 @@ test("a non-401 rejection carrying a stable classification code surfaces the cod
   })
 })
 
-// [#965] transient 判定的**生产接线**判据:从假 fetch 驱动真 createAuthedGet,一路跑到 renderer
+// [#965] transient 判定的**生产接线**判据:从假 fetch 驱动真 MainCloudHttpClient,一路跑到 renderer
 // 的 accountResultState。为什么必须跨层跑,而不是只喂 accountResultState 字面量:它收 `unknown`,
 // 而 packages/ui-mac/tsconfig.json 把 *.test.ts 排除在 typecheck 外 ⇒ 产出点漏写 `status:` 时,
 // 编译器与纯函数单测**都不会红**。只断纯函数 = 落在分流层的绕过照样绿。
-const accountRead = (over: Partial<Parameters<typeof createAuthedGet>[0]> = {}) =>
-  createAuthedGet({
+const accountRead = (over: Partial<Parameters<typeof accountReader>[0]> = {}) =>
+  accountReader({
     accountBase: () => "https://account.invalid",
     getAccessToken: () => "test-only",
     refreshTokens: async () => renewed("refreshed"),

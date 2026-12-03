@@ -8,7 +8,7 @@ import { packageSecretKind, packageSupportTierKey } from "./ext-package-presenta
 
 import { createMemo, createResource, createSignal, For, Show, type Accessor, type JSX } from "solid-js"
 import { t } from "../i18n"
-import type { CatalogEntry, CloudPipelineSpec, InstalledState, McpInstallSpec, PluginInstallSpec, SkillInstallSpec } from "./catalog-types"
+import type { CatalogEntry, CloudPipelineSpec, McpInstallSpec, PluginInstallSpec, SkillInstallSpec } from "./catalog-types"
 import type { InstallReceipt, ExtInventory, InstalledPackageV1 } from "../../preload/types"
 import type { PackageAuthorizationItemV1 } from "../../shared/package-admission"
 import { Dialog } from "../codepuppy-ui/Dialog"
@@ -16,7 +16,6 @@ import { Button } from "../codepuppy-ui/Button"
 import { CodePuppySettingsTools } from "../codepuppy-ui/settings-tools"
 import "../codepuppy-ui/settings.css"
 import { hubRowFor, hubStateView, type ExtensionsApi, type HubAgent } from "./use-extensions"
-import { CloudDispatchBox } from "./cloud-dispatch-box"
 import { CloudFormBox } from "./cloud-form-box"
 import { extensionError, catalogDescription, iconFor, iconForRow, PackageLogo, sourceLabel, typeLabel, Svg, LockIc, HubIc, RowStatus } from "./ext-presentation"
 import { packageCopy } from "./package-copy"
@@ -45,7 +44,6 @@ export type DetailTarget =
       source: "builtin" | "cache" | "remote"
     }
   | { kind: "agent"; agent: HubAgent }
-  | { kind: "cloud-connector" }
 
 /** The installed graph owns this page, including after an account dialog is closed. */
 /**
@@ -380,17 +378,6 @@ export function InstalledPackageDetail(props: {
   )
 }
 
-// mcp.cloud 的 4 个工具(B 侧 MCP facade;alpha-platform docs/contracts/cloud-jobs-v1.md)。
-// 引擎无 tools 查询路由 → 与 MCP 条目一样用精选元数据展示(REQ-019 T3 同约束)。
-// #1595 AC3:行首是自然语言名 —— 取对话里工具卡同一份命名(`codepuppy.timeline.cloud.*`,
-// tool-card-model.ts 的标题表),技术名只进「开发者详情」。
-const CLOUD_TOOLS = [
-  { name: "dispatch", titleKey: "codepuppy.timeline.cloud.dispatch", key: "codepuppy.ext.cloudToolDispatch" },
-  { name: "status", titleKey: "codepuppy.timeline.cloud.status", key: "codepuppy.ext.cloudToolStatus" },
-  { name: "await", titleKey: "codepuppy.timeline.cloud.await", key: "codepuppy.ext.cloudToolAwait" },
-  { name: "artifacts", titleKey: "codepuppy.timeline.cloud.artifacts", key: "codepuppy.ext.cloudToolArtifacts" },
-] as const
-
 function mcpSpec(e: CatalogEntry): McpInstallSpec | undefined {
   return e.installSpec?.kind === "mcp" ? e.installSpec : undefined
 }
@@ -460,11 +447,10 @@ export function ExtensionDetail(props: {
   onUninstall: (receipt: InstallReceipt) => void
   /** Navigate the detail page to another entry (bundle item click). */
   onOpenEntry: (e: CatalogEntry) => void
-  /** REQ-020 T2:云门控(登录且 platform 模式)。cloud 条目「启用」与 dispatch 入口据此禁用。
-   *  `#624` 起额外含「平台凭证未在恢复中」——恢复中一律 fail-close(判断依据见 extension-hub.tsx)。 */
+  /** REQ-020 T2:云门控。#1897 起 = 云能力就绪态 `ready`(登录且凭证可用,与对话模型走平台还是自带密钥无关)。
+   *  cloud 条目「启用」与表单据此禁用;恢复中一律 fail-close(判断依据见 extension-hub.tsx)。 */
   cloudReady?: Accessor<boolean>
-  cloudLive?: Accessor<InstalledState | undefined>
-  /** `#624`:已登录 platform 但凭证恢复中。**只驱动文案**,不参与放行(放行看 cloudReady)。
+  /** `#624`:已登录但凭证恢复中。**只驱动文案**,不参与放行(放行看 cloudReady)。
    *  分出这一支是因为此时说「需登录平台模式」是假话 —— 用户已经登录了。 */
   cloudRecovering?: Accessor<boolean>
   /** 未登录时云页的登录 CTA(window.api.auth.start,hub 持有)。 */
@@ -624,7 +610,7 @@ export function ExtensionDetail(props: {
             <For each={view().cloudEntries ?? (view().cloud ? [{ id: view().catalogId, behavior: view().cloud! }] : [])}>
               {(item) => (
                 <Show when={"fields" in item.behavior ? item.behavior as import("@codepuppy/kernel").CloudBehaviorV1 : undefined} fallback={
-                  <CloudDispatchBox entryId={item.id} spec={{ kind: "cloud", ...item.behavior as import("@codepuppy/kernel").CloudPipelineBehavior }} ready={props.cloudReady?.() ?? false} recovering={props.cloudRecovering?.() ?? false} />
+                  <CloudFormBox entryId={item.id} spec={{ kind: "cloud", ...item.behavior as import("@codepuppy/kernel").CloudPipelineBehavior }} ready={props.cloudReady?.() ?? false} recovering={props.cloudRecovering?.() ?? false} />
                 }>{form => <CloudFormBox cloud={form()} ready={props.cloudReady?.() ?? false} recovering={props.cloudRecovering?.() ?? false} />}</Show>
               )}
             </For>
@@ -749,11 +735,8 @@ export function ExtensionDetail(props: {
 
   const entry = () => (props.target.kind === "entry" ? props.target.entry : undefined)
   const agent = () => (props.target.kind === "agent" ? props.target.agent : undefined)
-  const isCloudConnector = () => props.target.kind === "cloud-connector"
   const cloudReady = () => props.cloudReady?.() ?? false
   const cloudRecovering = () => props.cloudRecovering?.() ?? false
-  // 注入的 mcp.cloud 的 SDK 实时态(platform 模式下 sidecar 注入后才存在)。
-  const cloudLive = () => props.cloudLive?.()
 
   // Receipt truth for the shown entry — receipts ⨝ SDK (mirror of the manage list, ADR-014 v3).
   // Live-but-unreceipted MCP gets a synthetic receipt so uninstall still works.
@@ -934,17 +917,6 @@ export function ExtensionDetail(props: {
         desc: catalogDescription(e),
       }
     }
-    if (isCloudConnector()) {
-      return {
-        ic: iconForRow(undefined, "cloud", "云"),
-        title: t("codepuppy.ext.cloudConnectorTitle"),
-        name: "codepuppy",
-        source: "codepuppy" as const,
-        type: "mcp",
-        license: undefined,
-        desc: t("codepuppy.ext.cloudConnectorDesc"),
-      }
-    }
     const a = agent()!
     return {
       ic: iconForRow(undefined, "agent", a.name),
@@ -958,7 +930,7 @@ export function ExtensionDetail(props: {
   })
 
   // REQ-103(#195):本条目的 governance 行(同 id 优先已安装行,否则浏览行)——所有权/来源签名段的真源。
-  // 仅 catalog 条目有 governance 身份;agent(引擎原生)/云连接器无 id → 两段不渲染(不造)。
+  // 仅 catalog 条目有 governance 身份;agent(引擎原生)无 id → 两段不渲染(不造)。
   const govRow = createMemo(() => inventoryRowFor(props.governance?.(), entry()?.id ?? ""))
 
   // #396(REQ-104):套件整包事实(体积/密钥/运行面/支持等级 + 能力并集)—— 纯读派生自已解析
@@ -1477,7 +1449,7 @@ export function ExtensionDetail(props: {
                             : t("codepuppy.ext.cloudNeedPlatformNote")}
                         </p>
                       </Show>
-                      <CloudDispatchBox entryId={e().id} spec={spec()} ready={cloudReady()} recovering={cloudRecovering()} />
+                      <CloudFormBox entryId={e().id} spec={spec()} ready={cloudReady()} recovering={cloudRecovering()} />
                     </>
                   )
                 }}
@@ -1598,63 +1570,6 @@ export function ExtensionDetail(props: {
             </>
           )}
         </Show>
-        {/* 云连接器(REQ-020 T3):实时连接状态 + 4 工具 + 注入说明(非安装项,mcp.cloud 由
-            sidecar 在 platform 登录态注入 —— 未点亮时不装「即将可用」,说清为什么灰) */}
-        <Show when={isCloudConnector()}>
-          <FactRow label={t("codepuppy.ext.cloudConnStatus")}>
-            <Show
-              when={cloudReady()}
-              fallback={
-                <span class="codepuppy-ext-cloudst" data-st={cloudRecovering() ? "idle" : "off"}>
-                  {cloudRecovering() ? t("codepuppy.ext.cloudConnRecovering") : t("codepuppy.ext.cloudConnNeedLogin")}
-                </span>
-              }
-            >
-              <span class="codepuppy-ext-cloudst" data-st={cloudLive()?.connected ? "on" : "idle"}>
-                {cloudLive()?.needsAuth ? t("codepuppy.ext.mcpNeedsAuth") : cloudLive()?.connected ? t("codepuppy.ext.cloudConnConnected") : t("codepuppy.ext.cloudConnDisconnected")}
-              </span>
-            </Show>
-          </FactRow>
-          <FactRow label={t("codepuppy.ext.detailTransport")}>{t("codepuppy.ext.transportRemote")}</FactRow>
-          <Show when={!cloudReady() && props.onLogin}>
-            <div class="codepuppy-ext-dsub">
-              <button class="codepuppy-ext-add" data-variant="primary" onClick={() => props.onLogin!()}>
-                {t("codepuppy.auth.signIn")}
-              </button>
-            </div>
-          </Show>
-          <div class="codepuppy-ext-dsub" data-codepuppy-cloud-tools>
-            <div class="codepuppy-ext-dsub-t">{t("codepuppy.ext.detailTools")}</div>
-            <div class="codepuppy-ext-dtools">
-              <For each={CLOUD_TOOLS}>
-                {(tool) => (
-                  <div class="codepuppy-ext-dtool">
-                    <b>{t(tool.titleKey)}</b>
-                    <span>{t(tool.key)}</span>
-                  </div>
-                )}
-              </For>
-            </div>
-            <p class="codepuppy-ext-dnote">{t("codepuppy.ext.toolsHint")}</p>
-          </div>
-          <div class="codepuppy-ext-verify-note" data-info="">
-            <b>{t("codepuppy.ext.cloudInjectTitle")}</b>
-            <p>{t("codepuppy.ext.cloudInjectNote")}</p>
-          </div>
-          <details class="codepuppy-ext-dprompt" data-codepuppy-cloud-tools-dev>
-            <summary>{t("codepuppy.timeline.devDetails")}</summary>
-            <div class="codepuppy-ext-dtools">
-              <For each={CLOUD_TOOLS}>
-                {(tool) => (
-                  <div class="codepuppy-ext-dtool">
-                    <code>{`codepuppy:${tool.name}`}</code>
-                    <span>{t(tool.titleKey)}</span>
-                  </div>
-                )}
-              </For>
-            </div>
-          </details>
-        </Show>
       </Section>
 
       {/* ── 数据边界(T2 基线:remote=目的 host,local=仅本机;REQ-020:云条目/连接器引 ADR-021)
@@ -1667,7 +1582,7 @@ export function ExtensionDetail(props: {
             <p class="codepuppy-ext-dboundary">
               <Show
                 when={entry()}
-                fallback={isCloudConnector() ? t("codepuppy.ext.boundaryCloud") : t("codepuppy.ext.boundaryLocalOnly")}
+                fallback={t("codepuppy.ext.boundaryLocalOnly")}
               >
                 {(e) => {
                   const spec = mcpSpec(e())

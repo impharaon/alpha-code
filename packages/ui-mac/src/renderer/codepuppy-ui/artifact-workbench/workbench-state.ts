@@ -4,7 +4,7 @@
 // 恢复同一 run/artifact —— 存的只是 id,真相仍来自 manifest,恢复时校验存在性)。
 //
 // REQ-126 AC3(#654):badge 通道已删除。侧栏「产物」入口与全页挂载下线后,再没有能让 badge
-// 归零的入口 —— CloudRunWatcher 继续喂它就是一个永不归零的计数,故连同 toggle 一起退休。
+// 归零的入口 —— 云任务回流继续喂它就是一个永不归零的计数,故连同 toggle 一起退休。
 
 import { createSignal } from "solid-js"
 

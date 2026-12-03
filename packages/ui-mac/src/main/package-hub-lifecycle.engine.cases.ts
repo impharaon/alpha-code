@@ -54,7 +54,6 @@ const isReloadReport = (message: unknown): message is ReloadReportMessage =>
   typeof message === "object" && message !== null && "type" in message && message.type === "codepuppy.reload.report"
 let toolCalls = 0
 let runtimeInitializes = 0
-let cloudEndpoint: ReturnType<typeof Bun.serve> | undefined
 let root = ""
 let ledger: ReturnType<typeof import("../../test-component/package-store-fixture").packageStoreFixture>
 let initialPolicy = ""
@@ -182,12 +181,7 @@ beforeAll(async () => {
   }
   const { codepuppyEngine, scriptedModel } = await import("../../test-component/codepuppy-engine")
   model = scriptedModel()
-  cloudEndpoint = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => echo.fetch(request) })
-  const { testCloudMcp } = await import("../../test-component/codepuppy-bootstrap-fixture")
-  const { secretFilePath } = await import("./codepuppy-secret-files")
-  host = codepuppyEngine({ sandbox, name: "hub-lifecycle", modelBaseURL: model.baseURL, killSwitch: true, filewatcher: true,
-    cloudMcp: testCloudMcp(`http://127.0.0.1:${cloudEndpoint.port}/mcp`, secretFilePath(join(sandbox.root, "hub-lifecycle-userdata"), "CODEPUPPY_MCP_TOKEN"), "hub-cloud"),
-  })
+  host = codepuppyEngine({ sandbox, name: "hub-lifecycle", modelBaseURL: model.baseURL, killSwitch: true, filewatcher: true })
   process.chdir(host.projectDirectory)
   const { codepuppyBootstrap } = await import("@opencode/util/codepuppy-bootstrap")
   root = codepuppyBootstrap().paths.globalRoot
@@ -279,7 +273,6 @@ afterAll(async () => {
   await ledger?.close()
   model?.stop()
   await echo?.close()
-  cloudEndpoint?.stop(true)
   globalThis.fetch = nativeFetch
   process.chdir(previousCwd)
   Object.assign(console, consoleOriginal)
@@ -496,21 +489,21 @@ test("removing a package whose remote connector is in the engine launch config l
 }, 60_000)
 
 // `#1894` AC-01: a cloud-only package carries Customization Center forms only. Switching it off changes the package's state in
-// the store the Customization Center reads, and nothing in chat: the governed cloud connector stays connected and its tools stay
-// in the engine's tool list (this case used to assert the replaced behaviour, where the switch tore the connector down).
-test("cloud-only package switch changes only the package state; the chat cloud connector and its engine tools stay", async () => {
+// the store the Customization Center reads, and nothing in chat: the native cloud tools (#1897, ADR-055) stay in the engine's
+// tool list (before #1897 the same case held the governed cloud MCP connector and its tools).
+test("cloud-only package switch changes only the package state; the chat cloud tools stay in the engine", async () => {
   const { syncSecretFiles } = await import("./codepuppy-secret-files")
   const { probe } = await import("../../test-component/codepuppy-engine")
   const { readPackageLedgerStateV1 } = await import("./packages-store/queries")
-  syncSecretFiles(host.userData, { CODEPUPPY_MCP_TOKEN: "invalid-local-cloud-r4", CODEPUPPY_API_KEY: "invalid-local-model-r4" })
-  const tools = async () => (await probe().ctx.tool.list()).filter((tool: { options?: { namespace?: string } }) => tool.options?.namespace === "hub-cloud")
+  const { CLOUD_NATIVE_TOOLS } = await import("../../../schema/src/codepuppy-cloud-tools")
+  syncSecretFiles(host.userData, { CODEPUPPY_API_KEY: "invalid-local-model-r4" })
+  const tools = async () => (await probe().ctx.tool.list()).filter((tool: { name: string }) => (CLOUD_NATIVE_TOOLS as readonly string[]).includes(tool.name))
   const packageState = () => {
     const state = readPackageLedgerStateV1(root)
     return state.ok ? state.records.filter((record) => record.kind === "cloud").map((record) => record.desiredState) : []
   }
   await action("ext-install-package", "package:cloud-image")
   await action("ext-set-package-state", { packageId: "package:cloud-image", state: "enabled" })
-  await until(async () => await mcpStatus("hub-cloud") === "connected", "enabled cloud package connected")
   await until(async () => (await tools()).length > 0, "cloud tool inventory")
   const connected = (await tools()).length
   expect(connected).toBeGreaterThan(0)
@@ -519,19 +512,18 @@ test("cloud-only package switch changes only the package state; the chat cloud c
   // The switch may reload the engine; the tool list is re-read after a reload, so wait for it to settle, then hold: a
   // connector that the switch tears down never settles here, and a late teardown lands inside the hold.
   const chatCloudStays = async (label: string) => {
-    await until(async () => await mcpStatus("hub-cloud") === "connected" && (await tools()).length === connected, label)
+    await until(async () => (await tools()).length === connected, label)
     await Bun.sleep(500)
-    expect(await mcpStatus("hub-cloud")).toBe("connected")
     expect((await tools()).length).toBe(connected)
   }
 
   await action("ext-set-package-state", { packageId: "package:cloud-image", state: "disabled" })
   expect(packageState()).toEqual(["disabled"])
-  await chatCloudStays("chat cloud connector and tools after the package is switched off")
+  await chatCloudStays("chat cloud tools after the package is switched off")
 
   await action("ext-set-package-state", { packageId: "package:cloud-image", state: "enabled" })
   expect(packageState()).toEqual(["enabled"])
-  await chatCloudStays("chat cloud connector and tools after the package is switched back on")
+  await chatCloudStays("chat cloud tools after the package is switched back on")
 })
 
 test("package command switch withdraws and restores the real engine declaration", async () => {

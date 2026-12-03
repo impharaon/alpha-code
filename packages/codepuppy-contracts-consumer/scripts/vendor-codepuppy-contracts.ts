@@ -83,7 +83,8 @@ const UPSTREAMS = [
       "contracts/v4/fixtures/invalid/v3-shaped-catalog.json",
       "contracts/v2/byok-catalog.schema.json",
       "contracts/v2/fixtures/producer/byok-catalog.json",
-      // The cloud MCP `tools/list` payload recorded from the production server (cloud-remote-names-pin).
+      // The cloud MCP `tools/list` payload recorded from the production server: the platform's external MCP vocabulary
+      // (ui-mac `src/main/fixtures/cloud-mcp-tools.ts`; the desktop itself stopped connecting to it in #1897, ADR-055).
       "packages/gateway/test/fixtures/mcp-legacy-tools-list.json",
     ],
   },

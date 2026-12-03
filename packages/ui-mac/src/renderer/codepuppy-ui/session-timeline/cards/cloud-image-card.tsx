@@ -1,9 +1,12 @@
 // REQ-236 `#1552` — 对话里的生图卡(批准稿 docs/design/2026-10-30-req236-image-card/frame.html;方案 §2.4)。
 //
-// 状态只由事实驱动(timeline-model.ts cloudImageViewOf):这次派发调用的 part、宿主 tracker 的
+// 状态只由事实驱动(timeline-model.ts cloudImageViewOf):这次调用的 part、宿主 tracker 的
 // `cloud-run-state`(#1551 冻结面,只消费)、本机核验(manifest + sha256 复核)。模型说的话不参与。
-// 挂载即取快照并续订:先 `getRunState`;宿主没跟过(重载 / 重启后)就先看本机 —— 已核验的直接出图、
-// 不再联网(不重弹系统通知、不碰产物顺序);本机没有才 `trackRun`(不带归属 —— 归属只在 watcher 看到受理帧时写)。
+// 两种来源(#1897,DESIGN §4 第 9 项):
+//   · 同步 `cloud_image_generate`:主进程已核验 SHA-256 并原子写盘,结果给出项目内路径。卡片经右栏文件查看器的
+//     同一守卫(`workspaceFile`,只递项目相对路径)读字节出图;查看 = 右栏打开该文件,保存 / 打开 = 同一守卫的动作。
+//   · 0.2.8 / 0.3.0 历史 image-generation 作业:挂载即取快照并续订:先 `getRunState`;宿主没跟过(重载 / 重启后)就先看
+//     本机 —— 已核验的直接出图、不再联网(不重弹系统通知、不碰产物顺序);本机没有才 `trackRun`(不带归属)。
 // 出图复用产物预览的图片渲染器(RENDERER_COMPONENTS.image:<img> + blob,卸载即 revoke,SVG 不内联)。
 // 点图 / 「查看大图」= 既有 focusArtifact(右栏产物面板);「保存到…」先复核 sha256 再弹保存对话框(main 侧);
 // 不新增路由、覆盖层或窗口。
@@ -21,6 +24,38 @@ type LocalImage = { entry: ManifestArtifactEntry }
 type SaveReceipt = { kind: "ok"; folder: string; name: string } | { kind: "mismatch" } | { kind: "write" }
 
 const ALT_MAX_CHARS = 80
+/** 与右栏查看器同一守卫读字节;生图结果是 1024×1024 的 PNG,远小于此。 */
+const GENERATED_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+const GENERATED_IMAGE_CHUNK_BYTES = 1024 * 1024
+
+/** 主进程给的绝对路径 → 会话项目内的相对路径;不在项目内 ⇒ undefined(不出图,不猜)。 */
+function projectRelative(directory: string, file: string): string | undefined {
+  const root = directory.replace(/[\\/]+$/, "")
+  if (!file.startsWith(root) || !/^[\\/]/.test(file.slice(root.length))) return undefined
+  const rel = file.slice(root.length).replace(/^[\\/]+/, "")
+  return rel.length > 0 ? rel : undefined
+}
+
+/** 同步生图落盘的那张图 → object URL(经 workspaceFile 守卫读取;任一步拒绝 ⇒ null)。 */
+async function workspaceImageUrl(directory: string, relPath: string): Promise<string | null> {
+  const opened = await window.api.workspaceFile.openRead(directory, relPath)
+  if (!opened.ok) return null
+  try {
+    if (opened.totalBytes > GENERATED_IMAGE_MAX_BYTES) return null
+    const parts: Uint8Array[] = []
+    let offset = 0
+    for (;;) {
+      const chunk = await window.api.workspaceFile.readChunk(opened.readId, offset, GENERATED_IMAGE_CHUNK_BYTES)
+      if (!chunk.ok) return null
+      if (chunk.bytes.length > 0) parts.push(chunk.bytes)
+      offset += chunk.bytes.length
+      if (chunk.eof || chunk.bytes.length === 0 || offset >= opened.totalBytes) break
+    }
+    return URL.createObjectURL(new Blob(parts as BlobPart[], { type: "image/png" }))
+  } finally {
+    void window.api.workspaceFile.closeRead(opened.readId)
+  }
+}
 
 /** 本机这次 run 的产物:全部条目都是 verified(verify = true 时先逐件全量复核)才算数;返回其中的图片条目。 */
 async function localImageOf(directory: string, runId: string, verify: boolean): Promise<LocalImage | null> {
@@ -102,6 +137,36 @@ export function CloudImageCard(props: { row: CloudImageRow }) {
   const [promptClamped, setPromptClamped] = createSignal(false)
   const [pixels, setPixels] = createSignal<{ width: number; height: number } | null>(null)
   const [now, setNow] = createSignal(Date.now())
+  const [generatedUrl, setGeneratedUrl] = createSignal<string | null>(null)
+  /** 同步生图结果在会话项目内的相对路径(右栏查看器与 workspaceFile 的同一货币)。 */
+  const generatedPath = () => {
+    const call = image().call
+    const directory = intents.cloudDirectory
+    return call.phase === "generated" && directory ? projectRelative(directory, call.path) : undefined
+  }
+  createEffect(
+    on(generatedPath, (rel) => {
+      const directory = intents.cloudDirectory
+      setGeneratedUrl(null)
+      if (!rel || !directory) return
+      let alive = true
+      let url: string | null = null
+      onCleanup(() => {
+        alive = false
+        if (url) URL.revokeObjectURL(url)
+      })
+      void workspaceImageUrl(directory, rel)
+        .then((made) => {
+          if (!alive) {
+            if (made) URL.revokeObjectURL(made)
+            return
+          }
+          url = made
+          setGeneratedUrl(made)
+        })
+        .catch(() => {})
+    }),
+  )
 
   // 挂载即取快照并续订(AC7);run 身份只在受理后出现,之后不变。
   createEffect(
@@ -174,12 +239,23 @@ export function CloudImageCard(props: { row: CloudImageRow }) {
   }
   const alt = () => image().prompt.slice(0, ALT_MAX_CHARS)
   const focus = () => {
+    const rel = generatedPath()
+    if (rel) {
+      intents.openFile?.({ path: rel })
+      return
+    }
     const found = local()
     const id = runId()
     if (!found || !id) return
     intents.focusArtifact?.({ name: found.entry.descriptor.name, id: found.entry.descriptor.id, runId: id })
   }
   const saveCopy = () => {
+    const rel = generatedPath()
+    const dir = intents.cloudDirectory
+    if (rel && dir) {
+      void window.api.workspaceFile.saveCopy(dir, rel).then((result) => setReceipt(result.ok ? null : { kind: "write" }))
+      return
+    }
     const found = local()
     const id = runId()
     const directory = intents.cloudDirectory
@@ -194,6 +270,12 @@ export function CloudImageCard(props: { row: CloudImageRow }) {
     })
   }
   const openPreview = () => {
+    const rel = generatedPath()
+    const dir = intents.cloudDirectory
+    if (rel && dir) {
+      void window.api.workspaceFile.openExternal(dir, rel)
+      return
+    }
     const found = local()
     const id = runId()
     const directory = intents.cloudDirectory
@@ -242,19 +324,19 @@ export function CloudImageCard(props: { row: CloudImageRow }) {
     }
   })
   const ImageRenderer = RENDERER_COMPONENTS.image
-  const shown = () => view().state === "saved" && previewCtx() !== null
+  const shown = () => view().state === "saved" && (previewCtx() !== null || generatedUrl() !== null)
   const media = () => {
     const state = view().state
     return state !== "refused" && state !== "failed" && state !== "cancelled"
   }
   const devText = () => {
     const call = image().call
-    const lines = [
-      "tool    codepuppy:dispatch",
-      "kind    image-generation",
-      `input   ${JSON.stringify({ prompt: image().prompt })}`,
-    ]
+    const lines =
+      image().tool === "image_generate"
+        ? ["tool    cloud_image_generate", `input   ${JSON.stringify({ prompt: image().prompt })}`]
+        : ["tool    codepuppy:dispatch", "kind    image-generation", `input   ${JSON.stringify({ prompt: image().prompt })}`]
     if (call.phase === "accepted") lines.push(`job     ${call.runId}`)
+    if (call.phase === "generated") lines.push(`file    ${call.path}`, `sha256  ${call.sha256}`)
     if (call.phase === "refused" && call.error) lines.push(`error   ${call.error}`)
     const found = local()
     if (found) lines.push(`artifact ${found.entry.descriptor.id}`)
@@ -354,7 +436,9 @@ export function CloudImageCard(props: { row: CloudImageRow }) {
                 onCleanup(() => el.removeEventListener("load", onLoad, true))
               }}
             >
-              <ImageRenderer ctx={previewCtx()!} />
+              <Show when={generatedUrl()} fallback={<ImageRenderer ctx={previewCtx()!} />}>
+                {(url) => <img src={url()} alt={alt()} data-cloud-image-generated />}
+              </Show>
             </div>
             <span class="a-ig-zoom" aria-hidden="true">
               {t("codepuppy.timeline.image.view")}
@@ -497,6 +581,22 @@ export function CloudImageCard(props: { row: CloudImageRow }) {
                   </dd>
                   <dt>{t("codepuppy.timeline.image.fact.where")}</dt>
                   <dd>{t("codepuppy.timeline.image.fact.whereValue")}</dd>
+                </>
+              )}
+            </Show>
+            <Show when={(() => {
+              const call = image().call
+              return call.phase === "generated" ? call : undefined
+            })()}>
+              {(generated) => (
+                <>
+                  <dt>{t("codepuppy.timeline.image.fact.file")}</dt>
+                  <dd class="a-ig-mono">{generatedPath() ?? generated().path}</dd>
+                  <dt>{t("codepuppy.timeline.image.fact.check")}</dt>
+                  <dd>
+                    {t("codepuppy.timeline.image.fact.checkOk")}{" "}
+                    <span class="a-ig-mono">sha256 {generated().sha256.slice(0, 4)}…{generated().sha256.slice(-4)}</span>
+                  </dd>
                 </>
               )}
             </Show>

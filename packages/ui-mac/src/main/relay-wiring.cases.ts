@@ -96,13 +96,16 @@ test("W1 the next generation consumes freshly assigned preferred addresses in eg
   applyAuthEnv()
   await spawn()
   expect(starts.map((item) => String(item.platform.modelProxyBaseURL))).toEqual(["https://gateway-one.test/v1", "https://gateway-two.test/v1"])
-  expect(starts.map((item) => String(item.cloudMcp?.definition.url))).toEqual(["https://cloud-one.test/mcp", "https://cloud-two.test/mcp"])
-  expect(getConfiguredEgressDestinations()).toContainEqual(expect.objectContaining({ host: "cloud-two.test", providerId: "platform:cloud" }))
-  expect(getConfiguredEgressDestinations().some((item) => item.host === "cloud-one.test")).toBe(false)
+  // #1897(ADR-055):启动文档里没有云 MCP;云控制面只由主进程访问,sidecar 的放行集合不含它,平台照常随代刷新。
+  expect(starts.map((item) => item.cloudMcp)).toEqual([undefined, undefined])
+  expect(getConfiguredEgressDestinations()).toContainEqual(expect.objectContaining({ host: "gateway-two.test", providerId: "platform:platform" }))
+  expect(getConfiguredEgressDestinations().some((item) => item.host === "gateway-one.test")).toBe(false)
+  expect(getConfiguredEgressDestinations().some((item) => item.host.startsWith("cloud-"))).toBe(false)
 })
 
-test("W2 the configured cloud MCP transport is authorized by the production CONNECT proxy", async () => {
-  expect(await connect("cloud-two.test")).toStartWith("HTTP/1.1 200")
+test("W2 the production CONNECT proxy tunnels the platform host and refuses the cloud control plane (#1897)", async () => {
+  expect(await connect("gateway-two.test")).toStartWith("HTTP/1.1 200")
+  expect(await connect("cloud-two.test")).toStartWith("HTTP/1.1 403")
   expect(isEgressAuthorizedForSidecar("alpha-cloud.tidelabs.click", 443)).toBe(false)
 })
 
@@ -118,7 +121,8 @@ test("W3 real dial-failed logs trigger a coalesced probe only for the registered
   await flush()
   expect(probes).toBe(before)
   fault = true
-  expect(await connect(new URL(preferredEndpoints().cloud).hostname)).toStartWith("HTTP/1.1 502")
+  // #1897:sidecar 不再放行云控制面,拨号失败的探针改由平台主机触发(同一条已登记的中继主机路径)。
+  expect(await connect(new URL(preferredEndpoints().platform).hostname)).toStartWith("HTTP/1.1 502")
   await flush()
   expect(probes).toBe(before + 2)
   expect(currentRoute()).toBe("direct")
@@ -127,7 +131,7 @@ test("W3 real dial-failed logs trigger a coalesced probe only for the registered
   await flush()
   expect(currentRoute()).toBe("preferred")
   const recovered = probes
-  proxyLog({ event: "egress.tunnel-closed", id: "1", at: "fixture", host: new URL(preferredEndpoints().cloud).hostname, port: 443, bytesUp: 1, bytesDown: 1, durationMs: 1 })
+  proxyLog({ event: "egress.tunnel-closed", id: "1", at: "fixture", host: new URL(preferredEndpoints().platform).hostname, port: 443, bytesUp: 1, bytesDown: 1, durationMs: 1 })
   await flush()
   expect(probes).toBe(recovered)
   for (const host of ["registry.npmjs.org", new URL(preferredEndpoints().platform).hostname, new URL(preferredEndpoints().cloud).hostname]) {

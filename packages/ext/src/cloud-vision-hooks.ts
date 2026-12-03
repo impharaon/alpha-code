@@ -1,6 +1,5 @@
 import { Error, type Info as ToolInfo } from "@opencode/plugin/promise/tool"
 import { VIDEO_FRAME_KEY, type VideoFrameReference } from "../../schema/src/codepuppy-video-progress"
-import type { ToolEditor } from "@opencode/plugin/promise/tool"
 import { outputs } from "../../ui-mac/resources/video-mcp/contracts"
 // cloud-vision-hooks — 看不了图的模型:贴图与 Read 读到的图自动送云端识图,模型可按编号 / 路径追问
 // (`#1419`,REQ-228 基线 §2-B;`#1447` R1 修订)。`#1665` 起接在 OpenCode 2 的两个钩子上(清点表 P2 / P4 / P7)。
@@ -25,7 +24,6 @@ import { outputs } from "../../ui-mac/resources/video-mcp/contracts"
 // 「模型能不能看图」的真源是引擎目录里该模型的 `capabilities.input`(modelFacts);查不到 ⇒ 按看不了处理
 // (基线 §2-B 第 6 条:代价是多一次识图,不会漏识)。
 
-import { codepuppyBootstrap, type CodePuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
 import path from "node:path"
 import type { CloudCallContext } from "../../ui-mac/src/shared/cloud-native-bridge"
 import {
@@ -33,7 +31,6 @@ import {
   CLOUD_VISION_MODEL,
   CLOUD_VISION_TOOL,
   cloudVisionAccess,
-  cloudVisionToolId,
   describeImage,
   VISION_TOOL_NAMES,
   dataUrlBase64,
@@ -50,7 +47,7 @@ import {
 import { contextText, renderTemplate, renderWrapper, TOOL_TEXT, VIDEO_OCR_ID, VIDEO_FRAME_NOTE_ID, VIDEO_FRAME_OFFLINE_ID, VISION_SYSTEM_NOTE_ID, VISION_SYSTEM_NOTE_OFFLINE_ID } from "./context-injection"
 import { cloudToolError, NOT_AUTHENTICATED } from "./cloud-tools"
 import type { HubBridge } from "./hub-bridge"
-import { compressForVision, VISION_IMAGE_MAX_BYTES, VISION_MCP_IMAGE_MAX_BYTES } from "./vision-image"
+import { compressForVision, VISION_IMAGE_MAX_BYTES } from "./vision-image"
 
 export type ModelRef = { readonly providerID: string; readonly id: string }
 
@@ -75,8 +72,6 @@ export type CloudVisionHookDeps = {
   readonly storage?: { get(key: string): Promise<unknown>; set(key: string, value: string): Promise<void> }
   /** #1897:识图经主进程(就绪态 + `cloud_vision` 调用)。 */
   readonly bridge: Pick<HubBridge, "cloudAccess" | "cloudCall">
-  /** 测试接缝;缺省在调用时读本进程已发布的启动文档(`#1698`)。只用于认出旧云 MCP 的 `codepuppy_vision`(单元 3 退役)。 */
-  readonly bootstrap?: CodePuppyBootstrap
   readonly error?: (message: string) => void
 }
 
@@ -130,7 +125,6 @@ const toolName = (part: Part) =>
 const withContent = (message: MessageLike, content: unknown[]) => new message.constructor({ ...message, content })
 
 export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
-  const bootstrap = () => deps.bootstrap ?? codepuppyBootstrap()
   /** 自动转写不是工具调用:挂在本次请求的会话上,调用标识写明是自动识图(main 只用它记日志)。 */
   const autoCall = (sessionID: string): CloudCallContext => ({
     directory: deps.directory,
@@ -141,8 +135,6 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
   })
   const sessions = new Map<string, VisionSession>()
   const documentReads = new Map<string, Map<string, string>>()
-  const questions = new Map<string, { sessionID: string; entry: VisionImageEntry }>()
-  const wrapped = Symbol("video-frame-vision")
   const sessionFor = (sessionID: string): VisionSession => {
     let s = sessions.get(sessionID)
     if (!s) sessions.set(sessionID, (s = new VisionSession()))
@@ -292,94 +284,6 @@ export function createCloudVisionHooks(deps: CloudVisionHookDeps) {
       } catch (error) {
         deps.error?.(`[@codepuppy/ext] cloud vision (context) failed: ${error instanceof globalThis.Error ? error.message : String(error)}`)
       }
-    },
-
-    /** P7:模型调 `codepuppy_vision` ⇒ 引用换成压缩后的 base64。抛出 = 模型看到的工具错误(与 web search 闸同一机制)。 */
-    async toolBefore(event: { readonly tool: string; readonly sessionID: string; readonly id: string; input: unknown }): Promise<void> {
-      const toolId = cloudVisionToolId(bootstrap())
-      if (!toolId || event.tool !== toolId) return
-      const args = event.input as Record<string, unknown> | null
-      if (!args || typeof args !== "object") return
-      const ref = args.image
-      if (typeof ref !== "string" || ref.trim() === "")
-        throw new globalThis.Error(`${toolId}: "image" is required — pass an attachment number, a file name, or a path already read with the Read tool`)
-      let image: { base64: string; mime: string }
-      if (looksLikeBase64Image(ref))
-        image = await compressForVision(Buffer.from(ref, "base64"), { maxBytes: VISION_MCP_IMAGE_MAX_BYTES })
-      else {
-        const session = sessionFor(event.sessionID)
-        const entry = session.lookup(ref, deps.directory)
-        if (!entry) {
-          const known = session
-            .list()
-            .map((e) => `${e.number} = ${e.label}${e.path ? ` [${e.path}]` : ""} (sha256 ${e.hash.slice(0, 12)}…)`)
-            .join("; ")
-          throw new globalThis.Error(
-            `${toolId}: no image in this session matches "${ref}". ` +
-              (known ? `Known images: ${known}. ` : "No images have been seen in this session yet. ") +
-              "Pass an attachment number, a file name, or a path that was already read with the Read tool; for a file that has not been read yet, call Read on that path first — reading it registers the image here.",
-          )
-        }
-        // 这条路走 MCP,上限是整包 262144(`#1447` R1 B1):按追问预算压。
-        const frame = session.frameReference(ref, deps.directory)
-        if (frame) {
-          event.input = { ...args, model: CLOUD_VISION_MODEL, fallback_on_refusal: CLOUD_VISION_FALLBACK_ON_REFUSAL }
-          return
-        }
-        image = await entry.compressed(VISION_MCP_IMAGE_MAX_BYTES)
-        if (event.id) questions.set(event.id, { sessionID: event.sessionID, entry })
-      }
-      // owner 2026-09-23:Code Puppy 只用千问、审核拒绝不换 Gemini —— 模型传什么都覆盖。
-      event.input = {
-        ...args,
-        image: image.base64,
-        mime: image.mime,
-        model: CLOUD_VISION_MODEL,
-        fallback_on_refusal: CLOUD_VISION_FALLBACK_ON_REFUSAL,
-      }
-    },
-
-    toolAfter(event: { readonly id: string; readonly status: string }) {
-      const question = questions.get(event.id)
-      questions.delete(event.id)
-      if (!question) return
-      for (const [path, sha256] of documentReads.get(question.sessionID) ?? [])
-        if (sha256 === question.entry.hash)
-          deps.documentPageView?.(question.sessionID, {
-            path,
-            sha256,
-            inspected: event.status === "completed",
-            ...(event.status !== "completed" ? { reason: "The existing vision question failed." } : {}),
-          })
-    },
-
-    /** The existing vision executor still owns upload, cache, billing and errors. */
-    transform(editor: ToolEditor) {
-      const id = cloudVisionToolId(bootstrap())
-      if (!id) return
-      editor.update(id, (tool) => {
-        if (Object.getOwnPropertySymbols(tool.execute).includes(wrapped)) return
-        const execute = tool.execute
-        const next: typeof execute = async (input, context) => {
-          const session = sessionFor(context.sessionID)
-          const args = input as Record<string, unknown>
-          const ref = typeof args?.image === "string" ? args.image : ""
-          const frame = ref && !looksLikeBase64Image(ref) ? session.frameReference(ref, deps.directory) : undefined
-          if (!frame) return await execute(input, context)
-          context.signal.throwIfAborted()
-          await context.progress({ [VIDEO_FRAME_KEY]: frame })
-          const entry = session.lookup(frame.frameId, deps.directory)!
-          const question = typeof args.question === "string" ? args.question : undefined
-          await warmTranscript(session, entry, question)
-          const outcome = await describeEntry(session, entry, { access: cloudVisionAccess(deps.bridge, { directory: deps.directory, sessionID: context.sessionID, agent: context.agent, callID: context.id, messageID: context.messageID }), signal: context.signal, log: deps.error }, question)
-          context.signal.throwIfAborted()
-          if (!outcome.ok) throw new Error({ message: visionFailureBlock(frame.frameId, outcome.kind), metadata: { [VIDEO_FRAME_KEY]: frame } })
-          await persistTranscript(session, entry, question)
-          return { output: { text: outcome.text, model: CLOUD_VISION_MODEL, fallback_used: CLOUD_VISION_FALLBACK_ON_REFUSAL }, metadata: { [VIDEO_FRAME_KEY]: frame } }
-        }
-        Object.defineProperty(next, wrapped, { value: true })
-        tool.execute = next
-      })
     },
 
     /**

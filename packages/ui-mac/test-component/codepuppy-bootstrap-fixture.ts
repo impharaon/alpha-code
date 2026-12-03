@@ -8,7 +8,6 @@ import type { NormalizeEngineConfigDocument, EngineDocumentCheck } from "@openco
 import os from "node:os"
 import path from "node:path"
 import { buildCodePuppyBootstrap } from "../src/main/codepuppy-bootstrap-build"
-import { materializeCloudMcpConfig } from "../src/main/cloud-sidecar-config"
 import { codepuppyGlobalRoot } from "../src/main/engine-config-truth"
 import {
   engineGlobalConfigDirectory,
@@ -36,12 +35,8 @@ export type TestBootstrapInput = Partial<Paths> &
       directModelProxyBaseURL?: string
       routeRef?: `{file:${string}}`
     }
-    cloudMcp?:
-      | CodePuppyBootstrap["cloudMcp"]
-      | {
-          name: string
-          definition: { type: "remote"; url: string; headers: { Authorization: string }; oauth: false; codemode: false }
-        }
+    /** ADR-041 的 MCP 铸造路径(ADR-055 后休眠:main 不再写这个字段)。只给钉那条休眠路径的用例传。 */
+    cloudMcp?: CodePuppyBootstrap["cloudMcp"]
     killSwitch?: boolean
     policyAccount?: string
     egressProxy?: string
@@ -160,17 +155,9 @@ export function unpublishTestBootstrap(): void {
   publishProviderAllowList(undefined)
 }
 
-/** main 用 materializeCloudMcpConfig 写进文档的那份治理云 MCP(带 `{file:}` 引用的真定义)。 */
-export function testCloudMcp(url: string, tokenFile: string, name = "codepuppy") {
-  const definition = materializeCloudMcpConfig(url, `{file:${tokenFile}}`)
-  // A token file always yields the authorized definition.
-  if (!definition.headers) throw Error("cloud MCP definition without its token header")
-  return { name, definition }
-}
-
 /**
  * 按 main 的构建器(生产的 buildCodePuppyBootstrap)从「main 的环境」造一份文档并在本进程发布 —— 单进程测试里 process.env 同时
- * 扮演 main 的环境:用例照今天导出 CODEPUPPY_BASE_URL / CODEPUPPY_CLOUD_MCP_URL / CODEPUPPY_DEFAULT_MODEL / CODEPUPPY_WEBSEARCH_DISABLE
+ * 扮演 main 的环境:用例照今天导出 CODEPUPPY_BASE_URL / CODEPUPPY_DEFAULT_MODEL / CODEPUPPY_WEBSEARCH_DISABLE
  * 与各个运维开关(CODEPUPPY_MODELS_DISABLE 等),再调这个,注入读到的就是 main 会交过去的那一份(各键的判法只在构建器里一处)。全局根缺省取 main 的
  * 解析(codepuppyGlobalRoot:快照 → 环境),引擎全局配置目录缺省按 main 的 engineGlobalConfigDirectory(测试隔离预载把 XDG 指向临时目录),
  * 其余路径落在全局根下。直接调注入的测试先调它,再把返回文档的 `paths.userConfig ?? null` 作为注入的第 4 个参数(sidecar 同一传法)。

@@ -7,14 +7,15 @@
 //   ② 回调   handleAuthDeepLink(url): manifest auth callback + code/state → 校验 state → 换 token
 //            → safeStorage 加密存(系统钥匙串,不落明文 codepuppy.env)。
 //   ③ 消费   applyAuthEnv(): 据 purpose-keyed token bundle+mode 写 process.env(CODEPUPPY_BASE_URL/CODEPUPPY_API_KEY →
-//            codepuppy-models.ts 的模型代理 provider;CODEPUPPY_MCP_TOKEN → 云 MCP 的 {file:} header 通道,#1195;
-//            CODEPUPPY_CLOUD_MCP_URL/CODEPUPPY_CLOUD_TOKEN →
-//            sidecar.ts 的 mcp.cloud)。env 在 sidecar fork 前算一次(server.ts 注释),身份/在场性变化
+//            codepuppy-models.ts 的模型代理 provider;CODEPUPPY_CLOUD_TOKEN → 主进程云调用的派发凭据)。
+//            #1897(ADR-055):桌面不再连云 MCP,不读、不存、不导出 `mcp_access_token` 与 MCP 地址;
+//            云工具由主进程按用途取凭据执行。env 在 sidecar fork 前算一次(server.ts 注释),身份/在场性变化
 //            通过同 host/port/password 的受控 sidecar respawn 继承;同身份续期只原子重写凭据文件,
 //            引擎在请求边界现读(REQ-236 `#1562`,applyCredentials)。
 //
 // dev:DEV_PLATFORM_TOKEN 把"已登录 + platform"静态短路,跳过 ①②(doc §A,不等 web)。
 
+import { cloudAccessOfAuth, type CloudAccessStateV1 } from "../shared/cloud-native-bridge"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
@@ -50,12 +51,8 @@ type StoredAuth = {
   expiresAt?: number
   /** access token 的签发寿命(ms)——B2 刷新提前量按它算(见 codepuppy-auth-clock.ts);旧凭证可缺。 */
   lifetimeMs?: number
-  /** `#1195`(REQ-144 T2):登录铸的云 MCP 凭证(`token_use=mcp_access`,aud = …/mcp)。
-   *  不透明保存 —— 不经 `decodeTokenClaims`(那个 decoder 钉死 platform_access/codepuppy-platform-api,
-   *  对本 token 结构性不适用);随每次信封轮换整体覆盖,信封缺席 ⇒ 清除(I6 fail-closed)。 */
-  mcpAccessToken?: string
   /** REQ-160(`#1324`):对话存档上报面的凭证(alpha-web 令牌端点的**顶层兄弟字段**,不进
-   *  `platform_access_tokens` map)。与 `mcpAccessToken` 同法不透明保存 —— 真伪由上报面的 RS 验;
+   *  `platform_access_tokens` map)。不透明保存 —— 真伪由上报面的 RS 验;
    *  随每次信封轮换整体覆盖,信封缺席 ⇒ 清除(缺席无回退)。 */
   archiveAccessToken?: string
   account?: { email?: string; plan?: string }
@@ -68,9 +65,6 @@ type StoredAuth = {
 
 export type TokenResponse = {
   platform_access_tokens: Record<RoutePurpose, string>
-  /** `#1195`:可选顶层字段(基线 §2.2 —— 永不进 `platform_access_tokens` map)。缺席合法
-   *  (alpha-web T1 未部署时就是缺席);存在则必须是非空字符串,余下当不透明凭证。 */
-  mcp_access_token?: string
   /** REQ-160(`#1324`):同为可选顶层字段。缺席合法(alpha-web 上报面未部署时就是缺席);
    *  存在则必须是非空字符串。 */
   archive_access_token?: string
@@ -312,11 +306,9 @@ let lastPublishedSig: string | undefined
  * #1897(D-12):云能力就绪只看凭据与续期态,不看对话模型走平台还是自带密钥。主进程原生云工具、ext 的
  * `codepuppy_access` 与身份事实都读它;变化时推给每个已连接的 sidecar,不重启引擎。
  */
-export type CloudAccessState = "ready" | "recovering" | "logged-out"
+export type CloudAccessState = CloudAccessStateV1
 export function cloudAccessState(): CloudAccessState {
-  const state = deriveState()
-  if (state.status !== "logged-in") return "logged-out"
-  return state.platformStatus === "ready" ? "ready" : "recovering"
+  return cloudAccessOfAuth(deriveState())
 }
 const cloudAccessListeners = new Set<(state: CloudAccessState) => void>()
 let lastCloudAccess: CloudAccessState | undefined
@@ -390,7 +382,7 @@ function publishAuthError(code: AuthErrorCode) {
 export function applyAuthEnv() {
   const exported = inheritedEngineEndpointEnv()
   const devToken = devPlatformToken()
-  // alpha-web#283 AC4:旧客户端 id 签出的凭据在强制刷新成功前一律不物化(连同下面的 MCP 凭证)——
+  // alpha-web#283 AC4:旧客户端 id 签出的凭据在强制刷新成功前一律不物化 ——
   // 引擎拿不到它,就不会带着它去调平台。
   // #1897(D-12):这个判定只决定平台模型代理地址(`routesPlatformModels`);云工具在不在场看 cloudAccessState()。
   const routesPlatformModels =
@@ -400,16 +392,10 @@ export function applyAuthEnv() {
   const base = ep.platform
   delete process.env.CODEPUPPY_API_KEY
   delete process.env.CODEPUPPY_CLOUD_TOKEN
-  delete process.env.CODEPUPPY_MCP_TOKEN
   // 不走平台模型时清掉应用自己写的平台模型地址(用户导出的保留),不留无凭据的平台节点。
   if (!routesPlatformModels && !exported.model) delete process.env.CODEPUPPY_BASE_URL
   if (!routesPlatformModels || !base) return
   if (!exported.model) process.env.CODEPUPPY_BASE_URL = `${base}${CODEPUPPY_PATHS.modelProxy}`
-  // mcp: a discovered/pinned mcp URL wins; else derive from the CLOUD worker base (ADR-016: the MCP
-  // facade lives on `alpha-cloud`, NOT the model gateway which 404s /mcp). ep.cloud always resolves
-  // (has a default), so this points at alpha-cloud/mcp instead of the old gateway/mcp 404.
-  if (!exported.cloud)
-    process.env.CODEPUPPY_CLOUD_MCP_URL = ep.mcp ?? `${ep.cloud ?? base}${CODEPUPPY_PATHS.mcpGateway}`
   // DEV_PLATFORM_TOKEN remains the single-token development fallback and is attempted for both
   // sidecar seams. Each attempt still requires the destination purpose, so a purpose-specific JWT
   // is never silently repurposed. Normal logins source each seam from its keyed bundle entry.
@@ -423,11 +409,6 @@ export function applyAuthEnv() {
       reportContractFailure(error)
     }
   })
-  // `#1195`:云 MCP 凭证走同一 A6 通道(env → syncSecretFiles → {file:})。不透明写入,
-  // 不经 requireTokenPurpose(它是 platform_access 的形状闸);**不**让 DEV_PLATFORM_TOKEN
-  // 顶进来 —— 那是 platform_access 形状的静态短路,受众错了,静默挪用正是 I4 要禁止的。
-  // 缺席 ⇒ 上面已 delete ⇒ 密钥文件被 syncSecretFiles 收走 ⇒ 注入面 fail-closed(I6)。
-  if (stored.mcpAccessToken && issuedToCurrentClient()) process.env.CODEPUPPY_MCP_TOKEN = stored.mcpAccessToken
 }
 
 // Called once at startup, AFTER preferAppEnv() and BEFORE the sidecar forks (index.ts), so the
@@ -651,7 +632,6 @@ async function completeAuth(parsed: URL) {
     // deep-link callback can cold-start the app, and ad-hoc-signed builds quit on relaunch (see ADR-017).
     mode: "platform",
     platformAccessTokens: tokens.platform_access_tokens,
-    mcpAccessToken: tokens.mcp_access_token,
     archiveAccessToken: tokens.archive_access_token,
     refreshToken: tokens.refresh_token,
     sessionId: tokens.session_id,
@@ -735,11 +715,8 @@ export function decodeTokenResponse(value: unknown): TokenResponse {
     }
     platformAccessTokens[purpose] = token
   })
-  // `#1195`:可选顶层 `mcp_access_token`。缺席合法;存在则必须是非空字符串(空串/非字符串
-  // 是签发端契约破损,fail-loud),内容当不透明凭证 —— 真伪由 RS(MCP 面)验。
-  if (response.mcp_access_token !== undefined && (typeof response.mcp_access_token !== "string" || !response.mcp_access_token))
-    throw invalidTokenResponse()
-  // `#1324`(REQ-160):同一条规矩 —— 缺席合法,存在则必须是非空字符串(空串/非字符串是签发端
+  // #1897:顶层 `mcp_access_token` 桌面不再消费(云 MCP 退役),在不在、什么形状都不看。
+  // `#1324`(REQ-160):可选顶层字段 —— 缺席合法,存在则必须是非空字符串(空串/非字符串是签发端
   // 契约破损,fail-loud),内容当不透明凭证。
   if (
     response.archive_access_token !== undefined &&
@@ -757,7 +734,6 @@ export function decodeTokenResponse(value: unknown): TokenResponse {
   const endpoints = response.endpoints !== undefined ? decodeEndpointDiscovery(response.endpoints) : undefined
   return {
     platform_access_tokens: platformAccessTokens,
-    ...(response.mcp_access_token !== undefined ? { mcp_access_token: response.mcp_access_token } : {}),
     ...(response.archive_access_token !== undefined ? { archive_access_token: response.archive_access_token } : {}),
     ...(response.refresh_token !== undefined ? { refresh_token: response.refresh_token } : {}),
     ...(response.session_id !== undefined ? { session_id: response.session_id } : {}),
@@ -1002,10 +978,7 @@ async function doRefresh(): Promise<Exclude<RenewalOutcome, "still-valid">> {
   stored = {
     ...stored,
     platformAccessTokens: tokens.platform_access_tokens,
-    // `#1195`:整体覆盖,**不** `?? stored.mcpAccessToken` —— 信封缺席就清除。留旧值没有意义
-    // (15 分钟 TTL,留到下个周期已过期)且违反 I6 的「缺席无回退」。
-    mcpAccessToken: tokens.mcp_access_token,
-    // `#1324`:与上一行同法整体覆盖 —— 存档凭证随每次刷新更新,信封缺席即清除。
+    // `#1324`:整体覆盖 —— 存档凭证随每次刷新更新,信封缺席即清除。
     archiveAccessToken: tokens.archive_access_token,
     refreshToken: tokens.refresh_token ?? stored.refreshToken,
     sessionId: tokens.session_id ?? stored.sessionId,
@@ -1106,7 +1079,6 @@ export async function logout(): Promise<void> {
   // sidecar kept billing on the old token and a later login could bleed the prior identity.
   delete process.env.CODEPUPPY_API_KEY
   delete process.env.CODEPUPPY_CLOUD_TOKEN
-  delete process.env.CODEPUPPY_MCP_TOKEN
   try {
     rmSync(authFilePath(), { force: true })
   } catch {}

@@ -187,20 +187,17 @@ async function boot() {
   if (!catalog) throw new Stop(2, "platform model catalog could not be downloaded")
   log(`platform catalog fetched ${catalog.fetchedAt}`)
   if (input.dryRun) {
-    // The product's endpoint overrides point the model proxy and cloud MCP at a closed loopback port. An override also turns off
+    // The product's endpoint overrides point the model proxy and the cloud API at a closed loopback port. An override also turns off
     // the relay/direct fallback (codepuppy-endpoints.ts relayConfigured), so no model request can reach a paid gateway.
     process.env.CODEPUPPY_PLATFORM_URL = "http://127.0.0.1:9"
     process.env.CODEPUPPY_CLOUD_URL = "http://127.0.0.1:9"
-    process.env.CODEPUPPY_MCP_URL = "http://127.0.0.1:9/mcp"
   }
   // In place of initAuthEnv (the service-only key is not a purpose token): the same variables applyAuthEnv derives.
   const endpoints = preferredEndpoints()
   process.env.CODEPUPPY_BASE_URL = `${endpoints.platform}${CODEPUPPY_PATHS.modelProxy}`
-  process.env.CODEPUPPY_CLOUD_MCP_URL = endpoints.mcp ?? `${endpoints.cloud}${CODEPUPPY_PATHS.mcpGateway}`
   process.env.CODEPUPPY_API_KEY = key
   process.env.CODEPUPPY_CLOUD_TOKEN = key
-  process.env.CODEPUPPY_MCP_TOKEN = key
-  log(`model proxy ${process.env.CODEPUPPY_BASE_URL} · cloud mcp ${process.env.CODEPUPPY_CLOUD_MCP_URL}`)
+  log(`model proxy ${process.env.CODEPUPPY_BASE_URL}`)
   const truth = reconcileEngineConfigTruth(logger, { factorySkillDirs: [] })
   if (!truth.skipped && truth.bailedOut) throw new Stop(2, `engine config reconcile bailed out: ${truth.bailedOut}`)
   const dangling = runBootDanglingSweep({ userDataPath: userData, engineDataPath: engineDataDir(process.env, homedir()), log: logger })

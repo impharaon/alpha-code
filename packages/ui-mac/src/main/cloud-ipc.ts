@@ -124,8 +124,8 @@ function afterRunSaved(directory: string, runId: string, saved: CloudRunManifest
   if (!mirrored.ok && mirrored.reason !== "not the user workspace" && mirrored.reason !== "no files")
     getLogger().warn(`cloud: outputs mirror failed for ${runId}: ${mirrored.reason}`)
   // #660 裁决 A1:落盘 settle(镜像也跑完)之后,向「全部存活窗口」广播一条最小提示事件。
-  // 刻意不同于 cloud-artifact-progress 的单窗口 wc.send:CloudRunWatcher 只活在某一个窗口,
-  // 关心这次结果的产物面板可能在另一个窗口 —— 单窗口发送会漏掉跨窗口那一半。
+  // 刻意不同于 cloud-artifact-progress 的单窗口 wc.send:发起派发的那个窗口不一定是
+  // 关心这次结果的产物面板所在的窗口 —— 单窗口发送会漏掉跨窗口那一半。
   // 载荷只有 directory + runId:这是「去重读」的提示,不是数据源(面板收到后仍走
   // projectUsage / list 重新取真相),多带任何字段都会变成第二份会漂移的真相。
   // #1551:面板据它提示「有一次新的云任务结果已回到本地」—— 列表 / 下载 / 登记有任何失败都不是这句话。
@@ -145,7 +145,7 @@ const tracker = createCloudRunTracker({
     read: () => pendingStore?.read(),
     write: (runs) => pendingStore?.write(runs),
   },
-  // #420:助手经 MCP 派发的任务没有界面订阅,tracker 的状态查询与 SSE 是 main 侧看得见它终态的地方,通知从这里发
+  // #420:助手经原生 `cloud_dispatch` 派发的任务没有界面订阅,tracker 的状态查询与 SSE 是 main 侧看得见它终态的地方,通知从这里发
   // (与界面派发两路都到时由 notify 的 jobId+终态去重只弹一次)。
   status: async (id) => {
     const status = await getCloudJobStatus(id)
@@ -218,6 +218,16 @@ const runRequest = (directory: unknown, runId: unknown) =>
   typeof directory === "string" && directory.length > 0 && typeof runId === "string" && isSafeRunId(runId)
     ? { directory, runId }
     : null
+
+/** #1897:定制中心受理的任务交给 tracker(无会话来源,不回流到对话);目录或 run id 不合法 ⇒ 不跟踪。 */
+function trackAccepted(directory: unknown, runId: unknown) {
+  const run = runRequest(directory, runId)
+  if (run) tracker.track(run)
+}
+function trackSent<T extends { status: string; job?: { job_id: string }; directory?: string }>(result: T): T {
+  if (result.status === "sent") trackAccepted(result.directory, result.job?.job_id)
+  return result
+}
 
 const uploadService = createMainUploadService({
   identity: () => getAccessTokenIdentity("cloud.dispatch"),
@@ -371,7 +381,13 @@ export function registerCloudIpcHandlers() {
     openWalletWindow(url)
   })
   // The existing input.diff/code-review route is grandfathered and does not mint an upload manifest.
-  ipcMain.handle("cloud-dispatch", (_event: IpcMainInvokeEvent, envelope: CloudJobEnvelope) => dispatchCloudJob(envelope))
+  // #1897:定制中心派发带上结果目录,受理即由主进程跟踪到产物落盘(与原生 `cloud_dispatch` 同一个 tracker),
+  // 窗口关掉也照样回到本地;界面只读 `cloud-run-state`,不再自己 saveRun。
+  ipcMain.handle("cloud-dispatch", async (_event: IpcMainInvokeEvent, envelope: CloudJobEnvelope, directory?: unknown) => {
+    const result = await dispatchCloudJob(envelope)
+    if (!("error" in result)) trackAccepted(directory, result.job_id)
+    return result
+  })
   ipcMain.handle("cloud-upload", async (event: IpcMainInvokeEvent, intent: CloudUploadIntent) => {
     // #1895:不认识的管线 kind 不弹文件选择框,直接具名拒绝(prepare 里还会再判一次)。
     if (!isExplicitUploadKind(intent?.kind))
@@ -387,10 +403,10 @@ export function registerCloudIpcHandlers() {
         for (const [key, id] of videoSenders) if (id === senderId) videoSenders.delete(key)
       })
     }
-    return assertSafeUploadResult(await uploadService.prepare(event.sender.id, intent, selection))
+    return trackSent(assertSafeUploadResult(await uploadService.prepare(event.sender.id, intent, selection)))
   })
   ipcMain.handle("cloud-upload-confirm", async (event: IpcMainInvokeEvent, requestId: string) =>
-    assertSafeUploadResult(await uploadService.confirm(event.sender.id, requestId)),
+    trackSent(assertSafeUploadResult(await uploadService.confirm(event.sender.id, requestId))),
   )
   ipcMain.handle("cloud-upload-cancel", (event: IpcMainInvokeEvent, requestId: string) =>
     assertSafeUploadResult(uploadService.cancel(event.sender.id, requestId)),

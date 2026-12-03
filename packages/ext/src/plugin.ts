@@ -28,7 +28,6 @@ import { loadProjectPlugins, projectPluginContext, trackMcpNamespaces } from "./
 import { applyPromptTakeover } from "./codepuppy-prompts"
 import { applyFactoryDeny, factoryDeniedSkills } from "./factory-deny"
 import { rebrandSystem } from "./prompt-rebrand"
-import { validateCloudToolInput, validateCloudToolOutput } from "./cloud-contract-hook"
 import { platformRequestCredentialHeader } from "./platform-credential-header"
 import { EXTERNAL_DIRECTORY_AGENTS, externalDirectoryRules, placeAfterBase } from "./external-directory-rule"
 import { codePuppyWebSearchFailureOf, searchExa } from "./exa-websearch"
@@ -36,14 +35,8 @@ import { estimateRequestTokens, fitOutputBudget } from "./output-budget"
 // REQ-157 `#1284`:alpha 送进模型上下文的每段字都在 context-injection.ts 登记并声明上限。import 本身就是
 // 一道闸 —— 任何片段超限,登记簿在模块装载时抛出,ext 整个装不上(2.x 记该插件 failed,`#1665` I4 让 sidecar 不报 ready),
 // 而不是悄悄截一段发出去。
-import { CLOUD_CONTRACT_REFUSED_ID, PACKAGE_LANGUAGE_CONTEXT_ID, PACKAGE_LANGUAGE_RESULT_ID, renderInventory, renderTemplate, renderWrapper } from "./context-injection"
-import {
-  assertWebSearchToolAllowed,
-  computeMcpOwnership,
-  installCloudMcp,
-  UNVERIFIED_MCP_OWNERSHIP,
-  type McpOwnership,
-} from "./cloud-websearch-kill"
+import { PACKAGE_LANGUAGE_CONTEXT_ID, PACKAGE_LANGUAGE_RESULT_ID, renderInventory, renderWrapper } from "./context-injection"
+import { assertWebSearchToolAllowed } from "./web-search-kill-switch"
 import { createHubBridge, delegatePackageManagerShell, processParentPort, type HubBridge } from "./hub-bridge"
 import { createHubTools, TIER_READ_ONLY_RESOURCES } from "./hub-tools"
 import { TOOL_POLICY_DEFAULT } from "./policy/catalog"
@@ -62,7 +55,7 @@ import { readPackageAllowSet } from "./gen-skill-paths"
 import { enabledPluginBinDirectories, managedMcpAllowedHere, managedSkillAllowedHere, managedSkillIdentity } from "./package-scope"
 import { modelFacts } from "./model-facts"
 import { documentSessionActive, publishedDocumentHost, recordDocumentPageView, registerDocumentTools } from "./document-register"
-import { CLOUD_VISION_TOOL, cloudVisionToolId } from "./cloud-vision"
+import { CLOUD_VISION_TOOL } from "./cloud-vision"
 import { createCloudTools, subscribeCloudRuns } from "./cloud-tools"
 import { createCloudVisionHooks } from "./cloud-vision-hooks"
 import { createAttachmentReaderHooks } from "./attachment-reader-hooks"
@@ -186,9 +179,6 @@ export const CodePuppyExt: Plugin.Plugin = {
         return !managed || managedSkillAllowedHere(managed, readPackageAllowSet(bootstrap.paths.globalRoot), projectRootFor(directory)?.directory)
       }
 
-      // #223 R7:MCP 治理归属是**本 Location** 的状态 —— 由本 Location 的 mcp.transform 写、显式传给本 Location 的执行钩子;
-      // 模块侧不留可变状态(I2 的进程级对象里只有桥与调度器)。没算出来 = 没有治理 server = 豁免不给(fail-closed)。
-      let mcpOwnership: McpOwnership = UNVERIFIED_MCP_OWNERSHIP
       // #1700:本 Location 的项目文档里停用(`disable: true`)的助手;由下面的 agent.transform 写,排在 post 段之后的 agent 尾巴移除它们。
       let disabledAgents = new Set<string>()
       const agentRegistered = (agentID: string) =>
@@ -244,7 +234,7 @@ export const CodePuppyExt: Plugin.Plugin = {
         editor.add(vision.tool())
         editor.add(cloudVideo.tool)
         for (const tool of editor.list()) {
-          const stage = tool.id === "shell" ? "generate" : tool.id === "read" || tool.id === CLOUD_VISION_TOOL || tool.id === cloudVisionToolId(bootstrap) ? "inspect" : undefined
+          const stage = tool.id === "shell" ? "generate" : tool.id === "read" || tool.id === CLOUD_VISION_TOOL ? "inspect" : undefined
           if (!stage) continue
           editor.update(tool.id, (entry) => {
             const execute = entry.execute
@@ -279,7 +269,6 @@ export const CodePuppyExt: Plugin.Plugin = {
         }, cause => error(`[@codepuppy/ext] package language preview failed: ${describe(cause)}`))
       })
       cleanups.push(async () => { releaseLanguageOpens(); previewDiagnostics.clear(); await languages.dispose() })
-      await context.tool.transform((editor) => vision.transform(editor))
       videoFacts = await policy.videoToolFacts()
       await context.tool.transform(cloudVideo.transform)
 
@@ -299,13 +288,10 @@ export const CodePuppyExt: Plugin.Plugin = {
 
       // ── 执行钩子(P7)────────────────────────────────────────────────────────────────────────
       await context.tool.hook("execute.before", async (event) => {
-        // #223 R3→R5 / L5r:web search 主权判决 —— 抛出即拒掉这次调用(2.x 只有 execute.before 允许失败,抛出被转成
-        // Tool.Error,只结束这一次调用)。命中面:任何 MCP server 上看起来是 web search 的工具,以及 2.x 内置的 `websearch`;
-        // 治理云 server 的豁免按本 Location 核验过的端点身份判。理由与边界见 cloud-websearch-kill.ts。
-        assertWebSearchToolAllowed(event.tool, bootstrap, mcpOwnership)
-        validateCloudToolInput(event.tool, event.input, bootstrap, mcpOwnership)
-        // `#1419`:模型追问 —— `codepuppy_vision` 的 image 由引用换成压缩后的 base64。
-        await vision.toolBefore(event)
+        // #223 R3→R5 / L5r / ADR-046 D3:web search 逃生开关 —— 抛出即拒掉这次调用(2.x 只有 execute.before 允许失败,抛出被
+        // 转成 Tool.Error,只结束这一次调用)。命中面:原生 `cloud_web_search`、2.x 内置的 `websearch` 与按名字认出的第三方搜网工具。
+        // 理由与边界见 web-search-kill-switch.ts。
+        assertWebSearchToolAllowed(event.tool, bootstrap)
         // #1700 AC-04:派发项目里停用、引擎里也确实已经没有的助手 —— 引擎只会说 `Unknown agent`,这里说明它是被停用的。
         // 按最终状态判(Codex R1/1 M1):尾巴还没放上去时它还在,照常派发。
         const agent = (event.input as { agent?: unknown } | undefined)?.agent
@@ -328,7 +314,6 @@ export const CodePuppyExt: Plugin.Plugin = {
       })
       await context.tool.hook("execute.after", (event) => {
         if (event.status === "error") {
-          vision.toolAfter(event)
           // `#1449` / `#1445`(#1662 parity):Code Puppy 的 exa 供应商(exa-websearch.ts)抛出的具名结局,被 2.x 的 websearch 工具包成了
           // 通用的「Unable to search the web for …」;这里换回 0.1.26 的那句话(或供应商原文)。只认那个类型,不看文案。
           // 429 时供应商抛的是引擎认得出的 HttpClientError(random 才会换同伴),具名结局在它的 cause 里 —— 沿 cause 链找。
@@ -340,18 +325,6 @@ export const CodePuppyExt: Plugin.Plugin = {
           if (inner instanceof Error && inner.message) (event.error as { message: string }).message = inner.message
           return
         }
-        if (event.status !== "completed") return
-        // 2.x 的 execute.after 不允许失败(`packages/core/src/plugin/hooks.ts:23`):契约不符时把结果换成一句响亮的拒绝,
-        // 不让一份没核过的结果原样回到模型。
-        try {
-          validateCloudToolOutput(event.tool, event.result, bootstrap, mcpOwnership)
-        } catch (cause) {
-          error(`[@codepuppy/ext] cloud tool ${event.tool} result refused: ${describe(cause)}`)
-          event.result = { content: renderTemplate(CLOUD_CONTRACT_REFUSED_ID, { name: event.tool }), metadata: { codepuppy: { contractRefused: true } } }
-          vision.toolAfter({ ...event, status: "error" })
-          return
-        }
-        vision.toolAfter(event)
       })
 
       // ── 请求组装(P3 / P4 / P5 / P6)─────────────────────────────────────────────────────────
@@ -488,16 +461,6 @@ export const CodePuppyExt: Plugin.Plugin = {
       }
 
       await context.mcp.transform(async (editor) => {
-        // #223 R5 / M3:云 MCP 的完整定义只由 ext 在这里装 —— 本句能执行 = 本 Location 的 ext 已装上、上面的执行闸已注册。
-        try {
-          // Main omits the effective server when its owning package is off. Rearm only an injected entry.
-          const installed = bootstrap.cloudMcp && editor.get(bootstrap.cloudMcp.name)
-            ? installCloudMcp(editor, bootstrap) : undefined
-          if (installed) log(`[@codepuppy/ext] cloud MCP server "${installed}" installed — the web search sovereignty gate is registered in this Location`)
-        } catch (cause) {
-          error(`[@codepuppy/ext] cloud MCP install failed: ${describe(cause)}`)
-        }
-        let merged = true
         try {
           const projectMcp = new Set(applyProjectMcp(editor, extConfig().mcp, error))
           // I-11(design v9 §4.4「收口」):受管全局 MCP 开不开只看允许集,排在所有配置文档之后。读不到 ⇒ 非云、非项目 MCP 全停。
@@ -513,7 +476,7 @@ export const CodePuppyExt: Plugin.Plugin = {
               editor.remove(name)
               continue
             }
-            if (name === bootstrap.cloudMcp?.name || projectMcp.has(name) || (allowSet && !managed.has(name))) continue
+            if (projectMcp.has(name) || (allowSet && !managed.has(name))) continue
             const disabled = !managedMcpAllowedHere(name, allowSet, projectRootFor(directory)?.directory)
             editor.update(name, (config) => {
               // Main publishes real definitions only after the credential acknowledgement.
@@ -534,12 +497,7 @@ export const CodePuppyExt: Plugin.Plugin = {
             }
           }
         } catch (cause) {
-          merged = false
           error(`[@codepuppy/ext] project MCP merge failed: ${describe(cause)}`)
-        } finally {
-          // #223 R6/R7:归属在本 Location 的 MCP 定义全部就位之后才算;合并中途出错 ⇒ fail-closed。
-          mcpOwnership = merged ? computeMcpOwnership({ mcp: Object.fromEntries(editor.list()) }, bootstrap.cloudMcp) : UNVERIFIED_MCP_OWNERSHIP
-          if (bootstrap.switches.extVerbose) log(`[@codepuppy/ext] MCP ownership (${directory}): ${JSON.stringify(mcpOwnership)}`)
         }
       })
       await context.agent.transform((editor) => {

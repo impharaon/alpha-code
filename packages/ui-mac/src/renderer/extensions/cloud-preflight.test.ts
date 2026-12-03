@@ -1,4 +1,4 @@
-// alpha-code#1686 AC-02 渲染半场:两种云发送框(目录表单 CloudFormBox、旧版云条目 CloudDispatchBox 的输入框分支与
+// alpha-code#1686 AC-02 渲染半场:两种云发送框(CloudFormBox 的目录表单分支、旧版管线条目的输入框分支与
 // 代码审查分支)在提交前显示的预检区 —— DESIGN-cloud-job-form-preflight §4.4 状态表逐个状态、取数时机、乱序与换号、
 // 只作提示不拦提交、按钮行主按钮最右。预检回复取自平台随契约发布的 producer fixture(真路由采集),只做最小变体,
 // 每个变体都先过桌面的严格解码器,保证仍是平台会发的形状。
@@ -14,7 +14,6 @@ import { build } from "vite"
 import { decodeContract, type AccountStatusV1 } from "@codepuppy/contracts-consumer"
 import type { createComponent, createSignal } from "solid-js"
 import type { render } from "solid-js/web"
-import type { CloudDispatchBox } from "./cloud-dispatch-box"
 import type { CloudFormBox } from "./cloud-form-box"
 import type { CloudJobEnvelope } from "../../preload/types"
 import type { CloudBehaviorV1 } from "@codepuppy/kernel"
@@ -49,7 +48,6 @@ const runtime = (await import(pathToFileURL(join(directory, "runtime.js")).href)
   createSignal: typeof createSignal
   render: typeof render
   CloudFormBox: typeof CloudFormBox
-  CloudDispatchBox: typeof CloudDispatchBox
   resetAuthRecoveryForTests: () => void
   resetPreflightBudgetForTests: () => void
 }
@@ -133,7 +131,9 @@ function mount(
         confirmUpload: async () => ({ status: "cancelled" }),
         cancelUpload: async () => ({ status: "cancelled" }),
         status: async () => ({ error: "unused" }),
-        saveRun: async () => ({ ok: true, dir: "/synthetic/results/run", files: [], warnings: [], failures: [] }),
+        getRunState: async (directory: string, runId: string) => ({ directory, runId, sessionID: null, job: { status: "completed" }, delivery: { status: "saved" } }),
+        onRunState: () => () => {},
+        trackRun: async () => ({ ok: true }),
         cancel: async () => ({ schema_version: 1, job_id: accepted.job_id, status: "cancelling", accepted: true }),
         subscribe: async () => ({ ok: true }),
         unsubscribe: async () => ({ ok: true }),
@@ -155,7 +155,7 @@ function mount(
               },
               ready,
             })
-          : runtime.createComponent(runtime.CloudDispatchBox, {
+          : runtime.createComponent(runtime.CloudFormBox, {
               get spec() {
                 return { pipelineKind: options.task?.() ?? TASK[box], budgetDefaults: { max_iter: 3 } } as never
               },

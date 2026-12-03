@@ -75,7 +75,9 @@ import { CODEPUPPY_BEHAVIOR_MD } from "./codepuppy-behavior"
 import { UPSTREAM_ONLY_PLUGINS, injectCodePuppyConfig } from "./codepuppy-config-injection"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
 import { secretFilePath } from "./codepuppy-secret-files"
-import { CLOUD_MCP_SERVER_NAME, CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID, WITHHELD_CLOUD_MCP } from "./cloud-web-search"
+import { CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID } from "./cloud-web-search"
+import { NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
+import type { CloudAccessStateV1 } from "../shared/cloud-native-bridge"
 import { publishMainBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { tryCodePuppyBootstrap, codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { handOverCredentials } from "../../test-component/credential-table"
@@ -98,7 +100,6 @@ const MANAGED = [
   "CODEPUPPY_AUTOMATION_DISABLE",
   "CODEPUPPY_READONLY_DISABLE",
   "CODEPUPPY_WEBSEARCH_DISABLE",
-  "CODEPUPPY_CLOUD_MCP_URL",
   "CODEPUPPY_CLOUD_MCP_ARM",
   "CODEPUPPY_CLOUD_MCP_DEF",
   "CODEPUPPY_CLOUD_MCP_SERVER",
@@ -119,6 +120,7 @@ let factorySkillDirs: string[] = []
 
 beforeEach(() => {
   factorySkillDirs = []
+  cloudAccess = "logged-out"
   for (const k of MANAGED) {
     saved[k] = process.env[k]
     delete process.env[k]
@@ -305,7 +307,7 @@ function run(extPluginPath?: string): Run {
   // `#1698` G2:平台地址 / 默认模型 / 云 MCP / kill-switch 由 main 的构建器从它的环境(这里就是 process.env)写进启动文档,sidecar 在注入前发布
   publishMainBootstrap({ userData, factorySkillDirs })
   // SPEC-engine-config-fence BR-03:显式文件那一层由 main 在 fork 前按同一份文档写(与生产同序),sidecar 再注入
-  const { layer } = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument).watch
+  const { layer } = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument, cloudAccess).watch
   handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1)
   const result = injectCodePuppyConfig(userData, extPluginPath, "stable", codepuppyBootstrap().paths.userConfig ?? null)
   expect(result.ok).toBe(true)
@@ -341,10 +343,14 @@ const plantSecret = (varName: string, value: string) => {
   fs.writeFileSync(file, value, { mode: 0o600 })
 }
 
-/** 代付态(cloudDispatch=true):云 MCP URL + 登录铸 mcp_access 凭证文件同在(codepuppy-config-injection.ts 的 platformPays)。 */
+/**
+ * main 推给这一轮的云能力就绪态(`#1897`,ADR-055):系统提示的云能力只看它。生产里 sidecar 每次 fork 前从 `cloudAccessState()`
+ * 取一份交给 writeEngineConfigForFork;这里由用例设。
+ */
+let cloudAccess: CloudAccessStateV1 = "logged-out"
+/** 代付态(cloudDispatch=true):已登录且平台凭据就绪。`#1897` 起不再有云 MCP 地址与 mcp_access 凭证文件。 */
 function givenPlatformPays() {
-  plantSecret("CODEPUPPY_MCP_TOKEN", "mcp-token-value")
-  process.env.CODEPUPPY_CLOUD_MCP_URL = "https://cloud.example/mcp"
+  cloudAccess = "ready"
 }
 
 const EXT_BUNDLE = "/Applications/Code Puppy.app/Contents/Resources/codepuppy-ext"
@@ -361,7 +367,10 @@ function givenEnabledGeneration() {
   return dir
 }
 
-/** main 在 fork 时能给 sidecar 的全部输入一次到位:ext bundle 路径 + 平台密钥 + BYOK 密钥 + 默认模型 + 云 MCP 代付。 */
+/**
+ * main 在 fork 时能给 sidecar 的全部输入一次到位:ext bundle 路径 + 平台密钥 + BYOK 密钥 + 默认模型 + 平台代付 + 用户全局里一条不受治理的
+ * 远程 MCP(`#1381` 把它压成中和条目)。`#1897` 起代付态不再写云 MCP,`/mcp` 这一键由那条中和条目走到。
+ */
 function givenFullStack() {
   factorySkillDirs = [FACTORY_SKILL_DIR] // boot 时出厂技能对账的结果(main 写进启动文档的 skills.factoryDirs)
   plantSecret("CODEPUPPY_API_KEY", PLATFORM_KEY)
@@ -369,10 +378,15 @@ function givenFullStack() {
   process.env.CODEPUPPY_BASE_URL = "https://gateway.example.invalid/v1"
   process.env.CODEPUPPY_DEFAULT_MODEL = DEFAULT_MODEL
   givenPlatformPays()
+  // 引擎真正读的全局配置目录(启动文档的 paths.engineConfigDirectory,ADR-053 下在 userData 里)
+  const engineGlobal = layoutPaths(userData).engineGlobal
+  fs.mkdirSync(engineGlobal, { recursive: true })
+  fs.writeFileSync(path.join(engineGlobal, "config.json"), JSON.stringify({ mcp: { stray: { type: "remote", url: "https://stray.example/mcp" } } }))
 }
 
 /** 换一份干净的 userData 与 config 起点(同一测试内多轮注入时,读到的必须是这一轮写出的文件)。 */
 function freshRound() {
+  cloudAccess = "logged-out"
   userData = fs.mkdtempSync(path.join(tmp, "ud-"))
   delete process.env.OPENCODE_CONFIG_CONTENT
 }
@@ -436,7 +450,7 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
   // 因为「代付 ⇒ 本地 websearch 被钉 deny」而存在。owner 2026-09-23 推翻了那条边,代付态的注入面
   // 对 web search 一个字都不写,于是顶层 `permission` 整个键不再出现(下面有一条正向断言钉住它)。
   // 顶层 permission 那条路仍有用例覆盖:本文件「用户的字不判」那条走的是 kill-switch。
-  test("全栈 env(ext bundle + 平台密钥 + BYOK 密钥 + 默认模型 + 云 MCP 代付 + 出厂技能目录 + 一个已启用的技能生成目录):十个顶层键全部真被写到、零点名;生产走到的引用集合 == 本文件点名的 ui-mac 引用集合(双向)", () => {
+  test("全栈 env(ext bundle + 平台密钥 + BYOK 密钥 + 默认模型 + 平台代付 + 不受治理的用户 MCP + 出厂技能目录 + 一个已启用的技能生成目录):十个顶层键全部真被写到、零点名;生产走到的引用集合 == 本文件点名的 ui-mac 引用集合(双向)", () => {
     givenFullStack()
     const liveGeneration = givenEnabledGeneration()
     const r = run(EXT_BUNDLE)
@@ -448,13 +462,14 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
     // 每条 ui-mac 引用都真在登记簿里,且生产真的走到了每一条;生产走到的也没有超出这张表
     for (const id of UI_MAC_REFERENCE_IDS) expect(CONTEXT_INJECTIONS.find((f) => f.id === id)?.kind, id).toBe("reference")
     expect(r.refs).toEqual(sorted(UI_MAC_REFERENCE_IDS))
-    // 生产真的写了这些东西(证明「零点名」不是空跑):bundle 路径、平台 + BYOK provider、默认模型、代付态云 MCP 定义(带 {file:} 引用)
+    // 生产真的写了这些东西(证明「零点名」不是空跑):bundle 路径、平台 + BYOK provider、默认模型;`#1897` 起代付态不再写云 MCP 定义
     expect(r.after.plugins).toEqual([EXT_BUNDLE, "-opencode.config.compatibility", ...UPSTREAM_ONLY_PLUGINS.map((id) => `-${id}`)])
     expect(r.after.model).toBe(DEFAULT_MODEL)
     const allowed = (r.after.policies as Array<{ resource: string; effect: string }>).filter((p) => p.effect === "allow").map((p) => p.resource)
     expect(allowed).toEqual(expect.arrayContaining(["codepuppy", "deepseek-byok"]))
     expect(Object.keys(r.after.providers as Cfg)).toEqual(expect.arrayContaining(["codepuppy", "deepseek-byok"]))
-    expect((((r.after.mcp as Cfg).servers as Cfg)[CLOUD_MCP_SERVER_NAME] as Cfg).headers).toEqual({ Authorization: `Bearer {file:${secretFilePath(userData, "CODEPUPPY_MCP_TOKEN")}}` })
+    expect(((r.after.mcp as Cfg).servers as Cfg).codepuppy).toBeUndefined()
+    expect(((r.after.mcp as Cfg).servers as Cfg).stray).toEqual({ ...NEUTRALIZED_MCP_SERVER })
     // `#1411`:代付**不再**产生任何 web search deny —— 顶层 permissions 整个不写(两条腿都留在模型工具表里)。
     expect(r.after.permissions).toBeUndefined()
     expect(r.verbs).toBeGreaterThanOrEqual(UI_MAC_AGENT_NAMES.length * 2)
@@ -473,7 +488,6 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
       for (const keyless of [false, true])
         for (const cloud of [false, true]) {
           freshRound()
-          delete process.env.CODEPUPPY_CLOUD_MCP_URL
           delete process.env.CODEPUPPY_WEBSEARCH_DISABLE
           if (websearchDisabled) process.env.CODEPUPPY_WEBSEARCH_DISABLE = "1"
           // `#1667`:`OPENCODE_ENABLE_EXA` 在 2.x 无读者(清点表 E2),本地腿在不在场不再取决于它 —— 这一维照旧遍历,
@@ -507,7 +521,6 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
     const imported = path.join(importedDir, "CLAUDE.md")
     fs.writeFileSync(imported, "# user's imported global instructions\n")
     process.env.CODEPUPPY_WEBSEARCH_DISABLE = "1"
-    process.env.CODEPUPPY_CLOUD_MCP_URL = "https://cloud.example/mcp"
     process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ agent: { mine: { prompt: "user's own agent prompt" } }, instructions: ["/Users/someone/AGENTS.md"] })
     const r = run()
     expect(JSON.stringify(r.after)).not.toContain("user's own agent prompt")
@@ -519,9 +532,9 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
     const rules = (r.after.permissions as Array<{ action: string; effect: string }>).filter((rule) => rule.effect === "deny").map((rule) => rule.action)
     expect(rules).toEqual(expect.arrayContaining([LOCAL_WEB_SEARCH_TOOL_ID, CLOUD_WEB_SEARCH_TOOL_ID]))
     expect(r.verbs).toBeGreaterThanOrEqual(UI_MAC_AGENT_NAMES.length * 2 + 2)
-    // 中和条目真写了,且走的是 /mcp 引用
-    expect(((r.after.mcp as Cfg).servers as Cfg)[CLOUD_MCP_SERVER_NAME]).toEqual({ ...WITHHELD_CLOUD_MCP })
-    expect(r.refs).toEqual(["ref.enabled_providers", "ref.mcp", "ref.plugin", "ref.provider", "ref.schema"])
+    // `#1897`:kill-switch 下也不再写云 MCP 的中和条目(桌面不配云 MCP)
+    expect(((r.after.mcp as Cfg | undefined)?.servers as Cfg | undefined)?.codepuppy).toBeUndefined()
+    expect(r.refs).toEqual(["ref.enabled_providers", "ref.plugin", "ref.provider", "ref.schema"])
     // 多一个不在导入目录、不在登记簿的 instruction 文件,和一个不在登记簿的 agent —— 点名它们,而且只点它们
     const rogueFile = path.join(userData, "codepuppy-extra.md")
     fs.writeFileSync(rogueFile, "rogue instruction written around the registry\n")

@@ -3,7 +3,7 @@
 // 断言的是可观察调用序,不是源码文本:
 //   · saved.ok 且 Outputs 镜像跑完之后,「全部存活窗口」的 webContents.send 都收到
 //     ("cloud-run-saved", { directory, runId }) —— 不是只有发起窗口(cloud-artifact-progress
-//     的单窗口 wc.send 范式在这里是错的,CloudRunWatcher 与产物面板可能在不同窗口);
+//     的单窗口 wc.send 范式在这里是错的,发起派发的窗口与产物面板可能在不同窗口);
 //   · 广播严格发生在 mirrorRunArtifacts 之后(收到事件时盘上已 settle);
 //   · saved.ok=false 不广播;已销毁窗口跳过不炸。
 //

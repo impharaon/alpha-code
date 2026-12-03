@@ -47,7 +47,6 @@ describe("CODEPUPPY_PATHS", () => {
     expect(CODEPUPPY_PATHS.modelProxy).toBe("/v1")
     expect(CODEPUPPY_PATHS.token).toBe("/auth/token")
     expect(CODEPUPPY_PATHS.uploadConsent).toBe("/auth/upload-consent")
-    expect(CODEPUPPY_PATHS.mcpGateway).toBe("/mcp")
     expect(CODEPUPPY_PATHS.models).toBe("/v1/models")
   })
 })

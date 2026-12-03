@@ -248,8 +248,7 @@ afterAll(async () => {
 })
 
 const authorizeButtons = () => Array.from(document.querySelectorAll<HTMLButtonElement>("[data-mcp-authorize]"))
-/** `#1594`:平台云连接器在连接器页有自己的一行(见下面「云连接器卡」各条),不再同时出一条已装行;
- *  已装 MCP 行的判据因此用一个普通的、手动加的 server 名来跑(引擎报回来、没有安装记录的那一类)。 */
+/** 已装 MCP 行的判据用一个普通的、手动加的 server 名来跑(引擎报回来、没有安装记录的那一类)。`#1897` 起定制中心没有云连接器行。 */
 const GENERIC_MCP = "docs-remote"
 /** `#1724`(BR-04,体验约定不露内部原因):行上只说本地化的短原因,引擎原文留在悬停 / 开发者详情。 */
 const genericDesc = () => document.querySelector<HTMLElement>(`[data-installed-row="mcp:${GENERIC_MCP}"] .codepuppy-ext-kit-desc`)
@@ -367,23 +366,7 @@ test("#1653 AC1 connecting MCP displays 准备中 without authorization", async 
   expect(authorizeButtons().length).toBe(0)
 })
 
-// ── 云连接器卡:用户看云通道状态的主要位置 ───────────────────────────────────────────────
-test("云连接器卡在 needs_auth 时说「需要重新登录」并给出同一个动作", async () => {
-  reset()
-  engineStatus = { codepuppy: { status: "needs_auth" } }
-  mount()
-
-  await waitFor(() => expect(document.querySelector(".codepuppy-ext-cloudst")?.textContent).toBe(zh["codepuppy.ext.mcpNeedsAuth"]))
-  // 「未连接(引擎会自动重连)」在这里是**假话**:没有令牌,引擎永远不会自己连上。
-  expect(document.body.textContent).not.toContain(zh["codepuppy.ext.cloudConnDisconnected"])
-  const buttons = authorizeButtons()
-  expect(buttons.length).toBe(1)
-
-  buttons[0]!.click()
-  await waitFor(() => expect(authenticateCalls).toEqual([{ name: "codepuppy" }]))
-  await waitFor(() => expect(document.querySelector(".codepuppy-ext-cloudst")?.textContent).toBe(zh["codepuppy.ext.cloudConnConnected"]))
-  expect(authorizeButtons().length).toBe(0)
-})
+// `#1897`(ADR-055)退役「云连接器卡在 needs_auth 时…」:定制中心不再有云连接器行(桌面不配云 MCP,原生云工具不经 MCP 授权)。
 
 test("带 {workspace} 的 Hub MCP 安装不打开目录选择器或确认框,只交出目录 ID", async () => {
   reset()
@@ -439,7 +422,7 @@ async function openCloudEntry(displayName: string) {
 test("`#624` 恢复中:云条目的「启用」按钮禁用(ready 时可用)", async () => {
   reset()
   recoveringAuth()
-  engineStatus = { codepuppy: { status: "connected" } }
+  engineStatus = {}
   mount()
   await openCloudEntry("云端代码审查")
   await waitFor(() => expect(primaryAddButton()).toBeDefined())
@@ -447,7 +430,7 @@ test("`#624` 恢复中:云条目的「启用」按钮禁用(ready 时可用)", a
 
   // 正向对照:同一条链、同一颗按钮,ready 时必须是可点的。
   reset()
-  engineStatus = { codepuppy: { status: "connected" } }
+  engineStatus = {}
   mount()
   await openCloudEntry("云端代码审查")
   await waitFor(() => expect(primaryAddButton()).toBeDefined())
@@ -461,146 +444,51 @@ test("`#624` 恢复中:code-review 详情的云派发按钮禁用(ready 时可�
 
   reset()
   recoveringAuth()
-  engineStatus = { codepuppy: { status: "connected" } }
+  engineStatus = {}
   mount()
   await openCloudEntry("云端代码审查")
   await waitFor(() => expect(dispatchButtons().length).toBeGreaterThan(0))
   expect(dispatchButtons().map((b) => b.disabled)).not.toContain(false)
 
   reset()
-  engineStatus = { codepuppy: { status: "connected" } }
+  engineStatus = {}
   mount()
   await openCloudEntry("云端代码审查")
   await waitFor(() => expect(dispatchButtons().length).toBeGreaterThan(0))
   expect(dispatchButtons().map((b) => b.disabled)).toContain(false)
 })
 
-// `#1594`:原「云能力」页顶的门控条收进云连接器那一行(批准稿 `#hub-connectors`:状态 + 一个动作)。
-test("`#624` 恢复中的云连接器行不谎称「未登录 / BYOK」,也不给 no-op 按钮", async () => {
-  reset()
-  recoveringAuth()
-  engineStatus = { codepuppy: { status: "connected" } }
-  mount()
-
-  await waitFor(() =>
-    expect(document.querySelector("[data-cloud-connector] .codepuppy-ext-cloudst")?.textContent).toBe(zh["codepuppy.ext.cloudConnRecovering"]),
-  )
-  // 用户此刻**已登录**且**已在 platform 模式** —— 「需登录」是假话。
-  expect(document.body.textContent).not.toContain(zh["codepuppy.ext.cloudConnNeedLogin"])
-  // 「切换到平台模式」点下去是 no-op;恢复中不给任何动作。
-  expect(document.querySelector("[data-cloud-connector] button")).toBeNull()
-  expect(document.body.textContent).not.toContain(zh["codepuppy.ext.cloudSwitchMode"])
-  expect(document.body.textContent).not.toContain(zh["codepuppy.ext.cloudLoginCta"])
-})
-
-test("`#624` 恢复中的连接器卡说「凭证恢复中」,不说「需登录平台模式」", async () => {
-  reset()
-  recoveringAuth()
-  engineStatus = { codepuppy: { status: "connected" } }
-  mount()
-
-  await waitFor(() =>
-    expect(document.querySelector(".codepuppy-ext-cloudst")?.textContent).toBe(zh["codepuppy.ext.cloudConnRecovering"]),
-  )
-  expect(document.body.textContent).not.toContain(zh["codepuppy.ext.cloudConnNeedLogin"])
-  // 恢复中不得谎称「已连接」—— 那正是这次要拦的放行。
-  expect(document.body.textContent).not.toContain(zh["codepuppy.ext.cloudConnConnected"])
-})
-
-// ── `#1106`:注入面推迟的云连接,hub 观察到 disabled 时补上那一次 connect ────────────────────
-//
-// 注入面在「无已存 OAuth 凭证 ⇒ boot 连接注定 needs_auth」时把云 server 写成 enabled:false,
-// 引擎 boot 不再为它等 1.8–9.7 秒;这里验证被搬走的那次连接确实在 hub 时刻补上,
-// 且 `#733` 的补救链(needs_auth → 按钮 → authenticate)在其后原样成立。
-// 反向判据:把 use-extensions 的 kickDeferredCloudMcp 摘掉,下面第一、三条当场红。
-
-test("`#1106` 主线:disabled 云条目 → hub 补发一次 connect → needs_auth → 授权按钮点亮 → 授权成功", async () => {
-  reset()
-  engineStatus = { codepuppy: { status: "disabled" } }
-  mount()
-
-  // kick 恰好一次;引擎如实报回 needs_auth,`#733` 的卡片臂与按钮随之点亮。
-  await waitFor(() => expect(connectCalls).toEqual([{ name: "codepuppy" }]))
-  await waitFor(() => expect(document.querySelector(".codepuppy-ext-cloudst")?.textContent).toBe(zh["codepuppy.ext.mcpNeedsAuth"]))
-  await waitFor(() => expect(authorizeButtons().length).toBe(1))
-
-  // 其后的授权链与 `#733` 逐字相同 —— kick 不得再多发 connect。
-  authorizeButtons()[0]!.click()
-  await waitFor(() => expect(authenticateCalls).toEqual([{ name: "codepuppy" }]))
-  await waitFor(() => expect(document.querySelector(".codepuppy-ext-cloudst")?.textContent).toBe(zh["codepuppy.ext.cloudConnConnected"]))
-  expect(connectCalls).toEqual([{ name: "codepuppy" }])
-})
-
-test("`#1106` 只认云条目的 disabled:needs_auth 的 cloud 与 disabled 的别家 server 都不触发 connect", async () => {
-  reset()
-  engineStatus = { codepuppy: { status: "needs_auth" }, filesystem: { status: "disabled" } }
-  mount()
-
-  // 等到状态真的被读进来(按钮出现 = loadStatus 已完成),再断零 —— 不然是「没跑」冒充「没发」。
-  await waitFor(() => expect(authorizeButtons().length).toBe(1))
-  expect(connectCalls).toEqual([])
-})
-
-test("`#1106` kill-switch 的中和条目:kick 连到 127.0.0.1:1 即刻失败,不出授权按钮", async () => {
-  reset()
-  connectBehaviour = "econnrefused"
-  engineStatus = { codepuppy: { status: "disabled" } }
-  mount()
-
-  await waitFor(() => expect(connectCalls).toEqual([{ name: "codepuppy" }]))
-  // 结局 failed:卡片说「未连接」,没有一颗点了必失败的授权按钮(与今天的 kill-switch 呈现一致)。
-  await waitFor(() => expect(document.querySelector(".codepuppy-ext-cloudst")?.textContent).toBe(zh["codepuppy.ext.cloudConnDisconnected"]))
-  expect(authorizeButtons().length).toBe(0)
-})
-
-test("`#1106` 凭证其实已在(别处授权完成):kick 直接把它连上", async () => {
-  reset()
-  connectBehaviour = "connected"
-  engineStatus = { codepuppy: { status: "disabled" } }
-  mount()
-
-  await waitFor(() => expect(connectCalls).toEqual([{ name: "codepuppy" }]))
-  await waitFor(() => expect(document.querySelector(".codepuppy-ext-cloudst")?.textContent).toBe(zh["codepuppy.ext.cloudConnConnected"]))
-  expect(authorizeButtons().length).toBe(0)
-})
+// `#1897`(ADR-055)退役:两条 `#624` 云连接器行 / 卡用例与四条 `#1106` 补连用例。云连接器行随桌面云 MCP 删除,
+// `use-extensions` 的补连(kickDeferredCloudMcp)一并删除;恢复中的 fail-close 仍由上面两条「启用 / 派发按钮禁用」判。
 
 // Canonical route from route-manifest; live identity is published by the session workspace.
-test("#1645 AC4 hub follows current conversation directory and never claims connected without a project", async () => {
+// `#1897`:原用例以云连接器行为观察面;云连接器退役后改用一条普通的已装 MCP 行,判据不变 —— hub 读的是当前对话目录的状态。
+// (「没有项目时不说已连接」是云连接器行自己的规则,随它退役。)
+test("#1645 AC4 hub follows the current conversation directory", async () => {
   reset()
   statusesByDirectory = {
-    "/current": { codepuppy: { status: "connected" } },
-    "/failed": { codepuppy: { status: "failed", error: "Failed to get tools (timeout)" } },
-    "": { codepuppy: { status: "connected" } },
+    "/current": { [GENERIC_MCP]: { status: "connected" } },
+    "/failed": { [GENERIC_MCP]: { status: "failed", error: "Failed to get tools (timeout)" } },
+    "": { [GENERIC_MCP]: { status: "connected" } },
   }
   mount()
-  const state = () => document.querySelector("[data-cloud-connector] .codepuppy-ext-cloudst")?.textContent
-  await waitFor(() => expect(state()).toBe(zh["codepuppy.ext.cloudConnConnected"]))
+  await waitFor(() => expect(document.querySelector(`[data-installed-row="mcp:${GENERIC_MCP}"]`)?.textContent).toContain(zh["codepuppy.ext.enabledLive"]))
   expect(clientDirectories).toContain("/current")
   publishActiveSessionIdentity({ sessionID: "ses_1645", directory: "/failed", serverKey: "local" })
-  await waitFor(() => expect(state()).toBe(zh["codepuppy.ext.cloudConnDisconnected"]))
+  await waitFor(() => expect(genericDesc()?.textContent).toBe(zh["codepuppy.ext.hubReasonFailed"]))
   expect(clientDirectories).toContain("/failed")
   setPathname("/")
   await waitFor(() => expect(clientDirectories.at(-1)).toBeUndefined())
-  await flush()
-  expect(state()).toBe(zh["codepuppy.ext.cloudConnDisconnected"])
-  ;(document.querySelector("[data-cloud-connector]") as HTMLElement).click()
-  await waitFor(() => expect(document.querySelector(".codepuppy-ext-cloudst")?.textContent).toBe(zh["codepuppy.ext.cloudConnDisconnected"]))
 })
 
-test.each(["list", "detail"])("#1645 AC4 首页 %s 保留 needs_auth,只有已连接要求当前项目", async (surface) => {
+test("#1645 AC4 首页保留 needs_auth:授权按钮照常出现、照常走到引擎", async () => {
   reset()
   setPathname("/")
-  engineStatus = { codepuppy: { status: "needs_auth" } }
+  engineStatus = { [GENERIC_MCP]: { status: "needs_auth" } }
   mount()
   await waitFor(() => expect(authorizeButtons().length).toBe(1))
-  if (surface === "detail") {
-    ;(document.querySelector("[data-cloud-connector]") as HTMLElement).click()
-    await waitFor(() => expect(document.querySelector(".codepuppy-ext-cloudst")?.textContent).toBe(zh["codepuppy.ext.mcpNeedsAuth"]))
-    return
-  }
   authorizeButtons()[0]!.click()
-  await waitFor(() => expect(authenticateCalls).toEqual([{ name: "codepuppy" }]))
-  await waitFor(() => expect(document.querySelector(".codepuppy-ext-cloudst")?.textContent).toBe(zh["codepuppy.ext.cloudConnDisconnected"]))
+  await waitFor(() => expect(authenticateCalls).toEqual([{ name: GENERIC_MCP }]))
 })
 
 // 错误形状复用 codepuppy-remote-transport-retry.test.ts 的 Node 22 实测样本;#1653 R10 同属握手超时重试。

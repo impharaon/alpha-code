@@ -20,7 +20,7 @@
 
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { CLOUD_MCP_SERVER_NAME } from "./cloud-web-search"
+import { LEGACY_CLOUD_MCP_ORIGIN } from "../../../schema/src/codepuppy-cloud-tools"
 
 /** 与引擎 packages/opencode/src/mcp/auth.ts 的 `filepath` 同一 basename。 */
 export const ENGINE_MCP_AUTH_FILE = "mcp-auth.json"
@@ -69,10 +69,10 @@ export function sweepLegacyCloudMcpAuthEntry(
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { action: "none", reason: "not-object" }
   const data = parsed as Record<string, unknown>
-  if (!Object.prototype.hasOwnProperty.call(data, CLOUD_MCP_SERVER_NAME)) {
+  if (!Object.prototype.hasOwnProperty.call(data, LEGACY_CLOUD_MCP_ORIGIN)) {
     return { action: "none", reason: "no-cloud-entry" }
   }
-  const { [CLOUD_MCP_SERVER_NAME]: _removed, ...rest } = data
+  const { [LEGACY_CLOUD_MCP_ORIGIN]: _removed, ...rest } = data
   deps.writeFile(file, JSON.stringify(rest, null, 2))
   return { action: "removed", path: file }
 }

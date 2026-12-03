@@ -24,7 +24,7 @@ integration. Service wire formats remain owned by their producer repositories.
 | Chat archive turn upload (retention/moderation)                  | `alpha-web`                      | `chat-archive-uploader.ts`                   |
 | Enabled moderation keyword list (desktop pre-send check)         | `alpha-web`                      | `moderation-keywords.ts`, `moderation-ipc.ts` |
 | Model gateway and model registry                                 | `alpha-platform`                 | injected `alpha` provider                    |
-| Cloud Jobs HTTP/SSE, artifacts, schedules, MCP facade            | `alpha-platform`                 | main-process clients and injected MCP server |
+| Cloud Jobs HTTP/SSE, artifacts, schedules                        | `alpha-platform`                 | main-process clients and native ext tools    |
 | Account summary and billing transactions                         | `alpha-platform` account service | main-process account client                  |
 
 Current Code Puppy platform contracts are
@@ -282,36 +282,25 @@ built without `name`, both credit windows, `renewsAt` and `daysLeft`.
     as contract-incompatible; there is no compatibility branch.
   - *Status:* `cancelling` decodes as itself, and a dead dispatch arrives as
     `failed` plus `reason: "dispatch_dead"`, not as an eighth status value.
-- **MCP facade:** the desktop login envelope carries an optional top-level
-  `mcp_access_token` (REQ-144, `#1195`): a login-minted credential whose
-  audience is the Cloud MCP resource, rotated with every ~10-minute envelope
-  refresh and held opaquely by main (it never passes the `platform_access`
-  claims decoder). The credential reaches the engine only through the A6
-  `{file:}` secret channel: main mirrors it into the `CODEPUPPY_MCP_TOKEN` secret
-  file, and the injected cloud server definition is
-  `headers.Authorization = "Bearer {file:…CODEPUPPY_MCP_TOKEN}"` plus
-  `oauth: false` — the engine substitutes the file at config load, so the token
-  value enters neither the sidecar env nor `OPENCODE_CONFIG_CONTENT`. With
-  `oauth: false` the engine constructs no OAuth provider, touches no
-  `mcp-auth.json` entry, and opens no loopback: the interactive second
-  authorization (structurally broken by ten-minute sidecar rotation,
-  `#721`/`#1044`) is no longer a path, not a fixed one. At boot, before the
-  sidecar forks, main sweeps the legacy interactive-OAuth `cloud` entry out of
-  the shared `mcp-auth.json` once (third-party entries untouched; an
-  unparseable file is left alone). When the credential is
-  absent (logged out, or the issuer does not mint the field yet) the sidecar
-  injects a credential-free `enabled:false` definition — no fallback to
-  `CODEPUPPY_CLOUD_TOKEN`, no fallback to interactive OAuth, and never a `{file:}`
-  reference to a missing file (the engine fails the whole config load on one);
-  the disabled entry still overrides any inherited same-name definition. This
-  also preserves `#1106`'s boot property on the new axis: a credential-less
-  cloud server is disabled instantly instead of stalling boot. Third-party MCP
-  servers keep their own `oauth`-object declarations and interactive flows
-  untouched. The MCP facade fronts the same Cloud Jobs model; it is not a
-  second execution truth.
+- **Native cloud tools (ADR-055, `#1897`; replaces the desktop MCP facade):**
+  the desktop no longer configures the platform's Cloud MCP server. The ten
+  `cloud_*` tools named in `packages/schema/src/codepuppy-cloud-tools.ts` are
+  registered by `@codepuppy/ext` (`codemode: false`); each call crosses to main,
+  which talks to the platform HTTP APIs through `MainCloudHttpClient` with the
+  per-purpose `platform_access`. Asynchronous jobs are tracked by main's
+  `CloudRunTracker` from acceptance, and verified artifacts return to the
+  originating session through `session.synthetic`. Cloud access is a pure
+  function of the login state (`CloudAccessStateV1`: ready / recovering /
+  logged-out), independent of the model mode, and changing it does not restart
+  the sidecar. Main ignores the envelope's optional `mcp_access_token`, writes
+  no `CODEPUPPY_MCP_TOKEN` secret file (a stale one from an older build is
+  removed with the other unknown secret files), and the sidecar egress allow
+  set carries no cloud control-plane host. The platform's MCP facade stays the
+  external surface ("本机使用 接口，外部使用 mcp", owner 2026-12-03); it fronts
+  the same Cloud Jobs model.
 - **Chat archive:** the login envelope carries a second optional top-level
   credential, `archive_access_token` (REQ-160, `#1324`), held opaquely by main
-  on the same terms as `mcp_access_token` — whole-envelope overwrite on every
+  on the same terms the retired `mcp_access_token` used to be — whole-envelope overwrite on every
   refresh, absence clears it, and it never passes the `platform_access` claims
   decoder. Main subscribes to the engine's `/global/event` stream and, on each
   `session.idle`, reads that session's messages and POSTs every finished
@@ -403,13 +392,11 @@ built without `name`, both credit windows, `renewsAt` and `daysLeft`.
 - **Secret transport:** on each sidecar fork, login and BYOK secrets are
   mirrored into `0600` secret files. The sidecar allowlist carries non-secret
   endpoint configuration, while provider configuration carries file references
-  rather than token values. Since `#1195` the platform-pays predicate is the
-  `CODEPUPPY_MCP_TOKEN` secret file (its presence, together with the Cloud MCP URL,
-  gates the live cloud registration and web-search sovereignty) — the predicate
-  and the credential the cloud definition references are now the same fact.
-  `CODEPUPPY_CLOUD_TOKEN` is still written and mirrored (it remains the
-  `cloud.dispatch` purpose token for main-held Cloud Jobs calls) but is not a
-  credential source for the Cloud MCP server and no longer gates it.
+  rather than token values. Since `#1897` (ADR-055) no Cloud MCP credential is
+  mirrored. `CODEPUPPY_CLOUD_TOKEN` (the `cloud.dispatch` purpose token) is
+  still mirrored as before; the native cloud tools themselves run in main, and
+  nothing about the cloud leg is gated by a secret file — cloud access is the
+  login state, checked when a cloud tool runs.
 - **Sidecar continuity:** main publishes token-free `recovering` and `ready`
   states with a monotonically increasing sidecar generation. Pure token
   rotation re-forks on the same URL and password, rebuilds renderer SDK/SSE

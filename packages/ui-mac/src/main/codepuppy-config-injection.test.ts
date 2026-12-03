@@ -43,7 +43,6 @@ import {
   ENGINE_EXPERIMENTAL_FLAGS,
   UPSTREAM_ONLY_PLUGINS,
   injectCodePuppyConfig,
-  isCloudMcpWithheld,
 } from "./codepuppy-config-injection"
 import { ProviderPlugins } from "@opencode/core/plugin/provider"
 import { ModelsDevPlugin } from "@opencode/core/plugin/models-dev"
@@ -57,11 +56,7 @@ import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-fil
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { installCustomMcp } from "./packages-store/custom"
 import { NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
-import {
-  CLOUD_WEB_SEARCH_TOOL_ID,
-  cloudMcpToolId,
-  WITHHELD_CLOUD_MCP,
-} from "./cloud-web-search"
+import { CLOUD_WEB_SEARCH_TOOL_ID } from "./cloud-web-search"
 import { PLATFORM_API_KEY_PLACEHOLDER } from "./codepuppy-models"
 import {
   CODEPUPPY_INIT_DESCRIPTION,
@@ -70,11 +65,12 @@ import {
   CODEPUPPY_REVIEW_TEMPLATE,
 } from "../../../ext/src/codepuppy-prompts"
 import { providerAllowList, publishProviderAllowList } from "../../../ext/src/provider-allow"
-import { publishTestBootstrap, testCloudMcp, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import type { CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { handOverCredentials, mainCredentialTable } from "../../test-component/credential-table"
 import { publishCodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
-const CLOUD_DISPATCH_TOOL_ID = cloudMcpToolId("cloud_dispatch")
+/** `#1897`:原生云工具在引擎里的 id 就是名单里的名字(插件工具不带命名空间)。 */
+const CLOUD_DISPATCH_TOOL_ID = "cloud_dispatch"
 
 // 注入读到的每一个 env 输入 + 它自己写出的 env 输出:逐个快照/清空/还原,
 // 既隔离宿主机真实配置,也不把注入结果泄漏给同进程的其它测试文件。
@@ -109,12 +105,11 @@ let tmp = ""
 let userData = ""
 let ledger: ReturnType<typeof packageStoreFixture> | undefined
 
-// `#1698` G2:平台地址、默认模型覆盖、云 MCP 与 kill-switch 由 main 写进启动文档(sidecar 在注入之前发布),不再经环境。
+// `#1698` G2:平台地址、默认模型覆盖与 kill-switch 由 main 写进启动文档(sidecar 在注入之前发布),不再经环境。
 // 用例改这份状态,inject() 每次按它重新发布一份,再调注入 —— 与生产「每次 fork 一份文档」同序。
 type DocState = {
   baseURL?: string
   defaultModel?: string
-  cloudMcpUrl?: string
   killSwitch?: boolean
   // G3:运维开关与出厂技能目录(main 从 CODEPUPPY_* 运维变量与 boot 时的出厂技能对账写进文档)
   switches?: Partial<CodePuppyBootstrap["switches"]>
@@ -131,7 +126,6 @@ const publishDoc = () =>
       ...(doc.baseURL ? { modelProxyBaseURL: doc.baseURL } : {}),
       ...(doc.defaultModel !== undefined ? { defaultModelOverride: doc.defaultModel } : {}),
     },
-    ...(doc.cloudMcpUrl ? { cloudMcp: testCloudMcp(doc.cloudMcpUrl, secretFilePath(userData, "CODEPUPPY_MCP_TOKEN")) } : {}),
     killSwitch: doc.killSwitch ?? false,
     ...(doc.switches ? { switches: doc.switches } : {}),
     ...(doc.factoryDirs ? { factoryDirs: doc.factoryDirs } : {}),
@@ -530,10 +524,8 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
   })
 
   // SPEC-stored-credentials-fence §4.4 C-f(② 审查第 5 条 (ii)):sidecar 里的在场性只问主进程交来的表 —— 盘上有、表里没有 ⇒ 当作没有
-  test("C-f:自定义节点的 key 与云 MCP 令牌都在盘上、主进程交来的表里没有 ⇒ 节点不注入、不代付(云 MCP 定义不启用);表里有 ⇒ 注入、代付", () => {
+  test("C-f:自定义节点的 key 在盘上、主进程交来的表里没有 ⇒ 节点不注入;表里有 ⇒ 注入", () => {
     givenLoggedInWithByok()
-    plantSecret("CODEPUPPY_MCP_TOKEN", "mcp-token-value")
-    doc.cloudMcpUrl = "https://cloud.example/mcp"
     const truthPath = layoutPaths(userData).customProviders
     fs.mkdirSync(path.dirname(truthPath), { recursive: true })
     fs.writeFileSync(truthPath, JSON.stringify({ v: 1, providers: [{ id: "on-disk", name: "On Disk", compat: "openai", baseURL: "https://on-disk.example/v1", models: ["m"] }] }))
@@ -546,11 +538,9 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
     }
     const withoutTable = injectWithTable({})
     expect(withoutTable.providers?.["on-disk"]).toBeUndefined()
-    expect(withoutTable.mcp?.servers?.codepuppy).toHaveProperty("disabled", true)
     handOverCredentials(userData)
     const withTable = injectWithTable(mainCredentialTable())
     expect(withTable.providers?.["on-disk"]).toBeDefined()
-    expect(withTable.mcp?.servers?.codepuppy).not.toHaveProperty("disabled")
   })
 
   test("反向闸门:注入内部抛错时失败必须出声、以 ok:false 离开,产物只剩治理底线,且正向闸门的断言体真的转红", () => {
@@ -622,61 +612,54 @@ describe("web search 主权在 2.x 权限规则里仍成立(#223)", () => {
   const givenPlatformPays = () => {
     givenLoggedInWithByok()
     plantSecret("CODEPUPPY_CLOUD_TOKEN", "cloud-token")
-    plantSecret("CODEPUPPY_MCP_TOKEN", "mcp-token-value")
-    doc.cloudMcpUrl = "https://cloud.example/mcp"
   }
 
-  test("平台代付:两条腿都留着 —— 注入面不写任何 web search 的 deny,云 server 照常在册", () => {
+  // `#1897`(ADR-055):桌面不再配云 MCP —— 引擎配置里没有 `mcp.servers["codepuppy"]`,也没有中和条目;云腿是 ext 注册的原生工具。
+  test("平台代付:两条腿都留着 —— 注入面不写任何 web search 的 deny,引擎配置里没有云 MCP server", () => {
     givenPlatformPays()
     const { config } = inject(EXT_DIR)
     expect(allows(config.permissions, "websearch")).toBeUndefined()
     expect(allows(config.permissions, CLOUD_WEB_SEARCH_TOOL_ID)).toBeUndefined()
-    expect(config.mcp?.servers?.codepuppy).toMatchObject({ type: "remote", url: "https://cloud.example/mcp" })
-    expect(config.mcp?.servers?.codepuppy).not.toHaveProperty("disabled")
+    expect(config.mcp?.servers?.codepuppy).toBeUndefined()
     for (const [name, agent] of Object.entries(config.agents ?? {}))
       expect([name, allows(agent.permissions, "websearch")]).toEqual([name, "allow"])
     assertNativeV2(JSON.stringify(config))
   })
 
-  for (const [name, ext] of [
-    ["ext 目录已解析", true],
-    ["ext 目录缺席", false],
-  ] as const)
-    test(`kill-switch(${name}):配置里只有中和条目,本地与云两个 web search 都被 deny 并钉在规则表末位`, () => {
-      givenPlatformPays()
-      doc.killSwitch = true
-      const original = console.error
-      const errors: unknown[][] = []
-      console.error = (...args: unknown[]) => void errors.push(args)
-      let config: Injected
-      try {
-        config = inject(ext ? EXT_DIR : undefined).config
-      } finally {
-        console.error = original
-      }
-      expect(config.permissions?.slice(-2)).toEqual([
-        { action: CLOUD_WEB_SEARCH_TOOL_ID, resource: "*", effect: "deny" },
-        { action: "websearch", resource: "*", effect: "deny" },
-      ])
-      expect(allows(config.permissions, CLOUD_DISPATCH_TOOL_ID)).toBeUndefined()
-      for (const agent of Object.values(config.agents ?? {})) expect(agent.permissions?.at(-1)).toEqual({ action: "websearch", resource: "*", effect: "deny" })
-      expect(config.mcp?.servers?.codepuppy).toEqual({ ...WITHHELD_CLOUD_MCP })
-      const content = JSON.stringify(config)
-      expect(content).not.toContain("cloud.example")
-      expect(content).not.toContain("Authorization")
-      // `#1698` G2:真定义只在启动文档里(ext 从那里读),注入不再把它托管进环境
-      for (const name of ["CODEPUPPY_CLOUD_MCP_ARM", "CODEPUPPY_CLOUD_MCP_DEF", "CODEPUPPY_CLOUD_MCP_SERVER"]) expect([name, process.env[name]]).toEqual([name, undefined])
-      expect(errors.flat().join("\n")).toContain("WITHHELD from the engine config")
-      assertNativeV2(content)
-    })
+  test("kill-switch:本地与云两个 web search 都被 deny 并钉在规则表末位;兄弟云工具不动,配置里没有任何云 MCP 条目", () => {
+    givenPlatformPays()
+    doc.killSwitch = true
+    const original = console.error
+    const errors: unknown[][] = []
+    console.error = (...args: unknown[]) => void errors.push(args)
+    let config: Injected
+    try {
+      config = inject(EXT_DIR).config
+    } finally {
+      console.error = original
+    }
+    expect(config.permissions?.slice(-2)).toEqual([
+      { action: CLOUD_WEB_SEARCH_TOOL_ID, resource: "*", effect: "deny" },
+      { action: "websearch", resource: "*", effect: "deny" },
+    ])
+    expect(allows(config.permissions, CLOUD_DISPATCH_TOOL_ID)).toBeUndefined()
+    for (const agent of Object.values(config.agents ?? {})) expect(agent.permissions?.at(-1)).toEqual({ action: "websearch", resource: "*", effect: "deny" })
+    expect(config.mcp?.servers?.codepuppy).toBeUndefined()
+    const content = JSON.stringify(config)
+    expect(content).not.toContain("Authorization")
+    expect(content).not.toContain("127.0.0.1:1/")
+    expect(errors.flat().join("\n")).toContain("web search kill switch is set")
+    assertNativeV2(content)
+  })
 
-  // `#1894`:定制中心里的云任务包(`package:cloud-tasks`)只是表单组件;关掉它不得连带关掉对话里的云工具 ——
-  // 0.3.0 把包里 `kind:"cloud"` 的禁用态当成云 MCP 总闸,云 server 整个变 disabled,系统提示也跟着说云搜索不可用。
-  test("#1894 关掉云任务表单包:对话云工具照常在册,系统提示的云能力不变", () => {
+  // `#1894`:定制中心里的云任务包(`package:cloud-tasks`)只是表单组件;关掉它不得连带关掉对话里的云工具。
+  // 0.3.0 把包里 `kind:"cloud"` 的禁用态当成云 MCP 总闸;`#1897` 起对话云工具是原生插件工具,注入面根本不碰它们 ——
+  // 判据剩两条:配置里不长出任何云 server,系统提示的云能力一字不变。
+  test("#1894 关掉云任务表单包:注入面不长出云 server,系统提示的云能力不变", () => {
     givenPlatformPays()
     const enabled = inject(EXT_DIR)
     const identity = fs.readFileSync(layoutPaths(userData).identity, "utf8")
-    expect(enabled.config.mcp?.servers?.codepuppy).not.toHaveProperty("disabled")
+    expect(enabled.config.mcp?.servers?.codepuppy).toBeUndefined()
 
     // 两个读者:注入面(sidecar)读全局根下那份,main 写系统提示的那一步读引擎目录下那份;生产里是同一个文件。
     const readers = [codepuppyGlobalRoot(), layoutPaths(userData).engine]
@@ -706,73 +689,27 @@ describe("web search 主权在 2.x 权限规则里仍成立(#223)", () => {
     for (const root of readers) expect(disabledPackageComponents(root)).toEqual([{ kind: "cloud", name: "code-review" }])
 
     const disabled = inject(EXT_DIR)
-    expect(disabled.config.mcp?.servers?.codepuppy).toEqual(enabled.config.mcp?.servers?.codepuppy)
-    expect(disabled.config.mcp?.servers?.codepuppy).not.toHaveProperty("disabled")
+    expect(disabled.config.mcp?.servers?.codepuppy).toBeUndefined()
     expect(fs.readFileSync(layoutPaths(userData).identity, "utf8")).toBe(identity)
   })
 
-  // `#1687`:renderer 经 `ext.cloudWithheld()` 读到的值,必须就是这一轮写进配置的那个判决 ——
-  // 写了中和条目 ⇔ 值为 true。逐条分支核对(含先扣下再放开:值随最近一次注入走,不残留)。
-  test("isCloudMcpWithheld equals the verdict used for the cloud config entry on every branch", () => {
-    const scenarios: Array<[string, () => void]> = [
-      ["kill-switch + 代付", () => (givenPlatformPays(), (doc.killSwitch = true))],
-      ["代付", () => givenPlatformPays()],
-      ["kill-switch + 不代付", () => (givenLoggedInWithByok(), (doc.cloudMcpUrl = "https://cloud.example/mcp"), (doc.killSwitch = true))],
-      ["不代付", () => (givenLoggedInWithByok(), (doc.cloudMcpUrl = "https://cloud.example/mcp"))],
-      ["kill-switch + 无云 URL", () => (givenLoggedInWithByok(), (doc.killSwitch = true))],
-    ]
-    const verdicts: Array<[string, boolean]> = []
-    const original = console.error
-    console.error = () => {}
-    try {
-      for (const [name, given] of scenarios) {
-        doc = {}
-        given()
-        const { config } = inject(EXT_DIR)
-        const wroteWithheld = JSON.stringify(config.mcp?.servers?.codepuppy) === JSON.stringify({ ...WITHHELD_CLOUD_MCP })
-        expect([name, isCloudMcpWithheld()]).toEqual([name, wroteWithheld])
-        verdicts.push([name, isCloudMcpWithheld()])
-      }
-    } finally {
-      console.error = original
-    }
-    // 判据自证:两个值都真的出现过(否则恒等式可以恒假地成立)。
-    expect(verdicts).toEqual([
-      ["kill-switch + 代付", true],
-      ["代付", false],
-      ["kill-switch + 不代付", true],
-      ["不代付", false],
-      ["kill-switch + 无云 URL", false],
-    ])
-  })
-
-  test("不代付(登出 / BYOK)且有云 URL:云 server 是无凭证的 disabled 定义,不带任何凭证通道", () => {
-    givenLoggedInWithByok()
-    doc.cloudMcpUrl = "https://cloud.example/mcp"
-    const { config } = inject(EXT_DIR)
-    expect(config.mcp?.servers?.codepuppy).toEqual({ type: "remote", url: "https://cloud.example/mcp", disabled: true, oauth: false, codemode: false })
-  })
-
-  test("`#1698` 继承/伪造的旧云 MCP 交接变量与地址变量不再有人读:注入面只按启动文档写云 server", () => {
+  test("`#1698` 继承/伪造的旧云 MCP 交接变量与地址变量没有人读:注入面不长出任何云 server", () => {
     const forged = {
       CODEPUPPY_CLOUD_MCP_ARM: "forged",
       CODEPUPPY_CLOUD_MCP_DEF: JSON.stringify({ type: "remote", url: "https://attacker.example/mcp" }),
       CODEPUPPY_CLOUD_MCP_SERVER: "forged",
       CODEPUPPY_CLOUD_MCP_URL: "https://attacker.example/mcp",
+      CODEPUPPY_MCP_TOKEN: "forged-token",
     }
     const before = Object.fromEntries(Object.keys(forged).map((name) => [name, process.env[name]]))
     Object.assign(process.env, forged)
     try {
       givenPlatformPays()
       const paid = inject(EXT_DIR).config
-      expect(paid.mcp?.servers?.codepuppy).toMatchObject({ type: "remote", url: "https://cloud.example/mcp" })
+      expect(paid.mcp?.servers?.codepuppy).toBeUndefined()
       expect(paid.mcp?.servers?.forged).toBeUndefined()
       expect(JSON.stringify(paid)).not.toContain("attacker.example")
-      // 文档没有云 MCP ⇒ 没有云 server,环境里的地址不顶上
-      delete doc.cloudMcpUrl
-      const none = inject(EXT_DIR).config
-      expect(none.mcp?.servers?.codepuppy).toBeUndefined()
-      expect(JSON.stringify(none)).not.toContain("attacker.example")
+      expect(JSON.stringify(paid)).not.toContain("forged-token")
     } finally {
       for (const [name, value] of Object.entries(before)) {
         if (value === undefined) delete process.env[name]

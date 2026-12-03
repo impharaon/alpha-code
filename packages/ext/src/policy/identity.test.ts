@@ -3,7 +3,6 @@ import { evaluateDirectoryWrite } from "./index"
 // pins on the upstream rules the derivation restates (name normalization, rule evaluation) and on upstream behaviour
 // a v1 takeover used to supply. Replaces packages/opencode/test/tool/codepuppy-tool-identity.test.ts and
 // packages/core/test/codepuppy-tool-identity.test.ts (#1662 L4). Expected identities are hand-written literals.
-import { testCloudMcp } from "../../../ui-mac/test-component/codepuppy-bootstrap-fixture"
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import fs from "node:fs"
@@ -153,7 +152,11 @@ describe("identity derivation", () => {
 
 describe("authority minting (ADR-041 §5)", () => {
   // `#1698`:治理云 MCP 的名字与定义来自启动文档(main 用 materializeCloudMcpConfig 写的同一形状)
-  const cloudMcp = testCloudMcp("https://cloud.codepuppy.test/mcp", "/tmp/token", "codepuppy-cloud")
+  // #1897:main 不再写治理云 MCP;ADR-041 的 MCP 铸造路径保留(历史与外部定义),这里照 0.3.0 main 写下的那份形状给定义。
+  const cloudMcp = {
+    name: "codepuppy-cloud",
+    definition: { type: "remote" as const, url: "https://cloud.codepuppy.test/mcp", headers: { Authorization: "Bearer {file:/tmp/token}" }, oauth: false as const, codemode: false as const },
+  }
   const cloudDef = cloudMcp.definition
 
   test("the exact verified cloud definition mints codepuppy-cloud with a sha256 evidence digest", () => {

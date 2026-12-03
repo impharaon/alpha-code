@@ -75,7 +75,10 @@ export const AUTHORITY_KINDS: ReadonlyArray<readonly [string, string]> = [
   ["alpha-bundled", "codepuppy-bundled"],
 ]
 
-/** 云端 MCP:旧服务器键 `cloud` → `CLOUD_MCP_SERVER_NAME`;远端名去掉 `cloud_` 前缀(10 个平台注册表键 + 3 个只在历史行里的 schedule)。 */
+/**
+ * 云端 MCP:旧服务器键 `cloud` → `codepuppy`(`LEGACY_CLOUD_MCP_ORIGIN`);远端名去掉 `cloud_` 前缀(10 个平台注册表键 + 3 个只在历史行里的
+ * schedule)。#1897(ADR-055)起桌面不再配这台 server,两张表只为把历史记录读对。
+ */
 export const CLOUD_SERVER_KEY: readonly [string, string] = ["cloud", "codepuppy"]
 export const CLOUD_REMOTE_NAMES: ReadonlyArray<readonly [string, string]> = [
   "dispatch",

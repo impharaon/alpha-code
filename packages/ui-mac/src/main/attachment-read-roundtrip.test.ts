@@ -12,7 +12,7 @@ import { join, resolve } from "node:path"
 import type { Message, Part } from "@opencode-ai/sdk/v2/client"
 import { buildOfficeRuntime, createOfficeReaderSamples } from "../../scripts/build-office-runtime"
 import { attachmentInstruction } from "../../../ext/src/attachment-reader-hooks"
-import { mcpEngineToolId } from "../../../ext/src/cloud-websearch-kill"
+import { mcpEffectiveName } from "../../../ext/src/policy/identity"
 import { buildAttachmentParts } from "../renderer/codepuppy-ui/composer-attachments-core"
 import { projectTimelineRows } from "../renderer/codepuppy-ui/session-timeline/timeline-model"
 import { codepuppyOfficeInstallCommand, CODEPUPPY_OFFICE_PYTHON_SLOT, CODEPUPPY_OFFICE_SERVER_SLOT, WORKSPACE_MARKER, type CodePuppyOfficeFormat } from "../shared/office-advisories"
@@ -77,7 +77,7 @@ async function roundTrip(format: "word" | "pdf", name: string, expectText: strin
   // 3. 读取指令(ext):工具 id 由推导函数得出,path 由共享路径函数得出。
   const service = format === "word" ? "codepuppy-word" : "codepuppy-pdf"
   const { toolId, path } = instructed(attachmentInstruction(meta, project, { [service]: { status: "connected" } }))
-  expect(toolId).toBe(mcpEngineToolId(service, remote.read))
+  expect(toolId).toBe(mcpEffectiveName(service, remote.read))
 
   // 4. 真 server.py 按指令里的路径读:成功、内容就是样本。
   const result = await callTool(format, remote.read, { path })

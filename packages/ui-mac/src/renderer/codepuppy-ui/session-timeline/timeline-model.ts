@@ -28,7 +28,7 @@ import type {
 } from "../../../engine-adapter/contract/v1"
 import { egressPolicyDenialOf } from "../../../shared/egress-denial"
 import { isNetFailureLayer, type NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
-import { isCloudFacadeToolPart } from "../cloud-facade-identity"
+import { cloudOperationOfPart, isCloudFacadeToolPart } from "../cloud-facade-identity"
 import type { CodePuppySessionIdentity } from "../session-workspace/session-workspace-core"
 import { hubToolActionOf, toolCardDispatchOf, toolTitleKeyOf } from "./cards/tool-card-model"
 import { redactText } from "./cards/tool-redactor"
@@ -680,7 +680,7 @@ export function mediaSourceOfFilePart(part: FilePart): TimelineMediaSource {
 
 // ── 产物链接行(§⑥):完成态云 facade 工具输出里的产物名 → 链接行 ─────────────
 // #879 审计 R-final:准入是 identity 判定,不是 `cloud_` 别名前缀。判定本体在
-// cloud-facade-identity.ts(#934 起与 run-watcher 共用同一枚铸币),铸币依据与
+// cloud-facade-identity.ts(#1897 起两代记录共用 schema 的同一枚铸币),铸币依据与
 // 「不比对 authority」的审计裁决也钉在那里。
 // fail-closed:identity 缺失(历史行)/形状非法 一律无产物行。
 export const ARTIFACT_LINKS_MAX = 12
@@ -734,8 +734,11 @@ export function artifactLinksOf(part: ToolPart): TimelineArtifactLink[] {
 }
 
 // ── REQ-236 `#1552` 生图卡(方案 §2.4):派发调用的事实 → 卡片状态 ─────────────────
-// 准入 = 与产物行同一枚铸币(isCloudFacadeToolPart)+ 远端名 cloud_dispatch + input.kind 精确为
-// image-generation;kind 写错的那次调用不出卡、不猜「它本来想画图」,由通用工具卡照常显示失败。
+// 两种调用出卡(#1897,DESIGN §4 第 9 项):
+//   · 同步 `cloud_image_generate`(云操作 image_generate):完成 = 主进程已核验 SHA-256 并原子写盘,结果给出本地路径;
+//   · 0.2.8 / 0.3.0 历史作业段:云操作 dispatch + input.kind 精确为 image-generation;kind 写错的那次调用不出卡、
+//     不猜「它本来想画图」,由通用工具卡照常显示失败。
+// 准入与产物行同一枚铸币(cloudOperationOfPart)。
 // 状态只来自三类事实:这次调用的状态(part)、云端任务状态与交付结论(宿主 tracker 的 cloud-run-state)、
 // 本机核验(manifest + sha256 复核)。模型说的话不参与任何判定。
 export const CLOUD_IMAGE_KIND = "image-generation"
@@ -750,10 +753,14 @@ export type TimelineCloudImageCall =
   | { phase: "refused"; refusal: CloudImageRefusal; error: string }
   /** acceptedAt = 派发调用完成(= 受理)的时刻;计时起点。 */
   | { phase: "accepted"; runId: string; acceptedAt?: number }
+  /** 同步生图已落盘:path = 主进程写入并核验过的本地文件(会话项目内),sha256 = 主进程算出的摘要。 */
+  | { phase: "generated"; path: string; sha256: string }
 
 export interface TimelineCloudImage {
   partID: string
   prompt: string
+  /** 出卡的那次调用:同步生图工具,或历史派发作业。 */
+  tool: "image_generate" | "dispatch"
   call: TimelineCloudImageCall
 }
 
@@ -766,7 +773,8 @@ const REFUSAL_BY_CODE: Record<string, CloudImageRefusal> = {
 }
 
 /**
- * MCP 错误文本与回合 responseBody 共用 JSON 提取;MCP 解析不出对象时仍归为联网失败。
+ * 工具错误文本(原生工具抛出的 CloudToolFailureV1 JSON / 历史 MCP 错误)与回合 responseBody 共用 JSON 提取;
+ * 解析不出对象时归为联网失败。
  */
 function cloudErrorBodyOf(error: string) {
   const start = error.indexOf("{")
@@ -789,7 +797,7 @@ export function cloudImageRefusalOf(error: string): CloudImageRefusal {
   return (typeof code === "string" && REFUSAL_BY_CODE[code]) || "other"
 }
 
-/** 受理回执(CloudJobAcceptedV1:schema_version 1、status queued、job_id)→ job_id。与 run-watcher 同一形判据。 */
+/** 受理回执(CloudJobAcceptedV1:schema_version 1、status queued、job_id)→ job_id。 */
 function acceptedJobIdOf(output: unknown): string | undefined {
   if (typeof output !== "string" || output.length > ARTIFACT_OUTPUT_PARSE_MAX) return undefined
   let accepted: unknown
@@ -806,28 +814,53 @@ function acceptedJobIdOf(output: unknown): string | undefined {
     : undefined
 }
 
-/** fail-closed:非第一方 facade / 不是 cloud_dispatch / kind 不精确 → 不出卡。 */
+/** 同步生图结果(CloudImageGenerateResultV1)→ 本地路径与摘要;形状不对 ⇒ undefined。 */
+function generatedImageOf(output: unknown): { path: string; sha256: string } | undefined {
+  if (typeof output !== "string" || output.length > ARTIFACT_OUTPUT_PARSE_MAX) return undefined
+  let result: unknown
+  try {
+    result = JSON.parse(output)
+  } catch {
+    return undefined
+  }
+  if (typeof result !== "object" || result === null) return undefined
+  const record = result as { saved_path?: unknown; sha256?: unknown }
+  if (typeof record.saved_path !== "string" || record.saved_path.length === 0 || record.saved_path.length > 4_096) return undefined
+  if (typeof record.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(record.sha256)) return undefined
+  return { path: record.saved_path, sha256: record.sha256 }
+}
+
+/** fail-closed:非第一方云工具 / 既不是同步生图也不是 image-generation 派发 → 不出卡。 */
 export function cloudImageOf(part: ToolPart): TimelineCloudImage | undefined {
-  if (!isCloudFacadeToolPart(part)) return undefined
-  if ((part.display as { identity?: { name?: unknown } } | undefined)?.identity?.name !== "dispatch") return undefined
-  const input = part.state.input as { kind?: unknown; input?: { prompt?: unknown } } | undefined
-  if (input?.kind !== CLOUD_IMAGE_KIND) return undefined
-  const rawPrompt = input.input && typeof input.input.prompt === "string" ? input.input.prompt.trim() : ""
-  const prompt = rawPrompt.slice(0, CLOUD_IMAGE_PROMPT_MAX_CHARS)
+  const operation = cloudOperationOfPart(part)
+  if (operation !== "image_generate" && operation !== "dispatch") return undefined
+  const raw =
+    operation === "image_generate"
+      ? (part.state.input as { prompt?: unknown } | undefined)?.prompt
+      : (() => {
+          const input = part.state.input as { kind?: unknown; input?: { prompt?: unknown } } | undefined
+          return input?.kind === CLOUD_IMAGE_KIND ? (input.input?.prompt ?? "") : undefined
+        })()
+  if (raw === undefined) return undefined
+  const prompt = (typeof raw === "string" ? raw.trim() : "").slice(0, CLOUD_IMAGE_PROMPT_MAX_CHARS)
+  const base = { partID: part.id, prompt, tool: operation }
   const state = part.state
-  if (state.status === "pending" || state.status === "running")
-    return { partID: part.id, prompt, call: { phase: "submitting" } }
+  if (state.status === "pending" || state.status === "running") return { ...base, call: { phase: "submitting" } }
   if (state.status === "error") {
     const error = typeof state.error === "string" ? state.error.slice(0, CLOUD_IMAGE_ERROR_MAX_CHARS) : ""
-    return { partID: part.id, prompt, call: { phase: "refused", refusal: cloudImageRefusalOf(error), error } }
+    return { ...base, call: { phase: "refused", refusal: cloudImageRefusalOf(error), error } }
+  }
+  if (operation === "image_generate") {
+    const generated = generatedImageOf(state.output)
+    // 调用完成但结果不是已落盘的图片:按「没有拿到图片」如实呈现,不猜路径。
+    return { ...base, call: generated ? { phase: "generated", ...generated } : { phase: "refused", refusal: "other", error: "" } }
   }
   const runId = acceptedJobIdOf(state.output)
   // 调用完成但输出不是受理回执:没有任务可跟,按「云端没有接受这次请求」如实呈现。
-  if (!runId) return { partID: part.id, prompt, call: { phase: "refused", refusal: "other", error: "" } }
+  if (!runId) return { ...base, call: { phase: "refused", refusal: "other", error: "" } }
   const end = (state.time as { end?: unknown } | undefined)?.end
   return {
-    partID: part.id,
-    prompt,
+    ...base,
     call: { phase: "accepted", runId, ...(typeof end === "number" && Number.isFinite(end) ? { acceptedAt: end } : {}) },
   }
 }
@@ -884,6 +917,8 @@ export function cloudImageViewOf(
   localVerified: boolean,
 ): CloudImageView {
   if (call.phase === "submitting") return { state: "submitting" }
+  // 同步生图:主进程已核验并落盘,结果本身就是最强的事实。
+  if (call.phase === "generated") return { state: "saved" }
   if (call.phase === "refused")
     return {
       state: "refused",
@@ -1300,6 +1335,8 @@ export function projectTimelineRows(input: TimelineProjectionInput): TimelineRow
             call.phase,
             call.phase === "accepted" ? `${call.runId}/${call.acceptedAt ?? ""}` : "",
             call.phase === "refused" ? `${call.refusal}/${call.error}` : "",
+            call.phase === "generated" ? `${call.path}/${call.sha256}` : "",
+            image.tool,
             image.prompt,
           ].join("§"),
           image,

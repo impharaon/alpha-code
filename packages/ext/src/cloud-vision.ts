@@ -24,9 +24,7 @@ import type { VideoFrameReference } from "../../schema/src/codepuppy-video-progr
 
 import { createHash } from "node:crypto"
 import path from "node:path"
-import { codepuppyBootstrap, type CodePuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
 import type { CloudCallContext } from "../../ui-mac/src/shared/cloud-native-bridge"
-import { mcpEngineToolId } from "./cloud-websearch-kill"
 import type { HubBridge } from "./hub-bridge"
 import {
   contextText,
@@ -41,8 +39,6 @@ import { compressForVision, sniffImageMime, VISION_IMAGE_MAX_BYTES, type Compres
 
 /** #1897:原生识图工具(ADR-055)。 */
 export const CLOUD_VISION_TOOL = "cloud_vision"
-/** 云 worker 自己 advertise 的远端工具名(alpha-platform `cloud-mcp.ts` mount);0.2.8 / 0.3.0 的引擎 id 是 `<server>_vision`(`codepuppy_vision`)。 */
-export const CLOUD_VISION_REMOTE_TOOL = "vision"
 /** 历史里识图工具的两个名字:原生 `cloud_vision` 与旧云 MCP 的 `codepuppy_vision`(回放审核拒绝时两者都认)。 */
 export const VISION_TOOL_NAMES: ReadonlySet<string> = new Set([CLOUD_VISION_TOOL, "codepuppy_vision"])
 /** owner 2026-09-23:Code Puppy 只用千问。封闭枚举的 key,不是上游 id。 */
@@ -53,12 +49,6 @@ export const CLOUD_VISION_FALLBACK_ON_REFUSAL = false
 export const CLOUD_VISION_TIMEOUT_MS = 90_000
 /** 每会话登记的图片上限(每张最多留一份原始 base64,≤ 5 MiB);超过丢最旧的。 */
 export const VISION_SESSION_MAX_IMAGES = 32
-
-/** 旧云 MCP 的识图工具 id(`codepuppy_vision`);启动文档没有云 MCP ⇒ undefined。单元 3 随云 MCP 一起退役。 */
-export function cloudVisionToolId(bootstrap: CodePuppyBootstrap = codepuppyBootstrap()): string | undefined {
-  const server = bootstrap.cloudMcp?.name
-  return server ? mcpEngineToolId(server, CLOUD_VISION_REMOTE_TOOL) : undefined
-}
 
 export type CloudVisionUnavailable = "not-logged-in"
 /** 一次识图的结果:平台回答原文,或带 HTTP 状态(平台拒绝时才有)与 ApiErrorV1 code 的失败。 */

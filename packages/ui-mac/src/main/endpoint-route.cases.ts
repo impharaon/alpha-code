@@ -77,7 +77,7 @@ test("R1 no relay and explicit environment override stay inert", async () => {
       if (!new URL(String(input)).hostname.endsWith('.test')) throw new Error('nonfixture destination');
       return new Response(health, { headers: { 'content-type': 'application/json' } });
     }) as typeof fetch;
-    const model = process.env.CODEPUPPY_BASE_URL, cloud = process.env.CODEPUPPY_CLOUD_MCP_URL;
+    const model = process.env.CODEPUPPY_BASE_URL;
     test("inherited values survive while app-filled values refresh", () => {
       const data = mkdtempSync(join(tmpdir(), "inherited-"));
       process.env.DEV_PLATFORM_TOKEN = Buffer.from('{}').toString('base64url') + '.' + Buffer.from(JSON.stringify({ schema_version: 1, iss: 'codepuppy-web', aud: 'codepuppy-platform-api', sub: 'fixture', token_use: 'platform_access', purpose: 'model.invoke', scope: ['model.invoke'], iat: 1, exp: 2, jti: 'export' })).toString('base64url') + '.signature';
@@ -87,12 +87,13 @@ test("R1 no relay and explicit environment override stay inert", async () => {
         initAuthEnv(data);
         applyAuthEnv();
         expect(process.env.CODEPUPPY_BASE_URL).toBe(model || 'https://gateway-' + version + '.test/v1');
-        expect(process.env.CODEPUPPY_CLOUD_MCP_URL).toBe(cloud || 'https://cloud-' + version + '.test/mcp');
+        // #1897(ADR-055):桌面不再连云 MCP,应用不再填 CODEPUPPY_CLOUD_MCP_URL。
+        expect(process.env.CODEPUPPY_CLOUD_MCP_URL).toBeUndefined();
         expect(endpoints.relayConfigured()).toBe(false);
       }
     });
   `)
-  for (const exports of [{ CODEPUPPY_BASE_URL: "https://model-export.test/v1" }, { CODEPUPPY_CLOUD_MCP_URL: "https://cloud-export.test/mcp" }, { CODEPUPPY_BASE_URL: "https://model-export.test/v1", CODEPUPPY_CLOUD_MCP_URL: "https://cloud-export.test/mcp" }, { CODEPUPPY_BASE_URL: "" }, { CODEPUPPY_CLOUD_MCP_URL: "" }, { CODEPUPPY_BASE_URL: "", CODEPUPPY_CLOUD_MCP_URL: "" }, { CODEPUPPY_BASE_URL: "", CODEPUPPY_CLOUD_MCP_URL: "https://cloud-export.test/mcp" }, { CODEPUPPY_BASE_URL: "https://model-export.test/v1", CODEPUPPY_CLOUD_MCP_URL: "" }]) {
+  for (const exports of [{ CODEPUPPY_BASE_URL: "https://model-export.test/v1" }, { CODEPUPPY_BASE_URL: "" }, {}]) {
     const env = { ...process.env }
     delete env.CODEPUPPY_BASE_URL
     delete env.CODEPUPPY_CLOUD_MCP_URL

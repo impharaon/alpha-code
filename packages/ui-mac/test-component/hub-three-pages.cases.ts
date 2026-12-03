@@ -116,9 +116,13 @@ const fakeClient = {
   },
 }
 mock.module("@opencode-ai/sdk/v2/client", () => ({ createOpencodeClient: () => fakeClient }))
+type AuthStateForCase = { status: "logged-in" | "logged-out"; mode: "platform" | "byok"; platformStatus: "ready" | "recovering" }
+const LOGGED_OUT: AuthStateForCase = { status: "logged-out", mode: "byok", platformStatus: "ready" }
+/** `#1897` H2:云卡的灰显跟着登录态走;各用例在 mount 之前改它,`reset()` 还原为未登录。 */
+let authStateForCase: AuthStateForCase = LOGGED_OUT
 mock.module("../src/renderer/auth-recovery", () => ({
-  subscribeAuthState: (listener: (state: { status: string; mode: string; platformStatus: string }) => void) => {
-    listener({ status: "logged-out", mode: "byok", platformStatus: "ready" })
+  subscribeAuthState: (listener: (state: AuthStateForCase) => void) => {
+    listener(authStateForCase)
     return () => {}
   },
 }))
@@ -340,6 +344,7 @@ function mount(section: "connectors" | "skills" | "agents" = "connectors") {
   )
 }
 function reset() {
+  authStateForCase = LOGGED_OUT
   secretFailure = undefined
   projectReceipts = []
   pathname = "/"
@@ -701,9 +706,9 @@ test("#1658 AC2 installed cloud catalog card says installed and cannot add again
 
 test("#1658 AC3 cloud verification identifies connection, tools or policy; raw details stay collapsed", async () => {
   for (const [code, detail, text] of [
-    ["cloud-connection", "cloud MCP needs_auth", "云连接尚未通过核验"],
-    ["cloud-tools", "dispatch is not in this directory's tool list", "工具清单尚未通过核验"],
-    ["cloud-policy", "dispatch is ask by tool policy", "权限策略尚未通过核验"],
+    ["cloud-connection", "cloud access is recovering", "云连接尚未通过核验"],
+    ["cloud-tools", "cloud_dispatch is not in this directory's tool list", "工具清单尚未通过核验"],
+    ["cloud-policy", "cloud_dispatch is ask by tool policy", "权限策略尚未通过核验"],
   ]) {
     await installedCloud()
     hubRows = [{ ...hubRow("cloud:image", "image", "cloud", "installed"), stateReason: { code, detail } }]
@@ -722,12 +727,40 @@ test("#1658 AC3 cloud verification identifies connection, tools or policy; raw d
   }
 })
 
+test("#1897 H1 连接器页不再有云连接器行:桌面云 MCP 退役,云能力只在「Code Puppy 云」一组里", async () => {
+  for (const auth of [LOGGED_OUT, { status: "logged-in", mode: "platform", platformStatus: "ready" } as const]) {
+    reset()
+    authStateForCase = auth
+    mount()
+    await waitFor(() => expect(q("[data-group='cloud']")).toBeInstanceOf(HTMLElement))
+    expect(html(q("[data-cloud-connector]"))).toBeNull()
+    expect(q("#root")?.textContent).not.toContain("云连接器")
+  }
+})
+
+test("#1897 H2 云能力卡的灰显跟登录态走:登录且平台就绪(含自带 Key)不灰,恢复中与未登录灰", async () => {
+  for (const [auth, dim] of [
+    [{ status: "logged-in", mode: "byok", platformStatus: "ready" }, false],
+    [{ status: "logged-in", mode: "platform", platformStatus: "ready" }, false],
+    [{ status: "logged-in", mode: "platform", platformStatus: "recovering" }, true],
+    [LOGGED_OUT, true],
+  ] as const) {
+    await installedCloud()
+    receipts = []
+    installedPackages = []
+    authStateForCase = auth
+    mount()
+    await waitFor(() => expect(q(`[data-group='cloud'] [data-package-card='${cloudPackage.packageId}']`)).toBeInstanceOf(HTMLElement))
+    expect(q(`[data-group='cloud'] [data-package-card='${cloudPackage.packageId}']`)!.hasAttribute("data-dim"), JSON.stringify(auth)).toBe(dim)
+  }
+})
+
 // ── `#1691`「未恢复问题」入口的「查看」定位到出问题的那一行 ─────────────────────────────────────────
 // 入口一侧(「查看」把服务身份交给 hub)的判据在 background-problem-watcher.test.ts;这里断言 hub 一侧:
 // 目标行滚到可见、高亮约 2 秒后消退,目标不在时照常打开、什么都不高亮。滚动只记录调用(happy-dom 不排版)。
 const scrolled: string[] = []
 HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
-  scrolled.push(this.getAttribute("data-installed-row") ?? this.getAttribute("data-cloud-connector") ?? "?")
+  scrolled.push(this.getAttribute("data-installed-row") ?? "?")
 }
 const locatedRows = () => qa("[data-located]").map((node) => node.getAttribute("data-installed-row"))
 const twoConnectors = () => [receipt("mcp:markitdown", "markitdown", "mcp"), { ...receipt("user:notes-mcp", "notes-mcp", "mcp"), origin: "created", version: undefined }]

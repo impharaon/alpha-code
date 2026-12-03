@@ -2,14 +2,14 @@ import { describe, expect, test } from "bun:test"
 import { decodeContract } from "@codepuppy/contracts-consumer"
 import type { AutomationTask } from "../shared/automation-types"
 import { cloudScheduleEnvelopeFor, cloudScheduleRegistrationFor } from "./cloud-schedule-config"
-import { materializeCloudMcpConfig } from "./cloud-sidecar-config"
+import { createCloudTools } from "../../../ext/src/cloud-tools"
 import { guardCloudEnvelope } from "./cloud-envelope-guard"
 
 const hasUploadAuthorityReference = (value: unknown) =>
   /upload[_-]?consent|manifest_sha256|consent[_-]?token|x-codepuppy-upload-consent/i.test(JSON.stringify(value))
 
 describe("upload authority is absent from non-explicit channels", () => {
-  test("MCP schedule and bounded-agent surfaces have no upload consent channel", () => {
+  test("schedule, native cloud tool and bounded-agent surfaces have no upload consent channel", () => {
     const task: AutomationTask = {
       id: "task-1",
       name: "Daily research",
@@ -27,11 +27,11 @@ describe("upload authority is absent from non-explicit channels", () => {
       createdAt: "2026-07-22T00:00:00.000Z",
     }
     const savedSchedule = cloudScheduleRegistrationFor(task, "0 9 * * *")
-    // `#733`:签名只剩一个参数(第二个参数是删掉的静态 bearer 的密钥文件引用)。
-    // 这一处**不会**因为漏改而变红 —— `packages/ui-mac/tsconfig.json` 把 `*.test.ts` 排除在
-    // typecheck 外,而 bun 直接剥类型:多传一个实参在运行时是静默忽略。所以它靠手工枚举改到,
-    // 不靠编译器。判据见 CLAUDE.md《本机验证陷阱》「测试文件常被排除在 typecheck 外」。
-    const sidecar = materializeCloudMcpConfig("https://cloud.example/mcp")
+    // `#1897`(ADR-055):桌面云能力从云 MCP 定义换成 ext 的原生工具 —— 模型看得到的是这十个工具的名字、说明与入参 schema。
+    const nativeTools = createCloudTools(
+      { cloudAccess: () => "ready", cloudCall: async () => { throw new Error("not called") } },
+      { location: { directory: "/project" } } as never,
+    ).map((tool) => ({ name: tool.name, description: tool.description, input: tool.input }))
     const boundedAgent = guardCloudEnvelope({
       autonomy: "bounded-agent",
       objective: "Review the public release notes",
@@ -41,7 +41,8 @@ describe("upload authority is absent from non-explicit channels", () => {
     })
 
     expect(hasUploadAuthorityReference(savedSchedule)).toBe(false)
-    expect(hasUploadAuthorityReference(sidecar)).toBe(false)
+    expect(nativeTools.length).toBeGreaterThan(0)
+    expect(hasUploadAuthorityReference(nativeTools)).toBe(false)
     expect(boundedAgent.ok).toBe(true)
     expect(hasUploadAuthorityReference(boundedAgent)).toBe(false)
   })

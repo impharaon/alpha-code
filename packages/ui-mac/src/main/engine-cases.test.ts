@@ -11,11 +11,9 @@ const UI_MAC = join(import.meta.dir, "../..")
 type Host = { title: string; cases: string; pass: number; args?: string[]; cwd?: string; timeout: number }
 
 const HOSTS: Host[] = [
-  { title: "决定记录:路径、通道、围栏、start() 选项、注入文档、引擎里的 ext / 供应商 / 云 MCP / 账户分区 / 出网归类、两个凭据头(bootstrap-launch-parity.engine.cases.ts,1 条)", cases: "src/main/bootstrap-launch-parity.engine.cases.ts", pass: 1, args: ["--timeout", "120000"], timeout: 300_000 },
+  { title: "决定记录:路径、通道、围栏、start() 选项、注入文档、引擎里的 ext / 供应商 / 云 MCP 缺席(#1897)/ 账户分区 / 出网归类、两个凭据头(bootstrap-launch-parity.engine.cases.ts,1 条)", cases: "src/main/bootstrap-launch-parity.engine.cases.ts", pass: 1, args: ["--timeout", "120000"], timeout: 300_000 },
   { title: "shell 子进程从文档收到全局根、三份技能路径照常展开、sidecar 进程无该变量(bootstrap-shell-env.engine.cases.ts,1 条)", cases: "src/main/bootstrap-shell-env.engine.cases.ts", pass: 1, args: ["--timeout", "120000"], timeout: 300_000 },
   { title: "真执行事件唤醒存档上报、turn 体是这一轮的话;反向臂:事件流里没有旧名字、按旧名字订阅什么都等不到(chat-archive-engine.cases.ts,2 条)", cases: "src/main/chat-archive-engine.cases.ts", pass: 2, args: ["--timeout", "90000"], timeout: 300_000 },
-  { title: "云连接器:同一条连接上令牌 A ⇒ A、热应用 B ⇒ 下一个 POST 与重连的 GET 流带 B、会话过期 ⇒ 重新 initialize 带 C、删文件 ⇒ 不出网(cloud-credential-hot.engine.cases.ts,5 条)", cases: "src/main/cloud-credential-hot.engine.cases.ts", pass: 5, args: ["--timeout", "90000"], timeout: 300_000 },
-  { title: "云工具直接可调:工具表有 codepuppy_dispatch 等、生图派发 ⇒ 跟踪 + 生图卡、数据分析派发 ⇒ 跟踪且宿主用租户凭据存下真 PNG、调用记录带 codepuppy-cloud 权威、取产物 ⇒ 产物行(cloud-mcp-direct-tools.engine.cases.ts,6 条)", cases: "src/main/cloud-mcp-direct-tools.engine.cases.ts", pass: 6, args: ["--timeout", "120000"], timeout: 400_000 },
   { title: "own plugin completes its task in the real engine and is removed whole", cases: "src/main/created-plugin.engine.cases.ts", pass: 1, args: ["--max-concurrency", "2", "--timeout", "120000"], timeout: 180_000 },
   { title: "项目插件按生产信任放行、用户全局与用户 deny 照常(engine-plugin-policy.engine.cases.ts,6 条)", cases: "src/main/engine-plugin-policy.engine.cases.ts", pass: 6, args: ["--timeout", "120000"], timeout: 300_000 },
   { title: "核验过的身份 + 摘要不同的 enabled 记录:三档零询问、照常执行;用户设成询问照旧问;#1897 原生云工具:只读两档状态查询零询问、付费工具先问(hub-read-approval-verified.engine.cases.ts,2 条)", cases: "src/main/hub-read-approval-verified.engine.cases.ts", pass: 2, args: ["--timeout", "120000"], timeout: 300_000 },
@@ -33,7 +31,7 @@ const HOSTS: Host[] = [
   { title: "凭据经装载前拉取从内存表来;运行中新增 / 删除 / 表与盘不同都按表;扣住的回复不让另一 Location 用旧值;超时与端口关闭不用旧表并请求 credential-change;存放点里一项读不出不挡引擎(stored-credentials.engine.cases.ts,4 条)", cases: "src/main/stored-credentials.engine.cases.ts", pass: 4, args: ["--timeout", "200000"], timeout: 400_000 },
   { title: "续期热应用:令牌 A ⇒ A、热应用 B ⇒ B、删文件 ⇒ 具名失败零请求、令牌不进日志与响应;不装 ext ⇒ 占位值被拒(token-hot-apply.engine.cases.ts,2 条)", cases: "src/main/token-hot-apply.engine.cases.ts", pass: 2, args: ["--timeout", "150000"], timeout: 300_000 },
   { title: "无人值守运行的真实入口证据(unattended-run.engine.cases.ts)", cases: "src/main/unattended-run.engine.cases.ts", pass: 16, args: ["--timeout", "90000"], timeout: 300_000 },
-  { title: "账户态工具表:代付两条都在、登出只剩本地、kill-switch 两条都不在;去掉注入的 deny 即回来(websearch-account-tool-table.engine.cases.ts,4 条)", cases: "src/main/websearch-account-tool-table.engine.cases.ts", pass: 4, args: ["--timeout", "90000"], timeout: 400_000 },
+  { title: "账户态工具表:代付与登出两条都在(原生云工具调用时才判登录)、kill-switch 两条都不在;去掉注入的 deny 即回来(websearch-account-tool-table.engine.cases.ts,4 条)", cases: "src/main/websearch-account-tool-table.engine.cases.ts", pass: 4, args: ["--timeout", "90000"], timeout: 400_000 },
   { title: "Exa 结局诚实:出错 ⇒ 具名失败、D ⇒ 原文、零命中 ⇒ 没搜到、429 ⇒ 具名失败,两两不同;不装 ext ⇒ 塌成没搜到(websearch-honest.engine.cases.ts,7 条)", cases: "src/main/websearch-honest.engine.cases.ts", pass: 7, args: ["--timeout", "90000"], timeout: 300_000 },
   { title: "spawnLocalServer really archives an oversized engine log before it forks the sidecar", cases: "test-component/req053-spawn-rotation.cases.ts", pass: 3, timeout: 120_000 },
   { title: "spawnLocalServer refuses fork when dangling sweep has not been credited", cases: "test-component/req053-spawn-throat-latch.cases.ts", pass: 2, timeout: 120_000 },

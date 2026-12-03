@@ -22,9 +22,9 @@ import { unattendedRuns } from "./codepuppy-unattended"
 // (`#1667`:OpenCode 2 的 `/api/*` 路由,目录经 `location[directory]` 选 Location)
 //   mcp(global)  该目录 `/api/mcp` 里 name 那一项 = connected(verifyInstalledMcp)
 //   mcp(project) 既有 D-scoped 判据 = active(信任门 + probeProjectMcpActivation)
-//   cloud        云 MCP 在该目录 connected ∧ tool-policy inventory 里云服务的 dispatch 在列且 enabled
-//                (DECIDE `#1524` 结论,基线 §2.5 云行)。没有重载环节:核验不过时**最高 installed**,原因写明缺的是
-//                连接还是工具,不出重载入口、不取在途重载的原因
+//   cloud        云能力就绪(主进程的 CloudAccessState === "ready")∧ tool-policy inventory 里云服务的原生
+//                `cloud_dispatch` 在列且 enabled(#1897 D-12;原判据是云 MCP connected,随云 MCP 退役)。没有重载环节:
+//                核验不过时**最高 installed**,原因写明缺的是登录还是工具,不出重载入口、不取在途重载的原因
 //   skill        GET /api/skill 有同名,且 path 落在 main 为它安装的目录里(generation live 目录,
 //                否则账本根下的 skills/<name>)—— 身份,不只名字
 //   agent        GET /api/agent 有同名(id 或 name)且没有 disabled
@@ -48,7 +48,7 @@ import { packageAppliesAt } from "./package-mcp-activation"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
 import { installedPackages } from "./packages-store/queries"
 import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow } from "./codepuppy-sidecar-messages"
-import { CLOUD_MCP_SERVER_NAME } from "./cloud-web-search"
+import { CLOUD_SERVICE_ORIGIN } from "../../../schema/src/codepuppy-cloud-tools"
 import { collectInventory, type InventoryCatalogInput, type InventoryRow } from "./ext-inventory"
 import { type McpVerification, verifyInstalledMcp } from "./ext-mcp-activation"
 
@@ -56,9 +56,8 @@ import { type McpVerification, verifyInstalledMcp } from "./ext-mcp-activation"
 import type { ReloadCoordinator } from "./reload-coordinator"
 import { createToolPolicyClient } from "./tool-policy-client"
 
-/** 云 worker 自己 advertise 的派发工具名。与 packages/ext/src/cloud-contract-hook.ts 的
- *  `CLOUD_DISPATCH_REMOTE_TOOL` 同值;两处相等由 hub-view.test.ts 钉住(不跨包 import:ext 依赖 ui-mac,反之不)。 */
-export const CLOUD_DISPATCH_TOOL = "dispatch"
+/** 云表单派发的原生工具名(#1897;`CLOUD_NATIVE_TOOLS` 的一员,hub-view.test.ts 钉住)。 */
+export const CLOUD_DISPATCH_TOOL = "cloud_dispatch"
 
 export type HubViewDeps = {
   /** 已验 catalog(remote/cache 验签 → 随包快照),与 governance 只读查询同一个 resolve 面(ext-ipc 的 resolveEffectiveCatalog)。
@@ -77,6 +76,8 @@ export type HubViewDeps = {
   mcpDependencyError(directory: string, name: string): string | undefined
   /** reload-coordinator.pendingFor。 */
   pendingFor(directory: string, itemID?: string): HubStateReason | undefined
+  /** #1897:主进程的云能力就绪态;缺席(测试宿主)⇒ logged-out。 */
+  cloudAccess?(): CloudAccessStateV1
   fetch?: typeof fetch
   timeoutMs?: number
 }
@@ -305,12 +306,12 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
       return { ok: false, detail: mcpDetail("MCP", status) }
     }
     if (row.kind === "cloud") {
-      const status = await verifyInstalledMcp(CLOUD_MCP_SERVER_NAME, directory, deps.awaitServer, fetchImpl, { awaitServer: timeoutMs, status: timeoutMs })
-      if (status.status !== "connected") return { ok: false, code: "cloud-connection", detail: mcpDetail("cloud MCP", status) }
+      const access = deps.cloudAccess?.() ?? "logged-out"
+      if (access !== "ready") return { ok: false, code: "cloud-connection", detail: `cloud access is ${access}` }
       const inventory = await reads.toolInventory()
       if (!inventory.ok) return { ok: false, code: "cloud-tools", detail: `tool list unreadable (${inventory.code})` }
       const tool = inventory.inventory.services
-        .filter((service) => service.source === "mcp" && service.origin === CLOUD_MCP_SERVER_NAME)
+        .filter((service) => service.source === "plugin" && service.origin === CLOUD_SERVICE_ORIGIN)
         .flatMap((service) => service.tools)
         .find((candidate) => candidate.identity.name === CLOUD_DISPATCH_TOOL)
       if (!tool) return { ok: false, code: "cloud-tools", detail: `${CLOUD_DISPATCH_TOOL} is not in this directory's tool list` }

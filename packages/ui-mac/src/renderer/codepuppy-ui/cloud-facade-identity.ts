@@ -1,21 +1,36 @@
-// #934 — 第一方 cloud facade 的 identity 判定,时间线产物行(timeline-model)与
-// run-watcher 解析核(cloud-run-core)共用**同一枚铸币**,不各自手写。
+// #934 / #1897 — 第一方云工具的 identity 判定,时间线产物行、生图卡(timeline-model)与工具卡规则
+// (tool-card-model)共用 schema 的同一枚铸币(`isCloudFacadeTool` / `cloudFacadeOperationName`),不各自手写。
 //
-// 准入 = 持久化 ToolDisplaySnapshotV1 的 identity(source="mcp", origin="codepuppy")。
-// origin 是宿主注入的第一方 facade 配置键(cloud-web-search.ts CLOUD_MCP_SERVER_NAME
-// = "codepuppy",引擎 mcp/index.ts 以 clientName 为 origin);第三方铸不出这个组合:
-// plugin 命名空间 `codepuppy`(工具 id `codepuppy_x`,tool/registry.ts)的 identity 是
-// (plugin, "codepuppy"),sanitize 撞前缀的 MCP 配置键(`codepuppy.x` → 别名 `codepuppy_x_*`,
-// mcp/catalog.ts toolName)的 identity 是 (mcp, "codepuppy.x")。
-// **不比对 authority**:#879 审计终轮裁定 category==="codepuppy-cloud"(依赖
-// governedMcpEvidence 运行时铸造)会误杀现网真实云产物行,准入只看 identity。
-// 别名(part.tool)不参与判定;快照缺失(历史行)/形状非法 一律 false(fail-closed)。
-export function isCloudFacadeToolPart(part: unknown): boolean {
-  if (typeof part !== "object" || part === null) return false
+// 两代记录都认:原生插件工具(source="plugin", origin="codepuppy-cloud", authority="codepuppy-cloud",
+// 名字在 CLOUD_NATIVE_TOOLS 里)与 0.2.8 / 0.3.0 的云 MCP 记录(source="mcp", origin="codepuppy")。
+// MCP 那支**不比对 authority**:#879 审计终轮裁定按 authority 判会误杀现网真实云产物行;原生那支的 authority
+// 只有 ext 在随包清单核验通过时才铸得出(ADR-041 #1897 修订),第三方插件同名工具铸不出。
+// 别名(part.tool)不参与判定;快照缺失(历史行)/形状非法 一律不认(fail-closed)。
+import { cloudFacadeOperationName, type CloudOperation } from "@opencode/schema/codepuppy-cloud-tools"
+
+type Snapshot = Parameters<typeof cloudFacadeOperationName>[0]
+
+function snapshotOf(part: unknown): Snapshot | undefined {
+  if (typeof part !== "object" || part === null) return undefined
   const display = (part as { display?: unknown }).display
-  if (typeof display !== "object" || display === null) return false
-  const identity = (display as { identity?: unknown }).identity
-  if (typeof identity !== "object" || identity === null) return false
-  const record = identity as { source?: unknown; origin?: unknown }
-  return record.source === "mcp" && record.origin === "codepuppy"
+  if (typeof display !== "object" || display === null) return undefined
+  const { identity, authority } = display as { identity?: unknown; authority?: unknown }
+  if (typeof identity !== "object" || identity === null) return undefined
+  const record = identity as { source?: unknown; origin?: unknown; name?: unknown }
+  if (typeof record.source !== "string" || typeof record.origin !== "string" || typeof record.name !== "string") return undefined
+  const kind = typeof authority === "object" && authority !== null ? (authority as { kind?: unknown }).kind : undefined
+  return {
+    identity: { source: record.source, origin: record.origin, name: record.name },
+    authority: { kind: typeof kind === "string" ? kind : "not-asserted" },
+  } as Snapshot
+}
+
+/** 这次工具调用的云操作名(原生去掉 `cloud_`,历史 MCP 即短名);非第一方云工具 ⇒ undefined。 */
+export function cloudOperationOfPart(part: unknown): CloudOperation | undefined {
+  const snapshot = snapshotOf(part)
+  return snapshot ? cloudFacadeOperationName(snapshot) : undefined
+}
+
+export function isCloudFacadeToolPart(part: unknown): boolean {
+  return cloudOperationOfPart(part) !== undefined
 }

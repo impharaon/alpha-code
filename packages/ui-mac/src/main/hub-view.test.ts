@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Wildcard } from "../../../core/src/util/wildcard"
-import { CLOUD_DISPATCH_REMOTE_TOOL } from "../../../ext/src/cloud-contract-hook"
+import { CLOUD_NATIVE_TOOLS } from "../../../schema/src/codepuppy-cloud-tools"
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, type CodePuppySidecarOutbound, type HubViewRow } from "./codepuppy-sidecar-messages"
 import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
@@ -69,6 +69,8 @@ type Engine = {
   commands: Array<{ name: string }>
   sessions: Record<string, { permissions?: unknown }>
   cloudDispatch?: "enabled" | "ask" | "disabled"
+  /** main 推给 hub 的云能力就绪态(`#1897`;生产取 `cloudAccessState()`)。 */
+  cloudAccess: "ready" | "recovering" | "logged-out"
 }
 
 function engineFetch(engine: Engine, seen: string[]): typeof fetch {
@@ -98,15 +100,16 @@ function engineFetch(engine: Engine, seen: string[]): typeof fetch {
           services: engine.cloudDispatch
             ? [
                 {
-                  source: "mcp",
-                  origin: "codepuppy",
+                  // `#1897`(ADR-055):原生插件工具,服务来源 codepuppy-cloud(ADR-041 修订段的铸造路径)
+                  source: "plugin",
+                  origin: "codepuppy-cloud",
                   class: "codepuppy-cloud",
                   authority: { kind: "not-asserted" },
                   tools: [
                     {
-                      canonical: "mcp:codepuppy:dispatch",
-                      identity: { source: "mcp", origin: "codepuppy", name: "dispatch" },
-                      technicalId: "codepuppy_dispatch",
+                      canonical: "plugin:codepuppy-cloud:cloud_dispatch",
+                      identity: { source: "plugin", origin: "codepuppy-cloud", name: "cloud_dispatch" },
+                      technicalId: "cloud_dispatch",
                       authority: { kind: "not-asserted" },
                       effective: { state: engine.cloudDispatch, action: "allow", reason: { kind: "default", class: "codepuppy-cloud" } },
                       newlyDiscovered: false,
@@ -147,7 +150,7 @@ async function world(
   await record(globalRoot, { id: "cloud:docs", name: "cloud-docs", kind: "cloud" })
 
   const engine: Engine = {
-    mcp: { files: { status: "connected" }, codepuppy: { status: "connected" } },
+    mcp: { files: { status: "connected" } },
     skills: [
       { name: "writer", path: skillFile("writer") },
       { name: "twin", path: join(elsewhere, "SKILL.md") },
@@ -156,6 +159,7 @@ async function world(
     commands: [],
     sessions: {},
     cloudDispatch: "enabled",
+    cloudAccess: "ready",
   }
   const seen: string[] = []
   const coordinator = createReloadCoordinator({ log: () => {}, onChange: () => {} })
@@ -172,6 +176,7 @@ async function world(
     awaitServer: async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "pw" }),
     pendingFor: (directory, itemID) => coordinator.pendingFor(directory, itemID),
     fetch: engineFetch(engine, seen),
+    cloudAccess: () => engine.cloudAccess,
     timeoutMs: 2_000,
   }
   return { globalRoot, projectDir, workspace, engine, seen, coordinator, service: createHubViewService(deps) }
@@ -247,22 +252,23 @@ describe("hub-view 三档状态(§2.5)", () => {
       installed: true,
       enabled: true,
       state: "installed",
-      stateReason: { code: "cloud-policy", detail: "dispatch is ask by tool policy" },
+      stateReason: { code: "cloud-policy", detail: "cloud_dispatch is ask by tool policy" },
     })
     w.engine.cloudDispatch = undefined
     expect(row((await w.service.view(w.projectDir)).rows, "cloud:docs")).toMatchObject({
       state: "installed",
-      stateReason: { code: "cloud-tools", detail: "dispatch is not in this directory's tool list" },
+      stateReason: { code: "cloud-tools", detail: "cloud_dispatch is not in this directory's tool list" },
     })
     w.engine.cloudDispatch = "enabled"
-    w.engine.mcp.codepuppy = { status: "needs_auth" }
+    // `#1897` D-12:云连接的判据是 main 的云能力就绪态(原判据是云 MCP connected,随云 MCP 退役)
+    w.engine.cloudAccess = "recovering"
     expect(row((await w.service.view(w.projectDir)).rows, "cloud:docs")).toMatchObject({
       state: "installed",
-      stateReason: { code: "cloud-connection", detail: "cloud MCP needs_auth" },
+      stateReason: { code: "cloud-connection", detail: "cloud access is recovering" },
     })
-    w.engine.mcp.codepuppy = { status: "connected" }
+    w.engine.cloudAccess = "ready"
     expect(row((await w.service.view(w.projectDir)).rows, "cloud:docs").state).toBe("available")
-    expect(CLOUD_DISPATCH_TOOL).toBe(CLOUD_DISPATCH_REMOTE_TOOL)
+    expect(CLOUD_NATIVE_TOOLS).toContain(CLOUD_DISPATCH_TOOL)
   })
 
   // `#1531`(#1529 审计 Minor ①②):重载修不好的不给重载 —— MCP 要授权(原状态词透传)、没有核验判据的种类(存量 plugin)
@@ -301,11 +307,12 @@ describe("hub-view 三档状态(§2.5)", () => {
     })
     w.engine.mcp.files = { status: "pending", error: "fetch failed: connect ECONNREFUSED 127.0.0.1:443" }
     expect(row((await w.service.view(w.projectDir)).rows, "mcp:files").stateReason).toEqual({ code: "not-loaded", detail: "MCP pending" })
+    // `#1897`:云条目的「准备中」= main 的云能力就绪态在恢复中(原判据是云 MCP pending,随云 MCP 退役);有在途重载也不出重载入口。
     w.engine.cloudDispatch = "enabled"
-    w.engine.mcp.codepuppy = { status: "pending" }
+    w.engine.cloudAccess = "recovering"
     expect(row((await w.service.view(w.projectDir)).rows, "cloud:docs")).toMatchObject({
       state: "installed",
-      stateReason: { code: "cloud-connection", detail: "cloud MCP pending" },
+      stateReason: { code: "cloud-connection", detail: "cloud access is recovering" },
     })
     w.engine.mcp.files = { status: "failed" }
     expect(row((await w.service.view(w.projectDir)).rows, "mcp:files")).toMatchObject({

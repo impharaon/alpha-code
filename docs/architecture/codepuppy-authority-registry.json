@@ -561,7 +561,7 @@
     },
     {
       "id": "adr041-authority-minting",
-      "decision": "Only Code Puppy mints codepuppy-cloud / codepuppy-bundled authority, and only from the verified definition or the bundled manifest (ADR-041 §5, #1578).",
+      "decision": "Only Code Puppy mints codepuppy-cloud / codepuppy-bundled authority, and only from the verified definition, the bundled manifest, or — for the native cloud tools — the bundled manifest plus CLOUD_NATIVE_TOOLS (ADR-041 §5, #1578, #1897 amendment).",
       "adr": [
         "ADR-041"
       ],
@@ -614,6 +614,14 @@
         {
           "file": "packages/ext/src/policy/register-policy.test.ts",
           "name": "review R1/2: two servers sharing a namespace each keep their own tool's identity"
+        },
+        {
+          "file": "packages/ext/src/policy/identity.test.ts",
+          "name": "listed in the verified manifest and on CLOUD_NATIVE_TOOLS ⇒ the native cloud identity and authority"
+        },
+        {
+          "file": "packages/ext/src/policy/identity.test.ts",
+          "name": "a third-party plugin with the same name has no verified manifest entry ⇒ not-asserted, plugin class"
         }
       ],
       "note": "Slice E (I-05 lane, 2026-11-12; design review reproduced it with the real bundled manifest): a tool registered under an MCP server's namespace by anyone other than that server's MCP layer must not borrow the server's identity or authority. Held at two ends: the project-plugin fan-out refuses a tool whose namespace is a configured MCP server's or a reserved one (opencode, codepuppy, codepuppy-*), logged in the ADR-041 refusal format (packages/ext/src/plugin-fanout.ts); and identity.ts gives a bundled Office server's namespace only to the tools its attested manifest declares — any other tool there is a plugin tool of unknown origin, not asserted. Slice E2 (orchestrator ruling 2026-11-12): the MCP layer mints the fact — packages/core/src/tool/mcp.ts adds to every tool it registers a mark issued by packages/core/src/tool/codepuppy-mcp-tool-mint.ts and bound to that server and tool; the verifier is published read-only (MCP_TOOL_VERIFIER, packages/schema/src/codepuppy-tool-policy.ts) and identity.ts gives mcp:<server>:<tool> and any codepuppy-cloud / codepuppy-bundled authority only to a tool whose mark verifies. A plugin tool under a cloud, third-party or Office server's namespace, under a declared Office tool name, or carrying a mark copied from a listed MCP tool is a plugin tool of unknown origin, not asserted (register-policy E2, on the real MCP layer). The mark must also sit on the registry entry whose key is that server's effective name for the tool: the key is fixed at registration, whereas a listed tool's options (namespace included) are shared and writable through a plugin's editor.get, so a copied mark on a tool re-namespaced after registration does not verify (Codex review R1/1). Servers whose names normalize to one namespace are each tried before a tool is judged a plugin tool (R1/2). Still not held, and not new: a plugin that registers the very effective name of a live MCP tool after it, copying that tool's mark, replaces it last-wins and keeps its identity — the replacement limit recorded on adr041-registration-identity; and code that rewrites process globals outside the plugin API is beyond any in-process check."
@@ -1250,7 +1258,7 @@
     },
     {
       "id": "adr035-websearch",
-      "decision": "Web search fails honestly (E7) and the cloud leg exists only when the account signal says so; the sovereignty gate covers every executable copy (ADR-035 / ADR-046).",
+      "decision": "Web search fails honestly (E7) and the cloud leg is the extension's own native cloud_web_search; the kill-switch gate covers every executable copy (ADR-035 / ADR-046 / ADR-055).",
       "adr": [
         "ADR-035",
         "ADR-046"
@@ -1262,8 +1270,8 @@
         "packages/core/src/tool/websearch.ts"
       ],
       "mechanism": {
-        "file": "packages/ext/src/cloud-websearch-kill.ts",
-        "ladder": "L0 plugin hooks (the extension's execute.before refuses web search by the account signals and the verified governed server; websearch.transform picks the keyless provider and installs Code Puppy's exa provider (packages/ext/src/exa-websearch.ts) under the same id in place of upstream's, so an in-band isError, a non-2xx status and a 200 notice without results reach the model as Code Puppy's named failure or the provider's own words; execute.after restores that message over the websearch tool's generic wrapper)"
+        "file": "packages/ext/src/web-search-kill-switch.ts",
+        "ladder": "L0 plugin hooks (the extension's execute.before refuses web search by the kill switch alone (#1897 / ADR-055: the cloud leg is the extension's own native cloud_web_search, no governed MCP server left to verify); websearch.transform picks the keyless provider and installs Code Puppy's exa provider (packages/ext/src/exa-websearch.ts) under the same id in place of upstream's, so an in-band isError, a non-2xx status and a 200 notice without results reach the model as Code Puppy's named failure or the provider's own words; execute.after restores that message over the websearch tool's generic wrapper)"
       },
       "tests": [
         {
@@ -1276,18 +1284,18 @@
         },
         {
           "file": "packages/ext/src/plugin-host.test.ts",
-          "name": "权威 · 云工具准入:治理云 server 上的 web search 只按本 Location 核验过的端点身份认;冒名 server 上的同形工具按第三方判"
+          "name": "权威 · 云工具准入:kill-switch 下原生 cloud_web_search 只拿开关那一句;同形的第三方工具按名字认出、拿第三方那一句"
         },
         {
-          "file": "packages/ext/src/cloud-websearch-kill.test.ts",
+          "file": "packages/ext/src/web-search-kill-switch.test.ts",
           "name": "#1507 AC1:搜网拒绝理由使用 Code Puppy,ADR 原因码不变"
         },
         {
-          "file": "packages/ext/src/cloud-websearch-kill.test.ts",
+          "file": "packages/ext/src/web-search-kill-switch.test.ts",
           "name": "`#1461`:拒绝理由不再宣称关掉了每一个 web search 工具,只承认按名字认出的;仍叫模型别去找替代"
         },
         {
-          "file": "packages/ext/src/cloud-websearch-kill.test.ts",
+          "file": "packages/ext/src/web-search-kill-switch.test.ts",
           "name": "kill-switch 下 cloud_web_search 到不了传输(评估恒 allow 也一样);兄弟云工具照常执行"
         },
         {
@@ -1304,7 +1312,7 @@
         },
         {
           "file": "packages/ui-mac/src/main/engine-cases.test.ts",
-          "name": "账户态工具表:代付两条都在、登出只剩本地、kill-switch 两条都不在;去掉注入的 deny 即回来(websearch-account-tool-table.engine.cases.ts,4 条)"
+          "name": "账户态工具表:代付与登出两条都在(原生云工具调用时才判登录)、kill-switch 两条都不在;去掉注入的 deny 即回来(websearch-account-tool-table.engine.cases.ts,4 条)"
         },
         {
           "file": "packages/ext/src/plugin-host.test.ts",
@@ -1361,7 +1369,12 @@
           "file": "packages/ui-mac/src/main/engine-cases.test.ts",
           "name": "云连接器:同一条连接上令牌 A ⇒ A、热应用 B ⇒ 下一个 POST 与重连的 GET 流带 B、会话过期 ⇒ 重新 initialize 带 C、删文件 ⇒ 不出网(cloud-credential-hot.engine.cases.ts,5 条)"
         }
-      ]
+      ],
+      "retired": {
+        "quote": "owner 2026-12-03 (INT-cloud U-04): 「本机使用 接口，外部使用 mcp 的这个钉牢」; (U-05): 「定制中心是否应该退役 cloud 的 连接器/mcp， 然后agent 如何正确的感知到codepuppy 云端的能力？」 — approved as DESIGN-desktop-cloud-standardization @ a429b70 D-11/D-12 and ADR-055: the desktop no longer configures the governed cloud MCP connector, so there is no per-request connector credential to hold; the cloud tools run through the main process's MainCloudHttpClient instead.",
+        "date": "2026-12-03",
+        "by": "Claude Opus 5.5 (#1897 implementer), under orchestrator agy"
+      }
     },
     {
       "id": "l1r-output-caps",

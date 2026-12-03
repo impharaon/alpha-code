@@ -196,10 +196,10 @@ describe("#1687 v2 connector failures go only to the entry", () => {
     expect(source.statusReads.length, "the first read happens once the window ends").toBeGreaterThan(0)
   })
 
-  test("a service that is off on purpose is not a problem: user-disabled connector and the kill-switched cloud service", async () => {
+  test("a service that is off on purpose is not a problem: user-disabled connectors", async () => {
     // 2.x 引擎对配置 `disabled: true` 的服务报 `{ status: "disabled" }`(packages/core/src/mcp/index.ts 启动 reconcile
-    // 与 replaceServer 两处);kill-switch 下注入面写的云服务中和条目 `WITHHELD_CLOUD_MCP` 正是 `disabled: true`,
-    // 服务名 `codepuppy`。用户在定制中心关掉的连接器走 disconnect,同样报 `disabled`。
+    // 与 replaceServer 两处);用户在定制中心关掉的连接器走 disconnect,同样报 `disabled`。(这里两个关掉的服务里有一个叫
+    // codepuppy:0.3.0 kill-switch 下的云服务中和条目就是这个名字、这个形状,`#1897` 起不再产生,但用户全局里同名的旧条目照样不算问题。)
     runtime.beginStartupQuiet()
     const source = engine({ codepuppy: { status: "disabled" }, notion: { status: "disabled" }, feishu: { status: "failed" } })
     mount(source)
@@ -215,34 +215,8 @@ describe("#1687 v2 connector failures go only to the entry", () => {
     expect(toasts()).toHaveLength(0)
   })
 
-  /** main 经 preload 暴露的判决(`ext.cloudWithheld`,main 注入配置时写中和条目的同一个值)。 */
-  function mainSaysCloudWithheld(withheld: boolean) {
-    ;(window as unknown as { api: unknown }).api = { ext: { cloudWithheld: async () => withheld } }
-  }
-
-  test("kill switch on: the withheld cloud service failing after the hub's reconnect is not listed", async () => {
-    mainSaysCloudWithheld(true)
-    const source = engine({ codepuppy: { status: "disabled" } })
-    mount(source)
-    await settle()
-    expect(entry()).toBeNull()
-    // 定制中心打开时的补连(#1106)对 disabled 的云服务调 connect;2.x 连中和端点失败后报的就是这个形状。
-    source.set({ codepuppy: { status: "failed", error: "[codepuppy:transport] fetch failed" } })
-    source.emit("mcp.status.changed")
-    await settle()
-    expect(source.statusReads.length).toBeGreaterThan(1)
-    expect(entry(), "a service withheld by the kill switch is off on purpose, not a problem").toBeNull()
-    expect(toasts()).toHaveLength(0)
-  })
-
-  test("kill switch released: the cloud service genuinely failing is listed", async () => {
-    mainSaysCloudWithheld(false)
-    const source = engine({ codepuppy: { status: "failed", error: "[codepuppy:transport] fetch failed" } })
-    mount(source)
-    await settle()
-    expect(entryLabel()).toBe(countLabel(1))
-    expect(toasts()).toHaveLength(0)
-  })
+  // `#1897`(ADR-055)退役两条 kill-switch 用例(「withheld 的云服务失败不列」「放开后云服务真失败要列」):桌面不再配云 MCP,
+  // main 不再写中和条目,`ext.cloudWithheld` 随之删除;入口里不会再出现名为 codepuppy 的云服务。
 
   test("AC-06: a connector still failing after the window is listed (count 1, cause and action); no toast", async () => {
     runtime.beginStartupQuiet()

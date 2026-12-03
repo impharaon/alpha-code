@@ -229,6 +229,11 @@ account 服务的钱包与会员表里,它的答案只在一次 reservation 里�
 - **kill-switch 不得被削弱**:`cloud-web-search.test.ts` 的 `killSwitch: true` 臂与
   `packages/ext/src/cloud-websearch-kill.test.ts` 必须全绿且**断言不改**。(`#1443` 在后者改了一个
   夹具的**名字**与它代表的账户态,`expect(...)` 一行未动 —— 见 D6。)
+  **指针 · 2026-12-03(`#1897`,依据 [[ADR-055]])**:桌面云 MCP 退役后 `cloud-websearch-kill.{ts,test.ts}` 删除,
+  闸搬到 `packages/ext/src/web-search-kill-switch.ts`。上一句的不变量今后指 `web-search-kill-switch.test.ts`:开关判决、
+  名字分类、第三方四态与「放行覆盖不了 kill-switch」两组的断言原文照搬,只拿掉夹具里的治理归属参数;只为云 MCP
+  存在的几组(治理例外按启动文档点名、端点身份核验、`installCloudMcp`、跨 Location 归属)随机制一并退役 ——
+  原生 `cloud_web_search` 由 ext 自己注册,同名冒领由 ADR-041 的身份账本拒绝。D3 的作用面与 D6 四格判决不变。
 - **不得长出第二份权威**:「本地 web search 此刻在不在模型工具表里」与系统提示里那一行,
   必须在四种账户态下逐一相符(承接 `#1431`,CODE-2)。
 - **文案不得把模型引向走不通的路**:`LOCAL_WEBSEARCH_DENIED_MESSAGE`

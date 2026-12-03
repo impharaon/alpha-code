@@ -4,19 +4,21 @@ import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../
 // 下面「sidecar 这一步」的接法,记录文件一字不改 —— 评审看那份文件在各段之间的 diff 为零,就是「用户看到的行为不变」的证据。
 // 产品改动另记出处:注入里的 `codepuppy-video`(随包 Node 启动的首方视频连接器)由 #1760 产出启动器描述后出现(编排器接受)。
 // 产品改动另记出处:注入的 `plugins` 多出 UPSTREAM_ONLY_PLUGINS 的 32 条移除指令(I-46,owner U-21:29 个上游服务商插件与 models.dev / wellknown / browser 不装)。
+// 产品改动另记出处:`#1897`(ADR-055,owner U-04 / U-05)桌面云 MCP 退役 —— 注入里没有 `mcp.servers.codepuppy`、密钥文件里没有
+// CODEPUPPY_MCP_TOKEN、引擎里没有名为 codepuppy 的 MCP(记 null),云能力改为 ext 的原生工具经主进程 HTTP;云桩与它收到的凭据头随之拿掉。
 //
 // 供数方全是生产的:main 的 `preferAppEnv` + `spawnLocalServer`(假 fork 记下交给 sidecar 的 env 与 start 消息;围栏计划与出网代理端口
 // 由测试给定,同 server.test.ts)→「sidecar 这一步」(sidecar.ts 顶层取 parentPort,结构上不能 import;这里照它 `start()` 的顺序做:
 // 没有冻结快照、只有 fork 给它的那份 env 与 start 消息)→ 生产 `injectCodePuppyConfig` → 生产 `buildEngineServerOptions` + 嵌入式引擎
 // (`engine/engine-embed.ts`,与 dist-engine 同一个入口)+ 真 ext(以本地目录插件装,入口 `server.js` 指向 `packages/ext/src/plugin.ts`)。
-// 代表性启动:已登录(dev 平台令牌、合成凭据)、平台模型地址与云 MCP 地址指本机桩、有账户分区、darwin 出网代理端口、围栏计划、
+// 代表性启动:已登录(dev 平台令牌、合成凭据)、平台模型地址指本机桩、有账户分区、darwin 出网代理端口、围栏计划、
 // 已初始化的环境快照(prod ⇒ 通道 stable)、出厂技能目录。P-06 那五个开关不进记录(design §10 R6 让它们有意改变)。
 //
-// 记录(临时根 → `<root>`,桩的端口 → `<model>` / `<cloud>`,超过 300 字的字符串 → 其 sha256):
+// 记录(临时根 → `<root>`,桩的端口 → `<model>`,超过 300 字的字符串 → 其 sha256):
 //   ① sidecar 收到的路径、通道、ext 目录与围栏(G1 起路径与通道在启动文档里);② 交给 `start()` 的库路径、配置目录、models.fetch、fs.filewatcher;
-//   ③ 注入的内联文档(档位 agent 的权限、供应商、云 MCP 定义、插件)、显式文件、模型底表与密钥文件名(C3–C6 的磁盘形状);
-//   ④ 引擎里:ext 装上没有、供应商清单、云 MCP 的状态、ext 工具策略的账户分区、一次经出网代理的连接失败怎么归类;
-//   ⑤ 两个桩收到的凭据头(平台模型请求经 ext 的请求钩子现读凭据文件;云 MCP 经 core 的治理凭据读取)。
+//   ③ 注入的内联文档(档位 agent 的权限、供应商、插件)、显式文件、模型底表与密钥文件名(C3–C6 的磁盘形状);
+//   ④ 引擎里:ext 装上没有、供应商清单、名为 codepuppy 的 MCP(`#1897` 起恒为 null)、ext 工具策略的账户分区、一次经出网代理的连接失败怎么归类;
+//   ⑤ 平台模型桩收到的凭据头(经 ext 的请求钩子现读凭据文件)。
 //
 // 本文件由同名 `.test.ts` 宿主起独立 `bun test` 子进程跑。HOME / XDG 全在临时沙箱里,绝不碰 owner 的数据目录。
 import { engineProjectTrust } from "./engine-project-trust"
@@ -81,11 +83,10 @@ const { credentialLayout, readCredentialTable, secretFilePath } = await import("
 const { installCodePuppyCredentialSource, parseCodePuppyCredentials, publishCodePuppyCredentials } = await import("@opencode/util/codepuppy-credentials")
 const { parseDocumentHostRequest } = await import("@opencode/util/codepuppy-document")
 const { engineNetFailurePath } = await import("@opencode/schema/codepuppy-net-failure")
-const { CLOUD_MCP_TOOLS } = await import("./fixtures/cloud-mcp-tools")
 const fakeFork = ((_file: string, _args: string[], options: Record<string, unknown>) => (forkCalls.push({ options }), new FakeChild())) as never
 const fakePlanFence = () => ({ profile: "(version 1)\n(allow default)\n(deny file-write*)\n", addonPath: "/nonexistent/codepuppy_fence.node" })
 
-// ── 两个桩:平台模型(OpenAI 兼容流)与云 MCP(streamable HTTP);都记下收到的凭据头 ────────────────────────────────
+// ── 平台模型桩(OpenAI 兼容流);记下收到的凭据头 ────────────────────────────────
 const modelAuthorization: string[] = []
 const model = Bun.serve({
   hostname: "127.0.0.1",
@@ -99,26 +100,6 @@ const model = Bun.serve({
     return new Response(chunk({ role: "assistant", content: "ok" }) + chunk({}, "stop") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })
   },
 })
-const cloudAuthorization: string[] = []
-const cloud = Bun.serve({
-  hostname: "127.0.0.1",
-  port: 0,
-  async fetch(request) {
-    cloudAuthorization.push(request.headers.get("authorization") ?? "")
-    if (request.method === "GET") return new Response(null, { status: 405 })
-    if (request.method !== "POST") return new Response(null, { status: 200 })
-    const message = (await request.json()) as { id?: number; method?: string; params?: { protocolVersion?: string } }
-    if (message.id === undefined) return new Response(null, { status: 202 })
-    const result =
-      message.method === "initialize"
-        ? { protocolVersion: message.params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fake-cloud", version: "1" } }
-        : message.method === "tools/list"
-          ? { tools: CLOUD_MCP_TOOLS.map((name) => ({ name, description: name, inputSchema: { type: "object", properties: {} } })) }
-          : {}
-    return Response.json({ jsonrpc: "2.0", id: message.id, result })
-  },
-})
-
 const engines: Array<{ close: () => Promise<void> }> = []
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
@@ -126,7 +107,6 @@ beforeAll(async () => {
 afterAll(async () => {
   for (const engine of engines.reverse()) await engine.close().catch(() => undefined)
   model.stop(true)
-  cloud.stop(true)
 })
 
 /** dev 平台令牌(codepuppy-auth 未打包时的短路;形状同 codepuppy-sidecar-wiring.test.ts 的 #1575 一条)。 */
@@ -154,9 +134,7 @@ async function launch() {
     // 登录信封经 applyAuthEnv 落下的值(令牌是合成值;地址指本机桩)
     CODEPUPPY_BASE_URL: `http://127.0.0.1:${model.port}/v1`,
     CODEPUPPY_API_KEY: "sk-cp-parity",
-    CODEPUPPY_CLOUD_MCP_URL: `http://127.0.0.1:${cloud.port}/mcp`,
     CODEPUPPY_CLOUD_TOKEN: "synthetic-cloud-parity",
-    CODEPUPPY_MCP_TOKEN: "synthetic-mcp-parity",
   })
   preferAppEnv(userDataPath, { profile: "(version 1)(allow default)(deny file-write*)", ...resolveShellProbeRoots({ env: process.env, home: sandbox.home, userDataPath }) })
   resetDanglingSweepLatchForTests()
@@ -270,8 +248,7 @@ async function observe(inputs: ReturnType<typeof sidecarStep>, fence: unknown) {
     (((await send("GET", "/api/plugin")).json?.data ?? []) as Array<{ id: string; state: { status: string } }>).find((plugin) => plugin.id === "codepuppy.ext")?.state.status
   for (let i = 0; i < 200 && (await pluginStatus()) !== "active"; i++) await Bun.sleep(50)
   const mcpStatus = async () =>
-    (((await send("GET", "/api/mcp")).json?.data ?? []) as Array<{ name: string; status: { status: string } }>).find((item) => item.name === "codepuppy")?.status.status
-  for (let i = 0; i < 200 && ["pending", "connecting", undefined].includes(await mcpStatus()); i++) await Bun.sleep(50)
+    (((await send("GET", "/api/mcp")).json?.data ?? []) as Array<{ name: string; status: { status: string } }>).find((item) => item.name === "codepuppy")?.status.status ?? null
   const providers = (((await send("GET", "/api/provider")).json?.data ?? []) as Array<{ id: string }>).map((provider) => provider.id).toSorted()
   const inventory = (await send("POST", "/api/rpc/codepuppy.tool-policy/inventory", {})).json as { output?: { partition?: { account?: string } } }
   const sessionID = (await send("POST", "/api/session", { location: { directory: inputs.initialDirectory }, model: { id: "m", providerID: "codepuppy" } })).json.data.id as string
@@ -303,7 +280,7 @@ async function observe(inputs: ReturnType<typeof sidecarStep>, fence: unknown) {
       policyAccount: inventory.output?.partition?.account,
       proxiedFailure: engineNetFailurePath("https://unreachable.example/v1", inputs.processEnv, inputs.egressProxy),
     },
-    credentials: { model: [...new Set(modelAuthorization)], cloud: [...new Set(cloudAuthorization)] },
+    credentials: { model: [...new Set(modelAuthorization)] },
   }
 }
 
@@ -313,7 +290,6 @@ function normalize(record: unknown): unknown {
     .replaceAll(sandbox.root, "<root>")
     .replaceAll(REPO, "<repo>")
     .replaceAll(`127.0.0.1:${model.port}`, "<model>")
-    .replaceAll(`127.0.0.1:${cloud.port}`, "<cloud>")
   return JSON.parse(
     JSON.stringify(JSON.parse(placed), (_key, value) =>
       typeof value === "string" && value.length > 300 ? `sha256:${createHash("sha256").update(value).digest("hex")}` : value,

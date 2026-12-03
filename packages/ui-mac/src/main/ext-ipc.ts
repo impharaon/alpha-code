@@ -22,7 +22,6 @@ import { engineClient } from "./engine-client"
 import { pluginPackageStoreKey } from "../shared/installed-package-view"
 import type { ProjectConfigView } from "@opencode/schema/codepuppy-project-config"
 import { projectExecutableRows } from "./codepuppy-ext-trust"
-import { isCloudMcpWithheld } from "./codepuppy-config-injection"
 
 
 // Extension Hub IPC handlers (main process). Mirrors ipc.ts's ipcMain.handle pattern. Three thin
@@ -327,8 +326,6 @@ ipcMain.handle("ext-config-health", async () => {
     const { checkEngineConfigDocument } = await import("virtual:opencode-server")
     return configHealth(checkEngineConfigDocument)
   })
-
-ipcMain.handle("ext-cloud-withheld", () => isCloudMcpWithheld())
 
 ipcMain.handle("ext-check-runtime", (_event: IpcMainInvokeEvent, tool: unknown, command?: unknown) => checkRuntime(tool, command))
 
@@ -1057,6 +1054,8 @@ const hubViewDeps: Parameters<typeof createHubViewService>[0] = {
     mcpDependencyError: (directory, name) => mcpDependencyErrors.get(mcpDependencyKey(directory, name)),
     awaitServer,
     pendingFor: (directory, itemID) => reloads.pendingFor(directory, itemID),
+    // #1897:云表单卡片的就绪 = 云能力就绪 ∧ 原生 cloud_dispatch 在已实例化工具表里。
+    cloudAccess: () => cloud?.access().state ?? "logged-out",
   }
 const hubView = createHubViewService(hubViewDeps)
 

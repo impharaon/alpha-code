@@ -12,6 +12,15 @@ export type CloudCallTool = Exclude<CloudNativeTool, "cloud_video_understand">
 export const CLOUD_CALL_TOOLS = CLOUD_NATIVE_TOOLS.filter((name): name is CloudCallTool => name !== "cloud_video_understand")
 
 export type CloudAccessStateV1 = "ready" | "recovering" | "logged-out"
+
+/**
+ * 云能力就绪态的唯一判定(D-12):只看凭据(登录与否)与续期态,不看对话模型走平台还是自带密钥。
+ * main(`cloudAccessState`)与渲染层(定制中心)都调它,不各写一遍。
+ */
+export function cloudAccessOfAuth(state: { status: "logged-in" | "logged-out"; platformStatus?: "ready" | "recovering" }): CloudAccessStateV1 {
+  if (state.status !== "logged-in") return "logged-out"
+  return state.platformStatus === "ready" ? "ready" : "recovering"
+}
 export type CloudCallContext = { directory: string; sessionID: string; agent: string; callID: string; messageID: string }
 
 export type CloudCallRequest = { type: "codepuppy.cloud.call"; id: number; call: CloudCallContext; tool: CloudCallTool; input: unknown }

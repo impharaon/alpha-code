@@ -54,7 +54,8 @@
 // bootstrap-env-readers.test.ts 的 RETIRED 扫描判。「DEF 在代付两条分支都置位,ARM 只在 kill-switch 分支置位」一条退役:定义恒在
 // 文档里(只要有云地址,与 kill-switch 无关)、武装 = kill-switch 且有定义 —— 行为判据是 codepuppy-bootstrap-build.test.ts
 // 「登录态的输入逐项进文档」、server.test.ts「the kill switch ships a cloud verdict to the sidecar; platform-pays does not」与
-// util 包启动文档单元测试里的「cloudMcpArmed = kill switch on and a cloud MCP present」。
+// util 包启动文档单元测试里的「cloudMcpArmed = kill switch on and a cloud MCP present」。`#1897`(ADR-055)起桌面不再配云 MCP:
+// 启动文档不写 `cloudMcp`、`cloudMcpArmed` 随之删除,闸搬到 packages/ext/src/web-search-kill-switch.ts。
 //
 // ── 2026-11-12 `#1662` parity 第 9 项:普查网在 2.x 上重建 ────────────────────────────────────────
 // 2.x 上能执行 web search 的地方都挂在同一个 `websearch` 工具后面(供应商经 `WebSearch.Service` 注册),主权判决在 ext 的
@@ -79,7 +80,7 @@ const read = (path: string) => readFileSync(join(REPO_ROOT, path), "utf8")
  * (零 HTTP / 零 MCP 调用原语)。#223 R5:ext 的闸在注释里引用了那份 exa remote MCP 配置示例。
  */
 const DOCUMENTED_MENTIONS = [
-  "packages/ext/src/cloud-websearch-kill.ts",
+  // `#1897`:ext 的闸搬到 web-search-kill-switch.ts,注释里不再写那份 exa remote MCP 的地址(只写工具 id),所以不在本表。
   // `#1415`:出网放行集合的静态半场要登记这两个目的地,否则登出 / BYOK 态下 `websearch` 每次
   // 都被我们自己的策略代理 403(该工具在那一态是广告给模型的)。注册表**不出网** —— 它只回答
   // 「这个 host:port 授权了吗」,由 main 进程的 CONNECT 代理来问;下面那条断言逐条证明它不含任何
@@ -163,74 +164,37 @@ describe("websearch 执行副本普查(#223 R3 · R4 起降为纵深)", () => {
     }
   })
 
-  test("`#1698` 主权判决与治理云 MCP 的身份只在启动文档里:ext 两条腿读同一个 killSwitch,plugin 是唯一核验源、ext 原样转出", () => {
-    const extGate = read("packages/ext/src/cloud-websearch-kill.ts")
+  test("`#1698` 主权判决只在启动文档里:ext 两条腿读同一个 killSwitch;退役的信道名不在 sidecar 白名单里", () => {
+    // `#1897`(ADR-055):闸从 cloud-websearch-kill.ts 搬到 web-search-kill-switch.ts;治理云 MCP 的身份核验随云 MCP 一并退役。
+    const extGate = read("packages/ext/src/web-search-kill-switch.ts")
     // 云腿与本地腿的判决函数都恰好返回 webSearch.killSwitch(此前是两个恒等于它的环境变量,可以漂成不相等)
     expect(extGate.match(/\n  return bootstrap\.webSearch\.killSwitch\n/g)?.length).toBe(2)
-    // #878 gives the engine snapshot and ext sovereignty gate one verified-definition source: plugin reads the published
-    // document's cloudMcp, and ext must explicitly re-export that exact source.
-    const authority = read("packages/plugin/src/alpha-cloud-authority.ts")
-    expect(authority).toContain("tryCodePuppyBootstrap()?.cloudMcp")
-    // 2.x 的上游插件包名是 @opencode/plugin(v1 是 @opencode-ai/plugin)。
-    expect(extGate).toContain('from "@opencode/plugin/alpha-cloud-authority"')
     // 退役的信道名一个都不在 sidecar 白名单里(没有读者由 bootstrap-env-readers.test.ts 判)
     const allowlist = read("packages/ui-mac/src/main/sidecar-env.ts")
-    for (const name of ["CODEPUPPY_LOCAL_WEBSEARCH_DENY", "CODEPUPPY_CLOUD_WEBSEARCH_DENY", "CODEPUPPY_CLOUD_MCP_ARM", "CODEPUPPY_CLOUD_MCP_DEF", "CODEPUPPY_CLOUD_MCP_SERVER"])
+    for (const name of ["CODEPUPPY_LOCAL_WEBSEARCH_DENY", "CODEPUPPY_CLOUD_WEBSEARCH_DENY", "CODEPUPPY_CLOUD_MCP_ARM", "CODEPUPPY_CLOUD_MCP_DEF", "CODEPUPPY_CLOUD_MCP_SERVER", "CODEPUPPY_CLOUD_MCP_URL", "CODEPUPPY_MCP_TOKEN"])
       expect(allowlist).not.toContain(`"${name}"`)
   })
 
   // `#1667`(#1665 L3 交回):2.x 的执行钩子是 `context.tool.hook("execute.before", …)`(只有它允许失败,抛出即拒掉这次调用)。
-  test("云侧最终闸是 ext 执行钩子的第一句(排在契约校验与 ctx.ask 之前)", () => {
+  // `#1897`:云工具契约校验随云 MCP 退役(原生工具的入参由 ext 自己的 schema 判),闸仍须是钩子体的第一句。
+  test("云侧最终闸是 ext 执行钩子的第一句(排在 ctx.ask 之前)", () => {
     const plugin = read("packages/ext/src/plugin.ts")
     const hook = plugin.indexOf('context.tool.hook("execute.before"')
     expect(hook).toBeGreaterThanOrEqual(0)
-    // #223 R7:归属实参从模块级默认值改成本实例闭包(`#1698` 起是 `, bootstrap, mcpOwnership`),故只钉调用点。
     const gate = plugin.indexOf("assertWebSearchToolAllowed(event.tool", hook)
-    const contract = plugin.indexOf("validateCloudToolInput(", hook)
     expect(gate).toBeGreaterThan(hook)
-    expect(gate).toBeLessThan(contract)
     // 钩子体里闸之前没有别的语句(只允许注释)
     const body = plugin.slice(plugin.indexOf("{", hook) + 1, gate)
     expect(body.replace(/\/\/[^\n]*/g, "").trim()).toBe("")
   })
 
-  // #223 R4:ext 装载回执必须排在项目配置之前 —— 项目配置的分支会失败,排在它们之后会让「项目 codepuppy.jsonc 读不了」
-  // 顺带把云工具一起关掉。R5:回执从「翻开 enabled:false」改成「把定义装进配置」(`installCloudMcp`),位置要求不变。
-  // `#1667`(#1665 L3 交回):2.x 没有整份 config 钩子,云 MCP 定义经本 Location 的 `context.mcp.transform` 编辑器装;
-  // 回执是这个 transform 的第一句,排在项目 MCP 合并(`applyProjectMcp`,会抛)之前。
-  test("ext 装载回执是 mcp.transform 的第一句(排在项目 MCP 合并之前)", () => {
-    const plugin = read("packages/ext/src/plugin.ts")
-    const transform = plugin.indexOf("context.mcp.transform(async (editor) => {")
-    expect(transform).toBeGreaterThanOrEqual(0)
-    const install = plugin.indexOf("installCloudMcp(editor, bootstrap)", transform)
-    const project = plugin.indexOf("applyProjectMcp(editor", transform)
-    expect(install).toBeGreaterThan(transform)
-    expect(project).toBeGreaterThan(install)
-    // 只找**语句**形态的 return(行首缩进后紧跟 return),否则注释里的字眼会误判位置。
-    const firstReturn = transform + plugin.slice(transform).search(/\n\s*return[\s;]/)
-    expect(install).toBeLessThan(firstReturn)
-  })
-
-  // #223 R5 Major:注入面在 kill-switch 下**不许**把真的云 server 定义写进配置 —— `MCP.connect()`
-  // 会无条件把 `enabled:false` 复制成 `enabled:true`(`/mcp/:name/connect` 公开、产品 UI 在调)。
-  // #223 R6 Major:但也不能只是「不写」—— 深合并里缺键不会删除 global / codepuppy.jsonc / 项目里
-  // 先前来源的同名定义。唯一允许写进去的是那份中和条目 `WITHHELD_CLOUD_MCP`。
-  // 行为证据在 packages/opencode/test/mcp/codepuppy-cloud-mcp-{revival,multisource}.test.ts;
-  // 这里钉住静态形状:kill-switch 下写进 config.mcp 的**只能**是中和条目。
-  test("kill-switch 分支写的是中和条目,真定义只在启动文档里(由 ext 装)", () => {
+  // `#1897`(ADR-055)退役两条:「ext 装载回执是 mcp.transform 的第一句」(`installCloudMcp` 随云 MCP 删除)与
+  // 「kill-switch 分支写的是中和条目」(注入面不再写任何云 MCP 条目)。行为判据换成 codepuppy-config-injection.test.ts
+  // 「kill-switch:…配置里没有任何云 MCP 条目」与「平台代付:…引擎配置里没有云 MCP server」;这里只留一道残留棘轮。
+  test("`#1897` 注入面不再有云 MCP 的写法(定义工厂、中和条目、云 server 名都不在)", () => {
     const injection = read("packages/ui-mac/src/main/codepuppy-config-injection.ts")
-    // `#1195` 起赋值是 platformPays 三分支(缺凭证 ⇒ 工厂给的无引用 disabled 形状),
-    // 但 kill-switch 臂**必须**仍是中和条目且排在最前(缺凭证判定不得把真 URL 放回 kill-switch 态)。
-    // `#1667`:2.x 的 MCP 条目在 `mcp.servers` 下(上游 `Config.Info` 的 `mcp.servers`)。
-    const assign = injection.match(
-      /config\.mcp = \{\n\s*\.\.\.config\.mcp,\n\s*servers: \{\n\s*\.\.\.config\.mcp\?\.servers,\n\s*\[cloudMcp\.name\]: cloudMcpWithheld\n\s*\? \{ \.\.\.WITHHELD_CLOUD_MCP \}\n\s*: platformPays\n\s*\? cloud\n\s*: materializeCloudMcpConfig\(mcpUrl, undefined\),\n\s*\},\n\s*\}/,
-    )
-    expect(assign).not.toBeNull()
-    // #1687:三元的条件改名为 cloudMcpWithheld(报错入口要读它);它必须恰好是 killSwitch,且在赋值前一行定下、除复位成 false 外全文件只赋这一次。
-    expect(injection).toMatch(/cloudMcpWithheld = killSwitch\n\s*config\.mcp = \{/)
-    expect(injection.match(/cloudMcpWithheld = (?!false\b)/g)?.length).toBe(1)
-    // 云 server 名下的条目全文件只写这一处(kill-switch 下绝不写第二次);`#1698`:注入也不再往环境里托管任何云 MCP 的东西。
-    expect(injection.match(/\[cloudMcp\.name\]:/g)?.length).toBe(1)
+    expect(injection).toContain("applyWebSearchDenies(") // 手段自证:读的是真注入面
+    for (const token of ["materializeCloudMcpConfig", "WITHHELD_CLOUD_MCP", "cloudMcp.name", "cloudMcpWithheld"]) expect([token, injection.includes(token)]).toEqual([token, false])
     expect(injection).not.toMatch(/process\.env\[[A-Z_]*CLOUD_MCP/)
   })
 })

@@ -5,7 +5,7 @@ import { buildUnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-
 // sessions, session context). The #725 discipline carries over: production entries only (`SessionContext.select` is
 // what the model request is built from; the snapshot's `execute` is what the session runner calls), expected
 // identities are hand-written literals, and side effects are real counters inside the tools.
-import { publishTestBootstrap, testCloudMcp } from "../../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap } from "../../../ui-mac/test-component/codepuppy-bootstrap-fixture"
 import { describe, expect } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
@@ -1563,9 +1563,16 @@ describe("E: plugin tools cannot borrow an MCP identity", () => {
 // fan-out — gets no server identity and no authority. Servers: a governed Code Puppy cloud server, a third-party server
 // and the bundled Office server (shipped manifest).
 describe("E2: only the MCP layer's own tools carry an MCP identity", () => {
-  // `#1698`:治理云 MCP 的名字与定义在启动文档里(main 用 materializeCloudMcpConfig 写的同一形状)
-  const cloudMcp = testCloudMcp("https://cloud.codepuppy.test/mcp", "/tmp/token", "codepuppy-cloud")
-  const cloud = cloudMcp.definition
+  // `#1698`:治理云 MCP 的名字与定义在启动文档里。ADR-055 后 main 不再写这一段(MCP 铸造路径休眠,ADR-041 修订段原样保留它),
+  // 这里按它退役前的形状手写一份,钉住休眠路径仍然只认核验过的定义。
+  const cloud = {
+    type: "remote" as const,
+    url: "https://cloud.codepuppy.test/mcp",
+    headers: { Authorization: "Bearer {file:/tmp/token}" },
+    oauth: false as const,
+    codemode: false as const,
+  }
+  const cloudMcp = { name: "codepuppy-cloud", definition: cloud }
   const office = (() => {
     const shipped = path.resolve(import.meta.dir, "../../../ui-mac/resources/office-mcp")
     const resources = fs.mkdtempSync(path.join(ROOT, "office-resources-"))

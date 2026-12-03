@@ -1,4 +1,4 @@
-// ExtTrustWatcher — REQ-060 信任门 UI 驱动端(headless AppInterface child,仿 CloudRunWatcher)。
+// ExtTrustWatcher — REQ-060 信任门 UI 驱动端(headless AppInterface child)。
 //
 // 时机:进入某项目的会话路由(/:b64dir/session/:id)首次见到该 directory → main `ext-trust-check`:
 // 项目 `.codepuppy` 含可执行扩展(mcp / plugins)且未决策 → main 弹 per-project 原生确认(B16 模式)→

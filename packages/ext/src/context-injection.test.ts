@@ -13,7 +13,7 @@
 // 本文件只钉登记形状、判官与跨包前提(③e / ③f)。
 // 已知不覆盖:项目自己的 plugins / codepuppy.jsonc(用户的字);skills 正文与 MCP 工具表(别人的字)。
 
-import { publishTestBootstrap, testCloudMcp, unpublishTestBootstrap, type TestBootstrapInput } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, unpublishTestBootstrap, type TestBootstrapInput } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { __resetCodePuppyCredentialsForTests, publishCodePuppyCredentials } from "../../util/src/codepuppy-credentials"
@@ -60,11 +60,10 @@ import {
   WEB_SEARCH_OFF_TEMPLATES,
 } from "./context-injection"
 import { CodePuppyWebSearchFailure, WEB_SEARCH_FAILURE_LABEL, codePuppyWebSearchFailureOf, searchExa } from "./exa-websearch"
-import { assertWebSearchToolAllowed } from "./cloud-websearch-kill"
+import { assertWebSearchToolAllowed } from "./web-search-kill-switch"
 import { namedDeny, type PolicyDenyReason } from "./policy/gate"
 import { ToolFailure } from "../../ai/src/schema/errors.ts"
 import { REBRAND_RULES } from "./prompt-rebrand"
-import { WITHHELD_CLOUD_MCP } from "../../ui-mac/src/main/cloud-web-search"
 import { applyPromptTakeover } from "./codepuppy-prompts"
 import { CODEPUPPY_AGENT_TEXT } from "../../ui-mac/src/main/codepuppy-agents"
 import { CODEPUPPY_BEHAVIOR_MD } from "../../ui-mac/src/main/codepuppy-behavior"
@@ -310,19 +309,6 @@ describe("③a 配置域 transform 咽喉:ext 写进 agent / command / mcp 的�
     expect(commandTemplateOf(command.template)).toBe("该技能(customize-opencode)已弃用。定制 Code Puppy 请改用 /customize-codepuppy。")
     expect(explainConfigString("/commands/customize-opencode/template", commandTemplateOf(command.template))).toEqual({ ok: true, id: "command.factory-denied.template", kind: "template" })
     expect(unexplainedWrites(after)).toEqual([])
-  })
-  test("云 MCP 定义落在声明过的引用 /mcp 下(ARM + DEF 在场时 ext 装进去)", async () => {
-    const token = join(root, "cloud-token")
-    writeFileSync(token, "tok-cloud\n")
-    handOver(token, "tok-cloud\n")
-    republish({ killSwitch: true, cloudMcp: testCloudMcp("https://cloud.invalid/mcp", token) })
-    const after = await extWrites({ codepuppy: WITHHELD_CLOUD_MCP })
-    expect(after.mcp.codepuppy).toEqual({ type: "remote", url: "https://cloud.invalid/mcp", headers: { Authorization: "Bearer tok-cloud" }, oauth: false, codemode: false })
-    expect(unexplainedWrites(after)).toEqual([])
-    // Package off: main omits its effective server, so the kill-switch rearm must not resurrect it.
-    const off = await extWrites()
-    expect(off.mcp.codepuppy).toBeUndefined()
-    expect(unexplainedWrites(off)).toEqual([])
   })
   test("已知的坏 ①:绕过登记簿写一个 agent system —— 判官点名那一条", async () => {
     const after = await extWrites()
@@ -590,26 +576,17 @@ describe("③d tool.execute.after 咽喉:工具结果回模型的路上,alpha �
         result: result as never,
       })
     })
-  it.live("非云工具的结果原样;治理云工具的结果过不了契约 ⇒ 换成一句登记过的拒绝(sink=tool-output);已知的坏:改一个字即点名", () =>
+  // #1897:治理云 MCP 工具的结果契约校验(cloud-contract-hook)随云 MCP 退役 —— 原生云工具的结果在主进程按钉住的契约解码,
+  // 坏的结果在那里就成了 CloudToolFailureV1,不再由 ext 在结果回来的路上换字。
+  it.live("工具结果原样回到模型:ext 在 execute.after 上不换任何一个字", () =>
     Effect.gen(function* () {
-      const token = join(root, "cloud-token")
-      writeFileSync(token, "tok-cloud\n")
-      handOver(token, "tok-cloud\n")
-      republish({ killSwitch: true, cloudMcp: testCloudMcp("https://cloud.invalid/mcp", token) })
+      republish({})
       const mcp = recordingMcp()
       yield* activate(CodePuppyExt, { mcp })
       const plain = { content: "tool said this", metadata: { a: 1 } }
       expect((yield* after("shell", { ...plain })).result).toEqual(plain)
-      const refused = (yield* after("codepuppy_status", { output: { status: "not-a-real-status" } })) as { result: { content: string } }
-      const explain = (text: string) =>
-        CONTEXT_INJECTIONS.some((f) => {
-          if (f.kind !== "template" || f.sink !== "tool-output") return false
-          const [head, tail] = f.template.split("{name}")
-          return text.startsWith(head!) && text.endsWith(tail!)
-        })
-      expect(refused.result.content.startsWith("codepuppy_status ")).toBe(true)
-      expect(explain(refused.result.content)).toBe(true)
-      expect(explain(refused.result.content + " (and more)")).toBe(false)
+      const status = { content: JSON.stringify({ status: "not-a-real-status" }) }
+      expect(((yield* after("cloud_status", { ...status })) as { result: { content: string } }).result.content).toBe(status.content)
     }),
   )
 })
@@ -796,7 +773,7 @@ describe("③h context 钩子的消息咽喉:只换不加,换进去的每段字�
   )
   it.live("`#1447` B2:历史里 codepuppy_vision 的审核拒绝结果换成登记句(VISION_TOOL_REFUSED_TEXT),其余字符串一个不多", () =>
     Effect.gen(function* () {
-      republish({ cloudMcp: testCloudMcp("https://cloud.invalid/mcp", join(root, "cloud-token")) })
+      republish({})
       yield* activate(visionModels)
       yield* activate(CodePuppyExt)
       const refusal = Message.tool({ id: "call_v", name: "codepuppy_vision", result: { type: "error", value: "content_refused" } } as never)

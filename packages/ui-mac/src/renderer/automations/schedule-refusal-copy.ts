@@ -4,7 +4,7 @@
 //
 // 为什么映射在 renderer 而不是 main:main 侧全仓零 i18n import,把中文写进 main 等于让
 // 英文界面读中文(en 之外的 14 个语种按既有设计回落 en)。所以 main 只出**结构槽** `code`,
-// 这里是唯一有 `t()` 的那一层。形状照 `../extensions/cloud-dispatch-box.tsx` 的 `dispatchError`。
+// 这里是唯一有 `t()` 的那一层。形状照 `../extensions/cloud-job-lifecycle.ts` 的 `dispatchError`。
 //
 // 两条纪律:
 //  ① **不认识的码原样透出**,不假装认识 —— 平台新增一个码时,用户看到的是一个可以拿去搜/报
@@ -20,7 +20,7 @@
 //   · `schedule_upload_unsupported`    —— input 只有 question,没有上传槽;
 //   · `schedule_budget_cap_exceeded`   —— 信封里没有 budget 键;
 //   · `denied_paths_unenforceable_for_execution_form` —— 信封里没有 policy/denied_paths。
-//     (该码在 **dispatch** 面可达且已有文案,见 cloud-dispatch-box.tsx —— schedule 面到不了。)
+//     (该码在 **dispatch** 面可达且已有文案,见 cloud-form-box.tsx —— schedule 面到不了。)
 // 它们若真的出现,走下面的回落分支原样上屏 —— 那正是「我们的勘破错了」应该长的样子。
 
 import type { NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"

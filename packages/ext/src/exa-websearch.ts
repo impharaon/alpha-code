@@ -1,6 +1,6 @@
 // `#1449` / `#1445`(ADR-035 E7「搜网失败要诚实」)在 OpenCode 2 上(`#1662` parity 第 1、2 项,编排器 2026-11-12 裁决选项 2):
 // Code Puppy 自己的 exa 供应商,经 ext 的 `websearch.transform` 以同一个 id 装进去,顶替上游的(`packages/core/src/plugin/websearch/exa.ts`)。
-// 只改「Exa 的响应怎么交给模型」:哪个供应商在跑、kill-switch / 代付 / 无 key 的判决都不在这里(cloud-websearch-kill.ts 与 plugin.ts 的
+// 只改「Exa 的响应怎么交给模型」:哪个供应商在跑、kill-switch / 代付 / 无 key 的判决都不在这里(web-search-kill-switch.ts 与 plugin.ts 的
 // 默认选择原样负责)。
 //
 // 为什么要顶替:上游 exa.ts 的输出 schema 没有 `isError`、只取第一段文本按 `URL:` 块解析 ⇒ Exa 的 in-band 错误(`isError: true`)、

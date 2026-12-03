@@ -45,13 +45,21 @@ test("a node entry builds into one file that the bundled Node launcher runs with
   expect(existsSync(node), "run bin/setup (scripts/native-prepare.sh prebuilds the connector launchers)").toBe(true)
   const root = mkdtempSync(join(tmpdir(), "main-build-node-entry-"))
   try {
-    const vite = mainBuildForVite({ ...request, nodeEntrypoints: { "execution-file-worker": "src/main/execution-file-worker.ts" } })
+    // A private packaged-engine fixture, not built-engine: built-engine copies the shared dist-engine/assets, which the engine
+    // build tests delete and rewrite while the gate runs files in parallel (ENOENT lstat dist-engine/assets). The node entry
+    // does not depend on which engine the main bundle carries.
+    const main = join(root, "main")
+    mkdirSync(join(main, "chunks"), { recursive: true })
+    writeFileSync(join(main, "chunks/engine-fixture.js"), "")
+    const out = join(root, "out")
+    mkdirSync(out)
+    const vite = mainBuildForVite({ ...request, outDirectory: main, engine: { kind: "packaged-engine", mainDirectory: main }, nodeEntrypoints: { "execution-file-worker": "src/main/execution-file-worker.ts" } })
     const plugin = (vite.plugins as unknown as { writeBundle(options: { dir: string }): Promise<void> }[])[0]!
-    await plugin.writeBundle({ dir: root })
-    expect(readdirSync(root).sort()).toEqual(["build-context.json", "chunks", "execution-file-worker.js"])
+    await plugin.writeBundle({ dir: out })
+    expect(readdirSync(out).sort()).toEqual(["build-context.json", "execution-file-worker.js"])
     const isolated = join(root, "isolated")
     mkdirSync(isolated)
-    cpSync(join(root, "execution-file-worker.js"), join(isolated, "execution-file-worker.js"))
+    cpSync(join(out, "execution-file-worker.js"), join(isolated, "execution-file-worker.js"))
     const run = spawnSync(node, ["--no-warnings", join(isolated, "execution-file-worker.js")], { input: "", cwd: isolated })
     expect(run.status, String(run.stderr)).toBe(0)
     // Its only output is the length-prefixed { ready: true } frame (execution-file-protocol), in that Node's own v8 encoding.

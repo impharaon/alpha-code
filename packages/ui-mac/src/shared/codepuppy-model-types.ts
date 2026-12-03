@@ -2,7 +2,7 @@
 // catalog via window.api.models.catalog()). Keeping these in src/shared avoids cross-bundle value
 // imports between main and preload — only the (erased) types travel.
 //
-// REQ-237 `#1556`:目录数据有两个远程权威 —— 平台模型的名称 / 品牌 / 能力由网关 `GET /v1/models`(V3 `display`)
+// REQ-237 `#1556`:目录数据有两个远程权威 —— 平台模型的名称 / 品牌 / 能力由网关 `GET /v1/models`(`display`,`#1896` 起 V4)
 // 下发;BYOK 预置目录由 `GET /v1/byok-catalog` 下发(main/codepuppy-models.json 只留它的首启引导副本)。端点 / Key 名 /
 // 协议适配器只在 App 内置适配器表 main/byok-adapters.ts。
 //
@@ -35,6 +35,9 @@ export type ByokProvider = {
   /** REQ-228 #1420:逐模型「能不能看图」(BYOK 目录的 `image_input`,schema 必填)。注入时落成引擎 config 的
    *  `modalities.input`(→ `capabilities.input.image`)。 */
   imageInput: Record<string, boolean>
+  /** `#1896`(AC-01):逐模型真实窗口与输出上限(BYOK 目录的 `context_window` / `max_output_tokens`,schema 必填),
+   *  原样进引擎 config 的 `limit`。 */
+  limits: Record<string, ModelLimits>
 }
 
 /** {@link ByokProvider.modelMeta} 的值:刻意没有 pricing —— 直连节点不经网关,没有平台计价倍数;REQ-127 #679 /
@@ -98,7 +101,11 @@ export function byokModelMeta(
  *  不加权、不折叠成单一 scalar(折叠对至少一侧必然错)。 */
 export type PricingMultiplier = { input: number; output: number }
 
-/** REQ-237 `#1556`:网关 ModelCatalogV3 每行的 `display`(名称 / 品牌 / 能力 / 档位),网关 registry 是唯一权威。 */
+/** `#1896`(AC-01):一个模型的真实上下文窗口与输出上限(token,正整数),同引擎配置的 `limit` 形状。
+ *  平台模型取 ModelCatalogV4 `limits`,BYOK 模型取 ByokCatalogV2 的 `context_window` / `max_output_tokens`。 */
+export type ModelLimits = { context: number; output: number }
+
+/** REQ-237 `#1556`:网关模型目录(`#1896` 起 ModelCatalogV4)每行的 `display`(名称 / 品牌 / 能力 / 档位),网关 registry 是唯一权威。 */
 export type PlatformModelDisplay = {
   name: string
   brand: string
@@ -122,6 +129,10 @@ export type PlatformModel = {
   /** 推理档位表(档名 → 引擎 request 参数)。REQ-055:CodePuppyComposer 的 effort chip 以 Object.keys(variants)
    *  为档位真源(本地状态,提交时作 variant 参数)。 */
   variants?: Record<string, Record<string, unknown>>
+  /** `#1896`(AC-01):真实窗口与输出上限(V4 `limits`,远端权威),原样进引擎 config 的 `limit`。 */
+  limit: ModelLimits
+  /** `#1896`:能不能看图(V4 `capabilities.image_input`,远端权威),落成引擎 config 的 `modalities.input`。 */
+  imageInput: boolean
 }
 
 export type CodePuppyModelCatalog = {

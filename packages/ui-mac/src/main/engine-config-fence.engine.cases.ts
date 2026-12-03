@@ -30,6 +30,7 @@ import { readMcpLeafStrict } from "./ext-config"
 import { engineModelsPath, explicitConfigPath, writeFactoryConfig, type ExplicitLayer } from "./engine-explicit-config"
 import { injectCodePuppyConfig } from "./codepuppy-config-injection"
 import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
+import { v4Snapshot } from "../../test-component/effective-catalog.fixture"
 import { loadPolicyDocument, policyFilePath } from "../../../ext/src/policy/store"
 import { buildPackageManagerControlReply } from "./codepuppy-sidecar-messages"
 import { createToolPolicyClient } from "./tool-policy-client"
@@ -146,13 +147,7 @@ async function machine(arm: Arm) {
   } else {
     // 0.2.6 shape, part 1 (before main's pre-fork write): the applied catalog, the settings store file, and the engine-config files the
     // previous version's injection left behind (a stale explicit file without the Code Puppy layer, an empty models base)
-    const v3 = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json"), "utf8")).value
-    writeCatalogSnapshot(userData, {
-      fetchedAt: "2026-10-30T00:00:00Z",
-      edition: v3.edition,
-      pricingBasisModelId: v3.pricing_basis_model_id,
-      models: v3.data.map((row: any) => ({ id: row.id, provider: row.provider, minPlan: row.min_plan, pricing: row.pricing_multiplier, display: row.display })),
-    })
+    writeCatalogSnapshot(userData, v4Snapshot())
     pinAppliedCatalog(userData, 1)
     fs.writeFileSync(path.join(userData, "opencode.settings"), SETTINGS)
     fs.mkdirSync(path.dirname(explicitConfigPath(userData)), { recursive: true })

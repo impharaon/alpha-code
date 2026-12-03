@@ -107,7 +107,6 @@ export type CodePuppyBootstrap = {
   documents?: DocumentBootstrap
   /** #1760 §4.3 的本代启动器描述(main 唯一构建);缺席 = 不是桌面宿主,两类运行器不接管 */
   launchers?: LauncherEnvironment
-  byokOutputCaps?: ReadonlyArray<{ engineProviderID: string; apiModelID: string; baseURL: CredentialFreeUrl; value: number }>
   modelTimeouts?: { headersMs: number; chunkMs: number }
 }
 
@@ -207,7 +206,7 @@ const slot = globalThis as unknown as Record<symbol, unknown>
 export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
   const root = record(value, "")
   if (root.v !== CODEPUPPY_BOOTSTRAP_VERSION) throw new CodePuppyBootstrapError("version", "v")
-  only(root, ["v", "purpose", "paths", "registryChannel", "engine", "platform", "cloudMcp", "webSearch", "skills", "policy", "permission", "network", "switches", "sidecarGeneration", "documents", "launchers", "byokOutputCaps", "modelTimeouts"], "")
+  only(root, ["v", "purpose", "paths", "registryChannel", "engine", "platform", "cloudMcp", "webSearch", "skills", "policy", "permission", "network", "switches", "sidecarGeneration", "documents", "launchers", "modelTimeouts"], "")
   const paths = record(root.paths, "paths")
   only(paths, ["userData", "globalRoot", "runtimeSnapshot", "userConfig", "initialDirectory", "database", "engineConfigDirectory", "engineStorage", "standaloneConfigDirectory", "extPlugin", "extBundledManifest", "officeMcpManifest"], "paths")
   const storage = record(paths.engineStorage, "paths.engineStorage")
@@ -251,15 +250,6 @@ export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
   const sidecarGeneration = optional(root, "sidecarGeneration", "", nonNegativeSafeInteger)
   const documents = optional(root, "documents", "", documentsOf)
   const launchers = optional(root, "launchers", "", launchersOf)
-  const byokOutputCaps = optional(root, "byokOutputCaps", "", (value, at) => {
-    if (!Array.isArray(value)) throw new CodePuppyBootstrapError("invalid", at)
-    return value.map((item: unknown, index: number) => {
-      const key = `${at}.${index}`
-      const cap = record(item, key)
-      only(cap, ["engineProviderID", "apiModelID", "baseURL", "value"], key)
-      return { engineProviderID: nonEmptyText(cap.engineProviderID, `${key}.engineProviderID`), apiModelID: nonEmptyText(cap.apiModelID, `${key}.apiModelID`), baseURL: credentialFreeUrl(cap.baseURL, `${key}.baseURL`), value: positiveSafeInteger(cap.value, `${key}.value`) }
-    })
-  })
   const modelTimeouts = optional(root, "modelTimeouts", "", (value, at) => {
     const timeouts = record(value, at)
     only(timeouts, ["headersMs", "chunkMs"], at)
@@ -301,7 +291,6 @@ export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
     ...(sidecarGeneration === undefined ? {} : { sidecarGeneration }),
     ...(documents === undefined ? {} : { documents }),
     ...(launchers === undefined ? {} : { launchers }),
-    ...(byokOutputCaps === undefined ? {} : { byokOutputCaps }),
     ...(modelTimeouts === undefined ? {} : { modelTimeouts }),
   })
 }

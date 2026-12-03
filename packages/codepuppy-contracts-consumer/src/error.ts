@@ -11,7 +11,7 @@ export type ContractSurface =
 export type ContractFailure = {
   code: "contract-incompatible"
   surface: ContractSurface
-  /** #681 / ADR-039: generations are per-contract now — `/v1/models` expects ModelCatalogV3 (`#1556`) while
+  /** #681 / ADR-039: generations are per-contract now — `/v1/models` expects ModelCatalogV4 (`#1896`) while
    *  every other wire is still generation 1. The URL's `v1` is an HTTP namespace, not this number. */
   expected_version: 1 | 2 | 3 | 4
   received_version: number | "missing" | "unknown"

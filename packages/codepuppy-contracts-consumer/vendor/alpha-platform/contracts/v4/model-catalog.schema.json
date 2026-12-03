@@ -12,6 +12,11 @@
       "type": "string",
       "const": "list"
     },
+    "edition": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
     "pricing_basis_model_id": {
       "type": "string",
       "minLength": 1,
@@ -186,6 +191,7 @@
   "required": [
     "schema_version",
     "object",
+    "edition",
     "pricing_basis_model_id",
     "data"
   ],

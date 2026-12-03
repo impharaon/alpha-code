@@ -40,10 +40,10 @@ The desktop consumes Code Puppy platform contracts through
 `packages/codepuppy-contracts-consumer`. The package holds exactly two locks,
 one per producer repository (#1895). `alpha-platform.lock.json` pins repository
 `impharaon/alpha-platform` at immutable commit
-`989d7ec28d29869453db1ac4aa44056a70200e70` and records the SHA-256 of every
+`562d806df8a5dd24c5faccf3584001c1e5c1a7f1` and records the SHA-256 of every
 vendored file under `vendor/alpha-platform/` — the wire schemas, limit and
 environment documents, the cloud pipeline registry, the video, model catalog
-(V3, V4) and BYOK catalog (V2) contracts, and their producer, consumer and
+(V4) and BYOK catalog (V2) contracts, and their producer, consumer and
 negative fixtures. This pin is independent of `bun.lock`.
 
 `src/types.generated.ts` is produced from the vendored schemas by
@@ -55,7 +55,7 @@ when the committed file differs, so it cannot be edited by hand.
 Every contract is compiled in exactly one tier (`src/contract-tiers.ts`):
 
 - **Strict** — token claims, upload manifests, cloud job requests, video
-  inputs, the BYOK catalog, model catalog V3, chat archive turn uploads and the
+  inputs, the BYOK catalog, chat archive turn uploads and the
   signed catalog documents. These are credentials and consent, bytes the desktop
   sends, signed documents, or catalogs whose contents reach the engine's request
   configuration. An unknown field at any depth, an unknown enum value, or a
@@ -74,6 +74,16 @@ A BYOK catalog entry's `variants` reach the engine only through a fixed
 allowlist of option keys (`reasoningEffort`, `reasoning`, `thinking`,
 `codepuppy-models.ts`); `baseURL`, `apiKey`, headers and any other routing or
 authentication key are dropped before the engine configuration is built.
+
+Model catalog V4 is the only platform catalog generation the desktop decodes
+(#1896; ADR-039). Because it is a tolerant read, the decoder does not close a
+row's `variants`; the same allowlist (`catalogVariantOptions`,
+`codepuppy-models.ts`) keeps only the reasoning keys. Each row's `limits` and
+`capabilities.image_input` reach the engine as the model's `limit` and input
+modalities. A request's output budget rises toward `limits.max_output_tokens`
+only when the engine has not already narrowed it, and never past the remaining
+context window (`packages/ext/src/output-budget.ts`). A snapshot without
+`limits` (a V3-era cache) is invalid and is not read.
 
 ### Allowance refusals and wallet navigation
 

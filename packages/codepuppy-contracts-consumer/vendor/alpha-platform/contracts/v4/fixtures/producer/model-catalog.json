@@ -5,6 +5,7 @@
   "value": {
     "schema_version": 4,
     "object": "list",
+    "edition": "intl",
     "pricing_basis_model_id": "deepseek-v4-flash",
     "data": [
       {

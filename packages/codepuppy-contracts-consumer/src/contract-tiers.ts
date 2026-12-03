@@ -12,8 +12,9 @@
 // `status`, `event`, `domain`, `min_plan`, ...) stay closed, so a wrong generation or a wrong unit is still
 // rejected, and scalar bounds are unchanged.
 //
-// `ModelCatalogV3` stays strict: it is the generation the production entry decodes today and is retired whole by
-// the V4 hard cut (#1896), not loosened in place.
+// `ModelCatalogV4` (#1896, the only platform catalog generation the desktop decodes) is a Postel read: its display
+// and capability fields may grow. The variant reasoning sub-objects it opens are re-closed by ui-mac's engine
+// projection (`catalogVariantOptions`, VARIANT_REASONING_SCALARS below), not by this decoder.
 import type { ContractValues } from "./types"
 
 type ContractName = keyof ContractValues
@@ -24,7 +25,6 @@ export const STRICT_CLOSED_CONTRACTS = [
   "CloudJobRequestV1",
   "VideoUnderstandingInputV1",
   "ByokCatalogV2",
-  "ModelCatalogV3",
   "ChatArchiveTurnRequestV1",
   "CatalogTrustV1",
   "CatalogChannelMetadataV1",

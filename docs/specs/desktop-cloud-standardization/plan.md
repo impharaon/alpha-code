@@ -1,7 +1,7 @@
 ---
 id: PLAN-desktop-cloud-standardization
 title: 桌面端云能力标准化 实施计划
-summary: alpha-code 的桌面端云能力标准化实施切片。#1895 合入两份契约锁文件、分级解码与生成类型，建立主进程八域网关底座，并退役随包办公技能与 codepuppy_register 工具；跨仓规格与设计只给链接。
+summary: alpha-code 的桌面端云能力标准化实施切片。#1895 合入两份契约锁文件、分级解码与生成类型，建立主进程八域网关底座，并退役随包办公技能与 codepuppy_register 工具；#1896 把平台模型目录从 ModelCatalogV3 单路径硬切到 V4，真实窗口与输出上限进引擎，插件不再越过剩余窗口余量；跨仓规格与设计只给链接。
 kind: plan
 status: active
 spec: impharaon/alpha-work:SPEC-desktop-cloud-standardization
@@ -173,3 +173,159 @@ last_reviewed: 2026-12-03
 - `catalog-channels.ts` 的手写 R2 校验器改用编译后的严格校验器。
 - `shared/catalog-curation.ts` 的 `CATALOG_BASE_URL` 是签名目录内容里 URL 的身份常量（`:225` 用它与签名引用逐字比对），不是路由端点，本片不改。
 - BYOK `context_window` 进入引擎上限，属 V4/AC-01 切片。
+
+## #1896 ModelCatalogV3→V4 单路径硬切与真实模型上限（ADR-037 独立代际切换）
+
+- 依据：
+  - [alpha-code#1896](https://github.com/impharaon/alpha-code/issues/1896)（票面的能力清点表即 ADR-037 决策 3 的清点；本片实读后的坐标订正见下方「能力清点订正」）。
+  - [规格 v1 @ ce13523545f5f9d0981892be25fb094ec958bd2f](https://github.com/impharaon/alpha-work/blob/ce13523545f5f9d0981892be25fb094ec958bd2f/docs/specs/desktop-cloud-standardization/spec.md) 的 AC-01（真实窗口与输出上限、输出不越过剩余余量）与 AC-03（`ModelCatalogV4` 展示层 Postel 读取）。
+  - [设计 @ 同一提交](https://github.com/impharaon/alpha-work/blob/ce13523545f5f9d0981892be25fb094ec958bd2f/docs/specs/desktop-cloud-standardization/design.md) 的 §2 前两行、§4「API」第 3 项与「数据」、§5 第 5 项、§8 Phase 1、§10 D-06..D-10。
+  - [ADR-037](../../../.claude/rules/adrs/ADR-037-engine-generation-switch-is-its-own-change.md)、[ADR-039](../../../.claude/rules/adrs/ADR-039-model-catalog-v2-hard-cut.md)。
+  - 契约钉点：`impharaon/alpha-platform@562d806df8a5dd24c5faccf3584001c1e5c1a7f1`（alpha-platform#652：`GET /v1/models` 只发 V4、根上带 `edition`、新增 `contracts/v4/fixtures/invalid/v3-shaped-catalog.json`）。与 `989d7ec` 相比，锁内只有 `contracts/v4/model-catalog.schema.json` 与 `contracts/v4/fixtures/producer/model-catalog.json` 变了（`edition`），`contracts/v2/*` 与 `byok-catalog.json` 字节未变，随包 BYOK v7 引导目录不动。
+  - 实现起点：`alpha-code@faf3986384`。
+- 核对：2026-12-03 orchestrator (agy / Gemini 4 Carbon High) 核对通过（AC-01、AC-03、ADR-037、ADR-039 及 D-15 核实一致）
+
+本节只安排本仓的顺序与证明，契约与失败边界以所链设计为准。**不在本切片**：
+
+- 原生云工具、退役 `mcp.servers["codepuppy"]` / `CODEPUPPY_MCP_TOKEN` 与收窄出网围栏（#1897，按 ADR-037 另成 PR）。
+- 目录零重启热更新与离线平台种子（设计 §8 Phase 3，AC-04）。本片**不新增随包平台目录**：`#1556` AC1 已删除随包平台清单，现行启动路径（`codepuppy-live-allowlist.ts` `readCatalogSnapshot` → `pinAppliedCatalog`）在没有有效快照时平台段为空，不读任何种子。
+- 平台侧 `GET /v1/models` 部署与桌面发包的同窗口切换（票面「集成/验收依赖」）。
+- 任何界面改动（票面「界面影响：无」）。
+
+不改上游文件：`packages/core` 只被 ext 以只读 import 消费（`@opencode/core/session/model-request` 的 `outputLimit`、`@opencode/core/util/token` 的 `Token.estimate`，包导出为 `./*` 通配），north-star 守卫应无新命中。
+
+**能力清点订正**（票面写于 `#1895` 合入之前，坐标已漂移，结论不变）：① 凭证面在 `codepuppy-platform-models.ts:76-80`（经 `MainCloudHttpClient`，`platform_access` / `model.invoke` / optional）；BYOK 目录匿名拉取在 `catalog-refresher.ts`。② `seesImages` 在 `packages/ext/src/plugin.ts:248`，读 `model-facts.ts:64` 的 `capabilities.input`。③ 余量覆盖在 `plugin.ts:384-401`：平台节点 `delete event.options.maxTokens`，BYOK 经 `byok-output-cap.ts` 无条件抬到 bootstrap 读数。④ 引擎投影在 `codepuppy-models.ts:361`，`#1894` 之后是 `limit: { context: 128_000, output: 0 }`，不再是票面写的 `{ 0, 0 }`。⑤ 缓存：`codepuppy-live-allowlist.ts:88-106` 的 `isValidCatalogSnapshot` 是 LKG 与已应用目录两处读回的唯一判据。⑥ 审批面：无。
+
+**输出余量的落法**（设计 §5 第 5 项 `Math.min(cap, Math.max(1, contextWindow - estimatedInputTokens))`）：引擎在 `context` / `compaction` 两类请求里已按剩余窗口算好 `maxTokens`（`packages/core/src/session/model-request.ts:95-103` `outputLimit`，`:297-299`），`generate` / `title` 不给值、走供应商默认。ext 不再删除也不再无条件抬高，只做一件事：对目录给了真实输出上限的模型（`limit.output > 0`，即平台与 BYOK；自定义节点为 0 不碰），设引擎给的值为 `v`、引擎不看窗口时的值为 `r = outputLimit(limit)`：
+
+- `v` 缺席（`generate` / `title`）⇒ 原样不动；
+- `v < r` ⇒ 引擎已按剩余窗口收窄，原样保留；
+- 否则 ⇒ `maxTokens = max(v, min(limit.output, max(1, limit.context − estimatedInputTokens)))`，`estimatedInputTokens` 用引擎同一个 `Token.estimate` 计本次请求的 system、messages 与工具定义。
+
+后一条只在 `limit.output` 大于引擎自身上限 `OUTPUT_TOKEN_MAX = 256_000`（`model-request.ts:56`）时生效，保住 `SPEC-byok-output-limits` AC-01 与今天平台节点交给网关时已有的高于 256000 的输出能力，不新增上限。抬升读数改由注入的 `limit.output` 提供，同源于已应用 BYOK 目录，于是 bootstrap 里的 `byokOutputCaps` 读数没有读者，整条链在单元 4 删除。
+
+### 改动
+
+路径相对仓根。标“新”的文件只服务本切片。不引入新依赖。
+
+**单元 1 — 钉版与生产入口单路径硬切（AC-03，ADR-037 切换本体）**
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/codepuppy-contracts-consumer/alpha-platform.lock.json`、`scripts/vendor-codepuppy-contracts.ts`（`UPSTREAMS` 平台条目，现 `:78-82`） | commit 改为 `562d806…`；删去 `contracts/v3/` 三条；加入 `contracts/v4/fixtures/invalid/v3-shaped-catalog.json`；V4 schema 与 producer fixture 的 sha 随钉点更新。 |
+| `packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/{v3,v4}/**` | 删除整个 `v3/`；`v4/` 由 vendor 脚本从钉点取字节刷新。 |
+| `packages/codepuppy-contracts-consumer/scripts/generate-contract-types.ts`、`src/types.generated.ts`（生成物） | 去掉 `ModelCatalogV3` 条目后重新生成。 |
+| `packages/codepuppy-contracts-consumer/src/decode.ts`、`src/contract-tiers.ts`、`src/types.ts`、`src/error.ts` | 从 `SCHEMAS`、`REFS`、`STRICT_CLOSED_CONTRACTS`、`ContractValues` 中删除 `ModelCatalogV3`；`EXPECTED_VERSION = { ModelCatalogV4: 4, ByokCatalogV2: 2 }`；`ModelVariants` 改从 `Gen.ModelCatalogV4` 派生；`ModelCatalogV4` 留在 `POSTEL_READ_CONTRACTS`，变体推理子对象的白名单仍由 ui-mac 的 `catalogVariantOptions` 投影承担（#1895 偏离记录 24）。注释同步。 |
+| `packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-1556/model-catalog-v3.json`（删）→ `alpha-code-1896/model-catalog-v4.json`（新） | 本仓的模型目录消费方钉样改为 V4：包装形状不变，`contract: "ModelCatalogV4"`，`consumer_version` 沿用当前出货版本，`value` 取钉点 V4 producer fixture 的 `value`。旧钉样里 9 个 id 已不在当前目录中。 |
+| `packages/ui-mac/src/main/codepuppy-platform-models.ts` | `decodeJsonContract("ModelCatalogV4", …)`；语义拒绝的 `expected_version: 4`；每行多映射 `limits: { context: limits.context_window, output: limits.max_output_tokens }` 与 `imageInput: capabilities.image_input`，并写进快照。`edition` 取 V4 根。 |
+| `packages/ui-mac/src/main/codepuppy-live-allowlist.ts`、`src/preload/types.ts`（`PlatformLiveModel`） | `CatalogSnapshotModel` 增 `limits`（两个正安全整数）与 `imageInput`（布尔）；`isValidCatalogSnapshot` 要求二者。于是 0.3.0 留下的 V3 LKG 与 V3 时代的已应用目录都由同一判据判无效，平台段为空，直到第一份 V4 刷新落盘后的下一次 fork；不删旧文件、不迁移（ADR-039 §2）。头部注释改为 V4。 |
+| `packages/codepuppy-contracts-consumer/src/{contract-tiers,contracts,model-catalog-v2-consumer}.test.ts`、`scripts/vendor-lock-degradation.test.ts` | 见证明表 K1–K3。负例一律取上游的 `v4/fixtures/invalid/v3-shaped-catalog.json`，不手写替身。 |
+| `packages/ui-mac/src/main/codepuppy-platform-catalog.cases.ts`（PR 层）、`models-catalog-v2.wiring.cases.ts`（ADR-039 §4 生产入口闸，场景层）、`codepuppy-live-allowlist.test.ts` | 见证明表 G1–G4。`subprocess-cases.test.ts` / `subprocess-cases.scenario.test.ts` 只同步条数与标题。 |
+| 夹具路径机械同步：`packages/ui-mac/src/main/{codepuppy-models.test,catalog-refresher.cases,engine-config-fence.engine.cases,image-input-capability.engine.cases,release-prep.test,shipped-version-propagation.test}.ts`；`test-component/effective-catalog.fixture.ts`；`test-visual/{pages,main}.tsx`；`src/renderer/codepuppy-ui/tooltip.browser.test.ts` | `contracts/v3/fixtures/producer/…` → `contracts/v4/…`；快照写入映射补 `limits` / `imageInput`；consumer pin 路径换新。判据不改。 |
+| `.claude/rules/adrs/ADR-039-model-catalog-v2-hard-cut.md` | 追加带日期的修订段：登记 `#1556` 的 V2→V3（当时未记）与本片的 V3→V4；两次都是同一 `GET /v1/models` 路径的单路径硬切，无双读、无旧缓存迁移；V4 归 Postel 读，变体防线在投影；能力清点与反向变红证据指向 #1896 PR。`last_reviewed` 更新。 |
+| `scripts/old-name-exceptions.tsv` | 只按守卫 `--list` 同步本单元触及文件的条数（新 consumer pin 目录名会命中外部锚点层）。 |
+
+**单元 2 — 真实窗口、输出上限与看图能力进引擎（AC-01 投影）**
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/ui-mac/src/shared/codepuppy-model-types.ts` | `PlatformModel` 增 `limit: { context; output }` 与 `imageInput`；`ByokProvider` 增逐模型 `limits`（与现有 `imageInput` 映射同形）。 |
+| `packages/ui-mac/src/main/codepuppy-live-allowlist.ts`（`projectPlatformModels`） | 投影带出快照的 `limits` 与 `imageInput`。 |
+| `packages/ui-mac/src/main/codepuppy-models.ts` | `projectByokProviders` 取 `context_window` / `max_output_tokens`；`InjectedModel` 与 `V1Model` 增 `limit`；平台段 `modalities: inputModalities(m.imageInput)`（替换 `:225` 的恒 `false`，取生产方的 `capabilities.image_input`；钉点里平台行全部为 `false`，与网关聊天入口拒收图片一致）；`engineModel` 写 `limit: model.limit ?? { context: CONSERVATIVE_CONTEXT_WINDOW, output: 0 }`，保守窗口只留给没有目录上限的自定义节点（`#1894`）。 |
+| `packages/ui-mac/src/main/codepuppy-models.test.ts` | `#1894` 那条（`:329`）改为断言真实值；`:1272-1276` 自定义节点保持保守值。见 L1。 |
+| `packages/ui-mac/src/main/image-input-capability.engine.cases.ts`、`engine-cases.test.ts` | 同一台真引擎加 L2：`GET /api/model` 的 `limit` 逐模型等于目录值。`engine-cases.test.ts` 只同步条数与标题。 |
+| `packages/ui-mac/src/main/engine-explicit-config.ts`（视 L2 结果） | 仅当真引擎显示 models 底表的 `limit: { 0, 0 }` 盖过内联值时，在 `governedModelsBase` 写同一份 `limit`；否则不动。 |
+
+**单元 3 — 插件输出预算不越过剩余窗口（AC-01 余量）**
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/ext/src/output-budget.ts`（新）、`output-budget.fast.test.ts`（新） | 纯函数 `fitOutputBudget({ limit, current, estimatedInputTokens })`，按上方「输出余量的落法」三条；`r` 调 `@opencode/core/session/model-request` 的 `outputLimit`，不复制引擎常数。 |
+| `packages/ext/src/model-facts.ts` | `ModelFacts` 增 `limit`（取自 `context.model.list()` 的模型）。 |
+| `packages/ext/src/plugin.ts:384-401` | 两条腿换成一次 `fitOutputBudget`；`estimatedInputTokens` 用 `Token.estimate`；删去 `platformOutputCap` 与 `byokOutputCap` 的 import 与调用。 |
+| `packages/ext/src/platform-output-cap.ts`、`platform-output-cap.test.ts` | 删除 `platformOutputCap` 与它的用例，只留平台凭据头在用的 `isPlatformProvider`；文件头注释改写。 |
+| `packages/ext/src/plugin-host.test.ts` | 改写 P5 两条，以及「权威 · 压缩请求的组装」「权威 · 起标题请求的组装」两条（共用 `assembledOn`，`:393-449`）里「平台节点不发 maxTokens」的断言，见 O1、O3。 |
+| `packages/ui-mac/test-component/codepuppy-engine.ts`、`packages/ui-mac/src/main/image-input-capability.engine.cases.ts` | 模型桩的 `requests` 多记一项 `maxTokens`（请求体 `max_tokens`）；同一台真引擎加 O4。 |
+| `docs/architecture/codepuppy-authority-registry.json`（`l1r-output-caps`） | 改 `decision` 为「平台与 BYOK 请求带目录真实输出上限，只在引擎没有按剩余窗口收窄时向上贴近 `min(上限, 窗口 − 估算输入)`；自定义节点保持上游值」；`mechanism` 指向 `packages/ext/src/output-budget.ts`；`tests` 换成 O1、O4 的用例名；`note` 记 #1896 与设计 §5 第 5 项。这是同一项权威换握法，不是退役（ADR-048 决定 3）。 |
+
+**单元 4 — 退役 `byokOutputCaps` 读数链（仅删除）与文档**
+
+| 文件 | 改什么 |
+| --- | --- |
+| `packages/ext/src/byok-output-cap.ts`、`byok-output-cap.test.ts`（删） | 读数由注入的 `limit.output` 取代，同源于已应用 BYOK 目录。 |
+| `packages/util/src/codepuppy-bootstrap.ts`、`codepuppy-bootstrap.test.ts`；`packages/ui-mac/src/main/codepuppy-bootstrap-build.ts`、`codepuppy-bootstrap-build.test.ts`；`byok-adapters.ts`（`byokOutputCaps`）；`test-component/codepuppy-bootstrap-fixture.ts`；`byok-catalog-adopt.cases.ts` | 删除 `byokOutputCaps` 字段、构建与夹具。同一构建内由 main 写、sidecar 读，无跨版本读者。`byok-catalog-adopt.cases.ts:59` 断言「采纳后的目录产出这些读数」，改为断言 `projectByokProviders(result.catalog)` 的逐模型 `limits`（同一组值）；「每个目录模型都有上限」由 `ByokCatalogV2` 必填 `max_output_tokens` 的严格解码承担（`SPEC-byok-output-limits` AC-03）。 |
+| `docs/contracts/platform-integration.md`、`docs/contracts/byok-availability.md:141`、`docs/runbooks/model-catalog-updates.md` | V3→V4、钉点与锁内文件清单；运行手册的「平台模型清单尚未获取」排障条补上「升级后旧 V3 缓存失效」。 |
+| `scripts/old-name-exceptions.tsv` 等台账 | 只同步被删文件的条目，按各守卫自己的 `--list` 核对。 |
+
+### 顺序
+
+1. **单元 1。** 先在 `faf3986384` 的生产代码上落 G1–G3 与 K2 的新断言，记下实际失败（V4 响应被 V3 严格解码拒为 `contract-incompatible`；V3 形状响应被接受；旧 V3 LKG 仍被当作有效快照）。再改钉版、vendor、生成器、解码与分级、生产入口、快照判据、consumer pin、路径同步和 ADR-039 修订。相关检查：
+   - contracts-consumer 四份测试与 `check:vendor`；
+   - `codepuppy-live-allowlist.test.ts`，以及 `subprocess-cases.test.ts` 中 `codepuppy-platform-catalog` 一条；
+   - 路径同步宿主与 `release-prep`、`shipped-version-propagation`；
+   - contracts-consumer 与 ui-mac 的 typecheck。
+   单元结束时按名跑一次 ADR-039 §4 的生产入口闸：`subprocess-cases.scenario.test.ts -t "models-catalog"`。它属场景层（同文件有 `#1500` 的真实 8 秒超时用例），本片只跑这一次。
+2. **单元 2。** 先让 L1、L2 在单元 1 的树上表达期望并记录失败（平台、BYOK 均为 `128_000 / 0`）。再改类型、投影与引擎模型。相关检查：`codepuppy-models.test.ts`，`engine-cases.test.ts -t "image"`，ui-mac 与 ext 的 typecheck。L2 若显示底表盖过内联值，同一单元改 `engine-explicit-config.ts` 并在偏离记录登记。
+3. **单元 3。** 先写 O1–O4，在单元 2 的树上记录失败（平台 `maxTokens` 被删；BYOK 被抬到读数、越过收窄值）。再落 `output-budget.ts`、`plugin.ts`、`model-facts.ts`、`platform-output-cap.ts` 与登记册。相关检查：`output-budget.test.ts`、`platform-output-cap.test.ts`、`plugin-host.test.ts -t "P5|请求的组装"`、`packages/ext/src/policy/authority-registry.test.ts`、`engine-cases.test.ts -t "image"`，以及 ext 的 typecheck。
+4. **单元 4。** 删除读数链，同步台账与文档。相关检查：`codepuppy-bootstrap.test.ts`、`codepuppy-bootstrap-build.test.ts`、`subprocess-cases` 中 `byok-catalog-adopt` 一条、`plugin-host.test.ts -t "P5"`，以及 util、ext、ui-mac 的 typecheck。随后用 `grep` 两条独立检索轴核对残留为 0（`byokOutputCaps` 与 `byok-output-cap`，`ModelCatalogV3` 与 `contracts/v3/`），文档与已归档计划中的历史引用除外。
+5. **反向变红（一次性，结果写进 PR，ADR-037 决策 4 第 4 条）。** 在 `/tmp` 下另克隆一份并 `git checkout -q --detach faf3986384`，**生产代码取起点**；把最终提交的 G1–G4、L1–L2、O1–O4 测试文件，以及它们读的新夹具（`v4/fixtures/invalid/v3-shaped-catalog.json`、新 consumer pin、刷新后的 V4 fixture）用 `git show <final>:<path> > <path>` 覆盖过去，再跑这些用例，记录每条的红法。第二步在最终树的同一临时克隆里，只把 `packages/ext/src/plugin.ts` 换回起点版本，O1 与 O4 必须变红。临时克隆用字面路径删除。
+
+每个单元结束时提交一次：只跑上面列出的相关检查与受影响包的 typecheck；最后用 `affected-tests --list` 核对范围。不跑全门、不跑整包。不推送、不开 PR、不合并。
+
+预计规模：L（一个 PR，四个提交单元，每个单元不超过 15 个实质文件）。预计时间：单元 1 约 60 分钟（含一次约 3 分钟的场景闸），单元 2 约 35 分钟，单元 3 约 45 分钟，单元 4 约 30 分钟，反向变红约 15 分钟。
+
+### 风险
+
+1. **升级后的首个会话平台段为空。** 0.3.0 留下的 V3 LKG 失效，又没有随包平台种子；刷新成功不触发换代（`#1555`），要等下一次 fork 才生效。这与今天的新装机首个会话相同，不是新增状态类。离线种子与零重启应用归 Phase 3（AC-04）。本片用 G3 钉住「失效而不是半真读取」，并在回执中交编排器判断是否把 Phase 3 提前。
+2. **发布窗口。** 平台切到 V4 后，0.3.0 桌面会把 V4 判为契约不兼容并保留旧 LKG（`#681` 语义）。桌面新包在平台部署之前发出，则平台段为空并亮 Banner（ADR-039「后果」同型）。发布顺序归集成依赖，本片不加双读。
+3. **引擎合并内联 `limit` 与 models 底表 `limit: { 0, 0 }` 的先后。** 这一点从未在真引擎上验证过：`#1894` 只在投影层断言。L2 会暴露；改法见单元 2 末行。
+4. **插件的输入估算偏低。** 只影响 `limit.output > 256_000` 且接近窗口满的那一次抬升；引擎已按剩余窗口收窄的值（`v < r`）从不被调高。真实窗口进引擎后自动压缩恢复，通常先压缩、后到达这个状态。O1 用一次 `v < r` 的样本钉住「不调高」。
+5. **两份规格的措辞。** `SPEC-byok-output-limits` AC-01 写的是「等于实测最大值」，新规格 AC-01 要求「不超过剩余余量」。长上下文下按较新的已批规格；短上下文下二者一致。登记为规格修订观察项，不改那份规格。
+6. **V4 走 Postel 后变体子对象是开放的。** 防线是 `catalogVariantOptions` 投影；G4 从生产入口证明夹带的路由或凭据键到不了引擎配置。
+7. **consumer pin 换名。** `release-version.ts` 按目录枚举钉样，`release-prep.test.ts` 与 `shipped-version-propagation.test.ts` 列了字面路径；漏改会在单元 1 的相关检查里红。
+8. **`old-name-exceptions.tsv` 要求精确条数。** 每个触及的文件都要同步，按守卫自己的 `--list` 核对，不手估。
+
+### 证明
+
+以下名称是实施时要落实的检查项，不表示本次 PLAN 已运行或通过。`.cases.ts` 一律只由同名或登记的 `.test.ts` 宿主运行。
+
+| AC / 证据项 | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-03 · K1 钉版 | `vendor-lock-degradation.test.ts` 与 `check:vendor`：平台锁 commit 为 `562d806…`；锁内无 `contracts/v3/`；含 `v4/fixtures/invalid/v3-shaped-catalog.json`；逐文件 sha 与 `git show <pin>:<path>` 一致；生成类型无漂移 | fast：受影响 PR 与夜间 | 留着 v3、漏钉负例或哈希不符，集合断言与比对会失败。 |
+| AC-03 · K2 单一代际 | `contract-tiers.test.ts`：`CONTRACT_NAMES` 不含 `ModelCatalogV3`；`ModelCatalogV4` 在 Postel 集；上游 V3 形状负例被 V4 解码拒绝，`expected_version: 4`、`received_version: 3` | fast | 留着 V3 条目，或 `EXPECTED_VERSION` 缺 V4，相应断言失败。 |
+| AC-03 · K3 Postel | 同宿主：V4 producer 值加未知顶层、行级、`limits`/`capabilities` 内字段仍能解码；缺 `limits` 或 `schema_version: 3` 仍被拒 | fast | 未进 Postel 集时未知字段会抛；改写过宽时错版本也会通过。 |
+| AC-03 · G1 生产入口正向 | `codepuppy-platform-catalog.cases.ts`（`#681` 那组改为 V4）：V4 producer 值经 `syncLiveAllowlist` → LKG → `pinAppliedCatalog` → `getEffectiveCatalog`，basis、双倍数、`display` 逐字段保留；磁盘快照每行带 `limits` 与 `imageInput`，值等于 wire | integration（子进程）：受影响 PR 与夜间 | 入口仍解码 V3 时 V4 响应整份被拒、LKG 不写。 |
+| AC-03 · G2 生产入口反向 | 同宿主与 `models-catalog-v2.wiring.cases.ts`：同一入口喂上游 V3 形状负例，结果是 `contract-incompatible`，contract-health 记 `model-catalog`、期望 4、收到 3；LKG 不写；已有 V4 LKG 字节不变 | integration；wiring 文件属场景层，单元 1 末按名跑一次 | 把入口退回 V3，V3 响应被接受、断言红。这就是 ADR-039 §4 的持久负闸。 |
+| AC-03 · G3 旧缓存卫生 | 同宿主：磁盘上放一份 0.3.0 形状的 V3 LKG 与已应用目录（取 V3 负例的行，按旧映射写入），`readCatalogSnapshot`、`readAppliedPlatformSnapshot` 都为 null；picker 为 `static`；引擎配置平台段为空；下一次 V4 刷新覆盖它 | integration | 判据不要求 `limits` 时旧缓存被当成有效读回，平台模型带着 `128_000 / 0` 进引擎。 |
+| AC-03 · G4 变体防线 | 同宿主：V4 响应在 `display.variants.*.reasoning` / `thinking` 里夹带 `apiKey`、`baseURL`、`headers`，经生产入口与 `engineModelConfig(buildCodePuppyModelConfig(…))` 后，引擎配置的 `settings` / `body` 不含这些键，`reasoningEffort` 等白名单标量保留 | integration | 去掉 `catalogVariantOptions` 投影时这些键会进引擎请求设置。 |
+| AC-01 · L1 投影 | `codepuppy-models.test.ts`：`engineModelConfig` 中平台每个模型 `limit` 等于快照行的两个值、`capabilities.input` 由 `imageInput` 决定；BYOK 每个模型等于 v7 引导目录的两个值；自定义节点仍是 `128_000 / 0` | fast | 恒写保守值，或漏接 BYOK，逐模型对比会失败。 |
+| AC-01 · L2 真引擎上限 | `image-input-capability.engine.cases.ts`：同一台生产注入的真引擎，`GET /api/model` 逐个注入模型的 `limit` 等于目录值，平台与 BYOK 都不出现 0 或 128000；手段自证：同一份注入去掉内联 `limit` 后结果变化 | integration（真引擎）：受影响 PR 与夜间 | 底表盖过内联值，或投影没写 `limit`，引擎读到的仍是 0 或保守值。 |
+| AC-01 · O1 钩子层余量 | `plugin-host.test.ts`（改写 P5）：平台与 BYOK 模型在 `context` / `compaction` 上，`v < r` 时原样保留；`v = r` 且 `limit.output > 256000` 时抬到 `min(limit.output, 窗口 − 估算)`；自定义节点与 `title` / `generate` 不动；反向臂：不装 ext 时等于引擎值 | integration（真插件宿主）：受影响 PR 与夜间 | 旧实现会删除平台 `maxTokens`，或把 BYOK 抬过收窄值，断言失败。 |
+| AC-01 · O2 纯函数边界 | `output-budget.fast.test.ts`：三条规则与边界（窗口 ≤ 估算 ⇒ 1、`limit.output = 0` ⇒ 不动、`current` 非数 ⇒ 不动） | fast | 规则缺失或边界写反，对应用例失败。 |
+| AC-01 · O3 压缩与起标题请求组装 | `plugin-host.test.ts` 的「权威 · 压缩请求的组装」「权威 · 起标题请求的组装」：「平台节点不发 maxTokens」改为「平台节点的 `maxTokens` 不被删除」；反向臂不变 | integration | 保留删除时断言失败。 |
+| AC-01 · O4 真引擎请求 | `image-input-capability.engine.cases.ts`：真引擎加真 ext，经会话 API 发一句，模型桩收到的 `max_tokens`：大窗口平台行 `deepseek-v4-flash`（`384000 > 256000`）短提示时等于 384000；把一行改成小窗口（窗口 40000、上限 30000）配长提示时小于 30000，且 `max_tokens + ⌈字符数 / 4⌉ ≤ 40000`；手段自证：去掉注入的 `limit` 后小窗口那条变成 32000 | integration（真引擎）：受影响 PR 与夜间 | 旧 ext 会删除平台 `max_tokens`（缺席）；没有真实上限时引擎回落 32000 或 256000。 |
+| 权威保持 · A1 | `authority-registry.test.ts`：`l1r-output-caps` 仍在役，机制文件与测试名都存在 | fast | 漏改登记册时找不到旧测试名或旧机制函数，变红。 |
+| ADR-037 · R0 反向变红 | 顺序第 5 步的一次性记录（命令与每条失败断言），写进 PR 正文 | one-time | 不是常驻测试；G2 是同一反向的持久版本。 |
+
+### 偏离记录
+
+1. 2026-12-03 · PLAN · **不新增随包 V4 平台种子。** 派单写「如现行离线 / 启动路径需要，提供或更新随包 V4 种子」。实读现行路径不读任何平台种子：`#1556` AC1 已删除随包平台清单，`readCatalogSnapshot` 为 null 时平台段为空。离线种子归设计 §8 Phase 3（AC-04）。
+2. 2026-12-03 · PLAN · **设计 §5 第 5 项公式的落法。** 只在引擎没有按剩余窗口收窄时生效，收窄判断用引擎导出的 `outputLimit`，估算用引擎的 `Token.estimate`，ext 不另持一份常数（见上方「输出余量的落法」）。下限沿用公式的 1，引擎自身的 1024 下限只作用于它自己算出的值。
+3. 2026-12-03 · PLAN · **整代退役 V3。** 删除 V3 的 vendor、解码条目、生成类型与本仓的 V3 consumer pin；V3 负例只取钉点的 `v4/fixtures/invalid/v3-shaped-catalog.json`。`#1895` 偏离记录 7 已写明 V3 由本票整代退役。
+4. 2026-12-03 · PLAN · **退役 `byokOutputCaps` 读数链。** 派单未点名；但它是 BYOK 越过余量的那条腿，真实 `limit.output` 进引擎后已无读者。按「旧行为与测试同改」在单元 4 单独删除，不与单元 3 的新逻辑混在一个提交里。
+5. 2026-12-03 · PLAN · **ADR 落点。** 不另立新 ADR，在 ADR-039 追加修订段（ADR-037 决策 2 第 3 条允许「显式引用一条已 accepted 的 ADR」；V3→V4 是 ADR-039「后果」里预定的「新 generation」）。
+6. 2026-12-03 · 单元 3 · **ext 镜像引擎的 256000，不 import `outputLimit`。** 「输出余量的落法」原写 `r` 调 `@opencode/core/session/model-request` 的 `outputLimit`。实测把它 import 进预打包的 ext（ADR-006，依赖全部内联），bundle 从 3.5 MB 涨到 10.6 MB，会话运行时连同其 Effect 服务被整份打进插件。改为在 `output-budget.ts` 镜像这一个常数（`ENGINE_OUTPUT_TOKEN_MAX`）；`output-budget.test.ts` 的漂移闸对多个上限逐值比对引擎真实的 `outputLimit`，引擎改了上限即红，引擎仍是唯一权威。`Token.estimate` 照计划 import（663 字节）。
+7. 2026-12-03 · 单元 3 · **同步 ADR-047 的权威摘要行。** 该表注明「以登记册为准」；`l1r-output-caps` 登记换握法后，摘要行同改，避免留下过期副本。
+8. 2026-12-03 · R1 审计 · **输入估算按 UTF-8 字节，并沿用引擎的估算误差与余量。** 审计（agy / gemini-4-carbon，Major）指出：按字符 / 4 会把一个中日韩文字算成 0.25 token，又缺引擎 `outputLimit` 的 `ESTIMATE_ERROR = 0.15` 与 `WINDOW_HEADROOM = 0.01`；百万窗口、943,718 上限的模型遇到约 18 万字中文对话时会拿满上限，输入加输出越过窗口。改为 `windowRoom = min(上限, max(1, ⌊窗口 × 0.99⌋ − ⌈估算 × 1.15⌉))`，估算取 UTF-8 字节 / 4；两个常数与 256000 一样镜像，由 `output-budget.fast.test.ts` 与引擎 `outputLimit` 逐值比对。`packages/ext/src/plugin.ts` 里的抬升改为在请求组装、诊断与输出风格之后登记，它们追加的 system 文字计入估算。
+9. 2026-12-03 · R1 审计 · **测试分层与读取声明。** `output-budget.test.ts` 改名 `output-budget.fast.test.ts`（纯内存，归 fast 层）；`.gate-tests` 里 `model-catalog-v2-consumer.test.ts` 的 `reads` 从 `alpha-code-1556/**` 改为 `alpha-code-1896/**`，V4 consumer pin 变动时选中该测试。非登记册锚定的 `describe` 标题去掉票号。
+10. 2026-12-03 · 收口 · **补登记单元 1–4 随改、未进上方改动表的文件。** 都是 V3→V4 与 limits 进引擎的直接连带，没有改动表之外的新行为：
+    - 契约消费包（单元 1，单一代际的解码与类型）：`packages/codepuppy-contracts-consumer/src/contract-tiers.ts`、`packages/codepuppy-contracts-consumer/src/error.ts`、`packages/codepuppy-contracts-consumer/src/types.ts`、`packages/codepuppy-contracts-consumer/src/types.generated.ts`（`check:vendor` 重生）、`packages/codepuppy-contracts-consumer/scripts/vendor-codepuppy-contracts.ts`（平台条目改钉 `562d806`、去 v3、加负例），以及新 consumer pin `packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-1896/model-catalog-v4.json`。
+    - 主进程与类型（单元 1–2）：`packages/ui-mac/src/preload/types.ts`（契约失败的代际注释改 V4，平台行加 `limits` / `imageInput`）、`packages/ui-mac/src/main/codepuppy-models.json`（`_note` 改述 V4）。
+    - 测试与夹具（单元 1–4，取 V4 producer 行或注释改 V4，断言含义不变）：`packages/ui-mac/test-component/effective-catalog.fixture.ts`、`packages/ui-mac/test-component/codepuppy-bootstrap-fixture.ts`（单元 4 删 `byokOutputCaps`）、`packages/ui-mac/test-component/codepuppy-composer-model.cases.ts`、`packages/ui-mac/test-component/new-session-workspace.cases.ts`、`packages/ui-mac/test-component/session-second-send.cases.ts`、`packages/ui-mac/test-component/use-projects.cases.ts`、`packages/ui-mac/src/main/codepuppy-reasoning-badge-parity.engine.cases.ts`、`packages/ui-mac/src/main/codepuppy-reasoning-badge-parity.test.ts`、`packages/ui-mac/src/renderer/codepuppy-ui/model-picker-core.test.ts`（AC1 由快照构造 OpenRouter 路由行）、`packages/ui-mac/src/renderer/codepuppy-ui/tooltip.browser.test.ts`、`packages/ui-mac/test-visual/main.tsx`、`packages/ui-mac/test-visual/pages.tsx`（视觉夹具改读 V4 producer）。
+    - 文档（单元 1、3、4）：`.claude/rules/adrs/ADR-047-opencode2-engine-generation.md`（偏离 7 的权威摘要行）、`docs/README.md`（索引重生）、`docs/runbooks/distribution.md`（consumer pin 路径）、`docs/contracts/byok-availability.md`（窗口与输出上限随条目进引擎）。
+11. 2026-12-03 · PR 门 · **门内四项失败的修正。** ① `packages/ext/src/context-injection.test.ts`：偏离 8 把输出预算单独登记在诊断与输出样式之后，四条请求钩子各多一个共用回调；② 的不变量改为 context 9 个、其余各 2 个（组装器 + 输出预算），并钉住输出预算排在组装器之后、MCP 别名之前。② `packages/ui-mac/src/main/server.test.ts`：`#1555` AC1 预置的平台快照补 `limits` / `imageInput`（V3 形状被 `isValidCatalogSnapshot` 判无效）。③ `packages/ui-mac/src/main/main-build-contract.test.ts`：节点入口用例改用私有 packaged-engine 夹具，不再复制门并行期间被引擎构建测试删改的共享 `dist-engine/assets`（`ENOENT lstat`）。④ `packages/ui-mac/src/engine-adapter/fixtures/*.json`：ext 源码变了，按 `packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` 重采，`fixture-identity.test.ts` 钉的源码身份随之更新。
+
+可选项（不在本片）：
+
+- 把 `models-catalog-v2.wiring.cases.ts` 中 `#1500` 的真实计时用例拆到场景层，让 ADR-039 §4 的 IPC 入口闸进入 PR 层。
+- `platform-output-cap.ts` 只剩 `isPlatformProvider`，可并入 `platform-credential-header.ts` 后删文件（改名会触及 `old-name-exceptions.tsv`）。

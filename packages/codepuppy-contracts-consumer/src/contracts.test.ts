@@ -29,7 +29,7 @@ describe("immutable Alpha contract pin", () => {
   test("the platform lock resolves to the exact immutable alpha-platform commit", async () => {
     const lock = await Bun.file(resolve(root, "alpha-platform.lock.json")).json()
     expect(lock.repo).toBe("impharaon/alpha-platform")
-    expect(lock.commit).toBe("989d7ec28d29869453db1ac4aa44056a70200e70")
+    expect(lock.commit).toBe("562d806df8a5dd24c5faccf3584001c1e5c1a7f1")
     expect(CODEPUPPY_CONTRACT_VERSION).toBe(1)
   })
 
@@ -37,7 +37,7 @@ describe("immutable Alpha contract pin", () => {
     const lock = (await Bun.file(resolve(root, "alpha-platform.lock.json")).json()) as {
       files: Array<{ path: string; sha256: string }>
     }
-    expect(lock.files.length).toBe(46)
+    expect(lock.files.length).toBe(44)
     expect(lock.files.map((file) => file.path)).toEqual(expect.arrayContaining([
       "contracts/config/environments.v1.json", "contracts/config/environments.v1.schema.json",
       "contracts/config/limits.v1.json", "contracts/config/limits.v1.schema.json",
@@ -427,11 +427,11 @@ describe("published byte limits", () => {
     const plusOne = await fixture("contracts/v1/fixtures/limits/payload-max-plus-one.json")
     expect(exact.wire_bytes).toBe(NON_STREAMING_PAYLOAD_MAX_BYTES)
     expect(plusOne.wire_bytes).toBe(NON_STREAMING_PAYLOAD_MAX_BYTES + 1)
-    expect(() => decodeJsonContract("ModelCatalogV3", " ".repeat(plusOne.wire_bytes), "model-catalog")).toThrow(
+    expect(() => decodeJsonContract("ModelCatalogV4", " ".repeat(plusOne.wire_bytes), "model-catalog")).toThrow(
       expect.objectContaining({
         // The size-limit branch must also report the contract's own generation — reporting "expected v1"
-        // for a V3 wire would send a maintainer looking at the wrong producer.
-        failure: expect.objectContaining({ reason: "size-limit", expected_version: 3 }),
+        // for a V4 wire would send a maintainer looking at the wrong producer.
+        failure: expect.objectContaining({ reason: "size-limit", expected_version: 4 }),
       }),
     )
   })

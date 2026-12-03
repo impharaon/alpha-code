@@ -7,7 +7,7 @@ import { createSignal, type JSX } from "solid-js"
 import { researchTurn } from "../test-component/process-fold.fixture"
 import { installPreloadStub } from "../test-component/preload-stub"
 import catalogJson from "../src/main/codepuppy-models.json"
-import producer from "../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json"
+import producer from "../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
 import { BYOK_ADAPTERS } from "../src/main/byok-adapters"
 import type { EffectiveCatalog, ProviderKeyStatus } from "../src/shared/codepuppy-model-types"
 import type { AccountSummary } from "../src/preload/types"
@@ -33,7 +33,7 @@ const scene = params.get("scene") ?? "fold-collapsed"
 if (params.get("theme") === "dark") document.documentElement.dataset.colorScheme = "dark"
 
 // ── 数据桩 ─────────────────────────────────────────────────────────────────────
-// `#1556`:已应用目录 = 上游 V3 producer 快照(平台段)+ 随包 BYOK 首启引导 × 适配器表(BYOK 段)。生产投影
+// `#1556`:已应用目录 = 上游 V4 producer 快照(平台段)+ 随包 BYOK 首启引导 × 适配器表(BYOK 段)。生产投影
 // (main/codepuppy-live-allowlist.ts projectPlatformModels、main/codepuppy-models.ts projectByokProviders)所在模块引 node:fs,
 // 进不了浏览器 bundle;bun 测试用的是 test-component/effective-catalog.fixture.ts(走生产投影),这里只为画面照抄字段。
 const catalog = {

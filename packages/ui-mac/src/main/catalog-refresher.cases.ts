@@ -1,5 +1,5 @@
 // REQ-237 `#1555` —— 远程目录刷新器的行为判据(AC2 触发点 / AC3 单飞与身份仲裁 / AC6 接口形状)。
-// `#1556` 起刷新器管两份文档:平台目录 V3(下文 `requests`)与 BYOK 预置目录 v1(下文 `byokRequests`);
+// `#1556` 起刷新器管两份文档:平台目录(`#1896` 起 V4)(下文 `requests`)与 BYOK 预置目录 v1(下文 `byokRequests`);
 // 文末两组是 `#1556` AC4(BYOK 拉取不带凭据、失败不减条目)与 AC6(codepuppy-catalog-health 按文档分别保存)。
 //
 // 子进程运行(subprocess-cases.scenario.test.ts spawn):刷新器经 codepuppy-auth / codepuppy-catalog-health / logging 拖入 electron,
@@ -87,7 +87,7 @@ const { appliedCatalogPath, byokCatalogPath, liveAllowlistPath, pinAppliedCatalo
 const { getCatalogFailure } = await import("./codepuppy-catalog-health")
 
 const VENDOR = join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts")
-const catalogV3 = (): any => structuredClone(JSON.parse(readFileSync(join(VENDOR, "v3/fixtures/producer/model-catalog.json"), "utf8")).value)
+const catalogV4 = (): any => structuredClone(JSON.parse(readFileSync(join(VENDOR, "v4/fixtures/producer/model-catalog.json"), "utf8")).value)
 const byokV2 = (): any => structuredClone(JSON.parse(readFileSync(join(VENDOR, "v2/fixtures/producer/byok-catalog.json"), "utf8")).value)
 
 /** 每次 GET 一条记录:带的 bearer(以及全部请求头)+ 一个由用例决定何时落定的应答。 */
@@ -106,7 +106,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
 }) as unknown as typeof fetch
 const timeoutError = () => new DOMException("The operation timed out.", "TimeoutError")
 const okCatalog = (mutate?: (catalog: any) => void) => {
-  const catalog = catalogV3()
+  const catalog = catalogV4()
   mutate?.(catalog)
   return Response.json(catalog)
 }

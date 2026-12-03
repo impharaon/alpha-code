@@ -92,7 +92,7 @@ beta/prod 签名包在 `beforePack` 开始时会先 fetch 并核对:有未提交
 # ①a 同一个字面量还被抄在**另外三处**,必须同批抬(`#1255`:0.1.10 那次只抬了真源,于是两条
 #    consumer-pin 断言在 alpha 基线上恒红了两天,与任何人的改动无关,并诱发 `--no-verify`):
 #      · packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-640/ledger-page.json 的 consumer_version
-#      · packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-1556/model-catalog-v3.json 的 consumer_version
+#      · packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-1896/model-catalog-v4.json 的 consumer_version
 #        (这两格是 alpha-platform 的 cutover gate 读的「本仓已切到哪一版」)
 #      · bun.lock 里 workspaces["packages/ui-mac"].version —— **不要手改**,在仓根跑一次
 #        `HUSKY=0 bun install` 让 bun 自己写回(HUSKY=0:不让 husky 的 prepare 改写共享 `.git/config`
@@ -263,7 +263,7 @@ Word / Excel / PowerPoint / PDF 四个文档工具的命令是 `<Resources>/offi
 > `alpha-platform` 的 cutover gate 读这一格判本仓是否已切:
 >
 > - `packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-640/ledger-page.json`
-> - `packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-1556/model-catalog-v3.json`
+> - `packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-1896/model-catalog-v4.json`
 >
 > 不同步 ⇒ `packages/codepuppy-contracts-consumer/src/contracts.test.ts`
 > (`expect(pin.consumer_version).toBe(shipped.version)`)与

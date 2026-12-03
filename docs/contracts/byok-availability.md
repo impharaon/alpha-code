@@ -138,8 +138,11 @@ BYOK 目录 = **远程发布 → 本机校验采纳 → 钉住应用**;安装包
 - **可执行字段不在远程数据里**:端点 `baseURL`、Key 名 `keyEnv`、协议适配器 `compat` 只来自 App 内置适配器表
   (`packages/ui-mac/src/main/byok-adapters.ts`);远程文档出现这些字段即整份拒绝,远程目录也就**不能**重定向用户的 Key,
   不能给引擎新增出网放行主机(放行集合从注入的 baseURL 派生)。新供应商仍需发版。
-- 平台模型目录 V3 已删 `byok_providers`(REQ-109 #595 后它本就没有策略消费方)。live allowlist 仍然收窄**平台代理模型清单**
-  (edition-scoped),这一半不变。
+- 平台模型目录自 V3 起不带 `byok_providers`(REQ-109 #595 后它本就没有策略消费方),V4 同样没有。live allowlist 仍然收窄
+  **平台代理模型清单**(edition-scoped),这一半不变。
+- **窗口与输出上限随条目进引擎**(#1896):每个模型的 `context_window` 与 `max_output_tokens` 注入成引擎的 `limit`;
+  一次请求的输出预算只在引擎没按剩余窗口收窄时抬向 `max_output_tokens`,且不越过剩余窗口(`packages/ext/src/output-budget.ts`)。
+  启动文档里原先那份 `byokOutputCaps` 读数已删除,不再有第二份上限来源。
 - **不得引入在线政策面**:远程目录只能增删模型、改展示与三种推理选项键,不是 kill-switch。供应商破坏性改鉴权/URL/协议、
   供应商安全事故、错误 baseURL 等仍只能靠发版修正;**不得**为这些风险引入新的在线政策面(签名 denylist、TTL 阻断表等
   一律不进门控),也不得给谓词 1 加登录 / 会员 / 余额 / 网关在线前提。

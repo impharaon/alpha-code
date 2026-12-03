@@ -43,6 +43,8 @@ export type ModelFacts = {
   readonly image?: boolean
   /** `capabilities.temperature`(模型收不收采样温度);目录里没写或查不到 = undefined(#1700:只有 true 才发助手的温度)。 */
   readonly temperature?: boolean
+  /** `#1896`:引擎目录里的窗口与输出上限(注入的目录值;自定义节点输出为 0);查不到 = undefined。 */
+  readonly limit?: { readonly context: number; readonly output: number }
 }
 
 const baseURLOf = (settings: unknown) => {
@@ -64,7 +66,7 @@ export async function modelFacts(
   const image = model?.capabilities.input.includes("image")
   const temperature = model?.capabilities.temperature
   return {
-    ...(model ? { modelID: model.modelID } : {}),
+    ...(model ? { modelID: model.modelID, limit: { context: model.limit.context, output: model.limit.output } } : {}),
     ...(baseURL !== undefined ? { baseURL } : {}),
     ...(image !== undefined ? { image } : {}),
     ...(temperature !== undefined ? { temperature } : {}),

@@ -35,7 +35,7 @@ import { buildModelPickerRows, type ModelPickerRow } from "../renderer/codepuppy
 import { buildPromptRequest } from "../renderer/codepuppy-ui/composer-state"
 import { buildCodePuppyModelConfig, getModelCatalog } from "./codepuppy-models"
 import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
-import { v3Snapshot } from "../../test-component/effective-catalog.fixture"
+import { v4Snapshot } from "../../test-component/effective-catalog.fixture"
 import { secretFilePath } from "./codepuppy-secret-files"
 
 const CASES = path.join(import.meta.dir, "codepuppy-reasoning-badge-parity.engine.cases.ts")
@@ -69,9 +69,9 @@ beforeAll(() => {
   root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-reasoning-parity-")))
   userData = path.join(root, "userdata")
   configureUserDataPath(userData)
-  // `#1556` AC1:平台段只来自已应用快照 —— 上游 V3 producer fixture 的 12 行写成 LKG 并钉住(一次 fork)。
+  // `#1556` AC1:平台段只来自已应用快照 —— 上游 producer fixture(`#1896` 起 V4)的全部行写成 LKG 并钉住(一次 fork)。
   fs.mkdirSync(userData, { recursive: true })
-  writeCatalogSnapshot(userData, v3Snapshot())
+  writeCatalogSnapshot(userData, v4Snapshot())
   pinAppliedCatalog(userData, 1)
   const secrets = ["CODEPUPPY_API_KEY", ...getModelCatalog(userData).byokProviders.map((provider) => provider.keyEnv)]
   for (const name of secrets) {

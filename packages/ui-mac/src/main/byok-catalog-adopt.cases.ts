@@ -22,7 +22,8 @@ mock.module("./logging", () => ({ getLogger: () => logger, initLogging: () => lo
 mock.module("./codepuppy-auth", () => ({ getAccessToken: () => undefined, isStoredTokenExpired: () => false, getAuthIdentityTag: () => undefined }))
 
 const { adoptByokCatalog } = await import("./catalog-refresher")
-const { BYOK_ADAPTERS, byokOutputCaps } = await import("./byok-adapters")
+const { BYOK_ADAPTERS } = await import("./byok-adapters")
+const { projectByokProviders } = await import("./codepuppy-models")
 const { downloadedByokCatalog, pinAppliedCatalog, readAppliedByokCatalog, writeByokCatalogLkg } = await import("./codepuppy-live-allowlist")
 // The shipped JSON; its literal fields (schema_version: 1) widen to number on import.
 const bundled = (await import("./codepuppy-models.json")).default.byokCatalog as ByokCatalogV2
@@ -56,10 +57,10 @@ describe("`#1556` AC2:采纳规则 1–5", () => {
     expect(result.kind).toBe("adopted")
     if (result.kind !== "adopted") return
     expect(result.skippedProviders).toEqual([])
-    expect(byokOutputCaps(result.catalog)).toEqual(expect.arrayContaining([
-      { engineProviderID: "deepseek-byok", apiModelID: "deepseek-flash", baseURL: "https://api.deepseek.com/v1", value: 393216 },
-      { engineProviderID: "zhipuai-byok", apiModelID: "glm-5.3", baseURL: "https://open.bigmodel.cn/api/paas/v4", value: 131072 },
-    ]))
+    // `#1896`:采纳后的目录逐模型带真实窗口与输出上限(注入成引擎 `limit` 的那一份)
+    const limits = Object.fromEntries(projectByokProviders(result.catalog).map((provider) => [provider.id, provider.limits]))
+    expect(limits.deepseek?.["deepseek-flash"]).toEqual({ context: 1048576, output: 393216 })
+    expect(limits.zhipuai?.["glm-5.3"]).toEqual({ context: 1048576, output: 131072 })
     expect(result.catalog.providers.map((provider) => provider.id)).toEqual(BYOK_ADAPTERS.map((adapter) => adapter.id))
   })
 

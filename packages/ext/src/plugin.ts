@@ -29,11 +29,10 @@ import { applyPromptTakeover } from "./codepuppy-prompts"
 import { applyFactoryDeny, factoryDeniedSkills } from "./factory-deny"
 import { rebrandSystem } from "./prompt-rebrand"
 import { validateCloudToolInput, validateCloudToolOutput } from "./cloud-contract-hook"
-import { platformOutputCap } from "./platform-output-cap"
 import { platformRequestCredentialHeader } from "./platform-credential-header"
 import { EXTERNAL_DIRECTORY_AGENTS, externalDirectoryRules, placeAfterBase } from "./external-directory-rule"
 import { codePuppyWebSearchFailureOf, searchExa } from "./exa-websearch"
-import { byokOutputCap } from "./byok-output-cap"
+import { estimateRequestTokens, fitOutputBudget } from "./output-budget"
 // REQ-157 `#1284`:alpha 送进模型上下文的每段字都在 context-injection.ts 登记并声明上限。import 本身就是
 // 一道闸 —— 任何片段超限,登记簿在模块装载时抛出,ext 整个装不上(2.x 记该插件 failed,`#1665` I4 让 sidecar 不报 ready),
 // 而不是悄悄截一段发出去。
@@ -381,24 +380,6 @@ export const CodePuppyExt: Plugin.Plugin = {
         }
         // `#1669` R17:点名过助手的用户消息后面追加登记过的派发指令(绝不抛)。
         await mentions.context(event)
-        // 输出上限两条腿,都只改这一次请求:平台代理节点**不发** max tokens(网关按 route 上限填,REQ-153);
-        // 直连 BYOK 节点按逐模型实读上限抬(REQ-156);其余原样(上游算的那个数)。
-        try {
-          const facts = await modelFacts(context, event.model)
-          if (platformOutputCap({ providerBaseURL: facts.baseURL, codepuppyBaseURL: bootstrap.platform.modelProxyBaseURL }).omit) {
-            delete event.options.maxTokens
-            return
-          }
-          const byok = byokOutputCap({
-            engineProviderID: event.model.providerID,
-            apiModelID: facts.modelID,
-            providerBaseURL: facts.baseURL,
-            current: event.options.maxTokens,
-          })
-          if (byok.raise) event.options.maxTokens = byok.value
-        } catch (cause) {
-          error(`[@codepuppy/ext] output cap skipped: ${describe(cause)}`)
-        }
       }
       await context.session.hook("context", (event) => {
         if (bootstrap.network.egressProxy) processState().hubBridge.network.context(context.location.directory, event)
@@ -414,6 +395,24 @@ export const CodePuppyExt: Plugin.Plugin = {
       const ownPrompts = new Map<string, string>()
       const packageStyles = await registerPackageStyles(context, { root: bootstrap.paths.globalRoot, projectRoot: () => projectRootFor(directory)?.directory, ownPrompts: () => ownPrompts, log: error })
       cleanups.push(() => packageStyles.dispose())
+      // `#1896`(AC-01,设计 §5 第 5 项):输出上限按目录的真实上限、且不越过剩余窗口(output-budget.ts),只改这一次请求。
+      // 平台与直连同一条规则:引擎已按剩余窗口收窄的值原样;没收窄而目录上限高于引擎的 256000 时,向上贴近剩余窗口。
+      // 自定义节点(目录没有输出上限)与起标题 / generate(引擎不给值)不动。登记在请求组装、诊断与输出风格之后:
+      // 它们往 system 追加的文字也算进这次的输入估算。
+      const fitOutput = async (event: Parameters<typeof assembleRequest>[0]) => {
+        try {
+          const facts = await modelFacts(context, event.model)
+          const next = fitOutputBudget({
+            limit: facts.limit,
+            current: event.options.maxTokens,
+            estimatedInputTokens: estimateRequestTokens(event),
+          })
+          if (next !== undefined) event.options.maxTokens = next
+        } catch (cause) {
+          error(`[@codepuppy/ext] output cap skipped: ${describe(cause)}`)
+        }
+      }
+      for (const name of ["context", "compaction", "generate", "title"] as const) await context.session.hook(name, fitOutput)
       await context.session.hook("context", async event => {
         const servers = allInstalledPluginPackages(bootstrap.paths.globalRoot).flatMap(installed => installed.description.entries.flatMap(entry => {
           const hostName = installed.hostNames[entry.id]

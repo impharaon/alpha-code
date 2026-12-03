@@ -6,9 +6,9 @@ date: 2026-07-29
 kind: adr
 owners:
   - alpha-code
-last_reviewed: 2026-07-29
+last_reviewed: 2026-12-03
 review_after: 2027-07-29
-related: [ADR-037, "alpha-work:REQ-127", "alpha-code:#679", "alpha-code:#681", "alpha-platform:#138"]
+related: [ADR-037, "alpha-work:REQ-127", "alpha-code:#679", "alpha-code:#681", "alpha-platform:#138", "alpha-code:#1556", "alpha-code:#1896", "alpha-platform:#652"]
 ---
 
 # Desktop 模型目录硬切 ModelCatalogV2
@@ -141,3 +141,12 @@ JSON Schema 表达不了的两条语义落在客户端：`pricing_basis_model_id
   `alpha-models.json` 的 `defaultModel` 被两处以不同语义消费。
 - REQ-127 的跨仓方案与验收由
   [alpha-work#45](https://github.com/jinjunnn/alpha-work/issues/45) 统一追踪。
+
+## 修订（2026-12-03，`#1896`）：同一路径的后续两次硬切，V2→V3 与 V3→V4
+
+- **V2→V3（`#1556`，REQ-237，当时未在本 ADR 登记，在此补记）。** 同一个 `GET /v1/models` 切到 `ModelCatalogV3`：每行带 `display`（名称、品牌、能力、档位），随包平台清单同时删除。
+- **V3→V4（`#1896`）。** 契约钉点是 `alpha-platform@562d806`（alpha-platform#652）。`ModelCatalogV4` 每行多出 `limits`（`context_window`、`max_output_tokens`）与 `capabilities`（含 `image_input`），根上带 `edition`。这正是「后果」里预定的「新 generation」，不是原地改写。
+- **两次都沿用本 ADR 的形状。** 只有一条路径；`EXPECTED_VERSION` 只有一代；不双读，不回退上一代。旧缓存不迁移：快照判据 `isValidCatalogSnapshot` 要求逐行 `limits` 与 `imageInput`，所以 0.3.0 留下的 V3 已下载目录与已应用目录读回都为 null。平台段为空，直到第一份 V4 刷新落盘后的下一次 fork。
+- **与 §2「严格校验」的差别。** V4 是 Postel 读：多出的字段不拒（跨仓设计 AC-03）；必填字段、版本号与语义校验照旧。变体子对象不再由 decoder 闭合，防线移到 ui-mac 的 `catalogVariantOptions` 投影，只留推理标量。BYOK 目录（`ByokCatalogV2`）仍严格闭合。
+- **持久负闸。** `models-catalog-v2.wiring.cases.ts`（生产 IPC 入口）与 `codepuppy-platform-catalog.cases.ts` 把上游发布的 `contracts/v4/fixtures/invalid/v3-shaped-catalog.json` 喂进同一入口，断言期望 4、收到 3，LKG 不写；已有 V4 LKG 的字节不变。ADR-037 决策 3 的能力清点与决策 4 的一次性反向变红记录在 #1896 的 PR 里。
+- **「后果」第二、四条的一处说法已被取代。** 「平台段回落本地静态全量」被 `#1556` AC1 取代：没有有效快照时，平台段为空、不声称价格。

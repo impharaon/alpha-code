@@ -52,7 +52,6 @@ describe("buildCodePuppyBootstrap(G1:路径与通道)", () => {
     expect(buildCodePuppyBootstrap(input())).toEqual({
       v: 3,
   purpose: "interactive",
-      byokOutputCaps: expect.arrayContaining([expect.objectContaining({ engineProviderID: "deepseek-byok", apiModelID: "deepseek-flash", baseURL: "https://api.deepseek.com/v1", value: 393216 })]),
       modelTimeouts: { headersMs: 300000, chunkMs: 900000 },
       paths: {
         userData: "/u/data",

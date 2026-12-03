@@ -67,6 +67,7 @@ import type {
   CodePuppyModelCatalog,
   CatalogRefreshHealth,
   EffectiveCatalog,
+  ModelLimits,
   PlatformModelDisplay,
   PricingMultiplier,
   ProviderAddressRejection,
@@ -205,7 +206,7 @@ export type ContractFailure = {
     | "cloud-http"
     | "cloud-mcp"
     | "artifact"
-  /** #681:代际是**逐契约**的 —— `/v1/models` 期望 ModelCatalogV3(`#1556`),其余 wire 仍是第 1 代。 */
+  /** #681:代际是**逐契约**的 —— `/v1/models` 期望 ModelCatalogV4(`#1896`),其余 wire 仍是第 1 代。 */
   expected_version: 1 | 3
   received_version: number | "missing" | "unknown"
   reason: "schema-validation" | "size-limit" | "route-purpose-mismatch"
@@ -553,6 +554,10 @@ export type PlatformLiveModel = {
   minPlan?: string
   pricing: PricingMultiplier
   display: PlatformModelDisplay
+  /** `#1896`:ModelCatalogV4 `limits`(窗口 / 输出上限,正整数)。 */
+  limits: ModelLimits
+  /** `#1896`:ModelCatalogV4 `capabilities.image_input`。 */
+  imageInput: boolean
 }
 
 // REQ-093(#185):run artifact manifest 只读查询面的共享形状。真源在 main 侧 electron-free 模块

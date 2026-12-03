@@ -45,7 +45,7 @@ const REPO_ROOT = resolve(import.meta.dir, "..", "..", "..", "..")
 /** 今天已知的两份 pin。枚举退化成零命中时,这两条会当场红 —— 空输出不是结论。 */
 const KNOWN_CONSUMER_PINS = [
   "packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-640/ledger-page.json",
-  "packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-1556/model-catalog-v3.json",
+  "packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-1896/model-catalog-v4.json",
 ]
 
 function driftReport(root: string): string {

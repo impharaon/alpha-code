@@ -1,12 +1,13 @@
 // alpha platform live model catalog(REQ-001 接管,原 ADR-016 阶段三 step 17 占位)。MAIN-ONLY。
 // B 的 gateway `/v1/models` 是**平台代理模型清单 + 其计价倍数**的权威源(edition-scoped:cn/intl
-// 双版本显隐)。REQ-127 #681 / ADR-039 起只解码一代目录,`#1556` 起是 **ModelCatalogV3**(每行带名称 / 品牌 /
-// 能力 / 档位的 `display`):URL 里的 `v1` 是 HTTP namespace,不是 payload 代际;不双读、不回退旧代。
+// 双版本显隐)。REQ-127 #681 / ADR-039 起只解码一代目录,`#1896` 起是 **ModelCatalogV4**(每行带名称 / 品牌 /
+// 档位的 `display`,以及真实窗口与输出上限 `limits`、能力 `capabilities`):URL 里的 `v1` 是 HTTP namespace,
+// 不是 payload 代际;不双读、不回退旧代。
 //
 // 三个职责:
 //   1. fetchPlatformModels —— 拉网关目录(edition + 平台模型清单 + basis + 逐行双倍数);
 //   2. syncLiveAllowlist —— 成功后写 <userData>/codepuppy-live-models.json 的 catalog LKG(已下载;
-//      严格 V3:basis 非空 + 每行可信 pair + 每行 display + 清单非空);失败保留 last-known,不清缓存;
+//      V4:basis 非空 + 每行可信 pair + 每行 display + 每行 limits / imageInput + 清单非空);失败保留 last-known,不清缓存;
 //   3. getEffectiveCatalog —— picker 的目录视图:平台段读 fork 前钉住的「已应用目录」(`#1555`,
 //      与 sidecar 的 buildCodePuppyModelConfig 同一份)经**唯一投影**装配 + liveSync 来源标注
 //      (live/cache/static;static = 平台清单尚未获取,平台段为空),并带「已下载 / 已应用」两个版本。
@@ -82,13 +83,13 @@ async function fetchModels(attempt: number): Promise<PlatformModelsResult> {
     if (res.status === 401) return { error: "unauthorized" }
     // [#940] 平台拒绝经唯一咽喉:分类码优先,无码保持 http-<status>。
     if (!res.ok) return { error: await httpErrorCode(res) }
-    const j = decodeJsonContract("ModelCatalogV3", await res.text(), "model-catalog")
+    const j = decodeJsonContract("ModelCatalogV4", await res.text(), "model-catalog")
     // JSON Schema 表达不了的三条语义。任一不过 ⇒ **整份拒绝**,绝不逐行降级成「这几行没价格」——
     // 半真目录正是 ADR-039 §2 要消灭的东西。走的是既有 catch,所以失败仍只损失平台段。
     if (!j.pricing_basis_model_id || j.data.length === 0 || !j.data.every((m) => isTrustedPair(m.pricing_multiplier))) {
       throw new ContractIncompatibleError({
         surface: "model-catalog",
-        expected_version: 3,
+        expected_version: 4,
         received_version: j.schema_version,
         reason: "schema-validation",
       })
@@ -100,6 +101,9 @@ async function fetchModels(attempt: number): Promise<PlatformModelsResult> {
         minPlan: model.min_plan,
         pricing: { input: model.pricing_multiplier.input, output: model.pricing_multiplier.output },
         display: model.display,
+        // `#1896` AC-01:真实窗口与输出上限、能不能看图,都是网关的权威值(Postel 读:多出的字段不取)。
+        limits: { context: model.limits.context_window, output: model.limits.max_output_tokens },
+        imageInput: model.capabilities.image_input,
       })),
       edition: j.edition,
       pricingBasisModelId: j.pricing_basis_model_id,
@@ -156,7 +160,15 @@ export async function syncLiveAllowlist(userDataPath: string): Promise<PlatformM
         fetchedAt: new Date().toISOString(),
         edition: r.edition,
         pricingBasisModelId: r.pricingBasisModelId,
-        models: r.models.map((m) => ({ id: m.id, provider: m.provider, minPlan: m.minPlan, pricing: m.pricing, display: m.display })),
+        models: r.models.map((m) => ({
+          id: m.id,
+          provider: m.provider,
+          minPlan: m.minPlan,
+          pricing: m.pricing,
+          display: m.display,
+          limits: m.limits,
+          imageInput: m.imageInput,
+        })),
       })
       if (!written) {
         getLogger().warn("codepuppy-platform-models: refusing to overwrite last-known-good with an invalid snapshot")

@@ -62,7 +62,7 @@ mock.module("../src/renderer/codepuppy-ui/providers", () => ({ useCommand: () =>
 let bridgeCb: ((state: SidecarGenerationState) => void) | undefined
 let currentState: SidecarGenerationState = { status: "recovering", generation: 0, reason: "boot" }
 
-// `#1556`:已应用目录(上游 V3 producer 快照 + 随包 BYOK 首启引导)经生产投影装配,见 effective-catalog.fixture.ts。
+// `#1556`:已应用目录(上游 V4 producer 快照 + 随包 BYOK 首启引导)经生产投影装配,见 effective-catalog.fixture.ts。
 const catalog = effectiveCatalogFixture()
 const info = (providerID: string, id: string, name = id): ModelV2Info => ({
   id,

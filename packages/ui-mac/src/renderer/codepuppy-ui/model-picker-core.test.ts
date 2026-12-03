@@ -16,11 +16,11 @@ import {
 import { projectPlatformModels } from "../../main/codepuppy-live-allowlist"
 import {
   effectiveCatalogFixture,
-  v3Snapshot,
-  V3_PRODUCER_CATALOG,
+  v4Snapshot,
+  V4_PRODUCER_CATALOG,
 } from "../../../test-component/effective-catalog.fixture"
 
-// `#1556`:已应用目录 = 上游 V3 producer 快照(平台段)+ 随包首启引导(BYOK 段),经生产投影装配。
+// `#1556`:已应用目录 = 上游 producer 快照(`#1896` 起 V4,平台段)+ 随包首启引导(BYOK 段),经生产投影装配。
 const catalog = effectiveCatalogFixture()
 
 const info = (
@@ -465,11 +465,24 @@ describe("#679 平台计价二态:要么两个真倍数,要么明说不可用", 
 // alpha-code#1558(方案 req236 §2.6 / I7):行首图标按模型真实品牌出图。
 describe("品牌图标:品牌从目录来,经固定映射落到现有图标集(#1558)", () => {
   test("AC1 平台行品牌取已应用快照的 display.brand,不取路由腿 provider:经 openrouter 路由的 qwen 行仍是 qwen", () => {
-    const qwenRoute = V3_PRODUCER_CATALOG.data.find((row) => row.id === "qwen4-max")!
-    expect(qwenRoute.provider).toBe("openrouter") // 前提:上游 fixture 里这一行确实经 OpenRouter 路由
-    const platform = rows().filter((row) => row.group === "platform")
+    // `#1896`:V4 producer 里已经没有经 OpenRouter 路由的行(qwen4-max 的 provider 现在是 qwen),于是「品牌 ≠ 路由腿」
+    // 这条前提要在快照里造出来:把这一行的路由腿改成 openrouter(快照本来就写这个字段),判据不变。
+    const base = v4Snapshot()
+    const routed = { ...base, models: base.models.map((model) => (model.id === "qwen4-max" ? { ...model, provider: "openrouter" } : model)) }
+    expect(routed.models.find((model) => model.id === "qwen4-max")!.provider).toBe("openrouter")
+    const open = { ...catalog, platformModels: projectPlatformModels(routed) }
+    const platform = buildModelPickerRows({
+      catalog: open,
+      models: open.platformModels.map((model) => info(catalog.platformProvider.id, model.id)),
+      listState: "ready",
+      keyStatusState: "ready",
+      keyStatus: keys,
+      accountState: "member",
+      sessionScoped: false,
+      query: "",
+    }).filter((row) => row.group === "platform")
     expect(platform.map((row) => [row.model.id, row.brand])).toEqual(
-      V3_PRODUCER_CATALOG.data.map((row) => [row.id, row.display.brand]),
+      V4_PRODUCER_CATALOG.data.map((row) => [row.id, row.display.brand]),
     )
     const qwen = platform.find((row) => row.model.id === "qwen4-max")!
     expect(qwen.brand).toBe("qwen")
@@ -535,7 +548,7 @@ describe("品牌图标:品牌从目录来,经固定映射落到现有图标集(#
   // 厂商是开放字符串。picker 实际渲染的投影(projectPlatformModels → buildModelPickerRows)
   // 对含 `google` 与表外新厂商的目录,行品牌原样保留,图标分别是 Google 的与通用的。
   test("含 google 与表外新厂商的平台目录:行品牌原样保留,google 出 Google 图标、新厂商出通用图形", () => {
-    const base = v3Snapshot()
+    const base = v4Snapshot()
     const models = base.models.map((model, index) => ({
       ...model,
       display: { ...model.display, brand: index === 0 ? "google" : index === 1 ? "some-new-vendor" : model.display.brand },

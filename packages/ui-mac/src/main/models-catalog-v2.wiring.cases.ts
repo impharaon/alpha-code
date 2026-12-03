@@ -1,16 +1,16 @@
 // REQ-127 #681 / ADR-039 §4 —— **生产 wiring** 闸门(不是 schema 存在性,不是类型检查)。
 //
 // 判据从真实用户入口出发:调 `registerModelsIpcHandlers`,拿它注册到 `models-catalog` 上的**那个
-// handler**,让目录 fetch(`#1556` 起 V3)→ 严格 decoder → 原子 LKG → fork 前钉住 → effective projection 整条链真跑一遍,
+// handler**,让目录 fetch(`#1896` 起 V4)→ decoder → 原子 LKG → fork 前钉住 → effective projection 整条链真跑一遍,
 // 再看 IPC 返回了什么。`#1555` 删掉了零调用的 `models-platform-live` IPC:刷新侧的生产入口是
 // catalog-refresher 驱动的那一轮 `syncLiveAllowlist`(本文件直接驱动它,刷新器自己的触发点/单飞判据在
 // catalog-refresher.cases.ts),每轮之后按生产顺序调 `pinAppliedCatalog` 模拟下一次 fork。
 //
 // 三件事在这里落闸:
-//   1. **正向**:V3 响应经生产 IPC 后,basis 与逐行双倍数出现在 `models-catalog` 的返回里;
-//   2. **反向(持久 negative gate)**:同一入口喂上一代(V2)响应 → basis 为 null、无任何 pricing、
+//   1. **正向**:V4 响应经生产 IPC 后,basis 与逐行双倍数出现在 `models-catalog` 的返回里;
+//   2. **反向(持久 negative gate)**:同一入口喂上一代(V3)响应 → basis 为 null、无任何 pricing、
 //      contract-health 亮 model-catalog 面。把 codepuppy-platform-models.ts 的
-//      `decodeJsonContract("ModelCatalogV3", …)` 改回上一代,本条即红 —— 那就是 ADR-039 §4 要求的
+//      `decodeJsonContract("ModelCatalogV4", …)` 改回上一代,本条即红 —— 那就是 ADR-039 §4 要求的
 //      那次 inversion,而它是**自动化**的,不依赖谁记得手工复原一次;
 //   3. **反分叉**:同一个 userData 下,sidecar 的 `buildCodePuppyModelConfig` 与 IPC 投影的 id 列表逐项
 //      相等 —— 含「合法但空的响应」与「从来没有缓存」两种退化态。此前两侧各写一份「什么算有效缓存」,
@@ -114,28 +114,28 @@ initCodePuppyEnvironment({ userDataPath: join(envRoot, "appData") + "/userData",
 
 // ⚠️ stub 的响应体是 producer fixture 的 `value`,**不是** fixture 文件的完整字节:producer fixture
 // 是 `{kind,contract,expect,value}` 包装对象,整份喂给生产 decoder 会得到假红。
-// `#1556`:目录代际是 V3(每行带 display);文件名里的 v2 是历史名。
+// `#1896`:目录代际是 V4(每行带 display、limits、capabilities);文件名里的 v2 是历史名。
 const PRODUCER_FIXTURE = join(
   import.meta.dir,
-  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json",
+  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json",
 )
-const catalogV3 = (): any => structuredClone(JSON.parse(readFileSync(PRODUCER_FIXTURE, "utf8")).value)
+const catalogV4 = (): any => structuredClone(JSON.parse(readFileSync(PRODUCER_FIXTURE, "utf8")).value)
 // 本仓提交给平台 cutover gate 的 consumer pin。它必须能真的**跑通生产链路**,而不只是过 schema:
 // schema 表达不了「倍数落在 0.1 网格」,所以一份 5.45 这样的 pin 可以 schema 合法、被平台闸接受,
 // 却被 Desktop 的 isTrustedPair 整份拒绝 —— 那时闸就是假的。下面那条用例把它当 fetch body 走完整链。
 const CONSUMER_PIN = join(
   import.meta.dir,
-  "../../../codepuppy-contracts-consumer/fixtures/consumers/alpha-code-1556/model-catalog-v3.json",
+  "../../../codepuppy-contracts-consumer/fixtures/consumers/alpha-code-1896/model-catalog-v4.json",
 )
 const consumerPin = (): any => structuredClone(JSON.parse(readFileSync(CONSUMER_PIN, "utf8")).value)
-// 上一代(V2)wire 取自**上游发布的 negative fixture**(`expect: "invalid"`),不是本文件手写的替身:
+// 上一代(V3)wire 取自**上游发布的 negative fixture**(`expect: "invalid"`),不是本文件手写的替身:
 // 手写别人文法的替身是本仓最贵的返工来源,能消费对方的决定就不要解释它。
 // ⚠️ 同样是 `{kind,contract,expect,value}` 包装对象 —— 取 `.value` 再 stringify。
-const INVALID_V2_SHAPED = join(
+const INVALID_V3_SHAPED = join(
   import.meta.dir,
-  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/invalid/v2-shaped-catalog.json",
+  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/invalid/v3-shaped-catalog.json",
 )
-const catalogPrevGen = (): any => structuredClone(JSON.parse(readFileSync(INVALID_V2_SHAPED, "utf8")).value)
+const catalogPrevGen = (): any => structuredClone(JSON.parse(readFileSync(INVALID_V3_SHAPED, "utf8")).value)
 
 const realFetch = globalThis.fetch
 let userData = ""
@@ -224,14 +224,14 @@ const waitFor = async (ready: () => boolean, timeoutMs = 11000) => {
 
 const engineModelIds = () => Object.keys((buildCodePuppyModelConfig(userData, PLATFORM)!.provider.codepuppy as any).models)
 
-describe("#681 生产 wiring:models-catalog IPC 经真实目录 decoder(`#1556` 起 V3)返回持久化投影", () => {
-  test("production IPC refreshes through the V3 fetch decoder and returns the persisted projection", async () => {
+describe("#681 生产 wiring:models-catalog IPC 经真实目录 decoder(`#1896` 起 V4)返回持久化投影", () => {
+  test("production IPC refreshes through the V4 fetch decoder and returns the persisted projection", async () => {
     // 前提自检:刷新之前平台段没有任何价格主张(否则下面的断言可能是本地目录自带的)。
     const before = invokeCatalog()
     expect(before.pricingBasisModelId).toBeNull()
     expect(before.platformModels.every((model) => model.pricing === undefined)).toBe(true)
 
-    stubFetch(catalogV3())
+    stubFetch(catalogV4())
     const live = await refreshThenFork()
     expect(live.error).toBeUndefined()
     expect(live.pricingBasisModelId).toBe("deepseek-v4-flash")
@@ -242,7 +242,7 @@ describe("#681 生产 wiring:models-catalog IPC 经真实目录 decoder(`#1556` 
     expect(after.pricingBasisModelId).toBe("deepseek-v4-flash")
     expect(after.liveSync.status).toBe("live")
     const rows = new Map(after.platformModels.map((model) => [model.id, model]))
-    expect(rows.size).toBe(catalogV3().data.length)
+    expect(rows.size).toBe(catalogV4().data.length)
     expect(rows.get("claude-fable-5.2")!.pricing).toEqual({ input: 26.7, output: 33.3 })
     expect(rows.get("deepseek-v4-flash")!.pricing).toEqual({ input: 1, output: 1 })
     // 双倍数没有被折叠成一个 scalar。
@@ -263,7 +263,7 @@ describe("#681 生产 wiring:models-catalog IPC 经真实目录 decoder(`#1556` 
 
     const catalog = invokeCatalog()
     expect(catalog.pricingBasisModelId).toBe("deepseek-v4-flash")
-    expect(catalog.platformModels.length).toBe(12)
+    expect(catalog.platformModels.length).toBe(consumerPin().data.length)
     // 每一行都带着平台的 pair 落到 IPC —— 少一行都说明 pin 里有生产跑不动的数据。
     expect(catalog.platformModels.every((model) => model.pricing !== undefined)).toBe(true)
     // pin 的每一行倍数逐字段原样穿过整条链(不 rounding、不折叠)。
@@ -272,14 +272,14 @@ describe("#681 生产 wiring:models-catalog IPC 经真实目录 decoder(`#1556` 
   })
 
   // ── 反向闸(持久 negative gate)。把生产入口改回上一代,这条必须红。 ──────────────────────
-  test("同一生产入口喂上一代(V2)响应 → 无 basis、无 pricing、contract-health 亮 model-catalog", async () => {
+  test("同一生产入口喂上一代(V3)响应 → 无 basis、无 pricing、contract-health 亮 model-catalog", async () => {
     stubFetch(catalogPrevGen())
     expect(await refreshThenFork()).toEqual({ error: "contract-incompatible" })
 
     const failure = getContractFailure()
     expect(failure?.surface).toBe("model-catalog")
-    expect(failure?.expected_version).toBe(3)
-    expect(failure?.received_version).toBe(2)
+    expect(failure?.expected_version).toBe(4)
+    expect(failure?.received_version).toBe(3)
 
     // 上一代响应不得留下任何 LKG,IPC 也不得声称价格(平台段为空,`#1556` AC1)。
     expect(existsSync(liveAllowlistPath(userData))).toBe(false)
@@ -290,7 +290,7 @@ describe("#681 生产 wiring:models-catalog IPC 经真实目录 decoder(`#1556` 
   })
 
   test("已有合法 LKG 时,一次上一代响应也不得把它降级(旧 pair 仍在,字节不变)", async () => {
-    stubFetch(catalogV3())
+    stubFetch(catalogV4())
     await refreshThenFork()
     const bytes = readFileSync(liveAllowlistPath(userData))
 
@@ -319,7 +319,7 @@ describe("#1895 目录请求经 MainCloudHttpClient", () => {
       seen.push({ authorization: headers.get("authorization"), requestId: headers.get("x-request-id") })
       return headers.get("authorization") === "Bearer tok.old"
         ? new Response("", { status: 401 })
-        : new Response(JSON.stringify(catalogV3()))
+        : new Response(JSON.stringify(catalogV4()))
     }) as unknown as typeof fetch
     expect((await syncLiveAllowlist(userData)) as Record<string, unknown>).not.toHaveProperty("error")
     expect(refreshes).toBe(1)
@@ -336,14 +336,14 @@ describe("#1895 目录请求经 MainCloudHttpClient", () => {
 
 describe("#681 反分叉:sidecar 引擎配置与 IPC 投影是同一份投影", () => {
   test("有效 LKG:两侧 id 列表逐项相等", async () => {
-    stubFetch(catalogV3())
+    stubFetch(catalogV4())
     await refreshThenFork()
     expect(engineModelIds()).toEqual(invokeCatalog().platformModels.map((m) => m.id))
-    expect(engineModelIds().length).toBe(catalogV3().data.length)
+    expect(engineModelIds().length).toBe(catalogV4().data.length)
   })
 
   test("退化态「合法但空的响应」:两侧仍逐项相等(`#1556`:两侧同为空,不回退随包清单)", async () => {
-    const empty = catalogV3()
+    const empty = catalogV4()
     empty.data = []
     stubFetch(empty)
     await refreshThenFork()
@@ -359,7 +359,7 @@ describe("#681 反分叉:sidecar 引擎配置与 IPC 投影是同一份投影", 
   })
 
   test("引擎配置不携带 pricing(展示投影不进 opencode provider 契约)", async () => {
-    stubFetch(catalogV3())
+    stubFetch(catalogV4())
     await refreshThenFork()
     const models = (buildCodePuppyModelConfig(userData, PLATFORM)!.provider.codepuppy as any).models
     expect(Object.values(models).every((m: any) => m.pricing === undefined)).toBe(true)
@@ -410,7 +410,7 @@ describe("#1084 目录刷新失败的用户可观察出口", () => {
     await refreshThenFork()
     expect(invokeRefreshHealth()).toMatchObject({ code: "rate_limited" })
 
-    stubFetch(catalogV3())
+    stubFetch(catalogV4())
     expect((await refreshThenFork()).error).toBeUndefined()
     expect(invokeRefreshHealth()).toBeNull()
     expect(lastPush()).toBeNull()
@@ -438,12 +438,12 @@ describe("#1500 真实 HTTP 超时的后台补试与状态仲裁", () => {
     expect(existsSync(liveAllowlistPath(userData))).toBe(false)
     expect(invokeRefreshHealth()).toMatchObject({ code: "timeout" })
     expect(lastPush()).toMatchObject({ code: "timeout" })
-    first.resolve(Response.json(catalogV3()))
+    first.resolve(Response.json(catalogV4()))
     await waitFor(() => requests.length === 2)
     expect(events).toEqual(["request-1", "first-returned", "request-2"])
     expect(existsSync(liveAllowlistPath(userData))).toBe(false)
     expect(invokeRefreshHealth()).toMatchObject({ code: "timeout" })
-    retry.resolve(Response.json(catalogV3()))
+    retry.resolve(Response.json(catalogV4()))
     expect(await round).not.toHaveProperty("error")
     pinAppliedCatalog(userData, ++generation)
     expect(completed()).toHaveLength(2)
@@ -496,7 +496,7 @@ describe("#1500 真实 HTTP 超时的后台补试与状态仲裁", () => {
         await release.promise
         answered++
       }
-      return Response.json(catalogV3())
+      return Response.json(catalogV4())
     })
     await refreshThenFork()
     const bytes = readFileSync(liveAllowlistPath(userData))
@@ -514,7 +514,7 @@ describe("#1500 真实 HTTP 超时的后台补试与状态仲裁", () => {
     await waitFor(() => answered === requests.length)
     expect(requests).toEqual(["GET", "GET"])
     expect(readFileSync(liveAllowlistPath(userData)).equals(bytes)).toBe(true)
-    expect(invokeCatalog().platformModels).toHaveLength(catalogV3().data.length)
+    expect(invokeCatalog().platformModels).toHaveLength(catalogV4().data.length)
     expect(invokeCatalog().byokProviders).toEqual(byok)
     expect(byok.length).toBeGreaterThan(0)
     expect(byok.every((provider) => provider.models.length > 0)).toBe(true)
@@ -581,13 +581,13 @@ describe("#1500 真实 HTTP 超时的后台补试与状态仲裁", () => {
       identity = "account-a"
       let phase = "seed"
       const requests: number[] = []
-      const newer = catalogV3()
+      const newer = catalogV4()
       newer.data[0].pricing_multiplier = { input: 2, output: 3 }
       startTarget(async () => {
-        if (phase === "seed") return Response.json(catalogV3())
+        if (phase === "seed") return Response.json(catalogV4())
         requests.push(Date.now())
         if (phase === "first") await Bun.sleep(8500)
-        return Response.json(phase === "new" ? newer : catalogV3())
+        return Response.json(phase === "new" ? newer : catalogV4())
       })
       await refreshThenFork()
       phase = "first"
@@ -623,10 +623,10 @@ describe("#1500 真实 HTTP 超时的后台补试与状态仲裁", () => {
       let seeded = false
       const requests: number[] = []
       const release = Promise.withResolvers<void>()
-      const newer = catalogV3()
+      const newer = catalogV4()
       newer.data[0].pricing_multiplier = { input: 2, output: 3 }
       startTarget(async () => {
-        if (!seeded) return Response.json(catalogV3())
+        if (!seeded) return Response.json(catalogV4())
         requests.push(Date.now())
         const attempt = requests.length
         if (attempt === 1) await Bun.sleep(8500)
@@ -637,9 +637,9 @@ describe("#1500 真实 HTTP 超时的后台补试与状态仲裁", () => {
               '{"error":{"message":"rate limited: too many requests from this IP","code":"rate_limited"}}',
               { status: 429 },
             )
-          return Response.json(race.reply === "旧代" ? catalogPrevGen() : catalogV3())
+          return Response.json(race.reply === "旧代" ? catalogPrevGen() : catalogV4())
         }
-        return Response.json(attempt === 3 ? newer : catalogV3())
+        return Response.json(attempt === 3 ? newer : catalogV4())
       })
       await refreshThenFork()
       seeded = true

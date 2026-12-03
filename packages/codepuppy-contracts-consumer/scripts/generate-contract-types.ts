@@ -38,7 +38,6 @@ export const CONTRACT_ROOTS: ReadonlyArray<{ name: string; file: string; pointer
   })),
   { name: "ArtifactDescriptorV1", file: "alpha-platform/contracts/v1/artifact-descriptor.schema.json" },
   { name: "ByokCatalogV2", file: "alpha-platform/contracts/v2/byok-catalog.schema.json" },
-  { name: "ModelCatalogV3", file: "alpha-platform/contracts/v3/model-catalog.schema.json" },
   { name: "ModelCatalogV4", file: "alpha-platform/contracts/v4/model-catalog.schema.json" },
   { name: "AccountSummaryV1", file: "alpha-web/contracts/web-account/account-summary.v1.schema.json" },
   { name: "ChatArchiveTurnRequestV1", file: "alpha-web/contracts/web-chat-archive/turn-upload-request.v1.schema.json" },

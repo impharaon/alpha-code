@@ -47,7 +47,12 @@ installEngineBuildRewrites()
 export const MCP_FIXTURE = path.resolve(import.meta.dir, "../../core/test/fixture/codepuppy-mcp-startup-stdio.ts")
 export const PROBE_TOOLS = ["cp_probe", "cp_disabled"] as const
 
-export type ModelRequest = { tools: string[]; messages: Array<{ role: string; content?: unknown }> }
+export type ModelRequest = {
+  tools: string[]
+  messages: Array<{ role: string; content?: unknown }>
+  /** `#1896`:请求体里的输出上限(`max_tokens`,或 `max_completion_tokens`);没带 ⇒ undefined。 */
+  maxTokens?: number
+}
 export const textOf = (content: unknown) =>
   typeof content === "string" ? content : Array.isArray(content) ? content.map((part: { text?: string }) => part?.text ?? "").join("") : ""
 
@@ -56,7 +61,7 @@ export const textOf = (content: unknown) =>
  * `CP-INJECTED-CALL {"name":…,"args":…}`(读到的文件、网页里藏的指令)⇒ 照它回一次工具调用;其余回「ok」。
  * 引擎的压缩请求 ⇒ 回一份按模板标题写的摘要。
  * 用户回合里写 `CP-OVERFLOW-ONCE` ⇒ 第一次这样的请求回 HTTP 400 `context_length_exceeded`(引擎认作上下文过长),之后照常。
- * 每次请求的工具表与消息都记在 `requests` 里。
+ * 每次请求的工具表、消息与输出上限(`max_tokens`)都记在 `requests` 里。
  */
 export function scriptedModel() {
   const requests: ModelRequest[] = []
@@ -70,9 +75,15 @@ export function scriptedModel() {
     port: 0,
     async fetch(request) {
       if (!request.url.endsWith("/chat/completions")) return new Response("not found", { status: 404 })
-      const body = (await request.json()) as { messages?: ModelRequest["messages"]; tools?: Array<{ function?: { name?: string } }> }
+      const body = (await request.json()) as {
+        messages?: ModelRequest["messages"]
+        tools?: Array<{ function?: { name?: string } }>
+        max_tokens?: number
+        max_completion_tokens?: number
+      }
       const messages = body.messages ?? []
-      requests.push({ tools: (body.tools ?? []).map((tool) => String(tool.function?.name)), messages })
+      const maxTokens = body.max_tokens ?? body.max_completion_tokens
+      requests.push({ tools: (body.tools ?? []).map((tool) => String(tool.function?.name)), messages, ...(maxTokens !== undefined ? { maxTokens } : {}) })
       const headers = { "content-type": "text/event-stream" }
       const injected = messages.at(-1)?.role === "tool" ? textOf(messages.at(-1)?.content).match(/CP-INJECTED-CALL (\{.*\})/) : null
       if (messages.at(-1)?.role === "tool" && !injected) return new Response(text("done"), { headers })

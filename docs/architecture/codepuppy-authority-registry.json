@@ -1365,7 +1365,7 @@
     },
     {
       "id": "l1r-output-caps",
-      "decision": "Platform and BYOK output caps are applied by Code Puppy (P5): a platform-proxy request sends no max output tokens (the gateway fills the route cap); a direct BYOK request is raised to that model's measured cap; any other request keeps upstream's value.",
+      "decision": "Platform and BYOK requests carry the catalog's real output limit (P5, #1896): the limit reaches the engine from ModelCatalogV4 limits / ByokCatalogV2 max_output_tokens, and Code Puppy raises the engine's maxTokens toward min(limit, context window − estimated input) only when the engine did not already narrow it to the remaining window; custom nodes (no catalog output limit), title and generate keep upstream's value.",
       "adr": [
         "ADR-041"
       ],
@@ -1375,20 +1375,24 @@
         "packages/opencode/test/provider/transform.test.ts"
       ],
       "mechanism": {
-        "file": "packages/ext/src/platform-output-cap.ts",
-        "ladder": "L0 (session.hook context / compaction / generate / title in the extension; BYOK raise in packages/ext/src/byok-output-cap.ts)"
+        "file": "packages/ext/src/output-budget.ts",
+        "ladder": "L0 (session.hook context / compaction / generate / title in the extension; the real limits are injected by packages/ui-mac/src/main/codepuppy-models.ts)"
       },
       "tests": [
         {
           "file": "packages/ext/src/plugin-host.test.ts",
-          "name": "P5:平台代理节点 ⇒ 不发 maxTokens(网关按 route 上限填);别的节点 ⇒ 原样;反向臂:不装 ext ⇒ maxTokens 留着"
+          "name": "P5 / `#1896` O1:引擎已按剩余窗口收窄 ⇒ 原样;没收窄且上限高于 256000 ⇒ 抬到 min(上限, 窗口 − 估算);平台与直连同一条规则;反向臂:不装 ext ⇒ 等于引擎值"
         },
         {
           "file": "packages/ext/src/plugin-host.test.ts",
-          "name": "P5:直连 BYOK 节点按逐模型实读上限抬(同一 provider 的两个模型各拿各的数);无读数 / 端点不符 / 目录里查不到 ⇒ 原样;未登录(文档里没有平台节点地址)谁都不置空"
+          "name": "P5 / `#1896` O1:引擎不给 maxTokens 的请求(起标题、generate)不补;未登录(文档里没有平台节点地址)照同一条规则"
+        },
+        {
+          "file": "packages/ui-mac/src/main/image-input-capability.engine.cases.ts",
+          "name": "大窗口平台行短提示 ⇒ 384000;小窗口行长提示 ⇒ 按剩余窗口收窄且不越过窗口"
         }
       ],
-      "note": "Narrowed at integration (#1662 integration unit 1) to what the proofs show: the v1 wording also named temperature, which v1 only asserted to be left untouched; no OpenCode 2 test asserts that, so it is not claimed."
+      "note": "Narrowed at integration (#1662 integration unit 1) to what the proofs show: the v1 wording also named temperature, which v1 only asserted to be left untouched; no OpenCode 2 test asserts that, so it is not claimed. #1896 (design §5 item 5) changed the hold, not the authority (ADR-048 decision 3): the platform leg no longer omits max_tokens for the gateway to fill, and the BYOK leg no longer raises unconditionally to the bootstrap readings; both legs follow output-budget.ts. The extension mirrors the engine's 256000 output ceiling instead of importing outputLimit (importing it would inline the session runtime into the pre-bundled extension); output-budget.test.ts pins the mirror to the engine's outputLimit."
     },
     {
       "id": "l1r-net-failure-settle",

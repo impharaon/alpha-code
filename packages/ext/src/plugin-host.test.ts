@@ -64,6 +64,7 @@ import { Message } from "../../ai/src/schema/messages.ts"
 import { ToolFailure } from "../../ai/src/schema/errors.ts"
 import { projectTrustIdentity } from "../../ui-mac/src/main/project-trust-truth"
 import { codepuppyBootstrap } from "../../util/src/codepuppy-bootstrap"
+import { estimateRequestTokens } from "./output-budget"
 import * as Media from "../../ai/src/media.ts"
 import { toLLMMessages } from "../../core/src/session/runner/to-llm-message.ts"
 import { Config } from "../../core/src/config.ts"
@@ -392,8 +393,9 @@ it.live("P3 / L3r:session.hook.context 的品牌转写只换登记过的上游�
 
 /**
  * 审计 R1 + 编排器裁决:2.x 的压缩与起标题请求各走自己的钩子、不经 context。v1 里 ext 的钩子每次 LLM 调用都跑,这里在真宿主上
- * 按各自的真形状触发那条钩子:看不了图的模型图片换成登记过的识图块、暂存附件部件换成读取指令、底座句转写、平台节点不发 maxTokens;
- * 反向臂:不装 ext ⇒ 图片 / 部件 / 底座 / maxTokens 原样进请求。
+ * 按各自的真形状触发那条钩子:看不了图的模型图片换成登记过的识图块、暂存附件部件换成读取指令、底座句转写;`#1896` 起平台节点的
+ * maxTokens 不再被删(网关仍按 route 上限封顶,上限不高于 256000 的模型引擎给的就是上限,原样);
+ * 反向臂:不装 ext ⇒ 图片 / 部件 / 底座原样进请求。
  */
 const assembledOn = (hook: "compaction" | "title") =>
   Effect.gen(function* () {
@@ -437,21 +439,23 @@ const assembledOn = (hook: "compaction" | "title") =>
     expect(read.some((text) => text.includes(STAGED_ATTACHMENT_PART_NAME))).toBe(false)
     expect(read.slice(1).map((text) => explainAttachmentBlock(text).ok)).toEqual([true])
     expect(out.system[0]!.text).toBe("You are Code Puppy, an interactive general AI agent running on a user's computer.")
-    expect("maxTokens" in out.options).toBe(false)
+    // `#1896`(O3):平台节点的 maxTokens 不被删除;目录上限 32000 ≤ 256000,引擎给的就是上限,原样。
+    expect(out.options.maxTokens).toBe(32000)
   })
 
-it.live("权威 · 压缩请求的组装(审计 R1):session.hook.compaction 上同样 —— 看不了图的模型图片换成登记过的识图块、暂存附件部件换成读取指令、底座句转写、平台节点不发 maxTokens;反向臂:不装 ext ⇒ 图片 / 部件 / 底座 / maxTokens 原样进压缩请求", () =>
+it.live("权威 · 压缩请求的组装(审计 R1):session.hook.compaction 上同样 —— 看不了图的模型图片换成登记过的识图块、暂存附件部件换成读取指令、底座句转写、平台节点的 maxTokens 不被删除;反向臂:不装 ext ⇒ 图片 / 部件 / 底座原样进压缩请求", () =>
   assembledOn("compaction"),
 )
 
-it.live("权威 · 起标题请求的组装(REQ-153 / I11'):session.hook.title 上同样 —— 平台节点不发 maxTokens、暂存附件 JSON 换成读取指令、图片换成识图块、底座句转写;反向臂:不装 ext ⇒ 原样进起标题请求", () =>
+it.live("权威 · 起标题请求的组装(REQ-153 / I11'):session.hook.title 上同样 —— 平台节点的 maxTokens 不被删除、暂存附件 JSON 换成读取指令、图片换成识图块、底座句转写;反向臂:不装 ext ⇒ 原样进起标题请求", () =>
   assembledOn("title"),
 )
 
 /** 测试用旁路插件:在真 provider / model 服务里登记一个 provider(端点 + 一个模型),供 ext 的 modelFacts 查。 */
 const providerPlugin = (providerID: string, baseURL: string, ...modelIDs: string[]) =>
   Object.assign(providerPluginWith(providerID, baseURL, ["text"], modelIDs), { withImage: providerPluginWith(providerID, baseURL, ["text", "image"], modelIDs) })
-const providerPluginWith = (providerID: string, baseURL: string, input: string[], modelIDs: string[]): Plugin.Plugin => ({
+type Limit = { context: number; output: number }
+const providerPluginWith = (providerID: string, baseURL: string, input: string[], modelIDs: string[], limits: Record<string, Limit> = {}): Plugin.Plugin => ({
   id: `test.provider.${providerID}`,
   async setup(context) {
     await context.provider.transform((editor) =>
@@ -470,7 +474,7 @@ const providerPluginWith = (providerID: string, baseURL: string, input: string[]
             cost: [],
             status: "active",
             enabled: true,
-            limit: { context: 128000, output: 32000 },
+            limit: limits[modelID] ?? { context: 128000, output: 32000 },
           }) as never,
         ),
       }),
@@ -478,49 +482,81 @@ const providerPluginWith = (providerID: string, baseURL: string, input: string[]
   },
 })
 
-it.live("P5:平台代理节点 ⇒ 不发 maxTokens(网关按 route 上限填);别的节点 ⇒ 原样;反向臂:不装 ext ⇒ maxTokens 留着", () =>
+// `#1896`(AC-01,设计 §5 第 5 项;O1):输出上限按目录的真实上限,且不越过剩余窗口。引擎在 context / compaction 上已按剩余窗口
+// 算好 maxTokens(上限封顶 256000);ext 只在引擎没有收窄(v = 不看窗口时的值)、而目录上限高于 256000 时,向上贴近
+// min(上限, 窗口 − 估算输入)。平台与直连同一条规则(不再删平台的 maxTokens,也不再把直连无条件抬到 bootstrap 读数)。
+const BIG: Limit = { context: 1_048_576, output: 384_000 }
+const HUGE: Limit = { context: 1_048_576, output: 524_288 }
+const SMALL: Limit = { context: 40_000, output: 30_000 }
+const budgetProviders = () =>
+  Effect.gen(function* () {
+    yield* activate(providerPluginWith("codepuppy", "https://gateway.codepuppy.test/v1", ["text"], ["big", "small"], { big: BIG, small: SMALL }))
+    yield* activate(providerPluginWith("minimax-byok", "https://api.minimaxi.com/v1", ["text"], ["MiniMax-M3.1-Flash"], { "MiniMax-M3.1-Flash": HUGE }))
+    yield* activate(providerPluginWith("my-own", "https://my.proxy.example/v1", ["text"], ["m"], { m: { context: 128_000, output: 0 } }))
+  })
+const budgetEvent = (providerID: string, id: string, maxTokens: number, system: string[] = []) => {
+  const event = contextEvent(system, { providerID, id })
+  event.options.maxTokens = maxTokens
+  return event
+}
+
+it.live("P5 / `#1896` O1:引擎已按剩余窗口收窄 ⇒ 原样;没收窄且上限高于 256000 ⇒ 抬到 min(上限, 窗口 − 估算);平台与直连同一条规则;反向臂:不装 ext ⇒ 等于引擎值", () =>
   Effect.gen(function* () {
     env({}, { platform: { modelProxyBaseURL: "https://gateway.codepuppy.test/v1" } })
-    yield* activate(providerPlugin("codepuppy", "https://gateway.codepuppy.test/v1", "route-a"))
-    yield* activate(providerPlugin("other", "https://api.other.test/v1", "model-b"))
+    yield* budgetProviders()
     const hooks = yield* PluginHooks.Service
-    const untouched = yield* hooks.trigger("session", "context", contextEvent([], { providerID: "codepuppy", id: "route-a" }))
-    expect(untouched.options.maxTokens).toBe(32000)
+    const cap = (event: ReturnType<typeof budgetEvent>) => hooks.trigger("session", "context", event).pipe(Effect.map((out) => out.options.maxTokens))
+    // 长输入:2,800,000 字 ≈ 700,000 token,剩余窗口约 348,576(ext 自己往同一请求里加的几段登记文字也算输入,所以按钩子
+    // 交出去的那份请求重算一次估算,再夹一个手算的范围)
+    const long = ["x".repeat(2_800_000)]
+    const fitted = (providerID: string, id: string, limit: Limit) =>
+      hooks.trigger("session", "context", budgetEvent(providerID, id, 256_000, long)).pipe(
+        Effect.map((out) => {
+          const expected = Math.min(limit.output, limit.context - estimateRequestTokens(out))
+          expect(expected).toBeGreaterThan(348_000)
+          expect(expected).toBeLessThanOrEqual(348_576)
+          return { got: out.options.maxTokens, expected }
+        }),
+      )
+
+    // 反向臂:不装 ext,引擎给多少就是多少(平台节点的 maxTokens 也留着)
+    expect(yield* cap(budgetEvent("codepuppy", "big", 256_000))).toBe(256_000)
+    expect(yield* cap(budgetEvent("minimax-byok", "MiniMax-M3.1-Flash", 256_000))).toBe(256_000)
+
     yield* activate(CodePuppyExt)
-    const platform = yield* hooks.trigger("session", "context", contextEvent([], { providerID: "codepuppy", id: "route-a" }))
-    expect("maxTokens" in platform.options).toBe(false)
-    const other = yield* hooks.trigger("session", "context", contextEvent([], { providerID: "other", id: "model-b" }))
-    expect(other.options.maxTokens).toBe(32000)
+    // 平台:没收窄 ⇒ 短输入抬到目录上限,长输入抬到剩余窗口为止
+    expect(yield* cap(budgetEvent("codepuppy", "big", 256_000))).toBe(384_000)
+    const platformLong = yield* fitted("codepuppy", "big", BIG)
+    expect(platformLong.got).toBe(platformLong.expected)
+    // 平台:引擎已按剩余窗口收窄(v < r)⇒ 原样,绝不调高
+    expect(yield* cap(budgetEvent("codepuppy", "big", 100_000))).toBe(100_000)
+    // 平台:上限不高于 256000 ⇒ 引擎给的就是上限;收窄过的照旧
+    expect(yield* cap(budgetEvent("codepuppy", "small", 30_000))).toBe(30_000)
+    expect(yield* cap(budgetEvent("codepuppy", "small", 12_000))).toBe(12_000)
+    // 直连:同一条规则(不再按 bootstrap 读数无条件抬,收窄过的值保住)
+    expect(yield* cap(budgetEvent("minimax-byok", "MiniMax-M3.1-Flash", 256_000))).toBe(524_288)
+    const byokLong = yield* fitted("minimax-byok", "MiniMax-M3.1-Flash", HUGE)
+    expect(byokLong.got).toBe(byokLong.expected)
+    expect(yield* cap(budgetEvent("minimax-byok", "MiniMax-M3.1-Flash", 90_000))).toBe(90_000)
+    // 自定义节点(目录没有输出上限)与查不到的模型:不动
+    expect(yield* cap(budgetEvent("my-own", "m", 32_000))).toBe(32_000)
+    expect(yield* cap(budgetEvent("minimax-byok", "not-in-catalog", 32_000))).toBe(32_000)
   }),
 )
 
-it.live("P5:直连 BYOK 节点按逐模型实读上限抬(同一 provider 的两个模型各拿各的数);无读数 / 端点不符 / 目录里查不到 ⇒ 原样;未登录(文档里没有平台节点地址)谁都不置空", () =>
+it.live("P5 / `#1896` O1:引擎不给 maxTokens 的请求(起标题、generate)不补;未登录(文档里没有平台节点地址)照同一条规则", () =>
   Effect.gen(function* () {
     env({})
-    // 读数来自随包 BYOK 目录(测试启动文档与 main 同一个推导)。#1895 把目录对齐到平台锁之后每个目录模型都有读数,
-    // 所以「同一 provider 各拿各的数」用读数不同的两个 MiniMax 模型,「没有读数」用同一 provider 里一个目录外的模型。
-    const MINIMAX = "https://api.minimaxi.com/v1"
-    const reading = (id: string) =>
-      codepuppyBootstrap().byokOutputCaps?.find((cap) => cap.engineProviderID === "minimax-byok" && cap.apiModelID === id)?.value
-    const flash = reading("MiniMax-M3.1-Flash")
-    const m3 = reading("MiniMax-M3")
-    // 前提:两个读数都在、都高于上游的 32000、彼此不同;目录外的那个没有读数。前提一破这里先红,不让下面的断言空转。
-    expect([typeof flash, typeof m3, reading("MiniMax-uncatalogued")]).toEqual(["number", "number", undefined])
-    expect(flash !== m3 && flash! > 32000 && m3! > 32000).toBe(true)
-    yield* activate(providerPlugin("minimax-byok", MINIMAX, "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-uncatalogued"))
-    yield* activate(providerPlugin("my-own", "https://my.proxy.example/v1", "MiniMax-M3"))
-    yield* activate(providerPlugin("codepuppy", "https://gateway.codepuppy.test/v1", "route-a"))
+    yield* budgetProviders()
     yield* activate(CodePuppyExt)
     const hooks = yield* PluginHooks.Service
-    const cap = (providerID: string, id: string) =>
-      hooks.trigger("session", "context", contextEvent([], { providerID, id })).pipe(Effect.map((event) => event.options.maxTokens))
-    expect(yield* cap("minimax-byok", "MiniMax-M3.1-Flash")).toBe(flash!)
-    expect(yield* cap("minimax-byok", "MiniMax-M3")).toBe(m3!)
-    // 同一 provider 里没有读数的模型保持上游 32000,不借兄弟模型的数。
-    expect(yield* cap("minimax-byok", "MiniMax-uncatalogued")).toBe(32000)
-    expect(yield* cap("my-own", "MiniMax-M3")).toBe(32000)
-    expect(yield* cap("minimax-byok", "not-in-catalog")).toBe(32000)
-    expect(yield* cap("codepuppy", "route-a")).toBe(32000)
+    const { agent: _agent, tools: _tools, ...request } = contextEvent([], { providerID: "codepuppy", id: "big" })
+    delete request.options.maxTokens
+    const title = yield* hooks.trigger("session", "title", request)
+    expect("maxTokens" in title.options).toBe(false)
+    const generate = yield* hooks.trigger("session", "generate", { ...request, options: {} })
+    expect("maxTokens" in generate.options).toBe(false)
+    expect((yield* hooks.trigger("session", "context", budgetEvent("codepuppy", "big", 256_000))).options.maxTokens).toBe(384_000)
   }),
 )
 

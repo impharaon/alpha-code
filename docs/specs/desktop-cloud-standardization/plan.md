@@ -314,6 +314,8 @@ last_reviewed: 2026-12-03
 3. 2026-12-03 · PLAN · **整代退役 V3。** 删除 V3 的 vendor、解码条目、生成类型与本仓的 V3 consumer pin；V3 负例只取钉点的 `v4/fixtures/invalid/v3-shaped-catalog.json`。`#1895` 偏离记录 7 已写明 V3 由本票整代退役。
 4. 2026-12-03 · PLAN · **退役 `byokOutputCaps` 读数链。** 派单未点名；但它是 BYOK 越过余量的那条腿，真实 `limit.output` 进引擎后已无读者。按「旧行为与测试同改」在单元 4 单独删除，不与单元 3 的新逻辑混在一个提交里。
 5. 2026-12-03 · PLAN · **ADR 落点。** 不另立新 ADR，在 ADR-039 追加修订段（ADR-037 决策 2 第 3 条允许「显式引用一条已 accepted 的 ADR」；V3→V4 是 ADR-039「后果」里预定的「新 generation」）。
+6. 2026-12-03 · 单元 3 · **ext 镜像引擎的 256000，不 import `outputLimit`。** 「输出余量的落法」原写 `r` 调 `@opencode/core/session/model-request` 的 `outputLimit`。实测把它 import 进预打包的 ext（ADR-006，依赖全部内联），bundle 从 3.5 MB 涨到 10.6 MB，会话运行时连同其 Effect 服务被整份打进插件。改为在 `output-budget.ts` 镜像这一个常数（`ENGINE_OUTPUT_TOKEN_MAX`）；`output-budget.test.ts` 的漂移闸对多个上限逐值比对引擎真实的 `outputLimit`，引擎改了上限即红，引擎仍是唯一权威。`Token.estimate` 照计划 import（663 字节）。
+7. 2026-12-03 · 单元 3 · **同步 ADR-047 的权威摘要行。** 该表注明「以登记册为准」；`l1r-output-caps` 登记换握法后，摘要行同改，避免留下过期副本。
 
 可选项（不在本片）：
 

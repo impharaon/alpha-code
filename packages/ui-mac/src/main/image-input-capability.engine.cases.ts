@@ -17,7 +17,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
-import { codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
+import { codepuppyEngine, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
 import { getModelCatalog } from "./codepuppy-models"
 import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
 import { V4_PRODUCER_CATALOG, v4Snapshot } from "../../test-component/effective-catalog.fixture"
@@ -50,8 +50,8 @@ afterAll(async () => {
   model.stop()
 })
 
-/** 一台「装好了平台目录、全部直连 key、两条自定义节点」的机器(在注入之前把这些放到注入读的位置)。 */
-function machine(name: string) {
+/** 一台「装好了平台目录、全部直连 key、两条自定义节点」的机器(在注入之前把这些放到注入读的位置)。`snapshot` 可以改写平台快照(O4)。 */
+function machine(name: string, snapshot: (value: ReturnType<typeof v4Snapshot>) => ReturnType<typeof v4Snapshot> = (value) => value) {
   const userData = path.join(sandbox.root, `${name}-userdata`)
   const stateRoot = layoutPaths(path.join(sandbox.root, `${name}-userdata`)).state
   fs.mkdirSync(path.join(stateRoot, "engine"), { recursive: true })
@@ -61,7 +61,7 @@ function machine(name: string) {
   }
   for (const secret of ["CODEPUPPY_API_KEY", ...getModelCatalog(userData).byokProviders.map((provider) => provider.keyEnv)]) plant(secret)
   // `#1556` AC1:平台段只来自已应用快照 —— 用上游 V4 producer fixture 写 LKG 并钉住(与生产写 LKG 同一映射)
-  writeCatalogSnapshot(userData, v4Snapshot())
+  expect(writeCatalogSnapshot(userData, snapshot(v4Snapshot()))).toBe(true)
   pinAppliedCatalog(userData, 1)
   // 两条自定义记录:一条用户声明了 vl-a 能看图;一条 id 恰好与 models.dev 的 provider 同名、没声明任何东西
   writeCustomProviderTruth(
@@ -188,4 +188,56 @@ describe("`#1896` L2:真引擎的 limit —— 平台与直连逐模型等于目
     expect(catalogued.length).toBeGreaterThan(V4_PRODUCER_CATALOG.data.length)
     for (const key of catalogued) expect({ key, limit: result[key] }).not.toEqual({ key, limit: expected[key] })
   }, 90_000)
+})
+
+// ── `#1896` AC-01(O4):真引擎 + 真 ext,经会话 API 发一句,模型桩收到的 max_tokens ─────────────────────────────────────
+// 大窗口平台行 deepseek-v4-flash(上限 384000 > 引擎自己的 256000):短提示 ⇒ 等于 384000(网关仍按 route 上限封顶)。
+// 小窗口行(把 glm-5.3-flashx 改成窗口 40000、上限 30000)配长提示:引擎按剩余窗口收窄 ⇒ 小于 30000,且 max_tokens + ⌈字符数 / 4⌉
+// 不超过窗口。手段自证:同一份注入去掉内联 limit ⇒ 两行都回落到引擎的 32000(没有真实上限时引擎只能用自己的兜底)。
+const SMALL_WINDOW = { context: 40_000, output: 30_000 }
+const smallWindow = (value: ReturnType<typeof v4Snapshot>) => ({
+  ...value,
+  models: value.models.map((row) => (row.id === "glm-5.3-flashx" ? { ...row, limits: SMALL_WINDOW } : row)),
+})
+const LONG_PROMPT = "上下文填充。".repeat(10_000) // 60,000 字
+
+async function maxTokensOf(host: ReturnType<typeof machine>, modelID: string, text: string) {
+  const engine = await host.start()
+  engines.push(engine)
+  const before = model.requests.length
+  const created = await engine.send("POST", "/api/session", { location: { directory: host.projectDirectory }, model: { id: modelID, providerID: "codepuppy" } })
+  expect(created.status).toBe(200)
+  const sessionID = created.json.data.id as string
+  await engine.send("POST", `/api/session/${sessionID}/prompt`, { text })
+  await engine.send("POST", `/api/experimental/session/${sessionID}/wait`)
+  // 这一轮里引擎还会发起标题请求(没有工具、引擎不给输出上限);判的是带工具的那次主请求。
+  const sent = model.requests
+    .slice(before)
+    .filter((request) => request.tools.length > 0 && request.messages.some((message) => message.role === "user" && textOf(message.content).includes(text.slice(0, 40))))
+  expect(sent.length, JSON.stringify(model.requests.slice(before).map((request) => ({ tools: request.tools.length, maxTokens: request.maxTokens })))).toBe(1)
+  return sent[0]!.maxTokens
+}
+
+describe("`#1896` O4:真引擎请求的 max_tokens —— 目录真实上限、不越过剩余窗口", () => {
+  test("大窗口平台行短提示 ⇒ 384000;小窗口行长提示 ⇒ 按剩余窗口收窄且不越过窗口", async () => {
+    const host = machine("budget", smallWindow)
+    expect(await maxTokensOf(host, "deepseek-v4-flash", "ping")).toBe(384_000)
+    const small = await maxTokensOf(host, "glm-5.3-flashx", LONG_PROMPT)
+    expect(small).toBeDefined()
+    expect(small!).toBeLessThan(SMALL_WINDOW.output)
+    expect(small! + Math.ceil(LONG_PROMPT.length / 4)).toBeLessThanOrEqual(SMALL_WINDOW.context)
+  }, 120_000)
+
+  test("手段自证:同一份注入去掉内联 limit ⇒ 两行都回落到引擎的 32000", async () => {
+    const host = machine("budget-stripped", smallWindow)
+    const strip = (providers: Record<string, { models?: Record<string, { limit?: unknown }> }>) => {
+      for (const def of Object.values(providers)) for (const item of Object.values(def.models ?? {})) delete item.limit
+    }
+    strip(host.content.providers as never)
+    const explicit = JSON.parse(fs.readFileSync(host.injection.config.file!, "utf8"))
+    strip(explicit.providers)
+    fs.writeFileSync(host.injection.config.file!, JSON.stringify(explicit))
+    expect(await maxTokensOf(host, "deepseek-v4-flash", "ping")).toBe(32_000)
+    expect(await maxTokensOf(host, "glm-5.3-flashx", LONG_PROMPT)).toBe(32_000)
+  }, 120_000)
 })

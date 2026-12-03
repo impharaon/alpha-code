@@ -57,8 +57,9 @@ import { startAutomationScheduler } from "./automation-scheduler"
 import { initAutomationLlm } from "./automation-llm"
 import { registerToolPolicyIpcHandlers } from "./tool-policy-ipc"
 import { pullCloudScheduleRuns } from "./codepuppy-cloud-schedules"
-import { registerModelsIpcHandlers } from "./models-ipc"
-import { requestCatalogRefresh } from "./catalog-refresher"
+import { registerFeedbackIpcHandlers } from "./feedback-ipc"
+import { applyDownloadedModelCatalog, registerModelsIpcHandlers } from "./models-ipc"
+import { onDownloadedCatalogChanged, requestCatalogRefresh } from "./catalog-refresher"
 import { registerProviderIpcHandlers } from "./provider-ipc"
 import { setProviderLifecycleDeps } from "./provider-lifecycle"
 import { forwardInitializationFailure, initializationSettled } from "./initialization"
@@ -137,7 +138,7 @@ import { enableProxy, applyAuthEnv, ensureFreshToken, getAuthRenewalTiming, getA
 import { resetWalletSession } from "./wallet-window"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
 import { createChatArchiveUploader } from "./chat-archive-uploader"
-import { archiveFetch, archiveSend, catalogChannelFetch } from "./main-cloud-http"
+import { mainCloudHttp, archiveFetch, archiveSend, catalogChannelFetch } from "./main-cloud-http"
 import { setMainOutboundFetch } from "./main-outbound"
 import { upstreamProxyDecision } from "./network-egress-upstream"
 import { SIDECAR_EGRESS_NO_PROXY } from "./sidecar-env"
@@ -929,11 +930,6 @@ const main = Effect.gen(function* () {
   // {file:} channel (A6). Off-catalog keys skip env (spawnLocalServer → extra). See codepuppy-byok-keys.ts.
   initByokKeys(app.getPath("userData"))
   injectByokKeysIntoEnv()
-  // REQ-001 / `#1555`:启动刷新远程目录(同步返回,不阻塞窗口/首个 fork——B1 纪律)。首启无缓存 → 本次 fork
-  // 用内置 snapshot;刷新成功只更新「已下载」,picker 与引擎在下一次 fork 钉住后一起变。分类失败由
-  // syncLiveAllowlist 自己送到 codepuppy-catalog-health(#1084)。
-  requestCatalogRefresh("boot")
-
   // `#1889` §4.4 item 3 (channel 1): first-party packages come from the preinstall seed shipped in the app, into
   // packages.db, before the first engine spawn — so the first fork already sees them. Leftover factory links from
   // earlier versions are removed first. Each package fails on its own; nothing here blocks startup.
@@ -1084,7 +1080,7 @@ const main = Effect.gen(function* () {
   // 一次注入,IPC/planner/预热同一份。
   const registryChannel = catalogRegistryChannel()
   // #390:解构出恢复-gate 包装的 global 技能安装器,传给首启 ecosystem gate(不绕恢复准入)。
-  const { ledgerReady: extLedgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, automationSidecar, connectorWorkspace } = registerExtIpcHandlers(
+  const { ledgerReady: extLedgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, automationSidecar, connectorWorkspace, reloadModelCatalog } = registerExtIpcHandlers(
     app.getPath("userData"),
     registryChannel,
     () => Effect.runPromise(Deferred.await(serverReady)),
@@ -1188,6 +1184,17 @@ const main = Effect.gen(function* () {
   // A3(REQ-025):开机拉回错过的云 schedule run(登录态才有 token;失败静默,面板刷新再拉)
   setTimeout(() => void pullCloudScheduleRuns().catch(() => {}), 8000)
   registerModelsIpcHandlers(app.getPath("userData"))
+  // Subscribe before boot refresh; a fast first download must not be lost.
+  const stopCatalogApplication = onDownloadedCatalogChanged(() => {
+    try {
+      applyDownloadedModelCatalog(app.getPath("userData"), sidecarGen, () => {
+        for (const window of productWindows()) if (!window.isDestroyed()) window.webContents.send("models-catalog")
+      }, reloadModelCatalog)
+    } catch (error) { logger.warn("model catalog hot application failed", error) }
+  })
+  app.once("before-quit", stopCatalogApplication)
+  requestCatalogRefresh("boot")
+  registerFeedbackIpcHandlers(mainCloudHttp(), () => resolveEndpoints().web)
   registerProviderIpcHandlers()
   registerEndpointsIpcHandlers()
   registerAppVersionIpcHandler()

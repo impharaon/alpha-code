@@ -1701,6 +1701,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
   const catalogSlotFailure = createMemo(() => (platformAppliedAt() === null ? catalogFailure().platform : null))
 
   onMount(() => {
+    const unsubscribeCatalog = window.api.models.subscribeCatalog(() => setModelRetryEpoch(value => value + 1))
     // 登录态变化递增 epoch；路由 directory/sessionID 由上面的 effect 直接跟踪。
     let receivedInitialAuth = false
     const unsub = subscribeAuthState((state) => {
@@ -1782,6 +1783,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       unsub?.()
       unsubscribeRuntime()
       unsubscribeSse()
+      unsubscribeCatalog()
       modelRetryWakeup.dispose()
       accountRetryWakeup.dispose()
     })

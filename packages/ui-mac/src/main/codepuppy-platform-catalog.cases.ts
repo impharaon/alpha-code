@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { fetchStub } from "../../test-component/fetch-stub"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 
 const logger = { log: () => {}, warn: () => {}, error: () => {} }
 
@@ -64,8 +64,9 @@ mock.module("./logging", () => ({
 mock.module("./codepuppy-endpoints", () => ({
   resolveEndpoints: () => ({ platform: "https://gateway.test" }),
 }))
-mock.module("./codepuppy-auth", () => ({ getAccessToken: () => undefined, getAuthIdentityTag: () => undefined }))
+mock.module("./codepuppy-auth", () => ({ getAccessToken: () => undefined, getAuthIdentityTag: () => undefined, isStoredTokenExpired: () => false }))
 
+const { applyDownloadedModelCatalog } = await import("./models-ipc")
 const { fetchPlatformModels, getEffectiveCatalog, syncLiveAllowlist } = await import("./codepuppy-platform-models")
 const { buildCodePuppyModelConfig, engineModelConfig, getModelCatalog } = await import("./codepuppy-models")
 const {
@@ -484,7 +485,7 @@ describe("`#1555` AC5:picker 与引擎读同一份已应用目录", () => {
     expect(before.applied).toEqual({ platformFetchedAt: "2026-07-24T00:00:00Z", byokVersion: BUNDLED_BYOK_VERSION })
     expect(before.downloaded).toEqual({ platformFetchedAt: downloadedAt, byokVersion: BUNDLED_BYOK_VERSION })
 
-    pinAppliedCatalog(userData, 2) // 下一次引擎换代
+    applyDownloadedModelCatalog(userData, 1, () => {}, () => {}) // 同一代热应用
     const after = getEffectiveCatalog(userData)
     expect(after.platformModels).toHaveLength(catalogV4().data.length)
     expect(after.applied).toEqual(after.downloaded)
@@ -522,7 +523,7 @@ describe("`#1556` AC9:平台清单只有内容变了才算「已下载 ≠ 已�
 // 下一次 fork 钉住后相同。picker 据此显示「模型清单已更新，将在引擎下次启动后生效」(组件判据在
 // test-component/codepuppy-composer-model.cases.ts)。把 getEffectiveCatalog 的 downloaded.byokVersion 改回读已应用,本条转红。
 describe("`#1556` AC9:BYOK 目录的已下载 ≠ 已应用", () => {
-  test("下载新版本后 picker 视图两字段不同;下一次引擎换代后相同", async () => {
+  test("下载新版本后 picker 视图两字段不同;同一代热应用后相同", async () => {
     const { writeByokCatalogLkg } = await import("./codepuppy-live-allowlist")
     const bundled = (await import("./codepuppy-models.json")).default.byokCatalog
     pinAppliedCatalog(userData, 1)
@@ -534,9 +535,51 @@ describe("`#1556` AC9:BYOK 目录的已下载 ≠ 已应用", () => {
     expect(pending.applied.byokVersion).toBe(bundled.catalog_version)
     expect(pending.downloaded.byokVersion).toBe(bundled.catalog_version + 1)
 
-    pinAppliedCatalog(userData, 2)
+    applyDownloadedModelCatalog(userData, 1, () => {}, () => {})
     const applied = getEffectiveCatalog(userData)
     expect(applied.applied).toEqual(applied.downloaded)
     expect(applied.applied.byokVersion).toBe(bundled.catalog_version + 1)
   })
+})
+
+test("model catalogs hot apply atomically and reload only at the existing idle boundary", async () => {
+  const { createReloadCoordinator } = await import("./reload-coordinator")
+  const { createReloadScheduler } = await import("../../../ext/src/reload-scheduler")
+  stubFetch(catalogV4())
+  await syncLiveAllowlist(userData)
+  pinAppliedCatalog(userData, 7)
+  const next = catalogV4()
+  next.data[0].pricing_multiplier = { input: 2, output: 2 }
+  stubFetch(next)
+  await syncLiveAllowlist(userData)
+  const engine = { busy: true, reloads: 0 }
+  const coordinator = createReloadCoordinator({ log: () => {}, onChange: () => {} })
+  const scheduler = createReloadScheduler({
+    engine: () => async request => {
+      if (request.method === "GET") return Response.json({ data: engine.busy ? { ses_1: { type: "running" } } : {} })
+      engine.reloads++
+      return new Response(null, { status: 204 })
+    },
+    report: report => coordinator.receiveReport({ type: "codepuppy.reload.report", ...report }), log: () => {}, error: () => {},
+  })
+  scheduler.register("/current", {})
+  coordinator.attach(request => scheduler.request(request))
+  const notices: number[] = []
+  const reload = () => coordinator.request({ scope: "global", items: [], reason: "model catalog updated" })
+  applyDownloadedModelCatalog(userData, 7, () => notices.push(getEffectiveCatalog(userData).platformModels.length), reload)
+  expect(JSON.parse(readFileSync(appliedCatalogPath(userData), "utf8")).generation).toBe(7)
+  expect(getEffectiveCatalog(userData).applied).toEqual(getEffectiveCatalog(userData).downloaded)
+  expect(notices).toEqual([next.data.length])
+  expect(readAppliedPlatformSnapshot(userData)?.models[0]?.pricing?.input).toBe(2)
+  await scheduler.settled()
+  expect(engine.reloads).toBe(0)
+  engine.busy = false
+  scheduler.poke()
+  await scheduler.settled()
+  expect(engine.reloads).toBe(1)
+  const { chmodSync } = await import("node:fs")
+  chmodSync(dirname(appliedCatalogPath(userData)), 0o500)
+  try { expect(() => applyDownloadedModelCatalog(userData, 8, () => notices.push(0), reload)).toThrow() }
+  finally { chmodSync(dirname(appliedCatalogPath(userData)), 0o700) }
+  expect(notices).toEqual([next.data.length])
 })

@@ -6,7 +6,7 @@ kind: runbook
 status: active
 owners:
   - Code Puppy maintainers
-last_reviewed: 2026-11-25
+last_reviewed: 2026-12-03
 review_after: 2027-02-23
 ---
 
@@ -109,7 +109,7 @@ review_after: 2027-02-23
 5. **重新生成夹具并跑检查**(`packages/gateway`):`npm run contracts:generate`(重写 `contracts/v2/fixtures/producer/byok-catalog.json`,测试要求它与清单逐字相等),
    `npx vitest run test/byok-catalog.integration.test.ts test/producer-fixtures-v1.fast.test.ts`。
 6. **推送与部署**:只改清单与夹具走 `bin/check-light`(约 3 秒);部署与 A 同一次(清单只由 gateway 这一个 Worker 提供)。
-7. **探针 6**:不带凭据 `curl -sS https://<gateway>/v1/byok-catalog?schema_version=2` 返回新 `catalog_version` → 等一个刷新点(或重启 App)→ 引擎下次启动后,
+7. **探针 6**:不带凭据 `curl -sS https://<gateway>/v1/byok-catalog?schema_version=2` 返回新 `catalog_version` → 等一个刷新点 → 当前会话空闲后,
    已配该家 key 的 BYOK 组出现新模型 → 选中发一条消息。BYOK 不经网关、不产生平台计费;能不能用取决于用户自己的 key 权限(preview 类可能要上游侧开通)。
    带图探针的图片要**至少 64×64**。
 
@@ -118,8 +118,9 @@ review_after: 2027-02-23
 
 ## 生效时机
 
-刷新点 = 启动、登录身份变化(只拉平台那份)、每 30 分钟、手动重试。**已下载 ≠ 已应用**:新清单下载好后,要等引擎下一次启动(任何原因的换代,含重启 App)
-选择器和引擎才同时用上;这段时间选择器底部写「模型清单已更新,将在引擎下次启动后生效」。
+刷新点 = 启动、登录身份变化(只拉平台那份)、每 30 分钟、手动重试。下载成功后,main 原子更新已应用目录并通知选择器重读;
+引擎配置重载经既有 ReloadScheduler 等所有会话空闲后执行,下一回合使用新目录。目录更新不重启 sidecar 或窗口,也不改在途回合的提示词前缀。
+原子应用失败时保留旧的已应用目录并记录错误;显式登出或切换账号仍执行身份隔离重启。同账号令牌续期沿用凭据热应用。
 
 ## 仍需要发 App(`ship:mac`)的情形
 

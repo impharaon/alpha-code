@@ -632,7 +632,9 @@ export async function prepareShellProbeFence(): Promise<ShellProbeFenceContext> 
   const snapshot = resolveShellProbeRoots({ env: { ...process.env }, home: homedir(), userDataPath })
   const port = process.platform === "darwin" ? (await ensureEgressPolicyProxy()).port : undefined
   const env = { ...snapshot.env, ...(port === undefined ? {} : sidecarEgressProxyEnv(port)) }
-  const fence = await planProductionFence({ userDataPath, engineStorage: snapshot.engineStorage, standaloneConfigDirectory: snapshot.standaloneConfigDirectory, sidecarEnv: env, egressProxyPort: port, carriedWorkspaces: [], carriedNewPaths: [], engineConfigDirectory: snapshot.roots.engineConfigDirectory, ...(userEnvFile(process.env) ? { envFile: userEnvFile(process.env) } : {}) })
+  // `#1899`: the planner projects the sidecar's package-manager caches into the env it is handed; that projection is the
+  // sidecar's, so the probe context keeps its own copy.
+  const fence = await planProductionFence({ userDataPath, engineStorage: snapshot.engineStorage, standaloneConfigDirectory: snapshot.standaloneConfigDirectory, sidecarEnv: { ...env }, egressProxyPort: port, carriedWorkspaces: [], carriedNewPaths: [], engineConfigDirectory: snapshot.roots.engineConfigDirectory, ...(userEnvFile(process.env) ? { envFile: userEnvFile(process.env) } : {}) })
   return { ...snapshot, env, profile: fence?.profile ?? "" }
 }
 
@@ -676,7 +678,7 @@ export function preferAppEnv(userDataPath: string, probe: ShellProbeFenceContext
           // REQ-098 #301:新鲜异步探测结果同样要剥离会话级控制键(CODEPUPPY_GLOBAL_DIR / OPENCODE_CONFIG_DIR
           // / CODEPUPPY_OPENCODE_HOME…),否则用户 rc 里的显式 export 会在环境冻结后覆盖 process.env,让根漂移
           // 并随 fork 传进 sidecar。此前仅缓存读路径净化,fresh 路径漏网(与冻结快照形成双真源)。
-          const { env: cleanFresh, stripped } = sanitizeCachedShellEnv(fresh)
+          const { env: cleanFresh, stripped } = sanitizeCachedShellEnv(fresh, userDataPath)
           if (stripped.length > 0)
             logger.log(
               `[server] [req301] stripped session-control keys from refreshed shell env: ${stripped.join(", ")}`,

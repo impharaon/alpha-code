@@ -113,7 +113,7 @@ export type AdvisoriesDoc = {
 export type FailureClass = "availability" | "security"
 
 export type ChannelClientDeps = {
-  /** 缺省 = catalogChannelFetch(经 MainCloudHttpClient,`none` 域)。 */
+  /** 缺省 = setCatalogChannelDefaultFetch 装上的传输(main 里是 MainCloudHttpClient 的 `none` 域);没装 = 具名失败。 */
   fetchImpl?: typeof fetch
   /** epoch ms(测试注入;默认 Date.now)。 */
   now?: () => number
@@ -791,14 +791,20 @@ export class FetchFailure extends Error {
 }
 export const failureClassOf = (e: unknown): FailureClass => (e instanceof FetchFailure ? e.reasonClass : "availability")
 
-/**
- * 生产默认传输(#1895 R1 审计 Major 2):经 main 进程唯一的云端发送咽喉 MainCloudHttpClient,`none` 域 —— 结构上不带
- * 任何 authorization,每个请求带 `x-request-id`。不声明幂等:是否重试、失败归哪一类仍由本模块的 FetchFailure 分类决定。
- * 按需引入:main-cloud-http 接 codepuppy-auth / electron,本模块与它的测试不能在加载期就把它们拉起来。
- */
-export const catalogChannelFetch = (async (input: string | URL | Request, init?: RequestInit) => {
-  const { mainCloudHttp } = await import("./main-cloud-http")
-  return mainCloudHttp().send({ tokenDomain: "none" }, input, { ...init, signal: init?.signal ?? undefined })
+// 生产默认传输(#1895 R1 审计 Major 2):main 的合成根(index.ts)在任何刷新之前装上 main-cloud-http 的
+// catalogChannelFetch —— 经 main 进程唯一的云端发送咽喉,`none` 域:每个请求带 `x-request-id`,结构上不带 authorization。
+// 本模块对 main-cloud-http 零引入(静态、动态都没有):它接 codepuppy-auth / electron,而本模块也被发布脚本
+// (release-prep / sync-catalog-snapshot,它们自带 fetchImpl)直接加载。没装就调用 = 具名失败(按 availability
+// 落回已验缓存),不悄悄退回裸 fetch。
+let defaultChannelFetch: typeof fetch | undefined
+export function setCatalogChannelDefaultFetch(fetchImpl: typeof fetch): void {
+  defaultChannelFetch = fetchImpl
+}
+const channelDefaultFetch = ((input: string | URL | Request, init?: RequestInit) => {
+  if (!defaultChannelFetch) {
+    return Promise.reject(new Error("catalog channel transport not installed (setCatalogChannelDefaultFetch); pass fetchImpl outside the main process"))
+  }
+  return defaultChannelFetch(input, init)
 }) as typeof fetch
 
 async function fetchBytes(fetchImpl: typeof fetch, url: string, maxBytes: number): Promise<Buffer> {
@@ -851,7 +857,7 @@ export async function refreshChannelCatalog(
   const verification = (document: string, doc: { sequence: number; expires: string }, body: Buffer, target?: ChannelTarget) =>
     channelVerification(document, { ...doc, ...(target ? { target } : {}) }, body, (deps.now ?? Date.now)())
   const rollback = (candidate: ChannelVerification) => store.read(db => channelRollbackError(db, candidate))
-  const fetchImpl = deps.fetchImpl ?? catalogChannelFetch
+  const fetchImpl = deps.fetchImpl ?? channelDefaultFetch
   const nowMs = (deps.now ?? Date.now)()
   const baseUrl = (deps.baseUrl ?? channelBaseUrl()).replace(/\/+$/, "")
   const builtinKeyB64 = deps.builtinKeyB64 ?? BUILTIN_CATALOG_PUBKEY_B64

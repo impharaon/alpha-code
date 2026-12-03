@@ -238,7 +238,9 @@ built without `name`, both credit windows, `renewsAt` and `daysLeft`.
   the chat archive uploader pins both the token and the identity epoch it read
   when an idle run started, so a queued turn is never sent with another account's
   bearer and the cursor holds instead. The plugin catalog channels
-  (`catalog-channels.ts`) fetch through the same client with `none` by default.
+  (`catalog-channels.ts`) fetch through the same client with `none` by default:
+  `index.ts` installs that transport at load (`setCatalogChannelDefaultFetch`);
+  without it a refresh fails by name instead of falling back to a bare fetch.
   Rejection codes go through `platform-error-code.ts`; logs carry only the
   network layer and code. Calls to the local engine keep their own Basic
   authorization and never pass through it.

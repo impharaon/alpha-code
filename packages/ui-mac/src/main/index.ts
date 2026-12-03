@@ -137,13 +137,18 @@ import { enableProxy, applyAuthEnv, ensureFreshToken, getAuthRenewalTiming, getA
 import { resetWalletSession } from "./wallet-window"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
 import { createChatArchiveUploader } from "./chat-archive-uploader"
-import { archiveFetch, archiveSend } from "./main-cloud-http"
+import { archiveFetch, archiveSend, catalogChannelFetch } from "./main-cloud-http"
+import { setCatalogChannelDefaultFetch } from "./catalog-channels"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
 import { registerModerationIpcHandlers } from "./moderation-ipc"
 import { errorOutcome, initStartupTimeline, markStartupTimeline } from "./startup-timeline"
 import { awaitBootRenewalGrace, createAuthRenewalScheduler } from "./auth-renewal"
 import { createSidecarRespawnReadiness, armRespawnGenerationTerminal, createSidecarRespawnQueue, planUnhealthyForkRetry, type SidecarRespawnTrigger, createDeferredRespawn } from "./sidecar-lifecycle"
 import { armBootGenerationTerminal, createSidecarGenerationState, type SidecarGenerationState } from "./sidecar-generation"
+
+// #1895 R1:插件目录的默认传输经 MainCloudHttpClient(`none` 域)。装在模块求值时 —— 早于任何 refreshRemoteCatalog
+// (启动预热、定制中心各 IPC);catalog-channels 不引入 main-cloud-http,没装就具名失败。
+setCatalogChannelDefaultFetch(catalogChannelFetch)
 
 // Electron 应用名 = macOS 钥匙串 safeStorage 条目名的来源(`<应用名> Safe Storage` / `<应用名> Key`)。
 // 存量条目由 keychain-name-migration.ts 从旧名改到这里的名字(#1571);dev 不迁移。

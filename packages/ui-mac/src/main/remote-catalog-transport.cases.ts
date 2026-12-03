@@ -2,8 +2,11 @@
 // 唯一的云端发送咽喉 MainCloudHttpClient,`none` 域 —— 每个请求带 `x-request-id`,结构上不带任何 authorization
 // (即使此刻登录着、平台令牌与存档令牌都在)。
 //
-// 子进程运行(subprocess-cases.test.ts spawn):默认传输按需引入 main-cloud-http,它接 codepuppy-auth / logging /
-// 契约健康面(都引入 electron),这里只 mock 到能 import 为止。目录文档取随包签名快照(真生产者产物),不手写替身。
+// 生产接线:index.ts 在模块求值时调 `setCatalogChannelDefaultFetch(catalogChannelFetch)`;本文件装的是同一个
+// catalogChannelFetch(catalog-channels 自己不引入 main-cloud-http,所以它在 Node 构建入口与发布脚本里不拖进 electron)。
+// 子进程运行(subprocess-cases.test.ts spawn):main-cloud-http 接 codepuppy-auth / logging / 契约健康面(都引入
+// electron),这里只 mock 到能 import 为止。目录文档取随包签名快照(真生产者产物),不手写替身。
+// 用例按文件顺序跑:第一条在装传输之前。
 import { afterEach, beforeEach, expect, mock, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -28,7 +31,8 @@ mock.module("./codepuppy-auth", () => ({
 }))
 
 const signedSnapshot = (await import("../../resources/catalog-v2/snapshot.json")).default
-const { channelBaseUrl } = await import("./catalog-channels")
+const { channelBaseUrl, setCatalogChannelDefaultFetch } = await import("./catalog-channels")
+const { catalogChannelFetch } = await import("./main-cloud-http")
 type Snapshot = import("./catalog-channels").SignedCatalogSnapshot
 type ChannelDoc = import("./catalog-channels").ChannelDoc
 const { refreshRemoteCatalog } = await import("./remote-catalog")
@@ -74,7 +78,24 @@ afterEach(() => {
   globalThis.fetch = realFetch
 })
 
-test("#1895 R1:不注入 fetchImpl 时目录经 MainCloudHttpClient 的 none 域 —— 每个请求带 x-request-id,一个 authorization 都不带", async () => {
+test("#1895 R1:没装默认传输就刷新 ⇒ 具名失败、一个目录请求都不发,落回已验的随包快照(不悄悄退回裸 fetch)", async () => {
+  const producer = producerRoutes()
+  globalThis.fetch = producer.serve
+  const loud: string[] = []
+  const realError = console.error
+  console.error = (...args: unknown[]) => loud.push(args.map(String).join(" "))
+  try {
+    const result = await refreshRemoteCatalog(directory, "stable", { store: ledger.store, now: () => NOW })
+    expect(result.source).not.toBe("remote")
+  } finally {
+    console.error = realError
+  }
+  expect(producer.seen).toEqual([])
+  expect(loud.some((line) => line.includes("catalog channel transport not installed"))).toBe(true)
+})
+
+test("#1895 R1:装上生产传输后,不注入 fetchImpl 的目录经 MainCloudHttpClient 的 none 域 —— 每个请求带 x-request-id,一个 authorization 都不带", async () => {
+  setCatalogChannelDefaultFetch(catalogChannelFetch)
   const producer = producerRoutes()
   globalThis.fetch = producer.serve
   const result = await refreshRemoteCatalog(directory, "stable", { store: ledger.store, now: () => NOW })

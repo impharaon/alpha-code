@@ -38,3 +38,8 @@ export const archiveSend = (url: string, init: RequestInit, pin: { token: string
     ...init,
     signal: init.signal ?? undefined,
   })
+
+/** 插件目录(catalog-channels)的生产传输:`none` 域 —— 带 `x-request-id`、结构上不带 authorization(#1895 R1)。
+ *  index.ts 的合成根经 setCatalogChannelDefaultFetch 装上;catalog-channels 自己不引入本模块。 */
+export const catalogChannelFetch = ((input: string | URL | Request, init?: RequestInit) =>
+  mainCloudHttp().send({ tokenDomain: "none" }, input, { ...init, signal: init?.signal ?? undefined })) as typeof fetch

@@ -32,7 +32,7 @@ import { dict as enDict } from "../src/renderer/i18n/en"
 // `#1374`:共享 `window.api` 桩。它只 import 类型,运行期零依赖 —— 与上面两份 dict 同理,
 // 静态 import 不会把 solid-js 拖到 `mock.module` 之前。
 import { installPreloadStub } from "./preload-stub"
-import { effectiveCatalogFixture } from "./effective-catalog.fixture"
+import { V3_PRODUCER_CATALOG, effectiveCatalogFixture } from "./effective-catalog.fixture"
 // ⚠️ `../src/renderer/i18n`(index)**不能**静态 import:它在模块求值期就 import 了 "solid-js",
 // 而 ESM 静态 import 早于下面的 `mock.module("solid-js", …)` —— 于是整个文件拿到 Solid 的
 // **server** 构建,45 条用例一起挂在 `getNextContextId cannot be used under non-hydrating context`。
@@ -3913,26 +3913,10 @@ describe("CodePuppyComposer 生产 combobox 无障碍绑定", () => {
 // 整行可见文本的完整拼接、`aria-label` 的完整值。多一个元素、多一个字符都不等。
 describe("#679 生产 picker 呈现平台双倍数 / 不可用两态", () => {
   const BASIS = "deepseek-v4-flash"
-  /** 平台真实倍数(与 producer fixture 一致,2026-11-26 随钉版换到现役一代)。 */
-  const REMOTE_PRICING: Record<string, { input: number; output: number }> = {
-    "deepseek-v4-flash": { input: 1, output: 1 },
-    "deepseek-v4-pro": { input: 4.4, output: 3.3 },
-    "glm-5.3": { input: 4.7, output: 3.7 },
-    "glm-5.3-flashx": { input: 1.2, output: 1 },
-    "qwen4-max": { input: 4.8, output: 3.6 },
-    "qwen3.7-plus": { input: 1.1, output: 1.1 },
-    "gpt-6-luna": { input: 0.7, output: 0.6 },
-    "gpt-6.1-terra": { input: 6.7, output: 6.3 },
-    "gpt-6.2-sol": { input: 13.3, output: 12.5 },
-    "gpt-6.2-astra": { input: 53.3, output: 50 },
-    "claude-haiku-5.5": { input: 1.7, output: 2.1 },
-    "claude-sonnet-5.5": { input: 6.7, output: 8.3 },
-    "claude-opus-5.5": { input: 13.3, output: 16.7 },
-    "claude-fable-5.2": { input: 26.7, output: 33.3 },
-    "minimax-m3.1-flash": { input: 0.5, output: 0.5 },
-    "minimax-m3": { input: 2, output: 2 },
-    "kimi-k3.1-pro": { input: 0.8, output: 7 },
-  }
+  /** 平台真实倍数:取自上游 V3 producer fixture 的 `pricing_multiplier`(钉版前移时随上游字节一起变,不另抄一份)。 */
+  const REMOTE_PRICING: Record<string, { input: number; output: number }> = Object.fromEntries(
+    V3_PRODUCER_CATALOG.data.map((row) => [row.id, row.pricing_multiplier] as const),
+  )
   /** 有效 V2/LKG 的目录视图(= getEffectiveCatalog 在 live 时返回的形状)。 */
   const pricedCatalog = {
     ...catalog,

@@ -736,7 +736,7 @@ describe("spawnLocalServer", () => {
       writeCatalogSnapshot(userDataPath, {
         fetchedAt: "2026-10-30T00:00:00Z",
         pricingBasisModelId: "deepseek-v4-flash",
-        models: [{ id: "deepseek-v4-flash", pricing: { input: 1, output: 1 }, display: { name: "DeepSeek V4 Flash", brand: "deepseek" } }],
+        models: [{ id: "deepseek-v4-flash", pricing: { input: 1, output: 1 }, display: { name: "DeepSeek V4 Flash", brand: "deepseek" }, limits: { context: 1_048_576, output: 384_000 }, imageInput: false }], // `#1896`:V4 形状(带 limits / imageInput),否则快照判无效
       })
       expect(requestCatalogRefresh("boot")).toBeUndefined()
       expect(catalogRequests.some((url) => url.endsWith("/v1/models"))).toBe(true) // 目录请求已发出且挂着

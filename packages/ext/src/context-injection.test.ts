@@ -180,13 +180,19 @@ describe("② alpha 注册的每个载上下文通路都有咽喉", () => {
     expect(ctx).toEqual(THROATED)
     // 四条请求钩子挂的是**同一个**回调对象:下面 ③b / ③h 在四条钩子上逐一过真宿主,这里再钉住它们不会各自漂移。
     // context 另有 policy、联网 notice、包 Invocation、package hooks、MCP 别名、包语言服务预览诊断与包输出样式回调;共用的请求组装器恰好出现一次。
+    // 输出预算(`#1896`,output-budget.ts)是四条钩子共用的第二个回调:它不写上下文,只按估算输入调 maxTokens,必须排在
+    // 预览诊断与输出样式之后(它们往 context 的 system 里追加文字),所以单独登记 —— 在 context 上恰好排在 MCP 别名之前。
     const [context, ...rest] = REQUEST_HOOKS.map((name) => recorded.hooks[`session.${name}`] ?? [])
-    expect(context).toHaveLength(8)
-    const assemble = rest[0]![0]!
+    expect(context).toHaveLength(9)
+    const [assemble, fitOutput] = rest[0]!
     expect(context!.filter(callback => callback === assemble)).toHaveLength(1)
+    expect(context!.filter(callback => callback === fitOutput)).toHaveLength(1)
+    expect(context!.at(-2)).toBe(fitOutput)
+    expect(context!.indexOf(fitOutput!)).toBeGreaterThan(context!.indexOf(assemble!))
     for (const other of rest) {
-      expect(other).toHaveLength(1)
+      expect(other).toHaveLength(2)
       expect(other[0]).toBe(assemble)
+      expect(other[1]).toBe(fitOutput)
     }
   })
 })

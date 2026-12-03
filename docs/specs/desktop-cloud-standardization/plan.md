@@ -329,3 +329,80 @@ last_reviewed: 2026-12-03
 
 - 把 `models-catalog-v2.wiring.cases.ts` 中 `#1500` 的真实计时用例拆到场景层，让 ADR-039 §4 的 IPC 入口闸进入 PR 层。
 - `platform-output-cap.ts` 只剩 `isPlatformProvider`，可并入 `platform-credential-header.ts` 后删文件（改名会触及 `old-name-exceptions.tsv`）。
+
+## #1898 三面代理、四市场中继、签名目录推进与模型目录热更新
+
+- 依据：
+  - [alpha-code#1898](https://github.com/impharaon/alpha-code/issues/1898)，本次派单所附更新正文 `child-4a-v2.md`；实施起点 `alpha-code@f80be5b8fbe59589d5518dc7b318caf0aa2379ce`。
+  - [规格 v2 @ a429b7056b48f7c994e50892e93529cecd4d02a4](https://github.com/impharaon/alpha-work/blob/a429b7056b48f7c994e50892e93529cecd4d02a4/docs/specs/desktop-cloud-standardization/spec.md) 的 AC-04、AC-06、AC-07。
+  - [设计 @ 同一提交](https://github.com/impharaon/alpha-work/blob/a429b7056b48f7c994e50892e93529cecd4d02a4/docs/specs/desktop-cloud-standardization/design.md)：§4「数据」D-15、事件/配置第 10–11 项，§5 第 5、7–10 项，§6，§8 Wave E，§10 D-09（D-06..D-10 合并行）、D-13、D-14、D-15。合同与裁决以这些链接为准，本节只排落点、提交与证据。
+  - [ADR-039](../../../.claude/rules/adrs/ADR-039-model-catalog-v2-hard-cut.md) 及其 #1896 修订；架构约束 `docs/architecture/constraints.md` K2（判定、投影与持久化各复用现有属主）。
+- 核对：待编排器核对本 PLAN 提交；实施首个提交从续派 brief 的 `Phase:` 行填写计划提交、核对者/模型与结论，本轮不自填“通过”。
+
+三单元顺序提交，不拆并行实现。目标实施预算合计约 15–25 分钟（单元 1：6–10，单元 2：5–8，单元 3：4–7）；下表为代码核实后的范围，约 12–15 个主改文件，另有启动协议、preload 与选择器等小范围接线，预计共 19 个运行文件，测试复用既有宿主。达到时间或规模上限两倍时按派单返回实证与缺口，不扩成架构重做。
+
+本 PLAN 只追加本节，不改其他切片或文档元数据。实施不触碰 #1897 的 `packages/ext/src/*`、`packages/schema/src/*`、`codepuppy-auth.ts`、`cloud-ipc.ts`、`codepuppy-config-injection.ts`、`network-egress-derived.ts`、`hub-view.ts`、`extension-hub.tsx`、`alpha-platform.lock.json`、`first-party-plugins.lock.json`；`index.ts` 只做代理刷新、目录订阅及反馈注册。显式登出/换号的 `respawnSidecar("identity-change")` 保留。不做平台种子、旧缓存迁移、新依赖、窗口刷新或发布操作。
+
+### 改动
+
+路径相对 `packages/ui-mac/src/`；“复用”行是实读入口，不预设修改。
+
+| 文件 | 改什么 |
+| --- | --- |
+| `main/network-egress-upstream.ts` | 单元 1：作为 main 内上游代理判定的唯一属主，落实设计第 10 项的 `UpstreamProxyDecision`、`upstreamProxyDecision()` 与 `egressProxyEnvFor(origins)`；按 env/system/direct 刷新隔离 Session 的 `setProxy`，不再把首次 `mode: "system"` 永久缓存。复用 `parseEgressRoutes`，不复制 Chromium token 解析。 |
+| `main/main-cloud-http.ts` | 单元 1：装配可刷新传输，env 用可替换的环境代理 dispatcher，其他决策用 Electron `net.fetch`；现有客户端闭包每次取当前传输。保留凭据域、401/身份仲裁与错误分类，提供同一传输给非认证下载；`catalogChannelFetch` 经现有 `setCatalogChannelDefaultFetch` 注入。 |
+| `main/server.ts`、`main/sidecar-protocol.ts` | 单元 1：启动消息携带 main 解析的 `EgressProxyEnvV1`，同一控制通道传后续更新并做解析；在 `preferAppEnv` 的缓存应用、异步 fresh 应用完成后通知重算（它现在返回 void，不能仅在调用后立刻再算一次）。更新现存 sidecar 与后续 spawn 的值；不等待远端请求、不重启进程。 |
+| `main/sidecar.ts`、`main/execution-host.ts` | 单元 1：接收启动/更新的代理环境，豁免执行在每次 spawn 消费最新值，替代一次捕获的 `originalProxyEnvironment`。sidecar 只消费数据，绝不 import Electron `session` 或自行 `resolveProxy`；受围栏流量继续走本机策略代理。 |
+| `main/package-manager-execution.ts` | 单元 1：main 内受管下载在启动子进程前直接调用 `egressProxyEnvFor`，使用实际目标源与设计规定的主要下载源次序；不再冻结 generation 初建时的用户代理。 |
+| `main/pinned-files.ts`、`main/packages-store/catalog.ts` | 单元 1：默认生产传输取统一代理决策，保留已有 DI。pinned 文件的每个实际 URL 在 system 下经 `resolveProxy(url)`，保留 `redirect: "manual"`、目标白名单、Range 与哈希校验；包 ZIP 保留 `redirect: "error"` 与完整性校验。 |
+| `main/plugin-sources.ts` | 单元 1 接统一 main 传输；单元 2 把四市场检索、详情与安装归档接入同一有界中继回退。复用 `CODEPUPPY_GITHUB_RELAY_HOST` 和现有超时/失败类型，npm tarball 先验源再改写，不放宽归档 integrity。 |
+| `main/remote-catalog.ts`、`main/catalog-channels.ts` | 单元 2：移除 `:133,166` 的 stable 假定，已有合法旧 LKG 也要比较随包候选；按实参 channel 复用整组验签、R13 与 DB 防回滚判据。整组校验后先原子落 payload/状态，再提交整组高水位；复跑收敛。保留其他通道状态与全部已装包记录，不另造签名或 sequence 判定器。 |
+| `main/index.ts` | 单元 1 接代理重算；单元 3 接 `onDownloadedCatalogChanged` 的本机应用与通知、注册反馈 IPC，退出时退订。沿用当前 sidecar generation，不为目录变化递增或进入 respawn 队列。 |
+| `main/models-ipc.ts`、`main/ext-ipc.ts` | 单元 3：在 models IPC 属主封装已应用目录通知；复用 `pinAppliedCatalog(userData, generation)` 原子写后广播 `models-catalog`，读取仍走 `getEffectiveCatalog`。ext-ipc 仅给组合根暴露既有 ReloadCoordinator 的请求入口，发 global、空 items、非 force、非 connectorChange 的目录重载请求，交现有 ext ReloadScheduler 等待空闲；不新建 coordinator，也不直调引擎 reload。 |
+| `preload/index.ts`、`preload/types.ts`、`renderer/codepuppy-ui/codepuppy-composer.tsx` | 单元 3：增加目录变化订阅/退订，选择器重读已应用视图；不重挂窗口、不清空在途对话状态。preload 同时暴露反馈提交方法，renderer 不持 token、不直连 web；不新增反馈页面。 |
+| `main/feedback-ipc.ts`（新） | 单元 3：窄 IPC 提交入口，经 `MainCloudHttpClient` 向 EndpointRouter 的 web 域 `POST /api/feedback`，请求/响应沿用该端点合同；返回既有错误表达，不加后台循环重试，不把导出日志变成自动上传。 |
+| 复用：`main/sidecar-env.ts:290`、`main/catalog-refresher.ts:50`、`main/codepuppy-models.ts:87,146`、`main/codepuppy-live-allowlist.ts:215`、`main/engine-explicit-config.ts:86,190`、`main/reload-coordinator.ts` | 分别复用 `SIDECAR_EGRESS_NO_PROXY`、下载变化订阅、已应用目录投影、原子应用写入、配置重建与现有 reload 请求链。现有 `syncExplicitConfig` 已按应用目录重建 provider 配置；先用证明 H1 验证这条链，不预先重写这些属主。 |
+| 既有测试文件 | 按下表补最小行为用例，旧 stable-only、下载≠应用以及源站独占 URL 断言在同提交更新。`main/endpoint-route.engine.cases.ts:274` 只改 E1 失败记录的真实 host 断言；它属 scenario，不扩大到 E1–E6 全组运行。新增反馈模块可有同名测试；不建票号测试文件。 |
+
+### 顺序
+
+1. **单元 1 — `feat(desktop): unify live proxy inheritance (#1898)`，AC-06 / D-13。** 先在旧实现上让 P1–P3 的相关用例变红，再落 `env > system > direct` 判定与传输、启动协议/更新消息、两个执行面、下载默认传输与 `preferAppEnv` 回调。env 时隔离 Session 使用 `proxyRules: "http=...;https=..."` 与 `proxyBypassRules: "<local>,127.0.0.1,localhost,[::1]"`；system/direct 分别设对应 mode。目标源在 main 以 `session.defaultSession.resolveProxy` 解析，子进程的两种 NO_PROXY 恒消费既有回环常量，清掉旧决策残留代理键。保留 net.fetch 的 `credentials: "omit"`、调用方 redirect、signal、SSE 流和自定义头。提交前只跑 P1–P3 所在相关文件一次及 ui-mac `bun typecheck`；检查点是三面得到同一决策且异步环境刷新后无需 respawn 即改变后续请求。
+2. **单元 2 — `fix(desktop): advance coherent catalogs and relay marketplaces (#1898)`，AC-06 / D-14、AC-07 / D-15。** 接单元 1 的传输，先让 M1、C1–C2 的回归用例变红。Claude/Codex 既有 `/raw/` 清单与两家 allowlisted repo 的 `/codeload/<owner>/<repo>/tar.gz/<ref>` 安装归档都经中继；OpenCode 的 `/npmjs/-/v1/search?...`、包元数据与已校验 `registry.npmjs.org` 的 `dist.tarball` 改写到 `/npmjs/...`；官方 MCP 走 `/mcp-registry/v0.1/...`，路径保留 `%2F`、查询保留既有白名单参数。每个请求最多中继一次（10s）→ 源站一次，429/超时/5xx 回退，两侧均失败沿用可观察错误与显式重试；第三方非白名单 GitHub 仓库直取源站。随后修随包候选推进：先比较当前通道完整五元组与持久高水位，任何成员倒退/同序换摘要/钉合失败整组不动；成功写文件后才记 DB，中断后重跑补齐高水位且不重装/清空 packages。同步 E1 host 断言。提交前完整运行 `plugin-sources.test.ts`、`remote-catalog.test.ts`、`catalog-channels.test.ts` 各一次与 ui-mac typecheck；E1 实引擎证据归夜间/Wave F。
+3. **单元 3 — `feat(desktop): hot apply model catalogs and submit feedback (#1898)`，AC-04 / D-09。** 先落实 H1–H3/F1 的失败证据。订阅下载变化后复用原子 pin，成功才广播；经现有配置重建与 ReloadCoordinator → ReloadScheduler 发非强制重载，空闲前不触发 location reload，同账号续期不 respawn。preload/选择器接事件并可退订，反馈经 web 域的客户端与 main IPC 注册。提交前跑 `reload-coordinator.test.ts`、`engine-explicit-config.test.ts`、反馈模块测试及选择器既有 component 宿主的相关文件一次，并跑 ui-mac typecheck；保留原子写失败时不广播的断言。首个实施提交已填本节核对；每个单元有自己可回看的 commit，不等最后一次集中提交。
+
+实施迭代只跑正在改的具名用例；单元末跑该行为文件一次；全片返回前按 literal import、mock 的被改导出与枚举断言检索更广直接消费者，只跑尚未覆盖的相关集一次，并执行 `affected-tests --list` 回报 scope 行。`.cases.ts` 经既有宿主按名选中，宿主条数只随实际用例增减同步；不为这些用例改全局 setup 或扩大所有 PR 的选择范围。真实计时、真实引擎与完整在途会话证据均属 scenario/一次性验收，不塞进 PR 层；除后续 brief 另指名，不在 lane 运行。推送守卫与 PR gate 由后续 ship 负责，本轮与实施 lane 均不跑整包、全门或 `scripts/codepuppy-check.sh`。
+
+### 风险
+
+1. **进程边界或旧代理残留。** `network-egress-upstream` 的 Session 实际在 main，`execution-host` 在 sidecar；只传可序列化环境并在更新时替换旧值，防止把策略代理地址当用户代理、或把 main 的 Electron import 带入 sidecar。P1/P2 同时看新子进程与已有进程收到的更新。
+2. **启动时序。** `preferAppEnv` 缓存命中后仍会后台 apply fresh；只刷新 index 同步调用点会漏掉第二次。P2 必须覆盖“fork 后 fresh 才到”，并观察无需第二次 fork 的后续流量。PAC 不同目标的具体环境选择沿设计第 10 项，main 请求继续逐 URL 解析。
+3. **半写导致目录永久拒绝。** 只删除 stable 条件不够；先提交 DB 会让重跑拒绝尚未写成功的文件。C2 在文件写前与文件写后/DB 提交前分别注入失败，重开同一 store 复跑，检查已装包与高水位，不靠删库恢复。
+4. **下载通知不等于安全重载。** 原子应用、前端刷新、配置重建、空闲 reload 要走同一条已查明链；强制 reload 或 connectorChange 会打断会话/触发重启。H1/H2 检查忙时零 reload、空闲一次 reload、当前请求前缀字节不变与后续回合新目录生效。不修改 #1897 正在接的身份/云能力链。
+5. **离线目录与平台计价混淆。** 签名扩展目录的随包 snapshot 可以推进；平台 V4 计价目录不能随包。#1896 已实现缺 `limits` 的 V3 cache 失效；这里继承 ADR-039 修订后的平台空段/静态无计价退化与 BYOK 随包目录，不重复实现 cache validator，不改 `limit.context <= 0` 或技能索引。
+6. **跨仓证据。** 本地测试能证明 URL/回退次数、整组校验和 IPC 接线，不能声称香港中继已部署或大陆真实网络已畅通；Wave F 消费中继部署与 web `sequence >= 2` 发布结果后补探针。本计划不修改上游配置、快照签名或锁文件。
+
+### 证明
+
+以下是 IMPLEMENT/验收阶段的检查，PLAN 不运行测试、不声称 AC 已通过。测试名中的 P/M/C/H/F 是本表证据坐标，不进入新增文件名或 describe 标题。
+
+| AC | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-06 · P1 三面决策 | `main/network-egress-upstream.test.ts`、`main/package-manager-execution.test.ts`：env/system/direct、HTTPS/HTTP、回环、PAC 多源选择；观察 Session setProxy/resolveProxy 参数和真实受管子进程环境。复用本文件已有 CONNECT peer 样本 | integration：受影响 PR、夜间；单元 1 末 | 固定 system 时 env 覆盖无效；下载器只还原旧 env 时 system 代理缺席；残留变量/NO_PROXY 错误让回环错误走代理。 |
+| AC-06 · P2 启动与推送 | `main/server.test.ts` 既有 FakeChild/startCalls 与 shell-cache 用例：缓存先应用，fork 后异步 fresh 到达；检查启动命令与同一 child 后续更新、豁免执行读新值，fork 次数不增加 | integration：受影响 PR、夜间；单元 1 末；副作用测试保持现有隔离方式 | 只在 index 启动时计算会缺第二条更新；execution-host 捕获旧对象会生成旧代理环境；sidecar 调 Electron 会在其运行环境失败。 |
+| AC-06 · P3 main 传输语义 | `main/main-cloud-http-client.test.ts`、`main/pinned-files.test.ts`，以及 `remote-catalog-transport.cases.ts` 的 `subprocess-cases.test.ts` 具名宿主：刷新前后请求切换传输，headers/signal/流/redirect 不丢；pinned 手工处理允许的跳转 | integration：受影响 PR、夜间；单元 1 末 | dispatcher 固化时第二次请求仍走旧代理；net.fetch 适配破坏 body 流/取消或把 manual 改掉会直接违反响应/下载断言。 |
+| AC-06 · M1 四市场检索与安装 | `main/plugin-sources.test.ts`：复用 `test-fixtures/plugin-helper/` 的 Claude/Codex 实录清单与归档、`registry/github-registry-{search,version}.json`、`opencode/npm/{search,metadata}.json` 与 `package.tgz`/`provenance.json`；中继 200 不取源站，429/5xx/受控 abort 后恰好一次 origin，两侧失败可重试；保留 `%2F`/query，非白名单 GitHub 直取原址，伪 tarball origin 在请求前拒绝 | integration：受影响 PR、夜间；单元 2 末；10s 用受控时钟/abort，不常驻实等 | 任一市场遗漏改写会缺预期 relay URL；丢转义/查询会错记录；原 get 的限流等待若留下会多次请求而非一次回退。 |
+| AC-06 · E1 路由证据 | `main/endpoint-route.engine.cases.ts` E1：断言生产 `egress.connect` 失败事件真实记录的 host，保留原路由切换行为与耗时界限 | scenario：`endpoint-route.engine.scenario.test.ts` 夜间；Wave F 可按名一次性记录 E1，不在本轮运行 E1–E6 | host 指错时找不到那条真实失败事件，不能用宽泛删断言伪绿。 |
+| AC-07 · C1 激活通道/整组单调 | `main/remote-catalog.test.ts`、`main/catalog-channels.test.ts`：从随包 `resources/catalog-v2/snapshot.json`、`test-fixtures/catalog-v2/producer.json` 与既有 alpha-web testvectors 构造版本场景；stable/preview/dev 各自测试 sequence 1→较新合法组，已有有效缓存亦推进；一成员倒退、同序换摘要或 R13 不匹配整组不写，无该通道的 bundle 不借用 stable | integration：受影响 PR、夜间；单元 2 末；签名测试沿用既有测试签名器与真实格式样本 | stable 硬编码会令 preview/dev 不推进；只看“缓存存在”会卡在 1；逐文档采纳或仅验签会让坏组改变字节/高水位。 |
+| AC-07 · C2 崩溃收敛与包保留 | 同 `remote-catalog.test.ts`：用既有 package-store fixture 安装真实 producer 包；在原子状态写失败、状态已写但 DB 失败两处截断，重开再跑同一候选；比较 packages 表记录与已装文件、最终高水位与有效目录 | integration：受影响 PR、夜间；单元 2 末 | DB 先写会在重跑时丢 LKG；文件失败却记高水位、或删库重建，会在失败中间态或已装包比对处失败。 |
+| AC-04 · H1 本机热应用链 | `main/reload-coordinator.test.ts`、`main/engine-explicit-config.test.ts`：驱动下载变化订阅→真临时目录 pin→通知→非 force reload 请求；重建 provider 配置读新平台/BYOK 行；pin 写失败不广播、不排 reload。复用 #1896 的 V4 consumer fixture 与随包 ByokCatalogV2 | integration：受影响 PR、夜间；单元 3 末；跨模块验证复用本文件已有真实 ReloadScheduler 组合 | 少订阅仍读旧应用文件；只通知 picker 不重建配置则引擎配置仍旧；force/connectorChange 设置错误会被请求参数与重启计数拦下。 |
+| AC-04 · H2 选择器与在途回合 | `renderer/codepuppy-ui/codepuppy-composer-model.component.test.ts` 的既有 component harness 验证通知后重读、退订与保留当前选择；Wave F 在运行中的 Electron 应用记录一次生产入口验收（命令/操作与输出入 PR 证据）：忙时更新平台/BYOK，当前 turn 前缀不变，空闲后下一回合读新目录，sidecar PID/generation、窗口 reload 次数不变；不把这次测量新增为常驻 IPC 单测 | component integration：受影响 PR、夜间；真实在途回合 scenario：夜间/Wave F，后续 brief 指名才在 lane 运行 | 只广播没有订阅时旧模型仍在；中途强制 reload 会中断/改变前缀；用 respawn 代替 reload 会改变 PID/generation 或刷新窗口。 |
+| AC-04 · H3 身份隔离保持 | 复用 `subprocess-cases.test.ts` 中 `credential-hot-apply.cases.ts`、`codepuppy-auth.cases.ts` 的具名既有用例；只读核对 `codepuppy-auth.ts` 的 identity-change 调用仍在，纯续期不进入目录/身份 respawn | integration：最终相关集一次；完整身份在途验收归 Wave F | 去掉 identity-change 会使旧身份交付未中止；把目录变化挂进身份路径会让纯目录/续期增加 fork。 |
+| AC-04 · F1 反馈 IPC | `main/feedback-ipc.test.ts`（新增模块的同名宿主）：经注册的 handler 提交，观察 web 域 `/api/feedback` 的 POST/body 与客户端 request-id，响应/网络错误透传；以端点真实样例作请求/响应夹具。`main/ipc-channel-binding-census.test.ts` 核对 preload/main 配对 | integration：受影响 PR、夜间；单元 3 末；端点实发探针归 Wave F | 漏注册/错走 platform 域/renderer 直发或未接客户端，实际 handler 请求与错误断言失败。 |
+| AC-07 · 已交付前提保持 | 复用 `codepuppy-platform-catalog.cases.ts` 的旧 V3 cache 拒绝与 BYOK 离线行为（经 `subprocess-cases.test.ts` 按名运行），检查本 diff 无平台计价 seed、无 packages.db 删除；技能保护继承 Phase 0 `limit.context <= 0` 闸，不另写第二套 | integration：最终相关集一次；diff 检查为一次性证据 | 放回 V3 LKG 会让平台段出现缺 limits 行；添加静态计价或删库无法通过数据与范围核对。 |
+
+文档证据仅为本节人工核实、链接/路径存在性、`git diff --check` 与只读文档合同检查；不写标题/措辞测试。测试依赖使用字面 import/fixture 路径，只有实际新增动态读盘才补对应 `.gate-tests` reads，不能改为全树扫描。Wave F 再核真实系统代理/仅环境代理下的登录、清单、SSE，以及香港中继/源站至少一侧可达的四市场检索安装和两侧失败提示；这不是本轮 PLAN 的已完成证据。
+
+### 偏离记录
+
+1. 2026-12-03 · PLAN · **必要接线文件明确列出。** 派单的约 12–15 文件估算未完整计入 `server.ts`、`sidecar-protocol.ts`（启动/控制消息）、`ext-ipc.ts`（复用现有 reload 请求方）及 `preload/index.ts`、`preload/types.ts`、`renderer/codepuppy-ui/codepuppy-composer.tsx`（通知的真实消费者）；表中逐项列明，预计运行文件约 19 个。它们是同调用链的最小接线，不扩大到 #1897 排除文件。`sidecar-env.ts`、`catalog-refresher.ts`、`codepuppy-models.ts` 与 `codepuppy-live-allowlist.ts` 优先原样复用。
+2. 2026-12-03 · PLAN · **场景证据不混入轻量实施测试。** E1–E6 的当前入口是 scenario 宿主；catalog refresher/IPC wiring 同样已有 scenario 宿主。只安排必要断言同步与夜间/Wave F 证据，不承诺在 15–25 分钟 lane 内跑完整实引擎/真实计时集。本轮不跑测试套件，后续 ship 再执行 PR 门与推送守卫。

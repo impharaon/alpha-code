@@ -870,7 +870,6 @@ packages/ui-mac/src/main/cloud-run-tracker.ts	alpha-code	2	external-anchor	GitHu
 packages/ui-mac/src/main/cloud-schedule-config.ts	alpha-platform	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/cloud-web-search.ts	cloud_cloud_web_search	1	historical	#1568 已改掉的旧模型可见名 / 注册常量,这里是描述旧名的历史说明
 packages/ui-mac/src/main/cloud-web-search.ts	alpha-code	5	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/main/codepuppy-account-request.ts	alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-account.ts	alpha-platform	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-account.ts	alpha-web	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-artifact-download.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -1208,3 +1207,4 @@ packages/ui-mac/scripts/release-version.ts	alpha-platform	1	external-anchor	GitH
 docs/design/current/conversation-timeline/components.md	alpha-work	2	external-anchor	GitHub 仓库名 alpha-work(#1886 设计稿的出处指向协调仓的 frames/spec 路径),外部仓库标识,owner D3 未裁,不改
 docs/design/current/customization-center/components.md	alpha-work	2	external-anchor	GitHub 仓库名 alpha-work(#1886 设计稿的出处指向协调仓的 frames/spec 路径),外部仓库标识,owner D3 未裁,不改
 docs/design/current/session-workspace/components.md	alpha-work	2	external-anchor	GitHub 仓库名 alpha-work(#1886 设计稿的出处指向协调仓的 frames/spec 路径),外部仓库标识,owner D3 未裁,不改
+packages/codepuppy-contracts-consumer/src/pipelines.ts	../vendor/alpha-platform/contracts/v1/cloud-pipeline-registry.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改

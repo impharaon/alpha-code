@@ -137,6 +137,7 @@ import { enableProxy, applyAuthEnv, ensureFreshToken, getAuthRenewalTiming, getA
 import { resetWalletSession } from "./wallet-window"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
 import { createChatArchiveUploader } from "./chat-archive-uploader"
+import { archiveFetch } from "./main-cloud-http"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
 import { registerModerationIpcHandlers } from "./moderation-ipc"
 import { errorOutcome, initStartupTimeline, markStartupTimeline } from "./startup-timeline"
@@ -1137,6 +1138,8 @@ const main = Effect.gen(function* () {
     awaitServer: () => Effect.runPromise(Deferred.await(serverReady)),
     webBase: () => resolveEndpoints().web,
     token: () => getArchiveAccessToken(),
+    // #1895:发往 web 的存档 POST 经 MainCloudHttpClient;本机引擎的读取仍是裸 fetch(Basic 认证)。
+    webFetch: archiveFetch,
     cursor: openChatArchiveCursor({
       userDataPath: app.getPath("userData"),
       // 换账号即把 enabled_at 重铸成「当下」:owner 的「不回填」按账号各算一次,否则 A 登出后
@@ -1156,6 +1159,7 @@ const main = Effect.gen(function* () {
   initModerationKeywords({
     webBase: () => resolveEndpoints().web,
     token: () => getArchiveAccessToken(),
+    fetch: archiveFetch,
     log: {
       info: (message, meta) => logger.info(message, meta),
       warn: (message, meta) => logger.warn(message, meta),

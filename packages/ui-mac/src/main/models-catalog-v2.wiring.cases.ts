@@ -83,10 +83,18 @@ mock.module("./codepuppy-endpoints", () => ({
   resolveEndpoints: () => ({ platform: endpoint }),
 }))
 // `#1557`:models-ipc 现在也挂手动刷新入口(catalog-refresher),它在模块装载时就绑定 isStoredTokenExpired。
+// #1895:续期是可变桩 —— 401 那条用例观察续期次数与重发用的 bearer。
+let refreshes = 0
 mock.module("./codepuppy-auth", () => ({
   getAccessToken: () => accessToken,
   getAuthIdentityTag: () => identity,
   isStoredTokenExpired: () => false,
+  refreshTokens: async () => {
+    refreshes++
+    accessToken = "tok.renewed"
+    return { outcome: "refreshed", generation: refreshes }
+  },
+  getAuthIdentityEpoch: () => 1,
 }))
 
 const { registerModelsIpcHandlers } = await import("./models-ipc")
@@ -296,6 +304,33 @@ describe("#681 生产 wiring:models-catalog IPC 经真实目录 decoder(`#1556` 
       input: 6.7,
       output: 8.3,
     })
+  })
+})
+
+// #1895 (AC-02 底座 H1/H2/E2):目录请求经 MainCloudHttpClient 发出。旧实现遇 401 原样交回 unauthorized(登录用户
+// 拿不到按 edition 收窄的目录),请求上也没有 x-request-id。
+describe("#1895 目录请求经 MainCloudHttpClient", () => {
+  test("登录态 401 ⇒ 续期一次并用新令牌重发一次;每个请求带 x-request-id;未登录不带 authorization", async () => {
+    accessToken = "tok.old"
+    refreshes = 0
+    const seen: Array<{ authorization: string | null; requestId: string | null }> = []
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers)
+      seen.push({ authorization: headers.get("authorization"), requestId: headers.get("x-request-id") })
+      return headers.get("authorization") === "Bearer tok.old"
+        ? new Response("", { status: 401 })
+        : new Response(JSON.stringify(catalogV3()))
+    }) as unknown as typeof fetch
+    expect((await syncLiveAllowlist(userData)) as Record<string, unknown>).not.toHaveProperty("error")
+    expect(refreshes).toBe(1)
+    expect(seen.map((item) => item.authorization)).toEqual(["Bearer tok.old", "Bearer tok.renewed"])
+    expect(seen.every((item) => /^[0-9a-f-]{36}$/.test(item.requestId ?? ""))).toBe(true)
+
+    accessToken = undefined
+    seen.length = 0
+    await syncLiveAllowlist(userData)
+    expect(seen).toHaveLength(1)
+    expect(seen[0]!.authorization).toBeNull()
   })
 })
 

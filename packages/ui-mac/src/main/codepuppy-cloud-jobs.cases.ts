@@ -470,3 +470,18 @@ test("video model budgets come from the authenticated platform projection", asyn
   expect(requested).toEqual(["cloud.read"])
   expect(lastWire()).toMatchObject({origin: "https://platform.invalid", path: "/v1/tools/video/models", bearer: "Bearer tok.cloud.read"})
 })
+
+// #1895 E2:云任务的每个请求都经 MainCloudHttpClient 发出 —— 每次尝试带同一个逻辑请求的 x-request-id,
+// 不同请求各自不同;摘掉接线(回到裸 fetch)时请求上没有这个头。
+test("#1895 E2: every cloud job request goes through the main cloud HTTP client (x-request-id)", async () => {
+  wire.length = 0
+  transientFailures.push(503)
+  expect(await jobs.dispatchCloudJob(DISPATCH_ENVELOPE)).toMatchObject({ job_id: JOB })
+  expect(await jobs.getCloudJobStatus(JOB)).toMatchObject({ job_id: JOB })
+  const ids = wire.map((item) => item.headers?.["x-request-id"])
+  expect(ids).toHaveLength(3)
+  expect(ids.every((id) => /^[0-9a-f-]{36}$/.test(String(id)))).toBe(true)
+  // the dispatch's retry keeps its request id; the status read gets its own
+  expect(ids[0]).toBe(ids[1])
+  expect(ids[2]).not.toBe(ids[0])
+})

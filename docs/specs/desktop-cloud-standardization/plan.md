@@ -151,6 +151,13 @@ last_reviewed: 2026-12-03
 7. 2026-12-03 · 单元一 · **`ModelCatalogV3` 归严格集。** 设计 §4 未点名 V3。它是本片生产入口仍在解码的那一代，由 #1896 整代退役，不在原地放宽。
 8. 2026-12-03 · 单元一 · **BYOK v7 目录带出的四个 gemini-4 档位行。** 随包引导目录换成 `alpha-platform@989d7ec` 的 v7 后，`codepuppy-models.test.ts` 的档位来源判据要求每个档位有实测出处。新增的 `VERIFIED_TIERS` 行引用该提交 `packages/gateway/src/models.config.json` 里 `reasoningWire` 已记录的实测，没有新测量。
 9. 2026-12-03 · 单元一 · **顺手修正一个过期的宿主条数。** `subprocess-cases.scenario.test.ts` 对 `catalog-refresher.cases.ts` 登记 15 条，实际自 `c2328c4638`（2026-11-30）起就是 16 条，本片改为 16。
+10. 2026-12-03 · 单元二 · **#601 跨窗口用例留在 `codepuppy-auth.cases.ts`。** 计划写的是迁到 `main-cloud-http-client` 的 cases；该用例改为驱动真 `getAccessToken`/`refreshTokens`/`getAuthIdentityEpoch` 加客户端的生产组合，判据不变，留在原宿主可复用其 auth 夹具，不另建 `.cases.ts`。H1–H7 全在 `main-cloud-http-client.test.ts`。
+11. 2026-12-03 · 单元二 · **H3 收紧了一条旧断言。** `codepuppy-account.test.ts` 的 R1 Major1 原期望「旧身份的请求得到 `unauthorized` 且刷新 1 次」；按 H3，刷新前先比对身份代，旧身份的请求以 `not-authenticated` 结束、刷新 0 次，新身份的读照常刷新一次。
+12. 2026-12-03 · 单元二 · **上传同意与敏感词不改模块本体。** `codepuppy-web-upload-consent.ts` 既有的 `fetcher` 注入点由 `cloud-ipc.ts` 交给客户端（`platform_access` / `cloud.dispatch`，令牌钉死为 prepare 时那一张）；`moderation-keywords.ts` 的 `fetch` 由 `index.ts` 注入 `archiveFetch`。两处都是计划允许的「DI 钩子保留」。
+13. 2026-12-03 · 单元二 · **`isExplicitUploadKind` 放在 `codepuppy-upload-manifest.ts`。** `cloud-ipc.cases.ts` 与 `cloud-job-notify.cases.ts` 桩掉了整个 `./codepuppy-upload`；判定若住在那里，两个宿主会在加载期失败。`cloud-ipc` 在打开文件选择框之前就具名拒绝未知 kind，新增错误码 `upload-kind-unsupported`。
+14. 2026-12-03 · 单元二 · **cloud-jobs 的成功体包一层再拆。** 任务状态体自带 `status`（可能还有 `error`）字段，不能按字段名判断失败；`authed` 与显式上传把解码结果包成 `{ decoded }`，失败面去掉 HTTP `status` 后与原形状一致。首版按字段名剥 `status`，被 `cloud-events-route.cases.ts` 的 #1894 两条用例拦下。
+15. 2026-12-03 · 单元二 · **两份引擎用例的云 MCP 桩随单元一的钉版补 `structuredContent`。** 单元一把 `mcp-legacy-tools-list.json` 换成 `alpha-platform@989d7ec` 的版本，工具表带 `outputSchema`；引擎因此要求成功回执带 `structuredContent`。`cloud-mcp-direct-tools.engine.cases.ts` 与 `endpoint-route.engine.cases.ts` 的桩照该提交 `packages/gateway/src/cloud-mcp.ts` 的 [I-03] 形状回执（原文本块 + 同一对象）。`endpoint-route.engine.scenario.test.ts` 的 E1 在本片之前的 `9317e6e233` 上同样失败（回合 `interrupted`），不属本片，未处理。
+16. 2026-12-03 · 单元二 · **`platform-error-code-gate` 成员表。** 移除 `codepuppy-account-request.ts`（已删）、`codepuppy-cloud-jobs.ts`、`codepuppy-cloud-schedules.ts`（不再直接 import 咽喉），加入 `main-cloud-http-client.ts`。
 
 可选项（不在本片，按需另立）：
 

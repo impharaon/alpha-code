@@ -12,29 +12,21 @@
 // CODEPUPPY_CLOUD_URL for dev/staging (consistent with CODEPUPPY_ACCOUNT_URL; see shared/codepuppy-config.ts).
 
 import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
-import {
-  decodeJsonContract,
-  isContractIncompatibleError,
-  type RoutePurpose,
-} from "@codepuppy/contracts-consumer"
+import { decodeJsonContract, type RoutePurpose } from "@codepuppy/contracts-consumer"
 import { resolveEndpoints } from "./codepuppy-endpoints"
 import { getAccessToken, getAuthIdentityTag } from "./codepuppy-auth"
-// [#918→#940] 平台拒绝 → 错误字符串的唯一咽喉(分类码优先,无码保持 http-<status> 不猜)。
-import { httpErrorCode } from "./platform-error-code"
-import { classifyNetFailure } from "@opencode/schema/codepuppy-net-failure"
 import { guardCloudEnvelope } from "./cloud-envelope-guard"
 import {
   artifactDownloadFailureLog,
   downloadArtifactToFile,
-  errorCauseCode,
-  sanitizeTransportError,
   type ArtifactDownloadOutcome,
   type ArtifactDownloadRequest,
   type ArtifactFinalizer,
 } from "./codepuppy-artifact-download"
 import { getLogger } from "./logging"
 import { scrubInlineContent } from "../shared/cloud-artifact-descriptor"
-import { reportContractFailure } from "./codepuppy-contract-health"
+import { CLOUD_MAX_ATTEMPTS, type CloudFailure } from "./main-cloud-http-client"
+import { mainCloudHttp } from "./main-cloud-http"
 import type {
   CloudResult,
   CloudJobEnvelope,
@@ -54,72 +46,43 @@ const cloudBase = () => resolveEndpoints().cloud
 // 网关侧瞬态 502/503/504 可重试;能重试的**前提**是 platform#255 的必填 idempotency_key ——
 // 同一个 guarded envelope 逐字节重发,首发其实已落地时服务端按键去重回原 job(idempotent_replay),
 // 不产生第二个 job。401/403/4xx/429 一律不重试:那是判权/契约/限流的回答,重发只会把同一个回答
-// 再要一遍(429 还会跟限流器对撞)。
-export const DISPATCH_MAX_ATTEMPTS = 3
-const RETRYABLE_HTTP = new Set([502, 503, 504])
-const RETRY_BASE_DELAY_MS = 250
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+// 再要一遍(429 还会跟限流器对撞)。#1895 起重试由 MainCloudHttpClient 执行(请求声明 idempotent)。
+export const DISPATCH_MAX_ATTEMPTS = CLOUD_MAX_ATTEMPTS
 
-/** 跑一个「产生 Response」的动作,带硬上限的瞬态重试。非瞬态结果第一时间原样返回。 */
-async function fetchWithBoundedRetry(run: () => Promise<Response>, maxAttempts: number): Promise<Response> {
-  let lastError: unknown
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    if (attempt > 1) await sleep(RETRY_BASE_DELAY_MS * (attempt - 1))
-    try {
-      const res = await run()
-      if (RETRYABLE_HTTP.has(res.status) && attempt < maxAttempts) continue
-      return res
-    } catch (error) {
-      lastError = error
-      if (attempt < maxAttempts) continue
-      throw error
-    }
-  }
-  throw lastError ?? new Error("unreachable: bounded retry exhausted without a result")
-}
-
+// #1895:发送、401 续期、有界重试、错误码与契约失败上报都在 MainCloudHttpClient;这里只决定目的地与 purpose。
 async function authed<T>(
   path: string,
   purpose: RoutePurpose,
-  init: { method?: string; body?: unknown; maxAttempts?: number } | undefined,
+  init: { method?: string; body?: unknown; idempotent?: boolean } | undefined,
   decode: (text: string) => T,
   origin?: string,
 ): Promise<CloudResult<T>> {
-  try {
-    const token = getAccessToken(purpose)
-    if (!token) return { error: "not-authenticated" }
-    if (!(origin ?? cloudBase())) return { error: "no-cloud-endpoint" }
-    const body = init?.body !== undefined ? JSON.stringify(init.body) : undefined
-    const res = await fetchWithBoundedRetry(
-      () =>
-        fetch(`${origin ?? cloudBase()}${path}`, {
-          method: init?.method ?? "GET",
-          headers: {
-            authorization: `Bearer ${token}`,
-            ...(init?.body !== undefined ? { "content-type": "application/json" } : {}),
-          },
-          body,
-          signal: AbortSignal.timeout(15000),
-        }),
-      init?.maxAttempts ?? 1,
-    )
-    if (res.status === 401) return { error: "unauthorized" }
-    if (!res.ok) return { error: await httpErrorCode(res) }
-    return decode(await res.text())
-  } catch (error) {
-    if (isContractIncompatibleError(error)) {
-      reportContractFailure(error)
-      return { error: "contract-incompatible" }
-    }
-    // #1551 R1:带底层错误码,否则「连不上 / 超时 / 被重置」在日志里都只是一句 fetch failed。
-    // 只写 message 与码 —— 不写 URL(含 job id 之外的 query)、不写 token。
-    // `#1572`:另带卡在哪一层(main 直连,路径恒为 other),并经 `netLayer` 交给 renderer 选分层文案。
-    const net = classifyNetFailure(error, { via: "other" })
-    getLogger().warn(
-      `codepuppy-cloud-jobs: fetch failed (network) layer=${net?.layer ?? "-"} cause=${errorCauseCode(error) ?? "-"} detail=${sanitizeTransportError(error instanceof Error ? error.message : String(error))}`,
-    )
-    return { error: "network", ...(net ? { netLayer: net.layer } : {}) }
-  }
+  if (!(origin ?? cloudBase())) return { error: "no-cloud-endpoint" }
+  const result = await mainCloudHttp().request(
+    { tokenDomain: "platform_access", purpose },
+    // 每次尝试重新取目的地:中继失败信号之后的重试改走直连。
+    () => `${origin ?? cloudBase()}${path}`,
+    {
+      method: init?.method ?? "GET",
+      headers: init?.body !== undefined ? { "content-type": "application/json" } : undefined,
+      body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+      idempotent: init?.idempotent,
+      timeoutMs: 15000,
+      label: "codepuppy-cloud-jobs",
+    },
+    (text) => ({ decoded: decode(text) }),
+  )
+  return settle(result)
+}
+
+/**
+ * 成功体包一层再拆:任务状态体自己就带 `status`(与可能的 `error`)字段,不能按字段名猜它是不是失败。
+ * 失败面不带 HTTP status(renderer 只看分类码与 netLayer),与客户端之前的形状一致。
+ */
+function settle<T>(result: { decoded: T } | CloudFailure): CloudResult<T> {
+  if ("decoded" in result) return result.decoded
+  const { status: _status, ...failure } = result
+  return failure
 }
 
 // ADR-021 §2(REQ-020 T1):上行硬校验单点 —— 工具集合必须显式 / 256KiB 帽 / secrets 拒发,
@@ -135,7 +98,7 @@ export const dispatchCloudJob = (envelope: CloudJobEnvelope): Promise<CloudResul
   return authed(
     CODEPUPPY_PATHS.cloudJobs,
     "cloud.dispatch",
-    { method: "POST", body: guarded.envelope, maxAttempts: DISPATCH_MAX_ATTEMPTS },
+    { method: "POST", body: guarded.envelope, idempotent: true },
     (text) => decodeJsonContract("CloudJobAcceptedV1", text, "cloud-http"),
   )
 }
@@ -148,37 +111,26 @@ export async function dispatchExplicitCloudUpload(input: {
   body: ReturnType<typeof createExplicitUploadRequest>
   uploadConsent?: string
 }): Promise<CloudResult<CloudDispatchResult>> {
-  try {
-    if (!cloudBase()) return { error: "no-cloud-endpoint" }
-    const body = JSON.stringify(input.body)
-    const response = await fetchWithBoundedRetry(
-      () =>
-        fetch(`${cloudBase()}${CODEPUPPY_PATHS.cloudJobs}`, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${input.accessToken}`,
-            "content-type": "application/json",
-            ...(input.uploadConsent ? { "x-codepuppy-upload-consent": input.uploadConsent } : {}),
-          },
-          body,
-          signal: AbortSignal.timeout(15000),
-        }),
-      DISPATCH_MAX_ATTEMPTS,
-    )
-    if (response.status === 401) return { error: "unauthorized" }
-    // [#940] 上传路径恰恰最容易撞上分类拒绝(upload_reserved_input / consent 类)——
-    // 与 authed() 同一咽喉,绝不压成裸数字。
-    if (!response.ok) return { error: await httpErrorCode(response) }
-    return decodeJsonContract("CloudJobAcceptedV1", await response.text(), "cloud-http")
-  } catch (error) {
-    if (isContractIncompatibleError(error)) {
-      reportContractFailure(error)
-      return { error: "contract-incompatible" }
-    }
-    const net = classifyNetFailure(error, { via: "other" })
-    getLogger().warn(`codepuppy-cloud-jobs: explicit upload failed code=network layer=${net?.layer ?? "-"}`)
-    return { error: "network", ...(net ? { netLayer: net.layer } : {}) }
-  }
+  if (!cloudBase()) return { error: "no-cloud-endpoint" }
+  // 令牌钉死在 prepare 时那一张:上传同意绑定在它上面,401 不续期换令牌重发。
+  // [#940] 上传路径恰恰最容易撞上分类拒绝(upload_reserved_input / consent 类)—— 经同一个错误码咽喉。
+  const result = await mainCloudHttp().request(
+    { tokenDomain: "platform_access", purpose: "cloud.dispatch", token: input.accessToken },
+    () => `${cloudBase()}${CODEPUPPY_PATHS.cloudJobs}`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(input.uploadConsent ? { "x-codepuppy-upload-consent": input.uploadConsent } : {}),
+      },
+      body: JSON.stringify(input.body),
+      idempotent: true,
+      timeoutMs: 15000,
+      label: "codepuppy-cloud-jobs",
+    },
+    (text) => ({ decoded: decodeJsonContract("CloudJobAcceptedV1", text, "cloud-http") }),
+  )
+  return settle(result)
 }
 
 // #1113(REQ-092 AC1 桌面消费侧):钉住 schema 里 `result` 是无约束的 `{}`(ArtifactListV1 为

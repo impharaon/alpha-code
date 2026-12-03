@@ -49,7 +49,11 @@ export type ChatArchiveUploaderDeps = {
   /** `archive_access_token`;缺席 = 未登录或签发端还没铸 ⇒ 本次不上报,游标不动。 */
   token: () => string | undefined
   cursor: ChatArchiveCursorStore
+  /** 本机引擎的读取(Basic 认证)。缺省 = 全局 fetch。 */
   fetch?: typeof fetch
+  /** 发往 web 存档面的那一个 POST。#1895:生产里经 MainCloudHttpClient(`archive_access`)。缺省 = `fetch`。
+   *  分开注入是为了让本机引擎的 Basic 调用结构上不经平台客户端、不带平台 bearer。 */
+  webFetch?: typeof fetch
   sleep?: (ms: number) => Promise<void>
   log?: ChatArchiveLog
   /** 一次 idle 里同一轮最多发几次(含首发)。用完还没结论 ⇒ 不推进,等下一次 idle。 */
@@ -243,7 +247,7 @@ export function createChatArchiveUploader(deps: ChatArchiveUploaderDeps): ChatAr
     })
     const body = await request.blob()
     if (body.size > ARCHIVE_REQUEST_MAX_BYTES) return Response.json({ error: "request_too_large" }, { status: 413 })
-    return doFetch(request.url, { method: request.method, headers: request.headers, body, signal: request.signal })
+    return (deps.webFetch ?? doFetch)(request.url, { method: request.method, headers: request.headers, body, signal: request.signal })
   }
 
   /** 一轮的完整处置。返回 true = 可以推进游标(存下了,或被终态拒了)。 */

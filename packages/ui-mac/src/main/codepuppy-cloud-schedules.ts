@@ -25,9 +25,8 @@ import { cloudScheduleEnvelopeFor, cloudScheduleRegistrationFor } from "./cloud-
 // 与 codepuppy-cloud-jobs 同一 authed 通道(bearer 不进 renderer)。为避免循环依赖,这里复制其极简
 // fetch 形状(同 endpoints/token 源)。
 import { resolveEndpoints } from "./codepuppy-endpoints"
-import { getAccessToken } from "./codepuppy-auth"
-import { httpErrorCode } from "./platform-error-code"
-import { classifyNetFailure, type NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
+import { mainCloudHttp } from "./main-cloud-http"
+import type { NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
 
 // [#963] HTTP 拒绝的错误形状:`error` 是呈现槽(经 platform-error-code 咽喉的分类码或
 // http-<status>,进 UI),`status` 是结构槽(原始 HTTP status,给幂等一类的控制流判定用)。
@@ -38,32 +37,29 @@ type CloudResult<T> = T | CloudErr
 const isErr = (r: unknown): r is CloudErr => !!r && typeof r === "object" && "error" in (r as object)
 const layerOf = (r: CloudErr) => (r.netLayer ? { netLayer: r.netLayer } : {})
 
+// #1895:经 MainCloudHttpClient 发出(401 单飞续期一次、错误码咽喉、只记层名与错误码的日志)。
+// 读用 cloud.read,写用 cloud.dispatch;正文按 JSON 读,读不出时给 null(与此前一致)。
 async function authed<T>(path: string, init?: { method?: string; body?: unknown }): Promise<CloudResult<T>> {
-  try {
-    const token = getAccessToken(init?.method && init.method !== "GET" ? "cloud.dispatch" : "cloud.read")
-    if (!token) return { error: "not-authenticated" }
-    const base = resolveEndpoints().cloud
-    if (!base) return { error: "no-cloud-endpoint" }
-    const res = await fetch(`${base}${path}`, {
+  const base = resolveEndpoints().cloud
+  if (!base) return { error: "no-cloud-endpoint" }
+  return mainCloudHttp().request(
+    { tokenDomain: "platform_access", purpose: init?.method && init.method !== "GET" ? "cloud.dispatch" : "cloud.read" },
+    `${base}${path}`,
+    {
       method: init?.method ?? "GET",
-      headers: {
-        authorization: `Bearer ${token}`,
-        ...(init?.body !== undefined ? { "content-type": "application/json" } : {}),
-      },
+      headers: init?.body !== undefined ? { "content-type": "application/json" } : undefined,
       body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
-      signal: AbortSignal.timeout(15000),
-    })
-    if (res.status === 401) return { error: "unauthorized" }
-    // [#940] 与 codepuppy-cloud-jobs 同一咽喉:分类码优先(如 429 的 `rate_limited`),无码保持
-    // `http-<status>`。[#963] status 另走结构槽 —— 控制流判定(deleteCloudSchedule 的已删
-    // 容忍)不再寄生在呈现字符串上,平台给 404 补不补分类码都无所谓。
-    if (!res.ok) return { error: await httpErrorCode(res), status: res.status }
-    return (await res.json().catch(() => null)) as T
-  } catch (error) {
-    const net = classifyNetFailure(error, { via: "other" })
-    getLogger().warn(`codepuppy-cloud-schedules: fetch failed layer=${net?.layer ?? "-"} code=${net?.code ?? "-"}`, error)
-    return { error: "network", ...(net ? { netLayer: net.layer } : {}) }
-  }
+      timeoutMs: 15000,
+      label: "codepuppy-cloud-schedules",
+    },
+    (text): T => {
+      try {
+        return JSON.parse(text) as T
+      } catch {
+        return null as T
+      }
+    },
+  )
 }
 
 export type CloudScheduleView = {

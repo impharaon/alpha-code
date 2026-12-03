@@ -138,7 +138,7 @@ Those fixtures are exercised through the shipped decoders, not through a second
 statement of the shape:
 [`codepuppy-web-contract-fixtures.test.ts`](../../packages/ui-mac/src/main/codepuppy-web-contract-fixtures.test.ts)
 feeds each fixture `value` into `decodeEndpointDiscovery()` and into the decode
-function `fetchAccountSummary()` passes to `createAuthedGet`
+function `fetchAccountSummary()` hands to the main cloud HTTP client
 (`decodeAccountSummary()` in `codepuppy-account-summary.ts`). An upstream release
 whose shape those decoders reject therefore turns the merge gate red as soon as
 the pin is bumped. The account summary is decoded, not cast: a response that
@@ -222,6 +222,23 @@ built without `name`, both credit windows, `renewsAt` and `daysLeft`.
 
 ## Runtime seams
 
+- **Main cloud HTTP client (#1895):** every main-process request to the
+  platform, account, cloud and web hosts — account reads, Cloud Jobs and
+  schedules, the platform model catalog, the BYOK preset catalog, upload consent
+  issuance, chat archive and moderation keywords — leaves through one client
+  (`main-cloud-http-client.ts`). It picks the credential by token domain and
+  route purpose (`none` sends no `authorization`, which the BYOK catalog uses),
+  stamps one `x-request-id` per logical request (reused across its retries),
+  performs at most one single-flight refresh and one retry on a 401 unless the
+  signed-in identity changed meanwhile (then `not-authenticated`, never a replay
+  under the new identity), and retries 502/503/504 or transport failures only
+  for requests marked idempotent, up to 3 attempts. Rejection codes go through
+  `platform-error-code.ts`; logs carry only the network layer and code. Calls to
+  the local engine keep their own Basic authorization and never pass through it.
+  The catalog channel base is derived as `${web}/catalog/v2` from the resolved
+  endpoints. Explicit file uploads accept every non-video kind in the vendored
+  `cloud-pipeline-registry.json`; any other kind is refused as
+  `upload-kind-unsupported` before a file picker opens.
 - **Model proxy:** platform mode sets the model gateway base and injects an
   `alpha` provider. BYOK providers remain direct and do not traverse Code Puppy
   platform.

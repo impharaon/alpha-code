@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { CONTROL_ENVELOPE_MAX_BYTES } from "@codepuppy/contracts-consumer"
+import { CLOUD_PIPELINE_KINDS, CONTROL_ENVELOPE_MAX_BYTES } from "@codepuppy/contracts-consumer"
 import type { CloudDispatchResult } from "../preload/types"
 import { assertSafeUploadResult, createMainUploadService } from "./codepuppy-upload"
 import { MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES } from "./codepuppy-upload-manifest"
@@ -246,6 +246,93 @@ describe("main upload admission and one-shot consent", () => {
     expect(logs).toEqual(["[codepuppy-upload] failed code=upload-consent-invalid"])
     expect(logs.join(" ")).not.toContain("secret-token")
     expect(logs.join(" ")).not.toContain(root)
+  })
+
+  // #1895 U1:显式文件上传不再只认 code-review —— vendored 管线注册表(cloud-pipeline-registry.json)里每个
+  // 非视频 kind 都走同一条准备 → 同意 → 发送,发出去的 body 里 kind 与 input 是调用方给的那一个;注册表外的
+  // kind 与视频(它有自己的 prepareVideo)具名拒绝,零签发零派发。
+  test("#1895 U1: every non-video registry kind prepares, consents and sends with its own kind and input", async () => {
+    writeFileSync(join(root, "contact.txt"), "hi@example.com\n")
+    const kinds = CLOUD_PIPELINE_KINDS.filter((kind) => kind !== "video-understanding")
+    expect(kinds.length).toBeGreaterThan(1)
+    for (const kind of kinds) {
+      const bodies: Array<{ kind: string; input: unknown }> = []
+      const service = createMainUploadService({
+        identity: () => ({ accessToken: "access-secret", tenantId: "tenant-a" }),
+        issue: async (input) => {
+          const manifest = JSON.parse(input.manifestJson) as { manifest_id: string; egress: unknown }
+          const iat = Math.floor(Date.now() / 1000)
+          return jwt({
+            schema_version: 1,
+            iss: "codepuppy-web",
+            aud: "codepuppy-platform-upload",
+            sub: "tenant-a",
+            token_use: "upload_consent",
+            purpose: "artifact.upload",
+            scope: ["artifact.upload"],
+            iat,
+            exp: iat + 300,
+            jti: `consent-${kind}`,
+            manifest_id: manifest.manifest_id,
+            manifest_sha256: input.manifestSha256,
+            egress: manifest.egress,
+          })
+        },
+        dispatch: async ({ body }) => {
+          bodies.push({ kind: body.kind, input: body.input })
+          return { ...accepted, kind }
+        },
+        log: () => {},
+      })
+      const input = { focus: `focus-${kind}` }
+      const prepared = await service.prepare(3, { kind, input }, { projectDirectory: root, files: [join(root, "contact.txt")] })
+      if (prepared.status !== "consent-required") throw new Error(`expected consent for ${kind}`)
+      const sent = await service.confirm(3, prepared.requestId)
+      expect(sent).toMatchObject({ status: "sent", privacy: "confirmed", job: { kind } })
+      expect(bodies).toEqual([{ kind, input }])
+    }
+  })
+
+  test("#1895 U1: unknown kinds and the video kind are refused by name; a non-object input is a selection error", async () => {
+    writeFileSync(join(root, "clean.ts"), "export const answer = 42\n")
+    const calls = { issue: 0, dispatch: 0 }
+    const logs: string[] = []
+    const service = createMainUploadService({
+      identity: () => ({ accessToken: "access-secret", tenantId: "tenant-a" }),
+      issue: async () => { calls.issue++; return "unused" },
+      dispatch: async () => { calls.dispatch++; return accepted },
+      log: (line) => logs.push(line),
+    })
+    const selection = { projectDirectory: root, files: [join(root, "clean.ts")] }
+    const refuse = (intent: unknown) => service.prepare(4, intent as Parameters<typeof service.prepare>[1], selection)
+    expect(await refuse({ kind: "made-up-pipeline" })).toEqual({ status: "failed", error: "upload-kind-unsupported" })
+    expect(await refuse({ kind: "video-understanding" })).toEqual({ status: "failed", error: "upload-kind-unsupported" })
+    expect(await refuse(undefined)).toEqual({ status: "failed", error: "upload-kind-unsupported" })
+    expect(await refuse({ kind: "docs", input: ["not", "an", "object"] })).toEqual({ status: "failed", error: "upload-selection-invalid" })
+    expect(await refuse({ kind: "docs", input: "text" })).toEqual({ status: "failed", error: "upload-selection-invalid" })
+    expect(calls).toEqual({ issue: 0, dispatch: 0 })
+    expect(logs.filter((line) => line.includes("upload-kind-unsupported"))).toHaveLength(3)
+  })
+
+  test("#1895 U1: one pending consent per sender and kind — a second prepare cancels the first, other kinds stay", async () => {
+    writeFileSync(join(root, "contact.txt"), "hi@example.com\n")
+    const service = createMainUploadService({
+      identity: () => ({ accessToken: "access-secret", tenantId: "tenant-a" }),
+      issue: async () => "unused",
+      dispatch: async () => accepted,
+      log: () => {},
+    })
+    const selection = { projectDirectory: root, files: [join(root, "contact.txt")] }
+    const first = await service.prepare(5, { kind: "docs" }, selection)
+    const other = await service.prepare(5, { kind: "bugfix" }, selection)
+    if (first.status !== "consent-required" || other.status !== "consent-required") throw new Error("expected consent")
+    const firstWait = service.wait(first.requestId, new AbortController().signal)
+    const second = await service.prepare(5, { kind: "docs" }, selection)
+    if (second.status !== "consent-required") throw new Error("expected consent")
+    expect(await Promise.race([firstWait, Bun.sleep(1000).then(() => "still-pending")])).toEqual({ status: "cancelled" })
+    expect(await service.confirm(5, first.requestId)).toEqual({ status: "failed", error: "upload-selection-invalid" })
+    expect(service.cancel(5, other.requestId)).toEqual({ status: "cancelled" })
+    expect(service.cancel(5, second.requestId)).toEqual({ status: "cancelled" })
   })
 
   test("upload handler runtime assertion rejects credential or manifest fields", () => {

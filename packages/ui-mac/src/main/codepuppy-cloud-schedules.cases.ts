@@ -30,9 +30,22 @@ import type { AutomationTask } from "../shared/automation-types"
 
 const BASE = "https://cloud.invalid"
 
-mock.module("./codepuppy-auth", () => ({ getAccessToken: () => "tok.cloud.dispatch" }))
+// #1895:令牌与续期是可变桩 —— 401 那条用例观察续期次数与重发用的 bearer。
+let token = "tok.cloud.dispatch"
+let refreshes = 0
+mock.module("./codepuppy-auth", () => ({
+  getAccessToken: () => token,
+  refreshTokens: async () => {
+    refreshes++
+    token = "tok.renewed"
+    return { outcome: "refreshed", generation: refreshes }
+  },
+  getAuthIdentityEpoch: () => 1,
+}))
 mock.module("./codepuppy-endpoints", () => ({ resolveEndpoints: () => ({ cloud: BASE }) }))
 mock.module("./logging", () => ({ getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {} }) }))
+// #1895:请求经 MainCloudHttpClient,它把契约失败交给健康面(那里引入 electron)。
+mock.module("./codepuppy-contract-health", () => ({ reportContractFailure: () => {} }))
 mock.module("./store", () => ({ getStore: () => ({ get: () => 0, set: () => {} }) }))
 // #1551:拉回用例逐条改写的任务表 / 落盘结果 / 落账捕获(其余用例保持空表,零影响)。
 let automations: AutomationTask[] = []
@@ -58,10 +71,12 @@ mock.module("./codepuppy-cloud-jobs", () => ({
 
 /** 每次出网的 (method, path);响应从队列取,空队列 = 500 兜底(测试必须显式排响应)。 */
 const wire: Array<{ method: string; path: string }> = []
+const bearers: string[] = []
 const responses: Array<{ status: number; body: string }> = []
 
 globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
   wire.push({ method: init?.method ?? "GET", path: new URL(typeof input === "string" ? input : input.toString()).pathname })
+  bearers.push(String(new Headers(init?.headers).get("authorization")))
   const next = responses.shift() ?? { status: 500, body: JSON.stringify({ error: "unqueued response" }) }
   return new Response(next.body, { status: next.status })
 }) as typeof fetch
@@ -190,4 +205,17 @@ test("#1551 定时任务拉回:产物没全部存到本机 ⇒ 历史记 failed,
     jobStatus = { error: "unused" }
     saveResult = { ok: false, reason: "unused" }
   }
+})
+
+// #1895 (AC-02 底座 H2/E2):定时任务的请求经 MainCloudHttpClient —— 401 单飞续期一次、用新令牌重发一次。
+// 旧实现遇 401 原样交回 unauthorized,面板因此读不到云端状态。
+test("#1895 401 ⇒ 续期一次并用新令牌重发一次", async () => {
+  wire.length = 0
+  bearers.length = 0
+  token = "tok.cloud.dispatch"
+  refreshes = 0
+  responses.push({ status: 401, body: "" }, { status: 200, body: JSON.stringify({ schedules: [] }) })
+  expect(await schedules.listCloudSchedules()).toEqual([])
+  expect(refreshes).toBe(1)
+  expect(bearers).toEqual(["Bearer tok.cloud.dispatch", "Bearer tok.renewed"])
 })

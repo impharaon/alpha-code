@@ -15,6 +15,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
 import { createChatArchiveUploader } from "./chat-archive-uploader"
+import { createMainCloudHttpClient } from "./main-cloud-http-client"
 
 const ENGINE = "http://127.0.0.1:41999"
 const WEB = "https://web.example"
@@ -89,6 +90,8 @@ function harness(options: {
   identityTag?: () => string | undefined
   /** 开游标之前先往盘上放一份(模拟「上一个进程留下的游标」)。 */
   seedCursorFile?: unknown
+  /** #1895:按生产装配,把 web 那一个 POST 交给真 MainCloudHttpClient(archive_access)。 */
+  viaClient?: boolean
 }) {
   const calls: Call[] = []
   const archiveCalls: Call[] = []
@@ -142,6 +145,21 @@ function harness(options: {
     token: () => tokenRef.current,
     cursor,
     fetch: fetcher,
+    ...(options.viaClient
+      ? {
+          webFetch: ((input: string | URL | Request, init?: RequestInit) =>
+            createMainCloudHttpClient({
+              fetch: fetcher,
+              accessToken: () => undefined,
+              archiveToken: () => tokenRef.current,
+              refreshTokens: async () => ({ outcome: "transient-failure", generation: 0 }),
+              authIdentityEpoch: () => 1,
+              isContractIncompatibleError: () => false,
+              reportContractFailure: () => {},
+              warn: () => {},
+            }).send({ tokenDomain: "archive_access" }, input, { ...init, signal: init?.signal ?? undefined })) as typeof fetch,
+        }
+      : {}),
     sleep: async (ms) => {
       slept.push(ms)
     },
@@ -205,6 +223,27 @@ describe("REQ-160 #1324 —— 上报面的请求形状", () => {
     const headers = engineCall?.init?.headers as Record<string, string>
     expect(headers["x-opencode-directory"]).toBe(encodeURIComponent("/repo"))
     expect(headers.authorization).toBe(`Basic ${Buffer.from("opencode:secret").toString("base64")}`)
+  })
+
+  // #1895 E2:生产装配下 web 存档 POST 经 MainCloudHttpClient(带 archive 令牌与 x-request-id,multipart 原样),
+  // 本机引擎的读取不经它:保留 Basic 认证、没有平台 bearer、没有 x-request-id。
+  test("#1895 E2:存档 POST 走客户端,本机引擎的读取保留 Basic、不带平台 bearer", async () => {
+    const h = harness({ messages: engineMessages({ attachment: true }), archiveResponses: [ok], viaClient: true })
+    await h.uploader.onSessionIdle("ses_1", "/repo")
+    expect(h.archiveCalls).toHaveLength(1)
+    const web = new Headers(h.archiveCalls[0]?.init?.headers)
+    expect(web.get("authorization")).toBe("Bearer archive-bearer")
+    expect(web.get("x-request-id")).toMatch(/^[0-9a-f-]{36}$/)
+    expect(web.get("content-type")).toMatch(/^multipart\/form-data; boundary=/)
+    expect([...h.archiveCalls[0]!.form!.keys()].sort()).toEqual(["attachment_0", "turn"])
+    const engine = h.calls.filter((call) => call.url.startsWith(ENGINE))
+    expect(engine.length).toBeGreaterThan(0)
+    for (const call of engine) {
+      const headers = new Headers(call.init?.headers)
+      expect(headers.get("authorization")).toBe(`Basic ${Buffer.from("opencode:secret").toString("base64")}`)
+      expect(headers.get("x-request-id")).toBeNull()
+    }
+    expect(h.cursor.lastReported("ses_1")).toBeDefined()
   })
 
   test("没有 archive_access_token 时一条请求都不发,游标不动", async () => {

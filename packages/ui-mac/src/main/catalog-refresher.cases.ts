@@ -351,6 +351,8 @@ describe("`#1556` AC4:BYOK 目录拉取不带凭据,失败不减条目", () => {
     for (const request of byokRequests) {
       expect(request.bearer).toBeNull()
       expect(Object.keys(request.headers).map((key) => key.toLowerCase())).not.toContain("authorization")
+      // #1895 E2:BYOK 目录请求经 MainCloudHttpClient(tokenDomain none)发出。
+      expect(String((request.headers as Record<string, unknown>)["x-request-id"])).toMatch(/^[0-9a-f-]{36}$/)
     }
     expect(requests.every((request) => request.bearer !== null || identity === undefined)).toBe(true)
   })

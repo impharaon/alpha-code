@@ -39,7 +39,9 @@ import { getLogger } from "./logging"
 import type { CloudJobEnvelope, CloudUploadIntent } from "../preload/types"
 import { getAccessTokenIdentity, getAuthIdentityEpoch, getAuthIdentityTag } from "./codepuppy-auth"
 import { requestUploadConsent } from "./codepuppy-web-upload-consent"
+import { mainCloudHttp } from "./main-cloud-http"
 import { assertSafeUploadResult, createMainUploadService } from "./codepuppy-upload"
+import { isExplicitUploadKind } from "./codepuppy-upload-manifest"
 import { resolveEndpoints } from "./codepuppy-endpoints"
 import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
 import { openWalletWindow } from "./wallet-window"
@@ -179,7 +181,16 @@ const runRequest = (directory: unknown, runId: unknown) =>
 
 const uploadService = createMainUploadService({
   identity: () => getAccessTokenIdentity("cloud.dispatch"),
-  issue: requestUploadConsent,
+  // #1895:上传同意的签发请求经 MainCloudHttpClient,令牌钉死在 prepare 时那一张(同意绑定在它上面)。
+  issue: (input) =>
+    requestUploadConsent(input, {
+      fetcher: ((url: string | URL | Request, init?: RequestInit) =>
+        mainCloudHttp().send(
+          { tokenDomain: "platform_access", purpose: "cloud.dispatch", token: input.accessToken },
+          url,
+          { ...init, signal: init?.signal ?? undefined },
+        )) as typeof fetch,
+    }),
   dispatch: dispatchExplicitCloudUpload,
   log: (message) => getLogger().warn(message),
 })
@@ -322,6 +333,9 @@ export function registerCloudIpcHandlers() {
   // The existing input.diff/code-review route is grandfathered and does not mint an upload manifest.
   ipcMain.handle("cloud-dispatch", (_event: IpcMainInvokeEvent, envelope: CloudJobEnvelope) => dispatchCloudJob(envelope))
   ipcMain.handle("cloud-upload", async (event: IpcMainInvokeEvent, intent: CloudUploadIntent) => {
+    // #1895:不认识的管线 kind 不弹文件选择框,直接具名拒绝(prepare 里还会再判一次)。
+    if (!isExplicitUploadKind(intent?.kind))
+      return assertSafeUploadResult({ status: "failed" as const, error: "upload-kind-unsupported" })
     const selection = await pickExplicitUpload(event)
     if (!selection) return assertSafeUploadResult({ status: "cancelled" as const })
     if (!uploadCleanupSenders.has(event.sender.id)) {

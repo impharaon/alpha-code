@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:tes
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { ContractIncompatibleError } from "@codepuppy/contracts-consumer"
+import { ContractIncompatibleError, ENVIRONMENTS } from "@codepuppy/contracts-consumer"
 import { CODEPUPPY_ENDPOINTS } from "../shared/codepuppy-config"
 import { initEndpoints, resolveEndpoints, setDiscoveredEndpoints } from "./codepuppy-endpoints"
 
@@ -162,5 +162,56 @@ describe("login discovery persistence", () => {
     })
     process.env.CODEPUPPY_ACCOUNT_URL = "https://env.example"
     expect(resolveEndpoints().account).toBe("https://env.example")
+  })
+})
+
+// #1895 E1:main 进程发往云端各域的地址只从 EndpointRouter(resolveEndpoints)来,生产源码里不写云主机。
+// 两条互相独立的检索轴:① 环境注册表里登记过的每一个主机名;② 任何主机 + 云端 API 路径的 URL 字面量
+// (抓注册表之外的新主机)。只看代码行,注释里的实拍记录不算。
+describe("#1895 E1: no cloud host literal in main-process production source", () => {
+  const MAIN_DIR = import.meta.dir
+  const productionSources = (dir: string, prefix = ""): string[] =>
+    fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) return productionSources(path.join(dir, entry.name), rel)
+      return entry.name.endsWith(".ts") && !/\.(test|cases|spec|live-cases)\.ts$/.test(entry.name) ? [rel] : []
+    })
+  const codeLines = (text: string) =>
+    text.split("\n").filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line))
+
+  const hostsOf = (value: unknown): string[] => {
+    if (typeof value === "string") {
+      if (/^https?:\/\//.test(value)) return [new URL(value).hostname]
+      return /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(value) ? [value] : []
+    }
+    if (value && typeof value === "object") return Object.values(value).flatMap(hostsOf)
+    return []
+  }
+  const REGISTERED_HOSTS = [...new Set(hostsOf(ENVIRONMENTS))]
+  const CLOUD_API_URL = /https?:\/\/[^"'`\s/]+\/(catalog\/v2|v1\/(cloud|tools|account|billing|models|byok-catalog)|api\/(chat-archive|upload-consent|moderation))/
+
+  const axisOne = (lines: string[]) => lines.filter((line) => REGISTERED_HOSTS.some((host) => line.includes(host)))
+  const axisTwo = (lines: string[]) => lines.filter((line) => CLOUD_API_URL.test(line))
+
+  test("both axes catch the literal this ticket removed", () => {
+    expect(REGISTERED_HOSTS).toContain("codepuppy.cn")
+    expect(REGISTERED_HOSTS.length).toBeGreaterThan(5)
+    const removed = 'export const CHANNEL_BASE_URL = "https://codepuppy.cn/catalog/v2"'
+    expect(axisOne([removed])).toHaveLength(1)
+    expect(axisTwo([removed])).toHaveLength(1)
+    // axis ② also catches a host the registry has never seen
+    expect(axisTwo(['const base = "https://new-cloud.example/v1/cloud/jobs"'])).toHaveLength(1)
+    // a comment line is not code
+    expect(codeLines("// 实拍:codepuppy.cn:443 allow\n  * https://codepuppy.cn/catalog/v2")).toEqual([])
+  })
+
+  test("main-process production code names no registered cloud host and no cloud API URL", () => {
+    const files = productionSources(MAIN_DIR)
+    expect(files.length).toBeGreaterThan(100)
+    const hits = files.flatMap((file) => {
+      const lines = codeLines(fs.readFileSync(path.join(MAIN_DIR, file), "utf8"))
+      return [...axisOne(lines), ...axisTwo(lines)].map((line) => `${file}: ${line.trim()}`)
+    })
+    expect(hits).toEqual([])
   })
 })

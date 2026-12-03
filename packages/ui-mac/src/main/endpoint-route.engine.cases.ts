@@ -129,7 +129,7 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
       if (request.method !== "POST") { response.end(); return }
       const message = JSON.parse(body) as { id?: string | number; method: string; params?: { protocolVersion?: string } }
       if (message.id === undefined) { response.writeHead(202); response.end(); return }
-      const result = message.method === "initialize" ? { protocolVersion: message.params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture-cloud", version: "1" } } : message.method === "tools/list" ? { tools: CLOUD_MCP_TOOL_LIST } : { content: [{ type: "text", text: JSON.stringify(accepted) }] }
+      const result = message.method === "initialize" ? { protocolVersion: message.params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture-cloud", version: "1" } } : message.method === "tools/list" ? { tools: CLOUD_MCP_TOOL_LIST } : { content: [{ type: "text", text: JSON.stringify(accepted) }], structuredContent: accepted } // 成功回执照钉住的生产方形状(alpha-platform@989d7ec cloud-mcp.ts [I-03]):文本块 + 同一对象作 structuredContent
       response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result })); return
     }
     if (!pathname.endsWith("/chat/completions")) { response.writeHead(404); response.end(); return }

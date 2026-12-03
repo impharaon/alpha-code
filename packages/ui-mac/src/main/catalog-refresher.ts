@@ -30,6 +30,7 @@ import { syncLiveAllowlist } from "./codepuppy-platform-models"
 import { BYOK_ADAPTERS, type ByokAdapter } from "./byok-adapters"
 import { getLogger } from "./logging"
 import { httpErrorCode } from "./platform-error-code"
+import { mainCloudHttp } from "./main-cloud-http"
 import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
 
 export type CatalogRefreshReason = "boot" | "identity-change" | "interval" | "manual"
@@ -164,7 +165,8 @@ async function fetchByokCatalog(attempt: number): Promise<ByokFetch> {
   let status: number | undefined
   let exception: string | undefined
   try {
-    const res = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) })
+    // #1895:经 MainCloudHttpClient,`none` 结构上不带 authorization(I4)。
+    const res = await mainCloudHttp().send({ tokenDomain: "none" }, url.toString(), { timeoutMs: 8000 })
     status = res.status
     if (!res.ok) return { error: await httpErrorCode(res) }
     return { text: await res.text() }

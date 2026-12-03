@@ -11,7 +11,7 @@ import type { CodePuppyEndpoints } from "../shared/codepuppy-config"
 import type { BuildIdentity } from "../shared/build-identity"
 import type { CodePuppyEnvironmentInfo } from "../main/codepuppy-environment"
 // Type-only (erased at build): the IPC row must not restate the wire's kind enum and drift from it.
-import type { AccountStatusV1, LedgerFactKindV1 } from "@codepuppy/contracts-consumer"
+import type { AccountStatusV1, CloudPipelineKind, LedgerFactKindV1 } from "@codepuppy/contracts-consumer"
 import type {
   AuthorizationConfirmationWire,
   CapabilityDiffWire,
@@ -517,7 +517,8 @@ export type UploadPreview = {
   purpose: "artifact.upload"
   retentionClass: "standard"
 }
-export type CloudUploadIntent = { kind: "code-review" }
+/** #1895:kind 取自 vendored cloud-pipeline-registry.json;`input` 是该管线的输入(平台按注册表校验)。 */
+export type CloudUploadIntent = { kind: CloudPipelineKind; input?: Record<string, unknown> }
 export type CloudUploadResult =
   | { status: "consent-required"; requestId: string; preview: UploadPreview }
   | { status: "sent"; privacy: "clear" | "confirmed"; job: CloudDispatchResult; directory: string }

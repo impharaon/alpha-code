@@ -29,7 +29,7 @@ export function accountResultState(result: unknown): "ready" | "recovering" | "f
   const status = (result as { status?: unknown }).status
   if (typeof status === "number")
     return status === 408 || status === 425 || status === 429 || status >= 500 ? "recovering" : "failed"
-  // 非 HTTP 结局(createAuthedGet 本地铸造的封闭集):具名白名单,**默认方向仍是 failed** ——
+  // 非 HTTP 结局(MainCloudHttpClient.request 本地铸造的封闭集):具名白名单,**默认方向仍是 failed** ——
   // status 缺席时不得因为「它是个 error 对象」就 recovering。
   const error = String(result.error)
   return error === "network" || error === "unauthorized" || error === "not-authenticated" ? "recovering" : "failed"

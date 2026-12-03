@@ -10,7 +10,7 @@ import { decodeEndpointDiscovery } from "./codepuppy-endpoints"
 //
 // This file is deliberately NOT a second copy of the shape. It feeds the fixture `value` into the
 // SHIPPED decoders — decodeEndpointDiscovery(), and the decode function fetchAccountSummary()
-// hands to createAuthedGet — so the only way an upstream change turns this red is the real
+// hands to MainCloudHttpClient.request — so the only way an upstream change turns this red is the real
 // consumer path rejecting it. Bumping the pin to a release with an incompatible shape fails here.
 
 const vendorRoot = resolve(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-web")

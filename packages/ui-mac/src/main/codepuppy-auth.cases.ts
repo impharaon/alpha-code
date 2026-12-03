@@ -6,7 +6,7 @@ import { existsSync, readdirSync, statSync, mkdtempSync, readFileSync, rmSync, w
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { ContractIncompatibleError, type RoutePurpose } from "@codepuppy/contracts-consumer"
-import { createAuthedGet } from "./codepuppy-account-request"
+import { createMainCloudHttpClient } from "./main-cloud-http-client"
 import { deepLinkFor } from "../shared/route-manifest"
 
 const logger = { log: () => {}, warn: () => {}, error: () => {} }
@@ -1315,9 +1315,9 @@ describe("the rotation wait is bounded", () => {
   }, 40_000)
 })
 
-// R1 Minor1:#601 退出条件② 此前只在 createAuthedGet 的单测里数了几次调用 —— 既没跨过那个
-// 已退役的 30 秒窗口,也没经过生产 composition。这条走真实链路:真 refreshTokens + 真 createAuthedGet,
-// 并把系统时钟真的推过 30 秒窗口若干轮。REQ-236 `#1562` 起续期热应用,引擎重启恰好 0 次。
+// R1 Minor1:#601 退出条件② 此前只在账户读的单测里数了几次调用 —— 既没跨过那个
+// 已退役的 30 秒窗口,也没经过生产 composition。这条走真实链路:真 refreshTokens + 真 MainCloudHttpClient
+// (#1895 起账户读经它发出),并把系统时钟真的推过 30 秒窗口若干轮。REQ-236 `#1562` 起续期热应用,引擎重启恰好 0 次。
 describe("a persistently 401 account endpoint (production composition)", () => {
   test("drives exactly one refresh, one hot apply and zero engine restarts across a span well past the retired 30s window", async () => {
     storeAuth({
@@ -1340,16 +1340,18 @@ describe("a persistently 401 account endpoint (production composition)", () => {
         expires_in: 3600,
       })
     }) as typeof fetch
-    const authedGet = createAuthedGet({
-      accountBase: () => "https://account.invalid",
-      getAccessToken,
+    const client = createMainCloudHttpClient({
+      fetch: fetchStub((input, init) => globalThis.fetch(input, init)),
+      accessToken: getAccessToken,
+      archiveToken: () => undefined,
       refreshTokens,
       authIdentityEpoch: getAuthIdentityEpoch,
-      fetch: fetchStub((input, init) => globalThis.fetch(input, init)),
-      warn: () => {},
       isContractIncompatibleError: () => false,
       reportContractFailure: () => {},
+      warn: () => {},
     })
+    const authedGet = (path: string, purpose: RoutePurpose, decode: (text: string) => string) =>
+      client.request({ tokenDomain: "platform_access", purpose }, `https://account.invalid${path}`, { method: "GET" }, decode)
 
     const base = Date.now()
     for (let round = 0; round < 6; round++) {

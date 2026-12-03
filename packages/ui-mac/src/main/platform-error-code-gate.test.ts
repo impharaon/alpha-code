@@ -32,12 +32,11 @@ const THROAT_FILE = "platform-error-code.ts"
 /** 经咽喉的出口枚举(轴②钉死)。新增出口 ⇒ 这里红 ⇒ 显式登记,不许静默接入。 */
 const ENUMERATED_MEMBERS = [
   "catalog-refresher.ts", // `#1556`:BYOK 预置目录拉取的拒绝同样经咽喉分类
-  "codepuppy-account-request.ts",
   "codepuppy-artifact-download.ts",
-  "codepuppy-cloud-jobs.ts",
-  "codepuppy-cloud-schedules.ts",
   "codepuppy-platform-models.ts",
   "codepuppy-video-transport.ts", // #1775: video upload failures use the existing platform error authority
+  // #1895:账户读、云任务、云定时任务三处出口并进 MainCloudHttpClient,在那一处经咽喉分类(不再各自 import)。
+  "main-cloud-http-client.ts",
 ]
 
 /** 递归枚举 src/main 生产源(测试与用例文件被 tsconfig 排除在 typecheck 外,也不在本闸辖区)。 */

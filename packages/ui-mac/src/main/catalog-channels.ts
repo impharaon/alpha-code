@@ -3,6 +3,7 @@ import type { PackagesStore } from "./packages-store/index"
 import { channelRollbackError, channelVerification, recordChannelVerification, type ChannelVerification } from "./packages-store/channel-state"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
+import { resolveEndpoints } from "./codepuppy-endpoints"
 // catalog-channels — signed channel metadata 消费端验证机器(REQ-101 A 侧,issue #193;#314 snapshot)。
 //
 // 合同:alpha-web `contracts/catalog-channels/CONTRACT.md` @ 6a11567(§4 拒绝矩阵 R1–R13,§5 校验顺序)。
@@ -32,7 +33,8 @@ import { createHash, createPublicKey, verify as edVerify } from "node:crypto"
 import * as fs from "node:fs"
 import * as path from "node:path"
 
-export const CHANNEL_BASE_URL = "https://codepuppy.cn/catalog/v2"
+/** #1895:目录频道基址随 web 域走(EndpointRouter),不写死主机 —— 换环境时频道跟着换。 */
+export const channelBaseUrl = (web: string = resolveEndpoints().web) => `${web.replace(/\/+$/, "")}/catalog/v2`
 /** 桌面端内置信任根(与目录发布方的验签公钥同源;spki der base64)。 */
 export const BUILTIN_CATALOG_PUBKEY_B64 = "MCowBQYDK2VwAyEAqBBmG0mbZ3tZF7Vt8VEWhgm1RQdF2boFU5uUTSmsgHI="
 
@@ -840,7 +842,7 @@ export async function refreshChannelCatalog(
   const rollback = (candidate: ChannelVerification) => store.read(db => channelRollbackError(db, candidate))
   const fetchImpl = deps.fetchImpl ?? fetch
   const nowMs = (deps.now ?? Date.now)()
-  const baseUrl = (deps.baseUrl ?? CHANNEL_BASE_URL).replace(/\/+$/, "")
+  const baseUrl = (deps.baseUrl ?? channelBaseUrl()).replace(/\/+$/, "")
   const builtinKeyB64 = deps.builtinKeyB64 ?? BUILTIN_CATALOG_PUBKEY_B64
   const builtin = { keyId: keyIdOfSpkiDerB64(builtinKeyB64), publicKey: builtinKeyB64 }
   const loud = (msg: string) => console.error(`[catalog-channels] ${channel}: ${msg}`)

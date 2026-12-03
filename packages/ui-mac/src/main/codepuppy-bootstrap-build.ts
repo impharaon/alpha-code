@@ -21,8 +21,6 @@ import { CLOUD_MCP_SERVER_NAME } from "./cloud-web-search"
 import { secretFileRef } from "./codepuppy-secret-files"
 import { engineDesktopToggles } from "./engine-server-options"
 import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
-import { readAppliedByokCatalog } from "./codepuppy-live-allowlist"
-import { byokOutputCaps } from "./byok-adapters"
 import { platformLimits } from "./platform-config"
 import { endpointRouteRef, endpointRouteSelection } from "./codepuppy-endpoints"
 import { layoutPaths } from "./user-data-layout"
@@ -126,7 +124,6 @@ export function buildCodePuppyBootstrap(input: CodePuppyBootstrapInput): CodePup
         : {}),
       officeMcpManifest: input.officeMcpManifest,
     },
-    byokOutputCaps: byokOutputCaps(readAppliedByokCatalog(input.userDataPath).byok),
     modelTimeouts: {
       headersMs: platformLimits.timeouts.model_headers_ms,
       chunkMs: platformLimits.timeouts.model_chunk_ms,

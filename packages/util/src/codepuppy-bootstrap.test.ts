@@ -325,9 +325,15 @@ test("the launcher descriptor parses strictly: two platforms, an absolute entry 
     expect(failure({ ...valid(), launchers: { ...launchers, ...change } }).path).toBe(path)
 })
 
-test("BYOK caps and model timeouts are strict same-build bootstrap fields", () => {
-  const fields = { byokOutputCaps: [{ engineProviderID: "deepseek-byok", apiModelID: "deepseek-flash", baseURL: "https://api.deepseek.com/v1", value: 393216 }], modelTimeouts: { headersMs: 300000, chunkMs: 900000 } }
+test("model timeouts are a strict same-build bootstrap field", () => {
+  const fields = { modelTimeouts: { headersMs: 300000, chunkMs: 900000 } }
   expect(parseCodePuppyBootstrap({ ...valid(), ...fields })).toMatchObject(fields)
-  for (const cap of [{ ...fields.byokOutputCaps[0], value: 0 }, { ...fields.byokOutputCaps[0], value: Number.MAX_SAFE_INTEGER + 1 }, { ...fields.byokOutputCaps[0], baseURL: "https://user:pass@api.deepseek.com" }, { ...fields.byokOutputCaps[0], keyEnv: "KEY" }]) expect(() => parseCodePuppyBootstrap({ ...valid(), byokOutputCaps: [cap] })).toThrow(CodePuppyBootstrapError)
   expect(() => parseCodePuppyBootstrap({ ...valid(), modelTimeouts: { headersMs: 0, chunkMs: 1 } })).toThrow(CodePuppyBootstrapError)
+})
+
+// #1896: the BYOK output-cap readings are retired — the real output limit reaches the engine from the applied BYOK catalog
+// as each model's `limit.output`. A document still carrying the field is a different build's document and is rejected.
+test("byokOutputCaps is no longer a bootstrap field", () => {
+  const cap = { engineProviderID: "deepseek-byok", apiModelID: "deepseek-flash", baseURL: "https://api.deepseek.com/v1", value: 393216 }
+  expect(failure({ ...valid(), byokOutputCaps: [cap] }).path).toBe("byokOutputCaps")
 })

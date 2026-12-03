@@ -1,6 +1,4 @@
-import catalog from "../src/main/codepuppy-models.json"
-import { byokOutputCaps } from "../src/main/byok-adapters"
-import { ENVIRONMENTS, type ByokCatalogV2 } from "@codepuppy/contracts-consumer"
+import { ENVIRONMENTS } from "@codepuppy/contracts-consumer"
 import { configureUserDataPath } from "../src/main/user-data-path"
 import { mkdirSync } from "node:fs"
 import { configureEngineStoragePaths } from "../src/main/engine-paths"
@@ -55,7 +53,6 @@ export type TestBootstrapInput = Partial<Paths> &
     sidecarGeneration?: number
     documents?: CodePuppyBootstrap["documents"]
     modelTimeouts?: CodePuppyBootstrap["modelTimeouts"]
-    byokOutputCaps?: CodePuppyBootstrap["byokOutputCaps"]
     launchers?: CodePuppyBootstrap["launchers"]
   }
 
@@ -93,7 +90,6 @@ export function testBootstrap(input: TestBootstrapInput): CodePuppyBootstrap {
     sidecarGeneration,
     documents,
     modelTimeouts,
-    byokOutputCaps: caps,
     launchers,
     ...paths
   } = input
@@ -137,7 +133,6 @@ export function testBootstrap(input: TestBootstrapInput): CodePuppyBootstrap {
     ...(documents ? { documents } : {}),
     ...(modelTimeouts ? { modelTimeouts } : {}),
     ...(launchers ? { launchers } : {}),
-    byokOutputCaps: caps ?? byokOutputCaps(catalog.byokCatalog as ByokCatalogV2),
   })
 }
 

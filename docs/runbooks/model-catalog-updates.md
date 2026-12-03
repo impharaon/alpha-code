@@ -22,7 +22,7 @@ review_after: 2027-02-23
 
 | 半 | 改哪个文件(alpha-platform `packages/gateway`) | 桌面端读的接口 | 部署后验证 |
 | --- | --- | --- | --- |
-| A 平台代理 | `src/models.config.json`(模型、`routes`、`aliases`、`roles`、`editionModels`、`display`、档位)+ 台账 `route-leg-reachability.json`、`src/price-adjudications.json` + 生成夹具 | `GET /v1/models`(ModelCatalogV3,有登录态带 bearer) | 探针 1–5 |
+| A 平台代理 | `src/models.config.json`(模型、`routes`、`aliases`、`roles`、`editionModels`、`display`、档位)+ 台账 `route-leg-reachability.json`、`src/price-adjudications.json` + 生成夹具 | `GET /v1/models`(ModelCatalogV4,有登录态带 bearer) | 探针 1–5 |
 | B BYOK | `src/byok-catalog.json`(`catalog_version` 加一)+ 生成夹具 | `GET /v1/byok-catalog?schema_version=2`(ByokCatalogV2,不带凭据) | 探针 6 |
 
 - [ ] A:新模型、换代的旧 id 进 `aliases`、`roles` / `editionModels` 引用的 id 都已更新
@@ -56,7 +56,7 @@ review_after: 2027-02-23
    - OpenRouter 腿:`bin/verify-openrouter-capability`(核窗口、输出上限,并把直连价与 OpenRouter 现价并排比;有未裁决分歧退出 1)。
    - 直连腿:`verifiedBy` 含「待 owner 复签」时整份配置拒绝装载;owner 过目后跑 `bin/countersign-capabilities --by "<签核人>"`。仓库代码不得代签。
    - 直连价与 OpenRouter 价不一致:要 owner 的原话,记进 `src/price-adjudications.json`(按 模型 / provider / 字段 / keep 逐条);**没有原话就不写**。
-4. **重新生成夹具**:`npm run contracts:generate`(写 `contracts/v3/fixtures/producer/model-catalog.json`);
+4. **重新生成夹具**:`npm run contracts:generate`(写 `contracts/v4/fixtures/producer/model-catalog.json`,桌面钉的是这一份;同一命令仍会写 v3 那份,桌面已不读);
    价格的第二道锚 `test/fixtures/live-config-expectations.json` 手改成新的单价 / 窗口 / 输出上限。
 5. **跑检查**:`npm run verify:output-caps`(`maxOutputTokens` 必须等于 `outputCapReading.value`)、`npm run verify:route-legs`、
    `bin/verify-openrouter-capability`。相关用例:
@@ -87,11 +87,11 @@ review_after: 2027-02-23
 在**已有 provider**(`byok-adapters.ts` 适配器表里有的)上增删模型、改名称 / 徽标 / 档位 / 能不能看图,全在 `src/byok-catalog.json`:
 
 1. **改清单**(ByokCatalogV2):
-   - `providers[].models` 加 `{ id, name, reasoning?, variants?, image_input, max_output_tokens? }`;`id` 用上游真实 model id。每个模型自带完整元数据,
+   - `providers[].models` 加 `{ id, name, reasoning?, variants?, image_input, context_window, max_output_tokens }`;`id` 用上游真实 model id。每个模型自带完整元数据,
      不从平台同名条目借(同一模型经直连与经 OpenRouter 形状不同)。
    - provider 级可改 `name`、`brand`、`preset`(是否出现在「添加节点」快捷卡)与顺序。
    - **`catalog_version` 加一**(单调递增整数)。桌面端只采纳更高版本;撤一次坏发布 = 再发更高的版本,不回退版本号。
-   - `max_output_tokens` 只填同一模型直连端点有依据的正安全整数；缺席沿用引擎默认。桌面将它与内置适配器 URL 配对后经 bootstrap 交给 ext，不另存读数表。新桌面遇到 `unsupported_schema_version` 保留 LKG / 随包 v2，不请求 v1。
+   - `context_window` 与 `max_output_tokens` 必填(schema 要求),只填同一模型直连端点有依据的正安全整数。桌面把两者注入成引擎该模型的 `limit`;一次请求的输出预算只抬向 `max_output_tokens`、且不越过剩余窗口(ext `output-budget.ts`,#1896),不另存读数表。新桌面遇到 `unsupported_schema_version` 保留 LKG / 随包 v2，不请求 v1。
    - 不写 `baseURL` / `keyEnv` / `compat` / `npm`:schema 不允许,网关装载失败;发出去桌面端也整份拒绝。
 2. **`image_input`(每个模型必填 `true` / `false`)**:抄 models.dev 同名模型 `modalities.input` 是否含 `image`,查与该 provider
    适配器 `baseURL` 同端点的 models.dev provider(`api.moonshot.cn` ⇒ `moonshotai-cn`、`dashscope.aliyuncs.com` ⇒ `alibaba-cn`、
@@ -154,4 +154,4 @@ review_after: 2027-02-23
 - preview / 实验模型在展示名里带 "Preview",避免用户当正式版依赖。
 - **同步失败有出口**:`GET /v1/models` 或 `GET /v1/byok-catalog?schema_version=2` 拉不下来或校验不过时,窗口顶部出现 warning 横幅,说明是哪一份并带分类码
   (`rate_limited` / `unauthorized` / `http-503` / `contract-incompatible` …),排障先看它;一份成功只收掉它自己那条。
-- **改了没生效?** 先分清已下载还是已应用(见「生效时机」)。平台段写「平台模型清单尚未获取」= 这台机器还没拿到过有效的平台清单(网络 / 登录 / 网关未部署 V3)。
+- **改了没生效?** 先分清已下载还是已应用(见「生效时机」)。平台段写「平台模型清单尚未获取」= 这台机器还没拿到过有效的平台清单(网络 / 登录 / 网关未部署 V4)。从 0.3.0 升级上来的机器,旧的 V3 缓存不再被读,首次拉到 V4 之前也是这一句(#1896)。

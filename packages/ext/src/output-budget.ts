@@ -9,8 +9,8 @@
 // 后一条只在目录上限高于 256000 时改变结果:它保住 SPEC-byok-output-limits AC-01 与平台节点今天交给网关时就有的、高于
 // 256000 的输出能力,同时不越过剩余窗口。网关仍按 route 上限封顶(`min(客户端值, route.maxOutputTokens)`)。
 //
-// 取代了两条旧腿:平台节点删 maxTokens 交网关填(REQ-153,`platform-output-cap.ts`)、直连按 bootstrap 读数无条件抬
-// (REQ-156,`byok-output-cap.ts`)—— 两者都会越过剩余窗口。
+// 取代了两条旧腿:平台节点删 maxTokens 交网关填(REQ-153)、直连按启动文档里的 `byokOutputCaps` 读数无条件抬(REQ-156)
+// —— 两者都会越过剩余窗口,`#1896` 一并删除。
 import { Token } from "@opencode/core/util/token"
 
 /**

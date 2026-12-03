@@ -1082,3 +1082,47 @@ test("an identical mark cannot skip a queued newer durable verification", async 
   await newer
   await expect(stale).rejects.toThrow("R5")
 })
+
+test("bundled coherent sets advance each active channel and converge after a database failure", async () => {
+  const { advanceCatalogSnapshot } = await import("./catalog-channels")
+  const key = genKey()
+  // Shapes and payload are the existing alpha-web producer/testvector formats above.
+  const candidate = (channel: "stable" | "preview" | "dev", sequence: number) => {
+    const trust = trustDoc(key, { sequence })
+    const advisories = advisoriesDoc(key, [], { sequence })
+    const body = payloadOf(`2.0.${sequence}`)
+    const doc = channelDoc(key, body, { channel, sequence })
+    const snapshot = snapshotDoc(key, { trust, advisories, [channel]: doc }, { sequence })
+    return { stateVersion: 2, trust, trustAnchor: trust, advisories, channels: { [channel]: { doc, payload: { body, sig: signB64(body, key) }, snapshot } } }
+  }
+  const deps = { store, now: () => NOW, builtinKeyB64: key.publicKeyB64 }
+  for (const channel of ["stable", "preview", "dev"] as const) {
+    const current = candidate(channel, 2)
+    // Same global trust/advisories at sequence 2; channel-specific snapshot bytes must advance too.
+    if (channel !== "stable") current.channels[channel]!.snapshot = snapshotDoc(key, { trust: current.trust, advisories: current.advisories, [channel]: current.channels[channel]!.doc }, { sequence: channel === "preview" ? 3 : 4 })
+    expect(await advanceCatalogSnapshot(dir, channel, current, deps)).toBe(true)
+    expect(readChannelLastKnownGood(dir, channel, JSON.parse(current.trust.body), NOW, store)?.catalog.version).toBe("2.0.2")
+    const before = fs.readFileSync(channelStatePath(dir), "utf8")
+    expect(await advanceCatalogSnapshot(dir, channel, candidate(channel, 1), deps)).toBe(false)
+    expect(fs.readFileSync(channelStatePath(dir), "utf8")).toBe(before)
+  }
+  const next = candidate("stable", 5)
+  const before = fs.readFileSync(channelStatePath(dir), "utf8")
+  fs.chmodSync(path.dirname(channelStatePath(dir)), 0o500)
+  try { await expect(advanceCatalogSnapshot(dir, "stable", next, deps)).rejects.toThrow() }
+  finally { fs.chmodSync(path.dirname(channelStatePath(dir)), 0o700) }
+  expect(fs.readFileSync(channelStatePath(dir), "utf8")).toBe(before)
+  expect(store.read(db => db.prepare("SELECT sequence FROM channel_state WHERE document = 'channel:stable'").get())?.sequence).toBe(2)
+  store.read(db => db.prepare("CREATE TRIGGER fail_channel_insert BEFORE INSERT ON channel_state BEGIN SELECT RAISE(ABORT, 'injected catalog commit failure'); END").get())
+  await expect(advanceCatalogSnapshot(dir, "stable", next, deps)).rejects.toThrow()
+  expect(JSON.parse(fs.readFileSync(channelStatePath(dir), "utf8")).channels.stable.doc.body).toBe(next.channels.stable!.doc.body)
+  expect(store.read(db => db.prepare("SELECT sequence FROM channel_state WHERE document = 'channel:stable'").get())?.sequence).toBe(2)
+  store.read(db => db.prepare("DROP TRIGGER fail_channel_insert").get())
+  await store.close()
+  store = openPackagesStore({ userDataPath: dir, pluginDataHome: path.join(dir, "engine"), credentialPush: async () => {}, runtimeSnapshot: () => {}, engineProjection: () => {}, projectProjection: () => {}, engineReload: () => {}, log: () => {} })
+  store.recover()
+  deps.store = store
+  expect(await advanceCatalogSnapshot(dir, "stable", candidate("stable", 4), deps)).toBe(false)
+  expect(await advanceCatalogSnapshot(dir, "stable", next, deps)).toBe(true)
+  expect(store.read(db => db.prepare("SELECT sequence FROM channel_state WHERE document = 'channel:stable'").get())?.sequence).toBe(5)
+})

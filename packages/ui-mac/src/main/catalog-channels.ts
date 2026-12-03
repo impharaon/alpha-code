@@ -1,6 +1,6 @@
 import { decodePluginCatalogV2, type CatalogDecodeResult } from "@codepuppy/kernel"
 import type { PackagesStore } from "./packages-store/index"
-import { channelRollbackError, channelVerification, recordChannelVerification, type ChannelVerification } from "./packages-store/channel-state"
+import { channelVerificationError, channelRollbackError, channelVerification, recordChannelVerification, type ChannelVerification } from "./packages-store/channel-state"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 import { resolveEndpoints } from "./codepuppy-endpoints"
@@ -759,6 +759,50 @@ export function verifyCatalogSnapshot(snapshot: SignedCatalogSnapshot, channel: 
   const adv = verifyAdvisoriesBytes(Buffer.from(advisories.body), advisories.sig, trust.doc, nowMs, { requireUnexpired: false, requireWindow: false })
   if (!adv.ok || snap.doc.entries.advisories?.sha256 !== sha256Hex(advisories.body) || snap.doc.entries.advisories?.sequence !== adv.doc.sequence) return null
   return { ...set, trust, snapshot: snap, advisories: adv.doc }
+}
+
+/** Bundled candidates advance only as a fully verified, non-regressing set for the requested channel. */
+export async function advanceCatalogSnapshot(userDataPath: string, channel: ChannelName, candidate: SignedCatalogSnapshot, deps: ChannelClientDeps = {}): Promise<boolean> {
+  const now = (deps.now ?? Date.now)()
+  const key = deps.builtinKeyB64 ?? BUILTIN_CATALOG_PUBKEY_B64
+  const verified = verifyCatalogSnapshot(candidate, channel, now, key)
+  if (!verified) return false
+  const store = deps.store ?? (await import("./packages-store/service")).packagesStore(userDataPath)
+  const documents = (state: SignedCatalogSnapshot, bundle: NonNullable<ReturnType<typeof verifyCatalogSnapshot>>) => [
+    channelVerification("trust", bundle.trust.doc, bundle.trust.body, now),
+    channelVerification("snapshot", bundle.snapshot.doc, bundle.snapshot.body, now),
+    channelVerification("advisories", bundle.advisories, state.advisories!.body, now),
+    channelVerification("channel:" + channel, bundle.doc, bundle.docBody, now),
+  ]
+  const marks = documents(candidate, verified)
+  const regression = (previous: SignedCatalogSnapshot) => {
+    const current = verifyCatalogSnapshot(previous, channel, now, key)
+    const priorTrust = cachedTrustFromSnapshot(previous, key, now)
+    const priorAdvisories = priorTrust ? readAdvisoriesLKG(userDataPath, priorTrust.doc, now) : null
+    const priorSnapshot = priorTrust ? cachedSnapshotFromSnapshot(previous, channel, priorTrust.doc, now) : null
+    const priorMarks = [
+      ...(current ? documents(previous, current) : []),
+      ...(priorTrust ? [channelVerification("trust", priorTrust.doc, priorTrust.body, now)] : []),
+      ...(priorAdvisories ? [channelVerification("advisories", priorAdvisories.doc, previous.advisories!.body, now)] : []),
+      ...(priorSnapshot?.status === "valid" ? [channelVerification("snapshot", priorSnapshot.doc, priorSnapshot.body, now)] : []),
+    ]
+    const oldAdvisories = readAdvisoriesLKG(userDataPath, verified.trust.doc, now)
+    return marks.some(mark => priorMarks.some(prior => prior.document === mark.document && channelVerificationError(mark, prior))) || !!(oldAdvisories && advisoriesRetentionError(oldAdvisories.doc, verified.advisories))
+  }
+  if (regression(readStateFile(userDataPath)) || store.read(db => marks.some(mark => channelRollbackError(db, mark)))) return false
+  await recordChannelVerification(store, marks, () => {
+    const previous = readStateFile(userDataPath)
+    if (regression(previous)) throw new Error("coherent catalog set regressed before publication")
+    // Preserve unrelated channels; payload is embedded beside its signed pointer and snapshot.
+    writeLayerFile(channelStatePath(userDataPath), JSON.stringify({
+      ...previous, stateVersion: Math.max(previous.stateVersion ?? 1, 2),
+      trust: candidate.trust, trustAnchor: candidate.trustAnchor,
+      advisories: candidate.advisories,
+      advisoriesHighWater: { sequence: verified.advisories.sequence, sha256: sha256Hex(candidate.advisories!.body) },
+      channels: { ...previous.channels, [channel]: { ...candidate.channels![channel], fetchedAt: new Date(now).toISOString() } },
+    }))
+  })
+  return true
 }
 
 function writeState(userDataPath: string, mutate: (st: SignedCatalogSnapshot) => void): boolean {

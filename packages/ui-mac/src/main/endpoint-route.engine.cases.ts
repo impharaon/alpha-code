@@ -46,7 +46,7 @@ class Child extends EventEmitter {
   }
   kill() { queueMicrotask(() => this.emit("exit", 0)) }
 }
-mockElectron(() => ({ app: { isPackaged: false, on: () => {}, off: () => {}, getPath: () => userData, getVersion: () => "test" }, utilityProcess: { fork: () => new Child() }, BrowserWindow: class {}, dialog: {}, ipcMain: { handle: () => {} } }))
+mockElectron(() => ({ session: { defaultSession: { resolveProxy: async () => "DIRECT" } }, app: { isPackaged: false, on: () => {}, off: () => {}, getPath: () => userData, getVersion: () => "test" }, utilityProcess: { fork: () => new Child() }, BrowserWindow: class {}, dialog: {}, ipcMain: { handle: () => {} } }))
 mock.module("virtual:opencode-server", () => ({ normalizeEngineConfigDocument, checkEngineConfigDocument }))
 mock.module("./logging", () => ({ getLogger: () => ({ log: () => {}, warn: () => {}, error: () => {} }), write: () => {}, rotateServerLogs: () => {} }))
 mock.module("./store", () => ({ getStore: () => ({ get: () => null, set: () => {}, delete: () => {} }) }))
@@ -271,7 +271,7 @@ test("E1 refused engine CONNECT triggers an immediate route change and periodic 
     const send = f.turn(id, "refused entry")
     await until(() => currentRoute() === "direct", 6000)
     const directMs = Date.now() - started
-    const failure = proxyRecords.slice(before).find((record) => record.event === "egress.connect" && record.reason === "dial-failed" && record.host === "model-relay.test")
+    const failure = proxyRecords.slice(before).find((record) => record.event === "egress.connect" && record.reason === "dial-failed" && record.host === new URL(preferred.platform).hostname)
     expect(failure).toBeDefined()
     expect(f.probes()).toBeGreaterThan(2)
     await send

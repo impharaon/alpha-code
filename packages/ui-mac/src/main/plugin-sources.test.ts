@@ -92,7 +92,12 @@ test("successful index and pinned archive bytes are reused within the applicatio
   expect(one.ok && two.ok && one.capture === two.capture).toBe(true)
   // §4.7:每份清单先请求一次转发入口(本夹具不答)再取原地址;两次搜索之间索引与归档都复用,所以原地址仍是 5 次、转发各 1 次。
   expect(requests.filter((url) => !url.startsWith("https://alpha-github-hk.tidelabs.click/"))).toHaveLength(5)
-  expect(requests.filter((url) => url.startsWith("https://alpha-github-hk.tidelabs.click/")).sort()).toEqual([RELAY_CLAUDE, RELAY_CODEX])
+  expect(requests.filter((url) => url.startsWith("https://alpha-github-hk.tidelabs.click/")).sort()).toEqual([
+    RELAY_CLAUDE, RELAY_CODEX,
+    "https://alpha-github-hk.tidelabs.click/codeload/anthropics/claude-plugins-official/tar.gz/refs/heads/main",
+    "https://alpha-github-hk.tidelabs.click/mcp-registry/v0.1/servers?search=playwright&version=latest",
+    "https://alpha-github-hk.tidelabs.click/npmjs/-/v1/search?text=playwright%20keywords%3Aopencode-plugin&size=250&from=0",
+  ].sort())
   expect(requests.every((url) => !url.includes("api.github.com"))).toBe(true)
 })
 
@@ -301,7 +306,7 @@ test("folder and pinned Git captures preserve equal OpenCode entries and origina
 test("npm integrity mismatch is source-unreachable and failed queries retry", async () => {
   let attempts = 0
   const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: async (url) => {
-    if (url.includes("/-/v1/search?") && ++attempts === 1) return new Response("unavailable", { status: 503 })
+    if (url.includes("/-/v1/search?") && ++attempts <= 2) return new Response("unavailable", { status: 503 })
     if (url === npm.tarballUrl) {
       const bytes = await Bun.file(join(fixtureRoot, "opencode/npm/package.tgz")).bytes()
       bytes[100] = bytes[100]! ^ 1
@@ -313,10 +318,10 @@ test("npm integrity mismatch is source-unreachable and failed queries retry", as
   const result = await sources.searchSources("skills")
   const candidate = result.candidates.find((entry) => entry.upstream.npm === npm.name)!
   expect(await sources.captureCandidate(candidate.id)).toMatchObject({ ok: false, code: "source-unreachable" })
-  expect(attempts).toBe(2)
+  expect(attempts).toBe(4)
 })
 
-test("an npm rate-limit answer mid-pagination is waited out, not reported as the source being unavailable", async () => {
+test("an npm relay rate-limit answer falls back once to origin without waiting", async () => {
   // Recorded 2026-11-19 by replaying the app's paging for "Excel keywords:opencode-plugin" (total 3307 ⇒ 14 pages of 250):
   // registry.npmjs.org answered page 12 with Cloudflare's rate limit — HTTP 429, `retry-after: 0`, text/plain "error code: 1015".
   // The source then showed 「来源服务暂时不可用」 for every OpenCode result.
@@ -729,7 +734,7 @@ test("§4.7 E-5 转发入口答清单:两个来源经转发成功,不请求原 r
   expect(result.sources.find((source) => source.source === "claude-marketplace")).toMatchObject({ status: "ok", matched: 1 })
   expect(result.sources.find((source) => source.source === "codex-marketplace")).toMatchObject({ status: "ok" })
   expect((await sourcesModule()).allPluginSourcesSucceeded(result.sources)).toBe(true)
-  expect(requested.filter((address) => address.startsWith("https://alpha-github-hk.tidelabs.click/")).sort()).toEqual([RELAY_CLAUDE, RELAY_CODEX])
+  expect(requested.filter((address) => address.startsWith("https://alpha-github-hk.tidelabs.click/raw/")).sort()).toEqual([RELAY_CLAUDE, RELAY_CODEX])
   expect(requested.some((address) => address.startsWith("https://raw.githubusercontent.com/"))).toBe(false)
 })
 
@@ -1031,4 +1036,44 @@ test("npm distribution fetch rejects private or insecure tarballs and disables r
     if (tarball !== npm.tarballUrl) expect(requests.some(request => request.url === tarball)).toBe(false)
     expect(requests.some(request => request.url === "https://127.0.0.1/private.tgz")).toBe(false)
   }
+})
+
+test("four marketplaces relay searches, details and allowlisted archives before origin", async () => {
+  const requested: string[] = []
+  const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: async (url) => {
+    requested.push(url)
+    const parsed = new URL(url)
+    if (parsed.hostname !== "alpha-github-hk.tidelabs.click") throw new Error("origin must not be needed")
+    const original = parsed.pathname.startsWith("/raw/") ? "https://raw.githubusercontent.com" + parsed.pathname.slice(4)
+      : parsed.pathname.startsWith("/codeload/") ? "https://codeload.github.com" + parsed.pathname.slice(9)
+      : parsed.pathname.startsWith("/npmjs/") ? "https://registry.npmjs.org" + parsed.pathname.slice(6)
+      : "https://registry.modelcontextprotocol.io" + parsed.pathname.slice(13)
+    return fixtureFetch(original + parsed.search)
+  } })
+  for (const query of ["context7", "skills", "io.github.github/github-mcp-server"]) {
+    const result = await sources.searchSources(query)
+    expect(result.sources.every(source => source.status === "ok")).toBe(true)
+    for (const candidate of result.candidates.filter(candidate => candidate.source !== "catalog")) await sources.captureCandidate(candidate.id)
+  }
+  expect(requested.some(url => url.includes("/codeload/anthropics/claude-plugins-official/"))).toBe(true)
+  expect(requested.some(url => url.includes("/npmjs/-/v1/search?text="))).toBe(true)
+  expect(requested.some(url => url.includes("/npmjs/") && url.includes(".tgz"))).toBe(true)
+  expect(requested.some(url => url.includes("/mcp-registry/v0.1/servers/io.github.github%2Fgithub-mcp-server/versions/"))).toBe(true)
+})
+
+test.each([429, 503])("all marketplace relay failures fall back once to origin (HTTP %s)", async status => {
+  const requested: string[] = []
+  const sources = (await sourcesModule()).createPluginSources({ catalog: async () => [], fetch: async url => {
+    requested.push(url)
+    if (new URL(url).hostname === "alpha-github-hk.tidelabs.click") return new Response("unavailable", { status, headers: { "retry-after": "3600" } })
+    return fixtureFetch(url)
+  } })
+  const result = await sources.searchSources("skills")
+  expect(result.sources.every(source => source.status === "ok")).toBe(true)
+  const candidate = result.candidates.find(candidate => candidate.upstream.npm === npm.name)!
+  expect(await sources.captureCandidate(candidate.id)).toMatchObject({ ok: true })
+  expect(requested.filter(url => url === npm.tarballUrl)).toHaveLength(1)
+  expect(requested.filter(url => url === "https://alpha-github-hk.tidelabs.click/npmjs" + new URL(npm.tarballUrl).pathname)).toHaveLength(1)
+  expect(requested.filter(url => url.startsWith("https://registry.npmjs.org/-/v1/search?"))).toHaveLength(1)
+  expect(requested.filter(url => url.startsWith("https://registry.modelcontextprotocol.io/v0.1/servers?"))).toHaveLength(1)
 })

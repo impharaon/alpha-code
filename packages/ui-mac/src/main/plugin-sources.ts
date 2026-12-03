@@ -96,23 +96,15 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
   const npmQueries = new Map<string, Promise<{ name: string; version: string; description: string }[]>>()
   // Keep deadline/resource failure provenance private; the source failure wire shape remains unchanged.
   const boundedFailures = new WeakMap<SourceFailure, "network" | "format">()
-  // `waitOutRateLimit: false`(§4.7 的转发那一次):429 就是这一次的失败,交给调用方改取原地址,不在转发上等。
-  const get = async (url: string, signal?: AbortSignal, waitOutRateLimit = true) => {
+  // Each relay/origin is attempted once; rate limits are observable failures, never an internal loop.
+  const request = async (url: string, signal?: AbortSignal) => {
     if (signal?.aborted) throw new SourceError("network", "Source deadline exceeded")
     const controller = new AbortController()
     try {
       return await sourceDeadline((async () => {
         const live = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
-        let response: Response
-        // A rate-limit answer (npm's Cloudflare 429 hits paging through thousands of opencode-plugin packages) is waited
-        // out and the same page asked again until the request deadline; it is not the source being unavailable.
-        for (let attempt = 1; ; attempt++) {
-          response = await (deps.fetch ?? mainOutboundFetch)(url, { signal: live, ...(new URL(url).origin === NPM_REGISTRY ? { redirect: "error" } : {}) }).catch(() => { throw new SourceError("network", "Source request failed") })
-          if (response.status !== 429 || !waitOutRateLimit) break
-          void response.body?.cancel().catch(() => undefined)
-          await rateLimitPause(Number(response.headers.get("retry-after")) * 1000, attempt, live)
-        }
-        if (!response.ok) throw new SourceError("http", "Source returned HTTP " + response.status)
+        const response = await (deps.fetch ?? mainOutboundFetch)(url, { signal: live, redirect: "error" }).catch(() => { throw new SourceError("network", "Source request failed") })
+        if (!response.ok) { void response.body?.cancel().catch(() => undefined); throw new SourceError("http", "Source returned HTTP " + response.status) }
         if (Number(response.headers.get("content-length")) > SOURCE_DOWNLOAD_MAX_BYTES) {
           void response.body?.cancel().catch(() => undefined)
           throw new SourceSizeLimit()
@@ -144,12 +136,28 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       controller.abort()
     }
   }
+  const get = async (url: string, signal?: AbortSignal) => {
+    const parsed = new URL(url)
+    const path = parsed.origin === NPM_REGISTRY ? "/npmjs" + parsed.pathname + parsed.search
+      : parsed.origin === "https://registry.modelcontextprotocol.io" && parsed.pathname.startsWith("/v0.1/") ? "/mcp-registry" + parsed.pathname + parsed.search
+      : parsed.origin === "https://codeload.github.com" && /^\/(anthropics\/claude-plugins-official|openai\/plugins)\/tar.gz\//.test(parsed.pathname) ? "/codeload" + parsed.pathname
+      : undefined
+    if (!path) return request(url, signal)
+    const relay = new AbortController()
+    const timer = setTimeout(() => relay.abort(), MARKETPLACE_RELAY_TIMEOUT_MS)
+    try {
+      return await request(`https://${CODEPUPPY_GITHUB_RELAY_HOST}${path}`, signal ? AbortSignal.any([signal, relay.signal]) : relay.signal)
+    } catch {
+      signal?.throwIfAborted()
+    } finally { clearTimeout(timer) }
+    return request(url, signal)
+  }
   const loadIndex = (market: typeof MARKETPLACES[number], signal?: AbortSignal) => {
     const known = indexes.get(market.source)
     if (known) return known
     const original = market.repository.replace("https://github.com/", "https://raw.githubusercontent.com/") + "/main/" + market.manifest
-    const read = async (url: string, budget?: AbortSignal, waitOutRateLimit?: boolean) => {
-      const bytes = await get(url, budget, waitOutRateLimit)
+    const read = async (url: string, budget?: AbortSignal) => {
+      const bytes = await request(url, budget)
       try { return readMarketplace(bytes, market.ecosystem) } catch { throw new SourceError("format", "Marketplace is not readable") }
     }
     // §4.7:先取香港转发入口(§4.5 白名单 `/raw/<原路径>`),最多 10 s;它的任何失败都改取原地址,用该来源剩下的搜索时限。
@@ -157,7 +165,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
       const relay = new AbortController()
       const timer = setTimeout(() => relay.abort(), MARKETPLACE_RELAY_TIMEOUT_MS)
       try {
-        return await read(`https://${CODEPUPPY_GITHUB_RELAY_HOST}/raw${new URL(original).pathname}`, signal ? AbortSignal.any([signal, relay.signal]) : relay.signal, false)
+        return await read(`https://${CODEPUPPY_GITHUB_RELAY_HOST}/raw${new URL(original).pathname}`, signal ? AbortSignal.any([signal, relay.signal]) : relay.signal)
       } catch {
         // 原地址那一次的结果(成功或失败原因)才是该来源的结论。
       } finally {
@@ -655,17 +663,6 @@ class SourceDeadline extends SourceError {
 class SourceSizeLimit extends SourceError {
   constructor() { super("format", "Source exceeded its archive resource budget") }
 }
-/** The server's Retry-After when it names one, otherwise a growing pause (0.5 s, 1 s, 2 s … at most 8 s); an abort ends it. */
-function rateLimitPause(retryAfterMs: number, attempt: number, signal: AbortSignal): Promise<void> {
-  const ms = Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : Math.min(500 * 2 ** (attempt - 1), 8_000)
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) return reject(new SourceError("network", "Source deadline exceeded"))
-    const timer = setTimeout(() => { signal.removeEventListener("abort", stop); resolve() }, ms)
-    const stop = () => { clearTimeout(timer); reject(new SourceError("network", "Source deadline exceeded")) }
-    signal.addEventListener("abort", stop, { once: true })
-  })
-}
-
 function sourceDeadline<T>(work: Promise<T>, duration: number): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new SourceDeadline()), duration)

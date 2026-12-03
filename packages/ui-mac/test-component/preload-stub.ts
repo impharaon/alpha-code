@@ -53,6 +53,7 @@ export type PreloadStubOverrides = {
   refreshHealth?: () => Promise<CatalogRefreshHealth>
   subscribeRefreshHealth?: (cb: (health: CatalogRefreshHealth) => void) => () => void
   catalogRefresh?: () => Promise<void>
+  subscribeCatalog?: (cb: () => void) => () => void
 }
 
 function createBaseStub(data: PreloadStubData, overrides: PreloadStubOverrides) {
@@ -67,6 +68,7 @@ function createBaseStub(data: PreloadStubData, overrides: PreloadStubOverrides) 
     attachments: { stage: async () => ({ ok: false as const, reason: "not-project" as const }) },
     models: {
       catalog: overrides.catalog ?? (async () => data.catalog),
+      subscribeCatalog: overrides.subscribeCatalog ?? (() => () => {}),
       refreshHealth: overrides.refreshHealth ?? (async () => ({ platform: null, byok: null })),
       subscribeRefreshHealth: overrides.subscribeRefreshHealth ?? (() => () => {}),
       refresh: overrides.catalogRefresh ?? (async () => {}),
@@ -127,6 +129,7 @@ export type AbsentOnPurposeKey =
   // `#1557`:composer 状态行的「重启引擎」走 recovery.retryEngine;需要它的用例自己注入并记录调用。
   | "recovery"
   // ③ 这四个文件到不了的面
+  | "feedback" // Not reachable from composer tests; feedback has its own main IPC integration test.
   | "killSidecar"
   | "installCli"
   | "awaitInitialization"

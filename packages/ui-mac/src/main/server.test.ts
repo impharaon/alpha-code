@@ -47,6 +47,7 @@ mockElectron(() => ({
     // `#1555`:目录刷新器从这里取 userData(只有「目录 fetch 永不 settle」那条用例会走到)。
     getPath: () => userDataPath,
   },
+  session: { defaultSession: { resolveProxy: async () => "DIRECT" } },
   utilityProcess: {
     fork: () => {
       throw new Error("unexpected utilityProcess.fork")
@@ -564,13 +565,16 @@ describe("login-shell import vs the keyless flags (#223 Major 3)", () => {
     process.env.SHELL = fakeLoginShell("root-refresh.sh", { HOME: "/wrong/fresh", XDG_CONFIG_HOME: "/wrong/fresh", XDG_DATA_HOME: "/wrong/fresh", OPENCODE_DB: "/wrong/fresh.db", R8_PROBE_MARKER: "fresh", PATH: "/usr/bin:/bin" })
     writeShellEnvCache(userDataPath, process.env.SHELL, { HOME: "/wrong/cache", XDG_CONFIG_HOME: "/wrong/cache", XDG_DATA_HOME: "/wrong/cache", R8_PROBE_MARKER: "cached", PATH: "/usr/bin:/bin" })
     try {
-      preferAppEnv(userDataPath, context)
+      const applied: (string | undefined)[] = []
+      preferAppEnv(userDataPath, context, () => applied.push(process.env.R8_PROBE_MARKER))
       expect(process.env.R8_PROBE_MARKER).toBe("cached")
       expect(process.env.HOME).toBe(context.roots.home)
       expect(process.env.XDG_CONFIG_HOME).toBe(context.roots.configHome)
       const deadline = Date.now() + 2_000
       while (process.env.R8_PROBE_MARKER !== "fresh" && Date.now() < deadline) await Bun.sleep(5)
       expect(process.env.R8_PROBE_MARKER).toBe("fresh")
+      expect(applied).toContain("cached")
+      expect(applied.at(-1)).toBe("fresh")
       expect(process.env.HOME).toBe(context.roots.home)
       expect(process.env.XDG_CONFIG_HOME).toBe(context.roots.configHome)
       expect(process.env.XDG_DATA_HOME).toBe(context.trustedRoots.XDG_DATA_HOME)

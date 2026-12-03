@@ -288,6 +288,12 @@ export function createSidecarEnv(source: NodeJS.ProcessEnv = process.env, option
 // createSidecarEnv 的白名单里这八个名字本来就放行(上面 EXACT 的 proxy stack 段),这里改写的是**值**。
 
 export const SIDECAR_EGRESS_NO_PROXY = "127.0.0.1,localhost,::1"
+export type EgressProxyEnvV1 = { HTTPS_PROXY?: string; HTTP_PROXY?: string; NO_PROXY: string; no_proxy: string }
+
+/** Replacing a decision also removes the previous decision's lowercase/all-proxy aliases. */
+export function withEgressProxyEnv<T>(env: Record<string, T>, proxy: EgressProxyEnvV1) {
+  return { ...Object.fromEntries(Object.entries(env).filter(([key]) => !["http_proxy", "https_proxy", "all_proxy", "no_proxy"].includes(key.toLowerCase()))), ...proxy }
+}
 
 /**
  * 给定策略代理端口,返回要**覆盖**进 sidecar env 的八个代理变量(纯函数;server.ts 在 fork 前 Object.assign)。

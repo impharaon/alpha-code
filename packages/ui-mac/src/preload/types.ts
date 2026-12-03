@@ -1,3 +1,4 @@
+import type { FeedbackSubmission, FeedbackSubmissionResult } from "../main/feedback-ipc"
 import type { HostCodePreviewRequest, HostCodePreview, HostCodeResult, HostCodeRecoveryRequest, HostCodeRuntimeView } from "../shared/host-code"
 import type { ConnectorLaunchApi } from "../../../util/src/codepuppy-connector-launch"
 import type { DirectoryAccessDescriptionInput, DirectoryAccessDescription, DirectoryWriteApproval, DirectoryWriteApprovalResult } from "../shared/directory-write-approval"
@@ -1402,7 +1403,9 @@ export type ElectronAPI = {
   }
   // alpha model catalog for the model picker. REQ-001:catalog = effective 视图(内置 snapshot 按
   // B 网关 edition 白名单收窄 + liveSync 来源标注;`#1555` 起平台段 = fork 前钉住的已应用目录)。
+  feedback: { submit: (input: FeedbackSubmission) => Promise<FeedbackSubmissionResult> }
   models: {
+    subscribeCatalog: (cb: () => void) => () => void
     catalog: () => Promise<EffectiveCatalog>
     /** #1084:最近一次目录刷新的失败结局,`#1556` 起两份目录各一格(`null` = 那一份最近一次成功)。
      *  启动那次刷新早于 renderer 挂载,所以出口必须同时提供「当前值」与「后续变化」两条。 */

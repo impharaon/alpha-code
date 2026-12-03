@@ -7,6 +7,7 @@ import { resolveEndpointRoute, type RouteSelection } from "./endpoint-routing"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 import { readUserSettings } from "./layer-state"
+import { mainOutboundFetch } from "./main-outbound"
 
 // Capture before applyAuthEnv can fill these. App-filled values are never user exports.
 let inherited: { model: boolean } | undefined
@@ -226,7 +227,7 @@ async function entryHealthy(base: string): Promise<boolean> {
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let response: Response | undefined
   try {
-    response = await fetch(`${base}/health`, { signal: controller.signal, redirect: "error" })
+    response = await mainOutboundFetch(`${base}/health`, { signal: controller.signal, redirect: "error" })
     if (![200, 503].includes(response.status) || !/^application\/(?:[\w.-]+\+)?json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) return false
     reader = response.body?.getReader()
     if (!reader) return false

@@ -52,6 +52,9 @@ test("real signed V2 producer verifies 20 packages and installs GitHub and Supab
     expect("installedDisabled" in installed).toBe(waiting)
   }
   expect(installedPackages().map(pkg => [pkg.manifest.id, pkg.enabled])).toEqual([["package:github", false], ["package:supabase", true]])
+  const before = installedPackages().map(pkg => [pkg.manifest.id, pkg.enabled])
+  await refreshRemoteCatalog(directory, "stable", { ...deps(), fetchImpl: (async () => new Response("offline", { status: 503 })) as typeof fetch })
+  expect(installedPackages().map(pkg => [pkg.manifest.id, pkg.enabled])).toEqual(before)
   expect(server.calls.every(url => url.includes("/catalog/v2/"))).toBe(true)
 })
 
@@ -61,7 +64,7 @@ test("stable availability failures use the signed V2 offline snapshot and bundle
   expect(result.source).toBe("cache")
   if (result.source === "none") throw Error(result.error)
   expect(result.catalog.usable.some(item => item.manifest.source.kind === "bundled" && item.manifest.source.locator !== "office-mcp")).toBe(true)
-  expect(readCachedCatalog(directory, deps())?.catalog.version).toBe(result.version)
+  expect(readCachedCatalog(directory, "stable", deps())?.catalog.version).toBe(result.version)
   expect(calls.every(url => url.includes("/catalog/v2/"))).toBe(true)
 })
 

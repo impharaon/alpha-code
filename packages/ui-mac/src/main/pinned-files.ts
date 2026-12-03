@@ -1,3 +1,4 @@
+import { mainOutboundFetch } from "./main-outbound"
 import { createHash } from "node:crypto"
 import { createReadStream, readFileSync, realpathSync } from "node:fs"
 import { chmod, lstat, mkdir, realpath, rename } from "node:fs/promises"
@@ -85,7 +86,7 @@ export function createPinnedFileAuthority(input: {
   const userData = realpathSync(input.userData)
   const root = layoutPaths(userData).pinnedFiles
   const files = new Map(manifest.files.map((file) => [file.id, file]))
-  const fetchImpl = input.fetchImpl ?? fetch
+  const fetchImpl = input.fetchImpl ?? mainOutboundFetch
   const inflight = new Map<PinnedFileId, {
     controller: AbortController
     waiters: Set<Waiter>

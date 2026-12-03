@@ -3,6 +3,7 @@
 //
 // 认证模块用命名空间引入并在调用时取值:测试里 mock 掉的 codepuppy-auth 往往只给出部分导出,
 // 具名引入会在链接期失败;缺席的续期函数在这里等同于「续期失败」—— 原样交回 401。
+import { mainOutboundFetch } from "./main-outbound"
 import { isContractIncompatibleError } from "@codepuppy/contracts-consumer"
 import * as auth from "./codepuppy-auth"
 import { reportContractFailure } from "./codepuppy-contract-health"
@@ -14,7 +15,7 @@ let client: MainCloudHttpClient | undefined
 export function mainCloudHttp(): MainCloudHttpClient {
   client ??= createMainCloudHttpClient({
     // 调用时才取全局 fetch:测试替换 globalThis.fetch 后仍走它。
-    fetch: ((input: string | URL | Request, init?: RequestInit) => fetch(input, init)) as typeof fetch,
+    fetch: mainOutboundFetch,
     accessToken: (purpose) => auth.getAccessToken(purpose),
     archiveToken: () => auth.getArchiveAccessToken?.(),
     refreshTokens: () => auth.refreshTokens(),

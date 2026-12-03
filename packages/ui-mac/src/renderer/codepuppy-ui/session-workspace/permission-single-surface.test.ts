@@ -120,7 +120,7 @@ beforeEach(() => {
     configurable: true,
     writable: true,
     value: {
-      models: { catalog: neverSettle, refreshHealth: neverSettle, subscribeRefreshHealth: () => () => {} },
+      models: { catalog: neverSettle, subscribeCatalog: () => () => {}, refreshHealth: neverSettle, subscribeRefreshHealth: () => () => {} },
       providers: { keyStatus: neverSettle },
       auth: { getState: neverSettle, subscribe: () => () => {} },
     },

@@ -1,9 +1,9 @@
 {
- "_source": "Sampled by `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` (alpha-code#1668 L6) at 5212d772c9: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. Raw 2.x catalog responses for the project location, as the adapter's GET /agent and GET /provider read them: GET /api/agent, GET /api/provider, GET /api/model, GET /api/model/default; and GET /api/session (what GET /session translates and what the /api/session passthrough returns) right after creating freshSessionID, which has no prompt and so no title. 2.x provider config takes no model status (a declared status deprecated comes back active), so no deprecated model can be sampled here; the parity test derives one by flipping a sampled model's status.",
- "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+ "_source": "Sampled by `bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts` (alpha-code#1668 L6) at 3c34215cc1: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. Raw 2.x catalog responses for the project location, as the adapter's GET /agent and GET /provider read them: GET /api/agent, GET /api/provider, GET /api/model, GET /api/model/default; and GET /api/session (what GET /session translates and what the /api/session passthrough returns) right after creating freshSessionID, which has no prompt and so no title. 2.x provider config takes no model status (a declared status deprecated comes back active), so no deprecated model can be sampled here; the parity test derives one by flipping a sampled model's status.",
+ "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
  "agents": {
   "location": {
-   "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+   "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
   },
   "data": [
    {
@@ -399,7 +399,7 @@
      },
      {
       "action": "edit",
-      "resource": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/home/.local/share/opencode/plan/*",
+      "resource": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/home/.local/share/opencode/plan/*",
       "effect": "allow"
      },
      {
@@ -418,7 +418,7 @@
  },
  "providers": {
   "location": {
-   "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+   "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
   },
   "data": [
    {
@@ -447,7 +447,7 @@
  },
  "models": {
   "location": {
-   "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+   "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
   },
   "data": [
    {
@@ -1201,7 +1201,7 @@
  },
  "defaultModel": {
   "location": {
-   "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+   "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
   },
   "data": {
    "id": "m",
@@ -1256,12 +1256,12 @@
    }
   }
  },
- "freshSessionID": "ses_dc35f1a54ffe63C9jQTkNt70vx",
+ "freshSessionID": "ses_dc37707c5ffeltNzjONBF4nkxz",
  "sessions": {
   "data": [
    {
-    "id": "ses_dc35f1a54ffe63C9jQTkNt70vx",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc37707c5ffeltNzjONBF4nkxz",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 0,
@@ -1273,17 +1273,17 @@
      }
     },
     "time": {
-     "created": 1796313507246,
-     "updated": 1796313507246
+     "created": 1796311939130,
+     "updated": 1796311939130
     },
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f35f5ffeSSSQfjeulnBQPn",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc377224effeLx8RfV9IG2u5Td",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 70,
@@ -1296,21 +1296,21 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313500174,
-     "updated": 1796313503577,
-     "busy": 1796313503130,
-     "idle": 1796313503580
+     "created": 1796311932337,
+     "updated": 1796311935590,
+     "busy": 1796311935186,
+     "idle": 1796311935592
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f3506ffetnolwO0dNwQutU",
-    "parentID": "ses_dc35f35f5ffeSSSQfjeulnBQPn",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3772186ffeB3yblpLkjVTfcU",
+    "parentID": "ses_dc377224effeLx8RfV9IG2u5Td",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "agent": "general",
     "cost": 0,
     "tokens": {
@@ -1324,20 +1324,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313500414,
-     "updated": 1796313503105,
-     "busy": 1796313500422,
-     "idle": 1796313503128
+     "created": 1796311932538,
+     "updated": 1796311935183,
+     "busy": 1796311932539,
+     "idle": 1796311935185
     },
     "title": "Say hello",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f3d25ffeO2EQX7M1Hq6Gxo",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc37728abffehq8Wk9LyNNex0e",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 35,
@@ -1350,20 +1350,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313498332,
-     "updated": 1796313500059,
-     "busy": 1796313498336,
-     "idle": 1796313500062
+     "created": 1796311930709,
+     "updated": 1796311932315,
+     "busy": 1796311930711,
+     "idle": 1796311932316
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f3f2bffe7td8RWPwIv155X",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3772aacffeOzQdRFTbQb0LI8",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 35,
@@ -1376,20 +1376,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313497814,
-     "updated": 1796313498271,
-     "busy": 1796313497819,
-     "idle": 1796313498274
+     "created": 1796311930197,
+     "updated": 1796311930628,
+     "busy": 1796311930202,
+     "idle": 1796311930631
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f4018ffeeBBxjHWFCSdzY8",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3772b98ffeUkLUWhWWjOzM6H",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 8,
@@ -1402,20 +1402,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313497577,
-     "updated": 1796313497749,
-     "busy": 1796313497586,
-     "idle": 1796313497751
+     "created": 1796311929962,
+     "updated": 1796311930133,
+     "busy": 1796311929971,
+     "idle": 1796311930135
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f40fbffeaFtGkuGUxi12H2",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3772c7effexUy6DGcTIW1a7u",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 8,
@@ -1428,20 +1428,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313497349,
-     "updated": 1796313497506,
-     "busy": 1796313497356,
-     "idle": 1796313497508
+     "created": 1796311929732,
+     "updated": 1796311929892,
+     "busy": 1796311929739,
+     "idle": 1796311929893
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f58afffe3Mjffm61mg5b59",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3774445ffeX0eZDCnyo1kNDA",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 35,
@@ -1454,20 +1454,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313491281,
-     "updated": 1796313491726,
-     "busy": 1796313491283,
-     "idle": 1796313491728
+     "created": 1796311923643,
+     "updated": 1796311924098,
+     "busy": 1796311923654,
+     "idle": 1796311924100
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f5d37ffevvMMEeyEd8Wyd5",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc37748d1ffeeONLrIlrU5YvUd",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 77,
@@ -1480,20 +1480,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313490121,
-     "updated": 1796313491200,
-     "busy": 1796313490738,
-     "idle": 1796313491202
+     "created": 1796311922479,
+     "updated": 1796311923555,
+     "busy": 1796311923098,
+     "idle": 1796311923557
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f619dffeicMXCHISKOaaQd",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3774d36ffeoYVEYd3E2UGlgK",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 77,
@@ -1506,20 +1506,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313488995,
-     "updated": 1796313490065,
-     "busy": 1796313489612,
-     "idle": 1796313490067
+     "created": 1796311921354,
+     "updated": 1796311922421,
+     "busy": 1796311921970,
+     "idle": 1796311922423
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f63a7ffeSy33dSi0tpIUUc",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3774f44ffeS8LSNSqw8QQi5L",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "model": {
      "id": "gpt-5-mock",
      "providerID": "mock",
@@ -1537,20 +1537,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313488475,
-     "updated": 1796313488951,
-     "busy": 1796313488483,
-     "idle": 1796313488953
+     "created": 1796311920830,
+     "updated": 1796311921313,
+     "busy": 1796311920843,
+     "idle": 1796311921315
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f65aaffeG0ZbYXC3XNP1kP",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3775148ffeOkVpOpgtZVSfve",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 35,
@@ -1563,20 +1563,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313487958,
-     "updated": 1796313488407,
-     "busy": 1796313487961,
-     "idle": 1796313488410
+     "created": 1796311920312,
+     "updated": 1796311920747,
+     "busy": 1796311920315,
+     "idle": 1796311920750
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f67b2ffeqkPYLpmKzGLrWE",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc377534effeca0iXgZoW4Zq5R",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 35,
@@ -1589,20 +1589,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313487440,
-     "updated": 1796313487925,
-     "busy": 1796313487447,
-     "idle": 1796313487927
+     "created": 1796311919796,
+     "updated": 1796311920271,
+     "busy": 1796311919803,
+     "idle": 1796311920274
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f7200ffermFppDObFsXkPT",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3775d2cffe29e4bP5PeKOTpl",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 77,
@@ -1615,21 +1615,21 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313484803,
-     "updated": 1796313485825,
-     "busy": 1796313484810,
-     "idle": 1796313485829
+     "created": 1796311917268,
+     "updated": 1796311918256,
+     "busy": 1796311917271,
+     "idle": 1796311918258
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f711affelpH2KyQZx7g0h7",
-    "parentID": "ses_dc35f7200ffermFppDObFsXkPT",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3775c52ffe5MwK7i0CvnTG0a",
+    "parentID": "ses_dc3775d2cffe29e4bP5PeKOTpl",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "agent": "general",
     "cost": 0,
     "tokens": {
@@ -1643,20 +1643,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313485033,
-     "updated": 1796313485190,
-     "busy": 1796313485039,
-     "idle": 1796313485192
+     "created": 1796311917490,
+     "updated": 1796311917655,
+     "busy": 1796311917500,
+     "idle": 1796311917658
     },
     "title": "Say hello",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f74d1ffeihHlcYZnulRC5A",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3775f9affeLNwfuN8SM8gvbl",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 35,
@@ -1669,21 +1669,21 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313484081,
-     "updated": 1796313484696,
-     "busy": 1796313484084,
-     "idle": 1796313484700
+     "created": 1796311916652,
+     "updated": 1796311917256,
+     "busy": 1796311916657,
+     "idle": 1796311917258
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f73f5ffeYEFAnUUlwaAWrJ",
-    "parentID": "ses_dc35f74d1ffeihHlcYZnulRC5A",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3775eb5ffeND8IKKGMyqWYDf",
+    "parentID": "ses_dc3775f9affeLNwfuN8SM8gvbl",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "agent": "general",
     "cost": 0,
     "tokens": {
@@ -1697,20 +1697,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313484305,
-     "updated": 1796313484480,
-     "busy": 1796313484311,
-     "idle": 1796313484482
+     "created": 1796311916878,
+     "updated": 1796311917048,
+     "busy": 1796311916884,
+     "idle": 1796311917051
     },
     "title": "Say hello",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f762effekNSB4aZUqE0lMN",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc37760e4ffeJd3Xctu50rYcFP",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 0,
@@ -1722,17 +1722,17 @@
      }
     },
     "time": {
-     "created": 1796313483733,
-     "updated": 1796313483733
+     "created": 1796311916316,
+     "updated": 1796311916316
     },
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f7636ffeuu0HFFET7p1SmN",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc37760e6ffeCobIpeLZjbRIIi",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 0,
@@ -1744,17 +1744,17 @@
      }
     },
     "time": {
-     "created": 1796313483725,
-     "updated": 1796313483725
+     "created": 1796311916314,
+     "updated": 1796311916314
     },
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f78beffeekKXH1KwsSe1Rt",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc377636fffeWhUWvZq4HJC6Ah",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 0,
@@ -1766,17 +1766,17 @@
      }
     },
     "time": {
-     "created": 1796313483075,
-     "updated": 1796313483075
+     "created": 1796311915668,
+     "updated": 1796311915668
     },
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f78c2ffeaezi35fTI2ZGzG",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3776376ffeVho3bHK7f6VPlO",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 0,
@@ -1788,17 +1788,17 @@
      }
     },
     "time": {
-     "created": 1796313483071,
-     "updated": 1796313483071
+     "created": 1796311915660,
+     "updated": 1796311915660
     },
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f7ed0ffeQiVDgxvTYceYPd",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3776977ffeRW9qblBg81Lg56",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 105,
@@ -1811,20 +1811,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313481520,
-     "updated": 1796313483013,
-     "busy": 1796313482559,
-     "idle": 1796313483016
+     "created": 1796311914121,
+     "updated": 1796311915587,
+     "busy": 1796311915148,
+     "idle": 1796311915589
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f80f3ffenMBudJfEhFFDC1",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3776b8cffeSbdoENx0G2FDnQ",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 35,
@@ -1837,20 +1837,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313480997,
-     "updated": 1796313481465,
-     "busy": 1796313481001,
-     "idle": 1796313481467
+     "created": 1796311913591,
+     "updated": 1796311914062,
+     "busy": 1796311913599,
+     "idle": 1796311914064
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f82f3ffeOA5on0Ledc9rTc",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc3776d89ffeXb06l3EhHDaH1J",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 35,
@@ -1863,20 +1863,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313480461,
-     "updated": 1796313480881,
-     "busy": 1796313480463,
-     "idle": 1796313480883
+     "created": 1796311913079,
+     "updated": 1796311913496,
+     "busy": 1796311913080,
+     "idle": 1796311913498
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f862cffeeK52928lntfz6S",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc37770beffe4r6bMyu9KZUHhj",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 35,
@@ -1889,20 +1889,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313479638,
-     "updated": 1796313480084,
-     "busy": 1796313479644,
-     "idle": 1796313480086
+     "created": 1796311912258,
+     "updated": 1796311913022,
+     "busy": 1796311912262,
+     "idle": 1796311913024
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f8835ffevMvQ7ACBCLGiKZ",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc37772ccffeKnUjGGDBWoahmE",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 35,
@@ -1915,20 +1915,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313479117,
-     "updated": 1796313479561,
-     "busy": 1796313479124,
-     "idle": 1796313479564
+     "created": 1796311911734,
+     "updated": 1796311912184,
+     "busy": 1796311911744,
+     "idle": 1796311912186
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f8c1cffeedOru0e8esHjwT",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc37776bcffe3eRxlM3Eexd3PY",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 42,
@@ -1941,20 +1941,20 @@
     },
     "outcome": "succeeded",
     "time": {
-     "created": 1796313478116,
-     "updated": 1796313479005,
-     "busy": 1796313478394,
-     "idle": 1796313479010
+     "created": 1796311910724,
+     "updated": 1796311911627,
+     "busy": 1796311911013,
+     "idle": 1796311911631
     },
     "title": "Mock title",
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    },
    {
-    "id": "ses_dc35f8c49ffeO7FGSgwLpVs5VS",
-    "projectID": "b4cc5614b4b1d8490adb77814fd196beb7281b4e",
+    "id": "ses_dc37776f6ffe4TTJElXtZ5K4xN",
+    "projectID": "a8f92f8596fcfce40183ba0c878cf76d171385b2",
     "cost": 0,
     "tokens": {
      "input": 0,
@@ -1966,10 +1966,10 @@
      }
     },
     "time": {
-     "created": 1796313478111,
-     "updated": 1796313478111
+     "created": 1796311910719,
+     "updated": 1796311910719
     },
-    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj",
+    "subpath": "../../../../../../../../var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj",
     "permissions": [
      {
       "action": "*",
@@ -1978,13 +1978,13 @@
      }
     ],
     "location": {
-     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-a3x1Dp/proj"
+     "directory": "/var/folders/w5/9ltc186j4xx99mfzlbmh8z0w0000gn/T/codepuppy-sampler-cZM3T5/proj"
     }
    }
   ],
   "cursor": {
-   "previous": "eyJhbmNob3IiOnsiaWQiOiJzZXNfZGMzNWYxYTU0ZmZlNjNDOWpRVGtOdDcwdngiLCJ0aW1lIjoxNzk2MzEzNTA3MjQ2LCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9fQ",
-   "next": "eyJhbmNob3IiOnsiaWQiOiJzZXNfZGMzNWY4YzQ5ZmZlTzdGR1Nnd0xwVnM1VlMiLCJ0aW1lIjoxNzk2MzEzNDc4MTExLCJkaXJlY3Rpb24iOiJuZXh0In19"
+   "previous": "eyJhbmNob3IiOnsiaWQiOiJzZXNfZGMzNzcwN2M1ZmZlbHROempPTkJGNG5reHoiLCJ0aW1lIjoxNzk2MzExOTM5MTMwLCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9fQ",
+   "next": "eyJhbmNob3IiOnsiaWQiOiJzZXNfZGMzNzc3NmY2ZmZlNFRUSkVsWHRaNUs0eE4iLCJ0aW1lIjoxNzk2MzExOTEwNzE5LCJkaXJlY3Rpb24iOiJuZXh0In19"
   }
  },
  "_engine": {
@@ -1994,19 +1994,19 @@
    "packages/cli": "544883d154af3d90d64f2638bef467852fe252aa",
    "packages/client": "e26577f3039069a20df20d8c12f792a3531418e8",
    "packages/codemode": "eb7ca2279c0d93a2e967709e18346f3aa31a8e23",
-   "packages/core": "5a8bf2675d097753f058bb921882522aeb04c3d1",
+   "packages/core": "fdf8dabc2f7e8fcf9fc4423d6ad71c8864872b11",
    "packages/latex": "abcd38e17eb09d996d975964f46be0a2e758fdf4",
    "packages/merman": "3feaef89d940956096deb30e2b9f85f3fabdfe15",
    "packages/plugin": "1b3aafcc03f905d055c5349569c1dd96f96c1fd3",
    "packages/plugin-browser": "a3fd121205a803d1a82d97514cc09245010656cb",
    "packages/protocol": "3117071f374c96909ccc2250cd5333a11d521854",
-   "packages/schema": "91f8a869567d087ae594c66586aceddccce49213",
+   "packages/schema": "e9998792fac3d05bd5bb7ce7029f21cc6454a11e",
    "packages/server": "48bfa1e931af6e4c7d973119e173d28124aaa53d",
    "packages/simulation": "7b707eb9b69aa826e91677a8416cfb8cda3efcf5",
    "packages/theme": "0afba31d85d03fa7e34f8a98a38ccf355d6ec6c5",
    "packages/tui": "ceda52b2e7ba2f5d9c2a74814879eca606586a56",
    "packages/ui": "f2726368d2f8590af83a2101579f38be14d3497f",
-   "packages/util": "744157dbda8ed88bb541e18eeebf5cf4d269311d"
+   "packages/util": "cf11e36b89bea0d9ce5c9b3bb1d542aefcc4c2a7"
   }
  }
 }

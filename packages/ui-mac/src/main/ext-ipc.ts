@@ -1161,5 +1161,10 @@ const ecosystemPackageInstaller: EcosystemPackageInstaller = async (source) => {
   }
 
 const ecosystemGlobalSkillInstaller = (dir: string) => ecosystemPackageInstaller({ dir })
-  return { ledgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, automationSidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace }
+  const reloadModelCatalog = () => {
+    const request = { scope: "global" as const, items: [], reason: "model catalog updated" }
+    reloads.request(request)
+    automationReloads.request(request)
+  }
+  return { ledgerReady, ecosystemGlobalSkillInstaller, ecosystemPackageInstaller, codepuppySidecar, automationSidecar, pluginSources, installFromSource, resolvePackageDeclarationsV1, resolveEffectiveCatalog, connectorWorkspace, reloadModelCatalog }
 }

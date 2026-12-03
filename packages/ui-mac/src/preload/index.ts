@@ -489,7 +489,13 @@ const api: ElectronAPI = {
       return () => ipcRenderer.removeListener("automation-event", h)
     },
   },
+  feedback: { submit: (input) => ipcRenderer.invoke("feedback-submit", input) },
   models: {
+    subscribeCatalog: (cb) => {
+      const handler = () => cb()
+      ipcRenderer.on("models-catalog", handler)
+      return () => ipcRenderer.removeListener("models-catalog", handler)
+    },
     catalog: () => ipcRenderer.invoke("models-catalog"),
     // #1084:目录刷新的最后结局。invoke 取当前值(启动那次刷新早于 renderer 挂载),
     // subscribe 收后续变化;`#1556` 起两份目录各一格,`null` = 那一份最近一次刷新成功。

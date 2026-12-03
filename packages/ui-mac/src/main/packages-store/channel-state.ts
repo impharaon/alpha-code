@@ -20,6 +20,10 @@ export function channelVerification(document: string, doc: { sequence: number; e
 export function channelRollbackError(db: Reader, candidate: ChannelVerification): string | undefined {
   const prior = db.prepare("SELECT * FROM channel_state WHERE document = ?").get(candidate.document)
   if (!prior) return
+  return channelVerificationError(candidate, { sequence: Number(prior.sequence), sha256: String(prior.sha256), catalog_version: typeof prior.catalog_version === "string" ? prior.catalog_version : null, target_sha256: typeof prior.target_sha256 === "string" ? prior.target_sha256 : null })
+}
+
+export function channelVerificationError(candidate: ChannelVerification, prior: Pick<ChannelVerification, "sequence" | "sha256" | "catalog_version" | "target_sha256">): string | undefined {
   if (candidate.sequence < Number(prior.sequence) || candidate.sequence === prior.sequence && candidate.sha256 !== prior.sha256)
     return `R5 ${candidate.document} sequence regression/replacement against durable high-water`
   if (candidate.catalog_version !== null && typeof prior.catalog_version === "string") {
@@ -31,9 +35,9 @@ export function channelRollbackError(db: Reader, candidate: ChannelVerification)
 
 const pendingVerifications = new WeakMap<PackagesStore, number>()
 
-export async function recordChannelVerification(store: PackagesStore, candidates: ChannelVerification[]) {
+export async function recordChannelVerification(store: PackagesStore, candidates: ChannelVerification[], publish?: () => void) {
   // Verification time is observational; unchanged signed marks keep their first durable receipt.
-  if (!pendingVerifications.has(store) && store.read(db => candidates.every(candidate => {
+  if (!publish && !pendingVerifications.has(store) && store.read(db => candidates.every(candidate => {
     const prior = db.prepare("SELECT * FROM channel_state WHERE document = ?").get(candidate.document)
     return prior && candidate.sequence === prior.sequence && candidate.sha256 === prior.sha256 && candidate.expires === prior.expires && candidate.catalog_version === prior.catalog_version && candidate.target_sha256 === prior.target_sha256
   }))) return
@@ -43,6 +47,8 @@ export async function recordChannelVerification(store: PackagesStore, candidates
       const error = channelRollbackError(db, candidate)
       if (error) throw Error(error)
     }
+    // Signed files publish before durable marks, after the serialized transaction rechecks every member.
+    publish?.()
     for (const candidate of candidates) db.prepare(`INSERT INTO channel_state
       (document, sequence, sha256, expires, verified_at, catalog_version, target_sha256) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(document) DO UPDATE SET sequence=excluded.sequence, sha256=excluded.sha256,

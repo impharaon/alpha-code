@@ -17,6 +17,9 @@ import { layoutPaths } from "./user-data-layout"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
 import { writeLayerFile } from "./layer-file"
 import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
+import { testBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
+import { recordForkBootstrap, __resetForkBootstrapsForTests } from "./fork-bootstrap"
+import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
 const LAYER: ExplicitLayer = {
   policies: [
     { action: "provider.use", resource: "*", effect: "deny" },
@@ -28,7 +31,27 @@ const LAYER: ExplicitLayer = {
 
 const dirs: string[] = []
 afterEach(() => {
+  __resetForkBootstrapsForTests()
   while (dirs.length) fs.rmSync(dirs.pop()!, { recursive: true, force: true })
+})
+
+test("main explicit writes do not adopt another recorded fork or overwrite its platform model table", () => {
+  const input = setup()
+  const bootstrap = testBootstrap({ globalRoot: input.root, userData: input.userDataPath, platform: { modelProxyBaseURL: "https://gateway.example.invalid/v1" } })
+  recordForkBootstrap(bootstrap)
+  writeLayerFile(secretFilePath(input.userDataPath, "CODEPUPPY_API_KEY"), "fixture-key")
+  pinAppliedCatalog(input.userDataPath, 7)
+  const file = explicitConfigPath(input.userDataPath)
+  writeUserEngineConfig(file, undefined, input.normalize, input.root)
+  expect(JSON.parse(fs.readFileSync(file, "utf8")).providers?.codepuppy).toBeUndefined()
+  // The committed producer fixture is the V4 input, projected by the production mapper.
+  const wire = JSON.parse(fs.readFileSync(new URL("../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json", import.meta.url), "utf8")).value
+  expect(writeCatalogSnapshot(input.userDataPath, { fetchedAt: "2026-12-03T00:00:00Z", pricingBasisModelId: wire.pricing_basis_model_id, models: wire.data.map((row: { id: string; display: { name: string; brand: string }; limits: { context_window: number; max_output_tokens: number }; pricing_multiplier: { input: number; output: number }; capabilities: { image_input: boolean } }) => ({ id: row.id, display: row.display, limits: { context: row.limits.context_window, output: row.limits.max_output_tokens }, pricing: row.pricing_multiplier, imageInput: row.capabilities.image_input })) })).toBe(true)
+  pinAppliedCatalog(input.userDataPath, 7)
+  writeUserEngineConfig(file, undefined, input.normalize, input.root)
+  const refreshed = JSON.parse(fs.readFileSync(file, "utf8"))
+  expect(refreshed.providers?.codepuppy).toBeUndefined()
+  expect(fs.existsSync(engineModelsPath(input.userDataPath))).toBe(false)
 })
 const tempDir = () => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cp-explicit-")))

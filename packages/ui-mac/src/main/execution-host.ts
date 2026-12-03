@@ -1,3 +1,4 @@
+import { withEgressProxyEnv, SIDECAR_EGRESS_NO_PROXY } from "./sidecar-env"
 import { randomUUID } from "node:crypto"
 import { Effect, ManagedRuntime, Redacted, Sink, Stream } from "effect"
 import { ChildProcess } from "effect/process"
@@ -143,11 +144,7 @@ export async function installExecutionHost(input: {
             if (command._tag === "PipedCommand")
               return ChildProcess.pipeTo(project(command.left), project(command.right), command.options)
             if (decision.fenced) return command
-            const env = { ...(command.options.extendEnv === false ? {} : process.env), ...command.options.env }
-            for (const [key, value] of Object.entries(input.originalProxyEnvironment)) {
-              if (value === undefined) delete env[key]
-              else env[key] = value
-            }
+            const env = withEgressProxyEnv({ ...(command.options.extendEnv === false ? {} : process.env), ...command.options.env }, { NO_PROXY: SIDECAR_EGRESS_NO_PROXY, no_proxy: SIDECAR_EGRESS_NO_PROXY, ...input.originalProxyEnvironment })
             const grant = floor.grant(
               command.command,
               command.args.map((arg) => (Redacted.isRedacted(arg) ? Redacted.value(arg) : arg)),

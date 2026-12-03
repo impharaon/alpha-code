@@ -9,6 +9,8 @@ import { CODEPUPPY_GITHUB_RELAY_HOST } from "../shared/codepuppy-config"
 import { createPinnedFileAuthority, parsePinnedFiles, readPinnedFiles } from "./pinned-files"
 import { createPinnedFileRequester, type PinnedFileRequest } from "../../../util/src/codepuppy-connector-launch"
 import { createPinnedFileMainBridge } from "./connector-launch-host"
+import { EventEmitter } from "node:events"
+import { electronMainOutboundFetch } from "./main-outbound"
 
 // Opaque transport bytes from the actual shipped manifest, not a stand-in archive format.
 const payload = readFileSync(new URL("../../resources/pinned-files.json", import.meta.url))
@@ -39,6 +41,32 @@ function authority(route: (url: string, init: RequestInit) => Response | Promise
   const run = () => instance.ensurePinnedFile({ id: file.id, targetPath: instance.targetPath(file.id) })
   return { ...instance, calls, run }
 }
+
+test("pinned downloads follow a validated 302 returned by the non-env Electron adapter", async () => {
+  const calls: string[] = []
+  const asset = "https://release-assets.githubusercontent.com/asset"
+  const transport = electronMainOutboundFetch({
+    fetch: async () => { throw new Error("manual redirect went through net.fetch") },
+    request: (options) => {
+      if (typeof options === "string") throw new Error("expected request options")
+      const request = new EventEmitter()
+      calls.push(options.url!)
+      Object.assign(request, { abort() {}, end() { queueMicrotask(() => {
+        if (options.url === relay) { request.emit("redirect", 302, "GET", asset, { location: [asset] }); return }
+        const response = Object.assign(new EventEmitter(), { statusCode: 200, statusMessage: "OK", headers: { "content-length": String(payload.length) } })
+        request.emit("response", response)
+        response.emit("data", payload)
+        response.emit("end")
+      }) } })
+      return request as Electron.ClientRequest
+    },
+  }, {} as Electron.Session)
+  const instance = createPinnedFileAuthority({ userData: directory(), manifest, fetchImpl: transport })
+  const targetPath = instance.targetPath(file.id)
+  expect(await instance.ensurePinnedFile({ id: file.id, targetPath })).toEqual({ ok: true, path: targetPath, via: "relay" })
+  expect(calls).toEqual([relay, asset])
+  expect(readFileSync(targetPath)).toEqual(payload)
+})
 
 test("manifest validates the shipped pins and canonical GitHub asset identities", () => {
   expect(readPinnedFiles()).toEqual(pins)

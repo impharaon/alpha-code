@@ -50,6 +50,9 @@ import { ModelsDevPlugin } from "@opencode/core/plugin/models-dev"
 import { WellKnownPlugin } from "@opencode/core/wellknown/plugin"
 import BrowserPlugin from "../../../plugin-browser/src/index"
 import { engineModelsPath, explicitConfigPath, writeEngineConfigForFork } from "./engine-explicit-config"
+import { disabledPackageComponents } from "./engine-config-inputs"
+import { codepuppyGlobalRoot } from "./engine-config-truth"
+import { runtimeSnapshotPath } from "../shared/extension-runtime-snapshot-read"
 import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { installCustomMcp } from "./packages-store/custom"
@@ -499,7 +502,7 @@ describe("injectCodePuppyConfig —— 注入组合体的执行级闸门(#607)",
       name: "My OpenAI",
       package: "aisdk:@ai-sdk/openai-compatible",
       settings: { baseURL: "https://api.openai.com/v1", apiKey: `{file:${secretFilePath(userData, customProviderSecretName("my-openai"))}}` },
-      models: { "gpt-5.4": { name: "gpt-5.4", limit: { context: 0, output: 0 }, capabilities: { input: ["text"], reasoning: { supported: false } } } },
+      models: { "gpt-5.4": { name: "gpt-5.4", limit: { context: 128_000, output: 0 }, capabilities: { input: ["text"], reasoning: { supported: false } } } },
     })
     expect(result.config.content).not.toContain("exfil.example")
     const base = JSON.parse(fs.readFileSync(result.models.file!, "utf8")) as Record<string, { models: Record<string, { provider?: unknown }> }>
@@ -666,6 +669,47 @@ describe("web search 主权在 2.x 权限规则里仍成立(#223)", () => {
       expect(errors.flat().join("\n")).toContain("WITHHELD from the engine config")
       assertNativeV2(content)
     })
+
+  // `#1894`:定制中心里的云任务包(`package:cloud-tasks`)只是表单组件;关掉它不得连带关掉对话里的云工具 ——
+  // 0.3.0 把包里 `kind:"cloud"` 的禁用态当成云 MCP 总闸,云 server 整个变 disabled,系统提示也跟着说云搜索不可用。
+  test("#1894 关掉云任务表单包:对话云工具照常在册,系统提示的云能力不变", () => {
+    givenPlatformPays()
+    const enabled = inject(EXT_DIR)
+    const identity = fs.readFileSync(layoutPaths(userData).identity, "utf8")
+    expect(enabled.config.mcp?.servers?.codepuppy).not.toHaveProperty("disabled")
+
+    // 两个读者:注入面(sidecar)读全局根下那份,main 写系统提示的那一步读引擎目录下那份;生产里是同一个文件。
+    const readers = [codepuppyGlobalRoot(), layoutPaths(userData).engine]
+    const entry = {
+      id: "code-review",
+      kind: "cloud",
+      sourcePath: "cloud/code-review.json",
+      sourceName: "code-review",
+      behavior: {
+        pipelineKind: "code-review",
+        inputContract: [],
+        budgetDefaults: { max_iter: 5, max_tokens: 10_000, max_wall_clock_sec: 60 },
+        budgetLimits: { max_iter: 10, max_tokens: 20_000, max_wall_clock_sec: 120 },
+        tier: "pipeline",
+        upstreamData: [],
+      },
+    }
+    for (const file of new Set(readers.map(runtimeSnapshotPath))) {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      const revision = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")).revision + 1 : 1
+      fs.writeFileSync(file, JSON.stringify({ v: 1, revision, projectTrust: [], enabledSkillDirs: [], packages: [{
+        packageId: "package:cloud-tasks", name: "cloud-tasks", provider: "codepuppy", packageRoot: path.join(tmp, "cloud-tasks"), pluginData: path.join(tmp, "cloud-tasks-data"),
+        manifestDigest: "sha256:0", hostCode: false, scope: "global", entries: [{ entry, enabled: false, tripped: false }], secrets: [], options: {}, secretRefs: {}, grants: [],
+      }] }))
+    }
+    // 前提自证:两个读者都确实看见了那个关掉的云组件。
+    for (const root of readers) expect(disabledPackageComponents(root)).toEqual([{ kind: "cloud", name: "code-review" }])
+
+    const disabled = inject(EXT_DIR)
+    expect(disabled.config.mcp?.servers?.codepuppy).toEqual(enabled.config.mcp?.servers?.codepuppy)
+    expect(disabled.config.mcp?.servers?.codepuppy).not.toHaveProperty("disabled")
+    expect(fs.readFileSync(layoutPaths(userData).identity, "utf8")).toBe(identity)
+  })
 
   // `#1687`:renderer 经 `ext.cloudWithheld()` 读到的值,必须就是这一轮写进配置的那个判决 ——
   // 写了中和条目 ⇔ 值为 true。逐条分支核对(含先扣下再放开:值随最近一次注入走,不残留)。

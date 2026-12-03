@@ -689,9 +689,14 @@ export function preferAppEnv(userDataPath: string, probe: ShellProbeFenceContext
         })
         .catch(() => {})
     } else {
+      // `#1899` R1:the cold-start probe goes through the same sanitize as the cache read and the background refresh,
+      // so a session-control key the rc exports is dropped on all three paths, not only after the first relaunch.
       const probed = loadShellEnv(shell, logger, context)
-      apply(probed ?? {})
-      if (probed) writeShellEnvCache(userDataPath, shell, probed, logShellEnvCache)
+      const clean = probed ? sanitizeCachedShellEnv(probed, userDataPath) : undefined
+      if (clean && clean.stripped.length > 0)
+        logger.log(`[server] [req301] stripped session-control keys from probed shell env: ${clean.stripped.join(", ")}`)
+      apply(clean?.env ?? {})
+      if (clean) writeShellEnvCache(userDataPath, shell, clean.env, logShellEnvCache)
     }
   }
   // 2. Fill missing API keys (EXA_API_KEY, *_API_KEY, ...) from the codepuppy.env secrets file, so app

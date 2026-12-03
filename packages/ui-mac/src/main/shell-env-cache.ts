@@ -12,7 +12,6 @@ import { spawn } from "node:child_process"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { isNushell, loginShellExports, parseShellEnv, type ShellProbeFenceContext } from "./shell-env"
-import { sidecarEgressProxyEnv } from "./sidecar-env"
 import { layoutPaths } from "./user-data-layout"
 
 const PROBE_TIMEOUT = 5_000
@@ -37,20 +36,16 @@ const SESSION_CONTROL_KEYS = [
   "OPENCODE_TEST_ONBOARDING",
 ] as const
 
-// `#1899` 兜底:探针底座被登录 shell 原样回吐的两种形状,不靠探针上下文也认得出 —— sidecar 出网代理的整组八键
-// (sidecarEgressProxyEnv 的原样输出;用户自己的本机代理不会恰好是这一整组),以及 <userData>/package-managers 下的
-// 围栏缓存路径(那是本应用的目录,不是用户导出)。主修在探针侧(loginShellExports);这里只防它再漏进缓存。
+// `#1899` 兜底:<userData>/package-managers 下的围栏缓存路径是本应用的目录,不是用户导出,不靠探针上下文也认得出。
+// 出网代理没有这样的形状可认:用户自己的本机代理(Clash 那种)完全可能恰好是 sidecarEgressProxyEnv 的整组八键,
+// 只有探针侧(loginShellExports)知道这一次注入的是哪个端口,代理只在那里判。无版本的旧缓存由 SHELL_ENV_CACHE_VERSION 整份作废。
 function probeHarnessKeys(env: Record<string, string>, userDataPath: string): string[] {
-  const port = Number(/^http:\/\/127\.0\.0\.1:(\d+)$/.exec(env.HTTPS_PROXY ?? "")?.[1])
-  const proxy = Number.isInteger(port) && port >= 1 && port <= 65535 ? sidecarEgressProxyEnv(port) : {}
-  const proxyKeys = Object.keys(proxy).length && Object.entries(proxy).every(([key, value]) => env[key] === value) ? Object.keys(proxy) : []
   const roots = [userDataPath]
   try {
     roots.push(fs.realpathSync.native(userDataPath))
   } catch {}
   const fenced = roots.map((root) => layoutPaths(root).packageManagers)
-  const cacheKeys = Object.keys(env).filter((key) => fenced.some((dir) => env[key] === dir || env[key]!.startsWith(`${dir}${path.sep}`)))
-  return [...proxyKeys, ...cacheKeys]
+  return Object.keys(env).filter((key) => fenced.some((dir) => env[key] === dir || env[key]!.startsWith(`${dir}${path.sep}`)))
 }
 
 /** 剥离缓存里的会话级控制键与探针底座(`#1899`);stripped 非空时调用方应 loud 留痕(B11 反静默)。 */

@@ -70,7 +70,10 @@ function cloudHost(stream: () => Response, status: () => Response) {
 const sse = (body: string) => () => new Response(body, { headers: { "content-type": "text/event-stream" } })
 const json = (value: unknown) => () => Response.json(value)
 
-/** Subscribe, wait until `until` holds or `ms` passes, then unsubscribe; the stream's events are returned either way. */
+/**
+ * Subscribe and wait until `until` holds or `ms` passes. The subscription stays open: a retry the consumer starts after its last
+ * event must still be able to happen during the caller's observation window, so the caller unsubscribes only in `finally`.
+ */
 async function watch(ms: number, until: (events: Array<{ event: string; data: unknown; id?: string }>) => boolean = () => false) {
   const events: Array<{ event: string; data: unknown; id?: string }> = []
   const settled = Promise.withResolvers<void>()
@@ -81,8 +84,7 @@ async function watch(ms: number, until: (events: Array<{ event: string; data: un
   })
   await settled.promise
   clearTimeout(timer)
-  stop()
-  return events
+  return { events, stop }
 }
 
 test("#1894 job.stream_error (no id) asks the job status once; a terminal status ends the stream with that event, scrubbed", async () => {
@@ -91,15 +93,19 @@ test("#1894 job.stream_error (no id) asks the job status once; a terminal status
     sse('id:evt_1\nevent:job.running\ndata:{"phase":"exec","r2Key":"jobs/internal/key"}\n\nevent:job.stream_error\ndata:{"code":"frame_too_large","limit_bytes":65536}\n\n'),
     json({ ...completed, result: { summary: "ok", base64: "QUJD" } }),
   )
+  let stop = () => {}
   try {
-    const events = await watch(1_000, (seen) => seen.some((event) => event.event === "job.completed"))
-    await Bun.sleep(300)
+    const watched = await watch(1_000, (seen) => seen.some((event) => event.event === "job.completed"))
+    stop = watched.stop
+    await Bun.sleep(300) // still subscribed: a reconnect after the terminal status would land here
+    expect(hits).toEqual({ events: 1, status: 1 })
+    const events = watched.events
     expect(events.map((event) => event.event)).toEqual(["job.running", "job.completed"])
     expect(events[0]!.data).toEqual({ phase: "exec" })
     expect((events[1]!.data as { job_id?: unknown }).job_id).toBe("job_fixture1")
     expect((events[1]!.data as { result?: unknown }).result).toEqual({ summary: "ok" })
-    expect(hits).toEqual({ events: 1, status: 1 })
   } finally {
+    stop()
     server.stop(true)
   }
 })
@@ -107,11 +113,14 @@ test("#1894 job.stream_error (no id) asks the job status once; a terminal status
 test("#1894 sse_frame_too_large with a non-terminal status backs off instead of reconnecting at once", async () => {
   const cancelling = await producer("cloud-job-status-cancelling")
   const { server, hits } = cloudHost(sse('event:job.stream_error\ndata:{"code":"sse_frame_too_large","limit_bytes":65536}\n\n'), json(cancelling))
+  let stop = () => {}
   try {
-    const events = await watch(300)
+    const watched = await watch(300) // still subscribed when asserted: an immediate reconnect would already be counted
+    stop = watched.stop
     expect(hits).toEqual({ events: 1, status: 1 })
-    expect(events).toEqual([{ event: "job.snapshot", data: cancelling }])
+    expect(watched.events).toEqual([{ event: "job.snapshot", data: cancelling }])
   } finally {
+    stop()
     server.stop(true)
   }
 })
@@ -119,12 +128,15 @@ test("#1894 sse_frame_too_large with a non-terminal status backs off instead of 
 for (const status of [403, 410])
   test(`#1894 HTTP ${status} on the event stream is final: one error event, no retry`, async () => {
     const { server, hits } = cloudHost(() => new Response("refused", { status }), json({}))
+    let stop = () => {}
     try {
-      const events = await watch(1_200, (seen) => seen.some((event) => event.event === "error"))
-      await Bun.sleep(1_100) // longer than the first backoff step (≤ 1 s), so a retry would have happened
-      expect(events).toEqual([{ event: "error", data: { status } }])
+      const watched = await watch(1_200, (seen) => seen.some((event) => event.event === "error"))
+      stop = watched.stop
+      await Bun.sleep(1_100) // still subscribed and longer than the first backoff step (≤ 1 s), so a retry would have happened
       expect(hits).toEqual({ events: 1, status: 0 })
+      expect(watched.events).toEqual([{ event: "error", data: { status } }])
     } finally {
+      stop()
       server.stop(true)
     }
   })

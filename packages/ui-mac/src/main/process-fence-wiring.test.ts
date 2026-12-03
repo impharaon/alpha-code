@@ -957,4 +957,80 @@ describe.skipIf(!darwin)("#1899 login-shell probe vs the sidecar egress proxy an
       rmSync(home, { recursive: true, force: true })
     }
   })
+
+  // R1: a user's own local proxy can be exactly the eight keys of sidecarEgressProxyEnv(port) — six URL keys on one port and
+  // NO_PROXY equal to what index.ts's ensureLoopbackNoProxy leaves. Only the probe knows which port it injected; the cache side
+  // must not strip by shape. The rc's session-control export is dropped on the cold-start probe too, not only after a relaunch.
+  test("a user's own eight-key local proxy survives the cold-start probe, the cache and the background refresh; a session-control export does not", async () => {
+    const launchEnv = { ...process.env }
+    const resetEnv = (snapshot: Record<string, string | undefined>) => {
+      for (const key of Object.keys(process.env)) if (!(key in snapshot)) delete process.env[key]
+      for (const [key, value] of Object.entries(snapshot)) if (value === undefined) delete process.env[key]; else process.env[key] = value
+    }
+    const root = realpathSync(userDataPath)
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fence-1899-home-")))
+    mkdirSync(join(home, "code-puppy"), { recursive: true })
+    const shell = join(root, "login-shell.sh")
+    const user = {
+      HTTP_PROXY: "http://127.0.0.1:7890",
+      HTTPS_PROXY: "http://127.0.0.1:7890",
+      ALL_PROXY: "http://127.0.0.1:7890",
+      http_proxy: "http://127.0.0.1:7890",
+      https_proxy: "http://127.0.0.1:7890",
+      all_proxy: "http://127.0.0.1:7890",
+      NO_PROXY: "127.0.0.1,localhost,::1",
+      no_proxy: "127.0.0.1,localhost,::1",
+    }
+    expect(user).toEqual(sidecarEgressProxyEnv(7890))
+    const loginShell = (marker: string) => {
+      const exports = Object.entries({ ...user, CODEPUPPY_MIGRATE_ENABLE: "1", CP1899_MARKER: marker }).map(([key, value]) => `${key}='${value}'`)
+      writeFileSync(shell, `#!/bin/sh\nexport ${exports.join(" ")}\nexec /usr/bin/env -0\n`)
+      chmodSync(shell, 0o755)
+    }
+    try {
+      for (const key of ["CODEPUPPY_GLOBAL_DIR", "CODEPUPPY_ENV_BASE_DIR", "CODEPUPPY_OPENCODE_HOME", "OPENCODE_CONFIG_DIR", "BUN_INSTALL", "CP1899_MARKER", "CODEPUPPY_MIGRATE_ENABLE", ...Object.keys(user)]) delete process.env[key]
+      // What index.ts's ensureLoopbackNoProxy leaves in main before the probe fence is prepared (launch environment without NO_PROXY).
+      process.env.NO_PROXY = process.env.no_proxy = SIDECAR_EGRESS_NO_PROXY
+      process.env.HOME = home
+      process.env.CODEPUPPY_USER_WORKSPACE_DIR = join(home, "code-puppy")
+      __resetCodePuppyEnvironmentForTests()
+      const environment = initCodePuppyEnvironment({ userDataPath, isPackaged: false, channel: "dev", appDataDir: join(root, "appData"), homeDir: home })
+      writeWorkspaceTruth(layoutPaths(environment.userDataPath).workspaces, [], { ...fs, writeLayerFile })
+      const probe = await prepareShellProbeFence()
+      expect(Number(new URL(probe.env.HTTPS_PROXY!).port)).not.toBe(7890)
+      process.env.SHELL = shell
+      const cachePath = layoutPaths(userDataPath).shellEnv
+      const launch = { ...process.env }
+      const userProxyIn = (env: Record<string, string | undefined>) => Object.fromEntries(Object.keys(user).map((key) => [key, env[key]]))
+
+      // Launch 1: no cache, so the synchronous cold-start probe applies and writes the cache.
+      loginShell("launch-1")
+      preferAppEnv(userDataPath, probe)
+      expect(process.env.CP1899_MARKER).toBe("launch-1")
+      expect(userProxyIn(process.env)).toEqual(user)
+      expect(process.env.CODEPUPPY_MIGRATE_ENABLE).toBeUndefined()
+      const cold = JSON.parse(readFileSync(cachePath, "utf8")).env as Record<string, string>
+      expect(userProxyIn(cold)).toEqual(user)
+      expect(cold.CODEPUPPY_MIGRATE_ENABLE).toBeUndefined()
+
+      // Launch 2: the cache applies synchronously, then the background refresh rewrites it.
+      resetEnv(launch)
+      loginShell("launch-2")
+      preferAppEnv(userDataPath, probe)
+      expect(userProxyIn(process.env)).toEqual(user)
+      const deadline = Date.now() + 5_000
+      while (process.env.CP1899_MARKER !== "launch-2" && Date.now() < deadline) await Bun.sleep(10)
+      expect(process.env.CP1899_MARKER).toBe("launch-2")
+      expect(userProxyIn(process.env)).toEqual(user)
+      expect(process.env.CODEPUPPY_MIGRATE_ENABLE).toBeUndefined()
+      const refreshed = JSON.parse(readFileSync(cachePath, "utf8")).env as Record<string, string>
+      expect(refreshed.CP1899_MARKER).toBe("launch-2")
+      expect(userProxyIn(refreshed)).toEqual(user)
+      expect(refreshed.CODEPUPPY_MIGRATE_ENABLE).toBeUndefined()
+    } finally {
+      resetEnv(launchEnv)
+      __resetCodePuppyEnvironmentForTests()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
 })

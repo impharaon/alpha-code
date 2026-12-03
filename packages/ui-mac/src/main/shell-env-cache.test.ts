@@ -137,9 +137,10 @@ describe("shell env cache", () => {
     expect(readShellEnvCache(tmp, "/bin/zsh")).toBeNull()
   })
 
-  test("#1899 兜底:缓存里带着探针底座 ⇒ 剥掉代理八键与 package-managers 路径,用户自己的环境存活", () => {
-    writeShellEnvCache(tmp, "/bin/zsh", poisoned(60145))
-    expect(readShellEnvCache(tmp, "/bin/zsh")).toEqual({ PATH: "/opt/homebrew/bin:/usr/bin", DEEPSEEK_API_KEY: "sk-user-real" })
+  test("#1899 兜底:缓存里的 package-managers 围栏缓存路径被剥掉,用户自己的环境存活", () => {
+    const { GOCACHE, npm_config_cache, UV_CACHE_DIR, ...user } = poisoned(60145)
+    writeShellEnvCache(tmp, "/bin/zsh", { ...user, GOCACHE, npm_config_cache, UV_CACHE_DIR })
+    expect(readShellEnvCache(tmp, "/bin/zsh")).toEqual(user)
     const fenced = path.join(fs.realpathSync(tmp), "package-managers", "pnpm")
     const { env, stripped } = sanitizeCachedShellEnv({ PATH: "/usr/bin", PNPM_STORE_DIR: fenced }, tmp)
     expect(env).toEqual({ PATH: "/usr/bin" })
@@ -154,6 +155,26 @@ describe("shell env cache", () => {
       all_proxy: "socks5://127.0.0.1:7890",
       NO_PROXY: "localhost,127.0.0.1",
     }
+    writeShellEnvCache(tmp, "/bin/zsh", user)
+    expect(readShellEnvCache(tmp, "/bin/zsh")).toEqual(user)
+  })
+
+  // R1:用户 .zshrc 里一整组本机代理(六个 URL 键同一个端口 + NO_PROXY 与 index.ts 的 ensureLoopbackNoProxy 同值),
+  // 形状上与 sidecarEgressProxyEnv 的八键逐字相同。缓存侧不知道这一次探针注入的是哪个端口,不能按形状判,八键一个都不能丢。
+  test("#1899 用户导出的整组八键本机代理(与出网代理形状逐字相同)缓存读写与净化都原样保留", () => {
+    const proxy = {
+      HTTP_PROXY: "http://127.0.0.1:7890",
+      HTTPS_PROXY: "http://127.0.0.1:7890",
+      ALL_PROXY: "http://127.0.0.1:7890",
+      http_proxy: "http://127.0.0.1:7890",
+      https_proxy: "http://127.0.0.1:7890",
+      all_proxy: "http://127.0.0.1:7890",
+      NO_PROXY: "127.0.0.1,localhost,::1",
+      no_proxy: "127.0.0.1,localhost,::1",
+    }
+    expect(proxy).toEqual(sidecarEgressProxyEnv(7890))
+    const user = { PATH: "/usr/bin", ...proxy }
+    expect(sanitizeCachedShellEnv(user, tmp)).toEqual({ env: user, stripped: [] })
     writeShellEnvCache(tmp, "/bin/zsh", user)
     expect(readShellEnvCache(tmp, "/bin/zsh")).toEqual(user)
   })

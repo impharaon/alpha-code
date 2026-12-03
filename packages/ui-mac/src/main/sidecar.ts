@@ -24,6 +24,7 @@ import { buildReadyMessage, type SidecarReadyMessage } from "./sidecar-ready-mes
 // 的模块里跑(见 sidecar-stop.test.ts)。
 import { stopSidecarEngine, type StoppableEngine } from "./sidecar-stop"
 // R-06:控制协议(类型 + 无副作用解析器)的唯一属主;发版级围栏 harness 导入同一份。
+import { SIDECAR_EGRESS_NO_PROXY, type EgressProxyEnvV1 } from "./sidecar-env"
 import { parseSidecarCommand, type SidecarMessage, type StartCommand } from "./sidecar-protocol"
 import type { CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { prewarmInitialLocation } from "./sidecar-location-prewarm"
@@ -122,6 +123,7 @@ parentPort.on("message", (event) => {
     return
   }
   const command = parsed.command
+  if (command.type === "egress-proxy") { proxyEnvironment = command.environment; return }
   if (command.type === "plugin-mcp-proxies") {
     try {
       publishPluginMcpProxies(command.bindings)
@@ -178,7 +180,9 @@ parentPort.on("message", (event) => {
   void start(command)
 })
 
+let proxyEnvironment: EgressProxyEnvV1 = { NO_PROXY: SIDECAR_EGRESS_NO_PROXY, no_proxy: SIDECAR_EGRESS_NO_PROXY }
 async function start(command: StartCommand) {
+  proxyEnvironment = { ...proxyEnvironment, ...command.fence?.originalProxyEnvironment }
   try {
     // `#1698`(§4.2 第 2 步):解析并发布启动文档 —— 之后本进程里的注入、ext 与引擎只从它读 main 的决定。
     // #1891:纯内存解析(不写文件、不 import 引擎),先于围栏,围栏的 Node 子进程才能用文档里的随包 Node。
@@ -189,6 +193,7 @@ async function start(command: StartCommand) {
       if (!command.fence) throw new Error("process fence missing from the start command on darwin")
       execution = await installExecutionHost({
         ...command.fence,
+        get originalProxyEnvironment() { return proxyEnvironment },
         workerFile: fileURLToPath(new URL("./execution-file-worker.js", import.meta.url)),
         // #1891:runAsNode fuse 关闭后 Electron helper 不是 Node;打包版缺随包 Node 时 installExecutionHost 拒绝启动。
         nodeExecutable: bootstrap.launchers?.node,

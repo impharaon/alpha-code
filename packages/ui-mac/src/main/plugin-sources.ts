@@ -1,3 +1,4 @@
+import { mainOutboundFetch } from "./main-outbound"
 import { createHash, randomUUID } from "node:crypto"
 import { posix, join } from "node:path"
 import { readdir, lstat, readFile, readlink } from "node:fs/promises"
@@ -106,7 +107,7 @@ export function createPluginSources(deps: { locateCommand?: (source: CommandPlug
         // A rate-limit answer (npm's Cloudflare 429 hits paging through thousands of opencode-plugin packages) is waited
         // out and the same page asked again until the request deadline; it is not the source being unavailable.
         for (let attempt = 1; ; attempt++) {
-          response = await (deps.fetch ?? fetch)(url, { signal: live, ...(new URL(url).origin === NPM_REGISTRY ? { redirect: "error" } : {}) }).catch(() => { throw new SourceError("network", "Source request failed") })
+          response = await (deps.fetch ?? mainOutboundFetch)(url, { signal: live, ...(new URL(url).origin === NPM_REGISTRY ? { redirect: "error" } : {}) }).catch(() => { throw new SourceError("network", "Source request failed") })
           if (response.status !== 429 || !waitOutRateLimit) break
           void response.body?.cancel().catch(() => undefined)
           await rateLimitPause(Number(response.headers.get("retry-after")) * 1000, attempt, live)
@@ -876,7 +877,7 @@ function pax(bytes: Uint8Array): Record<string, string> {
 
 
 /** A hint from the same metadata authority as source discovery; unavailable metadata never pins a command. */
-export async function suggestPluginVersion(entry: Extract<import("@codepuppy/kernel").EntryV2, { kind: "mcp" }>, request: (url: string, init?: RequestInit) => Promise<Response> = fetch) {
+export async function suggestPluginVersion(entry: Extract<import("@codepuppy/kernel").EntryV2, { kind: "mcp" }>, request: (url: string, init?: RequestInit) => Promise<Response> = mainOutboundFetch) {
   if (entry.transport !== "stdio" || !entry.floatingVersion) return
   const launcher = entry.command[0]?.[0]
   if (launcher !== "npx" && launcher !== "uvx") return

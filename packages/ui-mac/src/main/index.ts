@@ -27,7 +27,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { getCACertificates, setDefaultCACertificates } from "node:tls"
 import type { Event } from "electron"
-import { app, BrowserWindow, dialog, ipcMain, powerMonitor } from "electron"
+import { app, BrowserWindow, dialog, ipcMain, net, powerMonitor, session } from "electron"
 
 import { Deferred, Effect } from "effect"
 import contextMenu from "electron-context-menu"
@@ -138,6 +138,10 @@ import { resetWalletSession } from "./wallet-window"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
 import { createChatArchiveUploader } from "./chat-archive-uploader"
 import { archiveFetch, archiveSend, catalogChannelFetch } from "./main-cloud-http"
+import { setMainOutboundFetch } from "./main-outbound"
+import { upstreamProxyDecision } from "./network-egress-upstream"
+import { SIDECAR_EGRESS_NO_PROXY } from "./sidecar-env"
+import { refreshSidecarProxyEnvironment } from "./server"
 import { setCatalogChannelDefaultFetch } from "./catalog-channels"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
 import { registerModerationIpcHandlers } from "./moderation-ipc"
@@ -170,14 +174,22 @@ let bootForkTokenGeneration = 0
 /** boot generation 终态的上界(#577:「等健康 → 发终态」的兜底)。 */
 const BOOT_GENERATION_TERMINAL_MS = 30_000
 
+let restoreEnvProxy: (() => void) | undefined
 function useEnvProxy() {
   try {
-    // Electron 内置的 Node 领先于已发布的 @types/node —— setGlobalProxyFromEnv 运行时存在但类型
-    // 里没有,故 cast(D10:不再写死版本号,避免注释随升级过期)。
-    ;(http as any).setGlobalProxyFromEnv()
-  } catch (error) {
-    logger.warn("failed to load proxy environment", error)
-  }
+    restoreEnvProxy?.()
+    restoreEnvProxy = undefined
+    const decision = upstreamProxyDecision()
+    if (decision.kind === "env") {
+      const stack = http as typeof http & { setGlobalProxyFromEnv(env: NodeJS.ProcessEnv): () => void }
+      restoreEnvProxy = stack.setGlobalProxyFromEnv({ ...process.env, HTTP_PROXY: decision.httpProxy || decision.allProxy || decision.httpsProxy, HTTPS_PROXY: decision.httpsProxy || decision.allProxy || decision.httpProxy, http_proxy: decision.httpProxy || decision.allProxy || decision.httpsProxy, https_proxy: decision.httpsProxy || decision.allProxy || decision.httpProxy, NO_PROXY: SIDECAR_EGRESS_NO_PROXY, no_proxy: SIDECAR_EGRESS_NO_PROXY })
+      setMainOutboundFetch(((input, init) => fetch(input, init)) as typeof fetch)
+    } else setMainOutboundFetch((async (input, init) => {
+      if (decision.kind === "system") await session.defaultSession.resolveProxy(input instanceof Request ? input.url : String(input))
+      return net.fetch(input instanceof URL ? input.toString() : input, { ...init, credentials: "omit" })
+    }) as typeof fetch)
+    if (app.isReady()) void refreshSidecarProxyEnvironment().catch(error => logger.warn("proxy propagation failed", error))
+  } catch (error) { logger.warn("failed to load proxy environment", error) }
 }
 
 async function killSidecar() {
@@ -745,7 +757,7 @@ const main = Effect.gen(function* () {
   })
   // A failing probe preparation is logged and skips only the login-shell merge; each engine fork still plans its own fence (fail-closed).
   const probeFence = yield* Effect.promise(() => startupShellProbeFence())
-  preferAppEnv(app.getPath("userData"), probeFence)
+  preferAppEnv(app.getPath("userData"), probeFence, useEnvProxy)
   // ⚠️ initAuthEnv / initByokKeys 不能在这里调(REQ-002 联调实锤,2026-07-03):它们解密 safeStorage
   // 凭证,而 macOS 上 app ready 之前 safeStorage 不可用 → 解密静默失败 → 每次冷启动都"未登录"、
   // BYOK 钥匙库曾因此走明文兜底。已移至 whenReady 之后、sidecar fork 之前(见下)。

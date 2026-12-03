@@ -2,6 +2,7 @@
 // sidecar.ts 顶层 registerHooks / getParentPort() 让它不能被 import,所以协议类型与解析器住在这里:sidecar、server 与发版级
 // 围栏 harness(native/codepuppy-fence/test/packaged-*.ts)消费同一份导出 —— 改了启动或修订字段而未同步发送方,typecheck 即红。
 // 本模块无副作用:解析只校验,不发布 bootstrap / 凭据 / 包管理环境(发布仍由 sidecar 的 start 生命周期做)。
+import type { EgressProxyEnvV1 } from "./sidecar-env"
 import { parseCodePuppyBootstrap, type CodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { parseCodePuppyCredentials, type CodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
 import type { PluginMcpProxies } from "@opencode/util/codepuppy-plugin-mcp"
@@ -70,6 +71,7 @@ export type SidecarControlMessage =
   | ProjectConfigViewRequest
   | CredentialsMessage
   | PluginMcpProxyUpdate
+  | { type: "egress-proxy"; environment: EgressProxyEnvV1 }
 
 /** sidecar → main 的全部消息(#613:ready 携带注入失败与 prewarm 结局,形状在 sidecar-ready-message.ts)。 */
 export type SidecarMessage =
@@ -113,6 +115,11 @@ export function parseSidecarCommand(value: unknown): SidecarCommandParseResult {
   const command = (parsed: SidecarControlMessage | undefined): SidecarCommandParseResult =>
     parsed ? { kind: "command", command: parsed } : { kind: "ignored" }
   switch (value.type) {
+    case "egress-proxy": {
+      const env = value.environment
+      if (!isRecord(env) || typeof env.NO_PROXY !== "string" || typeof env.no_proxy !== "string" || [env.HTTP_PROXY, env.HTTPS_PROXY].some(v => v !== undefined && typeof v !== "string")) return { kind: "ignored" }
+      return command({ type: "egress-proxy", environment: env as EgressProxyEnvV1 })
+    }
     case "plugin-mcp-proxies":
       // bindings 的逐条判据在 publishPluginMcpProxies(坏了只丢这一条更新,不停引擎)。
       return Number.isSafeInteger(value.revision) && "bindings" in value

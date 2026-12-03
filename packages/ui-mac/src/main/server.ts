@@ -69,6 +69,7 @@ import { createMcpRuntimeClient } from "./mcp-runtime-message"
 import type { McpRuntimeEvent } from "@opencode/util/codepuppy-mcp-runtime"
 import { buildCodePuppyModelConfig } from "./codepuppy-models"
 import { watchExplicitSources, writeEngineConfigForFork } from "./engine-explicit-config"
+import { egressProxyEnvFor } from "./network-egress-upstream"
 import { pinAppliedCatalog } from "./codepuppy-live-allowlist"
 import { loadCodePuppySecrets, userEnvFile } from "./codepuppy-secrets"
 import { posixModesEffective } from "./platform"
@@ -158,6 +159,12 @@ function engineState(purpose: EnginePurpose) {
   const state = { writeScopeRevision: 0, officialRuntime: [] as string[] }
   engineStates.set(purpose, state)
   return engineStates.get(purpose)!
+}
+
+const proxyControls = new Set<SidecarControlPort>()
+export async function refreshSidecarProxyEnvironment() {
+  const environment = await egressProxyEnvFor(["https://registry.npmjs.org", "https://github.com"])
+  for (const control of proxyControls) control.post({ type: "egress-proxy", environment })
 }
 
 export type SidecarListener = {
@@ -648,7 +655,7 @@ export async function startupShellProbeFence(): Promise<ShellProbeFenceContext |
   }
 }
 
-export function preferAppEnv(userDataPath: string, probe: ShellProbeFenceContext | undefined) {
+export function preferAppEnv(userDataPath: string, probe: ShellProbeFenceContext | undefined, onApplied: () => void = () => {}) {
   // Without a probe fence the trusted roots still come from the same resolver; only the login-shell probe/cache merge is skipped.
   const context = probe ?? { ...resolveShellProbeRoots({ env: { ...process.env }, home: homedir(), userDataPath }), profile: "" }
   const userEnvironment = capturePackageManagerUserEnvironment(userDataPath, process.env)
@@ -658,6 +665,7 @@ export function preferAppEnv(userDataPath: string, probe: ShellProbeFenceContext
     applyTrustedShellEnvironment(process.env, inherited, context)
     if (userEnvironment.bunInstall === null) delete process.env.BUN_INSTALL
     else process.env.BUN_INSTALL = userEnvironment.bunInstall
+    onApplied()
   }
   apply({})
   const logger = getLogger()
@@ -818,7 +826,7 @@ export async function spawnLocalServer(
   const endpointRoute = refreshConfiguredEgressDestinations(options.userDataPath)
   // REQ-137:策略代理先于计划 —— 端口要渲染进 profile(N4)并改写进 sidecar env。起不来 = 拒 fork(fail-closed)。
   // 只在 darwin:围栏只在那里;别的平台既没有强制层也不装策略层(sidecar env 的代理变量照旧 = 用户导出的值)。
-  const originalProxies = Object.fromEntries(Object.keys(sidecarEgressProxyEnv(1)).map((key) => [key, sidecarEnv[key]]))
+  const originalProxies = await egressProxyEnvFor(["https://registry.npmjs.org", "https://github.com"])
   let egressProxyPort: number | undefined
   if (process.platform === "darwin") {
     try {
@@ -1028,6 +1036,7 @@ export async function spawnLocalServer(
   // 子进程退出 ⇒ 在途请求全部答 unknown(不是「拒绝」,也不是「可写」)。
   // design §4.6: every main → sidecar control message (SidecarControlMessage) goes through this one typed port.
   const control: SidecarControlPort = { post: (message) => child.postMessage(message) }
+  child.on("exit", () => proxyControls.delete(control))
   const projectConfigViews = createProjectConfigViewRequester((command) => control.post(command))
   const writeProbes = createWriteProbeRequester((command) => control.post(command))
   const fenceRevisions = createFenceRevisionRequester((command) => control.post(command))
@@ -1404,6 +1413,7 @@ export async function spawnLocalServer(
       // REQ-159:profile 全文 + 模块路径。sidecar 在 import 引擎之前 apply;缺席(darwin)即拒绝启动。
       ...(fence ? { fence: { profile: fence.profile, addonPath: fence.addonPath, originalProxyEnvironment: originalProxies } } : {}),
     } satisfies StartCommand)
+    proxyControls.add(control)
     if (!exited) {
       state.pushCredentialTable = pushThisGeneration
       credentialPublication = attachCredentialPublication({ table: () => credentialTable(options.userDataPath, credentialLog), post: (message) => child.postMessage(message) })

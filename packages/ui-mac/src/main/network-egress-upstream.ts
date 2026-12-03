@@ -5,6 +5,38 @@ import http from "node:http"
 import https from "node:https"
 import type { Destination } from "../shared/network-egress-wire"
 import { admitEgressPass, isNonPublicEgressAddress } from "./network-egress-grants"
+import { isLoopbackHost } from "./network-egress-registry"
+import { SIDECAR_EGRESS_NO_PROXY, type EgressProxyEnvV1 } from "./sidecar-env"
+
+export type { EgressProxyEnvV1 } from "./sidecar-env"
+
+export type UpstreamProxyDecision =
+  | { kind: "env"; httpsProxy?: string; httpProxy?: string; allProxy?: string }
+  | { kind: "system" }
+  | { kind: "direct" }
+
+export function upstreamProxyDecision(): UpstreamProxyDecision {
+  const httpsProxy = process.env.HTTPS_PROXY?.trim() || process.env.https_proxy?.trim()
+  const httpProxy = process.env.HTTP_PROXY?.trim() || process.env.http_proxy?.trim()
+  const allProxy = process.env.ALL_PROXY?.trim() || process.env.all_proxy?.trim()
+  if (httpsProxy || httpProxy || allProxy) return { kind: "env", httpsProxy, httpProxy, allProxy }
+  return { kind: process.platform === "darwin" ? "system" : "direct" }
+}
+
+export async function egressProxyEnvFor(origins: readonly string[]): Promise<EgressProxyEnvV1> {
+  const decision = upstreamProxyDecision()
+  const bypass = { NO_PROXY: SIDECAR_EGRESS_NO_PROXY, no_proxy: SIDECAR_EGRESS_NO_PROXY }
+  if (decision.kind === "direct") return bypass
+  if (decision.kind === "env") return { ...bypass, HTTP_PROXY: decision.httpProxy || decision.allProxy || decision.httpsProxy, HTTPS_PROXY: decision.httpsProxy || decision.allProxy || decision.httpProxy }
+  const { session } = await import("electron")
+  // One child has one proxy environment. The first target is its primary download source.
+  const routes = await Promise.all(origins.map(async origin => isLoopbackHost(new URL(origin).hostname) ? [{ kind: "direct" } as const] : parseEgressRoutes(await session.defaultSession.resolveProxy(origin))))
+  const route = routes[0]?.[0]
+  if (!route || route.kind === "direct") return bypass
+  if (route.kind !== "http" && route.kind !== "https") throw failure("EPROXYCONFIG")
+  const url = `${route.kind}://${isIP(route.host) === 6 ? `[${route.host}]` : route.host}:${route.port}`
+  return { ...bypass, HTTP_PROXY: url, HTTPS_PROXY: url }
+}
 
 export type UpstreamRoute = { kind: "direct" } | { kind: "http" | "https" | "socks4" | "socks5"; host: string; port: number }
 export type UpstreamTunnel = { socket: Socket; route: UpstreamRoute }
@@ -30,16 +62,30 @@ export function parseEgressRoutes(value: string): UpstreamRoute[] {
 }
 
 let systemSession: Promise<Electron.Session> | undefined
+let configuredProxy: string | undefined
+let configuring = Promise.resolve()
 export async function resolveEgressRoutes(target: Destination, signal: AbortSignal): Promise<UpstreamRoute[]> {
   signal.throwIfAborted()
+  if (isLoopbackHost(target.host)) return [{ kind: "direct" }]
   systemSession ??= (async () => {
     const { session } = await import("electron")
     const upstream = session.fromPartition("codepuppy-egress-upstream")
-    await upstream.setProxy({ mode: "system" })
     return upstream
   })()
   try {
     const upstream = await abortable(systemSession, signal)
+    const decision = upstreamProxyDecision()
+    const key = JSON.stringify(decision)
+    const pending = configuring.then(async () => {
+      if (configuredProxy === key) return
+      await upstream.setProxy(decision.kind === "env" ? {
+        proxyRules: `http=${decision.httpProxy || decision.allProxy || decision.httpsProxy};https=${decision.httpsProxy || decision.allProxy || decision.httpProxy}`,
+        proxyBypassRules: "<local>,127.0.0.1,localhost,[::1]",
+      } : { mode: decision.kind })
+      configuredProxy = key
+    })
+    configuring = pending.catch(() => {})
+    await abortable(pending, signal)
     return parseEgressRoutes(await abortable(upstream.resolveProxy(`https://${authority(target)}/`), signal))
   } catch {
     signal.throwIfAborted()

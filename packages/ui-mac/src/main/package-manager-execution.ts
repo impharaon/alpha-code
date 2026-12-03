@@ -1,3 +1,5 @@
+import { egressProxyEnvFor } from "./network-egress-upstream"
+import { withEgressProxyEnv } from "./sidecar-env"
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from "node:crypto"
 import { spawn, type ChildProcess } from "node:child_process"
 import { realpathSync } from "node:fs"
@@ -199,7 +201,7 @@ export async function handlePackageManagerProcess(req: IncomingMessage, res: Ser
             bufferedEof = value.type === "stdin-eof"
           }
           first = false
-          const env = nodeEnvironment(execution.env, node.plan)
+          const env = nodeEnvironment(withEgressProxyEnv(execution.env, await egressProxyEnvFor(["https://github.com", "https://registry.npmjs.org"])), node.plan)
           const selected = resolveHomebrewExecutable({ ...node.plan, env, installations: execution.generation.installations })
           res.writeHead(200, { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store", Connection: "close" })
           if (!selected) { terminal(node); ended = true; emit({ type: "fenced" }); res.end(); return }

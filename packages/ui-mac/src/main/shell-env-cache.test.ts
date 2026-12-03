@@ -5,6 +5,7 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 import { readShellEnvCache, sanitizeCachedShellEnv, shellEnvCachePath, writeShellEnvCache } from "./shell-env-cache"
+import { sidecarEgressProxyEnv } from "./sidecar-env"
 
 let tmp = ""
 beforeEach(() => {
@@ -109,12 +110,51 @@ describe("shell env cache", () => {
   })
 
   test("sanitizeCachedShellEnv 纯函数:stripped 列表如实、干净输入原样返回(不复制)", () => {
-    const dirty = sanitizeCachedShellEnv({ A: "1", CODEPUPPY_CDP: "1", CODEPUPPY_ENV_BASE_DIR: "/state", OPENCODE_CONFIG_DIR: "/x" })
+    const dirty = sanitizeCachedShellEnv({ A: "1", CODEPUPPY_CDP: "1", CODEPUPPY_ENV_BASE_DIR: "/state", OPENCODE_CONFIG_DIR: "/x" }, tmp)
     expect(dirty.env).toEqual({ A: "1" })
     expect(dirty.stripped.sort()).toEqual(["CODEPUPPY_CDP", "CODEPUPPY_ENV_BASE_DIR", "OPENCODE_CONFIG_DIR"])
     const clean = { PATH: "/usr/bin", MY_KEY: "v" }
-    const r = sanitizeCachedShellEnv(clean)
+    const r = sanitizeCachedShellEnv(clean, tmp)
     expect(r.env).toBe(clean)
     expect(r.stripped).toEqual([])
+  })
+
+  // ── #1899:探针底座(sidecar 出网代理 + 围栏包管理器缓存)被登录 shell 原样回吐、写进了缓存 ──
+  // 0.2.9 / 0.3.0 写出的就是这种形状(无版本号);下次启动在后台刷新之前同步套用它,死端口被固化进全局网络调度器。
+
+  const poisoned = (port: number) => ({
+    PATH: "/opt/homebrew/bin:/usr/bin",
+    DEEPSEEK_API_KEY: "sk-user-real",
+    ...sidecarEgressProxyEnv(port),
+    GOCACHE: path.join(tmp, "package-managers", "go", "cache"),
+    npm_config_cache: path.join(tmp, "package-managers", "npm"),
+    UV_CACHE_DIR: path.join(tmp, "package-managers", "uv"),
+  })
+
+  test("#1899 0.2.9 / 0.3.0 写的无版本缓存 = 未命中:死端口与围栏缓存一个也到不了主进程,改走同步干净探测", () => {
+    fs.mkdirSync(path.join(tmp, "cache"), { recursive: true })
+    fs.writeFileSync(shellEnvCachePath(tmp), JSON.stringify({ probedAt: "2026-12-02T06:33:55.000Z", shell: "/bin/zsh", env: poisoned(60145) }))
+    expect(readShellEnvCache(tmp, "/bin/zsh")).toBeNull()
+  })
+
+  test("#1899 兜底:缓存里带着探针底座 ⇒ 剥掉代理八键与 package-managers 路径,用户自己的环境存活", () => {
+    writeShellEnvCache(tmp, "/bin/zsh", poisoned(60145))
+    expect(readShellEnvCache(tmp, "/bin/zsh")).toEqual({ PATH: "/opt/homebrew/bin:/usr/bin", DEEPSEEK_API_KEY: "sk-user-real" })
+    const fenced = path.join(fs.realpathSync(tmp), "package-managers", "pnpm")
+    const { env, stripped } = sanitizeCachedShellEnv({ PATH: "/usr/bin", PNPM_STORE_DIR: fenced }, tmp)
+    expect(env).toEqual({ PATH: "/usr/bin" })
+    expect(stripped).toEqual(["PNPM_STORE_DIR"])
+  })
+
+  test("#1899 用户自己导出的本机代理(Clash 那种)不是探针底座:缓存读写都原样保留", () => {
+    const user = {
+      PATH: "/usr/bin",
+      https_proxy: "http://127.0.0.1:7890",
+      http_proxy: "http://127.0.0.1:7890",
+      all_proxy: "socks5://127.0.0.1:7890",
+      NO_PROXY: "localhost,127.0.0.1",
+    }
+    writeShellEnvCache(tmp, "/bin/zsh", user)
+    expect(readShellEnvCache(tmp, "/bin/zsh")).toEqual(user)
   })
 })

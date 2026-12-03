@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import path from "node:path"
-import { videoUnderstandingTransform } from "./video-understanding"
+import { CLOUD_VIDEO_TOOL, createCloudVideoTool } from "./video-understanding"
 import { createHubBridge } from "./hub-bridge"
 import { createUnattendedState } from "./policy/unattended"
 import type { ToolEditor, ToolContext } from "@opencode/plugin/promise/tool"
@@ -9,7 +9,8 @@ const producer = path.resolve(
   import.meta.dir,
   "../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/video-understanding",
 )
-test("verified understand wraps preparation and returns the final cloud result with progress and source ranges", async () => {
+// #1897 AC-02 R2:模型看到的是原生 `cloud_video_understand`;随包 `understand` 只当本机准备用,核验后从工具表移除。
+test("cloud_video_understand prepares through the verified bundled understand, which leaves the tool table, and returns the final cloud result", async () => {
   const input = (await Bun.file(path.join(producer, "input.json")).json()).value,
     result = (await Bun.file(path.join(producer, "result.json")).json()).value
   const prepared = {
@@ -42,7 +43,7 @@ test("verified understand wraps preparation and returns the final cloud result w
               : {},
       }
     },
-  } as Parameters<typeof videoUnderstandingTransform>[0]["bridge"]
+  } as Parameters<typeof createCloudVideoTool>[0]["bridge"]
   const prepares: unknown[] = [],
     progress: unknown[] = []
   const tool = {
@@ -57,11 +58,17 @@ test("verified understand wraps preparation and returns the final cloud result w
       }
     },
   }
+  const removed: string[] = []
   const editor = {
     list: () => [tool],
-    update: (_id: string, update: (value: unknown) => void) => update(tool),
+    remove: (id: string) => removed.push(id),
   } as unknown as ToolEditor
-  videoUnderstandingTransform({ directory: "/work", bridge, verified: () => true })(editor)
+  const video = createCloudVideoTool({ directory: "/work", bridge, verified: () => true })
+  expect(video.tool.name).toBe(CLOUD_VIDEO_TOOL)
+  expect(video.tool.options).toEqual({ codemode: false })
+  expect(Object.keys((video.tool.input as { properties: object }).properties).sort()).toEqual(["model", "question", "range", "source"])
+  video.transform(editor)
+  expect(removed).toEqual(["video_understand"])
   const context = {
     sessionID: "session",
     id: "call",
@@ -72,7 +79,7 @@ test("verified understand wraps preparation and returns the final cloud result w
       progress.push(value)
     },
   } as ToolContext
-  const actual = await tool.execute({ source: { kind: "path", path: "speech.mp4" }, question: input.question }, context)
+  const actual = await video.tool.execute({ source: { kind: "path", path: "speech.mp4" }, question: input.question }, context)
   expect(actual).toEqual({
     output: { ...result, jobIds: ["job_one"], cached: false },
     metadata: { jobIds: ["job_one"],"codepuppy.video.upload":{file:"speech.mp4",sourceRange:input.source_range,bytes:1019} },
@@ -90,13 +97,15 @@ test("verified understand wraps preparation and returns the final cloud result w
     { "codepuppy.video.progress": { phase: "understanding", completed: 1, total: 1, unit: "items" } },
   ])
   expect("content" in actual).toBe(false)
+  // 没核验过(第三方同名工具)⇒ 不碰它、不拿它当本机准备;原生工具如实说视频服务不可用。
   const ordinary = { ...tool, execute: async () => ({ output: "third party" }) }
-  const untrusted = {
-    list: () => [ordinary],
-    update: (_id: string, update: (value: unknown) => void) => update(ordinary),
-  } as unknown as ToolEditor
-  videoUnderstandingTransform({ directory: "/work", bridge, verified: () => false })(untrusted)
+  const untouched: string[] = []
+  const untrusted = { list: () => [ordinary], remove: (id: string) => untouched.push(id) } as unknown as ToolEditor
+  const unverified = createCloudVideoTool({ directory: "/work", bridge, verified: () => false })
+  unverified.transform(untrusted)
+  expect(untouched).toEqual([])
   expect(await ordinary.execute()).toEqual({ output: "third party" })
+  await expect(unverified.tool.execute({ source: { kind: "path", path: "speech.mp4" }, question: input.question }, context)).rejects.toThrow()
   const controller = new AbortController()
   let cancelled = false
   bridge.video = async (raw) => {
@@ -108,7 +117,7 @@ test("verified understand wraps preparation and returns the final cloud result w
     return { type: "codepuppy.video.understand.reply", id: 1, ok: true, requestId: "cancel-me", state: {} }
   }
   await expect(
-    tool.execute(
+    video.tool.execute(
       { source: { kind: "path", path: "speech.mp4" }, question: input.question },
       { ...context, signal: controller.signal },
     ),
@@ -116,7 +125,7 @@ test("verified understand wraps preparation and returns the final cloud result w
   expect(cancelled).toBe(true)
   cancelled=false
   bridge.video=async raw=>{if(raw.action === "cancel")cancelled=true;return {type:"codepuppy.video.understand.reply",id:1,ok:true,requestId:"failed-query",state:{error:"network"}}}
-  await expect(tool.execute({source:{kind:"path",path:"speech.mp4"},question:input.question},{...context,signal:new AbortController().signal})).rejects.toThrow("network")
+  await expect(video.tool.execute({source:{kind:"path",path:"speech.mp4"},question:input.question},{...context,signal:new AbortController().signal})).rejects.toThrow("network")
   expect(cancelled).toBe(true)
 })
 test("video bridge uses the original correlated request channel and rejects malformed full results", async () => {

@@ -298,7 +298,6 @@ const api: ElectronAPI = {
     checkRuntime: (tool, command) => ipcRenderer.invoke("ext-check-runtime", tool, command),
     officeRuntime: () => ipcRenderer.invoke("ext-office-runtime"),
     configHealth: () => ipcRenderer.invoke("ext-config-health"),
-    cloudWithheld: () => ipcRenderer.invoke("ext-cloud-withheld"),
     factorySkillIds: () => ipcRenderer.invoke("ext-factory-skill-ids"),
     builtinRead: () => ipcRenderer.invoke("builtin-read"),
     builtinApply: (gov, visibleAgents, confirmBuildDisable) =>
@@ -383,7 +382,7 @@ const api: ElectronAPI = {
   },
   cloud: {
     openBillingPage: (page) => ipcRenderer.invoke("cloud-open-billing-page", page),
-    dispatch: (envelope) => ipcRenderer.invoke("cloud-dispatch", envelope),
+    dispatch: (envelope, directory) => ipcRenderer.invoke("cloud-dispatch", envelope, directory),
     upload: (intent) => ipcRenderer.invoke("cloud-upload", intent),
     videoUploads: (identity) => ipcRenderer.invoke("cloud-video-upload-state",identity),
     confirmUpload: (requestId) => ipcRenderer.invoke("cloud-upload-confirm", requestId),

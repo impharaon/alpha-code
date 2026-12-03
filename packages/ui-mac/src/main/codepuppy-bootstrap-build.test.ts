@@ -110,7 +110,7 @@ describe("buildCodePuppyBootstrap(G2:平台 / 云 / web search / 策略分区 / 
     expect(document).not.toHaveProperty("cloudMcp")
   })
 
-  test("登录态的输入逐项进文档:地址原样、云 MCP 定义由同一个工厂算(带 {file:} 引用,不带令牌)、分区哈希与出网代理 URL", () => {
+  test("登录态的输入逐项进文档:地址原样、分区哈希与出网代理 URL;`#1897` 起即使环境里还有云 MCP 地址与令牌也不写云 MCP", () => {
     const account = `acct:${"a".repeat(64)}`
     const document = buildCodePuppyBootstrap(
       input({
@@ -126,10 +126,7 @@ describe("buildCodePuppyBootstrap(G2:平台 / 云 / web search / 策略分区 / 
       }),
     )
     expect(document.platform).toEqual({ credentialRef: secretFileRef("/u/data", "CODEPUPPY_API_KEY"), modelProxyBaseURL: "https://gw.example/v1", defaultModelOverride: "codepuppy/m" })
-    expect(document.cloudMcp).toEqual({
-      name: "codepuppy",
-      definition: { type: "remote", url: "https://cloud.example/mcp", headers: { Authorization: `Bearer ${secretFileRef("/u/data", "CODEPUPPY_MCP_TOKEN")}` }, oauth: false, codemode: false },
-    })
+    expect(document).not.toHaveProperty("cloudMcp")
     expect(document.webSearch).toEqual({ killSwitch: true })
     expect(document.policy).toEqual({ account })
     expect(document.network).toEqual({ egressProxy: "http://127.0.0.1:51337" })
@@ -149,10 +146,8 @@ describe("buildCodePuppyBootstrap(G2:平台 / 云 / web search / 策略分区 / 
       const document = buildCodePuppyBootstrap(input({ env: { CODEPUPPY_BASE_URL: bad, CODEPUPPY_CLOUD_MCP_URL: bad }, log: (line) => lines.push(line) }))
       expect([bad, document.platform]).toEqual([bad, { credentialRef: secretFileRef("/u/data", "CODEPUPPY_API_KEY") }])
       expect(document).not.toHaveProperty("cloudMcp")
-      expect(lines).toEqual([
-        "bootstrap: CODEPUPPY_BASE_URL ignored (userinfo, query, fragment or non-https)",
-        "bootstrap: CODEPUPPY_CLOUD_MCP_URL ignored (userinfo, query, fragment or non-https)",
-      ])
+      // `#1897`:云 MCP 地址没人读了,也就不为它记一行
+      expect(lines).toEqual(["bootstrap: CODEPUPPY_BASE_URL ignored (userinfo, query, fragment or non-https)"])
     }
   })
 
@@ -246,7 +241,7 @@ test("no relay keeps direct alternatives and route reference absent", () => {
   const document = buildCodePuppyBootstrap(input({ env: { CODEPUPPY_BASE_URL: "https://alpha-gateway.tidelabs.click/v1", CODEPUPPY_CLOUD_MCP_URL: "https://alpha-cloud.tidelabs.click/mcp" } }))
   expect(document.platform.directModelProxyBaseURL).toBeUndefined()
   expect(document.platform.routeRef).toBeUndefined()
-  expect(document.cloudMcp?.directUrl).toBeUndefined()
+  expect(document).not.toHaveProperty("cloudMcp")
 })
 
 test("relay bootstrap carries selected same-environment direct addresses and the single authority's route reference", async () => {
@@ -275,8 +270,7 @@ test("relay bootstrap carries selected same-environment direct addresses and the
     const document = buildCodePuppyBootstrap(input({ endpointRoute: selection, env: { CODEPUPPY_BASE_URL: `${relay.platform}/v1`, CODEPUPPY_CLOUD_MCP_URL: relay.mcp } }))
     expect(document.platform.directModelProxyBaseURL).toBe(`${direct.platform}${CODEPUPPY_PATHS.modelProxy}`)
     expect(document.platform.routeRef).toBe(endpointRouteRef())
-    expect(document.cloudMcp?.directUrl).toBe(direct.mcp)
-    expect(document.cloudMcp?.definition.url).toBe(relay.mcp)
+    expect(document).not.toHaveProperty("cloudMcp")
   } finally {
     process.env.CODEPUPPY_PLATFORM_URL = CODEPUPPY_ENDPOINTS.platform
     initEndpoints(root, () => {})

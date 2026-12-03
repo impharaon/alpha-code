@@ -368,6 +368,8 @@ async function run() {
       },
       openLanguageFile: () => {},
       languageServers: () => [],
+      cloudAccessChanged: () => {},
+      cloudRunReady: () => {},
     },
     egressProxy: async () => ({ port: modelPort }),
     fenceRun: tracker,

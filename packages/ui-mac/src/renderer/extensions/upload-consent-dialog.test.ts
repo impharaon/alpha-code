@@ -11,7 +11,7 @@ import type { createComponent, createRoot } from "solid-js"
 import type { render } from "solid-js/web"
 import type { CloudJobEnvelope, CloudUploadResult, UploadPreview } from "../../preload/types"
 import type { UploadConsentDialog } from "./upload-consent-dialog"
-import type { CloudDispatchBox } from "./cloud-dispatch-box"
+import type { CloudFormBox } from "./cloud-form-box"
 import type { createInstallConfirm } from "./install-confirm"
 import type { ExtensionDetail, InstalledPackageDetail } from "./extension-detail"
 import type { CatalogEntry, CloudPipelineSpec } from "./catalog-types"
@@ -29,7 +29,7 @@ type Runtime = {
   InstalledPackageDetail: typeof InstalledPackageDetail
   render: typeof render
   UploadConsentDialog: typeof UploadConsentDialog
-  CloudDispatchBox: typeof CloudDispatchBox
+  CloudFormBox: typeof CloudFormBox
   ExtensionDetail: typeof ExtensionDetail
 }
 
@@ -140,7 +140,9 @@ function mountDispatch(result: CloudUploadResult) {
         subscribe: async () => ({ ok: true }),
         unsubscribe: async () => ({ ok: true }),
         onEvent: () => () => {},
-        saveRun: async () => ({ ok: false, reason: "not reached" }),
+        getRunState: async (directory: string, runId: string) => ({ directory, runId, sessionID: null, job: { status: "completed" }, delivery: { status: "saved" } }),
+        onRunState: () => () => {},
+        trackRun: async () => ({ ok: true }),
       },
     }),
   })
@@ -148,7 +150,7 @@ function mountDispatch(result: CloudUploadResult) {
   document.body.append(host)
   disposers.push(
     runtime.render(
-      () => runtime.createComponent(runtime.CloudDispatchBox, { spec, ready: true }),
+      () => runtime.createComponent(runtime.CloudFormBox, { spec, ready: true }),
       host,
     ),
   )
@@ -242,14 +244,16 @@ function mountRunningJob(options: { cancel: () => Promise<CancelResult> }) {
           pushEvent = handler
           return () => {}
         },
-        saveRun: async () => ({ ok: true, dir: "/project/.alpha/runs/job_cancelme", files: [], warnings: [], failures: [] }),
+        getRunState: async (directory: string, runId: string) => ({ directory, runId, sessionID: null, job: { status: "completed" }, delivery: { status: "saved" } }),
+        onRunState: () => () => {},
+        trackRun: async () => ({ ok: true }),
       },
     }),
   })
   const host = document.createElement("div")
   document.body.append(host)
   disposers.push(
-    runtime.render(() => runtime.createComponent(runtime.CloudDispatchBox, { spec, ready: true }), host),
+    runtime.render(() => runtime.createComponent(runtime.CloudFormBox, { spec, ready: true }), host),
   )
   return { cancelCalls, sse: (event: string) => pushEvent?.({ jobId: "job_cancelme", event, data: {} }) }
 }
@@ -404,7 +408,7 @@ function mountCloudEntry(id: string, kind: CloudPipelineSpec["pipelineKind"], re
     installSpec: { ...spec, pipelineKind: kind },
   } as CatalogEntry
   const envelopes: CloudJobEnvelope[] = []
-  const saves: unknown[][] = []
+  const reads: unknown[][] = []
   const opened: string[] = []
   let event: ((payload: { jobId: string; event: string; data: unknown }) => void) | undefined
   Object.defineProperty(window, "api", {
@@ -412,6 +416,12 @@ function mountCloudEntry(id: string, kind: CloudPipelineSpec["pipelineKind"], re
     value: withPreflightStubs({
       openDirectoryPicker: async () => ["/results"],
       openPath: async (path: string) => { opened.push(path) },
+      runArtifacts: {
+        list: async () => ({
+          ok: true,
+          entries: (kind === "office-report" ? [`artifacts/output.${id === "cloud:word" ? "docx" : id === "cloud:excel" ? "xlsx" : "pptx"}`] : []).map((savedPath) => ({ local: { savedPath } })),
+        }),
+      },
       cloud: {
         dispatch: async (envelope: CloudJobEnvelope) => {
           envelopes.push(envelope)
@@ -422,10 +432,13 @@ function mountCloudEntry(id: string, kind: CloudPipelineSpec["pipelineKind"], re
         subscribe: async () => ({ ok: true }),
         unsubscribe: async () => ({ ok: true }),
         onEvent: (handler: typeof event) => { event = handler; return () => {} },
-        saveRun: async (...args: unknown[]) => {
-          saves.push(args)
-          return { ok: true, dir: "/results/.codepuppy/runs/job", files: kind === "office-report" ? [`artifacts/output.${id === "cloud:word" ? "docx" : id === "cloud:excel" ? "xlsx" : "pptx"}`] : [], warnings: [], failures: [] }
+        // #1897:受理即由主进程跟踪;界面只读 tracker 的交付态,产物从本机清单读。
+        getRunState: async (directory: string, runId: string) => {
+          reads.push([directory, runId])
+          return { directory, runId, sessionID: null, job: { status: "completed" }, delivery: { status: "saved" } }
         },
+        onRunState: () => () => {},
+        trackRun: async () => ({ ok: true }),
       },
     }),
   })
@@ -442,7 +455,7 @@ function mountCloudEntry(id: string, kind: CloudPipelineSpec["pipelineKind"], re
     sessionAvailable: () => false, sessionBusyFor: () => false, onSessionToggle: async () => {},
   }), host))
   return {
-    envelopes, saves, opened,
+    envelopes, reads, opened,
     sse: (name: string) => event?.({ jobId: acceptedFixture.job_id, event: name, data: {} }),
   }
 }
@@ -474,7 +487,7 @@ describe("#1509 customization center cloud entries", () => {
     document.querySelector<HTMLButtonElement>("[data-copy-cloud-result]")!.click()
     await flush()
     expect(await navigator.clipboard.readText()).toBe(text)
-    expect(harness.saves[0]).toEqual(["/results", acceptedFixture.job_id, harness.envelopes[0]])
+    expect(harness.reads[0]).toEqual(["/results", acceptedFixture.job_id])
     expect(document.body.textContent).toContain(zh["codepuppy.ext.cloudDone"])
     expect(document.body.textContent).not.toContain(zh["codepuppy.cloud.consent.legacyDiff"])
   })
@@ -493,12 +506,12 @@ describe("#1509 customization center cloud entries", () => {
     expect(decodeContract("CloudJobRequestV1", { ...requestFixture, ...harness.envelopes[0] }, "cloud-http").input).toEqual({ topic: "Quarterly report", format })
     harness.sse("job.completed")
     await flush()
-    expect(harness.saves[0]).toEqual(["/results", acceptedFixture.job_id, harness.envelopes[0]])
+    expect(harness.reads[0]).toEqual(["/results", acceptedFixture.job_id])
     const file = document.querySelector<HTMLButtonElement>("[data-cloud-file]")!
     expect(file.textContent).toBe(`artifacts/output.${format}`)
     file.click()
     await flush()
-    expect(harness.opened).toEqual([`/results/.codepuppy/runs/job/artifacts/output.${format}`])
+    expect(harness.opened).toEqual([`/results/.codepuppy/runs/${acceptedFixture.job_id}/artifacts/output.${format}`])
   })
 
   test("AC3 code-review retains its diff dispatch and completed run display", async () => {
@@ -509,7 +522,7 @@ describe("#1509 customization center cloud entries", () => {
     expect(harness.envelopes[0]).toMatchObject({ kind: requestFixture.kind, input: requestFixture.input })
     harness.sse("job.completed")
     await flush()
-    expect(harness.saves).toHaveLength(1)
+    expect(harness.reads).toHaveLength(1)
     expect(document.body.textContent).toContain(zh["codepuppy.ext.cloudDone"])
     expect(document.querySelector("[data-cloud-result]")).toBeNull()
   })
@@ -598,38 +611,6 @@ describe("#1595 AC2 云端任务详情首屏:最长运行 / 发送内容 / 结�
   })
 })
 
-describe("#1595 AC3 云连接器详情:人话标题、状态、登录入口与自动连接;函数名只在开发者详情", () => {
-  test("未登录 ⇒「未连接 · 需登录」+「登录」;工具行首是自然语言名,可读标识 codepuppy:<动作> 只出现在开发者详情", async () => {
-    let logins = 0
-    mountDetail({ kind: "cloud-connector" }, { cloudReady: false, onLogin: () => logins++ })
-    await flush()
-
-    expect(document.body.textContent).toContain("云连接器")
-    expect(document.body.textContent).not.toContain("云连接器(cloud)")
-    expect(document.body.textContent).toContain("未连接 · 需登录")
-    expect(document.body.textContent).toContain(zh["codepuppy.ext.cloudInjectTitle"])
-    const login = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === zh["codepuppy.auth.signIn"])
-    expect(login !== undefined).toBe(true)
-    login!.click()
-    expect(logins).toBe(1)
-
-    const tools = document.querySelector("[data-codepuppy-cloud-tools]")!
-    const heads = [...tools.querySelectorAll(".codepuppy-ext-dtool b")].map((el) => el.textContent)
-    expect(heads).toEqual([
-      zh["codepuppy.timeline.cloud.dispatch"],
-      zh["codepuppy.timeline.cloud.status"],
-      zh["codepuppy.timeline.cloud.await"],
-      zh["codepuppy.timeline.cloud.artifacts"],
-    ])
-    expect(tools.textContent).not.toContain("codepuppy")
-    // alpha-code#1568 AC5:开发者详情里是可读标识 `<服务器键>:<远端名>`,不是模型函数名。
-    const dev = document.querySelector("details[data-codepuppy-cloud-tools-dev]")!
-    expect(dev.textContent).toContain("codepuppy:dispatch")
-    expect(dev.textContent).toContain("codepuppy:artifacts")
-    expect(dev.textContent).not.toContain("cloud_")
-  })
-})
-
 describe("#1595 AC4 发送框、结果、生效状态与云端错误的文字按批准稿对照表", () => {
   test("zh 文案逐条对照,且不写 .codepuppy/runs 一类目录名", () => {
     const expected: Partial<Record<keyof typeof zh, string>> = {
@@ -640,10 +621,6 @@ describe("#1595 AC4 发送框、结果、生效状态与云端错误的文字按
       "codepuppy.ext.hubReloadNowHint": "会打断正在输出的回答",
       "codepuppy.ext.hubReloadNowRefused": "未能生效，请重启应用",
       "codepuppy.cloud.runSaved": "结果已存到本机",
-      "codepuppy.ext.cloudConnRecovering": "正在恢复登录",
-      "codepuppy.ext.cloudConnectorTitle": "云连接器",
-      "codepuppy.ext.cloudConnNeedLogin": "未连接 · 需登录",
-      "codepuppy.ext.cloudInjectTitle": "自动连接",
       "codepuppy.ext.cloudInputHint": "离开本页后不再自动保存",
       "codepuppy.ext.cloudDiffSource": "审查范围",
       "codepuppy.ext.cloudDiffWorktree": "未提交的改动",

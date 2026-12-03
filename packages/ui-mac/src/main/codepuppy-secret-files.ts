@@ -33,14 +33,12 @@ import { USER_DATA_LAYOUT, layoutPaths } from "./user-data-layout"
 import { LEGACY_USER_DATA } from "./naming-migration-map"
 
 
-/** Every env var main materializes into the file channel: platform + cloud MCP + all catalog BYOK keys.
+/** Every env var main materializes into the file channel: platform + all catalog BYOK keys.
  * REQ-237 `#1556`:BYOK 的 Key 名只认 App 内置适配器表 —— 本集合同时是下方清理分支的 wanted 集,读错来源会把
- * 已配好的直连密钥文件当「退役」删掉。
- * `CODEPUPPY_MCP_TOKEN`(#1195 / REQ-144 T2)= 登录铸的 `mcp_access` token(aud = 云 MCP resource),
- * 云 MCP 定义经 `{file:}` 引用消费它;缺席时本函数的删除分支负责把旧文件收走(登出/旧信封)。 */
+ * 已配好的直连密钥文件当「退役」删掉。#1897(ADR-055):桌面不再连云 MCP,云 MCP 令牌不在本集合里 —— 旧版留下的那个文件由下方清理分支当退役删掉。 */
 export function secretEnvVars(): string[] {
   const byok = BYOK_ADAPTERS.map((adapter) => adapter.keyEnv)
-  return ["CODEPUPPY_API_KEY", "CODEPUPPY_CLOUD_TOKEN", "CODEPUPPY_MCP_TOKEN", ...byok]
+  return ["CODEPUPPY_API_KEY", "CODEPUPPY_CLOUD_TOKEN", ...byok]
 }
 
 /** REQ-226 (`#1343`): file name for an off-catalog custom provider's key in this channel. The id is already
@@ -137,10 +135,9 @@ export function writeSecretFileAtomic(dir: string, name: string, value: string):
   writeLayerFile(path.join(dir, name), value)
 }
 
-/** 续期热应用只重写这两份:平台模型请求(ext 的 `session.hook["http.request"]` 经启动文档 `platform.credentialRef`)与云 MCP
- *  (core `packages/core/src/mcp/client.ts` 的 codepuppy(#1562) 块经 `governedCredentialFetch` 读启动文档 `cloudMcp.definition` 里的引用)
- *  在请求边界现读它们。 */
-const HOT_CREDENTIALS = ["CODEPUPPY_API_KEY", "CODEPUPPY_MCP_TOKEN"] as const
+/** 续期热应用只重写这一份:平台模型请求(ext 的 `session.hook["http.request"]` 经启动文档 `platform.credentialRef`)
+ *  在请求边界现读它。#1897:云 MCP 凭据退役;云工具由主进程按用途取凭据,不经引擎。 */
+const HOT_CREDENTIALS = ["CODEPUPPY_API_KEY"] as const
 
 export type HotApplyOutcome = "applied" | "needs-structural"
 
@@ -148,8 +145,8 @@ export type HotApplyOutcome = "applied" | "needs-structural"
  * REQ-236 §2.1-1(`#1562`):同身份续期把新凭据原子写进文件,不重启引擎。
  *
  * `forked` = 最近一次 fork 时 `syncSecretFiles` 写入的名字(server.ts 记录);还没 fork 过 ⇒ 直接
- * `applied`,下一次 fork 的 syncSecretFiles 自然带上 env 里的新值。两份热凭据的在场集合与 fork 时不同
- * (凭据出现或消失)⇒ `needs-structural`:平台 provider 与云 MCP 条目是否存在是 fork 时定的,热写改不了。
+ * `applied`,下一次 fork 的 syncSecretFiles 自然带上 env 里的新值。热凭据的在场集合与 fork 时不同
+ * (凭据出现或消失)⇒ `needs-structural`:平台 provider 是否存在是 fork 时定的,热写改不了。
  * 任一写入或回读摘要不一致 ⇒ `needs-structural`(热写失败,由结构性重启的 syncSecretFiles 再写一次)。
  * DESIGN-stored-credentials-fence §4.3 T2:写入与回读摘要都通过之后 `push()` 把整表推给当前 sidecar(引擎进程只从那张表读凭据;没有子进程时
  * push 什么都不做);push 抛 ⇒ `needs-structural`。只返回结论,不记录任何值。

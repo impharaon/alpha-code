@@ -890,9 +890,6 @@ export type ElectronAPI = {
     officeRuntime: () => Promise<OfficeRuntimeReadiness>
     // B11/B23:全局配置健康(broken=引擎会整份忽略用户配置)
     configHealth: () => Promise<{ broken: boolean; reason?: string; path?: string }>
-    /** `#1687`:云服务此刻是否被 kill-switch 扣下(引擎配置里是中和条目;main 注入时的同一判决)。
-     *  被扣下的云服务补连后报 `failed`,「未恢复问题」入口据此不把它当成故障。 */
-    cloudWithheld: () => Promise<boolean>
     /** REQ-036 出厂技能名单(skills.paths 注入的技能名;CODEPUPPY_FACTORY_SKILLS_DISABLE 时为空)——
      *  hub 用来把对应 catalog 条目标成「出厂内置」而非「可安装」(S18 X1)。 */
     factorySkillIds: () => Promise<string[]>
@@ -1247,8 +1244,9 @@ export type ElectronAPI = {
   // sidecar.ts mcp.servers.cloud; this HTTP surface is for app-driven dispatch/status.
   cloud: {
     openBillingPage: (page: "recharge" | "overflow" | "subscription") => Promise<void>
-    /** Grandfathered input.diff/code-review dispatch. Explicit files use upload below. */
-    dispatch: (envelope: CloudJobEnvelope) => Promise<CloudResult<CloudDispatchResult>>
+    /** Grandfathered input.diff/code-review dispatch. Explicit files use upload below.
+     *  #1897:`directory` = 结果目录;受理即由主进程跟踪到产物落盘,界面经 `onRunState` 读交付态。 */
+    dispatch: (envelope: CloudJobEnvelope, directory?: string) => Promise<CloudResult<CloudDispatchResult>>
     /** Main picks, reads, classifies and freezes explicit files. Sensitive scope returns a preview only. */
     upload: (intent: CloudUploadIntent) => Promise<CloudUploadResult>
     videoUploads: (identity?: {sessionID:string;directory:string}) => Promise<Array<{requestId:string;preview:UploadPreview}>>

@@ -10,9 +10,9 @@ import { readUserSettings } from "./layer-state"
 import { mainOutboundFetch } from "./main-outbound"
 
 // Capture before applyAuthEnv can fill these. App-filled values are never user exports.
-let inherited: { model: boolean; cloud: boolean } | undefined
+let inherited: { model: boolean } | undefined
 export function inheritedEngineEndpointEnv() {
-  return inherited ??= { model: Boolean(process.env.CODEPUPPY_BASE_URL), cloud: Boolean(process.env.CODEPUPPY_CLOUD_MCP_URL) }
+  return inherited ??= { model: Boolean(process.env.CODEPUPPY_BASE_URL) }
 }
 export type EndpointRoute = "preferred" | "direct"
 let route: EndpointRoute = "preferred"
@@ -179,7 +179,7 @@ export function preferredEndpoints(): CodePuppyEndpoints {
 
 export function relayConfigured(selection: RouteSelection = endpointRouteSelection()): boolean {
   const exported = inheritedEngineEndpointEnv()
-  return !exported.model && !exported.cloud && selection.routeMode === "relay"
+  return !exported.model && selection.routeMode === "relay"
 }
 
 export function currentRoute(selection: RouteSelection = endpointRouteSelection()): EndpointRoute {

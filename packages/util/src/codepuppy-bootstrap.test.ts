@@ -3,7 +3,6 @@ import { afterEach, describe, expect, test } from "bun:test"
 import {
   CodePuppyBootstrapError,
   __resetCodePuppyBootstrapForTests,
-  cloudMcpArmed,
   codepuppyBootstrap,
   codepuppyEngineSettings,
   exportedFlag,
@@ -181,12 +180,6 @@ describe("G2 fields: secrets cannot be written into the document", () => {
       expect(isCredentialFreeUrl(bad), bad).toBe(false)
   })
 
-  test("cloudMcpArmed = kill switch on and a cloud MCP present", () => {
-    expect(cloudMcpArmed(parseCodePuppyBootstrap(valid()))).toBe(false)
-    expect(cloudMcpArmed(parseCodePuppyBootstrap({ ...valid(), webSearch: { killSwitch: true } }))).toBe(true)
-    const { cloudMcp, ...noCloud } = valid()
-    expect(cloudMcpArmed(parseCodePuppyBootstrap({ ...noCloud, webSearch: { killSwitch: true } }))).toBe(false)
-  })
 })
 
 describe("G3 fields: switches and engine settings", () => {

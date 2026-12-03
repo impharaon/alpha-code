@@ -88,7 +88,7 @@ mock.module("./process-fence-plan", () => ({ ...fencePlanner, planUserWritableLo
 const { applyPlatformCredentialsHot, hasSecretFile, secretFilePath } = await import("./codepuppy-secret-files")
 const { clearByokKeys, initByokKeys, storeByokKey } = await import("./codepuppy-byok-keys")
 const { writeShellEnvCache } = await import("./shell-env-cache")
-const { forkedSecretNames, resolveShellProbeRoots, preferAppEnv, preplanConfigFenceRoots, pushCredentialsToSidecar, spawnLocalServer, startupShellProbeFence } = await import("./server")
+const { forkedSecretNames, resolveShellProbeRoots, preferAppEnv, preplanConfigFenceRoots, pushCredentialsToSidecar, SIDECAR_ENDPOINT_KEYS, spawnLocalServer, startupShellProbeFence } = await import("./server")
 const { configFenceLocations, resolveEngineRoots } = await import("./process-fence-profile")
 const { bootFenceWorkspaceTruth, readWorkspaceTruthOrThrow, writeWorkspaceTruth } = await import("./process-fence-workspaces")
 const { GLOBAL_RENDERER_STORE, TABS_KEY } = await import("./tabs-preclean")
@@ -102,9 +102,9 @@ const { creditDanglingSweepForSpawn, resetDanglingSweepLatchForTests } = await i
 // 它们要么经 ui-mac 的 main 面(必须排在 electron mock 之后),要么是引擎/注入面的真模块。
 const { injectCodePuppyConfig } = await import("./codepuppy-config-injection")
 // `#1443`:第三方 web-search MCP 的**唯一**闸就住在 ext 里(注入面的 permission deny 只点名
-// `websearch` 与 `cloud_cloud_web_search` 两个 id,够不着第三方)。下面那一组直接拿真判决函数判,
+// `websearch` 与 `cloud_web_search` 两个 id,够不着第三方)。下面那一组直接拿真判决函数判,
 // 不在 ui-mac 这边手写一份等价条件 —— 手写的那份正是本文件反复吃过亏的「夹具顶替供数方」。
-const { computeMcpOwnership, webSearchToolDenial } = await import("../../../ext/src/cloud-websearch-kill")
+const { webSearchToolDenial } = await import("../../../ext/src/web-search-kill-switch")
 
 let userDataPath = ""
 const keylessWebSearchFlags = [
@@ -197,15 +197,11 @@ async function forkedKillSwitch() {
 /** #621:登录态由 initAuthEnv/applyAuthEnv 建立,**晚于** preferAppEnv;env token 在下次 fork 时
  *  才经 syncSecretFiles 变成密钥文件。测试照这个真实顺序走,不预置 force-off 的判据。 */
 function applyAuthEnvLikeLogin() {
-  process.env.CODEPUPPY_CLOUD_MCP_URL = "https://cloud.example/mcp"
   process.env.CODEPUPPY_CLOUD_TOKEN = "token"
-  // #1195:登录信封带 mcp_access_token 时 applyAuthEnv 同步写它;它是 #1195 起的代付判据文件源。
-  process.env.CODEPUPPY_MCP_TOKEN = "mcp-token"
 }
 
 function applyAuthEnvLikeLogout() {
   delete process.env.CODEPUPPY_CLOUD_TOKEN
-  delete process.env.CODEPUPPY_MCP_TOKEN
 }
 
 function keylessFlagsOf(env: Record<string, string | undefined>) {
@@ -244,8 +240,6 @@ describe("web search sovereignty at sidecar fork (#621)", () => {
   })
 
   test("logged-out/BYOK:main 不写任何 keyless flag,也不置位拒绝判决", async () => {
-    process.env.CODEPUPPY_CLOUD_MCP_URL = "https://cloud.example/mcp" // URL 在场但无密钥文件 = 未登录
-
     preferAppEnv(userDataPath, { profile: "(version 1)(allow default)(deny file-write*)", ...resolveShellProbeRoots({ env: process.env, home: process.env.HOME!, userDataPath }) })
 
     const { env, bootstrap } = await forkSidecarWithBootstrap()
@@ -282,14 +276,19 @@ describe("web search sovereignty at sidecar fork (#621)", () => {
     expect(await forkedKillSwitch()).toBe(false)
   })
 
-  test("`#1195` 判据换轴:登录但无 mcp_access(旧轴文件在、新轴文件缺)不算代付,本地腿不被拒", async () => {
-    // pre-T1 服务端 / 信封未带字段的真实形态:applyAuthEnv 写了 CODEPUPPY_CLOUD_TOKEN,没写 CODEPUPPY_MCP_TOKEN。
+  // `#1897`(ADR-055):桌面不再连云 MCP —— 即使环境里还有上一版本写下的云 MCP 地址与令牌,fork 也不物化令牌文件、
+  // 不往启动文档写 `cloudMcp`。
+  test("`#1897` fork 不物化云 MCP 令牌,启动文档没有 cloudMcp(环境里残留的旧值也不算数)", async () => {
     preferAppEnv(userDataPath, { profile: "(version 1)(allow default)(deny file-write*)", ...resolveShellProbeRoots({ env: process.env, home: process.env.HOME!, userDataPath }) })
     applyAuthEnvLikeLogin()
-    delete process.env.CODEPUPPY_MCP_TOKEN
+    process.env.CODEPUPPY_CLOUD_MCP_URL = "https://cloud.example/mcp"
+    process.env.CODEPUPPY_MCP_TOKEN = "mcp-token"
 
-    expect(await forkedKillSwitch()).toBe(false)
+    const { bootstrap } = await forkSidecarWithBootstrap()
+    expect(bootstrap).not.toHaveProperty("cloudMcp")
+    expect(bootstrap.webSearch.killSwitch).toBe(false)
     expect(hasSecretFile(userDataPath, "CODEPUPPY_MCP_TOKEN")).toBe(false)
+    expect(forkedSecretNames()?.has("CODEPUPPY_MCP_TOKEN")).toBe(false)
   })
 
   // `#1411`:同上,驱动态换成 kill-switch —— 「判决必须两个方向都写」这条纪律没变,变的是唯一能
@@ -309,24 +308,16 @@ describe("web search sovereignty at sidecar fork (#621)", () => {
     expect(await forkedKillSwitch()).toBe(false)
   })
 
-  // #223 R3:云侧。`cloud_web_search` 是远端 MCP 工具,没有 alpha 能改的 execute 首行;最终闸在 @codepuppy/ext 的
-  // tool.execute.before 钩子里,读的是同一个 `webSearch.killSwitch`(`#1698` 前是第二个恒等的 DENY 变量;「关掉之后下一次 fork
-  // 清掉」那条与上面本地腿的同一条断言合一)。它只在 kill-switch 时置位 —— 平台代付态下云工具正是权威通道,不能连它一起关。
-  // kill-switch 下真定义仍在文档的 `cloudMcp` 里(ext 的 installCloudMcp 据它在闸就位之后装,R5),只是带 {file:} 引用、不带令牌。
+  // #223 R3:云侧。原生 `cloud_web_search` 的最终闸在 @codepuppy/ext 的 tool.execute.before 钩子里(`web-search-kill-switch.ts`),
+  // 读的是同一个 `webSearch.killSwitch`。它只在 kill-switch 时置位 —— 平台代付态下云工具正是权威通道,不能连它一起关。
+  // `#1897`:kill-switch 下启动文档也没有 `cloudMcp`(原生工具由 ext 自己注册,不经云 MCP 定义)。
   test("the kill switch ships a cloud verdict to the sidecar; platform-pays does not", async () => {
     process.env.CODEPUPPY_WEBSEARCH_DISABLE = "1"
     preferAppEnv(userDataPath, { profile: "(version 1)(allow default)(deny file-write*)", ...resolveShellProbeRoots({ env: process.env, home: process.env.HOME!, userDataPath }) })
     applyAuthEnvLikeLogin()
     const killed = await forkSidecarWithBootstrap()
     expect(killed.bootstrap.webSearch.killSwitch).toBe(true)
-    expect(killed.bootstrap.cloudMcp?.definition).toEqual({
-      type: "remote",
-      url: "https://cloud.example/mcp",
-      headers: { Authorization: `Bearer {file:${secretFilePath(userDataPath, "CODEPUPPY_MCP_TOKEN")}}` },
-      oauth: false,
-      codemode: false,
-    })
-    expect(JSON.stringify(killed.bootstrap)).not.toContain("mcp-token")
+    expect(killed.bootstrap).not.toHaveProperty("cloudMcp")
 
     delete process.env.CODEPUPPY_WEBSEARCH_DISABLE
     // `#1411`:以前这里是 `toBe("1")` —— 代付即关本地腿。现在代付不置位判决。
@@ -336,7 +327,7 @@ describe("web search sovereignty at sidecar fork (#621)", () => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // `#1411`(REQ-1414 CODE-1)—— 退出条件 ①:**登录代付态下模型工具表同时含 `websearch` 与
-// `cloud_cloud_web_search`**。
+// 云搜网工具**(`#1897` 起是原生 `cloud_web_search`)。
 //
 // 方案基线(`docs/design/2026-09-23-1414-web-tools-account-routing-baseline.md` §九 第 1 条)把这件事
 // 明确标为「从代码结构推出来的**推论**,不是跑出来的」。这一组把它跑成事实。
@@ -355,9 +346,7 @@ describe("web search sovereignty at sidecar fork (#621)", () => {
 // 诚实边界,不粉饰:
 //   · 「登录+有额度」与「登录+无额度」在桌面侧**不可区分**(account 契约里没有只读额度查询,
 //     基线 §1.1(b)),两者在这里是同一格;「无额度」的可观察差别是云腿调用时的 402,不在本票范围。
-//   · 云腿的「注册与否」判据只保证**代付且无 kill-switch**这一格准确:kill-switch 下真定义经
-//     启动文档的 `cloudMcp` 交给 ext 的 `installCloudMcp()`,它读不到 `{file:}` 凭证时会响亮不装 —— 那半格这里
-//     一律按「已注册」处理,再由 permission deny 兜住,两条路径结论相同(都不在表里)。
+//   · `#1897` 起云腿是 ext 注册的原生工具,任何账户态都在册;能不能调用由主进程推来的云能力就绪态在调用时判。
 // ─────────────────────────────────────────────────────────────────────────────
 describe("`#1411` / `#1443` web search 按账户态的在场性", () => {
   /** 在「sidecar 真正拿到的那份 env 与启动文档」下跑真注入面(sidecar 在注入之前发布文档),拿它写出的引擎配置与它自己置位的 env。 */
@@ -406,14 +395,14 @@ describe("`#1411` / `#1443` web search 按账户态的在场性", () => {
   // remote server)的在场性。
   //
   // 为什么必须跨包合成来判:第三方工具不在注入面那层 permission deny 里(`applyWebSearchDenies`
-  // 只点名 `websearch` 与 `cloud_cloud_web_search` 两个 id),它唯一的闸是 `@codepuppy/ext` 的
+  // 只点名 `websearch` 与 `cloud_web_search` 两个 id),它唯一的闸是 `@codepuppy/ext` 的
   // `tool.execute.before`,判决靠启动文档过河(`#1698` 前是 fork env)。两半各自都有测试 —— main 在哪一态置位哪个信号
-  // (本文件上面那两组)、ext 见到某组信号怎么判(`packages/ext/src/cloud-websearch-kill.test.ts`)——
+  // (本文件上面那两组)、ext 见到某组信号怎么判(`packages/ext/src/web-search-kill-switch.test.ts`)——
   // 但「某个账户态下第三方到底能不能用」是这两半的**合成**,此前没有任何一条判据看着它。代价实测:
   // `#1411` 把代付那一格从「关」翻成「开」,两个包的测试各自照常全绿,行为变更零登记(本票)。
   //
-  // 供数方仍然全是生产的:env 与启动文档来自真 `forkSidecarWithBootstrap()`;归属来自真 `injectCodePuppyConfig()` 写出的配置
-  // + 真 `computeMcpOwnership()`;判决就是 ext 在钩子首行调的那个函数,不在这边手写等价条件。
+  // 供数方仍然全是生产的:env 与启动文档来自真 `forkSidecarWithBootstrap()`,注入面真跑一遍(证明这一态的注入成立);判决就是 ext
+  // 在钩子首行调的那个函数,不在这边手写等价条件。(`#1897` 起判决不再需要 MCP 归属快照。)
   // ───────────────────────────────────────────────────────────────────────────
   describe("`#1443` 用户自带的第三方 web-search MCP", () => {
     /** 用户自己声明 `{"mcp":{"exa":{"type":"remote","url":"https://mcp.exa.ai/mcp"}}}` 会长出来的工具 id。 */
@@ -423,10 +412,9 @@ describe("`#1411` / `#1443` web search 按账户态的在场性", () => {
     /** 这一刻第三方 web search 调得动吗:生产判决函数的原话,`undefined` = 放行。 */
     function thirdPartyDenial(fork: { env: Record<string, string | undefined>; bootstrap: CodePuppyBootstrap }) {
       const { config } = injectUnderSidecarEnv(fork)
-      // 用户那份声明由引擎合并进来(注入面只写 Code Puppy 自己的那条),归属快照因此两边都要有;
-      // 形状同 ext 在 mcp.transform 里取的那份(plugin.ts:`computeMcpOwnership({ mcp: Object.fromEntries(editor.list()) })`)。
-      const merged = { mcp: { ...(config.mcp?.servers ?? {}), ...THIRD_PARTY_SERVER } }
-      return webSearchToolDenial(THIRD_PARTY_TOOL, fork.bootstrap, computeMcpOwnership(merged, fork.bootstrap.cloudMcp))
+      // 用户那份声明由引擎合并进来;注入面不写同名条目,也不再写任何云 MCP。
+      expect(Object.keys(config.mcp?.servers ?? {}).filter((name) => name in THIRD_PARTY_SERVER || name === "codepuppy")).toEqual([])
+      return webSearchToolDenial(THIRD_PARTY_TOOL, fork.bootstrap)
     }
 
     test("登录代付:第三方 web search 可用(本地腿也活着,拦它护不住任何能力)", async () => {
@@ -832,7 +820,7 @@ describe("spawnLocalServer", () => {
     expect(env).not.toHaveProperty("CODEPUPPY_PLATFORM_AUTH_REF")
     expect(JSON.stringify(env)).not.toContain("test-platform-key")
     expect(JSON.stringify(bootstrap)).not.toContain("test-platform-key")
-    expect([...(forkedSecretNames() ?? [])]).toEqual(expect.arrayContaining(["CODEPUPPY_API_KEY", "CODEPUPPY_MCP_TOKEN"]))
+    expect([...(forkedSecretNames() ?? [])]).toEqual(expect.arrayContaining(["CODEPUPPY_API_KEY"]))
     // 同一份 fork 集合下的续期 ⇒ 热写生效(凭据文件就地换新)。
     expect(applyPlatformCredentialsHot(userDataPath, { ...process.env, CODEPUPPY_API_KEY: "next-key" }, forkedSecretNames(), pushCredentialsToSidecar)).toBe(
       "applied",
@@ -1212,7 +1200,6 @@ describe("#1698 不合格的导出值被忽略,启动照常", () => {
     { name: "XDG_DATA_HOME", bad: "rel-data", unset: ["OPENCODE_DB"], holds: (doc) => doc.paths.database.startsWith(join(homedir(), ".local", "share", "codepuppy", "dev", "opencode") + "/") },
     { name: "CODEPUPPY_USER_WORKSPACE_DIR", bad: "work", holds: (doc) => doc.paths.initialDirectory === join(homedir(), "code-puppy") },
     { name: "CODEPUPPY_BASE_URL", bad: "https://user:pw-secret@gw.example/v1", holds: (doc) => doc.platform.modelProxyBaseURL === undefined },
-    { name: "CODEPUPPY_CLOUD_MCP_URL", bad: "https://cloud.example/mcp?token=tok-secret", holds: (doc) => doc.cloudMcp === undefined },
     { name: "CODEPUPPY_PERMISSION_ASK_TIMEOUT_MS", bad: "soon", holds: (doc) => doc.permission.askTimeoutMs === undefined },
   ]
 
@@ -1661,18 +1648,21 @@ test("one fork authorizes the complete relay and same-environment direct snapsho
   const health = await Bun.file(new URL("./fixtures/relay-route/health-cloud.json", import.meta.url)).text()
   globalThis.fetch = (async () => new Response(health, { headers: { "content-type": "application/json" } })) as typeof fetch
   const originalModel = process.env.CODEPUPPY_BASE_URL
-  const originalCloudMcp = process.env.CODEPUPPY_CLOUD_MCP_URL
   delete process.env.CODEPUPPY_BASE_URL
   initEndpoints(userDataPath, () => {})
   setDiscoveredEndpoints({ schema_version: 1, ...prod.direct, ...prod.relay })
   process.env.CODEPUPPY_BASE_URL = `${prod.relay!.platform}/v1`
-  process.env.CODEPUPPY_CLOUD_MCP_URL = prod.relay!.mcp
   const proxy = await startEgressPolicyProxy({ log: () => {}, dial: async () => { throw Object.assign(new Error("local dial control"), { code: "ECONNREFUSED" }) } })
   try {
     const fork = await forkSidecarWithBootstrap()
     expect(fork.bootstrap.platform.directModelProxyBaseURL).toBe(`${prod.direct.platform}/v1`)
     const rows = getConfiguredEgressDestinations()
-    for (const url of [...Object.values(prod.direct), ...Object.values(prod.relay!)]) expect(isEgressAuthorizedForSidecar(new URL(url).hostname, 443)).toBe(true)
+    // `#1897`(ADR-055):sidecar 只按 web / platform / account 三个键放行;`cloud`、`mcp` 由主进程访问,同主机时随平台放行。
+    const endpoints = [...Object.entries(prod.direct), ...Object.entries(prod.relay!)]
+    const allowedHosts = new Set(endpoints.filter(([key]) => SIDECAR_ENDPOINT_KEYS.has(key)).map(([, url]) => new URL(url).hostname))
+    for (const [key, url] of endpoints) expect([key, url, isEgressAuthorizedForSidecar(new URL(url).hostname, 443)]).toEqual([key, url, allowedHosts.has(new URL(url).hostname)])
+    // 判据自证:至少有一个云控制面主机确实被挡在 sidecar 外(否则上面那条对「全放行」也成立)
+    expect(endpoints.some(([key, url]) => !SIDECAR_ENDPOINT_KEYS.has(key) && !isEgressAuthorizedForSidecar(new URL(url).hostname, 443))).toBe(true)
     expect(rows.some((row) => row.providerId === "platform-direct:platform")).toBe(true)
     expect(new Set(rows.map((row) => `${row.host}:${row.port}`)).size).toBe(rows.length)
     globalThis.fetch = (async () => new Response(null, { status: 502 })) as typeof fetch
@@ -1693,8 +1683,6 @@ test("one fork authorizes the complete relay and same-environment direct snapsho
     setDiscoveredEndpoints({ schema_version: 1, ...prod.direct })
     if (originalModel === undefined) delete process.env.CODEPUPPY_BASE_URL
     else process.env.CODEPUPPY_BASE_URL = originalModel
-    if (originalCloudMcp === undefined) delete process.env.CODEPUPPY_CLOUD_MCP_URL
-    else process.env.CODEPUPPY_CLOUD_MCP_URL = originalCloudMcp
     initEndpoints(userDataPath, () => {})
     globalThis.fetch = originalFetch
   }

@@ -37,11 +37,12 @@ afterEach(() => {
 })
 
 describe("secretEnvVars", () => {
-  test("covers the platform bearer, the cloud MCP token, and every catalog BYOK keyEnv", () => {
+  test("covers the platform bearer, the cloud dispatch token and every catalog BYOK keyEnv; no cloud MCP token (#1897)", () => {
     const vars = secretEnvVars()
     expect(vars).toContain("CODEPUPPY_API_KEY")
     expect(vars).toContain("CODEPUPPY_CLOUD_TOKEN")
-    expect(vars).toContain("CODEPUPPY_MCP_TOKEN") // #1195:登录铸 mcp_access → 云 MCP {file:} header
+    // #1897(ADR-055):桌面不再连云 MCP,它的令牌不再物化;旧版本留下的那份按「不在名单 = 退役」被同一轮删掉(下一条用例同法)
+    expect(vars).not.toContain("CODEPUPPY_MCP_TOKEN")
     expect(vars).toContain("DEEPSEEK_API_KEY") // catalog byok provider
   })
 })

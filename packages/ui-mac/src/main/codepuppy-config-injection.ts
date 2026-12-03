@@ -24,12 +24,9 @@ import * as path from "node:path"
 // codepuppy-agents.ts,由 packages/ext 的登记簿 import 并声明上限;这里只取,不再内联字面量。
 import { CODEPUPPY_AGENT_TEXT } from "./codepuppy-agents"
 import { buildCodePuppyModelConfig, engineModelConfig } from "./codepuppy-models"
-// `CODEPUPPY_MCP_TOKEN` 的在场是 ADR-009 的「平台代付」判据(见下方 `platformPays`,`#1195` 起 —— 凭证在场性与代付判据从此是同一件事);
-// SPEC-stored-credentials-fence 起它问进程内凭据表,不问盘上的文件。云 MCP 定义里的 `{file:…CODEPUPPY_MCP_TOKEN}` 引用由 main 写进启动文档(`#1698` R8)。
+import { applyWebSearchDenies } from "./cloud-web-search"
+// SPEC-stored-credentials-fence C-f:平台模型凭据在 sidecar 里只问主进程交来的进程内凭据表。
 import { codepuppyCredential } from "@opencode/util/codepuppy-credentials"
-import { secretFilePath } from "./codepuppy-secret-files"
-import { cloudMcpAvailability } from "./cloud-sidecar-config"
-import { applyWebSearchDenies, WITHHELD_CLOUD_MCP } from "./cloud-web-search"
 import { codepuppyGlobalRoot, codepuppyJsoncPath } from "./engine-config-truth"
 
 import { injectMcpDefaultDeny, NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
@@ -37,12 +34,11 @@ import { injectMcpDefaultDeny, NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny
 
 
 
-import { materializeCloudMcpConfig } from "./cloud-sidecar-config"
 import type { ChannelName } from "./catalog-channels"
 
 import { publishProviderAllowList } from "../../../ext/src/provider-allow"
 import { disabledPackageComponents, engineModelsPath, explicitConfigPath } from "./engine-config-inputs"
-import { HUB_READ_ACTIONS } from "../../../ext/src/hub-tools"
+import { TIER_READ_ONLY_RESOURCES } from "../../../ext/src/hub-tools"
 
 // Inject alpha-code's customizations into opencode via OPENCODE_CONFIG_CONTENT. This env var is
 // MERGED with the user's global/project config — it does NOT replace it (opencode config.ts
@@ -201,25 +197,19 @@ function governanceFloor(extPluginPath: string | undefined, ecosystemInherit: bo
  * 把「动作 → 效果 | { 资源模式: 效果 }」的有序表展开成 2.x 的 `Permission.Ruleset`(有序数组,求值取最后一条命中)。
  * 动作名一律用 2.x 的工具名(`shell` / `subagent`,不是 v1 的 `bash` / `task`;I9)。
  */
+/**
+ * #1897(AC-09,D-11):交互档里不问的只读工具(随包助手的查找 / 状态、`codepuppy_access`、免费的云状态查询),名单唯一权威在
+ * ext `hub-tools.ts`。`readOnlyAllow` 写成身份轴动作,`readOnlyTier` 写在档位伪动作上;付费云工具不在其列。
+ */
+const readOnlyAllow = TIER_READ_ONLY_RESOURCES.map((resource): [string, "allow"] => [resource, "allow"])
+const readOnlyTier = Object.fromEntries(TIER_READ_ONLY_RESOURCES.map((resource) => [resource, "allow" as const]))
+
 function rules(table: Array<[string, PermissionRule["effect"] | Record<string, PermissionRule["effect"]>]>): PermissionRule[] {
   return table.flatMap(([action, value]) =>
     typeof value === "string"
       ? [{ action, resource: "*", effect: value }]
       : Object.entries(value).map(([resource, effect]) => ({ action, resource, effect })),
   )
-}
-
-/**
- * `#1687`(owner R4 选 A,编排器裁决接法 A):云服务此刻是否被 kill-switch 扣下 —— 即最近一次注入
- * 在配置里写的是中和条目 `WITHHELD_CLOUD_MCP`。值由下面写 `config.mcp` 的那一处**同一个判决**赋值,
- * 不另算;引擎跑的就是最近一次注入的配置,所以它与引擎眼里的云服务一致。renderer 经
- * `ext.cloudWithheld()` 只读取它:被扣下的云服务在定制中心补连后会报 `failed`(2.x `connect` 不看
- * `disabled`),状态里没有区分字段,「未恢复问题」入口靠这个值不把它当成故障。
- */
-let cloudMcpWithheld = false
-
-export function isCloudMcpWithheld(): boolean {
-  return cloudMcpWithheld
 }
 
 export function injectCodePuppyConfig(
@@ -236,8 +226,6 @@ export function injectCodePuppyConfig(
   // (sidecar 在注入之前发布);没有发布 ⇒ 抛(结构性缺陷,sidecar 的 start() 照常报错退出)。
   const bootstrap = codepuppyBootstrap()
   let file: string | undefined
-  // 本轮没走到写云服务那一处(无云 URL / 注入失败)⇒ 配置里没有中和条目。
-  cloudMcpWithheld = false
   try {
     // REQ-059 G1:引擎经显式槽加载当前环境的 codepuppy.jsonc(mcp/plugin/治理键)。全新机器上的种子 {$schema} 由 main 在 fork 前写
     // (SPEC-engine-config-fence BR-03,engine-explicit-config.ts writeEngineConfigFiles)。逃生阀置位(userConfig 为 null)不注入
@@ -245,23 +233,9 @@ export function injectCodePuppyConfig(
     if (userConfig !== null && fs.existsSync(explicitConfigPath(userDataPath, bootstrap.purpose))) file = explicitConfigPath(userDataPath, bootstrap.purpose)
 
     const config: EngineConfig = { $schema: "https://opencode.ai/config.json", ...governanceFloor(extPluginPath, bootstrap.switches.ecosystemInherit) }
-    // `#1698` G2:平台地址、默认模型覆盖、云 MCP 定义与 kill-switch 都来自启动文档(见函数开头)。
-    const cloudMcp = bootstrap.cloudMcp
-    // ADR-009 B1 的「平台代付」判据(云 MCP URL + 密钥文件同在)。caps 事实、云 MCP 注册与
-    // web search 主权 deny 三处共用同一个判据,不许各算各的。`#1195` 起判据文件从
-    // `CODEPUPPY_CLOUD_TOKEN`(错受众的 platform_access,只当在场性证据)换轴到
-    // `CODEPUPPY_MCP_TOKEN`(登录铸 mcp_access)—— 它同时就是云 MCP 定义要引用的那份凭证,
-    // 「代付成立」与「凭证可用」从此结构上不可能分叉。main 侧同一判据在
-    // DESIGN-stored-credentials-fence §4.4 C-f:本函数只在 sidecar 里跑,在场性只问主进程交来的进程内凭据表(T1),不读盘。
-    const availability = cloudMcpAvailability(bootstrap, codepuppyCredential(secretFilePath(userDataPath, "CODEPUPPY_MCP_TOKEN")) !== undefined)
-    const platformPays = availability.platformPays
-    // ADR-009 B2 的能力总闸:main 判一次写进启动文档(webSearch.killSwitch),ext 的最终闸读的是同一个值。
+    // ADR-009 B2 / ADR-046 D1 的能力总闸:main 判一次写进启动文档(webSearch.killSwitch),ext 的最终闸读的是同一个值。
+    // #1897(ADR-055):桌面不再注入云 MCP;云工具是 ext 注册的原生工具,在不在场只看主进程推来的云能力就绪态。
     const killSwitch = bootstrap.webSearch.killSwitch
-    // 云 MCP server 这一 fork 会不会以 `enabled:true` 注册。判据与下方真正写 `config.mcp` 的那个
-    // 三分支**同一组输入**(kill-switch ⇒ 中和条目 `enabled:false`;代付 ⇒ 真定义 `enabled:true`;
-    // 其余 ⇒ 无凭证 `enabled:false`)。identity 的云腿在场性读它,不另算一遍(`#1414` S4)。
-    const mcpUrl = cloudMcp?.definition.url
-    const cloudMcpEnabled = availability.enabled
     // 只记录本轮函数自己新放进 mcp 的名字;继承来的 OPENCODE_CONFIG_CONTENT 不是治理授权。
     const injectedMcpNames = new Set<string>()
 
@@ -331,11 +305,11 @@ export function injectCodePuppyConfig(
           mode: "primary",
           system: CODEPUPPY_AGENT_TEXT[AUTOMATION_DEFAULTS.agent].prompt,
           permissions: rules([
-            ["tool-policy-default", "ask"],
+            // #1897:只读工具的档位豁免照写;无人值守判定读的是类默认,不读档位豁免(只读档仍拒,P3)。
+            ["tool-policy-default", { "*": "ask", ...readOnlyTier }],
             ["read", { "*": "allow", "*.env*": "deny" }],
             ["glob", "allow"],
             ["grep", "allow"],
-            ["list", "allow"],
             ["webfetch", "allow"],
             ["websearch", "allow"],
             ["skill", "allow"],
@@ -371,7 +345,6 @@ export function injectCodePuppyConfig(
             ["read", "allow"],
             ["glob", "allow"],
             ["grep", "allow"],
-            ["list", "allow"],
             ["webfetch", "allow"],
             ["websearch", "allow"],
             ["skill", "allow"],
@@ -382,9 +355,10 @@ export function injectCodePuppyConfig(
             ["mcp:*", "ask"],
             ["plugin:*", "ask"],
             // BR-01 / BR-10(SPEC-plugin-helper-and-hub v5):助手的只读查找与状态工具不问;安装仍每档都问(hubInstallAsk)。
-            ...HUB_READ_ACTIONS.map((name): [string, "allow"] => [`plugin:*:${name}`, "allow"]),
-            // 同一条免审批也写在档位伪动作上(只点这两只的名):上一版留下的「始终允许」记录换绑之后不会让它们回到询问(catalog.ts)。
-            ["tool-policy-default", Object.fromEntries(HUB_READ_ACTIONS.map((name) => [`plugin:*:${name}`, "allow" as const]))],
+            // #1897(AC-09):`codepuppy_access` 与免费的云状态查询同一张名单;付费云工具仍每次询问。
+            ...readOnlyAllow,
+            // 同一条免审批也写在档位伪动作上(只点这几只的名):上一版留下的「始终允许」记录换绑之后不会让它们回到询问(catalog.ts)。
+            ["tool-policy-default", readOnlyTier],
           ]),
         },
       }
@@ -414,14 +388,14 @@ export function injectCodePuppyConfig(
         hidden: true,
         mode: "primary",
         permissions: rules([
-          ["tool-policy-default", { "*": "allow", ...Object.fromEntries(HUB_READ_ACTIONS.map((name) => [`plugin:*:${name}`, "allow" as const])) }],
+          ["tool-policy-default", { "*": "allow", ...readOnlyTier }],
           ["external_directory", "allow"],
           ["read", "allow"],
           ["question", "allow"],
           ["plan_enter", "allow"],
           ["websearch", "allow"],
           ["doom_loop", "ask"],
-          ...HUB_READ_ACTIONS.map((name): [string, "allow"] => [`plugin:*:${name}`, "allow"]),
+          ...readOnlyAllow,
         ]),
       },
       [ASK_AGENT]: {
@@ -430,7 +404,7 @@ export function injectCodePuppyConfig(
         mode: "primary",
         permissions: rules([
           // BR-01 / BR-10(SPEC-plugin-helper-and-hub v5):助手的只读查找与状态工具不问;安装仍每档都问(hubInstallAsk)。
-          ["tool-policy-default", { "*": "ask", ...Object.fromEntries(HUB_READ_ACTIONS.map((name) => [`plugin:*:${name}`, "allow" as const])) }],
+          ["tool-policy-default", { "*": "ask", ...readOnlyTier }],
           ["question", "allow"],
           ["plan_enter", "allow"],
           // 与另外三个 alpha agent 同形:显式写 websearch allow(defaults 的 `*` 本来就 allow,求值结果不变),
@@ -457,11 +431,10 @@ export function injectCodePuppyConfig(
           mode: "primary",
           system: CODEPUPPY_AGENT_TEXT[AUTOMATION_DEFAULTS.agentStandard].prompt,
           permissions: rules([
-            ["tool-policy-default", "ask"],
+            ["tool-policy-default", { "*": "ask", ...readOnlyTier }],
             ["read", { "*": "allow", "*.env*": "deny" }],
             ["glob", "allow"],
             ["grep", "allow"],
-            ["list", "allow"],
             ["webfetch", "allow"],
             ["websearch", "allow"],
             ["skill", "allow"],
@@ -510,81 +483,11 @@ export function injectCodePuppyConfig(
       }
     }
 
-    //   3. Cloud tool gateway (alpha-platform B). `#1195`(REQ-144 T2):凭证 = 登录铸的
-    //      `mcp_access` token,经 A6 `{file:…CODEPUPPY_MCP_TOKEN}` 引用装进静态 Authorization header,
-    //      `oauth:false` 把交互式 OAuth 那条路(被 ~10 分钟换血必然打断,`ac#721`/`ac#1044`)
-    //      整个关掉。凭证文件缺席(登出 / alpha-web T1 未部署 / 信封未带字段)⇒ 写一份
-    //      **无凭证通道**的 `enabled:false` 定义:不回退到 `CODEPUPPY_CLOUD_TOKEN` header(错受众)、
-    //      不回退到交互式 OAuth(I6);条目本身必须在 —— 深合并里缺键不会删除继承来源的同名
-    //      定义(#223 R6),`enabled:false` 的形状把它压掉。也绝不能发 `{file:}` 引用指向缺席
-    //      文件:引擎对它 fail-loud 到整个 config 装载失败(`config/variable.ts` missing:"error")。
-    //      `#1106` 的 doomed-connect 判据(镜像引擎 mcp-auth.json)随之就地退役:引擎不再持有
-    //      云凭证,「boot 连接注定失败」的判据现在就是 platformPays 自己 —— 缺凭证 ⇒
-    //      `enabled:false` ⇒ `MCP.create` 直接 DISABLED_RESULT,boot 零等待,形态不变。
-    if (cloudMcp && mcpUrl) {
-      // #223 R4→R5 fail-closed:kill-switch 下 `cloud_web_search` 的**最终**闸住在 @codepuppy/ext
-      // 的 tool.execute.before 钩子里(远端 MCP 无 per-tool 注册期过滤,permission deny 可被后置
-      // allow 顶掉)。R3 用「extPluginPath 路径是否存在」判 ext 在不在场 —— R4 证明那不成立:
-      // `OPENCODE_PURE=true` 让引擎整个跳过外部插件,bundle import 失败与插件初始化失败也都是
-      // log-and-continue,三种情形下路径都还在而钩子不存在。
-      //
-      // R4 改成握手,但把定义先写成 `enabled:false` 再由 ext 翻开 —— **R5 判其为回归**:
-      // `MCP.connect()`(`opencode/src/mcp/index.ts`)无条件把配置复制成 `enabled:true`,该能力
-      // 公开为 `/mcp/:name/connect` 且产品 UI 真的在调,于是 ext 缺席时用户点一下就能把那份含
-      // 完整 URL/header 的定义热连起来。`enabled:false` 从来不是「不可重开」。
-      //
-      // R5 形态:**完整定义根本不进配置**,只经 env 托管给 ext。
-      //
-      // #223 R6 Major:R5 只从继承来的 `OPENCODE_CONFIG_CONTENT` 对象里删掉 `mcp.cloud`,并据此
-      // 声称「继承来的同名条目一并抹掉」—— 不成立。引擎另外还加载 XDG global、`OPENCODE_CONFIG`
-      // (codepuppy.jsonc)、项目目录与 managed 配置,深合并里「缺少 cloud 键」**不会删除**先前来源的
-      // 定义(`opencode/src/config/config.ts`)。所以这里改为写一份**中和条目**
-      // (`WITHHELD_CLOUD_MCP`),用 later-wins 的标量覆盖把任何继承来的 `cloud` 的**连接控制字段**
-      // (`type`/`url`/`enabled`/`oauth`;`headers`/`timeout` 会留下 —— #223 R7 措辞更正,它们已无处
-      // 可发)压成一个连不上的 `127.0.0.1:1` 端点;ext 确认装载后由 `installCloudMcp()` 整条
-      // 替换它。ext 缺席 ⇒ 留下的是中和条目 ⇒ `/connect` 连不上任何东西(连兄弟工具一起损失)——
-      // 诚实降级,不是 AC4 的「误杀」:AC4 管的是闸生效时的正常态。
-      // `#1195`:代付态的真定义带 `{file:…CODEPUPPY_MCP_TOKEN}` header;缺席态(platformPays=false)
-      // 由同一工厂给出无引用的 `enabled:false` 形状(见 `cloud-sidecar-config.ts` 文件头)。
-      // 启动文档里的定义恒是**真定义**(带引用,main 用同一个 materializeCloudMcpConfig 算,R8):ext 的 `installCloudMcp`
-      // 自己解析 `{file:}`,读不到时响亮不装(fail-closed)—— 治理身份通道不因凭证缺席而失明(#223 R6 Blocker)。ext 的闸
-      // 核验「哪个 MCP server 真的是 alpha 治理的云通道」用的也是这份定义的**端点身份**(URL);kill-switch 下由 ext 装
-      // (cloudMcpArmed)。`#1698`:不再经进程内环境转交。
-      const cloud = cloudMcp.definition
-      // 缺席 ⇒ enabled:false(`#1106` 的「boot 零等待」形态在新轴上保持:`MCP.create` 对
-      // enabled:false 直接 DISABLED_RESULT)。kill-switch 优先:WITHHELD 分支形状不变
-      // (它本身就是 enabled:false 的中和条目)。
-      if (!killSwitch && !platformPays)
-        console.log(
-          `[alpha-code#1195] cloud MCP has no login-minted mcp_access credential (CODEPUPPY_MCP_TOKEN secret file absent) — injected a credential-free enabled:false definition; no fallback to CODEPUPPY_CLOUD_TOKEN or interactive OAuth`,
-        )
-      cloudMcpWithheld = killSwitch
-      config.mcp = {
-        ...config.mcp,
-        servers: {
-          ...config.mcp?.servers,
-          [cloudMcp.name]: cloudMcpWithheld
-            ? { ...WITHHELD_CLOUD_MCP }
-            : platformPays
-              ? cloud
-              : materializeCloudMcpConfig(mcpUrl, undefined),
-        },
-      }
-      injectedMcpNames.add(cloudMcp.name)
-      if (killSwitch)
-        console.error(
-          `[alpha-code#223] web search kill switch is set — the cloud MCP server definition is WITHHELD from the engine config (a neutralised ${WITHHELD_CLOUD_MCP.url} entry overrides any inherited one); only a confirmed @codepuppy/ext load installs the real one from the bootstrap document${extPluginPath ? "" : ", and no ext bundle path was resolved this fork so it will stay dark"}`,
-        )
-    }
-
     // `#1889`: the video connector is no longer injected here; it ships in the preinstalled package:video.
 
-    // Remote MCP config only toggles whole servers, but the engine's global permission layer filters
-    // individual registered MCP tool IDs from both ordinary and code-mode tool sets. Deny only the
-    // model-visible cloud_web_search ID and keep the cloud server plus sibling tools live.
-    // #223:同一处也 deny 本地 `websearch` —— env 层的 keyless force-off 压不住
-    // `OPENCODE_EXPERIMENTAL` umbrella(见 cloud-web-search.ts)。必须排在 agent 注入之后。
-    applyWebSearchDenies(config, { killSwitch, platformPays })
+    // kill-switch 下从模型工具表里滤掉 `cloud_web_search` 与本地 `websearch`(可用性;最终闸在 ext)。
+    // #223:env 层的 keyless force-off 压不住 `OPENCODE_EXPERIMENTAL` umbrella(见 cloud-web-search.ts)。必须排在 agent 注入之后。
+    applyWebSearchDenies(config, { killSwitch })
 
     // Main's explicit image contains installed definitions; only runtime intent comes from the snapshot.
     for (const pkg of readRuntimeSnapshot(codepuppyGlobalRoot())?.packages ?? []) for (const item of pkg.entries) {

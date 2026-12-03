@@ -2,7 +2,7 @@
 // 解析不了零写入);②交互式 OAuth 退役的源码级 ratchet —— cloud 路径对 inflight 闸 /
 // CIMD 常量零引用。把引用加回任何一处,对应断言当场红(变异实验见 PR)。
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import {
   ENGINE_MCP_AUTH_FILE,
@@ -101,10 +101,14 @@ describe("#1196 interactive-OAuth retirement ratchet", () => {
     expect(src.includes("clearInflight")).toBe(false)
   })
 
-  test("CIMD 常量已退役(正样本:materializeCloudMcpConfig 在场)", () => {
-    const src = read("packages/ui-mac/src/main/cloud-sidecar-config.ts")
-    expect(src.includes("materializeCloudMcpConfig")).toBe(true) // 手段自证
-    expect(src.includes("CLOUD_MCP_OAUTH_CLIENT_ID")).toBe(false)
-    expect(src.includes("CLOUD_MCP_OAUTH_REDIRECT_URI")).toBe(false)
+  // `#1897`(ADR-055):云 MCP 定义工厂(cloud-sidecar-config.ts)随桌面云 MCP 一并删除;CIMD 常量与工厂在 main 全目录零引用。
+  test("CIMD 常量与云 MCP 定义工厂已退役(正样本:本清扫模块在场)", () => {
+    const dir = join(repoRoot, "packages/ui-mac/src/main")
+    const sources = readdirSync(dir).filter((name) => name.endsWith(".ts") && !name.includes(".test.") && !name.includes(".cases."))
+    expect(sources).toContain("cloud-mcp-auth-sweep.ts") // 手段自证:扫的是真目录
+    const offenders = sources.filter((name) =>
+      ["CLOUD_MCP_OAUTH_CLIENT_ID", "CLOUD_MCP_OAUTH_REDIRECT_URI", "materializeCloudMcpConfig"].some((token) => read(`packages/ui-mac/src/main/${name}`).includes(token)),
+    )
+    expect(offenders).toEqual([])
   })
 })

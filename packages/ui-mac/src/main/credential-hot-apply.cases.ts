@@ -73,7 +73,7 @@ const { armRespawnGenerationTerminal, createSidecarRespawnQueue, planUnhealthyFo
 const { initialSelfHealState, noteSpawn } = await import("./sidecar-self-heal")
 
 const PURPOSES = ["model.invoke", "cloud.dispatch", "cloud.read", "artifact.read", "account.read"] as const
-const MANAGED_ENV = ["CODEPUPPY_API_KEY", "CODEPUPPY_CLOUD_TOKEN", "CODEPUPPY_MCP_TOKEN", "CODEPUPPY_BASE_URL", "CODEPUPPY_CLOUD_MCP_URL", "DEV_PLATFORM_TOKEN"]
+const MANAGED_ENV = ["CODEPUPPY_API_KEY", "CODEPUPPY_CLOUD_TOKEN", "CODEPUPPY_BASE_URL", "DEV_PLATFORM_TOKEN"]
 /** index.ts doRespawnSidecar 传给 armRespawnGenerationTerminal 的终态上界。 */
 const RESPAWN_TERMINAL_MS = 20_000
 const ROTATION_WAIT_MS = 10_000
@@ -109,10 +109,12 @@ function bundle(generation: string) {
   return tokens
 }
 
-/** 已登录、令牌仍有效(平台面 ready)、mcp 凭证可选;随后像 boot fork 一样跑一次生产 syncSecretFiles,返回 fork 集合。 */
-function loginAndFork(withMcp: boolean) {
-  const mcp = withMcp ? "SENTINEL-MCP-BOOT-77e1" : undefined
-  if (mcp) issued.push(mcp)
+/**
+ * 已登录、令牌仍有效;随后像 boot fork 一样跑一次生产 syncSecretFiles,返回 fork 集合。
+ * `currentClient = false`:登录由旧客户端 id 签出(alpha-web#283 AC4),强制刷新之前凭据不物化 —— fork 集合里没有
+ * 平台凭据,续期把它带进来 = 凭据在场性改变(`#1897` 起唯一的在场性来源;云 MCP 令牌随桌面云 MCP 退役)。
+ */
+function loginAndFork(currentClient: boolean) {
   writeLayerFile(
     layoutPaths(dataPath).auth,
     JSON.stringify({
@@ -120,12 +122,11 @@ function loginAndFork(withMcp: boolean) {
       enc: Buffer.from(JSON.stringify({
         mode: "platform",
         platformAccessTokens: bundle("SENTINEL-BOOT"),
-        ...(mcp ? { mcpAccessToken: mcp } : {}),
         refreshToken: "refresh-boot",
         expiresAt: Date.now() + 5 * 60_000,
         lifetimeMs: 15 * 60_000,
         // alpha-web#283 AC4:已用当前客户端 id 刷新过的登录(否则凭据在强制刷新前不会物化)。
-        clientId: "codepuppy",
+        clientId: currentClient ? "codepuppy" : "alpha-code",
       })).toString("base64"),
     }),
   )
@@ -133,21 +134,18 @@ function loginAndFork(withMcp: boolean) {
   return new Set(syncSecretFiles(dataPath, process.env).written)
 }
 
-function serveRenewal(generation: string, withMcp: boolean) {
+function serveRenewal(generation: string) {
   const tokens = bundle(generation)
-  const mcp = `SENTINEL-MCP-${generation}`
-  issued.push(mcp)
   globalThis.fetch = fetchStub(async () =>
     new Response(
       JSON.stringify({
         platform_access_tokens: tokens,
-        ...(withMcp ? { mcp_access_token: mcp } : {}),
         refresh_token: `refresh-${generation}`,
         expires_in: 900,
       }),
       { status: 200, headers: { "content-type": "application/json" } },
     ))
-  return { tokens, mcp }
+  return { tokens }
 }
 
 const fakeWindow = () =>
@@ -201,11 +199,10 @@ describe("AC1 同身份普通续期热应用,不重启引擎", () => {
       applyCredentials: () => applyPlatformCredentialsHot(dataPath, process.env, forked, push),
     })
     for (const round of ["SENTINEL-R1", "SENTINEL-R2", "SENTINEL-R3"]) {
-      const renewal = serveRenewal(round, true)
+      const renewal = serveRenewal(round)
       const result = await refreshTokens()
       expect(result).toMatchObject({ outcome: "refreshed", applied: true })
       expect(readSecret("CODEPUPPY_API_KEY")).toBe(renewal.tokens["model.invoke"])
-      expect(readSecret("CODEPUPPY_MCP_TOKEN")).toBe(renewal.mcp)
       expect(getAuthState().platformStatus).toBe("ready")
     }
     expect(respawns).toEqual([])
@@ -256,10 +253,10 @@ describe("AC4 凭据在场性改变或热写失败 ⇒ structural,只认捕获�
     return { terminals, request }
   }
 
-  test("正向:续期带来 fork 时没有的 mcp 凭据 ⇒ credential-change 重启;这次 fork 健康后才 ready", async () => {
+  test("正向:续期带来 fork 时没物化的平台凭据(旧客户端 id 的登录)⇒ credential-change 重启;这次 fork 健康后才 ready", async () => {
     const forked = loginAndFork(false)
     const harness = structuralHarness(forked, [() => Promise.resolve({ health: { wait: Promise.resolve("ok") } })])
-    serveRenewal("SENTINEL-PRESENCE", true)
+    serveRenewal("SENTINEL-PRESENCE")
     const result = await refreshTokens()
     expect(respawns).toEqual(["credential-change"])
     expect(result).toMatchObject({ outcome: "refreshed", applied: true })
@@ -274,7 +271,7 @@ describe("AC4 凭据在场性改变或热写失败 ⇒ structural,只认捕获�
     const harness = structuralHarness(forked, [() => Promise.resolve({ health: { wait: Promise.resolve("ok") } })])
     fs.chmodSync(layoutPaths(dataPath).secrets, 0o500)
     try {
-      serveRenewal("SENTINEL-WRITE-FAIL", true)
+      serveRenewal("SENTINEL-WRITE-FAIL")
       expect(await refreshTokens()).toMatchObject({ outcome: "refreshed", applied: true })
     } finally {
       fs.chmodSync(layoutPaths(dataPath).secrets, 0o700)
@@ -287,7 +284,7 @@ describe("AC4 凭据在场性改变或热写失败 ⇒ structural,只认捕获�
     const forked = loginAndFork(false)
     vi.useFakeTimers()
     const harness = structuralHarness(forked, [() => Promise.reject(new Error("fork failed"))])
-    serveRenewal("SENTINEL-FORK-FAIL", true)
+    serveRenewal("SENTINEL-FORK-FAIL")
     const pending = refreshTokens()
     await flush()
     vi.advanceTimersByTime(ROTATION_WAIT_MS)
@@ -303,7 +300,7 @@ describe("AC4 凭据在场性改变或热写失败 ⇒ structural,只认捕获�
     const forked = loginAndFork(false)
     vi.useFakeTimers()
     const harness = structuralHarness(forked, [failingFork, () => Promise.resolve({ health: { wait: Promise.resolve("ok") } })])
-    serveRenewal("SENTINEL-RETRY", true)
+    serveRenewal("SENTINEL-RETRY")
     const pending = refreshTokens()
     await flush()
     expect(respawns).toEqual(["credential-change"])
@@ -326,7 +323,7 @@ describe("AC4 凭据在场性改变或热写失败 ⇒ structural,只认捕获�
     vi.useFakeTimers()
     const neverHealthy: Fork = () => Promise.resolve({ health: { wait: new Promise(() => {}) } })
     const harness = structuralHarness(forked, [neverHealthy], neverHealthy)
-    serveRenewal("SENTINEL-TIMEOUT", true)
+    serveRenewal("SENTINEL-TIMEOUT")
     const pending = refreshTokens()
     await flush()
     vi.advanceTimersByTime(ROTATION_WAIT_MS)
@@ -358,7 +355,7 @@ describe("AC4 凭据在场性改变或热写失败 ⇒ structural,只认捕获�
     void harness.request("byok-change")
     await flush()
     const before = getTokenGeneration()
-    serveRenewal("SENTINEL-LATE-OLD", true)
+    serveRenewal("SENTINEL-LATE-OLD")
     const pending = refreshTokens()
     await flush()
     expect(getTokenGeneration()).toBe(before + 1)

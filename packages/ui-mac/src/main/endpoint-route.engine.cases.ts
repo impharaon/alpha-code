@@ -28,10 +28,7 @@ const preferred = ENVIRONMENTS.environments.prod!.relay!
 const modelKey = `sk-cp-${name}`
 const cloudKey = "relay-cloud-sentinel"
 const requestBudget = 500
-// Same transport-only image sample as ext/cloud-vision.test.ts; no image decoding is under test.
-const image = { base64: "QUJD", mime: "image/jpeg" as const, bytes: 3, width: 1, height: 1, quality: 85, sourceWidth: 1, sourceHeight: 1 }
 const health = await Bun.file(new URL("./fixtures/relay-route/health-cloud.json", import.meta.url)).text()
-const accepted = (await Bun.file(new URL("../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-accepted.json", import.meta.url)).json()).value
 const originalFetch = globalThis.fetch
 let proxy: EgressProxyHandle | undefined
 const proxyRecords: EgressLogRecord[] = []
@@ -67,8 +64,6 @@ const { creditDanglingSweepForSpawn } = await import("./dangling-sweep-latch")
 const { syncSecretFiles } = await import("./codepuppy-secret-files")
 const { initByokKeys, storeByokKey } = await import("./codepuppy-byok-keys")
 const { writeCustomProviderTruth } = await import("./custom-provider-truth-write")
-const { CLOUD_MCP_TOOL_LIST } = await import("./fixtures/cloud-mcp-tools")
-const { cloudVisionAccess, describeImage } = await import("../../../ext/src/cloud-vision")
 const { createEngineFetch } = await import("../engine-adapter")
 const { codepuppyBootstrap } = await import("@opencode/util/codepuppy-bootstrap")
 const { Provider } = await import("../../../core/src/provider")
@@ -104,7 +99,7 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
   let cloudFault = false
   let stalled = 0
   // Wire provenance: scriptedModel / ext/cloud-vision.test.ts; tool definitions and
-  // accepted job receipts are real vendored platform fixtures. Faults are transport-only.
+  // Faults are transport-only.
   const handle = (target: string) => async (request: IncomingMessage, response: ServerResponse) => {
     const pathname = new URL(request.url!, "https://fixture.test").pathname
     if (pathname === "/health") {
@@ -123,14 +118,6 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
     response.on("close", () => log("response.close", { target, path: pathname, completed: response.writableEnded }))
     if (pathname === "/v1/tools/vision") {
       response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify({ text: "fixture transcription", model: "qwen", fallback_used: false })); return
-    }
-    if (pathname === "/mcp") {
-      if (request.method === "GET") { response.writeHead(405); response.end(); return }
-      if (request.method !== "POST") { response.end(); return }
-      const message = JSON.parse(body) as { id?: string | number; method: string; params?: { protocolVersion?: string } }
-      if (message.id === undefined) { response.writeHead(202); response.end(); return }
-      const result = message.method === "initialize" ? { protocolVersion: message.params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture-cloud", version: "1" } } : message.method === "tools/list" ? { tools: CLOUD_MCP_TOOL_LIST } : { content: [{ type: "text", text: JSON.stringify(accepted) }], structuredContent: accepted } // 成功回执照钉住的生产方形状(alpha-platform@989d7ec cloud-mcp.ts [I-03]):文本块 + 同一对象作 structuredContent
-      response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result })); return
     }
     if (!pathname.endsWith("/chat/completions")) { response.writeHead(404); response.end(); return }
     const fault = stall
@@ -190,9 +177,7 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
   initEndpoints(userData, () => {})
   delete process.env.CODEPUPPY_PLATFORM_URL
   process.env.CODEPUPPY_BASE_URL = `${options.directOnly ? CODEPUPPY_ENDPOINTS.platform : preferred.platform}/v1`
-  process.env.CODEPUPPY_CLOUD_MCP_URL = `${options.directOnly ? CODEPUPPY_ENDPOINTS.cloud : preferred.cloud}/mcp`
   process.env.CODEPUPPY_API_KEY = modelKey
-  process.env.CODEPUPPY_MCP_TOKEN = cloudKey
   const lookalikes = options.lookalikes ? { "look-suffix": `https://${new URL(preferred.platform).hostname}.evil/v1`, "look-path": `${preferred.platform}/v1x`, "look-byok": "https://byok.test/v1" } : {}
   initByokKeys(userData)
   writeCustomProviderTruth(path.join(environment.casBaseRoot, "custom-providers", "dev.json"), Object.entries(lookalikes).map(([id, baseURL]) => ({ id, name: id, compat: "openai", baseURL, models: ["m"] })), writeLayerFile)
@@ -200,14 +185,14 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
     expect(storeByokKey(id, `byok-${id}`).ok).toBe(true)
     dialPorts.set(new URL(base).hostname, targets.get("model-relay")!.port)
   }
-  syncSecretFiles(userData, { CODEPUPPY_API_KEY: modelKey, CODEPUPPY_MCP_TOKEN: cloudKey })
+  syncSecretFiles(userData, { CODEPUPPY_API_KEY: modelKey })
   creditDanglingSweepForSpawn()
   const generation = await spawnLocalServer("127.0.0.1", 0, "test", { userDataPath: userData, fork: () => new Child() as never, healthCheck: async () => true, planFence: () => ({ profile: "(version 1)\n(allow default)", addonPath: "/unused" }) })
   await generation.health.wait
   await generation.listener.stop()
   initEndpoints(userData, () => {}, (line) => log("route", { line }))
   await until(() => options.directOnly || healthReplies === 2)
-  const host = codepuppyEngine({ sandbox, name, modelBaseURL: start!.platform.modelProxyBaseURL!, directModelProxyBaseURL: start!.platform.directModelProxyBaseURL, routeRef: start!.platform.routeRef, cloudMcp: start!.cloudMcp })
+  const host = codepuppyEngine({ sandbox, name, modelBaseURL: start!.platform.modelProxyBaseURL!, directModelProxyBaseURL: start!.platform.directModelProxyBaseURL, routeRef: start!.platform.routeRef })
   // Existing pre-start content seam; provider-only timeout fields are deliberately not placed on
   // a model (Provider.modelSettings strips them). The real retry schedule remains untouched.
   const provider = host.content.providers.codepuppy! as ConfigProvider.Info
@@ -307,17 +292,14 @@ for (const fault of ["headers", "body"] as const) test(`${fault === "headers" ? 
   } finally { await f.close() }
 }, 30_000)
 
-test("E4 cloud-only health fault switches both entries on the next probe and preserves cloud authority/key", async () => {
+// #1897(ADR-055):云能力不再经 sidecar 出网(原生云工具经主进程 MainCloudHttpClient,路由与凭据见 cloud-native-tools.test.ts),
+// E4 只剩模型腿:云端健康探测失败照样把两个入口一起切到直连,恢复后切回。
+test("E4 cloud-only health fault switches both entries on the next probe", async () => {
   const f = await startFixture("E4")
   try {
     const id = await f.session()
-    const args = { schema_version: 1, idempotency_key: "relay-intent-key", autonomy: "pipeline", kind: "code-review", input: { diff: "+const x = 1" }, constraints: { network: "restricted" }, artifact_policy: { delivery: "descriptor_only" } }
-    const prompt = `CP-CALL ${JSON.stringify({ name: "codepuppy_dispatch", args })}`
-    await f.turn(id, prompt)
-    const original = (await f.toolParts(id)).filter((part) => part.tool === "codepuppy_dispatch").at(-1)?.display?.authority
-    expect(original?.kind).toBe("codepuppy-cloud")
-    expect(original?.evidenceDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
-    expect(f.wire.some((item) => item.path === "/mcp" && item.target === "cloud-relay" && item.credential === "cloud")).toBe(true)
+    await f.turn(id)
+    expect(f.wire.some((item) => item.target === "model-relay" && item.credential === "model")).toBe(true)
     f.setCloudFault(true)
     const failureRecords = proxyRecords.filter((record) => record.event === "egress.connect" && record.reason === "dial-failed").length
     // The probe is the periodic one's (R4 covers the timer); triggering it directly keeps the case off the 60 s cycle.
@@ -326,32 +308,14 @@ test("E4 cloud-only health fault switches both entries on the next probe and pre
     const periodicMs = Date.now() - started
     expect(proxyRecords.filter((record) => record.event === "egress.connect" && record.reason === "dial-failed")).toHaveLength(failureRecords)
     const before = f.wire.length
-    await f.turn(id, prompt)
-    const switched = (await f.toolParts(id)).filter((part) => part.tool === "codepuppy_dispatch").at(-1)?.display?.authority
-    expect(switched).toEqual(original)
-    const access = cloudVisionAccess()
-    expect(access.ok).toBe(true)
-    if (!access.ok) throw new Error("vision fixture credential unavailable")
-    expect((await describeImage({ access, image })).ok).toBe(true)
+    await f.turn(id, "direct")
     expect(f.wire.slice(before).some((item) => item.target === "model-direct" && item.credential === "model")).toBe(true)
-    expect(f.wire.slice(before).some((item) => item.path === "/v1/tools/vision" && item.target === "model-direct" && item.credential === "cloud")).toBe(true)
-    expect(f.wire.slice(before).some((item) => item.path === "/mcp" && item.target === "cloud-direct" && item.credential === "cloud")).toBe(true)
-    const keys = f.wire.filter((item) => item.path === "/mcp" && item.body.includes('"tools/call"')).map((item) => JSON.parse(item.body).params.arguments.idempotency_key)
-    expect(keys.length).toBeGreaterThan(1)
-    expect(new Set(keys)).toEqual(new Set([args.idempotency_key]))
     f.setCloudFault(false)
     await until(() => (noteRelayFailureSignal(), currentRoute() === "preferred"), 10_000)
     const recovery = f.wire.length
-    await f.turn(id, prompt)
-    const recovered = (await f.toolParts(id)).filter((part) => part.tool === "codepuppy_dispatch").at(-1)?.display?.authority
-    expect(recovered).toEqual(original)
-    const recoveredAccess = cloudVisionAccess()
-    if (!recoveredAccess.ok) throw new Error("recovered vision fixture credential unavailable")
-    expect((await describeImage({ access: recoveredAccess, image })).ok).toBe(true)
+    await f.turn(id, "recovered")
     expect(f.wire.slice(recovery).some((item) => item.target === "model-relay" && item.credential === "model")).toBe(true)
-    expect(f.wire.slice(recovery).some((item) => item.path === "/v1/tools/vision" && item.target === "model-relay" && item.credential === "cloud")).toBe(true)
-    expect(f.wire.slice(recovery).some((item) => item.path === "/mcp" && item.target === "cloud-relay" && item.credential === "cloud")).toBe(true)
-    console.log(`RELAY_EVIDENCE E4 probe_direct_ms=${periodicMs} authority_unchanged=true idempotency_unchanged=true`)
+    console.log(`RELAY_EVIDENCE E4 probe_direct_ms=${periodicMs}`)
   } finally { await f.close() }
 }, 60_000)
 

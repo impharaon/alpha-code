@@ -16,6 +16,7 @@ import { documentStage, type DocumentStage } from "../../../../../../util/src/co
 import type { ToolPart, ToolState } from "../../../../engine-adapter/contract/v1"
 // seams I6:身份类型取自契约模块本身,不再借 SDK 生成类型。
 import type { ToolAuthority, ToolIdentity, ToolLocation } from "@opencode/schema/tool-identity"
+import { cloudFacadeOperationName } from "@opencode/schema/codepuppy-cloud-tools"
 import { isNetFailureLayer, type NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
 import { DIFF_PATCH_MAX_CHARS } from "./tool-diff"
 import { redactPath, redactText, redactUrl, type RedactResult } from "./tool-redactor"
@@ -119,6 +120,8 @@ export interface ToolCardDispatch {
   hiddenReason?: ToolHiddenReason
   /** kind="cloud" 时命中的 Code Puppy Cloud 宿主规则(标题 + 关键目标 allowlist)。 */
   cloudRule?: CodePuppyCloudRule
+  /** kind="cloud" 时的云操作名(#1897:原生 `cloud_<op>` 与历史 MCP 短名同一个键)。 */
+  cloudOperation?: string
   documentStage?: DocumentStage
 }
 
@@ -127,6 +130,8 @@ export interface ToolCardDispatch {
 // 本表精确命中 identity.name。判云端的唯一铸币是 authority(F5/T3);server 配置键
 // (origin)与工具名都不是证据,所以本表不比对 origin 字符串 —— origin 冒充
 // "codepuppy" 而无 authority 的调用仍是第三方 MCP 降级卡。
+// #1897:规则表以云操作名(`CloudOperation`,schema `cloudFacadeOperationName`)为键 —— 原生插件工具
+// `cloud_<op>` 与历史云 MCP 记录得到同一个键,同一张卡。下面是 MCP 时代的历史注记:
 // identity.name 是引擎持久化的**远端工具原名**(mcp/index.ts:712 以 def.name 铸造),
 // platform#560 起只说动作(`dispatch`),与引擎别名 `codepuppy_*`(server 名再拼一次)是两层,
 // 后者只进开发者详情。远端名的今日权威 = alpha-platform
@@ -161,6 +166,8 @@ const CODEPUPPY_CLOUD_RULES = new Map<string, CodePuppyCloudRule>([
   ["vision", { titleKey: "codepuppy.timeline.cloud.vision" }],
   ["decide", { titleKey: "codepuppy.timeline.cloud.decide" }],
   ["account_status", { titleKey: "codepuppy.timeline.cloud.accountStatus" }],
+  ["image_generate", { titleKey: "codepuppy.timeline.cloud.imageGenerate" }],
+  ["video_understand", { titleKey: "codepuppy.timeline.cloud.videoUnderstand" }],
   ["schedule_create", { titleKey: "codepuppy.timeline.cloud.scheduleCreate", targetInput: "name" }],
   ["schedule_list", { titleKey: "codepuppy.timeline.cloud.scheduleList" }],
   ["schedule_delete", { titleKey: "codepuppy.timeline.cloud.scheduleDelete", targetInput: "schedule_id" }],
@@ -358,6 +365,8 @@ function categoryOf(identity: ToolIdentity, authority: ToolAuthority): ToolSourc
       if (authority.kind === "codepuppy-cloud") return "codepuppy-cloud"
       return authority.kind === "codepuppy-bundled" ? "codepuppy-bundled" : "mcp"
     case "plugin":
+      // #1897(ADR-041 修订):原生云工具的 codepuppy-cloud 权威只由 ext 在随包清单核验通过时铸造。
+      if (authority.kind === "codepuppy-cloud") return "codepuppy-cloud"
       return authority.kind === "codepuppy-bundled" ? "codepuppy-bundled" : "plugin"
     default:
       return "unknown"
@@ -407,7 +416,8 @@ function dispatchOfSnapshot(snapshot: DisplaySnapshot, metadata: () => Record<st
   // "codepuppy-cloud"),不是 origin / 别名字符串 —— authority 缺席时同名工具落到下面的
   // 第三方 MCP 降级卡(fail-closed)。
   if (category === "codepuppy-cloud") {
-    const cloudRule = CODEPUPPY_CLOUD_RULES.get(identity.name)
+    const operation = cloudFacadeOperationName({ identity, authority }) ?? identity.name
+    const cloudRule = CODEPUPPY_CLOUD_RULES.get(operation)
     if (cloudRule !== undefined) {
       return {
         kind: "cloud",
@@ -416,7 +426,8 @@ function dispatchOfSnapshot(snapshot: DisplaySnapshot, metadata: () => Record<st
         name: sanitizedName(identity.name),
         origin: identity.origin.length > 0 ? sanitizedName(identity.origin) : undefined,
         cloudRule,
-        ...(identity.name === "vision" ? { documentStage: documentStage(metadata().codepuppyDocumentStage) } : {}),
+        cloudOperation: operation,
+        ...(operation === "vision" ? { documentStage: documentStage(metadata().codepuppyDocumentStage) } : {}),
       }
     }
   }
@@ -1536,26 +1547,29 @@ function stepEndOf(part: ToolPart, dispatch: ToolCardDispatch, head: ToolCardHea
 /** Numeric facts only; no server prose/filename enters the progress line. */
 export function videoProgressLineOf(part: ToolPart): { key: string; amount: string } | undefined {
   const dispatch = toolCardDispatchOf(part)
-  if (dispatch.kind !== "video" && !(dispatch.kind === "cloud" && dispatch.name === "vision")) return
+  // #1897:原生 `cloud_video_understand` 跑的是随包 understand 的执行体,进度与上传事实同一份 metadata。
+  const nativeVideo = dispatch.kind === "cloud" && dispatch.cloudOperation === "video_understand"
+  const video = dispatch.kind === "video" || nativeVideo
+  if (!video && !(dispatch.kind === "cloud" && dispatch.cloudOperation === "vision")) return
   const facts = metadataOf(part)
-  const update = dispatch.kind === "video" && part.state.status === "running" ? videoProgress(facts[VIDEO_PROGRESS_KEY]) : undefined
+  const update = video && part.state.status === "running" ? videoProgress(facts[VIDEO_PROGRESS_KEY]) : undefined
   const clock = (ms: number) => `${Math.floor(ms / 60000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`
   if (update) {
     const count = (value: number) => update.unit === "ms" ? clock(value) : `${value}${update.unit === "bytes" ? " B" : ""}`
     return { key: `codepuppy.timeline.video.phase.${update.phase}`, amount: count(update.completed) + (update.total === undefined ? "" : ` / ${count(update.total)}`) }
   }
   const upload=facts["codepuppy.video.upload"] as {file?:unknown;sourceRange?:{start_ms?:unknown;end_ms?:unknown};bytes?:unknown} | undefined
-  if(dispatch.kind === "video" && dispatch.name === "understand" && part.state.status === "completed" && upload && typeof upload.file === "string" && typeof upload.bytes === "number" && Number.isSafeInteger(upload.bytes) && upload.bytes >= 0 && typeof upload.sourceRange?.start_ms === "number" && Number.isSafeInteger(upload.sourceRange.start_ms) && upload.sourceRange.start_ms >= 0 && typeof upload.sourceRange.end_ms === "number" && Number.isSafeInteger(upload.sourceRange.end_ms) && upload.sourceRange.end_ms > upload.sourceRange.start_ms)
+  if(((dispatch.kind === "video" && dispatch.name === "understand") || nativeVideo) && part.state.status === "completed" && upload && typeof upload.file === "string" && typeof upload.bytes === "number" && Number.isSafeInteger(upload.bytes) && upload.bytes >= 0 && typeof upload.sourceRange?.start_ms === "number" && Number.isSafeInteger(upload.sourceRange.start_ms) && upload.sourceRange.start_ms >= 0 && typeof upload.sourceRange.end_ms === "number" && Number.isSafeInteger(upload.sourceRange.end_ms) && upload.sourceRange.end_ms > upload.sourceRange.start_ms)
     return {key:"codepuppy.timeline.video.understand",amount:`${boundedBlock(upload.file,TOOL_ITEM_MAX_CHARS,1).text} · ${clock(upload.sourceRange.start_ms)}–${clock(upload.sourceRange.end_ms)} · ${upload.bytes} B`}
   // VIDEO-L1-v2 owns this existing preparation field and its sequence/lifetime.
   const preparation = facts.preparation as { phase?: unknown; receivedBytes?: unknown; totalBytes?: unknown } | undefined
-  if (dispatch.kind === "video" && part.state.status === "running" && preparation && ["download", "unpack", "verify"].includes(String(preparation.phase))) {
+  if (video && part.state.status === "running" && preparation && ["download", "unpack", "verify"].includes(String(preparation.phase))) {
     const bytes = preparation.receivedBytes
     const total = preparation.totalBytes
     const known = typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes >= 0
     return { key: "codepuppy.timeline.video.phase.preparing", amount: known ? `${bytes} B` + (typeof total === "number" && Number.isSafeInteger(total) && total >= bytes ? ` / ${total} B` : "") : "" }
   }
-  const frame = dispatch.kind === "cloud" && dispatch.name === "vision" ? videoFrameReference(facts[VIDEO_FRAME_KEY]) : undefined
+  const frame = dispatch.kind === "cloud" && dispatch.cloudOperation === "vision" ? videoFrameReference(facts[VIDEO_FRAME_KEY]) : undefined
   if (frame) return { key: "codepuppy.timeline.video.frameUpload", amount: clock(frame.actualMs) }
 }
 

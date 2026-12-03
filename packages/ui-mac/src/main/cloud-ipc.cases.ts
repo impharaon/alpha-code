@@ -3,13 +3,16 @@
 // 断言的是可观察调用序,不是源码文本:
 //   · saved.ok 且 Outputs 镜像跑完之后,「全部存活窗口」的 webContents.send 都收到
 //     ("cloud-run-saved", { directory, runId }) —— 不是只有发起窗口(cloud-artifact-progress
-//     的单窗口 wc.send 范式在这里是错的,CloudRunWatcher 与产物面板可能在不同窗口);
+//     的单窗口 wc.send 范式在这里是错的,发起派发的窗口与产物面板可能在不同窗口);
 //   · 广播严格发生在 mirrorRunArtifacts 之后(收到事件时盘上已 settle);
 //   · saved.ok=false 不广播;已销毁窗口跳过不炸。
 //
 // 这层 stub 掉了网络与磁盘,证明的是接线不是端到端 —— 端到端归 #660 的 L1 核验清单。
 
 import { beforeEach, describe, expect, mock, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 type SentRecord = { window: string; channel: string; payload: unknown }
 const order: string[] = []
@@ -144,8 +147,10 @@ mock.module("./artifact-service", () => ({
   recordRunOrigin: () => ({ ok: true }),
   verifyArtifact: async () => (verifyQueue.length > 0 ? verifyQueue.shift() : verifyResult),
 }))
+/** #1897 G3:表单派发经 cloud-dispatch 走到的那一跳(平台受理 / 拒绝,逐条用例改写)。 */
+let dispatchImpl: (envelope: unknown) => Promise<unknown> = async () => ({ error: "unused" })
 mock.module("./codepuppy-cloud-jobs", () => ({
-  dispatchCloudJob: async () => ({ error: "unused" }),
+  dispatchCloudJob: (envelope: unknown) => dispatchImpl(envelope),
   getCloudAccountStatus: async () => ({ error: "unused" }), // alpha-code#1686:只让 cloud-ipc 的 import 解析
   dispatchExplicitCloudUpload: async () => ({ error: "unused" }),
   getVideoModels: async () => ({ error: "unused" }),
@@ -162,10 +167,12 @@ mock.module("./codepuppy-cloud-events", () => ({
   isTerminalCloudEvent: () => false,
   subscribeCloudJobEvents: () => () => {},
 }))
+/** #1897:run 的 artifacts.json 落在哪(回流读发起会话);默认指向不存在的文件 = 没有 manifest。 */
+let manifestPath = "/tmp/unused"
 mock.module("./codepuppy-workdir", () => ({
   ensureCodePuppyScaffold: () => true,
   isSafeRunId: (id: unknown) => typeof id === "string" && /^job_[a-z0-9]+$/.test(id),
-  safeResolveInCodePuppy: () => "/tmp/unused",
+  safeResolveInCodePuppy: () => manifestPath,
   sanitizeArtifactName: (name?: string) => name ?? "artifact",
   reserveArtifactSavedName: (
     _artifactsDir: string,
@@ -192,6 +199,8 @@ mock.module("./codepuppy-auth", () => ({
   getAccessTokenIdentity: async () => ({ error: "unused" }),
   getAuthIdentityEpoch: () => 1,
   getAuthIdentityTag: () => "acct",
+  // #1897:cloud-ipc 的原生云工具执行面读云能力就绪态(本 harness 不跑原生云工具,只需让 import 解析)。
+  cloudAccessState: () => "logged-out",
 }))
 mock.module("./codepuppy-web-upload-consent", () => ({
   requestUploadConsent: async () => ({ error: "unused" }),
@@ -416,6 +425,69 @@ describe("#1551 r1 cloud-run-saved only for a complete delivery", () => {
     await settle("/proj-r1-saved", "saved")
     expect(savedTo().map((s) => s.window).sort()).toEqual(["A", "B"])
     expect(savedTo()[0]!.payload).toEqual({ directory: "/proj-r1-saved", runId: "job_abc" })
+  })
+})
+
+// #1897(AC-02 N5):产物完整核验落盘、且是某个会话发起的云任务 ⇒ 交给 sidecar 回流到那个会话;
+// 有 failures、或 manifest 里没有发起会话(表单 / 面板派发)⇒ 不回流。
+describe("#1897 N5 run return leaves main only for a complete, session-dispatched run", () => {
+  test("origin.sessionID + zero failures ⇒ exactly one run-ready; failures or no origin ⇒ none", async () => {
+    const { onCloudRunReady } = await import("./cloud-ipc")
+    const runs: unknown[] = []
+    const stop = onCloudRunReady((run) => void runs.push(run))
+    const dir = mkdtempSync(join(tmpdir(), "cloud-run-ready-"))
+    manifestPath = join(dir, "artifacts.json")
+    const manifest = (origin?: object) =>
+      writeFileSync(manifestPath, JSON.stringify({ schemaVersion: 1, runId: "job_abc", updatedAt: "2026-12-03T00:00:00Z", artifacts: [], ...(origin ? { origin } : {}) }))
+    try {
+      manifest({ sessionID: "ses_a", recordedAt: "2026-12-03T00:00:00Z" })
+      await saveRun({ sender: windows[0]!.webContents }, "/proj", "job_abc")
+      expect(runs).toEqual([{ directory: "/proj", sessionID: "ses_a", runId: "job_abc", dir: "/proj/.alpha/runs/job_abc", files: ["artifacts/a.md"] }])
+      saveResult = { ...saveResult, failures: [{ scope: "download", artifactId: "art_1", code: "network" }] }
+      await saveRun({ sender: windows[0]!.webContents }, "/proj", "job_abc")
+      saveResult = { ...saveResult, failures: [] }
+      manifest()
+      await saveRun({ sender: windows[0]!.webContents }, "/proj", "job_abc")
+      expect(runs).toHaveLength(1)
+    } finally {
+      stop()
+      manifestPath = "/tmp/unused"
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+// #1897 G3(ADR-037 生产入口闸,ADR-055):表单从 cloud-dispatch IPC 派发 ⇒ 平台受理即由 main 的 tracker 跟踪,产物由 main
+// 下载、落盘、复核(渲染层不再调 cloud-save-run);平台拒绝 ⇒ 不跟踪。表单这条路不经引擎,所以它在这里而不在 engine 宿主里。
+describe("#1897 G3 form dispatch: accepted at the cloud-dispatch IPC ⇒ tracked by main and saved; refused ⇒ not tracked", () => {
+  const statesFor = (directory: string) =>
+    sent.filter((s) => s.channel === "cloud-run-state" && (s.payload as { directory: string }).directory === directory).map((s) => (s.payload as { delivery: { status: string } }).delivery.status)
+  const ENVELOPE = { autonomy: "pipeline", kind: "research", input: { question: "lighthouses" } }
+
+  test("accepted ⇒ one tracked delivery that reaches saved through main's own save; refused ⇒ no delivery at all", async () => {
+    const dispatch = handlers.get("cloud-dispatch")!
+    const sentEnvelopes: unknown[] = []
+    dispatchImpl = async (envelope) => {
+      sentEnvelopes.push(envelope)
+      return { schema_version: 1, job_id: "job_abc", status: "queued" }
+    }
+    statusImpl = async () => COMPLETED
+    listResult = { schema_version: 1, job_id: "job_abc", status: "completed", artifacts: [DESCRIPTOR], artifact_ids: [DESCRIPTOR.id], result: null }
+    verifyQueue.push({ ok: false, reason: "artifact not found" }, { ok: true, entry: { descriptor: DESCRIPTOR, local: { state: "verified" } } })
+    try {
+      expect(await dispatch({}, ENVELOPE, "/proj-g3")).toEqual({ schema_version: 1, job_id: "job_abc", status: "queued" })
+      expect(sentEnvelopes).toEqual([ENVELOPE])
+      for (let i = 0; i < 200 && !statesFor("/proj-g3").includes("saved"); i++) await Bun.sleep(2)
+      expect(statesFor("/proj-g3").at(-1)).toBe("saved")
+      expect(order).toContain("save")
+
+      dispatchImpl = async () => ({ error: "account_allowance_exhausted" })
+      expect(await dispatch({}, ENVELOPE, "/proj-g3-refused")).toEqual({ error: "account_allowance_exhausted" })
+      await Bun.sleep(20)
+      expect(statesFor("/proj-g3-refused")).toEqual([])
+    } finally {
+      dispatchImpl = async () => ({ error: "unused" })
+    }
   })
 })
 

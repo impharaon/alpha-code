@@ -14,6 +14,8 @@ export const NEW_LAYOUT_SEEDED_KEY = "codepuppyNewLayoutSeeded"
 export const CUSTOM_AGENTS_SEEDED_KEY = "codepuppyCustomAgentsSeeded"
 /** 还没取回的云任务结果(cloud-run-tracker I9),跨退出重开存活。 */
 export const CLOUD_PENDING_RUNS_KEY = "codepuppyCloudPendingRuns"
+/** #1897:已落盘、还没被发起会话受理的云任务回流(cloud-run-tracker),跨退出重开存活。 */
+export const CLOUD_AWAITING_ADMISSION_KEY = "codepuppyCloudAwaitingAdmission"
 
 export const GENERIC_SETTINGS_ACCESS_ERROR =
   "default.dat/settings.v3 is reserved for the typed Settings adapter"

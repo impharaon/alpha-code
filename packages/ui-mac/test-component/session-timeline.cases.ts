@@ -4478,6 +4478,85 @@ describe("REQ-236 #1552 生图卡", () => {
     expect(host.querySelector("[data-cloud-image-pic] img")).not.toBeNull()
   })
 
+  // `#1897` AC-10 T3:同步 `cloud_image_generate`(ADR-055 原生工具)完成即出图 —— 主进程已核验并写进项目,卡片经右栏查看器
+  // 同一守卫(workspaceFile,只递项目相对路径)读字节;点图 = 右栏打开该文件。失败出拒绝说明。两种都不碰作业接口(没有作业)。
+  // 只认作业段时,同步工具的结果不出卡,当场红。历史作业段(上面几条)照旧出卡。
+  const nativeImage = (state: Record<string, unknown>) =>
+    toolPartFixture("prt_gen", "cloud_image_generate", state, {
+      identity: { source: "plugin", origin: "codepuppy-cloud", name: "cloud_image_generate" },
+      technicalId: "cloud_image_generate",
+      authority: { kind: "codepuppy-cloud", bindingId: "native:codepuppy-cloud", evidenceDigest: `sha256:${"f".repeat(64)}` },
+    })
+  function installWorkspaceFile(api: ReturnType<typeof installCloudApi>) {
+    const reads: string[] = []
+    const saved: string[] = []
+    ;((window as never as Record<string, Record<string, unknown>>).api).workspaceFile = {
+      openRead: async (directory: string, rel: string) => {
+        reads.push(`${directory}|${rel}`)
+        return { ok: true, readId: "read_1", totalBytes: png.length }
+      },
+      readChunk: async () => ({ ok: true, bytes: png, eof: true }),
+      closeRead: async () => ({ ok: true }),
+      saveCopy: async (directory: string, rel: string) => {
+        saved.push(`${directory}|${rel}`)
+        return { ok: true }
+      },
+      openExternal: async () => ({ ok: true }),
+    }
+    return { reads, saved, calls: api.calls }
+  }
+
+  test("#1897 T3 同步 cloud_image_generate 完成:读项目内那张图出卡,点图在右栏打开它,保存走同一守卫;不碰作业接口", async () => {
+    const files = installWorkspaceFile(installCloudApi())
+    const host = mount()
+    runtime.setTimelineIntentsEnabled(true)
+    runtime.setTimelineRows(
+      assistantFixture([
+        nativeImage({
+          status: "completed",
+          input: { prompt: "黄昏时分的海边灯塔" },
+          output: JSON.stringify({ saved_path: `${DIRECTORY}/generated/lighthouse.png`, sha256: "e".repeat(64) }),
+          title: "image_generate",
+          metadata: {},
+          time: { start: 0, end: 1 },
+        }),
+      ]),
+    )
+    await settleCard()
+    expect(card(host).getAttribute("data-cloud-image")).toBe("saved")
+    expect(host.querySelector("[data-cloud-image-pic] img[data-cloud-image-generated]")).not.toBeNull()
+    expect(host.querySelector("[data-cloud-image-state]")!.textContent).toBe(i18n.t("codepuppy.timeline.image.done"))
+    expect(files.reads).toEqual([`${DIRECTORY}|generated/lighthouse.png`])
+    host.querySelector<HTMLElement>("[data-cloud-image-pic]")!.click()
+    expect(runtime.getIntentLog().openFile).toEqual([{ path: "generated/lighthouse.png" }])
+    host.querySelector<HTMLButtonElement>("[data-cloud-image-save]")!.click()
+    await settleCard()
+    expect(files.saved).toEqual([`${DIRECTORY}|generated/lighthouse.png`])
+    expect([files.calls.getRunState, files.calls.track.length, files.calls.list]).toEqual([0, 0, 0])
+  })
+
+  test("#1897 T3 同步 cloud_image_generate 失败:拒绝说明(额度不足带「去充值」),不读文件、不碰作业接口", async () => {
+    const files = installWorkspaceFile(installCloudApi())
+    const host = mount()
+    runtime.setTimelineIntentsEnabled(true)
+    runtime.setTimelineRows(
+      assistantFixture([
+        nativeImage({
+          status: "error",
+          input: { prompt: "灯塔" },
+          error: JSON.stringify({ error: "会员额度已用尽", code: "account_allowance_exhausted" }),
+          time: { start: 0, end: 1 },
+        }),
+      ]),
+    )
+    await settleCard()
+    expect(card(host).getAttribute("data-cloud-image")).toBe("refused")
+    expect(host.querySelector("[data-cloud-image-notice]")!.textContent).toContain(i18n.t("codepuppy.timeline.image.refused.allowance.title"))
+    expect(host.querySelector("[data-cloud-image-billing]")).not.toBeNull()
+    expect(files.reads).toEqual([])
+    expect([files.calls.getRunState, files.calls.track.length, files.calls.list]).toEqual([0, 0, 0])
+  })
+
   test("没有开始 · 额度不足:说明块 + 「去充值」打开充值页;保存复核失败:不出对话框的回执写明原因", async () => {
     const api = installCloudApi({ entries: [imageEntry()], save: { ok: false, code: "verify-failed" } })
     const host = mount()

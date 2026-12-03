@@ -41,7 +41,30 @@ export type CloudSendInit = Omit<RequestInit, "signal"> & {
 /** 目的地。函数形式在每次尝试前重新取值:中继失败信号之后的重试改走直连(codepuppy-endpoints)。 */
 export type CloudTarget = string | URL | Request | (() => string)
 
-export type CloudFailure = { error: string; status?: number; netLayer?: NetFailureLayer }
+export type CloudFailure = { error: string; status?: number; netLayer?: NetFailureLayer } & ApiErrorDetail
+
+/**
+ * #1897(§5 第 11 项):拒绝正文里 `ApiErrorV1` 的其余字段原样带出,给原生云工具的 `CloudToolFailureV1`。
+ * 错误码仍只经 `httpErrorCode` 一处判定;这里读不出(非 JSON / 形状不对)就什么都不带,不猜。
+ */
+export type ApiErrorDetail = { message?: string; retryable?: boolean; requestId?: string; allowance?: Record<string, unknown> }
+async function apiErrorDetail(res: Response): Promise<ApiErrorDetail> {
+  try {
+    const error = (JSON.parse(await res.text()) as { error?: unknown } | null)?.error
+    if (!error || typeof error !== "object" || Array.isArray(error)) return {}
+    const slot = error as { message?: unknown; retryable?: unknown; request_id?: unknown; allowance?: unknown }
+    return {
+      ...(typeof slot.message === "string" ? { message: slot.message.slice(0, 2000) } : {}),
+      ...(typeof slot.retryable === "boolean" ? { retryable: slot.retryable } : {}),
+      ...(typeof slot.request_id === "string" && slot.request_id.length <= 256 ? { requestId: slot.request_id } : {}),
+      ...(slot.allowance && typeof slot.allowance === "object" && !Array.isArray(slot.allowance)
+        ? { allowance: slot.allowance as Record<string, unknown> }
+        : {}),
+    }
+  } catch {
+    return {}
+  }
+}
 export type CloudRequestResult<T> = T | CloudFailure
 
 /** 发送前就知道发不了:没有凭据,或续期期间身份变了。 */
@@ -195,14 +218,17 @@ export function createMainCloudHttpClient(deps: MainCloudHttpDeps) {
   const request = async <T>(
     auth: CloudAuth,
     target: CloudTarget,
-    init: CloudSendInit & { label?: string },
+    init: CloudSendInit & { label?: string; apiErrorDetail?: boolean },
     decode: (text: string) => T,
   ): Promise<CloudRequestResult<T>> => {
-    const { label, ...sendInit } = init
+    const { label, apiErrorDetail: withDetail, ...sendInit } = init
     try {
       const res = await exchange(auth, target, sendInit, false)
       if (res.status === 401) return { error: "unauthorized" }
-      if (!res.ok) return { error: await httpErrorCode(res), status: res.status }
+      if (!res.ok) {
+        const detail = withDetail ? await apiErrorDetail(res.clone()) : {}
+        return { error: await httpErrorCode(res), status: res.status, ...detail }
+      }
       const value = decode(await res.text())
       lockedAt.delete(keyOf(auth))
       return value

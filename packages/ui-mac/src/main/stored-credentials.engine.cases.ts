@@ -234,7 +234,7 @@ test(`AC-05 / E12:main ${CREDENTIALS_PULL_TIMEOUT_MS / 1000} 秒不回复 ⇒ �
 test("实现期修订 1:存放点里一项读不出(mode 000)⇒ 引擎照常起,别的凭据照常(连接器拿到令牌);那一项按不在表里处理,不请求重启", async () => {
   const name = "stored-unreadable"
   const userData = path.join(sandbox.root, `${name}-userdata`)
-  const lockedFile = secretFilePath(userData, "CODEPUPPY_MCP_TOKEN")
+  const lockedFile = secretFilePath(userData, "CODEPUPPY_CLOUD_TOKEN")
   fs.mkdirSync(path.dirname(lockedFile), { recursive: true })
   fs.writeFileSync(lockedFile, "FAKE-CRED-locked", { mode: 0o600 })
   fs.chmodSync(lockedFile, 0o000)

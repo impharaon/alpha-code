@@ -6,7 +6,7 @@ date: 2026-08-09
 kind: adr
 owners:
   - alpha-code
-last_reviewed: 2026-08-09
+last_reviewed: 2026-12-03
 review_after: 2027-08-09
 related: [ADR-029, ADR-038, "alpha-code:#731", "alpha-code:#878", "alpha-code:#538"]
 ---
@@ -167,3 +167,12 @@ identity deny 判定，不扩大文件面。~~新增文件因 guard 的 DMR 策�
 与不可变显示证据，但不会要求伪造 legacy 值或改写既有会话。
 
 任何新增 source、authority kind、L3 路径或历史回填都必须另开 owner 裁决；本 ADR 不授权扩面。
+
+## 修订(2026-12-03,`#1897` —— 原生云工具的铸造路径)
+
+依据:[ADR-055](ADR-055-cloud-native-tools-generation-switch.md)(桌面云能力从云 MCP 切到原生插件工具,owner U-04「本机使用 接口，外部使用 mcp 的这个钉牢」)与已批设计 D-11(`DESIGN-desktop-cloud-standardization @ a429b70` §4 第 6 项)。
+
+- **决策第 5 条补一条铸造路径。** `codepuppy-cloud` 权威除既有的「verified binding graph 的精确 MCP 定义校验」外,另可由插件装载端在**同时**满足两条时铸造:① 工具在随包清单里(`ALPHA_EXT_BUNDLED_MANIFEST` 所指清单核验通过,即 `alpha-bundled` 那条证明);② 名字在 `CLOUD_NATIVE_TOOLS`(`packages/schema/src/codepuppy-cloud-tools.ts`)里。铸出的身份为 `{ source: "plugin", origin: "codepuppy-cloud", name }`,权威 `{ kind: "codepuppy-cloud", bindingId: "native:codepuppy-cloud", evidenceDigest: APP_CLOUD_NATIVE_BINDING_DIGEST }`,固定应用级绑定(跨版本不失效)。第三方插件同名工具拿不到清单证明,仍为 `not-asserted`。
+- **插件类规则(`:51-54` 的 `#1578` 分类)补一个分支。** 插件工具带 `codepuppy-cloud` 权威 ⇒ `codepuppy-cloud` 类;其余随包插件工具(`codepuppy_reload`、`codepuppy_document`、`codepuppy_hub_*` 等)保持 `codepuppy-bundled` 权威与 `plugin` 类。
+- **不变。** MCP 绑定铸造路径原样保留;不新增 source、不新增 authority kind、不回填历史(历史 0.2.8 / 0.3.0 的 MCP 云工具记录照旧以 `source: "mcp"` 显示)。本条因此不触发上文「另开 owner 裁决」的条件。
+- 判据:`packages/ext/src/policy/identity.test.ts`「#1897 I2 native cloud tools」、`packages/schema/test/codepuppy-cloud-tools.test.ts`。

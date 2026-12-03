@@ -148,6 +148,11 @@ function fakeMainPort() {
                   ? await nativeSyncReply(message)
                 : message.type === "codepuppy.write-scope.request"
                   ? writeScopeReplyWithoutFence(message)
+                // #1897:云能力就绪;原生云调用回一份最小成功(本台不出网,判的是策略与身份,不是云端结果)。
+                : message.type === "codepuppy.cloud.access.get"
+                  ? { type: "codepuppy.cloud.access", id: message.id, state: "ready", host: "cloud.test" }
+                : message.type === "codepuppy.cloud.call"
+                  ? { type: "codepuppy.cloud.call.reply", id: message.id, ok: true, output: { tool: (message as { tool?: string }).tool } }
                   : undefined
         if (reply) for (const listener of listeners) listener({ data: reply })
       }),
@@ -212,7 +217,6 @@ export type HostOptions = {
   /** 引擎的文件监听(生产默认开;默认这里关,要判「不重启就生效」时打开)。 */
   filewatcher?: boolean
   /** `#1698`:启动文档里的治理云 MCP 与 kill-switch(缺省:没有云 MCP、kill-switch 关)。 */
-  cloudMcp?: TestBootstrapInput["cloudMcp"]
   killSwitch?: boolean
   /** `#1698` G3:启动文档里的审批期限、出厂技能目录与运维开关(缺省:期限 300 s、没有出厂技能、开关全关)。 */
   askTimeoutMs?: number
@@ -284,7 +288,6 @@ export function codepuppyEngine(options: HostOptions) {
     engineStorage: { ...resolveEngineStoragePaths({ packaged: false, channel: "dev", env: { XDG_DATA_HOME: sandbox.data, XDG_CACHE_HOME: sandbox.cache, XDG_STATE_HOME: sandbox.state }, home: sandbox.home, userDataPath: userData }), database: ":memory:" },
     platform: { credentialRef: secretFileRef(userData, "CODEPUPPY_API_KEY"), modelProxyBaseURL: options.modelBaseURL, ...(options.directModelProxyBaseURL ? { directModelProxyBaseURL: options.directModelProxyBaseURL } : {}), ...(options.routeRef ? { routeRef: options.routeRef } : {}) },
     policyAccount: `acct:${createHash("sha256").update(`${name}-${Math.random()}`).digest("hex")}`,
-    cloudMcp: options.cloudMcp,
     killSwitch: options.killSwitch,
     egressProxy: options.egressProxy,
     // 引擎开关与交给 start() 的同一份(生产里 sidecar 从文档取 start() 的两项,core 的项目监听读同一个 filewatcher)

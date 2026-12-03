@@ -100,7 +100,7 @@ export function policyWorkspace(location: Plugin.Context["location"]): string {
  * `toolPolicy`: who writes the tool policy document (SPEC-engine-config-fence BR-03, DESIGN §4.5). The extension passes the hub bridge's
  * writer — main, over the parent port — whenever the process has one; absent (CLI, test hosts) the store writes directly.
  */
-export async function registerPolicy(context: Plugin.Context, unattended: UnattendedState, installSubject: HubBridge["installSubject"], toolPolicy?: ToolPolicyWriter, network?: HubBridge["network"], readWriteScope?: HubBridge["readWriteScope"]): Promise<PolicyRegistration> {
+export async function registerPolicy(context: Plugin.Context, unattended: UnattendedState, installSubject: HubBridge["installSubject"], toolPolicy?: ToolPolicyWriter, network?: HubBridge["network"], readWriteScope?: HubBridge["readWriteScope"], cloudHost?: () => string | undefined): Promise<PolicyRegistration> {
   const env = process.env
   const externalRead = createExternalDirectoryRead()
   const home = os.homedir()
@@ -148,7 +148,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
 
   const allFacts = async (): Promise<ToolFacts[]> => {
     const tools = (await context.tool.list()) as readonly RegisteredTool[]
-    const input = { documentPythonEnvironment: documentPythonEnvironmentFor(context.location), early, earlyAmbiguous: await earlyAmbiguous(), mcp, bundled, extOrigin, cloudMcp: bootstrap.cloudMcp, launchers: bootstrap.launchers, officeMcpManifest: bootstrap.paths.officeMcpManifest }
+    const input = { documentPythonEnvironment: documentPythonEnvironmentFor(context.location), early, earlyAmbiguous: await earlyAmbiguous(), mcp, bundled, extOrigin, cloudMcp: bootstrap.cloudMcp, cloudHost, launchers: bootstrap.launchers, officeMcpManifest: bootstrap.paths.officeMcpManifest }
     return tools.map((tool) => toolFacts(tool, input))
   }
 
@@ -543,6 +543,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           bundled,
           extOrigin,
           cloudMcp: bootstrap.cloudMcp,
+          cloudHost,
           launchers: bootstrap.launchers, officeMcpManifest: bootstrap.paths.officeMcpManifest,
         })
     },

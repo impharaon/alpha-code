@@ -18,6 +18,8 @@ const PRE_RENAME: CodepuppyNames = {
   authorityKinds: ["not-asserted", "alpha-cloud", "alpha-bundled"],
   providerIds: ["alpha"],
   platformTools: ["cloud_dispatch", "cloud_web_search"],
+  // 改名前没有原生云工具(#1897 才有)。
+  cloudTools: [],
   modelFunctionNames: ["alpha_cloud_access", "cloud_cloud_dispatch", "cloud_cloud_web_search", "alpha-word_read_docx"],
 }
 
@@ -25,9 +27,11 @@ describe("#1568 AC6 第一方命名导出器", () => {
   test("真树:零违例;服务器键 / 插件工具 / 模式 / 来源分类 / 供应商 id 都是 codepuppy 形式", () => {
     const names = exportCodepuppyNames()
     expect(codepuppyNameViolations(names)).toEqual([])
-    expect(names.serverKeys).toEqual(["codepuppy", "codepuppy-word", "codepuppy-excel", "codepuppy-powerpoint", "codepuppy-pdf"])
+    // #1897(ADR-055):桌面不再配云 MCP server,第一方服务器键只剩随包 Office;云能力是原生 `cloud_*`。
+    expect(names.serverKeys).toEqual(["codepuppy-word", "codepuppy-excel", "codepuppy-powerpoint", "codepuppy-pdf"])
     expect(names.providerIds).toEqual(["codepuppy"])
-    expect(names.modelFunctionNames).toContain("codepuppy_dispatch")
+    expect(names.modelFunctionNames).toContain("cloud_dispatch")
+    expect(names.modelFunctionNames).not.toContain("codepuppy_dispatch")
     expect(names.modelFunctionNames).toContain("codepuppy-word_read_docx")
     // 判据不是空跑:清单里真有东西可判。
     expect(names.modelFunctionNames.length).toBeGreaterThan(20)
@@ -39,13 +43,24 @@ describe("#1568 AC6 第一方命名导出器", () => {
       expect([layer, violations.some((line) => line.startsWith(`${layer}: old name`))]).toEqual([layer, true])
   })
 
+  test("#1897 原生云工具:不在 CLOUD_NATIVE_TOOLS 里、或可读标识不是 codepuppy:<id> ⇒ 点名", () => {
+    const names = exportCodepuppyNames()
+    expect(names.cloudTools.map((tool) => tool.id)).toContain("cloud_web_search")
+    const bad = { ...names, cloudTools: [...names.cloudTools, { id: "cloud_shell", readable: "codepuppy:cloud_shell" }, { id: "cloud_status", readable: "cloud_status" }] }
+    expect(codepuppyNameViolations(bad)).toEqual([
+      'cloudTools: "cloud_shell" is not a native cloud tool',
+      'cloudTools: "cloud_status" must read codepuppy:cloud_status',
+    ])
+  })
+
   test("插件动作与平台工具撞名 ⇒ 点名(否则两边拼出同一个模型函数名)", () => {
     const names = exportCodepuppyNames()
     const clash = { ...names, pluginTools: [...names.pluginTools, { id: "codepuppy_dispatch", readable: "codepuppy:dispatch" }] }
-    clash.modelFunctionNames = [...clash.modelFunctionNames, "codepuppy_dispatch"]
+    // 第二个产出 `cloud_dispatch` 的来源(例如一个键叫 `cloud`、带 `dispatch` 工具的 MCP server)与原生云工具同名。
+    clash.modelFunctionNames = [...clash.modelFunctionNames, "cloud_dispatch"]
     const violations = codepuppyNameViolations(clash)
     expect(violations).toContain('pluginTools: action "dispatch" (codepuppy_dispatch) is also a platform tool')
-    expect(violations).toContain('modelFunctionNames: "codepuppy_dispatch" is produced twice')
+    expect(violations).toContain('modelFunctionNames: "cloud_dispatch" is produced twice')
   })
 
   test("模型函数名:大写、超过 64 字符、非法字符都被点名;品牌重复出现也被点名", () => {

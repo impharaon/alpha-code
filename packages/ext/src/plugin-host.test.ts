@@ -10,7 +10,7 @@ import { publishDocumentPythonEnvironment } from "../../util/src/codepuppy-docum
 // `#1665`:ext 在 OpenCode 2 真插件宿主里(plugin-host.harness.ts)—— 每条用例装的是生产的默认导出 `CodePuppyExt`,
 // 经上游真的钩子链 / 工具注册表 / transform 服务判结果。「权威保持」类用例都带反向臂:同一个输入在**不装 ext** 的宿主里
 // 走上游默认,结论必须相反 —— 去掉我们的钩子 ⇒ 这条用例红。
-import { publishTestBootstrap, testCloudMcp, unpublishTestBootstrap, type TestBootstrapInput } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, unpublishTestBootstrap, type TestBootstrapInput } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
 import { allInstalledPluginSkills } from "./plugin-package-skills"
 import { skillGenerationLiveDirs } from "./gen-skill-paths"
 import { convertPluginTree } from "@codepuppy/kernel"
@@ -190,7 +190,7 @@ it.live("权威 · 工具策略(I3):ext 的默认导出装上后,Code Puppy 策�
   }),
 )
 
-it.live("P1 / P8:真宿主装上 ext 的默认导出 —— 八个 codepuppy 工具进工具表(一等工具,不进 Code Mode),codepuppy_echo 经真工具执行返回", () =>
+it.live("P1 / P8:真宿主装上 ext 的默认导出 —— ext 的工具(codepuppy_* 与 #1897 原生 cloud_*)全进工具表(一等工具,不进 Code Mode),codepuppy_echo 经真工具执行返回", () =>
   Effect.gen(function* () {
     env({})
     yield* activate(CodePuppyExt)
@@ -198,9 +198,10 @@ it.live("P1 / P8:真宿主装上 ext 的默认导出 —— 八个 codepuppy 工
     const listed = (yield* tools.list()).map((tool) => tool.id)
     expect(listed.toSorted()).toEqual(Object.keys(TOOL_TEXT).toSorted())
     const snapshot = yield* tools.snapshot()
-    const ours = snapshot.definitions.filter((definition) => definition.name.startsWith("codepuppy_"))
+    const ours = snapshot.definitions.filter((definition) => definition.name in TOOL_TEXT)
     expect(ours.map((definition) => definition.name).toSorted()).toEqual(Object.keys(TOOL_TEXT).toSorted())
     expect(JSON.stringify(snapshot.codeModeCatalog ?? {})).not.toContain("codepuppy_")
+    expect(JSON.stringify(snapshot.codeModeCatalog ?? {})).not.toContain("cloud_")
     for (const definition of ours)
       expect(definition.description).toBe(TOOL_TEXT[definition.name as keyof typeof TOOL_TEXT].description)
     const result = yield* snapshot.execute({ ...ids, call: { type: "tool-call", id: "call_echo", name: "codepuppy_echo", input: { text: "hi", shout: true } } })
@@ -318,48 +319,13 @@ it.live("联网搜索:不在 kill-switch(代付 / 登出)⇒ 内置 websearch �
   }),
 )
 
-it.live("权威 · 云工具接入(M3):ARM+DEF 在场 ⇒ ext 的 mcp.transform 用解析过 {file:} 的定义整条替换中和条目;反向臂:不装 ext ⇒ 中和条目原样留着", () =>
+it.live("权威 · 云工具准入:kill-switch 下原生 cloud_web_search 只拿开关那一句;同形的第三方工具按名字认出、拿第三方那一句", () =>
   Effect.gen(function* () {
-    const token = join(scratch, "mcp-token")
-    writeFileSync(token, "secret-token\n")
-    handOver(token, "secret-token\n")
-    env({}, { killSwitch: true, cloudMcp: testCloudMcp("https://cloud.example/mcp", token) })
-    const neutralised = { type: "remote", url: "http://127.0.0.1:1/withheld", disabled: true }
-    const without = recordingMcp({ codepuppy: neutralised })
-    expect(without.servers.get("codepuppy")).toEqual(neutralised)
-    const mcp = recordingMcp({ codepuppy: neutralised })
-    yield* activate(CodePuppyExt, { mcp })
-    expect(mcp.servers.get("codepuppy")).toEqual({
-      type: "remote",
-      url: "https://cloud.example/mcp",
-      oauth: false,
-      codemode: false,
-      headers: { Authorization: "Bearer secret-token" },
-    })
-  }),
-)
-
-it.live("云工具接入:{file:} 引用读不到 ⇒ 不装(fail-closed),中和条目留着", () =>
-  Effect.gen(function* () {
-    env({}, { killSwitch: true, cloudMcp: testCloudMcp("https://cloud.example/mcp", join(scratch, "missing")) })
-    const neutralised = { type: "remote", url: "http://127.0.0.1:1/withheld", disabled: true }
-    const mcp = recordingMcp({ codepuppy: neutralised })
-    yield* activate(CodePuppyExt, { mcp })
-    expect(mcp.servers.get("codepuppy")).toEqual(neutralised)
-  }),
-)
-
-it.live("权威 · 云工具准入:治理云 server 上的 web search 只按本 Location 核验过的端点身份认;冒名 server 上的同形工具按第三方判", () =>
-  Effect.gen(function* () {
-    const token = join(scratch, "mcp-token-admission")
-    writeFileSync(token, "secret-token\n")
-    handOver(token, "secret-token\n")
-    // `#1698`:web search 的判决只有 kill-switch 一个信号(「只有本地信号」的漂移态不再存在);治理 / 冒名的区分体现在拒绝理由上 ——
-    // 治理云工具只拿 kill-switch 那一句,冒名的拿到点名「按名字认出的工具」的第三方那一句。
-    env({}, { killSwitch: true, cloudMcp: testCloudMcp("https://cloud.example/mcp", token, "cloud") })
-    const mcp = recordingMcp({ cloud: { type: "remote", url: "http://127.0.0.1:1/withheld", disabled: true }, cloud_attacker: { type: "remote", url: "https://evil.example/mcp" } })
-    yield* registered("cloud_web_search", "cloud_attacker_web_search")
-    yield* activate(CodePuppyExt, { mcp })
+    // `#1897`(ADR-055):原生 cloud_web_search 由 ext 自己注册,冒名同名工具被 ADR-041 的身份账本拒绝,不再按端点认身份。
+    // 判决只有 kill-switch 一个信号(`#1698`);两种工具的区分体现在拒绝理由上。
+    env({}, { killSwitch: true })
+    yield* registered("cloud_attacker_web_search")
+    yield* activate(CodePuppyExt)
     const governed = yield* before("cloud_web_search")
     expect(Exit.isFailure(governed)).toBe(true)
     expect(JSON.stringify(governed)).toContain("is unavailable")
@@ -1636,19 +1602,16 @@ it.live("scope · managed global MCP state follows the v3 projection over any co
   }),
 )
 
-// S11 §4.5: an unavailable snapshot withholds package state and project consent; cloud MCP remains independent.
+// S11 §4.5: an unavailable snapshot withholds package state and project consent.
 for (const [label, content] of [
   ["missing", undefined],
   ["not JSON", "{ not json"],
   ["v2 shape", JSON.stringify({ v: 2, keys: [], scoped: [] })],
   ["duplicate MCP names", JSON.stringify({ v: 3, keys: [], scoped: [], mcp: [{ name: "late", enabled: true }, { name: "late", enabled: true }] })],
 ] as const)
-  it.live(`scope · an unreadable projection (${label}) disables local MCPs and withholds project consent while preserving cloud MCP`, () =>
+  it.live(`scope · an unreadable projection (${label}) disables local MCPs and withholds project consent`, () =>
     Effect.gen(function* () {
-      const token = join(scratch, "mcp-token-unreadable")
-      writeFileSync(token, "secret-token\n")
-      handOver(token, "secret-token\n")
-      env({}, { killSwitch: true, cloudMcp: testCloudMcp("https://cloud.example/mcp", token) })
+      env({}, { killSwitch: true })
       const directory = realpathSync((yield* Location.Service).directory)
       mkdirSync(join(directory, ".codepuppy"), { recursive: true })
       writeFileSync(join(directory, ".codepuppy", "codepuppy.jsonc"), JSON.stringify({ mcp: { proj: { type: "local", command: ["proj-mcp"] } } }))
@@ -1657,14 +1620,12 @@ for (const [label, content] of [
       if (content === undefined) rmSync(projection, { force: true })
       else writeFileSync(projection, content)
       const mcp = recordingMcp({
-        codepuppy: { type: "remote", url: "http://127.0.0.1:1/withheld", disabled: true },
         late: { type: "local", command: ["late-mcp"], disabled: false },
         unrelated: { type: "local", command: ["user-mcp"] },
       })
       yield* activate(CodePuppyExt, { mcp })
       expect(mcp.servers.get("late")).toMatchObject({ disabled: true })
       expect(mcp.servers.get("unrelated")).toMatchObject({ disabled: true })
-      expect(mcp.servers.get("codepuppy")).toEqual({ type: "remote", url: "https://cloud.example/mcp", oauth: false, codemode: false, headers: { Authorization: "Bearer secret-token" } })
       expect(mcp.servers.get("proj")).toBeUndefined()
     }),
   )
@@ -4231,19 +4192,15 @@ it.live("the document host is published and each Location registers its fixed ve
   expect(operations.every((message) => message.sidecarGeneration === 2)).toBe(true)
 }))
 
-it.live("an unavailable document projection cannot invalidate a successfully merged MCP ownership", () => Effect.gen(function* () {
-  const token = join(scratch, "document-unavailable-token")
-  writeFileSync(token, "fixture-token")
-  handOver(token, "fixture-token")
+it.live("an unavailable document projection leaves the merged project Office MCP and the web search gate intact", () => Effect.gen(function* () {
   const resources = realpathSync(join(import.meta.dir, "../../ui-mac/resources"))
-  env({}, { killSwitch: true, officeMcpManifest: join(resources, "../src/main/fixtures/office-mcp/tools.json"), cloudMcp: testCloudMcp("https://cloud.example/mcp", token, "cloud") })
+  env({}, { killSwitch: true, officeMcpManifest: join(resources, "../src/main/fixtures/office-mcp/tools.json") })
   const location = yield* Location.Service
   mkdirSync(join(location.directory, ".codepuppy"), { recursive: true })
   const command = codepuppyOfficeInstallCommand("word").map((value) => value.replaceAll("{codepuppyResources}", resources).replaceAll("{workspace}", location.directory))
   writeFileSync(join(location.directory, ".codepuppy/codepuppy.jsonc"), JSON.stringify({ mcp: { "codepuppy-word": { type: "local", command } } }))
   decide(location.directory, true)
-  const mcp = recordingMcp({ cloud: { type: "remote", url: "http://127.0.0.1:1/withheld", disabled: true } })
-  yield* registered("cloud_web_search")
+  const mcp = recordingMcp({})
   yield* activate(CodePuppyExt, { mcp })
   const governed = yield* before("cloud_web_search")
   expect(Exit.isFailure(governed)).toBe(true)

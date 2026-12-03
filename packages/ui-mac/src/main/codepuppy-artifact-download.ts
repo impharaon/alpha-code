@@ -23,6 +23,7 @@ import * as path from "node:path"
 import type { FileHandle } from "node:fs/promises"
 import { ARTIFACT_MAX_BYTES, validateArtifactDescriptor } from "../shared/cloud-artifact-descriptor"
 import { httpErrorCode } from "./platform-error-code"
+import { mainOutboundFetch } from "./main-outbound"
 
 export type ArtifactDownloadErrorCode =
   | "invalid-artifact" // 提供的 artifact 引用没有可用的 id/contentRef
@@ -105,6 +106,7 @@ export type ArtifactDownloadDeps = {
   token: string
   /** cloud API origin(descriptor.contentRef.url 是 server-relative,按此解析并强制同源)。 */
   base: string
+  /** 缺省 = main 的出网传输(main-outbound.ts,#1898 全路径代理继承);测试可注入。 */
   fetchImpl?: typeof fetch
   maxBytes?: number
   /** 悬挂检测(codepuppy-cloud-events 同款纪律):响应头等待 / 相邻 chunk 间隔超时 → loud network 错误,
@@ -466,7 +468,7 @@ export async function downloadArtifactToFile(
 ): Promise<ArtifactDownloadOutcome> {
   const maxBytes = deps.maxBytes ?? ARTIFACT_MAX_BYTES
   const idleMs = deps.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
-  const fetchImpl = deps.fetchImpl ?? fetch
+  const fetchImpl = deps.fetchImpl ?? mainOutboundFetch
   if (!path.isAbsolute(req.targetPath)) return { ok: false, error: "unsafe-path" }
   const norm = normalizeArtifactRef(req.artifact)
   if ("err" in norm) return norm.err

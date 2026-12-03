@@ -19,7 +19,7 @@ const GLOBAL_CONFIG_FILES = ["config.json", "opencode.json", "opencode.jsonc"]
  * `#1667`:OpenCode 2 里高层配置按名字**整条替换**低层的 MCP server(`packages/core/src/config/plugin/mcp.ts`:后加载的文档
  * `servers.set(name, server)` 覆盖前一个),v1 那种「只写一片 `enabled:false` 叶子、深合并进原定义」的写法在 2.x 被丢弃并出诊断
  * (`config/normalize.ts` 的 "omitted enabled-only legacy MCP entry")。所以要关掉一个 server,注入面写一条**完整而连不上**的
- * 中和条目:`disabled: true`,端点指向 127.0.0.1:1(与 kill-switch 下的 WITHHELD_CLOUD_MCP 同一手法)。
+ * 中和条目:`disabled: true`,端点指向 127.0.0.1:1(0.3.0 起 kill-switch 下中和云 MCP 用过同一手法,#1897 随云 MCP 一并退役)。
  */
 export const NEUTRALIZED_MCP_SERVER = {
   type: "remote" as const,
@@ -60,8 +60,8 @@ export function injectMcpDefaultDeny(
     )
     // #223 R6 Major:治理集只认「codepuppy.jsonc 里真有的」与「本轮注入面真放进去的」。以前这里写死
     // 一个 `"cloud"` 字面量,于是**不代付时**用户全局配置里一个叫 cloud 的第三方 server 被永久
-    // 当成治理来源、连 enabled:false 都不写 —— 名字不是治理凭据。代付两条分支下注入面都会把
-    // cloud 放进 injectedMcpNames(kill-switch 下放的是中和条目),治理语义因此不变。
+    // 当成治理来源、连 enabled:false 都不写 —— 名字不是治理凭据。(`#1897` 起注入面不再放云 MCP,
+    // 用户全局里叫 codepuppy / cloud 的条目与任何第三方条目一样按这条规则中和。)
     // `#1381`(`#1383` 基线 I1 / I3):codepuppy.jsonc 里的 `type:"remote"` 条目**也不是治理凭据** —— 那个文件在围栏的可写集里(W2),
     // 被围栏的引擎树自己写得了;远程 MCP 的记录自本票起住在 main 才写得了的真源(mcp-server-truth.ts),由注入面放进
     // injectedMcpNames。治理集因此 = codepuppy.jsonc 里的**非远程**条目 ∪ 本轮注入的名字;codepuppy.jsonc 里不在注入名单的远程条目

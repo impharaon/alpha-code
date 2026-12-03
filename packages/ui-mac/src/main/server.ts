@@ -47,7 +47,7 @@ import { resolveExtPluginPath } from "./codepuppy-ext-plugin"
 import { engineGlobalConfigDirectory, resolveEngineStoragePaths, standaloneOpenCodeConfigDirectory } from "./engine-paths"
 import { legacyCredentialImportRefusal } from "./engine-legacy-credentials"
 import { CHANNEL } from "./constants"
-import { getAuthIdentityTag } from "./codepuppy-auth"
+import { cloudAccessState, getAuthIdentityTag } from "./codepuppy-auth"
 import { noteRelayFailureSignal, preferredEndpoints, relayConfigured } from "./codepuppy-endpoints"
 import { installationMachineId } from "./artifact-service"
 import { tryGetCodePuppyEnvironment } from "./codepuppy-environment"
@@ -355,13 +355,19 @@ export function __resetIgnoredConfigProvidersLogForTests(): void {
 
 // `#1381`:放行集合的动态半场有两个成员 —— BYOK / 自定义节点(注入面的 provider 表)与用户自配的远程 MCP 服务器(真源
 // mcp-servers/<env>.json)。两份经同一个准入函数派生,并成**一次**整份替换;日志一句点名全部,出处标签区分(`mcp:<name>`)。
+/** sidecar 子进程树按 endpoint 放行的键:网页、平台模型代理与账户;`cloud`、`mcp` 不在内(#1897)。 */
+export const SIDECAR_ENDPOINT_KEYS: ReadonlySet<string> = new Set(["web", "platform", "account"])
+
 function refreshConfiguredEgressDestinations(userDataPath: string) {
   const selection = endpointRouteSelection()
   try {
     let mcpServers: ReturnType<typeof installedMcpDestinations> = []
     try { mcpServers = installedMcpDestinations(userDataPath) }
     catch (error) { getLogger()?.error("network egress: installed MCP destinations unavailable; remote MCP calls will be refused until ledger recovery", error) }
+    // #1897(ADR-055):云控制面(`cloud`)与云 MCP(`mcp`)只由主进程访问,sidecar 子进程树不再放行它们;按键排除,
+    // 与 `platform` 同主机时平台照常放行(计划风险 7)。
     const platform = (entries: Record<string, string>, prefix: string) => Object.entries(entries).flatMap(([key, url]) => {
+      if (!SIDECAR_ENDPOINT_KEYS.has(key)) return []
       const destination = egressDestinationFromBaseUrl(url, `${prefix}:${key}`)
       return destination ? [destination] : []
     })
@@ -979,7 +985,7 @@ export async function spawnLocalServer(
   let engineConfig: ReturnType<typeof writeEngineConfigForFork>
   try {
     const { normalizeEngineConfigDocument } = await import("virtual:opencode-server")
-    engineConfig = writeEngineConfigForFork(bootstrap, buildCredentialTable(bootstrap.paths.userData, credentialLog), normalizeEngineConfigDocument)
+    engineConfig = writeEngineConfigForFork(bootstrap, buildCredentialTable(bootstrap.paths.userData, credentialLog), normalizeEngineConfigDocument, cloudAccessState())
   } catch (error) {
     clearOfficialConnectorRuntime(runtimeGeneration)
     const message = serializeError(error).message

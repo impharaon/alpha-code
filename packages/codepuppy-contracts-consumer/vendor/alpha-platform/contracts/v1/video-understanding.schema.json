@@ -344,7 +344,7 @@
                 },
                 "artifact_id": {
                   "type": "string",
-                  "pattern": "^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$"
+                  "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
                 }
               },
               "required": [

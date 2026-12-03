@@ -90,6 +90,7 @@ import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
 import { packageSupportTierKey, packageComponentEntries, pluginInstallFailureKey, installedPackagePresentation, packageRetainedReasonKey, pluginSourceLabelKey } from "./ext-package-presentation"
 import { extIpc } from "./ext-ipc"
 import { PROJECT_HIDDEN_DIR } from "../../shared/project-hidden-dir"
+import { cloudAccessOfAuth } from "../../shared/cloud-native-bridge"
 import "./extension-hub.css"
 
 
@@ -310,37 +311,16 @@ export function ExtensionHub(props: {
     })
     return () => locatedRow() === key
   }
-  // 「人在平台上」——**身份轴**,不含凭证是否可用。只驱动**文案分支**,绝不单独放行能力。
-  const onPlatform = () => authState().status === "logged-in" && authState().mode === "platform"
-  // `#624`:平台凭证正在恢复。`platformStatus` 只在登录态出现(main/codepuppy-auth.ts deriveState),
-  // 故 `?? "ready"` 的缺席分支恒被 `onPlatform()` 先挡掉,与 codepuppy-composer.tsx:1110 同约定。
-  const cloudRecovering = () => onPlatform() && (authState().platformStatus ?? "ready") === "recovering"
-  // `#624`:**能力放行**判据 —— 恢复中 fail-close。此前只看 status+mode,recovering 照样放行。
+  // #1897(D-12,H2):云能力就绪只看 `CloudAccessState`(凭据与续期态),**与对话模型走平台还是自带密钥无关**;
+  // 判定与主进程同一个函数(shared `cloudAccessOfAuth`)。连接器行随桌面云 MCP 一并退役(owner U-05),云页的
+  // 条目与表单在这里取放行判据;某个云条目自己的可用态(`cloud_dispatch` 是否实例化)由主进程 hub-view 给出。
   //
-  // 为什么 fail-close(判断依据,退出条件 1 要求写下来而不是默默改掉):
-  //  ① `platformStatus:"recovering"` 的定义(preload/types.ts)就是「平台代理凭证**尚未**验证
-  //     可用」——app 自己已经不信这份凭证了。
-  //  ② 这个谓词放行的不是展示,是本渲染进程**权限最高**的两个动作:云派发(ADR-021 的代码
-  //     出境 + 平台计费)与 enableCloud。
-  //  ③ main **不会**替我们兜底:`getAccessToken`(codepuppy-auth.ts)只校验 token 的 purpose 声明、
-  //     不看有效期,`codepuppy-cloud-jobs.ts` 的 `authed()` 只判 token **在不在**。所以过期那一支里,
-  //     本谓词是「把 diff 发给平台」与用户之间的**唯一**一道闸 —— 放行的结果是代码先出境、
-  //     再收 401,而不是拦下来。
-  //  ④ 同一信号的其余**放行型**消费者早已 fail-close(codepuppy-composer.tsx:911/1110,以及同目录
-  //     下 composer 的模型链姊妹件里 loadSummary 的 recovering 短路 —— 那个模块名不写全,
-  //     REQ-090 的纯文本棘轮(takeover-adapter-coexistence.test.ts)按 token 计命中,
-  //     一句引用会被它记成「又一个挂载点」)。本谓词 2026-07-06 写成,`platformStatus` 2026-07-24 才
-  //     随 REQ-109/110 落地 —— 这是**契约落地前写的旧判据**漏了跟进,不是刻意豁免。
-  //  ⑤ fail-close 有界自证,不是死锁:auth-recovery.ts 不变量 A/B 保证 owner 持续重读到 ready。
-  //
-  // 接受的代价:`recovering` 有两支成因(凭证过期 / 续期未换血),后者 main 手上其实握着新
-  // token、派发本会成功,被一并拦下。renderer 收到的是**同一个** `recovering`,分辨不出来;
-  // 一对分辨不出的成因,安全方向是 fail-close。
-  //
-  // ⚠️ fail-close **不等于**复用未登录/BYOK 那套文案:此时用户确实已登录、确实在 platform 模式,
-  // 说「切换到平台模式」既是假话,按钮点下去还是 no-op。恢复中因此走自己的一支(见云 tab 门控条)。
-  const cloudReady = () => onPlatform() && !cloudRecovering()
-  const cloudLive = () => projectDir() || ext.store.mcp["codepuppy"]?.needsAuth ? ext.store.mcp["codepuppy"] : undefined
+  // `#624` 的 fail-close 理由仍然成立:`recovering` = 凭证尚未验证可用,而这个谓词放行的是云派发(ADR-021 的代码出境
+  // + 平台计费)与 enableCloud;main 的派发只判 token 在不在,不看有效期,所以恢复中必须先在这里拦下。恢复中的
+  // 文案走自己的一支(用户确实已登录,说「请登录」是假话)。
+  const cloudAccess = () => cloudAccessOfAuth(authState())
+  const cloudRecovering = () => cloudAccess() === "recovering"
+  const cloudReady = () => cloudAccess() === "ready"
   const [query, setQuery] = createSignal("")
   const [busy, setBusy] = createSignal<string | null>(null)
   // #395(Codex r9 B3):启停唯一处理器 —— 行内开关(row)与详情页开关共用,保证详情页不再绕过
@@ -2413,105 +2393,6 @@ export function ExtensionHub(props: {
     )
   }
 
-  // 平台云连接器(非目录条目,点开专属详情)。批准稿:已登录平台时在「已安装」组,否则在「Code Puppy 云」组首行,
-  // 动作是「登录」或「切换到平台模式」。
-  const CloudConnectorRow = () => {
-    let rowElement: HTMLDivElement | undefined
-    const located = locateRow(installedRowKey("mcp", "codepuppy"), () => rowElement)
-    return (
-      <div
-        ref={rowElement}
-        class="codepuppy-ext-kit"
-        data-clickable=""
-        data-cloud-connector=""
-        data-located={located() ? "" : undefined}
-        onClick={() => setDetail({ kind: "cloud-connector" })}
-      >
-        <span class="codepuppy-ext-kit-ic">云</span>
-        <div class="codepuppy-ext-kit-body">
-          <div class="codepuppy-ext-kit-ttl">
-            <b>{t("codepuppy.ext.cloudConnectorTitle")}</b>
-          </div>
-          <div class="codepuppy-ext-kit-desc">
-            {/* `#733`:云连接器是用户看这条状态的**主要**地方 —— `needs_auth` 在这里也必须说成「需要重新登录」并给出动作。
-                `#624`:恢复中不能说「需登录平台模式」—— 用户已登录。 */}
-            <span
-              class="codepuppy-ext-cloudst"
-              data-st={
-                cloudReady()
-                  ? cloudLive()?.needsAuth
-                    ? "idle"
-                    : cloudLive()?.connected
-                      ? "on"
-                      : "idle"
-                  : cloudRecovering()
-                    ? "idle"
-                    : "off"
-              }
-            >
-              {cloudReady()
-                ? cloudLive()?.needsAuth
-                  ? t("codepuppy.ext.mcpNeedsAuth")
-                  : cloudLive()?.connected
-                    ? t("codepuppy.ext.cloudConnConnected")
-                    : t("codepuppy.ext.cloudConnDisconnected")
-                : cloudRecovering()
-                  ? t("codepuppy.ext.cloudConnRecovering")
-                  : t("codepuppy.ext.cloudConnNeedLogin")}
-            </span>
-          </div>
-        </div>
-        {/* server 名取**引擎报回来的那个**(`InstalledState.name`),不在 renderer 再写一遍字面量。 */}
-        <Show
-          when={cloudReady()}
-          fallback={
-            // `#624`:恢复中的用户**已登录、已在 platform 模式** —— 不给「登录 / 切换」(点下去是 no-op)。
-            <Show when={!cloudRecovering()}>
-              <Show
-                when={authState().status !== "logged-in"}
-                fallback={
-                  <button
-                    class="codepuppy-ext-add"
-                    data-variant="primary"
-                    onClick={(ev) => {
-                      ev.stopPropagation()
-                      void window.api.auth.setMode("platform")
-                    }}
-                  >
-                    {t("codepuppy.ext.cloudSwitchMode")}
-                  </button>
-                }
-              >
-                <button
-                  class="codepuppy-ext-add"
-                  data-variant="primary"
-                  onClick={(ev) => {
-                    ev.stopPropagation()
-                    void window.api.auth.start()
-                  }}
-                >
-                  {t("codepuppy.ext.cloudLoginCta")}
-                </button>
-              </Show>
-            </Show>
-          }
-        >
-          <Show
-            when={cloudLive()?.needsAuth}
-            fallback={
-              <MoreMenu
-                id="cloud-connector"
-                items={[{ key: "settings", label: t("codepuppy.ext.rowSetup"), onSelect: () => setDetail({ kind: "cloud-connector" }) }]}
-              />
-            }
-          >
-            <McpNeedsAuthAction name={cloudLive()!.name} />
-          </Show>
-        </Show>
-      </div>
-    )
-  }
-
   // ── 页 ───────────────────────────────────────────────────────────────────────────────────
   const currentTab = () => TABS.find((x) => x.key === section()) ?? TABS[0]!
   const installedPage = createMemo(() => installedFor(section()))
@@ -2523,7 +2404,6 @@ export function ExtensionHub(props: {
     )
   })
   const factorySkillNames = createMemo(() => ext.factorySkills().filter((name) => matchesAgent({ name })))
-  const cloudConnectorMatches = () => matchesAgent({ name: t("codepuppy.ext.cloudConnectorTitle") })
   // 「添加 ▾」(批准稿 `#hub-add`,取代「导入」页签):每一项打开的都是原来那个导入窗口,窗口本身不改。
   const addItems = (): MoreMenuItem[] => [
     { key: "folder", label: t("codepuppy.ext.importFolder"), disabled: importBusy(), onSelect: () => void runImportFolder() },
@@ -2689,7 +2569,6 @@ export function ExtensionHub(props: {
                     onUninstall={(r) => void onUninstall(r)}
                     onOpenEntry={(e) => openEntryDetail(e)}
                     cloudReady={cloudReady}
-                    cloudLive={cloudLive}
                     cloudRecovering={cloudRecovering}
                     onLogin={authState().status !== "logged-in" ? () => void window.api.auth.start() : undefined}
                     governance={governance}
@@ -2735,14 +2614,11 @@ export function ExtensionHub(props: {
                   <Show when={runtimePlugins.error()}><p role="alert" class="codepuppy-ext-import-err">无法读取运行代码插件的状态，请重新打开定制中心。</p></Show>
                   <For each={runtimePlugins.rows().filter(item => !orderedPackages().some(pack => pack.packageId === item.packageId && (pack.effect?.projectPathHash ?? "") === item.scopeKey) && (!query().trim() || item.name.toLowerCase().includes(query().trim().toLowerCase())))}>{item => <RuntimePluginRow item={item} changed={refreshRuntimePlugins} />}</For>
                   <Skeleton />
-                  <Show when={(cloudReady() && cloudConnectorMatches() ? 1 : 0) + orderedPackages().length + installedPage().global.length + nativeGlobal().length > 0}>
+                  <Show when={orderedPackages().length + installedPage().global.length + nativeGlobal().length > 0}>
                   <InstalledGroup
-                    count={(cloudReady() && cloudConnectorMatches() ? 1 : 0) + orderedPackages().length + installedPage().global.length + nativeGlobal().length}
+                    count={orderedPackages().length + installedPage().global.length + nativeGlobal().length}
                   >
                     <div class="codepuppy-ext-grid" data-group="installed">
-                      <Show when={cloudReady() && cloudConnectorMatches()}>
-                        <CloudConnectorRow />
-                      </Show>
                       <For each={orderedPackages()}>{(pack) => <InstalledPackageRow pack={pack} />}</For>
                       <For each={installedPage().global}>{(row) => <InstalledRow row={row} />}</For>
                       <For each={nativeGlobal()}>{(row) => <NativeRow row={row} />}</For>
@@ -2756,7 +2632,6 @@ export function ExtensionHub(props: {
                       ext.store.ready &&
                       !searching() &&
                       !packagesUnreadable() &&
-                      !cloudReady() &&
                       runtimePlugins.rows().length === 0 &&
                       orderedPackages().length === 0 &&
                       installedPage().global.length === 0 &&
@@ -2783,7 +2658,7 @@ export function ExtensionHub(props: {
                   </Show>
                   {/* Code Puppy 云(原「云能力」页):灰显 ≠ 隐藏 —— 未登录 / 自带 Key 时可浏览,启用与发送被门控。 */}
                   <Show
-                    when={(!cloudReady() && cloudConnectorMatches()) || browsableCloud().length > 0 || browsableCloudPackages().length > 0}
+                    when={browsableCloud().length > 0 || browsableCloudPackages().length > 0}
                   >
                     <Group
                       id="cloud"
@@ -2801,9 +2676,6 @@ export function ExtensionHub(props: {
                       }
                     >
                       <div class="codepuppy-ext-grid" data-group="cloud">
-                        <Show when={!cloudReady() && cloudConnectorMatches()}>
-                          <CloudConnectorRow />
-                        </Show>
                         <For each={browsableCloud()}>{(e) => <EntryRow e={e} dim={!cloudReady()} />}</For>
                         <For each={browsableCloudPackages()}>{(view) => <PackageRow view={view} dim={!cloudReady()} />}</For>
                       </div>
@@ -2819,7 +2691,6 @@ export function ExtensionHub(props: {
                       installedPage().global.length === 0 &&
                       installedPage().project.length === 0 &&
                       orderedPackages().length === 0 &&
-                      !cloudConnectorMatches() &&
                       connectorGroups().length === 0 &&
                       browsablePackages().length === 0 &&
                       browsableCloud().length === 0 &&

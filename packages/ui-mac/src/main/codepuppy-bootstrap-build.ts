@@ -16,8 +16,6 @@ import {
   type EngineStoragePaths,
 } from "@opencode/util/codepuppy-bootstrap"
 import type { LauncherEnvironment } from "@opencode/util/codepuppy-connector-launch"
-import { materializeCloudMcpConfig } from "./cloud-sidecar-config"
-import { CLOUD_MCP_SERVER_NAME } from "./cloud-web-search"
 import { secretFileRef } from "./codepuppy-secret-files"
 import { engineDesktopToggles } from "./engine-server-options"
 import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
@@ -97,14 +95,11 @@ export function buildCodePuppyBootstrap(input: CodePuppyBootstrapInput): CodePup
   const escapeHatch = env.CODEPUPPY_JSONC_TRUTH_DISABLE === "1" || env.CODEPUPPY_LEGACY_INSTALL_ROOT === "1"
   // 空串同未设(今天 codepuppy-models.ts / 注入都按真值判这两个地址)
   const modelProxyBaseURL = credentialFree("CODEPUPPY_BASE_URL", env.CODEPUPPY_BASE_URL, input.log)
-  const cloudMcpUrl = credentialFree("CODEPUPPY_CLOUD_MCP_URL", env.CODEPUPPY_CLOUD_MCP_URL, input.log)
   const selection = input.endpointRoute ?? endpointRouteSelection()
   const routeRef = selection.routeMode === "relay" ? endpointRouteRef(selection) : undefined
   const directModelProxyBaseURL =
     selection.routeMode === "relay" ? `${selection.direct.platform}${CODEPUPPY_PATHS.modelProxy}` : undefined
-  const directUrl = selection.routeMode === "relay" ? selection.direct.mcp : undefined
   const alternateModel = routeRef && modelProxyBaseURL && modelProxyBaseURL !== directModelProxyBaseURL
-  const alternateCloud = routeRef && cloudMcpUrl && cloudMcpUrl !== directUrl
   return parseCodePuppyBootstrap({
     v: CODEPUPPY_BOOTSTRAP_VERSION,
     purpose: input.purpose,
@@ -135,23 +130,11 @@ export function buildCodePuppyBootstrap(input: CodePuppyBootstrapInput): CodePup
       // REQ-236 `#1562`:平台模型请求的凭据只从这份文件现读(ext 的请求钩子);文档里只有引用
       credentialRef: secretFileRef(input.userDataPath, "CODEPUPPY_API_KEY"),
       ...(modelProxyBaseURL ? { modelProxyBaseURL } : {}),
-      ...(alternateModel ? { directModelProxyBaseURL, routeRef } : alternateCloud ? { routeRef } : {}),
+      ...(alternateModel ? { directModelProxyBaseURL, routeRef } : {}),
       // 空串就是没导出
       ...(env.CODEPUPPY_DEFAULT_MODEL ? { defaultModelOverride: env.CODEPUPPY_DEFAULT_MODEL } : {}),
     },
-    // R8:云 MCP 定义在 main 用同一个工厂算;定义恒带 {file:} 引用(是否代付仍由 sidecar 注入按密钥文件在场性判)
-    ...(cloudMcpUrl
-      ? {
-          cloudMcp: {
-            name: CLOUD_MCP_SERVER_NAME,
-            definition: materializeCloudMcpConfig(
-              cloudMcpUrl,
-              secretFileRef(input.userDataPath, "CODEPUPPY_MCP_TOKEN"),
-            ),
-            ...(alternateCloud ? { directUrl } : {}),
-          },
-        }
-      : {}),
+    // #1897(ADR-055):不再写 `cloudMcp` —— 桌面云能力是 ext 的原生工具,由主进程执行;util 的该可选字段保留(上游 core 读它),这里不写。
     // ADR-009 B2 的能力总闸(两条腿的拒绝判决都等于它)
     webSearch: { killSwitch: on(env.CODEPUPPY_WEBSEARCH_DISABLE) },
     skills: { factoryDirs: [...input.factorySkillDirs] },

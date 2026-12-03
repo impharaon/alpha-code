@@ -1,7 +1,6 @@
 export { createComponent, createSignal, createRoot } from "solid-js"
 export { render } from "solid-js/web"
 export { UploadConsentDialog } from "./upload-consent-dialog"
-export { CloudDispatchBox } from "./cloud-dispatch-box"
 export { ExtensionDetail, InstalledPackageDetail } from "./extension-detail"
 export { CloudFormBox } from "./cloud-form-box"
 export { resetAuthRecoveryForTests } from "../auth-recovery"

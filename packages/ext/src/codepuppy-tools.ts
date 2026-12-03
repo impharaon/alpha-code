@@ -11,13 +11,16 @@ import type { Info as ToolInfo } from "@opencode/plugin/promise/tool"
 import { documentToolForLocation } from "./document-register"
 import { cloudAccessState } from "./cloud-access"
 import { TOOL_TEXT } from "./context-injection"
+import type { HubBridge } from "./hub-bridge"
 import type { ReloadScheduler } from "./reload-scheduler"
 
 export function createCodePuppyTools(input: {
   context: Pick<Plugin.Context, "location" | "mcp">
   reloads: Pick<ReloadScheduler, "request">
+  /** #1897:登录态与云工具是否可用,读 main 推来的就绪态(cloud-access.ts)。 */
+  bridge: Pick<HubBridge, "available" | "cloudAccess" | "refreshCloudAccess">
 }): ToolInfo[] {
-  const { context, reloads } = input
+  const { context, reloads, bridge } = input
   const directory = context.location.directory
   return [
     documentToolForLocation(context.location),
@@ -68,17 +71,14 @@ export function createCodePuppyTools(input: {
       input: { type: "object", properties: {}, additionalProperties: false },
       options: { codemode: false },
       async execute() {
-        const access = cloudAccessState()
-        const servers = await context.mcp
-          .list()
-          .then((response) => response.data)
-          .catch(() => undefined)
-        const cloud = servers?.find((server) => server.name === "codepuppy")
+        // 先向 main 现取一次(推送是变化时才来),取不到就用最后一次推送。
+        if (bridge.available) await bridge.refreshCloudAccess().catch(() => undefined)
+        const access = cloudAccessState(bridge)
         return {
           content: JSON.stringify({
-            logged_in: access.state === "ready",
+            logged_in: access.state !== "logged-out",
             state: access.state,
-            cloud_tools_enabled: cloud?.status.status === "connected",
+            cloud_tools_enabled: access.state === "ready",
             login_hint: access.loginHint,
           }),
           metadata: {},

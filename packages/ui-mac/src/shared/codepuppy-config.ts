@@ -45,8 +45,6 @@ export const CODEPUPPY_PATHS = {
   models: "/v1/models",
   /** platform: BYOK preset catalog(`#1556`,ByokCatalogV2;从不带凭据,结构上无法按账户收窄)。 */
   byokCatalog: "/v1/byok-catalog",
-  /** cloud: MCP facade → CODEPUPPY_CLOUD_MCP_URL (on the `cloud` worker, NOT the model gateway). */
-  mcpGateway: "/mcp",
   /** cloud: unified cloud jobs API (ADR-016) → dispatch POST, status GET {cloudJobs}/{id}, SSE {cloudJobs}/{id}/events, list {cloudJobs}/{id}/artifacts. */
   cloudJobs: "/v1/cloud/jobs",
   /** cloud: authenticated artifact content download → {cloudArtifacts}/{artifactId}/content. */

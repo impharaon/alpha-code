@@ -10,6 +10,7 @@ import {
   NEW_LAYOUT_SEEDED_KEY,
   CUSTOM_AGENTS_SEEDED_KEY,
   CLOUD_PENDING_RUNS_KEY,
+  CLOUD_AWAITING_ADMISSION_KEY,
   WSL_SERVERS_KEY,
 } from "./store-keys"
 import { layoutPaths } from "./user-data-layout"
@@ -21,6 +22,7 @@ const APP_KEYS: Record<string, string> = {
   [NEW_LAYOUT_SEEDED_KEY]: "newLayoutSeeded",
   [CUSTOM_AGENTS_SEEDED_KEY]: "customAgentsSeeded",
   [CLOUD_PENDING_RUNS_KEY]: "cloudPendingRuns",
+  [CLOUD_AWAITING_ADMISSION_KEY]: "cloudAwaitingAdmission",
 }
 
 // Keep the IPC/store names; only the owning document and field change.

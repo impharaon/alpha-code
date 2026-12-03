@@ -2,8 +2,8 @@
 //
 // 机制(本文件把它在真路径上复现出来):renderer 直连引擎源(I8:main 只在 onBeforeSendHeaders 里补口令),Chromium 对同一个
 // http 源最多同时开 6 条连接(alpha-code#1554 在同一 Electron 上实测:SSE 流计入,第 7 个请求排队到有连接空出来为止)。
-// 冻结界面与 renderer 自己的订阅方各开一条 `GET /global/event`(冻结 app server-sdk、侧栏 use-projects、cloud-run-watcher、
-// background-problem-watcher,打开过定制中心后再加 use-extensions —— 一共 5 个);适配器若给每个订阅方各开一条 2.x 的
+// 冻结界面与 renderer 自己的订阅方各开一条 `GET /global/event`(冻结 app server-sdk、侧栏 use-projects、
+// background-problem-watcher,打开过定制中心后再加 use-extensions —— 一共 4 个;#1897 起没有 cloud-run-watcher);适配器若给每个订阅方各开一条 2.x 的
 // `/api/event`,再给每次审批回复另开一条等 `permission.replied`,那第 6 条连接被回复自己的事件窗口占住,回复接下来的
 // 短请求(重读待审、发回复)永远排不上 —— 回复发不出去,窗口也就永远不关。
 //
@@ -40,7 +40,6 @@ const BOUND_MS = 5_000
 const SUBSCRIBERS = [
   "codepuppy-app/src/context/server-sdk.tsx",
   "ui-mac/src/renderer/sidebar/use-projects.ts",
-  "ui-mac/src/renderer/codepuppy-ui/cloud-run-watcher.tsx",
   "ui-mac/src/renderer/codepuppy-ui/background-problem-watcher.tsx",
   "ui-mac/src/renderer/extensions/use-extensions.ts",
 ] as const

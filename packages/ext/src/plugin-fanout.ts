@@ -52,7 +52,7 @@ type ToolDomainLike = { transform(callback: (editor: ToolEditorLike) => void): P
 /**
  * 工具的有效名(工具表上的名字),与上游 `effectiveName`(`packages/core/src/tool/runtime.ts`)逐字同义:
  * `[^a-zA-Z0-9_-]` → `_`,有 namespace 时前缀 `<namespace 里 . 换 _>_`。插件拿不到上游的函数,拼法在这里写一份,
- * 漂移由 plugin-fanout.test.ts 拿**真的** `effectiveName` 钉住(与 cloud-websearch-kill.ts 的 mcpEngineToolId 同一纪律)。
+ * 漂移由 plugin-fanout.test.ts 拿**真的** `effectiveName` 钉住(与 policy/identity.ts 的 mcpEffectiveName 同一纪律)。
  */
 export function effectiveToolName(tool: ToolLike): string {
   const name = tool.name.replace(/[^a-zA-Z0-9_-]/g, "_")

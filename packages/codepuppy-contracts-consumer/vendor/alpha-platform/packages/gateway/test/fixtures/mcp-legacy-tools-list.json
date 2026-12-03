@@ -1,7 +1,7 @@
 [
   {
     "name": "dispatch",
-    "description": "Dispatch a versioned cloud job (CloudJobRequestV1 envelope; HTTP and MCP admit the identical schema).\nautonomy=\"pipeline\" requires kind + input. Available kinds, each followed by the fields it accepts inside \"input\":\nkind \"video-understanding\" (input fields below go inside \"input\"):\n  - input.schema_version = VideoUnderstandingV1 schema_version=1; requires HTTP binary upload\n  - input.question = question about the uploaded video, required\n  - input.model = VideoModelKey; omitted uses the platform default\n  - input.source_range = original source range with start_ms/end_ms, integer milliseconds\nkind \"image-generation\" (input fields below go inside \"input\"):\n  - input.prompt = Required description, 1–4000 characters; OpenAI gpt-image-2.5-flare, medium, one 1024×1024 PNG; actual text/image tokens billed, US$0.30 hold; delivery failure may still incur cost\nkind \"research\" (input fields below go inside \"input\"):\n  - input.question = the question to research (required)\n  - input.search = search backend: \"tavily\" or \"brave\" use the platform web-search vendor; anything else falls back to the model's native web search\nkind \"code-review\" (input fields below go inside \"input\"):\n  - input.diff = unified diff to review (takes precedence over `code`)\n  - input.code = source to review when no diff is given\nkind \"docs\" (input fields below go inside \"input\"):\n  - input.code = source to document\n  - input.type = document type, e.g. \"readme\" (default) or \"api\"\nkind \"data-analysis\" (input fields below go inside \"input\"):\n  - input.csv = CSV text to analyse (alias: `data`)\n  - input.data = alias of `csv`\n  - input.question = what to find out (alias: `task`); defaults to a general summary\n  - input.task = alias of `question`\nkind \"bugfix\" (input fields below go inside \"input\"):\n  - input.files = map of path to file content the fix applies to\n  - input.error = the failure or requirement to fix (alias: `task`)\n  - input.task = alias of `error`\n  - input.testCmd = shell command run in the sandbox after the patch is applied\nkind \"migration\" (input fields below go inside \"input\"):\n  - input.files = map of path to file content to migrate\n  - input.goal = the migration or refactor goal (alias: `task`)\n  - input.task = alias of `goal`\nkind must be exactly one of the quoted names above; any other value is rejected before dispatch with an error listing every valid kind. Input fields not listed for the chosen kind are ignored.\nautonomy=\"bounded-agent\" requires objective + capabilities, a free-form string array in which {code_exec, file_mutation} route the job to the sandboxed tier.\nEnvelopes mixing or missing the fields of the chosen autonomy are rejected with code \"envelope_invalid\".",
+    "description": "Dispatch a versioned cloud job (CloudJobRequestV1 envelope; HTTP and MCP admit the identical schema).\nautonomy=\"pipeline\" requires kind + input. Available kinds, each followed by the fields it accepts inside \"input\":\nkind \"video-understanding\" (input fields below go inside \"input\"):\n  - input.schema_version = VideoUnderstandingV1 schema_version=1; requires HTTP binary upload\n  - input.question = question about the uploaded video, required\n  - input.model = VideoModelKey; omitted uses the platform default\n  - input.source_range = original source range with start_ms/end_ms, integer milliseconds\nkind \"research\" (input fields below go inside \"input\"):\n  - input.question = the question to research (required)\n  - input.search = search backend: \"tavily\" or \"brave\" use the platform web-search vendor; anything else falls back to the model's native web search\nkind \"code-review\" (input fields below go inside \"input\"):\n  - input.diff = unified diff to review (takes precedence over `code`)\n  - input.code = source to review when no diff is given\nkind \"docs\" (input fields below go inside \"input\"):\n  - input.code = source to document\n  - input.type = document type, e.g. \"readme\" (default) or \"api\"\nkind \"data-analysis\" (input fields below go inside \"input\"):\n  - input.csv = CSV text to analyse (alias: `data`)\n  - input.data = alias of `csv`\n  - input.question = what to find out (alias: `task`); defaults to a general summary\n  - input.task = alias of `question`\nkind \"bugfix\" (input fields below go inside \"input\"):\n  - input.files = map of path to file content the fix applies to\n  - input.error = the failure or requirement to fix (alias: `task`)\n  - input.task = alias of `error`\n  - input.testCmd = shell command run in the sandbox after the patch is applied\nkind \"migration\" (input fields below go inside \"input\"):\n  - input.files = map of path to file content to migrate\n  - input.goal = the migration or refactor goal (alias: `task`)\n  - input.task = alias of `goal`\nkind must be exactly one of the quoted names above; any other value is rejected before dispatch with an error listing every valid kind. Input fields not listed for the chosen kind are ignored.\nautonomy=\"bounded-agent\" requires objective + capabilities, a free-form string array in which {code_exec, file_mutation} route the job to the sandboxed tier.\nEnvelopes mixing or missing the fields of the chosen autonomy are rejected with code \"envelope_invalid\".",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -24,7 +24,6 @@
           "type": "string",
           "enum": [
             "video-understanding",
-            "image-generation",
             "research",
             "code-review",
             "docs",
@@ -337,7 +336,7 @@
               },
               "id": {
                 "type": "string",
-                "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+                "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
               },
               "source": {
                 "type": "string",
@@ -393,14 +392,14 @@
               },
               "primaryId": {
                 "type": "string",
-                "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+                "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
               },
               "previewIds": {
                 "maxItems": 256,
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+                  "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
                 }
               },
               "contentRef": {
@@ -549,6 +548,56 @@
                     },
                     "required": [
                       "producer"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "producer": {
+                        "type": "string",
+                        "const": "tool"
+                      },
+                      "tool": {
+                        "type": "string",
+                        "enum": [
+                          "image_generate"
+                        ]
+                      },
+                      "kind": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "step": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "createdAt": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "turn": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "originLocator": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024
+                      },
+                      "generationSummary": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "producer",
+                      "tool"
                     ],
                     "additionalProperties": false
                   }
@@ -740,7 +789,7 @@
               },
               "id": {
                 "type": "string",
-                "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+                "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
               },
               "source": {
                 "type": "string",
@@ -796,14 +845,14 @@
               },
               "primaryId": {
                 "type": "string",
-                "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+                "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
               },
               "previewIds": {
                 "maxItems": 256,
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+                  "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
                 }
               },
               "contentRef": {
@@ -952,6 +1001,56 @@
                     },
                     "required": [
                       "producer"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "producer": {
+                        "type": "string",
+                        "const": "tool"
+                      },
+                      "tool": {
+                        "type": "string",
+                        "enum": [
+                          "image_generate"
+                        ]
+                      },
+                      "kind": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "step": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "createdAt": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "turn": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "originLocator": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024
+                      },
+                      "generationSummary": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "producer",
+                      "tool"
                     ],
                     "additionalProperties": false
                   }
@@ -1059,7 +1158,7 @@
               },
               "id": {
                 "type": "string",
-                "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+                "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
               },
               "source": {
                 "type": "string",
@@ -1115,14 +1214,14 @@
               },
               "primaryId": {
                 "type": "string",
-                "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+                "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
               },
               "previewIds": {
                 "maxItems": 256,
                 "type": "array",
                 "items": {
                   "type": "string",
-                  "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+                  "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
                 }
               },
               "contentRef": {
@@ -1271,6 +1370,56 @@
                     },
                     "required": [
                       "producer"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "producer": {
+                        "type": "string",
+                        "const": "tool"
+                      },
+                      "tool": {
+                        "type": "string",
+                        "enum": [
+                          "image_generate"
+                        ]
+                      },
+                      "kind": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "step": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "createdAt": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "turn": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "originLocator": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024
+                      },
+                      "generationSummary": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "producer",
+                      "tool"
                     ],
                     "additionalProperties": false
                   }
@@ -2013,8 +2162,379 @@
     }
   },
   {
+    "name": "image_generate",
+    "description": "Generate one 1024×1024 PNG synchronously. Actual text/image tokens billed with a US$0.30 hold. Returns metadata, SHA-256 and an authenticated contentRef; download the PNG with artifact.read authorization.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        }
+      },
+      "required": [
+        "prompt"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "const": "openai"
+        },
+        "model": {
+          "type": "string",
+          "const": "gpt-image-2.5-flare"
+        },
+        "width": {
+          "type": "number",
+          "const": 1024
+        },
+        "height": {
+          "type": "number",
+          "const": 1024
+        },
+        "image_count": {
+          "type": "number",
+          "const": 1
+        },
+        "reservation_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "artifacts": {
+          "minItems": 1,
+          "maxItems": 1,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "schemaVersion": {
+                "type": "number",
+                "const": 1
+              },
+              "id": {
+                "type": "string",
+                "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
+              },
+              "source": {
+                "type": "string",
+                "enum": [
+                  "cloud",
+                  "workspace",
+                  "local",
+                  "message",
+                  "automation"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              },
+              "size": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "claimedMime": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+              },
+              "detectedMime": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "trust": {
+                "type": "string",
+                "enum": [
+                  "sandboxed",
+                  "platform",
+                  "external",
+                  "unverified"
+                ]
+              },
+              "role": {
+                "type": "string",
+                "enum": [
+                  "primary",
+                  "preview",
+                  "log",
+                  "intermediate"
+                ]
+              },
+              "primaryId": {
+                "type": "string",
+                "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
+              },
+              "previewIds": {
+                "maxItems": 256,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
+                }
+              },
+              "contentRef": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "http-stream"
+                  },
+                  "url": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2048,
+                    "pattern": "^\\/v1\\/cloud\\/artifacts\\/[^/]+\\/content$"
+                  },
+                  "auth": {
+                    "type": "string",
+                    "const": "bearer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "url",
+                  "auth"
+                ],
+                "additionalProperties": false
+              },
+              "verification": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "verified",
+                      "unverified",
+                      "pending",
+                      "mismatch"
+                    ]
+                  },
+                  "detector": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "verifiedAt": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  }
+                },
+                "required": [
+                  "status"
+                ],
+                "additionalProperties": false
+              },
+              "provenance": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "producer": {
+                        "type": "string",
+                        "enum": [
+                          "pipeline",
+                          "bounded-agent"
+                        ]
+                      },
+                      "jobId": {
+                        "type": "string",
+                        "pattern": "^job_[a-z0-9_]{4,64}$"
+                      },
+                      "kind": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "step": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "createdAt": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "turn": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "originLocator": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024
+                      },
+                      "generationSummary": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "producer",
+                      "jobId"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "producer": {
+                        "type": "string",
+                        "const": "desktop"
+                      },
+                      "kind": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "step": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "createdAt": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "turn": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "originLocator": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024
+                      },
+                      "generationSummary": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "producer"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "producer": {
+                        "type": "string",
+                        "const": "tool"
+                      },
+                      "tool": {
+                        "type": "string",
+                        "enum": [
+                          "image_generate"
+                        ]
+                      },
+                      "kind": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "step": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "createdAt": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64
+                      },
+                      "turn": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "originLocator": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024
+                      },
+                      "generationSummary": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256
+                      }
+                    },
+                    "required": [
+                      "producer",
+                      "tool"
+                    ],
+                    "additionalProperties": false
+                  }
+                ]
+              }
+            },
+            "required": [
+              "schemaVersion",
+              "id",
+              "source",
+              "name",
+              "trust",
+              "role",
+              "contentRef",
+              "verification",
+              "provenance"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "provider",
+        "model",
+        "width",
+        "height",
+        "image_count",
+        "reservation_id",
+        "input_tokens",
+        "output_tokens",
+        "artifacts"
+      ],
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
     "name": "account_status",
-    "description": "Free, read-only account check (never charged). Returns your membership allowance windows, wallet balance and available amount, and whether wallet overflow (pay from wallet after the allowance runs out) is on. Pass task (one of: video-understanding, image-generation, research, code-review, docs, data-analysis, bugfix, migration, bounded-agent:openai_agents, bounded-agent:claude_code) to also get, for that task's FIRST billed step only: the amount it would reserve, whether it would be admitted right now (with the same refusal code dispatch would return), and a price estimate — or an explicit \"cannot estimate\" when the step is billed on actual usage. It does not promise the whole task is affordable. bounded-agent:claude_code has no reservable first step (its first model call is sized inside the sandbox), so only the account-level admission is reported. format (docx | xlsx | pptx) is accepted but unused by active tasks.",
+    "description": "Free, read-only account check (never charged). Returns your membership allowance windows, wallet balance and available amount, and whether wallet overflow (pay from wallet after the allowance runs out) is on. Pass task (one of: image_generate, video-understanding, research, code-review, docs, data-analysis, bugfix, migration, bounded-agent:openai_agents, bounded-agent:claude_code) to also get, for that task's FIRST billed step only: the amount it would reserve, whether it would be admitted right now (with the same refusal code dispatch would return), and a price estimate — or an explicit \"cannot estimate\" when the step is billed on actual usage. It does not promise the whole task is affordable. bounded-agent:claude_code has no reservable first step (its first model call is sized inside the sandbox), so only the account-level admission is reported. format (docx | xlsx | pptx) is accepted but unused by active tasks.",
     "inputSchema": {
       "type": "object",
       "properties": {

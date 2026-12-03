@@ -2,8 +2,8 @@
 //
 // composer 把 PDF / Word / Excel / PPT 存进会话实例目录的隐藏目录后,ext 给每个暂存附件写一句模型唯一看到的附件文字,
 // 登记在 context-injection.ts(sink=attachment-block):
-//   · 读取工具可用(或状态读不到)⇒ 叫模型调本机读取工具:工具 id = mcpEngineToolId(第一方 Office 服务名, 远端工具名)
-//     (与 cloud-contract-hook 同一推导纪律),path = attachmentAbsolutePath(插件实例目录, metadata.path)—— renderer 判
+//   · 读取工具可用(或状态读不到)⇒ 叫模型调本机读取工具:工具 id = mcpEffectiveName(第一方 Office 服务名, 远端工具名)
+//     (与策略身份同一推导纪律),path = attachmentAbsolutePath(插件实例目录, metadata.path)—— renderer 判
 //     「已读取」用的是同一个函数;
 //   · 读取工具没装 / 停用 / 启动失败 ⇒ 叫模型如实告诉用户读不到以及原因。
 // 宿主不自己调读取工具(插件 API 没有受支持的执行接缝,方案 §1.5),所以「读到没有」只由会话里的真实工具调用判定。
@@ -20,7 +20,7 @@ import {
   type StagedAttachmentMeta,
 } from "../../ui-mac/src/shared/attachment-path"
 import { ATTACHMENT_METADATA_KEY, stagedAttachmentOf } from "../../ui-mac/src/shared/attachment-path"
-import { mcpEngineToolId } from "./cloud-websearch-kill"
+import { mcpEffectiveName } from "./policy/identity"
 import { MEDIA_METADATA_KEY, VIDEO_MCP_NAME, mediaAttachmentOf, type MediaAttachment } from "../../ui-mac/src/shared/media-attachment"
 import { MEDIA_ATTACHMENT_PART_NAME, STAGED_ATTACHMENT_PART_NAME } from "./staged-attachment-part"
 import { MEDIA_READ_ID, MEDIA_UNAVAILABLE_ID, ATTACHMENT_READ_ID, attachmentUnavailableId, renderTemplate, renderWrapper } from "./context-injection"
@@ -34,7 +34,7 @@ export function attachmentInstruction(meta: StagedAttachmentMeta, directory: str
   if (status === "failed" || status === "needs_auth" || status === "needs_client_registration")
     return renderTemplate(attachmentUnavailableId("failed"), { name: path.posix.basename(meta.path) })
   return renderWrapper(ATTACHMENT_READ_ID, {
-    label: mcpEngineToolId(server, ATTACHMENT_READ_TOOL[meta.reader]),
+    label: mcpEffectiveName(server, ATTACHMENT_READ_TOOL[meta.reader]),
     body: attachmentAbsolutePath(directory, meta.path),
   })
 }
@@ -57,7 +57,7 @@ export function stagedAttachmentOfText(text: string): StagedAttachmentMeta | und
 export function mediaInstruction(meta: MediaAttachment, services: Readonly<Record<string, unknown>> | undefined): string {
   const status = services ? (services[VIDEO_MCP_NAME] as { status?: unknown } | undefined)?.status ?? "absent" : undefined
   return renderWrapper(status !== undefined && status !== "connected" && status !== "pending" ? MEDIA_UNAVAILABLE_ID : MEDIA_READ_ID, {
-    label: `${mcpEngineToolId(VIDEO_MCP_NAME, "info")} / ${mcpEngineToolId(VIDEO_MCP_NAME, "transcript")}`,
+    label: `${mcpEffectiveName(VIDEO_MCP_NAME, "info")} / ${mcpEffectiveName(VIDEO_MCP_NAME, "transcript")}`,
     body: JSON.stringify({ kind: "path", path: meta.path }),
   })
 }

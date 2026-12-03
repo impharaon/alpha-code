@@ -124,6 +124,31 @@
               "effect": "ask"
             },
             {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_hub_search",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_hub_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_access",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:codepuppy-cloud:cloud_account_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:codepuppy-cloud:cloud_status",
+              "effect": "allow"
+            },
+            {
               "action": "read",
               "resource": "*",
               "effect": "allow"
@@ -140,11 +165,6 @@
             },
             {
               "action": "grep",
-              "resource": "*",
-              "effect": "allow"
-            },
-            {
-              "action": "list",
               "resource": "*",
               "effect": "allow"
             },
@@ -217,11 +237,6 @@
               "effect": "allow"
             },
             {
-              "action": "list",
-              "resource": "*",
-              "effect": "allow"
-            },
-            {
               "action": "webfetch",
               "resource": "*",
               "effect": "allow"
@@ -282,6 +297,21 @@
               "effect": "allow"
             },
             {
+              "action": "plugin:*:codepuppy_access",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "plugin:codepuppy-cloud:cloud_account_status",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "plugin:codepuppy-cloud:cloud_status",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
               "action": "tool-policy-default",
               "resource": "plugin:*:codepuppy_hub_search",
               "effect": "allow"
@@ -289,6 +319,113 @@
             {
               "action": "tool-policy-default",
               "resource": "plugin:*:codepuppy_hub_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_access",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:codepuppy-cloud:cloud_account_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:codepuppy-cloud:cloud_status",
+              "effect": "allow"
+            }
+          ]
+        },
+        "codepuppy-unsandboxed": {
+          "description": "全部批准（无沙盒）：本次会话的交互式命令和文件操作直接执行，保留失控循环保护与密钥输出遮盖。",
+          "hidden": true,
+          "mode": "primary",
+          "permissions": [
+            {
+              "action": "tool-policy-default",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_hub_search",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_hub_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_access",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:codepuppy-cloud:cloud_account_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:codepuppy-cloud:cloud_status",
+              "effect": "allow"
+            },
+            {
+              "action": "external_directory",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "read",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "question",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "plan_enter",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "websearch",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "doom_loop",
+              "resource": "*",
+              "effect": "ask"
+            },
+            {
+              "action": "plugin:*:codepuppy_hub_search",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "plugin:*:codepuppy_hub_status",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "plugin:*:codepuppy_access",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "plugin:codepuppy-cloud:cloud_account_status",
+              "resource": "*",
+              "effect": "allow"
+            },
+            {
+              "action": "plugin:codepuppy-cloud:cloud_status",
+              "resource": "*",
               "effect": "allow"
             }
           ]
@@ -311,6 +448,21 @@
             {
               "action": "tool-policy-default",
               "resource": "plugin:*:codepuppy_hub_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_access",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:codepuppy-cloud:cloud_account_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:codepuppy-cloud:cloud_status",
               "effect": "allow"
             },
             {
@@ -367,6 +519,31 @@
               "effect": "ask"
             },
             {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_hub_search",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_hub_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:*:codepuppy_access",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:codepuppy-cloud:cloud_account_status",
+              "effect": "allow"
+            },
+            {
+              "action": "tool-policy-default",
+              "resource": "plugin:codepuppy-cloud:cloud_status",
+              "effect": "allow"
+            },
+            {
               "action": "read",
               "resource": "*",
               "effect": "allow"
@@ -383,11 +560,6 @@
             },
             {
               "action": "grep",
-              "resource": "*",
-              "effect": "allow"
-            },
-            {
-              "action": "list",
               "resource": "*",
               "effect": "allow"
             },
@@ -572,81 +744,6 @@
               "effect": "deny"
             }
           ]
-        },
-        "codepuppy-unsandboxed": {
-          "description": "全部批准（无沙盒）：本次会话的交互式命令和文件操作直接执行，保留失控循环保护与密钥输出遮盖。",
-          "hidden": true,
-          "mode": "primary",
-          "permissions": [
-            {
-              "action": "tool-policy-default",
-              "resource": "*",
-              "effect": "allow"
-            },
-            {
-              "action": "tool-policy-default",
-              "resource": "plugin:*:codepuppy_hub_search",
-              "effect": "allow"
-            },
-            {
-              "action": "tool-policy-default",
-              "resource": "plugin:*:codepuppy_hub_status",
-              "effect": "allow"
-            },
-            {
-              "action": "external_directory",
-              "resource": "*",
-              "effect": "allow"
-            },
-            {
-              "action": "read",
-              "resource": "*",
-              "effect": "allow"
-            },
-            {
-              "action": "question",
-              "resource": "*",
-              "effect": "allow"
-            },
-            {
-              "action": "plan_enter",
-              "resource": "*",
-              "effect": "allow"
-            },
-            {
-              "action": "websearch",
-              "resource": "*",
-              "effect": "allow"
-            },
-            {
-              "action": "doom_loop",
-              "resource": "*",
-              "effect": "ask"
-            },
-            {
-              "action": "plugin:*:codepuppy_hub_search",
-              "resource": "*",
-              "effect": "allow"
-            },
-            {
-              "action": "plugin:*:codepuppy_hub_status",
-              "resource": "*",
-              "effect": "allow"
-            }
-          ]
-        }
-      },
-      "mcp": {
-        "servers": {
-          "codepuppy": {
-            "type": "remote",
-            "url": "http://<cloud>/mcp",
-            "headers": {
-              "Authorization": "Bearer {file:<root>/parity-userdata/credentials/secrets/CODEPUPPY_MCP_TOKEN}"
-            },
-            "oauth": false,
-            "codemode": false
-          }
         }
       }
     },
@@ -705,8 +802,7 @@
     },
     "secretFiles": [
       "CODEPUPPY_API_KEY",
-      "CODEPUPPY_CLOUD_TOKEN",
-      "CODEPUPPY_MCP_TOKEN"
+      "CODEPUPPY_CLOUD_TOKEN"
     ]
   },
   "engine": {
@@ -715,7 +811,7 @@
       "codepuppy",
       "codepuppy-internal-catalog-ready"
     ],
-    "cloudMcp": "connected",
+    "cloudMcp": null,
     "policyAccount": "acct:956e32ff805bb1629e105844f28d706c92b10334fbafa917a275e81b6fd70c48",
     "proxiedFailure": {
       "via": "egress-proxy",
@@ -725,9 +821,6 @@
   "credentials": {
     "model": [
       "Bearer sk-cp-parity"
-    ],
-    "cloud": [
-      "Bearer synthetic-mcp-parity"
     ]
   }
 }

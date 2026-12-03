@@ -29,6 +29,12 @@ export const STRICT_CLOSED_CONTRACTS = [
   "CatalogTrustV1",
   "CatalogChannelMetadataV1",
   "CatalogSnapshotV1",
+  // #1897: produced by the desktop's native cloud tools, validated before sending.
+  "WebSearchRequestV1",
+  "WebFetchRequestV1",
+  "VisionRequestV1",
+  "DecideRequestV1",
+  "ImageGenerationInputV1",
 ] as const satisfies readonly ContractName[]
 
 export const POSTEL_READ_CONTRACTS = [
@@ -47,6 +53,7 @@ export const POSTEL_READ_CONTRACTS = [
   "WebFetchResultV1",
   "VisionResultV1",
   "DecideResultV1",
+  "ImageGenerationResultV1",
   "VideoModelsV1",
   "VideoUnderstandingResultV1",
   "VideoJobResultV1",

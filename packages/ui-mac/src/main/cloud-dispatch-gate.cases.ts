@@ -137,7 +137,7 @@ const accepted = (kind: string): CloudDispatchResult => ({
 // ── 退出条件① —— 桌面自己发起的作业在新门下不被 400 ────────────────────────────────────
 test("桌面「派发本项目 diff」发出的信封被平台收下,而不是撞上诚实门", async () => {
   wire.length = 0
-  // cloud-dispatch-box.tsx runLegacyDiff 真实构造的形状(pipeline + budget + network:restricted)。
+  // cloud-form-box.tsx 的 runLegacyDiff(原 cloud-dispatch-box.tsx,`#1897` 并入)真实构造的形状(pipeline + budget + network:restricted)。
   const envelope: CloudJobEnvelope = {
     autonomy: "pipeline",
     kind: "code-review",

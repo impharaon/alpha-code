@@ -48,20 +48,38 @@ import { credentialLayout, readCredentialTable } from "./codepuppy-secret-files"
 // **不按字面收窄成「只看本地腿」的理由**:那一臂会**少报** —— 云工具明明在模型手里而提示不说,
 // 等于把同一个缺陷翻到另一面;而且它会让 `+websearch+cloudDispatch` 这个 identity 形状在
 // keyless=0 时不可达,打红 config 咽喉那条「形状集合 == 登记簿变体集合」的双向锁。
+//
+// **`#1897`(ADR-055,ADR-005 第 0、1 层,AC-09)**:桌面云 MCP 退役后,云能力是 ext 自己注册的 10 个原生 `cloud_*`。
+// 本文件因此多守两件事,都只读生产写出来的东西:
+//   · **A1 工具对齐**:名单取 ext 真注册的工具表(真 `CodePuppyExt.setup` 之后驱动它的 `tool.transform`,
+//     即 `createCodePuppyTools` + `createHubTools` + `createCloudTools` + 识图 / 视频两件),与 `TOOL_TEXT` 的键逐一对应;
+//     名单若取 `TOOL_TEXT` 的键,一个写了说明却没注册的工具看不出来。撤掉 plugin.ts 的原生注册即红。
+//     身份文件里「云工具就绪」那一行列出的名单 == 工具表里在场的原生云工具减去本轮被拒的(kill-switch 下的 `cloud_web_search`)。
+//   · **A2 文字与权限键**:生产写出的身份文件、`TOOL_TEXT`、注入的 2.x 规则(顶层与各 agent)、随包种子里每份第一方
+//     `SKILL.md` 都不得出现 `RETIRED_MODEL_IDENTIFIERS`(云 MCP 时代的模型可见名)与 `RETIRED_PERMISSION_KEYS`(作为规则动作或技能里的键);
+//     且这四层(身份文件 / `TOOL_TEXT` / 技能正文 / 回流句)点名的每个 `cloud_*` / `codepuppy_*` 都必须在 A1 那张真工具表里。
+// 云那一行看的是主进程的云能力就绪态(`cloudAccessState()`),与平台 / 自带密钥无关;本文件按 main 的调用把它作为 fork 前的输入传入。
 
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
+import { CLOUD_NATIVE_TOOLS, RETIRED_MODEL_IDENTIFIERS, RETIRED_PERMISSION_KEYS } from "@opencode/schema/codepuppy-cloud-tools"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import CodePuppyExt from "../../../ext/src/plugin"
+import { CLOUD_RUN_RETURN_TEMPLATE, TOOL_TEXT } from "../../../ext/src/context-injection"
 import { buildCodePuppyIdentity } from "./codepuppy-identity"
 import { injectCodePuppyConfig } from "./codepuppy-config-injection"
 import { secretFilePath } from "./codepuppy-secret-files"
-import { CLOUD_MCP_SERVER_NAME, CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID } from "./cloud-web-search"
+import { CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID } from "./cloud-web-search"
+import { readPreinstallSeed, seedPackageFiles } from "./first-party-seed"
 import { publishMainBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { handOverCredentials } from "../../test-component/credential-table"
 
+type CloudAccess = "ready" | "recovering" | "logged-out"
+
 // 注入读到的 env 输入 + 它自己写出的 env 输出:逐个快照/清空/还原(与同目录两个注入测试同一份清单)。
+// `CODEPUPPY_CLOUD_MCP_URL` 留在清单里:登录态夹具照旧种上它(旧版本登录留下的值),用来证明它不再让云 MCP 回来。
 const MANAGED = [
   "CODEPUPPY_JSONC_TRUTH_DISABLE",
   "CODEPUPPY_LEGACY_INSTALL_ROOT",
@@ -80,9 +98,6 @@ const MANAGED = [
   "CODEPUPPY_READONLY_DISABLE",
   "CODEPUPPY_WEBSEARCH_DISABLE",
   "CODEPUPPY_CLOUD_MCP_URL",
-  "CODEPUPPY_CLOUD_MCP_ARM",
-  "CODEPUPPY_CLOUD_MCP_DEF",
-  "CODEPUPPY_CLOUD_MCP_SERVER",
   "CODEPUPPY_BASE_URL",
   "CODEPUPPY_DEFAULT_MODEL",
   "OPENCODE_ENABLE_EXA",
@@ -125,35 +140,81 @@ const plantSecret = (varName: string, value: string) => {
   fs.writeFileSync(file, value, { mode: 0o600 })
 }
 
-// 提示里那两行**从生产取**,不抄措辞:用「打开某个能力前后的差集」把行本身解出来。
+// 提示里的能力行**从生产取**,不抄措辞:用「打开某个能力前后的差集」把行本身解出来。
 // 抄一份字面量 = 第二份真源,改了文案这道闸会静默失明。
-const lineAddedBy = (caps: { websearch?: boolean; cloudDispatch?: boolean }) => {
-  const base = buildCodePuppyIdentity({}).split("\n")
-  const added = buildCodePuppyIdentity(caps)
-    .split("\n")
-    .filter((l) => l.trim().startsWith("- ") && !base.includes(l))
-  return added
-}
-const WEBSEARCH_LINE = lineAddedBy({ websearch: true })[0]
-const CLOUD_DISPATCH_LINE = lineAddedBy({ cloudDispatch: true })[0]
+const capLines = (text: string) => text.split("\n").filter((l) => l.trim().startsWith("- "))
+const BASE_LINES = capLines(buildCodePuppyIdentity({}))
+const addedTo = (text: string, base: readonly string[]) => capLines(text).filter((l) => !base.includes(l))
+const WEBSEARCH_LINE = addedTo(buildCodePuppyIdentity({ websearch: true }), BASE_LINES)[0]!
+/** 云能力就绪时那一行:列出调用方给的名单(名单就是它的入参,所以按名单取)。 */
+const cloudReadyLine = (tools: readonly string[]) => addedTo(buildCodePuppyIdentity({ cloudReady: true }, tools), BASE_LINES)[0]!
+/** 未就绪时那一行:基底里有、一旦就绪就消失的那一行。 */
+const CLOUD_NOT_READY_LINE = BASE_LINES.filter((l) => !capLines(buildCodePuppyIdentity({ cloudReady: true }, ["cloud_status"])).includes(l))[0]!
 
 type Cfg = Record<string, any>
 
 type Rule = { action: string; resource: string; effect: string }
 type Injected = ReturnType<typeof injectCodePuppyConfig>
 
-/** 注入一次;产物是结果里的 `config.content`(`#1667` 起不再写进环境变量)。`#1698` G2:平台 / 云地址与 kill-switch 由 main 的
- *  构建器从它的环境(这里就是 process.env)写进启动文档,sidecar 在注入前发布 —— 每次注入前照此发布一份。 */
-const inject = (): Injected =>
+/**
+ * 注入一次;产物是结果里的 `config.content`(`#1667` 起不再写进环境变量)。`#1698` G2:平台地址与 kill-switch 由 main 的
+ * 构建器从它的环境(这里就是 process.env)写进启动文档,sidecar 在注入前发布 —— 每次注入前照此发布一份。
+ * `access` 是 main 在 fork 前传给 `writeEngineConfigForFork` 的云能力就绪态(server.ts 的 `cloudAccessState()`)。
+ */
+const inject = (access: CloudAccess): Injected =>
   silently(() => {
     publishMainBootstrap({ userData })
-    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: userData }).tables), normalizeEngineConfigDocument)
+    writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: userData }).tables), normalizeEngineConfigDocument, access)
     handOverCredentials(userData) // SPEC-stored-credentials-fence:sidecar 在注入之前发布主进程交来的整表(T1)
     return injectCodePuppyConfig(userData, undefined, "stable", codepuppyBootstrap().paths.userConfig ?? null)
   })
 
-/** 一次真注入之后,生产写出来的两样东西。 */
-function observe(result: Injected) {
+/**
+ * ext 真注册的工具表:真 `CodePuppyExt.setup`,再用一个按 2.x 工具编辑器契约记账的编辑器驱动它登记的 `tool.transform`
+ * (plugin.ts 的 P8:`createCodePuppyTools` + `createHubTools` + `createCloudTools` + 识图 + 视频理解)。返回名字 → 交给模型的说明。
+ * 记账的 Context 与 ext 的 `plugin-host.harness.ts` 的 `recordingContext` 同形(那份带上游测试目录,不进 ui-mac)。
+ */
+async function registeredTools(directory: string): Promise<Map<string, string>> {
+  const transforms: Record<string, Array<(editor: never) => void>> = {}
+  const domain = (name: string) =>
+    new Proxy(
+      {},
+      {
+        get: (_target, method: string) => {
+          if (name === "event" && method === "subscribe")
+            return () => ({
+              [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}), return: async () => ({ done: true, value: undefined }) }),
+            })
+          return async (...args: unknown[]) => {
+            if (method === "transform") (transforms[name] ??= []).push(args[0] as never)
+            if (method === "list") return name === "tool" ? [] : name === "session" ? { data: [], cursor: {} } : { data: [] }
+            return { dispose: async () => {} }
+          }
+        },
+      },
+    )
+  const context = new Proxy(
+    { location: { directory, project: { id: "global", directory, canonical: directory } } },
+    { get: (target, key: string) => (key in target ? (target as Record<string, unknown>)[key] : domain(key)) },
+  )
+  await silentlyAsync(() => CodePuppyExt.setup(context as never))
+  const tools = new Map<string, { id: string; description: string }>()
+  for (const transform of transforms.tool ?? [])
+    transform({
+      add: (tool: { name: string; description: string }) => void tools.set(tool.name, { ...tool, id: tool.name }),
+      list: () => [...tools.values()],
+      get: (id: string) => tools.get(id),
+      update: (id: string, fn: (entry: { id: string; description: string }) => void) => {
+        const entry = tools.get(id)
+        if (entry) fn(entry)
+      },
+      remove: (id: string) => void tools.delete(id),
+    } as never)
+  return new Map([...tools].map(([name, tool]) => [name, tool.description]))
+}
+
+/** 一次真注入之后,生产写出来的几样东西。 */
+function observe(result: Injected, access: CloudAccess) {
   const config: Cfg = JSON.parse(result.config.content)
   const identityFile = (config.instructions as string[]).find((f) => f.endsWith("codepuppy-identity.md"))!
   const identity = fs.readFileSync(identityFile, "utf8")
@@ -162,33 +223,37 @@ function observe(result: Injected) {
   // 末条是 deny 就摘掉;agent 级规则排在全局之后,所以任一层的判决是 deny 都等于「模型看不到」。
   const deniedIn = (rules: Rule[] | undefined, toolId: string) =>
     rules?.findLast((rule) => rule.action === toolId || rule.action === "*")?.effect === "deny"
+  const agents = Object.values((config.agents as Record<string, Cfg | undefined> | undefined) ?? {})
   const denied = (toolId: string) => {
     const top = deniedIn(config.permissions as Rule[] | undefined, toolId)
-    const agents = Object.values((config.agents as Record<string, Cfg | undefined> | undefined) ?? {})
     const anyAgent = agents.some((a) => deniedIn(a?.permissions as Rule[] | undefined, toolId))
     return { top, anyAgent, either: top || anyAgent }
   }
   const localDeny = denied(LOCAL_WEB_SEARCH_TOOL_ID)
   const cloudDeny = denied(CLOUD_WEB_SEARCH_TOOL_ID)
-  const cloudServer = (config.mcp as Cfg | undefined)?.servers?.[CLOUD_MCP_SERVER_NAME] as Cfg | undefined
+  // 原生云工具恒注册(A1 钉住);这一轮在场 = 没被规则摘掉。云调用要成,还要主进程的就绪态。
+  const cloudToolsPresent = CLOUD_NATIVE_TOOLS.filter((name) => !denied(name).either)
+  const rules = [...((config.permissions as Rule[] | undefined) ?? []), ...agents.flatMap((a) => (a?.permissions as Rule[] | undefined) ?? [])]
 
   return {
     config,
     identity,
+    rules,
     promptClaimsWebSearch: identity.includes(WEBSEARCH_LINE),
-    promptClaimsCloudDispatch: identity.includes(CLOUD_DISPATCH_LINE),
+    promptListsCloudTools: (tools: readonly string[]) => identity.includes(cloudReadyLine(tools)),
+    promptSaysCloudNotReady: identity.includes(CLOUD_NOT_READY_LINE),
     // 2.x 的 `websearch` 是内置工具,ext 默认选 exa 供应商(plugin.ts 的 DEFAULT_WEBSEARCH_PROVIDER),不看 keyless flag。
     localWebSearchPresent: !localDeny.either,
-    // 2.x `Mcp.RemoteConfig`:启用态不写 `disabled`,停用态是 `disabled:true`(cloud-sidecar-config.ts)。
-    cloudWebSearchPresent: !cloudDeny.either && cloudServer !== undefined && cloudServer.disabled !== true,
+    cloudWebSearchPresent: !cloudDeny.either && access === "ready",
+    cloudToolsPresent,
     localDeny,
     cloudDeny,
-    cloudServer,
+    cloudMcpServer: (config.mcp as Cfg | undefined)?.servers?.codepuppy as Cfg | undefined,
   }
 }
 
 const givenLoggedOut = () => {
-  // 登出/BYOK:`CODEPUPPY_CLOUD_MCP_URL` 由登录时的 applyAuthEnv 写入,登出态它不在;也没有 mcp_access 凭证。
+  // 登出/BYOK:自带密钥,没有平台凭据。
   plantSecret("DEEPSEEK_API_KEY", "sk-byok-parity")
   process.env.CODEPUPPY_BASE_URL = "https://gateway.example.invalid/v1"
   process.env.CODEPUPPY_DEFAULT_MODEL = "deepseek/deepseek-chat"
@@ -196,7 +261,7 @@ const givenLoggedOut = () => {
 const givenLoggedIn = () => {
   givenLoggedOut()
   plantSecret("CODEPUPPY_API_KEY", "sk-platform-parity")
-  plantSecret("CODEPUPPY_MCP_TOKEN", "mcp-access-parity")
+  // 旧版本登录留下的云 MCP 地址:#1897 起它不再让 `codepuppy` MCP server 回来。
   process.env.CODEPUPPY_CLOUD_MCP_URL = "https://cloud.example/mcp"
 }
 
@@ -215,73 +280,96 @@ const silently = <T,>(run: () => T): T => {
     console.log = log
   }
 }
+const silentlyAsync = async <T,>(run: () => Promise<T>): Promise<T> => {
+  const error = console.error
+  const log = console.log
+  console.error = () => {}
+  console.log = () => {}
+  try {
+    return await run()
+  } finally {
+    console.error = error
+    console.log = log
+  }
+}
 
-describe("S4:系统提示里的「能搜网」与模型工具表的在场性,在四种账户态下逐一相符", () => {
-  test("先证明判官不瞎:两行都解得出来、互不相同、且开关翻面时真的进出正文", () => {
-    expect(lineAddedBy({ websearch: true })).toHaveLength(1)
-    expect(lineAddedBy({ cloudDispatch: true })).toHaveLength(1)
+describe("S4:系统提示里的「能搜网」与「云工具」与模型工具表的在场性,在各账户态下逐一相符", () => {
+  test("先证明判官不瞎:各能力行都解得出来、互不相同、且开关翻面时真的进出正文", () => {
+    expect(addedTo(buildCodePuppyIdentity({ websearch: true }), BASE_LINES)).toHaveLength(1)
     expect(WEBSEARCH_LINE).toContain("Web search")
-    expect(WEBSEARCH_LINE).not.toBe(CLOUD_DISPATCH_LINE)
+    expect(CLOUD_NOT_READY_LINE).toContain("codepuppy_access")
+    expect(cloudReadyLine(["cloud_status"])).not.toBe(CLOUD_NOT_READY_LINE)
+    expect(cloudReadyLine(["cloud_status"])).not.toBe(cloudReadyLine(["cloud_status", "cloud_dispatch"]))
     expect(buildCodePuppyIdentity({ websearch: true })).toContain(WEBSEARCH_LINE)
     expect(buildCodePuppyIdentity({ websearch: false })).not.toContain(WEBSEARCH_LINE)
-    expect(buildCodePuppyIdentity({ cloudDispatch: true })).not.toContain(WEBSEARCH_LINE)
+    expect(buildCodePuppyIdentity({ cloudReady: true }, ["cloud_status"])).not.toContain(WEBSEARCH_LINE)
+    expect(buildCodePuppyIdentity({ cloudReady: true }, ["cloud_status"])).not.toContain(CLOUD_NOT_READY_LINE)
   })
 
   for (const keyless of KEYLESS_ARMS) {
     describe(`OPENCODE_ENABLE_EXA=${keyless}`, () => {
-      test("① 登出 / BYOK:本地腿在场(2.x 不随 keyless),云腿整条不在;提示与工具表相符", () => {
+      test("① 登出 / BYOK:本地腿在场(2.x 不随 keyless),云工具未就绪;提示与工具表相符", () => {
         givenLoggedOut()
         process.env.OPENCODE_ENABLE_EXA = keyless
 
-        const o = observe(inject())
+        const o = observe(inject("logged-out"), "logged-out")
 
         // 真闸:登出态一个 deny 都不写(不误伤登出兜底)
         expect(o.localDeny.either).toBe(false)
         expect(o.cloudDeny.either).toBe(false)
-        // 云腿整条不在:没有 URL ⇒ 连 server 定义都不写
-        expect(o.cloudServer).toBeUndefined()
+        expect(o.cloudMcpServer).toBeUndefined()
         expect(o.cloudWebSearchPresent).toBe(false)
         expect(o.localWebSearchPresent).toBe(true)
         // 相符
         expect(o.promptClaimsWebSearch).toBe(o.localWebSearchPresent || o.cloudWebSearchPresent)
         expect(o.promptClaimsWebSearch).toBe(true)
-        expect(o.promptClaimsCloudDispatch).toBe(false)
+        expect(o.promptSaysCloudNotReady).toBe(true)
+        expect(o.promptListsCloudTools(o.cloudToolsPresent)).toBe(false)
       })
 
-      test("② 登录(有额度):两条腿都在场(#1411 之后),提示与工具表相符", () => {
+      test("② 登录(有额度):两条搜网腿都在场,提示逐个列出工具表里在场的原生云工具;云 MCP 不回来", () => {
         givenLoggedIn()
         process.env.OPENCODE_ENABLE_EXA = keyless
 
-        const o = observe(inject())
+        const o = observe(inject("ready"), "ready")
 
-        // 云腿这一半 CODE-1 一个字不改(基线 §二 落地方向 2)
-        expect(o.cloudServer).toBeDefined()
-        expect(o.cloudServer?.disabled).toBeUndefined()
+        expect(o.cloudMcpServer).toBeUndefined()
         expect(o.cloudDeny.either).toBe(false)
         expect(o.cloudWebSearchPresent).toBe(true)
-        // 本地腿:`#1411`(PR `#1442`)之后代付态**一个 local deny 都不产生**,所以它只随 keyless
-        // 走。生产会走到的那一臂是 keyless="1"(main 的 applyWebSearchSovereignty 在非 kill-switch
-        // 分支 `OPENCODE_ENABLE_EXA ??= "1"`)⇒ 两条腿同时在模型工具表里 = ADR-046 目标态表格第二行。
-        // 这一条在 `#1411` 之前是红的(那时代付即 deny),不是一条迎合现状的期望值。
+        // 本地腿:`#1411`(PR `#1442`)之后代付态一个 local deny 都不产生 ⇒ 两条腿同时在模型工具表里 = ADR-046 目标态表格第二行。
         expect(o.localDeny.top).toBe(false)
         expect(o.localDeny.anyAgent).toBe(false)
         expect(o.localWebSearchPresent).toBe(true)
         // 相符
         expect(o.promptClaimsWebSearch).toBe(o.localWebSearchPresent || o.cloudWebSearchPresent)
         expect(o.promptClaimsWebSearch).toBe(true)
-        expect(o.promptClaimsCloudDispatch).toBe(true)
+        expect(o.cloudToolsPresent).toEqual([...CLOUD_NATIVE_TOOLS])
+        expect(o.promptListsCloudTools(o.cloudToolsPresent)).toBe(true)
+        expect(o.promptSaysCloudNotReady).toBe(false)
+      })
+
+      test("②′ 登录但凭据在续期:工具表不变,提示只说云工具存在、先调 codepuppy_access", () => {
+        givenLoggedIn()
+        process.env.OPENCODE_ENABLE_EXA = keyless
+
+        const o = observe(inject("recovering"), "recovering")
+
+        expect(o.cloudToolsPresent).toEqual([...CLOUD_NATIVE_TOOLS])
+        expect(o.promptSaysCloudNotReady).toBe(true)
+        expect(o.promptListsCloudTools(o.cloudToolsPresent)).toBe(false)
+        expect(o.promptClaimsWebSearch).toBe(o.localWebSearchPresent || o.cloudWebSearchPresent)
       })
 
       test("③ 登录(无额度):额度信号进不了桌面 ⇒ 注入产物与有额度态逐字相同,提示不多说也不少说", () => {
         givenLoggedIn()
         process.env.OPENCODE_ENABLE_EXA = keyless
-        const withQuota = observe(inject())
+        const withQuota = observe(inject("ready"), "ready")
 
         // 重跑一次,唯一的差别是环境里多了「这个账户没钱了」的信号。
         process.env.CODEPUPPY_ACCOUNT_BALANCE_FEN = "0"
         process.env.CODEPUPPY_ACCOUNT_PLAN_STATUS = "expired"
         try {
-          const noQuota = observe(inject())
+          const noQuota = observe(inject("ready"), "ready")
 
           // 桌面对额度结构性失明:同一组桌面输入 ⇒ 同一份产物。基线 §二否决 A —— 桌面持有额度判据
           // 会造出第二个权威,而且必然过期(fork 时算、整个会话恒定,充值也不会变)。
@@ -290,7 +378,7 @@ describe("S4:系统提示里的「能搜网」与模型工具表的在场性,在
           expect(noQuota.config.permissions).toEqual(withQuota.config.permissions)
           expect(noQuota.config.agents).toEqual(withQuota.config.agents)
           expect(noQuota.config.mcp).toEqual(withQuota.config.mcp)
-          // 而且仍然相符:拒绝发生在调用那一刻(gateway 的 402),不是在工具表里
+          // 而且仍然相符:拒绝发生在调用那一刻(gateway 的 402 → CloudToolFailureV1,next = cloud_account_status),不是在工具表里
           expect(noQuota.cloudWebSearchPresent).toBe(true)
           expect(noQuota.promptClaimsWebSearch).toBe(noQuota.localWebSearchPresent || noQuota.cloudWebSearchPresent)
         } finally {
@@ -299,22 +387,25 @@ describe("S4:系统提示里的「能搜网」与模型工具表的在场性,在
         }
       })
 
-      test("④ kill-switch:两条腿都不在场,提示里那一行必须消失", () => {
+      test("④ kill-switch:两条搜网腿都不在场,「能搜网」那一行消失;云工具名单里没有 cloud_web_search,其余照列", () => {
         givenLoggedIn()
         process.env.OPENCODE_ENABLE_EXA = keyless
         process.env.CODEPUPPY_WEBSEARCH_DISABLE = "1"
 
-        const o = observe(inject())
+        const o = observe(inject("ready"), "ready")
 
-        // kill-switch 半场逐字保留(基线 §三 S3):两个工具 id 都被钉 deny,云 server 是中和条目
+        // kill-switch 半场逐字保留(ADR-046 D3):两个工具 id 都被钉 deny
         expect(o.localDeny.top).toBe(true)
         expect(o.localDeny.anyAgent).toBe(true)
         expect(o.cloudDeny.top).toBe(true)
         expect(o.cloudDeny.anyAgent).toBe(true)
-        expect(o.cloudServer?.disabled).toBe(true)
+        expect(o.cloudMcpServer).toBeUndefined()
         expect(o.localWebSearchPresent).toBe(false)
         expect(o.cloudWebSearchPresent).toBe(false)
         expect(o.promptClaimsWebSearch).toBe(false)
+        expect(o.cloudToolsPresent).toEqual(CLOUD_NATIVE_TOOLS.filter((name) => name !== CLOUD_WEB_SEARCH_TOOL_ID))
+        expect(o.promptListsCloudTools(o.cloudToolsPresent)).toBe(true)
+        expect(o.promptListsCloudTools(CLOUD_NATIVE_TOOLS)).toBe(false)
       })
     })
   }
@@ -336,7 +427,8 @@ describe("S4:系统提示里的「能搜网」与模型工具表的在场性,在
         arrange()
         process.env.OPENCODE_ENABLE_EXA = keyless
 
-        const o = observe(inject())
+        const access: CloudAccess = label === "登出" ? "logged-out" : "ready"
+        const o = observe(inject(access), access)
         const truth = o.localWebSearchPresent || o.cloudWebSearchPresent
         // 生产(已修)必须与真相一致
         expect(o.promptClaimsWebSearch, `${label}/keyless=${keyless}`).toBe(truth)
@@ -347,5 +439,139 @@ describe("S4:系统提示里的「能搜网」与模型工具表的在场性,在
 
     // 2.x 上 keyless flag 无读者:登出 / keyless=0 那格工具其实在,假判据说没有;kill-switch / keyless=1 那格反过来。
     expect(mismatches).toEqual(["登出/keyless=0", "kill-switch/keyless=1"])
+  })
+})
+
+// ── A1 / A2(`#1897`,AC-09)──────────────────────────────────────────────────────
+
+const IDENTIFIER = (name: string) => new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])`)
+/** 模型可见文字里出现的退役名(云 MCP 时代的模型函数名)。 */
+const retiredNamesIn = (text: string) => RETIRED_MODEL_IDENTIFIERS.filter((name) => IDENTIFIER(name).test(text))
+/** 技能正文里以「键」出现的退役权限键(YAML `bash:` / JSON `"bash":`);正文里的普通英文词不算。 */
+const retiredKeysIn = (text: string) =>
+  RETIRED_PERMISSION_KEYS.filter((key) => new RegExp(`(^|\\n)\\s*["']?${key}["']?\\s*:`).test(text))
+/** 2.x 规则里以动作出现的退役权限键或退役名。 */
+const retiredActionsIn = (rules: readonly Rule[]) =>
+  rules.map((rule) => rule.action).filter((action) => (RETIRED_PERMISSION_KEYS as readonly string[]).includes(action) || (RETIRED_MODEL_IDENTIFIERS as readonly string[]).includes(action))
+
+/** 模型可见文字里点名的工具(`cloud_*` / `codepuppy_*`)。 */
+const TOOL_REFERENCE = /(?<![A-Za-z0-9_])(?:cloud|codepuppy)_[a-z0-9_]+/g
+/**
+ * 形同工具名、但逐条核实过不是工具的写法(按上下文去掉,不按名字放行 —— 同一个名字被写成「调用它」仍会被点名):
+ *   · `from codepuppy_office import` —— Office 技能让脚本导入的 Python 模块(office-excel.test.ts 真导入它);
+ *     它不是配置键、不是环境变量,也不是模型可调的工具。
+ */
+const NOT_TOOL_FORMS: readonly RegExp[] = [/from codepuppy_office import/g]
+const toolReferencesIn = (text: string) => [
+  ...new Set([...NOT_TOOL_FORMS.reduce((rest, form) => rest.replace(form, ""), text).matchAll(TOOL_REFERENCE)].map((match) => match[0])),
+]
+
+/** 随包种子里每个第一方包的每份 `SKILL.md`(从提交进库的 ZIP 逐字节核验后解出,与安装同一条读法)。 */
+async function seedSkillTexts(): Promise<Array<[string, string]>> {
+  const resources = path.resolve(import.meta.dir, "../../resources")
+  const out: Array<[string, string]> = []
+  for (const item of readPreinstallSeed(resources).packages) {
+    const files = await seedPackageFiles(resources, item)
+    for (const [file, bytes] of files)
+      if (file.endsWith("SKILL.md")) out.push([`${item.id}:${file}`, new TextDecoder().decode(bytes)])
+  }
+  return out
+}
+
+describe("A1 · 工具对齐:说明与 ext 真注册的工具表逐一对应", () => {
+  test("TOOL_TEXT 的每一条都有一个已实例化的工具,每个已实例化的工具都有一条说明;交给模型的说明就是那一条", async () => {
+    publishMainBootstrap({ userData })
+    const directory = path.join(tmp, "project")
+    fs.mkdirSync(directory, { recursive: true })
+    const registered = await registeredTools(directory)
+
+    expect([...registered.keys()].sort()).toEqual(Object.keys(TOOL_TEXT).sort())
+    for (const name of CLOUD_NATIVE_TOOLS) expect(registered.has(name), `${name} 未注册`).toBe(true)
+    for (const [name, description] of registered)
+      expect(description, `${name} 交给模型的说明不是 TOOL_TEXT 那一条`).toBe(TOOL_TEXT[name as keyof typeof TOOL_TEXT].description)
+  })
+})
+
+describe("A2 · 文字与权限键:模型可见文字、2.x 规则与第一方技能正文里没有云 MCP 时代的名字", () => {
+  test("先证明判官不瞎:写进 codepuppy_await、bash 键、task 动作就当场点名;相近的合法名不误报", () => {
+    expect(retiredNamesIn("call codepuppy_await when done")).toEqual(["codepuppy_await"])
+    expect(retiredNamesIn("codepuppy_hub_status, cloud_status, codepuppy_access")).toEqual([])
+    expect(retiredKeysIn("---\npermission:\n  bash: allow\n---")).toEqual(["bash"])
+    expect(retiredKeysIn("Run it in a bash shell; list the tasks.")).toEqual([])
+    expect(retiredActionsIn([{ action: "task", resource: "*", effect: "allow" }])).toEqual(["task"])
+  })
+
+  test("身份文件(各账户态)、TOOL_TEXT、回流句、注入的 2.x 规则、种子里每份 SKILL.md 都干净", async () => {
+    const found: string[] = []
+    for (const [label, arrange, access] of [
+      ["登出", givenLoggedOut, "logged-out"],
+      ["登录", givenLoggedIn, "ready"],
+      ["续期", givenLoggedIn, "recovering"],
+      ["kill-switch", () => (givenLoggedIn(), void (process.env.CODEPUPPY_WEBSEARCH_DISABLE = "1")), "ready"],
+    ] as const) {
+      userData = fs.mkdtempSync(path.join(tmp, "ud-"))
+      delete process.env.CODEPUPPY_WEBSEARCH_DISABLE
+      arrange()
+      const o = observe(inject(access), access)
+      for (const name of retiredNamesIn(o.identity)) found.push(`identity/${label}: ${name}`)
+      for (const action of retiredActionsIn(o.rules)) found.push(`rules/${label}: ${action}`)
+    }
+    for (const [tool, text] of Object.entries(TOOL_TEXT)) {
+      for (const name of retiredNamesIn(text.description)) found.push(`TOOL_TEXT.${tool}.description: ${name}`)
+      for (const [arg, desc] of Object.entries(text.args))
+        for (const name of retiredNamesIn(desc)) found.push(`TOOL_TEXT.${tool}.args.${arg}: ${name}`)
+    }
+    for (const name of retiredNamesIn(CLOUD_RUN_RETURN_TEMPLATE)) found.push(`CLOUD_RUN_RETURN_TEMPLATE: ${name}`)
+    const skills = await seedSkillTexts()
+    expect(skills.some(([file]) => file.startsWith("package:core-skills:"))).toBe(true)
+    for (const [file, text] of skills) {
+      for (const name of retiredNamesIn(text)) found.push(`${file}: ${name}`)
+      for (const key of retiredKeysIn(text)) found.push(`${file}: key ${key}`)
+    }
+    expect(found).toEqual([])
+  })
+
+  // R1 Major 6:只查退役名拦不住「写了一个从没注册过的工具名」。四层感知里每一个被点名的 `cloud_*` / `codepuppy_*`
+  // 都必须是 ext 真实例化的那张工具表里的一个。
+  test("先证明判官不瞎:「call cloud_nonexistent」被点名;Python 导入的那一种写法不算,写成「调用它」仍算", () => {
+    const registered = new Set(["cloud_status"])
+    const unknown = (text: string) => toolReferencesIn(text).filter((name) => !registered.has(name))
+    expect(unknown("call cloud_nonexistent, then cloud_status")).toEqual(["cloud_nonexistent"])
+    expect(unknown("from codepuppy_office import OfficeExcel")).toEqual([])
+    expect(unknown("call codepuppy_office to recalculate")).toEqual(["codepuppy_office"])
+    expect(unknown("CODEPUPPY_CLOUD_MCP_URL and codepuppy-identity.md")).toEqual([])
+  })
+
+  test("四层感知点名的每个工具都已实例化:身份文件(各账户态)、TOOL_TEXT、第一方技能正文、回流句", async () => {
+    publishMainBootstrap({ userData })
+    const directory = path.join(tmp, "project")
+    fs.mkdirSync(directory, { recursive: true })
+    const registered = await registeredTools(directory)
+    const tiers: Record<string, Array<[string, string]>> = { identity: [], tool_text: [], skills: [], return: [] }
+    for (const [label, arrange, access] of [
+      ["登出", givenLoggedOut, "logged-out"],
+      ["登录", givenLoggedIn, "ready"],
+      ["续期", givenLoggedIn, "recovering"],
+      ["kill-switch", () => (givenLoggedIn(), void (process.env.CODEPUPPY_WEBSEARCH_DISABLE = "1")), "ready"],
+    ] as const) {
+      userData = fs.mkdtempSync(path.join(tmp, "ud-"))
+      delete process.env.CODEPUPPY_WEBSEARCH_DISABLE
+      arrange()
+      tiers.identity!.push([`identity/${label}`, observe(inject(access), access).identity])
+    }
+    for (const [tool, text] of Object.entries(TOOL_TEXT)) {
+      tiers.tool_text!.push([`TOOL_TEXT.${tool}.description`, text.description])
+      for (const [arg, desc] of Object.entries(text.args)) tiers.tool_text!.push([`TOOL_TEXT.${tool}.args.${arg}`, desc])
+    }
+    tiers.skills = await seedSkillTexts()
+    tiers.return!.push(["CLOUD_RUN_RETURN_TEMPLATE", CLOUD_RUN_RETURN_TEMPLATE])
+
+    const unknown: string[] = []
+    for (const [tier, texts] of Object.entries(tiers)) {
+      const named = texts.flatMap(([, text]) => toolReferencesIn(text))
+      expect(named.length, `${tier} 一个工具都没点名 —— 判官读错了文字`).toBeGreaterThan(0)
+      for (const [where, text] of texts) for (const name of toolReferencesIn(text)) if (!registered.has(name)) unknown.push(`${where}: ${name}`)
+    }
+    expect(unknown).toEqual([])
   })
 })

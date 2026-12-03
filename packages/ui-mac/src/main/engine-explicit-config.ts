@@ -15,8 +15,8 @@ import { homedir } from "node:os"
 import { parse as parseJsonc, type ParseError } from "jsonc-parser"
 import type { NormalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-shape"
 import type { CodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
-import { cloudMcpAvailability } from "./cloud-sidecar-config"
-import { secretFilePath } from "./codepuppy-secret-files"
+import type { CloudAccessStateV1 } from "../shared/cloud-native-bridge"
+import { CLOUD_NATIVE_TOOLS } from "@opencode/schema/codepuppy-cloud-tools"
 import { CODEPUPPY_BEHAVIOR_MD } from "./codepuppy-behavior"
 import { buildCodePuppyCapabilities, buildCodePuppyIdentity } from "./codepuppy-identity"
 import { applyWebSearchDenies, CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID } from "./cloud-web-search"
@@ -353,7 +353,14 @@ export function writeEngineConfigFiles(input: {
  * 与当前环境根都取文档里 main 已判好的值,与 sidecar 注入读的是同一份。policies = 模型投影的 provider 白名单(内联文档里那份是第二层),
  * commands = 出厂 /init、/review(提示词逃生门置位时不写),skills = explicitSkillDirs。写完返回监听要的输入(除 log)。
  */
-export function writeEngineConfigForFork(bootstrap: CodePuppyBootstrap, credentials: CodePuppyCredentials, normalize: NormalizeEngineConfigDocument) {
+export function writeEngineConfigForFork(
+  bootstrap: CodePuppyBootstrap,
+  /** #1897:云 MCP 凭据退役后本函数不再读凭据表;参数保留,调用方(fork 与各测试宿主)不变。 */
+  _credentials: CodePuppyCredentials,
+  normalize: NormalizeEngineConfigDocument,
+  /** #1897(D-12):主进程的云能力就绪态;身份文件的云能力事实按它写,与平台 / 自带密钥模式无关。 */
+  cloudAccess: CloudAccessStateV1 = "logged-out",
+) {
   const root = bootstrap.paths.globalRoot
   const userConfig = bootstrap.paths.userConfig
   const factoryDirs = bootstrap.skills.factoryDirs
@@ -374,12 +381,16 @@ export function writeEngineConfigForFork(bootstrap: CodePuppyBootstrap, credenti
   const environment = environmentFromMutableRoot(root)?.environment
   if (!environment) throw new Error("engine config migration: invalid environment root")
   migrateEngineGlobalConfig({ userData: bootstrap.paths.userData, globalRoot: root, config: bootstrap.paths.engineConfigDirectory, standalone: bootstrap.paths.standaloneConfigDirectory, home: homedir(), environment, factoryCommands: Object.keys(layer.commands) }, normalize)
-  const cloud = cloudMcpAvailability(bootstrap, credentials[path.resolve(secretFilePath(bootstrap.paths.userData, "CODEPUPPY_MCP_TOKEN"))] !== undefined)
+  const cloudReady = cloudAccess === "ready"
   const denyProbe: Parameters<typeof applyWebSearchDenies>[0] = {}
-  applyWebSearchDenies(denyProbe, { killSwitch: bootstrap.webSearch.killSwitch, platformPays: cloud.platformPays }, () => {})
+  applyWebSearchDenies(denyProbe, { killSwitch: bootstrap.webSearch.killSwitch }, () => {})
   const denied = (tool: string) => denyProbe.permissions?.some(rule => rule.action === tool && rule.effect === "deny") === true
   const instructions = [
-    ...(!bootstrap.switches.identityDisabled ? [[layoutPaths(bootstrap.paths.userData).identity, buildCodePuppyIdentity(buildCodePuppyCapabilities({ localWebSearch: !denied(LOCAL_WEB_SEARCH_TOOL_ID), cloudWebSearch: !denied(CLOUD_WEB_SEARCH_TOOL_ID) && cloud.enabled, cloudDispatch: cloud.platformPays }))]] : []),
+    // `#1897`(ADR-005 第 0 层):能力事实取自本轮模型工具表 —— 原生云工具恒注册,被拒的(kill-switch 下的 cloud_web_search)不列。
+    ...(!bootstrap.switches.identityDisabled ? [[layoutPaths(bootstrap.paths.userData).identity, buildCodePuppyIdentity(
+      buildCodePuppyCapabilities({ localWebSearch: !denied(LOCAL_WEB_SEARCH_TOOL_ID), cloudWebSearch: !denied(CLOUD_WEB_SEARCH_TOOL_ID) && cloudReady, cloudAccess }),
+      CLOUD_NATIVE_TOOLS.filter((name) => !denied(name)),
+    )]] : []),
     ...(!bootstrap.switches.behaviorDisabled ? [[layoutPaths(bootstrap.paths.userData).behavior, CODEPUPPY_BEHAVIOR_MD]] : []),
   ]
   for (const [name, body] of instructions) writeLayerFile(name!, body!)

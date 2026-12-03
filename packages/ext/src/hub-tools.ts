@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import type { Info as ToolInfo, ToolContext } from "@opencode/plugin/promise/tool"
 import { AUTOMATION_PROFILES } from "../../schema/src/codepuppy-unattended"
+import { CLOUD_READ_ONLY_TOOLS, CLOUD_SERVICE_ORIGIN } from "../../schema/src/codepuppy-cloud-tools"
+import type { ToolIdentity } from "../../schema/src/tool-identity"
 import type { HubInstallRequest, HubRequestRecord, HubView, HubViewRow } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
 import { TOOL_TEXT } from "./context-injection"
 import type { BridgeFailure, HubBridge, HubInstallSubject } from "./hub-bridge"
@@ -18,6 +20,23 @@ export const HUB_STATUS_ACTION = "codepuppy_hub_status"
  * (档位规则见 codepuppy-config-injection.ts 的请求审批档与只读档);唯一的一张卡是安装(hubInstallAsk)。
  */
 export const HUB_READ_ACTIONS = [HUB_SEARCH_ACTION, HUB_STATUS_ACTION] as const
+/** #1897(AC-09):登录态查询工具,同样只读、免费、不返回凭据。 */
+export const ACCESS_READ_ACTION = "codepuppy_access"
+/**
+ * #1897(AC-09,D-11):交互「只读」与「请求审批」档不问的只读工具,按 canonical 身份写成权限规则的动作。随包扩展的只读工具
+ * 不限来源(`plugin:*:<name>`,来源是扩展模块路径);免费的云状态查询只认原生云服务来源(`plugin:codepuppy-cloud:<name>`),
+ * 第三方插件的同名工具来源不同、拿不到。付费云工具不在其列。
+ */
+export const TIER_READ_ONLY_RESOURCES: readonly string[] = [
+  ...[...HUB_READ_ACTIONS, ACCESS_READ_ACTION].map((name) => `plugin:*:${name}`),
+  ...CLOUD_READ_ONLY_TOOLS.map((name) => `plugin:${CLOUD_SERVICE_ORIGIN}:${name}`),
+]
+/** 与 {@link TIER_READ_ONLY_RESOURCES} 同一张名单,按已铸好的身份判。 */
+export function isTierReadOnlyTool(identity: ToolIdentity): boolean {
+  if (identity.source !== "plugin") return false
+  if (identity.origin === CLOUD_SERVICE_ORIGIN) return (CLOUD_READ_ONLY_TOOLS as readonly string[]).includes(identity.name)
+  return ([...HUB_READ_ACTIONS, ACCESS_READ_ACTION] as readonly string[]).includes(identity.name)
+}
 export function denyHubMutationForAutomation(agent: string, action: string) {
   if (action !== HUB_INSTALL_ACTION && action !== HUB_CREATE_ACTION) return
   if (Object.hasOwn(AUTOMATION_PROFILES, agent)) throw Error("Permission denied: " + action)

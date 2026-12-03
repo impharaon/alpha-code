@@ -31,8 +31,8 @@ const copy = [
   // `#1665`:OpenCode 2 的 ext 工具住在 codepuppy-tools.ts,结果形状是 { content, metadata }(refused() 包装,metadata.ok=false)。
   // `#1895` 单元三退役了 codepuppy_register,这句拒绝随之消失(0 次 = 它不会再出现在用户面前)。
   ["packages/ext/src/codepuppy-tools.ts", "if (trusted === null) return refused(\"refused: project Code Puppy root identity drifted\")", 0],
-  ["packages/ext/src/cloud-websearch-kill.ts", "return cloudWebSearchDenied(bootstrap) ? \"the Code Puppy web search kill switch (ADR-009 B2) is set\" : undefined", 1],
-  ["packages/ext/src/cloud-websearch-kill.ts", "\"the Code Puppy web search kill switch (ADR-009 B2) is set; it turns off Code Puppy's own web search tools \" +", 1],
+  ["packages/ext/src/web-search-kill-switch.ts", "return cloudWebSearchDenied(bootstrap) ? \"the Code Puppy web search kill switch (ADR-009 B2) is set\" : undefined", 1],
+  ["packages/ext/src/web-search-kill-switch.ts", "\"the Code Puppy web search kill switch (ADR-009 B2) is set; it turns off Code Puppy's own web search tools \" +", 1],
   ["packages/ui-mac/src/main/codepuppy-workdir.ts", "return { status: \"retired-home\", reason: \"project Code Puppy root is related to the retired global root\" }", 1],
   ["packages/ui-mac/src/main/codepuppy-workdir.ts", "return { status: \"unknown\", reason: \"project Code Puppy endpoint is not a real directory\" }", 1],
   ["packages/ui-mac/src/main/codepuppy-workdir.ts", "return { status: \"unknown\", reason: \"project Code Puppy endpoint is a canonical alias\" }", 1],

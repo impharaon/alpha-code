@@ -15,12 +15,15 @@
 //   · I7 同一 (directory, runId) 同时只有一个交付在跑(单飞);
 //   · I8 每个交付绑定启动时的登录身份代:状态回包、SSE 帧、下载开始、退避醒来都先比对,变了即丢弃;
 //     onAuthChanged 在身份代变化时 abort 在途下载、退订 SSE。同一账户的普通续期身份代不变,交付照常。
+//   · #1897(AC-02 N5)带会话来源、已全部落盘的 run 记进「待会话受理」清单(同一个状态文件),交给 sidecar 回流到发起会话;
+//     只有会话的答复(admitted / missing)才去掉它。退出重开后 replayAwaitingAdmission 再交一次 —— 只重推回流,不重下产物。
 
 import { backoffMs, terminalEventName } from "./codepuppy-cloud-events-core"
 import { saveCloudRun, type CloudRunManifest, type SaveRunDeps } from "./codepuppy-workdir"
 import { readArtifactManifest, type ArtifactRunOrigin } from "./artifact-manifest"
 import { recordRunOrigin, verifyArtifact } from "./artifact-service"
 import type { CloudArtifactList, CloudJobEvent, CloudJobPublicStatus, CloudJobStatus, CloudResult } from "../preload/types"
+import type { CloudRunReady } from "../shared/cloud-native-bridge"
 
 export type CloudRunOrigin = Omit<ArtifactRunOrigin, "recordedAt">
 
@@ -42,6 +45,8 @@ export type CloudRunState = {
 
 /** 待取清单的一条:哪个项目里的哪个 run,由哪个账户发起(resume 只接着取当前账户的)。 */
 export type PendingCloudRun = { directory: string; runId: string; account: string }
+/** 待会话受理清单的一条 = 交给 sidecar 的那份回流载荷(产物已核验落盘)。 */
+export type AwaitingCloudRun = CloudRunReady["run"]
 
 export type CloudRunTrackerDeps = {
   /** 登录身份代(登入/登出推进的 epoch + 稳定账户标签);变了 = 换了身份,旧交付作废。 */
@@ -50,6 +55,10 @@ export type CloudRunTrackerDeps = {
   account: () => string
   /** 待取清单的持久化(生产 = 设置文件里的一个键);read 可能读到任何东西。 */
   pending: { read: () => unknown; write: (runs: PendingCloudRun[]) => void }
+  /** #1897:待会话受理清单的持久化(同一个状态文件的另一个键);read 可能读到任何东西。 */
+  awaiting: { read: () => unknown; write: (runs: AwaitingCloudRun[]) => void }
+  /** #1897:一个带会话来源的 run 等着回流(新落盘的,或启动时从清单里重交的);生产 = 推给两台 sidecar。 */
+  ready: (run: AwaitingCloudRun) => void
   status: (runId: string) => Promise<CloudResult<CloudJobStatus>>
   artifacts: (runId: string) => Promise<CloudResult<CloudArtifactList>>
   subscribe: (runId: string, sink: (ev: CloudJobEvent) => void) => () => void
@@ -123,6 +132,33 @@ export function createCloudRunTracker(deps: CloudRunTrackerDeps) {
 
   function forget(directory: string, runId: string) {
     deps.pending.write(pendingRuns().filter((run) => run.directory !== directory || run.runId !== runId))
+  }
+
+  function awaitingRuns(): AwaitingCloudRun[] {
+    const raw = deps.awaiting.read()
+    if (!Array.isArray(raw)) return []
+    return raw.filter(
+      (run): run is AwaitingCloudRun =>
+        !!run &&
+        typeof run === "object" &&
+        typeof run.directory === "string" &&
+        typeof run.sessionID === "string" &&
+        typeof run.runId === "string" &&
+        typeof run.dir === "string" &&
+        Array.isArray(run.files) &&
+        run.files.every((file: unknown) => typeof file === "string"),
+    )
+  }
+
+  /** 新落盘、带会话来源、没有失败的 run:先记进待会话受理清单,再交出去(先落盘后推,推完就退出也不丢)。 */
+  function awaitAdmission(directory: string, runId: string, saved: CloudRunManifest) {
+    if (!saved.ok || saved.failures.length > 0) return
+    const manifest = readArtifactManifest(directory, runId)
+    const sessionID = manifest.ok ? manifest.manifest?.origin?.sessionID : undefined
+    if (!sessionID) return
+    const run: AwaitingCloudRun = { directory, sessionID, runId, dir: saved.dir, files: saved.files }
+    deps.awaiting.write([...awaitingRuns().filter((entry) => entry.directory !== directory || entry.runId !== runId), run])
+    deps.ready(run)
   }
 
   function publish(directory: string, runId: string, patch: { job?: CloudRunState["job"]; delivery: CloudRunState["delivery"] }) {
@@ -234,6 +270,7 @@ export function createCloudRunTracker(deps: CloudRunTrackerDeps) {
     })
     if (!alive(task)) return undefined
     deps.afterSave(task.directory, task.runId, saved)
+    awaitAdmission(task.directory, task.runId, saved)
     if (!saved.ok) return { scope: "register", code: "disk" }
     const first = saved.failures[0]
     if (first) return { scope: first.scope, ...(first.artifactId ? { artifactId: first.artifactId } : {}), code: first.code }
@@ -282,6 +319,18 @@ export function createCloudRunTracker(deps: CloudRunTrackerDeps) {
       if (!account) return
       for (const run of pendingRuns())
         if (run.account === account && !inflight.has(keyOf(run.directory, run.runId))) start(run.directory, run.runId)
+    },
+    /** tracker 之外落盘的同一个 run(cloud-save-run IPC):同一条「先记进清单再交出」。tracker 自己的交付已在内部调过。 */
+    awaitAdmission,
+    /** 启动时调一次:上次退出前已落盘、还没被会话受理的 run 再交一次(只重推回流,不重下)。 */
+    replayAwaitingAdmission() {
+      for (const run of awaitingRuns()) deps.ready(run)
+    },
+    /** 会话答复了这次回流(admitted = 已投进;missing = 会话已不在):从待会话受理清单里去掉。elsewhere 不调。 */
+    admissionSettled(directory: string, runId: string) {
+      const runs = awaitingRuns()
+      const kept = runs.filter((run) => run.directory !== directory || run.runId !== runId)
+      if (kept.length !== runs.length) deps.awaiting.write(kept)
     },
     /** 时间线「重新下载」:与自动交付共用同一单飞;在途时只叫醒正在等的那一步。 */
     retry(directory: string, runId: string) {

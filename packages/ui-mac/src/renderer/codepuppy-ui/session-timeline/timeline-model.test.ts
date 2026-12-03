@@ -1488,6 +1488,80 @@ describe("#1399 回合脚行计时 m:ss(从用户消息 time.created 起算,不�
   })
 })
 
+// `#1897` AC-09 T1:同一次云操作的两代记录 —— 原生插件工具 `cloud_<op>`(ADR-055)与 0.2.8 / 0.3.0 的云 MCP 短名 —— 在时间线上
+// 是同一个条目:同样的行、同样的产物链接、同样的生图卡。判定不认原生 part 时,原生那一份没有产物行、没有生图卡,当场红。
+describe("#1897 T1 两代云工具记录在时间线上是同一个条目", () => {
+  const DIGEST = `sha256:${"c".repeat(64)}`
+  const native = (op: string) =>
+    ({
+      identity: { source: "plugin", origin: "codepuppy-cloud", name: `cloud_${op}` },
+      technicalId: `cloud_${op}`,
+      authority: { kind: "codepuppy-cloud", bindingId: "native:codepuppy-cloud", evidenceDigest: DIGEST },
+    }) as ToolPart["display"]
+  const legacy = (op: string) =>
+    ({
+      identity: { source: "mcp", origin: "codepuppy", name: op },
+      technicalId: `codepuppy_${op}`,
+      authority: { kind: "codepuppy-cloud", bindingId: "mcp:codepuppy", evidenceDigest: DIGEST },
+    }) as ToolPart["display"]
+  const completed = (input: unknown, output: unknown, title: string) =>
+    ({ status: "completed", input, output: JSON.stringify(output), title, metadata: {}, time: { start: 100, end: 1_100 } }) as ToolPart["state"]
+  const entry = (display: ToolPart["display"], alias: string, state: ToolPart["state"]) => {
+    const rows = project([userMsg("msg_u1", 1000), assistantMsg("msg_a1", "msg_u1")], {
+      msg_u1: [textPart("prt_u1", "msg_u1", "跑云任务")],
+      msg_a1: [toolPart("prt_c1", "msg_a1", alias, { display, state })],
+    })
+    return rows.map((row) =>
+      row.kind === "artifacts" ? { kind: row.kind, links: row.links } : row.kind === "cloudImage" ? { kind: row.kind, image: row.image } : { kind: row.kind },
+    )
+  }
+  const cases: Array<[string, ToolPart["state"]]> = [
+    ["dispatch", completed({ autonomy: "pipeline", kind: "research", input: { question: "q" } }, { schema_version: 1, status: "queued", job_id: "job_t1" }, "dispatch")],
+    ["dispatch", completed({ autonomy: "pipeline", kind: "image-generation", input: { prompt: "灯塔" } }, { schema_version: 1, status: "queued", job_id: "job_t1i" }, "dispatch")],
+    ["status", completed({ job_id: "job_t1" }, { job_id: "job_t1", status: "completed", artifacts: [{ name: "report.md", id: "art_1" }] }, "status")],
+  ]
+
+  test.each(cases)("%s:原生与历史 MCP 两份 part 投影出同样的行", (op, state) => {
+    const fresh = entry(native(op), `cloud_${op}`, state)
+    expect(entry(legacy(op), `codepuppy_${op}`, state)).toEqual(fresh)
+    expect(fresh.some((row) => row.kind === "artifacts" || row.kind === "cloudImage"), op).toBe(op === "status" || JSON.stringify(state).includes("image-generation"))
+  })
+
+  test("没有随包清单证明的同名插件工具:不出产物行、不出生图卡(fail-closed)", () => {
+    const forged = { ...native("status")!, authority: { kind: "not-asserted" } } as ToolPart["display"]
+    const state = cases[2]![1]
+    expect(entry(forged, "cloud_status", state).map((row) => row.kind)).not.toContain("artifacts")
+  })
+
+  test("同步 cloud_image_generate:完成 = 已落盘的路径与摘要;出错 = 拒绝;结果形状不对 = 没拿到图(不猜路径)", () => {
+    const sha256 = "d".repeat(64)
+    const generated = cloudImageOf(
+      toolPart("prt_g1", "msg_a1", "cloud_image_generate", {
+        display: native("image_generate"),
+        state: completed({ prompt: "  黄昏的海边灯塔  " }, { saved_path: "/proj/.codepuppy/images/a.png", sha256 }, "image_generate"),
+      }),
+    )!
+    expect(generated).toEqual({ partID: "prt_g1", prompt: "黄昏的海边灯塔", tool: "image_generate", call: { phase: "generated", path: "/proj/.codepuppy/images/a.png", sha256 } })
+    expect(cloudImageViewOf(generated.call, null, false)).toEqual({ state: "saved" })
+    const failed = cloudImageOf(
+      toolPart("prt_g2", "msg_a1", "cloud_image_generate", {
+        display: native("image_generate"),
+        state: { status: "error", input: { prompt: "灯塔" }, error: JSON.stringify({ code: "account_allowance_exhausted" }), time: { start: 0, end: 1 } } as ToolPart["state"],
+      }),
+    )!
+    expect(failed.call).toMatchObject({ phase: "refused", refusal: "allowance" })
+    for (const output of [{ saved_path: "", sha256 }, { saved_path: "/proj/a.png", sha256: "nothex" }, "not-json"]) {
+      const odd = cloudImageOf(
+        toolPart("prt_g3", "msg_a1", "cloud_image_generate", {
+          display: native("image_generate"),
+          state: { status: "completed", input: { prompt: "灯塔" }, output: typeof output === "string" ? output : JSON.stringify(output), title: "image_generate", metadata: {}, time: { start: 0, end: 1 } } as ToolPart["state"],
+        }),
+      )!
+      expect(odd.call).toEqual({ phase: "refused", refusal: "other", error: "" })
+    }
+  })
+})
+
 describe("REQ-236 #1552 生图卡:派发调用事实 → cloudImage 行与显示态", () => {
   const facade = (name: string) =>
     ({
@@ -1513,7 +1587,7 @@ describe("REQ-236 #1552 生图卡:派发调用事实 → cloudImage 行与显示
     expect(rows.map((row) => row.kind)).toEqual(["user", "process", "markdown", "cloudImage", "footnote"])
     const card = rows.find((row) => row.kind === "cloudImage")!
     if (card.kind !== "cloudImage") throw new Error("expected cloudImage")
-    expect(card.image).toEqual({ partID: "prt_d1", prompt: "黄昏时分的海边灯塔", call: { phase: "submitting" } })
+    expect(card.image).toEqual({ partID: "prt_d1", prompt: "黄昏时分的海边灯塔", tool: "dispatch", call: { phase: "submitting" } })
     expect(cloudImageViewOf(card.image.call, null, false)).toEqual({ state: "submitting" })
   })
 

@@ -1,11 +1,12 @@
-// Cloud job lifecycle shared by the legacy cloud entry box and the catalog-described form (REQ-235,
-// baseline §2.4 / R1-7). Mechanically extracted from cloud-dispatch-box.tsx: subscription, terminal
-// handling, run saving, the three-way cancel and the dispatch error mapping. Behaviour of the legacy
-// branches is frozen by cloud-dispatch-box.test.ts, written before this extraction.
+// Cloud job lifecycle of CloudFormBox (both the catalog-described form and the legacy pipeline entry, REQ-235,
+// baseline §2.4 / R1-7): subscription, terminal handling, the three-way cancel and the dispatch error mapping.
+// #1897:落盘不再由界面做 —— 主进程在受理那一刻就把 run 交给 tracker(与原生 `cloud_dispatch` 同一个),这里只读
+// tracker 广播的交付态(`cloud-run-state`):`saved` ⇒ 完成并列出本机产物;`failed` ⇒ 「没能存到本机」。
 
 import { onCleanup } from "solid-js"
 import { t } from "../i18n"
-import type { CloudDispatchResult, CloudJobEnvelope } from "../../preload/types"
+import type { CloudDispatchResult, CloudJobEnvelope, CloudRunState } from "../../preload/types"
+import { PROJECT_HIDDEN_DIR } from "../../shared/project-hidden-dir"
 import { failureCodeFromEvent, failureCopy } from "./cloud-failure-copy"
 import type { NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
 import { netFailureCopy } from "../codepuppy-ui/net-failure-copy"
@@ -61,13 +62,31 @@ export function createCloudJobLifecycle(input: {
   const state = input.state
   const setState = input.patch
   let unlisten: (() => void) | undefined
+  let unlistenRun: (() => void) | undefined
 
   onCleanup(() => {
     unlisten?.()
+    unlistenRun?.()
     if (state.jobId) void window.api.cloud.unsubscribe(state.jobId)
   })
 
-  const finish = async (directory: string, id: string, terminal: string, contract: CloudJobEnvelope, code?: string) => {
+  /** 交付落定(主进程 tracker 的 `saved` / `failed`)。 */
+  const settleDelivery = async (directory: string, id: string, run: CloudRunState) => {
+    if (run.delivery.status === "failed") {
+      unlistenRun?.()
+      setState({ phase: "failed", err: t("codepuppy.ext.cloudSaveFailed"), errAction: null })
+      return
+    }
+    if (run.delivery.status !== "saved") return
+    unlistenRun?.()
+    const listed = await window.api.runArtifacts.list(directory, id).catch(() => undefined)
+    const savedDir = `${directory.replace(/[\\/]+$/, "")}/${PROJECT_HIDDEN_DIR}/runs/${id}`
+    setState({ savedDir, phase: "done", errAction: null })
+    if (input.pipelineKind() !== "code-review" && listed?.ok)
+      setState({ files: listed.entries.map((entry) => entry.local.savedPath).filter((file) => file.startsWith("artifacts/")) })
+  }
+
+  const finish = async (directory: string, id: string, terminal: string, _contract: CloudJobEnvelope, code?: string) => {
     if (input.pipelineKind() !== "code-review" && terminal === "job.completed") {
       const status = await window.api.cloud.status(id)
       if (!("job_id" in status)) {
@@ -80,26 +99,20 @@ export function createCloudJobLifecycle(input: {
         : result
       setState({ result: typeof text === "string" ? text : "" })
     }
-    const reason = terminal === "job.completed"
-      ? undefined
-      : code ?? failureCodeFromEvent({ data: await window.api.cloud.status(id) })
-    const saved = await window.api.cloud.saveRun(directory, id, contract)
-    if (saved.ok) {
-      // #1551 AC2:列表 / 下载 / 登记任一失败,任务虽已完成也不报「完成」。
-      const incomplete = saved.failures.length > 0
-      setState({ savedDir: saved.dir, phase: terminal === "job.completed" && !incomplete ? "done" : "failed", errAction: null })
-      if (input.pipelineKind() !== "code-review") {
-        setState({ files: saved.files.filter((file) => file.startsWith("artifacts/")), err: saved.warnings.join("\n") })
-      }
-      if (terminal !== "job.completed") {
-        const failure = failureCopy(reason ?? "")
-        setState({ err: failure?.text ?? t("codepuppy.ext.cloudRunFailed"), errAction: failure?.action ?? null })
-        return
-      }
-      if (incomplete) setState({ err: t("codepuppy.ext.cloudSaveFailed") })
+    if (terminal !== "job.completed") {
+      const reason = code ?? failureCodeFromEvent({ data: await window.api.cloud.status(id) })
+      const failure = failureCopy(reason ?? "")
+      setState({ phase: "failed", err: failure?.text ?? t("codepuppy.ext.cloudRunFailed"), errAction: failure?.action ?? null })
       return
     }
-    setState({ phase: "failed", err: t("codepuppy.ext.cloudSaveFailed"), errAction: null })
+    // #1551 AC2:列表 / 下载 / 登记任一失败,任务虽已完成也不报「完成」—— 交付态由 tracker 判,这里只读。
+    unlistenRun?.()
+    unlistenRun = window.api.cloud.onRunState((run) => {
+      if (run.directory === directory && run.runId === id) void settleDelivery(directory, id, run)
+    })
+    const snapshot = await window.api.cloud.getRunState(directory, id)
+    if (snapshot) await settleDelivery(directory, id, snapshot)
+    else void window.api.cloud.trackRun(directory, id)
   }
 
   const beginJob = async (

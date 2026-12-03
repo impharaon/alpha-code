@@ -210,13 +210,23 @@ function connectLoopback(port: number, signal: AbortSignal): Promise<net.Socket>
   })
 }
 
+/**
+ * `#1897`(ADR-005 第 3 层):策略说不、重试也不会变的那几格,拒绝正文末尾给模型下一步 —— 不要原样重试;Code Puppy 自己的云服务
+ * 走 `cloud_*` 工具(云控制面只由主进程访问,sidecar 的放行集合不含它);别的主机告诉用户被拦的是哪一个。
+ * 等审批超时 / 审批不可用两格本身就是「批了再试」,不加。
+ */
+export const EGRESS_POLICY_NEXT_STEP =
+  "do not retry this request unchanged; Code Puppy's own cloud services are reached through the cloud_* tools, not from inside the engine — for any other host, tell the user which host was blocked"
+const retryAfterApproval = (detail?: string) => detail === "approval-timeout" || detail === "approval-unavailable"
+
 function denialBody(reason: EgressDenyReason, authority: string, detail?: string): string {
   const why =
     reason === "unregistered"
       ? // `#1379`:拒绝理由要说得出**为什么**,否则用户只看到一个泛化的网络错误。两个半场各说一句。
         // 措辞刻意窄:动态半场只认**目录里自带、且这台机器握着密钥**的那些供应商 —— 写在配置文件里的
         // 自建节点不算(`#1380` R1 Blocker:那些文件在围栏的可写集里)。说宽了就是把披露做成假话。
-        (detail ? egressDenialDescription(detail as EgressDenialDetail) : `blocked by this app's local egress policy — the destination is neither a registered app endpoint (${REGISTRY_PATH}) nor one of the built-in model providers this machine holds a key for`)
+        (detail ? egressDenialDescription(detail as EgressDenialDetail) : `blocked by this app's local egress policy — the destination is neither a registered app endpoint (${REGISTRY_PATH}) nor one of the built-in model providers this machine holds a key for`) +
+        (retryAfterApproval(detail) ? "" : ` — ${EGRESS_POLICY_NEXT_STEP}`)
       : reason === "bad-authority"
         ? "CONNECT authority must be host:port"
         : reason === "method-not-connect"

@@ -19,9 +19,9 @@ import { TOOL_TEXT } from "../../ext/src/context-injection"
 import { effectiveName, normalizedName } from "../../core/src/tool/runtime"
 import { ToolClass } from "../../schema/src/codepuppy-tool-policy"
 import { ToolAuthority } from "../../schema/src/tool-identity"
+import { CLOUD_NATIVE_TOOLS, isCloudNativeTool } from "../../schema/src/codepuppy-cloud-tools"
 import { CODEPUPPY_AGENT_TEXT } from "../src/main/codepuppy-agents"
 import catalog from "../src/main/codepuppy-models.json"
-import { CLOUD_MCP_SERVER_NAME } from "../src/main/cloud-web-search"
 import { CLOUD_MCP_TOOLS } from "../src/main/fixtures/cloud-mcp-tools"
 import { PROVIDER_KEYCHAIN_MARKER } from "../src/main/engine-config-truth"
 import { FACTORY_SKILL_NAMES } from "../src/main/naming-migration-map"
@@ -30,6 +30,8 @@ import { CODEPUPPY_OFFICE_CONNECTORS } from "../src/shared/office-advisories"
 export type CodepuppyNames = {
   serverKeys: string[]
   pluginTools: Array<{ id: string; readable: string }>
+  /** #1897(ADR-055):原生云工具。名字是平台的 `cloud_*`,品牌在可读标识里(`codepuppy:<名>`)。 */
+  cloudTools: Array<{ id: string; readable: string }>
   agents: string[]
   sourceClasses: string[]
   authorityKinds: string[]
@@ -57,18 +59,20 @@ export function exportCodepuppyNames(): CodepuppyNames {
   )
   const authorityMembers = ToolAuthority.members as ReadonlyArray<{ fields: { kind: { literal: string } } }>
   return {
-    serverKeys: [CLOUD_MCP_SERVER_NAME, ...CODEPUPPY_OFFICE_CONNECTORS.map((connector) => connector.name)],
-    pluginTools: Object.entries(TOOL_TEXT).map(([id, text]) => ({ id, readable: text.readable })),
+    // #1897(ADR-055):桌面不再配云 MCP server,第一方服务器键只剩随包 Office 连接器。
+    serverKeys: CODEPUPPY_OFFICE_CONNECTORS.map((connector) => connector.name),
+    pluginTools: Object.entries(TOOL_TEXT)
+      .filter(([id]) => !isCloudNativeTool(id))
+      .map(([id, text]) => ({ id, readable: text.readable })),
+    cloudTools: CLOUD_NATIVE_TOOLS.map((id) => ({ id, readable: TOOL_TEXT[id].readable })),
     agents: Object.keys(CODEPUPPY_AGENT_TEXT),
     sourceClasses: [...ToolClass.literals],
     authorityKinds: authorityMembers.map((member) => member.fields.kind.literal),
     providerIds: [catalog.platformProvider.id],
+    // 平台对外 MCP 的动作名(「外部使用 mcp」,owner 2026-12-03):插件工具的可读动作不得与它撞名。
     platformTools: [...CLOUD_MCP_TOOLS],
-    modelFunctionNames: [
-      ...Object.keys(TOOL_TEXT),
-      ...CLOUD_MCP_TOOLS.map((tool) => mcpToolName(CLOUD_MCP_SERVER_NAME, tool)),
-      ...officeFunctions,
-    ],
+    // 原生云工具已在 TOOL_TEXT 里(`cloud_*`);桌面不再产生 `<云 server>_<动作>` 这一族函数名。
+    modelFunctionNames: [...Object.keys(TOOL_TEXT), ...officeFunctions],
   }
 }
 
@@ -99,6 +103,11 @@ export function codepuppyNameViolations(names: CodepuppyNames): string[] {
   }
   for (const name of [...names.sourceClasses, ...names.authorityKinds].filter((value) => NEUTRAL.has(value)))
     if (OLD_NAME.test(name)) out.push(`neutral: old name ${JSON.stringify(name)}`)
+  const listed = new Set<string>(CLOUD_NATIVE_TOOLS)
+  for (const tool of names.cloudTools) {
+    if (!listed.has(tool.id) || !tool.id.startsWith("cloud_")) out.push(`cloudTools: ${JSON.stringify(tool.id)} is not a native cloud tool`)
+    if (tool.readable !== `codepuppy:${tool.id}`) out.push(`cloudTools: ${JSON.stringify(tool.id)} must read codepuppy:${tool.id}`)
+  }
   const platform = new Set(names.platformTools)
   for (const tool of names.pluginTools) {
     const action = tool.readable.slice(tool.readable.indexOf(":") + 1)

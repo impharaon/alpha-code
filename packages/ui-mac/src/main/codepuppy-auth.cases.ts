@@ -81,6 +81,7 @@ mock.module("./logging", () => ({
 const {
   PlatformAccessTokenBundleError,
   applyAuthEnv,
+  cloudAccessState,
   decodeTokenResponse,
   getAccessToken,
   getArchiveAccessToken,
@@ -340,27 +341,13 @@ describe("purpose-keyed platform access token response", () => {
     })
   })
 
-  test("`#1195` optional top-level mcp_access_token: absent is legal, present rides through opaquely", () => {
+  // `#1897`(ADR-055):桌面不再连云 MCP,顶层 `mcp_access_token` 不再被消费 —— 在不在、什么形状都不看,也不进解码结果。
+  test("`#1897` top-level mcp_access_token is ignored: absent, opaque or malformed, it neither reaches the result nor fails the decode", () => {
     const bundle = tokenBundle()
-    // 缺席 ⇒ 结果里没有这个键(不是 undefined 值,是不存在)。
-    expect("mcp_access_token" in decodeTokenResponse({ platform_access_tokens: bundle })).toBe(false)
-    // 在场 ⇒ 不透明传递:不是 JWT 也照收(decodeTokenClaims 钉的是 platform_access,
-    // 对本 token 结构性不适用;真伪由 RS 验)。
-    expect(
-      decodeTokenResponse({ platform_access_tokens: bundle, mcp_access_token: "opaque-mcp-credential" }),
-    ).toMatchObject({ mcp_access_token: "opaque-mcp-credential" })
-  })
-
-  test("`#1195` a present-but-broken mcp_access_token fails loud as a contract error, not a bundle error", () => {
-    for (const broken of ["", 42, null, { token: "x" }]) {
-      let thrown: unknown
-      try {
-        decodeTokenResponse({ platform_access_tokens: tokenBundle(), mcp_access_token: broken })
-      } catch (error) {
-        thrown = error
-      }
-      expect(thrown).toBeInstanceOf(ContractIncompatibleError)
-      expect(thrown).not.toBeInstanceOf(PlatformAccessTokenBundleError)
+    for (const value of [undefined, "opaque-mcp-credential", "", 42, null, { token: "x" }]) {
+      const decoded = decodeTokenResponse({ platform_access_tokens: bundle, ...(value === undefined ? {} : { mcp_access_token: value }) })
+      expect("mcp_access_token" in decoded).toBe(false)
+      expect(decoded.platform_access_tokens).toEqual(bundle)
     }
   })
 
@@ -390,20 +377,12 @@ describe("stored bundle consumption", () => {
     expect<string | undefined>(process.env.CODEPUPPY_CLOUD_TOKEN).toBe(bundle["cloud.dispatch"])
   })
 
-  test("`#1195` applyAuthEnv writes CODEPUPPY_MCP_TOKEN from the stored opaque credential, and clears a stale one", () => {
-    process.env.CODEPUPPY_MCP_TOKEN = "stale-from-previous-identity"
+  // `#1897`:applyAuthEnv 不再写 CODEPUPPY_MCP_TOKEN —— 旧版本存下的凭证里即使还有 mcpAccessToken 也一样。
+  test("`#1897` applyAuthEnv never writes CODEPUPPY_MCP_TOKEN, even from a credential an older build stored with mcpAccessToken", () => {
+    delete process.env.CODEPUPPY_MCP_TOKEN
     storeAuth({ platformAccessTokens: tokenBundle(), mcpAccessToken: "minted-mcp-token" })
-    expect(process.env.CODEPUPPY_MCP_TOKEN).toBe("minted-mcp-token")
-
-    // 缺席 ⇒ 权威清除(A8 同款):不残留上一身份/上一信封的值。
-    process.env.CODEPUPPY_MCP_TOKEN = "stale-again"
-    storeAuth({ platformAccessTokens: tokenBundle() })
     expect(process.env.CODEPUPPY_MCP_TOKEN).toBeUndefined()
-
-    // DEV_PLATFORM_TOKEN 不得顶进来:它是 platform_access 形状的静态短路,受众错了(I4)。
-    process.env.DEV_PLATFORM_TOKEN = jwt("model.invoke", "dev")
-    storeAuth({ platformAccessTokens: tokenBundle() })
-    expect(process.env.CODEPUPPY_MCP_TOKEN).toBeUndefined()
+    expect(process.env.CODEPUPPY_CLOUD_TOKEN).toBe(tokenBundle()["cloud.dispatch"])
   })
 
   test("DEV_PLATFORM_TOKEN keeps precedence while still enforcing the requested purpose", () => {
@@ -442,6 +421,27 @@ describe("stored bundle consumption", () => {
     storeAuth({ platformAccessTokens: bundle, expiresAt: 1 })
     expect(getAuthState()).toMatchObject({ status: "logged-out", expiresAt: 1 })
     expect(isStoredTokenExpired()).toBe(false)
+  })
+})
+
+describe("#1897 AC-08 S1 — cloud access follows the credential, not the model mode", () => {
+  test("a platform account in BYOK mode keeps cloud ready while the app-written platform model address is cleared; recovering and logged-out are their own states", () => {
+    const bundle: Partial<Record<RoutePurpose, string>> = tokenBundle()
+    const future = Date.now() + 60_000
+    storeAuth({ platformAccessTokens: bundle, expiresAt: future })
+    expect(cloudAccessState()).toBe("ready")
+    expect(process.env.CODEPUPPY_BASE_URL).toMatch(/\/v1$/)
+
+    storeAuth({ platformAccessTokens: bundle, expiresAt: future, mode: "byok" })
+    expect(cloudAccessState()).toBe("ready")
+    expect(process.env.CODEPUPPY_BASE_URL).toBeUndefined()
+
+    storeAuth({ platformAccessTokens: bundle, expiresAt: 1, mode: "byok" })
+    expect(cloudAccessState()).toBe("recovering")
+
+    delete bundle["cloud.read"]
+    storeAuth({ platformAccessTokens: bundle, expiresAt: future })
+    expect(cloudAccessState()).toBe("logged-out")
   })
 })
 
@@ -498,7 +498,8 @@ describe("refresh bundle rotation", () => {
     })
   })
 
-  test("`#1195` refresh rotates the mcp credential with the envelope, and an envelope without it clears everything (I6)", async () => {
+  // `#1897`:刷新信封里的 mcp_access_token 不落盘、不进 env。旧版本存下的那份原样留在加密凭据里、没有任何读者(不做迁移)。
+  test("`#1897` refresh ignores the envelope's mcp credential: neither stored nor exported", async () => {
     storeAuth({
       platformAccessTokens: tokenBundle(),
       mcpAccessToken: "mcp-old",
@@ -506,9 +507,6 @@ describe("refresh bundle rotation", () => {
       expiresAt: 1,
       lifetimeMs: 1000,
     })
-    expect(process.env.CODEPUPPY_MCP_TOKEN).toBe("mcp-old")
-
-    // ① 信封带新值 ⇒ env 与持久态一起轮换。
     globalThis.fetch = fetchStub(async () =>
       jsonResponse({
         platform_access_tokens: tokenBundle("new"),
@@ -517,19 +515,8 @@ describe("refresh bundle rotation", () => {
         expires_in: 3600,
       }))
     expect(await refreshTokens()).toMatchObject({ outcome: "refreshed" })
-    expect(process.env.CODEPUPPY_MCP_TOKEN).toBe("mcp-new")
-    expect(readStoredAuth()).toMatchObject({ mcpAccessToken: "mcp-new" })
-
-    // ② 信封缺席 ⇒ 整体清除,不保留旧值当回退(15 分钟 TTL 的旧值只会 401;I6 无回退)。
-    globalThis.fetch = fetchStub(async () =>
-      jsonResponse({
-        platform_access_tokens: tokenBundle("newer"),
-        refresh_token: "refresh-newer",
-        expires_in: 3600,
-      }))
-    expect(await refreshTokens()).toMatchObject({ outcome: "refreshed" })
     expect(process.env.CODEPUPPY_MCP_TOKEN).toBeUndefined()
-    expect(readStoredAuth()).not.toMatchObject({ mcpAccessToken: expect.anything() })
+    expect(readStoredAuth()).not.toMatchObject({ mcpAccessToken: "mcp-new" })
   })
 
   test("`#1324` refresh rotates the archive credential with the envelope; an envelope without it clears it", async () => {
@@ -1003,7 +990,7 @@ describe("alpha-web#283 client id cut-over", () => {
     expect(bodies).toEqual([{ grant_type: "refresh_token", client_id: "codepuppy", refresh_token: "refresh-old" }])
     expect(process.env.CODEPUPPY_API_KEY).toBe(fresh["model.invoke"])
     expect(process.env.CODEPUPPY_CLOUD_TOKEN).toBe(fresh["cloud.dispatch"])
-    expect(process.env.CODEPUPPY_MCP_TOKEN).toBe("mcp-new")
+    expect(process.env.CODEPUPPY_MCP_TOKEN).toBeUndefined() // #1897:信封里的 mcp 凭证不再被消费
     PURPOSES.forEach((purpose) => expect(getAccessToken(purpose)).toBe(fresh[purpose]))
     expect(getArchiveAccessToken()).toBe("archive-new")
     expect(getAuthState()).toMatchObject({ status: "logged-in", platformStatus: "ready" })
@@ -1062,7 +1049,6 @@ describe("refresh compare-and-set before commit", () => {
     const newBundle = tokenBundle("new")
     storeAuth({
       platformAccessTokens: tokenBundle(),
-      mcpAccessToken: "mcp-live", // #1195:让下面的 logout 断言真的有值可清
       refreshToken: "refresh-old",
       expiresAt: 1,
       lifetimeMs: 1000,
@@ -1102,7 +1088,6 @@ describe("refresh compare-and-set before commit", () => {
     PURPOSES.forEach((purpose) => expect(getAccessToken(purpose)).toBeUndefined())
     expect(process.env.CODEPUPPY_API_KEY).toBeUndefined()
     expect(process.env.CODEPUPPY_CLOUD_TOKEN).toBeUndefined()
-    expect(process.env.CODEPUPPY_MCP_TOKEN).toBeUndefined() // #1195:登出同样清 mcp 凭证 env
     // 丢弃 = 不持久化、不发布、不换血(structural respawn 只有 logout 自己那一次)
     expect(readStoredAuth()).toEqual({ mode: "byok" })
     expect(sends.length).toBe(publishedByLogout)
@@ -1674,7 +1659,7 @@ test("app-filled engine addresses follow the latest preferred endpoints on the n
   initEndpoints(dataPath, () => {})
   applyAuthEnv()
   expect(process.env.CODEPUPPY_BASE_URL).toBe("http://127.0.0.1:1/second/v1")
-  expect(process.env.CODEPUPPY_CLOUD_MCP_URL).toBe("http://127.0.0.1:1/second-cloud/mcp")
+  expect(process.env.CODEPUPPY_CLOUD_MCP_URL).toBeUndefined() // #1897:不再推导云 MCP 地址
 })
 
 // Integration layer: the production PKCE/token exchange, using this file's existing token-service fixture.

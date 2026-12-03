@@ -1,4 +1,4 @@
-// REQ-236 `#1553` AC3 —— 暂存附件的读取指令:工具 id 由 mcpEngineToolId 推导、路径是 attachmentAbsolutePath 算出的绝对路径;
+// REQ-236 `#1553` AC3 —— 暂存附件的读取指令:工具 id 由 mcpEffectiveName 推导、路径是 attachmentAbsolutePath 算出的绝对路径;
 // 读取工具不可用时改为如实告知;指令每个字都由登记簿解释;renderer 用同一个函数判「已读取」。
 import { describe, expect, test } from "bun:test"
 import {
@@ -8,7 +8,7 @@ import {
 } from "../../ui-mac/src/shared/attachment-path"
 import { attachmentReadOf } from "../../ui-mac/src/renderer/codepuppy-ui/session-timeline/timeline-attachments"
 import { createAttachmentReaderHooks, mediaAttachmentOfText, mediaInstruction, attachmentInstruction } from "./attachment-reader-hooks"
-import { mcpEngineToolId } from "./cloud-websearch-kill"
+import { mcpEffectiveName } from "./policy/identity"
 import { explainAttachmentBlock } from "./context-injection"
 
 const DIR = "/Users/me/项目 A"
@@ -34,9 +34,9 @@ const stagedPart = (m: StagedAttachmentMeta, id = "prt_02") => ({
 const connected = { "codepuppy-word": { status: "connected" }, "codepuppy-pdf": { status: "connected" } }
 
 describe("attachmentInstruction", () => {
-  test("读取工具就绪:工具 id = mcpEngineToolId(第一方服务名, 远端工具名),path = attachmentAbsolutePath(实例目录, 记录路径)", () => {
+  test("读取工具就绪:工具 id = mcpEffectiveName(第一方服务名, 远端工具名),path = attachmentAbsolutePath(实例目录, 记录路径)", () => {
     const text = attachmentInstruction(meta(), DIR, connected)
-    expect(text).toContain(mcpEngineToolId("codepuppy-word", "read_docx"))
+    expect(text).toContain(mcpEffectiveName("codepuppy-word", "read_docx"))
     expect(text).toContain("codepuppy-word_read_docx")
     expect(text).toContain(attachmentAbsolutePath(DIR, meta().path))
     expect(explainAttachmentBlock(text)).toEqual({ ok: true, id: "attachment.read", kind: "wrapper" })

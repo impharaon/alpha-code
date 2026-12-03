@@ -44,7 +44,6 @@ import { CodePuppyBoundary } from "./codepuppy-ui/codepuppy-boundary"
 import { ContractHealthProvider } from "./codepuppy-ui/providers"
 import { McpSignInDialog } from "./codepuppy-ui/mcp-sign-in-dialog"
 import { PermissionWatcher } from "./codepuppy-ui/permission-watcher"
-import { CloudRunWatcher } from "./codepuppy-ui/cloud-run-watcher"
 import { ExtTrustWatcher } from "./codepuppy-ui/ext-trust-watcher"
 import { CodePuppySidebar } from "./sidebar/codepuppy-sidebar"
 import { type CodePuppyProjectsApi, useCodePuppyProjects } from "./sidebar/use-projects"
@@ -587,9 +586,7 @@ render(() => {
               {/* REQ-125 C7/C8:会话页 composer = CodePuppyComposer 经 seam 会话页直挂(session surface
                   内部,零 Portal/零选择器),时间线为 session surface 内自持 typed leaf —— 旧的
                   composer/时间线 DOM 接管注入件已全部删除。 */}
-              <CodePuppyBoundary name="CloudRunWatcher">
-                <CloudRunWatcher server={sidebarServer} projects={codepuppyProjects} />
-              </CodePuppyBoundary>
+              {/* #1897(ADR-055):云任务受理即由主进程跟踪、产物核验落盘后回流到发起会话,不再从会话事件流里找 job id。 */}
               {/* REQ-060 信任门:进入项目会话时检测项目自带可执行扩展 → per-project consent → dispose 生效 */}
               <CodePuppyBoundary name="ExtTrustWatcher">
                 <ExtTrustWatcher server={sidebarServer} />

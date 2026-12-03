@@ -68,7 +68,10 @@ export type CodePuppyBootstrap = {
     /** 非空的模型 id;缺席 = 没导出(用目录默认)。空串就是没导出 */
     defaultModelOverride?: string
   }
-  /** main 解析出合格的云 MCP 地址时在场 */
+  /**
+   * 治理云 MCP 的定义。ADR-055(`#1897`)后桌面 main 不再写它:云能力改走 ext 原生工具,这一段只留给 ADR-041 修订段原样保留的
+   * MCP 铸造路径与上游 `core/src/mcp/client.ts` 的读法(两者在它缺席时休眠)。
+   */
   cloudMcp?: {
     directUrl?: CredentialFreeUrl
     /** 配置里那一条 MCP 的名字 */
@@ -173,11 +176,6 @@ export function isCredentialFreeUrl(value: string): value is CredentialFreeUrl {
   const local = url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname)
   if (url.protocol !== "https:" && !local) return false
   return url.username === "" && url.password === "" && url.search === "" && url.hash === "" && !/[?#]/.test(value)
-}
-
-/** 今天的 CODEPUPPY_CLOUD_MCP_ARM:kill-switch 下云 MCP 只由 ext 装。 */
-export function cloudMcpArmed(document: CodePuppyBootstrap): boolean {
-  return document.webSearch.killSwitch && document.cloudMcp !== undefined
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"])

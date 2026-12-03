@@ -35,6 +35,7 @@ import {
   type ToolCardKind,
 } from "./tool-card-model"
 import { DIFF_MAX_ROWS, DIFF_PATCH_MAX_CHARS, diffViewOf } from "./tool-diff"
+import { CLOUD_NATIVE_TOOLS } from "@opencode/schema/codepuppy-cloud-tools"
 
 /** builtin 快照(#878 铸造形状):identity 驱动分派的默认正向夹具。 */
 function builtinDisplay(name: string): ToolDisplaySnapshotV1 {
@@ -1389,4 +1390,57 @@ test("standard MCP progress shows as a percentage (or a bare count) on the runni
   // Finished calls carry no progress on the line.
   const done = toolStepLineOf(part("docs_index", { status: "completed", metadata: { "codepuppy.mcp.progress": { progress: 3, total: 10 } } }, display))
   expect(done.progress).toBeUndefined()
+})
+
+// `#1897` AC-09 T2:同一个云操作的两代记录 —— 原生插件工具 `cloud_<op>`(ADR-055)与 0.2.8 / 0.3.0 的云 MCP 短名 —— 落到同一条
+// 卡片规则:同一类别、同一个标题、同一个云操作名。规则表若仍按 MCP 短名查(不经 `cloudFacadeOperationName`),原生那一行查不到、
+// 落成第三方降级卡,当场红。历史专有的短名(`await`、`artifacts`、`schedule_*`)不在 `CloudOperation` 里,照样出卡。
+describe("#1897 T2 two generations of cloud tool records share one card rule", () => {
+  const DIGEST = `sha256:${"b".repeat(64)}`
+  const native = (op: string): ToolDisplaySnapshotV1 => ({
+    identity: { source: "plugin", origin: "codepuppy-cloud", name: `cloud_${op}` },
+    technicalId: `cloud_${op}`,
+    authority: { kind: "codepuppy-cloud", bindingId: "native:codepuppy-cloud", evidenceDigest: DIGEST },
+  })
+  const legacy = (op: string): ToolDisplaySnapshotV1 => ({
+    identity: { source: "mcp", origin: "codepuppy", name: op },
+    technicalId: `codepuppy_${op}`,
+    authority: { kind: "codepuppy-cloud", bindingId: "mcp:codepuppy", evidenceDigest: DIGEST },
+  })
+  const card = (value: ToolPart) => {
+    const dispatch = toolCardDispatchOf(value)
+    return {
+      kind: dispatch.kind,
+      category: dispatch.category,
+      metadataOnly: dispatch.metadataOnly,
+      cloudRule: dispatch.cloudRule,
+      cloudOperation: dispatch.cloudOperation,
+      titleKey: toolCardHeadOf(value).titleKey,
+    }
+  }
+
+  test("every native cloud tool and its historic MCP short name render the same card", () => {
+    for (const name of CLOUD_NATIVE_TOOLS) {
+      const op = name.slice("cloud_".length)
+      const fresh = card(part(name, undefined, native(op)))
+      expect(fresh.kind, name).toBe("cloud")
+      expect(fresh.cloudOperation, name).toBe(op)
+      expect(fresh.titleKey, name).toBe(fresh.cloudRule?.titleKey)
+      expect(card(part(`codepuppy_${op}`, undefined, legacy(op))), name).toEqual(fresh)
+    }
+  })
+
+  test("0.2.8 short names outside the native set (schedule_*, await, artifacts) still render their cloud card", () => {
+    for (const op of ["schedule_create", "schedule_list", "schedule_delete", "await", "artifacts"]) {
+      const historic = card(part(`codepuppy_${op}`, undefined, legacy(op)))
+      expect(historic.kind, op).toBe("cloud")
+      expect(historic.cloudOperation, op).toBe(op)
+      expect(historic.titleKey, op).toBe(`codepuppy.timeline.cloud.${op.replace(/_(\w)/g, (_, c: string) => c.toUpperCase())}`)
+    }
+  })
+
+  test("a third-party plugin with a native cloud name but no proof stays a degraded card", () => {
+    const forged = { ...native("dispatch"), authority: { kind: "not-asserted" } } as ToolDisplaySnapshotV1
+    expect(card(part("cloud_dispatch", undefined, forged)).kind).not.toBe("cloud")
+  })
 })

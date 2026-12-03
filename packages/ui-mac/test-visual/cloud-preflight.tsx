@@ -1,11 +1,10 @@
-// #1686 几何 harness:挂**生产**的两种云发送框与组件库卡片 + 生产 CSS,只桩 IPC 与数据。
+// #1686 几何 harness:挂**生产**的云发送框(`#1897` 起是同一个 CloudFormBox 的两个分支)与组件库卡片 + 生产 CSS,只桩 IPC 与数据。
 // 场景经 `?box=form|legacy|code-review&state=ok|wallet|loading|not-ready` 或 `?scene=popover&state=value|pending` 选择,
 // `?theme=dark` 切深色。由 src/renderer/extensions/cloud-preflight.browser.scenario.test.ts 驱动、量几何。
 import { render } from "solid-js/web"
 import type { AccountStatusV1 } from "@codepuppy/contracts-consumer"
 import { setLocale } from "../src/renderer/i18n"
 import { CloudFormBox } from "../src/renderer/extensions/cloud-form-box"
-import { CloudDispatchBox } from "../src/renderer/extensions/cloud-dispatch-box"
 import { Card } from "../src/renderer/codepuppy-ui/Card"
 import { KeyValueList } from "../src/renderer/codepuppy-ui/KeyValueList"
 import producer from "../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/account-status.json"
@@ -48,7 +47,6 @@ const reply = () =>
     confirmUpload: async () => ({ status: "cancelled" }),
     cancelUpload: async () => ({ status: "cancelled" }),
     status: async () => ({ error: "unused" }),
-    saveRun: async () => ({ ok: true, dir: "/r", files: [], warnings: [], failures: [] }),
     cancel: async () => ({ schema_version: 1, job_id: accepted.value.job_id, status: "cancelling", accepted: true }),
     subscribe: async () => ({ ok: true }),
     unsubscribe: async () => ({ ok: true }),
@@ -100,7 +98,8 @@ function Scene() {
         {box === "form" ? (
           <CloudFormBox cloud={form} ready={ready} />
         ) : (
-          <CloudDispatchBox spec={{ pipelineKind: box === "code-review" ? "code-review" : "research", budgetDefaults: { max_iter: 3 } } as never} ready={ready} />
+          // `#1897`:旧式管线条目(原 CloudDispatchBox)并入 CloudFormBox 的 `spec` 分支。
+          <CloudFormBox spec={{ pipelineKind: box === "code-review" ? "code-review" : "research", budgetDefaults: { max_iter: 3 } } as never} ready={ready} />
         )}
       </div>
     </div>

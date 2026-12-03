@@ -4,7 +4,7 @@
 // 只有上游测试层自己也替掉的那几样(权限的问答、MCP 连接)是桩 —— 与上游插件测试同一个口径。
 //
 // MCP:上游测试层的 MCP 服务对 transform 不回调(没有 server 可重建),这里换成一个按 2.x `MCPEditor` 接口记账的服务,
-// 让 ext 的 mcp.transform 真被宿主调用(`installCloudMcp` / 项目 MCP / 归属计算走的都是生产代码)。
+// 让 ext 的 mcp.transform 真被宿主调用(项目 MCP / 第一方 Office 连接器 / `{workspace}` 替换走的都是生产代码)。
 //
 // 文件名带 `.harness.ts`:它 import 上游的测试目录,不进 ext 的 typecheck(tsconfig exclude),也不是一个测试文件。
 

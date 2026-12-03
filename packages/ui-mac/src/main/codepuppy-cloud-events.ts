@@ -22,6 +22,7 @@
 import { resolveEndpoints } from "./codepuppy-endpoints"
 import { getAccessToken } from "./codepuppy-auth"
 import { getLogger } from "./logging"
+import { mainOutboundFetch } from "./main-outbound"
 import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
 import { scrubInlineContent } from "../shared/cloud-artifact-descriptor"
 import { getCloudJobStatus } from "./codepuppy-cloud-jobs"
@@ -65,7 +66,8 @@ export function subscribeCloudJobEvents(jobId: string, sink: (ev: CloudJobEvent)
       let gotEvent = false
       try {
         bumpIdle()
-        const res = await fetch(`${base}${CODEPUPPY_PATHS.cloudJobs}/${encodeURIComponent(jobId)}/events`, {
+        // #1898:与 main 其它出网同一条传输(全路径代理继承);组合根没装时它就是全局 fetch。
+        const res = await mainOutboundFetch(`${base}${CODEPUPPY_PATHS.cloudJobs}/${encodeURIComponent(jobId)}/events`, {
           headers: { authorization: `Bearer ${token}`, ...(lastId ? { "last-event-id": lastId } : {}) },
           signal: ctrl.signal,
         })

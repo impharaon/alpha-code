@@ -10,12 +10,16 @@
 export interface CodePuppyCapabilities {
   /**
    * 这一轮模型的工具表里**至少有一个** web search 工具(本地 keyless `websearch` 或云
-   * `codepuppy_web_search`)。两条腿都对**每个** provider 可见,所以提示里那句
+   * `cloud_web_search`)。两条腿都对**每个** provider 可见,所以提示里那句
    * "not just the default provider" 对两条腿都成立(`#1414` 勘破 §3.2)。
    */
   websearch?: boolean
-  /** The cloud tool gateway (`cloud.*` MCP) is registered this session (ADR-002 dispatch seam). */
-  cloudDispatch?: boolean
+  /**
+   * `#1897`(ADR-055,ADR-005 第 0 层):云能力就绪态为 `ready`(已登录、凭据不在续期)。为真时提示列出这一轮模型工具表里的
+   * 原生 `cloud_*`(名单由调用方作为 {@link buildCodePuppyIdentity} 的第二个参数传入,本模块零 import);为假时提示说云工具存在、
+   * 要先调 `codepuppy_access`。与对话用平台还是自带密钥无关。
+   */
+  cloudReady?: boolean
 }
 
 /**
@@ -30,18 +34,22 @@ export interface CodePuppyCapabilities {
 export function buildCodePuppyCapabilities(input: {
   /** 本地 keyless `websearch` 这一轮在不在模型工具表里。 */
   localWebSearch: boolean
-  /** 云 `codepuppy_web_search` 这一轮在不在模型工具表里。 */
+  /** 云 `cloud_web_search` 这一轮在不在模型工具表里、且可用。 */
   cloudWebSearch: boolean
-  /** 云 MCP server(`cloud.*` 工具面)这一轮注册了没有。 */
-  cloudDispatch: boolean
+  /** 主进程的云能力就绪态(`CloudAccessStateV1`;本模块零 import,所以写成字面量联合)。 */
+  cloudAccess: "ready" | "recovering" | "logged-out"
 }): CodePuppyCapabilities {
   return {
     websearch: input.localWebSearch || input.cloudWebSearch,
-    cloudDispatch: input.cloudDispatch,
+    cloudReady: input.cloudAccess === "ready",
   }
 }
 
-export function buildCodePuppyIdentity(caps: CodePuppyCapabilities = {}): string {
+/**
+ * @param cloudTools 这一轮模型工具表里的原生 `cloud_*` 工具名(调用方从 schema 的 `CLOUD_NATIVE_TOOLS` 减去本轮被拒的)。
+ *   只在 `caps.cloudReady` 时写进提示。
+ */
+export function buildCodePuppyIdentity(caps: CodePuppyCapabilities = {}, cloudTools: readonly string[] = []): string {
   const out: string[] = [
     "# Code Puppy",
     "",
@@ -56,9 +64,13 @@ export function buildCodePuppyIdentity(caps: CodePuppyCapabilities = {}): string
     capLines.push(
       "- Web search is enabled for every model in this app (not just the default provider) — reach for it whenever a task needs current or external information.",
     )
-  if (caps.cloudDispatch)
+  if (caps.cloudReady && cloudTools.length > 0)
     capLines.push(
-      "- A cloud tool gateway is connected: when `cloud.*` tools appear in your tool list you may dispatch heavy non-coding work (deep research, long batch jobs) to them and fold the result back into the session.",
+      `- Code Puppy cloud tools are ready for the signed-in account: ${cloudTools.map((name) => `\`${name}\``).join(", ")}. Billed ones charge that account per call; \`cloud_account_status\` is free and shows the allowance. A task started with \`cloud_dispatch\` posts its files back to this session by itself.`,
+    )
+  else
+    capLines.push(
+      "- Code Puppy has built-in cloud tools (`cloud_*`). They need a signed-in Code Puppy account and were not ready when this engine started: call `codepuppy_access` to check before relying on any of them.",
     )
 
   if (capLines.length) out.push("", "## Capabilities available this session", ...capLines)

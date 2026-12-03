@@ -77,6 +77,42 @@ const SAMPLES: Record<ContractName, () => Promise<unknown>> = {
   WebFetchResultV1: async () => ({ url: "https://example.com", status: 200, content_type: "text/html", content: "<p>x</p>" }),
   VisionResultV1: async () => ({ text: "a cat", model: "qwen", fallback_used: false, usage: { prompt_tokens: 1, completion_tokens: 1 } }),
   DecideResultV1: async () => ({ model: "jev", answers: { q1: { type: "noul", noul: 0.5 } } }),
+  // #1897: the native cloud tools' requests (desktop-produced) and the sync image result (no published sample).
+  WebSearchRequestV1: async () => ({ query: "q", max_results: 5 }),
+  WebFetchRequestV1: async () => ({ url: "https://example.com" }),
+  VisionRequestV1: async () => ({ image: "iVBORw0KGgo=", mime: "image/png" }),
+  DecideRequestV1: async () => ({ state: "text", questions: { q1: { type: "noul", instructions: "is it?" } } }),
+  ImageGenerationInputV1: async () => ({ prompt: "a red cube" }),
+  ImageGenerationResultV1: async () => {
+    const id = `art_tool_image_generate_${"0".repeat(32)}`
+    return {
+      provider: "openai",
+      model: "gpt-image-2.5-flare",
+      width: 1024,
+      height: 1024,
+      image_count: 1,
+      reservation_id: "res_fixture",
+      input_tokens: 10,
+      output_tokens: 20,
+      artifacts: [
+        {
+          schemaVersion: 1,
+          id,
+          source: "cloud",
+          name: "image.png",
+          size: 3,
+          claimedMime: "image/png",
+          detectedMime: "image/png",
+          sha256: "a".repeat(64),
+          trust: "platform",
+          role: "primary",
+          contentRef: { kind: "http-stream", url: `/v1/cloud/artifacts/${id}/content`, auth: "bearer" },
+          verification: { status: "verified" },
+          provenance: { producer: "tool", tool: "image_generate" },
+        },
+      ],
+    }
+  },
   VideoModelsV1: () => wrapped(platform("contracts/v1/fixtures/video-understanding/models-test-price.json")),
   VideoUnderstandingResultV1: () => wrapped(platform("contracts/v1/fixtures/video-understanding/result.json")),
   VideoJobResultV1: () => wrapped(platform("contracts/v1/fixtures/video-understanding/job-inline.json")),

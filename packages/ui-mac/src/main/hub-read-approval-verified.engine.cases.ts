@@ -84,3 +84,49 @@ describe("助手的只读查找 / 状态:出货形态的身份 + 上一版留下
     }
   }, 120_000)
 })
+
+/** 一个会话里依次调这些工具;询问一律拒掉。返回每只工具被问到的动作与身份快照。 */
+async function rounds(agent: string, calls: ReadonlyArray<readonly [string, Record<string, unknown>]>) {
+  const owner = (await send("POST", "/api/session", { location: { directory: projectDirectory }, agent, model: { id: "m", providerID: "codepuppy" } })).json.data as { id: string }
+  const asked: Record<string, string[]> = {}
+  for (const [name, args] of calls) {
+    asked[name] = []
+    await send("POST", `/api/session/${owner.id}/prompt`, { text: `CP-CALL ${JSON.stringify({ name, args })}` })
+    const settled = send("POST", `/api/experimental/session/${owner.id}/wait`)
+    for (let i = 0; i < 200; i++) {
+      if (await Promise.race([settled.then(() => true), Bun.sleep(40).then(() => false)])) break
+      for (const request of ((await send("GET", `/api/session/${owner.id}/permission`)).json?.data ?? []) as Array<{ id: string; action: string }>) {
+        asked[name]!.push(request.action)
+        await send("POST", `/api/session/${owner.id}/permission/${request.id}/reply`, { decision: "reject" })
+      }
+    }
+    await settled
+  }
+  const messages = ((await send("GET", `/api/session/${owner.id}/message?order=asc&limit=200`)).json?.data ?? []) as Array<{ content?: Array<Record<string, any>> }>
+  const display = (name: string) => messages.flatMap((message) => message.content ?? []).find((item) => item.type === "tool" && item.name === name)?.state?.metadata?.codepuppyDisplay
+  return { asked, display }
+}
+
+const cloudCalls = (tool: string) => fakeMainReceived.filter((message) => message.type === "codepuppy.cloud.call" && (message as { tool?: string }).tool === tool).length
+
+// #1897 偏离 8(计划 P1、P2):原生云工具真注册进插件宿主之后的规则求值。交互只读与请求审批两档:云状态查询与
+// codepuppy_access 照常执行、零询问;付费云工具每次先问,拒绝后一次都没到 main。身份是随包清单核验后铸的云身份(I2 真引擎一侧)。
+describe("#1897 P1/P2 native cloud tools on the read-only and approval tiers", () => {
+  const READS = [["cloud_status", { job_id: "job_1" }], ["cloud_account_status", {}], ["codepuppy_access", {}]] as const
+  const PAID = [["cloud_dispatch", { autonomy: "pipeline", kind: "research", input: { question: "q" } }], ["cloud_image_generate", { prompt: "a cat" }]] as const
+
+  test("reads run with no approval on both tiers; paid tools ask once on the read-only tier and never reach main when rejected", async () => {
+    for (const tier of ["codepuppy-ask", "codepuppy-readonly"] as const) {
+      const before = { status: cloudCalls("cloud_status"), account: cloudCalls("cloud_account_status") }
+      const round = await rounds(tier, READS)
+      expect([tier, round.asked]).toEqual([tier, { cloud_status: [], cloud_account_status: [], codepuppy_access: [] }])
+      expect([tier, cloudCalls("cloud_status") - before.status, cloudCalls("cloud_account_status") - before.account]).toEqual([tier, 1, 1])
+      const identity = round.display("cloud_status")
+      expect([identity?.identity?.source, identity?.identity?.origin, identity?.authority?.kind]).toEqual(["plugin", "codepuppy-cloud", "codepuppy-cloud"])
+    }
+    const before = { dispatch: cloudCalls("cloud_dispatch"), generate: cloudCalls("cloud_image_generate") }
+    const paid = await rounds("codepuppy-readonly", PAID)
+    expect([paid.asked.cloud_dispatch?.length, paid.asked.cloud_image_generate?.length]).toEqual([1, 1])
+    expect([cloudCalls("cloud_dispatch") - before.dispatch, cloudCalls("cloud_image_generate") - before.generate]).toEqual([0, 0])
+  }, 120_000)
+})

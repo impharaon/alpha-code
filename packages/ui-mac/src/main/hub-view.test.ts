@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Wildcard } from "../../../core/src/util/wildcard"
-import { CLOUD_DISPATCH_REMOTE_TOOL } from "../../../ext/src/cloud-contract-hook"
+import { CLOUD_NATIVE_TOOLS } from "../../../schema/src/codepuppy-cloud-tools"
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, type CodePuppySidecarOutbound, type HubViewRow } from "./codepuppy-sidecar-messages"
 import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
@@ -25,6 +25,7 @@ import {
   createHubViewService,
   skillActionFor,
   wildcardMatch,
+  type CodePuppySidecarHost,
   type HubViewDeps,
 } from "./hub-view"
 import { createReloadCoordinator } from "./reload-coordinator"
@@ -68,6 +69,8 @@ type Engine = {
   commands: Array<{ name: string }>
   sessions: Record<string, { permissions?: unknown }>
   cloudDispatch?: "enabled" | "ask" | "disabled"
+  /** main 推给 hub 的云能力就绪态(`#1897`;生产取 `cloudAccessState()`)。 */
+  cloudAccess: "ready" | "recovering" | "logged-out"
 }
 
 function engineFetch(engine: Engine, seen: string[]): typeof fetch {
@@ -97,15 +100,16 @@ function engineFetch(engine: Engine, seen: string[]): typeof fetch {
           services: engine.cloudDispatch
             ? [
                 {
-                  source: "mcp",
-                  origin: "codepuppy",
+                  // `#1897`(ADR-055):原生插件工具,服务来源 codepuppy-cloud(ADR-041 修订段的铸造路径)
+                  source: "plugin",
+                  origin: "codepuppy-cloud",
                   class: "codepuppy-cloud",
                   authority: { kind: "not-asserted" },
                   tools: [
                     {
-                      canonical: "mcp:codepuppy:dispatch",
-                      identity: { source: "mcp", origin: "codepuppy", name: "dispatch" },
-                      technicalId: "codepuppy_dispatch",
+                      canonical: "plugin:codepuppy-cloud:cloud_dispatch",
+                      identity: { source: "plugin", origin: "codepuppy-cloud", name: "cloud_dispatch" },
+                      technicalId: "cloud_dispatch",
                       authority: { kind: "not-asserted" },
                       effective: { state: engine.cloudDispatch, action: "allow", reason: { kind: "default", class: "codepuppy-cloud" } },
                       newlyDiscovered: false,
@@ -146,7 +150,7 @@ async function world(
   await record(globalRoot, { id: "cloud:docs", name: "cloud-docs", kind: "cloud" })
 
   const engine: Engine = {
-    mcp: { files: { status: "connected" }, codepuppy: { status: "connected" } },
+    mcp: { files: { status: "connected" } },
     skills: [
       { name: "writer", path: skillFile("writer") },
       { name: "twin", path: join(elsewhere, "SKILL.md") },
@@ -155,6 +159,7 @@ async function world(
     commands: [],
     sessions: {},
     cloudDispatch: "enabled",
+    cloudAccess: "ready",
   }
   const seen: string[] = []
   const coordinator = createReloadCoordinator({ log: () => {}, onChange: () => {} })
@@ -171,6 +176,7 @@ async function world(
     awaitServer: async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "pw" }),
     pendingFor: (directory, itemID) => coordinator.pendingFor(directory, itemID),
     fetch: engineFetch(engine, seen),
+    cloudAccess: () => engine.cloudAccess,
     timeoutMs: 2_000,
   }
   return { globalRoot, projectDir, workspace, engine, seen, coordinator, service: createHubViewService(deps) }
@@ -246,22 +252,23 @@ describe("hub-view 三档状态(§2.5)", () => {
       installed: true,
       enabled: true,
       state: "installed",
-      stateReason: { code: "cloud-policy", detail: "dispatch is ask by tool policy" },
+      stateReason: { code: "cloud-policy", detail: "cloud_dispatch is ask by tool policy" },
     })
     w.engine.cloudDispatch = undefined
     expect(row((await w.service.view(w.projectDir)).rows, "cloud:docs")).toMatchObject({
       state: "installed",
-      stateReason: { code: "cloud-tools", detail: "dispatch is not in this directory's tool list" },
+      stateReason: { code: "cloud-tools", detail: "cloud_dispatch is not in this directory's tool list" },
     })
     w.engine.cloudDispatch = "enabled"
-    w.engine.mcp.codepuppy = { status: "needs_auth" }
+    // `#1897` D-12:云连接的判据是 main 的云能力就绪态(原判据是云 MCP connected,随云 MCP 退役)
+    w.engine.cloudAccess = "recovering"
     expect(row((await w.service.view(w.projectDir)).rows, "cloud:docs")).toMatchObject({
       state: "installed",
-      stateReason: { code: "cloud-connection", detail: "cloud MCP needs_auth" },
+      stateReason: { code: "cloud-connection", detail: "cloud access is recovering" },
     })
-    w.engine.mcp.codepuppy = { status: "connected" }
+    w.engine.cloudAccess = "ready"
     expect(row((await w.service.view(w.projectDir)).rows, "cloud:docs").state).toBe("available")
-    expect(CLOUD_DISPATCH_TOOL).toBe(CLOUD_DISPATCH_REMOTE_TOOL)
+    expect(CLOUD_NATIVE_TOOLS).toContain(CLOUD_DISPATCH_TOOL)
   })
 
   // `#1531`(#1529 审计 Minor ①②):重载修不好的不给重载 —— MCP 要授权(原状态词透传)、没有核验判据的种类(存量 plugin)
@@ -300,11 +307,12 @@ describe("hub-view 三档状态(§2.5)", () => {
     })
     w.engine.mcp.files = { status: "pending", error: "fetch failed: connect ECONNREFUSED 127.0.0.1:443" }
     expect(row((await w.service.view(w.projectDir)).rows, "mcp:files").stateReason).toEqual({ code: "not-loaded", detail: "MCP pending" })
+    // `#1897`:云条目的「准备中」= main 的云能力就绪态在恢复中(原判据是云 MCP pending,随云 MCP 退役);有在途重载也不出重载入口。
     w.engine.cloudDispatch = "enabled"
-    w.engine.mcp.codepuppy = { status: "pending" }
+    w.engine.cloudAccess = "recovering"
     expect(row((await w.service.view(w.projectDir)).rows, "cloud:docs")).toMatchObject({
       state: "installed",
-      stateReason: { code: "cloud-connection", detail: "cloud MCP pending" },
+      stateReason: { code: "cloud-connection", detail: "cloud access is recovering" },
     })
     w.engine.mcp.files = { status: "failed" }
     expect(row((await w.service.view(w.projectDir)).rows, "mcp:files")).toMatchObject({
@@ -828,4 +836,116 @@ test("native source sync writes the ledger and returns states; write failure ans
   createCodePuppySidecarHost(deps).receive({ type: "codepuppy.package.source", operation: "sync", id: 9, directory: root, sources: [] }, (m) => void posted.push(m))
   expect(posted.at(-1)).toMatchObject({ id: 9, ok: false, code: "unavailable" })
   rmSync(root, { recursive: true, force: true })
+})
+
+// #1897(AC-02 N5 / AC-08 S2 的 main 一侧):云桥消息经同一个 sidecar 宿主收发 —— 接上即推就绪态、云调用交给执行面、
+// 回流推到受理为止:本台投进(admitted)或本台有该目录却没有会话(missing)⇒ 不再推;本台没有该目录(elsewhere)⇒ 留着,
+// 下次接上再推一次。
+describe("#1897 cloud bridge on the sidecar host", () => {
+  const run = { directory: "/work/project", sessionID: "ses_1", runId: "job_7", dir: "/work/project/.codepuppy/runs/job_7/artifacts", files: ["report.md"] }
+  type World = Awaited<ReturnType<typeof world>>
+  const host = (w: World, cloud?: Parameters<typeof createCodePuppySidecarHost>[0]["cloud"]) => {
+    return createCodePuppySidecarHost({
+      installName: () => undefined,
+      packageAuthorization: async () => ({ ok: false, reason: "not installed" }),
+      view: w.service,
+      requests: createHubRequestStages({ log: () => {} }),
+      searchSources: async () => ({ searchId: "search", query: "", sources: [], candidates: [] }),
+      install: async () => ({ ok: false, code: "unknown-id", detail: "unknown" }),
+      reloads: w.coordinator,
+      languageStatusChanged: () => {},
+      log: () => {},
+      ...(cloud ? { cloud } : {}),
+    })
+  }
+  const runs = (sent: CodePuppySidecarOutbound[]) => sent.filter((message) => message.type === "codepuppy.cloud.run-ready")
+  const admit = (target: CodePuppySidecarHost, runId: string, status: "admitted" | "missing" | "elsewhere") =>
+    target.receive({ type: "codepuppy.cloud.run-admission", directory: run.directory, runId, status }, () => {}, async () => ({ error: "unavailable" }) as never, (() => {}) as never)
+
+  test("a run is pushed until admitted or missing; elsewhere keeps it for the next attach", async () => {
+    const settled: string[] = []
+    const target = host(await world("cloud-runs"), {
+      call: async () => { throw new Error("unused") },
+      cancel: () => {},
+      access: () => ({ state: "ready", host: "cloud.test" }),
+      admissionSettled: (directory, runId) => void settled.push(`${directory}:${runId}`),
+    })
+    let sent: CodePuppySidecarOutbound[] = []
+    let detach = target.attach((message) => void sent.push(message))
+    expect(sent).toContainEqual({ type: "codepuppy.cloud.access", state: "ready", host: "cloud.test" })
+    target.cloudRunReady(run)
+    target.cloudRunReady({ ...run, runId: "job_8" })
+    target.cloudRunReady({ ...run, runId: "job_9" })
+    expect(runs(sent).map((message) => (message as { run: { runId: string } }).run.runId)).toEqual(["job_7", "job_8", "job_9"])
+    expect(admit(target, "job_7", "admitted")).toBe(true)
+    admit(target, "job_8", "missing")
+    admit(target, "job_9", "elsewhere")
+    // main 的待会话受理清单只因 admitted / missing 去掉;elsewhere 留着,退出重开后再交。
+    expect(settled).toEqual([`${run.directory}:job_7`, `${run.directory}:job_8`])
+    detach("exit")
+    sent = []
+    detach = target.attach((message) => void sent.push(message))
+    expect(runs(sent).map((message) => (message as { run: { runId: string } }).run.runId)).toEqual(["job_9"])
+    detach("exit")
+  })
+
+  test("a run handed over before any sidecar attaches (replayed at start) is pushed on the first attach", async () => {
+    const target = host(await world("cloud-replay"), { call: async () => { throw new Error("unused") }, cancel: () => {}, access: () => ({ state: "ready" }), admissionSettled: () => {} })
+    target.cloudRunReady(run)
+    const sent: CodePuppySidecarOutbound[] = []
+    const detach = target.attach((message) => void sent.push(message))
+    expect(runs(sent)).toEqual([{ type: "codepuppy.cloud.run-ready", run }])
+    detach("exit")
+  })
+
+  test("a cloud call goes to the execution face and its reply comes back on the same id; no execution face ⇒ not-authenticated", async () => {
+    const calls: unknown[] = []
+    const w = await world("cloud-calls")
+    const target = host(w, {
+      call: async (request) => {
+        calls.push(request)
+        return { type: "codepuppy.cloud.call.reply", id: request.id, ok: true, output: { query: "q", provider: "tavily", results: [] } }
+      },
+      cancel: () => {},
+      access: () => ({ state: "ready" }),
+      admissionSettled: () => {},
+    })
+    const posted: unknown[] = []
+    const request = { type: "codepuppy.cloud.call", id: 4, tool: "cloud_web_search", input: { query: "q" }, call: { directory: run.directory, sessionID: "ses_1", agent: "build", callID: "call_1", messageID: "msg_1" } }
+    expect(target.receive(request, (message) => void posted.push(message), async () => ({ error: "unavailable" }) as never, (() => {}) as never)).toBe(true)
+    await Bun.sleep(0)
+    expect(calls).toEqual([request])
+    expect(posted).toEqual([{ type: "codepuppy.cloud.call.reply", id: 4, ok: true, output: { query: "q", provider: "tavily", results: [] } }])
+    const bare = host(w)
+    const refused: unknown[] = []
+    bare.receive(request, (message) => void refused.push(message), async () => ({ error: "unavailable" }) as never, (() => {}) as never)
+    bare.receive({ type: "codepuppy.cloud.access.get", id: 5 }, (message) => void refused.push(message), async () => ({ error: "unavailable" }) as never, (() => {}) as never)
+    expect(refused).toEqual([
+      { type: "codepuppy.cloud.call.reply", id: 4, ok: false, failure: { ok: false, code: "not-authenticated", message: "the cloud is not available in this host", next: "codepuppy_access" } },
+      { type: "codepuppy.cloud.access", id: 5, state: "logged-out" },
+    ])
+  })
+
+  test("call and cancel carry the connection they arrived on: two sidecars' id 1 stay two different calls", async () => {
+    // 交互 / 自动化两台 sidecar 的请求号各自从 1 起;执行面靠宿主给的连接身份区分它们(cloud-native-tools 的在途表)。
+    const seen: Array<{ op: "call" | "cancel"; id: number; connection: object }> = []
+    const target = host(await world("cloud-connections"), {
+      call: (request, connection) => {
+        seen.push({ op: "call", id: request.id, connection })
+        return new Promise(() => {})
+      },
+      cancel: (id, connection) => void seen.push({ op: "cancel", id, connection }),
+      access: () => ({ state: "ready" }),
+      admissionSettled: () => {},
+    })
+    const interactive = (_message: CodePuppySidecarOutbound) => {}
+    const automation = (_message: CodePuppySidecarOutbound) => {}
+    const request = { type: "codepuppy.cloud.call", id: 1, tool: "cloud_web_search", input: { query: "q" }, call: { directory: run.directory, sessionID: "ses_1", agent: "build", callID: "call_1", messageID: "msg_1" } }
+    for (const post of [interactive, automation]) target.receive(request, post, async () => ({ error: "unavailable" }) as never, (() => {}) as never)
+    target.receive({ type: "codepuppy.cloud.call.cancel", id: 1 }, interactive, async () => ({ error: "unavailable" }) as never, (() => {}) as never)
+    expect(seen.map(({ op, id }) => `${op}:${id}`)).toEqual(["call:1", "call:1", "cancel:1"])
+    expect(seen[0]!.connection).toBe(interactive)
+    expect(seen[1]!.connection).toBe(automation)
+    expect(seen[2]!.connection).toBe(interactive)
+  })
 })

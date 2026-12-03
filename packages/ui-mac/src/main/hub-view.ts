@@ -1,5 +1,6 @@
 import { buildPackageManagerControlReply, buildWriteScopeReply, type PackageManagerControlHandler, type WriteScopeRequest, type WriteScopeReply } from "./codepuppy-sidecar-messages"
 import type { VideoBridgeRequest, VideoBridgeReply } from "../shared/video-understanding"
+import type { CloudAccessStateV1, CloudCallReply, CloudCallRequest, CloudRunReady } from "../shared/cloud-native-bridge"
 import { linkedPluginSourceGap } from "./plugin-package-config"
 import { networkEgressActivity, type NetworkInspection } from "./network-egress-activity"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
@@ -21,9 +22,9 @@ import { unattendedRuns } from "./codepuppy-unattended"
 // (`#1667`:OpenCode 2 的 `/api/*` 路由,目录经 `location[directory]` 选 Location)
 //   mcp(global)  该目录 `/api/mcp` 里 name 那一项 = connected(verifyInstalledMcp)
 //   mcp(project) 既有 D-scoped 判据 = active(信任门 + probeProjectMcpActivation)
-//   cloud        云 MCP 在该目录 connected ∧ tool-policy inventory 里云服务的 dispatch 在列且 enabled
-//                (DECIDE `#1524` 结论,基线 §2.5 云行)。没有重载环节:核验不过时**最高 installed**,原因写明缺的是
-//                连接还是工具,不出重载入口、不取在途重载的原因
+//   cloud        云能力就绪(主进程的 CloudAccessState === "ready")∧ tool-policy inventory 里云服务的原生
+//                `cloud_dispatch` 在列且 enabled(#1897 D-12;原判据是云 MCP connected,随云 MCP 退役)。没有重载环节:
+//                核验不过时**最高 installed**,原因写明缺的是登录还是工具,不出重载入口、不取在途重载的原因
 //   skill        GET /api/skill 有同名,且 path 落在 main 为它安装的目录里(generation live 目录,
 //                否则账本根下的 skills/<name>)—— 身份,不只名字
 //   agent        GET /api/agent 有同名(id 或 name)且没有 disabled
@@ -47,7 +48,7 @@ import { packageAppliesAt } from "./package-mcp-activation"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
 import { installedPackages } from "./packages-store/queries"
 import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow } from "./codepuppy-sidecar-messages"
-import { CLOUD_MCP_SERVER_NAME } from "./cloud-web-search"
+import { CLOUD_SERVICE_ORIGIN } from "../../../schema/src/codepuppy-cloud-tools"
 import { collectInventory, type InventoryCatalogInput, type InventoryRow } from "./ext-inventory"
 import { type McpVerification, verifyInstalledMcp } from "./ext-mcp-activation"
 
@@ -55,9 +56,8 @@ import { type McpVerification, verifyInstalledMcp } from "./ext-mcp-activation"
 import type { ReloadCoordinator } from "./reload-coordinator"
 import { createToolPolicyClient } from "./tool-policy-client"
 
-/** 云 worker 自己 advertise 的派发工具名。与 packages/ext/src/cloud-contract-hook.ts 的
- *  `CLOUD_DISPATCH_REMOTE_TOOL` 同值;两处相等由 hub-view.test.ts 钉住(不跨包 import:ext 依赖 ui-mac,反之不)。 */
-export const CLOUD_DISPATCH_TOOL = "dispatch"
+/** 云表单派发的原生工具名(#1897;`CLOUD_NATIVE_TOOLS` 的一员,hub-view.test.ts 钉住)。 */
+export const CLOUD_DISPATCH_TOOL = "cloud_dispatch"
 
 export type HubViewDeps = {
   /** 已验 catalog(remote/cache 验签 → 随包快照),与 governance 只读查询同一个 resolve 面(ext-ipc 的 resolveEffectiveCatalog)。
@@ -76,6 +76,8 @@ export type HubViewDeps = {
   mcpDependencyError(directory: string, name: string): string | undefined
   /** reload-coordinator.pendingFor。 */
   pendingFor(directory: string, itemID?: string): HubStateReason | undefined
+  /** #1897:主进程的云能力就绪态;缺席(测试宿主)⇒ logged-out。 */
+  cloudAccess?(): CloudAccessStateV1
   fetch?: typeof fetch
   timeoutMs?: number
 }
@@ -304,12 +306,12 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
       return { ok: false, detail: mcpDetail("MCP", status) }
     }
     if (row.kind === "cloud") {
-      const status = await verifyInstalledMcp(CLOUD_MCP_SERVER_NAME, directory, deps.awaitServer, fetchImpl, { awaitServer: timeoutMs, status: timeoutMs })
-      if (status.status !== "connected") return { ok: false, code: "cloud-connection", detail: mcpDetail("cloud MCP", status) }
+      const access = deps.cloudAccess?.() ?? "logged-out"
+      if (access !== "ready") return { ok: false, code: "cloud-connection", detail: `cloud access is ${access}` }
       const inventory = await reads.toolInventory()
       if (!inventory.ok) return { ok: false, code: "cloud-tools", detail: `tool list unreadable (${inventory.code})` }
       const tool = inventory.inventory.services
-        .filter((service) => service.source === "mcp" && service.origin === CLOUD_MCP_SERVER_NAME)
+        .filter((service) => service.source === "plugin" && service.origin === CLOUD_SERVICE_ORIGIN)
         .flatMap((service) => service.tools)
         .find((candidate) => candidate.identity.name === CLOUD_DISPATCH_TOOL)
       if (!tool) return { ok: false, code: "cloud-tools", detail: `${CLOUD_DISPATCH_TOOL} is not in this directory's tool list` }
@@ -507,12 +509,25 @@ export type CodePuppySidecarHost = {
   attach(post: (message: CodePuppySidecarOutbound) => void, generation?: number, inspect?: NetworkInspection): (reason: string) => void
   /** S-02: forward one successful workspace preview open to the attached sidecar; main runs no language server. */
   openLanguageFile(projectRoot: string, fileUri: string): void
+  /** #1897:云能力就绪态变了,推给每个已连接的 sidecar(不重启引擎)。 */
+  cloudAccessChanged(): void
+  /** #1897:带会话来源的云任务产物已核验落盘;推给已连接的 sidecar,直到某个会话受理。 */
+  cloudRunReady(run: CloudRunReady["run"]): void
   /** Design v3.4 R-l: latest state per package language server, only for the package's current installed tree. */
   languageServers(packageId: string, treeDigest: string | undefined): { sourceName: string; state: PackageLanguageStatusMessage["state"]; detail?: string }[]
 }
 
 export function createCodePuppySidecarHost(deps: {
   video?: (request: VideoBridgeRequest) => Promise<VideoBridgeReply>
+  /** #1897:原生云工具的执行面(cloud-native-tools.ts)与云能力就绪态;缺席(测试宿主)⇒ 答 not-authenticated / logged-out。 */
+  cloud?: {
+    /** connection = 发起这次调用的那条 sidecar 连接(其 post);取消只作用于同一连接上的同号调用。 */
+    call(request: CloudCallRequest, connection: object): Promise<CloudCallReply>
+    cancel(id: number, connection: object): void
+    access(): { state: CloudAccessStateV1; host?: string }
+    /** 一台引擎答复了一次回流(admitted / missing):main 从待会话受理清单里去掉它,退出重开后不再重交。 */
+    admissionSettled(directory: string, runId: string): void
+  }
   videoDisconnected?:()=>Promise<void>
   view: HubViewService
   requests: HubRequestStages
@@ -529,6 +544,8 @@ export function createCodePuppySidecarHost(deps: {
 }): CodePuppySidecarHost {
   let videoConnection: object | undefined
   const posts = new Set<(message: CodePuppySidecarOutbound) => void>()
+  /** #1897:已核验落盘、还没被会话受理的云任务回流(按项目 + run);受理回执到了才删。 */
+  const cloudRuns = new Map<string, CloudRunReady["run"]>()
   // Latest value per packageId + entryId; a state computed for another installed tree is not the package's state.
   const languageStates = new Map<string, Map<string, PackageLanguageStatusMessage>>()
   const reply = (post: (message: CodePuppySidecarOutbound) => void, message: CodePuppySidecarOutbound) => {
@@ -553,6 +570,32 @@ export function createCodePuppySidecarHost(deps: {
       }
       if (inbound.type === "codepuppy.write-scope.request") {
         readWriteScope(inbound).then((result) => reply(post, buildWriteScopeReply(inbound.id, result)), () => reply(post, buildWriteScopeReply(inbound.id, { error: "unavailable" })))
+        return true
+      }
+      if (inbound.type === "codepuppy.cloud.call") {
+        const cloud = deps.cloud
+        if (!cloud) {
+          reply(post, { type: "codepuppy.cloud.call.reply", id: inbound.id, ok: false, failure: { ok: false, code: "not-authenticated", message: "the cloud is not available in this host", next: "codepuppy_access" } })
+          return true
+        }
+        cloud.call(inbound, post).then((value) => reply(post, value))
+        return true
+      }
+      if (inbound.type === "codepuppy.cloud.call.cancel") {
+        deps.cloud?.cancel(inbound.id, post)
+        return true
+      }
+      if (inbound.type === "codepuppy.cloud.access.get") {
+        reply(post, { type: "codepuppy.cloud.access", id: inbound.id, ...(deps.cloud?.access() ?? { state: "logged-out" as const }) })
+        return true
+      }
+      if (inbound.type === "codepuppy.cloud.run-admission") {
+        // 交互 / 自动化两台引擎都收到推送,各有自己的一份待投:本台投进了、或本台有该目录却没有这个会话 ⇒ 删本台这份;
+        // 本台没有该目录的 Location ⇒ 留着,下次接上时再推。
+        if (inbound.status !== "elsewhere") {
+          cloudRuns.delete(`${inbound.directory}\0${inbound.runId}`)
+          deps.cloud?.admissionSettled(inbound.directory, inbound.runId)
+        }
         return true
       }
       if(inbound.type === "codepuppy.video.understand") {
@@ -628,9 +671,22 @@ export function createCodePuppySidecarHost(deps: {
       if (!states.size) languageStates.delete(packageId)
       return [...states.values()].map(({ sourceName, state, detail }) => ({ sourceName, state, ...(detail === undefined ? {} : { detail }) }))
     },
+    cloudAccessChanged() {
+      const access = deps.cloud?.access()
+      if (!access) return
+      for (const post of posts) reply(post, { type: "codepuppy.cloud.access", ...access })
+    },
+    cloudRunReady(run) {
+      cloudRuns.set(`${run.directory}\0${run.runId}`, run)
+      for (const post of posts) reply(post, { type: "codepuppy.cloud.run-ready", run })
+    },
     attach(post, generation, inspect) {
       const connection={}
       videoConnection=connection
+      // #1897:接上就告诉 ext 当前云能力就绪态,并补推还没被会话受理的云任务回流。
+      const access = deps.cloud?.access()
+      if (access) reply(post, { type: "codepuppy.cloud.access", ...access })
+      for (const run of cloudRuns.values()) reply(post, { type: "codepuppy.cloud.run-ready", run })
       const detachNetwork = process.platform === "darwin" && generation !== undefined && inspect ? networkEgressActivity.attach(generation, post, inspect) : undefined
       // Unattended execution attaches only to the automation instance in server.ts.
       const detachReloads = deps.reloads.attach(post)

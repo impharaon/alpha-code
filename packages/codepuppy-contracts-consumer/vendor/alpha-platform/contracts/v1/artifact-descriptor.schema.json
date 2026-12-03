@@ -10,7 +10,7 @@
     },
     "id": {
       "type": "string",
-      "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+      "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
     },
     "source": {
       "type": "string",
@@ -66,14 +66,14 @@
     },
     "primaryId": {
       "type": "string",
-      "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+      "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
     },
     "previewIds": {
       "maxItems": 256,
       "type": "array",
       "items": {
         "type": "string",
-        "pattern": "^art_job_[a-z0-9_]+_\\d+_[0-9a-f]{8}$"
+        "pattern": "(?:^art_(job_[a-z0-9_]+)_(\\d+)_([0-9a-f]{8})$)|(?:^art_tool_(image_generate)_[0-9a-f]{32}$)"
       }
     },
     "contentRef": {
@@ -222,6 +222,56 @@
           },
           "required": [
             "producer"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "producer": {
+              "type": "string",
+              "const": "tool"
+            },
+            "tool": {
+              "type": "string",
+              "enum": [
+                "image_generate"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "step": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "createdAt": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "turn": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "originLocator": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "generationSummary": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          "required": [
+            "producer",
+            "tool"
           ],
           "additionalProperties": false
         }

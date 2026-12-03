@@ -27,7 +27,7 @@
 import { VARIANT_REASONING_OBJECTS, VARIANT_REASONING_SCALARS, type ByokCatalogV2 } from "@codepuppy/contracts-consumer"
 import * as fs from "node:fs"
 import catalog from "./codepuppy-models.json"
-import type { CodePuppyModelCatalog, ByokProvider } from "../shared/codepuppy-model-types"
+import type { CodePuppyModelCatalog, ByokProvider, ModelLimits } from "../shared/codepuppy-model-types"
 import { byokEngineId, byokModelMeta, TITLE_VARIANT_ALIAS } from "../shared/codepuppy-model-types"
 import { projectPlatformModels, readAppliedByokCatalog, readAppliedPlatformSnapshot } from "./codepuppy-live-allowlist"
 import { byokAdapter } from "./byok-adapters"
@@ -74,6 +74,9 @@ export function projectByokProviders(byok: ByokCatalogV2): ByokProvider[] {
           ]),
         ),
         imageInput: Object.fromEntries(provider.models.map((model) => [model.id, model.image_input])),
+        limits: Object.fromEntries(
+          provider.models.map((model) => [model.id, { context: model.context_window, output: model.max_output_tokens }]),
+        ),
       },
     ]
   })
@@ -121,6 +124,8 @@ type InjectedModel = {
   reasoning?: boolean
   variants?: Record<string, Record<string, unknown>>
   modalities: InputModalities
+  /** `#1896`:目录给的真实窗口与输出上限;自定义节点没有,engineModel 写保守值。 */
+  limit?: ModelLimits
 }
 
 export type CodePuppyModelConfig = {
@@ -184,6 +189,8 @@ export function buildCodePuppyModelConfig(userDataPath: string, platform: ModelC
         ...(meta.reasoning ? { reasoning: true } : {}),
         ...(meta.variants ? { variants: meta.variants } : {}),
         modalities: inputModalities(p.imageInput[m] === true),
+        // `#1896`(AC-01):真实窗口与输出上限取 BYOK 目录自己的值(schema 必填),不再落保守窗口。
+        ...(p.limits[m] ? { limit: p.limits[m] } : {}),
       }
     }
     provider[engineId] = {
@@ -214,15 +221,17 @@ export function buildCodePuppyModelConfig(userDataPath: string, platform: ModelC
     // 引擎配置**不写 pricing**:那是展示用的,不进 opencode 的 provider 契约。
     // REQ-153 #1236:`reasoning` 同样转发(见 BYOK 段注释)。单变量实测:只补这一处,同一条
     // `run --model alpha/glm-5.2 --variant max` 的请求体立刻出现 `"reasoning_effort":"max"`。
-    // REQ-228 #1420:平台模型一律看不了图 —— 网关两个聊天入口今天都 400 拒收图片(alpha-platform openai-wire.ts /
-    // worker.ts MULTIMODAL_BLOCK_TYPES),哪怕上游模型本身能看。图片走云端识图(#1419),不走聊天入口。
+    // REQ-228 #1420 / `#1896`:平台模型能不能看图取网关目录 V4 的 `capabilities.image_input`(远端权威)。钉点里平台行
+    // 全部为 false,与网关两个聊天入口今天都 400 拒收图片一致(alpha-platform openai-wire.ts / worker.ts
+    // MULTIMODAL_BLOCK_TYPES);图片走云端识图(#1419),不走聊天入口。真实窗口与输出上限同样取 V4 `limits`(AC-01)。
     const models: Record<string, InjectedModel> = {}
     for (const m of platformModels) {
       models[m.id] = {
         name: m.name,
         ...(m.reasoning ? { reasoning: true } : {}),
         ...(m.variants ? { variants: m.variants } : {}),
-        modalities: inputModalities(false),
+        modalities: inputModalities(m.imageInput),
+        limit: m.limit,
       }
     }
     provider[pp.id] = {
@@ -308,7 +317,7 @@ export function buildCodePuppyModelConfig(userDataPath: string, platform: ModelC
 //     Code Puppy 的档 id 是 chip 标签,一个都对不上 ⇒ 标题会跟着用户所选的档走。所以有档位的模型在档位表末尾多写一档
 //     TITLE_VARIANT_ALIAS(`none`)= 第一档的原样拷贝,2.x 自己就挑它:settings 与 body 两类参数都由引擎合并,不另写参数映射。
 //     用户看不见它:桌面 chip 读目录不读引擎,冻结界面的 v1 provider 列表由适配器剥掉(engine-adapter/v1-shapes.ts)。目录自己已有 `none` 档 ⇒ 不加。
-type V1Model = { name: string; reasoning?: boolean; variants?: Record<string, Record<string, unknown>>; modalities?: { input: string[] } }
+type V1Model = { name: string; reasoning?: boolean; variants?: Record<string, Record<string, unknown>>; modalities?: { input: string[] }; limit?: ModelLimits }
 type V1Provider = { npm?: string; nativePackage?: string; name?: string; options?: { baseURL?: unknown; apiKey?: unknown }; models?: Record<string, V1Model> }
 
 const AISDK_PREFIX = "aisdk:"
@@ -356,10 +365,11 @@ function engineModel(model: V1Model, npm: string | undefined) {
   }
   return {
     name: model.name,
-    // Unknown limits must not inherit Model.Info.default's fictional token budgets. The output limit stays unknown (0):
-    // the engine already falls back per request (core session/model-request.ts outputLimit), and a guessed value would
-    // feed its thinking-budget variants (core variant.ts) on models whose variants Code Puppy declares itself.
-    limit: { context: CONSERVATIVE_CONTEXT_WINDOW, output: 0 },
+    // #1896 (AC-01): platform and BYOK models carry the catalog's real window and output limit. Only a model without a
+    // catalog limit (a user's custom node) falls back: unknown limits must not inherit Model.Info.default's fictional
+    // token budgets, and the output limit stays unknown (0) — the engine already falls back per request (core
+    // session/model-request.ts outputLimit), and a guessed value would feed its thinking-budget variants (core variant.ts).
+    limit: model.limit ?? { context: CONSERVATIVE_CONTEXT_WINDOW, output: 0 },
     capabilities: {
       ...(model.modalities ? { input: model.modalities.input } : {}),
       // I-46: once opencode.models.dev is disabled, omitting capabilities.reasoning lets

@@ -351,17 +351,44 @@ describe("buildCodePuppyModelConfig — platform gateway (代发)", () => {
     expect(Object.keys(p.models).length).toBeGreaterThan(0)
   })
 
-  // `#1894`:目录不下发窗口。0.3.0 把每个平台 / 直连模型投影成 limit.context 0 —— 引擎据此停掉自动压缩
-  // (core session/compaction.ts 的 inputWindow 为 0 = 未知),技能索引的预算也被夹成 0。投影必须给出正数窗口。
-  test("#1894 every platform and BYOK model reaches the engine with a positive context window", () => {
+  // `#1894`:0.3.0 把每个平台 / 直连模型投影成 limit.context 0 —— 引擎据此停掉自动压缩(core session/compaction.ts 的
+  // inputWindow 为 0 = 未知),技能索引的预算也被夹成 0。`#1896`(AC-01,L1):目录现在下发真实值 —— 平台取 V4 `limits`,
+  // 直连取 ByokCatalogV2 的 context_window / max_output_tokens,逐模型原样进引擎;保守窗口只留给没有目录上限的自定义节点
+  // (见下方 #1662 那条)。平台模型能不能看图取 V4 的 `capabilities.image_input`。
+  test("#1896 L1 every platform and BYOK model reaches the engine with its own catalog window and output limit", () => {
     platformInputs.baseURL = "https://gw.example/v1"
     plantSecret("CODEPUPPY_API_KEY", "jwt-abc")
-    plantSecret("DEEPSEEK_API_KEY", "sk-deepseek-123")
-    seedPlatform()
-    const providers = engineModelConfig(buildCodePuppyModelConfig(userData, platformInputs)!).providers as Record<string, { models: Record<string, { limit: { context: number } }> }>
-    const windows = ["codepuppy", "deepseek-byok"].flatMap((id) => Object.entries(providers[id]!.models).map(([model, info]) => [`${id}/${model}`, info.limit.context] as const))
-    expect(windows.length).toBeGreaterThan(1)
-    expect(windows.filter(([, context]) => !(context > 0))).toEqual([])
+    const projected = getModelCatalog(userData).byokProviders
+    for (const provider of projected) plantSecret(provider.keyEnv, `sk-${provider.id}`)
+    // producer 里平台行全部 image_input:false;把最后一行改成能看图,写死 false 的投影在这一行上会红。
+    const seeing = V4_ROWS.at(-1)!.id
+    writeCatalogSnapshot(userData, {
+      fetchedAt: "2026-12-03T00:00:00Z",
+      edition: "intl",
+      pricingBasisModelId: "deepseek-v4-flash",
+      models: V4_ROWS.map((row) => ({ ...snapshotOf(row), ...(row.id === seeing ? { imageInput: true } : {}) })),
+    })
+    pinAppliedCatalog(userData, 1)
+    type Engine = Record<string, { models: Record<string, { limit: unknown; capabilities: { input?: string[] } }> }>
+    const providers = engineModelConfig(buildCodePuppyModelConfig(userData, platformInputs)!).providers as Engine
+
+    const platform = Object.fromEntries(Object.entries(providers.codepuppy!.models).map(([id, model]) => [id, { limit: model.limit, input: model.capabilities.input }]))
+    expect(platform).toEqual(
+      Object.fromEntries(
+        V4_ROWS.map((row) => [
+          row.id,
+          { limit: { context: row.limits.context_window, output: row.limits.max_output_tokens }, input: row.id === seeing ? ["text", "image"] : ["text"] },
+        ]),
+      ),
+    )
+
+    // 期望值取 BYOK 目录原文(不经投影),投影少接一个字段这里就是红的。
+    const expected = bundledCatalog.byokCatalog.providers
+      .filter((provider) => projected.some((candidate) => candidate.id === provider.id))
+      .flatMap((provider) => provider.models.map((model) => [`${provider.id}-byok`, model.id, { context: model.context_window, output: model.max_output_tokens }] as const))
+    expect(expected.length).toBeGreaterThan(0)
+    expect(expected.length).toBe(projected.flatMap((provider) => provider.models).length)
+    for (const [provider, model, limit] of expected) expect(providers[provider]?.models[model]?.limit, `${provider}/${model}`).toEqual(limit)
   })
 
   // #1895 (AC-03 B2): the projection layer holds on its own — a variant that reached it carrying routing or
@@ -879,7 +906,7 @@ describe("REQ-153 #1236:目录 `reasoning` 转发进引擎配置,徽标与引擎
     // #1352:BYOK 目录里是上游改名后的 `deepseek-flash`,目录没给它 reasoning ⇒ 无徽标、只有 name。
     // REQ-228 #1420 / alpha-platform#565:deepseek-flash 直连 2026-10-31 带图实测 200 ⇒ BYOK 目录 catalog_version 2 取能看图
     // (出处见 docs/runbooks/model-catalog-updates.md §B)。
-    expect(deepseek["deepseek-flash"]).toEqual({ name: "deepseek-flash", modalities: { input: ["text", "image"] } })
+    expect(deepseek["deepseek-flash"]).toEqual({ name: "deepseek-flash", modalities: { input: ["text", "image"] }, limit: { context: 1048576, output: 393216 } })
     expect(zhipu["glm-5.3"]).toMatchObject({ name: "glm-5.3", reasoning: true })
     // #1267:glm-5.3-flash 的徽标来自 BYOK 目录自己的元数据(下一节逐字判)。
     expect(zhipu["glm-5.3-flash"]).toMatchObject({ name: "glm-5.3-flash", reasoning: true })
@@ -921,7 +948,7 @@ describe("REQ-153 #1236:目录 `reasoning` 转发进引擎配置,徽标与引擎
     expect(twin.reasoning).toBe(true)
     expect(twin.variants).toBeDefined()
     const injected = (buildCodePuppyModelConfig(userData, platformInputs)!.provider["deepseek-byok"] as any).models["deepseek-v4-pro"]
-    expect(injected).toEqual({ name: "deepseek-v4-pro", modalities: { input: ["text"] } })
+    expect(injected).toEqual({ name: "deepseek-v4-pro", modalities: { input: ["text"] }, limit: { context: 128000, output: 8192 } })
     const rows = buildModelPickerRows({
       catalog: { ...catalog, liveSync: { status: "cache" }, pricingBasisModelId: null, applied: { platformFetchedAt: null, byokVersion: 2 }, downloaded: { platformFetchedAt: null, byokVersion: 2 } },
       models: [],
@@ -956,7 +983,7 @@ describe("REQ-153 #1236:目录 `reasoning` 转发进引擎配置,徽标与引擎
       reasoning: true,
       variants: { 低: { reasoningEffort: "low" }, 高: { reasoningEffort: "high" }, 最高: { reasoningEffort: "max" } },
     })
-    expect(zhipu["glm-5.3-flash"]).toEqual({ name: "glm-5.3-flash", reasoning: true, variants: slot.variants, modalities: { input: ["text", "image"] } })
+    expect(zhipu["glm-5.3-flash"]).toEqual({ name: "glm-5.3-flash", reasoning: true, variants: slot.variants, modalities: { input: ["text", "image"] }, limit: { context: 1048576, output: 131072 } })
 
     let slots = 0
     for (const provider of catalog.byokProviders) {
@@ -1217,9 +1244,9 @@ describe("REQ-153 #1237:档位形状逐腿取自实打表;未实打的模型钉�
     const alpha = cfg.provider.codepuppy!.models
     // glm-5.3-flash:智谱直连只受理 low / high / max(始终思考,没有「关」档;BYOK 目录自带,#1851)。
     const zhipu = cfg.provider["zhipuai-byok"]!.models
-    expect(zhipu["glm-5.3-flash"]).toEqual({ name: "glm-5.3-flash", reasoning: true, variants: { 低: { reasoningEffort: "low" }, 高: { reasoningEffort: "high" }, 最高: { reasoningEffort: "max" } }, modalities: { input: ["text", "image"] } })
-    expect(alpha["qwen4-max"]).toEqual({ name: "Qwen4 Max", reasoning: true, variants: { 关: { reasoningEffort: "none" }, 开: { reasoningEffort: "medium" } }, modalities: { input: ["text"] } })
-    expect(alpha["qwen3.7-plus"]).toEqual({ name: "Qwen3.7 Plus", reasoning: true, variants: { 关: { reasoningEffort: "none" }, 开: { reasoningEffort: "medium" } }, modalities: { input: ["text"] } })
+    expect(zhipu["glm-5.3-flash"]).toEqual({ name: "glm-5.3-flash", reasoning: true, variants: { 低: { reasoningEffort: "low" }, 高: { reasoningEffort: "high" }, 最高: { reasoningEffort: "max" } }, modalities: { input: ["text", "image"] }, limit: { context: 1048576, output: 131072 } })
+    expect(alpha["qwen4-max"]).toEqual({ name: "Qwen4 Max", reasoning: true, variants: { 关: { reasoningEffort: "none" }, 开: { reasoningEffort: "medium" } }, modalities: { input: ["text"] }, limit: { context: 1000000, output: 131072 } })
+    expect(alpha["qwen3.7-plus"]).toEqual({ name: "Qwen3.7 Plus", reasoning: true, variants: { 关: { reasoningEffort: "none" }, 开: { reasoningEffort: "medium" } }, modalities: { input: ["text"] }, limit: { context: 1000000, output: 131072 } })
     // 同一模型经不同腿受理域不同:GLM 直连始终思考(三档、无「关」),qwen 经 OR 有真关的「关 / 开」—— 两者不得互换。
     expect(Object.keys(zhipu["glm-5.3-flash"]!.variants!)).toEqual(["低", "高", "最高"])
     expect(Object.keys(alpha["qwen4-max"]!.variants!)).toEqual(["关", "开"])

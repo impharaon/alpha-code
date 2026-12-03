@@ -35,6 +35,9 @@ export type ByokProvider = {
   /** REQ-228 #1420:逐模型「能不能看图」(BYOK 目录的 `image_input`,schema 必填)。注入时落成引擎 config 的
    *  `modalities.input`(→ `capabilities.input.image`)。 */
   imageInput: Record<string, boolean>
+  /** `#1896`(AC-01):逐模型真实窗口与输出上限(BYOK 目录的 `context_window` / `max_output_tokens`,schema 必填),
+   *  原样进引擎 config 的 `limit`。 */
+  limits: Record<string, ModelLimits>
 }
 
 /** {@link ByokProvider.modelMeta} 的值:刻意没有 pricing —— 直连节点不经网关,没有平台计价倍数;REQ-127 #679 /
@@ -126,6 +129,10 @@ export type PlatformModel = {
   /** 推理档位表(档名 → 引擎 request 参数)。REQ-055:CodePuppyComposer 的 effort chip 以 Object.keys(variants)
    *  为档位真源(本地状态,提交时作 variant 参数)。 */
   variants?: Record<string, Record<string, unknown>>
+  /** `#1896`(AC-01):真实窗口与输出上限(V4 `limits`,远端权威),原样进引擎 config 的 `limit`。 */
+  limit: ModelLimits
+  /** `#1896`:能不能看图(V4 `capabilities.image_input`,远端权威),落成引擎 config 的 `modalities.input`。 */
+  imageInput: boolean
 }
 
 export type CodePuppyModelCatalog = {

@@ -20,7 +20,8 @@ import { assertEngineSandboxed, engineSandbox } from "../../test-component/engin
 import { codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
 import { getModelCatalog } from "./codepuppy-models"
 import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
-import { v4Snapshot } from "../../test-component/effective-catalog.fixture"
+import { V4_PRODUCER_CATALOG, v4Snapshot } from "../../test-component/effective-catalog.fixture"
+import bundledCatalog from "./codepuppy-models.json"
 import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
 
@@ -75,8 +76,8 @@ function machine(name: string) {
   return codepuppyEngine({ sandbox, name, modelBaseURL: model.baseURL, platformModels: null })
 }
 
-/** `GET /api/model` 的一行(2.x 形状):`capabilities.input` 是输入模态的数组。 */
-type Listed = { id: string; providerID: string; capabilities?: { input?: string[] } }
+/** `GET /api/model` 的一行(2.x 形状):`capabilities.input` 是输入模态的数组,`limit` 是引擎最终认的窗口与输出上限。 */
+type Listed = { id: string; providerID: string; capabilities?: { input?: string[] }; limit?: { context?: number; output?: number } }
 
 /** 注入里的每个 (provider, model) → 引擎最终认的 image 值;引擎没列出的记成 "<missing>"(不许静默当 false)。 */
 async function verdicts(host: ReturnType<typeof machine>) {
@@ -128,5 +129,63 @@ describe("REQ-228 #1420:真引擎的 capabilities.input.image —— 直连按�
     for (const [key, image] of Object.entries(result)) expect({ key, image }).toEqual({ key, image: true })
     expect(result["my-vision/text-b"]).toBe(true)
     expect(result["openai/gpt-5.4"]).toBe(true)
+  }, 90_000)
+})
+
+// ── `#1896` AC-01(L2):同一台真引擎,`limit` 逐模型等于目录值 ─────────────────────────────────────────────────
+// 平台取 V4 producer 的 `limits`,直连取 BYOK 目录(随包首启引导 v7)的 context_window / max_output_tokens;自定义节点没有目录上限,
+// 保持 `#1894` 的保守窗口与未知输出(0)。期望值取两份目录原文,不经投影。要看的是引擎合并之后的值:models 底表里每个模型写着
+// `limit: { 0, 0 }`(engine-explicit-config.ts governedModelsBase),内联文档里的值必须盖过它。
+const CONSERVATIVE = { context: 128_000, output: 0 }
+const catalogLimits = (): Record<string, { context: number; output: number }> => ({
+  ...Object.fromEntries(
+    V4_PRODUCER_CATALOG.data.map((row) => [`codepuppy/${row.id}`, { context: row.limits.context_window, output: row.limits.max_output_tokens }]),
+  ),
+  ...Object.fromEntries(
+    bundledCatalog.byokCatalog.providers.flatMap((provider) =>
+      provider.models.map((model) => [`${provider.id}-byok/${model.id}`, { context: model.context_window, output: model.max_output_tokens }]),
+    ),
+  ),
+  "my-vision/vl-a": CONSERVATIVE,
+  "my-vision/text-b": CONSERVATIVE,
+  "openai/gpt-5.4": CONSERVATIVE,
+})
+
+/** 注入里的每个 (provider, model) → 引擎最终认的 limit;引擎没列出的记成 "<missing>"。 */
+async function limits(host: ReturnType<typeof machine>) {
+  const engine = await host.start()
+  engines.push(engine)
+  const listed = ((await engine.send("GET", "/api/model")).json?.data ?? []) as Listed[]
+  const injected = Object.entries(host.content.providers).flatMap(([provider, def]) => Object.keys((def as { models?: object }).models ?? {}).map((id) => `${provider}/${id}`))
+  return Object.fromEntries(
+    injected.map((key) => {
+      const [provider, ...rest] = key.split("/")
+      const limit = listed.find((item) => item.providerID === provider && item.id === rest.join("/"))?.limit
+      return [key, limit ? { context: limit.context, output: limit.output } : "<missing>"]
+    }),
+  ) as Record<string, { context?: number; output?: number } | "<missing>">
+}
+
+describe("`#1896` L2:真引擎的 limit —— 平台与直连逐模型等于目录值,自定义节点保持保守窗口", () => {
+  test("生产注入 ⇒ GET /api/model 的 limit 逐模型等于目录值(平台与直连都不出现 0 或 128000)", async () => {
+    const result = await limits(machine("limit"))
+    expect(Object.keys(result).filter((key) => key.startsWith("codepuppy/")).length).toBe(V4_PRODUCER_CATALOG.data.length)
+    expect(result).toEqual(catalogLimits())
+  }, 90_000)
+
+  test("手段自证:同一份注入去掉每个模型的内联 limit ⇒ 平台与直连没有一个还等于目录值", async () => {
+    const host = machine("limit-stripped")
+    const strip = (providers: Record<string, { models?: Record<string, { limit?: unknown }> }>) => {
+      for (const def of Object.values(providers)) for (const item of Object.values(def.models ?? {})) delete item.limit
+    }
+    strip(host.content.providers as never)
+    const explicit = JSON.parse(fs.readFileSync(host.injection.config.file!, "utf8"))
+    strip(explicit.providers)
+    fs.writeFileSync(host.injection.config.file!, JSON.stringify(explicit))
+    const result = await limits(host)
+    const expected = catalogLimits()
+    const catalogued = Object.keys(expected).filter((key) => key.startsWith("codepuppy/") || key.includes("-byok/"))
+    expect(catalogued.length).toBeGreaterThan(V4_PRODUCER_CATALOG.data.length)
+    for (const key of catalogued) expect({ key, limit: result[key] }).not.toEqual({ key, limit: expected[key] })
   }, 90_000)
 })

@@ -164,7 +164,7 @@ describe("write → read 回路(写侧与读侧共用同一个校验函数)", ()
   })
 })
 
-describe("projectPlatformModels —— 平台段的唯一投影(`#1556` AC1:全部字段取自快照)", () => {
+describe("projectPlatformModels —— 平台段的唯一投影(`#1556` AC1:全部字段取自快照;`#1896`:含真实上限与看图能力)", () => {
   test("无快照 → 平台段为空,**不声称任何价格**,也不回退任何随包清单", () => {
     expect(projectPlatformModels(null)).toEqual([])
   })
@@ -199,10 +199,12 @@ describe("projectPlatformModels —— 平台段的唯一投影(`#1556` AC1:全�
         web: true,
         variants: { 高: { reasoning: { effort: "high" } } },
         pricing: { input: 35.7, output: 89.3 },
+        limit: { context: 1000000, output: 128000 },
+        imageInput: false,
       },
       // 品牌来自 display.brand,不是路由腿 provider(qwen 经 OpenRouter 路由)。逐字段全等:悄悄加回
       // 一个档位或价格轴字段(哪怕默认值)在这里就是红的(#679)。
-      { id: "qwen3.7-max", name: "Qwen3.7 Max", brand: "qwen", pricing: { input: 10.5, output: 15.8 } },
+      { id: "qwen3.7-max", name: "Qwen3.7 Max", brand: "qwen", pricing: { input: 10.5, output: 15.8 }, limit: { context: 1000000, output: 131072 }, imageInput: false },
     ])
   })
 })

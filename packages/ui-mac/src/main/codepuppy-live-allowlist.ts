@@ -261,5 +261,7 @@ export function projectPlatformModels(snapshot: CatalogSnapshot | null): Platfor
     ...(remote.display.web ? { web: true } : {}),
     ...(remote.display.variants ? { variants: remote.display.variants } : {}),
     pricing: remote.pricing,
+    limit: remote.limits,
+    imageInput: remote.imageInput,
   }))
 }

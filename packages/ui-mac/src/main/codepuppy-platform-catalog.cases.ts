@@ -262,9 +262,17 @@ describe("#681 / #1896:fetch → LKG → 投影 全程只认 ModelCatalogV4", ()
     expect(rows.get("claude-opus-5.5")!.brand).toBe("anthropic")
     expect(rows.get("claude-opus-5.5")!.variants).toEqual(opusWire.display.variants)
     expect(rows.get("claude-opus-5.5")!.pricing).toEqual({ input: 13.3, output: 16.7 })
-    // 品牌是 display.brand,不是路由腿 provider(qwen 经 openrouter)。
+    // 品牌是 display.brand,不是路由腿 provider(brand-new-model 经 openrouter 路由,品牌仍是 qwen)。
     expect(rows.get("qwen4-max")!.brand).toBe("qwen")
-    expect(rows.get("brand-new-model")).toEqual({ id: "brand-new-model", name: "Brand New Model", brand: "qwen", pricing: { input: 2.5, output: 7.5 } })
+    // `#1896`:真实上限与看图能力也随这一行进投影(这一行的值与其它行都不同,取错行或写死都会红)。
+    expect(rows.get("brand-new-model")).toEqual({
+      id: "brand-new-model",
+      name: "Brand New Model",
+      brand: "qwen",
+      pricing: { input: 2.5, output: 7.5 },
+      limit: { context: 200000, output: 64000 },
+      imageInput: true,
+    })
     expect(effective.liveSync.status).toBe("live")
   })
 

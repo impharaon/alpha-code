@@ -28,7 +28,7 @@
 import * as path from "node:path"
 import * as fs from "node:fs"
 import { writeLayerFile } from "./layer-file"
-import type { ByokCatalogV2 } from "@codepuppy/contracts-consumer"
+import { ContractIncompatibleError, decodeContract, type ByokCatalogV2 } from "@codepuppy/contracts-consumer"
 import type { PlatformModel, PlatformModelDisplay, PricingMultiplier } from "../shared/codepuppy-model-types"
 import catalog from "./codepuppy-models.json"
 import { layoutPaths } from "./user-data-layout"
@@ -138,31 +138,17 @@ export function byokCatalogPath(userDataPath: string): string {
   return layoutPaths(userDataPath).byokCatalog
 }
 
-/** 本机 BYOK 目录文件(LKG 与钉住副本)的判据,写前与读回同一份。完整 schema 在采纳时已由 ByokCatalogV2 decoder 判过;
- *  这里只守「读回来的还是那个形状」(sidecar 也读,不在它的模块图里引 Ajv)。 */
+/** 本机 BYOK 目录文件(LKG、钉住副本与随包首启引导)的判据,写前与读回同一份。#1895(AC-03):就是严格闭合的
+ *  ByokCatalogV2 decoder 本身 —— 未知字段(含 `variants` 里夹带的 `baseURL` / `apiKey` / `headers` / `extraBody`)、
+ *  缺 `context_window` / 非正 `max_output_tokens` 一律整份拒绝;不再另写一份宽松的手工判据。只有主进程读这些文件。 */
 export function isValidByokCatalog(value: unknown): value is ByokCatalogV2 {
-  if (!isRecord(value) || value.schema_version !== 2) return false
-  if (typeof value.catalog_version !== "number" || !Number.isSafeInteger(value.catalog_version) || value.catalog_version <= 0)
-    return false
-  if (!Array.isArray(value.providers)) return false
-  return value.providers.every(
-    (provider) =>
-      isRecord(provider) &&
-      typeof provider.id === "string" &&
-      typeof provider.name === "string" &&
-      typeof provider.preset === "boolean" &&
-      Array.isArray(provider.models) &&
-      provider.models.every(
-        (model) =>
-          isRecord(model) &&
-          typeof model.id === "string" &&
-          typeof model.name === "string" &&
-          typeof model.image_input === "boolean" &&
-          (model.max_output_tokens === undefined || (typeof model.max_output_tokens === "number" && Number.isSafeInteger(model.max_output_tokens) && model.max_output_tokens > 0)) &&
-          (model.reasoning === undefined || typeof model.reasoning === "boolean") &&
-          (model.variants === undefined || (isRecord(model.variants) && Object.values(model.variants).every(isRecord))),
-      ),
-  )
+  try {
+    decodeContract("ByokCatalogV2", value, "byok-catalog")
+    return true
+  } catch (error) {
+    if (error instanceof ContractIncompatibleError) return false
+    throw error
+  }
 }
 
 export function readByokCatalogLkg(userDataPath: string): ByokCatalogV2 | null {

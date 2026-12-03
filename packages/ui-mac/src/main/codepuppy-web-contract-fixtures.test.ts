@@ -1,19 +1,12 @@
 import { resolve } from "node:path"
 import { describe, expect, test } from "bun:test"
 import { isContractIncompatibleError } from "@codepuppy/contracts-consumer"
-import {
-  PLAN_KEYS,
-  SERIES_KEYS,
-  SUMMARY_KEYS,
-  USAGE_KEYS,
-  WINDOW_KEYS,
-  decodeAccountSummary,
-} from "./codepuppy-account-contract"
+import { decodeAccountSummary } from "./codepuppy-account-summary"
 import { decodeEndpointDiscovery } from "./codepuppy-endpoints"
 
 // alpha-work#9 AC3, alpha-code half (#631). alpha-web publishes a consumer fixture per web-owned
 // surface this desktop reads; both are vendored byte-identically and pinned in
-// packages/codepuppy-contracts-consumer/alpha-web-contract.lock.json (`check:vendor` re-hashes them).
+// packages/codepuppy-contracts-consumer/alpha-web.lock.json (`check:vendor` re-hashes them).
 //
 // This file is deliberately NOT a second copy of the shape. It feeds the fixture `value` into the
 // SHIPPED decoders — decodeEndpointDiscovery(), and the decode function fetchAccountSummary()
@@ -193,13 +186,20 @@ describe("alpha-web account-summary consumer fixture", () => {
   const violations: Array<[string, Record<string, unknown>]> = [
     ["a window of the wrong type", { window5h: "bad" }],
     ["a window carrying a negative credit count", { window7d: { usedCredits: -1, limitCredits: 2, resetsInMin: 3 } }],
-    ["a window carrying an undeclared key", { window5h: { usedCredits: 0, limitCredits: 0, resetsInMin: 0, x: 1 } }],
     ["a renewsAt that is not a calendar date", { renewsAt: "tomorrow" }],
     ["a fractional daysLeft", { daysLeft: 0.5 }],
     ["a negative daysLeft", { daysLeft: -1 }],
-    // The key-set dimension must stay closed while the value dimension is added.
+  ]
+  // #1895 (AC-03): the key-set dimension is opened (POSTEL_READ) while the value dimension above stays closed — an
+  // undeclared key decodes and is dropped, it never reaches the renderer.
+  const additions: Array<[string, Record<string, unknown>]> = [
+    ["a window carrying an undeclared key", { window5h: { usedCredits: 0, limitCredits: 0, resetsInMin: 0, x: 1 } }],
     ["a plan property the schema does not declare", { trialEndsAt: "2026-09-01" }],
   ]
+  for (const [label, plan] of additions)
+    test(`an inactive plan carrying ${label} decodes and drops it`, () => {
+      expect(decodeAccountSummary(inactiveWire(plan)).plan).toEqual({ id: "none", status: "none" })
+    })
   for (const [label, plan] of violations)
     test(`an inactive plan carrying ${label} is rejected, not silently discarded`, () => {
       expect(() => decodeAccountSummary(inactiveWire(plan))).toThrow()
@@ -286,12 +286,30 @@ describe("alpha-web account-summary test vectors", () => {
     }
   }
 
-  test("every published vector is accepted or rejected by the shipped decoder as the producer says", async () => {
+  // #1895 (AC-03): AccountSummaryV1 is a POSTEL_READ contract. The producer marks two vectors invalid only because
+  // they carry an unknown key (top-level and nested); the desktop decodes those and drops the field. Every other
+  // producer verdict holds unchanged.
+  const TOLERATED_ADDITIONS = ["account-summary.unknown-key.json", "account-summary.nested-unknown-key.json"]
+  test("every published vector is judged as the producer says, except tolerated additions", async () => {
     const { valid, invalid } = await vectors()
     for (const { file } of valid) expect(decodeError(await vectorText(file)), file).toBeUndefined()
-    for (const { file } of invalid) expect(isContractIncompatibleError(decodeError(await vectorText(file))), file).toBe(true)
+    for (const { file } of invalid) {
+      const error = decodeError(await vectorText(file))
+      if (TOLERATED_ADDITIONS.includes(file)) expect(error, file).toBeUndefined()
+      else expect(isContractIncompatibleError(error), file).toBe(true)
+    }
     // Real counts of what ran: a vector set that shrinks or empties is not a passing judgement.
     expect([valid.length, invalid.length]).toEqual([4, 12])
+    expect(invalid.filter(({ file }) => TOLERATED_ADDITIONS.includes(file)).length).toBe(TOLERATED_ADDITIONS.length)
+  })
+
+  test("a tolerated addition decodes to the same summary as the conforming payload", async () => {
+    const base = JSON.parse(await vectorText("account-summary.active.valid.json")) as Record<string, any>
+    const extended = structuredClone(base)
+    extended.x_new_top = 1
+    extended.plan.x_new_plan = { a: 1 }
+    extended.usage.x_new_usage = "x"
+    expect(decodeAccountSummary(JSON.stringify(extended))).toEqual(decodeAccountSummary(JSON.stringify(base)))
   })
 
   test("the in-debt vector decodes as the signed ledger value, never clamped to 0", async () => {
@@ -305,34 +323,5 @@ describe("alpha-web account-summary test vectors", () => {
     // -0.5 fractional, "10" string, null (what NaN serializes to), 1e999 (parses to Infinity), 2^53 + 2 (unsafe).
     for (const raw of ["-0.5", '"10"', "null", "1e999", "9007199254740994"])
       expect(isContractIncompatibleError(decodeError(withBalance(raw))), raw).toBe(true)
-  })
-})
-
-// The mechanism, not another one-off judgement. The decoder screens each object against a key set;
-// if upstream adds an optional property and that key set is not updated, the decoder silently
-// becomes over-strict and starts rejecting conforming payloads — the exact defect that shipped
-// twice on the inactive-plan branch. Binding each key set to the vendored schema's declared
-// property set makes that drift a red gate at the moment the pin is bumped, rather than a
-// production incident discovered by plan-less users.
-describe("account decoder key sets are bound to the vendored schema", () => {
-  const cases: Array<{ path: string[]; keys: string[] }> = [
-    { path: [], keys: SUMMARY_KEYS },
-    { path: ["plan"], keys: PLAN_KEYS },
-    { path: ["plan", "window5h"], keys: WINDOW_KEYS },
-    { path: ["plan", "window7d"], keys: WINDOW_KEYS },
-    { path: ["usage"], keys: USAGE_KEYS },
-    { path: ["usageSeries", "[]"], keys: SERIES_KEYS },
-  ]
-
-  test("every accepted key set equals the schema's declared property set", async () => {
-    const schema = await accountSummarySchema()
-    for (const { path, keys } of cases) {
-      let node: JsonSchema | undefined = schema
-      for (const step of path) node = step === "[]" ? node?.items : (node?.properties?.[step] as JsonSchema | undefined)
-      const declared = Object.keys(node?.properties ?? {})
-      const label = path.length === 0 ? "<root>" : path.join(".")
-      expect(declared.length, `${label}: schema declares no properties — path is wrong`).toBeGreaterThan(0)
-      expect([...declared].sort(), label).toEqual([...keys].sort())
-    }
   })
 })

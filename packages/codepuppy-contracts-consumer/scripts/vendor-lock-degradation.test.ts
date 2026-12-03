@@ -3,12 +3,12 @@ import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
-// Exercise the remaining commit-bound video contract after package catalogs moved to kernel V2.
+// #1895: both producer pins are commit-bound; exercise the platform one (the web one shares the code path).
 const packageRoot = resolve(import.meta.dir, "..")
-const VENDOR = "vendor/alpha-platform-video-understanding"
-const LOCK = "alpha-platform-video-understanding.lock.json"
+const VENDOR = "vendor/alpha-platform"
+const LOCK = "alpha-platform.lock.json"
 const baseline = JSON.parse(readFileSync(join(packageRoot, LOCK), "utf8")) as { repo: string; commit: string }
-const sources = ["CODEPUPPY_PLATFORM_VIDEO_CONTRACT_SOURCE", "CODEPUPPY_PLATFORM_CONTRACT_SOURCE", "CODEPUPPY_PLATFORM_MODEL_CATALOG_SOURCE", "CODEPUPPY_PLATFORM_CLOUD_MCP_SOURCE", "CODEPUPPY_WEB_CONTRACT_SOURCE"]
+const sources = ["CODEPUPPY_PLATFORM_CONTRACT_SOURCE", "CODEPUPPY_WEB_CONTRACT_SOURCE"]
 let temporary: string
 let pkg: string
 beforeEach(() => {
@@ -16,8 +16,8 @@ beforeEach(() => {
   pkg = join(temporary, "contracts-consumer")
   cpSync(join(packageRoot, "scripts"), join(pkg, "scripts"), { recursive: true })
   cpSync(join(packageRoot, "vendor"), join(pkg, "vendor"), { recursive: true })
-  for (const lock of [LOCK, "alpha-platform-contract.lock.json", "alpha-platform-model-catalog.lock.json", "alpha-platform-cloud-mcp.lock.json", "alpha-web-contract.lock.json"])
-    cpSync(join(packageRoot, lock), join(pkg, lock))
+  cpSync(join(packageRoot, "src/types.generated.ts"), join(pkg, "src/types.generated.ts"))
+  for (const lock of [LOCK, "alpha-web.lock.json"]) cpSync(join(packageRoot, lock), join(pkg, lock))
 })
 afterEach(() => rmSync(temporary, { recursive: true, force: true }))
 function run(args = ["--check"], extra: Record<string, string> = {}) {
@@ -40,7 +40,7 @@ describe("vendor verification without a producer checkout", () => {
     expect(run().out).not.toContain("::warning")
   })
   test("changed vendored bytes fail their locked digest", () => {
-    const relative = "v1/video-understanding.schema.json"
+    const relative = "contracts/v1/video-understanding.schema.json"
     const file = join(pkg, VENDOR, relative)
     writeFileSync(file, readFileSync(file, "utf8") + "\n")
     const result = run()
@@ -55,6 +55,14 @@ describe("vendor verification without a producer checkout", () => {
     const result = run()
     expect(result.code).not.toBe(0)
     expect(result.error).toContain("approved immutable commit")
+  })
+  // C2: the generated types are a pure function of the vendored schemas; a hand edit turns --check red.
+  test("a hand-edited generated type file fails the check", () => {
+    const file = join(pkg, "src/types.generated.ts")
+    writeFileSync(file, readFileSync(file, "utf8").replace("export type ApiErrorV1 = {", "export type ApiErrorV1 = {\n  hand_edited?: true"))
+    const result = run()
+    expect(result.code).not.toBe(0)
+    expect(result.error).toContain("src/types.generated.ts is stale or hand-edited")
   })
   test("writing a lock still requires its actual producer checkout", () => {
     const result = run([])

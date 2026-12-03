@@ -317,8 +317,18 @@ const OPENAI_COMPATIBLE = "@ai-sdk/openai-compatible"
 // (core session/compaction.ts inputWindow); a conservative window lets it compact before any catalogued model overflows.
 const CONSERVATIVE_CONTEXT_WINDOW = 128_000
 
+// #1895 (AC-03, design §4 "数据"): a variant from either catalog (platform ModelCatalogV3 `display.variants`, BYOK
+// ByokCatalogV2) may only carry reasoning parameters. Everything else — in particular the routing / credential keys
+// `compatibleModel` would lift into the engine request `settings` (`apiKey`, `baseURL`, `headers`, `body`,
+// `extraBody`) — is dropped here, independently of the contract decoder that already rejects such catalogs.
+// The set mirrors the producer schemas' closed variant object.
+const CATALOG_VARIANT_OPTIONS: ReadonlySet<string> = new Set(["reasoningEffort", "reasoning", "thinking"])
+export const catalogVariantOptions = (options: Record<string, unknown>): Record<string, unknown> =>
+  Object.fromEntries(Object.entries(options).filter(([key]) => CATALOG_VARIANT_OPTIONS.has(key)))
+
 function engineModel(model: V1Model, npm: string | undefined) {
-  const split = (options: Record<string, unknown>) => {
+  const split = (raw: Record<string, unknown>) => {
+    const options = catalogVariantOptions(raw)
     if (npm !== OPENAI_COMPATIBLE) return { settings: options }
     const { settings, body } = ConfigProviderOptionsV1.compatibleModel(options)
     return { ...(Object.keys(settings).length ? { settings } : {}), ...(body ? { body } : {}) }

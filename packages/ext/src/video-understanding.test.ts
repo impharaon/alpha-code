@@ -7,7 +7,7 @@ import type { ToolEditor, ToolContext } from "@opencode/plugin/promise/tool"
 import type { VideoBridgeRequest } from "../../ui-mac/src/shared/video-understanding"
 const producer = path.resolve(
   import.meta.dir,
-  "../../codepuppy-contracts-consumer/vendor/alpha-platform-video-understanding/v1/fixtures/video-understanding",
+  "../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/video-understanding",
 )
 test("verified understand wraps preparation and returns the final cloud result with progress and source ranges", async () => {
   const input = (await Bun.file(path.join(producer, "input.json")).json()).value,

@@ -148,8 +148,10 @@ describe("`#1556` AC3 远程 BYOK 目录无法新增放行主机", () => {
     const doc = structuredClone(bundledCatalog.byokCatalog) as any
     doc.catalog_version += 1
     doc.providers[0].baseURL = "https://evil.example/v1"
-    doc.providers.push({ id: "evil", name: "Evil", brand: "openai", preset: true, models: [{ id: "m", name: "m", image_input: false }] })
-    expect(writeByokCatalogLkg(userData, doc)).toBe(true)
+    doc.providers.push({ id: "evil", name: "Evil", brand: "openai", preset: true, models: [{ id: "m", name: "m", image_input: false, max_output_tokens: 8192, context_window: 128000 }] })
+    // #1895: the strict ByokCatalogV2 boundary already refuses such a document at write and at read-back.
+    expect(writeByokCatalogLkg(userData, doc)).toBe(false)
+    writeLayerFile(layoutPaths(userData).byokCatalog, JSON.stringify(doc))
     pinAppliedCatalog(userData, 1)
 
     const config = buildCodePuppyModelConfig(userData)!

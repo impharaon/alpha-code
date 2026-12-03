@@ -14,7 +14,7 @@ const vendor = path.resolve(import.meta.dir, "../../../codepuppy-contracts-consu
 const fixture = async (name: string) =>
   (
     await Bun.file(
-      path.join(vendor, "alpha-platform-video-understanding/v1/fixtures/video-understanding", `${name}.json`),
+      path.join(vendor, "alpha-platform/contracts/v1/fixtures/video-understanding", `${name}.json`),
     ).json()
   ).value
 const wire = async (name: string) =>

@@ -579,7 +579,7 @@ export const OfficeArtifactView: Component<PreviewProps> = (props) => {
             <span>{t("codepuppy.wb.office.source")}</span>
             <FactRow
               label={t("codepuppy.wb.office.producedBy")}
-              value={props.ctx.card.descriptor!.provenance.jobId}
+              value={(({ provenance }) => ("jobId" in provenance ? provenance.jobId : provenance.producer))(props.ctx.card.descriptor!)}
             />
             <FactRow
               label={t("codepuppy.wb.office.structureCheck")}

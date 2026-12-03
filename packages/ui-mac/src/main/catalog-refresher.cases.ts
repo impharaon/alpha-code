@@ -86,7 +86,7 @@ const { appliedCatalogPath, byokCatalogPath, liveAllowlistPath, pinAppliedCatalo
 )
 const { getCatalogFailure } = await import("./codepuppy-catalog-health")
 
-const VENDOR = join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts")
+const VENDOR = join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts")
 const catalogV3 = (): any => structuredClone(JSON.parse(readFileSync(join(VENDOR, "v3/fixtures/producer/model-catalog.json"), "utf8")).value)
 const byokV2 = (): any => structuredClone(JSON.parse(readFileSync(join(VENDOR, "v2/fixtures/producer/byok-catalog.json"), "utf8")).value)
 
@@ -357,7 +357,7 @@ describe("`#1556` AC4:BYOK 目录拉取不带凭据,失败不减条目", () => {
 
   test("采纳一次之后:网络失败 / 5xx / schema 不合 / 带 baseURL / 版本回退 / 未登录 —— 已应用条目一条不少", async () => {
     requestCatalogRefresh("manual")
-    byokRequests[0]!.settle(okByok((doc) => doc.providers[4].models.push({ id: "kimi-k9", name: "Kimi K9", image_input: true })))
+    byokRequests[0]!.settle(okByok((doc) => doc.providers[4].models.push({ id: "kimi-k9", name: "Kimi K9", image_input: true, max_output_tokens: 8192, context_window: 128000 })))
     await waitFor(() => existsSync(byokCatalogPath(userData)))
     pinAppliedCatalog(userData, 1)
     const adopted = appliedModels()

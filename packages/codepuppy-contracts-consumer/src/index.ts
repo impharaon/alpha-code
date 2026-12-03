@@ -1,4 +1,5 @@
 export * from "./decode"
 export * from "./error"
+export * from "./contract-tiers"
 export type * from "./types"
 export * from "./config"

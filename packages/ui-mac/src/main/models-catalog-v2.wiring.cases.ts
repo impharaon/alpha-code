@@ -109,7 +109,7 @@ initCodePuppyEnvironment({ userDataPath: join(envRoot, "appData") + "/userData",
 // `#1556`:目录代际是 V3(每行带 display);文件名里的 v2 是历史名。
 const PRODUCER_FIXTURE = join(
   import.meta.dir,
-  "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts/v3/fixtures/producer/model-catalog.json",
+  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json",
 )
 const catalogV3 = (): any => structuredClone(JSON.parse(readFileSync(PRODUCER_FIXTURE, "utf8")).value)
 // 本仓提交给平台 cutover gate 的 consumer pin。它必须能真的**跑通生产链路**,而不只是过 schema:
@@ -125,7 +125,7 @@ const consumerPin = (): any => structuredClone(JSON.parse(readFileSync(CONSUMER_
 // ⚠️ 同样是 `{kind,contract,expect,value}` 包装对象 —— 取 `.value` 再 stringify。
 const INVALID_V2_SHAPED = join(
   import.meta.dir,
-  "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts/v3/fixtures/invalid/v2-shaped-catalog.json",
+  "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/invalid/v2-shaped-catalog.json",
 )
 const catalogPrevGen = (): any => structuredClone(JSON.parse(readFileSync(INVALID_V2_SHAPED, "utf8")).value)
 
@@ -234,7 +234,7 @@ describe("#681 生产 wiring:models-catalog IPC 经真实目录 decoder(`#1556` 
     expect(after.pricingBasisModelId).toBe("deepseek-v4-flash")
     expect(after.liveSync.status).toBe("live")
     const rows = new Map(after.platformModels.map((model) => [model.id, model]))
-    expect(rows.size).toBe(17)
+    expect(rows.size).toBe(catalogV3().data.length)
     expect(rows.get("claude-fable-5.2")!.pricing).toEqual({ input: 26.7, output: 33.3 })
     expect(rows.get("deepseek-v4-flash")!.pricing).toEqual({ input: 1, output: 1 })
     // 双倍数没有被折叠成一个 scalar。
@@ -304,7 +304,7 @@ describe("#681 反分叉:sidecar 引擎配置与 IPC 投影是同一份投影", 
     stubFetch(catalogV3())
     await refreshThenFork()
     expect(engineModelIds()).toEqual(invokeCatalog().platformModels.map((m) => m.id))
-    expect(engineModelIds().length).toBe(17)
+    expect(engineModelIds().length).toBe(catalogV3().data.length)
   })
 
   test("退化态「合法但空的响应」:两侧仍逐项相等(`#1556`:两侧同为空,不回退随包清单)", async () => {
@@ -479,7 +479,7 @@ describe("#1500 真实 HTTP 超时的后台补试与状态仲裁", () => {
     await waitFor(() => answered === requests.length)
     expect(requests).toEqual(["GET", "GET"])
     expect(readFileSync(liveAllowlistPath(userData)).equals(bytes)).toBe(true)
-    expect(invokeCatalog().platformModels).toHaveLength(17)
+    expect(invokeCatalog().platformModels).toHaveLength(catalogV3().data.length)
     expect(invokeCatalog().byokProviders).toEqual(byok)
     expect(byok.length).toBeGreaterThan(0)
     expect(byok.every((provider) => provider.models.length > 0)).toBe(true)

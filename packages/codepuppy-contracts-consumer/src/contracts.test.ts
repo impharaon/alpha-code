@@ -25,32 +25,23 @@ const fixture = async (path: string) => Bun.file(resolve(vendor, path)).json()
 const authored = async (path: string) => Bun.file(resolve(root, "fixtures", path)).json()
 
 describe("immutable Alpha contract pin", () => {
-  test("contract lock resolves to the exact immutable alpha-platform commit", async () => {
-    const lock = await Bun.file(resolve(root, "alpha-platform-contract.lock.json")).json()
+  // #1895 (AC-03): exactly two locks — one per producer repository.
+  test("the platform lock resolves to the exact immutable alpha-platform commit", async () => {
+    const lock = await Bun.file(resolve(root, "alpha-platform.lock.json")).json()
     expect(lock.repo).toBe("impharaon/alpha-platform")
-    // #400 / platform#255: idempotency_key becomes required, the public status enum gains
-    // `cancelling`, and CloudJobCancelResultV1 appears. The desktop client moved in the same PR.
-    // alpha-web#283 (REQ-236): issuer/audience move to codepuppy-web / codepuppy-platform-*; the
-    // desktop decoder moved in the same PR (alpha-platform feat/283-codepuppy-identity @ 3f2f0dd).
-    // alpha-code#1686 / platform#582: AccountStatusV1 (the form preflight) joins the bundle at 491707f;
-    // 3f2f0dd..491707f only adds $defs to the wire schema, nothing the desktop already decodes moves.
-    // alpha-code#1851: re-pinned to platform main 7b5e4fd — AccountStatusV1 now carries tool.video_understand,
-    // the eleven video/provider refusal codes and usage_status "void"; owner migrated to impharaon.
-    expect(lock.commit).toBe("ddb9ed26374a1b7c88d80f49d4c7e452ed977e52")
+    expect(lock.commit).toBe("989d7ec28d29869453db1ac4aa44056a70200e70")
     expect(CODEPUPPY_CONTRACT_VERSION).toBe(1)
   })
 
   test("contract source lock matches vendored artifact hashes", async () => {
-    const lock = (await Bun.file(resolve(root, "alpha-platform-contract.lock.json")).json()) as {
+    const lock = (await Bun.file(resolve(root, "alpha-platform.lock.json")).json()) as {
       files: Array<{ path: string; sha256: string }>
     }
-    // 22 = 17 (#681 moved the model-catalog producer fixture onto its own pin) + 5 from
-    // platform#255: cancel-result + cancelling-status producers and the three invalid
-    // idempotency-key fixtures; + 1 from platform#582: the account-status producer.
-    expect(lock.files.length).toBe(27)
+    expect(lock.files.length).toBe(46)
     expect(lock.files.map((file) => file.path)).toEqual(expect.arrayContaining([
       "contracts/config/environments.v1.json", "contracts/config/environments.v1.schema.json",
       "contracts/config/limits.v1.json", "contracts/config/limits.v1.schema.json",
+      "contracts/v4/model-catalog.schema.json", "contracts/v1/cloud-pipeline-registry.json",
     ]))
     for (const file of lock.files) {
       const bytes = new Uint8Array(await Bun.file(resolve(vendor, file.path)).arrayBuffer())
@@ -74,18 +65,24 @@ describe("producer and consumer fixtures", () => {
     for (const path of paths) expect(validateFixture(await fixture(path)), path).toBe(true)
   })
 
-  // alpha-code#1686: the form preflight decodes the platform's own capture, and stays strict —
-  // an unknown field or an admission code outside FAILURE_CODES is a contract break, not a refusal.
-  test("AccountStatusV1 producer fixture decodes; drifted shapes are rejected", async () => {
+  // alpha-code#1686 / #1895: the form preflight decodes the platform's own capture. It is a POSTEL_READ status
+  // read: an unknown field or a new admission code decodes (the producer conformance check still rejects
+  // both), while a missing required field still breaks the contract.
+  test("AccountStatusV1 producer fixture decodes; additions are tolerated, removals are not", async () => {
     const producer = await fixture("contracts/v1/fixtures/producer/account-status.json")
     const text = JSON.stringify(producer.value)
     expect(decodeJsonContract("AccountStatusV1", text, "cloud-http").task?.reserve?.hold_fen).toBe(producer.value.task.reserve.hold_fen)
     const extra = structuredClone(producer.value)
     extra.account.wallet.credit_fen = 1
-    expect(() => decodeContract("AccountStatusV1", extra, "cloud-http")).toThrow(ContractIncompatibleError)
+    expect(decodeContract("AccountStatusV1", extra, "cloud-http").account.wallet.balance_fen).toBe(producer.value.account.wallet.balance_fen)
+    expect(validateFixture({ contract: "AccountStatusV1", expect: "invalid", value: extra })).toBe(true)
     const code = structuredClone(producer.value)
     code.task.admission = { ok: false, code: "account_on_fire", reason: "x" }
-    expect(() => decodeContract("AccountStatusV1", code, "cloud-http")).toThrow(ContractIncompatibleError)
+    expect(String(decodeContract("AccountStatusV1", code, "cloud-http").task?.admission.code)).toBe("account_on_fire")
+    expect(validateFixture({ contract: "AccountStatusV1", expect: "invalid", value: code })).toBe(true)
+    const missing = structuredClone(producer.value)
+    delete missing.account.wallet
+    expect(() => decodeContract("AccountStatusV1", missing, "cloud-http")).toThrow(ContractIncompatibleError)
     const refused = structuredClone(producer.value)
     refused.task.admission = { ok: false, code: "route_usage_stopped", reason: "x" }
     expect(decodeContract("AccountStatusV1", refused, "cloud-http").task?.admission.code).toBe("route_usage_stopped")
@@ -115,7 +112,7 @@ describe("producer and consumer fixtures", () => {
     for (const code of codes) {
       const refused = structuredClone(producer)
       refused.task.admission = { ok: false, code, reason: "x" }
-      expect(decodeContract("AccountStatusV1", refused, "cloud-http").task?.admission.code, code).toBe(code)
+      expect(String(decodeContract("AccountStatusV1", refused, "cloud-http").task?.admission.code), code).toBe(code)
     }
   })
 
@@ -263,10 +260,14 @@ describe("identity, account, and artifact fail closed", () => {
     )
   })
 
-  test("alpha account rejects an incompatible LedgerPageV1 without cached success", async () => {
+  // #1895: LedgerPageV1 is a POSTEL_READ display read — a fact kind this build does not know decodes (the
+  // account surface renders it generically) instead of blanking the whole page; a wrong unit domain does not.
+  test("alpha account tolerates a new ledger fact kind but rejects an unknown balance domain", async () => {
     const value = structuredClone((await fixture("contracts/v1/fixtures/producer/ledger-page.json")).value)
-    // A fact kind this build does not know is drift, not a row to render blank.
     value.transactions[0].kind = "usage_settled_v2"
+    expect(String(decodeContract("LedgerPageV1", value, "account").transactions[0]?.kind)).toBe("usage_settled_v2")
+    expect(validateFixture({ contract: "LedgerPageV1", expect: "invalid", value })).toBe(true)
+    value.transactions[0].domain = "points"
     expect(() => decodeContract("LedgerPageV1", value, "account")).toThrow(ContractIncompatibleError)
   })
 
@@ -319,10 +320,16 @@ describe("identity, account, and artifact fail closed", () => {
     expect(pin.consumer_version).toBe(shipped.version)
   })
 
-  test("rejects legacy inline artifact metadata without fallback", async () => {
+  // #1895: ArtifactDescriptorV1 is a POSTEL_READ contract, so an extra inline `base64` no longer rejects the
+  // descriptor — the desktop has no inline-content reader and still fetches bytes only through `contentRef`.
+  // The producer conformance check keeps rejecting the legacy shape, and without `contentRef` there is no
+  // descriptor at all (no fallback to inline bytes).
+  test("legacy inline artifact metadata never becomes a content source", async () => {
     const invalid = await fixture("contracts/v1/fixtures/invalid/artifact-inline-content.json")
     expect(validateFixture(invalid)).toBe(true)
-    expect(() => decodeContract("ArtifactDescriptorV1", invalid.value, "artifact")).toThrow(ContractIncompatibleError)
+    expect(decodeContract("ArtifactDescriptorV1", invalid.value, "artifact").contentRef.kind).toBe("http-stream")
+    const { contentRef: _contentRef, ...inlineOnly } = invalid.value
+    expect(() => decodeContract("ArtifactDescriptorV1", inlineOnly, "artifact")).toThrow(ContractIncompatibleError)
   })
 
   test("decodes the vendored alpha-web upload_consent branch and rejects a platform issuer", () => {
@@ -432,7 +439,7 @@ describe("published byte limits", () => {
 
 test("video producer fixtures decode through the pinned schema", async () => {
   for (const name of ["input", "result", "job-inline", "job-artifact", "models-test-price", "input-unknown-model", "input-unknown-field", "result-negative-usage", "models-missing-price"]) {
-    const file = await Bun.file(resolve(root, "vendor/alpha-platform-video-understanding/v1/fixtures/video-understanding", `${name}.json`)).json()
+    const file = await Bun.file(resolve(vendor, "contracts/v1/fixtures/video-understanding", `${name}.json`)).json()
     const decode = () => decodeContract(file.contract, file.value, "cloud-http")
     if (file.expect === "valid") expect(decode(), name).toEqual(file.value)
     else expect(decode, name).toThrow(ContractIncompatibleError)

@@ -1,0 +1,251 @@
+{
+  "schema": "codepuppy.cloud-pipeline-registry.v1",
+  "kinds": {
+    "video-understanding": {
+      "tier": 1,
+      "hold_usd": null,
+      "input": {
+        "schema_version": {
+          "type": "json",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "VideoUnderstandingV1 schema_version=1; requires HTTP binary upload"
+        },
+        "question": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "question about the uploaded video, required"
+        },
+        "model": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "VideoModelKey; omitted uses the platform default"
+        },
+        "source_range": {
+          "type": "json",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "original source range with start_ms/end_ms, integer milliseconds"
+        }
+      }
+    },
+    "image-generation": {
+      "tier": 1,
+      "hold_usd": 0.3,
+      "input": {
+        "prompt": {
+          "type": "string",
+          "required": true,
+          "minChars": 1,
+          "maxChars": 4000,
+          "enum": null,
+          "default": null,
+          "desc": "Required description, 1–4000 characters; OpenAI gpt-image-2.5-flare, medium, one 1024×1024 PNG; actual text/image tokens billed, US$0.30 hold; delivery failure may still incur cost"
+        }
+      }
+    },
+    "research": {
+      "tier": 1,
+      "hold_usd": null,
+      "input": {
+        "question": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "the question to research (required)"
+        },
+        "search": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "search backend: \"tavily\" or \"brave\" use the platform web-search vendor; anything else falls back to the model's native web search"
+        }
+      }
+    },
+    "code-review": {
+      "tier": 1,
+      "hold_usd": null,
+      "input": {
+        "diff": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "unified diff to review (takes precedence over `code`)"
+        },
+        "code": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "source to review when no diff is given"
+        }
+      }
+    },
+    "docs": {
+      "tier": 1,
+      "hold_usd": null,
+      "input": {
+        "code": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "source to document"
+        },
+        "type": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "document type, e.g. \"readme\" (default) or \"api\""
+        }
+      }
+    },
+    "data-analysis": {
+      "tier": 2,
+      "hold_usd": null,
+      "input": {
+        "csv": {
+          "type": "json",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "CSV text to analyse (alias: `data`)"
+        },
+        "data": {
+          "type": "json",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "alias of `csv`"
+        },
+        "question": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "what to find out (alias: `task`); defaults to a general summary"
+        },
+        "task": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "alias of `question`"
+        }
+      }
+    },
+    "bugfix": {
+      "tier": 2,
+      "hold_usd": null,
+      "input": {
+        "files": {
+          "type": "json",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "map of path to file content the fix applies to"
+        },
+        "error": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "the failure or requirement to fix (alias: `task`)"
+        },
+        "task": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "alias of `error`"
+        },
+        "testCmd": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "shell command run in the sandbox after the patch is applied"
+        }
+      }
+    },
+    "migration": {
+      "tier": 3,
+      "hold_usd": null,
+      "input": {
+        "files": {
+          "type": "json",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "map of path to file content to migrate"
+        },
+        "goal": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "the migration or refactor goal (alias: `task`)"
+        },
+        "task": {
+          "type": "string",
+          "required": null,
+          "minChars": null,
+          "maxChars": null,
+          "enum": null,
+          "default": null,
+          "desc": "alias of `goal`"
+        }
+      }
+    }
+  }
+}

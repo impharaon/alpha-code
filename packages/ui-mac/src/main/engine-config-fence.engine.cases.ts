@@ -146,7 +146,7 @@ async function machine(arm: Arm) {
   } else {
     // 0.2.6 shape, part 1 (before main's pre-fork write): the applied catalog, the settings store file, and the engine-config files the
     // previous version's injection left behind (a stale explicit file without the Code Puppy layer, an empty models base)
-    const v3 = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform-model-catalog/contracts/v3/fixtures/producer/model-catalog.json"), "utf8")).value
+    const v3 = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v3/fixtures/producer/model-catalog.json"), "utf8")).value
     writeCatalogSnapshot(userData, {
       fetchedAt: "2026-10-30T00:00:00Z",
       edition: v3.edition,

@@ -13,7 +13,7 @@ const UI_MAC = join(import.meta.dir, "../..")
 type Host = { title: string; cases: string; pass: number; args?: string[]; cwd?: string; timeout: number }
 
 const HOSTS: Host[] = [
-  { title: "catalog refresher: triggers, single flight, identity arbitration, expired-token boot, interface shape (#1555); BYOK credential-free fetch and per-document health (#1556)", cases: "src/main/catalog-refresher.cases.ts", pass: 15, timeout: 120_000 },
+  { title: "catalog refresher: triggers, single flight, identity arbitration, expired-token boot, interface shape (#1555); BYOK credential-free fetch and per-document health (#1556)", cases: "src/main/catalog-refresher.cases.ts", pass: 16, timeout: 120_000 },
   { title: "production IPC refreshes through the V2 fetch decoder and returns the persisted projection", cases: "src/main/models-catalog-v2.wiring.cases.ts", pass: 21, timeout: 180_000 },
 ]
 

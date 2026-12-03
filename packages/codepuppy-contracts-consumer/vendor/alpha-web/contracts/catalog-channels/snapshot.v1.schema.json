@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codepuppy.cn/contracts/catalog-channels/snapshot.v1.schema.json",
+  "title": "codepuppy.catalog.snapshot.v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "sequence", "publishedAt", "expires", "keyId", "entries"],
+  "properties": {
+    "schema": { "const": "codepuppy.catalog.snapshot.v1" },
+    "sequence": { "type": "integer", "minimum": 1 },
+    "publishedAt": { "type": "string", "format": "date-time" },
+    "expires": { "type": "string", "format": "date-time" },
+    "keyId": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "entries": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trust", "advisories"],
+      "properties": {
+        "trust": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sequence", "sha256"],
+          "properties": {
+            "sequence": { "type": "integer", "minimum": 1 },
+            "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        },
+        "stable": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sequence", "sha256"],
+          "properties": {
+            "sequence": { "type": "integer", "minimum": 1 },
+            "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        },
+        "preview": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sequence", "sha256"],
+          "properties": {
+            "sequence": { "type": "integer", "minimum": 1 },
+            "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        },
+        "dev": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sequence", "sha256"],
+          "properties": {
+            "sequence": { "type": "integer", "minimum": 1 },
+            "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        },
+        "advisories": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sequence", "sha256"],
+          "properties": {
+            "sequence": { "type": "integer", "minimum": 1 },
+            "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        }
+      }
+    }
+  }
+}

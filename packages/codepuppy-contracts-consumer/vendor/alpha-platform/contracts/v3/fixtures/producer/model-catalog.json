@@ -384,7 +384,7 @@
         "min_plan": "free",
         "pricing_multiplier": {
           "input": 0.8,
-          "output": 7
+          "output": 7.3
         },
         "display": {
           "name": "Kimi K3.1 Pro",
@@ -399,6 +399,116 @@
             },
             "高": {
               "reasoningEffort": "high"
+            }
+          }
+        }
+      },
+      {
+        "id": "gemini-4-argon",
+        "object": "model",
+        "provider": "openrouter",
+        "min_plan": "free",
+        "pricing_multiplier": {
+          "input": 13.3,
+          "output": 16.7
+        },
+        "display": {
+          "name": "Gemini 4 Argon",
+          "brand": "google",
+          "reasoning": true,
+          "variants": {
+            "低": {
+              "reasoningEffort": "low"
+            },
+            "中": {
+              "reasoningEffort": "medium"
+            },
+            "高": {
+              "reasoningEffort": "high"
+            }
+          }
+        }
+      },
+      {
+        "id": "gemini-4-carbon",
+        "object": "model",
+        "provider": "openrouter",
+        "min_plan": "free",
+        "pricing_multiplier": {
+          "input": 13.3,
+          "output": 16.7
+        },
+        "display": {
+          "name": "Gemini 4 Carbon",
+          "brand": "google",
+          "reasoning": true,
+          "variants": {
+            "低": {
+              "reasoningEffort": "low"
+            },
+            "中": {
+              "reasoningEffort": "medium"
+            },
+            "高": {
+              "reasoningEffort": "high"
+            }
+          }
+        }
+      },
+      {
+        "id": "gemini-4-hydrogen",
+        "object": "model",
+        "provider": "openrouter",
+        "min_plan": "free",
+        "pricing_multiplier": {
+          "input": 5,
+          "output": 6.3
+        },
+        "display": {
+          "name": "Gemini 4 Hydrogen",
+          "brand": "google",
+          "reasoning": true,
+          "variants": {
+            "低": {
+              "reasoningEffort": "low"
+            },
+            "中": {
+              "reasoningEffort": "medium"
+            },
+            "高": {
+              "reasoningEffort": "high"
+            },
+            "最高": {
+              "reasoningEffort": "xhigh"
+            }
+          }
+        }
+      },
+      {
+        "id": "gemini-4-neon",
+        "object": "model",
+        "provider": "openrouter",
+        "min_plan": "free",
+        "pricing_multiplier": {
+          "input": 10,
+          "output": 12.5
+        },
+        "display": {
+          "name": "Gemini 4 Neon",
+          "brand": "google",
+          "reasoning": true,
+          "variants": {
+            "低": {
+              "reasoningEffort": "low"
+            },
+            "中": {
+              "reasoningEffort": "medium"
+            },
+            "高": {
+              "reasoningEffort": "high"
+            },
+            "最高": {
+              "reasoningEffort": "xhigh"
             }
           }
         }

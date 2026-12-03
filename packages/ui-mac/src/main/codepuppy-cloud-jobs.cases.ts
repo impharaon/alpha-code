@@ -108,7 +108,7 @@ const accountStatusFixture = (await Bun.file(
 ).json()) as { value: Record<string, unknown> }
 let accountStatusBody = JSON.stringify(accountStatusFixture.value)
 
-const videoModels = JSON.stringify((await Bun.file(new URL("../../../codepuppy-contracts-consumer/vendor/alpha-platform-video-understanding/v1/fixtures/video-understanding/models-test-price.json", import.meta.url)).json()).value)
+const videoModels = JSON.stringify((await Bun.file(new URL("../../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/video-understanding/models-test-price.json", import.meta.url)).json()).value)
 
 const bodyFor = (path: string): string =>
   path === "/v1/tools/video/models" ? videoModels :
@@ -426,6 +426,7 @@ describe("alpha-code#1686 form preflight: GET /v1/cloud/account-status", () => {
     }
   })
 
+  // #1895 (AC-03): AccountStatusV1 is a POSTEL_READ status read — an added field decodes; a removed required one is drift.
   test("refusals come back as their stable code through the existing throat; drift is contract-incompatible", async () => {
     transientFailures.push({ status: 400, body: JSON.stringify({ error: "retired", code: "pipeline_kind_retired" }) })
     expect(await jobs.getCloudAccountStatus("html-generate")).toEqual({ error: "pipeline_kind_retired" })
@@ -434,6 +435,9 @@ describe("alpha-code#1686 form preflight: GET /v1/cloud/account-status", () => {
     transientFailures.push(404)
     expect(await jobs.getCloudAccountStatus("research")).toEqual({ error: "http-404" })
     accountStatusBody = JSON.stringify({ ...accountStatusFixture.value, quote_fen: 1 })
+    expect(await jobs.getCloudAccountStatus("research")).not.toHaveProperty("error")
+    const { account: _account, ...withoutAccount } = accountStatusFixture.value
+    accountStatusBody = JSON.stringify(withoutAccount)
     try {
       expect(await jobs.getCloudAccountStatus("research")).toEqual({ error: "contract-incompatible" })
     } finally {

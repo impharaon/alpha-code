@@ -142,12 +142,14 @@ gate run
   CI 不走这条路:`Ensure origin/alpha is available` 是裸 fetch,失败即 job 红。
 - **bun 版本钉 `1.3.14`**(与 CI 一致,根 `package.json` 的 `packageManager`)。本机版本不同先对齐。
 - 根 `bun test` 被故意禁用(`do not run tests from root`)——测试按包跑,别在根跑。
-- Code Puppy platform wire pin 不使用 `bun.lock`。`check:vendor` 要求
-  `alpha-platform-contract.lock.json` 的 repo/commit/file set 与每个正式
-  vendored 文件 SHA-256 一致；staged 源存在时还会逐文件与 staged bytes
-  对比。固定命名测试 `contract lock resolves to the exact immutable
-  alpha-platform commit` 与 `contract source lock matches vendored artifact
-  hashes` 是 CI 证据。
+- Code Puppy 契约钉不使用 `bun.lock`,只有两份锁,每个生产方仓一份(#1895):
+  `alpha-platform.lock.json` 与 `alpha-web.lock.json`。`check:vendor` 要求
+  两份锁的 repo/commit/file set 与每个 vendored 文件 SHA-256 一致；生产方
+  checkout 存在时还会逐文件与该 commit 的字节对比;最后用同一批 vendored
+  schema 重新生成 `src/types.generated.ts`,与提交的文件不一致即失败(手改
+  会被拦住,改契约只能重跑 `bun run vendor`)。固定命名测试 `the platform
+  lock resolves to the exact immutable alpha-platform commit` 与 `contract
+  source lock matches vendored artifact hashes` 是 CI 证据。
 - **`check:vendor` 在 CI 上跑的是「降级」档,而且它自己会说出来(#769)。**
   CI 是裸 checkout,兄弟仓 `../alpha-web` / `.upstream-*` 都不存在,所以
   「vendored 字节确实来自那个 commit」这一条**证不了**。以前那里是硬失败 ⇒

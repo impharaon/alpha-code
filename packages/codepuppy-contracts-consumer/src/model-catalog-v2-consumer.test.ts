@@ -21,8 +21,10 @@ import { describe, expect, test } from "bun:test"
 import { ContractIncompatibleError, decodeContract, decodeJsonContract, validateFixture } from "./index"
 
 const root = resolve(import.meta.dir, "..")
-const vendor = resolve(root, "vendor/alpha-platform-model-catalog")
-const LOCK = "alpha-platform-model-catalog.lock.json"
+// #1895: the catalog artifacts ride the single alpha-platform pin; each generation is still decoded only by its
+// own per-contract version (EXPECTED_VERSION), which is what ADR-039 §1 actually requires.
+const vendor = resolve(root, "vendor/alpha-platform")
+const LOCK = "alpha-platform.lock.json"
 const PRODUCER = "contracts/v3/fixtures/producer/model-catalog.json"
 /** 上游发布的 V2 形状 negative fixture。**上一代 wire 一律取自这份字节,本文件不手写样例** ——
  *  手写一份别人文法的替身是本仓最贵的返工来源;要么消费对方的决定,要么直接拒绝该输入。 */
@@ -49,7 +51,8 @@ describe("模型目录(V3 + BYOK v1)的独立 immutable pin", () => {
   test("每一份契约 pin 都解析到真实 immutable commit —— 占位 sentinel 一律判红", async () => {
     const locks = readdirSync(root).filter((name) => name.endsWith(".lock.json")).sort()
     // 前提自检:glob 坏掉/锁被删光时,本条必须红而不是空绿。
-    expect(locks.length, "契约 lock 文件枚举为空 —— 本闸变成了空闸").toBeGreaterThanOrEqual(3)
+    // #1895 (AC-03): exactly one lock per producer repository.
+    expect(locks, "契约 lock 必须恰好是平台与 Web 两份").toEqual(["alpha-platform.lock.json", "alpha-web.lock.json"])
     for (const name of locks) {
       const { commit } = (await Bun.file(resolve(root, name)).json()) as { commit: string }
       expect(commit, `${name}:占位 pin 未换成真 sha —— 上游 artifact 尚未发布,**不得合并**`).not.toStartWith(
@@ -61,30 +64,28 @@ describe("模型目录(V3 + BYOK v1)的独立 immutable pin", () => {
     }
   })
 
-  test("catalog pin 与 V1 bundle 是两条独立的锁,且逐文件哈希对得上", async () => {
+  test("目录 artifact 全部在平台锁里,且逐文件哈希对得上", async () => {
     const lock = (await Bun.file(resolve(root, LOCK)).json()) as {
       repo: string
       commit: string
       files: Array<{ path: string; sha256: string }>
     }
     expect(lock.repo).toBe("impharaon/alpha-platform")
-    expect(lock.files.map((file) => file.path).sort()).toEqual(
-      [INVALID_V2_SHAPED, PRODUCER, "contracts/v3/model-catalog.schema.json", BYOK_SCHEMA, BYOK_PRODUCER].sort(),
+    expect(lock.files.map((file) => file.path)).toEqual(
+      expect.arrayContaining([
+        INVALID_V2_SHAPED,
+        PRODUCER,
+        "contracts/v3/model-catalog.schema.json",
+        "contracts/v4/model-catalog.schema.json",
+        "contracts/v4/fixtures/producer/model-catalog.json",
+        BYOK_SCHEMA,
+        BYOK_PRODUCER,
+      ]),
     )
     for (const file of lock.files) {
       const bytes = new Uint8Array(await Bun.file(resolve(vendor, file.path)).arrayBuffer())
       expect(createHash("sha256").update(bytes).digest("hex"), file.path).toBe(file.sha256)
     }
-
-    // 独立性的另一半:V1 bundle 的锁里**不再**有 model catalog,也没被这次代际切换重钉。
-    // (#400 把 V1 bundle 前移到 platform#255 的 9cf67bd、alpha-web#283 再前移到 3f2f0dd、#1686 前移到 491707f、#1851 前移到 7b5e4fd —— 都是 V1 自己的
-    // 合法跳,catalog pin 不动。)
-    const v1 = (await Bun.file(resolve(root, "alpha-platform-contract.lock.json")).json()) as {
-      commit: string
-      files: Array<{ path: string }>
-    }
-    expect(v1.commit).toBe("ddb9ed26374a1b7c88d80f49d4c7e452ed977e52")
-    expect(v1.files.some((file) => file.path.includes("model-catalog"))).toBe(false)
   })
 
   test("schema artifact 的 $id 是 pin 的锚点:改名即 decoder 失锚", async () => {

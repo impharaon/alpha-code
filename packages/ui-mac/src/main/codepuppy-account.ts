@@ -18,8 +18,8 @@ import { getAccessToken, getAuthIdentityEpoch, refreshTokens } from "./codepuppy
 import { getLogger } from "./logging"
 import { reportContractFailure } from "./codepuppy-contract-health"
 import type { AccountResult, AccountSummary, AccountTransaction } from "../preload/types"
+import { decodeAccountSummary } from "./codepuppy-account-summary"
 import { createAuthedGet } from "./codepuppy-account-request"
-import { decodeAccountSummary } from "./codepuppy-account-contract"
 
 // Resolved by codepuppy-endpoints (env CODEPUPPY_ACCOUNT_URL > userData pin > login discovery > default).
 const accountBase = () => resolveEndpoints().account
@@ -41,9 +41,7 @@ const authedGet = createAuthedGet({
   reportContractFailure,
 })
 
-// #631: decoded, not cast — an account-server response the published contract does not describe
-// becomes `contract-incompatible` (reported to the renderer's contract-health alert) instead of a
-// structurally broken AccountSummary. See codepuppy-account-contract.ts.
+// #631 / #1895: decoded, not cast — see codepuppy-account-summary.ts (Postel AccountSummaryV1 + projection).
 export const fetchAccountSummary = (): Promise<AccountResult<AccountSummary>> =>
   authedGet(CODEPUPPY_PATHS.accountSummary, "account.read", decodeAccountSummary)
 

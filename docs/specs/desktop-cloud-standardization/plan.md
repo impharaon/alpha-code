@@ -20,7 +20,7 @@ last_reviewed: 2026-12-03
   - [设计 @ 同一提交](https://github.com/impharaon/alpha-work/blob/ce13523545f5f9d0981892be25fb094ec958bd2f/docs/specs/desktop-cloud-standardization/design.md) 的 §4「数据」、§5.4、§6、§8（Phase 1 消费端）和 §10（D-03）。
   - 契约钉点：`impharaon/alpha-platform@989d7ec28d29869453db1ac4aa44056a70200e70` 与 `impharaon/alpha-web@c57db7a2eb79ab4fd3033c8bebb840a3131e7bc1`。
   - 实现起点：`alpha-code@9317e6e233`。
-- 核对：待编排器核对（PLAN 提交，只含本文件）。
+- 核对：`b6ce3587b7` · 编排器 · 通过
 
 本节只安排本仓的实施顺序与证明，接口和失败边界以所链设计为准。下列内容**不在本切片**：
 
@@ -146,6 +146,11 @@ last_reviewed: 2026-12-03
 2. 2026-12-03 · **`vision` 不是上传 kind。** `VisionRequestV1` 以内联方式（≤256 KiB）发送图片，不走 `MainUploadService`。泛化只覆盖 `cloud-pipeline-registry.json` 中的管线 kind。
 3. 2026-12-03 · **frontmatter 引用与索引行。** 派单写的是裸 `SPEC-…`；按 docs 契约，跨仓引用必须写成仓限定 id（`impharaon/alpha-work:SPEC-…`，先例见 `PLAN-domestic-cloud-connectivity`）。本 PLAN 提交按派单只含本文件，`docs/README.md` 的索引行随单元 1 的首个提交补上；在此之前，`docs_index.py --check` 会报本文件缺索引。
 4. 2026-12-03 · **生成器自写、不引新依赖。** 只覆盖 vendored schema 实际用到的关键字，遇到未支持关键字时失败。若改用 `json-schema-to-typescript`，需另行批准依赖。
+5. 2026-12-03 · 单元一 · **账户摘要解码器放在新文件 `codepuppy-account-summary.ts`。** 计划写的是收进 `codepuppy-account.ts`；该文件引入 electron，`bun test` 无法加载。解码器与投影搬到不依赖 electron 的新文件，`codepuppy-account.ts` 只调用它，旧的 `codepuppy-account-contract.ts` 删除。
+6. 2026-12-03 · 单元一 · **`alpha-web` 锁多钉 6 个样例文件。** 除计划列出的 schema 外，还钉了 3 份聊天存档消费方夹具与目录信道的 3 份测试向量（`trust.json`、`stable.json`、`snapshot.json`），供分级测试用生产方自己的样例，不手写替身。该锁共 32 个文件。
+7. 2026-12-03 · 单元一 · **`ModelCatalogV3` 归严格集。** 设计 §4 未点名 V3。它是本片生产入口仍在解码的那一代，由 #1896 整代退役，不在原地放宽。
+8. 2026-12-03 · 单元一 · **BYOK v7 目录带出的四个 gemini-4 档位行。** 随包引导目录换成 `alpha-platform@989d7ec` 的 v7 后，`codepuppy-models.test.ts` 的档位来源判据要求每个档位有实测出处。新增的 `VERIFIED_TIERS` 行引用该提交 `packages/gateway/src/models.config.json` 里 `reasoningWire` 已记录的实测，没有新测量。
+9. 2026-12-03 · 单元一 · **顺手修正一个过期的宿主条数。** `subprocess-cases.scenario.test.ts` 对 `catalog-refresher.cases.ts` 登记 15 条，实际自 `c2328c4638`（2026-11-30）起就是 16 条，本片改为 16。
 
 可选项（不在本片，按需另立）：
 

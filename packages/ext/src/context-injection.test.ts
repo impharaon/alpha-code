@@ -46,6 +46,7 @@ import {
   HOOK_CONTEXT_CLASS,
   IDENTITY_FRAGMENT_ID,
   identityCapsFromId,
+  identityCloudTools,
   inventory,
   renderInventory,
   renderTemplate,
@@ -888,14 +889,14 @@ describe("③e instructions 通路:登记形状 + 判官 + 跨包前提", () => 
     for (const f of identity) {
       const caps = identityCapsFromId(f.id)
       expect(caps, f.id).toBeDefined()
-      expect(f.text, f.id).toBe(buildCodePuppyIdentity(caps))
+      expect(f.text, f.id).toBe(buildCodePuppyIdentity(caps, identityCloudTools(caps!)))
     }
     expect(new Set(identity.map((f) => f.text)).size).toBe(identity.length)
     expect(rows.length).toBe(identity.length + 1)
   })
   test("判官 explainInstructionBody:逐字命中;已知的坏 —— 一字节之差 / 少一字节 / 其它 sink 的登记文字 / 空串 都不解释", () => {
     expect(explainInstructionBody(CODEPUPPY_BEHAVIOR_MD)).toEqual({ ok: true, id: BEHAVIOR_FRAGMENT_ID, kind: "text" })
-    expect(explainInstructionBody(buildCodePuppyIdentity({ websearch: true, cloudDispatch: false }))).toEqual({
+    expect(explainInstructionBody(buildCodePuppyIdentity({ websearch: true, cloudReady: false }))).toEqual({
       ok: true,
       id: `${IDENTITY_FRAGMENT_ID}+websearch`,
       kind: "text",
@@ -906,7 +907,12 @@ describe("③e instructions 通路:登记形状 + 判官 + 跨包前提", () => 
     expect(explainInstructionBody(contextText("agent.general.prompt")).ok).toBe(false)
     expect(explainInstructionBody("").ok).toBe(false)
     expect(identityCapsFromId("agent.general.prompt")).toBeUndefined()
-    expect(identityCapsFromId(`${IDENTITY_FRAGMENT_ID}+cloudDispatch`)).toEqual({ websearch: false, cloudDispatch: true })
+    expect(identityCapsFromId(`${IDENTITY_FRAGMENT_ID}+cloudReady`)).toEqual({ websearch: false, cloudReady: true })
+    // `#1897`:就绪态的名单不在这里另写 —— 与 identityCloudTools 不同的名单(多一个、少一个)都不解释
+    const ready = { websearch: true, cloudReady: true }
+    expect(explainInstructionBody(buildCodePuppyIdentity(ready, identityCloudTools(ready))).ok).toBe(true)
+    expect(explainInstructionBody(buildCodePuppyIdentity(ready, identityCloudTools(ready).slice(1))).ok).toBe(false)
+    expect(explainInstructionBody(buildCodePuppyIdentity(ready, [...identityCloudTools(ready), "codepuppy_await"])).ok).toBe(false)
   })
   test("跨包前提:ui-mac 那三个内容模块保持零 import / require(否则 ext 自包含 bundle 会把 main 世界拖进引擎,ADR-006)", () => {
     // 先证明手段能测出已知的坏:三种依赖写法各抓一行,普通 export 不误抓

@@ -2,9 +2,9 @@
 // createHubBridge,main 那一端由 cloud-main.harness 替(按生产消息形状答)。S2 / S3 与回流的三态答复都在这里。
 import { afterEach, describe, expect, test } from "bun:test"
 import { cloudToolRequestSchema } from "@codepuppy/contracts-consumer"
-import { CLOUD_NATIVE_TOOLS } from "../../schema/src/codepuppy-cloud-tools"
+import { CLOUD_NATIVE_TOOLS, type CloudToolFailureV1 } from "../../schema/src/codepuppy-cloud-tools"
 import { installFakeCloudMain, type FakeCloudMain } from "./cloud-main.harness"
-import { BRIDGE_TIMEOUT_MS, CLOUD_RUN_METADATA_KEY, createCloudTools, subscribeCloudRuns } from "./cloud-tools"
+import { BRIDGE_TIMEOUT_MS, CLOUD_RUN_METADATA_KEY, cloudFailureGuidance, cloudToolError, createCloudTools, subscribeCloudRuns } from "./cloud-tools"
 import { processState } from "./plugin"
 
 let main: FakeCloudMain | undefined
@@ -18,7 +18,14 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 const failureOf = async (run: Promise<unknown>) => {
   const error = await run.then(() => undefined, (cause: unknown) => cause)
   expect(error).toBeDefined()
-  return JSON.parse((error as { message: string }).message) as Record<string, unknown>
+  return failureBody((error as { message: string }).message)
+}
+/** 失败正文 = 一行指引 + 一行 CloudToolFailureV1 JSON(`#1897` 第 3 层)。 */
+const failureBody = (message: string) => {
+  const [guidance, json, ...rest] = message.split("\n")
+  expect(rest).toEqual([])
+  expect(guidance).not.toContain("{")
+  return JSON.parse(json!) as Record<string, unknown>
 }
 const SAMPLE_INPUT: Record<string, unknown> = {
   cloud_web_search: { query: "q" },
@@ -92,8 +99,26 @@ describe("failures stay CloudToolFailureV1", () => {
     const failure = { ok: false as const, code: "account_allowance_exhausted", message: "no allowance left", request_id: "req_42", next: "cloud_account_status" as const }
     main.answer(() => ({ ok: false, status: 402, failure }))
     const error = await Promise.resolve(byName("cloud_dispatch").execute(SAMPLE_INPUT.cloud_dispatch, ctx())).then(() => undefined, (cause: unknown) => cause)
-    expect(JSON.parse((error as { message: string }).message)).toEqual(failure)
+    expect(failureBody((error as { message: string }).message)).toEqual(failure)
     expect((error as { metadata?: Record<string, unknown> }).metadata).toEqual({ codepuppyCloudFailure: failure })
+  })
+
+  // `#1897` AC-09(ADR-005 第 3 层):每种失败的第一行点名边界、说不要原样重试、给出下一步;下一步与 `next` 一致。
+  test("the first line names the boundary, says not to retry unchanged, and names the next step that matches next", () => {
+    const cases: Array<[CloudToolFailureV1, string, string]> = [
+      [{ ok: false, code: "not-authenticated", message: "x", next: "codepuppy_access" }, "codepuppy_access", "Do not retry it unchanged"],
+      [{ ok: false, code: "account_allowance_exhausted", message: "x", next: "cloud_account_status" }, "cloud_account_status", "Do not retry it unchanged"],
+      [{ ok: false, code: "invalid-input", message: "x", next: "none" }, "tell the user", "Do not retry it unchanged"],
+      [{ ok: false, code: "upstream_unavailable", message: "x", next: "none", retryable: true }, "tell the user", "not in a loop"],
+    ]
+    for (const [failure, step, retry] of cases) {
+      const line = cloudFailureGuidance(failure)
+      expect(line, failure.code).toContain(`The Code Puppy cloud did not run this call (${failure.code})`)
+      expect(line, failure.code).toContain(step)
+      expect(line, failure.code).toContain(retry)
+      expect(line, failure.code).not.toContain("{")
+      expect(cloudToolError(failure).message.split("\n")).toEqual([line, JSON.stringify(failure)])
+    }
   })
 })
 

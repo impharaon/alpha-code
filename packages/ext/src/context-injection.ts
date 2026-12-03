@@ -59,6 +59,7 @@
 import { CODEPUPPY_AGENT_TEXT, type CodePuppyAgentText } from "../../ui-mac/src/main/codepuppy-agents"
 import { CODEPUPPY_BEHAVIOR_MD } from "../../ui-mac/src/main/codepuppy-behavior"
 import { buildCodePuppyIdentity, type CodePuppyCapabilities } from "../../ui-mac/src/main/codepuppy-identity"
+import { CLOUD_NATIVE_TOOLS } from "../../schema/src/codepuppy-cloud-tools"
 import {
   CODEPUPPY_DOCS_DESCRIPTION,
   CODEPUPPY_DOCS_PROMPT,
@@ -227,8 +228,17 @@ const CAP_IDENTITY = 1024
 // 的 8 组 env 矩阵),不在这里 —— 这里若只对着自己算一遍,就是与被测对象同源的自指等价链。
 const IDENTITY_CAPS_DOMAIN: Record<keyof Required<CodePuppyCapabilities>, true> = Object.freeze({
   websearch: true,
-  cloudDispatch: true,
+  cloudReady: true,
 })
+
+/**
+ * `#1897`(ADR-005 第 0 层):identity 第二个参数 —— 这一轮模型工具表里的原生云工具。主进程传的是 `CLOUD_NATIVE_TOOLS` 减去本轮被拒的;
+ * 被拒的只可能是 kill-switch 下的 `cloud_web_search`,而 kill-switch 恰是 `websearch` 为假的唯一来源,所以这里按 caps 得出同一份名单。
+ * 两边一致由 ui-mac 的咽喉测试判(跑真注入,逐字比对)。
+ */
+export function identityCloudTools(caps: CodePuppyCapabilities): string[] {
+  return CLOUD_NATIVE_TOOLS.filter((name) => name !== "cloud_web_search" || caps.websearch === true)
+}
 export const IDENTITY_FRAGMENT_ID = "instruction.codepuppy-identity"
 export const BEHAVIOR_FRAGMENT_ID = "instruction.codepuppy-behavior"
 export const PACKAGE_TOOL_DEPENDENCY_ID = "package.tool-dependency"
@@ -261,7 +271,7 @@ function identityFragments(): TextFragment[] {
       if (caps[k]) on.push(k)
     })
     const id = on.length ? `${IDENTITY_FRAGMENT_ID}+${on.join("+")}` : IDENTITY_FRAGMENT_ID
-    out.push(defineText({ id, sink: "instruction", text: buildCodePuppyIdentity(caps as CodePuppyCapabilities), maxBytes: CAP_IDENTITY }))
+    out.push(defineText({ id, sink: "instruction", text: buildCodePuppyIdentity(caps as CodePuppyCapabilities, identityCloudTools(caps as CodePuppyCapabilities)), maxBytes: CAP_IDENTITY }))
   }
   return out
 }
@@ -345,7 +355,7 @@ export const TOOL_TEXT = {
   },
   cloud_cancel: {
     readable: "codepuppy:cloud_cancel",
-    description: "Ask the cloud to stop a running task. The answer says whether the stop was accepted; the task is cancelled only when its final state says so.",
+    description: "Free: ask the cloud to stop a running task started with cloud_dispatch. The answer says whether the stop was accepted; the task is cancelled only when its final state says so.",
     args: { job_id: "The job_id from cloud_dispatch" },
   },
   cloud_video_understand: {

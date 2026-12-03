@@ -348,7 +348,7 @@ const plantSecret = (varName: string, value: string) => {
  * 取一份交给 writeEngineConfigForFork;这里由用例设。
  */
 let cloudAccess: CloudAccessStateV1 = "logged-out"
-/** 代付态(cloudDispatch=true):已登录且平台凭据就绪。`#1897` 起不再有云 MCP 地址与 mcp_access 凭证文件。 */
+/** 代付态(cloudReady=true):已登录且平台凭据就绪。`#1897` 起不再有云 MCP 地址与 mcp_access 凭证文件。 */
 function givenPlatformPays() {
   cloudAccess = "ready"
 }
@@ -474,7 +474,7 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
     expect(r.after.permissions).toBeUndefined()
     expect(r.verbs).toBeGreaterThanOrEqual(UI_MAC_AGENT_NAMES.length * 2)
     // identity 解释出的形状必须与 env 推出的能力事实一致(代付 + keyless)
-    expect(sorted(r.explained)).toEqual(sorted([...FACTORY_COMMAND_IDS, `${IDENTITY_FRAGMENT_ID}+websearch+cloudDispatch`, BEHAVIOR_FRAGMENT_ID, ...REGISTERED_AGENT_IDS]))
+    expect(sorted(r.explained)).toEqual(sorted([...FACTORY_COMMAND_IDS, `${IDENTITY_FRAGMENT_ID}+websearch+cloudReady`, BEHAVIOR_FRAGMENT_ID, ...REGISTERED_AGENT_IDS]))
     // 密钥值不在任何字符串叶子里(A6;组合体层面的锁在 codepuppy-config-injection.test.ts,这里只证明判官看到的那份也没有)
     for (const l of stringLeaves(r.after, "")) {
       expect(l.value, l.pointer).not.toContain(PLATFORM_KEY)
@@ -502,7 +502,7 @@ describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 cont
           // 解释出的 id 翻回能力事实,必须与 env 推出的事实一致 —— 不是「随便命中了某条登记项」
           expect(identityCapsFromId(identityId!), label).toEqual({
             websearch: !websearchDisabled,
-            cloudDispatch: cloud,
+            cloudReady: cloud,
           })
           seen.set(identityId!, fs.readFileSync(r.instructions.find((f) => f.endsWith("codepuppy-identity.md"))!, "utf8"))
         }

@@ -19,10 +19,10 @@ command.init.template                                     text      command-temp
 command.review.description                                text      command-description       58    1024    6%
 command.review.template                                   text      command-template        4672    8192   57%
 instruction.codepuppy-behavior                            text      instruction             2757    8192   34%
-instruction.codepuppy-identity                            text      instruction              327    1024   32%
-instruction.codepuppy-identity+cloudDispatch              text      instruction              573    1024   56%
-instruction.codepuppy-identity+websearch                  text      instruction              523    1024   51%
-instruction.codepuppy-identity+websearch+cloudDispatch    text      instruction              729    1024   71%
+instruction.codepuppy-identity                            text      instruction              568    1024   55%
+instruction.codepuppy-identity+cloudReady                 text      instruction              787    1024   77%
+instruction.codepuppy-identity+websearch                  text      instruction              724    1024   71%
+instruction.codepuppy-identity+websearch+cloudReady       text      instruction              963    1024   94%
 network.egress.notice.result                              text      tool-failure             183    1024   18%
 network.egress.notice.system                              text      system                   183    1024   18%
 sandbox.write-approved-retry                              text      tool-failure             178    1024   17%
@@ -30,7 +30,7 @@ sandbox.write-refused                                     text      tool-failure
 tool.cloud_account_status.args.task                       text      tool-arg-description      37    1024    4%
 tool.cloud_account_status.description                     text      tool-description         208    1024   20%
 tool.cloud_cancel.args.job_id                             text      tool-arg-description      30    1024    3%
-tool.cloud_cancel.description                             text      tool-description         141    1024   14%
+tool.cloud_cancel.description                             text      tool-description         175    1024   17%
 tool.cloud_decide.args.model                              text      tool-arg-description      20    1024    2%
 tool.cloud_decide.args.questions                          text      tool-arg-description      52    1024    5%
 tool.cloud_decide.args.state                              text      tool-arg-description      17    1024    2%
@@ -142,7 +142,7 @@ rebrand.identity-kimi                                     rebrand   system      
 rebrand.identity-meta                                     rebrand   system                    84     512   16%
 rebrand.identity-trinity                                  rebrand   system                    97     512   19%
 rebrand.tool-use-meta                                     rebrand   system                    33     512    6%
-fragments: 142; injected bytes: 34432; declared limits total: 206336
+fragments: 142; injected bytes: 35356; declared limits total: 206336
 references (paths / verbs / definitions supplied by others — carry no Code Puppy text, not counted):
   ref.mcp                /mcp               MCP server 定义(type / url / oauth / headers):项目 MCP 经 ext 的 mcp.transform 补缺;ui-mac 主进程直写配置(codepuppy-config-injection.ts / mcp-default-deny.ts / ext-disabled-injection.ts);工具表是远端 server 的字。#1897:桌面不再注入云 MCP
   ref.schema             /$schema           ui-mac 无继承 config 时种下的 JSON Schema URL(codepuppy-config-injection.ts:91)
@@ -151,5 +151,5 @@ references (paths / verbs / definitions supplied by others — carry no Code Pup
   ref.model              /model             默认模型 <providerID>/<modelID>(codepuppy-models.ts);引擎把选中模型的 id 原样写进 environment 段(session/system.ts:74),那是 catalog / 上游厂商的 id,不是 alpha 的字
   ref.provider           /provider          模型菜单:npm / 展示名 / baseURL / {file:} 密钥引用 / 档位 options(codepuppy-models.ts;模型与展示数据在已应用目录,BYOK 的 baseURL 在 byok-adapters.ts);展示名只进 picker,不进模型上下文
 context-bearing plugin hooks and transforms (OpenCode 2, from packages/plugin/src/promise): tool.execute.before, tool.execute.progress, tool.execute.after, session.prompt, session.context, session.compaction, session.generate, session.title, session.http.request, session.experimental.ws.send, session.experimental.idle, shell.capture, aisdk.language, agent.transform, command.transform, mcp.transform, skill.transform, tool.transform, reference.transform, websearch.transform, artifact.transform
-instruction files (ui-mac main writes them into cfg.instructions; engine session/instruction.ts reads them into the system segment; identity has one row per reachable capability shape): instruction.codepuppy-behavior, instruction.codepuppy-identity, instruction.codepuppy-identity+cloudDispatch, instruction.codepuppy-identity+websearch, instruction.codepuppy-identity+websearch+cloudDispatch
+instruction files (ui-mac main writes them into cfg.instructions; engine session/instruction.ts reads them into the system segment; identity has one row per reachable capability shape): instruction.codepuppy-behavior, instruction.codepuppy-identity, instruction.codepuppy-identity+cloudReady, instruction.codepuppy-identity+websearch, instruction.codepuppy-identity+websearch+cloudReady
 ui-mac agents (main writes cfg.agent.<name>.{prompt,description}; prompt replaces the base system prompt at llm/request.ts:64 — an agent without a prompt keeps the base prompt; description enters the subagent list): agent.codepuppy-automation.prompt, agent.codepuppy-automation.description, agent.codepuppy-readonly.prompt, agent.codepuppy-readonly.description, agent.codepuppy-automation-standard.prompt, agent.codepuppy-automation-standard.description, agent.codepuppy-unsandboxed.description, agent.codepuppy-ask.description

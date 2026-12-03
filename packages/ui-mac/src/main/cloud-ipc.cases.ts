@@ -147,8 +147,10 @@ mock.module("./artifact-service", () => ({
   recordRunOrigin: () => ({ ok: true }),
   verifyArtifact: async () => (verifyQueue.length > 0 ? verifyQueue.shift() : verifyResult),
 }))
+/** #1897 G3:表单派发经 cloud-dispatch 走到的那一跳(平台受理 / 拒绝,逐条用例改写)。 */
+let dispatchImpl: (envelope: unknown) => Promise<unknown> = async () => ({ error: "unused" })
 mock.module("./codepuppy-cloud-jobs", () => ({
-  dispatchCloudJob: async () => ({ error: "unused" }),
+  dispatchCloudJob: (envelope: unknown) => dispatchImpl(envelope),
   getCloudAccountStatus: async () => ({ error: "unused" }), // alpha-code#1686:只让 cloud-ipc 的 import 解析
   dispatchExplicitCloudUpload: async () => ({ error: "unused" }),
   getVideoModels: async () => ({ error: "unused" }),
@@ -451,6 +453,40 @@ describe("#1897 N5 run return leaves main only for a complete, session-dispatche
       stop()
       manifestPath = "/tmp/unused"
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+// #1897 G3(ADR-037 生产入口闸,ADR-055):表单从 cloud-dispatch IPC 派发 ⇒ 平台受理即由 main 的 tracker 跟踪,产物由 main
+// 下载、落盘、复核(渲染层不再调 cloud-save-run);平台拒绝 ⇒ 不跟踪。表单这条路不经引擎,所以它在这里而不在 engine 宿主里。
+describe("#1897 G3 form dispatch: accepted at the cloud-dispatch IPC ⇒ tracked by main and saved; refused ⇒ not tracked", () => {
+  const statesFor = (directory: string) =>
+    sent.filter((s) => s.channel === "cloud-run-state" && (s.payload as { directory: string }).directory === directory).map((s) => (s.payload as { delivery: { status: string } }).delivery.status)
+  const ENVELOPE = { autonomy: "pipeline", kind: "research", input: { question: "lighthouses" } }
+
+  test("accepted ⇒ one tracked delivery that reaches saved through main's own save; refused ⇒ no delivery at all", async () => {
+    const dispatch = handlers.get("cloud-dispatch")!
+    const sentEnvelopes: unknown[] = []
+    dispatchImpl = async (envelope) => {
+      sentEnvelopes.push(envelope)
+      return { schema_version: 1, job_id: "job_abc", status: "queued" }
+    }
+    statusImpl = async () => COMPLETED
+    listResult = { schema_version: 1, job_id: "job_abc", status: "completed", artifacts: [DESCRIPTOR], artifact_ids: [DESCRIPTOR.id], result: null }
+    verifyQueue.push({ ok: false, reason: "artifact not found" }, { ok: true, entry: { descriptor: DESCRIPTOR, local: { state: "verified" } } })
+    try {
+      expect(await dispatch({}, ENVELOPE, "/proj-g3")).toEqual({ schema_version: 1, job_id: "job_abc", status: "queued" })
+      expect(sentEnvelopes).toEqual([ENVELOPE])
+      for (let i = 0; i < 200 && !statesFor("/proj-g3").includes("saved"); i++) await Bun.sleep(2)
+      expect(statesFor("/proj-g3").at(-1)).toBe("saved")
+      expect(order).toContain("save")
+
+      dispatchImpl = async () => ({ error: "account_allowance_exhausted" })
+      expect(await dispatch({}, ENVELOPE, "/proj-g3-refused")).toEqual({ error: "account_allowance_exhausted" })
+      await Bun.sleep(20)
+      expect(statesFor("/proj-g3-refused")).toEqual([])
+    } finally {
+      dispatchImpl = async () => ({ error: "unused" })
     }
   })
 })

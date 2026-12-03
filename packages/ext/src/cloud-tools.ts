@@ -43,9 +43,24 @@ export const NOT_AUTHENTICATED: CloudToolFailureV1 = {
   next: "codepuppy_access",
 }
 
-/** CloudToolFailureV1 → 工具错误:正文是失败体本身(模型按 code / next 行事),metadata 给 UI 同一份。 */
+/**
+ * 第 3 层(ADR-005,`#1897`):模型读到的那一句 —— 点名边界(云端没有执行这次调用,以及为什么)、不要原样重试、下一步调什么。
+ * 不含「{」:时间线与生图卡从失败正文的第一个「{」读 JSON(timeline-model.ts `cloudErrorBodyOf`)。
+ */
+export function cloudFailureGuidance(failure: CloudToolFailureV1): string {
+  const boundary = `The Code Puppy cloud did not run this call (${failure.code}).`
+  if (failure.next === "codepuppy_access")
+    return `${boundary} Cloud tools need a signed-in Code Puppy account. Do not retry it unchanged: call codepuppy_access, then ask the user to sign in to Code Puppy if it says so.`
+  if (failure.next === "cloud_account_status")
+    return `${boundary} The signed-in account cannot pay for it now; this is not a fault in your request. Do not retry it unchanged: call cloud_account_status for the allowance and wallet, then tell the user.`
+  return failure.retryable === true
+    ? `${boundary} This failure is temporary: you may retry once after a short wait, not in a loop. If it fails again, tell the user.`
+    : `${boundary} Do not retry it unchanged: correct the input if the message points at it, otherwise tell the user what failed.`
+}
+
+/** CloudToolFailureV1 → 工具错误:第一行是 {@link cloudFailureGuidance},第二行是失败体本身(模型按 code / next 行事);metadata 给 UI 同一份。 */
 export function cloudToolError(failure: CloudToolFailureV1): Error {
-  return new Error({ message: JSON.stringify(failure), metadata: { [CLOUD_FAILURE_METADATA_KEY]: failure } })
+  return new Error({ message: `${cloudFailureGuidance(failure)}\n${JSON.stringify(failure)}`, metadata: { [CLOUD_FAILURE_METADATA_KEY]: failure } })
 }
 
 /** 一次经 main 的云调用;成功给 main 回答的原文,失败抛 {@link cloudToolError}。 */

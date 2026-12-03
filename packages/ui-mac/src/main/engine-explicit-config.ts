@@ -16,6 +16,7 @@ import { parse as parseJsonc, type ParseError } from "jsonc-parser"
 import type { NormalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-shape"
 import type { CodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
 import type { CloudAccessStateV1 } from "../shared/cloud-native-bridge"
+import { CLOUD_NATIVE_TOOLS } from "@opencode/schema/codepuppy-cloud-tools"
 import { CODEPUPPY_BEHAVIOR_MD } from "./codepuppy-behavior"
 import { buildCodePuppyCapabilities, buildCodePuppyIdentity } from "./codepuppy-identity"
 import { applyWebSearchDenies, CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID } from "./cloud-web-search"
@@ -385,7 +386,11 @@ export function writeEngineConfigForFork(
   applyWebSearchDenies(denyProbe, { killSwitch: bootstrap.webSearch.killSwitch }, () => {})
   const denied = (tool: string) => denyProbe.permissions?.some(rule => rule.action === tool && rule.effect === "deny") === true
   const instructions = [
-    ...(!bootstrap.switches.identityDisabled ? [[layoutPaths(bootstrap.paths.userData).identity, buildCodePuppyIdentity(buildCodePuppyCapabilities({ localWebSearch: !denied(LOCAL_WEB_SEARCH_TOOL_ID), cloudWebSearch: !denied(CLOUD_WEB_SEARCH_TOOL_ID) && cloudReady, cloudDispatch: cloudReady }))]] : []),
+    // `#1897`(ADR-005 第 0 层):能力事实取自本轮模型工具表 —— 原生云工具恒注册,被拒的(kill-switch 下的 cloud_web_search)不列。
+    ...(!bootstrap.switches.identityDisabled ? [[layoutPaths(bootstrap.paths.userData).identity, buildCodePuppyIdentity(
+      buildCodePuppyCapabilities({ localWebSearch: !denied(LOCAL_WEB_SEARCH_TOOL_ID), cloudWebSearch: !denied(CLOUD_WEB_SEARCH_TOOL_ID) && cloudReady, cloudAccess }),
+      CLOUD_NATIVE_TOOLS.filter((name) => !denied(name)),
+    )]] : []),
     ...(!bootstrap.switches.behaviorDisabled ? [[layoutPaths(bootstrap.paths.userData).behavior, CODEPUPPY_BEHAVIOR_MD]] : []),
   ]
   for (const [name, body] of instructions) writeLayerFile(name!, body!)

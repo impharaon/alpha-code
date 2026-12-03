@@ -3,34 +3,58 @@ import { buildCodePuppyCapabilities, buildCodePuppyIdentity } from "./codepuppy-
 
 // `#1414`(CODE-2):入参从「env 派生的三个布尔」换成「两条腿各自的**工具表在场性**」——
 // 本函数不再自己判「能不能搜网」(那是勘破 §6 点名的第四处各算各的),只把在场性折成提示事实。
-// 判据与真闸同源的保证落在调用点 `codepuppy-config-injection.ts` + 四格闸门
+// 判据与真闸同源的保证落在调用点 `engine-explicit-config.ts` + 闸门
 // `websearch-prompt-tool-parity.test.ts`;本文件只钉这个折叠本身。
+// `#1897`(ADR-055,ADR-005 第 0 层):云那一行只看主进程的云能力就绪态,与对话用平台还是自带密钥无关。
 describe("sidecar identity capability facts", () => {
   test.each([
     [
-      "logged-in/platform-pays(今天:本地腿被真闸 deny,云腿在场)",
-      { localWebSearch: false, cloudWebSearch: true, cloudDispatch: true },
-      { websearch: true, cloudDispatch: true },
+      "登录且就绪:两条搜网腿都在",
+      { localWebSearch: true, cloudWebSearch: true, cloudAccess: "ready" as const },
+      { websearch: true, cloudReady: true },
     ],
     [
-      "两条腿同时在场(`#1411` 之后的目标态)",
-      { localWebSearch: true, cloudWebSearch: true, cloudDispatch: true },
-      { websearch: true, cloudDispatch: true },
+      "续期中:本地腿在,云工具未就绪",
+      { localWebSearch: true, cloudWebSearch: false, cloudAccess: "recovering" as const },
+      { websearch: true, cloudReady: false },
     ],
     [
-      "logged-out/BYOK",
-      { localWebSearch: true, cloudWebSearch: false, cloudDispatch: false },
-      { websearch: true, cloudDispatch: false },
+      "登出",
+      { localWebSearch: true, cloudWebSearch: false, cloudAccess: "logged-out" as const },
+      { websearch: true, cloudReady: false },
     ],
     [
-      "kill-switch:两条腿都不在场,而云 MCP 仍由 ext 托管 ⇒ 只剩 cloud.* 那一行",
-      { localWebSearch: false, cloudWebSearch: false, cloudDispatch: true },
-      { websearch: false, cloudDispatch: true },
+      "kill-switch:两条搜网腿都不在,云工具仍就绪",
+      { localWebSearch: false, cloudWebSearch: false, cloudAccess: "ready" as const },
+      { websearch: false, cloudReady: true },
     ],
   ])("%s snapshot", (_, input, expected) => {
     const caps = buildCodePuppyCapabilities(input)
 
     expect(caps).toEqual(expected)
     expect(buildCodePuppyIdentity(caps).includes("- Web search is enabled")).toBe(expected.websearch)
+  })
+
+  test("就绪:逐个列出调用方给的原生云工具,不列别的;未就绪:说云工具存在、先调 codepuppy_access,不列名单", () => {
+    const tools = ["cloud_dispatch", "cloud_status", "cloud_image_generate"]
+    const ready = buildCodePuppyIdentity({ cloudReady: true }, tools)
+    for (const name of tools) expect(ready).toContain(`\`${name}\``)
+    expect(ready).not.toContain("`cloud_web_search`")
+    expect(ready).not.toContain("codepuppy_access")
+
+    for (const caps of [{ cloudReady: false }, {}]) {
+      const waiting = buildCodePuppyIdentity(caps, tools)
+      expect(waiting).toContain("`codepuppy_access`")
+      expect(waiting).toContain("`cloud_*`")
+      for (const name of tools) expect(waiting).not.toContain(`\`${name}\``)
+    }
+  })
+
+  test("提示里没有任何云 MCP 时代的说法(`cloud.*` 网关、codepuppy_ 云短名)", () => {
+    for (const caps of [{ cloudReady: true, websearch: true }, { cloudReady: false }])
+      for (const text of [buildCodePuppyIdentity(caps, ["cloud_dispatch"])]) {
+        expect(text).not.toContain("`cloud.*`")
+        expect(text).not.toMatch(/codepuppy_(dispatch|await|status|artifacts|web_search)/)
+      }
   })
 })

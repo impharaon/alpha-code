@@ -564,7 +564,10 @@ describe("#1897 原生 cloud_vision(模型追问)", () => {
     await seen(h, "ses_n2")
     accessState = "logged-out"
     const refused = await h.tool().execute({ image: "1" }, ctx("ses_n2")).then(() => undefined, (error: unknown) => error)
-    expect(JSON.parse((refused as { message: string }).message)).toMatchObject({ ok: false, code: "not-authenticated", next: "codepuppy_access" })
+    // `#1897` 第 3 层:第一行是给模型的指引,第二行是 CloudToolFailureV1 本体
+    const [guidance, body] = (refused as { message: string }).message.split("\n")
+    expect(guidance).toContain("codepuppy_access")
+    expect(JSON.parse(body!)).toMatchObject({ ok: false, code: "not-authenticated", next: "codepuppy_access" })
     accessState = "ready"
     const missing = await h.tool().execute({ image: "nope.png" }, ctx("ses_n2")).then(() => undefined, (error: unknown) => error)
     expect(String((missing as { message: string }).message)).toContain('no image in this session matches "nope.png"')

@@ -16,7 +16,7 @@ import * as net from "node:net"
 import dns from "node:dns/promises"
 import { egressPolicyDenialOf } from "../shared/egress-denial"
 import { configureEgressGrantApproval, __resetEgressGrantsForTests } from "./network-egress-grants"
-import { EGRESS_DENIED_BODY_PREFIX, parseConnectAuthority, startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } from "./network-egress-proxy"
+import { EGRESS_DENIED_BODY_PREFIX, EGRESS_POLICY_NEXT_STEP, parseConnectAuthority, startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } from "./network-egress-proxy"
 
 type Target = { port: number; connections: number; closedSockets: number; close: () => Promise<void> }
 
@@ -246,6 +246,10 @@ describe("AC2 反向用例:未登记目的地必须被拒且可观察(生产注�
     expect(res.status).toBe(403)
     expect(res.body.startsWith(EGRESS_DENIED_BODY_PREFIX)).toBe(true)
     expect(res.body).toContain("ac1336-unregistered.invalid:443 denied (reason=unregistered)")
+    // `#1897`(ADR-005 第 3 层):策略说不的正文给模型下一步 —— 不要原样重试、云服务走 cloud_* 工具、别的主机告诉用户
+    expect(res.body).toContain(EGRESS_POLICY_NEXT_STEP)
+    expect(EGRESS_POLICY_NEXT_STEP).toContain("do not retry this request unchanged")
+    expect(EGRESS_POLICY_NEXT_STEP).toContain("cloud_* tools")
     expect(dialed).toEqual([])
     expect(logs).toHaveLength(1)
     expect(logs[0]).toMatchObject({ verdict: "deny", reason: "unregistered", host: "ac1336-unregistered.invalid", port: 443, status: 403 })
@@ -552,6 +556,9 @@ describe("`#1412` 未登记目的地的出口:问用户", () => {
     await tick()
     expect(res.status).toBe(403)
     expect(res.body.startsWith(EGRESS_DENIED_BODY_PREFIX)).toBe(true)
+    // `#1897`:用户拒了 ⇒ 同样给下一步(重试不会变)
+    expect(res.body).toContain("the user denied this connection")
+    expect(res.body).toContain(EGRESS_POLICY_NEXT_STEP)
     expect(asked).toEqual([authority])
     expect(dialed).toEqual([])
     expect(target.connections).toBe(0)

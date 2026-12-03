@@ -11,7 +11,11 @@
 // 代变了就不重发,请求以 not-authenticated 结束 —— 旧账号的请求绝不以新身份重放(承接 #601)。续期后仍 401、
 // 或续期「成功但结果不可用」,该 key 在本身份代内锁住,不再驱动续期;身份代变化或该端点再次成功才解锁。
 //
-// 有界重试只对调用方声明幂等(或带幂等键)的请求:502/503/504 与连接失败,恰好至多 3 次尝试。
+// 有界重试只对调用方声明幂等(或带幂等键)的请求:502/503/504 与连接失败,恰好至多 3 次尝试。每次重试前
+// 同样比对身份代:退避期间换了账号,就以 not-authenticated 结束,不拿旧账号的令牌继续发(R1 审计 Major 1)。
+//
+// 钉住的令牌(`token` 给定):用它、不续期、不换成当前账号的令牌。对话存档另可钉身份代(`expectedEpoch`):
+// 调用方在取令牌那一刻记下身份代,发送时身份已变就一个字节都不发 —— A 账号排队的一轮绝不以 B 的 bearer 出门。
 // 日志只记网络层与错误码,不记 token、URL 查询与响应正文。
 import type { RoutePurpose } from "@codepuppy/contracts-consumer"
 import { classifyNetFailure, type NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
@@ -23,7 +27,7 @@ import { httpErrorCode } from "./platform-error-code"
 export type CloudAuth =
   /** `token` 给定时用它、不续期(上传同意绑定在那张令牌上);`optional` 时缺令牌照发、不带凭据。 */
   | { tokenDomain: "platform_access"; purpose: RoutePurpose; token?: string; optional?: boolean }
-  | { tokenDomain: "archive_access" }
+  | { tokenDomain: "archive_access"; token?: string; expectedEpoch?: number }
   | { tokenDomain: "none" }
 
 export type CloudSendInit = Omit<RequestInit, "signal"> & {
@@ -80,7 +84,7 @@ export function createMainCloudHttpClient(deps: MainCloudHttpDeps) {
 
   const currentToken = (auth: CloudAuth): string | undefined => {
     if (auth.tokenDomain === "none") return undefined
-    if (auth.tokenDomain === "archive_access") return deps.archiveToken()
+    if (auth.tokenDomain === "archive_access") return auth.token ?? deps.archiveToken()
     return auth.token ?? deps.accessToken(auth.purpose)
   }
 
@@ -101,7 +105,13 @@ export function createMainCloudHttpClient(deps: MainCloudHttpDeps) {
   const urlOf = (target: CloudTarget) =>
     typeof target === "function" ? target() : target instanceof Request ? target.url : String(target)
 
-  const attempt = async (target: CloudTarget, init: CloudSendInit, token: string | undefined, requestId: string) => {
+  const attempt = async (
+    target: CloudTarget,
+    init: CloudSendInit,
+    token: string | undefined,
+    requestId: string,
+    epoch: number,
+  ) => {
     const { timeoutMs, idempotent, signal, headers: given, ...rest } = init
     const merged = new Headers(given)
     merged.set("x-request-id", requestId)
@@ -112,7 +122,11 @@ export function createMainCloudHttpClient(deps: MainCloudHttpDeps) {
     const maxAttempts = idempotent ? CLOUD_MAX_ATTEMPTS : 1
     let lastError: unknown
     for (let n = 1; n <= maxAttempts; n++) {
-      if (n > 1) await sleep(RETRY_BASE_DELAY_MS * (n - 1))
+      if (n > 1) {
+        await sleep(RETRY_BASE_DELAY_MS * (n - 1))
+        // 退避期间身份变了:带着凭据的请求不再重发(无凭据的请求与身份无关,照常重试)。
+        if (token && deps.authIdentityEpoch() !== epoch) throw new CloudAuthError("not-authenticated")
+      }
       try {
         const res = await deps.fetch(urlOf(target), {
           ...rest,
@@ -140,8 +154,12 @@ export function createMainCloudHttpClient(deps: MainCloudHttpDeps) {
     const token = currentToken(auth)
     const optional = auth.tokenDomain === "platform_access" && auth.optional === true
     if (auth.tokenDomain !== "none" && !token && !optional) throw new CloudAuthError("not-authenticated")
-    const first = await attempt(target, init, token, requestId)
-    const pinned = auth.tokenDomain === "platform_access" && auth.token !== undefined
+    // 调用方钉住的身份代已经过去了:它取到的令牌属于上一个账号,一次都不发。
+    if (auth.tokenDomain === "archive_access" && auth.expectedEpoch !== undefined && auth.expectedEpoch !== epoch) {
+      throw new CloudAuthError("not-authenticated")
+    }
+    const first = await attempt(target, init, token, requestId, epoch)
+    const pinned = auth.tokenDomain !== "none" && auth.token !== undefined
     if (first.status !== 401 || !token || pinned || lockedAt.get(key) === epoch) {
       if (unlockOnOk && first.ok) lockedAt.delete(key)
       return first
@@ -160,7 +178,7 @@ export function createMainCloudHttpClient(deps: MainCloudHttpDeps) {
     }
     if (deps.authIdentityEpoch() !== epoch || !next) throw new CloudAuthError("not-authenticated")
     await first.body?.cancel().catch(() => {})
-    const second = await attempt(target, init, next, requestId)
+    const second = await attempt(target, init, next, requestId, epoch)
     if (second.status === 401) lockedAt.set(key, epoch)
     else if (unlockOnOk && second.ok) lockedAt.delete(key)
     return second

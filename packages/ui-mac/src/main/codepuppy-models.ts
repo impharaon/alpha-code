@@ -24,7 +24,7 @@
 // Escape hatch: CODEPUPPY_MODELS_DISABLE=1 skips this entirely (the caller passes it as `disabled`: the sidecar injection from
 // the bootstrap document's switches.modelsDisabled, main's egress derivation from main's own environment — `#1698`).
 
-import type { ByokCatalogV2 } from "@codepuppy/contracts-consumer"
+import { VARIANT_REASONING_OBJECTS, VARIANT_REASONING_SCALARS, type ByokCatalogV2 } from "@codepuppy/contracts-consumer"
 import * as fs from "node:fs"
 import catalog from "./codepuppy-models.json"
 import type { CodePuppyModelCatalog, ByokProvider } from "../shared/codepuppy-model-types"
@@ -317,14 +317,34 @@ const OPENAI_COMPATIBLE = "@ai-sdk/openai-compatible"
 // (core session/compaction.ts inputWindow); a conservative window lets it compact before any catalogued model overflows.
 const CONSERVATIVE_CONTEXT_WINDOW = 128_000
 
-// #1895 (AC-03, design §4 "数据"): a variant from either catalog (platform ModelCatalogV3 `display.variants`, BYOK
+// #1895 (AC-03, design §4 "数据"): a variant from either catalog (platform ModelCatalogV3 / V4 `display.variants`, BYOK
 // ByokCatalogV2) may only carry reasoning parameters. Everything else — in particular the routing / credential keys
 // `compatibleModel` would lift into the engine request `settings` (`apiKey`, `baseURL`, `headers`, `body`,
 // `extraBody`) — is dropped here, independently of the contract decoder that already rejects such catalogs.
-// The set mirrors the producer schemas' closed variant object.
-const CATALOG_VARIANT_OPTIONS: ReadonlySet<string> = new Set(["reasoningEffort", "reasoning", "thinking"])
-export const catalogVariantOptions = (options: Record<string, unknown>): Record<string, unknown> =>
-  Object.fromEntries(Object.entries(options).filter(([key]) => CATALOG_VARIANT_OPTIONS.has(key)))
+// The top level mirrors the producer schemas' closed variant object. R1 audit Major 3: the nested `reasoning` /
+// `thinking` objects are open in the producer schemas (and the V4 Postel read opens everything), so they are rebuilt
+// from the contracts' reasoning-scalar allowlist — one list for the decoder and this projection — and an object left
+// empty is dropped.
+const isReasoningScalar = (kind: (typeof VARIANT_REASONING_SCALARS)[keyof typeof VARIANT_REASONING_SCALARS], value: unknown) =>
+  kind === "integer" ? Number.isInteger(value) : typeof value === kind
+
+function reasoningScalars(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const kept = Object.entries(value).filter(
+    ([key, scalar]) => Object.hasOwn(VARIANT_REASONING_SCALARS, key) && isReasoningScalar(VARIANT_REASONING_SCALARS[key as keyof typeof VARIANT_REASONING_SCALARS], scalar),
+  )
+  return kept.length ? Object.fromEntries(kept) : undefined
+}
+
+export function catalogVariantOptions(options: Record<string, unknown>): Record<string, unknown> {
+  const projected: Record<string, unknown> = {}
+  if (typeof options.reasoningEffort === "string") projected.reasoningEffort = options.reasoningEffort
+  for (const name of VARIANT_REASONING_OBJECTS) {
+    const scalars = reasoningScalars(options[name])
+    if (scalars) projected[name] = scalars
+  }
+  return projected
+}
 
 function engineModel(model: V1Model, npm: string | undefined) {
   const split = (raw: Record<string, unknown>) => {

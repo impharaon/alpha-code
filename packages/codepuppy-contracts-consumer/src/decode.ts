@@ -15,7 +15,7 @@ import accountSummarySchema from "../vendor/alpha-web/contracts/web-account/acco
 import chatArchiveKeywordsSchema from "../vendor/alpha-web/contracts/web-chat-archive/keywords-response.v1.schema.json"
 import chatArchiveTurnRequestSchema from "../vendor/alpha-web/contracts/web-chat-archive/turn-upload-request.v1.schema.json"
 import chatArchiveTurnResponseSchema from "../vendor/alpha-web/contracts/web-chat-archive/turn-upload-response.v1.schema.json"
-import { POSTEL_READ_CONTRACTS, STRICT_CLOSED_CONTRACTS, postelSchema } from "./contract-tiers"
+import { POSTEL_READ_CONTRACTS, STRICT_CLOSED_CONTRACTS, closeVariantReasoning, postelSchema } from "./contract-tiers"
 import { ContractIncompatibleError, type ContractSurface } from "./error"
 import type { ContractValues, RoutePurpose, TokenClaimsV1, UploadConsentClaimsV1 } from "./types"
 
@@ -87,7 +87,8 @@ const createAjv = (postel: boolean) => {
   // other strict-mode check still applies to it.
   const ajv = new Ajv2020({ strict: true, strictTypes: !postel, allErrors: true })
   addFormats(ajv)
-  for (const schema of SCHEMAS) ajv.addSchema(postel ? postelSchema(schema) : schema)
+  // The strict tier also closes the open reasoning sub-objects of a model variant (closeVariantReasoning, #1895 R1).
+  for (const schema of SCHEMAS) ajv.addSchema(postel ? postelSchema(schema) : closeVariantReasoning(schema))
   return ajv
 }
 
@@ -95,8 +96,8 @@ const createAjv = (postel: boolean) => {
 // run that eval the moment this module is imported — fatal in the renderer, whose CSP forbids `unsafe-eval`.
 // Build them lazily on first use so the import itself never evals; the main process is unaffected.
 //
-// `producer` validators compile the untransformed (strict) schemas for every contract: they are the producer
-// conformance check behind `validateFixture`. `decoders` choose the tier: a POSTEL_READ contract decodes through
+// `producer` validators compile the strict schemas for every contract (the vendored bytes, with only the variant
+// reasoning sub-objects closed): they are the producer conformance check behind `validateFixture`. `decoders` choose the tier: a POSTEL_READ contract decodes through
 // its opened copy, everything else through the strict schema.
 function buildValidators() {
   const strict = createAjv(false)

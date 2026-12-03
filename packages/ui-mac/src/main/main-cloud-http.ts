@@ -26,7 +26,15 @@ export function mainCloudHttp(): MainCloudHttpClient {
   return client
 }
 
-/** 对话存档与敏感词表发往 web 的请求:带 `archive_access` 令牌、经同一个客户端。只给 web 目的地用 —— 本机引擎的
+/** 敏感词表发往 web 的请求:带当前 `archive_access` 令牌、经同一个客户端。只给 web 目的地用 —— 本机引擎的
  *  Basic 认证调用不经这里(chat-archive-uploader 的 `fetch` 仍是裸 fetch)。 */
 export const archiveFetch = ((input: string | URL | Request, init?: RequestInit) =>
   mainCloudHttp().send({ tokenDomain: "archive_access" }, input, { ...init, signal: init?.signal ?? undefined })) as typeof fetch
+
+/** 对话存档的那一个 POST:令牌与身份代都钉在上传器取令牌的那一刻(R1 审计 Major 1)。身份已变 ⇒ 不发;
+ *  401 ⇒ 不续期、不换成当前账号的令牌,原样交回(上传器让游标不动,等下一次 idle)。 */
+export const archiveSend = (url: string, init: RequestInit, pin: { token: string; epoch: number }): Promise<Response> =>
+  mainCloudHttp().send({ tokenDomain: "archive_access", token: pin.token, expectedEpoch: pin.epoch }, url, {
+    ...init,
+    signal: init.signal ?? undefined,
+  })

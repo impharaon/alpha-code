@@ -167,6 +167,57 @@ describe("H3 identity epoch (#601)", () => {
     expect(h.sent).toHaveLength(1)
     expect(h.sent.some((s) => s.authorization?.includes("tok.new"))).toBe(false)
   })
+
+  // R1 审计 Major 1:有界重试的退避期间换了账号。重发就此停下,任何身份的令牌都不再发出。
+  test("an identity change during a retry backoff ends the request as not-authenticated; nothing more is sent", async () => {
+    let onBackoff = () => {}
+    const h = harness({ respond: () => new Response("", { status: 503 }), sleep: async () => onBackoff() })
+    onBackoff = () => {
+      h.state.epoch = 2
+      h.state.token = "tok.b"
+    }
+    const archive = h.client.send({ tokenDomain: "archive_access" }, "https://web.test/api/chat-archive/turns", {
+      method: "POST",
+      idempotent: true,
+    })
+    await expect(archive).rejects.toMatchObject({ name: "CloudAuthError", code: "not-authenticated" })
+    expect(h.sent).toHaveLength(1)
+    expect(h.sent[0]?.authorization).toBe("Bearer tok.old.archive")
+
+    h.state.epoch = 1
+    h.state.token = "tok.old"
+    const platform = await h.client.request(PLATFORM, "https://account.test/x", { idempotent: true }, json)
+    expect(platform).toEqual({ error: "not-authenticated" })
+    expect(h.sent).toHaveLength(2)
+    expect(h.sent.some((s) => s.authorization?.includes("tok.b"))).toBe(false)
+  })
+
+  test("a request carrying no credential keeps its bounded retry across an identity change", async () => {
+    let onBackoff = () => {}
+    const h = harness({ respond: () => new Response("", { status: 503 }), sleep: async () => onBackoff() })
+    onBackoff = () => {
+      h.state.epoch += 1
+    }
+    expect((await h.client.send({ tokenDomain: "none" }, "https://catalog.test/c.json", { idempotent: true })).status).toBe(503)
+    expect(h.sent).toHaveLength(CLOUD_MAX_ATTEMPTS)
+  })
+
+  test("a pinned archive token is sent as given and never swapped for the current account's token, nor refreshed", async () => {
+    const h = harness({ respond: () => new Response("", { status: 401 }) })
+    h.state.token = "tok.b" // the current account is already someone else
+    const res = await h.client.send({ tokenDomain: "archive_access", token: "tok.a.archive", expectedEpoch: 1 }, "https://web.test/t", {})
+    expect(res.status).toBe(401)
+    expect(h.sent.map((s) => s.authorization)).toEqual(["Bearer tok.a.archive"])
+    expect(h.refreshes()).toBe(0)
+  })
+
+  test("an archive send whose pinned identity epoch has already passed sends nothing", async () => {
+    const h = harness()
+    h.state.epoch = 2
+    const send = h.client.send({ tokenDomain: "archive_access", token: "tok.a.archive", expectedEpoch: 1 }, "https://web.test/t", {})
+    await expect(send).rejects.toMatchObject({ name: "CloudAuthError", code: "not-authenticated" })
+    expect(h.sent).toHaveLength(0)
+  })
 })
 
 describe("H4 bounded retry", () => {

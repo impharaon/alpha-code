@@ -115,6 +115,7 @@ describe("对话存档在 OpenCode 2 上由执行事件唤醒", () => {
       awaitServer: async () => connection(),
       webBase: () => WEB,
       token: () => "archive-bearer",
+      identityEpoch: () => 1,
       cursor: openChatArchiveCursor({ userDataPath: mkdtempSync(join(sandbox.root, "archive-ud-")), now: () => 1 }),
       fetch: (async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input instanceof Request ? input.url : input)

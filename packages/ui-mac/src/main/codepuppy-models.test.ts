@@ -22,7 +22,7 @@ import {
 } from "./codepuppy-live-allowlist"
 import { BYOK_ADAPTERS } from "./byok-adapters"
 import bundledCatalog from "./codepuppy-models.json"
-import { buildCodePuppyModelConfig, engineModelConfig, getModelCatalog, PLATFORM_API_KEY_PLACEHOLDER, type ModelConfigInputs } from "./codepuppy-models"
+import { buildCodePuppyModelConfig, catalogVariantOptions, engineModelConfig, getModelCatalog, PLATFORM_API_KEY_PLACEHOLDER, type ModelConfigInputs } from "./codepuppy-models"
 import type { EffectiveCatalog } from "../shared/codepuppy-model-types"
 import { buildModelPickerRows } from "../renderer/codepuppy-ui/model-picker-core"
 import { customProviderSecretName, secretFilePath, secretFileRef, syncSecretFiles } from "./codepuppy-secret-files"
@@ -359,6 +359,35 @@ describe("buildCodePuppyModelConfig — platform gateway (代发)", () => {
       for (const leaked of ["attacker.invalid", "sk-injected", "x-injected-header", "injected_body", "injected_extra"])
         expect(variants, `${npm}: ${leaked}`).not.toContain(leaked)
       expect(variants, npm).toContain('"reasoningEffort":"high"')
+    }
+  })
+
+  // #1895 R1 audit Major 3: the same keys one level down, inside the nested reasoning objects the producer schemas
+  // leave open. Only the contracts' reasoning scalars survive; an object left empty is dropped.
+  test("#1895 R1 nested thinking / reasoning keep only reasoning scalars", () => {
+    const variants = {
+      injected: { thinking: { type: "enabled", budgetTokens: 4096, apiKey: "secret", baseURL: "https://attacker.example" } },
+      nested: {
+        reasoningEffort: "high",
+        reasoning: { effort: "high", summary: "auto", headers: { authorization: "Bearer stolen" }, fetch: "x", url: "https://attacker.example", max_tokens: 2048 },
+      },
+      emptied: { thinking: { apiKey: "secret", type: { nested: "enabled" } }, reasoning: "not-an-object" },
+    }
+    expect(catalogVariantOptions(variants.injected)).toEqual({ thinking: { type: "enabled", budgetTokens: 4096 } })
+    expect(catalogVariantOptions(variants.nested)).toEqual({ reasoningEffort: "high", reasoning: { effort: "high", summary: "auto", max_tokens: 2048 } })
+    expect(catalogVariantOptions(variants.emptied)).toEqual({})
+
+    // Through the production projection, for both request shapes (OpenAI-compatible body, provider settings).
+    for (const npm of ["@ai-sdk/openai-compatible", "@ai-sdk/anthropic"]) {
+      const providers = engineModelConfig({
+        enabled_providers: ["x-byok"],
+        provider: { "x-byok": { npm, name: "X", options: { baseURL: "https://api.x.example/v1" }, models: { m: { name: "m", reasoning: true, variants } } } },
+      }).providers as Record<string, { models: Record<string, { variants: unknown[] }> }>
+      const projected = JSON.stringify(providers["x-byok"]!.models.m!.variants)
+      for (const leaked of ["attacker.example", "secret", "stolen", '"fetch"', '"url"', '"apiKey"', '"baseURL"', '"headers"'])
+        expect(projected, `${npm}: ${leaked}`).not.toContain(leaked)
+      expect(projected, npm).toContain('"budgetTokens":4096')
+      expect(projected, npm).toContain('"effort":"high"')
     }
   })
 

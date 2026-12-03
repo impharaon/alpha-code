@@ -124,7 +124,11 @@ BYOK 目录 = **远程发布 → 本机校验采纳 → 钉住应用**;安装包
   `packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v2/byok-catalog.schema.json`,由
   `alpha-platform.lock.json` 钉住)。它属于严格分级(#1895):任何层级多出的字段、未知取值或版本不是 2,整份拒绝;
   首启引导那份同样过这道校验。条目 `variants` 只有 `reasoningEffort` / `reasoning` / `thinking` 三个选项键能进引擎配置,
-  `baseURL`、`apiKey`、请求头等路由或鉴权键一律剥掉。
+  `baseURL`、`apiKey`、请求头等路由或鉴权键一律剥掉。`reasoning` / `thinking` 两个子对象在生产方 schema 里是开放的;
+  桌面端只认 `VARIANT_REASONING_SCALARS`(`packages/codepuppy-contracts-consumer/src/contract-tiers.ts`:`type`、`effort`、
+  `summary`、`enabled`、`exclude`、`budgetTokens`、`budget_tokens`、`maxTokens`、`max_tokens`,取值只能是对应的标量)——
+  严格解码对子对象里的任何别的键或非标量值整份拒绝,引擎投影(`codepuppy-models.ts` `catalogVariantOptions`)
+  按同一张表再剥一遍、空了的子对象丢掉(#1895 R1)。
   拉取**从不带凭据**,结构上无法按账户收窄;网关端点也不读凭据、账户或 edition。
 - **本机校验采纳**(`catalog-refresher.ts` `adoptByokCatalog`):信封不合 schema 即整份拒绝;`catalog_version` 不高于
   本机已有版本(LKG 与首启引导取高者)不采纳;App 适配器表里没有的 provider 跳过;档位选项键越界的文档不采纳。

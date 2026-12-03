@@ -232,9 +232,16 @@ built without `name`, both credit windows, `renewsAt` and `daysLeft`.
   performs at most one single-flight refresh and one retry on a 401 unless the
   signed-in identity changed meanwhile (then `not-authenticated`, never a replay
   under the new identity), and retries 502/503/504 or transport failures only
-  for requests marked idempotent, up to 3 attempts. Rejection codes go through
-  `platform-error-code.ts`; logs carry only the network layer and code. Calls to
-  the local engine keep their own Basic authorization and never pass through it.
+  for requests marked idempotent, up to 3 attempts; a credentialed retry stops
+  with `not-authenticated` if the identity changed during its backoff. A caller
+  may pin the token (no refresh, never swapped for the current account's token);
+  the chat archive uploader pins both the token and the identity epoch it read
+  when an idle run started, so a queued turn is never sent with another account's
+  bearer and the cursor holds instead. The plugin catalog channels
+  (`catalog-channels.ts`) fetch through the same client with `none` by default.
+  Rejection codes go through `platform-error-code.ts`; logs carry only the
+  network layer and code. Calls to the local engine keep their own Basic
+  authorization and never pass through it.
   The catalog channel base is derived as `${web}/catalog/v2` from the resolved
   endpoints. Explicit file uploads accept every non-video kind in the vendored
   `cloud-pipeline-registry.json`; any other kind is refused as

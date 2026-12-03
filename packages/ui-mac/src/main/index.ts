@@ -133,11 +133,11 @@ import { reconcilePreinstalledPackages } from "./first-party-reconcile"
 import { readPreinstallSeed, seedPackageFiles } from "./first-party-seed"
 import { resourcesRoot } from "./runtime-resources"
 import { runGlobalEcosystemGate } from "./ecosystem-gate"
-import { enableProxy, applyAuthEnv, ensureFreshToken, getAuthRenewalTiming, getAuthState, getTokenGeneration, initAuthEnv, isStoredTokenExpired, logout as authLogout, getArchiveAccessToken, getAuthIdentityTag, markTokenGenerationApplied, probeStoredAuthDecryption, setAuthDeps, setAuthMode, startAuth } from "./codepuppy-auth"
+import { enableProxy, applyAuthEnv, ensureFreshToken, getAuthRenewalTiming, getAuthState, getTokenGeneration, initAuthEnv, isStoredTokenExpired, logout as authLogout, getArchiveAccessToken, getAuthIdentityEpoch, getAuthIdentityTag, markTokenGenerationApplied, probeStoredAuthDecryption, setAuthDeps, setAuthMode, startAuth } from "./codepuppy-auth"
 import { resetWalletSession } from "./wallet-window"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
 import { createChatArchiveUploader } from "./chat-archive-uploader"
-import { archiveFetch } from "./main-cloud-http"
+import { archiveFetch, archiveSend } from "./main-cloud-http"
 import { initModerationKeywords, notifyModerationAuthChanged } from "./moderation-keywords"
 import { registerModerationIpcHandlers } from "./moderation-ipc"
 import { errorOutcome, initStartupTimeline, markStartupTimeline } from "./startup-timeline"
@@ -1138,8 +1138,10 @@ const main = Effect.gen(function* () {
     awaitServer: () => Effect.runPromise(Deferred.await(serverReady)),
     webBase: () => resolveEndpoints().web,
     token: () => getArchiveAccessToken(),
-    // #1895:发往 web 的存档 POST 经 MainCloudHttpClient;本机引擎的读取仍是裸 fetch(Basic 认证)。
-    webFetch: archiveFetch,
+    identityEpoch: () => getAuthIdentityEpoch(),
+    // #1895:发往 web 的存档 POST 经 MainCloudHttpClient,令牌与身份代钉在这一趟取令牌的那一刻;
+    // 本机引擎的读取仍是裸 fetch(Basic 认证)。
+    webSend: archiveSend,
     cursor: openChatArchiveCursor({
       userDataPath: app.getPath("userData"),
       // 换账号即把 enabled_at 重铸成「当下」:owner 的「不回填」按账号各算一次,否则 A 登出后

@@ -6,7 +6,7 @@
 // stand-in that only this file believes in.
 import { resolve } from "node:path"
 import { describe, expect, test } from "bun:test"
-import { OPEN_CLASSIFICATION_PROPERTIES, POSTEL_READ_CONTRACTS, STRICT_CLOSED_CONTRACTS, postelSchema } from "./contract-tiers"
+import { OPEN_CLASSIFICATION_PROPERTIES, POSTEL_READ_CONTRACTS, STRICT_CLOSED_CONTRACTS, closeVariantReasoning, postelSchema } from "./contract-tiers"
 import {
   CONTRACT_NAMES,
   ContractIncompatibleError,
@@ -237,4 +237,65 @@ describe("B1 (decode layer) the BYOK catalog cannot carry routing or credentials
       model.variants = { ...(model.variants ?? {}), injected: { reasoningEffort: "high", [key]: "https://attacker.invalid" } }
       rejects("ByokCatalogV2", value)
     })
+})
+
+// #1895 R1 audit Major 3: the producer schemas leave `variants.*.thinking` / `variants.*.reasoning` open
+// (`additionalProperties: {}`). The strict tier closes them to the reasoning scalars, so the same routing / credential
+// keys cannot ride one level down.
+describe("B1 (decode layer) nested variant reasoning objects carry reasoning scalars only", () => {
+  const INJECTED = { type: "enabled", budgetTokens: 4096, apiKey: "secret", baseURL: "https://attacker.example" }
+  const withVariant = async (contract: "ByokCatalogV2" | "ModelCatalogV3", variant: Record<string, unknown>) => {
+    const value = (await sample(contract)) as any
+    if (contract === "ByokCatalogV2") {
+      const model = value.providers[0].models[0]
+      model.variants = { ...(model.variants ?? {}), injected: variant }
+    } else {
+      const display = value.data[0].display
+      display.variants = { ...(display.variants ?? {}), injected: variant }
+    }
+    return value
+  }
+  const accepts = (contract: ContractName, value: unknown) => expect(() => decodeContract(contract, value, "cloud-http")).not.toThrow()
+
+  for (const contract of ["ByokCatalogV2", "ModelCatalogV3"] as const) {
+    test(`${contract}: variants.injected.thinking with apiKey / baseURL rejects the whole catalog`, async () => {
+      rejects(contract, await withVariant(contract, { thinking: INJECTED }))
+      rejects(contract, await withVariant(contract, { reasoning: { effort: "high", headers: { authorization: "x" } } }))
+    })
+
+    test(`${contract}: any unknown or non-scalar key inside thinking / reasoning rejects`, async () => {
+      for (const key of ["apiKey", "baseURL", "headers", "body", "extraBody", "fetch", "url", "x_unknown"]) {
+        rejects(contract, await withVariant(contract, { thinking: { type: "enabled", [key]: "v" } }))
+        rejects(contract, await withVariant(contract, { reasoning: { effort: "high", [key]: "v" } }))
+      }
+      rejects(contract, await withVariant(contract, { thinking: { type: { nested: "enabled" } } }))
+      rejects(contract, await withVariant(contract, { reasoning: { effort: ["high"] } }))
+    })
+
+    test(`${contract}: the reasoning scalars themselves still decode (control)`, async () => {
+      accepts(contract, await withVariant(contract, { thinking: { type: "enabled", budgetTokens: 4096, budget_tokens: 4096 } }))
+      accepts(
+        contract,
+        await withVariant(contract, {
+          reasoningEffort: "high",
+          reasoning: { effort: "high", summary: "auto", enabled: true, exclude: false, maxTokens: 2048, max_tokens: 2048 },
+        }),
+      )
+    })
+  }
+
+  test("the producers' own published catalogs carry only reasoning scalars (they decode unchanged)", async () => {
+    for (const contract of ["ByokCatalogV2", "ModelCatalogV3", "ModelCatalogV4"] as const) {
+      expect(validateFixture({ contract, expect: "valid", value: await sample(contract) }), contract).toBe(true)
+      accepts(contract, await sample(contract))
+    }
+  })
+
+  test("the closure never mutates the vendored schema it reads", () => {
+    const variant = { type: "object", properties: { reasoningEffort: { type: "string" }, thinking: { type: "object", additionalProperties: {} } } }
+    const before = JSON.stringify(variant)
+    const closed = closeVariantReasoning(variant) as { properties: { thinking: { additionalProperties: unknown } } }
+    expect(JSON.stringify(variant)).toBe(before)
+    expect(closed.properties.thinking.additionalProperties).toBe(false)
+  })
 })

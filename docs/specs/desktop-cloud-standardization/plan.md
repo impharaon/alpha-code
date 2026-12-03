@@ -163,6 +163,9 @@ last_reviewed: 2026-12-03
 19. 2026-12-03 · 单元三 · **种子守卫用一个小脚本读 SKILL.md。** `scripts/assert-seed-assets.sh` 调新增的 `packages/ui-mac/scripts/print-seed-office-skill.ts`，它经 `seedPackageFiles`（内部即 `readPluginPackageArchive`，并逐文件核对大小与摘要）读出 `office-docs/SKILL.md` 再做 REQ-105/REQ-135 检查；`factory-skills` 进入退役资源列表。测试共用 `test-component/office-package-fixture.ts`：解包种子，或经生产的预装对账装进真包账本。
 20. 2026-12-03 · 单元三 · **两份写盘/文件访问台账与扫描下限。** 删掉 `codepuppy-tools.ts` 在 `process-fence-write-sites.tsv`（3 行）与 `execution-file-sites.tsv`（5 行）的登记；`process-fence-write-sites.test.ts` 的「扫描器没瞎」下限随之从 40 调到 30（实测 41 → 38）。
 21. 2026-12-03 · 单元三 · **勘破文档只加更正。** `docs/architecture/engine-command-and-event-surface.md` 是勘破记录，只在该节加一条带日期的更正，不改写原文。
+22. 2026-12-03 · R1 审计（codex / gpt-6.1-sol，3 Major）· **对话存档钉住令牌与身份代。** 上传器在一趟 idle 开头先取身份代、再取令牌，交给 `archiveSend`（`archive_access` + `token` + `expectedEpoch`）；客户端对钉住的令牌不续期、不换成当前账号的令牌，身份代已过就一次都不发；有界重试的每次退避后对带凭据的请求再比一次身份代。上传器每次发送前也比对，换了账号就停、游标不动。敏感词表仍用不钉住的 `archiveFetch`。
+23. 2026-12-03 · R1 审计 · **插件目录默认传输经客户端。** `catalog-channels.ts` 不注入 `fetchImpl` 时用 `catalogChannelFetch`（按需引入 `main-cloud-http`，`none` 域：带 `x-request-id`、无 authorization）；判据在新的 `remote-catalog-transport.cases.ts`（子进程，mock 掉 electron / 认证 / 日志），登记进 `subprocess-cases.test.ts` 与 `.gate-tests`。
+24. 2026-12-03 · R1 审计 · **变体的 `reasoning` / `thinking` 子对象只认推理标量。** 一张表 `VARIANT_REASONING_SCALARS`（contracts-consumer）：严格层编译时用 `closeVariantReasoning` 把两个子对象收成闭合对象（vendor 字节不动，producer 校验同样收紧，真实生产方目录照常通过）；`catalogVariantOptions` 按同一张表重建子对象、空了丢掉。V4 仍走 Postel 读取，那一层的防线是投影。
 
 可选项（不在本片，按需另立）：
 

@@ -54,6 +54,64 @@ export const POSTEL_READ_CONTRACTS = [
   "ChatArchiveKeywordsResponseV1",
 ] as const satisfies readonly ContractName[]
 
+// #1895 R1 audit Major 3: the producer schemas close a model variant (`reasoningEffort` / `reasoning` / `thinking`) but
+// leave its `reasoning` and `thinking` sub-objects open (`additionalProperties: {}`). Those sub-objects reach the
+// engine request (provider settings, or the OpenAI-compatible request body), so an unknown key there is a way to
+// smuggle routing / credential fields (`apiKey`, `baseURL`, `headers`, ...) or anything else into it. The desktop
+// accepts only these reasoning scalars inside them — one list, read by the strict decoders below and by ui-mac's
+// engine projection (`catalogVariantOptions`). Real catalogs use `thinking.type` and `reasoning.effort`; the rest are
+// the documented reasoning controls of the providers the catalogs name (Anthropic `budgetTokens` / `budget_tokens`,
+// OpenAI `summary`, OpenRouter-style `enabled` / `max_tokens` / `exclude`).
+export const VARIANT_REASONING_SCALARS = {
+  type: "string",
+  effort: "string",
+  summary: "string",
+  enabled: "boolean",
+  exclude: "boolean",
+  budgetTokens: "integer",
+  budget_tokens: "integer",
+  maxTokens: "integer",
+  max_tokens: "integer",
+} as const satisfies Readonly<Record<string, "string" | "integer" | "boolean">>
+
+/** The variant sub-objects closed to {@link VARIANT_REASONING_SCALARS}. */
+export const VARIANT_REASONING_OBJECTS = ["reasoning", "thinking"] as const
+
+const REASONING_SCALAR_SCHEMA = {
+  string: { type: "string", minLength: 1, maxLength: 32 },
+  boolean: { type: "boolean" },
+  integer: { type: "integer", minimum: 0, maximum: 10_000_000 },
+} as const
+
+const closedReasoningObject = () => ({
+  type: "object",
+  properties: Object.fromEntries(
+    Object.entries(VARIANT_REASONING_SCALARS).map(([key, kind]) => [key, { ...REASONING_SCALAR_SCHEMA[kind] }]),
+  ),
+  additionalProperties: false,
+})
+
+/**
+ * Returns a copy of `schema` in which every model variant object (the one that declares `reasoningEffort`) has its
+ * `reasoning` / `thinking` sub-objects closed to {@link VARIANT_REASONING_SCALARS}. Compiled into the strict tier; the
+ * input is never mutated and `$id`s are preserved.
+ */
+export function closeVariantReasoning<T>(schema: T): T {
+  const walk = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(walk)
+    if (!value || typeof value !== "object") return value
+    const node = Object.fromEntries(Object.entries(value as Node).map(([key, child]) => [key, walk(child)])) as Node
+    const properties = node.properties
+    if (properties && typeof properties === "object" && !Array.isArray(properties) && "reasoningEffort" in properties) {
+      const next = { ...(properties as Node) }
+      for (const name of VARIANT_REASONING_OBJECTS) if (name in next) next[name] = closedReasoningObject()
+      node.properties = next
+    }
+    return node
+  }
+  return walk(schema) as T
+}
+
 /** Properties whose enum is a classification the producer may grow (refusal codes, fact kinds, phases, ...). */
 export const OPEN_CLASSIFICATION_PROPERTIES: ReadonlySet<string> = new Set([
   "code",

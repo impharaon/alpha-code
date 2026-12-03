@@ -90,8 +90,10 @@ function harness(options: {
   identityTag?: () => string | undefined
   /** 开游标之前先往盘上放一份(模拟「上一个进程留下的游标」)。 */
   seedCursorFile?: unknown
-  /** #1895:按生产装配,把 web 那一个 POST 交给真 MainCloudHttpClient(archive_access)。 */
+  /** #1895:按生产装配,把 web 那一个 POST 交给真 MainCloudHttpClient(archive_access,令牌与身份代钉住)。 */
   viaClient?: boolean
+  /** 上传器每次退避都先调它(可在里面换账号:改 tokenRef / epochRef)。 */
+  onSleep?: (ms: number) => void
 }) {
   const calls: Call[] = []
   const archiveCalls: Call[] = []
@@ -109,6 +111,7 @@ function harness(options: {
     ...(options.identityTag ? { identityTag: options.identityTag } : {}),
   })
   const tokenRef = { current: "token" in options ? options.token : "archive-bearer" }
+  const epochRef = { current: 1 }
   const pagesRef = { current: options.pages ?? [{ items: options.messages ?? engineMessages() }] }
 
   const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -143,25 +146,31 @@ function harness(options: {
     awaitServer: async () => ({ url: ENGINE, username: "opencode", password: "secret" }),
     webBase: () => WEB,
     token: () => tokenRef.current,
+    identityEpoch: () => epochRef.current,
     cursor,
     fetch: fetcher,
     ...(options.viaClient
       ? {
-          webFetch: ((input: string | URL | Request, init?: RequestInit) =>
+          // 与 main-cloud-http.ts 的 archiveSend 同形:钉住的令牌与身份代交给真客户端。
+          webSend: (url: string, init: RequestInit, pin: { token: string; epoch: number }) =>
             createMainCloudHttpClient({
               fetch: fetcher,
               accessToken: () => undefined,
               archiveToken: () => tokenRef.current,
               refreshTokens: async () => ({ outcome: "transient-failure", generation: 0 }),
-              authIdentityEpoch: () => 1,
+              authIdentityEpoch: () => epochRef.current,
               isContractIncompatibleError: () => false,
               reportContractFailure: () => {},
               warn: () => {},
-            }).send({ tokenDomain: "archive_access" }, input, { ...init, signal: init?.signal ?? undefined })) as typeof fetch,
+            }).send({ tokenDomain: "archive_access", token: pin.token, expectedEpoch: pin.epoch }, url, {
+              ...init,
+              signal: init.signal ?? undefined,
+            }),
         }
       : {}),
     sleep: async (ms) => {
       slept.push(ms)
+      options.onSleep?.(ms)
     },
     log: {
       info: (message, meta) => logs.push({ level: "info", message, meta }),
@@ -172,7 +181,7 @@ function harness(options: {
     ...(options.maxMessagePages === undefined ? {} : { maxMessagePages: options.maxMessagePages }),
   })
 
-  return { uploader, cursor, calls, archiveCalls, slept, logs, dir, tokenRef, nowRef, pagesRef }
+  return { uploader, cursor, calls, archiveCalls, slept, logs, dir, tokenRef, epochRef, nowRef, pagesRef }
 }
 
 const ok = () => new Response(JSON.stringify({ archived: true, messages_written: 2, attachments_written: 0 }), { status: 200 })
@@ -245,6 +254,30 @@ describe("REQ-160 #1324 —— 上报面的请求形状", () => {
     }
     expect(h.cursor.lastReported("ses_1")).toBeDefined()
   })
+
+  // #1895 R1 Major 1:A 账号的一轮遇 503,上传器退避期间换成 B 账号(令牌与身份代都变)。重发必须就此停下:
+  // B 的 bearer 一个字节都不出门,A 的令牌也不再发,游标不动(这一轮留给 A 自己的下一次 idle)。
+  // 两个变体各钉一层:生产装配(真客户端,令牌与身份代钉住)与上传器自己的身份比对(裸 fetch)。
+  for (const viaClient of [true, false]) {
+    test(`#1895 R1:503 后退避期间换了账号,不再重发、B 的 bearer 从不出门,游标不动(${viaClient ? "真客户端" : "裸 fetch"})`, async () => {
+      const h = harness({
+        archiveResponses: [refuse(503, "unavailable"), ok],
+        viaClient,
+        onSleep: () => {
+          h.tokenRef.current = "bearer-of-b"
+          h.epochRef.current = 2
+        },
+      })
+      await h.uploader.onSessionIdle("ses_1", "/repo")
+
+      expect(h.archiveCalls).toHaveLength(1)
+      expect(new Headers(h.archiveCalls[0]?.init?.headers).get("authorization")).toBe("Bearer archive-bearer")
+      for (const call of h.calls) expect(new Headers(call.init?.headers).get("authorization") ?? "").not.toContain("bearer-of-b")
+      expect(h.slept).toHaveLength(1)
+      expect(h.cursor.lastReported("ses_1")).toBeUndefined()
+      expect(h.logs.some((entry) => entry.message.includes("account changed during upload"))).toBe(true)
+    })
+  }
 
   test("没有 archive_access_token 时一条请求都不发,游标不动", async () => {
     const h = harness({ archiveResponses: [ok], token: undefined })
@@ -596,6 +629,7 @@ describe("REQ-160 #1324 —— 不阻断对话 / 事件接线", () => {
       awaitServer: async () => ({ url: ENGINE, username: null, password: null }),
       webBase: () => WEB,
       token: () => "archive-bearer",
+      identityEpoch: () => 1,
       cursor: openChatArchiveCursor({ userDataPath: dir, now: () => 1 }),
       fetch: (async (input: string | URL | Request) => {
         const url = String(input)
@@ -639,6 +673,7 @@ describe("REQ-160 #1324 —— 不阻断对话 / 事件接线", () => {
       awaitServer: async () => ({ url: ENGINE, username: "opencode", password: "secret" }),
       webBase: () => WEB,
       token: () => "archive-bearer",
+      identityEpoch: () => 1,
       cursor: openChatArchiveCursor({ userDataPath: dir, now: () => 1_000 }),
       fetch: (async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input instanceof Request ? input.url : input)

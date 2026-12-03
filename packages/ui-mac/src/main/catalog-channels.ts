@@ -113,6 +113,7 @@ export type AdvisoriesDoc = {
 export type FailureClass = "availability" | "security"
 
 export type ChannelClientDeps = {
+  /** 缺省 = catalogChannelFetch(经 MainCloudHttpClient,`none` 域)。 */
   fetchImpl?: typeof fetch
   /** epoch ms(测试注入;默认 Date.now)。 */
   now?: () => number
@@ -790,6 +791,16 @@ export class FetchFailure extends Error {
 }
 export const failureClassOf = (e: unknown): FailureClass => (e instanceof FetchFailure ? e.reasonClass : "availability")
 
+/**
+ * 生产默认传输(#1895 R1 审计 Major 2):经 main 进程唯一的云端发送咽喉 MainCloudHttpClient,`none` 域 —— 结构上不带
+ * 任何 authorization,每个请求带 `x-request-id`。不声明幂等:是否重试、失败归哪一类仍由本模块的 FetchFailure 分类决定。
+ * 按需引入:main-cloud-http 接 codepuppy-auth / electron,本模块与它的测试不能在加载期就把它们拉起来。
+ */
+export const catalogChannelFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+  const { mainCloudHttp } = await import("./main-cloud-http")
+  return mainCloudHttp().send({ tokenDomain: "none" }, input, { ...init, signal: init?.signal ?? undefined })
+}) as typeof fetch
+
 async function fetchBytes(fetchImpl: typeof fetch, url: string, maxBytes: number): Promise<Buffer> {
   const ctl = new AbortController()
   const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS)
@@ -840,7 +851,7 @@ export async function refreshChannelCatalog(
   const verification = (document: string, doc: { sequence: number; expires: string }, body: Buffer, target?: ChannelTarget) =>
     channelVerification(document, { ...doc, ...(target ? { target } : {}) }, body, (deps.now ?? Date.now)())
   const rollback = (candidate: ChannelVerification) => store.read(db => channelRollbackError(db, candidate))
-  const fetchImpl = deps.fetchImpl ?? fetch
+  const fetchImpl = deps.fetchImpl ?? catalogChannelFetch
   const nowMs = (deps.now ?? Date.now)()
   const baseUrl = (deps.baseUrl ?? channelBaseUrl()).replace(/\/+$/, "")
   const builtinKeyB64 = deps.builtinKeyB64 ?? BUILTIN_CATALOG_PUBKEY_B64

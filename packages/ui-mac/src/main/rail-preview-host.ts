@@ -6,7 +6,7 @@ import { hardenPreviewSession, hardenPreviewContents } from "./preview-isolation
 //   · 同一 session 全 deny 组:权限三面全拒、will-download 拦截、webRequest 零外网、
 //     无 preload、导航面全拒、window.open 全拒 —— 逐条与既有 host 相同,一条不放宽(AC3);
 //   · 差别只有「画在哪」:不开独立窗口,而是把 WebContentsView 叠放在右栏查看器的内容区
-//     (bounds 由 renderer 上报);以及内容来源:workspace 文件经 workspace-file-service 的
+//     (renderer 经 native-view-place 报占位矩形,显隐与坐标由 native-view-coordinator 唯一决定);以及内容来源:workspace 文件经 workspace-file-service 的
 //     realpath/symlink/身份守卫供给,不再经 artifact manifest。
 //
 // PDF(owner 裁决 2026-08-28):用 Chromium 内置 viewer(该 view 单独 plugins:true),
@@ -55,6 +55,9 @@ import type {
 import * as logging from "./logging"
 import { ASSET_MIME, HTML_PREVIEW_MAX_ASSET_BYTES } from "./html-preview-host"
 import { resolveWorkspaceFile } from "./workspace-file-service"
+import { resolveArtifact, verifyArtifact } from "./artifact-service"
+import { safeResolveInCodePuppy } from "./codepuppy-workdir"
+import { nativeViewCoordinator } from "./native-view-coordinator"
 import {
   HTML_PREVIEW_CSP,
   HTML_PREVIEW_MAX_BLOCKED_ENTRIES,
@@ -439,7 +442,29 @@ function sanitizeBounds(bounds: RailPreviewBounds): RailPreviewBounds | null {
  * workspace 圈禁 + symlink/目录拒 + 32MB 预算;每个 sender 至多一个(唯一 preview surface,
  * 新开自动替换旧的)。成功只返回 opaque previewId —— token/URL 不过 IPC。
  */
+/**
+ * 每个 sender 的打开代数:每次打开(同步入口)与关闭都加一。产物打开要等复核,复核期间同一 renderer 若已开了
+ * 别的预览或关掉了预览,这次打开就作废 —— 不建视图,也不替换掉后来的那个。
+ */
+const openGeneration = new WeakMap<WebContents, number>()
+const nextOpenGeneration = (sender: WebContents) => {
+  const next = (openGeneration.get(sender) ?? 0) + 1
+  openGeneration.set(sender, next)
+  return next
+}
+
 export function openRailPreview(
+  sender: WebContents,
+  workspaceDir: string,
+  relPath: string,
+  kind: RailPreviewKind,
+  bounds: RailPreviewBounds,
+): RailPreviewOpenResult {
+  nextOpenGeneration(sender)
+  return openRailPreviewNow(sender, workspaceDir, relPath, kind, bounds)
+}
+
+function openRailPreviewNow(
   sender: WebContents,
   workspaceDir: string,
   relPath: string,
@@ -452,8 +477,8 @@ export function openRailPreview(
   }
   const win = electronRef.BrowserWindow.fromWebContents(sender)
   if (!win) return refuse("read-failed")
-  const box = sanitizeBounds(bounds)
-  if (!box) return refuse("read-failed")
+  // 占位矩形只做合法性校验;显示与坐标归协调器(native-view-coordinator)。
+  if (!sanitizeBounds(bounds)) return refuse("read-failed")
 
   const resolved = resolveWorkspaceFile(workspaceDir, relPath)
   if (!resolved.ok) return refuse(resolved.code)
@@ -507,7 +532,6 @@ export function openRailPreview(
   hardenViewContents(record)
 
   win.contentView.addChildView(view)
-  view.setBounds(box)
   const onHostGone = () => closeRecord(record, "closed")
   win.once("closed", onHostGone)
   sender.once("destroyed", onHostGone)
@@ -518,6 +542,8 @@ export function openRailPreview(
 
   previews.set(previewId, record)
   tokens.set(token, record)
+  // 新视图先隐藏;显不显示、画在哪由协调器按当前放置决定(design §4.3)。
+  nativeViewCoordinator.viewOpened(win)
 
   const officeSubtype = officeSubtypeOfKind(kind)
   // Office 载体装的是**我们自己的宿主页**,工作区路径根本不进 URL(文档在定长地址上供给);
@@ -537,6 +563,38 @@ export function openRailPreview(
   return { ok: true, previewId }
 }
 
+export type RailPreviewArtifactOpenResult = RailPreviewOpenResult | { ok: false; code: "artifact-error"; reason: string }
+
+/**
+ * 右栏打开一个已落盘的运行产物(design §4.3):按 (directory, runId, artifactId) 解析 manifest,
+ * 全量 sha256 复核为 verified 才交给同一个叠放载体;解析/复核失败原样带回原因,不展示。
+ * 载体圈禁在该 run 目录内(html 的同伴资产也只能来自这里)。
+ */
+export async function openRailPreviewArtifact(
+  sender: WebContents,
+  directory: string,
+  runId: string,
+  artifactId: string,
+  kind: RailPreviewKind,
+  bounds: RailPreviewBounds,
+): Promise<RailPreviewArtifactOpenResult> {
+  const generation = nextOpenGeneration(sender)
+  const resolved = resolveArtifact(directory, runId, artifactId)
+  if (!resolved.ok) return { ok: false, code: "artifact-error", reason: resolved.reason }
+  const checked = await verifyArtifact(directory, runId, artifactId)
+  if (openGeneration.get(sender) !== generation) {
+    writeLog("rail-preview", "open superseded", { kind })
+    return { ok: false, code: "artifact-error", reason: "superseded by a newer preview" }
+  }
+  if (!checked.ok) return { ok: false, code: "artifact-error", reason: checked.reason }
+  if (checked.entry.local.state !== "verified")
+    return { ok: false, code: "artifact-error", reason: `artifact not verified (${checked.entry.local.state})` }
+  const runDir = safeResolveInCodePuppy(directory, "runs", runId)
+  if (!runDir) return { ok: false, code: "artifact-error", reason: "run directory escapes the project" }
+  return openRailPreviewNow(sender, runDir, checked.entry.local.savedPath, kind, bounds)
+}
+
+/** 协调器的执行面之一:坐标(已乘缩放、已取整)。renderer 不再直接调用。 */
 export function setRailPreviewBounds(previewId: string, bounds: RailPreviewBounds): { ok: boolean } {
   const record = previews.get(previewId)
   const box = sanitizeBounds(bounds)
@@ -545,7 +603,7 @@ export function setRailPreviewBounds(previewId: string, bounds: RailPreviewBound
   return { ok: true }
 }
 
-/** 遮挡合同的执行面:强模态期间 renderer 要求隐藏(不销毁),模态关闭后恢复。 */
+/** 协调器的执行面之一:显隐(隐藏不销毁)。renderer 不再直接调用。 */
 export function setRailPreviewVisible(previewId: string, visible: boolean): { ok: boolean } {
   const record = previews.get(previewId)
   if (!record || record.closed) return { ok: false }
@@ -556,6 +614,7 @@ export function setRailPreviewVisible(previewId: string, visible: boolean): { ok
 export function closeRailPreview(previewId: string): { ok: boolean } {
   const record = previews.get(previewId)
   if (!record) return { ok: false }
+  nextOpenGeneration(record.sender)
   closeRecord(record, "closed")
   return { ok: true }
 }
@@ -620,13 +679,12 @@ export function registerRailPreviewIpcHandlers() {
         ? openRailPreview(e.sender, dir, rel, kind, bounds as RailPreviewBounds)
         : ({ ok: false, code: "invalid-path" } satisfies RailPreviewOpenResult),
   )
-  electronRef.ipcMain.handle("rail-preview-set-bounds", (_e: IpcMainInvokeEvent, previewId: unknown, bounds: unknown) =>
-    str(previewId) ? setRailPreviewBounds(previewId, bounds as RailPreviewBounds) : { ok: false as const },
-  )
   electronRef.ipcMain.handle(
-    "rail-preview-set-visible",
-    (_e: IpcMainInvokeEvent, previewId: unknown, visible: unknown) =>
-      str(previewId) ? setRailPreviewVisible(previewId, visible === true) : { ok: false as const },
+    "rail-preview-open-artifact",
+    async (e: IpcMainInvokeEvent, dir: unknown, runId: unknown, artifactId: unknown, kind: unknown, bounds: unknown) =>
+      str(dir) && str(runId) && str(artifactId) && isRailPreviewKind(kind)
+        ? await openRailPreviewArtifact(e.sender, dir, runId, artifactId, kind, bounds as RailPreviewBounds)
+        : ({ ok: false, code: "invalid-path" } satisfies RailPreviewOpenResult),
   )
   electronRef.ipcMain.handle("rail-preview-close", (_e: IpcMainInvokeEvent, previewId: unknown) =>
     str(previewId) ? closeRailPreview(previewId) : { ok: false as const },
@@ -637,3 +695,9 @@ export function registerRailPreviewIpcHandlers() {
       : ({ ok: false, reason: "invalid arguments" } satisfies RailPreviewStatus),
   )
 }
+
+nativeViewCoordinator.register("railPreview", {
+  ids: (win) => [...previews.values()].filter((record) => !record.closed && record.win === win).map((record) => record.previewId),
+  setBounds: (previewId, bounds) => void setRailPreviewBounds(previewId, bounds),
+  setVisible: (previewId, visible) => void setRailPreviewVisible(previewId, visible),
+})

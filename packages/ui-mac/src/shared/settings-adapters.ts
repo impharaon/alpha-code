@@ -102,6 +102,21 @@ export type SettingsReadResult =
 
 export type SettingsValidateResult = { ok: true } | { ok: false; code: "invalid-input" }
 
+/**
+ * design §4.5:window 级设置协调器(串行队列 + revision 冲突内部重基两次)。`CodePuppySettings`
+ * 是唯一设置类型;renderer 各处只经此协调器改设置,不另开写队列。
+ */
+export type SettingsAuthorityCoordinator = {
+  read(): Promise<SettingsAuthority>
+  update(change: (current: CodePuppySettings) => CodePuppySettings): Promise<SettingsAuthority>
+  /**
+   * 显式修复入口:读取得到 `authority-invalid` 时,以 `{ value: CODEPUPPY_SETTINGS_DEFAULTS, revision }`
+   * 为重基初值覆写恢复(只在用户显式修复时调用,update 不会静默覆盖损坏的设置)。读取正常时等同 update。
+   */
+  repair(change?: (current: CodePuppySettings) => CodePuppySettings): Promise<SettingsAuthority>
+  subscribe(listener: (snapshot: SettingsAuthority) => void): () => void
+}
+
 export type SettingsWriteResult =
   | ({ ok: true; changed: boolean } & SettingsAuthority)
   | {

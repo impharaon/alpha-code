@@ -18,7 +18,7 @@ import {
   type StartupTimelineExtra,
   type WslServersEvent,
 } from "./types"
-import type { UpdaterState } from "@opencode-ai/app/updater"
+import type { UpdaterState } from "../shared/updater-types"
 import type { SessionGrantsEndedEventWire } from "./types"
 
 const updaterCallbacks = new Set<(state: UpdaterState) => void>()
@@ -47,6 +47,9 @@ const api: ElectronAPI = {
     },
     toolView: (input) => ipcRenderer.invoke("mcp-tool-view", input),
     toolIcons: (input) => ipcRenderer.invoke("mcp-tool-icons", input),
+  },
+  nativeView: {
+    place: (placement) => ipcRenderer.invoke("native-view-place", placement),
   },
   mcpView: {
     act: (action) => ipcRenderer.invoke("mcp-view-act", action),
@@ -330,9 +333,6 @@ const api: ElectronAPI = {
     advisoryActive: () => ipcRenderer.invoke("ext-advisory-active"),
     listGenerations: (intent) => ipcRenderer.invoke("ext-list-generations", intent),
     rollback: (intent, genId) => ipcRenderer.invoke("ext-rollback", intent, genId),
-    migrateScan: () => ipcRenderer.invoke("ext-migrate-scan"),
-    migrateVerify: (requests) => ipcRenderer.invoke("ext-migrate-verify", requests),
-    removeLegacy: (type, name) => ipcRenderer.invoke("ext-migrate-remove-legacy", type, name),
     trustCheck: (directory) => ipcRenderer.invoke("ext-trust-check", directory),
     externalCheck: (directory) => ipcRenderer.invoke("ext-external-check", directory),
     projectResidualsCheck: (projectDir) => ipcRenderer.invoke("ext-project-residuals-check", projectDir),
@@ -462,8 +462,8 @@ const api: ElectronAPI = {
   },
   railPreview: {
     open: (directory, relPath, kind, bounds) => ipcRenderer.invoke("rail-preview-open", directory, relPath, kind, bounds),
-    setBounds: (previewId, bounds) => ipcRenderer.invoke("rail-preview-set-bounds", previewId, bounds),
-    setVisible: (previewId, visible) => ipcRenderer.invoke("rail-preview-set-visible", previewId, visible),
+    openArtifact: (directory, runId, artifactId, kind, bounds) =>
+      ipcRenderer.invoke("rail-preview-open-artifact", directory, runId, artifactId, kind, bounds),
     close: (previewId) => ipcRenderer.invoke("rail-preview-close", previewId),
     status: (previewId) => ipcRenderer.invoke("rail-preview-status", previewId),
     onClosed: (cb) => {

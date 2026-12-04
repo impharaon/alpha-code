@@ -1,8 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron"
 import type { MenuItemConstructorOptions } from "electron"
 import { join } from "node:path"
-import { type DesktopMenuEntry, type DesktopMenuPlatform, type DesktopMenuRole } from "@opencode-ai/app/desktop-menu"
-import { DESKTOP_NATIVE_ENGLISH } from "@opencode-ai/app/i18n/desktop-native"
+import { DESKTOP_NATIVE_ENGLISH, type DesktopMenuEntry, type DesktopMenuPlatform, type DesktopMenuRole } from "../shared/desktop-menu-contract"
 
 import { codepuppyDesktopMenu } from "../shared/desktop-menu-policy"
 import { UPDATER_ENABLED } from "./constants"

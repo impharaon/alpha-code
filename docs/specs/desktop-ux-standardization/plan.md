@@ -65,29 +65,82 @@ last_reviewed: 2026-12-04
 ## Slice 2 · 运行时切换与旧包退役(#1910)
 
 - 依据:spec v1 AC-03、AC-04(恢复入口)、AC-05/AC-06(产物打开口);design §4.1～§4.3、§6.1;ADR-056 决定 1～2、ADR-058 决定 3。
-- 核对:Slice 2 车道在计划阶段补齐本节后交编排器核对。
+- 核对:待编排器核对(本节与实现同分支提交)。本车道交付 2a(下表);渲染端底座切换与删包按「偏离记录」的拆分另行派发。
 
-### 改动
+### 改动(2a,本车道已提交)
 | 文件 | 改什么 |
 | --- | --- |
-| `renderer/services/`、`renderer/stores/` | 承接 ADR-056 表中的借用接缝(serverSync / serverSDK / MCP 登录、平台宿主与 WSL、主题与对话框宿主、tabs/layout、命令与快捷键、权限 feed、终端 PTY、流式 Markdown worker),原生 `@opencode/client` |
-| `main/` 新协调器、`preload` | `native-view-place` 与 `rail-preview-open-artifact`(design §4.3);窗口缩放后重放;MCP 视图显隐与 guest resize 收归协调器 |
-| `shared/settings-adapters.ts` 与设置 store | `authority-invalid` 默认值重基恢复入口(design §4.5) |
-| 五个冻结 v1 包、两份 `.tgz`、`engine-adapter/`、`frontend/` pin 与补丁、`codepuppy-check.sh` `[2/14]` | 生产导入清零后整体删除;同时删 design §6.1 列出的 0.1.x/0.2.x 兼容迁移 |
+| `src/shared/native-view.ts` | `NativeHost`/`DesktopMode`/`NativePlacement`/`NativePlacementResult` 与不可信输入解析(design §4.3 冻结形状) |
+| `src/main/native-view-coordinator.ts` | 窗口内 `railPreview`/`mcpView` 的唯一显隐与坐标写者:新视图先隐藏;仅当放置点名、`chat`、无强模态时显示;CSS × `getZoomFactor()` 一次换算;`invalid-placement`/`host-unavailable`;MCP 应用自报尺寸只在可见目标上生效且只能收缩;`native-view-place` IPC |
+| `src/main/rail-preview-host.ts` | 打开时不再直设坐标(交协调器);删 renderer 直设坐标/显隐的两个通道;新增 `rail-preview-open-artifact`(resolve + 全量 sha256 复核为 verified 才打开,失败带回 reason) |
+| `src/main/mcp-app-{host,host-electron,ipc}.ts`、`src/shared/mcp-app.ts` | 载体补 `setVisible`;`mcp-view-act` 不再收 `bounds`;应用 `size-changed` 经协调器 `guestResize` |
+| `src/main/{windows,desktop-menu-actions,ipc}.ts` | 菜单缩放、快捷缩放、renderer 设缩放后都重算原生视图;菜单缩放补调 `updateZoom` |
+| `src/preload/{index,types}.ts` | `nativeView.place`、`railPreview.openArtifact`;删 `railPreview.setBounds/setVisible` |
+| `src/renderer/services/native-view.ts`、`src/renderer/stores/native-view.ts` | 首个 services/stores 模块:窗口级放置源并入模式(扩展/自动化/设置)与强模态;右栏查看器(`file-viewer-io/view`)与 MCP 视图(`mcp-app-rail`)只认领位置 |
+| `src/shared/settings-adapters.ts`、`codepuppy-ui/settings-authority-client.ts` | `SettingsAuthorityCoordinator` 收口 shared(不再从冻结 app 取类型);`repair()` 以 `{ value: CODEPUPPY_SETTINGS_DEFAULTS, revision }` 重基覆写 `authority-invalid`,`update()` 仍拒绝静默覆盖 |
+| 退役(design §6.1) | 删 `main/codepuppy-migrate.ts`(#1877 后 main 已无 `ext-migrate-*` 处理器)、preload 三个死通道与类型、扩展中心迁移流程/样式/6 条文案;删 `main/cloud-mcp-auth-sweep.ts` 及启动调用 |
+| 登记 | `scripts/frontend-design-ratchet.tsv`(extension-hub intrinsic-control 32→31)、`scripts/old-name-exceptions.tsv`、`docs/contracts/extension-install-ledger.md`、`docs/architecture/modules.md`、`test-component/preload-stub.ts`(`nativeView` 缺席登记) |
 
 ### 顺序
-1. services/stores 承接,每个接缝带一条从真实入口驱动的回归。
-2. 原生视图协调器与产物打开口。
-3. 导入清零 → 卸 AppInterface → 删包与兼容迁移(同一 PR 内按 ADR-037 的形状验证,不半代次)。
+1. 原生视图协调器与产物打开口(`4764a06de0`)。
+2. 设置修复入口与类型收口(`88cca6ebe3`)。
+3. 0.1.x 存量安装迁移死通道退役(`5a4383805a`);0.2.x 云 MCP 授权清扫退役(`9464cfaa6d`)。
+4. 本计划与模块地图(`011c8ed67e`)。
+5. `native-view-place` 改在协调器模块内以字面通道名登记(IPC 通道普查要求字面量),四个替身 `./windows` 的 cases 文件补 `updateZoom`(`dbe79ff2d1`)。
 
 ### 风险
-双路由、快捷键分裂与 PTY 生命周期断裂(ADR-056 否决先套壳的理由);以「导入清零」作为删包的机械前提。
+- 协调器上线后,任何新的窗口内原生视图都必须登记为载体并经 `native-view-place` 认领,否则默认隐藏(失败方向是不显示,不会盖住别的页面)。
+- `nativeView` 放置以 BrowserWindow 对象身份比对视图归属(Electron 的 `fromWebContents` 返回同一实例);若将来多窗口共享一个载体需改按 id 比对。
 
 ### 证明
-由 Slice 2 车道在计划阶段填写;至少覆盖 AC-03(切模块后草稿、滚动与终端保留,原生预览不盖住其他页面)与删包后的生产导入扫描。
+| AC | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-03(原生预览不盖住其他页面) | `src/main/native-view-coordinator.test.ts`(13 例:模式/强模态/空目标隐藏、缩放换算与重放、晚到旧视图不显示、MCP 尺寸只在可见目标生效、非法放置、目标缺失、窗口回收、独立 HTML 窗口不登记) | integration:受影响 PR 与夜间 | 去掉 `mode === "chat"`、`!modalOccluded` 或缩放乘法,对应用例转红 |
+| AC-03(真组件) | `test-component/file-viewer.cases.ts` 经 `session-rail/files/file-viewer.test.ts` 宿主:强模态让位与恢复、模态已在场时打开即隐藏、切到扩展中心让位并返回不重开、关闭查看器释放位置 | integration | 放置源不并入模式/模态 ⇒ 最后一份放置的 `mode`/`modalOccluded` 断言不等 |
+| AC-05/AC-06(产物打开口) | `src/main/rail-preview-host.test.ts` 「run artifact in the rail」3 例(verified 打开并供给自身字节、篡改带 mismatch 原因且不建视图、未知 id 原样带回 `artifact not found`)+「single writer」「coordinator's placement」两例 | integration | 去掉 verify 或 state 判定 ⇒ 篡改用例建出视图 |
+| AC-04(恢复入口) | `codepuppy-ui/settings-authority-client.test.ts`(4 例) | integration | `repair` 退化为 `update` ⇒ 修复用例 reject |
+| 退役 | `rg -n "ext-migrate-|migrateScan|sweepLegacyCloudMcpAuthEntry" packages/ui-mac` → 0 处;`old-name-scan.test.ts`、`ratchet-gate.test.ts`、i18n 三个测试、`subprocess-cases.test.ts` 的三个扩展中心宿主行通过 | 一次性 + integration | — |
+| 一次性 | `bun run --cwd packages/ui-mac typecheck` → `No type errors`;`bun scripts/assert-frontend-design-system.ts` → 新五层零违规、存量 139 格 667 处;`bash scripts/docs-gates.sh` → exit 0;`bin/check-light` → exit 0;`ALPHA_ENV=dev bun run --cwd packages/ui-mac build` → exit 0,产物里 `native-view-place`、`rail-preview-open-artifact` 在 main 与 preload 各 1 处,`rail-preview-set-bounds/visible` 为 0 | 一次性 | — |
+
+### 改动(2c,宿主接缝,只新增、未接线)
+| 文件 | 改什么 |
+| --- | --- |
+| `src/shared/{desktop-menu-contract,updater-types,wsl-types,theme-contract,permission-fingerprint}.ts` | 冻结包里 main/preload/renderer 跨进程借用的菜单数据与原生英文文案、更新状态、WSL 类型、主题文件形状与窗口底色解析、审批快照指纹与目录写授权;零 import |
+| `src/renderer/services/{platform,pty-client,markdown-stream,terminal-renderer}.ts` | 桌面宿主能力面;直连引擎 `/api/pty` 的 REST + WebSocket(游标续读、退避重连);marked + DOMPurify + morphdom 的分块补丁与 island 占位;Ghostty 仿真器视图(恒深底调色板、Fit 跟随、尺寸 100ms 合并回推、复制/粘贴/链接、终端开关键交还外层、合并写入) |
+| `src/renderer/stores/{platform,theme,dialog,tabs,layout,commands,terminal-channel,markdown-view}.tsx` | 宿主/WSL 订阅、主题(`data-theme`/`data-color-scheme`)、命令式对话框栈(在场即强模态)、会话/草稿页签、按会话的已开文件页签、命令与快捷键、工作区 PTY 会话与常驻输出(`TerminalEngineHandle` / `useTerminalEngineChannel`:视图随页签与 `display: none` 搬动不断流,PTY 退出按标题顶替一次)、`StreamingMarkdown` |
+| `package.json`、`bun.lock` | ui-mac 直接依赖 `morphdom@2.7.8`(ADR-058 决定 4 点名)与 `ghostty-web`(编排器裁决,沿用冻结 app 的同一 git 钉版 `83c0a07b`);都是锁文件里已有的同版本,不引新第三方 |
+
+证明:`src/renderer/services/host-seams.test.ts`(19 例,fast)。一次性:旧解析器对 `codepuppy-ui/src/theme/themes/` 74 个主题明暗的 `background-base` 与新实现逐一相等;`DESKTOP_MENU`/`DESKTOP_NATIVE_ENGLISH`/语种清单与冻结包 JSON 相等(macOS、Windows 过滤后亦等);同一审批请求两版指纹相等;净化在真 Chrome(playwright-core `channel: "chrome"`)核过一次:`<script>`、`<iframe>`、事件与 `style` 属性去掉,外链加 `external-link` 与 `rel`。终端视图同样在真 Chrome 核过一次:写入一行输出后画布亮像素 414,搬到另一个容器并 `display: none` 再显示后仍是同一画布、382(对照:不写输出 32 / 0),尺寸只回推一次 `73x24`,销毁后元素脱离文档。
+
+### 改动(2d 第一步,跨进程调用方)
+| 文件 | 改什么 |
+| --- | --- |
+| `src/{shared/desktop-menu-policy,main/{menu,desktop-menu-actions,ipc},preload/types}.ts`、`test-component/desktop-menu-publication.cases.ts` | `DESKTOP_MENU`、`DESKTOP_NATIVE_ENGLISH`、菜单类型改读 `shared/desktop-menu-contract.ts` |
+| `src/{main/updater-controller,preload/{index,types}}.ts`、`renderer/{index.tsx,sidebar/{updater-state-surface,codepuppy-sidebar}}`、`test-component/updater-surface.cases.ts` | `UpdaterState` 改读 `shared/updater-types.ts`;`ext-security-boundaries.test.ts` 的 preload 依赖白名单随之换成该路径 |
+| `src/{preload/types.ts,renderer/wsl/connections.ts,renderer/surface-remount-test-runtime.tsx}` | WSL 类型改读 `shared/wsl-types.ts` |
+| `src/main/windows.ts`、`renderer/theme-codepuppy.ts` | 首帧窗口底色由 `shared/theme-contract.ts` 的解析器对 oc-2 调色板求值(同值 `#f8f8f8` / `#121212`),不再读冻结 ui 的主题 JSON;品牌主题类型改读 shared |
+| `src/shared/engine-types.ts`、`renderer/services/engine-approvals.ts`、`main/{server,directory-write-approval}.ts` | 审批请求投影 `toPermissionRequest` 收进 shared(main 回复前重读与 renderer 事件投影共用);engine-approvals 的指纹改用 `shared/permission-fingerprint.ts` 唯一算法;目录写审批改读 shared(`engine-v1:` 回落仍在,随审批卡切换同批删) |
+
+证明:`directory-write-approval.test.ts`、`ext-security-boundaries.test.ts`、`host-seams.test.ts`、`engine-sync.test.ts`、`updater-state-surface.test.ts`、`desktop-menu-publication.test.ts`、`updater-feed-hosts.test.ts`、`updater-restore.test.ts`、`deep-link-queue.test.ts`、`engine-connection.test.ts` 全绿;`bun run --cwd packages/ui-mac typecheck` → `No type errors`。
 
 ### 偏离记录
-暂无
+- 2026-12-04 · Codex R1 审计(`ff28dc8e62`,FIX-THEN-MERGE)两处异步竞态已修:① `rail-preview-host.ts` 每个 sender 一个打开代数,`rail-preview-open` / `-open-artifact` 入口与 `rail-preview-close` 都加一;产物复核返回后代数已变就丢弃(`artifact-error`,reason `superseded by a newer preview`),不建视图、不替换后开的预览 —— 证明 `rail-preview-host.test.ts`「a slow artifact open that finishes after a newer preview opened…」(去掉代数比较即红)。② `stores/engine-sync.tsx` 每个目录一个引导代数,引导期间到达的事件按到达顺序暂存,快照落下后立刻重放再回到直接归约,被更新引导顶替的旧快照丢弃,引导抛错也会冲掉缓冲 —— 证明 `engine-sync.test.ts`「events that arrive while the bootstrap snapshot is in flight win over that snapshot」(去掉暂存即红);原「bootstrap racing live events」用例中途改为等事件到达并断言尚未进 store(旧行为是中途立即归约)。
+- 2026-12-04 · **2d+2e 本车道只交付第一步(跨进程调用方,上表);消费方切换、卸 AppInterface 与删包未做**。实测剩余规模(第一步之后):生产代码 38 个文件仍从冻结包或 `src/engine-adapter/` 取东西(时间线 9、停靠区/工作区 6、审批 2、模型 5、侧栏 3、定制中心 2、`index.tsx` 等),另 4 个生产文件按相对路径读冻结 app 源码(`renderer/i18n/index.ts` 合并冻结 app 的 17 种语言词典,`en` 1,158 行);测试/用例/替身 121 个文件(约 7 万行)引用冻结包或适配器;`src/engine-adapter/` 70 个文件约 1 万行,其中 `permission-reply.test.ts`、`opencode2/v1-shapes.ts` 被权威登记册 `adr033-decision-receipt`、`l1r-review-turn-supply` 点名,删前要改指新 services 并带反向臂。`AppInterface` 另外供着几项 Code Puppy 在用的能力,卸壳时都要承接,不在 brief 清单里:路由(`/`、`/new-session` 的 draft 门、`/server/:serverKey/session/:id`、旧 `/:dir/session/:id` 重定向)、连接门(健康检查、启动屏、连不上时换服务器)、首页与新对话页的窗口顶栏(拖拽区、Windows 窗口按钮)、旧 layout 注册的菜单命令(`session.new`、`settings.open`、`sidebar.toggle`、`common.goBack/goForward` 等)、助手完成 / 出错 / 待审批的系统通知与提示音(spec 设置表点名「通知(助手/审批/错误)」)、`electron.vite.config.ts` 的 `@opencode-ai/app/vite`(Solid + Tailwind + 主题预载 + 渠道常量)与 `publicDir`。
+- 2026-12-04 · 类型权威只能随数据源一起换:先把纯模块的类型 import 从 `engine-adapter/contract/v1` 改到 `shared/engine-types` 时,只要喂它数据的组件还读冻结 store,类型就在调用点断开,逐个回退会一路连锁(delivery-focus 规则 5),所以第一步不含这部分。实测到的形状缺口交 2d:① 输入框/模型选择器的模型引用是 `{id, providerID, variant?}`,与 `engine-types.ModelRef`(`{providerID, modelID}`,用户消息上的 v1 形状)同名不同形,要另立 `ModelSelection`;② 缺 `ModelInfo`(2.x `/api/model` 一项,读 `variants`/`status`/`limit.context`)、`QuestionInfo`、`ApprovalSource`、`McpElicitationSettled`、`AssistantMessage.summary`、`FilePart.source` 的 `resource` 一支;③ 审批卡与 `permission-watcher` 还带「本项目内允许」(`grantScope`/`grantExpiresAt`/`scope.kind === "project"`),`engine-types` 的审批形状只有会话范围,而 `engine-adapter` 从不发项目范围 —— 切审批卡时要先确认这条路是否仍是用户可达的能力。
+- 2026-12-04 · 建议按依赖顺序接着拆:**2d-0** 在 `AppInterface` 之上挂 `EngineServerProvider`/`EngineSyncProvider` 与上条类型补齐;**2d-1** 审批面(`PermissionWatcher`/`PermissionDialog`/`session-permission-feed` 改读 `stores/engine-permissions`,同批删 `engine-v1:` 回落);**2d-2** 模型与输入框(`model-contract`/`model-picker-core`/`codepuppy-composer*`/`composer-autocomplete`);**2d-3** 会话工作区(时间线、停靠区、审阅、文件、产物、`timeline-markdown` 换 `stores/markdown-view`);**2d-4** 侧栏/项目/定制中心/自动化/后台问题/新对话;**2d-5** 卸 `AppInterface`、挂 `shell/root-shell.tsx`(路由、连接门、顶栏、菜单命令、通知、对话框宿主、主题、i18n 词典自有化、Vite 插件自有化,AC-03 保活);**2e** 删五包、两份 `.tgz`、`engine-adapter/`、`frontend/`、`tabs-preclean`,改门禁/CI/登记册/文档。`terminal-engine-adapter*.ts` 是 Code Puppy 自有文件,但命中 brief 验收里的 `engine-adapter` 正则,2e 的零引用检查要按 `/engine-adapter` 路径段判,或给它们改名。
+- 2026-12-04 · **渲染端底座切换、卸 AppInterface 与删五个冻结包未在本车道完成**(brief 交付 1、3)。实测规模:`packages/codepuppy-app` 172,266 行、`codepuppy-ui` 33,966、`codepuppy-session-ui` 21,434、`codepuppy-sdk-v1` 30,449;`src/engine-adapter/` 约 1 万行代码 + 70 个测试/夹具文件;renderer 生产代码 41 个文件直接导入(`engine-adapter` 28 处、`@opencode-ai/app` 15、`@opencode-ai/ui` 7、`@opencode-ai/session-ui` 1),另有 8 个 `*-test-runtime.*`;会话时间线、输入框停靠区、审阅、文件栏、侧栏项目全部读冻结 app 的 v1 形状同步 store(`useServerSync`/`useServerSDK`,经 `engine-adapter` 从 2.x 翻译)。换成原生 `@opencode/client` 等于渲染端数据通路换代,按 ADR-037 决策 5 不能半代次落地。建议拆为:**2b** services/stores 引擎同步(server/workspace/session store:会话列表、消息/分片流、inbox、权限 feed、子代理、MCP 登录与 elicitation),先不接线,用真引擎契约用例证明;**2c** 宿主接缝(平台/WSL、主题、对话框宿主、tabs/layout、命令与快捷键、终端 PTY 宿主、流式 Markdown worker);**2d** 消费方改写与一次性切换(时间线、停靠区、审阅、文件、侧栏、新会话;卸 AppInterface、挂 `shell/` 根、AC-03 会话/草稿/滚动/PTY 保活),按 ADR-037 带能力清点与反向变红;**2e** 删包与登记(五包、两份 `.tgz`、`frontend/` pin 与补丁、`assert-frontend-patch-roundtrip.sh`、`[2/14]`、CI、north-star、`.gate-tests`、`tabs-preclean`)。
+- 2026-12-04 · 跨进程类型(`desktop-menu`、`i18n/desktop-native`、`updater`、`wsl/types`、`theme/resolve` 及 `oc-2.json`)与目录写审批的 `engine-v1:` 指纹回落未在本车道搬入 `shared/`:冻结包仍在场时搬入会出现两份 `DESKTOP_MENU`/主题解析权威,且 `engine-v1:` 指纹形状由冻结 app 的审批卡决定,须与 2d 的审批卡切换同一提交改。归 2e。
+- 2026-12-04 · design §6.1 中保留未删的项与证据:`tabs-preclean`(防冻结 app tabs 恢复白屏;`process-fence-workspaces.ts:47` 读其键常量)随 2d/2e 退役;命名迁移族(`naming-migration*`、`keychain-name-migration`、`project-hidden-dir-migration`)的共用件被 ADR-053 模块导入(`user-data-migration.ts:6` 读 `naming-migration-map`、`engine-data-migration.ts:6` 读 `naming-migration-db`),启动编排与 1a/1b 交织在 `main/index.ts` 同一段,需先把共用件拆出再删编排,建议单列 **2f**;`first-party-seed` 有 7 个稳态调用方(`packages-store/{catalog,packages}.ts`、`ext-install-planner.ts`、`ext-package-uninstall.ts`、`first-party-reconcile.ts`、`host-code-supervisor.ts`、`remote-catalog.ts`),不是一次性迁移,不在可删之列。
+- 2026-12-04 · **2f 已交付**(U-06):删 `naming-migration*`(含 db/fs/journal/map/extensions/model-selection)、`keychain-name-migration`、`project-hidden-dir-migration` 及其测试与 `naming-before-v1-conversion` / `naming-resume.engine` 两份引擎用例,拆掉 `index.ts` 的命名 / 钥匙串改名 / 自检收尾编排、`codepuppy-workdir` 的旧隐藏目录收编与 `ext-ipc` 的新旧目录并存提示、`shared/project-directory-identity` 的旧目录拒认分支、auth/BYOK 的改名自检函数、`db-safety` 只为命名迁移存在的同步备份驱动、导出器的持久化取值清单。ADR-053 仍用的 `LEGACY_USER_DATA`、快照改写 SQL 与 `sqliteRunner` 收进 `main/legacy-data-names.ts`(138 行);原 `naming-migration-db.test.ts` 对这份 SQL 的覆盖改由 `legacy-data-names.test.ts` 2 例承接(去掉 session.agent 那条改写 ⇒ 第 1 例红)。权威登记册 `l1r-naming-resume` 按 U-06 记 `retired`;`old-name-exceptions.tsv`、`module-size-ratchet.tsv`(main 整层 65,177 → 61,481)、`docs-gates.sh`(锚点测试去掉 wiring,下界 35 → 28)、`.gate-tests`、`engine-cases.test.ts` / `subprocess-cases.test.ts` 的计数同步。`first-party-seed` 7 个稳态调用方不在可删之列,已写回 design §6.1。原生 `keychain_rename.c` 与其两份原生测试、`process-fence-apply.ts` 对该导出的校验不在本车道文件范围内,未动。
+- 2026-12-04 · 2f · `test-component/codepuppy-engine.ts` 的 `afterAll` 在普通 `bun` 子进程里改为 `beforeExit` 收尾。修好后 `project-writable.engine.scenario.test.ts` 的子进程跑完 15 例:8 过 7 败,7 例都是 `grant: "failed" / reason: "grant-failed"`;在基线 `91cc61879d` 上只加同一处修复复跑,失败集合逐条相同 —— 原先被 `afterAll` 崩溃遮住的既有问题,不由本车道引入,归编排器另行处置。
+- 2026-12-04 · `rail-preview-open` 的 `bounds` 只作合法性校验,打开即隐藏、由协调器显示;`mcp-view-act` 去掉 `bounds` 动作。二者是 design §4.3「唯一显隐/坐标写入口」的直接结果 · `4764a06de0`。
+- 2026-12-04 · 协调器内部 generation 为每次放置递增的计数;防晚到旧视图靠「只显示当前放置点名的 id」,而不是比对 generation · `4764a06de0`。
+- 2026-12-04 · `main/index.ts`(1790 行)、`preload/types.ts`(1440 行)本就超过 800 行,本切片只增改少量行,模块体积门报警告而非红 · `4764a06de0`。
+- 2026-12-04 · 2c:`resolveThemeVariant` 只解出 `background-base`(返回类型只含此键)。旧实现展开数百个旧界面变量,ADR-057 后令牌唯一来源是 `tokens.css`,跨进程只剩窗口底色要用。
+- 2026-12-04 · 2c:`layout` 只承接按会话的已开文件页签;侧栏收起与右栏宽度已有权威(`sidebar/sidebar-state.ts`、`codepuppy-ui/session-workspace/rail-width.ts`),不另存一份。
+- 2026-12-04 · 2c:代码着色用设计系统 `tokenize`,不引 Shiki;`markdown-stream` 直取纯模块 `design-system/rich/code-tokens`(总入口会带入 Kobalte,进程内测试的服务端 Solid 无法加载)。
+- 2026-12-04 · 2c:终端仿真器按编排器裁决用 `ghostty-web`(brief 原写 `@xterm/xterm`,不在仓内)。不移植冻结 app 的 642 行 SerializeAddon:每个 PTY 的视图在工作区 store 里常驻,卸载只把元素搬走,效果同「缓冲回写 + 从游标续读」且不重放;工作区释放或窗口重载后从游标 0 重连,由引擎保留的缓冲重放。调色板恒深底,不随应用明暗切换(已批稿 SW §term)。
+- 2026-12-04 · 2c:在 2d 切走消费方之前,菜单/主题/指纹在冻结包与 `shared/` 各有一份(内容逐字相等,见证明);2d 必须同批切换,2e 删包。
 
 ## Slice 3 · 三条并行界面车道(#1911)
 

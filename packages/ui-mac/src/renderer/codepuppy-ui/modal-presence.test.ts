@@ -1,7 +1,7 @@
 // REQ-108(#1173)—— 强模态在场信号:计数器语义 + 生产者/消费者接线 ratchet。
 //
 // 端到端的用户可观察判据在 test-component/file-viewer.cases.ts(真 Dialog 驱动,断言落在
-// 朝 main 去的 setVisible 那条边)。这里只钉两件那份用例照不到的事:
+// 朝 main 去的 native-view-place 放置那条边)。这里只钉两件那份用例照不到的事:
 //   ①计数器本身(嵌套模态、重复 release);
 //   ②settings 这个**不走 dialog-core 模态栈**的生产者确实上报了 —— 它的组件用例跑在
 //     独立 Vite bundle 里(自带一份 modal-presence 实例),模块级断言够不着,故为源级 ratchet。
@@ -18,6 +18,7 @@ const overlayView = readFileSync(
   "utf8",
 )
 const overlayIo = readFileSync(join(import.meta.dir, "session-rail/files/file-viewer-io.ts"), "utf8")
+const placementStore = readFileSync(join(import.meta.dir, "../stores/native-view.ts"), "utf8")
 
 describe("#1173 modal presence counter", () => {
   test("nested modals only flip the signal on the 0↔n edges", () => {
@@ -78,9 +79,12 @@ describe("#1173 producers and the single consumer are wired", () => {
     expect(settings).toContain("onCleanup(enterModal())")
   })
 
-  test("the rail overlay is the consumer and forwards to the guarded main-side channel", () => {
-    expect(overlayView).toContain("subscribeModalPresence")
-    expect(overlayView).toContain("props.overlayIO.setVisible(previewId, !present)")
-    expect(overlayIo).toContain("window.api.railPreview.setVisible(previewId, visible)")
+  test("the window placement source is the consumer and forwards to main's coordinator (design §4.3)", () => {
+    expect(placementStore).toContain("subscribeModalPresence(setModal)")
+    expect(placementStore).toContain("placeNativeView(composePlacement(desktopMode(), modal(), claim()))")
+    // 右栏叠放只认领位置,不再自己按模态显隐(单一写者)。
+    expect(overlayView).toContain("props.overlayIO.claim(previewId, boundsOf())")
+    expect(overlayView).not.toContain("subscribeModalPresence")
+    expect(overlayIo).toContain('claimNativeView("railPreview", previewId, bounds)')
   })
 })

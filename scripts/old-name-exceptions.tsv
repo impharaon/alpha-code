@@ -878,7 +878,6 @@ packages/ui-mac/src/main/codepuppy-endpoints.ts	alpha-web	1	external-anchor	GitH
 packages/ui-mac/src/main/codepuppy-environment.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-environment.ts	.alpha	2	retired-guard	认出已退役的 .alpha 根 / 路径并拒绝使用它(改名守卫就失灵)
 packages/ui-mac/src/main/codepuppy-identity.ts	alpha-code	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/main/codepuppy-migrate.ts	.alpha	1	historical	记录退役根 .alpha(已退役、零读写)的历史说明
 packages/ui-mac/src/main/codepuppy-models.json	alpha-platform	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-models.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/codepuppy-models.ts	alpha-platform	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
@@ -906,50 +905,43 @@ packages/ui-mac/src/main/index.ts	alpha-web	1	external-anchor	GitHub 仓库名 a
 packages/ui-mac/src/main/index.ts	/Alpha	2	historical	ADR-025 历史目录名 Alpha 的路径字面量或原名记录，本票冻结路径名，不作为现行品牌改写
 packages/ui-mac/src/main/ipc.ts	alpha-code:	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/ipc.ts	/Alpha	2	historical	ADR-025 历史目录名 Alpha 的路径字面量或原名记录，本票冻结路径名，不作为现行品牌改写
-packages/ui-mac/src/main/keychain-name-migration.ts	alpha-code	2	migration-source	改名前 prod / beta 的 Electron 应用名,一次性钥匙串改名迁移用它定位旧条目(`<名> Safe Storage` / `<名> Key`);随迁移代码一起删除(#1571)
 packages/ui-mac/src/main/mcp-default-deny.ts	alpha-code	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/menu.ts	https://github.com/impharaon/alpha-code/blob/alpha/docs/runbooks/uninstall.md	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/moderation-keywords.ts	alpha-web	2	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
-packages/ui-mac/src/main/naming-migration-map.ts	/alpha-code-state	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-code-state	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha.jsonc	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-auth.json	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-pkce.json	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-byok-keys.json	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-secrets	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-mcp-secrets	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-behavior.md	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-identity.md	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-engine-config	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-endpoints.json	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-discovered-endpoints.json	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-live-models.json	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-byok-catalog.json	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-applied-catalog.json	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-shell-env.json	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-db-backups	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-surfaces.json	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-connections	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha.env	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-word	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-excel	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-powerpoint	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-pdf	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-automation	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-readonly	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-automation-standard	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-ask	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	customize-code-puppy	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-workspace	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-cloud	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha-bundled	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha_cloud_access	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha_reload	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha_register	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha_echo	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha_ping	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration-map.ts	alpha_vision	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
-packages/ui-mac/src/main/naming-migration.ts	alpha-code	1	migration-source	一次性迁移代码里识别旧名的常量(#1569 升级迁移:userData / 全局根 / 配置 / 会话库 / 侧栏键 / 项目隐藏目录 / 旧版应用可执行文件),随迁移代码一起删除
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-auth.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-pkce.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-byok-keys.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-secrets	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-mcp-secrets	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-behavior.md	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-identity.md	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-engine-config	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-endpoints.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-discovered-endpoints.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-live-models.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-byok-catalog.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-applied-catalog.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-shell-env.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-db-backups	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-surfaces.json	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-connections	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha.env	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-word	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-excel	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-powerpoint	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-pdf	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-automation	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-readonly	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-automation-standard	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-ask	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-cloud	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha-bundled	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha_cloud_access	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha_reload	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha_register	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha_echo	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha_ping	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
+packages/ui-mac/src/main/legacy-data-names.ts	alpha_vision	1	migration-source	ADR-053 数据根迁移识别旧名的常量:复制旧 userData 时认出 0.1.x 写下的持久化文件名,并改写复制出的会话库快照里的旧 agent / 供应商 / 工具名(0.1.x 原地改名迁移已按 U-06 退役,#1910 2f)
 packages/ui-mac/src/main/network-egress-derived.ts	alpha-cloud.tidelabs.click:443	1	external-anchor	Cloudflare worker / 主机名(alpha-gateway / alpha-cloud.tidelabs.click),owner D2 未裁,不改
 packages/ui-mac/src/main/network-egress-registry.ts	alpha-gateway.tidelabs.click	1	external-anchor	Cloudflare worker / 主机名(alpha-gateway / alpha-cloud.tidelabs.click),owner D2 未裁,不改
 packages/ui-mac/src/main/old-name-scan.ts	sk-alpha- code-puppy	1	retired-guard	旧名扫描门的判据本身(正则各分支与它们的说明),按定义写满旧名;I-09 把判据从测试文件搬进这个非测试模块后在这里登记
@@ -1143,7 +1135,6 @@ packages/codepuppy-contracts-consumer/scripts/vendor-codepuppy-contracts.ts	cont
 packages/codepuppy-contracts-consumer/scripts/vendor-codepuppy-contracts.ts	contracts/web-chat-archive/fixtures/consumers/alpha-code/turn-upload-request.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/codepuppy-contracts-consumer/scripts/vendor-codepuppy-contracts.ts	contracts/web-chat-archive/fixtures/consumers/alpha-code/turn-upload-response.json	1	external-anchor	GitHub 仓库名 alpha-code / alpha-web / alpha-platform / alpha-work(含以仓库名指称本产品的说明,及由仓库名派生的 vendor 目录 / 锁文件 / 消费方夹具名),owner D3 未裁,不改
 packages/ui-mac/src/main/fixtures/video/platform-sample.provenance.json	impharaon/alpha-platform	1	external-anchor	平台视频契约及真实媒体来源固定；与 producer 仓名/锁/原字节路径对应（#1775）。
-packages/ui-mac/src/shared/project-hidden-dir.ts	.code-puppy	1	migration-source	#1775 r11: existing legacy project directory identity moved to the shared authority; main migration and read-only identity consume the same constant.
 packages/ui-mac/resources/pinned-files.json	https://github.com/impharaon/alpha-code/releases/download/v0.2.8/LibreOffice_26.8.3_MacOS_aarch64.dmg	1	external-anchor	#1760 r2:已公开的 LibreOffice 原字节副本；仓库 URL 是固定发布外部锚点，不能改品牌词元
 packages/ui-mac/resources/pinned-files.json	https://github.com/impharaon/alpha-code/releases/download/v0.2.8/LibreOffice_26.8.3_Win_x86-64.msi	1	external-anchor	#1760 r2:已公开的 LibreOffice 原字节副本；仓库 URL 是固定发布外部锚点，不能改品牌词元
 packages/ui-mac/scripts/document-quality/SOURCES.md	/.cache/alpha-orch/2026-11-26/doc-pilot/harness/ /.cache/alpha-orch/2026-11-25/office-pilot/	1	historical	#1761 切片八:实测任务与评分材料的出处,记录 2026-11-25/26 两次 pilot 的本机证据目录(带日期的历史事实),不改

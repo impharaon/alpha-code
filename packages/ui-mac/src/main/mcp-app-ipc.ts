@@ -2,6 +2,7 @@ import { BrowserWindow, ipcMain, nativeTheme, type IpcMainInvokeEvent } from "el
 import type { McpViewOwner, McpViewReply, McpViewState } from "../shared/mcp-app"
 import { createMcpAppBridge, type McpAppServices } from "./mcp-app-bridge"
 import { createMcpAppHost, parseMcpViewAction, type McpAppCarrier } from "./mcp-app-host"
+import { nativeViewCoordinator, type NativeViewCoordinator } from "./native-view-coordinator"
 
 const PROTOCOL_VERSION = "2026-01-26"
 type Bridge = ReturnType<typeof createMcpAppBridge>
@@ -19,9 +20,11 @@ export function registerMcpViewIpc(deps: {
   verifiedOwner?: (owner: McpViewOwner) => boolean
   /** Engine-side closes: a closed connection or Location closes the views bound to it (§5.3). */
   onClosed?: (listener: (match: (owner: McpViewOwner) => boolean) => void) => void
+  /** 视图的占位矩形与应用自报尺寸都经协调器(design §4.3);测试可注入。 */
+  coordinator?: NativeViewCoordinator
 }) {
+  const coordinator = deps.coordinator ?? nativeViewCoordinator
   const owners = new Map<string, number>()
-  const bounds = new Map<string, { x: number; y: number; width: number; height: number }>()
   const bridges = new Map<string, Bridge>()
   const watched = new Set<number>()
   const host = createMcpAppHost(deps.carrier, (view: McpViewState) => {
@@ -29,7 +32,6 @@ export function registerMcpViewIpc(deps: {
     for (const win of BrowserWindow.getAllWindows()) if (win.webContents.id === id) win.webContents.send("mcp-view-changed", view)
     if (view.status === "closed") {
       owners.delete(view.viewId)
-      bounds.delete(view.viewId)
       bridges.delete(view.viewId)
     }
   })
@@ -47,6 +49,9 @@ export function registerMcpViewIpc(deps: {
       const resource = await deps.services.resource(action.owner, action.resourceUri).catch(() => undefined)
       if (!resource) return { ok: false, reason: "connection-closed" }
       const sender = event.sender
+      const win = BrowserWindow.fromWebContents(sender)
+      // 占位矩形只在该视图是当前目标时存在;不是目标 = 不可见 = 最大尺寸 0。
+      const rail = () => (win ? coordinator.targetBounds(win, "mcpView", viewId) : undefined)
       if (!watched.has(sender.id)) {
         watched.add(sender.id)
         // A closed or destroyed window takes its views, ports, resource maps and egress leases with it.
@@ -70,14 +75,13 @@ export function registerMcpViewIpc(deps: {
               protocolVersion: PROTOCOL_VERSION,
               hostInfo: { name: "Code Puppy", version: "1" },
               hostContext: () => {
-                const rail = bounds.get(viewId)
-                return { theme: nativeTheme.shouldUseDarkColors ? "dark" : "light", ...(rail ? { containerDimensions: { maxWidth: rail.width, maxHeight: rail.height } } : {}) }
+                const box = rail()
+                return { theme: nativeTheme.shouldUseDarkColors ? "dark" : "light", ...(box ? { containerDimensions: { maxWidth: box.width, maxHeight: box.height } } : {}) }
               },
-              maxSize: () => bounds.get(viewId) ?? { width: 0, height: 0 },
-              // The app may only shrink within the rail; the renderer stays the owner of the rail rectangle.
+              maxSize: () => rail() ?? { width: 0, height: 0 },
+              // The app may only shrink within the rail; the coordinator applies it only while this view is the visible target.
               resize: (size) => {
-                const rail = bounds.get(viewId)
-                if (rail) host.setBounds(viewId, { ...rail, width: size.width ?? rail.width, height: size.height ?? rail.height })
+                if (win) coordinator.guestResize(win, viewId, size)
               },
             },
           })
@@ -92,10 +96,6 @@ export function registerMcpViewIpc(deps: {
       return reply
     }
     if (owners.get(action.viewId) !== event.sender.id) return { ok: false, reason: "view-closed" }
-    if (action.action === "bounds") {
-      bounds.set(action.viewId, action.bounds)
-      return host.setBounds(action.viewId, action.bounds)
-    }
     if (action.action === "tool-update") {
       const state = host.stateOf(action.viewId)
       if (!state) return { ok: false, reason: "view-closed" }

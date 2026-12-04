@@ -1,0 +1,168 @@
+// `#1910` 2b:MCP 连接、登录(OAuth)与服务端要用户输入(elicitation)直接对原生 `@opencode/client/promise`。
+// 沿用 engine-adapter/opencode2 的 mcp-sign-in.ts、routes.ts authenticateMcp 与 v1-shapes.ts(I-01、U6、`#1724` H2):
+// 登录进行中经登记处让界面交回回调地址或取消;失败状态的 Code Puppy 登记码只用 schema 包的 `parseFailureCode` 读回。
+import type { FormInfo, McpServer } from "@opencode/client/promise"
+import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
+import type { ElicitationField, EngineApi, McpElicitationReply, McpElicitationRequest, McpSignIn, McpSignIns, McpStatus } from "../../shared/engine-types"
+
+const at = (directory?: string) => (directory ? { location: { directory } } : {})
+
+/** failed 的登记码进 `code`(定制中心据 `dependency_missing` 给「重新安装」);前缀从文本里去掉。认不出原样。 */
+export function mcpStatus(status: McpServer["status"]): McpStatus {
+  if (!("error" in status) || typeof status.error !== "string") return status
+  const parsed = parseFailureCode(status.error)
+  if (!parsed) return status
+  return { ...status, error: parsed.text, ...(status.status === "failed" ? { code: parsed.code } : {}) } as McpStatus
+}
+
+export const mcpStatusMap = (servers: readonly McpServer[]): Record<string, McpStatus> =>
+  Object.fromEntries(servers.map((server) => [server.name, mcpStatus(server.status)]))
+
+/** MCP 服务端要用户输入是一张 `metadata.kind === "mcp-elicitation"` 的表单。 */
+export function toMcpElicitation(form: FormInfo): McpElicitationRequest | undefined {
+  const metadata = form.metadata as { kind?: string; server?: unknown; message?: unknown } | undefined
+  if (metadata?.kind !== "mcp-elicitation") return undefined
+  return {
+    id: form.id,
+    sessionID: form.sessionID,
+    server: typeof metadata.server === "string" ? metadata.server : "",
+    title: form.title,
+    ...(typeof metadata.message === "string" ? { message: metadata.message } : {}),
+    fields: form.fields as readonly ElicitationField[],
+  }
+}
+
+/** 用户明确拒绝时告诉 MCP 服务端的理由(引擎把「带理由的取消」回成 decline,不带的回成 cancel)。 */
+export const ELICITATION_DECLINED = "The user declined the request."
+
+export async function replyElicitation(api: EngineApi, request: Pick<McpElicitationRequest, "id" | "sessionID">, reply: McpElicitationReply, directory?: string) {
+  const target = { sessionID: request.sessionID, formID: request.id }
+  // 不归会话的表单("global")按目录找。
+  const located = directory ? { headers: { "x-opencode-directory": encodeURIComponent(directory) } } : undefined
+  if (reply.action === "accept") await api.session.form.reply({ ...target, answer: reply.content }, located)
+  else if (reply.action === "decline") await api.session.form.cancel({ ...target, message: ELICITATION_DECLINED }, located)
+  else await api.session.form.cancel(target, located)
+}
+
+// ── 连接管理 ─────────────────────────────────────────────────────────────────────────────────────
+export function createMcpControl(api: EngineApi) {
+  return {
+    list: async (directory?: string) => mcpStatusMap((await api.mcp.list(at(directory))).data),
+    add: (directory: string | undefined, server: string, config: Parameters<EngineApi["experimental"]["mcp"]["add"]>[0]["config"]) =>
+      api.experimental.mcp.add({ ...at(directory), server, config }),
+    remove: (directory: string | undefined, server: string) => api.experimental.mcp.remove({ ...at(directory), server }),
+    connect: (directory: string | undefined, server: string) => api.experimental.mcp.connect({ ...at(directory), server }),
+    disconnect: (directory: string | undefined, server: string) => api.experimental.mcp.disconnect({ ...at(directory), server }),
+    /** 资源与模板(模板的 `uri` 是待填的 RFC 6570 模板)。 */
+    async resources(directory?: string) {
+      const catalog = (await api.mcp.resource.catalog(at(directory))).data
+      return Object.fromEntries([
+        ...catalog.resources.map((resource) => [`${resource.server}:${resource.uri}`, { ...resource, client: resource.server }] as const),
+        ...catalog.templates.map((template) => [`${template.server}:${template.uriTemplate}`, { ...template, uri: template.uriTemplate, client: template.server }] as const),
+      ])
+    },
+  }
+}
+
+// ── 进行中的登录 ─────────────────────────────────────────────────────────────────────────────────
+type Tracked = McpSignIn & { readonly complete: (url: string) => Promise<void>; readonly cancel: () => void }
+
+/** 一个窗口一份(登录对话框只有一个)。 */
+export function createMcpSignIns() {
+  const tracked = new Map<string, Tracked>()
+  const listeners = new Set<() => void>()
+  const changed = () => listeners.forEach((listener) => listener())
+  const registry: McpSignIns = {
+    list: () => [...tracked.values()].map(({ id, name, url, paste, expires }) => ({ id, name, url, paste, expires })),
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => void listeners.delete(listener)
+    },
+    async complete(id, url) {
+      const entry = tracked.get(id)
+      if (!entry) throw new Error("This sign-in has already ended")
+      await entry.complete(url)
+    },
+    cancel: (id) => tracked.get(id)?.cancel(),
+  }
+  function track(entry: Tracked) {
+    tracked.set(entry.id, entry)
+    changed()
+    return () => {
+      if (tracked.get(entry.id) === entry) tracked.delete(entry.id)
+      changed()
+    }
+  }
+  return { registry, track }
+}
+
+/** 轮询间隔(设计「MCP OAuth on 2.x」§4),固定常量。 */
+export const MCP_AUTH_POLL_MS = 1_000
+
+/**
+ * 「去授权」:找到这台 MCP 登记的 OAuth 集成、发起、交给系统浏览器、轮询到终态,再回这台 MCP 的状态。complete 之后引擎异步重连,
+ * 读到不是 pending 为止。取消要在调用方中止后也送得到引擎(否则引擎那边的尝试与回环监听要等到期才收)。
+ */
+export async function authenticateMcp(
+  api: EngineApi,
+  input: { name: string; directory?: string; signal?: AbortSignal; openLink: (url: string) => void; track: ReturnType<typeof createMcpSignIns>["track"] },
+): Promise<McpStatus> {
+  const { name, directory } = input
+  const signal = input.signal ?? new AbortController().signal
+  const integration = (await api.integration.list(at(directory))).data.find(
+    (item) => (item as { metadata?: { source?: string } }).metadata?.source === "mcp" && item.name === name,
+  )
+  if (!integration) throw Object.assign(new Error(`MCP integration not found: ${name}`), { name: "NotFoundError" })
+  const detail = await api.integration.get({ ...at(directory), integrationID: integration.id })
+  const method = detail.data.methods.find((item) => item.type === "oauth") as { type: "oauth"; id: string } | undefined
+  if (!method) throw new Error(`MCP ${name} has no OAuth method`)
+  const attempt = await api.integration.oauth.connect({ ...at(directory), integrationID: integration.id, methodID: method.id })
+  const target = { ...at(directory), integrationID: integration.id, attemptID: attempt.data.attemptID }
+  const cancelled = new AbortController()
+  const untrack = input.track({
+    id: attempt.data.attemptID,
+    name,
+    url: attempt.data.url,
+    paste: attempt.data.paste === true,
+    expires: attempt.data.time.expires,
+    complete: async (url) => void (await api.integration.oauth.complete({ ...target, code: url })),
+    cancel: () => cancelled.abort(),
+  })
+  input.openLink(attempt.data.url)
+  const stopped = () => cancelled.signal.aborted || signal.aborted
+  const poll = () =>
+    new Promise<void>((resolve) => {
+      if (stopped()) return resolve()
+      const stop = () => {
+        clearTimeout(timer)
+        cancelled.signal.removeEventListener("abort", stop)
+        signal.removeEventListener("abort", stop)
+        resolve()
+      }
+      const timer = setTimeout(stop, MCP_AUTH_POLL_MS)
+      cancelled.signal.addEventListener("abort", stop, { once: true })
+      signal.addEventListener("abort", stop, { once: true })
+    })
+  let outcome = "pending"
+  let settled = false
+  try {
+    while (outcome === "pending") {
+      await poll()
+      if (stopped()) {
+        signal.throwIfAborted()
+        return { status: "failed", error: "cancelled" } as McpStatus
+      }
+      outcome = (await api.integration.oauth.status(target)).data.status
+    }
+    settled = true
+  } finally {
+    if (!settled) await api.integration.oauth.cancel(target).catch(() => undefined)
+    untrack()
+  }
+  for (;;) {
+    if (outcome === "complete") await poll()
+    const server = (await api.mcp.list(at(directory))).data.find((item) => item.name === name)
+    if (outcome !== "complete" && server?.status.status === "disabled") return { status: "failed", error: outcome } as McpStatus
+    if (outcome !== "complete" || server?.status.status !== "pending") return server ? mcpStatus(server.status) : ({ status: "failed", error: outcome } as McpStatus)
+  }
+}

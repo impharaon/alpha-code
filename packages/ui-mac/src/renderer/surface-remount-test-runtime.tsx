@@ -34,7 +34,7 @@ import {
   useWslServers,
   type Platform,
 } from "@opencode-ai/app"
-import type { WslServersState } from "@opencode-ai/app/wsl/types"
+import type { WslServersState } from "../shared/wsl-types"
 import { RestoredMemoryRouter } from "./reload-place"
 import { createEffect, createMemo, createResource, createSignal, onCleanup, Show } from "solid-js"
 import { render } from "solid-js/web"

@@ -149,7 +149,6 @@ Object.defineProperty(window, "api", {
       nativeSources: async (_projectDir?: string) => ({ ok: true as const, rows: [] }),
       setNativeSourceState: async () => ({ ok: true as const }),
       advisoryActive: async () => ({ ids: [], fresh: true }),
-      migrateScan: async () => ({ enabled: false, inventory: { skills: [], mcp: [], plugins: [] } }),
       remoteCatalog: async () => ({ ok: false as const, reason: "not used by this case file" }),
       checkRuntime: async () => ({ ok: true as const }),
       installPackage: async (catalogId: string) => {
@@ -169,7 +168,6 @@ Object.defineProperty(window, "api", {
       onHubViewChanged: () => () => {},
       builtinRead: async () => ({ tools: [], agents: [], protection: { hard: [], codepuppyInjected: [] } }),
       curationBlob: async () => undefined,
-      migrateVerify: async () => ({ ok: true as const }),
     },
   },
 })

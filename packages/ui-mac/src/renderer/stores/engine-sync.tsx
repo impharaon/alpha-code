@@ -1,0 +1,351 @@
+// `#1910` 2b(ADR-056 决定 2、4):一个服务器一份的引擎同步 store —— 原生 `@opencode/client` 的引导读取 + 一条实时事件流
+// (services/engine-events.ts 投影)按目录归约成会话列表与状态、消息/分片、回合改动、待办、待审批/提问/MCP 输入、MCP 状态、
+// 路径与分支。取代冻结 app 的 `useServerSync`(global-sync + event-reducer),2d 才接线消费方。
+//
+// 不丢不重(审批与提问):事件流先订上再引导;引导期间经事件了结的 id 记作墓碑、新到的 id 记作「引导中新来的」,引导结果 =
+// 引擎列表去掉墓碑 ∪ 引导中新来的(按 id 去重)。断线重连(server.connected)对每个已开的目录重新引导。
+// 归约是对普通对象的就地修改(reduceDirectory),store 用 `produce` 包它;不依赖 effect,在 bun 的服务端 Solid 下也可测。
+import { createContext, onCleanup, useContext, type JSX } from "solid-js"
+import { createStore, produce, reconcile, type SetStoreFunction } from "solid-js/store"
+import type { EngineEvent, FileDiff, McpElicitationRequest, McpStatus, Message, Part, Path, PermissionRequest, Project, QuestionRequest, Session, SessionStatus, Todo, VcsInfo } from "../../shared/engine-types"
+import type { EngineClient } from "../services/engine-client"
+import { streamEngineEvents } from "../services/engine-events"
+import { createApprovalEngine, createReceiptLedger, toPermissionRequest, toQuestion } from "../services/engine-approvals"
+import { authenticateMcp, createMcpControl, createMcpSignIns, toMcpElicitation } from "../services/engine-mcp-signin"
+
+export type DirectoryState = {
+  status: "loading" | "ready" | "error"
+  path: Path | undefined
+  vcs: VcsInfo | undefined
+  session: Session[]
+  session_status: Record<string, SessionStatus>
+  session_error: Record<string, { name: string; data: { message: string } }>
+  session_diff: Record<string, FileDiff[]>
+  todo: Record<string, Todo[]>
+  permission: Record<string, PermissionRequest[]>
+  question: Record<string, QuestionRequest[]>
+  elicitation: Record<string, McpElicitationRequest[]>
+  mcp: Record<string, McpStatus>
+  message: Record<string, Message[]>
+  part: Record<string, Part[]>
+  /** 助手 / 命令 / 技能目录变了就加一(消费方据此重取)。 */
+  catalog: number
+}
+
+export const emptyDirectory = (): DirectoryState => ({
+  status: "loading",
+  path: undefined,
+  vcs: undefined,
+  session: [],
+  session_status: {},
+  session_error: {},
+  session_diff: {},
+  todo: {},
+  permission: {},
+  question: {},
+  elicitation: {},
+  mcp: {},
+  message: {},
+  part: {},
+  catalog: 0,
+})
+
+const byID = <T extends { id: string }>(a: T, b: T) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+function upsert<T extends { id: string }>(list: T[], item: T) {
+  const index = list.findIndex((entry) => entry.id === item.id)
+  if (index >= 0) list[index] = item
+  else list.splice(list.findIndex((entry) => entry.id > item.id) >>> 0, 0, item)
+}
+const drop = <T extends { id: string }>(record: Record<string, T[]>, key: string, id: string) => {
+  if (record[key]) record[key] = record[key]!.filter((entry) => entry.id !== id)
+}
+
+/** 一个事件归约进一个目录(就地修改)。 */
+export function reduceDirectory(state: DirectoryState, event: EngineEvent) {
+  switch (event.type) {
+    case "session.created":
+    case "session.updated": {
+      const info = event.properties.info
+      if (info.time.archived) state.session = state.session.filter((item) => item.id !== info.id)
+      else upsert(state.session, info)
+      return
+    }
+    case "session.deleted": {
+      const id = event.properties.sessionID
+      state.session = state.session.filter((item) => item.id !== id)
+      for (const message of state.message[id] ?? []) delete state.part[message.id]
+      for (const key of ["message", "session_status", "session_error", "session_diff", "todo", "permission", "question", "elicitation"] as const) delete state[key][id]
+      return
+    }
+    case "session.usage.updated": {
+      const session = state.session.find((item) => item.id === event.properties.sessionID)
+      if (session) Object.assign(session, { cost: event.properties.cost ?? session.cost, tokens: event.properties.tokens ?? session.tokens })
+      return
+    }
+    case "session.status":
+      state.session_status[event.properties.sessionID] = event.properties.status
+      return
+    case "session.idle":
+      state.session_status[event.properties.sessionID] = { type: "idle" }
+      return
+    case "session.error":
+      state.session_error[event.properties.sessionID] = event.properties.error
+      return
+    case "session.diff":
+      state.session_diff[event.properties.sessionID] = event.properties.diff
+      return
+    case "todo.updated":
+      state.todo[event.properties.sessionID] = event.properties.todos
+      return
+    case "message.updated":
+      upsert((state.message[event.properties.info.sessionID] ??= []), event.properties.info)
+      return
+    case "message.removed":
+      drop(state.message, event.properties.sessionID, event.properties.messageID)
+      delete state.part[event.properties.messageID]
+      return
+    case "message.part.updated":
+      upsert((state.part[event.properties.part.messageID] ??= []), event.properties.part)
+      return
+    case "message.part.delta": {
+      const part = state.part[event.properties.messageID]?.find((item) => item.id === event.properties.partID)
+      if (part && (part.type === "text" || part.type === "reasoning")) part.text += event.properties.delta
+      return
+    }
+    case "permission.asked":
+      upsert((state.permission[event.properties.sessionID] ??= []), event.properties)
+      return
+    case "permission.replied":
+      drop(state.permission, event.properties.sessionID, event.properties.requestID)
+      return
+    case "question.asked":
+      upsert((state.question[event.properties.sessionID] ??= []), event.properties)
+      return
+    case "question.replied":
+    case "question.rejected":
+      drop(state.question, event.properties.sessionID, event.properties.requestID)
+      return
+    case "elicitation.asked":
+      upsert((state.elicitation[event.properties.sessionID] ??= []), { ...event.properties })
+      return
+    case "elicitation.settled":
+      drop(state.elicitation, event.properties.sessionID, event.properties.requestID)
+      return
+    case "catalog.updated":
+      state.catalog++
+      return
+  }
+}
+
+const SETTLES: Partial<Record<EngineEvent["type"], true>> = { "permission.replied": true, "question.replied": true, "question.rejected": true, "elicitation.settled": true }
+const ASKS: Partial<Record<EngineEvent["type"], true>> = { "permission.asked": true, "question.asked": true, "elicitation.asked": true }
+const group = <T extends { id: string; sessionID: string }>(items: readonly T[]) =>
+  items.reduce<Record<string, T[]>>((all, item) => ((all[item.sessionID] ??= []).push(item), all), {})
+
+type Child = {
+  state: DirectoryState
+  setState: SetStoreFunction<DirectoryState>
+  loaded: Set<string>
+  settled: Set<string>
+  asked: Map<string, { sessionID: string; id: string }>
+  booting?: Promise<void>
+  /** 每次引导加一;被更新的引导顶替的那次丢掉自己的快照。 */
+  generation: number
+  /** 引导期间到达的事件按到达顺序暂存,快照落下后立刻重放,免得旧快照盖掉新事件。 */
+  buffer?: EngineEvent[]
+}
+export type EngineSyncListener = (directory: string, event: EngineEvent) => void
+
+const isNotFound = (error: unknown) => /NotFound/.test((error as { name?: string; _tag?: string })?._tag ?? (error as Error)?.name ?? "")
+
+export type EngineSync = ReturnType<typeof createEngineSync>
+
+export function createEngineSync(input: { client: EngineClient; openLink?: (url: string) => void }) {
+  const { client } = input
+  const api = client.api
+  const ledger = createReceiptLedger(createApprovalEngine(api))
+  const mcpControl = createMcpControl(api)
+  const signIns = createMcpSignIns()
+  const children = new Map<string, Child>()
+  const listeners = new Set<EngineSyncListener>()
+  const [global, setGlobal] = createStore({ connected: false, projects: [] as Project[], sessionNotFound: undefined as { directory: string; sessionID: string } | undefined })
+
+  function child(directory: string) {
+    const existing = children.get(directory)
+    if (existing) return existing
+    const [state, setState] = createStore(emptyDirectory())
+    const created: Child = { state, setState, loaded: new Set(), settled: new Set(), asked: new Map(), generation: 0 }
+    children.set(directory, created)
+    void bootstrap(directory)
+    return created
+  }
+
+  async function bootstrap(directory: string) {
+    const target = children.get(directory)
+    if (!target) return
+    const generation = ++target.generation
+    target.buffer ??= []
+    target.settled = new Set()
+    target.asked = new Map()
+    const at = { location: { directory } }
+    const run = (async () => {
+      const [path, sessions, active, permissions, forms, mcp, vcs] = await Promise.allSettled([
+        client.path(directory),
+        client.session.list({ directory, roots: true }),
+        client.session.active(),
+        api.permission.request.list(at).then((result) => result.data.map(toPermissionRequest)),
+        api.form.list(at).then((result) => result.data),
+        mcpControl.list(directory),
+        client.vcs.get(directory),
+      ])
+      const fresh = <T extends { id: string; sessionID: string }>(listed: readonly T[], live: readonly T[]) =>
+        group([...new Map([...listed, ...live].filter((item) => !target.settled.has(item.id)).map((item) => [item.id, item])).values()])
+      const live = <T,>(list: Record<string, T[]>) => Object.values(list).flat().filter((item) => target.asked.has((item as { id: string }).id))
+      if (generation !== target.generation) return
+      target.setState(
+        produce((draft) => {
+          if (path.status === "fulfilled") draft.path = path.value
+          if (vcs.status === "fulfilled") draft.vcs = vcs.value
+          if (mcp.status === "fulfilled") draft.mcp = mcp.value
+          if (sessions.status === "fulfilled") draft.session = [...sessions.value].sort(byID)
+          if (active.status === "fulfilled") {
+            const busy = new Set(active.value)
+            for (const id of Object.keys(draft.session_status)) if (!busy.has(id) && draft.session_status[id]!.type !== "idle") draft.session_status[id] = { type: "idle" }
+            for (const id of busy) draft.session_status[id] = { type: "busy" }
+          }
+          if (permissions.status === "fulfilled") draft.permission = fresh(permissions.value, live(draft.permission))
+          if (forms.status === "fulfilled") {
+            draft.question = fresh(forms.value.flatMap((form) => toQuestion(form) ?? []), live(draft.question))
+            draft.elicitation = fresh(forms.value.flatMap((form) => toMcpElicitation(form) ?? []), live(draft.elicitation))
+          }
+          draft.status = sessions.status === "fulfilled" ? "ready" : "error"
+        }),
+      )
+      replay(directory, target)
+      for (const failed of [path, sessions, active, permissions, forms, mcp, vcs]) if (failed.status === "rejected") console.error("[engine] bootstrap read failed", directory, failed.reason)
+      await Promise.all([...target.loaded].map((sessionID) => syncSession(directory, sessionID).catch((error) => console.error("[engine] session reload failed", sessionID, error))))
+    })()
+    target.booting = run
+    await run.finally(() => {
+      if (target.booting === run) target.booting = undefined
+      // 引导中途抛错也不能把事件永远压在缓冲里。
+      if (generation === target.generation && target.buffer) replay(directory, target)
+    })
+  }
+
+  /** 打开一个会话:读消息(收件箱、回合改动一起)与会话信息;不在了记 sessionNotFound。 */
+  async function syncSession(directory: string, sessionID: string, limit = 80) {
+    const target = child(directory)
+    target.loaded.add(sessionID)
+    try {
+      const [info, page] = await Promise.all([client.session.get(sessionID), client.session.messages(sessionID, { limit })])
+      target.setState(
+        produce((draft) => {
+          upsert(draft.session, info)
+          for (const message of draft.message[sessionID] ?? []) delete draft.part[message.id]
+          draft.message[sessionID] = page.messages.map((item) => item.info)
+          for (const item of page.messages) draft.part[item.info.id] = item.parts
+          if (page.diff) draft.session_diff[sessionID] = page.diff
+        }),
+      )
+    } catch (error) {
+      if (!isNotFound(error)) throw error
+      target.loaded.delete(sessionID)
+      setGlobal("sessionNotFound", { directory, sessionID })
+    }
+  }
+
+  /** 快照落下之后按到达顺序重放引导期间的事件,然后回到直接归约。 */
+  function replay(directory: string, target: Child) {
+    const pending = target.buffer ?? []
+    target.buffer = undefined
+    for (const event of pending) reduceInto(directory, target, event)
+  }
+
+  function reduceInto(directory: string, target: Child, event: EngineEvent) {
+    target.setState(produce((draft) => reduceDirectory(draft, event)))
+    if (event.type === "server.instance.disposed") void bootstrap(directory)
+    if (event.type === "mcp.status.changed") void mcpControl.list(directory).then((mcp) => target.setState("mcp", reconcile(mcp)), () => {})
+    if (event.type === "vcs.branch.updated") void client.vcs.get(directory).then((vcs) => target.setState("vcs", vcs), () => {})
+  }
+
+  function apply(directory: string, event: EngineEvent) {
+    if (event.type === "server.connected") {
+      setGlobal("connected", true)
+      void refreshProjects()
+      for (const known of children.keys()) void bootstrap(known)
+    } else if (event.type === "project.updated") {
+      setGlobal("projects", produce((list: Project[]) => upsert(list, event.properties)))
+    }
+    const target = children.get(directory)
+    if (target) {
+      const id = (event.properties as { requestID?: string; id?: string }).requestID ?? (event.properties as { id?: string }).id
+      if (SETTLES[event.type] && id) target.settled.add(id)
+      if (ASKS[event.type] && id) target.asked.set(id, { id, sessionID: (event.properties as { sessionID: string }).sessionID })
+      if (target.buffer) target.buffer.push(event)
+      else reduceInto(directory, target, event)
+    }
+    for (const listener of listeners) listener(directory, event)
+  }
+
+  async function refreshProjects() {
+    setGlobal("projects", reconcile(await client.project.list().catch(() => global.projects)))
+  }
+
+  let controller: AbortController | undefined
+  /** 订事件流;断了按 1s → 10s 退避重订。重订的 server.connected 触发全部目录重新引导。 */
+  function start() {
+    if (controller) return
+    const own = (controller = new AbortController())
+    void (async () => {
+      for (let delay = 1_000; !own.signal.aborted; delay = Math.min(delay * 2, 10_000)) {
+        await streamEngineEvents(api, apply, { signal: own.signal, internalDirectories: client.internalDirectories }).catch((error) => console.error("[engine] event stream failed", error))
+        setGlobal("connected", false)
+        if (!own.signal.aborted) await new Promise((resolve) => setTimeout(resolve, delay))
+      }
+    })()
+  }
+
+  return {
+    client,
+    ledger,
+    mcp: {
+      ...mcpControl,
+      signIns: signIns.registry,
+      authenticate: (directory: string | undefined, name: string, signal?: AbortSignal) =>
+        authenticateMcp(api, { name, directory, signal, openLink: input.openLink ?? (() => {}), track: signIns.track }),
+    },
+    global,
+    start,
+    dispose: () => (controller?.abort(), (controller = undefined)),
+    on(listener: EngineSyncListener) {
+      listeners.add(listener)
+      return () => void listeners.delete(listener)
+    },
+    /** 一个目录的 store(第一次打开时引导)。 */
+    directory(directory: string) {
+      const target = child(directory)
+      return { state: target.state, ready: () => target.booting ?? Promise.resolve(), refresh: () => bootstrap(directory) }
+    },
+    session: { sync: syncSession },
+    refreshProjects,
+    clearSessionNotFound: () => setGlobal("sessionNotFound", undefined),
+    /** 测试与无事件流的场合:把一帧直接归约进来。 */
+    apply,
+  }
+}
+
+const EngineSyncContext = createContext<EngineSync>()
+
+/** 服务器级同步的提供者:client 换了(切服务器)就整份换掉,旧的停流。 */
+export function EngineSyncProvider(props: { sync: EngineSync; children: JSX.Element }) {
+  props.sync.start()
+  onCleanup(() => props.sync.dispose())
+  return <EngineSyncContext.Provider value={props.sync}>{props.children}</EngineSyncContext.Provider>
+}
+
+export function useServerSync(): EngineSync {
+  const value = useContext(EngineSyncContext)
+  if (!value) throw new Error("useServerSync() must be used inside <EngineSyncProvider>")
+  return value
+}

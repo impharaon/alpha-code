@@ -14,7 +14,6 @@
 // 判据本身在 `src/main/codepuppy-names-export.test.ts`(随 ui-mac 全量门跑)。
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { VISION_MARKER } from "../../ext/src/cloud-vision-hooks"
 import { TOOL_TEXT } from "../../ext/src/context-injection"
 import { effectiveName, normalizedName } from "../../core/src/tool/runtime"
 import { ToolClass } from "../../schema/src/codepuppy-tool-policy"
@@ -23,8 +22,6 @@ import { CLOUD_NATIVE_TOOLS, isCloudNativeTool } from "../../schema/src/codepupp
 import { CODEPUPPY_AGENT_TEXT } from "../src/main/codepuppy-agents"
 import catalog from "../src/main/codepuppy-models.json"
 import { CLOUD_MCP_TOOLS } from "../src/main/fixtures/cloud-mcp-tools"
-import { PROVIDER_KEYCHAIN_MARKER } from "../src/main/engine-config-truth"
-import { FACTORY_SKILL_NAMES } from "../src/main/naming-migration-map"
 import { CODEPUPPY_OFFICE_CONNECTORS } from "../src/shared/office-advisories"
 
 export type CodepuppyNames = {
@@ -74,15 +71,6 @@ export function exportCodepuppyNames(): CodepuppyNames {
     // 原生云工具已在 TOOL_TEXT 里(`cloud_*`);桌面不再产生 `<云 server>_<动作>` 这一族函数名。
     modelFunctionNames: [...Object.keys(TOOL_TEXT), ...officeFunctions],
   }
-}
-
-/**
- * 持久化取值(#1569 方案 R8):写进用户盘 / 设置 / 会话库、升级后还要从那里读回来的名字。
- * 原则:#1570 改了值的,由升级迁移(src/main/naming-migration-map.ts)把旧值映射过来;不该改值的保留旧值,
- * 并在旧名例外登记表里登记。防漏判据在 src/main/naming-migration-wiring.test.ts。
- */
-export function exportCodepuppyPersistedValues(): string[] {
-  return [PROVIDER_KEYCHAIN_MARKER, ...Object.keys(CODEPUPPY_AGENT_TEXT), ...FACTORY_SKILL_NAMES.map(pair => pair[1]), catalog.platformProvider.id, VISION_MARKER]
 }
 
 /** 违例清单;空 = 三条全部成立。每条点名层与名字。 */

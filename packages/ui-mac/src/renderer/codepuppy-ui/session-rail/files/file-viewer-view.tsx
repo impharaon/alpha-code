@@ -28,7 +28,7 @@ import { parseMarkdownModel } from "../../artifact-workbench/renderers/markdown-
 import { extensionOf } from "../../artifact-workbench/renderers/registry"
 import { HTML_PREVIEW_MAX_BLOCKED_ENTRIES } from "../../../../shared/html-preview"
 import type { RailPreviewBounds } from "../../../../shared/file-viewer"
-import { modalPresent, subscribeModalPresence } from "../../modal-presence"
+import type { NativeViewClaim } from "../../../stores/native-view"
 import type { FileViewerOverlayIO } from "./file-viewer-io"
 import type { FileViewerState, ViewerFilePhase } from "./file-viewer-state"
 
@@ -389,6 +389,7 @@ function OverlayRegion(props: {
     const path = props.state.current()?.path
     if (!path || !region) return
     let previewId: string | undefined
+    let slot: NativeViewClaim | undefined
     let disposed = false
 
     void props.overlayIO.open(path, props.phase.overlay, boundsOf()).then((result) => {
@@ -402,19 +403,13 @@ function OverlayRegion(props: {
         return
       }
       previewId = result.previewId
-      // 开的时候可能已经有强模态在场(例如审批弹窗挂着时用户切到了另一份 pdf)——
-      // 只在那一刻才发,免得把「让位」这条通道稀释成每次打开都响一声。
-      if (modalPresent()) props.overlayIO.setVisible(previewId, false)
-    })
-
-    // 强模态在场 ⇒ 藏起来;模态关闭 ⇒ 恢复。叠放层活在原生层级上,DOM 的 z-index/inert
-    // 对它无效,这是唯一能让它给弹窗让位的接缝(main 侧执行面 = setRailPreviewVisible)。
-    const offModal = subscribeModalPresence((present) => {
-      if (previewId) props.overlayIO.setVisible(previewId, !present)
+      // 叠放层活在原生层级上,DOM 的 z-index/inert 对它无效:强模态、切模块时的让位由窗口级放置源
+      // (stores/native-view)统一并入,这里只认领位置并跟随占位矩形。
+      slot = props.overlayIO.claim(previewId, boundsOf())
     })
 
     const push = () => {
-      if (previewId) props.overlayIO.setBounds(previewId, boundsOf())
+      slot?.update(boundsOf())
     }
     const observer = new ResizeObserver(push)
     observer.observe(region)
@@ -439,10 +434,11 @@ function OverlayRegion(props: {
     onCleanup(() => {
       disposed = true
       clearInterval(poll)
-      offModal()
       offClosed()
       observer.disconnect()
       window.removeEventListener("resize", push)
+      slot?.release()
+      slot = undefined
       if (previewId) props.overlayIO.close(previewId)
       previewId = undefined
     })

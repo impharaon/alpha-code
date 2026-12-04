@@ -88,3 +88,4 @@ packages/ui-mac/src/renderer/sidebar/codepuppy-sidebar.tsx	onClick	reference ope
 packages/ui-mac/src/renderer/sidebar/codepuppy-sidebar.tsx	onClick	reference openProject	2	reference:R1
 packages/ui-mac/src/renderer/sidebar/route.ts	newSessionHref	hrefFor.directorySession	1	consume:user-consume
 packages/ui-mac/src/renderer/sidebar/route.ts	homeHref	hrefFor.home	1	consume:user-consume
+packages/ui-mac/src/renderer/stores/tabs.tsx	createTabsState	promoteDraft	1	consume:user-consume

@@ -8,11 +8,11 @@
 
 import { describe, expect, test } from "bun:test"
 import { UPDATER_STATUS_SURFACE, updaterSurfaceFor, updaterSurfaceParams } from "./updater-state-surface"
-import type { UpdaterState } from "@opencode-ai/app/updater"
+import type { UpdaterState } from "../../shared/updater-types"
 import { dict as en } from "../i18n/en"
 import { dict as zh } from "../i18n/zh"
 
-/** 独立字面量:@opencode-ai/app/updater 的 UpdaterState.status 全体成员,手抄,不导入推导。 */
+/** 独立字面量:shared/updater-types 的 UpdaterState.status 全体成员,手抄,不导入推导。 */
 const ALL_STATUSES = [
   "disabled",
   "idle",

@@ -98,13 +98,11 @@ describe("AC8 附件代码里没有隐藏目录名 / 附件目录的字面量", 
 })
 
 // #1569 AC7:项目隐藏目录名只来自常量 PROJECT_HIDDEN_DIR(值 `.codepuppy`)—— 全部第一方源码(非注释行)里不写隐藏目录名,
-// 新旧两种写法都不许;只有常量文件与识别旧名的迁移代码例外。
+// 新旧两种写法都不许;只有常量文件例外。
 describe("#1569 AC7 第一方源码里没有项目隐藏目录名的字面量", () => {
   const ANY_HIDDEN = /(^|[^A-Za-z0-9.-])\.code-?puppy(?![A-Za-z0-9_.-])/
   const ALLOWED = new Set([
     "packages/ui-mac/src/shared/project-hidden-dir.ts",
-    "packages/ui-mac/src/main/naming-migration-map.ts",
-    "packages/ui-mac/src/main/project-hidden-dir-migration.ts",
     "packages/ext/src/project-config.ts",
   ])
   const listed = Bun.spawnSync(["git", "ls-files", "packages/ui-mac/src", "packages/ext/src", "packages/codepuppy-contracts-consumer/src"], { cwd: REPO })

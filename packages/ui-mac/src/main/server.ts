@@ -19,7 +19,7 @@ import { packageManagerHelperPath } from "./package-manager-helper"
 import type { HomebrewInstallation } from "./homebrew-installation"
 import { readHomebrewInstallations, homebrewFenceLocations } from "./homebrew-installation"
 import { engineAuthorization } from "./engine-authorization"
-import { toV1PermissionRequest } from "../engine-adapter/opencode2/v1-shapes"
+import { toPermissionRequest } from "../shared/engine-types"
 import type { WriteScopeOutcome, WriteScopeRequest, WriteScopeReply } from "./codepuppy-sidecar-messages"
 import { parsePackageManagerEnvironmentRequest, type PackageManagerEnvironmentReply } from "../shared/package-manager-environment"
 import { publishVideoEnvironment } from "./codepuppy-video-environment"
@@ -168,7 +168,7 @@ export async function refreshSidecarProxyEnvironment() {
 }
 
 export type SidecarListener = {
-  permissionRequest(sessionID: string, requestID: string): Promise<ReturnType<typeof toV1PermissionRequest> | undefined>
+  permissionRequest(sessionID: string, requestID: string): Promise<ReturnType<typeof toPermissionRequest> | undefined>
   readWriteScope(request: Pick<WriteScopeRequest, "access" | "targets">): Promise<WriteScopeReply["result"]>
   projectConfigView: (directory: string) => Promise<ProjectConfigView | undefined>
   stop: () => Promise<void>
@@ -1473,7 +1473,7 @@ export async function spawnLocalServer(
         const response = await fetch(`http://${hostname}:${port}/api/session/${encodeURIComponent(sessionID)}/permission/${encodeURIComponent(requestID)}`, { headers: { authorization: engineAuthorization(password) } })
         if (response.status === 404) return
         if (!response.ok) throw new Error("permission request unavailable")
-        return toV1PermissionRequest((await response.json()).data)
+        return toPermissionRequest((await response.json()).data)
       },
       readWriteScope,
       kill: () => {

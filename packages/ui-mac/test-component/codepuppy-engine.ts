@@ -35,11 +35,17 @@ import { sidecarNativeSources } from "../src/main/sidecar-native-sources"
 import { installEngineBuildRewrites } from "./engine-build-rewrites"
 
 const mcpLedgerRoots = new Set<string>()
-afterAll(async () => {
+const closeMcpLedgers = async () => {
   if (!mcpLedgerRoots.size) return
   await closePackagesStore()
   for (const root of mcpLedgerRoots) await packageStoreFixture(root).close()
-})
+}
+// 本模块也被普通 `bun` 子进程加载(fork 出的引擎夹具,不在 `bun test` 里);那里 afterAll 会抛,改在进程退出前收尾。
+try {
+  afterAll(closeMcpLedgers)
+} catch {
+  process.once("beforeExit", () => void closeMcpLedgers())
+}
 
 installEngineBuildRewrites()
 

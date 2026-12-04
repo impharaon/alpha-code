@@ -17,7 +17,7 @@ import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test"
 import presetSolid from "babel-preset-solid"
-import type { UpdaterState } from "@opencode-ai/app/updater"
+import type { UpdaterState } from "../src/shared/updater-types"
 import type { CodePuppyProject, CodePuppyProjectsApi } from "../src/renderer/sidebar/use-projects"
 
 GlobalRegistrator.register()

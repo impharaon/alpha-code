@@ -166,7 +166,6 @@ Object.defineProperty(window, "api", {
       savePackageSecrets: async (intent: { packageId: string; secrets: Record<string, string> }) => { calls.packageSecrets.push(intent); if (secretFailure) return { ok: false, reason: secretFailure }; packageAuthorizationItems = packageAuthorizationItems.map((item) => ({ ...item as object, saved: true })); return { ok: true } },
       uninstallPackage: async (packageId: string) => { calls.packageRemove.push(packageId); await removalPending; installedPackages = installedPackages.filter((pack) => pack.packageId !== packageId); receipts = []; hubRows = []; mcpStates = {}; return { ok: true, packageId, removed: [], retained: [] } },
       advisoryActive: async () => ({ ids: [], fresh: true }),
-      migrateScan: async () => ({ enabled: false, inventory: { skills: [], mcp: [], plugins: [] } }),
       remoteCatalog: async () => remoteCatalog,
       checkRuntime: async () => ({ ok: true as const }),
       installCatalog: async (intent: Record<string, unknown>) => {
@@ -198,7 +197,6 @@ Object.defineProperty(window, "api", {
         return { ok: true as const }
       },
       curationBlob: async () => undefined,
-      migrateVerify: async () => ({ ok: true as const }),
     },
   },
 })

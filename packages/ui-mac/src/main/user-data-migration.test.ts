@@ -9,8 +9,6 @@ import { migrationDirectory, migrationMarker, readMigrationRecord, writeMigratio
 import { writeMcpSecretVersioned, gcMcpSecretVersionsLocked, newMcpSecretVersionId } from "./codepuppy-mcp-secrets"
 import { credentialLayout, readCredentialTable } from "./codepuppy-secret-files"
 import { readInstalledPluginSettings, validInstalledPluginSettings } from "../shared/installed-plugin-settings"
-import { createMigrationFs } from "./naming-migration-fs"
-import { openJournal } from "./naming-migration-journal"
 
 const roots: string[] = []
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })))
@@ -74,7 +72,7 @@ test("used target wins; unfinished legacy naming journal is archived and never p
   const input = fixture()
   put(join(input.legacyUserData, "codepuppy-auth.json"), "opaque encrypted sentinel")
   const journal = join(input.legacyUserData, "codepuppy-naming-migration/journal.json")
-  openJournal(createMigrationFs({ trees: [input.legacyUserData], files: [], prefixes: [] }), journal, { v: 1, runId: "fixture", environment: "dev", status: "running", steps: [] }, {})
+  put(journal, JSON.stringify({ v: 1, runId: "fixture", environment: "dev", status: "running", steps: [] }))
   const migration = prepareUserDataMigration(input)
   expect(existsSync(join(input.userData, "codepuppy-naming-migration/journal.json"))).toBe(false)
   expect(JSON.parse(readFileSync(journal, "utf8")).status).toBe("running")

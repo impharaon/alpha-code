@@ -128,7 +128,7 @@ describe("AC4③ 扩展拿不到 preload bridge / 不可注入 renderer JS(装�
   test("preload 只 import electron 与类型;单一 exposeInMainWorld;governance 面只透传 projectDir", () => {
     const preload = read("preload/index.ts")
     const specifiers = [...preload.matchAll(/from "([^"]+)"/g)].map((m) => m[1]!)
-    expect(specifiers.every((s) => s === "electron" || s === "./types" || s === "@opencode-ai/app/updater")).toBe(true)
+    expect(specifiers.every((s) => s === "electron" || s === "./types" || s === "../shared/updater-types")).toBe(true)
     expect(preload.match(/exposeInMainWorld/g)).toHaveLength(1)
     expect(preload).toContain('contextBridge.exposeInMainWorld("api", api)')
     // 本切片新通道的只读面:一条 invoke、零 send、零写通道姊妹(源级)。

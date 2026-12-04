@@ -200,7 +200,12 @@ describe("审批决定提交入口:单一引用面白名单棘轮(#619 R3 Blocke
    *     `api.permission.reply`:目标请求一次,「本次会话内允许」时再给已被新规则覆盖的同会话待审请求各回 `once`)。
    *     它和 5) 的 server-compat 同一种角色:不是新的决定面(没有呈现面、不读请求给人看),是冻结界面所有提交入口
    *     在 2.x 引擎上的**唯一**物理出口;调用方只有适配器自己的路由(index.ts 建、routes.ts 用)。登记时按本棘轮的
-   *     归一化把 codepuppy-app/src 与 ui-mac/src 的同一 token 引用面逐个核过:除本条外就是上面六条,没有别的新提交方。 */
+   *     归一化把 codepuppy-app/src 与 ui-mac/src 的同一 token 引用面逐个核过:除本条外就是上面六条,没有别的新提交方。
+   *
+   *  7) 新增 `packages/ui-mac/src/renderer/services/engine-approvals.ts`(`permission.reply`,`#1910` 2b,ADR-056 决定 2):
+   *     6) 的审批端口在 Code Puppy 自有 services 层的替身 —— 同一份回执合同(回复前重读比指纹、了结集合取自
+   *     `permission.replied`、幂等重放、陈旧 409),直接对原生 `@opencode/client` 回复。2e 删 `engine-adapter/` 时
+   *     6) 那条 `engine-adapter/opencode2/approvals.ts` 随之从本清单移除,只留这一条。 */
   const SANCTIONED_ENTRY_HOLDERS = [
     // #1652 / #1724(I-11):turning a managed connector off rejects only its own pending approvals, and only main's
     // convergeManagedMcp does it (the Hub's renderer entry was retired); no grant is permitted.
@@ -211,6 +216,7 @@ describe("审批决定提交入口:单一引用面白名单棘轮(#619 R3 Blocke
     { file: "packages/codepuppy-app/src/utils/server-compat.ts", token: "permission.reply" },
     { file: "packages/codepuppy-app/src/utils/server-compat.ts", token: "permission.respond" },
     { file: "packages/ui-mac/src/engine-adapter/opencode2/approvals.ts", token: "permission.reply" },
+    { file: "packages/ui-mac/src/renderer/services/engine-approvals.ts", token: "permission.reply" },
   ] as const
 
   const sanctionedEntry = (file: string, token: string, source: string) =>

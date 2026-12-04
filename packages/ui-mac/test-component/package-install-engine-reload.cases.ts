@@ -353,7 +353,6 @@ const extBridge: Record<string, unknown> = {
   factorySkillIds: () => call("ext-factory-skill-ids"),
   sessionGrants: () => call("ext-session-grants"),
   advisoryActive: () => call("ext-advisory-active"),
-  migrateScan: () => call("ext-migrate-scan"),
   checkRuntime: (tool: unknown) => call("ext-check-runtime", tool),
   curationBlob: async () => undefined,
   browseSeed: async () => ({ entries: [] }),

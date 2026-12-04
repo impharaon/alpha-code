@@ -131,30 +131,22 @@ describe("I1 — keychain unavailable ⇒ refuse, never plaintext", () => {
   })
 })
 
-describe("#1571 probeByokVaultDecryption — 改名后自检,与 load() 同一判据", () => {
-  test("absent:没有密钥库", () => {
-    expect(store.probeByokVaultDecryption(userData)).toBe("absent")
-  })
-
-  test("decrypted:密文解得开,且同一份库 load() 读得出", () => {
+describe("stored BYOK vault — what load() restores", () => {
+  test("密文解得开 ⇒ load() 读得出", () => {
     expect(store.setByokKey("deepseek", SECRET).ok).toBe(true)
-    expect(store.probeByokVaultDecryption(userData)).toBe("decrypted")
     store.initByokKeys(userData)
     expect(store.getByokKey("deepseek")).toBe(SECRET)
   })
 
-  test("unencrypted:plain 旧库只认出、不读", () => {
+  test("plain 旧库不读", () => {
     fs.writeFileSync(vaultPath(), JSON.stringify({ v: 1, plain: JSON.stringify({ deepseek: SECRET }) }))
-    expect(store.probeByokVaultDecryption(userData)).toBe("unencrypted")
+    store.initByokKeys(userData)
+    expect(store.getByokKey("deepseek")).toBeUndefined()
   })
 
-  test("failed:safeStorage 不可用,或解密抛错;两种情况 load() 都读不出", () => {
+  test("解密抛错 ⇒ load() 读不出", () => {
     expect(store.setByokKey("deepseek", SECRET).ok).toBe(true)
-    encryptionAvailable = false
-    expect(store.probeByokVaultDecryption(userData)).toBe("failed")
-    encryptionAvailable = true
     decryptFails = true
-    expect(store.probeByokVaultDecryption(userData)).toBe("failed")
     store.initByokKeys(userData)
     expect(store.getByokKey("deepseek")).toBeUndefined()
     // 明文不进日志

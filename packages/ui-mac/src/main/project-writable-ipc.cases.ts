@@ -35,7 +35,7 @@ mockElectron(() => ({
   BrowserWindow: class {},
   dialog: { showOpenDialog: async () => ({ canceled: selected.length === 0, filePaths: selected }) },
 }))
-mock.module("./windows", () => ({ createMainWindow: () => {}, getPinchZoomEnabled: () => false, setPinchZoomEnabled: () => {}, setTitlebar: () => {}, updateTitlebar: () => {} }))
+mock.module("./windows", () => ({ createMainWindow: () => {}, getPinchZoomEnabled: () => false, setPinchZoomEnabled: () => {}, setTitlebar: () => {}, updateTitlebar: () => {}, updateZoom: () => {} }))
 mock.module("./store", () => ({ getStore: () => ({ get: () => null, set: () => {}, delete: () => {}, clear: () => {} }) }))
 mock.module("./logging", () => ({ getLogger: () => ({ log: (line: unknown) => { logs.push(String(line)) }, warn: () => {}, error: () => {} }), write: () => {}, rotateServerLogs: () => {} }))
 mock.module("./codepuppy-keychain-backend", () => ({ keychainBackend: () => ({ isEncryptionAvailable: () => true, encryptString: (value: string) => Buffer.from(value), decryptString: (value: Buffer) => value.toString() }) }))

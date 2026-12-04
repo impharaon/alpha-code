@@ -30,7 +30,7 @@ import * as path from "node:path"
 import type { CodePuppyCredentialEntry } from "@opencode/util/codepuppy-credentials"
 import { BYOK_ADAPTERS } from "./byok-adapters"
 import { USER_DATA_LAYOUT, layoutPaths } from "./user-data-layout"
-import { LEGACY_USER_DATA } from "./naming-migration-map"
+import { LEGACY_USER_DATA } from "./legacy-data-names"
 
 
 /** Every env var main materializes into the file channel: platform + all catalog BYOK keys.

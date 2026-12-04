@@ -38,14 +38,13 @@ review_after: 2026-10-14
 > 义务;而「来源是用户旧配置」不改变「以引擎同等权限执行的第三方 JS」这个事实);② 那次整文件写盘
 > 改调 `ext-config` 的同一个原子提交点。
 >
-> **边界要说清(实读枚举过,不是推断):咽喉不是唯一的守门人。** 不过这道咽喉的写还有四条,
+> **边界要说清(实读枚举过,不是推断):咽喉不是唯一的守门人。** 不过这道咽喉的写还有三条,
 > 各自靠**另一道**闸 —— 谁在挡比路径本身重要:
 >
 > | 不过咽喉的写 | 真正挡住 `plugin` 的是什么 |
 > | --- | --- |
 > | `ext-config.ts` `applyBuiltinPolicyEditsUnlocked`(自己的 tmp+rename 写 `codepuppy.jsonc`) | `builtinPolicyPathAllowed` 具名路径白名单(只放 `agent` / `permission.skill` / `command` 叶子,`plugin` 不是合法首段,落盘前逐条判) |
 > | `codepuppy-config-injection` | 只在真源**缺席**时 seed 字面量 `{$schema}`,内容里没有 `plugin` 键 |
-> | `codepuppy-migrate` legacy 臂 | 目标是 legacy `opencode.jsonc`,只做减法,且要 `CODEPUPPY_MIGRATE_ENABLE=1` |
 > | **`ecosystem-import.ts` `registerProjectSkillsPath`**(整文件写**项目级** `<proj>/.codepuppy/codepuppy.jsonc`) | **它自己没有任何白名单**;挡住 `plugin` 的闸在另一个包:`packages/ext/src/project-config.ts` 的 `mergeProjectConfig` 只合 `mcp`(信任门)/`agent`/`command`/`skills.paths`。同族的 `packages/ext/src/register.ts`(引擎进程侧整文件序列化同一文件)靠 `RegisterType` 类型白名单 |
 >
 > 最后一行是 `#832` 审计补上的,也是唯一一条「今天只写 `skills.paths`」属于**恰好**而非被挡:实测在

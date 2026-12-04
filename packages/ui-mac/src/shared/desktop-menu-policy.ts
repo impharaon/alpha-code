@@ -14,7 +14,7 @@
 // (src/renderer/sidebar/shell-commands.test.ts)。上游日后新增菜单项会默认落进发布面 → 直接被
 // 那道闸门抓住,而不是悄悄多出一个点了没反应的入口。
 
-import { DESKTOP_MENU, desktopMenuVisible, type DesktopMenu, type DesktopMenuEntry, type DesktopMenuPlatform } from "@opencode-ai/app/desktop-menu"
+import { DESKTOP_MENU, desktopMenuVisible, type DesktopMenu, type DesktopMenuEntry, type DesktopMenuPlatform } from "./desktop-menu-contract"
 
 /**
  * 退休(alpha 不继承)的菜单命令。每条都写明为什么不是「承接」。

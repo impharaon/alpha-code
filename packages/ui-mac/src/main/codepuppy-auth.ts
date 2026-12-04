@@ -38,7 +38,6 @@ import { parseAccessTokenIdentity } from "./codepuppy-auth-identity"
 import { errorOutcome, markStartupTimeline } from "./startup-timeline"
 import type { HotApplyOutcome } from "./codepuppy-secret-files"
 import type { SidecarRespawnTrigger } from "./sidecar-lifecycle"
-import type { StoredSecretProbe } from "./keychain-name-migration"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 
@@ -226,22 +225,7 @@ function load() {
   }
 }
 
-/**
- * #1571 钥匙串改名后的自检:登录文件还解得开吗。与 load() 走同一个读取函数,所以「自检解得开 = 启动读得出」。
- * 没有文件、或信封本身解析不出 ⇒ absent(信封坏与改名无关,用户本来就得重新登录;判 failed 会让每次启动都
- * 撤销迁移并退出);明文信封 ⇒ unencrypted;有密文而 safeStorage 不可用、或解密抛错 ⇒ failed。
- * 明文在这里用完即弃:不返回、不记日志。
- */
-export function probeStoredAuthDecryption(dataPath: string): StoredSecretProbe {
-  try {
-    const read = readStoredAuth(layoutPaths(dataPath).auth)
-    return read.state === "corrupt" ? "absent" : read.state
-  } catch {
-    return "failed"
-  }
-}
-
-/** 读登录文件的信封并解密(load 与自检共用)。state 取自检的词汇:failed = 有密文但 safeStorage 不可用;
+/** 读登录文件的信封并解密。state:failed = 有密文但 safeStorage 不可用;
  *  corrupt = 信封解析不出。解密失败原样抛出。 */
 function readStoredAuth(
   path: string,

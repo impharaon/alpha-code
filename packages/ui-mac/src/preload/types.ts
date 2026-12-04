@@ -5,9 +5,9 @@ import type { DirectoryAccessDescriptionInput, DirectoryAccessDescription, Direc
 import type { NetworkEgressApi } from "../shared/network-egress-wire"
 import type { SourceSearchResultV1, PreparePluginSourceInputV1, PreparePluginSourceResultV1 } from "../main/plugin-sources"
 import type { InstallRequestV1, InstallOutcomeV1, PackageUpdateCheckV1 } from "../shared/plugin-install"
-import type { DesktopMenuAction } from "@opencode-ai/app/desktop-menu"
-import type { WslServersPlatform } from "@opencode-ai/app/wsl/types"
-import type { UpdaterState } from "@opencode-ai/app/updater"
+import type { DesktopMenuAction } from "../shared/desktop-menu-contract"
+import type { WslServersPlatform } from "../shared/wsl-types"
+import type { UpdaterState } from "../shared/updater-types"
 import type { CodePuppyEndpoints } from "../shared/codepuppy-config"
 import type { BuildIdentity } from "../shared/build-identity"
 import type { CodePuppyEnvironmentInfo } from "../main/codepuppy-environment"
@@ -91,7 +91,7 @@ export type {
   WslServerRuntime,
   WslServersEvent,
   WslServersState,
-} from "@opencode-ai/app/wsl/types"
+} from "../shared/wsl-types"
 
 /**
  * `#1667`(#1662 接口文档 I8,基线 S8):renderer 能看到的只有引擎的源地址。口令留在 main,renderer 发往这个源的请求由
@@ -363,30 +363,6 @@ export type SkillGenerationInfo = {
   eligible: boolean
 }
 /** Legacy installs found in the shared XDG config dir, offered for migration to the current-environment root (REQ-018 T3). */
-export type LegacyInventory = {
-  root: string
-  skills: string[]
-  agents: string[]
-  mcp: { name: string; config: Record<string, unknown> }[]
-  plugins: string[]
-}
-/** REQ-044:迁移候选的 provenance 校验请求/裁决(main 侧与打包资产/catalog 形状比对;只放行 alpha 自装)。 */
-export type ProvenanceRequest =
-  | { type: "skill"; name: string; builtinAssetKey?: string }
-  | {
-      type: "mcp"
-      name: string
-      spec: {
-        mcpType: "local" | "remote"
-        command?: string[]
-        mirrorCommand?: string[]
-        url?: string
-        requiredEnvVars?: string[]
-        headerNames?: string[]
-      }
-    }
-  | { type: "plugin"; name: string; package: string }
-export type ProvenanceVerdict = { type: "skill" | "mcp" | "plugin"; name: string; verified: boolean; reason: string }
 /** Install destination: the frozen current-environment root or a specific project's .codepuppy. */
 export type InstallTarget = { scope: "global" } | { scope: "project"; projectDir: string }
 /** Catalog provenance recorded into the receipt (id + catalog snapshot version for update checks). */
@@ -706,6 +682,10 @@ export type ElectronAPI = {
     toolIcons(input: { directory: string; server: string }): Promise<Record<string, import("../shared/mcp-safe-icons").SafeIcon>>
   }
   /** MCP App views (MCP 2026 §4.5): the renderer sends typed actions; main owns every view. */
+  /** ADR-058 决定 3:主窗口内原生视图(右栏预览、MCP 视图)的唯一显隐/坐标写入口。 */
+  nativeView: {
+    place(placement: import("../shared/native-view").NativePlacement): Promise<import("../shared/native-view").NativePlacementResult>
+  }
   mcpView: {
     act(action: import("../shared/mcp-app").McpViewAction): Promise<import("../shared/mcp-app").McpViewReply>
     subscribe(listener: (view: import("../shared/mcp-app").McpViewState) => void): () => void
@@ -1119,14 +1099,6 @@ export type ElectronAPI = {
       intent: UninstallKeyIntent,
       genId: string,
     ) => Promise<{ ok: true; previous: string | null } | { ok: false; reason: string }>
-    // REQ-018 T3:存量迁移(旧 XDG 根 → current-environment 根)。scan 报告 legacy 清单 + enabled 门控;removeLegacy 删旧位。
-    migrateScan: () => Promise<{ enabled: boolean; inventory: LegacyInventory }>
-    // REQ-044:候选 provenance 终审(排除项 main.log [req044-provenance] 留痕)。
-    migrateVerify: (requests: ProvenanceRequest[]) => Promise<ProvenanceVerdict[]>
-    removeLegacy: (
-      type: "skill" | "agent" | "mcp" | "plugin",
-      name: string,
-    ) => Promise<{ ok: true; removed: string[] } | { ok: false; reason: string }>
     /** REQ-060 信任门:项目含可执行扩展且未决策 → main 弹 per-project 确认;granted 后调用方 dispose 生效。 */
     trustCheck: (directory: string) => Promise<{ prompted: boolean; granted: boolean; persistError?: string; incomplete?: boolean }>
     /** REQ-063 外部生态导入门:项目含 .claude/.agents skills / CLAUDE.md 且未决策 → main 弹确认;
@@ -1355,8 +1327,14 @@ export type ElectronAPI = {
       kind: RailPreviewKind,
       bounds: RailPreviewBounds,
     ) => Promise<RailPreviewOpenResult>
-    setBounds: (previewId: string, bounds: RailPreviewBounds) => Promise<{ ok: boolean }>
-    setVisible: (previewId: string, visible: boolean) => Promise<{ ok: boolean }>
+    /** design §4.3:按运行产物三元身份打开;main 解析 manifest 并全量 sha256 复核为 verified 才展示。 */
+    openArtifact: (
+      directory: string,
+      runId: string,
+      artifactId: string,
+      kind: RailPreviewKind,
+      bounds: RailPreviewBounds,
+    ) => Promise<RailPreviewOpenResult | { ok: false; code: "artifact-error"; reason: string }>
     close: (previewId: string) => Promise<{ ok: boolean }>
     status: (previewId: string) => Promise<RailPreviewStatus>
     onClosed: (cb: (e: RailPreviewClosedEvent) => void) => () => void

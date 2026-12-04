@@ -46,8 +46,10 @@
     "electron-store": "11.0.2",
     "electron-updater": "6.8.9",
     "electron-window-state": "^5.0.3",
+    "ghostty-web": "github:anomalyco/ghostty-web#83c0a07b8628b748aed073b232cb4b52a6ca11c1",
     "jsonc-parser": "3.3.1",
     "marked": "^15",
+    "morphdom": "2.7.8",
     "solid-sonner": "catalog:",
     "tldts": "7.5.5"
   },

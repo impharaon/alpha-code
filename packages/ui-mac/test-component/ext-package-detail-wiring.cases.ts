@@ -388,10 +388,6 @@ async function mountHarness(options?: {
         setNativeSourceState: async () => ({ ok: true as const }),
         inventoryView: async () => undefined,
         advisoryActive: async () => ({ ids: [], fresh: true }),
-        migrateScan: async () => ({
-          enabled: false,
-          inventory: { skills: [], mcp: [], plugins: [] },
-        }),
         onSessionGrantsEnded: () => () => {},
         // preload 的 ext.onHubViewChanged(preload/types.ts);已安装包行订阅它重读授权状态,这里没有主进程推送。
         onHubViewChanged: () => () => {},

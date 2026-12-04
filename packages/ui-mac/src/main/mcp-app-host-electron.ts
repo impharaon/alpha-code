@@ -4,6 +4,7 @@ import { MCP_APP_SCHEME, mcpAppOriginOf, type McpAppNetworkPolicy } from "../sha
 import { mcpAppDocumentCsp, mcpAppShellCsp, type McpAppCarrier } from "./mcp-app-host"
 import { startEgressPolicyProxy, type EgressLogRecord } from "./network-egress-proxy"
 import { hardenPreviewContents, hardenPreviewSession } from "./preview-isolation"
+import { nativeViewCoordinator } from "./native-view-coordinator"
 
 /**
  * R-U: the view's partition reaches the network only through a dedicated listener of the existing egress
@@ -24,7 +25,7 @@ const TEARDOWN_FLUSH_MS = 100
 // Real carrier for createMcpAppHost: one WebContentsView per view on a non-persistent random partition.
 export function createElectronMcpAppCarrier(input: { window: () => BrowserWindow | undefined; packaged: boolean; preloadRoot: string; log: (record: EgressLogRecord) => void }): McpAppCarrier {
   const views = new Map<string, { view: WebContentsView; partition: Electron.Session; win: BrowserWindow; release(): Promise<void>; teardown?(): Promise<void> }>()
-  return {
+  const carrier: McpAppCarrier = {
     async open({ viewId, policy, html, blocked, bridge }) {
       const win = input.window()
       if (!win) throw new Error("No window")
@@ -56,6 +57,8 @@ export function createElectronMcpAppCarrier(input: { window: () => BrowserWindow
       const entry: { view: WebContentsView; partition: Electron.Session; win: BrowserWindow; release(): Promise<void>; teardown?(): Promise<void> } = { view, partition, win, release: egress.release }
       views.set(viewId, entry)
       win.contentView.addChildView(view)
+      // 新视图先隐藏;显不显示、画在哪由协调器按当前放置决定(design §4.3)。
+      nativeViewCoordinator.viewOpened(win)
       await view.webContents.loadURL(`${policy.shellOrigin}/?app=${encodeURIComponent(policy.appOrigin)}`)
       if (bridge && views.get(viewId) === entry) {
         const { port1, port2 } = new MessageChannelMain()
@@ -78,10 +81,14 @@ export function createElectronMcpAppCarrier(input: { window: () => BrowserWindow
     setBounds(viewId, bounds) {
       views.get(viewId)?.view.setBounds(bounds)
     },
+    setVisible(viewId, visible) {
+      views.get(viewId)?.view.setVisible(visible)
+    },
     async close(viewId) {
       const entry = views.get(viewId)
       if (!entry) return
       views.delete(viewId)
+      nativeViewCoordinator.viewClosed(entry.win, viewId)
       await entry.teardown?.()
       if (!entry.win.isDestroyed()) entry.win.contentView.removeChildView(entry.view)
       entry.view.webContents.close()
@@ -90,4 +97,10 @@ export function createElectronMcpAppCarrier(input: { window: () => BrowserWindow
       await entry.release()
     },
   }
+  nativeViewCoordinator.register("mcpView", {
+    ids: (win) => [...views].filter(([, entry]) => entry.win === win).map(([viewId]) => viewId),
+    setBounds: (viewId, bounds) => carrier.setBounds(viewId, bounds),
+    setVisible: (viewId, visible) => carrier.setVisible(viewId, visible),
+  })
+  return carrier
 }

@@ -1,7 +1,4 @@
 import windowState from "electron-window-state"
-import { resolveThemeVariant } from "@opencode-ai/ui/theme/resolve"
-import type { DesktopTheme } from "@opencode-ai/ui/theme/types"
-import oc2ThemeJson from "../../../codepuppy-ui/src/theme/themes/oc-2.json"
 import { app, BrowserWindow, dialog, net, nativeImage, nativeTheme, protocol, shell, type WebContents } from "electron"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -20,6 +17,8 @@ import { PINCH_ZOOM_ENABLED_KEY } from "./store-keys"
 import { createUnresponsiveSampler } from "./unresponsive"
 import { markStartupTimeline } from "./startup-timeline"
 import { windowClose } from "./window-close"
+import { nativeViewCoordinator } from "./native-view-coordinator"
+import { resolveThemeVariant, type DesktopTheme } from "../shared/theme-contract"
 
 const root = dirname(fileURLToPath(import.meta.url))
 const rendererRoot = join(root, "../renderer")
@@ -29,7 +28,11 @@ const clipboardWritePermission = "clipboard-sanitized-write"
 const notificationPermission = "notifications"
 const rendererPermissions = new Set([clipboardWritePermission, notificationPermission])
 const recoveryWebContents = new WeakSet<WebContents>()
-const oc2Theme = oc2ThemeJson as DesktopTheme
+// 首帧窗口底色(renderer 报上自己的底色之前):默认主题 oc-2 的调色板,经 shared 解析器算出同一值(#f8f8f8 / #121212)。
+const oc2Theme: Pick<DesktopTheme, "light" | "dark"> = {
+  light: { palette: { neutral: "#f7f7f7", ink: "#171311", primary: "#dcde8d", success: "#12c905", warning: "#ffdc17", error: "#fc533a", info: "#a753ae" } },
+  dark: { palette: { neutral: "#1f1f1f", ink: "#f1ece8", primary: "#fab283", success: "#12c905", warning: "#fcd53a", error: "#fc533a", info: "#edb2f1" } },
+}
 const oc2Background = {
   light: resolveThemeVariant(oc2Theme.light, false)["background-base"],
   dark: resolveThemeVariant(oc2Theme.dark, true)["background-base"],
@@ -646,9 +649,11 @@ function clampZoom(value: number) {
   return Math.min(Math.max(value, minZoomLevel), maxZoomLevel)
 }
 
-function updateZoom(win: BrowserWindow) {
+/** 缩放倍数变了之后的唯一收尾:标题栏、通知 renderer、原生视图按新倍数重算坐标(design §4.3)。 */
+export function updateZoom(win: BrowserWindow) {
   updateTitlebar(win)
   win.webContents.send("zoom-factor-changed", win.webContents.getZoomFactor())
+  nativeViewCoordinator.reapply(win)
 }
 
 function upsertKeyValue(obj: Record<string, any>, keyToChange: string, value: any) {

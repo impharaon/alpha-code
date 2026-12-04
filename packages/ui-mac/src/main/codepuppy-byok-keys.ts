@@ -24,7 +24,6 @@ import { computeByokEnvMutations } from "./codepuppy-byok-env"
 import { customProviderSecretName } from "./codepuppy-secret-files"
 import { BYOK_ADAPTERS, byokAdapter } from "./byok-adapters"
 import { getLogger } from "./logging"
-import type { StoredSecretProbe } from "./keychain-name-migration"
 import { layoutPaths } from "./user-data-layout"
 import { writeLayerFile } from "./layer-file"
 
@@ -102,20 +101,7 @@ function load() {
   }
 }
 
-/**
- * #1571 钥匙串改名后的自检:密钥库还解得开吗。与 load() 走同一个读取函数,所以「自检解得开 = 启动读得出」。
- * 没有库(或读不出 / 不是对象 / 没有密文)⇒ absent;`plain` 旧库 ⇒ unencrypted(不读);
- * 有密文而 safeStorage 不可用、或解密抛错 ⇒ failed。明文在这里用完即弃:不返回、不记日志。
- */
-export function probeByokVaultDecryption(dataPath: string): StoredSecretProbe {
-  try {
-    return readVault(layoutPaths(dataPath).byokKeys).state
-  } catch {
-    return "failed"
-  }
-}
-
-/** 读密钥库信封并解密(load 与自检共用)。state 取自检的词汇:failed = 有密文但 safeStorage 不可用。
+/** 读密钥库信封并解密。state:failed = 有密文但 safeStorage 不可用。
  *  `plain` 旧库只认出、不读;解密失败原样抛出。 */
 function readVault(
   path: string,

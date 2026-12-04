@@ -44,7 +44,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer-model.tsx	intrinsic
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer-model.tsx	role-spoof	1
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.css	color-literal	7
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.tsx	intrinsic-control	35
-packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.tsx	token-redeclare	1
 packages/ui-mac/src/renderer/codepuppy-ui/composer-a11y-test-runtime.tsx	intrinsic-control	3
 packages/ui-mac/src/renderer/codepuppy-ui/composer-a11y-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/composer-autocomplete.tsx	intrinsic-control	2
@@ -83,7 +82,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/process-fold.tsx	intr
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/session-timeline-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/session-timeline-view.tsx	intrinsic-control	20
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-composer-dock.tsx	intrinsic-control	4
-packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-elicitation-card.tsx	intrinsic-control	8
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-question-card.tsx	html-title	1
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-question-card.tsx	intrinsic-control	4
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-workspace-shell.tsx	intrinsic-control	6

@@ -26,6 +26,7 @@ import type { Platform, PlatformStorage } from "./services/platform"
 import { RootShell, ShellRoutes, AppShell, WorkspaceTerminal, leaveBeforeDelete, setShellMode } from "./shell"
 import { recordWorkspaceOpen } from "./codepuppy-ui/workspace-writable"
 import { requestWorkspaceFile } from "./features/preview"
+import { SessionInfo } from "./features/memory"
 import { restoredHistory, rememberRoute } from "./reload-place"
 import { MemoryRouter, type MemoryRouterProps } from "@solidjs/router"
 import { createComponent, mergeProps } from "solid-js"
@@ -345,6 +346,13 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
     void startChat(directory)
   }
 
+  /** 顶栏「⋯」:会话统计与导出(AC-14);只在打开着一段会话时出现。 */
+  const sessionRef = createMemo(() => {
+    const id = sessionId()
+    const directory = id ? sync.session.directoryOf(id) : undefined
+    return id && directory ? { directory, sessionID: id } : undefined
+  })
+
   const chatTitle = () => {
     const id = sessionId()
     return id ? sync.session.state(id)?.session.find((item) => item.id === id)?.title : undefined
@@ -364,6 +372,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
           directory={workspaceDirectory}
           activeSessionId={sessionId}
           chatTitle={chatTitle}
+          sessionMenu={() => <Show when={sessionRef()} keyed>{(ref) => <SessionInfo session={ref} triggerLabel="会话统计与导出" />}</Show>}
           chat={() => (
             <WorkspaceTerminal workspace={workspaceDirectory}>
               <ChatMain route={props.route} projects={projects} serverKey={serverKey} onNewChat={(directory) => void startChat(directory)} />

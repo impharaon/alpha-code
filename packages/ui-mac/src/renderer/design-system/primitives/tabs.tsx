@@ -3,8 +3,10 @@ import { Tabs as KTabs } from "@kobalte/core/tabs"
 import { ToggleGroup } from "@kobalte/core/toggle-group"
 import { For, Show, type JSX } from "solid-js"
 import { Icon, type IconName } from "../icons"
+import { StatusIndicator } from "../cross-cutting"
 
-export type TabItem<V extends string> = { value: V; label: string; icon?: IconName; count?: number; content: () => JSX.Element; onClose?: () => void }
+/** `count`:页签上的数字角标(0 或缺省不显示);`active`:页签里有东西在跑(运行状态点)。 */
+export type TabItem<V extends string> = { value: V; label: string; icon?: IconName; count?: number; active?: boolean; content: () => JSX.Element; onClose?: () => void }
 
 export function Tabs<V extends string>(props: { value: V; onChange: (value: V) => void; items: ReadonlyArray<TabItem<V>>; label: string; class?: string }) {
   return (
@@ -15,6 +17,9 @@ export function Tabs<V extends string>(props: { value: V; onChange: (value: V) =
             <KTabs.Trigger value={item.value} class="ui-tab">
               <Show when={item.icon}>{(icon) => <Icon name={icon()} size={14} />}</Show>
               {item.label}
+              <Show when={item.active}>
+                <StatusIndicator status="running" variant="only" label="运行中" />
+              </Show>
               <Show when={item.count !== undefined}>
                 <span class="ui-badge count">{item.count}</span>
               </Show>

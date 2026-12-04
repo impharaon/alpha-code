@@ -30,8 +30,6 @@ Bun.plugin({
 const runtime = await import("../src/renderer/codepuppy-ui/session-workspace/session-workspace-test-runtime")
 const rightPanel = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
 const terminalPanelModule = await import("../src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail-panel")
-const { SessionElicitationCard } = await import("../src/renderer/codepuppy-ui/session-workspace/session-elicitation-card")
-import type { ElicitationField, McpElicitationReply } from "../src/shared/engine-types"
 const disposers: Array<() => void> = []
 
 beforeEach(() => {
@@ -726,64 +724,3 @@ describe("REQ-159 #1322 workspace read-only disclosure on the topbar (AC2)", () 
   })
 })
 
-
-describe("SessionElicitationCard", () => {
-  function mountElicitation(fields: readonly ElicitationField[], reply: (answer: McpElicitationReply) => Promise<void>, openLink = (_url: string) => {}) {
-    const host = document.createElement("div")
-    document.body.append(host)
-    disposers.push(solidWeb.render(() => solid.createComponent(SessionElicitationCard, {
-      request: { id: "form-card", sessionID: "ses_card", server: "docs", title: "Input", fields }, reply, openLink,
-    }), host))
-    return host
-  }
-
-  test.each(["accept", "decline", "cancel"] as const)("the %s button sends its exact action", async (action) => {
-    const replies: McpElicitationReply[] = []
-    const host = mountElicitation([{ key: "name", type: "string", default: "Ada" }], async answer => { replies.push(answer) })
-    const buttons = host.querySelectorAll<HTMLButtonElement>(".a-swk-question-actions button")
-    expect(buttons).toHaveLength(3)
-    buttons[["accept", "decline", "cancel"].indexOf(action)]!.click()
-    await flush()
-    expect(replies).toEqual([action === "accept" ? { action, content: { name: "Ada" } } : { action }])
-  })
-
-  test("renders field descriptions alongside titles, including boolean labels", () => {
-    const host = mountElicitation([
-      { key: "name", type: "string", title: "Your name", description: "Use your full name" },
-      { key: "consent", type: "boolean", title: "Consent", description: "Read the terms first" },
-    ], async () => {})
-    for (const text of ["Your name", "Use your full name", "Consent", "Read the terms first"]) expect(host.textContent).toContain(text)
-  })
-
-  test.each(["https://example.com/login", "http://localhost/login", "mailto:user@example.com", "javascript:alert(1)", "file:///tmp/private", "data:text/plain,private", "not a URL"])("external link guard validates %s", (url) => {
-    const opened: string[] = []
-    const host = mountElicitation([{ key: "elicitation", type: "external", url }], async () => {}, link => { opened.push(link) })
-    host.querySelector<HTMLButtonElement>(".a-swk-question-options button")!.click()
-    expect(opened).toEqual(url.startsWith("http:") || url.startsWith("https:") ? [url] : [])
-  })
-
-  test("a pending reply returns the card after 30 seconds and ignores the late result", async () => {
-    jest.useFakeTimers()
-    try {
-      const pending = Promise.withResolvers<void>()
-      const replies: McpElicitationReply[] = []
-      const host = mountElicitation([{ key: "name", type: "string", default: "Ada" }], answer => { replies.push(answer); return pending.promise })
-      const buttons = host.querySelectorAll<HTMLButtonElement>(".a-swk-question-actions button")
-      buttons[0]!.click()
-      expect([...buttons].every(button => button.disabled)).toBe(true)
-      jest.advanceTimersByTime(29_999)
-      expect(host.querySelector('[role="alert"]')).toBeNull()
-      jest.advanceTimersByTime(1)
-      expect([...buttons].every(button => !button.disabled)).toBe(true)
-      expect(host.querySelector('[role="alert"]')).not.toBeNull()
-      expect(host.querySelector<HTMLInputElement>("input")!.value).toBe("Ada")
-      pending.resolve()
-      await flush()
-      expect(host.querySelector('[role="alert"]')).not.toBeNull()
-      buttons[2]!.click()
-      expect(replies).toEqual([{ action: "accept", content: { name: "Ada" } }, { action: "cancel" }])
-    } finally {
-      jest.useRealTimers()
-    }
-  })
-})

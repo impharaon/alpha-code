@@ -636,6 +636,8 @@ function SessionPreviewRail(props: {
   preview: PreviewStore
   live: CodePuppySessionLiveContext
   files?: SessionRailFilesSource
+  reviewCount?: () => number | undefined
+  terminalActive?: () => boolean
 }) {
   const state = props.state
   const rail = state.rail
@@ -674,6 +676,8 @@ function SessionPreviewRail(props: {
           />
           <SessionRightRail
             store={props.preview}
+            reviewCount={props.reviewCount}
+            terminalActive={props.terminalActive}
             review={() => <CodePuppyBoundary name="SessionPanelReview">{state.rendererFor("review")?.(rail)}</CodePuppyBoundary>}
             terminal={() => <CodePuppyBoundary name="SessionPanelTerminal">{state.rendererFor("terminal")?.(rail)}</CodePuppyBoundary>}
             files={{
@@ -802,7 +806,14 @@ export function SessionWorkspaceShell(props: {
         )}
       </Show>
       <div style={{ display: mcpViewId() === undefined ? "contents" : "none" }}>
-        <SessionPreviewRail state={right} preview={preview} live={props.live} files={props.files} />
+        <SessionPreviewRail
+          state={right}
+          preview={preview}
+          live={props.live}
+          files={props.files}
+          reviewCount={reviewCount}
+          terminalActive={() => terminalRunning() || (props.terminalChannel?.()?.instances().length ?? 0) > 0}
+        />
       </div>
     </div>
   )

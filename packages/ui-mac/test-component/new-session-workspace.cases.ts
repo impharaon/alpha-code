@@ -1138,7 +1138,7 @@ function mountSessionAt(projects: CodePuppyProjectsApi, serverKey: string, sessi
       projects,
       dock: {
         running: () => false,
-        contextUsage: () => null,
+       
         approvalPending: () => false,
         onSlashCommand: () => {},
       },

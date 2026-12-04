@@ -1905,7 +1905,7 @@ describe("#652 会话发送走 v1 promptAsync(与首页同一条)+ 停止键诚�
         sessionDock: {
           messages: () => [{ id: "msg_stop", role: "user" }],
           running,
-          contextUsage: () => null,
+         
           approvalPending: () => false,
         },
       }),
@@ -2096,7 +2096,7 @@ describe("#1560 会话内发送:显式选择的模型随消息与命令发出,�
           current: async () => ({ providerID: pid, id: first.id }),
           switch: async () => {},
         },
-        sessionDock: { running: () => false, contextUsage: () => null, approvalPending: () => false },
+        sessionDock: { running: () => false, approvalPending: () => false },
       }),
     )
     const send = async (value: string) => {
@@ -2267,7 +2267,7 @@ describe("#1560 会话内发送:显式选择的模型随消息与命令发出,�
         serverKey: () => SRV,
         command,
         modelContract: world.contract,
-        sessionDock: { running: () => false, contextUsage: () => null, approvalPending: () => false },
+        sessionDock: { running: () => false, approvalPending: () => false },
       }),
     )
   }
@@ -2413,7 +2413,7 @@ describe("REQ-125 C558 SessionComposerMount 按身份 keyed:切会话草稿正�
   const identityFor = (sessionID: string) => ({ serverKey: "sidecar", directory: "/ws", sessionID })
   const dockApi = {
     running: () => false,
-    contextUsage: () => null,
+   
     approvalPending: () => false,
     onSlashCommand: () => {},
   }
@@ -2569,7 +2569,7 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
   const identityFor = (sessionID: string) => ({ serverKey: SERVER_KEY, directory: "/ws", sessionID })
   const dockApi = {
     running: () => false,
-    contextUsage: () => null,
+   
     approvalPending: () => false,
     onSlashCommand: () => {},
   }
@@ -4319,7 +4319,7 @@ describe("#1353 发送前按已同步的关键词拦截并提示", () => {
         sessionID: () => "A",
         command,
         modelContract: readyContract(),
-        sessionDock: { running: () => false, contextUsage: () => null, approvalPending: () => false },
+        sessionDock: { running: () => false, approvalPending: () => false },
       }),
     )
   }
@@ -5015,7 +5015,7 @@ describe("#1588 AC3 回合错误卡「换模型」打开输入框的模型选择
         },
         sessionDock: {
           running: () => false,
-          contextUsage: () => null,
+         
           approvalPending: () => false,
           registerModelPicker: channel.register,
         },

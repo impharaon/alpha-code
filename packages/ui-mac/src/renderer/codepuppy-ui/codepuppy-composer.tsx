@@ -1,4 +1,5 @@
 import { desktopOS } from "../desktop-os"
+import { ContextMeter } from "../features/memory"
 import { Dialog } from "./Dialog"
 import { setSessionNetworkTier } from "./network-egress"
 // CodePuppyComposer — REQ-055/REQ-125 C7:alpha 唯一的 composer 组件(用户拍板 2026-07-07:「一个 CSS
@@ -757,8 +758,6 @@ export type ComposerSessionDockApi = {
   messagesReady?: () => boolean
   /** live 运行态(session_status typed 通道;不再轮询)。 */
   running: () => boolean
-  /** 上下文用量百分比(0-100);null = 事实不足,ring 不渲染。 */
-  contextUsage: () => number | null
   /** 当前会话是否有挂起审批(驱动占位文案与权限 chip 琥珀态)。 */
   approvalPending: () => boolean
   /** 斜杠命令发送成功后的捕获回调。 */
@@ -1182,9 +1181,12 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
      2.5s 轮询)。状态未知(dock 缺席)= false —— 不显示停止按钮(C28:不装能停)。 */
   const running = () => (props.mode === "session" && props.sessionDock?.running()) || false
   const approvalPending = () => (props.mode === "session" && props.sessionDock?.approvalPending()) || false
-  const contextUsage = createMemo(() =>
-    props.mode === "session" ? (props.sessionDock?.contextUsage() ?? null) : null,
-  )
+  /** 上下文圆环的会话(只在会话页;首页没有会话)。 */
+  const contextSession = createMemo(() => {
+    const directory = props.directory()
+    const sessionID = props.sessionID?.()
+    return props.mode === "session" && directory && sessionID ? { directory, sessionID } : undefined
+  })
   // `#1318` AC3:把「聚焦输入框」登记给会话页的焦点通道(时间线空回合行「修改后再试」消费)。
   onMount(() => {
     if (props.mode !== "session") return
@@ -2224,21 +2226,8 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
         <PermChip />
         <PlanChip />
         <div class="a-comp-grow" />
-        {/* 上下文用量 ring(session:sessionDock 从 typed 通道计算注入;事实不足 = null 不渲染;
-            home 无会话无用量,不渲染 —— 收养上游 DOM 节点的 takeover 机制已随 REQ-125 C7 终结) */}
-        <Show when={contextUsage() !== null}>
-          <Tooltip label={t("codepuppy.composer.contextUsage", { percent: contextUsage()! })}>
-            <span
-              class="a-comp-usage"
-              tabindex="0"
-              role="img"
-              aria-label={t("codepuppy.composer.contextUsage", { percent: contextUsage()! })}
-            >
-              <span class="a-comp-usage-ring" style={{ "--a-comp-usage-fill": `${contextUsage()}%` }} aria-hidden="true" />
-              <span class="a-comp-usage-num">{contextUsage()}%</span>
-            </span>
-          </Tooltip>
-        </Show>
+        {/* 上下文圆环 + 本次带入了什么(AC-12;features/memory 的 ContextMeter,数据来自 main 读引擎会话)。首页无会话,不渲染。 */}
+        <ContextMeter session={contextSession()} refreshKey={running()} />
         <ModelChip
           contract={modelContract}
           directory={props.directory}

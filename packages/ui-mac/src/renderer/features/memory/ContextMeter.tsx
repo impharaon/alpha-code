@@ -8,12 +8,16 @@ import { formatSize, formatTokens } from "./memory-format"
 
 const KIND_LABEL: Record<ContextSource["kind"], string> = { instruction: "规则", skill: "技能", mcp: "连接器", memory: "长期记忆" }
 
-export function ContextMeter(props: { session: SessionRef | undefined }) {
+/** `refreshKey` 变了就重读(输入框传回合运行态:回合结束时用量已变)。 */
+export function ContextMeter(props: { session: SessionRef | undefined; refreshKey?: unknown }) {
   const [open, setOpen] = createSignal(false)
-  // 打开时重新读一次:回合之间的用量会变。
+  // 打开时也重新读一次:回合之间的用量会变。
   const [breakdown, { refetch }] = createResource(
-    () => props.session,
-    (ref) => sessionInspectorService.contextBreakdown(ref),
+    () => {
+      const session = props.session
+      return session ? { ...session, key: props.refreshKey } : undefined
+    },
+    ({ directory, sessionID }) => sessionInspectorService.contextBreakdown({ directory, sessionID }),
   )
   const ready = () => {
     const value = breakdown()

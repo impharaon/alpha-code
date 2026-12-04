@@ -7,10 +7,10 @@ import { SessionNetworkEgressCards } from "../network-egress-card"
 //   任务类停靠;**引擎工具权限审批呈现统一走独立 Permission surface**(PermissionDialog,owner 裁决
 //   2026-07-25)—— dock 不渲引擎工具权限卡,只以 PermissionV2 typed feed(fail-closed)驱动
 //   composer 的审批挂起提示;
-// - live status / 上下文用量 / 斜杠命令捕获经 ComposerSessionDockApi 注入 composer;
+// - live status / 斜杠命令捕获经 ComposerSessionDockApi 注入 composer(上下文圆环由 composer 自己挂 ContextMeter);
 // - 一切异步结果绑定 serverKey+directory+sessionID(C1 live context 原语,I8)。
 
-import type { McpElicitationReply, McpElicitationRequest, ModelInfo as ModelV2Info, Todo } from "../../../shared/engine-types"
+import type { McpElicitationReply, McpElicitationRequest, Todo } from "../../../shared/engine-types"
 import { useNavigate } from "@solidjs/router"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
 import { useServerSync } from "../../stores/engine-sync"
@@ -19,13 +19,11 @@ import { hrefFor } from "../../../shared/route-manifest"
 import { t } from "../../i18n"
 import type { CodePuppyProjectsApi } from "../../sidebar/use-projects"
 import type { ComposerSessionDockApi, ComposerSlashCapture } from "../codepuppy-composer"
-import { createModelContract } from "../model-contract"
 import type { TimelineTurnWait } from "../session-timeline/timeline-model"
 import { SessionComposerMount, type SessionComposerEditRequest } from "./session-composer-mount"
 import {
   childParentHref,
   childSessionFacts,
-  contextUsagePercent,
   createComposerDraftStash,
   headPendingElicitation,
   headPendingQuestion,
@@ -35,7 +33,7 @@ import {
   todoDone,
   turnWaitOf,
 } from "./session-dock-core"
-import { SessionElicitationCard } from "./session-elicitation-card"
+import { SessionDock, createInboxQueue, inboxApiOf, type InboxQueue, type QueuedItem, type SubagentCard } from "../../features/session-dock"
 import { SessionQuestionCard } from "./session-question-card"
 import { recordSessionSlashOrigin } from "./session-slash-origin"
 import { identityKey } from "./session-workspace-core"
@@ -54,6 +52,8 @@ export function SessionComposerDock(props: {
   registerComposerFocus?: (focus: () => void) => () => void
   /** `#1588` AC3:workspace「打开模型选择器」通道的登记口,原样交给 composer;缺席 = 不登记。 */
   registerComposerModelPicker?: (open: () => void) => () => void
+  /** 排队消息「编辑」:撤回这一条,原文放回输入框;缺席 = 不提供编辑。 */
+  requestEdit?: (text: string) => void
 }) {
   const sync = useServerSync()
   const navigate = useNavigate()
@@ -102,6 +102,67 @@ export function SessionComposerDock(props: {
     await sendElicitationReply(sync.client.api, request, reply, bound.directory)
   }
 
+  /* ── AC-14 子助手:本会话派出去、还在跑的子会话(parentID = 本会话,引擎会话状态 busy / retry);点开去那段对话。 */
+  const subagents = createMemo((): SubagentCard[] => {
+    const bound = identity()
+    const current = state()
+    if (!bound || !current) return []
+    const running = (id: string) => ["busy", "retry"].includes(current.session_status[id]?.type ?? "idle")
+    return current.session
+      .filter((session) => session.parentID === bound.sessionID && running(session.id))
+      .map((session) => ({
+        id: session.id,
+        title: session.title,
+        agent: t("codepuppy.session.childTitle"),
+        status: "running" as const,
+        onOpen: () => navigate(hrefFor.session(bound.serverKey, session.id)),
+      }))
+  })
+
+  /* ── AC-14 排队的后续输入:引擎收件箱(session.inbox)是权威;本会话的状态/消息变化时重读一次(在途只读一份)。 */
+  const [queued, setQueued] = createSignal<readonly QueuedItem[]>([])
+  const [inbox, setInbox] = createSignal<InboxQueue>()
+  createEffect(
+    on(
+      () => identity()?.sessionID,
+      (sessionID) => {
+        setQueued([])
+        setInbox(undefined)
+        if (!sessionID) return
+        const queue = createInboxQueue({ api: inboxApiOf(sync.client.api), sessionID, onChange: setQueued })
+        let reading = false
+        let again = false
+        const refresh = async () => {
+          if (reading) return void (again = true)
+          reading = true
+          try {
+            do {
+              again = false
+              await queue.refresh()
+            } while (again)
+          } catch (error) {
+            console.warn("[session] inbox read failed", sessionID, error)
+          } finally {
+            reading = false
+          }
+        }
+        setInbox(queue)
+        void refresh()
+        onCleanup(
+          sync.on((_directory, event) => {
+            if (event.type !== "session.status" && event.type !== "message.updated" && event.type !== "message.removed") return
+            const properties = event.properties as { sessionID?: string; info?: { sessionID?: string } }
+            if ((properties.sessionID ?? properties.info?.sessionID) === sessionID) void refresh()
+          }),
+        )
+      },
+    ),
+  )
+  const queuedAction = (run: (queue: InboxQueue) => Promise<unknown>) => {
+    const queue = inbox()
+    if (queue) void run(queue).catch((error) => console.warn("[session] inbox action failed", error))
+  }
+
   // `#1399`:两个投影都已按当前身份收窄(feed 随身份重建、question 按 sessionID 读),发布值天然 I8;
   // 卸载时收回 —— 不让上一个 dock 的「在等你」挂在下一个时间线上。
   createEffect(() =>
@@ -129,42 +190,6 @@ export function SessionComposerDock(props: {
     return childSessionFacts(session, parentID ? sessions.find((item) => item.id === parentID) : undefined)
   })
 
-  /* ── 上下文用量:messages(typed sync)× 模型目录(typed model contract) ─────────── */
-  const modelContract = createModelContract(() => sync.client)
-  const [models, setModels] = createSignal<{ directory: string; models: ModelV2Info[] } | undefined>(undefined)
-  createEffect(
-    on(
-      () => identity()?.directory,
-      (directory) => {
-        setModels(undefined)
-        if (!directory) return
-        let stale = false
-        // #882:目录就绪屏障不再自带 deadline,取消必须由调用方给 —— 否则每次目录切换都会留下
-        // 一条自己跑到天荒地老的探针循环(`stale` 只挡住结果落地,挡不住等待本身)。
-        const cancel = new AbortController()
-        modelContract.list(directory, cancel.signal).then(
-          (listed) => {
-            if (stale || identity()?.directory !== directory) return
-            setModels({ directory, models: listed })
-          },
-          () => {
-            /* 目录事实缺失 → ring 保持隐藏(不装有数据) */
-          },
-        )
-        onCleanup(() => {
-          stale = true
-          cancel.abort(new Error("session dock directory changed"))
-        })
-      },
-    ),
-  )
-  const usage = createMemo(() => {
-    const bound = identity()
-    const listed = models()
-    if (!bound || !listed || listed.directory !== bound.directory) return null
-    return contextUsagePercent(state()?.message[bound.sessionID], listed.models)
-  })
-
   const dockApi: ComposerSessionDockApi = {
     messages: () => {
       const bound = identity()
@@ -175,7 +200,6 @@ export function SessionComposerDock(props: {
       return !!bound && state()?.message[bound.sessionID] !== undefined
     },
     running,
-    contextUsage: usage,
     approvalPending,
     registerFocus: (focus) => props.registerComposerFocus?.(focus) ?? (() => {}),
     registerModelPicker: (open) => props.registerComposerModelPicker?.(open) ?? (() => {}),
@@ -206,11 +230,19 @@ export function SessionComposerDock(props: {
           />
         )}
       </Show>
-      <Show when={elicitation()} keyed>
-        {(request) => (
-          <SessionElicitationCard request={request} reply={replyElicitation(request)} openLink={(url) => window.api.openLink(url)} />
-        )}
-      </Show>
+      <SessionDock
+        subagents={subagents()}
+        elicitations={elicitation() ? [elicitation()!] : []}
+        onElicitationReply={(request, reply) => replyElicitation(request)(reply)}
+        queued={queued()}
+        onQueuedInsertNow={(id) => queuedAction((queue) => queue.insertNow(id))}
+        onQueuedEdit={props.requestEdit ? (id) => queuedAction(async (queue) => {
+          const text = await queue.takeBack(id)
+          if (text !== undefined) props.requestEdit?.(text)
+        }) : undefined}
+        onQueuedRemove={(id) => queuedAction((queue) => queue.remove(id))}
+        onQueuedClear={() => queuedAction((queue) => queue.clear())}
+      />
       <Show when={todoDockVisible({ todos: todos(), running: running() })}>
         <SessionTodoCard todos={todos()} />
       </Show>

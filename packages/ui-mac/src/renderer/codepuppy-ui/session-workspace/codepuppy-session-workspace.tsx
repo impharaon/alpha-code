@@ -203,6 +203,10 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
               publishTurnWait={setTurnWait}
               registerComposerFocus={composerFocus.register}
               registerComposerModelPicker={composerModelPicker.register}
+              requestEdit={(text) => {
+                const key = identityKey(current()?.identity)
+                if (key) setEditRequest({ identityKey: key, revision: ++composerRequestRevision, text })
+              }}
             />
           )}
           panels={{

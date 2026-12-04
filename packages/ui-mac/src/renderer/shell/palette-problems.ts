@@ -1,5 +1,5 @@
 // ⌘K 的未恢复问题来源。单独成文件:只依赖类型,可以脱离界面单测(palette-sources 带设计系统)。
-import type { PaletteItem } from "../features/command-palette/search"
+import type { PaletteItem } from "../features/command-palette"
 import type { Problem } from "../codepuppy-ui/problems"
 
 /** 未恢复问题(spec 能力保留表「Problems 问题入口:搜索可定位」):有处理入口的直接做,没有的回到对话顶栏的问题入口。 */

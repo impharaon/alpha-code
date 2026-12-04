@@ -14,6 +14,10 @@ export type SessionRightRailProps = {
   review: () => JSX.Element
   terminal: () => JSX.Element
   files: Omit<FilesPanelProps, "onOpen">
+  /** 审查页签角标:本会话改动的文件数(0 / 缺省不显示)。 */
+  reviewCount?: () => number | undefined
+  /** 终端页签运行点:这个工作区开着终端。 */
+  terminalActive?: () => boolean
 }
 
 export function SessionRightRail(props: SessionRightRailProps) {
@@ -23,9 +27,9 @@ export function SessionRightRail(props: SessionRightRailProps) {
   })
   const items = createMemo((): TabItem<RailTab>[] => {
     const resident: TabItem<RailTab>[] = [
-      { value: "review", label: "审查", icon: "git-compare", content: props.review },
+      { value: "review", label: "审查", icon: "git-compare", count: props.reviewCount?.() || undefined, content: props.review },
       { value: "files", label: "文件", icon: "folder", content: () => <FilesPanel {...props.files} onOpen={props.store.open} /> },
-      { value: "terminal", label: "终端", icon: "terminal", content: props.terminal },
+      { value: "terminal", label: "终端", icon: "terminal", active: props.terminalActive?.() === true, content: props.terminal },
     ]
     if (!props.store.previewOpen()) return resident
     return [...resident, { value: "preview", label: previewTitle(), icon: "eye", content: () => <PreviewPane store={props.store} />, onClose: props.store.closePreview }]

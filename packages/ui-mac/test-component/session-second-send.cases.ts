@@ -358,7 +358,7 @@ function mountSessionSurface(running: () => boolean) {
           sessionID: () => SESSION_ID,
           command,
           modelContract: readyContract(),
-          sessionDock: { running, contextUsage: () => null, approvalPending: () => false },
+          sessionDock: { running, approvalPending: () => false },
         }),
         createComponent(CodePuppyComposerRuntime, {
           mode: "home",
@@ -575,7 +575,7 @@ function mountWithFocusChannel(options: { composer: boolean }) {
                 modelContract: readyContract(),
                 sessionDock: {
                   running: () => false,
-                  contextUsage: () => null,
+                 
                   approvalPending: () => false,
                   registerFocus: channel.register,
                 },

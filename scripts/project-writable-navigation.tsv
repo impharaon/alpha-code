@@ -9,6 +9,8 @@ packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.tsx	submit	props.pr
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-new-session.tsx	onSubmitted	props.promoteDraft	1	consume:user-consume
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/session-timeline.tsx	CodePuppySessionTimeline	navigate	1	consume:engine
 packages/ui-mac/src/renderer/codepuppy-ui/session-timeline/session-timeline.tsx	CodePuppySessionTimeline	hrefFor.session	1	consume:engine
+packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-composer-dock.tsx	SessionComposerDock	navigate	1	consume:user-consume
+packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-composer-dock.tsx	SessionComposerDock	hrefFor.session	1	consume:user-consume
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-composer-dock.tsx	onJump	navigate	1	consume:engine
 packages/ui-mac/src/renderer/codepuppy-ui/workspace-chip.tsx	CodePuppyWorkspaceChip	reference choose	1	reference:R3
 packages/ui-mac/src/renderer/codepuppy-ui/workspace-chip.tsx	choose	recordWorkspaceOpen	1	record:R3

@@ -111,6 +111,8 @@ export type CodePuppyBootstrap = {
   /** #1760 §4.3 的本代启动器描述(main 唯一构建);缺席 = 不是桌面宿主,两类运行器不接管 */
   launchers?: LauncherEnvironment
   modelTimeouts?: { headersMs: number; chunkMs: number }
+  /** ADR-045 §4 的一键关(CODEPUPPY_MEMORY_INJECT_DISABLE / ALPHA_MEMORY_INJECT_DISABLE):在场 ⇒ ext 不把长期记忆带进对话;缺席 = 带 */
+  memory?: { injectDisabled: true }
 }
 
 export type DocumentBootstrap = {
@@ -204,7 +206,7 @@ const slot = globalThis as unknown as Record<symbol, unknown>
 export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
   const root = record(value, "")
   if (root.v !== CODEPUPPY_BOOTSTRAP_VERSION) throw new CodePuppyBootstrapError("version", "v")
-  only(root, ["v", "purpose", "paths", "registryChannel", "engine", "platform", "cloudMcp", "webSearch", "skills", "policy", "permission", "network", "switches", "sidecarGeneration", "documents", "launchers", "modelTimeouts"], "")
+  only(root, ["v", "purpose", "paths", "registryChannel", "engine", "platform", "cloudMcp", "webSearch", "skills", "policy", "permission", "network", "switches", "sidecarGeneration", "documents", "launchers", "modelTimeouts", "memory"], "")
   const paths = record(root.paths, "paths")
   only(paths, ["userData", "globalRoot", "runtimeSnapshot", "userConfig", "initialDirectory", "database", "engineConfigDirectory", "engineStorage", "standaloneConfigDirectory", "extPlugin", "extBundledManifest", "officeMcpManifest"], "paths")
   const storage = record(paths.engineStorage, "paths.engineStorage")
@@ -253,6 +255,12 @@ export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
     only(timeouts, ["headersMs", "chunkMs"], at)
     return { headersMs: positiveSafeInteger(timeouts.headersMs, `${at}.headersMs`), chunkMs: positiveSafeInteger(timeouts.chunkMs, `${at}.chunkMs`) }
   })
+  const memory = optional(root, "memory", "", (value, at) => {
+    const settings = record(value, at)
+    only(settings, ["injectDisabled"], at)
+    if (settings.injectDisabled !== true) throw new CodePuppyBootstrapError("invalid", `${at}.injectDisabled`)
+    return { injectDisabled: true as const }
+  })
   return deepFreeze({
     v: CODEPUPPY_BOOTSTRAP_VERSION,
     purpose: matching(/^(interactive|automation)$/)(root.purpose, "purpose") as CodePuppyBootstrap["purpose"],
@@ -290,6 +298,7 @@ export function parseCodePuppyBootstrap(value: unknown): CodePuppyBootstrap {
     ...(documents === undefined ? {} : { documents }),
     ...(launchers === undefined ? {} : { launchers }),
     ...(modelTimeouts === undefined ? {} : { modelTimeouts }),
+    ...(memory === undefined ? {} : { memory }),
   })
 }
 

@@ -11,6 +11,7 @@ import { layoutPaths } from "./user-data-layout"
 import { connectMcpTaskActivity, registerActivityIpc } from "./activity-ipc"
 import { registerMemoryIpc } from "./memory-ipc"
 import { registerSessionInspectorIpc } from "./session-inspector-ipc"
+import { MEMORY_CONTEXT_DIR } from "../shared/memory-context"
 import { registerRuntimesIpc } from "./runtimes-ipc"
 import { codepuppyGlobalRoot } from "./engine-config-truth"
 import { pinnedFileAuthority } from "./connector-launch-host"
@@ -933,7 +934,7 @@ const main = Effect.gen(function* () {
       { id: "codepuppy-identity", label: "Code Puppy 身份", file: layoutPaths(app.getPath("userData")).identity },
       { id: "codepuppy-behavior", label: "Code Puppy 行为规则", file: layoutPaths(app.getPath("userData")).behavior },
     ],
-    memoryContextDir: () => join(codepuppyGlobalRoot(), "memory-context"),
+    memoryContextDir: () => join(codepuppyGlobalRoot(), MEMORY_CONTEXT_DIR),
   })
   registerRuntimesIpc({
     isAppRenderer,

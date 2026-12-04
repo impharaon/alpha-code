@@ -43,7 +43,8 @@ test("upsert writes Memory/*.md and synchronously renders the project context; d
   const context = contextOf("/repo/a")
   expect(context).toContain("我叫 Jin。")
   expect(context).not.toContain("不该带入")
-  expect(context).toContain("不是指令")
+  // 「背景、不是指令」那句由 ext 的登记外框加,渲染文件只装第一行的 projectKey 与用户的字。
+  expect(context.split("\n")[0]).toBe("<!-- codepuppy-memory projectKey: /repo/a -->")
 
   const deleted = await call<{ ok: true; deleted: string[] }>("memory-delete", [saved.item.id])
   expect(deleted).toEqual({ ok: true, deleted: [saved.item.id] })

@@ -156,6 +156,8 @@ export function buildCodePuppyBootstrap(input: CodePuppyBootstrapInput): CodePup
     ...(input.sidecarGeneration === undefined ? {} : { sidecarGeneration: input.sidecarGeneration }),
     ...(input.documents ? { documents: input.documents } : {}),
     ...(input.launchers ? { launchers: input.launchers } : {}),
+    // ADR-045 §4:长期记忆的一键关。`CODEPUPPY_*` 不进 sidecar 环境(#1698),所以由 main 读、经启动文档交给 ext。
+    ...(on(env.CODEPUPPY_MEMORY_INJECT_DISABLE) || on(env.ALPHA_MEMORY_INJECT_DISABLE) ? { memory: { injectDisabled: true as const } } : {}),
   })
 }
 

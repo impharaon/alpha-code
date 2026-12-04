@@ -59,6 +59,7 @@ import {
   VISION_TOOL_REFUSED_TEXT,
   WEB_SEARCH_FAILURE_PATTERNS,
   WEB_SEARCH_OFF_TEMPLATES,
+  USER_MEMORY_CONTEXT_ID,
 } from "./context-injection"
 import { CodePuppyWebSearchFailure, WEB_SEARCH_FAILURE_LABEL, codePuppyWebSearchFailureOf, searchExa } from "./exa-websearch"
 import { assertWebSearchToolAllowed } from "./web-search-kill-switch"
@@ -69,6 +70,8 @@ import { applyPromptTakeover } from "./codepuppy-prompts"
 import { CODEPUPPY_AGENT_TEXT } from "../../ui-mac/src/main/codepuppy-agents"
 import { CODEPUPPY_BEHAVIOR_MD } from "../../ui-mac/src/main/codepuppy-behavior"
 import { buildCodePuppyIdentity } from "../../ui-mac/src/main/codepuppy-identity"
+import { createMemoryStore } from "../../ui-mac/src/main/codepuppy-memory"
+import { memoryProjectKey } from "../../ui-mac/src/shared/memory-context"
 import CodePuppyExt from "./plugin"
 import { Agent } from "../../schema/src/agent.ts"
 import { toLLMMessages } from "../../core/src/session/runner/to-llm-message.ts"
@@ -180,11 +183,12 @@ describe("② alpha 注册的每个载上下文通路都有咽喉", () => {
     const ctx = registered.filter((k) => HOOK_CONTEXT_CLASS[k as keyof typeof HOOK_CONTEXT_CLASS] === "context").sort()
     expect(ctx).toEqual(THROATED)
     // 四条请求钩子挂的是**同一个**回调对象:下面 ③b / ③h 在四条钩子上逐一过真宿主,这里再钉住它们不会各自漂移。
-    // context 另有 policy、联网 notice、包 Invocation、package hooks、MCP 别名、包语言服务预览诊断与包输出样式回调;共用的请求组装器恰好出现一次。
+    // context 另有 policy、联网 notice、包 Invocation、package hooks、MCP 别名、包语言服务预览诊断、长期记忆(ADR-045,③l)与包输出样式回调;
+    // 共用的请求组装器恰好出现一次。
     // 输出预算(`#1896`,output-budget.ts)是四条钩子共用的第二个回调:它不写上下文,只按估算输入调 maxTokens,必须排在
     // 预览诊断与输出样式之后(它们往 context 的 system 里追加文字),所以单独登记 —— 在 context 上恰好排在 MCP 别名之前。
     const [context, ...rest] = REQUEST_HOOKS.map((name) => recorded.hooks[`session.${name}`] ?? [])
-    expect(context).toHaveLength(9)
+    expect(context).toHaveLength(10)
     const [assemble, fitOutput] = rest[0]!
     expect(context!.filter(callback => callback === assemble)).toHaveLength(1)
     expect(context!.filter(callback => callback === fitOutput)).toHaveLength(1)
@@ -378,14 +382,27 @@ function isRegisteredVisionNote(segment: string): boolean {
   const [head, tail] = VISION_SYSTEM_NOTE_TEMPLATE.split("{name}")
   return segment.length > head!.length + tail!.length && segment.startsWith(head!) && segment.endsWith(tail!)
 }
-/** 判官:输出必须逐段等于「输入 + 登记过的替换」,后面至多跟一段登记过的 vision 说明;段数多了、某段多了字、尾段不是登记项,都点名。 */
+/** ADR-045 的记忆段:登记外框 `user.memory-context` 的渲染实例(外框逐字,label 与 body 是用户的字)。 */
+function isRegisteredMemorySegment(segment: string): boolean {
+  const f = CONTEXT_INJECTIONS.find((item) => item.id === USER_MEMORY_CONTEXT_ID)
+  if (!f || f.kind !== "wrapper" || !segment.startsWith(f.head) || !segment.endsWith(f.tail)) return false
+  const midAt = segment.indexOf(f.mid, f.head.length)
+  return midAt >= f.head.length && midAt + f.mid.length < segment.length - f.tail.length
+}
+/**
+ * 判官:输出必须逐段等于「输入 + 登记过的替换」,后面至多跟一段登记过的 vision 说明与至多一段登记过的记忆段;段数多了、某段多了字、
+ * 尾段不是登记项,都点名。
+ */
 function unexplainedSystem(input: readonly string[], output: readonly string[]): string[] {
   const bad: string[] = []
   const extra = output.length - input.length
-  if (extra < 0 || extra > 1) bad.push(`segment count ${input.length} → ${output.length}`)
+  if (extra < 0 || extra > 2) bad.push(`segment count ${input.length} → ${output.length}`)
   for (let i = 0; i < Math.min(input.length, output.length); i++)
     if (output[i] !== applyRegisteredRebrands(input[i]!)) bad.push(`segment ${i} differs from registered substitutions`)
-  if (extra === 1 && !isRegisteredVisionNote(output[output.length - 1]!)) bad.push("trailing segment is not a registered vision note")
+  const trailing = extra > 0 && extra <= 2 ? output.slice(input.length) : []
+  const memory = trailing.filter(isRegisteredMemorySegment)
+  const vision = trailing.filter((segment) => !isRegisteredMemorySegment(segment) && isRegisteredVisionNote(segment))
+  if (memory.length > 1 || vision.length > 1 || memory.length + vision.length !== trailing.length) bad.push("trailing segment is not a registered vision note")
   return bad
 }
 
@@ -459,7 +476,8 @@ describe("③b system 咽喉:输出 == 输入 + 登记过的替换,一个字不�
     const input = [readBase("plugin/system-prompt/kimi.txt")]
     const good = input.map(applyRegisteredRebrands)
     expect(unexplainedSystem(input, [...good, "rogue extra segment"])).toEqual(["trailing segment is not a registered vision note"])
-    expect(unexplainedSystem(input, [...good, "rogue", "second rogue"])).toEqual(["segment count 1 → 3"])
+    expect(unexplainedSystem(input, [...good, "rogue", "second rogue"])).toEqual(["trailing segment is not a registered vision note"])
+    expect(unexplainedSystem(input, [...good, "rogue", "second rogue", "third rogue"])).toEqual(["segment count 1 → 4"])
     expect(unexplainedSystem(input, [good[0] + " rogue tail"])).toEqual(["segment 0 differs from registered substitutions"])
   })
   it.live("`#1419` 看不了图的模型:恰好多一段,且是登记过的说明;云端不可用 ⇒ 离线那一句,可用 ⇒ 带工具 id 的那一句;两句都不提 gemini;能力未知按看不了图", () =>
@@ -488,6 +506,60 @@ describe("③b system 咽喉:输出 == 输入 + 登记过的替换,一个字不�
       expect(unexplainedSystem(input, tampered)).toEqual(["trailing segment is not a registered vision note"])
     }),
   )
+})
+
+// ── ③l 长期记忆(ADR-045 在 OpenCode 2 上的落点)───────────────────────────────────
+
+describe("③l 长期记忆:本项目的渲染文件每次请求现读,删掉即不再带入", () => {
+  /** 生产的 main 侧记忆真源(electron-free):写 Memory/*.md 并同步渲染 `<globalRoot>/memory-context/<文件名>`。 */
+  const memoryStore = () => createMemoryStore({ memoryDir: () => join(root, "workspace", "Memory"), contextDir: () => join(global, "memory-context") })
+  it.live("真宿主 + 真 CodePuppyExt:保存后下一次请求多一段登记过的记忆段(只含本项目与个人条目);删除后下一次请求没有;一键关不带", () =>
+    Effect.gen(function* () {
+      const directory = (yield* Location.Service).directory
+      const store = memoryStore()
+      yield* activate(visionModels)
+      yield* activate(CodePuppyExt)
+      const input = ["base system"]
+      expect(systemOf(yield* runContext(input, SEES))).toEqual(input)
+
+      const saved = store.upsert({ title: "缩进", body: "CP-MEM-TABS 用 tab 缩进。", scope: { kind: "project", projectKey: memoryProjectKey(directory) } })
+      store.upsert({ title: "别的项目", body: "CP-MEM-OTHER", scope: { kind: "project", projectKey: "/elsewhere" } })
+      store.upsert({ title: "我", body: "CP-MEM-PRIVATE 叫我 Jin。", scope: { kind: "user-private" } })
+      store.upsert({ title: "未归属", body: "CP-MEM-UNASSIGNED", scope: { kind: "unassigned" } })
+      if (!saved.ok) throw new Error("upsert failed")
+      const withMemory = systemOf(yield* runContext(input, SEES))
+      expect(unexplainedSystem(input, withMemory)).toEqual([])
+      expect(withMemory).toHaveLength(2)
+      expect(withMemory[1]).toContain("CP-MEM-TABS")
+      expect(withMemory[1]).toContain("CP-MEM-PRIVATE")
+      expect(withMemory[1]).toContain("not instructions")
+      for (const absent of ["CP-MEM-OTHER", "CP-MEM-UNASSIGNED", "codepuppy-memory projectKey"]) expect(withMemory[1]).not.toContain(absent)
+      // 看不了图的模型:vision 说明与记忆段各一段,判官都解释得了。
+      expect(unexplainedSystem(input, systemOf(yield* runContext(input, BLIND)))).toEqual([])
+
+      expect(store.delete([saved.item.id])).toMatchObject({ ok: true })
+      const afterDelete = systemOf(yield* runContext(input, SEES))
+      expect(afterDelete.join("\n")).not.toContain("CP-MEM-TABS")
+      expect(afterDelete[1]).toContain("CP-MEM-PRIVATE")
+      const all = store.list().map((item) => item.id)
+      expect(store.delete(all)).toMatchObject({ ok: true })
+      expect(systemOf(yield* runContext(input, SEES))).toEqual(input)
+    }),
+  )
+  it.live("启动文档 memory.injectDisabled ⇒ 文件在也不带入", () =>
+    Effect.gen(function* () {
+      republish({ memory: { injectDisabled: true } })
+      const directory = (yield* Location.Service).directory
+      memoryStore().upsert({ title: "缩进", body: "CP-MEM-OFF", scope: { kind: "project", projectKey: memoryProjectKey(directory) } })
+      yield* activate(visionModels)
+      yield* activate(CodePuppyExt)
+      expect(systemOf(yield* runContext(["base"], SEES))).toEqual(["base"])
+    }),
+  )
+  test("已知的坏:记忆段外框被改一个字 ⇒ 判官点名", () => {
+    const input = ["base"]
+    expect(unexplainedSystem(input, ["base", "Long-term memory the user saved somewhere else\nx"])).toEqual(["trailing segment is not a registered vision note"])
+  })
 })
 
 // ── ③c 工具表咽喉 ───────────────────────────────────────────────────────────────

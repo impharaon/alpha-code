@@ -6,6 +6,7 @@ import { BrowserWindow, ipcMain, shell } from "electron"
 import { codepuppyUserWorkspaceDir, ensureUserWorkspaceDir } from "./codepuppy-user-workspace"
 import { createMemoryStore, type MemoryStore } from "./codepuppy-memory"
 import type { MemoryUpsertInput } from "../shared/domain-services"
+import { MEMORY_CONTEXT_DIR } from "../shared/memory-context"
 
 export const MEMORY_DIRNAME = "Memory"
 
@@ -53,7 +54,7 @@ export function watchMemory(input: { store: MemoryStore; dir: () => string; chan
 }
 
 export function registerMemoryIpc(input: { isAppRenderer: (id: number) => boolean; globalRoot: () => string }) {
-  const store = createMemoryStore({ memoryDir, contextDir: () => path.join(input.globalRoot(), "memory-context") })
+  const store = createMemoryStore({ memoryDir, contextDir: () => path.join(input.globalRoot(), MEMORY_CONTEXT_DIR) })
   const changed = () => {
     for (const win of BrowserWindow.getAllWindows())
       if (!win.webContents.isDestroyed() && input.isAppRenderer(win.webContents.id)) win.webContents.send("memory-changed")

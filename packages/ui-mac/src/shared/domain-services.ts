@@ -77,8 +77,5 @@ export type RuntimeStatus = {
 export type RuntimeInstallResult = { ok: true } | { ok: false; code: "unsupported" | "busy" | "failed"; message?: string }
 export const RUNTIME_IDS: readonly RuntimeId[] = ["libreoffice", "sensevoice", "cli", "wsl"]
 
-/** 记忆的项目归属键 = 项目目录的规范绝对路径(与引擎 `location.project.canonical` 同一种值)。纯函数,renderer 与 main 共用。 */
-export function memoryProjectKey(directory: string): string {
-  const slashed = directory.replace(/\\/g, "/").replace(/\/+$/, "")
-  return slashed === "" ? "/" : slashed
-}
+/** 记忆的项目归属键(规则唯一住在 memory-context.ts,ext 读渲染文件用同一个函数)。 */
+export { memoryProjectKey } from "./memory-context"

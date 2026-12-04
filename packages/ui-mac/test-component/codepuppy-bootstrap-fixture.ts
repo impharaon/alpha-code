@@ -49,6 +49,7 @@ export type TestBootstrapInput = Partial<Paths> &
     documents?: CodePuppyBootstrap["documents"]
     modelTimeouts?: CodePuppyBootstrap["modelTimeouts"]
     launchers?: CodePuppyBootstrap["launchers"]
+    memory?: CodePuppyBootstrap["memory"]
   }
 
 /** 八个开关全关(没有任何运维导出时 main 写的那一份)。 */
@@ -86,6 +87,7 @@ export function testBootstrap(input: TestBootstrapInput): CodePuppyBootstrap {
     documents,
     modelTimeouts,
     launchers,
+    memory,
     ...paths
   } = input
   const userData = paths.userData ?? path.join(input.globalRoot, "test-userdata")
@@ -128,6 +130,7 @@ export function testBootstrap(input: TestBootstrapInput): CodePuppyBootstrap {
     ...(documents ? { documents } : {}),
     ...(modelTimeouts ? { modelTimeouts } : {}),
     ...(launchers ? { launchers } : {}),
+    ...(memory ? { memory } : {}),
   })
 }
 

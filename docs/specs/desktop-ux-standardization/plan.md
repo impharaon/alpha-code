@@ -252,6 +252,24 @@ cases 文件头记录了逐条反向验证(去掉身份比较、坏格式收起�
 
   - **仍红、归后续**:`subprocess-cases.test.ts` 五行 —— `new-session-workspace`(48/66,余下 18 条的替身仍按 v1 形状写 `projects.sdk()`,需改成 `EngineClient`)、`session-second-send`、`use-projects`(120 秒超时)、`hub-three-pages`、`mcp-needs-auth-wiring`(都还按已删 barrel 铺替身,可改用 `fake-engine.fixture.ts`);`session-timeline.cases.ts` 22 条(binding 段、#1503 旧产物面板、BC4、C5、process fold);`terminal-engine-adapter.test` 11、`file-viewer.test` 3、`session-rail-files.test` 6、`codepuppy-composer-model.component.test` 64、`session-timeline-selection.test` 1;四个浏览器用例(`composer-popover-gap`、`tooltip`、`cloud-preflight`、`risk-tag`)超时。brief 要求新增的 SessionDock(排队 / 子助手 / SchemaForm)、ContextMeter、会话 `⋯` 统计 / 导出、右栏改动数与终端指示、离开守卫挂载断言未加。设置里的「自动批准」开关在冻结自动应答删除后无消费方(`features/settings/sections-personal.tsx:150`,#668 须接线或删除)。
 
+- 2026-12-05 · **Wave 3 Pass 3C(`5b08bf3bb6`…本提交,PARTIAL)**。
+  - 已做:设置「自动批准权限」接回消费方(#668):窗口唯一审批面 `PermissionWatcher` 读 `settings.permissions.autoApprove`,开时普通会话审批经同一本收据账本直接回「允许一次」、不弹卡;工作区外目录(`external_directory` / `metadata.directoryAccess`,写须经 main 围栏授权)、定制中心安装(`metadata.policy.install` / `codepuppy_hub_*`)与自动回复失败的那条照旧弹卡。判定在 `codepuppy-ui/permission-auto-approve.ts`;设置行说明改成它现在做的事(样张原文「命中自动接受规则」已无对应机制)。审批提交入口清单未增项(仍是 `services/engine-approvals.ts`)。
+  - 共享 preload 桩补 `sessionInspector`(输入框自带上下文圆环,缺它页面在模型 chip 前就抛错 —— 浏览器 `tooltip` / `composer-popover-gap` 超时的根因);视觉 harness 的输入框场景给 `EngineClient` 形状的客户端;`plugin-search-layout` 本就绿。
+  - `codepuppy-composer-model.cases.ts` 经 `engineClientOf` 把记账假体摆成 `services/engine-client` 边界(载荷原样记账,`{ error }` 信封 = 抛错);命令登记是 accessor;载荷不再带目录(客户端按会话自己解)。
+  - 右栏联动用例改指 `SessionRightRail`:`openFileViewer` 落唯一预览页签、第二个文件就地替换;常驻三页签、跳审查、顶栏开合。`SessionRailFiles` 只剩首页右栏在用。
+  - 时间线选区浏览器页去掉已删的 `MarkedProvider` / session-ui 样式。
+
+| 证明 | 结果 |
+| --- | --- |
+| `session-preview-surfaces.cases.ts`(宿主行 13 → 15)「设置「自动批准权限」(#668)」两条 | 全绿;判定不再排除工作区外目录 ⇒ 第一条转红(实测) |
+| 审批挂载棘轮、`takeover-adapter-coexistence`、`PermissionDialog`、P-15、进程围栏工作区、注入咽喉、目录写审批、本地门对齐、旧名扫描 | 180 / 0 |
+| `codepuppy-composer-model.component.test.ts` | 绿(子进程 127 条,原 64 红) |
+| `tooltip` / `composer-popover-gap` / `plugin-search-layout` 浏览器用例 | 4 / 3 / 1 全绿 |
+| `file-viewer.test.ts`、`session-rail-files.test.ts`、`session-timeline-selection.test.ts` | 全绿;`openFileViewer` 不开预览 ⇒ 转红(实测) |
+| `ui-mac` / `ext` typecheck、设计系统门、north-star、docs-gates、`bin/check-light`、`ALPHA_ENV=dev` 构建 | 0 错误 / exit 0 |
+
+  - **仍红、归后续**:`subprocess-cases.test.ts` 五行 —— `hub-three-pages`(5)、`mcp-needs-auth-wiring`(12)、`new-session-workspace`(约 18,替身仍按 v1 `projects.sdk()` 与旧 server 形状)、`session-second-send`(11,无 `EngineSyncProvider`;时间线读同步 store,发送须经 2.x `session.next.*` 投影,宜改用 `fake-engine.fixture.ts`)、`use-projects`(4,`#594` / `#577` / R1 恢复语义用例按旧自探与 client 重建写);`terminal-engine-adapter.test.ts` 11(源码棘轮与 keep-alive 两相位重挂用例针对已退役的上游 `useTerminal` 粘合层,现由 `stores/terminal-channel` 的常驻仿真器视图承担,需按新机制重写或删除并补 `createEngineOutput` 聚焦 / 深底 / 环境段用例);`session-timeline.cases.ts` 22 条未处理。brief 要求的外壳挂载断言(SessionDock 排队 / 子助手 / SchemaForm、ContextMeter、会话 `⋯` 统计 / 导出、右栏改动数与终端指示、离开守卫)未加。
+
 ## Slice 4 · 发版 v0.3.2(#1912)
 
 - 依据:owner U-05「本session 作为 0.3.2 的发包全部纳入本期开发」;发布流程归 delivery-ship。

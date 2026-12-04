@@ -269,7 +269,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
     setWorkspaceDirectory(id ? sync.session.directoryOf(id) : draft ? tabs.draft(draft)?.directory : undefined)
   })
 
-  /** 新对话:给了目录就落一个草稿;没给就回首页(首页输入框默认落 `~/Alpha`,ADR-025)。 */
+  /** 新对话:给了目录就落一个草稿;没给就回首页(首页输入框默认落默认对话目录,ADR-025)。 */
   const newChat = (directory?: string, prompt?: string) => {
     setShellMode("chat")
     const key = serverKey()

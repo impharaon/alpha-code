@@ -57,12 +57,9 @@ review_after: 2027-11-09
 2. **只许换接法。** 可以沿 ADR-029 阶梯降到更轻的接缝(L3 → L0),不许交回上游默认。上游删了承载它的文件,就在新上游的对应位置重新拿回。
 
 3. **界面保持当前正式版。**
-   - `frontend/frontend-pin.lock` 与 `frontend/codepuppy-patches/codepuppy-frontend.patch` 只为让当前界面连上新引擎而改;
-     不因上游前端前进而改长相。
-   - 跑 `bash scripts/assert-frontend-patch-roundtrip.sh` 与
-     `cd packages/ui-mac && bun test src/renderer/codepuppy-ui/upstream-anchors.test.ts`。
+   - 界面只有 `packages/ui-mac/src/renderer` 一份(ADR-056);上游 `packages/{app,ui,session-ui}` 前进不改界面长相,
+     renderer 也不 import 它们。
    - 打包后各界面截图,与当前正式版同一界面逐张比对;差异只允许 owner 裁定过的项(写明裁定出处)。
-     要比对的界面清单与 `#1668` 方案定的打包版回归截图格相同。
 
 4. **新增能力按交界动作逐项标注。** 每项写清落在哪一类,没有动作的写「无」:
 
@@ -71,15 +68,11 @@ review_after: 2027-11-09
 
    上游新界面不直接进;新工具未登记就让它对用户可用,按 ADR-041 是未知身份。
 
-5. **界面数据约定在新样本上重新核一遍。** 界面只认 Code Puppy 自己的数据约定(`packages/ui-mac/src/engine-adapter/contract/`),
-   引擎每进一次,翻译器(`engine-adapter/opencode2/`)都要在新引擎上重新证明:
-   - 重跑采样器 `~/.bun-versions/1.4.4/bin/bun packages/ui-mac/test-fixtures/engine-adapter-sampler/sample.ts`(约 30 秒,用法见同目录
-     README.md;引擎包有未提交改动时它拒绝运行),把重采的夹具与上游改动放进同一个 PR —— `fixture-identity.test.ts` 在引擎源码身份
-     对不上时逐个点名过时的夹具;
-   - 在新样本上跑 `cd packages/ui-mac && bun test src/engine-adapter/contract-cases.test.ts src/engine-adapter/passthrough-reads.test.ts
-     src/engine-adapter/projection-parity.test.ts src/engine-adapter/routes-coverage.test.ts src/engine-adapter/boundary.test.ts`,
-     全绿才算这一项握住(c:每条翻译路由与每种事件的用例;d:直通的状态码与消费字段)。红了先分清是引擎改了形状(改翻译器)
-     还是界面多了调用(改约定目录,用户可见的部分交 owner,ADR-048)。
+5. **界面数据约定在新引擎上重新核一遍。** renderer 经原生 `@opencode/client` 直接读引擎(`packages/ui-mac/src/renderer/services/`
+   的 engine-client / engine-events / engine-shapes / engine-approvals / engine-mcp-signin,ADR-056),没有翻译层。引擎每进一次:
+   - 跑 `packages/ext/src/upstream-probes/` 的上游行为探针(每条标题点名依赖它的 Code Puppy 文件)与 `packages/ui-mac/src/main/*.engine.test.ts`
+     真引擎用例;
+   - 红了先分清是引擎改了形状(改对应 service)还是界面多了依赖(用户可见的部分交 owner,ADR-048)。
 
 6. **握不住就停。** 任何一项在新上游上握不住(钩子没了、接口不给、只能改上游文件而阶梯又上不去),立即停下,把这一项交 owner:
    哪项权威、为什么握不住、可选做法与用户看到的差别。不先合、不写「后续再补」、不在登记册里自己标退役。

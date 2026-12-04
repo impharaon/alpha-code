@@ -14,8 +14,7 @@ const roles = [
   { id: "R5", file: `${renderer}automations/automation-panel.tsx`, fn: "openSession" },
 ]
 const walk = (dir: string): string[] => readdirSync(join(repo, dir), { withFileTypes: true }).flatMap((entry): string[] => entry.isDirectory() ? walk(`${dir}/${entry.name}`) : /\.[jt]sx?$/.test(entry.name) && !/(?:\.test\.|\.cases\.|test-runtime|test-fixture)/.test(entry.name) ? [`${dir}/${entry.name}`] : [])
-const mountedAppContexts = ["context/tabs.tsx", "context/notification.tsx", "pages/directory-layout.tsx", "pages/session.tsx", "components/titlebar.tsx", "pages/layout.tsx", "pages/layout/deep-links.ts"].map((file) => `packages/codepuppy-app/src/${file}`)
-const files = [...walk(renderer.slice(0, -1)), ...mountedAppContexts].sort()
+const files = walk(renderer.slice(0, -1)).sort()
 const compact = (node: ts.Node) => node.getText().replace(/\s+/g, " ")
 function owner(node: ts.Node): string {
   for (let parent = node.parent; parent; parent = parent.parent) {

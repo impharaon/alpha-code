@@ -26,7 +26,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/Toast.tsx	intrinsic-control	1
 packages/ui-mac/src/renderer/codepuppy-ui/artifact-html-preview/ArtifactHtmlPreview.tsx	html-title	2
 packages/ui-mac/src/renderer/codepuppy-ui/artifact-html-preview/ArtifactHtmlPreview.tsx	intrinsic-control	3
 packages/ui-mac/src/renderer/codepuppy-ui/artifact-html-preview/artifact-html-preview.css	color-literal	3
-packages/ui-mac/src/renderer/codepuppy-ui/artifact-workbench/metadata-view.tsx	html-title	1
 packages/ui-mac/src/renderer/codepuppy-ui/artifact-workbench/renderers/content-views.tsx	html-title	2
 packages/ui-mac/src/renderer/codepuppy-ui/artifact-workbench/renderers/content-views.tsx	intrinsic-control	1
 packages/ui-mac/src/renderer/codepuppy-ui/artifact-workbench/renderers/office-preview-test-runtime.ts	test-runtime-file	1
@@ -46,7 +45,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer-model.tsx	role-spoo
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.css	color-literal	7
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.tsx	intrinsic-control	35
 packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-composer.tsx	token-redeclare	1
-packages/ui-mac/src/renderer/codepuppy-ui/codepuppy-session-search-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/composer-a11y-test-runtime.tsx	intrinsic-control	3
 packages/ui-mac/src/renderer/codepuppy-ui/composer-a11y-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/composer-autocomplete.tsx	intrinsic-control	2
@@ -60,12 +58,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/onboarding-test-runtime.ts	test-runtim
 packages/ui-mac/src/renderer/codepuppy-ui/permission-test-runtime.ts	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/recovery-test-runtime.ts	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/risk-tag-test-runtime.ts	test-runtime-file	1
-packages/ui-mac/src/renderer/codepuppy-ui/session-not-found-test-runtime.ts	test-runtime-file	1
-packages/ui-mac/src/renderer/codepuppy-ui/session-rail/artifacts/artifacts-panel-view.tsx	html-title	6
-packages/ui-mac/src/renderer/codepuppy-ui/session-rail/artifacts/artifacts-panel-view.tsx	intrinsic-control	27
-packages/ui-mac/src/renderer/codepuppy-ui/session-rail/artifacts/artifacts-panel-view.tsx	role-spoof	2
-packages/ui-mac/src/renderer/codepuppy-ui/session-rail/artifacts/artifacts-test-runtime.tsx	intrinsic-control	1
-packages/ui-mac/src/renderer/codepuppy-ui/session-rail/artifacts/artifacts-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/session-rail/files/file-viewer-view.tsx	intrinsic-control	20
 packages/ui-mac/src/renderer/codepuppy-ui/session-rail/files/file-viewer-view.tsx	role-spoof	1
 packages/ui-mac/src/renderer/codepuppy-ui/session-rail/files/files-test-runtime.tsx	intrinsic-control	2
@@ -97,12 +89,8 @@ packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-question-car
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-workspace-shell.tsx	intrinsic-control	6
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-workspace-shell.tsx	role-spoof	2
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-workspace-test-runtime.tsx	test-runtime-file	1
-packages/ui-mac/src/renderer/codepuppy-ui/settings-test-runtime.tsx	intrinsic-control	1
-packages/ui-mac/src/renderer/codepuppy-ui/settings-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/settings-tools.tsx	html-title	2
 packages/ui-mac/src/renderer/codepuppy-ui/settings-tools.tsx	intrinsic-control	4
-packages/ui-mac/src/renderer/codepuppy-ui/settings.tsx	intrinsic-control	4
-packages/ui-mac/src/renderer/codepuppy-ui/shell-icons.tsx	intrinsic-control	1
 packages/ui-mac/src/renderer/codepuppy-ui/toast-lifetime-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/workspace-chip.tsx	html-title	1
 packages/ui-mac/src/renderer/codepuppy-ui/workspace-chip.tsx	intrinsic-control	8
@@ -130,13 +118,6 @@ packages/ui-mac/src/renderer/extensions/upload-consent-dialog.tsx	html-title	1
 packages/ui-mac/src/renderer/extensions/upload-consent-dialog.tsx	intrinsic-control	2
 packages/ui-mac/src/renderer/extensions/upload-consent-test-runtime.ts	test-runtime-file	1
 packages/ui-mac/src/renderer/logo-codepuppy.tsx	intrinsic-control	3
-packages/ui-mac/src/renderer/sidebar/codepuppy-sidebar.tsx	html-title	6
-packages/ui-mac/src/renderer/sidebar/codepuppy-sidebar.tsx	intrinsic-control	34
-packages/ui-mac/src/renderer/sidebar/codepuppy-sidebar.tsx	role-spoof	3
-packages/ui-mac/src/renderer/sidebar/overlay-close-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/sidebar/problems-entry.tsx	intrinsic-control	3
 packages/ui-mac/src/renderer/sidebar/problems-entry.tsx	role-spoof	1
-packages/ui-mac/src/renderer/sidebar/shell-chrome.tsx	intrinsic-control	3
-packages/ui-mac/src/renderer/sidebar/shell-commands-test-runtime.tsx	intrinsic-control	3
-packages/ui-mac/src/renderer/sidebar/shell-commands-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/sidebar/sidebar.css	color-literal	1

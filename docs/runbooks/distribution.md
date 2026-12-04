@@ -76,9 +76,8 @@ beta/prod 签名包在 `beforePack` 开始时会先 fetch 并核对:有未提交
 
 ```bash
 # 前端合并复验(REQ-012,546-sync 静默回归教训——v0.1.0 就是跳过这步翻的车):
-#    a. cd packages/ui-mac && bun test src/renderer/codepuppy-ui/upstream-anchors.test.ts   # 锚点契约必须绿
-#    b. CDP 截图关键屏(首页/会话/模型卡/composer/时间线)对上一版基线肉眼比对(visual-verify-required)
-#    上游 sync 后未做过 a+b 的树,禁止打 tag。
+#    CDP 截图关键屏(首页/会话/模型卡/composer/时间线)对上一版基线肉眼比对(visual-verify-required)
+#    上游 sync 后未做过这一步的树,禁止打 tag。
 
 # ①′ 刷新签名 V2 离线目录:cd packages/ui-mac && bun scripts/sync-catalog-snapshot.mjs
 #    离线校验: bun scripts/sync-catalog-snapshot.mjs --from-dir <目录发布方 checkout 或导出根>
@@ -310,4 +309,4 @@ Word / Excel / PowerPoint / PDF 四个文档工具的命令是 `<Resources>/offi
   3. 观察日志出现 `[cas-gc-scheduler] gc-success` 结构化摘要(worker 真跑通、非 gc-exception);
   4. 同时记录 main 事件循环最大延迟或 UI heartbeat,判定 **<100ms**(GC 期间 UI 无可感知冻结);
   5. 该 RC 的执行结果落 `docs/verification/`(唯一权威落点;此处只维护步骤,不存活跃结果)。
-- **耦合面复核**(C14):发版/re-freeze 前跑 `upstream-anchors` 契约测试;`providers.ts` 之外不得出现 alpha 组件直 import `@opencode-ai/app`;build 若被 brand/patch strict 拦下 = 上游子串漂移,更新清单而非放行。
+- **耦合面复核**(C14):renderer 不 import 任何上游前端包(ADR-056;`bun scripts/assert-frontend-design-system.ts` 的模块图规则判)。

@@ -1,5 +1,5 @@
 {
- "_source": "Sampled by the retired engine-adapter sampler (alpha-code#1668 L6; removed with the adapter in #1910) at 03f40af0e9: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. The build agent's `read *.env` ask fired on a mock `read .env`. `frame` is the raw permission.asked frame; `list` is GET /api/permission/request right after it. No ext runs here, so metadata is empty; tests add the four I7a keys.",
+ "_source": "Sampled by the retired engine-adapter sampler (#1668 L6; removed with the adapter in #1910) at 03f40af0e9: a real OpenCode 2 engine from this repo's packages/cli `serve`, isolated HOME/XDG, one git project, and the scripted OpenAI-compatible mock model next to the sampler. The build agent's `read *.env` ask fired on a mock `read .env`. `frame` is the raw permission.asked frame; `list` is GET /api/permission/request right after it. No ext runs here, so metadata is empty; tests add the four I7a keys.",
  "frame": {
   "id": "evt_23cc56f1d0018Kx8Rbcjx4u9u4",
   "created": 1796315901725,

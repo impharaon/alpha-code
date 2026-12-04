@@ -11,7 +11,7 @@ import { createNetworkEgressApproval } from "../../main/network-egress-approval"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import solidPlugin from "vite-plugin-solid"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -40,17 +40,29 @@ type TestRuntime = {
 }
 
 const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-settings-tools-render-"))
+// The bundle entry lives outside the production renderer (ADR-057: no test runtimes there): the 「工具」 section
+// exactly as features/settings mounts it, plus the network-egress card.
+// Under the package's node_modules/.cache so the entry resolves solid-js like the renderer does.
+const entryCache = join(import.meta.dir, "../../../node_modules/.cache")
+mkdirSync(entryCache, { recursive: true })
+const entryDirectory = mkdtempSync(join(entryCache, "settings-tools-entry-"))
+const entry = join(entryDirectory, "runtime.ts")
+writeFileSync(entry, [
+  `export { createComponent, createSignal } from "solid-js"`,
+  `export { render } from "solid-js/web"`,
+  `export { CodePuppySettingsTools } from ${JSON.stringify(join(import.meta.dir, "settings-tools"))}`,
+  `export { SettingsNetworkEgress } from ${JSON.stringify(join(import.meta.dir, "settings-network-egress"))}`,
+].join("\n"))
 await build({
   configFile: false,
   logLevel: "silent",
   plugins: [solidPlugin()],
-  resolve: { alias: { "@": join(import.meta.dir, "../../../../codepuppy-app/src") } },
   worker: { format: "es" },
   build: {
     emptyOutDir: true,
     outDir: runtimeDirectory,
     lib: {
-      entry: join(import.meta.dir, "settings-tools-test-runtime.tsx"),
+      entry,
       formats: ["es"],
       fileName: () => "settings-tools-test-runtime.js",
     },
@@ -80,6 +92,7 @@ afterEach(async () => {
 afterAll(async () => {
   await GlobalRegistrator.unregister()
   rmSync(runtimeDirectory, { recursive: true, force: true })
+  rmSync(entryDirectory, { recursive: true, force: true })
 })
 
 async function flush(times = 4) {

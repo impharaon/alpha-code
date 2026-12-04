@@ -54,7 +54,6 @@ review_after: 2027-05-09
 | `packages/ui/` | 上游共用 UI 组件 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/ui/package.json) |
 | `packages/web/` | 上游 Web 应用 | 无已核实的同仓清单依赖 | 见架构约束 | [入口](../../packages/web/package.json) |
 | `bin` | 本地辅助入口 | 见入口 | 见架构约束 | [入口](../../bin/) |
-| `frontend` | 仓内前端资产 | 见入口 | 见架构约束 | [入口](../../frontend/) |
 | `github` | 上游 GitHub 集成 | 见入口 | 见架构约束 | `git show 450e7b92412c780a7b5a75226bb8d49aaca24e22:github` |
 | `infra` | 上游基础设施定义 | 见入口 | 见架构约束 | [入口](../../infra/) |
 | `install` | 上游安装入口 | 见入口 | 见架构约束 | [入口](../../install) |
@@ -140,4 +139,4 @@ macOS 的 `execution-host.ts` 在引擎导入前安装 `execution-spawn-floor.ts
 
 `renderer/extensions/runtime-plugins.tsx` 复用现有 Dialog、Button 和通知样式，消费 main 的风险预览、运行状态与恢复动作；`extension-hub.tsx` 连接来源安装与原生启用，会话工作区挂载隔离通知。自动化历史仍使用专用自动化连接，不回落到交互实例。[批准组件与落地入口](../design/current/customization-center/components.md)；[运行验证与边界](../verification/opencode-js-runtime-plugins.md)。
 
-`packages/ui-mac/src/renderer/` 按 [ADR-056](../../.claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md) 的四层单向图演进：`design-system/` → `services/`（只经 preload 转发 IPC，不持状态，不读 stores）+ `stores/`（window 级状态，可用 services）→ `features/` → `shell/`；方向由 `scripts/assert-frontend-design-system.ts` 判。其余目录（`codepuppy-ui/`、`sidebar/`、`extensions/` 等）是过渡实现，仍借用冻结的 `@opencode-ai/app` 运行时，迁移进度见 [桌面界面统一计划](../specs/desktop-ux-standardization/plan.md) Slice 2。主窗口内原生视图（右栏预览、MCP 应用视图）的显隐与坐标只由 [`main/native-view-coordinator.ts`](../../packages/ui-mac/src/main/native-view-coordinator.ts) 决定：renderer 经 [`stores/native-view.ts`](../../packages/ui-mac/src/renderer/stores/native-view.ts) 认领唯一位置并上报模式与强模态，契约在 [`shared/native-view.ts`](../../packages/ui-mac/src/shared/native-view.ts)；独立外开的 HTML 预览窗口不受它管。
+`packages/ui-mac/src/renderer/` 按 [ADR-056](../../.claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md) 的四层单向图演进：`design-system/` → `services/`（只经 preload 转发 IPC，不持状态，不读 stores）+ `stores/`（window 级状态，可用 services）→ `features/` → `shell/`；方向由 `scripts/assert-frontend-design-system.ts` 判。其余目录（`codepuppy-ui/`、`sidebar/`、`extensions/` 等）是过渡实现，读的已是自有 stores/services 与原生 `@opencode/client`；冻结前端包、引擎适配器与 pin + 补丁已删除（`#1911`），迁移进度见 [桌面界面统一计划](../specs/desktop-ux-standardization/plan.md)。主窗口内原生视图（右栏预览、MCP 应用视图）的显隐与坐标只由 [`main/native-view-coordinator.ts`](../../packages/ui-mac/src/main/native-view-coordinator.ts) 决定：renderer 经 [`stores/native-view.ts`](../../packages/ui-mac/src/renderer/stores/native-view.ts) 认领唯一位置并上报模式与强模态，契约在 [`shared/native-view.ts`](../../packages/ui-mac/src/shared/native-view.ts)；独立外开的 HTML 预览窗口不受它管。

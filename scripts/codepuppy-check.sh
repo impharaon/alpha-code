@@ -69,11 +69,6 @@ CI_STEPS=(
   "docs-gate|Assert detect classified this diff (#895)|SUPERSET:同上"
   "upstream-guard|No literal NUL bytes in version-controlled files|MIRRORED"
   "upstream-guard|Fail on any modification to upstream package files|SUPERSET:committed delta ∪ 未提交工作树改动"
-  # `#976`:本地与 CI 跑同一个脚本,但**档位不同** —— 主 checkout 本身是浅克隆(.git/shallow 在),
-  # pin 对象取不到时本地判「未比对」(exit 2)只记 unverified、不拦 push;CI 侧 ROUNDTRIP_REQUIRE_PIN=1,
-  # 同一状态硬红(CI 自己控制 checkout 深度,取不到 pin 是接线坏了)。登记成 MIRRORED 会让
-  # 「本地绿 ⇒ CI 会绿」的依据变假 —— 那正是 `#777` 治的病。
-  "upstream-guard|Assert packages/codepuppy-app + packages/codepuppy-ui == pinned upstream + SOT patch (#976)|DEGRADED:本地 pin 取不到时判「未比对」(exit 2)不拦 push;CI 侧 ROUNDTRIP_REQUIRE_PIN=1,同一状态硬红"
   "typecheck|typecheck @codepuppy/contracts-consumer|MIRRORED"
   "typecheck|typecheck @codepuppy/ext|MIRRORED"
   "typecheck|typecheck ui-mac|MIRRORED"
@@ -84,7 +79,6 @@ CI_STEPS=(
   "test|bun test (contracts consumer fixtures)|MIRRORED"
   "test|bun test (ext)|MIRRORED"
   "test|bun test (ui-mac)|MIRRORED"
-  "test|bun test (app rolling pin, alpha 判据入门)|MIRRORED"
   "seed-assets|Assert seed/vendored resources present (B7)|MIRRORED"
   "docs-gate|Relative-link validity in changed Markdown|MIRRORED"
 )
@@ -147,29 +141,7 @@ else
   fail=1
 fi
 
-echo "▶ [2/14] packages/codepuppy-{app,ui} == pin + SOT 补丁(round-trip,#976)"
-# `#976`:ADR-034 起冻结前端(`#1668` 起落点 packages/codepuppy-{app,ui})是「上游 pin +
-# frontend/codepuppy-patches/codepuppy-frontend.patch」的投影,补丁是它唯一的改动记录 ⇒ 改了那两个
-# 目录而没重生补丁,任何按 pin + 补丁重建的人都会把改动**静默删除**(不是报错)。
-# 这在已合并历史上真的发生过:f420fe2bb…7281627ed 四个提交补丁缺 vendored `.tgz`,存活两天、
-# 零变红;没出事只因为 sync 那阵子一直红着没跑到还原步。
-#
-# 判据本体在 scripts/assert-frontend-patch-roundtrip.sh —— 它比的是 **git tree sha**
-# (临时 index → read-tree pin → apply --cached --binary 补丁 → write-tree),不是文件名集:
-# 名字集比较对内容漂移结构性失明(实测:改一行 packages/app 源码不重生补丁,bun-test-app.sh
-# 的两轴交叉 5 == 5 绿,扩到全部文件 46 == 46 仍绿)。行为判据 =
-# packages/ui-mac/src/main/frontend-patch-roundtrip.test.ts(起真 git 仓、造真的漂移、跑那个脚本本体)。
-# 三档结局(与 [9/14]/[10/14] 同形):0 一致 / 1 真漂移或测量作废(拦住)/ 2 未比对(浅克隆
-# 取不到 pin —— 不拦 push,但总结行不许再说「全绿」)。实测 0.2s。
-bash scripts/assert-frontend-patch-roundtrip.sh
-frontend_roundtrip_rc=$?
-case "$frontend_roundtrip_rc" in
-0) ;; # 脚本自己打了 ✓
-2) unverified=1 ;; # 脚本自己打了「未比对」
-*) echo "    ✗ packages/codepuppy-{app,ui} 与 SOT 补丁不一致 —— 按 pin + 补丁重建时会把上面点名的改动静默删掉"; fail=1 ;;
-esac
-unset frontend_roundtrip_rc
-
+# [2/14] 已退役:冻结前端的 pin + 补丁 round-trip 随 ADR-056(#1911)删除;编号保留,文档与测试的引用不漂移。
 echo "▶ [3/14] no literal NUL bytes in version-controlled files"
 # #760:字面 NUL 不会让运行时出错,它坏的是**验证手段** —— BSD grep / rg / file(1) 看到 NUL 就把
 # 整个文件判成二进制并静默返回空,于是「我 grep 过了,没有」变成假话。本仓 CLAUDE.md 要求
@@ -180,7 +152,7 @@ echo "▶ [3/14] no literal NUL bytes in version-controlled files"
 docs_gate_nul || fail=1
 
 # 串行 [4]:逐包 typecheck 限制同时常驻的编译器内存,完成后再让测试 worker 占用机器。
-echo "▶ [4/14] typecheck (alpha packages: contracts-consumer + ext + ui-mac + plugin + core + schema + frontend app/ui/session-ui/sdk-v1)"
+echo "▶ [4/14] typecheck (alpha packages: contracts-consumer + ext + ui-mac + plugin + core + schema)"
 # REQ-027:flag 必须在 `run` 之后 —— `bun --cwd X run Y` 在 bun 1.3.x 打印 usage 后静默退出 0(不执行脚本)。
 # `#1134`:opencode 也在这里。它是上游包,但 alpha 自有的判据文件(ADR-043 谓词:不在 origin/dev
 # 里 ∧ 自报家门)住在它的 test/ 下,而该包的 tsconfig **不排除** *.test.ts / *.cases.ts ⇒ 那些文件
@@ -197,17 +169,13 @@ if bun run --cwd packages/codepuppy-contracts-consumer typecheck \
   && bun run --cwd packages/ui-mac typecheck \
   && bun run --cwd packages/plugin typecheck \
   && bun run --cwd packages/core typecheck \
-  && bun run --cwd packages/schema typecheck \
-  && bun run --cwd packages/codepuppy-app typecheck \
-  && bun run --cwd packages/codepuppy-ui typecheck \
-  && bun run --cwd packages/codepuppy-session-ui typecheck \
-  && bun run --cwd packages/codepuppy-sdk-v1 typecheck; then
+  && bun run --cwd packages/schema typecheck; then
   echo "    ✓ typecheck"
 else
   echo "    ✗ typecheck failed"; fail=1
 fi
 
-echo "▶ [5/14] contract lock + unit tests (contracts-consumer + ext + ui-mac + app)"
+echo "▶ [5/14] contract lock + unit tests (contracts-consumer + ext + ui-mac)"
 # REQ-062:ext 测试入门 —— 其中 prompt-rebrand drift 锁逐条断言转写子串仍在上游底座原文,
 # 上游 sync 改写底座即红(ADR-015 合并验证的机械化)。
 #
@@ -215,12 +183,6 @@ echo "▶ [5/14] contract lock + unit tests (contracts-consumer + ext + ui-mac +
 # 同一个下界。裸 `bun test` 对「文件被清空 / 用例被条件注册成零条 / 指定文件不存在」都会
 # 打印 `Ran 0 tests` 并**退出 0**(`#647` 已实测)。CI 早在 #647 就修掉了这个假绿,
 # 而本地这道门原样留着 —— 于是「本地绿」在闸门被清空时也成立。
-# `#946`:packages/app(滚动 pin,ADR-034)不能裸进 bun-test-floor —— pin 849c2598 自带一条
-# 上游红(i18n parity),整包硬塞 = 恒红门(#754 形态);完全不跑 = 写在那个包里的 alpha
-# 判据「合并前跑不到」(#933:一处真红瞒过一整轮)。scripts/bun-test-app.sh 以 CI=1 钉
-# 上游自己的 CI 口径(既有红被上游 skipIf 治住、新红默认拒),并把 codepuppy-frontend.patch
-# 里的 alpha 判据文件逐个点名重跑、逐文件判精确条数(删文件/删用例/skipIf 包住都当场红,
-# 整包地板抓不到)。
 # `#1086`:ui-mac 全量带 base fail-set 棘轮 —— scripts/known-fails.tsv(静态、人手维护、
 # 逐测试点名)里的已知红放行,**清单外的红拦住并点名**,无法逐测试归因的失败一律拦住
 # (判官 = scripts/known-fails-compare.py;junit 为权威、console 双轴交叉,轴打架即测量作废)。
@@ -238,7 +200,6 @@ echo "▶ [5/14] contract lock + unit tests (contracts-consumer + ext + ui-mac +
 #     `Cannot access 'E' before initialization`(单文件 `bun test --isolate` 同样复现)。共享的是模块,不是环境:
 #     每个用它的文件在自己的用例前装上宿主的 HOME / XDG 与启动文档、用例后还原,所以按任何文件顺序都互不干扰。
 #     不导入该宿主的预期红例另组 --parallel=3,按上游文件和 shell 行为拆开等待。
-#   · app 滚动 pin(bun-test-app.sh):整包 2s,没有并行的收益,保持串行。
 #   CI 的同名步骤(codepuppy-ci.yml,已停用)仍是串行命令,故这些步骤的档位不变(MIRRORED = 同一脚本、同一下界、同一已知红清单)。
 # 选择与层校验只在共享工具;runner 保留包内分组与每层 JUnit 报告。
 unit_tests() {

@@ -460,3 +460,123 @@ describe("外壳(AC-02 / AC-13)", () => {
     expect(text(page())).toContain("登录后可以查看账户与用量")
   })
 })
+
+// REQ-147(ac#1207)更新状态条:旧账户浮层随旧侧栏删除,呈现落在窄栏的 `UpdaterPill`,「检查更新」在头像菜单里。
+describe("窄栏更新状态条(REQ-147)", () => {
+  const VERSION_SENTINEL = "9.9.7-ac1207-sentinel"
+  const MESSAGE_SENTINEL = "boom-ac1207-sentinel"
+  type UpdaterState = import("../src/shared/updater-types").UpdaterState
+
+  async function mountShell(initial?: UpdaterState) {
+    const calls = { check: 0, install: 0 }
+    let push: ((state: UpdaterState) => void) | undefined
+    ;(window as unknown as { api: unknown }).api = {
+      auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+    }
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    shell.setShellMode("chat")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    mount(() =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => undefined,
+                chat: () => document.createElement("div"),
+                onOpenSession: () => {},
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: {
+                  login() {},
+                  logout() {},
+                  openLink() {},
+                  checkUpdates: () => void calls.check++,
+                  installUpdate: () => void calls.install++,
+                  subscribeUpdater: (cb) => {
+                    push = cb
+                    if (initial) cb(initial)
+                    return () => {}
+                  },
+                },
+              })
+            },
+          })
+        },
+      }),
+    )
+    await flush(5)
+    return {
+      calls,
+      push: async (state: UpdaterState) => {
+        expect(push, "窄栏应已订阅更新状态").toBeDefined()
+        push!(state)
+        await flush(5)
+      },
+    }
+  }
+  const pill = () => document.querySelector(".ui-updater-pill")
+
+  test("AC1:头像菜单点「检查更新」后,五个状态各有可见文案且互不相同(载荷哨兵逐字出现)", async () => {
+    const shell = await mountShell()
+    expect(pill(), "初始(disabled)不画更新条").toBeNull()
+    const trigger = host.querySelector('.rail [aria-label="账户与偏好"]') ?? host.querySelector(".rail-btn[aria-haspopup]")
+    expect(trigger, "窄栏头像菜单未挂载").not.toBeNull()
+    trigger!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" }))
+    click(trigger)
+    await flush(10)
+    const item = [...document.querySelectorAll('[role="menuitem"]')].find((node) => text(node).startsWith("检查更新"))
+    expect(item, "菜单里没有「检查更新」").toBeDefined()
+    item!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }))
+    click(item)
+    await flush(10)
+    expect(shell.calls.check).toBe(1)
+
+    const states: UpdaterState[] = [
+      { status: "checking" },
+      { status: "downloading", version: VERSION_SENTINEL },
+      { status: "ready", version: VERSION_SENTINEL },
+      { status: "up-to-date" },
+      { status: "error", message: MESSAGE_SENTINEL },
+    ]
+    const copies: string[] = []
+    for (const state of states) {
+      await shell.push(state)
+      const el = pill()
+      expect(el, `status=${state.status} 应有可见呈现`).not.toBeNull()
+      expect(el!.getAttribute("data-status")).toBe(state.status)
+      const copy = text(el)
+      expect(copy.length).toBeGreaterThan(0)
+      expect(copy.includes("codepuppy.updater."), `裸 i18n key:${copy}`).toBe(false)
+      copies.push(copy)
+    }
+    expect(new Set(copies).size, copies.join(" | ")).toBe(states.length)
+    expect(copies[1]).toContain(VERSION_SENTINEL)
+    expect(copies[2]).toContain(VERSION_SENTINEL)
+    expect(copies[4]).toContain(MESSAGE_SENTINEL)
+  })
+
+  test("AC2:订阅回放 ready(重启恢复投影)→ 零交互即可见安装入口,点它调 install", async () => {
+    const shell = await mountShell({ status: "ready", version: VERSION_SENTINEL })
+    const el = pill()
+    expect(el, "ready 回放后更新条直接可见").not.toBeNull()
+    expect(text(el)).toContain(VERSION_SENTINEL)
+    const install = [...el!.querySelectorAll("button")].find((button) => !button.getAttribute("aria-label"))
+    expect(install, "ready 态应有安装按钮").toBeDefined()
+    click(install)
+    await flush(5)
+    expect(shell.calls.install).toBe(1)
+  })
+
+  test("反例:未主动检查时 up-to-date 不显示(可见性由映射门控,不是常亮)", async () => {
+    await mountShell({ status: "up-to-date" })
+    expect(pill()).toBeNull()
+  })
+})

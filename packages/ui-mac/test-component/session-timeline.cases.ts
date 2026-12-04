@@ -133,7 +133,6 @@ const previewFixture = await import("./inline-preview.fixture")
 const previewShell = await import("../src/renderer/codepuppy-ui/session-workspace/session-workspace-shell")
 const previewRightPanel = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
 const previewFiles = await import("../src/renderer/codepuppy-ui/session-rail/files/session-rail-files")
-const previewArtifacts = await import("../src/renderer/codepuppy-ui/session-rail/artifacts/session-rail-artifacts")
 const i18n = await import("../src/renderer/i18n")
 
 const disposers: Array<() => void> = []
@@ -4144,7 +4143,6 @@ function mountInlinePreview(parts: unknown[]) {
     timeline: (rail) => solid.createComponent(binding.CodePuppySessionTimeline, { rail }),
     panels: {
       files: (rail) => solid.createComponent(previewFiles.SessionRailFiles, { live, rail }),
-      artifacts: (rail) => solid.createComponent(previewArtifacts.SessionRailArtifacts, { live, rail }),
     },
   }), host))
   return host

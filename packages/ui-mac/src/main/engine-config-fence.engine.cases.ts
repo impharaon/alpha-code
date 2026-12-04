@@ -39,6 +39,7 @@ import { policyWorkspace } from "../../../ext/src/policy/index"
 import { publishProviderAllowList, providerAllowList } from "../../../ext/src/provider-allow"
 import { createEngineClient } from "../renderer/services/engine-client"
 import { buildPromptRequest, permLocksAgent, v1PromptModelFields } from "../renderer/codepuppy-ui/composer-state"
+import type { PromptPartInput } from "../renderer/services/engine-shapes"
 import { toolCardHeadOf } from "../renderer/codepuppy-ui/session-timeline/cards/tool-card-model"
 
 type Arm = "production" | "fresh" | "control" | "noprecreate"
@@ -663,7 +664,7 @@ describe.if(ARM === "fresh")("fresh machine: no engine data directory, no ~/.ope
       const req = buildPromptRequest({ text, model: null, effort: null, perm: "allow", agent: "plan" })
       expect(req.agent).toBe("plan")
       const before = model.requests.length
-      await client.session.promptAsync(sessionID, { parts: req.parts, agent: req.agent, ...v1PromptModelFields({ providerID: "codepuppy", id: platformModel }) })
+      await client.session.promptAsync(sessionID, { parts: req.parts as PromptPartInput[], agent: req.agent, ...v1PromptModelFields({ providerID: "codepuppy", id: platformModel }) })
       const settled = running.send("POST", `/api/experimental/session/${sessionID}/wait`)
       for (let i = 0; i < 400; i++) {
         if (await Promise.race([settled.then(() => true), Bun.sleep(40).then(() => false)])) break

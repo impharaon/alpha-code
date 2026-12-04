@@ -39,6 +39,7 @@ import { byokModelMeta, isByokEngineId, TITLE_VARIANT_ALIAS } from "../shared/co
 import { getModelCatalog } from "./codepuppy-models"
 import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
 import { secretFilePath } from "./codepuppy-secret-files"
+import type { PromptPartInput } from "../renderer/services/engine-shapes"
 
 const sandbox = engineSandbox()
 
@@ -184,7 +185,7 @@ async function machine(name: string, mutate?: (models: (providerID: string, id: 
     const marker = `[cp-badge:${++sends}]`
     const sessionID = (await client.session.create({ directory: host.projectDirectory })).id
     const request = buildPromptRequest({ text: `hi ${marker}`, model: row.model, effort: variant ?? null, perm: DEFAULT_PERM, agent: null })
-    const accepted = await client.session.promptAsync(sessionID, { parts: request.parts, ...(request.agent ? { agent: request.agent } : {}), ...v1PromptModelFields(request.model) }).then(
+    const accepted = await client.session.promptAsync(sessionID, { parts: request.parts as PromptPartInput[], ...(request.agent ? { agent: request.agent } : {}), ...v1PromptModelFields(request.model) }).then(
       () => 204,
       () => 500,
     )

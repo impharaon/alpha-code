@@ -9,7 +9,7 @@ import { resolveEngineStoragePaths } from "./engine-paths"
 // 真路径:嵌进 sidecar 的引擎(test-component/codepuppy-engine.ts:生产注入 + 真 ext)+ 本机模型桩;期限由运维导出的
 // `CODEPUPPY_PERMISSION_ASK_TIMEOUT_MS=500` 经 main 的生产构建器写进启动文档的 permission.askTimeoutMs(`#1698` R6:此前这个变量被 sidecar
 // 白名单丢掉,正式包里导出了也不生效),引擎每次请求现读文档;「请求审批」档的 shell 调用等审批到期 ⇒ 引擎写下这次工具调用的失败;
-// 引擎的消息经桌面同一个适配器(packages/codepuppy-app/src/utils/session-message.ts 的 normalizeSessionMessages)变成 v1 形状的工具部件,
+// 引擎的消息经桌面同一个投影(src/renderer/services/engine-shapes.ts 的 toMessages)变成界面形状的工具部件,
 // 再交给卡片模型的分类(toolCardHeadOf)。另判模型下一轮读到的是同一句话(与 0.1.26 一样,模型与用户读到的是同一句)。
 // 已知的坏(实测):内核块写的是英文「This approval request waited N s …」⇒ 卡片不认,askTimedOut 缺席。
 //
@@ -17,7 +17,7 @@ import { resolveEngineStoragePaths } from "./engine-paths"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
 import { codepuppyEngine, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
-import { normalizeSessionMessages } from "../../../codepuppy-app/src/utils/session-message"
+import { toMessages } from "../renderer/services/engine-shapes"
 import { toolCardHeadOf } from "../renderer/codepuppy-ui/session-timeline/cards/tool-card-model"
 import { buildCodePuppyBootstrap } from "./codepuppy-bootstrap-build"
 
@@ -59,8 +59,7 @@ describe("#1214 AC2:审批等到期限无人应答 ⇒ 工具卡认出「审批�
     await send("POST", `/api/experimental/session/${sessionID}/wait`)
 
     const source = (await send("GET", `/api/session/${sessionID}/message?order=asc`)).json.data
-    const { parts } = normalizeSessionMessages(sessionID, source)
-    const tool = [...parts.values()].flat().find((part) => part.type === "tool" && part.tool === "shell")
+    const tool = toMessages(sessionID, source).flatMap((message) => message.parts).find((part) => part.type === "tool" && part.tool === "shell")
     expect(tool?.type).toBe("tool")
     expect(tool && tool.type === "tool" ? tool.state.status : undefined).toBe("error")
     const head = toolCardHeadOf(tool as never)

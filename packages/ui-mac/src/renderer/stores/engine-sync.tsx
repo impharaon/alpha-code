@@ -142,7 +142,18 @@ const ASKS: Partial<Record<EngineEvent["type"], true>> = { "permission.asked": t
 const group = <T extends { id: string; sessionID: string }>(items: readonly T[]) =>
   items.reduce<Record<string, T[]>>((all, item) => ((all[item.sessionID] ??= []).push(item), all), {})
 
-type Child = { state: DirectoryState; setState: SetStoreFunction<DirectoryState>; loaded: Set<string>; settled: Set<string>; asked: Map<string, { sessionID: string; id: string }>; booting?: Promise<void> }
+type Child = {
+  state: DirectoryState
+  setState: SetStoreFunction<DirectoryState>
+  loaded: Set<string>
+  settled: Set<string>
+  asked: Map<string, { sessionID: string; id: string }>
+  booting?: Promise<void>
+  /** 每次引导加一;被更新的引导顶替的那次丢掉自己的快照。 */
+  generation: number
+  /** 引导期间到达的事件按到达顺序暂存,快照落下后立刻重放,免得旧快照盖掉新事件。 */
+  buffer?: EngineEvent[]
+}
 export type EngineSyncListener = (directory: string, event: EngineEvent) => void
 
 const isNotFound = (error: unknown) => /NotFound/.test((error as { name?: string; _tag?: string })?._tag ?? (error as Error)?.name ?? "")
@@ -163,7 +174,7 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
     const existing = children.get(directory)
     if (existing) return existing
     const [state, setState] = createStore(emptyDirectory())
-    const created: Child = { state, setState, loaded: new Set(), settled: new Set(), asked: new Map() }
+    const created: Child = { state, setState, loaded: new Set(), settled: new Set(), asked: new Map(), generation: 0 }
     children.set(directory, created)
     void bootstrap(directory)
     return created
@@ -172,6 +183,8 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
   async function bootstrap(directory: string) {
     const target = children.get(directory)
     if (!target) return
+    const generation = ++target.generation
+    target.buffer ??= []
     target.settled = new Set()
     target.asked = new Map()
     const at = { location: { directory } }
@@ -188,6 +201,7 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
       const fresh = <T extends { id: string; sessionID: string }>(listed: readonly T[], live: readonly T[]) =>
         group([...new Map([...listed, ...live].filter((item) => !target.settled.has(item.id)).map((item) => [item.id, item])).values()])
       const live = <T,>(list: Record<string, T[]>) => Object.values(list).flat().filter((item) => target.asked.has((item as { id: string }).id))
+      if (generation !== target.generation) return
       target.setState(
         produce((draft) => {
           if (path.status === "fulfilled") draft.path = path.value
@@ -207,11 +221,16 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
           draft.status = sessions.status === "fulfilled" ? "ready" : "error"
         }),
       )
+      replay(directory, target)
       for (const failed of [path, sessions, active, permissions, forms, mcp, vcs]) if (failed.status === "rejected") console.error("[engine] bootstrap read failed", directory, failed.reason)
       await Promise.all([...target.loaded].map((sessionID) => syncSession(directory, sessionID).catch((error) => console.error("[engine] session reload failed", sessionID, error))))
     })()
     target.booting = run
-    await run.finally(() => target.booting === run && (target.booting = undefined))
+    await run.finally(() => {
+      if (target.booting === run) target.booting = undefined
+      // 引导中途抛错也不能把事件永远压在缓冲里。
+      if (generation === target.generation && target.buffer) replay(directory, target)
+    })
   }
 
   /** 打开一个会话:读消息(收件箱、回合改动一起)与会话信息;不在了记 sessionNotFound。 */
@@ -236,6 +255,20 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
     }
   }
 
+  /** 快照落下之后按到达顺序重放引导期间的事件,然后回到直接归约。 */
+  function replay(directory: string, target: Child) {
+    const pending = target.buffer ?? []
+    target.buffer = undefined
+    for (const event of pending) reduceInto(directory, target, event)
+  }
+
+  function reduceInto(directory: string, target: Child, event: EngineEvent) {
+    target.setState(produce((draft) => reduceDirectory(draft, event)))
+    if (event.type === "server.instance.disposed") void bootstrap(directory)
+    if (event.type === "mcp.status.changed") void mcpControl.list(directory).then((mcp) => target.setState("mcp", reconcile(mcp)), () => {})
+    if (event.type === "vcs.branch.updated") void client.vcs.get(directory).then((vcs) => target.setState("vcs", vcs), () => {})
+  }
+
   function apply(directory: string, event: EngineEvent) {
     if (event.type === "server.connected") {
       setGlobal("connected", true)
@@ -249,10 +282,8 @@ export function createEngineSync(input: { client: EngineClient; openLink?: (url:
       const id = (event.properties as { requestID?: string; id?: string }).requestID ?? (event.properties as { id?: string }).id
       if (SETTLES[event.type] && id) target.settled.add(id)
       if (ASKS[event.type] && id) target.asked.set(id, { id, sessionID: (event.properties as { sessionID: string }).sessionID })
-      target.setState(produce((draft) => reduceDirectory(draft, event)))
-      if (event.type === "server.instance.disposed") void bootstrap(directory)
-      if (event.type === "mcp.status.changed") void mcpControl.list(directory).then((mcp) => target.setState("mcp", reconcile(mcp)), () => {})
-      if (event.type === "vcs.branch.updated") void client.vcs.get(directory).then((vcs) => target.setState("vcs", vcs), () => {})
+      if (target.buffer) target.buffer.push(event)
+      else reduceInto(directory, target, event)
     }
     for (const listener of listeners) listener(directory, event)
   }

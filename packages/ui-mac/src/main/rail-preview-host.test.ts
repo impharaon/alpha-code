@@ -801,6 +801,19 @@ describe("run artifact in the rail (design §4.3 rail-preview-open-artifact)", (
     expect(FakeWebContentsView.instances).toHaveLength(0)
   })
 
+  test("a slow artifact open that finishes after a newer preview opened is dropped and leaves the newer one alive", async () => {
+    const { sender } = attach()
+    const id = seed("report.html", "<html>slow</html>")
+    fs.writeFileSync(path.join(root, "b.html"), "<html>newer</html>")
+    const slow = openRailPreviewArtifact(sender as never, root, RUN, id, "html", BOUNDS)
+    const newer = openRailPreview(sender as never, root, "b.html", "html", BOUNDS)
+    expect(newer.ok).toBe(true)
+    const newerId = (newer as { previewId: string }).previewId
+    expect(await slow).toEqual({ ok: false, code: "artifact-error", reason: "superseded by a newer preview" })
+    expect(railPreviewStatus(newerId)).toMatchObject({ ok: true, open: true })
+    expect(FakeWebContentsView.instances).toHaveLength(1)
+  })
+
   test("an unknown artifact id carries resolveArtifact's reason verbatim", async () => {
     const { sender } = attach()
     seed("report.html", "<html></html>")

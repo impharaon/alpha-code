@@ -442,7 +442,29 @@ function sanitizeBounds(bounds: RailPreviewBounds): RailPreviewBounds | null {
  * workspace 圈禁 + symlink/目录拒 + 32MB 预算;每个 sender 至多一个(唯一 preview surface,
  * 新开自动替换旧的)。成功只返回 opaque previewId —— token/URL 不过 IPC。
  */
+/**
+ * 每个 sender 的打开代数:每次打开(同步入口)与关闭都加一。产物打开要等复核,复核期间同一 renderer 若已开了
+ * 别的预览或关掉了预览,这次打开就作废 —— 不建视图,也不替换掉后来的那个。
+ */
+const openGeneration = new WeakMap<WebContents, number>()
+const nextOpenGeneration = (sender: WebContents) => {
+  const next = (openGeneration.get(sender) ?? 0) + 1
+  openGeneration.set(sender, next)
+  return next
+}
+
 export function openRailPreview(
+  sender: WebContents,
+  workspaceDir: string,
+  relPath: string,
+  kind: RailPreviewKind,
+  bounds: RailPreviewBounds,
+): RailPreviewOpenResult {
+  nextOpenGeneration(sender)
+  return openRailPreviewNow(sender, workspaceDir, relPath, kind, bounds)
+}
+
+function openRailPreviewNow(
   sender: WebContents,
   workspaceDir: string,
   relPath: string,
@@ -556,15 +578,20 @@ export async function openRailPreviewArtifact(
   kind: RailPreviewKind,
   bounds: RailPreviewBounds,
 ): Promise<RailPreviewArtifactOpenResult> {
+  const generation = nextOpenGeneration(sender)
   const resolved = resolveArtifact(directory, runId, artifactId)
   if (!resolved.ok) return { ok: false, code: "artifact-error", reason: resolved.reason }
   const checked = await verifyArtifact(directory, runId, artifactId)
+  if (openGeneration.get(sender) !== generation) {
+    writeLog("rail-preview", "open superseded", { kind })
+    return { ok: false, code: "artifact-error", reason: "superseded by a newer preview" }
+  }
   if (!checked.ok) return { ok: false, code: "artifact-error", reason: checked.reason }
   if (checked.entry.local.state !== "verified")
     return { ok: false, code: "artifact-error", reason: `artifact not verified (${checked.entry.local.state})` }
   const runDir = safeResolveInCodePuppy(directory, "runs", runId)
   if (!runDir) return { ok: false, code: "artifact-error", reason: "run directory escapes the project" }
-  return openRailPreview(sender, runDir, checked.entry.local.savedPath, kind, bounds)
+  return openRailPreviewNow(sender, runDir, checked.entry.local.savedPath, kind, bounds)
 }
 
 /** 协调器的执行面之一:坐标(已乘缩放、已取整)。renderer 不再直接调用。 */
@@ -587,6 +614,7 @@ export function setRailPreviewVisible(previewId: string, visible: boolean): { ok
 export function closeRailPreview(previewId: string): { ok: boolean } {
   const record = previews.get(previewId)
   if (!record) return { ok: false }
+  nextOpenGeneration(record.sender)
   closeRecord(record, "closed")
   return { ok: true }
 }

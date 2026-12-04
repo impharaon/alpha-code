@@ -32,6 +32,7 @@ function fakeEngine() {
     sessions: [sessionInfo()] as Array<ReturnType<typeof sessionInfo>>,
     mcp: [] as unknown[],
     diff: [] as unknown[],
+    active: {} as Record<string, unknown>,
     gate: undefined as Promise<void> | undefined,
     onReply: (_requestID: string) => {},
   }
@@ -56,7 +57,7 @@ function fakeEngine() {
     ["GET", /^\/api\/info$/, () => json({ version: "2.2.6" })],
     ["GET", /^\/api\/location$/, () => json({ directory: D, project: { id: "prj_1", canonical: D } })],
     ["GET", /^\/api\/session$/, (call) => json({ data: state.sessions.filter((item) => !call.query.get("project") || item.projectID === call.query.get("project")), cursor: {} })],
-    ["GET", /^\/api\/session\/active$/, () => json({ data: {} })],
+    ["GET", /^\/api\/session\/active$/, () => json({ data: state.active })],
     ["GET", /^\/api\/session\/([^/]+)\/message$/, () => json({ data: [...state.messages].reverse(), cursor: {} })],
     ["GET", /^\/api\/session\/([^/]+)\/inbox$/, () => json({ data: state.inbox })],
     ["GET", /^\/api\/session\/([^/]+)\/diff$/, () => json({ data: state.diff })],
@@ -167,6 +168,25 @@ describe("engine sync: live projection into the directory store", () => {
     expect(page.messages.map((item) => item.info.id)).toContain("msg_q")
     sync.dispose()
   })
+
+  test("events that arrive while the bootstrap snapshot is in flight win over that snapshot", async () => {
+    const engine = fakeEngine()
+    engine.state.active = { [S]: {} }
+    let release = () => {}
+    engine.state.gate = new Promise<void>((resolve) => (release = resolve))
+    const sync = createEngineSync({ client: createEngineClient(SIDECAR, { fetch: engine.fetch }) })
+    const dir = sync.directory(D)
+    await waitFor(() => engine.calls.some((call) => call.path === "/api/session/active") && engine.calls.some((call) => call.path === "/api/permission/request"), "bootstrap reads in flight")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const session = (id: string, title: string) => ({ id, slug: id, projectID: "prj_1", directory: D, title, version: "2", time: { created: 1, updated: 2 } })
+    sync.apply(D, { type: "session.status", properties: { sessionID: S, status: { type: "idle" } } })
+    sync.apply(D, { type: "session.updated", properties: { info: session(S, "renamed") } })
+    sync.apply(D, { type: "session.created", properties: { info: session("ses_2", "new") } })
+    release()
+    await dir.ready()
+    expect(dir.state.session_status[S]).toEqual({ type: "idle" })
+    expect(dir.state.session.map((item) => [item.id, item.title])).toEqual([[S, "renamed"], ["ses_2", "new"]])
+  })
 })
 
 describe("approvals, questions and MCP input", () => {
@@ -179,11 +199,15 @@ describe("approvals, questions and MCP input", () => {
     let release!: () => void
     engine.state.gate = new Promise<void>((resolve) => (release = resolve))
     engine.state.permissions = [permission("per_1"), permission("per_2")]
+    const received: string[] = []
+    sync.on((_, event) => event.type === "permission.asked" && received.push(event.properties.id))
     const dir = sync.directory(D)
     await waitFor(() => engine.calls.some((call) => call.path === "/api/permission/request"), "list in flight")
     engine.push({ type: "permission.replied", location: { directory: D }, data: { sessionID: S, requestID: "per_1", reply: "once" } })
     engine.push({ type: "permission.asked", location: { directory: D }, data: permission("per_3") })
-    await waitFor(() => !!dir.state.permission[S]?.some((item) => item.id === "per_3"), "live ask")
+    await waitFor(() => received.includes("per_3"), "live ask")
+    // 引导快照落下之前,中途到达的事件只暂存,不进 store。
+    expect(dir.state.permission[S]?.some((item) => item.id === "per_3")).toBeFalsy()
     release()
     await dir.ready()
     expect(dir.state.permission[S]!.map((item) => item.id)).toEqual(["per_2", "per_3"])

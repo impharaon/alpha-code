@@ -26,7 +26,7 @@ last_reviewed: 2026-12-04
 
 - 用户：用桌面端对话、管理项目、扩展与定时任务的人。
 - 核心路径：选模块 → 在左栏选内容 → 主区完成操作 → 在同一右栏预览结果 → 返回对话继续工作。
-- 包括：已批 I-01～I-14 的导航、组件、设置、预览、回答富内容及全局活动/用量/模型/记忆/会话表面；合流前端唯一权威 I-01～I-04 的底座与依赖治理。
+- 包括：已批 I-01～I-14 的导航、组件、设置、预览、回答富内容及全局活动/用量/模型/记忆/会话表面；合流前端唯一权威 I-01～I-04 的底座与依赖治理；按 U-06（「应该增加前后端的接口的对齐吧，如果后端缺少必要的接口也应该增加对吧。不必考虑向后兼容 0.2.x 0.1.x 的版本了，可以卸掉一些包袱做瘦身」）同步补齐缺失的前后端对齐接口，并卸掉 `0.1.x` / `0.2.x` 一次性迁移与历史兼容包袱。
 - 不包括：改变 OpenCode 2 会话执行/权限/计费语义；新增引擎代次；跨平台新增系统沙盒；另造云端记忆协议；新建分享服务；本提交不实现门禁或生产 UI。
 - 依赖：本规格与 Claude Opus UX 样张一起审批，随后分层实施。账户/额度/云任务、记忆、MCP 与权限仍消费各自已有权威，不在 UI 重建业务判断。
 - 范围取舍：本期保留所有映射表能力；不采纳多预览页签、独立产物管理页签和全局设置手动保存；理由是减少同一内容的多个入口与保存步骤，出处 U-01/U-04、P-01～P-03。重型看板/办公排版说明按需提供，不常驻长说明。
@@ -148,4 +148,4 @@ last_reviewed: 2026-12-04
 | 版本 | 日期 | 自查与跨模型对抗审计 | 批准人 | 原话或链接 | 遗留去向 |
 | --- | --- | --- | --- | --- | --- |
 | 意图基线 | 2026-12-04 | 继承 Gemini 4 Carbon 整合、Claude Opus 与 Codex gpt-6.1-sol 的意图审查收据 | owner | [U-04「确认」](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/originals/INT-desktop-ux-standardization.chat.md#u-04)：蓝图与 Layer 0/1 启动 | 正式规格与样张联合审批 |
-| v1 | 2026-12-04 | 作者自查（Codex designer）+ 非作者双模型对抗审计（Claude Opus + Gemini 4 Carbon）及样张交叉审计（Codex gpt-6.1-sol + Gemini 4 Carbon）并完成合并吸收 | owner | [U-05](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/originals/INT-desktop-ux-standardization.chat.md#u-05)「符合预期，批准。检查之前 0.3.0 0.3.1 的 handoff，本session 作为 0.3.2 的发包全部纳入本期开发。gemini 只做编排，claude opus主刀开发，codex对抗性审计，全面完成前端优化的所有点。」 | 无；进入技术设计终稿冻结与分层实施 |
+| v1 | 2026-12-04 | 作者自查（Codex designer）+ 非作者双模型对抗审计（Claude Opus + Gemini 4 Carbon）及样张交叉审计（Codex gpt-6.1-sol + Gemini 4 Carbon）并完成合并吸收 | owner | [U-05](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/originals/INT-desktop-ux-standardization.chat.md#u-05)「符合预期，批准……本session 作为 0.3.2 的发包全部纳入本期开发。gemini 只做编排，claude opus主刀开发，codex对抗性审计，全面完成前端优化的所有点。」；U-06（2026-12-04 16:02）「应该增加前后端的接口的对齐吧，如果后端缺少必要的接口也应该增加对吧。不必考虑向后兼容 0.2.x 0.1.x 的版本了，可以卸掉一些包袱做瘦身。」 | 无；进入技术设计终稿冻结与分层实施 |

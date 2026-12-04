@@ -31,7 +31,7 @@ export type ModelPickerRow = {
   engineIndependent?: true
 }
 
-/** alpha-code#1558:品牌 → 上游 `ProviderIcon` 图标集(`@opencode-ai/ui` provider-icons/sprite.svg)里的图形 id。
+/** alpha-code#1558:品牌 → 设计系统 `ProviderMark`(design-system/provider-marks.ts)里的图形 id。
  *  App 内固定小表(方案 req236 §2.6);新品牌要有自己的图标需要发版,表外品牌与自定义节点回落为图标组件自带的
  *  通用图形 `synthetic`。不新增图形资源。 */
 const BRAND_ICONS = new Map([

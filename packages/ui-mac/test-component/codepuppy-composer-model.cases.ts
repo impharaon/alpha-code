@@ -4907,9 +4907,7 @@ describe("#1558 输入框模型按钮与添加供应商卡按品牌出图", () =
     expect(composerModel()).toBeNull()
     expect(chipIcon(mounted.host)?.classList.contains("neutral")).toBe(true)
     expect(chipIcon(mounted.host)?.getAttribute("aria-hidden")).toBe("true")
-    expect(chipIcon(mounted.host)?.querySelector('svg[data-component="provider-icon"] use')?.getAttribute("href")).toEndWith(
-      "#synthetic",
-    )
+    expect(chipIcon(mounted.host)?.querySelector('svg[data-provider-mark="synthetic"]')?.innerHTML).toContain("stroke=\"currentColor\"")
     expect(visibleText(chipButton(mounted.host)!)).not.toContain("α")
     expect(mounted.host.querySelector('[data-kind="model"] .a-pico')).toBeNull()
 

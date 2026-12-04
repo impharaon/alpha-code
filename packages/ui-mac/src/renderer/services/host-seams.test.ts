@@ -256,6 +256,18 @@ describe("window stores: tabs, layout, commands, terminal, platform", () => {
     expect(JSON.parse(storage.writes.at(-1)![1])).toHaveLength(2)
   })
 
+  test("tabs.recent: the tab being looked at is written as { key } next to the tab list, once per change", async () => {
+    const storage = memoryStorage()
+    const state = createTabsState(storage, () => "draft_1")
+    await tick()
+    const draft = state.newDraft({ server: "sidecar", directory: "/w" })
+    state.markRecent(draft)
+    state.markRecent(draft)
+    state.markRecent({ type: "session", server: "sidecar", sessionId: "ses_1", directory: "/p" })
+    const recent = storage.writes.filter(([key]) => key === "tabs.recent").map(([, value]) => JSON.parse(value))
+    expect(recent).toEqual([{ key: "draft:draft_1" }, { key: "sidecar\nses_1" }])
+  })
+
   test("layout file tabs: neighbour takes over on close, per-session persistence", async () => {
     expect(closeFileTab({ all: ["a", "b", "c"], active: "b" }, "b")).toEqual({ all: ["a", "c"], active: "c" })
     expect(closeFileTab({ all: ["a", "b"], active: "b" }, "b")).toEqual({ all: ["a"], active: "a" })

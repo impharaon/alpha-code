@@ -5,6 +5,7 @@
 // 同一个事实让位。时间线、输入框、右栏与活动胶囊是 3B / 3C / 3D 的内容,经 props 挂进来,外壳不读它们的状态。
 import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
 import type { DesktopMode } from "../../shared/native-view"
+import type { WslServersPlatform } from "../../shared/wsl-types"
 import { AppShell as Frame, type ShellModule } from "../design-system"
 import { sidebarCollapsed, toggleSidebar } from "../sidebar/sidebar-state"
 import type { CodePuppyProjectsApi, CodePuppySession, ServerInfo } from "../sidebar/use-projects"
@@ -21,7 +22,7 @@ import { ActivityPill, type ActivityOrigin } from "../features/activity"
 import { AccountUsagePage } from "../features/account"
 import { ModelsProvidersPage } from "../features/models"
 import { MemoryStoragePage } from "../features/memory"
-import { RuntimesPage } from "../features/runtimes"
+import { RuntimesSettings } from "../features/runtimes"
 import { openSettingsSection, setShellMode, settingsSectionNow, shellMode } from "./mode"
 import { ChatSidebar } from "./chat-sidebar"
 import { commandItems, extensionItems, fileSource, sessionItems, settingsItems } from "./palette-sources"
@@ -74,6 +75,8 @@ export type AppShellProps = {
   onGoForward?: () => void
   mac?: boolean
   railApi?: RailMenuApi
+  /** Windows 的 WSL 管理器;有它时「运行环境 → WSL → 打开设置」可用。 */
+  wsl?: WslServersPlatform
 }
 
 export function AppShell(props: AppShellProps) {
@@ -95,7 +98,7 @@ export function AppShell(props: AppShellProps) {
     registerSettingsSlot("account", () => <AccountUsagePage />),
     registerSettingsSlot("models", () => <ModelsProvidersPage />),
     registerSettingsSlot("memory", (context) => <MemoryStoragePage projectDirectory={context.directory} />),
-    registerSettingsSlot("runtimes", () => <RuntimesPage />),
+    registerSettingsSlot("runtimes", () => <RuntimesSettings wsl={props.wsl} />),
   ]
   onCleanup(() => unregister.forEach((off) => off()))
 

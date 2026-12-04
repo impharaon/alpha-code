@@ -42,7 +42,7 @@ const { ActivityPill } = await import("../src/renderer/features/activity/index")
 const { AccountUsagePage } = await import("../src/renderer/features/account/index")
 const { ModelsProvidersPage } = await import("../src/renderer/features/models/index")
 const { MemoryStoragePage, ContextMeter } = await import("../src/renderer/features/memory/index")
-const { RuntimesPage } = await import("../src/renderer/features/runtimes/index")
+const { RuntimesPage, RuntimesSettings } = await import("../src/renderer/features/runtimes/index")
 
 let host: HTMLDivElement
 let dispose: (() => void) | undefined
@@ -316,5 +316,66 @@ describe("RuntimesPage(AC-12)", () => {
     await flush(10)
     expect(installs).toEqual(["sensevoice"])
     expect(opened).toEqual(["wsl"])
+  })
+})
+
+describe("运行环境 → WSL 设置(spec 设置能力保留映射「WSL」)", () => {
+  test("「打开设置」打开 WSL 对话框:本体与发行版状态来自 main;连接、启动、移除、刷新都交给 main", async () => {
+    const calls: string[] = []
+    let push: (event: { type: "state"; state: unknown }) => void = () => {}
+    const state = {
+      runtime: { available: true, version: "2.3.24", error: null },
+      installed: [
+        { name: "Ubuntu", version: 2, isDefault: true },
+        { name: "Debian", version: 2, isDefault: false },
+      ],
+      online: [],
+      distroProbes: {},
+      opencodeChecks: {},
+      pendingRestart: false,
+      servers: [{ config: { id: "wsl:Ubuntu", distro: "Ubuntu" }, runtime: { kind: "stopped" } }],
+      job: null,
+    }
+    const wsl = {
+      getState: async () => state,
+      subscribe: (cb: typeof push) => ((push = cb), () => {}),
+      probeRuntime: async () => void calls.push("probe"),
+      refreshDistros: async () => void calls.push("distros"),
+      installWsl: async () => void calls.push("install-wsl"),
+      installDistro: async () => {},
+      probeAddable: async () => {},
+      installOpencode: async () => {},
+      openTerminal: async (name: string) => void calls.push(`terminal:${name}`),
+      addServer: async (distro: string) => (calls.push(`add:${distro}`), { id: `wsl:${distro}`, distro }),
+      removeServer: async (id: string) => void calls.push(`remove:${id}`),
+      startServer: async (id: string) => void calls.push(`start:${id}`),
+    }
+    api({ runtimes: { status: async () => [{ id: "wsl", state: "ready", actions: ["open-settings"] }], installOrUpdate: async () => ({ ok: true }), onChange: () => () => {} } })
+    mount(() => RuntimesSettings({ wsl: wsl as never }))
+    await flush(30)
+    expect(document.querySelector("[data-wsl-settings]")).toBeNull()
+    click(byText(host, "button", "打开设置"))
+    await flush(30)
+    const dialog = document.querySelector("[data-wsl-settings]")!
+    expect(dialog).not.toBeNull()
+    expect(text(dialog)).toContain("版本 2.3.24")
+    expect(text(dialog)).toContain("已停止")
+    click(byText(dialog, "button", "启动"))
+    await flush(10)
+    click(byText(dialog, "button", "连接"))
+    await flush(10)
+    push({ type: "state", state: { ...state, servers: [{ config: { id: "wsl:Ubuntu", distro: "Ubuntu" }, runtime: { kind: "failed", message: "端口被占用" } }] } })
+    await flush(10)
+    expect(text(document.querySelector("[data-wsl-settings]"))).toContain("端口被占用")
+    click(byText(document.body, "button", "刷新"))
+    await flush(10)
+    expect(calls).toEqual(["start:wsl:Ubuntu", "add:Debian", "probe", "distros"])
+  })
+
+  test("没有 WSL 管理器(非 Windows)时不出「打开设置」", async () => {
+    api({ runtimes: { status: async () => [{ id: "wsl", state: "ready", actions: ["open-settings"] }], installOrUpdate: async () => ({ ok: true }), onChange: () => () => {} } })
+    mount(() => RuntimesSettings({}))
+    await flush(30)
+    expect(byText(host, "button", "打开设置")).toBeUndefined()
   })
 })

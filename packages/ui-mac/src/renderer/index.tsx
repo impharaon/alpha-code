@@ -6,7 +6,7 @@
 // 启动引导、深链、恢复入口与各监视器挂在窗口上,与路由无关地常驻。
 import * as Sentry from "@sentry/solid"
 import { useNavigate, useLocation } from "@solidjs/router"
-import { createEffect, createMemo, createResource, createSignal, lazy, Match, on, onCleanup, onMount, Show, Switch, type Accessor } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, lazy, Match, on, onCleanup, onMount, Show, Switch, untrack, type Accessor } from "solid-js"
 import { render } from "solid-js/web"
 import pkg from "../../package.json"
 import { DEEP_LINK_EVENT, hrefFor, type DeepLinkBatch, type DeepLinkDelivery, type Route } from "../shared/route-manifest"
@@ -17,10 +17,10 @@ import { initI18n, t } from "./i18n"
 import { initializationData } from "./initialization"
 import { webviewZoom } from "./webview-zoom"
 import { availableStartupServer, isEphemeralLocalServerUrl, readyWslConnections } from "./wsl/connections"
-import { watchWslServers } from "./stores/platform"
+import { usePlatform, watchWslServers } from "./stores/platform"
 import { createEngineServer, ServerConnection, useServer, type EngineServer } from "./stores/engine-server"
 import { useServerSync } from "./stores/engine-sync"
-import { useTabs } from "./stores/tabs"
+import { tabKey, useTabs } from "./stores/tabs"
 import { useTheme } from "./stores/theme"
 import type { Platform, PlatformStorage } from "./services/platform"
 import { RootShell, ShellRoutes, AppShell, WorkspaceTerminal, leaveBeforeDelete, setShellMode } from "./shell"
@@ -230,6 +230,7 @@ render(() => {
 
 /** 路由里的窗口:外壳 + 对话主区 + 常驻件。 */
 function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
+  const hostPlatform = usePlatform()
   const navigate = useNavigate()
   const location = useLocation()
   const server = useServer()
@@ -268,7 +269,15 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
   createEffect(() => {
     const id = sessionId()
     const draft = draftId()
-    setWorkspaceDirectory(id ? sync.session.directoryOf(id) : draft ? tabs.draft(draft)?.directory : undefined)
+    const directory = id ? sync.session.directoryOf(id) : draft ? tabs.draft(draft)?.directory : undefined
+    setWorkspaceDirectory(directory)
+    // 当前页签进 `tabs.recent`:main 的模型目录探针与工作区围栏把它当首屏目录(重载、深链进来的会话也补一个带目录的页签)。
+    const key = serverKey()
+    const tab = id && key && directory ? ({ type: "session", server: key, sessionId: id, directory } as const) : draft ? tabs.draft(draft) : undefined
+    untrack(() => {
+      if (tab?.type === "session" && !tabs.all().some((item) => tabKey(item) === tabKey(tab))) tabs.addSessionTab(tab)
+      if (tab) tabs.markRecent(tab)
+    })
   })
 
   /** 新对话:给了目录就落一个草稿;没给就回首页(首页输入框默认落默认对话目录,ADR-025)。 */
@@ -370,6 +379,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
           projects={projects}
           server={serverInfo}
           directory={workspaceDirectory}
+          wsl={hostPlatform.wslServers}
           activeSessionId={sessionId}
           chatTitle={chatTitle}
           sessionMenu={() => <Show when={sessionRef()} keyed>{(ref) => <SessionInfo session={ref} triggerLabel="会话统计与导出" />}</Show>}

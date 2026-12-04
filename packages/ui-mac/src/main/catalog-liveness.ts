@@ -260,8 +260,17 @@ export function resolveCatalogProbeDirectory(sources: CatalogProbeDirectorySourc
     return absoluteDirectoryOrUndefined(draft.directory)
   }
 
-  // session tabKey = `${server}\n${sessionHref(server, sessionId)}`(app/src/context/tabs.tsx)。
   if (!key.startsWith(`${LOCAL_SIDECAR_SERVER_KEY}\n`)) return undefined
+  // 现行窗口外壳(renderer/stores/tabs.tsx):会话页签 key = `${server}\n${sessionId}`,页签自带目录。
+  const tabs = parseStoreValue(sources.tabs)
+  if (Array.isArray(tabs)) {
+    const own = tabs.find(
+      (t): t is Record<string, unknown> =>
+        !!t && typeof t === "object" && (t as Record<string, unknown>).type === "session" && (t as Record<string, unknown>).server === LOCAL_SIDECAR_SERVER_KEY && `${LOCAL_SIDECAR_SERVER_KEY}\n${(t as Record<string, unknown>).sessionId}` === key,
+    )
+    if (own) return absoluteDirectoryOrUndefined(own.directory)
+  }
+  // 旧形状:session tabKey = `${server}\n${sessionHref(server, sessionId)}`,目录在 `tabs.info`。
   const info = parseStoreValue(sources.info)
   if (!info || typeof info !== "object" || Array.isArray(info)) return undefined
   const entry = (info as Record<string, unknown>)[key]

@@ -6,6 +6,7 @@
 //
 // 存在哪是 main 的输入:进程围栏的工作区清单(main/process-fence-workspaces.ts)只认这个文件的这个键;草稿与会话页签都带
 // 目录,main 才拿得到「开着哪些项目」。旧版本写在同一个键里的页签形状(会话页签无目录,目录在 `tabs.info`)main 照旧读。
+// 当前看着的页签记在同一个文件的 `tabs.recent`(`{ key: tabKey }`):main 的模型目录探针与工作区围栏把它当作首屏目录。
 import { createContext, createSignal, useContext, type Accessor, type ParentProps } from "solid-js"
 import type { PlatformStorage } from "../services/platform"
 
@@ -13,7 +14,7 @@ export type SessionTab = { type: "session"; server: string; sessionId: string; d
 export type DraftTab = { type: "draft"; draftID: string; server: string; directory: string; worktree?: string }
 export type Tab = SessionTab | DraftTab
 
-export const TABS_STORAGE = { bucket: "opencode.global.dat", key: "tabs" } as const
+export const TABS_STORAGE = { bucket: "opencode.global.dat", key: "tabs", recentKey: "tabs.recent" } as const
 
 export const tabKey = (tab: Tab) => (tab.type === "draft" ? `draft:${tab.draftID}` : `${tab.server}\n${tab.sessionId}`)
 
@@ -74,6 +75,8 @@ export type TabsState = {
   addSessionTab(tab: Omit<SessionTab, "type">): void
   removeTab(key: string): void
   removeServer(server: string): void
+  /** 当前看着的页签(写进 `tabs.recent`;同一个页签不重复写)。 */
+  markRecent(tab: Tab): void
 }
 
 /** 组件外可用的页签状态(Provider 与测试共用)。读回之前的改动叠在读回结果之上,不丢。 */
@@ -96,6 +99,7 @@ export function createTabsState(storage: PlatformStorage, newID: () => string = 
     },
     () => setReady(true),
   )
+  let recent: string | undefined
   return {
     ready,
     all,
@@ -110,6 +114,12 @@ export function createTabsState(storage: PlatformStorage, newID: () => string = 
     addSessionTab: (tab) => commit((tabs) => addSessionTab(tabs, tab)),
     removeTab: (key) => commit((tabs) => tabs.filter((tab) => tabKey(tab) !== key)),
     removeServer: (server) => commit((tabs) => removeServerTabs(tabs, server)),
+    markRecent(tab) {
+      const key = tabKey(tab)
+      if (key === recent) return
+      recent = key
+      void storage.setItem(TABS_STORAGE.recentKey, JSON.stringify({ key }))
+    },
   }
 }
 

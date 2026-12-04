@@ -4,6 +4,8 @@ import "./runtimes.css"
 import { For, Show, createResource, createSignal, onCleanup } from "solid-js"
 import { AsyncBoundary, Button, QuotaMeter, SettingGroup, SettingRow, StatusIndicator, settle, toast, type Status } from "../../design-system"
 import { runtimesService, type RuntimeAction, type RuntimeId, type RuntimeStatus } from "../../services/runtimes"
+import type { WslServersPlatform } from "../../../shared/wsl-types"
+import { WslSettingsDialog } from "./WslSettingsDialog"
 
 const NAME: Record<RuntimeId, { title: string; description: string }> = {
   libreoffice: { title: "文档转换组件", description: "生成与转换 Word、Excel、PPT、PDF" },
@@ -69,6 +71,17 @@ export function RuntimesPage(props: { onOpenSettings?: (id: RuntimeId) => void }
           </SettingGroup>
         )}
       </AsyncBoundary>
+    </>
+  )
+}
+
+/** 运行环境一节:组件列表 + WSL 的设置对话框(只在 Windows、有 WSL 管理器时有「打开设置」)。 */
+export function RuntimesSettings(props: { wsl?: WslServersPlatform }) {
+  const [open, setOpen] = createSignal(false)
+  return (
+    <>
+      <RuntimesPage onOpenSettings={props.wsl ? (id) => id === "wsl" && setOpen(true) : undefined} />
+      <Show when={open() && props.wsl}>{(api) => <WslSettingsDialog open onOpenChange={setOpen} api={api()} />}</Show>
     </>
   )
 }

@@ -7,8 +7,8 @@ status: frozen
 spec: SPEC-desktop-ux-standardization
 spec_version: 1
 review:
-  rounds: 1
-  reviewed_sha: 860984470f
+  rounds: 2
+  reviewed_sha: f0b0e29456
   verdict: concerns-absorbed
 owners: [owner]
 last_reviewed: 2026-12-04
@@ -105,7 +105,7 @@ window 生命周期的单一 main coordinator 为写者，只协调主窗口内�
 | 原生放置 | renderer → main，`ipcMain.handle("native-view-place")`；preload `nativeView.place` | `(placement: NativePlacement) => Promise<NativePlacementResult>` | 唯一显隐/坐标写入口；同一 window 串行处理，后到者覆盖先到者 |
 | 菜单缩放重算 | main 内部 | `coordinator.reapply(win)` | `desktop-menu-actions.ts` 的缩放菜单与 `windows.ts` 快捷键缩放都在 `setZoomFactor` 后调用，并补调 `updateZoom` |
 | MCP 宿主显隐 | main 内部 | `mcpCarrier.setVisible(viewId: string, visible: boolean): void` | 只由协调器调用；guest `resize` 改为向协调器报告尺寸，仅当 `viewId === targetId` 且可见时应用 |
-| 右栏产物预览 | renderer → main，`"rail-preview-open-artifact"`；preload `railPreview.openArtifact` | `(directory: string, runId: string, artifactId: string, kind: RailPreviewKind, bounds: RailPreviewBounds) => Promise<RailPreviewOpenResult>` | 复用 `shared/file-viewer.ts` 的 `RailPreviewKind`/`RailPreviewBounds`/`RailPreviewOpenResult`；main 按三元身份 `runArtifacts.inspect` 解析并通过 sha256 校验后才打开，校验失败返回原错误码，不展示 |
+| 右栏产物预览 | renderer → main，`"rail-preview-open-artifact"`；preload `railPreview.openArtifact` | `(directory: string, runId: string, artifactId: string, kind: RailPreviewKind, bounds: RailPreviewBounds) => Promise<RailPreviewOpenResult \| { ok: false; code: "artifact-error"; reason: string }>` | 复用 `shared/file-viewer.ts` 的 `RailPreviewKind`/`RailPreviewBounds`/`RailPreviewOpenResult`；main 按三元身份 `runArtifacts.inspect` 解析并通过 sha256 校验后才打开。解析/校验失败时 `resolveArtifact`（`packages/ui-mac/src/main/artifact-service.ts:1373`）返回 `{ ok: false, reason }`，桥原样带回 `reason` 并标 `code: "artifact-error"`，不展示；打开阶段的拒绝仍是 `FileViewerRefusal` |
 
 `railPreview.setBounds`/`setVisible` 在协调器接管后只供协调器内部使用，renderer 不再直接调用（Slice 2 删除对应 preload 暴露）。这些端口不取代现有内容授权服务。
 
@@ -258,7 +258,7 @@ Slice 1 只建 `renderer/design-system/`（及 `shared/rich-block-manifest.ts`�
 | --- | --- | --- | --- |
 | 输入意图收据，0edf8c2ae8 的已核接缝 | Gemini 4 Carbon 整合；Claude Opus、Codex gpt-6.1-sol 独立审查 | 继承 P-01～04；不声称评审本设计 | 本规格来源与 ADR |
 | R1：Layer 0 架构/规格/设计 + Layer 1 样张合流快照 `860984470f` | 非作者双模型对抗审查：Claude Opus（`44e4b68d`）+ Gemini 4 Carbon（`82c5a61e`）审 Layer 0；Codex `gpt-6.1-sol`（`01a23f40`）+ Gemini 4 Carbon 审 Layer 1 样张 | `CONCERNS` → 一轮合并吸收完成：① `ADR-056` 卸壳条件改为 `ui-mac/src/{renderer,main,preload,shared}` 对旧包/`engine-adapter` 生产导入清零并补齐跨进程指纹与类型调用方；② `ADR-058`/§4.3 收缩为窗口内两类 `WebContentsView`，main 直读 `getZoomFactor()`、收编 MCP guest `resize` 并补 `railPreview` 产物打开口，独立 HTML 窗口不随切页隐藏；③ §4.5 补 `authority-invalid` 默认值重基恢复、值确定时提交及工具策略等分权边界；④ `ADR-057` 棘轮覆盖全部存量 `renderer` 旧目录并统一 7 态 `Status`；⑤ §4.4 以咽喉测试直比 `shared` 清单替代构建期代码生成；⑥ `spec.md` 补 `saveCopy`/`projectUsage`/账户更新与会话项目管理保留行；⑦ 样张同步补齐全模式 `搜索… ⌘K`、窄栏设置键、预览历史/跨任务/快速查看、富块交互及去硬编码色值 | 无阻塞遗留；`settings-authority-client` 的 `Settings` 别名归 Layer 2 收口至 `shared/settings-adapters.ts` |
-| 冻结增量：§4.3 端口表、§4.4 格式清单、§4.5 门禁与令牌过渡、§4.6 领域接口、§6.1 退役清单 | 作者 Claude Opus（#1909 实施车道） | 待本波 Codex 对抗审计（U-05） | 审计结论回写本表 |
+| R2：冻结增量（§4.3 端口表、§4.4 格式清单、§4.5 门禁与令牌过渡、§4.6 领域接口、§6.1 退役清单）+ Slice 1 实现 `f0b0e29456`（作者 Claude Opus，#1909 实施车道） | 非作者对抗审查：Codex `gpt-6.1-sol`（`01a24049`，U-05） | `FIX-THEN-MERGE`，0 Blocker / 7 Major，一轮全部吸收：① Slider 受控时内部保留当前值，键盘/拖动不回弹，结束时才提交；② SchemaForm 支持 MCP 多选 `type: "array"`（`items.enum`/`items.anyOf`、`minItems`/`maxItems`），解析、初值、校验、提交与复选组界面一致；③ RadioGroup 带禁用原因的项保留键盘焦点（`aria-disabled` + `aria-describedby` 指向原因），只阻止选中；④ 图表刻度小量级不归零（`niceScale(0, 0.001)`），支持正负值并以零为基线；⑤ 门禁对大写组件标签的 `style={{…}}` 同样检查；⑥ 门禁按括号配对展开 `var(--x, 回退)`，回退值（含嵌套）里的颜色字面量照常拦截；⑦ 本表 §4.3 `rail-preview-open-artifact` 返回类型补 `artifact-error` 分支，V2 令牌 `--a-perm-allow` 改为 #1550 一档一色的靛蓝（浅 `#4f46e5` / 深 `#818cf8`），不再与 `--a-warning` 琥珀同值。旧目录棘轮基线未变（139 格 / 668 处） | 无阻塞遗留 |
 
 **已知未闭合**：① ADR-057 决定 4 的「字号/radius/shadow/z-index 只消费令牌」未机械化（见 §4.5），需先把样张组件 CSS 的字面尺寸令牌化；② `activity` 的 MCP 后台任务在途列表依赖引擎侧 `McpTaskTracker` 向 main 暴露快照的端口（ADR-054），Slice 3C 先核实再接；③ `runtimes` 中 CLI 与本地语音模型的现有安装器入口在 Slice 3C 普查。三项都不阻塞 Slice 1。
 

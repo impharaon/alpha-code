@@ -30,12 +30,16 @@
     "build:video": "bun ./scripts/build-video-mcp.ts"
   },
   "dependencies": {
-    "@codepuppy/kernel": "workspace:*",
     "@codepuppy/contracts-consumer": "workspace:*",
+    "@codepuppy/kernel": "workspace:*",
+    "@corvu/drawer": "catalog:",
     "@file-viewer/pptx": "3.0.0",
     "@file-viewer/renderer-spreadsheet": "3.0.0",
+    "@kobalte/core": "catalog:",
+    "@tanstack/solid-virtual": "catalog:",
     "@zip.js/zip.js": "2.7.62",
     "docx-preview": "0.4.0",
+    "dompurify": "catalog:",
     "effect": "catalog:",
     "electron-context-menu": "4.1.2",
     "electron-log": "^5",
@@ -44,6 +48,7 @@
     "electron-window-state": "^5.0.3",
     "jsonc-parser": "3.3.1",
     "marked": "^15",
+    "solid-sonner": "catalog:",
     "tldts": "7.5.5"
   },
   "devDependencies": {

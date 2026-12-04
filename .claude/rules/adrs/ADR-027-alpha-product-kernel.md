@@ -6,6 +6,9 @@ date: 2026-07-12
 related: [ADR-016, ADR-020, ADR-029, REQ-084, REQ-085, REQ-086, REQ-090]
 ---
 
+> **2026-12-04 取代/修订**：[ADR-056](ADR-056-frontend-sovereignty-and-module-graph.md)。局部替代：决策 1～5 中依赖 AppInterface surface seam、冻结基点与其回退的条款，及后续 surface/session、surface/terminal、ownsTitlebar、theme 窄导出实施机制，由自有 providers/外壳替代。产品选择权、单一顶栏及终端主题能力保留；历史记录不删。 accepted 记录架构决定，不表示生产已实现；旧正文保留供追溯。
+
+
 ## 背景
 
 1. 产品所有权专项(REQ-084~107)要求 Alpha 拥有用户可见叶页面,而 [[ADR-016]] 的接管

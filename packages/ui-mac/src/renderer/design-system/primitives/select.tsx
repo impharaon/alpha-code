@@ -1,0 +1,120 @@
+// Select / Combobox(Kobalte):触发器 + 弹出列表,键盘上下选择、回车确认、Esc 关闭;Combobox 可输入过滤。
+import { Combobox as KCombobox } from "@kobalte/core/combobox"
+import { Select as KSelect } from "@kobalte/core/select"
+import { Show } from "solid-js"
+import { Icon, type IconName } from "../icons"
+
+export type SelectOption<V extends string> = { value: V; label: string; meta?: string; icon?: IconName; disabled?: boolean }
+
+function OptionBody(props: { option: SelectOption<string> }) {
+  return (
+    <>
+      <Show when={props.option.icon}>{(icon) => <Icon name={icon()} size={14} class="lead" />}</Show>
+      <span class="grow ellipsis">{props.option.label}</span>
+      <Show when={props.option.meta}>
+        <span class="meta">{props.option.meta}</span>
+      </Show>
+    </>
+  )
+}
+
+export function Select<V extends string>(props: {
+  value: V | undefined
+  options: ReadonlyArray<SelectOption<V>>
+  onChange: (value: V) => void
+  label: string
+  /** 标签不可见时只作可读名称。 */
+  hideLabel?: boolean
+  placeholder?: string
+  size?: "sm" | "md"
+  disabled?: boolean
+}) {
+  const selected = () => props.options.find((option) => option.value === props.value) ?? null
+  return (
+    <KSelect<SelectOption<V>>
+      class="ui-field"
+      options={[...props.options]}
+      optionValue="value"
+      optionTextValue="label"
+      optionDisabled="disabled"
+      value={selected()}
+      onChange={(option) => option && props.onChange(option.value)}
+      placeholder={props.placeholder}
+      disabled={props.disabled}
+      gutter={4}
+      itemComponent={(item) => (
+        <KSelect.Item item={item.item} class="ui-option">
+          <OptionBody option={item.item.rawValue} />
+          <KSelect.ItemIndicator class="ck">
+            <Icon name="check" size={14} />
+          </KSelect.ItemIndicator>
+        </KSelect.Item>
+      )}
+    >
+      <KSelect.Label class={props.hideLabel ? "ui-sr" : "ui-label"}>{props.label}</KSelect.Label>
+      <KSelect.Trigger class={["ui-select", props.size === "sm" ? "sm" : ""].filter(Boolean).join(" ")}>
+        <KSelect.Value<SelectOption<V>> class="grow ellipsis">{(state) => state.selectedOption().label}</KSelect.Value>
+        <KSelect.Icon class="chev">
+          <Icon name="chevrons-up-down" size={14} />
+        </KSelect.Icon>
+      </KSelect.Trigger>
+      <KSelect.Portal>
+        <KSelect.Content class="ui-root ui-pop static">
+          <KSelect.Listbox />
+        </KSelect.Content>
+      </KSelect.Portal>
+    </KSelect>
+  )
+}
+
+/** 可输入过滤的选择框;过滤按标签包含匹配。 */
+export function Combobox<V extends string>(props: {
+  value: V | undefined
+  options: ReadonlyArray<SelectOption<V>>
+  onChange: (value: V) => void
+  label: string
+  hideLabel?: boolean
+  placeholder?: string
+  disabled?: boolean
+}) {
+  const selected = () => props.options.find((option) => option.value === props.value) ?? null
+  return (
+    <KCombobox<SelectOption<V>>
+      class="ui-field"
+      options={[...props.options]}
+      optionValue="value"
+      optionTextValue="label"
+      optionLabel="label"
+      optionDisabled="disabled"
+      defaultFilter="contains"
+      value={selected()}
+      onChange={(option) => option && props.onChange(option.value)}
+      placeholder={props.placeholder}
+      disabled={props.disabled}
+      gutter={4}
+      itemComponent={(item) => (
+        <KCombobox.Item item={item.item} class="ui-option">
+          <OptionBody option={item.item.rawValue} />
+          <KCombobox.ItemIndicator class="ck">
+            <Icon name="check" size={14} />
+          </KCombobox.ItemIndicator>
+        </KCombobox.Item>
+      )}
+    >
+      <KCombobox.Label class={props.hideLabel ? "ui-sr" : "ui-label"}>{props.label}</KCombobox.Label>
+      <KCombobox.Control class="ui-input">
+        <KCombobox.Input />
+        <KCombobox.Trigger class="ui-iconbtn sm" aria-label="展开">
+          <KCombobox.Icon>
+            <Icon name="chevrons-up-down" size={14} />
+          </KCombobox.Icon>
+        </KCombobox.Trigger>
+      </KCombobox.Control>
+      <KCombobox.Portal>
+        <KCombobox.Content class="ui-root ui-pop static">
+          <KCombobox.Listbox />
+        </KCombobox.Content>
+      </KCombobox.Portal>
+    </KCombobox>
+  )
+}

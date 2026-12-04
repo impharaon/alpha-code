@@ -10,7 +10,7 @@
 import { describe, expect, test } from "bun:test"
 import { join } from "node:path"
 
-const tokensPath = join(import.meta.dir, "tokens.css")
+const tokensPath = join(import.meta.dir, "../design-system/tokens.css") // 唯一令牌源(ADR-057);旧值在其过渡层 :root 三块
 
 // tokens.css 的三个主题块。缺任何一个都要红:OS-fallback 块漏改过一次,
 // 结果是「跟随系统深色」的用户拿着不达标的值(基线 §3.D 的显式告警)。

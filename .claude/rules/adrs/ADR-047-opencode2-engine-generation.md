@@ -8,7 +8,10 @@ related: [ADR-005, ADR-015, ADR-029, ADR-033, ADR-034, ADR-037, ADR-041, ADR-043
 issue: https://github.com/impharaon/alpha-code/issues/1662
 ---
 
-> 草案。依据与全部实测见方案基线
+> **2026-12-04 局部取代说明**：[ADR-056](ADR-056-frontend-sovereignty-and-module-graph.md) 局部替代本文中「权威划分」第 1 层界面段与「决策 1」冻结前端/pin/`engine-adapter` 唯一通路及禁止原生 `@opencode/client` 的条款；本文件其余引擎换代条款、能力清点表与既有 `status: proposed` 基线保持不变。
+
+
+> 历史草案正文（状态与现行条款以顶部 2026-12-04 对齐说明为准）。依据与全部实测见方案基线
 > [`docs/design/2026-11-08-1662-opencode2-generation-switch-baseline.md`](../../../docs/design/2026-11-08-1662-opencode2-generation-switch-baseline.md)
 > 与能力清点表
 > [`docs/design/2026-11-08-1662-opencode2-capability-inventory.md`](../../../docs/design/2026-11-08-1662-opencode2-capability-inventory.md)。

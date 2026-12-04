@@ -1,0 +1,100 @@
+// SettingGroup / SettingRow:设置页的分组卡与行。没有「保存」按钮 —— 改动由设置 store 串行提交,
+// 行尾只显示这一行自己的保存状态;失败只标红这一行并给重试,其他行照常可改。
+import { createUniqueId, Match, Show, Switch, type JSX } from "solid-js"
+import { Icon } from "../icons"
+import { Button } from "../primitives/button"
+
+export type SaveStatus = "idle" | "saving" | "saved" | "error"
+
+export function SettingGroup(props: { title?: string; actions?: JSX.Element; children: JSX.Element }) {
+  const id = createUniqueId()
+  return (
+    <section aria-labelledby={props.title ? `sg-${id}` : undefined}>
+      <Show when={props.title}>
+        <h3 class="sg-title" id={`sg-${id}`}>
+          {props.title}
+          <Show when={props.actions}>
+            <span class="acts">{props.actions}</span>
+          </Show>
+        </h3>
+      </Show>
+      <div class="sg">{props.children}</div>
+    </section>
+  )
+}
+
+export function SettingRow(props: {
+  title: string
+  description?: JSX.Element
+  /** 行首图标或品牌标(32px)。 */
+  lead?: JSX.Element
+  /** 标题后的标记(例如「按次计费」)。 */
+  badge?: JSX.Element
+  /** 只读值(右侧灰字)。 */
+  value?: JSX.Element
+  /** 右侧控件。 */
+  control?: JSX.Element
+  status?: SaveStatus
+  /** status 为 error 时显示的原因。 */
+  error?: string
+  onRetry?: () => void
+  nested?: boolean
+}) {
+  const id = createUniqueId()
+  return (
+    <div
+      class={["sr-row", props.nested ? "nested" : "", props.status === "error" ? "is-error" : ""].filter(Boolean).join(" ")}
+      role="group"
+      aria-labelledby={`sr-${id}`}
+      data-save={props.status ?? "idle"}
+    >
+      <Show when={props.lead}>
+        <span class="lead">{props.lead}</span>
+      </Show>
+      <div class="l">
+        <div class="t" id={`sr-${id}`}>
+          {props.title}
+          {props.badge}
+        </div>
+        <Show when={props.description}>
+          <div class="s">{props.description}</div>
+        </Show>
+      </div>
+      <div class="r">
+        <span aria-live="polite" class="save-slot">
+          <Switch>
+            <Match when={props.status === "saving"}>
+              <span class="save">
+                <Icon name="loader" size={12} class="spin" />
+                正在保存
+              </span>
+            </Match>
+            <Match when={props.status === "saved"}>
+              <span class="save ok">
+                <Icon name="check" size={12} />
+                已保存
+              </span>
+            </Match>
+            <Match when={props.status === "error"}>
+              <span class="save err">
+                <Icon name="circle-alert" size={12} />
+                {props.error ?? "保存失败"}
+              </span>
+            </Match>
+          </Switch>
+        </span>
+        <Show when={props.status === "error" && props.onRetry}>
+          {(retry) => (
+            <Button size="xs" variant="secondary" icon="refresh" onClick={() => retry()()}>
+              重试
+            </Button>
+          )}
+        </Show>
+        <Show when={props.value}>
+          <span class="val">{props.value}</span>
+        </Show>
+        {props.control}
+      </div>
+    </div>
+  )
+}

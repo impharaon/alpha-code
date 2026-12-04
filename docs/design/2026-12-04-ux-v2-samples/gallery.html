@@ -1,0 +1,987 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Code Puppy · 标准组件画廊 V2（评审稿 2026-12-04）</title>
+<link rel="stylesheet" href="tokens.css" />
+<script src="ui.js"></script>
+<style>
+  /* 画廊页面自身的排版(画框外的文档外壳,不属于产品组件) */
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--a-bg-subtle); }
+  .gx-bar { position: sticky; top: 0; z-index: 50; display: flex; align-items: center; gap: 24px; height: 52px; padding: 0 24px; background: color-mix(in srgb, var(--a-bg-canvas) 90%, transparent); backdrop-filter: blur(14px); box-shadow: inset 0 -1px 0 var(--a-border); }
+  .gx-bar b { font-size: var(--a-text-md); font-weight: 600; white-space: nowrap; }
+  .gx-bar nav { display: flex; gap: 4px; }
+  .gx-bar nav a { padding: 6px 10px; border-radius: var(--a-radius-sm); color: var(--a-text-secondary); text-decoration: none; font-size: var(--a-text-sm); white-space: nowrap; }
+  .gx-bar nav a:hover { background: var(--a-overlay-hover); color: var(--a-text); }
+  .gx-bar .end { margin-left: auto; display: flex; align-items: center; gap: 12px; }
+  .gx-bar .end a { color: var(--a-text-secondary); font-size: var(--a-text-sm); text-decoration: none; display: inline-flex; gap: 4px; align-items: center; }
+  .gx { max-width: 1240px; margin: 0 auto; padding: 32px 24px 96px; }
+  .gx-intro h1 { margin: 0 0 8px; font-size: var(--a-text-2xl); font-weight: 600; letter-spacing: -0.015em; }
+  .gx-intro .meta { display: flex; gap: 8px; flex-wrap: wrap; }
+  .gx-sec { scroll-margin-top: 72px; margin-top: 48px; }
+  .gx-sec > h2 { display: flex; align-items: baseline; gap: 12px; margin: 0 0 16px; font-size: var(--a-text-xl); font-weight: 600; letter-spacing: -0.01em; }
+  .gx-sec > h2 small { font-size: var(--a-text-sm); font-weight: 400; color: var(--a-text-tertiary); }
+  .gx-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .gx-unit { position: relative; scroll-margin-top: 72px; background: var(--a-bg-canvas); border-radius: var(--a-radius-lg); box-shadow: inset 0 0 0 1px var(--a-border); padding: 20px; min-width: 0; }
+  .gx-unit.wide { grid-column: 1 / -1; }
+  .gx-unit-h { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; }
+  .gx-no { min-width: 26px; height: 20px; padding: 0 6px; border-radius: var(--a-radius-xs); background: var(--a-bg-muted); color: var(--a-text-tertiary); font-size: var(--a-text-2xs); font-weight: 600; display: inline-flex; align-items: center; justify-content: center; font-variant-numeric: tabular-nums; }
+  .gx-unit-h h3 { margin: 0; font-size: var(--a-text-md); font-weight: 600; }
+  .gx-api { margin-left: auto; font-family: var(--a-font-mono); font-size: 11px; color: var(--a-text-tertiary); white-space: nowrap; }
+  .gx-row { display: flex; align-items: flex-end; gap: 20px; flex-wrap: wrap; }
+  .gx-row + .gx-row { margin-top: 16px; }
+  .gx-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+  .gx-cap { font-size: var(--a-text-2xs); color: var(--a-text-tertiary); white-space: nowrap; }
+  .gx-rule { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--a-border); font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+  .gx-rule b { color: var(--a-text-secondary); font-weight: 600; }
+  .gx-stage { position: relative; border-radius: var(--a-radius-md); background: var(--a-bg-subtle); padding: 16px; }
+  .gx-sw { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 10px; }
+  .gx-sw > div { border-radius: var(--a-radius-md); box-shadow: inset 0 0 0 1px var(--a-border); overflow: hidden; background: var(--a-bg-canvas); }
+  .gx-sw i { display: block; height: 52px; }
+  .gx-sw span { display: block; padding: 6px 8px; font-size: 11px; color: var(--a-text-secondary); }
+  .gx-sw code { display: block; font-family: var(--a-font-mono); font-size: 10px; color: var(--a-text-tertiary); }
+  .gx-type td { padding: 6px 12px 6px 0; vertical-align: baseline; white-space: nowrap; }
+  .gx-type td:first-child { width: 64px; font-family: var(--a-font-mono); font-size: 11px; color: var(--a-text-tertiary); }
+  .gx-type td:last-child { font-size: 11px; color: var(--a-text-tertiary); }
+  .gx-space { display: flex; align-items: flex-end; gap: 16px; }
+  .gx-space div { display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 11px; color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
+  .gx-space i { display: block; background: var(--a-chart-1); opacity: 0.85; border-radius: 2px; }
+  .gx-radius { display: flex; gap: 16px; }
+  .gx-radius div { display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 11px; color: var(--a-text-tertiary); }
+  .gx-radius i { display: block; width: 56px; height: 56px; background: var(--a-bg-canvas); box-shadow: inset 0 0 0 1.5px var(--a-border-strong); }
+  .gx-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .gx-mini { position: relative; overflow: hidden; border-radius: var(--a-radius-md); box-shadow: inset 0 0 0 1px var(--a-border); background: var(--a-bg-canvas); }
+  .gx-wire { position: relative; height: 150px; border-radius: var(--a-radius-md); background: var(--a-bg-subtle); box-shadow: inset 0 0 0 1px var(--a-border); overflow: hidden; }
+  .gx-wire .side { position: absolute; left: 0; top: 0; bottom: 0; width: 64px; background: var(--a-bg-canvas); box-shadow: inset -1px 0 0 var(--a-divider); }
+  .gx-wire .col { position: absolute; top: 14px; bottom: 14px; border-radius: 6px; background: var(--a-bg-canvas); box-shadow: inset 0 0 0 1px var(--a-border); }
+  .gx-wire .ln { position: absolute; height: 6px; border-radius: 3px; background: var(--a-bg-inset); }
+  .gx-wire .dim { position: absolute; bottom: 4px; font-size: 10px; color: var(--a-text-tertiary); font-variant-numeric: tabular-nums; }
+  .sv-tbl td .ui-status { font-size: var(--a-text-sm); }
+</style>
+</head>
+<body class="ui-root">
+<header class="gx-bar">
+  <b>Code Puppy 组件画廊</b>
+  <nav>
+    <a href="#tokens">令牌</a>
+    <a href="#cross-cutting">横切契约</a>
+    <a href="#tier-1-primitives">基础原子</a>
+    <a href="#tier-2-shell">壳层骨架</a>
+    <a href="#tier-3-patterns">复合模式</a>
+    <a href="#tier-4-rich-data">数据与富媒体</a>
+  </nav>
+  <div class="end">
+    <div class="ui-seg sm" role="radiogroup" aria-label="主题">
+      <button class="ui-seg-item" data-set-theme="light" aria-checked="true"><i data-i="sun" class="s14"></i>浅色</button>
+      <button class="ui-seg-item" data-set-theme="dark" aria-checked="false"><i data-i="moon" class="s14"></i>深色</button>
+    </div>
+    <a href="frames.html">核心界面样张<i data-i="arrow-right" class="s14"></i></a>
+  </div>
+</header>
+
+<main class="gx">
+  <div class="gx-intro">
+    <h1>标准组件画廊</h1>
+    <div class="meta">
+      <span class="ui-badge outline">4 层</span>
+      <span class="ui-badge outline"><span class="num">42</span> 个标准单元</span>
+      <span class="ui-badge outline"><span class="num">2</span> 条横切契约</span>
+      <span class="ui-badge outline">@kobalte/core · lucide · solid-sonner</span>
+    </div>
+  </div>
+
+  <!-- ═══════════════ 令牌 ═══════════════ -->
+  <section class="gx-sec" id="tokens">
+    <h2>令牌 <small>tokens.css · 浅色 / 深色同名</small></h2>
+    <div class="gx-grid">
+      <div class="gx-unit wide">
+        <div class="gx-unit-h"><h3>表面与层级</h3><span class="gx-api">--a-bg-* · --a-surface*</span></div>
+        <div class="gx-sw">
+          <div><i style="background:var(--a-bg-chrome)"></i><span>外框<code>bg-chrome</code></span></div>
+          <div><i style="background:var(--a-bg-canvas)"></i><span>工作面<code>bg-canvas</code></span></div>
+          <div><i style="background:var(--a-bg-subtle)"></i><span>设置画布<code>bg-subtle</code></span></div>
+          <div><i style="background:var(--a-bg-muted)"></i><span>悬停 / 输入<code>bg-muted</code></span></div>
+          <div><i style="background:var(--a-bg-inset)"></i><span>轨道 / 按下<code>bg-inset</code></span></div>
+          <div><i style="background:var(--a-surface)"></i><span>卡片<code>surface</code></span></div>
+          <div><i style="background:var(--a-surface-raised);box-shadow:var(--a-shadow-md)"></i><span>弹层<code>surface-raised</code></span></div>
+        </div>
+        <div class="gx-row" style="margin-top:20px;align-items:stretch">
+          <div class="gx-cell" style="flex:1">
+            <span class="gx-cap">文字层级</span>
+            <div style="display:flex;gap:16px;align-items:baseline">
+              <span style="color:var(--a-text);font-weight:600">主文字 17.7:1</span>
+              <span style="color:var(--a-text-secondary)">次级 7.7:1</span>
+              <span style="color:var(--a-text-tertiary)">辅助 5.9:1</span>
+              <span style="color:var(--a-text-disabled)" data-allow-contrast>禁用</span>
+            </div>
+          </div>
+          <div class="gx-cell">
+            <span class="gx-cap">主操作 = 墨色</span>
+            <div style="display:flex;gap:8px"><button class="ui-btn ui-btn--primary ui-btn--pill">添加<i data-i="chevron-down" class="s14"></i></button><span class="ui-switch" role="switch" aria-checked="true"></span></div>
+          </div>
+          <div class="gx-cell">
+            <span class="gx-cap">线</span>
+            <div style="display:flex;gap:8px;align-items:center">
+              <i style="display:block;width:44px;height:28px;border-radius:6px;box-shadow:inset 0 0 0 1px var(--a-border-faint)"></i>
+              <i style="display:block;width:44px;height:28px;border-radius:6px;box-shadow:inset 0 0 0 1px var(--a-border)"></i>
+              <i style="display:block;width:44px;height:28px;border-radius:6px;box-shadow:inset 0 0 0 1px var(--a-border-strong)"></i>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gx-unit">
+        <div class="gx-unit-h"><h3>状态语义色</h3><span class="gx-api">只表达状态，不装饰</span></div>
+        <table class="gx-type" style="border-collapse:collapse;width:100%">
+          <tr><td><span class="ui-status success only"><i class="d"></i></span></td><td><span class="ui-badge success">已完成</span></td><td><span class="ui-notice success" style="padding:4px 10px"><i data-i="circle-check" class="s14"></i>设置已保存</span></td><td>success</td></tr>
+          <tr><td><span class="ui-status warning only"><i class="d"></i></span></td><td><span class="ui-badge warning">需要登录</span></td><td><span class="ui-notice warning" style="padding:4px 10px"><i data-i="alert" class="s14"></i>本周额度已用 82%</span></td><td>warning</td></tr>
+          <tr><td><span class="ui-status error only"><i class="d"></i></span></td><td><span class="ui-badge error">失败</span></td><td><span class="ui-notice error" style="padding:4px 10px"><i data-i="circle-alert" class="s14"></i>无法连接到 GitHub</span></td><td>error</td></tr>
+          <tr><td><span class="ui-status running only"><i class="d"></i></span></td><td><span class="ui-badge info">运行中</span></td><td><span class="ui-notice info" style="padding:4px 10px"><i data-i="info" class="s14"></i>正在下载 LibreOffice</span></td><td>info</td></tr>
+        </table>
+      </div>
+
+      <div class="gx-unit">
+        <div class="gx-unit-h"><h3>图表六色</h3><span class="gx-api">--a-chart-1…6</span></div>
+        <div style="display:flex;gap:8px;margin-bottom:16px">
+          <span class="ui-badge sq" style="background:var(--a-chart-1);color:#fff">1</span><span class="ui-badge sq" style="background:var(--a-chart-2);color:#fff">2</span><span class="ui-badge sq" style="background:var(--a-chart-3);color:#fff">3</span><span class="ui-badge sq" style="background:var(--a-chart-4);color:#fff">4</span><span class="ui-badge sq" style="background:var(--a-chart-5);color:#fff">5</span><span class="ui-badge sq" style="background:var(--a-chart-6);color:#fff">6</span>
+        </div>
+        <div class="ui-meter-bar stack" style="height:10px;border-radius:5px"><i class="c1" style="width:31%"></i><i class="c2" style="width:22%"></i><i class="c3" style="width:17%"></i><i class="c4" style="width:12%"></i><i class="c5" style="width:10%"></i><i class="c6" style="width:8%"></i></div>
+        <div class="ui-legend" style="margin-top:10px"><span><i style="background:var(--a-chart-1)"></i>华东</span><span><i style="background:var(--a-chart-2)"></i>华南</span><span><i style="background:var(--a-chart-3)"></i>华北</span><span><i style="background:var(--a-chart-4)"></i>西南</span><span><i style="background:var(--a-chart-5)"></i>西北</span><span><i style="background:var(--a-chart-6)"></i>海外</span></div>
+      </div>
+
+      <div class="gx-unit">
+        <div class="gx-unit-h"><h3>字号三层</h3><span class="gx-api">tabular-nums 用于全部数字</span></div>
+        <table class="gx-type">
+          <tr><td>30</td><td style="font-size:30px;font-weight:500">我们要处理什么？</td><td>首页问句</td></tr>
+          <tr><td>24 / 600</td><td style="font-size:24px;font-weight:600">账户与用量</td><td>页面标题</td></tr>
+          <tr><td>20 / 600</td><td style="font-size:20px;font-weight:600" class="num">¥1,284.50</td><td>数值 / 区块</td></tr>
+          <tr><td>16 / 600</td><td style="font-size:16px;font-weight:600">GitHub</td><td>卡片标题</td></tr>
+          <tr><td>13 / 500</td><td style="font-size:13px;font-weight:500">助手完成通知</td><td>行标签 · 正文</td></tr>
+          <tr><td>12</td><td style="font-size:12px;color:var(--a-text-tertiary)" class="num">下次运行 明天 09:00</td><td>元信息</td></tr>
+          <tr><td>11</td><td><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span></td><td>键帽 · 徽标</td></tr>
+        </table>
+      </div>
+
+      <div class="gx-unit">
+        <div class="gx-unit-h"><h3>间距与圆角</h3><span class="gx-api">4 / 8 / 12 / 16 / 24 / 32 / 48</span></div>
+        <div class="gx-space">
+          <div><i style="width:4px;height:4px"></i>4</div><div><i style="width:8px;height:8px"></i>8</div><div><i style="width:12px;height:12px"></i>12</div><div><i style="width:16px;height:16px"></i>16</div><div><i style="width:24px;height:24px"></i>24</div><div><i style="width:32px;height:32px"></i>32</div><div><i style="width:48px;height:48px"></i>48</div>
+        </div>
+        <div class="gx-radius" style="margin-top:20px">
+          <div><i style="border-radius:4px"></i>4 徽标</div><div><i style="border-radius:6px"></i>6 控件</div><div><i style="border-radius:8px"></i>8 行</div><div><i style="border-radius:12px"></i>12 卡片</div><div><i style="border-radius:16px"></i>16 窗口</div><div><i style="border-radius:999px;width:80px"></i>胶囊</div>
+        </div>
+        <div class="gx-row" style="margin-top:20px">
+          <div class="gx-cell"><i style="display:block;width:64px;height:40px;border-radius:8px;background:var(--a-surface);box-shadow:var(--a-shadow-xs)"></i><span class="gx-cap">阴影 xs</span></div>
+          <div class="gx-cell"><i style="display:block;width:64px;height:40px;border-radius:8px;background:var(--a-surface);box-shadow:var(--a-shadow-sm)"></i><span class="gx-cap">sm</span></div>
+          <div class="gx-cell"><i style="display:block;width:64px;height:40px;border-radius:8px;background:var(--a-surface);box-shadow:var(--a-shadow-md)"></i><span class="gx-cap">md</span></div>
+          <div class="gx-cell"><i style="display:block;width:64px;height:40px;border-radius:8px;background:var(--a-surface);box-shadow:var(--a-shadow-overlay)"></i><span class="gx-cap">弹层</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════════ 横切契约 ═══════════════ -->
+  <section class="gx-sec" id="cross-cutting">
+    <h2>横切契约 <small>StatusIndicator · AsyncBoundary · DisabledReason</small></h2>
+    <div class="gx-grid">
+      <div class="gx-unit wide" id="status-indicator">
+        <div class="gx-unit-h"><span class="gx-no">A</span><h3>StatusIndicator · 7 个显示状态</h3><span class="gx-api">&lt;StatusIndicator state="running" /&gt;</span></div>
+        <div class="ui-table-wrap sv-tbl">
+          <table class="ui-table dense">
+            <thead><tr><th>状态</th><th>药丸</th><th>云端任务</th><th>后台任务</th><th>工具调用</th><th>自动化</th><th>引擎</th></tr></thead>
+            <tbody>
+              <tr><td><span class="ui-status idle"><i class="d"></i><span class="lbl">未开始</span></span> <code class="faint" style="font-size:11px">idle</code></td><td><span class="ui-status pill idle"><i class="d"></i>未开始</span></td><td>草稿</td><td class="dim">—</td><td class="dim">—</td><td>已停用 · 已暂停</td><td>未启动</td></tr>
+              <tr><td><span class="ui-status pending"><i class="d"></i><span class="lbl">等待中</span></span> <code class="faint" style="font-size:11px">pending</code></td><td><span class="ui-status pill pending"><i class="d"></i>等待中</span></td><td>排队中 · 需要确认</td><td>等待开始 · 需要填写</td><td>等你批准</td><td>等待下次</td><td>需要登录</td></tr>
+              <tr><td><span class="ui-status running"><i class="d"></i><span class="lbl">运行中</span></span> <code class="faint" style="font-size:11px">running</code></td><td><span class="ui-status pill running"><i class="d"></i>运行中</span></td><td>执行中</td><td>下载中</td><td>执行中</td><td>运行中</td><td>启动中</td></tr>
+              <tr><td><span class="ui-status success"><i class="d"></i><span class="lbl">已完成</span></span> <code class="faint" style="font-size:11px">success</code></td><td><span class="ui-status pill success"><i class="d"></i>已完成</span></td><td>已完成</td><td>已完成</td><td>成功</td><td>上次成功</td><td>正常</td></tr>
+              <tr><td><span class="ui-status warning"><i class="d"></i><span class="lbl">有提醒</span></span> <code class="faint" style="font-size:11px">warning</code></td><td><span class="ui-status pill warning"><i class="d"></i>有提醒</span></td><td>部分完成</td><td class="dim">—</td><td>已拦截</td><td>超时</td><td>可恢复</td></tr>
+              <tr><td><span class="ui-status error"><i class="d"></i><span class="lbl">失败</span></span> <code class="faint" style="font-size:11px">error</code></td><td><span class="ui-status pill error"><i class="d"></i>失败</span></td><td>失败</td><td>失败</td><td>失败</td><td>失败</td><td>无法启动</td></tr>
+              <tr><td><span class="ui-status cancelled"><i class="d"></i><span class="lbl">已取消</span></span> <code class="faint" style="font-size:11px">cancelled</code></td><td><span class="ui-status pill cancelled"><i class="d"></i>已取消</span></td><td>已取消</td><td>已取消</td><td>已取消</td><td>已跳过</td><td class="dim">—</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="gx-unit wide" id="async-boundary">
+        <div class="gx-unit-h"><span class="gx-no">B</span><h3>AsyncBoundary · 四态</h3><span class="gx-api">&lt;AsyncBoundary resource fallback empty error /&gt;</span></div>
+        <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px">
+          <div class="gx-cell" style="align-items:stretch"><div class="ui-async" style="height:140px;display:grid;grid-template-rows:1fr 1fr;padding:0;overflow:hidden"><div style="display:flex;align-items:center;justify-content:center;font-size:11px" class="faint">300 毫秒内：保持原样</div><div style="display:grid;gap:8px;align-content:center;padding:0 14px;border-top:1px dashed var(--a-border)"><span class="ui-skel" style="width:60%;height:10px"></span><span class="ui-skel" style="width:90%;height:8px"></span></div></div><span class="gx-cap">① loading：先静默，超过 300 毫秒出骨架</span></div>
+          <div class="gx-cell" style="align-items:stretch"><div class="ui-async" style="height:140px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px"><span class="ui-empty" style="padding:0;gap:6px"><span class="art" style="width:32px;height:32px;margin:0"><i data-i="clock" class="s16"></i></span><h4 style="font-size:13px">还没有自动化</h4></span><button class="ui-btn ui-btn--secondary ui-btn--xs"><i data-i="plus" class="s14"></i>新建</button></div><span class="gx-cap">② empty：一句话 + 一个动作</span></div>
+          <div class="gx-cell" style="align-items:stretch"><div class="ui-async" style="height:140px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px"><span class="ui-status error"><i class="d"></i>读取失败</span><button class="ui-btn ui-btn--secondary ui-btn--xs"><i data-i="refresh" class="s14"></i>重试</button></div><span class="gx-cap">③ error：原因 + 重试</span></div>
+          <div class="gx-cell" style="align-items:stretch"><div class="ui-async" style="height:140px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;justify-content:center"><div style="display:flex;align-items:center;gap:8px"><span class="ui-status success only"><i class="d"></i></span><b style="font-size:13px">每日站会摘要</b><span class="faint num" style="margin-left:auto;font-size:12px">明天 09:00</span></div><div style="display:flex;align-items:center;gap:8px"><span class="ui-status running only"><i class="d"></i></span><b style="font-size:13px">依赖安全巡检</b><span class="faint num" style="margin-left:auto;font-size:12px">02:14</span></div><div style="display:flex;align-items:center;gap:8px"><span class="ui-status idle only"><i class="d"></i></span><b style="font-size:13px">清理临时分支</b><span class="faint" style="margin-left:auto;font-size:12px">已暂停</span></div></div><span class="gx-cap">④ ready：真实内容</span></div>
+        </div>
+      </div>
+
+      <div class="gx-unit wide" id="disabled-reason">
+        <div class="gx-unit-h"><span class="gx-no">C</span><h3>DisabledReason · 置灰必附原因</h3><span class="gx-api">&lt;DisabledReason reason="…"&gt;</span></div>
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:24px">
+          <div class="gx-cell"><span class="gx-cap">悬停 / 聚焦即显原因</span>
+            <button class="ui-btn ui-btn--primary is-disabled">发送到云端</button>
+            <span class="ui-tooltip static">本周云端额度已用完 · 周一 08:00 重置</span>
+          </div>
+          <div class="gx-cell"><span class="gx-cap">锁形图标 = 不可更改</span>
+            <div class="ui-disabled-reason" style="height:32px"><span class="ui-switch" role="switch" aria-checked="false" aria-disabled="true"></span><span class="why"><i data-i="lock" class="s14"></i></span></div>
+            <span class="ui-tooltip static">由设备管理策略锁定</span>
+          </div>
+          <div class="gx-cell"><span class="gx-cap">原因写下一步，不写规则</span>
+            <button class="ui-btn ui-btn--secondary is-disabled"><i data-i="wrench" class="s14"></i>工具权限</button>
+            <span class="ui-tooltip static">先打开一个项目</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════════ Tier 1 · 基础原子 ═══════════════ -->
+  <section class="gx-sec" id="tier-1-primitives">
+    <h2>基础原子 <small>Tier 1 · 14 个单元</small></h2>
+    <div class="gx-grid">
+
+      <div class="gx-unit wide" id="u-button">
+        <div class="gx-unit-h"><span class="gx-no">01</span><h3>Button &amp; IconButton</h3><span class="gx-api">Kobalte Button</span></div>
+        <div class="gx-row">
+          <div class="gx-cell"><span class="gx-cap">主要 · 默认</span><button class="ui-btn ui-btn--primary">创建</button></div>
+          <div class="gx-cell"><span class="gx-cap">悬停</span><button class="ui-btn ui-btn--primary is-hover">创建</button></div>
+          <div class="gx-cell"><span class="gx-cap">焦点</span><button class="ui-btn ui-btn--primary is-focus">创建</button></div>
+          <div class="gx-cell"><span class="gx-cap">禁用</span><button class="ui-btn ui-btn--primary" disabled>创建</button></div>
+          <div class="gx-cell"><span class="gx-cap">加载</span><button class="ui-btn ui-btn--primary is-loading">创建</button></div>
+          <div class="gx-cell"><span class="gx-cap">次要</span><button class="ui-btn ui-btn--secondary"><i data-i="refresh" class="s14"></i>立即运行</button></div>
+          <div class="gx-cell"><span class="gx-cap">次要 · 悬停</span><button class="ui-btn ui-btn--secondary is-hover">取消</button></div>
+          <div class="gx-cell"><span class="gx-cap">幽灵</span><button class="ui-btn ui-btn--ghost">查看全部</button></div>
+          <div class="gx-cell"><span class="gx-cap">危险</span><button class="ui-btn ui-btn--danger">删除</button></div>
+          <div class="gx-cell"><span class="gx-cap">危险 · 轻</span><button class="ui-btn ui-btn--danger-ghost"><i data-i="trash" class="s14"></i>移除</button></div>
+        </div>
+        <div class="gx-row">
+          <div class="gx-cell"><span class="gx-cap">胶囊 + 菜单</span><button class="ui-btn ui-btn--primary ui-btn--pill">添加<i data-i="chevron-down" class="s14"></i></button></div>
+          <div class="gx-cell"><span class="gx-cap">尺寸 36 / 32 / 28 / 24</span><div style="display:flex;gap:8px;align-items:center"><button class="ui-btn ui-btn--secondary ui-btn--lg">大</button><button class="ui-btn ui-btn--secondary">中</button><button class="ui-btn ui-btn--secondary ui-btn--sm">小</button><button class="ui-btn ui-btn--secondary ui-btn--xs">迷你</button></div></div>
+          <div class="gx-cell"><span class="gx-cap">IconButton · 默认 / 悬停 / 开启 / 焦点 / 禁用</span><div style="display:flex;gap:6px"><button class="ui-iconbtn"><i data-i="more"></i></button><button class="ui-iconbtn is-hover"><i data-i="panel-right"></i></button><button class="ui-iconbtn is-on"><i data-i="terminal"></i></button><button class="ui-iconbtn is-focus"><i data-i="copy"></i></button><button class="ui-iconbtn" disabled><i data-i="trash"></i></button><button class="ui-iconbtn bordered"><i data-i="settings"></i></button></div></div>
+        </div>
+        <div class="gx-rule"><b>一个界面只放一个实心主按钮</b>，放在标题行右侧或表单 / 对话框右下；其余用次要、幽灵或「⋯」菜单。</div>
+      </div>
+
+      <div class="gx-unit" id="u-input">
+        <div class="gx-unit-h"><span class="gx-no">02</span><h3>Input · Textarea · SearchInput</h3><span class="gx-api">Kobalte TextField</span></div>
+        <div style="display:grid;gap:14px">
+          <div class="ui-field"><label class="ui-label">名称</label><div class="ui-input"><input value="每日站会摘要" /></div></div>
+          <div class="ui-field"><label class="ui-label">服务地址<span class="req">*</span></label><div class="ui-input is-invalid"><input value="api.example.com/v1" /></div><span class="ui-error"><i data-i="circle-alert" class="s12"></i>地址需要以 https:// 开头</span></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+            <div class="ui-field"><span class="gx-cap">焦点</span><div class="ui-input is-focus"><span class="ph">搜索插件</span></div></div>
+            <div class="ui-field"><span class="gx-cap">禁用</span><div class="ui-input is-disabled"><span>由管理员设置</span></div></div>
+          </div>
+          <div class="ui-input ui-input--search"><i data-i="search" class="s14"></i><span class="grow">搜索…</span><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span></div>
+          <div class="ui-field"><label class="ui-label" style="display:flex">补充要求<span class="ui-count num">42 / 500</span></label><div class="ui-input ui-textarea"><span>只看 src 目录，忽略测试文件；结果按严重程度排序。</span></div></div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-inline-edit">
+        <div class="gx-unit-h"><span class="gx-no">03</span><h3>InlineEdit</h3><span class="gx-api">会话 / 项目行内改名</span></div>
+        <div style="display:grid;gap:18px">
+          <div class="gx-cell"><span class="gx-cap">静止</span><span class="ui-inline-edit" style="font-weight:500">季度经营分析报告</span></div>
+          <div class="gx-cell"><span class="gx-cap">悬停</span><span class="ui-inline-edit" style="background:var(--a-overlay-hover);font-weight:500">季度经营分析报告<i data-i="pencil" class="s12 faint"></i></span></div>
+          <div class="gx-cell"><span class="gx-cap">编辑中 · ⏎ 保存 · esc 放弃</span><span class="ui-inline-edit is-editing" style="font-weight:500;min-width:240px">2026 Q3 经营分析<span class="caret"></span><span class="ui-kbds" style="margin-left:auto"><span class="ui-kbd">⏎</span></span></span></div>
+          <div class="gx-cell"><span class="gx-cap">侧栏行内</span>
+            <div class="cs" style="width:248px;border:0"><div class="cs-item sub is-on" style="padding-left:8px"><span class="ui-inline-edit is-editing" style="flex:1;margin:0;height:24px">修复登录回调超时<span class="caret"></span></span></div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-switch">
+        <div class="gx-unit-h"><span class="gx-no">04</span><h3>Switch</h3><span class="gx-api">Kobalte Switch · 点按即保存</span></div>
+        <div class="gx-row">
+          <div class="gx-cell"><span class="gx-cap">关</span><span class="ui-switch" role="switch" aria-checked="false" tabindex="0"></span></div>
+          <div class="gx-cell"><span class="gx-cap">开</span><span class="ui-switch" role="switch" aria-checked="true" tabindex="0"></span></div>
+          <div class="gx-cell"><span class="gx-cap">焦点</span><span class="ui-switch is-focus" role="switch" aria-checked="true"></span></div>
+          <div class="gx-cell"><span class="gx-cap">禁用</span><span class="ui-switch" role="switch" aria-checked="true" aria-disabled="true"></span></div>
+          <div class="gx-cell"><span class="gx-cap">锁定</span><span class="ui-disabled-reason"><span class="ui-switch" role="switch" aria-checked="false" aria-disabled="true"></span><i data-i="lock" class="s14 faint"></i></span></div>
+        </div>
+        <div class="sg" style="margin-top:16px">
+          <div class="sr-row"><div class="l"><div class="t">助手完成通知</div></div><div class="r"><span class="save" style="opacity:0"></span><span class="ui-switch" role="switch" aria-checked="true"></span></div></div>
+          <div class="sr-row is-error"><div class="l"><div class="t">错误通知</div></div><div class="r"><span class="save err"><i data-i="circle-alert" class="s12"></i>没保存上</span><button class="ui-btn ui-btn--ghost ui-btn--xs">重试</button><span class="ui-switch" role="switch" aria-checked="false"></span></div></div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-check-radio">
+        <div class="gx-unit-h"><span class="gx-no">05</span><h3>Checkbox &amp; RadioGroup</h3><span class="gx-api">Kobalte Checkbox · RadioGroup</span></div>
+        <div class="gx-row">
+          <div class="gx-cell"><span class="gx-cap">未选</span><span class="ui-check" role="checkbox" aria-checked="false"><i data-i="check" class="c"></i></span></div>
+          <div class="gx-cell"><span class="gx-cap">已选</span><span class="ui-check" role="checkbox" aria-checked="true"><i data-i="check" class="c"></i></span></div>
+          <div class="gx-cell"><span class="gx-cap">部分</span><span class="ui-check" role="checkbox" aria-checked="mixed"><i data-i="minus" class="m"></i></span></div>
+          <div class="gx-cell"><span class="gx-cap">焦点</span><span class="ui-check is-focus" role="checkbox" aria-checked="false"><i data-i="check" class="c"></i></span></div>
+          <div class="gx-cell"><span class="gx-cap">禁用</span><span class="ui-check" role="checkbox" aria-checked="true" aria-disabled="true" style="opacity:.4"><i data-i="check" class="c"></i></span></div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px">
+          <div class="ui-radio-group" role="radiogroup">
+            <span class="gx-cap">运行位置</span>
+            <label class="ui-choice"><span class="ui-radio" role="radio" aria-checked="true"></span>本机</label>
+            <label class="ui-choice"><span class="ui-radio" role="radio" aria-checked="false"></span>云端</label>
+            <label class="ui-choice" style="color:var(--a-text-disabled)" data-allow-contrast><span class="ui-radio" role="radio" aria-checked="false" aria-disabled="true"></span>团队服务器</label>
+          </div>
+          <div class="ui-radio-group" role="radiogroup" style="gap:8px">
+            <span class="gx-cap">单选卡片</span>
+            <div class="ui-radio-card is-on" role="radio" aria-checked="true"><span class="ui-radio" aria-checked="true"></span><i data-i="monitor" class="s14 muted"></i><span>本机</span></div>
+            <div class="ui-radio-card" role="radio" aria-checked="false"><span class="ui-radio" aria-checked="false"></span><i data-i="cloud" class="s14 muted"></i><span>云端</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-select">
+        <div class="gx-unit-h"><span class="gx-no">06</span><h3>Select &amp; Combobox</h3><span class="gx-api">Kobalte Select · Combobox</span></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start">
+          <div class="gx-cell" style="align-items:stretch">
+            <span class="gx-cap">Select · 打开</span>
+            <span class="ui-select is-open"><i data-b="vscode" class="s16"></i>VS Code<i data-i="chevrons-up-down" class="s14 chev"></i></span>
+            <div class="ui-pop static ui-menu" role="listbox">
+              <div class="ui-option is-active"><i data-b="vscode" class="s16"></i>VS Code<i data-i="check" class="s14 ck"></i></div>
+              <div class="ui-option"><i data-i="square-terminal" class="s14 lead"></i>终端</div>
+              <div class="ui-option"><i data-i="folder" class="s14 lead"></i>访达</div>
+              <div class="ui-pop-sep"></div>
+              <div class="ui-option" aria-disabled="true"><i data-i="code" class="s14"></i>Xcode<span class="meta">未安装</span></div>
+            </div>
+          </div>
+          <div class="gx-cell" style="align-items:stretch">
+            <span class="gx-cap">Combobox · 输入过滤</span>
+            <div class="ui-input is-focus"><i data-i="search" class="s14 faint"></i><span>ex</span><span class="caret" style="width:1px;height:15px;background:var(--a-text);margin-left:-6px;animation:ui-blink 1s steps(2) infinite"></span></div>
+            <div class="ui-pop static" role="listbox">
+              <div class="ui-pop-label">连接器</div>
+              <div class="ui-option is-active"><i data-b="excel" class="s16"></i><span><mark>Ex</mark>cel</span><span class="meta">已安装</span></div>
+              <div class="ui-pop-label">技能</div>
+              <div class="ui-option"><i data-i="compass" class="s14 lead"></i><span><mark>ex</mark>plore 代码库</span></div>
+              <div class="ui-option"><i data-i="file-text" class="s14 lead"></i><span>导出 PDF <mark>ex</mark>port</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-seg-tabs">
+        <div class="gx-unit-h"><span class="gx-no">07</span><h3>SegmentedControl vs Tabs</h3><span class="gx-api">ToggleGroup · Tabs</span></div>
+        <div class="gx-pair">
+          <div class="gx-cell" style="align-items:stretch">
+            <span class="gx-cap">分段控件 · 同一份列表换筛选</span>
+            <div class="ui-seg" role="radiogroup"><button class="ui-seg-item" aria-checked="true">全部 <span class="cnt num">12</span></button><button class="ui-seg-item" aria-checked="false">本机 <span class="cnt num">9</span></button><button class="ui-seg-item" aria-checked="false">云端 <span class="cnt num">3</span></button></div>
+            <div class="gx-stage" style="padding:10px;display:grid;gap:6px">
+              <span class="ui-skel" style="height:8px;width:80%"></span><span class="ui-skel" style="height:8px;width:65%"></span><span class="ui-skel" style="height:8px;width:72%"></span>
+            </div>
+          </div>
+          <div class="gx-cell" style="align-items:stretch">
+            <span class="gx-cap">标签页 · 切换不同面板</span>
+            <div class="ui-tabs" role="tablist"><span class="ui-tab" role="tab" aria-selected="false"><i data-i="git-compare" class="s14"></i>审查</span><span class="ui-tab" role="tab" aria-selected="true"><i data-i="folder" class="s14"></i>文件</span><span class="ui-tab" role="tab" aria-selected="false"><i data-i="terminal" class="s14"></i>终端</span></div>
+            <div class="gx-stage" style="padding:10px;display:flex;gap:8px">
+              <span class="ui-skel" style="height:44px;width:30%"></span><span class="ui-skel" style="height:44px;flex:1"></span>
+            </div>
+          </div>
+        </div>
+        <div class="gx-rule"><b>判据</b>：切换后列内容同型（同一张表、同一种卡）→ 分段控件；切换后是另一种面板 → 标签页。页面级导航两者都不用，交给左栏。</div>
+      </div>
+
+      <div class="gx-unit" id="u-slider">
+        <div class="gx-unit-h"><span class="gx-no">08</span><h3>Slider &amp; NumberStepper</h3><span class="gx-api">Kobalte Slider · NumberField</span></div>
+        <div style="display:grid;gap:20px">
+          <div class="gx-cell" style="align-items:stretch">
+            <div style="display:flex;justify-content:space-between;font-size:13px"><span>单次任务预算上限</span><span class="num" style="font-weight:500">¥20</span></div>
+            <div class="ui-slider"><div class="track"><div class="range" style="width:40%"></div><div class="thumb" style="left:40%"></div></div></div>
+            <div class="ui-meter-f"><span>¥0</span><span>¥50</span></div>
+          </div>
+          <div class="gx-row">
+            <div class="gx-cell"><span class="gx-cap">默认</span><div class="ui-stepper"><button><i data-i="minus" class="s14"></i></button><span class="v">13<span class="unit">px</span></span><button><i data-i="plus" class="s14"></i></button></div></div>
+            <div class="gx-cell"><span class="gx-cap">到下限</span><div class="ui-stepper"><button disabled><i data-i="minus" class="s14"></i></button><span class="v">8<span class="unit">px</span></span><button><i data-i="plus" class="s14"></i></button></div></div>
+            <div class="gx-cell"><span class="gx-cap">焦点</span><div class="ui-stepper is-focus"><button><i data-i="minus" class="s14"></i></button><span class="v">5<span class="unit">分钟</span></span><button><i data-i="plus" class="s14"></i></button></div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-dialog">
+        <div class="gx-unit-h"><span class="gx-no">09</span><h3>Dialog &amp; AlertDialog</h3><span class="gx-api">Kobalte Dialog · AlertDialog</span></div>
+        <div style="display:grid;gap:16px">
+          <div class="ui-dialog static" style="width:100%">
+            <div class="ui-dialog-h"><h3 style="flex:1">重命名项目</h3><button class="ui-iconbtn sm"><i data-i="x" class="s14"></i></button></div>
+            <div class="ui-dialog-b"><div class="ui-input is-focus"><input value="codepuppy" /></div></div>
+            <div class="ui-dialog-f"><button class="ui-btn ui-btn--secondary ui-btn--sm">取消</button><button class="ui-btn ui-btn--primary ui-btn--sm">保存</button></div>
+          </div>
+          <div class="ui-dialog static" style="width:100%" role="alertdialog">
+            <div class="ui-dialog-h"><span class="ui-alert-ic"><i data-i="trash" class="s14"></i></span><div><h3>删除这个自动化？</h3><div style="margin-top:4px;font-size:13px;color:var(--a-text-secondary)">「依赖安全巡检」和它的 <span class="num">24</span> 次运行记录会一起删除。</div></div></div>
+            <div class="ui-dialog-f" style="margin-top:16px"><button class="ui-btn ui-btn--secondary ui-btn--sm">取消</button><button class="ui-btn ui-btn--danger ui-btn--sm">删除</button></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-popover">
+        <div class="gx-unit-h"><span class="gx-no">10</span><h3>Popover &amp; HoverCard</h3><span class="gx-api">Kobalte Popover · HoverCard</span></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start">
+          <div class="gx-cell" style="align-items:stretch">
+            <span class="gx-cap">Popover · 点击打开，可交互</span>
+            <div class="ui-popover static" style="width:auto">
+              <h4>上下文用量</h4>
+              <div class="ui-meter"><div class="ui-meter-bar stack"><i class="c1" style="width:18%"></i><i class="c2" style="width:9%"></i><i class="c3" style="width:34%"></i></div><div class="ui-meter-f"><span class="num">12.2 万 / 20 万</span><span class="num">61%</span></div></div>
+              <div style="display:flex;gap:6px;margin-top:10px"><button class="ui-btn ui-btn--secondary ui-btn--xs">压缩上下文</button></div>
+            </div>
+          </div>
+          <div class="gx-cell" style="align-items:stretch">
+            <span class="gx-cap">HoverCard · 悬停预览，只读</span>
+            <div class="ui-popover ui-hovercard static" style="width:auto">
+              <div style="display:flex;gap:10px;align-items:center"><span class="ui-logo sm"><i data-b="github" class="s16"></i></span><div><div style="font-weight:600">GitHub</div><div class="faint" style="font-size:12px">远端 · api.github.com</div></div></div>
+              <dl class="ui-kvlist" style="margin-top:10px;font-size:12px;row-gap:4px"><dt>工具</dt><dd class="num">32</dd><dt>最近使用</dt><dd>2 小时前</dd></dl>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-menu">
+        <div class="gx-unit-h"><span class="gx-no">11</span><h3>DropdownMenu &amp; ContextMenu</h3><span class="gx-api">勾选项 · 子菜单 · 快捷键</span></div>
+        <div style="position:relative;height:262px">
+          <div class="ui-pop ui-menu static" style="width:236px">
+            <div class="ui-option"><i data-i="pencil" class="s14 lead"></i>重命名<span class="kbd"><span class="ui-kbd">F2</span></span></div>
+            <div class="ui-option"><i data-i="pin" class="s14 lead"></i>置顶</div>
+            <div class="ui-option is-active"><i data-i="download" class="s14 lead"></i>导出对话<i data-i="chevron-right" class="s14 sub"></i></div>
+            <div class="ui-pop-sep"></div>
+            <div class="ui-pop-label">显示</div>
+            <div class="ui-option"><span class="chk"><i data-i="check" class="s14"></i></span>展开工具调用</div>
+            <div class="ui-option"><span class="chk"></span>显示推理摘要</div>
+            <div class="ui-pop-sep"></div>
+            <div class="ui-option danger"><i data-i="trash" class="s14"></i>删除<span class="kbd"><span class="ui-kbd">⌘</span><span class="ui-kbd">⌫</span></span></div>
+          </div>
+          <div class="ui-pop ui-menu" style="left:228px;top:58px;min-width:150px">
+            <div class="ui-option is-active"><i data-b="word" class="s16"></i>Word 文档</div>
+            <div class="ui-option"><i data-b="pdf" class="s16"></i>PDF</div>
+            <div class="ui-option"><i data-i="file-code" class="s14 lead"></i>Markdown</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-feedback">
+        <div class="gx-unit-h"><span class="gx-no">12</span><h3>Tooltip · Toast · Badge · RiskTag</h3><span class="gx-api">Tooltip · solid-sonner</span></div>
+        <div class="gx-row" style="align-items:flex-start">
+          <div class="gx-cell" style="position:relative;height:66px;width:180px">
+            <span class="gx-cap">Tooltip 取代原生 title</span>
+            <button class="ui-iconbtn bordered is-hover"><i data-i="panel-right"></i></button>
+            <span class="ui-tooltip" style="left:36px;top:28px">切换右栏<span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">B</span></span></span>
+          </div>
+          <div class="gx-cell" style="position:relative;height:66px;width:236px">
+            <span class="gx-cap">长路径：截断 + 悬停全文</span>
+            <span class="cs-item" style="width:200px;background:var(--a-overlay-hover)"><i data-i="folder" class="s14"></i><span class="lbl">proj</span></span>
+            <span class="ui-tooltip" style="left:0;top:58px;font-family:var(--a-font-mono);font-size:11px">~/work/2026/codex-cdp/proj</span>
+          </div>
+        </div>
+        <div style="display:grid;gap:8px;margin-top:16px">
+          <div class="ui-toast"><i data-i="circle-check" class="ok"></i><div class="grow"><div class="t">已导出 季度经营分析.docx</div><div class="d num">2.4 MB · 本次产出</div></div><button class="ui-btn ui-btn--ghost ui-btn--xs">打开</button></div>
+          <div class="ui-toast"><i data-i="circle-alert" class="err"></i><div class="grow"><div class="t">GitHub 连接已断开</div></div><button class="ui-btn ui-btn--secondary ui-btn--xs">重新登录</button></div>
+        </div>
+        <div class="gx-row" style="margin-top:16px;align-items:center;gap:8px">
+          <span class="ui-badge">默认</span><span class="ui-badge outline">本机</span><span class="ui-badge success">已连接</span><span class="ui-badge warning">需要登录</span><span class="ui-badge error">失败</span><span class="ui-badge info">新版本</span><span class="ui-badge ink">推荐</span><span class="ui-badge count num" style="background:var(--a-error-solid);color:#fff">3</span>
+        </div>
+        <div class="gx-row" style="margin-top:10px;align-items:center;gap:8px">
+          <span class="ui-risk low"><span class="bars"><i></i><i></i><i></i></span>低风险</span>
+          <span class="ui-risk mid"><span class="bars"><i></i><i></i><i></i></span>中风险</span>
+          <span class="ui-risk high"><span class="bars"><i></i><i></i><i></i></span>高风险</span>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-kbd">
+        <div class="gx-unit-h"><span class="gx-no">13</span><h3>Kbd &amp; ShortcutRecorder</h3><span class="gx-api">自有快捷键存储</span></div>
+        <div class="gx-row">
+          <div class="gx-cell"><span class="gx-cap">键帽</span><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">⇧</span><span class="ui-kbd">N</span></span></div>
+          <div class="gx-cell"><span class="gx-cap">已设定</span><span class="ui-shortcut"><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span><span class="reset"><i data-i="undo" class="s14"></i></span></span></div>
+        </div>
+        <div class="gx-row">
+          <div class="gx-cell"><span class="gx-cap">录制中</span><span class="ui-shortcut is-recording"><span class="rec"><i class="rec-dot"></i>按下新的组合键</span><span class="reset"><span class="ui-kbd">esc</span></span></span></div>
+          <div class="gx-cell" style="position:relative"><span class="gx-cap">冲突</span><span class="ui-shortcut is-conflict"><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">N</span></span><i data-i="alert" class="s14" style="color:var(--a-warning);margin-left:auto"></i></span><span class="ui-error" style="color:var(--a-warning-on-subtle)">已用于「新建会话」</span></div>
+        </div>
+        <div class="gx-row">
+          <div class="gx-cell"><span class="gx-cap">可交互：点按后按下组合键</span><span class="ui-shortcut" data-rec tabindex="0"><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">,</span></span><span class="reset"><i data-i="undo" class="s14"></i></span></span></div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-dropzone">
+        <div class="gx-unit-h"><span class="gx-no">14</span><h3>DropZone</h3><span class="gx-api">拖入文件 / 文件夹</span></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+          <div class="gx-cell" style="align-items:stretch"><div class="ui-dropzone"><i data-i="upload"></i><div>拖入文件，或 <u style="color:var(--a-text);cursor:pointer">选择文件</u></div></div><span class="gx-cap">静止</span></div>
+          <div class="gx-cell" style="align-items:stretch"><div class="ui-dropzone is-over"><i data-i="file-sheet" style="color:var(--a-text)"></i><div style="font-weight:500">松开即添加 <span class="num">3</span> 个文件</div><div class="faint num" style="font-size:12px">共 6.8 MB</div></div><span class="gx-cap">拖入中</span></div>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ═══════════════ Tier 2 · 壳层与空间骨架 ═══════════════ -->
+  <section class="gx-sec" id="tier-2-shell">
+    <h2>壳层与空间骨架 <small>Tier 2 · 8 个单元</small></h2>
+    <div class="gx-grid">
+
+      <div class="gx-unit wide" id="u-appshell">
+        <div class="gx-unit-h"><span class="gx-no">15</span><h3>AppShell</h3><span class="gx-api">外框 + 窄轨 + 圆角工作面 · 对话区保活</span></div>
+        <div class="fr" style="width:100%;height:300px;--a-sidebar-w:196px;--a-rightrail-w:240px;border-radius:12px">
+          <div class="tb"><div class="tl"><i></i><i></i><i></i></div><div class="tb-title"><span class="crumb">codepuppy</span><i data-i="chevron-right" class="s12 faint"></i>季度经营分析报告</div><div class="tb-right"><button class="ui-iconbtn"><i data-i="panel-right"></i></button></div></div>
+          <div class="rail"><button class="rail-btn is-on"><i data-i="message" class="s18"></i></button><button class="rail-btn"><i data-i="blocks" class="s18"></i></button><button class="rail-btn"><i data-i="clock" class="s18"></i></button><div class="rail-grow"></div><button class="rail-btn" aria-label="设置"><i data-i="settings" class="s18"></i></button><span class="avatar">J</span></div>
+          <div class="box">
+            <div class="cs"><div class="cs-h"><b style="font-size:14px">Code Puppy</b></div><div class="cs-search"><i data-i="search" class="s14"></i>搜索…<span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span></div><div class="cs-body"><span class="ui-skel" style="height:8px;width:70%;margin:10px 8px"></span><span class="ui-skel" style="height:8px;width:55%;margin:10px 8px"></span><span class="ui-skel" style="height:8px;width:62%;margin:10px 8px"></span></div></div>
+            <div class="main" style="align-items:center;justify-content:center;gap:10px"><span class="ui-skel" style="width:60%;height:10px"></span><span class="ui-skel" style="width:52%;height:10px"></span><span class="ui-skel" style="width:58%;height:40px;border-radius:12px;margin-top:16px"></span></div>
+            <div class="rr"><div class="rr-tabs"><div class="ui-tabs" role="tablist"><span class="ui-tab" role="tab" aria-selected="true">审查</span><span class="ui-tab" role="tab" aria-selected="false">文件</span><span class="ui-tab" role="tab" aria-selected="false">终端</span></div></div></div>
+          </div>
+        </div>
+        <div class="gx-rule"><b>几何</b>：浅灰外框 · 窄轨 <span class="num">48</span> · 顶栏 <span class="num">44</span> · 工作面间隙 <span class="num">4</span> · 工作面圆角 <span class="num">12</span> · 左栏 <span class="num">248</span> · 右栏 <span class="num">440</span>（可拖 360–720）。切到定制 / 自动化 / 设置时对话区隐藏但不卸载，终端、草稿与滚动位置原样保留。</div>
+      </div>
+
+      <div class="gx-unit wide" id="u-contextual-sidebar">
+        <div class="gx-unit-h"><span class="gx-no">16</span><h3>ContextualSidebar</h3><span class="gx-api">Header · Search · Section · Item · Filter · Footer</span></div>
+        <div style="display:grid;grid-template-columns:repeat(4,248px);gap:16px;justify-content:start">
+          <div class="gx-cell" style="align-items:stretch"><span class="gx-cap">对话 · 项目与会话树</span>
+            <div class="cs gx-mini" style="height:330px;border-right:0">
+              <div class="cs-h"><img class="mark" src="../../../packages/ui-mac/src/renderer/brand/brand-mark.png" alt="" /><b style="font-size:14px">Code Puppy</b><span class="grow"></span><button class="ui-iconbtn"><i data-i="pencil"></i></button></div>
+              <div class="cs-search"><i data-i="search" class="s14"></i>搜索…<span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span></div>
+              <div class="cs-body">
+                <div class="cs-sec"><span class="grow">项目</span><button class="ui-iconbtn sm"><i data-i="plus" class="s14"></i></button></div>
+                <div class="cs-item"><i data-i="folder-open" class="s14"></i><span class="lbl">codepuppy</span></div>
+                <div class="cs-item sub is-on"><span class="lbl">季度经营分析报告</span><i data-i="loader" class="s14 spin faint"></i></div>
+                <div class="cs-item sub is-hover"><span class="lbl">修复登录回调超时</span><span class="meta">2 小时</span><span class="hov"><button class="ui-iconbtn sm"><i data-i="archive" class="s14"></i></button><button class="ui-iconbtn sm"><i data-i="more" class="s14"></i></button></span></div>
+                <div class="cs-item sub"><span class="lbl">整理发布说明</span><span class="meta">昨天</span></div>
+                <div class="cs-item"><i data-i="folder" class="s14"></i><span class="lbl">alpha-platform</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="gx-cell" style="align-items:stretch"><span class="gx-cap">定制 · 分类与已安装</span>
+            <div class="cs gx-mini" style="height:330px;border-right:0">
+              <div class="cs-h"><b>定制</b></div>
+              <div class="cs-search"><i data-i="search" class="s14"></i>搜索…<span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span></div>
+              <div class="cs-body">
+                <div class="cs-item is-on"><i data-i="plug" class="s14"></i><span class="lbl">连接器</span></div>
+                <div class="cs-item"><i data-i="book" class="s14"></i><span class="lbl">技能</span></div>
+                <div class="cs-item"><i data-i="bot" class="s14"></i><span class="lbl">助手</span></div>
+                <div class="cs-item"><i data-i="package" class="s14"></i><span class="lbl">扩展包</span></div>
+                <div class="cs-sec"><span class="grow">已安装</span><span class="num" style="padding-right:8px">7</span></div>
+                <div class="cs-item"><i data-b="github" class="s16"></i><span class="lbl">GitHub</span><span class="ui-status success only"><i class="d"></i></span></div>
+                <div class="cs-item"><i data-b="excel" class="s16"></i><span class="lbl">Excel</span><span class="ui-status success only"><i class="d"></i></span></div>
+                <div class="cs-item"><i data-b="figma" class="s16"></i><span class="lbl">Figma</span><span class="ui-status warning only"><i class="d"></i></span></div>
+              </div>
+            </div>
+          </div>
+          <div class="gx-cell" style="align-items:stretch"><span class="gx-cap">自动化 · 筛选与任务</span>
+            <div class="cs gx-mini" style="height:330px;border-right:0">
+              <div class="cs-h"><b>自动化</b><span class="grow"></span><button class="ui-iconbtn" aria-label="新建自动化"><i data-i="plus"></i></button></div>
+              <div class="cs-search"><i data-i="search" class="s14"></i>搜索…<span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span></div>
+              <div class="cs-filter"><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="true">全部</button><button class="ui-seg-item" aria-checked="false">本机</button><button class="ui-seg-item" aria-checked="false">云端</button></div></div>
+              <div class="cs-body">
+                <div class="cs-item two is-on"><span class="ui-status success only"><i class="d"></i></span><span class="stack"><span class="ellipsis">每日站会摘要</span><small>明天 09:00</small></span></div>
+                <div class="cs-item two"><span class="ui-status running only"><i class="d"></i></span><span class="stack"><span class="ellipsis">依赖安全巡检</span><small>运行中 · 02:14</small></span></div>
+                <div class="cs-item two"><span class="ui-status idle only"><i class="d"></i></span><span class="stack"><span class="ellipsis">清理临时分支</span><small>已暂停</small></span></div>
+              </div>
+              <div class="cs-foot"><div class="cs-item" style="cursor:default"><span class="lbl muted" style="font-size:12px">登录时启动</span><span class="ui-switch" role="switch" aria-checked="true"></span></div></div>
+            </div>
+          <div class="gx-cell" style="align-items:stretch"><span class="gx-cap">设置 · 分组导航</span>
+            <div class="cs gx-mini" style="height:330px;border-right:0">
+              <div class="cs-h"><button class="ui-iconbtn back" aria-label="返回"><i data-i="arrow-left"></i></button><b>设置</b></div>
+              <div class="cs-search"><i data-i="search" class="s14"></i>搜索…<span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span></div>
+              <div class="cs-body">
+                <div class="cs-sec">通用</div><div class="cs-item is-on"><i data-i="settings" class="s14"></i><span class="lbl">常规</span></div><div class="cs-item"><i data-i="keyboard" class="s14"></i><span class="lbl">快捷键</span></div>
+                <div class="cs-sec">数据</div><div class="cs-item"><i data-i="notebook" class="s14"></i><span class="lbl">存储与记忆</span></div><div class="cs-item"><i data-i="cpu" class="s14"></i><span class="lbl">运行环境</span></div><div class="cs-item"><i data-i="activity" class="s14"></i><span class="lbl">诊断与恢复</span><span class="ui-badge count warning num">2</span></div>
+              </div>
+            </div>
+          </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-page-scaffold">
+        <div class="gx-unit-h"><span class="gx-no">17</span><h3>PageScaffold</h3><span class="gx-api">fluid · centered 720</span></div>
+        <div style="display:grid;gap:12px">
+          <div class="gx-wire"><span class="side"></span><span class="col" style="left:88px;right:24px"></span><span class="ln" style="left:104px;top:28px;width:120px;height:10px;background:var(--a-text-tertiary);opacity:.5"></span><span class="ln" style="left:104px;top:52px;width:46%"></span><span class="ln" style="left:104px;top:68px;width:52%"></span><span class="dim" style="left:88px;right:24px;text-align:center">fluid · 工作台，最宽 1040</span></div>
+          <div class="gx-wire"><span class="side"></span><span class="col" style="left:calc(50% - 90px);width:244px;background:var(--a-surface)"></span><span class="ln" style="left:calc(50% - 74px);top:30px;width:90px;height:10px;background:var(--a-text-tertiary);opacity:.5"></span><span class="ln" style="left:calc(50% - 74px);top:56px;width:180px"></span><span class="ln" style="left:calc(50% - 74px);top:74px;width:150px"></span><span class="dim" style="left:calc(50% - 90px);width:244px;text-align:center">centered · 设置 / 表单，版心 720</span></div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-breadcrumb">
+        <div class="gx-unit-h"><span class="gx-no">18</span><h3>Breadcrumb</h3><span class="gx-api">只在三级及以上出现</span></div>
+        <div style="display:grid;gap:14px">
+          <nav class="ui-crumbs"><a href="#">设置</a><i data-i="chevron-right" class="ic"></i><a href="#">安全</a><i data-i="chevron-right" class="ic"></i><span class="cur">工具权限</span></nav>
+          <nav class="ui-crumbs"><a href="#">定制</a><i data-i="chevron-right" class="ic"></i><a href="#">连接器</a><i data-i="chevron-right" class="ic"></i><span class="cur">GitHub</span></nav>
+          <nav class="ui-crumbs"><a href="#"><i data-i="folder" class="s12"></i> codepuppy</a><i data-i="chevron-right" class="ic"></i><a href="#">src</a><i data-i="chevron-right" class="ic"></i><a href="#">…</a><i data-i="chevron-right" class="ic"></i><span class="cur">settings.tsx</span></nav>
+        </div>
+        <div class="gx-rule">顶栏标题用「项目 › 会话」两级，不算面包屑。</div>
+      </div>
+
+      <div class="gx-unit" id="u-split-pane">
+        <div class="gx-unit-h"><span class="gx-no">19</span><h3>SplitPane / ResizableRail</h3><span class="gx-api">拖柄 · 双击复位</span></div>
+        <div class="gx-mini" style="height:180px;display:flex">
+          <div style="flex:1;padding:16px;display:grid;gap:8px;align-content:start"><span class="ui-skel" style="height:8px;width:80%"></span><span class="ui-skel" style="height:8px;width:65%"></span><span class="ui-skel" style="height:8px;width:72%"></span></div>
+          <div class="rr" style="width:46%"><span class="rr-handle is-hover"></span><div class="rr-tabs" style="height:36px"><span class="num faint" style="font-size:11px">440 px</span></div><div style="padding:12px;display:grid;gap:8px"><span class="ui-skel" style="height:60px"></span></div></div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-sheet">
+        <div class="gx-unit-h"><span class="gx-no">20</span><h3>Sheet / Drawer</h3><span class="gx-api">@corvu/drawer</span></div>
+        <div class="gx-mini" style="height:240px">
+          <div style="padding:16px;display:grid;gap:8px"><span class="ui-skel" style="height:8px;width:60%"></span><span class="ui-skel" style="height:8px;width:72%"></span></div>
+          <div class="ui-scrim" style="background:color-mix(in srgb, var(--a-scrim) 50%, transparent)"></div>
+          <div class="ui-sheet" style="width:62%;z-index:950">
+            <div class="ui-sheet-h"><h3 style="font-size:14px">编辑自动化</h3><span class="grow"></span><button class="ui-iconbtn sm"><i data-i="x" class="s14"></i></button></div>
+            <div class="ui-sheet-b" style="display:grid;gap:10px;padding:12px 16px"><div class="ui-field"><label class="ui-label">名称</label><div class="ui-input"><input value="每日站会摘要" /></div></div></div>
+            <div class="ui-sheet-f" style="padding:10px 16px"><button class="ui-btn ui-btn--secondary ui-btn--sm">取消</button><button class="ui-btn ui-btn--primary ui-btn--sm">保存</button></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-tree">
+        <div class="gx-unit-h"><span class="gx-no">21</span><h3>Tree</h3><span class="gx-api">↑↓ 移动 · ←→ 折叠 · ⏎ 打开</span></div>
+        <div class="ui-tree" role="tree">
+          <div class="ui-tree-row"><span class="tw"><i data-i="chevron-down" class="s12"></i></span><i data-i="folder-open" class="s14 folder"></i>src</div>
+          <div class="ui-tree-row" style="padding-left:16px"><span class="ui-tree-guide" style="left:8px"></span><span class="tw"><i data-i="chevron-down" class="s12"></i></span><i data-i="folder-open" class="s14 folder"></i>renderer</div>
+          <div class="ui-tree-row" style="padding-left:32px"><span class="ui-tree-guide" style="left:8px"></span><span class="ui-tree-guide" style="left:24px"></span><span class="tw"></span><i data-i="file-code" class="s14"></i>settings.tsx<span class="git m">M</span></div>
+          <div class="ui-tree-row is-on is-kbd" style="padding-left:32px"><span class="ui-tree-guide" style="left:8px"></span><span class="ui-tree-guide" style="left:24px"></span><span class="tw"></span><i data-i="file-code" class="s14"></i>setting-group.tsx<span class="git a">A</span></div>
+          <div class="ui-tree-row" style="padding-left:32px"><span class="ui-tree-guide" style="left:8px"></span><span class="ui-tree-guide" style="left:24px"></span><span class="tw"></span><i data-i="file" class="s14"></i>tokens.css</div>
+          <div class="ui-tree-row" style="padding-left:16px"><span class="ui-tree-guide" style="left:8px"></span><span class="tw"><i data-i="chevron-right" class="s12"></i></span><i data-i="folder" class="s14 folder"></i>main<span class="meta num">42</span></div>
+          <div class="ui-tree-row"><span class="tw"><i data-i="chevron-right" class="s12"></i></span><i data-i="folder" class="s14 folder"></i>docs</div>
+          <div class="ui-tree-row"><span class="tw"></span><i data-b="excel" class="s16"></i>季度经营分析.xlsx</div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-virtual-list">
+        <div class="gx-unit-h"><span class="gx-no">22</span><h3>VirtualList / ScrollArea</h3><span class="gx-api">只渲染可见行 · 细滚动条</span></div>
+        <div class="gx-mini ui-scroll" style="height:216px">
+          <div style="padding:4px">
+            <div class="cs-item"><i data-i="message" class="s14"></i><span class="lbl">接入飞书审批回调</span><span class="meta">11-28</span></div>
+            <div class="cs-item"><i data-i="message" class="s14"></i><span class="lbl">分析 9 月留存下降原因</span><span class="meta">11-27</span></div>
+            <div class="cs-item is-hover"><i data-i="message" class="s14"></i><span class="lbl">补齐导出 CSV 的列</span><span class="meta">11-27</span><span class="hov"><button class="ui-iconbtn sm"><i data-i="more" class="s14"></i></button></span></div>
+            <div class="cs-item"><i data-i="message" class="s14"></i><span class="lbl">重构权限卡片</span><span class="meta">11-26</span></div>
+            <div class="cs-item"><i data-i="message" class="s14"></i><span class="lbl">调研 SQLite 备份方案</span><span class="meta">11-25</span></div>
+            <div class="cs-item"><i data-i="message" class="s14"></i><span class="lbl">写周报模板</span><span class="meta">11-24</span></div>
+            <div class="cs-item"><i data-i="message" class="s14"></i><span class="lbl">排查打包体积</span><span class="meta">11-22</span></div>
+          </div>
+          <span class="bar" style="top:52px;height:34px"></span>
+        </div>
+        <div class="ui-meter-f" style="margin-top:8px"><span>行高固定 30 · 预渲染上下各 8 行</span><span class="num">第 37–43 / 1,204 条</span></div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ═══════════════ Tier 3 · 复合模式 ═══════════════ -->
+  <section class="gx-sec" id="tier-3-patterns">
+    <h2>复合模式 <small>Tier 3 · 11 个单元</small></h2>
+    <div class="gx-grid">
+
+      <div class="gx-unit wide" id="u-setting-group">
+        <div class="gx-unit-h"><span class="gx-no">23</span><h3>SettingGroup + SettingRow</h3><span class="gx-api">行只渲染状态 · 写入走串行保存队列</span></div>
+        <div style="background:var(--a-bg-subtle);border-radius:12px;padding:24px 0">
+          <div style="max-width:720px;margin:0 auto">
+            <div class="sg-title">通知</div>
+            <div class="sg">
+              <div class="sr-row"><div class="l"><div class="t">助手完成通知</div></div><div class="r"><span class="save" style="opacity:0"></span><span class="ui-switch" role="switch" aria-checked="true" tabindex="0"></span></div></div>
+              <div class="sr-row"><div class="l"><div class="t">权限请求通知</div></div><div class="r"><span class="save"><i data-i="loader" class="s12 spin"></i>保存中</span><span class="ui-switch is-pending" role="switch" aria-checked="true"></span></div></div>
+              <div class="sr-row is-error"><div class="l"><div class="t">错误通知</div></div><div class="r"><span class="save err"><i data-i="circle-alert" class="s12"></i>没保存上</span><button class="ui-btn ui-btn--ghost ui-btn--xs">重试</button><span class="ui-switch" role="switch" aria-checked="false"></span></div></div>
+            </div>
+            <div class="sg-title">界面</div>
+            <div class="sg">
+              <div class="sr-row"><div class="l"><div class="t">配色</div></div><div class="r"><div class="ui-seg" role="radiogroup"><button class="ui-seg-item" aria-checked="false">浅色</button><button class="ui-seg-item" aria-checked="false">深色</button><button class="ui-seg-item" aria-checked="true">跟随系统</button></div></div></div>
+              <div class="sr-row"><div class="l"><div class="t">字号</div></div><div class="r"><div class="ui-stepper"><button><i data-i="minus" class="s14"></i></button><span class="v">13</span><button><i data-i="plus" class="s14"></i></button></div></div></div>
+              <div class="sr-row"><div class="l"><div class="t">默认打开方式</div></div><div class="r"><span class="ui-select"><i data-b="vscode" class="s16"></i>VS Code<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+            </div>
+          </div>
+        </div>
+        <div class="gx-rule"><b>自动保存</b>：每次改动立即进串行队列，行尾闪现「已保存」后消失；冲突自动重基；失败只标红这一行并给「重试」，其他行照常可改。没有「保存更改」按钮。</div>
+      </div>
+
+      <div class="gx-unit" id="u-schema-form">
+        <div class="gx-unit-h"><span class="gx-no">24</span><h3>FormField / Fieldset + SchemaForm</h3><span class="gx-api">由 JSON Schema 生成</span></div>
+        <div class="ui-approval">
+          <div class="ui-approval-h"><span class="ui-logo sm"><i data-b="github" class="s16"></i></span><b>GitHub 需要补充信息</b><span class="grow"></span><span class="ui-status pending"><i class="d"></i>等你填写</span></div>
+          <div class="ui-approval-b">
+            <div class="ui-form cols-2">
+              <div class="ui-field"><label class="ui-label">仓库<span class="req">*</span></label><span class="ui-select" style="width:100%"><i data-i="git-branch" class="s14 muted"></i><span class="grow">jinjunnn/codepuppy</span><i data-i="chevrons-up-down" class="s14 chev"></i></span></div>
+              <div class="ui-field"><label class="ui-label">分支</label><div class="ui-input"><input value="main" /></div></div>
+              <div class="ui-field"><label class="ui-label">最多条数</label><div class="ui-stepper" style="width:fit-content"><button><i data-i="minus" class="s14"></i></button><span class="v">50</span><button><i data-i="plus" class="s14"></i></button></div></div>
+              <div class="ui-field"><label class="ui-label">包含已关闭的议题</label><span class="ui-switch" role="switch" aria-checked="false" style="margin-top:6px"></span></div>
+              <fieldset class="ui-fieldset" style="grid-column:1/-1"><legend>标签</legend><div class="ui-filterbar"><span class="ui-filter-chip is-on">bug</span><span class="ui-filter-chip is-on">p0</span><span class="ui-filter-chip">frontend</span><span class="ui-filter-chip dashed"><i data-i="plus" class="s12"></i>添加</span></div></fieldset>
+            </div>
+          </div>
+          <div class="ui-approval-f"><span class="left faint" style="font-size:12px">由 GitHub 连接器发起</span><button class="ui-btn ui-btn--secondary ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--primary ui-btn--sm">提交</button></div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-entity">
+        <div class="gx-unit-h"><span class="gx-no">25</span><h3>EntityDetailHeader + KeyValueCard</h3><span class="gx-api">标题左 · 操作右</span></div>
+        <div class="ui-entity">
+          <span class="ui-logo lg"><i data-b="github" class="s24"></i></span>
+          <div class="tx"><h2>GitHub<span class="ui-status success" style="font-size:12px;font-weight:400"><i class="d"></i>已连接</span></h2><div class="sub"><span>远端</span><span>jinjunnn</span></div></div>
+          <div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--sm">测试连接</button><button class="ui-iconbtn bordered"><i data-i="more"></i></button></div>
+        </div>
+        <dl class="ui-kv" style="--kv-cols:3;margin-top:16px">
+          <div><dt>工具</dt><dd class="num">32</dd></div>
+          <div><dt>本周调用</dt><dd class="num">418</dd></div>
+          <div><dt>最近使用</dt><dd>2 小时前</dd></div>
+        </dl>
+      </div>
+
+      <div class="gx-unit wide" id="u-catalog">
+        <div class="gx-unit-h"><span class="gx-no">26</span><h3>CatalogCard / DirectoryRow</h3><span class="gx-api">两列目录 · 右侧 + 或 ⋯</span></div>
+        <div class="ui-catalog">
+          <div class="ui-dir"><span class="ui-logo"><i data-b="github"></i></span><div class="tx"><div class="nm">GitHub</div><div class="ds">议题、拉取请求、代码检查与发布</div></div><button class="ui-iconbtn act"><i data-i="more"></i></button></div>
+          <div class="ui-dir"><span class="ui-logo"><i data-b="excel"></i></span><div class="tx"><div class="nm">Excel<span class="ui-badge outline" style="height:18px">Code Puppy</span></div><div class="ds">读写表格、公式与图表</div></div><button class="ui-iconbtn act"><i data-i="more"></i></button></div>
+          <div class="ui-dir is-hover"><span class="ui-logo"><i data-b="figma"></i></span><div class="tx"><div class="nm">Figma</div><div class="ds">读取设计稿、组件与标注</div></div><button class="ui-iconbtn act"><i data-i="plus"></i></button></div>
+          <div class="ui-dir"><span class="ui-logo"><i data-b="slack"></i></span><div class="tx"><div class="nm">Slack</div><div class="ds">读频道、发消息</div></div><button class="ui-iconbtn act"><i data-i="plus"></i></button></div>
+          <div class="ui-dir"><span class="ui-logo"><i data-b="notion"></i></span><div class="tx"><div class="nm">Notion</div><div class="ds">搜索与编辑页面、数据库</div></div><button class="ui-iconbtn act"><i data-i="plus"></i></button></div>
+          <div class="ui-dir"><span class="ui-logo"><i data-b="linear"></i></span><div class="tx"><div class="nm">Linear</div><div class="ds">创建与跟踪议题</div></div><button class="ui-iconbtn act"><span class="ui-status running only"><i class="d"></i></span></button></div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-filterbar">
+        <div class="gx-unit-h"><span class="gx-no">27</span><h3>FilterBar</h3><span class="gx-api">值在药丸里，一眼可读</span></div>
+        <div class="ui-filterbar">
+          <div class="ui-input ui-input--search" style="width:200px"><i data-i="search" class="s14"></i><span>搜索流水</span></div>
+          <span class="ui-filter-chip">类型：<span class="v">模型调用</span><i data-i="chevron-down" class="s12"></i></span>
+          <span class="ui-filter-chip">时间：<span class="v num">近 7 天</span><i data-i="chevron-down" class="s12"></i></span>
+          <span class="ui-filter-chip dashed"><i data-i="plus" class="s12"></i>筛选</span>
+          <button class="ui-btn ui-btn--ghost ui-btn--xs">清除</button>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-notice">
+        <div class="gx-unit-h"><span class="gx-no">28</span><h3>InlineNotice / Banner</h3><span class="gx-api">只在需要你行动时出现</span></div>
+        <div style="display:grid;gap:8px">
+          <div class="ui-notice warning"><i data-i="alert" class="s14"></i><div class="tx">本周云端额度已用 <b class="num">82%</b></div><div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--xs">查看用量</button></div></div>
+          <div class="ui-notice error"><i data-i="circle-alert" class="s14"></i><div class="tx">GitHub 登录已过期</div><div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--xs">重新登录</button></div></div>
+          <div class="ui-banner" style="border-radius:8px"><i data-i="alert" class="s14"></i>有 2 个问题等待恢复<div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--xs" style="color:inherit">查看</button></div></div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-empty">
+        <div class="gx-unit-h"><span class="gx-no">29</span><h3>EmptyState</h3><span class="gx-api">一个标题 + 一个动作</span></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+          <div class="gx-mini"><div class="ui-empty" style="padding:24px 12px"><span class="art"><i data-i="clock" class="s20"></i></span><h4>还没有自动化</h4><div class="acts"><button class="ui-btn ui-btn--primary ui-btn--sm"><i data-i="plus" class="s14"></i>新建</button></div></div></div>
+          <div class="gx-mini"><div class="ui-empty" style="padding:24px 12px"><span class="art"><i data-i="search" class="s20"></i></span><h4>没有匹配「wechat」</h4><div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--sm">清除搜索</button></div></div></div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-skeleton">
+        <div class="gx-unit-h"><span class="gx-no">30</span><h3>Skeleton</h3><span class="gx-api">形状与真实内容一致</span></div>
+        <div style="display:grid;gap:14px">
+          <div style="display:flex;gap:12px;align-items:center"><span class="ui-skel" style="width:36px;height:36px;border-radius:8px"></span><div style="flex:1;display:grid;gap:6px"><span class="ui-skel" style="height:10px;width:40%"></span><span class="ui-skel" style="height:8px;width:70%"></span></div></div>
+          <div style="display:flex;gap:12px;align-items:center"><span class="ui-skel" style="width:36px;height:36px;border-radius:8px"></span><div style="flex:1;display:grid;gap:6px"><span class="ui-skel" style="height:10px;width:32%"></span><span class="ui-skel" style="height:8px;width:62%"></span></div></div>
+          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px"><span class="ui-skel" style="height:56px;border-radius:12px"></span><span class="ui-skel" style="height:56px;border-radius:12px"></span><span class="ui-skel" style="height:56px;border-radius:12px"></span></div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-step">
+        <div class="gx-unit-h"><span class="gx-no">31</span><h3>StepProcessRow / CollapsibleGroup</h3><span class="gx-api">过程默认折叠</span></div>
+        <div class="ui-step">
+          <span class="ui-step-h" data-toggle="g-steps-static" aria-expanded="true"><i data-i="chevron-down" class="s14"></i>已处理 <span class="num">6</span> 步 · <span class="num">1 分 12 秒</span></span>
+          <div id="g-steps-static" class="ui-step-list" style="margin-top:6px">
+            <div class="ui-step-i ok"><i data-i="file-text" class="s14"></i>读取 <code>季度经营数据.xlsx</code><span class="t">0.8 s</span></div>
+            <div class="ui-step-i ok"><i data-i="terminal" class="s14"></i>运行 <code>python analyze.py</code><span class="t">14.2 s</span></div>
+            <div class="ui-step-i ok"><i data-i="chart" class="s14"></i>生成 <span class="num">3</span> 张图表<span class="t">6.1 s</span></div>
+            <div class="ui-step-i run"><i data-i="file-text" class="s14"></i>写入 <code>季度经营分析.docx</code><span class="t"><i data-i="loader" class="s12 spin"></i></span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-approval">
+        <div class="gx-unit-h"><span class="gx-no">32</span><h3>ApprovalDockCard · 不阻断</h3><span class="gx-api">停靠在输入框上方，可继续浏览</span></div>
+        <div class="ui-approval">
+          <div class="ui-approval-h"><i data-i="terminal" class="s14 muted"></i><b>运行命令</b><span class="ui-risk mid"><span class="bars"><i></i><i></i><i></i></span>中风险</span><span class="grow"></span><span class="ui-prov"><i data-i="monitor" class="s12"></i>本机</span></div>
+          <div class="ui-approval-b"><div class="ui-cmd"><span class="p">$</span>pnpm add -D @kobalte/core@0.13.11</div></div>
+          <div class="ui-approval-f"><span class="left"><span class="ui-kbds"><span class="ui-kbd">⏎</span></span><span class="faint" style="font-size:12px">允许</span></span><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button><button class="ui-btn ui-btn--secondary ui-btn--sm">本次会话都允许</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许</button></div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-consent">
+        <div class="gx-unit-h"><span class="gx-no">33</span><h3>ConsentDialog · 阻断</h3><span class="gx-api">授权能力 / 敏感上传前</span></div>
+        <div class="gx-mini" style="height:300px;background:var(--a-bg-subtle)">
+          <div class="ui-scrim">
+            <div class="ui-dialog" style="width:360px">
+              <div class="ui-dialog-h"><span class="ui-logo"><i data-b="figma"></i></span><div><h3>允许 Figma 访问？</h3></div></div>
+              <div class="ui-dialog-b" style="padding-top:12px">
+                <div style="display:grid;gap:8px;color:var(--a-text)">
+                  <div style="display:flex;gap:8px;align-items:center"><i data-i="eye" class="s14 muted"></i>读取你的设计文件<span class="ui-risk low" style="margin-left:auto"><span class="bars"><i></i><i></i><i></i></span>低</span></div>
+                  <div style="display:flex;gap:8px;align-items:center"><i data-i="globe" class="s14 muted"></i>连接 api.figma.com<span class="ui-risk low" style="margin-left:auto"><span class="bars"><i></i><i></i><i></i></span>低</span></div>
+                  <div style="display:flex;gap:8px;align-items:center"><i data-i="pencil" class="s14 muted"></i>修改评论<span class="ui-risk mid" style="margin-left:auto"><span class="bars"><i></i><i></i><i></i></span>中</span></div>
+                </div>
+              </div>
+              <div class="ui-dialog-f"><button class="ui-btn ui-btn--secondary ui-btn--sm">不允许</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许</button></div>
+            </div>
+          </div>
+        </div>
+        <div class="gx-rule"><b>分立</b>：工具审批不挡住会话（32）；授权新能力、上传敏感内容必须先回答（33）。</div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ═══════════════ Tier 4 · 数据、代码与富媒体 ═══════════════ -->
+  <section class="gx-sec" id="tier-4-rich-data">
+    <h2>数据、代码与富媒体 <small>Tier 4 · 9 个单元</small></h2>
+    <div class="gx-grid">
+
+      <div class="gx-unit wide" id="u-datatable">
+        <div class="gx-unit-h"><span class="gx-no">34</span><h3>DataTable</h3><span class="gx-api">点表头排序 · 数字右对齐等宽 · 导出 CSV</span></div>
+        <div class="ui-table-wrap">
+          <div class="ui-table-bar">
+            <div class="ui-input ui-input--search" style="width:220px;height:28px"><i data-i="search" class="s14"></i><span>搜索流水</span></div>
+            <span class="ui-filter-chip">类型：<span class="v">全部</span><i data-i="chevron-down" class="s12"></i></span>
+            <div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--sm"><i data-i="download" class="s14"></i>导出 CSV</button></div>
+          </div>
+          <table class="ui-table">
+            <thead><tr><th class="sort is-sorted" data-dir="desc">时间<span class="si"><i data-i="chevron-down" class="s12"></i></span></th><th class="sort">类型<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th><th>说明</th><th class="sort n">用量<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th><th class="sort n">金额<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th><th class="n">余额</th></tr></thead>
+            <tbody>
+              <tr><td class="num" data-v="8">12-04 10:42</td><td>模型调用</td><td class="dim">季度经营分析报告</td><td class="n" data-v="18.2">18.2 万</td><td class="n" data-v="-3.64">−¥3.64</td><td class="n">¥1,284.50</td></tr>
+              <tr><td class="num" data-v="7">12-04 09:15</td><td>云端任务</td><td class="dim">竞品周报</td><td class="n dim" data-v="0">—</td><td class="n" data-v="-6.2">−¥6.20</td><td class="n">¥1,288.14</td></tr>
+              <tr><td class="num" data-v="6">12-04 09:00</td><td>自动化</td><td class="dim">每日站会摘要</td><td class="n" data-v="2.1">2.1 万</td><td class="n" data-v="-0.42">−¥0.42</td><td class="n">¥1,294.34</td></tr>
+              <tr><td class="num" data-v="5">12-03 21:30</td><td>充值</td><td class="dim">支付宝</td><td class="n dim" data-v="0">—</td><td class="n pos" data-v="500">+¥500.00</td><td class="n">¥1,294.76</td></tr>
+              <tr><td class="num" data-v="4">12-03 18:02</td><td>模型调用</td><td class="dim">修复登录回调超时</td><td class="n" data-v="9.6">9.6 万</td><td class="n" data-v="-1.92">−¥1.92</td><td class="n">¥794.76</td></tr>
+              <tr><td class="num" data-v="3">12-03 14:47</td><td>网页搜索</td><td class="dim">依赖安全巡检</td><td class="n dim" data-v="0">—</td><td class="n" data-v="-0.3">−¥0.30</td><td class="n">¥796.68</td></tr>
+            </tbody>
+          </table>
+          <div class="ui-table-foot"><span>1–6 / 126</span><div class="acts"><button class="ui-iconbtn sm" disabled><i data-i="chevron-left" class="s14"></i></button><button class="ui-iconbtn sm"><i data-i="chevron-right" class="s14"></i></button></div></div>
+        </div>
+      </div>
+
+      <div class="gx-unit wide" id="u-chart">
+        <div class="gx-unit-h"><span class="gx-no">35</span><h3>Chart &amp; QuotaMeter</h3><span class="gx-api">AreaChart · BarChart · DonutChart · Sparkline · QuotaMeter</span></div>
+        <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px">
+          <div class="ui-kv" style="--kv-cols:1"><div style="display:flex;justify-content:space-between;align-items:flex-end"><div class="ui-kpi"><span class="k">近 7 天用量</span><span class="v">86.4 万</span><span class="dt up"><i data-i="arrow-up-right" class="s12"></i>12%</span></div><span data-chart="spark" data-v="[9,11,8,14,12,16,15]" data-c="1"></span></div></div>
+          <div class="ui-kv" style="--kv-cols:1"><div style="display:flex;justify-content:space-between;align-items:flex-end"><div class="ui-kpi"><span class="k">近 7 天花费</span><span class="v">¥23.18</span><span class="dt down"><i data-i="arrow-down-right" class="s12"></i>4%</span></div><span data-chart="spark" data-v="[4,3,5,3,2,4,3]" data-c="4"></span></div></div>
+          <div class="ui-kv" style="--kv-cols:1"><div style="display:flex;justify-content:space-between;align-items:flex-end"><div class="ui-kpi"><span class="k">云端任务</span><span class="v">14</span><span class="dt up"><i data-i="arrow-up-right" class="s12"></i>3 个</span></div><span data-chart="spark" data-v="[1,2,1,3,2,2,3]" data-c="2"></span></div></div>
+          <div class="ui-kv" style="--kv-cols:1"><div style="display:flex;justify-content:space-between;align-items:flex-end"><div class="ui-kpi"><span class="k">余额</span><span class="v">¥1,284.50</span><span class="dt" style="color:var(--a-text-tertiary)">约可用 55 天</span></div></div></div>
+        </div>
+        <div style="display:grid;grid-template-columns:1.5fr 1fr 0.8fr;gap:16px;align-items:start">
+          <div class="ui-frame" style="padding:12px 12px 4px">
+            <div style="display:flex;align-items:center;margin-bottom:8px"><b style="font-size:13px">近 7 天用量</b><div class="ui-legend" style="margin-left:auto"><span><i style="background:var(--a-chart-1)"></i>Claude</span><span><i style="background:var(--a-chart-2)"></i>DeepSeek</span><span><i style="background:var(--a-chart-3)"></i>其他</span></div></div>
+            <div data-chart="area" data-stack="1" data-w="440" data-h="180" data-unit="万" data-max="20" data-hi="5" data-labels='["11-28","11-29","11-30","12-01","12-02","12-03","12-04"]' data-series='[{"c":1,"v":[7.2,8.4,5.1,10.2,9.6,12.1,11.3]},{"c":2,"v":[3.0,2.5,3.4,4.1,3.6,4.7,4.0]},{"c":3,"v":[1.1,0.8,1.2,1.5,1.0,1.6,1.4]}]'></div>
+          </div>
+          <div class="ui-frame" style="padding:12px 12px 4px">
+            <div style="display:flex;align-items:center;margin-bottom:8px"><b style="font-size:13px">按地区营收（百万元）</b><div class="ui-legend" style="margin-left:auto"><span><i style="background:var(--a-chart-1)"></i>Q2</span><span><i style="background:var(--a-chart-2)"></i>Q3</span></div></div>
+            <div data-chart="bar" data-w="300" data-h="180" data-max="60" data-labels='["华东","华南","华北","西南"]' data-series='[{"c":1,"v":[42,31,24,15]},{"c":2,"v":[48,35,22,19]}]'></div>
+          </div>
+          <div class="ui-frame" style="padding:12px;display:flex;flex-direction:column;align-items:center;gap:10px">
+            <b style="font-size:13px;align-self:flex-start">花费构成</b>
+            <div data-chart="donut" data-size="132" data-thick="14" data-center="¥23.18" data-sub="近 7 天" data-parts='[{"c":1,"v":62},{"c":2,"v":24},{"c":3,"v":9},{"c":4,"v":5}]'></div>
+            <div class="ui-legend" style="justify-content:center;gap:10px"><span><i style="background:var(--a-chart-1)"></i>模型 62%</span><span><i style="background:var(--a-chart-2)"></i>云端 24%</span><span><i style="background:var(--a-chart-3)"></i>搜索 9%</span><span><i style="background:var(--a-chart-4)"></i>生图 5%</span></div>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:24px;margin-top:20px">
+          <div class="ui-meter"><div class="ui-meter-h"><b>5 小时额度</b><span class="v num">38%</span></div><div class="ui-meter-bar"><i style="width:38%"></i></div><div class="ui-meter-f"><span>2 小时 14 分后重置</span></div></div>
+          <div class="ui-meter"><div class="ui-meter-h"><b>本周额度</b><span class="v num">82%</span></div><div class="ui-meter-bar"><i class="warn" style="width:82%"></i></div><div class="ui-meter-f"><span>周一 08:00 重置</span></div></div>
+          <div class="ui-meter"><div class="ui-meter-h"><b>项目存储</b><span class="v num">4.8 <small>/ 5 GB</small></span></div><div class="ui-meter-bar"><i class="crit" style="width:96%"></i></div><div class="ui-meter-f"><span>可清理 1.2 GB</span></div></div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-code">
+        <div class="gx-unit-h"><span class="gx-no">36</span><h3>CodeBlock &amp; DiffViewer</h3><span class="gx-api">行号 · 复制 · 增删着色</span></div>
+        <div class="ui-code" style="margin-bottom:12px">
+          <div class="ui-code-h"><span>TypeScript</span><div class="acts"><button class="ui-iconbtn sm"><i data-i="copy" class="s14"></i></button></div></div>
+          <pre><div class="ln"><span class="no">1</span><span><span class="k">export function</span> <span class="f">SettingRow</span>(props: <span class="f">RowProps</span>) {</span></div><div class="ln"><span class="no">2</span><span>  <span class="k">const</span> save = <span class="f">useSettingsQueue</span>()</span></div><div class="ln"><span class="no">3</span><span>  <span class="k">return</span> &lt;<span class="f">Row</span> onChange={(v) =&gt; save.<span class="f">enqueue</span>(props.key, v)} /&gt;</span></div><div class="ln"><span class="no">4</span><span>}</span></div></pre>
+        </div>
+        <div class="ui-code">
+          <div class="ui-code-h"><i data-i="file-code" class="s14"></i><span style="color:var(--a-text)">settings.tsx</span><span class="ui-diffstat"><span class="a">+3</span><span class="d">−8</span></span><div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--xs">在编辑器打开</button></div></div>
+          <pre><div class="ln del"><span class="no">271</span><span class="sg">−</span><span>  <span class="k">const</span> [draft, setDraft] = <span class="f">createSignal</span>(initial)</span></div><div class="ln del"><span class="no">272</span><span class="sg">−</span><span>  &lt;<span class="f">Button</span> onClick={save}&gt;保存更改&lt;/<span class="f">Button</span>&gt;</span></div><div class="ln add"><span class="no">271</span><span class="sg">+</span><span>  <span class="k">const</span> queue = <span class="f">settingsAuthority</span>.<span class="f">queue</span>()</span></div><div class="ln add"><span class="no">272</span><span class="sg">+</span><span>  <span class="c">// 每个控件原子保存</span></span></div><div class="ln"><span class="no">273</span><span class="sg"> </span><span>  <span class="k">return</span> &lt;<span class="f">SettingGroup</span>&gt;</span></div></pre>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-diagram">
+        <div class="gx-unit-h"><span class="gx-no">37</span><h3>DiagramFrame</h3><span class="gx-api">Mermaid 流程图 / 时序图</span></div>
+        <div class="ui-frame">
+          <div class="ui-frame-bar"><span class="nm"><i data-i="workflow" class="s14"></i>流程图</span><div class="acts"><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="true">图</button><button class="ui-seg-item" aria-checked="false">源码</button></div><button class="ui-iconbtn sm"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">100%</span><button class="ui-iconbtn sm"><i data-i="zoom-in" class="s14"></i></button><button class="ui-iconbtn sm"><i data-i="copy" class="s14"></i></button><button class="ui-iconbtn sm"><i data-i="maximize" class="s14"></i></button></div></div>
+          <div class="ui-frame-body" style="padding:16px;display:flex;justify-content:center">
+            <svg class="dg" width="460" height="176" viewBox="0 0 460 176">
+              <defs><marker id="gx-ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="ah" d="M0 0 8 4 0 8z"/></marker></defs>
+              <path class="e" d="M118 88 H150 V48 H170" marker-end="url(#gx-ah)"/>
+              <path class="e dash" d="M118 88 H150 V128 H170" marker-end="url(#gx-ah)"/>
+              <path class="e" d="M290 40 H340" marker-end="url(#gx-ah)"/>
+              <path class="e" d="M290 56 H312 V88 H340" marker-end="url(#gx-ah)"/>
+              <path class="e" d="M290 136 H340" marker-end="url(#gx-ah)"/>
+              <path class="e" d="M230 66 V110" marker-end="url(#gx-ah)"/>
+              <g class="n hl"><rect x="8" y="68" width="110" height="40" rx="8"/><text x="63" y="92" text-anchor="middle">桌面应用</text></g>
+              <g class="n"><rect x="170" y="26" width="120" height="40" rx="8"/><text x="230" y="44" text-anchor="middle">本机引擎</text><text class="s" x="230" y="58" text-anchor="middle">会话 · 工具</text></g>
+              <g class="n ext"><rect x="170" y="112" width="120" height="40" rx="8"/><text x="230" y="130" text-anchor="middle">平台网关</text><text class="s" x="230" y="144" text-anchor="middle">登录 · 计费</text></g>
+              <g class="n"><rect x="340" y="22" width="112" height="34" rx="8"/><text x="396" y="43" text-anchor="middle">本机工具</text></g>
+              <g class="n"><rect x="340" y="72" width="112" height="34" rx="8"/><text x="396" y="93" text-anchor="middle">连接器</text></g>
+              <g class="n ext"><rect x="340" y="120" width="112" height="34" rx="8"/><text x="396" y="141" text-anchor="middle">模型服务</text></g>
+              <rect class="elb" x="208" y="80" width="44" height="16" rx="3"/><text class="el" x="230" y="92" text-anchor="middle">模型请求</text>
+            </svg>
+          </div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-doc-preview">
+        <div class="gx-unit-h"><span class="gx-no">38</span><h3>DocumentPreviewFrame</h3><span class="gx-api">右栏预览页签的统一外框</span></div>
+        <div class="ui-frame">
+          <div class="ui-frame-bar">
+            <button class="ui-iconbtn sm"><i data-i="chevron-left" class="s14"></i></button><button class="ui-iconbtn sm" disabled><i data-i="chevron-right" class="s14"></i></button>
+            <span class="nm" style="margin-left:4px"><i data-b="word" class="s16"></i>季度经营分析.docx</span>
+            <div class="acts"><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="true">预览</button><button class="ui-seg-item" aria-checked="false">源码</button></div><span class="zoom">100%</span><span class="ui-iso"><i data-i="shield" class="s12"></i>隔离</span><button class="ui-iconbtn sm"><i data-i="more" class="s14"></i></button></div>
+          </div>
+          <div class="ui-frame-body" style="height:220px;padding:16px;overflow:hidden">
+            <div style="margin:0 auto;width:300px;background:#fff;color:#18181b;box-shadow:0 1px 3px rgba(0,0,0,.12);padding:24px 28px;border-radius:2px;font-family:'Songti SC',serif">
+              <div style="font-size:15px;font-weight:700;text-align:center;margin-bottom:12px">2026 年第三季度经营分析</div>
+              <div style="font-size:10px;line-height:1.8">一、总体情况。第三季度实现营业收入 1.24 亿元，同比增长 18.6%，环比增长 7.2%。毛利率 41.3%，较上季度提升 1.8 个百分点。</div>
+              <div style="font-size:10px;line-height:1.8;margin-top:6px">二、分地区表现。华东仍是最大市场，占比 39%；西南增速最快，同比增长 26.7%。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-media">
+        <div class="gx-unit-h"><span class="gx-no">39</span><h3>MediaPlayer</h3><span class="gx-api">视频 / 音频 · 时间点跳转</span></div>
+        <div class="ui-media">
+          <div style="position:relative;height:150px;background:radial-gradient(120% 90% at 30% 30%, #2d3748 0%, #111318 70%)">
+            <div style="position:absolute;left:16px;bottom:14px;font-size:12px;color:#d4d4d8">产品评审会 · 第 2 部分</div>
+            <button style="position:absolute;left:50%;top:50%;margin:-22px 0 0 -22px;width:44px;height:44px;border-radius:50%;background:rgba(255,255,255,.16);display:inline-flex;align-items:center;justify-content:center;color:#fff;backdrop-filter:blur(6px)"><i data-i="play" class="s18"></i></button>
+          </div>
+          <div class="ui-media-ctl"><button><i data-i="pause" class="s14"></i></button><span>03:24</span><div class="track"><i style="width:26.6%"></i><u style="left:5.5%"></u><u style="left:26.6%"></u><u style="left:56.6%"></u><b style="left:26.6%"></b></div><span style="color:#a1a1aa">12:48</span><button><i data-i="volume" class="s14"></i></button><button><i data-i="maximize" class="s14"></i></button></div>
+        </div>
+        <div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap"><span class="ui-ts"><i data-i="play" class="s12"></i>00:42</span><span class="ui-ts" style="box-shadow:inset 0 0 0 1px var(--a-text)"><i data-i="play" class="s12"></i>03:24</span><span class="ui-ts"><i data-i="play" class="s12"></i>07:15</span></div>
+        <div style="display:flex;align-items:center;gap:10px;margin-top:12px;padding:8px 10px;border-radius:10px;box-shadow:inset 0 0 0 1px var(--a-border)">
+          <button class="ui-iconbtn bordered" style="border-radius:50%"><i data-i="play" class="s14"></i></button>
+          <div data-chart="wave" data-w="280" data-h="32" data-n="56" data-at="0.38"></div>
+          <span class="num faint" style="font-size:12px;margin-left:auto">01:08 / 02:57</span>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-toolcall">
+        <div class="gx-unit-h"><span class="gx-no">40</span><h3>ToolCallCard</h3><span class="gx-api">生命周期 · 来源 · 子助手跳转</span></div>
+        <div style="display:grid;gap:8px">
+          <div class="ui-tool"><div class="ui-tool-h"><i data-i="file-text" class="s14 muted"></i><span class="nm">读取文件</span><span class="arg">src/main/sidecar.ts</span><div class="acts"><span class="ui-prov"><i data-i="monitor" class="s12"></i>本机</span><span class="ui-status running only"><i class="d"></i></span></div></div></div>
+          <div class="ui-tool"><div class="ui-tool-h"><i data-i="search" class="s14 muted"></i><span class="nm">搜索议题</span><span class="arg">label:bug state:open</span><div class="acts"><span class="ui-prov"><i data-b="github" class="s12"></i>GitHub · 远端</span><span class="num faint" style="font-size:11px">0.9 s</span><i data-i="chevron-down" class="s14 faint"></i></div></div><div class="ui-tool-b">找到 7 条 · #1897 云端工具原生化、#1896 模型目录 V4 …</div></div>
+          <div class="ui-tool"><div class="ui-tool-h"><i data-i="globe" class="s14 muted"></i><span class="nm">网页搜索</span><span class="arg">Kobalte 0.13 changelog</span><div class="acts"><span class="ui-prov"><i data-i="cloud" class="s12"></i>云端</span><span class="ui-status error"><i class="d"></i>额度不足</span></div></div></div>
+          <div class="ui-tool"><div class="ui-tool-h"><i data-i="bot" class="s14 muted"></i><span class="nm">子助手 · 代码审查</span><span class="arg">审查 6 个文件</span><div class="acts"><span class="ui-status success"><i class="d"></i>完成</span><button class="ui-btn ui-btn--ghost ui-btn--xs">查看过程<i data-i="arrow-right" class="s12"></i></button></div></div></div>
+        </div>
+      </div>
+
+      <div class="gx-unit" id="u-terminal">
+        <div class="gx-unit-h"><span class="gx-no">41</span><h3>TerminalView</h3><span class="gx-api">常驻会话 · 切走不断开</span></div>
+        <div class="ui-term" style="height:178px">
+          <div><span class="p">codepuppy</span> <span class="b">main</span> <span class="d">$</span> bun run --cwd packages/ui-mac test</div>
+          <div class="d">bun test v1.3.4</div>
+          <div><span class="p">✓</span> settings-authority-client &gt; 串行队列 <span class="d">[2.1ms]</span></div>
+          <div><span class="p">✓</span> settings-authority-client &gt; 冲突重基 <span class="d">[3.4ms]</span></div>
+          <div><span class="w">!</span> native-view-coordinator &gt; 缩放坐标 <span class="d">跳过</span></div>
+          <div><span class="p"> 418 pass</span> <span class="d">·</span> <span class="w">1 skip</span> <span class="d">·</span> 0 fail</div>
+          <div><span class="p">codepuppy</span> <span class="b">main</span> <span class="d">$</span> <span class="cur"></span></div>
+        </div>
+      </div>
+
+      <div class="gx-unit wide" id="u-composer">
+        <div class="gx-unit-h"><span class="gx-no">42</span><h3>ComposerSurface</h3><span class="gx-api">AttachmentChip · QueuedInputsBar · ComposerTray</span></div>
+        <div style="max-width:720px;margin:0 auto">
+          <div class="ui-queue">
+            <div class="ui-queue-h"><i data-i="corner-down-left" class="s12"></i>排队 <span class="num">2</span> 条<div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--xs">全部清空</button></div></div>
+            <div class="ui-queue-i is-hover"><span class="no">1</span><span class="grow ellipsis">再补一张按地区拆分的毛利率图</span><span class="hov"><button class="ui-btn ui-btn--ghost ui-btn--xs">立即插入</button><button class="ui-iconbtn sm"><i data-i="pencil" class="s14"></i></button><button class="ui-iconbtn sm"><i data-i="x" class="s14"></i></button></span></div>
+            <div class="ui-queue-i"><span class="no">2</span><span class="grow ellipsis">最后导出成 Word，版式用公司模板</span></div>
+          </div>
+          <div class="ui-composer">
+            <div class="chips">
+              <span class="ui-chip"><i data-b="excel" class="s16"></i><span class="ellipsis">季度经营数据.xlsx</span><span class="sz num">1.2 MB</span><span class="x"><i data-i="x" class="s12"></i></span></span>
+              <span class="ui-chip"><span class="thumb" style="background:linear-gradient(135deg,var(--a-chart-1),var(--a-chart-6))"></span><span class="ellipsis">参考版式.png</span><span class="x"><i data-i="x" class="s12"></i></span></span>
+              <span class="ui-chip is-up"><svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-bg-inset)" stroke-width="2"/><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-text)" stroke-width="2" stroke-dasharray="24 38" transform="rotate(-90 8 8)" stroke-linecap="round"/></svg><span class="ellipsis">会议录音.m4a</span><span class="sz num">64%</span></span>
+            </div>
+            <div class="in has">再加一节「下季度风险」，结合销售管道数据。</div>
+            <div class="row"><button class="cbtn icon"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><button class="cbtn perm-ask"><i data-i="shield" class="s14"></i>请求审批<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon"><i data-i="mic"></i></button><button class="send is-stop" aria-label="停止"><i data-i="square" class="s14"></i></button></div>
+          </div>
+          <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>codepuppy</button><button class="cbtn"><i data-i="git-branch" class="s12"></i>main</button><span class="grow"></span><button class="cbtn"><svg width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-bg-inset)" stroke-width="2.2"/><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-text-secondary)" stroke-width="2.2" stroke-dasharray="23 38" transform="rotate(-90 8 8)"/></svg><span class="num">61%</span></button></div>
+        </div>
+        <div class="gx-rule"><b>忙碌时</b>：发送键变「停止」，新输入进入排队条；每条可「立即插入」、编辑或撤回。附件在上传中显示进度环。</div>
+      </div>
+
+    </div>
+  </section>
+</main>
+</body>
+</html>

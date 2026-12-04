@@ -12,6 +12,9 @@ related: [ADR-029, ADR-033, ADR-034, ADR-035, ADR-037, ADR-038, ADR-041, ADR-042
 issue: https://github.com/impharaon/alpha-code/issues/1662
 ---
 
+> **2026-12-04 授权修订（决定 2 / 决定 5）**：owner 在 INT-desktop-ux-standardization U-04 对完整 I-01～I-14 蓝图及 Layer 0/1 启动回复「确认」。[ADR-056](ADR-056-frontend-sovereignty-and-module-graph.md)、[ADR-057](ADR-057-headless-design-system-and-ratchet-gate.md)、[ADR-058](ADR-058-native-view-coordinator-and-rich-blocks.md) 与 [SPEC-desktop-ux-standardization](../../../docs/specs/desktop-ux-standardization/spec.md) 承接这一明确授权；因此按已批规格推进的自有 UI 改版不是无授权回退。当前 SPEC 为 draft v0，不能据意图批准声称规格/样张已批或生产已交付。决定 2 的 Code Puppy 唯一界面权威、决定 3 的禁止交回及决定 5 其余拦截继续有效；不再要求以 ADR-034 pin/patch 作为握法。具体 owner 出处见新 ADR「依据」。
+
+
 > **状态:accepted。** owner 2026-11-09 要求立一条 ADR 与 runbook 约束此事(「依据」第 4 条原话);
 > 下文五条决定的具体形态由编排器据「依据」四条原话拟定。执行清单在
 > [`docs/runbooks/upstream-update.md`](../../../docs/runbooks/upstream-update.md);本 ADR 只写规则,不写步骤。

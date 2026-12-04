@@ -22,6 +22,12 @@ Notable entries:
   新建了 [`automations/`](automations/design.html)、[`session-search/`](session-search/design.html)、
   [`onboarding/`](onboarding/design.html)。冻结增量稿与审计核对:[`../2026-11-18-ui-refresh/frame.html`](../2026-11-18-ui-refresh/frame.html)。
 
+- **2026-12-04 UX V2(owner U-05 批准)**:规格覆盖的界面以
+  [`../2026-12-04-ux-v2-samples/`](../2026-12-04-ux-v2-samples/self-check.md) 为当前权威
+  (组件 `gallery.html`、页面 `frames.html`、令牌 `tokens.css`);与本目录页面或 2026-11-18
+  方向不一致处以 V2 为准,由实现该界面的车道把对应 `design.html` 更新到 V2。对照表见
+  [`../PAGE-MAP.md`](../PAGE-MAP.md) 的「Current visual authority — UX V2」。
+
 - **Which surface is which, and its codepuppy-vs-opencode status:** see
   [`../PAGE-MAP.md`](../PAGE-MAP.md).
 - **The two-layer model and workflow:** see [`../README.md`](../README.md).

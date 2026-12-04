@@ -1,0 +1,987 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Code Puppy · 核心界面样张 V2（评审稿 2026-12-04）</title>
+<link rel="stylesheet" href="tokens.css" />
+<script src="ui.js"></script>
+<style>
+  /* 画框外的评审外壳(工具条、标题、说明),不属于产品界面 */
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--a-bg-subtle); }
+  .fx-bar { position: sticky; top: 0; z-index: 2000; display: flex; align-items: center; gap: 16px; height: 52px; padding: 0 24px; background: color-mix(in srgb, var(--a-bg-canvas) 90%, transparent); backdrop-filter: blur(14px); box-shadow: inset 0 -1px 0 var(--a-border); }
+  .fx-bar b { font-size: var(--a-text-md); font-weight: 600; white-space: nowrap; }
+  .fx-bar nav { display: flex; gap: 2px; overflow: hidden; min-width: 0; }
+  .fx-bar nav a { padding: 6px 8px; border-radius: var(--a-radius-sm); color: var(--a-text-secondary); text-decoration: none; font-size: var(--a-text-xs); white-space: nowrap; }
+  .fx-bar nav a:hover { background: var(--a-overlay-hover); color: var(--a-text); }
+  .fx-bar .end { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: none; }
+  .fx-bar .end a { color: var(--a-text-secondary); font-size: var(--a-text-sm); text-decoration: none; display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
+  .fx { padding: 24px 48px 96px; }
+  .fx-intro { max-width: 1440px; margin-bottom: 8px; }
+  .fx-intro h1 { margin: 0 0 12px; font-size: var(--a-text-2xl); font-weight: 600; letter-spacing: -0.015em; }
+  .fx-rel { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; max-width: 1440px; }
+  .fx-rel > div { padding: 12px 14px; border-radius: var(--a-radius-lg); background: var(--a-bg-canvas); box-shadow: inset 0 0 0 1px var(--a-border); font-size: var(--a-text-sm); color: var(--a-text-secondary); line-height: 1.6; }
+  .fx-rel b { display: block; margin-bottom: 4px; color: var(--a-text); font-size: var(--a-text-base); }
+  .fx-sec { scroll-margin-top: 64px; margin-top: 48px; }
+  .fx-sec > h2 { display: flex; align-items: baseline; gap: 12px; margin: 0 0 6px; font-size: var(--a-text-xl); font-weight: 600; }
+  .fx-sec > h2 code { font-family: var(--a-font-mono); font-size: var(--a-text-xs); font-weight: 400; color: var(--a-text-tertiary); }
+  .fx-note { margin: 0 0 14px; max-width: 1440px; font-size: var(--a-text-sm); color: var(--a-text-secondary); }
+  .fx-frame { display: block; width: fit-content; }
+  .fx-frame + .fx-frame, .fx-demo + .fx-frame { margin-top: 28px; }
+  .fx-cap { margin: 10px 0 0; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+  .fx-demo { display: flex; align-items: center; gap: 12px; margin: 0 0 10px; font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+  body.is-1280 .fr { width: 1280px; height: 800px; }
+  body.is-1280 .rr.wide { width: 480px; }
+</style>
+</head>
+<body class="ui-root">
+<header class="fx-bar">
+  <b>核心界面样张</b>
+  <nav>
+    <a href="#shell-chat">对话</a><a href="#shell-hub">定制</a><a href="#shell-automations">自动化</a><a href="#shell-settings">设置</a><a href="#timeline-rich-blocks">富块时间线</a><a href="#preview-single-tab">单一预览</a><a href="#topbar-activity">后台活动</a><a href="#settings-account-usage">账户用量</a><a href="#settings-models-byok">模型服务商</a><a href="#settings-memory-storage">记忆与存储</a><a href="#command-palette">⌘K</a>
+  </nav>
+  <div class="end">
+    <div class="ui-seg sm" role="radiogroup" aria-label="画框尺寸"><button class="ui-seg-item" data-set-size="1440" aria-checked="true"><span class="num">1440×900</span></button><button class="ui-seg-item" data-set-size="1280" aria-checked="false"><span class="num">1280×800</span></button></div>
+    <div class="ui-seg sm" role="radiogroup" aria-label="主题"><button class="ui-seg-item" data-set-theme="light" aria-checked="true">浅色</button><button class="ui-seg-item" data-set-theme="dark" aria-checked="false">深色</button></div>
+    <a href="gallery.html">组件画廊<i data-i="arrow-right" class="s14"></i></a>
+  </div>
+</header>
+
+<main class="fx">
+  <div class="fx-intro">
+    <h1>Code Puppy 桌面端 · 核心界面样张 V2</h1>
+    <div class="fx-rel">
+      <div><b>继承 2026-11-18 已批方向</b>灰色外框（顶栏 + 窄轨）包住圆角白色工作面、中性选中、细分隔线、首页问句与输入框托盘。</div>
+      <div><b>本稿改变</b>每个模式有自己的二级左栏；设置改为分组左栏 + 居中白卡 + 自动保存；主操作从靛蓝改为墨色；右栏收成「审查 | 文件 | 终端」+ 一个预览页签。</div>
+      <div><b>新增界面</b>后台活动胶囊、账户与用量、模型与服务商、长期记忆、存储与本地组件、⌘K 命令面板、忙碌时的排队条与时间线富块。</div>
+    </div>
+  </div>
+
+  <!-- ═══════════ 1 · 对话 ═══════════ -->
+  <section class="fx-sec" id="shell-chat">
+    <h2>对话 · 首页与进行中的会话 <code>#shell-chat</code></h2>
+    <p class="fx-note">左栏只在对话模式显示项目与会话；搜索入口在左栏顶部，窄轨只放模式图标。</p>
+
+    <div class="fx-frame" data-shot="shell-chat-home">
+      <div class="fr" data-mode="chat" data-active="">
+        <div class="box">
+          <div class="main">
+            <div class="hero">
+              <h1>我们要处理什么？</h1>
+              <div class="dock-in">
+                <div class="ui-composer">
+                  <div class="in">描述你的任务</div>
+                  <div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><button class="cbtn perm-ask"><i data-i="shield" class="s14"></i>请求审批<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon" aria-label="语音"><i data-i="mic"></i></button><button class="send" aria-label="发送"><i data-i="arrow-up" class="s14"></i></button></div>
+                </div>
+                <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>codepuppy<i data-i="chevron-down" class="s12 chev"></i></button><button class="cbtn"><i data-i="git-branch" class="s12"></i>main</button><span class="grow"></span><button class="cbtn"><i data-i="monitor" class="s12"></i>本机</button></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="fx-frame" data-shot="shell-chat-busy">
+      <div class="fr" data-mode="chat" data-active="季度经营分析报告" data-title="codepuppy|季度经营分析报告" data-problems="2">
+        <div class="box">
+          <div class="main">
+            <div class="tlv">
+              <div class="tlv-in">
+                <div style="display:flex;flex-direction:column;align-items:flex-end;gap:8px">
+                  <span class="ui-chip"><i data-b="excel" class="s16"></i>季度经营数据.xlsx<span class="sz num">1.2 MB</span></span>
+                  <div class="msg-user">根据附件的季度经营数据，写一份经营分析报告：地区拆分、毛利率趋势和下季度风险，最后导出 Word。</div>
+                </div>
+                <div class="msg-ai">
+                  <span class="ui-step-h"><i data-i="chevron-right" class="s14"></i>已处理 <span class="num">6</span> 步 · <span class="num">1 分 12 秒</span></span>
+                  <p style="margin-top:8px">数据覆盖 7–9 月共 4 个地区、12,846 笔订单。主要结论：</p>
+                  <ul>
+                    <li>第三季度营收 <b class="num">1.24 亿元</b>，同比增长 <b class="num">18.6%</b>；华东仍是第一大市场，占 39%。</li>
+                    <li>毛利率回升到 <b class="num">41.3%</b>，主要来自西南地区的高毛利产品线。</li>
+                    <li>9 月退款率升至 3.8%，集中在两款新品，建议下季度重点跟进。</li>
+                  </ul>
+                  <p>正在把图表和结论写入报告<span class="ui-inline-edit" style="margin:0;padding:0;height:auto"><span class="caret"></span></span></p>
+                </div>
+                <div class="ui-tool" style="width:fit-content;min-width:360px"><div class="ui-tool-h"><i data-i="file-text" class="s14 muted"></i><span class="nm">写入文件</span><span class="arg">reports/季度经营分析.docx</span><div class="acts"><span class="ui-prov"><i data-i="monitor" class="s12"></i>本机</span><span class="ui-status running only"><i class="d"></i></span></div></div></div>
+              </div>
+              <div class="tlv-fade"></div>
+            </div>
+            <div class="dock"><div class="dock-in">
+              <div class="ui-queue">
+                <div class="ui-queue-h"><i data-i="corner-down-left" class="s12"></i>排队 <span class="num">2</span> 条<div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--xs">全部清空</button></div></div>
+                <div class="ui-queue-i is-hover"><span class="no">1</span><span class="grow ellipsis">再补一张按地区拆分的毛利率图</span><span class="hov"><button class="ui-btn ui-btn--ghost ui-btn--xs">立即插入</button><button class="ui-iconbtn sm" aria-label="编辑"><i data-i="pencil" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="撤回"><i data-i="x" class="s14"></i></button></span></div>
+                <div class="ui-queue-i"><span class="no">2</span><span class="grow ellipsis">导出 Word 时用公司模板的版式</span></div>
+              </div>
+              <div class="ui-composer">
+                <div class="in">继续输入，回答结束后依次发送</div>
+                <div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><button class="cbtn perm-ask"><i data-i="shield" class="s14"></i>请求审批<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon" aria-label="语音"><i data-i="mic"></i></button><button class="send is-stop" aria-label="停止"><i data-i="square" class="s14"></i></button></div>
+              </div>
+              <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>codepuppy</button><button class="cbtn"><i data-i="git-branch" class="s12"></i>main</button><span class="grow"></span><button class="cbtn"><svg width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-bg-inset)" stroke-width="2.2"/><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-text-secondary)" stroke-width="2.2" stroke-dasharray="17 38" transform="rotate(-90 8 8)"/></svg><span class="num">44%</span></button></div>
+            </div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════ 2 · 定制中心 ═══════════ -->
+  <section class="fx-sec" id="shell-hub">
+    <h2>定制中心 · 目录与已安装详情 <code>#shell-hub</code></h2>
+    <p class="fx-note">左栏：四类货架 + 已安装列表（真实品牌图标与健康点）；右侧：两列目录，或选中一项后的详情。</p>
+
+    <div class="fx-frame" data-shot="shell-hub-directory">
+      <div class="fr" data-mode="extensions" data-active="连接器">
+        <div class="box">
+          <div class="main">
+            <div class="page"><div class="page-in fluid">
+              <div class="page-h"><h1>连接器</h1><div class="acts"><div class="ui-input ui-input--search ui-input--pill" style="width:240px"><i data-i="search" class="s14"></i><span>搜索连接器</span></div><button class="ui-btn ui-btn--primary ui-btn--pill">添加<i data-i="chevron-down" class="s14"></i></button></div></div>
+              <div class="ui-filterbar" style="margin-bottom:8px"><span class="ui-filter-chip is-on">全部</span><span class="ui-filter-chip">办公文档</span><span class="ui-filter-chip">开发</span><span class="ui-filter-chip">数据</span><span class="ui-filter-chip">沟通协作</span></div>
+              <div class="sec-h">办公文档<i data-i="chevron-right" class="s14 chev"></i></div>
+              <div class="ui-catalog">
+                <div class="ui-dir"><span class="ui-logo"><i data-b="excel"></i></span><div class="tx"><div class="nm">Excel</div><div class="ds">读写表格、公式与图表</div></div><button class="ui-iconbtn act" aria-label="更多"><i data-i="more"></i></button></div>
+                <div class="ui-dir"><span class="ui-logo"><i data-b="word"></i></span><div class="tx"><div class="nm">Word</div><div class="ds">生成与修订文档，保留版式</div></div><button class="ui-iconbtn act" aria-label="更多"><i data-i="more"></i></button></div>
+                <div class="ui-dir is-hover"><span class="ui-logo"><i data-b="ppt"></i></span><div class="tx"><div class="nm">PowerPoint</div><div class="ds">按大纲生成演示文稿</div></div><button class="ui-iconbtn act" aria-label="添加"><i data-i="plus"></i></button></div>
+                <div class="ui-dir"><span class="ui-logo"><i data-b="pdf"></i></span><div class="tx"><div class="nm">PDF</div><div class="ds">提取文字、表格与批注</div></div><button class="ui-iconbtn act" aria-label="更多"><i data-i="more"></i></button></div>
+              </div>
+              <div class="sec-h">开发与数据<i data-i="chevron-right" class="s14 chev"></i></div>
+              <div class="ui-catalog">
+                <div class="ui-dir"><span class="ui-logo"><i data-b="github"></i></span><div class="tx"><div class="nm">GitHub</div><div class="ds">议题、拉取请求、代码检查与发布</div></div><button class="ui-iconbtn act" aria-label="更多"><i data-i="more"></i></button></div>
+                <div class="ui-dir"><span class="ui-logo"><i data-b="sqlite"></i></span><div class="tx"><div class="nm">SQLite</div><div class="ds">查询本地数据库</div></div><button class="ui-iconbtn act" aria-label="更多"><i data-i="more"></i></button></div>
+                <div class="ui-dir"><span class="ui-logo"><i data-b="figma"></i></span><div class="tx"><div class="nm">Figma<span class="ui-badge warning">需要登录</span></div><div class="ds">读取设计稿、组件与标注</div></div><button class="ui-iconbtn act" aria-label="更多"><i data-i="more"></i></button></div>
+                <div class="ui-dir"><span class="ui-logo"><i data-b="linear"></i></span><div class="tx"><div class="nm">Linear</div><div class="ds">创建与跟踪议题</div></div><button class="ui-iconbtn act" aria-label="添加"><i data-i="plus"></i></button></div>
+              </div>
+              <div class="sec-h">沟通协作<i data-i="chevron-right" class="s14 chev"></i></div>
+              <div class="ui-catalog">
+                <div class="ui-dir"><span class="ui-logo"><i data-b="slack"></i></span><div class="tx"><div class="nm">Slack</div><div class="ds">读频道、发消息</div></div><button class="ui-iconbtn act" aria-label="添加"><i data-i="plus"></i></button></div>
+                <div class="ui-dir"><span class="ui-logo"><i data-b="notion"></i></span><div class="tx"><div class="nm">Notion</div><div class="ds">搜索与编辑页面、数据库</div></div><button class="ui-iconbtn act" aria-label="添加"><i data-i="plus"></i></button></div>
+                <div class="ui-dir"><span class="ui-logo"><i data-b="gmail"></i></span><div class="tx"><div class="nm">Gmail</div><div class="ds">整理收件箱、起草回复</div></div><button class="ui-iconbtn act" aria-label="添加"><i data-i="plus"></i></button></div>
+                <div class="ui-dir"><span class="ui-logo"><i data-b="drive"></i></span><div class="tx"><div class="nm">Google Drive</div><div class="ds">文档、表格与幻灯片</div></div><button class="ui-iconbtn act" aria-label="添加"><i data-i="plus"></i></button></div>
+              </div>
+            </div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="fx-frame" data-shot="shell-hub-detail">
+      <div class="fr" data-mode="extensions" data-active="GitHub">
+        <div class="box">
+          <div class="main">
+            <div class="page"><div class="page-in fluid">
+              <div class="ui-entity" style="margin-bottom:20px">
+                <span class="ui-logo lg"><i data-b="github" class="s24"></i></span>
+                <div class="tx"><h2>GitHub<span class="ui-status success" style="font-size:12px;font-weight:400"><i class="d"></i>已连接</span></h2><div class="sub"><span><i data-i="globe" class="s12"></i> api.github.com</span><span><i data-i="user" class="s12"></i> jinjunnn</span><span>来自 GitHub 官方</span></div></div>
+                <div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--sm"><i data-i="refresh" class="s14"></i>测试连接</button><button class="ui-iconbtn bordered" aria-label="更多"><i data-i="more"></i></button></div>
+              </div>
+              <dl class="ui-kv" style="--kv-cols:4">
+                <div><dt>工具</dt><dd class="num">32</dd></div>
+                <div><dt>本周调用</dt><dd><span class="num">418</span><span data-chart="spark" data-w="64" data-h="18" data-v="[42,51,38,66,72,80,69]"></span></dd></div>
+                <div><dt>平均用时</dt><dd class="num">0.9 秒</dd></div>
+                <div><dt>最近使用</dt><dd>2 小时前</dd></div>
+              </dl>
+              <div class="ui-tabs" role="tablist" style="margin:20px 0 16px"><span class="ui-tab" role="tab" aria-selected="true">工具</span><span class="ui-tab" role="tab" aria-selected="false">设置</span><span class="ui-tab" role="tab" aria-selected="false">调用记录</span></div>
+              <div class="ui-table-wrap">
+                <div class="ui-table-bar"><div class="ui-input ui-input--search" style="width:200px;height:28px"><i data-i="search" class="s14"></i><span>搜索工具</span></div><div class="acts"><span class="faint" style="font-size:12px">全部工具</span><span class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+                <table class="ui-table">
+                  <thead><tr><th>工具</th><th>风险</th><th class="sort n">本周调用<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th><th style="width:140px">权限</th></tr></thead>
+                  <tbody>
+                    <tr><td>搜索议题</td><td><span class="ui-risk low"><span class="bars"><i></i><i></i><i></i></span>低</span></td><td class="n" data-v="132">132</td><td><span class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></span></td></tr>
+                    <tr><td>读取文件内容</td><td><span class="ui-risk low"><span class="bars"><i></i><i></i><i></i></span>低</span></td><td class="n" data-v="96">96</td><td><span class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></span></td></tr>
+                    <tr><td>创建议题</td><td><span class="ui-risk mid"><span class="bars"><i></i><i></i><i></i></span>中</span></td><td class="n" data-v="18">18</td><td><span class="ui-select sm"><span class="faint">跟随上级 ·</span> 询问<i data-i="chevrons-up-down" class="s14 chev"></i></span></td></tr>
+                    <tr><td>评论拉取请求</td><td><span class="ui-risk mid"><span class="bars"><i></i><i></i><i></i></span>中</span></td><td class="n" data-v="11">11</td><td><span class="ui-select sm"><span class="faint">跟随上级 ·</span> 询问<i data-i="chevrons-up-down" class="s14 chev"></i></span></td></tr>
+                    <tr><td>合并拉取请求</td><td><span class="ui-risk high"><span class="bars"><i></i><i></i><i></i></span>高</span></td><td class="n" data-v="2">2</td><td><span class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></span></td></tr>
+                    <tr><td>删除分支</td><td><span class="ui-risk high"><span class="bars"><i></i><i></i><i></i></span>高</span></td><td class="n dim" data-v="0">0</td><td><span class="ui-select sm">停用<i data-i="chevrons-up-down" class="s14 chev"></i></span></td></tr>
+                  </tbody>
+                </table>
+                <div class="ui-table-foot"><span>6 / 32 项</span><div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--xs">显示全部</button></div></div>
+              </div>
+            </div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════ 3 · 自动化 ═══════════ -->
+  <section class="fx-sec" id="shell-automations">
+    <h2>自动化 · 新建与任务详情 <code>#shell-automations</code></h2>
+    <p class="fx-note">一句话描述即可创建；识别出的时间、位置与权限直接变成可改的设置行。左栏按状态点与下次运行时间列出全部任务。</p>
+
+    <div class="fx-frame" data-shot="shell-automations-new">
+      <div class="fr" data-mode="automations">
+        <div class="box">
+          <div class="main on-subtle">
+            <div class="page"><div class="page-in centered">
+              <div class="page-h"><h1>新建自动化</h1></div>
+              <div class="ui-input ui-textarea" style="min-height:84px;font-size:var(--a-text-md);box-shadow:inset 0 0 0 1px var(--a-ring),0 0 0 3px var(--a-overlay-active)">每个工作日早上 9 点，汇总昨天合并的拉取请求和还没关闭的议题，发到通知里</div>
+              <div class="ui-filterbar" style="margin-top:12px"><span class="faint" style="font-size:12px;margin-right:4px">模板</span><span class="ui-filter-chip"><i data-i="message" class="s14"></i>每日站会摘要</span><span class="ui-filter-chip"><i data-i="shield-check" class="s14"></i>依赖安全巡检</span><span class="ui-filter-chip"><i data-i="globe" class="s14"></i>竞品周报</span><span class="ui-filter-chip"><i data-i="git-branch" class="s14"></i>清理临时分支</span></div>
+              <div class="sg-title" style="margin-top:28px">计划</div>
+              <div class="sg">
+                <div class="sr-row"><div class="l"><div class="t">时间</div></div><div class="r"><span class="ui-select">每个工作日<i data-i="chevrons-up-down" class="s14 chev"></i></span><span class="ui-select num">09:00<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+                <div class="sr-row"><div class="l"><div class="t">运行位置</div><div class="s">本机运行时需要 Code Puppy 保持打开</div></div><div class="r"><div class="ui-seg" role="radiogroup"><button class="ui-seg-item" aria-checked="true"><i data-i="monitor" class="s14"></i>本机</button><button class="ui-seg-item" aria-checked="false"><i data-i="cloud" class="s14"></i>云端</button></div></div></div>
+                <div class="sr-row"><div class="l"><div class="t">项目</div></div><div class="r"><span class="ui-select"><i data-i="folder" class="s14 muted"></i>codepuppy<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+                <div class="sr-row"><div class="l"><div class="t">权限</div></div><div class="r"><span class="ui-select"><i data-i="eye" class="s14" style="color:var(--a-perm-readonly)"></i>只读<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+                <div class="sr-row"><div class="l"><div class="t">完成后通知我</div></div><div class="r"><span class="ui-switch" role="switch" aria-checked="true"></span></div></div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;margin-top:16px;font-size:var(--a-text-sm)"><i data-i="calendar" class="s14 faint"></i><span class="faint">接下来</span><span class="ui-badge outline num">12 月 5 日 周五 09:00</span><span class="ui-badge outline num">12 月 8 日 周一 09:00</span><span class="ui-badge outline num">12 月 9 日 周二 09:00</span></div>
+              <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:28px"><button class="ui-btn ui-btn--secondary">取消</button><button class="ui-btn ui-btn--primary">创建</button></div>
+            </div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="fx-frame" data-shot="shell-automations-detail">
+      <div class="fr" data-mode="automations" data-active="依赖安全巡检">
+        <div class="box">
+          <div class="main">
+            <div class="page"><div class="page-in fluid">
+              <div class="ui-entity" style="margin-bottom:20px">
+                <span class="ui-logo lg quiet"><i data-i="shield-check" class="s20"></i></span>
+                <div class="tx"><h2>依赖安全巡检<span class="ui-status running pill" style="font-size:12px;font-weight:400"><i class="d"></i>运行中 <span class="num">02:14</span></span></h2><div class="sub"><span><i data-i="clock" class="s12"></i> 每天 02:00</span><span><i data-i="monitor" class="s12"></i> 本机</span><span><i data-i="folder" class="s12"></i> codepuppy</span><span><i data-i="eye" class="s12"></i> 只读</span></div></div>
+                <div class="acts"><span class="ui-switch" role="switch" aria-checked="true" aria-label="启用"></span><button class="ui-btn ui-btn--secondary ui-btn--sm"><i data-i="square" class="s14"></i>停止本次</button><button class="ui-iconbtn bordered" aria-label="更多"><i data-i="more"></i></button></div>
+              </div>
+              <dl class="ui-kv" style="--kv-cols:4">
+                <div><dt>下次运行</dt><dd>明天 02:00</dd></div>
+                <div><dt>近 30 次成功</dt><dd><span class="num">28 / 30</span></dd></div>
+                <div><dt>平均用时</dt><dd><span class="num">2 分 41 秒</span><span data-chart="bars" data-w="64" data-h="18" data-v="[150,162,148,171,155,240,160,152,158,149]" data-st='["","","","","","w","","","",""]'></span></dd></div>
+                <div><dt>本月花费</dt><dd class="num">¥3.20</dd></div>
+              </dl>
+              <div class="ui-tabs" role="tablist" style="margin:20px 0 16px"><span class="ui-tab" role="tab" aria-selected="true">运行记录</span><span class="ui-tab" role="tab" aria-selected="false">任务内容</span><span class="ui-tab" role="tab" aria-selected="false">设置</span></div>
+              <div class="ui-table-wrap">
+                <table class="ui-table">
+                  <thead><tr><th style="width:140px">开始时间</th><th style="width:120px">状态</th><th class="n" style="width:80px">用时</th><th>结果</th><th class="row-act"></th></tr></thead>
+                  <tbody>
+                    <tr><td class="num">今天 02:00</td><td><span class="ui-status running"><i class="d"></i>运行中</span></td><td class="n">02:14</td><td class="dim">正在检查 214 个依赖</td><td class="row-act"><button class="ui-iconbtn sm" aria-label="打开会话"><i data-i="arrow-up-right" class="s14"></i></button></td></tr>
+                    <tr><td class="num">昨天 02:00</td><td><span class="ui-status warning"><i class="d"></i>有提醒</span></td><td class="n">02:36</td><td>1 个高危漏洞：lodash 4.17.20</td><td class="row-act"><button class="ui-iconbtn sm" aria-label="打开会话"><i data-i="arrow-up-right" class="s14"></i></button></td></tr>
+                    <tr><td class="num">12-02 02:00</td><td><span class="ui-status success"><i class="d"></i>已完成</span></td><td class="n">02:29</td><td>没有发现问题</td><td class="row-act"><button class="ui-iconbtn sm" aria-label="打开会话"><i data-i="arrow-up-right" class="s14"></i></button></td></tr>
+                    <tr><td class="num">12-01 02:00</td><td><span class="ui-status error"><i class="d"></i>失败</span></td><td class="n">00:41</td><td>网络超时，没能读取漏洞库 <button class="ui-btn ui-btn--ghost ui-btn--xs" style="margin-left:6px">重试</button></td><td class="row-act"><button class="ui-iconbtn sm" aria-label="打开会话"><i data-i="arrow-up-right" class="s14"></i></button></td></tr>
+                    <tr><td class="num">11-30 02:00</td><td><span class="ui-status success"><i class="d"></i>已完成</span></td><td class="n">02:33</td><td>2 个依赖可升级</td><td class="row-act"><button class="ui-iconbtn sm" aria-label="打开会话"><i data-i="arrow-up-right" class="s14"></i></button></td></tr>
+                    <tr><td class="num">11-29 02:00</td><td><span class="ui-status success"><i class="d"></i>已完成</span></td><td class="n">02:30</td><td>没有发现问题</td><td class="row-act"><button class="ui-iconbtn sm" aria-label="打开会话"><i data-i="arrow-up-right" class="s14"></i></button></td></tr>
+                  </tbody>
+                </table>
+                <div class="ui-table-foot"><span>最近 6 次</span><div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--xs">查看全部</button></div></div>
+              </div>
+            </div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════ 4 · 设置 ═══════════ -->
+  <section class="fx-sec" id="shell-settings">
+    <h2>设置 · 分组左栏 + 居中白卡 <code>#shell-settings</code></h2>
+    <p class="fx-note">每次改动自动保存，行尾短暂显示「已保存」；没有底部保存按钮。控件一律靠右，说明只在后果不明显时出现一行。</p>
+
+    <div class="fx-frame" data-shot="shell-settings-general">
+      <div class="fr" data-mode="settings" data-active="常规">
+        <div class="box"><div class="main on-subtle"><div class="page"><div class="page-in centered">
+          <div class="page-h"><h1>常规</h1></div>
+          <div class="sg-title">行为</div>
+          <div class="sg">
+            <div class="sr-row"><div class="l"><div class="t">回答进行中继续发送</div></div><div class="r"><div class="ui-seg" role="radiogroup"><button class="ui-seg-item" aria-checked="true">排队</button><button class="ui-seg-item" aria-checked="false">插入</button></div></div></div>
+            <div class="sr-row"><div class="l"><div class="t">自动批准权限</div><div class="s">命中自动接受规则的请求直接放行</div></div><div class="r"><span class="ui-switch" role="switch" aria-checked="false"></span></div></div>
+            <div class="sr-row"><div class="l"><div class="t">显示自定义助手</div></div><div class="r"><span class="ui-switch" role="switch" aria-checked="true"></span></div></div>
+            <div class="sr-row"><div class="l"><div class="t">更新后显示版本说明</div></div><div class="r"><span class="save ok"><i data-i="check" class="s12"></i>已保存</span><span class="ui-switch" role="switch" aria-checked="true"></span></div></div>
+          </div>
+          <div class="sg-title">界面</div>
+          <div class="sg">
+            <div class="sr-row"><div class="l"><div class="t">语言</div></div><div class="r"><span class="ui-select">简体中文<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+            <div class="sr-row"><div class="l"><div class="t">字号</div></div><div class="r"><div class="ui-stepper"><button aria-label="减小"><i data-i="minus" class="s14"></i></button><span class="v">14<span class="unit">px</span></span><button aria-label="增大"><i data-i="plus" class="s14"></i></button></div></div></div>
+            <div class="sr-row"><div class="l"><div class="t">打开文件用</div></div><div class="r"><span class="ui-select"><i data-b="vscode" class="s16"></i>Visual Studio Code<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+          </div>
+        </div></div></div></div>
+      </div>
+    </div>
+
+    <div class="fx-frame" data-shot="shell-settings-shortcuts">
+      <div class="fr" data-mode="settings" data-active="快捷键">
+        <div class="box"><div class="main on-subtle"><div class="page"><div class="page-in centered">
+          <div class="page-h"><h1>快捷键</h1><div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--sm"><i data-i="undo" class="s14"></i>全部恢复默认</button></div></div>
+          <div class="sg-title">对话</div>
+          <div class="sg">
+            <div class="sr-row"><div class="l"><div class="t">新建会话</div></div><div class="r"><span class="ui-shortcut" data-rec><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">N</span></span></span></div></div>
+            <div class="sr-row"><div class="l"><div class="t">搜索与命令</div></div><div class="r"><span class="ui-shortcut" data-rec><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span></span></div></div>
+            <div class="sr-row"><div class="l"><div class="t">停止回答</div></div><div class="r"><span class="ui-shortcut" data-rec><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">.</span></span></span></div></div>
+          </div>
+          <div class="sg-title">窗口</div>
+          <div class="sg">
+            <div class="sr-row"><div class="l"><div class="t">打开项目</div></div><div class="r"><span class="ui-shortcut" data-rec><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">O</span></span></span></div></div>
+            <div class="sr-row"><div class="l"><div class="t">打开设置</div></div><div class="r"><span class="ui-shortcut" data-rec><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">,</span></span></span></div></div>
+            <div class="sr-row"><div class="l"><div class="t">显示或隐藏右栏</div></div><div class="r"><span class="ui-shortcut is-recording"><span class="rec"><span class="rec-dot"></span>按下新的组合键</span></span></div></div>
+            <div class="sr-row"><div class="l"><div class="t">显示或隐藏左栏</div><div class="s" style="color:var(--a-warning-on-subtle)">与「新建会话」相同</div></div><div class="r"><span class="ui-shortcut is-conflict"><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">N</span></span><span class="reset"><i data-i="undo" class="s14"></i></span></span></div></div>
+          </div>
+        </div></div></div></div>
+      </div>
+    </div>
+
+    <div class="fx-frame" data-shot="shell-settings-tools">
+      <div class="fr" data-mode="settings" data-active="工具权限">
+        <div class="box"><div class="main on-subtle"><div class="page"><div class="page-in centered">
+          <div class="page-h"><h1>工具权限</h1><div class="acts"><div class="ui-seg" role="radiogroup" aria-label="作用范围"><button class="ui-seg-item" aria-checked="false">全局</button><button class="ui-seg-item" aria-checked="true">当前项目</button></div><div class="ui-input ui-input--search" style="width:200px"><i data-i="search" class="s14"></i><span>搜索工具</span></div></div></div>
+          <div class="sg">
+            <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="terminal" class="s14"></i></span><div class="l"><div class="t">本地工具</div><div class="s">读写文件、运行命令、搜索 · <span class="num">14</span> 项</div></div><div class="r"><span class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+            <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="file-text" class="s14"></i></span><div class="l"><div class="t">文档工具</div><div class="s">Word、Excel、PPT、PDF · <span class="num">9</span> 项</div></div><div class="r"><span class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+            <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="cloud" class="s14"></i></span><div class="l"><div class="t">云端工具<span class="ui-badge outline">按次计费</span></div><div class="s">联网搜索、生成图片、云端任务 · <span class="num">10</span> 项</div></div><div class="r"><span class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+            <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="plug" class="s14"></i></span><div class="l"><div class="t">第三方连接器</div><div class="s"><span class="num">3</span> 个服务 · <span class="num">47</span> 项</div></div><div class="r"><span class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></span><button class="ui-iconbtn sm" aria-label="收起第三方连接器" aria-expanded="true"><i data-i="chevron-up" class="s14"></i></button></div></div>
+            <div class="sr-row nested"><span class="ui-logo sm"><i data-b="github" class="s16"></i></span><div class="l"><div class="t">GitHub</div><div class="s"><span class="num">32</span> 个工具</div></div><div class="r"><span class="ui-select sm"><span class="faint">跟随上级 ·</span> 询问<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+            <div class="sr-row nested"><span class="ui-logo sm"><i data-b="sqlite" class="s16"></i></span><div class="l"><div class="t">SQLite</div><div class="s"><span class="num">6</span> 个工具</div></div><div class="r"><span class="save ok"><i data-i="check" class="s12"></i>已保存</span><span class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+            <div class="sr-row nested"><span class="ui-logo sm"><i data-b="figma" class="s16"></i></span><div class="l"><div class="t">Figma</div><div class="s">由设备管理策略停用</div></div><div class="r"><span class="ui-disabled-reason"><i data-i="lock" class="s14 faint"></i><span class="ui-select sm" aria-disabled="true" style="color:var(--a-text-tertiary);background:var(--a-bg-muted);box-shadow:none">停用<i data-i="chevrons-up-down" class="s14 chev"></i></span></span></div></div>
+            <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="package" class="s14"></i></span><div class="l"><div class="t">扩展插件</div><div class="s"><span class="num">2</span> 个插件 · <span class="num">5</span> 项</div></div><div class="r"><span class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+          </div>
+        </div></div></div></div>
+      </div>
+    </div>
+
+    <div class="fx-frame" data-shot="shell-settings-network">
+      <div class="fr" data-mode="settings" data-active="联网批准">
+        <div class="box"><div class="main on-subtle"><div class="page"><div class="page-in centered">
+          <div class="page-h"><h1>联网批准</h1></div>
+          <div class="sg-title">已记住的网站<span class="acts faint num" style="font-size:12px">4</span></div>
+          <div class="sg">
+            <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="globe" class="s14"></i></span><div class="l"><div class="t">github.com</div><div class="s">总是允许 · 11-28 起</div></div><div class="r"><button class="ui-btn ui-btn--ghost ui-btn--sm">撤销</button></div></div>
+            <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="globe" class="s14"></i></span><div class="l"><div class="t">pypi.org</div><div class="s">总是允许 · 11-20 起</div></div><div class="r"><button class="ui-btn ui-btn--ghost ui-btn--sm">撤销</button></div></div>
+            <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="globe" class="s14"></i></span><div class="l"><div class="t">registry.npmjs.org</div><div class="s">总是允许 · 11-12 起</div></div><div class="r"><button class="ui-btn ui-btn--ghost ui-btn--sm">撤销</button></div></div>
+            <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="ban" class="s14"></i></span><div class="l"><div class="t">tracker.example.net</div><div class="s">总是拒绝 · 11-05 起</div></div><div class="r"><button class="ui-btn ui-btn--ghost ui-btn--sm">撤销</button></div></div>
+          </div>
+          <div class="sg-title">最近记录</div>
+          <div class="ui-table-wrap">
+            <table class="ui-table dense">
+              <thead><tr><th style="width:110px">时间</th><th>网站</th><th>来自</th><th style="width:110px">结果</th></tr></thead>
+              <tbody>
+                <tr><td class="num">今天 10:24</td><td>registry.npmjs.org</td><td class="dim">季度经营分析报告</td><td><span class="ui-badge outline">本次允许</span></td></tr>
+                <tr><td class="num">今天 09:12</td><td>github.com</td><td class="dim">修复登录回调超时</td><td><span class="ui-badge success">总是允许</span></td></tr>
+                <tr><td class="num">昨天 18:40</td><td>tracker.example.net</td><td class="dim">整理发布说明</td><td><span class="ui-badge error">已拒绝</span></td></tr>
+                <tr><td class="num">昨天 02:01</td><td>pypi.org</td><td class="dim">依赖安全巡检</td><td><span class="ui-badge success">总是允许</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div></div></div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════ 5 · 富块时间线 ═══════════ -->
+  <section class="fx-sec" id="timeline-rich-blocks">
+    <h2>时间线 · 富内容块 <code>#timeline-rich-blocks</code></h2>
+    <p class="fx-note">步骤可展开、图表带关键数字、提醒块、公式、流程图、数据表与本轮产出文件；需要你批准的操作停靠在输入框上方，不打断阅读。</p>
+
+    <div class="fx-frame" data-shot="timeline-rich-a">
+      <div class="fr" data-mode="chat" data-active="季度经营分析报告" data-title="codepuppy|季度经营分析报告">
+        <div class="box">
+          <div class="main">
+            <div class="tlv">
+              <div class="tlv-in">
+                <div class="msg-ai">
+                  <span class="ui-step-h"><i data-i="chevron-down" class="s14"></i>已处理 <span class="num">3</span> 步 · <span class="num">38 秒</span></span>
+                  <div class="ui-step-list">
+                    <div class="ui-step-i ok"><i data-i="file-sheet" class="s14"></i>读取 <code>季度经营数据.xlsx</code><span class="t">0.4 秒</span></div>
+                    <div class="ui-step-i ok"><i data-i="terminal" class="s14"></i>运行 <code>python analyze.py --by region</code><span class="t">12 秒</span></div>
+                    <div class="ui-step-i ok"><i data-i="chart" class="s14"></i>生成图表<span class="t">1.1 秒</span></div>
+                  </div>
+                  <p style="margin-top:8px">西南毛利率比华东高 <b class="num">6.8</b> 个百分点，差距主要来自产品结构，而不是定价。</p>
+                </div>
+                <div class="ui-frame">
+                  <div class="ui-frame-bar"><span class="nm"><i data-i="chart" class="s14 muted"></i>各地区毛利率</span><div class="acts"><div class="ui-seg sm" role="radiogroup" style="margin-right:4px"><button class="ui-seg-item" aria-checked="true">按月</button><button class="ui-seg-item" aria-checked="false">按季度</button></div><button class="ui-iconbtn sm" aria-label="复制图片"><i data-i="copy" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="下载"><i data-i="download" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="展开到右栏预览"><i data-i="maximize" class="s14"></i></button></div></div>
+                  <div style="padding:14px 16px 8px;background:var(--a-surface)">
+                    <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-bottom:8px">
+                      <div class="ui-kpi"><span class="k"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;background:var(--a-chart-1)"></i>华东</span><span class="v">38.2%</span><span class="dt down"><i data-i="arrow-down-right" class="s12"></i>1.4</span></div>
+                      <div class="ui-kpi"><span class="k"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;background:var(--a-chart-2)"></i>华南</span><span class="v">40.6%</span><span class="dt up"><i data-i="arrow-up-right" class="s12"></i>0.9</span></div>
+                      <div class="ui-kpi"><span class="k"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;background:var(--a-chart-3)"></i>华北</span><span class="v">39.9%</span><span class="dt up"><i data-i="arrow-up-right" class="s12"></i>0.3</span></div>
+                      <div class="ui-kpi"><span class="k"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;background:var(--a-chart-4)"></i>西南</span><span class="v">45.0%</span><span class="dt up"><i data-i="arrow-up-right" class="s12"></i>3.2</span></div>
+                    </div>
+                    <div data-chart="bar" data-w="688" data-h="132" data-unit="%" data-max="50" data-labels='["7 月","8 月","9 月"]' data-series='[{"c":1,"v":[39.6,38.9,38.2]},{"c":2,"v":[39.7,40.1,40.6]},{"c":3,"v":[39.6,39.8,39.9]},{"c":4,"v":[41.8,43.6,45.0]}]'></div>
+                  </div>
+                </div>
+                <div class="ui-callout warning"><i data-i="alert" class="s16"></i><div><b>9 月退款率升到 3.8%</b>集中在「云感」和「轻氧」两款新品，占全部退款的 71%。</div></div>
+                <div class="msg-ai"><p>毛利率按 <span class="ui-math">m</span> = (<span class="ui-math">R</span> − <span class="ui-math">C</span>) / <span class="ui-math">R</span> 计算；两地差异可以拆成各产品线的结构贡献：</p></div>
+                <div class="ui-math-block"><span>Δ<i>m</i> = Σ<sub><i>i</i></sub> ( <i>w</i><span style="display:inline-flex;flex-direction:column;vertical-align:0.55em;font-size:0.6em;line-height:1.05;margin:0 2px 0 1px;font-style:normal"><span>西南</span><i>i</i></span> − <i>w</i><span style="display:inline-flex;flex-direction:column;vertical-align:0.55em;font-size:0.6em;line-height:1.05;margin:0 2px 0 1px;font-style:normal"><span>华东</span><i>i</i></span> ) · <i>m</i><sub><i>i</i></sub></span></div>
+              </div>
+              <div class="tlv-fade"></div>
+            </div>
+            <div class="dock"><div class="dock-in">
+              <div class="ui-composer"><div class="in">继续追问</div><div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><button class="cbtn perm-ask"><i data-i="shield" class="s14"></i>请求审批<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon" aria-label="语音"><i data-i="mic"></i></button><button class="send" aria-label="发送"><i data-i="arrow-up" class="s14"></i></button></div></div>
+              <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>codepuppy</button><button class="cbtn"><i data-i="git-branch" class="s12"></i>main</button><span class="grow"></span><button class="cbtn"><svg width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-bg-inset)" stroke-width="2.2"/><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-text-secondary)" stroke-width="2.2" stroke-dasharray="20 38" transform="rotate(-90 8 8)"/></svg><span class="num">52%</span></button></div>
+            </div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="fx-frame" data-shot="timeline-rich-b">
+      <div class="fr" data-mode="chat" data-active="季度经营分析报告" data-title="codepuppy|季度经营分析报告">
+        <div class="box">
+          <div class="main">
+            <div class="tlv">
+              <div class="tlv-in">
+                <div class="msg-ai"><p>退款流程里，「仓库签收」这一步平均要 3.2 天，是拖慢退款的主要环节：</p></div>
+                <div class="ui-frame">
+                  <div class="ui-frame-bar"><span class="nm"><i data-i="workflow" class="s14 muted"></i>退款流程</span><div class="acts"><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">100%</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="全屏"><i data-i="maximize" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="复制源码"><i data-i="copy" class="s14"></i></button></div></div>
+                  <div class="ui-frame-body" style="padding:18px 14px 14px;display:flex;justify-content:center">
+                    <svg class="dg" width="660" height="132" viewBox="0 0 660 132" role="img" aria-label="退款流程图">
+                      <defs><marker id="fx-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah" d="M0 0 L10 5 L0 10z"/></marker></defs>
+                      <g class="n"><rect x="0" y="4" width="108" height="44" rx="8"/><text x="54" y="30" text-anchor="middle">申请退款</text></g>
+                      <g class="n"><rect x="138" y="4" width="108" height="44" rx="8"/><text x="192" y="30" text-anchor="middle">客服审核</text></g>
+                      <g class="n"><rect x="276" y="4" width="108" height="44" rx="8"/><text x="330" y="30" text-anchor="middle">退货寄回</text></g>
+                      <g class="n hl"><rect x="414" y="4" width="108" height="44" rx="8"/><text x="468" y="23" text-anchor="middle">仓库签收</text><text class="s" x="468" y="38" text-anchor="middle">平均 3.2 天</text></g>
+                      <g class="n"><rect x="552" y="4" width="108" height="44" rx="8"/><text x="606" y="30" text-anchor="middle">原路退款</text></g>
+                      <g class="n ext"><rect x="138" y="90" width="108" height="38" rx="8"/><text x="192" y="113" text-anchor="middle">通知用户</text></g>
+                      <path class="e" d="M108 26 H136" marker-end="url(#fx-ah)"/>
+                      <path class="e" d="M246 26 H274" marker-end="url(#fx-ah)"/>
+                      <path class="e" d="M384 26 H412" marker-end="url(#fx-ah)"/>
+                      <path class="e" d="M522 26 H550" marker-end="url(#fx-ah)"/>
+                      <path class="e dash" d="M192 48 V88" marker-end="url(#fx-ah)"/>
+                      <rect class="elb" x="198" y="60" width="28" height="15" rx="3"/><text class="el" x="212" y="71" text-anchor="middle">驳回</text>
+                    </svg>
+                  </div>
+                </div>
+                <div class="ui-table-wrap">
+                  <div class="ui-table-bar"><span style="font-weight:500">各地区经营数据</span><div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--xs"><i data-i="download" class="s14"></i>导出 CSV</button><button class="ui-iconbtn sm" aria-label="展开到右栏预览"><i data-i="maximize" class="s14"></i></button></div></div>
+                  <table class="ui-table dense">
+                    <thead><tr><th>地区</th><th class="n sort is-sorted">营收（万元）<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th><th class="n sort">同比<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th><th class="n sort">毛利率<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th><th class="n sort">退款率<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th></tr></thead>
+                    <tbody>
+                      <tr><td>华东</td><td class="n">4,836</td><td class="n pos">+15.2%</td><td class="n">38.2%</td><td class="n">2.9%</td></tr>
+                      <tr><td>华南</td><td class="n">3,112</td><td class="n pos">+21.7%</td><td class="n">40.6%</td><td class="n">3.1%</td></tr>
+                      <tr><td>华北</td><td class="n">2,604</td><td class="n pos">+12.4%</td><td class="n">39.9%</td><td class="n">3.4%</td></tr>
+                      <tr><td>西南</td><td class="n">1,848</td><td class="n pos">+31.8%</td><td class="n">45.0%</td><td class="n"><span class="ui-badge warning num">5.6%</span></td></tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div><div class="turn-files-h">本轮产出</div><div class="turn-files"><span class="ui-filepill"><i data-b="word" class="s16"></i>季度经营分析.docx<span class="sz num">248 KB</span></span><span class="ui-filepill"><i data-i="image" class="s16 muted"></i>地区毛利率.png<span class="sz num">96 KB</span></span><span class="ui-filepill"><i data-i="file-code" class="s16 muted"></i>analyze.py<span class="sz num">4 KB</span></span></div></div>
+              </div>
+              <div class="tlv-fade"></div>
+            </div>
+            <div class="dock"><div class="dock-in">
+              <div class="ui-approval">
+                <div class="ui-approval-h"><i data-i="terminal" class="s16 muted"></i><b>运行这条命令？</b><span class="ui-risk mid"><span class="bars"><i></i><i></i><i></i></span>中</span><span class="grow"></span><span class="faint num" style="font-size:12px">1 / 2</span></div>
+                <div class="ui-approval-b"><div class="ui-cmd"><span class="p">$</span>pip install python-docx==1.1.2</div></div>
+                <div class="ui-approval-f"><div class="left"><button class="ui-btn ui-btn--ghost ui-btn--sm">拒绝</button></div><button class="ui-btn ui-btn--secondary ui-btn--sm">本会话都允许</button><button class="ui-btn ui-btn--primary ui-btn--sm">允许一次</button></div>
+              </div>
+              <div class="ui-composer"><div class="in">等你批准后继续</div><div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><button class="cbtn perm-ask"><i data-i="shield" class="s14"></i>请求审批<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon" aria-label="语音"><i data-i="mic"></i></button><button class="send is-stop" aria-label="停止"><i data-i="square" class="s14"></i></button></div></div>
+            </div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════ 6 · 唯一预览页签 ═══════════ -->
+  <section class="fx-sec" id="preview-single-tab" data-pv-host>
+    <h2>右栏 · 唯一的预览页签 <code>#preview-single-tab</code></h2>
+    <p class="fx-note">右栏固定「审查 | 文件 | 终端」，再加一个预览页签：打开新文件时替换它，不叠加新页签。下方切换器只用于评审，演示同一个页签承载的各类文件。</p>
+    <div class="fx-demo"><span>评审演示</span>
+      <div class="ui-seg sm" role="radiogroup" aria-label="演示文件类型">
+        <button class="ui-seg-item" data-pv="xlsx" aria-checked="true" data-title="&lt;svg class=&quot;brand s16&quot;&gt;&lt;use href=&quot;#b-excel&quot;/&gt;&lt;/svg&gt;季度经营数据.xlsx">Excel</button>
+        <button class="ui-seg-item" data-pv="docx" aria-checked="false" data-title="&lt;svg class=&quot;brand s16&quot;&gt;&lt;use href=&quot;#b-word&quot;/&gt;&lt;/svg&gt;季度经营分析.docx">Word</button>
+        <button class="ui-seg-item" data-pv="pptx" aria-checked="false" data-title="&lt;svg class=&quot;brand s16&quot;&gt;&lt;use href=&quot;#b-ppt&quot;/&gt;&lt;/svg&gt;三季度经营回顾.pptx">PPT</button>
+        <button class="ui-seg-item" data-pv="html" aria-checked="false" data-title="&lt;svg class=&quot;ic s14&quot;&gt;&lt;use href=&quot;#i-globe&quot;/&gt;&lt;/svg&gt;report.html">网页</button>
+        <button class="ui-seg-item" data-pv="pdf" aria-checked="false" data-title="&lt;svg class=&quot;brand s16&quot;&gt;&lt;use href=&quot;#b-pdf&quot;/&gt;&lt;/svg&gt;竞品周报-W48.pdf">PDF</button>
+        <button class="ui-seg-item" data-pv="md" aria-checked="false" data-title="&lt;svg class=&quot;ic s14&quot;&gt;&lt;use href=&quot;#i-file-text&quot;/&gt;&lt;/svg&gt;CHANGELOG.md">Markdown</button>
+        <button class="ui-seg-item" data-pv="img" aria-checked="false" data-title="&lt;svg class=&quot;ic s14&quot;&gt;&lt;use href=&quot;#i-image&quot;/&gt;&lt;/svg&gt;地区毛利率.png">图片</button>
+        <button class="ui-seg-item" data-pv="video" aria-checked="false" data-title="&lt;svg class=&quot;ic s14&quot;&gt;&lt;use href=&quot;#i-video&quot;/&gt;&lt;/svg&gt;经营复盘会.mp4">视频</button>
+        <button class="ui-seg-item" data-pv="files" data-tab="files" aria-checked="false">「文件」页签</button>
+      </div>
+    </div>
+
+    <div class="fx-frame" data-shot="preview-single-tab">
+      <div class="fr" data-mode="chat" data-rail="open" data-active="季度经营分析报告" data-title="codepuppy|季度经营分析报告">
+        <div class="box">
+          <div class="main">
+            <div class="tlv">
+              <div class="tlv-in">
+                <div style="display:flex;flex-direction:column;align-items:flex-end;gap:8px">
+                  <span class="ui-filepill is-on"><i data-b="excel" class="s16"></i>季度经营数据.xlsx<span class="sz num">1.2 MB</span></span>
+                  <div class="msg-user">根据附件写一份经营分析报告，导出 Word。</div>
+                </div>
+                <div class="msg-ai">
+                  <span class="ui-step-h"><i data-i="chevron-right" class="s14"></i>已处理 <span class="num">9</span> 步 · <span class="num">2 分 06 秒</span></span>
+                  <p style="margin-top:8px">报告已生成，共 6 页：营收与毛利、地区拆分、退款风险和下季度建议。</p>
+                </div>
+                <div><div class="turn-files-h">本轮产出</div><div class="turn-files"><span class="ui-filepill"><i data-b="word" class="s16"></i>季度经营分析.docx<span class="sz num">248 KB</span></span><span class="ui-filepill"><i data-i="image" class="s16 muted"></i>地区毛利率.png<span class="sz num">96 KB</span></span></div></div>
+              </div>
+              <div class="tlv-fade"></div>
+            </div>
+            <div class="dock"><div class="dock-in">
+              <div class="ui-composer"><div class="in">继续追问</div><div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon" aria-label="语音"><i data-i="mic"></i></button><button class="send" aria-label="发送"><i data-i="arrow-up" class="s14"></i></button></div></div>
+              <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>codepuppy</button><span class="grow"></span><button class="cbtn"><i data-i="shield" class="s12"></i>请求审批</button></div>
+            </div></div>
+          </div>
+
+          <aside class="rr wide">
+            <div class="rr-handle"></div>
+            <div class="rr-tabs">
+              <div class="ui-tabs" role="tablist">
+                <span class="ui-tab" role="tab" data-rtab="review" aria-selected="false"><i data-i="git-compare" class="s14"></i>审查<span class="ui-badge count num">3</span></span>
+                <span class="ui-tab" role="tab" data-rtab="files" aria-selected="false"><i data-i="folder" class="s14"></i>文件</span>
+                <span class="ui-tab" role="tab" data-rtab="terminal" aria-selected="false"><i data-i="terminal" class="s14"></i>终端</span>
+                <span class="ui-tab" role="tab" data-rtab="preview" aria-selected="true"><span data-pv-title style="display:inline-flex;align-items:center;gap:6px;max-width:150px"><svg class="brand s16"><use href="#b-excel"/></svg>季度经营数据.xlsx</span><span class="x" aria-label="关闭预览"><i data-i="x" class="s12"></i></span></span>
+              </div>
+              <div class="acts"><button class="ui-iconbtn" aria-label="后退"><i data-i="chevron-left"></i></button><button class="ui-iconbtn" aria-label="前进"><i data-i="chevron-right"></i></button><button class="ui-iconbtn" aria-label="放大右栏"><i data-i="maximize"></i></button></div>
+            </div>
+
+            <!-- Excel -->
+            <div class="pv" data-pv-pane="xlsx">
+              <div class="ui-frame-bar"><span class="faint num">3 个工作表 · 12,846 行</span><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">100%</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button></div></div>
+              <div class="xl" style="flex:1;min-height:0;display:flex;flex-direction:column">
+                <div class="xl-fx"><b>E3</b><span>=C3/B3</span></div>
+                <div style="flex:1;min-height:0;overflow:hidden;background:var(--a-surface)">
+                  <table>
+                    <thead><tr><th></th><th>A</th><th>B</th><th>C</th><th>D</th><th>E</th><th>F</th></tr></thead>
+                    <tbody>
+                      <tr><td class="rn">1</td><td class="h">地区</td><td class="h n">营收（万元）</td><td class="h n">毛利（万元）</td><td class="h n">订单数</td><td class="h n">毛利率</td><td class="h n">退款率</td></tr>
+                      <tr><td class="rn">2</td><td>华东</td><td class="n">4,836</td><td class="n">1,847</td><td class="n">5,012</td><td class="n">38.2%</td><td class="n">2.9%</td></tr>
+                      <tr><td class="rn">3</td><td>华南</td><td class="n">3,112</td><td class="n">1,263</td><td class="n">3,204</td><td class="n sel">40.6%</td><td class="n">3.1%</td></tr>
+                      <tr><td class="rn">4</td><td>华北</td><td class="n">2,604</td><td class="n">1,039</td><td class="n">2,786</td><td class="n">39.9%</td><td class="n">3.4%</td></tr>
+                      <tr><td class="rn">5</td><td>西南</td><td class="n">1,848</td><td class="n">832</td><td class="n">1,844</td><td class="n">45.0%</td><td class="n">5.6%</td></tr>
+                      <tr><td class="rn">6</td><td class="h">合计</td><td class="h n">12,400</td><td class="h n">4,981</td><td class="h n">12,846</td><td class="h n">40.2%</td><td class="h n">3.5%</td></tr>
+                      <tr><td class="rn">7</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">8</td><td>月份</td><td class="n">7 月</td><td class="n">8 月</td><td class="n">9 月</td><td></td><td></td></tr>
+                      <tr><td class="rn">9</td><td>营收</td><td class="n">3,862</td><td class="n">4,105</td><td class="n">4,433</td><td></td><td></td></tr>
+                      <tr><td class="rn">10</td><td>毛利率</td><td class="n">39.4%</td><td class="n">40.1%</td><td class="n">41.3%</td><td></td><td></td></tr>
+                      <tr><td class="rn">11</td><td>退款率</td><td class="n">2.8%</td><td class="n">3.1%</td><td class="n">3.8%</td><td></td><td></td></tr>
+                      <tr><td class="rn">12</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">13</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">14</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">15</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">16</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">17</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">18</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">19</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">20</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">21</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">22</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">23</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">24</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">25</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">26</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">27</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                      <tr><td class="rn">28</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div class="xl-tabs"><span class="on">汇总</span><span>订单明细</span><span>退款</span></div>
+              </div>
+            </div>
+
+            <!-- Word -->
+            <div class="pv" data-pv-pane="docx" hidden>
+              <div class="ui-frame-bar"><span class="faint num">第 1 / 6 页</span><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">适合宽度</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button></div></div>
+              <div class="ui-frame-body pv-scroll">
+                <div class="paper pv-page">
+                  <div style="font-size:11px;color:var(--a-paper-ink-3);margin-bottom:6px">2026 年 12 月 4 日</div>
+                  <h1 style="margin:0 0 14px;font-size:20px;font-weight:600">第三季度经营分析</h1>
+                  <h2 style="margin:0 0 6px;font-size:13px;font-weight:600">一、整体表现</h2>
+                  <p style="margin:0 0 10px">第三季度营收 1.24 亿元，同比增长 18.6%；毛利率回升到 41.3%，为近六个季度最高。华东仍是第一大市场，占 39%。</p>
+                  <svg width="100%" height="110" viewBox="0 0 360 110" style="display:block;margin:4px 0 12px"><line x1="30" x2="360" y1="96" y2="96" style="stroke:var(--a-paper-line)"/><line x1="30" x2="360" y1="56" y2="56" style="stroke:var(--a-paper-fill)"/><line x1="30" x2="360" y1="16" y2="16" style="stroke:var(--a-paper-fill)"/><g style="fill:var(--a-paper-accent)"><rect x="60" y="34" width="38" height="62" rx="3"/><rect x="140" y="28" width="38" height="68" rx="3"/><rect x="220" y="20" width="38" height="76" rx="3"/></g><g style="fill:var(--a-paper-ink-3)" font-size="9" text-anchor="middle"><text x="79" y="108">7 月</text><text x="159" y="108">8 月</text><text x="239" y="108">9 月</text></g><g style="fill:var(--a-paper-ink)" font-size="9" font-weight="600" text-anchor="middle"><text x="79" y="30">3,862</text><text x="159" y="24">4,105</text><text x="239" y="16">4,433</text></g></svg>
+                  <h2 style="margin:0 0 6px;font-size:13px;font-weight:600">二、地区拆分</h2>
+                  <p style="margin:0 0 10px">西南增速最快（+31.8%），毛利率 45.0%，比华东高 6.8 个百分点，差距主要来自高毛利产品线占比更高。</p>
+                  <h2 style="margin:0 0 6px;font-size:13px;font-weight:600">三、风险</h2>
+                  <p style="margin:0">9 月退款率升至 3.8%，集中在两款新品；建议下季度优先排查「仓库签收」环节的时效。</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- PPT -->
+            <div class="pv" data-pv-pane="pptx" hidden>
+              <div class="ui-frame-bar"><span class="faint num">第 3 / 12 张</span><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="上一张"><i data-i="chevron-left" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="下一张"><i data-i="chevron-right" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="放映"><i data-i="play" class="s14"></i></button></div></div>
+              <div class="ui-frame-body pv-scroll" style="display:flex;flex-direction:column;gap:14px">
+                <div class="paper" style="aspect-ratio:16/9;border-radius:6px;padding:26px 30px;display:flex;flex-direction:column">
+                  <div style="font-size:20px;font-weight:600;margin-bottom:4px">毛利率：西南领先</div>
+                  <div style="font-size:11px;color:var(--a-paper-ink-3);margin-bottom:12px">第三季度 · 各地区</div>
+                  <svg viewBox="0 0 400 120" style="flex:1;width:100%"><g style="fill:var(--a-paper-fill-2)"><rect x="20" y="40" width="64" height="70" rx="3"/><rect x="116" y="31" width="64" height="79" rx="3"/><rect x="212" y="33" width="64" height="77" rx="3"/></g><rect x="308" y="10" width="64" height="100" rx="3" style="fill:var(--a-paper-accent)"/><g style="fill:var(--a-paper-ink)" font-size="10" font-weight="600" text-anchor="middle"><text x="52" y="34">38.2%</text><text x="148" y="25">40.6%</text><text x="244" y="27">39.9%</text><text x="340" y="6" style="fill:var(--a-paper-accent)">45.0%</text></g></svg>
+                  <div style="display:flex;justify-content:space-around;font-size:10px;color:var(--a-paper-ink-2);margin-top:4px;padding:0 4%"><span>华东</span><span>华南</span><span>华北</span><span>西南</span></div>
+                </div>
+                <div style="display:flex;gap:8px">
+                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px"><i style="display:block;height:3px;width:55%;border-radius:2px;background:var(--a-paper-ink-4)"></i><i style="display:block;flex:1;border-radius:2px;background:var(--a-paper-line)"></i></div>
+                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px"><i style="display:block;height:3px;width:55%;border-radius:2px;background:var(--a-paper-ink-4)"></i><i style="display:block;flex:1;border-radius:2px;background:var(--a-paper-line)"></i></div>
+                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px;box-shadow:0 0 0 2px var(--a-primary)"><i style="display:block;height:3px;width:55%;border-radius:2px;background:var(--a-paper-ink-4)"></i><span style="flex:1;display:flex;align-items:flex-end;gap:3px"><i style="flex:1;height:62%;background:var(--a-paper-fill-2);border-radius:1px"></i><i style="flex:1;height:70%;background:var(--a-paper-fill-2);border-radius:1px"></i><i style="flex:1;height:68%;background:var(--a-paper-fill-2);border-radius:1px"></i><i style="flex:1;height:92%;background:var(--a-paper-accent);border-radius:1px"></i></span></div>
+                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px"><i style="display:block;height:3px;width:55%;border-radius:2px;background:var(--a-paper-ink-4)"></i><i style="display:block;flex:1;border-radius:2px;background:var(--a-paper-line)"></i></div>
+                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px"><i style="display:block;height:3px;width:55%;border-radius:2px;background:var(--a-paper-ink-4)"></i><i style="display:block;flex:1;border-radius:2px;background:var(--a-paper-line)"></i></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 网页(隔离) -->
+            <div class="pv" data-pv-pane="html" hidden>
+              <div class="ui-frame-bar"><span class="ui-iso"><i data-i="shield" class="s12"></i>隔离预览</span><span class="faint" style="margin-left:6px">脚本与联网已关闭</span><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="刷新"><i data-i="refresh" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="在浏览器打开"><i data-i="external" class="s14"></i></button></div></div>
+              <div class="ui-frame-body pv-scroll">
+                <div class="paper" style="border-radius:8px;overflow:hidden">
+                  <div style="display:flex;align-items:center;gap:16px;height:40px;padding:0 18px;border-bottom:1px solid var(--a-paper-line);font-size:11px;color:var(--a-paper-ink-2)"><b style="color:var(--a-paper-ink);font-size:12px">经营看板</b><span>概览</span><span>地区</span><span>产品线</span></div>
+                  <div style="padding:20px 18px">
+                    <div style="font-size:18px;font-weight:600;margin-bottom:12px">第三季度概览</div>
+                    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px">
+                      <div style="padding:10px 12px;border-radius:6px;border:1px solid var(--a-paper-line)"><div style="font-size:10px;color:var(--a-paper-ink-3)">营收</div><div style="font-size:16px;font-weight:600">1.24 亿</div></div>
+                      <div style="padding:10px 12px;border-radius:6px;border:1px solid var(--a-paper-line)"><div style="font-size:10px;color:var(--a-paper-ink-3)">毛利率</div><div style="font-size:16px;font-weight:600">41.3%</div></div>
+                      <div style="padding:10px 12px;border-radius:6px;border:1px solid var(--a-paper-line)"><div style="font-size:10px;color:var(--a-paper-ink-3)">退款率</div><div style="font-size:16px;font-weight:600;color:var(--a-paper-alert)">3.8%</div></div>
+                    </div>
+                    <svg viewBox="0 0 400 90" style="width:100%;display:block"><polyline points="10,70 70,62 130,58 190,50 250,44 310,30 390,22" fill="none" style="stroke:var(--a-chart-2)" stroke-width="2"/><line x1="10" x2="390" y1="82" y2="82" style="stroke:var(--a-paper-line)"/></svg>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- PDF -->
+            <div class="pv" data-pv-pane="pdf" hidden>
+              <div class="ui-frame-bar"><span class="faint num">第 2 / 8 页</span><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">90%</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="下载"><i data-i="download" class="s14"></i></button></div></div>
+              <div class="ui-frame-body pv-scroll">
+                <div class="paper pv-page">
+                  <div style="font-size:10px;color:var(--a-paper-ink-3);display:flex;justify-content:space-between;margin-bottom:12px"><span>竞品周报 · 2026 年第 48 周</span><span>2</span></div>
+                  <h2 style="margin:0 0 8px;font-size:14px;font-weight:600">二、价格与促销</h2>
+                  <p style="margin:0 0 10px">本周三家主要对手均有降价动作，平均降幅 6.4%，集中在入门款。其中两家把「以旧换新」补贴从 200 元提高到 300 元。</p>
+                  <table style="width:100%;border-collapse:collapse;font-size:10.5px;margin:6px 0 12px"><tr style="background:var(--a-paper-fill)"><th style="text-align:left;padding:5px 6px">品牌</th><th style="text-align:right;padding:5px 6px">入门款</th><th style="text-align:right;padding:5px 6px">变化</th></tr><tr><td style="padding:5px 6px;border-top:1px solid var(--a-paper-line)">品牌甲</td><td style="text-align:right;padding:5px 6px;border-top:1px solid var(--a-paper-line)">1,699 元</td><td style="text-align:right;padding:5px 6px;border-top:1px solid var(--a-paper-line);color:var(--a-paper-alert)">−8.1%</td></tr><tr><td style="padding:5px 6px;border-top:1px solid var(--a-paper-line)">品牌乙</td><td style="text-align:right;padding:5px 6px;border-top:1px solid var(--a-paper-line)">1,899 元</td><td style="text-align:right;padding:5px 6px;border-top:1px solid var(--a-paper-line);color:var(--a-paper-alert)">−5.0%</td></tr><tr><td style="padding:5px 6px;border-top:1px solid var(--a-paper-line)">品牌丙</td><td style="text-align:right;padding:5px 6px;border-top:1px solid var(--a-paper-line)">1,599 元</td><td style="text-align:right;padding:5px 6px;border-top:1px solid var(--a-paper-line);color:var(--a-paper-alert)">−6.2%</td></tr></table>
+                  <h2 style="margin:0 0 8px;font-size:14px;font-weight:600">三、渠道动态</h2>
+                  <p style="margin:0">直播渠道占比继续上升，本周达到 34%。建议我们在 12 月中旬前完成两场品牌专场。</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Markdown -->
+            <div class="pv" data-pv-pane="md" hidden>
+              <div class="ui-frame-bar"><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="true">预览</button><button class="ui-seg-item" aria-checked="false">源码</button></div><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="复制"><i data-i="copy" class="s14"></i></button></div></div>
+              <div class="pv-scroll" style="background:var(--a-surface)">
+                <div class="msg-ai" style="font-size:var(--a-text-base)">
+                  <h3 style="margin-top:0">0.3.1 · 2026-12-04</h3>
+                  <p><b>新增</b></p>
+                  <ul><li>右栏只保留一个预览页签，打开新文件时直接替换</li><li>⌘K 可以同时搜索对话、文件、扩展与设置</li><li>后台活动集中在顶栏胶囊里查看与取消</li></ul>
+                  <p><b>修复</b></p>
+                  <ul><li>表格预览在深色模式下的网格线对比度</li><li>长对话里排队消息偶尔不按顺序发送</li></ul>
+                  <p>升级后运行 <code>codepuppy --version</code> 确认版本。</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- 图片 -->
+            <div class="pv" data-pv-pane="img" hidden>
+              <div class="ui-frame-bar"><span class="faint num">1600 × 900 · 96 KB</span><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">35%</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="复制图片"><i data-i="copy" class="s14"></i></button></div></div>
+              <div class="checker" style="flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:24px">
+                <svg viewBox="0 0 320 180" style="width:100%;max-width:460px;background:var(--a-paper-bg);border-radius:4px;box-shadow:var(--a-paper-shadow)"><text x="16" y="24" font-size="11" font-weight="600" style="fill:var(--a-paper-ink)">各地区毛利率 · 第三季度</text><line x1="16" x2="304" y1="150" y2="150" style="stroke:var(--a-paper-line)"/><g><rect x="36" y="74" width="44" height="76" rx="3" style="fill:var(--a-paper-accent)"/><rect x="104" y="69" width="44" height="81" rx="3" style="fill:var(--a-chart-2)"/><rect x="172" y="70" width="44" height="80" rx="3" style="fill:var(--a-chart-3)"/><rect x="240" y="60" width="44" height="90" rx="3" style="fill:var(--a-chart-4)"/></g><g style="fill:var(--a-paper-ink-2)" font-size="9" text-anchor="middle"><text x="58" y="164">华东</text><text x="126" y="164">华南</text><text x="194" y="164">华北</text><text x="262" y="164">西南</text></g><g style="fill:var(--a-paper-ink)" font-size="9" font-weight="600" text-anchor="middle"><text x="58" y="68">38.2%</text><text x="126" y="63">40.6%</text><text x="194" y="64">39.9%</text><text x="262" y="54">45.0%</text></g></svg>
+              </div>
+            </div>
+
+            <!-- 视频 -->
+            <div class="pv" data-pv-pane="video" hidden>
+              <div class="pv-scroll" style="background:var(--a-surface);display:flex;flex-direction:column;gap:14px">
+                <div class="ui-media">
+                  <div style="aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;position:relative">
+                    <div style="position:absolute;left:18px;top:16px;font-size:12px;opacity:.75">经营复盘会 · 12 月 2 日</div>
+                    <span style="width:52px;height:52px;border-radius:50%;background:var(--a-media-track);display:inline-flex;align-items:center;justify-content:center"><i data-i="play" class="s20"></i></span>
+                  </div>
+                  <div class="ui-media-ctl"><button aria-label="播放"><i data-i="play" class="s14"></i></button><span>03:24 / 12:08</span><div class="track"><i style="width:28%"></i><u style="left:28%"></u><u style="left:65%"></u><b style="left:28%"></b></div><button aria-label="音量"><i data-i="volume" class="s14"></i></button><button aria-label="全屏"><i data-i="maximize" class="s14"></i></button></div>
+                </div>
+                <div style="display:grid;grid-template-columns:auto 1fr;gap:10px 12px;font-size:var(--a-text-base);align-items:center">
+                  <span class="ui-ts">00:00</span><span class="muted">开场与上季度回顾</span>
+                  <span class="ui-ts" style="background:var(--a-bg-inset)">03:24</span><span><b>毛利率拆解：西南为什么更高</b></span>
+                  <span class="ui-ts">07:51</span><span class="muted">退款率上升与仓库签收时效</span>
+                  <span class="ui-ts">10:30</span><span class="muted">下季度目标</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 「文件」页签:本次产出 + 云端产物 -->
+            <div class="pv" data-pv-pane="files" hidden>
+              <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--a-border-faint)"><span class="ui-select sm">当前对话<i data-i="chevrons-up-down" class="s14 chev"></i></span><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="false">全部文件</button><button class="ui-seg-item" aria-checked="true">本次产出 <span class="cnt num">6</span></button></div><span class="grow"></span><span class="faint num" style="font-size:12px">项目产出 21.8 MB</span><button class="ui-iconbtn sm" aria-label="在访达中显示"><i data-i="folder-open" class="s14"></i></button></div>
+              <div style="flex:1;min-height:0;overflow:hidden;background:var(--a-surface)">
+                <table class="ui-table dense">
+                  <thead><tr><th>名称</th><th class="n" style="width:72px">大小</th><th style="width:150px">状态</th></tr></thead>
+                  <tbody>
+                    <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-b="word" class="s16"></i>季度经营分析.docx</span></td><td class="n dim">248 KB</td><td><span style="display:flex;align-items:center;gap:2px"><span class="dim">刚刚</span><span class="grow"></span><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button></span></td></tr>
+                    <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-i="image" class="s16 muted"></i>地区毛利率.png</span></td><td class="n dim">96 KB</td><td class="dim">3 分钟前</td></tr>
+                    <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-i="file-code" class="s16 muted"></i>analyze.py</span></td><td class="n dim">4 KB</td><td class="dim">5 分钟前</td></tr>
+                    <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-b="pdf" class="s16"></i>竞品周报-W48.pdf<i data-i="cloud" class="s12 faint"></i></span></td><td class="n dim">3.4 MB</td><td><span style="display:flex;align-items:center;gap:8px"><span class="ui-meter-bar" style="width:64px"><i style="width:62%"></i></span><span class="num faint" style="font-size:12px">62%</span><button class="ui-iconbtn sm" aria-label="取消下载"><i data-i="x" class="s14"></i></button></span></td></tr>
+                    <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-i="archive" class="s16 muted"></i>市场数据包.zip<i data-i="cloud" class="s12 faint"></i></span></td><td class="n dim">18 MB</td><td><span style="display:flex;align-items:center;gap:6px"><span class="ui-status error"><i class="d"></i>校验未通过</span><button class="ui-btn ui-btn--ghost ui-btn--xs">重新下载</button></span></td></tr>
+                    <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-i="file-text" class="s16 muted"></i>访谈纪要.md<i data-i="cloud" class="s12 faint"></i></span></td><td class="n dim">22 KB</td><td><span class="ui-status success"><i class="d"></i>已下载并校验</span></td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════ 7 · 顶栏后台活动 ═══════════ -->
+  <section class="fx-sec" id="topbar-activity">
+    <h2>顶栏 · 后台活动胶囊 <code>#topbar-activity</code></h2>
+    <p class="fx-note">有后台工作时顶栏出现胶囊，环形进度是整体进度；点开看每一项的阶段、进度与取消入口，完成后收进「最近完成」。</p>
+
+    <div class="fx-frame" data-shot="topbar-activity">
+      <div class="fr" data-mode="chat" data-active="整理发布说明" data-title="codepuppy|整理发布说明" data-activity="3 项进行中" data-activity-p="46" data-activity-open="1">
+        <div class="box">
+          <div class="main">
+            <div class="tlv">
+              <div class="tlv-in">
+                <div class="msg-user">根据本周合并的拉取请求写 0.3.1 的发布说明。</div>
+                <div class="msg-ai">
+                  <span class="ui-step-h"><i data-i="chevron-right" class="s14"></i>已处理 <span class="num">5</span> 步 · <span class="num">44 秒</span></span>
+                  <p style="margin-top:8px">本周共合并 11 个拉取请求，整理成三类：</p>
+                  <h3>新增</h3>
+                  <ul><li>右栏只保留一个预览页签，打开新文件时直接替换</li><li>⌘K 可以同时搜索对话、文件、扩展与设置</li><li>后台活动集中在顶栏胶囊里查看与取消</li></ul>
+                  <h3>修复</h3>
+                  <ul><li>表格预览在深色模式下的网格线对比度</li><li>长对话里排队消息偶尔不按顺序发送</li></ul>
+                </div>
+                <div><div class="turn-files-h">本轮产出</div><div class="turn-files"><span class="ui-filepill"><i data-i="file-text" class="s16 muted"></i>CHANGELOG.md<span class="sz num">6 KB</span></span></div></div>
+              </div>
+              <div class="tlv-fade"></div>
+            </div>
+            <div class="dock"><div class="dock-in">
+              <div class="ui-composer"><div class="in">继续追问</div><div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Sonnet 5.5<i data-i="chevron-down" class="s12 chev"></i></button><button class="cbtn perm-ask"><i data-i="shield" class="s14"></i>请求审批<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon" aria-label="语音"><i data-i="mic"></i></button><button class="send" aria-label="发送"><i data-i="arrow-up" class="s14"></i></button></div></div>
+              <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>codepuppy</button><button class="cbtn"><i data-i="git-branch" class="s12"></i>main</button><span class="grow"></span></div>
+            </div></div>
+          </div>
+        </div>
+        <div class="ui-popover" style="top:42px;right:38px;width:384px;padding:6px">
+          <div style="display:flex;align-items:center;height:32px;padding:0 8px"><h4 style="margin:0">后台活动</h4></div>
+          <div class="ui-act-row">
+            <span class="ui-logo sm quiet"><i data-i="cloud" class="s14"></i></span>
+            <div style="min-width:0"><div class="t">竞品周报<span class="ui-badge outline">云端</span></div><div class="m">正在分析来源 · 已用 4 分 12 秒</div><div class="ui-stages"><i class="done"></i><i class="run"></i><i></i><i></i></div><div class="ui-stage-lbl"><span>收集</span><b>分析</b><span>撰写</span><span>校验</span></div></div>
+            <div class="acts"><button class="ui-iconbtn sm" aria-label="打开"><i data-i="arrow-up-right" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="取消"><i data-i="x" class="s14"></i></button></div>
+          </div>
+          <div class="ui-act-row">
+            <span class="ui-logo sm"><i data-b="github" class="s16"></i></span>
+            <div style="min-width:0"><div class="t">同步 GitHub 议题</div><div class="m"><span class="num">128 / 300</span></div><div class="ui-meter-bar" style="margin-top:8px"><i style="width:43%"></i></div></div>
+            <div class="acts"><button class="ui-iconbtn sm" aria-label="打开"><i data-i="arrow-up-right" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="取消"><i data-i="x" class="s14"></i></button></div>
+          </div>
+          <div class="ui-act-row">
+            <span class="ui-logo sm"><i data-b="libreoffice" class="s16"></i></span>
+            <div style="min-width:0"><div class="t">下载文档转换组件</div><div class="m"><span class="num">86 MB / 212 MB · 约 1 分钟</span></div><div class="ui-meter-bar" style="margin-top:8px"><i style="width:41%"></i></div></div>
+            <div class="acts"><button class="ui-iconbtn sm" aria-label="暂停"><i data-i="pause" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="取消"><i data-i="x" class="s14"></i></button></div>
+          </div>
+          <div class="ui-pop-sep" style="margin:4px -6px"></div>
+          <div class="ui-pop-label">最近完成</div>
+          <div class="ui-option"><span class="ui-status success only"><i class="d"></i></span>依赖安全巡检<span class="meta">2 分钟前</span></div>
+          <div class="ui-option"><span class="ui-status success only"><i class="d"></i></span>季度经营分析.docx 已生成<span class="meta">8 分钟前</span></div>
+          <div class="ui-option"><span class="ui-status error only"><i class="d"></i></span>月度账单对账<span class="meta">12-01</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════ 8 · 账户与用量 ═══════════ -->
+  <section class="fx-sec" id="settings-account-usage">
+    <h2>设置 · 账户与用量 <code>#settings-account-usage</code></h2>
+    <p class="fx-note">余额与充值在一张卡里；额度用量条直接给出百分比与重置时间；花费按天、按来源叠加；账单是可排序的表格。</p>
+
+    <div class="fx-frame" data-shot="settings-account-usage">
+      <div class="fr" data-mode="settings" data-active="账户与用量">
+        <div class="box"><div class="main on-subtle"><div class="page"><div class="page-in centered">
+          <div class="page-h"><h1>账户与用量</h1></div>
+          <div class="sg">
+            <div class="sr-row" style="min-height:64px"><span class="avatar" style="width:36px;height:36px;font-size:14px">J</span><div class="l"><div class="t">Jin<span class="ui-badge ink">专业版</span></div><div class="s">jin@example.com</div></div><div class="r"><button class="ui-btn ui-btn--secondary ui-btn--sm">管理账户<i data-i="external" class="s14"></i></button><button class="ui-iconbtn bordered" aria-label="更多"><i data-i="more"></i></button></div></div>
+          </div>
+          <div class="sg" style="margin-top:12px">
+            <div style="display:flex;align-items:center;gap:16px;padding:16px">
+              <div class="ui-kpi"><span class="k">余额</span><span class="v" style="font-size:var(--a-text-2xl)">¥1,284.50</span></div>
+              <span class="grow"></span>
+              <button class="ui-btn ui-btn--primary ui-btn--sm"><i data-i="plus" class="s14"></i>充值</button>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:24px;padding:14px 16px 16px;box-shadow:inset 0 1px 0 var(--a-border-faint)">
+              <div class="ui-meter"><div class="ui-meter-h"><b>5 小时额度</b><span class="v">62%<small> · 16:40 重置</small></span></div><div class="ui-meter-bar"><i style="width:62%"></i></div></div>
+              <div class="ui-meter"><div class="ui-meter-h"><b>7 天额度</b><span class="v">38%<small> · 12 月 8 日重置</small></span></div><div class="ui-meter-bar"><i style="width:38%"></i></div></div>
+            </div>
+          </div>
+          <div class="sg-title">最近 7 日用量与花费</div>
+          <div class="sg" style="padding:14px 16px 6px">
+            <div class="ui-legend" style="margin-bottom:4px"><span><i style="background:var(--a-chart-1)"></i>Claude Opus 5.5</span><span><i style="background:var(--a-chart-2)"></i>Claude Sonnet 5.5</span><span><i style="background:var(--a-chart-3)"></i>云端任务</span><span class="grow"></span><span>合计 <b class="num" style="color:var(--a-text)">¥65.80</b></span></div>
+            <div data-chart="area" data-stack="1" data-w="688" data-h="150" data-max="20" data-hi="6" data-labels='["11-28","11-29","11-30","12-01","12-02","12-03","今天"]' data-series='[{"c":1,"v":[6.2,4.1,1.8,7.4,8.9,6.6,5.1]},{"c":2,"v":[2.1,1.6,0.9,2.8,3.3,2.4,1.7]},{"c":3,"v":[1.2,0,0,6.4,0,2.2,1.1]}]'></div>
+          </div>
+          <div class="sg-title">账单<div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--xs"><i data-i="download" class="s14"></i>导出</button></div></div>
+          <div class="ui-table-wrap">
+            <table class="ui-table dense">
+              <thead><tr><th class="sort is-sorted" style="width:120px">时间<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th><th>内容</th><th style="width:96px">类型</th><th class="n sort" style="width:110px">金额<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th></tr></thead>
+              <tbody>
+                <tr><td class="num" data-v="4">12-04 10:21</td><td>季度经营分析报告</td><td class="dim">对话</td><td class="n" data-v="-2.84">−¥2.84</td></tr>
+                <tr><td class="num" data-v="3">12-04 02:00</td><td>依赖安全巡检</td><td class="dim">自动化</td><td class="n" data-v="-0.12">−¥0.12</td></tr>
+                <tr><td class="num" data-v="2">12-03 18:00</td><td>竞品周报</td><td class="dim">云端任务</td><td class="n" data-v="-2.20">−¥2.20</td></tr>
+                <tr><td class="num" data-v="1">12-01 09:30</td><td>充值</td><td class="dim">—</td><td class="n pos" data-v="500">+¥500.00</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div></div></div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════ 9 · 模型与服务商 ═══════════ -->
+  <section class="fx-sec" id="settings-models-byok">
+    <h2>设置 · 模型与服务商 <code>#settings-models-byok</code></h2>
+    <p class="fx-note">自带密钥的服务商一行一张状态：可用、延迟或失败原因与修复按钮；平台模型以表格对比上下文、输出、识图与价格倍率。</p>
+
+    <div class="fx-frame" data-shot="settings-models-byok">
+      <div class="fr" data-mode="settings" data-active="模型与服务商">
+        <div class="box"><div class="main on-subtle"><div class="page"><div class="page-in centered">
+          <div class="page-h"><h1>模型与服务商</h1></div>
+          <div class="sg">
+            <div class="sr-row"><div class="l"><div class="t">新对话默认模型</div></div><div class="r"><span class="ui-select"><i data-b="anthropic" class="s16"></i>Claude Opus 5.5<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
+          </div>
+          <div class="sg-title">自带密钥<div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--xs"><i data-i="plus" class="s14"></i>添加服务商</button></div></div>
+          <div class="sg">
+            <div class="sr-row"><span class="ui-logo sm"><i data-b="anthropic" class="s16"></i></span><div class="l"><div class="t">Anthropic<span class="ui-status success pill" style="font-weight:400;font-size:12px"><i class="d"></i>可用 · <span class="num">320 毫秒</span></span></div><div class="s mono">sk-ant-••••••••3f9a</div></div><div class="r"><button class="ui-btn ui-btn--ghost ui-btn--sm"><i data-i="refresh" class="s14"></i>测试</button><button class="ui-iconbtn" aria-label="更多"><i data-i="more"></i></button></div></div>
+            <div class="sr-row is-error"><span class="ui-logo sm quiet"><i data-i="server" class="s14"></i></span><div class="l"><div class="t">公司内网网关<span class="ui-status error pill" style="font-weight:400;font-size:12px;background:var(--a-surface)"><i class="d"></i>密钥被拒绝</span></div><div class="s">llm.corp.example · 今天 09:40 测试</div></div><div class="r"><button class="ui-btn ui-btn--secondary ui-btn--sm"><i data-i="key" class="s14"></i>更新密钥</button><button class="ui-iconbtn" aria-label="更多"><i data-i="more"></i></button></div></div>
+          </div>
+          <div class="sg-title">平台模型<div class="acts"><div class="ui-input ui-input--search" style="width:180px;height:28px"><i data-i="search" class="s14"></i><span>搜索模型</span></div></div></div>
+          <div class="ui-table-wrap">
+            <table class="ui-table">
+              <thead><tr><th>模型</th><th class="n">上下文</th><th class="n">单次输出</th><th style="text-align:center;width:64px">识图</th><th class="n sort is-sorted" style="width:96px">价格<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th></tr></thead>
+              <tbody>
+                <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-b="anthropic" class="s16"></i>Claude Fable 5.2</span></td><td class="n">100 万</td><td class="n">12.8 万</td><td style="text-align:center"><i data-i="check" class="s14"></i></td><td class="n" data-v="8">×8.0</td></tr>
+                <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-b="anthropic" class="s16"></i>Claude Opus 5.5</span></td><td class="n">100 万</td><td class="n">12.8 万</td><td style="text-align:center"><i data-i="check" class="s14"></i></td><td class="n" data-v="5">×5.0</td></tr>
+                <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-b="anthropic" class="s16"></i>Claude Sonnet 5.5</span></td><td class="n">100 万</td><td class="n">6.4 万</td><td style="text-align:center"><i data-i="check" class="s14"></i></td><td class="n" data-v="1.5">×1.5</td></tr>
+                <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-b="anthropic" class="s16"></i>Claude Haiku 5.5</span></td><td class="n">20 万</td><td class="n">6.4 万</td><td style="text-align:center"><i data-i="check" class="s14"></i></td><td class="n" data-v="0.5">×0.5</td></tr>
+                <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><span class="ui-logo sm quiet" style="width:16px;height:16px;border-radius:4px"><i data-i="cpu" class="s12"></i></span>DeepSeek V4 Flash<span class="ui-badge outline">基准</span></span></td><td class="n">12.8 万</td><td class="n">3.2 万</td><td style="text-align:center" class="dim">—</td><td class="n" data-v="1">×1.0</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div></div></div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════ 10 · 记忆与存储 ═══════════ -->
+  <section class="fx-sec" id="settings-memory-storage">
+    <h2>上下文、长期记忆与本机存储 <code>#settings-memory-storage</code></h2>
+    <p class="fx-note">输入框右下角的圆环点开即看上下文占用和本次带入了哪些规则、技能、连接器与记忆；长期记忆可以逐条确认、编辑；存储页把占用、可回收缓存和本地组件放在一起。</p>
+
+    <div class="fx-frame" data-shot="settings-memory-context">
+      <div class="fr" data-mode="chat" data-active="分析 Q3 留存下降" data-title="codepuppy|分析 Q3 留存下降">
+        <div class="box">
+          <div class="main">
+            <div class="tlv">
+              <div class="tlv-in">
+                <div class="msg-user">Q3 的 30 日留存为什么从 41% 掉到 35%?</div>
+                <div class="msg-ai">
+                  <span class="ui-step-h"><i data-i="chevron-right" class="s14"></i>已处理 <span class="num">7</span> 步 · <span class="num">1 分 40 秒</span></span>
+                  <p style="margin-top:8px">下降几乎全部来自 8 月 14 日之后注册的新用户。那一周新手引导改成了跳过式，完成引导的比例从 72% 降到 48%；完成引导的用户留存没有变化。</p>
+                  <p>建议先把引导恢复为默认展开，再观察两周。</p>
+                </div>
+                <div class="ui-tool" style="width:fit-content;min-width:320px"><div class="ui-tool-h"><i data-i="database" class="s14 muted"></i><span class="nm">查询数据库</span><span class="arg">retention_daily · 92 行</span><div class="acts"><span class="ui-prov"><i data-b="sqlite" class="s12"></i>SQLite</span><span class="ui-status success only"><i class="d"></i></span></div></div></div>
+              </div>
+              <div class="tlv-fade"></div>
+            </div>
+            <div class="dock"><div class="dock-in" style="position:relative">
+              <div class="ui-composer"><div class="in">继续追问</div><div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><button class="cbtn perm-ask"><i data-i="shield" class="s14"></i>请求审批<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="cbtn icon" aria-label="语音"><i data-i="mic"></i></button><button class="send" aria-label="发送"><i data-i="arrow-up" class="s14"></i></button></div></div>
+              <div class="ui-tray"><button class="cbtn"><i data-i="folder" class="s12"></i>codepuppy</button><button class="cbtn"><i data-i="git-branch" class="s12"></i>main</button><span class="grow"></span><button class="cbtn is-open"><svg width="14" height="14" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-bg-inset)" stroke-width="2.2"/><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-text-secondary)" stroke-width="2.2" stroke-dasharray="16.6 38" transform="rotate(-90 8 8)"/></svg><span class="num">44%</span></button></div>
+              <div class="ui-popover" style="right:6px;bottom:44px;width:340px">
+                <div style="display:flex;align-items:baseline;gap:8px;margin-bottom:10px"><h4 style="margin:0">上下文</h4><span class="grow"></span><b class="num">44%</b><span class="faint num" style="font-size:12px">8.8 万 / 20 万</span></div>
+                <div class="ui-meter-bar stack" style="height:8px"><i class="c5" style="width:9%"></i><i class="c1" style="width:23%"></i><i class="c2" style="width:12%"></i></div>
+                <div style="display:grid;grid-template-columns:1fr auto;row-gap:6px;margin-top:10px;font-size:12px" class="ui-legend">
+                  <span><i style="background:var(--a-chart-5)"></i>规则与记忆</span><span class="num">1.8 万</span>
+                  <span><i style="background:var(--a-chart-1)"></i>对话</span><span class="num">4.6 万</span>
+                  <span><i style="background:var(--a-chart-2)"></i>文件与工具结果</span><span class="num">2.4 万</span>
+                  <span><i style="background:var(--a-bg-inset)"></i>剩余</span><span class="num">11.2 万</span>
+                </div>
+                <div class="ui-pop-sep" style="margin:12px -12px 6px"></div>
+                <div class="ui-pop-label" style="padding:4px 0">本次带入</div>
+                <div class="ui-option" style="margin:0 -8px"><i data-i="file-text" class="s14 muted"></i>AGENTS.md<span class="meta">项目规则</span></div>
+                <div class="ui-option" style="margin:0 -8px"><i data-i="book" class="s14 muted"></i>代码审查<span class="meta">技能</span></div>
+                <div class="ui-option" style="margin:0 -8px"><i data-b="sqlite" class="s14"></i>SQLite<span class="meta">连接器</span></div>
+                <div class="ui-option" style="margin:0 -8px"><i data-i="notebook" class="s14 muted"></i>3 条记忆<span class="meta">长期记忆</span></div>
+                <div style="display:flex;justify-content:flex-end;margin-top:8px"><button class="ui-btn ui-btn--secondary ui-btn--sm">压缩对话</button></div>
+              </div>
+            </div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="fx-frame" data-shot="settings-memory">
+      <div class="fr" data-mode="settings" data-active="存储与记忆">
+        <div class="box"><div class="main on-subtle"><div class="page"><div class="page-in centered">
+          <div class="page-h"><h1>存储与记忆</h1><div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--sm"><i data-i="folder-open" class="s14"></i>打开记忆文件夹</button></div></div>
+          <div class="sg-title">本机存储<span class="acts num">8.4 GB</span></div>
+          <div class="sg">
+            <div style="padding:16px 16px 14px">
+              <div class="ui-meter-bar stack" style="height:10px"><i class="c1" style="width:46%"></i><i class="c2" style="width:31%"></i><i class="c3" style="width:14%"></i><i class="c5" style="width:9%"></i></div>
+              <div class="ui-legend" style="margin-top:10px;display:grid;grid-template-columns:repeat(4,1fr)"><span><i style="background:var(--a-chart-1)"></i>会话记录 <b class="num">3.9 GB</b></span><span><i style="background:var(--a-chart-2)"></i>扩展与组件 <b class="num">2.6 GB</b></span><span><i style="background:var(--a-chart-3)"></i>缓存 <b class="num">1.2 GB</b></span><span><i style="background:var(--a-chart-5)"></i>备份 <b class="num">0.7 GB</b></span></div>
+            </div>
+            <div class="sr-row"><div class="l"><div class="t">可回收的缓存</div><div class="s num">3,204 个项目 · 已安装的扩展不受影响</div></div><div class="r"><button class="ui-btn ui-btn--ghost ui-btn--sm"><i data-i="refresh" class="s14"></i>重新检查</button><button class="ui-btn ui-btn--secondary ui-btn--sm">立即回收</button></div></div>
+          </div>
+          <div class="sg-title">长期记忆</div>
+          <div class="sg">
+            <div class="sr-row"><div class="l"><div class="t">在对话中使用记忆</div></div><div class="r"><span class="ui-switch" role="switch" aria-checked="true"></span></div></div>
+            <div class="sr-row"><div class="l"><div class="t">每次最多带入</div></div><div class="r"><div class="ui-stepper"><button aria-label="减少"><i data-i="minus" class="s14"></i></button><span class="v">5<span class="unit">条</span></span><button aria-label="增加"><i data-i="plus" class="s14"></i></button></div></div></div>
+          </div>
+          <div class="ui-notice info" style="margin-top:16px"><i data-i="notebook" class="s16"></i><div class="tx">有 2 条来自对话的新记忆等你确认</div><div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--sm">查看</button></div></div>
+          <div class="sg-title">记忆条目<div class="acts"><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="true">全部 <span class="cnt num">12</span></button><button class="ui-seg-item" aria-checked="false">当前项目 <span class="cnt num">5</span></button></div></div></div>
+          <div class="sg">
+            <div class="sr-row"><div class="l"><div class="t">提交信息用中文，标题不超过 50 个字</div><div class="s">codepuppy · 11-28 · 今天用过</div></div><div class="r"><button class="ui-iconbtn" aria-label="更多"><i data-i="more"></i></button></div></div>
+            <div class="sr-row" style="background:var(--a-overlay-hover)"><div class="l"><div class="t">金额统一用人民币，保留两位小数</div><div class="s">所有项目 · 11-20 · 今天用过</div></div><div class="r"><button class="ui-iconbtn" aria-label="编辑"><i data-i="pencil" class="s14"></i></button><button class="ui-iconbtn" aria-label="删除"><i data-i="trash" class="s14"></i></button></div></div>
+            <div class="sr-row"><div class="l"><div class="t">发布前先跑完整检查脚本</div><div class="s">codepuppy · 11-15</div></div><div class="r"><button class="ui-iconbtn" aria-label="更多"><i data-i="more"></i></button></div></div>
+            <div class="sr-row"><div class="l"><div class="t">周报发到产品频道，周五 18:00 前</div><div class="s">所有项目 · 11-03</div></div><div class="r"><button class="ui-iconbtn" aria-label="更多"><i data-i="more"></i></button></div></div>
+                      </div>
+        </div></div></div></div>
+      </div>
+    </div>
+
+    <div class="fx-frame" data-shot="settings-storage">
+      <div class="fr" data-mode="settings" data-active="运行环境">
+        <div class="box"><div class="main on-subtle"><div class="page"><div class="page-in centered">
+          <div class="page-h"><h1>运行环境</h1></div>
+          <div class="sg-title">本地组件</div>
+          <div class="sg">
+            <div class="sr-row"><span class="ui-logo sm"><i data-b="libreoffice" class="s16"></i></span><div class="l"><div class="t">文档转换</div><div class="s num">LibreOffice 7.6.2 · 412 MB</div></div><div class="r"><span class="ui-status success"><i class="d"></i>已就绪</span></div></div>
+            <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="mic" class="s14"></i></span><div class="l"><div class="t">语音输入</div><div class="s num">SenseVoice · 230 MB</div></div><div class="r"><button class="ui-btn ui-btn--secondary ui-btn--sm"><i data-i="download" class="s14"></i>下载</button></div></div>
+            <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="square-terminal" class="s14"></i></span><div class="l"><div class="t">命令行工具</div><div class="s num">codepuppy 0.3.0 → 0.3.1</div></div><div class="r"><span class="ui-status warning"><i class="d"></i>可更新</span><button class="ui-btn ui-btn--secondary ui-btn--sm">更新</button></div></div>
+<div class="sr-row"><span class="ui-logo sm quiet"><i data-i="server" class="s14"></i></span><div class="l"><div class="t">Windows 子系统（WSL）</div><div class="s">仅在 Windows 上可用</div></div><div class="r"><span class="ui-badge outline">这台电脑不适用</span></div></div>
+          </div>
+          <div class="sg-title">版本</div>
+          <div class="sg">
+            <div class="sr-row"><dl class="ui-kvlist" style="flex:1"><dt>Code Puppy</dt><dd class="num">0.3.1 · 正式版</dd><dt>构建</dt><dd class="num">2026.12.03 · macOS arm64</dd><dt>内核</dt><dd class="num">2.2.6</dd></dl><div class="r" style="align-self:flex-start"><button class="ui-btn ui-btn--ghost ui-btn--sm"><i data-i="copy" class="s14"></i>复制</button></div></div>
+          </div>
+        </div></div></div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══════════ 11 · ⌘K 命令面板 ═══════════ -->
+  <section class="fx-sec" id="command-palette">
+    <h2>⌘K · 统一搜索与命令 <code>#command-palette</code></h2>
+    <p class="fx-note">一个入口同时搜对话、项目文件、已装扩展、设置项与快捷操作；结果分组，右侧给出回车后会发生什么。</p>
+
+    <div class="fx-frame" data-shot="command-palette">
+      <div class="fr" data-mode="chat" data-active="季度经营分析报告" data-title="codepuppy|季度经营分析报告">
+        <div class="box">
+          <div class="main">
+            <div class="tlv">
+              <div class="tlv-in">
+                <div class="msg-user">根据附件的季度经营数据，写一份经营分析报告。</div>
+                <div class="msg-ai">
+                  <span class="ui-step-h"><i data-i="chevron-right" class="s14"></i>已处理 <span class="num">9</span> 步 · <span class="num">2 分 06 秒</span></span>
+                  <p style="margin-top:8px">报告已生成，共 6 页：营收与毛利、地区拆分、退款风险和下季度建议。第三季度营收 1.24 亿元，同比增长 18.6%，毛利率回升到 41.3%。</p>
+                </div>
+              </div>
+              <div class="tlv-fade"></div>
+            </div>
+            <div class="dock"><div class="dock-in">
+              <div class="ui-composer"><div class="in">继续追问</div><div class="row"><button class="cbtn icon" aria-label="添加"><i data-i="plus"></i></button><button class="cbtn"><i data-b="anthropic" class="s14"></i>Claude Opus 5.5<i data-i="chevron-down" class="s12 chev"></i></button><span class="grow"></span><button class="send" aria-label="发送"><i data-i="arrow-up" class="s14"></i></button></div></div>
+            </div></div>
+          </div>
+        </div>
+        <div class="ui-scrim" style="align-items:flex-start;padding-top:96px">
+          <div class="ui-cmdk">
+            <div class="ui-cmdk-in"><i data-i="search" class="s18 muted"></i><span class="q">用量</span><span class="ui-inline-edit" style="margin:0;padding:0;height:auto"><span class="caret"></span></span><span class="grow"></span><span class="ui-kbd">esc</span></div>
+            <div class="ui-cmdk-body">
+              <div class="ui-cmdk-g">设置</div>
+              <div class="ui-cmdk-i is-active"><i data-i="gauge" class="s16"></i><span>账户与<mark>用量</mark></span><span class="sub">设置 › 账户</span><span class="end"><span class="ui-kbd">⏎</span></span></div>
+              <div class="ui-cmdk-g">对话</div>
+              <div class="ui-cmdk-i"><i data-i="message" class="s16"></i><span>统计 11 月的模型<mark>用量</mark></span><span class="sub">codepuppy</span><span class="end">3 天前</span></div>
+              <div class="ui-cmdk-i"><i data-i="message" class="s16"></i><span>云端任务<mark>用量</mark>突增排查</span><span class="sub">alpha-platform</span><span class="end">11-26</span></div>
+              <div class="ui-cmdk-g">项目文件</div>
+              <div class="ui-cmdk-i"><i data-b="excel" class="s16"></i><span><mark>用量</mark>月报-2026-11.xlsx</span><span class="sub">codepuppy/reports</span><span class="end">在右栏预览</span></div>
+              <div class="ui-cmdk-g">扩展</div>
+              <div class="ui-cmdk-i"><span class="ui-monogram">用</span><span><mark>用量</mark>分析师</span><span class="sub">你创建的助手</span><span class="end">助手</span></div>
+              <div class="ui-cmdk-g">快捷操作</div>
+              <div class="ui-cmdk-i"><i data-i="wallet" class="s16"></i><span>查看本月账单</span><span class="end"></span></div>
+              <div class="ui-cmdk-i"><i data-i="download" class="s16"></i><span>导出<mark>用量</mark>明细</span><span class="end"></span></div>
+            </div>
+            <div class="ui-cmdk-f"><span><span class="ui-kbds"><span class="ui-kbd">↑</span><span class="ui-kbd">↓</span></span>选择</span><span><span class="ui-kbd">⏎</span>打开</span><span style="margin-left:auto"><span class="ui-kbd">esc</span>关闭</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+<script src="frames.js"></script>
+</body>
+</html>

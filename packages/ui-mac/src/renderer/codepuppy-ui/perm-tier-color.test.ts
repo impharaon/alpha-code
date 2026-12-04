@@ -81,7 +81,7 @@ describe("#1550 AC1 permission tier colors", () => {
   })
 
   test("each tier token is a measurable color in every theme block, distinct per tier, never the warning amber", async () => {
-    const tokens = rules(await Bun.file(join(dir, "tokens.css")).text())
+    const tokens = rules(await Bun.file(join(dir, "../design-system/tokens.css")).text())
     const block = (selector: string) => {
       const values = new Map<string, string>()
       for (const rule of tokens.filter((r) => r.selectors.length === 1 && r.selectors[0] === selector))

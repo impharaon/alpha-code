@@ -1,0 +1,143 @@
+// ComposerSurface(输入区外框 + 发送/停止)、AttachmentChip(上传进度环)、QueuedInputsBar(排队输入)、ComposerTray。
+// 输入框本身(富文本、@ 与 / 弹窗)由会话功能提供,放进 children。
+import { For, Show, type JSX } from "solid-js"
+import { BrandIcon, Icon, type BrandName, type IconName } from "../icons"
+import { IconButton } from "../primitives/button"
+
+export type SendState = "idle" | "ready" | "stop"
+
+export function ComposerSurface(props: {
+  children: JSX.Element
+  chips?: JSX.Element
+  /** 左下角控件(附件、模型、权限档位等)。 */
+  toolbar?: JSX.Element
+  sendState: SendState
+  onSend: () => void
+  onStop: () => void
+  /** 停靠在输入框上方的排队栏;下方的托盘。 */
+  queue?: JSX.Element
+  tray?: JSX.Element
+}) {
+  return (
+    <div class="ui-composer-stack">
+      {props.queue}
+      <div class="ui-composer">
+        <Show when={props.chips}>
+          <div class="chips">{props.chips}</div>
+        </Show>
+        <div class="in has">{props.children}</div>
+        <div class="row">
+          {props.toolbar}
+          <span class="grow" />
+          <Show
+            when={props.sendState === "stop"}
+            fallback={
+              <button
+                type="button"
+                class={["send", props.sendState === "ready" ? "is-ready" : ""].filter(Boolean).join(" ")}
+                aria-label="发送"
+                aria-keyshortcuts="Enter"
+                aria-disabled={props.sendState === "ready" ? undefined : "true"}
+                onClick={() => props.sendState === "ready" && props.onSend()}
+              >
+                <Icon name="arrow-up" size={16} />
+              </button>
+            }
+          >
+            <button type="button" class="send is-stop" aria-label="停止" onClick={() => props.onStop()}>
+              <Icon name="square" size={12} />
+            </button>
+          </Show>
+        </div>
+      </div>
+      {props.tray}
+    </div>
+  )
+}
+
+/** 附件:上传中显示进度环(progress 0..1),完成后显示大小。不限制大小。 */
+export function AttachmentChip(props: { name: string; size?: string; progress?: number; icon?: IconName; brand?: BrandName; thumb?: string; onRemove?: () => void }) {
+  const uploading = () => props.progress !== undefined && props.progress < 1
+  return (
+    <span class={["ui-chip", uploading() ? "is-up" : ""].filter(Boolean).join(" ")}>
+      <Show
+        when={props.thumb}
+        fallback={<Show when={props.brand} fallback={<Icon name={props.icon ?? "file"} size={14} />}>{(brand) => <BrandIcon name={brand()} size={16} />}</Show>}
+      >
+        {(src) => <img class="thumb" src={src()} alt="" />}
+      </Show>
+      <span class="ui-ellipsis">{props.name}</span>
+      <Show when={uploading()} fallback={<Show when={props.size}><span class="sz">{props.size}</span></Show>}>
+        <UploadRing progress={props.progress ?? 0} />
+      </Show>
+      <Show when={props.onRemove}>
+        {(remove) => (
+          <button type="button" class="x" aria-label={`移除 ${props.name}`} onClick={() => remove()()}>
+            <Icon name="x" size={12} />
+          </button>
+        )}
+      </Show>
+    </span>
+  )
+}
+
+function UploadRing(props: { progress: number }) {
+  const r = 5.5
+  const length = 2 * Math.PI * r
+  const ratio = () => Math.min(Math.max(props.progress, 0), 1)
+  return (
+    <svg class="ring" viewBox="0 0 14 14" role="progressbar" aria-label="上传中" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(ratio() * 100)}>
+      <circle cx="7" cy="7" r={r} fill="none" stroke="var(--a-border)" stroke-width="2" />
+      <circle cx="7" cy="7" r={r} fill="none" stroke="var(--a-text-secondary)" stroke-width="2" stroke-linecap="round" stroke-dasharray={`${length * ratio()} ${length}`} transform="rotate(-90 7 7)" />
+    </svg>
+  )
+}
+
+export type QueuedInput = { id: string; text: string }
+
+/** 排队的后续输入:可立即插入、编辑、移除或全部清空。 */
+export function QueuedInputsBar(props: {
+  items: ReadonlyArray<QueuedInput>
+  onInsertNow: (id: string) => void
+  onEdit: (id: string) => void
+  onRemove: (id: string) => void
+  onClear: () => void
+}) {
+  return (
+    <Show when={props.items.length > 0}>
+      <section class="ui-queue" aria-label="排队的输入">
+        <div class="ui-queue-h">
+          <Icon name="list-tree" size={12} />
+          <span>
+            排队 <span class="num">{props.items.length}</span> 条,当前回复结束后依次发送
+          </span>
+          <span class="acts">
+            <IconButton icon="trash" label="全部清空" size="xs" onClick={() => props.onClear()} />
+          </span>
+        </div>
+        <ol class="ui-queue-list">
+          <For each={props.items}>
+            {(item, i) => (
+              <li class="ui-queue-i">
+                <span class="no" aria-hidden="true">
+                  {i() + 1}
+                </span>
+                <span class="grow ui-ellipsis">{item.text}</span>
+                <span class="hov">
+                  <IconButton icon="send" label="立即插入" size="xs" onClick={() => props.onInsertNow(item.id)} />
+                  <IconButton icon="pencil" label="编辑" size="xs" onClick={() => props.onEdit(item.id)} />
+                  <IconButton icon="x" label="移除" size="xs" onClick={() => props.onRemove(item.id)} />
+                </span>
+              </li>
+            )}
+          </For>
+        </ol>
+      </section>
+    </Show>
+  )
+}
+
+/** 输入框下方的托盘(工作目录、分支、上下文用量等次要控件)。 */
+export function ComposerTray(props: { children: JSX.Element }) {
+  return <div class="ui-tray">{props.children}</div>
+}

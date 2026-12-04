@@ -1,11 +1,15 @@
 ---
 id: ADR-016
 title: 前端全面接管 —— alpha 自有组件重建整个前端,复用 opencode 重型引擎,放弃前端升级隔离北极星
-status: accepted
+status: superseded
 date: 2026-06-24
 supersedes: ADR-003
 related: ADR-005, ADR-007, ADR-008, ADR-015
+superseded_by: ADR-056
 ---
+
+> **2026-12-04 取代/修订**：[ADR-056](ADR-056-frontend-sovereignty-and-module-graph.md)。整体替代。自有前端方向继续成立；借用 AppInterface/provider 与重型组件换肤的实施路径改为先迁自有运行时再卸壳。 accepted 记录架构决定，不表示生产已实现；旧正文保留供追溯。
+
 
 ## 背景
 ADR-003 选了 B+A(复用 opencode `AppInterface` + token 换肤 + 自有组件按需替换),刻意**不**重写前端,以守 ADR-005 的北极星(升级隔离 / 薄定制层 / 白嫖上游 UI 升级)。但实际使用中,opencode 前端的展示/交互「非常粗糙」,token+CSS 换肤只能改外观、改不动布局与信息架构;上游弹窗/页面布局无法重排(重排=改 `pages/*`=破北极星)。用户(2026-06-24)明确决策:**全面重构整个前端,用自有组件,不再用「原来的 token + CSS」换肤,可以破北极星**;在 opencode 后端不变的前提下,**整个前端 UX/UI 由 alpha 接管 + 经后端接口(SDK)取数**。并补充:连复用的重型组件也要做视觉优化,**与 opencode 前端「断链」,后续 alpha 完全接管前端**。
@@ -29,7 +33,7 @@ ADR-003 选了 B+A(复用 opencode `AppInterface` + token 换肤 + 自有组件�
 ## 修订(2026-07-12,ADR-027 —— 接管接缝升级:typed surface seam 成为正式通道)
 
 §4 的 Strategy A(route-aware children / Portal 叠加)只能把 alpha 屏幕**叠在**上游页面之上,
-双页面生命周期无法证明 upstream 叶页面无隐藏副作用。[[ADR-027]](经 [[ADR-029]] L3 通道)
+双页面生命周期无法证明 upstream 叶页面无隐藏副作用。[ADR-027](ADR-027-alpha-product-kernel.md)（经 [[ADR-029]] L3 通道）
 在冻结的 `AppInterface` 上开出**中性 typed surface seam**(`home`/`newSession`/`session`
 三个窄叶 override,保留全部既有 Provider 包装):
 

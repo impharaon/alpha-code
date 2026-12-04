@@ -4,19 +4,35 @@ kind: design
 status: active
 owners:
   - alpha-code product and design maintainers
-last_reviewed: 2026-07-21
+last_reviewed: 2026-12-04
 review_after: 2027-01-16
 ---
 
 # Design tokens
 
-Every token is a CSS custom property named `--a-<category>-<role>`, defined in
-[`tokens.css`](../../../packages/ui-mac/src/renderer/codepuppy-ui/tokens.css) — the
-source of truth. This is the index; colors are detailed in [`color.md`](color.md).
+Every token is a CSS custom property named `--a-<category>-<role>`, declared in
+exactly one file:
+[`design-system/tokens.css`](../../../packages/ui-mac/src/renderer/design-system/tokens.css)
+(ADR-057 决定 1). `codepuppy-ui/tokens.css` only `@import`s it. This page is the
+index; colors are detailed in [`color.md`](color.md).
 
-**Rule:** codepuppy-ui components style with `var(--a-*)` only. A value that isn't a
-token yet gets **added to `tokens.css`** (in all of `:root`, the dark block, and
-the `prefers-color-scheme` block if color) — never inlined at the call site.
+The file has two layers while the shell is being replaced (DESIGN-desktop-ux-standardization §4.5):
+
+- **Transitional layer** on `:root` (light, `data-color-scheme="dark"`, follow-OS) —
+  the values today's `codepuppy-ui/` surfaces and their contrast ratchets use. The
+  tables below describe this layer. Slice 3A deletes it when the new shell mounts
+  `.ui-root` at the app root.
+- **V2 layer** on `.ui-root` (same three blocks) — the values approved with the
+  [2026-12-04 UX V2 samples](../2026-12-04-ux-v2-samples/tokens.css) (owner U-05).
+  Design-system components and every new surface sit inside `.ui-root`. See
+  [V2 layer](#v2-layer-2026-12-04) below.
+
+**Rule:** components style with `var(--a-*)` only. A value that isn't a token yet
+gets **added to `design-system/tokens.css`** in the layer that uses it (all three
+theme blocks if it is a color) — never inlined at the call site. Declaring `--a-*`
+anywhere else, or writing a color literal in component CSS or inline styles, is
+rejected by the frontend design-system gate (`scripts/assert-frontend-design-system.ts`,
+local gate `[6/14]`).
 
 | Category | Tokens | Scale / notes |
 | --- | --- | --- |
@@ -47,24 +63,34 @@ pairing, these are the missing two.
 | `--a-warning-on-subtle` | `#92400e` | `#fbbf24` (= `--a-warning`) | text on `--a-warning-subtle`: 「高风险」 risk tag, capability 「新增」 | 6.24:1 / 7.90:1 |
 | `--a-success-on-subtle` | `#166534` (= `--a-perm-readonly`) | `#4ade80` (= `--a-success`) | text on `--a-success-subtle`: 「低风险」 risk tag, capability 「将收回」 | 6.24:1 / 7.66:1 |
 
-## Pending — proposed by the 2026-10-30 drafts (not yet in `tokens.css`)
+## Media overlay tokens (in `tokens.css`)
 
-Two values the image card and attachment drafts need that no token covers yet.
-They become real tokens only when those drafts are approved and the
-implementation adds them to `tokens.css`; until then this table is the single
-place they are named, and the drafts reference these names.
-
-| Token | Value (light and dark alike) | Use | Contrast |
-| --- | --- | --- | --- |
-| `--a-media-scrim` | `rgba(15,17,21,.62)` | the translucent backing behind a label or icon laid **over an image** (「查看大图」 hover chip, attachment route badge, 「+N」 overflow tile) | — |
-| `--a-text-on-media` | `#ffffff` | text and icons on `--a-media-scrim` | 5.33:1 even when the image underneath is pure white |
-
-Drafts: [`2026-10-30-req236-image-card/`](../2026-10-30-req236-image-card/frame.html),
+`--a-media-scrim` (the translucent backing behind a label or icon laid **over an
+image**: 「查看大图」 hover chip, attachment route badge, 「+N」 overflow tile) and
+`--a-text-on-media` (text and icons on it) were proposed by the 2026-10-30 drafts
+and now live in both layers of `tokens.css`. Drafts:
+[`2026-10-30-req236-image-card/`](../2026-10-30-req236-image-card/frame.html),
 [`2026-10-30-req236-attachments/`](../2026-10-30-req236-attachments/frame.html).
+
+## V2 layer (2026-12-04)
+
+Approved with the UX V2 samples; values are in the `.ui-root` blocks of
+`design-system/tokens.css` and rendered in
+[`gallery.html`](../2026-12-04-ux-v2-samples/gallery.html). New families and the
+geometry the shell depends on:
+
+| Family | Tokens | Notes |
+| --- | --- | --- |
+| **Shell geometry** | `--a-rail-w`, `--a-sidebar-w`, `--a-topbar-h`, `--a-frame-gap`, `--a-rightrail-*` | `48px` rail, `248px` sidebar, `44px` top bar, `4px` frame gap |
+| **Surfaces** | `--a-bg-*`, `--a-surface*`, `--a-paper*`, `--a-primary*`, `--a-on-*` | ink primary (no indigo accent fill); paper tones for documents |
+| **Charts** | `--a-chart-1 … 6`, `--a-chart-grid` | the only colors a chart may use; series cycle 1→6 |
+| **Code and diff** | `--a-code-*`, `--a-syntax-*`, `--a-diff-*` | five syntax classes; added / removed line tints |
+| **Terminal and media** | `--a-term-*`, `--a-media-*` | dark stage in both themes |
+| **Focus and overlays** | `--a-focus`, `--a-tooltip-*`, `--a-overlay-*`, `--a-z-*` | `--a-focus` is the single focus ring |
 
 ## Theming
 
 Dark is keyed off `document.documentElement.dataset.colorScheme`
-(`data-color-scheme`), set by `@opencode-ai/ui`'s theme context — so codepuppy-ui
-follows the app's light/dark toggle. `prefers-color-scheme` applies only when the
-app hasn't pinned a scheme. Do not add a parallel dark mechanism.
+(`data-color-scheme`) for both layers, so the V2 layer follows the same light/dark
+toggle as the transitional one. `prefers-color-scheme` applies only when the app
+hasn't pinned a scheme. Do not add a parallel dark mechanism.

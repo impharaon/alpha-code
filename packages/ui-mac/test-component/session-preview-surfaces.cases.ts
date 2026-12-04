@@ -1,0 +1,325 @@
+// 会话三块界面的真组件用例(spec AC-05～AC-09、AC-14):时间线富块、右栏唯一预览、输入框上方的停靠区。
+// 用 babel-preset-solid 编译真实组件,在 happy-dom 里挂载,只断言用户看得到、读屏读得到、点得到的结果。
+// 独立进程运行(mock.module("solid-js") 会污染同进程其它文件),宿主见 src/renderer/subprocess-cases.test.ts。
+//
+// 反向验证(实测):把注册表里「内容没变的岛不重挂」的身份比较去掉,或让岛的 hash 带上围栏后面并进来的空行
+// (markdown-stream 修复前的样子)⇒「流式追加不重挂」那条转红;坏格式时把原文也收起来 ⇒「坏格式」那条转红;
+// 预览历史打开新来源时不截掉前进段 ⇒「三个常驻页签……前后可翻」那条转红;关闭预览时先移页签再切页 ⇒ 同一条转红。
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import { transformAsync } from "@babel/core"
+import presetTypescript from "@babel/preset-typescript"
+import { GlobalRegistrator } from "@happy-dom/global-registrator"
+import presetSolid from "babel-preset-solid"
+
+GlobalRegistrator.register()
+const solid = await import("solid-js/dist/solid.js")
+mock.module("solid-js", () => solid)
+const solidWeb = await import("solid-js/web/dist/web.js")
+mock.module("solid-js/web", () => solidWeb)
+const solidStore = await import("solid-js/store/dist/store.js")
+mock.module("solid-js/store", () => solidStore)
+const { createSignal } = solid
+const { render } = solidWeb
+
+Bun.plugin({
+  name: "session-preview-surfaces-tests",
+  setup(builder) {
+    builder.onLoad({ filter: /packages\/ui-mac\/src\/.*\.tsx$/ }, async (args) => {
+      const transformed = await transformAsync(await Bun.file(args.path).text(), {
+        filename: args.path,
+        presets: [
+          [presetSolid, { generate: "dom", hydratable: false }],
+          [presetTypescript, { allExtensions: true, isTSX: true, onlyRemoveTypeImports: true }],
+        ],
+        sourceMaps: "inline",
+      })
+      return { contents: transformed?.code ?? "", loader: "js" }
+    })
+  },
+})
+
+// 预览里只会碰到的 IPC:工作区文件读不到(断言的是预览位置与历史,不是查看器本身)。
+;(window as unknown as { api: unknown }).api = {
+  workspaceFile: {
+    openRead: async () => ({ ok: false, code: "not-found" }),
+    readChunk: async () => ({ ok: false, code: "not-found" }),
+    closeRead: async () => {},
+    openExternal: async () => ({ ok: true }),
+    reveal: async () => ({ ok: true }),
+    saveCopy: async () => ({ ok: true }),
+    stat: async () => [],
+  },
+  railPreview: { open: async () => ({ ok: false, code: "not-found" }), close: async () => ({ ok: true }), status: async () => ({ ok: false, reason: "x" }), onClosed: () => () => {} },
+  nativeView: { place: async () => ({ ok: true }) },
+  openLink: () => {},
+}
+
+const timeline = await import("../src/renderer/features/timeline/index")
+const preview = await import("../src/renderer/features/preview/index")
+const dock = await import("../src/renderer/features/session-dock/index")
+type PreviewSource = import("../src/renderer/features/preview/preview-history").PreviewSource
+
+let host: HTMLDivElement
+let dispose: (() => void) | undefined
+const flush = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
+const mount = (view: () => unknown) => {
+  dispose = render(view as () => Element, host)
+}
+const text = (node: Element | null | undefined) => node?.textContent?.replace(/\s+/g, " ").trim() ?? ""
+const click = (node: Element | null | undefined) => (node as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+const byText = (selector: string, label: string) => [...host.querySelectorAll(selector)].find((node) => text(node) === label)
+const byLabel = (label: string) => host.querySelector(`[aria-label='${label}']`)
+
+beforeEach(() => {
+  host = document.createElement("div")
+  document.body.appendChild(host)
+})
+afterEach(() => {
+  dispose?.()
+  dispose = undefined
+  host.remove()
+  document.body.innerHTML = ""
+})
+
+const CHART = '```chart\n{"type":"bar","title":"各地区毛利率","labels":["7 月","8 月"],"series":[{"name":"华东","values":[39.6,38.9]}],"unit":"%"}\n```'
+const TABLE = '```datatable\n{"columns":[{"key":"region","label":"地区"},{"key":"rev","label":"营收","align":"right"}],"rows":[{"region":"华东","rev":4836},{"region":"西南","rev":1848},{"region":"华南","rev":3112}]}\n```'
+const CALLOUT = "```callout warning 9 月退款率升到 3.8%\n集中在**两款新品**。\n```"
+const MATH = "```math\n\\Delta m = \\sum_i w_i m_i\n```"
+const owner = { workspace: { serverKey: "local", directory: "/p" }, sessionID: "s1", messageID: "m1" }
+
+describe("时间线富块(AC-08)", () => {
+  test("图表、数据表、提示、公式都在回答里直接可读;行内公式也排好", () => {
+    mount(() => timeline.RichMarkdown({ text: ["毛利率 $m = (R - C) / R$。", CHART, TABLE, CALLOUT, MATH].join("\n\n") }))
+    expect(host.querySelectorAll("[data-rich-state='ready']").length).toBe(4)
+    expect(host.querySelector("svg[role='img']")?.getAttribute("aria-label")).toBe("各地区毛利率")
+    expect(host.querySelector("table")).not.toBeNull()
+    expect(text(host.querySelector(".ui-callout.warning"))).toBe("9 月退款率升到 3.8%集中在两款新品。")
+    expect(host.querySelector(".ui-math-block .katex")).not.toBeNull()
+    expect(host.querySelector(".md-block .ui-math[data-math='inline'] .katex")).not.toBeNull()
+    // 渲染成功的岛把兜底原文收起来
+    expect((host.querySelector("[data-rich-state='ready'] > pre.md-code") as HTMLElement).hidden).toBe(true)
+  })
+
+  test("坏格式只影响那一块:原文保持可见并说明原因,前后的回答照常显示", () => {
+    mount(() => timeline.RichMarkdown({ text: ["前面一段。", "```chart\n{not json\n```", "```mermaid\ngraph TD; A-->B\n```", "后面一段。"].join("\n\n") }))
+    const broken = [...host.querySelectorAll("[data-rich-state='error']")] as HTMLElement[]
+    expect(broken.length).toBe(2)
+    expect((broken[0]!.querySelector("pre.md-code") as HTMLElement).hidden).toBe(false)
+    expect(text(broken[0])).toContain("{not json")
+    expect(text(broken[0])).toContain("不是合法的 JSON")
+    expect(text(broken[1])).toContain("graph TD; A-->B")
+    expect(text(broken[1])).toContain(timeline.MERMAID_UNAVAILABLE)
+    expect(text(host)).toContain("前面一段。")
+    expect(text(host)).toContain("后面一段。")
+  })
+
+  test("流式追加时内容没变的岛不重挂;岛的内容变了就换成新的一份", () => {
+    const [value, setValue] = createSignal(`开头\n\n${CHART}`)
+    mount(() => timeline.RichMarkdown({ get text() { return value() }, streaming: true }))
+    const island = host.querySelector(".rich-island")
+    expect(island).not.toBeNull()
+    setValue(`开头\n\n${CHART}\n\n接着写的一段`)
+    expect(host.querySelector(".rich-island")).toBe(island)
+    expect(text(host)).toContain("接着写的一段")
+    setValue(`开头\n\n${CHART.replace("38.9", "41.2")}\n\n接着写的一段`)
+    expect(host.querySelectorAll(".rich-island").length).toBe(1)
+    expect(host.querySelector(".rich-island")).not.toBe(island)
+  })
+
+  test("数据表可排序、可导出 CSV、可展开到预览(快照带来源)", () => {
+    const exported: string[] = []
+    const expanded: unknown[] = []
+    mount(() =>
+      timeline.RichMarkdown({
+        text: TABLE,
+        owner: () => owner,
+        onExpand: (snapshot: unknown) => void expanded.push(snapshot),
+        onExportCsv: (content: string) => void exported.push(content),
+      }),
+    )
+    const cells = () => [...host.querySelectorAll("tbody tr td:first-child")].map((node) => text(node))
+    expect(cells()).toEqual(["华东", "西南", "华南"])
+    click(byText("th .ui-th-btn", "营收"))
+    expect(cells()).toEqual(["西南", "华南", "华东"])
+    expect(host.querySelector("th.is-sorted")?.getAttribute("aria-sort")).toBe("ascending")
+    click(byLabel("导出 CSV"))
+    expect(exported[0]).toContain("地区,营收")
+    click(byLabel("在预览中打开"))
+    expect(expanded).toEqual([{ kind: "RichBlockSnapshot", ...owner, blockKey: "b0", contentHash: expect.any(String), markdown: expect.stringContaining('"columns"') }])
+  })
+
+  test("记住的高度在重新挂载时先占位,读者正在看的位置不跳", () => {
+    const heights = timeline.createHeightCache()
+    mount(() => timeline.RichMarkdown({ text: CHART, heights, layoutKey: () => "w20" }))
+    const island = host.querySelector("[data-island]") as HTMLElement
+    const hash = island.dataset.island!.split(":")[1]!
+    dispose?.()
+    heights.set({ contentHash: hash, layoutKey: "w20" }, 321)
+    mount(() => timeline.RichMarkdown({ text: CHART, heights, layoutKey: () => "w20" }))
+    expect((host.querySelector("[data-island]") as HTMLElement).style.minHeight).toBe("321px")
+  })
+
+  test("[mm:ss] 成为跳转点,点了跳到对应秒数;代码里的不算", () => {
+    const seeks: number[] = []
+    mount(() => timeline.RichMarkdown({ text: "讲到报价在 [03:12],结论在 [1:02:03]。命令 `[00:10]` 不跳。", onSeekMedia: (seconds: number) => void seeks.push(seconds) }))
+    const links = [...host.querySelectorAll("a[data-seek]")]
+    expect(links.map((link) => link.getAttribute("aria-label"))).toEqual(["跳到 3:12", "跳到 1:02:03"])
+    click(links[0])
+    expect(seeks).toEqual([192])
+    expect(host.querySelector("code a[data-seek]")).toBeNull()
+  })
+})
+
+const ws = { serverKey: "local", directory: "/p" }
+const snapshot = (kind: string, body: string): PreviewSource => ({ kind: "RichBlockSnapshot", workspace: ws, sessionID: "s1", messageID: "m1", blockKey: kind, contentHash: kind, markdown: `\`\`\`${kind}\n${body}\n\`\`\`\n` })
+
+describe("右栏唯一预览(AC-05)", () => {
+  test("三个常驻页签;打开内容才出现一个预览页签,继续打开就地替换,前后可翻,关闭后回到文件", async () => {
+    const store = preview.createPreviewStore()
+    mount(() =>
+      preview.SessionRightRail({
+        store,
+        review: () => "审查正文",
+        terminal: () => "终端正文",
+        files: { workspace: ws, sessionID: "s1", listDir: async () => [] },
+      }),
+    )
+    const tabs = () => [...host.querySelectorAll("[role='tab']")].map((tab) => text(tab))
+    expect(tabs()).toEqual(["审查", "文件", "终端"])
+    store.open(snapshot("chart", '{"type":"bar","labels":["a"],"series":[{"name":"x","values":[1]}]}'))
+    await flush()
+    expect(tabs()).toEqual(["审查", "文件", "终端", "图表"])
+    expect(host.querySelector("[role='tabpanel'] svg[role='img']")).not.toBeNull()
+    store.open(snapshot("callout", "注意"))
+    await flush()
+    expect(tabs()).toEqual(["审查", "文件", "终端", "提示"])
+    click(byLabel("上一个预览"))
+    await flush()
+    expect(tabs().at(-1)).toBe("图表")
+    store.open(snapshot("math", "x^2"))
+    await flush()
+    expect(store.history().entries.length).toBe(2)
+    expect(byLabel("下一个预览")?.getAttribute("aria-disabled")).toBe("true")
+    click(byLabel("关闭 公式"))
+    await flush()
+    expect(tabs()).toEqual(["审查", "文件", "终端"])
+    expect(store.tab()).toBe("files")
+  })
+
+  test("文件页签:全部 = 工作区逐层浏览,点文件在预览位置打开;本次产出是另一个视图", async () => {
+    const store = preview.createPreviewStore()
+    const listed: string[] = []
+    const listDir = async (sub: string) => {
+      listed.push(sub)
+      return sub === ""
+        ? [
+            { name: "README.md", path: "README.md", absolute: "/p/README.md", type: "file" as const, ignored: false },
+            { name: "docs", path: "docs", absolute: "/p/docs", type: "directory" as const, ignored: false },
+            { name: "node_modules", path: "node_modules", absolute: "/p/node_modules", type: "directory" as const, ignored: true },
+          ]
+        : [{ name: "a.md", path: "docs/a.md", absolute: "/p/docs/a.md", type: "file" as const, ignored: false }]
+    }
+    mount(() => preview.FilesPanel({ workspace: ws, sessionID: "s1", listDir, onOpen: store.open }))
+    await flush()
+    const rows = () => [...host.querySelectorAll("[role='list'] .ui-dir .nm")].map((node) => text(node))
+    expect(rows()).toEqual(["docs", "README.md"])
+    click(byLabel("docs"))
+    await flush()
+    expect(listed).toEqual(["", "docs"])
+    expect(rows()).toEqual(["a.md"])
+    click(byLabel("a.md"))
+    expect(store.history().entries).toEqual([{ kind: "WorkspaceFile", workspace: ws, relPath: "docs/a.md" }])
+    expect([...host.querySelectorAll("[role='radio'], .ui-seg-item")].map((node) => text(node))).toEqual(["全部", "本次产出"])
+  })
+
+  test("云产物下载卡:进度可取消,校验未通过可重试,未校验不会显示成已校验", () => {
+    const [phase, setPhase] = createSignal<import("../src/renderer/features/preview/artifact-delivery").DeliveryPhase>({ status: "idle" })
+    const calls: string[] = []
+    mount(() => preview.DeliveryCard({ get phase() { return phase() }, size: 2048, onStart: () => calls.push("start"), onCancel: () => calls.push("cancel") }))
+    click(byText("button", "下载并打开"))
+    setPhase({ status: "downloading", bytes: 1024, total: 2048, percent: 50 })
+    expect(text(host)).toContain("正在下载")
+    click(byText("button", "取消"))
+    setPhase({ status: "failed", stage: "verify", message: "文件内容与记录的校验值不一致" })
+    expect(text(host.querySelector("[role='alert']"))).toContain("校验未通过")
+    click(byText("button", "重试"))
+    setPhase({ status: "ready", verification: "unverified" })
+    expect(text(host)).toContain("已下载,未校验")
+    expect(text(host)).not.toContain("已下载并校验")
+    expect(calls).toEqual(["start", "cancel", "start"])
+  })
+})
+
+describe("输入框上方的停靠区(AC-14)", () => {
+  const request = (id: string) => ({
+    id,
+    sessionID: "s1",
+    fingerprint: "f",
+    subject: { kind: "agent" as const, id: "build" },
+    action: "bash",
+    resources: ["pip install python-docx==1.1.2"],
+    scope: { kind: "session" as const, sessionID: "s1" },
+    expiresAt: null,
+    save: ["pip install *"],
+  })
+
+  test("普通审批停靠在输入框上方、不拦住阅读;只有明确同意的事项才弹阻断式对话框", async () => {
+    const decided: string[] = []
+    const [consent, setConsent] = createSignal<unknown>()
+    mount(() =>
+      dock.SessionDock({
+        approvals: [request("p1"), request("p2")],
+        onApprovalDecide: (r: { id: string }, decision: string) => void decided.push(`${r.id}:${decision}`),
+        get consent() {
+          return consent() as never
+        },
+      }),
+    )
+    const cards = [...host.querySelectorAll(".ui-approval")]
+    expect(cards.length).toBe(2)
+    expect(text(cards[0])).toContain("运行这条命令?")
+    expect(text(cards[0])).toContain("1 / 2")
+    expect(text(cards[0])).toContain("pip install python-docx==1.1.2")
+    expect(document.querySelector("[role='alertdialog'], [role='dialog']")).toBeNull()
+    click([...cards[0]!.querySelectorAll("button")].find((b) => text(b) === "允许"))
+    click([...cards[1]!.querySelectorAll("button")].find((b) => text(b) === "本次会话都允许"))
+    await flush()
+    expect(decided).toEqual(["p1:once", "p2:session"])
+    setConsent({ title: "允许上传这些文件?", items: [{ label: "季度经营数据.xlsx", risk: "mid" }], onAllow: () => {}, onDeny: () => {} })
+    await flush()
+    expect(document.querySelector("[role='alertdialog']")).not.toBeNull()
+  })
+
+  test("连接器提问用表单作答(含多选);排队的后续输入可插入、移除", async () => {
+    const replies: unknown[] = []
+    const queued: string[] = []
+    mount(() =>
+      dock.SessionDock({
+        elicitations: [
+          {
+            id: "e1",
+            sessionID: "s1",
+            server: "GitHub",
+            title: "选择要关联的标签",
+            fields: [{ key: "labels", type: "multiselect", title: "标签", required: true, options: [{ value: "bug", label: "缺陷" }, { value: "ui", label: "界面" }] }],
+          },
+        ],
+        onElicitationReply: async (_r: unknown, reply: unknown) => void replies.push(reply),
+        queued: [{ id: "q1", text: "再查一下华南", delivery: "queue", created: 1 }],
+        onQueuedInsertNow: (id: string) => void queued.push(`now:${id}`),
+        onQueuedRemove: (id: string) => void queued.push(`rm:${id}`),
+      }),
+    )
+    expect(text(host)).toContain("由「GitHub」发起")
+    const boxes = [...host.querySelectorAll("input[type='checkbox']")] as HTMLInputElement[]
+    click(boxes[1])
+    boxes[1]!.dispatchEvent(new Event("change", { bubbles: true }))
+    host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    await flush()
+    expect(replies).toEqual([{ action: "accept", content: { labels: ["ui"] } }])
+    expect(text(host.querySelector(".ui-queue"))).toContain("再查一下华南")
+    click(byLabel("立即插入"))
+    click(byLabel("移除"))
+    expect(queued).toEqual(["now:q1", "rm:q1"])
+  })
+})

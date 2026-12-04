@@ -38,8 +38,9 @@ export function createPreviewStore(initial: { tab?: Exclude<RailTab, "preview"> 
     canForward: () => canGoForward(history()),
     /** 收起预览页签,回到文件页签。 */
     closePreview() {
-      setPreviewOpen(false)
+      // 先切走再移除页签:页签组件在当前值消失时会自行选第一个页签。
       if (tab() === "preview") setTab("files")
+      setPreviewOpen(false)
     },
     /** 回答里的 [mm:ss]:跳到当前预览中的音视频。 */
     seekMedia: (seconds: number) => media.seek(seconds),

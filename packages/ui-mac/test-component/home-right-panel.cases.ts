@@ -12,15 +12,12 @@ mock.module("solid-js/web", () => solidWeb)
 const solidStore = await import("solid-js/store/dist/store.js")
 mock.module("solid-js/store", () => solidStore)
 
-// 首页右栏没有会话:文件面板只认项目目录,终端 provider 按目录绑定。两个上游入口都在这里顶替成记录器。
-const listedDirectories: string[] = []
+// 首页右栏没有会话:文件面板只认项目目录(经真原生客户端读假引擎的 /api/fs/list),终端 channel 按目录铸。
 const terminalScopes: string[] = []
-const filesByDirectory: Record<string, Array<{ name: string; path: string; type: string; ignored: boolean }>> = {
-  "/work/alpha": [{ name: "alpha-only.ts", path: "alpha-only.ts", type: "file", ignored: false }],
-  "/work/beta": [{ name: "beta-only.ts", path: "beta-only.ts", type: "file", ignored: false }],
+const filesByDirectory: Record<string, Array<{ path: string; type: "file" | "directory" }>> = {
+  "/work/alpha": [{ path: "alpha-only.ts", type: "file" }],
+  "/work/beta": [{ path: "beta-only.ts", type: "file" }],
 }
-
-
 
 Bun.plugin({
   name: "home-right-panel-component-test",
@@ -39,12 +36,26 @@ Bun.plugin({
   },
 })
 
+// 终端宿主是窗口外壳的工作区终端;这里只记右栏为哪个目录铸 channel(生产函数的入参),不起 PTY。
+const terminalChannel = await import("../src/renderer/stores/terminal-channel")
+mock.module("../src/renderer/stores/terminal-channel", () => ({
+  ...terminalChannel,
+  useTerminalEngineChannel: (identity: { directory: string } | undefined) => {
+    if (identity) terminalScopes.push(identity.directory)
+    return undefined
+  },
+}))
+const { fakeEngine, fakeEngineServer, EngineProviders } = await import("./fake-engine.fixture")
 const { HomeRightPanel } = await import("../src/renderer/codepuppy-ui/home-right-panel")
 const rightPanel = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
 const disposers: Array<() => void> = []
 
+let engine = fakeEngine()
+const listedDirectories = () => engine.calls.filter((call) => call.path === "/api/fs/list").map((call) => call.query.get("location[directory]"))
+
 beforeEach(() => {
-  listedDirectories.splice(0)
+  engine = fakeEngine()
+  Object.assign(engine.state.files, filesByDirectory)
   terminalScopes.splice(0)
   rightPanel.setRightPanelOpen(false)
   localStorage.clear()
@@ -68,7 +79,13 @@ async function settle() {
 function mountHome(directory: () => string | undefined, serverKey: () => string | undefined = () => "sidecar") {
   const host = document.createElement("div")
   document.body.append(host)
-  disposers.push(solidWeb.render(() => solid.createComponent(HomeRightPanel, { directory, serverKey }), host))
+  const server = fakeEngineServer(engine)
+  disposers.push(
+    solidWeb.render(
+      () => solid.createComponent(EngineProviders, { server, get children() { return solid.createComponent(HomeRightPanel, { directory, serverKey }) } }),
+      host,
+    ),
+  )
   return host
 }
 
@@ -83,7 +100,7 @@ describe("desktop-ui-refresh BR-05 home right panel", () => {
     const host = mountHome(directory)
     await settle()
     expect(host.querySelector("[data-codepuppy-session-rail-host]")).toBeNull()
-    expect(listedDirectories).toEqual([])
+    expect(listedDirectories()).toEqual([])
     expect(terminalScopes).toEqual([])
 
     rightPanel.setRightPanelOpen(true)
@@ -91,7 +108,7 @@ describe("desktop-ui-refresh BR-05 home right panel", () => {
     expect(tabs(host)).toEqual(["文件", "终端"])
     expect(host.querySelector("[data-codepuppy-session-rail-tab='files']")!.classList.contains("a-swk-rail-tab--on")).toBe(true)
     // 文件树读的是当前项目目录,没有会话也能列出来。
-    expect(listedDirectories).toEqual(["/work/alpha"])
+    expect(listedDirectories()).toEqual(["/work/alpha"])
     expect(files(host)).toEqual(["alpha-only.ts"])
     // 终端 provider 按同一个项目目录绑定。
     expect(terminalScopes).toEqual(["/work/alpha"])

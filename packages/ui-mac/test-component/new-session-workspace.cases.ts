@@ -98,6 +98,38 @@ const server = {
 const [dockMessages, setDockMessages] = solid.createSignal<Array<{ role: "user" | "assistant"; agent: string; id?: string; parentID?: string; time?: { created: number } }> | undefined>([])
 const [dockHistoryLoading, setDockHistoryLoading] = solid.createSignal(false)
 const [dockHistoryMore, setDockHistoryMore] = solid.createSignal(false)
+// 叶从自有 stores 取页签、服务器与同步 store(#1911);三处都换成上面的可观测替身,其余导出照用生产实现。
+const tabsStore = await import("../src/renderer/stores/tabs")
+mock.module("../src/renderer/stores/tabs", () => ({
+  ...tabsStore,
+  useTabs: () => ({
+    all: () => tabs.store,
+    draft: () => draft(),
+    updateDraft: tabs.updateDraft,
+  }),
+}))
+const engineServerStore = await import("../src/renderer/stores/engine-server")
+mock.module("../src/renderer/stores/engine-server", () => ({ ...engineServerStore, useServer: () => server }))
+// 真 SessionComposerDock 也要在本 harness 挂得起来:它只从同步 store 读本会话的消息(「历史在途」= 还没有消息表),
+// 审批 / 提问 / MCP 输入 / 待办一律空,收件箱读不到(client 缺席 ⇒ 排队栏为空)。斜杠登记判据与它们无关。
+const engineSyncStore = await import("../src/renderer/stores/engine-sync")
+mock.module("../src/renderer/stores/engine-sync", () => ({
+  ...engineSyncStore,
+  useServerSync: () => ({
+    directory: () => ({
+      state: {
+        ...engineSyncStore.emptyDirectory(),
+        status: "ready",
+        get message() {
+          const messages = dockMessages()
+          return messages === undefined ? {} : { "session-9": messages }
+        },
+      },
+    }),
+    client: { api: {} },
+    on: () => () => {},
+  }),
+}))
 /** #894:叶真正跳去了哪里。路由本体不参与 —— 记的是叶交给 `useNavigate()` 的那个 href,
  *  再由生产的 `parseRoute` 读回去,编码与解码是两条相反的路,不构成自指等价链。 */
 const navigateCalls: string[] = []

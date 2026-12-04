@@ -10,7 +10,7 @@ import { fetchStub } from "./fetch-stub"
 import presetSolid from "babel-preset-solid"
 import { resolveObjectURL } from "node:buffer"
 import { dict as zhDict } from "../src/renderer/i18n/zh"
-import type { Part } from "../src/engine-adapter/contract/v1"
+import type { Part } from "../src/shared/engine-types"
 
 // The image renderer's native URL.createObjectURL requires Bun's Blob, not happy-dom's Blob.
 const nativeBlob = Blob

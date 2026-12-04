@@ -1,6 +1,6 @@
 // REQ-125 #554 —— 终端引擎 channel 适配器的纯投影半场(零上游 import,可直测)。
 //
-// 引擎 import(`@opencode-ai/app/surface/terminal`,ADR-027 修订 2026-07-24 的窄导出)
+// 引擎 import(`冻结 app 包/surface/terminal`,ADR-027 修订 2026-07-24 的窄导出)
 // 只允许出现在 `terminal-engine-adapter.tsx`(I1 白名单通道,静态断言钉死唯一消费点);
 // 本文件只做形状收敛:把引擎最小面 + 会话三元身份铸成 `CodePuppyTerminalEngineChannel`。
 //

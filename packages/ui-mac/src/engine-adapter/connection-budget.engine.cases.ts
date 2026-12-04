@@ -237,10 +237,10 @@ async function cardFeed(ui: Awaited<ReturnType<typeof mountedUi>>, sessionID: st
   const cards = async () =>
     ((await ui.client.permission.list()).data ?? [])
       .filter((request) => request.sessionID === sessionID)
-      .map((request) => adaptPermissionV1Request(request, ASK))
+      .map((request) => adaptPermissionV1Request(request, ASK) as never)
   const feed = createPermissionV2Feed({
     list: cards,
-    reply: (requestID, command) => replyPermissionV1({ client: ui.client } as never, { sessionID, requestID, command }),
+    reply: (requestID, command) => replyPermissionV1({ client: ui.client } as never, { sessionID, requestID, command: command as never }),
   })
   feed.load()
   for (let attempt = 0; attempt < 200 && !feed.state.ready; attempt++) await Bun.sleep(10)
@@ -301,7 +301,7 @@ describe("#1669 G2:挂着界面的订阅时,审批回复当即落到引擎", () 
       const card = feed.state.requests.find((request) => request.id === rejected.requestID)!
 
       // 用户先点「拒绝」,紧接着在别处停止、回答提问、追加一句(全部经冻结 v1 SDK → 生产适配器)。
-      const reply = feed.reply(rejected.requestID, createPermissionDecisionCommand(card, "reject"))
+      const reply = feed.reply(rejected.requestID, createPermissionDecisionCommand(card as never, "reject"))
       const stop = ui.client.session.abort({ sessionID: stopped.sessionID })
       const answer = ui.client.question.reply({ requestID: question.formID, answers: [["A"]] })
       const follow = ui.client.session.promptAsync({ sessionID: followed.sessionID, parts: [{ type: "text", text: "and one more thing" }] })
@@ -339,7 +339,7 @@ describe("#1669 G2:挂着界面的订阅时,审批回复当即落到引擎", () 
       expect(pool.eventStreams()).toBe(SOCKETS_PER_HOST)
       // 经审批卡同一个提交入口(replyPermissionV1)发出,与上面几条用例走同一条路。
       const card = adaptPermissionV1Request(listed[0]!, ASK)
-      const reply = replyPermissionV1({ client } as never, { sessionID: turn.sessionID, requestID: turn.requestID, command: createPermissionDecisionCommand(card, "reject") })
+      const reply = replyPermissionV1({ client } as never, { sessionID: turn.sessionID, requestID: turn.requestID, command: createPermissionDecisionCommand(card as never, "reject") as never })
       reply.catch(() => {})
       const error = await within(reply, "starved").then(() => undefined, (caught: Error) => caught)
       expect(error?.message).toBe(`starved (bound ${BOUND_MS} ms)`)

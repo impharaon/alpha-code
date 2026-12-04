@@ -1,7 +1,6 @@
-// ADR-056 决定 1 / `#1911` 3D:渲染端 Vite 插件由 Code Puppy 自己持有(原 `@opencode-ai/app/vite`)——
+// ADR-056 决定 1 / `#1911` 3D:渲染端 Vite 插件由 Code Puppy 自己持有(原冻结 app 包的 vite 插件)——
 // Solid、Tailwind、渠道常量、Worker 形态。静态资源在 `src/renderer/public/`(root 下的默认 publicDir)。
 import tailwindcss from "@tailwindcss/vite"
-import { fileURLToPath } from "node:url"
 import type { PluginOption } from "vite"
 import solidPlugin from "vite-plugin-solid"
 
@@ -12,16 +11,11 @@ export function rendererChannel(raw: string | undefined): "dev" | "beta" | "prod
   return "dev"
 }
 
-// 过渡:冻结前端包(`@opencode-ai/app` 源码)仍随 AppInterface 一起打包,它的内部导入写作 `@/…`。
-// 卸 AppInterface 并删五包的同一提交里连同这一项删掉(plan.md Slice 3 · 3D 偏离记录)。
-const FROZEN_APP_SOURCE = fileURLToPath(new URL("../../codepuppy-app/src", import.meta.url))
-
 export function rendererPlugins(channel = rendererChannel(process.env.OPENCODE_CHANNEL)): PluginOption[] {
   return [
     {
       name: "codepuppy-renderer:config",
       config: () => ({
-        resolve: { alias: { "@": FROZEN_APP_SOURCE } },
         define: { "import.meta.env.VITE_OPENCODE_CHANNEL": JSON.stringify(channel) },
         worker: { format: "es" },
       }),

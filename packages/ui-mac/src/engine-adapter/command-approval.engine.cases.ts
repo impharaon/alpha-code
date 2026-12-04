@@ -130,7 +130,7 @@ test.each([
     const root = document.createElement("div")
     document.body.append(root)
     dispose = runtime.render(() => runtime.createComponent(runtime.PermissionDialog, {
-      request: adaptPermissionV1Request(listed, ASK),
+      request: adaptPermissionV1Request(listed, ASK) as never,
       projectID: "prj_command_approval",
       onSubmit: async () => { throw new Error("卡片不得在展示时自动回复") },
       saveToolPolicy: async () => ({ ok: true }),

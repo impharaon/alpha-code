@@ -215,7 +215,7 @@ async function machine(name: string, mutate?: (models: (providerID: string, id: 
     const v1 = await (await adapter(`${origin}/provider?${directory}`)).json()
     const raw = { providers: (await engine.send("GET", "/api/provider")).json?.data ?? [], models: ((await engine.send("GET", "/api/model")).json?.data ?? []) as ModelV2Info[] }
     const client = createOpencodeClient({ baseUrl: origin, fetch: adapter as typeof fetch })
-    const composer = await createModelContract(() => client)
+    const composer = await createModelContract(() => client as never)
       .list(host.projectDirectory)
       .then(
         (data) => ({ data }),

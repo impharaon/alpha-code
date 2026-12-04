@@ -4,7 +4,7 @@
 //      `api?: { setTitlebar?; exportDebugLogs? }` —— 极简且整枝可选。
 // 两处都是 `.d.ts`,`skipLibCheck: true` 把本该报在声明处的 TS2717 一起吞掉 ⇒ **没有任何红**,
 // 而合并后 `Window["api"]` 取的是**先进 program 的那一份**。实测(2026-08-11,见 PR):
-// 任何在本文件之前进入 program 的文件只要 import 到 `@opencode-ai/app` 的根出口(app.tsx 在其
+// 任何在本文件之前进入 program 的文件只要 import 到 `冻结 app 包` 的根出口(app.tsx 在其
 // 传递依赖里),上游那份就抢先赢下 ⇒ renderer 侧 `window.api.*` 当场 **381 条 error TS**,
 // 而它们与肇事改动毫无关系 —— 看起来像「你把代码改坏了」。
 //

@@ -1,7 +1,7 @@
 // #926/#929 tabs 预清契约类型 —— **唯一定义点**,零 import(main 可安全依赖)。
 //
 // 为什么单独一个 shared 文件:与上游 Tab 类型的比对(main/tabs-preclean-contract.ts)必须
-// import "@opencode-ai/app";判据本身与那份比对分开,谓词就不会跟着上游的类型图一起漂。
+// import "冻结 app 包";判据本身与那份比对分开,谓词就不会跟着上游的类型图一起漂。
 // (历史:#926 时这条分离还兼职躲一个缺陷 —— 从 src/main 出发的传递依赖会让上游 app.d.ts 的
 // 极简 `Window.api` 全局声明抢先进 program、压过 env.d.ts 的 ElectronAPI,renderer 数百条假红。
 // #932 已把声明顺序钉死,比对文件也随之搬回 src/main;这里的分离只剩「单一定义点」这一个理由。)

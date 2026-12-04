@@ -1222,7 +1222,7 @@ function officePart(path: string, end: number): ToolPart {
 }
 
 // Only the assistant message identity matters to the local scan (as local-artifacts.test.ts builds its page).
-const localPage = (...parts: Part[]): SessionMessageWithParts[] => [{ info: { id: "msg_l", sessionID: "ses_a", role: "assistant" } as never, parts }]
+const localPage = (...parts: Part[]): SessionMessageWithParts[] => [{ info: { id: "msg_l", sessionID: "ses_a", role: "assistant" } as never, parts: parts as never }]
 const at = (hour: number, minute: number) => new Date(2026, 10, 19, hour, minute).getTime()
 
 describe("DESIGN-local-session-artifacts 产物页的本机产物(真容器,真 shell)", () => {

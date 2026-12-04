@@ -57,8 +57,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/mcp/mcp-task-status.tsx	intrinsic-cont
 packages/ui-mac/src/renderer/codepuppy-ui/model-picker-add.tsx	intrinsic-control	18
 packages/ui-mac/src/renderer/codepuppy-ui/network-egress-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/onboarding-test-runtime.ts	test-runtime-file	1
-packages/ui-mac/src/renderer/codepuppy-ui/permission-dual-channel-test-runtime.tsx	test-runtime-file	1
-packages/ui-mac/src/renderer/codepuppy-ui/permission-event-arrival-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/permission-test-runtime.ts	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/recovery-test-runtime.ts	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/risk-tag-test-runtime.ts	test-runtime-file	1
@@ -99,7 +97,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-question-car
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-workspace-shell.tsx	intrinsic-control	6
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-workspace-shell.tsx	role-spoof	2
 packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/session-workspace-test-runtime.tsx	test-runtime-file	1
-packages/ui-mac/src/renderer/codepuppy-ui/session-workspace/single-surface-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/settings-test-runtime.tsx	intrinsic-control	1
 packages/ui-mac/src/renderer/codepuppy-ui/settings-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/settings-tools.tsx	html-title	2
@@ -107,8 +104,6 @@ packages/ui-mac/src/renderer/codepuppy-ui/settings-tools.tsx	intrinsic-control	4
 packages/ui-mac/src/renderer/codepuppy-ui/settings.tsx	intrinsic-control	4
 packages/ui-mac/src/renderer/codepuppy-ui/shell-icons.tsx	intrinsic-control	1
 packages/ui-mac/src/renderer/codepuppy-ui/toast-lifetime-test-runtime.tsx	test-runtime-file	1
-packages/ui-mac/src/renderer/codepuppy-ui/upstream-dialog-test-runtime.tsx	intrinsic-control	2
-packages/ui-mac/src/renderer/codepuppy-ui/upstream-dialog-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/codepuppy-ui/workspace-chip.tsx	html-title	1
 packages/ui-mac/src/renderer/codepuppy-ui/workspace-chip.tsx	intrinsic-control	8
 packages/ui-mac/src/renderer/dev/surface-map-inspector.tsx	html-title	1
@@ -145,5 +140,3 @@ packages/ui-mac/src/renderer/sidebar/shell-chrome.tsx	intrinsic-control	3
 packages/ui-mac/src/renderer/sidebar/shell-commands-test-runtime.tsx	intrinsic-control	3
 packages/ui-mac/src/renderer/sidebar/shell-commands-test-runtime.tsx	test-runtime-file	1
 packages/ui-mac/src/renderer/sidebar/sidebar.css	color-literal	1
-packages/ui-mac/src/renderer/sidebar/start-draft-test-runtime.tsx	test-runtime-file	1
-packages/ui-mac/src/renderer/surface-remount-test-runtime.tsx	test-runtime-file	1

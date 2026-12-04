@@ -1,4 +1,4 @@
-// `#1911` 3D:模型选择器与输入框的供应商品牌图形(原取冻结 `@opencode-ai/ui` provider-icons/sprite.svg 的同名 symbol,
+// `#1911` 3D:模型选择器与输入框的供应商品牌图形(原取冻结 `冻结 ui 包` provider-icons/sprite.svg 的同名 symbol,
 // 逐字搬来所用的 9 个)。单色,随 currentColor;表外 id 回落 `synthetic`。纯数据。
 export const PROVIDER_MARKS = {
   "anthropic": { viewBox: "0 0 40 40", body: "<path d=\"M26.9568 9.88184H22.1265L30.7753 31.7848H35.4917L26.9568 9.88184ZM13.028 9.88184L4.4917 31.7848H9.32203L11.2305 27.1793H20.2166L22.0126 31.6724H26.8444L18.0832 9.88184H13.028ZM12.5783 23.1361L15.4987 15.3853L18.5315 23.1361H12.5783Z\" fill=\"currentColor\" ></path>" },

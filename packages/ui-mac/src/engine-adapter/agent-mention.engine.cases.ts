@@ -137,8 +137,8 @@ async function composerSend(sessionID: string, body: string, perm: PermMode, pic
 async function cardFeed(sessionID: string) {
   const feed = createPermissionV2Feed({
     list: async () =>
-      ((await client.permission.list()).data ?? []).filter((request) => request.sessionID === sessionID).map((request) => adaptPermissionV1Request(request, ASK)),
-    reply: (requestID, command) => replyPermissionV1({ client } as never, { sessionID, requestID, command }),
+      ((await client.permission.list()).data ?? []).filter((request) => request.sessionID === sessionID).map((request) => adaptPermissionV1Request(request, ASK) as never),
+    reply: (requestID, command) => replyPermissionV1({ client } as never, { sessionID, requestID, command: command as never }),
   })
   feed.load()
   for (let attempt = 0; attempt < 200 && !feed.state.ready; attempt++) await Bun.sleep(10)

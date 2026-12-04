@@ -267,7 +267,7 @@
 /* ─────────────── 6. Tier 2 · 壳层与空间骨架 ─────────────── */
 
 /* AppShell:外框(顶栏 + 窄轨)+ 圆角工作面 */
-.ui-root .fr { position: relative; width: 1440px; height: 900px; display: flex; overflow: hidden; border-radius: 16px; background: var(--a-bg-chrome); color: var(--a-text); box-shadow: 0 0 0 1px var(--a-border), var(--a-shadow-overlay); flex: none; isolation: isolate; }
+.ui-root .fr, .ui-root.fr { position: relative; width: 1440px; height: 900px; display: flex; overflow: hidden; border-radius: 16px; background: var(--a-bg-chrome); color: var(--a-text); box-shadow: 0 0 0 1px var(--a-border), var(--a-shadow-overlay); flex: none; isolation: isolate; }
 .ui-root .tb { position: absolute; z-index: 5; top: 0; left: 0; right: 0; height: var(--a-topbar-h); display: flex; align-items: center; padding-left: 18px; -webkit-app-region: drag; }
 .ui-root .tl { display: flex; gap: 8px; }
 .ui-root .tl i { width: 12px; height: 12px; border-radius: 50%; background: var(--a-traffic-close); box-shadow: inset 0 0 0 0.5px var(--a-traffic-edge); }

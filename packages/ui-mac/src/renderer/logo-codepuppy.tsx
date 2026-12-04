@@ -5,7 +5,7 @@ import brandMark from "./brand/brand-mark.png"
 // `icons/source/make-icons.py` from the same source as the app icon, so the dock and the
 // in-app mark cannot drift apart.
 //
-// Drop-in API match for @opencode-ai/ui/logo — same `Mark` / `Splash` / `Logo` names, props and
+// Drop-in API match for 冻结 ui 包/logo — same `Mark` / `Splash` / `Logo` names, props and
 // viewBoxes — and still an <svg> root, so every caller's layout and `ref` type are unchanged.
 // That is what lets electron.vite.config.ts alias the upstream module to this file at bundle
 // time: opencode's own splash (health check / connection error) and error page then render the

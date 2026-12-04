@@ -7,7 +7,7 @@ import { recordWorkspaceOpen } from "./workspace-writable"
 // surface 全部顶替(REQ-085/086/125),于是全应用无人注册,按钮点了什么都不发生。
 //
 // 上游那个面板组件复用不了:`DialogHomeCommandPaletteV2` 只在
-// `packages/codepuppy-app/src/components/dialog-command-palette-v2.tsx` 内部导出,`@opencode-ai/app` 的
+// `packages/codepuppy-app/src/components/dialog-command-palette-v2.tsx` 内部导出,`冻结 app 包` 的
 // `exports` 无该子路径、`src/index.ts` 也不导出 —— 没有合法导入路径,改上游又触 north-star。
 // 所以 alpha 自建最小面板。
 //

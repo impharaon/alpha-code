@@ -1,6 +1,6 @@
 // Slice 2c(#1910,ADR-056 决定 2「streaming markdown」、ADR-058 决定 4):流式 Markdown 的渲染与增量 DOM 补丁(services 层)。
 //
-// 取代冻结包 `@opencode-ai/session-ui/markdown` 的渲染通道:消息正文仍是 Markdown;切成顶层块,每块带内容 hash,
+// 取代冻结包 `冻结 session-ui 包/markdown` 的渲染通道:消息正文仍是 Markdown;切成顶层块,每块带内容 hash,
 // 只重绘 hash 变了的块,块内用 morphdom 做最小 DOM 补丁。富块(`shared/rich-block-manifest.ts` 里的围栏语言)
 // 渲染成 island 占位:`data-island="<kind>:<hash>"`,里面先放原文作兜底,由 Wave 3B 的 RichBlockRegistry 挂载。
 // island 的契约(ADR-058 决定 4):内容没变的岛 `onBeforeElUpdated` 返回 false(挂载结果原样保留);被替换或删除的岛

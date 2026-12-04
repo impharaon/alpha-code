@@ -3,7 +3,7 @@
 // 判据没跟,ui-mac typecheck 当场红,而不是像 #926 的 dirBase64 那样悄悄漂成「专剔合法数据、
 // 用户重启丢标签页」。全部 import type,编译期擦除,零运行时。
 //
-// 本文件 #926 起被迫寄放在 renderer:在 src/main 侧 import "@opencode-ai/app" 会翻转
+// 本文件 #926 起被迫寄放在 renderer:在 src/main 侧 import "冻结 app 包" 会翻转
 // `Window.api` 的全局声明顺序,renderer 侧当场 379 条假红。#932 把那个顺序钉死之后
 // (tsconfig 的 `files` 让 src/renderer/env.d.ts 恒定第一个进 program),这条限制没了,
 // 判据搬回它守护的代码旁边。
@@ -35,7 +35,7 @@ export type _SessionKeysExact = Assert<KeysExact<UpstreamSessionTab, SessionTabC
 export type _DraftKeysExact = Assert<KeysExact<UpstreamDraftTab, DraftTabContract>>
 
 // ── #932 声明顺序闸 ────────────────────────────────────────────────────────────────────
-// 上面那行 `import ... from "@opencode-ai/app"` 正是 #932 的危险条件:它把上游 app.tsx 里那份
+// 上面那行 `import ... from "冻结 app 包"` 正是 #932 的危险条件:它把上游 app.tsx 里那份
 // 极简可选的 `Window.api` 全局声明拉进 program,而本文件位于 src/main(字母序早于 src/renderer)。
 // 没有 tsconfig 的 `files` 兜底,上游那份就会先进 program 并赢下合并 —— skipLibCheck 吞掉声明处
 // 的 TS2717,唯一的症状是 renderer 侧几百条与改动无关的 `window.api` 假红。

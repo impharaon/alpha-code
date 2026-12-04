@@ -1,14 +1,13 @@
 // 窗口根:自有提供者栈 + 引擎连接门 + 路由 + 菜单命令桥 + 系统通知(#1911 3A,plan 2d-5 的外壳一侧)。
 //
 // 提供者顺序 = 依赖顺序:宿主(Platform)→ 主题 → 命令 → 对话框 → 页签/布局 → 引擎服务器(含同步 store)→
-// 连接门 → 工作区终端。路由只认 shared/route-manifest 的解析器(routes.ts),外壳不写第二张路由表。
-// `renderer/index.tsx` 的最终切换由集成车道做;本模块不改 index.tsx。
+// 连接门;工作区终端由对话叶按目录各包一份(WorkspaceTerminal)。路由只认 shared/route-manifest 的解析器(routes.ts),外壳不写第二张路由表。
 import { MemoryRouter, Route as RouterRoute, useLocation, useNavigate } from "@solidjs/router"
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
 import type { DesktopTheme } from "../../shared/theme-contract"
 import { hrefFor, type Route } from "../../shared/route-manifest"
 import type { Platform } from "../services/platform"
-import { PlatformProvider } from "../stores/platform"
+import { PlatformProvider, usePlatform } from "../stores/platform"
 import { ThemeProvider } from "../stores/theme"
 import { CommandProvider, useCommand } from "../stores/commands"
 import { DialogProvider } from "../stores/dialog"
@@ -30,8 +29,6 @@ export type RootShellProps = {
   defaultThemeId: string
   themes?: readonly DesktopTheme[]
   engine: EngineServer
-  /** 当前工作区目录;终端按「服务器 + 目录」各建一份。 */
-  workspace: Accessor<string | undefined>
   /** 连接门里的「重启本地引擎」。 */
   restartEngine?: () => Promise<boolean>
   /** 主进程菜单命令(id)的来源;缺省读 `window.api.onMenuCommand`。 */
@@ -54,9 +51,7 @@ export function RootShell(props: RootShellProps) {
                   <EngineGate engine={props.engine} restartEngine={props.restartEngine}>
                     <MenuCommandBridge subscribe={props.onMenuCommand} />
                     <TurnNotifications platform={props.platform} openSession={props.openSession} />
-                    <WorkspaceTerminal platform={props.platform} engine={props.engine} workspace={props.workspace} mac={props.mac}>
-                      {props.children}
-                    </WorkspaceTerminal>
+                    {props.children}
                   </EngineGate>
                 </EngineServerProvider>
                 <Toaster />
@@ -149,17 +144,23 @@ function TurnNotifications(props: { platform: Platform; openSession?: (directory
   return null
 }
 
-/** 每个工作区(服务器 + 目录)一份终端会话;换工作区时按键重建,旧的随之释放。 */
-function WorkspaceTerminal(props: { platform: Platform; engine: EngineServer; workspace: Accessor<string | undefined>; mac: boolean; children: JSX.Element }) {
+/**
+ * 每个工作区(服务器 + 目录)一份终端会话;换工作区时按键重建,旧的随之释放。
+ * 只包对话叶(会话 / 新对话 / 首页),不包路由:键一变,被包住的子树整棵重建 —— 包住路由就等于每开一个会话把路由重置回起点。
+ */
+export function WorkspaceTerminal(props: { workspace: Accessor<string | undefined>; children: JSX.Element }) {
+  const platform = usePlatform()
+  const engine = useServer()
+  const mac = platform.os === "macos"
   const key = createMemo(() => {
     const directory = props.workspace()
-    const conn = props.engine.current
-    return directory && conn ? { directory, url: conn.http.url, id: `${ServerConnection.key(conn)}\n${directory}` } : undefined
+    const conn = engine.current
+    return directory && conn ? `${ServerConnection.key(conn)}\n${conn.http.url}\n${directory}` : undefined
   })
   return (
     <Show when={key()} keyed fallback={props.children}>
-      {(workspace) => (
-        <TerminalChannelProvider endpoint={{ url: workspace.url, directory: workspace.directory, fetch: props.platform.fetch }} mac={props.mac} openLink={props.platform.openLink}>
+      {(_) => (
+        <TerminalChannelProvider endpoint={{ url: engine.current!.http.url, directory: props.workspace()!, fetch: platform.fetch }} mac={mac} openLink={platform.openLink}>
           {props.children}
         </TerminalChannelProvider>
       )}

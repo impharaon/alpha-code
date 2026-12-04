@@ -8,3 +8,4 @@ export { createArtifactDelivery, deliveryBusy, phaseOfVerify, windowDeliveryApi,
 export { createMediaSeekBridge, mediaKindOf, type MediaKind, type MediaSeekBridge } from "./media"
 export { readWorkspaceBytes, refusalText, sanitizeSvg, type BytesResult, type WorkspaceReadApi } from "./preview-io"
 export { NativeSlot, boundsOf, type NativeBounds, type NativeClaimer } from "./native-slot"
+export { requestWorkspaceFile, pendingWorkspaceFile, takeWorkspaceFile, type WorkspaceFileRequest } from "./file-request"

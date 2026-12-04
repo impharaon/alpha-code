@@ -249,7 +249,7 @@ describe("#1669 审批等待中追加的一句当即显示成用户气泡(同 0.
       const request = await pendingRequest(a, sessionID)
       expect(request?.id).toBe(requestID)
       const card = adaptPermissionV1Request(request!, ASK)
-      await replyPermissionV1({ client: a.client } as never, { sessionID, requestID, command: createPermissionDecisionCommand(card, "once") })
+      await replyPermissionV1({ client: a.client } as never, { sessionID, requestID, command: createPermissionDecisionCommand(card as never, "once") as never })
       await until(() => [a, b, unprojected].every((window, index) => window.idles(sessionID) > idles[index]!), "the turn did not end in every window")
 
       const history = await engineHistory(sessionID)

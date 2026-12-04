@@ -1,6 +1,6 @@
 // Slice 2c(#1910,ADR-056 决定 2「PlatformProvider」):renderer 的桌面宿主能力面(services 层,零 stores/features/shell 依赖)。
 //
-// 取代冻结包 `@opencode-ai/app` 的 `Platform`(为 web/桌面两种宿主写的大接口)。Code Puppy 只有桌面宿主,
+// 取代冻结包 `冻结 app 包` 的 `Platform`(为 web/桌面两种宿主写的大接口)。Code Puppy 只有桌面宿主,
 // 这里只列 renderer 真正经宿主做的事;每一项由 2d 的外壳用 preload `window.api` 绑定,本模块不碰 `window.api`,
 // 便于在测试里换成替身。
 import { DESKTOP_NATIVE_LOCALES, type DesktopNativeLocale } from "../../shared/desktop-menu-contract"

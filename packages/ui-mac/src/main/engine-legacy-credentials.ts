@@ -16,7 +16,7 @@
 import { existsSync, readdirSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { readDbMigrationIds, resolveDbPath, SQLITE3, type WatermarkRead } from "./db-safety"
-import { sqliteRunner } from "./naming-migration-db"
+import { sqliteRunner } from "./legacy-data-names"
 
 export const LEGACY_CREDENTIAL_IMPORT_MIGRATION = "20260805200742_import_legacy_credentials"
 export const LEGACY_CREDENTIAL_FILE = "auth.json"

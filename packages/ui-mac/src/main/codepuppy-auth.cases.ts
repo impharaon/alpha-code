@@ -99,7 +99,6 @@ const {
   refreshTokens,
   setAuthDeps,
   startAuth,
-  probeStoredAuthDecryption,
 } = await import("./codepuppy-auth")
 
 const PURPOSES = [
@@ -1598,48 +1597,41 @@ describe("#1686 the auth-state broadcast reaches every product window", () => {
   })
 })
 
-describe("#1571 probeStoredAuthDecryption — 改名后自检,与 load() 同一判据", () => {
+describe("stored login envelope — what load() restores", () => {
   const writeEncrypted = (auth: Record<string, unknown>) =>
     writeLayerFile(
       layoutPaths(dataPath).auth,
       JSON.stringify({ v: 1, enc: Buffer.from(JSON.stringify(auth)).toString("base64") }),
     )
 
-  test("absent:没有登录文件", () => {
-    expect(probeStoredAuthDecryption(dataPath)).toBe("absent")
-  })
-
   test("plain envelopes are never restored", () => {
     writeLayerFile(layoutPaths(dataPath).auth, JSON.stringify({ v: 1, plain: JSON.stringify({ platformAccessTokens: tokenBundle(), refreshToken: "retired-refresh" }) }))
     initAuthEnv(dataPath)
-    expect(probeStoredAuthDecryption(dataPath)).toBe("absent")
     expect(getAuthState().status).toBe("logged-out")
   })
 
-  test("decrypted:密文解得开,且同一份文件 load() 读得出", () => {
+  test("密文解得开 ⇒ load() 读得出", () => {
     safeStorageAvailable = true
     const bundle = tokenBundle()
     writeEncrypted({ mode: "platform", platformAccessTokens: bundle, clientId: "codepuppy" })
-    expect(probeStoredAuthDecryption(dataPath)).toBe("decrypted")
     initAuthEnv(dataPath)
     expect(process.env.CODEPUPPY_API_KEY).toBe(bundle["model.invoke"])
   })
 
-  test("failed:只有 safeStorage 不可用、或解密抛错;两种情况 load() 都读不出", () => {
+  test("safeStorage 不可用或解密抛错 ⇒ load() 读不出", () => {
     writeEncrypted({ mode: "platform", platformAccessTokens: tokenBundle(), clientId: "codepuppy" })
-    expect(probeStoredAuthDecryption(dataPath)).toBe("failed")
+    initAuthEnv(dataPath)
+    expect(process.env.CODEPUPPY_API_KEY).toBeUndefined()
     safeStorageAvailable = true
     decryptFails = true
-    expect(probeStoredAuthDecryption(dataPath)).toBe("failed")
     initAuthEnv(dataPath)
     expect(process.env.CODEPUPPY_API_KEY).toBeUndefined()
   })
 
-  test("信封解析不出 ⇒ absent(与改名无关,不能让每次启动都撤销迁移);load() 照旧当未登录", () => {
+  test("信封解析不出 ⇒ load() 当未登录", () => {
     safeStorageAvailable = true
     for (const body of ["{not json", "null"]) {
       writeLayerFile(layoutPaths(dataPath).auth, body)
-      expect(probeStoredAuthDecryption(dataPath)).toBe("absent")
       initAuthEnv(dataPath)
       expect(process.env.CODEPUPPY_API_KEY).toBeUndefined()
     }

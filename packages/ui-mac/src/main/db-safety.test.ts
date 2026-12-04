@@ -9,7 +9,6 @@ import {
   BACKUP_PREFIX,
   backupFileName,
   createVerifiedBackup,
-  createVerifiedBackupSync,
   decidePlan,
   diffWatermarks,
   exportVerifiedCopy,
@@ -22,7 +21,6 @@ import {
   rotationVictims,
   timestamp,
   type Exec,
-  type ExecSync,
   type ExpectedMigrations,
   type FsDeps,
 } from "./db-safety"
@@ -377,25 +375,6 @@ describe("integration(real sqlite3)", () => {
     // 备份可读且水位一致
     const back = await readDbMigrationIds(r.path, execReal, existsSync)
     expect(back).toEqual({ ok: true, ids: [M1, M2], legacy: false })
-  })
-
-  itSql("同步驱动(#1569):同一套步骤,备份可读、水位一致、keep 无穷时不轮转", () => {
-    const execSync: ExecSync = (args) => {
-      const proc = Bun.spawnSync([sqlite3!, ...args], { stdout: "pipe", stderr: "pipe" })
-      return { code: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() }
-    }
-    const db = join(tmpRoot, "bk-sync-src.db")
-    const dir = join(tmpRoot, "sync-backups")
-    mkdirSync(dir, { recursive: true })
-    Bun.spawnSync([sqlite3!, db, `CREATE TABLE migration(id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL); INSERT INTO migration VALUES ('${M1}', 1);`])
-    for (let i = 1; i <= 5; i++) writeFileSync(join(dir, `${BACKUP_PREFIX}2026070${i}-000000.db`), "old")
-    const r = createVerifiedBackupSync({ dbPath: db, backupDir: dir, exec: execSync, fs: realFs, now: new Date(2026, 6, 9), keep: Number.POSITIVE_INFINITY })
-    expect(r.ok).toBe(true)
-    if (!r.ok) return
-    expect(r.rotated).toEqual([])
-    expect(execSync(["-readonly", r.path, "SELECT id FROM migration;"]).stdout.trim()).toBe(M1)
-    const broken = createVerifiedBackupSync({ dbPath: join(tmpRoot, "nope.db"), backupDir: dir, exec: execSync, fs: realFs, now: new Date(2026, 6, 10) })
-    expect(broken.ok).toBe(false)
   })
 
   itSql("导出:目标可读", async () => {

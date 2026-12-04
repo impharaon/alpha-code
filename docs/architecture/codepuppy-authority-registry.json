@@ -1492,7 +1492,12 @@
           "file": "packages/ui-mac/src/main/engine-cases.test.ts",
           "name": "#1569 AC4:迁移后继续生成、压缩后续写、溢出后续写都能完成;反向顺序具名失败(naming-resume.engine.cases.ts,2 条)"
         }
-      ]
+      ],
+      "retired": {
+        "quote": "owner 2026-12-04 16:02 (INT-desktop-ux-standardization U-06): 「应该增加前后端的接口的对齐吧，如果后端缺少必要的接口也应该增加对吧。不必考虑向后兼容 0.2.x 0.1.x 的版本了，可以卸掉一些包袱做瘦身。」 — approved as SPEC/DESIGN-desktop-ux-standardization v1 §6.1: the 0.1.x one-time naming migration (naming-migration*, keychain-name-migration, project-hidden-dir-migration) is retired, so there is no in-place v1 session rename before the engine's v1 → 2.x conversion to order. ADR-053's sovereignty copy still rewrites the same session pointers on its staged snapshot (legacy-data-names.ts, engine-data-migration.ts).",
+        "date": "2026-12-04",
+        "by": "Claude Opus 5.5 (#1910 sub-lane 2f implementer)"
+      }
     },
     {
       "id": "l1r-telemetry-credential",

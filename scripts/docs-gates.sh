@@ -85,17 +85,15 @@ docs_gate_links() {
 
 # 仅轻量门用:输入全在文档类里的那几个测试(全量门里它们本来就在 ui-mac 全量套件 [5/14] 里跑)。
 #   old-name-scan            旧名登记表 ↔ 第一方文档命中(文档编辑最常弄坏它)
-#   naming-migration-wiring  R8 读旧名登记表里「保留旧值」的行(`.gate-light` 收了登记表,只改它的 push 靠这一条把关)
 #   local-gate-parity        读 docs/runbooks/ci.md 里「并签 `check`」的锚点
 #   network-egress-disclosure  读 docs/architecture 里的披露文档
-# 下界 35 = 这 4 个文件今天合计 42 条用例,留余量抓「整批没加载」而不抓少几条(同 bun-test-floor 的整包地板口径)。
+# 下界 28 = 这 3 个文件今天合计 33 条用例,留余量抓「整批没加载」而不抓少几条(同 bun-test-floor 的整包地板口径)。
 DOCS_ANCHOR_TESTS=(
   src/main/old-name-scan.test.ts
-  src/main/naming-migration-wiring.test.ts
   src/main/local-gate-parity.test.ts
   src/main/network-egress-disclosure.test.ts
 )
-DOCS_ANCHOR_TESTS_FLOOR=35
+DOCS_ANCHOR_TESTS_FLOOR=28
 
 docs_gate_anchor_tests() {
   if bash scripts/bun-test-floor.sh "$DOCS_ANCHOR_TESTS_FLOOR" packages/ui-mac "${DOCS_ANCHOR_TESTS[@]}"; then

@@ -3,7 +3,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "
 import { join, relative, resolve, sep } from "node:path"
 import { applyEdits, modify, parseTree, type Node, type ParseError } from "jsonc-parser"
 import { USER_DATA_LAYOUT } from "./user-data-layout"
-import { LEGACY_USER_DATA } from "./naming-migration-map"
+import { LEGACY_USER_DATA } from "./legacy-data-names"
 import { writeFileAtomicSync } from "./ext-atomic-fs"
 import { canonicalMigrationTarget, migrationDirectory, publishMigrationFiles, readMigrationRecord, stageMigrationTree, writeMigrationJson, writeMigrationRecord, type MigrationFile, type SovereigntyMigrationRecord } from "./sovereignty-migration"
 import type { AppEnvironment } from "./codepuppy-environment"
@@ -127,7 +127,7 @@ function rewriteDocument(text: string, rewrite: (value: string) => string, setti
   return settings ? applyEdits(rewritten, modify(rewritten, ["dataHome"], dataHome, {})) : rewritten
 }
 
-/** Stage 1b runs after naming/keychain and before any credential reader or GC. */
+/** Stage 1b runs after 1a and before any credential reader or GC. */
 export function finishUserDataMigration(input: UserDataMigrationInput & { migration: UserDataMigration; globalRoot: string; stateBase: string; dataHome: string }) {
   if (input.migration.record) return input.migration.record
   const files: string[] = []

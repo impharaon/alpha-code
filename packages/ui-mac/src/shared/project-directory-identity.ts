@@ -1,7 +1,7 @@
 import { lstatSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, join, normalize, relative } from "node:path"
-import { LEGACY_PROJECT_HIDDEN_DIR, PROJECT_HIDDEN_DIR } from "./project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "./project-hidden-dir"
 
 export type ProjectDirectoryIdentity =
   | { status: "project"; directory: string; root: string }
@@ -36,8 +36,6 @@ export function projectDirectoryIdentity(directory: string, homeDir: string = ho
   })()
   if (!retired.ok) return { status: "unknown", reason: "retired global root identity cannot be confirmed" }
   const root = join(candidate, PROJECT_HIDDEN_DIR)
-  if (isRealDirectory(join(candidate, LEGACY_PROJECT_HIDDEN_DIR)))
-    return { status: "unknown", reason: "project still has the legacy hidden directory; the app migrates it when it opens the project" }
   if (sameOrInside(candidate, retired.path) || related(root, retiredLexical) || related(root, retired.path))
     return { status: "retired-home", reason: "project alpha root is related to the retired global root" }
 
@@ -78,11 +76,3 @@ export function sameOrInside(child: string, parent: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
 }
 
-
-function isRealDirectory(path: string): boolean {
-  try {
-    return lstatSync(path).isDirectory()
-  } catch {
-    return false
-  }
-}

@@ -226,10 +226,10 @@ Slice 1 只建 `renderer/design-system/`（及 `shared/rich-block-manifest.ts`�
 | --- | --- |
 | 冻结前端包与补丁仪式 | `packages/codepuppy-{app,ui,session-ui,sdk-v1,core-util}`、两份 vendored `.tgz` 客户端、`frontend/` pin 与补丁、`scripts/assert-frontend-patch-roundtrip.sh`、`codepuppy-check.sh` 第 [2/14] 步与对应 typecheck 行 |
 | 适配层 | `packages/ui-mac/src/engine-adapter/` |
-| 一次性迁移 | `main/naming-migration*.ts`、`main/keychain-name-migration.ts`、`main/codepuppy-migrate.ts`、`main/project-hidden-dir-migration.ts`、`tabs-preclean`（`main/` 与 `shared/tabs-preclean-contract.ts`）、`main/cloud-mcp-auth-sweep.ts`、`main/first-party-seed.ts` |
+| 一次性迁移 | `main/naming-migration*.ts`、`main/keychain-name-migration.ts`、`main/codepuppy-migrate.ts`、`main/project-hidden-dir-migration.ts`、`tabs-preclean`（`main/` 与 `shared/tabs-preclean-contract.ts`）、`main/cloud-mcp-auth-sweep.ts`。命名迁移族里 ADR-053 数据根迁移仍用的旧名常量与会话库快照改写 SQL 留在 `main/legacy-data-names.ts` |
 | 死 IPC | 经调用点普查无生产调用方的 0.1.x/0.2.x 通道；仍有用户可达能力的先承接再删 |
 
-删除前逐项确认无生产调用方（`rg` 两条独立轴）；ADR-053 的数据根迁移与旧来源保留不在清单内。
+删除前逐项确认无生产调用方（`rg` 两条独立轴）；ADR-053 的数据根迁移与旧来源保留不在清单内。`main/first-party-seed.ts` 不是一次性迁移：第一方预装包的随包清单读取与 semver 比较有 7 个稳态调用方（`packages-store/{catalog,packages}.ts`、`ext-install-planner.ts`、`ext-package-uninstall.ts`、`first-party-reconcile.ts`、`host-code-supervisor.ts`、`remote-catalog.ts`），保留。
 
 被否决：先新壳后底座（双路由/PTY 丢失）、独立设置写队列（重复版本权威）、仅路径预览（丢云产物/MCP 重开）、把独立 HTML 系统窗口随主窗口切页隐藏（未获授权的用户惊奇）、运行时 main 导入 renderer（跨世界依赖）、统一阻塞审批卡（增加用户打断）。
 

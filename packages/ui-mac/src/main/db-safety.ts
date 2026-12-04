@@ -20,7 +20,6 @@ export const SQLITE3 = sqliteBinary()
 
 export type ExecResult = { code: number; stdout: string; stderr: string }
 export type Exec = (args: string[]) => Promise<ExecResult>
-export type ExecSync = (args: string[]) => ExecResult
 
 export type FsDeps = {
   exists(p: string): boolean
@@ -168,7 +167,7 @@ function sqlQuote(path: string): string {
 }
 
 // 备份与导出的步骤只写一份(生成器:每次 yield 一条 sqlite3 调用,收回它的结果);
-// 异步驱动给启动预检 / 菜单,同步驱动给升级迁移(naming-migration-db.ts 在第一个异步边界之前跑)。
+// 驱动给启动预检 / 菜单。
 type ExecSteps<T> = Generator<string[], T, ExecResult>
 
 async function runAsync<T>(steps: ExecSteps<T>, exec: Exec): Promise<T> {
@@ -177,21 +176,6 @@ async function runAsync<T>(steps: ExecSteps<T>, exec: Exec): Promise<T> {
     let result: ExecResult
     try {
       result = await exec(step.value)
-    } catch (error) {
-      step = steps.throw(error)
-      continue
-    }
-    step = steps.next(result)
-  }
-  return step.value
-}
-
-function runSync<T>(steps: ExecSteps<T>, exec: ExecSync): T {
-  let step = steps.next()
-  while (!step.done) {
-    let result: ExecResult
-    try {
-      result = exec(step.value)
     } catch (error) {
       step = steps.throw(error)
       continue
@@ -246,11 +230,6 @@ function* backupSteps(opts: BackupOpts): ExecSteps<BackupResult> {
 
 export function createVerifiedBackup(opts: BackupOpts & { exec: Exec }): Promise<BackupResult> {
   return runAsync(backupSteps(opts), opts.exec)
-}
-
-/** 同一套步骤的同步驱动(升级迁移在启动同步段内备份会话库;方案 §8-3)。 */
-export function createVerifiedBackupSync(opts: BackupOpts & { exec: ExecSync }): BackupResult {
-  return runSync(backupSteps(opts), opts.exec)
 }
 
 function* exportSteps(opts: {

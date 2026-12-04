@@ -1,2 +1,10 @@
-// features/preview 唯一公开入口:右栏唯一动态预览(ADR-058 决定 1～3,DESIGN §4.2)。
+// features/preview 唯一公开入口:右栏「审查 | 文件 | 终端」+ 唯一动态预览(ADR-058 决定 1～3,DESIGN §4.2)。
 export * from "./preview-history"
+export { createPreviewStore, type PreviewStore, type RailTab } from "./preview-store"
+export { SessionRightRail, type SessionRightRailProps } from "./session-right-rail"
+export { PreviewPane, DeliveryCard, railKindOf } from "./preview-pane"
+export { FilesPanel, artifactSource, openable, relativeOf, sortNodes, type ArtifactScope, type FilesFilter, type FilesPanelProps } from "./files-panel"
+export { createArtifactDelivery, deliveryBusy, phaseOfVerify, windowDeliveryApi, type ArtifactDelivery, type DeliveryApi, type DeliveryPhase, type DeliveryTarget } from "./artifact-delivery"
+export { createMediaSeekBridge, mediaKindOf, type MediaKind, type MediaSeekBridge } from "./media"
+export { readWorkspaceBytes, refusalText, sanitizeSvg, type BytesResult, type WorkspaceReadApi } from "./preview-io"
+export { NativeSlot, boundsOf, type NativeBounds, type NativeClaimer } from "./native-slot"

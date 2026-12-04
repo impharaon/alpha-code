@@ -5,6 +5,7 @@
 // ③ 读者不在底部时保持他正在看的那一块不动 —— 上方的岛挂载、重绘导致的高度变化由滚动补偿抵消。
 import { createEffect, onCleanup, onMount } from "solid-js"
 import "./timeline.css"
+import { findTimestamps, formatTime } from "../../design-system"
 import { patchMarkdown, splitMarkdownBlocks, type MarkdownBlock } from "../../services/markdown-stream"
 import { renderProseWithMath, findMath } from "./math"
 import { createRichBlockRegistry, type RichBlockRegistryOptions } from "./rich-block-registry"
@@ -15,6 +16,8 @@ export type RichMarkdownProps = {
   class?: string
   /** 滚动容器:给出则在补丁前后保持阅读位置。 */
   scroller?: () => HTMLElement | undefined
+  /** 给出则正文里的 [mm:ss] / [h:mm:ss] 成为跳转点,点了交给它(跳到当前预览中的音视频)。 */
+  onSeekMedia?: (seconds: number) => void
 } & Partial<RichBlockRegistryOptions>
 
 const BOTTOM_SLACK = 4
@@ -35,16 +38,51 @@ export function keepReadingPosition(scroller: HTMLElement | undefined, run: () =
   if (anchor && before !== undefined && anchor.isConnected) scroller.scrollTop += anchor.getBoundingClientRect().top - before
 }
 
-/** 含公式的文字块就地排版;块 hash 记在 `data-math-hash`,没变就跳过(morphdom 重绘会清掉它)。 */
-export function typesetMath(container: HTMLElement, blocks: readonly MarkdownBlock[]) {
+/**
+ * 文字块的就地加工:含公式的块排好公式;`timestamps` 时把 [mm:ss] 变成跳转点。块 hash 记在 `data-prose-hash`,
+ * 没变就跳过(块一旦被 morphdom 重绘,这个标记也随之清掉,下一轮重新加工)。
+ */
+export function decorateProse(container: HTMLElement, blocks: readonly MarkdownBlock[], options: { timestamps: boolean }) {
+  const mark = `${options.timestamps ? "t" : "-"}`
   blocks.forEach((block, index) => {
     if (block.kind !== "prose") return
     const element = container.children[index]
     if (!(element instanceof HTMLElement) || element.dataset.markdownHash !== block.hash) return
-    if (element.dataset.mathHash === block.hash || findMath(block.raw).length === 0) return
-    element.innerHTML = renderProseWithMath(block.raw).html
-    element.dataset.mathHash = block.hash
+    if (element.dataset.proseHash === `${block.hash}${mark}`) return
+    if (findMath(block.raw).length > 0) element.innerHTML = renderProseWithMath(block.raw).html
+    if (options.timestamps) linkTimestamps(element)
+    element.dataset.proseHash = `${block.hash}${mark}`
   })
+}
+
+const NO_LINK = "code, pre, a, .katex, [data-seek]"
+
+/** 把文字里的 [mm:ss] 换成可点、可键盘触发的跳转链接(不改代码、公式与已有链接里的文字)。 */
+export function linkTimestamps(element: HTMLElement) {
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+  const targets: Text[] = []
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const text = node as Text
+    if (text.parentElement?.closest(NO_LINK)) continue
+    if (findTimestamps(text.data).length > 0) targets.push(text)
+  }
+  for (const text of targets) {
+    const fragment = document.createDocumentFragment()
+    let last = 0
+    for (const hit of findTimestamps(text.data)) {
+      fragment.append(text.data.slice(last, hit.index))
+      const link = document.createElement("a")
+      link.href = "#"
+      link.className = "ui-ts"
+      link.dataset.seek = String(hit.seconds)
+      link.setAttribute("aria-label", `跳到 ${formatTime(hit.seconds)}`)
+      link.textContent = hit.text
+      fragment.append(link)
+      last = hit.index + hit.length
+    }
+    fragment.append(text.data.slice(last))
+    text.replaceWith(fragment)
+  }
 }
 
 export function RichMarkdown(props: RichMarkdownProps) {
@@ -65,7 +103,7 @@ export function RichMarkdown(props: RichMarkdownProps) {
       const blocks = splitMarkdownBlocks(props.text, props.streaming ?? false)
       keepReadingPosition(props.scroller?.(), () => {
         patchMarkdown(target, blocks, hooks)
-        typesetMath(target, blocks)
+        decorateProse(target, blocks, { timestamps: props.onSeekMedia !== undefined })
         registry.mountAll(target)
       })
     })
@@ -74,5 +112,11 @@ export function RichMarkdown(props: RichMarkdownProps) {
     if (container) patchMarkdown(container, [], hooks)
     registry.disposeAll()
   })
-  return <div ref={container} class={["md-root", "rich-md", props.class].filter(Boolean).join(" ")} data-streaming={props.streaming ? "" : undefined} />
+  const onClick = (event: MouseEvent) => {
+    const link = (event.target as Element | null)?.closest?.<HTMLElement>("[data-seek]")
+    if (!link || !container?.contains(link) || !props.onSeekMedia) return
+    event.preventDefault()
+    props.onSeekMedia(Number(link.dataset.seek))
+  }
+  return <div ref={container} class={["md-root", "rich-md", props.class].filter(Boolean).join(" ")} data-streaming={props.streaming ? "" : undefined} onClick={onClick} />
 }

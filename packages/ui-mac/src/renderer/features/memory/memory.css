@@ -1,0 +1,12 @@
+/* 记忆与存储、上下文圆环、会话信息(样张 #settings-memory-storage)。只用令牌。 */
+.cp-memory__actions { display: flex; align-items: center; gap: var(--a-space-1); }
+.cp-context { display: flex; flex-direction: column; gap: var(--a-space-2); min-width: 280px; }
+.cp-context__head { font-size: var(--a-text-md); }
+.cp-context__section { font-size: var(--a-text-xs); color: var(--a-text-tertiary); }
+.cp-context__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--a-space-1); }
+.cp-context__row { display: grid; grid-template-columns: 1fr auto auto; gap: var(--a-space-3); font-size: var(--a-text-sm); }
+.cp-context__label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cp-session-info { display: flex; flex-direction: column; gap: var(--a-space-3); min-width: 260px; }
+.cp-session-info__actions { display: flex; gap: var(--a-space-2); justify-content: flex-end; }
+.cp-num { font-variant-numeric: tabular-nums; }
+.cp-dim { color: var(--a-text-tertiary); }

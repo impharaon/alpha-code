@@ -1,0 +1,12 @@
+/* 顶栏活动胶囊(样张 #topbar-activity)。只用令牌。 */
+.cp-activity { display: flex; flex-direction: column; gap: var(--a-space-2); min-width: 320px; max-width: 400px; }
+.cp-activity__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--a-space-2); }
+.cp-activity__row { display: flex; align-items: flex-start; gap: var(--a-space-2); }
+.cp-activity__body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--a-space-1); }
+.cp-activity__title { font-size: var(--a-text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cp-activity__meta { display: flex; flex-wrap: wrap; gap: var(--a-space-2); font-size: var(--a-text-xs); color: var(--a-text-secondary); }
+.cp-activity__num { font-variant-numeric: tabular-nums; }
+.cp-activity__error { color: var(--a-text-secondary); }
+.cp-activity__actions { display: flex; gap: var(--a-space-1); }
+.cp-activity__section { font-size: var(--a-text-xs); color: var(--a-text-tertiary); padding-top: var(--a-space-1); }
+.cp-activity__trigger { display: inline-flex; align-items: center; gap: var(--a-space-2); }

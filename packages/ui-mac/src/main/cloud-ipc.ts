@@ -47,6 +47,7 @@ import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
 import { openWalletWindow } from "./wallet-window"
 import { createCloudNativeTools, viaMainCloudHttp } from "./cloud-native-tools"
 import { cloudAccessState } from "./codepuppy-auth"
+import { activityHub, cloudRunActivity, cloudRunCancellable } from "./activity-ipc"
 import type { CloudRunReady } from "../shared/cloud-native-bridge"
 
 // REQ-020 T4(ADR-021 §1 diff-only):hub 的 code-review dispatch 入口只送 diff,不送全库。
@@ -167,7 +168,19 @@ const tracker = createCloudRunTracker({
     }),
   saveDeps: runSaveDeps,
   afterSave: afterRunSaved,
-  broadcast: (state) => broadcast("cloud-run-state", state),
+  broadcast: (state) => {
+    broadcast("cloud-run-state", state)
+    // 活动胶囊(spec BR-06):取消转发给既有的云任务取消口;服务端已不可取消的状态不给取消。
+    activityHub.upsert(
+      cloudRunActivity(state),
+      cloudRunCancellable(state)
+        ? async () => {
+            const result = await cancelCloudJob(state.runId)
+            return "error" in result ? { ok: false, code: "failed", message: result.error } : { ok: true }
+          }
+        : undefined,
+    )
+  },
   wait: (attempt) => new Promise((resolve) => setTimeout(resolve, deliveryRetryDelayMs(attempt))),
   log: (message) => getLogger().warn(message),
 })
@@ -469,6 +482,17 @@ export function registerCloudIpcHandlers() {
     downloads.set(key, ctrl)
     const onDestroyed = () => ctrl.abort()
     wc.once("destroyed", onDestroyed)
+    // 活动胶囊(spec BR-06):在途下载可从胶囊取消,取消口就是本次下载自己的 AbortController。
+    const activityId = `artifact-download:${directory}:${runId}:${artifactId}`
+    const activity = (status: "running" | "success" | "error" | "cancelled", progress?: { done: number; total?: number }, error?: string) =>
+      activityHub.upsert(
+        { id: activityId, kind: "artifact-download", title: desiredName, status, origin: { directory }, ...(progress ? { progress: { ...progress, unit: "bytes" as const } } : {}), ...(error ? { error } : {}) },
+        () => {
+          ctrl.abort()
+          return { ok: true }
+        },
+      )
+    activity("running")
     try {
       fs.mkdirSync(path.dirname(target), { recursive: true })
       const outcome = await downloadCloudArtifactTo(
@@ -479,6 +503,7 @@ export function registerCloudIpcHandlers() {
           signal: ctrl.signal,
           onProgress: (p) => {
             if (!wc.isDestroyed()) wc.send("cloud-artifact-progress", { runId, artifactId, ...p })
+            activity("running", { done: p.bytes, ...(p.total !== undefined ? { total: p.total } : {}) })
           },
         },
         (input) => finalizeArtifactWithQuota(directory, runId, input),
@@ -498,9 +523,11 @@ export function registerCloudIpcHandlers() {
           if (reg.ok) void tracker.reverify(directory, runId)
         }
       }
+      activity(outcome.ok ? "success" : ctrl.signal.aborted ? "cancelled" : "error", undefined, outcome.ok ? undefined : outcome.error)
       return outcome
     } catch (error) {
       // downloadCloudArtifactTo 自身不抛;这里兜底 mkdir 等本地失败(错误文案不含 token)。
+      activity("error", undefined, "disk")
       return { ok: false, error: "disk", detail: error instanceof Error ? error.message : "local failure" }
     } finally {
       downloads.delete(key)

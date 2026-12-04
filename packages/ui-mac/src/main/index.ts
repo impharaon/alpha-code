@@ -7,6 +7,16 @@ import type { SessionGrantsEndedEventWire } from "../shared/ext-session-grant-wi
 import { cleanupLegacyLayout } from "./layout-cleanup"
 import { initializePackagesStore, closePackagesStore, packagesStore } from "./packages-store/service"
 import { layoutPaths } from "./user-data-layout"
+// DESIGN-desktop-ux-standardization §4.6(U-06,Slice 3C):活动、记忆、会话检查、运行环境四个领域服务。
+import { connectMcpTaskActivity, registerActivityIpc } from "./activity-ipc"
+import { registerMemoryIpc } from "./memory-ipc"
+import { registerSessionInspectorIpc } from "./session-inspector-ipc"
+import { MEMORY_CONTEXT_DIR } from "../shared/memory-context"
+import { registerRuntimesIpc } from "./runtimes-ipc"
+import { codepuppyGlobalRoot } from "./engine-config-truth"
+import { pinnedFileAuthority } from "./connector-launch-host"
+import { hostLauncherPlatform } from "./connector-launchers"
+import { readPinnedFiles } from "./pinned-files"
 import { writeLayerFile } from "./layer-file"
 import { configureUserDataPath } from "./user-data-path"
 import { stopPackageManagerExecutions } from "./package-manager-execution"
@@ -914,6 +924,26 @@ const main = Effect.gen(function* () {
   const isAppRenderer = (id: number) => BrowserWindow.getAllWindows().some((window) => window.webContents.id === id)
   const mcpAppBindings = new Set<string>()
   registerMcpIpc({ isAppRenderer, consents: mcpSkillConsents, runtime: mcpRuntime, onTaskChange: onMcpRuntimeChange, appBindings: mcpAppBindings })
+  registerActivityIpc({ isAppRenderer })
+  connectMcpTaskActivity({ runtime: mcpRuntime, onTaskChange: onMcpRuntimeChange })
+  registerMemoryIpc({ isAppRenderer, globalRoot: codepuppyGlobalRoot })
+  registerSessionInspectorIpc({
+    isAppRenderer,
+    engine: () => Effect.runPromise(Deferred.await(serverReady)).catch(() => null),
+    instructionFiles: () => [
+      { id: "codepuppy-identity", label: "Code Puppy 身份", file: layoutPaths(app.getPath("userData")).identity },
+      { id: "codepuppy-behavior", label: "Code Puppy 行为规则", file: layoutPaths(app.getPath("userData")).behavior },
+    ],
+    memoryContextDir: () => join(codepuppyGlobalRoot(), MEMORY_CONTEXT_DIR),
+  })
+  registerRuntimesIpc({
+    isAppRenderer,
+    manifest: readPinnedFiles(),
+    launcherPlatform: hostLauncherPlatform(),
+    osPlatform: process.platform,
+    userData: app.getPath("userData"),
+    files: () => pinnedFileAuthority(app.getPath("userData")),
+  })
   registerIpcHandlers({
     mcpApps: {
       carrier: createElectronMcpAppCarrier({

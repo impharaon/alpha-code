@@ -17,6 +17,7 @@ const HOSTS: Host[] = [
   { title: "#1911 3A 外壳切模式与对话保活、自动化与定制中心挂进新外壳、设置页自动保存(正在保存 / 已保存 / 失败保留选择并重试 / 本地设置损坏重基与恢复)与 ⌘K(分组过滤、高亮、异步文件、上下回绕、回车执行、Esc 关闭)", cases: "test-component/app-shell.cases.ts", pass: 10, timeout: 120_000 },
   { title: "#1557 模型目录刷新失败不在全局层(真组件用例)", cases: "test-component/catalog-failure-banner.cases.ts", pass: 3, timeout: 60_000 },
   { title: "#1909 设计系统真组件:七态状态、四态边界、禁用原因、设置行保存态、SchemaForm 校验与多选、DataTable 排序与 CSV、Chart、排队栏与审批卡、Slider 受控按键、RadioGroup 禁用原因项", cases: "test-component/design-system.cases.ts", pass: 17, timeout: 120_000 },
+  { title: "#1911 Slice 3C 真组件:活动胶囊空闲不占位/先快照后增量/真实取消与回到对话、账户与用量、模型矩阵与密钥测连通、记忆与可回收缓存、上下文圆环、运行环境", cases: "test-component/domain-surfaces.cases.ts", pass: 10, timeout: 120_000 },
   { title: "#903 /new-session 非法 draft 与水合中的真组件用例", cases: "test-component/draft-route-gate.cases.ts", pass: 5, timeout: 60_000 },
   { title: "package safe view and admission traverse the production ExtensionHub card and ExtensionDetail paths", cases: "test-component/ext-package-detail-wiring.cases.ts", pass: 15, timeout: 60_000 },
   { title: "项目信任组件:不完整下次再查、已有决定不再查、允许后重载(ext-trust-watcher.cases.ts,3 条)", cases: "test-component/ext-trust-watcher.cases.ts", pass: 3, timeout: 60_000 },

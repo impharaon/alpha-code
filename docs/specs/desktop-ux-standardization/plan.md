@@ -204,6 +204,23 @@ cases 文件头记录了逐条反向验证(去掉身份比较、坏格式收起�
 - 3B:Office 版式失败时提示改用快速查看或其他应用;LibreOffice 组件引导归 3C 组件就绪状态,本车道未做。
 - 3B:三块界面尚未接进生产会话页(接线归集成)。
 
+### 3C 活动 + 账户用量 + 模型/BYOK + 记忆与组件
+
+- 契约:§4.6 类型集中在 `shared/domain-services.ts`;main 各一个 `*-ipc.ts`(activity / memory / session-inspector / runtimes,账户在 `account-ipc.ts` 加 `account-daily-usage`),preload 同名命名空间,renderer `services/*` 只转发,界面在 `features/{activity,account,models,memory,runtimes}`,各自经 `index.ts` 导出。
+- 顺序:main 服务与测试 → preload → renderer 服务与五个界面 → 真组件用例(`test-component/domain-surfaces.cases.ts`,宿主 `renderer/subprocess-cases.test.ts` 精确 10 条)。
+- §10 ② 核实:MCP 后台任务没有快照端口,活动汇聚器从 `mcp.task.changed` 事件累积,`mcp.location.closed` / `mcp.engine.stopped` 时清掉;取消走 `tasks.cancel`。云任务与产物下载在 `cloud-ipc.ts` 原调用链上报。
+- §10 ③ 核实:语音模型与 LibreOffice 复用 `pinnedFileAuthority` 下载;LibreOffice 只在核验后写的 `document-runtime.json` 对得上钉版且 soffice 在位时算就绪,只下载未解压算未就绪。CLI 原先在 main 没有处理器,按编排器裁决补上:`main/cli-installer.ts` 写 `~/.local/bin/codepuppy`(打开 app;`codepuppy <目录>` 走既有 `opencode://open-project` 深链),`ipc.ts` 注册 `install-cli`,运行环境页与菜单共用同一安装器;只装 macOS 安装版,不覆盖别人的同名文件。
+- 记忆进对话(ADR-045,编排器裁决):OpenCode 2 的插件没有 `config` 钩子,注入配置里的 `instructions` 又是整个引擎共用的,所以 ext 改在每次请求的 `session.context` 钩子按本 Location 的 projectKey 现读 main 渲染的文件,追加登记过的外框 `user.memory-context`(背景、不是指令那句在外框里,文件只装用户的字)。projectKey / 目录 / 上限在零依赖的 `shared/memory-context.ts`,文件名在 `shared/memory-context-file.ts`;一键关 `CODEPUPPY_MEMORY_INJECT_DISABLE` / `ALPHA_MEMORY_INJECT_DISABLE` 由 main 读、经启动文档可选字段 `memory.injectDisabled` 交给 ext(`CODEPUPPY_*` 不进 sidecar 环境)。
+- 证明:AC-10 `activity-ipc.test.ts`(快照 + 增量、取消转交来源、云任务七态投影、MCP 任务)+ 用例「空闲不占位 / 先快照后增量 / 取消与回到对话」;AC-11 `codepuppy-account.test.ts` 近七日聚合 + 用例「账户与用量」「模型矩阵与密钥测连通」;AC-12 `memory-ipc.test.ts`(写入即同步渲染、候选确认后才带入、未归属不带入)+ ext `context-injection.test.ts` ③l(真宿主 + 真 CodePuppyExt + main 的真记忆存储:保存后下一次请求多一段登记过的记忆段、删除后不再带入、一键关不带)+ `session-inspector-ipc.test.ts` + 用例「记忆与可回收缓存」「上下文圆环」;AC-14 会话统计 / 导出 `session-inspector-ipc.test.ts`、运行环境 `runtimes-ipc.test.ts`(含 CLI 安装 / 修复 / 不覆盖、启动脚本把任意目录逐字节编成深链)+ 用例。反向:去掉空闲门、去掉早到增量缓冲、去掉安装调用、拿掉记忆钩子、去掉 soffice 在位判据、去掉启动脚本的逐字节编码,对应用例各自转红。
+
+### 偏离记录
+- 2026-12-04 · 3C:ADR-045 的接缝在 2.x 上改走 `session.context` 钩子(见上);删除后**下一次请求**即不再带入,已发出的请求不改写。ADR-045 正文仍写 v1 的 `cfg.instructions`,订正归 ADR 维护方。
+- 2026-12-04 · 3C:CLI 入口只是打开 app 的启动脚本 —— 本版本没有独立的命令行二进制(引擎嵌在 app 里,RunAsNode fuse 关);Windows / 开发版显示不支持;`~/.local/bin` 是否在 PATH 按主进程的 PATH 判断。
+- 2026-12-04 · 3C:上下文构成不含 MCP 来源 —— 引擎不给 MCP 说明的字节数,不估算。
+- 2026-12-04 · 3C:近七日花费按账本第一页 200 条、UTC 日切分聚合;超过 200 条的会少算。
+- 2026-12-04 · 3C:主进程层非测试源码 +982 行,超 `scripts/module-size-ratchet.tsv` 的 tree 基线(警告不拦);该表不在本车道文件内,抬基线留给整合者按实测一次处理。
+- 2026-12-04 · 3C:界面接进外壳所需的 props(`onOpenOrigin`、`onOpenSettings`、`projectDirectory`、`SessionRef`)由 3A 整合时传入,本车道不改 `shell/**`。
+
 ## Slice 4 · 发版 v0.3.2(#1912)
 
 - 依据:owner U-05「本session 作为 0.3.2 的发包全部纳入本期开发」;发布流程归 delivery-ship。

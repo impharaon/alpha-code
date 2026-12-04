@@ -63,6 +63,7 @@ import { createAgentMentionHooks } from "./agent-mention-hooks"
 import { providerAllowList, providerAllowTail, refuseOutsideProviderAllowList } from "./provider-allow"
 import { inProcessEngine } from "../../ui-mac/src/main/in-process-engine"
 import { PROJECT_HIDDEN_DIR } from "../../ui-mac/src/shared/project-hidden-dir"
+import { memoryContextSegment } from "./memory-context"
 import { nativeFileBlocked, nativeFileKey, type NativeFileSource } from "../../schema/src/codepuppy-project-config"
 
 // ── `#1665` I2:进程级对象(定制中心桥 + 重载调度器)──────────────────────────────────────────────
@@ -375,6 +376,12 @@ export const CodePuppyExt: Plugin.Plugin = {
         for (const result of previewDiagnostics.values()) event.system.push({ type: "text", text: renderWrapper(PACKAGE_LANGUAGE_CONTEXT_ID, languageResultText(result)) })
         previewDiagnostics.clear()
       })
+      // ADR-045:本项目的长期记忆,每次请求现读 main 渲染的文件(memory-context.ts);一键关在启动文档 `memory.injectDisabled`。
+      if (!bootstrap.memory?.injectDisabled)
+        await context.session.hook("context", event => {
+          const segment = memoryContextSegment(bootstrap.paths.globalRoot, directory)
+          if (segment) event.system.push({ type: "text", text: segment })
+        })
       // S-10: the agent prompts ext itself injected (applyPromptTakeover), by agent, with their exact bytes. An output style
       // that drops default coding instructions replaces only these and the engine's marked fallback. Registered after request
       // assembly, so the style body is sent as its source wrote it.

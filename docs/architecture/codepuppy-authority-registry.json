@@ -860,7 +860,7 @@
       "adr": [
         "ADR-033"
       ],
-      "lane": "L6 (#1668) per ruling item 1",
+      "lane": "L6 (#1668) per ruling item 1; owned services since #1911 3D",
       "takeovers": [
         "packages/core/src/permission.ts",
         "packages/core/src/permission",
@@ -884,45 +884,21 @@
         "packages/client/src/generated/types.ts"
       ],
       "mechanism": {
-        "file": "packages/ui-mac/src/engine-adapter/contract/receipts.ts",
-        "ladder": "L6 adapter (derivation per docs/architecture/2026-11-09-1662-permission-reply-measurements.md: the receipt is synthesized from the displayed snapshot's fingerprint, the replied events of the reply's cascade window and a decision cache; no kernel re-take)"
+        "file": "packages/ui-mac/src/renderer/services/engine-approvals.ts",
+        "ladder": "L6 renderer service (createReceiptLedger + createApprovalEngine: the receipt is synthesized from the displayed snapshot's fingerprint, the replied events of the reply's cascade window and a decision cache, per docs/architecture/2026-11-09-1662-permission-reply-measurements.md; no kernel re-take)"
       },
       "tests": [
         {
-          "file": "packages/ui-mac/src/engine-adapter/permission-reply.test.ts",
-          "name": "v1 通道(审批卡的实际路径):once 经 replyPermissionV1 落到引擎,冻结 feed 收卡;v2 入口回 `{data: 收据}`,收据各字段齐"
+          "file": "packages/ui-mac/src/renderer/services/engine-sync.test.ts",
+          "name": "the feed announces each request once, settles it once, and replies through the receipt ledger"
         },
         {
-          "file": "packages/ui-mac/src/engine-adapter/permission-reply.test.ts",
-          "name": "反向臂:没有适配器合成收据(2.x 回复只回 204)⇒ permission-surface 的取法当场报缺收据"
+          "file": "packages/ui-mac/src/renderer/services/engine-sync.test.ts",
+          "name": "receipt ledger (ADR-033): a reject lists the same session's cascade, another session's request stays, late replied frames still count"
         },
         {
-          "file": "packages/ui-mac/src/engine-adapter/permission-reply.test.ts",
-          "name": "交出后引擎里同一 id 的内容变了 ⇒ 409 ConflictError,卡片判为冲突,什么都不发;对照:内容没变照常发出"
-        },
-        {
-          "file": "packages/ui-mac/src/engine-adapter/permission-reply.test.ts",
-          "name": "v2 命令的指纹不是那份快照 ⇒ 409;这个窗口从没交出过的请求 ⇒ 409(决定没绑在显示过的快照上)"
-        },
-        {
-          "file": "packages/ui-mac/src/engine-adapter/permission-reply.test.ts",
-          "name": "同一命令再来一次 ⇒ 同一张收据,引擎只收到一次;反向臂:真引擎对同一 id 的第二次回复是 404(采样)"
-        },
-        {
-          "file": "packages/ui-mac/src/engine-adapter/permission-reply.test.ts",
-          "name": "reject A1 ⇒ 收据列出 A1 与同会话的 A2,另一会话的 B1 不动;replied 帧晚于回复响应到达也不漏(与真引擎采样的收据一致)"
-        },
-        {
-          "file": "packages/ui-mac/src/engine-adapter/permission-reply.test.ts",
-          "name": "反向臂:收据只列目标(没有事件窗口)⇒ 冻结 feed 里同会话的 A2 一直挂着"
-        },
-        {
-          "file": "packages/ui-mac/src/engine-adapter/permission-reply.test.ts",
-          "name": "收据指纹 = GET /permission 交出的 v1 请求的 sessionID / permission / patterns / always / metadata / tool 的 sha256;真引擎采样的命令与收据也是这个值"
-        },
-        {
-          "file": "packages/ui-mac/src/engine-adapter/permission-reply.test.ts",
-          "name": "反向臂:按引擎原始字段算的旧指纹(`#1668` 的算法)走 v2 入口 ⇒ 409,引擎一个字节的回复都没收到"
+          "file": "packages/ui-mac/src/renderer/services/engine-sync.test.ts",
+          "name": "receipt ledger (ADR-033): the fingerprint is the displayed snapshot's sha256; one over the engine's raw fields is a conflict and no reply is sent"
         }
       ]
     },
@@ -1584,26 +1560,22 @@
       "adr": [
         "ADR-041"
       ],
-      "lane": "L6 (#1668)",
+      "lane": "L6 (#1668); owned services since #1911 3D",
       "takeovers": [
         "packages/opencode/src/session/prompt.ts"
       ],
       "mechanism": {
-        "file": "packages/ui-mac/src/engine-adapter/opencode2/v1-shapes.ts",
-        "ladder": "L6 adapter (at each turn boundary events.ts / routes.ts fetch GET /api/session/:id/diff?from=<turnAnchor> and attach it to the turn's v1 user message for turnDiffsOf)"
+        "file": "packages/ui-mac/src/renderer/services/engine-events.ts",
+        "ladder": "L6 renderer service (at each turn boundary the projector fetches GET /api/session/:id/diff?from=<turnAnchor> and engine-shapes withTurnDiffs attaches it to the turn's user message for turnDiffsOf)"
       },
       "tests": [
         {
-          "file": "packages/ui-mac/src/engine-adapter/turn-diffs.test.ts",
-          "name": "事件流 → 冻结归约器 → turnDiffsOf:读到 2.x 这个回合的改动(b.txt 新增一行)"
+          "file": "packages/ui-mac/src/renderer/services/engine-sync.test.ts",
+          "name": "text streams by delta, the step snapshot lands the messages and turn diff, the turn ends idle"
         },
         {
-          "file": "packages/ui-mac/src/engine-adapter/turn-diffs.test.ts",
-          "name": "反向臂:不在回合边界取 2.x 的逐回合 diff ⇒ 面板读到空(审阅面板显示「没有改动」)"
-        },
-        {
-          "file": "packages/ui-mac/src/engine-adapter/turn-diffs.test.ts",
-          "name": "通知在 idle 之后自己开回合(fixtures/parity.json):从通知取这个回合的改动,面板读得到"
+          "file": "packages/ui-mac/src/renderer/services/engine-sync.test.ts",
+          "name": "review turn supply: at the turn boundary the 2.x diff from the turn's user message reaches the review panel's reader"
         }
       ]
     },

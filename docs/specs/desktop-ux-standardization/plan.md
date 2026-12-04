@@ -220,6 +220,11 @@ cases 文件头记录了逐条反向验证(去掉身份比较、坏格式收起�
 - 2026-12-04 · 3C:近七日花费按账本第一页 200 条、UTC 日切分聚合;超过 200 条的会少算。
 - 2026-12-04 · 3C:主进程层非测试源码 +982 行,超 `scripts/module-size-ratchet.tsv` 的 tree 基线(警告不拦);该表不在本车道文件内,抬基线留给整合者按实测一次处理。
 - 2026-12-04 · 3C:界面接进外壳所需的 props(`onOpenOrigin`、`onOpenSettings`、`projectDirectory`、`SessionRef`)由 3A 整合时传入,本车道不改 `shell/**`。
+- 2026-12-04 · 3D · `electron.vite.config.ts` 不再引 `@opencode-ai/app/vite` 与冻结 app 的 `publicDir`:插件自有在 `scripts/renderer-vite.ts`(Solid、Tailwind、渠道常量、ES worker),图标/主题预载/字体在 `src/renderer/public/`。**仍保留一项过渡**:`@` 别名指向冻结 app 源码 —— 只要 `index.tsx` 还挂 `AppInterface`,冻结 app 内部的 `@/…` 导入就要靠它解析;卸壳删包的同一提交删掉它。
+- 2026-12-04 · 3D · i18n 词典自有化:ui-mac 自有代码实际只读冻结 app 词典 1120 个键里的 97 个 —— 90 个 `desktop.*` 原生文案(跨进程契约,原生菜单要用)按语种放 `shared/desktop-native-translations.ts`(英文原文仍是 `desktop-menu-contract.ts`),另 7 个界面键并入 16 份自有词典。其余 1000 余键只服务冻结 app 自己的界面,随冻结包删除,不搬。
+- 2026-12-04 · 3D · **有状态消费方的数据源切换未在本车道完成**:`PermissionWatcher`/`PermissionDialog`(含 `engine-v1:` 指纹回落与只在 v1 卡上可达的「本次会话/在此项目」三种按钮判定)、`terminal-engine-adapter.tsx`、`review-panel.tsx`、`use-projects.ts`、`use-extensions.ts`、`package-account-auth.ts`、`background-problem-watcher.tsx`、`codepuppy-composer.tsx`/`composer-autocomplete.tsx` 的客户端、`pending-image-sends.ts`、`UpstreamDialogHost.tsx`。它们要读的 `useServer`/`useServerSync`/`useTerminalEngineHandle`/MCP 登录登记处,都要由 3A 外壳在同一棵 provider 树里各建一份;在 `AppInterface` 仍挂载时单独切任何一个,都会出现两份同步、两份登录登记处或无 provider 可读(ADR-037 决策 5)。指纹回落须与审批卡改读 `stores/engine-permissions` 同一提交删,且按钮判定改按请求事实(`metadata.policy`)而不是指纹前缀;`v2` 那一支与 `grantScope: project` 是否仍可达,按 2d 记录③在该提交先确认(`engine-adapter` 从不发项目范围)。归集成提交(挂 AppShell 的同一提交)。
+- 2026-12-04 · 3D · 纯模块只切了类型来源与数据源无关的部分(模型选择器/默认模型/输入框状态/模型契约/停靠区模型列表/MCP 登录卡改读 `shared/engine-types`);仍由冻结 store 喂数据的(`pending-image-sends`、时间线 `Message`/`Part`)保持 v1 类型,实测一切就在调用点断开(`session-timeline.tsx:152`)。
+- 2026-12-04 · 3D · 权威登记册 `adr033-decision-receipt`、`l1r-review-turn-supply` 改指 `renderer/services/engine-{approvals,events}.ts`,证明用例在 `services/engine-sync.test.ts`(原生客户端走生产连线、引擎换成内存实现),各带一次变异转红记录;未新增真引擎 `*.engine.cases.ts`。
 
 ## Slice 4 · 发版 v0.3.2(#1912)
 

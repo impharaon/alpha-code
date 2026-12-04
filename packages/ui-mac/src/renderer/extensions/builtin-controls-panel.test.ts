@@ -1,6 +1,6 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, expect, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -15,7 +15,7 @@ const directory = mkdtempSync(join(tmpdir(), "codepuppy-builtin-render-"))
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!, {
+  plugins: [solidPlugin(), {
     name: "builtin-test-entry",
     resolveId: (id) => id.endsWith("builtin-test-entry") ? "\0builtin-test-entry" : undefined,
     load: (id) => id === "\0builtin-test-entry" ? `

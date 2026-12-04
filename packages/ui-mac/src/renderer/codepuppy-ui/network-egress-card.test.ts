@@ -1,6 +1,6 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, expect, spyOn, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { build } from "vite"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -14,7 +14,7 @@ import { createEgressPassLog } from "../../main/network-egress-passes"
 import type { EgressPass } from "../../shared/network-egress-wire"
 
 const directory = mkdtempSync(join(tmpdir(), "codepuppy-network-render-"))
-await build({ configFile: false, logLevel: "silent", plugins: [appPlugin.at(-1)!], build: { outDir: directory, lib: { entry: join(import.meta.dir, "network-egress-test-runtime.tsx"), formats: ["es"], fileName: () => "runtime.js" }, rollupOptions: { output: { inlineDynamicImports: true } } } })
+await build({ configFile: false, logLevel: "silent", plugins: [solidPlugin()], build: { outDir: directory, lib: { entry: join(import.meta.dir, "network-egress-test-runtime.tsx"), formats: ["es"], fileName: () => "runtime.js" }, rollupOptions: { output: { inlineDynamicImports: true } } } })
 GlobalRegistrator.register()
 const runtime = await import(pathToFileURL(join(directory, "runtime.js")).href) as typeof import("./network-egress-test-runtime")
 const originalApi = Object.getOwnPropertyDescriptor(window, "api")

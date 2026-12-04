@@ -22,7 +22,7 @@ const rawCatalog = await rendererCatalogFixture()
 import type { Catalog } from "../extensions/catalog-types"
 import { catalogDescription } from "../extensions/ext-presentation"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { pathToFileURL } from "node:url"
@@ -213,7 +213,7 @@ describe("locale render smoke — dictionary self-consistency is not proof the r
         await build({
           configFile: false,
           logLevel: "silent",
-          plugins: [appPlugin.at(-1)!],
+          plugins: [solidPlugin()],
           build: {
             emptyOutDir: true,
             outDir: runtimeDirectory,

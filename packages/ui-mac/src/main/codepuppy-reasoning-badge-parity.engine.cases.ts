@@ -35,6 +35,7 @@ import { normalizeProviderList } from "../../../codepuppy-app/src/context/global
 import { buildModelPickerRows, type ModelPickerRow } from "../renderer/codepuppy-ui/model-picker-core"
 import { buildPromptRequest, DEFAULT_PERM, v1PromptModelFields } from "../renderer/codepuppy-ui/composer-state"
 import { createModelContract } from "../renderer/codepuppy-ui/model-contract"
+import type { ModelInfo } from "../shared/engine-types"
 import { byokModelMeta, isByokEngineId, TITLE_VARIANT_ALIAS } from "../shared/codepuppy-model-types"
 import { getModelCatalog } from "./codepuppy-models"
 import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
@@ -115,7 +116,7 @@ type Machine = {
     providers: unknown[]
     models: ModelV2Info[]
     /** composer 的模型合同(生产 createModelContract + 冻结 v1 SDK 客户端,`client.v2.model.list`)经生产适配器拿到的清单。 */
-    composer: { data?: ModelV2Info[]; error?: string }
+    composer: { data?: ModelInfo[]; error?: string }
   }>
 }
 type InjectedProviders = Record<string, { settings?: { baseURL?: string }; models?: Record<string, Injected> }>

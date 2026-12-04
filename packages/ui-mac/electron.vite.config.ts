@@ -1,9 +1,9 @@
 import { sentryVitePlugin } from "@sentry/vite-plugin"
 import { defineConfig } from "electron-vite"
-import appPlugin from "@opencode-ai/app/vite"
 import { brandI18nPlugin } from "./scripts/brand-i18n"
 import { createMainBuildContext, mainBuildForVite } from "./scripts/main-build-contract"
 import { patchUpstreamPlugin } from "./scripts/patch-upstream"
+import { rendererPlugins } from "./scripts/renderer-vite"
 import { UPSTREAM_LOGO_ALIAS } from "./scripts/upstream-logo-alias"
 
 const sentry =
@@ -53,11 +53,10 @@ export default defineConfig({
     plugins: [
       brandI18nPlugin({ strict: process.env.CODEPUPPY_PATCH_LENIENT !== "1" }),
       patchUpstreamPlugin({ strict: process.env.CODEPUPPY_PATCH_LENIENT !== "1" }),
-      appPlugin,
+      ...rendererPlugins(),
       sentry,
     ],
     resolve: { alias: [UPSTREAM_LOGO_ALIAS] },
-    publicDir: "../../../codepuppy-app/public",
     root: "src/renderer",
     build: {
       sourcemap: true,

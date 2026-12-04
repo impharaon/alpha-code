@@ -4,7 +4,7 @@
 // 后台状态来源用公开入口 `reportProblem` / `resolveProblem` 注册测试来源(工具服务连接的观察件待 R4 裁决)。
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, describe, expect, jest, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { readFileSync } from "node:fs"
@@ -17,7 +17,7 @@ const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-toast-lifetime-")
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!],
+  plugins: [solidPlugin()],
   build: {
     emptyOutDir: true,
     outDir: runtimeDirectory,

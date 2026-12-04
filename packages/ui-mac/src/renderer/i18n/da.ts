@@ -25,4 +25,11 @@ export const dict = {
     "CLI installeret i {{path}}\n\nGenstart din terminal for at bruge 'opencode'-kommandoen.",
   "desktop.cli.failed.title": "Installation mislykkedes",
   "desktop.cli.failed.message": "Kunne ikke installere CLI: {{error}}",
+  "command.palette": "Kommandopalette",
+  "common.goBack": "Gå tilbage",
+  "common.goForward": "Naviger fremad",
+  "error.dev.rootNotFound": "Rodelement ikke fundet. Har du glemt at tilføje det til din index.html? Eller måske er id-attributten stavet forkert?",
+  "session.error.notFound": "Denne samtale kan ikke findes",
+  "session.error.notFound.description": "Den er muligvis blevet slettet.",
+  "session.error.notFound.newSession": "Tilbage til en ny samtale",
 }

@@ -5,7 +5,7 @@
 
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, describe, expect, jest, setSystemTime, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -34,7 +34,7 @@ await build({
           ? join(import.meta.dir, "banner-providers-test-stub.ts")
           : undefined,
     },
-    appPlugin.at(-1)!,
+    solidPlugin(),
   ],
   build: {
     outDir: directory,

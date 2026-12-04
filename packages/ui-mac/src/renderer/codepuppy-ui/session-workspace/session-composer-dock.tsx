@@ -11,7 +11,8 @@ import { SessionNetworkEgressCards } from "../network-egress-card"
 // - 一切异步结果绑定 serverKey+directory+sessionID(C1 live context 原语,I8)。
 
 import { createPermissionChannelSource, useServerSDK, useServerSync } from "@opencode-ai/app"
-import type { ModelV2Info, Todo } from "../../../engine-adapter/contract/v1"
+import type { Todo } from "../../../engine-adapter/contract/v1"
+import type { ModelInfo as ModelV2Info } from "../../../shared/engine-types"
 import { useNavigate } from "@solidjs/router"
 import type { McpElicitationReply, McpElicitationRequest, McpElicitationSettled } from "../../../engine-adapter/contract/elicitation"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"

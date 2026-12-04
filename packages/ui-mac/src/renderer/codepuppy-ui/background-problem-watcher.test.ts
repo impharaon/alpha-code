@@ -5,7 +5,7 @@ import type { LaunchSnapshot } from "../../../../util/src/codepuppy-connector-la
 // 观察件真实使用的 SDK 客户端与订阅,不是绕过它们的内部函数。假定时器推进时间。
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, jest, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -18,7 +18,7 @@ const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-connector-watcher
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!],
+  plugins: [solidPlugin()],
   build: {
     emptyOutDir: true,
     outDir: runtimeDirectory,

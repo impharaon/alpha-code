@@ -15,7 +15,7 @@
 
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -40,7 +40,7 @@ const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-shell-commands-")
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!],
+  plugins: [solidPlugin()],
   worker: { format: "es" },
   resolve: {
     dedupe: ["solid-js", "solid-js/web", "@solidjs/router"],

@@ -16,7 +16,7 @@
 
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -31,7 +31,7 @@ const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-permission-dual-c
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!],
+  plugins: [solidPlugin()],
   resolve: {
     alias: [
       // 宿主上下文替身 —— 被测的接线点本体不动。

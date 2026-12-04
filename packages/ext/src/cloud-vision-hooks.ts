@@ -53,7 +53,7 @@ export type ModelRef = { readonly providerID: string; readonly id: string }
 
 /**
  * v1 时代转写块 part 与 Read 结果 metadata 上的持久化标记键(`#1447` R1 M1)。2.x 起转写块不再写进会话记录(见文件头),
- * 这个键只还出现在 v1 留下、经上游转换过来的旧消息里;命名迁移的持久化值清单(ui-mac naming-migration-wiring)以它为准。
+ * 这个键只还出现在 v1 留下、经上游转换过来的旧消息里。
  */
 export const VISION_MARKER = "codepuppy_vision"
 

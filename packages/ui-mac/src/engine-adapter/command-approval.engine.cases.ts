@@ -4,7 +4,7 @@
 // → 真 PermissionDialog DOM。patch 的能力动作由引擎实际给出,不用工具名猜审批动作。
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import type { PermissionRequest } from "@opencode/client/promise"
 import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
@@ -61,7 +61,7 @@ beforeAll(async () => {
     configFile: false,
     logLevel: "silent",
     // @opencode-ai/app/vite is typed against its own vite copy; its last entry is the Solid plugin.
-    plugins: [(appPlugin as unknown as import("vite").PluginOption[]).at(-1)],
+    plugins: [solidPlugin()],
     build: {
       emptyOutDir: true,
       outDir: runtimeDirectory,

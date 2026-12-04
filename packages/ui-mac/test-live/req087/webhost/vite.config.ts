@@ -4,10 +4,10 @@
 // legacy)同为未打补丁上游,与 C2 legacy 基线运行态一致;补丁在生产对两模式一视同仁
 // (mode 无关),不在 adapter-vs-legacy 差异面上(证据档 §方法论 披露)。
 import { defineConfig } from "vite"
-import appPlugin from "@opencode-ai/app/vite"
+import { rendererPlugins } from "../../../scripts/renderer-vite"
 
 export default defineConfig({
-  plugins: [appPlugin] as never[],
+  plugins: rendererPlugins() as never[],
   // 冻结 app 的静态资源(favicon / oc-theme-preload.js / spritesheet 等)
   publicDir: "../../../../app/public",
   server: {

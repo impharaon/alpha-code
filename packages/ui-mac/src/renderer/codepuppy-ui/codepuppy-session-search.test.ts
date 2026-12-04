@@ -12,7 +12,7 @@
 
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -38,7 +38,7 @@ const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-session-search-")
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!],
+  plugins: [solidPlugin()],
   // 上游 app 的 vite 配置带 `worker.format: "es"`;这里只借它的 solid 插件,故手动补齐,
   // 否则 session-ui 的 diff worker 会以 iife 形式撞上 code-splitting。
   worker: { format: "es" },

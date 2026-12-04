@@ -1,4 +1,5 @@
-import type { ModelRef, ModelV2Info, createOpencodeClient } from "../../engine-adapter/contract/v1"
+import type { createOpencodeClient } from "../../engine-adapter/contract/v1"
+import type { ModelInfo as ModelV2Info, ModelSelection as ModelRef } from "../../shared/engine-types"
 import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../../shared/codepuppy-config"
 import { subscribeCatalogUpdated } from "../runtime-recovery"
 import { ENGINE_FETCH_TIMEOUT_MS } from "./model-picker-logic"

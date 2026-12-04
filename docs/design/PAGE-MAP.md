@@ -4,7 +4,7 @@ kind: design
 status: active
 owners:
   - alpha-code product and design maintainers
-last_reviewed: 2026-11-18
+last_reviewed: 2026-12-04
 review_after: 2027-01-16
 ---
 
@@ -30,6 +30,34 @@ Each surface's **intended end-state** (`target`) also lives in the manifest.
 method for moving a surface up the ladder is
 [`system/replacing-opencode.md`](system/replacing-opencode.md); its **sequencing
 and priority live in GitHub Issues + the Alpha Delivery Project**, never here.
+
+## Current visual authority — UX V2 (2026-12-04)
+
+The [2026-12-04 UX V2 samples](2026-12-04-ux-v2-samples/self-check.md) were
+approved with SPEC-desktop-ux-standardization v1 (owner U-05). For every surface
+the spec covers they are the current visual authority; where a `current/` page or
+the 2026-11-18 direction differs, V2 wins until that `current/` page is updated by
+the lane that implements it. Components and tokens:
+[`2026-12-04-ux-v2-samples/gallery.html`](2026-12-04-ux-v2-samples/gallery.html),
+implemented in `ui-mac/src/renderer/design-system/` (see
+[`system/components.md`](system/components.md), [`system/tokens.md`](system/tokens.md)).
+
+| Surface | V2 frame | Implementing slice |
+| --- | --- | --- |
+| Shell / 对话 · 首页与会话 | [`frames.html#shell-chat`](2026-12-04-ux-v2-samples/frames.html#shell-chat) | Slice 3A |
+| Extension Hub / 定制中心 | [`frames.html#shell-hub`](2026-12-04-ux-v2-samples/frames.html#shell-hub) | Slice 3A |
+| Automations / 自动化 | [`frames.html#shell-automations`](2026-12-04-ux-v2-samples/frames.html#shell-automations) | Slice 3A |
+| Settings / 设置 | [`frames.html#shell-settings`](2026-12-04-ux-v2-samples/frames.html#shell-settings) | Slice 3A |
+| Command palette / ⌘K 搜索与命令 | [`frames.html#command-palette`](2026-12-04-ux-v2-samples/frames.html#command-palette) | Slice 3A |
+| Right rail · single preview / 唯一预览页签 | [`frames.html#preview-single-tab`](2026-12-04-ux-v2-samples/frames.html#preview-single-tab) | Slice 3B |
+| Timeline rich blocks / 时间线富内容 | [`frames.html#timeline-rich-blocks`](2026-12-04-ux-v2-samples/frames.html#timeline-rich-blocks) | Slice 3B |
+| Top bar activity / 后台活动 | [`frames.html#topbar-activity`](2026-12-04-ux-v2-samples/frames.html#topbar-activity) | Slice 3C |
+| Settings · account usage / 账户与用量 | [`frames.html#settings-account-usage`](2026-12-04-ux-v2-samples/frames.html#settings-account-usage) | Slice 3C |
+| Settings · models and providers / 模型与服务商 | [`frames.html#settings-models-byok`](2026-12-04-ux-v2-samples/frames.html#settings-models-byok) | Slice 3C |
+| Settings · memory and storage / 记忆与本机存储 | [`frames.html#settings-memory-storage`](2026-12-04-ux-v2-samples/frames.html#settings-memory-storage) | Slice 3C |
+
+Slice sequencing is in [`../specs/desktop-ux-standardization/plan.md`](../specs/desktop-ux-standardization/plan.md);
+delivery state stays in GitHub Issues.
 
 ## Status legend
 

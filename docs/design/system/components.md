@@ -6,18 +6,87 @@ kind: design
 status: active
 owners:
   - alpha-code product and design maintainers
-last_reviewed: 2026-07-21
+last_reviewed: 2026-12-04
 review_after: 2027-01-16
 ---
 
 # Component library
 
-alpha's own components live in `packages/ui-mac/src/renderer/codepuppy-ui/` and
-consume only `--a-*` tokens. This is the catalog; the **rendered** states in
-light + dark are in [`gallery.html`](gallery.html), and the CSS/TSX listed are
-the authority for exact behavior.
+The component library is
+[`packages/ui-mac/src/renderer/design-system/`](../../../packages/ui-mac/src/renderer/design-system/index.ts)
+(ADR-056 layer 1, ADR-057). Its single public entry is `index.ts`; styles are
+`components.css`, which imports the one token source `tokens.css`. Components are
+headless (Kobalte, corvu drawer, solid-sonner, tanstack virtual) and consume only
+`--a-*` tokens. The **rendered** authority for every unit, in light and dark, is
+the approved [UX V2 gallery](../2026-12-04-ux-v2-samples/gallery.html) (owner
+U-05, 2026-12-04); page compositions are in
+[`frames.html`](../2026-12-04-ux-v2-samples/frames.html). Exact behavior is in the
+source and its tests (`design-system.test.ts`, `ratchet-gate.test.ts`,
+`test-component/design-system.cases.ts`).
 
-## Primitives
+## Cross-cutting contracts
+
+| Unit | Source | Contract |
+| --- | --- | --- |
+| **StatusIndicator** | `cross-cutting.tsx`, `contracts.ts` | closed set `idle · pending · running · success · warning · error · cancelled`; a value outside the set renders as failed with the raw value; variants dot / pill / only |
+| **AsyncBoundary** | `cross-cutting.tsx` | `loading · empty · error · ready`; loading stays quiet for 300 ms before the skeleton; error shows the reason and an optional retry |
+| **DisabledReason** | `primitives/tooltip.tsx` | a disabled control stays focusable; the same reason is shown on hover and keyboard focus and linked by `aria-describedby`; no native `title` |
+| **Icon / BrandIcon** | `icons.tsx`, `icon-paths.ts` | lucide line icons (12/14/16/18/20) and real brand marks |
+
+## Tier 1 · primitives (`primitives/`)
+
+Button / IconButton · Input / Textarea / SearchInput · InlineEdit · Switch ·
+Checkbox · RadioGroup (list, card) · Select / Combobox · SegmentedControl (filters
+one data set) / Tabs (heterogeneous panels, never top-level routes) · Slider /
+NumberStepper · Dialog / AlertDialog · Popover / HoverCard · DropdownMenu /
+ContextMenu · Tooltip / Toaster / `toast` · Badge / RiskTag · Kbd / ShortcutRecorder ·
+DropZone (no size limit).
+
+## Tier 2 · spatial skeleton (`spatial/`)
+
+AppShell (48 px rail, 248 px contextual sidebar, rounded canvas, keep-alive page
+slots, optional resizable right rail) · ContextualSidebar (Header, SearchTrigger
+「搜索… ⌘K」, Filter, Section, Item, Footer) · PageScaffold (fluid 1040 / centered
+720) · Breadcrumb · SplitPane / ResizableRail (360–720 px, keyboard resizable) ·
+Sheet (drawer) · Tree (roving focus, arrow keys) · VirtualList / ScrollArea.
+
+The 2026-11-18 pending rows that used to be listed here (window chrome, working
+surface, 64 px rail, stepped slider, composer tray) are superseded by AppShell,
+Slider and ComposerTray as approved in V2; their drafts stay as history under
+`docs/design/2026-11-18-ui-refresh/`.
+
+## Tier 3 · patterns without a domain (`patterns/`)
+
+SettingGroup / SettingRow (inline `idle · saving · saved · error` with retry; no
+save button) · FormField / Fieldset / SchemaForm (flat JSON Schema: string, number,
+integer, boolean, enum; per-field validation; for MCP elicitation) · CatalogCard /
+DirectoryRow · EntityDetailHeader / KeyValueCard / KeyValueList · FilterBar /
+FilterChip · InlineNotice / Banner · EmptyState · Skeleton · StepProcessRow /
+CollapsibleGroup · ApprovalDockCard (non-blocking, docked above the composer) ·
+ConsentDialog (blocking, explicit consent only). The two approval units are not
+interchangeable.
+
+## Tier 4 · data, code and rich media (`rich/`)
+
+DataTable (sortable columns, numeric right-aligned tabular figures, optional row
+expand, CSV export with formula guard) · Chart (SVG bar / line / area / donut on
+`--a-chart-1…6`, hidden data table for screen readers) / QuotaMeter (bar, ring) ·
+CodeBlock / DiffViewer (five syntax classes, copy) · DiagramFrame (zoom, copy
+source, open in preview) · DocumentPreviewFrame (history, zoom and page,
+Quick Look, save copy, open externally, isolated badge) · MediaPlayer (chapters,
+`seekTo`) / Timestamp · ToolCallCard (provenance badge, status, collapsible output)
+· TerminalView · Callout · ComposerSurface / AttachmentChip (upload ring) /
+QueuedInputsBar / ComposerTray.
+
+## Transitional — `codepuppy-ui/` (until the Layer 2–5 migration)
+
+Today's surfaces still render these components; they keep working on the
+transitional token layer. New work does not add to them, and the design-system
+gate ratchets their raw controls, native titles and color literals downward
+(`scripts/frontend-design-ratchet.tsv`). Each row is deleted as its surface moves
+onto the units above.
+
+### Primitives (`codepuppy-ui/`)
 
 | Component | Source (`codepuppy-ui/`) | Role | States |
 | --- | --- | --- | --- |
@@ -34,19 +103,6 @@ the authority for exact behavior.
 
 > Verify exact variants/states against the component CSS and `gallery.html`
 > before relying on them — the table names the axes, the code is authoritative.
-
-## Pending — designed, not yet in code
-
-Approved designs whose component does not exist in `codepuppy-ui/` yet. When the
-implementation lands, move the row into the table above and add its gallery swatch.
-
-| Component | Design | Role | Variants · states |
-| --- | --- | --- | --- |
-| **外框 Chrome** | [`2026-11-18-ui-refresh/frame.html#home`](../2026-11-18-ui-refresh/frame.html#home) · 活稿 `current/shell-sidebar/design.html#direction-2026-11` | 窗口外框:常驻顶栏 + 左侧窄轨,同一支 `--a-bg-chrome`;装着工作面 | 浅 / 深;顶栏左簇(红绿灯、左栏开关、前进后退)固定;标题起点 = 窄轨 + 侧栏 + 16px;右栏开关只在有右栏的页 |
-| **工作面 Working surface** | 同上 | 侧栏 / 主区 / 右栏同一块圆角纯白容器;只做容器 | 圆角 = 窗口圆角 − `--a-frame-gap`(4px → 12px;owner 2026-11-18/19 「最底部的和最右侧的灰色的宽度再减少一些。」 把 gap 从 8px 减到 4px,圆角随之同心);投影 `--a-shadow-xs` + `--a-edge-light`;不描边;内部竖向分栏线 `--a-divider` |
-| **窄轨 Rail** | `sidebar/shell-chrome.tsx` + `sidebar/sidebar.css`;复用上方外框方向 | 全局入口:新对话/新内容(叠页)、搜索对话(放大镜,⌘K)、定制中心(插头)、定时任务(时钟);账户头像在底 | 64px;按钮 44px;图标 24px、1.75px 圆角线条;当前 = 一小块工作面白 + `--a-shadow-xs`;悬停 `--a-overlay-hover`;头像 `--a-bg-inset` 底、次级字;2026-11-26 owner 局部调整见 #1784 |
-| **分档滑条 Slider** | [`2026-11-18-ui-refresh/frame.html#picker`](../2026-11-18-ui-refresh/frame.html#picker) | 模型与推理强度合并卡里的推理档位 | 档位数取模型目录;14px 白把手(0.5px 描边 + `--a-shadow-sm`);已过档位与填充 `--a-text-secondary`;档位名居中在点下;有「重置」 |
-| **托盘 Tray** | [`2026-11-18-ui-refresh/frame.html#home`](../2026-11-18-ui-refresh/frame.html#home) · `#session` | 贴着输入框下沿:项目 / 文件 / 插件 | 首页项目可切换(带箭头);会话里项目固定;左右各缩 10px,首个图标对齐「+」;`--a-bg-subtle` 底、`--a-hairline` 描边、按钮圆角 `--a-radius-sm` |
 
 ## Composition surfaces (page-level, not primitives)
 
@@ -67,7 +123,12 @@ retired this way (REQ-090, REQ-125).
 
 ## Adding a component
 
-1. New file under `codepuppy-ui/`, styled with `--a-*` only (add tokens in
-   [`tokens.md`](tokens.md)/`tokens.css` first if needed).
-2. Light + dark, visible focus, `prefers-reduced-motion` respected.
-3. Add a row here and a swatch (all states) to `gallery.html`.
+1. Add it under the matching tier folder of `design-system/`, styled with `--a-*`
+   only (add tokens to `design-system/tokens.css` first if needed), and export it
+   from `index.ts`.
+2. Light + dark, visible focus (`--a-focus`), `prefers-reduced-motion` respected;
+   keyboard reachable, no native `title`.
+3. Cover its behavior in `design-system.test.ts` (pure logic) or
+   `test-component/design-system.cases.ts` (mounted), add a row here, and make sure
+   it matches the approved gallery; a unit with no approved frame needs a design
+   first.

@@ -1,9 +1,9 @@
 ---
 id: DESIGN-desktop-ux-standardization
 title: 桌面前端分层与预览富块边界
-summary: 固化 Layer 0 的职责边界，列明目标契约与实现前仍需核定的接缝，不冒充已批规格或已交付接口。
+summary: 冻结分层、组件门禁、原生视图协调、富块格式与 U-06 前后端领域接口契约，供 Slice 1～4 按 plan.md 分层实施。
 kind: tech-design
-status: draft
+status: frozen
 spec: SPEC-desktop-ux-standardization
 spec_version: 1
 review:
@@ -47,7 +47,7 @@ last_reviewed: 2026-12-04
 
 ## 4. 接口契约
 
-以下 TypeScript 是设计目标，不是新增生产 API；既有服务的错误码与身份校验直接复用原定义。具体端口位置随依赖迁移确定，未映射项在 §10 明示，禁止据草案直接派发实现。
+以下 TypeScript 为冻结契约（2026-12-04，Slice 1 冻结）：Slice 1～3 按此实现，既有服务的错误码与身份校验直接复用原定义。§4.4 的格式清单已落为生产模块；其余端口随 [plan.md](plan.md) 对应切片落地，签名变化须先改本节。
 
 ### 4.1 状态与禁用原因
 
@@ -98,7 +98,16 @@ type NativePlacementResult =
 
 window 生命周期的单一 main coordinator 为写者，只协调主窗口内的两类 `WebContentsView`（`railPreview` 与 `mcpView`）；用户显式外开的独立隔离 HTML `BrowserWindow`（`html-preview-host.ts`）保持独立系统窗口生命周期，不受主窗口 DOM 模态或模式切换隐藏。启动默认无 active host、两类窗口内宿主隐藏；输入字段必填，bounds 为有限数且宽高非负，不合法返回 invalid-placement 且不展示。缺失/已关闭宿主返回 host-unavailable，不新建未经授权内容。所有模式/模态/布局变更与菜单缩放变更重新计算当前 placement，native 坐标等于 CSS 坐标乘 `win.webContents.getZoomFactor()`（main 单一权威，并修复 `desktop-menu-actions.ts:82` 调用 `updateZoom`）后统一取整；renderer 不再二次上报 `zoomFactor`。`host === null`、`targetId === null`、非 `chat` 或 `modalOccluded` 时窗口内宿主 hide/0×0。内部 generation 标识阻止旧异步 open 晚到展示，不成为对外历史身份。
 
-明确新增/收口端口：① MCP carrier `setVisible(viewId: string, visible: boolean): void`，并将 `mcp-app-ipc.ts:78-81` 的 guest `resize` 收归协调器（仅当该 `viewId === targetId` 且处于可见状态时应用 bounds）；② `rail-preview-host.ts` 新增受校验的 `(directory, runId, artifactId)` 打开入口以在右栏内承载已校验 `RunArtifact` 的 HTML/PDF/Office 预览，保留当前隔离与 close/dispose 语义。具体 IPC 联合类型尚未冻结，不能用上述 placement 取代现有内容授权服务。
+冻结的端口（Slice 2 落地）：
+
+| 端口 | 方向/通道 | 签名 | 说明 |
+| --- | --- | --- | --- |
+| 原生放置 | renderer → main，`ipcMain.handle("native-view-place")`；preload `nativeView.place` | `(placement: NativePlacement) => Promise<NativePlacementResult>` | 唯一显隐/坐标写入口；同一 window 串行处理，后到者覆盖先到者 |
+| 菜单缩放重算 | main 内部 | `coordinator.reapply(win)` | `desktop-menu-actions.ts` 的缩放菜单与 `windows.ts` 快捷键缩放都在 `setZoomFactor` 后调用，并补调 `updateZoom` |
+| MCP 宿主显隐 | main 内部 | `mcpCarrier.setVisible(viewId: string, visible: boolean): void` | 只由协调器调用；guest `resize` 改为向协调器报告尺寸，仅当 `viewId === targetId` 且可见时应用 |
+| 右栏产物预览 | renderer → main，`"rail-preview-open-artifact"`；preload `railPreview.openArtifact` | `(directory: string, runId: string, artifactId: string, kind: RailPreviewKind, bounds: RailPreviewBounds) => Promise<RailPreviewOpenResult>` | 复用 `shared/file-viewer.ts` 的 `RailPreviewKind`/`RailPreviewBounds`/`RailPreviewOpenResult`；main 按三元身份 `runArtifacts.inspect` 解析并通过 sha256 校验后才打开，校验失败返回原错误码，不展示 |
+
+`railPreview.setBounds`/`setVisible` 在协调器接管后只供协调器内部使用，renderer 不再直接调用（Slice 2 删除对应 preload 暴露）。这些端口不取代现有内容授权服务。
 
 ### 4.4 富块与模型感知
 
@@ -110,13 +119,85 @@ type RichBlockInstance = { dispose(): void }
 
 `shared/` 零 import schema 描述拥有格式与版本；`RichBlockRegistry` 持有解析、校验与 island 适配器，返回可释放实例。hash 来自内容，layoutKey 纳入实际宽度、主题、字体等影响尺寸的输入；缓存不是另一份消息存储。morphdom 更新未变岛返回 false；删除/替换必 dispose。Mermaid 输出单独净化，chart/datatable 不执行代码，不允许以图表绕过 HTML/MCP 隔离。
 
-**未冻结** chart/datatable 的字段 schema 与校验器调用入口：输入意图只批准能力，需后续设计对接真实渲染库和样张的数据字段后冻结；当前不能声称上面 kind union 等同完整渲染协议。`main/codepuppy-behavior.ts` 保持零 import 字符串字面量（约 250 B 窄摘要），由 `config-injection-throat.test.ts` 直接与 `shared/` 零 import 清单做逐字一致性断言，并由 `ext/src/context-injection.ts` 既有预算快照核对 UTF-8 字节上限，省去构建期代码生成脚本。重型内容走按需技能；不新增运行时配置开关。
+**格式清单已冻结并落地**：[`packages/ui-mac/src/shared/rich-block-manifest.ts`](../../../packages/ui-mac/src/shared/rich-block-manifest.ts)（`RICH_BLOCK_MANIFEST_VERSION = 1`）。围栏语言 `mermaid`（原文）、`chart`（JSON：`type: bar|line|area|donut`、`labels: string[]`、`series: {name, values: number[]}[]`、可选 `title`/`unit`/`max`；series 与 labels 等长、值为有限数，donut 不得为负，未知字段拒绝）、`datatable`（JSON：`columns: {key, label, align?: left|center|right, sortable?}[]`、`rows: Record<key, string|number|boolean|null>[]`；key 唯一、行内只许已声明列）、`callout <info|success|warning|error> [标题]`（正文为 Markdown）、`math` 与 `$...$`/`$$...$$`（只校验非空与花括号配平）。入口 `parseRichFence(info, body)` / `parseMath(tex, display)` 返回 `{ ok: true, kind, spec } | { ok: false, kind, error }`，失败只给可读原因，不抛错。`renderRichBlockPromptSummary()` 为模型窄摘要（UTF-8 ≤ 300 B，现 271 B）。本清单不设行数、点数等数量上限。`main/codepuppy-behavior.ts` 保持零 import 字符串字面量（约 250 B 窄摘要），由 `config-injection-throat.test.ts` 直接与 `shared/` 零 import 清单做逐字一致性断言，并由 `ext/src/context-injection.ts` 既有预算快照核对 UTF-8 字节上限，省去构建期代码生成脚本。重型内容走按需技能；不新增运行时配置开关。
 
 ### 4.5 设置、领域服务与门禁
 
 - `CodePuppySettings` 更新入口复用 `settingsAuthorityCoordinator.update(change)`（类型统一收口至 `shared/settings-adapters.ts`）：串行队列基于最新 authority 做变更，既有 revision conflict 最多内部重基两次；开关/单选/下拉在选择时提交，数值/文本输入在值确定时（`change` / `blur`）提交，避免按键中途触发校验闪烁。当读取返回 `{ ok: false, code: "authority-invalid", revision }` 时，保留显式修复入口以 `{ value: CODEPUPPY_SETTINGS_DEFAULTS, revision }` 作为重基初值覆写恢复，避免移除总保存按钮后损坏的本地设置无法落盘修复。工具策略（`settings.tsx:682`）、出网围栏、BYOK 密钥与 WSL 保持各自既有即写领域服务，不强绕 `settingsAuthorityCoordinator` 制造第二权威。订阅 `subscribe` 的释放归页面生命周期，队列归 window，不因切页取消。
 - 类型化领域服务保留 existing preload 的授权/错误结果；229→约100 是收敛方向，不为了数量合并无关业务。没有新增 HTTP route、认证机制或数据表。
-- AST/CSS 与路径门禁的精确适用范围、允许的 primitive 内部实现、intrinsic HTML title 与 SVG title 的区别、涵盖 `src/renderer/` 全部存量旧目录的只减不增 legacy allowlist 均由 ADR-057 冻结。实施需基于仓库真实 TSX/CSS 样例建立正反例，不造外部系统格式的 stand-in。此片不编辑 `scripts/codepuppy-check.sh`。
+- 门禁（Slice 1 落地）：`scripts/assert-frontend-design-system.ts` 用 TypeScript 编译器 AST 检查 TSX/TS（intrinsic `<button>/<input>/<select>/<textarea>/<svg>`、小写标签上的组件 role、小写 HTML 标签的 `title=`；`<svg><title>` 与组件 `title` prop 不算），用 CSS 声明解析检查颜色字面量（hex/rgb/hsl/oklch/命名色，`var()`、`transparent`、`currentColor`、`inherit` 等语义值除外）与 `design-system/tokens.css` 之外的 `--a-*` 重声明，并解析静态/动态 import 检查四层方向与跨 feature 深导入。五层新目录零容忍；`src/renderer/` 其余存量路径按 `scripts/frontend-design-ratchet.tsv` 双向棘轮（超出即红，变少而未下调同样红）。门接在 `scripts/codepuppy-check.sh` 预留的 `[6/14]` 位，不进 `CI_STEPS`（`codepuppy-ci` 无对应步）。落地细则：内联 `style` 同样查颜色与 `--a-*`；`color-mix()` 只是用令牌调色，本身不算字面量，其参数照常逐个检查；`iframe` 的 `title` 是可访问名称而非原生提示，不计；`tokens.css` 内同一规则块重复声明或空值即红；feature 公开入口约束同样适用于 `shell/`；新五层不允许不可静态解析的 `import(expr)`；ADR-056 要求的「生产 renderer 零 `*-test-runtime.*`」在新五层零容忍，存量 29 个按同一棘轮只减不增，随所在目录迁移删除。Slice 1 基线实测 139 格、668 处（`bun scripts/assert-frontend-design-system.ts --report` 可复现）。ADR-057 决定 4 第三点中「字号、radius、shadow、z-index 只能消费令牌」未在 Slice 1 机械化：已批样张组件 CSS 本身含 30 处字面字号、40 余处字面圆角，先令牌化再上闸，见 §10。
+- 令牌过渡：`design-system/tokens.css` 是 `--a-*` 唯一声明文件。旧界面的值留在 `:root`（浅/深/跟随系统三块，供 `codepuppy-ui/` 存量组件与既有对比度棘轮）；已批 V2 值作用在 `.ui-root` 作用域（同样三块），设计系统组件与 Slice 3 新外壳挂在 `.ui-root` 内。Slice 3A 外壳在应用根挂 `.ui-root` 时删除 `:root` 旧值块与仅旧界面使用的令牌，并同步更新依赖旧值的对比度/权限色断言；在此之前生产界面观感不变。`codepuppy-ui/tokens.css` 只 `@import` 唯一源。
+
+### 4.6 前后端领域接口（U-06）
+
+owner U-06：「应该增加前后端的接口的对齐吧，如果后端缺少必要的接口也应该增加对吧。不必考虑向后兼容 0.2.x 0.1.x 的版本了，可以卸掉一些包袱做瘦身」。以下 preload 领域服务由 main 持有数据与凭据，renderer 只经 `services/` 消费；都不新增跨仓网络接口（§7）。缺端口的数据源在对应切片补 main 侧实现，不在 renderer 拼装。`Status` 见 §4.1。
+
+```ts
+// activity —— Slice 3C；聚合 CloudRunTracker、codepuppy-artifact-download、运行环境下载、MCP 后台任务
+type ActivityKind = "cloud-run" | "artifact-download" | "runtime-download" | "mcp-task"
+type ActivityItem = {
+  id: string; kind: ActivityKind; title: string; status: Status
+  progress?: { done: number; total?: number; unit: "bytes" | "steps" }
+  origin?: { directory: string; sessionID?: string }
+  cancellable: boolean; startedAt: number; updatedAt: number; error?: string
+}
+type ActivityService = {
+  snapshot(): Promise<{ revision: number; items: ActivityItem[] }>
+  onUpdate(cb: (delta: { revision: number; upserts: ActivityItem[]; removed: string[] }) => void): () => void
+  cancel(id: string): Promise<{ ok: true } | { ok: false; code: "not-found" | "not-cancellable" | "failed"; message?: string }>
+}
+
+// account —— 复用既有 summary/transactions；新增 7 日序列，main 用 summary.usageSeries 与钱包域账本按日聚合
+type AccountService = {
+  summary(): Promise<AccountResult<AccountSummary>>
+  transactions(limit?: number): Promise<AccountResult<{ transactions: AccountTransaction[] }>>
+  dailyUsage(days: 7): Promise<AccountResult<{ days: Array<{ date: string; tokens: number; spendFen: number }> }>>
+}
+
+// memory —— Slice 3C；真源为用户工作目录 Memory/*.md（ADR-025/031/045），渲染文件由 main 同步重渲
+type MemoryScope = { kind: "project"; projectKey: string } | { kind: "user-private" } | { kind: "unassigned" }
+type MemoryItem = { id: string; title: string; scope: MemoryScope; revision: string; relPath: string; updatedAt: number; state: "active" | "candidate" }
+type MemoryError = { ok: false; code: "not-found" | "conflict" | "invalid" | "io"; message: string }
+type MemoryService = {
+  list(): Promise<MemoryItem[]>
+  read(id: string): Promise<{ ok: true; item: MemoryItem; body: string } | MemoryError>
+  upsert(input: { id?: string; title: string; body: string; scope: MemoryScope; baseRevision?: string }): Promise<{ ok: true; item: MemoryItem } | MemoryError>
+  delete(ids: string[]): Promise<{ ok: true; deleted: string[] } | MemoryError>
+  confirmCandidate(id: string): Promise<{ ok: true; item: MemoryItem } | MemoryError>
+  openFolder(): Promise<void>
+  onChange(cb: () => void): () => void
+}
+
+// sessionInspector —— Slice 3C；上下文来源取 ext 注入库存与引擎会话，导出走 main 保存对话框
+type ContextSource = { kind: "instruction" | "skill" | "mcp" | "memory"; id: string; label: string; bytes: number }
+type SessionRef = { directory: string; sessionID: string }
+type SessionInspectorService = {
+  contextBreakdown(ref: SessionRef): Promise<
+    | { ok: true; sources: ContextSource[]; usedTokens: number; windowTokens: number | null }
+    | { ok: false; code: "not-found" | "unavailable"; message: string }
+  >
+  stats(ref: SessionRef): Promise<
+    | { ok: true; messages: number; userTurns: number; toolCalls: number; tokens: { input: number; output: number; cacheRead: number }; startedAt: number; updatedAt: number }
+    | { ok: false; code: "not-found"; message: string }
+  >
+  exportSession(ref: SessionRef & { format: "markdown" | "json" }): Promise<{ ok: true; savedTo: string } | { ok: false; code: "cancelled" | "not-found" | "io"; message?: string }>
+}
+
+// runtimes —— Slice 3C；LibreOffice / 本地语音模型 / CLI 复用既有安装器，WSL 只读状态并跳转既有 WSL 设置
+type RuntimeId = "libreoffice" | "sensevoice" | "cli" | "wsl"
+type RuntimeStatus = {
+  id: RuntimeId; state: "ready" | "missing" | "installing" | "error" | "unsupported"
+  version?: string; detail?: string; progress?: { done: number; total?: number }
+  actions: Array<"install" | "update" | "repair" | "open-settings">
+}
+type RuntimesService = {
+  status(): Promise<RuntimeStatus[]>
+  installOrUpdate(id: Exclude<RuntimeId, "wsl">): Promise<{ ok: true } | { ok: false; code: "unsupported" | "busy" | "failed"; message?: string }>
+  onChange(cb: () => void): () => void
+}
+```
+
+`AccountResult`/`AccountSummary`/`AccountTransaction` 原定义在 `preload/types.ts:261`～`:290`，不复制。取消只转发到来源已有的取消口，来源不可取消即 `cancellable: false`（不新设取消资格）。删除记忆、导出会话都只在用户显式操作时执行。
 
 ## 5. 数据与失败
 
@@ -135,7 +216,20 @@ type RichBlockInstance = { dispose(): void }
 | 原生显隐 | main/NativeViewCoordinator | 三个既有 host 的内容授权/隔离权威保留 |
 | 富块格式 | shared；两进程消费 | 零 import 描述，main 构建产物无 import，renderer registry |
 
-目录是目标放置规则；本提交不新增代码目录，不把目标声明伪写为现行模块地图。实现创建目录时再更新 `modules.md` 的实际模块行。
+Slice 1 只建 `renderer/design-system/`（及 `shared/rich-block-manifest.ts`）；其余三层目录随 Slice 2/3 建立并同步 `modules.md`。
+
+### 6.1 0.1.x / 0.2.x 兼容包袱退役清单（U-06，Slice 2）
+
+按 U-06 不再兼容 0.1.x/0.2.x，以下在 Slice 2 依赖清零后整体删除，同一提交同步 `scripts/docs-gates.sh`、`scripts/old-name-exceptions.tsv`、`scripts/module-size-ratchet.tsv` 等登记：
+
+| 类别 | 对象 |
+| --- | --- |
+| 冻结前端包与补丁仪式 | `packages/codepuppy-{app,ui,session-ui,sdk-v1,core-util}`、两份 vendored `.tgz` 客户端、`frontend/` pin 与补丁、`scripts/assert-frontend-patch-roundtrip.sh`、`codepuppy-check.sh` 第 [2/14] 步与对应 typecheck 行 |
+| 适配层 | `packages/ui-mac/src/engine-adapter/` |
+| 一次性迁移 | `main/naming-migration*.ts`、`main/keychain-name-migration.ts`、`main/codepuppy-migrate.ts`、`main/project-hidden-dir-migration.ts`、`tabs-preclean`（`main/` 与 `shared/tabs-preclean-contract.ts`）、`main/cloud-mcp-auth-sweep.ts`、`main/first-party-seed.ts` |
+| 死 IPC | 经调用点普查无生产调用方的 0.1.x/0.2.x 通道；仍有用户可达能力的先承接再删 |
+
+删除前逐项确认无生产调用方（`rg` 两条独立轴）；ADR-053 的数据根迁移与旧来源保留不在清单内。
 
 被否决：先新壳后底座（双路由/PTY 丢失）、独立设置写队列（重复版本权威）、仅路径预览（丢云产物/MCP 重开）、把独立 HTML 系统窗口随主窗口切页隐藏（未获授权的用户惊奇）、运行时 main 导入 renderer（跨世界依赖）、统一阻塞审批卡（增加用户打断）。
 
@@ -145,7 +239,7 @@ type RichBlockInstance = { dispose(): void }
 
 ## 8. 拆分决定
 
-仅本仓所有权分工：designer 产出本目录草案及 ADR；并行 Claude Opus ux-designer 独占 `docs/design/2026-12-04-ux-v2-samples/`，消费 spec 的体验路径与固定锚点契约。两者可同时起草，集成/验收依赖同一规格版本及实际样张 SHA 的 owner 审批。没有跨仓新接口或新增云端交付约定；七层内部先后顺序归后续实施计划。
+实施分四个切片，顺序、文件与证明见 [plan.md](plan.md)：Slice 1（#1909）设计系统、门禁与富块清单；Slice 2（#1910）运行时切离旧包与原生协调器；Slice 3（#1911）三条不重叠并行车道；Slice 4（#1912）v0.3.2 发版。没有跨仓新接口或新增云端交付约定。
 
 ## 9. 回滚
 
@@ -158,13 +252,14 @@ type RichBlockInstance = { dispose(): void }
 | 三份正交 ADR、底座先行、保活、单一预览、标准组件及门禁 | 已批意图 U-04 / 前端权威 U-01；不重开已批方向 |
 | ADR-047 保持原 `status: proposed` | 仅顶部补充前端 adapter 条款由 ADR-056 局部替代，不越权改动引擎换代 ADR 签署状态 |
 | 原样保留历史 ADR 正文 | 本次授权只增顶部精确说明与状态；受保护历史/规则不删除 |
-| 本设计保持 draft | spec v0、UX 尚未审批，未冻结的字段/端口不得派发生产实现 |
+| 本设计冻结（2026-12-04） | spec v1 与样张经 U-05 批准；U-06 补前后端接口对齐与包袱退役；本节契约供 Slice 1～4 实施 |
 
 | 轮/范围 | 检查方 | 结论 | 遗留去向 |
 | --- | --- | --- | --- |
 | 输入意图收据，0edf8c2ae8 的已核接缝 | Gemini 4 Carbon 整合；Claude Opus、Codex gpt-6.1-sol 独立审查 | 继承 P-01～04；不声称评审本设计 | 本规格来源与 ADR |
 | R1：Layer 0 架构/规格/设计 + Layer 1 样张合流快照 `860984470f` | 非作者双模型对抗审查：Claude Opus（`44e4b68d`）+ Gemini 4 Carbon（`82c5a61e`）审 Layer 0；Codex `gpt-6.1-sol`（`01a23f40`）+ Gemini 4 Carbon 审 Layer 1 样张 | `CONCERNS` → 一轮合并吸收完成：① `ADR-056` 卸壳条件改为 `ui-mac/src/{renderer,main,preload,shared}` 对旧包/`engine-adapter` 生产导入清零并补齐跨进程指纹与类型调用方；② `ADR-058`/§4.3 收缩为窗口内两类 `WebContentsView`，main 直读 `getZoomFactor()`、收编 MCP guest `resize` 并补 `railPreview` 产物打开口，独立 HTML 窗口不随切页隐藏；③ §4.5 补 `authority-invalid` 默认值重基恢复、值确定时提交及工具策略等分权边界；④ `ADR-057` 棘轮覆盖全部存量 `renderer` 旧目录并统一 7 态 `Status`；⑤ §4.4 以咽喉测试直比 `shared` 清单替代构建期代码生成；⑥ `spec.md` 补 `saveCopy`/`projectUsage`/账户更新与会话项目管理保留行；⑦ 样张同步补齐全模式 `搜索… ⌘K`、窄栏设置键、预览历史/跨任务/快速查看、富块交互及去硬编码色值 | 无阻塞遗留；`settings-authority-client` 的 `Settings` 别名归 Layer 2 收口至 `shared/settings-adapters.ts` |
+| 冻结增量：§4.3 端口表、§4.4 格式清单、§4.5 门禁与令牌过渡、§4.6 领域接口、§6.1 退役清单 | 作者 Claude Opus（#1909 实施车道） | 待本波 Codex 对抗审计（U-05） | 审计结论回写本表 |
 
-**尚属推断或未核**：NativePlacement 对现有两个窗口内 carrier 的完整接线行为、chart/datatable 完整 schema、所有 runtime 的具体新 provider 签名与能力端口、统一 IPC 域方法表尚无冻结实现；这些属于后续设计增量，不能凭 ADR 省略。UI 样张已在 `docs/design/2026-12-04-ux-v2-samples/` 完成 8 组无头 Chromium 渲染自检并同步吸收跨模型审查意见，待与本草案一并交 owner 审批。上述事项不阻塞本轮文档草案交付，但不满足生产实现 Ready；owner 拍板后对受影响契约冻结。
+**已知未闭合**：① ADR-057 决定 4 的「字号/radius/shadow/z-index 只消费令牌」未机械化（见 §4.5），需先把样张组件 CSS 的字面尺寸令牌化；② `activity` 的 MCP 后台任务在途列表依赖引擎侧 `McpTaskTracker` 向 main 暴露快照的端口（ADR-054），Slice 3C 先核实再接；③ `runtimes` 中 CLI 与本地语音模型的现有安装器入口在 Slice 3C 普查。三项都不阻塞 Slice 1。
 
-文档检查说明：`git diff --check` 与变更 Markdown 相对链接检查通过；同一 docs contract 检查器对当前 worktree 返回 60 项仓库既有错误（如 `README.md` 项目链接、历史缺失链接、`docs/evidence/` 旧布局和旧 plan 文件），未将它们扩大为本轮治理工作。生成索引中已有 `impharaon/alpha-work:INT-safety` / `impharaon/alpha-work:INT-upstream-upgrade-readiness` 裸跨仓引用亦随之报告；未改其受保护来源。新 spec/design 的跨仓 INT 名称已带仓前缀，不新增该类错误。`affected-tests --list` 输出 `affected tests: 408 of 814 test files`（只列范围，未执行测试）；本轮无生产代码变更、未运行全包或 gate。
+文档检查说明（Slice 1 冻结提交）：本设计随 #1909 冻结，冻结增量与生产代码同一分支提交；各 AC 的测试与一次性核验命令记在 [plan.md](plan.md) 的 Slice 1 证明表。早先「无生产代码变更」的说明只适用于冻结前的文档轮，已不成立。

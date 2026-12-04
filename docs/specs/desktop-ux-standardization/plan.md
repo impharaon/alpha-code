@@ -65,29 +65,49 @@ last_reviewed: 2026-12-04
 ## Slice 2 · 运行时切换与旧包退役(#1910)
 
 - 依据:spec v1 AC-03、AC-04(恢复入口)、AC-05/AC-06(产物打开口);design §4.1～§4.3、§6.1;ADR-056 决定 1～2、ADR-058 决定 3。
-- 核对:Slice 2 车道在计划阶段补齐本节后交编排器核对。
+- 核对:待编排器核对(本节与实现同分支提交)。本车道交付 2a(下表);渲染端底座切换与删包按「偏离记录」的拆分另行派发。
 
-### 改动
+### 改动(2a,本车道已提交)
 | 文件 | 改什么 |
 | --- | --- |
-| `renderer/services/`、`renderer/stores/` | 承接 ADR-056 表中的借用接缝(serverSync / serverSDK / MCP 登录、平台宿主与 WSL、主题与对话框宿主、tabs/layout、命令与快捷键、权限 feed、终端 PTY、流式 Markdown worker),原生 `@opencode/client` |
-| `main/` 新协调器、`preload` | `native-view-place` 与 `rail-preview-open-artifact`(design §4.3);窗口缩放后重放;MCP 视图显隐与 guest resize 收归协调器 |
-| `shared/settings-adapters.ts` 与设置 store | `authority-invalid` 默认值重基恢复入口(design §4.5) |
-| 五个冻结 v1 包、两份 `.tgz`、`engine-adapter/`、`frontend/` pin 与补丁、`codepuppy-check.sh` `[2/14]` | 生产导入清零后整体删除;同时删 design §6.1 列出的 0.1.x/0.2.x 兼容迁移 |
+| `src/shared/native-view.ts` | `NativeHost`/`DesktopMode`/`NativePlacement`/`NativePlacementResult` 与不可信输入解析(design §4.3 冻结形状) |
+| `src/main/native-view-coordinator.ts` | 窗口内 `railPreview`/`mcpView` 的唯一显隐与坐标写者:新视图先隐藏;仅当放置点名、`chat`、无强模态时显示;CSS × `getZoomFactor()` 一次换算;`invalid-placement`/`host-unavailable`;MCP 应用自报尺寸只在可见目标上生效且只能收缩;`native-view-place` IPC |
+| `src/main/rail-preview-host.ts` | 打开时不再直设坐标(交协调器);删 renderer 直设坐标/显隐的两个通道;新增 `rail-preview-open-artifact`(resolve + 全量 sha256 复核为 verified 才打开,失败带回 reason) |
+| `src/main/mcp-app-{host,host-electron,ipc}.ts`、`src/shared/mcp-app.ts` | 载体补 `setVisible`;`mcp-view-act` 不再收 `bounds`;应用 `size-changed` 经协调器 `guestResize` |
+| `src/main/{windows,desktop-menu-actions,ipc}.ts` | 菜单缩放、快捷缩放、renderer 设缩放后都重算原生视图;菜单缩放补调 `updateZoom` |
+| `src/preload/{index,types}.ts` | `nativeView.place`、`railPreview.openArtifact`;删 `railPreview.setBounds/setVisible` |
+| `src/renderer/services/native-view.ts`、`src/renderer/stores/native-view.ts` | 首个 services/stores 模块:窗口级放置源并入模式(扩展/自动化/设置)与强模态;右栏查看器(`file-viewer-io/view`)与 MCP 视图(`mcp-app-rail`)只认领位置 |
+| `src/shared/settings-adapters.ts`、`codepuppy-ui/settings-authority-client.ts` | `SettingsAuthorityCoordinator` 收口 shared(不再从冻结 app 取类型);`repair()` 以 `{ value: CODEPUPPY_SETTINGS_DEFAULTS, revision }` 重基覆写 `authority-invalid`,`update()` 仍拒绝静默覆盖 |
+| 退役(design §6.1) | 删 `main/codepuppy-migrate.ts`(#1877 后 main 已无 `ext-migrate-*` 处理器)、preload 三个死通道与类型、扩展中心迁移流程/样式/6 条文案;删 `main/cloud-mcp-auth-sweep.ts` 及启动调用 |
+| 登记 | `scripts/frontend-design-ratchet.tsv`(extension-hub intrinsic-control 32→31)、`scripts/old-name-exceptions.tsv`、`docs/contracts/extension-install-ledger.md`、`docs/architecture/modules.md`、`test-component/preload-stub.ts`(`nativeView` 缺席登记) |
 
 ### 顺序
-1. services/stores 承接,每个接缝带一条从真实入口驱动的回归。
-2. 原生视图协调器与产物打开口。
-3. 导入清零 → 卸 AppInterface → 删包与兼容迁移(同一 PR 内按 ADR-037 的形状验证,不半代次)。
+1. 原生视图协调器与产物打开口(`4764a06de0`)。
+2. 设置修复入口与类型收口(`88cca6ebe3`)。
+3. 0.1.x 存量安装迁移死通道退役(`5a4383805a`);0.2.x 云 MCP 授权清扫退役(`9464cfaa6d`)。
+4. 本计划与模块地图(本提交)。
 
 ### 风险
-双路由、快捷键分裂与 PTY 生命周期断裂(ADR-056 否决先套壳的理由);以「导入清零」作为删包的机械前提。
+- 协调器上线后,任何新的窗口内原生视图都必须登记为载体并经 `native-view-place` 认领,否则默认隐藏(失败方向是不显示,不会盖住别的页面)。
+- `nativeView` 放置以 BrowserWindow 对象身份比对视图归属(Electron 的 `fromWebContents` 返回同一实例);若将来多窗口共享一个载体需改按 id 比对。
 
 ### 证明
-由 Slice 2 车道在计划阶段填写;至少覆盖 AC-03(切模块后草稿、滚动与终端保留,原生预览不盖住其他页面)与删包后的生产导入扫描。
+| AC | 测试/证据 | 层与运行时机 | 缺少行为为什么会失败 |
+| --- | --- | --- | --- |
+| AC-03(原生预览不盖住其他页面) | `src/main/native-view-coordinator.test.ts`(13 例:模式/强模态/空目标隐藏、缩放换算与重放、晚到旧视图不显示、MCP 尺寸只在可见目标生效、非法放置、目标缺失、窗口回收、独立 HTML 窗口不登记) | integration:受影响 PR 与夜间 | 去掉 `mode === "chat"`、`!modalOccluded` 或缩放乘法,对应用例转红 |
+| AC-03(真组件) | `test-component/file-viewer.cases.ts` 经 `session-rail/files/file-viewer.test.ts` 宿主:强模态让位与恢复、模态已在场时打开即隐藏、切到扩展中心让位并返回不重开、关闭查看器释放位置 | integration | 放置源不并入模式/模态 ⇒ 最后一份放置的 `mode`/`modalOccluded` 断言不等 |
+| AC-05/AC-06(产物打开口) | `src/main/rail-preview-host.test.ts` 「run artifact in the rail」3 例(verified 打开并供给自身字节、篡改带 mismatch 原因且不建视图、未知 id 原样带回 `artifact not found`)+「single writer」「coordinator's placement」两例 | integration | 去掉 verify 或 state 判定 ⇒ 篡改用例建出视图 |
+| AC-04(恢复入口) | `codepuppy-ui/settings-authority-client.test.ts`(4 例) | integration | `repair` 退化为 `update` ⇒ 修复用例 reject |
+| 退役 | `rg -n "ext-migrate-|migrateScan|sweepLegacyCloudMcpAuthEntry" packages/ui-mac` → 0 处;`old-name-scan.test.ts`、`ratchet-gate.test.ts`、i18n 三个测试、`subprocess-cases.test.ts` 的三个扩展中心宿主行通过 | 一次性 + integration | — |
+| 一次性 | `bun run --cwd packages/ui-mac typecheck` → `No type errors`;`bun scripts/assert-frontend-design-system.ts` → 新五层零违规、存量 139 格 667 处;`bash scripts/docs-gates.sh` → exit 0 | 一次性 | — |
 
 ### 偏离记录
-暂无
+- 2026-12-04 · **渲染端底座切换、卸 AppInterface 与删五个冻结包未在本车道完成**(brief 交付 1、3)。实测规模:`packages/codepuppy-app` 172,266 行、`codepuppy-ui` 33,966、`codepuppy-session-ui` 21,434、`codepuppy-sdk-v1` 30,449;`src/engine-adapter/` 约 1 万行代码 + 70 个测试/夹具文件;renderer 生产代码 41 个文件直接导入(`engine-adapter` 28 处、`@opencode-ai/app` 15、`@opencode-ai/ui` 7、`@opencode-ai/session-ui` 1),另有 8 个 `*-test-runtime.*`;会话时间线、输入框停靠区、审阅、文件栏、侧栏项目全部读冻结 app 的 v1 形状同步 store(`useServerSync`/`useServerSDK`,经 `engine-adapter` 从 2.x 翻译)。换成原生 `@opencode/client` 等于渲染端数据通路换代,按 ADR-037 决策 5 不能半代次落地。建议拆为:**2b** services/stores 引擎同步(server/workspace/session store:会话列表、消息/分片流、inbox、权限 feed、子代理、MCP 登录与 elicitation),先不接线,用真引擎契约用例证明;**2c** 宿主接缝(平台/WSL、主题、对话框宿主、tabs/layout、命令与快捷键、终端 PTY 宿主、流式 Markdown worker);**2d** 消费方改写与一次性切换(时间线、停靠区、审阅、文件、侧栏、新会话;卸 AppInterface、挂 `shell/` 根、AC-03 会话/草稿/滚动/PTY 保活),按 ADR-037 带能力清点与反向变红;**2e** 删包与登记(五包、两份 `.tgz`、`frontend/` pin 与补丁、`assert-frontend-patch-roundtrip.sh`、`[2/14]`、CI、north-star、`.gate-tests`、`tabs-preclean`)。
+- 2026-12-04 · 跨进程类型(`desktop-menu`、`i18n/desktop-native`、`updater`、`wsl/types`、`theme/resolve` 及 `oc-2.json`)与目录写审批的 `engine-v1:` 指纹回落未在本车道搬入 `shared/`:冻结包仍在场时搬入会出现两份 `DESKTOP_MENU`/主题解析权威,且 `engine-v1:` 指纹形状由冻结 app 的审批卡决定,须与 2d 的审批卡切换同一提交改。归 2e。
+- 2026-12-04 · design §6.1 中保留未删的项与证据:`tabs-preclean`(防冻结 app tabs 恢复白屏;`process-fence-workspaces.ts:47` 读其键常量)随 2d/2e 退役;命名迁移族(`naming-migration*`、`keychain-name-migration`、`project-hidden-dir-migration`)的共用件被 ADR-053 模块导入(`user-data-migration.ts:6` 读 `naming-migration-map`、`engine-data-migration.ts:6` 读 `naming-migration-db`),启动编排与 1a/1b 交织在 `main/index.ts` 同一段,需先把共用件拆出再删编排,建议单列 **2f**;`first-party-seed` 有 7 个稳态调用方(`packages-store/{catalog,packages}.ts`、`ext-install-planner.ts`、`ext-package-uninstall.ts`、`first-party-reconcile.ts`、`host-code-supervisor.ts`、`remote-catalog.ts`),不是一次性迁移,不在可删之列。
+- 2026-12-04 · `rail-preview-open` 的 `bounds` 只作合法性校验,打开即隐藏、由协调器显示;`mcp-view-act` 去掉 `bounds` 动作。二者是 design §4.3「唯一显隐/坐标写入口」的直接结果 · `4764a06de0`。
+- 2026-12-04 · 协调器内部 generation 为每次放置递增的计数;防晚到旧视图靠「只显示当前放置点名的 id」,而不是比对 generation · `4764a06de0`。
+- 2026-12-04 · `main/index.ts`(1790 行)、`preload/types.ts`(1440 行)本就超过 800 行,本切片只增改少量行,模块体积门报警告而非红 · `4764a06de0`。
 
 ## Slice 3 · 三条并行界面车道(#1911)
 

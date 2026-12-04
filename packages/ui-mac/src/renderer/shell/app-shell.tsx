@@ -25,6 +25,8 @@ import { RuntimesPage } from "../features/runtimes"
 import { openSettingsSection, setShellMode, settingsSectionNow, shellMode } from "./mode"
 import { ChatSidebar } from "./chat-sidebar"
 import { commandItems, extensionItems, fileSource, sessionItems, settingsItems } from "./palette-sources"
+import { problemItems } from "./palette-problems"
+import { takeProblemAction, unresolvedProblems } from "../codepuppy-ui/problems"
 import { RailAccountMenu, UpdaterPill, windowRailMenuApi, type RailMenuApi } from "./rail-menu"
 import { ChatTopbarRight } from "./topbar"
 import { visibleProjectGroups } from "./chat-sidebar"
@@ -148,7 +150,7 @@ export function AppShell(props: AppShellProps) {
     { group: "对话" as const, items: () => sessionItems(visibleProjectGroups(props.projects.store.projects, hiddenProjects()), openSearchResult) },
     ...(props.findFiles && props.onOpenFile ? [fileSource(props.directory, props.findFiles, openFile)] : []),
     { group: "扩展" as const, items: () => extensionItems(installed(), (item) => openExtHubAt(item.section, installedRowKey(item.type, item.name))) },
-    { group: "快捷操作" as const, items: () => commandItems(command.options(), mac()) },
+    { group: "快捷操作" as const, items: () => [...problemItems(unresolvedProblems(), takeProblemAction, () => setShellMode("chat")), ...commandItems(command.options(), mac())] },
   ])
 
   const sidebar = (): JSX.Element => {

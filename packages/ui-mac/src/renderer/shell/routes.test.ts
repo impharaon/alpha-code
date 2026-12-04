@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../shared/settings-adapters"
 import { notificationFor, remindsFor, soundFor } from "./notifications"
 import { resolveShellRoute } from "./routes"
+import { problemItems } from "./palette-problems"
 
 describe("shell route handling", () => {
   test("home, new session and canonical session render", () => {
@@ -72,5 +73,25 @@ describe("turn sounds", () => {
     const owned = readdirSync(join(import.meta.dir, "../assets/audio")).filter((file) => file.endsWith(".aac")).map((file) => file.slice(0, -4))
     for (const id of [sounds.agent, sounds.permissions, sounds.errors]) expect(owned).toContain(id)
     expect(owned).toHaveLength(45) // 旧设置可选的全部片段,用户以前选过哪一段都还在
+  })
+})
+
+describe("problems in ⌘K", () => {
+  test("each unresolved problem is searchable; one with an action runs it, one without reveals the chat entry", () => {
+    const ran: string[] = []
+    const items = problemItems(
+      [
+        { key: "a", title: "模型目录刷新失败", attention: false, action: { label: "重试", run: () => {} } },
+        { key: "b", title: "连不上工具服务", detail: "github", attention: false },
+      ],
+      (key) => ran.push(`take ${key}`),
+      () => ran.push("reveal"),
+    )
+    expect(items.map((item) => [item.group, item.label, item.end])).toEqual([
+      ["快捷操作", "模型目录刷新失败", "重试"],
+      ["快捷操作", "连不上工具服务", undefined],
+    ])
+    items.forEach((item) => item.run())
+    expect(ran).toEqual(["take a", "reveal"])
   })
 })

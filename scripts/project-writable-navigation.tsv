@@ -44,10 +44,12 @@ packages/ui-mac/src/renderer/index.tsx	openProject	reference startChat	1	referen
 packages/ui-mac/src/renderer/index.tsx	drainDeepLinks	navigate	1	consume:deep-link
 packages/ui-mac/src/renderer/index.tsx	openFile	startChat	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	openFile	reference startChat	1	reference:R1
-packages/ui-mac/src/renderer/index.tsx	onOpenSession	reference openSession	1	reference:R2
-packages/ui-mac/src/renderer/index.tsx	onOpenSearchResult	reference openSearchResult	1	reference:R4
 packages/ui-mac/src/renderer/index.tsx	onNewChat	startChat	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	onNewChat	reference startChat	1	reference:R1
+packages/ui-mac/src/renderer/index.tsx	onOpenSession	reference openSession	1	reference:R2
+packages/ui-mac/src/renderer/index.tsx	onOpenSearchResult	reference openSearchResult	1	reference:R4
+packages/ui-mac/src/renderer/index.tsx	onNewChat	startChat	2	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	onNewChat	reference startChat	2	reference:R1
 packages/ui-mac/src/renderer/index.tsx	onOpenProject	reference openProject	1	reference:R1
 packages/ui-mac/src/renderer/index.tsx	onGoBack	navigate	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	onGoForward	navigate	1	consume:user-consume
@@ -56,6 +58,8 @@ packages/ui-mac/src/renderer/index.tsx	onClick	hrefFor.home	1	consume:user-consu
 packages/ui-mac/src/renderer/index.tsx	promoteDraft	tabs.promoteDraft	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	promoteDraft	navigate	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	promoteDraft	hrefFor.session	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	onClick	navigate	2	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	onClick	hrefFor.home	2	consume:user-consume
 packages/ui-mac/src/renderer/shell/root.tsx	RouteOutlet	navigate	1	consume:restore
 packages/ui-mac/src/renderer/shell/root.tsx	RouteOutlet	navigate	2	consume:user-consume
 packages/ui-mac/src/renderer/shell/root.tsx	RouteOutlet	hrefFor.session	1	consume:user-consume

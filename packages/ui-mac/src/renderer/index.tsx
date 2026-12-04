@@ -366,7 +366,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
           chatTitle={chatTitle}
           chat={() => (
             <WorkspaceTerminal workspace={workspaceDirectory}>
-              <ChatMain route={props.route} projects={projects} serverKey={serverKey} />
+              <ChatMain route={props.route} projects={projects} serverKey={serverKey} onNewChat={(directory) => void startChat(directory)} />
             </WorkspaceTerminal>
           )}
           onOpenSession={(session) => void openSession(session)}
@@ -416,10 +416,17 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
 }
 
 /** 对话主区:按路由挂首页、新对话或会话工作区。致命渲染错误进 Code Puppy 恢复(SurfaceBoundary)。 */
-function ChatMain(props: { route: Accessor<Route>; projects: CodePuppyProjectsApi; serverKey: () => string | undefined }) {
+function ChatMain(props: { route: Accessor<Route>; projects: CodePuppyProjectsApi; serverKey: () => string | undefined; onNewChat: (directory?: string) => void }) {
   const navigate = useNavigate()
   const tabs = useTabs()
+  const sync = useServerSync()
   const route = props.route
+  /** 地址里的会话在引擎里已经不存在(被删 / 换了服务器):给一张卡,不留空白页。 */
+  const gone = createMemo(() => {
+    const current = route()
+    const missing = sync.global.sessionNotFound
+    return current.kind === "session" && !!current.id && missing?.sessionID === current.id ? missing : undefined
+  })
   return (
     <Switch
       fallback={
@@ -454,6 +461,25 @@ function ChatMain(props: { route: Accessor<Route>; projects: CodePuppyProjectsAp
               }}
             />
           </SurfaceBoundary>
+        )}
+      </Match>
+      <Match when={gone()}>
+        {(missing) => (
+          <EmptyState
+            icon="circle-alert"
+            title="这个对话已不存在"
+            description="它可能已被删除,或在另一台引擎上。"
+            actions={
+              <>
+                <Button variant="secondary" onClick={() => (sync.clearSessionNotFound(), navigate(hrefFor.home()))}>
+                  回到首页
+                </Button>
+                <Button variant="primary" icon="plus" onClick={() => (sync.clearSessionNotFound(), props.onNewChat(missing().directory || undefined))}>
+                  新建对话
+                </Button>
+              </>
+            }
+          />
         )}
       </Match>
       <Match when={(() => { const r = route(); return r.kind === "session" && !!r.id })()}>

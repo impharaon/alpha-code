@@ -13,7 +13,7 @@
 import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
-import { afterEach, describe, expect, mock, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import presetSolid from "babel-preset-solid"
 import type { AccountSummary, AuthState } from "../src/preload/types"
 import type { ProviderKeyStatus } from "../src/shared/codepuppy-model-types"
@@ -167,6 +167,7 @@ const { SessionInfo } = await import("../src/renderer/features/memory")
 const { CODEPUPPY_THEME, CODEPUPPY_THEME_ID } = await import("../src/renderer/theme-codepuppy")
 const { hrefFor } = await import("../src/shared/route-manifest")
 const { useServerSync } = await import("../src/renderer/stores/engine-sync")
+const { setRightPanelOpen } = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
 const { createEngineServer } = await import("../src/renderer/stores/engine-server")
 const router = await import("@solidjs/router")
 const engineFixture = await import("./fake-engine.fixture")
@@ -411,6 +412,9 @@ describe("输入框区的上下文圆环与顶栏「⋯」", () => {
 })
 
 describe("右栏页签的角标与运行点", () => {
+  // ADR-058 / SPEC §3.1:右栏默认收起,用户点顶栏右栏开关或可预览项才展开;角标与运行点长在展开后的页签上。
+  beforeEach(() => setRightPanelOpen(true))
+  afterEach(() => setRightPanelOpen(false))
   const tab = (host: HTMLElement, label: string) => [...host.querySelectorAll(".pv-rail-root .ui-tab")].find((node) => text(node).startsWith(label))
   test("审查 = 本回合改动的文件数,终端 = 工作区开着终端时亮点", async () => {
     // 没有排队输入:排着的那条会被当成最新的用户消息,本回合改动挂不到它上面(见 test.ts 头注的观察)。

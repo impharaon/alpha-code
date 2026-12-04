@@ -47,12 +47,15 @@ function liveContext(): CodePuppySessionLiveContext {
 
 // #554 焦点交接的 shell 半场取证:假 channel 只记录调用(身份 = 初始快照,过 I8 闸)。
 export const terminalChannelCalls: string[] = []
+// ADR-058:右栏终端运行点 = 运行信号 或 这个工作区开着终端;用例据此证明 PTY 清空后点会熄灭。
+const HARNESS_PTY = { id: "pty_1", title: "终端 1", running: false }
+const [terminalInstances, setTerminalInstances] = createSignal([HARNESS_PTY])
 
 const terminalChannel: CodePuppyTerminalEngineChannel = {
   identity: initial.identity,
   ready: () => true,
-  instances: () => [{ id: "pty_1", title: "终端 1", running: false }],
-  activeID: () => "pty_1",
+  instances: terminalInstances,
+  activeID: () => terminalInstances()[0]?.id,
   open: (id) => void terminalChannelCalls.push(`open:${id}`),
   close: (id) => void terminalChannelCalls.push(`close:${id}`),
   create: () => void terminalChannelCalls.push("create"),
@@ -145,6 +148,11 @@ export function setSessionWorkspaceTerminalRunning(next: boolean) {
   setTerminalRunning(next)
 }
 
+/** 终端 channel 是否列着 harness 的那个 PTY(默认列着)。 */
+export function setSessionWorkspaceTerminalOpen(open: boolean) {
+  setTerminalInstances(open ? [HARNESS_PTY] : [])
+}
+
 export function setSessionWorkspaceReadonly(next: boolean, reason: ReadonlyReason = "not-opened-by-you") {
   setWorkspaceReadonlyReason(reason)
   setWorkspaceReadonly(next)
@@ -161,6 +169,7 @@ export function resetSessionWorkspaceSnapshot() {
   setTurnWait(undefined)
   setReviewCount(undefined)
   setTerminalRunning(false)
+  setTerminalInstances([HARNESS_PTY])
   setWorkspaceReadonly(false)
   terminalChannelCalls.splice(0)
 }

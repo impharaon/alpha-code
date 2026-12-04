@@ -363,30 +363,6 @@ export type SkillGenerationInfo = {
   eligible: boolean
 }
 /** Legacy installs found in the shared XDG config dir, offered for migration to the current-environment root (REQ-018 T3). */
-export type LegacyInventory = {
-  root: string
-  skills: string[]
-  agents: string[]
-  mcp: { name: string; config: Record<string, unknown> }[]
-  plugins: string[]
-}
-/** REQ-044:迁移候选的 provenance 校验请求/裁决(main 侧与打包资产/catalog 形状比对;只放行 alpha 自装)。 */
-export type ProvenanceRequest =
-  | { type: "skill"; name: string; builtinAssetKey?: string }
-  | {
-      type: "mcp"
-      name: string
-      spec: {
-        mcpType: "local" | "remote"
-        command?: string[]
-        mirrorCommand?: string[]
-        url?: string
-        requiredEnvVars?: string[]
-        headerNames?: string[]
-      }
-    }
-  | { type: "plugin"; name: string; package: string }
-export type ProvenanceVerdict = { type: "skill" | "mcp" | "plugin"; name: string; verified: boolean; reason: string }
 /** Install destination: the frozen current-environment root or a specific project's .codepuppy. */
 export type InstallTarget = { scope: "global" } | { scope: "project"; projectDir: string }
 /** Catalog provenance recorded into the receipt (id + catalog snapshot version for update checks). */
@@ -1123,14 +1099,6 @@ export type ElectronAPI = {
       intent: UninstallKeyIntent,
       genId: string,
     ) => Promise<{ ok: true; previous: string | null } | { ok: false; reason: string }>
-    // REQ-018 T3:存量迁移(旧 XDG 根 → current-environment 根)。scan 报告 legacy 清单 + enabled 门控;removeLegacy 删旧位。
-    migrateScan: () => Promise<{ enabled: boolean; inventory: LegacyInventory }>
-    // REQ-044:候选 provenance 终审(排除项 main.log [req044-provenance] 留痕)。
-    migrateVerify: (requests: ProvenanceRequest[]) => Promise<ProvenanceVerdict[]>
-    removeLegacy: (
-      type: "skill" | "agent" | "mcp" | "plugin",
-      name: string,
-    ) => Promise<{ ok: true; removed: string[] } | { ok: false; reason: string }>
     /** REQ-060 信任门:项目含可执行扩展且未决策 → main 弹 per-project 确认;granted 后调用方 dispose 生效。 */
     trustCheck: (directory: string) => Promise<{ prompted: boolean; granted: boolean; persistError?: string; incomplete?: boolean }>
     /** REQ-063 外部生态导入门:项目含 .claude/.agents skills / CLAUDE.md 且未决策 → main 弹确认;

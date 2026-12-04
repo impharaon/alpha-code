@@ -596,28 +596,6 @@ body[data-codepuppy-sidebar="open"] :where(.codepuppy-ext-page) {
   border-radius: 999px;
 }
 
-/* T3:存量迁移条 */
-.codepuppy-ext-migrate {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  align-items: flex-start;
-  padding: 12px 14px;
-  margin-bottom: 12px;
-  background: var(--a-bg-muted);
-  border: 1px solid var(--a-border-faint);
-  border-radius: 10px;
-}
-.codepuppy-ext-migrate-t {
-  font-size: var(--a-text-md);
-  font-weight: var(--a-weight-medium);
-}
-.codepuppy-ext-migrate-sub {
-  font-size: var(--a-text-sm);
-  color: var(--a-text-secondary);
-  line-height: var(--a-leading-snug);
-}
-
 /* T7:Agent tab callout 内的「创建 Agent」内联入口 */
 .codepuppy-ext-inline-cta {
   margin-left: 8px;

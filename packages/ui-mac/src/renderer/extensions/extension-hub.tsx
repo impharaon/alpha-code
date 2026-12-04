@@ -73,7 +73,7 @@ const MCP_ADDRESS_REJECTION_KEY = {
 } as const satisfies Record<ProviderAddressRejection, string>
 import type { AuthorizationConfirmationWire, CapabilityDiffWire } from "../../shared/ext-capability-authorization"
 import type { Catalog, CatalogEntry, InstalledState } from "./catalog-types"
-import type { AuthState, InstallReceipt, InstallReceiptType, ProvenanceRequest, InstalledPackageV1 } from "../../preload/types"
+import type { AuthState, InstallReceipt, InstallReceiptType, InstalledPackageV1 } from "../../preload/types"
 import { hubSection, installedRowKey, setHubSection, takeHubLocateTarget, takePackageManagementTarget, type HubSection } from "./ext-hub-state"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { extensionError, mcpFailureReason, catalogDescription, iconFor, iconForRow, MoreMenu, PackageLogo, typeLabel, Svg, HubIc, KitIc, lineIconFor, RowStatus, type MoreMenuItem } from "./ext-presentation"
@@ -89,7 +89,6 @@ import { curationActivationFacts, type Curation, type CurationStatus } from "../
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
 import { packageSupportTierKey, packageComponentEntries, pluginInstallFailureKey, installedPackagePresentation, packageRetainedReasonKey, pluginSourceLabelKey } from "./ext-package-presentation"
 import { extIpc } from "./ext-ipc"
-import { PROJECT_HIDDEN_DIR } from "../../shared/project-hidden-dir"
 import { cloudAccessOfAuth } from "../../shared/cloud-native-bridge"
 import "./extension-hub.css"
 
@@ -518,8 +517,6 @@ export function ExtensionHub(props: {
   // REQ-036:创建表单已移除(创建走技能:skill-creator/agent-creator 出厂注入),原表单 state 随之下线。
   // T3:存量迁移候选(旧 XDG 根里、名字匹配 catalog 的 alpha 安装物)。仅当主进程门控开启
   // (CODEPUPPY_MIGRATE_ENABLE=1,A6 真机验证后)且有候选时显示迁移条。
-  const [migrateCandidates, setMigrateCandidates] = createSignal<CatalogEntry[]>([])
-  const [migrating, setMigrating] = createSignal(false)
   // T6:导入状态。importDialog = git 输入弹窗;importBusy/importErr 行内反馈(B11)。
   // ADR-040(`#825`):npm 插件导入这一档随「扩展安装不得写引擎 plugin[]」整档撤下。
   const [importDialog, setImportDialog] = createSignal<"git" | null>(null)
@@ -1390,83 +1387,6 @@ export function ExtensionHub(props: {
     if (res.ok) await refetchPackages()
     // `#706` 的「它还属于某个扩展包 —— 只移除了你的独立安装,文件保留」正是走这条 warning;
     // `#765` 之后它由 `extIpc` 在 uninstallV2 返回时呈现,这里不再重复(重复会出两条同样的 toast)。
-  }
-
-  // T3:开 hub 时扫描旧 XDG 根,匹配 catalog(只迁 alpha 自己装的,不碰用户自建内容,ADR-019 §4)。
-  // REQ-044:名字匹配只定位候选;main 侧 provenance 终审(skill=与打包资产逐字节比对,mcp/plugin=
-  // catalog 形状比对)放行才列入 —— 同名用户自建被排除(fail-closed),排除原因见 main.log
-  // [req044-provenance]。此前名字命中即候选,「迁移」会用 catalog 版覆盖并删除用户自建旧位。
-  const provenanceRequest = (e: CatalogEntry): ProvenanceRequest | null => {
-    if (e.type === "skill")
-      return { type: "skill", name: e.name, builtinAssetKey: e.installSpec?.kind === "skill" ? e.installSpec.builtinAssetKey : undefined }
-    if (e.type === "mcp" && e.installSpec?.kind === "mcp") {
-      const s = e.installSpec
-      return {
-        type: "mcp",
-        name: e.name,
-        spec: {
-          mcpType: s.mcpType,
-          command: s.command,
-          mirrorCommand: s.mirrorCommand,
-          url: s.url,
-          requiredEnvVars: s.requiredEnvVars,
-          headerNames: Object.keys(s.headersTemplate ?? {}),
-        },
-      }
-    }
-    if (e.type === "plugin" && e.installSpec?.kind === "plugin") return { type: "plugin", name: e.name, package: e.installSpec.package }
-    return null
-  }
-  const scanMigration = async () => {
-    try {
-      const { enabled, inventory } = await extIpc.migrateScan()
-      if (!enabled) return setMigrateCandidates([])
-      const skillNames = new Set(inventory.skills)
-      const mcpNames = new Set(inventory.mcp.map((m) => m.name))
-      const pluginBases = new Set(inventory.plugins.map((p) => p.split("@")[0]))
-      const named = installableEntries().filter((e) => {
-        if (e.type === "skill") return skillNames.has(e.name)
-        if (e.type === "mcp") return mcpNames.has(e.name)
-        if (e.type === "plugin" && e.installSpec?.kind === "plugin") return pluginBases.has(e.installSpec.package.split("@")[0])
-        return false
-      })
-      const requests = named.map(provenanceRequest).filter((r): r is ProvenanceRequest => r !== null)
-      const verdicts = requests.length ? await extIpc.migrateVerify(requests) : []
-      const passed = new Set(verdicts.filter((v) => v.verified).map((v) => `${v.type}:${v.name}`))
-      setMigrateCandidates(named.filter((e) => passed.has(`${e.type}:${e.name}`)))
-    } catch {
-      setMigrateCandidates([])
-    }
-  }
-  createEffect(() => {
-    if (props.open()) void scanMigration()
-  })
-
-  // Migrate each candidate: reinstall into the current-environment root via the existing installer (pins MCP version from
-  // catalog + moves inline secrets to the {file:} channel), then remove the legacy copy.
-  const runMigration = async () => {
-    setMigrating(true)
-    let ok = 0
-    let fail = 0
-    try {
-      for (const e of migrateCandidates()) {
-        let installed: { ok: boolean } = { ok: false }
-        if (e.type === "skill") installed = await ext.installSkill(e)
-        else if (e.type === "mcp") installed = await addMcpEntry(e)
-        else if (e.type === "plugin") installed = await ext.installPlugin(e)
-        if (!installed.ok) {
-          fail++
-          continue
-        }
-        const legacyName = e.type === "plugin" && e.installSpec?.kind === "plugin" ? e.installSpec.package : e.name
-        await extIpc.removeLegacy(e.type as "skill" | "mcp" | "plugin", legacyName)
-        ok++
-      }
-      flash(fail ? `${t("codepuppy.ext.migrated", { count: ok })} · ${t("codepuppy.ext.migrateFailedCount", { count: fail })}` : t("codepuppy.ext.migrated", { count: ok }), fail ? "error" : "success")
-      await scanMigration()
-    } finally {
-      setMigrating(false)
-    }
   }
 
   // ── reusable pieces ─────────────────────────────────────────────────────────────────────────
@@ -2600,16 +2520,6 @@ export function ExtensionHub(props: {
                 <Show when={searching()} fallback={<>
                 {/* ░░ 连接器 ░░ */}
                 <Show when={section() === "connectors"}>
-                  {/* T3:存量迁移条(仅门控开启且检测到旧安装时;不碰用户自建内容) */}
-                  <Show when={migrateCandidates().length > 0}>
-                    <div class="codepuppy-ext-migrate">
-                      <div class="codepuppy-ext-migrate-t">{t("codepuppy.ext.migrateTitle", { count: migrateCandidates().length })}</div>
-                      <div class="codepuppy-ext-migrate-sub">{t("codepuppy.ext.migrateSub", { dir: PROJECT_HIDDEN_DIR })}</div>
-                      <button class="codepuppy-ext-add" data-variant="primary" disabled={migrating()} onClick={() => void runMigration()}>
-                        {migrating() ? t("codepuppy.ext.migrating") : t("codepuppy.ext.migrateAction", { dir: PROJECT_HIDDEN_DIR })}
-                      </button>
-                    </div>
-                  </Show>
                   <PackageFeedback />
                   <Show when={runtimePlugins.error()}><p role="alert" class="codepuppy-ext-import-err">无法读取运行代码插件的状态，请重新打开定制中心。</p></Show>
                   <For each={runtimePlugins.rows().filter(item => !orderedPackages().some(pack => pack.packageId === item.packageId && (pack.effect?.projectPathHash ?? "") === item.scopeKey) && (!query().trim() || item.name.toLowerCase().includes(query().trim().toLowerCase())))}>{item => <RuntimePluginRow item={item} changed={refreshRuntimePlugins} />}</For>

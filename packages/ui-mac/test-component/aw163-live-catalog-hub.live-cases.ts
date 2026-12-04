@@ -143,7 +143,6 @@ Object.defineProperty(window, "api", {
       uninstallPackage: async () => ({ ok: false as const, reason: "not exercised here" }),
       inventoryView: async () => undefined,
       advisoryActive: async () => ({ ids: [], fresh: true }),
-      migrateScan: async () => ({ enabled: false, inventory: { skills: [], mcp: [], plugins: [] } }),
       onSessionGrantsEnded: () => () => {},
     },
   },

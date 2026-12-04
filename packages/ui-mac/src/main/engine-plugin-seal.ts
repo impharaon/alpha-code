@@ -30,14 +30,13 @@
 //   · `ext-config-tx.ts` 的 `prepareConfigTx`(计划期具名拒绝)与 `applyConfigImage`(switch 期终闸)。
 //
 // **本咽喉不是唯一的守门人,别照着这句话推「凡写引擎 config 必过这里」**(实读枚举过,那是假的)。
-// 四条不过本闸的写,以及**各自真正靠的是哪道闸** —— 这一栏比路径本身重要:
+// 三条不过本闸的写,以及**各自真正靠的是哪道闸** —— 这一栏比路径本身重要:
 //   · `ext-config.ts` 的 `applyBuiltinPolicyEditsUnlocked`:自己的 tmp+rename 写同一个 `codepuppy.jsonc`。
 //     靠 `builtinPolicyPathAllowed` 这道**具名路径白名单**(只放 `agent` / `permission.skill` /
 //     `command` 三个域的叶子,`plugin` 结构上不是合法首段,且在任何字节落盘之前逐条判);
 //   · `codepuppy-config-injection`:只在真源**缺席**时 seed 字面量 `{$schema}`,内容里没有 `plugin` 键;
-//   · `codepuppy-migrate` 的 legacy 臂:目标是 legacy `opencode.jsonc`,且只做减法,还要 `CODEPUPPY_MIGRATE_ENABLE=1`;
-//   · **`ecosystem-import.ts` 的 `registerProjectSkillsPath`(`#832` 审计补的第四条,这条最值得记住)**:
-//     整文件 `JSON.stringify` + tmp+rename 写**项目级** `<proj>/.codepuppy/codepuppy.jsonc` —— 与上面三条不同,
+//   · **`ecosystem-import.ts` 的 `registerProjectSkillsPath`(`#832` 审计补的一条,这条最值得记住)**:
+//     整文件 `JSON.stringify` + tmp+rename 写**项目级** `<proj>/.codepuppy/codepuppy.jsonc` —— 与上面两条不同,
 //     **它自己没有任何路径白名单**;今天只写 `skills.paths` 是「它恰好只写这个」,不是被谁挡着。
 //     真正挡住 `plugin` 的闸**在另一个包里**:`packages/ext/src/project-config.ts` 的 `mergeProjectConfig`
 //     只合 `mcp`(信任门)/ `agent` / `command` / `skills.paths`,`plugin` 结构性不合。(曾经的同族写方

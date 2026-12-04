@@ -25,15 +25,40 @@ export function SessionRightRail(props: SessionRightRailProps) {
     const source = currentSource(props.store.history())
     return source ? sourceTitle(source) : "预览"
   })
-  const items = createMemo((): TabItem<RailTab>[] => {
-    const resident: TabItem<RailTab>[] = [
-      { value: "review", label: "审查", icon: "git-compare", count: props.reviewCount?.() || undefined, content: props.review },
-      { value: "files", label: "文件", icon: "folder", content: () => <FilesPanel {...props.files} onOpen={props.store.open} /> },
-      { value: "terminal", label: "终端", icon: "terminal", active: props.terminalActive?.() === true, content: props.terminal },
-    ]
-    if (!props.store.previewOpen()) return resident
-    return [...resident, { value: "preview", label: previewTitle(), icon: "eye", content: () => <PreviewPane store={props.store} />, onClose: props.store.closePreview }]
-  })
+  // 页签对象只建一次,角标 / 运行点 / 预览标题用 getter 反应式读取:<For> 按对象身份复用页签正文,
+  // 若每次角标或运行状态变化都重建对象,终端正文会被卸载重挂(终端面板一挂载就登记运行发布者,
+  // 发布者变化又改运行点 —— 同步死循环)。
+  const resident: TabItem<RailTab>[] = [
+    {
+      value: "review",
+      label: "审查",
+      icon: "git-compare",
+      get count() {
+        return props.reviewCount?.() || undefined
+      },
+      content: () => props.review(),
+    },
+    { value: "files", label: "文件", icon: "folder", content: () => <FilesPanel {...props.files} onOpen={props.store.open} /> },
+    {
+      value: "terminal",
+      label: "终端",
+      icon: "terminal",
+      get active() {
+        return props.terminalActive?.() === true
+      },
+      content: () => props.terminal(),
+    },
+  ]
+  const preview: TabItem<RailTab> = {
+    value: "preview",
+    get label() {
+      return previewTitle()
+    },
+    icon: "eye",
+    content: () => <PreviewPane store={props.store} />,
+    onClose: props.store.closePreview,
+  }
+  const items = createMemo((): TabItem<RailTab>[] => (props.store.previewOpen() ? [...resident, preview] : resident))
   return (
     <div class="pv-rail-root" data-rail-tab={props.store.tab()}>
       <Tabs label="右栏" value={props.store.tab()} onChange={props.store.selectTab} items={items()} />

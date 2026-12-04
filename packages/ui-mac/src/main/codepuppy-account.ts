@@ -57,3 +57,42 @@ export const fetchTransactions = (limit?: number): Promise<AccountResult<{ trans
       })),
     }),
   )
+
+// DESIGN-desktop-ux-standardization §4.6:近 7 日用量。Token 取 summary.usageSeries(平台按日给的),花费取钱包域账本里
+// 已结算的扣费事实(usage_settled / reservation_settled / debt_incurred 的负额,单位分)按 UTC 日聚合。
+// 账本只取最近一页(LEDGER_PAGE 条):更早的扣费不在页内时当日花费偏低,不伪造补齐。
+const SPEND_KINDS: ReadonlySet<AccountTransaction["kind"]> = new Set(["usage_settled", "reservation_settled", "debt_incurred"])
+const LEDGER_PAGE = 200
+const DAY_MS = 86_400_000
+
+export function aggregateDailyUsage(
+  series: AccountSummary["usageSeries"],
+  transactions: AccountTransaction[],
+  days: number,
+  now: number,
+): Array<{ date: string; tokens: number; spendFen: number }> {
+  const today = Math.floor(now / DAY_MS) * DAY_MS
+  const out = Array.from({ length: days }, (_, index) => ({
+    date: new Date(today - (days - 1 - index) * DAY_MS).toISOString().slice(0, 10),
+    tokens: 0,
+    spendFen: 0,
+  }))
+  const byDate = new Map(out.map((day) => [day.date, day]))
+  for (const point of series) {
+    const day = byDate.get(point.date.slice(0, 10))
+    if (day) day.tokens += point.tokens
+  }
+  for (const entry of transactions) {
+    if (entry.domain !== "wallet" || !SPEND_KINDS.has(entry.kind) || entry.amount >= 0) continue
+    const day = byDate.get(new Date(entry.createdAt).toISOString().slice(0, 10))
+    if (day) day.spendFen += -entry.amount
+  }
+  return out
+}
+
+export async function fetchDailyUsage(days: 7, now: () => number = Date.now): Promise<AccountResult<{ days: Array<{ date: string; tokens: number; spendFen: number }> }>> {
+  const [summary, ledger] = await Promise.all([fetchAccountSummary(), fetchTransactions(LEDGER_PAGE)])
+  if ("error" in summary) return summary
+  if ("error" in ledger) return ledger
+  return { days: aggregateDailyUsage(summary.usageSeries, ledger.transactions, days, now()) }
+}

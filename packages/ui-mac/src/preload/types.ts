@@ -289,6 +289,27 @@ export type AccountTransaction = {
  *  codepuppy-cloud-schedules.ts 的 CloudErr 同形。 */
 export type AccountResult<T> = T | { error: string; status?: number }
 
+// DESIGN-desktop-ux-standardization §4.6 领域服务的数据形状,唯一定义在 shared/domain-services.ts。
+import type {
+  ActivityCancelResult,
+  ActivityDelta,
+  ActivitySnapshot,
+  ContextBreakdownResult,
+  DailyUsageDay,
+  MemoryDeleteResult,
+  MemoryItem,
+  MemoryItemResult,
+  MemoryReadResult,
+  MemoryUpsertInput,
+  RuntimeId,
+  RuntimeInstallResult,
+  RuntimeStatus,
+  SessionExportFormat,
+  SessionExportResult,
+  SessionRef,
+  SessionStatsResult,
+} from "../shared/domain-services"
+
 // Extension-hub install receipts (REQ-018): alpha's record of installed items and the files/config
 // keys each install owns. Engine visibility truth remains the SDK (mcp.status / app.skills / …);
 // receipts ⨝ SDK drives installed/pending-reload UI states, uninstall and update.
@@ -1210,6 +1231,36 @@ export type ElectronAPI = {
   account: {
     summary: () => Promise<AccountResult<AccountSummary>>
     transactions: (limit?: number) => Promise<AccountResult<{ transactions: AccountTransaction[] }>>
+    /** design §4.6:近 7 日 token 与钱包花费(分),main 用 summary.usageSeries 与钱包域账本按日聚合。 */
+    dailyUsage: (days: 7) => Promise<AccountResult<{ days: DailyUsageDay[] }>>
+  }
+  /** design §4.6 ActivityService:跨会话后台活动(云任务、产物下载、运行环境下载、MCP 后台任务)。 */
+  activity: {
+    snapshot: () => Promise<ActivitySnapshot>
+    onUpdate: (cb: (delta: ActivityDelta) => void) => () => void
+    cancel: (id: string) => Promise<ActivityCancelResult>
+  }
+  /** design §4.6 MemoryService:本机长期记忆(真源 Memory/*.md,ADR-025/031/045)。 */
+  memory: {
+    list: () => Promise<MemoryItem[]>
+    read: (id: string) => Promise<MemoryReadResult>
+    upsert: (input: MemoryUpsertInput) => Promise<MemoryItemResult>
+    delete: (ids: string[]) => Promise<MemoryDeleteResult>
+    confirmCandidate: (id: string) => Promise<MemoryItemResult>
+    openFolder: () => Promise<void>
+    onChange: (cb: () => void) => () => void
+  }
+  /** design §4.6 SessionInspectorService:上下文来源与水位、会话统计与导出。 */
+  sessionInspector: {
+    contextBreakdown: (ref: SessionRef) => Promise<ContextBreakdownResult>
+    stats: (ref: SessionRef) => Promise<SessionStatsResult>
+    exportSession: (ref: SessionRef & { format: SessionExportFormat }) => Promise<SessionExportResult>
+  }
+  /** design §4.6 RuntimesService:本机组件就绪状态与安装/更新。 */
+  runtimes: {
+    status: () => Promise<RuntimeStatus[]>
+    installOrUpdate: (id: Exclude<RuntimeId, "wsl">) => Promise<RuntimeInstallResult>
+    onChange: (cb: () => void) => () => void
   }
   // alpha cloud jobs (ADR-016): dispatch a cloud job + poll status, via the main-held JWT (bearer never
   // reaches the renderer). The MCP facade path (agent-triggered cloud.* tools) is wired separately via

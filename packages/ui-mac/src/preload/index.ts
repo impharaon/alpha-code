@@ -379,6 +379,43 @@ const api: ElectronAPI = {
   account: {
     summary: () => ipcRenderer.invoke("account-summary"),
     transactions: (limit) => ipcRenderer.invoke("account-transactions", limit),
+    dailyUsage: (days) => ipcRenderer.invoke("account-daily-usage", days),
+  },
+  activity: {
+    snapshot: () => ipcRenderer.invoke("activity-snapshot"),
+    onUpdate: (cb) => {
+      const handler = (_event: unknown, delta: Parameters<typeof cb>[0]) => cb(delta)
+      ipcRenderer.on("activity-update", handler)
+      return () => { ipcRenderer.removeListener("activity-update", handler) }
+    },
+    cancel: (id) => ipcRenderer.invoke("activity-cancel", id),
+  },
+  memory: {
+    list: () => ipcRenderer.invoke("memory-list"),
+    read: (id) => ipcRenderer.invoke("memory-read", id),
+    upsert: (input) => ipcRenderer.invoke("memory-upsert", input),
+    delete: (ids) => ipcRenderer.invoke("memory-delete", ids),
+    confirmCandidate: (id) => ipcRenderer.invoke("memory-confirm-candidate", id),
+    openFolder: () => ipcRenderer.invoke("memory-open-folder"),
+    onChange: (cb) => {
+      const handler = () => cb()
+      ipcRenderer.on("memory-changed", handler)
+      return () => { ipcRenderer.removeListener("memory-changed", handler) }
+    },
+  },
+  sessionInspector: {
+    contextBreakdown: (ref) => ipcRenderer.invoke("session-context-breakdown", ref),
+    stats: (ref) => ipcRenderer.invoke("session-stats", ref),
+    exportSession: (ref) => ipcRenderer.invoke("session-export", ref),
+  },
+  runtimes: {
+    status: () => ipcRenderer.invoke("runtimes-status"),
+    installOrUpdate: (id) => ipcRenderer.invoke("runtimes-install", id),
+    onChange: (cb) => {
+      const handler = () => cb()
+      ipcRenderer.on("runtimes-changed", handler)
+      return () => { ipcRenderer.removeListener("runtimes-changed", handler) }
+    },
   },
   cloud: {
     openBillingPage: (page) => ipcRenderer.invoke("cloud-open-billing-page", page),

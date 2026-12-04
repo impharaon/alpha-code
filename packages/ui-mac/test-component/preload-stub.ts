@@ -190,6 +190,11 @@ export type AbsentOnPurposeKey =
   | "workspaceFile"
   | "railPreview"
   | "automations"
+  // design §4.6(Slice 3C):活动 / 记忆 / 会话检查 / 运行环境 —— 各自的 cases 经 extras 注入。
+  | "activity"
+  | "memory"
+  | "sessionInspector"
+  | "runtimes"
 
 /** 造出桩对象;`extras` 是本 cases 文件独有的那几个键(类 ② / 文件自己的记录点)。 */
 export function createPreloadStub(

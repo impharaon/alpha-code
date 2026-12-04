@@ -1,8 +1,8 @@
 // REQ-125 #554 —— 终端引擎 channel 适配器:纯投影半场直测 + I1 白名单通道静态断言。
 //
 // 适配器分两半:terminal-engine-adapter-core.ts(纯投影,本文件直测)与
-// terminal-engine-adapter.tsx(唯一引擎 import 点,bun 下无法加载上游链 —— ghostty/vite
-// 别名,故以静态锚点钉死其粘合语义与 import 收敛面)。
+// terminal-engine-adapter.tsx(经自有 stores/terminal-channel 取工作区终端;挂载取证在
+// test-component/terminal-engine-adapter.cases.ts,本文件 spawn 它并钉死 import 收敛面)。
 import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
@@ -250,39 +250,9 @@ describe("REQ-125 #554 I1 whitelist channel static ratchets", () => {
     expect(codeLines(coreSource)).not.toContain("@opencode-ai")
   })
 
-  test("adapter glue keeps the upstream terminal-panel semantics and the identity-stable projection", () => {
-    // 身份 memo 用三元组 equals:快照抖动不得重铸(重铸 = keyed 引擎输出重挂/重连)。
-    expect(adapterSource).toContain("createMemo(() => current()?.identity, undefined, { equals: sameIdentityProjection })")
-    // 引擎缺席 fail-closed 成 channel 缺席,不升级成 Recovery 崩溃。
-    expect(adapterSource).toContain("function resolveTerminalEngine()")
-    expect(adapterSource).toMatch(/try \{\s*return useTerminal\(\)\s*\} catch \{\s*return undefined\s*\}/)
-    // 粘合语义对齐上游 terminal-panel:持久化回写、连接后 trim、一次性 clone 恢复、聚焦交接。
-    expect(adapterSource).toContain("persistCleanup(epoch, next)}")
-    expect(adapterSource).toContain("ops.update(next)")
-    expect(adapterSource).toContain("ops.trim(props.instanceID)")
-    expect(adapterSource).toContain("void ops.clone(props.instanceID)")
-    expect(adapterSource).toContain("autoFocus={engine.focusRequested(props.instanceID)}")
-    expect(adapterSource).toContain("onAutoFocus={() => engine.consumeFocus(props.instanceID)}")
-    // keep-alive × autoFocus 一次性(审计第 4 轮 Major-2):挂载中收到本实例请求 → 焦点
-    // 代次 keyed 重挂,让请求经原生 autoFocus 真实被消费;DOM 级取证在 cases 文件。
-    expect(adapterSource).toContain("setFocusEpoch((current) => current + 1)")
-    expect(adapterSource).toContain('<Show when={focusEpoch()} keyed>')
-    // keyed Show 的 children 必须带参:Solid 以 children.length>0 区分「渲染回调」与静态
-    // 子元素,零参回调不会随 key 重建(本轮实测踩坑,钉死防回归)。
-    expect(adapterSource).toContain("{(epoch) => (")
-    // 两相位重挂(审计第 5 轮):pending 先卸旧渲 null,等本实例回写真实发生(或超时
-    // 兜底)才挂新 —— 新实例必须捕获 flush 后的 store,不许同步销毁+同步挂新抢跑。
-    expect(adapterSource).toContain('setRemountPhase("pending")')
-    expect(adapterSource).toContain('<Show when={remountPhase() === "mounted"}>')
-    expect(adapterSource).toContain("REMOUNT_FLUSH_TIMEOUT_MS")
-    // 代次 token(审计第 6 轮):回写与兜底都携带自己那一代;completeRemount 只认
-    // pending 正在等待的那一代,旧代次的迟到回写只落 store,推不动后来的 pending。
-    expect(adapterSource).toContain("if (next.id === props.instanceID) completeRemount(epoch)")
-    expect(adapterSource).toContain("if (epoch !== awaitingEpoch) return")
-    expect(adapterSource).toContain("setTimeout(() => completeRemount(epoch), REMOUNT_FLUSH_TIMEOUT_MS)")
-  })
-
-  test("engine output cases run green in a real Solid mount (one-shot autoFocus + foot environment segment)", () => {
+  // 适配器粘合(身份稳定投影、宿主缺席 fail-closed、新建先等可写判定)与工作区终端宿主
+  // (PTY 连接、游标续读、尺寸、退出顶替、保活、聚焦、关闭、脚条)的行为证据都在这个 cases 文件里。
+  test("terminal channel cases run green in a real Solid mount (connect, resume, resize, replacement, keep-alive, focus, close, foot, identity)", () => {
     const result = Bun.spawnSync({
       cmd: [
         process.execPath,
@@ -296,7 +266,7 @@ describe("REQ-125 #554 I1 whitelist channel static ratchets", () => {
     if (result.exitCode !== 0) throw new Error(output)
     // 本断言就是那个 cases 文件的登记簿:取回真实数字再比,不用 `toContain("7 pass")`
     // —— 后者会被 "17 pass" 满足,粗一格就守不住自己(范式同 terminal-rail.test.ts)。
-    expect(output.match(/(\d+) pass\b/)?.[1]).toBe("7")
+    expect(output.match(/(\d+) pass\b/)?.[1]).toBe("9")
     expect(output.match(/(\d+) fail\b/)?.[1]).toBe("0")
   })
 

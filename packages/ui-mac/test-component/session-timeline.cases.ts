@@ -4,7 +4,6 @@ import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
-import { fetchStub } from "./fetch-stub"
 import presetSolid from "babel-preset-solid"
 import { resolveObjectURL } from "node:buffer"
 import { dict as zhDict } from "../src/renderer/i18n/zh"
@@ -74,29 +73,21 @@ function rectOf(top: number, height: number) {
   } as DOMRect
 }
 
-// Major-2 契约的引擎侧计数器:count = 引擎收到的(text/streaming)更新次数。
-const engineRuns = { count: 0, lastStreaming: undefined as boolean | undefined }
 
 
-// ── #589 真闸门的假环境(审计 R1 Blocker:旧闸门只断言测试桩,没执行生产 handler)──
-// typed hooks/路由/live context 以受控假件供给,生产绑定层(session-timeline.tsx 的
-// CodePuppySessionTimeline)原样执行;闸门在 SDK 层观察真实请求参数。本 cases 文件由
-// session-timeline.test.ts spawn 在独立 bun 子进程运行,module mock 不泄漏进主进程。
+// ── 生产绑定层的假环境 ──
+// 生产绑定层(session-timeline.tsx 的 CodePuppySessionTimeline)挂在真自有 stores(stores/engine-sync)之下,
+// 引擎是站在 `fetch` 后面的内存实现(fake-engine.fixture),闸门在引擎 HTTP 层观察真实请求。
+// 路由与 live context 以受控假件供给。本 cases 文件由 session-timeline.test.ts spawn 在独立 bun 子进程运行,
+// module mock 不泄漏进主进程。
 const BINDING_SESSION_ID = "ses_live"
-const sdkPromptCalls: unknown[] = []
-/** #652:v2 durable 端点保留在假 sidecar 上,只为断言「续钮一次都没走过它」。 */
-const v2PromptCalls: unknown[] = []
-let sdkPromptImpl: () => Promise<unknown> = () => Promise.resolve({})
+const BINDING_DIRECTORY = "/tmp/workspace"
+/** 会话的消息、分片与忙闲(v1 形状,即时间线消费的形状);挂载后经同步 store 的事件归约灌进去。 */
 const bindingData: {
   message: Record<string, unknown[]>
   part: Record<string, unknown[]>
   session_status: Record<string, { type: string }>
 } = { message: {}, part: {}, session_status: {} }
-// `#1588` AC1:生产绑定层读取消息页的那一次 `session.sync` —— 记下每次的参数,行为可替换(拒绝 / 永不落定)。
-const bindingSyncCalls: unknown[][] = []
-let bindingSyncImpl: () => Promise<void> = () => Promise.resolve()
-
-let bindingAccountClient: import("../src/renderer/services/engine-client").EngineClient | undefined
 mock.module("@solidjs/router", () => ({ useNavigate: () => () => {} }))
 mock.module("../src/renderer/codepuppy-ui/session-workspace/codepuppy-session-workspace", () => ({
   useCodePuppySessionLiveContext: () => ({
@@ -137,13 +128,89 @@ const i18n = await import("../src/renderer/i18n")
 
 const disposers: Array<() => void> = []
 
+const engineFixture = await import("./fake-engine.fixture")
+const engineServer = await import("../src/renderer/stores/engine-server")
+const engineShapes = await import("../src/renderer/services/engine-shapes")
+type EngineCall = import("./fake-engine.fixture").EngineCall
+type EngineRoute = import("./fake-engine.fixture").EngineRoute
+
+/** 消息页的应答(默认空页;`#1588` 用例换成拒绝 / 永不落定)。 */
+let bindingMessageList: () => Response | Promise<Response> = () => Response.json({ data: [], cursor: {} })
+/** 发送的应答(默认受理)。 */
+let bindingPrompt: (call: EngineCall) => Response | Promise<Response> = () => Response.json({ data: { id: "msg_admitted" } })
+
+function bindingRoutes(extra: EngineRoute[]): EngineRoute[] {
+  return [
+    ...extra,
+    ["GET", /^\/api\/session\/active$/, () =>
+      Response.json({ data: Object.fromEntries(Object.entries(bindingData.session_status).filter(([, status]) => status.type !== "idle").map(([id]) => [id, {}])) })],
+    ["GET", /^\/api\/session\/([^/]+)\/message$/, () => bindingMessageList()],
+    ["GET", /^\/api\/session\/([^/]+)$/, (_, match) =>
+      Response.json({ data: { id: match[1], projectID: "prj_1", location: { directory: BINDING_DIRECTORY }, title: "整理架构说明", time: { created: 1, updated: 1 } } })],
+    ["POST", /^\/api\/session\/([^/]+)\/agent$/, () => new Response(null, { status: 204 })],
+    ["POST", /^\/api\/session\/([^/]+)\/prompt$/, (call) => bindingPrompt(call)],
+  ]
+}
+
+/**
+ * 把一棵组件树挂在生产外壳给对话叶的那几层提供者(页签 → 布局 → 引擎服务器 + 同步 store)之下,引擎是假引擎。
+ * `seed`:等会话打开、目录引导(含它对已开会话的重读)都落定后,把 bindingData 经同步 store 的事件归约灌进去。
+ */
+async function mountWithEngine(view: () => unknown, options: { seed?: boolean; extra?: EngineRoute[] } = {}) {
+  const engine = engineFixture.fakeEngine(bindingRoutes(options.extra ?? []))
+  let inflight = 0
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    inflight++
+    try {
+      return await engine.fetch(input, init)
+    } finally {
+      inflight--
+    }
+  }) as typeof globalThis.fetch
+  // 与生产入口(renderer/index.tsx)同形:登录链接经 preload 交系统浏览器。
+  const server = engineServer.createEngineServer({
+    defaultServer: "sidecar" as never,
+    servers: () => [engineFixture.SIDECAR],
+    client: { fetch },
+    openLink: (url) => window.api.openLink(url),
+  })
+  const host = document.createElement("div")
+  document.body.append(host)
+  disposers.push(
+    solidWeb.render(
+      () => solid.createComponent(engineFixture.EngineProviders, { server, get children() { return view() as never } }),
+      host,
+    ),
+    () => server.dispose(),
+  )
+  const sync = server.sync()!
+  if (options.seed !== false) {
+    for (let quiet = 0, round = 0; quiet < 3 && round < 200; round++) {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      quiet = sync.session.loaded(BINDING_SESSION_ID) && inflight === 0 ? quiet + 1 : 0
+    }
+    for (const info of bindingData.message[BINDING_SESSION_ID] ?? [])
+      sync.apply(BINDING_DIRECTORY, { type: "message.updated", properties: { info } } as never)
+    for (const info of bindingData.message[BINDING_SESSION_ID] ?? [])
+      for (const part of bindingData.part[(info as { id: string }).id] ?? [])
+        sync.apply(BINDING_DIRECTORY, { type: "message.part.updated", properties: { part: { sessionID: BINDING_SESSION_ID, messageID: (info as { id: string }).id, ...(part as object) } } } as never)
+    const status = bindingData.session_status[BINDING_SESSION_ID]
+    if (status) sync.apply(BINDING_DIRECTORY, { type: "session.status", properties: { sessionID: BINDING_SESSION_ID, status } } as never)
+    await flush()
+  }
+  const prompts = () => engine.calls.filter((call) => call.method === "POST" && call.path === `/api/session/${BINDING_SESSION_ID}/prompt`).map((call) => call.body)
+  const agentSwitches = () => engine.calls.filter((call) => call.method === "POST" && call.path === `/api/session/${BINDING_SESSION_ID}/agent`).map((call) => call.body.agent)
+  const messageReads = () => engine.calls.filter((call) => call.method === "GET" && call.path === `/api/session/${BINDING_SESSION_ID}/message`).length
+  return { host, engine, server, sync, prompts, agentSwitches, messageReads }
+}
+
 beforeEach(() => {
   composer.setComposerPerm("allow")
   composer.setComposerAgent(null)
   runtime.resetTimelineHarness()
   IntersectionObserverStub.autoVisible = true
-  engineRuns.count = 0
-  engineRuns.lastStreaming = undefined
+  bindingMessageList = () => Response.json({ data: [], cursor: {} })
+  bindingPrompt = () => Response.json({ data: { id: "msg_admitted" } })
   document.body.replaceChildren()
 })
 
@@ -366,8 +433,10 @@ describe("REQ-125 C5 行 → DOM:文本类组件", () => {
     expect(comment.textContent).toContain("第 42 行")
     expect(comment.textContent).toContain("焦点环别再隐藏")
 
-    const markdown = host.querySelector("[data-codepuppy-timeline-row='markdown'] [data-md-stub]")!
-    expect(markdown.textContent).toBe("**发现**:结构完好")
+    // 回答正文经 RichMarkdown 真渲染:Markdown 记号变成元素,不原样出现。
+    const markdown = host.querySelector("[data-codepuppy-timeline-row='markdown'] .a-tl-md-engine")!
+    expect(markdown.textContent!.trim()).toBe("发现:结构完好")
+    expect(markdown.querySelector("strong")!.textContent).toBe("发现")
 
     // 历史回合的工作过程默认收起:回答前只有这一行;点开后每步一行。
     const process = host.querySelector("[data-codepuppy-timeline-row='process']")!
@@ -707,21 +776,21 @@ describe("REQ-125 C5 Major-1:Markdown 引擎窗口化", () => {
 
     const mdRows = [...host.querySelectorAll("[data-codepuppy-timeline-row='markdown']")]
     expect(mdRows).toHaveLength(2)
-    expect(host.querySelectorAll("[data-md-stub]")).toHaveLength(0)
+    expect(host.querySelectorAll(".a-tl-md-engine")).toHaveLength(0)
     expect(host.querySelectorAll(".a-tl-md-deferred")).toHaveLength(2)
     expect(mdRows.map((el) => el.getAttribute("data-engine"))).toEqual(["deferred", "deferred"])
-    expect(engineRuns.count).toBe(0)
 
     const observer = IntersectionObserverStub.instances.at(-1)!
     observer.trigger(mdRows[0]!, true)
     await flush()
-    expect(host.querySelectorAll("[data-md-stub]")).toHaveLength(1)
+    expect(host.querySelectorAll(".a-tl-md-engine")).toHaveLength(1)
+    expect(mdRows[0]!.querySelector(".a-tl-md-engine")!.textContent!.trim()).toBe("第一段")
     expect(mdRows[0]!.getAttribute("data-engine")).toBe("live")
     expect(mdRows[1]!.getAttribute("data-engine")).toBe("deferred")
 
     observer.trigger(mdRows[0]!, false)
     await flush()
-    expect(host.querySelectorAll("[data-md-stub]")).toHaveLength(0)
+    expect(host.querySelectorAll(".a-tl-md-engine")).toHaveLength(0)
     expect(mdRows[0]!.getAttribute("data-engine")).toBe("deferred")
     expect(host.querySelectorAll(".a-tl-md-deferred")).toHaveLength(2)
   })
@@ -745,28 +814,39 @@ describe("REQ-125 C5 Major-2:截断等值稳定 + streaming 冻结", () => {
     await flush()
 
     // 未超限:流式活跃,光标在场。
-    expect(engineRuns.lastStreaming).toBe(true)
+    const engine = host.querySelector<HTMLElement>(".a-tl-md-engine")!
+    expect(engine.hasAttribute("data-streaming")).toBe(true)
+    expect(engine.textContent!.trim()).toBe("a".repeat(limit - 10))
     expect(host.querySelector(".a-tl-cursor")).not.toBeNull()
-    const beforeCount = engineRuns.count
-    expect(beforeCount).toBeGreaterThan(0)
+    // 引擎每次处理都落在它自己的 DOM 上:记下引擎根里发生的全部写入。
+    let writes = 0
+    const watcher = new MutationObserver((records) => (writes += records.length))
+    watcher.observe(engine, { subtree: true, childList: true, characterData: true, attributes: true })
+    const drain = async () => {
+      await flush()
+      watcher.takeRecords().forEach(() => writes++)
+    }
 
-    // 跨过上限:恰一次冻结更新(截断即完成态)。
+    // 跨过上限:冻结成完成态(截断即完成),光标熄灭,截断提示出现。
     setText("a".repeat(limit + 5))
-    await flush()
-    expect(engineRuns.count).toBe(beforeCount + 1)
-    expect(engineRuns.lastStreaming).toBe(false)
+    await drain()
+    expect(writes).toBeGreaterThan(0)
+    expect(engine.hasAttribute("data-streaming")).toBe(false)
     expect(host.querySelector(".a-tl-cursor")).toBeNull()
     expect(host.querySelector(".a-tl-truncated")).not.toBeNull()
-    const frozenCount = engineRuns.count
+    const frozen = engine.textContent
+    writes = 0
 
-    // 任意多后续 delta:截断前缀恒等 → 零引擎重处理。
+    // 任意多后续 delta:截断前缀恒等 → 引擎零重处理(引擎根零写入,正文不长)。
     setText("a".repeat(limit + 500))
-    await flush()
+    await drain()
     setText("a".repeat(limit + 5_000))
-    await flush()
+    await drain()
     setText("a".repeat(limit * 2))
-    await flush()
-    expect(engineRuns.count).toBe(frozenCount)
+    await drain()
+    watcher.disconnect()
+    expect(writes).toBe(0)
+    expect(engine.textContent).toBe(frozen)
     expect(host.querySelector(".a-tl-truncated")).not.toBeNull()
   })
 })
@@ -3028,9 +3108,8 @@ describe("#589 中断态:左对齐安静行 + 继续生成", () => {
   })
 })
 
-describe("#589 真实继续生成闸门(生产绑定层挂载,SDK 层观察)", () => {
+describe("#589 真实继续生成闸门(生产绑定层挂载,引擎 HTTP 层观察)", () => {
   function primeInterruptedBinding(statusType?: string) {
-    sdkPromptCalls.length = 0
     bindingData.message[BINDING_SESSION_ID] = [
       {
         id: "msg_bu1",
@@ -3066,17 +3145,15 @@ describe("#589 真实继续生成闸门(生产绑定层挂载,SDK 层观察)", (
     else delete bindingData.session_status[BINDING_SESSION_ID]
   }
 
-  function mountBinding() {
-    const host = document.createElement("div")
-    document.body.append(host)
-    disposers.push(solidWeb.render(() => binding.CodePuppySessionTimeline(), host))
-    return host
+  const mountBinding = () => mountWithEngine(() => solid.createComponent(binding.CodePuppySessionTimeline, {}))
+
+  /** 一个宏任务:把 rejection→catch→signal 的整条微任务链清干净;发送要经过引擎几跳,多等几轮。 */
+  async function settle() {
+    for (let round = 0; round < 5; round++) await new Promise((resolve) => setTimeout(resolve, 0))
   }
 
-  /** 一个宏任务:把 rejection→catch→signal 的整条微任务链清干净。 */
-  async function settle() {
-    await new Promise((resolve) => setTimeout(resolve, 0))
-  }
+  /** 续写落到引擎的样子:2.x 用户消息正文「继续」+ 续写标记(读回时标成 synthetic,不冒充用户发言)。 */
+  const CONTINUE_PROMPT = { text: "继续", metadata: { [engineShapes.CONTINUE_METADATA_KEY]: true } }
 
   test.each([
     ["ask", "plan", "codepuppy-ask"],
@@ -3087,10 +3164,7 @@ describe("#589 真实继续生成闸门(生产绑定层挂载,SDK 层观察)", (
     "#1657 audit: 自动下停止后切到 %s,继续生成使用当前档位/助手 %s",
     async (mode, selectedAgent, agent) => {
       primeInterruptedBinding()
-      // Existing interrupted v1 fixture remains build; selection changes only after the turn stopped.
-      sdkPromptImpl = () => Promise.resolve({})
-      v2PromptCalls.length = 0
-      const host = mountBinding()
+      const { host, prompts, agentSwitches } = await mountBinding()
       await settle()
       expect(composer.composerPerm()).toBe("allow")
       composer.setComposerAgent(selectedAgent)
@@ -3100,7 +3174,7 @@ describe("#589 真实继续生成闸门(生产绑定层挂载,SDK 层观察)", (
       const previousApi = Object.getOwnPropertyDescriptor(window, "api")
       const tiers: Array<{ tier: string; session: { sessionID: string } }> = []
       Object.defineProperty(window, "api", { configurable: true, value: { networkEgress: { setTier: async (input: typeof tiers[number]) => {
-        expect(sdkPromptCalls).toHaveLength(0)
+        expect(prompts()).toHaveLength(0)
         tiers.push(input)
         return { ok: true, value: { revision: tiers.length } }
       } } } })
@@ -3113,12 +3187,10 @@ describe("#589 真实继续生成闸门(生产绑定层挂载,SDK 层观察)", (
 
       expect(tiers).toHaveLength(1)
       expect(tiers[0]).toMatchObject({ tier: mode, session: { sessionID: BINDING_SESSION_ID } })
-      // #620:续写的输入带 v1 wire 契约的 synthetic 标记(它是「系统替用户按的」,不是发言)。
-      expect(sdkPromptCalls).toEqual([
-        { sessionID: BINDING_SESSION_ID, ...(agent ? { agent } : {}), parts: [{ type: "text", text: "继续", synthetic: true }] },
-      ])
-      // 续写与 composer 同代次:新引擎那条链一次都不碰。
-      expect(v2PromptCalls).toEqual([])
+      // 档位对应的助手先落到会话,再发出续写;没有选定助手时不切。
+      expect(agentSwitches()).toEqual(agent ? [agent] : [])
+      // #620:续写是「系统替用户按的」,带续写标记,不是一条用户发言。
+      expect(prompts()).toEqual([CONTINUE_PROMPT])
       expect(host.querySelector(".a-tl-int-failed")).toBeNull()
       } finally {
         sandbox.setSandboxStateForTests(undefined)
@@ -3132,23 +3204,21 @@ describe("#589 真实继续生成闸门(生产绑定层挂载,SDK 层观察)", (
     primeInterruptedBinding()
     // Same MessageOutputLengthError shape as the existing turn-error card fixture below.
     Object.assign(bindingData.message[BINDING_SESSION_ID]![1]!, { error: { name: "MessageOutputLengthError", data: {} } })
-    const host = mountBinding()
+    const { host, prompts, agentSwitches } = await mountBinding()
     await settle()
     composer.setComposerPerm("ask")
     const button = host.querySelector<HTMLButtonElement>("[data-codepuppy-turn-error-actions] button")!
     expect(button.textContent).toBe("继续")
     button.click()
     await settle()
-    expect(sdkPromptCalls).toEqual([
-      { sessionID: BINDING_SESSION_ID, agent: "codepuppy-ask", parts: [{ type: "text", text: "继续", synthetic: true }] },
-    ])
+    expect(agentSwitches()).toEqual(["codepuppy-ask"])
+    expect(prompts()).toEqual([CONTINUE_PROMPT])
   })
 
-  test("续发被引擎装进 { error } 信封时不当成功:就地失败提示(#652)", async () => {
+  test("续发被引擎拒绝(HTTP 404)时不当成功:就地失败提示(#652)", async () => {
     primeInterruptedBinding()
-    // v1 SDK 对 HTTP 失败不 reject,而是回 { error } —— 不翻译成 rejection 就又是一次静默。
-    sdkPromptImpl = () => Promise.resolve({ error: { status: 404 } })
-    const host = mountBinding()
+    bindingPrompt = () => Response.json({ _tag: "SessionNotFoundError", message: "gone" }, { status: 404 })
+    const { host } = await mountBinding()
     await settle()
 
     host.querySelector<HTMLButtonElement>(".a-tl-int-continue")!.click()
@@ -3161,28 +3231,27 @@ describe("#589 真实继续生成闸门(生产绑定层挂载,SDK 层观察)", (
 
   test("续发失败(admission 前拒绝,无任何 session_status 事件)不再静默:就地失败提示,重试成功即清除", async () => {
     primeInterruptedBinding()
-    sdkPromptImpl = () => Promise.reject(new Error("ECONNREFUSED"))
-    const host = mountBinding()
+    bindingPrompt = () => Promise.reject(new Error("ECONNREFUSED"))
+    const { host, prompts } = await mountBinding()
     await settle()
 
     host.querySelector<HTMLButtonElement>(".a-tl-int-continue")!.click()
     await settle()
-    expect(sdkPromptCalls).toHaveLength(1)
+    expect(prompts()).toHaveLength(1)
     const failed = host.querySelector(".a-tl-int-failed")
     expect(failed).not.toBeNull()
     expect(failed!.textContent).toBe("发送失败，请重试")
 
-    sdkPromptImpl = () => Promise.resolve({})
+    bindingPrompt = () => Response.json({ data: { id: "msg_admitted" } })
     host.querySelector<HTMLButtonElement>(".a-tl-int-continue")!.click()
     await settle()
-    expect(sdkPromptCalls).toHaveLength(2)
+    expect(prompts()).toHaveLength(2)
     expect(host.querySelector(".a-tl-int-failed")).toBeNull()
   })
 
   test("会话不空闲(busy)时续钮零动作:不发 prompt,也不谎报失败", async () => {
     primeInterruptedBinding("busy")
-    sdkPromptImpl = () => Promise.resolve({})
-    const host = mountBinding()
+    const { host, prompts } = await mountBinding()
     await settle()
 
     const cont = host.querySelector<HTMLButtonElement>(".a-tl-int-continue")
@@ -3190,35 +3259,20 @@ describe("#589 真实继续生成闸门(生产绑定层挂载,SDK 层观察)", (
     cont!.click()
     await settle()
 
-    expect(sdkPromptCalls).toHaveLength(0)
+    expect(prompts()).toHaveLength(0)
     expect(host.querySelector(".a-tl-int-failed")).toBeNull()
   })
 
   // ── #620:判据落在**渲染出来的时间线**上,不断言 intent 的载荷字段 ──────────────
-  // 「续钮把 synthetic 传对了」和「用户看不到那条『继续』」是两件事(一个把标记传对、
-  // 投影却照渲的实现能满足前者)。所以下面这组用例:点真的按钮 → 拿续钮**真实发出的**
-  // parts → 按引擎的落库形态放回 typed store → 让生产绑定层重新投影 → 断言 DOM。
-  //
-  // 唯一被复刻的引擎行为是 v1 prompt 的默认分支 `{ ...part, messageID, sessionID }`
-  // (packages/opencode/src/session/prompt.ts):它原样保留 `synthetic`,而落库用的
-  // TextPart schema(packages/schema/src/v1/session.ts)本来就声明了该字段。回声之后
-  // 的投影与渲染全是生产代码,没有替身。真机那一跳(引擎确实续写)归本票的 L1 验证。
-  function echoAsEngine(call: unknown, messageID: string, createdAt: number) {
-    const { parts } = call as { parts: Array<Record<string, unknown>> }
-    bindingData.message[BINDING_SESSION_ID]!.push({
-      id: messageID,
-      sessionID: BINDING_SESSION_ID,
-      role: "user",
-      time: { created: createdAt },
-      agent: "build",
-      model: { providerID: "deepseek", modelID: "deepseek-reasoner" },
-    })
-    bindingData.part[messageID] = parts.map((part, index) => ({
-      ...part,
-      id: `prt_echo_${index}`,
-      sessionID: BINDING_SESSION_ID,
-      messageID,
-    }))
+  // 「续钮把标记传对了」和「用户看不到那条『继续』」是两件事(一个把标记传对、投影却照渲的实现能满足前者)。
+  // 所以下面这组用例:点真的按钮 → 拿续钮**真实发到引擎的**那条 → 当成引擎落库的 2.x 用户消息,
+  // 经生产读回投影(engine-shapes 的 toMessages)变回时间线的形状 → 重新挂生产绑定层 → 断言 DOM。
+  function echoAsEngine(body: { text: string; metadata?: Record<string, unknown> }, messageID: string, createdAt: number) {
+    const [echoed] = engineShapes.toMessages(BINDING_SESSION_ID, [
+      { id: messageID, type: "user", text: body.text, ...(body.metadata ? { metadata: body.metadata } : {}), time: { created: createdAt } } as never,
+    ])
+    bindingData.message[BINDING_SESSION_ID]!.push(echoed!.info)
+    bindingData.part[messageID] = echoed!.parts
   }
 
   const bubbleTexts = (host: Element) =>
@@ -3226,16 +3280,15 @@ describe("#589 真实继续生成闸门(生产绑定层挂载,SDK 层观察)", (
 
   test("#620 续钮发出的那条回到时间线时:零新增用户气泡,也不留孤立的回合分隔行", async () => {
     primeInterruptedBinding()
-    sdkPromptImpl = () => Promise.resolve({})
-    const host = mountBinding()
+    const { host, prompts } = await mountBinding()
     await settle()
 
     host.querySelector<HTMLButtonElement>(".a-tl-int-continue")!.click()
     await settle()
-    expect(sdkPromptCalls).toHaveLength(1)
-    echoAsEngine(sdkPromptCalls[0], "msg_bu2", 3000)
+    expect(prompts()).toHaveLength(1)
+    echoAsEngine(prompts()[0], "msg_bu2", 3000)
 
-    const after = mountBinding()
+    const { host: after } = await mountBinding()
     await settle()
 
     // 时间线上「用户说过的话」仍然只有开局那一句;续写不冒充用户发言。
@@ -3246,11 +3299,11 @@ describe("#589 真实继续生成闸门(生产绑定层挂载,SDK 层观察)", (
 
   test("#620 反向控制:同一条回声路径上,用户自己发的第二条照旧出气泡 + 回合分隔", async () => {
     primeInterruptedBinding()
-    // 同一条落库形态,只差一个 synthetic —— 证明上一条用例的判据测得出「渲染了」这件事,
+    // 同一条落库与读回路径,只差续写标记 —— 证明上一条用例的判据测得出「渲染了」这件事,
     // 也挡住「把分隔行整个删掉」这种过头改法。
-    echoAsEngine({ parts: [{ type: "text", text: "顺带把 README 也改了" }] }, "msg_bu3", 4000)
+    echoAsEngine({ text: "顺带把 README 也改了" }, "msg_bu3", 4000)
 
-    const after = mountBinding()
+    const { host: after } = await mountBinding()
     await settle()
 
     expect(bubbleTexts(after)).toEqual(["开始", "顺带把 README 也改了"])
@@ -3812,7 +3865,7 @@ describe("#1473 工作过程折叠(design ⑧ #process-fold)", () => {
     expect(host.querySelector("[data-codepuppy-process-step]")).toBeNull()
     expect(host.querySelector("[data-codepuppy-tool-card]")).toBeNull()
     expect(host.querySelector("[data-codepuppy-source-badge]")).toBeNull()
-    expect(host.querySelector("[data-codepuppy-timeline-row='markdown'] [data-md-stub]")!.textContent).toContain(
+    expect(host.querySelector("[data-codepuppy-timeline-row='markdown'] .a-tl-md-engine")!.textContent).toContain(
       "criteria 本身不能嵌套",
     )
     // 用时只在摘要里说一次,脚注不再写。
@@ -4135,17 +4188,14 @@ function mountInlinePreview(parts: unknown[]) {
   bindingData.session_status[BINDING_SESSION_ID] = { type: "idle" }
   const identity = { serverKey: "sidecar", directory: "/tmp/workspace", sessionID: BINDING_SESSION_ID }
   const live = { current: () => ({ identity, project: "workspace", title: "Preview", activity: "idle" as const }), accepts: (candidate: typeof identity) => candidate.sessionID === identity.sessionID }
-  const host = document.createElement("div")
-  document.body.append(host)
   previewRightPanel.setRightPanelOpen(true) // 右栏生产默认收起;本组从展开态起步
-  disposers.push(solidWeb.render(() => solid.createComponent(previewShell.SessionWorkspaceShell, {
+  return mountWithEngine(() => solid.createComponent(previewShell.SessionWorkspaceShell, {
     live,
     timeline: (rail) => solid.createComponent(binding.CodePuppySessionTimeline, { rail }),
     panels: {
       files: (rail) => solid.createComponent(previewFiles.SessionRailFiles, { live, rail }),
     },
-  }), host))
-  return host
+  }))
 }
 
 async function settlePreview() {
@@ -4158,7 +4208,7 @@ test("AC1 #1503: closed rail shows each same-name PNG from its clicked media row
     runArtifacts: { projectUsage: async () => ({ ok: false, reason: "offline" }) },
     cloud: { onRunSaved: () => () => {}, onArtifactProgress: () => () => {} },
   }
-  const host = mountInlinePreview(previewFixture.previewParts)
+  const { host } = await mountInlinePreview(previewFixture.previewParts)
   await settlePreview()
   const rows = [...host.querySelectorAll<HTMLButtonElement>("button.a-media-row")]
   expect(rows).toHaveLength(2)
@@ -4194,17 +4244,20 @@ test.each(["image", "document"])("AC2 #1503: cloud %s click previews the selecte
   const entries = runs.map((run) => run.response.artifacts.map((descriptor) => ({ descriptor,
     local: { savedPath: `artifacts/${descriptor.name}`, downloadedAt: "2026-10-12T00:00:00Z", bytesOnDisk: descriptor.size, state: "verified", warnings: [] },
   })))
+  const entryOf = (runId: string, id: string) => entries[runs.findIndex((run) => run.runId === runId)]!.find((entry) => entry.descriptor.id === id)
   let releaseA: (() => void) | undefined
   let gateA = true
   const reads: string[] = []
   ;(window as never as Record<string, unknown>).api = {
     runArtifacts: {
       projectUsage: async () => ({ ok: true, usage: { runs: runs.map((run) => ({ runId: run.runId, artifactCount: 2, recordedBytes: 100, diskBytes: 100, legacyBytes: 0, missingCount: 0, readOnly: false, updatedAt: null })), totalDiskBytes: 200, limits: { projectMaxBytes: 1024, runMaxBytes: 1024 } } }),
-      list: async (_dir: string, runId: string) => {
+      list: async (_dir: string, runId: string) => ({ ok: true, entries: entries[runs.findIndex((run) => run.runId === runId)], legacyFiles: [], warnings: [] }),
+      // The preview resolves each clicked (run, artifact) on its own; A's resolution is held to prove B's content cannot stay on screen.
+      inspect: async (_dir: string, runId: string, id: string) => {
         if (runId === "job_A" && gateA) await new Promise<void>((resolve) => { releaseA = resolve })
-        return { ok: true, entries: entries[runs.findIndex((run) => run.runId === runId)], legacyFiles: [], warnings: [] }
+        return { ok: true, entry: entryOf(runId, id) }
       },
-      verify: async (_dir: string, runId: string, id: string) => ({ ok: true, entry: entries[runs.findIndex((run) => run.runId === runId)].find((entry) => entry.descriptor.id === id) }),
+      verify: async (_dir: string, runId: string, id: string) => ({ ok: true, entry: entryOf(runId, id) }),
       read: async (_dir: string, runId: string, ref: { artifactId: string }, options: { mode: string }) => {
         const run = runs.find((run) => run.runId === runId)!
         const bytes = run.contents[run.response.artifact_ids.indexOf(ref.artifactId)]
@@ -4219,29 +4272,31 @@ test.each(["image", "document"])("AC2 #1503: cloud %s click previews the selecte
   const parts = runs.map((run, index) => ({ ...toolPartFixture(`prt_cloud_${index}`, "cloud_artifacts", {
     status: "completed", input: { job_id: run.runId }, output: JSON.stringify(run.response), title: "artifacts", metadata: {}, time: { start: 10 + index, end: 11 + index },
   }, { identity: { source: "mcp", origin: "codepuppy", name: "artifacts" }, technicalId: "cloud_artifacts", authority: { kind: "codepuppy-cloud", bindingId: "mcp:codepuppy", evidenceDigest: `sha256:${"d".repeat(64)}` } }), sessionID: BINDING_SESSION_ID, messageID: "msg_preview" }))
-  const host = mountInlinePreview(parts)
+  const { host } = await mountInlinePreview(parts)
   await settlePreview()
   const buttons = [...host.querySelectorAll<HTMLButtonElement>("button.a-artrow")]
   expect(buttons).toHaveLength(4)
+  const pane = () => host.querySelector("[data-preview-source='RunArtifact']")
+  const shown = () => (kind === "image" ? pane()?.querySelector(".a-wb-image img") : pane()?.querySelector(".a-wb-md h1")) ?? null
   for (const index of [1, 0, 1]) {
     buttons[index * 2 + selected].focus()
     buttons[index * 2 + selected].click()
     await settlePreview()
+    // ADR-058 决定 1:产物行打开右栏唯一的「预览」页签。
+    expect(host.querySelector(".pv-rail-root")!.getAttribute("data-rail-tab")).toBe("preview")
     if (index === 0) {
-      expect(host.querySelector(".a-wb-image, .a-wb-md") === null).toBe(true) // A's cards have not arrived; B cannot persist.
+      expect(shown()).toBeNull() // A has not resolved yet; B's content cannot stay on screen.
       gateA = false
       releaseA!()
       await settlePreview()
+      await settlePreview()
     }
     const descriptor = runs[index].response.artifacts[selected]
-    // REQ-236 #1552 AC5: the run id left the bar for the folded technical details; the bar still names the run it shows.
-    expect(host.querySelector("[data-artifacts-runbar]")!.getAttribute("data-artifacts-run")).toBe(runs[index].runId) // selectedRunId
-    expect(host.querySelector(`[data-artifact-card='${descriptor.id}']`)!.closest(".codepuppy-wb-card")!.hasAttribute("data-active")).toBe(true) // selectedKey
-    expect(reads).toContain(`${runs[index].runId}:${descriptor.id}`)
+    expect(reads.at(-1)).toBe(`${runs[index].runId}:${descriptor.id}`)
     if (kind === "image") {
-      const image = host.querySelector<HTMLImageElement>(".a-wb-image img")!
+      const image = shown() as HTMLImageElement
       expect(new Uint8Array(await resolveObjectURL(image.src)!.arrayBuffer())).toEqual(runs[index].contents[0])
-    } else expect(host.querySelector(".a-wb-md h1")!.textContent).toBe(`Document ${index === 0 ? "A" : "B"}`)
+    } else expect(shown()!.textContent).toBe(`Document ${index === 0 ? "A" : "B"}`)
   }
   delete (window as never as Record<string, unknown>).api
 })
@@ -4547,22 +4602,16 @@ describe("#1588 AC1 对话读取:读取中 / 失败 / 重试发出新请求(生�
   const readRow = (host: Element, state: "loading" | "failed") =>
     host.querySelector<HTMLElement>(`[data-codepuppy-timeline-read='${state}']`)
 
+  /** 消息页还没读到:不灌数据,读消息页的应答由用例给定(永不落定 / 拒绝)。 */
   function mountUnread(readDeadlineMs?: number) {
     delete bindingData.message[BINDING_SESSION_ID]
-    bindingSyncCalls.length = 0
-    const host = document.createElement("div")
-    document.body.append(host)
-    disposers.push(solidWeb.render(() => binding.CodePuppySessionTimeline({ readDeadlineMs }), host))
-    return host
+    return mountWithEngine(() => solid.createComponent(binding.CodePuppySessionTimeline, { readDeadlineMs }), { seed: false })
   }
-
-  afterEach(() => {
-    bindingSyncImpl = () => Promise.resolve()
-  })
+  const never = () => new Promise<Response>(() => {})
 
   test("消息未就绪超过 0.3 秒才显示「正在读取对话…」(之前什么都不显示)", async () => {
-    bindingSyncImpl = () => new Promise<void>(() => {})
-    const host = mountUnread()
+    bindingMessageList = never
+    const { host } = await mountUnread()
     await sleep(50)
     expect(readRow(host, "loading")).toBeNull()
     expect(readRow(host, "failed")).toBeNull()
@@ -4575,9 +4624,9 @@ describe("#1588 AC1 对话读取:读取中 / 失败 / 重试发出新请求(生�
   })
 
   test("读取被拒 → 「对话读取失败」+「重试」", async () => {
-    bindingSyncImpl = () => Promise.reject(new Error("load failed"))
-    const host = mountUnread()
-    await sleep(0)
+    bindingMessageList = () => Response.json({ message: "load failed" }, { status: 500 })
+    const { host } = await mountUnread()
+    await sleep(20)
     await flush()
     const failed = readRow(host, "failed")!
     expect(failed.getAttribute("role")).toBe("alert")
@@ -4587,8 +4636,8 @@ describe("#1588 AC1 对话读取:读取中 / 失败 / 重试发出新请求(生�
   })
 
   test("读取永不落定 → 到读取期限出现失败行", async () => {
-    bindingSyncImpl = () => new Promise<void>(() => {})
-    const host = mountUnread(600)
+    bindingMessageList = never
+    const { host } = await mountUnread(600)
     await sleep(400)
     expect(readRow(host, "failed")).toBeNull()
     expect(readRow(host, "loading")).not.toBeNull()
@@ -4597,15 +4646,18 @@ describe("#1588 AC1 对话读取:读取中 / 失败 / 重试发出新请求(生�
     expect(readRow(host, "loading")).toBeNull()
   })
 
-  test("「重试」发出新的读取请求:第二次请求带 restart,不加入仍挂着的那一个", async () => {
-    bindingSyncImpl = () => new Promise<void>(() => {})
-    const host = mountUnread(40)
+  test("「重试」发出新的读取请求:不加入仍挂着的那一个", async () => {
+    bindingMessageList = never
+    const { host, messageReads } = await mountUnread(40)
     await sleep(80)
-    expect(bindingSyncCalls).toEqual([[BINDING_SESSION_ID, undefined]])
+    const before = messageReads()
+    expect(before).toBeGreaterThan(0)
 
     readRow(host, "failed")!.querySelector<HTMLButtonElement>("button")!.click()
+    await sleep(0)
     await flush()
-    expect(bindingSyncCalls).toEqual([[BINDING_SESSION_ID, undefined], [BINDING_SESSION_ID, { restart: true }]])
+    // 前一次还挂着;重试在引擎那头是一次新的消息页读取,不是再等那一个。
+    expect(messageReads()).toBe(before + 1)
     // 新的一次重新计时:失败行先退场,到期仍未就绪再回来。
     expect(readRow(host, "failed")).toBeNull()
     await sleep(80)
@@ -5056,24 +5108,17 @@ describe("#1649 对话小字", () => {
 
 
 test("BC4 production timeline intent reaches the existing SDK OAuth adapter and opens the system browser with one click",async()=>{
- const {createEngineClient}=await import("../src/renderer/services/engine-client")
  // OAuth attempt shape recorded from a real 2.x engine (attemptID/url/instructions/mode/paste/time); identity and URL vary per case.
  const attempt={attemptID:"attempt",url:"https://auth.example/authorize",instructions:"Authorize docs in your browser. This window will close automatically.",mode:"auto",paste:true,time:{created:1796315932675,expires:1796316532675}}
  const opened:string[]=[]
- const requests:Request[]=[]
  let authenticated=false
- const engine="http://127.0.0.1:47007"
- const fetch=fetchStub(async(input,init)=>{
-  const request=new Request(input,init);requests.push(request)
-  const path=new URL(request.url).pathname
-  if(path==="/api/integration")return Response.json({data:[{id:"mcp_docs",name:"docs",metadata:{source:"mcp"}}]})
-  if(path==="/api/integration/mcp_docs")return Response.json({data:{methods:[{type:"oauth",id:"oauth"}]}})
-  if(path==="/api/integration/mcp_docs/connect/oauth")return Response.json({data:attempt})
-  if(path==="/api/integration/mcp_docs/connect/oauth/attempt"){authenticated=true;return Response.json({data:{status:"complete"}})}
-  if(path==="/api/mcp")return Response.json({data:[{name:"docs",status:{status:authenticated?"connected":"needs_auth"}}]})
-  return new Response("Unexpected engine route",{status:500})
- })
- bindingAccountClient=createEngineClient({type:"http",http:{url:engine}},{fetch})
+ const extra:EngineRoute[]=[
+  ["GET",/^\/api\/integration$/,()=>Response.json({data:[{id:"mcp_docs",name:"docs",metadata:{source:"mcp"}}]})],
+  ["GET",/^\/api\/integration\/mcp_docs$/,()=>Response.json({data:{methods:[{type:"oauth",id:"oauth"}]}})],
+  ["POST",/^\/api\/integration\/mcp_docs\/connect\/oauth$/,()=>Response.json({data:attempt})],
+  ["GET",/^\/api\/integration\/mcp_docs\/connect\/oauth\/attempt$/,()=>{authenticated=true;return Response.json({data:{status:"complete"}})}],
+  ["GET",/^\/api\/mcp$/,()=>Response.json({data:[{name:"docs",status:{status:authenticated?"connected":"needs_auth"}}]})],
+ ]
  const previous=window.api
  const pack={packageId:"bc4-main-package",displayName:"Docs",rootComponentName:"docs",version:"recorded",origin:"local-import",source:{kind:"local-folder",path:"/Users/me/plugins/local"},desiredState:"enabled",installedGraphDigest:"digest",components:[]}
  Object.assign(window,{api:{...previous,openLink:(url:string)=>{opened.push(url)},ext:{hubRequest:async()=>null,installedPackages:async()=>({ok:true,packages:[pack]}),hubView:async()=>({directory:"/tmp/workspace",rows:[],warnings:[]}),packageAuthorization:async()=>({ok:true,packageId:pack.packageId,items:[{kind:"mcp-oauth",componentId:"mcp_docs",prerequisiteId:"oauth",serviceName:"docs",label:"Docs",authenticated,status:authenticated?"connected":"needs_auth"}]}),onHubViewChanged:()=>()=>{}}}})
@@ -5084,20 +5129,20 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
  bindingData.part.bc4_u=[{id:"bc4_text",sessionID:BINDING_SESSION_ID,messageID:"bc4_u",type:"text",text:"install Docs"}]
  bindingData.part.bc4_a=[{id:"bc4_tool",sessionID:BINDING_SESSION_ID,messageID:"bc4_a",type:"tool",callID:"bc4_call",tool:"alias_install",display:{identity:{source:"plugin",origin:"@codepuppy/ext",name:"codepuppy_hub_install"},technicalId:"alias_install",authority:{kind:"codepuppy-bundled",bindingId:"verified-bundle",evidenceDigest:"verified-digest"},readable:"codepuppy:hub_install"},state:{status:"completed",input:{id:"main-candidate"},output:"installed",title:"Docs",time:{start:2,end:3},metadata:{packageId:pack.packageId}}}]
  delete bindingData.session_status[BINDING_SESSION_ID]
- const host=document.createElement("div");document.body.append(host)
- disposers.push(solidWeb.render(()=>binding.CodePuppySessionTimeline(),host))
  try{
+  const {host,engine}=await mountWithEngine(()=>solid.createComponent(binding.CodePuppySessionTimeline,{}),{extra})
+  const integration=()=>engine.calls.filter(call=>call.path.startsWith("/api/integration"))
   for(const end=Date.now()+1000;!host.querySelector('[data-package-login-action]');await new Promise(resolve=>setTimeout(resolve,10)))if(Date.now()>end)break
   const button=host.querySelector<HTMLButtonElement>('[data-package-login-action]')
   expect(button?.textContent).toBe("登录 docs")
   button!.click()
-  for(const end=Date.now()+5000;!authenticated;await new Promise(resolve=>setTimeout(resolve,20)))if(Date.now()>end)throw Error("OAuth intent did not reach engine")
+  for(const end=Date.now()+5000;!authenticated;await new Promise(resolve=>setTimeout(resolve,20)))if(Date.now()>end)throw Error(`OAuth intent did not reach engine: ${engine.unrouted.join(", ")}`)
   await new Promise(resolve=>setTimeout(resolve,650))
   expect(opened).toEqual(["https://auth.example/authorize"])
   expect(document.querySelector('[role="dialog"]')).toBeNull()
-  expect(requests.filter(request=>new URL(request.url).pathname==="/api/integration/mcp_docs/connect/oauth")).toHaveLength(1)
-  expect(requests.every(request=>new URL(request.url).searchParams.get("location[directory]")==="/tmp/workspace")).toBe(true)
- }finally{Object.assign(window,{api:previous});bindingAccountClient=undefined}
+  expect(integration().filter(call=>call.path==="/api/integration/mcp_docs/connect/oauth")).toHaveLength(1)
+  expect(integration().every(call=>call.query.get("location[directory]")==="/tmp/workspace")).toBe(true)
+ }finally{Object.assign(window,{api:previous})}
 },15000)
 
 

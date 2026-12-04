@@ -1,12 +1,14 @@
-// REQ-125 #554 / 审计第 4 轮 Major-2 —— 适配器 EngineOutput 的 DOM 级取证。
-// 上游窄导出被 mock 成「一次性 autoFocus」语义的假 Terminal(与
-// packages/codepuppy-app/src/components/terminal.tsx 的挂载期消费一致),假 useTerminal 携
-// 上游同形的 focus store 语义;判据 = 重显后的聚焦请求被「真实消费」(挂载记录 +
-// data-autofocus 标记 + focus store 清空),不允许只断言 request 调用。
+// ADR-056 决定 2「terminal PTY host」—— 右栏终端的真实挂载取证(happy-dom 子进程)。
+//
+// 生产链原样执行:stores/terminal-channel 的 TerminalChannelProvider(工作区终端宿主)→ 适配器
+// useCodePuppyTerminalEngineChannel(会话三元身份)→ TerminalRailPanel(页签 / 输出区 / 脚条)→
+// services/pty-client(REST + WebSocket 数据通道)→ services/terminal-renderer(仿真器视图)。
+// 只替换三样外部件:引擎(站在 fetch 后面的 fake-engine,PTY 路由在这里铺)、WebSocket(可控的假连接)、
+// ghostty-web(WASM 仿真器;假件记录写入、尺寸、焦点与调色板)。判据都落在引擎请求、连接与仿真器上。
 import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
-import { afterAll, afterEach, describe, expect, mock, test } from "bun:test"
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import presetSolid from "babel-preset-solid"
 
 GlobalRegistrator.register()
@@ -17,104 +19,99 @@ mock.module("solid-js/web", () => solidWeb)
 const solidStore = await import("solid-js/store/dist/store.js")
 mock.module("solid-js/store", () => solidStore)
 
-// ── 假引擎:上游 useTerminal 的最小同形面(focus store 语义照搬 context/terminal.tsx;
-//    ops.update 真实落 store,让新挂载能捕获回写后的 buffer/cursor) ──
-type FakePTY = {
-  id: string
-  title: string
-  titleNumber: number
-  command?: string
-  cols?: number
-  rows?: number
-  cursor?: number
-  buffer?: string
-}
-
-function createFakeEngine(initial: FakePTY[], options?: { silentCleanup?: boolean; manualFlush?: boolean }) {
-  const [focus, setFocus] = solid.createSignal<{ id?: string } | undefined>(undefined)
-  const [all, setAll] = solid.createSignal<FakePTY[]>(initial)
-  const opsCalls: string[] = []
-  const engine = {
-    ready: () => true,
-    all,
-    active: () => all()[0]?.id,
-    open(_id: string) {},
-    close: (_id: string) => Promise.resolve(),
-    new(_options?: { focus?: boolean }) {},
-    requestFocus: (id?: string) => setFocus({ id }),
-    cancelFocus: () => setFocus(undefined),
-    focusRequested: (id?: string) => {
-      const current = focus()
-      if (!id || !current) return false
-      return !current.id || current.id === id
-    },
-    consumeFocus: (id: string) => {
-      if (engine.focusRequested(id)) setFocus(undefined)
-    },
-    bind: () => ({
-      trim: (id: string) => void opsCalls.push(`trim:${id}`),
-      update: (next: Partial<FakePTY> & { id: string }) => {
-        opsCalls.push(`update:${next.id}:cursor=${next.cursor ?? "unset"}`)
-        setAll((current) => current.map((pty) => (pty.id === next.id ? { ...pty, ...next } : pty)))
-      },
-      clone: (id: string) => {
-        opsCalls.push(`clone:${id}`)
-        return Promise.resolve()
-      },
-    }),
+// ── 假仿真器(ghostty-web 的最小同形面) ──
+class FakeTerminal {
+  static all: FakeTerminal[] = []
+  written = ""
+  focused = 0
+  disposed = false
+  cols = 80
+  rows = 24
+  textarea = { focus: () => {} }
+  resize?: (size: { cols: number; rows: number }) => void
+  input?: (data: string) => void
+  constructor(readonly options: { theme?: Record<string, string> }) {
+    FakeTerminal.all.push(this)
   }
-  return {
-    engine,
-    focus,
-    setAll,
-    opsCalls,
-    silentCleanup: options?.silentCleanup === true,
-    manualFlush: options?.manualFlush === true,
+  write(data: string, done?: () => void) {
+    this.written += data
+    done?.()
+  }
+  open(_element: HTMLElement) {}
+  attachCustomKeyEventHandler() {}
+  loadAddon() {}
+  onResize(fn: (size: { cols: number; rows: number }) => void) {
+    this.resize = fn
+    return { dispose: () => {} }
+  }
+  onData(fn: (data: string) => void) {
+    this.input = fn
+    return { dispose: () => {} }
+  }
+  focus() {
+    this.focused++
+  }
+  getSelection() {
+    return ""
+  }
+  paste() {}
+  dispose() {
+    this.disposed = true
   }
 }
-
-let currentEngine: ReturnType<typeof createFakeEngine> | undefined
-const mountLog: string[] = []
-/** manualFlush 模式:被卸实例的回写由测试手动触发(可覆写载荷),复现迟到回写交错。 */
-const heldFlushes: Array<{ mountIndex: number; fire: (payload?: Partial<FakePTY>) => void }> = []
-
-// ── 假 Terminal:上游一次性 autoFocus 语义(挂载期读一次;true 即消费)+ 上游真实的
-//    异步回写语义 —— 卸载后 output.flush(finalize) 完成才回调 onCleanup(延迟一个
-//    macrotask),载荷携带比挂载时前进了的 buffer/cursor(模拟活动中的终端)。 ──
-function FakeTerminal(props: {
-  pty: FakePTY
-  // #576 深底 seam:上游 Terminal 的 palette 覆盖 prop——记录收到的值以证明 alpha 真传入。
-  theme?: { background?: string; foreground?: string; cursor?: string; selectionBackground?: string }
-  autoFocus?: boolean
-  onAutoFocus?: () => void
-  onCleanup?: (next: Partial<FakePTY> & { id: string }) => void
-}) {
-  const autoFocus = props.autoFocus === true
-  const capturedCursor = props.pty.cursor ?? 0
-  const mountIndex = mountLog.length
-  // 挂载即捕获当时 store 的 cursor:两相位正确性判据 —— 重挂的新实例必须拿到回写后的值。
-  mountLog.push(`mount:${props.pty.id}:af=${autoFocus}:cursor=${capturedCursor}`)
-  if (autoFocus) props.onAutoFocus?.()
-  const liveCursor = capturedCursor + 100 // 挂载存活期间终端又前进了(回写前 store 是旧值)
-  solid.onCleanup(() => {
-    if (currentEngine?.silentCleanup) return
-    const fire = (payload?: Partial<FakePTY>) =>
-      props.onCleanup?.({ id: props.pty.id, cursor: liveCursor, buffer: "flushed", ...payload })
-    if (currentEngine?.manualFlush) {
-      heldFlushes.push({ mountIndex, fire })
-      return
-    }
-    setTimeout(() => fire(), 0)
-  })
-  const el = document.createElement("div")
-  el.setAttribute("data-fake-terminal", props.pty.id)
-  el.setAttribute("data-autofocus", autoFocus ? "true" : "false")
-  el.setAttribute("data-cursor", String(capturedCursor))
-  el.setAttribute("data-theme-bg", props.theme?.background ?? "")
-  el.setAttribute("data-theme-fg", props.theme?.foreground ?? "")
-  return el
+class FakeFitAddon {
+  proposeDimensions() {
+    return { cols: 80, rows: 24 }
+  }
+  fit() {}
+  observeResize() {}
 }
+mock.module("ghostty-web", () => ({ Terminal: FakeTerminal, FitAddon: FakeFitAddon, Ghostty: { load: async () => ({}) } }))
 
+// ── 假连接(浏览器 WebSocket 的最小同形面) ──
+class FakeSocket {
+  static all: FakeSocket[] = []
+  readyState = 0
+  binaryType = "blob"
+  sent: string[] = []
+  closedWith?: number
+  private listeners = new Map<string, Array<(event: unknown) => void>>()
+  constructor(readonly url: URL) {
+    FakeSocket.all.push(this)
+  }
+  addEventListener(type: string, fn: (event: unknown) => void) {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn])
+  }
+  removeEventListener() {}
+  send(data: string) {
+    this.sent.push(data)
+  }
+  close(code: number) {
+    this.closedWith = code
+    this.readyState = 3
+  }
+  private emit(type: string, event: unknown) {
+    for (const fn of this.listeners.get(type) ?? []) fn(event)
+  }
+  connect() {
+    this.readyState = 1
+    this.emit("open", {})
+  }
+  output(text: string) {
+    this.emit("message", { data: text })
+  }
+  control(cursor: number) {
+    const json = new TextEncoder().encode(JSON.stringify({ cursor }))
+    const frame = new Uint8Array(json.length + 1)
+    frame.set(json, 1)
+    this.emit("message", { data: frame.buffer })
+  }
+  drop(code = 1006) {
+    this.readyState = 3
+    this.emit("close", { code })
+  }
+}
+;(globalThis as { WebSocket?: unknown }).WebSocket = FakeSocket
 
 Bun.plugin({
   name: "terminal-engine-adapter-component-test",
@@ -133,12 +130,21 @@ Bun.plugin({
   },
 })
 
+const engineFixture = await import("./fake-engine.fixture")
+const channelStore = await import("../src/renderer/stores/terminal-channel")
 const adapter = await import("../src/renderer/codepuppy-ui/session-rail/terminal/terminal-engine-adapter")
-// #579:环境段的端到端取证要挂真面板(真适配器 → 真投影 → 真 DOM),故一并加载面板与
-// 身份校验器 —— 必须排在 Bun.plugin 注册之后(它们的 tsx 要过 solid dom 变换)。
 const railPanel = await import("../src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail-panel")
 const workspaceCore = await import("../src/renderer/codepuppy-ui/session-workspace/session-workspace-core")
+type PtyInfo = import("../src/renderer/services/pty-client").PtyInfo
+type EngineCall = import("./fake-engine.fixture").EngineCall
+
+const DIRECTORY = "/tmp/workspace"
 const disposers: Array<() => void> = []
+
+beforeEach(() => {
+  FakeTerminal.all = []
+  FakeSocket.all = []
+})
 
 afterEach(() => {
   disposers
@@ -146,247 +152,282 @@ afterEach(() => {
     .reverse()
     .forEach((dispose) => dispose())
   document.body.replaceChildren()
-  mountLog.splice(0)
-  heldFlushes.splice(0)
-  currentEngine = undefined
 })
 
 afterAll(() => GlobalRegistrator.unregister())
 
-async function flush() {
-  await Promise.resolve()
-  await Promise.resolve()
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+async function settle() {
+  for (let round = 0; round < 5; round++) await sleep(0)
 }
 
-const snapshot = {
-  identity: { serverKey: "sidecar", directory: "/tmp/workspace", sessionID: "ses_term" },
-  project: "workspace",
-  title: "整理架构说明",
-  activity: "idle" as const,
+const ptyInfo = (id: string, title: string, extra?: Partial<PtyInfo>): PtyInfo => ({
+  id,
+  title,
+  command: "/bin/zsh",
+  args: [],
+  cwd: DIRECTORY,
+  status: "running",
+  pid: 1,
+  ...extra,
+})
+
+/** 假引擎 + PTY 路由:`ptys` 是引擎侧的 PTY 表(用例可改状态);新建的 id 按 `nextIDs` 依次给出。 */
+function ptyEngine(initial: PtyInfo[], nextIDs: string[] = ["pty_new"]) {
+  const ptys = new Map(initial.map((info) => [info.id, info]))
+  let tickets = 0
+  const engine = engineFixture.fakeEngine([
+    ["GET", /^\/api\/pty$/, () => Response.json({ data: [...ptys.values()] })],
+    ["POST", /^\/api\/pty$/, (call) => {
+      const id = nextIDs.shift()!
+      const info = ptyInfo(id, call.body.title)
+      ptys.set(id, info)
+      return Response.json({ data: info })
+    }],
+    ["POST", /^\/api\/pty\/([^/]+)\/connect-token$/, () => Response.json({ data: { ticket: `t${++tickets}` } })],
+    ["GET", /^\/api\/pty\/([^/]+)$/, (_, match) => {
+      const found = ptys.get(match[1]!)
+      return found ? Response.json({ data: found }) : Response.json({ message: "gone" }, { status: 404 })
+    }],
+    ["PUT", /^\/api\/pty\/([^/]+)$/, (_, match) => Response.json({ data: ptys.get(match[1]!) })],
+    ["DELETE", /^\/api\/pty\/([^/]+)$/, (_, match) => {
+      ptys.delete(match[1]!)
+      return new Response(null, { status: 204 })
+    }],
+  ])
+  const calls = (method: string, path: RegExp) => engine.calls.filter((call: EngineCall) => call.method === method && path.test(call.path))
+  return { engine, ptys, calls }
 }
 
-function mountEngineOutput(instanceID: string) {
+const identity = { serverKey: "sidecar", directory: DIRECTORY, sessionID: "ses_term" }
+
+/** 生产外壳的挂法:工作区终端宿主包住会话叶,会话叶经适配器取 channel、交给右栏终端面板。 */
+function mountTerminal(engine: { fetch: typeof fetch }, options: { host?: boolean; title?: () => string } = {}) {
   const host = document.createElement("div")
   document.body.append(host)
-  let channel: ReturnType<ReturnType<typeof adapter.useCodePuppyTerminalEngineChannel>>
-  disposers.push(
-    solidWeb.render(() => {
-      const accessor = adapter.useCodePuppyTerminalEngineChannel(() => snapshot)
-      channel = accessor()
-      return channel!.EngineOutput({ instanceID }) as never
-    }, host),
-  )
-  return { host, channel: () => channel! }
-}
-
-async function macrotask() {
-  await new Promise((resolve) => setTimeout(resolve, 1))
-  await flush()
-}
-
-/** #579:真适配器 channel 直接喂进真面板(组件按函数调用 —— .cases.ts 不过 JSX 变换)。 */
-function mountRailPanel() {
-  const host = document.createElement("div")
-  document.body.append(host)
-  disposers.push(
-    solidWeb.render(() => {
-      const accessor = adapter.useCodePuppyTerminalEngineChannel(() => snapshot)
-      return railPanel.TerminalRailPanel({
-        channel: accessor(),
-        accepts: (identity) => workspaceCore.sameSessionIdentity(identity, snapshot.identity),
-      }) as never
-    }, host),
-  )
-  return host
-}
-
-describe("REQ-125 #554 keep-alive × autoFocus one-shot, two-phase remount (audit rounds 4-5)", () => {
-  test("remount waits for the old instance's async write-back; the new mount captures the flushed store", async () => {
-    currentEngine = createFakeEngine([{ id: "pty_1", title: "终端 1", titleNumber: 1, cursor: 0 }])
-    const { host, channel } = mountEngineOutput("pty_1")
-    await flush()
-
-    // First mount without a pending request: no autoFocus, captures cursor 0.
-    expect(mountLog).toEqual(["mount:pty_1:af=false:cursor=0"])
-
-    // Shell reshow handoff: request arrives while the output stays mounted (keep-alive).
-    channel().requestFocus(channel().activeID())
-    await flush()
-
-    // Pending phase: the old instance is torn down and NOTHING mounts yet — a synchronous
-    // remount here would capture the stale cursor (the round-5 race).
-    expect(host.querySelectorAll("[data-fake-terminal]")).toHaveLength(0)
-    expect(mountLog).toHaveLength(1)
-
-    // A further request during pending coalesces — no epoch stacking.
-    channel().requestFocus("pty_1")
-    await flush()
-    expect(mountLog).toHaveLength(1)
-
-    // The async flush lands (one macrotask): write-back first, then exactly one new mount
-    // that captures the flushed cursor and consumes the request via native autoFocus.
-    await macrotask()
-    expect(currentEngine.opsCalls).toContain("update:pty_1:cursor=100")
-    expect(mountLog).toEqual(["mount:pty_1:af=false:cursor=0", "mount:pty_1:af=true:cursor=100"])
-    const terminals = host.querySelectorAll("[data-fake-terminal]")
-    expect(terminals).toHaveLength(1)
-    expect(terminals[0]!.getAttribute("data-autofocus")).toBe("true")
-    expect(terminals[0]!.getAttribute("data-cursor")).toBe("100")
-    expect(currentEngine.engine.focusRequested("pty_1")).toBe(false)
-    expect(currentEngine.focus()).toBeUndefined()
-
-    // No self-sustaining remount loop after consumption.
-    await macrotask()
-    expect(mountLog).toHaveLength(2)
-
-    // Repeatability: the next reshow request runs the same two-phase cycle (cursor 100→200).
-    channel().requestFocus("pty_1")
-    await flush()
-    expect(mountLog).toHaveLength(2)
-    await macrotask()
-    expect(mountLog).toEqual([
-      "mount:pty_1:af=false:cursor=0",
-      "mount:pty_1:af=true:cursor=100",
-      "mount:pty_1:af=true:cursor=200",
-    ])
-    expect(currentEngine.focus()).toBeUndefined()
-  })
-
-  test("a request already pending at first mount uses the native autoFocus with zero delay", async () => {
-    currentEngine = createFakeEngine([{ id: "pty_1", title: "终端 1", titleNumber: 1, cursor: 0 }])
-    currentEngine.engine.requestFocus("pty_1")
-    const { host } = mountEngineOutput("pty_1")
-    await flush()
-
-    expect(mountLog).toEqual(["mount:pty_1:af=true:cursor=0"])
-    expect(host.querySelector("[data-fake-terminal]")!.getAttribute("data-autofocus")).toBe("true")
-    expect(currentEngine.focus()).toBeUndefined()
-    await macrotask()
-    expect(mountLog).toHaveLength(1)
-  })
-
-  test("a foreign-instance request neither remounts nor consumes", async () => {
-    currentEngine = createFakeEngine([
-      { id: "pty_1", title: "终端 1", titleNumber: 1 },
-      { id: "pty_2", title: "终端 2", titleNumber: 2 },
-    ])
-    const { channel } = mountEngineOutput("pty_1")
-    await flush()
-    expect(mountLog).toEqual(["mount:pty_1:af=false:cursor=0"])
-
-    channel().requestFocus("pty_2")
-    await macrotask()
-    expect(mountLog).toEqual(["mount:pty_1:af=false:cursor=0"])
-    // The request stays pending for its rightful instance.
-    expect(currentEngine.engine.focusRequested("pty_2")).toBe(true)
-  })
-
-  test("a late write-back from an earlier generation never completes a newer pending (round-6 token)", async () => {
-    // 复现序:A 卸载但 flush 迟迟不回 → 300ms 兜底挂 B → B 再进 pending → A 的迟到
-    // 回写(同 PTY id)到达 —— 它绝不能误完成 B 的 pending;C 必须等到 B 的回写才挂。
-    currentEngine = createFakeEngine([{ id: "pty_1", title: "终端 1", titleNumber: 1, cursor: 0 }], {
-      manualFlush: true,
+  const minted: unknown[] = []
+  let handle: ReturnType<typeof channelStore.useTerminalEngineHandle> | undefined
+  const leaf = () => {
+    const snapshot = () => ({ identity, project: "workspace", title: options.title?.() ?? "整理架构说明", activity: "idle" as const })
+    const channel = adapter.useCodePuppyTerminalEngineChannel(snapshot)
+    solid.createEffect(() => minted.push(channel()))
+    try {
+      handle = channelStore.useTerminalEngineHandle()
+    } catch {
+      handle = undefined
+    }
+    return railPanel.TerminalRailPanel({
+      get channel() {
+        return channel()
+      },
+      accepts: (candidate) => workspaceCore.sameSessionIdentity(candidate, identity),
     })
-    const { host, channel } = mountEngineOutput("pty_1")
-    await flush()
-    expect(mountLog).toEqual(["mount:pty_1:af=false:cursor=0"]) // A = 代次 1
+  }
+  disposers.push(
+    solidWeb.render(
+      () =>
+        options.host === false
+          ? leaf()
+          : solid.createComponent(channelStore.TerminalChannelProvider, {
+              endpoint: { url: engineFixture.SIDECAR.http.url, directory: DIRECTORY, fetch: engine.fetch },
+              mac: true,
+              openLink: () => {},
+              get children() {
+                return leaf()
+              },
+            }),
+      host,
+    ),
+  )
+  return { host, minted, handle: () => handle! }
+}
 
-    // A 卸载,flush 被扣住;300ms 兜底后 B 挂载(store 未回写,诚实 cursor=0)。
-    channel().requestFocus("pty_1")
-    await flush()
-    expect(heldFlushes).toHaveLength(1)
-    await new Promise((resolve) => setTimeout(resolve, 350))
-    await flush()
-    expect(mountLog).toEqual(["mount:pty_1:af=false:cursor=0", "mount:pty_1:af=true:cursor=0"]) // B = 代次 2
+const socketsFor = (id: string) => FakeSocket.all.filter((socket) => socket.url.pathname === `/api/pty/${id}/connect`)
 
-    // B 再进 pending(等待代次 2 的回写);B 的 flush 也被扣住。
-    channel().requestFocus("pty_1")
-    await flush()
-    expect(host.querySelectorAll("[data-fake-terminal]")).toHaveLength(0)
-    expect(heldFlushes).toHaveLength(2)
+describe("ADR-056 terminal channel: PTY connect, resume, resize, replacement, keep-alive", () => {
+  test("connect: the listed PTY opens a ticketed socket at cursor 0; output reaches the emulator and keystrokes reach the socket", async () => {
+    const { engine, calls } = ptyEngine([ptyInfo("pty_1", "Terminal 1")])
+    const { host } = mountTerminal(engine)
+    await settle()
 
-    // A 的迟到回写到达:只落 store,绝不推 B 的 pending —— 不许挂出拿过期 cursor 的 C。
-    heldFlushes[0]!.fire({ cursor: 111 })
-    await flush()
-    expect(mountLog).toHaveLength(2)
-    expect(host.querySelectorAll("[data-fake-terminal]")).toHaveLength(0)
-    expect(currentEngine.opsCalls).toContain("update:pty_1:cursor=111")
+    expect(host.querySelector("[data-codepuppy-terminal-tab='pty_1']")).not.toBeNull()
+    const [socket] = socketsFor("pty_1")
+    expect(socket).toBeDefined()
+    expect(socket!.url.protocol).toBe("ws:")
+    expect(socket!.url.searchParams.get("cursor")).toBe("0")
+    expect(socket!.url.searchParams.get("ticket")).toBe("t1")
+    expect(socket!.url.searchParams.get("location[directory]")).toBe(DIRECTORY)
+    expect(calls("POST", /connect-token$/)[0]!.headers.get("x-opencode-ticket")).toBe("1")
 
-    // B 的回写到达:pending 才完成,C 捕获的是 B 回写后的 store。
-    heldFlushes[1]!.fire({ cursor: 222 })
-    await flush()
-    expect(mountLog).toEqual([
-      "mount:pty_1:af=false:cursor=0",
-      "mount:pty_1:af=true:cursor=0",
-      "mount:pty_1:af=true:cursor=222",
-    ])
-    expect(host.querySelector("[data-fake-terminal]")!.getAttribute("data-cursor")).toBe("222")
-    expect(currentEngine.focus()).toBeUndefined()
+    socket!.connect()
+    socket!.output("hello\r\n")
+    await settle()
+    const [terminal] = FakeTerminal.all
+    expect(terminal!.written).toBe("hello\r\n")
+    terminal!.input!("ls\r")
+    expect(socket!.sent).toEqual(["ls\r"])
   })
 
-  test("when the old instance never flushes, the timeout fallback still mounts and consumes", async () => {
-    currentEngine = createFakeEngine([{ id: "pty_1", title: "终端 1", titleNumber: 1, cursor: 0 }], {
-      silentCleanup: true,
-    })
-    const { host, channel } = mountEngineOutput("pty_1")
-    await flush()
-    expect(mountLog).toEqual(["mount:pty_1:af=false:cursor=0"])
+  test("resume: a dropped connection reconnects from the last cursor and nothing already shown is replayed", async () => {
+    const { engine } = ptyEngine([ptyInfo("pty_1", "Terminal 1")])
+    mountTerminal(engine)
+    await settle()
+    const [first] = socketsFor("pty_1")
+    first!.connect()
+    first!.control(40)
+    first!.output("abc")
+    await settle()
 
-    channel().requestFocus("pty_1")
-    await macrotask()
-    // No write-back will ever arrive — still pending well past the flush macrotask.
-    expect(host.querySelectorAll("[data-fake-terminal]")).toHaveLength(0)
-
-    // The 300ms fallback opens the mount phase so the panel can never wedge empty.
-    await new Promise((resolve) => setTimeout(resolve, 350))
-    await flush()
-    expect(mountLog).toEqual(["mount:pty_1:af=false:cursor=0", "mount:pty_1:af=true:cursor=0"])
-    expect(currentEngine.focus()).toBeUndefined()
+    first!.drop(1006)
+    await sleep(300)
+    await settle()
+    const sockets = socketsFor("pty_1")
+    expect(sockets).toHaveLength(2)
+    // 服务端缓冲游标 40 + 已收到的 3 个字符;票据是新取的一张。
+    expect(sockets[1]!.url.searchParams.get("cursor")).toBe("43")
+    expect(sockets[1]!.url.searchParams.get("ticket")).toBe("t2")
+    sockets[1]!.connect()
+    sockets[1]!.output("def")
+    await settle()
+    expect(FakeTerminal.all).toHaveLength(1)
+    expect(FakeTerminal.all[0]!.written).toBe("abcdef")
   })
 
-  test("the adapter pins the embedded emulator to the always-dark stage palette (REQ-125 #576 深底)", async () => {
-    // 真 EngineOutput 挂载(非空 div 假绿):证明 alpha 把深底 palette 经 Terminal 的 theme 覆盖
-    // prop 真实传入引擎——画布自绘背景随之深底,浅色主题下也深底(SW §term「始终深底」合同)。
-    currentEngine = createFakeEngine([{ id: "pty_1", title: "终端 1", titleNumber: 1, cursor: 0 }])
-    const { host } = mountEngineOutput("pty_1")
-    await flush()
+  test("resize: the first size reaches the engine at once, a burst of later sizes coalesces into the last one", async () => {
+    const { engine, calls } = ptyEngine([ptyInfo("pty_1", "Terminal 1")])
+    mountTerminal(engine)
+    await settle()
+    const sizes = () => calls("PUT", /^\/api\/pty\/pty_1$/).map((call) => call.body.size)
+    expect(sizes()).toEqual([{ cols: 80, rows: 24 }])
 
-    const term = host.querySelector("[data-fake-terminal]")!
-    expect(term.getAttribute("data-theme-bg")).toBe("#0a0b0d") // = --a-term-stage-bg
-    expect(term.getAttribute("data-theme-fg")).toBe("#d4d4d8") // = --a-term-stage-text
+    const [terminal] = FakeTerminal.all
+    terminal!.resize!({ cols: 100, rows: 30 })
+    terminal!.resize!({ cols: 120, rows: 40 })
+    await settle()
+    expect(sizes()).toHaveLength(1)
+    await sleep(130)
+    await settle()
+    expect(sizes()).toEqual([{ cols: 80, rows: 24 }, { cols: 120, rows: 40 }])
   })
 
-  test("the foot's environment segment renders the engine command's shell name (REQ-125 #579)", async () => {
-    // 端到端唯一一条:引擎 PTY 带 command → 真适配器 → 真投影 → 真面板 DOM。
-    // 既有的 terminal-rail.cases.ts 那条 `foot.textContent).toContain("zsh")` **今天就是绿的**
-    // (值来自 terminal-rail-test-runtime 硬喂的 shell 夹具),对本缺陷零敏感,不能当修复证据。
-    currentEngine = createFakeEngine([
-      { id: "pty_1", title: "终端 1", titleNumber: 1, cols: 80, rows: 24, command: "/bin/zsh" },
-    ])
-    const host = mountRailPanel()
-    await flush()
+  test("replacement: an exited PTY is replaced once under the same title; a replacement that also exits is removed", async () => {
+    const { engine, ptys, calls } = ptyEngine([ptyInfo("pty_1", "Terminal 1")], ["pty_2"])
+    const { host } = mountTerminal(engine)
+    await settle()
+
+    ptys.set("pty_1", { ...ptys.get("pty_1")!, status: "exited" })
+    socketsFor("pty_1")[0]!.drop(1006)
+    await sleep(300)
+    await settle()
+    expect(calls("POST", /^\/api\/pty$/).map((call) => call.body)).toEqual([{ title: "Terminal 1" }])
+    expect(host.querySelector("[data-codepuppy-terminal-tab='pty_1']")).toBeNull()
+    const replaced = host.querySelector("[data-codepuppy-terminal-tab='pty_2']")
+    expect(replaced).not.toBeNull()
+    expect(replaced!.querySelector("[aria-selected='true']")).not.toBeNull()
+    expect(FakeTerminal.all[0]!.disposed).toBe(true)
+    const [replacement] = socketsFor("pty_2")
+    expect(replacement).toBeDefined()
+
+    // 顶替出来的也没连上就退出了:同一标题不再顶替,面板回到空态。
+    ptys.set("pty_2", { ...ptys.get("pty_2")!, status: "exited" })
+    replacement!.drop(1006)
+    await sleep(300)
+    await settle()
+    expect(calls("POST", /^\/api\/pty$/)).toHaveLength(1)
+    expect(host.querySelector("[data-codepuppy-terminal-empty]")).not.toBeNull()
+  })
+
+  test("keep-alive: switching tabs moves the emulator out without closing its stream; coming back shows output that arrived meanwhile, unreplayed", async () => {
+    const { engine } = ptyEngine([ptyInfo("pty_1", "Terminal 1"), ptyInfo("pty_2", "Terminal 2")])
+    const { host } = mountTerminal(engine)
+    await settle()
+    const [first] = socketsFor("pty_1")
+    first!.connect()
+    const firstTerminal = FakeTerminal.all[0]!
+    const firstElement = host.querySelector("[data-codepuppy-terminal-output] [data-component='terminal']")
+
+    host.querySelector<HTMLButtonElement>("[data-codepuppy-terminal-tab='pty_2'] [role='tab']")!.click()
+    await settle()
+    expect(socketsFor("pty_2")).toHaveLength(1)
+    expect(first!.closedWith).toBeUndefined()
+    expect(firstTerminal.disposed).toBe(false)
+    first!.output("while hidden")
+    await settle()
+
+    host.querySelector<HTMLButtonElement>("[data-codepuppy-terminal-tab='pty_1'] [role='tab']")!.click()
+    await settle()
+    expect(socketsFor("pty_1")).toHaveLength(1)
+    expect(FakeTerminal.all).toHaveLength(2)
+    expect(host.querySelector("[data-codepuppy-terminal-output] [data-component='terminal']")).toBe(firstElement)
+    expect(firstTerminal.written).toBe("while hidden")
+  })
+
+  test("new terminal: the panel's + takes the next free number, activates it and focuses its emulator once ready", async () => {
+    const { engine, calls } = ptyEngine([ptyInfo("pty_1", "Terminal 1")], ["pty_new"])
+    const { host } = mountTerminal(engine)
+    await settle()
+
+    host.querySelector<HTMLButtonElement>(".a-term-add")!.click()
+    await settle()
+    expect(calls("POST", /^\/api\/pty$/).map((call) => call.body)).toEqual([{ title: "Terminal 2" }])
+    expect(host.querySelector("[data-codepuppy-terminal-tab='pty_new'] [aria-selected='true']")).not.toBeNull()
+    const created = FakeTerminal.all.at(-1)!
+    expect(created.focused).toBe(1)
+    // 焦点请求一次即消费:再切回来不会再抢焦点。
+    host.querySelector<HTMLButtonElement>("[data-codepuppy-terminal-tab='pty_1'] [role='tab']")!.click()
+    await settle()
+    host.querySelector<HTMLButtonElement>("[data-codepuppy-terminal-tab='pty_new'] [role='tab']")!.click()
+    await settle()
+    expect(created.focused).toBe(2) // 点页签本身就是一次聚焦请求(上游页签语义),不是残留请求
+  })
+
+  test("close: the tab's × closes the stream, disposes the emulator and deletes the PTY", async () => {
+    const { engine, calls } = ptyEngine([ptyInfo("pty_1", "Terminal 1")])
+    const { host } = mountTerminal(engine)
+    await settle()
+    const [socket] = socketsFor("pty_1")
+    socket!.connect()
+
+    host.querySelector<HTMLButtonElement>("[data-codepuppy-terminal-close='pty_1']")!.click()
+    await settle()
+    expect(socket!.closedWith).toBe(1000)
+    expect(FakeTerminal.all[0]!.disposed).toBe(true)
+    expect(calls("DELETE", /^\/api\/pty\/pty_1$/)).toHaveLength(1)
+    expect(host.querySelector("[data-codepuppy-terminal-empty]")).not.toBeNull()
+  })
+
+  test("foot and stage: the environment segment is the engine command's shell name; the emulator uses the always-dark stage palette (REQ-125 #576/#579)", async () => {
+    const { engine } = ptyEngine([ptyInfo("pty_1", "Terminal 1")])
+    const { host, handle } = mountTerminal(engine)
+    await settle()
 
     const foot = host.querySelector<HTMLElement>("[data-codepuppy-terminal-foot]")!
-    const env = foot.querySelector<HTMLElement>("[data-codepuppy-terminal-foot-env]")
-    expect(env).not.toBeNull()
-    // 恰好等于,不是 toContain:整条脚条扫描在「zsh 混进尺寸段」时也绿(粗一格)。
-    expect(env!.textContent).toBe("zsh")
+    // 期望值锚回已批稿 docs/design/current/session-workspace/design.html 的 `<span>zsh</span>`。
+    expect(foot.querySelector("[data-codepuppy-terminal-foot-env]")!.textContent).toBe("zsh")
+    expect(foot.querySelector("[data-codepuppy-terminal-foot-state]")!.getAttribute("data-codepuppy-terminal-foot-state")).toBe("running")
+    expect(FakeTerminal.all[0]!.options.theme).toMatchObject({ background: "#0a0b0d", foreground: "#d4d4d8" })
 
-    // 已批稿钉死的次序:运行状态 · 环境 · 尺寸(design.html:374)。
-    const children = Array.from(foot.children)
-    const stateIndex = children.indexOf(foot.querySelector("[data-codepuppy-terminal-foot-state]")!)
-    const envIndex = children.indexOf(env!)
-    const sizeIndex = children.indexOf(foot.querySelector(".a-term-foot-size")!)
-    expect(stateIndex).toBeGreaterThanOrEqual(0)
-    expect(sizeIndex).toBeGreaterThan(envIndex)
-    expect(envIndex).toBeGreaterThan(stateIndex)
+    // 引擎不给 command → 环境段消失,状态段仍在(缺数据不伪造)。
+    const surface = handle().surface as ReturnType<typeof channelStore.createTerminalSessions>
+    surface.applyEvent({ type: "pty.updated", info: ptyInfo("pty_1", "Terminal 1", { command: "" }) })
+    await settle()
+    expect(host.querySelector("[data-codepuppy-terminal-foot-env]")).toBeNull()
+    expect(host.querySelector("[data-codepuppy-terminal-foot-state]")).not.toBeNull()
+  })
 
-    // 反向对照:引擎不给 command → 整段消失(<Show> 关掉),状态段与尺寸段仍在。
-    // 抓的是「shell 恒为真值」的伪造实现。
-    currentEngine.setAll([{ id: "pty_1", title: "终端 1", titleNumber: 1, cols: 80, rows: 24 }])
-    await flush()
-    expect(foot.querySelector("[data-codepuppy-terminal-foot-env]")).toBeNull()
-    expect(foot.querySelector("[data-codepuppy-terminal-foot-state]")).not.toBeNull()
-    expect(foot.querySelector(".a-term-foot-size")!.textContent).toBe("80×24")
+  test("identity: snapshot changes that keep the session identity never re-mint the channel; without the workspace host the panel falls closed", async () => {
+    const { engine } = ptyEngine([ptyInfo("pty_1", "Terminal 1")])
+    const [title, setTitle] = solid.createSignal("整理架构说明")
+    const { minted } = mountTerminal(engine, { title })
+    await settle()
+    setTitle("改了标题")
+    await settle()
+    expect(minted.filter(Boolean)).toHaveLength(1)
+    expect(socketsFor("pty_1")).toHaveLength(1)
+
+    const { host: bare, minted: none } = mountTerminal(engine, { host: false })
+    await settle()
+    expect(none).toEqual([undefined])
+    expect(bare.querySelector("[data-codepuppy-terminal-empty]")).not.toBeNull()
   })
 })

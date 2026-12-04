@@ -250,7 +250,7 @@ const { composerModel, setComposerModel, setComposerAgent, resetComposerModelPro
 const { createModelContract } = await import("../src/renderer/codepuppy-ui/model-contract")
 const { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } = await import("../src/shared/codepuppy-config")
 
-const serverInfo: ServerInfo = { baseUrl: SIDECAR.http.url, fetch: (input, init) => engine.fetch(input, init) }
+const serverInfo: ServerInfo = { baseUrl: SIDECAR.http.url, fetch: ((input, init) => engine.fetch(input, init)) as typeof fetch }
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
 async function waitFor(assertion: () => void, timeoutMs = 3_000) {
   const deadline = Date.now() + timeoutMs

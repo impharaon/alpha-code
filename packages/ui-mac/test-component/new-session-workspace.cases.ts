@@ -96,8 +96,6 @@ const server = {
   },
 }
 const [dockMessages, setDockMessages] = solid.createSignal<Array<{ role: "user" | "assistant"; agent: string; id?: string; parentID?: string; time?: { created: number } }> | undefined>([])
-const [dockHistoryLoading, setDockHistoryLoading] = solid.createSignal(false)
-const [dockHistoryMore, setDockHistoryMore] = solid.createSignal(false)
 // 叶从自有 stores 取页签、服务器与同步 store(#1911);三处都换成上面的可观测替身,其余导出照用生产实现。
 const tabsStore = await import("../src/renderer/stores/tabs")
 mock.module("../src/renderer/stores/tabs", () => ({
@@ -126,15 +124,29 @@ mock.module("../src/renderer/stores/engine-sync", () => ({
         },
       },
     }),
-    client: { api: {} },
+    // 首页右栏的文件页签经同步 store 的客户端列目录 / 找文件;本文件不验它,给空结果。
+    client: { api: {}, file: { list: async () => [], find: async () => [], status: async () => [] } },
     on: () => () => {},
   }),
 }))
 /** #894:叶真正跳去了哪里。路由本体不参与 —— 记的是叶交给 `useNavigate()` 的那个 href,
  *  再由生产的 `parseRoute` 读回去,编码与解码是两条相反的路,不构成自指等价链。 */
 const navigateCalls: string[] = []
-// 首页右栏(HomeRightPanel)被新对话页引入:终端窄导出换成空壳,免得把整套终端引擎与 codepuppy-ui 组件拉进来。
+// 首页右栏(HomeRightPanel)被新对话页引入:终端的工作区宿主(stores/terminal-channel)换成可观测的 surface,
+// 免得把整套终端仿真器拉进来;没铺 surface 时与「不在 TerminalChannelProvider 里」同样缺席。channel 仍由生产的
+// mintTerminalEngineChannel 铸,终端引擎适配器(授权等待)跑的是生产代码。
 let terminalSurface: Record<string, unknown> | undefined
+const terminalChannelStore = await import("../src/renderer/stores/terminal-channel")
+const { mintTerminalEngineChannel } = await import("../src/renderer/codepuppy-ui/session-rail/terminal/terminal-engine-adapter-core")
+const terminalHandle = () => {
+  if (!terminalSurface) throw new Error("useTerminalEngineHandle must be used within TerminalChannelProvider")
+  return { surface: terminalSurface, EngineOutput: () => null } as never
+}
+mock.module("../src/renderer/stores/terminal-channel", () => ({
+  ...terminalChannelStore,
+  useTerminalEngineHandle: terminalHandle,
+  useTerminalEngineChannel: (identity: never, labels: never) => mintTerminalEngineChannel({ engine: terminalHandle(), identity, labels }),
+}))
 
 mock.module("@solidjs/router", () => ({
   useSearchParams: () => [{}, () => {}],
@@ -266,48 +278,43 @@ function projectsApi(projects: CodePuppyProject[]): CodePuppyProjectsApi {
       if (startChatGate) await startChatGate.promise
       return "session-1"
     },
+    // 生产 composer 调 services/engine-client 的 EngineClient:`promptAsync(会话, 载荷)` / `command(会话, 载荷)` /
+    // `abort(会话)` / `catalog.commands(目录)`,模型链与 @ 菜单读 `api.*`(去掉信封后的值)。这里把记账的假体摆成那个边界,
+    // composer 交出的会话与载荷原封不动记成 `{ sessionID, ...载荷 }`。
     sdk: () =>
       ({
-        command: { list: async () => ({ data: commandListEntries }) },
-        find: { files: async () => ({ data: [] }) },
-        vcs: { status: async () => ({ data: [] }) },
-        // I-02:适配器的 GET /experimental/resource 形状(资源与模板同列,键 = 服务:URI)。
-        experimental: {
-          resource: {
-            list: async () => ({
-              data: {
-                "docs:docs://guide": { name: "guide", uri: "docs://guide", client: "docs" },
-                "docs:docs://records/{id}": { name: "record", uri: "docs://records/{id}", client: "docs" },
-              },
-            }),
+        api: {
+          agent: { list: async () => ({ data: [] }) },
+          provider: { get: async () => ({ data: { id: CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } }) },
+          model: { list: async () => ({ data: platformModels }) },
+          session: { get: async () => ({ id: "s" }), switchModel: async () => {} },
+          // I-02:2.x 的资源目录(资源与模板分列;模板的 uriTemplate 是待填模板)。
+          mcp: {
+            resource: {
+              catalog: async () => ({
+                data: {
+                  resources: [{ server: "docs", name: "guide", uri: "docs://guide" }],
+                  templates: [{ server: "docs", name: "record", uriTemplate: "docs://records/{id}" }],
+                },
+              }),
+            },
           },
         },
-        // #652 起会话内发送与首页 startChat 同走 v1 session.promptAsync。
+        catalog: { commands: async () => commandListEntries },
+        file: { find: async () => [], status: async () => [] },
         session: {
           abort: async () => {
             const { userStoppedTurn } = await import("../src/renderer/codepuppy-ui/session-workspace/user-stopped-turns")
             abortRecorded = userStoppedTurn("msg_stop_loading")
-            return {}
           },
-          promptAsync: async (args: Record<string, unknown>) => {
-            promptAsyncCalls.push(args)
-            return {}
+          // #652 起会话内发送与首页 startChat 同走 promptAsync。
+          promptAsync: async (sessionID: string, body: Record<string, unknown>) => {
+            promptAsyncCalls.push({ sessionID, ...body })
           },
-          // #582:斜杠命中注册表 ⇒ 走引擎命令通道;返回的 assistant id 是登记的对齐锚。
-          command: async (args: Record<string, unknown>) => {
-            sessionCommandCalls.push(args)
-            return { data: { info: { id: `msg_slash_${sessionCommandCalls.length}` } } }
-          },
-        },
-        v2: {
-          agent: { list: async () => ({ data: { data: [] } }) },
-          provider: {
-            get: async () => ({ data: { data: { id: CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } } }),
-          },
-          model: { list: async () => ({ data: { data: platformModels } }) },
-          session: {
-            get: async () => ({ data: { data: { id: "s", model: undefined, agent: undefined } } }),
-            switchModel: async () => ({}),
+          // #582:斜杠命中注册表 ⇒ 走引擎命令通道;回这条命令那个回合的助手消息(其 id 是登记的对齐锚)。
+          command: async (sessionID: string, body: Record<string, unknown>) => {
+            sessionCommandCalls.push({ sessionID, ...body })
+            return { info: { id: `msg_slash_${sessionCommandCalls.length}` }, parts: [] }
           },
         },
       }) as never,
@@ -455,8 +462,6 @@ function DraftLeaf(props: { projects: CodePuppyProjectsApi; draftId?: string; se
 beforeEach(() => {
   terminalSurface = undefined
   setDockMessages([])
-  setDockHistoryLoading(false)
-  setDockHistoryMore(false)
   installApi()
   newSessionDraftStash.resetForTests()
   updateDraftCalls.splice(0)
@@ -1430,7 +1435,6 @@ describe("#891 首页/新对话页:开局档位登记在 store 连着的那个 s
     expect(promptAsyncCalls).toHaveLength(1)
     expect(promptAsyncCalls[0]).toMatchObject({
       sessionID: "session-1",
-      directory: DEFAULT_WORKSPACE,
       agent: "codepuppy-readonly",
       parts: [{ type: "text", text: "第二条" }],
     })
@@ -1651,16 +1655,16 @@ describe("#582 斜杠 source 生产接线:composer 发送 → 真 dock 捕获 �
     for (let i = 0; i < 30 && textarea(host)!.value !== ""; i++) await flush()
   }
 
-  test("#1643 AC1/AC2 真 dock 消费当前会话消息及加载信号,读回后才按请求审批发送", async () => {
-    setDockMessages([{ role: "user", agent: "codepuppy-ask" }])
-    setDockHistoryLoading(true)
+  test("#1643 AC1/AC2 真 dock 消费当前会话消息:首屏历史在途(还没有消息表)不发,读回后才按请求审批发送", async () => {
+    // 2.x 同步 store 的首屏读取不置 history.loading,在途就是「这一会话还没有消息表」(engine-sync syncSession)。
+    setDockMessages(undefined)
     const dock = mountRealDock(projectsApi([project("alpha-code", "/ws/a")]))
     type(textarea(dock.host)!, "继续")
     for (let i = 0; i < 20; i++) await flush()
     expect(dock.host.querySelector<HTMLButtonElement>(".a-comp-send")!.disabled).toBe(true)
     textarea(dock.host)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
     expect(promptAsyncCalls).toHaveLength(0)
-    setDockHistoryLoading(false)
+    setDockMessages([{ role: "user", agent: "codepuppy-ask" }])
     for (let i = 0; i < 20; i++) await flush()
     expect(dock.host.querySelector(".a-chip-perm")!.getAttribute("data-mode")).toBe("ask")
     dock.host.querySelector<HTMLButtonElement>(".a-comp-send")!.click()
@@ -1668,12 +1672,10 @@ describe("#582 斜杠 source 生产接线:composer 发送 → 真 dock 捕获 �
     expect(promptAsyncCalls[0]).toMatchObject({ sessionID: "session-9", agent: "codepuppy-ask" })
   })
 
-  test("#1652 audit: stop during initial history loading records the raw serverSync turn", async () => {
-    // Same v1 user/assistant identity envelope used by the stop-button regression.
+  test("#1652 audit: stop on a running turn records the raw serverSync turn", async () => {
+    // Same user/assistant identity envelope used by the stop-button regression; the dock reads the sync table as-is.
     setDockMessages([{ role: "user", agent: "codepuppy-ask", id: "msg_stop_loading" },
       { role: "assistant", agent: "codepuppy-ask", id: "msg_stop_assistant", parentID: "msg_stop_loading", time: { created: 1000 } }])
-    setDockHistoryLoading(true)
-    setDockHistoryMore(false)
     abortRecorded = false
     const dock = mountRealDock(projectsApi([project("alpha-code", "/ws/a")]), "running")
     const stop = dock.host.querySelector<HTMLButtonElement>(".a-comp-stop")!
@@ -1685,13 +1687,11 @@ describe("#582 斜杠 source 生产接线:composer 发送 → 真 dock 捕获 �
 
   test("#1657 AC1 首次历史到达和同步刷新不覆盖显式选择,发送与 chip 同值", async () => {
     setDockMessages(undefined)
-    setDockHistoryLoading(true)
     const dock = mountRealDock(projectsApi([project("alpha-code", "/ws/a")]))
     await flush()
     await pickPerm(dock.host, "ask")
     // role/agent projection of msg_1aeb9bfed0013zyS7q3wjvERoR in the #1657 transcript.
     setDockMessages([{ role: "user", agent: "build" }])
-    setDockHistoryLoading(false)
     await flush()
     expect(permChipOf(dock.host)!.getAttribute("data-mode")).toBe("ask")
     setDockMessages([{ role: "user", agent: "build" }])
@@ -1714,10 +1714,9 @@ describe("#582 斜杠 source 生产接线:composer 发送 → 真 dock 捕获 �
   })
 
   test("#1643 AC3 长对话加载更早消息时发送不被禁用,仍按当前请求审批发送", async () => {
-    // Real createServerSession.history.loadMore keeps loading=true and more=true until its page arrives.
+    // engine-sync loadOlder keeps the session's message table in place while the older page is in flight;
+    // the dock reads only that table, so a long conversation loading older pages stays sendable.
     setDockMessages([{ role: "user", agent: "codepuppy-ask" }])
-    setDockHistoryMore(true)
-    setDockHistoryLoading(true)
     const dock = mountRealDock(projectsApi([project("alpha-code", "/ws/a")]))
     type(textarea(dock.host)!, "加载历史时继续")
     for (let i = 0; i < 20; i++) await flush()
@@ -2246,28 +2245,32 @@ test("first terminal create waits for the adapter identity's grant, while existi
 })
 
 
-// Integration layer: drive the real autocomplete with the same SDK resource shape sampled above.
+// Integration layer: drive the real autocomplete with the same EngineClient resource shape sampled above.
 test("MCP resource refresh stays in the typed @ menu and ignores superseded workspace responses", async () => {
   const { createComposerAutocomplete } = await import("../src/renderer/codepuppy-ui/composer-autocomplete")
   const [directory, setDirectory] = createSignal<string | undefined>("/ws/a")
   const [text, setText] = createSignal("")
-  const requests: Array<{ directory: string; response: ReturnType<typeof Promise.withResolvers<{ data: Record<string, { name: string; uri: string; client: string }> }>> }> = []
+  type ResourceCatalog = { data: { resources: Array<{ server: string; name: string; uri: string }>; templates: Array<{ server: string; name: string; uriTemplate: string }> } }
+  const requests: Array<{ directory: string; response: ReturnType<typeof Promise.withResolvers<ResourceCatalog>> }> = []
+  // EngineClient 形状:@ 菜单读 `api.mcp.resource.catalog`(2.x `GET /api/mcp/resource`,资源与模板分列)。
   const sdk = {
-    command: { list: async () => ({ data: [] }) },
-    v2: { agent: { list: async () => ({ data: { data: [] } }) } },
-    vcs: { status: async () => ({ data: [] }) },
-    experimental: { resource: { list: (input: { directory: string }) => {
-      const response = Promise.withResolvers<{ data: Record<string, { name: string; uri: string; client: string }> }>()
-      requests.push({ directory: input.directory, response })
-      return response.promise
-    } } },
+    api: {
+      agent: { list: async () => ({ data: [] }) },
+      mcp: { resource: { catalog: (input: { location: { directory: string } }) => {
+        const response = Promise.withResolvers<ResourceCatalog>()
+        requests.push({ directory: input.location.directory, response })
+        return response.promise
+      } } },
+    },
+    catalog: { commands: async () => [] },
+    file: { find: async () => [], status: async () => [] },
   }
   let autocomplete!: ReturnType<typeof createComposerAutocomplete>
   const mounted = mountDisposable(() => {
     autocomplete = createComposerAutocomplete({ text, setText, textarea: () => undefined, directory, sdk: () => sdk as never, command: { options: () => [] } as never, onMention: () => {} })
     return createComponent(autocomplete.Menu, {})
   })
-  const respond = (index: number, name: string) => requests[index]!.response.resolve({ data: { [`docs:docs://${name}`]: { name, uri: `docs://${name}`, client: "docs" } } })
+  const respond = (index: number, name: string) => requests[index]!.response.resolve({ data: { resources: [{ server: "docs", name, uri: `docs://${name}` }], templates: [] } })
   try {
     await flush()
     autocomplete.toggleAssemble("plus")
@@ -2310,6 +2313,6 @@ test("MCP resource refresh stays in the typed @ menu and ignores superseded work
     expect(mounted.host.textContent).not.toContain("docs://newest")
   } finally {
     mounted.dispose()
-    for (const request of requests) request.response.resolve({ data: {} })
+    for (const request of requests) request.response.resolve({ data: { resources: [], templates: [] } })
   }
 })

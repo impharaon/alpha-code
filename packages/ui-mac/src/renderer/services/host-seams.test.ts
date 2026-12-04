@@ -239,7 +239,7 @@ describe("window stores: tabs, layout, commands, terminal, platform", () => {
     const raw = JSON.stringify([{ type: "session", server: "s", sessionId: "1" }, { type: "session", server: "s", sessionId: "1" }, { type: "draft", draftID: "d", server: "s", directory: "/w" }, { type: "x" }, 3])
     const tabs = parseTabs(raw)
     expect(tabs).toHaveLength(2)
-    expect(promoteDraft(tabs, "d", { server: "s", sessionId: "2" })[1]).toEqual({ type: "session", server: "s", sessionId: "2" } satisfies Tab)
+    expect(promoteDraft(tabs, "d", { server: "s", sessionId: "2" })[1]).toEqual({ type: "session", server: "s", sessionId: "2", directory: "/w" } satisfies Tab)
     expect(parseTabs("{")).toEqual([])
   })
 

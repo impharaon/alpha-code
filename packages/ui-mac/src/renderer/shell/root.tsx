@@ -11,7 +11,7 @@ import { PlatformProvider, usePlatform } from "../stores/platform"
 import { ThemeProvider } from "../stores/theme"
 import { CommandProvider, useCommand } from "../stores/commands"
 import { DialogProvider } from "../stores/dialog"
-import { TabsProvider } from "../stores/tabs"
+import { TabsProvider, TABS_STORAGE } from "../stores/tabs"
 import { LayoutProvider } from "../stores/layout"
 import { EngineServerProvider, ServerConnection, useServer, type EngineServer } from "../stores/engine-server"
 import { useServerSync } from "../stores/engine-sync"
@@ -45,7 +45,7 @@ export function RootShell(props: RootShellProps) {
       <ThemeProvider defaultThemeId={props.defaultThemeId} themes={props.themes}>
         <CommandProvider mac={props.mac}>
           <DialogProvider>
-            <TabsProvider storage={storage}>
+            <TabsProvider storage={props.platform.storage(TABS_STORAGE.bucket)}>
               <LayoutProvider storage={storage}>
                 <EngineServerProvider server={props.engine}>
                   <EngineGate engine={props.engine} restartEngine={props.restartEngine}>

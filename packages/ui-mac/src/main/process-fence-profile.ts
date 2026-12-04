@@ -778,6 +778,11 @@ export function workspaceCandidatesFromStore(sources: WorkspaceUnionSources): st
         if (t.server === LOCAL_SIDECAR_SERVER_KEY && typeof t.directory === "string") out.push(t.directory)
         continue
       }
+      // 现行窗口外壳(renderer/stores/tabs.tsx)的会话页签自带目录。
+      if (t.type === "session" && t.server === LOCAL_SIDECAR_SERVER_KEY && typeof t.directory === "string") {
+        out.push(t.directory)
+        continue
+      }
       if (typeof t.server === "string" && t.server === LOCAL_SIDECAR_SERVER_KEY && typeof t.sessionID === "string") {
         // session tabKey = `${server}\n${sessionHref}`(app/src/context/tabs.tsx);这里不重算 href,
         // 而是让 ③ 按 info 的插入顺序兜住 —— 少一条 LRU 精度,不手写别人的 key 文法。

@@ -2,10 +2,13 @@
 id: RUNBOOK-alpha-code-naming-migration
 title: 升级到新名字:首次启动的数据迁移与回退
 kind: runbook
-status: active
+status: superseded
 summary: "升级到新名字:首次启动的数据迁移与回退"
 ---
 # 升级到新名字:首次启动的数据迁移与回退
+
+> **已退役(2026-12-04,U-06 / `#1910` 2f)。** 首次启动的命名迁移、钥匙串改名与项目隐藏目录迁移的实现已删除;
+> ADR-053 仍用的旧数据名与快照改写 SQL 在 `packages/ui-mac/src/main/legacy-data-names.ts`。下文只作历史记录。
 
 > 适用:从 0.1.24 及更早版本升级到第一个使用新名字(`codepuppy`)的版本。实现:#1569
 > (`packages/ui-mac/src/main/naming-migration*.ts`、`project-hidden-dir-migration.ts`)。

@@ -10,12 +10,13 @@ import { CODEPUPPY_THEME } from "../theme-codepuppy"
 import { activeOptions, commandForKey, createCommandState, parseKeybind } from "../stores/commands"
 import { closeFileTab, createLayoutState, openFileTab, parseFileTabs } from "../stores/layout"
 import { watchWslServers } from "../stores/platform"
-import { foldPtyEvent, nextActive, nextTerminalNumber, terminalTitleNumber } from "../stores/terminal-channel"
+import { foldPtyEvent, nextActive, nextTerminalNumber, recoveryKey, terminalTitleNumber } from "../stores/terminal-channel"
 import { applyThemeToRoot, readColorScheme } from "../stores/theme"
 import { createTabsState, parseTabs, promoteDraft, type Tab } from "../stores/tabs"
 import { patchMarkdown, splitMarkdownBlocks } from "./markdown-stream"
 import { normalizeLocale } from "./platform"
 import { openPtyStream, ptyConnectURL, ptyRetryDelay, type PtyInfo } from "./pty-client"
+import { terminalWriter } from "./terminal-renderer"
 
 beforeAll(() => GlobalRegistrator.register())
 afterAll(() => GlobalRegistrator.unregister())
@@ -302,12 +303,39 @@ describe("window stores: tabs, layout, commands, terminal, platform", () => {
     expect(ran).toHaveLength(3)
   })
 
+  test("terminal writer coalesces a burst into one write and flushes after the last write lands", () => {
+    const writes: string[] = []
+    const pendingDone: (() => void)[] = []
+    const runs: (() => void)[] = []
+    const writer = terminalWriter((data, done) => {
+      writes.push(data)
+      pendingDone.push(done)
+    }, (run) => void runs.push(run))
+    writer.push("a")
+    writer.push("b")
+    expect(runs).toHaveLength(1)
+    runs.shift()!()
+    expect(writes).toEqual(["ab"])
+    writer.push("c")
+    let flushed = false
+    writer.flush(() => void (flushed = true))
+    expect(flushed).toBe(false)
+    pendingDone.shift()!()
+    runs.shift()!()
+    expect(writes).toEqual(["ab", "c"])
+    expect(flushed).toBe(false)
+    pendingDone.shift()!()
+    expect(flushed).toBe(true)
+  })
+
   test("terminal sessions: titles, numbering, events and active hand-over", () => {
     expect(terminalTitleNumber("终端 3")).toBe(3)
     expect(terminalTitleNumber("Terminal 03")).toBeUndefined()
     expect(terminalTitleNumber("build")).toBeUndefined()
     const pty = (id: string, titleNumber: number) => ({ id, title: `Terminal ${titleNumber}`, titleNumber })
     expect(nextTerminalNumber([pty("a", 1), pty("b", 3)])).toBe(2)
+    expect(recoveryKey(pty("a", 2))).toBe(recoveryKey({ id: "replacement", title: "Terminal 2", titleNumber: 2 }))
+    expect(recoveryKey({ id: "x", title: "build", titleNumber: 0 })).toBe("build")
     const info: PtyInfo = { id: "c", title: "Terminal 2", command: "/bin/zsh", args: [], cwd: "/w", status: "running", pid: 1 }
     const list = foldPtyEvent([pty("a", 1)], { type: "pty.created", info })
     expect(list.map((item) => item.id)).toEqual(["a", "c"])

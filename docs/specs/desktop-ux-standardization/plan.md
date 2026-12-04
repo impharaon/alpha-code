@@ -106,11 +106,11 @@ last_reviewed: 2026-12-04
 | 文件 | 改什么 |
 | --- | --- |
 | `src/shared/{desktop-menu-contract,updater-types,wsl-types,theme-contract,permission-fingerprint}.ts` | 冻结包里 main/preload/renderer 跨进程借用的菜单数据与原生英文文案、更新状态、WSL 类型、主题文件形状与窗口底色解析、审批快照指纹与目录写授权;零 import |
-| `src/renderer/services/{platform,pty-client,markdown-stream}.ts` | 桌面宿主能力面;直连引擎 `/api/pty` 的 REST + WebSocket(游标续读、退避重连);marked + DOMPurify + morphdom 的分块补丁与 island 占位 |
-| `src/renderer/stores/{platform,theme,dialog,tabs,layout,commands,terminal-channel,markdown-view}.tsx` | 宿主/WSL 订阅、主题(`data-theme`/`data-color-scheme`)、命令式对话框栈(在场即强模态)、会话/草稿页签、按会话的已开文件页签、命令与快捷键、工作区 PTY 会话、`StreamingMarkdown` |
-| `package.json`、`bun.lock` | ui-mac 直接依赖 `morphdom@2.7.8`(ADR-058 决定 4 点名;原由冻结 session-ui 带入,同版本) |
+| `src/renderer/services/{platform,pty-client,markdown-stream,terminal-renderer}.ts` | 桌面宿主能力面;直连引擎 `/api/pty` 的 REST + WebSocket(游标续读、退避重连);marked + DOMPurify + morphdom 的分块补丁与 island 占位;Ghostty 仿真器视图(恒深底调色板、Fit 跟随、尺寸 100ms 合并回推、复制/粘贴/链接、终端开关键交还外层、合并写入) |
+| `src/renderer/stores/{platform,theme,dialog,tabs,layout,commands,terminal-channel,markdown-view}.tsx` | 宿主/WSL 订阅、主题(`data-theme`/`data-color-scheme`)、命令式对话框栈(在场即强模态)、会话/草稿页签、按会话的已开文件页签、命令与快捷键、工作区 PTY 会话与常驻输出(`TerminalEngineHandle` / `useTerminalEngineChannel`:视图随页签与 `display: none` 搬动不断流,PTY 退出按标题顶替一次)、`StreamingMarkdown` |
+| `package.json`、`bun.lock` | ui-mac 直接依赖 `morphdom@2.7.8`(ADR-058 决定 4 点名)与 `ghostty-web`(编排器裁决,沿用冻结 app 的同一 git 钉版 `83c0a07b`);都是锁文件里已有的同版本,不引新第三方 |
 
-证明:`src/renderer/services/host-seams.test.ts`(18 例,fast)。一次性:旧解析器对 `codepuppy-ui/src/theme/themes/` 74 个主题明暗的 `background-base` 与新实现逐一相等;`DESKTOP_MENU`/`DESKTOP_NATIVE_ENGLISH`/语种清单与冻结包 JSON 相等(macOS、Windows 过滤后亦等);同一审批请求两版指纹相等;净化在真 Chrome(playwright-core `channel: "chrome"`)核过一次:`<script>`、`<iframe>`、事件与 `style` 属性去掉,外链加 `external-link` 与 `rel`。
+证明:`src/renderer/services/host-seams.test.ts`(19 例,fast)。一次性:旧解析器对 `codepuppy-ui/src/theme/themes/` 74 个主题明暗的 `background-base` 与新实现逐一相等;`DESKTOP_MENU`/`DESKTOP_NATIVE_ENGLISH`/语种清单与冻结包 JSON 相等(macOS、Windows 过滤后亦等);同一审批请求两版指纹相等;净化在真 Chrome(playwright-core `channel: "chrome"`)核过一次:`<script>`、`<iframe>`、事件与 `style` 属性去掉,外链加 `external-link` 与 `rel`。终端视图同样在真 Chrome 核过一次:写入一行输出后画布亮像素 414,搬到另一个容器并 `display: none` 再显示后仍是同一画布、382(对照:不写输出 32 / 0),尺寸只回推一次 `73x24`,销毁后元素脱离文档。
 
 ### 偏离记录
 - 2026-12-04 · **渲染端底座切换、卸 AppInterface 与删五个冻结包未在本车道完成**(brief 交付 1、3)。实测规模:`packages/codepuppy-app` 172,266 行、`codepuppy-ui` 33,966、`codepuppy-session-ui` 21,434、`codepuppy-sdk-v1` 30,449;`src/engine-adapter/` 约 1 万行代码 + 70 个测试/夹具文件;renderer 生产代码 41 个文件直接导入(`engine-adapter` 28 处、`@opencode-ai/app` 15、`@opencode-ai/ui` 7、`@opencode-ai/session-ui` 1),另有 8 个 `*-test-runtime.*`;会话时间线、输入框停靠区、审阅、文件栏、侧栏项目全部读冻结 app 的 v1 形状同步 store(`useServerSync`/`useServerSDK`,经 `engine-adapter` 从 2.x 翻译)。换成原生 `@opencode/client` 等于渲染端数据通路换代,按 ADR-037 决策 5 不能半代次落地。建议拆为:**2b** services/stores 引擎同步(server/workspace/session store:会话列表、消息/分片流、inbox、权限 feed、子代理、MCP 登录与 elicitation),先不接线,用真引擎契约用例证明;**2c** 宿主接缝(平台/WSL、主题、对话框宿主、tabs/layout、命令与快捷键、终端 PTY 宿主、流式 Markdown worker);**2d** 消费方改写与一次性切换(时间线、停靠区、审阅、文件、侧栏、新会话;卸 AppInterface、挂 `shell/` 根、AC-03 会话/草稿/滚动/PTY 保活),按 ADR-037 带能力清点与反向变红;**2e** 删包与登记(五包、两份 `.tgz`、`frontend/` pin 与补丁、`assert-frontend-patch-roundtrip.sh`、`[2/14]`、CI、north-star、`.gate-tests`、`tabs-preclean`)。
@@ -122,7 +122,7 @@ last_reviewed: 2026-12-04
 - 2026-12-04 · 2c:`resolveThemeVariant` 只解出 `background-base`(返回类型只含此键)。旧实现展开数百个旧界面变量,ADR-057 后令牌唯一来源是 `tokens.css`,跨进程只剩窗口底色要用。
 - 2026-12-04 · 2c:`layout` 只承接按会话的已开文件页签;侧栏收起与右栏宽度已有权威(`sidebar/sidebar-state.ts`、`codepuppy-ui/session-workspace/rail-width.ts`),不另存一份。
 - 2026-12-04 · 2c:代码着色用设计系统 `tokenize`,不引 Shiki;`markdown-stream` 直取纯模块 `design-system/rich/code-tokens`(总入口会带入 Kobalte,进程内测试的服务端 Solid 无法加载)。
-- 2026-12-04 · 2c:终端仿真器(`EngineOutput`)未落:brief 点名的 `@xterm/xterm` 不在仓内(新依赖),现用 `ghostty-web` 在冻结 app 里;选型交编排器。`terminal-channel` 已给出满足 `TerminalEngineSurface` 的 PTY 会话状态与输出流。
+- 2026-12-04 · 2c:终端仿真器按编排器裁决用 `ghostty-web`(brief 原写 `@xterm/xterm`,不在仓内)。不移植冻结 app 的 642 行 SerializeAddon:每个 PTY 的视图在工作区 store 里常驻,卸载只把元素搬走,效果同「缓冲回写 + 从游标续读」且不重放;工作区释放或窗口重载后从游标 0 重连,由引擎保留的缓冲重放。调色板恒深底,不随应用明暗切换(已批稿 SW §term)。
 - 2026-12-04 · 2c:在 2d 切走消费方之前,菜单/主题/指纹在冻结包与 `shared/` 各有一份(内容逐字相等,见证明);2d 必须同批切换,2e 删包。
 
 ## Slice 3 · 三条并行界面车道(#1911)

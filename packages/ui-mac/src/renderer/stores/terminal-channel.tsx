@@ -1,14 +1,27 @@
-// Slice 2c(#1910,ADR-056 决定 2「terminal PTY host」):工作区级的终端会话状态。
+// Slice 2c(#1910,ADR-056 决定 2「terminal PTY host」):工作区级的终端会话与输出。
 //
-// 取代冻结包 `context/terminal.tsx` 的 PTY 页签状态:列出/新建/关闭引擎 PTY、当前激活项、焦点请求;
-// 形状满足右栏终端面板已有的 `TerminalEngineSurface`(`terminal-engine-adapter-core.ts`),面板不用改。
-// 引擎侧的 `pty.created/updated/exited/deleted` 事件经 `foldPtyEvent` 并入(事件流归引擎同步 store,2b/2d 接线)。
-// 输出通道:`connect(id)` 开一条 `services/pty-client` 的流(断线按游标续读);重新挂载时从游标 0 重连,
-// 由引擎保留的缓冲重放,不在窗口里另存一份输出。
-// 未含终端仿真器(把字节画成字符格的那一层,`EngineOutput`):仿真器选型待定,见 #1910 2c 回执。
-import { createContext, createSignal, useContext, type Accessor, type ParentProps } from "solid-js"
-import type { TerminalEnginePTY, TerminalEngineSurface } from "../codepuppy-ui/session-rail/terminal/terminal-engine-adapter-core"
-import { createPtyClient, openPtyStream, type PtyEndpoint, type PtyInfo, type PtyStream, type PtyStreamOptions } from "../services/pty-client"
+// 取代冻结包 `context/terminal.tsx` + `components/terminal.tsx`:列出/新建/关闭引擎 PTY、当前激活项、焦点请求,
+// 形状满足右栏终端面板已有的 `TerminalEngineSurface` / `TerminalEngineHandle`(`terminal-engine-adapter-core.ts`)。
+// 引擎侧 `pty.created/updated/exited/deleted` 经 `applyEvent` 并入(事件流归引擎同步 store,2d 接线)。
+// 输出:每个 PTY 一份常驻的「仿真器视图 + 输出流」(`services/terminal-renderer`、`services/pty-client`),
+// 第一次挂载时建立,页签切换或 `display: none` 隐藏只把视图元素搬走,不断流、不重放;断线由输出流按游标续读。
+// PTY 已退出或已不存在 ⇒ 同标题新建一个顶替原位(每个标题只顶替一次,防循环)。PTY 移除或工作区释放时销毁视图与流。
+import { createContext, createEffect, createSignal, onCleanup, onMount, useContext, type Accessor, type Component, type ParentProps } from "solid-js"
+import type { CodePuppySessionIdentity } from "../codepuppy-ui/session-workspace/session-workspace-core"
+import {
+  mintTerminalEngineChannel,
+  type TerminalEngineHandle,
+  type TerminalEnginePTY,
+  type TerminalEngineSurface,
+  type TerminalTabLabels,
+} from "../codepuppy-ui/session-rail/terminal/terminal-engine-adapter-core"
+import type { CodePuppyTerminalEngineChannel } from "../codepuppy-ui/session-rail/terminal/terminal-rail-core"
+import { createPtyClient, openPtyStream, type PtyEndpoint, type PtyInfo, type PtyStream } from "../services/pty-client"
+import { createTerminalView, type TerminalView } from "../services/terminal-renderer"
+import { matchKeybind, parseKeybind } from "./commands"
+
+/** 终端里按下时交还外层的键位(右栏终端开关)。 */
+export const TERMINAL_TOGGLE_KEYBIND = "ctrl+`"
 
 const TITLE_TEMPLATES = ["Terminal {{number}}", "محطة طرفية {{number}}", "Терминал {{number}}", "ターミナル {{number}}", "터미널 {{number}}", "เทอร์มินัล {{number}}", "终端 {{number}}", "終端機 {{number}}"]
 
@@ -59,20 +72,56 @@ export type TerminalSessions = TerminalEngineSurface & {
   all: Accessor<TerminalEnginePTY[]>
   focusRequest: Accessor<string | undefined>
   applyEvent(event: PtyEvent): void
-  connect(id: string, options: Omit<PtyStreamOptions, "cursor">): PtyStream
-  resize(id: string, cols: number, rows: number): Promise<void>
+  /** 该 PTY 的常驻视图(首次调用时建立视图与输出流)。 */
+  view(id: string): TerminalView
+  dispose(): void
 }
 
-export function createTerminalSessions(endpoint: PtyEndpoint): TerminalSessions {
-  const client = createPtyClient(endpoint)
+export type TerminalSessionsOptions = { endpoint: PtyEndpoint; mac: boolean; openLink(url: string): void }
+
+type Live = { view: TerminalView; stream: PtyStream }
+
+/** 顶替记账用的键:编号优先,其次标题(顶替出来的新 PTY 沿用同一标题,所以同一个键)。 */
+export const recoveryKey = (pty: TerminalEnginePTY) => String(pty.titleNumber || pty.title || pty.id)
+
+export function createTerminalSessions(options: TerminalSessionsOptions): TerminalSessions {
+  const client = createPtyClient(options.endpoint)
+  const toggle = parseKeybind(TERMINAL_TOGGLE_KEYBIND, options.mac)
   const [ptys, setPtys] = createSignal<TerminalEnginePTY[]>([])
   const [active, setActive] = createSignal<string>()
   const [ready, setReady] = createSignal(false)
   const [focusRequest, setFocusRequest] = createSignal<string>()
+  const lives = new Map<string, Live>()
+  const recovered = new Set<string>()
+
+  const release = (id: string) => {
+    const live = lives.get(id)
+    if (!live) return
+    lives.delete(id)
+    live.stream.close()
+    live.view.dispose()
+  }
 
   const remove = (id: string) => {
+    release(id)
     setActive(nextActive(ptys(), id, active()))
     setPtys((list) => list.filter((pty) => pty.id !== id))
+  }
+
+  /** 输出流放弃(PTY 已退出/已不存在):同标题新建一个顶替原位,每个标题只顶替一次。 */
+  const recover = (id: string) => {
+    const pty = ptys().find((item) => item.id === id)
+    if (!pty || recovered.has(recoveryKey(pty))) return remove(id)
+    recovered.add(recoveryKey(pty))
+    release(id)
+    void client.create({ title: pty.title }).then(
+      (info) => {
+        const next = toTerminalPTY(info)
+        setPtys((list) => list.map((item) => (item.id === id ? next : item)))
+        if (active() === id) setActive(next.id)
+      },
+      () => remove(id),
+    )
   }
 
   void client.list().then(
@@ -94,36 +143,88 @@ export function createTerminalSessions(endpoint: PtyEndpoint): TerminalSessions 
       remove(id)
       await client.remove(id).catch(() => {})
     },
-    new(options) {
+    new(input) {
       const title = `Terminal ${nextTerminalNumber(ptys())}`
       void client.create({ title }).then((info) => {
         setPtys((list) => foldPtyEvent(list, { type: "pty.created", info }))
         setActive(info.id)
-        if (options?.focus) setFocusRequest(info.id)
+        if (input?.focus) setFocusRequest(info.id)
       })
     },
     requestFocus: (id) => setFocusRequest(id ?? active()),
     cancelFocus: () => setFocusRequest(undefined),
     applyEvent(event) {
       if (event.type === "pty.exited" || event.type === "pty.deleted") return remove(event.id)
+      if (event.info.status === "exited") return remove(event.info.id)
       setPtys((list) => foldPtyEvent(list, event))
     },
-    connect: (id, options) => openPtyStream(endpoint, id, { ...options, cursor: 0 }),
-    resize: async (id, cols, rows) => {
-      await client.update(id, { size: { cols, rows } })
+    view(id) {
+      const existing = lives.get(id)
+      if (existing) return existing.view
+      let stream: PtyStream | undefined
+      const view = createTerminalView({
+        onInput: (data) => stream?.send(data),
+        onSize: (cols, rows) => void client.update(id, { size: { cols, rows } }).catch(() => {}),
+        openLink: options.openLink,
+        passthrough: (event) => matchKeybind(toggle, event),
+      })
+      stream = openPtyStream(options.endpoint, id, {
+        onData: (data) => view.write(data),
+        onConnect: () => {
+          const pty = ptys().find((item) => item.id === id)
+          if (pty) recovered.delete(recoveryKey(pty))
+        },
+        onFail: () => recover(id),
+      })
+      lives.set(id, { view, stream })
+      return view
+    },
+    dispose() {
+      for (const id of [...lives.keys()]) release(id)
     },
   }
 }
 
-const TerminalContext = createContext<TerminalSessions>()
-
-/** 每个工作区(服务器 + 目录)一份;切换工作区时外壳按工作区键重建。 */
-export function TerminalChannelProvider(props: ParentProps<{ endpoint: PtyEndpoint }>) {
-  return <TerminalContext.Provider value={createTerminalSessions(props.endpoint)}>{props.children}</TerminalContext.Provider>
+/** 引擎输出组件:把该 PTY 的常驻视图搬进自己的容器;卸载只搬走,不销毁。 */
+export function createEngineOutput(sessions: TerminalSessions): Component<{ instanceID: string }> {
+  return (props) => {
+    let host: HTMLDivElement | undefined
+    onMount(() => {
+      createEffect(() => {
+        if (!host || !sessions.all().some((pty) => pty.id === props.instanceID)) return
+        const view = sessions.view(props.instanceID)
+        host.replaceChildren(view.element)
+        view.fit()
+        if (sessions.focusRequest() !== props.instanceID) return
+        void view.ready.then(() => {
+          view.focus()
+          sessions.cancelFocus()
+        })
+      })
+    })
+    onCleanup(() => host?.replaceChildren())
+    return <div ref={host} class="a-term-host" data-prevent-autofocus />
+  }
 }
 
-export function useTerminalSessions(): TerminalSessions {
-  const sessions = useContext(TerminalContext)
-  if (!sessions) throw new Error("useTerminalSessions must be used within TerminalChannelProvider")
-  return sessions
+const TerminalContext = createContext<TerminalEngineHandle>()
+
+/** 每个工作区(服务器 + 目录)一份;切换工作区时外壳按工作区键重建,旧的随之释放。 */
+export function TerminalChannelProvider(props: ParentProps<TerminalSessionsOptions>) {
+  const sessions = createTerminalSessions(props)
+  onCleanup(() => sessions.dispose())
+  const handle: TerminalEngineHandle = { surface: sessions, EngineOutput: createEngineOutput(sessions) }
+  return <TerminalContext.Provider value={handle}>{props.children}</TerminalContext.Provider>
+}
+
+/** 引擎句柄(面板消费的 surface + 输出组件)。 */
+export function useTerminalEngineHandle(): TerminalEngineHandle {
+  const handle = useContext(TerminalContext)
+  if (!handle) throw new Error("useTerminalEngineHandle must be used within TerminalChannelProvider")
+  return handle
+}
+
+/** 给某会话铸一份带三元身份的终端 channel(右栏终端面板的消费合同);身份缺席即缺席。 */
+export function useTerminalEngineChannel(identity: CodePuppySessionIdentity | undefined, labels: TerminalTabLabels): CodePuppyTerminalEngineChannel | undefined {
+  return mintTerminalEngineChannel({ engine: useTerminalEngineHandle(), identity, labels })
 }

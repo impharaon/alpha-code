@@ -143,7 +143,7 @@ describe("REQ-136 wiring: only catalog MCP may submit Current project", () => {
     expect(hook).not.toContain(".dispose(")
     expect(hook).toContain("extIpc.reloadRequest({ scope, items, reason")
     expect(hook).toContain('loadInstalls(target.target.scope === "project" ? target.target.projectDir : undefined)')
-    expect(hook).toContain('if (type === "server.instance.disposed") {')
+    expect(hook).toContain('if (event.type === "server.instance.disposed") {')
     const onAdd = source.slice(source.indexOf("const onAdd = async"), source.indexOf("const closePackageAuthz ="))
     expect(onAdd.indexOf('if (scope === "project" && e.type !== "mcp")')).toBeLessThan(
       onAdd.indexOf('if (e.type === "mcp")'),

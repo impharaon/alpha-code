@@ -50,7 +50,6 @@ const EXTERNALIZED_SURFACES = [
   "codepuppy-ui/mcp/mcp-app-rail.tsx",
   "codepuppy-ui/model-picker-add.tsx",
   "codepuppy-ui/model-picker-core.ts",
-  "codepuppy-ui/session-rail/artifacts/artifacts-panel-view.tsx",
   "codepuppy-ui/session-rail/files/files-view.tsx",
   "codepuppy-ui/session-rail/review/review-panel-view.tsx",
   "codepuppy-ui/session-rail/terminal/terminal-rail-panel.tsx",
@@ -58,12 +57,12 @@ const EXTERNALIZED_SURFACES = [
   "codepuppy-ui/session-workspace/codepuppy-session-workspace.tsx",
   "codepuppy-ui/session-workspace/session-composer-dock.tsx",
   "codepuppy-ui/settings-tools.tsx",
-  "codepuppy-ui/settings.tsx",
   "codepuppy-ui/surface-boundary.tsx",
   "codepuppy-ui/workspace-chip.tsx",
   "dev/surface-map-inspector.tsx",
   "index.tsx",
-  "sidebar/codepuppy-sidebar.tsx",
+  "shell/chat-sidebar.tsx",
+  "shell/rail-menu.tsx",
 ] as const
 
 const localeDictionaries = { ar, br, bs, da, de, en, es, fr, ja, ko, no, pl, ru, uk, zh, zht }

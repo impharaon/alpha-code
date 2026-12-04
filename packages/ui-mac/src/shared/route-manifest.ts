@@ -213,8 +213,8 @@ export const DEEP_LINK_SCHEMES = ROUTE_MANIFEST.deepLinks.schemes.map((scheme) =
 
 /**
  * The single event name Code Puppy's shell uses to hand a decoded deep link to the renderer.
- * The upstream layout listens for this name; `route-upstream-shape.test.ts` anchors its copy
- * against this constant so the two cannot drift silently.
+ * The renderer's deep-link consumer (`renderer/deep-link-bridge.ts`) imports this constant, so
+ * there is no second copy to drift.
  */
 export const DEEP_LINK_EVENT = "opencode:deep-link"
 
@@ -451,8 +451,8 @@ export function decodeDeepLink(input: string): DeepLinkDelivery | undefined {
 
 /**
  * The `/literal/:param` template a manifest entry declares (system surfaces have none).
- * `route-upstream-shape.test.ts` compares this set against the upstream Route tree, so an
- * upstream path-shape change fails loudly instead of drifting into a second route truth.
+ * Since #1911 the shell has no Route tree of its own: it resolves every path through this
+ * manifest (`renderer/shell/routes.ts`), so the manifest is the only route truth.
  */
 export function manifestPathTemplate(entry: { location: RouteManifestEntry["location"] }): string | undefined {
   if (entry.location.kind !== "path") return undefined

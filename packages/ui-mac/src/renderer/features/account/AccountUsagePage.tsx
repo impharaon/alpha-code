@@ -15,6 +15,7 @@ import {
   type AsyncState,
   type DataColumn,
 } from "../../design-system"
+import { subscribeAuthState } from "../../auth-recovery"
 import { accountIdentity, accountService, type AccountResult, type AccountSummary, type AccountTransaction, type AuthState } from "../../services/account"
 import { LEDGER_KIND, compactTokens, ledgerAmount, ledgerTime, resetText, yuan } from "./account-format"
 
@@ -35,8 +36,8 @@ function asState<T>(result: AccountResult<T> | undefined, loading: boolean, retr
 export function AccountUsagePage(props: { now?: () => number }) {
   const now = () => (props.now ?? Date.now)()
   const [auth, setAuth] = createSignal<AuthState | undefined>()
-  void accountIdentity.state().then(setAuth)
-  onCleanup(accountIdentity.subscribe(setAuth))
+  // 登录现值只经 auth-recovery 的唯一订阅入口(含首值送达与有界自探),不另接桥。
+  onCleanup(subscribeAuthState(setAuth))
   const [summary, { refetch: refetchSummary }] = createResource(() => accountService.summary())
   const [daily, { refetch: refetchDaily }] = createResource(() => accountService.dailyUsage(7))
   const [ledger, { refetch: refetchLedger }] = createResource(() => accountService.transactions(50))

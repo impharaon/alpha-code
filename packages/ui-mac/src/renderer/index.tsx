@@ -9,7 +9,7 @@ import { useNavigate, useLocation } from "@solidjs/router"
 import { createEffect, createMemo, createResource, createSignal, lazy, Match, on, onCleanup, onMount, Show, Switch, untrack, type Accessor } from "solid-js"
 import { render } from "solid-js/web"
 import pkg from "../../package.json"
-import { DEEP_LINK_EVENT, hrefFor, type DeepLinkBatch, type DeepLinkDelivery, type Route } from "../shared/route-manifest"
+import { hrefFor, type DeepLinkBatch, type DeepLinkDelivery, type Route } from "../shared/route-manifest"
 import type { ServerConnection as Conn } from "../shared/engine-types"
 import type { EngineInternalDirectories } from "../shared/engine-types"
 import { desktopOS } from "./desktop-os"
@@ -30,7 +30,7 @@ import { SessionInfo } from "./features/memory"
 import { restoredHistory, rememberRoute } from "./reload-place"
 import { MemoryRouter, type MemoryRouterProps } from "@solidjs/router"
 import { createComponent, mergeProps } from "solid-js"
-import { createDeepLinkPublisher } from "./deep-link-bridge"
+import { createDeepLinkConsumer, createDeepLinkPublisher, deepLinkEvent, makeEventListener } from "./deep-link-bridge"
 import { CODEPUPPY_THEME, CODEPUPPY_THEME_ID } from "./theme-codepuppy"
 import { Splash } from "./logo-codepuppy"
 import { markStartupTimeline } from "./startup-timeline"
@@ -328,21 +328,27 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
     }),
   )
 
-  // 深链:排空窗口缓冲,导航到最后一条(其余被它覆盖,与旧入口同一口径)。
-  const drainDeepLinks = () => {
-    const buffer = window as Window & { __codepuppyDeepLinks?: DeepLinkDelivery[] }
-    const links = buffer.__codepuppyDeepLinks ?? []
-    buffer.__codepuppyDeepLinks = []
-    const last = links.at(-1)
-    if (!last) return
+  // 深链(deep-link-bridge.ts):排空窗口缓冲,按序派发;目标就是清单解码出的 href,这里不拼路由。
+  // 深链只消费工作区登记,不登记(P-15):打开项目 = 在那个目录开新对话草稿。提示词随 href 的 `?prompt=` 到达新对话页。
+  const openDeepLinkProject = (directory: string, go: boolean) => go && newChat(directory)
+  const navigateToDeepLink = (href: string) => {
     setShellMode("chat")
-    navigate(last.href)
+    navigate(href)
   }
-  onMount(() => {
-    drainDeepLinks()
-    window.addEventListener(DEEP_LINK_EVENT, drainDeepLinks)
-    onCleanup(() => window.removeEventListener(DEEP_LINK_EVENT, drainDeepLinks))
+  const seedDeepLinkPrompt = () => {}
+  const consumeDeepLinks = createDeepLinkConsumer({
+    enabled: () => serverKey() === LOCAL_SERVER_KEY,
+    buffer: () => window,
+    openProject: openDeepLinkProject,
+    navigate: navigateToDeepLink,
+    handoff: seedDeepLinkPrompt,
   })
+  onMount(() => {
+    makeEventListener(window, deepLinkEvent, consumeDeepLinks)
+    consumeDeepLinks()
+  })
+  // 本地引擎晚于窗口就绪:投递留在缓冲里,引擎一到再唤醒一次。
+  createEffect(on(serverKey, () => consumeDeepLinks(), { defer: true }))
 
   // ⌘K 文件结果:在那个目录的会话预览里打开(预览 store 属于会话工作区,外壳只投递)。
   const findFiles = async (directory: string, query: string, signal: AbortSignal) => {

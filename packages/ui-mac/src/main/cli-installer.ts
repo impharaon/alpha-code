@@ -3,11 +3,12 @@
 // 本版本的引擎嵌在 app 里(ADR-047 决策 3),没有单独的命令行二进制;runAsNode fuse 关着,app 本身也不能当 Node 跑。所以「命令行工具」
 // 能诚实给出的就是一个打开 Code Puppy 的命令:`~/.local/bin/codepuppy`(用户可写,不要 sudo)。
 //   codepuppy           打开 Code Puppy
-//   codepuppy <目录>    在 Code Puppy 里打开这个目录(既有的 opencode://open-project 深链,经 deep-link 队列,与系统打开深链同一条路)
+//   codepuppy <目录>    在 Code Puppy 里打开这个目录(既有的打开项目深链,经 deep-link 队列,与系统打开深链同一条路)
 // 只装在 macOS 安装版上:开发版的可执行文件是裸 electron,装上也打不开 app。已存在但不是本程序写的文件一律不覆盖。
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import { deepLinkFor } from "../shared/route-manifest"
 
 export const CLI_COMMAND = "codepuppy"
 const MARKER = "# codepuppy-cli launcher v1"
@@ -27,6 +28,15 @@ export function appBundleOf(executable: string): string | undefined {
 
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`
 
+/** 打开项目深链里目录参数之前的部分,取自路由清单(深链的 scheme 与查询形状只有清单一份)。 */
+function openProjectLinkPrefix(): string {
+  const sample = "/codepuppy-cli-dir"
+  const link = deepLinkFor.openProject(sample)
+  const encoded = encodeURIComponent(sample)
+  if (!link.endsWith(encoded)) throw new Error(`open-project deep link no longer ends with its directory: ${link}`)
+  return link.slice(0, -encoded.length)
+}
+
 /** 启动脚本正文。目录逐字节转成 %XX(decodeURIComponent 能还原任意字节),不依赖 shell 的 locale。 */
 export function launcherScript(bundle: string): string {
   return [
@@ -36,7 +46,7 @@ export function launcherScript(bundle: string): string {
     'if [ "$#" -eq 0 ]; then exec /usr/bin/open -a "$APP"; fi',
     'DIR=$(cd -- "$1" 2>/dev/null && pwd -P) || { echo "codepuppy: not a directory: $1" >&2; exit 1; }',
     "ENCODED=$(printf '%s' \"$DIR\" | /usr/bin/od -An -v -tx1 | /usr/bin/tr -d ' \\n' | /usr/bin/sed 's/../%&/g')",
-    'exec /usr/bin/open -a "$APP" "opencode://open-project?directory=$ENCODED"',
+    `exec /usr/bin/open -a "$APP" "${openProjectLinkPrefix()}$ENCODED"`,
     "",
   ].join("\n")
 }

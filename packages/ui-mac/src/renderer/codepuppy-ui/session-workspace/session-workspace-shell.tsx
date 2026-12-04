@@ -25,6 +25,8 @@ import { acceptedEngineChannel, type CodePuppyTerminalEngineChannel } from "../s
 import { McpAppRail } from "../mcp/mcp-app-rail"
 import { createMcpAppView } from "../mcp/mcp-app-view"
 import { TerminalRailPanel } from "../session-rail/terminal/terminal-rail-panel"
+import { createPreviewStore, SessionRightRail, type PreviewStore, type RailTab } from "../../features/preview"
+import type { FileNode } from "../../../shared/engine-types"
 import { terminalRailAnyRunning } from "../session-rail/terminal/terminal-rail-state"
 import {
   clampRailWidth,
@@ -617,6 +619,76 @@ function RightRail(props: {
   )
 }
 
+/** 会话右栏的文件页签取数(工作区目录树、产物归属的父会话)。 */
+export type SessionRailFilesSource = {
+  listDir: (directory: string, sub: string) => Promise<FileNode[]>
+  parentOf?: (sessionID: string) => Promise<string | null | undefined>
+}
+
+const PREVIEW_TAB: Record<Exclude<SessionRailPanel, "artifacts">, RailTab> = { review: "review", files: "files", terminal: "terminal" }
+
+/**
+ * ADR-058 决定 1:会话右栏 = 常驻「审查 | 文件 | 终端」+ 唯一动态「预览」(features/preview 的 SessionRightRail)。
+ * 宽度、拖拽与开合沿用 createRightRail 的状态;页签由预览 store 持有,两边互相跟随。
+ */
+function SessionPreviewRail(props: {
+  state: RightRailState
+  preview: PreviewStore
+  live: CodePuppySessionLiveContext
+  files?: SessionRailFilesSource
+}) {
+  const state = props.state
+  const rail = state.rail
+  createEffect(() => {
+    const kind = state.panel()
+    if (kind && kind !== "artifacts") untrack(() => props.preview.tab() !== PREVIEW_TAB[kind] && props.preview.selectTab(PREVIEW_TAB[kind]))
+  })
+  createEffect(() => {
+    const tab = props.preview.tab()
+    if (tab !== "preview" && untrack(state.panel) !== tab) untrack(() => state.openPanel(tab))
+  })
+  return (
+    <Show when={state.panel() && props.live.current()?.identity} keyed>
+      {(identity) => (
+        <aside
+          id="codepuppy-session-rail-host"
+          class="a-swk-rail-host"
+          data-codepuppy-session-rail-host
+          data-codepuppy-session-rail-panel={state.panel()}
+          aria-label={t("codepuppy.session.railHost")}
+          style={{ width: `${state.railWidth()}px` }}
+          ref={(element) => onMount(() => state.measureWorkspace(element.parentElement))}
+        >
+          <div
+            class="a-swk-rail-grip"
+            classList={{ "a-swk-rail-grip--active": state.resizing() }}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t("codepuppy.session.railResize")}
+            aria-valuemin={RAIL_MIN_WIDTH}
+            aria-valuemax={state.railMax()}
+            aria-valuenow={state.railWidth()}
+            tabIndex={0}
+            onPointerDown={state.startResize}
+            onKeyDown={state.onGripKey}
+          />
+          <SessionRightRail
+            store={props.preview}
+            review={() => <CodePuppyBoundary name="SessionPanelReview">{state.rendererFor("review")?.(rail)}</CodePuppyBoundary>}
+            terminal={() => <CodePuppyBoundary name="SessionPanelTerminal">{state.rendererFor("terminal")?.(rail)}</CodePuppyBoundary>}
+            files={{
+              workspace: { serverKey: identity.serverKey, directory: identity.directory },
+              sessionID: identity.sessionID,
+              listDir: (sub) => props.files?.listDir(identity.directory, sub) ?? Promise.resolve([]),
+              parentOf: props.files?.parentOf,
+            }}
+          />
+        </aside>
+      )}
+    </Show>
+  )
+}
+
 /**
  * 首页右栏:只有「文件」「终端」两页,复用会话页同一套页签条、文件视图与终端视图
  * (审查与产物只在对话里出现)。开合读全应用唯一的 right-panel-state。
@@ -639,6 +711,10 @@ export function SessionWorkspaceShell(props: {
   composer?: () => JSX.Element
   panels?: SessionRailPanelRenderers
   railMeta?: SessionRailMeta
+  /** 右栏文件页签取数;缺席 = 文件树为空。 */
+  files?: SessionRailFilesSource
+  /** 唯一预览 store(会话页持有,时间线正文的岛展开与时间戳跳转也用它);缺席 = 自建一份。 */
+  preview?: PreviewStore
   /** 真引擎 channel(#554 适配器投影;缺席 = 终端面板 fail-closed 空态)。 */
   terminalChannel?: Accessor<CodePuppyTerminalEngineChannel | undefined>
   /** REQ-159 `#1322`:这一代引擎装上了进程围栏(引擎自报,宿主经 sandbox-state 投影);缺席 = 终端面不告知。 */
@@ -650,7 +726,33 @@ export function SessionWorkspaceShell(props: {
   turnWait?: Accessor<TimelineTurnWait | undefined>
 }) {
   const right = createRightRail(mergeProps(props, { kinds: RAIL_PANELS }))
-  const rail = right.rail
+  const preview = props.preview ?? createPreviewStore()
+  const workspaceOf = () => {
+    const identity = props.live.current()?.identity
+    return identity ? { serverKey: identity.serverKey, directory: identity.directory } : undefined
+  }
+  // 时间线的联动全部落到唯一预览位:产物与文件在预览页签打开,改动跳审查页签。
+  const rail: SessionRailApi = {
+    ...right.rail,
+    jumpToReview: (file) => {
+      right.rail.jumpToReview(file)
+      preview.selectTab("review")
+    },
+    focusArtifact: (artifactId, runId) => {
+      const workspace = workspaceOf()
+      if (!workspace) return
+      if (runId) preview.open({ kind: "RunArtifact", workspace, runId, artifactId })
+      else preview.selectTab("files")
+      right.openPanel(right.panel() && right.panel() !== "artifacts" ? right.panel()! : "files")
+    },
+    openFileViewer: (file) => {
+      const workspace = workspaceOf()
+      if (!workspace) return
+      if (typeof file === "string") preview.open({ kind: "WorkspaceFile", workspace, relPath: file })
+      else preview.selectTab("files")
+      right.openPanel(right.panel() && right.panel() !== "artifacts" ? right.panel()! : "files")
+    },
+  }
   // An open MCP App view for this session takes the right-rail slot; the rail's panels stay mounted underneath.
   const mcpView = createMcpAppView(() => props.live.current()?.identity.sessionID)
   const mcpViewId = createMemo(() => mcpView()?.viewId)
@@ -700,7 +802,7 @@ export function SessionWorkspaceShell(props: {
         )}
       </Show>
       <div style={{ display: mcpViewId() === undefined ? "contents" : "none" }}>
-        <RightRail state={right} reviewCount={reviewCount} terminalRunning={terminalRunning} />
+        <SessionPreviewRail state={right} preview={preview} live={props.live} files={props.files} />
       </div>
     </div>
   )

@@ -738,6 +738,7 @@ function MarkdownRow(props: { row: Extract<TimelineRow, { kind: "markdown" }> })
         <TimelineMarkdown
           text={props.row.part.text ?? ""}
           cacheKey={props.row.part.id}
+          messageID={props.row.part.messageID}
           streaming={props.row.streaming}
         />
       </Show>

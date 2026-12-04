@@ -8,9 +8,8 @@ import { t } from "../../i18n"
 import type { CodePuppyProjectsApi } from "../../sidebar/use-projects"
 import { abortUserTurn } from "./user-stopped-turns"
 import { pushToast } from "../Toast"
-import { SessionRailArtifacts } from "../session-rail/artifacts/session-rail-artifacts"
-import { localArtifactsRevision, type SessionMessageWithParts } from "../session-rail/artifacts/local-artifacts"
-import { SessionRailFiles } from "../session-rail/files/session-rail-files"
+import { createPreviewStore } from "../../features/preview"
+import { TimelineRichProvider } from "../session-timeline/timeline-markdown"
 import { reviewChangeCount } from "../session-rail/review/review-core"
 import { turnDiffsOf } from "../session-rail/review/review-turn-diffs"
 import { SessionRailReviewPanel } from "../session-rail/review/review-panel"
@@ -126,16 +125,8 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
   const sessionParentOf = (sessionID: string) => client().session.get(sessionID).then((session) => session.parentID ?? null)
   // DESIGN-local-session-artifacts §4.3:产物面板的本机产物读引擎持久化的整条会话(v1 `session.messages` 不带 limit,适配器升序拉全);
   // 同步 store(只有分页窗口)只用来触发重读 —— 写成事实的修订串变了,面板就重读全量。
-  const sessionMessagesOf = (sessionID: string) =>
-    client().session.messages(sessionID).then((result) => result.messages as readonly SessionMessageWithParts[])
-  const localRevision = createMemo(() => {
-    const identity = current()?.identity
-    if (!identity) return ""
-    return localArtifactsRevision(identity.directory, identity.sessionID, (sessionID) => {
-      const data = sessionState(sessionID)
-      return (data?.message[sessionID] ?? []).map((info) => ({ info, parts: data?.part[info.id] ?? [] }))
-    })
-  })
+  // ADR-058 决定 1:右栏唯一预览;时间线正文的岛展开、[mm:ss] 跳转与右栏共用这一份。
+  const preview = createPreviewStore()
   // #554:真引擎 channel(I8 三元身份铸造)。TerminalProvider 随上游 SessionProviders 包住
   // 本叶,适配器可直接消费;引擎或会话身份缺席时为 undefined,面板 fail-closed 空态。
   const terminalChannel = useCodePuppyTerminalEngineChannel(current)
@@ -175,7 +166,16 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
       <SessionLiveProvider value={live}>
         <SessionWorkspaceShell
           live={live}
-          timeline={(rail) => (<>
+          timeline={(rail) => (<TimelineRichProvider
+            value={{
+              owner: (messageID) => {
+                const identity = current()?.identity
+                return identity ? { workspace: { serverKey: identity.serverKey, directory: identity.directory }, sessionID: identity.sessionID, messageID } : undefined
+              },
+              onExpand: (snapshot) => preview.open(snapshot),
+              onSeekMedia: preview.seekMedia,
+            }}
+          >
             <RuntimeQuarantineBanner directory={current()?.identity.directory} />
             <CodePuppySessionTimeline
               rail={rail}
@@ -187,7 +187,7 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
               onNewSession={() => command.trigger("session.new")}
               chooseModel={composerModelPicker.current}
             />
-          </>)}
+          </TimelineRichProvider>)}
           composer={() => (
             <SessionComposerDock
               live={live}
@@ -200,17 +200,11 @@ export function CodePuppySessionWorkspace(props: { projects: CodePuppyProjectsAp
           )}
           panels={{
             review: (rail) => <SessionRailReviewPanel live={live} rail={rail} />,
-            files: (rail) => <SessionRailFiles live={live} rail={rail} />,
-            artifacts: (rail) => (
-              <SessionRailArtifacts
-                live={live}
-                rail={rail}
-                parentOf={sessionParentOf}
-                messagesOf={sessionMessagesOf}
-                localRevision={localRevision}
-              />
-            ),
+            // 文件页签的内容在 SessionRightRail 里(目录树 + 本次产出);这里只登记它可用。
+            files: () => null,
           }}
+          preview={preview}
+          files={{ listDir: (directory, sub) => client().file.list(directory, sub), parentOf: sessionParentOf }}
           railMeta={{ reviewCount }}
           terminalChannel={terminalChannel}
           sandbox={sandboxApplied}

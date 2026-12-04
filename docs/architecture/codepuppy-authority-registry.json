@@ -2919,7 +2919,7 @@
       "takeovers": [],
       "mechanism": {
         "file": "packages/ext/src/plugin-package-invocation.ts",
-        "ladder": "L0: AgentEditor.default in the ext setup agent transform (not the post-activation tail), the existing awaited context and prompt hooks (the prompt hook pins each session's first default) and the existing new-session selection (engine adapter routes.ts selectAgent), which returns to that pin. No engine takeover."
+        "ladder": "L0: AgentEditor.default in the ext setup agent transform (not the post-activation tail), the existing awaited context and prompt hooks (the prompt hook pins each session's first default) and the existing new-session selection (renderer services/engine-client.ts selectAgent), which returns to that pin. No engine takeover."
       },
       "tests": [
         {
@@ -2927,7 +2927,7 @@
           "name": "a package default agent leads new sessions until the user chooses or the package closes"
         },
         {
-          "file": "packages/ui-mac/src/engine-adapter/default-agent.fast.test.ts",
+          "file": "packages/ui-mac/src/renderer/services/engine-sync.test.ts",
           "name": "a session keeps the default it started with when a later default appears"
         }
       ]
@@ -2966,17 +2966,17 @@
         "packages/core/src/mcp/index.ts"
       ],
       "mechanism": {
-        "file": "packages/ui-mac/src/engine-adapter/opencode2/v1-shapes.ts",
-        "ladder": "L6 adapter projection and routes (codepuppy.elicitation.*) + L3 (client.ts preserves pattern through the SDK custom-handler schema; index.ts carries it into Form and maps a reasoned cancel to decline)"
+        "file": "packages/ui-mac/src/renderer/services/engine-mcp-signin.ts",
+        "ladder": "renderer native client projection (form.* with metadata.kind mcp-elicitation) and replies + L3 (client.ts preserves pattern through the SDK custom-handler schema; index.ts carries it into Form and maps a reasoned cancel to decline)"
       },
       "tests": [
         {
-          "file": "packages/ui-mac/src/engine-adapter/event-projection.test.ts",
-          "name": "form.created(表单与网址两种)⇒ codepuppy.elicitation.asked;结束的表单 ⇒ codepuppy.elicitation.settled"
+          "file": "packages/ui-mac/src/renderer/services/engine-sync.test.ts",
+          "name": "questions and MCP elicitations project from forms and reply on the right route"
         },
         {
-          "file": "packages/ui-mac/src/engine-adapter/event-projection.test.ts",
-          "name": "回复:accept 带答案、decline 带理由取消、cancel 不带理由取消;不归会话的按目录找"
+          "file": "packages/ui-mac/src/renderer/services/engine-sync.test.ts",
+          "name": "MCP elicitation replies: accept carries the answer, a plain cancel carries no reason"
         },
         {
           "file": "packages/core/test/codepuppy-mcp-runtime.test.ts",

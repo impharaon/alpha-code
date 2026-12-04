@@ -5,7 +5,8 @@
 // (head/body/dispatch —— 渲染层逐字显示的东西)上,不断言内部纯函数。
 // 锚点一律独立字面量,不 import 被测对象的常量(自指等价链禁忌)。
 import { describe, expect, test } from "bun:test"
-import type { Part, ToolDisplaySnapshotV1, ToolPart, ToolState } from "@opencode-ai/sdk/v2/client"
+import type { Part, ToolPart, ToolState } from "../../../../shared/engine-types"
+import type { ToolDisplaySnapshotV1 } from "@opencode/schema/tool-identity"
 import {
   bashDescriptionOf,
   contextRowOf,

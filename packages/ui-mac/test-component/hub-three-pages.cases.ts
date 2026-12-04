@@ -25,7 +25,7 @@ import { evaluatePackageForHost, packageActionForReason } from "../src/main/pack
 import type { CatalogPackageViewV1 } from "../src/shared/catalog-package-view"
 import type { InstalledPackageV1 } from "../src/preload/types"
 import { dict as zh } from "../src/renderer/i18n/zh"
-import { v1McpStatus } from "../src/engine-adapter/opencode2/v1-shapes"
+import { mcpStatus } from "../src/renderer/services/engine-mcp-signin"
 
 GlobalRegistrator.register()
 const solid = await import("solid-js/dist/solid.js")
@@ -856,12 +856,12 @@ test("enabled package missing its token shows the prerequisite even while its co
 
 // `#1724`(编排器裁决,BR-04 显示准确状态):本地 MCP 握手失败后,hub-view 的核验一直不过 ⇒ reload-pending,包行停在
 // 「正在生效」;失败原因若露出,也是引擎原文英文。失败要压过「待重载」,说的是本地化的短原因;原文留在开发者详情。
-// 引擎状态按真实形状经 engine-adapter 的 v1McpStatus(去掉 `[codepuppy:<码>]` 前缀、码进 `code`)。
+// 引擎状态按真实形状经 engine-adapter 的 mcpStatus(去掉 `[codepuppy:<码>]` 前缀、码进 `code`)。
 test("enabled package whose local connector failed to start shows a localized failure instead of applying forever", async () => {
   reset()
   const entry = await realInstalledPackage(0)
   packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: true }]
-  mcpStates.github = v1McpStatus({ status: "failed", error: "[codepuppy:handshake_timeout] Request timed out (handshake_timeout)" }) as typeof mcpStates.github
+  mcpStates.github = mcpStatus({ status: "failed", error: "[codepuppy:handshake_timeout] Request timed out (handshake_timeout)" }) as typeof mcpStates.github
   hubRows = [hubRow(entry.entries[0]!.id, "github", "mcp", "reload-pending", "not-loaded"), hubRow(entry.id, "github", "package", "reload-pending", "not-loaded")]
   mount()
   await waitFor(() => expect(q('[data-installed-package] .codepuppy-ext-kit-desc[data-err]')?.textContent).toBe("启动超时"))
@@ -873,7 +873,7 @@ test("enabled package whose local connector failed to start shows a localized fa
 test("catalog connector row with a start failure shows the localized short reason, never the engine's English text", async () => {
   reset()
   receipts = [receipt("mcp:markitdown", "markitdown", "mcp")]
-  mcpStates.markitdown = v1McpStatus({ status: "failed", error: "[codepuppy:spawn_failed] Connection closed: MCP server process exited with code 3 (spawn_failed)" }) as typeof mcpStates.markitdown
+  mcpStates.markitdown = mcpStatus({ status: "failed", error: "[codepuppy:spawn_failed] Connection closed: MCP server process exited with code 3 (spawn_failed)" }) as typeof mcpStates.markitdown
   hubRows = [hubRow("mcp:markitdown", "markitdown", "mcp", "reload-pending", "not-loaded")]
   mount()
   await waitFor(() => expect(q("[data-installed-row='mcp:markitdown'] .codepuppy-ext-kit-desc[data-err]")?.textContent).toBe("未能启动"))

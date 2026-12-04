@@ -19,7 +19,7 @@ import {
   writeWorkspaceTruth,
 } from "./process-fence-workspaces"
 import { environmentMutableRoot } from "./codepuppy-environment"
-import { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY } from "./tabs-preclean"
+import { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY } from "./process-fence-profile"
 import { createDeepLinkQueue } from "./deep-link-queue"
 import { relativeImportClosure } from "./process-fence-write-sites"
 

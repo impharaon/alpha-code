@@ -77,9 +77,8 @@ import { forwardInitializationFailure, initializationSettled } from "./initializ
 import { exportDebugLogs, initCrashReporter, initLogging, serverLogRoots, startNetLog, write as writeLog } from "./logging"
 import { getStore } from "./store"
 import { CLOUD_AWAITING_ADMISSION_KEY, CLOUD_PENDING_RUNS_KEY } from "./store-keys"
-import { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, runTabsPreclean } from "./tabs-preclean"
 import { bootFenceWorkspaceTruth } from "./process-fence-workspaces"
-import { checkSessionExistsViaFetch } from "./tabs-preclean-io"
+import { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY } from "./process-fence-profile"
 import { parseMarkdown } from "./markdown"
 import { createDbMenuActions, runDbPreflightBoot } from "./db-safety-boot"
 import { createDataClearAction } from "./data-clear-boot"
@@ -665,18 +664,8 @@ const main = Effect.gen(function* () {
   // proxy URL it derives reflects discovery/pin, not just the hardcoded default. See codepuppy-endpoints.ts.
   initEndpoints(app.getPath("userData"), reportContractFailure, (line) => logger.log(line))
   let serverReady = Deferred.makeUnsafe<EngineConnection, unknown>()
-  // REQ-014:冷启动 tabs 毒键预清 —— tier-1 格式级同步执行(此刻窗口未建,写回零竞态);tier-2 存在性
-  // 校验等 serverReady(时限 fail-open)。renderer 对 tabs 两键的首读经 store-get gate 等 done(ipc.ts),
-  // 故窗口照常先开(A1 window-first),只有 tabs 路由恢复数据最多晚数秒。
-  const tabsPreclean = runTabsPreclean({
-    getValue: (key) => getStore(GLOBAL_RENDERER_STORE).get(key),
-    setValue: (key, value) => getStore(GLOBAL_RENDERER_STORE).set(key, value),
-    log: (line) => logger.log(line),
-    awaitServer: () => Effect.runPromise(Deferred.await(serverReady)).catch(() => null),
-    checkSession: checkSessionExistsViaFetch,
-  })
   // `#1394`(REQ-159 `#1390` 第二步):围栏工作区清单的真源 —— 首次启动从 store 播种一次,之后只经 store-set IPC 更新
-  // (process-fence-workspaces.ts 文件头)。位置必须在 tier-1 预清**之后**(播种读的是预清后的 store)、IPC 注册与首次 fork
+  // (process-fence-workspaces.ts 文件头)。位置必须在 IPC 注册与首次 fork
   // **之前**(计划器读的是这里播好 / 装好的文件;IPC 一来就要有 tracker 接)。store 读挂不炸 boot:按空 store 处理并出声。
   const fenceWorkspaces = bootFenceWorkspaceTruth({
     truthPath: layoutPaths(app.getPath("userData")).workspaces,
@@ -967,7 +956,6 @@ const main = Effect.gen(function* () {
     },
     directoryWrites,
     isAppRenderer,
-    tabsPrecleanDone: tabsPreclean.done,
     fenceWorkspaces,
     killSidecar: () => killSidecar(),
     sidecarGenerationState: () => sidecarGeneration.get(),
@@ -1218,7 +1206,7 @@ const main = Effect.gen(function* () {
     // R2 Major:catalog 就绪是 per-directory 的(core/location.ts boundNode 按目录懒引导),
     // 固定探 ~/Alpha(空目录、全场最快收敛)= 票面自己的复现场景(多 tab + 大仓)下几秒
     // confirmed 永久解除、大仓 224s 0 模型一次都不裁决。探针目录 = 用户首屏实际目录:
-    // renderer 的 tab 状态经 store-set IPC 落在 main 自己的 store(与 tabs-preclean 同契约面),
+    // renderer 的 tab 状态经 store-set IPC 落在 main 自己的 store(process-fence-profile 的同一组键),
     // 每代武装时解析一次(一窗一目录,窗口内不换靶 —— 换靶会把不同目录的 404 记进同一本账)。
     // 解析不出 / 目录已不在盘上(陈旧 tab)→ 回退默认工作区(= R1 行为)。
     const userDirectory = (() => {

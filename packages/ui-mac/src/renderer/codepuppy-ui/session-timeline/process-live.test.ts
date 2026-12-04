@@ -1,6 +1,6 @@
 // `#1474`(REQ-229 AC4)进行中的工作过程:纯逻辑(实时窗口 / 步数 / 当前动作 / 已等 / 终端尾巴)。
 import { describe, expect, test } from "bun:test"
-import type { ReasoningPart, ToolPart } from "@opencode-ai/sdk/v2/client"
+import type { ReasoningPart, ToolPart } from "../../../shared/engine-types"
 import {
   liveActionOf,
   liveReasoningTitle,

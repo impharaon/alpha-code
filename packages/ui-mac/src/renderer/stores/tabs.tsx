@@ -2,7 +2,7 @@
 //
 // 取代冻结包 `context/tabs.tsx` 的数据面:页签是 `session`(某服务器上的一个会话)或 `draft`(尚未发出的新对话,
 // 带目标服务器与目录)。导航不在这里:`newDraft` 只返回新页签,由外壳决定跳转。持久化只存这份数组的 JSON
-// (宿主存储 `codepuppy.window.dat` 的 `tabs` 键),读回时逐项校验,坏项丢弃,不需要旧包的 tabs-preclean。
+// (宿主存储 `codepuppy.window.dat` 的 `tabs` 键),读回时逐项校验,坏项丢弃。
 import { createContext, createSignal, useContext, type Accessor, type ParentProps } from "solid-js"
 import type { PlatformStorage } from "../services/platform"
 

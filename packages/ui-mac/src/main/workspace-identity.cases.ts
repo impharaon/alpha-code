@@ -11,7 +11,7 @@ const cached = join(root, "cached"), newTab = join(root, "new-tab")
 const resolutions = new Map<string, number>()
 const require = createRequire(import.meta.url)
 const { bootFenceWorkspaceTruth, readWorkspaceTruthOrThrow, writeWorkspaceTruth } = await import("./process-fence-workspaces")
-const { GLOBAL_RENDERER_STORE, TABS_KEY } = await import("./tabs-preclean")
+const { GLOBAL_RENDERER_STORE, TABS_KEY } = await import("./process-fence-profile")
 const fs = { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync }
 const logs: string[] = []
 const proof: Record<string, unknown>[] = []

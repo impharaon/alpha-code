@@ -1,7 +1,7 @@
 // REQ-125 C7:dock 纯逻辑核 + 斜杠来源登记的契约。
 
 import { describe, expect, test } from "bun:test"
-import type { Message, ModelV2Info, QuestionInfo, Session, Todo } from "@opencode-ai/sdk/v2/client"
+import type { Message, ModelInfo as ModelV2Info, QuestionInfo, Session, Todo } from "../../../shared/engine-types"
 import type { ElicitationField, McpElicitationRequest } from "../../../engine-adapter/contract/elicitation"
 import { hrefFor } from "../../../shared/route-manifest"
 import { projectTimelineRows } from "../session-timeline/timeline-model"

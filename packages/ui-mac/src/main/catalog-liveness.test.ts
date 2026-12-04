@@ -222,7 +222,7 @@ describe("catalog-liveness 探针目录解析(#564 R2)", () => {
     expect(resolveCatalogProbeDirectory({ tabs, recent: JSON.stringify({ key: sessionKey }), info: noDir })).toBeUndefined()
   })
 
-  test("裸对象形态(legacy 写入)与 JSON 字符串同容忍度 —— 与 tabs-preclean 的 decodeStoreValue 同款", () => {
+  test("裸对象形态(legacy 写入)与 JSON 字符串同容忍度", () => {
     const bareTabs = [{ type: "draft", draftID: "d-obj", server: "sidecar", directory: "/Users/u/proj" }]
     const bareRecent = { key: "draft:d-obj" }
     expect(resolveCatalogProbeDirectory({ tabs: bareTabs, recent: bareRecent, info: {} })).toBe("/Users/u/proj")

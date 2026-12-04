@@ -36,7 +36,6 @@ import { videoFfprobe } from "./codepuppy-video-environment"
 import { getLogger } from "./logging"
 import { stageComposerAttachment } from "./composer-attachment-stage"
 import { getStore } from "./store"
-import { GLOBAL_RENDERER_STORE, TABS_KEY, TABS_RECENT_KEY } from "./tabs-preclean"
 import { getPinchZoomEnabled, setPinchZoomEnabled, setTitlebar, updateTitlebar } from "./windows"
 import { nativeViewCoordinator } from "./native-view-coordinator"
 import type { UpdaterController } from "./updater-controller"
@@ -84,8 +83,6 @@ type Deps = {
   setBackgroundColor: (color: string) => void
   exportDebugLogs: () => Promise<string>
   recordFatalRendererError: (error: FatalRendererError) => Promise<void> | void
-  /** REQ-014:tabs 毒键预清的完成信号;store-get 对 tabs 两键首读等它(runTabsPreclean 保证有硬时限)。 */
-  tabsPrecleanDone?: Promise<void>
   /**
    * `#1394`:围栏工作区清单真源的 tracker。renderer 经 store-set / store-delete / store-clear 写 opencode.global.dat 的三个 tab 键,
    * 是那份清单**唯一**合法的更新通路(围栏内的进程到不了 IPC;它能改的只有 store 文件,而那份不再喂给围栏)。
@@ -208,11 +205,6 @@ export function registerIpcHandlers(deps: Deps) {
   ipcMain.handle("auth-enable-proxy", () => deps.auth.enableProxy())
   ipcMain.handle("store-get", async (_event: IpcMainInvokeEvent, name: string, key: string) => {
     assertGenericStoreAccess(name, key)
-    // REQ-014:renderer 恢复 tabs 路由的首读必须拿到预清后的数据(毒键 → 上游整屏崩,alpha 无 renderer
-    // 侧恢复层)。只 gate 这两个键 —— 语言/其他键不受影响,窗口照常先开(A1 window-first 不回退)。
-    if (name === GLOBAL_RENDERER_STORE && (key === TABS_KEY || key === TABS_RECENT_KEY) && deps.tabsPrecleanDone) {
-      await deps.tabsPrecleanDone.catch(() => {})
-    }
     try {
       const store = getStore(name)
       const value = store.get(key)

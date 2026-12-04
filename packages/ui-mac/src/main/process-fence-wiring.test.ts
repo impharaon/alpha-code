@@ -88,7 +88,7 @@ const { __resetIgnoredConfigProvidersLogForTests } = await import("./server")
 const { getStore } = await import("./store")
 const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
 const { bootFenceWorkspaceTruth, fenceWorkspaceTruthPath, readWorkspaceTruth, writeWorkspaceTruth } = await import("./process-fence-workspaces")
-const { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY } = await import("./tabs-preclean")
+const { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY } = await import("./process-fence-profile")
 
 const darwin = process.platform === "darwin"
 /** 假代理提供者:不起监听,只给端口(默认接线的真监听在末尾那条用例里验)。 */

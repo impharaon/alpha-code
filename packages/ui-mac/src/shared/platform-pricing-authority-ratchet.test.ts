@@ -63,7 +63,7 @@ const packageRoot = join(import.meta.dir, "../..")
 
 /**
  * The model-catalog surface, fixed by hand. Narrow on purpose: `tier` is a perfectly ordinary word
- * elsewhere in this repo (extension curation shelves, `tabs-preclean` tier-1/tier-2, cloud
+ * elsewhere in this repo (extension curation shelves, cloud
  * execution tiers), and a repo-wide scan would drown in those and get relaxed until it means
  * nothing. Everything the platform-pricing path touches is here; a new file on that path has to be
  * added here too, which is the maintenance cost this list is paying for its precision.

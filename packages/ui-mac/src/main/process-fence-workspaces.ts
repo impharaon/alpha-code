@@ -39,12 +39,11 @@ import { writeLayerFile } from "./layer-file"
 
 import { dirname, isAbsolute, resolve } from "node:path"
 import type { AppEnvironment } from "./codepuppy-environment"
-import { checkWorkspaceDirectory, LOCAL_SIDECAR_SERVER_KEY, processFenceRulesCover, workspaceCandidatesFromStore, type WorkspaceDirectoryCheck, type WorkspaceDirectoryInput, type WorkspaceUnionSources } from "./process-fence-profile"
+import { checkWorkspaceDirectory, GLOBAL_RENDERER_STORE, LOCAL_SIDECAR_SERVER_KEY, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY, processFenceRulesCover, workspaceCandidatesFromStore, type WorkspaceDirectoryCheck, type WorkspaceDirectoryInput, type WorkspaceUnionSources } from "./process-fence-profile"
 import { codepuppyUserWorkspaceDir } from "./codepuppy-user-workspace"
 import { planWriteApproval, type WriteApprovalKind } from "./process-fence-plan"
 import type { SidecarListener } from "./server"
 import type { WorkspaceWritableChanged, WorkspaceWriteProbeFact, WorkspaceWriteProbeRequest, WorkspaceWriteProbeResult } from "./workspace-write-probe"
-import { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY } from "./tabs-preclean"
 
 export const FENCE_WORKSPACES_DIRNAME = "fence-workspaces"
 export const FENCE_WORKSPACE_TRUTH_VERSION = 1

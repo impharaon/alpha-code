@@ -46,8 +46,7 @@ export function officialRuntimeParent(root: string) {
     throw officialConnectorFailure()
   const base = environmentFromMutableRoot(root)
   if (!base) throw officialConnectorFailure()
-  // Read the main-only workspace truth at this synchronous secret boundary. Importing the
-  // tracker also imports renderer contract checks through tabs-preclean (Window.api order).
+  // Read the main-only workspace truth at this synchronous secret boundary.
   const truthPath = layoutPaths(desktopUserDataPath()).workspaces
   if (existsSync(truthPath)) {
     const truth = JSON.parse(readFileSync(truthPath, "utf8"))

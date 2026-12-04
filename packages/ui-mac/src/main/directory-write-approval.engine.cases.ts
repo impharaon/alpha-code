@@ -23,8 +23,8 @@ import { planConfigFence, planCredentialStores, planProcessFence, planProtectedL
 import { documentRuntimeLocations } from "./document-runtime"
 import { trialCompileProfile } from "./process-fence-compile"
 import { credentialLayout } from "./codepuppy-secret-files"
-import { toV1PermissionRequest } from "../engine-adapter/opencode2/v1-shapes"
-import { permissionV1Fingerprint } from "../../../codepuppy-app/src/context/permission-v1-adapter"
+import { toPermissionRequest } from "../shared/engine-types"
+import { requestFingerprint } from "../shared/permission-fingerprint"
 import { WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../../../ext/src/context-injection"
 
 const run = process.env.CODEPUPPY_APPROVAL_TEST_ROOT!
@@ -100,7 +100,7 @@ const requests = async (sessionID: string) => (await api<{ data: Request[] }>("G
 
 /** The user's click on the folder card: R4 describe + approve (the grant), then the engine's reply, as the renderer does. */
 async function approveFolder(sessionID: string, request: Request): Promise<Card> {
-  const input = { server: LOCAL_SIDECAR_SERVER_KEY, sessionID, requestID: request.id, requestFingerprint: permissionV1Fingerprint(request.id) }
+  const input = { server: LOCAL_SIDECAR_SERVER_KEY, sessionID, requestID: request.id, requestFingerprint: await requestFingerprint(toPermissionRequest(request as never)) }
   const description = await directoryWrites.describeDirectoryAccess({ ...input, targets: request.metadata!.directoryAccess!.targets }, 1)
   const approval = await directoryWrites.approveDirectoryWrite({ ...input, decisionID: randomUUID(), decision: "once", snapshotID: description.snapshotID }, 1)
   // As the renderer: allow only after main granted it; a refused approval leaves the user only the rejection.
@@ -157,7 +157,7 @@ beforeAll(async () => {
     // The renderer's request read, against the engine this scenario started (main's own reader targets its fixed port).
     current: async (sessionID, requestID) => {
       const response = await fetch(new URL(`/api/session/${encodeURIComponent(sessionID)}/permission/${encodeURIComponent(requestID)}`, connection!.url), { headers: { authorization: connection!.authorization } })
-      return response.status === 404 ? undefined : toV1PermissionRequest((await response.json()).data)
+      return response.status === 404 ? undefined : toPermissionRequest((await response.json()).data)
     },
   })
   addon = buildFenceAddon({ out: join(run, "codepuppy-fence/codepuppy_fence.node"), buildId: `refused-write-${Date.now()}` }).out

@@ -1,7 +1,7 @@
 import { createNetworkEgressActivity } from "../../main/network-egress-activity"
 import { createNetworkEgressApproval } from "../../main/network-egress-approval"
-// REQ-131 / #1130 —— Settings「工具」节的行为闸(真 Solid 渲染,happy-dom;同 settings.test.ts 的
-// vite 运行时构建模式)。判据来自已批设计稿 docs/design/2026-08-25-req131-settings-tool-policy §3/§4:
+// REQ-131 / #1130 —— Settings「工具」节的行为闸(真 Solid 渲染,happy-dom;vite 运行时构建模式,挂生产
+// CodePuppySettingsTools —— features/settings 的「工具」节挂的就是它)。判据来自已批设计稿 docs/design/2026-08-25-req131-settings-tool-policy §3/§4:
 //   · 四来源分组、服务展开到工具、每行「生效:状态 · 原因」用 9 型 reason 逐型文案;
 //   · 收紧畅通(询问/停用一点即存,不带 digest)、放宽有闸(class/service 启用先弹确认;service/tool
 //     启用写入必须携带 inventory 给出的当前 bindingDigest,class 层必须不带);
@@ -18,7 +18,8 @@ import { pathToFileURL } from "node:url"
 import { build } from "vite"
 import type { createComponent, createSignal } from "solid-js"
 import type { render } from "solid-js/web"
-import type { CodePuppySettings } from "./settings"
+import type { CodePuppySettingsTools } from "./settings-tools"
+import type { SettingsNetworkEgress } from "./settings-network-egress"
 import type { SettingsSurfaceApi } from "./settings-authority-client"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../shared/settings-adapters"
 import type {
@@ -34,7 +35,8 @@ type TestRuntime = {
   createComponent: typeof createComponent
   createSignal: typeof createSignal
   render: typeof render
-  CodePuppySettings: typeof CodePuppySettings
+  CodePuppySettingsTools: typeof CodePuppySettingsTools
+  SettingsNetworkEgress: typeof SettingsNetworkEgress
 }
 
 const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-settings-tools-render-"))
@@ -48,9 +50,9 @@ await build({
     emptyOutDir: true,
     outDir: runtimeDirectory,
     lib: {
-      entry: join(import.meta.dir, "settings-test-runtime.tsx"),
+      entry: join(import.meta.dir, "settings-tools-test-runtime.tsx"),
       formats: ["es"],
-      fileName: () => "settings-test-runtime.js",
+      fileName: () => "settings-tools-test-runtime.js",
     },
     rollupOptions: { output: { inlineDynamicImports: true } },
   },
@@ -58,7 +60,7 @@ await build({
 
 const disposers: Array<() => void> = []
 GlobalRegistrator.register()
-const runtime = (await import(pathToFileURL(join(runtimeDirectory, "settings-test-runtime.js")).href)) as TestRuntime
+const runtime = (await import(pathToFileURL(join(runtimeDirectory, "settings-tools-test-runtime.js")).href)) as TestRuntime
 
 beforeEach(() => {
   document.body.replaceChildren()
@@ -244,11 +246,11 @@ function mount(surfaceApi: SettingsSurfaceApi, directory: string | null = DIRECT
   disposers.push(
     runtime.render(
       () =>
-        runtime.createComponent(runtime.CodePuppySettings, {
+        runtime.createComponent(runtime.CodePuppySettingsTools, {
           open: true,
-          onClose: () => undefined,
-          api: surfaceApi,
-          directory: () => directory ?? undefined,
+          active: true,
+          api: surfaceApi.toolPolicy,
+          directory: directory ?? undefined,
         }),
       host,
     ),
@@ -257,8 +259,6 @@ function mount(surfaceApi: SettingsSurfaceApi, directory: string | null = DIRECT
 
 async function openTools(surfaceApi: SettingsSurfaceApi, directory: string | null = DIRECTORY) {
   mount(surfaceApi, directory)
-  await flush()
-  document.querySelector<HTMLElement>("[data-settings-section='tools']")!.click()
   await flush()
   await flush()
 }
@@ -308,8 +308,6 @@ describe("Alpha Settings 「工具」节", () => {
     // 精确 canonical 只在开发者详情里。
     expect(q("details[data-tools-dev]")).not.toBeNull()
     expect(text(q("details[data-tools-dev]"))).toContain("builtin::read")
-    // 脚注:会话内 once/always 不改这里。
-    expect(text(q("[data-codepuppy-settings]"))).toContain(zh["codepuppy.settings.toolsFooter"])
   })
 
   test("#1638 AC4 / #1593 AC5 默认工具说明按档位执行,云端保留计费说明;无计费数据不挂徽标", async () => {
@@ -546,7 +544,7 @@ describe("Alpha Settings 「工具」节", () => {
     await openTools(surfaceApi)
 
     expect(q("[data-tools-state='failed']")).not.toBeNull()
-    expect(text(q("[data-codepuppy-settings]"))).toContain(zh["codepuppy.settings.toolsLoadFailedDetail"])
+    expect(text(q("#root"))).toContain(zh["codepuppy.settings.toolsLoadFailedDetail"])
     expect(q("[data-tools-row]")).toBeNull()
     q("[data-tools-state='failed'] [data-tools-retry]")!.click()
     await flush(8)
@@ -561,7 +559,7 @@ describe("Alpha Settings 「工具」节", () => {
     await openTools(noProject, null)
     expect(noProject.toolPolicy.inventory).not.toHaveBeenCalled()
     expect(q("[data-tools-state='no-project']")).not.toBeNull()
-    expect(text(q("[data-codepuppy-settings]"))).toContain(zh["codepuppy.settings.toolsNoProject"])
+    expect(text(q("#root"))).toContain(zh["codepuppy.settings.toolsNoProject"])
   })
 
   test("T8 binding change: the row offers Enable again (rewrites enabled with the CURRENT digest) and Restore inherited", async () => {
@@ -663,7 +661,10 @@ test("撤销站点后下一条连接重新询问，当前 main 无需重启；�
   const previous = Object.getOwnPropertyDescriptor(window, "api")
   Object.defineProperty(window, "api", { configurable: true, value: { networkEgress: service.api } })
   try {
-    await openTools(api())
+    const host = document.createElement("div")
+    document.getElementById("root")!.append(host)
+    disposers.push(runtime.render(() => runtime.createComponent(runtime.SettingsNetworkEgress, { api: window.api.networkEgress }), host))
+    await flush(12)
     expect(service.authorized("a.example.com", 443)).toBe(true)
     const row = document.querySelector<HTMLElement>('[data-network-egress-site="example.com"]')!
     expect(row.textContent).toContain("所有子域")
@@ -675,10 +676,10 @@ test("撤销站点后下一条连接重新询问，当前 main 无需重启；�
     const waiting = service.request("a.example.com", 443, controller.signal)
     controller.abort()
     expect(await waiting).toBe("approval-unavailable")
-    document.querySelector<HTMLButtonElement>('[data-settings-section="general"]')!.click()
-    await flush()
-    Object.defineProperty(window, "api", { configurable: true, value: { networkEgress: { ...service.api, settings: async () => ({ ok: true, value: { available: false } }) } } })
-    document.querySelector<HTMLButtonElement>('[data-settings-section="tools"]')!.click()
+    host.remove()
+    const hidden = document.createElement("div")
+    document.getElementById("root")!.append(hidden)
+    disposers.push(runtime.render(() => runtime.createComponent(runtime.SettingsNetworkEgress, { api: { ...service.api, settings: async () => ({ ok: true, value: { available: false } }) } }), hidden))
     await flush(12)
     expect(document.querySelector("[data-network-egress-settings]")).toBeNull()
   } finally {

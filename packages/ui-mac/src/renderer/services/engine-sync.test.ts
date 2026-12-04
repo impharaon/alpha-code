@@ -12,6 +12,7 @@ import { createEngineServer } from "../stores/engine-server"
 import { requestFingerprint } from "../../shared/permission-fingerprint"
 import { toPermissionRequest } from "../../shared/engine-types"
 import { turnDiffsOf } from "../codepuppy-ui/session-rail/review/review-turn-diffs"
+import { SESSION_DEFAULT_AGENT_KEY } from "../../shared/permission-tier"
 
 const D = "/work/app"
 const S = "ses_1"
@@ -330,6 +331,23 @@ describe("approvals, questions and MCP input", () => {
     await waitFor(() => !state.question[S]?.length && !state.elicitation.global?.length, "settled forms")
     sync.dispose()
   })
+
+  test("MCP elicitation replies: accept carries the answer, a plain cancel carries no reason", async () => {
+    const { engine, sync, state, event } = await connected()
+    event("form.created", { form: { id: "frm_a", sessionID: S, title: "Login", metadata: { kind: "mcp-elicitation", server: "gh", message: "Sign in" }, fields: [{ key: "user", type: "string" }] } })
+    event("form.created", { form: { id: "frm_c", sessionID: S, title: "Open", metadata: { kind: "mcp-elicitation", server: "web" }, fields: [] } })
+    await waitFor(() => state.elicitation[S]?.length === 2, "two elicitations")
+    const feed = createApprovalFeed({ sync, directory: D, sessionID: () => S })
+    const [accept, cancel] = feed.elicitations()
+    expect(accept).toMatchObject({ id: "frm_a", server: "gh", message: "Sign in" })
+    await feed.replyElicitation(accept!, { action: "accept", content: { user: "me" } })
+    expect(engine.calls.at(-1)).toMatchObject({ method: "POST", path: `/api/session/${S}/form/frm_a/reply`, body: { answer: { user: "me" } } })
+    await feed.replyElicitation(cancel!, { action: "cancel" })
+    const cancelled = engine.calls.at(-1)!
+    expect(cancelled).toMatchObject({ method: "DELETE", path: `/api/session/${S}/form/frm_c` })
+    expect(cancelled.query.get("message") ?? cancelled.body?.message ?? null).toBeNull()
+    sync.dispose()
+  })
 })
 
 describe("MCP failure codes, project filtering, server switching", () => {
@@ -412,4 +430,43 @@ describe("reducer and message shapes", () => {
     expect(listed.map((item) => item.info.role)).toEqual(["user", "assistant"])
     expect(listed[1]!.info).toMatchObject({ parentID: "msg_u", error: { name: "ProviderAuthError", data: { message: "no key" } } })
   })
+})
+
+// S-11(DESIGN-local-plugin-install §4.14):新默认助手(包默认、用户 default_agent)只带新会话,不强切已运行会话。ext 在会话第一条
+// 消息时把当时的默认钉进会话 metadata;这里判 renderer 的一半:不带 agent 的消息回到钉住的那个,不跟随助手列表后来的第一项。
+// 假 2.x 引擎按引擎的规则选助手(会话记着 agent 就用它),经生产的 createEngineClient → promptAsync 发消息,看每一轮由哪个助手跑。
+test("a session keeps the default it started with when a later default appears", async () => {
+  const sessions: Record<string, { agent?: string; pinned?: string }> = { ses_running: { agent: "build", pinned: "build" }, ses_led: { agent: "adlc-orchestrator", pinned: "adlc-orchestrator" } }
+  const state = { agents: ["adlc-orchestrator", "build", "plan"], turns: [] as string[] }
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init)
+    const path = new URL(request.url).pathname
+    if (path === "/api/agent") return Response.json({ data: state.agents.map((id) => ({ id })) })
+    const match = /^\/api\/session\/([^/]+)(\/agent|\/prompt)?$/.exec(path)
+    const session = match && sessions[match[1]!]
+    if (!match || !session) return new Response(`unexpected ${request.method} ${path}`, { status: 500 })
+    if (request.method === "GET")
+      return Response.json({ data: { ...sessionInfo(match[1]), agent: session.agent, ...(session.pinned ? { metadata: { [SESSION_DEFAULT_AGENT_KEY]: session.pinned } } : {}) } })
+    const body = (await request.json()) as { agent?: string }
+    if (match[2] === "/agent") session.agent = body.agent
+    if (match[2] !== "/prompt") return new Response(null, { status: 204 })
+    state.turns.push(session.agent ?? state.agents[0]!)
+    return Response.json({ data: { id: "msg_turn" } })
+  }) as typeof globalThis.fetch
+  const client = createEngineClient(SIDECAR, { fetch })
+  const send = async (sessionID: string, agent?: string) => {
+    await client.session.promptAsync(sessionID, { parts: [{ type: "text", text: "work" }], ...(agent ? { agent } : {}) })
+    return state.turns.at(-1)
+  }
+  expect(await send("ses_running")).toBe("build")
+  expect(await send("ses_running", "codepuppy-ask")).toBe("codepuppy-ask")
+  expect(await send("ses_running")).toBe("build")
+  expect(await send("ses_running", "plan")).toBe("plan")
+  expect(await send("ses_running")).toBe("build")
+  expect(await send("ses_led", "codepuppy-readonly")).toBe("codepuppy-readonly")
+  expect(await send("ses_led")).toBe("adlc-orchestrator")
+  // The pinned package agent left with its package: the session takes today's default instead of a missing agent.
+  state.agents = ["build", "plan"]
+  expect(await send("ses_led", "codepuppy-ask")).toBe("codepuppy-ask")
+  expect(await send("ses_led")).toBe("build")
 })

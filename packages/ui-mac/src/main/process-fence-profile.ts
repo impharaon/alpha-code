@@ -670,6 +670,12 @@ export const MAX_WORKSPACES = 32
 
 export const LOCAL_SIDECAR_SERVER_KEY = "sidecar"
 
+/** Renderer tab store read by the workspace union (`opencode.global.dat` with the three tab keys). */
+export const GLOBAL_RENDERER_STORE = "opencode.global.dat"
+export const TABS_KEY = "tabs"
+export const TABS_RECENT_KEY = "tabs.recent"
+export const TABS_INFO_KEY = "tabs.info"
+
 export type WorkspaceUnionSources = {
   /** `opencode.global.dat` 的 `tabs`(JSON 字符串或裸数组)。 */
   tabs: unknown

@@ -2,10 +2,10 @@
 
 import { describe, expect, test } from "bun:test"
 import type {
-  PermissionV2DecisionCommand,
-  PermissionV2DecisionReceipt,
-  PermissionV2Request,
-} from "@opencode-ai/sdk/v2/client"
+  ApprovalCommand as PermissionV2DecisionCommand,
+  ApprovalReceipt as PermissionV2DecisionReceipt,
+  ApprovalRequest as PermissionV2Request,
+} from "../../../shared/engine-types"
 import { createPermissionV2Feed, reconcilePermissionRequests } from "./session-permission-feed"
 
 const request = (id: string): PermissionV2Request =>

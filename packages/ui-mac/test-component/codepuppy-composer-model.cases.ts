@@ -10,7 +10,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import type { JSX } from "solid-js"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { ModelRef, ModelV2Info } from "@opencode-ai/sdk/v2/client"
+import type { ModelSelection as ModelRef, ModelInfo as ModelV2Info } from "../src/shared/engine-types"
 import type { AccountSummary, AuthState } from "../src/preload/types"
 import type {
   CatalogRefreshFailure,

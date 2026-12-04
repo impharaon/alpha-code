@@ -64,7 +64,7 @@ const { creditDanglingSweepForSpawn } = await import("./dangling-sweep-latch")
 const { syncSecretFiles } = await import("./codepuppy-secret-files")
 const { initByokKeys, storeByokKey } = await import("./codepuppy-byok-keys")
 const { writeCustomProviderTruth } = await import("./custom-provider-truth-write")
-const { createEngineFetch } = await import("../engine-adapter")
+const { createEngineClient } = await import("../renderer/services/engine-client")
 const { codepuppyBootstrap } = await import("@opencode/util/codepuppy-bootstrap")
 const { Provider } = await import("../../../core/src/provider")
 
@@ -207,8 +207,7 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
     const entry = { at: Date.now(), attempt: event.attempt, timeout: /timeout|timed out/i.test(event.error.message ?? ""), delay: event.decision.delay }
     retries.push(entry); log("engine.retry", entry)
   })
-  const adapterOrigin = "http://codepuppy-sidecar.invalid"
-  const adapter = createEngineFetch({ isEngineOrigin: (origin) => origin === adapterOrigin, fetch: ((input: RequestInfo | URL, init?: RequestInit) => running.fetch(new Request(input, init))) as typeof fetch }) as typeof fetch
+  const client = createEngineClient({ type: "http", http: { url: "http://codepuppy-sidecar.invalid" } }, { fetch: ((input: RequestInfo | URL, init?: RequestInit) => running.fetch(new Request(input, init))) as typeof fetch })
   const sessions: string[] = []
   const session = async (providerID = "codepuppy") => {
     const created = await running.send("POST", "/api/session", { title: "relay fixture", location: { directory: host.projectDirectory }, model: { id: "m", providerID }, permissions: [{ action: "*", resource: "*", effect: "allow" }] })
@@ -225,9 +224,8 @@ async function startFixture(label: string, options: { directOnly?: boolean; look
     log("engine.idle", { session: sessions.indexOf(id) })
   }
   const toolParts = async (id: string) => {
-    const response = await adapter(`${adapterOrigin}/session/${id}/message`, { headers: { "x-opencode-directory": encodeURIComponent(host.projectDirectory) } })
-    const messages = await response.json() as Array<{ parts?: Array<{ type: string; tool?: string; display?: { authority?: { kind: string; evidenceDigest?: string } } }> }>
-    return messages.flatMap((message) => message.parts ?? []).filter((part) => part.type === "tool")
+    const { messages } = await client.session.messages(id, { limit: 200 })
+    return messages.flatMap((message) => message.parts).filter((part) => part.type === "tool") as Array<{ type: string; tool?: string; display?: { authority?: { kind: string; evidenceDigest?: string } } }>
   }
   return { wire, retries, session, turn, toolParts, probes: () => probes, stalled: () => stalled, setStall: (value: "headers" | "body") => { stall = value }, setCloudFault: (value: boolean) => { cloudFault = value }, closeTarget, open, bootstrap: start!, timeline,
     async close() {

@@ -5,9 +5,9 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { createDirectoryWriteApproval } from "./directory-write-approval"
 import { bootFenceWorkspaceTruth } from "./process-fence-workspaces"
-import { permissionV1Fingerprint } from "../../../codepuppy-app/src/context/permission-v1-adapter"
-import { toV1PermissionRequest } from "../engine-adapter/opencode2/v1-shapes"
-import sample from "../engine-adapter/fixtures/permission-asked.json"
+import { requestFingerprint } from "../shared/permission-fingerprint"
+import { toPermissionRequest } from "../shared/engine-types"
+import sample from "../../test-fixtures/engine-samples/permission-asked.json"
 import type { SidecarListener } from "./server"
 import { readFileSync, writeFileSync } from "node:fs"
 
@@ -29,14 +29,14 @@ async function fixture(root: string) {
   const sidecar: SidecarListener = { fenced: true, generationWrites: (path) => covered(path), grantWrite: async (path, kind) => { issued.push([path, kind]); if (fail) return { outcome: "failed", detail: "consume failed" }; granted.add(path); return { outcome: "granted" } }, probeWrite: async () => ({ outcome: "unknown" }), projectConfigView: async () => undefined, permissionRequest: async () => undefined, readWriteScope: async (input) => ({ revision: 1, targets: input.targets.map((target) => ({ absolute: target.absolute, outcome: scope === "needs-approval" && covered(target.absolute) ? "writable" as const : scope, realDirectory: target.directory, kind: "directory" as const })) }), stop: async () => {}, kill: () => {} }
   let generation: SidecarListener | null = sidecar
   // Real engine sample, projected by production translator. Only this feature's own id/action/targets are substituted.
-  const requests = new Map<string, ReturnType<typeof toV1PermissionRequest>>()
-  let request: ReturnType<typeof toV1PermissionRequest> | undefined
+  const requests = new Map<string, ReturnType<typeof toPermissionRequest>>()
+  let request: ReturnType<typeof toPermissionRequest> | undefined
   const manager = createDirectoryWriteApproval({ eligibility, tracker, sidecar: () => generation, current: async (_sessionID, requestID) => requests.get(requestID) })
   /** The engine's request for `absolute` in `directory` (a write in a folder, or `{ P, HOME }` for a new path in HOME). */
-  const describe = (directory: string, absolute = join(directory, "a.txt"), id = sample.frame.data.id) => {
-    request = toV1PermissionRequest({ ...sample.frame.data, id, action: "external_directory", resources: [directory+"/*"], save: [directory+"/*"], metadata: { directoryAccess: { access: "write", targets: [{ absolute, directory }] } } })
+  const describe = async (directory: string, absolute = join(directory, "a.txt"), id = sample.frame.data.id) => {
+    request = toPermissionRequest({ ...sample.frame.data, id, action: "external_directory", resources: [directory+"/*"], save: [directory+"/*"], metadata: { directoryAccess: { access: "write", targets: [{ absolute, directory }] } } })
     requests.set(request.id, request)
-    return { server: "sidecar", requestID: request.id, sessionID: request.sessionID, requestFingerprint: permissionV1Fingerprint(request.id), targets: request.metadata.directoryAccess.targets }
+    return { server: "sidecar", requestID: request.id, sessionID: request.sessionID, requestFingerprint: await requestFingerprint(request), targets: request.metadata.directoryAccess.targets }
   }
   return { root, home, state, outside, protectedRoot, tracker, manager, granted, issued, describe, calls: () => issued.length, scope: (value: typeof scope) => { scope = value }, fail: (value: boolean) => { fail = value }, expire: () => { requests.clear() }, change: () => { request!.metadata.changed = true }, generation: () => { generation = { ...sidecar } } }
 }
@@ -44,7 +44,7 @@ async function fixture(root: string) {
 test("directory approval binds the displayed real directory and prepares only the missing target", async () => disk(async (f) => {
   const link = join(f.root, "alias"); symlinkSync(f.outside, link)
   for (const directory of [link, join(f.root, "not-yet/child")]) {
-    const input = f.describe(directory)
+    const input = await f.describe(directory)
     const description = await f.manager.describeDirectoryAccess(input, 7)
     expect(description.targets[0]!.realDirectory).toBe(directory === link ? f.outside : directory)
     expect(f.tracker.userOpened.has("sidecar", directory)).toBe(false)
@@ -60,7 +60,7 @@ test("directory approval binds the displayed real directory and prepares only th
 
 test("directory approval rejects re-pointing, replaced identities, stale requests and wrong generations before registration", async () => disk(async (f) => {
   const link = join(f.root, "alias"); symlinkSync(f.outside, link)
-  const input = f.describe(link), shown = await f.manager.describeDirectoryAccess(input, 7)
+  const input = await f.describe(link), shown = await f.manager.describeDirectoryAccess(input, 7)
   const approval = { ...input, decisionID: "decision", decision: "once" as const, snapshotID: shown.snapshotID }
   expect(await f.manager.approveDirectoryWrite({ ...approval, decisionID: "wrong-renderer" }, 8)).toEqual({ outcome: "conflict" })
   const elsewhere = join(f.root, "elsewhere");mkdirSync(elsewhere)
@@ -71,10 +71,10 @@ test("directory approval rejects re-pointing, replaced identities, stale request
   const next = await f.manager.describeDirectoryAccess(input, 7)
   f.change()
   expect(await f.manager.approveDirectoryWrite({ ...approval, snapshotID: next.snapshotID, decisionID: "changed" }, 7)).toEqual({ outcome: "conflict" })
-  const replacedInput = f.describe(f.outside), replaced = await f.manager.describeDirectoryAccess(replacedInput, 7)
+  const replacedInput = await f.describe(f.outside), replaced = await f.manager.describeDirectoryAccess(replacedInput, 7)
   renameSync(f.outside, f.outside+"-old");mkdirSync(f.outside)
   expect(await f.manager.approveDirectoryWrite({ ...replacedInput, snapshotID: replaced.snapshotID, decision: "once", decisionID: "replaced" }, 7)).toEqual({ outcome: "conflict" })
-  const fresh = f.describe(f.outside), generation = await f.manager.describeDirectoryAccess(fresh, 7)
+  const fresh = await f.describe(f.outside), generation = await f.manager.describeDirectoryAccess(fresh, 7)
   f.generation()
   expect(await f.manager.approveDirectoryWrite({ ...fresh, snapshotID: generation.snapshotID, decision: "once", decisionID: "generation" }, 7)).toEqual({ outcome: "conflict" })
   const expired = await f.manager.describeDirectoryAccess(fresh, 7);f.expire()
@@ -86,11 +86,11 @@ test("directory approval keeps protected locations closed and retries a native f
   // SPEC v8: in HOME, an entry that already exists is HOME's refusal (a new one is approved as itself, below).
   writeFileSync(join(f.home, "a.txt"), "keep")
   for (const directory of [f.home, f.state, f.protectedRoot]) {
-    const input = f.describe(directory), shown = await f.manager.describeDirectoryAccess(input, 7)
+    const input = await f.describe(directory), shown = await f.manager.describeDirectoryAccess(input, 7)
     expect(await f.manager.approveDirectoryWrite({ ...input, snapshotID: shown.snapshotID, decisionID: directory, decision: "once" }, 7)).toMatchObject({ outcome: "failed" })
   }
   expect(readFileSync(join(f.home, "a.txt"), "utf8")).toBe("keep")
-  const input = f.describe(f.outside), shown = await f.manager.describeDirectoryAccess(input, 7)
+  const input = await f.describe(f.outside), shown = await f.manager.describeDirectoryAccess(input, 7)
   const approval = { ...input, snapshotID: shown.snapshotID, decisionID: "retry", decision: "once" as const }
   f.scope("protected")
   expect(await f.manager.approveDirectoryWrite({ ...approval, decisionID: "protected-file" }, 7)).toEqual({ outcome: "failed", reason: "protected-config" })
@@ -109,7 +109,7 @@ test("directory approval keeps protected locations closed and retries a native f
 test("a new path directly in HOME is granted as itself: nothing created, nothing registered, carried as a new path", async () => disk(async (f) => {
   for (const name of ["note.txt", "newfolder"]) {
     const path = join(f.home, name)
-    const input = f.describe(f.home, path, `per_new_${name}`), shown = await f.manager.describeDirectoryAccess(input, 7)
+    const input = await f.describe(f.home, path, `per_new_${name}`), shown = await f.manager.describeDirectoryAccess(input, 7)
     const home = statSync(f.home, { bigint: true })
     expect(shown.targets[0]).toMatchObject({ realDirectory: path, dev: String(home.dev), ino: String(home.ino) })
     expect(await f.manager.approveDirectoryWrite({ ...input, snapshotID: shown.snapshotID, decisionID: name, decision: "once" }, 7)).toEqual({ outcome: "granted" })
@@ -121,7 +121,7 @@ test("a new path directly in HOME is granted as itself: nothing created, nothing
   expect(f.tracker.carriedWorkspaces()).toEqual([])
   // Inside the granted new folder: already writable, nothing more is issued.
   mkdirSync(join(f.home, "newfolder"))
-  const inside = f.describe(join(f.home, "newfolder"), join(f.home, "newfolder", "sub", "b"), "per_inside"), shown = await f.manager.describeDirectoryAccess(inside, 7)
+  const inside = await f.describe(join(f.home, "newfolder"), join(f.home, "newfolder", "sub", "b"), "per_inside"), shown = await f.manager.describeDirectoryAccess(inside, 7)
   expect(await f.manager.approveDirectoryWrite({ ...inside, snapshotID: shown.snapshotID, decisionID: "inside", decision: "once" }, 7)).toEqual({ outcome: "granted" })
   expect(f.calls()).toBe(2)
 }))
@@ -133,7 +133,7 @@ test("a new path created meanwhile, as a folder or a file, before the card or af
   const make = (path: string, as: "folder" | "file") => (as === "folder" ? mkdirSync(path) : writeFileSync(path, "theirs"))
   for (const when of ["before-describe", "after-shown"] as const) for (const as of ["folder", "file"] as const) {
     const path = join(f.home, `${when}-${as}`), id = `per_${when}_${as}`.replaceAll("-", "_")
-    const input = f.describe(f.home, path, id)
+    const input = await f.describe(f.home, path, id)
     if (when === "before-describe") make(path, as)
     let shown = await f.manager.describeDirectoryAccess(input, 7)
     if (when === "after-shown") {
@@ -152,7 +152,7 @@ test("a new path created meanwhile, as a folder or a file, before the card or af
   expect([...f.tracker.carriedWorkspaces(), ...f.tracker.carriedNewPaths()]).toEqual([])
   // Contrast: the same existing folder offered as `{ P, P }` is today's folder rule and would be granted — why AB3 must carry
   // `{ P, HOME }` for a new path (design v7 §4.2).
-  const folder = join(f.home, "before-describe-folder"), asFolder = f.describe(folder, folder, "per_as_folder"), shown = await f.manager.describeDirectoryAccess(asFolder, 7)
+  const folder = join(f.home, "before-describe-folder"), asFolder = await f.describe(folder, folder, "per_as_folder"), shown = await f.manager.describeDirectoryAccess(asFolder, 7)
   expect(await f.manager.approveDirectoryWrite({ ...asFolder, snapshotID: shown.snapshotID, decisionID: "as-folder", decision: "once" }, 7)).toEqual({ outcome: "granted" })
   expect(f.issued).toEqual([[folder, undefined]])
 }))
@@ -161,8 +161,8 @@ test("a new path created meanwhile, as a folder or a file, before the card or af
 // file; B's card, clicked afterwards, reads the path as writable and is granted without a second issue.
 test("a second card for a new path another card already granted is granted without issuing again", async () => disk(async (f) => {
   const path = join(f.home, "note2.txt")
-  const a = f.describe(f.home, path, "per_session_a"), shownA = await f.manager.describeDirectoryAccess(a, 7)
-  const b = f.describe(f.home, path, "per_session_b"), shownB = await f.manager.describeDirectoryAccess(b, 7)
+  const a = await f.describe(f.home, path, "per_session_a"), shownA = await f.manager.describeDirectoryAccess(a, 7)
+  const b = await f.describe(f.home, path, "per_session_b"), shownB = await f.manager.describeDirectoryAccess(b, 7)
   expect(await f.manager.approveDirectoryWrite({ ...a, snapshotID: shownA.snapshotID, decisionID: "a", decision: "once" }, 7)).toEqual({ outcome: "granted" })
   writeFileSync(path, "written by A's re-run")
   expect(await f.manager.approveDirectoryWrite({ ...b, snapshotID: shownB.snapshotID, decisionID: "b", decision: "once" }, 7)).toEqual({ outcome: "granted" })

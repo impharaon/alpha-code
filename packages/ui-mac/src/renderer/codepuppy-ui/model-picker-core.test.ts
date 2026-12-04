@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import type { ModelV2Info } from "@opencode-ai/sdk/v2/client"
+import type { ModelInfo as ModelV2Info } from "../../shared/engine-types"
 import type { EffectiveCatalog, ProviderKeyStatus } from "../../shared/codepuppy-model-types"
 import { byokEngineId } from "../../shared/codepuppy-model-types"
 import { setLocale, t } from "../i18n"
-import { iconNames } from "@opencode-ai/ui/icons/provider"
+import { PROVIDER_MARKS } from "../design-system/provider-marks"
 import {
   brandIconId,
   buildModelPickerRows,
@@ -523,7 +523,7 @@ describe("品牌图标:品牌从目录来,经固定映射落到现有图标集(#
     }
   })
 
-  test("AC3 品牌 → 图标是固定八项映射,全部落在上游图标集里;表外品牌(即使图标集里恰好有同名图形)回落通用图形", () => {
+  test("AC3 品牌 → 图标是固定八项映射,全部落在自有图标集 PROVIDER_MARKS 里;表外品牌回落通用图形", () => {
     const table = {
       anthropic: "anthropic",
       openai: "openai",
@@ -536,10 +536,9 @@ describe("品牌图标:品牌从目录来,经固定映射落到现有图标集(#
     }
     for (const [brand, icon] of Object.entries(table)) {
       expect(brandIconId(brand), brand).toBe(icon)
-      expect(iconNames as readonly string[], icon).toContain(icon) // 不新增图形资源:只用已有 sprite id
+      expect(Object.keys(PROVIDER_MARKS), icon).toContain(icon) // 映射的每一项都有图形
     }
-    expect(iconNames as readonly string[]).toContain("synthetic")
-    expect(iconNames as readonly string[]).toContain("openrouter")
+    expect(Object.keys(PROVIDER_MARKS)).toContain("synthetic")
     for (const outside of ["some-new-vendor", "openrouter", "zhipuai", "alibaba", "constructor", "", undefined]) {
       expect(brandIconId(outside), String(outside)).toBe("synthetic")
     }

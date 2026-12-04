@@ -55,7 +55,7 @@ Bun.plugin({
   },
 })
 
-const command = { options: [], trigger: () => {} } as unknown as CodePuppyComposerRuntimeProps["command"]
+const command = { options: () => [], trigger: () => {} } as unknown as CodePuppyComposerRuntimeProps["command"]
 mock.module("../src/renderer/codepuppy-ui/providers", () => ({ useCommand: () => command }))
 
 // —— preload 桥 stub:subscribe 捕获 runtime-recovery 的内部回调,getState 提供「现值」 ——

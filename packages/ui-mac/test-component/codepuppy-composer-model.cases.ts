@@ -88,7 +88,7 @@ Bun.plugin({
   },
 })
 
-const command = { options: [], trigger: () => {} } as unknown as CodePuppyComposerRuntimeProps["command"]
+const command = { options: () => [], trigger: () => {} } as unknown as CodePuppyComposerRuntimeProps["command"]
 mock.module("../src/renderer/codepuppy-ui/providers", () => ({ useCommand: () => command }))
 const { CodePuppyComposerRuntime } = await import("../src/renderer/codepuppy-ui/codepuppy-composer")
 const { SessionComposerMount } = await import("../src/renderer/codepuppy-ui/session-workspace/session-composer-mount")
@@ -159,6 +159,49 @@ const summary: AccountSummary = {
   },
   usage: { todayTokens: 0, weekTokens: 0, tasksThisMonth: 0 },
   usageSeries: [],
+}
+
+/**
+ * 这些用例的假引擎按「请求载荷」记账(`{ sessionID, ...载荷 }`);生产 composer 调的是 services/engine-client 的
+ * EngineClient(`promptAsync(会话, 载荷)` / `command(会话, 载荷)` / `abort(会话)` / `catalog.commands(目录)`)。
+ * 这里把记账的假体原样摆成那个边界:composer 交出的会话与载荷原封不动记下;假体回 `{ error }` 信封 = 引擎拒绝 =
+ * EngineClient 抛错(原生客户端对非 2xx 抛)。命令的回执是 `/command` 响应里的助手消息(`data`)。
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function engineClientOf(fake: any) {
+  const accepted = <T,>(value: T): T => {
+    if (value && typeof value === "object" && "error" in value) throw (value as { error: unknown }).error
+    return value
+  }
+  const session = fake.session ?? {}
+  // 模型链三跳(目录就绪探针 / 模型清单 / 会话当前模型)在 EngineClient 上是 `api.*`,回的是去掉信封的值。
+  const v2 = fake.v2 ?? {}
+  const api = {
+    ...fake.api,
+    ...(v2.provider ? { provider: { get: async (...args: unknown[]) => accepted(await v2.provider.get(...args)).data } } : {}),
+    ...(v2.model ? { model: { list: async (...args: unknown[]) => accepted(await v2.model.list(...args)).data } } : {}),
+    ...(v2.session
+      ? {
+          session: {
+            get: async (input: { sessionID: string }) => (await v2.session.get(input)).data.data,
+            switchModel: async (input: unknown) => v2.session.switchModel?.(input),
+          },
+        }
+      : {}),
+  }
+  return {
+    ...fake,
+    api,
+    catalog: {
+      commands: async () => ((await fake.command?.list?.())?.data ?? []) as Array<{ name: string; source?: string }>,
+    },
+    session: {
+      ...session,
+      promptAsync: async (sessionID: string, body: Record<string, unknown>) => void accepted(await session.promptAsync({ sessionID, ...body })),
+      command: async (sessionID: string, body: Record<string, unknown>) => (accepted(await session.command({ sessionID, ...body })) as { data?: unknown })?.data,
+      abort: async (sessionID: string) => void accepted(await session.abort({ sessionID })),
+    },
+  }
 }
 
 const projects = {
@@ -1893,7 +1936,7 @@ describe("#652 会话发送走 v1 promptAsync(与首页同一条)+ 停止键诚�
   }
 
   function sessionMount(sdk: ReturnType<typeof fakeSessionSdk>, running: () => boolean) {
-    const sessionProjects = { ...projects, sdk: () => sdk.client as never } satisfies CodePuppyProjectsApi
+    const sessionProjects = { ...projects, sdk: () => engineClientOf(sdk.client) as never } satisfies CodePuppyProjectsApi
     return mount(() =>
       createComponent(CodePuppyComposerRuntime, {
         mode: "session",
@@ -1941,7 +1984,6 @@ describe("#652 会话发送走 v1 promptAsync(与首页同一条)+ 停止键诚�
     await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(1))
     expect(sdk.promptAsyncCalls[0]).toMatchObject({
       sessionID: "A",
-      directory: "/A",
       parts: [{ type: "text", text: "跑一下测试" }],
     })
 
@@ -2087,7 +2129,7 @@ describe("#1560 会话内发送:显式选择的模型随消息与命令发出,�
     const mounted = mount(() =>
       createComponent(CodePuppyComposerRuntime, {
         mode: "session",
-        projects: { ...projects, sdk: () => client as never },
+        projects: { ...projects, sdk: () => engineClientOf(client) as never },
         directory: () => "/A",
         sessionID: () => "A",
         command,
@@ -2261,7 +2303,7 @@ describe("#1560 会话内发送:显式选择的模型随消息与命令发出,�
     return mount(() =>
       createComponent(CodePuppyComposerRuntime, {
         mode: "session",
-        projects: { ...projects, sdk: () => world.client as never },
+        projects: { ...projects, sdk: () => engineClientOf(world.client) as never },
         directory: () => "/ws1560",
         sessionID: () => sessionID,
         serverKey: () => SRV,
@@ -2422,7 +2464,7 @@ describe("REQ-125 C558 SessionComposerMount 按身份 keyed:切会话草稿正�
   const keyedProjects = {
     ...projects,
     sdk: () =>
-      ({
+      engineClientOf({
         v2: {
           model: { list: async () => ({ data: { data: platformModels } }) },
           session: {
@@ -2614,7 +2656,7 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
   const scopedProjects = (sdk: ReturnType<typeof scopedSdk>, newSessionID = "NEW") =>
     ({
       ...projects,
-      sdk: () => sdk.client as never,
+      sdk: () => engineClientOf(sdk.client) as never,
       startChat: async (_dir: string, _text: string, _parts?: unknown[], options?: { agent?: string }) => {
         startedChats.push({ agent: options?.agent })
         return newSessionID
@@ -2937,7 +2979,7 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
           mode: "home",
           projects: {
             ...projects,
-            sdk: () => sdk.client as never,
+            sdk: () => engineClientOf(sdk.client) as never,
             startChat: async (_dir: string, _text: string, _parts?: unknown[], options?: { agent?: string }) => {
               startedChats.push({ agent: options?.agent })
               return gate.promise
@@ -3181,7 +3223,6 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
       expect(planChip(mounted.host)).toBeNull()
       await sendVia(mounted.host, "另一个目录下的同 id 会话")
       await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(1))
-      expect(sdk.promptAsyncCalls[0]).toMatchObject({ directory: "/ws-other" })
       expect("agent" in sdk.promptAsyncCalls[0]!).toBe(false)
 
       setIdentity(other({})())
@@ -3189,7 +3230,7 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
       expect(planChip(mounted.host)).not.toBeNull()
       await sendVia(mounted.host, "回到原来那个目录")
       await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(2))
-      expect(sdk.promptAsyncCalls[1]).toMatchObject({ directory: "/ws", agent: "codepuppy-readonly" })
+      expect(sdk.promptAsyncCalls[1]).toMatchObject({ sessionID: DUP_SESSION_ID, agent: "codepuppy-readonly" })
       mounted.dispose()
     })
 
@@ -3223,7 +3264,6 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
       expect(planChip(mounted.host)).toBeNull()
       await sendVia(mounted.host, "另一个切分位置上的同 id 会话")
       await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(1))
-      expect(sdk.promptAsyncCalls[0]).toMatchObject({ directory: "/a/b" })
       expect("agent" in sdk.promptAsyncCalls[0]!).toBe(false)
 
       setIdentity(left)
@@ -3231,7 +3271,7 @@ describe("#570 档位按会话归属:切会话不把上一个会话的档位带�
       expect(planChip(mounted.host)).not.toBeNull()
       await sendVia(mounted.host, "回到原来那个身份")
       await waitFor(() => expect(sdk.promptAsyncCalls).toHaveLength(2))
-      expect(sdk.promptAsyncCalls[1]).toMatchObject({ directory: "/b", agent: "codepuppy-readonly" })
+      expect(sdk.promptAsyncCalls[1]).toMatchObject({ sessionID: DUP_SESSION_ID, agent: "codepuppy-readonly" })
       mounted.dispose()
     })
   })
@@ -3320,7 +3360,7 @@ describe("REQ-125 C558 发送在途与草稿捕获互斥(#652 起 = v1 promptAsy
     mount(() =>
       createComponent(CodePuppyComposerRuntime, {
         mode: "session",
-        projects: { ...projects, sdk: () => sdk as never } satisfies CodePuppyProjectsApi,
+        projects: { ...projects, sdk: () => engineClientOf(sdk) as never } satisfies CodePuppyProjectsApi,
         directory: () => "/A",
         sessionID: () => "A",
         command,
@@ -3827,7 +3867,7 @@ describe("REQ-109 #595 BYOK 可选择性(真 DOM)", () => {
 // 用测试自建的 textarea 复刻一份绑定不算证据:那种 harness 在生产绑定被删后照样绿。
 describe("CodePuppyComposer 生产 combobox 无障碍绑定", () => {
   const slashCommand = {
-    options: [
+    options: () => [
       { id: "alpha.test.one", title: "One", slash: "one" },
       { id: "alpha.test.two", title: "Two", slash: "two" },
     ],
@@ -4310,7 +4350,7 @@ describe("#1353 发送前按已同步的关键词拦截并提示", () => {
   const notices = (host: HTMLElement) => host.querySelectorAll("[data-codepuppy-composer-blocked]")
 
   function sessionMount(sdk: ReturnType<typeof fakeSendSdk>) {
-    const sessionProjects = { ...projects, sdk: () => sdk.client as never } satisfies CodePuppyProjectsApi
+    const sessionProjects = { ...projects, sdk: () => engineClientOf(sdk.client) as never } satisfies CodePuppyProjectsApi
     return mount(() =>
       createComponent(CodePuppyComposerRuntime, {
         mode: "session",
@@ -4577,7 +4617,7 @@ describe("#1557 模型状态行与清单失败提示", () => {
         projects,
         directory: () => "/workspace",
         command,
-        modelContract: createModelContract(() => client as never, { probeTimeoutMs: 5 }),
+        modelContract: createModelContract(() => engineClientOf(client) as never, { probeTimeoutMs: 5 }),
         initialText: "hello",
       }),
     )

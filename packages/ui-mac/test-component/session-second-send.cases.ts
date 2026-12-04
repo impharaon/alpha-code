@@ -217,7 +217,7 @@ mock.module("../src/renderer/codepuppy-ui/session-workspace/codepuppy-session-wo
   }),
 }))
 
-const command = { options: [], trigger: () => {} } as unknown as CodePuppyComposerRuntimeProps["command"]
+const command = { options: () => [], trigger: () => {} } as unknown as CodePuppyComposerRuntimeProps["command"]
 mock.module("../src/renderer/codepuppy-ui/providers", () => ({ useCommand: () => command }))
 
 Bun.plugin({

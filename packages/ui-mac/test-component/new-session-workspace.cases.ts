@@ -142,7 +142,7 @@ mock.module("@solidjs/router", () => ({
     navigateCalls.push(href)
   },
 }))
-const command = { options: [], trigger: () => {} }
+const command = { options: () => [], trigger: () => {} }
 mock.module("../src/renderer/codepuppy-ui/providers", () => ({
   useCommand: () => command,
   useContractHealth: () => () => null,
@@ -2264,7 +2264,7 @@ test("MCP resource refresh stays in the typed @ menu and ignores superseded work
   }
   let autocomplete!: ReturnType<typeof createComposerAutocomplete>
   const mounted = mountDisposable(() => {
-    autocomplete = createComposerAutocomplete({ text, setText, textarea: () => undefined, directory, sdk: () => sdk as never, command: { options: [] } as never, onMention: () => {} })
+    autocomplete = createComposerAutocomplete({ text, setText, textarea: () => undefined, directory, sdk: () => sdk as never, command: { options: () => [] } as never, onMention: () => {} })
     return createComponent(autocomplete.Menu, {})
   })
   const respond = (index: number, name: string) => requests[index]!.response.resolve({ data: { [`docs:docs://${name}`]: { name, uri: `docs://${name}`, client: "docs" } } })

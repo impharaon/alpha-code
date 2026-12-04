@@ -405,3 +405,35 @@ test("[#965] 四条非 HTTP 结局不带 status,分类不变", async () => {
     { result: { error: "contract-incompatible" }, carriesStatus: false, state: "failed" },
   ])
 })
+
+// design §4.6 AccountService.dailyUsage:近 7 日 token 取 usageSeries,花费取钱包域已结算扣费(分)按 UTC 日聚合。
+test("dailyUsage(7): seven UTC days, tokens from the usage series, spend only from settled wallet charges", async () => {
+  const { mockElectron } = await import("../../test-component/electron-mock")
+  mockElectron(() => ({ app: { getPath: () => process.env.TMPDIR!, isPackaged: false } }))
+  const { aggregateDailyUsage } = await import("./codepuppy-account")
+  const now = Date.UTC(2026, 11, 4, 15, 0)
+  const at = (day: number, hour = 10) => Date.UTC(2026, 11, day, hour)
+  const entry = (kind: string, domain: "wallet" | "allowance", amount: number, createdAt: number) =>
+    ({ seq: 1, opId: "op", kind, domain, amount, createdAt }) as never
+  const days = aggregateDailyUsage(
+    [
+      { date: "2026-12-04", tokens: 1200 },
+      { date: "2026-12-01", tokens: 300 },
+      { date: "2026-11-20", tokens: 9999 },
+    ],
+    [
+      entry("usage_settled", "wallet", -284, at(4)),
+      entry("reservation_settled", "wallet", -220, at(3)),
+      entry("payment_credited", "wallet", 50000, at(1)),
+      entry("reservation_created", "wallet", -1000, at(4)),
+      entry("allowance_consumed", "allowance", -77, at(4)),
+      entry("usage_settled", "wallet", -12, at(4, 23)),
+    ],
+    7,
+    now,
+  )
+  expect(days.map((day) => day.date)).toEqual(["2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"])
+  expect(days.at(-1)).toEqual({ date: "2026-12-04", tokens: 1200, spendFen: 296 })
+  expect(days[5]).toEqual({ date: "2026-12-03", tokens: 0, spendFen: 220 })
+  expect(days[3]).toEqual({ date: "2026-12-01", tokens: 300, spendFen: 0 })
+})

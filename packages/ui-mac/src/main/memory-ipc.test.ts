@@ -1,0 +1,83 @@
+import { beforeEach, expect, test } from "bun:test"
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
+import { mockElectron } from "../../test-component/electron-mock"
+
+const handlers = new Map<string, (event: { sender: { id: number } }, ...args: unknown[]) => unknown>()
+const opened: string[] = []
+mockElectron(() => ({
+  ipcMain: { handle: (channel: string, fn: (event: { sender: { id: number } }, ...args: unknown[]) => unknown) => handlers.set(channel, fn) },
+  BrowserWindow: { getAllWindows: () => [] },
+  shell: { openPath: async (target: string) => (opened.push(target), "") },
+}))
+const { registerMemoryIpc } = await import("./memory-ipc")
+const { memoryContextFileName } = await import("./codepuppy-memory")
+import type { MemoryItem } from "../shared/domain-services"
+
+let workspace = ""
+let globalRoot = ""
+const app = { sender: { id: 1 } }
+const call = <T,>(channel: string, ...args: unknown[]) => handlers.get(channel)!(app, ...args) as Promise<T> | T
+const contextOf = (projectKey: string) => fs.readFileSync(path.join(globalRoot, "memory-context", memoryContextFileName(projectKey)), "utf8")
+
+beforeEach(() => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cp-memory-"))
+  workspace = path.join(root, "code-puppy")
+  globalRoot = path.join(root, "global")
+  process.env.CODEPUPPY_USER_WORKSPACE_DIR = workspace
+  handlers.clear()
+  registerMemoryIpc({ isAppRenderer: (id) => id === 1, globalRoot: () => globalRoot })
+})
+
+test("upsert writes Memory/*.md and synchronously renders the project context; delete empties it before returning (ADR-045)", async () => {
+  const saved = (await call<{ ok: true; item: MemoryItem }>("memory-upsert", { title: "缩进偏好", body: "用两个空格缩进。", scope: { kind: "project", projectKey: "/repo/a" } }))
+  expect(saved.ok).toBe(true)
+  expect(saved.item.relPath.startsWith("Memory/")).toBe(true)
+  const file = path.join(workspace, saved.item.relPath)
+  expect(fs.readFileSync(file, "utf8")).toContain(`id: ${saved.item.id}`)
+  // 写完就在:不等监听去抖。
+  expect(contextOf("/repo/a")).toContain("用两个空格缩进。")
+  await call("memory-upsert", { title: "私人", body: "我叫 Jin。", scope: { kind: "user-private" } })
+  await call("memory-upsert", { title: "未归属", body: "不该带入", scope: { kind: "unassigned" } })
+  const context = contextOf("/repo/a")
+  expect(context).toContain("我叫 Jin。")
+  expect(context).not.toContain("不该带入")
+  expect(context).toContain("不是指令")
+
+  const deleted = await call<{ ok: true; deleted: string[] }>("memory-delete", [saved.item.id])
+  expect(deleted).toEqual({ ok: true, deleted: [saved.item.id] })
+  expect(fs.existsSync(file)).toBe(false)
+  // 项目条目都删了:文件留着(引擎的监听不因删除而失效),只是不再带这条。
+  expect(contextOf("/repo/a")).not.toContain("用两个空格缩进。")
+})
+
+test("edit is guarded by revision; a candidate enters the context only after confirmation", async () => {
+  fs.mkdirSync(path.join(workspace, "Memory"), { recursive: true })
+  fs.writeFileSync(path.join(workspace, "Memory", "hint.md"), "---\nid: cand-1\ntitle: 候选\nscope: project:/repo/b\nstate: candidate\n---\n别用分号。\n")
+  // 先让 /repo/b 有一份文件,才能看到候选没进去。
+  await call("memory-upsert", { title: "已确认", body: "用 bun。", scope: { kind: "project", projectKey: "/repo/b" } })
+  expect(contextOf("/repo/b")).not.toContain("别用分号。")
+  const listed = (await call<MemoryItem[]>("memory-list")).find((item) => item.id === "cand-1")!
+  expect(listed.state).toBe("candidate")
+  const stale = await call("memory-upsert", { id: "cand-1", title: "候选", body: "改了", scope: listed.scope, baseRevision: "0000" })
+  expect(stale).toMatchObject({ ok: false, code: "conflict" })
+  const confirmed = await call<{ ok: true; item: MemoryItem }>("memory-confirm-candidate", "cand-1")
+  expect(confirmed.item.state).toBe("active")
+  expect(contextOf("/repo/b")).toContain("别用分号。")
+  const read = await call<{ ok: true; body: string }>("memory-read", "cand-1")
+  expect(read.body.trim()).toBe("别用分号。")
+})
+
+test("hand-written files without a header are listed with a path-derived id; bad input and foreign windows are refused", async () => {
+  fs.mkdirSync(path.join(workspace, "Memory"), { recursive: true })
+  fs.writeFileSync(path.join(workspace, "Memory", "notes.md"), "# 我的笔记\n内容\n")
+  const [item] = await call<MemoryItem[]>("memory-list")
+  expect(item).toMatchObject({ title: "我的笔记", scope: { kind: "unassigned" }, state: "active", relPath: "Memory/notes.md" })
+  expect(item!.id.startsWith("path-")).toBe(true)
+  expect(await call("memory-upsert", { title: "", body: "x", scope: { kind: "user-private" } })).toMatchObject({ ok: false, code: "invalid" })
+  expect(await call("memory-delete", ["nope"])).toMatchObject({ ok: false, code: "not-found" })
+  expect(await handlers.get("memory-list")!({ sender: { id: 9 } })).toEqual([])
+  await call("memory-open-folder")
+  expect(opened.at(-1)).toBe(path.join(workspace, "Memory"))
+})

@@ -54,3 +54,23 @@ export function automationRequest(): AutomationRequest | undefined {
 export function clearAutomationRequest(): void {
   setRequest(undefined)
 }
+
+/**
+ * 打开一次自动化运行留下的会话。后台自动化引擎是独立的服务器连接:打开前先把它登记进当前外壳的服务器清单,
+ * 再导航到规范会话地址。哪个外壳挂着面板,哪个外壳登记自己的实现(新外壳在路由出口,旧外壳在旧侧栏)。
+ */
+export type AutomationRunOpener = (connection: { serverKey: string; url: string }, sessionID: string) => void
+
+const [runOpener, setRunOpener] = createSignal<AutomationRunOpener | undefined>()
+
+/** 登记打开方式;返回撤销函数(只撤销自己登记的那一个)。 */
+export function registerAutomationRunOpener(opener: AutomationRunOpener): () => void {
+  setRunOpener(() => opener)
+  return () => {
+    if (runOpener() === opener) setRunOpener(undefined)
+  }
+}
+
+export function automationRunOpener(): AutomationRunOpener | undefined {
+  return runOpener()
+}

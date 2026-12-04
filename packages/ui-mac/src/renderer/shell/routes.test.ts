@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import { encodeDirectory, hrefFor } from "../../shared/route-manifest"
-import { notificationFor } from "./notifications"
+import { readdirSync } from "node:fs"
+import { join } from "node:path"
+import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../shared/settings-adapters"
+import { notificationFor, remindsFor, soundFor } from "./notifications"
 import { resolveShellRoute } from "./routes"
 
 describe("shell route handling", () => {
@@ -38,5 +41,36 @@ describe("turn notifications", () => {
     expect(notificationFor(asked, { ...on, permissions: false })).toBeUndefined()
     expect(notificationFor(failed, { ...on, errors: false })).toBeUndefined()
     expect(notificationFor(idle, undefined)).toBeUndefined()
+  })
+})
+
+describe("turn sounds", () => {
+  const idle = { type: "session.idle", properties: { sessionID: "s" } } as never
+  const asked = { type: "permission.asked", properties: { sessionID: "s", permission: "bash" } } as never
+  const failed = { type: "session.error", properties: { sessionID: "s", error: { data: { message: "boom" } } } } as never
+  const sounds = CODEPUPPY_SETTINGS_DEFAULTS.sounds
+
+  test("each kind picks the user's clip only when its sound switch is on", () => {
+    expect(soundFor(idle, sounds)).toBe(sounds.agent)
+    expect(soundFor(asked, sounds)).toBe(sounds.permissions)
+    expect(soundFor(failed, sounds)).toBe(sounds.errors)
+    expect(soundFor(idle, { ...sounds, agentEnabled: false })).toBeUndefined()
+    expect(soundFor(asked, { ...sounds, permissionsEnabled: false })).toBeUndefined()
+    expect(soundFor(failed, { ...sounds, errorsEnabled: false })).toBeUndefined()
+    expect(soundFor(idle, undefined)).toBeUndefined()
+  })
+
+  test("a subagent session's completion and error do not remind; approvals always may", () => {
+    const parentOf = (id: string) => (id === "s" ? "root" : undefined)
+    expect(remindsFor(idle, parentOf)).toBe(false)
+    expect(remindsFor(failed, parentOf)).toBe(false)
+    expect(remindsFor(asked, parentOf)).toBe(true)
+    expect(remindsFor(idle, () => undefined)).toBe(true)
+  })
+
+  test("the clips ship with ui-mac itself, including every default", () => {
+    const owned = readdirSync(join(import.meta.dir, "../assets/audio")).filter((file) => file.endsWith(".aac")).map((file) => file.slice(0, -4))
+    for (const id of [sounds.agent, sounds.permissions, sounds.errors]) expect(owned).toContain(id)
+    expect(owned).toHaveLength(45) // 旧设置可选的全部片段,用户以前选过哪一段都还在
   })
 })

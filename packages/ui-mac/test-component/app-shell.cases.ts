@@ -2,7 +2,7 @@
 // 点得到的结果。独立进程运行(mock.module("solid-js") 会污染同进程其它文件),宿主见 src/renderer/subprocess-cases.test.ts。
 //
 // 反向验证(实测):settings-store 失败分支把这一行的在途改动丢掉 ⇒「失败保留选择」那条转红;外壳 keepAlive 去掉 chat ⇒
-// 「对话工作区隐藏不卸载」那条转红。
+// 「对话工作区隐藏不卸载」那条转红;自动化面板里放回冻结 `useServer()` ⇒「挂进新外壳」那条转红。
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
@@ -317,5 +317,74 @@ describe("外壳(AC-02 / AC-13)", () => {
     key(input, "Enter")
     await flush(5)
     expect(opened).toEqual(["s1"])
+  })
+
+  test("自动化与定制中心在新外壳的主区里挂得上(不在旧 AppInterface 里,也不借冻结 provider)", async () => {
+    // 没列出的窗口能力一律给「空回答」:订阅类返回撤销函数,其余异步返回 undefined。本条只看两个面板挂没挂进主区。
+    const permissive = (name: string): unknown =>
+      new Proxy(function () {}, {
+        get: (_target, prop) => (prop === "then" ? undefined : permissive(String(prop))),
+        apply: () => (/^(subscribe|on[A-Z])/.test(name) ? () => {} : Promise.resolve(undefined)),
+      })
+    const stub = (explicit: Record<string, unknown>): unknown =>
+      new Proxy(explicit, {
+        get: (target, prop) => {
+          const value = target[String(prop)]
+          if (value === undefined) return prop === "then" ? undefined : permissive(String(prop))
+          return value && typeof value === "object" && !Array.isArray(value) ? stub(value as Record<string, unknown>) : value
+        },
+      })
+    ;(window as unknown as { api: unknown }).api = stub({
+      auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      automations: {
+        list: async () => ({ tasks: [], state: { pausedAll: false }, loginItem: false }),
+        onEvent: () => () => {},
+        loginItem: async () => ({ openAtLogin: false }),
+        cloudSync: async () => ({ schedules: [], pulled: { pulled: 0 } }),
+      },
+    })
+    const { MemoryRouter, Route } = await import("@solidjs/router")
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const shell = await import("../src/renderer/shell/index")
+    shell.setShellMode("chat")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    const view = () =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => undefined,
+                chat: () => document.createElement("div"),
+                onOpenSession: () => {},
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      })
+    mount(() => MemoryRouter({ get children() { return Route({ path: "*", component: view }) } }))
+    await flush(5)
+    const railButton = (label: string) => host.querySelector(`.rail [aria-label="${label}"]`)
+
+    click(railButton("自动化"))
+    await flush(20)
+    const automations = host.querySelector('.ui-shell-slot[data-mode="automations"]')
+    expect(automations?.querySelector('[data-top-level-page="automation"]')).not.toBeNull()
+
+    click(railButton("定制中心"))
+    await flush(20)
+    const extensions = host.querySelector('.ui-shell-slot[data-mode="extensions"]')
+    expect(extensions?.querySelector('[role="region"], [data-top-level-page]')).not.toBeNull()
+    expect(text(extensions)).toContain("连接器")
   })
 })

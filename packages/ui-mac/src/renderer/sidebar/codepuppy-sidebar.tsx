@@ -47,7 +47,7 @@ import { projectSidebarGroups } from "./project-display"
 import type { AuthState } from "../../preload/types"
 import { extHubOpen, setExtHubOpen, toggleExtHub } from "../extensions/ext-hub-state"
 import { rememberRoute, restoredRoute } from "../reload-place-store"
-import { automationOpen, setAutomationOpen, toggleAutomation } from "../automations/automation-state"
+import { automationOpen, registerAutomationRunOpener, setAutomationOpen, toggleAutomation } from "../automations/automation-state"
 import { setSettingsOpen, settingsOpen } from "../codepuppy-ui/settings-state"
 import { sessionNotFoundShown } from "@opencode-ai/app/surface/session-not-found-state"
 import { dismissMenu, dismissMenuOnEscape, focusFirstMenuItem } from "./menu-a11y"
@@ -170,6 +170,14 @@ export function CodePuppySidebar(props: {
   // REQ-126 CODE-C(#656):建 draft 的两个上游 authority,经 codepuppy-ui/providers 转口(ADR-016)。
   const tabs = useTabs()
   const server = useServer()
+  // #1911 3A:自动化面板不再自己借冻结 provider;旧外壳在这里登记「打开运行会话」(登记后台自动化引擎再跳转),
+  // 行为与原面板内联实现逐条相同。新外壳由 shell/root.tsx 的路由出口登记自己的实现。
+  onCleanup(
+    registerAutomationRunOpener((connection, sessionID) => {
+      server.add({ type: "http", http: { url: connection.url }, displayName: "后台自动化" })
+      routerNavigate(hrefFor.session(connection.serverKey, sessionID))
+    }),
+  )
   // 默认对话目录 `~/Alpha` 的唯一解析点(ADR-025 / CODE-D 抽出);这里只**消费**,不另写一份。
   const defaultWorkspaceDir = createDefaultWorkspaceDir()
 

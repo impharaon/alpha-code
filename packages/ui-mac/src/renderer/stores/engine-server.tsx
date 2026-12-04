@@ -25,7 +25,13 @@ export function createEngineServer(input: {
   const [state, setState] = createStore({ active: input.defaultServer, health: {} as Record<string, boolean | undefined> })
   const clients = new Map<string, { identity: string; client: EngineClient; sync: EngineSync }>()
 
-  const list = () => input.servers()
+  // 运行中临时加入的连接(后台自动化引擎等);与传入清单按 key 去重,传入的优先。
+  const [added, setAdded] = createStore<Conn.Http[]>([])
+  const list = (): readonly Conn.Any[] => {
+    const base = input.servers()
+    const known = new Set(base.map((conn) => ServerConnection.key(conn)))
+    return [...base, ...added.filter((conn) => !known.has(ServerConnection.key(conn)))]
+  }
   const find = (key: Conn.Key) => list().find((conn) => ServerConnection.key(conn) === key)
   const current = () => find(state.active) ?? list()[0]
 
@@ -67,6 +73,14 @@ export function createEngineServer(input: {
     isLocal: () => ServerConnection.local(current()),
     setActive(key: Conn.Key) {
       if (state.active !== key) setState("active", key)
+    },
+    /** 加入一个 HTTP 连接(同 key 则更新)并设为活动;返回它的 key。 */
+    add(conn: Conn.Http): Conn.Key {
+      const key = ServerConnection.key(conn)
+      const at = added.findIndex((item) => ServerConnection.key(item) === key)
+      setAdded(at === -1 ? added.length : at, conn)
+      setState("active", key)
+      return key
     },
     /** 活动(或指定)服务器的原生客户端。 */
     client: (key?: Conn.Key) => entry(key)?.client,

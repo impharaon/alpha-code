@@ -6,7 +6,7 @@
 import { MemoryRouter, Route as RouterRoute, useLocation, useNavigate } from "@solidjs/router"
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
 import type { DesktopTheme } from "../../shared/theme-contract"
-import type { Route } from "../../shared/route-manifest"
+import { hrefFor, type Route } from "../../shared/route-manifest"
 import type { Platform } from "../services/platform"
 import { PlatformProvider } from "../stores/platform"
 import { ThemeProvider } from "../stores/theme"
@@ -19,7 +19,9 @@ import { useServerSync } from "../stores/engine-sync"
 import { TerminalChannelProvider } from "../stores/terminal-channel"
 import { Button, EmptyState, Toaster } from "../design-system"
 import { settingsStore } from "../features/settings"
-import { notificationFor } from "./notifications"
+import { registerAutomationRunOpener } from "../automations/automation-state"
+import { notificationFor, remindsFor, soundFor } from "./notifications"
+import { playNotificationSound } from "../services/notification-sound"
 import { resolveShellRoute } from "./routes"
 
 export type RootShellProps = {
@@ -135,7 +137,11 @@ function TurnNotifications(props: { platform: Platform; openSession?: (directory
   const settings = settingsStore()
   onCleanup(
     sync.on((directory, event) => {
-      const notice = notificationFor(event, settings.value()?.notifications)
+      const parentOf = (sessionID: string) => sync.directory(directory).state.session.find((session) => session.id === sessionID)?.parentID
+      if (!remindsFor(event, parentOf)) return
+      const current = settings.value()
+      void playNotificationSound(soundFor(event, current?.sounds))
+      const notice = notificationFor(event, current?.notifications)
       if (!notice) return
       void props.platform.notify(notice.title, notice.body, () => props.openSession?.(directory, notice.sessionID))
     }),
@@ -183,6 +189,13 @@ function RouteOutlet(props: { render: (route: Accessor<Route>) => JSX.Element })
     const next = outcome()
     if (next.kind === "redirect") navigate(next.href, { replace: true })
   })
+  // 自动化面板「打开运行会话」:后台自动化引擎加进本窗口的服务器清单,再去它的规范会话地址。
+  onCleanup(
+    registerAutomationRunOpener((connection, sessionID) => {
+      const key = server.add({ type: "http", http: { url: connection.url }, displayName: "后台自动化" })
+      navigate(hrefFor.session(key, sessionID))
+    }),
+  )
   const route = createMemo<Route | undefined>((previous) => {
     const next = outcome()
     return next.kind === "render" ? next.route : previous

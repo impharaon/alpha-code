@@ -126,7 +126,6 @@ import { runBootDanglingSweep } from "./boot-dangling-sweep"
 import { creditDanglingSweepForSpawn } from "./dangling-sweep-latch"
 
 
-import { sweepLegacyCloudMcpAuthEntry } from "./cloud-mcp-auth-sweep"
 
 
 
@@ -975,16 +974,6 @@ const main = Effect.gen(function* () {
   } else {
     // `#982`: only a gap-free sweep credits the spawn throat latch.
     creditDanglingSweepForSpawn()
-  }
-  // REQ-144 T3(#1196):退役交互式 OAuth 后,引擎共享凭证库 mcp-auth.json 里遗留的
-  // `cloud` entry(codeVerifier/oauthState 中间态或旧 tokens)一次性清扫。只摘 `cloud`
-  // 这一个 alpha 治理的键,第三方 entry 逐字保留;`oauth:false`(#1195)后引擎不再写它,
-  // 首次摘除后收敛为 no-op。清扫失败不阻断启动(是清理,不是执法)。
-  try {
-    const swept = sweepLegacyCloudMcpAuthEntry(engineStorage.data)
-    if (swept.action === "removed") logger.log("[req144-t3] removed legacy interactive-OAuth cloud entry from mcp-auth.json")
-  } catch (error) {
-    logger.warn("[req144-t3] legacy cloud mcp-auth sweep failed (non-fatal)", error)
   }
   ensureCodePuppyLayoutDefault()
   // Packaged builds only: on macOS this sets the user-level Launch Services handler pref to the

@@ -171,21 +171,16 @@ describe("Alpha Permission real Solid render", () => {
     mount(async (command) => receipt(command))
     await flush()
 
-    // #1617:主体助手不上卡;动作写人话,资源原样列出;范围 / 期限写人话,不带会话 ID 等原始值。
+    // #1617:主体助手不上卡;动作写人话,资源原样列出。请求的 scope / expiresAt 是引擎的形状,不是授权的范围与期限,
+    // 不上卡;「记住」的范围与期限由记住框按请求种类写(#1910 起只有 sha256 快照指纹,没有另一种请求)。
     expect(document.querySelector('[data-permission-fact="subject"]')).toBeNull()
     expect(document.querySelector('[data-permission-fact="action"]')?.textContent).toBe("运行命令")
     expect(document.querySelector('[data-permission-fact="resources"]')?.textContent).toContain("pwd")
     expect(document.querySelector('[data-permission-fact="resources"]')?.textContent).toContain("src/**")
-    expect(document.querySelector('[data-permission-fact="scope"]')?.textContent).toBe("适用范围本次会话")
-    // 期限写人话(本地时区),不露 ISO / UTC;夹具的 2030-01-01 00:00 UTC 在本机时区下换算成年月日时分。
-    const due = new Date(1_893_456_000_000)
-    const clock = `${String(due.getHours()).padStart(2, "0")}:${String(due.getMinutes()).padStart(2, "0")}`
-    expect(document.querySelector('[data-permission-fact="expiry"]')?.textContent).toBe(
-      `期限${due.getFullYear()} 年 ${due.getMonth() + 1} 月 ${due.getDate()} 日 ${clock} 前`,
-    )
-    expect(document.querySelector('[data-permission-fact="expiry"]')?.textContent).not.toMatch(/UTC|T\d\d:/)
+    expect(document.querySelector('[data-permission-fact="scope"]')).toBeNull()
+    expect(document.querySelector('[data-permission-fact="expiry"]')).toBeNull()
     expect(document.querySelector("[role='dialog']")?.textContent).not.toContain("待契约")
-    expect(document.querySelector(".a-permission-grant-note")?.textContent).toContain(zh["codepuppy.permission.alwaysNote"])
+    expect(document.querySelector("[role='dialog']")?.textContent).not.toMatch(/UTC|T\d\d:/)
   })
 
   test("submits once, always, and reject as #433 DecisionCommand values", async () => {
@@ -208,21 +203,15 @@ describe("Alpha Permission real Solid render", () => {
       expect(command.requestFingerprint).toBe(request.fingerprint)
       expect(command.decisionID.startsWith("pdec_")).toBeTrue()
     })
-    expect(commands[0]).not.toHaveProperty("grantScope")
-    expect(commands[1]).toMatchObject({
-      decision: "always",
-      grantScope: { kind: "project", projectID: "prj_alpha" },
-      grantExpiresAt: null,
-    })
-    expect(commands[2]).not.toHaveProperty("grantExpiresAt")
+    // 命令只带快照指纹与决定;「记住」的范围由请求自己的 save 与策略事实决定,不在命令里。
+    for (const command of commands) expect(Object.keys(command).sort()).toEqual(["decision", "decisionID", "requestFingerprint"])
   })
 
-  test("fails closed when the request has no savable resources for always", async () => {
+  test("no savable resources: no middle button at all, once and reject stay", async () => {
     mount(async (command) => receipt(command), "prj_alpha", { ...request, save: undefined })
     await flush()
 
-    expect(decision("always").disabled).toBeTrue()
-    expect(decision("always").title).toContain(zh["codepuppy.permission.noSavedResources"])
+    expect(document.querySelector('[data-permission-decision="always"]')).toBeNull()
     expect(decision("once").disabled).toBeFalse()
     expect(decision("reject").disabled).toBeFalse()
   })
@@ -232,7 +221,6 @@ describe("Alpha Permission real Solid render", () => {
     await flush()
 
     expect(decision("always").disabled).toBeTrue()
-    expect(decision("always").title).toContain(zh["codepuppy.permission.projectUnverified"])
     expect(decision("once").disabled).toBeFalse()
     expect(decision("reject").disabled).toBeFalse()
   })
@@ -256,7 +244,8 @@ describe("Alpha Permission real Solid render", () => {
     await flush()
 
     // #1617:「谁在请求」不再上卡 —— 主体缺失照样核不实、自动拒绝,只是卡上没有那一格。
-    if (fact === "subject") expect(document.querySelector('[data-permission-fact="subject"]')).toBeNull()
+    if (fact === "subject" || fact === "scope" || fact === "expiresAt")
+      expect(document.querySelector(`[data-permission-fact="${fact === "expiresAt" ? "expiry" : fact}"]`)).toBeNull()
     else
       expect(
         document.querySelector(`[data-permission-fact="${fact === "expiresAt" ? "expiry" : fact}"]`)?.textContent,
@@ -383,7 +372,7 @@ describe("Alpha Permission real Solid render", () => {
     expect(escape.defaultPrevented).toBeTrue()
     expect(pageSawEscape).toBeFalse()
     expect(document.querySelector("[data-codepuppy-permission-panel]")).toBe(panel)
-    for (const fact of ["action", "resources", "scope", "expiry"]) {
+    for (const fact of ["action", "resources"]) {
       expect(panel.querySelector(`[data-permission-fact="${fact}"]`)).not.toBeNull()
     }
   })
@@ -552,7 +541,7 @@ describe("REQ-236 #1575 中间按钮按请求种类", () => {
     decision("always").click()
     await flush()
     expect(commands.map((command) => command.decision)).toEqual(["always"])
-    expect(commands[0]!.requestFingerprint).toBe(`engine-v1:${permissionRequest.id}`)
+    expect(commands[0]!.requestFingerprint).toBe(permissionRequest.fingerprint)
   })
 
   test("AC1 能力轴请求不带可记住的范围:不出现中间按钮,也没有记住框", async () => {
@@ -848,27 +837,6 @@ describe("REQ-236 #1575 中间按钮按请求种类", () => {
     expect(action.querySelector(".a-permission-tool b")?.textContent).toBe(title)
     expect(action.querySelector(".a-permission-tool small")?.textContent).toBe(source)
     expect(card().textContent).not.toContain(permissionRequest.action)
-  })
-
-  test("AC6 新式请求(带 save):中间按钮仍是「始终允许」,照旧创建项目授权,事实(去掉主体)与页脚说明都在", async () => {
-    const commands: PermissionV2DecisionCommand[] = []
-    mount(async (command) => {
-      commands.push(command)
-      return receipt(command)
-    })
-    await flush()
-
-    expect(decision("always").textContent).toBe(zh["codepuppy.permission.always"])
-    expect(rememberBox()).toBeNull()
-    for (const fact of ["action", "resources", "scope", "expiry"])
-      expect(card().querySelector(`[data-permission-fact="${fact}"]`)).not.toBeNull()
-    expect(card().querySelector('[data-permission-fact="subject"]')).toBeNull()
-    // #1617 r1:页脚写人话(永久授权、不会自动过期),不露 grantExpiresAt = null 这类原始字段。
-    expect(document.querySelector(".a-permission-grant-note")?.textContent).toBe("「始终允许」会为当前项目创建永久授权，不会自动过期。")
-    expect(card().textContent).not.toContain("grantExpiresAt")
-    decision("always").click()
-    await flush()
-    expect(commands[0]).toMatchObject({ decision: "always", grantScope: { kind: "project", projectID: "prj_alpha" } })
   })
 })
 

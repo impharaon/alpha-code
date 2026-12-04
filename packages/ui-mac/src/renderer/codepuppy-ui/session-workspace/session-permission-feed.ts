@@ -13,10 +13,10 @@
 //   (owner 裁决 2026-07-25)。
 
 import type {
-  PermissionV2DecisionCommand,
-  PermissionV2DecisionReceipt,
-  PermissionV2Request,
-} from "../../../engine-adapter/contract/v1"
+  ApprovalCommand as PermissionV2DecisionCommand,
+  ApprovalReceipt as PermissionV2DecisionReceipt,
+  ApprovalRequest as PermissionV2Request,
+} from "../../../shared/engine-types"
 import { createStore, type Store } from "solid-js/store"
 
 export type PermissionFeedDelta =

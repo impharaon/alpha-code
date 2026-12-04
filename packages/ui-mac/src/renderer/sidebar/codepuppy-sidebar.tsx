@@ -9,10 +9,13 @@ import { recordWorkspaceOpen } from "../codepuppy-ui/workspace-writable"
 import { createEffect, createMemo, createRoot, createSignal, For, onCleanup, Show } from "solid-js"
 import { Portal } from "solid-js/web"
 import { useBeforeLeave, useLocation, useNavigate, type NavigateOptions } from "@solidjs/router"
-import { ServerConnection, useCommand, useServer, useTabs } from "../codepuppy-ui/providers"
+import { useCommand } from "../stores/commands"
+import { ServerConnection, useServer } from "../stores/engine-server"
+import { useServerSync } from "../stores/engine-sync"
+import { useTabs } from "../stores/tabs"
 import { createDefaultWorkspaceDir, workspaceDisplayName } from "../codepuppy-ui/default-workspace"
 import { beginLaunchDraftHandoff, endLaunchDraftHandoff } from "../codepuppy-ui/launch-draft-handoff"
-import { useTheme } from "@opencode-ai/ui/theme/context"
+import { useTheme } from "../stores/theme"
 import { t } from "../i18n"
 import { pushToast } from "../codepuppy-ui/Toast"
 import { sessionDisplayTitle } from "../codepuppy-ui/session-title"
@@ -49,7 +52,6 @@ import { extHubOpen, setExtHubOpen, toggleExtHub } from "../extensions/ext-hub-s
 import { rememberRoute, restoredRoute } from "../reload-place-store"
 import { automationOpen, registerAutomationRunOpener, setAutomationOpen, toggleAutomation } from "../automations/automation-state"
 import { setSettingsOpen, settingsOpen } from "../codepuppy-ui/settings-state"
-import { sessionNotFoundShown } from "@opencode-ai/app/surface/session-not-found-state"
 import { dismissMenu, dismissMenuOnEscape, focusFirstMenuItem } from "./menu-a11y"
 import { ProblemsEntry } from "./problems-entry"
 import { Card } from "../codepuppy-ui/Card"
@@ -105,7 +107,7 @@ async function copyText(text: string): Promise<boolean> {
 // 新增覆盖层时把它加进这里,漏加由 overlay-close 闸门的参数化矩阵判红,不假装架构能挡。
 /** 内嵌 sidecar 的稳定 server key,由上游自己的 `ServerConnection.key` 派生 —— 不硬编码
  *  "sidecar" 这个字面量,上游改 key 算法时这里跟着变(改没了则 typecheck 红)。 */
-const EMBEDDED_SIDECAR_KEY = ServerConnection.key({ type: "sidecar", variant: "base", http: { url: "" } })
+const EMBEDDED_SIDECAR_KEY: string = ServerConnection.key({ type: "sidecar", variant: "base", http: { url: "" } })
 
 /** Conversation rows a project draws before the quiet 「显示更多」 row (frame `#home`: four). */
 const SESSIONS_SHOWN = 4
@@ -170,6 +172,7 @@ export function CodePuppySidebar(props: {
   // REQ-126 CODE-C(#656):建 draft 的两个上游 authority,经 codepuppy-ui/providers 转口(ADR-016)。
   const tabs = useTabs()
   const server = useServer()
+  const sync = useServerSync()
   // #1911 3A:自动化面板不再自己借冻结 provider;旧外壳在这里登记「打开运行会话」(登记后台自动化引擎再跳转),
   // 行为与原面板内联实现逐条相同。新外壳由 shell/root.tsx 的路由出口登记自己的实现。
   onCleanup(
@@ -222,7 +225,7 @@ export function CodePuppySidebar(props: {
     if (automationOpen()) return t("codepuppy.sidebar.automation")
     if (extHubOpen()) return t("codepuppy.sidebar.plugins")
     // A missing conversation has no workspace to name itself: the chrome writes the title (frame #not-found).
-    if (sessionNotFoundShown()) return t("codepuppy.session.notFoundTitle")
+    if (sync.global.sessionNotFound) return t("codepuppy.session.notFoundTitle")
     // A session names itself: the workspace renders its breadcrumb into the top bar.
     return parseRoute(location.pathname).kind === "session" ? undefined : t("codepuppy.newSession.title")
   }
@@ -797,7 +800,7 @@ export function CodePuppySidebar(props: {
   type DraftTarget = { directory: string; isDefaultWorkspace: boolean }
   const resolveDraftTarget = async (): Promise<DraftTarget | undefined> => {
     if (server.key !== EMBEDDED_SIDECAR_KEY) {
-      const known = server.projects.list()[0]?.worktree
+      const known = sync.global.projects[0]?.worktree
       return known ? { directory: known, isDefaultWorkspace: false } : undefined
     }
     // ADR-025 修订(2026-07-28):未显式选择目录时一律落默认对话目录,不再「上次使用优先」——
@@ -890,7 +893,7 @@ export function CodePuppySidebar(props: {
         outcome = "no-server-key"
         return
       }
-      await tabs.newDraft({ server: ServerConnection.Key.make(projectsKey), directory: target.directory })
+      tabs.newDraft({ server: projectsKey, directory: target.directory })
       step("new_draft", "ok")
       outcome = "navigated"
     } finally {

@@ -14,11 +14,10 @@
 //   ② 本文件由 src/main/tabs-preclean.ts 的 type-only import 钉进 program —— 删掉本文件 =
 //     那边 TS2307 当场红(绕过实验实测,见 PR #929 / #932)。
 
-import type { useTabs } from "@opencode-ai/app"
+import type { Tab as UpstreamTab } from "../renderer/stores/tabs"
 import type { ElectronAPI } from "../preload/types"
 import type { DraftTabContract, SessionTabContract } from "../shared/tabs-preclean-contract"
 
-type UpstreamTab = ReturnType<typeof useTabs>["store"][number]
 type UpstreamSessionTab = Extract<UpstreamTab, { type: "session" }>
 type UpstreamDraftTab = Extract<UpstreamTab, { type: "draft" }>
 type Assert<T extends true> = T

@@ -25,7 +25,7 @@ import { recordWorkspaceOpen } from "./workspace-writable"
 
 import { createEffect, createMemo, createSignal, For, on, Show, type Accessor } from "solid-js"
 import { useNavigate } from "@solidjs/router"
-import { Icon } from "@opencode-ai/ui/v2/icon"
+import { Icon } from "../design-system"
 import { useCommand } from "./providers"
 import { Dialog } from "./Dialog"
 import { Input } from "./Input"
@@ -215,7 +215,7 @@ export function CodePuppySessionSearch(props: {
             aria-expanded={results().length > 0}
             aria-controls="a-search-results"
             aria-activedescendant={activeDescendant()}
-            icon={<Icon name="magnifying-glass" />}
+            icon={<Icon name="search" />}
           />
           <span class="a-search-esc" aria-hidden="true">
             esc {t("codepuppy.search.keyClose")}

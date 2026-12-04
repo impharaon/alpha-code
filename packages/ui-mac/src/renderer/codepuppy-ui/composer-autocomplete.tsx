@@ -59,7 +59,7 @@ import { t } from "../i18n"
 
 type Client = EngineClient
 type CommandApi = ReturnType<typeof useCommand>
-type CommandOption = CommandApi["options"][number]
+type CommandOption = ReturnType<CommandApi["options"]>[number]
 
 export type { MentionPart } from "./composer-autocomplete-core"
 
@@ -295,7 +295,7 @@ export function createComposerAutocomplete(opts: {
           origin: commandOrigin(c, importedSkills()),
         }),
       ),
-      ...opts.command.options
+      ...opts.command.options()
         .filter((o: CommandOption) => !o.disabled && !o.id.startsWith("suggested.") && o.slash)
         .map((o: CommandOption) =>
           toSlashItem({

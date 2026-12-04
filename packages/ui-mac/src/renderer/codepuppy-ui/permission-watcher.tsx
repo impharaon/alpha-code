@@ -6,32 +6,61 @@
 // (不保留旧请求呈现,SSE 增量在 not-ready 期只并入本地列表,不单独成为可信来源);
 // 回复绑 request ID,stale/在途期回复在客户端即被拒绝。
 //
-import { createSignal, onCleanup, Show } from "solid-js"
+import { createEffect, createSignal, on, onCleanup, Show, type Accessor } from "solid-js"
 import { unwrap } from "solid-js/store"
-import type { PermissionSurfaceProps } from "./providers"
 import { PermissionDialog } from "./PermissionDialog"
 import { createPermissionV2Feed } from "./session-workspace/session-permission-feed"
 import type { AuthState } from "../../preload/types"
 import { subscribeAuthState } from "../auth-recovery"
+import type { ApprovalReceipt, ApprovalRequest, PermissionRequest } from "../../shared/engine-types"
+import { useServerSync } from "../stores/engine-sync"
+import { resolveApprovalAgent, toApprovalRequest } from "../services/engine-approvals"
 
-export function PermissionWatcher(props: PermissionSurfaceProps & { directoryContext?: { server: string; origin: string } }) {
+/**
+ * 审批面的数据源 = 服务器同步 store 里当前工作区目录的待审请求;交出前经收据账本记下快照指纹(sha256),
+ * 决定交给同一本账(`ledger.decide`),它在回复前按指纹复核、陈旧即 conflict。
+ */
+export function PermissionWatcher(props: {
+  directory: Accessor<string | undefined>
+  projectID?: string
+  directoryContext?: { server: string; origin: string }
+}) {
+  const sync = useServerSync()
+  const approval = async (request: PermissionRequest): Promise<ApprovalRequest> => {
+    const directory = props.directory()
+    const messages = directory ? sync.directory(directory).state.message[request.sessionID] : undefined
+    return toApprovalRequest(request, await sync.ledger.show(request), resolveApprovalAgent(messages, request.tool?.messageID))
+  }
   const feed = createPermissionV2Feed({
-    list: () => props.client.list(),
-    reply: (requestID, command) => props.client.reply(requestID, command),
+    list: async () => {
+      const directory = props.directory()
+      if (!directory) return []
+      const target = sync.directory(directory)
+      await target.ready()
+      if (target.state.status !== "ready") throw new Error("permission requests are not loaded")
+      return Promise.all(Object.values(target.state.permission).flat().map(approval))
+    },
+    reply: async (requestID, command) => {
+      const outcome = await sync.ledger.decide({ requestID, ...command })
+      if (outcome.type === "receipt") return outcome.receipt
+      throw Object.assign(new Error(outcome.type), { kind: "conflict" })
+    },
   })
-  const unsubscribe = props.client.subscribe({
-    asked: (request) => feed.apply({ type: "asked", request }),
-    replied: (receipt) => feed.apply({ type: "replied", receipt }),
-    connected: () => feed.load(),
-  })
-  feed.load()
+  onCleanup(
+    sync.on((directory, event) => {
+      if (event.type === "server.connected") return feed.load()
+      if (directory !== props.directory()) return
+      if (event.type === "permission.asked") void approval(event.properties).then((request) => feed.apply({ type: "asked", request }))
+      if (event.type === "permission.replied")
+        feed.apply({ type: "replied", receipt: { requestID: event.properties.requestID, resolvedRequestIDs: [event.properties.requestID] } as ApprovalReceipt })
+    }),
+  )
+  // 工作区目录换了就整份重读(那个目录自己的待审请求)。
+  createEffect(on(props.directory, () => feed.load()))
   // REQ-236 `#1575`:「在此项目中始终允许」存进登录账户的分区、未登录存进匿名分区 —— 卡上的范围行据此写。
   const [auth, setAuth] = createSignal<AuthState>()
   onCleanup(subscribeAuthState(setAuth))
-  onCleanup(() => {
-    unsubscribe()
-    feed.dispose()
-  })
+  onCleanup(() => feed.dispose())
 
   return (
     <Show when={feed.state.ready && feed.state.requests[0]} keyed>
@@ -47,7 +76,7 @@ export function PermissionWatcher(props: PermissionSurfaceProps & { directoryCon
             request={raw}
             directoryContext={props.directoryContext}
             onConflict={() => void feed.load()}
-            projectID={raw.scope?.kind === "project" ? raw.scope.projectID : props.projectID}
+            projectID={props.projectID}
             onSubmit={(command) => feed.reply(raw.id, command)}
             onResolved={(receipt) => feed.apply({ type: "replied", receipt })}
             saveToolPolicy={(input) => window.api.toolPolicy.setRecord(input)}

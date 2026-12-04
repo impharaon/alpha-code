@@ -2,7 +2,7 @@ import { mkdirSync, realpathSync, statSync } from "node:fs"
 import { dirname } from "node:path"
 import { randomUUID } from "node:crypto"
 import type { PermissionRequest } from "../shared/engine-types"
-import { canonicalJson, permissionV1Fingerprint, requestFingerprint } from "../shared/permission-fingerprint"
+import { canonicalJson, requestFingerprint } from "../shared/permission-fingerprint"
 import { directoryAccessMetadata, type DirectoryAccessDescriptionInput, type DirectoryAccessDescription, type DirectoryAccessTarget, type DirectoryWriteApproval, type DirectoryWriteApprovalResult, type WriteApprovalKind } from "../shared/directory-write-approval"
 import { plannedWritableTarget, planWriteApproval } from "./process-fence-plan"
 import { LOCAL_SIDECAR_SERVER_KEY, type WorkspaceDirectoryInput } from "./process-fence-profile"
@@ -37,7 +37,7 @@ export function createDirectoryWriteApproval(deps: {
     if (!request) return
     const metadata = directoryAccessMetadata(request.metadata)
     const fingerprint = await requestFingerprint(request)
-    if (request.sessionID !== input.sessionID || request.permission !== "external_directory" || !metadata || metadata.access !== "write" || (input.requestFingerprint !== fingerprint && input.requestFingerprint !== permissionV1Fingerprint(request.id))) throw new Error("conflict")
+    if (request.sessionID !== input.sessionID || request.permission !== "external_directory" || !metadata || metadata.access !== "write" || input.requestFingerprint !== fingerprint) throw new Error("conflict")
     return { request, metadata, fingerprint }
   }
   return {

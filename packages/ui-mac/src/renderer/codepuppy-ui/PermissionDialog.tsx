@@ -1,18 +1,15 @@
 import { workspaceReadonlyMessage } from "./workspace-writable"
 import { directoryAccessMetadata, type DirectoryAccessDescription } from "../../shared/directory-write-approval"
-import { prepareDirectoryWriteApproval } from "../../engine-adapter/contract/receipts"
+import { prepareDirectoryWriteApproval } from "../../shared/permission-fingerprint"
 import type {
-  PermissionV2Decision,
-  PermissionV2DecisionCommand,
-  PermissionV2DecisionReceipt,
-  PermissionV2Request,
-} from "../../engine-adapter/contract/v1"
+  PermissionDecision as PermissionV2Decision,
+  ApprovalCommand as PermissionV2DecisionCommand,
+  ApprovalReceipt as PermissionV2DecisionReceipt,
+  ApprovalRequest as PermissionV2Request,
+} from "../../shared/engine-types"
 import { createSignal, createUniqueId, For, type JSX, onCleanup, onMount, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Portal } from "solid-js/web"
-// 只取这一个纯函数模块(零运行时依赖),不经 `@opencode-ai/app` barrel:barrel 会把整个 app 拖进
-// 审批卡的测试运行时(实测 vite 解析 `@/index.css` 失败)。与 barrel 导出的是同一个文件、同一份实现。
-import { isPermissionV1Fingerprint } from "../../../../codepuppy-app/src/context/permission-v1-adapter"
 import type { ToolPolicyApi } from "../../shared/tool-policy-wire"
 import { approvalToolOf, PROVENANCE_SOURCE_KEYS } from "./session-timeline/cards/tool-card-model"
 import { installSourceLabelKey } from "../extensions/ext-package-presentation"
@@ -30,27 +27,13 @@ export type PermissionDecisionSubmitError = {
   message: string
 }
 
+/** 决定 = 交出时的 sha256 快照指纹 + 一次性决定 id;「记住」的范围由请求自己的 save 与策略事实决定,不在命令里。 */
 export function createPermissionDecisionCommand(
   request: PermissionV2Request,
   decision: PermissionV2Decision,
-  projectID?: string,
   decisionID = `pdec_${crypto.randomUUID()}`,
 ): PermissionV2DecisionCommand {
-  if (decision !== "always") {
-    return {
-      requestFingerprint: request.fingerprint,
-      decisionID,
-      decision,
-    }
-  }
-  if (!projectID) throw new Error("Always permission requires the active project ID")
-  return {
-    requestFingerprint: request.fingerprint,
-    decisionID,
-    decision,
-    grantScope: { kind: "project", projectID },
-    grantExpiresAt: null,
-  }
+  return { requestFingerprint: request.fingerprint, decisionID, decision }
 }
 
 export function PermissionDialog(props: {
@@ -155,7 +138,7 @@ export function PermissionDialog(props: {
       safeDecision,
       state.failed?.command.decision === safeDecision
         ? state.failed.command
-        : createPermissionDecisionCommand(props.request, safeDecision, props.projectID),
+        : createPermissionDecisionCommand(props.request, safeDecision),
     )
   }
 
@@ -180,7 +163,7 @@ export function PermissionDialog(props: {
 
   // 中间按钮:新式请求照旧;能力轴只在有可记住的范围时出现;档位或规则要求每次确认时不出现。
   const showsAlways = () =>
-    approval.kind === "v2" || approval.kind === "project" || (approval.kind === "session" && !!saved?.length)
+    approval.kind === "project" || (approval.kind === "session" && !!saved?.length)
 
   // 记住框只在中间按钮真的能用时画;按钮置灰(缺项目、事实核不实)时卡上只留原因。
   const remember = () => {
@@ -196,7 +179,7 @@ export function PermissionDialog(props: {
   }
 
   // 新式请求的置灰原因仍走按钮悬停提示(不变);其余种类有中间按钮却用不了,只可能是找不到当前项目。
-  const projectMissing = () => approval.kind !== "v2" && showsAlways() && facts.verified && !canAlways()
+  const projectMissing = () => showsAlways() && facts.verified && !canAlways()
 
   return (
     <PermissionPanel
@@ -206,9 +189,6 @@ export function PermissionDialog(props: {
       busy={!!state.busy}
       footer={
         <div class="a-permission-footer">
-          <Show when={approval.kind === "v2"}>
-            <small class="a-permission-grant-note">{t("codepuppy.permission.alwaysNote")}</small>
-          </Show>
           <div class="a-permission-actions">
             <Button
               type="button"
@@ -224,17 +204,7 @@ export function PermissionDialog(props: {
                 type="button"
                 variant="secondary"
                 disabled={!!state.busy || !canAlways() || (!!directoryWrite && !directoryDescription())}
-                title={
-                  !facts.verified
-                    ? t("codepuppy.permission.unverified")
-                    : approval.kind !== "v2"
-                      ? undefined
-                      : !props.projectID?.trim()
-                        ? t("codepuppy.permission.projectUnverified")
-                        : !saved?.length
-                          ? t("codepuppy.permission.noSavedResources")
-                          : undefined
-                }
+                title={!facts.verified ? t("codepuppy.permission.unverified") : undefined}
                 onClick={() => decide("always")}
                 data-permission-decision="always"
               >
@@ -283,7 +253,7 @@ export function PermissionDialog(props: {
         </Show>
       </div>
       {/* 身份轴请求的 patterns 是引擎的放行键(`<binding>@<修订号>` / `call:<id>`),不是资源,不上卡;委派由上面的助手行代替。 */}
-      <Show when={(approval.kind === "v2" || approval.kind === "session") && !what.delegate}>
+      <Show when={approval.kind === "session" && !what.delegate}>
         <div class="a-permission-what" data-permission-fact="resources">
           <Show
             when={facts.resources}
@@ -304,29 +274,7 @@ export function PermissionDialog(props: {
           </Show>
         </div>
       </Show>
-      {/* v1 请求的 scope / expiresAt 是适配器为过核验补的形状,不是授权的范围与期限;那两样由下面的「记住」框按请求种类如实写。 */}
-      <Show when={approval.kind === "v2"}>
-        <dl class="a-kv a-permission-facts" aria-label={t("codepuppy.permission.facts")}>
-          <div class="a-kv-row a-permission-fact" data-permission-fact="scope">
-            <dt class="a-kv-k">{t("codepuppy.permission.scope")}</dt>
-            <dd class="a-kv-v">
-              {facts.scope ? scopeLabel(facts.scope) : t("codepuppy.permission.cannotVerify")}
-              <Show when={!facts.scope}>
-                <small>{t("codepuppy.permission.scopeMissing")}</small>
-              </Show>
-            </dd>
-          </div>
-          <div class="a-kv-row a-permission-fact" data-permission-fact="expiry">
-            <dt class="a-kv-k">{t("codepuppy.permission.expiry")}</dt>
-            <dd class="a-kv-v">
-              {facts.expiry ? expiryLabel(facts.expiry.value) : t("codepuppy.permission.cannotVerify")}
-              <Show when={!facts.expiry}>
-                <small>{t("codepuppy.permission.expiryMissing")}</small>
-              </Show>
-            </dd>
-          </div>
-        </dl>
-      </Show>
+
 
       <Show when={remember()}>
         {(value) => (
@@ -566,7 +514,7 @@ export function permissionRequestFacts(request: PermissionV2Request) {
       : undefined
   const scopeValue = exactFactRecord(request.scope, [
     "kind",
-    request.scope?.kind === "project" ? "projectID" : "sessionID",
+    (request.scope as { kind?: string } | undefined)?.kind === "project" ? "projectID" : "sessionID",
   ])
   const scope =
     scopeValue?.kind === "session" &&
@@ -621,8 +569,7 @@ type ProjectApproval = { kind: "project"; directory?: string; canonical: string;
  */
 function permissionApprovalOf(
   request: PermissionV2Request,
-): { kind: "v2" } | { kind: "session" } | { kind: "every-time" } | ProjectApproval {
-  if (!isPermissionV1Fingerprint(request.fingerprint)) return { kind: "v2" }
+): { kind: "session" } | { kind: "every-time" } | ProjectApproval {
   const policy = errorRecord(request.metadata?.policy)
   if (!policy) return { kind: "session" }
   if (policy.askedBy !== "policy" || typeof policy.canonical !== "string" || typeof policy.bindingDigest !== "string")

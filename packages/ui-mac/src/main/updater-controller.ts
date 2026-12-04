@@ -1,7 +1,7 @@
-import type { UpdaterState } from "@opencode-ai/app/updater"
+import type { UpdaterState } from "../shared/updater-types"
 import { UPDATE_FEED_HOSTS, UPDATE_FEED_OWNER, UPDATE_FEED_REPO } from "./codepuppy-environment"
 
-export type { UpdaterState } from "@opencode-ai/app/updater"
+export type { UpdaterState } from "../shared/updater-types"
 
 export type UpdaterReadyRecord = { version: string }
 

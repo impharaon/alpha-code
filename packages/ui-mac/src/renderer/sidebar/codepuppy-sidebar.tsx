@@ -42,7 +42,7 @@ import {
 } from "./sidebar-state"
 import { type CodePuppyProject, type CodePuppySession, type CodePuppyProjectsApi } from "./use-projects"
 import { updaterSurfaceFor } from "./updater-state-surface"
-import type { UpdaterState } from "@opencode-ai/app/updater"
+import type { UpdaterState } from "../../shared/updater-types"
 import { projectSidebarGroups } from "./project-display"
 import type { AuthState } from "../../preload/types"
 import { extHubOpen, setExtHubOpen, toggleExtHub } from "../extensions/ext-hub-state"

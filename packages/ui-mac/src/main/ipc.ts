@@ -10,7 +10,7 @@ import { basename } from "node:path"
 import { app, BrowserWindow, Notification, clipboard, dialog, ipcMain, shell } from "electron"
 import { registerMcpViewIpc } from "./mcp-app-ipc"
 import type { IpcMainEvent, IpcMainInvokeEvent } from "electron"
-import type { DesktopMenuAction } from "@opencode-ai/app/desktop-menu"
+import type { DesktopMenuAction } from "../shared/desktop-menu-contract"
 
 import type {
   AuthMode,

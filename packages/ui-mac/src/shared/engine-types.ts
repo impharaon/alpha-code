@@ -2,7 +2,7 @@
 // (时间线、停靠区、审阅、文件栏、侧栏、定制中心、审批卡)只读这里,不再取冻结 v1 SDK(`@opencode-ai/*`)或
 // `engine-adapter/contract/*`。形状沿用今天消费方读的那份(0.1.26 界面认的字段),只列被读到的;2.x 引擎自己的类型
 // 只按需从 `@opencode/client/promise` 取纯类型。
-import { OpenCode as EngineLibrary, type FileDiffInfo, type McpServer, type OpenCodeClient, type OpenCodeEvent, type SessionStructuredError } from "@opencode/client/promise"
+import { OpenCode as EngineLibrary, type FileDiffInfo, type McpServer, type OpenCodeClient, type OpenCodeEvent, type PermissionRequest as EnginePermissionRequest, type SessionStructuredError } from "@opencode/client/promise"
 
 // ── 原生引擎客户端 ─────────────────────────────────────────────────────────────────────────────
 // 引擎客户端库的标识符只在这里出现一次:renderer/ 的品牌门禁(i18n/locale-regression.test.ts)按大写产品名扫源码,
@@ -253,6 +253,24 @@ export type PermissionRequest = {
   metadata: Record<string, unknown>
   always: string[]
   tool?: { messageID: string; callID: string }
+}
+
+/**
+ * 2.x 审批请求 → 自有形状(I7a):action → permission、resources → patterns、save → always;工具来源 → tool。
+ * 能力轴(没有 metadata.policy)的 subagent → task、shell → bash(审批卡据此画委派卡与命令卡)。
+ * main(`directory-write-approval` 的回复前重读)与 renderer(事件投影、引导读取)共用这一份。
+ */
+export function toPermissionRequest(request: EnginePermissionRequest): PermissionRequest {
+  const capability = request.metadata?.policy === undefined
+  return {
+    id: request.id,
+    sessionID: request.sessionID,
+    permission: capability && request.action === "subagent" ? "task" : capability && request.action === "shell" ? "bash" : request.action,
+    patterns: request.resources,
+    always: request.save ?? [],
+    metadata: request.metadata ?? {},
+    tool: request.source?.type === "tool" ? { messageID: request.source.messageID, callID: request.source.id } : undefined,
+  }
 }
 
 export type PermissionDecision = "once" | "always" | "reject"

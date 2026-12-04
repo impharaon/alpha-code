@@ -1,4 +1,4 @@
-import type { DesktopTheme } from "@opencode-ai/ui/theme/types"
+import type { DesktopTheme } from "../shared/theme-contract"
 import { BRAND } from "./brand"
 
 // The alpha-code brand theme. 2026-06-23 rebrand: a monochrome system (neutral

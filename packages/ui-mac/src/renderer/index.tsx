@@ -18,7 +18,7 @@ import {
   useCommand,
   useWslServers,
 } from "@opencode-ai/app"
-import type { UpdaterState } from "@opencode-ai/app/updater"
+import type { UpdaterState } from "../shared/updater-types"
 import * as Sentry from "@sentry/solid"
 import type { AsyncStorage } from "@solid-primitives/storage"
 import { useLocation } from "@solidjs/router"

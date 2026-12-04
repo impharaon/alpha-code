@@ -18,7 +18,7 @@ import {
   type StartupTimelineExtra,
   type WslServersEvent,
 } from "./types"
-import type { UpdaterState } from "@opencode-ai/app/updater"
+import type { UpdaterState } from "../shared/updater-types"
 import type { SessionGrantsEndedEventWire } from "./types"
 
 const updaterCallbacks = new Set<(state: UpdaterState) => void>()

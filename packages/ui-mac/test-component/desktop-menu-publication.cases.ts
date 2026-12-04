@@ -17,8 +17,7 @@
 // "alpha-code"。所以「label 缺省」等价于「用户看见旧名」,判据同样落在真模板上。
 
 import { afterEach, describe, expect, mock, test } from "bun:test"
-import { DESKTOP_MENU, desktopMenuVisible, type DesktopMenu, type DesktopMenuPlatform } from "@opencode-ai/app/desktop-menu"
-import { DESKTOP_NATIVE_ENGLISH } from "@opencode-ai/app/i18n/desktop-native"
+import { DESKTOP_MENU, DESKTOP_NATIVE_ENGLISH, desktopMenuVisible, type DesktopMenu, type DesktopMenuPlatform } from "../src/shared/desktop-menu-contract"
 import { RETIRED_MENU_COMMANDS, codepuppyDesktopMenu, publishedMenuCommands } from "../src/shared/desktop-menu-policy"
 
 type NativeItem = {

@@ -5,9 +5,9 @@ import type { DirectoryAccessDescriptionInput, DirectoryAccessDescription, Direc
 import type { NetworkEgressApi } from "../shared/network-egress-wire"
 import type { SourceSearchResultV1, PreparePluginSourceInputV1, PreparePluginSourceResultV1 } from "../main/plugin-sources"
 import type { InstallRequestV1, InstallOutcomeV1, PackageUpdateCheckV1 } from "../shared/plugin-install"
-import type { DesktopMenuAction } from "@opencode-ai/app/desktop-menu"
-import type { WslServersPlatform } from "@opencode-ai/app/wsl/types"
-import type { UpdaterState } from "@opencode-ai/app/updater"
+import type { DesktopMenuAction } from "../shared/desktop-menu-contract"
+import type { WslServersPlatform } from "../shared/wsl-types"
+import type { UpdaterState } from "../shared/updater-types"
 import type { CodePuppyEndpoints } from "../shared/codepuppy-config"
 import type { BuildIdentity } from "../shared/build-identity"
 import type { CodePuppyEnvironmentInfo } from "../main/codepuppy-environment"
@@ -91,7 +91,7 @@ export type {
   WslServerRuntime,
   WslServersEvent,
   WslServersState,
-} from "@opencode-ai/app/wsl/types"
+} from "../shared/wsl-types"
 
 /**
  * `#1667`(#1662 接口文档 I8,基线 S8):renderer 能看到的只有引擎的源地址。口令留在 main,renderer 发往这个源的请求由

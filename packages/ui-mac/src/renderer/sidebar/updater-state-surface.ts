@@ -1,6 +1,6 @@
 // [ac#1207] REQ-147 AC1 —— UpdaterState 的每一个 status 都有确定的用户可见呈现。
 //
-// 单一权威:上游联合类型 `UpdaterState`(@opencode-ai/app/updater)的 `status`。这里只
+// 单一权威:联合类型 `UpdaterState`(shared/updater-types.ts)的 `status`。这里只
 // **消费**那个类型,不重写一份自己的 status 枚举 —— 映射用 `Record<UpdaterState["status"], …>`
 // 标注,上游新增一个 status 而这里没给呈现时,**编译期**就红(tsgo:missing property);
 // 运行时的穷尽性由 updater-state-surface.test.ts 再钉一道(独立字面量清单,不从本文件推导)。
@@ -13,7 +13,7 @@
 // 看见(AC2 的跨重启入口正是 unsolicited 的 ready);up-to-date/error 是一次检查的反馈,
 // 后台自检每次启动都会产生一条 up-to-date,不加门控就是每次启动都挂一条永久噪声。
 
-import type { UpdaterState } from "@opencode-ai/app/updater"
+import type { UpdaterState } from "../../shared/updater-types"
 import type { t } from "../i18n"
 
 type I18nKey = Parameters<typeof t>[0]

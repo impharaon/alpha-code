@@ -2,28 +2,13 @@
 // 的收据、幂等重放、陈旧 409)沿用 engine-adapter/contract/receipts.ts 与 opencode2/approvals.ts(`#1668` I7a、L4 实测的
 // 推导规格):回复前重读比指纹,了结集合取自回复前后订上的 `permission.replied`,到点未确认的不进集合。
 // 「本次会话内允许」(`always`)原样交给引擎 —— 会话内放行由接管的权限内核做(I-05 契约 A),这里不判定。
-import type { FormInfo, PermissionRequest as EnginePermissionRequest } from "@opencode/client/promise"
-import type { ApprovalCommand, EngineApi, ApprovalReceipt, ApprovalRequest, PermissionDecision, PermissionRequest, QuestionRequest } from "../../shared/engine-types"
+import type { FormInfo } from "@opencode/client/promise"
+import { toPermissionRequest, type ApprovalCommand, type EngineApi, type ApprovalReceipt, type ApprovalRequest, type PermissionDecision, type PermissionRequest, type QuestionRequest } from "../../shared/engine-types"
+
+export { toPermissionRequest }
 
 /** 回复后等连带了结信号的上限;正常路径在最后一条到达时就结束。 */
 export const SETTLE_MS = 2_000
-
-/**
- * 2.x 审批请求 → 自有形状(I7a):action → permission、resources → patterns、save → always;工具来源 → tool。
- * 能力轴(没有 metadata.policy)的 subagent → task、shell → bash(审批卡据此画委派卡与命令卡)。
- */
-export function toPermissionRequest(request: EnginePermissionRequest): PermissionRequest {
-  const capability = request.metadata?.policy === undefined
-  return {
-    id: request.id,
-    sessionID: request.sessionID,
-    permission: capability && request.action === "subagent" ? "task" : capability && request.action === "shell" ? "bash" : request.action,
-    patterns: request.resources,
-    always: request.save ?? [],
-    metadata: request.metadata ?? {},
-    tool: request.source?.type === "tool" ? { messageID: request.source.messageID, callID: request.source.id } : undefined,
-  }
-}
 
 /** 2.x 的提问是一张 `metadata.kind === "question"` 的表单;别的表单不是提问。 */
 export function toQuestion(form: FormInfo): QuestionRequest | undefined {
@@ -57,25 +42,8 @@ export function answersOf(answer: Record<string, string | string[]>) {
     .map((key) => (Array.isArray(answer[key]) ? (answer[key] as string[]) : [String(answer[key])]))
 }
 
-// ── 指纹 ─────────────────────────────────────────────────────────────────────────────────────────
-/** Canonical JSON:键按 localeCompare 排序、丢 undefined、数组保序。 */
-export function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`
-  if (value && typeof value === "object") {
-    const entries = Object.entries(value).filter(([, item]) => item !== undefined).sort(([a], [b]) => a.localeCompare(b))
-    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`
-  }
-  const encoded = JSON.stringify(value)
-  if (encoded === undefined) throw new Error("permission request contains a non-JSON value")
-  return encoded
-}
-
-/** 所显示请求的指纹:`{sessionID, permission, patterns, always, metadata, tool}` 的 sha256(小写十六进制)。 */
-export async function requestFingerprint(request: PermissionRequest) {
-  const { sessionID, permission, patterns, always, metadata, tool } = request
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonicalJson({ sessionID, permission, patterns, always, metadata, tool })))
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")
-}
+// ── 指纹 ── 唯一算法在 shared/permission-fingerprint.ts(main 的回复前复核读同一份)。
+import { requestFingerprint } from "../../shared/permission-fingerprint"
 
 /** 还原发起审批的助手:精确消息 → 会话内最后一条带 agent 的助手消息;都取不到交回 undefined(审批卡据此 fail-closed)。 */
 export function resolveApprovalAgent(messages: ReadonlyArray<{ id: string; role: string; agent?: string }> | undefined, messageID?: string) {

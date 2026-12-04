@@ -4,7 +4,7 @@
  * behavior (lazy tree loads, debounce/abort, identity binding) without app contexts.
  */
 
-import { createSignal, Show } from "solid-js"
+import { createSignal, Show, type JSX } from "solid-js"
 import {
   sameSessionIdentity,
   type CodePuppySessionIdentity,
@@ -118,7 +118,7 @@ export function createFilesHarness(options?: {
   return { View, calls, setTabsAll, setTabActive, setChangeKinds, setStillCurrent, state: () => state! }
 }
 
-export function createShellHarness(panels: SessionRailPanelRenderers) {
+export function createShellHarness(panels: SessionRailPanelRenderers, timeline?: (rail: SessionRailApi) => JSX.Element) {
   const identity: CodePuppySessionIdentity = { serverKey: "sidecar", directory: "/tmp/workspace", sessionID: "ses_rail" }
   const snapshot: CodePuppySessionLiveSnapshot = { identity, project: "workspace", title: "整理架构说明", activity: "idle" }
   const [current, setCurrent] = createSignal<CodePuppySessionLiveSnapshot | undefined>(snapshot)
@@ -128,21 +128,25 @@ export function createShellHarness(panels: SessionRailPanelRenderers) {
   }
   const Shell = () => {
     setRightPanelOpen(true) // 右栏生产默认收起;这批用例验的是展开后的页签条
-    return <SessionWorkspaceShell live={live} panels={panels} />
+    return <SessionWorkspaceShell live={live} panels={panels} timeline={timeline} />
   }
   return { Shell, setSnapshot: setCurrent, identity }
 }
 
-/** Shell + fake rail panels for the rail-integration cases (JSX lives here, in transformed code). */
+/** Shell + fake review panel for the rail-integration cases (JSX lives here, in transformed code).
+ *  会话右栏的文件页签由 SessionRightRail 自己画(ADR-058),rail api 经时间线 renderer 拿到(与生产同一条)。 */
 export function createShellCaseHarness() {
   let railApi: SessionRailApi | undefined
-  const harness = createShellHarness({
-    files: (rail) => {
-      railApi = rail
-      return <div data-fake-files-panel />
+  const harness = createShellHarness(
+    {
+      files: () => null,
+      review: (rail) => <div data-fake-review-panel>{rail.reviewTarget()?.file ?? ""}</div>,
     },
-    review: (rail) => <div data-fake-review-panel>{rail.reviewTarget()?.file ?? ""}</div>,
-  })
+    (rail) => {
+      railApi = rail
+      return <div data-fake-timeline />
+    },
+  )
   return { Shell: harness.Shell, rail: () => railApi, setSnapshot: harness.setSnapshot, identity: harness.identity }
 }
 

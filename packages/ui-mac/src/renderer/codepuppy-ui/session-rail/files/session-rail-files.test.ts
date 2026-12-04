@@ -126,7 +126,8 @@ describe("REQ-125 C3 design-token and shell-seam ratchets", () => {
     expect(shell).toContain(`export type SessionRailPanel = "review" | "files" | "terminal" | "artifacts"`)
     expect(shell).toContain(`data-codepuppy-session-rail-tab={kind}`)
     expect(shell).toContain("jumpToReview")
-    expect(workspace).toContain("SessionRailFiles")
+    // ADR-058 决定 1:会话页的文件页签由右栏 SessionRightRail 画(SessionRailFiles 只留在首页右栏)。
+    expect(shell).toContain("<SessionRightRail")
   })
 
   test("review target stays identity-bound (I8): payload carries the triple, reads are gated by accepts", () => {

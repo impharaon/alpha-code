@@ -1,13 +1,10 @@
-import type {
-  Settings,
-  SettingsAuthorityCoordinator,
-  SettingsAuthoritySnapshot,
-} from "@opencode-ai/app"
-import type {
-  CodePuppySettings,
-  SettingsAuthority,
-  SettingsReadResult,
-  SettingsWriteResult,
+import {
+  CODEPUPPY_SETTINGS_DEFAULTS,
+  type CodePuppySettings,
+  type SettingsAuthority,
+  type SettingsAuthorityCoordinator,
+  type SettingsReadResult,
+  type SettingsWriteResult,
 } from "../../shared/settings-adapters"
 
 type SettingsAdapterApi = {
@@ -18,7 +15,7 @@ type SettingsAdapterApi = {
 
 export function createSettingsAuthorityCoordinator(api: SettingsAdapterApi) {
   const state: { authority?: SettingsAuthority; tail: Promise<void> } = { tail: Promise.resolve() }
-  const listeners = new Set<(snapshot: SettingsAuthoritySnapshot) => void>()
+  const listeners = new Set<(snapshot: SettingsAuthority) => void>()
 
   const enqueue = <Result>(operation: () => Promise<Result>) => {
     const result = state.tail.then(operation)
@@ -33,7 +30,7 @@ export function createSettingsAuthorityCoordinator(api: SettingsAdapterApi) {
       value: structuredClone(authority.value),
       revision: authority.revision,
     }
-    const snapshot: SettingsAuthoritySnapshot = {
+    const snapshot: SettingsAuthority = {
       value: structuredClone(authority.value),
       revision: authority.revision,
     }
@@ -54,11 +51,18 @@ export function createSettingsAuthorityCoordinator(api: SettingsAdapterApi) {
     if (result.ok) return { value: structuredClone(result.value), revision: result.revision }
     throw new Error(`Settings authority unavailable: ${result.code}`)
   }
+  /** design §4.5:修复时的重基初值 —— 损坏的权威以默认值 + 它自己的 revision 覆写。 */
+  const repairBase = (result: SettingsReadResult): SettingsAuthority => {
+    if (!result.ok && result.code === "authority-invalid")
+      return { value: structuredClone(CODEPUPPY_SETTINGS_DEFAULTS), revision: result.revision }
+    return requireAuthority(result)
+  }
   const commit = async (
-    change: (current: Settings) => Settings,
+    change: (current: CodePuppySettings) => CodePuppySettings,
     attempts: number,
-  ): Promise<SettingsAuthoritySnapshot> => {
-    const authority = state.authority ?? requireAuthority(trackRead(await api.read()))
+    base?: SettingsAuthority,
+  ): Promise<SettingsAuthority> => {
+    const authority = base ?? state.authority ?? requireAuthority(trackRead(await api.read()))
     const value = change(structuredClone(authority.value))
     const validated = await api.validate(value)
     if (!validated.ok) throw new Error(`Settings candidate rejected: ${validated.code}`)
@@ -79,6 +83,8 @@ export function createSettingsAuthorityCoordinator(api: SettingsAdapterApi) {
   const coordinator: SettingsAuthorityCoordinator = {
     read: () => client.read().then(requireAuthority),
     update: (change) => enqueue(() => commit(change, 2)),
+    repair: (change = (current) => current) =>
+      enqueue(async () => commit(change, 2, repairBase(trackRead(await api.read())))),
     subscribe(listener) {
       listeners.add(listener)
       if (state.authority) {

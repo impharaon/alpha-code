@@ -1,0 +1,16 @@
+/* ⌘K 面板在设计系统 .ui-cmdk 之上的运行时补充:真实输入框、可滚动结果、贴顶对齐(已批样张 #command-palette)。 */
+.ui-cmdk-scrim { align-items: flex-start; padding-top: 96px; }
+.ui-cmdk-in .ui-cmdk-q {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--a-text);
+  font: inherit;
+}
+.ui-cmdk-in .ui-cmdk-q::placeholder { color: var(--a-text-tertiary); }
+.ui-cmdk-body { overflow-y: auto; }
+.ui-cmdk-i { cursor: pointer; }
+.ui-cmdk-i .ellipsis { min-width: 0; }
+.ui-cmdk-f-end { margin-left: auto; }

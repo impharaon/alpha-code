@@ -155,8 +155,24 @@ last_reviewed: 2026-12-04
 
 3C 开工前先核实 design §10「已知未闭合」②③(MCP 后台任务快照端口、CLI 与语音模型安装器入口)。
 
+### 3A 改动(本车道已提交,未接线到入口)
+- `shell/`:`RootShell`(Platform/Theme/Command/Dialog/Tabs/Layout/EngineServer 栈、引擎健康门与恢复、菜单命令桥、回合完成/出错/待批准系统通知、按服务器与目录键控的终端通道)与 `ShellRoutes`(规范路由、`/:dir` → 新对话入口、旧 `/:dir/session/:id` 单服务器时转规范地址否则回首页);`AppShell`(48px 窄栏 + 头像菜单、四模式 248px 左栏均带可见「搜索… ⌘K」、对话保活 `display:none`、顶栏「问题 N」与会话 ⋯ / 活动胶囊插槽、更新就绪胶囊)。`renderer/index.tsx` 未改,由整合方切换。
+- `features/command-palette`:分组搜索(设置/对话/项目文件/扩展/快捷操作)、异步文件查询防抖可取消、上下回绕、回车先关后执行、Esc 归还焦点。
+- `features/settings`:720px 分组卡片 + 左栏;`settings-store` 经 `settingsAuthorityCoordinator` 自动保存,行尾保存中/已保存/失败+重试且保留输入,`authority-invalid` 横幅与显式恢复;常规/外观/通知/快捷键/运行权限/工具权限/联网批准/记忆存储/诊断与恢复;账户/模型/记忆/运行环境四个插槽留给 3C(`registerSettingsSlot`)。
+- `features/{extensions,automations}`:上下文左栏(分类与已装项、筛选与任务)+ 原面板经 `mount` 挂进主区,能力不减。
+- 令牌:`design-system/tokens.css` 删旧 `:root` 值层,V2 三块同时作用于 `:root` 与 `.ui-root`;旧界面仍引用而 V2 没有的令牌并在各块末尾,10 个零引用旧令牌删除;对比度/权限色断言改读选择器列表。
+
+### 3A 证明
+- `bun scripts/assert-frontend-design-system.ts`:新五层零违规、存量 667 处与登记簿逐格相等;`bun run --cwd packages/ui-mac typecheck` 0 错;模块体积三条超阈告警均为既有大文件(+4～19 行)。
+- `test-component/app-shell.cases.ts`(9 条,宿主表一行):外壳切模式且对话保活、设置页自动保存三态与失败保留选择后重试、本地设置损坏重基与显式恢复、⌘K 分组/高亮/异步文件/回绕/回车/Esc。反向验证实测:失败分支丢掉在途改动 ⇒ 重试条转红;`keepAlive` 去掉 chat ⇒ 外壳条转红。
+- 纯逻辑:`search.test.ts`、`keybinds.test.ts`、`shell/routes.test.ts`(含通知开关)共 13 条;相关既有 26 个测试文件 348 条全绿(含对比度、权限色、设置面、扩展 IPC 咽喉、auth 单点接线、P-15 导航登记)。
+
 ### 偏离记录
-暂无
+- 3A:用户气泡色随旧值层退役,由 #1550 蓝色取样值改为已批 V2 样张中性灰(U-05);对比度断言期望值改取样张,深色提及色回归对照比值 3.23 → 4.08(仍判红)。
+- 3A:定制中心与自动化旧面板运行时仍借冻结 provider(`useServer` 等);整合方切到 `RootShell` 前须先把这两处迁到自有 store,否则切换会断。
+- 3A:回合提示音未做(音频资源在冻结 ui 包);系统通知已做。
+- 3A:工具权限「全局 | 当前项目」的全局档无后端(策略按目录分区),未虚构,作为待定意图返回;「按次计费」徽标加在既有工具权限组头。
+- 3A:`route-manifest.ts` / `frontend-surface-manifest.ts` 本片无需新增条目,未改。
 
 ## Slice 4 · 发版 v0.3.2(#1912)
 

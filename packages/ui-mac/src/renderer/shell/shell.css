@@ -1,0 +1,13 @@
+/* 外壳运行时补充(#1911 3A):顶栏里的可点控件不参与窗口拖拽;更新状态条与问题列表的排版。只用令牌。 */
+.ui-app-shell .tb-right,
+.ui-app-shell .tb-right * { -webkit-app-region: no-drag; }
+.ui-app-shell .rail .rail-btn,
+.ui-app-shell .rail [data-kb-trigger] { -webkit-app-region: no-drag; }
+.ui-updater-pill { display: inline-flex; align-items: center; gap: 6px; max-width: 320px; height: 26px; padding: 0 4px 0 10px; border-radius: var(--a-radius-full); background: var(--a-bg-muted); color: var(--a-text-secondary); font-size: var(--a-text-xs); }
+.ui-problems-list { display: flex; flex-direction: column; gap: 4px; min-width: 280px; max-width: 360px; }
+.ui-problem-row { display: flex; align-items: flex-start; gap: 8px; padding: 6px 4px; border-bottom: 1px solid var(--a-border-faint); }
+.ui-problem-row:last-child { border-bottom: 0; }
+.ui-app-shell .ui-shell-slot { display: flex; flex-direction: column; flex: 1; min-height: 0; height: 100%; }
+.ui-app-shell .ui-shell-slot[hidden] { display: none; }
+.ui-engine-gate { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: var(--a-bg-chrome); color: var(--a-text); -webkit-app-region: drag; }
+.ui-engine-gate .ui-btn { -webkit-app-region: no-drag; }

@@ -1,0 +1,10 @@
+// shell 层公开入口(ADR-056 决定 3)。集成车道在 renderer/index.tsx 里用 RootShell + ShellRoutes + AppShell 取代 AppInterface。
+export { AppShell, SHELL_MODULES, type AppShellProps } from "./app-shell"
+export { RootShell, EngineGate, ShellRoutes, type RootShellProps } from "./root"
+export { resolveShellRoute, type ShellRouteOutcome } from "./routes"
+export { notificationFor, type ShellNotification } from "./notifications"
+export { setShellMode, shellMode, openSettingsSection, settingsSectionNow } from "./mode"
+export { ChatSidebar, visibleProjectGroups, archivedProjectCount } from "./chat-sidebar"
+export { commandItems, extensionItems, fileSource, relativeDay, sessionItems, settingsItems } from "./palette-sources"
+export { RailAccountMenu, UpdaterPill, avatarInitials, windowRailMenuApi, type RailMenuApi } from "./rail-menu"
+export { ProblemsTrigger, ChatTopbarRight } from "./topbar"

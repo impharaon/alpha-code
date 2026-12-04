@@ -841,6 +841,10 @@ export function CodePuppySettingsTools(props: {
                             ? t("codepuppy.settings.toolsCountSources", { services: group.services.length, count: group.toolCount })
                             : t("codepuppy.settings.toolsCountServices", { services: group.services.length, count: group.toolCount })}
                       </span>
+                      {/* #1911 3A(已批样张 #shell-settings 工具权限):云端工具这一类按调用计费,组标题上标出。 */}
+                      <Show when={group.cls === "codepuppy-cloud"}>
+                        <span class="codepuppy-tools-badge" data-tools-billing>按次计费</span>
+                      </Show>
                       <Show when={group.verified}>
                         <span class="codepuppy-tools-badge cloud">{t("codepuppy.settings.toolsVerified")}</span>
                       </Show>

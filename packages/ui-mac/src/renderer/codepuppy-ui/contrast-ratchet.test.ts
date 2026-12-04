@@ -10,7 +10,7 @@
 import { describe, expect, test } from "bun:test"
 import { join } from "node:path"
 
-const tokensPath = join(import.meta.dir, "../design-system/tokens.css") // 唯一令牌源(ADR-057);旧值在其过渡层 :root 三块
+const tokensPath = join(import.meta.dir, "../design-system/tokens.css") // 唯一令牌源(ADR-057);:root 与 .ui-root 共用三块
 
 // tokens.css 的三个主题块。缺任何一个都要红:OS-fallback 块漏改过一次,
 // 结果是「跟随系统深色」的用户拿着不达标的值(基线 §3.D 的显式告警)。
@@ -149,12 +149,14 @@ export function contrastRatio(a: string, b: string) {
   return Number.isFinite(ratio) ? ratio : undefined
 }
 
-/** 取出 selector 恰好匹配的规则块并合并声明(同名选择器出现多次时后者覆盖前者)。 */
+/** 取出选择器列表里含 selector 的规则块并合并声明(同名选择器出现多次时后者覆盖前者)。 */
 function declarations(source: string, selector: string) {
   const css = source.replace(/\/\*[\s\S]*?\*\//g, "")
   const merged = new Map<string, string>()
   for (const match of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    if (match[1]!.replace(/\s+/g, " ").trim() !== selector) continue
+    // 一个块可以同时写给多个选择器(`:root, .ui-root`);主题块只要在该选择器列表里就算。
+    const selectors = match[1]!.split(",").map((item) => item.replace(/\s+/g, " ").trim())
+    if (!selectors.includes(selector)) continue
     for (const declaration of match[2]!.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+)/gi)) {
       merged.set(declaration[1]!, declaration[2]!.trim())
     }
@@ -374,13 +376,14 @@ describe("codepuppy-ui contrast ratchet", () => {
     expect(offenders(partial, "fixture.css").filter((entry) => entry.includes("--a-bg-inset 未在本主题块定义"))).toHaveLength(3)
   })
 
-  test("#1550 AC3 用户气泡用 owner 参考色,正文 / 提及 / 截断提示在三个主题块都过 AA", async () => {
+  test("#1550 AC3 / #1911 用户气泡用已批 V2 样张色,正文 / 提及 / 截断提示在三个主题块都过 AA", async () => {
     const source = await Bun.file(tokensPath).text()
-    // 期望值是 owner 截图的取样值(票面原文),不取自 tokens.css —— 那是被测对象本身。
+    // 期望值取自已批 V2 样张(docs/design/2026-12-04-ux-v2-samples/tokens.css,owner U-05 批准),
+    // 不取自 tokens.css —— 那是被测对象本身。#1550 的蓝色气泡取样值随旧 :root 层一并退役。
     const reference = {
-      light: { bubble: "#e6f1fd", text: "#11233f" },
-      dark: { bubble: "#193767", text: "#f5f9fd" },
-      "os-dark": { bubble: "#193767", text: "#f5f9fd" },
+      light: { bubble: "#f2f2f4", text: "#18181b" },
+      dark: { bubble: "#26262b", text: "#f4f4f5" },
+      "os-dark": { bubble: "#26262b", text: "#f4f4f5" },
     } as const
     for (const [name, selector] of Object.entries(THEME_BLOCKS)) {
       const values = theme(source, selector)
@@ -391,12 +394,12 @@ describe("codepuppy-ui contrast ratchet", () => {
       })
     }
     expect(offenders(source, "tokens.css").filter((entry) => entry.includes("用户气泡"))).toEqual([])
-    // 反向对照:把深色的提及色换回 --a-accent(#818cf8),判据必须点名那一对(合成后 3.23:1)。
+    // 反向对照:把深色的提及色换回 --a-accent(#818cf8),判据必须点名那一对(V2 气泡上合成后 4.08:1)。
     const regressed = source.replaceAll("--a-user-bubble-link: #a5b4fc;", "--a-user-bubble-link: #818cf8;")
     expect(regressed).not.toBe(source)
     const found = offenders(regressed, "tokens.css").filter((entry) => entry.includes("--a-user-bubble-link on"))
     expect(found).toHaveLength(2) // dark + os-dark
-    expect(found[0]).toContain("= 3.23")
+    expect(found[0]).toContain("= 4.08")
     // 气泡真的用这组 token(而不是 token 在、样式没接)。
     const timeline = (await Bun.file(join(import.meta.dir, "session-timeline/session-timeline.css")).text()).replace(
       /\/\*[\s\S]*?\*\//g,

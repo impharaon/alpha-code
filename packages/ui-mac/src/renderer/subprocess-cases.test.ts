@@ -14,6 +14,7 @@ const HOSTS: Host[] = [
   { title: "账户浮层按「订阅×余额」四象限如实呈现(chip 三态 + 用量两行 + 无余额格静默)", cases: "test-component/account-quadrant.cases.ts", pass: 18, timeout: 120_000 },
   { title: "账户浮层显示当前版本号与构建身份(版本来自 window.api.appVersion、登录/登出两分支;#237 复制一行 + 三种包的标记 + 提交未知)", cases: "test-component/account-version.cases.ts", pass: 7, timeout: 120_000 },
   { title: "#1553 附件卡:读取路径标签随引擎能力与登录状态变化、发送前拒绝、读取结果与重新读取(真组件用例)", cases: "test-component/attachment-cards.cases.ts", pass: 16, timeout: 60_000 },
+  { title: "#1911 3A 外壳切模式与对话保活、设置页自动保存(正在保存 / 已保存 / 失败保留选择并重试 / 本地设置损坏重基与恢复)与 ⌘K(分组过滤、高亮、异步文件、上下回绕、回车执行、Esc 关闭)", cases: "test-component/app-shell.cases.ts", pass: 9, timeout: 120_000 },
   { title: "#1557 模型目录刷新失败不在全局层(真组件用例)", cases: "test-component/catalog-failure-banner.cases.ts", pass: 3, timeout: 60_000 },
   { title: "#1909 设计系统真组件:七态状态、四态边界、禁用原因、设置行保存态、SchemaForm 校验与多选、DataTable 排序与 CSV、Chart、排队栏与审批卡、Slider 受控按键、RadioGroup 禁用原因项", cases: "test-component/design-system.cases.ts", pass: 17, timeout: 120_000 },
   { title: "#903 /new-session 非法 draft 与水合中的真组件用例", cases: "test-component/draft-route-gate.cases.ts", pass: 5, timeout: 60_000 },

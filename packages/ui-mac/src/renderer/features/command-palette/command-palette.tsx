@@ -1,0 +1,167 @@
+// ⌘K 统一搜索与命令(#1911 3A,AC-13,已批样张 #command-palette)。
+//
+// 一个入口搜对话、项目文件、已装扩展、设置与快捷操作;结果分组,行尾说明回车后会发生什么。上下键选择、回车打开、
+// Esc 关闭 —— 关闭后焦点回到打开前的位置(Kobalte 的焦点圈定负责)。打开期间声明强模态,右栏原生预览让位。
+import { Dialog as KDialog } from "@kobalte/core/dialog"
+import { TextField } from "@kobalte/core/text-field"
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js"
+import { enterModal } from "../../codepuppy-ui/modal-presence"
+import { EmptyState, Icon, Kbd } from "../../design-system"
+import { highlight, moveActive, rankItems, type PaletteItem, type PaletteSource } from "./search"
+import "./command-palette.css"
+
+/** 输入停稳多久后才查异步来源(项目文件)。 */
+export const REMOTE_DEBOUNCE_MS = 120
+
+export function CommandPalette(props: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  sources: readonly PaletteSource[]
+  placeholder?: string
+  /** 测试可调。 */
+  debounceMs?: number
+}) {
+  const [query, setQuery] = createSignal("")
+  const [remote, setRemote] = createSignal<readonly PaletteItem[]>([])
+  const [active, setActive] = createSignal(0)
+  const listId = createUniqueId()
+
+  createEffect(() => {
+    if (!props.open) return
+    setQuery("")
+    setRemote([])
+    setActive(0)
+    onCleanup(enterModal())
+  })
+
+  // 异步来源:输入停稳后查询;新输入作废上一次。
+  createEffect(() => {
+    const q = query().trim()
+    const searchers = props.sources.filter((source) => source.search)
+    if (!props.open || !q || searchers.length === 0) {
+      setRemote([])
+      return
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      void Promise.all(searchers.map((source) => source.search!(q, controller.signal).catch(() => [] as readonly PaletteItem[]))).then((lists) => {
+        if (!controller.signal.aborted) setRemote(lists.flat())
+      })
+    }, props.debounceMs ?? REMOTE_DEBOUNCE_MS)
+    onCleanup(() => {
+      clearTimeout(timer)
+      controller.abort()
+    })
+  })
+
+  const groups = createMemo(() => rankItems(query(), props.sources.flatMap((source) => source.items?.() ?? []), remote()))
+  const flat = createMemo(() => groups().flatMap((group) => group.items))
+  createEffect(() => {
+    flat()
+    setActive(0)
+  })
+  const optionId = (index: number) => `${listId}-${index}`
+
+  const choose = (item: PaletteItem | undefined) => {
+    if (!item) return
+    props.onOpenChange(false)
+    // 先关面板(焦点回到原处),再执行 —— 执行里的导航/打开预览拿到的是正常的焦点与模态状态。
+    queueMicrotask(() => item.run())
+  }
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.isComposing) return
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault()
+      setActive((current) => moveActive(current, event.key === "ArrowDown" ? 1 : -1, flat().length))
+      document.getElementById(optionId(active()))?.scrollIntoView({ block: "nearest" })
+      return
+    }
+    if (event.key === "Enter") {
+      event.preventDefault()
+      choose(flat()[active()])
+    }
+  }
+
+  return (
+    <KDialog open={props.open} onOpenChange={props.onOpenChange} modal>
+      <KDialog.Portal>
+        <div class="ui-root ui-scrim is-fixed ui-cmdk-scrim">
+          <KDialog.Content class="ui-cmdk" data-command-palette>
+            <KDialog.Title class="ui-sr">搜索与命令</KDialog.Title>
+            <TextField class="ui-cmdk-in" value={query()} onChange={setQuery}>
+              <TextField.Label class="ui-sr">搜索对话、文件、扩展、设置与操作</TextField.Label>
+              <Icon name="search" size={18} class="muted" />
+              <TextField.Input
+                class="ui-cmdk-q"
+                type="text"
+                role="combobox"
+                autocomplete="off"
+                spellcheck={false}
+                placeholder={props.placeholder ?? "搜索对话、文件、扩展、设置与操作"}
+                aria-expanded={flat().length > 0}
+                aria-controls={listId}
+                aria-activedescendant={flat().length > 0 ? optionId(active()) : undefined}
+                onKeyDown={onKeyDown}
+              />
+              <Kbd>esc</Kbd>
+            </TextField>
+            <div class="ui-cmdk-body" role="listbox" id={listId} aria-label="结果">
+              <Show when={flat().length > 0} fallback={<EmptyState icon="search" title={query().trim() ? "没有找到匹配的内容" : "输入以搜索"} />}>
+                <For each={groups()}>
+                  {(group) => (
+                    <div role="group" aria-label={group.group}>
+                      <div class="ui-cmdk-g" aria-hidden="true">
+                        {group.group}
+                      </div>
+                      <For each={group.items}>
+                        {(item) => {
+                          const index = () => flat().indexOf(item)
+                          return (
+                            <div
+                              id={optionId(index())}
+                              role="option"
+                              aria-selected={index() === active()}
+                              class={["ui-cmdk-i", index() === active() ? "is-active" : ""].filter(Boolean).join(" ")}
+                              data-palette-item={item.id}
+                              onMouseMove={() => setActive(index())}
+                              onClick={() => choose(item)}
+                            >
+                              <Icon name={item.icon ?? "circle"} size={16} class="ic" />
+                              <span class="ellipsis">
+                                <For each={highlight(item.label, query())}>{(part) => (part.mark ? <mark>{part.text}</mark> : part.text)}</For>
+                              </span>
+                              <Show when={item.sub}>
+                                <span class="sub ellipsis">{item.sub}</span>
+                              </Show>
+                              <span class="end">{index() === active() ? <Kbd>⏎</Kbd> : item.end}</span>
+                            </div>
+                          )
+                        }}
+                      </For>
+                    </div>
+                  )}
+                </For>
+              </Show>
+            </div>
+            <div class="ui-cmdk-f" aria-hidden="true">
+              <span>
+                <Kbd>↑</Kbd>
+                <Kbd>↓</Kbd>
+                选择
+              </span>
+              <span>
+                <Kbd>⏎</Kbd>
+                打开
+              </span>
+              <span class="ui-cmdk-f-end">
+                <Kbd>esc</Kbd>
+                关闭
+              </span>
+            </div>
+          </KDialog.Content>
+        </div>
+      </KDialog.Portal>
+    </KDialog>
+  )
+}

@@ -5,7 +5,7 @@ import { recordWorkspaceOpen } from "../codepuppy-ui/workspace-writable"
 // 的 Portal 形制);数据全走 window.api.automations(调度与执行在 main),本组件零引擎耦合。
 // 诚实边界(A1.3):应用未运行不执行 —— 页头常驻明示 +「登录时启动」开关。
 
-import { createMemo, createSignal, For, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
 import { useNavigate } from "@solidjs/router"
 import { Portal } from "solid-js/web"
 import { t } from "../i18n"
@@ -18,7 +18,7 @@ import { parseAutomationText } from "../../shared/automation-nl"
 import { hrefFor } from "../../shared/route-manifest"
 import { subscribeAuthState } from "../auth-recovery"
 import { Svg } from "../extensions/ext-presentation"
-import { automationOpen, setAutomationOpen } from "./automation-state"
+import { automationFilter, automationMatchesFilter, automationOpen, automationRequest, clearAutomationRequest, setAutomationOpen } from "./automation-state"
 import { automationActionCopy, scheduleRefusalCopy } from "./schedule-refusal-copy"
 import { cloudDisabledReasonCopy } from "./cloud-disabled-reason-copy"
 import { fmtWhen } from "./automation-when"
@@ -96,7 +96,8 @@ function statusDot(r: AutomationRunRecord | undefined): { cls: string; label: st
   return { cls: "err", label: r.status === "timeout" ? t("codepuppy.auto.lastTimeout") : t("codepuppy.auto.lastFailed") }
 }
 
-export function AutomationPanel() {
+/** `mount`(#1911 3A):新外壳把面板挂进自己的主区;缺省时沿用 #root 下的独立宿主。 */
+export function AutomationPanel(props: { mount?: HTMLElement } = {}) {
   const navigate = useNavigate()
   const servers = useServer()
   const [tasks, setTasks] = createSignal<ListedTask[]>([])
@@ -169,10 +170,12 @@ export function AutomationPanel() {
     return o
   })
 
-  const host = document.createElement("div")
-  host.setAttribute("data-codepuppy-automations", "")
-  document.getElementById("root")?.appendChild(host)
-  onCleanup(() => host.remove())
+  const host = props.mount ?? document.createElement("div")
+  if (!props.mount) {
+    host.setAttribute("data-codepuppy-automations", "")
+    document.getElementById("root")?.appendChild(host)
+    onCleanup(() => host.remove())
+  }
 
   const onKey = (e: KeyboardEvent) => {
     if (e.key !== "Escape" || !automationOpen()) return
@@ -242,6 +245,8 @@ export function AutomationPanel() {
     setView("edit")
   }
 
+  // #1911 3A:左栏的筛选决定列哪些任务;左栏点一条任务或模板,这里取走请求并打开它。
+  const visibleTasks = createMemo(() => tasks().filter((task) => automationMatchesFilter(task, automationFilter(), pausedAll())))
   const startEdit = (task: ListedTask) => {
     setEditing(task)
     setFName(task.name)
@@ -256,6 +261,20 @@ export function AutomationPanel() {
     setFErr("")
     setView("edit")
   }
+
+  createEffect(() => {
+    const target = automationRequest()
+    if (!target) return
+    if (target.kind === "template") {
+      clearAutomationRequest()
+      startDailyTemplate()
+      return
+    }
+    const task = tasks().find((item) => item.id === target.id)
+    if (!task) return
+    clearAutomationRequest()
+    startEdit(task)
+  })
 
   const pickDir = async () => {
     const picked = await window.api.openDirectoryPicker({ title: t("codepuppy.auto.pickProject") })
@@ -437,10 +456,10 @@ export function AutomationPanel() {
                 >
                   <div class="codepuppy-auto-grp">
                     {t("codepuppy.auto.tasks")}
-                    <span class="codepuppy-auto-grp-n">{tasks().length}</span>
+                    <span class="codepuppy-auto-grp-n">{visibleTasks().length}</span>
                   </div>
                   <div class="codepuppy-auto-list" data-paused={pausedAll() ? "" : undefined}>
-                    <For each={tasks()}>
+                    <For each={visibleTasks()}>
                       {(task) => {
                         const dot = () => statusDot(task.lastRun)
                         return (

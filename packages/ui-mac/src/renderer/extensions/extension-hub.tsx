@@ -158,6 +158,8 @@ export function ExtensionHub(props: {
   open: Accessor<boolean>
   onClose: () => void
   directories?: Accessor<readonly string[]>
+  /** #1911 3A:新外壳把定制中心挂进自己的主区;缺省时沿用 #root 下的独立宿主。 */
+  mount?: HTMLElement
 }) {
   let hubAnchor: HTMLElement | undefined
   // REQ-099(#307)项目上下文 = 当前路由的项目目录(route-manifest parseRoute 先例;
@@ -856,10 +858,12 @@ export function ExtensionHub(props: {
 
   // Dedicated Portal host inside #root (mirrors codepuppy-sidebar.tsx), kept out of <body> so it stays
   // inside opencode's drag-region system and keeps position:fixed working.
-  const host = document.createElement("div")
-  host.setAttribute("data-codepuppy-ext-hub", "")
-  document.getElementById("root")?.appendChild(host)
-  onCleanup(() => host.remove())
+  const host = props.mount ?? document.createElement("div")
+  if (!props.mount) {
+    host.setAttribute("data-codepuppy-ext-hub", "")
+    document.getElementById("root")?.appendChild(host)
+    onCleanup(() => host.remove())
+  }
 
   // Esc pops ONE level per press (REQ-019 T2): confirm dialog (owned by alpha Dialog) → detail →
   // hub. While the confirm dialog is up, Dialog's own listener closes it — the hub must not also act.

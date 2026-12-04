@@ -234,6 +234,24 @@ cases 文件头记录了逐条反向验证(去掉身份比较、坏格式收起�
 - 2026-12-04 · **I-4 已做(删包与登记)**:五个冻结包与 `.tgz`、`src/engine-adapter/`、`frontend/`(pin + 补丁)、`brand-i18n`/`patch-upstream`/锚点审计、`assert-frontend-patch-roundtrip.sh`、`tabs-preclean`(键常量并入 `process-fence-profile.ts`)删除;`bun install` 后单一 solid-js;`packages/ui-mac` 下(含测试)零处导入冻结包或适配器。本地门 `[2/14]` 与 CI 同名步、`bun-test-app` 两侧同删;north-star 自有包清单暂留五个已删包名(删除本身相对 `origin/alpha` 是 D,落主线后拿掉);`.gate-tests`/`.gate-light`/旧名、导航、设计与墙钟登记表去掉已删文件;权威登记册两项改指 `services/engine-sync.test.ts` / `engine-mcp-signin.ts`;界面清单的路由、侧栏、设置、搜索指向 `shell/` 与 `features/`。
 - 2026-12-04 · **I-4 之后仍红、归后续**(均因 Pass 1 的消费方改写而非删包):① P-15 `project-writable-navigation.test.ts` —— 新外壳的侧栏开项目 / 开会话与 ⌘K 打开会话不再先 `await recordWorkspaceOpen`(原 R1/R2/R4 在已删的旧侧栏与会话搜索里),这是围栏工作区登记的安全缺口,要在 `shell/chat-sidebar.tsx` 与命令面板接回再重登导航表;② `sessionNotFound`(`stores/engine-sync.tsx`)没有任何界面渲染,旧「找不到对话」页随冻结 app 删除;③「未恢复问题」入口 `sidebar/problems-entry.tsx` 保留但新外壳未挂载;④ 真组件用例里按旧形状写的:审批卡 12 条(卡片已不再画范围/期限事实)、终端适配器胶水与保活 8 条、文件栏 2 条、后台问题入口 5 条、时间线 binding 段(其替身改到 `stores/engine-sync` 前不生效)、`subprocess-cases` 中 `useCommand` 缺 provider 的 9 行、`model-contract.test.ts` 挂起;⑤ 打包版原生资源 `test-live/packaged-natives` 已改到原生客户端与 `pty-client`,未在打好的包上实跑。
 
+- 2026-12-04 · **Wave 3 Pass 3B(`a4efcdf44f`…本提交,PARTIAL)**。
+  - 已做:WSL「打开设置」接上 `features/runtimes/WslSettingsDialog.tsx`(118 行,设计系统零违规;读 `wslServers`:运行时、待重启、各发行版连接 / 启动 / 终端 / 移除、刷新),取代上一条「本次没接」;外壳重新写 `opencode.global.dat` 的 `tabs.recent`,main 的模型目录探针认新外壳的会话页签目录;深链回到自有消费端 `renderer/deep-link-bridge.ts`(校验、按序分发、只在本机服务器上消费;Pass 1 的 `drainDeepLinks` 只跳最后一条且不校验);`cli-installer` 启动脚本的深链前缀改由清单派生;`route-upstream-shape.test.ts` 随上游 Route 树删除而退役(外壳只经清单解析路径,`shell/routes.test.ts`);账户页改用单一登录态订阅;P-15 导航表重登深链三处。
+  - AC-14 审批卡:停靠审批只有 `PermissionDialog` 一张(编排器 Wave 3 派发书裁决);`features/session-dock` 的 `approvals` 槽生产不传,仅设计系统样张用例覆盖,未删。
+  - 测试夹具:`test-component/fake-engine.fixture.ts`(真原生客户端 + 真页签 / 布局 / 引擎服务器 / 同步 store,引擎在 `fetch` 后面)。
+
+| 证明 | 结果 |
+| --- | --- |
+| `bun run --cwd packages/ui-mac typecheck`、`--cwd packages/ext typecheck` | 0 错误(2,219 / 1,461 文件) |
+| `bun scripts/assert-frontend-design-system.ts` | exit 0(新五层零违规,存量 111 格 552 处与登记簿相等) |
+| `bash scripts/assert-module-size.sh` | exit 2(告警,不拦) |
+| `north-star-guard.sh` / `docs-gates.sh` / `bin/check-light` | 0 / 0 / 0 |
+| `ALPHA_ENV=dev bun run --cwd packages/ui-mac build` | exit 0 |
+| P-15、本地门对齐、旧名扫描、审批挂载棘轮 | 全绿 |
+| `app-shell.cases.ts` 14、`domain-surfaces.cases.ts` 12、`home-right-panel.cases.ts` 3 | 全绿 |
+| `model-contract.test.ts` 21(不再挂起)、`PermissionDialog.test.ts` 77、`files-core` 15、后台问题 9、深链 / 路由棘轮 73 | 全绿 |
+
+  - **仍红、归后续**:`subprocess-cases.test.ts` 五行 —— `new-session-workspace`(48/66,余下 18 条的替身仍按 v1 形状写 `projects.sdk()`,需改成 `EngineClient`)、`session-second-send`、`use-projects`(120 秒超时)、`hub-three-pages`、`mcp-needs-auth-wiring`(都还按已删 barrel 铺替身,可改用 `fake-engine.fixture.ts`);`session-timeline.cases.ts` 22 条(binding 段、#1503 旧产物面板、BC4、C5、process fold);`terminal-engine-adapter.test` 11、`file-viewer.test` 3、`session-rail-files.test` 6、`codepuppy-composer-model.component.test` 64、`session-timeline-selection.test` 1;四个浏览器用例(`composer-popover-gap`、`tooltip`、`cloud-preflight`、`risk-tag`)超时。brief 要求新增的 SessionDock(排队 / 子助手 / SchemaForm)、ContextMeter、会话 `⋯` 统计 / 导出、右栏改动数与终端指示、离开守卫挂载断言未加。设置里的「自动批准」开关在冻结自动应答删除后无消费方(`features/settings/sections-personal.tsx:150`,#668 须接线或删除)。
+
 ## Slice 4 · 发版 v0.3.2(#1912)
 
 - 依据:owner U-05「本session 作为 0.3.2 的发包全部纳入本期开发」;发布流程归 delivery-ship。

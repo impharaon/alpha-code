@@ -24,6 +24,7 @@ packages/ui-mac/src/renderer/extensions/connector-assistant-host.tsx	ConnectorAs
 packages/ui-mac/src/renderer/extensions/connector-assistant-host.tsx	ConnectorAssistantHost	hrefFor.session	1	consume:user-consume
 packages/ui-mac/src/renderer/extensions/connector-launch-assistant.ts	createConnectorAssistantHandoff	input.startChat	1	consume:user-consume
 packages/ui-mac/src/renderer/extensions/connector-launch-assistant.ts	createConnectorAssistantHandoff	input.navigate	1	consume:user-consume
+packages/ui-mac/src/renderer/deep-link-bridge.ts	applyDeepLinks	handlers.navigate	1	consume:deep-link
 packages/ui-mac/src/renderer/index.tsx	newChat	navigate	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	newChat	hrefFor.home	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	newChat	navigate	2	consume:user-consume
@@ -43,7 +44,8 @@ packages/ui-mac/src/renderer/index.tsx	openSearchResult	hrefFor.session	1	consum
 packages/ui-mac/src/renderer/index.tsx	Window	reference openProject	1	reference:R1
 packages/ui-mac/src/renderer/index.tsx	openProject	startChat	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	openProject	reference startChat	1	reference:R1
-packages/ui-mac/src/renderer/index.tsx	drainDeepLinks	navigate	1	consume:deep-link
+packages/ui-mac/src/renderer/index.tsx	navigateToDeepLink	navigate	1	consume:deep-link
+packages/ui-mac/src/renderer/index.tsx	Window	reference openProject	2	reference:R1
 packages/ui-mac/src/renderer/index.tsx	openFile	startChat	1	consume:user-consume
 packages/ui-mac/src/renderer/index.tsx	openFile	reference startChat	1	reference:R1
 packages/ui-mac/src/renderer/index.tsx	onNewChat	startChat	1	consume:user-consume

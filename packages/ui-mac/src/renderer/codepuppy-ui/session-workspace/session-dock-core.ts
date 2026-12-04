@@ -1,8 +1,8 @@
 // REQ-125 C7:composer dock 的纯逻辑核(typed 数据 → UI 判定,零 DOM)。
 
-import type { Message, QuestionInfo, QuestionRequest, Session, Todo } from "../../../engine-adapter/contract/v1"
+import type { Message, QuestionInfo, QuestionRequest, Session, Todo } from "../../../shared/engine-types"
 import type { ModelInfo as ModelV2Info } from "../../../shared/engine-types"
-import type { ElicitationField, ElicitationValue, McpElicitationRequest } from "../../../engine-adapter/contract/elicitation"
+import type { ElicitationField, ElicitationValue, McpElicitationRequest } from "../../../shared/engine-types"
 import type { TimelineTurnWait } from "../session-timeline/timeline-model"
 
 /**

@@ -20,12 +20,12 @@ import type {
   FilePart,
   Message,
   Part,
-  PermissionV2Source,
+  ApprovalSource as PermissionV2Source,
   ReasoningPart,
   TextPart,
   ToolPart,
   UserMessage,
-} from "../../../engine-adapter/contract/v1"
+} from "../../../shared/engine-types"
 import { egressPolicyDenialOf } from "../../../shared/egress-denial"
 import { isNetFailureLayer, type NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
 import { cloudOperationOfPart, isCloudFacadeToolPart } from "../cloud-facade-identity"

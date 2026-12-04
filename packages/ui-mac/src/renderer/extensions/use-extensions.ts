@@ -16,7 +16,9 @@ import { CN_MIRROR_ENV } from "../../shared/cn-mirrors"
 import { createStore } from "solid-js/store"
 import { createEffect, createMemo, createSignal, on, onCleanup, untrack, type Accessor } from "solid-js"
 // CLIENT subpath only — the v2 barrel pulls Node-only deps that break the renderer (see ADR-008).
-import { createOpencodeClient } from "../../engine-adapter/contract/v1"
+import { createEngineClient, type EngineClient } from "../services/engine-client"
+import { streamEngineEvents } from "../services/engine-events"
+import { authenticateMcp as authenticateEngineMcp, createMcpControl, createMcpSignIns } from "../services/engine-mcp-signin"
 import type { ServerInfo } from "../sidebar/use-projects"
 import type { CatalogEntry, InstalledState, McpConfig, McpInstallSpec, RuntimeCheck } from "./catalog-types"
 import type { CatalogPackageViewV1 } from "../../shared/catalog-package-view"
@@ -35,7 +37,7 @@ import type { AuthorizationConfirmationWire, CapabilityDiffWire, TxStageNonAutho
 import type { ProviderAddressRejection } from "../../shared/codepuppy-model-types"
 import type { SessionGrantRefusalCode, SessionGrantWire } from "../../shared/ext-session-grant-wire"
 import type { HubViewRow, ReloadItem, ReloadScope } from "../../main/codepuppy-sidecar-messages"
-import { connectOutcome, grantsToReassert, sessionGrantKeyOf } from "./ext-session-toggle"
+import { grantsToReassert, sessionGrantKeyOf } from "./ext-session-toggle"
 import { authenticatePackageMcp } from "./package-account-auth"
 import { extIpc } from "./ext-ipc"
 import { t } from "../i18n"
@@ -43,7 +45,7 @@ import { subscribeRuntimeRecovery } from "../runtime-recovery"
 
 // Receipt provenance (REQ-018): catalog snapshot version recorded per install → update checks.
 
-type Client = ReturnType<typeof createOpencodeClient>
+type Client = EngineClient
 
 /** An agent the engine knows about (SDK app.agents) — built-in (native) or codepuppy-created.
  *  REQ-019 T3:补详情页所需字段(model/variant/prompt/permission),形状 = SDK v2 Agent。 */
@@ -518,6 +520,7 @@ export function useExtensions(
   const [store, setStore] = createStore<ExtensionsStore>({ mcp: {}, receipts: [], projectReceipts: [], agents: [], sessionGrants: [], sessionLink: {}, hubRows: [], hubWarnings: [], ready: false, error: false })
 
   let client: Client | undefined
+  const mcp = () => (client ? createMcpControl(client.api) : undefined)
   let generation = 0
   let statusGeneration = 0
   let abortRef = new AbortController()
@@ -550,9 +553,9 @@ export function useExtensions(
     if (!c) return
     const gen = generation
     try {
-      const { data, error } = await c.app.agents({} as any)
-      if (gen !== generation || error || !data) return
-      const list = (data as HubAgent[]).filter((a) => !a.hidden)
+      const data = await c.catalog.agents(projectDir?.())
+      if (gen !== generation) return
+      const list = (data as unknown as HubAgent[]).filter((a) => !a.hidden)
       setStore("agents", list)
     } catch {
       /* transient — keep previous */
@@ -588,9 +591,9 @@ export function useExtensions(
     const gen = generation
     const statusGen = statusGeneration
     try {
-      const { data, error } = await c.mcp.status({} as any)
+      const data = await createMcpControl(c.api).list(projectDir?.()).catch(() => undefined)
       if (gen !== generation || statusGen !== statusGeneration) return
-      if (error || !data) {
+      if (!data) {
         setStore("error", true)
         return
       }
@@ -708,8 +711,8 @@ export function useExtensions(
       return { ok: true, reason: "reload-pending" }
     }
     try {
-      if (shouldConnect) await c.mcp.connect({ name } as any)
-      else await c.mcp.disconnect({ name } as any)
+      if (shouldConnect) await mcp()!.connect(projectDir?.(), name)
+      else await mcp()!.disconnect(projectDir?.(), name)
       await loadStatus()
       return { ok: true }
     } catch {
@@ -722,7 +725,16 @@ export function useExtensions(
    *  返回值只报**这次调用的真伪**,状态真相仍由随后的 `loadStatus()` 从引擎重读 ——
    *  「HTTP 调通了」不等于「授权成功了」,所以成功臂也要看回来的 status 是不是真的连上。 */
   async function authenticateMcp(name: string): Promise<ActionResult> {
-    const result = await authenticatePackageMcp(client, name)
+    const info = server()
+    const auth =
+      info?.auth ??
+      (client && {
+        mcp: {
+          authenticate: (directory: string | undefined, mcpName: string) =>
+            authenticateEngineMcp(client!.api, { name: mcpName, directory, openLink: (url) => window.api.openLink(url), track: createMcpSignIns().track }),
+        },
+      })
+    const result = await authenticatePackageMcp(auth || undefined, projectDir?.(), name)
     await loadStatus()
     return result
   }
@@ -751,8 +763,9 @@ export function useExtensions(
     const c = client
     if (!c) return false
     try {
-      const r = shouldConnect ? await c.mcp.connect({ name, directory }) : await c.mcp.disconnect({ name, directory })
-      return connectOutcome(r as { error?: unknown })
+      const control = createMcpControl(c.api)
+      await (shouldConnect ? control.connect(directory, name) : control.disconnect(directory, name))
+      return true
     } catch {
       return false
     }
@@ -806,7 +819,7 @@ export function useExtensions(
     const c = client
     const res = await extIpc.removeMcp(name)
     // Codex review #351:失败(含事务在途 busy)不 disconnect —— 否则留下「已装但被断连」的半拆态。
-    if (res.ok && c) await c.mcp.disconnect({ name } as any).catch(() => {})
+    if (res.ok && c) await createMcpControl(c.api).disconnect(projectDir?.(), name).catch(() => {})
     await loadStatus()
     return res
   }
@@ -919,25 +932,27 @@ export function useExtensions(
     if (!c) return
     const gen = generation
     const abort = abortRef
-    try {
-      const { stream } = await c.global.event({ signal: abort.signal } as any)
-      for await (const event of stream as AsyncIterable<any>) {
-        if (gen !== generation) break
-        const type: string = event?.payload?.type ?? ""
-        if (type.startsWith("mcp")) {
-          void loadStatus()
-          void loadHubView()
-        }
-        // #408(Codex 裁决):re-assert 消费引擎权威 disposal 信号(覆盖 PATCH /global/config 等一切
-        // 内部 dispose 路径,不猜调用点)。事件携带被释放 instance 的 directory。
-        if (type === "server.instance.disposed") {
-          void reassertSessionGrants(event?.directory)
-          void loadHubView()
-        }
+    const onEvent = (directory: string, event: { type: string }) => {
+      if (gen !== generation) return
+      if (event.type.startsWith("mcp")) {
+        void loadStatus()
+        void loadHubView()
       }
-    } catch {
-      /* aborted on cleanup / transient; SDK auto-reconnects */
+      // #408(Codex 裁决):re-assert 消费引擎权威 disposal 信号(覆盖一切内部 dispose 路径,不猜调用点)。
+      if (event.type === "server.instance.disposed") {
+        void reassertSessionGrants(directory)
+        void loadHubView()
+      }
     }
+    const shared = server()?.events
+    if (shared) {
+      const stop = shared(onEvent)
+      abort.signal.addEventListener("abort", stop, { once: true })
+      return
+    }
+    await streamEngineEvents(c.api, onEvent, { signal: abort.signal, internalDirectories: c.internalDirectories }).catch(() => {
+      /* aborted on cleanup / transient */
+    })
   }
 
   // A2 (lazy): stay dormant until the hub is first opened — no mcp.status fetch / 3rd SSE at startup.
@@ -951,7 +966,7 @@ export function useExtensions(
     activated = true
     const gen = ++generation
     abortRef = new AbortController()
-    client = createOpencodeClient({ baseUrl: info.baseUrl, directory: projectDir?.(), ...(info.fetch ? { fetch: info.fetch } : {}) })
+    client = createEngineClient({ type: "sidecar", variant: "base", http: { url: info.baseUrl } }, info.fetch ? { fetch: info.fetch } : {})
     setStore("mcp", {})
     void loadStatus()
     void loadInstalls()

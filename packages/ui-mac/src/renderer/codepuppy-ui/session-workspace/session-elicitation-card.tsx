@@ -3,7 +3,7 @@
 // 纯呈现:请求与回复通道都从 props 进来。
 
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js"
-import type { ElicitationField, McpElicitationReply, McpElicitationRequest } from "../../../engine-adapter/contract/elicitation"
+import type { ElicitationField, McpElicitationReply, McpElicitationRequest } from "../../../shared/engine-types"
 import { t } from "../../i18n"
 import { elicitationAnswer, elicitationComplete, elicitationDraft, elicitationFieldValid, type ElicitationDraft } from "./session-dock-core"
 

@@ -22,7 +22,7 @@
 // visually the alpha popover family. Zero upstream edits (ADR-005/016).
 
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, type Accessor, type JSX } from "solid-js"
-import type { createOpencodeClient } from "../../engine-adapter/contract/v1"
+import type { EngineClient } from "../services/engine-client"
 import { useCommand } from "./providers"
 import { claimOverlay, releaseOverlay } from "./overlay-stack"
 import { Tooltip } from "./Tooltip"
@@ -57,7 +57,7 @@ import {
 } from "./composer-autocomplete-core"
 import { t } from "../i18n"
 
-type Client = ReturnType<typeof createOpencodeClient>
+type Client = EngineClient
 type CommandApi = ReturnType<typeof useCommand>
 type CommandOption = CommandApi["options"][number]
 
@@ -138,14 +138,13 @@ export function createComposerAutocomplete(opts: {
   })
 
   // ── data sources ────────────────────────────────────────────────────────────
-  // custom commands per directory (config + skill/MCP generated). list() does not throw — check {error}.
+  // custom commands per directory (config + skill/MCP generated). 读不到 = 空(菜单不崩)。
   const [customCmds, { refetch: refetchCmds }] = createResource(
     () => (opts.sdk() ? (opts.directory() ?? "") : undefined),
     async (dir) => {
       const c = opts.sdk()
       if (!c) return []
-      const { data, error } = await c.command.list(dir ? { directory: dir } : undefined)
-      return error || !Array.isArray(data) ? [] : data
+      return c.catalog.commands(dir || undefined).catch(() => [])
     },
   )
   // REQ-066:治理禁用集(T1)+ 导入技能集(T2 来源标注)。每次斜杠菜单打开时刷新(AgentChip
@@ -189,9 +188,8 @@ export function createComposerAutocomplete(opts: {
     async (dir) => {
       const c = opts.sdk()
       if (!c) return []
-      // v2 agent list ("/api/agent") — envelope is {location, data}; agents are keyed by `id`
-      const { data, error } = await c.v2.agent.list(dir ? { location: { directory: dir } } : undefined)
-      return error || !Array.isArray(data?.data) ? [] : data.data
+      // 2.x agent list ("/api/agent"); agents are keyed by `id`
+      return c.api.agent.list(dir ? { location: { directory: dir } } : undefined).then((listed) => listed.data, () => [])
     },
   )
   // file search — debounced on the @ query (parity: upstream searches on every keystroke via its
@@ -212,9 +210,8 @@ export function createComposerAutocomplete(opts: {
     const q = v.query
     if (fileTimer) clearTimeout(fileTimer)
     fileTimer = setTimeout(async () => {
-      const { data, error } = await c.find.files({ directory: dir, query: q, limit: 20 }).catch(() => ({ data: undefined, error: true }) as const)
       // error → clear rather than leaving a previous query's results selectable (codex audit)
-      setFileResults(!error && Array.isArray(data) ? data : [])
+      setFileResults(await c.file.find(dir, q, { limit: 20 }).catch(() => []))
     }, 120)
   })
   onCleanup(() => fileTimer && clearTimeout(fileTimer))
@@ -230,10 +227,10 @@ export function createComposerAutocomplete(opts: {
       setChangedFiles([])
       return
     }
-    const { data, error } = await c.vcs.status({ directory: dir }).catch(() => ({ data: undefined, error: true }) as const)
+    const data = await c.file.status(dir).catch(() => undefined)
     const base = dir.replace(/\/$/, "")
     const rel = (p: string) => (p.startsWith(base + "/") ? p.slice(base.length + 1) : p)
-    setChangedFiles(!error && Array.isArray(data) ? data.map((f) => rel(f.file)).slice(0, 10) : [])
+    setChangedFiles(data ? data.map((f) => rel(f.file)).slice(0, 10) : [])
   }
   // I-02:已连接 MCP 服务的资源与资源模板 —— 与 git 变更文件同节奏,@ 弹窗打开时拉一次;失败 / 无目录 → 空(不留上个工作区的)。
   const [mcpResources, setMcpResources] = createSignal<Array<{ server: string; name: string; uri: string }>>([])
@@ -246,9 +243,16 @@ export function createComposerAutocomplete(opts: {
       setMcpResources([])
       return
     }
-    const { data, error } = await c.experimental.resource.list({ directory: dir }).catch(() => ({ data: undefined, error: true }) as const)
+    const data = await c.api.mcp.resource.catalog({ location: { directory: dir } }).then((listed) => listed.data, () => undefined)
     if (request !== resourceRequest || dir !== opts.directory()) return
-    setMcpResources(!error && data ? Object.values(data).map((r) => ({ server: r.client, name: r.name, uri: r.uri })) : [])
+    setMcpResources(
+      data
+        ? [
+            ...data.resources.map((r) => ({ server: r.server, name: r.name, uri: r.uri })),
+            ...data.templates.map((r) => ({ server: r.server, name: r.name, uri: r.uriTemplate })),
+          ]
+        : [],
+    )
   }
   let wasAt = false
   createEffect(() => {

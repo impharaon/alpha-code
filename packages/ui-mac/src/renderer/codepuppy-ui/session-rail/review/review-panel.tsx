@@ -8,7 +8,7 @@
 // another session's diff (I8). Form and interaction live in
 // `review-panel-view.tsx` (I1: codepuppy-owned, layout-free of upstream session
 // components).
-import { useServerSync } from "@opencode-ai/app"
+import { useServerSync } from "../../../stores/engine-sync"
 import { createEffect, createMemo, untrack } from "solid-js"
 import type { CodePuppySessionLiveContext, SessionRailApi } from "../../session-workspace/session-workspace-shell"
 import { projectVcsFor, reviewFileChangeOf, reviewIdentityKeyOf, reviewPhaseOf } from "./review-core"
@@ -22,13 +22,17 @@ export function SessionRailReviewPanel(props: {
   rail?: Pick<SessionRailApi, "reviewTarget" | "openFileViewer">
   onLineComment?: (intent: ReviewLineCommentIntent) => void
 }) {
-  const serverSync = useServerSync()
+  const sync = useServerSync()
   const identity = () => props.live.current()?.identity
+  const state = () => {
+    const id = identity()
+    return id ? sync.directory(id.directory).state : undefined
+  }
 
   const changes = createMemo(() => {
     const id = identity()
     if (!id) return undefined
-    return turnDiffsOf(serverSync().session.data.message[id.sessionID])
+    return turnDiffsOf(state()?.message[id.sessionID])
   })
   // Fail-closed narrowing of the channel payload: a non-array or malformed
   // record never reaches the view (it degrades to the clean empty state).
@@ -44,8 +48,8 @@ export function SessionRailReviewPanel(props: {
     const id = identity()
     if (!id) return "loading" as const
     return reviewPhaseOf({
-      ready: serverSync().ready,
-      vcs: projectVcsFor(serverSync().data.project, id.directory),
+      ready: state()?.status === "ready",
+      vcs: projectVcsFor(sync.global.projects, id.directory),
       // Emptiness is judged on the narrowed rows; only a missing channel value
       // means "still loading".
       diffs: changes() === undefined ? undefined : rows(),
@@ -58,10 +62,10 @@ export function SessionRailReviewPanel(props: {
   createEffect(() => {
     const id = identity()
     if (!id) return
-    if (!serverSync().ready) return
+    if (state()?.status !== "ready") return
     if (!props.live.accepts(id)) return
-    if (untrack(() => serverSync().session.data.message[id.sessionID] !== undefined)) return
-    void serverSync().session.sync(id.sessionID)
+    if (untrack(() => state()?.message[id.sessionID] !== undefined)) return
+    void sync.session.sync(id.directory, id.sessionID)
   })
 
   return (

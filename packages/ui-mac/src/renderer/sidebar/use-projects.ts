@@ -1,19 +1,15 @@
 import { setSessionNetworkTier } from "../codepuppy-ui/network-egress"
 // Data layer for the alpha sidebar: the list of projects and, per project, its root
-// conversations. We talk to the local opencode server through @opencode-ai/sdk/v2 only —
-// opencode's own layout/session contexts are not exported (restrictive `exports` map), and
-// the SDK is the blessed contract (ADR-002/003). We keep a single read client and a single
-// SSE subscription, and patch a Solid store in place so the sidebar stays live.
+// conversations. We talk to the local engine through the native client (services/engine-client,
+// ADR-056 决定 2). We keep a single read client and a single event subscription, and patch a
+// Solid store in place so the sidebar stays live.
 
-// C14③ 契约锚(sync 时 `grep -n "as any"` 复核本文件):本文件全部 `as any` 都是同一类——
-// SDK v2 生成类型与 server 实际接受/返回形状的已知偏斜(directory/scope/roots 扩展参数、data
-// 数组元素形状、event 信封)。上游 codegen 修齐后应成批删除,不新增其它用途的 as any。
 import { createStore, produce } from "solid-js/store"
 import { createEffect, onCleanup, type Accessor } from "solid-js"
-// Import from the CLIENT subpath, not "@opencode-ai/sdk/v2": the v2 barrel re-exports the
-// server module too, which pulls in Node-only deps (process/which/child_process) that cannot
-// bundle for the renderer. The client subpath is browser-safe (opencode's own app uses it).
-import { createOpencodeClient, type ModelRef } from "../../engine-adapter/contract/v1"
+import type { EngineEvent, ModelSelection as ModelRef, Session } from "../../shared/engine-types"
+import { createEngineClient, type EngineClient } from "../services/engine-client"
+import { streamEngineEvents } from "../services/engine-events"
+import type { McpAuthenticator } from "../extensions/package-account-auth"
 import type { SidecarGenerationState } from "../../preload/types"
 import { projectLabel } from "./route"
 import { stageImageSend, failImageSends } from "../codepuppy-ui/pending-image-sends"
@@ -31,13 +27,15 @@ import { nextEngineRetryDelay } from "../codepuppy-ui/model-picker-logic"
 import { tierAgent, v1CommandModelFields, v1PromptModelFields, type PermMode } from "../codepuppy-ui/composer-state"
 
 /**
- * I8:renderer 只拿到引擎源地址;认证头由 main 对引擎源补上(`#1668`)。`fetch` 是壳层传下来的引擎适配器
- * (renderer/index.tsx 的 engineFetch,v1 请求 → 2.x 引擎),由壳注入而不是在这里 import —— 侧栏、定制中心、
- * 云运行的组件测试运行时不必把适配器连同冻结 app 一起打包。
+ * I8:renderer 只拿到引擎源地址;认证头由 main 对引擎源补上(`#1668`)。`events` = 壳层同一服务器的事件流
+ * (stores/engine-sync 的 `on`),给了就不再单独订一条;没给(组件测试)就自己订。
  */
 export interface ServerInfo {
   baseUrl: string
   fetch?: typeof fetch
+  events?: (listener: (directory: string, event: EngineEvent) => void) => () => void
+  /** 连接器授权走窗口的同一份登录登记(登录对话框据此显示)。 */
+  auth?: McpAuthenticator
 }
 
 export interface CodePuppySession {
@@ -104,7 +102,7 @@ export interface CodePuppyProjectsApi {
   /** The live SDK v2 client (undefined until the server is ready). Exposed so alpha composer
    *  surfaces (home slash/@ menus, REQ-038) query command/agent/find with the SAME client + auth
    *  the store uses instead of instantiating a second one. */
-  sdk(): ReturnType<typeof createOpencodeClient> | undefined
+  sdk(): EngineClient | undefined
   /** I-01:向同一个引擎源发 Code Puppy 自有的请求(经壳注入的同一个 fetch);引擎还没连上 = undefined。 */
   engineRequest(path: string, init?: RequestInit): Promise<Response> | undefined
   /** Per-session actions via the SDK; the global event stream reconciles the store. Rename/delete
@@ -120,7 +118,7 @@ export interface CodePuppyProjectsApi {
   ensureDefaultWorkspace(worktree: string): Promise<boolean>
 }
 
-type Client = ReturnType<typeof createOpencodeClient>
+type Client = EngineClient
 
 function toSession(raw: any): CodePuppySession | undefined {
   if (!raw || typeof raw.id !== "string") return undefined
@@ -185,9 +183,9 @@ export function useCodePuppyProjects(
       // the prior sessions.
       // roots:true → server returns only top-level conversations (we discard children client-side
       // anyway), shrinking the payload for projects with many sub-agent sessions (A3).
-      const { data, error } = await c.session.list({ directory: worktree, scope: "project", roots: true } as any)
-      if (gen !== generation || error || !data) return
-      const sessions = sortSessions((data as any[]).map(toSession).filter(Boolean) as CodePuppySession[])
+      const data = await c.session.list({ directory: worktree, scope: "project", roots: true })
+      if (gen !== generation) return
+      const sessions = sortSessions(data.map(toSession).filter(Boolean) as CodePuppySession[])
       const i = worktreeIndex(worktree)
       if (i < 0) return
       setStore(
@@ -213,30 +211,16 @@ export function useCodePuppyProjects(
     if (!c) return
     const gen = generation
     const sessions: CodePuppySession[] = []
-    const seenCursors = new Set<number>()
-    let cursor: number | undefined
     try {
-      for (;;) {
-        const result = await c.experimental.session.list({
-          roots: true,
-          limit: GLOBAL_SESSION_PAGE_SIZE,
-          ...(cursor === undefined ? {} : { cursor }),
-        })
-        if (gen !== generation || result.error || !result.data) return
-        for (const raw of result.data) {
-          if (raw.projectID !== projectID) continue
-          if (isUnderSkippedWorktree(raw.directory, hiddenProjects())) continue
-          const session = toSession(raw)
-          if (session) sessions.push(session)
-        }
-        const header = result.response.headers.get("x-next-cursor")
-        if (!header) break
-        const next = Number(header)
-        if (!Number.isFinite(next) || seenCursors.has(next)) return
-        seenCursors.add(next)
-        cursor = next
-      }
+      // 不带目录 = 引擎按库分页列全部(不建 `/` 实例);只留这个内部项目的。
+      const listed = await c.session.list({ roots: true })
       if (gen !== generation) return
+      for (const raw of listed) {
+        if (raw.projectID !== projectID) continue
+        if (isUnderSkippedWorktree(raw.directory, hiddenProjects())) continue
+        const session = toSession(raw)
+        if (session) sessions.push(session)
+      }
       const i = store.projects.findIndex((p) => p.id === projectID && p.worktree === GLOBAL_WORKTREE)
       if (i < 0) return
       setStore(
@@ -260,9 +244,9 @@ export function useCodePuppyProjects(
       // See loadSessions: a non-2xx response does NOT throw (throwOnError defaults false); it
       // resolves with { error, data: undefined }. Without this guard an HTTP error would reconcile
       // to an empty list and render the misleading "No projects" empty state.
-      const { data, error } = await c.project.list()
+      const data = await c.project.list().catch(() => undefined)
       if (gen !== generation) return
-      if (error || !data) {
+      if (!data) {
         setStore("error", true)
         return
       }
@@ -418,13 +402,12 @@ export function useCodePuppyProjects(
       // 供给失败就不要建会话:引擎不校验目录存在性,建出来的是一个开在不存在目录上的坏会话。
       // 调用方(侧栏「+」)已有 toast。
       if (!(await ensureDefaultWorkspace(worktree))) return undefined
-      const { data, error } = await c.session.create({ directory: worktree } as any)
-      if (error || !data) return undefined
+      const data = await c.session.create({ directory: worktree })
       // Make sure the project is expanded-able / present, then insert immediately (don't wait for
       // the SSE round-trip). The global event will arrive too; upsert dedupes by id.
       if (worktreeIndex(worktree) < 0) await loadProjects()
       upsertSession(data)
-      return (data as any).id as string
+      return data.id
     } catch {
       return undefined
     }
@@ -472,12 +455,10 @@ export function useCodePuppyProjects(
       } else {
         // 同上:供给失败不建会话,由 CodePuppyComposer 的 `codepuppy.composer.sendFailed` toast 呈现。
         if (!(await ensureDefaultWorkspace(worktree))) return undefined
-        const { data, error } = await c.session.create({
-          directory: worktree,
-          ...(opts?.model ? { model: opts.model } : {}),
-        } as any)
-        if (error || !data) return undefined
-        id = (data as any).id as string
+        const data = await c.session.create({ directory: worktree })
+        id = data.id
+        // 建会话时的模型(未显式选也要让新会话落在当前选中的模型上,#1560)。
+        if (opts?.model) await c.api.session.switchModel({ sessionID: id, model: { providerID: opts.model.providerID, id: opts.model.id, ...(opts.model.variant ? { variant: opts.model.variant } : {}) } }).catch(() => undefined)
         if (worktreeIndex(worktree) < 0) await loadProjects()
         upsertSession(data)
         opts?.onSessionCreated?.(id)
@@ -490,40 +471,27 @@ export function useCodePuppyProjects(
         if (head?.startsWith("/")) {
           const name = head.slice(1)
           // a transport throw here must NOT abort the send — fall through to promptAsync (codex audit)
-          const { data: cmds, error: cmdErr } = await c.command
-            .list({ directory: worktree } as any)
-            .catch(() => ({ data: undefined, error: true }) as const)
-          if (!cmdErr && Array.isArray(cmds) && cmds.some((x: any) => x?.name === name)) {
+          const cmds = await c.catalog.commands(worktree).catch(() => undefined)
+          if (cmds?.some((x) => x.name === name)) {
             ranCommand = true
             // REQ-236 E5:命令带档位 agent;缺席时引擎以默认助手运行,「只读」「请求审批」被绕过。
             const tier = opts?.perm ? tierAgent(opts.perm) : undefined
             const command = await c.session
-              .command({
-                sessionID: id,
-                command: name,
-                arguments: tail.join(" "),
-                ...(tier ? { agent: tier } : {}),
-                ...v1CommandModelFields(opts?.explicitModel),
-              } as any)
-              .catch(() => null)
-            if (!command || command.error) return undefined
+              .command(id, { command: name, arguments: tail.join(" "), ...(tier ? { agent: tier } : {}), ...v1CommandModelFields(opts?.explicitModel) })
+              .then(() => true, () => false)
+            if (!command) return undefined
           }
         }
         if (!ranCommand) {
           const parts = [{ type: "text", text: body }, ...(extraParts ?? [])]
           const undo = stageImageSend(id, parts, opts)
           const prompted = await c.session
-            .promptAsync({
-              sessionID: id,
-              ...(opts?.agent ? { agent: opts.agent } : {}),
-              ...v1PromptModelFields(opts?.explicitModel),
-              parts,
-            } as any)
-            .catch(() => null)
+            .promptAsync(id, { ...(opts?.agent ? { agent: opts.agent } : {}), ...v1PromptModelFields(opts?.explicitModel), parts: parts as never })
+            .then(() => true, () => false)
           // A sidecar generation boundary can sever admission before the request resolves. Returning
           // undefined keeps the user's draft in the home composer and surfaces its existing send
           // failure state instead of silently navigating as though the prompt were accepted.
-          if (!prompted || prompted.error) {
+          if (!prompted) {
             undo?.()
             return undefined
           }
@@ -541,7 +509,7 @@ export function useCodePuppyProjects(
     if (!c) return false
     if (!title.trim()) return true // empty = cancel, not a failure to surface
     try {
-      await c.session.update({ sessionID: id, title: title.trim() } as any)
+      await c.session.update(id, { title: title.trim() })
       return true
     } catch {
       // hard failure (transport): the caller toasts; the session.updated event won't fire
@@ -552,7 +520,7 @@ export function useCodePuppyProjects(
     const c = client
     if (!c) return false
     try {
-      await c.session.delete({ sessionID: id } as any)
+      await c.session.remove(id)
       return true
     } catch {
       // hard failure: nothing was deleted and no session.deleted event will reconcile → caller toasts
@@ -563,15 +531,12 @@ export function useCodePuppyProjects(
     const c = client
     if (!c) return undefined
     try {
-      const { data, error } = await c.session.messages({ sessionID: id } as any)
-      if (error || !data) return undefined
+      const { messages } = await c.session.messages(id)
       const blocks: string[] = []
-      for (const m of data as any[]) {
-        const role = m.info?.role ?? m.role
-        const parts = m.parts ?? m.info?.parts ?? []
-        const text = (parts as any[])
-          .filter((p) => p?.type === "text" && typeof p.text === "string")
-          .map((p) => p.text as string)
+      for (const m of messages) {
+        const role = m.info.role
+        const text = m.parts
+          .flatMap((p) => (p.type === "text" ? [p.text] : []))
           .join("\n")
           .trim()
         if (!text) continue
@@ -583,68 +548,72 @@ export function useCodePuppyProjects(
     }
   }
 
-  // --- live updates via the GLOBAL (unfiltered) event stream ---------------------------------
-  // The per-instance /api/event stream filters events by the subscribed directory
-  // (server handlers/event.ts), so a single global subscription would only ever see events for
-  // ONE directory — new sessions/projects in any other directory would never arrive. /global/event
-  // is the cross-directory firehose: each item is { directory, project, workspace, payload } where
-  // payload is a plain { type, properties } event. This is the only way one subscription can keep
-  // every project's sessions live.
+  // --- live updates: one cross-directory event stream ----------------------------------------
+  // 每帧 = (目录, 事件);壳层给了同一服务器的事件流(`serverInfo.events`)就挂上去,否则自己订一条原生事件流。
+  function onEvent(directory: string, event: EngineEvent) {
+    const properties = event.properties as { sessionID?: string; info?: Session }
+    switch (event.type) {
+      case "server.connected":
+        void loadProjects()
+        break
+      case "session.error":
+        if (properties.sessionID) failImageSends(properties.sessionID)
+        break
+      case "session.created":
+      case "session.updated":
+        upsertSession(properties.info)
+        break
+      case "session.deleted":
+        removeSession(properties.sessionID ?? properties.info?.id ?? "", properties.info?.projectID, properties.info?.directory ?? directory)
+        break
+      case "session.idle":
+        void reloadForSession(undefined, directory)
+        // #1739:一轮对话结束,余额与 5 小时 / 7 日用量已变 —— 取一次账户现值。
+        refreshAccountSummary()
+        break
+      case "project.updated":
+        void loadProjects()
+        break
+      case "catalog.updated":
+        // #882:只是唤醒;marker 探针仍是唯一的就绪证明(docs/architecture/2026-08-10-catalog-readiness-signals.md)。
+        if (directory && directory !== "global") notifyCatalogUpdated(directory)
+        break
+    }
+  }
+
   async function subscribe() {
     const c = client
     if (!c) return
     const gen = generation
     const abort = abortRef
+    const shared = serverInfo?.events
+    if (shared) {
+      const stop = shared((directory, event) => {
+        if (gen === generation) onEvent(directory, event)
+      })
+      abort.signal.addEventListener("abort", stop, { once: true })
+      return
+    }
     let retry = 0
     let connected = false
     while (gen === generation && !abort.signal.aborted) {
       try {
-        const { stream } = await c.global.event({ signal: abort.signal } as any)
-        if (gen !== generation || abort.signal.aborted) return
-        retry = 0
-        if (connected) notifySseReconnected()
-        connected = true
-        for await (const event of stream as AsyncIterable<any>) {
-          if (gen !== generation) return
-          const payload = event?.payload
-          const projectID: string | undefined = event?.project ?? payload?.properties?.info?.projectID
-          const directory: string | undefined = event?.directory
-          switch (payload?.type) {
-            case "session.error":
-              if (payload.properties?.sessionID) failImageSends(payload.properties.sessionID)
-              break
-            case "session.created":
-            case "session.updated":
-              upsertSession(payload.properties?.info)
-              break
-            case "session.deleted":
-              removeSession(
-                payload.properties?.sessionID ?? payload.properties?.info?.id,
-                payload.properties?.info?.projectID ?? projectID,
-                payload.properties?.info?.directory ?? directory,
-              )
-              break
-            case "session.idle":
-              void reloadForSession(projectID, directory)
-              // #1739:一轮对话结束,余额与 5 小时 / 7 日用量已变 —— 取一次账户现值。
-              refreshAccountSummary()
-              break
-            case "project.updated":
-            case "project.directories.updated":
-              void loadProjects()
-              break
-            case "catalog.updated":
-              // #882:引擎每提交一次该 directory 的 catalog 就发一条(`CatalogV2.finalize`)。
-              // 首屏的就绪屏障靠它唤醒后立刻重探,不再靠 1.5s 自超时 + 指数退避去猜。
-              // 它只是**唤醒** —— 同一次冷启动会发多条,含未治理的中间态提交,marker 探针仍是
-              // 唯一的就绪证明(docs/architecture/2026-08-10-catalog-readiness-signals.md)。
-              if (directory) notifyCatalogUpdated(directory)
-              break
-          }
-        }
+        await streamEngineEvents(
+          c.api,
+          (directory, event) => {
+            if (gen !== generation) return
+            if (event.type === "server.connected") {
+              retry = 0
+              if (connected) notifySseReconnected()
+              connected = true
+            }
+            onEvent(directory, event)
+          },
+          { signal: abort.signal, internalDirectories: c.internalDirectories },
+        )
       } catch {
         // The sidecar generation bridge normally rebuilds the client. This bounded loop also covers
-        // an isolated SSE transport drop without requiring a page reload.
+        // an isolated stream drop without requiring a page reload.
       }
       if (gen !== generation || abort.signal.aborted) return
       await new Promise((resolve) => setTimeout(resolve, Math.min(4_000, 250 * 2 ** retry++)))
@@ -666,7 +635,7 @@ export function useCodePuppyProjects(
     abortRef.abort()
     abortRef = new AbortController()
     connectedSidecarGeneration = sidecarGeneration
-    client = createOpencodeClient({ baseUrl: info.baseUrl, ...(info.fetch ? { fetch: info.fetch } : {}) })
+    client = createEngineClient({ type: "sidecar", variant: "base", http: { url: info.baseUrl } }, info.fetch ? { fetch: info.fetch } : {})
     markStartupTimeline("renderer.projects.connect", { reason, generation: sidecarGeneration })
 
     void loadProjects()
@@ -677,15 +646,15 @@ export function useCodePuppyProjects(
   // #594 闩死点一:client 重建不能无限期押在「ready 事件必达」上 —— #577 一类 producer 事故
   // 会让 ready 永不到达(preload 回放的 recovering 又把 1s 兜底永久解除武装);failed 终态
   // (#577)则明确 ready 不会再来,而引擎可能随后活了。收到 recovering/failed 后武装有界自探:
-  // 封顶退避轮询引擎 /global/health,可达即按 generation 现值乐观重建 client;ready 事件到达
+  // 封顶退避探引擎健康(server.info),可达即按 generation 现值乐观重建 client;ready 事件到达
   // 或 client 已重建则自探退役。自探只在健康探测真实通过后才重建 —— failed 绝不被当成 ready。
   const probeDelayFor = probeOverrides?.delayFor ?? nextEngineRetryDelay
   const probeEngine =
     probeOverrides?.probe ??
     (async (info: ServerInfo): Promise<boolean> => {
       try {
-        const res = await (info.fetch ?? fetch)(new URL("/global/health", info.baseUrl), { signal: AbortSignal.timeout(2_000) })
-        return res.ok
+        const probe = createEngineClient({ type: "sidecar", variant: "base", http: { url: info.baseUrl } }, info.fetch ? { fetch: info.fetch } : {})
+        return await Promise.race([probe.health().then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2_000))])
       } catch {
         return false
       }

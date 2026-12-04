@@ -1,16 +1,13 @@
-import type { createOpencodeClient } from "../../engine-adapter/contract/v1"
-import { connectOutcome } from "./ext-session-toggle"
+import type { McpStatus } from "../../shared/engine-types"
 
-/** The existing SDK route owns OAuth, system-browser launch and the engine's token store. */
-export async function authenticatePackageMcp(client: Pick<ReturnType<typeof createOpencodeClient>, "mcp"> | undefined, name: string) {
-  if (!client) return { ok: false as const, reason: "no server" }
+/** 引擎自己的 OAuth 集成负责授权、拉起系统浏览器与令牌存放(stores/engine-sync 的 `mcp.authenticate`)。 */
+export type McpAuthenticator = { mcp: { authenticate(directory: string | undefined, name: string): Promise<McpStatus> } }
+
+export async function authenticatePackageMcp(auth: McpAuthenticator | undefined, directory: string | undefined, name: string) {
+  if (!auth) return { ok: false as const, reason: "no server" }
   try {
-    const result = await client.mcp.auth.authenticate({ name })
-    if (!connectOutcome(result)) return { ok: false as const, reason: "auth-failed" }
-    const current = await client.mcp.status()
-    return connectOutcome(current) && (current.data?.[name]?.status === "connected" || result.data?.status === "disabled")
-      ? { ok: true as const }
-      : { ok: false as const, reason: "auth-failed" }
+    const status = await auth.mcp.authenticate(directory, name)
+    return status.status === "connected" || status.status === "disabled" ? { ok: true as const } : { ok: false as const, reason: "auth-failed" }
   } catch {
     return { ok: false as const, reason: "auth-failed" }
   }

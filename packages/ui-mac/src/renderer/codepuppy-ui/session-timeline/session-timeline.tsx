@@ -1,7 +1,7 @@
 import { setSessionNetworkTier } from "../network-egress"
 // REQ-125 C5/C6/#568 — 数据绑定层:SDK typed 通道 → 行模型 → 视图。
 //
-// 只消费公开 typed hooks(useServerSync;I1 白名单),不触碰上游 session 叶/DOM。
+// 只读服务器同步 store(stores/engine-sync),按会话 id 取它所在目录的分片。
 // I8:一切读取以 live context 的 serverKey+directory+sessionID 三元组为键——store 本身按
 // sessionID 分片,行投影只读当前三元组对应的分片;历史翻页的滚动补偿在视图侧以 epoch
 // (三元组合成键)拒绝滞后结果。
@@ -10,8 +10,9 @@ import { setSessionNetworkTier } from "../network-egress"
 // 缺席时两者 undefined → 行/pill 降级纯展示(fail-closed)。rail api 内部以 live 身份
 // 铸造 target 并在会话切换时作废(I8 归 shell)。
 // continueTurn(中断态续钮)接 composer 同一条会话发送入口(#652 起 = v1
-// session.promptAsync),不另建通道;写入面因此需要 typed SDK 客户端(useServerSDK)。
-import { useServerSDK, useServerSync } from "@opencode-ai/app"
+// session.promptAsync),不另建通道;写入面用同一个原生客户端。
+import { useServerSync } from "../../stores/engine-sync"
+import type { ProviderList } from "../../../shared/engine-types"
 import { useNavigate } from "@solidjs/router"
 import { createEffect, createMemo, createSignal, on, onCleanup, type Accessor } from "solid-js"
 import { hrefFor } from "../../../shared/route-manifest"
@@ -71,8 +72,7 @@ const READ_DEADLINE_MS = 20_000
 
 export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = {}) {
   const live = useCodePuppySessionLiveContext()
-  const serverSync = useServerSync()
-  const serverSDK = useServerSDK()
+  const sync = useServerSync()
 
   const epoch = createMemo(() => {
     const identity = live.current()?.identity
@@ -81,11 +81,14 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
   })
   const sessionID = () => live.current()?.identity.sessionID
 
-  const session = () => serverSync().session
+  const state = () => {
+    const id = sessionID()
+    return id ? sync.session.state(id) : undefined
+  }
   const ready = createMemo(() => {
     const id = sessionID()
     if (!id) return false
-    return session().data.message[id] !== undefined
+    return state()?.message[id] !== undefined
   })
 
   // `#1588` AC1:读取的三态 —— 刚发出(什么都不显示)/ 超过 READ_SLOW_MS 仍未就绪(读取行)/ 被拒或到期限仍未就绪(失败行)。
@@ -111,9 +114,8 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
       setTimeout(() => current() && !ready() && setRead((phase) => (phase === "pending" ? "slow" : phase)), READ_SLOW_MS),
       setTimeout(fail, props.readDeadlineMs ?? READ_DEADLINE_MS),
     ]
-    void serverSync()
-      .session.sync(id, restart ? { restart: true } : undefined)
-      .then(() => current() && clearReadTimers(), fail)
+    const directory = sync.session.directoryOf(id)
+    void (restart && directory ? sync.session.sync(directory, id) : sync.session.open(id)).then(() => current() && clearReadTimers(), fail)
   }
 
   const readShown = () => {
@@ -145,7 +147,8 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
   const rows = createMemo<TimelineRow[]>((previous) => {
     const id = sessionID()
     if (!id) return []
-    const data = session().data
+    const data = state()
+    if (!data) return []
     const status = data.session_status[id]
     return reuseTimelineRows(
       previous,
@@ -161,9 +164,9 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
           get services() {
             const directory = live.current()?.identity.directory
             if (!directory) return undefined
-            // 状态还没取到(mcp_ready 假)时 `mcp` 是空表 —— 那不是「没装」,不下结论。
-            const [store] = serverSync().child(directory, { mcp: true })
-            return store.mcp_ready ? store.mcp : undefined
+            // 目录还没引导好时 `mcp` 是空表 —— 那不是「没装」,不下结论。
+            const store = sync.directory(directory).state
+            return store.status === "ready" ? store.mcp : undefined
           },
         },
       }),
@@ -172,23 +175,37 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
   const history = () => {
     const id = sessionID()
     if (!id) return { more: false, loading: false }
-    return { more: session().history.more(id), loading: session().history.loading(id) }
+    return { more: sync.session.history.more(id), loading: sync.session.history.loading(id) }
   }
 
   const loadOlder = async () => {
     const id = sessionID()
     const startedEpoch = epoch()
     if (!id || !startedEpoch) return
-    await session().history.loadMore(id)
+    await sync.session.history.loadMore(id)
     // I8:切换会话后的滞后完成不再驱动任何 UI 副作用(视图侧同样以 epoch 拒绝补偿)。
     if (epoch() !== startedEpoch) return
   }
 
   const navigate = useNavigate()
+  // 模型显示名:当前目录的服务商目录(随目录换)。
+  const [providers, setProviders] = createSignal<ProviderList | undefined>()
+  createEffect(
+    on(
+      () => live.current()?.identity.directory,
+      (directory) => {
+        setProviders(undefined)
+        if (!directory) return
+        let stale = false
+        void sync.client.catalog.providers(directory).then((list) => !stale && setProviders(list), () => {})
+        onCleanup(() => (stale = true))
+      },
+    ),
+  )
   const displayNames: TimelineDisplayNames = {
     // `#1588` AC5:第一方模式由视图映射成档名;其余(用户自建的助手)照写原名。
     agent: (agent) => agent,
-    model: (providerID, modelID) => serverSync().data.provider.all.get(providerID)?.models?.[modelID]?.name ?? modelID,
+    model: (providerID, modelID) => providers()?.all.find((provider) => provider.id === providerID)?.models[modelID]?.name ?? modelID,
   }
   // MCP 2026 §4.9 `#mcp-task-card`:这个会话的后台任务,按发起它的工具调用归档;经 main 实时更新,换会话即换一张表。
   const [mcpTasks, setMcpTasks] = createSignal(new Map<string, McpTaskView>())
@@ -280,7 +297,7 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
         },
       }
     },
-    authenticateMcp: name => authenticatePackageMcp(serverSDK().client, name),
+    authenticateMcp: (name) => authenticatePackageMcp(sync, live.current()?.identity.directory, name),
     // 子任务卡「打开子会话」:route-manifest 构 href 失败即放弃(fail-closed,不裸拼路径)。
     openSession: (childSessionID) => {
       const identity = live.current()?.identity
@@ -373,20 +390,17 @@ export function CodePuppySessionTimeline(props: CodePuppySessionTimelineProps = 
     continueTurn: async () => {
       const id = sessionID()
       if (!id) return
-      if ((session().data.session_status[id]?.type ?? "idle") !== "idle") return
+      if ((state()?.session_status[id]?.type ?? "idle") !== "idle") return
       const identity = live.current()?.identity
       if (!identity) return
       const submittedPerm = composerPerm()
       const agent = tierAgent(submittedPerm) ?? composerAgent()
       await setSessionNetworkTier(identity, submittedPerm)
       if (epoch() !== `${identity.serverKey} ${identity.directory} ${identity.sessionID}`) return
-      const result = await serverSDK().client.session.promptAsync({
-        sessionID: id,
+      await sync.client.session.promptAsync(id, {
         ...(agent ? { agent } : {}),
         parts: [{ type: "text", text: t("codepuppy.timeline.continuePrompt"), synthetic: true }],
       })
-      if ((result as { error?: unknown } | undefined)?.error !== undefined)
-        throw new Error("continue turn was rejected by the engine")
     },
   }
 

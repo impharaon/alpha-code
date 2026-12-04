@@ -15,7 +15,9 @@
  * or forwards absolute paths.
  */
 
-import { useLayout, useServerSDK, useServerSync } from "@opencode-ai/app"
+import { useLayout } from "../../../stores/layout"
+import { useServer } from "../../../stores/engine-server"
+import { useServerSync } from "../../../stores/engine-sync"
 import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js"
 import type { CodePuppySessionLiveContext, SessionRailApi } from "../../session-workspace/session-workspace-shell"
 import { turnDiffsOf } from "../review/review-turn-diffs"
@@ -49,20 +51,19 @@ function FilesPanel(props: { live: CodePuppySessionLiveContext; rail: SessionRai
   // Under the keyed <Show> above the identity is fixed for this component's lifetime; capture
   // it once and bind every async application to it via live.accepts (I8).
   const identity = props.live.current()!.identity
-  const serverSDK = useServerSDK()
-  const serverSync = useServerSync()
+  const server = useServer()
+  const sync = useServerSync()
   const layout = useLayout()
+  const state = sync.directory(identity.directory).state
 
-  const tabs = layout.tabs(() => sessionStateKey(serverSDK().scope, identity.directory, identity.sessionID))
-  const changeKinds = createMemo(() =>
-    statusByFile(turnDiffsOf(serverSync().session.data.message[identity.sessionID]), identity.directory),
-  )
+  const tabs = layout.tabs(() => sessionStateKey(server.key, identity.directory, identity.sessionID))
+  const changeKinds = createMemo(() => statusByFile(turnDiffsOf(state.message[identity.sessionID]), identity.directory))
 
   // Idempotent initial load of the session's messages; `message.updated` events
   // keep the badge projection fresh afterwards.
   createEffect(() => {
-    if (serverSync().session.data.message[identity.sessionID] !== undefined) return
-    void serverSync().session.sync(identity.sessionID)
+    if (state.message[identity.sessionID] !== undefined) return
+    void sync.session.sync(identity.directory, identity.sessionID)
   })
 
   return (
@@ -71,7 +72,7 @@ function FilesPanel(props: { live: CodePuppySessionLiveContext; rail: SessionRai
       stillCurrent={() => props.live.accepts(identity)}
       changeKinds={changeKinds}
       openedTabs={{
-        all: () => tabs.all(),
+        all: () => [...tabs.all()],
         active: () => tabs.active(),
         open: (tab) => void tabs.open(tab),
         close: (tab) => tabs.close(tab),
@@ -123,9 +124,8 @@ function WorkspaceFilesPanel(props: {
   jumpToReview: (path: string) => void
   rail: SessionRailApi
 }) {
-  const serverSDK = useServerSDK()
+  const sync = useServerSync()
   const directory = props.directory
-  const dirContext = createMemo(() => serverSDK().ensureDirSdkContext(directory))
 
   const overlayIO = createFileViewerOverlayIO(directory)
   const viewer = createFileViewerState(createFileViewerIO(directory))
@@ -152,14 +152,11 @@ function WorkspaceFilesPanel(props: {
   const state = createFilesPanelState({
     root: directory,
     stillCurrent: props.stillCurrent,
-    listDir: (path) =>
-      dirContext()
-        .client.file.list({ path })
-        .then((result: { data?: readonly unknown[] }) => result.data ?? []),
-    findFiles: (query, signal) =>
-      dirContext()
-        .client.find.files({ query, dirs: "false", limit: SEARCH_LIMIT }, { signal })
-        .then((result: { data?: readonly unknown[] }) => result.data ?? []),
+    listDir: (path) => sync.client.file.list(directory, path),
+    findFiles: (query, signal) => {
+      signal?.throwIfAborted()
+      return sync.client.file.find(directory, query, { dirs: false, limit: SEARCH_LIMIT })
+    },
     changeKinds: props.changeKinds,
     openedTabs: props.openedTabs,
     jumpToReview: props.jumpToReview,
@@ -169,13 +166,12 @@ function WorkspaceFilesPanel(props: {
 
   // Keep loaded directories fresh while the assistant works (watcher events are typed SDK
   // events on the directory channel; paths are re-proven relative before use).
-  createEffect(() => {
-    const off = dirContext().event.on("file.watcher.updated", (event) => {
-      if (!props.stillCurrent()) return
+  onCleanup(
+    sync.on((eventDirectory, event) => {
+      if (eventDirectory !== directory || event.type !== "file.watcher.updated" || !props.stillCurrent()) return
       state.applyWatcher(event.properties.file, event.properties.event)
-    })
-    onCleanup(off)
-  })
+    }),
+  )
 
   // REQ-108(#244):查看器 = 文件面板的下钻覆盖层。树保持挂载(滚动/展开/焦点原样保留),
   // 查看器打开期间对树加 inert(覆盖层下的内容不进 Tab 序列、不进 AT)。

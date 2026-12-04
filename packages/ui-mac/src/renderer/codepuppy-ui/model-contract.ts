@@ -1,10 +1,18 @@
-import type { createOpencodeClient } from "../../engine-adapter/contract/v1"
+import type { EngineClient } from "../services/engine-client"
 import type { ModelInfo as ModelV2Info, ModelSelection as ModelRef } from "../../shared/engine-types"
 import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../../shared/codepuppy-config"
 import { subscribeCatalogUpdated } from "../runtime-recovery"
 import { ENGINE_FETCH_TIMEOUT_MS } from "./model-picker-logic"
 
-type Client = ReturnType<typeof createOpencodeClient>
+type Client = EngineClient
+
+/** 原生客户端的失败:声明过的错误是带 `_tag` 的 body;未声明的状态码带在 `cause.status`;传输层失败的 `cause` 是原始拒绝(含 AbortError)。 */
+const statusOf = (error: unknown): number | undefined => {
+  const cause = (error as { cause?: { status?: unknown } } | undefined)?.cause
+  return typeof cause?.status === "number" ? cause.status : undefined
+}
+const transportCause = (error: unknown) =>
+  typeof error === "object" && error !== null && (error as { reason?: string }).reason === "Transport" ? (error as { cause?: unknown }).cause : error
 
 /**
  * #881:目录**真就绪时刻**在系统里的表示。
@@ -118,8 +126,9 @@ export class ModelContractError extends Error {
 
 /** #1557:把一次真实失败归类。有 HTTP 状态 = 引擎答了;期限/预算掐断 = 没答;其余(`TypeError` 等)= 连不上。 */
 const failureKind = (error: unknown, status: number | undefined): ModelContractFailure["kind"] => {
-  if (status !== undefined) return "http"
-  const name = typeof error === "object" && error !== null && "name" in error ? error.name : undefined
+  if (status !== undefined || (typeof error === "object" && error !== null && "_tag" in error)) return "http"
+  const cause = transportCause(error)
+  const name = typeof cause === "object" && cause !== null && "name" in cause ? cause.name : undefined
   return name === "TimeoutError" || name === "AbortError" ? "no-answer" : "network"
 }
 
@@ -199,8 +208,10 @@ const catalogNotReady = (error: unknown, status: number | undefined) =>
  * 判定。理由同上:abort reason 的名字不是身份,`AbortSignal.any` 合成之后更分不清是谁点的火;
  * 谁点的火只有点火的人知道,所以那个 controller 由屏障自己持有。
  */
-const cancelledByUs = (error: unknown, round: AbortSignal) =>
-  round.aborted && typeof error === "object" && error !== null && "name" in error && error.name === "AbortError"
+const cancelledByUs = (error: unknown, round: AbortSignal) => {
+  const cause = transportCause(error)
+  return round.aborted && typeof cause === "object" && cause !== null && "name" in cause && cause.name === "AbortError"
+}
 
 /** The renderer-facing model contract. All calls go through the generated SDK v2 Model.Ref API. */
 export function createModelContract(sdk: () => Client | undefined, options: ModelContractOptions = {}) {
@@ -275,20 +286,21 @@ export function createModelContract(sdk: () => Client | undefined, options: Mode
         let failureStatus: number | undefined
         try {
           probes++
-          const result = await client.v2.provider.get(
-            { providerID: CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID, location: { directory } },
-            // #1083:**不含** `ENGINE_FETCH_TIMEOUT_MS`。那是链级预算,到期即整条链失败;
-            // 屏障要的是「这一轮没答就换一轮」,两者不是同一件事。
-            { signal: anySignal(signal, round.signal, deadline.signal) },
-          )
-          // The generated client returns fetch aborts as `{ error }` when throwOnError is false.
+          const result = await client.api.provider
+            .get(
+              { providerID: CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID, location: { directory } },
+              // #1083:**不含** `ENGINE_FETCH_TIMEOUT_MS`。那是链级预算,到期即整条链失败;
+              // 屏障要的是「这一轮没答就换一轮」,两者不是同一件事。
+              { signal: anySignal(signal, round.signal, deadline.signal) },
+            )
+            .then((data) => ({ data, error: undefined }), (error: unknown) => ({ data: undefined, error }))
           // Preserve the caller's request-abort classification before anything else.
           if (signal?.aborted) throw new ModelContractError("list", signal.reason)
           if (!result.error && result.data?.data.id === CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID) ready = true
-          else if (!catalogNotReady(result.error, result.response?.status)) {
+          else if (!catalogNotReady(result.error, statusOf(result.error))) {
             failed = true
             failure = result.error
-            failureStatus = result.response?.status
+            failureStatus = statusOf(result.error)
           }
         } catch (error) {
           if (signal?.aborted) throw new ModelContractError("list", signal.reason)
@@ -365,36 +377,27 @@ export function createModelContract(sdk: () => Client | undefined, options: Mode
       // #882:请求预算与就绪屏障是两件事,不能共用一个 signal。屏障等的是「目录还没收敛」
       // (冷启动实测十几秒,那不是故障);请求等的是「引擎该答了」(悬挂防御)。旧实现让调用方
       // 的 10s 预算同时管住两者 —— 那正是本票的数据模型病灶,别在别处复制它。
-      const result = await client.v2.model
-        .list({ location: { directory } }, { signal: requestBudget(signal) })
-        .catch((cause) => {
-          throw new ModelContractError("list", cause, { stage: "list", kind: failureKind(cause, undefined) })
-        })
-      if (result.error || !result.data)
-        throw new ModelContractError("list", result.error, {
-          stage: "list",
-          kind: failureKind(result.error, result.response?.status),
-        })
-      return result.data.data
+      const result = await client.api.model.list({ location: { directory } }, { signal: requestBudget(signal) }).catch((cause: unknown) => {
+        throw new ModelContractError("list", cause, { stage: "list", kind: failureKind(cause, statusOf(cause)) })
+      })
+      return result.data as ModelV2Info[]
     },
 
     async current(sessionID: string): Promise<ModelRef | undefined> {
       const client = sdk()
       if (!client) throw new ModelContractError("get")
-      const result = await client.v2.session.get({ sessionID }).catch((cause) => {
+      const result = await client.api.session.get({ sessionID }).catch((cause: unknown) => {
         throw new ModelContractError("get", cause)
       })
-      if (result.error || !result.data) throw new ModelContractError("get", result.error)
-      return result.data.data.model
+      return result.model
     },
 
     async switch(sessionID: string, model: ModelRef): Promise<void> {
       const client = sdk()
       if (!client) throw new ModelContractError("switch")
-      const result = await client.v2.session.switchModel({ sessionID, model }).catch((cause) => {
+      await client.api.session.switchModel({ sessionID, model }).catch((cause: unknown) => {
         throw new ModelContractError("switch", cause)
       })
-      if (result.error) throw new ModelContractError("switch", result.error)
     },
   }
 }

@@ -1794,7 +1794,7 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
     const sid = props.sessionID?.()
     if (!c || !sid) return
     try {
-      await abortUserTurn(props.sessionDock?.messages?.(), () => c.session.abort({ sessionID: sid, directory: props.directory() } as any))
+      await abortUserTurn(props.sessionDock?.messages?.(), () => c.session.abort(sid))
     } catch {
       pushToast({ kind: "error", title: t("codepuppy.composer.abortFailed") })
     }
@@ -1980,31 +1980,24 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       if (interrupted()) return
       const slash = routeSlash(body)
       if (slash) {
-        const { data: cmds } = await c.command
-          .list({ directory: dir } as any)
-          .catch(() => ({ data: undefined }) as const)
+        const cmds = await c.catalog.commands(dir).catch(() => undefined)
         if (interrupted()) return
-        const matched = Array.isArray(cmds) ? cmds.find((x: any) => x?.name === slash.name) : undefined
+        const matched = cmds?.find((x) => x.name === slash.name)
         if (matched) {
           // REQ-236 E5:命令带档位 agent(与普通发送同一张表);缺席时引擎以默认助手运行,档位被绕过。
           const tier = tierAgent(submittedPerm)
-          const { data: commanded, error } = await c.session.command({
-            sessionID: sid,
-            directory: dir,
-            command: slash.name,
-            arguments: slash.args,
-            ...(tier ? { agent: tier } : {}),
-            ...v1CommandModelFields(submittedExplicitModel),
-          } as any)
+          const commanded = await c.session
+            .command(sid, { command: slash.name, arguments: slash.args, ...(tier ? { agent: tier } : {}), ...v1CommandModelFields(submittedExplicitModel) })
+            .then((reply) => ({ reply, failed: false }), () => ({ reply: undefined, failed: true }))
           if (interrupted()) return
-          if (error) {
+          if (commanded.failed) {
             pushToast({ kind: "error", title: t("codepuppy.composer.commandFailed") })
             return
           }
           // REQ-125 C7:send 当下捕获命令来源(上游不保留);assistant messageID 用于时间线对齐。
           // E3/E4:来源只读 `/command` 响应里注册方声明的 `source`(基线 §6/T3 禁从名字反推);
           // 声明缺席/非法 → 不带 source,chip 回通用形。
-          const assistantMessageID = (commanded as { info?: { id?: string } } | undefined)?.info?.id
+          const assistantMessageID = commanded.reply?.info.id
           const slashSource = slashSourceOf(matched)
           props.sessionDock?.onSlashCommand?.({
             sessionID: sid,
@@ -2035,20 +2028,10 @@ export function CodePuppyComposerRuntime(props: CodePuppyComposerRuntimeProps) {
       // 随 v2 发送一起退役 —— 留着它只会在每次发送前多两次网络往返,并把「读不到会话档」
       // 变成一个新的发送拦截点。
       const undo = stageImageSend(sid, req.parts, { agent: req.agent, model: req.model })
-      const request = c.session.promptAsync({
-        sessionID: sid,
-        directory: dir,
-        parts: req.parts,
-        ...(req.agent ? { agent: req.agent } : {}),
-        ...v1PromptModelFields(submittedExplicitModel),
-      } as any)
-      const { error } = await (undo
-        ? request.catch((error: unknown) => {
-            undo()
-            throw error
-          })
-        : request)
-      if (error) {
+      const failed = await c.session
+        .promptAsync(sid, { parts: req.parts as never, ...(req.agent ? { agent: req.agent } : {}), ...v1PromptModelFields(submittedExplicitModel) })
+        .then(() => false, () => true)
+      if (failed) {
         undo?.()
         if (!interrupted()) pushToast({ kind: "error", title: t("codepuppy.composer.sendFailed") })
         return

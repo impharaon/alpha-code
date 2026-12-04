@@ -3,16 +3,7 @@ import { createSignal, Show, type JSX } from "solid-js"
 import { Icon, type IconName } from "../icons"
 import { IconButton } from "../primitives/button"
 import { CopyButton } from "./code"
-
-export const ZOOM_MIN = 0.5
-export const ZOOM_MAX = 3
-export const ZOOM_STEP = 0.25
-
-export function clampZoom(value: number): number {
-  return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(value / ZOOM_STEP) * ZOOM_STEP))
-}
-
-const zoomText = (zoom: number) => `${Math.round(zoom * 100)}%`
+import { clampZoom, ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, zoomText } from "./zoom"
 
 export function DiagramFrame(props: { title: string; source: string; children: JSX.Element; onExpand?: () => void; onCopyError?: (message: string) => void }) {
   const [zoom, setZoom] = createSignal(1)

@@ -1,5 +1,5 @@
 // 设计系统的横切契约(ADR-057 决定 2,DESIGN-desktop-ux-standardization §4.1):显示状态闭集、四态异步、禁用原因。
-// 纯逻辑,零 UI 依赖 —— 组件(status.tsx / async-boundary.tsx / disabled-reason.tsx)与各域的状态映射共用这一份。
+// 纯逻辑,零 UI 依赖 —— 组件(cross-cutting.tsx 与 primitives/tooltip.tsx)与各域的状态映射共用这一份。
 
 /** 显示状态闭集。各域(云任务七态、引擎、自动化…)用 `mapStatus` 显式穷尽映射到这里,不拿任意字符串上色。 */
 export type Status = "idle" | "pending" | "running" | "success" | "warning" | "error" | "cancelled"

@@ -1,0 +1,286 @@
+// #1909 设计系统真组件用例:用 babel-preset-solid 编译真实组件,在 happy-dom 里挂载,只断言用户看得到、
+// 读屏读得到、点得到的结果。独立进程运行(mock.module("solid-js") 会污染同进程其它文件),宿主见
+// src/renderer/subprocess-cases.test.ts。
+//
+// 反向验证(实测):把 AsyncBoundary 的静默期去掉 ⇒「先静默」那条转红;把 Button 的禁用原因从 aria-describedby 摘掉
+// ⇒「禁用原因」那条转红;把 SchemaForm 的提交前校验去掉 ⇒「必填未填不提交」那条转红。
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import { transformAsync } from "@babel/core"
+import presetTypescript from "@babel/preset-typescript"
+import { GlobalRegistrator } from "@happy-dom/global-registrator"
+import presetSolid from "babel-preset-solid"
+
+GlobalRegistrator.register()
+const solid = await import("solid-js/dist/solid.js")
+mock.module("solid-js", () => solid)
+const solidWeb = await import("solid-js/web/dist/web.js")
+mock.module("solid-js/web", () => solidWeb)
+const solidStore = await import("solid-js/store/dist/store.js")
+mock.module("solid-js/store", () => solidStore)
+const { createSignal } = solid
+const { render } = solidWeb
+
+Bun.plugin({
+  name: "design-system-component-tests",
+  setup(builder) {
+    builder.onLoad({ filter: /packages\/ui-mac\/src\/.*\.tsx$/ }, async (args) => {
+      const transformed = await transformAsync(await Bun.file(args.path).text(), {
+        filename: args.path,
+        presets: [
+          [presetSolid, { generate: "dom", hydratable: false }],
+          [presetTypescript, { allExtensions: true, isTSX: true, onlyRemoveTypeImports: true }],
+        ],
+        sourceMaps: "inline",
+      })
+      return { contents: transformed?.code ?? "", loader: "js" }
+    })
+  },
+})
+
+const ds = await import("../src/renderer/design-system/index")
+type AsyncState<T> = import("../src/renderer/design-system/contracts").AsyncState<T>
+type Status = import("../src/renderer/design-system/contracts").Status
+
+let host: HTMLDivElement
+let dispose: (() => void) | undefined
+const flush = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
+const mount = (view: () => unknown) => {
+  dispose = render(view as () => Element, host)
+}
+const text = (node: Element | null | undefined) => node?.textContent?.replace(/\s+/g, " ").trim() ?? ""
+const click = (node: Element | null | undefined) => (node as HTMLElement).dispatchEvent(new MouseEvent("click", { bubbles: true }))
+const typeInto = (input: Element | null | undefined, value: string) => {
+  const element = input as HTMLInputElement
+  element.value = value
+  element.dispatchEvent(new InputEvent("input", { bubbles: true, data: value }))
+}
+
+beforeEach(() => {
+  host = document.createElement("div")
+  document.body.appendChild(host)
+})
+afterEach(() => {
+  dispose?.()
+  dispose = undefined
+  host.remove()
+  document.body.innerHTML = ""
+})
+
+describe("StatusIndicator", () => {
+  test("七态闭集各自有可读文字与 data-status", () => {
+    mount(() => ds.STATUSES.map((status: Status) => ds.StatusIndicator({ status })))
+    const nodes = [...host.querySelectorAll(".ui-status")]
+    expect(nodes.map((node) => node.getAttribute("data-status"))).toEqual([...ds.STATUSES])
+    expect(nodes.map((node) => text(node))).toEqual(ds.STATUSES.map((status: Status) => ds.STATUS_LABEL[status]))
+  })
+  test("闭集外的值(IPC 漂移)显示为失败并带原值,不静默上色", () => {
+    mount(() => ds.StatusIndicator({ status: "paused" as Status }))
+    const node = host.querySelector(".ui-status")
+    expect(node?.getAttribute("data-status")).toBe("error")
+    expect(text(node)).toBe("未知状态:paused")
+  })
+})
+
+describe("AsyncBoundary", () => {
+  test("loading 先静默,超过静默期才出骨架;之后 ready / empty / error 各自呈现,重试可点", async () => {
+    const [state, setState] = createSignal<AsyncState<string>>({ phase: "loading" })
+    let retried = 0
+    mount(() => ds.AsyncBoundary({ get state() { return state() }, quietMs: 40, empty: "这里还没有内容", children: (value: string) => `内容:${value}` }))
+    await flush(5)
+    expect(host.querySelector("[data-phase='loading']")).toBeNull()
+    expect(text(host)).toBe("")
+    await flush(60)
+    expect(host.querySelector("[data-phase='loading'] .ui-skel")).not.toBeNull()
+    setState({ phase: "ready", value: "三条" })
+    expect(text(host)).toBe("内容:三条")
+    setState({ phase: "empty" })
+    expect(text(host)).toBe("这里还没有内容")
+    setState({ phase: "error", message: "网络断开", retry: () => retried++ })
+    const alert = host.querySelector("[role='alert']")
+    expect(text(alert)).toContain("网络断开")
+    click(alert?.querySelector("button"))
+    expect(retried).toBe(1)
+  })
+  test("短等待不闪:静默期内就结束的加载从不出现骨架", async () => {
+    const [state, setState] = createSignal<AsyncState<number>>({ phase: "loading" })
+    mount(() => ds.AsyncBoundary({ get state() { return state() }, quietMs: 40, children: (value: number) => String(value) }))
+    await flush(10)
+    setState({ phase: "ready", value: 7 })
+    await flush(60)
+    expect(host.querySelector(".ui-skel")).toBeNull()
+    expect(text(host)).toBe("7")
+  })
+})
+
+describe("禁用原因(DisabledReason)", () => {
+  test("禁用按钮仍可聚焦,原因经 aria-describedby 可读,点击不触发;不用原生 title", async () => {
+    let clicked = 0
+    mount(() => ds.Button({ disabledReason: ds.disabledReason("先登录才能同步"), onClick: () => clicked++, children: "同步" }))
+    const button = host.querySelector("button")!
+    expect(button.getAttribute("aria-disabled")).toBe("true")
+    expect(button.hasAttribute("disabled")).toBe(false)
+    expect(button.hasAttribute("title")).toBe(false)
+    const described = document.getElementById(button.getAttribute("aria-describedby") ?? "")
+    expect(text(described)).toBe("先登录才能同步")
+    click(button)
+    expect(clicked).toBe(0)
+    button.focus()
+    button.dispatchEvent(new FocusEvent("focusin", { bubbles: true }))
+    await flush(20)
+    expect(text(document.querySelector(".ui-tooltip"))).toContain("先登录才能同步")
+  })
+})
+
+describe("SettingRow", () => {
+  test("idle / saving / saved / error 四态在行尾就地呈现,失败只标这一行并给重试", () => {
+    const [status, setStatus] = createSignal<"idle" | "saving" | "saved" | "error">("idle")
+    let retried = 0
+    mount(() => ds.SettingRow({ title: "主题", get status() { return status() }, error: "写入失败", onRetry: () => retried++, control: "控件" }))
+    const row = () => host.querySelector(".sr-row")!
+    expect(row().querySelector(".save")).toBeNull()
+    setStatus("saving")
+    expect(text(row().querySelector(".save"))).toBe("正在保存")
+    setStatus("saved")
+    expect(text(row().querySelector(".save.ok"))).toBe("已保存")
+    setStatus("error")
+    expect(row().classList.contains("is-error")).toBe(true)
+    expect(text(row().querySelector(".save.err"))).toBe("写入失败")
+    click([...row().querySelectorAll("button")].find((b) => text(b) === "重试"))
+    expect(retried).toBe(1)
+  })
+})
+
+describe("SchemaForm", () => {
+  const schema = {
+    type: "object",
+    properties: {
+      repo: { type: "string", title: "仓库", minLength: 3 },
+      email: { type: "string", title: "邮箱", format: "email" },
+      limit: { type: "integer", title: "最多条数", minimum: 1, maximum: 100 },
+      closed: { type: "boolean", title: "包含已关闭" },
+    },
+    required: ["repo", "limit"],
+  }
+  test("必填未填不提交,原因就地显示;改对后提交带类型的值,可选空字段省略", async () => {
+    const submitted: unknown[] = []
+    mount(() => ds.SchemaForm({ schema, onSubmit: (values: unknown) => void submitted.push(values), onCancel: () => {} }))
+    const form = host.querySelector("form")!
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    await flush()
+    expect(submitted).toEqual([])
+    expect([...host.querySelectorAll(".ui-error")].map((node) => text(node))).toEqual(["必填", "必填"])
+    const inputs = [...host.querySelectorAll("input")] as HTMLInputElement[]
+    typeInto(inputs[0], "ab")
+    typeInto(inputs[2], "500")
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    await flush()
+    expect(submitted).toEqual([])
+    expect([...host.querySelectorAll(".ui-error")].map((node) => text(node))).toEqual(["至少 3 个字符", "不能大于 100"])
+    typeInto(inputs[0], "jinjunnn/codepuppy")
+    typeInto(inputs[2], "50")
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    await flush()
+    expect(submitted).toEqual([{ repo: "jinjunnn/codepuppy", limit: 50, closed: false }])
+  })
+  test("不支持的定义:说明原因,只剩取消可点", () => {
+    let cancelled = 0
+    mount(() => ds.SchemaForm({ schema: { type: "object", properties: { file: { type: "array" } } }, onSubmit: () => {}, onCancel: () => cancelled++ }))
+    expect(text(host.querySelector("[role='alert']"))).toContain("不受支持")
+    expect(host.querySelector("form")).toBeNull()
+    click(host.querySelector("button"))
+    expect(cancelled).toBe(1)
+  })
+})
+
+describe("DataTable", () => {
+  const columns = [
+    { key: "name", label: "名称", sortable: true },
+    { key: "tokens", label: "用量", align: "right" as const, sortable: true },
+  ]
+  const rows = [
+    { name: "乙", tokens: 300 },
+    { name: "甲", tokens: 1200 },
+    { name: "丙", tokens: null },
+  ]
+  test("点表头:升序 → 降序 → 恢复;数字列右对齐;空值始终在最后", () => {
+    mount(() => ds.DataTable({ label: "用量明细", columns, rows, rowKey: (row: { name: string }) => row.name }))
+    const order = () => [...host.querySelectorAll("tbody tr")].map((tr) => text(tr.querySelector("td")))
+    const header = () => host.querySelectorAll("th")[1]!
+    expect(order()).toEqual(["乙", "甲", "丙"])
+    click(header().querySelector("button"))
+    expect(header().getAttribute("aria-sort")).toBe("ascending")
+    expect(order()).toEqual(["乙", "甲", "丙"])
+    click(header().querySelector("button"))
+    expect(header().getAttribute("aria-sort")).toBe("descending")
+    expect(order()).toEqual(["甲", "乙", "丙"])
+    click(header().querySelector("button"))
+    expect(header().getAttribute("aria-sort")).toBe("none")
+    expect(host.querySelector("tbody td.n")).not.toBeNull()
+  })
+  test("导出 CSV:带 BOM 的文件内容与文件名交给调用方", () => {
+    const exported: Array<[string, string]> = []
+    mount(() => ds.DataTable({ label: "用量明细", columns, rows, rowKey: (row: { name: string }) => row.name, onExportCsv: (content: string, name: string) => exported.push([content, name]) }))
+    click(host.querySelector("button[aria-label='导出 CSV']"))
+    expect(exported[0]![1]).toBe("用量明细.csv")
+    expect(exported[0]![0]).toBe("﻿名称,用量\r\n乙,300\r\n甲,1200\r\n丙,")
+  })
+})
+
+describe("Chart", () => {
+  test("柱状图:每个类目每个序列一根柱,颜色只引用图表令牌;读屏有标题与数据表", () => {
+    mount(() => ds.Chart({ type: "bar", title: "近 7 天用量", labels: ["一", "二", "三"], series: [{ name: "输入", values: [3, 5, 2] }, { name: "输出", values: [1, 2, 4] }] }))
+    const svg = host.querySelector("svg.ui-chart")!
+    expect(svg.getAttribute("role")).toBe("img")
+    expect(svg.getAttribute("aria-label")).toBe("近 7 天用量")
+    const bars = [...svg.querySelectorAll("rect")]
+    expect(bars.length).toBe(6)
+    expect(new Set(bars.map((bar) => bar.getAttribute("fill")))).toEqual(new Set(["var(--a-chart-1)", "var(--a-chart-2)"]))
+    expect(text(host.querySelector("table.ui-sr"))).toContain("近 7 天用量")
+    expect([...host.querySelectorAll("table.ui-sr tbody tr")].length).toBe(3)
+  })
+  test("环形图:零值不画扇区,中心显示合计", () => {
+    mount(() => ds.Chart({ type: "donut", labels: ["甲", "乙", "丙"], series: [{ name: "占比", values: [2, 0, 6] }], unit: "元" }))
+    const paths = [...host.querySelectorAll("svg.ui-chart path")].filter((path) => path.getAttribute("d"))
+    expect(paths.length).toBe(2)
+    expect(text(host.querySelector("svg.ui-chart text.val"))).toBe("8元")
+  })
+})
+
+describe("QueuedInputsBar 与 ApprovalDockCard", () => {
+  test("排队栏:每条可立即插入 / 编辑 / 移除,可全部清空;空队列不渲染", () => {
+    const calls: string[] = []
+    const [items, setItems] = createSignal([
+      { id: "a", text: "再补一张图" },
+      { id: "b", text: "换成英文" },
+    ])
+    mount(() =>
+      ds.QueuedInputsBar({
+        get items() {
+          return items()
+        },
+        onInsertNow: (id: string) => calls.push(`insert:${id}`),
+        onEdit: (id: string) => calls.push(`edit:${id}`),
+        onRemove: (id: string) => calls.push(`remove:${id}`),
+        onClear: () => calls.push("clear"),
+      }),
+    )
+    const rows = [...host.querySelectorAll(".ui-queue-i")]
+    expect(rows.map((row) => text(row.querySelector(".grow")))).toEqual(["再补一张图", "换成英文"])
+    click(rows[1]!.querySelector("button[aria-label='立即插入']"))
+    click(rows[0]!.querySelector("button[aria-label='编辑']"))
+    click(rows[0]!.querySelector("button[aria-label='移除']"))
+    click(host.querySelector("button[aria-label='全部清空']"))
+    expect(calls).toEqual(["insert:b", "edit:a", "remove:a", "clear"])
+    setItems([])
+    expect(host.querySelector(".ui-queue")).toBeNull()
+  })
+  test("审批停靠卡不阻断:没有遮罩、不抢焦点,三种决定各自回传", () => {
+    const decisions: string[] = []
+    mount(() => ds.ApprovalDockCard({ title: "运行命令", risk: "mid", onDecide: (decision: string) => decisions.push(decision), children: "pnpm add -D x" }))
+    expect(document.querySelector(".ui-scrim")).toBeNull()
+    expect(document.activeElement === document.body || document.activeElement === null).toBe(true)
+    expect(text(host.querySelector(".ui-risk"))).toBe("中风险")
+    for (const label of ["拒绝", "本次会话都允许", "允许"]) click([...host.querySelectorAll("button")].find((b) => text(b) === label))
+    expect(decisions).toEqual(["reject", "session", "once"])
+  })
+})

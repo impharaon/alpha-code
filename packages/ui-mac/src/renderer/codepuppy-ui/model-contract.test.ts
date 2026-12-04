@@ -7,13 +7,50 @@ import { notifyCatalogUpdated } from "../runtime-recovery"
 import {
   CATALOG_READY_POLL_MS,
   CATALOG_READY_PROBE_TIMEOUT_MS,
-  createModelContract,
+  createModelContract as createNativeModelContract,
   ModelContractError,
   type CatalogReadyFact,
 } from "./model-contract"
 import { ENGINE_FETCH_TIMEOUT_MS } from "./model-picker-logic"
 // #882 R1 Major:「503 走既有 recovering 链」不能自己拼一条等价链 —— 直接驱动生产的那个循环。
 import { loadEngineModelsWithRetry } from "./model-recovery"
+
+type Tuple = { data?: unknown; error?: unknown; response?: { status?: number } }
+type LegacyCall = (input: unknown, options?: unknown) => Promise<Tuple>
+type Legacy = { v2: { provider?: { get?: LegacyCall }; model?: { list?: LegacyCall }; session?: { get?: LegacyCall; switchModel?: LegacyCall } } }
+
+/**
+ * 用例里的引擎替身仍按 result-tuple(`{ data } | { error, response }`)书写 —— 那是引擎每次回答的事实形状。
+ * 原生客户端(services/engine-client.ts)把它变成「成功返回载荷、失败抛出」:引擎答了状态码的错误带
+ * `cause.status`,没答的(网络错、取消)原样抛出。这里只做这一次形状换算,判据全在生产合约里。
+ */
+function nativeOf(legacy: Legacy) {
+  const call = (fn: LegacyCall | undefined, pick: (data: any) => unknown) => async (input: unknown, options?: unknown) => {
+    if (!fn) throw new TypeError("not stubbed")
+    const result = await fn(input, options)
+    if (result.error !== undefined) {
+      const status = result.response?.status
+      if (typeof status === "number" && typeof result.error === "object" && result.error !== null) Object.assign(result.error, { cause: { status } })
+      throw result.error
+    }
+    return pick(result.data)
+  }
+  return {
+    api: {
+      provider: { get: call(legacy.v2.provider?.get, (data) => data) },
+      model: { list: call(legacy.v2.model?.list, (data) => data) },
+      session: {
+        get: call(legacy.v2.session?.get, (data) => data?.data),
+        switchModel: call(legacy.v2.session?.switchModel, (data) => data),
+      },
+    },
+  }
+}
+const createModelContract = (sdk: () => unknown, options?: Parameters<typeof createNativeModelContract>[1]) =>
+  createNativeModelContract(() => {
+    const legacy = sdk() as Legacy | undefined
+    return legacy ? (nativeOf(legacy) as never) : undefined
+  }, options)
 
 // 引擎在 marker 还没提交时的**真实**回答:HTTP 404 + body `ProviderNotFoundError`
 //(packages/server/src/handlers/provider.ts;实跑记录见

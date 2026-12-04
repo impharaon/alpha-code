@@ -1,8 +1,9 @@
 // runtimes —— design §4.6 RuntimesService / spec BR-08、AC-12:本机组件的就绪状态与安装/更新入口,复用既有安装器。
-//   · libreoffice:随包清单钉住的 LibreOffice。就绪 = 解压目录里的 `document-runtime.json` 与当前钉版一致
-//     (document-runtime.ts 用同一份标记判定复用);安装 = 经主进程钉版文件权威下载归档,首次生成文档时由引擎这一代解压与核验。
+//   · libreoffice:随包清单钉住的 LibreOffice。就绪 = 解压目录里的 `document-runtime.json` 与当前钉版一致且 soffice 在位
+//     (document-runtime.ts 只在核验通过、即发布 phase "ready" 之前写这份标记);只下载了归档、还没解压核验 ⇒ 不算就绪。
+//     安装 = 经主进程钉版文件权威下载归档,首次生成文档时由引擎这一代解压与核验。
 //   · sensevoice:本地语音模型(speech-model/any/sensevoice-*),就绪 = 钉版文件已在缓存且大小相符;安装 = 同一权威下载并整份核验。
-//   · cli:本版本没有可安装的命令行工具(preload 的 installCli 在 main 没有处理器,electron-builder.config.ts 已登记为死通道)。
+//   · cli:`~/.local/bin/codepuppy` 启动脚本(cli-installer.ts,与菜单「安装 CLI…」的 install-cli 同一个安装器)。
 //   · wsl:只在 Windows 上有;只读,动作是跳到既有 WSL 设置。
 // 下载进度同时报给活动胶囊(runtime-download),在途下载可从胶囊取消(取消口就是这次下载的 AbortController)。
 import * as fs from "node:fs"
@@ -12,7 +13,8 @@ import type { PinnedFileDelivery } from "../../../util/src/codepuppy-connector-l
 import type { PinnedFileId, PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
 import type { RuntimeId, RuntimeInstallResult, RuntimeStatus } from "../shared/domain-services"
 import { activityHub, type ActivityHub } from "./activity-ipc"
-import { documentRuntimeLocations } from "./document-runtime"
+import { cliInstaller as defaultCliInstaller, type CliInstaller } from "./cli-installer"
+import { documentRuntimeExecutable, documentRuntimeLocations } from "./document-runtime"
 
 type Pin = PinnedFiles["files"][number]
 type Files = {
@@ -30,8 +32,10 @@ export function createRuntimes(deps: {
   userData: string
   files: () => Files
   hub?: ActivityHub
+  cli?: CliInstaller
 }) {
   const hub = deps.hub ?? activityHub
+  const cli = deps.cli ?? defaultCliInstaller
   const listeners = new Set<() => void>()
   const inflight = new Map<RuntimeId, { controller: AbortController; done: number; total?: number; error?: string }>()
   const failures = new Map<RuntimeId, string>()
@@ -56,20 +60,29 @@ export function createRuntimes(deps: {
     const pin = pinOf("libreoffice")
     if (!pin || !deps.launcherPlatform) return { id: "libreoffice", state: "unsupported", detail: "这个平台没有发布文档转换组件", actions: [] }
     const destination = join(documentRuntimeLocations(deps.userData).programs, deps.launcherPlatform)
-    let installed: { pinId?: string; pinSha256?: string; version?: string } | undefined
+    let installed: { pinId?: string; pinSha256?: string; version?: string; verified: boolean } | undefined
+    let versions: string[] = []
     try {
-      for (const version of fs.readdirSync(destination)) {
-        const marker = JSON.parse(fs.readFileSync(join(destination, version, "document-runtime.json"), "utf8")) as { pinId?: string; pinSha256?: string }
-        if (marker.pinId === pin.id && marker.pinSha256 === pin.sha256) installed = { ...marker, version }
-        else installed ??= { ...marker, version }
-      }
+      versions = fs.readdirSync(destination)
     } catch {
       /* 还没解压过。 */
     }
+    for (const version of versions) {
+      let marker: { pinId?: string; pinSha256?: string }
+      try {
+        marker = JSON.parse(fs.readFileSync(join(destination, version, "document-runtime.json"), "utf8"))
+      } catch {
+        continue
+      }
+      const current = marker.pinId === pin.id && marker.pinSha256 === pin.sha256
+      const verified = current && fs.existsSync(documentRuntimeExecutable(join(destination, version), deps.launcherPlatform))
+      if (verified) installed = { ...marker, version, verified }
+      else installed ??= { ...marker, version, verified: false }
+    }
     const base = progressOrFailure("libreoffice")
     if (base) return { ...base, version: pin.version }
-    if (installed?.pinId === pin.id && installed.pinSha256 === pin.sha256) return { id: "libreoffice", state: "ready", version: pin.version, actions: [] }
-    if (cached(pin)) return { id: "libreoffice", state: "ready", version: pin.version, detail: "已下载,首次生成文档时完成安装", actions: [] }
+    if (installed?.verified) return { id: "libreoffice", state: "ready", version: pin.version, actions: [] }
+    if (cached(pin)) return { id: "libreoffice", state: "missing", version: pin.version, detail: "已下载,首次生成文档时解压并核验", actions: [] }
     if (installed) return { id: "libreoffice", state: "missing", version: installed.version, detail: `可更新到 ${pin.version}`, actions: ["update"] }
     return { id: "libreoffice", state: "missing", version: pin.version, actions: ["install"] }
   }
@@ -80,6 +93,17 @@ export function createRuntimes(deps: {
     const base = progressOrFailure("sensevoice")
     if (base) return { ...base, version: pin.version }
     return cached(pin) ? { id: "sensevoice", state: "ready", version: pin.version, actions: [] } : { id: "sensevoice", state: "missing", version: pin.version, actions: ["install"] }
+  }
+
+  function cliStatus(): RuntimeStatus {
+    const current = cli.state()
+    if (current.state === "unsupported") return { id: "cli", state: "unsupported", detail: current.detail, actions: [] }
+    if (current.state === "blocked") return { id: "cli", state: "error", detail: `${current.path} 已被别的程序占用,没有覆盖`, actions: [] }
+    if (current.state === "ready")
+      return { id: "cli", state: "ready", detail: current.onPath ? `终端里输入 codepuppy 打开(${current.path})` : `已装到 ${current.path};把 ~/.local/bin 加进 PATH 后可在终端里输入 codepuppy`, actions: [] }
+    const error = failures.get("cli")
+    if (error) return { id: "cli", state: "error", detail: error, actions: ["repair"] }
+    return current.repair ? { id: "cli", state: "missing", detail: current.detail, actions: ["repair"] } : { id: "cli", state: "missing", actions: ["install"] }
   }
 
   function progressOrFailure(id: "libreoffice" | "sensevoice"): RuntimeStatus | undefined {
@@ -94,12 +118,26 @@ export function createRuntimes(deps: {
       return [
         libreoffice(),
         sensevoice(),
-        { id: "cli", state: "unsupported", detail: "这个版本不提供命令行工具", actions: [] },
+        cliStatus(),
         deps.osPlatform === "win32" ? { id: "wsl", state: "ready", actions: ["open-settings"] } : { id: "wsl", state: "unsupported", detail: "只在 Windows 上可用", actions: [] },
       ]
     },
     async installOrUpdate(id: Exclude<RuntimeId, "wsl">): Promise<RuntimeInstallResult> {
-      if (id === "cli") return { ok: false, code: "unsupported", message: "这个版本不提供命令行工具" }
+      if (id === "cli") {
+        const current = cli.state()
+        if (current.state === "unsupported") return { ok: false, code: "unsupported", message: current.detail }
+        try {
+          cli.install()
+          failures.delete("cli")
+          return { ok: true }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          failures.set("cli", message)
+          return { ok: false, code: "failed", message }
+        } finally {
+          changed()
+        }
+      }
       const pin = pinOf(id)
       if (!pin || (id === "libreoffice" && !deps.launcherPlatform)) return { ok: false, code: "unsupported" }
       if (inflight.has(id)) return { ok: false, code: "busy" }

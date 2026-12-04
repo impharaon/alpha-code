@@ -17,7 +17,9 @@ import { layoutPaths } from "./user-data-layout"
 const execute = promisify(execFile)
 // The mac bundle directory has no .app extension: executing a .app copy registers it and its QuickLook extensions with
 // LaunchServices/pluginkit, a bare directory with the same bytes and signature is not registered (design §4.11 decision two).
-const executable = (root: string, platform: LauncherPlatform) => join(root, platform === "darwin-arm64" ? "LibreOffice/Contents/MacOS/soffice" : "program/soffice.com")
+/** 解压目录里的 soffice(运行环境页的就绪判据也读它)。 */
+export const documentRuntimeExecutable = (root: string, platform: LauncherPlatform) => join(root, platform === "darwin-arm64" ? "LibreOffice/Contents/MacOS/soffice" : "program/soffice.com")
+const executable = documentRuntimeExecutable
 const key = (location: Location.Ref) => JSON.stringify([location.directory, location.workspaceID ?? null])
 
 /**

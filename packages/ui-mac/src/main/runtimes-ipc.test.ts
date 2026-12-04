@@ -8,6 +8,8 @@ mockElectron(() => ({ ipcMain: { handle: () => {} }, BrowserWindow: { getAllWind
 const { createRuntimes } = await import("./runtimes-ipc")
 const { createActivityHub } = await import("./activity-ipc")
 const { documentRuntimeLocations } = await import("./document-runtime")
+const { createCliInstaller, launcherScript } = await import("./cli-installer")
+import { spawnSync } from "node:child_process"
 import type { PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
 
 const pin = (id: string, family: "libreoffice" | "speech-model", target: "darwin-arm64" | "any", bytes: number) =>
@@ -17,8 +19,12 @@ const MANIFEST: PinnedFiles = {
   files: [pin("libreoffice/darwin-arm64/lo-1", "libreoffice", "darwin-arm64", 10), pin("speech-model/any/sensevoice-2024-07-17-int8", "speech-model", "any", 4)],
 }
 
-function setup(osPlatform: NodeJS.Platform = "darwin") {
+const APP_EXE = "/Applications/Code Puppy.app/Contents/MacOS/Code Puppy"
+
+function setup(osPlatform: NodeJS.Platform = "darwin", cliEnv: { executable?: string; pathEnv?: string } = {}) {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "cp-runtimes-"))
+  const home = path.join(userData, "home")
+  const cli = createCliInstaller({ platform: osPlatform, executable: () => cliEnv.executable ?? APP_EXE, home: () => home, pathEnv: () => cliEnv.pathEnv })
   const hub = createActivityHub({ schedule: () => () => {} })
   let release: (ok: boolean) => void = () => {}
   const calls: string[] = []
@@ -39,25 +45,78 @@ function setup(osPlatform: NodeJS.Platform = "darwin") {
       })
     },
   }
-  const runtimes = createRuntimes({ manifest: MANIFEST, launcherPlatform: "darwin-arm64", osPlatform, userData, files: () => files as never, hub })
-  return { runtimes, hub, userData, calls, finish: (ok: boolean) => release(ok) }
+  const runtimes = createRuntimes({ manifest: MANIFEST, launcherPlatform: "darwin-arm64", osPlatform, userData, files: () => files as never, hub, cli })
+  return { runtimes, hub, userData, home, calls, cli, finish: (ok: boolean) => release(ok) }
 }
 
 const byId = (list: Array<{ id: string }>, id: string) => list.find((entry) => entry.id === id)
 
-test("status: missing until installed; LibreOffice is ready only when its extracted marker matches the pinned build", () => {
+test("status: missing until installed; LibreOffice is ready only when the verified marker matches the pin and soffice is in place", () => {
   const { runtimes, userData } = setup()
   expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "missing", version: "1.0", actions: ["install"] })
   expect(byId(runtimes.status(), "sensevoice")).toEqual({ id: "sensevoice", state: "missing", version: "1.0", actions: ["install"] })
-  expect(byId(runtimes.status(), "cli")).toMatchObject({ state: "unsupported", actions: [] })
+  expect(byId(runtimes.status(), "cli")).toEqual({ id: "cli", state: "missing", actions: ["install"] })
   expect(byId(runtimes.status(), "wsl")).toMatchObject({ state: "unsupported", actions: [] })
-  const marker = path.join(documentRuntimeLocations(userData).programs, "darwin-arm64", "0.9")
-  fs.mkdirSync(marker, { recursive: true })
-  fs.writeFileSync(path.join(marker, "document-runtime.json"), JSON.stringify({ pinId: "libreoffice/darwin-arm64/lo-0", pinSha256: "b".repeat(64) }))
+  const programs = path.join(documentRuntimeLocations(userData).programs, "darwin-arm64")
+  const old = path.join(programs, "0.9")
+  fs.mkdirSync(old, { recursive: true })
+  fs.writeFileSync(path.join(old, "document-runtime.json"), JSON.stringify({ pinId: "libreoffice/darwin-arm64/lo-0", pinSha256: "b".repeat(64) }))
   expect(byId(runtimes.status(), "libreoffice")).toMatchObject({ state: "missing", version: "0.9", actions: ["update"] })
-  fs.writeFileSync(path.join(marker, "document-runtime.json"), JSON.stringify({ pinId: "libreoffice/darwin-arm64/lo-1", pinSha256: "a".repeat(64) }))
+  // 只下载了归档、还没解压核验:不算就绪,也没有要用户做的事(首次生成文档时引擎解压)。
+  const archive = path.join(userData, "pinned", "libreoffice/darwin-arm64/lo-1")
+  fs.mkdirSync(path.dirname(archive), { recursive: true })
+  fs.writeFileSync(archive, "0123456789")
+  fs.rmSync(old, { recursive: true })
+  expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "missing", version: "1.0", detail: "已下载,首次生成文档时解压并核验", actions: [] })
+  // 标记对得上但 soffice 不在:不算就绪。
+  const current = path.join(programs, "1.0")
+  fs.mkdirSync(current, { recursive: true })
+  fs.writeFileSync(path.join(current, "document-runtime.json"), JSON.stringify({ pinId: "libreoffice/darwin-arm64/lo-1", pinSha256: "a".repeat(64) }))
+  expect(byId(runtimes.status(), "libreoffice")).toMatchObject({ state: "missing" })
+  fs.mkdirSync(path.join(current, "LibreOffice/Contents/MacOS"), { recursive: true })
+  fs.writeFileSync(path.join(current, "LibreOffice/Contents/MacOS/soffice"), "")
   expect(byId(runtimes.status(), "libreoffice")).toEqual({ id: "libreoffice", state: "ready", version: "1.0", actions: [] })
   expect(byId(setup("win32").runtimes.status(), "wsl")).toMatchObject({ actions: ["open-settings"] })
+})
+
+test("cli: install writes an executable ~/.local/bin/codepuppy that opens this app; app moved ⇒ repair; a foreign file is never overwritten", async () => {
+  const { runtimes, home } = setup("darwin", { pathEnv: "/usr/bin" })
+  expect(await runtimes.installOrUpdate("cli")).toEqual({ ok: true })
+  const file = path.join(home, ".local", "bin", "codepuppy")
+  expect(fs.readFileSync(file, "utf8")).toBe(launcherScript("/Applications/Code Puppy.app"))
+  expect(fs.statSync(file).mode & 0o111).toBe(0o111)
+  expect(byId(runtimes.status(), "cli")).toMatchObject({ state: "ready", actions: [] })
+  expect(byId(runtimes.status(), "cli")!.detail).toContain("PATH")
+  expect(setup("darwin", { pathEnv: path.join(home, ".local", "bin") }).cli.state()).toMatchObject({ state: "missing" })
+
+  const moved = setup("darwin", { executable: "/Users/x/Applications/Code Puppy.app/Contents/MacOS/Code Puppy" })
+  fs.mkdirSync(path.join(moved.home, ".local", "bin"), { recursive: true })
+  fs.writeFileSync(path.join(moved.home, ".local", "bin", "codepuppy"), launcherScript("/Applications/Code Puppy.app"), { mode: 0o755 })
+  expect(byId(moved.runtimes.status(), "cli")).toMatchObject({ state: "missing", actions: ["repair"] })
+  expect(await moved.runtimes.installOrUpdate("cli")).toEqual({ ok: true })
+  expect(byId(moved.runtimes.status(), "cli")).toMatchObject({ state: "ready" })
+
+  const foreign = setup()
+  fs.mkdirSync(path.join(foreign.home, ".local", "bin"), { recursive: true })
+  fs.writeFileSync(path.join(foreign.home, ".local", "bin", "codepuppy"), "#!/bin/sh\necho mine\n")
+  expect(byId(foreign.runtimes.status(), "cli")).toMatchObject({ state: "error", actions: [] })
+  expect(await foreign.runtimes.installOrUpdate("cli")).toMatchObject({ ok: false, code: "failed" })
+  expect(fs.readFileSync(path.join(foreign.home, ".local", "bin", "codepuppy"), "utf8")).toBe("#!/bin/sh\necho mine\n")
+
+  expect(byId(setup("darwin", { executable: "/repo/node_modules/electron/dist/Electron" }).runtimes.status(), "cli")).toMatchObject({ state: "unsupported" })
+  expect(await setup("win32").runtimes.installOrUpdate("cli")).toMatchObject({ ok: false, code: "unsupported" })
+})
+
+test("cli launcher: a directory argument becomes the existing open-project deep link, byte-exact for any path", () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cp cli 目录 'q&a#")))
+  // 生产脚本里编码那一行原样跑一遍(open 换成 echo),再用 decodeURIComponent 还原。
+  const script = launcherScript("/Applications/Code Puppy.app").replaceAll("exec /usr/bin/open -a \"$APP\"", "echo")
+  const run = spawnSync("/bin/sh", ["-c", script, "codepuppy", dir], { encoding: "utf8" })
+  expect(run.status).toBe(0)
+  const link = run.stdout.trim()
+  expect(link.startsWith("opencode://open-project?directory=")).toBe(true)
+  expect(decodeURIComponent(link.slice("opencode://open-project?directory=".length))).toBe(dir)
+  expect(spawnSync("/bin/sh", ["-c", script, "codepuppy", path.join(dir, "nope")], { encoding: "utf8" }).status).toBe(1)
 })
 
 test("install reuses the pinned-file authority, reports progress to the activity pill, refuses a second run, and lands ready", async () => {
@@ -71,7 +130,6 @@ test("install reuses the pinned-file authority, reports progress to the activity
   expect(await running).toEqual({ ok: true })
   expect(byId(runtimes.status(), "sensevoice")).toMatchObject({ state: "ready" })
   expect(hub.snapshot().items[0]).toMatchObject({ status: "success", cancellable: false })
-  expect(await runtimes.installOrUpdate("cli")).toMatchObject({ ok: false, code: "unsupported" })
 })
 
 test("a failed download shows repair; cancelling from the activity pill aborts the real download", async () => {

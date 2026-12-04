@@ -134,7 +134,7 @@ const getBase = (appId: string): Configuration => ({
   extraResources: commonResources,
   // C27:Electron fuses 纵深防御。RunAsNode/NODE_OPTIONS/inspect 三个注入原语全关(sidecar 走 utilityProcess
   // 不受影响;引擎围栏派生的 Node 子进程跑核对过的随包 Node,不靠 ELECTRON_RUN_AS_NODE,#1891;preload 的
-  // install-cli 为无 handler 死通道);asar 完整性校验开启(mac 打包时 electron-builder 自动计算 integrity)。
+  // install-cli 只写 ~/.local/bin/codepuppy 启动脚本,不需要 RunAsNode);asar 完整性校验开启(mac 打包时 electron-builder 自动计算 integrity)。
   electronFuses: {
     runAsNode: false,
     enableNodeOptionsEnvironmentVariable: false,

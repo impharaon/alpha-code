@@ -9,6 +9,7 @@ import { stat } from "node:fs/promises"
 import { basename } from "node:path"
 import { app, BrowserWindow, Notification, clipboard, dialog, ipcMain, shell } from "electron"
 import { registerMcpViewIpc } from "./mcp-app-ipc"
+import { cliInstaller } from "./cli-installer"
 import type { IpcMainEvent, IpcMainInvokeEvent } from "electron"
 import type { DesktopMenuAction } from "../shared/desktop-menu-contract"
 
@@ -106,6 +107,11 @@ export function registerIpcHandlers(deps: Deps) {
   const sessionViewers = new Set<number>()
   app.once("will-quit", updaterSubscriptions.clear)
   registerStartupTimelineIpc(ipcMain)
+  // 菜单「安装 CLI…」与设置·运行环境共用的命令行入口(cli-installer.ts);只给 app 自己的窗口装。
+  ipcMain.handle("install-cli", (event) => {
+    if (!deps.isAppRenderer(event.sender.id)) throw new Error("install-cli: not an app window")
+    return cliInstaller.install()
+  })
   ipcMain.handle("connector-launch-list", (_event, directory: unknown) => typeof directory === "string" ? connectorLaunchApi.list(directory) : [])
   ipcMain.handle("connector-launch-retry", (_event, identity: unknown) => isLaunchIdentity(identity) ? connectorLaunchApi.retry(identity) : { ok: false, error: "not-current" })
   ipcMain.handle("connector-launch-diagnostic", (_event, identity: unknown) => isLaunchIdentity(identity) ? connectorLaunchApi.diagnostic(identity) : { ok: false, error: "not-current" })

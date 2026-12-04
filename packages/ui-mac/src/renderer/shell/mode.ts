@@ -1,0 +1,29 @@
+// 外壳当前模式(对话 / 定制中心 / 自动化 / 设置)的唯一写入口(#1911 3A,AC-02 / AC-03)。
+//
+// 读:`stores/native-view` 的 `desktopMode()` —— 原生视图放置也读它,所以「切到设置时右栏预览让位」与外壳显示哪个
+// 模式是同一个事实。写:这里把三个既有开合信号(设置 / 定制中心 / 自动化)一次写成互斥的一组,不另起第四个状态。
+import { createSignal } from "solid-js"
+import type { DesktopMode } from "../../shared/native-view"
+import { desktopMode } from "../stores/native-view"
+import { setSettingsOpen } from "../codepuppy-ui/settings-state"
+import { setExtHubOpen } from "../extensions/ext-hub-state"
+import { setAutomationOpen } from "../automations/automation-state"
+import type { SettingsSectionId } from "../features/settings"
+
+export const shellMode = desktopMode
+
+export function setShellMode(mode: DesktopMode): void {
+  setSettingsOpen(mode === "settings")
+  setExtHubOpen(mode === "extensions")
+  setAutomationOpen(mode === "automations")
+}
+
+/** 设置页停在哪一节(切走再回来还在这里)。 */
+const [section, setSection] = createSignal<SettingsSectionId>("general")
+
+export const settingsSectionNow = section
+
+export function openSettingsSection(id: SettingsSectionId): void {
+  setSection(id)
+  setShellMode("settings")
+}

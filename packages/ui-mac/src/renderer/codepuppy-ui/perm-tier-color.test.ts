@@ -84,7 +84,7 @@ describe("#1550 AC1 permission tier colors", () => {
     const tokens = rules(await Bun.file(join(dir, "../design-system/tokens.css")).text())
     const block = (selector: string) => {
       const values = new Map<string, string>()
-      for (const rule of tokens.filter((r) => r.selectors.length === 1 && r.selectors[0] === selector))
+      for (const rule of tokens.filter((r) => r.selectors.includes(selector)))
         for (const m of rule.body.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+)/gi)) values.set(m[1]!, m[2]!.trim())
       return values
     }

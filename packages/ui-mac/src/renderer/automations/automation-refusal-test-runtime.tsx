@@ -1,5 +1,3 @@
-import { ServerConnection, ServerProvider } from "../../../../codepuppy-app/src/context/server"
-import { PlatformProvider } from "@opencode-ai/app"
 // [#969] 「云档拒绝在用户那一行长什么样」闸门的 harness。
 //
 // 挂的是**生产 AutomationPanel** 本体(零替身)+ 真 `@solidjs/router`。替身只剩最外围的
@@ -14,11 +12,11 @@ import { PlatformProvider } from "@opencode-ai/app"
 // src/main 里走真实 `ipcMain.handle` 的用例守着;两端合起来才是完整链条。
 
 import { MemoryRouter, Route } from "@solidjs/router"
-import { createSignal, type JSX } from "solid-js"
+import { createSignal, onCleanup, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { AutomationPanel } from "./automation-panel"
 import { ToastViewport } from "../codepuppy-ui/Toast"
-import { setAutomationOpen } from "./automation-state"
+import { registerAutomationRunOpener, setAutomationOpen } from "./automation-state"
 import { scheduleRefusalCopy } from "./schedule-refusal-copy"
 import { automationActionCopy } from "./schedule-refusal-copy"
 import { setLocale, t } from "../i18n"
@@ -179,7 +177,12 @@ export function openPanel(): void {
   setAutomationOpen(true)
 }
 
+/** 宿主外壳登记的「打开运行会话」收到了什么(生产里由外壳登记;这里只记下来)。 */
+export const openedRuns: Array<{ serverKey: string; url: string; sessionID: string }> = []
+
 export function AutomationRefusalHarness(): JSX.Element {
+  openedRuns.length = 0
+  onCleanup(registerAutomationRunOpener((connection, sessionID) => openedRuns.push({ ...connection, sessionID })))
   const Shell = (p: { children?: JSX.Element }) => (
     <>
       <AutomationPanel />
@@ -189,12 +192,8 @@ export function AutomationRefusalHarness(): JSX.Element {
     </>
   )
   return (
-    <PlatformProvider value={{ platform: "web", openExternal() {}, restart: async () => {}, notify: async () => {} }}>
-      <ServerProvider defaultServer={ServerConnection.key({ type: "http", http: { url: "http://127.0.0.1:65535" } })} servers={[{ type: "http", http: { url: "http://127.0.0.1:65535" } }]}>
-        <MemoryRouter root={Shell}>
-          <Route path="*" component={() => <main data-codepuppy-test-content />} />
-        </MemoryRouter>
-      </ServerProvider>
-    </PlatformProvider>
+    <MemoryRouter root={Shell}>
+      <Route path="*" component={() => <main data-codepuppy-test-content />} />
+    </MemoryRouter>
   )
 }

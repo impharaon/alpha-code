@@ -1,5 +1,5 @@
 /*
  * 迁移期转发:`--a-*` 的唯一声明文件是 ../design-system/tokens.css(ADR-057 决定 1)。
- * 本文件不声明任何令牌;旧样式继续 @import 它,值来自唯一源的过渡层。Slice 3A 随旧样式一起删除。
+ * 本文件不声明任何令牌;旧样式继续 @import 它,值来自唯一源(:root 与 .ui-root 共用的 V2 三块)。随旧样式一起删除。
  */
 @import "../design-system/tokens.css";

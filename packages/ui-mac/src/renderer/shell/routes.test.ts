@@ -1,0 +1,76 @@
+import { describe, expect, test } from "bun:test"
+import { encodeDirectory, hrefFor } from "../../shared/route-manifest"
+import { readdirSync } from "node:fs"
+import { join } from "node:path"
+import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../shared/settings-adapters"
+import { notificationFor, remindsFor, soundFor } from "./notifications"
+import { resolveShellRoute } from "./routes"
+
+describe("shell route handling", () => {
+  test("home, new session and canonical session render", () => {
+    expect(resolveShellRoute("/", "", ["local"]).kind).toBe("render")
+    expect(resolveShellRoute(hrefFor.session("local", "ses_1"), "", ["local"]).kind).toBe("render")
+  })
+
+  test("a bare directory goes to that directory's new-session entry", () => {
+    expect(resolveShellRoute(`/${encodeDirectory("/work/app")}`, "", ["local"])).toEqual({
+      kind: "redirect",
+      href: hrefFor.sessionAdmission("/work/app"),
+    })
+  })
+
+  test("the legacy session URL moves to the canonical one only when a single server makes it unambiguous", () => {
+    const legacy = `/${encodeDirectory("/work/app")}/session/ses_1`
+    expect(resolveShellRoute(legacy, "", ["local"])).toEqual({ kind: "redirect", href: hrefFor.session("local", "ses_1") })
+    expect(resolveShellRoute(legacy, "", ["a", "b"])).toEqual({ kind: "redirect", href: hrefFor.home() })
+    expect(resolveShellRoute(legacy, "", [])).toEqual({ kind: "redirect", href: hrefFor.home() })
+  })
+})
+
+describe("turn notifications", () => {
+  const on = { agent: true, permissions: true, errors: true }
+  const idle = { type: "session.idle", properties: { sessionID: "s" } } as never
+  const asked = { type: "permission.asked", properties: { sessionID: "s", permission: "bash" } } as never
+  const failed = { type: "session.error", properties: { sessionID: "s", error: { data: { message: "boom" } } } } as never
+
+  test("each kind notifies only when its switch is on", () => {
+    expect(notificationFor(idle, on)?.kind).toBe("agent")
+    expect(notificationFor(asked, on)).toMatchObject({ kind: "permissions", body: "bash" })
+    expect(notificationFor(failed, on)).toMatchObject({ kind: "errors", body: "boom" })
+    expect(notificationFor(idle, { ...on, agent: false })).toBeUndefined()
+    expect(notificationFor(asked, { ...on, permissions: false })).toBeUndefined()
+    expect(notificationFor(failed, { ...on, errors: false })).toBeUndefined()
+    expect(notificationFor(idle, undefined)).toBeUndefined()
+  })
+})
+
+describe("turn sounds", () => {
+  const idle = { type: "session.idle", properties: { sessionID: "s" } } as never
+  const asked = { type: "permission.asked", properties: { sessionID: "s", permission: "bash" } } as never
+  const failed = { type: "session.error", properties: { sessionID: "s", error: { data: { message: "boom" } } } } as never
+  const sounds = CODEPUPPY_SETTINGS_DEFAULTS.sounds
+
+  test("each kind picks the user's clip only when its sound switch is on", () => {
+    expect(soundFor(idle, sounds)).toBe(sounds.agent)
+    expect(soundFor(asked, sounds)).toBe(sounds.permissions)
+    expect(soundFor(failed, sounds)).toBe(sounds.errors)
+    expect(soundFor(idle, { ...sounds, agentEnabled: false })).toBeUndefined()
+    expect(soundFor(asked, { ...sounds, permissionsEnabled: false })).toBeUndefined()
+    expect(soundFor(failed, { ...sounds, errorsEnabled: false })).toBeUndefined()
+    expect(soundFor(idle, undefined)).toBeUndefined()
+  })
+
+  test("a subagent session's completion and error do not remind; approvals always may", () => {
+    const parentOf = (id: string) => (id === "s" ? "root" : undefined)
+    expect(remindsFor(idle, parentOf)).toBe(false)
+    expect(remindsFor(failed, parentOf)).toBe(false)
+    expect(remindsFor(asked, parentOf)).toBe(true)
+    expect(remindsFor(idle, () => undefined)).toBe(true)
+  })
+
+  test("the clips ship with ui-mac itself, including every default", () => {
+    const owned = readdirSync(join(import.meta.dir, "../assets/audio")).filter((file) => file.endsWith(".aac")).map((file) => file.slice(0, -4))
+    for (const id of [sounds.agent, sounds.permissions, sounds.errors]) expect(owned).toContain(id)
+    expect(owned).toHaveLength(45) // 旧设置可选的全部片段,用户以前选过哪一段都还在
+  })
+})

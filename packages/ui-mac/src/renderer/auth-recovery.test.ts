@@ -1055,6 +1055,7 @@ describe("auth 订阅单点接线", () => {
       "codepuppy-ui/permission-watcher.tsx",
       "extensions/cloud-preflight.tsx",
       "extensions/extension-hub.tsx",
+      "shell/rail-menu.tsx",
       "sidebar/codepuppy-sidebar.tsx",
     ])
   })

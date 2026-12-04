@@ -20,7 +20,7 @@
 
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -34,12 +34,9 @@ const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-969-refusal-"))
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!],
+  plugins: [solidPlugin()],
   worker: { format: "es" },
-  resolve: { dedupe: ["solid-js", "solid-js/web", "@solidjs/router"], alias: [
-    { find: /^@opencode-ai\/app$/, replacement: join(import.meta.dir, "../../../../codepuppy-app/src/index.ts") },
-    { find: /^@\//, replacement: join(import.meta.dir, "../../../../codepuppy-app/src/") + "/" },
-  ] },
+  resolve: { dedupe: ["solid-js", "solid-js/web", "@solidjs/router"] },
   build: {
     emptyOutDir: true,
     outDir: runtimeDirectory,
@@ -928,7 +925,9 @@ test("R5 automation-history open records the task directory before closing the p
   await flush()
   expect(recorded).toEqual([{ server: "http://127.0.0.1:65534", directory: task.target.projectDir }])
   expect(document.body.contains(button)).toBe(true)
+  expect(runtime.openedRuns).toEqual([])
   release()
   await flush()
   expect(document.body.contains(button)).toBe(false)
+  expect(runtime.openedRuns).toEqual([{ serverKey: "http://127.0.0.1:65534", url: "http://127.0.0.1:65534", sessionID: "ses_history" }])
 })

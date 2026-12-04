@@ -33,8 +33,6 @@ packages/codepuppy-app/src/pages/session.tsx	backToNewChat	navigate	1	consume:us
 packages/codepuppy-app/src/pages/session.tsx	sessionPanelContent	navigate	1	consume:engine
 packages/ui-mac/src/renderer/automations/automation-panel.tsx	AutomationPanel	reference openSession	1	reference:R5
 packages/ui-mac/src/renderer/automations/automation-panel.tsx	openSession	recordWorkspaceOpen	1	record:R5
-packages/ui-mac/src/renderer/automations/automation-panel.tsx	openSession	navigate	1	consume:user-consume
-packages/ui-mac/src/renderer/automations/automation-panel.tsx	openSession	hrefFor.session	1	consume:user-consume
 packages/ui-mac/src/renderer/automations/automation-panel.tsx	onClick	reference openSession	1	reference:R5
 packages/ui-mac/src/renderer/codepuppy-ui/CodePuppyHome.tsx	onSubmitted	navigate	1	consume:user-consume
 packages/ui-mac/src/renderer/codepuppy-ui/CodePuppyHome.tsx	onSubmitted	hrefFor.session	1	consume:user-consume
@@ -63,6 +61,13 @@ packages/ui-mac/src/renderer/extensions/connector-assistant-host.tsx	ConnectorAs
 packages/ui-mac/src/renderer/extensions/connector-assistant-host.tsx	ConnectorAssistantHost	hrefFor.session	1	consume:user-consume
 packages/ui-mac/src/renderer/extensions/connector-launch-assistant.ts	createConnectorAssistantHandoff	input.startChat	1	consume:user-consume
 packages/ui-mac/src/renderer/extensions/connector-launch-assistant.ts	createConnectorAssistantHandoff	input.navigate	1	consume:user-consume
+packages/ui-mac/src/renderer/shell/root.tsx	RouteOutlet	navigate	1	consume:restore
+packages/ui-mac/src/renderer/shell/root.tsx	RouteOutlet	navigate	2	consume:user-consume
+packages/ui-mac/src/renderer/shell/root.tsx	RouteOutlet	hrefFor.session	1	consume:user-consume
+packages/ui-mac/src/renderer/shell/routes.ts	resolveShellRoute	hrefFor.sessionAdmission	1	consume:restore
+packages/ui-mac/src/renderer/shell/routes.ts	resolveShellRoute	hrefFor.session	1	consume:restore
+packages/ui-mac/src/renderer/shell/routes.ts	resolveShellRoute	hrefFor.home	1	consume:restore
+packages/ui-mac/src/renderer/sidebar/codepuppy-sidebar.tsx	CodePuppySidebar	hrefFor.session	1	consume:user-consume
 packages/ui-mac/src/renderer/sidebar/codepuppy-sidebar.tsx	CodePuppySidebar	startDraft	1	consume:restore
 packages/ui-mac/src/renderer/sidebar/codepuppy-sidebar.tsx	CodePuppySidebar	reference startChat	1	reference:R1
 packages/ui-mac/src/renderer/sidebar/codepuppy-sidebar.tsx	startChat	recordWorkspaceOpen	1	record:R1

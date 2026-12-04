@@ -710,3 +710,129 @@
 .ui-root .pv > .ui-frame-bar { background: var(--a-surface); }
 .ui-root .pv-scroll { flex: 1; min-height: 0; overflow: hidden; padding: 20px; }
 .ui-root .pv-page { max-width: 440px; margin: 0 auto; padding: 32px 36px; border-radius: 2px; font-size: 12px; line-height: 1.7; }
+
+/* ─────────────── 10. 运行时绑定(Slice 1 补充;只用令牌) ───────────────
+   样张是静态 HTML,用 aria-checked / .is-hover 表示状态;运行时组件由 Kobalte 等无头库渲染,
+   状态落在 data-* 属性上。本节把同一组视觉映射到运行时属性,并补齐组件新增的辅助类。 */
+
+/* 读屏可读、视觉隐藏 */
+.ui-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+.ui-ellipsis { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ui-scroll-y { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.ui-tip-anchor, .ui-hovercard-anchor { display: inline-flex; }
+
+/* Kobalte 状态属性 → 样张同款视觉 */
+.ui-switch[data-checked] { background: var(--a-primary); }
+.ui-switch[data-checked]::after { transform: translateX(14px); background: var(--a-primary-fg); }
+.ui-switch[data-disabled] { opacity: 0.4; cursor: not-allowed; }
+.ui-check[data-checked], .ui-check[data-indeterminate] { background: var(--a-primary); box-shadow: none; }
+.ui-check[data-checked] .ic, .ui-check[data-indeterminate] .ic { opacity: 1; }
+.ui-check[data-disabled], .ui-radio[data-disabled] { opacity: 0.4; cursor: not-allowed; }
+.ui-radio[data-checked] { box-shadow: inset 0 0 0 5px var(--a-primary); }
+.ui-radio-card[data-checked] { box-shadow: inset 0 0 0 1.5px var(--a-primary); }
+.ui-choice:focus-within .ui-switch, .ui-choice:focus-within .ui-check, .ui-choice:focus-within .ui-radio { box-shadow: var(--a-focus); }
+.ui-seg-item[data-pressed] { background: var(--a-surface); color: var(--a-text); font-weight: var(--a-weight-medium); box-shadow: var(--a-shadow-xs), inset 0 0 0 1px var(--a-divider); }
+.ui-tab[data-selected] { color: var(--a-text); font-weight: var(--a-weight-medium); }
+.ui-option[data-highlighted] { background: var(--a-overlay-hover); }
+.ui-option[data-disabled] { color: var(--a-text-disabled); cursor: not-allowed; }
+.ui-option.is-danger { color: var(--a-error-on-subtle); }
+.ui-option-why { display: block; font-size: var(--a-text-xs); color: var(--a-text-tertiary); white-space: normal; }
+[data-popper-positioner] { z-index: var(--a-z-dropdown); }
+.ui-root.ui-tooltip { z-index: var(--a-z-toast); }
+
+/* 弹层:Portal 到 body 时铺满视口 */
+.ui-scrim.is-fixed { position: fixed; }
+.ui-dialog.is-lg { width: 640px; }
+.ui-consent-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 8px; color: var(--a-text); }
+.ui-consent-list li { display: flex; align-items: center; gap: 8px; }
+.ui-sheet.is-fixed { position: fixed; z-index: var(--a-z-modal); }
+.ui-sheet-scrim { background: var(--a-scrim); }
+
+/* 外壳:作为真实窗口根时铺满(样张里 .fr 是固定尺寸的展示画框) */
+.ui-root.ui-app-shell.fr { width: 100%; height: 100vh; border-radius: 0; box-shadow: none; }
+.ui-shell-slot { display: contents; }
+.ui-shell-slot[hidden] { display: none; }
+.ui-root .cs-hit { flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 8px; text-align: left; border-radius: inherit; }
+.ui-root .cs-hit > .ic { color: var(--a-text-secondary); }
+/* 行内动作常驻但透明:悬停或键盘聚焦时显现(display:none 的按钮键盘到不了) */
+.ui-root .cs-item .hov { display: inline-flex; position: absolute; right: 4px; top: 50%; transform: translateY(-50%); opacity: 0; pointer-events: auto; }
+.ui-root .cs-item:hover .hov, .ui-root .cs-item:focus-within .hov { opacity: 1; }
+.ui-root .cs-item:hover .meta, .ui-root .cs-item:focus-within .meta { visibility: hidden; }
+
+/* SplitPane / ResizableRail / VirtualList */
+.ui-split { display: flex; min-height: 0; height: 100%; }
+.ui-split-start { flex: none; min-width: 0; overflow: hidden; }
+.ui-split-end { flex: 1; min-width: 0; overflow: hidden; }
+.ui-split-handle { flex: none; width: 5px; margin: 0 -2px; position: relative; z-index: 1; cursor: col-resize; background: transparent; }
+.ui-split-handle:hover, .ui-split-handle:focus-visible { background: var(--a-overlay-active); }
+.ui-virtual { position: relative; width: 100%; }
+
+/* 设置行、表单、目录 */
+.ui-root .sr-row .save-slot { display: inline-flex; }
+.ui-root .sr-row .lead { display: inline-flex; align-items: center; justify-content: center; }
+.ui-schema-form { display: grid; gap: 16px; }
+.ui-form-f { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.ui-form-f .left { margin-right: auto; font-size: var(--a-text-xs); }
+.ui-fieldset.is-wide { grid-column: 1 / -1; }
+.ui-catalog.cols-1 { grid-template-columns: 1fr; }
+.ui-dir { position: relative; }
+.ui-dir-hit { position: absolute; inset: 0; border-radius: inherit; }
+.ui-dir .act { position: relative; z-index: 1; }
+.ui-dir > :not(.ui-dir-hit) { position: relative; pointer-events: none; }
+.ui-dir .act { pointer-events: auto; }
+
+/* 提示、横幅、空状态 */
+.ui-notice-t { display: block; margin-bottom: 2px; font-weight: var(--a-weight-semibold); }
+.ui-banner.error { background: var(--a-error-subtle); color: var(--a-error-on-subtle); }
+.ui-banner.info { background: var(--a-info-subtle); color: var(--a-text); }
+.ui-empty p { margin: 0; max-width: 360px; font-size: var(--a-text-sm); }
+
+/* 过程与折叠组(Kobalte Collapsible) */
+.ui-step-list { list-style: none; }
+.ui-collapse { border-radius: var(--a-radius-md); }
+.ui-collapse-h { display: flex; align-items: center; gap: 6px; width: 100%; height: 32px; padding: 0 8px; border-radius: var(--a-radius-sm); color: var(--a-text-secondary); text-align: left; }
+.ui-collapse-h:hover { background: var(--a-overlay-hover); color: var(--a-text); }
+.ui-collapse-b { padding: 4px 8px 8px 28px; }
+.ui-step-list[data-closed], .ui-collapse-b[data-closed], .ui-tool-b[data-closed] { display: none; }
+
+/* 数据表 */
+.ui-table-scroll { overflow-x: auto; }
+.ui-th-btn { display: inline-flex; align-items: center; gap: 2px; font: inherit; color: inherit; }
+.ui-table th.n .ui-th-btn { flex-direction: row-reverse; }
+.ui-table-detail td { height: auto; padding: 8px 12px 12px; white-space: normal; background: var(--a-bg-subtle); }
+.ui-table tbody tr.ui-table-detail:hover td { background: var(--a-bg-subtle); }
+
+/* 图表、代码、图示与预览外框 */
+.ui-chart-fig { margin: 0; display: grid; gap: 8px; }
+.ui-code pre { overflow-x: auto; }
+.ui-code .ln.hunk { color: var(--a-text-tertiary); background: var(--a-bg-muted); }
+.ui-diagram, .ui-preview { margin: 0; }
+.ui-diagram-body { overflow: auto; padding: 16px; }
+.ui-zoom { transform-origin: 0 0; width: fit-content; }
+.ui-frame-bar .zoom { font: inherit; font-size: var(--a-text-xs); }
+.ui-frame-bar button.zoom:hover { color: var(--a-text); }
+.ui-preview { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+.ui-preview-body { flex: 1; min-height: 0; overflow: auto; }
+
+/* 媒体、工具卡、提示块 */
+.ui-media { margin: 0; }
+.ui-media-video { display: block; width: 100%; max-height: 420px; background: var(--a-media-bg); }
+.ui-media-ctl .track { cursor: pointer; }
+.ui-media-ctl .track:focus-visible { box-shadow: var(--a-focus); }
+.ui-media-chapters { list-style: none; margin: 0; padding: 8px 12px 12px; display: grid; gap: 6px; background: var(--a-surface); color: var(--a-text); font-size: var(--a-text-sm); }
+.ui-media-chapters li { display: flex; align-items: center; gap: 8px; }
+.ui-callout.success { background: var(--a-success-subtle); box-shadow: inset 3px 0 0 var(--a-success); }
+.ui-callout.success > .ic { color: var(--a-success); }
+.ui-callout.error { background: var(--a-error-subtle); box-shadow: inset 3px 0 0 var(--a-error); }
+.ui-callout.error > .ic { color: var(--a-error); }
+
+/* 输入区:排队栏的行内动作对键盘可达(样张用 display:none 只能演示悬停) */
+.ui-composer-stack { display: flex; flex-direction: column; }
+.ui-queue-list { list-style: none; margin: 0; padding: 0; }
+.ui-queue-i .hov { display: inline-flex; opacity: 0; }
+.ui-queue-i:hover .hov, .ui-queue-i:focus-within .hov, .ui-queue-i.is-hover .hov { opacity: 1; }
+.ui-chip .x:hover { background: var(--a-overlay-hover); color: var(--a-text); }
+
+/* 加载态 */
+.ui-skel-stack { display: grid; gap: 8px; width: 100%; }
+.ui-async-loading { padding: 4px 0; }

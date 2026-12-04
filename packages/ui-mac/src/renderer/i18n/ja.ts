@@ -25,4 +25,11 @@ export const dict = {
     "CLI を {{path}} にインストールしました\n\nターミナルを再起動して 'opencode' コマンドを使用してください。",
   "desktop.cli.failed.title": "インストールに失敗しました",
   "desktop.cli.failed.message": "CLI のインストールに失敗しました: {{error}}",
+  "command.palette": "コマンドパレット",
+  "common.goBack": "戻る",
+  "common.goForward": "進む",
+  "error.dev.rootNotFound": "ルート要素が見つかりません。index.htmlに追加するのを忘れていませんか？またはid属性のスペルが間違っていませんか？",
+  "session.error.notFound": "この会話が見つかりません",
+  "session.error.notFound.description": "削除された可能性があります。",
+  "session.error.notFound.newSession": "新しい会話に戻る",
 }

@@ -2,7 +2,7 @@
 // 一句话 + 「回到新对话」;不写 Local Server、对话编号、「标签页」。真 Solid 挂载,文案取生产中文词典。
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, describe, expect, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -29,7 +29,7 @@ const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-not-found-render-
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!],
+  plugins: [solidPlugin()],
   build: {
     emptyOutDir: true,
     outDir: runtimeDirectory,

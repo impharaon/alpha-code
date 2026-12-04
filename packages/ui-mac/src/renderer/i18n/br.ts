@@ -24,4 +24,11 @@ export const dict = {
   "desktop.cli.installed.message": "CLI instalada em {{path}}\n\nReinicie seu terminal para usar o comando 'opencode'.",
   "desktop.cli.failed.title": "Falha na instalação",
   "desktop.cli.failed.message": "Falha ao instalar a CLI: {{error}}",
+  "command.palette": "Paleta de comandos",
+  "common.goBack": "Voltar",
+  "common.goForward": "Avançar",
+  "error.dev.rootNotFound": "Elemento raiz não encontrado. Você esqueceu de adicioná-lo ao seu index.html? Ou talvez o atributo id foi escrito incorretamente?",
+  "session.error.notFound": "Não foi possível encontrar esta conversa",
+  "session.error.notFound.description": "Ela pode ter sido excluída.",
+  "session.error.notFound.newSession": "Voltar para uma nova conversa",
 }

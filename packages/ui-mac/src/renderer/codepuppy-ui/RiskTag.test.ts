@@ -3,7 +3,7 @@
 // 用生产 Solid 编译链渲染(同 Dialog.test.ts):bun 自带的 TSX 变换是 React 形,会悄悄丢掉 Solid 的响应式。
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -29,7 +29,7 @@ const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-risk-tag-render-"
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!],
+  plugins: [solidPlugin()],
   build: {
     emptyOutDir: true,
     outDir: runtimeDirectory,

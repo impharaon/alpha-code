@@ -10,7 +10,7 @@ import { createNetworkEgressApproval } from "../../main/network-egress-approval"
 //   · 读取失败 fail-closed 文案;没有项目目录时不向引擎发请求。
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -41,7 +41,7 @@ const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-settings-tools-re
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!],
+  plugins: [solidPlugin()],
   resolve: { alias: { "@": join(import.meta.dir, "../../../../codepuppy-app/src") } },
   worker: { format: "es" },
   build: {

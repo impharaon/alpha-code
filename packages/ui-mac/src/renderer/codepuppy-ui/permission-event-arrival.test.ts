@@ -13,7 +13,7 @@
 
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, describe, expect, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -40,7 +40,7 @@ const hostContextStub: PluginOption = {
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [hostContextStub, appPlugin.at(0)!, appPlugin.at(-1)!],
+  plugins: [hostContextStub, appPlugin.at(0)!, solidPlugin()],
   build: {
     emptyOutDir: true,
     outDir: runtimeDirectory,

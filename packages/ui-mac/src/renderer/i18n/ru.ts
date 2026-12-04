@@ -24,4 +24,11 @@ export const dict = {
     "CLI установлен в {{path}}\n\nПерезапустите терминал, чтобы использовать команду 'opencode'.",
   "desktop.cli.failed.title": "Ошибка установки",
   "desktop.cli.failed.message": "Не удалось установить CLI: {{error}}",
+  "command.palette": "Палитра команд",
+  "common.goBack": "Назад",
+  "common.goForward": "Вперёд",
+  "error.dev.rootNotFound": "Корневой элемент не найден. Вы забыли добавить его в index.html? Или, может быть, атрибут id был написан неправильно?",
+  "session.error.notFound": "Этот диалог не найден",
+  "session.error.notFound.description": "Возможно, он был удалён.",
+  "session.error.notFound.newSession": "Вернуться к новому диалогу",
 }

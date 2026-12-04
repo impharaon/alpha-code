@@ -2561,4 +2561,11 @@ export const dict = {
   "codepuppy.mcp.rail.gotIt": "Got it",
   "codepuppy.mcp.rail.linkBlocked": "An outside link was blocked",
   "codepuppy.mcp.rail.requestBlocked": "This view was blocked from reaching an address that isn\u2019t allowed",
+  "command.palette": "Command palette",
+  "common.goBack": "Navigate back",
+  "common.goForward": "Navigate forward",
+  "error.dev.rootNotFound": "Root element not found. Did you forget to add it to your index.html? Or maybe the id attribute got misspelled?",
+  "session.error.notFound": "This conversation can't be found",
+  "session.error.notFound.description": "It may have been deleted.",
+  "session.error.notFound.newSession": "Back to a new conversation",
 }

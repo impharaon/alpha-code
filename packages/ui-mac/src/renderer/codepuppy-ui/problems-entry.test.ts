@@ -4,7 +4,7 @@
 // 观察件待 owner 裁决 R4,AC-05/06 的启动行为用「窗口内失败、随后恢复 / 一直失败」的测试来源证明。
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, jest, test } from "bun:test"
-import appPlugin from "@opencode-ai/app/vite"
+import solidPlugin from "vite-plugin-solid"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -19,7 +19,7 @@ const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-problems-entry-")
 await build({
   configFile: false,
   logLevel: "silent",
-  plugins: [appPlugin.at(-1)!],
+  plugins: [solidPlugin()],
   build: {
     emptyOutDir: true,
     outDir: runtimeDirectory,

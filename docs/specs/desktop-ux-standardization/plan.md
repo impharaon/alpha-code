@@ -155,8 +155,20 @@ last_reviewed: 2026-12-04
 
 3C 开工前先核实 design §10「已知未闭合」②③(MCP 后台任务快照端口、CLI 与语音模型安装器入口)。
 
+### 3C 活动 + 账户用量 + 模型/BYOK + 记忆与组件
+
+- 契约:§4.6 类型集中在 `shared/domain-services.ts`;main 各一个 `*-ipc.ts`(activity / memory / session-inspector / runtimes,账户在 `account-ipc.ts` 加 `account-daily-usage`),preload 同名命名空间,renderer `services/*` 只转发,界面在 `features/{activity,account,models,memory,runtimes}`,各自经 `index.ts` 导出。
+- 顺序:main 服务与测试 → preload → renderer 服务与五个界面 → 真组件用例(`test-component/domain-surfaces.cases.ts`,宿主 `renderer/subprocess-cases.test.ts` 精确 10 条)。
+- §10 ② 核实:MCP 后台任务没有快照端口,活动汇聚器从 `mcp.task.changed` 事件累积,`mcp.location.closed` / `mcp.engine.stopped` 时清掉;取消走 `tasks.cancel`。云任务与产物下载在 `cloud-ipc.ts` 原调用链上报。
+- §10 ③ 核实:语音模型与 LibreOffice 复用 `pinnedFileAuthority` 下载;CLI 安装器在 main 没有处理器(preload `installCli` 是死通道),运行环境页如实显示「不支持」、无操作。
+- 证明:AC-10 `activity-ipc.test.ts`(快照 + 增量、取消转交来源、云任务七态投影、MCP 任务)+ 用例「空闲不占位 / 先快照后增量 / 取消与回到对话」;AC-11 `codepuppy-account.test.ts` 近七日聚合 + 用例「账户与用量」「模型矩阵与密钥测连通」;AC-12 `memory-ipc.test.ts`(写入即同步渲染、候选确认后才带入、未归属不带入)+ `session-inspector-ipc.test.ts` + 用例「记忆与可回收缓存」「上下文圆环」;AC-14 会话统计 / 导出 `session-inspector-ipc.test.ts`、运行环境 `runtimes-ipc.test.ts` + 用例。反向:去掉空闲门、去掉早到增量缓冲、去掉安装调用,对应用例各自转红。
+
 ### 偏离记录
-暂无
+- 2026-12-04 · 3C:ADR-045 的引擎侧注入(ext `config` 钩子把 `memory-context/<key>.md` 推进 `cfg.instructions`)不在本车道文件内,未接;main 侧渲染文件已按项目同步写好。
+- 2026-12-04 · 3C:上下文构成不含 MCP 来源 —— 引擎不给 MCP 说明的字节数,不估算。
+- 2026-12-04 · 3C:近七日花费按账本第一页 200 条、UTC 日切分聚合;超过 200 条的会少算。
+- 2026-12-04 · 3C:主进程层非测试源码 +982 行,超 `scripts/module-size-ratchet.tsv` 的 tree 基线(警告不拦);该表不在本车道文件内,抬基线留给整合者按实测一次处理。
+- 2026-12-04 · 3C:界面接进外壳所需的 props(`onOpenOrigin`、`onOpenSettings`、`projectDirectory`、`SessionRef`)由 3A 整合时传入,本车道不改 `shell/**`。
 
 ## Slice 4 · 发版 v0.3.2(#1912)
 

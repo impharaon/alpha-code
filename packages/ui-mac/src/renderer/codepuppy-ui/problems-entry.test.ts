@@ -365,8 +365,10 @@ test("R6: a platform catalog refresh failure is a background problem; refresh su
 test("production wiring: index.tsx starts the quiet window at renderer boot and mounts the catalog source", () => {
   const source = readFileSync(join(import.meta.dir, "../index.tsx"), "utf8")
   expect(source).toMatch(/^beginStartupQuiet\(\)$/m)
-  const app = source.indexOf("<AppInterface")
+  // 窗口(路由里渲染的 Window)挂它;Window 之外的位置拿不到路由与引擎连接。
+  const window = source.indexOf("function Window(")
   const watcher = source.indexOf("<CatalogProblemWatcher />")
-  expect(watcher).toBeGreaterThan(app)
-  expect(watcher).toBeLessThan(source.indexOf("</AppInterface>"))
+  expect(window).toBeGreaterThan(-1)
+  expect(watcher).toBeGreaterThan(window)
+  expect(watcher).toBeLessThan(source.indexOf("function ChatMain("))
 })

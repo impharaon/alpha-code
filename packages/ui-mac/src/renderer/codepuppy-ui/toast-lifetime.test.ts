@@ -203,9 +203,11 @@ describe("#1687 user-action toasts", () => {
 test("production wiring: index.tsx mounts the route follower inside the app's router, next to the viewport", () => {
   // 上面的用例挂的是同形 harness;这一条守住生产挂载点本身(删掉 index.tsx 那一行 ⇒ 红)。
   const source = readFileSync(join(import.meta.dir, "../index.tsx"), "utf8")
-  const app = source.indexOf("<AppInterface")
+  // Window 由 ShellRoutes 在路由里渲染:跟随器挂在 Window 里、紧挨提示视口。
+  const window = source.indexOf("function Window(")
   const follower = source.indexOf("<ToastRouteFollower />")
-  expect(app).toBeGreaterThan(-1)
-  expect(follower).toBeGreaterThan(app)
-  expect(follower).toBeLessThan(source.indexOf("</AppInterface>"))
+  expect(window).toBeGreaterThan(-1)
+  expect(follower).toBeGreaterThan(window)
+  expect(follower).toBeLessThan(source.indexOf("function ChatMain("))
+  expect(follower - source.indexOf("<ToastViewport />")).toBeLessThan(80)
 })

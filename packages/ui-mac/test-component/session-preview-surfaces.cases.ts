@@ -5,6 +5,8 @@
 // 反向验证(实测):把注册表里「内容没变的岛不重挂」的身份比较去掉,或让岛的 hash 带上围栏后面并进来的空行
 // (markdown-stream 修复前的样子)⇒「流式追加不重挂」那条转红;坏格式时把原文也收起来 ⇒「坏格式」那条转红;
 // 预览历史打开新来源时不截掉前进段 ⇒「三个常驻页签……前后可翻」那条转红;关闭预览时先移页签再切页 ⇒ 同一条转红。
+// 流程图排版结果回来时不核对岛是否还活着 ⇒「旧结果晚到也不写回」那条转红。真排版器与 SVG 净化另在真 Chrome 里验过
+// (happy-dom 下 DOMPurify 会清空 SVG),见计划 Slice 3B 证明。
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
@@ -100,17 +102,70 @@ describe("时间线富块(AC-08)", () => {
     expect((host.querySelector("[data-rich-state='ready'] > pre.md-code") as HTMLElement).hidden).toBe(true)
   })
 
-  test("坏格式只影响那一块:原文保持可见并说明原因,前后的回答照常显示", () => {
-    mount(() => timeline.RichMarkdown({ text: ["前面一段。", "```chart\n{not json\n```", "```mermaid\ngraph TD; A-->B\n```", "后面一段。"].join("\n\n") }))
+  test("坏格式只影响那一块:原文保持可见并说明原因,前后的回答照常显示", async () => {
+    mount(() => timeline.RichMarkdown({ text: ["前面一段。", "```chart\n{not json\n```", "```mermaid\n这不是流程图\n```", "后面一段。"].join("\n\n") }))
+    const mermaidIsland = host.querySelector("[data-island^='mermaid:']") as HTMLElement
+    // 排版是异步的:排好之前原文照常可见
+    expect(mermaidIsland.dataset.richState).toBe("pending")
+    expect(text(mermaidIsland)).toContain("这不是流程图")
+    for (let i = 0; i < 200 && mermaidIsland.dataset.richState === "pending"; i++) await flush(25)
     const broken = [...host.querySelectorAll("[data-rich-state='error']")] as HTMLElement[]
     expect(broken.length).toBe(2)
     expect((broken[0]!.querySelector("pre.md-code") as HTMLElement).hidden).toBe(false)
     expect(text(broken[0])).toContain("{not json")
     expect(text(broken[0])).toContain("不是合法的 JSON")
-    expect(text(broken[1])).toContain("graph TD; A-->B")
-    expect(text(broken[1])).toContain(timeline.MERMAID_UNAVAILABLE)
+    expect((broken[1]!.querySelector("pre.md-code") as HTMLElement).hidden).toBe(false)
+    expect(text(broken[1])).toContain("这不是流程图")
+    expect(text(broken[1])).toContain("流程图无法显示")
+    expect(text(broken[1])).toContain("流程图语法有误")
+    // 排版器不在 body 上留临时节点
+    expect(document.querySelector("[id^='dcp-mermaid-'], [id^='cp-mermaid-']")).toBeNull()
     expect(text(host)).toContain("前面一段。")
     expect(text(host)).toContain("后面一段。")
+  })
+
+  test("合法流程图排成净化后的 SVG,放进可缩放的图示外框(主题随界面)", async () => {
+    const calls: string[] = []
+    const renderMermaid = async (source: string, theme: string) => {
+      calls.push(`${theme}:${source.trim()}`)
+      // 净化本身在真 Chrome 里验(happy-dom 下 DOMPurify 会把 SVG 整个清空),这里给已净化的结果
+      return { ok: true as const, svg: '<svg xmlns="http://www.w3.org/2000/svg"><g class="node"><rect width="10" height="10"/><text>开始</text></g></svg>' }
+    }
+    mount(() => timeline.RichMarkdown({ text: "```mermaid\nflowchart TD\n  A[开始] --> B[结束]\n```", renderMermaid, mermaidTheme: () => "dark" }))
+    await flush(10)
+    expect(calls).toEqual(["dark:flowchart TD\n  A[开始] --> B[结束]"])
+    const ready = host.querySelector("[data-island^='mermaid:'][data-rich-state='ready']") as HTMLElement
+    expect(ready).not.toBeNull()
+    expect((ready.querySelector("pre.md-code") as HTMLElement).hidden).toBe(true)
+    const figure = ready.querySelector("figure.ui-diagram")
+    expect(figure?.getAttribute("aria-label")).toBe("流程图")
+    const svg = ready.querySelector(".rich-mermaid svg")
+    expect(svg).not.toBeNull()
+    expect(svg?.querySelector("rect")).not.toBeNull()
+    expect(byLabel("放大")).not.toBeNull()
+  })
+
+  test("排好之前流程图内容变了:旧结果晚到也不写回,只显示新内容的结果", async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    const renderMermaid = async (source: string) => {
+      await gate
+      return source.includes("结束")
+        ? { ok: true as const, svg: '<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>' }
+        : { ok: false as const, error: "流程图语法有误:第 2 行" }
+    }
+    const [value, setValue] = createSignal("```mermaid\nflowchart TD\n  A[开始] --> B[结束]\n```")
+    mount(() => timeline.RichMarkdown({ get text() { return value() }, renderMermaid }))
+    setValue("```mermaid\nflowchart TD\n  A[开始] -->\n```")
+    release()
+    await flush(10)
+    const island = host.querySelector("[data-island^='mermaid:']") as HTMLElement
+    expect(island.dataset.richState).toBe("error")
+    expect(host.querySelectorAll(".rich-island").length).toBe(1)
+    expect(host.querySelector(".rich-mermaid svg")).toBeNull()
+    // 旧结果若写回会把原文收起来;这里原文必须仍可见
+    expect((island.querySelector("pre.md-code") as HTMLElement).hidden).toBe(false)
+    expect(text(island)).toContain("流程图语法有误:第 2 行")
   })
 
   test("流式追加时内容没变的岛不重挂;岛的内容变了就换成新的一份", () => {

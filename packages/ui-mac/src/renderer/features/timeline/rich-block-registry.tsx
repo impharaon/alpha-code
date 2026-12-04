@@ -5,6 +5,7 @@
 // 内容没变的岛 morphdom 不碰,挂载结果原样保留;被替换或移出的岛先 `discard` 释放(Solid 子根、尺寸观察器)。
 // 校验失败只影响这一块:原文照旧显示,下面加一行可读原因。chart / datatable 只读结构化数据,不执行任何代码。
 import { marked } from "marked"
+import type { JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { Chart, DataTable, DiagramFrame, Icon, IconButton, InlineNotice, type DataColumn, type IconName } from "../../design-system"
 import { parseRichFence, type CalloutTone, type RichBlockKind, type RichBlockResult, type TableCell } from "../../../shared/rich-block-manifest"
@@ -12,6 +13,7 @@ import { sanitizeMarkdownHtml } from "../../services/markdown-stream"
 import type { PreviewSource, WorkspaceIdentity } from "../preview"
 import { richBlockHeights, type HeightCache } from "./height-cache"
 import { renderMath } from "./math"
+import { currentMermaidTheme, renderMermaid, type MermaidRenderer, type MermaidTheme } from "./mermaid"
 
 export type RichBlockSnapshotSource = Extract<PreviewSource, { kind: "RichBlockSnapshot" }>
 
@@ -28,6 +30,10 @@ export type RichBlockRegistryOptions = {
   onExportCsv?: (content: string, fileName: string) => void
   onCopyError?: (message: string) => void
   heights?: HeightCache
+  /** 流程图排版(默认按需加载的离线排版器)。 */
+  renderMermaid?: MermaidRenderer
+  /** 流程图主题;默认跟随界面深浅色。 */
+  mermaidTheme?: () => MermaidTheme
 }
 
 type Mounted = { identity: string; dispose(): void }
@@ -78,16 +84,31 @@ export function createRichBlockRegistry(options: RichBlockRegistryOptions) {
       }
     }
     const expand = options.onExpand && options.owner?.() ? () => snapshot() && options.onExpand!(snapshot()!) : undefined
-    let disposeView: () => void
-    const reason = unrenderable(parsed)
-    if (parsed?.ok && reason === undefined) {
+    let disposeView = () => {}
+    let alive = true
+    const showReady = (view: () => JSX.Element) => {
       if (fallback) fallback.hidden = true
       element.dataset.richState = "ready"
-      disposeView = render(() => <RichBlockView result={parsed} source={source.body} onExpand={expand} options={options} />, host)
-    } else {
-      // 原文(兜底代码块)保持可见,下面说明为什么没渲染。
+      disposeView = render(view, host)
+    }
+    // 原文(兜底代码块)保持可见,下面说明为什么没渲染。
+    const showError = (reason: string) => {
       element.dataset.richState = "error"
-      disposeView = render(() => <RichBlockError kind={source.kind} reason={reason ?? ""} />, host)
+      disposeView = render(() => <RichBlockError kind={source.kind} reason={reason} />, host)
+    }
+    if (parsed?.ok && parsed.kind === "mermaid") {
+      // 排版是异步的:排好之前原文照常显示;岛在此期间被替换或移出,结果直接丢弃。
+      element.dataset.richState = "pending"
+      const theme = options.mermaidTheme?.() ?? currentMermaidTheme()
+      void (options.renderMermaid ?? renderMermaid)(parsed.spec.source, theme).then((result) => {
+        if (!alive) return
+        if (result.ok) showReady(() => <MermaidView svg={result.svg} source={source.body} onExpand={expand} options={options} />)
+        else showError(result.error)
+      })
+    } else {
+      const reason = unrenderable(parsed)
+      if (parsed?.ok && reason === undefined) showReady(() => <RichBlockView result={parsed} source={source.body} onExpand={expand} options={options} />)
+      else showError(reason ?? "")
     }
     element.appendChild(host)
     const observer = typeof ResizeObserver === "function" ? new ResizeObserver(() => record()) : undefined
@@ -102,6 +123,7 @@ export function createRichBlockRegistry(options: RichBlockRegistryOptions) {
     mounted.set(element, {
       identity,
       dispose() {
+        alive = false
         observer?.disconnect()
         disposeView()
         host.remove()
@@ -132,14 +154,10 @@ export function createRichBlockRegistry(options: RichBlockRegistryOptions) {
 
 export type RichBlockRegistry = ReturnType<typeof createRichBlockRegistry>
 
-/** 流程图排版器尚未随包提供:如实显示原文与原因,不伪装成已渲染(见计划偏离记录)。 */
-export const MERMAID_UNAVAILABLE = "流程图排版组件暂未提供,上面显示的是原文"
-
-/** 解析成功但仍不能渲染的原因;能渲染返回 undefined。 */
+/** 解析成功但仍不能渲染的原因;能渲染返回 undefined(流程图另走异步排版)。 */
 function unrenderable(parsed: RichBlockResult | null): string | undefined {
   if (!parsed) return "不是受支持的富块"
   if (!parsed.ok) return parsed.error
-  if (parsed.kind === "mermaid") return MERMAID_UNAVAILABLE
   if (parsed.kind === "math") {
     const result = renderMath(parsed.spec.tex, parsed.spec.display)
     return result.ok ? undefined : result.error
@@ -196,6 +214,15 @@ function RichBlockView(props: { result: Extract<RichBlockResult, { ok: true }>; 
     case "mermaid":
       return null
   }
+}
+
+/** 已净化的流程图 SVG,放进带缩放、复制源码、展开的图示外框。 */
+function MermaidView(props: { svg: string; source: string; onExpand?: () => void; options: RichBlockRegistryOptions }) {
+  return (
+    <DiagramFrame title="流程图" source={props.source} onExpand={props.onExpand} onCopyError={props.options.onCopyError}>
+      <div class="rich-mermaid" role="img" aria-label="流程图" innerHTML={props.svg} />
+    </DiagramFrame>
+  )
 }
 
 function ExpandButton(props: { onExpand: () => void }) {

@@ -8,6 +8,7 @@ import "./timeline.css"
 import { findTimestamps, formatTime } from "../../design-system"
 import { patchMarkdown, splitMarkdownBlocks, type MarkdownBlock } from "../../services/markdown-stream"
 import { renderProseWithMath, findMath } from "./math"
+import { currentMermaidTheme } from "./mermaid"
 import { createRichBlockRegistry, type RichBlockRegistryOptions } from "./rich-block-registry"
 
 export type RichMarkdownProps = {
@@ -88,12 +89,14 @@ export function linkTimestamps(element: HTMLElement) {
 export function RichMarkdown(props: RichMarkdownProps) {
   let container: HTMLDivElement | undefined
   const registry = createRichBlockRegistry({
-    layoutKey: () => props.layoutKey?.() ?? `w${Math.round((container?.clientWidth ?? 0) / 40)}`,
+    layoutKey: () => props.layoutKey?.() ?? `w${Math.round((container?.clientWidth ?? 0) / 40)}|${currentMermaidTheme()}`,
     owner: () => props.owner?.(),
     onExpand: (snapshot) => props.onExpand?.(snapshot),
     onExportCsv: props.onExportCsv ? (content, name) => props.onExportCsv?.(content, name) : undefined,
     onCopyError: (message) => props.onCopyError?.(message),
     heights: props.heights,
+    renderMermaid: props.renderMermaid,
+    mermaidTheme: props.mermaidTheme,
   })
   const hooks = { onIslandDiscard: (element: HTMLElement) => registry.discard(element) }
   onMount(() => {
@@ -107,6 +110,11 @@ export function RichMarkdown(props: RichMarkdownProps) {
         registry.mountAll(target)
       })
     })
+    // 深浅色切换进了布局键:流程图按新主题重排,其余岛按新布局重挂。
+    if (typeof MutationObserver !== "function") return
+    const themeWatch = new MutationObserver(() => container && keepReadingPosition(props.scroller?.(), () => registry.mountAll(container!)))
+    themeWatch.observe(document.documentElement, { attributes: true, attributeFilter: ["data-color-scheme"] })
+    onCleanup(() => themeWatch.disconnect())
   })
   onCleanup(() => {
     if (container) patchMarkdown(container, [], hooks)

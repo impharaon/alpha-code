@@ -3,11 +3,11 @@ export { RichMarkdown, decorateProse, keepReadingPosition, linkTimestamps, type 
 export {
   createRichBlockRegistry,
   islandSource,
-  MERMAID_UNAVAILABLE,
   type RichBlockOwner,
   type RichBlockRegistry,
   type RichBlockRegistryOptions,
   type RichBlockSnapshotSource,
 } from "./rich-block-registry"
 export { createHeightCache, richBlockHeights, type HeightCache } from "./height-cache"
+export { currentMermaidTheme, mermaidErrorText, renderMermaid, sanitizeMermaidSvg, type MermaidRenderer, type MermaidResult, type MermaidTheme } from "./mermaid"
 export { findMath, renderMath, renderProseWithMath, type MathSpan } from "./math"

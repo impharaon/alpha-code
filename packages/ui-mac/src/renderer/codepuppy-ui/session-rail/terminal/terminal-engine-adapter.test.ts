@@ -240,6 +240,16 @@ describe("REQ-125 #554 I1 whitelist channel static ratchets", () => {
     expect(code).not.toContain("new WebSocket")
   })
 
+  test("ADR-056: the terminal emulator and the PTY socket live only in the owned services", () => {
+    const owners: Record<string, string[]> = { "ghostty-web": [], "new WebSocket": [] }
+    for (const file of walk(RENDERER)) {
+      if (/-test-runtime\./.test(file)) continue
+      const code = codeLines(readFileSync(file, "utf8"))
+      for (const token of Object.keys(owners)) if (code.includes(token)) owners[token]!.push(relative(RENDERER, file))
+    }
+    expect(owners).toEqual({ "ghostty-web": ["services/terminal-renderer.ts"], "new WebSocket": ["services/pty-client.ts"] })
+  })
+
   test("the pure half stays engine-import free", () => {
     expect(codeLines(coreSource)).not.toContain("@opencode-ai")
   })

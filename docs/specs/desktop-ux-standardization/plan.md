@@ -85,7 +85,8 @@ last_reviewed: 2026-12-04
 1. 原生视图协调器与产物打开口(`4764a06de0`)。
 2. 设置修复入口与类型收口(`88cca6ebe3`)。
 3. 0.1.x 存量安装迁移死通道退役(`5a4383805a`);0.2.x 云 MCP 授权清扫退役(`9464cfaa6d`)。
-4. 本计划与模块地图(本提交)。
+4. 本计划与模块地图(`011c8ed67e`)。
+5. `native-view-place` 改在协调器模块内以字面通道名登记(IPC 通道普查要求字面量),四个替身 `./windows` 的 cases 文件补 `updateZoom`(`dbe79ff2d1`)。
 
 ### 风险
 - 协调器上线后,任何新的窗口内原生视图都必须登记为载体并经 `native-view-place` 认领,否则默认隐藏(失败方向是不显示,不会盖住别的页面)。
@@ -99,7 +100,7 @@ last_reviewed: 2026-12-04
 | AC-05/AC-06(产物打开口) | `src/main/rail-preview-host.test.ts` 「run artifact in the rail」3 例(verified 打开并供给自身字节、篡改带 mismatch 原因且不建视图、未知 id 原样带回 `artifact not found`)+「single writer」「coordinator's placement」两例 | integration | 去掉 verify 或 state 判定 ⇒ 篡改用例建出视图 |
 | AC-04(恢复入口) | `codepuppy-ui/settings-authority-client.test.ts`(4 例) | integration | `repair` 退化为 `update` ⇒ 修复用例 reject |
 | 退役 | `rg -n "ext-migrate-|migrateScan|sweepLegacyCloudMcpAuthEntry" packages/ui-mac` → 0 处;`old-name-scan.test.ts`、`ratchet-gate.test.ts`、i18n 三个测试、`subprocess-cases.test.ts` 的三个扩展中心宿主行通过 | 一次性 + integration | — |
-| 一次性 | `bun run --cwd packages/ui-mac typecheck` → `No type errors`;`bun scripts/assert-frontend-design-system.ts` → 新五层零违规、存量 139 格 667 处;`bash scripts/docs-gates.sh` → exit 0 | 一次性 | — |
+| 一次性 | `bun run --cwd packages/ui-mac typecheck` → `No type errors`;`bun scripts/assert-frontend-design-system.ts` → 新五层零违规、存量 139 格 667 处;`bash scripts/docs-gates.sh` → exit 0;`bin/check-light` → exit 0;`ALPHA_ENV=dev bun run --cwd packages/ui-mac build` → exit 0,产物里 `native-view-place`、`rail-preview-open-artifact` 在 main 与 preload 各 1 处,`rail-preview-set-bounds/visible` 为 0 | 一次性 | — |
 
 ### 偏离记录
 - 2026-12-04 · **渲染端底座切换、卸 AppInterface 与删五个冻结包未在本车道完成**(brief 交付 1、3)。实测规模:`packages/codepuppy-app` 172,266 行、`codepuppy-ui` 33,966、`codepuppy-session-ui` 21,434、`codepuppy-sdk-v1` 30,449;`src/engine-adapter/` 约 1 万行代码 + 70 个测试/夹具文件;renderer 生产代码 41 个文件直接导入(`engine-adapter` 28 处、`@opencode-ai/app` 15、`@opencode-ai/ui` 7、`@opencode-ai/session-ui` 1),另有 8 个 `*-test-runtime.*`;会话时间线、输入框停靠区、审阅、文件栏、侧栏项目全部读冻结 app 的 v1 形状同步 store(`useServerSync`/`useServerSDK`,经 `engine-adapter` 从 2.x 翻译)。换成原生 `@opencode/client` 等于渲染端数据通路换代,按 ADR-037 决策 5 不能半代次落地。建议拆为:**2b** services/stores 引擎同步(server/workspace/session store:会话列表、消息/分片流、inbox、权限 feed、子代理、MCP 登录与 elicitation),先不接线,用真引擎契约用例证明;**2c** 宿主接缝(平台/WSL、主题、对话框宿主、tabs/layout、命令与快捷键、终端 PTY 宿主、流式 Markdown worker);**2d** 消费方改写与一次性切换(时间线、停靠区、审阅、文件、侧栏、新会话;卸 AppInterface、挂 `shell/` 根、AC-03 会话/草稿/滚动/PTY 保活),按 ADR-037 带能力清点与反向变红;**2e** 删包与登记(五包、两份 `.tgz`、`frontend/` pin 与补丁、`assert-frontend-patch-roundtrip.sh`、`[2/14]`、CI、north-star、`.gate-tests`、`tabs-preclean`)。

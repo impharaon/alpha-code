@@ -155,8 +155,32 @@ last_reviewed: 2026-12-04
 
 3C 开工前先核实 design §10「已知未闭合」②③(MCP 后台任务快照端口、CLI 与语音模型安装器入口)。
 
+### 改动(3B,本车道已提交,未接线)
+
+- `features/timeline/`:`RichMarkdown`(流式 morphdom + 读位保持 + `[mm:ss]` 跳转)、`createRichBlockRegistry`(岛身份 = 内容 hash × 布局键,同身份不重挂,卸载时释放)、`richBlockHeights` 高度缓存、mermaid / chart / datatable(排序、CSV、展开到预览)/ callout / `$`·`$$` 公式,坏内容保留原文并给出局部提示。
+- `features/preview/`:`PreviewHistory`(四种来源描述符,`< >` 前后翻、打开新来源截掉前进段)、`createPreviewStore`、`SessionRightRail`(审查 | 文件 | 终端 + 唯一动态预览页签)、`FilesPanel`(全部 / 本次产出、本次对话 / 项目全部、项目用量)、`PreviewPane`(工作区文件、本机/云产物、MCP 应用、富块快照)、`createArtifactDelivery`(云产物下载 → 复核 → 失败可重试、可取消)、`NativeSlot`(经 `claimNativeView` 交给 main 协调器)、媒体跳转桥。
+- `features/session-dock/`:`createInboxQueue`(list ∪ 实时事件,插入 = steer、移除 = 取消、编辑 = 取消后交回原文)、`SessionDock`(非阻断审批停靠卡与阻断同意框分开、子代理进度、`SchemaForm` 连接器提问含多选)。
+- `main/codepuppy-behavior.ts`:行为提示末尾加富块窄摘要 `RICH_BLOCK_PROMPT_SUMMARY`(≤300 B),`config-injection-throat.test.ts` 与 `renderRichBlockPromptSummary()` 逐字比对;`context-injection-inventory.snapshot.txt` 重生。
+
+### 证明(3B)
+
+| AC | 判据 |
+| --- | --- |
+| AC-05～AC-07 | `preview-history.test.ts`、`artifact-delivery.test.ts`、`media.test.ts`;`session-preview-surfaces.cases.ts` 的右栏 / 文件面板 / 交付卡用例 |
+| AC-08 | `math.test.ts`;cases 的富块挂载、坏格式、流式不重挂、排序导出展开、高度占位、`[mm:ss]` |
+| AC-09 | `config-injection-throat.test.ts`「#1911 富块模型感知」;`context-injection.test.ts` |
+| AC-14(时间线 / 输入框回路) | `inbox-queue.test.ts`、`elicitation.test.ts`;cases 的停靠区审批 vs 同意、多选与排队 |
+
+cases 文件头记录了逐条反向验证(去掉身份比较、坏格式收起原文、不截前进段、关闭预览顺序颠倒,各自对应用例转红)。
+
 ### 偏离记录
-暂无
+
+- 3B:`katex` 由 ui-mac 直接依赖(锁文件已有同版本,经 codepuppy-ui 引入),不是新依赖。
+- 3B:离线 mermaid 渲染器不在锁文件里;新增依赖需裁决,当前 mermaid 块显示原文并说明原因(AC-08 mermaid 部分未完成)。
+- 3B:`services/markdown-stream.ts` 不在本车道文件清单,因同一调用链缺陷修改一行:岛 hash 不计围栏尾部空行(否则流式续写每段都拆掉重挂上一个岛);`host-seams.test.ts` 仍绿。
+- 3B:工作区文件的文本/代码/表格类预览复用旧 `FileViewerView`,产物渲染复用旧 `RENDERER_COMPONENTS` 与 run 归属判定;迁移到新层留给后续切片。
+- 3B:Office 版式失败时提示改用快速查看或其他应用;LibreOffice 组件引导归 3C 组件就绪状态,本车道未做。
+- 3B:三块界面尚未接进生产会话页(接线归集成)。
 
 ## Slice 4 · 发版 v0.3.2(#1912)
 

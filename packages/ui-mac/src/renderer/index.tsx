@@ -23,7 +23,8 @@ import { useServerSync } from "./stores/engine-sync"
 import { useTabs } from "./stores/tabs"
 import { useTheme } from "./stores/theme"
 import type { Platform, PlatformStorage } from "./services/platform"
-import { RootShell, ShellRoutes, AppShell, WorkspaceTerminal, setShellMode } from "./shell"
+import { RootShell, ShellRoutes, AppShell, WorkspaceTerminal, leaveBeforeDelete, setShellMode } from "./shell"
+import { recordWorkspaceOpen } from "./codepuppy-ui/workspace-writable"
 import { requestWorkspaceFile } from "./features/preview"
 import { restoredHistory, rememberRoute } from "./reload-place"
 import { MemoryRouter, type MemoryRouterProps } from "@solidjs/router"
@@ -277,16 +278,37 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
     const draft = tabs.newDraft({ server: key, directory })
     navigate(hrefFor.newSession(draft.draftID, prompt))
   }
-  const openSession = (session: CodePuppySession) => {
+  // P-15 登记点(scripts/project-writable-navigation.tsv):用户亲手打开一个项目 / 会话时,在知道连接身份之后、导航之前
+  // 登记这次打开(围栏据此放行写入)。恢复、深链、引擎事件只消费登记,不登记。
+  /** R1:用户在某个目录开新对话(左栏项目菜单、打开项目、⌘N、活动胶囊回到来源目录、⌘K 文件结果)。 */
+  // 三处都把导航写在登记之后的同一个函数里,P-15 的结构检查才看得见先后。
+  const startChat = async (directory?: string) => {
+    const key = serverKey()
+    if (!directory || !key) return newChat(directory)
+    await recordWorkspaceOpen(key, directory)
+    setShellMode("chat")
+    navigate(hrefFor.newSession(tabs.newDraft({ server: key, directory }).draftID))
+  }
+  /** R2:左栏(与活动胶囊)打开一段对话。 */
+  const openSession = async (session: CodePuppySession) => {
     const key = serverKey()
     if (!key) return
-    tabs.addSessionTab({ server: key, sessionId: session.id })
+    await recordWorkspaceOpen(key, session.directory)
+    tabs.addSessionTab({ server: key, sessionId: session.id, directory: session.directory })
+    navigate(hrefFor.session(key, session.id))
+  }
+  /** R4:⌘K 搜索结果打开一段对话。 */
+  const openSearchResult = async (session: CodePuppySession) => {
+    const key = serverKey()
+    if (!key) return
+    await recordWorkspaceOpen(key, session.directory)
+    tabs.addSessionTab({ server: key, sessionId: session.id, directory: session.directory })
     navigate(hrefFor.session(key, session.id))
   }
   const openProject = async () => {
     const picked = await window.api.openDirectoryPicker({ title: t("codepuppy.sidebar.openProject") })
     const directory = Array.isArray(picked) ? picked[0] : picked
-    if (directory) newChat(directory)
+    if (directory) await startChat(directory)
   }
 
   // 会话准入地址(`/:dir/session`,深链「在某目录开新对话」也落这里):在那个目录落草稿,带上预填。
@@ -320,7 +342,7 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
   const openFile = (directory: string, relPath: string) => {
     requestWorkspaceFile({ directory, relPath })
     if (workspaceDirectory() === directory) return
-    newChat(directory)
+    void startChat(directory)
   }
 
   const chatTitle = () => {
@@ -347,8 +369,10 @@ function Window(props: { route: Accessor<Route>; engine: EngineServer }) {
               <ChatMain route={props.route} projects={projects} serverKey={serverKey} />
             </WorkspaceTerminal>
           )}
-          onOpenSession={openSession}
-          onNewChat={(directory) => newChat(directory)}
+          onOpenSession={(session) => void openSession(session)}
+          onOpenSearchResult={(session) => void openSearchResult(session)}
+          onBeforeDeleteSession={(session) => leaveBeforeDelete(serverKey(), session.id)}
+          onNewChat={(directory) => void startChat(directory)}
           onOpenProject={() => void openProject()}
           onOpenFile={openFile}
           findFiles={findFiles}

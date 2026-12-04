@@ -41,6 +41,8 @@ export type ChatSidebarProps = {
   projects: CodePuppyProjectsApi
   activeSessionId?: () => string | undefined
   onOpenSession: (session: CodePuppySession) => void
+  /** 删之前要做的事(本机插件会话先结束);抛错就不删。 */
+  onBeforeDelete?: (session: CodePuppySession) => Promise<void>
   onNewChat: (directory?: string) => void
   onOpenProject: () => void
   onSearch: () => void
@@ -185,7 +187,9 @@ export function ChatSidebar(props: ChatSidebarProps) {
         tone="danger"
         onConfirm={async () => {
           const target = deleting()
-          if (target && !(await props.projects.deleteSession(target.id))) throw new Error("删除没有成功,可以再试一次")
+          if (!target) return
+          await props.onBeforeDelete?.(target)
+          if (!(await props.projects.deleteSession(target.id))) throw new Error("删除没有成功,可以再试一次")
         }}
       />
     </ContextualSidebar>

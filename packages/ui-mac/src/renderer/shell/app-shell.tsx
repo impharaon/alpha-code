@@ -58,6 +58,10 @@ export type AppShellProps = {
   /** 顶栏会话「⋯」菜单(导出、统计等,3C)。 */
   sessionMenu?: () => JSX.Element
   onOpenSession: (session: CodePuppySession) => void
+  /** ⌘K 里的对话结果;缺省同 `onOpenSession`。 */
+  onOpenSearchResult?: (session: CodePuppySession) => void
+  /** 删对话之前(本机插件会话先结束);抛错就不删。 */
+  onBeforeDeleteSession?: (session: CodePuppySession) => Promise<void>
   onNewChat: (directory?: string) => void
   onOpenProject: () => void
   /** 文件结果:在右栏唯一预览位打开(3B)。 */
@@ -121,6 +125,10 @@ export function AppShell(props: AppShellProps) {
     setShellMode("chat")
     props.onOpenSession(session)
   }
+  const openSearchResult = (session: CodePuppySession) => {
+    setShellMode("chat")
+    ;(props.onOpenSearchResult ?? props.onOpenSession)(session)
+  }
   /** 活动胶囊「回到对话」:来源会话在侧栏清单里就打开它,不在(或没有会话)就在来源目录开新对话。 */
   const openOrigin = (origin: ActivityOrigin) => {
     setShellMode("chat")
@@ -137,7 +145,7 @@ export function AppShell(props: AppShellProps) {
 
   const sources = createMemo(() => [
     { group: "设置" as const, items: () => settingsItems(openSettingsSection) },
-    { group: "对话" as const, items: () => sessionItems(visibleProjectGroups(props.projects.store.projects, hiddenProjects()), openSession) },
+    { group: "对话" as const, items: () => sessionItems(visibleProjectGroups(props.projects.store.projects, hiddenProjects()), openSearchResult) },
     ...(props.findFiles && props.onOpenFile ? [fileSource(props.directory, props.findFiles, openFile)] : []),
     { group: "扩展" as const, items: () => extensionItems(installed(), (item) => openExtHubAt(item.section, installedRowKey(item.type, item.name))) },
     { group: "快捷操作" as const, items: () => commandItems(command.options(), mac()) },
@@ -152,6 +160,7 @@ export function AppShell(props: AppShellProps) {
             projects={props.projects}
             activeSessionId={props.activeSessionId}
             onOpenSession={openSession}
+            onBeforeDelete={props.onBeforeDeleteSession}
             onNewChat={props.onNewChat}
             onOpenProject={props.onOpenProject}
             onSearch={openPalette}

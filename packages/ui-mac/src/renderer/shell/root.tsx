@@ -2,7 +2,7 @@
 //
 // 提供者顺序 = 依赖顺序:宿主(Platform)→ 主题 → 命令 → 对话框 → 页签/布局 → 引擎服务器(含同步 store)→
 // 连接门;工作区终端由对话叶按目录各包一份(WorkspaceTerminal)。路由只认 shared/route-manifest 的解析器(routes.ts),外壳不写第二张路由表。
-import { MemoryRouter, Route as RouterRoute, useLocation, useNavigate } from "@solidjs/router"
+import { MemoryRouter, Route as RouterRoute, useBeforeLeave, useLocation, useNavigate } from "@solidjs/router"
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
 import type { DesktopTheme } from "../../shared/theme-contract"
 import { hrefFor, type Route } from "../../shared/route-manifest"
@@ -22,6 +22,7 @@ import { registerAutomationRunOpener } from "../automations/automation-state"
 import { notificationFor, remindsFor, soundFor } from "./notifications"
 import { playNotificationSound } from "../services/notification-sound"
 import { resolveShellRoute } from "./routes"
+import { createPluginLeaveGuard, pluginSessionOf, windowPluginSessionBridge, type PluginSessionBridge } from "./session-lifecycle"
 
 export type RootShellProps = {
   platform: Platform
@@ -201,5 +202,21 @@ function RouteOutlet(props: { render: (route: Accessor<Route>) => JSX.Element })
     const next = outcome()
     return next.kind === "render" ? next.route : previous
   })
-  return <Show when={route()}>{(current) => props.render(current)}</Show>
+  return (
+    <>
+      <PluginSessionLifecycle />
+      <Show when={route()}>{(current) => props.render(current)}</Show>
+    </>
+  )
+}
+
+/** 路由内:上报正在看的本机插件会话,并守住离开(等 SessionEnd 回执,见 session-lifecycle.ts)。 */
+export function PluginSessionLifecycle(props: { bridge?: PluginSessionBridge }) {
+  const location = useLocation()
+  const bridge = props.bridge ?? windowPluginSessionBridge()
+  const warn = (error: unknown) => console.warn("runtime-failed: package session view", error)
+  createEffect(() => void bridge.viewed(pluginSessionOf(location.pathname)).catch(warn))
+  onCleanup(() => void bridge.viewed(undefined).catch(warn))
+  useBeforeLeave(createPluginLeaveGuard({ current: () => location.pathname, leave: (input) => bridge.leave(input) }))
+  return null
 }

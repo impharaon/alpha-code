@@ -7,10 +7,11 @@ import ts from "typescript"
 const repo = resolve(import.meta.dir, "../../../..")
 const renderer = "packages/ui-mac/src/renderer/"
 const roles = [
-  { id: "R1", file: `${renderer}sidebar/codepuppy-sidebar.tsx`, fn: "startChat" },
-  { id: "R2", file: `${renderer}sidebar/codepuppy-sidebar.tsx`, fn: "openSession" },
+  // R1 用户在某目录开新对话 / R2 左栏打开对话 / R4 ⌘K 打开对话:#1911 起都在窗口入口(外壳只把用户动作交上来)。
+  { id: "R1", file: `${renderer}index.tsx`, fn: "startChat" },
+  { id: "R2", file: `${renderer}index.tsx`, fn: "openSession" },
   { id: "R3", file: `${renderer}codepuppy-ui/workspace-chip.tsx`, fn: "choose" },
-  { id: "R4", file: `${renderer}codepuppy-ui/codepuppy-session-search.tsx`, fn: "go" },
+  { id: "R4", file: `${renderer}index.tsx`, fn: "openSearchResult" },
   { id: "R5", file: `${renderer}automations/automation-panel.tsx`, fn: "openSession" },
 ]
 const walk = (dir: string): string[] => readdirSync(join(repo, dir), { withFileTypes: true }).flatMap((entry): string[] => entry.isDirectory() ? walk(`${dir}/${entry.name}`) : /\.[jt]sx?$/.test(entry.name) && !/(?:\.test\.|\.cases\.|test-runtime|test-fixture)/.test(entry.name) ? [`${dir}/${entry.name}`] : [])
@@ -49,7 +50,7 @@ function scan(file: string, source: string): Site[] {
       }
     }
     if (ts.isIdentifier(node)) {
-      const role = roles.find((role) => role.file === file && (role.fn === node.text || (role.id === "R1" && node.text === "openProject") || (role.id === "R4" && node.text === "openResult")))
+      const role = roles.find((role) => role.file === file && (role.fn === node.text || (role.id === "R1" && node.text === "openProject")))
       if (role) add(node, `reference ${node.text}`, `reference:${role.id}`)
     }
     ts.forEachChild(node, visit)

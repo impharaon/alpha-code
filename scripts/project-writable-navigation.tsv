@@ -1,5 +1,5 @@
 # P-15 navigation / selection sites and entry-function references. Columns: file, owner, AST call/reference, occurrence, classification.
-# Consuming paths never register; R1/R4 include their DOM/menu wrappers openProject/openResult.
+# Consuming paths never register; R1 includes its picker wrapper openProject.
 packages/ui-mac/src/renderer/automations/automation-panel.tsx	AutomationPanel	reference openSession	1	reference:R5
 packages/ui-mac/src/renderer/automations/automation-panel.tsx	openSession	recordWorkspaceOpen	1	record:R5
 packages/ui-mac/src/renderer/automations/automation-panel.tsx	onClick	reference openSession	1	reference:R5
@@ -22,6 +22,40 @@ packages/ui-mac/src/renderer/extensions/connector-assistant-host.tsx	ConnectorAs
 packages/ui-mac/src/renderer/extensions/connector-assistant-host.tsx	ConnectorAssistantHost	hrefFor.session	1	consume:user-consume
 packages/ui-mac/src/renderer/extensions/connector-launch-assistant.ts	createConnectorAssistantHandoff	input.startChat	1	consume:user-consume
 packages/ui-mac/src/renderer/extensions/connector-launch-assistant.ts	createConnectorAssistantHandoff	input.navigate	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	newChat	navigate	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	newChat	hrefFor.home	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	newChat	navigate	2	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	newChat	hrefFor.newSession	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	Window	reference startChat	1	reference:R1
+packages/ui-mac/src/renderer/index.tsx	startChat	recordWorkspaceOpen	1	record:R1
+packages/ui-mac/src/renderer/index.tsx	startChat	navigate	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	startChat	hrefFor.newSession	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	Window	reference openSession	1	reference:R2
+packages/ui-mac/src/renderer/index.tsx	openSession	recordWorkspaceOpen	1	record:R2
+packages/ui-mac/src/renderer/index.tsx	openSession	navigate	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	openSession	hrefFor.session	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	Window	reference openSearchResult	1	reference:R4
+packages/ui-mac/src/renderer/index.tsx	openSearchResult	recordWorkspaceOpen	1	record:R4
+packages/ui-mac/src/renderer/index.tsx	openSearchResult	navigate	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	openSearchResult	hrefFor.session	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	Window	reference openProject	1	reference:R1
+packages/ui-mac/src/renderer/index.tsx	openProject	startChat	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	openProject	reference startChat	1	reference:R1
+packages/ui-mac/src/renderer/index.tsx	drainDeepLinks	navigate	1	consume:deep-link
+packages/ui-mac/src/renderer/index.tsx	openFile	startChat	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	openFile	reference startChat	1	reference:R1
+packages/ui-mac/src/renderer/index.tsx	onOpenSession	reference openSession	1	reference:R2
+packages/ui-mac/src/renderer/index.tsx	onOpenSearchResult	reference openSearchResult	1	reference:R4
+packages/ui-mac/src/renderer/index.tsx	onNewChat	startChat	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	onNewChat	reference startChat	1	reference:R1
+packages/ui-mac/src/renderer/index.tsx	onOpenProject	reference openProject	1	reference:R1
+packages/ui-mac/src/renderer/index.tsx	onGoBack	navigate	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	onGoForward	navigate	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	onClick	navigate	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	onClick	hrefFor.home	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	promoteDraft	tabs.promoteDraft	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	promoteDraft	navigate	1	consume:user-consume
+packages/ui-mac/src/renderer/index.tsx	promoteDraft	hrefFor.session	1	consume:user-consume
 packages/ui-mac/src/renderer/shell/root.tsx	RouteOutlet	navigate	1	consume:restore
 packages/ui-mac/src/renderer/shell/root.tsx	RouteOutlet	navigate	2	consume:user-consume
 packages/ui-mac/src/renderer/shell/root.tsx	RouteOutlet	hrefFor.session	1	consume:user-consume

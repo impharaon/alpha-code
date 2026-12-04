@@ -405,7 +405,7 @@
   /* 运行权限四档(只读 → 无沙盒,风险递增) */
   --a-perm-readonly: #166534;
   --a-perm-ask: #52525b;
-  --a-perm-allow: #92400e;
+  --a-perm-allow: #4f46e5;  /* #1550:一档一色,允许不用琥珀色 */
   --a-perm-unsandboxed: #b91c1c;
 
   /* 数据可视化:六色,色相分开、明度接近 */
@@ -548,7 +548,7 @@
 
   --a-perm-readonly: #4ade80;
   --a-perm-ask: #b4b4bc;
-  --a-perm-allow: #fbbf24;
+  --a-perm-allow: #818cf8;
   --a-perm-unsandboxed: #fca5a5;
 
   --a-chart-1: #6d95f5;
@@ -616,7 +616,7 @@
   
     --a-perm-readonly: #4ade80;
     --a-perm-ask: #b4b4bc;
-    --a-perm-allow: #fbbf24;
+    --a-perm-allow: #818cf8;
     --a-perm-unsandboxed: #fca5a5;
   
     --a-chart-1: #6d95f5;

@@ -58,15 +58,18 @@ export function Chart(props: { type: ChartKind; labels: ReadonlyArray<string>; s
 
 function Cartesian(props: { type: ChartKind; labels: ReadonlyArray<string>; series: ReadonlyArray<ChartSeriesData>; unit?: string; max?: number; height: number }) {
   const plot = (): Plot => ({ x: 44, y: 10, width: WIDTH - 54, height: props.height - 34 })
-  const scale = createMemo(() => niceScale(props.max ?? Math.max(0, ...props.series.flatMap((s) => [...s.values]))))
+  const scale = createMemo(() => {
+    const all = props.series.flatMap((s) => [...s.values])
+    return niceScale(Math.min(0, ...all), props.max ?? Math.max(0, ...all))
+  })
   const values = () => props.series.map((s) => s.values)
   return (
     <>
       <For each={scale().ticks}>
         {(tick) => (
           <>
-            <line class="grid" x1={plot().x} x2={plot().x + plot().width} y1={valueY(plot(), tick, scale().max)} y2={valueY(plot(), tick, scale().max)} />
-            <text class="axis" x={plot().x - 8} y={valueY(plot(), tick, scale().max) + 3.5} text-anchor="end">
+            <line class="grid" x1={plot().x} x2={plot().x + plot().width} y1={valueY(plot(), tick, scale().min, scale().max)} y2={valueY(plot(), tick, scale().min, scale().max)} />
+            <text class="axis" x={plot().x - 8} y={valueY(plot(), tick, scale().min, scale().max) + 3.5} text-anchor="end">
               {formatValue(tick)}
             </text>
           </>
@@ -80,19 +83,19 @@ function Cartesian(props: { type: ChartKind; labels: ReadonlyArray<string>; seri
         )}
       </For>
       <Show when={props.type === "bar"}>
-        <For each={barRects(plot(), values(), scale().max)}>
+        <For each={barRects(plot(), values(), scale().min, scale().max)}>
           {(rect) => <rect x={rect.x} y={rect.y} width={rect.width} height={rect.height} rx={2} fill={chartColor(rect.series)} />}
         </For>
       </Show>
       <Show when={props.type === "area"}>
-        <For each={values()}>{(series, i) => <path d={areaPath(plot(), series, scale().max)} fill={chartColor(i())} fill-opacity={0.14} />}</For>
+        <For each={values()}>{(series, i) => <path d={areaPath(plot(), series, scale().min, scale().max)} fill={chartColor(i())} fill-opacity={0.14} />}</For>
       </Show>
       <Show when={props.type === "line" || props.type === "area"}>
         <For each={values()}>
           {(series, i) => (
             <>
-              <path d={linePath(plot(), series, scale().max)} fill="none" stroke={chartColor(i())} stroke-width={2} stroke-linejoin="round" stroke-linecap="round" />
-              <For each={series}>{(value, j) => <circle cx={bandCenter(plot(), series.length, j())} cy={valueY(plot(), value, scale().max)} r={2.5} fill={chartColor(i())} />}</For>
+              <path d={linePath(plot(), series, scale().min, scale().max)} fill="none" stroke={chartColor(i())} stroke-width={2} stroke-linejoin="round" stroke-linecap="round" />
+              <For each={series}>{(value, j) => <circle cx={bandCenter(plot(), series.length, j())} cy={valueY(plot(), value, scale().min, scale().max)} r={2.5} fill={chartColor(i())} />}</For>
             </>
           )}
         </For>

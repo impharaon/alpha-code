@@ -1,13 +1,16 @@
 // SchemaForm 的纯逻辑:把「扁平对象」JSON Schema(MCP Elicitation 的 requestedSchema 形状)解析成字段描述,
-// 生成初值、校验并给出逐字段的可读错误。只支持扁平的原始类型属性 —— 那正是 Elicitation 允许的全部形状。
+// 生成初值、校验并给出逐字段的可读错误。只支持扁平属性:原始类型、单选,以及 `type: "array"` 的多选
+// (items.enum / items.anyOf,minItems / maxItems)—— 与引擎 `toElicitationField`(packages/core/src/mcp/index.ts)同一组形状。
 
 export type FieldSpec =
   | { kind: "string"; key: string; title: string; description?: string; required: boolean; minLength?: number; maxLength?: number; format?: "email" | "uri" | "date" | "date-time"; defaultValue?: string }
   | { kind: "number"; key: string; title: string; description?: string; required: boolean; integer: boolean; minimum?: number; maximum?: number; defaultValue?: number }
   | { kind: "boolean"; key: string; title: string; description?: string; required: boolean; defaultValue?: boolean }
   | { kind: "enum"; key: string; title: string; description?: string; required: boolean; options: Array<{ value: string; label: string }>; defaultValue?: string }
+  | { kind: "multiselect"; key: string; title: string; description?: string; required: boolean; options: Array<{ value: string; label: string }>; minItems?: number; maxItems?: number; defaultValue?: string[] }
 
-export type FormValue = string | number | boolean | undefined
+export type FormValue = string | number | boolean | string[] | undefined
+export type SubmittedValue = string | number | boolean | string[]
 export type FormValues = Record<string, FormValue>
 
 export type ParsedSchema = { ok: true; fields: FieldSpec[] } | { ok: false; error: string }
@@ -46,15 +49,24 @@ export function parseFormSchema(schema: unknown): ParsedSchema {
       case "boolean":
         fields.push({ kind: "boolean", ...base, defaultValue: typeof raw.default === "boolean" ? raw.default : undefined })
         break
+      case "array": {
+        const options = isRecord(raw.items) ? readEnum(raw.items) : undefined
+        if (!options) return { ok: false, error: `字段「${key}」的多选项没有给出可选值` }
+        const defaults = Array.isArray(raw.default) ? raw.default.filter((v): v is string => typeof v === "string") : undefined
+        fields.push({ kind: "multiselect", ...base, options, minItems: num(raw.minItems), maxItems: num(raw.maxItems), defaultValue: defaults })
+        break
+      }
       default:
-        return { ok: false, error: `字段「${key}」的类型「${String(raw.type)}」不受支持(只支持文字、数字、开关与单选)` }
+        return { ok: false, error: `字段「${key}」的类型「${String(raw.type)}」不受支持(只支持文字、数字、开关、单选与多选)` }
     }
   }
   return { ok: true, fields }
 }
 
 export function initialValues(fields: ReadonlyArray<FieldSpec>): FormValues {
-  return Object.fromEntries(fields.map((field) => [field.key, field.defaultValue ?? (field.kind === "boolean" ? false : undefined)]))
+  return Object.fromEntries(
+    fields.map((field) => [field.key, field.kind === "multiselect" ? [...(field.defaultValue ?? [])] : (field.defaultValue ?? (field.kind === "boolean" ? false : undefined))]),
+  )
 }
 
 /** 逐字段校验;返回 key → 错误。空对象表示可提交。可选字段留空不校验其余规则。 */
@@ -62,7 +74,7 @@ export function validateForm(fields: ReadonlyArray<FieldSpec>, values: FormValue
   const errors: Record<string, string> = {}
   for (const field of fields) {
     const value = values[field.key]
-    const empty = value === undefined || value === ""
+    const empty = isEmpty(value)
     if (empty) {
       if (field.required && field.kind !== "boolean") errors[field.key] = "必填"
       continue
@@ -96,15 +108,24 @@ function checkField(field: FieldSpec, value: FormValue): string | undefined {
       return typeof value === "boolean" ? undefined : "需要开或关"
     case "enum":
       return field.options.some((option) => option.value === value) ? undefined : "请选择列表中的一项"
+    case "multiselect": {
+      if (!Array.isArray(value)) return "需要选择一项或多项"
+      if (value.some((item) => !field.options.some((option) => option.value === item))) return "包含列表之外的选项"
+      if (field.minItems !== undefined && value.length < field.minItems) return `至少选 ${field.minItems} 项`
+      if (field.maxItems !== undefined && value.length > field.maxItems) return `最多选 ${field.maxItems} 项`
+      return undefined
+    }
   }
 }
 
+const isEmpty = (value: FormValue) => value === undefined || value === "" || (Array.isArray(value) && value.length === 0)
+
 /** 提交内容:只带有值的字段(可选字段留空即省略),数字保持数字。 */
-export function submittedValues(fields: ReadonlyArray<FieldSpec>, values: FormValues): Record<string, string | number | boolean> {
-  const out: Record<string, string | number | boolean> = {}
+export function submittedValues(fields: ReadonlyArray<FieldSpec>, values: FormValues): Record<string, SubmittedValue> {
+  const out: Record<string, SubmittedValue> = {}
   for (const field of fields) {
     const value = values[field.key]
-    if (value !== undefined && value !== "") out[field.key] = value
+    if (!isEmpty(value)) out[field.key] = Array.isArray(value) ? [...value] : (value as SubmittedValue)
   }
   return out
 }
@@ -114,8 +135,10 @@ function readEnum(raw: Record<string, unknown>): Array<{ value: string; label: s
     const names = Array.isArray(raw.enumNames) ? raw.enumNames : []
     return (raw.enum as string[]).map((value, i) => ({ value, label: typeof names[i] === "string" ? (names[i] as string) : value }))
   }
-  if (Array.isArray(raw.oneOf) && raw.oneOf.every((o) => isRecord(o) && typeof o.const === "string")) {
-    return (raw.oneOf as Array<Record<string, unknown>>).map((o) => ({ value: o.const as string, label: str(o.title) ?? (o.const as string) }))
+  // 单选用 oneOf,多选的 items 用 anyOf;两者都是 { const, title } 列表。
+  const choices = Array.isArray(raw.oneOf) ? raw.oneOf : Array.isArray(raw.anyOf) ? raw.anyOf : undefined
+  if (choices && choices.every((o) => isRecord(o) && typeof o.const === "string")) {
+    return (choices as Array<Record<string, unknown>>).map((o) => ({ value: o.const as string, label: str(o.title) ?? (o.const as string) }))
   }
   return undefined
 }

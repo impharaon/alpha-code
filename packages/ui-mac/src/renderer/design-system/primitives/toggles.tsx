@@ -83,7 +83,11 @@ export function RadioGroup<V extends string>(props: {
     <KRadioGroup
       class="ui-radio-group"
       value={props.value}
-      onChange={(value) => props.onChange(value as V)}
+      onChange={(value) => {
+        // 带禁用原因的项保持可聚焦(原因才读得到),但不能被选中:这里拦下,受控值不变。
+        if (props.options.some((option) => option.value === value && option.disabledReason)) return
+        props.onChange(value as V)
+      }}
       orientation={props.orientation ?? "vertical"}
       disabled={props.disabled}
       aria-label={props.label}
@@ -91,14 +95,14 @@ export function RadioGroup<V extends string>(props: {
       <For each={props.options}>
         {(option) => (
           <DisabledReasonTip reason={option.disabledReason}>
+            {(describedBy) => (
             <KRadioGroup.Item
               value={option.value}
-              disabled={Boolean(option.disabledReason)}
               class={props.variant === "card" ? "ui-radio-card" : "ui-choice"}
-              classList={{ "is-on": props.variant === "card" && props.value === option.value }}
+              classList={{ "is-on": props.variant === "card" && props.value === option.value, "is-disabled": Boolean(option.disabledReason) }}
             >
-              <KRadioGroup.ItemInput />
-              <KRadioGroup.ItemControl class="ui-radio" />
+              <KRadioGroup.ItemInput aria-disabled={option.disabledReason ? "true" : undefined} aria-describedby={describedBy} />
+              <KRadioGroup.ItemControl class="ui-radio" aria-disabled={option.disabledReason ? "true" : undefined} />
               <span class="grow">
                 <KRadioGroup.ItemLabel>{option.label}</KRadioGroup.ItemLabel>
                 <Show when={option.description}>
@@ -106,6 +110,7 @@ export function RadioGroup<V extends string>(props: {
                 </Show>
               </span>
             </KRadioGroup.Item>
+            )}
           </DisabledReasonTip>
         )}
       </For>

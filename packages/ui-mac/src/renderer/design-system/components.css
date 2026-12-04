@@ -836,3 +836,5 @@
 /* 加载态 */
 .ui-skel-stack { display: grid; gap: 8px; width: 100%; }
 .ui-async-loading { padding: 4px 0; }
+.ui-check-group { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.ui-choice.is-disabled, .ui-radio-card.is-disabled { color: var(--a-text-disabled); cursor: not-allowed; }

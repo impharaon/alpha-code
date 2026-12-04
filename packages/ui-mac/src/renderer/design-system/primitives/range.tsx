@@ -1,7 +1,7 @@
 // Slider / NumberStepper(Kobalte)。数值在拖动结束 / 失焦 / 步进时确定,再回调 onChange。
 import { NumberField } from "@kobalte/core/number-field"
 import { Slider as KSlider } from "@kobalte/core/slider"
-import { Show } from "solid-js"
+import { createEffect, createSignal, on, Show } from "solid-js"
 import { Icon } from "../icons"
 
 export function Slider(props: {
@@ -13,12 +13,23 @@ export function Slider(props: {
   step?: number
   format?: (value: number) => string
   disabled?: boolean
+  /** 拖动 / 按键过程中的实时值(可选,只用于预览);确定值仍只经 onChange。 */
+  onInput?: (value: number) => void
 }) {
+  // Kobalte 在拖动结束或失焦时用自己的 values() 回调 onChangeEnd;受控值不随按键变化的话,它回调的
+  // 永远是初值(按 → 再失焦会弹回去)。所以这里持有实时值,外部值变了再同步进来。
+  const [live, setLive] = createSignal(props.value)
+  createEffect(on(() => props.value, (value) => setLive(value), { defer: true }))
   return (
     <KSlider
       class="ui-field"
-      value={[props.value]}
-      onChangeEnd={(values) => values[0] !== undefined && props.onChange(values[0])}
+      value={[live()]}
+      onChange={(values) => {
+        if (values[0] === undefined) return
+        setLive(values[0])
+        props.onInput?.(values[0])
+      }}
+      onChangeEnd={(values) => values[0] !== undefined && values[0] !== props.value && props.onChange(values[0])}
       minValue={props.min}
       maxValue={props.max}
       step={props.step ?? 1}

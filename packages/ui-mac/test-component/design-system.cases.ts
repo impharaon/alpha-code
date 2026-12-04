@@ -131,6 +131,64 @@ describe("禁用原因(DisabledReason)", () => {
   })
 })
 
+describe("R1 修复:Slider / RadioGroup", () => {
+  test("Slider 受控:按键改值后失焦,值留住并只在确定时回调一次(R1:曾弹回初值)", async () => {
+    const committed: number[] = []
+    const [value, setValue] = createSignal(5)
+    mount(() =>
+      ds.Slider({
+        label: "推理档位",
+        min: 0,
+        max: 10,
+        get value() {
+          return value()
+        },
+        onChange: (v: number) => {
+          committed.push(v)
+          setValue(v)
+        },
+      }),
+    )
+    const thumb = host.querySelector("[role='slider']") as HTMLElement
+    thumb.dispatchEvent(new FocusEvent("focus"))
+    thumb.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }))
+    thumb.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }))
+    expect(thumb.getAttribute("aria-valuenow")).toBe("7")
+    expect(committed).toEqual([])
+    thumb.dispatchEvent(new FocusEvent("blur"))
+    await flush()
+    expect(committed).toEqual([7])
+    expect(thumb.getAttribute("aria-valuenow")).toBe("7")
+    setValue(2)
+    expect(thumb.getAttribute("aria-valuenow")).toBe("2")
+  })
+  test("RadioGroup 带禁用原因的项:可聚焦、读得到原因、选不中(R1:原生 disabled 让它键盘不可达)", () => {
+    const changes: string[] = []
+    mount(() =>
+      ds.RadioGroup({
+        label: "运行权限",
+        value: "ask",
+        options: [
+          { value: "ask", label: "请求审批" },
+          { value: "full", label: "全部批准", disabledReason: ds.disabledReason("自动化任务不能使用这一档") },
+        ],
+        onChange: (v: string) => changes.push(v),
+      }),
+    )
+    const [ask, full] = [...host.querySelectorAll("input[type='radio']")] as HTMLInputElement[]
+    expect(full!.disabled).toBe(false)
+    expect(full!.getAttribute("aria-disabled")).toBe("true")
+    expect(text(document.getElementById(full!.getAttribute("aria-describedby") ?? ""))).toBe("自动化任务不能使用这一档")
+    full!.focus()
+    expect(document.activeElement).toBe(full)
+    click(full)
+    full!.dispatchEvent(new Event("change", { bubbles: true }))
+    expect(changes).toEqual([])
+    expect(ask!.checked).toBe(true)
+    expect(ask!.getAttribute("aria-describedby")).toBeNull()
+  })
+})
+
 describe("SettingRow", () => {
   test("idle / saving / saved / error 四态在行尾就地呈现,失败只标这一行并给重试", () => {
     const [status, setStatus] = createSignal<"idle" | "saving" | "saved" | "error">("idle")
@@ -182,9 +240,36 @@ describe("SchemaForm", () => {
     await flush()
     expect(submitted).toEqual([{ repo: "jinjunnn/codepuppy", limit: 50, closed: false }])
   })
+  test("多选(type: array):勾选框组,必填未选不提交,勾选后按选项顺序提交数组(R1:曾整份拒绝)", async () => {
+    const submitted: unknown[] = []
+    mount(() =>
+      ds.SchemaForm({
+        schema: { type: "object", properties: { labels: { type: "array", title: "标签", items: { enum: ["bug", "p0", "frontend"] }, maxItems: 2 } }, required: ["labels"] },
+        onSubmit: (values: unknown) => void submitted.push(values),
+        onCancel: () => {},
+      }),
+    )
+    const form = host.querySelector("form")!
+    const group = host.querySelector(".ui-check-group[role='group']")!
+    expect(text(document.getElementById(group.getAttribute("aria-labelledby") ?? ""))).toBe("标签*")
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    await flush()
+    expect(submitted).toEqual([])
+    expect(text(host.querySelector(".ui-error"))).toBe("必填")
+    const boxes = [...group.querySelectorAll("input[type='checkbox']")] as HTMLInputElement[]
+    expect(boxes.length).toBe(3)
+    // 用户点勾选框:原生 click 翻转 checked,随后浏览器派发 change(happy-dom 不自动派发,这里补上)。
+    for (const box of [boxes[2]!, boxes[0]!]) {
+      click(box)
+      box.dispatchEvent(new Event("change", { bubbles: true }))
+    }
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    await flush()
+    expect(submitted).toEqual([{ labels: ["bug", "frontend"] }])
+  })
   test("不支持的定义:说明原因,只剩取消可点", () => {
     let cancelled = 0
-    mount(() => ds.SchemaForm({ schema: { type: "object", properties: { file: { type: "array" } } }, onSubmit: () => {}, onCancel: () => cancelled++ }))
+    mount(() => ds.SchemaForm({ schema: { type: "object", properties: { file: { type: "object" } } }, onSubmit: () => {}, onCancel: () => cancelled++ }))
     expect(text(host.querySelector("[role='alert']"))).toContain("不受支持")
     expect(host.querySelector("form")).toBeNull()
     click(host.querySelector("button"))

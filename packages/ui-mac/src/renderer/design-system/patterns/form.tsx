@@ -5,8 +5,8 @@ import { Icon } from "../icons"
 import { Button } from "../primitives/button"
 import { Input } from "../primitives/fields"
 import { Select } from "../primitives/select"
-import { Switch } from "../primitives/toggles"
-import { initialValues, parseFormSchema, submittedValues, validateForm, type FieldSpec, type FormValues } from "../schema-form"
+import { Checkbox, Switch } from "../primitives/toggles"
+import { initialValues, parseFormSchema, submittedValues, validateForm, type FieldSpec, type FormValues, type SubmittedValue } from "../schema-form"
 import { InlineNotice } from "./notice"
 
 /** 给非文本控件(开关、选择器、步进器)套上统一的标签、说明与错误。文本输入自带这些,直接用 Input。 */
@@ -47,7 +47,7 @@ export function Fieldset(props: { legend: string; children: JSX.Element; wide?: 
 
 export function SchemaForm(props: {
   schema: unknown
-  onSubmit: (values: Record<string, string | number | boolean>) => void | Promise<void>
+  onSubmit: (values: Record<string, SubmittedValue>) => void | Promise<void>
   onCancel: () => void
   submitLabel?: string
   cancelLabel?: string
@@ -180,6 +180,24 @@ function SchemaField(props: {
             {() => <Switch checked={props.value === true} ariaLabel={spec().title} onChange={(checked) => props.onValue(checked)} />}
           </FormField>
         )}
+      </Match>
+      <Match when={field().kind === "multiselect" && (field() as Extract<FieldSpec, { kind: "multiselect" }>)}>
+        {(spec) => {
+          const selected = () => (Array.isArray(props.value) ? props.value : [])
+          const toggle = (value: string, on: boolean) =>
+            props.onValue(on ? spec().options.map((o) => o.value).filter((v) => v === value || selected().includes(v)) : selected().filter((v) => v !== value))
+          return (
+            <FormField label={spec().title} required={spec().required} hint={spec().description} error={props.error}>
+              {(ids) => (
+                <div class="ui-check-group" role="group" aria-labelledby={ids.labelId} aria-describedby={ids.describedBy}>
+                  <For each={spec().options}>
+                    {(option) => <Checkbox label={option.label} checked={selected().includes(option.value)} onChange={(on) => toggle(option.value, on)} />}
+                  </For>
+                </div>
+              )}
+            </FormField>
+          )
+        }}
       </Match>
       <Match when={field().kind === "enum" && (field() as Extract<FieldSpec, { kind: "enum" }>)}>
         {(spec) => (

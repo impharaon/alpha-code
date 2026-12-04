@@ -1,12 +1,13 @@
 // 设计系统的纯逻辑判据(横切契约、快捷键、表格、图表几何、SchemaForm、代码着色与 diff、媒体时间)与
 // 「只有一个 solid-js」。真组件挂载用例在 test-component/design-system.cases.ts(独立进程)。
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { disabledReason, mapStatus, readStatus, settle, STATUSES } from "./contracts"
 import { comboFromEvent, findConflict, shortcutKeys } from "./shortcut"
 import { initialValues, parseFormSchema, submittedValues, validateForm, type FieldSpec } from "./schema-form"
 import { compareCells, nextSort, sortRows, toCsv } from "./rich/table"
-import { barRects, chartColor, donutArcs, linePath, niceScale } from "./rich/chart-geometry"
+import { areaPath, barRects, chartColor, donutArcs, formatValue, linePath, niceScale, valueY } from "./rich/chart-geometry"
 import { parseUnifiedDiff, tokenize } from "./rich/code-tokens"
 import { clampTime, findTimestamps, formatTime, parseTimestamp } from "./rich/media-time"
 import { clampZoom } from "./rich/zoom"
@@ -74,18 +75,39 @@ describe("DataTable 纯逻辑", () => {
 
 describe("图表几何", () => {
   test("刻度取 1/2/2.5/5 × 10^n,上界覆盖最大值", () => {
-    expect(niceScale(87)).toEqual({ max: 100, step: 25, ticks: [0, 25, 50, 75, 100] })
-    expect(niceScale(0).max).toBeGreaterThan(0)
-    expect(niceScale(1234).max).toBeGreaterThanOrEqual(1234)
+    expect(niceScale(0, 87)).toEqual({ min: 0, max: 100, step: 25, ticks: [0, 25, 50, 75, 100] })
+    expect(niceScale(0, 0).max).toBeGreaterThan(0)
+    expect(niceScale(0, 1234).max).toBeGreaterThanOrEqual(1234)
+  })
+  test("小于 1 的量级不被取整成 0(R1:niceScale(0.001) 曾得上界 0)", () => {
+    const scale = niceScale(0, 0.001)
+    expect(scale).toEqual({ min: 0, max: 0.001, step: 0.00025, ticks: [0, 0.00025, 0.0005, 0.00075, 0.001] })
+    expect(formatValue(0.00025)).toBe("0.00025")
+  })
+  test("有负值时范围跨过 0,柱从零基线向下,面积回到零基线(R1:负值曾被夹成 0)", () => {
+    const scale = niceScale(-5, 10)
+    expect(scale.min).toBeLessThanOrEqual(-5)
+    expect(scale.max).toBeGreaterThanOrEqual(10)
+    expect(scale.ticks).toContain(0)
+    const plot = { x: 0, y: 0, width: 300, height: 150 }
+    const zero = valueY(plot, 0, scale.min, scale.max)
+    const [neg, nil, pos] = barRects(plot, [[-5, 0, 10]], scale.min, scale.max)
+    expect(neg!.y).toBe(zero)
+    expect(neg!.height).toBeGreaterThan(0)
+    expect(nil!.height).toBe(0)
+    expect(pos!.y + pos!.height).toBe(zero)
+    expect(pos!.height / neg!.height).toBeCloseTo(2)
+    expect(valueY(plot, -5, scale.min, scale.max)).toBeGreaterThan(zero)
+    expect(areaPath(plot, [-5, 0, 10], scale.min, scale.max)).toContain(`${Math.round(zero * 100) / 100} Z`)
   })
   test("颜色只引用六个图表令牌并循环", () => {
     expect([0, 5, 6].map(chartColor)).toEqual(["var(--a-chart-1)", "var(--a-chart-6)", "var(--a-chart-1)"])
   })
   test("柱高与值成正比;折线点数等于类目数;环形零值无扇区、单项画整环", () => {
     const plot = { x: 0, y: 0, width: 100, height: 100 }
-    const rects = barRects(plot, [[50, 100]], 100)
+    const rects = barRects(plot, [[50, 100]], 0, 100)
     expect(rects.map((r) => r.height)).toEqual([50, 100])
-    expect(linePath(plot, [1, 2, 3], 3).split(" L").length).toBe(3)
+    expect(linePath(plot, [1, 2, 3], 0, 3).split(" L").length).toBe(3)
     const arcs = donutArcs([1, 0, 3], 50, 50, 40, 25)
     expect(arcs.map((a) => a.share)).toEqual([0.25, 0, 0.75])
     expect(arcs[1]!.path).toBe("")
@@ -128,8 +150,36 @@ describe("SchemaForm 纯逻辑", () => {
   })
   test("提交只带有值的字段;不支持的定义直接说明原因", () => {
     expect(submittedValues(fields, { name: "ok", tier: "a", mail: "", on: false })).toEqual({ name: "ok", tier: "a", on: false })
-    expect(parseFormSchema({ type: "object", properties: { list: { type: "array" } } })).toEqual({ ok: false, error: expect.stringContaining("不受支持") })
+    expect(parseFormSchema({ type: "object", properties: { nested: { type: "object" } } })).toEqual({ ok: false, error: expect.stringContaining("不受支持") })
+    expect(parseFormSchema({ type: "object", properties: { list: { type: "array" } } })).toEqual({ ok: false, error: expect.stringContaining("没有给出可选值") })
     expect(parseFormSchema({ type: "array" }).ok).toBe(false)
+  })
+})
+
+describe("SchemaForm 多选(MCP Elicitation 的 type: array)", () => {
+  const parsed = parseFormSchema({
+    type: "object",
+    properties: {
+      labels: { type: "array", title: "标签", items: { type: "string", enum: ["bug", "p0", "frontend"] }, minItems: 1, maxItems: 2, default: ["bug"] },
+      teams: { type: "array", items: { anyOf: [{ const: "fe", title: "前端" }, { const: "be", title: "后端" }] } },
+    },
+    required: ["labels"],
+  })
+  const fields = parsed.ok ? parsed.fields : ([] as FieldSpec[])
+  test("items.enum 与 items.anyOf 都解析成多选;默认值是数组", () => {
+    expect(fields.map((f) => f.kind)).toEqual(["multiselect", "multiselect"])
+    expect((fields[0] as Extract<FieldSpec, { kind: "multiselect" }>).minItems).toBe(1)
+    expect((fields[1] as Extract<FieldSpec, { kind: "multiselect" }>).options).toEqual([{ value: "fe", label: "前端" }, { value: "be", label: "后端" }])
+    expect(initialValues(fields)).toEqual({ labels: ["bug"], teams: [] })
+  })
+  test("必填、最少 / 最多项与列表外的值逐条报;可选多选留空不报、不提交", () => {
+    expect(validateForm(fields, { labels: [], teams: [] })).toEqual({ labels: "必填" })
+    expect(validateForm(fields, { labels: ["bug", "p0", "frontend"] })).toEqual({ labels: "最多选 2 项" })
+    expect(validateForm(fields, { labels: ["nope"] })).toEqual({ labels: "包含列表之外的选项" })
+    expect(validateForm(fields, { labels: ["p0"], teams: [] })).toEqual({})
+    expect(submittedValues(fields, { labels: ["p0", "bug"], teams: [] })).toEqual({ labels: ["p0", "bug"] })
+    const min2 = parseFormSchema({ type: "object", properties: { x: { type: "array", items: { enum: ["a", "b"] }, minItems: 2 } } })
+    expect(validateForm(min2.ok ? min2.fields : [], { x: ["a"] })).toEqual({ x: "至少选 2 项" })
   })
 })
 
@@ -169,6 +219,32 @@ describe("只有一个 solid-js", () => {
     for (const dep of ["@kobalte/core", "@corvu/drawer", "solid-sonner", "@tanstack/solid-virtual"]) {
       const depDir = dirname(require.resolve(`${dep}/package.json`, { paths: [uiMac] }))
       expect(require.resolve("solid-js/package.json", { paths: [depDir] }), dep).toBe(own)
+    }
+  })
+})
+
+describe("V2 运行权限色(#1550 一档一色)", () => {
+  const css = readFileSync(join(import.meta.dir, "tokens.css"), "utf8")
+  const v2 = css.slice(css.indexOf("\n.ui-root {"))
+  const samples = readFileSync(join(import.meta.dir, "../../../../../docs/design/2026-12-04-ux-v2-samples/tokens.css"), "utf8")
+  const blocks = (source: string) =>
+    [...source.matchAll(/\{([^{}]*--a-perm-allow:[^{}]*)\}/g)].map((m) => {
+      const read = (name: string) => m[1].match(new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6})`))?.[1]?.toLowerCase()
+      return {
+        tiers: ["--a-perm-readonly", "--a-perm-ask", "--a-perm-allow", "--a-perm-unsandboxed"].map(read),
+        amber: [read("--a-warning"), read("--a-warning-on-subtle")],
+      }
+    })
+
+  test("浅色、深色、跟随系统三块:四档各一色,「全部批准」不是琥珀色", () => {
+    for (const source of [v2, samples]) {
+      const found = blocks(source)
+      expect(found.length).toBe(source === v2 ? 3 : 2)
+      for (const { tiers, amber } of found) {
+        expect(tiers.every(Boolean)).toBe(true)
+        expect(new Set(tiers).size).toBe(4)
+        for (const color of amber) expect(tiers).not.toContain(color)
+      }
     }
   })
 })

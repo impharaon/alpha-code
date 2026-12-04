@@ -83,7 +83,7 @@
     </div>
 
     <div class="fx-frame" data-shot="shell-chat-busy">
-      <div class="fr" data-mode="chat" data-active="季度经营分析报告" data-title="codepuppy|季度经营分析报告">
+      <div class="fr" data-mode="chat" data-active="季度经营分析报告" data-title="codepuppy|季度经营分析报告" data-problems="2">
         <div class="box">
           <div class="main">
             <div class="tlv">
@@ -130,7 +130,7 @@
     <p class="fx-note">左栏：四类货架 + 已安装列表（真实品牌图标与健康点）；右侧：两列目录，或选中一项后的详情。</p>
 
     <div class="fx-frame" data-shot="shell-hub-directory">
-      <div class="fr" data-mode="hub" data-active="连接器">
+      <div class="fr" data-mode="extensions" data-active="连接器">
         <div class="box">
           <div class="main">
             <div class="page"><div class="page-in fluid">
@@ -164,7 +164,7 @@
     </div>
 
     <div class="fx-frame" data-shot="shell-hub-detail">
-      <div class="fr" data-mode="hub" data-active="GitHub">
+      <div class="fr" data-mode="extensions" data-active="GitHub">
         <div class="box">
           <div class="main">
             <div class="page"><div class="page-in fluid">
@@ -208,7 +208,7 @@
     <p class="fx-note">一句话描述即可创建；识别出的时间、位置与权限直接变成可改的设置行。左栏按状态点与下次运行时间列出全部任务。</p>
 
     <div class="fx-frame" data-shot="shell-automations-new">
-      <div class="fr" data-mode="auto">
+      <div class="fr" data-mode="automations">
         <div class="box">
           <div class="main on-subtle">
             <div class="page"><div class="page-in centered">
@@ -232,7 +232,7 @@
     </div>
 
     <div class="fx-frame" data-shot="shell-automations-detail">
-      <div class="fr" data-mode="auto" data-active="依赖安全巡检">
+      <div class="fr" data-mode="automations" data-active="依赖安全巡检">
         <div class="box">
           <div class="main">
             <div class="page"><div class="page-in fluid">
@@ -319,7 +319,7 @@
     <div class="fx-frame" data-shot="shell-settings-tools">
       <div class="fr" data-mode="settings" data-active="工具权限">
         <div class="box"><div class="main on-subtle"><div class="page"><div class="page-in centered">
-          <div class="page-h"><h1>工具权限</h1><div class="acts"><div class="ui-input ui-input--search" style="width:200px"><i data-i="search" class="s14"></i><span>搜索工具</span></div></div></div>
+          <div class="page-h"><h1>工具权限</h1><div class="acts"><div class="ui-seg" role="radiogroup" aria-label="作用范围"><button class="ui-seg-item" aria-checked="false">全局</button><button class="ui-seg-item" aria-checked="true">当前项目</button></div><div class="ui-input ui-input--search" style="width:200px"><i data-i="search" class="s14"></i><span>搜索工具</span></div></div></div>
           <div class="sg">
             <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="terminal" class="s14"></i></span><div class="l"><div class="t">本地工具</div><div class="s">读写文件、运行命令、搜索 · <span class="num">14</span> 项</div></div><div class="r"><span class="ui-select sm">启用<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
             <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="file-text" class="s14"></i></span><div class="l"><div class="t">文档工具</div><div class="s">Word、Excel、PPT、PDF · <span class="num">9</span> 项</div></div><div class="r"><span class="ui-select sm">询问<i data-i="chevrons-up-down" class="s14 chev"></i></span></div></div>
@@ -383,7 +383,7 @@
                   <p style="margin-top:8px">西南毛利率比华东高 <b class="num">6.8</b> 个百分点，差距主要来自产品结构，而不是定价。</p>
                 </div>
                 <div class="ui-frame">
-                  <div class="ui-frame-bar"><span class="nm"><i data-i="chart" class="s14 muted"></i>各地区毛利率</span><div class="acts"><div class="ui-seg sm" role="radiogroup" style="margin-right:4px"><button class="ui-seg-item" aria-checked="true">按月</button><button class="ui-seg-item" aria-checked="false">按季度</button></div><button class="ui-iconbtn sm" aria-label="复制图片"><i data-i="copy" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="下载"><i data-i="download" class="s14"></i></button></div></div>
+                  <div class="ui-frame-bar"><span class="nm"><i data-i="chart" class="s14 muted"></i>各地区毛利率</span><div class="acts"><div class="ui-seg sm" role="radiogroup" style="margin-right:4px"><button class="ui-seg-item" aria-checked="true">按月</button><button class="ui-seg-item" aria-checked="false">按季度</button></div><button class="ui-iconbtn sm" aria-label="复制图片"><i data-i="copy" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="下载"><i data-i="download" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="展开到右栏预览"><i data-i="maximize" class="s14"></i></button></div></div>
                   <div style="padding:14px 16px 8px;background:var(--a-surface)">
                     <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;margin-bottom:8px">
                       <div class="ui-kpi"><span class="k"><i style="display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;background:var(--a-chart-1)"></i>华东</span><span class="v">38.2%</span><span class="dt down"><i data-i="arrow-down-right" class="s12"></i>1.4</span></div>
@@ -437,8 +437,9 @@
                   </div>
                 </div>
                 <div class="ui-table-wrap">
+                  <div class="ui-table-bar"><span style="font-weight:500">各地区经营数据</span><div class="acts"><button class="ui-btn ui-btn--ghost ui-btn--xs"><i data-i="download" class="s14"></i>导出 CSV</button><button class="ui-iconbtn sm" aria-label="展开到右栏预览"><i data-i="maximize" class="s14"></i></button></div></div>
                   <table class="ui-table dense">
-                    <thead><tr><th>地区</th><th class="n">营收（万元）</th><th class="n">同比</th><th class="n">毛利率</th><th class="n">退款率</th></tr></thead>
+                    <thead><tr><th>地区</th><th class="n sort is-sorted">营收（万元）<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th><th class="n sort">同比<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th><th class="n sort">毛利率<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th><th class="n sort">退款率<span class="si"><i data-i="arrow-up-down" class="s12"></i></span></th></tr></thead>
                     <tbody>
                       <tr><td>华东</td><td class="n">4,836</td><td class="n pos">+15.2%</td><td class="n">38.2%</td><td class="n">2.9%</td></tr>
                       <tr><td>华南</td><td class="n">3,112</td><td class="n pos">+21.7%</td><td class="n">40.6%</td><td class="n">3.1%</td></tr>
@@ -514,14 +515,14 @@
                 <span class="ui-tab" role="tab" data-rtab="review" aria-selected="false"><i data-i="git-compare" class="s14"></i>审查<span class="ui-badge count num">3</span></span>
                 <span class="ui-tab" role="tab" data-rtab="files" aria-selected="false"><i data-i="folder" class="s14"></i>文件</span>
                 <span class="ui-tab" role="tab" data-rtab="terminal" aria-selected="false"><i data-i="terminal" class="s14"></i>终端</span>
-                <span class="ui-tab" role="tab" data-rtab="preview" aria-selected="true"><span data-pv-title style="display:inline-flex;align-items:center;gap:6px;max-width:190px"><svg class="brand s16"><use href="#b-excel"/></svg>季度经营数据.xlsx</span><span class="x" aria-label="关闭预览"><i data-i="x" class="s12"></i></span></span>
+                <span class="ui-tab" role="tab" data-rtab="preview" aria-selected="true"><span data-pv-title style="display:inline-flex;align-items:center;gap:6px;max-width:150px"><svg class="brand s16"><use href="#b-excel"/></svg>季度经营数据.xlsx</span><span class="x" aria-label="关闭预览"><i data-i="x" class="s12"></i></span></span>
               </div>
-              <div class="acts"><button class="ui-iconbtn" aria-label="用默认应用打开"><i data-i="external"></i></button><button class="ui-iconbtn" aria-label="放大右栏"><i data-i="maximize"></i></button></div>
+              <div class="acts"><button class="ui-iconbtn" aria-label="后退"><i data-i="chevron-left"></i></button><button class="ui-iconbtn" aria-label="前进"><i data-i="chevron-right"></i></button><button class="ui-iconbtn" aria-label="放大右栏"><i data-i="maximize"></i></button></div>
             </div>
 
             <!-- Excel -->
             <div class="pv" data-pv-pane="xlsx">
-              <div class="ui-frame-bar"><span class="faint num">3 个工作表 · 12,846 行</span><div class="acts"><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">100%</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button></div></div>
+              <div class="ui-frame-bar"><span class="faint num">3 个工作表 · 12,846 行</span><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">100%</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button></div></div>
               <div class="xl" style="flex:1;min-height:0;display:flex;flex-direction:column">
                 <div class="xl-fx"><b>E3</b><span>=C3/B3</span></div>
                 <div style="flex:1;min-height:0;overflow:hidden;background:var(--a-surface)">
@@ -565,14 +566,14 @@
 
             <!-- Word -->
             <div class="pv" data-pv-pane="docx" hidden>
-              <div class="ui-frame-bar"><span class="faint num">第 1 / 6 页</span><div class="acts"><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">适合宽度</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button></div></div>
+              <div class="ui-frame-bar"><span class="faint num">第 1 / 6 页</span><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">适合宽度</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button></div></div>
               <div class="ui-frame-body pv-scroll">
                 <div class="paper pv-page">
-                  <div style="font-size:11px;color:#71717a;margin-bottom:6px">2026 年 12 月 4 日</div>
+                  <div style="font-size:11px;color:var(--a-paper-ink-3);margin-bottom:6px">2026 年 12 月 4 日</div>
                   <h1 style="margin:0 0 14px;font-size:20px;font-weight:600">第三季度经营分析</h1>
                   <h2 style="margin:0 0 6px;font-size:13px;font-weight:600">一、整体表现</h2>
                   <p style="margin:0 0 10px">第三季度营收 1.24 亿元，同比增长 18.6%；毛利率回升到 41.3%，为近六个季度最高。华东仍是第一大市场，占 39%。</p>
-                  <svg width="100%" height="110" viewBox="0 0 360 110" style="display:block;margin:4px 0 12px"><line x1="30" x2="360" y1="96" y2="96" stroke="#e4e4e7"/><line x1="30" x2="360" y1="56" y2="56" stroke="#f2f2f4"/><line x1="30" x2="360" y1="16" y2="16" stroke="#f2f2f4"/><g fill="#3b6fe0"><rect x="60" y="34" width="38" height="62" rx="3"/><rect x="140" y="28" width="38" height="68" rx="3"/><rect x="220" y="20" width="38" height="76" rx="3"/></g><g fill="#71717a" font-size="9" text-anchor="middle"><text x="79" y="108">7 月</text><text x="159" y="108">8 月</text><text x="239" y="108">9 月</text></g><g fill="#18181b" font-size="9" font-weight="600" text-anchor="middle"><text x="79" y="30">3,862</text><text x="159" y="24">4,105</text><text x="239" y="16">4,433</text></g></svg>
+                  <svg width="100%" height="110" viewBox="0 0 360 110" style="display:block;margin:4px 0 12px"><line x1="30" x2="360" y1="96" y2="96" style="stroke:var(--a-paper-line)"/><line x1="30" x2="360" y1="56" y2="56" style="stroke:var(--a-paper-fill)"/><line x1="30" x2="360" y1="16" y2="16" style="stroke:var(--a-paper-fill)"/><g style="fill:var(--a-paper-accent)"><rect x="60" y="34" width="38" height="62" rx="3"/><rect x="140" y="28" width="38" height="68" rx="3"/><rect x="220" y="20" width="38" height="76" rx="3"/></g><g style="fill:var(--a-paper-ink-3)" font-size="9" text-anchor="middle"><text x="79" y="108">7 月</text><text x="159" y="108">8 月</text><text x="239" y="108">9 月</text></g><g style="fill:var(--a-paper-ink)" font-size="9" font-weight="600" text-anchor="middle"><text x="79" y="30">3,862</text><text x="159" y="24">4,105</text><text x="239" y="16">4,433</text></g></svg>
                   <h2 style="margin:0 0 6px;font-size:13px;font-weight:600">二、地区拆分</h2>
                   <p style="margin:0 0 10px">西南增速最快（+31.8%），毛利率 45.0%，比华东高 6.8 个百分点，差距主要来自高毛利产品线占比更高。</p>
                   <h2 style="margin:0 0 6px;font-size:13px;font-weight:600">三、风险</h2>
@@ -583,38 +584,38 @@
 
             <!-- PPT -->
             <div class="pv" data-pv-pane="pptx" hidden>
-              <div class="ui-frame-bar"><span class="faint num">第 3 / 12 张</span><div class="acts"><button class="ui-iconbtn sm" aria-label="上一张"><i data-i="chevron-left" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="下一张"><i data-i="chevron-right" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="放映"><i data-i="play" class="s14"></i></button></div></div>
+              <div class="ui-frame-bar"><span class="faint num">第 3 / 12 张</span><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="上一张"><i data-i="chevron-left" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="下一张"><i data-i="chevron-right" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="放映"><i data-i="play" class="s14"></i></button></div></div>
               <div class="ui-frame-body pv-scroll" style="display:flex;flex-direction:column;gap:14px">
                 <div class="paper" style="aspect-ratio:16/9;border-radius:6px;padding:26px 30px;display:flex;flex-direction:column">
                   <div style="font-size:20px;font-weight:600;margin-bottom:4px">毛利率：西南领先</div>
-                  <div style="font-size:11px;color:#71717a;margin-bottom:12px">第三季度 · 各地区</div>
-                  <svg viewBox="0 0 400 120" style="flex:1;width:100%"><g fill="#d4d4d8"><rect x="20" y="40" width="64" height="70" rx="3"/><rect x="116" y="31" width="64" height="79" rx="3"/><rect x="212" y="33" width="64" height="77" rx="3"/></g><rect x="308" y="10" width="64" height="100" rx="3" fill="#3b6fe0"/><g fill="#18181b" font-size="10" font-weight="600" text-anchor="middle"><text x="52" y="34">38.2%</text><text x="148" y="25">40.6%</text><text x="244" y="27">39.9%</text><text x="340" y="6" fill="#3b6fe0">45.0%</text></g></svg>
-                  <div style="display:flex;justify-content:space-around;font-size:10px;color:#52525b;margin-top:4px;padding:0 4%"><span>华东</span><span>华南</span><span>华北</span><span>西南</span></div>
+                  <div style="font-size:11px;color:var(--a-paper-ink-3);margin-bottom:12px">第三季度 · 各地区</div>
+                  <svg viewBox="0 0 400 120" style="flex:1;width:100%"><g style="fill:var(--a-paper-fill-2)"><rect x="20" y="40" width="64" height="70" rx="3"/><rect x="116" y="31" width="64" height="79" rx="3"/><rect x="212" y="33" width="64" height="77" rx="3"/></g><rect x="308" y="10" width="64" height="100" rx="3" style="fill:var(--a-paper-accent)"/><g style="fill:var(--a-paper-ink)" font-size="10" font-weight="600" text-anchor="middle"><text x="52" y="34">38.2%</text><text x="148" y="25">40.6%</text><text x="244" y="27">39.9%</text><text x="340" y="6" style="fill:var(--a-paper-accent)">45.0%</text></g></svg>
+                  <div style="display:flex;justify-content:space-around;font-size:10px;color:var(--a-paper-ink-2);margin-top:4px;padding:0 4%"><span>华东</span><span>华南</span><span>华北</span><span>西南</span></div>
                 </div>
                 <div style="display:flex;gap:8px">
-                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px"><i style="display:block;height:3px;width:55%;border-radius:2px;background:#a1a1aa"></i><i style="display:block;flex:1;border-radius:2px;background:#e4e4e7"></i></div>
-                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px"><i style="display:block;height:3px;width:55%;border-radius:2px;background:#a1a1aa"></i><i style="display:block;flex:1;border-radius:2px;background:#e4e4e7"></i></div>
-                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px;box-shadow:0 0 0 2px var(--a-primary)"><i style="display:block;height:3px;width:55%;border-radius:2px;background:#a1a1aa"></i><span style="flex:1;display:flex;align-items:flex-end;gap:3px"><i style="flex:1;height:62%;background:#d4d4d8;border-radius:1px"></i><i style="flex:1;height:70%;background:#d4d4d8;border-radius:1px"></i><i style="flex:1;height:68%;background:#d4d4d8;border-radius:1px"></i><i style="flex:1;height:92%;background:#3b6fe0;border-radius:1px"></i></span></div>
-                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px"><i style="display:block;height:3px;width:55%;border-radius:2px;background:#a1a1aa"></i><i style="display:block;flex:1;border-radius:2px;background:#e4e4e7"></i></div>
-                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px"><i style="display:block;height:3px;width:55%;border-radius:2px;background:#a1a1aa"></i><i style="display:block;flex:1;border-radius:2px;background:#e4e4e7"></i></div>
+                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px"><i style="display:block;height:3px;width:55%;border-radius:2px;background:var(--a-paper-ink-4)"></i><i style="display:block;flex:1;border-radius:2px;background:var(--a-paper-line)"></i></div>
+                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px"><i style="display:block;height:3px;width:55%;border-radius:2px;background:var(--a-paper-ink-4)"></i><i style="display:block;flex:1;border-radius:2px;background:var(--a-paper-line)"></i></div>
+                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px;box-shadow:0 0 0 2px var(--a-primary)"><i style="display:block;height:3px;width:55%;border-radius:2px;background:var(--a-paper-ink-4)"></i><span style="flex:1;display:flex;align-items:flex-end;gap:3px"><i style="flex:1;height:62%;background:var(--a-paper-fill-2);border-radius:1px"></i><i style="flex:1;height:70%;background:var(--a-paper-fill-2);border-radius:1px"></i><i style="flex:1;height:68%;background:var(--a-paper-fill-2);border-radius:1px"></i><i style="flex:1;height:92%;background:var(--a-paper-accent);border-radius:1px"></i></span></div>
+                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px"><i style="display:block;height:3px;width:55%;border-radius:2px;background:var(--a-paper-ink-4)"></i><i style="display:block;flex:1;border-radius:2px;background:var(--a-paper-line)"></i></div>
+                  <div class="paper" style="flex:1;aspect-ratio:16/9;border-radius:3px;padding:6px 7px;display:flex;flex-direction:column;gap:4px"><i style="display:block;height:3px;width:55%;border-radius:2px;background:var(--a-paper-ink-4)"></i><i style="display:block;flex:1;border-radius:2px;background:var(--a-paper-line)"></i></div>
                 </div>
               </div>
             </div>
 
             <!-- 网页(隔离) -->
             <div class="pv" data-pv-pane="html" hidden>
-              <div class="ui-frame-bar"><span class="ui-iso"><i data-i="shield" class="s12"></i>隔离预览</span><span class="faint" style="margin-left:6px">脚本与联网已关闭</span><div class="acts"><button class="ui-iconbtn sm" aria-label="刷新"><i data-i="refresh" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="在浏览器打开"><i data-i="external" class="s14"></i></button></div></div>
+              <div class="ui-frame-bar"><span class="ui-iso"><i data-i="shield" class="s12"></i>隔离预览</span><span class="faint" style="margin-left:6px">脚本与联网已关闭</span><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="刷新"><i data-i="refresh" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="在浏览器打开"><i data-i="external" class="s14"></i></button></div></div>
               <div class="ui-frame-body pv-scroll">
                 <div class="paper" style="border-radius:8px;overflow:hidden">
-                  <div style="display:flex;align-items:center;gap:16px;height:40px;padding:0 18px;border-bottom:1px solid #e4e4e7;font-size:11px;color:#52525b"><b style="color:#18181b;font-size:12px">经营看板</b><span>概览</span><span>地区</span><span>产品线</span></div>
+                  <div style="display:flex;align-items:center;gap:16px;height:40px;padding:0 18px;border-bottom:1px solid var(--a-paper-line);font-size:11px;color:var(--a-paper-ink-2)"><b style="color:var(--a-paper-ink);font-size:12px">经营看板</b><span>概览</span><span>地区</span><span>产品线</span></div>
                   <div style="padding:20px 18px">
                     <div style="font-size:18px;font-weight:600;margin-bottom:12px">第三季度概览</div>
                     <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:14px">
-                      <div style="padding:10px 12px;border-radius:6px;border:1px solid #e4e4e7"><div style="font-size:10px;color:#71717a">营收</div><div style="font-size:16px;font-weight:600">1.24 亿</div></div>
-                      <div style="padding:10px 12px;border-radius:6px;border:1px solid #e4e4e7"><div style="font-size:10px;color:#71717a">毛利率</div><div style="font-size:16px;font-weight:600">41.3%</div></div>
-                      <div style="padding:10px 12px;border-radius:6px;border:1px solid #e4e4e7"><div style="font-size:10px;color:#71717a">退款率</div><div style="font-size:16px;font-weight:600;color:#b91c1c">3.8%</div></div>
+                      <div style="padding:10px 12px;border-radius:6px;border:1px solid var(--a-paper-line)"><div style="font-size:10px;color:var(--a-paper-ink-3)">营收</div><div style="font-size:16px;font-weight:600">1.24 亿</div></div>
+                      <div style="padding:10px 12px;border-radius:6px;border:1px solid var(--a-paper-line)"><div style="font-size:10px;color:var(--a-paper-ink-3)">毛利率</div><div style="font-size:16px;font-weight:600">41.3%</div></div>
+                      <div style="padding:10px 12px;border-radius:6px;border:1px solid var(--a-paper-line)"><div style="font-size:10px;color:var(--a-paper-ink-3)">退款率</div><div style="font-size:16px;font-weight:600;color:var(--a-paper-alert)">3.8%</div></div>
                     </div>
-                    <svg viewBox="0 0 400 90" style="width:100%;display:block"><polyline points="10,70 70,62 130,58 190,50 250,44 310,30 390,22" fill="none" stroke="#0f9f8f" stroke-width="2"/><line x1="10" x2="390" y1="82" y2="82" stroke="#e4e4e7"/></svg>
+                    <svg viewBox="0 0 400 90" style="width:100%;display:block"><polyline points="10,70 70,62 130,58 190,50 250,44 310,30 390,22" fill="none" style="stroke:var(--a-chart-2)" stroke-width="2"/><line x1="10" x2="390" y1="82" y2="82" style="stroke:var(--a-paper-line)"/></svg>
                   </div>
                 </div>
               </div>
@@ -622,13 +623,13 @@
 
             <!-- PDF -->
             <div class="pv" data-pv-pane="pdf" hidden>
-              <div class="ui-frame-bar"><span class="faint num">第 2 / 8 页</span><div class="acts"><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">90%</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="下载"><i data-i="download" class="s14"></i></button></div></div>
+              <div class="ui-frame-bar"><span class="faint num">第 2 / 8 页</span><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">90%</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="下载"><i data-i="download" class="s14"></i></button></div></div>
               <div class="ui-frame-body pv-scroll">
                 <div class="paper pv-page">
-                  <div style="font-size:10px;color:#71717a;display:flex;justify-content:space-between;margin-bottom:12px"><span>竞品周报 · 2026 年第 48 周</span><span>2</span></div>
+                  <div style="font-size:10px;color:var(--a-paper-ink-3);display:flex;justify-content:space-between;margin-bottom:12px"><span>竞品周报 · 2026 年第 48 周</span><span>2</span></div>
                   <h2 style="margin:0 0 8px;font-size:14px;font-weight:600">二、价格与促销</h2>
                   <p style="margin:0 0 10px">本周三家主要对手均有降价动作，平均降幅 6.4%，集中在入门款。其中两家把「以旧换新」补贴从 200 元提高到 300 元。</p>
-                  <table style="width:100%;border-collapse:collapse;font-size:10.5px;margin:6px 0 12px"><tr style="background:#f4f4f5"><th style="text-align:left;padding:5px 6px">品牌</th><th style="text-align:right;padding:5px 6px">入门款</th><th style="text-align:right;padding:5px 6px">变化</th></tr><tr><td style="padding:5px 6px;border-top:1px solid #e4e4e7">品牌甲</td><td style="text-align:right;padding:5px 6px;border-top:1px solid #e4e4e7">1,699 元</td><td style="text-align:right;padding:5px 6px;border-top:1px solid #e4e4e7;color:#b91c1c">−8.1%</td></tr><tr><td style="padding:5px 6px;border-top:1px solid #e4e4e7">品牌乙</td><td style="text-align:right;padding:5px 6px;border-top:1px solid #e4e4e7">1,899 元</td><td style="text-align:right;padding:5px 6px;border-top:1px solid #e4e4e7;color:#b91c1c">−5.0%</td></tr><tr><td style="padding:5px 6px;border-top:1px solid #e4e4e7">品牌丙</td><td style="text-align:right;padding:5px 6px;border-top:1px solid #e4e4e7">1,599 元</td><td style="text-align:right;padding:5px 6px;border-top:1px solid #e4e4e7;color:#b91c1c">−6.2%</td></tr></table>
+                  <table style="width:100%;border-collapse:collapse;font-size:10.5px;margin:6px 0 12px"><tr style="background:var(--a-paper-fill)"><th style="text-align:left;padding:5px 6px">品牌</th><th style="text-align:right;padding:5px 6px">入门款</th><th style="text-align:right;padding:5px 6px">变化</th></tr><tr><td style="padding:5px 6px;border-top:1px solid var(--a-paper-line)">品牌甲</td><td style="text-align:right;padding:5px 6px;border-top:1px solid var(--a-paper-line)">1,699 元</td><td style="text-align:right;padding:5px 6px;border-top:1px solid var(--a-paper-line);color:var(--a-paper-alert)">−8.1%</td></tr><tr><td style="padding:5px 6px;border-top:1px solid var(--a-paper-line)">品牌乙</td><td style="text-align:right;padding:5px 6px;border-top:1px solid var(--a-paper-line)">1,899 元</td><td style="text-align:right;padding:5px 6px;border-top:1px solid var(--a-paper-line);color:var(--a-paper-alert)">−5.0%</td></tr><tr><td style="padding:5px 6px;border-top:1px solid var(--a-paper-line)">品牌丙</td><td style="text-align:right;padding:5px 6px;border-top:1px solid var(--a-paper-line)">1,599 元</td><td style="text-align:right;padding:5px 6px;border-top:1px solid var(--a-paper-line);color:var(--a-paper-alert)">−6.2%</td></tr></table>
                   <h2 style="margin:0 0 8px;font-size:14px;font-weight:600">三、渠道动态</h2>
                   <p style="margin:0">直播渠道占比继续上升，本周达到 34%。建议我们在 12 月中旬前完成两场品牌专场。</p>
                 </div>
@@ -637,7 +638,7 @@
 
             <!-- Markdown -->
             <div class="pv" data-pv-pane="md" hidden>
-              <div class="ui-frame-bar"><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="true">预览</button><button class="ui-seg-item" aria-checked="false">源码</button></div><div class="acts"><button class="ui-iconbtn sm" aria-label="复制"><i data-i="copy" class="s14"></i></button></div></div>
+              <div class="ui-frame-bar"><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="true">预览</button><button class="ui-seg-item" aria-checked="false">源码</button></div><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="复制"><i data-i="copy" class="s14"></i></button></div></div>
               <div class="pv-scroll" style="background:var(--a-surface)">
                 <div class="msg-ai" style="font-size:var(--a-text-base)">
                   <h3 style="margin-top:0">0.3.1 · 2026-12-04</h3>
@@ -652,9 +653,9 @@
 
             <!-- 图片 -->
             <div class="pv" data-pv-pane="img" hidden>
-              <div class="ui-frame-bar"><span class="faint num">1600 × 900 · 96 KB</span><div class="acts"><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">35%</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="复制图片"><i data-i="copy" class="s14"></i></button></div></div>
+              <div class="ui-frame-bar"><span class="faint num">1600 × 900 · 96 KB</span><div class="acts"><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button><span style="width:1px;height:16px;background:var(--a-border);margin:0 4px"></span><button class="ui-iconbtn sm" aria-label="缩小"><i data-i="zoom-out" class="s14"></i></button><span class="zoom">35%</span><button class="ui-iconbtn sm" aria-label="放大"><i data-i="zoom-in" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="复制图片"><i data-i="copy" class="s14"></i></button></div></div>
               <div class="checker" style="flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:24px">
-                <svg viewBox="0 0 320 180" style="width:100%;max-width:460px;background:#fff;border-radius:4px;box-shadow:0 1px 3px rgba(0,0,0,.18)"><text x="16" y="24" font-size="11" font-weight="600" fill="#18181b">各地区毛利率 · 第三季度</text><line x1="16" x2="304" y1="150" y2="150" stroke="#e4e4e7"/><g><rect x="36" y="74" width="44" height="76" rx="3" fill="#3b6fe0"/><rect x="104" y="69" width="44" height="81" rx="3" fill="#0f9f8f"/><rect x="172" y="70" width="44" height="80" rx="3" fill="#e19a2c"/><rect x="240" y="60" width="44" height="90" rx="3" fill="#dc6450"/></g><g fill="#52525b" font-size="9" text-anchor="middle"><text x="58" y="164">华东</text><text x="126" y="164">华南</text><text x="194" y="164">华北</text><text x="262" y="164">西南</text></g><g fill="#18181b" font-size="9" font-weight="600" text-anchor="middle"><text x="58" y="68">38.2%</text><text x="126" y="63">40.6%</text><text x="194" y="64">39.9%</text><text x="262" y="54">45.0%</text></g></svg>
+                <svg viewBox="0 0 320 180" style="width:100%;max-width:460px;background:var(--a-paper-bg);border-radius:4px;box-shadow:var(--a-paper-shadow)"><text x="16" y="24" font-size="11" font-weight="600" style="fill:var(--a-paper-ink)">各地区毛利率 · 第三季度</text><line x1="16" x2="304" y1="150" y2="150" style="stroke:var(--a-paper-line)"/><g><rect x="36" y="74" width="44" height="76" rx="3" style="fill:var(--a-paper-accent)"/><rect x="104" y="69" width="44" height="81" rx="3" style="fill:var(--a-chart-2)"/><rect x="172" y="70" width="44" height="80" rx="3" style="fill:var(--a-chart-3)"/><rect x="240" y="60" width="44" height="90" rx="3" style="fill:var(--a-chart-4)"/></g><g style="fill:var(--a-paper-ink-2)" font-size="9" text-anchor="middle"><text x="58" y="164">华东</text><text x="126" y="164">华南</text><text x="194" y="164">华北</text><text x="262" y="164">西南</text></g><g style="fill:var(--a-paper-ink)" font-size="9" font-weight="600" text-anchor="middle"><text x="58" y="68">38.2%</text><text x="126" y="63">40.6%</text><text x="194" y="64">39.9%</text><text x="262" y="54">45.0%</text></g></svg>
               </div>
             </div>
 
@@ -664,7 +665,7 @@
                 <div class="ui-media">
                   <div style="aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;position:relative">
                     <div style="position:absolute;left:18px;top:16px;font-size:12px;opacity:.75">经营复盘会 · 12 月 2 日</div>
-                    <span style="width:52px;height:52px;border-radius:50%;background:rgba(255,255,255,.16);display:inline-flex;align-items:center;justify-content:center"><i data-i="play" class="s20"></i></span>
+                    <span style="width:52px;height:52px;border-radius:50%;background:var(--a-media-track);display:inline-flex;align-items:center;justify-content:center"><i data-i="play" class="s20"></i></span>
                   </div>
                   <div class="ui-media-ctl"><button aria-label="播放"><i data-i="play" class="s14"></i></button><span>03:24 / 12:08</span><div class="track"><i style="width:28%"></i><u style="left:28%"></u><u style="left:65%"></u><b style="left:28%"></b></div><button aria-label="音量"><i data-i="volume" class="s14"></i></button><button aria-label="全屏"><i data-i="maximize" class="s14"></i></button></div>
                 </div>
@@ -679,12 +680,12 @@
 
             <!-- 「文件」页签:本次产出 + 云端产物 -->
             <div class="pv" data-pv-pane="files" hidden>
-              <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--a-border-faint)"><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="false">全部文件</button><button class="ui-seg-item" aria-checked="true">本次产出 <span class="cnt num">6</span></button></div><span class="grow"></span><button class="ui-iconbtn sm" aria-label="在访达中显示"><i data-i="folder-open" class="s14"></i></button></div>
+              <div style="display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--a-border-faint)"><span class="ui-select sm">当前对话<i data-i="chevrons-up-down" class="s14 chev"></i></span><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="false">全部文件</button><button class="ui-seg-item" aria-checked="true">本次产出 <span class="cnt num">6</span></button></div><span class="grow"></span><span class="faint num" style="font-size:12px">项目产出 21.8 MB</span><button class="ui-iconbtn sm" aria-label="在访达中显示"><i data-i="folder-open" class="s14"></i></button></div>
               <div style="flex:1;min-height:0;overflow:hidden;background:var(--a-surface)">
                 <table class="ui-table dense">
                   <thead><tr><th>名称</th><th class="n" style="width:72px">大小</th><th style="width:150px">状态</th></tr></thead>
                   <tbody>
-                    <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-b="word" class="s16"></i>季度经营分析.docx</span></td><td class="n dim">248 KB</td><td class="dim">刚刚</td></tr>
+                    <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-b="word" class="s16"></i>季度经营分析.docx</span></td><td class="n dim">248 KB</td><td><span style="display:flex;align-items:center;gap:2px"><span class="dim">刚刚</span><span class="grow"></span><button class="ui-iconbtn sm" aria-label="快速查看"><i data-i="eye" class="s14"></i></button><button class="ui-iconbtn sm" aria-label="保存到…"><i data-i="download" class="s14"></i></button></span></td></tr>
                     <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-i="image" class="s16 muted"></i>地区毛利率.png</span></td><td class="n dim">96 KB</td><td class="dim">3 分钟前</td></tr>
                     <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-i="file-code" class="s16 muted"></i>analyze.py</span></td><td class="n dim">4 KB</td><td class="dim">5 分钟前</td></tr>
                     <tr><td><span style="display:inline-flex;align-items:center;gap:8px"><i data-b="pdf" class="s16"></i>竞品周报-W48.pdf<i data-i="cloud" class="s12 faint"></i></span></td><td class="n dim">3.4 MB</td><td><span style="display:flex;align-items:center;gap:8px"><span class="ui-meter-bar" style="width:64px"><i style="width:62%"></i></span><span class="num faint" style="font-size:12px">62%</span><button class="ui-iconbtn sm" aria-label="取消下载"><i data-i="x" class="s14"></i></button></span></td></tr>
@@ -773,14 +774,14 @@
             <div style="display:flex;align-items:center;gap:16px;padding:16px">
               <div class="ui-kpi"><span class="k">余额</span><span class="v" style="font-size:var(--a-text-2xl)">¥1,284.50</span></div>
               <span class="grow"></span>
-              <button class="ui-btn ui-btn--ghost ui-btn--sm">自动充值</button><button class="ui-btn ui-btn--primary ui-btn--sm"><i data-i="plus" class="s14"></i>充值</button>
+              <button class="ui-btn ui-btn--primary ui-btn--sm"><i data-i="plus" class="s14"></i>充值</button>
             </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:24px;padding:14px 16px 16px;box-shadow:inset 0 1px 0 var(--a-border-faint)">
               <div class="ui-meter"><div class="ui-meter-h"><b>5 小时额度</b><span class="v">62%<small> · 16:40 重置</small></span></div><div class="ui-meter-bar"><i style="width:62%"></i></div></div>
               <div class="ui-meter"><div class="ui-meter-h"><b>7 天额度</b><span class="v">38%<small> · 12 月 8 日重置</small></span></div><div class="ui-meter-bar"><i style="width:38%"></i></div></div>
             </div>
           </div>
-          <div class="sg-title">每日花费<div class="acts"><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="true">7 天</button><button class="ui-seg-item" aria-checked="false">30 天</button></div></div></div>
+          <div class="sg-title">最近 7 日用量与花费</div>
           <div class="sg" style="padding:14px 16px 6px">
             <div class="ui-legend" style="margin-bottom:4px"><span><i style="background:var(--a-chart-1)"></i>Claude Opus 5.5</span><span><i style="background:var(--a-chart-2)"></i>Claude Sonnet 5.5</span><span><i style="background:var(--a-chart-3)"></i>云端任务</span><span class="grow"></span><span>合计 <b class="num" style="color:var(--a-text)">¥65.80</b></span></div>
             <div data-chart="area" data-stack="1" data-w="688" data-h="150" data-max="20" data-hi="6" data-labels='["11-28","11-29","11-30","12-01","12-02","12-03","今天"]' data-series='[{"c":1,"v":[6.2,4.1,1.8,7.4,8.9,6.6,5.1]},{"c":2,"v":[2.1,1.6,0.9,2.8,3.3,2.4,1.7]},{"c":3,"v":[1.2,0,0,6.4,0,2.2,1.1]}]'></div>
@@ -885,43 +886,44 @@
     </div>
 
     <div class="fx-frame" data-shot="settings-memory">
-      <div class="fr" data-mode="settings" data-active="长期记忆">
+      <div class="fr" data-mode="settings" data-active="存储与记忆">
         <div class="box"><div class="main on-subtle"><div class="page"><div class="page-in centered">
-          <div class="page-h"><h1>长期记忆</h1><div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--sm"><i data-i="folder-open" class="s14"></i>打开记忆文件夹</button></div></div>
-          <div class="sg">
-            <div class="sr-row"><div class="l"><div class="t">在对话中使用记忆</div></div><div class="r"><span class="ui-switch" role="switch" aria-checked="true"></span></div></div>
-            <div class="sr-row"><div class="l"><div class="t">每次最多带入</div></div><div class="r"><div class="ui-stepper"><button aria-label="减少"><i data-i="minus" class="s14"></i></button><span class="v">5<span class="unit">条</span></span><button aria-label="增加"><i data-i="plus" class="s14"></i></button></div></div></div>
-          </div>
-          <div class="ui-notice info" style="margin-top:16px"><i data-i="notebook" class="s16"></i><div class="tx">有 2 条来自对话的新记忆等你确认</div><div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--sm">查看</button></div></div>
-          <div class="sg-title">记忆<div class="acts"><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="true">全部 <span class="cnt num">12</span></button><button class="ui-seg-item" aria-checked="false">当前项目 <span class="cnt num">5</span></button></div></div></div>
-          <div class="sg">
-            <div class="sr-row"><div class="l"><div class="t">提交信息用中文，标题不超过 50 个字</div><div class="s">codepuppy · 11-28 · 今天用过</div></div><div class="r"><button class="ui-iconbtn" aria-label="更多"><i data-i="more"></i></button></div></div>
-            <div class="sr-row" style="background:var(--a-overlay-hover)"><div class="l"><div class="t">金额统一用人民币，保留两位小数</div><div class="s">所有项目 · 11-20 · 今天用过</div></div><div class="r"><button class="ui-iconbtn" aria-label="编辑"><i data-i="pencil" class="s14"></i></button><button class="ui-iconbtn" aria-label="删除"><i data-i="trash" class="s14"></i></button></div></div>
-            <div class="sr-row"><div class="l"><div class="t">发布前先跑完整检查脚本</div><div class="s">codepuppy · 11-15</div></div><div class="r"><button class="ui-iconbtn" aria-label="更多"><i data-i="more"></i></button></div></div>
-            <div class="sr-row"><div class="l"><div class="t">周报发到产品频道，周五 18:00 前</div><div class="s">所有项目 · 11-03</div></div><div class="r"><button class="ui-iconbtn" aria-label="更多"><i data-i="more"></i></button></div></div>
-            <div class="sr-row"><div class="l"><div class="t">数据分析默认用 Python，不用表格公式</div><div class="s">所有项目 · 10-30</div></div><div class="r"><button class="ui-iconbtn" aria-label="更多"><i data-i="more"></i></button></div></div>
-          </div>
-        </div></div></div></div>
-      </div>
-    </div>
-
-    <div class="fx-frame" data-shot="settings-storage">
-      <div class="fr" data-mode="settings" data-active="存储与本地组件">
-        <div class="box"><div class="main on-subtle"><div class="page"><div class="page-in centered">
-          <div class="page-h"><h1>存储与本地组件</h1></div>
+          <div class="page-h"><h1>存储与记忆</h1><div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--sm"><i data-i="folder-open" class="s14"></i>打开记忆文件夹</button></div></div>
           <div class="sg-title">本机存储<span class="acts num">8.4 GB</span></div>
           <div class="sg">
             <div style="padding:16px 16px 14px">
               <div class="ui-meter-bar stack" style="height:10px"><i class="c1" style="width:46%"></i><i class="c2" style="width:31%"></i><i class="c3" style="width:14%"></i><i class="c5" style="width:9%"></i></div>
               <div class="ui-legend" style="margin-top:10px;display:grid;grid-template-columns:repeat(4,1fr)"><span><i style="background:var(--a-chart-1)"></i>会话记录 <b class="num">3.9 GB</b></span><span><i style="background:var(--a-chart-2)"></i>扩展与组件 <b class="num">2.6 GB</b></span><span><i style="background:var(--a-chart-3)"></i>缓存 <b class="num">1.2 GB</b></span><span><i style="background:var(--a-chart-5)"></i>备份 <b class="num">0.7 GB</b></span></div>
             </div>
-            <div class="sr-row"><div class="l"><div class="t">可回收的缓存</div><div class="s num">3,204 个项目 · 已安装的扩展不受影响</div></div><div class="r"><span class="ui-status success"><i class="d"></i>检查完成</span><button class="ui-btn ui-btn--secondary ui-btn--sm">立即回收</button></div></div>
+            <div class="sr-row"><div class="l"><div class="t">可回收的缓存</div><div class="s num">3,204 个项目 · 已安装的扩展不受影响</div></div><div class="r"><button class="ui-btn ui-btn--ghost ui-btn--sm"><i data-i="refresh" class="s14"></i>重新检查</button><button class="ui-btn ui-btn--secondary ui-btn--sm">立即回收</button></div></div>
           </div>
+          <div class="sg-title">长期记忆</div>
+          <div class="sg">
+            <div class="sr-row"><div class="l"><div class="t">在对话中使用记忆</div></div><div class="r"><span class="ui-switch" role="switch" aria-checked="true"></span></div></div>
+            <div class="sr-row"><div class="l"><div class="t">每次最多带入</div></div><div class="r"><div class="ui-stepper"><button aria-label="减少"><i data-i="minus" class="s14"></i></button><span class="v">5<span class="unit">条</span></span><button aria-label="增加"><i data-i="plus" class="s14"></i></button></div></div></div>
+          </div>
+          <div class="ui-notice info" style="margin-top:16px"><i data-i="notebook" class="s16"></i><div class="tx">有 2 条来自对话的新记忆等你确认</div><div class="acts"><button class="ui-btn ui-btn--secondary ui-btn--sm">查看</button></div></div>
+          <div class="sg-title">记忆条目<div class="acts"><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="true">全部 <span class="cnt num">12</span></button><button class="ui-seg-item" aria-checked="false">当前项目 <span class="cnt num">5</span></button></div></div></div>
+          <div class="sg">
+            <div class="sr-row"><div class="l"><div class="t">提交信息用中文，标题不超过 50 个字</div><div class="s">codepuppy · 11-28 · 今天用过</div></div><div class="r"><button class="ui-iconbtn" aria-label="更多"><i data-i="more"></i></button></div></div>
+            <div class="sr-row" style="background:var(--a-overlay-hover)"><div class="l"><div class="t">金额统一用人民币，保留两位小数</div><div class="s">所有项目 · 11-20 · 今天用过</div></div><div class="r"><button class="ui-iconbtn" aria-label="编辑"><i data-i="pencil" class="s14"></i></button><button class="ui-iconbtn" aria-label="删除"><i data-i="trash" class="s14"></i></button></div></div>
+            <div class="sr-row"><div class="l"><div class="t">发布前先跑完整检查脚本</div><div class="s">codepuppy · 11-15</div></div><div class="r"><button class="ui-iconbtn" aria-label="更多"><i data-i="more"></i></button></div></div>
+            <div class="sr-row"><div class="l"><div class="t">周报发到产品频道，周五 18:00 前</div><div class="s">所有项目 · 11-03</div></div><div class="r"><button class="ui-iconbtn" aria-label="更多"><i data-i="more"></i></button></div></div>
+                      </div>
+        </div></div></div></div>
+      </div>
+    </div>
+
+    <div class="fx-frame" data-shot="settings-storage">
+      <div class="fr" data-mode="settings" data-active="运行环境">
+        <div class="box"><div class="main on-subtle"><div class="page"><div class="page-in centered">
+          <div class="page-h"><h1>运行环境</h1></div>
           <div class="sg-title">本地组件</div>
           <div class="sg">
             <div class="sr-row"><span class="ui-logo sm"><i data-b="libreoffice" class="s16"></i></span><div class="l"><div class="t">文档转换</div><div class="s num">LibreOffice 7.6.2 · 412 MB</div></div><div class="r"><span class="ui-status success"><i class="d"></i>已就绪</span></div></div>
             <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="mic" class="s14"></i></span><div class="l"><div class="t">语音输入</div><div class="s num">SenseVoice · 230 MB</div></div><div class="r"><button class="ui-btn ui-btn--secondary ui-btn--sm"><i data-i="download" class="s14"></i>下载</button></div></div>
             <div class="sr-row"><span class="ui-logo sm quiet"><i data-i="square-terminal" class="s14"></i></span><div class="l"><div class="t">命令行工具</div><div class="s num">codepuppy 0.3.0 → 0.3.1</div></div><div class="r"><span class="ui-status warning"><i class="d"></i>可更新</span><button class="ui-btn ui-btn--secondary ui-btn--sm">更新</button></div></div>
+<div class="sr-row"><span class="ui-logo sm quiet"><i data-i="server" class="s14"></i></span><div class="l"><div class="t">Windows 子系统（WSL）</div><div class="s">仅在 Windows 上可用</div></div><div class="r"><span class="ui-badge outline">这台电脑不适用</span></div></div>
           </div>
           <div class="sg-title">版本</div>
           <div class="sg">
@@ -966,14 +968,14 @@
               <div class="ui-cmdk-i"><i data-i="message" class="s16"></i><span>统计 11 月的模型<mark>用量</mark></span><span class="sub">codepuppy</span><span class="end">3 天前</span></div>
               <div class="ui-cmdk-i"><i data-i="message" class="s16"></i><span>云端任务<mark>用量</mark>突增排查</span><span class="sub">alpha-platform</span><span class="end">11-26</span></div>
               <div class="ui-cmdk-g">项目文件</div>
-              <div class="ui-cmdk-i"><i data-b="excel" class="s16"></i><span><mark>用量</mark>月报-2026-11.xlsx</span><span class="sub">codepuppy/reports</span><span class="end"><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">⏎</span></span>在右栏预览</span></div>
+              <div class="ui-cmdk-i"><i data-b="excel" class="s16"></i><span><mark>用量</mark>月报-2026-11.xlsx</span><span class="sub">codepuppy/reports</span><span class="end">在右栏预览</span></div>
               <div class="ui-cmdk-g">扩展</div>
               <div class="ui-cmdk-i"><span class="ui-monogram">用</span><span><mark>用量</mark>分析师</span><span class="sub">你创建的助手</span><span class="end">助手</span></div>
               <div class="ui-cmdk-g">快捷操作</div>
               <div class="ui-cmdk-i"><i data-i="wallet" class="s16"></i><span>查看本月账单</span><span class="end"></span></div>
               <div class="ui-cmdk-i"><i data-i="download" class="s16"></i><span>导出<mark>用量</mark>明细</span><span class="end"></span></div>
             </div>
-            <div class="ui-cmdk-f"><span><span class="ui-kbds"><span class="ui-kbd">↑</span><span class="ui-kbd">↓</span></span>选择</span><span><span class="ui-kbd">⏎</span>打开</span><span><span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">⏎</span></span>在右栏预览</span><span style="margin-left:auto"><span class="ui-kbd">esc</span>关闭</span></div>
+            <div class="ui-cmdk-f"><span><span class="ui-kbds"><span class="ui-kbd">↑</span><span class="ui-kbd">↓</span></span>选择</span><span><span class="ui-kbd">⏎</span>打开</span><span style="margin-left:auto"><span class="ui-kbd">esc</span>关闭</span></div>
           </div>
         </div>
       </div>

@@ -187,20 +187,18 @@
     <h2>横切契约 <small>StatusIndicator · AsyncBoundary · DisabledReason</small></h2>
     <div class="gx-grid">
       <div class="gx-unit wide" id="status-indicator">
-        <div class="gx-unit-h"><span class="gx-no">A</span><h3>StatusIndicator · 唯一状态词表</h3><span class="gx-api">&lt;StatusIndicator state="running" /&gt;</span></div>
+        <div class="gx-unit-h"><span class="gx-no">A</span><h3>StatusIndicator · 7 个显示状态</h3><span class="gx-api">&lt;StatusIndicator state="running" /&gt;</span></div>
         <div class="ui-table-wrap sv-tbl">
           <table class="ui-table dense">
             <thead><tr><th>状态</th><th>药丸</th><th>云端任务</th><th>后台任务</th><th>工具调用</th><th>自动化</th><th>引擎</th></tr></thead>
             <tbody>
-              <tr><td><span class="ui-status idle"><i class="d"></i><span class="lbl">未开始</span></span></td><td><span class="ui-status pill idle"><i class="d"></i>未开始</span></td><td class="dim">草稿</td><td class="dim">—</td><td class="dim">—</td><td>已停用</td><td class="dim">—</td></tr>
-              <tr><td><span class="ui-status queued"><i class="d"></i><span class="lbl">排队中</span></span></td><td><span class="ui-status pill queued"><i class="d"></i>排队中</span></td><td>已提交</td><td>等待开始</td><td class="dim">—</td><td>等待下次</td><td class="dim">—</td></tr>
-              <tr><td><span class="ui-status running"><i class="d"></i><span class="lbl">运行中</span></span></td><td><span class="ui-status pill running"><i class="d"></i>运行中</span></td><td>执行中</td><td>下载中</td><td>执行中</td><td>运行中</td><td>启动中</td></tr>
-              <tr><td><span class="ui-status waiting"><i class="d"></i><span class="lbl">等你处理</span></span></td><td><span class="ui-status pill waiting"><i class="d"></i>等你处理</span></td><td>需要确认</td><td>需要填写</td><td>等待批准</td><td>—</td><td>需要登录</td></tr>
-              <tr><td><span class="ui-status success"><i class="d"></i><span class="lbl">已完成</span></span></td><td><span class="ui-status pill success"><i class="d"></i>已完成</span></td><td>已完成</td><td>已完成</td><td>成功</td><td>上次成功</td><td>正常</td></tr>
-              <tr><td><span class="ui-status warning"><i class="d"></i><span class="lbl">有提醒</span></span></td><td><span class="ui-status pill warning"><i class="d"></i>有提醒</span></td><td>部分完成</td><td>—</td><td>已拦截</td><td>超时</td><td>可恢复</td></tr>
-              <tr><td><span class="ui-status error"><i class="d"></i><span class="lbl">失败</span></span></td><td><span class="ui-status pill error"><i class="d"></i>失败</span></td><td>失败</td><td>失败</td><td>失败</td><td>失败</td><td>无法启动</td></tr>
-              <tr><td><span class="ui-status paused"><i class="d"></i><span class="lbl">已暂停</span></span></td><td><span class="ui-status pill paused"><i class="d"></i>已暂停</span></td><td>—</td><td>—</td><td>—</td><td>已暂停</td><td>—</td></tr>
-              <tr><td><span class="ui-status cancelled"><i class="d"></i><span class="lbl">已取消</span></span></td><td><span class="ui-status pill cancelled"><i class="d"></i>已取消</span></td><td>已取消</td><td>已取消</td><td>已取消</td><td>已跳过</td><td>—</td></tr>
+              <tr><td><span class="ui-status idle"><i class="d"></i><span class="lbl">未开始</span></span> <code class="faint" style="font-size:11px">idle</code></td><td><span class="ui-status pill idle"><i class="d"></i>未开始</span></td><td>草稿</td><td class="dim">—</td><td class="dim">—</td><td>已停用 · 已暂停</td><td>未启动</td></tr>
+              <tr><td><span class="ui-status pending"><i class="d"></i><span class="lbl">等待中</span></span> <code class="faint" style="font-size:11px">pending</code></td><td><span class="ui-status pill pending"><i class="d"></i>等待中</span></td><td>排队中 · 需要确认</td><td>等待开始 · 需要填写</td><td>等你批准</td><td>等待下次</td><td>需要登录</td></tr>
+              <tr><td><span class="ui-status running"><i class="d"></i><span class="lbl">运行中</span></span> <code class="faint" style="font-size:11px">running</code></td><td><span class="ui-status pill running"><i class="d"></i>运行中</span></td><td>执行中</td><td>下载中</td><td>执行中</td><td>运行中</td><td>启动中</td></tr>
+              <tr><td><span class="ui-status success"><i class="d"></i><span class="lbl">已完成</span></span> <code class="faint" style="font-size:11px">success</code></td><td><span class="ui-status pill success"><i class="d"></i>已完成</span></td><td>已完成</td><td>已完成</td><td>成功</td><td>上次成功</td><td>正常</td></tr>
+              <tr><td><span class="ui-status warning"><i class="d"></i><span class="lbl">有提醒</span></span> <code class="faint" style="font-size:11px">warning</code></td><td><span class="ui-status pill warning"><i class="d"></i>有提醒</span></td><td>部分完成</td><td class="dim">—</td><td>已拦截</td><td>超时</td><td>可恢复</td></tr>
+              <tr><td><span class="ui-status error"><i class="d"></i><span class="lbl">失败</span></span> <code class="faint" style="font-size:11px">error</code></td><td><span class="ui-status pill error"><i class="d"></i>失败</span></td><td>失败</td><td>失败</td><td>失败</td><td>失败</td><td>无法启动</td></tr>
+              <tr><td><span class="ui-status cancelled"><i class="d"></i><span class="lbl">已取消</span></span> <code class="faint" style="font-size:11px">cancelled</code></td><td><span class="ui-status pill cancelled"><i class="d"></i>已取消</span></td><td>已取消</td><td>已取消</td><td>已取消</td><td>已跳过</td><td class="dim">—</td></tr>
             </tbody>
           </table>
         </div>
@@ -209,10 +207,10 @@
       <div class="gx-unit wide" id="async-boundary">
         <div class="gx-unit-h"><span class="gx-no">B</span><h3>AsyncBoundary · 四态</h3><span class="gx-api">&lt;AsyncBoundary resource fallback empty error /&gt;</span></div>
         <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px">
-          <div class="gx-cell" style="align-items:stretch"><div class="ui-async" style="height:140px"></div><span class="gx-cap">① 0–300 ms：不画任何占位</span></div>
-          <div class="gx-cell" style="align-items:stretch"><div class="ui-async" style="height:140px;display:grid;gap:10px;align-content:start"><span class="ui-skel" style="width:60%;height:12px"></span><span class="ui-skel" style="width:90%;height:10px"></span><span class="ui-skel" style="width:80%;height:10px"></span><span class="ui-skel" style="width:40%;height:10px"></span></div><span class="gx-cap">② 超过 300 ms：骨架</span></div>
-          <div class="gx-cell" style="align-items:stretch"><div class="ui-async" style="height:140px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px"><span class="ui-status error"><i class="d"></i>读取失败</span><button class="ui-btn ui-btn--secondary ui-btn--sm"><i data-i="refresh" class="s14"></i>重试</button></div><span class="gx-cap">③ 失败可重试</span></div>
-          <div class="gx-cell" style="align-items:stretch"><div class="ui-async" style="height:140px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px"><span class="ui-empty" style="padding:0;gap:6px"><span class="art" style="width:36px;height:36px;margin:0"><i data-i="clock" class="s18"></i></span><h4 style="font-size:13px">还没有任务</h4></span><button class="ui-btn ui-btn--secondary ui-btn--sm"><i data-i="plus" class="s14"></i>新建</button></div><span class="gx-cap">④ 空</span></div>
+          <div class="gx-cell" style="align-items:stretch"><div class="ui-async" style="height:140px;display:grid;grid-template-rows:1fr 1fr;padding:0;overflow:hidden"><div style="display:flex;align-items:center;justify-content:center;font-size:11px" class="faint">300 毫秒内：保持原样</div><div style="display:grid;gap:8px;align-content:center;padding:0 14px;border-top:1px dashed var(--a-border)"><span class="ui-skel" style="width:60%;height:10px"></span><span class="ui-skel" style="width:90%;height:8px"></span></div></div><span class="gx-cap">① loading：先静默，超过 300 毫秒出骨架</span></div>
+          <div class="gx-cell" style="align-items:stretch"><div class="ui-async" style="height:140px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px"><span class="ui-empty" style="padding:0;gap:6px"><span class="art" style="width:32px;height:32px;margin:0"><i data-i="clock" class="s16"></i></span><h4 style="font-size:13px">还没有自动化</h4></span><button class="ui-btn ui-btn--secondary ui-btn--xs"><i data-i="plus" class="s14"></i>新建</button></div><span class="gx-cap">② empty：一句话 + 一个动作</span></div>
+          <div class="gx-cell" style="align-items:stretch"><div class="ui-async" style="height:140px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px"><span class="ui-status error"><i class="d"></i>读取失败</span><button class="ui-btn ui-btn--secondary ui-btn--xs"><i data-i="refresh" class="s14"></i>重试</button></div><span class="gx-cap">③ error：原因 + 重试</span></div>
+          <div class="gx-cell" style="align-items:stretch"><div class="ui-async" style="height:140px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;justify-content:center"><div style="display:flex;align-items:center;gap:8px"><span class="ui-status success only"><i class="d"></i></span><b style="font-size:13px">每日站会摘要</b><span class="faint num" style="margin-left:auto;font-size:12px">明天 09:00</span></div><div style="display:flex;align-items:center;gap:8px"><span class="ui-status running only"><i class="d"></i></span><b style="font-size:13px">依赖安全巡检</b><span class="faint num" style="margin-left:auto;font-size:12px">02:14</span></div><div style="display:flex;align-items:center;gap:8px"><span class="ui-status idle only"><i class="d"></i></span><b style="font-size:13px">清理临时分支</b><span class="faint" style="margin-left:auto;font-size:12px">已暂停</span></div></div><span class="gx-cap">④ ready：真实内容</span></div>
         </div>
       </div>
 
@@ -415,7 +413,7 @@
             <span class="gx-cap">Popover · 点击打开，可交互</span>
             <div class="ui-popover static" style="width:auto">
               <h4>上下文用量</h4>
-              <div class="ui-meter"><div class="ui-meter-bar stack"><i class="c1" style="width:18%"></i><i class="c2" style="width:9%"></i><i class="c3" style="width:34%"></i></div><div class="ui-meter-f"><span class="num">122k / 200k</span><span class="num">61%</span></div></div>
+              <div class="ui-meter"><div class="ui-meter-bar stack"><i class="c1" style="width:18%"></i><i class="c2" style="width:9%"></i><i class="c3" style="width:34%"></i></div><div class="ui-meter-f"><span class="num">12.2 万 / 20 万</span><span class="num">61%</span></div></div>
               <div style="display:flex;gap:6px;margin-top:10px"><button class="ui-btn ui-btn--secondary ui-btn--xs">压缩上下文</button></div>
             </div>
           </div>
@@ -497,7 +495,7 @@
       <div class="gx-unit" id="u-dropzone">
         <div class="gx-unit-h"><span class="gx-no">14</span><h3>DropZone</h3><span class="gx-api">拖入文件 / 文件夹</span></div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-          <div class="gx-cell" style="align-items:stretch"><div class="ui-dropzone"><i data-i="upload"></i><div>拖入文件，或 <u style="color:var(--a-text);cursor:pointer">选择文件</u></div><div class="faint num" style="font-size:12px">单个文件最大 50 MB</div></div><span class="gx-cap">静止</span></div>
+          <div class="gx-cell" style="align-items:stretch"><div class="ui-dropzone"><i data-i="upload"></i><div>拖入文件，或 <u style="color:var(--a-text);cursor:pointer">选择文件</u></div></div><span class="gx-cap">静止</span></div>
           <div class="gx-cell" style="align-items:stretch"><div class="ui-dropzone is-over"><i data-i="file-sheet" style="color:var(--a-text)"></i><div style="font-weight:500">松开即添加 <span class="num">3</span> 个文件</div><div class="faint num" style="font-size:12px">共 6.8 MB</div></div><span class="gx-cap">拖入中</span></div>
         </div>
       </div>
@@ -514,19 +512,19 @@
         <div class="gx-unit-h"><span class="gx-no">15</span><h3>AppShell</h3><span class="gx-api">外框 + 窄轨 + 圆角工作面 · 对话区保活</span></div>
         <div class="fr" style="width:100%;height:300px;--a-sidebar-w:196px;--a-rightrail-w:240px;border-radius:12px">
           <div class="tb"><div class="tl"><i></i><i></i><i></i></div><div class="tb-title"><span class="crumb">codepuppy</span><i data-i="chevron-right" class="s12 faint"></i>季度经营分析报告</div><div class="tb-right"><button class="ui-iconbtn"><i data-i="panel-right"></i></button></div></div>
-          <div class="rail"><button class="rail-btn is-on"><i data-i="message" class="s18"></i></button><button class="rail-btn"><i data-i="blocks" class="s18"></i></button><button class="rail-btn"><i data-i="clock" class="s18"></i></button><div class="rail-grow"></div><span class="avatar">J</span></div>
+          <div class="rail"><button class="rail-btn is-on"><i data-i="message" class="s18"></i></button><button class="rail-btn"><i data-i="blocks" class="s18"></i></button><button class="rail-btn"><i data-i="clock" class="s18"></i></button><div class="rail-grow"></div><button class="rail-btn" aria-label="设置"><i data-i="settings" class="s18"></i></button><span class="avatar">J</span></div>
           <div class="box">
-            <div class="cs"><div class="cs-h"><b style="font-size:14px">Code Puppy</b></div><div class="cs-search"><i data-i="search" class="s14"></i>搜索…</div><div class="cs-body"><span class="ui-skel" style="height:8px;width:70%;margin:10px 8px"></span><span class="ui-skel" style="height:8px;width:55%;margin:10px 8px"></span><span class="ui-skel" style="height:8px;width:62%;margin:10px 8px"></span></div></div>
+            <div class="cs"><div class="cs-h"><b style="font-size:14px">Code Puppy</b></div><div class="cs-search"><i data-i="search" class="s14"></i>搜索…<span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span></div><div class="cs-body"><span class="ui-skel" style="height:8px;width:70%;margin:10px 8px"></span><span class="ui-skel" style="height:8px;width:55%;margin:10px 8px"></span><span class="ui-skel" style="height:8px;width:62%;margin:10px 8px"></span></div></div>
             <div class="main" style="align-items:center;justify-content:center;gap:10px"><span class="ui-skel" style="width:60%;height:10px"></span><span class="ui-skel" style="width:52%;height:10px"></span><span class="ui-skel" style="width:58%;height:40px;border-radius:12px;margin-top:16px"></span></div>
             <div class="rr"><div class="rr-tabs"><div class="ui-tabs" role="tablist"><span class="ui-tab" role="tab" aria-selected="true">审查</span><span class="ui-tab" role="tab" aria-selected="false">文件</span><span class="ui-tab" role="tab" aria-selected="false">终端</span></div></div></div>
           </div>
         </div>
-        <div class="gx-rule"><b>几何</b>：外框 <span class="num">#efeff1</span> · 窄轨 <span class="num">48</span> · 顶栏 <span class="num">44</span> · 工作面间隙 <span class="num">4</span> · 工作面圆角 <span class="num">12</span> · 左栏 <span class="num">248</span> · 右栏 <span class="num">440</span>（可拖 360–720）。切到定制 / 自动化 / 设置时对话区隐藏但不卸载，终端、草稿与滚动位置原样保留。</div>
+        <div class="gx-rule"><b>几何</b>：浅灰外框 · 窄轨 <span class="num">48</span> · 顶栏 <span class="num">44</span> · 工作面间隙 <span class="num">4</span> · 工作面圆角 <span class="num">12</span> · 左栏 <span class="num">248</span> · 右栏 <span class="num">440</span>（可拖 360–720）。切到定制 / 自动化 / 设置时对话区隐藏但不卸载，终端、草稿与滚动位置原样保留。</div>
       </div>
 
       <div class="gx-unit wide" id="u-contextual-sidebar">
         <div class="gx-unit-h"><span class="gx-no">16</span><h3>ContextualSidebar</h3><span class="gx-api">Header · Search · Section · Item · Filter · Footer</span></div>
-        <div style="display:grid;grid-template-columns:repeat(3,248px);gap:24px;justify-content:start">
+        <div style="display:grid;grid-template-columns:repeat(4,248px);gap:16px;justify-content:start">
           <div class="gx-cell" style="align-items:stretch"><span class="gx-cap">对话 · 项目与会话树</span>
             <div class="cs gx-mini" style="height:330px;border-right:0">
               <div class="cs-h"><img class="mark" src="../../../packages/ui-mac/src/renderer/brand/brand-mark.png" alt="" /><b style="font-size:14px">Code Puppy</b><span class="grow"></span><button class="ui-iconbtn"><i data-i="pencil"></i></button></div>
@@ -543,7 +541,8 @@
           </div>
           <div class="gx-cell" style="align-items:stretch"><span class="gx-cap">定制 · 分类与已安装</span>
             <div class="cs gx-mini" style="height:330px;border-right:0">
-              <div class="cs-h"><b>定制</b><span class="grow"></span><button class="ui-iconbtn"><i data-i="search"></i></button></div>
+              <div class="cs-h"><b>定制</b></div>
+              <div class="cs-search"><i data-i="search" class="s14"></i>搜索…<span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span></div>
               <div class="cs-body">
                 <div class="cs-item is-on"><i data-i="plug" class="s14"></i><span class="lbl">连接器</span></div>
                 <div class="cs-item"><i data-i="book" class="s14"></i><span class="lbl">技能</span></div>
@@ -558,15 +557,26 @@
           </div>
           <div class="gx-cell" style="align-items:stretch"><span class="gx-cap">自动化 · 筛选与任务</span>
             <div class="cs gx-mini" style="height:330px;border-right:0">
-              <div class="cs-h"><b>自动化</b><span class="grow"></span><button class="ui-iconbtn"><i data-i="plus"></i></button></div>
+              <div class="cs-h"><b>自动化</b><span class="grow"></span><button class="ui-iconbtn" aria-label="新建自动化"><i data-i="plus"></i></button></div>
+              <div class="cs-search"><i data-i="search" class="s14"></i>搜索…<span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span></div>
               <div class="cs-filter"><div class="ui-seg sm" role="radiogroup"><button class="ui-seg-item" aria-checked="true">全部</button><button class="ui-seg-item" aria-checked="false">本机</button><button class="ui-seg-item" aria-checked="false">云端</button></div></div>
               <div class="cs-body">
                 <div class="cs-item two is-on"><span class="ui-status success only"><i class="d"></i></span><span class="stack"><span class="ellipsis">每日站会摘要</span><small>明天 09:00</small></span></div>
                 <div class="cs-item two"><span class="ui-status running only"><i class="d"></i></span><span class="stack"><span class="ellipsis">依赖安全巡检</span><small>运行中 · 02:14</small></span></div>
-                <div class="cs-item two"><span class="ui-status paused only"><i class="d"></i></span><span class="stack"><span class="ellipsis">清理临时分支</span><small>已暂停</small></span></div>
+                <div class="cs-item two"><span class="ui-status idle only"><i class="d"></i></span><span class="stack"><span class="ellipsis">清理临时分支</span><small>已暂停</small></span></div>
               </div>
               <div class="cs-foot"><div class="cs-item" style="cursor:default"><span class="lbl muted" style="font-size:12px">登录时启动</span><span class="ui-switch" role="switch" aria-checked="true"></span></div></div>
             </div>
+          <div class="gx-cell" style="align-items:stretch"><span class="gx-cap">设置 · 分组导航</span>
+            <div class="cs gx-mini" style="height:330px;border-right:0">
+              <div class="cs-h"><button class="ui-iconbtn back" aria-label="返回"><i data-i="arrow-left"></i></button><b>设置</b></div>
+              <div class="cs-search"><i data-i="search" class="s14"></i>搜索…<span class="ui-kbds"><span class="ui-kbd">⌘</span><span class="ui-kbd">K</span></span></div>
+              <div class="cs-body">
+                <div class="cs-sec">通用</div><div class="cs-item is-on"><i data-i="settings" class="s14"></i><span class="lbl">常规</span></div><div class="cs-item"><i data-i="keyboard" class="s14"></i><span class="lbl">快捷键</span></div>
+                <div class="cs-sec">数据</div><div class="cs-item"><i data-i="notebook" class="s14"></i><span class="lbl">存储与记忆</span></div><div class="cs-item"><i data-i="cpu" class="s14"></i><span class="lbl">运行环境</span></div><div class="cs-item"><i data-i="activity" class="s14"></i><span class="lbl">诊断与恢复</span><span class="ui-badge count warning num">2</span></div>
+              </div>
+            </div>
+          </div>
           </div>
         </div>
       </div>
@@ -673,7 +683,7 @@
       <div class="gx-unit" id="u-schema-form">
         <div class="gx-unit-h"><span class="gx-no">24</span><h3>FormField / Fieldset + SchemaForm</h3><span class="gx-api">由 JSON Schema 生成</span></div>
         <div class="ui-approval">
-          <div class="ui-approval-h"><span class="ui-logo sm"><i data-b="github" class="s16"></i></span><b>GitHub 需要补充信息</b><span class="grow"></span><span class="ui-status waiting"><i class="d"></i>等你填写</span></div>
+          <div class="ui-approval-h"><span class="ui-logo sm"><i data-b="github" class="s16"></i></span><b>GitHub 需要补充信息</b><span class="grow"></span><span class="ui-status pending"><i class="d"></i>等你填写</span></div>
           <div class="ui-approval-b">
             <div class="ui-form cols-2">
               <div class="ui-field"><label class="ui-label">仓库<span class="req">*</span></label><span class="ui-select" style="width:100%"><i data-i="git-branch" class="s14 muted"></i><span class="grow">jinjunnn/codepuppy</span><i data-i="chevrons-up-down" class="s14 chev"></i></span></div>
@@ -959,7 +969,7 @@
           <div class="ui-composer">
             <div class="chips">
               <span class="ui-chip"><i data-b="excel" class="s16"></i><span class="ellipsis">季度经营数据.xlsx</span><span class="sz num">1.2 MB</span><span class="x"><i data-i="x" class="s12"></i></span></span>
-              <span class="ui-chip"><span class="thumb" style="background:linear-gradient(135deg,#c7d2fe,#fbcfe8)"></span><span class="ellipsis">参考版式.png</span><span class="x"><i data-i="x" class="s12"></i></span></span>
+              <span class="ui-chip"><span class="thumb" style="background:linear-gradient(135deg,var(--a-chart-1),var(--a-chart-6))"></span><span class="ellipsis">参考版式.png</span><span class="x"><i data-i="x" class="s12"></i></span></span>
               <span class="ui-chip is-up"><svg class="ring" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-bg-inset)" stroke-width="2"/><circle cx="8" cy="8" r="6" fill="none" stroke="var(--a-text)" stroke-width="2" stroke-dasharray="24 38" transform="rotate(-90 8 8)" stroke-linecap="round"/></svg><span class="ellipsis">会议录音.m4a</span><span class="sz num">64%</span></span>
             </div>
             <div class="in has">再加一节「下季度风险」，结合销售管道数据。</div>

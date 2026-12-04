@@ -26,17 +26,19 @@ related: [ADR-027, ADR-037, ADR-047, ADR-048, ADR-057, ADR-058]
 ## 决定
 
 1. **Code Puppy 是桌面前端唯一权威。** 自有源码直接维护，退役 `frontend-pin.lock`、`codepuppy-frontend.patch`、`assert-frontend-patch-roundtrip.sh`、`patch-upstream.ts`、`brand-i18n.ts`。实际依赖解除后整体退役 `codepuppy-{app,ui,session-ui,sdk-v1,core-util}` 五个冻结 v1 包、两份 `.tgz` 客户端及 `engine-adapter/`；不改未获授权的上游文件，也不扩大 north-star 例外。
-2. **先换底座，再换壳。** 审查称“7 类”的设施实际包含下表八个接缝（serverSync/serverSDK 合为一类）；必须全部有自有运行时消费者后才卸载 `AppInterface`，不允许另套第二套顶层路由。
+2. **先换底座，再换壳。** 卸载 `AppInterface` 及退役 5 个冻结包/`engine-adapter/` 的机械前提是：`packages/ui-mac/src/{renderer,main,preload,shared}/` 对 `@opencode-ai/{app,ui,session-ui,sdk,util}` 与 `engine-adapter/` 的生产导入清零（不允许靠手列数量漏项，也不允许在旧壳仍在场时另套第二套顶层路由）。核心承接接缝如下：
 
    | 借用接缝 | ui-mac 的目标归属与保留行为 |
    | --- | --- |
-   | `serverSync` / `serverSDK` | `services/` 原生 `@opencode/client` 与 server 级 store；沿现有 API/SSE 保留服务器身份、快照与增量同步 |
-   | `tabs` | workspace/session store；草稿与会话身份 |
-   | `layout` | window/workspace store；尺寸、折叠、滚动锚 |
+   | `serverSync` / `serverSDK` / `mcpSignIns` | `services/` 原生 `@opencode/client` 与 server 级 store；沿现有 API/SSE 保留服务器身份、快照与增量同步 |
+   | `PlatformProvider` / `useWslServers` / `router` / `session-not-found` | `shell/` + `services/` 平台宿主、WSL 连接发现与单一路由挂载 |
+   | `useTheme` / `UpstreamDialogHost` | `design-system/` 唯一令牌主题切换与自有 Dialog/Modal 宿主 |
+   | `tabs` / `layout` | window/workspace/session store；尺寸、折叠、草稿与滚动锚 |
    | `command` / keybinds | window 级命令服务与快捷键存储；单一注册与派发 |
    | permission feed | session 订阅；原有审批事实与回复，不重写引擎权限判断 |
    | terminal PTY host | workspace 级宿主；PTY 连接、缓冲、尺寸与生命周期 |
    | streaming markdown worker | 自有渲染服务；流式增量与隔离 worker 生命周期 |
+   | `main / preload / shared` 跨层类型与指纹 | `shared/` 自有契约承接目录写审批指纹（`directory-write-approval.ts`）、菜单策略（`desktop-menu-policy.ts`）、窗口/preload 类型与 `CodePuppySettings` 单名权威 |
 
 3. **四层单向依赖。** `packages/ui-mac/src/renderer/` 从低到高为 `design-system/` → `stores/ + services/` → `features/<domain>/` → `shell/`。箭头表示被上一层消费，高层可引用低层，反向禁止；`stores` 可用 services，services 不读 stores。`design-system` 不引业务或 IPC；feature 只有单一公开入口，跨域只消费入口，零跨 feature 内部路径导入。shell 组合导航/页面而不复制域状态。路径检查解析别名、静态导入、再导出及动态导入；不可静态解析的动态路径不作为绕过入口。生产 `src/renderer/` 不保留任何 `*-test-runtime.*`。
 4. **四级状态所有权。** window（顶层模式、窗口尺寸/快捷键）；server（服务器身份、连接/同步）；workspace（项目树、终端、布局）；session（会话历史、草稿、排队输入、滚动锚）。下级状态以完整上级身份隔离。切换 `chat | extensions | automations | settings` 时，活动对话工作区保持挂载并以 `display: none` 隐藏，保留 PTY、草稿与滚动位置；隐藏区域停止接收交互与原生视图展示。关闭 workspace/window 才按所属生命周期释放，不把保活误作永不释放。

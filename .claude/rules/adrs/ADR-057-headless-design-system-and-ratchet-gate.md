@@ -44,7 +44,7 @@ related: [ADR-048, ADR-056, ADR-058]
    - `shell/`、`features/` 禁止小写 intrinsic `<button>`、`<input>`、`<select>`、`<textarea>`、`<svg>`；也禁止以其他 intrinsic 配 `role="checkbox|switch|tab|tablist|menu|dialog"` 绕过组件库。组件库内部可用实现自身所需的 intrinsic 与无头原语；该例外只属于 `design-system/`，不豁免其令牌、提示和状态规则。
    - 所有受管目录禁止小写 intrinsic HTML 标签的 `title=`；AST 精确区分组件 `title` prop 和 SVG `<title>` 节点，两者不误报。
    - CSS parser 检查声明值及内联 style：禁止硬编码 hex/rgb/hsl/oklch/命名颜色，字号、radius、shadow、z-index 只能消费令牌；唯一令牌源定义值除外。解析颜色上下文，不误判字符串/路径；`inherit`、`currentColor` 等语义值不当成命名色，`transparent` 使用透明令牌。令牌源自身仍检查重复定义及不合法值。
-   - 新目录对适用规则零容忍。存量 `codepuppy-ui/` 用带路径/规则/位置的棘轮 allowlist，迁走/修复即删除条目，不加新条目、不抬上限；不能通过挪路径或换 role 保留违规。对 `design-system/` 不允许新增 allowlist 豁免。
+   - 新建的五层目录（`design-system/`、`stores/`、`services/`、`features/`、`shell/`）对适用规则零容忍，不允许新增 allowlist 豁免。`src/renderer/` 下全部存量过渡路径（`codepuppy-ui/`、`sidebar/`、`extensions/`、`automations/`、`wsl/`、`dev/` 及根文件）统一纳入带路径/规则/位置的只减不增棘轮 allowlist，迁走或修复即删除条目，不加新条目、不抬上限、不留未受管盲区；不能通过挪路径或换 role 保留违规。
    - 同一门执行 ADR-056 路径/动态导入方向检查；门必须能区分合法组件 prop 与真正违规，不能用恒红门推动大范围忽略。
 
 ## 后果与被否决方案

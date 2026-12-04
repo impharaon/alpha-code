@@ -1,17 +1,46 @@
 // Tabs 只切异质子面板(不承载顶层页面路由);SegmentedControl 只筛选/切换同一数据集的视图(ADR-057 决定 3)。
 import { Tabs as KTabs } from "@kobalte/core/tabs"
 import { ToggleGroup } from "@kobalte/core/toggle-group"
-import { For, Show, type JSX } from "solid-js"
+import { For, Show, splitProps, type JSX } from "solid-js"
 import { Icon, type IconName } from "../icons"
 import { StatusIndicator } from "../cross-cutting"
 
 /** `count`:页签上的数字角标(0 或缺省不显示);`active`:页签里有东西在跑(运行状态点)。 */
 export type TabItem<V extends string> = { value: V; label: string; icon?: IconName; count?: number; active?: boolean; content: () => JSX.Element; onClose?: () => void }
 
+const ARROWS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"])
+
+/**
+ * 页签条不该接管的键(C21 AC2,WAI-ARIA APG):横排页签条的 ↑↓ 属于页面 / 时间线滚动,纵排的 ←→ 同理;
+ * 带修饰键的方向键归系统(⌘⌥←→、VoiceOver 的 ⌃⌥ + 方向键)。Kobalte 0.13 的页签条把它们都当导航处理并
+ * preventDefault,这里不把它们交给它 —— 既不切页签,也不阻止默认行为,照常冒泡给外层与窗口监听。
+ */
+export function tabsPassThroughKey(event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey">, orientation: string | undefined): boolean {
+  if (!ARROWS.has(event.key)) return false
+  if (event.ctrlKey || event.metaKey || event.altKey) return true
+  return orientation === "vertical" ? event.key === "ArrowLeft" || event.key === "ArrowRight" : event.key === "ArrowUp" || event.key === "ArrowDown"
+}
+
+/** KTabs.List 的渲染元素:拿到 Kobalte 合成好的 onKeyDown,对不归页签条的键直接不调用它。 */
+function TabList(props: JSX.HTMLAttributes<HTMLDivElement> & { "aria-orientation"?: string }) {
+  const [local, rest] = splitProps(props, ["onKeyDown"])
+  return (
+    <div
+      {...rest}
+      onKeyDown={(event) => {
+        if (tabsPassThroughKey(event, props["aria-orientation"])) return
+        const handler = local.onKeyDown
+        if (typeof handler === "function") handler(event)
+        else if (Array.isArray(handler)) handler[0](handler[1], event)
+      }}
+    />
+  )
+}
+
 export function Tabs<V extends string>(props: { value: V; onChange: (value: V) => void; items: ReadonlyArray<TabItem<V>>; label: string; class?: string }) {
   return (
     <KTabs value={props.value} onChange={(value) => props.onChange(value as V)} class={props.class}>
-      <KTabs.List class="ui-tabs" aria-label={props.label}>
+      <KTabs.List as={TabList} class="ui-tabs" aria-label={props.label}>
         <For each={props.items}>
           {(item) => (
             <KTabs.Trigger value={item.value} class="ui-tab">

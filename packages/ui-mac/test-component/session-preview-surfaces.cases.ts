@@ -263,6 +263,65 @@ describe("右栏唯一预览(AC-05)", () => {
     expect(store.tab()).toBe("files")
   })
 
+  // d906d5e2ab:页签对象若随角标 / 运行点 / 预览标题重建,<For> 会把页签正文卸载重挂;终端正文一挂载就登记运行
+  // 发布者,运行点又变 —— 生产里点「终端」即同步死循环。这里不复现循环,只钉「就地更新、正文不重挂」,回退即干净转红。
+  test("角标、运行点、预览标题就地更新,当前页签的正文不卸载重挂", async () => {
+    const store = preview.createPreviewStore()
+    const [reviewCount, setReviewCount] = createSignal<number | undefined>(undefined)
+    const [terminalActive, setTerminalActive] = createSignal(false)
+    let terminalMounts = 0
+    mount(() =>
+      preview.SessionRightRail({
+        store,
+        reviewCount,
+        terminalActive,
+        review: () => "审查正文",
+        terminal: () => {
+          terminalMounts++
+          return "终端正文"
+        },
+        files: { workspace: ws, sessionID: "s1", listDir: async () => [] },
+      }),
+    )
+    store.selectTab("terminal")
+    await flush()
+    // 当前页签的面板(Kobalte 可能同时留着别的面板):跟着选中页签的 aria-controls 找。
+    const panel = () => {
+      const id = host.querySelector("[role='tab'][aria-selected='true']")?.getAttribute("aria-controls")
+      return id ? document.getElementById(id) : null
+    }
+    const terminalPanel = panel()
+    expect(text(terminalPanel)).toBe("终端正文")
+    expect(terminalMounts).toBe(1)
+    const tab = (label: string) => [...host.querySelectorAll("[role='tab']")].find((node) => text(node).startsWith(label))!
+    const badge = () => tab("审查").querySelector(".ui-badge.count")
+    const dot = () => tab("终端").querySelector("[aria-label='运行中']")
+
+    setReviewCount(3)
+    setTerminalActive(true)
+    await flush()
+    expect(text(badge())).toBe("3")
+    expect(dot()).not.toBeNull()
+    setReviewCount(0)
+    setTerminalActive(false)
+    await flush()
+    expect(badge()).toBeNull()
+    expect(dot()).toBeNull()
+    // 比身份用布尔:元素不等时深比对会打印整棵 happy-dom 树,回退时要快速干净地红。
+    expect(panel() === terminalPanel).toBe(true)
+    expect(terminalMounts).toBe(1)
+
+    // 预览标题换了(就地替换内容),预览页签本身与它的面板不重建。
+    store.open(snapshot("chart", '{"type":"bar","labels":["a"],"series":[{"name":"x","values":[1]}]}'))
+    await flush()
+    const previewTab = tab("图表")
+    const previewPanel = panel()
+    store.open(snapshot("callout", "注意"))
+    await flush()
+    expect(tab("提示") === previewTab).toBe(true)
+    expect(panel() === previewPanel).toBe(true)
+  })
+
   test("文件页签:全部 = 工作区逐层浏览,点文件在预览位置打开;本次产出是另一个视图", async () => {
     const store = preview.createPreviewStore()
     const listed: string[] = []

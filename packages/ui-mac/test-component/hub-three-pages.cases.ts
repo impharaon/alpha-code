@@ -25,7 +25,6 @@ import { evaluatePackageForHost, packageActionForReason } from "../src/main/pack
 import type { CatalogPackageViewV1 } from "../src/shared/catalog-package-view"
 import type { InstalledPackageV1 } from "../src/preload/types"
 import { dict as zh } from "../src/renderer/i18n/zh"
-import { mcpStatus } from "../src/renderer/services/engine-mcp-signin"
 
 GlobalRegistrator.register()
 const solid = await import("solid-js/dist/solid.js")
@@ -92,27 +91,26 @@ const calls = {
   links: [] as string[],
 }
 
-const emptyStream = { [Symbol.asyncIterator]: async function* () {} }
-const fakeClient = {
+// 引擎(对面是引擎的 HTTP 服务):真原生客户端经 `fakeEngine` 的 `fetch` 打到内存路由 —— MCP 列表按引擎真实形状
+// (`McpServer`:`{ name, status }`,失败带 `[codepuppy:<码>]` 前缀,由生产的 `mcpStatus` 读回)、助手列表(`AgentInfo`)。
+// 登录走窗口那份登录登记(`ServerInfo.auth`,生产由外壳给),替身只在那一跳。
+const agentInfo = (id: string, mode: "primary" | "subagent", description?: string) => ({
+  id, name: id, mode, hidden: false, request: { settings: {} }, permissions: [], ...(description ? { description } : {}),
+})
+const { fakeEngine } = await import("./fake-engine.fixture")
+const engine = fakeEngine([
+  ["GET", /^\/api\/mcp$/, () => Response.json({ data: Object.entries(mcpStates).map(([name, status]) => ({ name, status })) })],
+  ["GET", /^\/api\/agent$/, () => Response.json({ data: [agentInfo("build", "primary"), agentInfo("docs-writer", "subagent", "写文档:报告、规范、设计说明。")] })],
+  ["POST", /^\/api\/experimental\/mcp\/[^/]+\/(connect|disconnect)$/, () => new Response(null, { status: 204 })],
+])
+const windowAuth = {
   mcp: {
-    status: async () => ({ data: mcpStates, error: undefined }),
-    connect: async () => ({ data: {}, error: undefined }),
-    disconnect: async () => ({ data: {}, error: undefined }),
-    add: async () => ({ data: {}, error: undefined }),
-    auth: { authenticate: async ({ name }: { name: string }) => { calls.auth.push(name); await authPending; if (authOutcome === "disabled") packageAuthorizationItems = packageAuthorizationItems.map((item) => ({ ...item as object, authenticated: true })); return { data: { status: authOutcome }, error: undefined } } },
-  },
-  app: {
-    agents: async () => ({
-      data: [
-        { name: "build", mode: "primary", native: true },
-        { name: "docs-writer", mode: "subagent", native: false, description: "写文档:报告、规范、设计说明。" },
-      ],
-      error: undefined,
-    }),
-  },
-  global: {
-    event: async () => ({ stream: emptyStream }),
-    dispose: async () => ({ data: {}, error: undefined }),
+    authenticate: async (_directory: string | undefined, name: string) => {
+      calls.auth.push(name)
+      await authPending
+      if (authOutcome === "disabled") packageAuthorizationItems = packageAuthorizationItems.map((item) => ({ ...item as object, authenticated: true }))
+      return { status: authOutcome } as never
+    },
   },
 }
 type AuthStateForCase = { status: "logged-in" | "logged-out"; mode: "platform" | "byok"; platformStatus: "ready" | "recovering" }
@@ -335,7 +333,7 @@ function mount(section: "connectors" | "skills" | "agents" = "connectors") {
   document.body.append(root)
   disposals.push(
     render(
-      () => createComponent(ExtensionHub, { server: () => ({ baseUrl: "http://127.0.0.1:65535" }) as never, open: () => true, onClose: () => {} }),
+      () => createComponent(ExtensionHub, { server: () => ({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth }), open: () => true, onClose: () => {} }),
       root,
     ),
   )
@@ -855,12 +853,12 @@ test("enabled package missing its token shows the prerequisite even while its co
 
 // `#1724`(编排器裁决,BR-04 显示准确状态):本地 MCP 握手失败后,hub-view 的核验一直不过 ⇒ reload-pending,包行停在
 // 「正在生效」;失败原因若露出,也是引擎原文英文。失败要压过「待重载」,说的是本地化的短原因;原文留在开发者详情。
-// 引擎状态按真实形状经 engine-adapter 的 mcpStatus(去掉 `[codepuppy:<码>]` 前缀、码进 `code`)。
+// 引擎状态按真实形状(带前缀)从假引擎回出,经生产的 mcpStatus(去掉 `[codepuppy:<码>]` 前缀、码进 `code`)。
 test("enabled package whose local connector failed to start shows a localized failure instead of applying forever", async () => {
   reset()
   const entry = await realInstalledPackage(0)
   packageAuthorizationItems = [{ kind: "secret", componentId: entry.entries[0]!.id, prerequisiteId: "GITHUB_PERSONAL_ACCESS_TOKEN", serviceName: "github", label: "GITHUB_PERSONAL_ACCESS_TOKEN", saved: true }]
-  mcpStates.github = mcpStatus({ status: "failed", error: "[codepuppy:handshake_timeout] Request timed out (handshake_timeout)" }) as typeof mcpStates.github
+  mcpStates.github = { status: "failed", error: "[codepuppy:handshake_timeout] Request timed out (handshake_timeout)" }
   hubRows = [hubRow(entry.entries[0]!.id, "github", "mcp", "reload-pending", "not-loaded"), hubRow(entry.id, "github", "package", "reload-pending", "not-loaded")]
   mount()
   await waitFor(() => expect(q('[data-installed-package] .codepuppy-ext-kit-desc[data-err]')?.textContent).toBe("启动超时"))
@@ -872,7 +870,7 @@ test("enabled package whose local connector failed to start shows a localized fa
 test("catalog connector row with a start failure shows the localized short reason, never the engine's English text", async () => {
   reset()
   receipts = [receipt("mcp:markitdown", "markitdown", "mcp")]
-  mcpStates.markitdown = mcpStatus({ status: "failed", error: "[codepuppy:spawn_failed] Connection closed: MCP server process exited with code 3 (spawn_failed)" }) as typeof mcpStates.markitdown
+  mcpStates.markitdown = { status: "failed", error: "[codepuppy:spawn_failed] Connection closed: MCP server process exited with code 3 (spawn_failed)" }
   hubRows = [hubRow("mcp:markitdown", "markitdown", "mcp", "reload-pending", "not-loaded")]
   mount()
   await waitFor(() => expect(q("[data-installed-row='mcp:markitdown'] .codepuppy-ext-kit-desc[data-err]")?.textContent).toBe("未能启动"))
@@ -1096,7 +1094,7 @@ test("package management navigation survives a closed hub and a later reopen", a
   root.className = "a-ui"
   document.body.append(root)
   disposals.push(render(() => createComponent(ExtensionHub, {
-    server: () => ({ baseUrl: "http://127.0.0.1:65535" }) as never,
+    server: () => ({ baseUrl: "http://127.0.0.1:4096", fetch: engine.fetch, auth: windowAuth }),
     open: extHubOpen,
     onClose: () => setExtHubOpen(false),
   }), root))

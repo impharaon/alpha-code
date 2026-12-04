@@ -1,0 +1,651 @@
+/*
+ * Code Puppy 设计令牌 —— `--a-*` 的唯一声明文件(ADR-057 决定 1,DESIGN-desktop-ux-standardization §4.5)。
+ * 别的 CSS 只消费 var(--a-*),不重新声明;门禁 scripts/assert-frontend-design-system.ts 拦住任何重声明。
+ *
+ * 两层,同一文件:
+ *   1. 过渡层 :root —— 旧界面(renderer/codepuppy-ui/ 等存量组件)正在使用的值,三块:浅色 / 应用钉深色 / 跟随系统深色。
+ *      Slice 3A 外壳在应用根挂 .ui-root 后整层删除,依赖它的对比度/权限色断言同批更新。
+ *   2. 已批 V2 层 .ui-root —— docs/design/2026-12-04-ux-v2-samples/tokens.css 的值(owner U-05 批准),同样三块。
+ *      设计系统组件与新外壳挂在 .ui-root 内;深色跟随 data-color-scheme(与旧界面同一开关,不另起暗色机制)。
+ */
+
+/* ───────────────────────── 1. 过渡层(旧界面值) ───────────────────────── */
+:root {
+  /* ── Neutral spine (light) — cool porcelain ──────────────────────────── */
+  --a-bg-chrome: #f0f0f2;          /* window frame: topbar + rail */
+  --a-bg-canvas: #ffffff;          /* working surface (sidebar / main / right panel) */
+  --a-bg-subtle: #f7f7f8;          /* trays, filter fields */
+  --a-bg-muted: #ececee;           /* hover fills, segmented-control base */
+  --a-bg-inset: #e4e4e7;           /* slider track, switch off, idle send, avatar base */
+  --a-surface: #ffffff;            /* cards, panels, popovers */
+  --a-surface-raised: #ffffff;     /* modals (paired with shadow) */
+  --a-scrim: rgba(15, 17, 21, 0.45);
+  /* REQ-236 附件缩略图角标:压在任意图片上(含纯白)仍可读,两种主题同值。 */
+  --a-media-scrim: rgba(15, 17, 21, 0.72);
+  --a-text-on-media: #ffffff;
+
+  --a-border-faint: #f0f0f2;
+  --a-border: #e4e4e7;             /* default control border */
+  --a-border-strong: #d4d4d8;      /* emphasized / slider stops */
+  --a-hairline: #ededf0;           /* horizontal separators */
+  --a-divider: rgba(15, 17, 21, 0.05); /* vertical split lines inside the working surface */
+
+  --a-text: #18181b;               /* primary text */
+  --a-text-secondary: #52525b;     /* labels, secondary */
+  --a-text-tertiary: #63636b;      /* placeholder, meta — C21 AC4: AA ≥4.5:1, worst 4.69 on --a-bg-inset */
+  --a-text-disabled: #a1a1aa;
+  --a-text-on-accent: #ffffff;
+
+  /* Layered-chrome overlays (sidebar / list rows) — translucent so hover/active/selected
+     read clean over any background. Selected = the indigo accent tint. */
+  --a-overlay-hover: rgba(15, 17, 21, 0.05);
+  --a-overlay-active: rgba(15, 17, 21, 0.08);
+  --a-overlay-selected: rgba(15, 17, 21, 0.06);   /* pressed state; selected rows use --a-overlay-active */
+  --a-monogram-bg: #efeff1;        /* list and brand icon base */
+
+  /* ── Accent — single restrained indigo ──────────────────────────────── */
+  --a-accent: #4f46e5;
+  --a-accent-hover: #4338ca;
+  --a-accent-active: #3730a3;
+  /* Solid accent for FILLS (button backgrounds). In light it equals the accent; in dark it is
+     kept deep (unlike --a-accent which is a lighter indigo tuned for text/links on dark) so white
+     label text clears WCAG 4.5:1 on the fill. */
+  --a-accent-solid: var(--a-accent);
+  --a-accent-solid-hover: var(--a-accent-hover);
+  --a-accent-solid-active: var(--a-accent-active);
+  /* Send button fill — softer indigo (user-chosen; the full-saturation accent read garish as a solid
+     fill). Send-specific so the global accent stays the brand #4f46e5. Single source for both the home
+     and in-session send buttons. */
+  --a-send: #6366f1;
+  --a-send-hover: #4f46e5;
+  --a-accent-subtle: rgba(79, 70, 229, 0.10);   /* tinted fills */
+  --a-accent-border: rgba(79, 70, 229, 0.35);
+  --a-accent-ring: rgba(79, 70, 229, 0.45);      /* focus ring */
+
+  /* ── Functional semantics (kept multi-hue for legibility) ───────────── */
+  --a-success: #16a34a;
+  --a-warning: #d97706;
+  --a-error: #dc2626;
+  --a-info: #2563eb;
+  --a-success-subtle: rgba(22, 163, 74, 0.12);
+  --a-warning-subtle: rgba(217, 119, 6, 0.12);
+  --a-error-subtle: rgba(220, 38, 38, 0.12);
+  --a-info-subtle: rgba(37, 99, 235, 0.12);
+  /* `#1375`:红提示**文字**落在 --a-error-subtle 上时用这一支,而不是 --a-error。
+     坏的是这个**配对**,不是这支红本身:--a-error(#dc2626)落在 --a-surface 上是 6.47:1,
+     落在自己的 tint 上(合成后 = rgb(251,229,229))只有 4.01:1,低于 WCAG AA 的 4.5:1。
+     所以只换文字色,不动 --a-error、也不动底色 —— 换底色会改掉这三条提示的视觉分量。
+     红 700 在同一层底色上 5.37:1。判据:contrast-ratchet.test.ts 的 TINTED_TEXT(三个主题
+     块各判一次,半透明 tint 先合成到它所在的那层底上再算)。 */
+  --a-error-on-subtle: #b91c1c;
+  /* `#1314`:琥珀 / 绿色**文字**落在各自的 -subtle 上时用这两支(风险标签「低风险」「高风险」、
+     能力授权框「新增」「将收回」)。--a-warning / --a-success 在自己的 tint 上浅色只有 2.80:1 / 2.88:1;
+     这两支 6.2:1。红色早有 --a-error-on-subtle,这是缺的两支。判据同 --a-error-on-subtle:
+     contrast-ratchet.test.ts 的 TINTED_TEXT(三个主题块各判一次)。 */
+  --a-warning-on-subtle: #92400e;
+  --a-success-on-subtle: #166534;
+  --a-purple: #7c3aed;
+  --a-purple-subtle: rgba(124, 58, 237, 0.12);
+  --a-orange: #ea7317;
+  --a-orange-subtle: rgba(234, 115, 23, 0.13);
+
+  /* ── Run-permission tiers (#1550) — one color per tier, used by the composer chip, every
+     row of the permission menu and its selected state alike. Full approval = the indigo accent
+     (the default tier), ask = primary neutral, read-only = deep green. None is amber, and the chip
+     keeps its tier color while an approval is pending (the approval card says that). Literal hex, not var(): the
+     contrast ratchet must read a measurable color in every theme block. */
+  --a-perm-allow: #4f46e5;
+  --a-perm-ask: #18181b;
+  --a-perm-readonly: #166534;
+
+  /* ── User message bubble (#1550) — the owner's reference blues. Text and the in-bubble mention
+     ("link") color are paired with this exact fill; judged by contrast-ratchet.test.ts. */
+  --a-user-bubble: #e6f1fd;
+  --a-user-bubble-text: #11233f;
+  --a-user-bubble-link: #4f46e5;
+
+  /* ── Timeline tool type palette (REQ-125 C6; matches conversation-timeline 稿 --t-*) ── */
+  --a-tool-read: #0891b2;
+  --a-tool-list: #0891b2;
+  --a-tool-search: #7c3aed;
+  --a-tool-bash: #18181b;
+  --a-tool-edit: #16a34a;
+  --a-tool-write: #2563eb;
+  --a-tool-task: #d97706;
+  --a-tool-web: #0ea5e9;
+  --a-tool-skill: #ea7317;
+  --a-tool-mcp: #7c3aed;
+
+  /* ── Typography ──────────────────────────────────────────────────────── */
+  --a-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --a-font-mono: "SF Mono", "JetBrains Mono", "Menlo", ui-monospace, monospace;
+  --a-font-display: var(--a-font-sans);
+
+  --a-text-2xs: 10.5px;
+  --a-text-xs: 11.5px;
+  --a-text-sm: 12.5px;
+  --a-text-base: 13px;
+  --a-text-md: 14px;
+  --a-text-lg: 16px;
+  --a-text-xl: 19px;
+  --a-text-2xl: 23px;
+  --a-text-3xl: 30px;
+
+  --a-leading-tight: 1.2;
+  --a-leading-snug: 1.4;
+  --a-leading-normal: 1.55;
+
+  --a-tracking-tight: -0.014em;   /* display / headings */
+  --a-tracking-normal: 0em;
+  --a-tracking-wide: 0.04em;      /* overline / small caps labels */
+
+  --a-weight-normal: 400;
+  --a-weight-medium: 500;
+  --a-weight-semibold: 600;
+  --a-weight-bold: 680;
+
+  /* ── Spacing (4px base) ──────────────────────────────────────────────── */
+  --a-space-1: 4px;
+  --a-space-2: 8px;
+  --a-space-3: 12px;
+  --a-space-4: 16px;
+  --a-space-5: 20px;
+  --a-space-6: 24px;
+  --a-space-8: 32px;
+  --a-space-10: 40px;
+  --a-space-12: 48px;
+  --a-space-16: 64px;
+
+  /* ── Radii ───────────────────────────────────────────────────────────── */
+  --a-radius-xs: 4px;
+  --a-radius-sm: 6px;
+  --a-radius-md: 8px;
+  --a-radius-lg: 11px;
+  --a-radius-xl: 14px;
+  --a-radius-2xl: 18px;
+  --a-radius-full: 9999px;
+
+  /* ── Elevation (soft, low-spread; tuned for light) ──────────────────── */
+  --a-shadow-xs: 0 1px 2px rgba(15, 17, 21, 0.05);
+  --a-shadow-sm: 0 1px 3px rgba(15, 17, 21, 0.07), 0 1px 2px rgba(15, 17, 21, 0.04);
+  --a-shadow-md: 0 4px 12px rgba(15, 17, 21, 0.08), 0 2px 4px rgba(15, 17, 21, 0.05);
+  --a-shadow-lg: 0 12px 32px rgba(15, 17, 21, 0.12), 0 4px 8px rgba(15, 17, 21, 0.06);
+  --a-shadow-overlay: 0 24px 64px rgba(15, 17, 21, 0.20), 0 8px 16px rgba(15, 17, 21, 0.10);
+  /* C21 AC4 (#478): 1.5px solid accent outline (chips-style) replaces the α0.45 halo,
+     which failed WCAG 1.4.11 (2.1:1); solid --a-accent is ≥6.3:1 vs adjacent. --a-accent-ring now unused. */
+  --a-ring-focus: 0 0 0 1.5px var(--a-accent);
+
+  /* ── Premium polish ───────────────────────────────────────────────────────
+     Edge-light = a 1px "glass" top-highlight for raised / tinted surfaces (composer, cards, modals,
+     popovers) — barely there in light, the signature lit-from-above edge in dark. The accent glow and
+     the grain overlay were retired with the 2026-11 shell (plain white working surface). */
+  --a-edge-light: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+
+  /* ── Motion ──────────────────────────────────────────────────────────── */
+  --a-dur-instant: 80ms;
+  --a-dur-fast: 130ms;
+  --a-dur-base: 190ms;
+  --a-dur-slow: 280ms;
+  --a-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --a-ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --a-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  /* ── Layout ──────────────────────────────────────────────────────────── */
+  --a-rail-w: 64px;
+  --a-rail-button-size: 44px;
+  --a-rail-icon-stroke: 1.75;
+  --a-topbar-h: 44px;
+  --a-frame-gap: 4px;  /* working surface to the window's right/bottom edge (owner 2026-11-18/19: gray band narrowed 8 → 4px) */
+  /* macOS 26.3.1: NSWindow `_cornerRadius` of a titled + fullSizeContentView window without a toolbar
+     (= Electron titleBarStyle "hidden", windows.ts) is 16. The working surface sits --a-frame-gap inside
+     the window edge, so its radius is the window radius minus that gap. */
+  --a-window-radius: 16px;
+  --a-surface-radius: calc(var(--a-window-radius) - var(--a-frame-gap));
+  --a-home-top: 40px;  /* window-button (macOS traffic-light) strip that full-window pages leave clear */
+
+  /* ── Z-index scale ───────────────────────────────────────────────────── */
+  --a-z-base: 0;
+  --a-z-sticky: 100;
+  --a-z-dropdown: 400;
+  --a-z-overlay: 800;
+  --a-z-modal: 900;
+  --a-z-toast: 1000;
+}
+
+/* ── Dark theme ─────────────────────────────────────────────────────────── */
+/* Keyed off opencode's `document.documentElement.dataset.colorScheme` (= data-color-scheme),
+ * set by @opencode-ai/ui's theme context — so codepuppy-ui follows the app's light/dark toggle. */
+:root[data-color-scheme="dark"] {
+  /* ── Neutral spine (dark) — cool graphite ────────────────────────────── */
+  --a-bg-chrome: #0e0e10;
+  --a-bg-canvas: #161618;
+  --a-bg-subtle: #131315;
+  --a-bg-muted: #222225;
+  --a-bg-inset: #28282c;
+  --a-surface: #1c1c1f;
+  --a-surface-raised: #1f1f22;
+  --a-scrim: rgba(0, 0, 0, 0.60);
+
+  --a-border-faint: #1d1d20;
+  --a-border: #2a2a2e;
+  --a-border-strong: #3f3f46;
+  --a-hairline: #232327;
+  --a-divider: rgba(255, 255, 255, 0.05);
+
+  --a-text: #fafafa;
+  --a-text-secondary: #a1a1aa;
+  --a-text-tertiary: #909199;      /* C21 AC4 (#478): AA ≥4.5:1, worst 4.68 on --a-bg-inset */
+  --a-text-disabled: #52525b;
+  --a-text-on-accent: #ffffff;
+
+  --a-overlay-hover: rgba(255, 255, 255, 0.055);
+  --a-overlay-active: rgba(255, 255, 255, 0.09);
+  --a-overlay-selected: rgba(255, 255, 255, 0.07);
+  --a-monogram-bg: #26262a;
+
+  --a-accent: #818cf8;
+  --a-accent-hover: #6366f1;
+  --a-accent-active: #4f46e5;
+  /* Deep solid for dark button fills — white label clears 4.5:1 (bg 6.3:1, hover 5.3:1). */
+  --a-accent-solid: #4f46e5;
+  --a-accent-solid-hover: #5b54ea;
+  --a-accent-solid-active: #4338ca;
+  --a-accent-subtle: rgba(129, 140, 248, 0.14);
+  --a-accent-border: rgba(129, 140, 248, 0.38);
+  --a-accent-ring: rgba(129, 140, 248, 0.45);
+
+  --a-success: #4ade80;
+  --a-warning: #fbbf24;
+  --a-error: #f87171;
+  --a-info: #60a5fa;
+  --a-success-subtle: rgba(74, 222, 128, 0.14);
+  --a-warning-subtle: rgba(251, 191, 36, 0.14);
+  --a-error-subtle: rgba(248, 113, 113, 0.14);
+  --a-info-subtle: rgba(96, 165, 250, 0.14);
+  /* `#1375`:深色下 --a-error 落在自己的 tint 上(合成在 --a-surface 上 = rgb(50,32,35))
+     已经是 5.56:1,不需要另择色。仍然显式写出来,是因为棘轮三个主题块都要判 ——
+     不写就会继承浅色块的 #b91c1c,落在这层深底上只有 2.66:1。 */
+  --a-error-on-subtle: #f87171;
+  --a-warning-on-subtle: #fbbf24;   /* #1314:深色 = --a-warning / --a-success 本身(7.9:1 / 7.6:1);仍显式写,三个主题块都要判 */
+  --a-success-on-subtle: #4ade80;
+  --a-purple: #a78bfa;
+  --a-purple-subtle: rgba(167, 139, 250, 0.16);
+  --a-orange: #fb923c;
+  --a-orange-subtle: rgba(251, 146, 60, 0.16);
+  --a-tool-bash: #52525b;
+  --a-perm-allow: #818cf8;
+  --a-perm-ask: #fafafa;
+  --a-perm-readonly: #4ade80;
+  --a-user-bubble: #193767;
+  --a-user-bubble-text: #f5f9fd;
+  /* --a-accent (#818cf8) on its tint over this fill is 3.23:1; indigo-300 clears AA (4.83:1). */
+  --a-user-bubble-link: #a5b4fc;
+
+  --a-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --a-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.5), 0 1px 2px rgba(0, 0, 0, 0.4);
+  --a-shadow-md: 0 4px 12px rgba(0, 0, 0, 0.5), 0 2px 4px rgba(0, 0, 0, 0.4);
+  --a-shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.6), 0 4px 8px rgba(0, 0, 0, 0.4);
+  --a-shadow-overlay: 0 24px 64px rgba(0, 0, 0, 0.7), 0 8px 16px rgba(0, 0, 0, 0.5);
+  /* On dark the glass top-highlight is the signature premium edge on graphite surfaces. */
+  --a-edge-light: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/* Follow the OS only when the app hasn't pinned a scheme (data-color-scheme set by opencode wins). */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-color-scheme="light"]):not([data-color-scheme="dark"]) {
+    --a-bg-chrome: #0e0e10;
+    --a-bg-canvas: #161618;
+    --a-bg-subtle: #131315;
+    --a-bg-muted: #222225;
+    --a-bg-inset: #28282c;
+    --a-surface: #1c1c1f;
+    --a-surface-raised: #1f1f22;
+    --a-scrim: rgba(0, 0, 0, 0.60);
+    --a-border-faint: #1d1d20;
+    --a-border: #2a2a2e;
+    --a-border-strong: #3f3f46;
+    --a-hairline: #232327;
+    --a-divider: rgba(255, 255, 255, 0.05);
+    --a-text: #fafafa;
+    --a-text-secondary: #a1a1aa;
+    --a-text-tertiary: #909199;    /* C21 AC4 (#478): AA ≥4.5:1, worst 4.68 on --a-bg-inset (OS-fallback dark block) */
+    --a-text-disabled: #52525b;
+    --a-overlay-hover: rgba(255, 255, 255, 0.055);
+    --a-overlay-active: rgba(255, 255, 255, 0.09);
+    --a-overlay-selected: rgba(255, 255, 255, 0.07);
+    --a-monogram-bg: #26262a;
+    --a-accent: #818cf8;
+    --a-accent-hover: #6366f1;
+    --a-accent-active: #4f46e5;
+    --a-accent-solid: #4f46e5;
+    --a-accent-solid-hover: #5b54ea;
+    --a-accent-solid-active: #4338ca;
+    --a-accent-subtle: rgba(129, 140, 248, 0.14);
+    --a-accent-border: rgba(129, 140, 248, 0.38);
+    --a-accent-ring: rgba(129, 140, 248, 0.45);
+    --a-success: #4ade80;
+    --a-warning: #fbbf24;
+    --a-error: #f87171;
+    --a-info: #60a5fa;
+    /* `#1375`:本块**不覆盖** --a-*-subtle(它们继承浅色块的 rgba),所以 --a-error-subtle
+       在这里合成出来是 rgb(42,21,24);#f87171 落在其上 6.23:1。这一支必须显式写 ——
+       少了它,继承来的 #b91c1c 落在那层深底上只有 2.66:1,而这正是本块历史上漏改过的那类。 */
+    --a-error-on-subtle: #f87171;
+    --a-warning-on-subtle: #fbbf24;   /* #1314:同 --a-error-on-subtle,少写会继承浅色的深琥珀,落在这层深底上不可读 */
+    --a-success-on-subtle: #4ade80;
+    --a-purple: #a78bfa;
+    --a-purple-subtle: rgba(167, 139, 250, 0.16);
+    --a-orange: #fb923c;
+    --a-orange-subtle: rgba(251, 146, 60, 0.16);
+    --a-tool-bash: #52525b;
+    --a-perm-allow: #818cf8;
+    --a-perm-ask: #fafafa;
+    --a-perm-readonly: #4ade80;
+    --a-user-bubble: #193767;
+    --a-user-bubble-text: #f5f9fd;
+    --a-user-bubble-link: #a5b4fc;
+    --a-shadow-md: 0 4px 12px rgba(0, 0, 0, 0.5), 0 2px 4px rgba(0, 0, 0, 0.4);
+    --a-shadow-overlay: 0 24px 64px rgba(0, 0, 0, 0.7), 0 8px 16px rgba(0, 0, 0, 0.5);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --a-dur-instant: 0ms;
+    --a-dur-fast: 0ms;
+    --a-dur-base: 0ms;
+    --a-dur-slow: 0ms;
+  }
+}
+
+/* ───────────────────────── 2. 已批 V2 层(.ui-root) ───────────────────────── */
+.ui-root {
+  color-scheme: light;
+
+  /* 外框与工作面(继承 2026-11-18:灰色外框包住圆角白色工作面) */
+  --a-bg-chrome: #efeff1;         /* 顶栏 + 窄轨 */
+  --a-bg-canvas: #ffffff;         /* 工作面 */
+  --a-bg-subtle: #f9f9fb;         /* 设置画布、托盘、表头 */
+  --a-bg-muted: #f2f2f4;          /* 悬停填充、输入框底 */
+  --a-bg-inset: #e9e9ec;          /* 轨道、按下 */
+  --a-surface: #ffffff;           /* 卡片 */
+  --a-surface-raised: #ffffff;    /* 弹层、对话框 */
+  --a-scrim: rgba(9, 9, 11, 0.40);
+
+  /* 线 */
+  --a-border-faint: #f0f0f2;      /* 行间细线 */
+  --a-border: #e4e4e7;            /* 控件、卡片描边 */
+  --a-border-strong: #d4d4d8;     /* 强调描边、悬停描边 */
+  --a-divider: rgba(9, 9, 11, 0.06);
+
+  /* 文字 */
+  --a-text: #18181b;              /* 17.7:1 */
+  --a-text-secondary: #52525b;    /*  7.7:1 */
+  --a-text-tertiary: #63636b;     /*  5.9:1 白底 / 5.1:1 外框灰 */
+  --a-text-disabled: #a1a1aa;
+
+  /* 主操作 = 墨色(取代靛蓝主色) */
+  --a-primary: #18181b;
+  --a-primary-hover: #2e2e33;
+  --a-primary-fg: #fafafa;
+  --a-ring: #71717a;              /* 焦点环,对白底 4.8:1 */
+
+  /* 叠加层(行悬停 / 按下 / 选中均为中性) */
+  --a-overlay-hover: rgba(9, 9, 11, 0.04);
+  --a-overlay-active: rgba(9, 9, 11, 0.07);
+  --a-overlay-selected: rgba(9, 9, 11, 0.06);
+
+  /* 语义色:只表达状态,不装饰 */
+  --a-success: #16a34a;  --a-success-subtle: rgba(22, 163, 74, 0.10);  --a-success-on-subtle: #166534;
+  --a-warning: #d97706;  --a-warning-subtle: rgba(217, 119, 6, 0.11);  --a-warning-on-subtle: #92400e;
+  --a-error: #dc2626;    --a-error-subtle: rgba(220, 38, 38, 0.08);    --a-error-on-subtle: #b91c1c;
+  --a-error-solid: #dc2626;       /* 白字底色(计数徽标、危险按钮),两个主题同值,4.8:1 */
+  --a-info: #2563eb;     --a-info-subtle: rgba(37, 99, 235, 0.08);     --a-info-on-subtle: #1d4ed8;
+
+  /* 运行权限四档(只读 → 无沙盒,风险递增) */
+  --a-perm-readonly: #166534;
+  --a-perm-ask: #52525b;
+  --a-perm-allow: #92400e;
+  --a-perm-unsandboxed: #b91c1c;
+
+  /* 数据可视化:六色,色相分开、明度接近 */
+  --a-chart-1: #3b6fe0;
+  --a-chart-2: #0f9f8f;
+  --a-chart-3: #e19a2c;
+  --a-chart-4: #dc6450;
+  --a-chart-5: #8590a6;
+  --a-chart-6: #5aaee6;
+  --a-chart-grid: #ededf0;
+
+  /* 时间线 */
+  --a-user-bubble: #f2f2f4;
+  --a-user-bubble-text: #18181b;
+  --a-code-bg: #f9f9fb;
+  --a-term-bg: #111113;
+  --a-term-text: #e4e4e7;
+  --a-media-scrim: rgba(15, 17, 21, 0.62);
+  --a-text-on-media: #ffffff;
+  --a-diff-add: rgba(22, 163, 74, 0.10);
+  --a-diff-del: rgba(220, 38, 38, 0.08);
+  --a-mark: rgba(225, 154, 44, 0.24);
+
+  /* 字体:系统字栈,不加载网络字体 */
+  --a-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --a-font-mono: "SF Mono", "JetBrains Mono", Menlo, ui-monospace, monospace;
+
+  /* 字号三层:标题 / 正文与数字 / 标签 */
+  --a-text-2xs: 11px;   /* 键帽、徽标 */
+  --a-text-xs: 12px;    /* 标签、表头、元信息 */
+  --a-text-sm: 12.5px;  /* 次级正文 */
+  --a-text-base: 13px;  /* 正文、行标签 */
+  --a-text-md: 14px;    /* 输入框、会话正文 */
+  --a-text-lg: 16px;    /* 卡片标题 */
+  --a-text-xl: 20px;    /* 区块标题 */
+  --a-text-2xl: 24px;   /* 页面标题 */
+  --a-text-3xl: 30px;   /* 首页问句 */
+  --a-leading-tight: 1.25;
+  --a-leading-snug: 1.4;
+  --a-leading-normal: 1.55;
+  --a-weight-normal: 400;
+  --a-weight-medium: 500;
+  --a-weight-semibold: 600;
+
+  /* 间距:只用 4 / 8 / 12 / 16 / 24 / 32 / 48 */
+  --a-space-1: 4px;
+  --a-space-2: 8px;
+  --a-space-3: 12px;
+  --a-space-4: 16px;
+  --a-space-6: 24px;
+  --a-space-8: 32px;
+  --a-space-12: 48px;
+
+  /* 圆角:控件 6 / 卡片 12 / 工作面 12 / 弹层 12 */
+  --a-radius-xs: 4px;
+  --a-radius-sm: 6px;
+  --a-radius-md: 8px;
+  --a-radius-lg: 12px;
+  --a-radius-xl: 16px;
+  --a-radius-full: 9999px;
+
+  /* 阴影:低扩散、无彩色 */
+  --a-shadow-xs: 0 1px 2px rgba(9, 9, 11, 0.05);
+  --a-shadow-sm: 0 1px 3px rgba(9, 9, 11, 0.07), 0 1px 2px rgba(9, 9, 11, 0.04);
+  --a-shadow-md: 0 6px 16px -4px rgba(9, 9, 11, 0.10), 0 2px 4px rgba(9, 9, 11, 0.04);
+  --a-shadow-overlay: 0 16px 48px -8px rgba(9, 9, 11, 0.18), 0 4px 12px rgba(9, 9, 11, 0.06);
+  --a-edge-light: inset 0 1px 0 rgba(255, 255, 255, 0.6);
+  --a-focus: 0 0 0 2px var(--a-bg-canvas), 0 0 0 4px var(--a-ring);
+
+  /* 外壳几何(继承 2026-11-18 已批方向) */
+  --a-rail-w: 48px;
+  --a-topbar-h: 44px;
+  --a-frame-gap: 4px;
+  --a-surface-r: 12px;            /* 工作面圆角 = 窗口圆角 16 − 间隙 4 */
+  --a-sidebar-w: 248px;
+  --a-rightrail-w: 440px;
+
+  /* 动效 */
+  --a-dur-fast: 120ms;
+  --a-dur-base: 180ms;
+  --a-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  --a-z-sticky: 100;
+  --a-z-dropdown: 400;
+  --a-z-modal: 900;
+  --a-z-toast: 1000;
+
+  /* 组件专用色:只在这里定义,组件规则一律消费 var() */
+  --a-on-solid: #fff;
+  --a-switch-thumb: #fff;
+  --a-shadow-thumb: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --a-tooltip-bg: #18181b; --a-tooltip-fg: #fafafa; --a-tooltip-kbd-bg: rgba(255, 255, 255, 0.14);
+  --a-traffic-close: #ff5f57; --a-traffic-min: #febc2e; --a-traffic-max: #28c840; --a-traffic-edge: rgba(0, 0, 0, 0.12);
+  --a-avatar-from: #5b6474; --a-avatar-to: #2f3540;
+  --a-syntax-keyword: #a3346c; --a-syntax-string: #2f7d3b; --a-syntax-function: #2d63c8; --a-syntax-number: #a3600a;
+  --a-media-bg: #0f0f11; --a-media-bar: #18181b; --a-media-fg: #f4f4f5; --a-media-track: rgba(255, 255, 255, 0.18); --a-media-played: #fafafa; --a-media-thumb: #fff;
+  --a-term-prompt: #7dd3a8; --a-term-dim: #8a8a94; --a-term-warn: #f2c66d; --a-term-err: #f08a78; --a-term-info: #86c8f2; --a-term-cursor: #e4e4e7;
+  /* 文件预览:纸张始终保持文件原貌(两种主题相同) */
+  --a-paper-bg: #fff; --a-paper-ink: #18181b; --a-paper-ink-2: #52525b; --a-paper-ink-3: #71717a; --a-paper-ink-4: #a1a1aa;
+  --a-paper-line: #e4e4e7; --a-paper-fill: #f4f4f5; --a-paper-fill-2: #d4d4d8; --a-paper-accent: #3b6fe0; --a-paper-alert: #b91c1c;
+  --a-paper-shadow: 0 1px 3px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.04);
+}
+
+/* 深色靠「越高越亮」表达层级:外框 < 设置画布 < 工作面 < 卡片 < 弹层。 */
+:root[data-color-scheme="dark"] .ui-root,
+.ui-root[data-color-scheme="dark"] {
+  color-scheme: dark;
+  --a-bg-chrome: #0b0b0d;
+  --a-bg-canvas: #18181b;
+  --a-bg-subtle: #131316;
+  --a-bg-muted: #232327;
+  --a-bg-inset: #2c2c31;
+  --a-surface: #1f1f23;
+  --a-surface-raised: #26262b;
+  --a-scrim: rgba(0, 0, 0, 0.60);
+
+  --a-border-faint: #26262a;
+  --a-border: #303036;
+  --a-border-strong: #42424a;
+  --a-divider: rgba(255, 255, 255, 0.07);
+
+  --a-text: #f4f4f5;
+  --a-text-secondary: #b4b4bc;
+  --a-text-tertiary: #a0a0a9;     /* 弹层 #26262b 上 5.7:1 */
+  --a-text-disabled: #55555e;
+
+  --a-primary: #f4f4f5;
+  --a-primary-hover: #dcdce0;
+  --a-primary-fg: #18181b;
+  --a-ring: #a1a1aa;
+
+  --a-overlay-hover: rgba(255, 255, 255, 0.05);
+  --a-overlay-active: rgba(255, 255, 255, 0.09);
+  --a-overlay-selected: rgba(255, 255, 255, 0.08);
+
+  --a-success: #4ade80;  --a-success-subtle: rgba(74, 222, 128, 0.13);  --a-success-on-subtle: #4ade80;
+  --a-warning: #fbbf24;  --a-warning-subtle: rgba(251, 191, 36, 0.13);  --a-warning-on-subtle: #fbbf24;
+  --a-error: #f87171;    --a-error-subtle: rgba(248, 113, 113, 0.13);   --a-error-on-subtle: #fca5a5;
+  --a-info: #60a5fa;     --a-info-subtle: rgba(96, 165, 250, 0.13);     --a-info-on-subtle: #93c5fd;
+
+  --a-perm-readonly: #4ade80;
+  --a-perm-ask: #b4b4bc;
+  --a-perm-allow: #fbbf24;
+  --a-perm-unsandboxed: #fca5a5;
+
+  --a-chart-1: #6d95f5;
+  --a-chart-2: #2fc2b0;
+  --a-chart-3: #f2b75a;
+  --a-chart-4: #f08a78;
+  --a-chart-5: #a3adc2;
+  --a-chart-6: #86c8f2;
+  --a-chart-grid: #2a2a2f;
+
+  --a-user-bubble: #26262b;
+  --a-user-bubble-text: #f4f4f5;
+  --a-code-bg: #141417;
+  --a-term-bg: #0d0d0f;
+  --a-diff-add: rgba(74, 222, 128, 0.12);
+  --a-diff-del: rgba(248, 113, 113, 0.12);
+  --a-mark: rgba(242, 183, 90, 0.22);
+
+  --a-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.5);
+  --a-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.55), 0 1px 2px rgba(0, 0, 0, 0.4);
+  --a-shadow-md: 0 8px 20px -4px rgba(0, 0, 0, 0.6), 0 2px 4px rgba(0, 0, 0, 0.4);
+  --a-shadow-overlay: 0 20px 56px -8px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --a-edge-light: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --a-switch-thumb: #a1a1aa;
+  --a-tooltip-bg: #e4e4e7; --a-tooltip-fg: #18181b; --a-tooltip-kbd-bg: rgba(0, 0, 0, 0.1);
+  --a-syntax-keyword: #f0a3c8; --a-syntax-string: #8fd49a; --a-syntax-function: #8ab4f8; --a-syntax-number: #f2b75a;
+}
+
+/* 应用没有钉主题时跟随系统(与过渡层同一规则)。 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-color-scheme="light"]):not([data-color-scheme="dark"]) .ui-root:not([data-color-scheme="light"]) {
+    color-scheme: dark;
+    --a-bg-chrome: #0b0b0d;
+    --a-bg-canvas: #18181b;
+    --a-bg-subtle: #131316;
+    --a-bg-muted: #232327;
+    --a-bg-inset: #2c2c31;
+    --a-surface: #1f1f23;
+    --a-surface-raised: #26262b;
+    --a-scrim: rgba(0, 0, 0, 0.60);
+  
+    --a-border-faint: #26262a;
+    --a-border: #303036;
+    --a-border-strong: #42424a;
+    --a-divider: rgba(255, 255, 255, 0.07);
+  
+    --a-text: #f4f4f5;
+    --a-text-secondary: #b4b4bc;
+    --a-text-tertiary: #a0a0a9;     /* 弹层 #26262b 上 5.7:1 */
+    --a-text-disabled: #55555e;
+  
+    --a-primary: #f4f4f5;
+    --a-primary-hover: #dcdce0;
+    --a-primary-fg: #18181b;
+    --a-ring: #a1a1aa;
+  
+    --a-overlay-hover: rgba(255, 255, 255, 0.05);
+    --a-overlay-active: rgba(255, 255, 255, 0.09);
+    --a-overlay-selected: rgba(255, 255, 255, 0.08);
+  
+    --a-success: #4ade80;  --a-success-subtle: rgba(74, 222, 128, 0.13);  --a-success-on-subtle: #4ade80;
+    --a-warning: #fbbf24;  --a-warning-subtle: rgba(251, 191, 36, 0.13);  --a-warning-on-subtle: #fbbf24;
+    --a-error: #f87171;    --a-error-subtle: rgba(248, 113, 113, 0.13);   --a-error-on-subtle: #fca5a5;
+    --a-info: #60a5fa;     --a-info-subtle: rgba(96, 165, 250, 0.13);     --a-info-on-subtle: #93c5fd;
+  
+    --a-perm-readonly: #4ade80;
+    --a-perm-ask: #b4b4bc;
+    --a-perm-allow: #fbbf24;
+    --a-perm-unsandboxed: #fca5a5;
+  
+    --a-chart-1: #6d95f5;
+    --a-chart-2: #2fc2b0;
+    --a-chart-3: #f2b75a;
+    --a-chart-4: #f08a78;
+    --a-chart-5: #a3adc2;
+    --a-chart-6: #86c8f2;
+    --a-chart-grid: #2a2a2f;
+  
+    --a-user-bubble: #26262b;
+    --a-user-bubble-text: #f4f4f5;
+    --a-code-bg: #141417;
+    --a-term-bg: #0d0d0f;
+    --a-diff-add: rgba(74, 222, 128, 0.12);
+    --a-diff-del: rgba(248, 113, 113, 0.12);
+    --a-mark: rgba(242, 183, 90, 0.22);
+  
+    --a-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.5);
+    --a-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.55), 0 1px 2px rgba(0, 0, 0, 0.4);
+    --a-shadow-md: 0 8px 20px -4px rgba(0, 0, 0, 0.6), 0 2px 4px rgba(0, 0, 0, 0.4);
+    --a-shadow-overlay: 0 20px 56px -8px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(255, 255, 255, 0.06);
+    --a-edge-light: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    --a-switch-thumb: #a1a1aa;
+    --a-tooltip-bg: #e4e4e7; --a-tooltip-fg: #18181b; --a-tooltip-kbd-bg: rgba(0, 0, 0, 0.1);
+    --a-syntax-keyword: #f0a3c8; --a-syntax-string: #8fd49a; --a-syntax-function: #8ab4f8; --a-syntax-number: #f2b75a;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-root { --a-dur-fast: 0ms; --a-dur-base: 0ms; }
+}

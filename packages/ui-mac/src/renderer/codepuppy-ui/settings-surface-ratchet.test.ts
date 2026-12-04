@@ -93,7 +93,7 @@ describe("Alpha Settings ownership ratchets", () => {
     expect(page).toContain("top: var(--a-topbar-h);")
     expect(page).toContain("left: var(--a-rail-w);")
     expect(page).not.toContain("inset: 0;")
-    const tokens = await Bun.file(join(root, "src/renderer/codepuppy-ui/tokens.css")).text()
+    const tokens = await Bun.file(join(root, "src/renderer/design-system/tokens.css")).text()
     expect(tokens).toMatch(/--a-topbar-h:\s*44px;/)
     // owner 2026-11-18/19:右 / 下灰边 4px;工作面圆角 = 窗口圆角 16 − gap(同心),不是另写的数。
     expect(tokens).toMatch(/--a-frame-gap:\s*4px;/)

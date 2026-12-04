@@ -93,10 +93,7 @@ describe("REQ-125 C3-term I1/I5 static ratchets", () => {
   test("terminal shell imports no upstream module and hand-rolls no engine or data channel", () => {
     const sources = codeLines(`${panel}\n${core}\n${runtimeSource}`)
     const forbidden = [
-      // I1:零上游 import —— 引擎只能经 typed seam(CodePuppyTerminalEngineChannel)进入。
-      "@opencode-ai/app",
-      "@opencode-ai/ui",
-      "@opencode-ai/session-ui",
+      // I1:引擎只能经 typed seam(CodePuppyTerminalEngineChannel)进入。
       "app/src/",
       "MessageTimeline",
       "MessagePart",

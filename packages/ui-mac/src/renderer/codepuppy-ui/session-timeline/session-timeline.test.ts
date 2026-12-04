@@ -65,7 +65,6 @@ describe("REQ-125 C5 I1 白名单静态棘轮", () => {
   test("零上游 session 组件/DOM 依赖,零命令式 DOM 查询", () => {
     const forbidden = [
       "app/src/pages/session",
-      "@opencode-ai/app/surface/session",
       "MessageTimeline",
       "MessagePart",
       "message-part",
@@ -79,24 +78,16 @@ describe("REQ-125 C5 I1 白名单静态棘轮", () => {
     forbidden.forEach((token) => expect(allSource).not.toContain(token))
   })
 
-  test("内容引擎白名单:session-ui 只允许 markdown 通道,且只在 timeline-markdown 引用", () => {
-    const specifiers = [...allSource.matchAll(/@opencode-ai\/session-ui\/[\w./-]+/g)].map((match) => match[0])
-    expect(specifiers.length).toBeGreaterThan(0)
-    expect(new Set(specifiers)).toEqual(new Set(["@opencode-ai/session-ui/markdown"]))
+  test("内容引擎白名单:Markdown 只经 features/timeline 的 RichMarkdown,且只在 timeline-markdown 引用", () => {
     for (const [name, source] of sources) {
       if (name === "timeline-markdown.tsx" || name.endsWith(".css")) continue
-      expect({ name, importsEngine: source.includes("@opencode-ai/session-ui") }).toEqual({
-        name,
-        importsEngine: false,
-      })
+      expect({ name, importsEngine: source.includes("RichMarkdown") }).toEqual({ name, importsEngine: false })
     }
   })
 
-  test("数据面只经公开 typed hooks(useServerSync/useServerSDK)进入", () => {
+  test("数据面只经自有 stores/engine-sync 的 useServerSync 进入", () => {
     const binding = sources.get("session-timeline.tsx")!
-    expect(binding).toContain(`import { useServerSDK, useServerSync } from "@opencode-ai/app"`)
-    const appImports = [...allSource.matchAll(/from "@opencode-ai\/app[^"]*"/g)].map((match) => match[0])
-    expect(new Set(appImports)).toEqual(new Set([`from "@opencode-ai/app"`]))
+    expect(binding).toContain(`import { useServerSync } from "../../stores/engine-sync"`)
   })
 })
 
@@ -117,11 +108,11 @@ describe("REQ-125 C5 I3/I6 安全渲染静态棘轮", () => {
 
   test("Markdown 只经 timeline-markdown 的引擎通道渲染,且进引擎前有界", () => {
     const markdown = sources.get("timeline-markdown.tsx")!
-    expect(markdown).toContain(`import { Markdown } from "@opencode-ai/session-ui/markdown"`)
+    expect(markdown).toContain(`from "../../features/timeline"`)
     expect(markdown).toContain("boundedText(props.text, MARKDOWN_MAX_CHARS)")
     const view = sources.get("session-timeline-view.tsx")!
     expect(view).toContain("<TimelineMarkdown")
-    expect(view).not.toContain(`from "@opencode-ai/session-ui/markdown"`)
+    expect(view).not.toContain(`from "../../features/timeline"`)
   })
 })
 

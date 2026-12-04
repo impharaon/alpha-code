@@ -222,7 +222,6 @@ beforeAll(async () => {
   attach(await readiness)
   await until(() => activity.snapshot().complete, "initial activity snapshot")
   const out = join(root, "render")
-  // @opencode-ai/app/vite is typed against its own vite copy; its last entry is the Solid plugin.
   await build({ configFile: false, logLevel: "silent", plugins: [solidPlugin()], build: { outDir: out, lib: { entry: join(import.meta.dir, "../renderer/codepuppy-ui/network-egress-test-runtime.tsx"), formats: ["es"], fileName: () => "runtime.js" }, rollupOptions: { output: { inlineDynamicImports: true } } } })
   GlobalRegistrator.register()
   Object.assign(globalThis, nativeHTTP)

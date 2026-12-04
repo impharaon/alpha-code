@@ -3,7 +3,6 @@
 import { fileURLToPath } from "node:url"
 import { rendererPlugins } from "../scripts/renderer-vite"
 import { defineConfig } from "vite"
-import { UPSTREAM_LOGO_ALIAS } from "../scripts/upstream-logo-alias.ts"
 
 const providersStub = fileURLToPath(new URL("./providers-stub.ts", import.meta.url))
 
@@ -20,6 +19,5 @@ export default defineConfig({
     },
     ...rendererPlugins(),
   ],
-  resolve: { alias: [UPSTREAM_LOGO_ALIAS] },
   server: { port: 5198, strictPort: true, fs: { allow: [fileURLToPath(new URL("../../..", import.meta.url))] } },
 })

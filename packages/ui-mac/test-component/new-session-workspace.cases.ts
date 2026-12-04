@@ -98,37 +98,11 @@ const server = {
 const [dockMessages, setDockMessages] = solid.createSignal<Array<{ role: "user" | "assistant"; agent: string; id?: string; parentID?: string; time?: { created: number } }> | undefined>([])
 const [dockHistoryLoading, setDockHistoryLoading] = solid.createSignal(false)
 const [dockHistoryMore, setDockHistoryMore] = solid.createSignal(false)
-mock.module("@opencode-ai/app", () => ({
-  useTabs: () => tabs,
-  useServer: () => server,
-  // #925:生产的 `ServerConnection.Key.make` 就是 brand cast(packages/codepuppy-app/src/context/server.tsx:238),
-  // 这里如实照抄 —— 收口 effect 写回 draft 的值不经任何变换。
-  ServerConnection: { Key: { make: (v: string) => v } },
-  // #582(PR#954 审计 Major-2):真 SessionComposerDock 也要在本 harness 挂得起来。
-  // dock 只从这个 barrel 取 ServerSDK/ServerSync/审批双通道;斜杠登记判据用不到审批面与
-  // 模型用量环,全部给成惰性缺席(client 缺席 ⇒ modelContract.list 拒绝 ⇒ 用量环隐藏;
-  // dir 上下文缺席 ⇒ 审批 feed 不建,fail-closed 无审批挂起)—— onSlashCommand 与它们无关。
-  useLayout: () => ({ tabs: () => ({ all: () => [], active: () => undefined }) }),
-  useServerSDK: () => () => ({ client: undefined, ensureDirSdkContext: () => undefined }),
-  useServerSync: () => () => ({ session: {
-    data: { get message() { return { "session-9": dockMessages() } }, todo: {}, question: {}, info: {} },
-    history: { loading: () => dockHistoryLoading(), more: () => dockHistoryMore() },
-  } }),
-  createPermissionChannelSource: () => ({ list: async () => [], subscribe: () => () => {} }),
-}))
 /** #894:叶真正跳去了哪里。路由本体不参与 —— 记的是叶交给 `useNavigate()` 的那个 href,
  *  再由生产的 `parseRoute` 读回去,编码与解码是两条相反的路,不构成自指等价链。 */
 const navigateCalls: string[] = []
 // 首页右栏(HomeRightPanel)被新对话页引入:终端窄导出换成空壳,免得把整套终端引擎与 codepuppy-ui 组件拉进来。
 let terminalSurface: Record<string, unknown> | undefined
-mock.module("@opencode-ai/app/surface/terminal", () => ({
-  Terminal: () => null,
-  useTerminal: () => {
-    if (terminalSurface) return terminalSurface
-    throw new Error("no terminal engine in this test")
-  },
-  WorkspaceTerminalProvider: (props: { children: unknown }) => props.children,
-}))
 
 mock.module("@solidjs/router", () => ({
   useSearchParams: () => [{}, () => {}],

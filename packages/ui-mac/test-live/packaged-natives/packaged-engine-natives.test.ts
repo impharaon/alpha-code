@@ -7,10 +7,10 @@ import { resolveEngineStoragePaths } from "../../src/main/engine-paths"
 // .node 经 Electron 的 asar 层装载,打进 asar 的会被解到临时目录(未签名的包里装得上,签名包的库校验不认)。所以这里:
 //   · 运行时:node_modules 里的 Electron(与出货同版本,出货包自己的 Electron 关了 RunAsNode fuse)以 ELECTRON_RUN_AS_NODE 装
 //     **包里的** engine chunk(engine-driver.ts),生产 buildEngineServerOptions 起引擎(文件监听开,同 main 默认);
-//   · 消费方:桌面的生产引擎适配器(engine-adapter createEngineFetch,口令补法同 main 的 onBeforeSendHeaders)发冻结界面发的
-//     v1 请求;终端 WebSocket 地址由冻结 app 的 terminalWebSocketURL 拼(renderer 直连引擎,不经适配器)。
-// 三格:终端 ⇒ 建 PTY、取票、连 WebSocket、执行 `echo` 一条算式读回结果;文件监听 ⇒ 订阅 `/global/event`,在工作区写文件,收到
-// `file.watcher.updated`;文件搜索 ⇒ git 工作区里 `/find/file` 找到刚建的文件。包里的 FFF 不可用(fff-node 从 chunk 旁的
+//   · 消费方:renderer 的生产 services(原生引擎客户端 engine-client、终端 pty-client,口令补法同 main 的 onBeforeSendHeaders),
+//     终端 WebSocket 地址由 pty-client 的 ptyConnectURL 拼(renderer 直连引擎)。
+// 三格:终端 ⇒ 建 PTY、取票、连 WebSocket、执行 `echo` 一条算式读回结果;文件监听 ⇒ 订阅引擎事件流,在工作区写文件,收到
+// `filesystem.changed`;文件搜索 ⇒ git 工作区里文件查找找到刚建的文件。包里的 FFF 不可用(fff-node 从 chunk 旁的
 // node_modules 找动态库,不读前导代码给的 FFF_BINARY_PATH),引擎对它走 ripgrep —— 与 0.1.26 相同(那时 node 端 FFF 是空实现);
 // 若 FFF 被尝试却装不上,引擎回空列表并记 `failed to initialize fff`,这一格红。
 //
@@ -27,8 +27,8 @@ import { dirname, join, resolve } from "node:path"
 import { ISOLATED_KEYS, isInside, isolatedEnv, testRoot } from "../../../../scripts/test-isolation/env"
 import { engineAuthorization } from "../../src/main/engine-authorization"
 import { buildCodePuppyBootstrap } from "../../src/main/codepuppy-bootstrap-build"
-import { createEngineFetch, type EngineFetch } from "../../src/engine-adapter"
-import { terminalWebSocketURL } from "../../../codepuppy-app/src/utils/terminal-websocket-url"
+import { createEngineClient, type EngineClient } from "../../src/renderer/services/engine-client"
+import { createPtyClient, ptyConnectURL } from "../../src/renderer/services/pty-client"
 import type { DriverInput } from "./engine-driver"
 
 const describeDarwin = process.platform === "darwin" ? describe : describe.skip
@@ -45,7 +45,8 @@ describeDarwin("`#1669` 安装包里的引擎原生资源:终端 / 文件监听 
   let engine: ChildProcess | undefined
   const engineLog: string[] = []
   let origin = ""
-  let adapter: EngineFetch
+  let engineHttp: typeof fetch
+  let client: EngineClient
 
   beforeAll(async () => {
     if (!existsSync(join(APP, "Contents", "Resources", "app.asar"))) throw new Error(`no packaged app at ${APP}(本次测量作废:先打包)`)
@@ -106,12 +107,12 @@ describeDarwin("`#1669` 安装包里的引擎原生资源:终端 / 文件监听 
     }
     origin = new URL(origin).origin
     // 与 main 的 onBeforeSendHeaders 同一件事:发往引擎源的请求补口令。
-    const engineHttp = ((input: RequestInfo | URL, init?: RequestInit) => {
+    engineHttp = ((input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init)
       request.headers.set("authorization", engineAuthorization(PASSWORD))
       return fetch(request)
     }) as typeof fetch
-    adapter = createEngineFetch({ isEngineOrigin: (candidate) => candidate === origin, fetch: engineHttp })
+    client = createEngineClient({ type: "http", http: { url: origin } }, { fetch: engineHttp })
   }, 120_000)
 
   afterAll(async () => {
@@ -120,29 +121,13 @@ describeDarwin("`#1669` 安装包里的引擎原生资源:终端 / 文件监听 
     if (driverDir) rmSync(driverDir, { recursive: true, force: true })
   })
 
-  const url = (path: string, query: Record<string, string> = {}) => {
-    const target = new URL(path, origin)
-    target.searchParams.set("directory", workspace)
-    for (const [key, value] of Object.entries(query)) target.searchParams.set(key, value)
-    return target
-  }
-  const send = async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
-    const response = await adapter(url(path), {
-      method,
-      headers: { "content-type": "application/json", ...headers },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
-    })
-    const text = await response.text()
-    return { status: response.status, json: (text ? JSON.parse(text) : undefined) as any, text }
-  }
-
   test("终端:包里的 node-pty 起得来 shell,命令的输出经 WebSocket 读得回", async () => {
-    const created = await send("POST", "/pty", { title: "终端 1" })
-    expect(created.status, `${created.text}\n${engineLog.join("").slice(-2000)}`).toBe(200)
-    const ticket = await send("POST", `/pty/${created.json.id}/connect-token`, undefined, { "x-opencode-ticket": "1" })
-    expect(ticket.status, ticket.text).toBe(200)
-    const socket = new WebSocket(terminalWebSocketURL({ url: origin, id: created.json.id, directory: workspace, cursor: 0, ticket: ticket.json.ticket }))
+    const pty = createPtyClient({ url: origin, directory: workspace, fetch: engineHttp })
+    const created = await pty.create({ title: "终端 1" }).catch((error) => {
+      throw new Error(`${error}\n${engineLog.join("").slice(-2000)}`)
+    })
+    const ticket = await pty.connectToken(created.id)
+    const socket = new WebSocket(ptyConnectURL({ url: origin, directory: workspace }, created.id, 0, ticket))
     socket.binaryType = "arraybuffer"
     let output = ""
     const echoed = new Promise<void>((done, fail) => {
@@ -170,28 +155,20 @@ describeDarwin("`#1669` 安装包里的引擎原生资源:终端 / 文件监听 
     }
   }, 60_000)
 
-  test("文件监听:工作区里新建的文件经 /global/event 到达(file.watcher.updated)", async () => {
-    expect((await send("GET", "/path")).status).toBe(200) // 先把这个目录的 Location 起起来(它装项目监听)
+  test("文件监听:工作区里新建的文件经引擎事件流到达(filesystem.changed)", async () => {
+    await client.file.list(workspace) // 先把这个目录的 Location 起起来(它装项目监听)
     const abort = new AbortController()
-    const stream = await adapter(url("/global/event"), { signal: abort.signal })
-    expect(stream.status).toBe(200)
-    const reader = stream.body!.getReader()
-    const decoder = new TextDecoder()
+    const iterator = client.api.event.subscribe({ signal: abort.signal })[Symbol.asyncIterator]()
+    const first = await iterator.next()
+    expect(first.done ? undefined : first.value.type).toBe("server.connected")
     const target = "cp-native-watched.txt"
-    let seen = ""
     let observed = false
     const reading = (async () => {
       while (!observed) {
-        const { value, done } = await reader.read()
-        if (done) return
-        seen += decoder.decode(value, { stream: true })
-        for (const block of seen.split("\n\n").slice(0, -1)) {
-          const data = block.split("\n").find((line) => line.startsWith("data: "))
-          if (!data) continue
-          const event = JSON.parse(data.slice(6)) as { payload?: { type?: string; properties?: { file?: string } } }
-          if (event.payload?.type === "file.watcher.updated" && event.payload.properties?.file?.endsWith(target)) observed = true
-        }
-        seen = seen.slice(seen.lastIndexOf("\n\n") + 2)
+        const next = await iterator.next()
+        if (next.done) return
+        const data = next.value.data as { file?: string } | undefined
+        if (next.value.type === "filesystem.changed" && data?.file?.endsWith(target)) observed = true
       }
     })().catch(() => {})
     // 订阅建立与 FSEvents 起步都不报完成信号:每 500 ms 写一次,15 s 内收到即成立。
@@ -202,13 +179,11 @@ describeDarwin("`#1669` 安装包里的引擎原生资源:终端 / 文件监听 
     }
     abort.abort()
     await reading
-    expect(observed, `no file.watcher.updated for ${target} within 15 s\n${engineLog.join("").slice(-2000)}`).toBe(true)
+    expect(observed, `no filesystem.changed for ${target} within 15 s\n${engineLog.join("").slice(-2000)}`).toBe(true)
   }, 60_000)
 
-  test("文件搜索:git 工作区里刚建的文件经 /find/file 找得到", async () => {
-    const searched = await adapter(url("/find/file", { query: "needle", dirs: "false" }), { signal: AbortSignal.timeout(30_000) })
-    expect(searched.status).toBe(200)
-    const paths = (await searched.json()) as string[]
+  test("文件搜索:git 工作区里刚建的文件经文件查找找得到", async () => {
+    const paths = await client.file.find(workspace, "needle", { dirs: false })
     expect(paths, engineLog.join("").slice(-2000)).toContain(NEEDLE)
     expect(engineLog.join("")).not.toContain("failed to initialize fff")
   }, 60_000)

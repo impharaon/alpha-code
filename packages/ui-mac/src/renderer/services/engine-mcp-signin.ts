@@ -1,5 +1,5 @@
 // `#1910` 2b:MCP 连接、登录(OAuth)与服务端要用户输入(elicitation)直接对原生 `@opencode/client/promise`。
-// 沿用 engine-adapter/opencode2 的 mcp-sign-in.ts、routes.ts authenticateMcp 与 v1-shapes.ts(I-01、U6、`#1724` H2):
+// 承接已退役引擎适配器的 mcp-sign-in.ts、routes.ts authenticateMcp 与 v1-shapes.ts(I-01、U6、`#1724` H2):
 // 登录进行中经登记处让界面交回回调地址或取消;失败状态的 Code Puppy 登记码只用 schema 包的 `parseFailureCode` 读回。
 import type { FormInfo, McpServer } from "@opencode/client/promise"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"

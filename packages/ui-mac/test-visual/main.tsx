@@ -1,7 +1,7 @@
 // REQ-229 / REQ-230 视觉 harness 入口。场景经 `?scene=` 选择,`?theme=dark` 切深色。
 // 挂的全是生产组件(SessionTimelineView / ProcessRow / PermissionDialog / CodePuppyComposerRuntime);
 // 只有数据(消息、part、模型目录)与 IPC(window.api、SDK)是桩。
-import type { ModelV2Info, PermissionV2Request } from "@opencode-ai/sdk/v2/client"
+import type { ApprovalRequest as PermissionV2Request, ModelInfo as ModelV2Info } from "../src/shared/engine-types"
 import { render } from "solid-js/web"
 import { createSignal, type JSX } from "solid-js"
 import { researchTurn } from "../test-component/process-fold.fixture"

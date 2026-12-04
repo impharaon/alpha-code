@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test"
 import type { Message, ModelInfo as ModelV2Info, QuestionInfo, Session, Todo } from "../../../shared/engine-types"
-import type { ElicitationField, McpElicitationRequest } from "../../../engine-adapter/contract/elicitation"
+import type { ElicitationField, McpElicitationRequest } from "../../../shared/engine-types"
 import { hrefFor } from "../../../shared/route-manifest"
 import { projectTimelineRows } from "../session-timeline/timeline-model"
 import {

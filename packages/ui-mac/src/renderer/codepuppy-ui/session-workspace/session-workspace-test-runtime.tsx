@@ -1,4 +1,4 @@
-import type { QuestionRequest } from "@opencode-ai/sdk/v2/client"
+import type { QuestionRequest } from "../../../shared/engine-types"
 import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
 import type { CodePuppyTerminalEngineChannel } from "../session-rail/terminal/terminal-rail-core"

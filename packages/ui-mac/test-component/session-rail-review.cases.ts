@@ -32,7 +32,8 @@ const runtime = await import("../src/renderer/codepuppy-ui/session-rail/review/r
 // Major-2: run the real data container against a controllable fake of the
 // typed useServerSync channel (behavior assertions, not source strings).
 const fakeSync = await import("../src/renderer/codepuppy-ui/session-rail/review/review-fake-sync")
-mock.module("@opencode-ai/app", () => ({ useServerSync: fakeSync.useServerSync }))
+const engineSync = await import("../src/renderer/stores/engine-sync")
+mock.module("../src/renderer/stores/engine-sync", () => ({ ...engineSync, useServerSync: fakeSync.useServerSync }))
 const containerRuntime = await import("../src/renderer/codepuppy-ui/session-rail/review/review-container-test-runtime")
 
 const disposers: Array<() => void> = []

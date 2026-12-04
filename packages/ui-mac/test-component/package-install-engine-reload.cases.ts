@@ -100,7 +100,6 @@ const createOpencodeClientStub = (options?: { directory?: string }) => ({
     },
   },
 })
-mock.module("@opencode-ai/sdk/v2/client", () => ({ createOpencodeClient: createOpencodeClientStub }))
 
 // ── ② main 侧进程边界替身 ────────────────────────────────────────────────────────────────
 type IpcSender = { id: number; on?: (n: string, l: () => void) => void; once?: (n: string, l: () => void) => void }

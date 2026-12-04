@@ -20,42 +20,7 @@ const filesByDirectory: Record<string, Array<{ name: string; path: string; type:
   "/work/beta": [{ name: "beta-only.ts", path: "beta-only.ts", type: "file", ignored: false }],
 }
 
-mock.module("@opencode-ai/app", () => ({
-  useServerSDK: () => () => ({
-    scope: "sidecar",
-    ensureDirSdkContext: (directory: string) => ({
-      client: {
-        file: {
-          list: async () => {
-            listedDirectories.push(directory)
-            return { data: filesByDirectory[directory] ?? [] }
-          },
-        },
-        find: { files: async () => ({ data: [] }) },
-      },
-      event: { on: () => () => {} },
-    }),
-  }),
-  // 会话版文件面板才用到;首页变体不得碰它们。
-  useLayout: () => {
-    throw new Error("home files panel must not read the session layout store")
-  },
-  useServerSync: () => {
-    throw new Error("home files panel must not read the session sync store")
-  },
-}))
 
-mock.module("@opencode-ai/app/surface/terminal", () => ({
-  Terminal: () => null,
-  // 终端 provider 缺席时引擎读不到 —— 终端页落空态,与会话页 channel 缺席同一条路径。
-  useTerminal: () => {
-    throw new Error("no terminal engine in this test")
-  },
-  WorkspaceTerminalProvider: (props: { directory: string; children: unknown }) => {
-    terminalScopes.push(props.directory)
-    return props.children
-  },
-}))
 
 Bun.plugin({
   name: "home-right-panel-component-test",

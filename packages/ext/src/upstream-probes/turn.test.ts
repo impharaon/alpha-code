@@ -3,7 +3,7 @@
 //
 //   P1  A turn ends with exactly one `session.execution.succeeded | failed | interrupted` frame, and the engine never
 //       sends v1 `session.status` / `session.idle` (schema/src/session-event.ts:248-259). The adapter synthesizes
-//       busy / idle from these (packages/ui-mac/src/engine-adapter/events.ts).
+//       busy / idle from these (packages/ui-mac/src/renderer/services/engine-events.ts).
 //   (P6, the stored read-directory text, retired with I-05 contract B: the adapter no longer parses it; the directory
 //   card's display comes from the read tool's structured listing, pinned on the real upstream read tool by
 //   packages/ext/src/policy/register-policy.test.ts "I-05 B".)
@@ -16,7 +16,7 @@
 //
 // Each probe also feeds its checker a known-bad copy of the real sample, so a checker that cannot fail is caught here.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { toV1Messages } from "../../../ui-mac/src/engine-adapter/opencode2/v1-shapes"
+import { toMessages as toV1Messages } from "../../../ui-mac/src/renderer/services/engine-shapes"
 import { ATTACHMENT_METADATA_KEY } from "../../../ui-mac/src/shared/attachment-path"
 import { stagedAttachmentOfText } from "../attachment-reader-hooks"
 import { stagedAttachmentPart } from "../staged-attachment-part"
@@ -69,11 +69,11 @@ describe("P1 turn end events", () => {
   }, 60_000)
 
   for (const outcome of ["succeeded", "failed", "interrupted"])
-    test(`[packages/ui-mac/src/engine-adapter/events.ts] a ${outcome} turn ends with session.execution.${outcome} and no v1 session.status / session.idle`, () => {
+    test(`[packages/ui-mac/src/renderer/services/engine-events.ts] a ${outcome} turn ends with session.execution.${outcome} and no v1 session.status / session.idle`, () => {
       expect(turnEndProblems(engine.frames, sessions[outcome]!, `session.execution.${outcome}`)).toEqual([])
     })
 
-  test("[packages/ui-mac/src/engine-adapter/events.ts] known bad: the checker rejects a v1 idle frame and a missing terminal frame", () => {
+  test("[packages/ui-mac/src/renderer/services/engine-events.ts] known bad: the checker rejects a v1 idle frame and a missing terminal frame", () => {
     const id = sessions.succeeded!
     const own = engine.frames.filter((frame) => frame.data?.sessionID === id)
     expect(turnEndProblems([...own, { type: "session.idle", data: { sessionID: id } }], id, "session.execution.succeeded").length).toBeGreaterThan(0)
@@ -115,7 +115,7 @@ describe("P7 data: attachments", () => {
     requests = engine.hookCalls().filter((call) => call.sessionID === sessionID)
   }, 60_000)
 
-  test("[packages/ui-mac/src/engine-adapter/v1-shapes.ts] the stored part has mime text/plain and its name, and the card's meta comes back", () => {
+  test("[packages/ui-mac/src/renderer/services/engine-shapes.ts] the stored part has mime text/plain and its name, and the card's meta comes back", () => {
     const files = messages.filter((message) => message.type === "user").flatMap((message) => message.files ?? [])
     expect(files.map((file: any) => [file.mime, file.name])).toEqual([["text/plain", stagedAttachmentPart(META).name]])
     expect(metasInStore(sessionID, messages)).toEqual([META])
@@ -179,12 +179,12 @@ describe("P8 shell output by cursor", () => {
     await engine.turnEnded(sessionID)
   }, 60_000)
 
-  test("[packages/ui-mac/src/engine-adapter/events.ts] the output arrives live by cursor, without gaps or repeats, and nothing past the end", () => {
+  test("[packages/ui-mac/src/renderer/services/engine-events.ts] the output arrives live by cursor, without gaps or repeats, and nothing past the end", () => {
     expect(pageProblems(pages, "line1\nline2\nline3\n")).toEqual([])
     expect(finalPage?.output).toBe("")
   })
 
-  test("[packages/ui-mac/src/engine-adapter/events.ts] known bad: a repeated page and a cursor that goes back are both caught", () => {
+  test("[packages/ui-mac/src/renderer/services/engine-events.ts] known bad: a repeated page and a cursor that goes back are both caught", () => {
     const withOutput = pages.findIndex((page) => page.output)
     const repeated = [...pages.slice(0, withOutput + 1), pages[withOutput]!, ...pages.slice(withOutput + 1)]
     expect(pageProblems(repeated, "line1\nline2\nline3\n").length).toBeGreaterThan(0)

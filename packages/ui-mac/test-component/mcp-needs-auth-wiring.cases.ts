@@ -109,10 +109,6 @@ const fakeClient = {
 }
 const clientDirectories: Array<string | undefined> = []
 let statusesByDirectory: Record<string, StatusMap> | undefined
-mock.module("@opencode-ai/sdk/v2/client", () => ({ createOpencodeClient: (options: { directory?: string }) => {
-  clientDirectories.push(options.directory)
-  return { ...fakeClient, mcp: { ...fakeClient.mcp, status: async () => ({ data: statusesByDirectory ? statusesByDirectory[options.directory ?? ""] : engineStatus }) } }
-} }))
 
 // 云连接器卡只在「已登录 + platform」时展示状态与动作。`#624` 起 `platformStatus` 也进判据,
 // 故这里改成**可驱动**的:用例设完 `authStateForCase` 再 mount,订阅时回放当前值。

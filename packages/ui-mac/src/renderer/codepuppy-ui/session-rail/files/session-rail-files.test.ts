@@ -37,7 +37,6 @@ describe("REQ-125 C3 files panel real Solid mount", () => {
 describe("REQ-125 C3 I1 whitelist ratchet (baseline §③)", () => {
   test("never touches upstream session DOM, components, or non-whitelisted modules", () => {
     const forbidden = [
-      "@opencode-ai/app/surface/session",
       "app/src/pages/session",
       "MessageTimeline",
       "MessagePart",

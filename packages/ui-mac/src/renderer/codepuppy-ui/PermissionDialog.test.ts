@@ -3,10 +3,10 @@ import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:tes
 import solidPlugin from "vite-plugin-solid"
 import type {
   PermissionRequest as PermissionV1Request,
-  PermissionV2DecisionCommand,
-  PermissionV2DecisionReceipt,
-  PermissionV2Request,
-} from "@opencode-ai/sdk/v2/client"
+  ApprovalCommand as PermissionV2DecisionCommand,
+  ApprovalReceipt as PermissionV2DecisionReceipt,
+  ApprovalRequest as PermissionV2Request,
+} from "../../shared/engine-types"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -15,10 +15,9 @@ import { build } from "vite"
 import type { createComponent } from "solid-js"
 import type { render } from "solid-js/web"
 import type { createPermissionDecisionCommand, expiryLabel, PermissionDialog } from "./PermissionDialog"
-import type { PermissionWatcher } from "./permission-watcher"
 import { dict as en } from "../i18n/en"
 import { dict as zh } from "../i18n/zh"
-import { adaptPermissionV1Request } from "../../../../codepuppy-app/src/context/permission-v1-adapter"
+import { toApprovalRequest } from "../services/engine-approvals"
 import { classifyPermissionRequest } from "../../../../ext/src/policy/risk"
 
 type TestRuntime = {
@@ -26,14 +25,11 @@ type TestRuntime = {
   render: typeof render
   createPermissionDecisionCommand: typeof createPermissionDecisionCommand
   expiryLabel: typeof expiryLabel
-  approveDirectoryBeforeReply: typeof import("../../engine-adapter/contract/receipts").approveDirectoryBeforeReply
+  approveDirectoryBeforeReply: typeof import("../../shared/permission-fingerprint").approveDirectoryBeforeReply
   PermissionDialog: typeof PermissionDialog
-  PermissionWatcher: typeof PermissionWatcher
   resetAuthRecoveryForTests: () => void
 }
 
-type PermissionClient = Parameters<typeof PermissionWatcher>[0]["client"]
-type PermissionListeners = Parameters<PermissionClient["subscribe"]>[0]
 
 const runtimeDirectory = mkdtempSync(join(tmpdir(), "codepuppy-permission-render-"))
 await build({
@@ -152,22 +148,6 @@ function mount(
   )
   disposers.push(dispose)
   return { textarea, dispose }
-}
-
-function mountWatcher(client: PermissionClient) {
-  const host = document.createElement("div")
-  document.body.append(host)
-  disposers.push(
-    runtime.render(
-      () =>
-        runtime.createComponent(runtime.PermissionWatcher, {
-          sessionID: request.sessionID,
-          projectID: "prj_alpha",
-          client,
-        }),
-      host,
-    ),
-  )
 }
 
 async function flush() {
@@ -432,229 +412,19 @@ describe("Alpha Permission real Solid render", () => {
   })
 })
 
-describe("Alpha Permission watcher reconciliation", () => {
-  test("does not resurrect an auto-denied malformed request from stale snapshots or asked events", async () => {
-    const malformed = { ...request, id: "per_ui_malformed", expiresAt: -1 } as unknown as PermissionV2Request
-    const commands: PermissionV2DecisionCommand[] = []
-    let listeners: PermissionListeners | undefined
-    mountWatcher({
-      list: async () => [malformed],
-      reply: async (_requestID, command) => {
-        commands.push(command)
-        return receipt(command, malformed)
-      },
-      subscribe: (value) => {
-        listeners = value
-        return () => {}
-      },
-    })
-    await flush()
-
-    expect(commands.map((command) => command.decision)).toEqual(["reject"])
-    expect(document.querySelector("[role='dialog']")).toBeNull()
-
-    listeners!.asked(malformed)
-    listeners!.connected()
-    await flush()
-
-    expect(commands.map((command) => command.decision)).toEqual(["reject"])
-    expect(document.querySelector("[role='dialog']")).toBeNull()
-  })
-
-  test("merges asked and replied events that arrive while the initial list is deferred", async () => {
-    const fresh = { ...request, id: "per_ui_2", action: "edit", resources: ["src/new.ts"] }
-    let settleList: ((requests: PermissionV2Request[]) => void) | undefined
-    const initialList = new Promise<PermissionV2Request[]>((resolve) => {
-      settleList = resolve
-    })
-    let listeners: PermissionListeners | undefined
-    mountWatcher({
-      list: () => initialList,
-      reply: async (_requestID, command) => receipt(command),
-      subscribe: (value) => {
-        listeners = value
-        return () => {}
-      },
-    })
-
-    listeners!.asked(fresh)
-    listeners!.replied({
-      requestID: request.id,
-      sessionID: request.sessionID,
-      requestFingerprint: request.fingerprint,
-      decisionID: "pdec_initial_replied",
-      decision: "reject",
-      committedAt: 1_893_456_000_001,
-      resolvedRequestIDs: [request.id],
-    })
-    settleList!([request])
-    await flush()
-
-    expect(document.querySelector('[data-permission-fact="action"]')?.textContent).toBe("改文件")
-    expect(document.querySelector('[data-permission-fact="resources"]')?.textContent).toContain("src/new.ts")
-    // 已被回复的那条(运行命令 pwd)没有复活。
-    expect(document.querySelector("[role='dialog']")?.textContent).not.toContain("运行命令")
-    expect(document.querySelector("[role='dialog']")?.textContent).not.toContain("pwd")
-  })
-
-  test("fail-closed fallback: list failure presents nothing and grants nothing, SSE asked stays unpresented", async () => {
-    // Codex 审计 Blocker-2 复现:独立兜底面在 list 失败期间不得保留旧请求呈现、
-    // 不得把 SSE 增量单独合并成可放行的 UI;快照恢复后才恢复呈现。
-    let listCalls = 0
-    const replies: string[] = []
-    let listeners: PermissionListeners | undefined
-    mountWatcher({
-      list: async () => {
-        listCalls += 1
-        if (listCalls === 1) throw new Error("channel down")
-        return [request]
-      },
-      reply: async (requestID, command) => {
-        replies.push(requestID)
-        return receipt(command)
-      },
-      subscribe: (value) => {
-        listeners = value
-        return () => {}
-      },
-    })
-    await flush()
-
-    expect(document.querySelector("[role='dialog']")).toBeNull()
-
-    listeners!.asked({ ...request, id: "per_ui_live" })
-    await flush()
-    expect(document.querySelector("[role='dialog']")).toBeNull()
-    expect(replies).toEqual([])
-
-    listeners!.connected()
-    await flush()
-    expect(listCalls).toBe(2)
-    expect(document.querySelector("[role='dialog']")).not.toBeNull()
-    expect(document.querySelector('[data-permission-fact="action"]')?.textContent).toBe("运行命令")
-  })
-
-  test("presents a valid request without auto-denial (unwrap regression, sole-surface path)", async () => {
-    // 审批呈现唯一路径 = watcher 的 PermissionDialog(owner 裁决 2026-07-25,dock 让位
-    // 机制已删):合法请求必须呈现,且 store 代理不得把它误判为核不实而触发自动拒绝。
-    const replies: string[] = []
-    mountWatcher({
-      list: async () => [request],
-      reply: async (requestID, command) => {
-        replies.push(`${requestID}:${command.decision}`)
-        return receipt(command)
-      },
-      subscribe: () => () => {},
-    })
-    await flush()
-    expect(replies).toEqual([])
-    expect(document.querySelector("[role='dialog']")).not.toBeNull()
-    expect(document.querySelectorAll("[role='dialog']")).toHaveLength(1)
-  })
-
-  test("#561 被 store 观察过的合法请求照常呈现,点「允许一次」真的发出 once", async () => {
-    // #561:solid store 的 $PROXY 是**非枚举符号键**,却被 exactFactRecord 的 Reflect.ownKeys
-    // 计入 ⇒ 键数 3 ≠ 2 ⇒ 合法请求被判「核不实」⇒ onMount 自动 reject。用户可观察的后果是
-    // 该弹的授权框没弹、动作被拒、且没有任何提示 —— 所以断言必须落在「框在不在、发出去的
-    // 决定是什么」,不能断言 permissionRequestFacts 这类内层纯函数。
-    //
-    // 夹具必须是自己的深拷贝:污染 configurable:false 不可撤销,碰了模块级 request 会永久
-    // 污染同文件后续用例。JSON 往返同时把「数据域恒是 JSON wire」这条前提摆在明面上。
-    const observed = runtime.observeThroughStore(
-      JSON.parse(JSON.stringify({ ...request, id: "per_ui_observed" })) as PermissionV2Request,
-    )
-    // 先证明夹具真的造出了已知的坏 —— 否则 store 若没注入成功,这条用例会因为「什么都没
-    // 发生」而假绿(观测手段自己有盲区)。
-    expect(Object.getOwnPropertySymbols(observed.subject).length).toBeGreaterThan(0)
-    expect(Object.getOwnPropertySymbols(observed.scope).length).toBeGreaterThan(0)
-    // 而 wire 上真实存在的字段一个不多一个不少 —— 严格核验本来就该放行它。
-    expect(Object.keys(observed.subject)).toEqual(["kind", "id"])
-    expect(Object.keys(observed.scope)).toEqual(["kind", "sessionID"])
-
-    const replies: string[] = []
-    mountWatcher({
-      list: async () => [observed],
-      reply: async (requestID, command) => {
-        replies.push(`${requestID}:${command.decision}`)
-        return receipt(command, observed)
-      },
-      subscribe: () => () => {},
-    })
-    await flush()
-
-    expect(replies).toEqual([])
-    expect(document.querySelector("[role='dialog']")).not.toBeNull()
-    expect(document.querySelector('[data-permission-fact="action"]')?.textContent).toBe("运行命令")
-    expect(document.querySelector('[data-permission-fact="scope"]')?.textContent).toContain("本次会话")
-    expect(decision("once").disabled).toBeFalse()
-
-    decision("once").click()
-    await flush()
-    expect(replies).toEqual(["per_ui_observed:once"])
-  })
-
-  test("r1-1 生产 watcher 按登录态写范围行:读到 logged-in 才写当前账户,读不到或登出写未登录", async () => {
-    const identity = v1Identity("policy")
-    const client = (): PermissionClient => ({
-      list: async () => [identity],
-      reply: async (_requestID, command) => receipt(command, identity),
-      subscribe: () => () => {},
-    })
-    mountWatcher(client())
-    await flush()
-    expect(rememberBox()?.querySelector("small")?.textContent).toBe("当前项目 · 未登录")
-    disposers.splice(0).forEach((dispose) => dispose())
-    await flush()
-
-    runtime.resetAuthRecoveryForTests()
-    authState = Promise.resolve({ status: "logged-in", mode: "platform" })
-    mountWatcher(client())
-    await flush()
-    await flush()
-    expect(rememberBox()?.querySelector("small")?.textContent).toBe("当前项目 · 当前账户 · 可在设置里撤回")
-  })
-
-  test("reconciles missed asked and replied events after server reconnects", async () => {
-    const stale = { ...request, id: "per_ui_stale", action: "bash", resources: ["old/**"] }
-    const fresh = { ...request, id: "per_ui_fresh", action: "edit", resources: ["new/**"] }
-    const snapshots = [[stale], [fresh]]
-    let listeners: PermissionListeners | undefined
-    let listCalls = 0
-    mountWatcher({
-      list: async () => {
-        listCalls += 1
-        return snapshots.shift() ?? []
-      },
-      reply: async (_requestID, command) => receipt(command),
-      subscribe: (value) => {
-        listeners = value
-        return () => {}
-      },
-    })
-    await flush()
-    expect(document.querySelector('[data-permission-fact="resources"]')?.textContent).toContain("old/**")
-
-    listeners!.connected()
-    await flush()
-
-    expect(listCalls).toBe(2)
-    expect(document.querySelector('[data-permission-fact="resources"]')?.textContent).toContain("new/**")
-    expect(document.querySelector("[role='dialog']")?.textContent).not.toContain("old/**")
-  })
-})
-
 // dock 审批卡与 claim 抢占机制已随 owner 裁决(2026-07-25)删除:仓内唯一审批呈现面 =
 // PermissionWatcher 的 PermissionDialog;反向闸门见 takeover-adapter-coexistence.test.ts。
 
 // ═══ REQ-236 `#1575`:中间按钮按请求种类,卡上写清记住什么 ═══════════════════════════════
 //
-// 夹具一律经**生产适配器** `adaptPermissionV1Request` 投影 —— 审批卡在生产里看到的 v1 请求就是这样来的,
+// 夹具一律经**生产投影** `toApprovalRequest`(services/engine-approvals)—— 审批卡在生产里看到的请求就是这样来的,
 // 不手写投影后的形状。原始 v1 请求的形状取自引擎的真实 ask 点(每条注明出处)。
 const BINDING = `sha256:${"b".repeat(64)}`
 
 function v1(raw: Omit<PermissionV1Request, "sessionID" | "tool">, agent = "codepuppy-ask") {
-  return adaptPermissionV1Request(
+  return toApprovalRequest(
     { ...raw, sessionID: "ses_ui_1", tool: { messageID: "msg_ui_1", callID: "call_ui_1" } },
+    "f".repeat(64),
     agent,
   )
 }
@@ -1182,7 +952,7 @@ describe("REQ-236 #1617 确认卡只写人话", () => {
 
 // ═══ `#1314` 风险档位标签:批准面板标题行 ═══════════════════════════════════════════════
 //
-// 分类结论取**真分类器**的输出,经生产适配器 `adaptPermissionV1Request` 投影(`v1()`),与生产里审批卡看到的形状一致。
+// 分类结论取**真分类器**的输出,经生产投影 `toApprovalRequest` (`v1()`),与生产里审批卡看到的形状一致。
 describe("#1314 批准面板的风险标签", () => {
   const classify = (permission: string, patterns: string[], metadata: Record<string, unknown> = {}) =>
     // #1758 AC-06 / design §4.1: trusted Location roots are required; keep every card/ARIA assertion below.

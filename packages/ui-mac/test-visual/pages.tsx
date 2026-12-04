@@ -1,8 +1,8 @@
 // 页面级视觉 harness 入口(新外壳 · 本车道各面)。场景经 `?scene=` 选择,`?theme=dark` 切深色。
-// 挂的全是生产组件(SessionTimelineView / PermissionDialog / CodePuppyComposerRuntime / SessionNotFound /
-// CodePuppyOnboarding / AutomationPanel / CodePuppySettings),只有数据与 IPC 是桩;
+// 挂的全是生产组件(SessionTimelineView / PermissionDialog / CodePuppyComposerRuntime /
+// CodePuppyOnboarding / AutomationPanel / SettingsPage),只有数据与 IPC 是桩;
 // 顶栏 / 窄轨 / 侧栏由 `.pv-*` 画的静态占位代替(那是壳车道的东西,这里只用来核对页面的位置与留白)。
-import type { PermissionV2Request } from "@opencode-ai/sdk/v2/client"
+import type { ApprovalRequest as PermissionV2Request } from "../src/shared/engine-types"
 import { render } from "solid-js/web"
 import { createSignal, type JSX } from "solid-js"
 import { MemoryRouter, Route } from "@solidjs/router"
@@ -16,11 +16,10 @@ import { projectTimelineRows, type TimelineRow } from "../src/renderer/codepuppy
 import { SessionTimelineView } from "../src/renderer/codepuppy-ui/session-timeline/session-timeline-view"
 import { PermissionDialog } from "../src/renderer/codepuppy-ui/PermissionDialog"
 import { CodePuppyComposerRuntime } from "../src/renderer/codepuppy-ui/codepuppy-composer"
-import { SessionNotFound } from "../../codepuppy-app/src/pages/session-not-found"
 import { CodePuppyOnboarding } from "../src/renderer/codepuppy-ui/CodePuppyOnboarding"
 import { AutomationPanel } from "../src/renderer/automations/automation-panel"
 import { setAutomationOpen } from "../src/renderer/automations/automation-state"
-import { CodePuppySettings } from "../src/renderer/codepuppy-ui/settings"
+import { createSettingsStore, SettingsPage } from "../src/renderer/features/settings"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../src/shared/settings-adapters"
 import { setLocale, t } from "../src/renderer/i18n"
 import "../src/renderer/codepuppy-ui/base.css"
@@ -268,17 +267,6 @@ function Session(): JSX.Element {
 }
 
 function Page(): JSX.Element {
-  if (scene === "not-found")
-    return (
-      <Chrome title="找不到对话" sidebar>
-        <SessionNotFound
-          title={t("session.error.notFound" as never)}
-          description={t("session.error.notFound.description" as never)}
-          action={t("session.error.notFound.newSession" as never)}
-          onAction={() => {}}
-        />
-      </Chrome>
-    )
   if (scene === "onboarding")
     return (
       <Chrome title="新对话" sidebar>
@@ -299,21 +287,18 @@ function Page(): JSX.Element {
   }
   if (scene === "settings") {
     document.body.dataset.codepuppySidebar = "open"
-    const settingsApi = {
-      settings: {
-        read: async () => ({ ok: true, value: structuredClone(CODEPUPPY_SETTINGS_DEFAULTS), revision: "s1:initial" }) as never,
-        validate: async () => ({ ok: true }) as never,
-        write: async (input: { value: unknown }) => ({ ok: true, changed: true, value: input.value, revision: "s1:saved" }) as never,
-      },
-      extensionStorage: {
-        snapshot: async () => ({ state: "not-run", result: null }) as never,
-        inspect: async () => ({ code: "ok", blobsTotal: 12, sweepableCount: 3, sweptCount: 0, keptByGrace: 0, warningCount: 0 }) as never,
-        collect: async () => ({ code: "ok", blobsTotal: 9, sweepableCount: 0, sweptCount: 3, keptByGrace: 0, warningCount: 0 }) as never,
-      },
-    }
+    // 设置页读写只经注入的 store(生产里是 window 级串行协调器);这里给它一份默认值权威。
+    let value = structuredClone(CODEPUPPY_SETTINGS_DEFAULTS)
+    let revision = 0
+    const store = createSettingsStore({
+      read: async () => ({ ok: true, value, revision: `s${revision}` }),
+      update: async (change) => ((value = change(value)), { value, revision: `s${++revision}` }),
+      repair: async () => ({ value, revision: `s${++revision}` }),
+      subscribe: () => () => {},
+    })
     return (
       <Chrome title="设置" sidebar>
-        <CodePuppySettings open={true} onClose={() => {}} api={settingsApi as never} />
+        <SettingsPage section="general" store={store} />
       </Chrome>
     )
   }

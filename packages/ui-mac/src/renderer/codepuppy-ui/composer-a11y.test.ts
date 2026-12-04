@@ -17,11 +17,6 @@ await build({
   configFile: false,
   logLevel: "silent",
   plugins: [solidPlugin()],
-  resolve: {
-    alias: {
-      "@opencode-ai/app": join(import.meta.dir, "composer-a11y-app-stub.ts"),
-    },
-  },
   build: {
     emptyOutDir: true,
     outDir: runtimeDirectory,

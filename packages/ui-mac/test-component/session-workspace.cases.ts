@@ -31,7 +31,7 @@ const runtime = await import("../src/renderer/codepuppy-ui/session-workspace/ses
 const rightPanel = await import("../src/renderer/codepuppy-ui/session-workspace/right-panel-state")
 const terminalPanelModule = await import("../src/renderer/codepuppy-ui/session-rail/terminal/terminal-rail-panel")
 const { SessionElicitationCard } = await import("../src/renderer/codepuppy-ui/session-workspace/session-elicitation-card")
-import type { ElicitationField, McpElicitationReply } from "../src/engine-adapter/contract/elicitation"
+import type { ElicitationField, McpElicitationReply } from "../src/shared/engine-types"
 const disposers: Array<() => void> = []
 
 beforeEach(() => {

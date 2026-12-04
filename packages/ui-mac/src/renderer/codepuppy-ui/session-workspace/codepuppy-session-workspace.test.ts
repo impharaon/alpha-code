@@ -136,7 +136,6 @@ describe("REQ-125 #862 edit resend production behavior", () => {
 describe("REQ-125 C1b I1 and Recovery static ratchets", () => {
   test("does not import or query upstream session DOM and no longer embeds SessionPage", () => {
     const forbidden = [
-      "@opencode-ai/app/surface/session",
       "app/src/pages/session",
       "MessageTimeline",
       "MessagePart",

@@ -1,7 +1,5 @@
 // REQ-125 C5 — 时间线视图真实 Solid 挂载(happy-dom)。
-// Markdown 引擎(@opencode-ai/session-ui/markdown)带 Vite `?worker&url` 依赖,bun 无法装载,
-// 在此 mock 成透传 text 的 stub —— 引擎本体的 sanitize/Shiki 契约不在本 suite 复测
-// (那是上游包与静态断言的领域),本 suite 只验行 → DOM 的组合正确性。
+// 正文经 features/timeline 的 RichMarkdown 渲染;本 suite 只验行 → DOM 的组合正确性。
 import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
@@ -79,19 +77,6 @@ function rectOf(top: number, height: number) {
 // Major-2 契约的引擎侧计数器:count = 引擎收到的(text/streaming)更新次数。
 const engineRuns = { count: 0, lastStreaming: undefined as boolean | undefined }
 
-mock.module("@opencode-ai/session-ui/markdown", () => ({
-  Markdown: (props: { text?: string; streaming?: boolean; class?: string }) => {
-    const el = document.createElement("div")
-    el.setAttribute("data-md-stub", "")
-    if (props.class) el.className = props.class
-    solid.createRenderEffect(() => {
-      engineRuns.count += 1
-      engineRuns.lastStreaming = props.streaming
-      el.textContent = props.text ?? ""
-    })
-    return el
-  },
-}))
 
 // ── #589 真闸门的假环境(审计 R1 Blocker:旧闸门只断言测试桩,没执行生产 handler)──
 // typed hooks/路由/live context 以受控假件供给,生产绑定层(session-timeline.tsx 的
@@ -111,49 +96,7 @@ const bindingData: {
 const bindingSyncCalls: unknown[][] = []
 let bindingSyncImpl: () => Promise<void> = () => Promise.resolve()
 
-let bindingAccountClient: ReturnType<typeof import("../src/engine-adapter/contract/v1").createOpencodeClient> | undefined
-mock.module("@opencode-ai/app", () => ({
-  useLayout: () => ({ tabs: () => ({ all: () => [], active: () => undefined }) }),
-  useServerSDK: () => () => ({
-    scope: "sidecar",
-    ensureDirSdkContext: () => ({
-      client: { file: { list: async () => ({ data: [] }) } },
-      event: { on: () => () => {} },
-    }),
-    client: {
-      mcp: {
-        auth: { authenticate: (args: { name: string }) => bindingAccountClient!.mcp.auth.authenticate(args) },
-        status: () => bindingAccountClient!.mcp.status(),
-      },
-      // #652:续钮与 composer 共用同一条发送入口 = v1 session.promptAsync。
-      session: {
-        promptAsync: (args: unknown) => {
-          sdkPromptCalls.push(args)
-          return sdkPromptImpl()
-        },
-      },
-      v2: {
-        session: {
-          prompt: (args: unknown) => {
-            v2PromptCalls.push(args)
-            return Promise.resolve({ data: {} })
-          },
-        },
-      },
-    },
-  }),
-  useServerSync: () => () => ({
-    data: { provider: { all: new Map() } },
-    session: {
-      sync: (...args: unknown[]) => {
-        bindingSyncCalls.push(args)
-        return bindingSyncImpl()
-      },
-      data: bindingData,
-      history: { more: () => false, loading: () => false, loadMore: () => Promise.resolve() },
-    },
-  }),
-}))
+let bindingAccountClient: import("../src/renderer/services/engine-client").EngineClient | undefined
 mock.module("@solidjs/router", () => ({ useNavigate: () => () => {} }))
 mock.module("../src/renderer/codepuppy-ui/session-workspace/codepuppy-session-workspace", () => ({
   useCodePuppySessionLiveContext: () => ({
@@ -5115,25 +5058,24 @@ describe("#1649 对话小字", () => {
 
 
 test("BC4 production timeline intent reaches the existing SDK OAuth adapter and opens the system browser with one click",async()=>{
- const {createEngineFetch}=await import("../src/engine-adapter/index")
- const {createOpencodeClient}=await import("../src/engine-adapter/contract/v1")
- // Keep the OAuth attempt shape from the final real-engine sample; vary only this case's identity and URL.
- const samples=await import("../src/engine-adapter/fixtures/passthrough.json")
+ const {createEngineClient}=await import("../src/renderer/services/engine-client")
+ // OAuth attempt shape recorded from a real 2.x engine (attemptID/url/instructions/mode/paste/time); identity and URL vary per case.
+ const attempt={attemptID:"attempt",url:"https://auth.example/authorize",instructions:"Authorize docs in your browser. This window will close automatically.",mode:"auto",paste:true,time:{created:1796315932675,expires:1796316532675}}
  const opened:string[]=[]
  const requests:Request[]=[]
  let authenticated=false
  const engine="http://127.0.0.1:47007"
- const fetch=createEngineFetch({isEngineOrigin:origin=>origin===engine,fetch:fetchStub(async(input,init)=>{
+ const fetch=fetchStub(async(input,init)=>{
   const request=new Request(input,init);requests.push(request)
   const path=new URL(request.url).pathname
   if(path==="/api/integration")return Response.json({data:[{id:"mcp_docs",name:"docs",metadata:{source:"mcp"}}]})
   if(path==="/api/integration/mcp_docs")return Response.json({data:{methods:[{type:"oauth",id:"oauth"}]}})
-  if(path==="/api/integration/mcp_docs/connect/oauth")return Response.json({data:{...samples.default.exchanges["POST /api/integration/:integrationID/connect/oauth"].body.data,attemptID:"attempt",url:"https://auth.example/authorize"}})
+  if(path==="/api/integration/mcp_docs/connect/oauth")return Response.json({data:attempt})
   if(path==="/api/integration/mcp_docs/connect/oauth/attempt"){authenticated=true;return Response.json({data:{status:"complete"}})}
   if(path==="/api/mcp")return Response.json({data:[{name:"docs",status:{status:authenticated?"connected":"needs_auth"}}]})
   return new Response("Unexpected engine route",{status:500})
- })})
- bindingAccountClient=createOpencodeClient({baseUrl:engine,directory:"/tmp/workspace",fetch:fetch as typeof globalThis.fetch})
+ })
+ bindingAccountClient=createEngineClient({type:"http",http:{url:engine}},{fetch})
  const previous=window.api
  const pack={packageId:"bc4-main-package",displayName:"Docs",rootComponentName:"docs",version:"recorded",origin:"local-import",source:{kind:"local-folder",path:"/Users/me/plugins/local"},desiredState:"enabled",installedGraphDigest:"digest",components:[]}
  Object.assign(window,{api:{...previous,openLink:(url:string)=>{opened.push(url)},ext:{hubRequest:async()=>null,installedPackages:async()=>({ok:true,packages:[pack]}),hubView:async()=>({directory:"/tmp/workspace",rows:[],warnings:[]}),packageAuthorization:async()=>({ok:true,packageId:pack.packageId,items:[{kind:"mcp-oauth",componentId:"mcp_docs",prerequisiteId:"oauth",serviceName:"docs",label:"Docs",authenticated,status:authenticated?"connected":"needs_auth"}]}),onHubViewChanged:()=>()=>{}}}})

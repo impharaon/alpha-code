@@ -218,24 +218,20 @@ describe("REQ-125 #554 channel minting (I8 identity binding, fail-closed)", () =
 })
 
 describe("REQ-125 #554 I1 whitelist channel static ratchets", () => {
-  test("the narrow terminal export has exactly one renderer consumer: the adapter file", () => {
+  test("the terminal channel store reaches the session UI only through the adapter (the shell root provides it)", () => {
     const importers: string[] = []
     for (const file of walk(RENDERER)) {
-      if (codeLines(readFileSync(file, "utf8")).includes("@opencode-ai/app/surface/terminal")) {
-        importers.push(relative(RENDERER, file))
-      }
+      if (/-test-runtime\./.test(file)) continue
+      if (/from "[^"]*stores\/terminal-channel"/.test(codeLines(readFileSync(file, "utf8")))) importers.push(relative(RENDERER, file))
     }
-    expect(importers).toEqual([ADAPTER_REL])
+    expect(importers.sort()).toEqual([ADAPTER_REL, "shell/root.tsx"].sort())
   })
 
-  test("the adapter imports the engine only through the narrow export and touches no other upstream face", () => {
+  test("the adapter imports no upstream package and touches no upstream DOM", () => {
     const code = codeLines(adapterSource)
-    const upstreamImports = [...code.matchAll(/from "(@opencode-ai\/[^"]+)"/g)].map((match) => match[1])
-    expect(upstreamImports).toEqual(["@opencode-ai/app/surface/terminal"])
-    for (const token of ["@opencode-ai/ui", "@opencode-ai/session-ui", "app/src/", "querySelector", "MutationObserver"]) {
-      expect(code).not.toContain(token)
-    }
-    // 引擎与数据通道不得在 alpha 侧重实现(白名单 = 复用,不是重写)。
+    expect(code).not.toMatch(/from "@opencode/)
+    for (const token of ["app/src/", "querySelector", "MutationObserver"]) expect(code).not.toContain(token)
+    // 引擎与数据通道不得在适配器里重实现:模拟器与 PTY socket 只在自有 services(下一条)。
     expect(code).not.toContain("ghostty-web")
     expect(code).not.toContain("new WebSocket")
   })

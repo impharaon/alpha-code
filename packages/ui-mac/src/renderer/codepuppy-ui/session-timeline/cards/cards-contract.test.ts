@@ -19,9 +19,6 @@ describe("REQ-125 C6 I1 白名单静态棘轮(cards)", () => {
   test("零上游 session 组件/DOM 依赖,零命令式 DOM 查询", () => {
     const forbidden = [
       "app/src/pages/session",
-      "@opencode-ai/app",
-      "@opencode-ai/session-ui",
-      "@opencode-ai/ui",
       "MessageTimeline",
       "MessagePart",
       "message-part",

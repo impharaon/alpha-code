@@ -115,7 +115,6 @@ const fakeClient = {
     dispose: async () => ({ data: {}, error: undefined }),
   },
 }
-mock.module("@opencode-ai/sdk/v2/client", () => ({ createOpencodeClient: () => fakeClient }))
 type AuthStateForCase = { status: "logged-in" | "logged-out"; mode: "platform" | "byok"; platformStatus: "ready" | "recovering" }
 const LOGGED_OUT: AuthStateForCase = { status: "logged-out", mode: "byok", platformStatus: "ready" }
 /** `#1897` H2:云卡的灰显跟着登录态走;各用例在 mount 之前改它,`reset()` 还原为未登录。 */

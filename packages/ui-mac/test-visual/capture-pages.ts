@@ -15,7 +15,7 @@ const frameFile = resolve(here, "../../../docs/design/2026-11-18-ui-refresh/fram
 mkdirSync(out, { recursive: true })
 
 // 名字 → 查询串;session-steps = 对话页不带批准面板(看展开的步骤列表)
-const SCENES = ["session", "session-steps", "install-card", "not-found", "onboarding", "automation", "settings"] as const
+const SCENES = ["session", "session-steps", "install-card", "onboarding", "automation", "settings"] as const
 const QUERY: Record<string, string> = { "session-steps": "scene=session&panel=0" }
 const SIZES = [
   { w: 1440, h: 900 },
@@ -65,7 +65,7 @@ try {
   const page = await browser2.newPage({ viewport: { width: 1600, height: 1000 } })
   await page.goto(pathToFileURL(frameFile).href, { waitUntil: "load" })
   await page.waitForTimeout(500)
-  for (const id of ["session", "session-dark", "install-card", "not-found", "onboarding", "automation", "settings"]) {
+  for (const id of ["session", "session-dark", "install-card", "onboarding", "automation", "settings"]) {
     const el = page.locator(`#${id}`)
     await el.screenshot({ path: resolve(out, `frame-${id}.png`) })
   }

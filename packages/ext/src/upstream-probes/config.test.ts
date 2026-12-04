@@ -9,8 +9,8 @@
 //       skill.ts `sources()`): each project sees only its own `.codepuppy/skills`, new skills without a restart
 //       (packages/ui-mac/src/main/codepuppy-config-injection.ts PROJECT_SKILLS_ENTRY).
 //   P10 Each remote MCP registers one OAuth integration: `metadata.source = "mcp"`, `name` = the server name, id
-//       `mcp_<sha1(name \0 url)[0:16]>` (core/src/mcp/index.ts register). The adapter finds it by source + name
-//       (packages/ui-mac/src/engine-adapter/routes.ts authenticateMcp); stored MCP logins are keyed by the id, so a
+//       `mcp_<sha1(name \0 url)[0:16]>` (core/src/mcp/index.ts register). The renderer service finds it by source + name
+//       (packages/ui-mac/src/renderer/services/engine-mcp-signin.ts authenticateMcp); stored MCP logins are keyed by the id, so a
 //       changed derivation orphans them on upgrade.
 //   P11 A higher document replaces a lower document's MCP server of the same name whole, no deep merge
 //       (core/src/config/plugin/mcp.ts `servers.set`) — why Code Puppy neutralizes a server with a complete entry
@@ -171,13 +171,13 @@ function identityProblems(found: Integration[], name: string, url: string): stri
 }
 
 describe("P10 remote MCP integration identity", () => {
-  test("[packages/ui-mac/src/engine-adapter/routes.ts] one mcp integration per remote server, named after it, with an oauth method and id mcp_<sha1(name\\0url)[0:16]>", async () => {
+  test("[packages/ui-mac/src/renderer/services/engine-mcp-signin.ts] one mcp integration per remote server, named after it, with an oauth method and id mcp_<sha1(name\\0url)[0:16]>", async () => {
     const found = await mcpIntegrations()
     expect(identityProblems(found, "probe", MCP_URL)).toEqual([])
     expect(identityProblems(found, "probe-twin", MCP_URL)).toEqual([])
   })
 
-  test("[packages/ui-mac/src/engine-adapter/routes.ts] known bad: the checker rejects an id derived from another url", async () => {
+  test("[packages/ui-mac/src/renderer/services/engine-mcp-signin.ts] known bad: the checker rejects an id derived from another url", async () => {
     expect(identityProblems(await mcpIntegrations(), "probe", "http://127.0.0.1:2/mcp")).toHaveLength(1)
   })
 })

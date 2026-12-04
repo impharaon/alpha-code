@@ -1,5 +1,5 @@
 // REQ-125 C2 — harness runtime for the data container (`SessionRailReviewPanel`).
-// The cases file mocks "@opencode-ai/app" with review-fake-sync BEFORE importing
+// The cases file mocks stores/engine-sync with review-fake-sync BEFORE importing
 // this module, so the real container code runs end-to-end against a
 // controllable typed channel: real load trigger, real keyed-store reads, real
 // identity binding (I8) — behavior, not source-string, assertions.

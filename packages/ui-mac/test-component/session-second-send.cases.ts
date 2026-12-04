@@ -65,16 +65,6 @@ class ObserverStub {
   disconnect() {}
 }
 
-mock.module("@opencode-ai/session-ui/markdown", () => ({
-  Markdown: (props: { text?: string; class?: string }) => {
-    const el = document.createElement("div")
-    if (props.class) el.className = props.class
-    solid.createRenderEffect(() => {
-      el.textContent = props.text ?? ""
-    })
-    return el
-  },
-}))
 
 const SESSION_ID = "ses_652"
 const DIRECTORY = "/tmp/workspace"
@@ -224,19 +214,6 @@ mock.module("../src/renderer/codepuppy-ui/session-workspace/codepuppy-session-wo
       title: "整理架构说明",
     }),
     accepts: () => true,
-  }),
-}))
-mock.module("@opencode-ai/app", () => ({
-  useServerSDK: () => () => ({ client: sdkClient }),
-  useServerSync: () => () => ({
-    session: {
-      sync: () => Promise.resolve(),
-      get data() {
-        storeVersion()
-        return engine
-      },
-      history: { more: () => false, loading: () => false, loadMore: () => Promise.resolve() },
-    },
   }),
 }))
 

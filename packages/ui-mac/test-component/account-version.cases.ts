@@ -46,11 +46,6 @@ Bun.plugin({
 })
 
 // —— 替身面(装饰/传输,不是被测语义;同 overlay-close.cases.ts)——————————————————
-mock.module("@opencode-ai/ui/v2/icon", () => ({ Icon: () => null }))
-mock.module("@opencode-ai/ui/v2/project-avatar-v2", () => ({ ProjectAvatar: () => null }))
-mock.module("@opencode-ai/ui/theme/context", () => ({
-  useTheme: () => ({ colorScheme: () => "dark", setColorScheme: () => {} }),
-}))
 mock.module("../src/renderer/codepuppy-ui/providers", () => ({
   useCommand: () => ({ options: [], register: () => {}, trigger: () => {}, show: () => {}, hide: () => {} }),
   ServerConnection: { key: () => "sidecar", Key: { make: (value: string) => value } },
@@ -62,7 +57,6 @@ mock.module("../src/renderer/codepuppy-ui/providers", () => ({
   useContractHealth: () => () => null,
   ContractHealthProvider: (props: { children?: unknown }) => props.children,
 }))
-mock.module("@opencode-ai/sdk/v2/client", () => ({ createOpencodeClient: () => sdkStub() }))
 
 function sdkStub(): unknown {
   const fail = async () => ({ data: undefined, error: { message: "offline in test" } })

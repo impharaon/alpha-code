@@ -279,19 +279,10 @@ globalThis.fetch = ((input: unknown, init?: RequestInit) => {
 // #1642: production timeline binding, driven by the same public store shape as session-second-send.cases.ts.
 let pendingSessionID = "ses_pending_1642"
 const pendingData = { message: {} as Record<string, unknown[]>, part: {} as Record<string, unknown[]>, session_status: {} }
-mock.module("@opencode-ai/app", () => ({
-  useLayout: () => ({ tabs: () => ({ all: () => [], active: () => undefined }) }),
-  useServerSDK: () => () => ({ client: {} }),
-  useServerSync: () => () => ({
-    data: { provider: { all: new Map() } },
-    session: { sync: async () => {}, data: pendingData, history: { more: () => false, loading: () => false } },
-  }),
-}))
 mock.module("@solidjs/router", () => ({ useNavigate: () => () => {} }))
 mock.module("../src/renderer/codepuppy-ui/session-workspace/codepuppy-session-workspace", () => ({
   useCodePuppySessionLiveContext: () => ({ current: () => ({ identity: { serverKey: "sidecar", directory: "/repos/alpha-code", sessionID: pendingSessionID } }) }),
 }))
-mock.module("@opencode-ai/session-ui/markdown", () => ({ Markdown: () => document.createElement("div") }))
 class PendingObserver {
   observe() {}
   unobserve() {}

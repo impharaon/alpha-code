@@ -10,7 +10,7 @@ import type { createComponent, createSignal } from "solid-js"
 import type { render } from "solid-js/web"
 import type { DIALOG_TITLE_ERROR, Dialog } from "./Dialog"
 import type { ExtAuthzDialogState, ExtStandaloneAuthzDialog } from "../extensions/ext-authz"
-import type { McpSignIn, McpSignIns } from "../../engine-adapter/contract/mcp-sign-in"
+import type { McpSignIn, McpSignIns } from "../../shared/engine-types"
 import type { McpSignInDialog } from "./mcp-sign-in-dialog"
 
 type TestRuntime = {

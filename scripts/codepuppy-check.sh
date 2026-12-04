@@ -417,9 +417,17 @@ else
   echo "    ✗ tests failed"; fail=1
 fi
 
-# [6/14] 已退役(INT-test-suite-health I-13):原「assert gate files」逐条点名手写登记簿的精确条数,
-# 每加删一个测试都要手改、夜间因此反复断。测试发现唯一声明在 `.gate-tests`([5/14] 与 `--full` 都按它跑),
-# 步号保留空位以免全仓 `[N/14]` 引用整体漂移。
+echo "▶ [6/14] frontend design-system gate (ADR-056 §3 / ADR-057 决定 4)"
+# 原 [6/14]「assert gate files」已退役(INT-test-suite-health I-13),本位由前端设计系统门接用。
+# 这一步在 codepuppy-ci 里**没有对应**,故不进 CI_STEPS。判据:TypeScript AST 查 renderer 生产源码里的原生控件、
+# 冒充组件的 role、原生 title、内联颜色;CSS 声明级查颜色字面量与 --a-* 重声明;静态/动态 import 查四层单向图。
+# 新五层(design-system/stores/services/features/shell)零容忍,存量路径按 scripts/frontend-design-ratchet.tsv
+# 双向棘轮(多了红,少了而没降登记也红)。行为判据:packages/ui-mac/src/renderer/design-system/ratchet-gate.test.ts。
+if bun scripts/assert-frontend-design-system.ts; then
+  :
+else
+  echo "    ✗ frontend design-system gate failed"; fail=1
+fi
 
 # 串行 [7]/[8]/[12]/[14]:短静态检查与库存输出顺序打印;后台探针仍在运行,不占测试 worker。
 echo "▶ [7/14] seed assets present (B7)"

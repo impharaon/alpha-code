@@ -226,6 +226,12 @@ cases 文件头记录了逐条反向验证(去掉身份比较、坏格式收起�
 - 2026-12-04 · 3D · 纯模块只切了类型来源与数据源无关的部分(模型选择器/默认模型/输入框状态/模型契约/停靠区模型列表/MCP 登录卡改读 `shared/engine-types`);仍由冻结 store 喂数据的(`pending-image-sends`、时间线 `Message`/`Part`)保持 v1 类型,实测一切就在调用点断开(`session-timeline.tsx:152`)。
 - 2026-12-04 · 3D · 权威登记册 `adr033-decision-receipt`、`l1r-review-turn-supply` 改指 `renderer/services/engine-{approvals,events}.ts`,证明用例在 `services/engine-sync.test.ts`(原生客户端走生产连线、引擎换成内存实现),各带一次变异转红记录;未新增真引擎 `*.engine.cases.ts`。
 
+### 集成(3A + 3B + 3C + 3D 合入之后)
+
+- 已接线(`b0a9355880`):`AppShell` 是组合点,挂上 3C 的四节设置页(账户与用量、模型与服务商、记忆与存储、运行环境;卸载时撤)与顶栏 `ActivityPill`(「回到对话」:来源会话在侧栏清单里就打开,否则在来源目录开新对话)。四个 3C 页面去掉自带的 `PageScaffold`,页头由设置页给,一节一个标题;「记忆与存储」里 3A 的扩展存储组只在 3C 页没挂时兜底,可回收缓存只出现一次。证明:`test-component/app-shell.cases.ts`「设置页的账户、模型、记忆、运行环境四节挂的是 3C 的页面」(宿主行 10 → 11 条);去掉一条 `registerSettingsSlot` 实测转红。
+- 2026-12-04 · **`RootShell` 切换、卸 `AppInterface`、删五个冻结包 / `.tgz` / `engine-adapter/` / `frontend/` / `tabs-preclean` 未做**。brief 按「约 10 个有状态消费方」估算;实测(本分支 `e93301fa3d`):① 生产代码 34 个文件、15,822 行仍从冻结包或 `src/engine-adapter/` 取数据或类型 —— 时间线(`timeline-model` 1,614、`tool-card-model` 1,912、`tool-cards` 1,161、`process-fold` 766 等)、输入框停靠区与工作区、审阅、文件栏、终端、侧栏(`codepuppy-sidebar` 1,596、`use-projects` 809)、定制中心(`use-extensions` 1,191)、审批卡(766)、`composer-autocomplete`(852)、`index.tsx`(637,经 `AppInterface` 的 home / newSession / session 三个 surface、引导、恢复、深链);它们调的是冻结 v1 SDK(`client.session.promptAsync`、`client.file.list`、`client.find.files`…)与冻结 `useServerSync().session.data`,新 `services/engine-client` 与 `stores/engine-sync` 的入口与形状不同,逐个改调用点;② 96 个测试 / 用例 / 替身文件引冻结包或适配器(含单一审批面、会话第二次发送、时间线、`use-projects` 的真组件闸门),删包前要改到新 store 或随旧件删除;③ `src/engine-adapter/` 约 6 万行(含测试)。按 ADR-037 决策 5 这些只能在同一次切换里一起换代,不能先挂 `RootShell` 再逐个迁。建议拆分(依赖顺序,各自带真组件闸门):**I-1** 会话工作区数据层(时间线、停靠区、审阅、文件、终端改读 `stores/engine-sync` / `services/engine-client`;`timeline-markdown` 换 `features/timeline` 的 `RichMarkdown`,右栏换 `features/preview` 的 `SessionRightRail`,停靠区换 `features/session-dock`);**I-2** 侧栏项目、定制中心、后台问题、新对话、审批卡(同提交删 `engine-v1:` 指纹回落);**I-3** `index.tsx` 改挂 `RootShell` + `ShellRoutes` + `AppShell`(⌘K 文件结果打开到唯一预览页签),删 `@` 别名;**I-4** 删五包、`.tgz`、`engine-adapter/`、`frontend/`、`tabs-preclean`,同步 `codepuppy-check.sh` / `codepuppy-ci.yml`、north-star、`.gate-*`、各登记簿与文档。
+- 2026-12-04 · 运行环境页 WSL 的「打开设置」本次没接:新外壳里没有 WSL 设置面(旧入口在 `renderer/wsl/`),按钮在缺 `onOpenSettings` 时不显示;随 I-3 接到 WSL 连接管理。
+
 ## Slice 4 · 发版 v0.3.2(#1912)
 
 - 依据:owner U-05「本session 作为 0.3.2 的发包全部纳入本期开发」;发布流程归 delivery-ship。

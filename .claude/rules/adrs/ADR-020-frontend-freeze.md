@@ -5,7 +5,11 @@ status: superseded
 superseded-by: ADR-034
 date: 2026-07-03
 related: ADR-016, ADR-004, ADR-005, ADR-034
+superseded_by: ADR-056
 ---
+
+> **2026-12-04 取代/修订**：[ADR-056](ADR-056-frontend-sovereignty-and-module-graph.md)。最终由 ADR-056 替代；ADR-034 曾取代本 ADR 的冻结机制，现 pin/patch 亦退役。 accepted 记录架构决定，不表示生产已实现；旧正文保留供追溯。
+
 
 > **⚠️ 已被 [ADR-034](ADR-034-frontend-rolling-pin.md) supersede(owner 2026-07-21)。** 冻结机制每次 sync
 > 丢弃上游前端更新、并擦掉 alpha 加进冻结包的 seam(#451/#452 已被擦),与 owner「持续白嫖上游 opencode

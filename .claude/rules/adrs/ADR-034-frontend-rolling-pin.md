@@ -1,11 +1,15 @@
 ---
 id: ADR-034
 title: 前端滚动 pin(B 方案):packages/{app,ui} 从「冻结」迁到「pin + 补丁序列」,持续白嫖上游前端
-status: accepted
+status: superseded
 date: 2026-07-21
 related: [ADR-016, ADR-020, ADR-027, ADR-029]
 supersedes: ADR-020
+superseded_by: ADR-056
 ---
+
+> **2026-12-04 取代/修订**：[ADR-056](ADR-056-frontend-sovereignty-and-module-graph.md)。整体替代。pin、补丁往返与月更前端规则退役；不影响上游引擎同步与后端守卫。 accepted 记录架构决定，不表示生产已实现；旧正文保留供追溯。
+
 
 > **状态:accepted(owner 2026-07-21 拍板 B-月更)。** 本 ADR **supersede ADR-020(前端冻结)**,
 > 并反转 ADR-016「放弃白嫖上游前端」的前提。起因:冻结机制每次 sync 都丢弃上游前端更新、并擦掉

@@ -16,7 +16,8 @@
 
 ## 界面
 - 改界面先读 `docs/design/PAGE-MAP.md`(各面状态、代码入口、当前稿)与 `docs/design/system/`;契约见 `docs/design/system/contributing.md`,稿件模型见 `docs/design/README.md`。
-- Token:只用 `--a-*`,新值加进 `packages/ui-mac/src/renderer/codepuppy-ui/tokens.css`;不改上游 `--v2-*`,不 fork 上游 DOM。
+- 前端现行决定先读 `.claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md`、`ADR-057-headless-design-system-and-ratchet-gate.md`、`ADR-058-native-view-coordinator-and-rich-blocks.md`；规格为 `docs/specs/desktop-ux-standardization/spec.md`（draft v0，与 UX 样张一起待批）。不再以 AppInterface/overlay/reskin 限制自有 UI；上游源码守卫继续有效。
+- Token 只用 `--a-*`，目标唯一声明源为 `packages/ui-mac/src/renderer/design-system/tokens.css`；不得在其他 CSS 重声明。旧 `codepuppy-ui/`（含现有 tokens/providers）在 Layer 2～5 迁移前保留，不提前卸载仍被借用的运行时。新增页面使用无头标准组件并遵守四层单向模块图、四级状态所有权与单一预览协调。
 
 ## 跑起来与门
 ```

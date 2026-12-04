@@ -21,6 +21,7 @@ import { join, resolve } from "node:path"
 import { matchProbeFallback, matchServed, matchUnsupported, PROBE_FALLBACK, UNSUPPORTED } from "./contract/routes"
 
 const PACKAGES = resolve(import.meta.dir, "../../..")
+const NATIVE_LAYERS = new Set(["services", "stores"].map((layer) => join(PACKAGES, "ui-mac/src/renderer", layer)))
 
 type Descriptor = [verb: string, path: string]
 
@@ -237,7 +238,8 @@ function sourceFiles() {
     for (const name of readdirSync(dir)) {
       const path = join(dir, name)
       if (statSync(path).isDirectory()) {
-        if (!["test", "e2e", "node_modules"].includes(name)) walk(path)
+        // `#1910` 2b:renderer 的 services/ 与 stores/ 是原生层(ADR-056),经 `@opencode/client` 直连引擎,从不经 engineFetch。
+        if (!["test", "e2e", "node_modules"].includes(name) && !NATIVE_LAYERS.has(path)) walk(path)
         continue
       }
       // 测试、测试宿主、替身与 story(只在 storybook 里跑,不进 app)都不是会经 engineFetch 发出的代码。

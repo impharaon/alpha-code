@@ -1,0 +1,333 @@
+// `#1910` 2b:renderer 原生引擎服务与同步 store。假引擎站在 `fetch` 后面(路由 + `/api/event` SSE),真原生客户端(makeEngineApi)
+// 客户端照常序列化请求、解析事件流 —— 走的是生产的连线路径,只把引擎换成可控的内存实现。
+import { describe, expect, test } from "bun:test"
+import { withFailureCode } from "@opencode/schema/codepuppy-net-failure"
+import type { EngineEvent, ServerConnection as Conn } from "../../shared/engine-types"
+import { createEngineClient } from "./engine-client"
+import { ELICITATION_DECLINED, mcpStatus } from "./engine-mcp-signin"
+import { errorData, toMessages } from "./engine-shapes"
+import { createEngineSync, emptyDirectory, reduceDirectory } from "../stores/engine-sync"
+import { createApprovalFeed } from "../stores/engine-permissions"
+import { createEngineServer } from "../stores/engine-server"
+
+const D = "/work/app"
+const S = "ses_1"
+const sessionInfo = (id = S, directory = D) => ({ id, projectID: "prj_1", location: { directory }, title: "t", time: { created: 1, updated: 1 } })
+const user = (id: string, text: string) => ({ id, type: "user", text, time: { created: 1 } })
+const assistant = (id: string, content: unknown[]) => ({ id, type: "assistant", agent: "build", model: { id: "m", providerID: "p" }, content, time: { created: 2 } })
+const permission = (id: string, sessionID = S) => ({ id, sessionID, action: "shell", resources: ["ls"], save: ["ls *"], source: { type: "tool", messageID: "msg_a", id: "call_1" } })
+
+type Call = { method: string; path: string; query: URLSearchParams; headers: Headers; body: any }
+
+function fakeEngine() {
+  const encoder = new TextEncoder()
+  const streams = new Set<ReadableStreamDefaultController<Uint8Array>>()
+  const calls: Call[] = []
+  const state = {
+    messages: [] as unknown[],
+    inbox: [] as unknown[],
+    permissions: [] as unknown[],
+    forms: [] as unknown[],
+    projects: [] as unknown[],
+    sessions: [sessionInfo()] as Array<ReturnType<typeof sessionInfo>>,
+    mcp: [] as unknown[],
+    diff: [] as unknown[],
+    gate: undefined as Promise<void> | undefined,
+    onReply: (_requestID: string) => {},
+  }
+  const push = (event: Record<string, unknown>) => {
+    for (const controller of streams) controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`))
+  }
+  const json = (value: unknown, status = 200) => Response.json(value, { status })
+  const empty = () => new Response(null, { status: 204 })
+  const routes: Array<[string, RegExp, (call: Call, match: RegExpMatchArray) => Response | Promise<Response>]> = [
+    ["GET", /^\/api\/event$/, () => {
+      let own: ReadableStreamDefaultController<Uint8Array>
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          own = controller
+          streams.add(controller)
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "server.connected", data: {} })}\n\n`))
+        },
+        cancel: () => void streams.delete(own),
+      })
+      return new Response(body, { headers: { "content-type": "text/event-stream" } })
+    }],
+    ["GET", /^\/api\/info$/, () => json({ version: "2.2.6" })],
+    ["GET", /^\/api\/location$/, () => json({ directory: D, project: { id: "prj_1", canonical: D } })],
+    ["GET", /^\/api\/session$/, (call) => json({ data: state.sessions.filter((item) => !call.query.get("project") || item.projectID === call.query.get("project")), cursor: {} })],
+    ["GET", /^\/api\/session\/active$/, () => json({ data: {} })],
+    ["GET", /^\/api\/session\/([^/]+)\/message$/, () => json({ data: [...state.messages].reverse(), cursor: {} })],
+    ["GET", /^\/api\/session\/([^/]+)\/inbox$/, () => json({ data: state.inbox })],
+    ["GET", /^\/api\/session\/([^/]+)\/diff$/, () => json({ data: state.diff })],
+    ["GET", /^\/api\/session\/([^/]+)\/permission\/([^/]+)$/, (_, m) => {
+      const found = state.permissions.find((item: any) => item.id === m[2])
+      return found ? json({ data: found }) : json({ _tag: "PermissionNotFoundError", requestID: m[2], message: "gone" }, 404)
+    }],
+    ["GET", /^\/api\/session\/([^/]+)\/permission$/, () => json({ data: state.permissions })],
+    ["POST", /^\/api\/session\/([^/]+)\/permission\/([^/]+)\/reply$/, (call, m) => {
+      state.permissions = state.permissions.filter((item: any) => item.id !== m[2])
+      state.onReply(m[2]!)
+      push({ type: "permission.replied", data: { sessionID: m[1], requestID: m[2], reply: call.body.decision } })
+      return empty()
+    }],
+    ["GET", /^\/api\/session\/([^/]+)$/, (_, m) => {
+      const found = state.sessions.find((item) => item.id === m[1])
+      return found ? json({ data: found }) : json({ _tag: "SessionNotFoundError", message: "gone" }, 404)
+    }],
+    ["POST", /^\/api\/session\/([^/]+)\/form\/([^/]+)\/reply$/, () => empty()],
+    ["DELETE", /^\/api\/session\/([^/]+)\/form\/([^/]+)$/, () => empty()],
+    ["GET", /^\/api\/permission\/request$/, async () => {
+      await state.gate
+      return json({ data: state.permissions })
+    }],
+    ["GET", /^\/api\/form$/, () => json({ data: state.forms })],
+    ["GET", /^\/api\/mcp$/, () => json({ data: state.mcp })],
+    ["GET", /^\/api\/vcs$/, () => json({ data: { branch: { current: "main", default: "main" } } })],
+    ["GET", /^\/api\/project$/, () => json(state.projects)],
+  ]
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input))
+    const method = init?.method ?? "GET"
+    const call: Call = { method, path: url.pathname, query: url.searchParams, headers: new Headers(init?.headers), body: init?.body ? JSON.parse(String(init.body)) : undefined }
+    calls.push(call)
+    for (const [verb, pattern, handle] of routes) {
+      const match = url.pathname.match(pattern)
+      if (verb === method && match) return handle(call, match)
+    }
+    return Response.json({ message: `unrouted ${method} ${url.pathname}` }, { status: 500 })
+  }) as typeof globalThis.fetch
+  return { fetch, push, calls, state, connections: () => streams.size }
+}
+
+const SIDECAR: Conn.Any = { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096", username: "opencode", password: "pw" } }
+
+async function waitFor(check: () => boolean, label: string) {
+  for (const deadline = Date.now() + 3_000; Date.now() < deadline; ) {
+    if (check()) return
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
+async function connected(engine = fakeEngine()) {
+  const client = createEngineClient(SIDECAR, { fetch: engine.fetch })
+  const sync = createEngineSync({ client })
+  const seen: Array<{ directory: string; event: EngineEvent }> = []
+  sync.on((directory, event) => seen.push({ directory, event }))
+  const dir = sync.directory(D)
+  await dir.ready()
+  sync.start()
+  await waitFor(() => sync.global.connected, "event stream")
+  await waitFor(() => engine.connections() === 1, "single connection")
+  const event = (type: string, data: Record<string, unknown>) => engine.push({ type, location: { directory: D }, data: { sessionID: S, ...data } })
+  return { engine, client, sync, state: dir.state, seen, event }
+}
+
+describe("engine sync: live projection into the directory store", () => {
+  test("text streams by delta, the step snapshot lands the messages and turn diff, the turn ends idle", async () => {
+    const { engine, sync, state, seen, event } = await connected()
+    engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [])]
+    event("session.execution.started", {})
+    await waitFor(() => state.session_status[S]?.type === "busy", "busy")
+    event("session.text.started", { assistantMessageID: "msg_a", ordinal: 0 })
+    event("session.text.delta", { assistantMessageID: "msg_a", ordinal: 0, delta: "Hel" })
+    event("session.text.delta", { assistantMessageID: "msg_a", ordinal: 0, delta: "lo" })
+    await waitFor(() => state.part.msg_a?.[0]?.type === "text" && (state.part.msg_a[0] as { text: string }).text === "Hello", "streamed text")
+    expect(state.part.msg_a![0]!.id).toBe("msg_a:0000")
+
+    engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [{ type: "text", text: "Hello" }])]
+    engine.state.diff = [{ file: "a.txt", status: "added", patch: "+x", additions: 1, deletions: 0 }]
+    event("session.step.ended", {})
+    event("session.execution.succeeded", {})
+    await waitFor(() => state.session_status[S]?.type === "idle", "idle")
+    expect(state.message[S]!.map((message) => message.id)).toEqual(["msg_a", "msg_u"].sort())
+    expect(state.session_diff[S]).toEqual(engine.state.diff as never)
+    expect(state.message[S]!.find((message) => message.id === "msg_u")).toMatchObject({ summary: { diffs: engine.state.diff } })
+    expect(seen.some(({ event }) => event.type === "file.watcher.updated" && event.properties.file === "a.txt")).toBe(true)
+    expect(seen.filter(({ event }) => event.type === "session.idle")).toHaveLength(1)
+    sync.dispose()
+  })
+
+  test("a queued inbox input shows at once and is replaced by the delivered message, not duplicated", async () => {
+    const { engine, sync, state, event } = await connected()
+    engine.state.messages = [user("msg_u", "hi"), assistant("msg_a", [{ type: "text", text: "busy" }])]
+    event("session.inbox.enqueued", { inboxID: "msg_z", item: { type: "user", payload: { text: "later" } } })
+    await waitFor(() => !!state.message[S]?.some((message) => message.id === "msg_z"), "queued bubble")
+    expect((state.part.msg_z?.[0] as { text?: string } | undefined)?.text).toBe("later")
+
+    engine.state.messages = [...engine.state.messages, { ...user("msg_z", "later"), time: { created: 9 } }]
+    event("session.inbox.delivered", { inboxID: "msg_z" })
+    await waitFor(() => state.message[S]?.find((message) => message.id === "msg_z")?.time.created === 9, "delivered message")
+    expect(state.message[S]!.filter((message) => message.id === "msg_z")).toHaveLength(1)
+
+    // 冷打开同一会话:收件箱里排着的从读取接口来。
+    engine.state.inbox = [{ id: "msg_q", type: "user", payload: { text: "queued" }, time: { created: 10 } }]
+    const page = await sync.client.session.messages(S, { limit: 20 })
+    expect(page.messages.map((item) => item.info.id)).toContain("msg_q")
+    sync.dispose()
+  })
+})
+
+describe("approvals, questions and MCP input", () => {
+  test("bootstrap racing live events neither resurrects a settled request nor drops a new one", async () => {
+    const engine = fakeEngine()
+    const client = createEngineClient(SIDECAR, { fetch: engine.fetch })
+    const sync = createEngineSync({ client })
+    sync.start()
+    await waitFor(() => sync.global.connected, "stream")
+    let release!: () => void
+    engine.state.gate = new Promise<void>((resolve) => (release = resolve))
+    engine.state.permissions = [permission("per_1"), permission("per_2")]
+    const dir = sync.directory(D)
+    await waitFor(() => engine.calls.some((call) => call.path === "/api/permission/request"), "list in flight")
+    engine.push({ type: "permission.replied", location: { directory: D }, data: { sessionID: S, requestID: "per_1", reply: "once" } })
+    engine.push({ type: "permission.asked", location: { directory: D }, data: permission("per_3") })
+    await waitFor(() => !!dir.state.permission[S]?.some((item) => item.id === "per_3"), "live ask")
+    release()
+    await dir.ready()
+    expect(dir.state.permission[S]!.map((item) => item.id)).toEqual(["per_2", "per_3"])
+    expect(dir.state.permission[S]![0]).toMatchObject({ permission: "bash", patterns: ["ls"], always: ["ls *"], tool: { messageID: "msg_a", callID: "call_1" } })
+    sync.dispose()
+  })
+
+  test("the feed announces each request once, settles it once, and replies through the receipt ledger", async () => {
+    const { engine, sync, event } = await connected()
+    engine.state.permissions = [permission("per_2")]
+    await sync.directory(D).refresh()
+    const feed = createApprovalFeed({ sync, directory: D, sessionID: () => S })
+    const listed = await feed.list()
+    expect(listed.map((item) => item.id)).toEqual(["per_2"])
+    expect(listed[0]!.fingerprint).toMatch(/^[0-9a-f]{64}$/)
+    const asked: string[] = []
+    const settled: string[] = []
+    feed.subscribe({ asked: (request) => asked.push(request.id), settled: (id) => settled.push(id), connected: () => {} })
+    event("permission.asked", permission("per_2"))
+    event("permission.asked", permission("per_4"))
+    event("permission.asked", permission("per_4"))
+    await waitFor(() => asked.length === 1, "announce")
+    expect(asked).toEqual(["per_4"])
+
+    let replies = 0
+    engine.state.onReply = () => replies++
+    const command = { decisionID: "dec_1", decision: "once" as const, requestFingerprint: listed[0]!.fingerprint }
+    const outcome = await feed.decide("per_2", command)
+    expect(outcome).toMatchObject({ type: "receipt", receipt: { requestID: "per_2", resolvedRequestIDs: ["per_2"], decision: "once" } })
+    expect(await feed.decide("per_2", command)).toEqual(outcome)
+    expect(await feed.decide("per_2", { ...command, decisionID: "dec_2" })).toEqual({ type: "conflict" })
+    expect(replies).toBe(1)
+    await waitFor(() => settled.includes("per_2"), "settled")
+
+    engine.state.permissions = [{ ...permission("per_4"), resources: ["rm -rf /"] }]
+    expect(await feed.decide("per_4", { decisionID: "dec_4", decision: "once", requestFingerprint: "0".repeat(64) })).toEqual({ type: "conflict" })
+    expect(await feed.decide("per_9", { decisionID: "dec_9", decision: "once", requestFingerprint: "0".repeat(64) })).toEqual({ type: "expired" })
+    sync.dispose()
+  })
+
+  test("questions and MCP elicitations project from forms and reply on the right route", async () => {
+    const { engine, sync, state, event } = await connected()
+    const question = { id: "frm_q", sessionID: S, title: "Q", metadata: { kind: "question" }, fields: [{ title: "Pick", description: "Which?", type: "select", options: [{ label: "A" }] }] }
+    const ask = { id: "frm_e", sessionID: "global", title: "Token", metadata: { kind: "mcp-elicitation", server: "gh" }, fields: [{ key: "token", type: "string" }] }
+    event("form.created", { form: question })
+    engine.push({ type: "form.created", location: { directory: D }, data: { form: ask } })
+    await waitFor(() => !!state.question[S]?.length && !!state.elicitation.global?.length, "forms")
+    const feed = createApprovalFeed({ sync, directory: D, sessionID: () => S })
+    expect(feed.questions()[0]).toMatchObject({ id: "frm_q", questions: [{ header: "Pick", question: "Which?", options: [{ label: "A", description: "" }] }] })
+    expect(feed.elicitations()[0]).toMatchObject({ id: "frm_e", server: "gh", fields: [{ key: "token" }] })
+
+    await feed.replyQuestion(feed.questions()[0]!, [["A"]])
+    expect(engine.calls.at(-1)).toMatchObject({ method: "POST", path: `/api/session/${S}/form/frm_q/reply`, body: { answer: { q0: "A" } } })
+    await feed.replyElicitation(feed.elicitations()[0]!, { action: "decline" })
+    const declined = engine.calls.at(-1)!
+    expect(declined).toMatchObject({ method: "DELETE", path: "/api/session/global/form/frm_e" })
+    expect(declined.query.get("message") ?? declined.body?.message).toBe(ELICITATION_DECLINED)
+    expect(declined.headers.get("x-opencode-directory")).toBe(encodeURIComponent(D))
+
+    event("form.replied", { id: "frm_q", answer: { q0: "A" } })
+    engine.push({ type: "form.cancelled", location: { directory: D }, data: { sessionID: "global", id: "frm_e" } })
+    await waitFor(() => !state.question[S]?.length && !state.elicitation.global?.length, "settled forms")
+    sync.dispose()
+  })
+})
+
+describe("MCP failure codes, project filtering, server switching", () => {
+  test("#1724: a registered failure code moves into `code` and leaves the text; net layers go to metadata", async () => {
+    expect(mcpStatus({ status: "failed", error: withFailureCode("dependency_missing", "uv not found") } as never)).toEqual({ status: "failed", error: "uv not found", code: "dependency_missing" } as never)
+    expect(mcpStatus({ status: "failed", error: "plain" } as never)).toEqual({ status: "failed", error: "plain" } as never)
+    expect(errorData(withFailureCode("tcp", "refused"))).toEqual({ message: "refused", metadata: { codepuppyNetLayer: "tcp" } })
+    const engine = fakeEngine()
+    engine.state.mcp = [{ name: "fs", status: { status: "failed", error: withFailureCode("spawn_failed", "boom") } }]
+    const sync = createEngineSync({ client: createEngineClient(SIDECAR, { fetch: engine.fetch }) })
+    const dir = sync.directory(D)
+    await dir.ready()
+    expect(dir.state.mcp.fs).toEqual({ status: "failed", error: "boom", code: "spawn_failed" } as never)
+  })
+
+  test("Code Puppy's own directories are not projects; the default workspace is once it has a conversation", async () => {
+    const engine = fakeEngine()
+    engine.state.projects = [
+      { id: "prj_s", canonical: "/scratch", time: { created: 0 }, sandboxes: [] },
+      { id: "prj_d", canonical: "/home/Code Puppy", time: { created: 0 }, sandboxes: [] },
+      { id: "prj_1", canonical: D, vcs: "git", time: { created: 0 }, sandboxes: [] },
+    ]
+    const internal = async () => ({ scratch: ["/scratch"], defaultWorkspace: ["/home/Code Puppy"] })
+    const client = createEngineClient(SIDECAR, { fetch: engine.fetch, internalDirectories: internal })
+    expect((await client.project.list()).map((project) => project.worktree)).toEqual([D])
+    engine.state.sessions.push({ ...sessionInfo("ses_d", "/home/Code Puppy"), projectID: "prj_d" })
+    expect((await client.project.list()).map((project) => project.worktree)).toEqual(["/home/Code Puppy", D])
+    expect(engine.calls.find((call) => call.path === "/api/project")!.headers.get("authorization")).toBe(`Basic ${btoa("opencode:pw")}`)
+  })
+
+  test("switching the active server switches the client; a changed password is a new connection", async () => {
+    const wsl: Conn.Any = { type: "sidecar", variant: "wsl", distro: "Ubuntu", http: { url: "http://127.0.0.1:5000", password: "a" } }
+    let servers: Conn.Any[] = [SIDECAR, wsl]
+    const engine = fakeEngine()
+    const server = createEngineServer({ defaultServer: "sidecar" as Conn.Key, servers: () => servers, client: { fetch: engine.fetch } })
+    expect(server.key).toBe("sidecar" as Conn.Key)
+    expect(server.isLocal()).toBe(true)
+    expect(server.client()!.origin).toBe("http://127.0.0.1:4096")
+    server.setActive("wsl:Ubuntu" as Conn.Key)
+    const first = server.client()!
+    expect(first.origin).toBe("http://127.0.0.1:5000")
+    expect(server.client()).toBe(first)
+    servers = [SIDECAR, { ...wsl, http: { ...wsl.http, password: "b" } }]
+    expect(server.client()).not.toBe(first)
+    expect(await server.checkHealth()).toBe(true)
+    expect(server.healthy()).toBe(true)
+  })
+
+  test("opening a session that no longer exists raises sessionNotFound instead of throwing", async () => {
+    const engine = fakeEngine()
+    const sync = createEngineSync({ client: createEngineClient(SIDECAR, { fetch: engine.fetch }) })
+    await sync.directory(D).ready()
+    await sync.session.sync(D, "ses_gone")
+    expect(sync.global.sessionNotFound).toEqual({ directory: D, sessionID: "ses_gone" })
+  })
+})
+
+describe("reducer and message shapes", () => {
+  test("a deleted session takes its messages, parts and pending requests with it; archived ones leave the list", () => {
+    const state = emptyDirectory()
+    const info = { id: S, slug: S, projectID: "p", directory: D, title: "t", version: "", time: { created: 1, updated: 1 } }
+    reduceDirectory(state, { type: "session.created", properties: { info } })
+    reduceDirectory(state, { type: "message.updated", properties: { info: { id: "m1", sessionID: S, role: "user", time: { created: 1 }, agent: "", model: { providerID: "", modelID: "" } } } })
+    reduceDirectory(state, { type: "message.part.updated", properties: { part: { id: "m1:0000", sessionID: S, messageID: "m1", type: "text", text: "a" } } })
+    reduceDirectory(state, { type: "message.part.delta", properties: { sessionID: S, messageID: "m1", partID: "m1:0000", field: "text", delta: "b" } })
+    expect((state.part.m1![0] as { text: string }).text).toBe("ab")
+    reduceDirectory(state, { type: "permission.asked", properties: { id: "per", sessionID: S, permission: "read", patterns: [], metadata: {}, always: [] } })
+    reduceDirectory(state, { type: "session.deleted", properties: { sessionID: S } })
+    expect([state.session, state.message[S], state.part.m1, state.permission[S]]).toEqual([[], undefined, undefined, undefined])
+    reduceDirectory(state, { type: "session.updated", properties: { info } })
+    reduceDirectory(state, { type: "session.updated", properties: { info: { ...info, time: { ...info.time, archived: 5 } } } })
+    expect(state.session).toEqual([])
+  })
+
+  test("a turn that failed before its first step shows as the turn's assistant error with the 0.1.26 name", () => {
+    const listed = toMessages(S, [
+      user("msg_u", "hi") as never,
+      { id: "msg_i", type: "idle", outcome: "failed", time: { created: 3 }, error: { type: "provider.auth", message: "no key" } } as never,
+    ])
+    expect(listed.map((item) => item.info.role)).toEqual(["user", "assistant"])
+    expect(listed[1]!.info).toMatchObject({ parentID: "msg_u", error: { name: "ProviderAuthError", data: { message: "no key" } } })
+  })
+})

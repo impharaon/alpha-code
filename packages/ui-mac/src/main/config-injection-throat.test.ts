@@ -71,7 +71,8 @@ import {
   uiMacAgentFragmentIds,
 } from "../../../ext/src/context-injection"
 import { CODEPUPPY_AGENT_TEXT } from "./codepuppy-agents"
-import { CODEPUPPY_BEHAVIOR_MD } from "./codepuppy-behavior"
+import { CODEPUPPY_BEHAVIOR_MD, RICH_BLOCK_PROMPT_SUMMARY } from "./codepuppy-behavior"
+import { renderRichBlockPromptSummary } from "../shared/rich-block-manifest"
 import { UPSTREAM_ONLY_PLUGINS, injectCodePuppyConfig } from "./codepuppy-config-injection"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
 import { secretFilePath } from "./codepuppy-secret-files"
@@ -403,6 +404,14 @@ const agentIdsOf = (names: readonly string[]) => names.flatMap((n) => uiMacAgent
 const sorted = (xs: readonly string[]) => [...xs].sort()
 // 接缝裁决 C:main 写的出厂 /init、/review 的四段字(独立字面量,不从登记簿反推)。
 const FACTORY_COMMAND_IDS = ["command.init.template", "command.init.description", "command.review.template", "command.review.description"] as const
+
+describe("#1911 富块模型感知(ADR-058 决定 5):行为提示里的富块摘要与 shared 清单同源", () => {
+  test("main 的零 import 字面量与 renderRichBlockPromptSummary() 逐字相等,且原样进了落盘的 behavior 正文;UTF-8 不超过 300 B", () => {
+    expect(RICH_BLOCK_PROMPT_SUMMARY).toBe(renderRichBlockPromptSummary())
+    expect(CODEPUPPY_BEHAVIOR_MD).toContain(`\n${renderRichBlockPromptSummary()}\n`)
+    expect(new TextEncoder().encode(RICH_BLOCK_PROMPT_SUMMARY).length).toBeLessThanOrEqual(300)
+  })
+})
 
 describe("ui-mac 整份 config 咽喉:injectCodePuppyConfig 交给引擎的 content 里每个字符串叶子都必须是登记文字、声明引用或引擎动词", () => {
   test("动词集合与引擎源码逐字一致(drift 锁):permission 动词 / agent mode / policy effect —— 引擎改了字面量而这里没跟,即红", () => {

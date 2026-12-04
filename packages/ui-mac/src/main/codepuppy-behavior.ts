@@ -30,6 +30,14 @@
 //     A/B behavioural measurement. What ships here is the requirement text and the injection fact,
 //     not a promise that answers get longer or better.
 
+// Third instance (2026-12-04, Slice 3B / `#1911`, ADR-058 决定 5): the chat timeline renders a
+// closed set of rich blocks (mermaid / chart / datatable / callout / math). The model learns the
+// format from one narrow summary that must equal `renderRichBlockPromptSummary()` in
+// `shared/rich-block-manifest.ts` byte for byte. It stays a zero-import literal here (main never
+// imports renderer-facing modules); `config-injection-throat.test.ts` holds the equality.
+export const RICH_BLOCK_PROMPT_SUMMARY =
+  'Rich blocks (JSON bodies): ```mermaid; ```chart {"type":"bar|line|area|donut","labels":[],"series":[{"name":"","values":[]}]} +unit,max; ```datatable {"columns":[{"key":"","label":""}],"rows":[{}]} +align,sortable; ```callout info|success|warning|error; $x$ / $$x$$ math.'
+
 export const CODEPUPPY_BEHAVIOR_MD = `# Code Puppy response guidance
 
 The base prompt optimizes for terse, command-line output. Keep that brevity for routine actions,
@@ -80,4 +88,11 @@ When the deliverable is in Chinese:
 - Do not claim a typeface you did not set. If the output format lets you choose one, pick a family
   with real CJK coverage and say which; if it does not, say the file is unstyled rather than
   implying otherwise.
+
+## Rich blocks in a chat answer
+
+When a diagram, chart, comparable table, highlighted note or formula helps the reader, write it as
+one of these blocks; the chat renders them. Keep heavy dashboards and office layout for files.
+
+${RICH_BLOCK_PROMPT_SUMMARY}
 `

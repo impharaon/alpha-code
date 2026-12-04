@@ -59,12 +59,13 @@ export type ModelRef = { providerID: string; modelID: string; variant?: string }
 /** 输入框与模型选择器选中的模型(2.x `/api/model` 的 id 形状)。 */
 export type ModelSelection = { id: string; providerID: string; variant?: string }
 
-/** 2.x `/api/model` 的一项:模型选择器读 `variants`、`status`、`limit.context`。 */
+/** 2.x `/api/model` 的一项:模型选择器读 `variants`、`status`、`limit.context`,输入框读 `capabilities.input`。 */
 export type ModelInfo = {
   id: string
   providerID: string
   family?: string
   name: string
+  capabilities: { tools: boolean; input: string[]; output: string[] }
   variants: Array<{ id: string; headers: Record<string, string>; body: Record<string, unknown> }>
   status: "alpha" | "beta" | "deprecated" | "active"
   enabled: boolean

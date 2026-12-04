@@ -9,7 +9,7 @@
 import { createSignal } from "solid-js"
 import { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT, PERM_AGENT, tierAgent, type PermMode } from "../../shared/permission-tier"
 export { ASK_AGENT, READONLY_AGENT, UNSANDBOXED_AGENT, PERM_AGENT, tierAgent, type PermMode } from "../../shared/permission-tier"
-import type { ModelRef } from "../../engine-adapter/contract/v1"
+import type { ModelSelection as ModelRef } from "../../shared/engine-types"
 
 /* ── 类型 ─────────────────────────────────────────────────────────────────── */
 

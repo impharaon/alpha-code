@@ -3,7 +3,7 @@
 // 「去授权」长调用随之以失败返回,对话框跟着消失。数据与动作都从 props 进来(壳把引擎适配器的登记处传下来)。
 
 import { createSignal, onCleanup, Show } from "solid-js"
-import type { McpSignIn, McpSignIns } from "../../engine-adapter/contract/mcp-sign-in"
+import type { McpSignIn, McpSignIns } from "../../shared/engine-types"
 import { t } from "../i18n"
 import { Button } from "./Button"
 import { Dialog } from "./Dialog"

@@ -27,7 +27,7 @@ function fixture() {
   const opened: Array<Parameters<McpAppCarrier["open"]>[0]> = []
   const closed: string[] = []
   const published: McpViewState[] = []
-  const carrier: McpAppCarrier = { open: async (input) => { opened.push(input) }, setBounds: () => {}, close: async (id) => { closed.push(id) } }
+  const carrier: McpAppCarrier = { open: async (input) => { opened.push(input) }, setBounds: () => {}, setVisible: () => {}, close: async (id) => { closed.push(id) } }
   const host = createMcpAppHost(carrier, (view) => published.push(view))
   const open = (csp?: object) => host.open({ owner: { directory: "/proj", serverKey: "s", sessionID: "ses", toolCallID: "t" }, resourceUri: "ui://chart", title: "Chart", serverName: "Srv", html: "<p>", csp })
   return { host, opened, closed, published, open }
@@ -63,7 +63,7 @@ test("closed views reject late messages and further actions; a reopened view has
   expect(await f.host.close(first.viewId)).toMatchObject({ ok: true, view: { status: "closed" } })
   expect(f.closed).toEqual([first.viewId])
   expect(f.host.accepts(first.viewId, generation)).toBe(false)
-  expect(f.host.setBounds(first.viewId, { x: 0, y: 0, width: 1, height: 1 })).toEqual({ ok: false, reason: "view-closed" })
+  expect(f.host.dismissNotice(first.viewId)).toEqual({ ok: false, reason: "view-closed" })
   const second = await f.open()
   if (!second.ok) throw new Error("open failed")
   expect(f.host.accepts(second.viewId, generation)).toBe(false)
@@ -141,8 +141,8 @@ test("tool data waits for initialized, sizes are clamped and coalesced, teardown
 test("view actions from the renderer are parsed strictly", () => {
   expect(parseMcpViewAction({ action: "open", owner: { directory: "/proj", serverKey: "s", sessionID: "a", toolCallID: "t" }, resourceUri: "ui://x" })).toMatchObject({ action: "open" })
   expect(parseMcpViewAction({ action: "open", owner: { directory: "/proj", serverKey: "s", sessionID: "a", toolCallID: "t" }, resourceUri: "https://x" })).toBeUndefined()
-  expect(parseMcpViewAction({ action: "bounds", viewId: "v", bounds: { x: 1.4, y: 0, width: 10, height: 10 } })).toEqual({ action: "bounds", viewId: "v", bounds: { x: 1, y: 0, width: 10, height: 10 } })
-  expect(parseMcpViewAction({ action: "bounds", viewId: "v", bounds: { x: 0, y: 0, width: -1, height: 1 } })).toBeUndefined()
+  // design §4.3:占位矩形只经 native-view-place 进协调器,mcp-view-act 不再收 bounds。
+  expect(parseMcpViewAction({ action: "bounds", viewId: "v", bounds: { x: 1.4, y: 0, width: 10, height: 10 } })).toBeUndefined()
   expect(parseMcpViewAction({ action: "close", viewId: "v" })).toEqual({ action: "close", viewId: "v" })
   expect(parseMcpViewAction({ action: "eval", viewId: "v" })).toBeUndefined()
 })
@@ -150,7 +150,7 @@ test("view actions from the renderer are parsed strictly", () => {
 // #1886 r6 Major 4: the owner is registered before anything is published, so the first change event is never dropped.
 test("a new view's id is handed out before the carrier opens and before its first publish", async () => {
   const order: string[] = []
-  const carrier: McpAppCarrier = { open: async (input) => void order.push(`carrier:${input.viewId}`), setBounds: () => {}, close: async () => {} }
+  const carrier: McpAppCarrier = { open: async (input) => void order.push(`carrier:${input.viewId}`), setBounds: () => {}, setVisible: () => {}, close: async () => {} }
   const host = createMcpAppHost(carrier, (view) => order.push(`publish:${view.viewId}`))
   const reply = await host.open({
     owner: { directory: "/proj", serverKey: "s", sessionID: "ses", toolCallID: "t" }, resourceUri: "ui://chart", title: "Chart", serverName: "Srv", html: "<p>",

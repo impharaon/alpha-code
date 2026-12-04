@@ -11,12 +11,15 @@ import type {
   RailPreviewStatus,
 } from "../../../../shared/file-viewer"
 import type { FileViewerIO } from "./file-viewer-state"
+import { claimNativeView, type NativeViewClaim } from "../../../stores/native-view"
 
 export interface FileViewerOverlayIO {
   open: (path: string, kind: RailPreviewKind, bounds: RailPreviewBounds) => Promise<RailPreviewOpenResult>
-  setBounds: (previewId: string, bounds: RailPreviewBounds) => void
-  /** #1173:强模态期间让位(隐藏而非销毁 —— 模态关闭后原样恢复,用户不必重开文件)。 */
-  setVisible: (previewId: string, visible: boolean) => void
+  /**
+   * 认领窗口唯一的原生视图位置(design §4.3)。强模态、切到扩展/自动化/设置时由放置源统一让位
+   * (隐藏而非销毁 —— 回来原样恢复,用户不必重开文件);显隐与坐标只由 main 的协调器决定。
+   */
+  claim: (previewId: string, bounds: RailPreviewBounds) => NativeViewClaim
   close: (previewId: string) => void
   status: (previewId: string) => Promise<RailPreviewStatus>
   onClosed: (cb: (event: RailPreviewClosedEvent) => void) => () => void
@@ -36,8 +39,7 @@ export function createFileViewerIO(directory: string): FileViewerIO {
 export function createFileViewerOverlayIO(directory: string): FileViewerOverlayIO {
   return {
     open: (path, kind, bounds) => window.api.railPreview.open(directory, path, kind, bounds),
-    setBounds: (previewId, bounds) => void window.api.railPreview.setBounds(previewId, bounds),
-    setVisible: (previewId, visible) => void window.api.railPreview.setVisible(previewId, visible),
+    claim: (previewId, bounds) => claimNativeView("railPreview", previewId, bounds),
     close: (previewId) => void window.api.railPreview.close(previewId),
     status: (previewId) => window.api.railPreview.status(previewId),
     onClosed: (cb) => window.api.railPreview.onClosed(cb),

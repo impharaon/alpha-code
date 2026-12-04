@@ -30,7 +30,6 @@ export type McpViewAction =
   | { action: "open"; owner: McpViewOwner; resourceUri: `ui://${string}`; tool?: McpViewToolData }
   /** The card moved on (result or cancellation) after its view opened. */
   | { action: "tool-update"; viewId: string; tool: McpViewToolData }
-  | { action: "bounds"; viewId: string; bounds: McpViewBounds }
   | { action: "dismiss-notice"; viewId: string }
   | { action: "close"; viewId: string }
 export type JsonRpcId = string | number

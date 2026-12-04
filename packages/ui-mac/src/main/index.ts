@@ -51,6 +51,7 @@ import { registerArtifactIpcHandlers } from "./artifact-ipc"
 import { initializeArtifactQuotaEnvironment } from "./artifact-service"
 import { registerHtmlPreviewIpcHandlers } from "./html-preview-host"
 import { purgeRailPreviewPartitions, registerRailPreviewIpcHandlers } from "./rail-preview-host"
+import { registerNativeViewIpc } from "./native-view-coordinator"
 import { registerWorkspaceFileIpcHandlers } from "./workspace-file-service"
 import { registerAutomationIpcHandlers } from "./automation-ipc"
 import { startAutomationScheduler } from "./automation-scheduler"
@@ -1143,6 +1144,10 @@ const main = Effect.gen(function* () {
   // Design §4.11 / S-02: a successful preview open reaches the same project's package language runtime in ext.
   registerWorkspaceFileIpcHandlers((workspaceDir, file) => codepuppySidecar.openLanguageFile(workspaceDir, pathToFileURL(file).href))
   registerRailPreviewIpcHandlers()
+  registerNativeViewIpc({
+    handle: (channel, handler) => ipcMain.handle(channel, handler),
+    windowOf: (sender) => BrowserWindow.fromWebContents(sender as Electron.WebContents),
+  })
   // 叠放载体的 session 必须落盘(PDF viewer 是扩展,内存 profile 里不装载 —— 见
   // rail-preview-host 文件头)。上次运行崩溃会留下分区目录,开机扫一次尾。
   purgeRailPreviewPartitions()

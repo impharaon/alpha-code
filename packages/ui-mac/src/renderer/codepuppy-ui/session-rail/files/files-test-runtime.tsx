@@ -33,6 +33,9 @@ import { FILE_VIEWER_CHUNK_BYTES } from "../../../../shared/file-viewer"
 import type { FileViewerOverlayIO } from "./file-viewer-io"
 import { createFileViewerState, type FileViewerState } from "./file-viewer-state"
 import { FileViewerView } from "./file-viewer-view"
+import type { NativePlacement } from "../../../../shared/native-view"
+import { claimNativeView } from "../../../stores/native-view"
+import { setExtHubOpen } from "../../../extensions/ext-hub-state"
 
 export interface FilesHarnessCalls {
   listDir: string[]
@@ -162,8 +165,9 @@ export interface ViewerHarnessCalls {
   saveCopy: string[]
   overlayOpen: Array<{ path: string; kind: string; bounds: RailPreviewBounds }>
   overlayClose: string[]
-  overlaySetBounds: string[]
-  overlaySetVisible: Array<{ previewId: string; visible: boolean }>
+  overlayClaims: string[]
+  /** 经生产放置源(stores/native-view)真正发往 main 协调器的每一份放置。 */
+  placements: NativePlacement[]
 }
 
 export function createViewerHarness(options: {
@@ -183,8 +187,16 @@ export function createViewerHarness(options: {
     saveCopy: [],
     overlayOpen: [],
     overlayClose: [],
-    overlaySetBounds: [],
-    overlaySetVisible: [],
+    overlayClaims: [],
+    placements: [],
+  }
+  // 放置源走生产 store → services → window.api.nativeView.place;这里只截住朝 main 去的那条边。
+  const api = ((window as unknown as { api?: Record<string, unknown> }).api ??= {})
+  api.nativeView = {
+    place: (placement: NativePlacement) => {
+      calls.placements.push(placement)
+      return Promise.resolve({ ok: true })
+    },
   }
   let nextRead = 0
   const contents = new Map<string, Uint8Array>()
@@ -237,8 +249,10 @@ export function createViewerHarness(options: {
       calls.overlayOpen.push({ path, kind, bounds })
       return Promise.resolve(options.overlayOpenResult ?? { ok: true, previewId: `rp_${calls.overlayOpen.length}` })
     },
-    setBounds: (previewId) => void calls.overlaySetBounds.push(previewId),
-    setVisible: (previewId, visible) => void calls.overlaySetVisible.push({ previewId, visible }),
+    claim: (previewId, bounds) => {
+      calls.overlayClaims.push(previewId)
+      return claimNativeView("railPreview", previewId, bounds)
+    },
     close: (previewId) => void calls.overlayClose.push(previewId),
     status: (previewId) =>
       Promise.resolve({
@@ -296,6 +310,8 @@ export function createViewerHarness(options: {
     viewer: () => viewer!,
     setActive,
     setModalOpen,
+    /** AC-03:切到扩展中心(生产的模式信号),原生视图必须让位。 */
+    setHubOpen: setExtHubOpen,
     releaseChunk: () => pending.shift()?.(),
     pendingChunks: () => pending.length,
     emitOverlayClosed: (e: RailPreviewClosedEvent) => overlayClosedCbs.forEach((cb) => cb(e)),

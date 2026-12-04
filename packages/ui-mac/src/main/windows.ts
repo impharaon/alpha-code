@@ -20,6 +20,7 @@ import { PINCH_ZOOM_ENABLED_KEY } from "./store-keys"
 import { createUnresponsiveSampler } from "./unresponsive"
 import { markStartupTimeline } from "./startup-timeline"
 import { windowClose } from "./window-close"
+import { nativeViewCoordinator } from "./native-view-coordinator"
 
 const root = dirname(fileURLToPath(import.meta.url))
 const rendererRoot = join(root, "../renderer")
@@ -646,9 +647,11 @@ function clampZoom(value: number) {
   return Math.min(Math.max(value, minZoomLevel), maxZoomLevel)
 }
 
-function updateZoom(win: BrowserWindow) {
+/** 缩放倍数变了之后的唯一收尾:标题栏、通知 renderer、原生视图按新倍数重算坐标(design §4.3)。 */
+export function updateZoom(win: BrowserWindow) {
   updateTitlebar(win)
   win.webContents.send("zoom-factor-changed", win.webContents.getZoomFactor())
+  nativeViewCoordinator.reapply(win)
 }
 
 function upsertKeyValue(obj: Record<string, any>, keyToChange: string, value: any) {

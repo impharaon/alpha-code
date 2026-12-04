@@ -706,6 +706,10 @@ export type ElectronAPI = {
     toolIcons(input: { directory: string; server: string }): Promise<Record<string, import("../shared/mcp-safe-icons").SafeIcon>>
   }
   /** MCP App views (MCP 2026 §4.5): the renderer sends typed actions; main owns every view. */
+  /** ADR-058 决定 3:主窗口内原生视图(右栏预览、MCP 视图)的唯一显隐/坐标写入口。 */
+  nativeView: {
+    place(placement: import("../shared/native-view").NativePlacement): Promise<import("../shared/native-view").NativePlacementResult>
+  }
   mcpView: {
     act(action: import("../shared/mcp-app").McpViewAction): Promise<import("../shared/mcp-app").McpViewReply>
     subscribe(listener: (view: import("../shared/mcp-app").McpViewState) => void): () => void
@@ -1355,8 +1359,14 @@ export type ElectronAPI = {
       kind: RailPreviewKind,
       bounds: RailPreviewBounds,
     ) => Promise<RailPreviewOpenResult>
-    setBounds: (previewId: string, bounds: RailPreviewBounds) => Promise<{ ok: boolean }>
-    setVisible: (previewId: string, visible: boolean) => Promise<{ ok: boolean }>
+    /** design §4.3:按运行产物三元身份打开;main 解析 manifest 并全量 sha256 复核为 verified 才展示。 */
+    openArtifact: (
+      directory: string,
+      runId: string,
+      artifactId: string,
+      kind: RailPreviewKind,
+      bounds: RailPreviewBounds,
+    ) => Promise<RailPreviewOpenResult | { ok: false; code: "artifact-error"; reason: string }>
     close: (previewId: string) => Promise<{ ok: boolean }>
     status: (previewId: string) => Promise<RailPreviewStatus>
     onClosed: (cb: (e: RailPreviewClosedEvent) => void) => () => void

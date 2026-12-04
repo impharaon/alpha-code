@@ -63,7 +63,9 @@ export type McpAppOpenInput = {
 export type McpAppBridgeFactory = (send: (message: JsonRpcMessage) => void) => { receive(message: unknown): Promise<void>; teardown(): void }
 export type McpAppCarrier = {
   open(input: { viewId: string; policy: McpAppNetworkPolicy; html: string; blocked(url: string): void; bridge?: McpAppBridgeFactory }): Promise<void>
+  /** 显隐与坐标只由 native-view-coordinator 调用(design §4.3),renderer 不经此处。 */
   setBounds(viewId: string, bounds: McpViewBounds): void
+  setVisible(viewId: string, visible: boolean): void
   close(viewId: string): Promise<void>
 }
 
@@ -108,12 +110,6 @@ export function createMcpAppHost(carrier: McpAppCarrier, publish: (view: McpView
       publish(state)
       return { ok: true, viewId, view: state }
     },
-    setBounds(viewId: string, bounds: McpViewBounds): McpViewReply {
-      const view = views.get(viewId)
-      if (!view) return { ok: false, reason: "view-closed" }
-      carrier.setBounds(viewId, bounds)
-      return { ok: true, viewId, view: view.state }
-    },
     dismissNotice(viewId: string): McpViewReply {
       const view = views.get(viewId)
       if (!view) return { ok: false, reason: "view-closed" }
@@ -141,7 +137,6 @@ export function createMcpAppHost(carrier: McpAppCarrier, publish: (view: McpView
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
-const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value)
 const text = (value: unknown): value is string => typeof value === "string" && value.length > 0
 
 /** The card's data as plain records; undefined when absent, null when malformed. */
@@ -184,11 +179,6 @@ export function parseMcpViewAction(value: unknown): McpViewAction | undefined {
   if (value.action === "tool-update") {
     const tool = parseToolData(value.tool)
     return tool ? { action: "tool-update", viewId: value.viewId, tool } : undefined
-  }
-  if (value.action === "bounds") {
-    const b = value.bounds
-    if (!isRecord(b) || !finite(b.x) || !finite(b.y) || !finite(b.width) || !finite(b.height) || b.width < 0 || b.height < 0) return undefined
-    return { action: "bounds", viewId: value.viewId, bounds: { x: Math.round(b.x), y: Math.round(b.y), width: Math.round(b.width), height: Math.round(b.height) } }
   }
   if (value.action === "dismiss-notice" || value.action === "close") return { action: value.action, viewId: value.viewId }
   return undefined

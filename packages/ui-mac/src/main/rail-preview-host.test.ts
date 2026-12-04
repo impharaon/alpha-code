@@ -5,6 +5,7 @@
 // #toolbar=0 装载、Cmd+P / Cmd+S 拦截、根文档以外一律 403。
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test"
+import * as crypto from "node:crypto"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -130,6 +131,8 @@ class FakeSender {
 
 class FakeWindow {
   destroyed = false
+  zoom = 1
+  webContents = { getZoomFactor: () => this.zoom }
   children: FakeWebContentsView[] = []
   removed: FakeWebContentsView[] = []
   onceHandlers = new Map<string, Array<() => void>>()
@@ -195,6 +198,7 @@ const {
   closeAllRailPreviews,
   closeRailPreview,
   openRailPreview,
+  openRailPreviewArtifact,
   railPreviewStatus,
   registerRailPreviewIpcHandlers,
   setRailPreviewBounds,
@@ -211,6 +215,10 @@ const {
   OFFICE_PREVIEW_OUT_DIR,
 } = await import("../shared/office-preview")
 const { FILE_VIEWER_DOC_MAX_BYTES } = await import("../shared/file-viewer")
+const { nativeViewCoordinator } = await import("./native-view-coordinator")
+const { registerDownloadedArtifact } = await import("./artifact-service")
+const { artifactIdFor } = await import("../shared/cloud-artifact-descriptor")
+const { PROJECT_HIDDEN_DIR } = await import("../shared/project-hidden-dir")
 
 __setRailPreviewElectron(fakeElectron as never)
 __setRailPreviewLogSink((name, message, extra, level) => {
@@ -289,7 +297,7 @@ describe("open guards (AC4 通道复用:守卫全过才建 view)", () => {
 })
 
 describe("view creation & lifecycle", () => {
-  test("pdf: plugins only on this view, #toolbar=0 fragment, sandboxed, no preload, attached with sanitized bounds", () => {
+  test("pdf: plugins only on this view, #toolbar=0 fragment, sandboxed, no preload, attached hidden until placed", () => {
     const { sender, win } = attach()
     write("doc.pdf", "%PDF-1.4 fake")
     const result = openRailPreview(sender as never, root, "doc.pdf", "pdf", {
@@ -312,10 +320,25 @@ describe("view creation & lifecycle", () => {
     // 永远建不出来。真 Chromium 实测见 docs/architecture/2026-09-03-electron-pdf-viewer-session.md。
     expect(String(view.opts.webPreferences.partition)).toStartWith("persist:codepuppy-rail-preview-")
     expect(win.children).toEqual([view])
-    expect(view.bounds).toEqual({ x: 701, y: 0, width: 380, height: 501 })
+    // design §4.3:新视图先隐藏,显隐与坐标只由协调器按放置决定。
+    expect({ visible: view.visible, bounds: view.bounds }).toEqual({ visible: false, bounds: { x: 0, y: 0, width: 0, height: 0 } })
     const url = view.webContents.loadedUrls[0]!
     expect(url.startsWith(`${HTML_PREVIEW_SCHEME}://`)).toBe(true)
     expect(url.endsWith("/doc.pdf#toolbar=0")).toBe(true)
+  })
+
+  test("the coordinator's placement shows it at CSS bounds × zoom; a mode switch hides it again", () => {
+    const { sender, win } = attach()
+    write("a.html", "<html></html>")
+    const result = openRailPreview(sender as never, root, "a.html", "html", BOUNDS)
+    if (!result.ok) throw new Error("open failed")
+    const view = FakeWebContentsView.instances[0]!
+    win.zoom = 1.25
+    const placement = { mode: "chat", host: "railPreview", targetId: result.previewId, modalOccluded: false, cssBounds: BOUNDS }
+    expect(nativeViewCoordinator.place(win as never, placement)).toEqual({ ok: true })
+    expect({ visible: view.visible, bounds: view.bounds }).toEqual({ visible: true, bounds: { x: 875, y: 150, width: 475, height: 625 } })
+    nativeViewCoordinator.place(win as never, { ...placement, mode: "settings" })
+    expect(view.visible).toBe(false)
   })
 
   test("html: plugins stay off and the url carries no fragment", () => {
@@ -590,6 +613,16 @@ describe("IPC + hygiene", () => {
       ok: false,
       reason: "invalid arguments",
     })
+    expect(await ipcHandlers.get("rail-preview-open-artifact")!(event, root, "run_1", "", "html", BOUNDS)).toEqual({
+      ok: false,
+      code: "invalid-path",
+    })
+  })
+
+  test("renderer has no direct bounds/visibility channel any more (design §4.3 single writer)", () => {
+    registerRailPreviewIpcHandlers()
+    expect(ipcHandlers.has("rail-preview-set-bounds")).toBe(false)
+    expect(ipcHandlers.has("rail-preview-set-visible")).toBe(false)
   })
 
   test("token never leaks into logs or IPC results", () => {
@@ -712,5 +745,70 @@ describe("#1229 office 载体:同一套隔离,第三块画布", () => {
       code: "invalid-path",
     })
     expect(handler({ sender } as never, root, "a.docx", "office-docx", BOUNDS)).toMatchObject({ ok: true })
+  })
+})
+
+describe("run artifact in the rail (design §4.3 rail-preview-open-artifact)", () => {
+  const RUN = "job_rail_1"
+  const sha256 = (data: string) => crypto.createHash("sha256").update(data).digest("hex")
+  function seed(name: string, content: string, claim = sha256(content)) {
+    const dir = path.join(root, PROJECT_HIDDEN_DIR, "runs", RUN, "artifacts")
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, name), content)
+    const meta = { name, size: Buffer.byteLength(content), sha256: claim }
+    const id = artifactIdFor(RUN, 0, meta)
+    const registered = registerDownloadedArtifact(root, RUN, {
+      descriptor: {
+        schemaVersion: 1,
+        id,
+        source: "cloud",
+        name,
+        size: meta.size,
+        sha256: claim,
+        claimedMime: "text/html",
+        trust: "sandboxed",
+        role: "primary",
+        contentRef: { kind: "http-stream", url: `/v1/cloud/artifacts/${id}/content`, auth: "bearer" },
+        verification: { status: "verified" },
+        provenance: { producer: "pipeline", jobId: RUN },
+      },
+      savedPath: `artifacts/${name}`,
+      verifiedSha256: sha256(content),
+    })
+    if (!registered.ok) throw new Error(registered.reason)
+    return id
+  }
+
+  test("a verified artifact opens in the same isolated carrier and serves its own bytes", async () => {
+    const { sender } = attach()
+    const id = seed("report.html", "<html><body>run</body></html>")
+    const result = await openRailPreviewArtifact(sender as never, root, RUN, id, "html", BOUNDS)
+    expect(result.ok).toBe(true)
+    const view = FakeWebContentsView.instances[0]!
+    expect(view.visible).toBe(false)
+    const response = await serve(sessions[0]!, view.webContents.loadedUrls[0]!)
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe("<html><body>run</body></html>")
+  })
+
+  test("a tampered artifact is refused with the verification reason and nothing is shown", async () => {
+    const { sender } = attach()
+    const id = seed("report.html", "<html>a</html>")
+    fs.writeFileSync(path.join(root, PROJECT_HIDDEN_DIR, "runs", RUN, "artifacts", "report.html"), "<html>b</html>")
+    const result = await openRailPreviewArtifact(sender as never, root, RUN, id, "html", BOUNDS)
+    expect(result).toMatchObject({ ok: false, code: "artifact-error" })
+    expect((result as { reason: string }).reason).toContain("mismatch")
+    expect(FakeWebContentsView.instances).toHaveLength(0)
+  })
+
+  test("an unknown artifact id carries resolveArtifact's reason verbatim", async () => {
+    const { sender } = attach()
+    seed("report.html", "<html></html>")
+    expect(await openRailPreviewArtifact(sender as never, root, RUN, "nope", "html", BOUNDS)).toEqual({
+      ok: false,
+      code: "artifact-error",
+      reason: "artifact not found",
+    })
+    expect(FakeWebContentsView.instances).toHaveLength(0)
   })
 })

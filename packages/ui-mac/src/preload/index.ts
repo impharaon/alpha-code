@@ -48,6 +48,9 @@ const api: ElectronAPI = {
     toolView: (input) => ipcRenderer.invoke("mcp-tool-view", input),
     toolIcons: (input) => ipcRenderer.invoke("mcp-tool-icons", input),
   },
+  nativeView: {
+    place: (placement) => ipcRenderer.invoke("native-view-place", placement),
+  },
   mcpView: {
     act: (action) => ipcRenderer.invoke("mcp-view-act", action),
     subscribe: (listener) => {
@@ -462,8 +465,8 @@ const api: ElectronAPI = {
   },
   railPreview: {
     open: (directory, relPath, kind, bounds) => ipcRenderer.invoke("rail-preview-open", directory, relPath, kind, bounds),
-    setBounds: (previewId, bounds) => ipcRenderer.invoke("rail-preview-set-bounds", previewId, bounds),
-    setVisible: (previewId, visible) => ipcRenderer.invoke("rail-preview-set-visible", previewId, visible),
+    openArtifact: (directory, runId, artifactId, kind, bounds) =>
+      ipcRenderer.invoke("rail-preview-open-artifact", directory, runId, artifactId, kind, bounds),
     close: (previewId) => ipcRenderer.invoke("rail-preview-close", previewId),
     status: (previewId) => ipcRenderer.invoke("rail-preview-status", previewId),
     onClosed: (cb) => {

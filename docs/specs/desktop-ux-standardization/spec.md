@@ -3,10 +3,10 @@ id: SPEC-desktop-ux-standardization
 title: 桌面界面与使用体验统一
 summary: 用户通过联动导航、自动保存设置、单一预览与丰富回答完成桌面任务，并保留已有能力。
 kind: spec
-status: draft
-version: 0
-approved_by: ""
-approved_at: ""
+status: approved
+version: 1
+approved_by: owner
+approved_at: 2026-12-04
 owners: [owner]
 last_reviewed: 2026-12-04
 ---
@@ -17,11 +17,10 @@ last_reviewed: 2026-12-04
 
 ## 来源
 
-- `impharaon/alpha-work:INT-desktop-ux-standardization` I-01～I-14（`docs/intents/INT-desktop-ux-standardization.md`），`U-03 / U-04`（`docs/intents/originals/INT-desktop-ux-standardization.chat.md#u-04`），2026-12-04 owner「确认」完整蓝图与 Layer 0/1 启动。
+- [impharaon/alpha-work:INT-desktop-ux-standardization I-01～I-14](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/INT-desktop-ux-standardization.md)，[U-03 / U-04 / U-05](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/originals/INT-desktop-ux-standardization.chat.md#u-05)，2026-12-04 owner 批准完整规格、样张与 `v0.3.2` 全量实施。
 - [impharaon/alpha-work:INT-frontend-authority-architecture I-01～I-04 / U-01](https://github.com/impharaon/alpha-work/blob/a429b7056b48f7c994e50892e93529cecd4d02a4/docs/intents/INT-frontend-authority-architecture.md)，2026-11-30 批准前端唯一权威及结构化重构。
-- `impharaon/alpha-work` `docs/intents/discussions/INT-desktop-ux-standardization.md`（讨论 P-01～P-04 与三模型审查收据），继承其中已核的底座先行、设置保存与产物保留结论；该收据审的是意图蓝图，不是本规格 v0。
-- 来源快照：桌面 UX 三份输入在协调仓待随交付提交推送，内容 SHA-256 登记于设计 §1，推送后回填固定链接。
-- 架构决定：[ADR-056](../../../.claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md)、[ADR-057](../../../.claude/rules/adrs/ADR-057-headless-design-system-and-ratchet-gate.md)、[ADR-058](../../../.claude/rules/adrs/ADR-058-native-view-coordinator-and-rich-blocks.md)。技术边界见 [设计草案](design.md)。本 brief 未提供 Epic/Story 编号，本地文档不新增交付状态。
+- [讨论 P-01～P-04 与三模型审查收据](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/discussions/INT-desktop-ux-standardization.md)，继承其中已核的底座先行、设置保存与产物保留结论。
+- 架构决定：[ADR-056](../../../.claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md)、[ADR-057](../../../.claude/rules/adrs/ADR-057-headless-design-system-and-ratchet-gate.md)、[ADR-058](../../../.claude/rules/adrs/ADR-058-native-view-coordinator-and-rich-blocks.md)。技术边界见 [设计文档](design.md)。
 
 ## 用户与范围
 
@@ -45,7 +44,7 @@ last_reviewed: 2026-12-04
 9. 回答生成中继续发送消息后，能看见待处理消息及处理状态；子助手进度与连接器提问以一致卡片呈现。普通待批准操作停靠在对话中，不拦住阅读；确实需要同意的事项用独立对话框。用户可从会话入口导出对话和查看统计。
 10. 控件在浅色、深色下保持一致且可用键盘操作；禁用项能看出原因，空白、加载、失败和内容状态清楚。用布局、图表和简短状态表达关系，避免解释性小字和系统原生路径浮窗。
 
-样张约定版本为 **[`2026-12-04-ux-v2-samples`（评审初稿，见同仓样张目录，待与本规格联合审批）](../../design/2026-12-04-ux-v2-samples/self-check.md)**，已完成 1440×900 / 1280×800 × 浅色 / 深色共 8 组无头 Chromium 渲染自检与 9 遍红线检查（见 [`self-check.md`](../../design/2026-12-04-ux-v2-samples/self-check.md)）。批准前不替代 `docs/design/current/` 现有权威。
+样张约定版本为 **[`2026-12-04-ux-v2-samples`（已由 owner U-05 联合批准）](../../design/2026-12-04-ux-v2-samples/self-check.md)**，已完成 1440×900 / 1280×800 × 浅色 / 深色共 8 组无头 Chromium 渲染自检与 9 遍红线检查（见 [`self-check.md`](../../design/2026-12-04-ux-v2-samples/self-check.md)）；外壳栏宽沿用 `48px / 248px`，工具权限页保留「按次计费」提示徽标。
 
 | 样张路径 | 固定锚点 | 覆盖 |
 | --- | --- | --- |
@@ -142,11 +141,11 @@ last_reviewed: 2026-12-04
 
 ## 待决
 
-- 无需重开已批 I-01～I-14 范围与七层顺序。owner 审阅本 draft v0 的业务规则、AC 与已合流的 [`2026-12-04-ux-v2-samples`](../../design/2026-12-04-ux-v2-samples/self-check.md)（画廊 6 锚点 + 画框 11 锚点已无头渲染校验）后形成规格与视觉权威批准基线，并确认样张自检 §7 的细节（48/248 几何沿用、「按次计费」提示徽标；窄栏已补独立设置模式图标）。
+无。I-01～I-14 全范围、七层架构顺序、本规格 v1 与 [`2026-12-04-ux-v2-samples`](../../design/2026-12-04-ux-v2-samples/self-check.md)（含 `48px / 248px` 外壳几何、独立窄轨设置图标与「按次计费」提示徽标）已由 owner 于 U-05 一并批准，纳入 `Code Puppy v0.3.2` 本期全量交付。
 
 ## 批准记录
 
 | 版本 | 日期 | 自查与跨模型对抗审计 | 批准人 | 原话或链接 | 遗留去向 |
 | --- | --- | --- | --- | --- | --- |
-| 意图基线 | 2026-12-04 | 继承 Gemini 4 Carbon 整合、Claude Opus 与 Codex gpt-6.1-sol 的意图审查收据 | owner | U-04「确认」：蓝图与 Layer 0/1 启动 | 正式规格与样张联合审批 |
-| v0 | 2026-12-04 | 作者自查（Codex designer）+ 非作者双模型对抗审计（Claude Opus + Gemini 4 Carbon）及样张交叉审计（Codex gpt-6.1-sol + Gemini 4 Carbon）；已一轮吸收能力保留补项、原生视图窗口边界与设置恢复路径 | 尚未批准 | 本版本不复用意图批准冒充规格批准 | 待 owner 联合审批本规格与 UX 样张；技术收口见设计 §10 |
+| 意图基线 | 2026-12-04 | 继承 Gemini 4 Carbon 整合、Claude Opus 与 Codex gpt-6.1-sol 的意图审查收据 | owner | [U-04「确认」](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/originals/INT-desktop-ux-standardization.chat.md#u-04)：蓝图与 Layer 0/1 启动 | 正式规格与样张联合审批 |
+| v1 | 2026-12-04 | 作者自查（Codex designer）+ 非作者双模型对抗审计（Claude Opus + Gemini 4 Carbon）及样张交叉审计（Codex gpt-6.1-sol + Gemini 4 Carbon）并完成合并吸收 | owner | [U-05](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/originals/INT-desktop-ux-standardization.chat.md#u-05)「符合预期，批准。检查之前 0.3.0 0.3.1 的 handoff，本session 作为 0.3.2 的发包全部纳入本期开发。gemini 只做编排，claude opus主刀开发，codex对抗性审计，全面完成前端优化的所有点。」 | 无；进入技术设计终稿冻结与分层实施 |

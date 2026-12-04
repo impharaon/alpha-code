@@ -5,7 +5,7 @@ summary: 固化 Layer 0 的职责边界，列明目标契约与实现前仍需�
 kind: tech-design
 status: draft
 spec: SPEC-desktop-ux-standardization
-spec_version: 0
+spec_version: 1
 review:
   rounds: 1
   reviewed_sha: 860984470f
@@ -18,17 +18,9 @@ last_reviewed: 2026-12-04
 
 ## 1. 依据
 
-本轮获授权产出 Layer 0 ADR 与 [规格 draft v0](spec.md)，覆盖 BR-01～10 / AC-01～14；规格和并行样张尚未批准。本设计按 brief 特别授权记录**草案契约**，不形成生产实现可派发的冻结基线。长期决定只由 [ADR-056](../../../.claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md)、[ADR-057](../../../.claude/rules/adrs/ADR-057-headless-design-system-and-ratchet-gate.md)、[ADR-058](../../../.claude/rules/adrs/ADR-058-native-view-coordinator-and-rich-blocks.md) 持有。
+本设计承接已批准的 [规格 v1](spec.md)（U-05）与 [已批样张](../../design/2026-12-04-ux-v2-samples/self-check.md)，覆盖 BR-01～10 / AC-01～14。长期决定只由 [ADR-056](../../../.claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md)、[ADR-057](../../../.claude/rules/adrs/ADR-057-headless-design-system-and-ratchet-gate.md)、[ADR-058](../../../.claude/rules/adrs/ADR-058-native-view-coordinator-and-rich-blocks.md) 持有。
 
-- 已批输入：`alpha-work` 工作区（HEAD `a429b7056b48f7c994e50892e93529cecd4d02a4`）的 impharaon/alpha-work:INT-desktop-ux-standardization I-01～14、P-01～04 与前端权威 I-01～04；出处与 owner 原话见 spec 来源。
-- 接收的意图审查版本：`alpha-code@0edf8c2ae8`（renderer 同 `928a0bfcbe`）；Gemini 4 Carbon 整合，Claude Opus / Codex gpt-6.1-sol 独立审查；已吸收底座先行、设置协调器、PreviewSource 与显隐等发现。
-- 来源版本说明：桌面 UX 的 intent/discussion/originals 在协调仓待随交付提交推送；前端权威 intent 已在 HEAD 内。桌面 UX 来源内容摘要如下，推送后回填真实固定链接。
-
-  - `INT-desktop-ux-standardization.md`：SHA-256 `6bc4b1631ed9faad0a521d22fce3a775e5793fd0fb0ac7931735e3aa1bd769ee`。
-  - `discussions/INT-desktop-ux-standardization.md`：SHA-256 `bb9b4780140cf896d6c9d69d47f842847118fb577651b1322eaac5bfa5619dd7`。
-  - `originals/INT-desktop-ux-standardization.chat.md`：SHA-256 `645f8d9c509c9a913c3c7fab1bde00a6513fc41b077da6df312d2b9433fcde8d`。
-
-- 该收据可继承意图结论，不覆盖此草案新写的类型和 AC，也不构成本版本作者独立审查。
+- 已批输入：[impharaon/alpha-work:INT-desktop-ux-standardization I-01～I-14](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/INT-desktop-ux-standardization.md)、[P-01～P-04](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/discussions/INT-desktop-ux-standardization.md) 与 [前端权威 I-01～I-04](https://github.com/impharaon/alpha-work/blob/a429b7056b48f7c994e50892e93529cecd4d02a4/docs/intents/INT-frontend-authority-architecture.md)；出处与 owner 原话见 spec 来源。
 
 ## 2. 地面真相
 

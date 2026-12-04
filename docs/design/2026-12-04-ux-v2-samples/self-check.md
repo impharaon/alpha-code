@@ -3,15 +3,14 @@ id: UI-2026-12-04-ux-v2-samples-self-check
 title: 桌面端 UX 标准化 V2 · 评审稿自检
 summary: 42 单元组件画廊与核心界面样张的渲染自检、能力保留矩阵、红线审计,以及跨模型审计后的增量修正。
 kind: design
-status: draft
+status: approved
 owners: [owner]
 last_reviewed: 2026-12-04
 ---
 
 # 桌面端 UX 标准化 V2 · 评审稿自检
 
-> 状态:**评审稿**,未经 owner 批准,不是视觉权威。`docs/design/current/**` 与生产代码均未改动。
-> 批准后再按 `delivery-ux` 的交接步骤并入 live 画框、更新组件登记,并冻结本日期增量。
+> 状态:**已批准**（owner 2026-12-04 [U-05](https://github.com/impharaon/alpha-work/blob/7ed48b6ddcac7f2cc1eeebfc4ddea277fe46a6f2/docs/intents/originals/INT-desktop-ux-standardization.chat.md#u-05)「符合预期，批准……本session 作为 0.3.2 的发包全部纳入本期开发」，沿用 `48 / 248` 外壳几何与「按次计费」提示徽标）。随 Wave 1 按 `delivery-ux` 交接步骤同步并入 `docs/design/current/**` 与 `PAGE-MAP.md`。
 
 ## 1. 交付物与打开方式
 

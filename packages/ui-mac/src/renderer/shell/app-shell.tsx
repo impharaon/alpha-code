@@ -3,7 +3,7 @@
 // 48px 窄栏只放四个模式与头像菜单;每个模式一条 248px 上下文左栏,顶部都是可见的「搜索… ⌘K」。对话工作区访问过
 // 就一直挂着,离开时 display:none(草稿、阅读位置、终端不断);模式由 shell/mode 写进既有开合信号,原生视图放置读
 // 同一个事实让位。时间线、输入框、右栏与活动胶囊是 3B / 3C / 3D 的内容,经 props 挂进来,外壳不读它们的状态。
-import { createMemo, createSignal, onMount, Show, type Accessor, type JSX } from "solid-js"
+import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js"
 import type { DesktopMode } from "../../shared/native-view"
 import { AppShell as Frame, type ShellModule } from "../design-system"
 import { sidebarCollapsed, toggleSidebar } from "../sidebar/sidebar-state"
@@ -16,7 +16,12 @@ import { useTheme } from "../stores/theme"
 import { CommandPalette } from "../features/command-palette"
 import { ExtensionsPage, ExtensionsSidebar, installedFromLedger, type InstalledExtension } from "../features/extensions"
 import { AutomationsPage, AutomationsSidebar } from "../features/automations"
-import { effectiveKeybind, keybindToCombo, SettingsPage, SettingsSidebar, settingsSection, settingsStore } from "../features/settings"
+import { effectiveKeybind, keybindToCombo, registerSettingsSlot, SettingsPage, SettingsSidebar, settingsSection, settingsStore } from "../features/settings"
+import { ActivityPill, type ActivityOrigin } from "../features/activity"
+import { AccountUsagePage } from "../features/account"
+import { ModelsProvidersPage } from "../features/models"
+import { MemoryStoragePage } from "../features/memory"
+import { RuntimesPage } from "../features/runtimes"
 import { openSettingsSection, setShellMode, settingsSectionNow, shellMode } from "./mode"
 import { ChatSidebar } from "./chat-sidebar"
 import { commandItems, extensionItems, fileSource, sessionItems, settingsItems } from "./palette-sources"
@@ -48,7 +53,7 @@ export type AppShellProps = {
   /** 对话右栏(审查 / 文件 / 终端 / 预览,3B)。 */
   rightRail?: () => JSX.Element
   chatTitle?: Accessor<string | undefined>
-  /** 顶栏后台活动胶囊(3C)。 */
+  /** 顶栏后台活动胶囊(3C);缺省挂 `ActivityPill`,点来源回到那段对话。 */
   activity?: () => JSX.Element
   /** 顶栏会话「⋯」菜单(导出、统计等,3C)。 */
   sessionMenu?: () => JSX.Element
@@ -79,6 +84,15 @@ export function AppShell(props: AppShellProps) {
     if (settings.phase() !== "ready") void settings.load()
   })
 
+  // 设置页里由 3C 填内容的四节:外壳是组合点,在这里挂、卸载时撤。
+  const unregister = [
+    registerSettingsSlot("account", () => <AccountUsagePage />),
+    registerSettingsSlot("models", () => <ModelsProvidersPage />),
+    registerSettingsSlot("memory", (context) => <MemoryStoragePage projectDirectory={context.directory} />),
+    registerSettingsSlot("runtimes", () => <RuntimesPage />),
+  ]
+  onCleanup(() => unregister.forEach((off) => off()))
+
   const keybind = (id: string) => effectiveKeybind(id, settings.value()?.keybinds)
   const searchShortcut = () => keybindToCombo(keybind("command.palette"))
 
@@ -107,6 +121,15 @@ export function AppShell(props: AppShellProps) {
     setShellMode("chat")
     props.onOpenSession(session)
   }
+  /** 活动胶囊「回到对话」:来源会话在侧栏清单里就打开它,不在(或没有会话)就在来源目录开新对话。 */
+  const openOrigin = (origin: ActivityOrigin) => {
+    setShellMode("chat")
+    const session = origin.sessionID ? props.projects.store.projects.flatMap((project) => project.sessions).find((entry) => entry.id === origin.sessionID) : undefined
+    if (session) props.onOpenSession(session)
+    else props.onNewChat(origin.directory)
+  }
+  const activity = () => (props.activity ? props.activity() : <ActivityPill onOpenOrigin={openOrigin} />)
+
   const openFile = (directory: string, relPath: string) => {
     setShellMode("chat")
     props.onOpenFile?.(directory, relPath)
@@ -164,7 +187,7 @@ export function AppShell(props: AppShellProps) {
           <>
             <UpdaterPill api={rail()} solicited={solicited} setSolicited={setSolicited} />
             <Show when={shellMode() === "chat"}>
-              <ChatTopbarRight activity={props.activity} sessionMenu={props.sessionMenu} />
+              <ChatTopbarRight activity={activity} sessionMenu={props.sessionMenu} />
             </Show>
           </>
         }

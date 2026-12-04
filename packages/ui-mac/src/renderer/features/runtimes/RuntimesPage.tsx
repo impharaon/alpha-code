@@ -2,7 +2,7 @@
 // 状态与版本直接给出;能装、能更新、能修复的给一个按钮,WSL 跳到既有的 WSL 设置。安装复用 main 的钉版文件权威,进度也出现在顶栏活动胶囊。
 import "./runtimes.css"
 import { For, Show, createResource, createSignal, onCleanup } from "solid-js"
-import { AsyncBoundary, Button, PageScaffold, QuotaMeter, SettingGroup, SettingRow, StatusIndicator, settle, toast, type Status } from "../../design-system"
+import { AsyncBoundary, Button, QuotaMeter, SettingGroup, SettingRow, StatusIndicator, settle, toast, type Status } from "../../design-system"
 import { runtimesService, type RuntimeAction, type RuntimeId, type RuntimeStatus } from "../../services/runtimes"
 
 const NAME: Record<RuntimeId, { title: string; description: string }> = {
@@ -36,7 +36,7 @@ export function RuntimesPage(props: { onOpenSettings?: (id: RuntimeId) => void }
     void refetch()
   }
   return (
-    <PageScaffold title="运行环境" variant="centered">
+    <>
       <AsyncBoundary state={list.loading && !list() ? { phase: "loading" } : settle(list())}>
         {(runtimes: RuntimeStatus[]) => (
           <SettingGroup>
@@ -69,6 +69,6 @@ export function RuntimesPage(props: { onOpenSettings?: (id: RuntimeId) => void }
           </SettingGroup>
         )}
       </AsyncBoundary>
-    </PageScaffold>
+    </>
   )
 }

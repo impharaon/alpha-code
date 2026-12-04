@@ -9,7 +9,6 @@ import {
   DataTable,
   EntityDetailHeader,
   InlineNotice,
-  PageScaffold,
   QuotaMeter,
   SettingGroup,
   settle,
@@ -60,7 +59,7 @@ export function AccountUsagePage(props: { now?: () => number }) {
     }))
 
   return (
-    <PageScaffold title="账户与用量" variant="centered">
+    <>
       <AsyncBoundary state={asState(summary(), summary.loading, refetchSummary)}>
         {(value: AccountSummary) => (
           <>
@@ -112,7 +111,7 @@ export function AccountUsagePage(props: { now?: () => number }) {
           <DataTable label="账单" title="账单" columns={columns} rows={rows(value.transactions)} rowKey={(row) => String(row.seq)} exportName="账单" onExportCsv={(content, name) => downloadCsv(content, name)} />
         )}
       </AsyncBoundary>
-    </PageScaffold>
+    </>
   )
 }
 

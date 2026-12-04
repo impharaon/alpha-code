@@ -12,7 +12,6 @@ import {
   Icon,
   InlineNotice,
   Input,
-  PageScaffold,
   SearchInput,
   Select,
   SettingGroup,
@@ -159,7 +158,7 @@ export function ModelsProvidersPage() {
     { key: "price", label: "价格", align: "right", render: (row) => <span class="cp-num">{row.price}</span> },
   ]
   return (
-    <PageScaffold title="模型与服务商" variant="centered">
+    <>
       <AsyncBoundary state={catalog.loading ? { phase: "loading" } : settle<EffectiveCatalog>(catalog())}>
         {(value: EffectiveCatalog) => (
           <>
@@ -198,6 +197,6 @@ export function ModelsProvidersPage() {
       </AsyncBoundary>
       <EndpointTest />
       <KeyDialog provider={editing()} onClose={() => setEditing(undefined)} onSaved={() => void refetchKeys()} />
-    </PageScaffold>
+    </>
   )
 }

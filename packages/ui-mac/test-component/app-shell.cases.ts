@@ -246,6 +246,7 @@ describe("外壳(AC-02 / AC-13)", () => {
       auth: { subscribe: () => () => {}, getState: async () => ({ signedIn: false }) },
       settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
       ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
     }
     const { CommandProvider } = await import("../src/renderer/stores/commands")
     const { ThemeProvider } = await import("../src/renderer/stores/theme")
@@ -338,6 +339,7 @@ describe("外壳(AC-02 / AC-13)", () => {
       auth: { subscribe: () => () => {}, getState: async () => ({ status: "logged-out", mode: "byok" }) },
       settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
       ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
       automations: {
         list: async () => ({ tasks: [], state: { pausedAll: false }, loginItem: false }),
         onEvent: () => () => {},
@@ -386,5 +388,75 @@ describe("外壳(AC-02 / AC-13)", () => {
     const extensions = host.querySelector('.ui-shell-slot[data-mode="extensions"]')
     expect(extensions?.querySelector('[role="region"], [data-top-level-page]')).not.toBeNull()
     expect(text(extensions)).toContain("连接器")
+  })
+
+  test("设置页的账户、模型、记忆、运行环境四节挂的是 3C 的页面(不是占位),页头只有一个", async () => {
+    const permissive = (name: string): unknown =>
+      new Proxy(function () {}, {
+        get: (_target, prop) => (prop === "then" ? undefined : permissive(String(prop))),
+        apply: () => (/^(subscribe|on[A-Z])/.test(name) ? () => {} : Promise.resolve(undefined)),
+      })
+    const stub = (explicit: Record<string, unknown>): unknown =>
+      new Proxy(explicit, {
+        get: (target, prop) => {
+          const value = target[String(prop)]
+          if (value === undefined) return prop === "then" ? undefined : permissive(String(prop))
+          return value && typeof value === "object" && !Array.isArray(value) ? stub(value as Record<string, unknown>) : value
+        },
+      })
+    ;(window as unknown as { api: unknown }).api = stub({
+      auth: { subscribe: () => () => {}, getState: async () => ({ status: "signed-out", mode: "platform" }) },
+      settings: { read: async () => ({ ok: true, value: CODEPUPPY_SETTINGS_DEFAULTS, revision: "0" }) },
+      ext: { listInstalls: async () => ({ global: [], project: [] }) },
+      activity: { snapshot: async () => ({ revision: 0, items: [] }), onUpdate: () => () => {}, cancel: async () => ({ ok: true }) },
+      extensionStorage: { snapshot: async () => ({ state: "ready", result: { code: "ok", blobsTotal: 3204, sweepableCount: 12, sweptCount: 0, keptByGrace: 4, warningCount: 0 } }) },
+      memory: { list: async () => [], onChange: () => () => {} },
+      runtimes: { status: async () => [{ id: "cli", state: "unsupported", detail: "这个版本不提供命令行工具", actions: [] }], onChange: () => () => {} },
+      models: { catalog: async () => ({ pricingBasisModelId: "flash", platformModels: [], byokProviders: [] }), subscribeCatalog: () => () => {} },
+      providers: { keyStatus: async () => ({}) },
+      account: { summary: async () => ({ error: "not-authenticated" }), dailyUsage: async () => ({ error: "not-authenticated" }), transactions: async () => ({ error: "not-authenticated" }) },
+    })
+    const { CommandProvider } = await import("../src/renderer/stores/commands")
+    const { ThemeProvider } = await import("../src/renderer/stores/theme")
+    const { MemoryRouter, Route } = await import("@solidjs/router")
+    const shell = await import("../src/renderer/shell/index")
+    const projects = { store: { projects: [], ready: true, error: false }, reload: async () => {} } as never
+    const view = () =>
+      CommandProvider({
+        mac: true,
+        get children() {
+          return ThemeProvider({
+            defaultThemeId: "codepuppy",
+            get children() {
+              return shell.AppShell({
+                projects,
+                server: () => undefined,
+                directory: () => "/work/app",
+                chat: () => document.createElement("div"),
+                onOpenSession: () => {},
+                onNewChat: () => {},
+                onOpenProject: () => {},
+                railApi: { login() {}, logout() {}, openLink() {}, checkUpdates() {}, installUpdate() {}, subscribeUpdater: () => () => {} },
+              })
+            },
+          })
+        },
+      })
+    mount(() => MemoryRouter({ get children() { return Route({ path: "*", component: view }) } }))
+    const page = () => host.querySelector('.ui-shell-slot[data-mode="settings"]')
+    for (const section of ["account", "models", "memory", "runtimes"] as const) {
+      shell.openSettingsSection(section)
+      await flush(30)
+      expect(text(page())).not.toContain("这一节的内容还在加载")
+      expect(page()!.querySelectorAll("h1").length).toBe(1)
+    }
+    expect(text(page())).toContain("这个版本不提供命令行工具")
+    shell.openSettingsSection("memory")
+    await flush(30)
+    // 可回收缓存只出现一次(3C 的那组;设置页自己的扩展存储组只在没挂 3C 页时兜底)。
+    expect(text(page()).split("3,204").length - 1).toBe(1)
+    shell.openSettingsSection("account")
+    await flush(30)
+    expect(text(page())).toContain("登录后可以查看账户与用量")
   })
 })

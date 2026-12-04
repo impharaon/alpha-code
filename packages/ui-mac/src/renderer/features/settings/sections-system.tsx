@@ -150,13 +150,9 @@ export function SlotSection(props: { id: Exclude<SettingsSlotId, "memory">; dire
   return <Slot id={props.id} directory={props.directory} />
 }
 
+/** 记忆与存储:挂了 3C 的页面(长期记忆 + 可回收缓存)就只显示它;没挂时至少保留扩展存储清理。 */
 export function MemorySection(props: { apis: SystemApis; directory: string | undefined }) {
-  return (
-    <>
-      <Slot id="memory" directory={props.directory} fallback={<></>} />
-      <Show when={props.apis.extensionStorage}>{(api) => <ExtensionStorageGroup api={api()} />}</Show>
-    </>
-  )
+  return <Slot id="memory" directory={props.directory} fallback={<Show when={props.apis.extensionStorage}>{(api) => <ExtensionStorageGroup api={api()} />}</Show>} />
 }
 
 export function DiagnosticsSection(props: { apis: SystemApis }) {

@@ -1,0 +1,10 @@
+/* 回答富块(ADR-058 决定 4)。只用令牌;KaTeX 自带的排版样式随包离线提供。 */
+@import "katex/dist/katex.min.css";
+
+.rich-md [data-island] { overflow-anchor: none; }
+.rich-md [data-rich-state="error"] > .md-code { margin-bottom: var(--a-space-2); }
+.rich-island + .rich-island { margin-top: var(--a-space-2); }
+.rich-island-error { font-size: var(--a-text-sm); }
+.rich-md .ui-math-error { text-decoration: underline wavy var(--a-warning); text-underline-offset: 3px; }
+.rich-md .ui-math .katex { font-size: 1.05em; }
+.rich-md .ui-math-block { overflow-x: auto; }

@@ -64,7 +64,8 @@ export function splitMarkdownBlocks(text: string, streaming: boolean): MarkdownB
     const island = islandKind(info)
     const open = streaming && index >= tokens.length - 1 && fenceOpen(code.raw)
     if (island && !open) {
-      blocks.push({ kind: "island", key, hash: markdownHash(`i${raw}`), raw, island, info: info.trim(), body: code.text })
+      // 岛的身份只看围栏本身:后面接着写时并进来的空行不算内容变化,否则流式每起一段新内容就把上一个岛拆了重挂。
+      blocks.push({ kind: "island", key, hash: markdownHash(`i${code.raw.trimEnd()}`), raw, island, info: info.trim(), body: code.text })
       continue
     }
     const language = info.trim().split(/\s+/, 1)[0] || undefined

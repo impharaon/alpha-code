@@ -194,9 +194,11 @@ describe("native view coordinator (design §4.3)", () => {
     const win = fakeWindow()
     registerNativeViewIpc({
       coordinator,
-      handle: (channel, h) => {
-        expect(channel).toBe("native-view-place")
-        handler = h
+      ipcMain: {
+        handle: (channel, h) => {
+          expect(channel).toBe("native-view-place")
+          handler = h
+        },
       },
       windowOf: (sender) => (sender === "mine" ? win : null),
     })

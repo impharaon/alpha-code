@@ -1134,7 +1134,7 @@ const main = Effect.gen(function* () {
   registerWorkspaceFileIpcHandlers((workspaceDir, file) => codepuppySidecar.openLanguageFile(workspaceDir, pathToFileURL(file).href))
   registerRailPreviewIpcHandlers()
   registerNativeViewIpc({
-    handle: (channel, handler) => ipcMain.handle(channel, handler),
+    ipcMain,
     windowOf: (sender) => BrowserWindow.fromWebContents(sender as Electron.WebContents),
   })
   // 叠放载体的 session 必须落盘(PDF viewer 是扩展,内存 profile 里不装载 —— 见

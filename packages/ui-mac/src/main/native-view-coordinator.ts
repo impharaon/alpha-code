@@ -130,12 +130,12 @@ export type NativeViewCoordinator = ReturnType<typeof createNativeViewCoordinato
 export const nativeViewCoordinator = createNativeViewCoordinator()
 
 export function registerNativeViewIpc(deps: {
-  handle: (channel: "native-view-place", handler: (event: { sender: unknown }, raw: unknown) => NativePlacementResult) => void
+  ipcMain: { handle(channel: string, handler: (event: { sender: unknown }, raw: unknown) => NativePlacementResult): void }
   windowOf: (sender: unknown) => NativeViewWindow | null
   coordinator?: NativeViewCoordinator
 }) {
   const coordinator = deps.coordinator ?? nativeViewCoordinator
-  deps.handle("native-view-place", (event, raw) => {
+  deps.ipcMain.handle("native-view-place", (event, raw) => {
     const win = deps.windowOf(event.sender)
     if (!win) return { ok: false, code: "host-unavailable" }
     return coordinator.place(win, raw)

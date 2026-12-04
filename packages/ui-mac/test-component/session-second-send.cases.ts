@@ -10,19 +10,14 @@
 //     字面量 —— 源码文本断言,对本 bug 会照常通过。
 //
 // 所以这道闸的判据只认**可观测结果**:生产 CodePuppyComposer + 生产 CodePuppySessionTimeline 挂在同一棵树
-// 上,共用同一个假 sidecar;点发送 → 时间线上必须出现自己发的那句话和引擎的回复。连发三条,
-// 第 2、3 条一样要出现。
+// 上(真 EngineProviders:时间线读外壳的同步 store),共用同一台假引擎;点发送 → 时间线上必须出现自己发的
+// 那句话和引擎的回复。连发三条,第 2、3 条一样要出现。
 //
-// 假 sidecar 同时挂 v1 与 v2 两条发送端点,各自照**生产实测行为**实现,harness 自身不预设哪条
-// 是对的:
-//   · v1 `session.promptAsync` —— 用户消息与助手回复落进 v1 消息表(`message`/`part`)。alpha
-//     时间线消费的就是这张表(serverSync 的 `message.updated` 投影)。
-//   · v2 `v2.session.prompt`   —— HTTP 200 受理,回 `{admittedSeq, delivery}`,写进 v2 自己的
-//     `session_message`,随后 step.failed(生产实测:全库受理 8 次、failed 8 次、零成功)。
-//     alpha 的 store 里**没有任何 `session.next.*` 的 reducer**,两张表也互不投影 —— 于是 UI
-//     一个字都不会变。这正是「输入框清空之后再无任何反应」的机制。
+// 假引擎(`fakeEngine`,站在原生客户端的 `fetch` 后面)照 2.x 的行为实现:`POST /api/session/:id/prompt`
+// 受理后把用户消息与助手回复落进会话消息表,随后推 `session.step.ended` / `session.execution.succeeded`;
+// 时间线上的字只能经生产投影器(services/engine-events)重读消息表、再经同步 store 归约才出现。
 //
-// 变异验证:把 codepuppy-composer 的会话发送改回 `c.v2.session.prompt`,本文件第一条用例必须转红。
+// 变异验证:让会话页 composer 的发送不经 `c.session.promptAsync`(例如直接 return),本文件第一条用例必须转红。
 import { transformAsync } from "@babel/core"
 import presetTypescript from "@babel/preset-typescript"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
@@ -44,7 +39,10 @@ const solid = await import("solid-js/dist/solid.js")
 mock.module("solid-js", () => solid)
 const solidWeb = await import("solid-js/web/dist/web.js")
 mock.module("solid-js/web", () => solidWeb)
-const { createComponent, createSignal } = solid
+// 同步 store(stores/engine-sync)用 solid-js/store:少这一行不报错,而是静默失去反应性。
+const solidStore = await import("solid-js/store/dist/store.js")
+mock.module("solid-js/store", () => solidStore)
+const { createComponent } = solid
 const { render } = solidWeb
 
 class ObserverStub {
@@ -69,142 +67,75 @@ class ObserverStub {
 const SESSION_ID = "ses_652"
 const DIRECTORY = "/tmp/workspace"
 
-/* ── 假 sidecar ────────────────────────────────────────────────────────────────
-   一个进程内的引擎替身,两条发送端点都在,行为照生产实测。 */
-type StoreMessage = Record<string, unknown>
-const engine = {
-  /** v1 消息表(alpha 时间线消费的那张)。 */
-  message: {} as Record<string, StoreMessage[]>,
-  part: {} as Record<string, StoreMessage[]>,
-  session_status: {} as Record<string, { type: string }>,
-  session_diff: {} as Record<string, unknown[]>,
-  todo: {} as Record<string, unknown[]>,
-  info: {} as Record<string, unknown>,
-  /** v2 durable 表(`session_message`)—— 引擎写得下,alpha 的 store 读不出来。 */
-  v2SessionMessages: [] as Array<Record<string, unknown>>,
-  /** v2 的事件日志(session.next.*)—— alpha reducer 零 case,没有任何渲染路径。 */
-  v2Events: [] as Array<{ type: string; detail?: unknown }>,
-  v1Prompts: [] as Array<Record<string, unknown>>,
-  v2Prompts: [] as Array<Record<string, unknown>>,
+/* ── 假引擎 ────────────────────────────────────────────────────────────────────
+   2.x 路由与事件。消息表是引擎的(`fakeEngine` 的 state.messages),记录只供断言读。 */
+type EngineMessage = Record<string, unknown>
+const record = {
+  /** 引擎收到的发送(`POST …/prompt` 的请求体),按会话。 */
+  prompts: [] as Array<{ sessionID: string; body: Record<string, unknown> }>,
+  /** 按到达顺序的写请求:档位(`/agent`)与命令(`/command`)。 */
+  writes: [] as Array<{ path: string; body: Record<string, unknown> }>,
   createdSessions: [] as string[],
-  /** REQ-236 AC3:引擎登记的斜杠命令(`command.list`)与收到的 `session.command` 请求体。 */
+  /** 引擎因会话不在而拒绝的请求数。 */
+  refused: 0,
+  /** 引擎登记的斜杠命令(`GET /api/command`)。 */
   commands: [] as Array<Record<string, unknown>>,
-  commandRequests: [] as Array<Record<string, unknown>>,
-  /** 首页入口交给 startChat 的 opts(档位随它走到 use-projects 的命令发送)。 */
+  /** 首页入口交给 startChat 的 opts(档位随它走到 use-projects 的命令发送,那边单独断言)。 */
   startChatOpts: [] as Array<Record<string, unknown> | undefined>,
   seq: 0,
 }
-
-function resetEngine() {
-  engine.message = { [SESSION_ID]: [] }
-  engine.part = {}
-  engine.session_status = {}
-  engine.session_diff = {}
-  engine.todo = {}
-  engine.info = { [SESSION_ID]: { id: SESSION_ID, title: "整理架构说明", directory: DIRECTORY } }
-  engine.v2SessionMessages = []
-  engine.v2Events = []
-  engine.v1Prompts = []
-  engine.v2Prompts = []
-  engine.createdSessions = []
-  engine.commands = []
-  engine.commandRequests = []
-  engine.startChatOpts = []
-  engine.seq = 0
-}
-resetEngine()
-
-/** store 变更要让 Solid 重算:用一个版本 signal 当依赖(等价于 serverSync 的响应式 store)。 */
-const [storeVersion, bumpStoreVersion] = createSignal(0, { equals: false })
-
-/** v1 引擎受理一条 prompt:落用户消息 + 助手回复(与 message.updated 投影同形)。 */
-function v1Admit(sessionID: string, parts: Array<Record<string, unknown>>, agent: string | undefined) {
-  const n = ++engine.seq
-  const userID = `msg_u${n}`
-  const assistantID = `msg_a${n}`
-  const text = parts.find((part) => part["type"] === "text")?.["text"]
-  const messages = (engine.message[sessionID] ??= [])
-  messages.push({
-    id: userID,
-    sessionID,
-    role: "user",
-    time: { created: 1000 + n },
-    agent: agent ?? "build",
-    model: { providerID: "deepseek", modelID: "deepseek-reasoner" },
-  })
-  engine.part[userID] = [{ id: `prt_u${n}`, sessionID, messageID: userID, type: "text", text }]
-  messages.push({
-    id: assistantID,
-    sessionID,
-    role: "assistant",
-    time: { created: 1000 + n, completed: 1001 + n },
-    parentID: userID,
-    modelID: "deepseek-reasoner",
-    providerID: "deepseek",
-    mode: agent ?? "build",
-    agent: agent ?? "build",
-    path: { cwd: DIRECTORY, root: DIRECTORY },
-    cost: 0,
-    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-  })
-  engine.part[assistantID] = [
-    { id: `prt_a${n}`, sessionID, messageID: assistantID, type: "text", text: `回复第 ${n} 条` },
-  ]
-  bumpStoreVersion((value) => value + 1)
-}
-
-/** v2 引擎受理一条 prompt:200 OK + admittedSeq,随后 401 死在 step —— UI 侧零投影。 */
-function v2Admit(sessionID: string, delivery: string) {
-  const seq = engine.v2SessionMessages.length + 20
-  engine.v2SessionMessages.push({ seq, sessionID, type: "user" })
-  engine.v2Events.push({ type: "session.next.prompt.admitted.1", detail: { seq } })
-  engine.v2Events.push({ type: "session.next.prompted.1" })
-  engine.v2Events.push({ type: "session.next.step.started.1" })
-  engine.v2Events.push({
-    type: "session.next.step.failed.2",
-    detail: { error: "Provider request failed with HTTP 401: Authentication Fails (governor)" },
-  })
-  return { data: { admittedSeq: seq, delivery } }
-}
-
+let sessionGone = false
 let imageFailure: "response" | "throw" | undefined
 let holdImagePrompts = false
-const sdkClient = {
-  command: { list: async () => ({ data: engine.commands }) },
-  session: {
-    create: async () => {
-      engine.createdSessions.push(SESSION_ID)
-      return { data: { id: SESSION_ID } }
-    },
-    promptAsync: async (args: Record<string, unknown>) => {
-      engine.v1Prompts.push(args)
-      const sessionID = String(args["sessionID"])
-      if (engine.info[sessionID] === undefined) return { error: { status: 404 } }
-      if (imageFailure === "throw") throw new Error("send failed")
-      if (imageFailure === "response") return { error: { status: 500 } }
-      if (holdImagePrompts) return {}
-      v1Admit(sessionID, (args["parts"] as Array<Record<string, unknown>>) ?? [], args["agent"] as string | undefined)
-      return {}
-    },
-    command: async (args: Record<string, unknown>) => {
-      engine.commandRequests.push(args)
-      return { data: {} }
-    },
-    abort: async () => ({}),
-  },
-  v2: {
-    session: {
-      get: async (args: { sessionID: string }) => ({ data: { data: { id: args.sessionID, agent: undefined } } }),
-      prompt: async (args: Record<string, unknown>) => {
-        engine.v2Prompts.push(args)
-        return v2Admit(String(args["sessionID"]), String(args["delivery"] ?? "steer"))
-      },
-      switchAgent: async () => ({}),
-      switchModel: async () => ({}),
-      permission: { list: async () => ({ data: { data: [] } }) },
-    },
-  },
+const sessionInfo = () => ({
+  id: SESSION_ID, projectID: "prj_1", title: "整理架构说明", location: { directory: DIRECTORY },
+  time: { created: 1, updated: 1 }, cost: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+})
+const userMessage = (id: string, text: string, created: number, files?: unknown[]) => ({ id, type: "user", text, ...(files?.length ? { files } : {}), time: { created } })
+const assistantMessage = (id: string, text: string | undefined, created: number) => ({
+  id, type: "assistant", agent: "build", model: { id: "deepseek-reasoner", providerID: "deepseek" },
+  content: text === undefined ? [] : [{ type: "text", text }], time: { created, completed: created + 1 },
+})
+const messagesOf = (engine: FakeEngine, sessionID = SESSION_ID) => (engine.state.messages[sessionID] ??= []) as EngineMessage[]
+
+/** 引擎受理一条发送:用户消息 + 助手回复落表(与 2.x 存储同形)。 */
+function admit(engine: FakeEngine, sessionID: string, text: string, files?: unknown[]) {
+  const n = ++record.seq
+  messagesOf(engine, sessionID).push(userMessage(`msg_u${n}`, text, 1000 + n, files), assistantMessage(`msg_a${n}`, `回复第 ${n} 条`, 1000 + n))
+  return `msg_u${n}`
 }
+const refuse = () => (record.refused++, Response.json({ _tag: "SessionNotFoundError", message: "Session not found" }, { status: 404 }))
+/** 2.x 的 prompt 只带 uri 与名字;落表时引擎补上 mime(图片附件都是 png)。 */
+const storedFiles = (files: unknown) =>
+  ((files as Array<{ uri: string; name?: string }> | undefined) ?? []).map((file) => ({ mime: "image/png", ...(file.name ? { name: file.name } : {}), source: { type: "uri", uri: file.uri } }))
+
+const routes = (engine: () => FakeEngine) => [
+  ["POST", /^\/api\/session$/, () => (record.createdSessions.push(SESSION_ID), Response.json({ data: sessionInfo() }))],
+  ["GET", /^\/api\/session\/(ses_[^/]+)$/, () => (sessionGone ? refuse() : Response.json({ data: sessionInfo() }))],
+  ["GET", /^\/api\/session\/[^/]+\/diff$/, () => Response.json({ data: [] })],
+  ["POST", /^\/api\/session\/[^/]+\/(agent|model|command)$/, (call: { path: string; body: Record<string, unknown> }) => {
+    if (sessionGone) return refuse()
+    record.writes.push({ path: call.path, body: call.body })
+    return new Response(null, { status: 204 })
+  }],
+  ["POST", /^\/api\/session\/([^/]+)\/prompt$/, (call: { body: Record<string, unknown> }, m: RegExpMatchArray) => {
+    const sessionID = m[1]!
+    if (sessionGone) return refuse()
+    record.prompts.push({ sessionID, body: call.body })
+    if (imageFailure === "throw") throw new Error("send failed")
+    if (imageFailure === "response") return Response.json({ message: "boom" }, { status: 500 })
+    if (holdImagePrompts) return Response.json({ data: { id: `msg_held${record.prompts.length}` } })
+    const id = admit(engine(), sessionID, String(call.body.text ?? ""), storedFiles(call.body.files))
+    // 回合收尾:投影器按存储重取消息、发 message.updated,再合成 idle。
+    for (const type of ["session.step.ended", "session.execution.succeeded"]) engine().push({ type, location: { directory: DIRECTORY }, data: { sessionID } })
+    return Response.json({ data: { id } })
+  }],
+  ["GET", /^\/api\/command$/, () => Response.json({ data: record.commands })],
+  ["GET", /^\/api\/skill$/, () => Response.json({ data: [] })],
+  ["GET", /^\/api\/agent$/, () => Response.json({ data: [] })],
+  ["GET", /^\/api\/(provider|model)$/, () => Response.json({ data: [] })],
+  ["GET", /^\/api\/model\/default$/, () => Response.json({ data: { providerID: "deepseek", id: "deepseek-reasoner" } })],
+] as unknown as EngineRoute[]
 
 mock.module("@solidjs/router", () => ({ useNavigate: () => () => {} }))
 mock.module("../src/renderer/codepuppy-ui/session-workspace/codepuppy-session-workspace", () => ({
@@ -249,6 +180,11 @@ const {
   DEFAULT_PERM,
 } = await import("../src/renderer/codepuppy-ui/composer-state")
 const { createComposerFocusChannel } = await import("../src/renderer/codepuppy-ui/session-workspace/session-workspace-core")
+const { fakeEngine, fakeEngineServer, EngineProviders, SIDECAR } = await import("./fake-engine.fixture")
+const { createEngineClient } = await import("../src/renderer/services/engine-client")
+const { toMessages } = await import("../src/renderer/services/engine-shapes")
+type FakeEngine = ReturnType<typeof fakeEngine>
+type EngineRoute = Parameters<typeof fakeEngine>[0] extends (infer R)[] | undefined ? R : never
 
 /* ── composer 的模型链前置(与既有 composer 组件用例同一套 fixture)────────────── */
 // `#1556`:已应用目录(上游 V4 producer 快照 + 随包 BYOK 首启引导)经生产投影装配,见 effective-catalog.fixture.ts。
@@ -299,25 +235,27 @@ const readyContract = (): ModelContract => ({
   switch: async () => {},
 })
 
+let engine: FakeEngine = fakeEngine(routes(() => engine))
+let client = createEngineClient(SIDECAR, { fetch: engine.fetch })
+
 const projects = {
   engineRequest: () => undefined,
   store: { projects: [], ready: true, error: false },
   reload: async () => {},
   createSession: async () => undefined,
-  /** 首页入口:与生产 use-projects.startChat 同样的两步(v1 session.create + v1 promptAsync)。
+  /** 首页入口:与生产 use-projects.startChat 同样的两步(建会话 + 发送),经同一个原生客户端。
    *  第一条消息走的就是这条 —— #652 里它一直是好的,坏的只有会话页那条。 */
-  startChat: async (_directory: string, text: string, extraParts?: unknown[], opts?: Record<string, unknown>) => {
-    engine.startChatOpts.push(opts)
-    const created = await sdkClient.session.create()
-    const id = created.data.id
-    const prompted = await sdkClient.session.promptAsync({
-      sessionID: id,
-      parts: [{ type: "text", text }, ...((extraParts as Array<Record<string, unknown>>) ?? [])],
-    })
-    if ((prompted as { error?: unknown }).error !== undefined) return undefined
-    return id
+  startChat: async (directory: string, text: string, extraParts?: unknown[], opts?: Record<string, unknown>) => {
+    record.startChatOpts.push(opts)
+    try {
+      const created = await client.session.create({ directory })
+      await client.session.promptAsync(created.id, { parts: [{ type: "text", text }, ...((extraParts as never[]) ?? [])] })
+      return created.id
+    } catch {
+      return undefined
+    }
   },
-  sdk: () => sdkClient as never,
+  sdk: () => client,
   renameSession: async () => false,
   deleteSession: async () => false,
   copySession: async () => undefined,
@@ -326,52 +264,65 @@ const projects = {
 
 const disposers: Array<() => void> = []
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
-async function waitFor(assertion: () => void) {
+async function waitFor(assertion: () => void, within = 3_000) {
   let failure: unknown
-  for (let attempt = 0; attempt < 60; attempt++) {
+  const deadline = Date.now() + within
+  do {
     try {
       assertion()
       return
     } catch (error) {
       failure = error
-      await flush()
+      await new Promise((resolve) => setTimeout(resolve, 5))
     }
-  }
+  } while (Date.now() < deadline)
   throw failure
 }
 
-/** 生产会话页的三块,同一棵树、同一个假 sidecar:
+/** 生产外壳给对话叶的提供者(页签 → 布局 → 引擎服务器与同步 store),同一台假引擎。返回同步 store 供分批发布用。 */
+function mountInEngine(children: () => unknown) {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const server = fakeEngineServer(engine)
+  disposers.push(
+    render(
+      () =>
+        createComponent(EngineProviders, {
+          server,
+          get children() {
+            return children() as never
+          },
+        }),
+      host,
+    ),
+  )
+  return { host, sync: server.sync()! }
+}
+
+/** 生产会话页的三块,同一棵树、同一台假引擎:
  *  timeline(呈现面)+ session composer(会话内发送)+ home composer(首页入口)。
  *  两个 composer 都是生产 CodePuppyComposerRuntime,只是 mode 不同 —— 这正是 #652 里
  *  「第一条好、第二条起坏」的那条分界线所在。 */
 function mountSessionSurface(running: () => boolean) {
-  const host = document.createElement("div")
-  document.body.append(host)
-  disposers.push(
-    render(
-      () => [
-        createComponent(CodePuppySessionTimeline, {}),
-        createComponent(CodePuppyComposerRuntime, {
-          mode: "session",
-          projects,
-          directory: () => DIRECTORY,
-          sessionID: () => SESSION_ID,
-          command,
-          modelContract: readyContract(),
-          sessionDock: { running, approvalPending: () => false },
-        }),
-        createComponent(CodePuppyComposerRuntime, {
-          mode: "home",
-          projects,
-          directory: () => DIRECTORY,
-          command,
-          modelContract: readyContract(),
-        }),
-      ],
-      host,
-    ),
-  )
-  return host
+  return mountInEngine(() => [
+    createComponent(CodePuppySessionTimeline, {}),
+    createComponent(CodePuppyComposerRuntime, {
+      mode: "session",
+      projects,
+      directory: () => DIRECTORY,
+      sessionID: () => SESSION_ID,
+      command,
+      modelContract: readyContract(),
+      sessionDock: { running, approvalPending: () => false },
+    }),
+    createComponent(CodePuppyComposerRuntime, {
+      mode: "home",
+      projects,
+      directory: () => DIRECTORY,
+      command,
+      modelContract: readyContract(),
+    }),
+  ]).host
 }
 
 const surfaceOf = (host: HTMLElement, mode: "home" | "session") =>
@@ -386,12 +337,23 @@ async function send(host: HTMLElement, mode: "home" | "session", text: string) {
   surface.querySelector<HTMLButtonElement>(".a-comp-send")!.click()
 }
 
+/** 把一条引擎消息照生产投影(toMessages)分两拍发布进同步 store:先消息、后 parts(真实到达顺序)。 */
+function publish(sync: { apply: (directory: string, event: never) => void }, message: EngineMessage, stage: "message" | "parts") {
+  const [projected] = toMessages(SESSION_ID, [message as never])
+  if (stage === "message") return sync.apply(DIRECTORY, { type: "message.updated", properties: { info: projected!.info } } as never)
+  for (const part of projected!.parts) sync.apply(DIRECTORY, { type: "message.part.updated", properties: { part } } as never)
+}
+
 beforeEach(() => {
   holdImagePrompts = false
   imageFailure = undefined
+  sessionGone = false
   failImageSends()
-  resetEngine()
-  bumpStoreVersion((value) => value + 1)
+  Object.assign(record, { prompts: [], writes: [], createdSessions: [], refused: 0, commands: [], startChatOpts: [], seq: 0 })
+  engine = fakeEngine(routes(() => engine))
+  engine.state.sessions = [sessionInfo()]
+  engine.state.messages[SESSION_ID] = []
+  client = createEngineClient(SIDECAR, { fetch: engine.fetch })
   document.body.replaceChildren()
 })
 afterEach(() => {
@@ -413,12 +375,12 @@ describe("#652 会话内连发三条:每一条都必须渲染出来", () => {
     await send(host, "home", "第一条消息")
     await waitFor(() => expect(host.textContent).toContain("第一条消息"))
     await waitFor(() => expect(host.textContent).toContain("回复第 1 条"))
-    expect(engine.createdSessions).toEqual([SESSION_ID])
+    expect(record.createdSessions).toEqual([SESSION_ID])
 
     // 第 2 条发出去之前,先把「这真是后续消息」钉死:会话已有一轮完整对话在场,
     // 而且接下来这一次**不会**再新建会话 —— 排掉「两次都被判成新会话」这个已知陷阱
     // (#652 的旧用例正是栽在这:params 被重置成 {},两次都判新会话,后续分支覆盖率 0%)。
-    expect(engine.message[SESSION_ID]).toHaveLength(2)
+    expect(messagesOf(engine)).toHaveLength(2)
 
     // —— 第 2 条:会话页 composer(#652 里这条起静默失效)——
     await send(host, "session", "第二条消息")
@@ -430,12 +392,13 @@ describe("#652 会话内连发三条:每一条都必须渲染出来", () => {
     await waitFor(() => expect(host.textContent).toContain("第三条消息"))
     await waitFor(() => expect(host.textContent).toContain("回复第 3 条"))
 
-    // 三条都落在**同一个既有会话**上(只在第 1 条建了一次会话),
-    // 而且没有一条走进 v2 那条零成功的链路。
-    expect(engine.v1Prompts.map((prompt) => prompt["sessionID"])).toEqual([SESSION_ID, SESSION_ID, SESSION_ID])
-    expect(engine.createdSessions).toEqual([SESSION_ID])
-    expect(engine.v2Prompts).toEqual([])
-    expect(engine.v2SessionMessages).toEqual([])
+    // 三条都落在**同一个既有会话**上(只在第 1 条建了一次会话)。
+    expect(record.prompts.map((prompt) => [prompt.sessionID, prompt.body.text])).toEqual([
+      [SESSION_ID, "第一条消息"],
+      [SESSION_ID, "第二条消息"],
+      [SESSION_ID, "第三条消息"],
+    ])
+    expect(record.createdSessions).toEqual([SESSION_ID])
     // 前一条的回复不会因为后一条而消失(「只显示最后一轮」也是一种静默丢失)。
     expect(host.textContent).toContain("回复第 1 条")
   })
@@ -446,7 +409,7 @@ describe("#652 会话内连发三条:每一条都必须渲染出来", () => {
     // 运行中发送键呈停止形态,Enter 仍是发送路径。
     await waitFor(() => expect(host.querySelector(".a-comp-stop")).not.toBeNull())
 
-    const textarea = host.querySelector("textarea")!
+    const textarea = surfaceOf(host, "session").querySelector("textarea")!
     textarea.value = "运行中补一句"
     textarea.dispatchEvent(new InputEvent("input", { bubbles: true, data: "运行中补一句" }))
     await flush()
@@ -454,7 +417,7 @@ describe("#652 会话内连发三条:每一条都必须渲染出来", () => {
 
     await waitFor(() => expect(host.textContent).toContain("运行中补一句"))
     await waitFor(() => expect(host.textContent).toContain("回复第 1 条"))
-    expect(engine.v2Prompts).toEqual([])
+    expect(record.prompts.map((prompt) => prompt.body.text)).toEqual(["运行中补一句"])
   })
 
   test("引擎拒绝这条发送时不静默:正文留在输入框,时间线上不凭空多出一轮", async () => {
@@ -463,25 +426,28 @@ describe("#652 会话内连发三条:每一条都必须渲染出来", () => {
     await send(host, "home", "第一条消息")
     await waitFor(() => expect(host.textContent).toContain("回复第 1 条"))
 
-    // 会话在引擎侧消失(重启/清理):v1 promptAsync 回 { error } 信封。
-    delete engine.info[SESSION_ID]
+    // 会话在引擎侧消失(重启/清理):引擎对这个会话的请求回 404 SessionNotFoundError。
+    sessionGone = true
     await send(host, "session", "会被拒绝的一条")
-    await waitFor(() => expect(engine.v1Prompts).toHaveLength(2))
+    await waitFor(() => expect(record.refused).toBeGreaterThan(0))
+    await flush()
     await flush()
 
-    expect(host.querySelector("textarea")!.value).toBe("会被拒绝的一条")
-    expect(engine.message[SESSION_ID]).toHaveLength(2)
+    expect(surfaceOf(host, "session").querySelector("textarea")!.value).toBe("会被拒绝的一条")
+    expect(record.prompts).toHaveLength(1)
+    expect(messagesOf(engine)).toHaveLength(2)
+    expect(host.textContent).not.toContain("会被拒绝的一条")
   })
 })
 
-/* ── REQ-236 AC3(`#1573`):composer 发出的斜杠命令请求带档位 agent ——
+/* ── REQ-236 AC3(`#1573`):composer 发出的斜杠命令之前,档位 agent 落到会话 ——
    缺席时引擎以默认助手(build,`*: allow`)运行命令,「只读」「请求审批」被整段绕过(方案 §1.3)。
-   判据是**生产 composer 真发出去的请求体**:会话内那一处直接读 `session.command` 的入参;首页那一处
-   把档位交给 `startChat`,它的 `session.command` 请求体由 use-projects.cases.ts 驱动真 startChat 断言。
+   判据是**生产 composer 让引擎收到的写请求**:会话内那一处读 `/agent` 与 `/command`;首页那一处
+   把档位交给 `startChat`,它的命令发送由 use-projects.cases.ts 驱动真 startChat 断言。
    变异验证:把 codepuppy-composer.tsx 命令请求里的 `agent` 删掉,本用例「请求审批」「只读」两格转红。 */
 describe("REQ-236 AC3:斜杠命令带档位 agent(与普通发送同一张档位表)", () => {
-  test("会话内 /review:全部批准不带、请求审批 codepuppy-ask、只读 codepuppy-readonly;首页 /review 把档位交给 startChat", async () => {
-    engine.commands = [{ name: "review", source: "command" }]
+  test("会话内 /review:全部批准不换、请求审批 codepuppy-ask、只读 codepuppy-readonly;首页 /review 把档位交给 startChat", async () => {
+    record.commands = [{ name: "review", source: "command" }]
     const host = mountSessionSurface(() => false)
     await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
 
@@ -493,28 +459,30 @@ describe("REQ-236 AC3:斜杠命令带档位 agent(与普通发送同一张档位
       return new Promise((resolve) => { release = () => resolve({ ok: true, value: { revision: tiers.length } }) })
     } } })
     sandbox.setSandboxStateForTests({ status: "ready", generation: 1, reason: "boot", fence: "applied" })
+    const commandsSent = () => record.writes.filter((write) => write.path === `/api/session/${SESSION_ID}/command`)
     try {
     const seen: Record<string, unknown> = {}
     for (const perm of ["allow", "ask", "readonly"] as const) {
       setComposerPerm(perm)
-      engine.commandRequests = []
+      record.writes = []
       tiers.length = 0
       await send(host, "session", "/review")
       await waitFor(() => expect(tiers).toHaveLength(1))
       expect(tiers[0]).toMatchObject({ tier: perm, session: { generation: 1, sessionID: SESSION_ID } })
-      expect(engine.commandRequests).toHaveLength(0)
+      expect(record.writes).toHaveLength(0)
       release!()
-      await waitFor(() => expect(engine.commandRequests).toHaveLength(1))
-      const request = engine.commandRequests[0]!
-      expect(request["command"]).toBe("review")
-      seen[perm] = "agent" in request ? request["agent"] : "<absent>"
+      await waitFor(() => expect(commandsSent()).toHaveLength(1))
+      expect(commandsSent()[0]!.body).toEqual({ name: "review", text: "" })
+      const agent = record.writes.findIndex((write) => write.path === `/api/session/${SESSION_ID}/agent`)
+      if (agent >= 0) expect(agent).toBeLessThan(record.writes.indexOf(commandsSent()[0]!))
+      seen[perm] = agent >= 0 ? record.writes[agent]!.body.agent : "<absent>"
 
-      engine.startChatOpts = []
+      record.startChatOpts = []
       await send(host, "home", "/review")
-      await waitFor(() => expect(engine.startChatOpts).toHaveLength(1))
-      expect(engine.startChatOpts[0]?.["perm"]).toBe(perm)
+      await waitFor(() => expect(record.startChatOpts).toHaveLength(1))
+      expect(record.startChatOpts[0]?.["perm"]).toBe(perm)
     }
-    // 「全部批准」不带 agent 键(改动前的请求逐字不变),另两档带各自的载体。
+    // 「全部批准」不换档(改动前的请求逐字不变),另两档先落各自的载体。
     expect(seen).toEqual({ allow: "<absent>", ask: "codepuppy-ask", readonly: "codepuppy-readonly" })
     } finally {
       sandbox.setSandboxStateForTests(undefined)
@@ -527,66 +495,35 @@ describe("REQ-236 AC3:斜杠命令带档位 agent(与普通发送同一张档位
    变异验证:把 session-timeline.tsx 的 `focusPrompt` getter 删掉(生产装配不供给该 intent),
    第一条用例转红 —— 那正是缺陷原样:按钮永远不渲染。 */
 function seedEmptyTurn() {
-  engine.message[SESSION_ID] = [
-    {
-      id: "msg_u_empty",
-      sessionID: SESSION_ID,
-      role: "user",
-      time: { created: 1000 },
-      agent: "build",
-      model: { providerID: "deepseek", modelID: "deepseek-reasoner" },
-    },
-    {
-      id: "msg_a_empty",
-      sessionID: SESSION_ID,
-      role: "assistant",
-      time: { created: 1001, completed: 1002 },
-      parentID: "msg_u_empty",
-      modelID: "deepseek-reasoner",
-      providerID: "deepseek",
-      mode: "build",
-      agent: "build",
-      finish: "unknown",
-      path: { cwd: DIRECTORY, root: DIRECTORY },
-      cost: 0,
-      tokens: { input: 12, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-    },
+  // 引擎存下的空回合:回合结束、`finish: "unknown"`、没有正文、输出 0 token。
+  engine.state.messages[SESSION_ID] = [
+    userMessage("msg_u_empty", "写个函数", 1000),
+    { ...assistantMessage("msg_a_empty", undefined, 1001), finish: "unknown", tokens: { input: 12, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } },
   ]
-  engine.part = { msg_u_empty: [{ id: "prt_u_empty", sessionID: SESSION_ID, messageID: "msg_u_empty", type: "text", text: "写个函数" }] }
-  bumpStoreVersion((value) => value + 1)
 }
 
 function mountWithFocusChannel(options: { composer: boolean }) {
   const channel = createComposerFocusChannel()
-  const host = document.createElement("div")
-  document.body.append(host)
-  disposers.push(
-    render(
-      () => [
-        createComponent(CodePuppySessionTimeline, { onFocusPrompt: channel.focus }),
-        ...(options.composer
-          ? [
-              createComponent(CodePuppyComposerRuntime, {
-                mode: "session",
-                projects,
-                directory: () => DIRECTORY,
-                sessionID: () => SESSION_ID,
-                command,
-                modelContract: readyContract(),
-                sessionDock: {
-                  running: () => false,
-                 
-                  approvalPending: () => false,
-                  registerFocus: channel.register,
-                },
-              }),
-            ]
-          : []),
-      ],
-      host,
-    ),
-  )
-  return host
+  return mountInEngine(() => [
+    createComponent(CodePuppySessionTimeline, { onFocusPrompt: channel.focus }),
+    ...(options.composer
+      ? [
+          createComponent(CodePuppyComposerRuntime, {
+            mode: "session",
+            projects,
+            directory: () => DIRECTORY,
+            sessionID: () => SESSION_ID,
+            command,
+            modelContract: readyContract(),
+            sessionDock: {
+              running: () => false,
+              approvalPending: () => false,
+              registerFocus: channel.register,
+            },
+          }),
+        ]
+      : []),
+  ]).host
 }
 
 const retryButton = (host: HTMLElement) =>
@@ -606,7 +543,7 @@ describe("#1318 AC3 空回合行「修改后再试」把焦点放回输入框", 
     await flush()
     expect(document.activeElement).toBe(textarea)
     // 只交回焦点,不代发任何东西。
-    expect(engine.v1Prompts).toEqual([])
+    expect(record.prompts).toEqual([])
     expect(host.querySelector("[data-codepuppy-timeline-row='empty-turn'] .a-tl-int-failed")).toBeNull()
   })
 
@@ -624,50 +561,46 @@ describe("#1318 AC3 空回合行「修改后再试」把焦点放回输入框", 
 
 // Image bytes are the valid PNG fixture already used by attachment-cards.cases.ts.
 const pendingPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+const imageFile = (name: string) => ({ mime: "image/png", name, source: { type: "uri", uri: `data:image/png;base64,${pendingPNG}` } })
+/** 一轮已有历史(用户 + 助手),在挂载前落进引擎消息表。 */
+const seedHistory = () => void admit(engine, SESSION_ID, "已有历史")
+async function pasteImage(host: HTMLElement) {
+  const data = new DataTransfer()
+  data.items.add(new File([Uint8Array.from(atob(pendingPNG), (c) => c.charCodeAt(0))], "截图.png", { type: "image/png" }))
+  surfaceOf(host, "session").querySelector("textarea")!.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData: data }))
+  await waitFor(() => expect(surfaceOf(host, "session").querySelector(".a-att-thumb")).not.toBeNull())
+}
+
 test("#1642 AC1/AC2 已有会话发送图片先显示,两条真实消息与 parts 分批到达时匹配替换且不空白", async () => {
   holdImagePrompts = true
-  v1Admit(SESSION_ID, [{ type: "text", text: "已有历史" }], "build")
-  const host = mountSessionSurface(() => false)
+  seedHistory()
+  const { host, sync } = mountInEngine(() => [
+    createComponent(CodePuppySessionTimeline, {}),
+    createComponent(CodePuppyComposerRuntime, {
+      mode: "session", projects, directory: () => DIRECTORY, sessionID: () => SESSION_ID, command,
+      modelContract: readyContract(), sessionDock: { running: () => false, approvalPending: () => false },
+    }),
+  ])
+  await waitFor(() => expect(host.textContent).toContain("回复第 1 条"))
   await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
   for (const text of ["第一张图", "第二张图"]) {
-    const data = new DataTransfer()
-    data.items.add(
-      new File([Uint8Array.from(atob(pendingPNG), (c) => c.charCodeAt(0))], "截图.png", { type: "image/png" }),
-    )
-    surfaceOf(host, "session")
-      .querySelector("textarea")!
-      .dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData: data }))
-    await waitFor(() => expect(surfaceOf(host, "session").querySelector(".a-att-thumb")).not.toBeNull())
+    await pasteImage(host)
     await send(host, "session", text)
     await waitFor(() => expect(host.querySelectorAll(".a-tl-user")).toHaveLength(text === "第一张图" ? 2 : 3))
     await waitFor(() => expect(surfaceOf(host, "session").querySelector("textarea")!.value).toBe(""))
   }
-  expect(engine.message[SESSION_ID]).toHaveLength(2) // UI-only: no fabricated engine record.
+  expect(messagesOf(engine)).toHaveLength(2) // UI-only: no fabricated engine record.
   expect(host.querySelector("[data-codepuppy-timeline-empty]")).toBeNull()
   expect(host.querySelector(".a-comp-stop")).toBeNull()
   expect(host.querySelector("[data-codepuppy-timeline-row=process]")).toBeNull()
-  for (const [index, prompt] of engine.v1Prompts.entries()) {
-    const id = `msg_z${index}`
-    const info = {
-      id,
-      sessionID: SESSION_ID,
-      role: "user",
-      time: { created: Date.now() },
-      agent: "build",
-      model: { providerID: "test", modelID: "test" },
-    }
-    engine.message[SESSION_ID]!.push(info)
-    bumpStoreVersion((v) => v + 1)
+  for (const [index, prompt] of record.prompts.entries()) {
+    // 引擎落成的那条:照 2.x 存储(正文 + 引擎补了 mime 的图片)经生产投影,先消息、后 parts。
+    const stored = userMessage(`msg_z${index}`, String(prompt.body.text), 2000 + index, storedFiles(prompt.body.files))
+    publish(sync, stored, "message")
     await flush()
     expect(host.querySelectorAll(".a-tl-user")).toHaveLength(3)
     expect(host.querySelectorAll(".a-tl-attachments .a-att-thumb")).toHaveLength(2)
-    engine.part[id] = (prompt.parts as StoreMessage[]).map((part, n) => ({
-      ...part,
-      id: `${id}-${n}`,
-      sessionID: SESSION_ID,
-      messageID: id,
-    }))
-    bumpStoreVersion((v) => v + 1)
+    publish(sync, stored, "parts")
     await flush()
     expect(host.querySelectorAll(".a-tl-user")).toHaveLength(3)
     expect(host.querySelectorAll(".a-tl-attachments .a-att-thumb")).toHaveLength(2)
@@ -679,31 +612,29 @@ test("#1642 AC1/AC2 已有会话发送图片先显示,两条真实消息与 part
     { type: "text", text: "第三张图" },
     { type: "file", mime: "image/png", url: `data:image/png;base64,${pendingPNG}` },
   ])
-  engine.message[SESSION_ID]!.unshift({ ...engine.message[SESSION_ID]![0], id: "msg_old" })
-  bumpStoreVersion((v) => v + 1)
+  publish(sync, userMessage("msg_old", "已有历史", 1), "message")
   await flush()
   expect(host.textContent).toContain("第三张图")
 })
 
-// Reuse the message/part envelopes above; only publication order changes (message.updated before parts).
+// Same projected envelopes; only publication order changes (message.updated before parts).
 test("#1642 AC2 图片消息等待时发纯文字,文字不能认领图片且发布后不重复", async () => {
-  v1Admit(SESSION_ID, [{ type: "text", text: "已有历史" }], "build")
-  const host = mountSessionSurface(() => false)
+  seedHistory()
+  const { host, sync } = mountInEngine(() => createComponent(CodePuppySessionTimeline, {}))
+  await waitFor(() => expect(host.textContent).toContain("回复第 1 条"))
   const submitted = [{ type: "text", text: "图片 A" }, { type: "file", mime: "image/png", filename: "A.png", url: `data:image/png;base64,${pendingPNG}` }]
   stageImageSend(SESSION_ID, submitted)
-  const info = engine.message[SESSION_ID]![0]!
-  engine.message[SESSION_ID]!.push({ ...info, id: "msg_zB" })
-  bumpStoreVersion((v) => v + 1)
+  const textB = userMessage("msg_zB", "纯文字 B", 3000)
+  publish(sync, textB, "message")
   await flush()
   expect(host.querySelectorAll(".a-tl-user")).toHaveLength(2)
-  engine.part.msg_zB = [{ type: "text", text: "纯文字 B", id: "prt_B", sessionID: SESSION_ID, messageID: "msg_zB" }]
-  bumpStoreVersion((v) => v + 1)
+  publish(sync, textB, "parts")
   await flush()
   expect(host.textContent).toContain("纯文字 B")
   expect(host.querySelectorAll(".a-tl-attachments .a-att-thumb")).toHaveLength(1)
-  engine.message[SESSION_ID]!.push({ ...info, id: "msg_zA" })
-  engine.part.msg_zA = submitted.map((part, n) => ({ ...part, id: `prt_A${n}`, sessionID: SESSION_ID, messageID: "msg_zA" }))
-  bumpStoreVersion((v) => v + 1)
+  const imageA = userMessage("msg_zA", "图片 A", 3001, [imageFile("A.png")])
+  publish(sync, imageA, "message")
+  publish(sync, imageA, "parts")
   await flush()
   expect(host.querySelectorAll(".a-tl-user")).toHaveLength(3)
   expect(host.textContent?.split("图片 A")).toHaveLength(2)
@@ -711,24 +642,21 @@ test("#1642 AC2 图片消息等待时发纯文字,文字不能认领图片且发
 })
 
 test("#1642 AC2 两图乱序发布,同文不同文件名仍各认领自己的消息", async () => {
-  v1Admit(SESSION_ID, [{ type: "text", text: "已有历史" }], "build")
-  const host = mountSessionSurface(() => false)
-  const submissions = ["A.png", "B.png"].map((filename) => [
-    { type: "text", text: "看看这张图" }, { type: "file", mime: "image/png", filename, url: `data:image/png;base64,${pendingPNG}` },
-  ])
-  for (const parts of submissions) stageImageSend(SESSION_ID, parts)
+  seedHistory()
+  const { host, sync } = mountInEngine(() => createComponent(CodePuppySessionTimeline, {}))
+  await waitFor(() => expect(host.textContent).toContain("回复第 1 条"))
+  const names = ["A.png", "B.png"]
+  for (const filename of names)
+    stageImageSend(SESSION_ID, [{ type: "text", text: "看看这张图" }, { type: "file", mime: "image/png", filename, url: `data:image/png;base64,${pendingPNG}` }])
   for (const index of [1, 0]) {
-    const id = `msg_zzz${index}`
-    engine.message[SESSION_ID]!.push({ ...engine.message[SESSION_ID]![0], id })
-    bumpStoreVersion((v) => v + 1)
+    const stored = userMessage(`msg_zzz${index}`, "看看这张图", 4000 + index, [imageFile(names[index]!)])
+    publish(sync, stored, "message")
     await flush()
     expect(host.querySelectorAll(".a-tl-user")).toHaveLength(3)
-    engine.part[id] = submissions[index]!.map((part, n) => ({ ...part, id: `${id}-${n}`, sessionID: SESSION_ID, messageID: id }))
-    bumpStoreVersion((v) => v + 1)
+    publish(sync, stored, "parts")
     await flush()
     expect(host.querySelectorAll(".a-tl-user")).toHaveLength(3)
-    for (const name of ["A.png", "B.png"])
-      expect(host.querySelectorAll(`.a-tl-attachments button[aria-label*="${name}"]`)).toHaveLength(1)
+    for (const name of names) expect(host.querySelectorAll(`.a-tl-attachments button[aria-label*="${name}"]`)).toHaveLength(1)
   }
 })
 
@@ -736,18 +664,10 @@ test.each(["response", "throw"] as const)("#1642 AC3 图片发送请求 %s 失�
   imageFailure = failure
   const host = mountSessionSurface(() => false)
   await waitFor(() => expect(composerModel()?.id).toBe(catalog.platformModels[0]!.id))
-  const data = new DataTransfer()
-  data.items.add(
-    new File([Uint8Array.from(atob(pendingPNG), (c) => c.charCodeAt(0))], "截图.png", { type: "image/png" }),
-  )
-  surfaceOf(host, "session")
-    .querySelector("textarea")!
-    .dispatchEvent(new ClipboardEvent("paste", { bubbles: true, clipboardData: data }))
-  await waitFor(() => expect(surfaceOf(host, "session").querySelector(".a-att-thumb")).not.toBeNull())
+  await pasteImage(host)
   await send(host, "session", "失败的图片")
-  await waitFor(() => expect(engine.v1Prompts).toHaveLength(1))
-  await flush()
-  expect(host.querySelectorAll(".a-tl-user")).toHaveLength(0)
+  await waitFor(() => expect(record.prompts).toHaveLength(1))
+  await waitFor(() => expect(host.querySelectorAll(".a-tl-user")).toHaveLength(0))
   expect(surfaceOf(host, "session").querySelector("textarea")!.value).toBe("失败的图片")
   expect(surfaceOf(host, "session").querySelector(".a-att-thumb")).not.toBeNull()
 })

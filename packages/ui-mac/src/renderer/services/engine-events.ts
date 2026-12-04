@@ -1,0 +1,268 @@
+// `#1910` 2b:把原生 `api.event.subscribe()` 的 2.x 事件投影成自有事件帧(shared/engine-types.ts EngineFrame),交给
+// stores 归约。投影规则逐条沿用 engine-adapter/opencode2/events.ts(`#1668`、`#1669`、F1、F3、U1、REQ-142、I-01),只是
+// 不再编码成 v1 SSE 文本:
+//   · 直通 pty.*、vcs.branch.updated、reference.updated、mcp status/resources;filesystem.changed → file.watcher.updated;
+//   · location.shutdown → server.instance.disposed;agent/command/skill.updated → catalog.updated;project.updated(筛掉
+//     Code Puppy 自己的目录);permission.* / form.*(提问、MCP elicitation);
+//   · session.execution.* 合成 session.status / idle / error;会话属性变化重取会话;
+//   · 消息:流式增量直接转 message.part.delta;结构性事件后按存储重取最近一页,只发有变化的;收件箱排着的先投影,投递时换成落成那条;
+//     回退提交删掉的逐条 message.removed;回合边界取逐回合 diff(session.diff + 挂回用户消息 + 文件变化)。
+import type { SessionMessageInfo } from "@opencode/client/promise"
+import type { EngineApi, EngineRawEvent, EngineEvent, EngineInternalDirectories, Part, Session } from "../../shared/engine-types"
+import { answersOf, toPermissionRequest, toQuestion } from "./engine-approvals"
+import { createSessionDirectories, isListedProject, NO_INTERNAL_DIRECTORIES, recentMessages, toProject } from "./engine-client"
+import { toMcpElicitation } from "./engine-mcp-signin"
+import { baseID, contentKeys, errorData, partID, queuedUserMessage, todosOf, toMessages, toQueued, toSession, turnAnchor, withTurnDiffs } from "./engine-shapes"
+
+export type EngineEmit = (directory: string, event: EngineEvent) => void
+
+export const SNAPSHOT_WINDOW = 20
+const set = (...items: string[]) => new Set(items)
+const sessionEvents = (...names: string[]) => new Set(names.map((name) => `session.${name}`))
+export const SNAPSHOT_EVENTS = sessionEvents(
+  ...["inbox.enqueued", "inbox.delivered", "step.started", "step.streamed", "step.ended", "step.failed", "text.ended", "reasoning.ended"],
+  ...["tool.input.started", "tool.input.ended", "tool.called", "tool.progress", "tool.success", "tool.failed", "synthetic", "skill.activated"],
+  ...["shell.started", "shell.ended", "compaction.started", "compaction.ended", "compaction.failed", "message.content.updated"],
+  ...["revert.staged", "revert.cleared", "revert.committed"],
+)
+const SESSION_INFO_EVENTS = sessionEvents(
+  ...["renamed", "moved", "archived", "unarchived", "metadata.updated", "agent.selected", "model.selected", "permissions", "forked"],
+  ...["revert.staged", "revert.cleared", "revert.committed", "execution.started", "execution.succeeded", "execution.failed", "execution.interrupted"],
+)
+/** 2.x 不发 session.status / idle:回合以 execution.succeeded|failed|interrupted 收尾,在这里合成。 */
+export const TURN_END_EVENTS = set("session.execution.succeeded", "session.execution.failed", "session.execution.interrupted")
+export const TURN_DIFF_EVENTS = set("session.step.ended", ...TURN_END_EVENTS)
+const PASS_THROUGH = set("pty.created", "pty.updated", "pty.exited", "pty.deleted", "vcs.branch.updated", "reference.updated", "mcp.status.changed", "mcp.resources.changed")
+const WATCH_EVENTS: Record<string, "add" | "unlink" | "change"> = { added: "add", deleted: "unlink", modified: "change" }
+const SHELL_POLL_MS = 250
+const shellPreview = (text: string) => (text.length <= 30_000 ? text : "...\n\n" + text.slice(-30_000))
+
+export function createProjector(api: EngineApi, emit: EngineEmit, internalDirectories: () => Promise<EngineInternalDirectories> = async () => NO_INTERNAL_DIRECTORIES) {
+  const directories = createSessionDirectories(api)
+  const blocks = new Map<string, string[]>()
+  const emitted = new Map<string, string>()
+  const sessions = new Map<string, Session>()
+  const turnDiffs = new Map<string, readonly unknown[]>()
+  const reported = new Map<string, { anchor: string; files: Map<string, string> }>()
+  /** F1:运行中工具的进度只在 tool.progress 事件里;按调用 id 记下,投影前并回 running 状态,调用结束即丢。 */
+  const progress = new Map<string, Record<string, unknown>>()
+  const staged = new Map<string, { boundary: string; doomed: Set<string>; ids: Set<string> }>()
+  const queued = new Map<string, Map<string, SessionMessageInfo>>()
+  const delivered = new Map<string, Set<string>>()
+
+  const withProgress = (source: readonly SessionMessageInfo[]) =>
+    progress.size === 0
+      ? source
+      : source.map((message) =>
+          message.type !== "assistant"
+            ? message
+            : ({
+                ...message,
+                content: message.content.map((item) =>
+                  item.type === "tool" && item.state.status === "running" && progress.has(item.id) ? { ...item, state: { ...item.state, metadata: { ...progress.get(item.id), ...item.state.metadata } } } : item,
+                ),
+              } as SessionMessageInfo),
+        )
+  const remember = (key: string, value: unknown) => {
+    const encoded = JSON.stringify(value)
+    if (emitted.get(key) === encoded) return false
+    emitted.set(key, encoded)
+    if (emitted.size > 5_000) emitted.delete(emitted.keys().next().value!)
+    return true
+  }
+  const noteStaged = (sessionID: string, context: readonly SessionMessageInfo[], listed: ReturnType<typeof toMessages>) => {
+    const pending = staged.get(sessionID)
+    const from = pending ? context.findIndex((message) => message.id === pending.boundary || pending.doomed.has(message.id)) : -1
+    if (!pending || from < 0) return
+    for (const message of context.slice(from)) pending.doomed.add(message.id)
+    for (const { info } of listed) if (pending.doomed.has(baseID(info.id))) pending.ids.add(info.id)
+  }
+
+  function todo(directory: string, sessionID: string, part: Part) {
+    const todos = todosOf(part)
+    if (todos && remember(`todo:${sessionID}`, todos)) emit(directory, { type: "todo.updated", properties: { sessionID, todos } })
+  }
+
+  /** F3:助手改了哪些文件从回合改动里出,只报变化;同一回合先报后消失的报 unlink。 */
+  function fileChanges(directory: string, sessionID: string, anchor: string, diff: readonly unknown[]) {
+    const previous = reported.get(sessionID)
+    const before = previous?.anchor === anchor ? previous.files : new Map<string, string>()
+    const after = new Map<string, string>()
+    for (const entry of diff as Array<{ file?: unknown; status?: unknown; patch?: unknown }>) {
+      if (typeof entry.file !== "string" || typeof entry.status !== "string" || !(entry.status in WATCH_EVENTS)) continue
+      after.set(entry.file, `${entry.status}\n${String(entry.patch ?? "")}`)
+      if (before.get(entry.file) !== after.get(entry.file)) emit(directory, { type: "file.watcher.updated", properties: { file: entry.file, event: WATCH_EVENTS[entry.status]! } })
+    }
+    for (const file of before.keys()) if (!after.has(file)) emit(directory, { type: "file.watcher.updated", properties: { file, event: "unlink" } })
+    reported.set(sessionID, { anchor, files: after })
+  }
+
+  async function snapshot(directory: string, sessionID: string, refreshTurnDiff = false) {
+    const page = await recentMessages(api, sessionID, { limit: SNAPSHOT_WINDOW })
+    for (const message of page.context) if (message.type === "assistant") blocks.set(message.id, contentKeys(message.content))
+    const listed = toMessages(sessionID, withProgress(page.context))
+    noteStaged(sessionID, page.context, listed)
+    const anchor = turnAnchor(listed, page.context)
+    if (refreshTurnDiff && anchor) {
+      const diff = await api.session.diff({ sessionID, from: anchor.from }).catch((error) => void console.error("[engine] turn diff failed", sessionID, anchor.from, error))
+      if (diff) {
+        turnDiffs.set(anchor.attach, diff)
+        emit(directory, { type: "session.diff", properties: { sessionID, diff } })
+        fileChanges(directory, sessionID, anchor.from, diff)
+      }
+    }
+    const pending = toQueued(sessionID, page.context, [...(queued.get(sessionID)?.values() ?? [])])
+    const replaced = delivered.get(sessionID)
+    delivered.delete(sessionID)
+    for (const { info, parts } of [...withTurnDiffs(listed, turnDiffs), ...pending]) {
+      const replacing = !!replaced?.has(info.id)
+      if (replacing) emit(directory, { type: "message.removed", properties: { sessionID, messageID: info.id } })
+      if (remember(`message:${info.id}`, info) || replacing) emit(directory, { type: "message.updated", properties: { info } })
+      for (const part of parts) {
+        if (remember(`part:${part.id}`, part) || replacing) emit(directory, { type: "message.part.updated", properties: { part } })
+        todo(directory, sessionID, part)
+      }
+    }
+  }
+
+  /** 流式块的 part id:块的语义键在该消息里第几个出现;中途接上的先按存储初始化。 */
+  async function streamPartID(sessionID: string, messageID: string, key: string) {
+    let keys = blocks.get(messageID)
+    if (!keys) {
+      const message = (await recentMessages(api, sessionID, { through: messageID })).context.find((item) => item.id === messageID)
+      keys = message?.type === "assistant" ? contentKeys(message.content) : []
+      blocks.set(messageID, keys)
+    }
+    if (!keys.includes(key)) keys.push(key)
+    return partID(messageID, keys.indexOf(key))
+  }
+
+  /** 运行中 shell 的输出按字节游标轮询(2.x 没有推送),照 0.1.26 的截法并进进度、重发那个工具 part。 */
+  async function streamShell(directory: string, sessionID: string, messageID: string, callID: string, shellID: string) {
+    let cursor = 0
+    let output = ""
+    const id = await streamPartID(sessionID, messageID, `tool:${callID}`)
+    while (progress.has(callID)) {
+      const page = await api.shell.output({ id: shellID, cursor, location: { directory } }).catch((error) => void (progress.has(callID) && console.error("[engine] shell output read failed", shellID, error)))
+      if (!page || !progress.has(callID)) return
+      cursor = page.data.cursor
+      if (page.data.output) {
+        output = shellPreview(output + page.data.output)
+        progress.set(callID, { ...progress.get(callID), output })
+        const last = emitted.get(`part:${id}`)
+        const part = last ? (JSON.parse(last) as Part) : undefined
+        if (part?.type === "tool" && part.state.status === "running") {
+          part.state.metadata = { ...part.state.metadata, output }
+          if (remember(`part:${id}`, part)) emit(directory, { type: "message.part.updated", properties: { part } })
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, SHELL_POLL_MS))
+    }
+  }
+
+  async function sessionInfo(directory: string, sessionID: string, type: "session.created" | "session.updated") {
+    const info = toSession(await api.session.get({ sessionID }))
+    sessions.set(sessionID, info)
+    emit(directory, { type, properties: { info } })
+  }
+
+  return async function project(event: EngineRawEvent) {
+    const frame = event as unknown as { type: string; created?: number; location?: { directory?: string }; data: any }
+    const data = frame.data ?? {}
+    const type = frame.type
+    if (type === "server.connected") return emit("global", { type, properties: {} })
+    const sessionID: string | undefined = typeof data.sessionID === "string" ? data.sessionID : undefined
+    if (sessionID && frame.location?.directory) directories.remember(sessionID, frame.location.directory)
+    const directory = frame.location?.directory ?? (sessionID ? await directories.of(sessionID).catch(() => "global") : "global")
+
+    if (PASS_THROUGH.has(type)) return emit(directory, { type, properties: data } as EngineEvent)
+    if (type === "location.shutdown") return emit(directory, { type: "server.instance.disposed", properties: { directory } })
+    if (type === "agent.updated" || type === "command.updated" || type === "skill.updated") return emit(directory, { type: "catalog.updated", properties: {} })
+    if (event.type === "project.updated") {
+      if (!(await isListedProject(api, event.data, await internalDirectories()))) return
+      return emit(directory, { type: "project.updated", properties: toProject(event.data) })
+    }
+    if (event.type === "permission.asked") return emit(directory, { type: "permission.asked", properties: toPermissionRequest(event.data) })
+    if (type === "permission.replied") return emit(directory, { type, properties: data })
+    if (type === "form.created") {
+      const question = toQuestion(data.form)
+      if (question) return emit(directory, { type: "question.asked", properties: question })
+      const elicitation = toMcpElicitation(data.form)
+      return elicitation ? emit(directory, { type: "elicitation.asked", properties: elicitation }) : undefined
+    }
+    if (type === "form.replied" || type === "form.cancelled") {
+      const ids = { sessionID: data.sessionID as string, requestID: data.id as string }
+      emit(directory, { type: "elicitation.settled", properties: ids })
+      return emit(directory, type === "form.replied" ? { type: "question.replied", properties: { ...ids, answers: answersOf(data.answer) } } : { type: "question.rejected", properties: ids })
+    }
+    if (type === "filesystem.changed") return emit(directory, { type: "file.watcher.updated", properties: { file: data.file, event: data.event } })
+    if (!sessionID) return
+
+    if (type === "session.created") return sessionInfo(directory, sessionID, "session.created")
+    if (type === "session.deleted") return emit(directory, { type, properties: { sessionID, ...(sessions.has(sessionID) ? { info: sessions.get(sessionID) } : {}) } })
+    if (type === "session.usage.updated") return emit(directory, { type, properties: data })
+    if (type === "session.text.started" || type === "session.reasoning.started") {
+      const kind = type === "session.text.started" ? "text" : "reasoning"
+      const messageID = data.assistantMessageID as string
+      const id = await streamPartID(sessionID, messageID, `${kind}:${data.ordinal}`)
+      const part = { id, sessionID, messageID, type: kind, text: "", ...(kind === "reasoning" ? { time: { start: frame.created ?? Date.now() } } : {}) } as Part
+      if (remember(`part:${id}`, part)) emit(directory, { type: "message.part.updated", properties: { part } })
+      return
+    }
+    if (type === "session.text.delta" || type === "session.reasoning.delta") {
+      const kind = type === "session.text.delta" ? "text" : "reasoning"
+      const messageID = data.assistantMessageID as string
+      const id = await streamPartID(sessionID, messageID, `${kind}:${data.ordinal}`)
+      emitted.delete(`part:${id}`)
+      return emit(directory, { type: "message.part.delta", properties: { sessionID, messageID, partID: id, field: "text", delta: data.delta } })
+    }
+    if (type === "session.tool.input.started") await streamPartID(sessionID, data.assistantMessageID, `tool:${data.id}`)
+    if (type === "session.tool.progress") {
+      progress.set(data.id, data.metadata ?? {})
+      if (typeof data.metadata?.shellID === "string") void streamShell(directory, sessionID, data.assistantMessageID, data.id, data.metadata.shellID)
+    }
+    if (type === "session.tool.success" || type === "session.tool.failed") progress.delete(data.id)
+    if (type === "session.revert.staged") {
+      const boundary = data.revert.messageID as string
+      staged.set(sessionID, { boundary, doomed: new Set(), ids: new Set() })
+      const page = await recentMessages(api, sessionID, { through: boundary })
+      noteStaged(sessionID, page.context, toMessages(sessionID, page.context))
+    }
+    if (type === "session.inbox.enqueued") {
+      const message = queuedUserMessage({ ...data.item, id: data.inboxID, sessionID, time: { created: frame.created ?? Date.now() } })
+      if (message) queued.set(sessionID, (queued.get(sessionID) ?? new Map()).set(message.id, message))
+    }
+    if (type === "session.inbox.delivered") {
+      queued.get(sessionID)?.delete(data.inboxID)
+      if (queued.get(sessionID)?.size === 0) queued.delete(sessionID)
+      delivered.set(sessionID, (delivered.get(sessionID) ?? new Set()).add(data.inboxID))
+    }
+    if (type === "session.revert.cleared") staged.delete(sessionID)
+    if (type === "session.revert.committed") {
+      const pending = staged.get(sessionID)
+      staged.delete(sessionID)
+      if (pending && pending.boundary === data.to) for (const messageID of pending.ids) emit(directory, { type: "message.removed", properties: { sessionID, messageID } })
+    }
+    if (SNAPSHOT_EVENTS.has(type) || TURN_DIFF_EVENTS.has(type)) await snapshot(directory, sessionID, TURN_DIFF_EVENTS.has(type))
+    if (SESSION_INFO_EVENTS.has(type)) await sessionInfo(directory, sessionID, "session.updated")
+
+    if (type === "session.execution.started") return emit(directory, { type: "session.status", properties: { sessionID, status: { type: "busy" } } })
+    if (type === "session.retry.scheduled")
+      return emit(directory, { type: "session.status", properties: { sessionID, status: { type: "retry", attempt: data.attempt, ...errorData(data.error?.message ?? ""), next: data.at } } })
+    if (type === "session.execution.failed") emit(directory, { type: "session.error", properties: { sessionID, error: { name: "UnknownError", data: errorData(data.error?.message ?? "") } } })
+    if (TURN_END_EVENTS.has(type)) {
+      emit(directory, { type: "session.status", properties: { sessionID, status: { type: "idle" } } })
+      emit(directory, { type: "session.idle", properties: { sessionID } })
+    }
+  }
+}
+
+/** 订阅引擎事件流并投影;中止即退订。单个事件投影失败只记下,不断流。 */
+export async function streamEngineEvents(api: EngineApi, emit: EngineEmit, options: { signal: AbortSignal; internalDirectories?: () => Promise<EngineInternalDirectories> }) {
+  const project = createProjector(api, emit, options.internalDirectories)
+  try {
+    for await (const event of api.event.subscribe({ signal: options.signal })) await project(event).catch((error) => console.error("[engine] event projection failed", event.type, error))
+  } catch (error) {
+    if (!options.signal.aborted) throw error
+  }
+}

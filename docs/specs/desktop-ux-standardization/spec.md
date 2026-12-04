@@ -17,10 +17,10 @@ last_reviewed: 2026-12-04
 
 ## 来源
 
-- [impharaon/alpha-work:INT-desktop-ux-standardization I-01～I-14](/Users/pharaon/app/alpha-work/docs/intents/INT-desktop-ux-standardization.md)，[U-03 / U-04](/Users/pharaon/app/alpha-work/docs/intents/originals/INT-desktop-ux-standardization.chat.md#u-04)，2026-12-04 owner「确认」完整蓝图与 Layer 0/1 启动。
+- `impharaon/alpha-work:INT-desktop-ux-standardization` I-01～I-14（`docs/intents/INT-desktop-ux-standardization.md`），`U-03 / U-04`（`docs/intents/originals/INT-desktop-ux-standardization.chat.md#u-04`），2026-12-04 owner「确认」完整蓝图与 Layer 0/1 启动。
 - [impharaon/alpha-work:INT-frontend-authority-architecture I-01～I-04 / U-01](https://github.com/impharaon/alpha-work/blob/a429b7056b48f7c994e50892e93529cecd4d02a4/docs/intents/INT-frontend-authority-architecture.md)，2026-11-30 批准前端唯一权威及结构化重构。
-- [讨论 P-01～P-04 与三模型审查收据](/Users/pharaon/app/alpha-work/docs/intents/discussions/INT-desktop-ux-standardization.md)，继承其中已核的底座先行、设置保存与产物保留结论；该收据审的是意图蓝图，不是本规格 v0。
-- 来源快照：桌面 UX 三份输入尚未提交于 coordination HEAD，链接指向 brief 提供的实际本机文件；内容 SHA-256 登记于设计 §1，待编排器提交后回填固定链接。
+- `impharaon/alpha-work` `docs/intents/discussions/INT-desktop-ux-standardization.md`（讨论 P-01～P-04 与三模型审查收据），继承其中已核的底座先行、设置保存与产物保留结论；该收据审的是意图蓝图，不是本规格 v0。
+- 来源快照：桌面 UX 三份输入在协调仓待随交付提交推送，内容 SHA-256 登记于设计 §1，推送后回填固定链接。
 - 架构决定：[ADR-056](../../../.claude/rules/adrs/ADR-056-frontend-sovereignty-and-module-graph.md)、[ADR-057](../../../.claude/rules/adrs/ADR-057-headless-design-system-and-ratchet-gate.md)、[ADR-058](../../../.claude/rules/adrs/ADR-058-native-view-coordinator-and-rich-blocks.md)。技术边界见 [设计草案](design.md)。本 brief 未提供 Epic/Story 编号，本地文档不新增交付状态。
 
 ## 用户与范围
@@ -45,14 +45,14 @@ last_reviewed: 2026-12-04
 9. 回答生成中继续发送消息后，能看见待处理消息及处理状态；子助手进度与连接器提问以一致卡片呈现。普通待批准操作停靠在对话中，不拦住阅读；确实需要同意的事项用独立对话框。用户可从会话入口导出对话和查看统计。
 10. 控件在浅色、深色下保持一致且可用键盘操作；禁用项能看出原因，空白、加载、失败和内容状态清楚。用布局、图表和简短状态表达关系，避免解释性小字和系统原生路径浮窗。
 
-样张约定版本为 **2026-12-04 初稿，待合流与 owner 联合审批**。当前 worktree 尚无这些文件，因此以下先登记精确路径和锚点，不伪造已验证链接或样张 SHA；集成时固定样张提交并验证锚点。这是审批证据依赖，不增加用户操作。
+样张约定版本为 **[`2026-12-04-ux-v2-samples`（评审初稿，源提交 `589149c24c`，待与本规格联合审批）](../../design/2026-12-04-ux-v2-samples/self-check.md)**，已完成 1440×900 / 1280×800 × 浅色 / 深色共 8 组无头 Chromium 渲染自检与 9 遍红线检查（见 [`self-check.md`](../../design/2026-12-04-ux-v2-samples/self-check.md)）。批准前不替代 `docs/design/current/` 现有权威。
 
 | 样张路径 | 固定锚点 | 覆盖 |
 | --- | --- | --- |
-| `docs/design/2026-12-04-ux-v2-samples/gallery.html` | `#tokens`、`#cross-cutting`、`#tier-1-primitives`、`#tier-2-shell`、`#tier-3-patterns`、`#tier-4-rich-data` | 颜色/间距、共用状态、各层控件与富内容 |
-| `docs/design/2026-12-04-ux-v2-samples/frames.html` | `#shell-chat`、`#shell-hub`、`#shell-automations`、`#shell-settings` | 四个模块的整体布局与联动左栏 |
-| 同上 `frames.html` | `#timeline-rich-blocks`、`#preview-single-tab`、`#topbar-activity` | 丰富回答、唯一预览与后台进度 |
-| 同上 `frames.html` | `#settings-account-usage`、`#settings-models-byok`、`#settings-memory-storage`、`#command-palette` | 用量、模型、记忆存储和搜索 |
+| [`gallery.html`](../../design/2026-12-04-ux-v2-samples/gallery.html) | [`#tokens`](../../design/2026-12-04-ux-v2-samples/gallery.html#tokens)、[`#cross-cutting`](../../design/2026-12-04-ux-v2-samples/gallery.html#cross-cutting)、[`#tier-1-primitives`](../../design/2026-12-04-ux-v2-samples/gallery.html#tier-1-primitives)、[`#tier-2-shell`](../../design/2026-12-04-ux-v2-samples/gallery.html#tier-2-shell)、[`#tier-3-patterns`](../../design/2026-12-04-ux-v2-samples/gallery.html#tier-3-patterns)、[`#tier-4-rich-data`](../../design/2026-12-04-ux-v2-samples/gallery.html#tier-4-rich-data) | 颜色/间距、共用状态、各层控件与富内容 |
+| [`frames.html`](../../design/2026-12-04-ux-v2-samples/frames.html) | [`#shell-chat`](../../design/2026-12-04-ux-v2-samples/frames.html#shell-chat)、[`#shell-hub`](../../design/2026-12-04-ux-v2-samples/frames.html#shell-hub)、[`#shell-automations`](../../design/2026-12-04-ux-v2-samples/frames.html#shell-automations)、[`#shell-settings`](../../design/2026-12-04-ux-v2-samples/frames.html#shell-settings) | 四个模块的整体布局与联动左栏 |
+| 同上 [`frames.html`](../../design/2026-12-04-ux-v2-samples/frames.html) | [`#timeline-rich-blocks`](../../design/2026-12-04-ux-v2-samples/frames.html#timeline-rich-blocks)、[`#preview-single-tab`](../../design/2026-12-04-ux-v2-samples/frames.html#preview-single-tab)、[`#topbar-activity`](../../design/2026-12-04-ux-v2-samples/frames.html#topbar-activity) | 丰富回答、唯一预览与后台进度 |
+| 同上 [`frames.html`](../../design/2026-12-04-ux-v2-samples/frames.html) | [`#settings-account-usage`](../../design/2026-12-04-ux-v2-samples/frames.html#settings-account-usage)、[`#settings-models-byok`](../../design/2026-12-04-ux-v2-samples/frames.html#settings-models-byok)、[`#settings-memory-storage`](../../design/2026-12-04-ux-v2-samples/frames.html#settings-memory-storage)、[`#command-palette`](../../design/2026-12-04-ux-v2-samples/frames.html#command-palette) | 用量、模型、记忆存储和搜索 |
 
 ## 业务规则
 
@@ -140,8 +140,7 @@ last_reviewed: 2026-12-04
 
 ## 待决
 
-- 无需重开已批 I-01～I-14 范围与七层顺序。owner 审阅本 draft v0 的业务规则、AC 和并行 UX 样张后形成规格批准基线；当前尚无已批 spec 或帧 SHA。
-- 样张合流后需逐个验证上列固定锚点并记录提交；本 lane 不修改样张目录。此证据由 UX lane / integrator 提供，不能将未出现的图当作已批准视觉权威。
+- 无需重开已批 I-01～I-14 范围与七层顺序。owner 审阅本 draft v0 的业务规则、AC 与已合流的 [`2026-12-04-ux-v2-samples`](../../design/2026-12-04-ux-v2-samples/self-check.md)（源提交 `589149c24c`，画廊 6 锚点 + 画框 11 锚点已无头渲染校验）后形成规格与视觉权威批准基线，并就样张自检 §7 的三项细节（48/248 几何沿用、窄轨底部头像进设置、「按次计费」提示徽标）拍板。
 
 ## 批准记录
 

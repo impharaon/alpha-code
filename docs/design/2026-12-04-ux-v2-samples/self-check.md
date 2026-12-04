@@ -1,3 +1,13 @@
+---
+id: UI-2026-12-04-ux-v2-samples-self-check
+title: 桌面端 UX 标准化 V2 评审稿自检
+summary: 42 单元标准组件画廊与 11 锚点核心界面样张的交付说明、能力保留矩阵及无头 Chromium 八组渲染与九遍红线自检记录。
+kind: design
+status: draft
+owners: [owner]
+last_reviewed: 2026-12-04
+---
+
 # 桌面端 UX 标准化 V2 · 评审稿自检
 
 > 状态:**评审稿**,未经 owner 批准,不是视觉权威。`docs/design/current/**` 与生产代码均未改动。

@@ -22,7 +22,7 @@ last_reviewed: 2026-12-04
 
 - 已批输入：`alpha-work` 工作区（HEAD `a429b7056b48f7c994e50892e93529cecd4d02a4`）的 impharaon/alpha-work:INT-desktop-ux-standardization I-01～14、P-01～04 与前端权威 I-01～04；出处与 owner 原话见 spec 来源。
 - 接收的意图审查版本：`alpha-code@0edf8c2ae8`（renderer 同 `928a0bfcbe`）；Gemini 4 Carbon 整合，Claude Opus / Codex gpt-6.1-sol 独立审查；已吸收底座先行、设置协调器、PreviewSource 与显隐等发现。
-- 来源版本说明：桌面 UX 的 intent/discussion/originals 在 coordination 工作区是未提交文件，不在该 HEAD 内；引用使用本次提供的本机绝对路径，不伪造 Git permalink。前端权威 intent 已在 HEAD 内。桌面 UX 来源内容摘要如下，编排器提交后应回填真实固定链接。
+- 来源版本说明：桌面 UX 的 intent/discussion/originals 在协调仓待随交付提交推送；前端权威 intent 已在 HEAD 内。桌面 UX 来源内容摘要如下，推送后回填真实固定链接。
 
   - `INT-desktop-ux-standardization.md`：SHA-256 `6bc4b1631ed9faad0a521d22fce3a775e5793fd0fb0ac7931735e3aa1bd769ee`。
   - `discussions/INT-desktop-ux-standardization.md`：SHA-256 `bb9b4780140cf896d6c9d69d47f842847118fb577651b1322eaac5bfa5619dd7`。
@@ -47,7 +47,7 @@ last_reviewed: 2026-12-04
 | zoom 已有单一比例状态 | `packages/ui-mac/src/renderer/webview-zoom.ts:37` | renderer CSS 坐标到 native 坐标仅换算一次 |
 | main 行为模块被 ext 消费且要求零 import | `packages/ext/src/context-injection.ts:33`～`:40`、`:60` | 摘要从 shared 单源构建期生成至 main 常量，不能 runtime import renderer 或给 main 添加 import |
 
-约 229 IPC、329 裸按钮、95 色值、27 漂移令牌是审查基线，不当成当前已运行检测的结果。样张路径尚不存在，本 lane 未渲染或审查样张。
+约 229 IPC、329 裸按钮、95 色值、27 漂移令牌是审查基线，不当成当前已运行检测的结果。配套 UX 样张已合流至 [`docs/design/2026-12-04-ux-v2-samples/`](../../design/2026-12-04-ux-v2-samples/self-check.md)（源提交 `589149c24c`）。
 
 ## 4. 接口契约
 
@@ -165,6 +165,6 @@ type RichBlockInstance = { dispose(): void }
 | 输入意图收据，0edf8c2ae8 的已核接缝 | Gemini 4 Carbon 整合；Claude Opus、Codex gpt-6.1-sol 独立审查 | 继承 P-01～04；不声称评审本设计 | 本规格来源与 ADR |
 | 本轮 Layer 0 草案 | Codex designer（作者） | 来源/条款覆盖与文档检查；非独立审查，review.rounds=0 | 编排器接收后安排本版本架构双模型审查/吸收；本 brief 禁止子代理 |
 
-**尚属推断或未核**：NativePlacement 对现有三个 carrier 的完整接线行为、chart/datatable 完整 schema、所有八类 runtime 的具体新 provider 签名与能力端口、统一 IPC 域方法表尚无冻结实现；这些属于后续设计增量，不能凭 ADR 省略。UI 样张不存在于此 worktree，未作视觉自查。上述事项不阻塞本轮文档草案交付，但不满足生产实现 Ready；编排器接收本草案与 UX 结果后对受影响契约收口。
+**尚属推断或未核**：NativePlacement 对现有三个 carrier 的完整接线行为、chart/datatable 完整 schema、所有八类 runtime 的具体新 provider 签名与能力端口、统一 IPC 域方法表尚无冻结实现；这些属于后续设计增量，不能凭 ADR 省略。UI 样张已由 Claude Opus 在 `docs/design/2026-12-04-ux-v2-samples/` 完成 8 组无头 Chromium 渲染自检（源提交 `589149c24c`），待与本草案一并接受跨模型审查与 owner 审批。上述事项不阻塞本轮文档草案交付，但不满足生产实现 Ready；编排器在审查与 owner 拍板后对受影响契约收口。
 
 文档检查说明：`git diff --check` 与变更 Markdown 相对链接检查通过；同一 docs contract 检查器对当前 worktree 返回 60 项仓库既有错误（如 `README.md` 项目链接、历史缺失链接、`docs/evidence/` 旧布局和旧 plan 文件），未将它们扩大为本轮治理工作。生成索引中已有 `impharaon/alpha-work:INT-safety` / `impharaon/alpha-work:INT-upstream-upgrade-readiness` 裸跨仓引用亦随之报告；未改其受保护来源。新 spec/design 的跨仓 INT 名称已带仓前缀，不新增该类错误。`affected-tests --list` 输出 `affected tests: 408 of 814 test files`（只列范围，未执行测试）；本轮无生产代码变更、未运行全包或 gate。

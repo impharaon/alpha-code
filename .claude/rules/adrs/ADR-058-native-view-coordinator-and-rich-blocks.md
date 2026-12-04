@@ -16,8 +16,8 @@ related: [ADR-037, ADR-048, ADR-056, ADR-057]
 ## 依据与取代范围
 
 - [INT-frontend-authority-architecture I-01～I-04 / U-01（2026-11-30）](https://github.com/impharaon/alpha-work/blob/a429b7056b48f7c994e50892e93529cecd4d02a4/docs/intents/INT-frontend-authority-architecture.md)：owner「这里我需要的是codepuppy 是前端的唯一权威，并且前端设计是否可以更加结构化，当前前端好像还有些凌乱。其他对上游 OpenCode 的主权策，前端权威归codepuppy其他我都批准。」
-- [INT-desktop-ux-standardization U-03 / U-04（2026-12-04）](/Users/pharaon/app/alpha-work/docs/intents/originals/INT-desktop-ux-standardization.chat.md#u-04)：U-03「优先考虑架构层级的，逐层优化。然后ui ux 优化使用claude 来主刀设计。」；U-04 对 I-01～I-14 蓝图及启动 Layer 0/1 回复「确认」。
-- [三模型审查收据及 P-01～P-04](/Users/pharaon/app/alpha-work/docs/intents/discussions/INT-desktop-ux-standardization.md)：继承已吸收的层序、设置重基、原生视图与能力保留结论。
+- `impharaon/alpha-work` `docs/intents/INT-desktop-ux-standardization.md` I-01～I-14 与 `docs/intents/originals/INT-desktop-ux-standardization.chat.md#u-04`（2026-12-04，内容 SHA-256 见设计 §1）：U-03「优先考虑架构层级的，逐层优化。然后ui ux 优化使用claude 来主刀设计。」；U-04 对 I-01～I-14 蓝图及启动 Layer 0/1 回复「确认」。
+- `impharaon/alpha-work` `docs/intents/discussions/INT-desktop-ux-standardization.md` 三模型审查收据及 P-01～P-04：继承已吸收的层序、设置重基、原生视图与能力保留结论。
 
 本 ADR 的 `status: accepted` 只登记 owner 已批准的架构决定，不代表规格已批、生产代码已交付或行为已验收。本提交仅有文档；实现按 [SPEC-desktop-ux-standardization（draft v0）](../../../docs/specs/desktop-ux-standardization/spec.md) 及后续已批规格、样张推进。
 

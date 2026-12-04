@@ -72,12 +72,13 @@ type PreviewSource =
   | { kind: "RunArtifact"; workspace: WorkspaceIdentity; runId: string; artifactId: string; cloudMeta?: CloudArtifactMeta }
   | { kind: "McpAppDescriptor"; owner: McpViewOwner; resourceUri: `ui://${string}`; tool?: McpViewToolData }
   | { kind: "RichBlockSnapshot"; workspace: WorkspaceIdentity; sessionID: string; messageID: string; blockKey: string; contentHash: string; markdown: string }
+  | { kind: "InlineMedia"; workspace: WorkspaceIdentity; sessionID: string; partID: string; name: string; mime: string; url: `data:${string}` }
 type PreviewHistory = { entries: readonly PreviewSource[]; cursor: number }
 ```
 
 `McpViewOwner`、`McpViewToolData` 原定义在 `shared/mcp-app.ts:12`、`:14`，`CloudArtifactMeta` 在 `preload/types.ts:1267`，不复制。WorkspaceIdentity 保留现有 serverKey/directory 语义，不创造第二个 workspace 注册表。RunArtifact 字段对应既有 RunArtifactIdentity；已落盘产物从 `runArtifacts.inspect` 解析并校验 sha256，尚未落盘的纯云端产物通过 `cloud.artifacts(runId)` / `cloudMeta` 展示元数据并触发 `cloud.downloadArtifact` 流式落盘后再交 `runArtifacts.verify`；历史不保存 bearer、host URL、临时 native viewId 或将绝对路径当授权。
 
-新历史默认 `{ entries: [], cursor: -1 }`；打开新来源截断前进段并追加，替换一个预览位置；前后只移动到现有条目，不设人为数量/期限。路径必须经现有 workspace 解析/包含校验；artifact 按原三元身份 resolve/verify，错误使用既有服务结果且保留失败来源供重试。MCP 重开重新验证连接/所有权，按现有 `invalid-resource | connection-closed | view-closed | denied` 回报；不把不存在端口变成虚构自动恢复。快照 hash 对应 markdown 字节；重开快照不要求源消息仍挂载。
+新历史默认 `{ entries: [], cursor: -1 }`；打开新来源截断前进段并追加，替换一个预览位置；前后只移动到现有条目，不设人为数量/期限。路径必须经现有 workspace 解析/包含校验；artifact 按原三元身份 resolve/verify，错误使用既有服务结果且保留失败来源供重试。MCP 重开重新验证连接/所有权，按现有 `invalid-resource | connection-closed | view-closed | denied` 回报；不把不存在端口变成虚构自动恢复。快照 hash 对应 markdown 字节；重开快照不要求源消息仍挂载。InlineMedia 是时间线里没有文件路径的 `data:` 图片（#1503），内容即快照，按产生它的 part 区分同名图片，只交给被动解码的图片元素。
 
 ### 4.3 原生宿主协调输入
 

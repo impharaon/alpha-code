@@ -16,9 +16,12 @@ const dockCore = readFileSync(join(import.meta.dir, "session-dock-core.ts"), "ut
 const permissionFeed = readFileSync(join(import.meta.dir, "session-permission-feed.ts"), "utf8")
 const css = readFileSync(join(import.meta.dir, "session-workspace.css"), "utf8")
 const rendererIndex = readFileSync(join(import.meta.dir, "../../index.tsx"), "utf8")
-const sidebar = readFileSync(join(import.meta.dir, "../../sidebar/codepuppy-sidebar.tsx"), "utf8")
-const upstreamApp = readFileSync(join(import.meta.dir, "../../../../../codepuppy-app/src/app.tsx"), "utf8")
-const upstreamSession = readFileSync(join(import.meta.dir, "../../../../../codepuppy-app/src/pages/session.tsx"), "utf8")
+// ADR-056:旧侧栏(sidebar/codepuppy-sidebar.tsx)与冻结的 codepuppy-app 已退役;窗口外框与对话侧栏归 shell/,
+// 顶栏是设计系统 AppShell 的 `.tb`。
+const sidebar = readFileSync(join(import.meta.dir, "../../shell/chat-sidebar.tsx"), "utf8")
+const windowFrame = readFileSync(join(import.meta.dir, "../../design-system/spatial/app-shell.tsx"), "utf8")
+const frameCss = readFileSync(join(import.meta.dir, "../../design-system/components.css"), "utf8")
+const shellCss = readFileSync(join(import.meta.dir, "../../shell/shell.css"), "utf8")
 
 describe("REQ-125 C1b seam skeleton mount", () => {
   test("real Solid mount covers the skeleton, host toggles, and both status states", () => {
@@ -151,8 +154,8 @@ describe("REQ-125 C1b I1 and Recovery static ratchets", () => {
     )
     expect(tsx).not.toContain("preloadSessionLeaf")
     expect(sidebar).not.toContain("preloadSessionLeaf")
-    expect(tsx).toContain("useServerSDK")
-    expect(tsx).toContain("useServerSync")
+    expect(tsx).toContain("useServer()")
+    expect(tsx).toContain("useServerSync()")
     expect(tsx).toContain("<SessionLiveProvider")
   })
 
@@ -205,7 +208,7 @@ describe("REQ-125 C1b I1 and Recovery static ratchets", () => {
   test("`#1399`:dock 发布的「等你」信号经 workspace 的 signal 进时间线;审批卡不搬进时间线", () => {
     expect(tsx).toContain("publishTurnWait={setTurnWait}")
     expect(tsx).toContain("turnWait={turnWait}")
-    expect(dock).toContain("approvalSource: feed()?.state.requests[0]?.source")
+    expect(dock).toContain("approvalSource: pendingApprovals()[0]?.tool")
     expect(dockCore).toContain("export function turnWaitOf(")
     expect(tsx).not.toContain("PermissionDialog")
   })
@@ -221,33 +224,25 @@ describe("REQ-125 C1b I1 and Recovery static ratchets", () => {
   })
 
   test("the window chrome owns the single top bar and its drag region; the workspace only fills its title slot (#574)", () => {
-    // 静态标记:session surface 声明自带顶栏 → 上游 NewLayout(pin+patch 通道)在 session
-    // 路由跳过窗口 Titlebar;标记缺席(legacy / 上游默认叶)= Titlebar 原样。
-    expect(tsx).toContain("Surface.ownsTitlebar = true")
-    expect(upstreamApp).toContain("props.surfaces?.session?.ownsTitlebar === true")
-    // 新外壳(BR-01):常驻顶栏由窗口外框拥有(shell-chrome.tsx),即窗口拖拽区,交互件全部从拖拽区挖出;
-    // 工作区只把面包屑渲染进它的标题槽(shell-chrome-state 的 topbarTitleHost),没有外框时才自带 .a-swk-topbar。
-    const chromeCss = readFileSync(join(import.meta.dir, "../../sidebar/sidebar.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "")
-    expect(chromeCss.match(/\.codepuppy-topbar \{[^}]*\}/)?.[0]).toContain("app-region: drag")
-    expect(chromeCss).toMatch(/\.codepuppy-topbar :is\([^)]*button[^)]*\) \{[^}]*app-region: no-drag/)
+    // ADR-056:上游 NewLayout 的 `ownsTitlebar` 标记随冻结前端退役;常驻顶栏现在是设计系统 AppShell 的 `.tb`
+    // (窗口拖拽区),右侧交互件从拖拽区挖出。工作区只把面包屑渲染进标题槽(topbarTitleHost),没有外框时才自带 .a-swk-topbar。
+    expect(windowFrame.match(/<header\b/g)).toHaveLength(1)
+    expect(windowFrame).toContain(`<header class="tb">`)
+    expect(frameCss.match(/\.ui-root \.tb \{[^}]*\}/)?.[0]).toContain("app-region: drag")
+    expect(shellCss).toMatch(/\.ui-app-shell \.tb-right \* \{[^}]*app-region: no-drag/)
     expect(shell).toContain("topbarTitleHost")
     // 无外框的回退顶栏(组件用例)仍是拖拽区。
     expect(css.match(/\.a-swk-topbar \{[^}]*\}/)?.[0]).toContain("app-region: drag")
     expect(css).toMatch(/\.a-swk-topbar :is\([^)]*button[^)]*\) \{[^}]*app-region: no-drag/)
-    // REQ-126 AC7(#658):浮动终端/审查开关整块退休 —— 原来 #574 只是用 CSS 把它在会话页
-    // **遮**掉(命令随上游 session 叶退役,新对话页那份照样可见且无效)。控件没了,遮它的规则
-    // 也必须没有:留着一条指向已删控件的隐藏规则,下次有人复活控件时会以为它还被管着。
-    // 顶栏本身的行为闸(真挂载 + 真点)在 shell-commands.test.ts。
+    // REQ-126 AC7(#658):浮动终端/审查开关整块退休,遮它的规则也不得留下。
+    const chromeCss = readFileSync(join(import.meta.dir, "../../sidebar/sidebar.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "")
     expect(chromeCss).not.toContain("codepuppy-topbar-right")
   })
 
   test("keeps the single session composition and existing Alpha Recovery boundary", () => {
-    expect(rendererIndex).toContain(`session: (projects: CodePuppyProjectsApi) => codepuppySessionWorkspaceSurface(projects)`)
-    expect(rendererIndex).toContain(`[productionRoutes.session.surface]: productionRoutes.session.mount(codepuppyProjects)`)
-    expect(upstreamApp).toContain(`function createTargetSessionRoute(`)
-    expect(upstreamApp).toContain(`<TargetSessionRouteContent content={Content} />`)
-    expect(upstreamApp).toContain(`<Route path="/server/:serverKey/session/:id" component={TargetSessionRoute} />`)
-    expect(upstreamSession).toContain(`<TargetSessionPage content={props.content} />`)
+    // ADR-056:会话叶由窗口路由(index.tsx 的 ChatMain)直接挂,不再经冻结 AppInterface 的 surface 接缝。
+    expect(rendererIndex.match(/<CodePuppySessionWorkspace\b/g)).toHaveLength(1)
+    expect(rendererIndex).toMatch(/<SurfaceBoundary surface="session">\s*<CodePuppySessionWorkspace projects=\{props\.projects\} \/>/)
     expect(tsx).toContain(`<SurfaceBoundary surface="session">`)
     expect(tsx).not.toMatch(/fallback|legacy/i)
   })
@@ -259,8 +254,8 @@ describe("REQ-125 C1b I1 and Recovery static ratchets", () => {
   test("`#1361`:会话页登记活会话身份,壳层设置面据此回落", () => {
     expect(tsx).toContain(`createEffect(() => publishActiveSessionIdentity(current()?.identity))`)
     expect(tsx).toContain(`onCleanup(() => publishActiveSessionIdentity(undefined))`)
-    expect(rendererIndex).toContain(`sessionDirectoryFromShell(projects.store, activeSessionIdentity)`)
-    // 回落而不是顶替:清单查表仍是第一顺位(实现在 settings-directory.ts,此处只钉壳没有绕开它)。
-    expect(rendererIndex).not.toContain(`sessionDirectoryFromProjects(projects.store)`)
+    // 新外壳(#1911 3A):设置与定制中心「本项目」读壳层的当前工作区,它与会话页同源 —— 引擎登记的会话目录。
+    expect(rendererIndex).toContain(`const directory = id ? sync.session.directoryOf(id) : draft ? tabs.draft(draft)?.directory : undefined`)
+    expect(rendererIndex).toContain(`directory={workspaceDirectory}`)
   })
 })

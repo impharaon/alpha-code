@@ -57,4 +57,13 @@ describe("PreviewHistory", () => {
     const snap: PreviewSource = { kind: "RichBlockSnapshot", workspace: ws, sessionID: "s", messageID: "m", blockKey: "b1", contentHash: "h", markdown: "```chart\n{}\n```\n" }
     expect(sourceTitle(snap)).toBe("图表")
   })
+
+  test("#1503 内联图片:同名的两张按 part 区分成两项,同一张再打开不新增;标题是名字", () => {
+    const png = (partID: string): PreviewSource => ({ kind: "InlineMedia", workspace: ws, sessionID: "s", partID, name: "image/png", mime: "image/png", url: "data:image/png;base64,AA==" })
+    let h = openSource(EMPTY_HISTORY, png("prt_a"))
+    h = openSource(h, png("prt_b"))
+    h = openSource(h, png("prt_b"))
+    expect(h.entries.map((entry) => (entry as { partID: string }).partID)).toEqual(["prt_a", "prt_b"])
+    expect(sourceTitle(png("prt_a"))).toBe("image/png")
+  })
 })

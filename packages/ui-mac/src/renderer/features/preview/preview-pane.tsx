@@ -6,7 +6,8 @@
 //   · 运行产物:先按三元身份全量复核再打开;只在平台的纯云产物先下载、落盘后再复核;网页/PDF/Office 走右栏原生
 //     预览(main 复核为 verified 才建视图),网页另可在独立隔离窗口打开;其余走产物渲染注册表;
 //   · MCP 应用:按描述符重新打开(main 重新验证连接与归属),失败如实回报原因;
-//   · 富块快照:用同一个富块注册表重渲染保存下来的原文,不依赖原消息仍在。
+//   · 富块快照:用同一个富块注册表重渲染保存下来的原文,不依赖原消息仍在;
+//   · 内联图片:时间线里 `data:` 地址的图片(没有文件路径),只交给被动解码的 <img>,解不出来如实说。
 import { createEffect, createMemo, createResource, createSignal, Match, onCleanup, Show, Switch } from "solid-js"
 import { Dynamic } from "solid-js/web"
 import {
@@ -78,6 +79,8 @@ export function PreviewPane(props: { store: PreviewStore }) {
               return <McpAppPreview source={source} history={history()} />
             case "RichBlockSnapshot":
               return <RichSnapshotPreview source={source} store={props.store} history={history()} />
+            case "InlineMedia":
+              return <InlineMediaPreview source={source} history={history()} />
           }
         }}
       </Show>
@@ -467,6 +470,27 @@ function RichSnapshotPreview(props: { source: Source<"RichBlockSnapshot">; store
       <div class="pv-rich">
         <RichMarkdown text={props.source.markdown} />
       </div>
+    </DocumentPreviewFrame>
+  )
+}
+
+// ───────────────────────────── 内联图片 ─────────────────────────────
+
+function InlineMediaPreview(props: { source: Source<"InlineMedia">; history: FrameHistory }) {
+  const [broken, setBroken] = createSignal(false)
+  const image = props.source.mime.startsWith("image/") && props.source.url.startsWith("data:image/")
+  return (
+    <DocumentPreviewFrame title={sourceTitle(props.source)} icon="image" history={props.history}>
+      <Show
+        when={image && !broken()}
+        fallback={
+          <InlineNotice tone="error" title="无法显示这张图片">
+            <span>{props.source.mime}</span>
+          </InlineNotice>
+        }
+      >
+        <img class="pv-image" src={props.source.url} alt={sourceTitle(props.source)} data-preview-inline={props.source.partID} onError={() => setBroken(true)} />
+      </Show>
     </DocumentPreviewFrame>
   )
 }

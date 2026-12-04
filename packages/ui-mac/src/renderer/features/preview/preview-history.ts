@@ -21,6 +21,8 @@ export type PreviewSource =
       contentHash: string
       markdown: string
     }
+  /** 时间线里内联的图片(`data:` 地址,没有文件路径):内容即快照,同名的两张按产生它的 part 区分。 */
+  | { kind: "InlineMedia"; workspace: WorkspaceIdentity; sessionID: string; partID: string; name: string; mime: string; url: `data:${string}` }
 
 export type PreviewHistory = { entries: readonly PreviewSource[]; cursor: number }
 
@@ -37,6 +39,8 @@ export function sourceKey(source: PreviewSource): string {
       return `mcp\u0000${source.owner.serverKey}\u0000${source.owner.directory}\u0000${source.owner.sessionID}\u0000${source.owner.toolCallID}\u0000${source.resourceUri}`
     case "RichBlockSnapshot":
       return `rich\u0000${source.workspace.serverKey}\u0000${source.sessionID}\u0000${source.messageID}\u0000${source.blockKey}\u0000${source.contentHash}`
+    case "InlineMedia":
+      return `media\u0000${source.workspace.serverKey}\u0000${source.workspace.directory}\u0000${source.sessionID}\u0000${source.partID}`
   }
 }
 
@@ -83,6 +87,8 @@ export function sourceTitle(source: PreviewSource): string {
       return source.resourceUri.replace(/^ui:\/\//, "")
     case "RichBlockSnapshot":
       return RICH_TITLE[richKindOf(source.markdown)] ?? "回答内容"
+    case "InlineMedia":
+      return source.name || source.mime
   }
 }
 

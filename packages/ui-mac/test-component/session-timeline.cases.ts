@@ -4203,7 +4203,7 @@ async function settlePreview() {
   await flush()
 }
 
-test("AC1 #1503: closed rail shows each same-name PNG from its clicked media row", async () => {
+test("AC1 #1503: closed rail shows each same-name PNG from its clicked media row in the single preview tab", async () => {
   ;(window as never as Record<string, unknown>).api = {
     runArtifacts: { projectUsage: async () => ({ ok: false, reason: "offline" }) },
     cloud: { onRunSaved: () => () => {}, onArtifactProgress: () => () => {} },
@@ -4212,6 +4212,8 @@ test("AC1 #1503: closed rail shows each same-name PNG from its clicked media row
   await settlePreview()
   const rows = [...host.querySelectorAll<HTMLButtonElement>("button.a-media-row")]
   expect(rows).toHaveLength(2)
+  const pane = () => host.querySelector("[data-preview-source='InlineMedia']")
+  const image = () => pane()?.querySelector<HTMLImageElement>("img.pv-image") ?? null
   for (const index of [0, 1]) {
     previewRightPanel.setRightPanelOpen(false) // 顶栏右栏开关走的就是这个信号
     await settlePreview()
@@ -4219,22 +4221,33 @@ test("AC1 #1503: closed rail shows each same-name PNG from its clicked media row
     rows[index].focus()
     rows[index].click()
     await settlePreview()
-    expect(host.querySelector("[data-codepuppy-session-rail-panel='files']")).not.toBeNull()
-    expect(host.querySelector(".a-fv-name")!.textContent).toBe("image/png")
-    expect(host.querySelector<HTMLImageElement>("[data-codepuppy-fv-image] img")!.src).toBe(previewFixture.previewPngs[index])
-    expect(host.querySelector("[data-codepuppy-file-viewer]")!.getAttribute("data-codepuppy-file-viewer")).toBe(`prt_image_${index}`)
-    expect(host.querySelector("[data-codepuppy-fv-kebab]")).toBeNull()
+    // ADR-058 决定 1:内联图片在右栏唯一的「预览」页签打开,不是文件页签。
+    expect(host.querySelector("[data-codepuppy-session-rail-host]")).not.toBeNull()
+    expect(host.querySelector(".pv-rail-root")!.getAttribute("data-rail-tab")).toBe("preview")
+    expect(host.querySelector(".pv-rail-root .ui-tab[data-key='preview']")!.textContent).toContain("image/png")
+    // 同名的两张各是各的:按产生它的 part 打开,显示被点的那一张。
+    expect(image()!.src).toBe(previewFixture.previewPngs[index])
+    expect(image()!.getAttribute("data-preview-inline")).toBe(`prt_image_${index}`)
     expect(host.querySelector("[data-codepuppy-boundary]")).toBeNull()
-    host.querySelector("[data-codepuppy-file-viewer]")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
-    expect(document.activeElement).toBe(rows[index])
   }
+  // 两张是两个来源:后退回到第一张,前进回到第二张。
+  const nav = (label: string) => pane()!.querySelector<HTMLButtonElement>(`button[aria-label='${label}']`)!
+  nav("上一个预览").click()
+  await settlePreview()
+  expect(image()!.src).toBe(previewFixture.previewPngs[0])
+  nav("下一个预览").click()
+  await settlePreview()
+  expect(image()!.src).toBe(previewFixture.previewPngs[1])
+  // 解不出来的图片如实说,不留一张坏图;再点另一行照常显示。
   rows[0].click()
   await settlePreview()
-  host.querySelector("[data-codepuppy-fv-image] img")!.dispatchEvent(new Event("error"))
-  expect(host.querySelector("[data-codepuppy-fv-image] img")).toBeNull()
+  image()!.dispatchEvent(new Event("error"))
+  await settlePreview()
+  expect(image()).toBeNull()
+  expect(pane()!.textContent).toContain("无法显示这张图片")
   rows[1].click()
   await settlePreview()
-  expect(host.querySelector<HTMLImageElement>("[data-codepuppy-fv-image] img")!.src).toBe(previewFixture.previewPngs[1])
+  expect(image()!.src).toBe(previewFixture.previewPngs[1])
   delete (window as never as Record<string, unknown>).api
 })
 

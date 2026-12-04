@@ -9,6 +9,7 @@ import {
   onCleanup,
   onMount,
   Show,
+  on,
   untrack,
   type Accessor,
   type JSX,
@@ -641,14 +642,27 @@ function SessionPreviewRail(props: {
 }) {
   const state = props.state
   const rail = state.rail
-  createEffect(() => {
-    const kind = state.panel()
-    if (kind && kind !== "artifacts") untrack(() => props.preview.tab() !== PREVIEW_TAB[kind] && props.preview.selectTab(PREVIEW_TAB[kind]))
-  })
-  createEffect(() => {
-    const tab = props.preview.tab()
-    if (tab !== "preview" && untrack(state.panel) !== tab) untrack(() => state.openPanel(tab))
-  })
+  // 面板 → 页签:右栏从收起到展开的那一刻,若正要显示预览(收起时点了时间线里的产出 / 图片),预览优先,
+  // 不被面板记忆的页签盖掉;展开之后面板换了(顶栏、审查跳转、终端命令)页签才跟随。
+  createEffect(
+    on(state.panel, (kind, previous) => {
+      if (!kind || kind === "artifacts") return
+      if (previous === undefined && untrack(props.preview.tab) === "preview") return
+      untrack(() => props.preview.tab() !== PREVIEW_TAB[kind] && props.preview.selectTab(PREVIEW_TAB[kind]))
+    }),
+  )
+  // 页签 → 面板:只跟随用户真的换了页签,且只在右栏展开时。挂载那一刻不跟 —— 否则每打开一段会话都会把默认收起的右栏
+  // 撑开(右栏开合全应用只有 right-panel-state 一个开关,默认收起)。
+  createEffect(
+    on(
+      props.preview.tab,
+      (tab) => {
+        const current = untrack(state.panel)
+        if (tab !== "preview" && current !== undefined && current !== tab) untrack(() => state.openPanel(tab))
+      },
+      { defer: true },
+    ),
+  )
   return (
     <Show when={state.panel() && props.live.current()?.identity} keyed>
       {(identity) => (
@@ -751,8 +765,12 @@ export function SessionWorkspaceShell(props: {
     },
     openFileViewer: (file) => {
       const workspace = workspaceOf()
+      const sessionID = props.live.current()?.identity.sessionID
       if (!workspace) return
       if (typeof file === "string") preview.open({ kind: "WorkspaceFile", workspace, relPath: file })
+      // #1503:时间线内联的 data: 图片没有文件路径,按产生它的 part 在预览页签打开(同名的两张各是各的)。
+      else if (sessionID && file.mime.startsWith("image/") && file.url.startsWith("data:"))
+        preview.open({ kind: "InlineMedia", workspace, sessionID, partID: file.partID, name: file.name, mime: file.mime, url: file.url as `data:${string}` })
       else preview.selectTab("files")
       right.openPanel(right.panel() && right.panel() !== "artifacts" ? right.panel()! : "files")
     },

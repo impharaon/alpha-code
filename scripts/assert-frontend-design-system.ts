@@ -6,12 +6,13 @@
 //     intrinsic-control  小写 <button>/<input>/<select>/<textarea>/<svg>
 //     role-spoof         小写标签上 role="checkbox|switch|tab|tablist|menu|dialog"(绕过组件库的同义写法)
 //     html-title         小写 HTML 标签的 title=(原生提示;组件的 title prop 与 SVG 的 <title> 节点不算)
-//     color-literal      内联 style 里的颜色字面量
+//     color-literal      内联 style 里的颜色字面量(小写标签与组件标签都查)
 //     token-redeclare    内联 style 里声明 --a-*
 //     import-direction   四层单向依赖:design-system → stores+services → features → shell
 //     dynamic-import     新五层里不可静态解析的 import(expr)
 //   CSS(声明级解析):
-//     color-literal      hex / rgb / hsl / oklch 等颜色函数 / 命名色(var()、transparent、currentColor 等语义值除外)
+//     color-literal      hex / rgb / hsl / oklch 等颜色函数 / 命名色(令牌名、transparent、currentColor 等语义值除外;
+//                        var(--x, 回退) 的回退值照常检查)
 //     token-redeclare    design-system/tokens.css 之外声明 --a-*
 //     token-duplicate    tokens.css 同一个规则块里重复声明同一令牌,或值为空
 //   文件:
@@ -114,8 +115,30 @@ export function colorLiteralIn(property: string, value: string): string | undefi
   const fn = COLOR_FUNCTION.exec(stripped)
   if (fn) return `${fn[1]}()`
   if (NAME_VALUED_PROPS.has(property.toLowerCase())) return undefined
-  const named = stripped.replace(/var\([^)]*\)/gi, "").match(/[a-z][a-z-]*/gi)?.find((word) => NAMED_COLORS.has(word.toLowerCase()))
+  const named = unwrapVars(stripped).match(/[a-z][a-z-]*/gi)?.find((word) => NAMED_COLORS.has(word.toLowerCase()))
   return named
+}
+
+/**
+ * 把每个 var(--名, 回退) 换成它的回退值(嵌套 var 递归展开):令牌名本身合法,回退值照常查颜色。
+ * 括号按层数配对,不用 [^)]* 一刀切(那样 var(--a-text, red) 的 red 会被整段删掉)。
+ */
+export function unwrapVars(value: string): string {
+  const open = /var\(/i.exec(value)
+  if (!open) return value
+  const start = open.index + open[0].length
+  let depth = 1
+  let comma = -1
+  let end = start
+  for (; end < value.length && depth > 0; end++) {
+    const ch = value[end]
+    if (ch === "(") depth++
+    else if (ch === ")") depth--
+    else if (ch === "," && depth === 1 && comma < 0) comma = end
+  }
+  const close = depth === 0 ? end - 1 : value.length
+  const fallback = comma < 0 ? "" : value.slice(comma + 1, close)
+  return `${value.slice(0, open.index)} ${unwrapVars(fallback)} ${unwrapVars(value.slice(Math.min(close + 1, value.length)))}`
 }
 
 // ───────────────────────────── CSS ─────────────────────────────
@@ -239,6 +262,10 @@ export function checkTsx(path: string, source: string): { violations: Violation[
     }
   }
   const visitElement = (tag: ts.JsxTagNameExpression, attributes: ts.JsxAttributes) => {
+    // style 对所有标签都查:组件(<Button style>)会把它原样转给 DOM,与小写标签同样落成内联样式。
+    for (const attr of attributes.properties) {
+      if (ts.isJsxAttribute(attr) && attr.name.getText(sf) === "style" && attr.initializer) styleChecks(attr.initializer, line(attr))
+    }
     if (!ts.isIdentifier(tag) || !/^[a-z]/.test(tag.text)) return
     const name = tag.text
     if (INTRINSIC_CONTROLS.has(name)) violations.push({ path, rule: "intrinsic-control", line: line(tag), detail: `<${name}>` })
@@ -250,8 +277,6 @@ export function checkTsx(path: string, source: string): { violations: Violation[
         if (role && SPOOF_ROLES.has(role)) violations.push({ path, rule: "role-spoof", line: line(attr), detail: `<${name} role="${role}">` })
       } else if (attrName === "title" && !NON_HTML_TITLE.has(name)) {
         violations.push({ path, rule: "html-title", line: line(attr), detail: `<${name} title>` })
-      } else if (attrName === "style" && attr.initializer) {
-        styleChecks(attr.initializer, line(attr))
       }
     }
   }

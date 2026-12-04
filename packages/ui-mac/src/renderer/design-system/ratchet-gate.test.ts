@@ -11,6 +11,7 @@ import {
   checkCss,
   checkTsx,
   colorLiteralIn,
+  unwrapVars,
   importViolation,
   judge,
   parseRatchet,
@@ -67,6 +68,10 @@ describe("TSX:原生控件、冒充 role、原生 title", () => {
     expect(found.map((v) => `${v.rule} ${v.detail}`)).toEqual(["color-literal style color: #fff", "token-redeclare --a-text", "color-literal style color: red"])
     expect(tsx(`export const A = () => <div style={{ fontFamily: "Black Ops", color: "currentColor", width: \`\${w}px\` }} />`)).toEqual([])
   })
+  test("R1:组件标签上的 style 同样检查(<Button style> 会原样落到 DOM)", () => {
+    const found = tsx(`export const A = () => <><Button style={{ color: "#ff0000", "--a-text": "#fff" }} /><Foo.Bar style="background: red" /><Button style={{ color: "var(--a-text)" }} /></>`)
+    expect(found.map((v) => `${v.rule} ${v.detail}`)).toEqual(["color-literal style color: #ff0000", "token-redeclare --a-text", "color-literal style --a-text: #fff", "color-literal style background: red"])
+  })
   test("导入收集:静态、再导出、类型导入与动态 import(含非字面量)", () => {
     const { imports } = checkTsx(FEATURE, `import a from "./a"\nimport type { B } from "../b"\nexport * from "./c"\nconst d = import("./d")\nconst e = import(\`./\${name}\`)`)
     expect(imports.map((ref) => ref.specifier)).toEqual(["./a", "../b", "./c", "./d", undefined])
@@ -85,6 +90,16 @@ describe("CSS:颜色字面量与令牌唯一声明源", () => {
     ] as const) {
       expect(colorLiteralIn(property, value), `${property}: ${value}`).toBeDefined()
     }
+  })
+  test("R1:var() 的回退值照常检查(含嵌套),令牌名本身不算", () => {
+    expect(colorLiteralIn("color", "var(--a-text, red)")).toBe("red")
+    expect(colorLiteralIn("color", "var(--a-text, #ff0000)")).toBe("#ff0000")
+    expect(colorLiteralIn("color", "var(--a-text, var(--a-ink, tomato))")).toBe("tomato")
+    expect(colorLiteralIn("border", "1px solid var(--a-border, var(--a-divider))")).toBeUndefined()
+    expect(colorLiteralIn("color", "var(--a-red)")).toBeUndefined()
+    expect(unwrapVars("var(--a, calc(1px + 2px)) solid")).toContain("solid")
+    expect(tsx(`export const A = () => <div style={{ color: "var(--a-text, red)" }} />`).map((v) => v.detail)).toEqual(["style color: red"])
+    expect(checkCss(`${RENDERER}/features/x.css`, `.a { color: var(--a-text, red); }`).map((v) => v.rule)).toEqual(["color-literal"])
   })
   test("合法:令牌、语义值、名字型属性、字符串与 url 片段、用令牌调色", () => {
     for (const [property, value] of [
